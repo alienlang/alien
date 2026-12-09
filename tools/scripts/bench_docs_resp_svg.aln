@@ -876,6 +876,113 @@
             "Alien-ML vs PyTorch A100-80GB Llama-3 B=8 batched decode latency."
             (list (vec nil dec-b8-rows)) b8-badge)))))
 
+  ;; Tests whether positive a exceeds b by at least 3% (1.03x) with a finite ratio.
+  (def- resp-beats-3pct-p (a b)
+    (and (pos-f64-p a) (pos-f64-p b)
+         (let ((r (f64/ a b)))
+           (and (f64-finite-p r) (f64-ge r 1.03)))))
+
+  ;; Reads paired (alien-ms . pytorch-ms) median latencies from one multi-GPU result entry, or (nil . nil).
+  (def- mgpu-entry-pair (entry)
+    (let ((al (j/jget-map entry "alien" (map)))
+          (pt (j/jget-map entry "pytorch" (map))))
+      (cons (valid-pos-float (jget-raw al "median_ms"))
+            (valid-pos-float (jget-raw pt "median_ms")))))
+
+  ;; Reads paired (alien-ms . pytorch-ms) from tp_llama3_8b_bf16.<tp-key>.<cell-key>.
+  (def- get-mgpu-tp-pair (mgpu tp-key cell-key)
+    (let* ((tp (j/jget-map mgpu "tp_llama3_8b_bf16" (map)))
+           (grp (j/jget-map tp tp-key (map)))
+           (cell (j/jget-map grp cell-key (map))))
+      (mgpu-entry-pair cell)))
+
+  ;; Collects paired rows #(label aln-ms pt-ms) for multi-GPU TP specs #(label tp-key cell-key).
+  (def- mgpu-collect-tp-rows (mgpu specs acc)
+    (if (null specs)
+      (reverse acc)
+      (let* ((sp (car specs))
+             (pr (get-mgpu-tp-pair mgpu (at sp 1) (at sp 2))))
+        (mgpu-collect-tp-rows mgpu (cdr specs)
+          (cons (vec (at sp 0) (car pr) (cdr pr)) acc)))))
+
+  ;; Tallies paired 4xA100 multi-GPU latency rows (aln . pt) with a 3% tie band into #(total wins losses ties win-pairs).
+  (def- a100-mgpu-tally-loop (pairs total wins losses ties win-rev)
+    (if (null pairs)
+      (vec total wins losses ties (reverse win-rev))
+      (let* ((pr (car pairs))
+             (al (car pr))
+             (pt (cdr pr)))
+        (if (and (pos-f64-p al) (pos-f64-p pt))
+          (cond
+            ((resp-beats-3pct-p pt al)
+             (a100-mgpu-tally-loop (cdr pairs) (fx+ total 1) (fx+ wins 1) losses ties (cons pr win-rev)))
+            ((resp-beats-3pct-p al pt)
+             (a100-mgpu-tally-loop (cdr pairs) (fx+ total 1) wins (fx+ losses 1) ties win-rev))
+            ((not (f64-finite-p (f64/ pt al)))
+             (a100-mgpu-tally-loop (cdr pairs) (fx+ total 1) (fx+ wins 1) losses ties win-rev))
+            ((not (f64-finite-p (f64/ al pt)))
+             (a100-mgpu-tally-loop (cdr pairs) (fx+ total 1) wins (fx+ losses 1) ties win-rev))
+            (t
+             (a100-mgpu-tally-loop (cdr pairs) (fx+ total 1) wins losses (fx+ ties 1) win-rev)))
+          (a100-mgpu-tally-loop (cdr pairs) total wins losses ties win-rev)))))
+
+  ;; Builds a truthful dynamic badge (positive . text) for 4xA100 multi-GPU TP & FSDP using a 3% tie band.
+  (def- a100-mgpu-badge (pairs)
+    (let* ((res (a100-mgpu-tally-loop pairs 0 0 0 0 nil))
+           (total (at res 0))
+           (wins (at res 1))
+           (losses (at res 2))
+           (ties (at res 3))
+           (win-pairs (at res 4))
+           (mdot-sep (cat " " (u-mdot) " "))
+           (rstr (if (null win-pairs) "" (ml-fmt-ratio-range-2 (ml-pairs-ratios win-pairs))))
+           (rtag (if (fx> (len rstr) 0) (cat " (" rstr ")") ""))
+           (tie-tag (if (fx> ties 0) (cat " (" (str ties) (if (fx= ties 1) " tie)" " ties)")) "")))
+      (cond
+        ((fx= total 0) nil)
+        ((and (fx> wins 0) (fx= losses 0))
+         (let ((win-seg (cat (str wins) " of " (str total) (if (fx= total 1) " win" " wins") tie-tag)))
+           (cons t (if (fx> (len rstr) 0) (cat rstr " faster" mdot-sep win-seg) win-seg))))
+        ((fx> wins 0)
+         (cond
+           ((fx> losses wins)
+            (cons nil (cat "PyTorch faster on " (str losses) " of " (str total) tie-tag
+                           mdot-sep "Alien " (str wins) " of " (str total) rtag)))
+           ((fx> wins losses)
+            (cons nil (cat "Alien faster on " (str wins) " of " (str total) rtag
+                           mdot-sep "PyTorch " (str losses) " of " (str total) tie-tag)))
+           (t
+            (cons nil (cat "Alien " (str wins) " of " (str total) rtag
+                           mdot-sep "PyTorch " (str losses) " of " (str total) tie-tag)))))
+        ((and (fx= losses 0) (fx> ties 0))
+         (cons nil (cat "Parity on " (str ties) " of " (str total)
+                        (if (fx= total 1) " workload" " workloads"))))
+        (t
+         (cons nil (cat "PyTorch faster on " (str losses) " of " (str total) tie-tag))))))
+
+  ;; Builds responsive 4xA100 multi-GPU panel (Llama-3 8B TP2/TP4 decode + 1B DP4 FSDP training).
+  (def- build-ml-multigpu-panel (bench-dir mgpu)
+    (let* ((mdot-sep (cat " " (u-mdot) " "))
+           (tp-specs (list
+                       (vec "TP2 Decode B=1" "tp2" "decode_b1")
+                       (vec "TP2 Decode B=8" "tp2" "decode_b8")
+                       (vec "TP4 Decode B=1" "tp4" "decode_b1")
+                       (vec "TP4 Decode B=8" "tp4" "decode_b8")
+                       (vec "TP4 Decode B=32" "tp4" "decode_b32")))
+           (tp-rows (mgpu-collect-tp-rows mgpu tp-specs nil))
+           (fsdp-pr (mgpu-entry-pair (j/jget-map mgpu "dp4_overlapped_fsdp_llama3_1b_bf16" (map))))
+           (fsdp-rows (list (vec "1B DP4 FSDP Train" (car fsdp-pr) (cdr fsdp-pr))))
+           (all-rows (append tp-rows fsdp-rows))
+           (groups (list
+                     (vec nil tp-rows)
+                     (vec "Own scale (16-layer DP4 FSDP training)" fsdp-rows)))
+           (badge (a100-mgpu-badge (bstack/a100-row-pairs all-rows))))
+      (ml-panel-pair bench-dir "ml-a100-4"
+        "4xA100: Multi-GPU TP & FSDP (ms)"
+        (cat "Teal: Alien-ML" mdot-sep "Amber: PyTorch" mdot-sep "Lower is better")
+        "Alien-ML vs PyTorch 4xA100 Llama-3 8B TP2/TP4 decode and 1B DP4 FSDP training latency."
+        groups badge)))
+
   ;; ===========================================================================
   ;; Responsive Grid Card-Height Equalizer (0px Variance per Visual Grid)
   ;; ===========================================================================
@@ -1086,7 +1193,7 @@
     (let ((gmap (resp-group-max-loop entries (map))))
       (resp-apply-equalize-loop entries gmap nil)))
 
-  ;; Builds all 40 responsive Light/Dark benchmark panel SVGs under <assets-dir>/bench/.
+  ;; Builds all 42 responsive Light/Dark benchmark panel SVGs under <assets-dir>/bench/.
   (def build-responsive-svgs (assets-dir results opt-maps)
     (let ((bench-dir (sh/path-join assets-dir "bench")))
       (append
@@ -1099,4 +1206,6 @@
               (build-ml-cpu-panels bench-dir (get opt-maps "ml"))
               (append
                 (build-ml-a100-panels bench-dir (get opt-maps "ml_a100"))
-                (build-dw-panels bench-dir (get opt-maps "dw"))))))))))
+                (append
+                  (build-ml-multigpu-panel bench-dir (get-or opt-maps "ml_multigpu" (map)))
+                  (build-dw-panels bench-dir (get opt-maps "dw")))))))))))

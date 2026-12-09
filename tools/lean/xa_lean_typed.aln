@@ -2046,11 +2046,16 @@
       (cat "(let " tn " := " (car vstrs) "; "
            (xal-emit-par-let-temps pnames (cdr vstrs) bstr (fx+ idx 1) (cons tn tnames)) ")"))))
 
-;; Translates an expression into native Lean typed syntax and taints untrusted `bool` results into `'tbool`.
+;; Translates an expression into native Lean typed syntax and taints untrusted `bool` results into `'tbool` (a newtype
+;; `<n>-p` predicate is canonical t/nil and stays `'bool`).
 (def xal-typed-expr (expr vt tsigs tenv prop-ctx expected-k)
-  (let ((ek (xal-strip-utd expected-k)))
+  (let* ((ek (xal-strip-utd expected-k))
+         (r (xal-typed-expr-core expr vt tsigs tenv prop-ctx ek)))
     (xal-opt-coerce-res
-      (xal-taint-result expr tsigs (xal-typed-expr-core expr vt tsigs tenv prop-ctx ek))
+      (if (and (pairp expr) (symbolp (car expr)) (not (has vt (car expr)))
+               (not (null (xal-t21a-pred-nt (car expr) (xal-tenv-smap tenv)))))
+        r
+        (xal-taint-result expr tsigs r))
       ek)))
 
 ;; Verify argument kinds and emit the selected ADT constructor.
@@ -2587,6 +2592,8 @@
      (xal-typed-expr-adt hd args len vt tsigs tenv expected-k vmap smap dmap))
     ((and (not (null sop)) (has sop hd))
      (xal-typed-expr-struct hd args len vt tsigs tenv expected-k sop smap dmap))
+    ((and (not (has vt hd)) (not (null (xal-t21a-pred-nt hd smap))))
+     (xal-t21a-typed-pred (xal-t21a-pred-nt hd smap) args vt tsigs tenv))
     ((has tsigs hd)
      (let* ((sig (get tsigs hd))
             (rk (at sig 0))
@@ -2704,10 +2711,11 @@
             (let ((r0 (xal-typed-expr (nth 0 args) vt tsigs tenv nil nil))
                   (r1 (xal-typed-expr (nth 1 args) vt tsigs tenv nil nil)))
               (if (and (not (null r0)) (not (null r1))
-                       (xal-int-operand-pair-ok-p (car r0) (car r1) (xal-fx-cmp-op-p hd)))
+                       (or (xal-int-operand-pair-ok-p (car r0) (car r1) (xal-fx-cmp-op-p hd))
+                           (and (equal (car r0) (car r1)) (xal-t21a-nt-cmp-kind-p hd (car r0) tenv))))
                 (let* ((is-fx (xal-fx-cmp-op-p hd))
-                       (s0 (if is-fx (cat "(aFxWrap " (cdr r0) ")") (cdr r0)))
-                       (s1 (if is-fx (cat "(aFxWrap " (cdr r1) ")") (cdr r1)))
+                       (s0 (if is-fx (cat "(aFxWrap " (cdr r0) ")") (xal-t21a-nt-cmp-term (car r0) (cdr r0) tenv)))
+                       (s1 (if is-fx (cat "(aFxWrap " (cdr r1) ")") (xal-t21a-nt-cmp-term (car r1) (cdr r1) tenv)))
                        (cmp (cat s0 " " cop " " s1)))
                   (cons 'bool (if prop-ctx cmp (cat "(decide (" cmp "))"))))
                 nil))))
@@ -2725,7 +2733,8 @@
                        (or (xal-t12-sym-cmp-ok-p (car r0) (car r1))
                            (and (equal (car r0) (car r1))
                                 (xal-comparison-kind-p hd (car r0) tenv))))
-                (let ((cmp (cat (cdr r0) " = " (cdr r1))))
+                (let ((cmp (cat (xal-t21a-nt-cmp-term (car r0) (cdr r0) tenv) " = "
+                                (xal-t21a-nt-cmp-term (car r1) (cdr r1) tenv))))
                   (cons 'bool (if prop-ctx cmp (cat "(decide (" cmp "))"))))
                 nil))))
          ((eq hd 'not)

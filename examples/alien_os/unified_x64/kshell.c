@@ -321,12 +321,61 @@ static void cmd_run(u64 ms, u64 quantum_us) {
     reset_all();
 }
 
+/* Live Ring-3 architectural witness on vCPU 0: three domains set RFLAGS.AC|DF and raise #UD, #PF (read of the
+ * unmapped shared page) and #GP (CPL-3 HLT), and a fourth runs SGDT. Exactly 3 dirty domain faults with
+ * flag_leaks=0 proves the stubs scrub AC and DF before C code runs; umip_vec is 13 (#GP) when CR4.UMIP is set,
+ * else SGDT must store the GDTR limit into ctrl[2] and reach #UD (umip_gp=0 umip_vec=0). */
+static void cmd_witness(void) {
+    static const u64 modes[4] = {10, 11, 12, 13};
+    u64 cr4;
+    __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
+    u64 umip_cpuid = umip_cpuid_bit();
+    int umip = (int)((cr4 >> 11) & 1);
+    reset_all();
+    for (unsigned d = 0; d < 4; ++d)
+        if (spawn_bench(modes[d], 0, 1u) != (i64)d) panic("witness domain index");
+    u64 us = 0;
+    int to = run_domains(2000, 1000, &us);
+    u32 v0 = g32(st, ST_DOM(0) + D_FVEC), v1 = g32(st, ST_DOM(1) + D_FVEC);
+    u32 v2 = g32(st, ST_DOM(2) + D_FVEC), v3 = g32(st, ST_DOM(3) + D_FVEC);
+    u64 e0 = g64(st, ST_DOM(0) + D_FERR), e1 = g64(st, ST_DOM(1) + D_FERR);
+    u64 e2 = g64(st, ST_DOM(2) + D_FERR), e3 = g64(st, ST_DOM(3) + D_FERR);
+    u64 cr2_1 = g64(st, ST_DOM(1) + D_FCR2);
+    u16 gdt_limit = (u16)(*ctrl(3, 2) & 0xffffu);
+    int all_faulted = !to;
+    for (unsigned d = 0; d < 4; ++d)
+        all_faulted &= g32(st, ST_DOM(d) + D_STATE) == DS_FAULTED && g32(st, ST_DOM(d) + D_FCPU) == 0;
+    int umip_ok = umip == (int)umip_cpuid &&
+                  (umip ? (v3 == 13 && e3 == 0 && gdt_limit == 0) : (v3 == 6 && e3 == 0 && gdt_limit != 0));
+    u64 dirty = percpu[0].dirty_faults, leaks = __atomic_load_n(&flag_leaks, __ATOMIC_RELAXED);
+    int ok = all_faulted && v0 == 6 && e0 == 0 && v1 == 14 && e1 == 4 && cr2_1 == U_SHARED && v2 == 13 && e2 == 0 &&
+             umip_ok && dirty == 3 && leaks == 0 && (cr4 & cr4_prot_bits) == cr4_prot_bits;
+    print(ok ? "witness ok" : "witness fail");
+    kv("cpus", ncpu);
+    kv("dirty_traps", dirty);
+    kv("flag_leaks", leaks);
+    kv("smep", (cr4 >> 20) & 1);
+    kv("smap", (cr4 >> 21) & 1);
+    kv("umip_cpuid", umip_cpuid);
+    kv("umip", (u64)umip);
+    kv("umip_gp", (u64)(umip && v3 == 13));
+    kv("umip_vec", umip ? (u64)v3 : 0);
+    print(" vecs=");
+    for (unsigned d = 0; d < 4; ++d) {
+        if (d) print(",");
+        num(g32(st, ST_DOM(d) + D_FVEC));
+    }
+    print("\n");
+    reset_all();
+}
+
 static void dispatch(char *line) {
     char *rest = line;
     const char *cmd = word(&rest);
     if (!*cmd) return;
     if (eq(cmd, "smp")) cmd_smp();
     else if (eq(cmd, "prot")) cmd_prot();
+    else if (eq(cmd, "witness")) cmd_witness();
     else if (eq(cmd, "sched")) {
         u64 ms = arg(&rest, 200), n = arg(&rest, 6), q = arg(&rest, 1000);
         cmd_sched(ms, n, q);
@@ -337,6 +386,7 @@ static void dispatch(char *line) {
         u64 ms = arg(&rest, 5000);
         cmd_run(ms, arg(&rest, 1000));
     } else if (eq(cmd, "irqs")) cmd_irqs();
+    else if (eq(cmd, "gpuinput")) cmd_gpuinput();
     else if (eq(cmd, "nmi-test")) {
         print("nmi-test: entering fatal handler\n");
         __asm__ volatile("int $2" ::: "memory");
@@ -344,7 +394,7 @@ static void dispatch(char *line) {
     } else if (eq(cmd, "halt")) {
         print("halt\n");
         poweroff(0);
-    } else if (eq(cmd, "help")) print("help smp prot sched shoot spawn-elf spawn-mem run irqs nmi-test halt\n");
+    } else if (eq(cmd, "help")) print("help smp prot witness sched shoot spawn-elf spawn-mem run irqs gpuinput nmi-test halt\n");
     else print("error: unknown command\n");
 }
 _Noreturn void shell_loop(void) {

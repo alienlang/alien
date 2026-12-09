@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 163 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 165 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
@@ -192,14 +192,21 @@ def xav_air_fn_has_alloc_eff_p(attrs: Any) -> bool:
         else:
             return xav_air_fn_has_alloc_eff_p(tail(attrs))
 
-# Parse type form -> canonical string ("ptr", "val", "i64", ..., or "vec")
+# Parse type forms, preserving lane type and count for vector operations with mixed shapes.
 def xav_air_type_str(ty) -> str:
-    if symbolp(ty):
-        return str(ty)
-    elif stringp(ty):
-        return string_downcase(ty)
-    elif (pairp(ty) and (al_equal(xav_air_id(head(ty)), "v") or al_equal(xav_air_id(head(ty)), "vec"))):
-        return "vec"
+    if (symbolp(ty) or stringp(ty)):
+        s = (str(ty) if symbolp(ty) else string_downcase(ty))
+        if al_truthy(xav_air_vec_ty_p(s)):
+            return "unknown"
+        else:
+            return s
+    elif (pairp(ty) and
+        al_num_eq(xav_list_len(ty), 3) and
+        (al_equal(xav_air_id(head(ty)), "v") or al_equal(xav_air_id(head(ty)), "vec")) and
+        al_truthy(xav_air_ty_in_p(xav_air_id(nth(1, ty)), "scalar")) and
+        al_truthy(fixnump(nth(2, ty))) and
+        (nth(2, ty) > 0)):
+        return ("vec:" + xav_air_id(nth(1, ty)) + ":" + str(nth(2, ty)))
     else:
         return "unknown"
 
@@ -1258,6 +1265,7 @@ def xav_air_op_rows() -> list[Any]:
         ["l.hl.set", 1, 1, True],
         ["l.i64.to.ptr", 1, 1, True],
         ["l.icache.flush", 2, 2, True],
+        ["l.isa", 0, 4, True],
         ["l.le", 2, 2, None],
         ["l.lt", 2, 2, None],
         ["l.load", 3, 3, None],
@@ -1324,6 +1332,11 @@ def xav_air_op_rows() -> list[Any]:
         ["v.max", 2, 2, None],
         ["v.div", 2, 2, None],
         ["v.sqrt", 1, 1, None],
+        ["v.sdot", 3, 3, None],
+        ["v.f16.widen", 2, 2, None],
+        ["v.f16.narrow", 2, 2, None],
+        ["l.f16.widen", 1, 1, None],
+        ["l.f16.narrow", 1, 1, None],
         ["v.or", 2, 2, None],
         ["v.and", 2, 2, None],
         ["v.xor", 2, 2, None],
@@ -1428,9 +1441,9 @@ def xav_air_tc_slot_row(name: str, rows: list[Any]) -> Any:
     else:
         return xav_air_tc_slot_row(name, tail(rows))
 
-# Static builtin closure names: every xa-builtin-info entry with a closure label (src/xa_comp_analysis.aln, the
-# ffi-* and shm-ring-* builtins included) plus the xa-air-l-builtin-sym-p helper tables (src/xa_air_lower.aln);
-# every entry is a 0-capture runtime closure taking and returning tagged vals.
+# Static builtin closure names, covering every xa-builtin-info entry (src/xa_comp_mac.aln) whose closure label
+# xa-air-rt-bclo-table (src/xa_air_rt_link.aln) defines, plus the xa-air-l-builtin-sym-p helper tables
+# (src/xa_air_lower.aln); every entry is a 0-capture runtime closure taking and returning tagged vals.
 def xav_air_builtin_clo_names() -> XaiStrList:
     return [
         "*",
@@ -1458,6 +1471,8 @@ def xav_air_builtin_clo_names() -> XaiStrList:
         "__xa_str_range_eq",
         "__xa_str_range_to_str",
         "__xa_str_range_to_sym",
+        "adler32-combine",
+        "adler32-update",
         "append",
         "append-file",
         "apply",
@@ -1474,6 +1489,7 @@ def xav_air_builtin_clo_names() -> XaiStrList:
         "bytes-f64be-at",
         "bytes-find-byte",
         "bytes-find-byte-in",
+        "bytes-find-html-special",
         "bytes-find-json-special",
         "bytes-find-non-ascii",
         "bytes-i64-at",
@@ -1505,6 +1521,8 @@ def xav_air_builtin_clo_names() -> XaiStrList:
         "char-code-at",
         "cli-args",
         "cons",
+        "crc32-ieee-str",
+        "crc32-ieee-u8-vec",
         "crc32c-str",
         "crc32c-u8-vec",
         "del",
@@ -1512,6 +1530,9 @@ def xav_air_builtin_clo_names() -> XaiStrList:
         "eq",
         "equal",
         "error",
+        "f16-bits->f32",
+        "f32->f16-bits",
+        "f32-fma",
         "f32-vec-add",
         "f32-vec-dot",
         "f32-vec-from-list",
@@ -1529,6 +1550,7 @@ def xav_air_builtin_clo_names() -> XaiStrList:
         "f64->bits",
         "f64->int",
         "f64->str",
+        "f64-fma",
         "f64-vec-add",
         "f64-vec-axpy",
         "f64-vec-dot",
@@ -1810,7 +1832,69 @@ def xav_air_builtin_clo_names() -> XaiStrList:
         "xa-jit-sandbox-isolated",
         "xa-jit-sandbox-stats",
         "xa-try",
-        "xa-write-elf-raw"
+        "xa-write-elf-raw",
+        "bytes-crc32c",
+        "bytes-from-tvec",
+        "bytes-to-f32-vec",
+        "bytes-to-f64-vec",
+        "bytes-to-i32-vec",
+        "bytes-to-i64-vec",
+        "f16-bits->f32",
+        "f32->f16-bits",
+        "f32-fma",
+        "f64-fma",
+        "f32-beam-search",
+        "f32-beam-step",
+        "f32-vec-dot-at",
+        "f32-vec-dot-batch",
+        "f32-vec-dot-rows",
+        "f32-vec-rng-select",
+        "f64-beam-merge",
+        "f64-beam-pop",
+        "f64-beam-reset",
+        "f64-beam-sort",
+        "f64-vec-dot-sel",
+        "f64-vec-filter-sel",
+        "f64-vec-mask-dot",
+        "f64-vec-mask-filter",
+        "f64-vec-mul-add1",
+        "f64-vec-scatter-add",
+        "f64-vec-scatter-add2",
+        "fd-mmap-read-f32-vec",
+        "fd-mmap-read-i32-vec",
+        "i32-vec-filter-range",
+        "i32-vec-filter-sel",
+        "i32-vec-hist",
+        "i32-vec-mask-range",
+        "i32-vec-pack-cond",
+        "i64-vec-count-distinct-sel",
+        "i64-vec-ecc",
+        "i64-vec-hash-sum",
+        "i64-vec-ntt",
+        "i64-vec-pqmul",
+        "i64-vec-radix-part8",
+        "u8-vec-adc-rows",
+        "u8-vec-blit-2d",
+        "u8-vec-copy",
+        "u8-vec-copy-str-2d",
+        "u8-vec-fill",
+        "u8-vec-hamming-rows",
+        "u8-vec-set-u16",
+        "u8-vec-set-u32",
+        "u8-vec-set-u56",
+        "u8-vec-u16-at",
+        "u8-vec-u32-at",
+        "u8-vec-u56-at",
+        "uring-close",
+        "uring-open",
+        "uring-ring-pread-u8",
+        "uring-ring-pwrite-sync",
+        "vec-append",
+        "vec-drop",
+        "vec-push",
+        "vec-sub",
+        "vec-tail",
+        "vec-take"
     ]
 
 # Build a string lookup set from a list of names.
@@ -1828,30 +1912,45 @@ def xav_air_bi_alias_p(cn: str) -> bool:
 def xav_air_var_opnd_p(x) -> bool:
     return (symbolp(x) and (al_bool((not (x is None))) and al_bool((not al_eq(x, True)))))
 
-# Canonical AIR value types: the scalars of xa-air-scalar-type-bytes plus "vec", which xav-air-type-str folds every
-# (v ELEM LANES) SIMD type to.
+# Recognize canonical lane-typed vectors, excluding malformed vector type forms.
+# local
+def xav_air_vec_ty_p(ty) -> bool:
+    return (xav_str_starts_with_p(ty, "vec:") if stringp(ty) else None)
+
+# Canonical AIR value types: scalar machine types, boxed values, pointers and lane-typed vectors.
 def xav_air_valid_ty_p(ty) -> bool:
     return (
-        stringp(ty) and
         (
-            al_equal(ty, "val") or
-            (
-                al_equal(ty, "ptr") or
-                (
-                    al_equal(ty, "i64") or
-                    (
-                        al_equal(ty, "i32") or
-                        (
-                            al_equal(ty, "i16") or
-                            (
-                                al_equal(ty, "i8") or
-                                (al_equal(ty, "b1") or (al_equal(ty, "f64") or (al_equal(ty, "f32") or al_equal(ty, "vec"))))
+            True
+            if al_equal(ty, "val")
+            else (
+                True
+                if al_equal(ty, "ptr")
+                else (
+                    True
+                    if al_equal(ty, "i64")
+                    else (
+                        True
+                        if al_equal(ty, "i32")
+                        else (
+                            True
+                            if al_equal(ty, "i16")
+                            else (
+                                True
+                                if al_equal(ty, "i8")
+                                else (
+                                    True
+                                    if al_equal(ty, "b1")
+                                    else (True if al_equal(ty, "f64") else (True if al_equal(ty, "f32") else xav_air_vec_ty_p(ty)))
+                                )
                             )
                         )
                     )
                 )
             )
         )
+        if stringp(ty)
+        else None
     )
 
 # Unboxed raw integer types i8..i64 (xa-air-v-raw-int-type-p).
@@ -1877,6 +1976,8 @@ def xav_air_bitcast_bytes(ty) -> int:
 def xav_air_ty_in_p(ty, cls: str) -> bool:
     if (not stringp(ty)):
         return None
+    elif al_equal(cls, "vec"):
+        return xav_air_vec_ty_p(ty)
     elif al_equal(cls, "raw-int"):
         return xav_air_raw_int_ty_p(ty)
     elif al_equal(cls, "float"):
@@ -2378,7 +2479,7 @@ def xav_air_mem_value_err(dsts: XaiStrPairList, op: str, mty: str, rem, val_ty: 
     if al_truthy(xav_air_mem_load_op_p(op)):
         if (not (pairp(dsts) and (tail(dsts) is None))):
             return (op + " requires exactly 1 destination")
-        elif (al_equal(op, "v.load") and (not al_equal(d0, "vec"))):
+        elif (al_equal(op, "v.load") and (not al_truthy(xav_air_vec_ty_p(d0)))):
             return "v.load must produce a vec destination"
         elif (not al_equal(d0, mty)):
             return (op + " destination type " + xav_air_ty_name(d0) + " mismatches (type " + mty + ")")
@@ -2410,7 +2511,7 @@ def xav_air_mem_value_err(dsts: XaiStrPairList, op: str, mty: str, rem, val_ty: 
         return al_or(
             xav_air_no_dst_err(dsts, op),
             lambda: al_or(
-                (None if al_equal(mty, "vec") else "v.store (type T) must be a vector type"),
+                (None if al_truthy(xav_air_vec_ty_p(mty)) else "v.store (type T) must be a vector type"),
                 lambda: xav_air_opnd_in_err(xav_air_nth_opnd(rem, 2), "vec", val_ty, "v.store value")
             )
         )
@@ -2874,8 +2975,50 @@ def xav_air_h_typing_err(dsts: XaiStrPairList, op: str, args, val_ty: XaiStrStrM
     else:
         return None
 
-# Typing of the SIMD ops (xa-air-v-check-inst-typing) with every (v ELEM LANES) type folded to "vec": vector
-# operands and destinations, scalar lanes in and out, and an i64 movemask; no lane is ever a val or ptr.
+# Check the mixed-shape signed dot and binary16 forms without relying on a compiler-side type check.
+# local
+def xav_air_fpx_typing_err(dsts: XaiStrPairList, op: str, args, val_ty: XaiStrStrMap) -> str | None:
+    a = xav_air_nth_opnd(args, 0)
+    b = xav_air_nth_opnd(args, 1)
+    ty = xav_air_opnd_ty(b, val_ty)
+    if al_equal(op, "l.f16.widen"):
+        return al_or(xav_air_dst1_err(dsts, "f32", op), lambda: xav_air_opnd_in_err(a, "i64", val_ty, op))
+    elif al_equal(op, "l.f16.narrow"):
+        return al_or(xav_air_dst1_err(dsts, "i64", op), lambda: xav_air_opnd_in_err(a, "f32", val_ty, op))
+    elif al_equal(op, "v.f16.widen"):
+        return al_or(
+            xav_air_dst1_err(dsts, "vec:f32:4", op),
+            lambda: al_or(
+                xav_air_opnd_in_err(a, "vec:i16:8", val_ty, op),
+                lambda: (
+                    None
+                    if (al_truthy(xav_air_int_imm_p(b)) and
+                        al_num_eq(xav_list_len(b), 2) and
+                        (al_equal(nth(1, b), 0) or al_equal(nth(1, b), 1)))
+                    else "v.f16.widen requires an (i 0) or (i 1) half selector"
+                )
+            )
+        )
+    elif al_equal(op, "v.f16.narrow"):
+        return al_or(
+            xav_air_dst1_err(dsts, "vec:i16:8", op),
+            lambda: xav_air_opnds_in_err(args, "vec:f32:4", val_ty, op, 0)
+        )
+    else:
+        return al_or(
+            xav_air_dst1_err(dsts, "vec:i32:4", op),
+            lambda: al_or(
+                xav_air_opnd_in_err(a, "vec:i32:4", val_ty, op),
+                lambda: (
+                    None
+                    if ((al_equal(ty, "vec:i16:8") or al_equal(ty, "vec:i8:16")) and
+                        al_equal(ty, xav_air_opnd_ty(xav_air_nth_opnd(args, 2), val_ty)))
+                    else "v.sdot requires matching i8x16 or i16x8 operands"
+                )
+            )
+        )
+
+# Typing of the SIMD ops: vector operands and destinations, scalar lanes in and out, and an i64 movemask.
 def xav_air_v_typing_err(dsts: XaiStrPairList, op: str, args, val_ty: XaiStrStrMap) -> str | None:
     mty = xav_air_lead_ty(args)
     rem = xav_air_after_ty(args)
@@ -2913,7 +3056,8 @@ def xav_air_v_typing_err(dsts: XaiStrPairList, op: str, args, val_ty: XaiStrStrM
             lambda: xav_air_opnd_in_err(xav_air_nth_opnd(rem, 0), "vec", val_ty, "v.movemask operand")
         )
     elif al_equal(op, "v.extract"):
-        if (not (stringp(mty) and (al_equal(mty, "vec") or al_truthy(xav_air_ty_in_p(mty, "scalar"))))):
+        if (not (stringp(mty) and
+            (al_truthy(xav_air_vec_ty_p(mty)) or al_truthy(xav_air_ty_in_p(mty, "scalar"))))):
             return "v.extract needs a leading lane or vector (type T)"
         elif (not (pairp(dsts) and (tail(dsts) is None) and al_equal(d0, mty))):
             return "v.extract needs one destination of its (type T)"
@@ -3086,6 +3230,12 @@ def xav_air_op_typing_err(dsts: XaiStrPairList, op: str, args, val_ty: XaiStrStr
             xav_air_h_typing_err(dsts, op, args, val_ty),
             lambda: xav_air_clo_new_err(args, val_ty, sigm, bclos)
         )
+    elif (al_equal(op, "v.sdot") or
+        al_equal(op, "v.f16.widen") or
+        al_equal(op, "v.f16.narrow") or
+        al_equal(op, "l.f16.widen") or
+        al_equal(op, "l.f16.narrow")):
+        return xav_air_fpx_typing_err(dsts, op, args, val_ty)
     elif al_truthy(xav_air_op_family_p(op, "v.")):
         return xav_air_v_typing_err(dsts, op, args, val_ty)
     elif al_truthy(xav_air_op_family_p(op, "h.")):
@@ -3902,9 +4052,17 @@ def xav_air_verify_mod_opts(mod_form, allow_empty: bool):
                 if (ok_g is None):
                     return (None, err_g, 0)
                 else:
-                    return xav_air_verify_fns_loop(fns, fn_eff_map, 0, [
-                        xav_air_build_op_map(xav_air_op_rows(), {}),
-                        sigm,
-                        xav_air_build_str_set(xav_air_builtin_clo_names(), {})
-                    ])
+                    ok_f, msg_f, nf = xav_air_verify_fns_loop(fns, fn_eff_map, 0, [
+    xav_air_build_op_map(xav_air_op_rows(), {}),
+    sigm,
+    xav_air_build_str_set(xav_air_builtin_clo_names(), {})
+])
+                    if (ok_f is None):
+                        return (None, msg_f, nf)
+                    else:
+                        ok_a, msg_a = xav_t2_check_air_abi_mod(mod_form)
+                        if (ok_a is None):
+                            return (None, msg_a, nf)
+                        else:
+                            return (True, "OK", nf)
 

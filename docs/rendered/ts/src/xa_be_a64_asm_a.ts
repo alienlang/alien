@@ -1265,6 +1265,7 @@ export function xaBeA64PeepKillsGprP(ins: unknown, d: unknown): unknown {
     case sym("mrs-cntvct"):
     case sym("mrs-tpidr"):
     case sym("mrs-ctr-el0"):
+    case sym("mrs-sysreg"):
     case sym("fmov-xd"):
     case sym("fmov-xs"):
     case sym("fcvtzs-xd"):
@@ -1349,6 +1350,7 @@ export function xaBeA64PeepKillsGprP(ins: unknown, d: unknown): unknown {
     case sym("umulh"):
     case sym("sdiv"):
     case sym("udiv"):
+    case sym("udiv32"):
     case sym("lslv"):
     case sym("lsrv"):
     case sym("asrv"):
@@ -1477,6 +1479,7 @@ export function xaBeA64PeepFoldMovOp(d: unknown, s: unknown, ins1: unknown): unk
     case sym("umulh"):
     case sym("sdiv"):
     case sym("udiv"):
+    case sym("udiv32"):
     case sym("lslv"):
     case sym("lsrv"):
     case sym("asrv"):
@@ -1621,6 +1624,7 @@ export function xaBeA64PeepNotReadsGprP(ins: unknown, d: unknown): unknown {
     case sym("umulh"):
     case sym("sdiv"):
     case sym("udiv"):
+    case sym("udiv32"):
     case sym("lslv"):
     case sym("lsrv"):
     case sym("asrv"):
@@ -2382,6 +2386,7 @@ export function xaBeA64PeepCopyProp(ins: unknown, copyM: unknown): unknown {
       case sym("umulh"):
       case sym("sdiv"):
       case sym("udiv"):
+      case sym("udiv32"):
       case sym("lslv"):
       case sym("lsrv"):
       case sym("asrv"):
@@ -3068,6 +3073,7 @@ export function xaBeA64PeepSingleGprDefP(op: unknown): unknown {
     case sym("umulh"):
     case sym("sdiv"):
     case sym("udiv"):
+    case sym("udiv32"):
     case sym("madd"):
     case sym("msub"):
     case sym("and-bm"):
@@ -3299,74 +3305,77 @@ export function xaBeA64PeepRtSvP(lbl: unknown): unknown {
                                     (
                                       al_equal(lbl, "rt_b_bytes_skip_ws") ||
                                       (
-                                        al_equal(lbl, "rt_b_bytes_scan_atom") ||
+                                        al_equal(lbl, "rt_b_bytes_find_html_special") ||
                                         (
-                                          al_equal(lbl, "rt_b_bytes_find_byte") ||
+                                          al_equal(lbl, "rt_b_bytes_scan_atom") ||
                                           (
-                                            al_equal(lbl, "rt_b_map_get") ||
+                                            al_equal(lbl, "rt_b_bytes_find_byte") ||
                                             (
-                                              al_equal(lbl, "rt_b_map_put") ||
+                                              al_equal(lbl, "rt_b_map_get") ||
                                               (
-                                                al_equal(lbl, "rt_b_map_get_raw") ||
+                                                al_equal(lbl, "rt_b_map_put") ||
                                                 (
-                                                  al_equal(lbl, "rt_b_map_get_sym_raw") ||
+                                                  al_equal(lbl, "rt_b_map_get_raw") ||
                                                   (
-                                                    al_equal(lbl, "rt_b_map_has") ||
+                                                    al_equal(lbl, "rt_b_map_get_sym_raw") ||
                                                     (
-                                                      al_equal(lbl, "rt_b_map_del") ||
+                                                      al_equal(lbl, "rt_b_map_has") ||
                                                       (
-                                                        al_equal(lbl, "rt_b_map_keys") ||
+                                                        al_equal(lbl, "rt_b_map_del") ||
                                                         (
-                                                          al_equal(lbl, "rt_b_make_map") ||
+                                                          al_equal(lbl, "rt_b_map_keys") ||
                                                           (
-                                                            al_equal(lbl, "rt_b_reverse") ||
+                                                            al_equal(lbl, "rt_b_make_map") ||
                                                             (
-                                                              al_equal(lbl, "rt_b_substring") ||
+                                                              al_equal(lbl, "rt_b_reverse") ||
                                                               (
-                                                                al_equal(lbl, "rt_b_lt") ||
+                                                                al_equal(lbl, "rt_b_substring") ||
                                                                 (
-                                                                  al_equal(lbl, "rt_b_gt") ||
+                                                                  al_equal(lbl, "rt_b_lt") ||
                                                                   (
-                                                                    al_equal(lbl, "rt_b_le") ||
+                                                                    al_equal(lbl, "rt_b_gt") ||
                                                                     (
-                                                                      al_equal(lbl, "rt_b_ge") ||
+                                                                      al_equal(lbl, "rt_b_le") ||
                                                                       (
-                                                                        al_equal(lbl, "rt_b_num_eq") ||
+                                                                        al_equal(lbl, "rt_b_ge") ||
                                                                         (
-                                                                          al_equal(lbl, "rt_b_char_code_at") ||
+                                                                          al_equal(lbl, "rt_b_num_eq") ||
                                                                           (
-                                                                            al_equal(lbl, "rt_b_char_code") ||
+                                                                            al_equal(lbl, "rt_b_char_code_at") ||
                                                                             (
-                                                                              al_equal(lbl, "rt_b_int") ||
+                                                                              al_equal(lbl, "rt_b_char_code") ||
                                                                               (
-                                                                                al_equal(lbl, "rt_b_string_ref") ||
+                                                                                al_equal(lbl, "rt_b_int") ||
                                                                                 (
-                                                                                  al_equal(lbl, "rt_b_car") ||
+                                                                                  al_equal(lbl, "rt_b_string_ref") ||
                                                                                   (
-                                                                                    al_equal(lbl, "rt_b_cdr") ||
+                                                                                    al_equal(lbl, "rt_b_car") ||
                                                                                     (
-                                                                                      al_equal(lbl, "rt_b_bytes_concat") ||
+                                                                                      al_equal(lbl, "rt_b_cdr") ||
                                                                                       (
-                                                                                        al_equal(lbl, "rt_b_string_append") ||
+                                                                                        al_equal(lbl, "rt_b_bytes_concat") ||
                                                                                         (
-                                                                                          al_equal(lbl, "rt_b_string_downcase") ||
+                                                                                          al_equal(lbl, "rt_b_string_append") ||
                                                                                           (
-                                                                                            al_equal(lbl, "rt_b_format_sexp") ||
+                                                                                            al_equal(lbl, "rt_b_string_downcase") ||
                                                                                             (
-                                                                                              al_equal(lbl, "rt_b_str") ||
+                                                                                              al_equal(lbl, "rt_b_format_sexp") ||
                                                                                               (
-                                                                                                al_equal(lbl, "rt_b_sym") ||
+                                                                                                al_equal(lbl, "rt_b_str") ||
                                                                                                 (
-                                                                                                  al_equal(lbl, "rt_b_len") ||
+                                                                                                  al_equal(lbl, "rt_b_sym") ||
                                                                                                   (
-                                                                                                    al_equal(lbl, "rt_b_length") ||
+                                                                                                    al_equal(lbl, "rt_b_len") ||
                                                                                                     (
-                                                                                                      al_equal(lbl, "rt_b_nth") ||
+                                                                                                      al_equal(lbl, "rt_b_length") ||
                                                                                                       (
-                                                                                                        al_equal(lbl, "rt_b_elt") ||
+                                                                                                        al_equal(lbl, "rt_b_nth") ||
                                                                                                         (
-                                                                                                          al_equal(lbl, "rt_b_member") ||
-                                                                                                          (al_equal(lbl, "rt_b_append") || (al_equal(lbl, "rt_b_assoc") || al_equal(lbl, "rt_b_put")))
+                                                                                                          al_equal(lbl, "rt_b_elt") ||
+                                                                                                          (
+                                                                                                            al_equal(lbl, "rt_b_member") ||
+                                                                                                            (al_equal(lbl, "rt_b_append") || (al_equal(lbl, "rt_b_assoc") || al_equal(lbl, "rt_b_put")))
+                                                                                                          )
                                                                                                         )
                                                                                                       )
                                                                                                     )
@@ -3617,6 +3626,7 @@ export function xaBeA64PeepFpdStep(ins: unknown, fpd: unknown, env: unknown, ssm
     case sym("umulh"):
     case sym("sdiv"):
     case sym("udiv"):
+    case sym("udiv32"):
     case sym("lslv"):
     case sym("lsrv"):
     case sym("asrv"):
@@ -3645,6 +3655,7 @@ export function xaBeA64PeepFpdStep(ins: unknown, fpd: unknown, env: unknown, ssm
     case sym("mrs-cntvct"):
     case sym("mrs-tpidr"):
     case sym("mrs-ctr-el0"):
+    case sym("mrs-sysreg"):
     case sym("stlxr-x"):
     case sym("stlxr-w"):
     case sym("stlxr-h"):
@@ -3725,6 +3736,8 @@ export function xaBeA64PeepFpdStep(ins: unknown, fpd: unknown, env: unknown, ssm
     }
     case sym("bl"):
     case sym("blr"):
+    case sym("hvc"):
+    case sym("smc"):
     {
       if (al_truthy(esc)) {
         return (fpd | 262143n);
@@ -3781,13 +3794,19 @@ export function xaBeA64PeepFpdStep(ins: unknown, fpd: unknown, env: unknown, ssm
     case sym("dmb-ishld"):
     case sym("dmb-ish"):
     case sym("dsb-ish"):
+    case sym("dsb-ishst"):
     case sym("dsb-sy"):
     case sym("isb"):
+    case sym("wfi"):
     case sym("yield"):
     case sym("clrex"):
     case sym("dc-cvau"):
+    case sym("dc-cvac"):
+    case sym("dc-civac"):
+    case sym("dc-ivac"):
     case sym("ic-ivau"):
     case sym("msr-tpidr"):
+    case sym("msr-sysreg"):
     case sym("cmp-r"):
     case sym("cmp-r-lsl"):
     case sym("cmp-r-lsr"):
@@ -3829,6 +3848,12 @@ export function xaBeA64PeepFpdStep(ins: unknown, fpd: unknown, env: unknown, ssm
     case sym("fmov-sx"):
     case sym("fcvt-ds"):
     case sym("fcvt-sd"):
+    case sym("fcvt-sh"):
+    case sym("fcvt-hs"):
+    case sym("v-fcvtl-h"):
+    case sym("v-fcvtl2-h"):
+    case sym("v-fcvtn-h"):
+    case sym("v-fcvtn2-h"):
     case sym("ldr-d"):
     case sym("ldur-d"):
     case sym("ldr-s"):
@@ -3856,6 +3881,7 @@ export function xaBeA64PeepFpdStep(ins: unknown, fpd: unknown, env: unknown, ssm
     case sym("v-fdiv"):
     case sym("v-fsqrt"):
     case sym("v-fmla"):
+    case sym("v-fmls"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
     case sym("v-orr"):
@@ -3867,10 +3893,22 @@ export function xaBeA64PeepFpdStep(ins: unknown, fpd: unknown, env: unknown, ssm
     case sym("v-fcvtl2"):
     case sym("v-sxtl"):
     case sym("v-rev32"):
+    case sym("v-sha1c"):
+    case sym("v-sha1p"):
+    case sym("v-sha1m"):
+    case sym("v-sha1su0"):
+    case sym("v-sha1h"):
+    case sym("v-sha1su1"):
     case sym("v-sha256h"):
     case sym("v-sha256h2"):
     case sym("v-sha256su0"):
     case sym("v-sha256su1"):
+    case sym("v-smull-h8"):
+    case sym("v-smull2-h8"):
+    case sym("v-smull-s4"):
+    case sym("v-smull2-s4"):
+    case sym("v-addp-s4"):
+    case sym("v-saddlp-s4"):
     case sym("v-ushr"):
     case sym("v-usra"):
     case sym("v-addv"):
@@ -4052,6 +4090,7 @@ export function xaBeA64PeepFpdEscapeP(ins: unknown, fpd: unknown): unknown {
     }
     case sym("adr-str-x"):
     case sym("msr-tpidr"):
+    case sym("msr-sysreg"):
     {
       return xaBeA64PeepFpdSrcP(nth(1n, ins), fpd);
     }
@@ -4224,6 +4263,7 @@ function xaBeA64PeepFpdMayDeriveP(xs: unknown, ssm: unknown): unknown {
       case sym("mrs-cntvct"):
       case sym("mrs-tpidr"):
       case sym("mrs-ctr-el0"):
+      case sym("mrs-sysreg"):
       case sym("ldr-x"):
       case sym("ldur-x"):
       case sym("ldr-w"):
@@ -4269,6 +4309,8 @@ function xaBeA64PeepFpdMayDeriveP(xs: unknown, ssm: unknown): unknown {
       case sym("bl"):
       case sym("blr"):
       case sym("svc"):
+      case sym("hvc"):
+      case sym("smc"):
       case sym("str-d"):
       case sym("stur-d"):
       case sym("str-s"):
@@ -4296,11 +4338,16 @@ function xaBeA64PeepFpdMayDeriveP(xs: unknown, ssm: unknown): unknown {
       case sym("dmb-ishld"):
       case sym("dmb-ish"):
       case sym("dsb-ish"):
+      case sym("dsb-ishst"):
       case sym("dsb-sy"):
       case sym("isb"):
+      case sym("wfi"):
       case sym("yield"):
       case sym("clrex"):
       case sym("dc-cvau"):
+      case sym("dc-cvac"):
+      case sym("dc-civac"):
+      case sym("dc-ivac"):
       case sym("ic-ivau"):
       case sym("cmp-r"):
       case sym("cmp-r-lsl"):
@@ -4340,6 +4387,12 @@ function xaBeA64PeepFpdMayDeriveP(xs: unknown, ssm: unknown): unknown {
       case sym("fmov-ss"):
       case sym("fcvt-ds"):
       case sym("fcvt-sd"):
+      case sym("fcvt-sh"):
+      case sym("fcvt-hs"):
+      case sym("v-fcvtl-h"):
+      case sym("v-fcvtl2-h"):
+      case sym("v-fcvtn-h"):
+      case sym("v-fcvtn2-h"):
       case sym("ldr-d"):
       case sym("ldur-d"):
       case sym("ldr-s"):
@@ -4367,6 +4420,7 @@ function xaBeA64PeepFpdMayDeriveP(xs: unknown, ssm: unknown): unknown {
       case sym("v-fdiv"):
       case sym("v-fsqrt"):
       case sym("v-fmla"):
+      case sym("v-fmls"):
       case sym("v-fcmeq"):
       case sym("v-fcmgt"):
       case sym("v-orr"):
@@ -4378,10 +4432,22 @@ function xaBeA64PeepFpdMayDeriveP(xs: unknown, ssm: unknown): unknown {
       case sym("v-fcvtl2"):
       case sym("v-sxtl"):
       case sym("v-rev32"):
+      case sym("v-sha1c"):
+      case sym("v-sha1p"):
+      case sym("v-sha1m"):
+      case sym("v-sha1su0"):
+      case sym("v-sha1h"):
+      case sym("v-sha1su1"):
       case sym("v-sha256h"):
       case sym("v-sha256h2"):
       case sym("v-sha256su0"):
       case sym("v-sha256su1"):
+      case sym("v-smull-h8"):
+      case sym("v-smull2-h8"):
+      case sym("v-smull-s4"):
+      case sym("v-smull2-s4"):
+      case sym("v-addp-s4"):
+      case sym("v-saddlp-s4"):
       case sym("v-ushr"):
       case sym("v-usra"):
       case sym("v-addv"):
@@ -4470,6 +4536,7 @@ function xaBeA64PeepFpdMayDeriveP(xs: unknown, ssm: unknown): unknown {
       case sym("umulh"):
       case sym("sdiv"):
       case sym("udiv"):
+      case sym("udiv32"):
       case sym("lslv"):
       case sym("lsrv"):
       case sym("asrv"):
@@ -4566,6 +4633,7 @@ function xaBeA64PeepFpdMayDeriveP(xs: unknown, ssm: unknown): unknown {
       }
       case sym("adr-str-x"):
       case sym("msr-tpidr"):
+      case sym("msr-sysreg"):
       {
         if ((head(tail(ins)) === 29n)) {
           return true;

@@ -963,19 +963,19 @@ xac_unsupported_sec_flags_err(Opts, Mode) ->
         end
     end.
 
-%% Reject compiler flags (--caps, --check-contracts, --no-typecheck, -O2, --shake, --profile, --trace) unsupported by
+%% Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, or AArch64 -O2/--acr) unsupported by
 %% XAO linker mode (AIR XAO7 objects for x86-64 or aarch64-linux).
 % -spec xac_unsupported_xao_flags_err(xac_opts(), string()) -> any().
 xac_unsupported_xao_flags_err(Opts, Mode) ->
     SecErr = xac_unsupported_sec_flags_err(Opts, Mode),
     case (not (SecErr =:= nil orelse SecErr =:= [])) of
         true -> SecErr;
-        false -> case al_truthy(maps:get("no-typecheck", Opts, nil)) of
-            true -> (Mode ++ " does not support --no-typecheck");
-            false -> case al_truthy(maps:get("strict-types", Opts, nil)) of
-                true -> (Mode ++ " does not support --strict-types");
-                false -> case al_truthy(maps:get("o2", Opts, nil)) of
-                    true -> (Mode ++ " does not support -O2");
+        false -> case (al_truthy(maps:get("o2", Opts, nil)) andalso al_truthy(xac_a64_target_p(Opts))) of
+            true -> (Mode ++ " does not support -O2 for aarch64-linux yet");
+            false -> case (al_truthy(maps:get("acr", Opts, nil)) andalso al_truthy(xac_a64_target_p(Opts))) of
+                true -> (Mode ++ " does not support --acr for aarch64-linux yet");
+                false -> case (al_truthy(maps:get("acr", Opts, nil)) andalso al_truthy(maps:get("acr-rt-qos", Opts, nil))) of
+                    true -> (Mode ++ " does not support --acr-rt-qos");
                     false -> case al_truthy(maps:get("shake", Opts, nil)) of
                         true -> (Mode ++ " does not support --shake");
                         false -> case al_truthy(maps:get("profile", Opts, nil)) of
@@ -1708,110 +1708,119 @@ xac_do_jit_sandboxed(Opts, SelfDir, SafeJit, T0) ->
         end
     end.
 
-%% Handle --jit-aln: validate the target (x86-64, or aarch64-linux through qemu off-host), then route
-%% --sandbox/--safe-jit to the sandboxed driver or bundle imports and invoke direct in-process JIT.
+%% Handle --jit-aln: validate the target (x86-64, or aarch64-linux through qemu off-host), then route --sandbox/--safe-jit to the
+%% sandboxed driver or direct JIT; --fp-contract=fast is rejected for every JIT mode (no JIT frontend stamps it; off is its behavior).
 % !caps: (!io !fs !exec !try)
 % -spec xac_do_jit(xac_opts(), string(), integer()) -> integer().
 xac_do_jit(Opts, SelfDir, T0) ->
     SafeJit = (not al_null(maps:get("safe-jit", Opts, nil))),
     Sandbox = (not al_null(maps:get("sandbox", Opts, nil))),
     A64 = xac_a64_target_p(Opts),
-    case (not al_null(maps:get("bench", Opts, nil))) of
-        true -> xac_err_opts(Opts, "jit", "--jit-aln does not support --bench", 1, T0);
-        false -> case al_truthy(maps:get("profile", Opts, nil)) of
-            true -> xac_err_opts(Opts, "jit", "--jit-aln does not support --profile / --profile-json", 1, T0);
-            false -> case (not al_null(maps:get("trace", Opts, nil))) of
-                true -> xac_err_opts(Opts, "jit", "--jit-aln does not support --trace", 1, T0);
-                false -> case al_truthy(maps:get("format-program", Opts, nil)) of
-                    true -> xac_err_opts(Opts, "jit", "--jit-aln does not support --format-program", 1, T0);
-                    false -> case (al_truthy(A64) andalso al_truthy(SafeJit) andalso (not al_truthy(xac_jit_host_a64_p()))) of
-                        true -> xac_err_opts(
-                            Opts,
-                            "jit",
-                            "--jit-aln --target aarch64-linux --safe-jit requires a native aarch64 host (seccomp-bpf is unsupported under qemu-aarch64; use --sandbox for Tier-1 in-process sandboxing)",
-                            1,
-                            T0
-                        );
-                        false -> case (al_truthy(SafeJit) orelse al_truthy(Sandbox)) of
-                            true -> xac_do_jit_sandboxed(Opts, SelfDir, SafeJit, T0);
-                            false -> SecErr = xac_unsupported_sec_flags_err(Opts, "--jit-aln"),
-                            case (not (SecErr =:= nil orelse SecErr =:= [])) of
-                                true -> xac_err_opts(Opts, "jit", SecErr, 1, T0);
-                                false ->
-                                    JitPath = maps:get("jit-aln", Opts, nil),
-                                    case (not al_truthy(xac_regular_file_p(JitPath))) of
-                                        true -> xac_err_opts(Opts, "jit", ("JIT input file not found: " ++ JitPath), 1, T0);
-                                        false ->
-                                            xac_let_ok_with(
-                                                e(xac_err_opts(Opts, "jit", e, 1, T0)),
-                                                (runner(xac_jit_resolve_runner(Opts, SelfDir)))(),
-                                                xac_let_tagged(
+    case (maps:get("fp-contract", Opts, nil) =:= "fast") of
+        true -> xac_err_opts(
+            Opts,
+            "jit",
+            "--jit-aln does not support --fp-contract=fast (including --sandbox, --safe-jit, and --target aarch64-linux); use --fp-contract=off, or compile an ELF, XAO, or object build",
+            1,
+            T0
+        );
+        false -> case (not al_null(maps:get("bench", Opts, nil))) of
+            true -> xac_err_opts(Opts, "jit", "--jit-aln does not support --bench", 1, T0);
+            false -> case al_truthy(maps:get("profile", Opts, nil)) of
+                true -> xac_err_opts(Opts, "jit", "--jit-aln does not support --profile / --profile-json", 1, T0);
+                false -> case (not al_null(maps:get("trace", Opts, nil))) of
+                    true -> xac_err_opts(Opts, "jit", "--jit-aln does not support --trace", 1, T0);
+                    false -> case al_truthy(maps:get("format-program", Opts, nil)) of
+                        true -> xac_err_opts(Opts, "jit", "--jit-aln does not support --format-program", 1, T0);
+                        false -> case (al_truthy(A64) andalso al_truthy(SafeJit) andalso (not al_truthy(xac_jit_host_a64_p()))) of
+                            true -> xac_err_opts(
+                                Opts,
+                                "jit",
+                                "--jit-aln --target aarch64-linux --safe-jit requires a native aarch64 host (seccomp-bpf is unsupported under qemu-aarch64; use --sandbox for Tier-1 in-process sandboxing)",
+                                1,
+                                T0
+                            );
+                            false -> case (al_truthy(SafeJit) orelse al_truthy(Sandbox)) of
+                                true -> xac_do_jit_sandboxed(Opts, SelfDir, SafeJit, T0);
+                                false -> SecErr = xac_unsupported_sec_flags_err(Opts, "--jit-aln"),
+                                case (not (SecErr =:= nil orelse SecErr =:= [])) of
+                                    true -> xac_err_opts(Opts, "jit", SecErr, 1, T0);
+                                    false ->
+                                        JitPath = maps:get("jit-aln", Opts, nil),
+                                        case (not al_truthy(xac_regular_file_p(JitPath))) of
+                                            true -> xac_err_opts(Opts, "jit", ("JIT input file not found: " ++ JitPath), 1, T0);
+                                            false ->
+                                                xac_let_ok_with(
                                                     e(xac_err_opts(Opts, "jit", e, 1, T0)),
-                                                    bundled,
-                                                    'bundled-path',
-                                                    bpair,
-                                                    xac_prepare_bundled_file_ex(Opts, JitPath, nil, SelfDir, runner),
-                                                    begin
-                                                        Mac = xac_macro_compile_input(Opts, runner, 'bundled-path', bpair),
-                                                        Mpair = case (al_car(Mac) =:= expanded) of
-                                                            true -> al_cdr(Mac);
-                                                            false -> nil
-                                                        end,
-                                                        WorkPath = case al_truthy(Mpair) of
-                                                            true -> al_cdr(Mpair);
-                                                            false -> 'bundled-path'
-                                                        end,
-                                                        Compiler = al_cdr(runner),
-                                                        RunFn = maps:get("run", Opts, nil),
-                                                        Base0 = (al_car(runner) ++ case al_truthy(maps:get("no-typecheck", Opts, nil)) of
-                                                        true -> [Compiler, "--no-typecheck", "--jit-aln", WorkPath];
-                                                        false -> case al_truthy(maps:get("strict-types", Opts, nil)) of
-                                                            true -> [Compiler, "--strict-types", "--jit-aln", WorkPath];
-                                                            false -> [Compiler, "--jit-aln", WorkPath]
+                                                    (runner(xac_jit_resolve_runner(Opts, SelfDir)))(),
+                                                    xac_let_tagged(
+                                                        e(xac_err_opts(Opts, "jit", e, 1, T0)),
+                                                        bundled,
+                                                        'bundled-path',
+                                                        bpair,
+                                                        xac_prepare_bundled_file_ex(Opts, JitPath, nil, SelfDir, runner),
+                                                        begin
+                                                            Mac = xac_macro_compile_input(Opts, runner, 'bundled-path', bpair),
+                                                            Mpair = case (al_car(Mac) =:= expanded) of
+                                                                true -> al_cdr(Mac);
+                                                                false -> nil
+                                                            end,
+                                                            WorkPath = case al_truthy(Mpair) of
+                                                                true -> al_cdr(Mpair);
+                                                                false -> 'bundled-path'
+                                                            end,
+                                                            Compiler = al_cdr(runner),
+                                                            RunFn = maps:get("run", Opts, nil),
+                                                            Base0 = (al_car(runner) ++ case al_truthy(maps:get("no-typecheck", Opts, nil)) of
+                                                            true -> [Compiler, "--no-typecheck", "--jit-aln", WorkPath];
+                                                            false -> case al_truthy(maps:get("strict-types", Opts, nil)) of
+                                                                true -> [Compiler, "--strict-types", "--jit-aln", WorkPath];
+                                                                false -> [Compiler, "--jit-aln", WorkPath]
+                                                            end
+                                                        end),
+                                                            Base1 = case (RunFn =:= nil orelse RunFn =:= []) of
+                                                                true -> Base0;
+                                                                false -> (Base0 ++ ["--call", RunFn])
+                                                            end,
+                                                            Cmd = xac_append_run_flags(Base1, Opts),
+                                                            Ex = sys_exec(Cmd, ""),
+                                                            Rc = al_nth(0, Ex),
+                                                            Out = al_nth(1, Ex),
+                                                            Err = al_nth(2, Ex),
+                                                            Nrc = xac_norm_rc(Rc),
+                                                            xac_cleanup_mac(Mpair),
+                                                            xac_cleanup_bundle(bpair),
+                                                            case al_truthy(maps:get("json", Opts, nil)) of
+                                                                true ->
+                                                                    case (Rc =:= 0) of
+                                                                        true ->
+                                                                            print(
+                                                                                bytes_concat(
+                                                                                    [
+                                                                                        "{\"ok\":true,\"stage\":\"jit\",\"file\":",
+                                                                                        xac_json_str(JitPath),
+                                                                                        ",\"stdout\":",
+                                                                                        xac_json_str(Out),
+                                                                                        ",\"stderr\":",
+                                                                                        xac_json_str(Err),
+                                                                                        ",\"rc\":0,\"ms\":",
+                                                                                        xac_format_ms((sys_time_ns() - T0)),
+                                                                                        "}"
+                                                                                    ]
+                                                                                )
+                                                                            ),
+                                                                            0;
+                                                                        false -> xac_emit_json_err("jit", xac_pick_err_msg(Out, Err, "JIT execution failed"), Nrc, T0)
+                                                                    end;
+                                                                false ->
+                                                                    xac_forward_io(Out, Err),
+                                                                    Nrc
+                                                            end
                                                         end
-                                                    end),
-                                                        Base1 = case (RunFn =:= nil orelse RunFn =:= []) of
-                                                            true -> Base0;
-                                                            false -> (Base0 ++ ["--call", RunFn])
-                                                        end,
-                                                        Cmd = xac_append_run_flags(Base1, Opts),
-                                                        Ex = sys_exec(Cmd, ""),
-                                                        Rc = al_nth(0, Ex),
-                                                        Out = al_nth(1, Ex),
-                                                        Err = al_nth(2, Ex),
-                                                        Nrc = xac_norm_rc(Rc),
-                                                        xac_cleanup_mac(Mpair),
-                                                        xac_cleanup_bundle(bpair),
-                                                        case al_truthy(maps:get("json", Opts, nil)) of
-                                                            true ->
-                                                                case (Rc =:= 0) of
-                                                                    true ->
-                                                                        print(
-                                                                            bytes_concat(
-                                                                                [
-                                                                                    "{\"ok\":true,\"stage\":\"jit\",\"file\":",
-                                                                                    xac_json_str(JitPath),
-                                                                                    ",\"stdout\":",
-                                                                                    xac_json_str(Out),
-                                                                                    ",\"stderr\":",
-                                                                                    xac_json_str(Err),
-                                                                                    ",\"rc\":0,\"ms\":",
-                                                                                    xac_format_ms((sys_time_ns() - T0)),
-                                                                                    "}"
-                                                                                ]
-                                                                            )
-                                                                        ),
-                                                                        0;
-                                                                    false -> xac_emit_json_err("jit", xac_pick_err_msg(Out, Err, "JIT execution failed"), Nrc, T0)
-                                                                end;
-                                                            false ->
-                                                                xac_forward_io(Out, Err),
-                                                                Nrc
-                                                        end
-                                                    end
+                                                    )
                                                 )
-                                            )
-                                    end
+                                        end
+                                end
                             end
                         end
                     end

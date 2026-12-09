@@ -178,15 +178,15 @@ def xar_cpp_sanitize_comment_loop(s, i, n, seg, is_block, acc):
         elif (al_num_eq(cc, 63) and (al_wrap((i + 1)) < n) and al_num_eq(al_at(s, al_wrap((i + 1))), 63)):
             return xar_cpp_sanitize_comment_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), is_block, cons("? ", xar_cge_flush(s, seg, i, acc)))
         elif (al_truthy(is_block) and
-            al_num_eq(cc, 42) and
             (al_wrap((i + 1)) < n) and
-            al_num_eq(al_at(s, al_wrap((i + 1))), 47)):
-            return xar_cpp_sanitize_comment_loop(s, al_wrap((i + 2)), n, al_wrap((i + 2)), is_block, cons("* /", xar_cge_flush(s, seg, i, acc)))
-        elif (al_truthy(is_block) and
-            al_num_eq(cc, 47) and
-            (al_wrap((i + 1)) < n) and
-            al_num_eq(al_at(s, al_wrap((i + 1))), 42)):
-            return xar_cpp_sanitize_comment_loop(s, al_wrap((i + 2)), n, al_wrap((i + 2)), is_block, cons("/ *", xar_cge_flush(s, seg, i, acc)))
+            al_truthy((
+                lambda d:
+                    (
+                        (al_bool(al_num_eq(cc, 42)) and al_bool(al_num_eq(d, 47))) or
+                        (al_bool(al_num_eq(cc, 47)) and al_bool(al_num_eq(d, 42)))
+                    )
+            )(al_at(s, al_wrap((i + 1)))))):
+            return xar_cpp_sanitize_comment_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), is_block, cons(" ", xar_cge_flush(s, seg, al_wrap((i + 1)), acc)))
         elif (al_num_eq(cc, 226) and
             (al_wrap((i + 2)) < n) and
             al_num_eq(al_at(s, al_wrap((i + 1))), 128) and
@@ -407,6 +407,10 @@ def xar_cpp_helper_names() -> XarStrlist:
         "al_mod",
         "al_shl",
         "al_shr",
+        "al_f64_fma",
+        "al_f32_fma",
+        "al_f16_widen",
+        "al_f16_narrow",
         "al_fx_add",
         "al_fx_sub",
         "al_fx_mul",
@@ -3262,6 +3266,7 @@ def xar_cpp_render_builtin_expr(expr, env, stbl):
             al_bool((not al_truthy(xar_cpp_special_head_p(hn)))) and
             al_bool((not (xar_env_rmap(env).get(hn) is None)))
         )(xar_cpp_render_user_call(hn, args, env, stbl)),
+        xar_fpx_builtin_p(hn)(xar_cpp_m_call((xar_fpx_helper(hn, n, "cpp") + "("), ")", args, env, stbl)),
         (al_equal(hn, "quote"))((xar_cpp_render_quote(head(args)) if pairp(args) else "nullptr")),
         (al_equal(hn, "quasiquote"))(
             (

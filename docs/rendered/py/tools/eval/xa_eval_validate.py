@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 144 fns, 0 structs | 18 effectful]
+# [Alien pure view (python) | 149 fns, 0 structs | 18 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1588,6 +1588,90 @@ def xae_mac_tag_forms(xs, in_pg, stk):
     else:
         return cons(cons(in_pg, xs), stk)
 
+# Splices every proper `progn` nested in forms the macro expander walks, as the compiler's walker splices each progn
+# it reaches (`__xam_tl`); only a top-level progn mentioning a macro of the current wave enters it (a user progn that
+# mentions none stays one top-level expression, see `xae-chk-top-progn-decls`).
+def xae_mac_flat_progns(xs, acc):
+    if (not pairp(xs)):
+        return reverse(acc)
+    elif (al_equal(xae_top_head(head(xs)), "progn") and al_truthy(xae_proper_list_p(head(xs)))):
+        return xae_mac_flat_progns(append(tail(head(xs)), tail(xs)), acc)
+    else:
+        return xae_mac_flat_progns(tail(xs), cons(head(xs), acc))
+
+# Top-level-only declaration heads: one directly inside a top-level progn that is no macro-expansion container is
+# compiled as a call of that unbound name (a top-level user function of the same name is called instead).
+def xae_progn_decl_head_p(hn: str, defs: XaeStrSet) -> bool:
+    return (
+        al_bool((not (hn in defs))) and
+        (
+            al_equal(hn, "def") or
+            (
+                al_equal(hn, "def-") or
+                (
+                    al_equal(hn, "defun") or
+                    (
+                        al_equal(hn, "defun-local") or
+                        (
+                            al_equal(hn, "struct") or
+                            (
+                                al_equal(hn, "defstruct") or
+                                (
+                                    al_equal(hn, "data") or
+                                    (
+                                        al_equal(hn, "type") or
+                                        (al_equal(hn, "export") or (al_equal(hn, "extern-c") or al_equal(hn, "export-c")))
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Names of the top-level definitions among `forms` (module-wrapped ones included), lowercased.
+def xae_top_def_names(forms, acc: XaeStrSet) -> XaeStrSet:
+    if (not pairp(forms)):
+        return acc
+    else:
+        f = xae_unwrap_mod_top(head(forms))
+        nm = (
+            xae_def_hdr_name(head(tail(f)))
+            if (al_truthy(xae_impl_def_head_p((head(f) if pairp(f) else None))) and pairp(tail(f)))
+            else None
+        )
+        return xae_top_def_names(tail(forms), (map_put(acc, string_downcase(str(nm)), True) if (symbolp(nm) and (not (nm is None))) else acc))
+
+# Rejects a declaration inside a user-written top-level or module-level `(progn ...)` left after macro expansion. The
+# compiler splices a progn only when its macro expander walks it (it mentions a macro); any other progn is one
+# top-level expression, so `(progn (def f () 1))` fails with `Unbound variable: def` instead of defining `f`.
+def xae_chk_top_progn_decls(forms, defs: XaeStrSet) -> bool:
+    if (not pairp(forms)):
+        return True
+    else:
+        f = xae_unwrap_mod_top(head(forms))
+        if (al_equal(xae_top_head(f), "progn") and al_truthy(xae_proper_list_p(f))):
+            xae_chk_progn_body(tail(f), defs)
+        else:
+            True
+        return xae_chk_top_progn_decls(tail(forms), defs)
+
+# Walks the elements of a non-spliced progn, nested progns included, for a top-level-only declaration head.
+def xae_chk_progn_body(xs, defs: XaeStrSet) -> bool:
+    if (not pairp(xs)):
+        return True
+    else:
+        x = head(xs)
+        hn = xae_top_head(x)
+        if (al_equal(hn, "progn") and al_truthy(xae_proper_list_p(x))):
+            return xae_chk_progn_body(append(tail(x), tail(xs)), defs)
+        elif al_truthy(xae_progn_decl_head_p(hn, defs)):
+            return xae_raise(("Unbound variable: " + hn))
+        else:
+            return xae_chk_progn_body(tail(xs), defs)
+
 # Rejects a user `defmacro`, `trait`, or `impl` inside a top-level or module-level `(progn ...)` with the compiler's
 # diagnostic (`xa-umac-chk-progn-defmacro-loop`); macro-emitted progns are spliced and collected later.
 def xae_mac_chk_progn_defmacro(stk):
@@ -2427,11 +2511,13 @@ def xae_mac_exp_top_loop(todo, mmap, mid, tot, menv, acc, own, cmap):
                     symbolp(head(ef)) and
                     al_equal(string_downcase(str(head(ef))), "progn") and
                     al_truthy(xae_proper_list_p(ef))):
-                    return xae_mac_exp_top_loop(append(tail(ef), rem), mmap, m1, t1, menv, acc, own, cmap)
+                    return xae_mac_exp_top_loop(append(xae_mac_flat_progns(tail(ef), None), rem), mmap, m1, t1, menv, acc, own, cmap)
                 else:
                     return xae_mac_exp_top_loop(cons(ef, rem), mmap, m1, t1, menv, acc, own, cmap)
-            elif (al_equal(hn, "progn") and al_truthy(xae_proper_list_p(f))):
-                return xae_mac_exp_top_loop(append(tail(f), rem), mmap, mid, tot, menv, acc, own, cmap)
+            elif (al_equal(hn, "progn") and
+                al_truthy(xae_proper_list_p(f)) and
+                al_truthy(xae_mac_uses_any([f], mmap))):
+                return xae_mac_exp_top_loop(append(xae_mac_flat_progns(tail(f), None), rem), mmap, mid, tot, menv, acc, own, cmap)
             elif ((al_equal(hn, "impl") or al_equal(hn, "trait")) and
                 al_truthy(xae_proper_list_p(f)) and
                 pairp(tail(f)) and

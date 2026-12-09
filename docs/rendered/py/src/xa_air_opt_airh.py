@@ -332,6 +332,7 @@ def xa_air_opt_h_rt_proven_fact(rtn):
         al_equal(rtn, "rt_b_bytes_skip_json_ws") or
         al_equal(rtn, "rt_b_bytes_find_byte_in") or
         al_equal(rtn, "rt_b_bytes_find_non_ascii") or
+        al_equal(rtn, "rt_b_bytes_find_html_special") or
         al_equal(rtn, "rt_ffi_read_u8") or
         al_equal(rtn, "rt_ffi_read_i64_fx") or
         al_equal(rtn, "rt_ffi_read_i32") or
@@ -402,7 +403,11 @@ def xa_air_opt_h_rt_proven_fact(rtn):
         al_equal(rtn, "rt_b_i32_vec_mask_range") or
         al_equal(rtn, "rt_b_u8_vec_copy_str") or
         al_equal(rtn, "rt_fbip_u8_vec_copy_str") or
-        al_equal(rtn, "rt_b_f64_vec_mask_filter")):
+        al_equal(rtn, "rt_b_f64_vec_mask_filter") or
+        al_equal(rtn, "rt_b_u8_vec_copy_str_2d") or
+        al_equal(rtn, "rt_fbip_u8_vec_copy_str_2d") or
+        al_equal(rtn, "rt_b_u8_vec_blit_2d") or
+        al_equal(rtn, "rt_fbip_u8_vec_blit_2d")):
         return ["kind", "u8-vec"]
     elif (al_equal(rtn, "rt_b_make_map") or
         al_equal(rtn, "rt_b_map_put") or
@@ -3882,28 +3887,34 @@ def xa_air_opt_h_known_clo_local(funcs):
     else:
         return xa_air_opt_h_known_clo_fns(funcs, targets, None)
 
-# Specialize known scalar calls, local closures, IPA HOFs, inlining, and IPA return-value SROA. This is the x86-64 `-O2`
-# M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls (dropping inlined frames from backtraces).
+# Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion.
+# This is the x86-64 `-O2` M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls.
 def xa_air_opt_h_inline_m4b_fns(funcs, data_kinds):
-    return xa_air_ipa_ret_sroa(
-        xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(
-            xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(funcs), data_kinds),
+    return xa_air_w13b_promote_mod(
+        xa_air_ipa_ret_sroa(
+            xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(
+                xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(funcs), data_kinds),
+                data_kinds
+            ), data_kinds),
             data_kinds
-        ), data_kinds),
+        ),
         data_kinds
     )
 
-# Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, and IPA return-value SROA), sharing immutable data.
-# Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an inlined callee never keeps a
-# non-tail direct call, and every frame a runtime backtrace walks through such a call is still there.
+# Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion),
+# sharing immutable data. Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an
+# inlined callee never keeps a non-tail direct call, and every frame a runtime backtrace walks through stays intact.
 def xa_air_opt_h_inline_mod(hmod):
     if (not (pairp(hmod) and al_eq(head(hmod), sym("air-mod")))):
         return hmod
     else:
         funcs = xa_air_mod_funcs(hmod)
         data_kinds = map_put(xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(hmod), {}), sym("keep-frames"), True)
-        nfuns = xa_air_ipa_ret_sroa(
-            xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds), data_kinds),
+        nfuns = xa_air_w13b_promote_mod(
+            xa_air_ipa_ret_sroa(
+                xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds), data_kinds),
+                data_kinds
+            ),
             data_kinds
         )
         if al_eq(nfuns, funcs):
@@ -4050,12 +4061,13 @@ def xa_air_opt_h_term_folded_p(old, new, b: int, nb: int):
     else:
         return xa_air_opt_h_term_folded_p(old, new, al_wrap((b + 1)), nb)
 
-# Applies the per-function AIR-H optimization pipeline across a module's function list.
-def xa_air_opt_h_fns_loop(fns, literals, acc):
+# Applies the per-function AIR-H optimization pipeline across a module's function list: the same SROA, box
+# forwarding (with the H-to-L data kinds `dk`) and tag threading as native lowering (`xa-air-opt-h-fn-dk`).
+def xa_air_opt_h_fns_loop(fns, literals, dk, acc):
     if (fns is None):
         return reverse(acc)
     else:
-        return xa_air_opt_h_fns_loop(tail(fns), literals, cons(xa_air_opt_h_fn_with_literals(xa_air_opt_sroa_fn(head(fns)), literals), acc))
+        return xa_air_opt_h_fns_loop(tail(fns), literals, dk, cons(xa_air_opt_h_fn_dk_lit(head(fns), dk, literals), acc))
 
 # Runs the AIR-H module optimization pipeline: optional inlining, per-function passes, a second inline+cfold
 # round so freshly-folded constants (such as devirted tailcalls now returning a `h.const (data vec_N)` leaf
@@ -4067,7 +4079,7 @@ def xa_air_opt_h_mod_opts(hmod, no_inline_p):
         kinds = xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(hmod), {})
         literals = kinds.get(sym("literal-vecs"))
         hmod1 = (hmod if al_truthy(no_inline_p) else xa_air_opt_h_inline_mod(hmod))
-        fns1 = xa_air_opt_h_fns_loop(xa_air_mod_funcs(hmod1), literals, None)
+        fns1 = xa_air_opt_h_fns_loop(xa_air_mod_funcs(hmod1), literals, xa_air_h2l_build_data_kinds(xa_air_mod_data(hmod1), {}), None)
         hmod2 = (
             hmod1
             if al_truthy(no_inline_p)
@@ -4076,7 +4088,7 @@ def xa_air_opt_h_mod_opts(hmod, no_inline_p):
         fns2 = (
             fns1
             if al_truthy(no_inline_p)
-            else xa_air_opt_h_fns_loop(xa_air_mod_funcs(hmod2), literals, None)
+            else xa_air_opt_h_fns_loop(xa_air_mod_funcs(hmod2), literals, xa_air_h2l_build_data_kinds(xa_air_mod_data(hmod2), {}), None)
         )
         priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(hmod2), "privileged")
         fns = xa_air_l_fix_effects_opts(fns2, priv_p)

@@ -1,6 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_os_boot_test.aln -- End-to-end build, ELF/PVH/Multiboot2, KVM boot, and boot-bench test for AlienOS x86-64
-;;; Usage: PATH=$PWD/build:$PATH build/alien-run --lib-dir lib tests/run_os_boot_test.aln [--no-bench] [WORKDIR [RESULTS_JSON]]
+;;; Usage: PATH=$PWD/build:$PATH build/alien-run --lib-dir lib tests/run_os_boot_test.aln [--require-kvm] [--no-bench]
+;;;        [WORKDIR [RESULTS_JSON]]
+;;; --require-kvm fails closed on every skip (missing /dev/kvm, build tools, readelf, mkfifo, a skipped or disabled
+;;; benchmark arm) except a legitimate host CPU feature skip (`skip-host`, a pre-UMIP host).
 
 (import result :as r)
 (import elf :as elf)
@@ -377,7 +380,7 @@
     (cons "halt" "halt\n")))
 
 ;; A live service writes the log, survives sibling faults, and responds again without restarting.
-(def- fs-first-steps () -> (list (pair str str))
+(def- fs-first-steps ((arch str)) -> (list (pair str str))
   (list
     (cons "fs-status" "fs ready\n")
     (cons "kv-get alpha" "error: kv-svc is not ready\n")
@@ -385,7 +388,7 @@
     (cons "elf-invalid" "elf-invalid ok\n")
     (cons "elf-kv-bounds" "elf-kv-bounds ok\n")
     (cons "elf-start" "kv-svc: ready\nelf-start ok\n")
-    (cons "elf-arch" "elf fault rogue-fault vector=6\nelf-arch ok dirty_traps=3 flag_leaks=0\n")
+    (cons "elf-arch" (cat "elf fault rogue-fault vector=6\n" arch "\n"))
     (cons "elf-pointer-check" "elf-pointer-check ok\n")
     (cons "kv-put alpha persisted across reboot" "kv-put ok\n")
     (cons "fs-put dead remove me" "fs-put ok\n")
@@ -868,7 +871,8 @@
               (out (at res 1))
               (err (at res 2)))
          (cond
-           ((and (fx= rc 0) (s/contains out "MIR-GATE PASS kernel x64=33/33 a64=33/33 user x64=3/3 a64=3/3 export parity=ok"))
+           ((and (fx= rc 0)
+                 (s/contains out "MIR-GATE PASS kernel x64=33/33 a64=33/33 user x64=3/3 a64=3/3 isa=7/7 export parity=ok"))
             (print (s/rstrip-nl out)) "ok")
            ((fx= rc 77)
             (if (fx> (len (s/trim out)) 0)
@@ -919,7 +923,7 @@
   (let ((res (sh/exec-timeout 60 nil argv "")))
     (if (and (fx= (at res 0) 0)
              (s/contains (at res 1)
-               "MIR-GATE PASS kernel x64=33/33 a64=33/33 user x64=3/3 a64=3/3 export parity=ok"))
+               "MIR-GATE PASS kernel x64=33/33 a64=33/33 user x64=3/3 a64=3/3 isa=7/7 export parity=ok"))
       t
       (progn (print-err (cat "FAIL: pristine MIR positive control failed: " (str res))) nil))))
 
@@ -946,30 +950,193 @@
         (sh/rm-rf empty-cwd)
         ok))))
 
-;; Run an independent native alien-ir-verify --strict-unpriv check on one emitted MIR file.
-(def- verify-mir-direct-p ((verifier str) (path str) (want-fns i64)) -> bool (!fs-ro !exec !io)
+;; Run an independent native alien-ir-verify check (strict or non-strict) on one emitted MIR file.
+(def- verify-mir-direct-opts-p ((verifier str) (path str) (strict bool) (want-fns i64)) -> bool (!fs-ro !exec !io)
   (if (not (sh/file-p path))
     (progn (print-err (cat "FAIL: missing emitted MIR file " path)) nil)
-    (let* ((res (sh/exec-timeout 30 nil (list verifier "--strict-unpriv" "--air-file" path) ""))
+    (let* ((argv (if strict (list verifier "--strict-unpriv" "--air-file" path) (list verifier "--air-file" path)))
+           (res (sh/exec-timeout 30 nil argv ""))
            (out (at res 1))
-           (want (cat " mir_fns=" (str want-fns) " mir_insts=")))
-      (if (and (fx= (at res 0) 0) (s/contains out "IR-VERIFY PASS") (s/contains out want))
+           (want (cat " air-file=" path " air_fns=0 mir_fns=" (str want-fns) " mir_insts=")))
+      (if (and (fx= (at res 0) 0) (s/starts-with out "IR-VERIFY PASS (") (s/contains out want))
         t
         (progn (print-err (cat "FAIL: independent MIR verify failed for " path ": " out (at res 2))) nil)))))
 
-;; Independently verify all four emitted MIR dumps without trusting build_boot.aln's own banner.
+;; True when every expected ISA leaf name appears as an xfn_<name> entry in `text`.
+(def- dump-has-all-isa-p ((text str) (names (list str))) -> bool
+  (cond
+    ((null names) t)
+    ((s/contains text (cat "(\"xfn_" (car names) "\"")) (dump-has-all-isa-p text (cdr names)))
+    (t nil)))
+
+;; True when --strict-unpriv rejects a privileged ISA dump with a normal non-zero exit and pinned diagnostic.
+(def- verify-isa-reject-direct-p ((verifier str) (path str)) -> bool (!fs-ro !exec !io)
+  (let* ((res (sh/exec-timeout 30 nil (list verifier "--strict-unpriv" "--air-file" path) ""))
+         (rc (at res 0))
+         (out (at res 1))
+         (both (cat out (at res 2)))
+         (ok (and (fx> rc 0) (not (fx= rc 124)) (fx< rc 128) (not (s/starts-with out "IR-VERIFY PASS ("))
+                  (s/contains both "IR-VERIFY FAIL (")
+                  (s/contains both "forbidden privileged ISA op under --strict-unpriv:"))))
+    (if ok t
+      (progn (print-err (cat "FAIL: independent D4a ISA --strict-unpriv reject failed for " path ": rc="
+                             (str rc) " " both))
+             nil))))
+
+;; Independently verify all four --strict-unpriv MIR dumps plus the dual-gated x86-64-only D4a ISA dump.
 (def- check-mir-independent ((work str)) -> bool (!fs-ro !exec !io)
   (let ((verifier "build/alien-ir-verify"))
     (if (not (sh/exec-p verifier))
       (progn (print-err (cat "FAIL: independent MIR check requires executable " verifier)) nil)
-      (let ((ok (and (verify-mir-direct-p verifier (cat work "/kernel-leaves-x64.mir") 33)
-                     (verify-mir-direct-p verifier (cat work "/kernel-leaves-a64.mir") 33)
-                     (verify-mir-direct-p verifier (cat work "/user-leaves-x64.mir") 3)
-                     (verify-mir-direct-p verifier (cat work "/user-leaves-a64.mir") 3))))
-        (if ok (print "[PASS] independent alien-ir-verify --strict-unpriv (kernel 33/33 + user 3/3 x64 & A64)"))
+      (let* ((ip (cat work "/boot-isa.x64.airdump"))
+             (ia (cat work "/boot-isa.a64.airdump"))
+             (isa-names (list "boot_in8" "boot_out8" "boot_out16" "boot_out32" "boot_rdtsc" "boot_rdmsr" "boot_wrmsr"))
+             (has-isa (and (sh/file-p ip) (dump-has-all-isa-p (read-file ip) isa-names)))
+             (ipass (verify-mir-direct-opts-p verifier ip nil 7))
+             (ok (and (verify-mir-direct-opts-p verifier (cat work "/kernel-leaves-x64.mir") t 33)
+                      (verify-mir-direct-opts-p verifier (cat work "/kernel-leaves-a64.mir") t 33)
+                      (verify-mir-direct-opts-p verifier (cat work "/user-leaves-x64.mir") t 3)
+                      (verify-mir-direct-opts-p verifier (cat work "/user-leaves-a64.mir") t 3)
+                      (if has-isa t
+                        (progn (print-err (cat "FAIL: D4a ISA dump missing one or more expected leaf names: " ip)) nil))
+                      ipass
+                      (verify-isa-reject-direct-p verifier ip)
+                      (if (null (sys-lstat ia)) t
+                        (progn (print-err (cat "FAIL: unexpected boot-isa.a64.airdump: " ia)) nil)))))
+        (if ok
+          (print "[PASS] independent alien-ir-verify (kernel 33/33 + user 3/3 --strict-unpriv x64 & A64; D4a boot-isa 7/7 dual gate)"))
         ok))))
 
-;; Reject a missing verifier, divergent architecture names, invalid instructions and alternate export directives.
+;; Decimal offset of sym in a `name offset` leaf map text, or "" when absent.
+(def- map-off ((m str) (sym str)) -> str
+  (map-off-loop (s/split-lines m) sym))
+
+;; Tail-recursive scan of map lines for an exact first-token match.
+(def- map-off-loop ((lines (list str)) (sym str)) -> str
+  (if (null lines) ""
+    (let ((parts (s/split-ws (car lines))))
+      (if (and (fx= (length parts) 2) (equal (car parts) sym)) (cadr parts) (map-off-loop (cdr lines) sym)))))
+
+;; Writes one executable /bin/sh fake verifier per body.
+(def- write-fake-verifiers ((dir str) (bodies (list str)) (idx i64)) -> (list str) (!fs-ro !fs !exec)
+  (if (null bodies) nil
+    (let ((p (cat dir "/fake-verify-" (str idx))))
+      (write-file p (cat "#!/bin/sh\n" (car bodies) "\n"))
+      (sh/chmod "755" p)
+      (cons p (write-fake-verifiers dir (cdr bodies) (fx+ idx 1))))))
+
+;; Fake verifiers: index 0 is an exact-format control (accepts 33/33 kernel, 3/3 user, 7/7 non-strict ISA,
+;; rejects strict ISA with the privileged-op diagnostic); 1..8 defeat non-anchored PASS checks; 9 accepts
+;; strict ISA; 10 crashes generically on strict ISA without the privileged-op diagnostic; 11 reports wrong
+;; mir_fns=6 on the non-strict ISA check.
+(def- fake-verifiers ((dir str)) -> (list str) (!fs-ro !fs !exec)
+  (let* ((ln "IR-VERIFY PASS (1 ms): air-file=%s air_fns=0 mir_fns=%s mir_insts=7")
+         (fail-isa "IR-VERIFY FAIL (1 ms): %s: [x64-alien-s MIR] xfn_boot_in8@3: forbidden privileged ISA op under --strict-unpriv: 227")
+         (isa-ok (cat "elif [ \"$1\" = \"--air-file\" ]; then\n"
+                      "  case \"$2\" in *boot-isa.x64.airdump) printf '" ln "\\n' \"$2\" \"7\" ;; *) exit 1 ;; esac\n"
+                      "else exit 1; fi"))
+         (ctl (cat "if [ \"$1\" = \"--strict-unpriv\" ]; then\n"
+                   "  case \"$3\" in *boot-isa.x64.airdump) printf '" fail-isa "\\n' \"$3\" >&2; exit 1 ;;\n"
+                   "  *kernel-leaves*) n=33 ;; *) n=3 ;; esac\n"
+                   "  printf '" ln "\\n' \"$3\" \"$n\"\n"
+                   isa-ok))
+         (accept-isa-strict (cat "if [ \"$1\" = \"--strict-unpriv\" ]; then\n"
+                                 "  case \"$3\" in *boot-isa.x64.airdump) n=7 ;; *kernel-leaves*) n=33 ;; *) n=3 ;; esac\n"
+                                 "  printf '" ln "\\n' \"$3\" \"$n\"\n"
+                                 isa-ok))
+         (crash-isa-strict (cat "if [ \"$1\" = \"--strict-unpriv\" ]; then\n"
+                                "  case \"$3\" in *boot-isa.x64.airdump) printf 'crash\\n' >&2; exit 1 ;;\n"
+                                "  *kernel-leaves*) n=33 ;; *) n=3 ;; esac\n"
+                                "  printf '" ln "\\n' \"$3\" \"$n\"\n"
+                                isa-ok))
+         (bad-isa-count (cat "if [ \"$1\" = \"--strict-unpriv\" ]; then\n"
+                             "  case \"$3\" in *boot-isa.x64.airdump) printf '" fail-isa "\\n' \"$3\" >&2; exit 1 ;;\n"
+                             "  *kernel-leaves*) n=33 ;; *) n=3 ;; esac\n"
+                             "  printf '" ln "\\n' \"$3\" \"$n\"\n"
+                             "elif [ \"$1\" = \"--air-file\" ]; then\n"
+                             "  case \"$2\" in *boot-isa.x64.airdump) printf '" ln "\\n' \"$2\" \"6\" ;; *) exit 1 ;; esac\n"
+                             "else exit 1; fi"))
+         (hdr "case \"$3\" in *kernel-leaves*) n=33;; *) n=3;; esac\n")
+         (arg " \"$3\" \"$n\""))
+    (write-fake-verifiers dir
+      (list ctl
+            (cat hdr "printf '" ln "\\n'" arg " >&2")
+            (cat hdr "printf ' " ln "\\n'" arg)
+            (cat hdr "printf '" ln "\\n' \"$3\" \"$((n - 1))\"")
+            (cat hdr "printf '" (s/replace-all ln "file=%s" "file=%s.x") "\\n'" arg)
+            (cat hdr "printf '" ln "\\n'" arg "; exit 1")
+            (cat hdr "printf 'note\\n" ln "\\n'" arg)
+            (cat hdr "printf '" ln " extra\\n'" arg)
+            (cat hdr "printf '" ln "'" arg)
+            accept-isa-strict
+            crash-isa-strict
+            bad-isa-count)
+      0)))
+
+;; The exact-format fake verifier passes the gate, and every malformed or ISA-bypassing verifier is rejected.
+(def- fake-verifier-cases-p ((argv (list str)) (fixture str)) -> bool (!fs-ro !fs !exec !io)
+  (let ((fakes (fake-verifiers fixture)))
+    (and (pristine-mir-control-p (append argv (list (car fakes))))
+         (reject-fakes-p argv (list (nth 1 fakes) (nth 2 fakes) (nth 3 fakes) (nth 4 fakes)
+                                    (nth 5 fakes) (nth 6 fakes) (nth 7 fakes) (nth 8 fakes)))
+         (reject-command-p (append argv (list (nth 9 fakes))) 1
+           "D4a ISA MIR --strict-unpriv did not report privileged-op rejection")
+         (reject-command-p (append argv (list (nth 10 fakes))) 1
+           "D4a ISA MIR --strict-unpriv did not report privileged-op rejection")
+         (reject-command-p (append argv (list (nth 11 fakes))) 1
+           "MIR rejected D4a ISA x86-64"))))
+
+;; Tail-recursive rejection check over the malformed fake verifiers.
+(def- reject-fakes-p ((argv (list str)) (fakes (list str))) -> bool (!fs-ro !exec !io)
+  (or (null fakes)
+      (and (reject-command-p (append argv (list (car fakes))) 1 "MIR --strict-unpriv rejected")
+           (reject-fakes-p argv (cdr fakes)))))
+
+;; Leaf-map tampering: missing, renamed, unordered, leading-zero and out-of-blob maps fail map parity, and a map
+;; offset that disagrees with an export's `.set` alias fails wrapper parity.
+(def- map-negative-cases-p ((argv (list str)) (fixture str)) -> bool (!fs-ro !fs !exec !io)
+  (let* ((km (cat fixture "/kernel-leaves.elf.map"))
+         (um (cat fixture "/user-leaves.elf.map"))
+         (m (read-file km))
+         (ipc (cat "\nboot_ipc " (map-off m "boot_ipc") "\n"))
+         (mint (cat "\nboot_mint " (map-off m "boot_mint")))
+         (rev (cat "\nboot_revoke " (map-off m "boot_revoke") "\n"))
+         (ipc-n (or (s/parse-uint (map-off m "boot_ipc")) 0))
+         (mp "leaf map parity"))
+    (and (reject-mir-edit-p argv km "" mp)
+         (reject-mir-edit-p argv km (s/replace-all m "\nboot_ipc " "\nboot_ipX ") mp)
+         (reject-mir-edit-p argv km (s/replace-all m (cat mint rev) (cat (sub rev 0 (fx- (len rev) 1)) mint "\n")) mp)
+         (reject-mir-edit-p argv km (s/replace-all m ipc (s/replace-all ipc " " " 0")) mp)
+         (reject-mir-edit-p argv km (cat m "boot_blk_read8k 99999999\n") mp)
+         (reject-mir-edit-p argv km (s/replace-all m ipc (cat "\nboot_ipc " (str (fx+ ipc-n 1)) "\n")) "wrapper export parity")
+         (reject-mir-edit-p argv um (s/replace-all (read-file um) "user_key " "user_kex ") mp))))
+
+;; Negative D4a ISA tamper checks: dump, map, wrapper, blob, and unexpected A64 dump rejection.
+(def- isa-negative-cases-p ((argv (list str)) (fixture str)) -> bool (!fs-ro !fs !exec !io)
+  (let* ((ix (cat fixture "/boot-isa.x64.airdump"))
+         (ia (cat fixture "/boot-isa.a64.airdump"))
+         (im (cat fixture "/boot-isa.elf.map"))
+         (iw (cat fixture "/boot-isa.S"))
+         (ielf (cat fixture "/boot-isa.elf"))
+         (ok1 (and (reject-mir-edit-p argv ix (s/replace-all (read-file ix) "xfn_boot_in8" "xfn_boot_in9")
+                     "D4a ISA MIR dump")
+                   (reject-mir-edit-p argv ix "" "D4a ISA MIR dump")
+                   (reject-mir-edit-p argv im "" "leaf map parity")
+                   (reject-mir-edit-p argv im (s/replace-all (read-file im) "boot_rdtsc " "boot_rdtsc 0")
+                     "leaf map parity")
+                   (reject-mir-edit-p argv iw (s/replace-all (read-file iw) ".set boot_rdtsc, boot_isa+"
+                                                ".set boot_rdtsc, boot_isa+9999")
+                     "wrapper export parity")
+                   (reject-mir-edit-p argv iw (cat (read-file iw) ".globl rogue_isa\n.set rogue_isa, boot_isa+0\n")
+                     "wrapper export parity")
+                   (reject-mir-edit-p argv ielf (sub (read-file ielf) 0 64) "wrapper export parity"))))
+    (write-file ia "(xa-air-a64-mir-dump \"bad\" nil nil ())\n")
+    (let ((ok2 (reject-command-p argv 1 "unexpected boot-isa.a64.airdump")))
+      (sys-unlink ia)
+      (and ok1 ok2))))
+
+;; Reject a missing verifier, divergent architecture names, invalid instructions, alternate export directives,
+;; tampered leaf maps, tampered D4a ISA artifacts and fake verifiers whose PASS line is not anchored.
 (def- mir-negative-cases-p ((work str) (fixture str) (arun str)) -> bool (!fs-ro !fs !exec !io)
   (let ((argv (list arun "--lib-dir" "lib" (boot-build-script) "--check-mir" fixture))
         (ka64 (cat fixture "/kernel-leaves-a64.mir"))
@@ -979,9 +1146,19 @@
         (x64 (cat fixture "/user-leaves-x64.mir"))
         (wrapper (cat fixture "/user-leaves.S")))
     (and (copy-leaf-files work fixture
-           (list "kernel-leaves.elf" "kernel-leaves.S" "kernel-leaves-x64.mir" "kernel-leaves-a64.mir"
-                 "user-leaves.elf" "user-leaves.S" "user-leaves-x64.mir" "user-leaves-a64.mir"))
+           (list "kernel-leaves.elf" "kernel-leaves.elf.map" "kernel-leaves.S" "kernel-leaves-x64.mir"
+                 "kernel-leaves-a64.mir" "user-leaves.elf" "user-leaves.elf.map" "user-leaves.S" "user-leaves-x64.mir"
+                 "user-leaves-a64.mir" "boot-isa.elf" "boot-isa.elf.map" "boot-isa.S" "boot-isa.x64.airdump"))
          (pristine-mir-control-p argv)
+         (fake-verifier-cases-p argv fixture)
+         (map-negative-cases-p argv fixture)
+         (isa-negative-cases-p argv fixture)
+         (reject-mir-edit-p argv kwrap (s/replace-all (read-file kwrap) "\n.globl boot_ipc\n" "\n.weak boot_ipc\n.globl boot_ipc\n")
+           "wrapper export parity")
+         (reject-mir-edit-p argv kwrap
+           (s/replace-all (read-file kwrap) (cat ".set boot_ipc, boot_leaves+" (map-off (read-file (cat fixture "/kernel-leaves.elf.map")) "boot_ipc") "\n")
+             (cat ".set boot_ipc, boot_leaves+" (map-off (read-file (cat fixture "/kernel-leaves.elf.map")) "boot_mint") "\n"))
+           "wrapper export parity")
          (default-missing-verifier-p fixture arun)
          (reject-command-p (append argv (list (cat fixture "/no-verifier"))) 1 "verifier not found")
          (reject-mir-edit-p argv kx64 (s/replace-all (read-file kx64) "xfn_cap_check" "xfn_cap_check_bad")
@@ -1008,25 +1185,29 @@
       (and (if seed (progn (write-file path "stale\n") t) (null (sys-lstat path)))
            (stale-fixture-files-p fixture (cdr names) seed)))))
 
-;; Block both a middle and the final stale output and seed a dangling symlink to prove order-independent cleanup.
+;; Block both a middle and the final stale output and seed dangling symlinks (one at the user leaf map) to prove
+;; order-independent cleanup of regular files, both leaf maps and links.
 (def- stale-output-negative-p ((fixture str) (arun str)) -> bool (!fs-ro !fs !exec !io)
   (let* ((dir (cat fixture "/stale"))
          (names (list "emitter.aln" "emitter" "kernel-leaves.elf.map" "kernel-leaves-x64.mir"
                       "user-leaves-a64.mir" "guest.o" "kv-svc.elf" "alienos-x64.elf"))
          (mid-blocker (cat dir "/kernel-leaves.S"))
          (end-blocker (cat dir "/boot_probe"))
-         (dangling (cat dir "/kvm_boot")))
+         (dangling (cat dir "/kvm_boot"))
+         (dangling-map (cat dir "/user-leaves.elf.map"))
+         (ln-ok (lambda ((p str)) (fx= (at (sh/exec-timeout 10 nil (list "ln" "-s" "/nonexistent-w161b-target" p) "") 0) 0))))
     (cond
       ((not (and (sh/mkdir-p mid-blocker) (sh/mkdir-p end-blocker) (stale-fixture-files-p dir names t)))
        (print-err "FAIL: cannot set up stale-output fixture") nil)
-      ((not (fx= (at (sh/exec-timeout 10 nil (list "ln" "-s" "/nonexistent-w161b-target" dangling) "") 0) 0))
-       (print-err "FAIL: cannot create dangling symlink in stale-output fixture") nil)
-      ((null (sys-lstat dangling))
+      ((not (and (ln-ok dangling) (ln-ok dangling-map)))
+       (print-err "FAIL: cannot create dangling symlinks in stale-output fixture") nil)
+      ((or (null (sys-lstat dangling)) (null (sys-lstat dangling-map)))
        (print-err "FAIL: dangling symlink missing from sys-lstat before build") nil)
       ((not (reject-command-p (list arun "--lib-dir" "lib" (boot-build-script) dir) 1 "cannot remove stale build output"))
        nil)
-      ((not (and (stale-fixture-files-p dir names nil) (null (sys-lstat dangling))))
-       (print-err "FAIL: rm-stale left stale regular files or dangling symlink behind") nil)
+      ((not (and (stale-fixture-files-p dir names nil) (null (sys-lstat dangling)) (null (sys-lstat dangling-map))
+                 (sh/dir-p mid-blocker) (sh/dir-p end-blocker)))
+       (print-err "FAIL: rm-stale left stale regular files, a leaf map or a dangling symlink behind") nil)
       (t t))))
 
 ;; Exercise fail-closed build paths in a private directory, before any KVM-dependent test.
@@ -1594,17 +1775,6 @@
              (run-user-bench-capture work vmm elf-path "" (vec (car cpus) (cadr cpus) (nth 2 cpus) (nth 3 cpus)) t)
              (progn (print "[SKIP] AlienOS user ELF benchmark: fewer than four allowed CPUs") "ok-skip")))))))
 
-;; Emit final verdict, reporting [PASS-WITH-SKIPS] whenever any optional check was skipped.
-(def- print-final-pass ((readelf-skipped bool) (bench-status str)) -> i64 !io
-  (let ((any-skip (or readelf-skipped (not (equal bench-status "ok")))))
-    (cond
-      ((not any-skip)
-       (print "[PASS] AlienOS x86-64 boot E2E, user ELF and AlienFS, plus cold, warm and user benchmarks ok") 0)
-      ((equal bench-status "disabled")
-       (print "[PASS-WITH-SKIPS] AlienOS x86-64 boot E2E (including user ELF and AlienFS; benchmarks disabled)") 0)
-      (t
-       (print "[PASS-WITH-SKIPS] AlienOS x86-64 boot E2E (core checks ok; see [SKIP] lines for optional items)") 0))))
-
 ;; Compare the backing file after each VM to detect any unintended replay writes or wrong sector encoding.
 (def- check-fs-disk ((disk str) (want str)) -> bool (!fs-ro !io)
   (let ((got (read-file disk)))
@@ -1887,9 +2057,42 @@
         (vec "top host witness" (elf-relocate-page raw p1 8384512) "overlaps a benchmark witness page")
         (vec "file range overflow" (patch-bytes raw (+ p0 8) (s/repeat (bytes-byte 255) 8)) "file range out of bounds")
         (vec "RAM range overflow" (patch-bytes raw (+ p0 40) (s/repeat (bytes-byte 255) 8)) "outside usable 8 MiB RAM")
-        (vec "inconsistent entry" (patch-bytes raw 24 (zero-bytes 8)) "e_entry disagrees")))
+        (vec "inconsistent entry" (patch-bytes raw 24 (zero-bytes 8)) "e_entry disagrees")
+        (vec "PT_TLS segment" (patch-bytes raw p1 (bytes-u32 7)) "PT_INTERP/PT_DYNAMIC/PT_TLS not supported")
+        (vec "executable PT_GNU_STACK" (patch-bytes raw p1 (cat (bytes-u32 1685382481) (bytes-u32 7)))
+             "executable PT_GNU_STACK not supported")
+        (vec "bad ELF64 magic" (patch-bytes raw 0 (bytes-byte 0)) "unsupported or invalid ELF64 header")
+        (vec "zero program headers" (patch-bytes raw 56 (sub (bytes-u32 0) 0 2)) "unsupported or invalid ELF64 header")
+        (vec "program headers out of bounds" (patch-bytes raw 32 (bytes-u64 (len raw))) "program headers out of bounds")
+        (vec "truncated ELF64 header" (sub raw 0 32) "invalid kernel file")))
 
-;; Verify kvm_boot rejects malformed kernel ELF64 segment and note metadata before execution.
+;; Read an unsigned 64-bit little-endian integer (exact) from buf at off.
+(def- u64-le ((buf str) (off i64)) -> int
+  (+ (u32-le buf off) (* (u32-le buf (fx+ off 4)) 4294967296)))
+
+;; Same-page W^X fixtures built from the real RX segment p0: RX bytes [rx, rx+2048) and RW bytes starting at
+;; rx+2048 (NOBITS, then file-backed). #(sh1 sh2) only when the integer page floors of the last RX byte and the
+;; first RW byte are equal, so the loader really sees one 4 KiB page with conflicting W/X; nil otherwise.
+(def- same-page-fixtures ((raw str) (p0 i64) (p1 i64)) -> (? (vec str))
+  (let* ((rx-va (u64-le raw (fx+ p0 16)))
+         (rx-off (u64-le raw (fx+ p0 8)))
+         (rx-last (+ rx-va 2047))
+         (wx-va (+ rx-va 2048))
+         (sh0 (patch-bytes (patch-bytes raw (fx+ p0 32) (bytes-u64 2048)) (fx+ p0 40) (bytes-u64 2048)))
+         (sh1 (patch-all sh0 (list (cons (fx+ p1 4) (bytes-u32 6)) (cons (fx+ p1 8) (bytes-u64 (+ rx-off 2048)))
+                                   (cons (fx+ p1 16) (bytes-u64 wx-va)) (cons (fx+ p1 24) (bytes-u64 wx-va))
+                                   (cons (fx+ p1 32) (bytes-u64 0)) (cons (fx+ p1 40) (bytes-u64 1024)))))
+         (sh2 (patch-all sh1 (list (cons (fx+ p1 32) (bytes-u64 256)) (cons (fx+ p1 40) (bytes-u64 256))))))
+    (if (and (= (- rx-last (mod rx-last 4096)) (- wx-va (mod wx-va 4096))) (= (mod rx-off 4096) (mod rx-va 4096)))
+      (vec sh1 sh2)
+      nil)))
+
+;; Applies a list of (offset . bytes) patches to an image.
+(def- patch-all ((img str) (ps (list pair))) -> str
+  (if (null ps) img (patch-all (patch-bytes img (car (car ps)) (cdr (car ps))) (cdr ps))))
+
+;; kvm_boot rejects malformed kernel ELF64 segment and note metadata with exit 1 before opening any KVM device
+;; (--kvm-dev names a missing device, so a late rejection would exit 77 instead).
 (def- check-vmm-elf-guards ((work str) (elf-path str) (vmm str)) -> bool (!fs-ro !fs !io !exec)
   (let* ((raw (read-file elf-path))
          (phoff (u32-le raw 32))
@@ -1900,64 +2103,57 @@
          (disk (cat work "/elf-guard.img"))
          (scr (cat work "/elf-guard.script"))
          (_ (write-file disk (zero-bytes 65536)))
-         (_ (write-file scr "halt\n")))
-    (if (or (fx< p0 0) (fx< p1 0) (fx< pn 0))
-      (progn (print-err "FAIL: cannot locate PT_LOAD and PT_NOTE headers in kernel ELF") nil)
-      (let* ((note-off (u32-le raw (fx+ pn 8)))
-             (note (sub raw note-off (fx+ note-off 20)))
-             (wide (patch-pvh-note raw pn (cat (patch-bytes note 4 (bytes-u32 8)) (zero-bytes 4))))
-             (unpadded (patch-pvh-note raw pn (cat note (zero-bytes 4) (bytes-u32 1) (zero-bytes 5))))
-             (wx (patch-bytes raw (fx+ p0 4) (bytes-u32 7)))
-             (pa0 (patch-bytes (patch-bytes raw (fx+ p0 16) (zero-bytes 8)) (fx+ p0 24) (zero-bytes 8)))
-             (fgt (patch-bytes raw (fx+ p0 40) (bytes-u32 1)))
-             (ovl (patch-bytes raw p1 (sub raw p0 (fx+ p0 56))))
-             ;; Non-overlapping byte spans [0x100000, 0x100800) RX and [0x100800, 0x100c00) RW sharing page 0x100000.
-             (sh0 (patch-bytes (patch-bytes raw (fx+ p0 32) (cat (bytes-u32 2048) (zero-bytes 4)))
-                    (fx+ p0 40) (cat (bytes-u32 2048) (zero-bytes 4))))
-             (sh1 (patch-bytes
-                    (patch-bytes
-                      (patch-bytes
-                        (patch-bytes
-                          (patch-bytes
-                            (patch-bytes sh0 (fx+ p1 4) (bytes-u32 6))
-                            (fx+ p1 8) (cat (bytes-u32 6144) (zero-bytes 4)))
-                          (fx+ p1 16) (cat (bytes-u32 1050624) (zero-bytes 4)))
-                        (fx+ p1 24) (cat (bytes-u32 1050624) (zero-bytes 4)))
-                      (fx+ p1 32) (zero-bytes 8))
-                    (fx+ p1 40) (cat (bytes-u32 1024) (zero-bytes 4))))
-             ;; Non-overlapping byte spans [0x100000, 0x100800) RX and [0x100800, 0x100900) file-backed RW sharing page 0x100000.
-             (sh2 (patch-bytes (patch-bytes sh1 (fx+ p1 32) (cat (bytes-u32 256) (zero-bytes 4)))
-                    (fx+ p1 40) (cat (bytes-u32 256) (zero-bytes 4))))
-             (no-r (patch-bytes raw (fx+ p0 4) (bytes-u32 1)))
-             (bad-fl (patch-bytes raw (fx+ p0 4) (bytes-u32 21)))
-             ;; p_offset=0x1000 and p_vaddr=0x100000 are both 1 mod 3, isolating the power-of-two guard.
-             (bad-al-pow2 (patch-bytes raw (fx+ p0 48) (cat (bytes-u32 3) (zero-bytes 4))))
-             ;; p_align=8192 is a power of two where p_offset=0x1000 != p_vaddr=0x100000 (mod 8192).
-             (bad-al-cong (patch-bytes raw (fx+ p0 48) (cat (bytes-u32 8192) (zero-bytes 4))))
-             (cases (list (vec "W+X PT_LOAD" wx "writable and executable")
-                          (vec "PA 0 alias" pa0 "outside usable 8 MiB RAM")
-                          (vec "filesz > memsz" fgt "filesz > memsz")
-                          (vec "overlapping PT_LOAD" ovl "overlapping ELF64 PT_LOAD")
-                          (vec "wide PVH entry" wide "no valid Xen PVH")
-                          (vec "missing PT_NOTE padding" unpadded "no valid Xen PVH")
-                          (vec "same-page RX/RW W^X (NOBITS)" sh1 "conflicting W/X share a 4 KiB page")
-                          (vec "same-page RX/RW W^X (file-backed)" sh2 "conflicting W/X share a 4 KiB page")
-                          (vec "missing PF_R" no-r "missing PF_R")
-                          (vec "unsupported p_flags" bad-fl "unsupported flags")
-                          (vec "non-power-of-two p_align" bad-al-pow2 "not a power of two")
-                          (vec "misaligned p_offset/p_vaddr" bad-al-cong "alignment mismatch"))))
-        (check-vmm-elf-cases work vmm disk scr (append cases (extra-elf-cases raw p0 p1)) 0)))))
+         (_ (write-file scr "halt\n"))
+         (same (if (and (fx>= p0 0) (fx>= p1 0)) (same-page-fixtures raw p0 p1) nil)))
+    (cond
+      ((or (fx< p0 0) (fx< p1 0) (fx< pn 0))
+       (print-err "FAIL: cannot locate PT_LOAD and PT_NOTE headers in kernel ELF") nil)
+      ((null same)
+       (print-err "FAIL: same-page W^X fixture precondition violated: RX end and RW start are not on one 4 KiB page")
+       nil)
+      (t
+       (let* ((note-off (u32-le raw (fx+ pn 8)))
+              (note (sub raw note-off (fx+ note-off 20)))
+              (wide (patch-pvh-note raw pn (cat (patch-bytes note 4 (bytes-u32 8)) (zero-bytes 4))))
+              (unpadded (patch-pvh-note raw pn (cat note (zero-bytes 4) (bytes-u32 1) (zero-bytes 5))))
+              (wx (patch-bytes raw (fx+ p0 4) (bytes-u32 7)))
+              (pa0 (patch-bytes (patch-bytes raw (fx+ p0 16) (zero-bytes 8)) (fx+ p0 24) (zero-bytes 8)))
+              (fgt (patch-bytes raw (fx+ p0 40) (bytes-u32 1)))
+              (ovl (patch-bytes raw p1 (sub raw p0 (fx+ p0 56))))
+              (no-r (patch-bytes raw (fx+ p0 4) (bytes-u32 1)))
+              (bad-fl (patch-bytes raw (fx+ p0 4) (bytes-u32 21)))
+              ;; p_offset=0x1000 and p_vaddr=0x100000 are both 1 mod 3, isolating the power-of-two guard.
+              (bad-al-pow2 (patch-bytes raw (fx+ p0 48) (cat (bytes-u32 3) (zero-bytes 4))))
+              ;; p_align=8192 is a power of two where p_offset=0x1000 != p_vaddr=0x100000 (mod 8192).
+              (bad-al-cong (patch-bytes raw (fx+ p0 48) (cat (bytes-u32 8192) (zero-bytes 4))))
+              (cases (list (vec "W+X PT_LOAD" wx "writable and executable")
+                           (vec "PA 0 alias" pa0 "outside usable 8 MiB RAM")
+                           (vec "filesz > memsz" fgt "filesz > memsz")
+                           (vec "overlapping PT_LOAD" ovl "overlapping ELF64 PT_LOAD")
+                           (vec "wide PVH entry" wide "no valid Xen PVH")
+                           (vec "missing PT_NOTE padding" unpadded "no valid Xen PVH")
+                           (vec "same-page RX/RW W^X (NOBITS)" (at same 0) "conflicting W/X share a 4 KiB page")
+                           (vec "same-page RX/RW W^X (file-backed)" (at same 1) "conflicting W/X share a 4 KiB page")
+                           (vec "missing PF_R" no-r "missing PF_R")
+                           (vec "unsupported p_flags" bad-fl "unsupported flags")
+                           (vec "non-power-of-two p_align" bad-al-pow2 "not a power of two")
+                           (vec "misaligned p_offset/p_vaddr" bad-al-cong "alignment mismatch")))
+              (all (append cases (extra-elf-cases raw p0 p1)))
+              (ok (check-vmm-elf-cases work vmm disk scr all (list "--kvm-dev" "/nonexistent/w20-no-kvm") 0)))
+         (if ok (print (cat "[PASS] kvm_boot pre-/dev/kvm ELF64 loader guards: " (str (length all)) "/" (str (length all))
+                            " malformed kernels rejected with rc=1 (never 77)")))
+         ok)))))
 
-;; Run each malformed kernel ELF case through kvm_boot and verify exit 1 with the expected stderr reason.
-(def- check-vmm-elf-cases ((work str) (vmm str) (disk str) (scr str) (cases (list (vec any))) (i i64))
+;; Run each malformed kernel ELF case through kvm_boot (with extra flags) and verify exit 1 and the stderr reason.
+(def- check-vmm-elf-cases ((work str) (vmm str) (disk str) (scr str) (cases (list (vec any))) (flags (list str)) (i i64))
   -> bool (!fs-ro !fs !io !exec)
   (if (null cases) t
     (let* ((c (car cases))
            (bad (cat work "/bad-kernel-" (str i) ".elf"))
            (_ (write-file bad (at c 1)))
-           (r (sh/exec-timeout 15 nil (list vmm "--kernel" bad "--disk" disk "--script" scr) "")))
+           (r (sh/exec-timeout 15 nil (append (list vmm "--kernel" bad "--disk" disk "--script" scr) flags) "")))
       (if (and (fx= (at r 0) 1) (s/contains (at r 2) (at c 2)))
-        (check-vmm-elf-cases work vmm disk scr (cdr cases) (fx+ i 1))
+        (check-vmm-elf-cases work vmm disk scr (cdr cases) flags (fx+ i 1))
         (progn
           (print-err (cat "FAIL: kvm_boot accepted or misreported malformed ELF (" (at c 0) "): rc="
                           (str (at r 0)) " stderr=" (at r 2)))
@@ -1971,13 +2167,90 @@
 
 ;; Exercise parser bounds without ever opening a VM.
 (def- check-vmm-cli-p ((work str) (elf-path str) (vmm str)) -> bool (!fs-ro !exec !io)
-  (let ((base (list vmm "--kernel" elf-path "--disk" (cat work "/elf-guard.img"))))
-    (and (reject-cli-suffixes-p base "Usage:"
-           (list (list "--blk-slot") (list "--blk-slot" "") (list "--blk-slot" "8")
-                 (list "--blk-slot" "-1") (list "--blk-slot" "+1") (list "--blk-slot" " 1")
-                 (list "--blk-slot" "01") (list "--blk-slot" "1junk") (list "--blk-slot" "18446744073709551616")
-                 (list "--blk-slot" "0" "--blk-slot" "1") (list "--script" "--blk-stall")))
-         (reject-command-p (list vmm "--kernel" "" "--disk" (cat work "/elf-guard.img")) 2 "Usage:"))))
+  (let* ((base (list vmm "--kernel" elf-path "--disk" (cat work "/elf-guard.img")))
+         (scr (cat work "/elf-guard.script"))
+         (j (cat work "/cli.json"))
+         (cases (list (list "--blk-slot") (list "--blk-slot" "") (list "--blk-slot" "8")
+                      (list "--blk-slot" "-1") (list "--blk-slot" "+1") (list "--blk-slot" " 1")
+                      (list "--blk-slot" "01") (list "--blk-slot" "1junk") (list "--blk-slot" "18446744073709551616")
+                      (list "--blk-slot" "0" "--blk-slot" "1") (list "--script" "--blk-stall")
+                      (list "--timeout" "5") (list "--script" scr "--timeout") (list "--script" scr "--timeout" "0")
+                      (list "--script" scr "--timeout" "3601") (list "--script" scr "--timeout" "05")
+                      (list "--script" scr "--timeout" "+5") (list "--script" scr "--timeout" "5x")
+                      (list "--script" scr "--timeout" "99999999999999999999") (list "--script" scr "--timeout" "5" "--timeout" "6")
+                      (list "--nosmap" "--nosmap") (list "--noumip" "--noumip") (list "--kvm-dev") (list "--kvm-dev" "")
+                      (list "--kvm-dev" "--nosmap") (list "--kvm-dev" "/a" "--kvm-dev" "/b")
+                      (list "--bench" "--json" j "--nosmap") (list "--bench" "--json" j "--noumip")
+                      (list "--bench-user" "--json" j "--nosmap") (list "--bench-user-fallback" "--json" j "--noumip")
+                      (list "--bogus") (list "positional"))))
+    (and (reject-cli-suffixes-p base "Usage:" cases)
+         (reject-command-p (list vmm "--kernel" "" "--disk" (cat work "/elf-guard.img")) 2 "Usage:")
+         (progn (print (cat "[PASS] kvm_boot strict CLI parsing: " (str (fx+ 1 (length cases))) " bad vectors exit 2 with Usage:"))
+                t))))
+
+;; EXIT_NO_KVM (77): a missing, non-KVM (/dev/null), directory, or FIFO KVM device exits 77 with a [SKIP]
+;; diagnostic in script, interactive and CPUID-mask modes, after the kernel, script and disk were validated.
+(def- check-no-kvm-77-p ((work str) (elf-path str) (vmm str)) -> bool (!fs-ro !fs !exec !io)
+  (let* ((base (list vmm "--kernel" elf-path "--disk" (cat work "/elf-guard.img")))
+         (scr (list "--script" (cat work "/elf-guard.script")))
+         (nk (list "--kvm-dev" "/nonexistent/w20-no-kvm"))
+         (kfifo (cat work "/no-kvm-fifo"))
+         (mk (sh/which "mkfifo"))
+         (_ (if (sys-lstat kfifo) (sys-unlink kfifo)))
+         (made (and mk (fx= (at (sh/exec-timeout 10 nil (list mk kfifo) "") 0) 0)))
+         (cases (append
+                  (list (append base (append scr nk))
+                        (append base (append scr (list "--kvm-dev" "/dev/null")))
+                        (append base (append scr (list "--kvm-dev" work)))
+                        (append base nk)
+                        (append base (append scr (append nk (list "--nosmap" "--noumip" "--timeout" "5")))))
+                  (if made (list (append base (append scr (list "--kvm-dev" kfifo)))) nil)))
+         (why (rc77-loop cases 0)))
+    (if made (sys-unlink kfifo))
+    (if (not made) (print "[SKIP] kvm_boot FIFO --kvm-dev EXIT_NO_KVM(77): mkfifo not found"))
+    (if (fx= (len why) 0)
+      (progn (print (cat "[PASS] kvm_boot EXIT_NO_KVM (77) propagation (missing, /dev/null, dir, FIFO): "
+                         (str (length cases)) "/" (str (length cases)) " unavailable-KVM runs exit 77"))
+             t)
+      (progn (print-err (cat "FAIL: kvm_boot EXIT_NO_KVM propagation: " why)) nil))))
+
+;; Tail-recursive check that each argv exits 77 with a [SKIP] diagnostic (stdin "halt\n" for interactive mode).
+(def- rc77-loop ((cases (list (list str))) (idx i64)) -> str (!fs-ro !exec)
+  (if (null cases) ""
+    (let ((r (sh/exec-timeout 20 nil (car cases) "halt\n")))
+      (if (and (fx= (at r 0) 77) (s/contains (at r 2) "[SKIP] kvm_boot:")) (rc77-loop (cdr cases) (fx+ idx 1))
+        (cat "case " (str idx) " " (str (cdr (car cases))) ": rc=" (str (at r 0)) " err=" (s/trim (at r 2)))))))
+
+;; Kernel, script and disk inputs are regular files opened with O_NONBLOCK and checked before any KVM device: a
+;; FIFO never hangs, and FIFOs, directories and missing paths exit 1. Returns "ok", "skip" (no mkfifo: the FIFO
+;; cases are skipped, the rest still run) or "fail".
+(def- check-input-paths ((work str) (elf-path str) (vmm str)) -> str (!fs-ro !fs !io !exec)
+  (let* ((fifo (cat work "/bad-input-fifo")) (mk (sh/which "mkfifo"))
+         (_ (if (sys-lstat fifo) (sys-unlink fifo)))
+         (made (and mk (fx= (at (sh/exec-timeout 10 nil (list mk fifo) "") 0) 0)))
+         (disk (cat work "/elf-guard.img")) (scr (cat work "/elf-guard.script")) (dir (cat work "/bad-input-dir"))
+         (_ (sh/mkdir-p dir))
+         (f (lambda ((k str) (d str) (s0 str)) (list vmm "--kernel" k "--disk" d "--script" s0 "--kvm-dev" "/nonexistent/w20")))
+         (cases (append (if made (list (cons (f fifo disk scr) "invalid kernel file") (cons (f elf-path disk fifo) "not a regular file")
+                                       (cons (f elf-path fifo scr) "is not a regular file"))
+                          nil)
+                        (list (cons (f dir disk scr) "invalid kernel file") (cons (f (cat dir "/none") disk scr) "open kernel")
+                              (cons (f elf-path disk dir) "not a regular file") (cons (f elf-path disk (cat dir "/none")) "open script")
+                              (cons (f elf-path dir scr) "open disk"))))
+         (why (input-path-loop cases 0)))
+    (if made (sys-unlink fifo))
+    (cond
+      ((fx> (len why) 0) (print-err (cat "FAIL: kvm_boot input path guard: " why)) "fail")
+      (t (print (cat "[PASS] kvm_boot pre-/dev/kvm input paths (O_NONBLOCK regular files): " (str (length cases)) "/"
+                     (str (length cases)) " FIFO/directory/missing kernel, script and disk inputs exit 1"))
+         (if made "ok" (progn (print "[SKIP] kvm_boot FIFO input rejection: mkfifo not found") "skip"))))))
+
+;; Tail-recursive runner over (argv . expected-error) input-path cases.
+(def- input-path-loop ((cases (list pair)) (idx i64)) -> str (!fs-ro !exec)
+  (if (null cases) ""
+    (let ((r (sh/exec-timeout 15 nil (car (car cases)) "")))
+      (if (and (fx= (at r 0) 1) (s/contains (at r 2) (cdr (car cases)))) (input-path-loop (cdr cases) (fx+ idx 1))
+        (cat "case " (str idx) " (want \"" (cdr (car cases)) "\"): rc=" (str (at r 0)) " " (s/trim (at r 2)))))))
 
 ;; Exercise shared I/O bounds and warm restore metadata with no KVM or payload execution.
 (def- check-vmm-policy-p ((work str)) -> bool (!fs-ro !exec !io)
@@ -2103,7 +2376,7 @@
                                "unmodeled port I/O 0x3fd")
                           (vec "unnegotiated packed TX 0x3f8" (patch-bytes raw off (port-probe-code 1016 239))
                                "unmodeled port I/O 0x3f8")))
-             (ports-ok (check-vmm-elf-cases work vmm disk scr cases 0))
+             (ports-ok (check-vmm-elf-cases work vmm disk scr cases nil 0))
              (inter (sh/exec-timeout 30 nil (list vmm "--kernel" elf-path "--disk" disk) "ps\nhalt\n"))
              (inter-ok (and (fx= (at inter 0) 0)
                             (equal (at inter 1) "AlienOS x86-64 blk=ok\nos> ps active=0\nos> halt\n"))))
@@ -2113,120 +2386,262 @@
           (t (print "[PASS] live KVM fail-closed port probes (0x80/0x21/0x3fd/packed-0x3f8) and interactive COM1")
              t))))))
 
-;; Verify live Ring-3 AC/DF witness (dirty_traps > 0, flag_leaks=0) and UMIP sgdt -> #GP when advertised.
-(def- check-live-arch-witness ((work str) (elf-path str) (vmm str)) -> bool (!fs-ro !fs !io !exec)
+;; Expected `elf-arch ok` line for the live CR4 protections (exact dirty_traps=3 flag_leaks=0; umip_vec=13 = #GP).
+(def- arch-line ((smep bool) (smap bool) (umip bool)) -> str
+  (cat "elf-arch ok dirty_traps=3 flag_leaks=0 smep=" (if smep "1" "0") " smap=" (if smap "1" "0")
+       " umip=" (if umip "1" "0") " umip_vec=" (if umip "13" "0")))
+
+;; Golden transcript of `elf-arch` + `elf-rogue umip` for an expected arch line.
+(def- arch-transcript ((line str) (umip bool)) -> str
+  (cat "AlienOS x86-64 blk=ok\nos> elf fault rogue-fault vector=6\n" line "\nos> "
+       (if umip "elf fault rogue-fault vector=13\n" "umip=off\n") "os> halt\n"))
+
+;; Live Ring-3 AC/DF witness (exact dirty_traps=3 flag_leaks=0), host-matching SMEP/SMAP and the UMIP witness
+;; (umip_vec=13 and sgdt -> #GP vector 13). Returns #(status arch-line): a host without the umip flag whose guest
+;; sees no UMIP (umip=0 umip_vec=0, `umip=off`) is the one tolerated `skip-host`.
+(def- check-live-arch-witness ((work str) (elf-path str) (vmm str)) -> (vec any) (!fs-ro !fs !io !exec)
   (let* ((disk (cat work "/arch-witness.img"))
          (script (cat work "/arch-witness.script"))
-         (umip-adv (cpu-has-flag-p "umip"))
-         (umip-want (if umip-adv "elf fault rogue-fault vector=13\n" "umip=off\n"))
+         (host-umip (cpu-has-flag-p "umip"))
          (_ (write-file disk (zero-bytes 65536)))
          (res (exec-kvm vmm elf-path disk script nil "elf-arch\nelf-rogue umip\nhalt\n"))
          (out (at res 1))
-         (want (cat "AlienOS x86-64 blk=ok\nos> elf fault rogue-fault vector=6\n"
-                    "elf-arch ok dirty_traps=3 flag_leaks=0\nos> " umip-want "os> halt\n")))
-    (if (and (fx= (at res 0) 0) (equal out want)
-             (s/contains out "dirty_traps=3") (s/contains out "flag_leaks=0"))
-      (progn
-        (print (cat "[PASS] live Ring-3 AC/DF flag-leak witness (dirty_traps=3 flag_leaks=0) and UMIP ("
-                    (if umip-adv "sgdt -> #GP vector=13" "not advertised") ")"))
-        t)
-      (progn (print-err (cat "FAIL: live Ring-3 AC/DF or UMIP witness: " (str res))) nil))))
+         (umip (or host-umip (s/contains out " umip=1 umip_vec=13\n")))
+         (line (arch-line (cpu-has-flag-p "smep") (cpu-has-flag-p "smap") umip)))
+    (cond
+      ((not (and (fx= (at res 0) 0) (equal out (arch-transcript line umip))))
+       (print-err (cat "FAIL: live Ring-3 AC/DF or UMIP witness (want " (format-sexp line) "): " (str res)))
+       (vec 'fail ""))
+      (umip
+       (print (cat "[PASS] live Ring-3 AC/DF flag-leak witness (dirty_traps=3 flag_leaks=0), host SMEP/SMAP and UMIP"
+                   " (umip=1 umip_vec=13, sgdt -> #GP vector=13): " line))
+       (vec 'pass line))
+      (t
+       (print (cat "[PASS] live Ring-3 AC/DF flag-leak witness (dirty_traps=3 flag_leaks=0) and host SMEP/SMAP: " line))
+       (print "[SKIP] live Ring-3 UMIP witness (sgdt -> #GP vector=13): host CPU lacks umip flag (umip=0 umip_vec=0)")
+       (vec 'skip-host line)))))
 
-;; Keep legacy 64 KiB raw-sector fixtures independent from the new dedicated superblock and log.
-(def- run-elf-fs-vms ((work str) (elf-path str) (vmm str)) -> bool (!fs-ro !fs !io !exec)
+;; Live CPUID-gate negatives: with SMAP masked from the vCPU CPUID the guest boots with CR4.SMAP clear (its CR4-gated
+;; clac never runs), still clears AC/DF on every Ring-3 entry (exact dirty_traps=3 flag_leaks=0) and reports a CPL0
+;; #PF through its IST without a triple fault; with UMIP masked CR4.UMIP stays clear and sgdt is not trapped.
+(def- check-cpuid-masks-p ((work str) (elf-path str) (vmm str) (arch str)) -> bool (!fs-ro !fs !io !exec)
+  (let* ((disk (cat work "/cpuid-mask.img"))
+         (script (cat work "/cpuid-mask.script"))
+         (smep (s/contains arch " smep=1 ")) (smap (s/contains arch " smap=1 ")) (umip (s/contains arch " umip=1 "))
+         (_ (write-file disk (zero-bytes 65536)))
+         (ns (exec-kvm vmm elf-path disk script (list "--nosmap") "elf-arch\nelf-rogue umip\nhalt\n"))
+         (nu (exec-kvm vmm elf-path disk script (list "--noumip") "elf-arch\nelf-rogue umip\nhalt\n"))
+         (pf (exec-kvm vmm elf-path disk script (list "--nosmap") "kfault pf\nhalt\n"))
+         (ns-want (arch-transcript (arch-line smep nil umip) umip))
+         (nu-want (arch-transcript (arch-line smep smap nil) nil))
+         (pf-want "AlienOS x86-64 blk=ok\nos> kernel panic: kernel trap vector=14 error=2 addr=1073750008\n"))
+    (cond
+      ((not (and (fx= (at ns 0) 0) (equal (at ns 1) ns-want)))
+       (print-err (cat "FAIL: --nosmap CPUID gate (want smap=0): " (str ns))) nil)
+      ((not (and (fx= (at nu 0) 0) (equal (at nu 1) nu-want)))
+       (print-err (cat "FAIL: --noumip CPUID gate (want umip=0 umip_vec=0, umip=off): " (str nu))) nil)
+      ((not (and (fx= (at pf 0) 1) (equal (at pf 1) pf-want) (s/contains (at pf 2) "unmodeled port I/O 0xf4")
+                 (not (s/contains (at pf 2) "triple-fault"))))
+       (print-err (cat "FAIL: --nosmap CPL0 #PF on IST1: " (str pf))) nil)
+      (t (print (cat "[PASS] live KVM CPUID gate: masked SMAP boots with smap=0 (no clac), dirty_traps=3 flag_leaks=0,"
+                     " CPL0 #PF on IST1 without a triple fault; masked UMIP gives umip=0 umip_vec=0"))
+         t))))
+
+;; The --script watchdog stops a guest that spins at its entry point (patched to `jmp .`) with exit 1.
+(def- check-watchdog-p ((work str) (elf-path str) (vmm str)) -> bool (!fs-ro !fs !io !exec)
+  (let* ((raw (read-file elf-path))
+         (p0 (find-load-phdr-off raw (u32-le raw 32) 0 (u16-le raw 56) 0 0))
+         (entry (u32-le raw 24))
+         (spin (cat work "/spin-kernel.elf"))
+         (disk (cat work "/watchdog.img")))
+    (if (fx< p0 0) (progn (print-err "FAIL: cannot locate text PT_LOAD for the watchdog fixture") nil)
+      (let* ((off (fx+ (u32-le raw (fx+ p0 8)) (fx- entry (u32-le raw (fx+ p0 16)))))
+             (_ (write-file spin (patch-bytes raw off (cat (bytes-byte 235) (bytes-byte 254)))))
+             (_ (write-file disk (zero-bytes 65536)))
+             (t0 (sys-time-ns))
+             (r (exec-kvm vmm spin disk (cat work "/watchdog.script") (list "--timeout" "1") "halt\n"))
+             (ms (/ (- (sys-time-ns) t0) 1000000)))
+        (if (and (fx= (at r 0) 1) (s/contains (at r 2) "watchdog: guest did not shut down within 1 s") (< ms 10000))
+          (progn (print (cat "[PASS] kvm_boot --script watchdog stops a spinning guest (rc=1 after " (str ms) " ms)"))
+                 (check-watchdog-race-p work spin disk vmm))
+          (progn (print-err (cat "FAIL: kvm_boot --script watchdog: " (str r) " after " (str ms) " ms")) nil))))))
+
+;; LD_PRELOAD shim for check-watchdog-race-p: before the first KVM_RUN syscall it cancels the pending watchdog alarm
+;; and raises SIGALRM synchronously, so the handler runs after vm_run_until's stop check but before the guest entry.
+(def- watchdog-race-shim-src () -> str
+  (cat "#define _GNU_SOURCE\n#include <dlfcn.h>\n#include <linux/kvm.h>\n#include <signal.h>\n#include <stdarg.h>\n"
+       "#include <unistd.h>\nint ioctl(int fd, unsigned long req, ...) {\n"
+       "    static int (*real)(int, unsigned long, ...);\n    static int fired;\n    va_list ap;\n"
+       "    va_start(ap, req);\n    void *arg = va_arg(ap, void *);\n    va_end(ap);\n"
+       "    if (!real) real = (int (*)(int, unsigned long, ...))dlsym(RTLD_NEXT, \"ioctl\");\n"
+       "    if (req == KVM_RUN && !fired) {\n        fired = 1;\n        alarm(0);\n"
+       "        (void)!write(2, \"race-shim: fired\\n\", 17);\n        raise(SIGALRM);\n    }\n"
+       "    return real(fd, req, arg);\n}\n"))
+
+;; A watchdog SIGALRM that lands between the stop check and KVM_RUN (forced by the shim, which also cancels the real
+;; alarm) must still stop the spinning guest: kvm_boot's handler sets kvm_run.immediate_exit, so that KVM_RUN returns
+;; EINTR at once. Without it the guest is entered with the alarm already consumed and spins until the 15 s cap.
+(def- check-watchdog-race-p ((work str) (spin str) (disk str) (vmm str)) -> bool (!fs-ro !fs !io !exec)
+  (let ((cc (sh/which "cc")) (src (cat work "/watchdog-race-shim.c")) (so (cat work "/watchdog-race-shim.so")))
+    (if (null cc) (progn (print-err "FAIL: watchdog race check requires the boot build's cc") nil)
+      (let* ((_ (write-file src (watchdog-race-shim-src)))
+             (b (sh/exec-timeout 60 nil (list cc "-O2" "-Wall" "-Werror" "-shared" "-fPIC" src "-o" so "-ldl") ""))
+             (_s (write-file (cat work "/watchdog-race.script") "halt\n"))
+             (t0 (sys-time-ns))
+             (r (if (fx= (at b 0) 0)
+                  (sh/exec-timeout 15 (list (cons "LD_PRELOAD" so))
+                    (list vmm "--kernel" spin "--disk" disk "--script" (cat work "/watchdog-race.script") "--timeout" "5")
+                    "")
+                  b))
+             (ms (/ (- (sys-time-ns) t0) 1000000)))
+        (if (and (fx= (at b 0) 0) (fx= (at r 0) 1) (s/contains (at r 2) "race-shim: fired")
+                 (s/contains (at r 2) "watchdog: guest did not shut down within 5 s"))
+          (progn (print (cat "[PASS] kvm_boot watchdog alarm between the stop check and KVM_RUN stops the guest at once"
+                             " (immediate_exit, rc=1 after " (str ms) " ms)"))
+                 t)
+          (progn (print-err (cat "FAIL: kvm_boot watchdog race (alarm consumed before KVM_RUN): " (str r) " after "
+                                 (str ms) " ms")) nil))))))
+
+;; Keep legacy 64 KiB raw-sector fixtures independent from the new dedicated superblock and log; returns
+;; #(status arch-line) where status is pass, skip-host or fail.
+(def- run-elf-fs-vms ((work str) (elf-path str) (vmm str)) -> (vec any) (!fs-ro !fs !io !exec)
   (let* ((disk (cat work "/alienfs-disk.img"))
          (script (cat work "/alienfs.script"))
          (expected (fs-disk ""))
-         (_ (write-file disk (zero-bytes 131072))))
-    (and (check-live-arch-witness work elf-path vmm)
-         (fs-boot vmm elf-path disk script "Ring-3 ELF and AlienFS" (fs-first-steps) expected)
-         (fs-boot vmm elf-path disk script "AlienFS cold replay" (fs-read-steps nil) expected)
-         (run-fs-recovery vmm elf-path disk script)
-         (run-fs-format-recovery vmm elf-path (cat work "/alienfs-torn-super.img") script)
-         (run-fs-corruption vmm elf-path (cat work "/alienfs-corrupt.img") script expected)
-         (run-fs-torn-variants vmm elf-path (cat work "/alienfs-torn-var.img") script)
-         (run-fs-malformed-fields vmm elf-path (cat work "/alienfs-malformed.img") script)
-         (run-fs-durability-stress work elf-path vmm)
-         (run-fs-capacity work elf-path vmm)
-         (fs-stalled-write-p work elf-path))))
+         (_ (write-file disk (zero-bytes 131072)))
+         (aw (check-live-arch-witness work elf-path vmm))
+         (arch (at aw 1)))
+    (if (and (not (eq (at aw 0) 'fail))
+             (check-cpuid-masks-p work elf-path vmm arch)
+             (check-watchdog-p work elf-path vmm)
+             (fs-boot vmm elf-path disk script "Ring-3 ELF and AlienFS" (fs-first-steps arch) expected)
+             (fs-boot vmm elf-path disk script "AlienFS cold replay" (fs-read-steps nil) expected)
+             (run-fs-recovery vmm elf-path disk script)
+             (run-fs-format-recovery vmm elf-path (cat work "/alienfs-torn-super.img") script)
+             (run-fs-corruption vmm elf-path (cat work "/alienfs-corrupt.img") script expected)
+             (run-fs-torn-variants vmm elf-path (cat work "/alienfs-torn-var.img") script)
+             (run-fs-malformed-fields vmm elf-path (cat work "/alienfs-malformed.img") script)
+             (run-fs-durability-stress work elf-path vmm)
+             (run-fs-capacity work elf-path vmm)
+             (fs-stalled-write-p work elf-path))
+      aw
+      (vec 'fail arch))))
 
-;; Boot the legacy VMs, verify their original assertions, then exercise the ELF and AlienFS image.
-(def- run-functional-vms ((work str) (elf-path str) (vmm str)) -> str (!fs-ro !fs !io !exec)
+;; Boot the legacy VMs, verify their original assertions, then exercise the ELF and AlienFS image; returns
+;; #(status host-umip-status) where status is "ok", "skip-kvm" or "fail".
+(def- run-functional-vms ((work str) (elf-path str) (vmm str)) -> (vec any) (!fs-ro !fs !io !exec)
   (let* ((disk (cat work "/disk.img"))
          (_ (write-file disk (zero-bytes 65536)))
          (v1 (run-kvm-script vmm elf-path disk (cat work "/vm1.script") "VM1" (vm1-steps) t)))
     (cond
-      ((not (equal v1 "ok")) v1)
-      ((not (check-vm1-disk disk)) "fail")
+      ((not (equal v1 "ok")) (vec v1 'fail))
+      ((not (check-vm1-disk disk)) (vec "fail" 'fail))
       ((not (equal (run-kvm-script vmm elf-path disk (cat work "/vm2.script") "VM2" (vm2-steps) nil) "ok"))
-       "fail")
-      ((not (check-live-port-and-modes work elf-path vmm)) "fail")
-      ((not (run-quirk-cases vmm elf-path work (quirk-cases) 0)) "fail")
-      ((not (run-elf-fs-vms work elf-path vmm)) "fail")
-      (t "ok"))))
+       (vec "fail" 'fail))
+      ((not (check-live-port-and-modes work elf-path vmm)) (vec "fail" 'fail))
+      ((not (run-quirk-cases vmm elf-path work (quirk-cases) 0)) (vec "fail" 'fail))
+      (t (let ((ef (run-elf-fs-vms work elf-path vmm)))
+           (if (eq (at ef 0) 'fail) (vec "fail" 'fail) (vec "ok" (at ef 0))))))))
 
-;; Run host-only guards before opening a VM, even on systems where KVM can only skip.
-(def- check-host-guards ((work str) (elf-path str) (vmm str)) -> bool (!fs-ro !fs !io !exec !try)
-  (let ((ok (and (check-mir-independent work) (check-build-guards work) (check-vmm-elf-guards work elf-path vmm)
-                 (check-vmm-cli-p work elf-path vmm) (check-vmm-policy-p work) (standalone-guards-p work elf-path))))
-    (if ok (print "[PASS] malformed ELF, strict launcher CLI, port I/O and warm restore policy"))
-    ok))
+;; Run host-only guards before opening a VM, even on systems where KVM can only skip; "ok", "skip" or "fail".
+(def- check-host-guards ((work str) (elf-path str) (vmm str)) -> str (!fs-ro !fs !io !exec !try)
+  (let* ((ok (and (check-mir-independent work) (check-build-guards work) (check-vmm-elf-guards work elf-path vmm)
+                  (check-vmm-cli-p work elf-path vmm) (check-no-kvm-77-p work elf-path vmm) (check-vmm-policy-p work)
+                  (standalone-guards-p work elf-path)))
+         (paths (if ok (check-input-paths work elf-path vmm) "fail")))
+    (if (and ok (not (equal paths "fail"))) (print "[PASS] malformed ELF, strict launcher CLI, port I/O and warm restore policy"))
+    (if ok paths "fail")))
 
-;; Execute all E2E stages inside prepared work directory and return process exit status.
-(def- run-e2e-in-work ((work str) (results-json (? str)) (no-bench bool)) -> i64 (!fs-ro !fs !io !exec !try)
+;; Map a stage verdict string to the statuses it contributes ("ok-skip" passes with one skip).
+(def- stage-statuses ((v str)) -> (list sym)
+  (cond
+    ((equal v "ok") (list 'pass))
+    ((or (equal v "ok-skip") (equal v "skip")) (list 'pass 'skip))
+    ((or (equal v "skip-bench") (equal v "skip-kvm") (equal v "disabled")) (list 'skip))
+    (t (list 'fail))))
+
+;; Count status symbols equal to want.
+(def- tally ((xs (list sym)) (want sym)) -> i64
+  (cond ((null xs) 0) ((eq (car xs) want) (fx+ 1 (tally (cdr xs) want))) (t (tally (cdr xs) want))))
+
+;; Emit the final verdict and summary; exit 0 only without failures and, under --require-kvm, without any skip
+;; other than a host CPU feature skip.
+(def- summarize ((st (list sym)) (req-kvm bool)) -> i64 !io
+  (let* ((np (tally st 'pass)) (nf (tally st 'fail)) (ns (tally st 'skip)) (nh (tally st 'skip-host))
+         (ok (and (fx= nf 0) (or (not req-kvm) (fx= ns 0)))))
+    (cond
+      ((fx> nf 0) (print "[FAIL] AlienOS x86-64 boot E2E (see FAIL lines)"))
+      ((and req-kvm (fx> ns 0))
+       (print-err (cat "FAIL: --require-kvm failed because " (str ns) " check(s) skipped"))
+       (print "[FAIL] AlienOS x86-64 boot E2E: --require-kvm forbids skipped checks"))
+      ((fx= (fx+ ns nh) 0)
+       (print "[PASS] AlienOS x86-64 boot E2E, user ELF and AlienFS, plus cold, warm and user benchmarks ok"))
+      (t (print "[PASS-WITH-SKIPS] AlienOS x86-64 boot E2E (core checks ok; see [SKIP] lines for optional items)")))
+    (print (cat "BOOT-TEST SUMMARY: pass=" (str np) " fail=" (str nf) " skip=" (str (fx+ ns nh))))
+    (if ok 0 1)))
+
+;; Run the cold, warm and user benchmarks after the functional VMs passed; returns their stage statuses.
+(def- bench-statuses ((work str) (vmm str) (elf-path str) (results-json (? str)) (no-bench bool)) -> (list sym)
+  (!fs-ro !fs !io !exec)
+  (if no-bench
+    (progn (print "[SKIP] AlienOS x86-64 boot benchmark: disabled by --no-bench / ALIEN_OS_BOOT_NO_BENCH")
+           (list 'skip))
+    (let* ((json-path (if (null results-json) (cat work "/boot_bench.json") results-json))
+           (bs (run-bench-json work vmm elf-path (cat work "/bench.img") (cat work "/boot_probe") json-path))
+           (us (if (equal bs "fail") "fail" (run-user-bench work vmm elf-path))))
+      (append (stage-statuses bs) (stage-statuses us)))))
+
+;; Execute all E2E stages inside the prepared work directory and return the process exit status.
+(def- run-e2e-in-work ((work str) (results-json (? str)) (no-bench bool) (req-kvm bool)) -> i64
+  (!fs-ro !fs !io !exec !try)
   (let ((bstat (run-boot-build work)))
     (cond
-      ((equal bstat "skip") 0)
-      ((not (equal bstat "ok")) 1)
-      ((not (check-build-artifacts work)) 1)
+      ((equal bstat "skip") (summarize (list 'skip) req-kvm))
+      ((not (equal bstat "ok")) (summarize (list 'fail) req-kvm))
+      ((not (check-build-artifacts work)) (summarize (list 'pass 'fail) req-kvm))
       (t
        (let* ((elf-path (cat work "/alienos-x64.elf"))
               (vmm (cat work "/kvm_boot"))
-              (probe (cat work "/boot_probe"))
               (estat (check-kernel-elf elf-path))
-              (vstat (if (or (equal estat "fail") (not (check-host-guards work elf-path vmm)))
-                       "fail" (run-functional-vms work elf-path vmm)))
-              (opt-skip (equal estat "ok-skip")))
+              (hstat (if (equal estat "fail") "fail" (check-host-guards work elf-path vmm)))
+              (vm (if (equal hstat "fail") (vec "fail" 'fail) (run-functional-vms work elf-path vmm)))
+              (base (append (list 'pass) (append (stage-statuses estat) (stage-statuses hstat))))
+              (vstat (at vm 0)))
          (cond
            ((equal vstat "skip-kvm")
-            (if (not no-bench)
-              (print "[SKIP] AlienOS x86-64 boot benchmark: skipped because KVM boot is unavailable"))
-            0)
-           ((not (equal vstat "ok")) 1)
-           (no-bench
-            (print "[SKIP] AlienOS x86-64 boot benchmark: disabled by --no-bench / ALIEN_OS_BOOT_NO_BENCH")
-            (print-final-pass opt-skip "disabled"))
-           (t
-            (let* ((json-path (if (null results-json) (cat work "/boot_bench.json") results-json))
-                   (bs (run-bench-json work vmm elf-path (cat work "/bench.img") probe json-path))
-                   (us (if (equal bs "fail") "fail" (run-user-bench work vmm elf-path))))
-              (if (equal us "fail") 1
-                (print-final-pass opt-skip
-                  (if (and (equal bs "ok") (equal us "ok")) "ok" "ok-skip")))))))))))
+            (if req-kvm (print-err "FAIL: --require-kvm: /dev/kvm is unavailable, so no live KVM check ran"))
+            (if (not no-bench) (print "[SKIP] AlienOS x86-64 boot benchmark: skipped because KVM boot is unavailable"))
+            (summarize (append base (list (if req-kvm 'fail 'skip))) req-kvm))
+           ((not (equal vstat "ok")) (summarize (append base (list 'fail)) req-kvm))
+           (t (summarize (append base (append (list 'pass (at vm 1))
+                                              (bench-statuses work vmm elf-path results-json no-bench)))
+                         req-kvm))))))))
 
-;; Strip optional leading --no-bench flag from CLI argv, returning #(flag-seen remaining-args).
-(def- strip-no-bench-flag ((args (list str))) -> (vec any)
-  (if (and (pairp args) (equal (car args) "--no-bench"))
-    (vec t (cdr args))
-    (vec nil args)))
+;; Parse [--require-kvm] [--no-bench] (each at most once) then at most two non-option positional arguments;
+;; returns #(ok require-kvm no-bench positional).
+(def- parse-cli-flags ((args (list str)) (req bool) (nb bool) (pos (list str))) -> (vec any)
+  (cond
+    ((null args) (vec (fx<= (length pos) 2) req nb (reverse pos)))
+    ((equal (car args) "--require-kvm") (if req (vec nil req nb nil) (parse-cli-flags (cdr args) t nb pos)))
+    ((equal (car args) "--no-bench") (if nb (vec nil req nb nil) (parse-cli-flags (cdr args) req t pos)))
+    ((s/starts-with (car args) "-") (vec nil req nb nil))
+    (t (parse-cli-flags (cdr args) req nb (cons (car args) pos)))))
 
-;; Parse optional [--no-bench] [WORKDIR [RESULTS_JSON]] arguments, run the full E2E boot suite, and clean temp dirs.
+;; Parse optional flags and [WORKDIR [RESULTS_JSON]], run the full E2E boot suite, and clean private temp dirs.
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((raw-args (cdr (sys-argv)))
-         (parsed (strip-no-bench-flag raw-args))
-         (flag-nb (at parsed 0))
-         (args (at parsed 1))
+         (parsed (parse-cli-flags raw-args nil nil nil))
+         (args (at parsed 3))
          (argc (length args))
+         (req-kvm (at parsed 1))
          (env-nb (equal (sh/getenv-or "ALIEN_OS_BOOT_NO_BENCH" "") "1"))
-         (no-bench (or flag-nb env-nb)))
+         (no-bench (or (at parsed 2) env-nb))
+         (usage "Usage: tests/run_os_boot_test.aln [--require-kvm] [--no-bench] [WORKDIR [RESULTS_JSON]]"))
     (cond
-      ((and (fx= (length raw-args) 1)
-            (or (equal (car raw-args) "-h") (equal (car raw-args) "--help")))
-       (print "Usage: tests/run_os_boot_test.aln [--no-bench] [WORKDIR [RESULTS_JSON]]")
+      ((and (fx= (length raw-args) 1) (or (equal (car raw-args) "-h") (equal (car raw-args) "--help")))
+       (print usage)
        0)
-      ((fx> argc 2)
-       (print-err "Usage: tests/run_os_boot_test.aln [--no-bench] [WORKDIR [RESULTS_JSON]]")
-       2)
+      ((not (at parsed 0)) (print-err usage) 2)
       (t
        (let* ((own-work (fx= argc 0))
               (raw-work (if own-work (sh/mktemp-dir "alien-os-boot-e2e") (car args)))
@@ -2235,6 +2650,6 @@
            (progn (print-err (cat "FAIL: cannot create work directory " (str raw-work))) 1)
            (let* ((work (to-abs-path raw-work))
                   (json-out (if (null raw-json) nil (to-abs-path raw-json)))
-                  (rc (run-e2e-in-work work json-out no-bench)))
+                  (rc (run-e2e-in-work work json-out no-bench req-kvm)))
              (if own-work (sh/rm-rf work))
              rc)))))))

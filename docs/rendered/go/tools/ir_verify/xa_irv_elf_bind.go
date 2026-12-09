@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 22 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 26 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -179,21 +179,88 @@ func xavElfSmall64(s string, off int64) int64 {
 	}
 }
 
-// Check a canonical fully file-backed PT_LOAD. Its end is bounded by the actual file length.
+// Check a canonical PT_LOAD at program header `ph` whose file part `filesz` is bounded by the actual file length and
+// whose memory image `memsz` (BSS included) is at least as large.
 // local
-func xavElfLoadP(s string, ph int64, flags int64, off int64, size int64) bool {
+func xavElfLoad2P(s string, ph int64, flags int64, off int64, filesz int64, memsz int64) bool {
 	addr := alWrap((4194304 + off))
-	return ((size >= 0) &&
+	return ((off >= 0) &&
+		(filesz >= 0) &&
+		(memsz >= filesz) &&
 		(off <= alLen(s)) &&
-		(size <= alWrap((alLen(s) - off))) &&
+		(filesz <= alWrap((alLen(s) - off))) &&
 		(xavElfLe(s, ph, 4, 0, 0) == 1) &&
 		(xavElfLe(s, alWrap((ph + 4)), 4, 0, 0) == flags) &&
 		(xavElfSmall64(s, alWrap((ph + 8))) == off) &&
 		(xavElfSmall64(s, alWrap((ph + 16))) == addr) &&
 		(xavElfSmall64(s, alWrap((ph + 24))) == addr) &&
-		(xavElfSmall64(s, alWrap((ph + 32))) == size) &&
-		(xavElfSmall64(s, alWrap((ph + 40))) == size) &&
+		(xavElfSmall64(s, alWrap((ph + 32))) == filesz) &&
+		(xavElfSmall64(s, alWrap((ph + 40))) == memsz) &&
 		(xavElfSmall64(s, alWrap((ph + 48))) == 4096))
+}
+
+// Check a canonical fully file-backed PT_LOAD. Its end is bounded by the actual file length.
+// local
+func xavElfLoadP(s string, ph int64, flags int64, off int64, size int64) bool {
+	return xavElfLoad2P(s, ph, flags, off, size, size)
+}
+
+// True for the ELF identity of the packed and linked x86-64 writers (magic, class, data, version, ET_EXEC, x86-64,
+// `e_phoff = 64`, header sizes, two program headers, no section headers); `e_entry` is checked by the callers.
+// local
+func xavElfIdentP(s string) bool {
+	return ((xavElfLe(s, 0, 4, 0, 0) == 1179403647) &&
+		(xavElfLe(s, 4, 4, 0, 0) == 65794) &&
+		(xavElfLe(s, 16, 4, 0, 0) == 4063234) &&
+		(xavElfLe(s, 20, 4, 0, 0) == 1) &&
+		(xavElfSmall64(s, 32) == 64) &&
+		(xavElfSmall64(s, 40) == 0) &&
+		(xavElfLe(s, 48, 4, 0, 0) == 0) &&
+		(xavElfLe(s, 52, 2, 0, 0) == 64) &&
+		(xavElfLe(s, 54, 2, 0, 0) == 56) &&
+		(xavElfLe(s, 56, 2, 0, 0) == 2) &&
+		(xavElfLe(s, 58, 4, 0, 0) == 0) &&
+		(xavElfLe(s, 62, 2, 0, 0) == 0))
+}
+
+// Layout `#(text-end data-off data-filesz data-memsz entry)` of a production-linked x86-64 executable (Section 8.2 of
+// the W13 design: RX load from offset 0, RW load at the next page with BSS, `e_entry` inside the code interval and
+// zero padding between the loads), or a zero tuple for any other layout. Used by the W13-D `--image` binding.
+func xavElfImageLayout(s string) []any {
+	if (!((alLen(s) >= 192) && (alLen(s) <= 16777216) && alTruthy(xavElfIdentP(s)))) {
+		return []any{0, 0, 0, 0, 0}
+	} else {
+		textEnd := xavElfSmall64(s, 96)
+		dataOff := (alWrap((textEnd + 4095)) & -4096)
+		dataFilesz := alWrap((alLen(s) - dataOff))
+		dataMemsz := xavElfSmall64(s, 160)
+		entry := xavElfSmall64(s, 24)
+		if ((textEnd > 192) &&
+			(dataFilesz >= 0) &&
+			(entry >= alWrap((4194304 + 192))) &&
+			(entry < alWrap((4194304 + textEnd))) &&
+			alTruthy(xavElfLoad2P(s, 64, 5, 0, textEnd, textEnd)) &&
+			alTruthy(xavElfLoad2P(s, 120, 6, dataOff, dataFilesz, dataMemsz)) &&
+			alTruthy(xavElfZeroP(s, 8, 16)) &&
+			alTruthy(xavElfZeroP(s, 176, 192)) &&
+			alTruthy(xavElfZeroP(s, textEnd, dataOff))) {
+			return []any{textEnd, dataOff, dataFilesz, dataMemsz, entry}
+		} else {
+			return []any{0, 0, 0, 0, 0}
+		}
+	}
+}
+
+// True when bytes `[i, end)` of `s` are all zero (the writer's padding between the two loads).
+// local
+func xavElfZeroP(s string, i int64, end int64) bool {
+	if (i >= end) {
+		return true
+	} else if (alAt(s, i) == 0) {
+		return xavElfZeroP(s, alWrap((i + 1)), end)
+	} else {
+		return nil
+	}
 }
 
 // Find text end and table-data start by parsing PT_LOAD. A zero pair denotes an unsupported layout.
@@ -388,7 +455,6 @@ func xavElfDeadErr(b int64, nb int64, bmap XaiBlkVec, imap XaiInstVec, seen XaiI
 }
 
 // Resolve a function's jump-table manifest to target blocks exactly as the dispatch verifier does.
-// local
 func xavElfJmap(jtbls any, l2b XaiStrIntMap, fname string) XaiJtblMap {
 	ok, _, jm, _ := xavAmirBuildJtblMap(jtbls, l2b, fname, map[any]any{}, map[any]any{})
 	if alTruthy(ok) {
@@ -475,14 +541,33 @@ func xavElfEncode(comp string, td string, code []any, data []any, out string) (b
 
 // Verify and re-encode the exact same parsed MIR, rejecting AIR-only dumps or unresolved external symbols.
 // !caps: (!fs !exec)
-func xavElfBindForm(elf string, form any, comp string, td string) string {
-	if (alHead(xavElfPackedLayout(elf)) == 0) {
+func xavElfBindForm(elf string, form0 any, comp string, td string) string {
+	ri := func() any { if pairp(form0) { return xavMirDumpRootInfo(alHead(form0)) }; return nil }()
+	form := func() any {
+		if pairp(form0) {
+			return []any{
+				alSym("xa-air-mir-dump"),
+				nth(1, form0),
+				nth(2, form0),
+				nth(3, form0),
+				xavMirDumpStripEvFns(nth(4, form0)),
+			}
+		} else {
+			return form0
+		}
+	}()
+	if (pairp(ri) && (xavListLen(form0) == 6)) {
+		return "rt-air-v1 requires linked-image verification, not packed ELF binding"
+	} else if (alHead(xavElfPackedLayout(elf)) == 0) {
 		return "unsupported ELF layout (expected closed packed x86-64 ELF)"
-	} else if (!(pairp(form) &&
-		(xavListLen(form) == 5) &&
-		alEqual(xavAirId(alHead(form)), "xa-air-mir-dump") &&
-		pairp(nth(4, form)))) {
+	} else if (!(pairp(form0) &&
+		pairp(ri) &&
+		alTruthy(xavMirDumpLenOkP(ri, form0)) &&
+		alEqual(nth(0, ri), "x64") &&
+		pairp(nth(4, form0)))) {
 		return "ELF binding requires a nonempty x86-64 MIR dump"
+	} else if (!(xavMirDumpEvErr(nth(1, ri), nth(4, form0)) == nil)) {
+		return alStr(xavMirDumpEvErr(nth(1, ri), nth(4, form0)))
 	} else {
 		ok, msg, _, _, _ := xavVerifyAirFormRt(form, xavMakeRtTablesOpts(true))
 		dead := func() any { if alTruthy(ok) { return xavElfDeadCodeErr(nth(4, form)) }; return "" }()

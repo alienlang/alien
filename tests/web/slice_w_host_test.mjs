@@ -9,7 +9,7 @@
 import { readFileSync, existsSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 import { execFileSync } from "node:child_process";
-import { createHash, webcrypto } from "node:crypto";
+import { createHash, createHmac, randomBytes, webcrypto } from "node:crypto";
 import vm from "node:vm";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -41,7 +41,8 @@ class SkipError extends Error {}
 const fakeSeg = { segment: (s) => Array.from(s.matchAll(/\P{M}\p{M}*(?:\u200D\P{M}\p{M}*)*/gu), (m) => ({ segment: m[0] })) };
 const measurer = () => new M.TextMeasurer({ ctx: new FakeDoc().createElement("canvas").getContext("2d"), segmenter: fakeSeg });
 const ok = (c, m = "assertion failed") => { if (!c) throw new AssertError(m); };
-const eq = (a, b, m = "") => { if (!Object.is(a, b)) throw new AssertError(`${m} expected ${JSON.stringify(b)} got ${JSON.stringify(a)}`); };
+const show = (v) => (typeof v === "bigint" ? `${v}n` : JSON.stringify(v));
+const eq = (a, b, m = "") => { if (!Object.is(a, b)) throw new AssertError(`${m} expected ${show(b)} got ${show(a)}`); };
 const deq = (a, b, m = "") => { const x = JSON.stringify(a), y = JSON.stringify(b); if (x !== y) throw new AssertError(`${m} expected ${y} got ${x}`); };
 const tick = () => new Promise((r) => setTimeout(r, 0));
 const hex = (b) => Buffer.from(b).toString("hex");
@@ -1219,6 +1220,295 @@ test("dev client: hotReload drives the full transaction through a Dev core", asy
   eq(D.hotReload(r.host, new Uint8Array(16)), 2); eq(r.host.applied[0], 5); eq(r.host.state, "READY");
   r.host.busy = true; eq(D.hotReload(r.host, new Uint8Array(1)), -21); r.host.busy = false;
 });
+// Independent AMDV v2 hub model on node:crypto: HELLO out, AUTH checked, frames tagged per connection.
+function amdvHub(key) {
+  const sid = randomBytes(8), mac = (k, ...p) => createHmac("sha256", k).update(Buffer.concat(p)).digest();
+  const le = (v) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(v)); return b; };
+  const hdr = (kind, seq, n) => { const h = Buffer.alloc(17); h.writeUInt32LE(0x56444D41); h[4] = kind; h.writeBigUInt64LE(BigInt(seq), 5); h.writeUInt32LE(n, 13); return h; };
+  return {
+    sid, hdr,
+    hello(sock, nh = randomBytes(32), version = 2) {
+      const p = Buffer.alloc(44); p.writeUInt32LE(version); sid.copy(p, 4); nh.copy(p, 12);
+      sock.conn = { nh, ctr: 0n };
+      sock.onmessage({ data: new Uint8Array(Buffer.concat([hdr(6, 0, 44), p])).buffer });
+    },
+    // Verifies the client's AUTH exactly as the C hub does; returns {resume, prevSid} or null.
+    auth(sock) {
+      const a = Buffer.from(sock.sent.at(-1) ?? []);
+      if (a.length !== 89 || a.readUInt32LE(0) !== 0x56444D41 || a[4] !== 7 || a.readUInt32LE(13) !== 72) return null;
+      const nc = a.subarray(17, 49), prev = a.subarray(49, 57), resume = a.readBigUInt64LE(5);
+      if (!mac(key, Buffer.from("AMDV2 auth"), sock.conn.nh, nc, prev, le(resume)).equals(a.subarray(57, 89))) return null;
+      sock.conn.kc = mac(key, Buffer.from("AMDV2 conn"), sock.conn.nh, nc);
+      return { resume, prevSid: Buffer.from(prev) };
+    },
+    frame(sock, kind, seq, body = Buffer.alloc(0), tamper = false) {
+      const h = hdr(kind, seq, body.length), tag = mac(sock.conn.kc, le(sock.conn.ctr++), h, createHash("sha256").update(body).digest());
+      if (tamper) tag[0] ^= 1;
+      const bytes = new Uint8Array(Buffer.concat([h, body, tag]));
+      sock.onmessage({ data: bytes.buffer });
+      return bytes;
+    },
+  };
+}
+function keyedRig(o = {}) {
+  const key = o.key ?? randomBytes(32), socks = [], timers = fakeTimers(), calls = [];
+  class WS { constructor(url, proto) { Object.assign(this, { url, proto, sent: [] }); socks.push(this); } send(b) { this.sent.push(Uint8Array.from(b)); } close() { this.closed = true; } }
+  const fn = () => {};
+  const host = { x: { am_wasm_hot_reload: fn, am_wasm_hot_reload_live: fn, am_wasm_apply_delta: fn, am_wasm_tape_count: fn }, state: "READY", busy: false,
+    guard: (f) => f(), drain() {}, pump: (rc) => rc, transact() {}, out: () => ({}),
+    write: (k, b) => { if (k === 1) host.base = Array.from(b.subarray(0, b.length - host.dlen)); return true; },
+    span: () => Uint8Array.from([...host.base, host.dlen]),
+    call: (n, a, b2) => { if (n === "am_wasm_apply_delta") { calls.push(`delta:${host.base.join(".")}`); return 0; } if (n !== "am_wasm_tape_count") calls.push(`${n.replace("am_wasm_", "")}:${a}`); return 0; } };
+  const doc = { getElementById: (id) => (id === "aw-dev-cfg" ? { textContent: JSON.stringify(o.cfg ?? { path: "/__alien_dev/ws" }) } : null) };
+  const win = { location: { hostname: "127.0.0.1", search: "?dev=1", protocol: "http:", host: "127.0.0.1:8080" }, document: doc, setTimeout: timers.setTimeout };
+  const c = D.connectDevClient({ host, win, WS, bc: o.bc, amdvKey: o.amdvKey ?? key.toString("hex") });
+  return { c, socks, timers, calls, host, key, hub: amdvHub(key) };
+}
+test("dev client: keyed AMDV v2 answers HELLO, applies only tagged frames, closes on a forged or replayed tag", () => {
+  eq(keyedRig({ amdvKey: "zz" }).c, null, "malformed key fails closed");
+  const r = keyedRig(), s = r.socks[0], { hub } = r;
+  s.onmessage({ data: JSON.stringify({ type: "hello", protocol: "alien-dev-v1", sessionId: "x" }) });
+  eq(s.sent.length, 0); deq(r.calls, [], "keyed mode ignores a legacy hello");
+  hub.hello(s);
+  const a = hub.auth(s); ok(a, "AUTH verifies under node:crypto"); eq(a.resume, 0n); deq([...a.prevSid], [0, 0, 0, 0, 0, 0, 0, 0], "fresh client");
+  hub.frame(s, 1, 0, Buffer.from([1, 2, 3]));
+  hub.frame(s, 5, 0);
+  deq(r.calls, ["hot_reload:3"], "epoch-0 image applied; SYNC ignored");
+  r.host.dlen = 2;
+  const d1 = hub.frame(s, 2, 1, Buffer.from([9, 9]));
+  deq(r.calls.slice(1), ["delta:1.2.3", "hot_reload_live:4"], "tagged delta patches the epoch-0 image");
+  s.onmessage({ data: d1.slice().buffer });
+  ok(s.closed, "a replayed frame fails the per-connection counter and closes the socket");
+  eq(r.calls.length, 3, "replayed delta never applied");
+  const r2 = keyedRig(), s2 = r2.socks[0];
+  r2.hub.hello(s2); r2.hub.auth(s2);
+  r2.hub.frame(s2, 1, 0, Buffer.from([5]), true);
+  ok(s2.closed); deq(r2.calls, [], "forged tag: nothing applied");
+  const r3 = keyedRig({ key: Buffer.alloc(32, 7) }), s3 = r3.socks[0];
+  amdvHub(Buffer.alloc(32, 8)).hello(s3);
+  eq(amdvHub(Buffer.alloc(32, 8)).auth(s3), null, "a hub with another key cannot accept this client's AUTH");
+  const r4 = keyedRig(), s4 = r4.socks[0];
+  r4.hub.hello(s4, randomBytes(32), 1);
+  ok(s4.closed); eq(s4.sent.length, 0, "a v1 HELLO is refused");
+  const r5 = keyedRig(), s5 = r5.socks[0];
+  s5.onmessage(frame(1, 4)); r5.hub.hello(s5);
+  ok(s5.closed); eq(s5.sent.length, 0, "a legacy rev frame kills the socket; a HELLO behind it is never answered"); deq(r5.calls, []);
+});
+test("dev client: keyed reconnect resumes from the newest seq, a new hub session starts fresh", () => {
+  const r = keyedRig(), { hub } = r;
+  let s = r.socks[0];
+  hub.hello(s); hub.auth(s);
+  hub.frame(s, 1, 0, Buffer.from([1])); r.host.dlen = 1; hub.frame(s, 2, 1, Buffer.from([2]));
+  s.onclose(); r.timers.advance(250);
+  s = r.socks[1]; hub.hello(s);
+  const a = hub.auth(s); eq(a.resume, 1n); ok(a.prevSid.equals(hub.sid), "same session id echoed");
+  hub.frame(s, 2, 2, Buffer.from([3])); hub.frame(s, 5, 2);
+  deq(r.calls.slice(-2), ["delta:1.1", "hot_reload_live:3"], "replayed delta patches the image the client holds");
+  s.onclose(); r.timers.advance(500);
+  const other = amdvHub(r.key); s = r.socks[2]; other.hello(s);
+  const b = other.auth(s); eq(b.resume, 2n); ok(b.prevSid.equals(hub.sid), "old session id tells the new hub to start fresh");
+  other.frame(s, 1, 0, Buffer.from([7, 7]));
+  eq(r.calls.at(-1), "hot_reload:2", "new session's epoch-0 image applies despite the old watermark");
+  eq(r.c.state.lastAppliedAmdvSeq, 0n);
+});
+test("dev client: AMDV deltas queued behind a busy host apply in order; DIAG_ERR waits its turn", () => {
+  const r = keyedRig(), s = r.socks[0], { hub } = r;
+  hub.hello(s); hub.auth(s); hub.frame(s, 1, 0, Buffer.from([1]));
+  r.host.busy = true; r.host.dlen = 1;
+  hub.frame(s, 2, 1, Buffer.from([2])); hub.frame(s, 2, 2, Buffer.from([3])); hub.frame(s, 3, 3, Buffer.from("boom"));
+  eq(r.calls.length, 1, "nothing runs mid-turn");
+  r.host.busy = false; r.timers.advance(1);
+  deq(r.calls.slice(1), ["delta:1", "hot_reload_live:2", "delta:1.1", "hot_reload_live:3"], "both deltas, chained, in order");
+  eq(r.c.state.diagError, "boom", "the newer compile error stays on the HUD after the older deltas apply");
+});
+// Runs the one scheduled reconnect alone and returns its delay: advance() would spin on the zero-delay apply
+// retry a busy host keeps re-arming.
+const reconnect = (r) => {
+  const ts = r.timers.list.filter((x) => x.f.name === "open");
+  eq(ts.length, 1, "one reconnect is scheduled");
+  r.timers.clearTimeout(ts[0].id); ts[0].f();
+  return ts[0].at - r.timers.now();
+};
+// A frame tagged under a key the client does not hold, after a HELLO from `rogue`.
+const rogueFrame = (rogue, s, kind, seq, body) => { s.conn.kc = randomBytes(32); return rogue.frame(s, kind, seq, Buffer.from(body)); };
+test("dev client: an unauthenticated HELLO keeps the resume state and queued deltas; a failed socket reads nothing more", () => {
+  const r = keyedRig(), { hub } = r, st = r.c.state;
+  let s = r.socks[0];
+  hub.hello(s); hub.auth(s); hub.frame(s, 1, 0, Buffer.from([1]));
+  r.host.busy = true; r.host.dlen = 1;
+  hub.frame(s, 2, 1, Buffer.from([2]));
+  eq(st.queue.length, 1); eq(st.highestSeenAmdvSeq, 1n);
+  const sid = Buffer.from(st.amdvSid), session = st.sessionId;
+  s.onclose(); reconnect(r);
+  // A listener without the key takes the port: one 61-byte HELLO for another session, then a frame it cannot tag.
+  s = r.socks[1];
+  const rogue = amdvHub(randomBytes(32));
+  rogue.hello(s);
+  eq(s.sent.length, 1, "the HELLO is answered");
+  eq(st.queue.length, 1, "queued delta kept"); eq(st.highestSeenAmdvSeq, 1n, "resume point kept"); eq(st.lastAppliedAmdvSeq, 0n);
+  ok(sid.equals(Buffer.from(st.amdvSid)), "hub session id kept"); eq(st.sessionId, session);
+  rogueFrame(rogue, s, 1, 9, [6]);
+  ok(s.closed, "an untagged frame kills the socket");
+  rogue.hello(s);
+  eq(s.sent.length, 1, "a HELLO buffered behind the bad frame is never answered");
+  eq(st.queue.length, 1); eq(st.highestSeenAmdvSeq, 1n); ok(sid.equals(Buffer.from(st.amdvSid)));
+  eq(reconnect(r), 500, "the failed socket backs off");
+  r.host.busy = false; r.timers.advance(1);
+  deq(r.calls.slice(1), ["delta:1", "hot_reload_live:2"], "the queued delta applies once the host is free");
+  s = r.socks[2]; hub.hello(s);
+  const a = hub.auth(s); eq(a.resume, 1n); ok(a.prevSid.equals(hub.sid), "the real hub resumes the client where it left off");
+  hub.frame(s, 2, 2, Buffer.from([3]));
+  deq(r.calls.slice(-2), ["delta:1.1", "hot_reload_live:3"]);
+  eq(st.lastAppliedAmdvSeq, 2n);
+});
+test("dev client: a keyed DIAG_ERR is a resume point, so a reconnect never replays it", () => {
+  const r = keyedRig(), { hub } = r, errs = [];
+  r.host.onDevError = (e) => errs.push(e.seq);
+  let s = r.socks[0];
+  hub.hello(s); hub.auth(s); hub.frame(s, 1, 0, Buffer.from([1])); hub.frame(s, 3, 1, Buffer.from("boom"));
+  deq(errs, [1]); eq(r.c.state.highestSeenAmdvSeq, 1n, "DIAG_ERR 1 advances the resume point");
+  s.onclose(); r.timers.advance(250);
+  s = r.socks[1]; hub.hello(s);
+  eq(hub.auth(s).resume, 1n, "the hub replays only what follows the diagnostic");
+  hub.frame(s, 5, 1);
+  deq(errs, [1]); eq(r.c.state.diagError, "boom");
+});
+test("dev client: keyed reconnects back off until a frame verifies; a peer that proves nothing in 5 s loses the socket", () => {
+  const r = keyedRig(), { hub } = r, delays = [];
+  for (let i = 0; i < 6; i++) {
+    const s = r.socks.at(-1), rogue = amdvHub(randomBytes(32));
+    s.onopen(); rogue.hello(s); rogueFrame(rogue, s, 1, 0, [1]);
+    ok(s.closed); s.onclose();
+    delays.push(reconnect(r));
+  }
+  deq(delays, [250, 500, 1000, 2000, 4000, 4000], "auth failures back off although every socket opened");
+  let s = r.socks.at(-1);
+  s.onopen(); hub.hello(s); hub.auth(s); hub.frame(s, 5, 0);
+  s.onclose();
+  eq(reconnect(r), 250, "a verified frame restarts the backoff");
+  s = r.socks.at(-1); s.onopen();
+  r.timers.advance(4999); ok(!s.closed);
+  r.timers.advance(1); ok(s.closed, "no HELLO within 5 s: the socket is dropped");
+  eq(reconnect(r), 500);
+  s = r.socks.at(-1); amdvHub(randomBytes(32)).hello(s); eq(s.sent.length, 1);
+  r.timers.advance(5000); ok(s.closed, "a HELLO but no verified frame within 5 s: the socket is dropped");
+  eq(reconnect(r), 1000);
+  s = r.socks.at(-1); hub.hello(s); hub.auth(s); hub.frame(s, 5, 0);
+  r.timers.advance(60000); ok(!s.closed, "a verified connection may stay idle");
+  eq(r.timers.list.length, 0, "no reconnect is pending");
+  r.c.close();
+});
+
+test("dev client: AMDV REPLAY_AMBC replays the gesture tape, else live-reloads; DELTA_AMDP rebuilds from the base", () => {
+  const amdv = (kind, seq, body) => {
+    const b = new Uint8Array(17 + body.length), v = new DataView(b.buffer);
+    v.setUint32(0, 0x56444D41, true); b[4] = kind; v.setUint32(5, seq, true); v.setUint32(13, body.length, true); b.set(body, 17);
+    return { data: b.buffer };
+  };
+  const calls = [], st = { tape: 0, rc: 2, meta1: 0 };
+  const fn = () => {};
+  const x = { am_wasm_hot_reload: fn, am_wasm_hot_reload_live: fn, am_wasm_apply_delta: fn, am_wasm_tape_start: fn,
+    am_wasm_tape_stop: fn, am_wasm_tape_count: fn, am_wasm_tape_replay_reload: fn };
+  const host = { x, state: "READY", busy: false, guard: (f) => f(), drain() {}, pump: (rc) => rc, transact() { calls.push("transact"); },
+    write: (k, b) => { calls.push(`write${k}:${b.length}`); return true; }, out: () => ({ status: 0 }), span: () => new Uint8Array([7, 7, 7]),
+    call: (n, ...a) => {
+      calls.push([n.replace("am_wasm_", ""), ...a].join(":"));
+      if (n === "am_wasm_tape_count") return st.tape;
+      if (n === "am_wasm_tape_start") { st.tape = 0; return 0; }
+      if (n === "am_wasm_tape_stop" || n === "am_wasm_apply_delta") return 0;
+      if (n === "am_wasm_tape_replay_reload" && host.mem) new DataView(host.mem.buffer).setUint32(28, st.meta1, true);
+      return st.rc;
+    } };
+  const socks = [], timers = fakeTimers();
+  class WS { constructor() { socks.push(this); } close() {} }
+  const doc = { getElementById: (id) => (id === "aw-dev-cfg" ? { textContent: '{"path":"/__alien_dev/ws"}' } : null) };
+  const win = { location: { hostname: "127.0.0.1", search: "?dev=1", protocol: "http:", host: "127.0.0.1:8080" }, document: doc, setTimeout: timers.setTimeout };
+  const c = D.connectDevClient({ host, win, WS, bc: new Uint8Array([1, 2]) }), s = socks[0];
+  for (const k of ["startGestureTape", "stopGestureTape", "gestureTapeCount", "hotReloadReplayTape", "hotReloadLive", "applyDeltaAmdp"]) eq(typeof host[k], "function", k);
+  eq(host.startGestureTape(), 0); eq(host.gestureTapeCount(), 0);
+  s.onmessage(amdv(4, 1, new Uint8Array(5)));
+  deq(calls.splice(0), ["tape_start", "tape_count", "tape_count", "write0:5", "hot_reload_live:5:0:3", "transact"], "empty tape falls back to live reload");
+  st.tape = 2;
+  s.onmessage(amdv(4, 2, new Uint8Array(6)));
+  deq(calls.splice(0), ["tape_count", "write0:6", "tape_replay_reload:6:3", "transact"], "recorded tape replays");
+  s.onmessage(amdv(1, 3, new Uint8Array(4)));
+  deq(calls.splice(0), ["write0:4", "hot_reload:4:0", "transact"], "FULL_AMBC keeps the full-reset path");
+  s.onmessage(amdv(2, 4, new Uint8Array(3)));
+  deq(calls.splice(0), ["write1:7", "apply_delta:4:3", "write0:3", "hot_reload_live:3:0:3", "transact"], "delta rebuilds from the last applied AMBC");
+  deq(Array.from(c.state.lastBc), [7, 7, 7]);
+  st.rc = -3; st.meta1 = 2; host.mem = { buffer: new Uint8Array(32).fill(0).buffer }; host.outPtr = 0;
+  const hud = []; win.document.body = { appendChild: (n) => hud.push(n) }; win.document.createElement = () => ({ style: {}, setAttribute() {} });
+  s.onmessage(amdv(4, 5, new Uint8Array(2)));
+  eq(host.devReplayFailedTurn, 1); eq(c.state.diagError, "gesture replay trapped at turn 1 (rc=-3)");
+  eq(host.stopGestureTape(), 0); host.busy = true; eq(host.gestureTapeCount(), 0, "busy host reports no tape"); eq(host.applyDeltaAmdp(new Uint8Array(1), new Uint8Array(1)), null);
+  c.close();
+});
+
+test("dev client: a replay refused before any turn ran never reports an earlier trap", () => {
+  const out = new DataView(new ArrayBuffer(32)), st = { rc: -1, write: true, meta1: 0, tape: 1 };
+  const fn = () => {};
+  const host = { x: { am_wasm_tape_replay_reload: fn, am_wasm_tape_count: fn, am_wasm_hot_reload_live: fn }, state: "READY", busy: false,
+    mem: { buffer: out.buffer }, outPtr: 0, guard: (f) => f(), drain() {}, pump: (rc) => rc, transact() {}, write: () => st.write,
+    call: (n) => {
+      if (n === "am_wasm_tape_count") return st.tape;
+      // The core writes meta1 = failed turn + 1 only once the replay ran; a refusal leaves out untouched.
+      if (n === "am_wasm_tape_replay_reload" && st.meta1) out.setUint32(28, st.meta1, true);
+      return st.rc;
+    } };
+  const trap = () => { st.meta1 = 3; st.rc = -3; eq(D.hotReloadReplayTape(host, new Uint8Array(1)), -3); eq(host.devReplayFailedTurn, 2, "trap names its turn"); };
+  trap();
+  st.meta1 = 0; st.rc = -1;
+  eq(D.hotReloadReplayTape(host, new Uint8Array(1)), -1); eq(host.devReplayFailedTurn, -1, "core refusal over a stale meta1");
+  trap(); st.meta1 = 0; st.write = false;
+  eq(D.hotReloadReplayTape(host, new Uint8Array(1)), -1); eq(host.devReplayFailedTurn, -1, "AMBC the BC buffer cannot stage");
+  st.write = true; trap(); st.meta1 = 0; st.tape = 0; st.rc = -7;
+  eq(D.dispatchReplay(host, new Uint8Array(1)), -7); eq(host.devReplayFailedTurn, -1, "empty tape live-reloads, replaying nothing");
+});
+
+test("dev client: the replay failed turn comes from the export alone, never a host refusal or a later phase", () => {
+  const out = new DataView(new ArrayBuffer(32)), st = { rc: -3, meta1: 3, queued: null }, calls = [];
+  const fn = () => {};
+  const host = { x: { am_wasm_tape_replay_reload: fn }, state: "READY", busy: false, mem: { buffer: out.buffer }, outPtr: 0,
+    guard: (f) => f(), transact() {}, write: () => true,
+    // A measure round whose provide_measures refuses early (AM_ERR_INVALID before resetting out) ends the turn.
+    pump: (rc) => (rc === 1 ? -1 : rc),
+    // AlienWebHost.drain() then runs the queued event turns, which rewrite out (a commit zeroes it).
+    drain() { if (st.queued !== null) out.setUint32(28, st.queued, true); },
+    call: (n) => {
+      calls.push(n);
+      // The export writes meta1 = measure round or failed turn + 1; a core refusal (null) leaves out untouched.
+      if (st.meta1 !== null) out.setUint32(28, st.meta1, true);
+      return st.rc;
+    } };
+  const replay = (rc, turn, m) => { eq(D.hotReloadReplayTape(host, new Uint8Array(1)), rc, m); eq(host.devReplayFailedTurn, turn, m); };
+  replay(-3, 2, "trap names its turn");
+  host.busy = true; replay(-21, -1, "busy host over a stale meta1");
+  host.busy = false; host.state = "FAULTED"; replay(-1, -1, "FAULTED host over a stale meta1");
+  host.state = "READY"; host.x = {}; replay(-1, -1, "missing export over a stale meta1");
+  eq(calls.length, 1, "host refusals never call the export"); eq(out.getUint32(28, true), 3, "host refusals leave out untouched");
+  host.x = { am_wasm_tape_replay_reload: fn }; st.queued = 0;
+  replay(-3, 2, "a queued turn's commit zeroes out after the trap");
+  st.meta1 = null; st.rc = -1; st.queued = 2;
+  replay(-1, -1, "a queued turn writes code epoch 2 after a core refusal");
+  st.meta1 = 1; st.rc = 1; st.queued = null;
+  replay(-1, -1, "MEASURE_PENDING round 1, then provide_measures refuses");
+});
+
+test("dev client: a queued turn the real host drains after a replay keeps the trapped turn", async () => {
+  const r = await booted();
+  r.core.exports.am_wasm_tape_replay_reload = (n, flags) => {
+    r.core.calls.push(["am_wasm_tape_replay_reload", n, flags]);
+    r.core.setOut({ status: -3, meta0: 2, meta1: 3 }); // rolled back after replaying 2 turns: recorded turn 2 trapped
+    return -3;
+  };
+  r.host.x = r.core.exports;
+  r.core.responses.push(() => ({ patch: baseTree(2) }));
+  r.host.viewport();
+  eq(D.hotReloadReplayTape(r.host, new Uint8Array(4)), -3);
+  eq(r.host.applied[0], 2, "the queued VIEWPORT turn committed after the replay");
+  eq(new DataView(r.core.memory.buffer, OUT, 32).getUint32(28, true), 0, "its commit zeroed out");
+  eq(r.host.devReplayFailedTurn, 2);
+});
 
 // ========================================================== 9. sw.js state machine
 const SCOPE = "https://ex.test/alienpic/";
@@ -1491,8 +1781,46 @@ test("static: OSS hygiene (no em/en dashes, banned terms, only public example UR
   for (const f of [...ALL.map((x) => path.join(WEB, x)), REF, fileURLToPath(import.meta.url)]) {
     const s = readFileSync(f, "utf8");
     ok(!/[\u2013\u2014]/.test(s), f + ": em/en dash"); ok(!new RegExp("Live" + "View").test(s), f + ": banned term");
-    ok(!/https?:\/\/(?!example\.com|ex\.test|yariv\.github\.io|127\.0\.0\.1)[a-z0-9.-]+/i.test(s), f + ": unexpected absolute URL");
+    ok(!/https?:\/\/(?!example\.com|ex\.test|alienlang\.github\.io|127\.0\.0\.1)[a-z0-9.-]+/i.test(s), f + ": unexpected absolute URL");
   }
+});
+test("wave16b red-team: same-patch create+delete, delete+recreate, native throw destroy, host teardown", async () => {
+  const r = await booted();
+  const rec = r.host.rec;
+  // 1. Same-patch create + delete of detached node must NOT crash publish() with create(undefined)
+  const p1 = R.prepare({ reset: true, viewEpoch: 1, frameSeq: 1, ops: [
+    { op: 1, id: 1, kind: 1 }, { op: 2, id: 1 },
+    { op: 1, id: 99, kind: 1 }, { op: 5, id: 99 },
+  ] }, rec.committed, []);
+  rec.publish(p1);
+  ok(rec.els.has(1) && !rec.els.has(99), "detached create+delete leaves no dangling cr entry");
+  // 2. Same-patch delete + recreate of live committed node must reject fail-closed
+  const p2 = R.prepare({ reset: false, viewEpoch: 2, frameSeq: 2, ops: [
+    { op: 1, id: 2, kind: 1 }, { op: 7, parent: 1, child: 2, index: 0 },
+  ] }, rec.committed, []);
+  rec.publish(p2);
+  let threw = false;
+  try {
+    R.prepare({ reset: false, viewEpoch: 3, frameSeq: 3, ops: [
+      { op: 4, parent: 1, child: 2 }, { op: 5, id: 2 }, { op: 1, id: 2, kind: 1 },
+    ] }, rec.committed, []);
+  } catch { threw = true; }
+  ok(threw, "same-patch delete+recreate of live committed node rejected");
+  // 3. Native view throwing in updateConfig still invokes destroy()
+  let destroyed = 0;
+  const reg = { view: () => ({ create: () => ({ el: r.host.doc.createElement("div"), updateConfig() { throw new Error("boom"); }, setFrame() {}, destroy() { destroyed++; } }) }) };
+  const recN = new R.Reconciler({ doc: r.host.doc, mount: r.host.doc.createElement("div"), win: r.host.win, registry: reg, cb: r.host });
+  recN.publish(R.prepare({ reset: true, viewEpoch: 1, frameSeq: 1, ops: [
+    { op: 1, id: 1, kind: 12 }, { op: 9, id: 1, prop: 108, str: "test.v" }, { op: 2, id: 1 },
+  ] }, recN.committed, []));
+  ok(destroyed === 1, "native mount throw still invokes destroy()");
+  // 4. AlienWebHost.viewport() is no-op after destroy() and ac is aborted
+  r.host.ac = new AbortController();
+  r.host.destroy();
+  ok(r.host.ac.signal.aborted === true, "destroy() aborts ac");
+  const qBefore = r.host.queue.length;
+  r.host.viewport();
+  ok(r.host.queue.length === qBefore, "viewport() after destroy() does not enqueue");
 });
 test("static: combined seven core modules <= 24 KiB gzip (gzip -9 and -6)", () => {
   let t9 = 0, t6 = 0;

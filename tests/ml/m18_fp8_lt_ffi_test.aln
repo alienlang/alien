@@ -1,0 +1,353 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m18_fp8_lt_ffi_test.aln -- End-to-end C + Alien FFI tests for
+;;; ext/ml/rt_cublaslt_fp8.h, ext/ml/rt_ffi_fp8_lt.h, and lib/ml/cuda_fp8_lt.aln.
+;;;
+;;; Run from the repository root:
+;;;   ALIEN_BIN=build/alien build/alien-run --lib-dir lib tests/ml/m18_fp8_lt_ffi_test.aln
+
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+;; Reports a failed check and aborts.
+(def- check! ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "m18_fp8_lt_ffi_test: " label))))
+
+;; Prints each line of txt with prefix pfx.
+(def- relay-lines ((pfx str) (lines (list str))) -> bool !io
+  (if (null lines) t (progn (print (cat pfx (car lines))) (relay-lines pfx (cdr lines)))))
+
+;; Relays non-empty output lines with prefix pfx.
+(def- relay ((pfx str) (txt str)) -> bool !io
+  (if (fx= (len txt) 0) t (relay-lines pfx (s/split-lines (s/rstrip-nl txt)))))
+
+;; Strict C11 warning and FP flags matching libalien_ml_rt.so builds.
+(def- c-flags () -> (list str)
+  (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"))
+
+;; Standard link libraries for libalien_ml_rt.so and C test binaries.
+(def- c-libs () -> (list str)
+  (list "-pthread" "-ldl" "-lm"))
+
+;; Prepends dir to LD_LIBRARY_PATH.
+(def- prepend-ld ((dir str)) -> str !exec
+  (let ((cur (sh/getenv "LD_LIBRARY_PATH")))
+    (if (and (stringp cur) (fx> (len cur) 0)) (cat dir ":" cur) dir)))
+
+;; Runs one command, prints [PASS]/[FAIL], relays output on failure or show-out.
+(def- run-step! ((label str) (argv (list str)) (env (list (pair str str))) (show-out bool)) -> bool (!io !exec)
+  (let* ((res (sh/exec-env env argv ""))
+         (ok (fx= (at res 0) 0)))
+    (print (cat (if ok "[PASS] " "[FAIL] ") label))
+    (if (or show-out (not ok))
+      (progn
+        (relay "  " (at res 1))
+        (relay "  [err] " (at res 2)))
+      nil)
+    ok))
+
+;; Minimal C11 mock libcublasLt.so.12 for CPU-only CUDA-Graph capture safety testing.
+(def- mock-cublaslt-source () -> str
+  (string-join
+    (list
+      "#include <stddef.h>"
+      "#include <stdint.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "#include \"rt_device_abi.h\""
+      "typedef struct cublasLtContext *RtLtHandle;"
+      "typedef struct RtLtOpOpaque *RtLtOp;"
+      "typedef struct RtLtLayoutOpaque *RtLtLayout;"
+      "typedef struct RtLtTransformOpaque *RtLtTransform;"
+      "typedef struct RtLtPreferenceOpaque *RtLtPreference;"
+      "typedef struct { uint64_t data[8]; } RtLtAlgo;"
+      "typedef struct { RtLtAlgo algo; size_t workspace_size; cublasStatus_t state; float waves_count; int reserved[4]; } RtLtHeuristic;"
+      "typedef enum { RT_LT_DESC_TRANSA = 3 } RtLtOpAttr;"
+      "typedef enum { RT_LT_PREF_MAX_WORKSPACE_BYTES = 1 } RtLtPreferenceAttr;"
+      "typedef enum { RT_LT_TRANSFORM_TRANSA = 2 } RtLtTransformAttr;"
+      "struct RtLtOpOpaque { int32_t a_sm, b_sm; const void *bias_p, *a_sc_p, *b_sc_p; };"
+      "struct RtLtPreferenceOpaque { uint64_t max_ws; };"
+      "size_t cublasLtGetVersion(void) { return 120900u; }"
+      "cublasStatus_t cublasLtCreate(RtLtHandle *h) { *h = calloc(1, 16); return *h ? 0 : 3; }"
+      "cublasStatus_t cublasLtDestroy(RtLtHandle h) { free(h); return 0; }"
+      "cublasStatus_t cublasLtMatmulDescCreate(RtLtOp *d, cublasComputeType_t ct, cudaDataType_t st) { (void)ct; (void)st; *d = calloc(1, sizeof(struct RtLtOpOpaque)); return *d ? 0 : 3; }"
+      "cublasStatus_t cublasLtMatmulDescDestroy(RtLtOp d) { free(d); return 0; }"
+      "cublasStatus_t cublasLtMatmulDescSetAttribute(RtLtOp d, RtLtOpAttr a, const void *b, size_t n) {"
+      "  if (!d || !b) return 7;"
+      "  int attr = (int)a;"
+      "  if (attr == 8 && n == sizeof(void *)) memcpy(&d->bias_p, b, sizeof(void *));"
+      "  else if (attr == 17 && n == sizeof(void *)) memcpy(&d->a_sc_p, b, sizeof(void *));"
+      "  else if (attr == 18 && n == sizeof(void *)) memcpy(&d->b_sc_p, b, sizeof(void *));"
+      "  else if (attr == 31 && n == sizeof(int32_t)) memcpy(&d->a_sm, b, sizeof(int32_t));"
+      "  else if (attr == 32 && n == sizeof(int32_t)) memcpy(&d->b_sm, b, sizeof(int32_t));"
+      "  return 0;"
+      "}"
+      "cublasStatus_t cublasLtMatrixLayoutCreate(RtLtLayout *l, cudaDataType_t t, uint64_t r, uint64_t c, int64_t ld) { (void)t; (void)r; (void)c; (void)ld; *l = calloc(1, 16); return *l ? 0 : 3; }"
+      "cublasStatus_t cublasLtMatrixLayoutDestroy(RtLtLayout l) { free(l); return 0; }"
+      "cublasStatus_t cublasLtMatmulPreferenceCreate(RtLtPreference *p) { *p = calloc(1, sizeof(struct RtLtPreferenceOpaque)); return *p ? 0 : 3; }"
+      "cublasStatus_t cublasLtMatmulPreferenceDestroy(RtLtPreference p) { free(p); return 0; }"
+      "cublasStatus_t cublasLtMatmulPreferenceSetAttribute(RtLtPreference p, RtLtPreferenceAttr a, const void *b, size_t n) {"
+      "  if (p && a == RT_LT_PREF_MAX_WORKSPACE_BYTES && b && n == sizeof(uint64_t)) memcpy(&p->max_ws, b, sizeof(uint64_t));"
+      "  return 0;"
+      "}"
+      "cublasStatus_t cublasLtMatrixTransformDescCreate(RtLtTransform *d, cudaDataType_t st) { (void)st; *d = calloc(1, 16); return *d ? 0 : 3; }"
+      "cublasStatus_t cublasLtMatrixTransformDescDestroy(RtLtTransform d) { free(d); return 0; }"
+      "cublasStatus_t cublasLtMatrixTransformDescSetAttribute(RtLtTransform d, RtLtTransformAttr a, const void *b, size_t n) { (void)d; (void)a; (void)b; (void)n; return 0; }"
+      "cublasStatus_t cublasLtMatrixTransform(RtLtHandle h, RtLtTransform d, const void *a, const void *A, RtLtLayout la, const void *b, const void *B, RtLtLayout lb, void *C, RtLtLayout lc, CUstream s) {"
+      "  (void)h; (void)d; (void)a; (void)A; (void)la; (void)b; (void)B; (void)lb; (void)C; (void)lc; (void)s; return 0;"
+      "}"
+      "cublasStatus_t cublasLtMatmulAlgoGetHeuristic(RtLtHandle h, RtLtOp op, RtLtLayout la, RtLtLayout lb, RtLtLayout lc, RtLtLayout ld, RtLtPreference pref, int req, RtLtHeuristic *res, int *ret) {"
+      "  (void)h; (void)op; (void)la; (void)lb; (void)lc; (void)ld;"
+      "  if (!res || !ret || req <= 0) return 7;"
+      "  memset(res, 0, sizeof(*res));"
+      "  uint64_t mws = pref ? pref->max_ws : 0u;"
+      "  res->workspace_size = (mws >= 1048576u) ? 1048576u : 0u;"
+      "  res->state = 0;"
+      "  res->waves_count = 1.0f;"
+      "  *ret = 1;"
+      "  return 0;"
+      "}"
+      "cublasStatus_t cublasLtMatmul(RtLtHandle h, RtLtOp op, const void *al, const void *A, RtLtLayout la, const void *B, RtLtLayout lb, const void *be, const void *C, RtLtLayout lc, void *D, RtLtLayout ld, const RtLtAlgo *algo, void *ws, size_t wsb, CUstream s) {"
+      "  (void)h; (void)al; (void)A; (void)la; (void)B; (void)lb; (void)be; (void)C; (void)lc; (void)D; (void)ld; (void)algo; (void)s;"
+      "  if (wsb > 0 && !ws) return 7;"
+      "  if (op && op->bias_p && (((uintptr_t)op->bias_p) & 15u) != 0u) return 7;"
+      "  if (op && op->a_sm == 3 && op->a_sc_p && (((uintptr_t)op->a_sc_p) & 15u) != 0u) return 7;"
+      "  if (op && op->b_sm == 3 && op->b_sc_p && (((uintptr_t)op->b_sc_p) & 15u) != 0u) return 7;"
+      "  return 0;"
+      "}"
+    )
+    "\n"))
+
+;; Builds (or reuses via ALIEN_ML_RT_LIBDIR) libalien_ml_rt.so, mock_libcuda.so, mock libcublasLt.so.12, and test_rt_fp8_lt.
+(def- build-c-artifacts! ((cc str) (tmp str)) -> (pair bool (list str)) (!io !fs !fs-ro !exec !try)
+  (let* ((raw-lib (sh/getenv "ALIEN_ML_RT_LIBDIR"))
+         (env-lib (if (stringp raw-lib) raw-lib ""))
+         (reuse-lib (and (fx> (len env-lib) 0)
+                         (sh/file-p (sh/path-join env-lib "libalien_ml_rt.so"))))
+         (lib-dir (if reuse-lib env-lib (sh/path-join tmp "lib")))
+         (mock-dir (sh/path-join tmp "mock"))
+         (_mk1 (if reuse-lib nil (sh/exec-cmd (list "mkdir" "-p" lib-dir) "")))
+         (_mk2 (sh/exec-cmd (list "mkdir" "-p" mock-dir) ""))
+         (so-path (sh/path-join lib-dir "libalien_ml_rt.so"))
+         (mock-cu (sh/path-join mock-dir "mock_libcuda.so"))
+         (mock-lt-src (sh/path-join mock-dir "mock_libcublaslt.c"))
+         (mock-lt (sh/path-join mock-dir "libcublasLt.so.12"))
+         (_wlt (write-file mock-lt-src (mock-cublaslt-source)))
+         (test-bin (sh/path-join tmp "test_rt_fp8_lt"))
+         (ok1 (if reuse-lib
+                t
+                (run-step! "build libalien_ml_rt.so"
+                           (append (list cc "-O2")
+                                   (append (c-flags)
+                                           (append (list "-Iext/ml" "-fPIC" "-shared" "-fvisibility=hidden"
+                                                         "ext/ml/alien_ml_rt_lib.c" "-o" so-path)
+                                                   (c-libs))))
+                           nil nil)))
+         (ok2 (run-step! "build mock_libcuda.so"
+                         (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                               "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libcuda.c" "-o" mock-cu "-ldl" "-lm")
+                         nil nil))
+         (ok3 (run-step! "build mock libcublasLt.so.12"
+                         (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                               "-fPIC" "-shared" "-Iext/ml" mock-lt-src "-o" mock-lt)
+                         nil nil))
+         (ok4 (run-step! "build test_rt_fp8_lt"
+                         (append (list cc "-O2")
+                                 (append (c-flags)
+                                         (append (list "-Iext/ml" "ext/ml/test_rt_fp8_lt.c"
+                                                       "-L" lib-dir "-lalien_ml_rt"
+                                                       (cat "-Wl,-rpath," lib-dir) "-o" test-bin)
+                                                 (c-libs))))
+                         nil nil)))
+    (cons (and ok1 ok2 ok3 ok4) (list lib-dir mock-dir mock-cu mock-lt test-bin))))
+
+;; Alien source for the --link-exe driver testing ml.cuda_fp8_lt end-to-end.
+(def- alien-driver-source () -> str
+  (string-join
+    (list
+      "(import ml.cuda_fp8_lt :as fp8)"
+      "(import ml.bin_codec :as bc)"
+      "(def- must-ok ((lbl str) (r (pair sym any))) -> any"
+      "  (if (eq (car r) 'ok) (cdr r) (error (cat lbl \": \" (str (cdr r))))))"
+      "(def- must-err ((lbl str) (r (pair sym any))) -> bool"
+      "  (if (eq (car r) 'err) t (error (cat lbl \": expected err\"))))"
+      "(def- assert! ((lbl str) (ok bool)) -> bool"
+      "  (if ok t (error (cat \"assert failed: \" lbl))))"
+      "(def- push-u32-le ((sb !strbuf) (u i64)) -> !strbuf"
+      "  (strbuf-push-byte!"
+      "    (strbuf-push-byte!"
+      "      (strbuf-push-byte!"
+      "        (strbuf-push-byte! sb (fxand u 255))"
+      "        (fxand (fx/ u 256) 255))"
+      "      (fxand (fx/ u 65536) 255))"
+      "    (fxand (fx/ u 16777216) 255)))"
+      "(def- f32-bytes-loop ((sb !strbuf) (xs (list f64))) -> !strbuf"
+      "  (if (null xs) sb (f32-bytes-loop (push-u32-le sb (bc/f32-to-bits (car xs))) (cdr xs))))"
+      "(def- f32-bytes ((xs (list f64))) -> str"
+      "  (strbuf-to-str (f32-bytes-loop (strbuf-new (fx* (len xs) 4)) xs)))"
+      "(def- u8-bytes-loop ((sb !strbuf) (xs (list i64))) -> !strbuf"
+      "  (if (null xs) sb (u8-bytes-loop (strbuf-push-byte! sb (car xs)) (cdr xs))))"
+      "(def- u8-bytes ((xs (list i64))) -> str"
+      "  (strbuf-to-str (u8-bytes-loop (strbuf-new (len xs)) xs)))"
+      "(def- zero-bytes-loop ((sb !strbuf) (i i64) (n i64)) -> !strbuf"
+      "  (if (fx>= i n) sb (zero-bytes-loop (strbuf-push-byte! sb 0) (fx+ i 1) n)))"
+      "(def- zero-bytes ((n i64)) -> str"
+      "  (strbuf-to-str (zero-bytes-loop (strbuf-new n) 0 n)))"
+      "(def- read-u32-le ((bs str) (off i64)) -> i64"
+      "  (fx+ (byte bs off)"
+      "       (fx+ (fx* (byte bs (fx+ off 1)) 256)"
+      "            (fx+ (fx* (byte bs (fx+ off 2)) 65536)"
+      "                 (fx* (byte bs (fx+ off 3)) 16777216)))))"
+      "(def- read-f32 ((bs str) (idx i64)) -> f64"
+      "  (bc/bits-to-f32 (read-u32-le bs (fx* idx 4))))"
+      "(def- near-p ((a f64) (b f64) (tol f64)) -> bool"
+      "  (let ((d (f64- a b))) (and (f64> d (f64- 0.0 tol)) (f64< d tol))))"
+      "(def- free-all! ((ctx fp8/Fp8LtCtx) (hs (list i64))) -> bool !ffi"
+      "  (if (null hs) t (progn (must-ok \"free\" (fp8/fp8-lt-free ctx (car hs))) (free-all! ctx (cdr hs)))))"
+      "(def main () -> i64 (!io !ffi)"
+      "  (let ((ctx (must-ok \"open\" (fp8/fp8-lt-open \"cpu\" -1 2))))"
+      "    (must-ok \"prep-0\" (fp8/fp8-lt-prepare! ctx 0))"
+      "    (must-ok \"prep-64k\" (fp8/fp8-lt-prepare! ctx 65536))"
+      "    (must-err \"prep-neg\" (fp8/fp8-lt-prepare! ctx -1))"
+      "    ;; A[2,2] = [[1.0, 2.0], [-1.0, 0.5]] in E4M3FN (0x38, 0x40, 0xb8, 0x30)"
+      "    ;; B[2,2] = [[1.0, 1.0], [2.0, -1.0]] in E4M3FN (0x38, 0x38, 0x40, 0xb8), trans_b=t -> B^T"
+      "    ;; A @ B^T = [[3.0, 0.0], [-0.5, -2.5]]"
+      "    (let* ((ha (must-ok \"up-a\" (fp8/fp8-lt-upload-bytes ctx 'e4m3 (u8-bytes (list 56 64 184 48)) 4)))"
+      "           (hb (must-ok \"up-b\" (fp8/fp8-lt-upload-bytes ctx 'e4m3 (u8-bytes (list 56 56 64 184)) 4)))"
+      "           (hd (must-ok \"up-d\" (fp8/fp8-lt-upload-bytes ctx 'f32 (zero-bytes 16) 4)))"
+      "           (hbias (must-ok \"up-bias\" (fp8/fp8-lt-upload-bytes ctx 'f32 (f32-bytes (list 1.0 -0.5)) 2)))"
+      "           (hsca (must-ok \"up-sca\" (fp8/fp8-lt-upload-bytes ctx 'f32 (f32-bytes (list 2.0 1.0)) 2)))"
+      "           (hscb (must-ok \"up-scb\" (fp8/fp8-lt-upload-bytes ctx 'f32 (f32-bytes (list 1.0 2.0)) 2)))"
+      "           (hamax (must-ok \"up-am\" (fp8/fp8-lt-upload-bytes ctx 'f32 (f32-bytes (list 999.0)) 1)))"
+      "           (hramax (must-ok \"up-rm\" (fp8/fp8-lt-upload-bytes ctx 'f32 (f32-bytes (list 999.0 999.0)) 2)))"
+      "           ;; Rowwise scaled + bias + ReLU:"
+      "           ;; row 0: [3*2*1 + 1 = 7.0, 0*2*2 - 0.5 = -0.5 -> relu 0.0], row_amax=7.0"
+      "           ;; row 1: [-0.5*1*1 + 1 = 0.5, -2.5*1*2 - 0.5 = -5.5 -> relu 0.0], row_amax=0.5"
+      "           (desc (fp8/fp8-lt-gemm-desc ha hb 0 hd hbias hsca hscb 0 0 hamax hramax"
+      "                                       2 2 2 1.0 0.0 'e4m3 'e4m3 'f32 'f32 'relu_bias 'rowwise nil t t)))"
+      "      (must-ok \"gemm\" (fp8/fp8-lt-gemm-ex! ctx desc))"
+      "      (let* ((d-bs (must-ok \"dl-d\" (fp8/fp8-lt-download-bytes ctx hd 16)))"
+      "             (am-bs (must-ok \"dl-am\" (fp8/fp8-lt-download-bytes ctx hamax 4)))"
+      "             (rm-bs (must-ok \"dl-rm\" (fp8/fp8-lt-download-bytes ctx hramax 8))))"
+      "        (assert! \"d[0,0]==7.0\" (near-p (read-f32 d-bs 0) 7.0 1.0e-5))"
+      "        (assert! \"d[0,1]==0.0\" (near-p (read-f32 d-bs 1) 0.0 1.0e-5))"
+      "        (assert! \"d[1,0]==0.5\" (near-p (read-f32 d-bs 2) 0.5 1.0e-5))"
+      "        (assert! \"d[1,1]==0.0\" (near-p (read-f32 d-bs 3) 0.0 1.0e-5))"
+      "        (assert! \"amax==7.0\" (near-p (read-f32 am-bs 0) 7.0 1.0e-5))"
+      "        (assert! \"ramax[0]==7.0\" (near-p (read-f32 rm-bs 0) 7.0 1.0e-5))"
+      "        (assert! \"ramax[1]==0.5\" (near-p (read-f32 rm-bs 1) 0.5 1.0e-5)))"
+      "      (must-err \"e5m2xe5m2\" (fp8/fp8-lt-gemm-ex! ctx"
+      "        (fp8/fp8-lt-gemm-desc ha hb 0 hd 0 0 0 0 0 0 0 2 2 2 1.0 0.0 'e5m2 'e5m2 'f32 'f32 'none 'none nil t t)))"
+      "      (must-err \"bad-epi\" (fp8/fp8-lt-gemm-ex! ctx"
+      "        (fp8/fp8-lt-gemm-desc ha hb 0 hd 0 0 0 0 0 0 0 2 2 2 1.0 0.0 'e4m3 'e4m3 'f32 'f32 'bogus 'none nil t t)))"
+      "      (must-err \"val-zero-a\" (fp8/validate-fp8-lt-gemm-desc"
+      "        (fp8/fp8-lt-gemm-desc 0 hb 0 hd 0 0 0 0 0 0 0 2 2 2 1.0 0.0 'e4m3 'e4m3 'f32 'f32 'none 'none nil t t)))"
+      "      (must-err \"val-neg-opt\" (fp8/validate-fp8-lt-gemm-desc"
+      "        (fp8/fp8-lt-gemm-desc ha hb 0 hd 0 0 0 0 0 -1 0 2 2 2 1.0 0.0 'e4m3 'e4m3 'f32 'f32 'none 'none nil t t)))"
+      "      (must-err \"val-bias-none\" (fp8/validate-fp8-lt-gemm-desc"
+      "        (fp8/fp8-lt-gemm-desc ha hb 0 hd hbias 0 0 0 0 0 0 2 2 2 1.0 0.0 'e4m3 'e4m3 'f32 'f32 'none 'none nil t t)))"
+      "      (must-err \"val-bias-miss\" (fp8/validate-fp8-lt-gemm-desc"
+      "        (fp8/fp8-lt-gemm-desc ha hb 0 hd 0 0 0 0 0 0 0 2 2 2 1.0 0.0 'e4m3 'e4m3 'f32 'f32 'bias 'none nil t t)))"
+      "      (must-err \"val-sc-none\" (fp8/validate-fp8-lt-gemm-desc"
+      "        (fp8/fp8-lt-gemm-desc ha hb 0 hd 0 hsca 0 0 0 0 0 2 2 2 1.0 0.0 'e4m3 'e4m3 'f32 'f32 'none 'none nil t t)))"
+      "      (must-err \"val-sc-row-miss\" (fp8/validate-fp8-lt-gemm-desc"
+      "        (fp8/fp8-lt-gemm-desc ha hb 0 hd 0 hsca 0 0 0 0 0 2 2 2 1.0 0.0 'e4m3 'e4m3 'f32 'f32 'none 'rowwise nil t t)))"
+      "      (must-err \"val-scd-f32\" (fp8/validate-fp8-lt-gemm-desc"
+      "        (fp8/fp8-lt-gemm-desc ha hb 0 hd 0 0 0 0 hsca 0 0 2 2 2 1.0 0.0 'e4m3 'e4m3 'f32 'f32 'none 'none nil t t)))"
+      "      (must-err \"val-c-beta0\" (fp8/validate-fp8-lt-gemm-desc"
+      "        (fp8/fp8-lt-gemm-desc ha hb hd hd 0 0 0 0 0 0 0 2 2 2 1.0 0.0 'e4m3 'e4m3 'f32 'f32 'none 'none nil t t)))"
+      "      (must-err \"val-c-miss\" (fp8/validate-fp8-lt-gemm-desc"
+      "        (fp8/fp8-lt-gemm-desc ha hb 0 hd 0 0 0 0 0 0 0 2 2 2 1.0 1.0 'e4m3 'e4m3 'f32 'f32 'none 'none nil t t)))"
+      "      (must-err \"wrap-0\" (fp8/fp8-lt-wrap 0))"
+      "      (free-all! ctx (list ha hb hd hbias hsca hscb hamax hramax)))"
+      "    (let ((st (must-ok \"stats\" (fp8/fp8-lt-stats ctx))))"
+      "      (assert! \"zero active handles\" (fx= (car st) 0)))"
+      "    (must-ok \"close\" (fp8/fp8-lt-close ctx))"
+      "    (print \"[PASS] Alien ml.cuda_fp8_lt end-to-end driver\")"
+      "    0))"
+    )
+    "\n"))
+
+;; Compiles and executes the Alien --link-exe driver testing ml.cuda_fp8_lt.
+(def- run-alien-driver! ((alien-bin str) (lib-dir str) (tmp str)) -> bool (!io !fs !exec !try)
+  (let* ((src (sh/path-join tmp "m18_fp8_lt_ffi_driver.aln"))
+         (bin (sh/path-join tmp "m18_fp8_lt_ffi_driver"))
+         (_w (write-file src (alien-driver-source)))
+         (ok1 (run-step! "compile Alien --link-exe driver (ml.cuda_fp8_lt)"
+                         (list alien-bin "--lib-dir" "lib" "--file" src
+                               "--link-exe" bin "--link-lib" "alien_ml_rt" "--link-dir" lib-dir)
+                         nil nil))
+         (ok2 (and ok1
+                   (run-step! "run Alien ml.cuda_fp8_lt end-to-end driver"
+                              (list bin)
+                              (list (cons "LD_LIBRARY_PATH" (prepend-ld lib-dir)))
+                              t))))
+    ok2))
+
+;; Runs optional live-GPU Python test_cublaslt_fp8.py (relays [SKIP] without reporting [PASS] when skipped).
+(def- run-py-gpu-test! () -> bool (!io !fs-ro !exec)
+  (let ((py (sh/which "python3")))
+    (cond
+      ((null py)
+       (print "[SKIP] test_cublaslt_fp8.py: python3 not found")
+       t)
+      ((not (sh/file-p "tools/py/alien_torch_backend/test_cublaslt_fp8.py"))
+       (print "[SKIP] test_cublaslt_fp8.py: script not found")
+       t)
+      (t
+       (let* ((res (sh/exec-env nil (list py "tools/py/alien_torch_backend/test_cublaslt_fp8.py" "--quick") ""))
+              (rc (at res 0))
+              (out (at res 1))
+              (err (at res 2)))
+         (cond
+           ((not (fx= rc 0))
+            (print "[FAIL] run test_cublaslt_fp8.py --quick")
+            (relay "  " out)
+            (relay "  [err] " err)
+            nil)
+           ((s/contains out "[SKIP]")
+            (relay "" out)
+            t)
+           (t
+            (print "[PASS] run test_cublaslt_fp8.py --quick (live GPU)")
+            (relay "  " out)
+            t)))))))
+
+;; Runs C + mock CUDA/cuBLASLt/capture (sm_80 + sm_90) + Alien FFI + optional live GPU suites.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
+         (env-alien (sh/getenv "ALIEN_BIN"))
+         (alien-bin (if (and (stringp env-alien) (fx> (len env-alien) 0)) env-alien "build/alien")))
+    (cond
+      ((null cc)
+       (tk/skip-suite! "m18_fp8_lt_ffi_test" "no C compiler found")
+       0)
+      (t
+       (sh/with-temp-dir
+         "m18_fp8_lt_ffi"
+         (lambda (tmp)
+           (let* ((built (build-c-artifacts! cc tmp))
+                  (ok-build (car built))
+                  (paths (cdr built))
+                  (lib-dir (at paths 0))
+                  (mock-dir (at paths 1))
+                  (mock-cu (at paths 2))
+                  (mock-lt (at paths 3))
+                  (test-bin (at paths 4))
+                  (ld-both (prepend-ld (cat mock-dir ":" lib-dir)))
+                  (ok-c (and ok-build
+                             (run-step! "run test_rt_fp8_lt (CPU + Mock CUDA sm_80/sm_90 + capture)"
+                                        (list test-bin mock-cu tmp)
+                                        (list (cons "LD_LIBRARY_PATH" ld-both)
+                                              (cons "ALIEN_ML_CUBLASLT_LIB" mock-lt))
+                                        t)))
+                  (ok-mlt (and ok-c
+                               (run-step! "run test_rt_fp8_lt --missing-lt (missing libcublasLt guard)"
+                                          (list test-bin "--missing-lt" mock-cu)
+                                          (list (cons "LD_LIBRARY_PATH" (prepend-ld lib-dir)))
+                                          t)))
+                  (ok-aln (and ok-mlt (run-alien-driver! alien-bin lib-dir tmp)))
+                  (ok-py (and ok-aln (run-py-gpu-test!))))
+             (check! "m18_fp8_lt_ffi_test failed" ok-py)
+             (print "M18_FP8_LT_FFI_OK")
+             0)))))))

@@ -231,12 +231,12 @@ def xa_gtrec_field_del(fields, k, acc):
         return xa_gtrec_field_del(tail(fields), k, cons(head(fields), acc))
 
 # Row term of a raw row variable name: its binding in `tmap` (an instantiated variable at a call site, a skolem in
-# its own body), else a rigid `("tp" r)` when it is a declared type parameter, else nil (anonymous).
+# its own body, `xa-gtyp-lr-get`), else a rigid `("tp" r)` when it is a declared type parameter, else nil (anonymous).
 def xa_gtrec_raw_row(rv, tmap, st0):
     if (rv is None):
         return None
     else:
-        hit = xa_avl_get(rv, tmap)
+        hit = xa_gtyp_lr_get(rv, tmap)
         if (not (hit is None)):
             return tail(hit)
         elif al_truthy(xa_sb_has_p(rv, xa_sb_get_val(" ?all_tparams", st0))):

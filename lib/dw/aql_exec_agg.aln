@@ -26,6 +26,7 @@
   (import dw.schema :as s)
   (import dw.column :as c)
   (import dw.plan :as p)
+  (import dw.aql_exec_util :as au)
 
   ;; 1. Fused Numeric Expression Matcher
   ;; ---------------------------------------------------------------------------
@@ -76,215 +77,7 @@
          (if (and (fx>= b 0) (fx>= c0 0) (fx>= d 0)) (F64SubMul a b c0 d) (F64Other))))
       (_ (F64Other))))
 
-  ;; 2. Flat Open-Addressed Affine i64 Hash Set (exact COUNT(DISTINCT))
-  ;; ---------------------------------------------------------------------------
-  (struct I64HashSet
-    (keys i64-vec)
-    (used u8-vec)
-    (cnt i64)
-    (cap i64))
-  (def- hash-i64-slot ((k i64) (mask i64)) -> i64
-    (let* ((h1 (fxxor k (fxshr k 29)))
-           (h2 (fx* h1 1140071481932319847)))
-      (fxand (fxxor h2 (fxshr h2 27)) mask)))
-
-  ;; Tail-recursive rehash collision loop for I64HashSet (100% affine!).
-  (def- hset-rehash-ins ((oks i64-vec) (ous u8-vec) (ri i64) (ocap i64) (k i64) (sl i64)
-                         (nks !i64-vec) (nus !u8-vec) (nmask i64)
-                         (items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64) (ci i64)
-                         (col c/DwColChunk) (idx (? i32-vec)) (i i64) (n i64) (cnt i64)) -> I64HashSet
-    (if (fx= (u8-vec-ref nus sl) 0)
-      (hset-rehash-and-cont oks ous (fx+ ri 1) ocap (i64-vec-set nks sl k) (u8-vec-set nus sl 1) nmask
-                            items lo hi ci col idx i n cnt)
-      (hset-rehash-ins oks ous ri ocap k (fxand (fx+ sl 1) nmask) nks nus nmask items lo hi ci col idx i n cnt)))
-
-  ;; Tail-recursive rehash continuation for I64HashSet (no ! in return types!).
-  (def- hset-rehash-and-cont ((oks i64-vec) (ous u8-vec) (ri i64) (ocap i64)
-                              (nks !i64-vec) (nus !u8-vec) (nmask i64)
-                              (items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64) (ci i64)
-                              (col c/DwColChunk) (idx (? i32-vec)) (i i64) (n i64) (cnt i64)) -> I64HashSet
-    (cond
-      ((fx>= ri ocap)
-       (hset-row-lp items lo hi ci col idx i n nks nus cnt (fx+ nmask 1)))
-      ((fx= (u8-vec-ref ous ri) 1)
-       (let ((k (i64-vec-ref oks ri)))
-         (hset-rehash-ins oks ous ri ocap k (hash-i64-slot k nmask) nks nus nmask items lo hi ci col idx i n cnt)))
-      (t
-       (hset-rehash-and-cont oks ous (fx+ ri 1) ocap nks nus nmask items lo hi ci col idx i n cnt))))
-
-  ;; Collision probe continuation for hset-row-lp.
-  (def- hset-row-probe ((items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64) (ci i64)
-                        (col c/DwColChunk) (idx (? i32-vec)) (i i64) (n i64) (k i64) (sl i64) (mask i64)
-                        (ks !i64-vec) (us !u8-vec) (cnt i64) (cap i64)) -> I64HashSet
-    (cond
-      ((fx= (u8-vec-ref us sl) 0)
-       (hset-row-lp items lo hi ci col idx (fx+ i 1) n (i64-vec-set ks sl k) (u8-vec-set us sl 1) (fx+ cnt 1) cap))
-      ((fx= (i64-vec-ref ks sl) k)
-       (hset-row-lp items lo hi ci col idx (fx+ i 1) n ks us cnt cap))
-      (t
-       (hset-row-probe items lo hi ci col idx i n k (fxand (fx+ sl 1) mask) mask ks us cnt cap))))
-
-  ;; Hoisted non-null ChunkI64/ChunkI32 tight loops for I64HashSet (0 per-row ADT match!).
-  (def- hset-row-i64-nn ((items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64) (ci i64)
-                         (d i64-vec) (idx (? i32-vec)) (i i64) (n i64)
-                         (ks !i64-vec) (us !u8-vec) (cnt i64) (cap i64)) -> I64HashSet
-    (cond
-      ((fx>= i n) (hset-next-chunk items (fx+ lo 1) hi ci ks us cnt cap))
-      ((fx>= (fx* cnt 10) (fx* cap 6))
-       (let ((ncap (fxshl cap 1)))
-         (hset-rehash-and-cont ks us 0 cap (i64-vec-make ncap 0) (u8-vec-make ncap 0) (fx- ncap 1)
-                               items lo hi ci (c/ChunkI64 d nil) idx i n cnt)))
-      (t
-       (let* ((r (if (null idx) i (i32-vec-ref idx i)))
-              (k (i64-vec-ref d r)) (mask (fx- cap 1)) (sl (hash-i64-slot k mask)))
-         (cond
-           ((fx= (u8-vec-ref us sl) 0)
-            (hset-row-i64-nn items lo hi ci d idx (fx+ i 1) n (i64-vec-set ks sl k) (u8-vec-set us sl 1) (fx+ cnt 1) cap))
-           ((fx= (i64-vec-ref ks sl) k)
-            (hset-row-i64-nn items lo hi ci d idx (fx+ i 1) n ks us cnt cap))
-           (t (hset-row-probe items lo hi ci (c/ChunkI64 d nil) idx i n k (fxand (fx+ sl 1) mask) mask ks us cnt cap)))))))
-
-  ;; Direct affine row+slice loop building I64HashSet across items[lo..hi).
-  (def- hset-row-lp ((items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64) (ci i64)
-                     (col c/DwColChunk) (idx (? i32-vec)) (i i64) (n i64)
-                     (ks !i64-vec) (us !u8-vec) (cnt i64) (cap i64)) -> I64HashSet
-    (cond
-      ((fx>= i n) (hset-next-chunk items (fx+ lo 1) hi ci ks us cnt cap))
-      ((fx>= (fx* cnt 10) (fx* cap 6))
-       (let ((ncap (fxshl cap 1)))
-         (hset-rehash-and-cont ks us 0 cap (i64-vec-make ncap 0) (u8-vec-make ncap 0) (fx- ncap 1)
-                               items lo hi ci col idx i n cnt)))
-      (t
-       (let ((r (if (null idx) i (i32-vec-ref idx i))))
-         (if (c/dw-valid-get (c/dw-col-valid col) r)
-           (let* ((k (c/dw-col-i64-at col r)) (mask (fx- cap 1)) (sl (hash-i64-slot k mask)))
-             (cond
-               ((fx= (u8-vec-ref us sl) 0)
-                (hset-row-lp items lo hi ci col idx (fx+ i 1) n (i64-vec-set ks sl k) (u8-vec-set us sl 1) (fx+ cnt 1) cap))
-               ((fx= (i64-vec-ref ks sl) k)
-                (hset-row-lp items lo hi ci col idx (fx+ i 1) n ks us cnt cap))
-               (t (hset-row-probe items lo hi ci col idx i n k (fxand (fx+ sl 1) mask) mask ks us cnt cap))))
-           (hset-row-lp items lo hi ci col idx (fx+ i 1) n ks us cnt cap))))))
-  (def- hset-next-chunk ((items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64) (ci i64)
-                         (ks !i64-vec) (us !u8-vec) (cnt i64) (cap i64)) -> I64HashSet
-    (if (fx>= lo hi)
-      (make-i64hashset ks us cnt cap)
-      (let* ((it (pvec-ref items lo)) (ch (car it)) (sel (cdr it))
-             (n (if (null sel) (c/dwchunk-rows ch) (c/dwselvec-len sel)))
-             (idx (if (null sel) nil (c/dwselvec-idx sel)))
-             (col (pvec-ref (c/dwchunk-cols ch) ci)))
-        (match col
-          ((c/ChunkI64 d bm)
-           (if (null bm)
-             (hset-row-i64-nn items lo hi ci d idx 0 n ks us cnt cap)
-             (hset-row-lp items lo hi ci col idx 0 n ks us cnt cap)))
-          (_ (hset-row-lp items lo hi ci col idx 0 n ks us cnt cap))))))
-
-  ;; Dense u8-vec bitset COUNT(DISTINCT) when integer domain span <= 262,144 (O(1) store + O(span) merge!).
-  (def- dense-dist-i64-all ((d i64-vec) (min0 i64) (i i64) (n i64) (bs !u8-vec)) -> !u8-vec
-    (if (fx>= i n) bs
-      (let ((sl (fx- (i64-vec-ref d i) min0)))
-        (dense-dist-i64-all d min0 (fx+ i 1) n (u8-vec-set bs sl 1)))))
-  (def- dense-dist-i64-sel ((d i64-vec) (min0 i64) (idx i32-vec) (i i64) (n i64) (bs !u8-vec)) -> !u8-vec
-    (if (fx>= i n) bs
-      (let ((sl (fx- (i64-vec-ref d (i32-vec-ref idx i)) min0)))
-        (dense-dist-i64-sel d min0 idx (fx+ i 1) n (u8-vec-set bs sl 1)))))
-  (def- dense-dist-i32-all ((d i32-vec) (min0 i64) (i i64) (n i64) (bs !u8-vec)) -> !u8-vec
-    (if (fx>= i n) bs
-      (let ((sl (fx- (i32-vec-ref d i) min0)))
-        (dense-dist-i32-all d min0 (fx+ i 1) n (u8-vec-set bs sl 1)))))
-  (def- dense-dist-gen ((col c/DwColChunk) (min0 i64) (idx (? i32-vec)) (i i64) (n i64) (bs !u8-vec)) -> !u8-vec
-    (if (fx>= i n) bs
-      (let ((r (if (null idx) i (i32-vec-ref idx i))))
-        (if (c/dw-valid-get (c/dw-col-valid col) r)
-          (let ((sl (fx- (c/dw-col-i64-at col r) min0)))
-            (dense-dist-gen col min0 idx (fx+ i 1) n (u8-vec-set bs sl 1)))
-          (dense-dist-gen col min0 idx (fx+ i 1) n bs)))))
-  (def- dense-dist-slice ((items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64) (ci i64) (min0 i64)
-                          (bs !u8-vec)) -> u8-vec
-    (if (fx>= lo hi) bs
-      (let* ((it (pvec-ref items lo)) (ch (car it)) (sel (cdr it))
-             (n (if (null sel) (c/dwchunk-rows ch) (c/dwselvec-len sel)))
-             (col (pvec-ref (c/dwchunk-cols ch) ci)))
-        (dense-dist-slice items (fx+ lo 1) hi ci min0
-          (match col
-            ((c/ChunkI64 d bm)
-             (if (null bm)
-               (if (null sel) (dense-dist-i64-all d min0 0 n bs) (dense-dist-i64-sel d min0 (c/dwselvec-idx sel) 0 n bs))
-               (dense-dist-gen col min0 (if (null sel) nil (c/dwselvec-idx sel)) 0 n bs)))
-            ((c/ChunkI32 d bm)
-             (if (and (null bm) (null sel))
-               (dense-dist-i32-all d min0 0 n bs)
-               (dense-dist-gen col min0 (if (null sel) nil (c/dwselvec-idx sel)) 0 n bs)))
-            (_ (dense-dist-gen col min0 (if (null sel) nil (c/dwselvec-idx sel)) 0 n bs)))))))
-  ;; Union worker presence masks; a key seen by more than one worker still counts once.
-  (def- dense-dist-or ((a u8-vec) (b u8-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
-    (if (fx>= i n) out
-      (dense-dist-or a b (fx+ i 1) n (u8-vec-set out i (fxor (u8-vec-ref a i) (u8-vec-ref b i))))))
-
-  ;; Check chunk-slice min/max across first/last chunks or sample to pick dense bitset (only when table zone proves it!).
-  ;; Here we pass optional dense-dom (min . span) from dw-vec-global-slice!
-  ;; Merge two frozen I64HashSets into a fresh affine table (tail-recursive, 0 ! in returns).
-  (def- hset-merge-rehash-ins ((oks i64-vec) (ous u8-vec) (ri i64) (ocap i64) (k i64) (sl i64)
-                               (nks !i64-vec) (nus !u8-vec) (nmask i64)
-                               (bks i64-vec) (bus u8-vec) (bi i64) (bcap i64) (cnt i64) (phase i64)
-                               (aks i64-vec) (aus u8-vec) (acap i64)) -> I64HashSet
-    (if (fx= (u8-vec-ref nus sl) 0)
-      (hset-merge-rehash oks ous (fx+ ri 1) ocap (i64-vec-set nks sl k) (u8-vec-set nus sl 1) nmask
-                         bks bus bi bcap cnt phase aks aus acap)
-      (hset-merge-rehash-ins oks ous ri ocap k (fxand (fx+ sl 1) nmask) nks nus nmask bks bus bi bcap cnt phase aks aus acap)))
-  (def- hset-merge-rehash ((oks i64-vec) (ous u8-vec) (ri i64) (ocap i64)
-                           (nks !i64-vec) (nus !u8-vec) (nmask i64)
-                           (bks i64-vec) (bus u8-vec) (bi i64) (bcap i64) (cnt i64) (phase i64)
-                           (aks i64-vec) (aus u8-vec) (acap i64)) -> I64HashSet
-    (cond
-      ((fx>= ri ocap)
-       (hset-merge-feed bks bus bi bcap nks nus cnt (fx+ nmask 1) phase aks aus acap))
-      ((fx= (u8-vec-ref ous ri) 1)
-       (let ((k (i64-vec-ref oks ri)))
-         (hset-merge-rehash-ins oks ous ri ocap k (hash-i64-slot k nmask) nks nus nmask bks bus bi bcap cnt phase aks aus acap)))
-      (t
-       (hset-merge-rehash oks ous (fx+ ri 1) ocap nks nus nmask bks bus bi bcap cnt phase aks aus acap))))
-  (def- hset-merge-probe ((bks i64-vec) (bus u8-vec) (bi i64) (bcap i64) (k i64) (sl i64) (mask i64)
-                          (ks !i64-vec) (us !u8-vec) (cnt i64) (cap i64)
-                          (phase i64) (aks i64-vec) (aus u8-vec) (acap i64)) -> I64HashSet
-    (cond
-      ((fx= (u8-vec-ref us sl) 0)
-       (hset-merge-feed bks bus (fx+ bi 1) bcap (i64-vec-set ks sl k) (u8-vec-set us sl 1) (fx+ cnt 1) cap phase aks aus acap))
-      ((fx= (i64-vec-ref ks sl) k)
-       (hset-merge-feed bks bus (fx+ bi 1) bcap ks us cnt cap phase aks aus acap))
-      (t
-       (hset-merge-probe bks bus bi bcap k (fxand (fx+ sl 1) mask) mask ks us cnt cap phase aks aus acap))))
-  (def- hset-merge-feed ((bks i64-vec) (bus u8-vec) (bi i64) (bcap i64)
-                         (ks !i64-vec) (us !u8-vec) (cnt i64) (cap i64)
-                         (phase i64) (aks i64-vec) (aus u8-vec) (acap i64)) -> I64HashSet
-    (cond
-      ((fx>= bi bcap)
-       (if (fx= phase 0)
-         (hset-merge-feed aks aus 0 acap ks us cnt cap 1 aks aus acap)
-         (make-i64hashset ks us cnt cap)))
-      ((fx= (u8-vec-ref bus bi) 0)
-       (hset-merge-feed bks bus (fx+ bi 1) bcap ks us cnt cap phase aks aus acap))
-      ((fx>= (fx* cnt 10) (fx* cap 6))
-       (let ((ncap (fxshl cap 1)))
-         (hset-merge-rehash ks us 0 cap (i64-vec-make ncap 0) (u8-vec-make ncap 0) (fx- ncap 1)
-                            bks bus bi bcap cnt phase aks aus acap)))
-      (t
-       (let* ((k (i64-vec-ref bks bi)) (mask (fx- cap 1)) (sl (hash-i64-slot k mask)))
-         (cond
-           ((fx= (u8-vec-ref us sl) 0)
-            (hset-merge-feed bks bus (fx+ bi 1) bcap (i64-vec-set ks sl k) (u8-vec-set us sl 1) (fx+ cnt 1) cap phase aks aus acap))
-           ((fx= (i64-vec-ref ks sl) k)
-            (hset-merge-feed bks bus (fx+ bi 1) bcap ks us cnt cap phase aks aus acap))
-           (t (hset-merge-probe bks bus bi bcap k (fxand (fx+ sl 1) mask) mask ks us cnt cap phase aks aus acap)))))))
-  (def- hset-merge-pair ((a I64HashSet) (b I64HashSet)) -> I64HashSet
-    (let* ((c0 (if (fx> (i64hashset-cap a) (i64hashset-cap b)) (i64hashset-cap a) (i64hashset-cap b)))
-           (cap (if (fx< c0 256) 256 c0)))
-      (hset-merge-feed (i64hashset-keys a) (i64hashset-used a) 0 (i64hashset-cap a)
-                       (i64-vec-make cap 0) (u8-vec-make cap 0) 0 cap 0
-                       (i64hashset-keys b) (i64hashset-used b) (i64hashset-cap b))))
-
-  ;; 3. O(stripes) Metadata-Only Global Aggregation Fast Path
+  ;; 2. O(stripes) Metadata-Only Global Aggregation Fast Path
   ;; ---------------------------------------------------------------------------
   (def- stripe-col-zone-lp ((sts (pvec c/DwStripe)) (ci i64) (si i64) (ns i64) (acc (? c/DwZoneMap))) -> (? c/DwZoneMap)
     (if (fx>= si ns) acc
@@ -417,7 +210,7 @@
     (GSlotIntMax (best i64) (has bool))
     (GSlotFltMin (best f64) (has bool))
     (GSlotFltMax (best f64) (has bool))
-    (GSlotDistI64 (hs I64HashSet))
+    (GSlotDistI64 (hs au/I64HashSet))
     (GSlotDistDense (bs u8-vec))
     (GSlotDistStr (m (map str bool))))
 
@@ -710,8 +503,8 @@
            (s/DwStrView (glob-slot-slice-lp items lo hi sp fk (GSlotDistStr (make-map))))
            (_ (let ((dom (if (null tbl) nil (dense-int-dom tbl ci 262144))))
                 (if (not (null dom))
-                  (GSlotDistDense (dense-dist-slice items lo hi ci (car dom) (u8-vec-make (cdr dom) 0)))
-                  (GSlotDistI64 (hset-next-chunk items lo hi ci (i64-vec-make 1024 0) (u8-vec-make 1024 0) 0 1024)))))))
+                  (GSlotDistDense (au/dw-dense-dist-slice items lo hi ci (car dom) (u8-vec-make (cdr dom) 0)))
+                  (GSlotDistI64 (au/dw-hset-next-chunk items lo hi ci (i64-vec-make 1024 0) (u8-vec-make 1024 0) 0 1024)))))))
         (p/AggCountStar (glob-slot-slice-lp items lo hi sp fk (GSlotCnt 0)))
         (p/AggCount (glob-slot-slice-lp items lo hi sp fk (GSlotCnt 0)))
         (p/AggSum (glob-slot-slice-lp items lo hi sp fk
@@ -743,9 +536,9 @@
       ((GSlotIntMax b1 h1) (match b ((GSlotIntMax b2 h2) (cond ((not h1) b) ((not h2) a) ((fx> b2 b1) (GSlotIntMax b2 t)) (t a))) (_ a)))
       ((GSlotFltMin b1 h1) (match b ((GSlotFltMin b2 h2) (cond ((not h1) b) ((not h2) a) ((fx< (s/dw-f64-cmp-total b2 b1) 0) (GSlotFltMin b2 t)) (t a))) (_ a)))
       ((GSlotFltMax b1 h1) (match b ((GSlotFltMax b2 h2) (cond ((not h1) b) ((not h2) a) ((fx> (s/dw-f64-cmp-total b2 b1) 0) (GSlotFltMax b2 t)) (t a))) (_ a)))
-      ((GSlotDistI64 h1) (match b ((GSlotDistI64 h2) (GSlotDistI64 (hset-merge-pair h1 h2))) (_ a)))
+      ((GSlotDistI64 h1) (match b ((GSlotDistI64 h2) (GSlotDistI64 (au/dw-hset-merge-pair h1 h2))) (_ a)))
       ((GSlotDistDense b1)
-       (match b ((GSlotDistDense b2) (let ((n (u8-vec-len b1))) (GSlotDistDense (dense-dist-or b1 b2 0 n (u8-vec-make n 0))))) (_ a)))
+       (match b ((GSlotDistDense b2) (let ((n (u8-vec-len b1))) (GSlotDistDense (au/dw-dense-dist-or b1 b2 0 n (u8-vec-make n 0))))) (_ a)))
       ((GSlotDistStr m1) (match b ((GSlotDistStr m2) (GSlotDistStr (merge-str-map-lp (map-keys m2) m1))) (_ a)))))
   (def- merge-glob-lp ((a (pvec GlobSlot)) (b (pvec GlobSlot)) (i i64) (n i64) (acc (pvec GlobSlot))) -> (pvec GlobSlot)
     (if (fx>= i n) acc (merge-glob-lp a b (fx+ i 1) n (pvec-push acc (merge-glob-slot (pvec-ref a i) (pvec-ref b i))))))
@@ -783,7 +576,7 @@
         ((GSlotFltMax b h)
          (if (not h) (res/Ok (s/DwValNull))
            (res/Ok (match ty (s/DwF32 (s/DwValF32 (s/dw-f64-canon b))) (_ (s/DwValF64 (s/dw-f64-canon b)))))))
-        ((GSlotDistI64 hs) (res/Ok (s/DwValI64 (i64hashset-cnt hs))))
+        ((GSlotDistI64 hs) (res/Ok (s/DwValI64 (au/i64hashset-cnt hs))))
         ((GSlotDistDense bs) (res/Ok (s/DwValI64 (u8-vec-sum bs))))
         ((GSlotDistStr m) (res/Ok (s/DwValI64 (len m)))))))
   (def- fin-glob-lp ((sc s/DwSchema) (specs (pvec p/DwAggSpec)) (slots (pvec GlobSlot))
@@ -1386,7 +1179,7 @@
                              row-i))
         ((fx= (u8-vec-ref ous ri) 1)
          (let ((k (i64-vec-ref oks ri)))
-           (grp-hash-rehash-ins pl items lo hi ri ocap k (hash-i64-slot k nmask) oks osks ous oiv ofv ocv
+           (grp-hash-rehash-ins pl items lo hi ri ocap k (au/dw-hash-i64-slot k nmask) oks osks ous oiv ofv ocv
                                 nks nsks nus niv nfv ncv nmask cnt row-i)))
         (t
          (grp-hash-rehash-cont pl items lo hi (fx+ ri 1) ocap oks osks ous oiv ofv ocv
@@ -1476,7 +1269,7 @@
                                     (k1 (if (c/dw-valid-get (c/dw-col-valid c1) r)
                                           (fx- (c/dw-col-i64-at c1 r) (dwgrpplan-min1 pl)) (fx- d1 1))))
                                (fx+ (fx* k0 d1) k1))))
-                        (sl (hash-i64-slot k mask)))
+                        (sl (au/dw-hash-i64-slot k mask)))
                    (cond
                      ((fx= (u8-vec-ref us sl) 0)
                       (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i
@@ -1487,7 +1280,7 @@
                                           (i32-vec-set gids gi sl) cap cnt ks sks us iv fv cv))
                      (t (grp-hash-probe-i64 pl items lo hi gcol cols idx i n start-i k (fxand (fx+ sl 1) mask) mask
                                             gids cap cnt ks sks us iv fv cv))))
-                 (let* ((s0 (c/dw-col-str-at gcol r)) (h (bytes-xxh64-low s0 0 (len s0) 0)) (sl (hash-i64-slot h mask)))
+                 (let* ((s0 (c/dw-col-str-at gcol r)) (h (bytes-xxh64-low s0 0 (len s0) 0)) (sl (au/dw-hash-i64-slot h mask)))
                    (cond
                      ((fx= (u8-vec-ref us sl) 0)
                       (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i
@@ -1739,7 +1532,7 @@
                         (copy-soa-i64 ocv ocap ncap oslots nslots 0 na ncv)))
         ((fx= (u8-vec-ref ous ri) 1)
          (let ((k (i64-vec-ref oks ri)))
-           (merge-hash-rehash-ins pl rs si ri ocap k (hash-i64-slot k nmask) oks osks ous oiv ofv ocv
+           (merge-hash-rehash-ins pl rs si ri ocap k (au/dw-hash-i64-slot k nmask) oks osks ous oiv ofv ocv
                                   nks nsks nus niv nfv ncv nmask cnt)))
         (t
          (merge-hash-rehash pl rs si (fx+ ri 1) ocap oks osks ous oiv ofv ocv
@@ -1796,7 +1589,7 @@
                                   (fx- ncap 1) cnt)))
             (t
              (let* ((k (i64-vec-ref (dwgrpresult-keys src) si)) (mask (fx- cap 1)))
-               (merge-hash-probe pl rs src si k (hash-i64-slot k mask) mask cap cnt ks sks us iv fv cv))))))))
+               (merge-hash-probe pl rs src si k (au/dw-hash-i64-slot k mask) mask cap cnt ks sks us iv fv cv))))))))
 
   ;; Canonical ascending merge of non-empty worker DwGrpResults!
   (def dw-vec-grp-merge ((pl DwGrpPlan) (rs (list DwGrpResult))) -> DwGrpResult

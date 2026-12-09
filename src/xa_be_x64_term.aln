@@ -240,12 +240,19 @@
          (data-map (at ctx 1))
          (valtbl (xa-air-fn-valtbl air-fn))
          (no-tc-p (xa-be-x64-fn-no-tc-p air-fn))
+         (raw-mv-p (xa-air-int-fn-raw-mv-p air-fn))
+         (win64-p (and (fx> (vec-len ctx) 13) (not (null (at ctx 13))) (xa-tgt-win64-abi-p (at ctx 13))))
          (part (xa-be-x64-partition-ret-args args (xa-air-fn-rets air-fn) valtbl nil nil))
          (gpr-items (car part))
          (fp-items (cdr part))
-         (_fp-chk (if (xa-be-x64-fp-ret-count-ok-p (xa-list-len fp-items))
-                    nil
-                    (error (cat "x64 ret FP overflow: max 8 FP/SIMD return regs, got " (str (xa-list-len fp-items))))))
+         (nf (xa-list-len fp-items))
+         (ng (xa-list-len gpr-items))
+         (_fp-chk (cond
+                    ((and raw-mv-p (or (fx> nf (xa-be-x64-raw-mv-fp-limit win64-p)) (fx> ng 4) (fx> (fx+ ng nf) 8)))
+                     (error (cat "x64 raw-mv ret overflow: ng=" (cat (str ng) (cat " nf=" (str nf))))))
+                    ((not (xa-be-x64-fp-ret-count-ok-p nf))
+                     (error (cat "x64 ret FP overflow: max 8 FP/SIMD return regs, got " (str nf))))
+                    (t nil)))
          ;; Emit FP/SIMD return lanes xmm0..xmm7 first (uses only XMM + r11 + tmp*, leaves GPRs intact)
          (tfp '("xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5" "xmm6" "xmm7"))
          (fp-sp (if (null fp-items)
@@ -256,12 +263,11 @@
                   (error (cat "Ret FP parcopy error: " (nth 1 fp-movs)))
                   (->> st
                     (xa-be-x64-emit-parcopy-movs fp-movs fr)
-                    (xa-be-x64-load-imm-typed-args (cdr fp-sp) loc-map vmap fr data-map))))
-         (ng (xa-list-len gpr-items)))
+                    (xa-be-x64-load-imm-typed-args (cdr fp-sp) loc-map vmap fr data-map)))))
     (cond
       ((fx= ng 0)
        (let ((st1 (xa-be-x64-emit (list 4 0 7) st-fp)))
-         (->> (if no-tc-p st1 (xa-be-x64-emit (list 150 224 0) st1))
+         (->> (if (or no-tc-p raw-mv-p) st1 (xa-be-x64-emit (list 150 224 0) st1))
            (xa-be-x64-emit-prof-exit fr)
            (xa-be-x64-emit-epilogue fr)
            (xa-be-x64-emit (list 21)))))
@@ -270,13 +276,13 @@
               (a0 (car it0))
               (box0 (equal (str (cdr it0)) "val"))
               (st1 (xa-be-x64-load-op-gpr a0 0 loc-map vmap fr box0 data-map st-fp)))
-         (->> (if no-tc-p st1 (xa-be-x64-emit (list 150 224 0) st1))
+         (->> (if (or no-tc-p raw-mv-p) st1 (xa-be-x64-emit (list 150 224 0) st1))
            (xa-be-x64-emit-prof-exit fr)
            (xa-be-x64-emit-epilogue fr)
            (xa-be-x64-emit (list 21)))))
       (t
-       ;; Multi-value GPR return: v4..v7 -> gs:[232..256], v0..v3 -> rax, rdx, rcx, r8 via parcopy!
-       (let* ((st1 (xa-be-x64-store-mv-extra-typed gpr-items 0 loc-map vmap fr data-map st-fp))
+       ;; Multi-value GPR return: v4..v7 -> gs:[232..256] (dynamic only), v0..v3 -> rax, rdx, rcx, r8 via parcopy!
+       (let* ((st1 (if raw-mv-p st-fp (xa-be-x64-store-mv-extra-typed gpr-items 0 loc-map vmap fr data-map st-fp)))
               (mv-pairs (xa-be-x64-typed-reg-pairs gpr-items '("rax" "rdx" "rcx" "r8") nil vmap loc-map nil nil))
               (reg-pairs (car mv-pairs))
               (imm-items (cdr mv-pairs))
@@ -286,14 +292,20 @@
                      (xa-be-x64-emit-parcopy-movs movs fr st1)))
               (st3 (xa-be-x64-load-imm-typed-args imm-items loc-map vmap fr data-map st2))
               (frameless-p (xa-be-x64-fr-frameless-p fr))
-              (st4 (->> st3
-                     (xa-be-x64-emit (list 4 11 ng))
-                     (xa-be-x64-emit (list 71 216 11))
-                     (xa-be-x64-emit
-                       (if frameless-p
-                         (list 14 11 4 8)
-                         (list 14 11 5 16)))
-                     (xa-be-x64-emit (list 71 224 11)))))
+              ;; For `raw-mv` with ng >= 2, emit a read-only scratch load `(70 11 224)` (`mov r11, gs:[224]`) so
+              ;; `xa-be-x64-lv-split` marks `mv-p = t` and peephole DCE preserves `rdx`/`rcx`/`r8` at `ret` with zero TC writes.
+              (st4 (cond
+                     (no-tc-p st3)
+                     (raw-mv-p (xa-be-x64-emit (list 70 11 224) st3))
+                     (t
+                      (->> st3
+                        (xa-be-x64-emit (list 4 11 ng))
+                        (xa-be-x64-emit (list 71 216 11))
+                        (xa-be-x64-emit
+                          (if frameless-p
+                            (list 14 11 4 8)
+                            (list 14 11 5 16)))
+                        (xa-be-x64-emit (list 71 224 11)))))))
          (->> st4
            (xa-be-x64-emit-prof-exit fr)
            (xa-be-x64-emit-epilogue fr)
@@ -1519,8 +1531,11 @@
          (let* ((cname (xa-air-v-callee-name args))
                 (flbl (xa-be-x64-fn-lbl cname fn-lbl-map))
                 (tg (xa-be-x64-retguard-code (xa-air-term-attrs term)))
-                (st1 (->> st
-                       (xa-be-x64-emit-fixed-args-setup (cdr args) nil valtbl loc-map vmap fr data-map)
+                (td (if (fx> (vec-len ctx) 13) (vec-ref ctx 13) nil))
+                (st0 (if (not (null (xa-air-int-abi-attr term)))
+                       (xa-be-x64-emit-abi-args-setup term (cdr args) nil valtbl loc-map vmap fr data-map td t st)
+                       (xa-be-x64-emit-fixed-args-setup (cdr args) nil valtbl loc-map vmap fr data-map st)))
+                (st1 (->> st0
                        (xa-be-x64-emit-prof-exit fr)
                        (xa-be-x64-emit-epilogue fr))))
            (if (null tg)
@@ -2165,17 +2180,7 @@
                      (xa-be-x64-lower-blk-insts insts (fx+ i (car sam)) n bstart air-fn ctx (cdr sam))
                      (let* ((ipos (fx+ bstart (fx* 2 (fx+ i 1))))
                             (st1 (if (and (fx= c0 108) (fx= c2 102) (or (equal opstr "l.fma") (equal opstr "l.fmsub")))
-                                   (let* ((args (xa-air-inst-args ins))
-                                          (d0 (car (xa-air-inst-dsts ins)))
-                                          (d0-xloc (xa-be-x64-vreg-loc (xa-air-v-dst-name d0)
-                                                     (at ctx 2) (at ctx 3) (at ctx 4))))
-                                     (if (equal opstr "l.fmsub")
-                                       (xa-be-x64-emit-fmsub d0-xloc (xa-air-v-dst-type d0)
-                                         (nth 0 args) (nth 1 args) (nth 2 args)
-                                         (at ctx 2) (at ctx 3) (at ctx 4) (at ctx 1) st)
-                                       (xa-be-x64-emit-fma d0-xloc (xa-air-v-dst-type d0)
-                                         (nth 0 args) (nth 1 args) (nth 2 args)
-                                         (at ctx 2) (at ctx 3) (at ctx 4) (at ctx 1) st)))
+                                   (xa-be-x64-lower-fma-op ins opstr ctx st)
                                    (xa-be-x64-lower-inst-op ins ipos air-fn ctx st opstr c0 c2))))
                        (xa-be-x64-lower-blk-insts insts (fx+ i 1) n bstart air-fn ctx st1)))))))))))))
 
@@ -2220,7 +2225,7 @@
                (fr (at ctx 4))
                (opc (if (equal (nth 0 (xa-be-x64-vec-info (xa-air-v-dst-type (car d1s)))) "f64") 134 171))
                (dx (xa-be-x64-op-xmm-id (xa-be-x64-vreg-loc (xa-air-v-dst-name (car d1s)) loc-map vmap fr)))
-               (ad (if (fx< dx 0) nil (xa-be-x64-v-addr (nth 0 rem0) (nth 1 rem0) loc-map vmap fr st))))
+               (ad (if (fx< dx 0) nil (xa-be-x64-v-addr (nth 0 rem0) (nth 1 rem0) (cdr (cdr rem0)) loc-map vmap fr st))))
           (if (null ad) nil (xa-be-x64-emit (list opc dx (nth 0 ad) (nth 1 ad)) (nth 2 ad))))))))
 
 ;; Detect pure boolean-join trampoline blocks J(p) -> (br p T F) [with optional 1-insn b1-normalize/eq0/ne0]
@@ -2538,8 +2543,8 @@
       (cond
         ((not (numberp op))
          (cons (cat "non-integer opcode at #" (str idx)) errs))
-        ((or (fx< op 0) (fx> op 209) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
-         (cons (cat "opcode out of range 0..209 at #" (str idx)) errs))
+        ((or (fx< op 0) (fx> op 242) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+         (cons (cat "opcode out of range 0..242 at #" (str idx)) errs))
         ((fx= op 191)
          (if (or (null (cdr ins))
                  (and (null (cdr (cdr ins))) (numberp (nth 1 ins)) (not (f64p (nth 1 ins))) (>= (nth 1 ins) 0)
@@ -2595,7 +2600,7 @@
            (cons (cat "invalid rip store operand at #" (str idx)) errs)))
         ((or (fx= op 18) (fx= op 19) (fx= op 57) (fx= op 58) (fx= op 59) (fx= op 60)
              (fx= op 61) (fx= op 62) (fx= op 63) (fx= op 64) (fx= op 65) (fx= op 66)
-             (fx= op 67) (fx= op 138) (fx= op 207))
+             (fx= op 67) (fx= op 138) (fx= op 207) (fx= op 238))
          (if (xa-be-x64-chk-reg-p (nth 1 ins))
            errs
            (cons (cat "invalid unary/shift reg operand at #" (str idx)) errs)))
@@ -2628,14 +2633,36 @@
          (fx= op 90) (fx= op 91) (fx= op 92) (fx= op 93) (fx= op 94) (fx= op 99)
          (fx= op 100) (fx= op 101) (fx= op 102) (fx= op 116) (fx= op 117) (fx= op 118)
          (fx= op 119) (fx= op 132) (fx= op 133) (fx= op 139) (fx= op 163)
-         (fx= op 152) (fx= op 153) (fx= op 154) (fx= op 156) (fx= op 158) (fx= op 159) (fx= op 160)
+         (fx= op 152) (fx= op 153) (fx= op 154) (fx= op 156) (fx= op 158) (fx= op 159) (fx= op 160) (fx= op 240) (fx= op 241) (fx= op 242)
          (fx= op 164) (fx= op 165) (fx= op 166) (fx= op 167) (fx= op 168) (fx= op 169) (fx= op 170)
          (fx= op 173) (fx= op 179) (fx= op 181) (fx= op 184) (fx= op 185) (fx= op 192) (fx= op 193) (fx= op 194) (fx= op 195)
-         (and (fx>= op 198) (fx<= op 206)) (fx= op 208) (fx= op 209))
+         (and (fx>= op 198) (fx<= op 206)) (fx= op 208) (fx= op 209) (fx= op 214))
      (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins)))
        errs
        (cons (cat "invalid reg operand at #" (str idx)) errs)))
-    ((or (fx= op 155) (fx= op 157))
+    ((or (fx= op 235) (fx= op 236))
+     (if (and (xa-proper-list-p ins) (fx= (xa-list-len ins) 2) (xa-be-x64-chk-reg-p (nth 1 ins)))
+       errs
+       (cons (cat "invalid rdrand/rdseed operand at #" (str idx)) errs)))
+    ((or (and (fx>= op 227) (fx<= op 234)) (fx= op 237))
+     (if (and (xa-proper-list-p ins) (fx= (xa-list-len ins) 1))
+       errs
+       (cons (cat "unexpected operand on 0-arg ISA op at #" (str idx)) errs)))
+    ((and (fx>= op 215) (fx<= op 226))
+     (if (and (xa-proper-list-p ins)
+              (fx= (xa-list-len ins) (case op ((215 216 221 223 226) 4) (else 3)))
+              (not (f64p (nth 1 ins))) (xa-be-x64-chk-reg-p (nth 1 ins))
+              (or (fx= op 220) (and (not (f64p (nth 2 ins))) (xa-be-x64-chk-reg-p (nth 2 ins))))
+              (case op
+                ((215 216) (and (not (f64p (nth 3 ins))) (xa-be-x64-chk-reg-p (nth 3 ins))))
+                ((220 221 223)
+                 (let ((imm (nth (if (fx= op 220) 2 3) ins)))
+                   (and (numberp imm) (not (f64p imm)) (>= imm 0) (<= imm 255))))
+                (226 (equal (nth 3 ins) 0))
+                (else t)))
+       errs
+       (cons (cat "invalid FMA/dot/FP16 operand at #" (str idx)) errs)))
+    ((or (fx= op 155) (fx= op 157) (fx= op 239))
      (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins))
               (numberp (nth 3 ins)) (>= (nth 3 ins) 0) (<= (nth 3 ins) 255))
        errs
@@ -2708,6 +2735,15 @@
         (cons (cat "invalid SSE SIB load operand at #" (str idx)) errs))
        ((fx= (nth 3 ins) 4) (cons (cat "illegal rsp SIB index at #" (str idx)) errs))
        (t errs)))
+    ((or (fx= op 210) (fx= op 211))
+     (cond
+       ((not (and (fx= (xa-list-len ins) 7) (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins))
+                  (xa-be-x64-chk-reg-p (nth 3 ins)) (numberp (nth 4 ins)) (xa-be-x64-i32-fits (nth 4 ins))
+                  (numberp (nth 5 ins)) (not (f64p (nth 5 ins))) (>= (nth 5 ins) 0) (<= (nth 5 ins) 3)
+                  (numberp (nth 6 ins)) (not (f64p (nth 6 ins))) (>= (nth 6 ins) 0) (<= (nth 6 ins) 3)))
+        (cons (cat "invalid SIB vector move operand at #" (str idx)) errs))
+       ((fx= (nth (if (fx= op 211) 2 3) ins) 4) (cons (cat "illegal rsp SIB index at #" (str idx)) errs))
+       (t errs)))
     ((fx= op 190)
      (cond
        ((not (and (fx= (xa-list-len ins) 6) (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins))
@@ -2718,7 +2754,7 @@
        (t errs)))
     ((or (fx= op 108) (fx= op 109) (fx= op 110) (fx= op 113) (fx= op 123) (fx= op 124)
          (fx= op 125) (fx= op 129) (fx= op 130) (fx= op 131) (fx= op 161) (fx= op 162)
-         (fx= op 172) (fx= op 174) (fx= op 175) (fx= op 176))
+         (fx= op 172) (fx= op 174) (fx= op 175) (fx= op 176) (fx= op 212) (fx= op 213))
      (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins)) (xa-be-x64-chk-reg-p (nth 3 ins)))
        errs
        (cons (cat "invalid 3-reg AVX operand at #" (str idx)) errs)))
@@ -2744,10 +2780,10 @@
        (and (equal (nth 1 ins) 5) (numberp (nth 2 ins)) (fx< (nth 2 ins) 0)))
       (148
        (and (equal (nth 2 ins) 5) (numberp (nth 5 ins)) (fx< (nth 5 ins) 0)))
-      ((40 42 44 187 196 197 120)
+      ((40 42 44 187 196 197 210 120)
        (let ((t4 (cdr (cdr (cdr (cdr ins))))))
          (and (equal (nth 2 ins) 5) (pairp t4) (numberp (car t4)) (fx< (car t4) 0))))
-      ((41 43 45 188 190)
+      ((41 43 45 188 190 211)
        (let ((t4 (cdr (cdr (cdr (cdr ins))))))
          (and (equal (nth 1 ins) 5) (pairp t4) (numberp (car t4)) (fx< (car t4) 0))))
       (else nil))))

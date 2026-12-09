@@ -307,7 +307,7 @@ func xaeTraitTagTyname(tg any, smap any) string {
 
 // Concrete type name a value dispatches on: the five primitives plus the declared struct/data type of a tagged
 // instance (a BigInt names int). t and nil dispatch as bool (never as sym), matching the typechecker's view of
-// boolean literals.
+// boolean literals. A persistent vector names pvec, never vec, since the compiler types it `(pvec T)`.
 func xaeTraitValTyname(v any, smap any) string {
 	if (v == nil) {
 		return "bool"
@@ -332,6 +332,8 @@ func xaeTraitValTyname(v any, smap any) string {
 		} else {
 			return xaeTypeName(v)
 		}
+	} else if (alTruthy(xaePlainVecP(v)) && alTruthy(pvecp(v))) {
+		return "pvec"
 	} else if alTruthy(xaePlainVecP(v)) {
 		if (alLen(v) >= 1) {
 			return xaeTraitTagTyname(alAt(v, 0), smap)
@@ -347,7 +349,8 @@ func xaeTraitValTyname(v any, smap any) string {
 // specific first and the first registered impl wins: an exact i64 or f64 impl beats int, int beats num (a BigInt
 // starts at int and falls back to an i64 impl last, whose parameter guard then reports the i64 overflow as before),
 // nil is a bool before it is the empty list, and a cons is a list (only when it is a proper list, see
-// xae-trait-cand-ok-p) before it is a pair.
+// xae-trait-cand-ok-p) before it is a pair. A persistent vector is only a pvec: as in compiled code, an impl over
+// `(vec a)` never answers it.
 func xaeTraitValCands(v any, smap any) any {
 	if (v == nil) {
 		return []any{"bool", "list"}
@@ -650,8 +653,10 @@ func xaeTraitParChk(tr string, key string, v any, smap any) bool {
 		trss := alAt(par, 2)
 		if alEqual(kind, "list") {
 			xaeTraitDescChk(v, alCons(alSym("list"), 0), names, trss, tr, key, smap)
-		} else if alEqual(kind, "vec") {
+		} else if (alEqual(kind, "vec") || alEqual(kind, "pvec")) {
 			xaeTraitDescChk(v, alCons(alSym("vec"), 0), names, trss, tr, key, smap)
+		} else if alEqual(kind, "?") {
+			xaeTraitDescChk(v, alCons(alSym("opt"), 0), names, trss, tr, key, smap)
 		} else if alEqual(kind, "pair") {
 			xaeTraitDescChk(v, alCons(alSym("pair"), alCons(0, 1)), names, trss, tr, key, smap)
 		} else {
@@ -2268,7 +2273,7 @@ func xaeImplFillDefaults(ms any, tname string, ty string, tysym any, tp string, 
 			return xaeImplFillDefaults(alTail(ms), tname, ty, tysym, tp, btp, genv, tbl)
 		} else {
 			clo := xaeImplBuildMethod(
-				xaeTraitDefaultForm(rec, tp, tysym),
+				xaeT21nDefaultForm(rec, tp, tysym, tname, ty, xaeGenvStructs(genv)),
 				rec,
 				tname,
 				ty,
@@ -2747,10 +2752,11 @@ func xaeImplPlainHdrP(h any, smap any) bool {
 		(!(xaeLookupTrait(stringDowncase(alStr(alHead(h))), smap) == nil)))
 }
 
-// Kind and type-argument count of a parameterized impl's type constructor: list, vec and pair are built in, any
-// other name must be a declared generic struct or data type; (values "" 0) when it is none of them.
+// Kind and type-argument count of a parameterized impl's type constructor: list, vec, pvec, the option `?` and pair
+// are built in (the compiler's `xa-tr-ctor-arity`), any other name must be a declared generic struct or data type;
+// (values "" 0) when it is none of them.
 func xaeImplParCtor(ctor string, smap any) any {
-	if (alEqual(ctor, "list") || alEqual(ctor, "vec")) {
+	if (alEqual(ctor, "list") || alEqual(ctor, "vec") || alEqual(ctor, "pvec") || alEqual(ctor, "?")) {
 		return alValues(ctor, 1)
 	} else if alEqual(ctor, "pair") {
 		return alValues(ctor, 2)

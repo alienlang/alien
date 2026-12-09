@@ -336,7 +336,10 @@
 
     ;; (__acr_rt_pid_alive pid) -> t iff a local pid names a live actor (one `monitor` would watch rather than
     ;; answer with an immediate noproc DOWN); nil once reaping has started. A remote pid answers t (watch it with
-    ;; monitor). Reaping clears act+88 before it delivers any DOWN, so a caller that consumed the DOWN sees nil.
+    ;; monitor). Reaping clears act+88 (release) before it delivers any DOWN, so a caller that consumed the DOWN sees
+    ;; nil. The answer comes from the lock-free rt_acr_tbl_alive_lf (no stripe lock, no pin, no refcount traffic on a
+    ;; shared target); only an undecided probe, which a concurrent unlink in the same stripe causes, takes the locked
+    ;; lookup.
     (routine "rt_acr_pid_alive" ((target_pid_val val)) -> (val)
       (call-void "rt_w1s_chk_cap" 32)
       (let ((wp i64 (val->i64 target_pid_val)))
@@ -347,6 +350,8 @@
                (dst_local i64 (and raw_pid 4294967295))
                (my_node i64 (load-acq i64 (i64->ptr (sym-addr "rt_node_id")) 0)))
           (if (and (!= dst_node my_node) (!= dst_node 0)) (ret (true)))
+          (let ((lf i64 (call "rt_acr_tbl_alive_lf" dst_local)))
+            (if (>= lf 0) (ret (if (!= lf 0) (true) (nil)))))
           (let ((target i64 (call "rt_acr_tbl_lookup" dst_local)))
             (if (== target 0) (ret (nil)))
             (let ((live i64 (load-acq i64 (i64->ptr target) 88)))

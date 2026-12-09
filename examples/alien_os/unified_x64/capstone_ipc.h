@@ -1,0 +1,224 @@
+/* Shared Capstone Wave-1 ABI constants, domain IDs, opcodes, error codes, and naturally aligned IPC/syscall
+ * structs consumed by both the kernel (kcapstone.c) and the Wave-1 Ring-3 services. */
+#ifndef ALIENOS_CAPSTONE_IPC_H
+#define ALIENOS_CAPSTONE_IPC_H
+
+#include <stdint.h>
+
+/* ---- Canonical Policy Domain IDs (Section 2.1) ---- */
+#define DOM_KERNEL 1u
+#define DOM_INIT 2u
+#define DOM_FILES 3u
+#define DOM_ALIEN_PIC 6u
+#define DOM_PROBE 9u
+#define DOM_ALIEN_AI 13u
+#define DOM_DISPLAY 14u
+#define DOM_BLK_DRV 40u
+#define DOM_NIC_DRV 46u
+
+/* ---- Kernel-provisioned service endpoint CapTable slots (16..31) ---- */
+#define CAP_EP_BLK_DRV 16u
+#define CAP_EP_FILES 17u
+#define CAP_EP_DISPLAY 18u
+#define CAP_EP_PROBE 19u
+#define CAP_EP_NETBROKER 20u
+
+/* ---- Typed OutcomeCode (Section 4.3) ---- */
+#define OUTCOME_CLEAN_NONE 0u
+#define OUTCOME_COMMITTED 1u
+#define OUTCOME_SPENT_INDETERMINATE 2u
+#define OUTCOME_ISSUED_INDETERMINATE 3u
+
+/* ---- SYS_FLOOR_OP operations ---- */
+#define FLOOR_OP_READ 0u
+#define FLOOR_OP_ADVANCE 1u
+
+/* ---- SYS_CAP32_OP operations (Section 4.1) ---- */
+#define CAP32_OP_TICKET_CREATE 0u
+#define CAP32_OP_MINT 1u
+#define CAP32_OP_REVOKE 2u
+#define CAP32_OP_SNAPSHOT_EGRESS 3u
+#define CAP32_OP_SPACE_MUT_BEGIN 4u
+#define CAP32_OP_SPACE_MUT_END 5u
+#define CAP32_OP_SPACE_MUT_RECOVER 6u
+#define CAP32_OP_SNAPSHOT_SPACE_EPOCH 7u
+
+/* ---- Canonical 28-code wire IPC error registry (1-based index into lib/os_sys.aln err-codes) ---- */
+#define CAP_ERR_OK 0u
+#define CAP_ERR_ARG 1u
+#define CAP_ERR_PATH 2u
+#define CAP_ERR_RIGHTS 3u
+#define CAP_ERR_REVOKED 4u
+#define CAP_ERR_STALE 5u
+#define CAP_ERR_PRINCIPAL 6u
+#define CAP_ERR_STATE 7u
+#define CAP_ERR_MOVED 8u
+#define CAP_ERR_PERM 9u
+#define CAP_ERR_ENOENT 10u
+#define CAP_ERR_EXIST 11u
+#define CAP_ERR_CAS 12u
+#define CAP_ERR_QUOTA 13u
+#define CAP_ERR_RO 14u
+#define CAP_ERR_ONESHOT 15u
+#define CAP_ERR_DST 16u
+#define CAP_ERR_SIZE 17u
+#define CAP_ERR_LIMIT 18u
+#define CAP_ERR_NOSYS 19u
+#define CAP_ERR_KIND 20u
+#define CAP_ERR_CORRUPT 21u
+#define CAP_ERR_SIG 22u
+#define CAP_ERR_ROLLBACK 23u
+#define CAP_ERR_DEV_FAULT 24u
+#define CAP_ERR_DEV_TIMEOUT 25u
+#define CAP_ERR_NET_RESET 26u
+#define CAP_ERR_NET_TIMEOUT 27u
+#define CAP_ERR_NET_PROTO 28u
+
+/* ---- Closed service opcode registry (Section 4.2) ---- */
+#define OP_BLK_PING 0x00ffu
+#define OP_FS_STAT 0x0100u
+#define OP_FS_READ 0x0101u
+#define OP_FS_CREATE 0x0102u
+#define OP_FS_WRITE 0x0103u
+#define OP_FS_LIST 0x0104u
+#define OP_FS_BROKER_FETCH 0x0105u
+#define OP_FS_PICKER_LIST 0x0106u
+#define OP_UI_SUBMIT_DL 0x0200u
+#define OP_UI_CONSENT_REQ 0x0201u
+#define OP_UI_CONSENT_TICKET_NOTIFY 0x0202u
+#define OP_UI_POLL_GESTURE 0x0203u
+#define OP_NET_UDP_DIAL_SEND 0x0300u
+#define OP_NET_CONSENT_UDP_SEND 0x0301u
+#define OP_NET_RECV 0x0302u
+#define OP_BLK_READ_4K 0x0400u
+#define OP_BLK_WRITE_4K 0x0401u
+#define OP_BLK_FLUSH 0x0402u
+#define OP_NIC_TX_RX_CTRL 0x0403u
+
+/* ---- IPC msg word flags & bit helpers ---- */
+#define IPC_MSG_IS_REPLY (1ull << 62)
+#define IPC_FLAG_RAW_4K 1u
+#define IPC_FLAG_ONEWAY 2u
+
+static inline uint64_t cap_msg_req_env(uint16_t op, uint16_t payload_len, uint16_t req_tag) {
+    return (uint64_t)op | ((uint64_t)payload_len << 32) | ((uint64_t)(req_tag & 0x3fffu) << 48);
+}
+static inline uint64_t cap_msg_rep_env(uint16_t op, uint16_t err_code, uint16_t payload_len, uint16_t req_tag) {
+    return IPC_MSG_IS_REPLY | (uint64_t)op | ((uint64_t)err_code << 16) | ((uint64_t)payload_len << 32) |
+           ((uint64_t)(req_tag & 0x3fffu) << 48);
+}
+static inline uint64_t cap_msg_blk_raw_req(uint16_t op, uint32_t lba30) {
+    return (uint64_t)op | ((uint64_t)IPC_FLAG_RAW_4K << 16) | ((uint64_t)(lba30 & 0x3fffffffu) << 32);
+}
+static inline uint64_t cap_msg_blk_rep(uint16_t op, uint16_t err_code, uint32_t raw_flag, uint32_t outcome) {
+    return IPC_MSG_IS_REPLY | (uint64_t)op | ((uint64_t)err_code << 16) | ((uint64_t)(raw_flag & 1u) << 32) |
+           ((uint64_t)(outcome & 0xfu) << 33);
+}
+static inline uint64_t cap_msg_blk_ping_req(uint32_t ping_word30) {
+    return (uint64_t)OP_BLK_PING | ((uint64_t)(ping_word30 & 0x3fffffffu) << 32);
+}
+static inline uint64_t cap_msg_blk_ping_rep(uint32_t ping_word30) {
+    return IPC_MSG_IS_REPLY | (uint64_t)OP_BLK_PING | ((uint64_t)(ping_word30 & 0x3fffffffu) << 32);
+}
+
+/* ---- SYS_DOM_IDENT (136 B) & SYS_SVC_READY (104 B) structs ---- */
+struct dom_ident_dep {
+    uint32_t dep_dom_id;
+    uint32_t res;
+    uint64_t dep_dom_gen;
+    uint64_t dep_ready_ver;
+};
+struct dom_ident_out {
+    uint64_t boot_id;
+    uint64_t dom_id;
+    uint64_t dom_gen;
+    uint64_t ready_ver;
+    uint32_t dep_count;
+    uint32_t res;
+    struct dom_ident_dep deps[4];
+};
+struct svc_ready_obs {
+    uint32_t dep_count;
+    uint32_t res;
+    struct dom_ident_dep deps[4];
+};
+
+/* ---- Naturally aligned 72-byte moved-page IPC envelope header ---- */
+#define CAP_IPC_MAGIC_LE 0x3143504943534f41ull /* "AOSCIPC1" */
+struct cap_ipc_env {
+    uint64_t magic;
+    uint16_t version;
+    uint16_t opcode;
+    uint16_t err_code;
+    uint16_t flags;
+    uint32_t src_dom_id;
+    uint32_t reserved2;
+    uint64_t src_dom_gen;
+    uint64_t cap32_handle;
+    uint64_t arg0;
+    uint64_t arg1;
+    uint64_t arg2;
+    uint64_t arg3;
+};
+
+/* ---- Wave-2 SYS_CAP32_OP & SYS_INP_RECV naturally aligned ABI structs (Section 4.1) ---- */
+struct consent_ticket_req {
+    uint32_t req_dom_id;             /* 0..3 */
+    uint32_t owner_dom_id;           /* 4..7 (=3) */
+    uint64_t req_dom_gen;            /* 8..15 */
+    uint64_t space_id;               /* 16..23 */
+    uint64_t obj_id;                 /* 24..31 */
+    uint64_t obj_ver;                /* 32..39 */
+    uint64_t expiry_ms;              /* 40..47 */
+    uint64_t presented_egress_epoch; /* 48..55 */
+    uint32_t obj_meta_epoch;         /* 56..59 */
+    uint32_t sink;                   /* 60..63 */
+    uint32_t dest_ip;                /* 64..67 */
+    uint16_t dest_port;              /* 68..69 */
+    uint16_t proto;                  /* 70..71 */
+    uint32_t ev_m_gen;               /* 72..75 */
+    uint32_t reserved;               /* 76..79 (=0) */
+    uint64_t picker_space_epoch;     /* 80..87 */
+    uint8_t photo_cid[32];           /* 88..119 */
+};
+
+struct cap32_mint_req {
+    uint64_t ticket_id;      /* 0..7 */
+    uint32_t dst_dom_id;     /* 8..11 */
+    uint32_t obj_meta_epoch; /* 12..15 */
+    uint64_t dst_dom_gen;    /* 16..23 */
+    uint64_t space_id;       /* 24..31 */
+    uint64_t obj_id;         /* 32..39 */
+    uint64_t obj_ver;        /* 40..47 */
+    uint64_t expiry_ms;      /* 48..55 */
+    uint32_t sink;           /* 56..59 */
+    uint32_t dest_ip;        /* 60..63 */
+    uint8_t photo_cid[32];   /* 64..95 */
+};
+
+struct egress_snapshot {
+    uint64_t egress_epoch;  /* 0..7 */
+    uint32_t dest_ip;       /* 8..11 */
+    uint16_t dest_port;     /* 12..13 */
+    uint16_t proto;         /* 14..15 */
+    uint32_t zone_mask;     /* 16..19 */
+    uint32_t max_req_bytes; /* 20..23 */
+    uint32_t flags;         /* 24..27 */
+    uint32_t res;           /* 28..31 */
+};
+
+struct cap_inp_event {
+    uint16_t type;         /* 0..1 */
+    uint16_t code;         /* 2..3 */
+    uint32_t value;        /* 4..7 */
+    uint64_t t_us;         /* 8..15 */
+    uint64_t in_seq;       /* 16..23 */
+    uint64_t overflow_cnt; /* 24..31 */
+};
+
+_Static_assert(sizeof(struct consent_ticket_req) == 120, "consent_ticket_req must be 120 bytes");
+_Static_assert(sizeof(struct cap32_mint_req) == 96, "cap32_mint_req must be 96 bytes");
+_Static_assert(sizeof(struct egress_snapshot) == 32, "egress_snapshot must be 32 bytes");
+_Static_assert(sizeof(struct cap_inp_event) == 32, "cap_inp_event must be 32 bytes");
+
+#endif

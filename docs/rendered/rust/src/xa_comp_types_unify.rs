@@ -341,7 +341,8 @@ pub fn xa_gtyp_absorb_deep_loop(stk: Val, subst: Val, n: Val) -> Val {
 }
 
 /// Name of the user nominal a resolved term refers to: the `"struct:<name>"` string a struct or ADT evaluates to
-/// (`"data:"` / `"adt:"` too) or the head of a `("g" name args)` application; else nil.
+/// (`"data:"` / `"adt:"` too), the nominal code `"nt:<name>:<rk>"` of a newtype, or the head of a `("g" name args)`
+/// application; else nil.
 pub fn xa_gtyp_claim_nom_name(t0: Val) -> Val {
     if stringp(t0) {
         let n = t0.len();
@@ -351,6 +352,8 @@ pub fn xa_gtyp_claim_nom_name(t0: Val) -> Val {
             (&t0[5..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
         } else if ((n > 4) && al_truthy(&(string_eq_at(t0, 0, "adt:")))) {
             (&t0[4..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        } else if al_truthy(&(xa_nt_code_p(t0))) {
+            xa_nt_code_name(t0)
         } else {
             None
         }
@@ -683,14 +686,21 @@ pub fn xa_gtyp_with_claim_noms(keys: Val, st0: Val) -> Val {
 /// (`xa-gtyp-eff-claim-p`), or owe one in the negative reading (`xa-gtyp-eff-claim-neg-p`, as a field
 /// `(fn ((fn (i64) i64 !pure)) i64)` does), with its own type parameters rigid and its effect parameters standing
 /// for `!dyn` (its type arguments cover those), directly or through a field of another qualifying nominal; iterated
-/// to a joint fixpoint over the finite set of declarations.
+/// to a joint fixpoint over the finite set of declarations. A refined newtype claims positively from the start
+/// (`xa-nt-refined-claims`): its predicate is erased like an effect, so no unknown value may be cast into it, and
+/// every nominal, generic instantiation or function type holding one inherits the claim through the same guards.
 pub fn xa_gtyp_claim_noms(keys: Val, st0: Val) -> Val {
     let decls = xa_gtyp_claim_decls(keys, st0, None);
     let tvtbl = xa_sb_get_val(" ?tvar", st0);
-    if decls.is_none() {
-        cons(None, None)
+    let rtbl = if al_truthy(&(xa_sb_has_p(" ?nt", st0))) {
+        xa_nt_refined_claims(keys, st0, None)
     } else {
-        xa_gtyp_claim_fix(decls, None, None, tvtbl)
+        None
+    };
+    if decls.is_none() {
+        cons(rtbl, None)
+    } else {
+        xa_gtyp_claim_fix(decls, rtbl, None, tvtbl)
     }
 }
 
@@ -1076,12 +1086,14 @@ pub fn xa_gtyp_eff_tp_chk_call(hn: Val, tps: Val, tmap: Val, state: Val, dyn_: V
 }
 
 /// Re-checks generic `hn` (`xa-gtyp-eff-tp-recheck`) with its type parameters `bound` marked claiming (`neg` nil) or
-/// as owing a negative obligation (`neg` t), unless all of them are already active for `hn` in that reading. Returns
+/// as owing a negative obligation (`neg` t), unless all of them are already active for `hn` in that reading; a length
+/// or row variable instantiated under `xa-gtyp-lr-key` is marked by its own name, the one its body reads. Returns
 /// `dyn`, its work clock advanced in a sandbox.
-pub fn xa_gtyp_eff_tp_recheck_if(hn: Val, frec: Val, ghit: Val, bound: Val, neg: Val, state: Val, dyn_: Val) -> Val {
-    if bound.is_none() {
+pub fn xa_gtyp_eff_tp_recheck_if(hn: Val, frec: Val, ghit: Val, bound0: Val, neg: Val, state: Val, dyn_: Val) -> Val {
+    if bound0.is_none() {
         dyn_
     } else {
+        let bound = xa_gtyp_lr_plain_list(bound0, None);
         let prev = xa_sb_get_val(
             concat((if al_truthy(&(neg)) { " ?effntp-active:" } else { " ?efftp-active:" }), hn),
             state[3]
@@ -1718,7 +1730,7 @@ fn xa_gtyp_unify_uv_t2(t1: Val, t2: Val, rem: Val, subst: Val, n: Val) -> Val {
     } else {
         xa_gtyp_unify_loop_n(rem, xa_avl_put(
             xa_gtyp_uv_key(nth(1, t2)),
-            xa_gtrec_bind_widen(xa_sym_widen_elem(xa_gtyp_strip_vec_tp(t1)), subst),
+            xa_gtrec_bind_widen(xa_sym_widen_deep(xa_gtyp_strip_vec_tp(t1)), subst),
             subst
         ), n)
     }
@@ -3001,7 +3013,9 @@ pub fn xa_gtyp_unify_one(t1: Val, t2: Val, dyn_: Val) -> Val {
 /// Directionally checks that actual type `ta` satisfies expected type `tk`: scalar/safe-struct refined rigid parameters
 /// upcast to `rk`, polymorphic container refinements (`pair`/`vec`/`map`/`pvec`/`future`) unify through an opaque
 /// rigid-element structural view (preventing `any` erasure and concrete element forging), and `"fn"` matches only bare
-/// `"fn"`, never unifying in reverse or letting a concrete value forge `a`.
+/// `"fn"`, never unifying in reverse or letting a concrete value forge `a`. A container or callable refinement whose
+/// instance owes a negative effect obligation (a generic re-check marks it) meets neither: a bare `fn`, a bare container
+/// or one of `any` elements would drop the obligation.
 pub fn xa_gtyp_compat_one(ta: Val, tk: Val, dyn_: Val) -> Val {
     let subst = head(dyn_);
     let da = xa_gtyp_deref(ta, subst);
@@ -3019,6 +3033,8 @@ pub fn xa_gtyp_compat_one(ta: Val, tk: Val, dyn_: Val) -> Val {
             ur
         } else if al_truthy(&(xa_gtyp_tp_scalar_ref_p(rk))) {
             xa_gtyp_unify_one(rk, dk, dyn_)
+        } else if al_truthy(&(xa_gtyp_eff_claim_neg_p(da, subst))) {
+            cons(None, dyn_)
         } else if (rk == "fn") {
             if (dk0 == "fn") {
                 cons(true, dyn_)

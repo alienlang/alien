@@ -1,6 +1,7 @@
-;;; lib/acr_quic_tx.aln -- UDP GSO coalesced transmit and RFC 9001 Section 6 1-RTT Key Update helpers
+;;; lib/acr_quic_tx.aln -- UDP GSO coalesced transmit, RFC 9001 Section 6 1-RTT Key Update and stream send helpers
 ;;; Internal sub-module for lib/acr_quic.aln: keeps UDP_SEGMENT GSO batching with automatic sendmmsg
-;;; fallback and RFC 9001 Section 6 key phase transitions cleanly modularized and strictly typed.
+;;; fallback, RFC 9001 Section 6 key phase transitions and the O(1) chunked stream send queue (appends cons a
+;;; chunk, STREAM frames slice the head chunk) cleanly modularized and strictly typed.
 
 (module acr_quic_tx
   (export
@@ -12,7 +13,7 @@
     qkeyup-with-tx-pkts qkeyup-with-integ-limit qkeyup-with-conf-limit
     KuOpenRes kuopenres-status kuopenres-pn kuopenres-payload kuopenres-b0 kuopenres-ku
     kuopenres-rx-key kuopenres-rx-iv kuopenres-rotate-tx
-    ku-empty ku-init ku-can-initiate ku-derive-key-iv ku-rotate-tx ku-inc-tx-pkts ku-unprotect-1rtt
+    ku-empty ku-init ku-can-initiate ku-derive-key-iv ku-rotate-tx ku-inc-tx-pkts ku-clear-prev ku-precompute-next-rx ku-unprotect-1rtt ku-unprotect-1rtt-cached
     HsStepRes hsstepres-err hsstepres-reason hsstepres-hs hsstepres-flow hsstepres-c0 hsstepres-c1
     hsstepres-hs-tx hsstepres-hs-rx hsstepres-ap-tx hsstepres-ap-rx hsstepres-est hsstepres-discard
     hs-step-msg
@@ -20,7 +21,7 @@
     stream-part-check mig-build-probe
     ack-fold stream-gc-ready
     RxPull rxpull-data rxpull-rest rxpull-rest-len rxpull-fin
-    pull-rx-chunks stream-append-tx FillStep fillstep-ok fillstep-st fillstep-fl fillstep-off fillstep-data
+    pull-rx-chunks stream-append-tx stream-reset-tx FillStep fillstep-ok fillstep-st fillstep-fl fillstep-off fillstep-data
     fillstep-fin fillstep-used fillstep-more fill-one-stream split-send-chunks pto-deadline-val
     chunk-dgrams recv-dgram-batch stop-reader-generic close-after-reader-generic
     kill-all-generic close-all-generic
@@ -137,6 +138,12 @@
          (fx>= (qkeyup-first-tx-pn ku) 0)
          (fx>= largest-acked (qkeyup-first-tx-pn ku))))
 
+  ;; Discard previous-phase 1-RTT receive keys once the 3-PTO reordering window expires (RFC 9001 Section 6.5).
+  (def ku-clear-prev ((ku QKeyUp)) -> QKeyUp
+    (if (fx= (len (qkeyup-prev-rx-key ku)) 0)
+      ku
+      (qkeyup-with-prev-rx-iv (qkeyup-with-prev-rx-key ku "") "")))
+
   ;; Derive (key . iv) for a rotated 1-RTT application secret under its hash (HKDF-SHA384 for a 48-byte
   ;; TLS_AES_256_GCM_SHA384 secret, else HKDF-SHA256); the header protection key never changes.
   (def ku-derive-key-iv ((cipher i64) (sec str)) -> (pair str str)
@@ -160,10 +167,20 @@
   (def- ku-fail ((ku QKeyUp)) -> KuOpenRes
     (make-kuopenres 0 -1 "" 0 (qkeyup-with-rx-fails ku (fx+ (qkeyup-rx-fails ku) 1)) "" "" nil))
 
+  ;; Pre-derive the next-phase 1-RTT receive (secret . (key . iv)) once per epoch so forged flipped-phase packets do 0 HKDF work.
+  (def ku-precompute-next-rx ((cipher i64) (rx-sec str)) -> (pair str (pair str str))
+    (if (not (qc/quic-secret-len-ok rx-sec))
+      (cons "" (cons "" ""))
+      (let* ((ns (qc/quic-next-app-secret rx-sec))
+             (kv (ku-derive-key-iv cipher ns)))
+        (cons ns kv))))
+
   ;; Unprotect a 1-RTT short header packet with RFC 9001 Section 6 Key Update and Section 6.4 out-of-order
   ;; previous-phase key retention; AEAD authentication MUST succeed before any key update is committed.
-  (def ku-unprotect-1rtt ((ku QKeyUp) (cipher i64) (pkt str) (pnoff i64) (end i64)
-                          (cur-key str) (cur-iv str) (hp str) (largest i64)) -> KuOpenRes
+  ;; Uses precomputed next-phase (n-sec, n-key, n-iv) when provided so unauthenticated packets never trigger HKDF.
+  (def ku-unprotect-1rtt-cached ((ku QKeyUp) (cipher i64) (pkt str) (pnoff i64) (end i64)
+                                 (cur-key str) (cur-iv str) (hp str) (largest i64)
+                                 (n-sec str) (n-key str) (n-iv str)) -> KuOpenRes
     (let ((u (qc/unmask-short-cipher cipher pkt pnoff end hp largest)))
       (if (null u) (ku-fail ku)
         (let* ((pn (qc/unmaskedshort-pn u))
@@ -184,16 +201,23 @@
                (ku-fail ku)))
             ((not (qc/quic-secret-len-ok (qkeyup-rx-sec ku))) (ku-fail ku))
             (t
-             (let* ((ns (qc/quic-next-app-secret (qkeyup-rx-sec ku)))
-                    (kv (ku-derive-key-iv cipher ns))
-                    (pt (qc/open-short-unmasked cipher pkt u end (car kv) (cdr kv))))
+             (let* ((use-cache (and (fx> (len n-sec) 0) (fx> (len n-key) 0) (fx> (len n-iv) 0)))
+                    (ns (if use-cache n-sec (qc/quic-next-app-secret (qkeyup-rx-sec ku))))
+                    (nk (if use-cache n-key (car (ku-derive-key-iv cipher ns))))
+                    (niv (if use-cache n-iv (cdr (ku-derive-key-iv cipher ns))))
+                    (pt (qc/open-short-unmasked cipher pkt u end nk niv)))
                (if (null pt) (ku-fail ku)
                  (let* ((rot-tx (not (fx= (qkeyup-tx-phase ku) kp)))
                         (ku2 (make-qkeyup (qkeyup-tx-sec ku) ns (qkeyup-tx-phase ku) kp
                                (fx+ (qkeyup-updates ku) 1) (qkeyup-first-tx-pn ku) pn
                                cur-key cur-iv (qkeyup-tx-pkts ku) (qkeyup-rx-fails ku)
                                (qkeyup-integ-limit ku) (qkeyup-conf-limit ku))))
-                   (make-kuopenres 2 pn pt b0 ku2 (car kv) (cdr kv) rot-tx))))))))))
+                   (make-kuopenres 2 pn pt b0 ku2 nk niv rot-tx))))))))))
+
+  ;; Unprotect a 1-RTT short header packet without a precomputed next-phase key cache (derives on demand).
+  (def ku-unprotect-1rtt ((ku QKeyUp) (cipher i64) (pkt str) (pnoff i64) (end i64)
+                          (cur-key str) (cur-iv str) (hp str) (largest i64)) -> KuOpenRes
+    (ku-unprotect-1rtt-cached ku cipher pkt pnoff end cur-key cur-iv hp largest "" "" ""))
 
   ;; ==========================================================================
   ;; 3. Pure RFC 8446 TLS 1.3 / RFC 9001 Handshake Step Transitions
@@ -213,6 +237,11 @@
   (def- hs-ok ((hs w/QHs) (fl w/QFlow)) -> HsStepRes
     (make-hsstepres -1 "" hs fl "" "" "" "" "" "" nil 0))
 
+  ;; Drop ephemeral private material, handshake secrets, and transcript once handshake completes so live QHs cannot
+  ;; reconstruct initial 1-RTT secrets after key updates.
+  (def- qhs-scrub ((hs w/QHs) (step i64)) -> w/QHs
+    (w/make-qhs "" "" "" "" "" "" "" (w/qhs-peer-key hs) step (w/qhs-cipher hs) (w/qhs-cipher-pref hs)))
+
   ;; Client: ServerHello -> cipher suite, X25519/X25519MLKEM768 secret, handshake traffic secrets.
   (def- hs-cli-sh ((hs w/QHs) (fl w/QFlow) (body str) (raw str)) -> HsStepRes
     (let ((sh (qc/tls-parse-sh body (w/qhs-cipher-pref hs))))
@@ -222,10 +251,12 @@
           (if (fx= (len shared) 0) (hs-err 303 "degenerate key share" hs fl)
             (let* ((tr (cat (w/qhs-transcript hs) raw))
                    (sec (w/hs-secrets shared (tc/tls-th cipher tr)))
-                   (hs2 (w/qhs-with-cipher
-                          (w/qhs-with-step (w/qhs-with-s-hs (w/qhs-with-c-hs (w/qhs-with-hs-secret (w/qhs-with-transcript hs tr)
-                                                                               (nth 0 sec)) (nth 1 sec)) (nth 2 sec)) 1)
-                          cipher)))
+                   (hs2 (w/qhs-with-priv
+                          (w/qhs-with-cipher
+                            (w/qhs-with-step (w/qhs-with-s-hs (w/qhs-with-c-hs (w/qhs-with-hs-secret (w/qhs-with-transcript hs tr)
+                                                                                 (nth 0 sec)) (nth 1 sec)) (nth 2 sec)) 1)
+                            cipher)
+                          "")))
               (make-hsstepres -1 "" hs2 fl "" "" (nth 1 sec) (nth 2 sec) "" "" nil 0)))))))
 
   ;; Client: EncryptedExtensions -> ALPN check and peer transport parameters.
@@ -266,7 +297,7 @@
                (th (tc/tls-th (w/qhs-cipher hs) tr))
                (aps (w/ap-secrets (w/qhs-hs-secret hs) th))
                (cfin (w/hs-wrap 20 (w/finished-mac (w/qhs-c-hs hs) th)))
-               (hs2 (w/qhs-with-step (w/qhs-with-transcript hs tr) 5)))
+               (hs2 (qhs-scrub hs 5)))
           (make-hsstepres -1 "" hs2 fl "" cfin "" "" (car aps) (cdr aps) t 1)))))
 
   ;; Server: ClientHello -> ServerHello, full server flight, handshake and 1-RTT traffic secrets.
@@ -297,18 +328,20 @@
                         (sfin (w/hs-wrap 20 (w/finished-mac (nth 2 sec) (tc/tls-th cipher tr3))))
                         (tr4 (cat tr3 sfin))
                         (aps (w/ap-secrets (nth 0 sec) (tc/tls-th cipher tr4)))
-                        (hs2 (w/qhs-with-cipher
-                               (w/qhs-with-step (w/qhs-with-s-hs (w/qhs-with-c-hs (w/qhs-with-hs-secret (w/qhs-with-transcript hs tr4)
-                                                                                    (nth 0 sec)) (nth 1 sec)) (nth 2 sec)) 11)
-                               cipher)))
+                        (hs2 (w/qhs-with-priv
+                               (w/qhs-with-cipher
+                                 (w/qhs-with-step (w/qhs-with-s-hs (w/qhs-with-c-hs (w/qhs-with-hs-secret (w/qhs-with-transcript hs tr4)
+                                                                                      (nth 0 sec)) (nth 1 sec)) (nth 2 sec)) 11)
+                                 cipher)
+                               "")))
                    (make-hsstepres -1 "" hs2 fl2 sh (cat ee cert cv sfin)
                      (nth 2 sec) (nth 1 sec) (cdr aps) (car aps) nil 0))))))))))
 
-  ;; Server: client Finished -> verify MAC and mark handshake established.
+  ;; Server: client Finished -> verify MAC, scrub handshake secrets, and mark handshake established.
   (def- hs-srv-fin ((hs w/QHs) (fl w/QFlow) (body str)) -> HsStepRes
     (let ((expect (w/finished-mac (w/qhs-c-hs hs) (tc/tls-th (w/qhs-cipher hs) (w/qhs-transcript hs)))))
       (if (not (w/ct-eq body expect)) (hs-err 307 "client Finished mismatch" hs fl)
-        (make-hsstepres -1 "" (w/qhs-with-step hs 12) fl "" "" "" "" "" "" t 2))))
+        (make-hsstepres -1 "" (qhs-scrub hs 12) fl "" "" "" "" "" "" t 2))))
 
   ;; Dispatch one complete TLS 1.3 handshake message by role, space, and expected step.
   (def hs-step-msg ((cl bool) (i i64) (mt i64) (hs w/QHs) (fl w/QFlow) (alpn str) (seed str) (pub str)
@@ -331,15 +364,20 @@
   ;; Result of validating a receive- or send-side stream frame and opening implicit peer streams.
   (struct StreamPartRes (err i64) (msg str) (streams (map i64 w/QStream)) (new (list i64)) (flow w/QFlow))
 
-  ;; Implicitly open peer streams of one type with indices from..to (RFC 9000 Section 3.2).
-  (def- open-peer-loop ((cl bool) (uni bool) (from i64) (to i64) (msd i64)
-                        (sm (map i64 w/QStream)) (ns (list i64)) (fl w/QFlow)) -> StreamPartRes
+  ;; Implicitly open peer streams of one type with indices from..to in O(n) via reversed accumulation (RFC 9000 3.2).
+  (def- open-peer-acc ((cl bool) (uni bool) (from i64) (to i64) (msd i64)
+                       (sm (map i64 w/QStream)) (acc (list i64)) (ns (list i64)) (fl w/QFlow)) -> StreamPartRes
     (if (fx> from to)
-      (make-streampartres -1 "" sm ns
+      (make-streampartres -1 "" sm (append ns (reverse acc))
         (if uni (w/qflow-with-peer-uni-count fl (fx+ to 1)) (w/qflow-with-peer-bidi-count fl (fx+ to 1))))
       (let* ((sid (fx+ (fx* from 4) (fx+ (if cl 1 0) (if uni 2 0))))
              (st (w/new-stream sid (if uni 0 (w/qflow-peer-sd-bl fl)) msd)))
-        (open-peer-loop cl uni (fx+ from 1) to msd (put sm sid st) (append ns (list sid)) fl))))
+        (open-peer-acc cl uni (fx+ from 1) to msd (put sm sid st) (cons sid acc) ns fl))))
+
+  ;; Implicitly open peer streams of one type with indices from..to (RFC 9000 Section 3.2).
+  (def- open-peer-loop ((cl bool) (uni bool) (from i64) (to i64) (msd i64)
+                        (sm (map i64 w/QStream)) (ns (list i64)) (fl w/QFlow)) -> StreamPartRes
+    (open-peer-acc cl uni from to msd sm nil ns fl))
 
   ;; Validate a receive-side (send-side = nil) or send-side (send-side = t) stream frame,
   ;; enforcing direction/limits and opening implicit peer streams as required by RFC 9000 Section 3.2.
@@ -370,17 +408,20 @@
     (let ((pl (if pad1200 (w/pad-short-1200 raw (len dcid) pn la) raw)))
       (qc/protect-short-cipher cipher phase dcid pn la pl key iv hp)))
 
-  ;; Fold newly acknowledged packets out of SentTree and through CUBIC in one pass without copying QConn.
-  (def (ack-fold f) ((sent (w/SentTree f)) (cc w/QCong) (ps (list (w/QSent f))) (now i64)) -> (pair (w/SentTree f) w/QCong)
-    (if (null ps) (cons sent cc)
-      (let ((p (car ps)))
-        (ack-fold (w/sn-del sent (w/qsent-pn p)) (qcc/cubic-on-ack cc p now) (cdr ps) now))))
+  ;; Fold newly acknowledged packets ps (in order) through CUBIC.
+  (def- (ack-cc-fold f) ((cc w/QCong) (ps (list (w/QSent f))) (now i64)) -> w/QCong
+    (if (null ps) cc (ack-cc-fold (qcc/cubic-on-ack cc (car ps) now) (cdr ps) now)))
+
+  ;; Retire the packets ps that the ACK ranges rs cover from SentTree (one O(log n) range cut per ACK range,
+  ;; not one delete per packet) and fold them through CUBIC, without copying QConn.
+  (def (ack-fold f) ((sent (w/SentTree f)) (cc w/QCong) (ps (list (w/QSent f))) (rs (list (pair i64 i64))) (now i64))
+    -> (pair (w/SentTree f) w/QCong)
+    (cons (w/sn-del-acked sent rs) (ack-cc-fold cc ps now)))
 
   ;; True when both receive and transmit directions of stream st are finished so it can be garbage collected.
   (def stream-gc-ready ((st w/QStream) (local bool) (uni bool)) -> bool
     (and (or (and uni local) (w/qstream-fin-delivered st) (fx>= (w/qstream-rx-reset st) 0))
-         (or (and uni (not local)) (w/qstream-tx-reset st)
-             (and (w/qstream-tx-fin-sent st) (fx>= (w/qstream-tx-pos st) (len (w/qstream-tx-buf st)))))))
+         (or (and uni (not local)) (w/qstream-tx-reset st) (w/stream-tx-done st))))
 
   ;; Result of pulling up to max-bytes of ready stream chunks (fitting within the 4 KiB actor message slab).
   (struct RxPull (data str) (rest (list str)) (rest-len i64) (fin bool))
@@ -405,35 +446,85 @@
              (data (if (null (cdr taken)) (car taken) (bytes-concat taken))))
         (make-rxpull data (reverse rem) (fx- rlen (len data)) (and fin-all (null rem))))))
 
-  ;; Append outbound data (and FIN) onto stream st, compacting only if a partial tx-pos prefix exists.
+  ;; ==========================================================================
+  ;; 5. O(1) chunked stream send queue
+  ;; ==========================================================================
+
+  ;; Stream st with its whole send side replaced in one record copy: head chunk, read position in it, forward
+  ;; (q) and reversed (rq) tail chunks, unsent byte total, next send offset, FIN requested and FIN sent.
+  (def- with-tx ((st w/QStream) (head str) (pos i64) (q (list str)) (rq (list str)) (unsent i64) (off i64)
+                 (fin bool) (fin-sent bool)) -> w/QStream
+    (w/make-qstream (w/qstream-id st) head pos q rq unsent off fin fin-sent (w/qstream-tx-max st) (w/qstream-tx-reset st)
+      (w/qstream-rx-chunks st) (w/qstream-rx-off st) (w/qstream-rx-ready st) (w/qstream-rx-ready-len st)
+      (w/qstream-rx-fin st) (w/qstream-rx-high st) (w/qstream-rx-max st) (w/qstream-rx-read st)
+      (w/qstream-rx-reset st) (w/qstream-fin-delivered st)))
+
+  ;; Append outbound data (and a latched FIN) onto st in O(1): an empty queue takes data as its head chunk, a busy
+  ;; one conses it onto the reversed tail; an empty write stores no chunk and returns st itself when FIN is unchanged.
   (def stream-append-tx ((st w/QStream) (data str) (fin bool)) -> w/QStream
-    (let* ((buf (w/qstream-tx-buf st))
-           (pos (w/qstream-tx-pos st))
-           (nbuf (if (fx= pos 0) (if (fx= (len buf) 0) data (cat buf data)) (cat (sub buf pos (len buf)) data))))
-      (w/qstream-with-tx-fin (w/qstream-with-tx-pos (w/qstream-with-tx-buf st nbuf) 0) fin)))
+    (let ((n (len data))
+          (u (w/qstream-tx-unsent st))
+          (f (or (w/qstream-tx-fin st) fin)))
+      (cond
+        ((fx= n 0) (if (eq f (w/qstream-tx-fin st)) st (w/qstream-with-tx-fin st f)))
+        ((fx= u 0) (with-tx st data 0 nil nil n (w/qstream-tx-off st) f (w/qstream-tx-fin-sent st)))
+        (t (with-tx st (w/qstream-tx-head st) (w/qstream-tx-pos st) (w/qstream-tx-q st) (cons data (w/qstream-tx-rq st))
+             (fx+ u n) (w/qstream-tx-off st) f (w/qstream-tx-fin-sent st))))))
+
+  ;; Abandon the send side (RFC 9000 Section 3.1 "Reset Sent"): mark st reset and drop every queued chunk.
+  (def stream-reset-tx ((st w/QStream)) -> w/QStream
+    (w/qstream-with-tx-reset
+      (with-tx st "" 0 nil nil 0 (w/qstream-tx-off st) (w/qstream-tx-fin st) (w/qstream-tx-fin-sent st)) t))
+
+  ;; Bytes taken off the front of a send queue and the queue (head, pos, q, rq) left behind.
+  (struct TxTake (data str) (head str) (pos i64) (q (list str)) (rq (list str)))
+
+  ;; One frame payload from the reversed pieces ps (zero-copy when a single piece).
+  (def- txq-join ((ps (list str))) -> str
+    (if (null (cdr ps)) (car ps) (bytes-concat (reverse ps))))
+
+  ;; Take n > 0 bytes from pos of head on, then from q, then from rq reversed once per refill (amortized O(1) per chunk);
+  ;; pieces holds earlier parts newest first. A whole unread head passes through uncopied; an emptied queue leaves "".
+  (def- txq-take ((head str) (pos i64) (q (list str)) (rq (list str)) (n i64) (pieces (list str))) -> TxTake
+    (let* ((hl (len head))
+           (r (fx- hl pos)))
+      (if (fx< n r)
+        (make-txtake (txq-join (cons (sub head pos (fx+ pos n)) pieces)) head (fx+ pos n) q rq)
+        (let* ((ps (cons (if (fx= pos 0) head (sub head pos hl)) pieces))
+               (fq (if (null q) (reverse rq) q))
+               (frq (if (null q) nil rq)))
+          (cond
+            ((null fq) (make-txtake (txq-join ps) "" 0 nil nil))
+            ((fx= n r) (make-txtake (txq-join ps) (car fq) 0 (cdr fq) frq))
+            (t (txq-take (car fq) 0 (cdr fq) frq (fx- n r) ps)))))))
 
   ;; Result of carving one STREAM frame payload out of a stream within room and flow credit.
   (struct FillStep
     (ok bool) (st w/QStream) (fl w/QFlow) (off i64) (data str) (fin bool) (used i64) (more bool))
 
-  ;; Carve one STREAM frame out of st within room bytes and flow credit.
+  ;; Carve one STREAM frame out of st within room bytes and stream/connection flow credit, coalescing across
+  ;; queued chunk boundaries; FIN rides on the frame that drains the queue (or alone once it is empty).
   (def fill-one-stream ((st w/QStream) (fl w/QFlow) (sid i64) (room i64)) -> FillStep
-    (let* ((buf (w/qstream-tx-buf st))
-           (pos (w/qstream-tx-pos st))
-           (blen (len buf))
-           (rem (fx- blen pos))
+    (let* ((rem (w/qstream-tx-unsent st))
            (off (w/qstream-tx-off st))
            (hdr (fx+ 3 (fx+ (w/vlq-len sid) (if (fx> off 0) (w/vlq-len off) 0))))
            (credit (w/imin (fx- (w/qstream-tx-max st) off) (fx- (w/qflow-peer-max-data fl) (w/qflow-tx-data fl))))
            (n (w/imax 0 (w/imin (w/imin rem credit) (fx- room hdr))))
            (fin-now (and (w/qstream-tx-fin st) (not (w/qstream-tx-fin-sent st)) (fx= n rem))))
-      (if (or (w/qstream-tx-reset st) (and (fx= n 0) (not fin-now)))
+      (if (or (w/qstream-tx-reset st) (fx< room hdr) (and (fx= n 0) (not fin-now)))
         (make-fillstep nil st fl off "" nil 0 nil)
-        (let* ((npos (fx+ pos n))
-               (st1 (if (fx= npos blen) (w/qstream-with-tx-pos (w/qstream-with-tx-buf st "") 0) (w/qstream-with-tx-pos st npos)))
-               (st2 (w/qstream-with-tx-fin-sent (w/qstream-with-tx-off st1 (fx+ off n)) (or (w/qstream-tx-fin-sent st) fin-now)))
-               (fl2 (w/qflow-with-tx-data fl (fx+ (w/qflow-tx-data fl) n))))
-          (make-fillstep t st2 fl2 off (sub buf pos npos) fin-now (fx+ hdr n) (w/stream-sendable st2))))))
+        (let* ((tk (if (fx> n 0) (txq-take (w/qstream-tx-head st) (w/qstream-tx-pos st) (w/qstream-tx-q st) (w/qstream-tx-rq st) n nil)
+                     (make-txtake "" "" 0 nil nil)))
+               (d (txtake-data tk))
+               (m (len d))
+               (st2 (with-tx st (txtake-head tk) (txtake-pos tk) (txtake-q tk) (txtake-rq tk) (fx- rem m) (fx+ off m)
+                      (w/qstream-tx-fin st) (or (w/qstream-tx-fin-sent st) fin-now)))
+               (fl2 (w/qflow-with-tx-data fl (fx+ (w/qflow-tx-data fl) m))))
+          (make-fillstep t st2 fl2 off d fin-now (fx+ hdr m) (w/stream-sendable st2))))))
+
+  ;; ==========================================================================
+  ;; 6. Send-path, timer, socket and actor helpers
+  ;; ==========================================================================
 
   ;; Split a payload string into <= chunk-sz pieces so cross-actor stream sends hit the 4 KiB slab cache.
   (def- split-chunks-loop ((s str) (pos i64) (n i64) (csz i64) (acc (list str))) -> (list str)

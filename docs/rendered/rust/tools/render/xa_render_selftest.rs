@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 89 fns, 0 structs | 67 effectful]
-// effects: sys-exec=36
+// [Alien pure view (rust) | 93 fns, 0 structs | 70 effectful]
+// effects: sys-exec=20
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -482,6 +482,43 @@ pub fn xar_okstr(ok: Val, err: Val) -> Val {
     }
 }
 
+/// Run an optional tool and compare trimmed stdout against `want`, returning (values ok-p detail-str).
+/// When `tool-path` is empty, logs `[SKIP]` and returns `(values t "SKIPPED")` without substituting expected stdout.
+// !caps: (!io !fs !exec)
+pub fn xar_exec_expect(tool_name: Val, tool_path: Val, argv: Val, stdin_s: Val, want: Val, label: Val, ref_path: Val) -> Val {
+    if (tool_path == "") {
+        xar_skip(tool_name, label, ref_path);
+        (true, "SKIPPED")
+    } else {
+        let res = sys_exec(argv, stdin_s);
+        let rc = head(res);
+        let got = xar_trim(head(tail(res)));
+        let err = xar_trim(nth(2, res));
+        if ((rc == 0) && (got == want)) {
+            (true, got)
+        } else {
+            (None, concat("rc=", rc.to_string(), " got=", got, " err=", err))
+        }
+    }
+}
+
+/// Boolean form of `xar-exec-expect` for `let*` bindings: true when the live run matched `want` or the
+/// optional tool is absent (an explicit `[SKIP]` is logged; expected stdout is never substituted).
+// !caps: (!io !fs !exec)
+pub fn xar_exec_expect_ok(tool_name: Val, tool_path: Val, argv: Val, stdin_s: Val, want: Val, label: Val, ref_path: Val) -> Val {
+    let (ok, _det) = xar_exec_expect(tool_name, tool_path, argv, stdin_s, want, label, ref_path);
+    ok
+}
+
+/// Return a parenthetical note when either optional live-execution detail is "SKIPPED", or "" when both ran.
+pub fn xar_live_skip_note(d1: Val, d2: Val) -> Val {
+    if ((d1 == "SKIPPED") || (d2 == "SKIPPED")) {
+        " (optional live exec SKIPPED)"
+    } else {
+        ""
+    }
+}
+
 /// Run dependency preflight for optional external validator tools, print availability, and cache resolved paths in `td` for parallel workers.
 // !caps: (!io !fs !exec)
 pub fn xar_preflight_td(td: Val) -> Val {
@@ -896,7 +933,8 @@ pub fn xar_st_effects_pure_by_default(td: Val) -> Val {
 // !caps: (!io !fs !exec)
 pub fn xar_st_mini_alien(td: Val) -> Val {
     if (!al_truthy(&(xar_regular_file_p("bench/mini_alien.aln")))) {
-        xar_st_report("stress-mini-alien", true, "skipped (bench/mini_alien.aln not in cwd)")
+        xar_skip("bench/mini_alien.aln", "stress-mini-alien", concat(td, "/x"));
+        true
     } else {
         let t0 = sys_time_ns();
         xar_with_parsed(
@@ -1869,7 +1907,11 @@ pub fn xar_st_float_literals(td: Val) -> Val {
         "float-literals",
         forms,
         xar_st_float_src(),
-        xar_st_m_render(forms, py("py")(js("js"), ts("ts"), rs("rust")), xar_st_float_check(td, py, js, ts, rs))
+        xar_st_m_render(forms, py("py")(js("js"), ts("ts"), rs("rust")), {
+            let lits_ok = xar_st_float_check(td, py, js, ts, rs);
+            let builtins_ok = xar_st_fpx_check(td);
+            (if al_truthy(&(lits_ok)) { builtins_ok } else { None })
+        })
     )
 }
 
@@ -1885,22 +1927,8 @@ pub fn xar_st_float_check(td: Val, py: Val, js: Val, ts: Val, rs: Val) -> Val {
     let (js_ok, js_err) = xar_validate_js(jsp);
     let pyb = xar_which_cached("python3", td);
     let nodeb = xar_which_cached("node", td);
-    let pr = if (pyb == "") {
-        {
-            xar_skip("python3", "float-literals python execution", pyp);
-            vec![0, "[1.5, 1e+22, 5e-324, 0.1, 100000.0, 0.25]", ""]
-        }
-    } else {
-        sys_exec(vec![pyb, "-"], concat(py, "\nprint(plain())\n"))
-    };
-    let jr = if (nodeb == "") {
-        {
-            xar_skip("node", "float-literals node execution", jsp);
-            vec![0, "1.5,1e+22,5e-324,0.1,100000,0.25", ""]
-        }
-    } else {
-        sys_exec(vec![nodeb, "-"], concat(js, "\nconsole.log(plain().join(\",\"));\n"))
-    };
+    let (py_run, py_det) = xar_exec_expect("python3", pyb, vec![pyb, "-"], concat(py, "\nprint(plain())\n"), "[1.5, 1e+22, 5e-324, 0.1, 100000.0, 0.25]", "float-literals python execution", pyp);
+    let (js_run, js_det) = xar_exec_expect("node", nodeb, vec![nodeb, "-"], concat(js, "\nconsole.log(plain().join(\",\"));\n"), "1.5,1e+22,5e-324,0.1,100000,0.25", "float-literals node execution", jsp);
     let txt_ok = if al_truthy(&(xar_has_all(
             py,
             "(3.14159 * (r * r))",
@@ -1930,13 +1958,7 @@ pub fn xar_st_float_check(td: Val, py: Val, js: Val, ts: Val, rs: Val) -> Val {
     } else {
         None
     };
-    let run_ok = (
-        (head(pr) == 0) &&
-        (
-            (xar_trim(head(tail(pr))) == "[1.5, 1e+22, 5e-324, 0.1, 100000.0, 0.25]") &&
-            ((head(jr) == 0) && (xar_trim(head(tail(jr))) == "1.5,1e+22,5e-324,0.1,100000,0.25"))
-        )
-    );
+    let run_ok = (if al_truthy(&(py_run)) { js_run } else { None });
     let ok = if al_truthy(&(py_ok)) {
         (if al_truthy(&(js_ok)) { (if al_truthy(&(txt_ok)) { run_ok } else { None }) } else { None })
     } else {
@@ -1945,13 +1967,72 @@ pub fn xar_st_float_check(td: Val, py: Val, js: Val, ts: Val, rs: Val) -> Val {
     xar_safe_unlink(pyp);
     xar_safe_unlink(jsp);
     xar_st_report("float-literals", ok, if al_truthy(&(ok)) {
-        "f64 literals render as py/js/ts/rust float literals (quoted + match patterns too); non-literal tokens stay symbols"
+        concat("f64 literals render as py/js/ts/rust float literals (quoted + match patterns too); non-literal tokens stay symbols", xar_live_skip_note(py_det, js_det))
     } else {
-        concat("txt=", xar_st_m_tf(txt_ok), " run=", xar_st_m_tf(run_ok), " py_err=", py_err, " js_err=", js_err, " py=", xar_trim(head(tail(pr))), " js=", xar_trim(head(tail(jr))), "\n", py)
+        concat("txt=", xar_st_m_tf(txt_ok), " run=", xar_st_m_tf(run_ok), " py_err=", py_err, " js_err=", js_err, " py=", py_det, " js=", js_det, "\n", py)
     })
 }
 
-/// JS/TS integers are BigInt: exact beyond 2^53, floored `/` and `mod` on negatives, integer index use, 61-bit fx wrap,
+/// Exercise each float builtin in every supported renderer, and run the double-rounding traps on Node and Python.
+// local
+// !caps: (!io !fs !exec)
+fn xar_st_fpx_check(td: Val) -> Val {
+    xar_with_parsed(
+        "float-builtins",
+        forms,
+        concat("(def dfma ((a f64) (b f64) (c f64)) -> f64 (f64-fma a b c))\n", "(def sfma ((a f64) (b f64) (c f64)) -> f64 (f32-fma a b c))\n", "(def widen-half ((h i64)) -> f64 (f16-bits->f32 h))\n", "(def narrow-half ((x f64)) -> i64 (f32->f16-bits x))\n", "(def negative-zero-bits () -> i64 (f32->f16-bits -0.0))\n"),
+        xar_st_m_render(forms, py("py")(ts("ts"), js("js"), rs("rust"), cpp("cpp"), go("go")), {
+            let txt_ok = if al_truthy(&(xar_has_all(py, "from math import fma", "return al_round_f32(s)", "struct.pack('>e', x)"))) {
+                if al_truthy(&(xar_has_all(ts, "function al_soft_fma(a: number", "Math.fround", "h: bigint", "return 0x7e00n"))) {
+                    if al_truthy(&(xar_has_all(rs, "f64::mul_add", "f32::mul_add", "f64::from_bits", "(x as f32).to_bits()"))) {
+                        if al_truthy(&(xar_has_all(cpp, "#include <bit>", "#include <cmath>", "std::fma(static_cast<float>(a)"))) {
+                            xar_has_all(
+                                go,
+                                "import alMath \"math\"",
+                                "alMath.FMA",
+                                "alMath.Nextafter",
+                                "alMath.Float32bits",
+                                "alF16Narrow(alNegZero())"
+                            )
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let nodeb = xar_which_cached("node", td);
+            let pyb = xar_which_cached("python3", td);
+            let (js_ok, js_det) = xar_exec_expect("node", nodeb, vec![nodeb, "-"], concat(js, "\nconsole.log(dfma(1 + 2**-27, 1 - 2**-27, -1) === -(2**-54)\n", "  && sfma(1 + 2**-12, 1 + 2**-12, 2**-80) === 1 + 2**-11 + 2**-23\n", "  && Object.is(widenHalf(0x18000n), -0) && narrowHalf(NaN) === 0x7e00n\n", "  && narrowHalf(1 + 2**-11 + 2**-30) === 0x3c00n);\n"), "true", "float-builtins node execution", xar_path_join(td, "fpx.js"));
+            let (py_ok, py_det) = xar_exec_expect("python3", pyb, vec![pyb, "-"], concat(py, "\nimport math\nassert sfma(1 + 2**-12, 1 + 2**-12, 2**-80) == 1 + 2**-11 + 2**-23\n", "assert math.copysign(1, widen_half(0x18000)) == -1\n", "assert narrow_half(math.nan) == 0x7e00 and narrow_half(1 + 2**-11 + 2**-30) == 0x3c00\n", "print('ok')\n"), "ok", "float-builtins python execution", xar_path_join(td, "fpx.py"));
+            let py_fma = if (pyb == "") {
+                ""
+            } else {
+                {
+                    let probe = sys_exec(vec![pyb, "-c", "from math import fma"], "");
+                    if (head(probe) == 0) {
+                        pyb
+                    } else {
+                        ""
+                    }
+                }
+            };
+            let dfma_ok = xar_exec_expect_ok("Python 3.13+ with math.fma", py_fma, vec![py_fma, "-"], concat(py, "\nassert dfma(1 + 2**-27, 1 - 2**-27, -1) == -2**-54\nprint('ok')\n"), "ok", "float-builtins Python f64-fma execution", xar_path_join(td, "fpx-f64.py"));
+            xar_st_report("float-builtins", if al_truthy(&(txt_ok)) {
+                (if al_truthy(&(js_ok)) { (if al_truthy(&(py_ok)) { dfma_ok } else { None }) } else { None })
+            } else {
+                None
+            }, concat("mappings=", xar_st_m_tf(txt_ok), "; Python=", py_det, "; Node=", js_det))
+        })
+    )
+}
+
+/// JS/TS integers are BigInt: exact beyond 2^53, floored `/` and `mod` on negatives, 61-bit fx wrap,
 /// and mixing an integer with an f64 is an error as in Alien.  Executes the rendered JS with node (SKIP when absent).
 // !caps: (!io !fs !exec)
 pub fn xar_st_js_ints(td: Val) -> Val {
@@ -1964,24 +2045,10 @@ pub fn xar_st_js_ints(td: Val) -> Val {
         xar_st_m_render(forms, js("js")(ts("ts")), {
             let nodeb = xar_which_cached("node", td);
             let want = "15511210043330985984000000,9007199254740994,-4,1,-4,-1,20,98,6,9007199254740989,12,3,-1152921504606846976,0,1,9999999999800000000001,5,5,5,5,0,1,other,two TypeError 30";
-            let jr = if (nodeb == "") {
-                {
-                    xar_skip("node", "js-integers execution", concat(td, "/x"));
-                    vec![0, want, ""]
-                }
-            } else {
-                sys_exec(
-                    vec![nodeb, "-"],
-                    concat(js, "\nlet e = \"none\"; try { bad(); } catch (x) { e = x.constructor.name; }\n", "console.log(main().map(String).join(\",\"), e, String(idx(2n)));\n")
-                )
-            };
-            let ok = if (head(jr) == 0) {
-                if (xar_trim(head(tail(jr))) == want) {
-                    if al_truthy(&(xar_has_all(js, "9007199254740993n", "integer model: every Alien integer is a BigInt"))) {
-                        xar_str_contains_p(ts, "bigint")
-                    } else {
-                        None
-                    }
+            let (js_run, js_det) = xar_exec_expect("node", nodeb, vec![nodeb, "-"], concat(js, "\nlet e = \"none\"; try { bad(); } catch (x) { e = x.constructor.name; }\n", "console.log(main().map(String).join(\",\"), e, String(idx(2n)));\n"), want, "js-integers execution", concat(td, "/x"));
+            let ok = if al_truthy(&(js_run)) {
+                if al_truthy(&(xar_has_all(js, "9007199254740993n", "integer model: every Alien integer is a BigInt"))) {
+                    xar_str_contains_p(ts, "bigint")
                 } else {
                     None
                 }
@@ -1989,9 +2056,9 @@ pub fn xar_st_js_ints(td: Val) -> Val {
                 None
             };
             xar_st_report("js-integers", ok, if al_truthy(&(ok)) {
-                "js/ts integers are exact BigInt (fact 25, 2^53+1, floored negative div/mod, index use, fx wrap); int+f64 throws"
+                concat("js/ts integers are exact BigInt (fact 25, 2^53+1, floored negative div/mod, index use, fx wrap); int+f64 throws", xar_live_skip_note(js_det, ""))
             } else {
-                concat("js=", xar_trim(head(tail(jr))), " ", xar_trim(nth(2, jr)))
+                concat("js=", js_det)
             })
         })
     }
@@ -2009,38 +2076,13 @@ pub fn xar_st_bytes_case(td: Val) -> Val {
         xar_st_m_render(forms, py("py")(js("js"), rs("rust")), {
             let pyb = xar_which_cached("python3", td);
             let nodeb = xar_which_cached("node", td);
-            let pr = if (pyb == "") {
-                {
-                    xar_skip("python3", "bytes-and-nil-case python execution", concat(td, "/x"));
-                    vec![0, "[6, 195, 195, 3] 9 3 1 1 9", ""]
-                }
-            } else {
-                sys_exec(vec![pyb, "-"], concat(py, "\nprint(main(), cs(None), cm(None), cs(1), cs(2), cs(5))\n"))
-            };
-            let jr = if (nodeb == "") {
-                {
-                    xar_skip("node", "bytes-and-nil-case javascript execution", concat(td, "/x"));
-                    vec![0, "6,195,195,3 9 3 1 1 9", ""]
-                }
-            } else {
-                sys_exec(
-                    vec![nodeb, "-"],
-                    concat(js, "\nconsole.log(main().join(\",\"), String(cs(null)), String(cm(null)), String(cs(1n)), String(cs(2n)), String(cs(5n)));\n")
-                )
-            };
-            let ok = if (head(pr) == 0) {
-                if (xar_trim(head(tail(pr))) == "[6, 195, 195, 3] 9 3 1 1 9") {
-                    if (head(jr) == 0) {
-                        if (xar_trim(head(tail(jr))) == "6,195,195,3 9 3 1 1 9") {
-                            if (!(al_truthy(&(xar_str_contains_p(py, "case None"))))) {
-                                if (!(al_truthy(&(xar_str_contains_p(js, "case null"))))) {
-                                    xar_st_m_chk(rs, _has("approximate: byte-string sub"), _no("None =>"))
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
+            let (py_run, py_det) = xar_exec_expect("python3", pyb, vec![pyb, "-"], concat(py, "\nprint(main(), cs(None), cm(None), cs(1), cs(2), cs(5))\n"), "[6, 195, 195, 3] 9 3 1 1 9", "bytes-and-nil-case python execution", concat(td, "/x"));
+            let (js_run, js_det) = xar_exec_expect("node", nodeb, vec![nodeb, "-"], concat(js, "\nconsole.log(main().join(\",\"), String(cs(null)), String(cm(null)), String(cs(1n)), String(cs(2n)), String(cs(5n)));\n"), "6,195,195,3 9 3 1 1 9", "bytes-and-nil-case javascript execution", concat(td, "/x"));
+            let ok = if al_truthy(&(py_run)) {
+                if al_truthy(&(js_run)) {
+                    if (!(al_truthy(&(xar_str_contains_p(py, "case None"))))) {
+                        if (!(al_truthy(&(xar_str_contains_p(js, "case null"))))) {
+                            xar_st_m_chk(rs, _has("approximate: byte-string sub"), _no("None =>"))
                         } else {
                             None
                         }
@@ -2054,9 +2096,9 @@ pub fn xar_st_bytes_case(td: Val) -> Val {
                 None
             };
             xar_st_report("bytes-and-nil-case", ok, if al_truthy(&(ok)) {
-                "py/js len/at/byte/sub use UTF-8 byte semantics; rust marks sub approximate; nil case key never matches"
+                concat("py/js len/at/byte/sub use UTF-8 byte semantics; rust marks sub approximate; nil case key never matches", xar_live_skip_note(py_det, js_det))
             } else {
-                concat("py=", xar_trim(head(tail(pr))), " ", xar_trim(nth(2, pr)), " js=", xar_trim(head(tail(jr))), " ", xar_trim(nth(2, jr)))
+                concat("py=", py_det, " js=", js_det)
             })
         })
     )
@@ -2155,16 +2197,8 @@ pub fn xar_st_thread_last(td: Val) -> Val {
             let py_p = xar_path_join(td, "th.py");
             let _w = write_file(py_p, py_out);
             let pyb = xar_which_cached("python3", td);
-            let pr = if (pyb == "") {
-                {
-                    xar_skip("python3", "thread-last-render python execution", concat(td, "/x"));
-                    vec![0, "15\n1\n2\n3\n85", ""]
-                }
-            } else {
-                sys_exec(vec![pyb, py_p], "")
-            };
+            let (py_ok, py_det) = xar_exec_expect("python3", pyb, vec![pyb, py_p], "", "15\n1\n2\n3\n85", "thread-last-render python execution", concat(td, "/x"));
             let _u = xar_safe_unlink(py_p);
-            let py_ok = ((head(pr) == 0) && (xar_trim(nth(1, pr)) == "15\n1\n2\n3\n85"));
             let js_chk = xar_has_all(js_out, "__th_1", "inc(");
             let rs_chk = xar_has_all(rs_out, "__th_1", "inc(");
             let cmp_chk = xar_str_contains_p(cmp_out, "(->> 5 inc (- 20) inc)");
@@ -2194,9 +2228,9 @@ pub fn xar_st_thread_last(td: Val) -> Val {
                 None
             };
             xar_st_report("thread-last-render", ok, if al_truthy(&(ok)) {
-                "py=15,1,2,3,85 js/rs/compact/bad-step ok"
+                concat("py=15,1,2,3,85 js/rs/compact/bad-step ok", xar_live_skip_note(py_det, ""))
             } else {
-                concat("py=", xar_trim(nth(1, pr)), xar_st_m_flags("js"(js_chk), "rs"(rs_chk), "cmp"(cmp_chk), "bad"(bad_chk)))
+                concat("py=", py_det, xar_st_m_flags("js"(js_chk), "rs"(rs_chk), "cmp"(cmp_chk), "bad"(bad_chk)))
             })
         })
     )
@@ -2325,7 +2359,7 @@ pub fn xar_st_reader_parity(td: Val) -> Val {
     let clash_src = "(def |a b| (x) x)\n(def a_b (x) (|a b| x))\n(def |a-b| (x) (a_b x))\n(def |a;b| (x) x)\n(def main () (list (|a b| 1) (a_b 2) (|a-b| 3) (|a;b| 4)))\n";
     let cres = xar_parse_lisp(clash_src);
     if cp.is_none() {
-        print("[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)");
+        xar_skip("tests/reader_corpus.aln", "reader-corpus", concat(td, "/x"));
     } else {
         print(concat((if e2.is_none() { "[PASS] " } else { "[FAIL] " }), "reader-corpus ", cp, (if e2.is_none() { "" } else { concat(": ", e2) })));
     }
@@ -2561,37 +2595,12 @@ pub fn xar_st_sym_case(td: Val) -> Val {
         xar_st_m_render(forms, py("py")(js("js"), ts("ts"), rs("rust")), {
             let pyb = xar_which_cached("python3", td);
             let nodeb = xar_which_cached("node", td);
-            let pr = if (pyb == "") {
-                {
-                    xar_skip("python3", "symbol-case-keys python execution", concat(td, "/x"));
-                    vec![0, want, ""]
-                }
-            } else {
-                sys_exec(vec![pyb, "-"], concat(py, "\nprint(\",\".join(map(str, main())))\n"))
-            };
-            let jr = if (nodeb == "") {
-                {
-                    xar_skip("node", "symbol-case-keys javascript execution", concat(td, "/x"));
-                    vec![0, concat(want, " 0,0,0,12,0,-7,5,0"), ""]
-                }
-            } else {
-                sys_exec(
-                    vec![nodeb, "-"],
-                    concat(js, "\nconsole.log(main().map(String).join(\",\"), ints().map(String).join(\",\"));\n")
-                )
-            };
-            let ok = if (head(pr) == 0) {
-                if (xar_trim(head(tail(pr))) == want) {
-                    if (head(jr) == 0) {
-                        if (xar_trim(head(tail(jr))) == concat(want, " 0,0,0,12,0,-7,5,0")) {
-                            if al_truthy(&(xar_has_all(ts, "const sym = (s: string): symbol => Symbol.for(s)", "case sym(\"a\"):"))) {
-                                xar_st_m_chk(rs, _has("== sym(\"a\")"), _no("const sym"))
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
+            let (py_run, py_det) = xar_exec_expect("python3", pyb, vec![pyb, "-"], concat(py, "\nprint(\",\".join(map(str, main())))\n"), want, "symbol-case-keys python execution", concat(td, "/x"));
+            let (js_run, js_det) = xar_exec_expect("node", nodeb, vec![nodeb, "-"], concat(js, "\nconsole.log(main().map(String).join(\",\"), ints().map(String).join(\",\"));\n"), concat(want, " 0,0,0,12,0,-7,5,0"), "symbol-case-keys javascript execution", concat(td, "/x"));
+            let ok = if al_truthy(&(py_run)) {
+                if al_truthy(&(js_run)) {
+                    if al_truthy(&(xar_has_all(ts, "const sym = (s: string): symbol => Symbol.for(s)", "case sym(\"a\"):"))) {
+                        xar_st_m_chk(rs, _has("== sym(\"a\")"), _no("const sym"))
                     } else {
                         None
                     }
@@ -2602,9 +2611,9 @@ pub fn xar_st_sym_case(td: Val) -> Val {
                 None
             };
             xar_st_report("symbol-case-keys", ok, if al_truthy(&(ok)) {
-                "symbol case keys (single and list) and a non-last t/else default behave as in Alien under python3/node; js int skips only space/tab/CR/LF (VT, FF, leading NUL give 0; embedded NUL stops the number)"
+                concat("symbol case keys (single and list) and a non-last t/else default behave as in Alien under python3/node; js int skips only space/tab/CR/LF (VT, FF, leading NUL give 0; embedded NUL stops the number)", xar_live_skip_note(py_det, js_det))
             } else {
-                concat("py=", xar_trim(head(tail(pr))), " ", xar_trim(nth(2, pr)), " js=", xar_trim(head(tail(jr))), " ", xar_trim(nth(2, jr)))
+                concat("py=", py_det, " js=", js_det)
             })
         })
     }
@@ -3015,48 +3024,22 @@ pub fn xar_st_containers_and_helpers(td: Val) -> Val {
                 let js_want = "1,null,7,20,-5,30,-3,5,13|ok|ok|ok|ok|ok|ok";
                 let py_drv = concat(py, "\ndef _chk(fn):\n", "    try:\n", "        fn()\n", "        return 'bad'\n", "    except TypeError:\n", "        return 'ok'\n", "print(\",\".join(map(str, run_demo()))", " + '|' + _chk(lambda: al_vec_get_or([10,20], 5.5, -1))", " + '|' + _chk(lambda: al_vec_get_or([10,20], True, -1))", " + '|' + _chk(lambda: al_vec_get_or('hello', 0, -1))", " + '|' + _chk(lambda: al_map_get_or([0, 20], 0, 99))", " + '|' + _chk(lambda: al_list_head_or('abc', -1))", " + '|' + _chk(lambda: al_list_head_or(42, -1)))\n");
                 let js_drv = concat(js, "\nfunction _chk(fn) { try { fn(); return 'bad'; } catch (e) { return e instanceof TypeError ? 'ok' : 'bad:' + e; } }\n", "console.log(runDemo().map(String).join(',')", " + '|' + _chk(() => al_vec_get_or([10n, 20n], 5.5, -1n))", " + '|' + _chk(() => al_vec_get_or([10n, 20n], true, -1n))", " + '|' + _chk(() => al_vec_get_or('hello', 0n, -1n))", " + '|' + _chk(() => al_map_get_or([0n, 20n], 0n, 99n))", " + '|' + _chk(() => al_list_head_or('abc', -1n))", " + '|' + _chk(() => al_list_head_or(42n, -1n)));\n");
-                let pr = if (pyb == "") {
-                    {
-                        xar_skip("python3", "containers-and-helpers python", concat(td, "/x"));
-                        vec![0, py_want, ""]
-                    }
-                } else {
-                    sys_exec(vec![pyb, "-"], py_drv)
-                };
-                let jr = if (nodeb == "") {
-                    {
-                        xar_skip("node", "containers-and-helpers node", concat(td, "/x"));
-                        vec![0, js_want, ""]
-                    }
-                } else {
-                    sys_exec(vec![nodeb, "-"], js_drv)
-                };
-                let py_ok = if (head(pr) == 0) {
-                    if (xar_trim(head(tail(pr))) == py_want) {
-                        xar_has_all(
-                            py,
-                            "pv: list[int]",
-                            "uv: list[str]",
-                            "um: dict[str, int]",
-                            "pr: tuple[str, int]",
-                            "u: list[int] = v  # !unique",
-                            "try_parse_lisp(s)"
-                        )
-                    } else {
-                        None
-                    }
+                let (py_run, py_det) = xar_exec_expect("python3", pyb, vec![pyb, "-"], py_drv, py_want, "containers-and-helpers python", concat(td, "/x"));
+                let (js_run, js_det) = xar_exec_expect("node", nodeb, vec![nodeb, "-"], js_drv, js_want, "containers-and-helpers node", concat(td, "/x"));
+                let py_ok = if al_truthy(&(py_run)) {
+                    xar_has_all(
+                        py,
+                        "pv: list[int]",
+                        "uv: list[str]",
+                        "um: dict[str, int]",
+                        "pr: tuple[str, int]",
+                        "u: list[int] = v  # !unique",
+                        "try_parse_lisp(s)"
+                    )
                 } else {
                     None
                 };
-                let js_ok = if (head(jr) == 0) {
-                    if (xar_trim(head(tail(jr))) == js_want) {
-                        xar_str_contains_p(js, "tryParseLisp(s)")
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
+                let js_ok = (if al_truthy(&(js_run)) { xar_str_contains_p(js, "tryParseLisp(s)") } else { None });
                 let ts_ok = xar_has_all(
                     ts,
                     "pv: readonly bigint[]",
@@ -3157,9 +3140,9 @@ pub fn xar_st_containers_and_helpers(td: Val) -> Val {
                     None
                 };
                 let ok_orig = xar_st_report("containers-and-helpers", ok, if al_truthy(&(ok)) {
-                    "pvec/!vec/!map types, @unique comments, py/js/go/erl container+index guards, gofmt+erlc, compact shadow guards ok"
+                    concat("pvec/!vec/!map types, @unique comments, py/js/go/erl container+index guards, gofmt+erlc, compact shadow guards ok", xar_live_skip_note(py_det, js_det))
                 } else {
-                    concat("py=", py_ok.to_string(), ":", xar_trim(head(tail(pr))), " ", xar_trim(nth(2, pr)), " js=", js_ok.to_string(), ":", xar_trim(head(tail(jr))), " ", xar_trim(nth(2, jr)), " ts=", ts_ok.to_string(), " rs=", rs_ok.to_string(), " go=", go_ok.to_string(), ":", go_fmt_err, " erl=", erl_ok.to_string(), ":", erlc_err, " cmp=", cmp_ok.to_string(), " sh=", sh_ok.to_string())
+                    concat("py=", py_ok.to_string(), ":", py_det, " js=", js_ok.to_string(), ":", js_det, " ts=", ts_ok.to_string(), " rs=", rs_ok.to_string(), " go=", go_ok.to_string(), ":", go_fmt_err, " erl=", erl_ok.to_string(), ":", erlc_err, " cmp=", cmp_ok.to_string(), " sh=", sh_ok.to_string())
                 });
                 let ok_t15 = xar_t15_test_run(td);
                 let ok_t18b = xar_t18b_test_run(td);
@@ -3196,31 +3179,9 @@ pub fn xar_st_r4_10_match(td: Val) -> Val {
                 let pyb = xar_which_cached("python3", td);
                 let nodeb = xar_which_cached("node", td);
                 let py_want = "7 7 7 0 8 8 [1, 2, [3, 4]] [9] empty other [10, 20, 30] nope";
-                let pr = if (pyb == "") {
-                    {
-                        xar_skip("python3", "r4-10 python execution", concat(td, "/x"));
-                        vec![0, py_want, ""]
-                    }
-                } else {
-                    sys_exec(
-                        vec![pyb, "-"],
-                        concat(py, "\nprint(f(A(10, 3)), f(B(3, 10)), fg(A(10, 3)), fg(B(10, 3)), ", "fexpr(A(10, 3)), fexpr(B(3, 10)), ", "g([1, 2, 3, 4]), g([9]), g(None), g(42), g2([10, 20, 30]), g2([10]))\n")
-                    )
-                };
                 let js_want = "7,7,7,0,8,8";
-                let jr = if (nodeb == "") {
-                    {
-                        xar_skip("node", "r4-10 node execution", concat(td, "/x"));
-                        vec![0, js_want, ""]
-                    }
-                } else {
-                    sys_exec(
-                        vec![nodeb, "-"],
-                        concat(js, "\nconsole.log([f(A(10n, 3n)), f(B(3n, 10n)), fg(A(10n, 3n)), fg(B(10n, 3n)), ", "fexpr(A(10n, 3n)), fexpr(B(3n, 10n))].map(String).join(\",\"));\n")
-                    )
-                };
-                let py_run = ((head(pr) == 0) && (xar_trim(head(tail(pr))) == py_want));
-                let js_run = ((head(jr) == 0) && (xar_trim(head(tail(jr))) == js_want));
+                let (py_run, py_det) = xar_exec_expect("python3", pyb, vec![pyb, "-"], concat(py, "\nprint(f(A(10, 3)), f(B(3, 10)), fg(A(10, 3)), fg(B(10, 3)), ", "fexpr(A(10, 3)), fexpr(B(3, 10)), ", "g([1, 2, 3, 4]), g([9]), g(None), g(42), g2([10, 20, 30]), g2([10]))\n"), py_want, "r4-10 python execution", concat(td, "/x"));
+                let (js_run, js_det) = xar_exec_expect("node", nodeb, vec![nodeb, "-"], concat(js, "\nconsole.log([f(A(10n, 3n)), f(B(3n, 10n)), fg(A(10n, 3n)), fg(B(10n, 3n)), ", "fexpr(A(10n, 3n)), fexpr(B(3n, 10n))].map(String).join(\",\"));\n"), js_want, "r4-10 node execution", concat(td, "/x"));
                 let rs_ok = xar_st_m_chk(rs, _has("E::A(x, y) | E::B(y, x) =>", "is_pair(__xar_m)", ".is_none()"), _no("y_2", "x_2", "===", "null"));
                 let ts_ok = xar_has_all(ts, "const x = __xar_m.x;", "const y = __xar_m.y;");
                 let py_txt = xar_st_m_chk(py, _has("case A(x, y) | B(y, x):", "case [a, b, *rest]:"), _no("*["));
@@ -3242,9 +3203,9 @@ pub fn xar_st_r4_10_match(td: Val) -> Val {
                     None
                 };
                 xar_st_report("r4-10-match-or-cons-rust", ok, if al_truthy(&(ok)) {
-                    "or-pattern bindings (py/js/ts/rust + guarded + expr), flattened cons patterns, Rust non-ADT fallback ok"
+                    concat("or-pattern bindings (py/js/ts/rust + guarded + expr), flattened cons patterns, Rust non-ADT fallback ok", xar_live_skip_note(py_det, js_det))
                 } else {
-                    concat(xar_st_m_okstrs("py_ok"(py_ok, py_err), "js_ok"(js_ok, js_err)), " py_run=", xar_trim(head(tail(pr))), " ", xar_trim(nth(2, pr)), " js_run=", xar_trim(head(tail(jr))), " ", xar_trim(nth(2, jr)), xar_st_m_flags("rs"(rs_ok), "ts"(ts_ok), "py_txt"(py_txt)))
+                    concat(xar_st_m_okstrs("py_ok"(py_ok, py_err), "js_ok"(js_ok, js_err)), " py_run=", py_det, " js_run=", js_det, xar_st_m_flags("rs"(rs_ok), "ts"(ts_ok), "py_txt"(py_txt)))
                 })
             }
         ))
@@ -3304,28 +3265,9 @@ pub fn xar_st_else_or_patterns(td: Val) -> Val {
                 let pyb = xar_which_cached("python3", td);
                 let nodeb = xar_which_cached("node", td);
                 let py_want = "[99, 4, 1, 5, 8] 0 3 0";
-                let pr = if (pyb == "") {
-                    {
-                        xar_skip("python3", "else-pattern python execution", concat(td, "/x"));
-                        vec![0, py_want, ""]
-                    }
-                } else {
-                    sys_exec(vec![pyb, "-"], concat(py, "\nprint(f(), g(0, 5), g(3, 0), g(0, 0))\n"))
-                };
                 let js_want = "99,4,1,5,8 0 3 0";
-                let jr = if (nodeb == "") {
-                    {
-                        xar_skip("node", "else-pattern node execution", concat(td, "/x"));
-                        vec![0, js_want, ""]
-                    }
-                } else {
-                    sys_exec(
-                        vec![nodeb, "-"],
-                        concat(js, "\nconsole.log([f().map(String).join(\",\"), g(0n, 5n), g(3n, 0n), g(0n, 0n)].map(String).join(\" \"));\n")
-                    )
-                };
-                let py_run = ((head(pr) == 0) && (xar_trim(head(tail(pr))) == py_want));
-                let js_run = ((head(jr) == 0) && (xar_trim(head(tail(jr))) == js_want));
+                let (py_run, py_det) = xar_exec_expect("python3", pyb, vec![pyb, "-"], concat(py, "\nprint(f(), g(0, 5), g(3, 0), g(0, 0))\n"), py_want, "else-pattern python execution", concat(td, "/x"));
+                let (js_run, js_det) = xar_exec_expect("node", nodeb, vec![nodeb, "-"], concat(js, "\nconsole.log([f().map(String).join(\",\"), g(0n, 5n), g(3n, 0n), g(0n, 0n)].map(String).join(\" \"));\n"), js_want, "else-pattern node execution", concat(td, "/x"));
                 let rs_ok = (!(al_truthy(&(xar_str_contains_p(rs, "WrapElse(_)")))));
                 let er_ok = (!(al_truthy(&(xar_str_contains_p(er, "{wrapelse, _} -> Else")))));
                 let go_ok = xar_has_all(go, "if __xar_v, ok := __xar_m.(", "else__2 := __xar_v.Item", "return else__2");
@@ -3361,9 +3303,9 @@ pub fn xar_st_else_or_patterns(td: Val) -> Val {
                     None
                 };
                 xar_st_report("else-or-pattern-semantics", ok, if al_truthy(&(ok)) {
-                    "nested else binds and top-level else stays the catch-all (py/js live, rust/erl/go text); asymmetric or and unfaithful guarded rust/erl binding ors fail closed"
+                    concat("nested else binds and top-level else stays the catch-all (py/js live, rust/erl/go text); asymmetric or and unfaithful guarded rust/erl binding ors fail closed", xar_live_skip_note(py_det, js_det))
                 } else {
-                    concat(xar_st_m_okstrs("py_ok"(py_ok, py_err), "js_ok"(js_ok, js_err)), " py_run=", xar_trim(head(tail(pr))), " ", xar_trim(nth(2, pr)), " js_run=", xar_trim(head(tail(jr))), " ", xar_trim(nth(2, jr)), xar_st_m_flags("rs"(rs_ok), "erl"(er_ok), "go"(go_ok), "rej_asym"(rej_asym), "rej_guard"(rej_guard)))
+                    concat(xar_st_m_okstrs("py_ok"(py_ok, py_err), "js_ok"(js_ok, js_err)), " py_run=", py_det, " js_run=", js_det, xar_st_m_flags("rs"(rs_ok), "erl"(er_ok), "go"(go_ok), "rej_asym"(rej_asym), "rej_guard"(rej_guard)))
                 })
             }
         )))
@@ -3392,31 +3334,9 @@ pub fn xar_st_r4_11_sem(td: Val) -> Val {
                 let pyb = xar_which_cached("python3", td);
                 let nodeb = xar_which_cached("node", td);
                 let py_want = "[None, None, True, True, None, 2.5, -2.5, -4, 1, 0, -8, 0, 1, 5, None, True, 12, 0, -3, None, True, 1, 20, 30] [1, 3, 9, 9]";
-                let pr = if (pyb == "") {
-                    {
-                        xar_skip("python3", "r4-11 python execution", concat(td, "/x"));
-                        vec![0, py_want, ""]
-                    }
-                } else {
-                    sys_exec(
-                        vec![pyb, "-"],
-                        concat(py, "\nprint(f(), [cstmt(None), cstmt(0), cstmt(True), cstmt(1.0)])\n")
-                    )
-                };
                 let js_want = "null,null,true,true,null,2.5,-2.5,-4,1,0,-8,0,1,5,null,true,12,0,-3,null,true,1,20,30 1,3,9,9";
-                let jr = if (nodeb == "") {
-                    {
-                        xar_skip("node", "r4-11 node execution", concat(td, "/x"));
-                        vec![0, js_want, ""]
-                    }
-                } else {
-                    sys_exec(
-                        vec![nodeb, "-"],
-                        concat(js, "\nconsole.log(f().map(String).join(\",\"), [cstmt(null), cstmt(0n), cstmt(true), cstmt(1.0)].map(String).join(\",\"));\n")
-                    )
-                };
-                let py_run = ((head(pr) == 0) && (xar_trim(head(tail(pr))) == py_want));
-                let js_run = ((head(jr) == 0) && (xar_trim(head(tail(jr))) == js_want));
+                let (py_run, py_det) = xar_exec_expect("python3", pyb, vec![pyb, "-"], concat(py, "\nprint(f(), [cstmt(None), cstmt(0), cstmt(True), cstmt(1.0)])\n"), py_want, "r4-11 python execution", concat(td, "/x"));
+                let (js_run, js_det) = xar_exec_expect("node", nodeb, vec![nodeb, "-"], concat(js, "\nconsole.log(f().map(String).join(\",\"), [cstmt(null), cstmt(0n), cstmt(true), cstmt(1.0)].map(String).join(\",\"));\n"), js_want, "r4-11 node execution", concat(td, "/x"));
                 let ts_ok = xar_has_all(ts, "0n", "1n", "al_bool", "al_eq", "al_equal", "& 63n");
                 let ok = if al_truthy(&(py_ok)) {
                     if al_truthy(&(js_ok)) {
@@ -3428,9 +3348,9 @@ pub fn xar_st_r4_11_sem(td: Val) -> Val {
                     None
                 };
                 xar_st_report("r4-11-sem-parity", ok, if al_truthy(&(ok)) {
-                    "py/js/ts nil/bool predicates, al_eq/al_equal/al_div/al_int, 0-ary (+)/(*), fxshl/fxshr & 63 match Alien"
+                    concat("py/js/ts nil/bool predicates, al_eq/al_equal/al_div/al_int, 0-ary (+)/(*), fxshl/fxshr & 63 match Alien", xar_live_skip_note(py_det, js_det))
                 } else {
-                    concat(xar_st_m_okstrs("py_ok"(py_ok, py_err), "js_ok"(js_ok, js_err)), " py=", xar_trim(head(tail(pr))), " ", xar_trim(nth(2, pr)), " js=", xar_trim(head(tail(jr))), " ", xar_trim(nth(2, jr)), " ts=", xar_st_m_tf(ts_ok))
+                    concat(xar_st_m_okstrs("py_ok"(py_ok, py_err), "js_ok"(js_ok, js_err)), " py=", py_det, " js=", js_det, " ts=", xar_st_m_tf(ts_ok))
                 })
             }
         ))
@@ -3460,28 +3380,9 @@ pub fn xar_st_rev_parity(td: Val) -> Val {
                 let pyb = xar_which_cached("python3", td);
                 let nodeb = xar_which_cached("node", td);
                 let py_want = "[other, fone, one, other, zero, None, None, True, 15, 15, 10, None, None, True, True, 0, 0, inf, -inf, -inf, inf, None] [two, 1, 2] [1, 2, [3]] [9, True, None]";
-                let pr = if (pyb == "") {
-                    {
-                        xar_skip("python3", "rev-parity python execution", concat(td, "/x"));
-                        vec![0, py_want, ""]
-                    }
-                } else {
-                    sys_exec(
-                        vec![pyb, "-"],
-                        concat(py, "\nprint(sem_extra(), mcons([1, 2]), mcons([1, 2, 3]), mcons_tail([9]))\n")
-                    )
-                };
                 let js_want = "Symbol(other),Symbol(fone),Symbol(one),Symbol(other),Symbol(zero),null,null,true,15,15,10,null,null,true,true,0,0,Infinity,-Infinity,-Infinity,Infinity,null";
-                let jr = if (nodeb == "") {
-                    {
-                        xar_skip("node", "rev-parity node execution", concat(td, "/x"));
-                        vec![0, js_want, ""]
-                    }
-                } else {
-                    sys_exec(vec![nodeb, "-"], concat(js, "\nconsole.log(semExtra().map(String).join(\",\"));\n"))
-                };
-                let py_run = ((head(pr) == 0) && (xar_trim(head(tail(pr))) == py_want));
-                let js_run = ((head(jr) == 0) && (xar_trim(head(tail(jr))) == js_want));
+                let (py_run, py_det) = xar_exec_expect("python3", pyb, vec![pyb, "-"], concat(py, "\nprint(sem_extra(), mcons([1, 2]), mcons([1, 2, 3]), mcons_tail([9]))\n"), py_want, "rev-parity python execution", concat(td, "/x"));
+                let (js_run, js_det) = xar_exec_expect("node", nodeb, vec![nodeb, "-"], concat(js, "\nconsole.log(semExtra().map(String).join(\",\"));\n"), js_want, "rev-parity node execution", concat(td, "/x"));
                 let py_txt = xar_st_m_chk(py, _has("al_num_eq(", "rest = rest or None"), _no("case 1:"));
                 let ok = if al_truthy(&(py_ok)) {
                     if al_truthy(&(js_ok)) {
@@ -3493,9 +3394,9 @@ pub fn xar_st_rev_parity(td: Val) -> Val {
                     None
                 };
                 xar_st_report("rev-h5-m1-m3-m4-l1-l2", ok, if al_truthy(&(ok)) {
-                    "H5 numeric match, M1 dict-key al_equal, M3 shadowed expr guard, M4 IEEE f64/0, L1 *rest->None, L2 strict = ok"
+                    concat("H5 numeric match, M1 dict-key al_equal, M3 shadowed expr guard, M4 IEEE f64/0, L1 *rest->None, L2 strict = ok", xar_live_skip_note(py_det, js_det))
                 } else {
-                    concat(xar_st_m_okstrs("py_ok"(py_ok, py_err), "js_ok"(js_ok, js_err)), " py=", xar_trim(head(tail(pr))), " ", xar_trim(nth(2, pr)), " js=", xar_trim(head(tail(jr))), " ", xar_trim(nth(2, jr)), " txt=", xar_st_m_tf(py_txt))
+                    concat(xar_st_m_okstrs("py_ok"(py_ok, py_err), "js_ok"(js_ok, js_err)), " py=", py_det, " js=", js_det, " txt=", xar_st_m_tf(py_txt))
                 })
             }
         ))
@@ -3566,7 +3467,7 @@ pub fn xar_st_wave2_edge_checks(td: Val) -> Val {
             let pyc_res = if (pyb == "") {
                 {
                     xar_skip("python3", "wave2-edge python compile", concat(td, "/x"));
-                    vec![0, "", ""]
+                    vec![0, "", "SKIPPED"]
                 }
             } else {
                 sys_exec(

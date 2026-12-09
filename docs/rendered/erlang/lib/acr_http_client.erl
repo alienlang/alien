@@ -1,7 +1,15 @@
-% [Alien pure view (erlang) | 19 fns, 0 structs | 11 effectful]
+% [Alien pure view (erlang) | 25 fns, 2 structs | 15 effectful]
 -module(acr_http_client).
--export([format_http_request_wire/7, read_http_response_loop/5, read_http_response_cap/6, http_request_impl/7, tls_read_http_response_loop/5, tls_read_http_response_cap/6, http_ipv4_literal_p/1, http_authority_split/1, https_fetch_pinned_impl/8, tls_connect_safe/4, https_fetch_dial_impl/9]).
+-export([format_http_request_wire/7, read_http_response_loop/5, read_http_response_cap/6, http_request_impl/7, tls_read_http_response_loop/5, tls_read_http_response_cap/6, http_ipv4_literal_p/1, http_authority_split/1, https_fetch_pinned_impl/8, tls_connect_safe/4, https_fetch_dial_impl/9, read_http_response_ex/6, tls_read_http_response_ex/6]).
 -export_type([httpclientresp/0]).
+
+%% Typed final response: status, version, raw header lines (name . value) in wire order, the final head's raw byte
+%% count, the body, and whether the connection may be pooled (RFC 9112 framing, no bytes past the body).
+-record(httprespex, {status, version, header_list, head_bytes, body, keep_alive}).
+
+%% Outcome of an -ex read: tag 'ok (resp set), 'timeout, 'head-too-large, 'body-too-large, 'protocol, 'closed (clean
+%% EOF before any response byte), 'reset0 (a read failure before any byte) or 'reset; a detail, the rest and the source.
+-record(httpreadex, {tag, why, resp, rest, src}).
 
 %% Parsed HTTP/1.1 client response record returned by plain TCP and TLS 1.3 client readers.
 -type httpclientresp() :: #{':body' := string(), ':headers' := #{string() => string() | list(string())}, ':reason' := string(), ':status' := integer(), ':version' := string()}.
@@ -566,6 +574,271 @@ https_fetch_dial_impl(DialIp, Port, Sni, Method, Path, Headers, Body, TlsOpts, T
                 true -> nil;
                 false -> tls_exchange_once(Conn, Sni, Port, Method, ReqPath, Headers, Body, TimeoutMs)
             end
+    end.
+
+make_httprespex(Status, Version, HeaderList, HeadBytes, Body, KeepAlive) -> #httprespex{status = Status, version = Version, header_list = HeaderList, head_bytes = HeadBytes, body = Body, keep_alive = KeepAlive}.
+httprespex_p(X) -> is_record(X, httprespex).
+httprespex_status(#httprespex{status = Val}) -> Val.
+httprespex_with_status(Rec, Val) -> Rec#httprespex{status = Val}.
+httprespex_version(#httprespex{version = Val}) -> Val.
+httprespex_with_version(Rec, Val) -> Rec#httprespex{version = Val}.
+httprespex_header_list(#httprespex{header_list = Val}) -> Val.
+httprespex_with_header_list(Rec, Val) -> Rec#httprespex{header_list = Val}.
+httprespex_head_bytes(#httprespex{head_bytes = Val}) -> Val.
+httprespex_with_head_bytes(Rec, Val) -> Rec#httprespex{head_bytes = Val}.
+httprespex_body(#httprespex{body = Val}) -> Val.
+httprespex_with_body(Rec, Val) -> Rec#httprespex{body = Val}.
+httprespex_keep_alive(#httprespex{keep_alive = Val}) -> Val.
+httprespex_with_keep_alive(Rec, Val) -> Rec#httprespex{keep_alive = Val}.
+
+make_httpreadex(Tag, Why, Resp, Rest, Src) -> #httpreadex{tag = Tag, why = Why, resp = Resp, rest = Rest, src = Src}.
+httpreadex_p(X) -> is_record(X, httpreadex).
+httpreadex_tag(#httpreadex{tag = Val}) -> Val.
+httpreadex_with_tag(Rec, Val) -> Rec#httpreadex{tag = Val}.
+httpreadex_why(#httpreadex{why = Val}) -> Val.
+httpreadex_with_why(Rec, Val) -> Rec#httpreadex{why = Val}.
+httpreadex_resp(#httpreadex{resp = Val}) -> Val.
+httpreadex_with_resp(Rec, Val) -> Rec#httpreadex{resp = Val}.
+httpreadex_rest(#httpreadex{rest = Val}) -> Val.
+httpreadex_with_rest(Rec, Val) -> Rec#httpreadex{rest = Val}.
+httpreadex_src(#httpreadex{src = Val}) -> Val.
+httpreadex_with_src(Rec, Val) -> Rec#httpreadex{src = Val}.
+
+%% HttpReadEx of a failed -dl read: 'too-large becomes big, a clean EOF or read failure before any byte of the first
+%% head becomes 'closed / 'reset0. EOF or transport failure after any response bytes is 'reset.
+% local
+% -spec ex_fail(dlres(), boolean(), atom()) -> httpreadex().
+ex_fail(R, First, Big) ->
+    Tg = dlres_tag(R),
+    make_httpreadex(
+        case (Tg =:= timeout) of
+            true -> timeout;
+            false -> case (Tg =:= 'too-large') of
+                true -> Big;
+                false -> case (al_truthy(First) andalso (Tg =:= eof)) of
+                    true -> closed;
+                    false -> case (al_truthy(First) andalso (Tg =:= err)) of
+                        true -> reset0;
+                        false -> case ((Tg =:= err) orelse (Tg =:= 'err-partial') orelse (Tg =:= eof) orelse (Tg =:= 'eof-partial')) of
+                            true -> reset;
+                            false -> protocol
+                        end
+                    end
+                end
+            end
+        end,
+        dlres_data(R),
+        nil,
+        "",
+        dlres_src(R)
+    ).
+
+%% Raw (name . OWS-trimmed value) header lines of the validated head blk[i, n) in wire order.
+% local
+% -spec raw_header_list(string(), integer(), integer(), list({string(), string()})) -> list({string(), string()}).
+raw_header_list(Blk, I, N, Acc) ->
+    case (I >= N) of
+        true -> lists:reverse(Acc);
+        false ->
+            E0 = string_find(Blk, "\r\n", I),
+            E = case ((E0 < 0) orelse (E0 > N)) of
+                true -> N;
+                false -> E0
+            end,
+            C = bytes_find_byte(Blk, I, 58),
+            raw_header_list(
+                Blk,
+                al_wrap((E + 2)),
+                N,
+                case ((C < 0) orelse (C > E)) of
+                    true -> Acc;
+                    false -> al_cons(al_cons(al_sub(Blk, I, C), http_trim_ows(al_sub(Blk, al_wrap((C + 1)), E))), Acc)
+                end
+            )
+    end.
+
+%% One HTTP/1.1 response from s (buf already buffered) before the absolute monotonic deadline dl: the raw bytes of every
+%% interim 1xx head (at most 8; 101 is 'protocol "switching-protocols") and of the final head count against one
+%% cumulative max-head cap, enforced before any body byte is parsed or read; the body is capped at max-body.
+% !caps: !io
+% -spec read_http_response_ex(dlsrc(), string(), string(), integer(), integer(), integer()) -> httpreadex().
+read_http_response_ex(S, Buf, Method, Dl, MaxHead, MaxBody) ->
+    resp_ex_loop(S, Buf, Method, Dl, MaxHead, MaxBody, 0, 0).
+
+%% read-http-response-ex over a TLS 1.3 connection (the result's source carries the latest connection).
+% !caps: !io
+% -spec tls_read_http_response_ex(acr_tls:tlsconnection(), string(), string(), integer(), integer(), integer()) -> httpreadex().
+tls_read_http_response_ex(Conn, Buf, Method, Dl, MaxHead, MaxBody) ->
+    read_http_response_ex(dltls(Conn), Buf, Method, Dl, MaxHead, MaxBody).
+
+%% Head loop of read-http-response-ex: used raw head bytes so far and n interim heads consumed.
+% local
+% !caps: !io
+% -spec resp_ex_loop(dlsrc(), string(), string(), integer(), integer(), integer(), integer(), integer()) -> httpreadex().
+resp_ex_loop(S, Buf, Method, Dl, MaxHead, MaxBody, Used, N) ->
+    Hr = case (al_wrap((MaxHead - Used)) < 4) of
+        true -> make_dlres('too-large', "head too large", "", S);
+        false -> read_header_range_dl(S, Buf, "\r\n\r\n", al_wrap((al_wrap((MaxHead - Used)) - 4)), Dl)
+    end,
+    case (not (dlres_tag(Hr) =:= ok)) of
+        true -> ex_fail(Hr, (Used =:= 0), 'head-too-large');
+        false ->
+            Blk = dlres_data(Hr),
+            S1 = dlres_src(Hr),
+            Fc0 = string_find(Blk, "\r\n", 0),
+            Fc = case (Fc0 < 0) of
+                true -> al_len(Blk);
+                false -> Fc0
+            end,
+            Hs = case (Fc0 < 0) of
+                true -> al_len(Blk);
+                false -> al_wrap((Fc0 + 2))
+            end,
+            Sl = case al_truthy(http_head_framing_ok_p(Blk)) of
+                true -> parse_status_line(al_sub(Blk, 0, Fc));
+                false -> al_vec([err, "invalid header framing", 0, ""])
+            end,
+            Hm = http_parse_headers(Blk, Hs, al_len(Blk)),
+            St = al_at(Sl, 2),
+            case ((not (al_at(Sl, 0) =:= ok)) orelse (Hm =:= nil orelse Hm =:= [])) of
+                true -> make_httpreadex(protocol, "malformed response head", nil, "", S1);
+                false -> case (St =:= 101) of
+                    true -> make_httpreadex(protocol, "switching-protocols", nil, "", S1);
+                    false -> case ((St >= 100) andalso (St < 200)) of
+                        true -> case (N >= 8) of
+                            true -> make_httpreadex('head-too-large', "too many interim heads", nil, "", S1);
+                            false ->
+                                resp_ex_loop(
+                                    S1,
+                                    dlres_rest(Hr),
+                                    Method,
+                                    Dl,
+                                    MaxHead,
+                                    MaxBody,
+                                    al_wrap((Used + al_wrap((al_len(Blk) + 4)))),
+                                    al_wrap((N + 1))
+                                )
+                        end;
+                        false -> resp_ex_body(
+                            S1,
+                            dlres_rest(Hr),
+                            Method,
+                            Dl,
+                            MaxBody,
+                            al_at(Sl, 1),
+                            St,
+                            Hm,
+                            raw_header_list(Blk, Hs, al_len(Blk), nil),
+                            al_wrap((al_len(Blk) + 4))
+                        )
+                    end
+                end
+            end
+    end.
+
+%% Body of a final response (RFC 9112 framing: HEAD, 204 and 304 have none; Transfer-Encoding with Content-Length,
+%% a non-chunked coding or a bad length is 'protocol; a declared length over max-body fails before any body read).
+% local
+% !caps: !io
+% -spec resp_ex_body(dlsrc(), string(), string(), integer(), integer(), string(), integer(), httpheaders(), list({string(), string()}), integer()) -> httpreadex().
+resp_ex_body(S, Rest, Method, Dl, MaxBody, Ver, Status, Hm, Hl, Hb) ->
+    HasTe = maps:is_key("transfer-encoding", Hm),
+    HasCl = maps:is_key("content-length", Hm),
+    Te0 = case al_truthy(HasTe) of
+        true -> maps:get("transfer-encoding", Hm, nil);
+        false -> ""
+    end,
+    Te = case is_list(Te0) of
+        true -> Te0;
+        false -> ""
+    end,
+    Cl0 = case al_truthy(HasCl) of
+        true -> maps:get("content-length", Hm, nil);
+        false -> ""
+    end,
+    Cl = case is_list(Cl0) of
+        true -> http_parse_nonneg_int(Cl0);
+        false -> -1
+    end,
+    NoBody = ((Method =:= "HEAD") orelse
+        (Status =:= 204) orelse
+        (Status =:= 304) orelse
+        ((Method =:= "CONNECT") andalso (Status >= 200) andalso (Status < 300))),
+    Br = case al_truthy(NoBody) of
+        true -> make_dlres(ok, "", Rest, S);
+        false -> case (al_truthy(HasTe) andalso al_truthy(HasCl)) of
+            true -> make_dlres(bad, "transfer-encoding with content-length", "", S);
+            false -> case al_truthy(HasTe) of
+                true -> case (http_ascii_lower(http_trim_ows(Te)) =:= "chunked") of
+                    true -> read_chunked_loop_dl(S, Rest, MaxBody, Dl, 0, nil);
+                    false -> make_dlres(bad, "unsupported transfer encoding", "", S)
+                end;
+                false -> case (al_truthy(HasCl) andalso (Cl < 0)) of
+                    true -> make_dlres(bad, "invalid content length", "", S);
+                    false -> case (al_truthy(HasCl) andalso (Cl > MaxBody)) of
+                        true -> make_dlres('too-large', "body too large", "", S);
+                        false -> case al_truthy(HasCl) of
+                            true -> read_exact_loop_dl(S, Rest, Cl, Dl);
+                            false -> read_until_eof_dl(
+                                S,
+                                case (Rest =:= "") of
+                                    true -> nil;
+                                    false -> [Rest]
+                                end,
+                                al_len(Rest),
+                                MaxBody,
+                                Dl
+                            )
+                        end
+                    end
+                end
+            end
+        end
+    end,
+    case (not (dlres_tag(Br) =:= ok)) of
+        true -> ex_fail(Br, nil, 'body-too-large');
+        false ->
+            make_httpreadex(
+                ok,
+                "",
+                make_httprespex(
+                    Status,
+                    Ver,
+                    Hl,
+                    Hb,
+                    dlres_data(Br),
+                    case (not al_truthy(NoBody)) of
+                        true ->
+                            case (not (Method =:= "CONNECT")) of
+                                true ->
+                                    case (al_truthy(HasTe) orelse al_truthy(HasCl)) of
+                                        true ->
+                                            case (al_len(dlres_rest(Br)) =:= 0) of
+                                                true ->
+                                                    case (not (al_truthy(HasTe) andalso (Ver =:= "HTTP/1.0"))) of
+                                                        true ->
+                                                            case al_truthy(case dlres_src(Br) of
+                                                                _ -> (al_len(acr_tls:acr_tls_read_ahead(c)) =:= 0);
+                                                                _ -> true
+                                                            end) of
+                                                                true ->
+                                                                    http_should_keep_alive_p(Ver, Hm);
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end
+                ),
+                dlres_rest(Br),
+                dlres_src(Br)
+            )
     end.
 
 %% Alien semantics helpers

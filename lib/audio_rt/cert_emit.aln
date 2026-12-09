@@ -1,0 +1,357 @@
+;;; audio_rt.cert_emit -- per-kernel IR-level Lean 4 certificate generator (docs/ALIEN-AUDIO-DSP-DESIGN.md
+;;; section 6.4). Pure.
+;;; Given any validated `audio_rt.sched` Program, emits a self-contained Lean 4 section inside
+;;; `namespace AdspCertificates ... end AdspCertificates` obeying all `audio_rt.cert` source rules containing:
+;;; - `<k>_layout_ok`: slab/const-area bounds, power-of-two base alignments covering every region's effective
+;;;   alignment (`al ≤ base ∧ base % al = 0`), positive sizes, offset alignment, and pairwise non-overlap;
+;;; - `<k>_access_in_bounds`: universally quantified over `env : Nat → Int` and all admitted loop counter
+;;;   bounds, proving `AllInRange env e` and signed bounds `(0 : Int) ≤ (wordEval env e).toInt`,
+;;;   `(wordEval env e).toInt + w ≤ count`, and `((wordEval env e).toInt + w) * eb ≤ 2^27` directly on the
+;;;   IR `IExpr` via `exact_eval_eq_word_eval`, `mask_range`, `clamp_range`, and `omega` (fail-closed);
+;;; - `<k>_step_<i>_prog` (`Prog` AST of each step) and `<k>_work_bound`: universally quantified over
+;;;   `frames ≤ max_frames`, proving the call work bound computed directly via `staticBound` is `≤ ceiling`.
+(module audio_rt.cert_emit
+  (export cert-for-program wave1-kernel-sections wave1-required-kernel-theorems)
+
+  (import result :as res)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.layout :as lay)
+  (import audio_rt.bounds :as bnd)
+  (import audio_rt.work :as wk)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.kernels_w1 :as kw1)
+  (import audio_rt.kernels_w2 :as kw2)
+
+  ;; Join non-empty propositions with ` ∧ `, or `"True"` when empty.
+  (def- join-and ((ps (list str)) (first bool) (acc str)) -> str
+    (if (null ps) (if first "True" acc)
+      (join-and (cdr ps) nil (cat acc (if first "" " ∧\n    ") (car ps)))))
+
+  ;; Exact log2 of a positive power of two `n`, or -1.
+  (def- log2-p ((n i64) (k i64)) -> i64
+    (cond ((fx<= n 0) -1) ((fx= n 1) k) ((not (fx= (fxand n 1) 0)) -1) (t (log2-p (fxshr n 1) (fx+ k 1)))))
+
+  ;; Effective placement alignment: max(16, declared align).
+  (def- eff-align ((r ir/Region)) -> i64
+    (if (fx> (ir/region-align r) (lay/REGION-MIN-ALIGN)) (ir/region-align r) (lay/REGION-MIN-ALIGN)))
+
+  ;; Filter placed regions by const-p flag, preserving layout order.
+  (def- filter-placed ((ps (list lay/Placed)) (want-const bool) (acc (list lay/Placed))) -> (list lay/Placed)
+    (cond ((null ps) (reverse acc))
+          ((equal (lay/placed-const-p (car ps)) want-const)
+           (filter-placed (cdr ps) want-const (cons (car ps) acc)))
+          (t (filter-placed (cdr ps) want-const acc))))
+
+  ;; Per-region layout propositions: positive bytes, base alignment covers region alignment, offset alignment,
+  ;; in-bounds, and consecutive non-overlap.
+  (def- area-props ((ps (list lay/Placed)) (base-al i64) (hi i64) (prev-end i64) (acc (list str))) -> (list str)
+    (if (null ps) (reverse acc)
+      (let* ((pl (car ps))
+             (r (lay/placed-region pl))
+             (o (lay/placed-offset pl))
+             (nb (ir/region-bytes r))
+             (al (eff-align r))
+             (p (cat "0 < " (str nb) " ∧ " (str al) " ≤ " (str base-al) " ∧ " (str base-al) " % " (str al) " = 0 ∧ "
+                     (str prev-end) " ≤ " (str o) " ∧ " (str o) " + " (str nb) " ≤ " (str hi) " ∧ "
+                     (str o) " % " (str al) " = 0")))
+        (area-props (cdr ps) base-al hi (fx+ o nb) (cons p acc)))))
+
+  ;; Emit `<k>_layout_ok` theorem.
+  (def- emit-layout-thm ((p sc/Program)) -> str
+    (let* ((nm (ir/kernel-name (sc/program-kernel p)))
+           (l (sc/program-layout p))
+           (sb (lay/layout-slab-bytes l))
+           (sa (lay/layout-slab-align l))
+           (cb (lay/layout-const-bytes l))
+           (ca (lay/layout-const-align l))
+           (sa-lg (log2-p sa 0))
+           (ca-lg (log2-p ca 0))
+           (slab-ps (filter-placed (lay/layout-placed l) nil nil))
+           (const-ps (filter-placed (lay/layout-placed l) t nil))
+           (hdr-prop (cat "384 ≤ " (str sb) " ∧ " (str sb) " ≤ 67108864 ∧ 128 ≤ " (str sa) " ∧ " (str sa) " ≤ 4096 ∧ "
+                          (str sa) " = 2 ^ " (str sa-lg) " ∧ " (str sb) " % " (str sa) " = 0 ∧ "
+                          (str cb) " ≤ 16777216 ∧ 16 ≤ " (str ca) " ∧ " (str ca) " ≤ 4096 ∧ "
+                          (str ca) " = 2 ^ " (str ca-lg)))
+           (all-ps (cons hdr-prop (append (area-props slab-ps sa sb 384 nil)
+                                          (area-props const-ps ca cb 0 nil)))))
+      (cat "/-- Layout soundness certificate for kernel " nm ": power-of-two base alignments cover every region,\n"
+           "and all slab and constant regions are aligned, positive-sized, in bounds, and pairwise disjoint. -/\n"
+           "theorem " nm "_layout_ok :\n    " (join-and all-ps t "") " := by\n  omega\n")))
+
+  ;; Format a signed integer literal for Lean `Int` (`(-n)` when negative).
+  (def- lean-int ((c i64)) -> str (if (fx< c 0) (cat "(" (str c) ")") (str c)))
+
+  ;; Build ordered variable name list for an access site: enclosing loop counters first, then any extra IVars.
+  (def- site-vars ((loops (list (pair str i64))) (idx ir/IExpr)) -> (list str)
+    (append-uniq (loop-var-names loops nil) (ir/iexpr-vars idx)))
+
+  ;; Extract variable names from loop bounds.
+  (def- loop-var-names ((ls (list (pair str i64))) (acc (list str))) -> (list str)
+    (if (null ls) (reverse acc) (loop-var-names (cdr ls) (cons (car (car ls)) acc))))
+
+  ;; Append elements of `ys` not already in `xs`.
+  (def- append-uniq ((xs (list str)) (ys (list str))) -> (list str)
+    (cond ((null ys) xs)
+          ((null (member (car ys) xs)) (append-uniq (append xs (list (car ys))) (cdr ys)))
+          (t (append-uniq xs (cdr ys)))))
+
+  ;; Find 0-based index of `name` in `vars`.
+  (def- var-index ((vars (list str)) (name str) (i i64)) -> i64
+    (cond ((null vars) i) ((equal (car vars) name) i) (t (var-index (cdr vars) name (fx+ i 1)))))
+
+  ;; Translate an IR `IExpr` into Lean `AdspCertificates.IExpr` syntax.
+  (def- emit-lean-iexpr ((vars (list str)) (e ir/IExpr)) -> str
+    (match e
+      ((ir/IConst c) (cat "(IExpr.const " (lean-int c) ")"))
+      ((ir/IVar n) (cat "(IExpr.var " (str (var-index vars n 0)) ")"))
+      ((ir/IAdd a b) (cat "(IExpr.add " (emit-lean-iexpr vars a) " " (emit-lean-iexpr vars b) ")"))
+      ((ir/IMulc c a) (cat "(IExpr.mulc " (lean-int c) " " (emit-lean-iexpr vars a) ")"))
+      ((ir/IMask k a) (cat "(IExpr.mask " (str k) " " (emit-lean-iexpr vars a) ")"))
+      ((ir/IClamp lo hi a) (cat "(IExpr.clampS " (lean-int lo) " " (lean-int hi) " " (emit-lean-iexpr vars a) ")"))))
+
+  ;; Emit loop-counter hypotheses `(0 ≤ env 0 ∧ env 0 < T0) ∧ ...` for `loops`.
+  (def- loop-hyps ((loops (list (pair str i64))) (i i64) (first bool) (acc str)) -> str
+    (if (null loops) acc
+      (let ((tr (cdr (car loops))))
+        (loop-hyps (cdr loops) (fx+ i 1) nil
+          (cat acc (if first "" " ∧ ") "0 ≤ env " (str i) " ∧ env " (str i) " < " (str tr))))))
+
+  ;; Emit `have hm<i> := ...` / `have hc<i> := ...` proof lines at indent `ind` for every modular subexpression.
+  (def- mod-have-lines ((vars (list str)) (e ir/IExpr) (ind str) (idx i64) (acc str)) -> (pair str i64)
+    (match e
+      ((ir/IMask k a)
+       (let ((ea (emit-lean-iexpr vars a)))
+         (cons (cat acc ind "have hm" (str idx) " := mask_range " (str k) " (by omega) (wordEval env " ea ")\n")
+               (fx+ idx 1))))
+      ((ir/IClamp lo hi a)
+       (let ((ea (emit-lean-iexpr vars a)))
+         (cons (cat acc ind "have hc" (str idx) " := clamp_range " (lean-int lo) " " (lean-int hi)
+                    " (wordEval env " ea ").toInt (by omega)\n")
+               (fx+ idx 1))))
+      ((ir/IAdd a b)
+       (let ((r1 (mod-have-lines vars a ind idx acc))) (mod-have-lines vars b ind (cdr r1) (car r1))))
+      ((ir/IMulc _ a) (mod-have-lines vars a ind idx acc))
+      (_ (cons acc idx))))
+
+  ;; Emit the Lean proposition for one `AccessSite`.
+  (def- site-prop ((a bnd/AccessSite)) -> str
+    (let* ((ls (bnd/accesssite-loops a))
+           (vars (site-vars ls (bnd/accesssite-idx a)))
+           (le (emit-lean-iexpr vars (bnd/accesssite-idx a)))
+           (w (str (bnd/accesssite-w a)))
+           (cnt (str (bnd/accesssite-count a)))
+           (eb (str (bnd/accesssite-elem-bytes a)))
+           (hyps (loop-hyps ls 0 t ""))
+           (pref (if (equal hyps "") "(∀ env : Nat → Int, " (cat "(∀ env : Nat → Int, " hyps " → "))))
+      (cat pref "AllInRange env " le " ∧ (0 : Int) ≤ (wordEval env " le ").toInt ∧ (wordEval env " le ").toInt + "
+           w " ≤ " cnt " ∧ ((wordEval env " le ").toInt + " w ") * " eb " ≤ 134217728 ∧ (0 : Int) < " w
+           " ∧ (" w " : Int) ≤ " cnt ")")))
+
+  ;; Emit the Lean tactic block proving one `AccessSite` (uses `dsimp` so BitVec.toInt is never unfolded and
+  ;; unusedSimpArgs never fires under -DwarningAsError=true).
+  (def- site-proof ((a bnd/AccessSite) (ind str)) -> str
+    (let* ((ls (bnd/accesssite-loops a))
+           (vars (site-vars ls (bnd/accesssite-idx a)))
+           (le (emit-lean-iexpr vars (bnd/accesssite-idx a)))
+           (intro-s (if (null ls) (cat ind "intro env\n") (cat ind "intro env h\n")))
+           (mhs (car (mod-have-lines vars (bnd/accesssite-idx a) ind 0 ""))))
+      (cat intro-s mhs
+           ind "have hall : AllInRange env " le " := by dsimp [AllInRange, InR, exactEval, GrammarOk]; repeat (first | trivial | omega | constructor)\n"
+           ind "have hw := exact_eval_eq_word_eval env " le " hall\n"
+           ind "refine ⟨hall, ?_⟩\n"
+           ind "rw [hw]; dsimp [exactEval]; omega\n")))
+
+  ;; Emit propositions for all sites.
+  (def- all-site-props ((ss (list bnd/AccessSite)) (acc (list str))) -> (list str)
+    (if (null ss) (reverse acc) (all-site-props (cdr ss) (cons (site-prop (car ss)) acc))))
+
+  ;; Emit tactic proof lines chaining `constructor` across `ss` (non-empty).
+  (def- all-site-proofs ((ss (list bnd/AccessSite)) (acc str)) -> str
+    (cond
+      ((null ss) acc)
+      ((null (cdr ss)) (cat acc (site-proof (car ss) "  ")))
+      (t (all-site-proofs (cdr ss) (cat acc "  constructor\n  ·\n" (site-proof (car ss) "    "))))))
+
+  ;; Emit `<k>_access_in_bounds` theorem over actual IR `IExpr`s and admitted environments.
+  (def- emit-access-thm ((p sc/Program)) -> (res/Result str str)
+    (let ((k (sc/program-kernel p)) (nm (ir/kernel-name (sc/program-kernel p))))
+      (match (bnd/kernel-access-sites k)
+        ((res/Err m) (res/Err (cat "audio_rt.cert_emit: access site error: " m)))
+        ((res/Ok ss)
+         (res/Ok
+           (if (null ss)
+             (cat "/-- Memory-access bounds certificate for kernel " nm ": no step memory accesses. -/\n"
+                  "theorem " nm "_access_in_bounds : True := trivial\n")
+             (cat "/-- IR-level memory-access bounds certificate for kernel " nm ": for every admitted loop\n"
+                  "environment, every IR index expression satisfies AllInRange and wrapping 32-bit wordEval\n"
+                  "stays within its region count and below 2^27 bytes. -/\n"
+                  "theorem " nm "_access_in_bounds :\n    " (join-and (all-site-props ss nil) t "") " := by\n"
+                  (all-site-proofs ss ""))))))))
+
+  ;; Chain two Lean `Prog` terms, simplifying trivial `Prog.skip` identities.
+  (def- pchain ((a str) (b str)) -> str
+    (cond ((equal a "Prog.skip") b) ((equal b "Prog.skip") a) (t (cat "(Prog.chain " a " " b ")"))))
+
+  ;; Chain a list of Lean `Prog` terms.
+  (def- pchains ((ps (list str))) -> str
+    (if (null ps) "Prog.skip" (pchain (car ps) (pchains (cdr ps)))))
+
+  ;; Translate an IR `IExpr` to its Lean `Prog` cost AST (matching `work.iexpr-cost`).
+  (def- iexpr-prog ((e ir/IExpr)) -> str
+    (match e
+      ((ir/IConst _) "Prog.skip")
+      ((ir/IVar _) "Prog.skip")
+      ((ir/IAdd a b) (pchain "Prog.prim" (pchain (iexpr-prog a) (iexpr-prog b))))
+      ((ir/IMulc _ a) (pchain "Prog.prim" (iexpr-prog a)))
+      ((ir/IMask _ a) (pchain "Prog.prim" (iexpr-prog a)))
+      ((ir/IClamp _ _ a) (pchain "Prog.prim" (iexpr-prog a)))))
+
+  ;; Translate an IR `Expr` to its Lean `Prog` cost AST (matching `work.expr-cost`).
+  (def- expr-prog ((e ir/Expr)) -> str
+    (match e
+      ((ir/XF32 _) "Prog.skip") ((ir/XF64 _) "Prog.skip") ((ir/XInt _ _) "Prog.skip") ((ir/XVar _) "Prog.skip")
+      ((ir/XLoad _ _ idx) (pchain "Prog.prim" (iexpr-prog idx)))
+      ((ir/XIdx idx) (pchain "Prog.prim" (iexpr-prog idx)))
+      ((ir/XFBin _ _ a b) (pchain "Prog.prim" (pchain (expr-prog a) (expr-prog b))))
+      ((ir/XFUn _ _ a) (pchain "Prog.prim" (expr-prog a)))
+      ((ir/XFma _ a b c) (pchain "Prog.prim" (pchains (list (expr-prog a) (expr-prog b) (expr-prog c)))))
+      ((ir/XFCmp _ _ a b) (pchain "Prog.prim" (pchain (expr-prog a) (expr-prog b))))
+      ((ir/XIBin _ _ a b) (pchain "Prog.prim" (pchain (expr-prog a) (expr-prog b))))
+      ((ir/XIUn _ _ a) (pchain "Prog.prim" (expr-prog a)))
+      ((ir/XICmp _ _ a b) (pchain "Prog.prim" (pchain (expr-prog a) (expr-prog b))))
+      ((ir/XSelect _ m a b) (pchain "Prog.prim" (pchains (list (expr-prog m) (expr-prog a) (expr-prog b)))))
+      ((ir/XGuard _ a r) (pchain "Prog.prim" (pchain (expr-prog a) (expr-prog r))))
+      ((ir/XCvt _ _ _ a) (pchain "Prog.prim" (expr-prog a)))
+      ((ir/XSplat _ a) (pchain "Prog.prim" (expr-prog a)))
+      ((ir/XExtract _ _ a) (pchain "Prog.prim" (expr-prog a)))
+      ((ir/XInsert _ _ a v) (pchain "Prog.prim" (pchain (expr-prog a) (expr-prog v))))
+      ((ir/XHadd _ a) (pchain "Prog.prim" (expr-prog a)))
+      ((ir/XIn _) "Prog.prim")
+      ((ir/XDelayRead _ d) (pchain "Prog.prim" (expr-prog d)))
+      ((ir/XBlockIn _ j) (pchain "Prog.prim" (iexpr-prog j)))))
+
+  ;; Translate a statement list to its Lean `Prog` cost AST (matching `work.stmts-cost`).
+  (def- stmts-prog ((ss (list ir/Stmt))) -> str
+    (if (null ss) "Prog.skip" (pchain (stmt-prog (car ss)) (stmts-prog (cdr ss)))))
+
+  ;; Translate one IR `Stmt` to its Lean `Prog` cost AST.
+  (def- stmt-prog ((s ir/Stmt)) -> str
+    (match s
+      ((ir/SLet _ _ e) (expr-prog e))
+      ((ir/SSet _ e) (expr-prog e))
+      ((ir/SStore _ _ idx v) (pchain "Prog.prim" (pchain (iexpr-prog idx) (expr-prog v))))
+      ((ir/SIf c th el) (pchain (expr-prog c) (cat "(Prog.branch " (stmts-prog th) " " (stmts-prog el) ")")))
+      ((ir/SFor _ n body) (cat "(Prog.counted " (str n) " " (stmts-prog body) ")"))
+      ((ir/SLoopExit _ m ex body) (cat "(Prog.upTo " (str m) " " (pchain (expr-prog ex) (stmts-prog body)) ")"))
+      ((ir/SOut _ e) (pchain "Prog.prim" (expr-prog e)))
+      ((ir/SDelayWrite _ v) (pchain "Prog.prim" (expr-prog v)))))
+
+  ;; Emit `def <nm>_step_<si>_prog : Prog := ...` for every step of `k`.
+  (def- emit-step-progs ((nm str) (sts (list ir/Step)) (si i64) (acc str)) -> str
+    (if (null sts) acc
+      (emit-step-progs nm (cdr sts) (fx+ si 1)
+        (cat acc "def " nm "_step_" (str si) "_prog : Prog :=\n  " (stmts-prog (ir/step-body (car sts))) "\n\n"))))
+
+  ;; Collect Lean `staticBound <nm>_step_<si>_prog` terms for frame steps, periodic steps, and def names.
+  (def- work-terms ((nm str) (sts (list ir/Step)) (si i64) (fr-acc str) (runs-acc str) (pcost-acc str) (defs-acc str))
+      -> (pair (pair str str) (pair str str))
+    (if (null sts) (cons (cons fr-acc runs-acc) (cons pcost-acc defs-acc))
+      (let* ((dn (cat nm "_step_" (str si) "_prog"))
+             (sb (cat "staticBound " dn))
+             (da (cat defs-acc ", " dn)))
+        (match (ir/step-kind (car sts))
+          ((ir/SKFrame) (work-terms nm (cdr sts) (fx+ si 1) (cat fr-acc " + " sb) runs-acc pcost-acc da))
+          ((ir/SKBlock b)
+           (let ((re (cat "((frames + " (str (fx- b 1)) ") / " (str b) " + 1)")))
+             (work-terms nm (cdr sts) (fx+ si 1) fr-acc (cat runs-acc " + " re) (cat pcost-acc " + " re " * " sb) da)))
+          ((ir/SKControl per)
+           (let ((re (cat "((frames + " (str (fx- per 1)) ") / " (str per) " + 1)")))
+             (work-terms nm (cdr sts) (fx+ si 1) fr-acc (cat runs-acc " + " re) (cat pcost-acc " + " re " * " sb) da)))
+          (_ (work-terms nm (cdr sts) (fx+ si 1) fr-acc runs-acc pcost-acc da))))))
+
+  ;; Emit `  have hs<i> : staticBound <nm>_step_<i>_prog = <cost> := by decide +kernel` lines for every step of `sts`
+  ;; (kernel evaluation, so deep step ASTs do not hit the elaborator recursion limit that `rfl` reaches).
+  (def- emit-step-cost-haves ((nm str) (sts (list ir/Step)) (si i64) (acc str)) -> str
+    (if (null sts) acc
+      (emit-step-cost-haves nm (cdr sts) (fx+ si 1)
+        (cat acc "  have hs" (str si) " : staticBound " nm "_step_" (str si) "_prog = "
+             (str (wk/step-cost (car sts))) " := by decide +kernel\n"))))
+
+  ;; Format comma-separated `hs0, hs1, ...` rewrite targets for `n` steps.
+  (def- step-have-names ((i i64) (n i64) (acc str)) -> str
+    (if (fx>= i n) acc
+      (step-have-names (fx+ i 1) n (cat acc (if (fx= i 0) "" ", ") "hs" (str i)))))
+
+  ;; Format crossfade segment-split terms ` + ((frames + L - 1) / L + 1)` across `bs` (section 6.3).
+  (def- xf-seg-terms ((bs (list sc/BankSpec)) (acc str)) -> str
+    (if (null bs) acc
+      (let ((fl (sc/bankspec-fade-len (car bs))))
+        (xf-seg-terms (cdr bs)
+          (if (fx> fl 0) (cat acc " + ((frames + " (str (fx- fl 1)) ") / " (str fl) " + 1)") acc)))))
+
+  ;; Emit `<k>_step_*_prog` definitions and `<k>_work_bound` theorem proved directly via `staticBound`.
+  (def- emit-work-thm ((p sc/Program)) -> str
+    (let* ((k (sc/program-kernel p))
+           (nm (ir/kernel-name k))
+           (tm (sc/sched-template-costs p))
+           (sts (ir/kernel-steps k))
+           (wt (work-terms nm sts 0 "" "" "" ""))
+           (fr-terms (car (car wt)))
+           (runs-terms (cat (cdr (car wt)) (xf-seg-terms (sc/program-banks p) "")))
+           (pcost-terms (car (cdr wt)))
+           (eb (ir/kernel-budget-e k))
+           (segs (cat "(" (str eb) " + 1" runs-terms ")"))
+           (lhs (cat "frames * (" (str (wk/template-a-seg tm)) fr-terms ") + " (str (wk/template-k-seg tm)) " * " segs
+                     pcost-terms " + " (str eb) " * " (str (wk/template-ev tm)) " + " (str (wk/template-fixed tm))))
+           (proof (if (null sts)
+                    "  omega\n"
+                    (cat (emit-step-cost-haves nm sts 0 "")
+                         "  rw [" (step-have-names 0 (len sts) "") "]\n"
+                         "  omega\n"))))
+      (cat (emit-step-progs nm sts 0 "")
+           "/-- IR-level work-bound certificate for kernel " nm ": evaluates staticBound directly on each\n"
+           "step's Prog AST and proves the total call cost stays within the ceiling for all frames ≤ max_frames. -/\n"
+           "theorem " nm "_work_bound (frames : Nat) (hf : frames ≤ " (str (ir/kernel-max-frames k)) ") :\n    "
+           lhs " ≤ " (str (ir/kernel-ceiling k)) " := by\n" proof)))
+
+  ;; True when any step is an `SKEvent` (defensive guard for future event-step work terms).
+  (def- has-event-step-p ((sts (list ir/Step))) -> bool
+    (if (null sts) nil (or (equal (ir/step-kind (car sts)) (ir/SKEvent)) (has-event-step-p (cdr sts)))))
+
+  ;; Validate `p` and emit its complete Lean 4 kernel certificate section.
+  (def cert-for-program ((p sc/Program)) -> (res/Result str str)
+    (let ((vs (sc/program-violations p)))
+      (cond
+        ((not (null vs)) (res/Err (cat "audio_rt.cert_emit: " (car vs))))
+        ((has-event-step-p (ir/kernel-steps (sc/program-kernel p)))
+         (res/Err "audio_rt.cert_emit: SKEvent work-term emission is not implemented yet"))
+        (t
+         (match (emit-access-thm p)
+           ((res/Err m) (res/Err m))
+           ((res/Ok acc-thm)
+            (res/Ok
+              (cat "namespace AdspCertificates\n\n"
+                   (emit-layout-thm p) "\n"
+                   acc-thm "\n"
+                   (emit-work-thm p) "\n"
+                   "end AdspCertificates\n"))))))))
+
+  ;; Emit certificate sections for a list of validated programs.
+  (def- emit-all ((ps (list sc/Program)) (acc (list str))) -> (list str)
+    (if (null ps) (reverse acc)
+      (match (cert-for-program (car ps))
+        ((res/Ok s) (emit-all (cdr ps) (cons s acc)))
+        ((res/Err m) (error m)))))
+
+  ;; The six checked-in Wave 1 & Wave 2 kernel certificate sections (fused profile), in file order.
+  (def wave1-kernel-sections () -> (list str)
+    (emit-all (append (kw1/wave1-certified-programs) (kw2/wave2-certified-programs)) nil))
+
+  ;; Required theorem names (layout, access, work) for all six checked-in certified kernels.
+  (def wave1-required-kernel-theorems () -> (list str)
+    (list "adsp_w1_gain_mix_layout_ok" "adsp_w1_gain_mix_access_in_bounds" "adsp_w1_gain_mix_work_bound"
+          "adsp_w1_biquad8_layout_ok" "adsp_w1_biquad8_access_in_bounds" "adsp_w1_biquad8_work_bound"
+          "adsp_w2_svf16_layout_ok" "adsp_w2_svf16_access_in_bounds" "adsp_w2_svf16_work_bound"
+          "adsp_w1_delay_layout_ok" "adsp_w1_delay_access_in_bounds" "adsp_w1_delay_work_bound"
+          "adsp_w3_synth64_layout_ok" "adsp_w3_synth64_access_in_bounds" "adsp_w3_synth64_work_bound"
+          "adsp_w6_comp_lim_layout_ok" "adsp_w6_comp_lim_access_in_bounds" "adsp_w6_comp_lim_work_bound")))

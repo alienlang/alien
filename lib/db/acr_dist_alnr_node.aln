@@ -246,8 +246,8 @@
   ;; 3. Durable Layout, Ownership Row & Pure Write Planning
   ;; ---------------------------------------------------------------------------
 
-  ;; Ownership interval, migration freeze interval (empty when lo > hi) and replication sequence number.
-  (struct Own (lo i64) (hi i64) (flo i64) (fhi i64) (seq i64))
+  ;; Ownership interval, migration freeze interval (empty when lo > hi), replication sequence number and primary epoch.
+  (struct Own (lo i64) (hi i64) (flo i64) (fhi i64) (seq i64) (epoch i64))
 
   ;; One staged row write or delete.
   (data Mut (MPut (tid i64) (row dbt/DbRow)) (MDel (tid i64) (pk i64)))
@@ -272,24 +272,24 @@
   ;; KV row (id, val, ver).
   (def- kv-row ((k i64) (v i64) (ver i64)) -> dbt/DbRow (dbt/make-dbrow k (vec (dbt/DbInt k) (dbt/DbInt v) (dbt/DbInt ver))))
 
-  ;; Durable intent (id, txid, key, expected ver, new val, primary gid).
-  (def- intent-row ((pk i64) (txid i64) (w KvW) (prim i64)) -> dbt/DbRow
+  ;; Durable intent (id, txid, key, expected ver, new val, primary gid, write-set digest).
+  (def- intent-row ((pk i64) (txid i64) (w KvW) (prim i64) (dig i64)) -> dbt/DbRow
     (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbInt txid) (dbt/DbInt (kvw-key w)) (dbt/DbInt (kvw-ver w))
-                         (dbt/DbInt (kvw-val w)) (dbt/DbInt prim))))
+                         (dbt/DbInt (kvw-val w)) (dbt/DbInt prim) (dbt/DbInt dig))))
 
   ;; Ownership row 0 of table 5.
   (def- own-row ((m Own)) -> dbt/DbRow
     (dbt/make-dbrow 0 (vec (dbt/DbInt 0) (dbt/DbInt (own-lo m)) (dbt/DbInt (own-hi m)) (dbt/DbInt (own-flo m))
-                        (dbt/DbInt (own-fhi m)) (dbt/DbInt (own-seq m)))))
+                        (dbt/DbInt (own-fhi m)) (dbt/DbInt (own-seq m)) (dbt/DbInt (own-epoch m)))))
 
   ;; Current ownership row (an empty unowned interval before initialization).
   (def- own-of ((snap st/DbSnap)) -> Own
     (match (st/db-snap-get snap 5 0)
-      ((res/Ok r) (make-own (int-at r 1) (int-at r 2) (int-at r 3) (int-at r 4) (int-at r 5)))
-      ((res/Err _) (make-own 1 0 1 0 0))))
+      ((res/Ok r) (make-own (int-at r 1) (int-at r 2) (int-at r 3) (int-at r 4) (int-at r 5) (int-at r 6)))
+      ((res/Err _) (make-own 1 0 1 0 0 0))))
 
-  ;; Replacement ownership row with a new interval and freeze interval; seq -1 lets the commit bump the current seq.
-  (def- own-with ((m Own) (lo i64) (hi i64) (flo i64) (fhi i64)) -> Own (make-own lo hi flo fhi -1))
+  ;; Replacement ownership row with a new interval and freeze interval; seq/epoch -1 preserves current epoch and bumps seq.
+  (def- own-with ((m Own) (lo i64) (hi i64) (flo i64) (fhi i64)) -> Own (make-own lo hi flo fhi -1 -1))
 
   ;; True when a migration freeze is active.
   (def- freeze-p ((m Own)) -> bool (fx<= (own-flo m) (own-fhi m)))
@@ -317,8 +317,18 @@
   ;; True when this node recorded txid as committed (it was the transaction's primary participant).
   (def- done-p ((snap st/DbSnap) (txid i64)) -> bool (fx= (decision snap txid) 1))
 
-  ;; Decision record row (ok 1 commit, 0 abort tombstone).
-  (def- decision-row ((txid i64) (ok i64)) -> dbt/DbRow (dbt/make-dbrow txid (vec (dbt/DbInt txid) (dbt/DbInt ok))))
+  ;; Stored 2PC write-set digest of a table-4 decision record (-1 when absent).
+  (def- decision-digest ((snap st/DbSnap) (txid i64)) -> i64
+    (match (st/db-snap-get snap 4 txid) ((res/Ok r) (int-at r 2)) ((res/Err _) -1)))
+
+  ;; Deterministic 59-bit digest of a 2PC write payload (prim + ordered writes) for idempotency verification.
+  (def- tx-digest ((b str)) -> i64
+    (let ((p (sub b 8 (len b))))
+      (fx+ (fxshl (fxand (dbt/crc32c p) 268435455) 31) (fxand (dbt/crc32c (cat "2PC:" p)) 2147483647))))
+
+  ;; Decision record row (ok 1 commit, 0 abort tombstone, dig 2PC payload digest).
+  (def- decision-row ((txid i64) (ok i64) (dig i64)) -> dbt/DbRow
+    (dbt/make-dbrow txid (vec (dbt/DbInt txid) (dbt/DbInt ok) (dbt/DbInt dig))))
 
   ;; Transaction holding an intent on key k, or -1.
   (def- lock-holder ((rows (list dbt/DbRow)) (k i64)) -> i64
@@ -369,9 +379,21 @@
   (def- kv-val ((snap st/DbSnap) (k i64)) -> i64
     (match (st/db-snap-get snap 1 k) ((res/Ok r) (int-at r 1)) ((res/Err _) 0)))
 
-  ;; A delta write (expected version -1) needs an existing row whose value stays non-negative after adding d.
+  ;; True when every write targets a non-negative distinct key (zero-alloc fast path for single-key writes).
+  (def- writes-unique-ok-p ((ws (list KvW)) (seen (list i64))) -> bool
+    (cond ((null ws) t)
+          ((fx< (kvw-key (car ws)) 0) nil)
+          ((null (cdr ws)) (not (has-int seen (kvw-key (car ws)))))
+          ((has-int seen (kvw-key (car ws))) nil)
+          (t (writes-unique-ok-p (cdr ws) (cons (kvw-key (car ws)) seen)))))
+
+  ;; A delta write (expected version -1) needs an existing row whose non-wrapping i61 sum stays non-negative.
   (def- delta-ok ((snap st/DbSnap) (k i64) (d i64)) -> bool
-    (and (fx> (kv-ver snap k) 0) (fx>= (fx+ (kv-val snap k) d) 0)))
+    (if (fx<= (kv-ver snap k) 0)
+      nil
+      (let ((v (kv-val snap k)))
+        (and (if (fx>= d 0) (fx<= v (fx- (dbt/DB-I61-MAX) d)) (fx>= v (fx- (dbt/DB-I61-MIN) d)))
+             (fx>= (fx+ v d) 0)))))
 
   ;; Committed KV row produced by write (k, ver, val): the new value with ver + 1, or for a delta (ver -1) the current
   ;; value plus val with the current version + 1 (the key is locked or certified, so neither moved since the check).
@@ -379,20 +401,27 @@
     (if (fx= ver -1) (kv-row k (fx+ (kv-val snap k) val) (fx+ (kv-ver snap k) 1)) (kv-row k val (fx+ ver 1))))
 
   ;; Intent puts for ws, slot i onwards.
-  (def- intent-muts ((txid i64) (prim i64) (ws (list KvW)) (i i64) (acc (list Mut))) -> (list Mut)
+  (def- intent-muts ((txid i64) (prim i64) (dig i64) (ws (list KvW)) (i i64) (acc (list Mut))) -> (list Mut)
     (if (null ws) (reverse acc)
-      (intent-muts txid prim (cdr ws) (fx+ i 1) (cons (MPut 2 (intent-row (fx+ (fx* txid 16) i) txid (car ws) prim)) acc))))
+      (intent-muts txid prim dig (cdr ws) (fx+ i 1) (cons (MPut 2 (intent-row (fx+ (fx* txid 16) i) txid (car ws) prim dig)) acc))))
 
   ;; PREPARE certifies the read set (expected versions, the rw-antidependency check of serializable
-  ;; certification) and write locks; a repeated PREPARE of a staged txid is idempotent. A write with expected version
-  ;; -1 is a commutative delta (add val, keep the row non-negative) that needs no prior read.
+  ;; certification) and write locks; a repeated PREPARE of a staged txid is idempotent only when its write-set
+  ;; digest matches. A write with expected version -1 is a commutative delta (add val, keep the row non-negative).
   (def- plan-prepare ((snap st/DbSnap) (hash bool) (b str)) -> Plan
-    (let* ((txid (dan-rd-i61 b 0)) (prim (dan-rd-i61 b 8)) (n (rd-u32 b 16)))
-      (cond ((or (fx< n 1) (fx> n 16) (fx< txid 1) (fx> txid (dan-txid-max))) (PlanReply 2 ""))
-            ((not (null (txn-intents snap txid))) (PlanReply 0 ""))
-            ((fx>= (decision snap txid) 0) (PlanReply 3 ""))
-            (t (let* ((ws (dec-writes b 20 n nil)) (sc (check-writes snap (own-of snap) hash (all-rows snap 2) txid ws)))
-                 (if (fx> sc 0) (PlanReply sc "") (PlanTxn (intent-muts txid prim ws 0 nil) nil "" nil)))))))
+    (if (fx< (len b) 20)
+      (PlanReply 2 "")
+      (let* ((txid (dan-rd-i61 b 0)) (prim (dan-rd-i61 b 8)) (n (rd-u32 b 16)))
+        (if (or (fx< n 1) (fx> n 16) (fx< txid 1) (fx> txid 36028797018963967) (not (fx= (len b) (fx+ 20 (fx* n 24)))))
+          (PlanReply 2 "")
+          (let ((dig (tx-digest b)) (rows (txn-intents snap txid)))
+            (cond ((not (null rows)) (PlanReply (if (fx= (int-at (car rows) 6) dig) 0 2) ""))
+                  ((fx>= (decision snap txid) 0) (PlanReply 3 ""))
+                  (t (let ((ws (dec-writes b 20 n nil)))
+                       (if (not (writes-unique-ok-p ws nil))
+                         (PlanReply 2 "")
+                         (let ((sc (check-writes snap (own-of snap) hash (all-rows snap 2) txid ws)))
+                           (if (fx> sc 0) (PlanReply sc "") (PlanTxn (intent-muts txid prim dig ws 0 nil) nil "" nil))))))))))))
 
   ;; Committed KV puts of certified writes (each version bumped).
   (def- la-muts ((snap st/DbSnap) (ws (list KvW)) (acc (list Mut))) -> (list Mut)
@@ -400,15 +429,23 @@
 
   ;; COMMIT_LA (last agent): the primary participant certifies its own writes exactly like PREPARE and, in the same
   ;; durable transaction, applies them and records the commit decision; every other participant must already be
-  ;; prepared. A repeat answers 0 once committed; an abort tombstone (left by recovery) answers 1.
+  ;; prepared. A repeat answers 0 only when the committed payload digest matches (else 2); an abort tombstone answers 1.
   (def- plan-commit-la ((snap st/DbSnap) (hash bool) (b str)) -> Plan
-    (let* ((txid (dan-rd-i61 b 0)) (n (rd-u32 b 16)) (d (decision snap txid)))
-      (cond ((or (fx< n 1) (fx> n 16) (fx< txid 1) (fx> txid (dan-txid-max))) (PlanReply 2 ""))
-            ((fx= d 1) (PlanReply 0 ""))
-            ((fx= d 0) (PlanReply 1 ""))
-            ((not (null (txn-intents snap txid))) (PlanReply 2 ""))
-            (t (let* ((ws (dec-writes b 20 n nil)) (sc (check-writes snap (own-of snap) hash (all-rows snap 2) txid ws)))
-                 (if (fx> sc 0) (PlanReply sc "") (PlanTxn (cons (MPut 4 (decision-row txid 1)) (la-muts snap ws nil)) nil "" nil)))))))
+    (if (fx< (len b) 20)
+      (PlanReply 2 "")
+      (let* ((txid (dan-rd-i61 b 0)) (n (rd-u32 b 16)) (d (decision snap txid)))
+        (if (or (fx< n 1) (fx> n 16) (fx< txid 1) (fx> txid 36028797018963967) (not (fx= (len b) (fx+ 20 (fx* n 24)))))
+          (PlanReply 2 "")
+          (let ((dig (tx-digest b)))
+            (cond ((fx= d 1) (PlanReply (if (fx= (decision-digest snap txid) dig) 0 2) ""))
+                  ((fx= d 0) (PlanReply 1 ""))
+                  ((not (null (txn-intents snap txid))) (PlanReply 2 ""))
+                  (t (let ((ws (dec-writes b 20 n nil)))
+                       (if (not (writes-unique-ok-p ws nil))
+                         (PlanReply 2 "")
+                         (let ((sc (check-writes snap (own-of snap) hash (all-rows snap 2) txid ws)))
+                           (if (fx> sc 0) (PlanReply sc "")
+                             (PlanTxn (cons (MPut 4 (decision-row txid 1 dig)) (la-muts snap ws nil)) nil "" nil))))))))))))
 
   ;; Intents applied as committed KV versions plus intent deletes.
   (def- commit-muts ((snap st/DbSnap) (rows (list dbt/DbRow)) (acc (list Mut))) -> (list Mut)
@@ -418,24 +455,36 @@
 
   ;; COMMIT applies staged intents; with none staged it is 0 when committed here earlier, else 1 (aborted).
   (def- plan-commit ((snap st/DbSnap) (gid i64) (b str)) -> Plan
-    (let* ((txid (dan-rd-i61 b 0)) (rows (txn-intents snap txid)))
-      (if (null rows) (PlanReply (if (done-p snap txid) 0 1) "")
-        (let ((ms (commit-muts snap rows nil)))
-          (PlanTxn (if (fx= (int-at (car rows) 5) gid) (cons (MPut 4 (decision-row txid 1)) ms) ms)
-            nil "" nil)))))
+    (if (not (fx= (len b) 8))
+      (PlanReply 2 "")
+      (let ((txid (dan-rd-i61 b 0)))
+        (if (or (fx< txid 1) (fx> txid 36028797018963967))
+          (PlanReply 2 "")
+          (let ((rows (txn-intents snap txid)))
+            (if (null rows) (PlanReply (if (done-p snap txid) 0 1) "")
+              (let ((ms (commit-muts snap rows nil)))
+                (PlanTxn (if (fx= (int-at (car rows) 5) gid) (cons (MPut 4 (decision-row txid 1 (int-at (car rows) 6))) ms) ms)
+                  nil "" nil))))))))
 
   ;; Intent deletes for rows.
   (def- del-muts ((tid i64) (rows (list dbt/DbRow)) (acc (list Mut))) -> (list Mut)
     (if (null rows) acc (del-muts tid (cdr rows) (cons (MDel tid (dbt/dbrow-pk (car rows))) acc))))
 
-  ;; ABORT drops staged intents; an already committed txid is refused with status 3. Aborting a txid with nothing
-  ;; staged leaves a durable tombstone so a late PREPARE or COMMIT_LA of it can never succeed afterwards.
-  (def- plan-abort ((snap st/DbSnap) (b str)) -> Plan
-    (let* ((txid (dan-rd-i61 b 0)) (rows (txn-intents snap txid)) (d (decision snap txid)))
-      (cond ((not (null rows)) (PlanTxn (del-muts 2 rows nil) nil "" nil))
-            ((fx= d 1) (PlanReply 3 ""))
-            ((fx= d 0) (PlanReply 0 ""))
-            (t (PlanTxn (list (MPut 4 (decision-row txid 0))) nil "" nil)))))
+  ;; ABORT drops staged intents and records a durable abort tombstone at the primary participant (or when no intents
+  ;; are staged, so recovery/reaper fences a late PREPARE or COMMIT_LA); an already committed txid is refused (3).
+  (def- plan-abort ((snap st/DbSnap) (gid i64) (b str)) -> Plan
+    (if (not (fx= (len b) 8))
+      (PlanReply 2 "")
+      (let ((txid (dan-rd-i61 b 0)))
+        (if (or (fx< txid 1) (fx> txid 36028797018963967))
+          (PlanReply 2 "")
+          (let ((rows (txn-intents snap txid)) (d (decision snap txid)))
+            (cond ((not (null rows))
+                   (let ((ds (del-muts 2 rows nil)))
+                     (PlanTxn (if (fx= (int-at (car rows) 5) gid) (cons (MPut 4 (decision-row txid 0 0)) ds) ds) nil "" nil)))
+                  ((fx= d 1) (PlanReply 3 ""))
+                  ((fx= d 0) (PlanReply 0 ""))
+                  (t (PlanTxn (list (MPut 4 (decision-row txid 0 0))) nil "" nil))))))))
 
   ;; DOCPUT stores the encoded vector and text of an owned document.
   (def- plan-docput ((snap st/DbSnap) (hash bool) (b str)) -> Plan
@@ -631,14 +680,25 @@
              (PlanReply 2 ""))
             (t (PlanTxn (list (MPut 6 (member-row (make-member (fx+ now 1) (len want) want)))) nil (dan-i61 (fx+ now 1)) nil)))))
 
-  ;; INSTALL (follower only): phase 0 wipes to seq 0, phase 1 stores snapshot rows, phase 2 adopts the primary's
-  ;; ownership row and seq. Seq 0 until phase 2 keeps a half-installed replica from ever winning promotion.
+  ;; INSTALL (follower-local only): phase 0 requires 9-byte (phase + epoch) and wipes to seq 0, phase 1 stores
+  ;; snapshot rows, phase 2 adopts ownership row, seq and epoch; stale epochs (< own-epoch) fail with status 4.
   (def- plan-install ((snap st/DbSnap) (b str)) -> Plan
-    (let ((ph (byte b 0)) (m (own-of snap)))
-      (cond ((fx= ph 0) (PlanTxn (wipe-muts snap (snap-tids) nil) (make-own 1 0 1 0 0) "" t))
-            ((fx= ph 1) (PlanTxn (dec-page snap b 5 (rd-u32 b 1) nil nil nil) (make-own (own-lo m) (own-hi m) (own-flo m) (own-fhi m) 0) "" t))
-            ((fx= ph 2) (PlanTxn nil (make-own (dan-rd-i61 b 1) (dan-rd-i61 b 9) (dan-rd-i61 b 17) (dan-rd-i61 b 25) (dan-rd-i61 b 33)) "" t))
-            (t (PlanReply 2 "")))))
+    (if (fx< (len b) 1)
+      (PlanReply 2 "")
+      (let ((ph (byte b 0)) (m (own-of snap)))
+        (cond ((fx= ph 0)
+               (cond ((not (fx= (len b) 9)) (PlanReply 2 ""))
+                     ((fx< (dan-rd-i61 b 1) (own-epoch m)) (PlanReply 4 ""))
+                     (t (PlanTxn (wipe-muts snap (snap-tids) nil) (make-own 1 0 1 0 0 (own-epoch m)) "" t))))
+              ((fx= ph 1)
+               (if (fx< (len b) 5) (PlanReply 2 "")
+                 (PlanTxn (dec-page snap b 5 (rd-u32 b 1) nil nil nil) (make-own (own-lo m) (own-hi m) (own-flo m) (own-fhi m) 0 (own-epoch m)) "" t)))
+              ((fx= ph 2)
+               (if (not (fx= (len b) 49)) (PlanReply 2 "")
+                 (let ((inc (dan-rd-i61 b 41)))
+                   (if (fx< inc (own-epoch m)) (PlanReply 4 "")
+                     (PlanTxn nil (make-own (dan-rd-i61 b 1) (dan-rd-i61 b 9) (dan-rd-i61 b 17) (dan-rd-i61 b 25) (dan-rd-i61 b 33) inc) "" t)))))
+              (t (PlanReply 2 ""))))))
 
   ;; Dispatch a mutating opcode to its planner.
   (def- plan-write ((snap st/DbSnap) (gid i64) (hash bool) (op i64) (b str)) -> Plan
@@ -647,7 +707,7 @@
           ((fx= op 32) (plan-prepare snap hash b))
           ((fx= op 37) (plan-commit-la snap hash b))
           ((fx= op 33) (plan-commit snap gid b))
-          ((fx= op 34) (plan-abort snap b))
+          ((fx= op 34) (plan-abort snap gid b))
           ((fx= op 40) (plan-docput snap hash b))
           ((fx= op 48) (plan-export snap hash b))
           ((fx= op 49) (plan-import snap hash b))
@@ -730,8 +790,12 @@
     (cond ((fx= op 2) (read-get snap hash b))
           ((fx= op 5) (read-range snap hash b))
           ((fx= op 6) (read-agg snap b))
-          ((fx= op 35) (let ((txid (dan-rd-i61 b 0)))
-                         (reply 0 (bytes-byte (cond ((done-p snap txid) 0) ((null (txn-intents snap txid)) 2) (t 1))))))
+          ((fx= op 35) (if (not (fx= (len b) 8))
+                         (reply 2 "")
+                         (let ((txid (dan-rd-i61 b 0)))
+                           (if (or (fx< txid 1) (fx> txid 36028797018963967))
+                             (reply 2 "")
+                             (reply 0 (bytes-byte (cond ((done-p snap txid) 0) ((null (txn-intents snap txid)) 2) (t 1))))))))
           ((fx= op 36) (let ((m (prep-list (all-rows snap 2) (map)))) (reply 0 (dan-enc-i61s (prep-flat m (map-keys m) nil)))))
           ((fx= op 56) (health snap gid primary))
           ((pq/daq-push-op-p op) (push-read snap hash op b))
@@ -912,7 +976,7 @@
   (def- db-mode ((d disk/DiskDb) (mode disk/DurabilityMode)) -> disk/DiskDb
     (disk/make-diskdb (disk/diskdb-dir d) mode (disk/diskdb-epoch d) (disk/diskdb-wal-bytes d)
       (disk/diskdb-ckpt-thresh d) (disk/diskdb-engine d) (disk/diskdb-crc-tbl d) (disk/diskdb-wal-fd d)
-      (disk/diskdb-lock-fd d) (disk/diskdb-wal-scratch d) (disk/diskdb-wal-alloc-end d)))
+      (disk/diskdb-lock-fd d) (disk/diskdb-wal-scratch d) (disk/diskdb-wal-alloc-end d) (disk/diskdb-last-ckpt-err d)))
 
   ;; Storage tier for a node durability mode.
   (def- tier ((mode i64)) -> disk/DurabilityMode (if (fx= mode 0) (disk/DurableTier2Sync) (disk/DurableWalBuffered)))
@@ -945,12 +1009,15 @@
   (type TxnBody (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr)))
 
   ;; Body applying muts plus the ownership row (nm replaces the interval; its seq, when >= 0, replaces the seq,
-  ;; otherwise the seq of the transaction's base snapshot is bumped by one). Pure, so replanning is deterministic.
-  (def- txn-body ((ms (list Mut)) (nm (? Own))) -> TxnBody
+  ;; otherwise seq bumps by one; ep >= 0 raises the durable primary epoch monotonically). Pure and deterministic.
+  (def- txn-body ((ms (list Mut)) (nm (? Own)) (ep i64)) -> TxnBody
     (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
       (let* ((cur (own-of (st/dbtxn-base-snap tx))) (base (if (null nm) cur nm))
+             (nep (cond ((fx>= ep 0) (if (fx> ep (own-epoch cur)) ep (own-epoch cur)))
+                        ((or (null nm) (fx< (own-epoch base) 0)) (own-epoch cur))
+                        (t (own-epoch base))))
              (next (make-own (own-lo base) (own-hi base) (own-flo base) (own-fhi base)
-                     (if (or (null nm) (fx< (own-seq base) 0)) (fx+ (own-seq cur) 1) (own-seq base)))))
+                     (if (or (null nm) (fx< (own-seq base) 0)) (fx+ (own-seq cur) 1) (own-seq base)) nep)))
         (match (apply-muts tx ms)
           ((res/Err e) (res/Err e))
           ((res/Ok t2) (match (st/db-txn-put t2 5 (own-row next)) ((res/Err e) (res/Err e)) ((res/Ok t3) (res/Ok (cons t3 t)))))))))
@@ -981,28 +1048,41 @@
   ;; Status of an immediate primary reply: an idempotent success needs an attached majority.
   (def- rep-status ((s NodeSt) (status i64)) -> i64 (if (and (fx= status 0) (fx> (nodest-rf s) 1) (not (quorum-p s))) 4 status))
 
+  ;; Stage a planned transaction into g's virtual engine (repl marks a follower replay; ep >= 0 raises own-epoch).
+  (def- stage-txn ((g Group) (op i64) (b str) (ms (list Mut)) (nm (? Own)) (payload str) (docs bool) (repl bool) (ep i64)) -> Group
+    (let ((body (txn-body ms nm ep)))
+      (match (st/db-exec-txn (group-eng g) body)
+        ((res/Err e) (group-rep g (if repl 4 (err-status e)) ""))
+        ((res/Ok tup) (make-group (vec-ref tup 0) (cons (GTxn op b ms payload docs repl) (group-items g)) (cons body (group-bodies g))
+                        (fx+ (group-ntx g) 1) (fx+ (group-bytes g) (len b)))))))
+
   ;; Plan one mutation against the group's virtual snapshot and stage it in memory; repl marks a follower replay
-  ;; (whose refusals are all status 4).
-  (def- group-add ((s NodeSt) (g Group) (op i64) (b str) (repl bool)) -> Group !try
+  ;; (whose refusals are all status 4) and ep >= 0 raises the durable primary epoch in the same transaction.
+  (def- group-add ((s NodeSt) (g Group) (op i64) (b str) (repl bool) (ep i64)) -> Group !try
     (match (res/from-try (xa-try (lambda () -> Plan (plan-write (st/dbengine-snap (group-eng g)) (nodest-gid s) (nodest-hash s) op b))))
       ((res/Err _) (group-rep g (if repl 4 2) ""))
       ((res/Ok p)
        (match p
          ((PlanReply status payload) (group-rep g (if repl 4 (rep-status s status)) payload))
-         ((PlanTxn ms nm payload docs)
-          (let ((body (txn-body ms nm)))
-            (match (st/db-exec-txn (group-eng g) body)
-              ((res/Err e) (group-rep g (if repl 4 (err-status e)) ""))
-              ((res/Ok tup) (make-group (vec-ref tup 0) (cons (GTxn op b ms payload docs repl) (group-items g)) (cons body (group-bodies g))
-                              (fx+ (group-ntx g) 1) (fx+ (group-bytes g) (len b)))))))))))
+         ((PlanTxn ms nm payload docs) (stage-txn g op b ms nm payload docs repl ep))))))
 
-  ;; Stage a follower REPL frame (seq, u8 opcode, body) whose seq must be the next one of the virtual snapshot.
+  ;; Stage a follower REPL frame (epoch, seq, u8 opcode, body): reject stale epochs (< own-epoch); op 0 with seq 0
+  ;; durably advances own-epoch to fence deposed primaries; otherwise seq must be the next one of the virtual snapshot.
   (def- group-repl ((s NodeSt) (g Group) (b str)) -> Group !try
-    (if (or (nodest-primary s) (fx< (len b) 9)) (group-rep g 2 "")
+    (if (or (nodest-primary s) (fx< (len b) 17)) (group-rep g 2 "")
       (match (dbt/dec-i61 b 0)
         ((res/Err _) (group-rep g 2 ""))
-        ((res/Ok seq) (if (fx= seq (fx+ 1 (own-seq (own-of (st/dbengine-snap (group-eng g)))))) (group-add s g (byte b 8) (sub b 9 (len b)) t)
-                        (group-rep g 4 ""))))))
+        ((res/Ok ep)
+         (match (dbt/dec-i61 b 8)
+           ((res/Err _) (group-rep g 2 ""))
+           ((res/Ok seq)
+            (let ((m (own-of (st/dbengine-snap (group-eng g)))))
+              (cond ((fx< ep (own-epoch m)) (group-rep g 4 ""))
+                    ((and (fx= (byte b 16) 0) (fx= seq 0))
+                     (if (fx<= ep (own-epoch m)) (group-rep g 0 "")
+                       (stage-txn g 0 "" nil (make-own (own-lo m) (own-hi m) (own-flo m) (own-fhi m) (own-seq m) ep) "" nil t ep)))
+                    ((fx= seq (fx+ 1 (own-seq m))) (group-add s g (byte b 16) (sub b 17 (len b)) t ep))
+                    (t (group-rep g 4 ""))))))))))
 
   ;; Replies of a failed group: staged members get the storage status, dependent immediate replies become 4.
   (def- fail-replies ((items (list GItem)) (st i64) (acc (list str))) -> (list str)
@@ -1051,10 +1131,11 @@
       (match (car items)
         ((GRep _ _ _) (after-commit s (cdr items) seq now))
         ((GTxn op b ms _ _ _)
-         (let* ((l (cond ((and (fx= op 61) (fx= (byte b 0) 0)) (map)) ((fx= op 61) (nodest-log s))
+         (let* ((l (cond ((and (fx= op 61) (fx= (byte b 0) 0)) (map)) ((or (fx= op 61) (fx= op 0)) (nodest-log s))
                          (t (put (del (nodest-log s) (fx- seq 4096)) seq (cat (bytes-byte op) b)))))
                 (a (if (and (fx= op 61) (fx= (byte b 0) 1)) (aux-snap (nodest-aux s) (fx- (len b) 5)) (nodest-aux s))))
-           (after-commit (cdc-note (with-aux s l (note a (nodest-hash s) op b ms now)) op b ms seq) (cdr items) (fx+ seq 1) now))))))
+           (after-commit (cdc-note (with-aux s l (note a (nodest-hash s) op b ms now)) op b ms seq) (cdr items)
+             (if (fx= op 0) seq (fx+ seq 1)) now))))))
 
   ;; Change events (u8 1 put / 2 delete, i61 key, i61 value after the change) of the KV mutations in ms.
   (def- cdc-bytes ((ms (list Mut)) (acc (list str))) -> str
@@ -1078,13 +1159,13 @@
   (def- cdc-trim ((m (map i64 str)) (ks (list i64)) (floor i64) (acc (map i64 str))) -> (map i64 str)
     (cond ((null ks) acc) ((fx> (car ks) floor) (cdc-trim m (cdr ks) floor (put acc (car ks) (get m (car ks))))) (t (cdc-trim m (cdr ks) floor acc))))
 
-  ;; REPL frames (seq, u8 opcode, body) of the staged members, numbered from seq.
-  (def- repl-frames ((items (list GItem)) (seq i64) (acc (list str))) -> (list str)
+  ;; REPL frames (epoch, seq, u8 opcode, body) of the staged members, numbered from seq.
+  (def- repl-frames ((items (list GItem)) (ep i64) (seq i64) (acc (list str))) -> (list str)
     (if (null items) (reverse acc)
       (match (car items)
         ((GTxn op b _ _ _ _)
-         (repl-frames (cdr items) (fx+ seq 1) (cons (rpc/alnr-frame 57 (fxand seq 4294967295) (cat (dan-i61 seq) (bytes-byte op) b)) acc)))
-        ((GRep _ _ _) (repl-frames (cdr items) seq acc)))))
+         (repl-frames (cdr items) ep (fx+ seq 1) (cons (rpc/alnr-frame 57 (fxand seq 4294967295) (cat (dan-i61 ep) (dan-i61 seq) (bytes-byte op) b)) acc)))
+        ((GRep _ _ _) (repl-frames (cdr items) ep seq acc)))))
 
   ;; Write the whole burst to every follower; returns (follower . written) in order.
   (def- ship-write ((fs (list (pair i64 i64))) (data str) (acc (list (pair (pair i64 i64) bool)))) -> (list (pair (pair i64 i64) bool)) !io
@@ -1110,7 +1191,8 @@
   ;; surviving followers and each follower's acknowledged prefix length.
   (def- replicate-group ((s NodeSt) (items (list GItem)) (seq i64)) -> (pair NodeSt (list i64)) !io
     (if (or (not (nodest-primary s)) (null (nodest-fols s))) (cons s nil)
-      (let* ((frames (repl-frames items seq nil)) (r (ship-collect (ship-write (nodest-fols s) (bytes-concat frames) nil) (len frames) nil nil)))
+      (let* ((ep (own-epoch (own-of (snap-of s)))) (frames (repl-frames items ep seq nil))
+             (r (ship-collect (ship-write (nodest-fols s) (bytes-concat frames) nil) (len frames) nil nil)))
         (cons (with-role s t (car r)) (cdr r)))))
 
   ;; Append bodies as one WAL write (plus one fdatasync on the sync tier): a lone transaction takes the storage's
@@ -1135,26 +1217,28 @@
                   (r (replicate-group (if (member-op-p items) (refresh-members s1) s1) items seq)))
              (cons (if sync (maybe-ckpt (car r)) (car r)) (ok-replies (car r) items (cdr r) 0 nil))))))))
 
-  ;; Re-ship logged mutations from..to to a lagging follower session; nil on any failure.
-  (def- catch-up ((fd i64) (log (map i64 str)) (from i64) (to i64)) -> bool !io
+  ;; Re-ship logged mutations from..to under primary epoch ep to a lagging follower session; nil on any failure.
+  (def- catch-up ((fd i64) (ep i64) (log (map i64 str)) (from i64) (to i64)) -> bool !io
     (cond ((fx> from to) t)
           ((not (has log from)) nil)
-          (t (let ((r (rpc/alnr-client-call fd 57 (fxand from 4294967295) (cat (dan-i61 from) (get log from)))))
-               (if (and (not (null r)) (fx= (len r) 1) (fx= (byte r 0) 0)) (catch-up fd log (fx+ from 1) to) nil)))))
+          (t (let ((r (rpc/alnr-client-call fd 57 (fxand from 4294967295) (cat (dan-i61 ep) (dan-i61 from) (get log from)))))
+               (if (and (not (null r)) (fx= (len r) 1) (fx= (byte r 0) 0)) (catch-up fd ep log (fx+ from 1) to) nil)))))
 
-  ;; Connect to a follower, replay any logged mutations it is missing, and attach it once its seq equals ours.
-  (def- attach ((seq i64) (log (map i64 str)) (port i64)) -> (? (pair i64 i64)) !io
+  ;; Connect to a follower, fence it to primary epoch ep, replay any missing logged mutations and attach it.
+  (def- attach ((seq i64) (ep i64) (log (map i64 str)) (port i64)) -> (? (pair i64 i64)) !io
     (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
       (if (null fd) nil
         (let* ((r (rpc/alnr-client-call fd 56 1 ""))
-               (fseq (if (and (not (null r)) (fx= (len r) 74) (fx= (byte r 0) 0) (fx= (byte r 1) 0)) (dan-rd-i61 r 42) -1)))
-          (if (and (fx>= fseq 0) (fx<= fseq seq) (catch-up fd log (fx+ fseq 1) seq))
+               (fseq (if (and (not (null r)) (fx= (len r) 74) (fx= (byte r 0) 0) (fx= (byte r 1) 0)) (dan-rd-i61 r 42) -1))
+               (fr (if (and (fx>= fseq 0) (fx<= fseq seq))
+                     (rpc/alnr-client-call fd 57 0 (cat (dan-i61 ep) (dan-i61 0) (bytes-byte 0))) nil)))
+          (if (and (not (null fr)) (fx= (len fr) 1) (fx= (byte fr 0) 0) (catch-up fd ep log (fx+ fseq 1) seq))
             (cons port fd) (let ((_ (net/acr-tcp-close fd))) nil))))))
 
-  ;; Attach every follower port that is (or can be brought) in sync.
-  (def- attach-all ((seq i64) (log (map i64 str)) (ports (list i64)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64)) !io
+  ;; Attach every follower port that is (or can be brought) in sync under primary epoch ep.
+  (def- attach-all ((seq i64) (ep i64) (log (map i64 str)) (ports (list i64)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64)) !io
     (if (null ports) (reverse acc)
-      (let ((f (attach seq log (car ports)))) (attach-all seq log (cdr ports) (if (null f) acc (cons f acc))))))
+      (let ((f (attach seq ep log (car ports)))) (attach-all seq ep log (cdr ports) (if (null f) acc (cons f acc))))))
 
   ;; Close all follower sessions.
   (def- close-fols ((fs (list (pair i64 i64)))) -> bool !io
@@ -1170,11 +1254,24 @@
   (def- members-only ((snap st/DbSnap) (ps (list i64)) (acc (list i64))) -> (list i64)
     (cond ((null ps) (reverse acc)) ((member-ok-p snap (car ps)) (members-only snap (cdr ps) (cons (car ps) acc))) (t (members-only snap (cdr ps) acc))))
 
-  ;; ROLE: u8 primary then follower ports (non-members are skipped); replies with the attached follower count.
-  (def- do-role ((s NodeSt) (b str)) -> (pair NodeSt str) !io
-    (let* ((primary (fx= (byte b 0) 1)) (ports (members-only (snap-of s) (cdr (dan-dec-i61s b 1)) nil)) (_ (close-fols (nodest-fols s)))
-           (fs (if primary (attach-all (own-seq (own-of (snap-of s))) (nodest-log s) ports nil) nil)))
-      (cons (with-role s primary fs) (reply 0 (bytes-u32 (len fs))))))
+  ;; Durably advance the primary epoch on promotion (keeping seq unchanged); returns (updated-state . new-epoch), or
+  ;; (fenced-state . -1) on storage error so callers never drop a fenced DiskDb handle.
+  (def- bump-epoch ((s NodeSt)) -> (pair NodeSt i64) (!fs !try)
+    (let* ((m (own-of (snap-of s))) (ep (fx+ (own-epoch m) 1))
+           (nm (make-own (own-lo m) (own-hi m) (own-flo m) (own-fhi m) (own-seq m) ep))
+           (x (exec-group (db-mode (nodest-db s) (disk/DurableTier2Sync)) (list (txn-body nil nm -1))))
+           (s1 (with-db s (db-mode (car x) (tier (nodest-mode s))) (nodest-dirty s) (nodest-cache s) (nodest-ops s))))
+      (cons s1 (if (null (cdr x)) ep -1))))
+
+  ;; ROLE: u8 primary then follower ports (non-members are skipped); bumps durable primary epoch on promotion and
+  ;; fences attached followers before replying with the attached follower count.
+  (def- do-role ((s NodeSt) (b str)) -> (pair NodeSt str) (!fs !try !io)
+    (let* ((primary (fx= (byte b 0) 1)) (ports (members-only (snap-of s) (cdr (dan-dec-i61s b 1)) nil)) (_ (close-fols (nodest-fols s))))
+      (if (not primary) (cons (with-role s nil nil) (reply 0 (bytes-u32 0)))
+        (let* ((bp (bump-epoch s)) (s1 (car bp)) (ep (cdr bp)))
+          (if (fx< ep 0) (cons (with-role s1 nil nil) (reply 4 ""))
+            (let ((fs (attach-all (own-seq (own-of (snap-of s1))) ep (nodest-log s1) ports nil)))
+              (cons (with-role s1 t fs) (reply 0 (bytes-u32 (len fs))))))))))
 
   ;; PAGE (primary): copy mode pages the KV then document rows of an unfrozen edge interval (begin starts the dirty
   ;; tracker); delta mode pages the tracked keys once the interval is frozen. Status 3 when tracking was lost.
@@ -1201,10 +1298,10 @@
         ((fx= ph 0)
          (let* ((snap (snap-of s)) (m (own-of snap)) (tk (net/acr-monotonic-ns)))
            (cons (with-aux s (nodest-log s) (aux-rejoin a snap tk))
-             (reply 0 (cat (dan-i61 tk) (dan-i61 (own-lo m)) (dan-i61 (own-hi m)) (dan-i61 (own-flo m)) (dan-i61 (own-fhi m)) (dan-i61 (own-seq m)))))))
+             (reply 0 (cat (dan-i61 tk) (dan-i61 (own-lo m)) (dan-i61 (own-hi m)) (dan-i61 (own-flo m)) (dan-i61 (own-fhi m)) (dan-i61 (own-seq m)) (dan-i61 (own-epoch m)))))))
         ((or (null rj) (not (fx= tok (aux-rjtok a))) (not (fx= ph 2))) (cons s (reply 3 "")))
-        (t (let* ((port (rd-u32 b 9)) (fs (drop-fol (nodest-fols s) port nil))
-                  (f (attach (own-seq (own-of (snap-of s))) (nodest-log s) port)))
+        (t (let* ((port (rd-u32 b 9)) (fs (drop-fol (nodest-fols s) port nil)) (m (own-of (snap-of s)))
+                  (f (attach (own-seq m) (own-epoch m) (nodest-log s) port)))
              (if (null f) (cons (with-role s t fs) (reply 3 ""))
                (let ((s1 (with-role s t (cons f fs)))) (cons (with-aux s1 (nodest-log s1) (aux-rejoin a nil 0)) (reply 0 (bytes-u32 (fx+ 1 (len fs))))))))))))
 
@@ -1336,6 +1433,7 @@
   (def- serve-one ((s NodeSt) (op i64) (b str)) -> (pair NodeSt str) (!fs !try !io)
     (cond
       ((fx= op 1) (cons s (reply 0 "")))
+      ((fx= op -61) (cons s (reply 4 "")))
       ((write-op-p op) (cons s (reply 8 "")))
       ((fx= op 58) (guarded s (lambda () -> (pair NodeSt str) (do-role s b))))
       ((fx= op 51) (guarded s (lambda () -> (pair NodeSt str) (do-page s b))))
@@ -1362,11 +1460,11 @@
              (grouped (or (and prim (write-op-p op)) (and (not prim) (fx= op 57)))))
         (cond
           ((and grouped (group-full g (len b))) (let ((f (group-flush s g sync))) (run-items (car f) items (group0 (car f)) (rev-onto (cdr f) acc) sync)))
-          (grouped (run-items s (cdr items) (if (fx= op 57) (group-repl s g b) (group-add s g op b nil)) acc sync))
+          (grouped (run-items s (cdr items) (if (fx= op 57) (group-repl s g b) (group-add s g op b nil -1)) acc sync))
           (t (let* ((f (group-flush s g sync))
                     (r (if (fx= op 61)
                          (if prim (cons (car f) (reply 8 ""))
-                           (let ((x (group-flush (car f) (group-add (car f) (group0 (car f)) 61 b t) sync))) (cons (car x) (car (cdr x)))))
+                           (let ((x (group-flush (car f) (group-add (car f) (group0 (car f)) 61 b t -1) sync))) (cons (car x) (car (cdr x)))))
                          (serve-one (car f) op b))))
                (run-items (car r) (cdr items) (group0 (car r)) (cons (cdr r) (rev-onto (cdr f) acc)) sync)))))))
 
@@ -1614,7 +1712,7 @@
        (match p
          ((PlanReply st pl) (cons s (reply (rep-status s st) pl)))
          ((PlanTxn ms nm pl docs)
-          (let ((f (group-flush s (make-group (disk/diskdb-engine (nodest-db s)) (list (GTxn op b ms pl docs nil)) (list (txn-body ms nm)) 1 (len b)) t)))
+          (let ((f (group-flush s (make-group (disk/diskdb-engine (nodest-db s)) (list (GTxn op b ms pl docs nil)) (list (txn-body ms nm -1)) 1 (len b)) t)))
             (cons (car f) (if (null (cdr f)) (reply 4 "") (car (cdr f))))))))))
 
   ;; Serve one batch in order on the async fast path: writes commit one by one, pure reads answer from the committed
@@ -1652,7 +1750,7 @@
   (def- init-db ((d disk/DiskDb) (lo i64) (hi i64)) -> disk/DiskDb (!fs !try)
     (match (disk/disk-db-exec-txn-checked d
              (lambda ((x st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
-               (res/Ok (cons (db-ok (st/db-txn-put (create-all x (schemas)) 5 (own-row (make-own lo hi 1 0 0)))) t))))
+               (res/Ok (cons (db-ok (st/db-txn-put (create-all x (schemas)) 5 (own-row (make-own lo hi 1 0 0 0)))) t))))
       ((disk/DiskTxnOk next _) next)
       ((disk/DiskTxnErr _ e) (error (dbt/db-err-msg e)))))
 
@@ -1667,11 +1765,11 @@
   (def- schemas () -> (list dbt/TableSchema)
     (list (dbt/make-tableschema 1 "kv" 1 "id" (list (col "id" 'i64) (col "val" 'i64) (col "ver" 'i64)) nil 'full)
       (dbt/make-tableschema 2 "intent" 1 "id" (list (col "id" 'i64) (col "txid" 'i64) (col "key" 'i64) (col "ver" 'i64)
-                                                (col "val" 'i64) (col "prim" 'i64)) nil 'full)
+                                                (col "val" 'i64) (col "prim" 'i64) (col "digest" 'i64)) nil 'full)
       (dbt/make-tableschema 3 "doc" 1 "id" (list (col "id" 'i64) (col "vec" 'bytes) (col "body" 'text)) nil 'full)
-      (dbt/make-tableschema 4 "done" 1 "id" (list (col "id" 'i64) (col "ok" 'i64)) nil 'full)
+      (dbt/make-tableschema 4 "done" 1 "id" (list (col "id" 'i64) (col "ok" 'i64) (col "digest" 'i64)) nil 'full)
       (dbt/make-tableschema 5 "owner" 1 "id" (list (col "id" 'i64) (col "lo" 'i64) (col "hi" 'i64) (col "flo" 'i64)
-                                              (col "fhi" 'i64) (col "seq" 'i64)) nil 'full)
+                                              (col "fhi" 'i64) (col "seq" 'i64) (col "epoch" 'i64)) nil 'full)
       (dbt/make-tableschema 6 "member" 1 "id" (list (col "id" 'i64) (col "epoch" 'i64) (col "rf" 'i64) (col "ports" 'bytes)) nil 'full)))
 
   ;; Open (recovering the WAL) or create the node database, inside the owner actor.
@@ -1688,8 +1786,8 @@
     (match (res/from-try (xa-try (lambda () -> disk/DiskDb (open-db (nodecfg-dir c) (nodecfg-mode c) (nodecfg-lo c) (nodecfg-hi c)))))
       ((res/Err e) (let ((_ (send who (NAnsN tag (list (if (fx= (len e) 0) "open failed" e)))))) 1))
       ((res/Ok d)
-       (let* ((snap (disk/diskdb-snap d)) (seq (own-seq (own-of snap))) (mb (members-of snap))
-              (fs (if (nodecfg-primary c) (attach-all seq (map) (members-only snap (nodecfg-fols c) nil) nil) nil))
+       (let* ((snap (disk/diskdb-snap d)) (m (own-of snap)) (seq (own-seq m)) (mb (members-of snap))
+              (fs (if (nodecfg-primary c) (attach-all seq (own-epoch m) (map) (members-only snap (nodecfg-fols c) nil) nil) nil))
               (_ (send who (NAnsN tag (list "")))))
          (owner-loop (make-nodest d (nodecfg-gid c) (nodecfg-hash c) (nodecfg-primary c) (if (null mb) (nodecfg-rf c) (member-rf mb)) fs
                        (nodecfg-mode c) 0 nil 0 (map) (aux0) (make-nodeext (map) nil (bt/ord-empty))) 0 (make-pipe (spawn (lambda () -> i64 (syncer)) nil) -1 nil seq nil nil nil 0))))))
@@ -1721,9 +1819,11 @@
              (if (or (null b) (fx= (len b) 0)) nil
                (next-frames fd (cat buf b) (if idle (fx+ (net/acr-monotonic-ns) 30000000000) end))))))))
 
-  ;; (op . body) requests of frames.
+  ;; (op . body) requests of network frames; follower-local INSTALL (61) is refused over TCP (mapped to -61 -> status 4).
   (def- frame-reqs ((fs (list (tuple i64 i64 str))) (acc (list (pair i64 str)))) -> (list (pair i64 str))
-    (if (null fs) (reverse acc) (frame-reqs (cdr fs) (cons (cons (at (car fs) 0) (at (car fs) 2)) acc))))
+    (if (null fs) (reverse acc)
+      (let ((op (at (car fs) 0)))
+        (frame-reqs (cdr fs) (cons (cons (if (fx= op 61) -61 op) (at (car fs) 2)) acc)))))
 
   ;; Reply frames echoing each request's opcode and id (oversized replies become status 5).
   (def- reply-frames ((fs (list (tuple i64 i64 str))) (rs (list str)) (acc (list str))) -> (list str)
@@ -1816,8 +1916,8 @@
     (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" pport 2000)))
       (if (null fd) nil
         (let* ((r0 (rpc/alnr-client-call fd 59 1 (cat (bytes-byte 0) (bytes-u32 port))))
-               (ok (and (not (null r0)) (fx= (len r0) 49) (fx= (byte r0 0) 0) (install owner (bytes-byte 0))
-                        (snap-chunks fd owner (dan-rd-i61 r0 1) 1 (dbt/DB-I61-MIN) 0) (install owner (cat (bytes-byte 2) (sub r0 9 49)))
+               (ok (and (not (null r0)) (fx= (len r0) 57) (fx= (byte r0 0) 0) (install owner (cat (bytes-byte 0) (sub r0 49 57)))
+                        (snap-chunks fd owner (dan-rd-i61 r0 1) 1 (dbt/DB-I61-MIN) 0) (install owner (cat (bytes-byte 2) (sub r0 9 57)))
                         (let ((r2 (rpc/alnr-client-call fd 59 1 (cat (bytes-byte 2) (sub r0 1 9) (bytes-u32 port)))))
                           (and (not (null r2)) (fx= (len r2) 5) (fx= (byte r2 0) 0)))))
                (_ (net/acr-tcp-close fd)))

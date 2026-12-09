@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 61 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 64 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -96,6 +96,11 @@ pub fn xa_be_a64_rt_cstr_data(lbl: Val, s: Val) -> Val {
     vec![vec![sym("lbl"), lbl], vec![sym("bytes"), s], vec![sym("zeros"), pad]]
 }
 
+/// Build static AArch64 data forms for a tightly packed NUL-terminated C string (1-byte aligned).
+pub fn xa_be_a64_rt_packed_cstr_data(lbl: Val, s: Val) -> Val {
+    vec![vec![sym("lbl"), lbl], vec![sym("bytes"), s], vec![sym("zeros"), 1]]
+}
+
 /// Emit static 40-byte builtin closure structs (header 10272, fn addr, arity, 0 env, nil) for referenced builtins.
 pub fn xa_be_a64_rt_bclo_data_loop(refs: Val, bclo_tbl: Val, seen: Val, acc: Val) -> Val {
     if refs.is_none() {
@@ -134,47 +139,47 @@ pub fn xa_be_a64_rt_data_strs() -> Val {
             xa_be_a64_rt_str_data("a64_d_msg_bad_try", "xa-try expects a 0-arg function\n"),
             xa_be_a64_rt_str_data("a64_d_msg_sb_try", "xa-try is not available inside a sandbox"),
             xa_be_a64_rt_str_data("a64_d_msg_bad_ret", "return-val outside catch-return\n"),
-            xa_be_a64_rt_cstr_data("a64_fl_sbworker", "--sandbox-worker"),
-            xa_be_a64_rt_cstr_data("a64_fl_gcsize", "--gc-size"),
-            xa_be_a64_rt_cstr_data("a64_fl_gcthresh", "--gc-thresh"),
-            xa_be_a64_rt_cstr_data("a64_fl_call", "--call"),
-            xa_be_a64_rt_cstr_data("a64_fl_arg", "--arg"),
-            xa_be_a64_rt_cstr_data("a64_fl_intarg", "--int-arg"),
-            xa_be_a64_rt_cstr_data("a64_fl_args", "--args"),
-            xa_be_a64_rt_cstr_data("a64_fl_filearg", "--file-arg"),
-            xa_be_a64_rt_cstr_data("a64_fl_filearg2", "--file-arg2"),
-            xa_be_a64_rt_cstr_data("a64_fl_alnfilearg", "--aln-file-arg"),
-            xa_be_a64_rt_cstr_data("a64_fl_alnmanifest", "--aln-manifest"),
-            xa_be_a64_rt_cstr_data("a64_fl_out", "--out"),
-            xa_be_a64_rt_cstr_data("a64_fl_outelf", "--out-elf"),
-            xa_be_a64_rt_cstr_data("a64_fl_outelfhex", "--out-elf-hex"),
-            xa_be_a64_rt_cstr_data("a64_fl_jitaln", "--jit-aln"),
-            xa_be_a64_rt_cstr_data("a64_fl_bench", "--bench"),
-            xa_be_a64_rt_cstr_data("a64_fl_gcstats", "--gc-stats"),
-            xa_be_a64_rt_cstr_data("a64_fl_raw", "--raw"),
-            xa_be_a64_rt_cstr_data("a64_fl_fmtprog", "--format-program"),
-            xa_be_a64_rt_cstr_data("a64_fl_profile", "--profile"),
-            xa_be_a64_rt_cstr_data("a64_fl_profjson", "--profile-json"),
-            xa_be_a64_rt_cstr_data("a64_fl_compd", "--compile-daemon"),
-            xa_be_a64_rt_cstr_data("a64_fl_rinit", "--repl-init"),
-            xa_be_a64_rt_cstr_data("a64_fl_rstep", "--repl-step"),
-            xa_be_a64_rt_cstr_data("a64_fl_rreply", "--repl-reply"),
-            xa_be_a64_rt_cstr_data("a64_fl_tsep", "--turn-sep"),
-            xa_be_a64_rt_cstr_data("a64_fl_sfile", "--script-file"),
-            xa_be_a64_rt_cstr_data("a64_fl_dashdash", "--"),
-            xa_be_a64_rt_cstr_data("a64_cstr_xa_cli_main", "xa-cli-main"),
-            xa_be_a64_rt_cstr_data("a64_msg_bench_pfx", "BENCH_MS="),
-            xa_be_a64_rt_cstr_data("a64_msg_gccoll_pfx", "GC_COLLECTIONS="),
-            xa_be_a64_rt_cstr_data("a64_msg_gc_minor", " MINOR="),
-            xa_be_a64_rt_cstr_data("a64_msg_gc_major", " MAJOR="),
-            xa_be_a64_rt_cstr_data("a64_msg_gc_alloc", " ALLOC_BYTES="),
-            xa_be_a64_rt_cstr_data("a64_msg_gc_live", " LIVE_BYTES="),
-            xa_be_a64_rt_cstr_data("a64_msg_gc_wswept", " WEAK_SWEPT="),
-            xa_be_a64_rt_cstr_data("a64_msg_dot", "."),
-            xa_be_a64_rt_cstr_data("a64_msg_nl", "\n"),
-            xa_be_a64_rt_cstr_data("a64_msg_bad_call", "Unknown --call function\n"),
-            xa_be_a64_rt_cstr_data("a64_msg_init_oom", "Out of memory: cannot map the GC heap (try a smaller --gc-size)\n"),
-            xa_be_a64_rt_cstr_data("a64_msg_bad_cli", "Invalid CLI option\n")
+            xa_be_a64_rt_packed_cstr_data("a64_fl_sbworker", "--sandbox-worker"),
+            xa_be_a64_rt_packed_cstr_data("a64_fl_gcsize", "--gc-size"),
+            xa_be_a64_rt_packed_cstr_data("a64_fl_gcthresh", "--gc-thresh"),
+            xa_be_a64_rt_packed_cstr_data("a64_fl_call", "--call"),
+            xa_be_a64_rt_packed_cstr_data("a64_fl_arg", "--arg"),
+            xa_be_a64_rt_packed_cstr_data("a64_fl_intarg", "--int-arg"),
+            xa_be_a64_rt_packed_cstr_data("a64_fl_args", "--args"),
+            xa_be_a64_rt_packed_cstr_data("a64_fl_filearg", "--file-arg"),
+            xa_be_a64_rt_packed_cstr_data("a64_fl_filearg2", "--file-arg2"),
+            xa_be_a64_rt_packed_cstr_data("a64_fl_alnfilearg", "--aln-file-arg"),
+            xa_be_a64_rt_packed_cstr_data("a64_fl_alnmanifest", "--aln-manifest"),
+            xa_be_a64_rt_packed_cstr_data("a64_fl_out", "--out"),
+            xa_be_a64_rt_packed_cstr_data("a64_fl_outelf", "--out-elf"),
+            xa_be_a64_rt_packed_cstr_data("a64_fl_outelfhex", "--out-elf-hex"),
+            xa_be_a64_rt_packed_cstr_data("a64_fl_jitaln", "--jit-aln"),
+            xa_be_a64_rt_packed_cstr_data("a64_fl_bench", "--bench"),
+            xa_be_a64_rt_packed_cstr_data("a64_fl_gcstats", "--gc-stats"),
+            xa_be_a64_rt_packed_cstr_data("a64_fl_raw", "--raw"),
+            xa_be_a64_rt_packed_cstr_data("a64_fl_fmtprog", "--format-program"),
+            xa_be_a64_rt_packed_cstr_data("a64_fl_profile", "--profile"),
+            xa_be_a64_rt_packed_cstr_data("a64_fl_profjson", "--profile-json"),
+            xa_be_a64_rt_packed_cstr_data("a64_fl_compd", "--compile-daemon"),
+            xa_be_a64_rt_packed_cstr_data("a64_fl_rinit", "--repl-init"),
+            xa_be_a64_rt_packed_cstr_data("a64_fl_rstep", "--repl-step"),
+            xa_be_a64_rt_packed_cstr_data("a64_fl_rreply", "--repl-reply"),
+            xa_be_a64_rt_packed_cstr_data("a64_fl_tsep", "--turn-sep"),
+            xa_be_a64_rt_packed_cstr_data("a64_fl_sfile", "--script-file"),
+            xa_be_a64_rt_packed_cstr_data("a64_fl_dashdash", "--"),
+            xa_be_a64_rt_packed_cstr_data("a64_cstr_xa_cli_main", "xa-cli-main"),
+            xa_be_a64_rt_packed_cstr_data("a64_msg_bench_pfx", "BENCH_MS="),
+            xa_be_a64_rt_packed_cstr_data("a64_msg_gccoll_pfx", "GC_COLLECTIONS="),
+            xa_be_a64_rt_packed_cstr_data("a64_msg_gc_minor", " MINOR="),
+            xa_be_a64_rt_packed_cstr_data("a64_msg_gc_major", " MAJOR="),
+            xa_be_a64_rt_packed_cstr_data("a64_msg_gc_alloc", " ALLOC_BYTES="),
+            xa_be_a64_rt_packed_cstr_data("a64_msg_gc_live", " LIVE_BYTES="),
+            xa_be_a64_rt_packed_cstr_data("a64_msg_gc_wswept", " WEAK_SWEPT="),
+            xa_be_a64_rt_packed_cstr_data("a64_msg_dot", "."),
+            xa_be_a64_rt_packed_cstr_data("a64_msg_nl", "\n"),
+            xa_be_a64_rt_packed_cstr_data("a64_msg_bad_call", "Unknown --call function\n"),
+            xa_be_a64_rt_packed_cstr_data("a64_msg_init_oom", "Out of memory: cannot map the GC heap (try a smaller --gc-size)\n"),
+            xa_be_a64_rt_packed_cstr_data("a64_msg_bad_cli", "Invalid CLI option\n")
         ], None)
     )
 }
@@ -278,10 +283,9 @@ fn xa_be_a64_static_crc32_p(tgt_desc: Val, minos: Val) -> Val {
     }
 }
 
-/// Emit AArch64 hardware feature flags, SHA-256 K64 table, and Linux/Android CPU-override env prefixes for
-/// `tgt-desc` and `minos` (`rt_has_sha_ni=1` on Apple arm64; `rt_has_sse42=1` only when static CRC32 is guaranteed).
+/// Emit AArch64 hardware feature flags, optional SHA-256 K64 table, and CPU-override env prefixes.
 // local
-fn xa_be_a64_rt_data_hw_tail(tgt_desc: Val, minos: Val) -> Val {
+fn xa_be_a64_rt_data_hw_tail_opts(tgt_desc: Val, minos: Val, shani_p: Val) -> Val {
     let apple_p = (if (!tgt_desc.is_none()) { xa_tgt_apple_p(tgt_desc) } else { None });
     let crc32_p = xa_be_a64_static_crc32_p(tgt_desc, minos);
     xa_append_fast(
@@ -291,19 +295,34 @@ fn xa_be_a64_rt_data_hw_tail(tgt_desc: Val, minos: Val) -> Val {
             vec![sym("lbl"), "rt_has_sha_ni"],
             vec![sym("u64"), (if al_truthy(&(apple_p)) { 1 } else { 0 })],
             vec![sym("lbl"), "rt_has_sse42"],
-            vec![sym("u64"), (if al_truthy(&(crc32_p)) { 1 } else { 2 })],
-            vec![sym("align16")],
-            vec![sym("lbl"), "a64_sha256_k64"],
-            vec![sym("bytes"), xa_be_a64_sha256_k64_bytes()]
+            vec![sym("u64"), (if al_truthy(&(crc32_p)) { 1 } else { 2 })]
         ],
         xa_append_fast(
-            xa_be_a64_rt_cstr_data("a64_env_crc32", "ALIEN_A64_CRC32="),
+            if al_truthy(&(shani_p)) {
+                vec![
+                    vec![sym("align16")],
+                    vec![sym("lbl"), "a64_sha256_k64"],
+                    vec![sym("bytes"), xa_be_a64_sha256_k64_bytes()]
+                ]
+            } else {
+                None
+            },
             xa_append_fast(
-                xa_be_a64_rt_cstr_data("a64_env_sha2", "ALIEN_A64_SHA2="),
-                xa_be_a64_rt_cstr_data("a64_env_noshani", "ALIEN_NO_SHA_NI=")
+                xa_be_a64_rt_packed_cstr_data("a64_env_crc32", "ALIEN_A64_CRC32="),
+                xa_append_fast(
+                    xa_be_a64_rt_packed_cstr_data("a64_env_sha2", "ALIEN_A64_SHA2="),
+                    xa_be_a64_rt_packed_cstr_data("a64_env_noshani", "ALIEN_NO_SHA_NI=")
+                )
             )
         )
     )
+}
+
+/// Emit AArch64 hardware feature flags, SHA-256 K64 table, and Linux/Android CPU-override env prefixes for
+/// `tgt-desc` and `minos` (`rt_has_sha_ni=1` on Apple arm64; `rt_has_sse42=1` only when static CRC32 is guaranteed).
+// local
+fn xa_be_a64_rt_data_hw_tail(tgt_desc: Val, minos: Val) -> Val {
+    xa_be_a64_rt_data_hw_tail_opts(tgt_desc, minos, true)
 }
 
 /// Emit core RW runtime data layout parameterized by `tgt-desc` and `minos` for static Apple HW feature baselines.
@@ -567,7 +586,12 @@ pub fn xa_be_a64_rt_data_for_opts_tgt(bclo_refs: Val, jit_syms: Val, tgt_desc: V
         xa_be_a64_rt_bclo_data_loop(bclo_refs, xa_air_rt_bclo_table(), HashMap::new(), None)
     };
     let symtab_data = if jit_syms.is_none() {
-        vec![vec![sym("lbl"), "rt_jit_symtab"], vec![sym("u64"), 0], vec![sym("u64"), 0]]
+        vec![
+            vec![sym("align8")],
+            vec![sym("lbl"), "rt_jit_symtab"],
+            vec![sym("u64"), 0],
+            vec![sym("u64"), 0]
+        ]
     } else {
         xa_be_a64_rt_jit_symtab_data(jit_syms)
     };
@@ -2651,9 +2675,8 @@ pub fn xa_be_a64_tramp_try_ir_c() -> Val {
     ]
 }
 
-/// Emit AArch64 JIT/sandbox invocation and unwind trampolines (`rt_jit_invoke_tramp`, `rt_sb_catch_a64`,
-/// `rt_sb_longjmp`) plus hardware SHA-256, CRC32C, and CPU feature detection.
-pub fn xa_be_a64_tramp_sb_ir() -> Val {
+/// Emit AArch64 JIT/sandbox invocation and unwind trampolines plus optional hardware SHA-256 and CRC32C leaves.
+pub fn xa_be_a64_tramp_sb_ir_opts(shani_p: Val, crc32c_p: Val) -> Val {
     xa_append_fast(
         xa_be_a64_tramp_sb_ir_p1(),
         xa_append_fast(
@@ -2663,13 +2686,22 @@ pub fn xa_be_a64_tramp_sb_ir() -> Val {
                 xa_append_fast(
                     xa_be_a64_tramp_sb_ir_p4(),
                     xa_append_fast(
-                        xa_be_a64_tramp_sha256_hw_ir(),
-                        xa_append_fast(xa_be_a64_tramp_crc32c_hw_ir(), xa_be_a64_tramp_cpu_detect_ir())
+                        (if al_truthy(&(shani_p)) { xa_be_a64_tramp_sha256_hw_ir() } else { None }),
+                        xa_append_fast(
+                            (if al_truthy(&(crc32c_p)) { xa_be_a64_tramp_crc32c_hw_ir() } else { None }),
+                            xa_be_a64_tramp_cpu_detect_ir()
+                        )
                     )
                 )
             )
         )
     )
+}
+
+/// Emit AArch64 JIT/sandbox invocation and unwind trampolines (`rt_jit_invoke_tramp`, `rt_sb_catch_a64`,
+/// `rt_sb_longjmp`) plus hardware SHA-256, CRC32C, and CPU feature detection.
+pub fn xa_be_a64_tramp_sb_ir() -> Val {
+    xa_be_a64_tramp_sb_ir_opts(true, true)
 }
 
 /// Part 1 of 4 of the `xa-be-a64-tramp-sb-ir` instruction list (concatenated in order), starting at: rt_jit_invoke_tramp(x0=entry, x1=argc, x2=argv_i, x3=sb_mode, x4=fuel...
@@ -3209,6 +3241,7 @@ fn xa_be_a64_tramp_cpu_detect_ir() -> Val {
         vec![sym("b"), ".La_epv_lp"],
         vec![sym("lbl"), ".La_epv_val"],
         vec![sym("ldr-b"), 2, 0, 0],
+        vec![sym("cbz"), 2, ".La_epv_no"],
         vec![sym("ldr-b"), 3, 0, 1],
         vec![sym("cbnz"), 3, ".La_epv_no"],
         vec![sym("cmp-i"), 2, 48],
@@ -3283,6 +3316,8 @@ fn xa_be_a64_tramp_cpu_detect_ir() -> Val {
         vec![sym("cbnz"), 9, ".La_cpu_sha_off"],
         vec![sym("cbz"), 6, ".La_cpu_sha_st"],
         vec![sym("tbz"), 8, 6, ".La_cpu_sha_off"],
+        vec![sym("movz"), 6, 2, 0],
+        vec![sym("tbz"), 8, 5, ".La_cpu_sha_st"],
         vec![sym("movz"), 6, 1, 0],
         vec![sym("b"), ".La_cpu_sha_st"],
         vec![sym("lbl"), ".La_cpu_sha_off"],

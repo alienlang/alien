@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 57 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 62 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -273,14 +273,33 @@ export function xaAirM4bTmplLinkAt(s: unknown, i: unknown, n: unknown): unknown 
 }
 
 /**
- * Parse one shard table into its #(text labels pieces link) sub-index, where link is the offset of its link line or -1,
- * and add its records to the shared name maps. Returns (sub o1 o2); an empty shard (a stubbed or routine-free table)
- * contributes no records.
+ * Read the optional feature-precondition lines between link metadata and machine records (public: the MIR
+ * emitter in src/xa_comp_mod_mir.aln reads them too, so a per-module XAO build must link it).
  */
-export function xaAirM4bTmplShard(lut: unknown, text: unknown, shard: unknown, o1: unknown, o2: unknown): unknown {
+export function xaAirM4bTmplReadFpre(text: unknown, i: unknown, n: unknown, p: unknown): unknown {
+  if (((i >= n) || (!(al_truthy(stringEqAt(text, i, "(fpre ")))))) {
+    return cons(i, p);
+  } else {
+    const start = al_wrap((i + 6n));
+    const e = stringFind(text, " ", start);
+    const eol = stringFind(text, "\n", start);
+    const name = ((e > start) ? al_sub(text, start, e) : "");
+    if ((al_equal(name, "") ||
+      (!(eol === al_wrap((e + 10n)))) ||
+      (!(al_truthy(stringEqAt(text, e, " avx2-fma)")))) ||
+      al_truthy(xaSbGetVal(name, p)))) {
+      return xaAirM4bTmplCorrupt();
+    } else {
+      return xaAirM4bTmplReadFpre(text, al_wrap((eol + 1n)), n, xaSbPut(name, true, p));
+    }
+  }
+}
+
+/** Parse the shard sub-index and extend the shared record and feature-precondition name maps. */
+export function xaAirM4bTmplShard(lut: unknown, text: unknown, shard: unknown, o1: unknown, o2: unknown, fpre: unknown): unknown {
   const n = al_len(text);
   if ((n === 0n)) {
-    return [[text, [], [], -1n], o1, o2];
+    return [[text, [], [], -1n], o1, o2, fpre];
   } else {
     const e1 = stringFind(text, "\n", 0n);
     const e2 = ((e1 < 0n) ? -1n : stringFind(text, "\n", al_wrap((e1 + 1n))));
@@ -290,35 +309,62 @@ export function xaAirM4bTmplShard(lut: unknown, text: unknown, shard: unknown, o
       const lk = xaAirM4bTmplLinkAt(text, al_wrap((e2 + 1n)), n);
       const r0 = ((lk < 0n) ? al_wrap((e2 + 1n)) : al_wrap((stringFind(text, "\n", lk) + 1n)));
       const dict_2 = xaAirListToVec(xaAirM4bTmplWords(text, 0n, e1, null));
-      const recs = xaAirM4bTmplRecords(lut, text, r0, n, dict_2, shard, o1, o2);
+      const features = xaAirM4bTmplReadFpre(text, r0, n, fpre);
+      const recs = xaAirM4bTmplRecords(lut, text, head(features), n, dict_2, shard, o1, o2);
       return [
         [text, dict_2, xaAirM4bTmplPieces(lut, text, al_wrap((e1 + 1n)), e2, null), lk],
         head(recs),
-        tail(recs)
+        tail(recs),
+        tail(features)
       ];
     }
   }
 }
 
 /** Parse the shard tables in order, numbering them exactly as the record starts encode them. */
-export function xaAirM4bTmplIndexLoop(lut: unknown, texts: unknown, shard: unknown, subs: unknown, o1: unknown, o2: unknown): unknown {
+export function xaAirM4bTmplIndexLoop(lut: unknown, texts: unknown, shard: unknown, subs: unknown, o1: unknown, o2: unknown, fpre: unknown): unknown {
   if ((texts === null)) {
-    return [xaAirListToVec(reverse(subs)), null, null, o1, lut, o2];
+    return [xaAirListToVec(reverse(subs)), null, null, o1, lut, o2, fpre];
   } else if ((shard >= xaAirM4bTmplMaxShards())) {
     return xaAirM4bTmplCorrupt();
   } else {
-    const r = xaAirM4bTmplShard(lut, head(texts), shard, o1, o2);
-    return xaAirM4bTmplIndexLoop(lut, tail(texts), al_wrap((shard + 1n)), cons(head(r), subs), nth(1n, r), nth(2n, r));
+    const r = xaAirM4bTmplShard(lut, head(texts), shard, o1, o2, fpre);
+    return xaAirM4bTmplIndexLoop(lut, tail(texts), al_wrap((shard + 1n)), cons(head(r), subs), nth(1n, r), nth(2n, r), nth(3n, r));
   }
 }
 
 /**
  * Parse every shard's dictionary, pool and record starts once per air-m4b compile; the runtime workers share the
- * result. Returns #(subs nil nil records lut o2-records); all-empty shards have no records, so every routine
- * compiles live.
+ * result. Empty shards have no records, so their routines compile live.
  */
 export function xaAirM4bTmplIndex(texts: unknown): unknown {
-  return xaAirM4bTmplIndexLoop(xaAirM4bTmplLut(255n, null), texts, 0n, null, new Map(), new Map());
+  return xaAirM4bTmplIndexLoop(xaAirM4bTmplLut(255n, null), texts, 0n, null, new Map(), new Map(), new Map());
+}
+
+/** Expose shard feature metadata for whole-runtime equality checks. */
+export function xaAirM4bTmplFpreTable(index: unknown): unknown {
+  return al_at(index, 6n);
+}
+
+/** Read only the generated feature metadata without decoding machine records or allocating the large label dictionaries. */
+export function xaAirM4bTmplFpreOnly(texts: unknown, p: unknown): unknown {
+  if ((texts === null)) {
+    return p;
+  } else {
+    const s = head(texts);
+    const n = al_len(s);
+    const e1 = ((n > 0n) ? stringFind(s, "\n", 0n) : -1n);
+    const e2 = ((e1 >= 0n) ? stringFind(s, "\n", al_wrap((e1 + 1n))) : -1n);
+    const lk = ((e2 >= 0n) ? xaAirM4bTmplLinkAt(s, al_wrap((e2 + 1n)), n) : -1n);
+    const r0 = ((lk >= 0n) ? al_wrap((stringFind(s, "\n", lk) + 1n)) : al_wrap((e2 + 1n)));
+    const next = ((e2 >= 0n) ? tail(xaAirM4bTmplReadFpre(s, r0, n, p)) : p);
+    return xaAirM4bTmplFpreOnly(tail(texts), next);
+  }
+}
+
+/** True when the shard records a computed AVX2/FMA precondition for this routine. */
+export function xaAirM4bTmplFpreP(index: unknown, name: unknown): unknown {
+  return xaSbHasP(name, xaAirM4bTmplFpreTable(index));
 }
 
 /**
@@ -608,14 +654,13 @@ function xaAirM4bTmplHaveJitAltsP(alts: unknown, recs: unknown): unknown {
   );
 }
 
-/** Return (routine-names aliases records), optionally binding the compact static alternatives. */
-export function xaAirM4bTmplStandaloneLinkInfo(index: unknown, compactP: unknown): unknown {
+/** Return (routine-names aliases records), binding the given alias list `alts` when non-nil and present in shards. */
+export function xaAirM4bTmplStandaloneLinkInfoAlts(index: unknown, alts: unknown): unknown {
   const li = xaAirM4bTmplLinkInfo(index, 0n, null, new Map());
   const recs = al_at(index, 3n);
-  const alts = xaAirRtStandaloneJitAlts();
   if ((li === null)) {
     return null;
-  } else if ((!al_truthy(compactP))) {
+  } else if ((alts === null)) {
     return [head(li), tail(li), recs];
   } else if (al_truthy(xaAirM4bTmplHaveJitAltsP(alts, recs))) {
     const link = xaAirRtStandaloneJitAliases(alts, recs, tail(li));
@@ -623,6 +668,11 @@ export function xaAirM4bTmplStandaloneLinkInfo(index: unknown, compactP: unknown
   } else {
     return null;
   }
+}
+
+/** Return (routine-names aliases records), optionally binding the compact static alternatives. */
+export function xaAirM4bTmplStandaloneLinkInfo(index: unknown, compactP: unknown): unknown {
+  return xaAirM4bTmplStandaloneLinkInfoAlts(index, (al_truthy(compactP) ? xaAirRtStandaloneJitAlts() : null));
 }
 
 /** Emit original runtime entry labels for the alternatives reached by the standalone dependency walk. */

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 215 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 229 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -216,6 +216,22 @@ def xct_rs_union(a, b):
 def xct_rs_add_unk(rs):
     return map_put(({} if (rs is None) else rs), "unk", True)
 
+# Region set of v once its bytes round-trip through memory or a partial rewrite: its own regions, plus the
+# unattributed region for a stack address (the frame offset is lost).
+def xct_mem_rs(v):
+    if (xct_so(v) is None):
+        return xct_rs(v)
+    else:
+        return xct_rs_add_unk(xct_rs(v))
+
+# Region set rs of the words a memory access at byte offset off overlaps, as the accessed bytes carry it: an
+# unaligned access mixes the bytes of a pointer with its neighbour's, so any pointer there becomes unattributed.
+def xct_span_rs(rs, off: int):
+    if ((rs is None) or al_num_eq((off & 7), 0)):
+        return rs
+    else:
+        return xct_rs_add_unk(rs)
+
 # Join of two region sets at a control-flow merge: a pointer joined with a non-pointer becomes unattributed.
 def xct_rs_join(a, b):
     if ((a is None) and (b is None)):
@@ -332,7 +348,7 @@ def xct_and(a, b):
         hz
         if al_truthy(hz)
         else (nfx if al_truthy(nfx) else (xct_fx(b) if al_truthy(xct_fx(a)) else None))
-    ), xct_rs_union(xct_rs(a), xct_rs(b)), None)
+    ), xct_rs_union(xct_mem_rs(a), xct_mem_rs(b)), None)
     if (al_truthy(xct_nn(a)) or al_truthy(xct_nn(b))):
         return xct_with_nn(r)
     else:
@@ -340,13 +356,13 @@ def xct_and(a, b):
 
 # Bitwise or.
 def xct_or(a, b):
-    return xct_mk(al_or(xct_s(a), lambda: xct_s(b)), (xct_kz(a) & xct_kz(b)), (xct_ko(a) | xct_ko(b)), (xct_hz(b) if al_truthy(xct_hz(a)) else None), (xct_fx(b) if al_truthy(xct_fx(a)) else None), xct_rs_union(xct_rs(a), xct_rs(b)), None)
+    return xct_mk(al_or(xct_s(a), lambda: xct_s(b)), (xct_kz(a) & xct_kz(b)), (xct_ko(a) | xct_ko(b)), (xct_hz(b) if al_truthy(xct_hz(a)) else None), (xct_fx(b) if al_truthy(xct_fx(a)) else None), xct_rs_union(xct_mem_rs(a), xct_mem_rs(b)), None)
 
 # Bitwise xor.
 def xct_xor(a, b):
     kz = ((xct_kz(a) & xct_kz(b)) | (xct_ko(a) & xct_ko(b)))
     ko = ((xct_kz(a) & xct_ko(b)) | (xct_ko(a) & xct_kz(b)))
-    return xct_mk(al_or(xct_s(a), lambda: xct_s(b)), kz, ko, (xct_hz(b) if al_truthy(xct_hz(a)) else None), (xct_fx(b) if al_truthy(xct_fx(a)) else None), xct_rs_union(xct_rs(a), xct_rs(b)), None)
+    return xct_mk(al_or(xct_s(a), lambda: xct_s(b)), kz, ko, (xct_hz(b) if al_truthy(xct_hz(a)) else None), (xct_fx(b) if al_truthy(xct_fx(a)) else None), xct_rs_union(xct_mem_rs(a), xct_mem_rs(b)), None)
 
 # Addition or subtraction: low bits stay known up to the first unknown bit of either operand, and the sum of two
 # values below 2^16 is non-negative.
@@ -415,7 +431,7 @@ def xct_mul(a, b):
     za = xct_tz(a, 0)
     zb = xct_tz(b, 0)
     z = (16 if (al_wrap((za + zb)) > 16) else al_wrap((za + zb)))
-    rs = xct_rs_union(xct_rs(a), xct_rs(b))
+    rs = xct_rs_union(xct_mem_rs(a), xct_mem_rs(b))
     if (al_truthy(xct_known_p(a)) and al_truthy(xct_known_p(b))):
         return xct_with_rs(xct_const((xct_ko(a) * xct_ko(b))), rs, None)
     else:
@@ -438,7 +454,7 @@ def xct_shl_k(a, k: int):
     elif (al_truthy(xct_known_p(a)) and (k < 32) and (xct_rs(a) is None) and (xct_so(a) is None)):
         return xct_const(al_wrap((xct_ko(a) << (k & 63))))
     elif (k >= 16):
-        return xct_mk(xct_s(a), 65535, 0, None, None, xct_rs(a), None)
+        return xct_mk(xct_s(a), 65535, 0, None, None, xct_mem_rs(a), None)
     else:
         hz_nn = (
             (al_bool((xct_rs(a) is None)) and al_bool((xct_so(a) is None)))
@@ -458,7 +474,7 @@ def xct_shl_k(a, k: int):
             if (k <= 3)
             else None
         )
-        r = xct_mk(xct_s(a), ((al_wrap((xct_kz(a) << (k & 63))) | xct_lomask(k)) & 65535), (al_wrap((xct_ko(a) << (k & 63))) & 65535), None, (hz_nn if al_truthy(hz_nn) else (xct_sm(a) if al_truthy(fx_nn) else None)), xct_rs(a), None)
+        r = xct_mk(xct_s(a), ((al_wrap((xct_kz(a) << (k & 63))) | xct_lomask(k)) & 65535), (al_wrap((xct_ko(a) << (k & 63))) & 65535), None, (hz_nn if al_truthy(hz_nn) else (xct_sm(a) if al_truthy(fx_nn) else None)), xct_mem_rs(a), None)
         if (al_truthy(hz_nn) or al_truthy(fx_nn)):
             return xct_with_nn(r)
         else:
@@ -471,7 +487,7 @@ def xct_shr_k(a, k: int, arith_p: bool):
         (al_bool((k >= 3)) if al_truthy(arith_p) else None),
         lambda: (True if (k >= 4) else al_or(xct_hz(a), lambda: (xct_fx(a) if al_truthy(arith_p) else None)))
     )
-    rs = xct_rs(a)
+    rs = xct_mem_rs(a)
     if (k <= 0):
         return a
     elif ((k >= 16) and al_truthy(xct_hz(a))):
@@ -487,16 +503,16 @@ def xct_shr_k(a, k: int, arith_p: bool):
 
 # Bitwise not.
 def xct_not(a):
-    return xct_mk(xct_s(a), xct_ko(a), xct_kz(a), None, xct_fx(a), xct_rs(a), None)
+    return xct_mk(xct_s(a), xct_ko(a), xct_kz(a), None, xct_fx(a), xct_mem_rs(a), None)
 
 # A data-dependent scalar result of the given operands with no known bits.
 def xct_data(avs: list[Any]):
-    rs = xav_list_fold((lambda acc, v: xct_rs_union(acc, xct_rs(v))), None, avs)
+    rs = xav_list_fold((lambda acc, v: xct_rs_union(acc, xct_mem_rs(v))), None, avs)
     return xct_mk(xav_list_any_p((lambda v: al_bool((not (xct_s(v) is None)))), avs), 0, 0, None, None, rs, None)
 
 # Zero-extension from a width in bits (8, 16 or 32; 1 for booleans).
 def xct_zext(a, w: int):
-    rs = xct_rs(a)
+    rs = xct_mem_rs(a)
     if (w <= 1):
         return xct_mk(xct_s(a), (xct_kz(a) | 65534), (xct_ko(a) & 1), True, True, rs, None)
     elif (w <= 8):
@@ -579,12 +595,21 @@ def xct_viol(c: XaiCfgMap, msg: str) -> XaiCfgMap:
     else:
         return map_put(map_put(c, "vseen", map_put(c.get("vseen"), msg, True)), "viol", cons(msg, c.get("viol")))
 
-# Region record for id: unattributed and unknown regions are fully secret; data/global regions default public.
+# Region record for id: unattributed and unknown regions are fully secret; immutable constants default public,
+# and absent mutable globals ("g:*") default public only while no unattributed secret store ("unkst") occurred.
+# The thread control block ("tcb") always reads as fully secret: its record joins only stores through TCB pointers,
+# while secrets stored at exact offsets live in the "gs" map, and a read through a TCB pointer at an offset a runtime
+# helper picks may leave the 128 KiB block (exact TCB loads read "gs" instead, xcb-tc-load-w).
 def xct_rg_get(c: XaiCfgMap, id: str):
     r = c.get("store").get(id)
-    if (not (r is None)):
+    if al_equal(id, "tcb"):
+        return [True, True, None, "obj"]
+    elif (not (r is None)):
         return r
-    elif (al_equal(id, "const") or al_truthy(xav_str_starts_with_p(id, "g:"))):
+    elif al_equal(id, "const"):
+        return [None, None, True, "obj"]
+    elif (al_truthy(xav_str_starts_with_p(id, "g:")) and
+        (al_truthy(xct_const_cell_p(al_sub(id, 2, al_len(id)))) or (not al_truthy(c.get("unkst"))))):
         return [None, None, True, "obj"]
     else:
         return [True, True, None, "obj"]
@@ -633,6 +658,8 @@ def xct_cls(kind: str, objrel) -> int:
             return 1
         else:
             return 2
+    elif (objrel < 0):
+        return 2
     elif (objrel < xct_meta_end(kind)):
         return 0
     else:
@@ -656,6 +683,8 @@ def xct_objrel(base, disp, idx_p: bool, idx_nn: bool):
 def xct_orel_w(objrel, w: int):
     if (not numberp(objrel)):
         return objrel
+    elif (objrel < 0):
+        return None
     elif (((objrel < 16) and (al_wrap((objrel + w)) > 16)) or
         ((objrel < 24) and (al_wrap((objrel + w)) > 24))):
         return [objrel]
@@ -666,14 +695,18 @@ def xct_orel_w(objrel, w: int):
 def xct_meta_load_p(c: XaiCfgMap, base, objrel) -> bool:
     return (
         (
-            xav_list_all_p(
-                (lambda id: (
-                    lambda k:
-                        (al_bool((objrel < xct_meta_end(k))) if al_truthy(xct_meta_kind_p(k)) else None)
-                )(al_at(xct_rg_get(c, id), 3))),
-                map_keys(xct_rs(base))
+            (
+                xav_list_all_p(
+                    (lambda id: (
+                        lambda k:
+                            (al_bool((objrel < xct_meta_end(k))) if al_truthy(xct_meta_kind_p(k)) else None)
+                    )(al_at(xct_rg_get(c, id), 3))),
+                    map_keys(xct_rs(base))
+                )
+                if (not (xct_rs(base) is None))
+                else None
             )
-            if (not (xct_rs(base) is None))
+            if (objrel >= 0)
             else None
         )
         if numberp(objrel)
@@ -749,7 +782,14 @@ def xct_rg_join_loop(c: XaiCfgMap, ids: XaiStrList, objrel, s, fx) -> XaiCfgMap:
         r = xct_rg_get(c, id)
         k = xct_cls(al_at(r, 3), objrel)
         c1 = (xct_rg_put(c, "hp", s, s, fx, "obj") if al_truthy(xav_str_starts_with_p(id, "hp@")) else (xct_hp_join_all(c, s, fx) if al_equal(id, "hp") else c))
-        c2 = (xct_rg_write_all(c1, map_keys(c1.get("store")), s, fx) if al_equal(id, "unk") else (xct_rg_put(c1, id, s, None, True, al_at(r, 3)) if al_num_eq(k, 0) else (xct_rg_put(c1, id, None, s, fx, al_at(r, 3)) if al_num_eq(k, 1) else xct_rg_put(c1, id, s, s, fx, al_at(r, 3)))))
+        c2 = ((
+            lambda cu:
+                (
+                    map_put(map_put(cu, "unkst", True), "sver", al_wrap((al_map_get_or(cu, "sver", 0) + 1)))
+                    if (al_truthy(s) and (not al_truthy(cu.get("unkst"))))
+                    else cu
+                )
+        )(xct_rg_write_all(c1, map_keys(c1.get("store")), s, fx)) if al_equal(id, "unk") else (xct_rg_put(c1, id, s, None, True, al_at(r, 3)) if al_num_eq(k, 0) else (xct_rg_put(c1, id, None, s, fx, al_at(r, 3)) if al_num_eq(k, 1) else xct_rg_put(c1, id, s, s, fx, al_at(r, 3)))))
         return xct_rg_join_loop(c2, tail(ids), objrel, s, fx)
 
 # Join a store through the heap pointer into every inline bump object region, dropping their field slots.
@@ -859,18 +899,51 @@ def xct_tc_val_slot_p(off: int) -> bool:
         )
     )
 
-# Abstract load of thread-context word off from the "gs" map: (values c av). A value slot no analyzed code has
-# written (and the entry function did not receive) reads as a public tagged fixnum so a caller's later store does not
-# join stale unknown bits into it while the rounds converge, and records a violation: in the final round the map
-# holds every store of the converged analysis, so such a read is a genuinely unwritten slot (fail closed).
+# True when the w bytes at thread-context offset off lie inside the 128 KiB block (docs/ACR.md): the memory around it
+# belongs to other mappings (another thread's block in the ACR pool), which no compiled code reaches through it.
+def xct_tc_in_block_p(off: int, w: int) -> bool:
+    return (al_bool((off >= 0)) and al_bool((al_wrap((off + w)) <= 131072)))
+
+# Initial content of thread-context word off, which the runtime owns: public (it predates the analyzed code, whose
+# secret TCB stores are sinks or set "unkst", which xca-tc-region-join adds), but possibly a pointer: a GC heap
+# address or a stale value in the plain-data words (xav-tc-clean-p, mv-roots and the extra-argument area included),
+# and in every other word also a frame or TCB address (the catch chain, the stack limits, the arena and FFI frames).
+# A pointer derived from it is unattributed, so it reads and writes nothing as another region's data, and outside
+# the plain-data words it may also reach the TCB (xca-tc-p).
+def xct_tc_init_av(off: int):
+    return xct_mk(None, 0, 0, None, None, (xct_unk_rs() if al_truthy(xav_tc_clean_p(off, 8)) else map_put(xct_unk_rs(), "tcb", True)), None)
+
+# Abstract load of thread-context word off from the "gs" map: (values c av). The map joins every analyzed store,
+# wherever it ran, and the word may still hold its initial content (xct-tc-init-av) where none reached it first, so
+# the result joins that content too. A value slot no analyzed code has written (and the entry function did not
+# receive) reads as a public tagged fixnum so a caller's later store does not join stale unknown bits into it while
+# the rounds converge, and records a violation: in the final round the map holds every store of the converged
+# analysis, so such a read is a genuinely unwritten slot (fail closed).
 def xct_tc_load(c: XaiCfgMap, off: int, where: str):
     v = c.get("gs").get(off)
     if (not (v is None)):
-        return (c, v)
+        return (c, xct_join(v, xct_tc_init_av(off)))
     elif al_truthy(xct_tc_val_slot_p(off)):
         return (xct_viol(c, (where + ": read of thread-context value slot " + str(off) + " that no analyzed code writes (fail closed)")), xct_mk(None, 7, 0, None, True, None, None))
     else:
-        return (c, xct_pub())
+        return (c, xct_tc_init_av(off))
+
+# Taint and region-set union of the "gs" slots in slots: (values c s rs). Each slot reads through xct-tc-load (an
+# unwritten value slot fails closed) and contributes its region set as its bytes carry it (xct-mem-rs).
+def xct_tc_load_span_loop(c: XaiCfgMap, slots: list[Any], where: str, s, rs):
+    if (slots is None):
+        return (c, s, rs)
+    else:
+        c1, v = xct_tc_load(c, head(slots), where)
+        return xct_tc_load_span_loop(c1, tail(slots), where, (s if al_truthy(s) else al_bool((not (xct_s(v) is None)))), xct_rs_union(rs, xct_mem_rs(v)))
+
+# Width- and alignment-aware TCB load over every 8-byte aligned slot overlapping [off, off + w): (values c av). It
+# joins the taint of every overlapped slot and strips exact bit-level facts (overlapping writes to adjacent aligned
+# slots cannot be laundered, and no flow-insensitive "gs" word is ever read verbatim), but keeps their region sets
+# (xct-span-rs): a 16-byte or unaligned reload of a public pointer to secret data still reaches it.
+def xct_tc_load_span(c: XaiCfgMap, off: int, w: int, where: str):
+    c1, s, rs = xct_tc_load_span_loop(c, xcb_span(off, w), where, None, None)
+    return (c1, xct_mk(s, 0, 0, None, al_bool((w <= 4)), xct_span_rs(rs, off), None))
 
 # True for a rip-relative / literal-pool value cell of an immutable constant: a quoted literal (xq_*), an
 # interned symbol (xsym_*), a BigInt literal (xbig_*) or the runtime's frozen empty-string root (rt_val_empty_str).
@@ -937,8 +1010,13 @@ def xct_ptr_av(id: str, kind: str):
 
 # The pinned heap pointer (x86-64 r12, AArch64 x27): a public pointer into the "hp" region, which holds every object
 # allocated inline by bumping it (its content taint is the join of all their stores; object positions are unknown).
+# Object position 0 marks it fresh: no live copy of its current value exists (see xct-hp-fresh-p).
 def xct_hp_av():
     return xct_ptr_av("hp", "obj")
+
+# The pinned heap pointer at a function entry: fresh (no copy of its value is live yet).
+def xct_hp_entry_av():
+    return xct_with_po(xct_hp_av(), 0)
 
 # Register the "hp" region as initially public (an unknown region would read as fully secret).
 def xct_hp_init(c: XaiCfgMap) -> XaiCfgMap:
@@ -954,9 +1032,14 @@ def xct_hp_reg_p(v) -> bool:
         )
     )
 
+# True when v is the fresh pinned heap pointer: a copy of it starts a new object that no other pointer reaches.
+def xct_hp_fresh_p(v) -> bool:
+    return (al_equal(xct_po(v), 0) if al_truthy(xct_hp_reg_p(v)) else None)
+
 # Copy of the pinned heap pointer at instruction idx (the start of an inline bump allocation): (values c av), a public
 # pointer at object position 0 into the fresh field-tracked region "hp@<fn>@<idx>", whose stores also join into
-# "hp". The object is reached only through this copy until it is tagged, as compiled bump sequences guarantee.
+# "hp". The object is reached only through this copy until it is tagged, as compiled bump sequences guarantee; callers
+# take it only from a fresh heap pointer (xcb-hp-copy), so two copies of one value never become two objects.
 def xct_hp_copy(c: XaiCfgMap, idx: int):
     site = ("hp@" + c.get("fn") + "@" + str(idx))
     return (xct_fld_init(xct_rg_put(c, site, None, None, True, "obj"), site, {}), xct_with_po(xct_mk(None, 0, 0, None, None, map_put({}, site, True), None), 0))
@@ -994,17 +1077,43 @@ def xct_rt_kind(name: str):
         return "vntt"
     elif (al_equal(name, "rt_b_i64_vec_pqmul") or al_equal(name, "rt_fbip_i64_vec_pqmul")):
         return "vpqmul"
+    elif (al_equal(name, "rt_b_i64_vec_ecc") or al_equal(name, "rt_fbip_i64_vec_ecc")):
+        return "vecc"
     elif (al_equal(name, "rt_b_bytes_keccak_f1600") or
         al_equal(name, "rt_b_bytes_keccak_absorb") or
         al_equal(name, "rt_b_bytes_keccak_sponge") or
         al_equal(name, "rt_b_bytes_sha512") or
         al_equal(name, "rt_b_bytes_sha384") or
+        al_equal(name, "rt_b_bytes_sha1") or
+        al_equal(name, "rt_b_bytes_hmac_sha256_init") or
         al_equal(name, "rt_b_sha256") or
         al_equal(name, "rt_b_bytes_keccak_f1600_4x") or
         al_equal(name, "rt_b_bytes_keccak_xof4x")):
         return "keccak"
-    elif al_equal(name, "rt_b_hmac_sha256"):
+    elif (al_equal(name, "rt_b_hmac_sha256") or
+        al_equal(name, "rt_b_bytes_hmac_sha1") or
+        al_equal(name, "rt_b_bytes_hmac_sha256_mac")):
         return "hmac"
+    elif (al_equal(name, "rt_b_bytes_blake2b") or al_equal(name, "rt_b_bytes_blake2b_param")):
+        return "blake2b"
+    elif al_equal(name, "rt_b_bytes_aes128_ecb_block"):
+        return "aead-ecb"
+    elif (al_equal(name, "rt_b_bytes_aes128_gcm_seal") or
+        al_equal(name, "rt_b_bytes_aes256_gcm_seal") or
+        al_equal(name, "rt_b_bytes_aes128_gcm_seal_iv") or
+        al_equal(name, "rt_b_bytes_aes256_gcm_seal_iv") or
+        al_equal(name, "rt_b_bytes_chacha20_poly1305_seal") or
+        al_equal(name, "rt_b_bytes_aes256_gcm_siv_seal")):
+        return "aead-seal"
+    elif (al_equal(name, "rt_b_bytes_aes128_gcm_open") or
+        al_equal(name, "rt_b_bytes_aes256_gcm_open") or
+        al_equal(name, "rt_b_bytes_aes128_gcm_open_iv") or
+        al_equal(name, "rt_b_bytes_aes256_gcm_open_iv") or
+        al_equal(name, "rt_b_bytes_chacha20_poly1305_open") or
+        al_equal(name, "rt_b_bytes_aes256_gcm_siv_open")):
+        return "aead-open"
+    elif al_equal(name, "rt_b_bytes_modexp_ct"):
+        return "modexp"
     elif al_equal(name, "rt_b_strbuf_new"):
         return "sbnew"
     elif al_equal(name, "rt_alloc"):
@@ -1089,10 +1198,18 @@ def xct_rt_write(c: XaiCfgMap, kind: str, name: str, args: list[Any], site: str,
         return xct_rt_ntt(c, name, args, site, where)
     elif al_equal(kind, "vpqmul"):
         return xct_rt_pqmul(c, name, args, site, where)
+    elif al_equal(kind, "vecc"):
+        return xct_rt_ecc(c, name, args, site, where)
     elif al_equal(kind, "keccak"):
         return xct_rt_keccak(c, name, args, site, where)
     elif al_equal(kind, "hmac"):
         return xct_rt_hmac(c, name, args, site, where)
+    elif al_equal(kind, "blake2b"):
+        return xct_rt_blake2b(c, name, args, site, where)
+    elif (al_equal(kind, "aead-ecb") or al_equal(kind, "aead-seal") or al_equal(kind, "aead-open")):
+        return xct_rt_aead(c, kind, name, args, site, where)
+    elif al_equal(kind, "modexp"):
+        return xct_rt_modexp(c, name, args, site, where)
     elif al_equal(kind, "strcopy"):
         return xct_rt_strcopy(c, name, args, site, where)
     elif al_equal(kind, "vmake"):
@@ -1114,14 +1231,32 @@ def xct_rt_write(c: XaiCfgMap, kind: str, name: str, args: list[Any], site: str,
         c1 = xct_need_fixnum(xct_need_pub(c, a0, ("buffer pointer passed to " + name), where), a1, name, where)
         return (xct_rg_write_loop(c1, xct_base_ids(a0), 24, xct_s(a1), None), a0)
     else:
-        c1 = xct_need_pub(c, a0, ("buffer pointer passed to " + name), where)
-        ms, mfx = xct_rg_read_meta(c1, xct_base_ids(a0))
-        cs, cfx = xct_rg_read_loop(c1, xct_base_ids(a0), 24, None, True)
-        return (xct_rg_put((
-            xct_viol(c1, (where + ": secret buffer length passed to " + name + " (length-dependent copy)"))
-            if al_truthy(ms)
-            else c1
-        ), site, ms, cs, None, "str"), xct_ptr_av(site, "str"))
+        return xct_rt_sbstr(c, name, a0, site, where)
+
+# CT summary of `strbuf-to-str`: the builder pointer and its length must be public (the length fixes the copy), and
+# the result string takes the builder's taints. The copying `rt_b_strbuf_to_str` returns a fresh string; the
+# consuming `rt_fbip_strbuf_to_str` retags the builder's block in place (its header, length and capacity words and the
+# last content word, src/xa_air_rt_w1_data_str.aln) and returns a pointer into it, so it writes the builder's regions
+# (dropping their field slots) and its result also points into them. Level B then retires every pointer to the
+# consumed block (xcb-rt-consume), whose tail the allocator may hand out again.
+def xct_rt_sbstr(c: XaiCfgMap, name: str, a0, site: str, where: str):
+    c1 = xct_need_pub(c, a0, ("buffer pointer passed to " + name), where)
+    ids = xct_base_ids(a0)
+    fb = al_equal(name, "rt_fbip_strbuf_to_str")
+    ms, mfx = xct_rg_read_meta(c1, ids)
+    cs, cfx = xct_rg_read_loop(c1, ids, 24, None, True)
+    c2 = (
+        xct_viol(c1, (where + ": secret buffer length passed to " + name + " (length-dependent copy)"))
+        if al_truthy(ms)
+        else c1
+    )
+    c3 = (
+        xct_rg_write_loop(xct_rg_write_loop(c2, ids, 8, ms, True), ids, 24, cs, None)
+        if al_truthy(fb)
+        else c2
+    )
+    sv = xct_ptr_av(site, "str")
+    return (xct_rg_put(c3, site, ms, cs, None, "str"), (xct_with_rs(sv, xct_rs_union(xct_rs(sv), xct_mem_rs(a0)), None) if al_truthy(fb) else sv))
 
 # CT summary of two-string `cat` (rt_str_append2) and `sub` (rt_b_substring): the string pointers, their lengths and
 # the substring bounds must be public (they fix every branch, copy length and allocation); the bytes are copied with
@@ -1150,7 +1285,7 @@ def xct_rt_strcopy(c: XaiCfgMap, name: str, args: list[Any], site: str, where: s
     ms, mfx = xct_rg_read_meta(c2, ids)
     cs, cfx = xct_rg_read_loop(c2, ids, 16, None, True)
     rs = xav_list_fold(
-        (lambda acc, v: xct_rs_union(acc, xct_rs(v))),
+        (lambda acc, v: xct_rs_union(acc, xct_mem_rs(v))),
         map_put(map_put({}, site, True), "const", True),
         srcs
     )
@@ -1230,6 +1365,32 @@ def xct_rt_pqmul(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str
     else:
         return (xct_rg_put(c3, site, None, taint, fx, "i64vec"), xct_ptr_av(site, "i64vec"))
 
+# CT summary of `i64-vec-ecc` (`rt_b_` copy, `rt_fbip_` in place): the state pointer and length, the program
+# string (pointer, length and content: it fixes every lane and code address) and lo / hi must be public; the field
+# VM touches lanes at program-fixed addresses only, so the state content taint carries over. Lanes are provably in
+# fixnum range afterwards only when hi carries the statically known sanitize bit (4096 -> tagged bit 32768), which
+# makes the runtime mask every lane to 52 bits ([0, 2^52)) before returning.
+def xct_rt_ecc(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str):
+    a0 = xct_arg(args, 0)
+    a1 = xct_arg(args, 1)
+    a3 = xct_arg(args, 3)
+    san = (al_bool((not al_num_eq((xct_ko(a3) & 32768), 0))) if al_truthy(xct_known_p(a3)) else None)
+    c1 = xct_need_pub(xct_need_pub(c, a0, ("object pointer passed to " + name), where), a1, ("program pointer passed to " + name), where)
+    c2 = xct_need_pub(xct_need_pub(c1, xct_arg(args, 2), ("range passed to " + name), where), a3, ("range passed to " + name), where)
+    ms, mfx = xct_rg_read_loop(c2, append(xct_base_ids(a0), xct_base_ids(a1)), 8, None, True)
+    ps, pfx = xct_rg_read_loop(c2, xct_base_ids(a1), 16, None, True)
+    s, fx = xct_rg_read_loop(c2, xct_base_ids(a0), 16, None, True)
+    c3 = (
+        xct_viol(c2, (where + ": secret vector or program length passed to " + name))
+        if al_truthy(ms)
+        else c2
+    )
+    c4 = (xct_viol(c3, (where + ": secret program passed to " + name)) if al_truthy(ps) else c3)
+    if ((san is None) and al_equal(name, "rt_fbip_i64_vec_ecc")):
+        return (xct_rg_write_loop(c4, xct_base_ids(a0), 16, s, None), a0)
+    else:
+        return (xct_rg_put(c4, site, None, s, san, "i64vec"), xct_ptr_av(site, "i64vec"))
+
 # CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`, the 4-way `bytes-keccak-f1600-4x`
 # and `bytes-keccak-xof4x`) and the SHA-2 builtins
 # (`bytes-sha512`, `bytes-sha384`, `sha256`): the string pointer, its length, rate, domain byte and output length must be public
@@ -1241,6 +1402,8 @@ def xct_rt_keccak(c: XaiCfgMap, name: str, args: list[Any], site: str, where: st
         al_equal(name, "rt_b_bytes_sha512") or
         al_equal(name, "rt_b_sha256") or
         al_equal(name, "rt_b_bytes_sha384") or
+        al_equal(name, "rt_b_bytes_sha1") or
+        al_equal(name, "rt_b_bytes_hmac_sha256_init") or
         al_equal(name, "rt_b_bytes_keccak_f1600_4x")) else (3 if al_equal(name, "rt_b_bytes_keccak_absorb") else 4))
     c1 = xct_need_pub(c, a0, ("string pointer passed to " + name), where)
     c2 = (
@@ -1257,9 +1420,9 @@ def xct_rt_keccak(c: XaiCfgMap, name: str, args: list[Any], site: str, where: st
     cs, cfx = xct_rg_read_loop(c3, xct_base_ids(a0), 16, None, True)
     return (xct_rg_put((xct_viol(c3, (where + ": secret message length passed to " + name)) if al_truthy(ms) else c3), site, None, cs, None, "str"), xct_with_ln(xct_ptr_av(site, "str"), xct_hash_ln(name, xct_arg(args, 3))))
 
-# CT summary of `hmac-sha256` (`rt_b_hmac_sha256`): both string pointers and lengths must be public (they select the
-# key-preparation path and fix the block count and padding); the SHA-256 compression (scalar rounds or the
-# `--ct-leaf`-audited SHA-NI / ARMv8 leaf) is data-independent, so key and message content join into the 32-byte digest.
+# CT summary of `hmac-sha256`, `bytes-hmac-sha1` and `bytes-hmac-sha256-mac`: both string pointers and lengths must
+# be public (they select the key/state path and fix the block count and padding); the hash compression is
+# data-independent, so key/midstate and message content join into the fixed-size digest (32 or 20 bytes).
 def xct_rt_hmac(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str):
     k = xct_base_ids(xct_arg(args, 0))
     m = xct_base_ids(xct_arg(args, 1))
@@ -1270,11 +1433,95 @@ def xct_rt_hmac(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str)
     mc, mcfx = xct_rg_read_loop(c1, m, 16, None, True)
     c2 = (xct_viol(c1, (where + ": secret key length passed to " + name)) if al_truthy(ks) else c1)
     c3 = (xct_viol(c2, (where + ": secret message length passed to " + name)) if al_truthy(ms) else c2)
-    return (xct_rg_put(c3, site, None, (kc if al_truthy(kc) else mc), None, "str"), xct_with_ln(xct_ptr_av(site, "str"), map_put({}, 32, True)))
+    dlen = (20 if al_equal(name, "rt_b_bytes_hmac_sha1") else 32)
+    return (xct_rg_put(c3, site, None, (kc if al_truthy(kc) else mc), None, "str"), xct_with_ln(xct_ptr_av(site, "str"), map_put({}, dlen, True)))
 
-# Length set of a SHA-2 or sponge digest: 64, 48 or 32 bytes, or the sponge's known positive output length (else nil).
+# CT summary of `bytes-blake2b` and `bytes-blake2b-param`: all string pointers/lengths and `out-len` must be public
+# (they fix the block count, padding and allocation); the 12-round compression is data-independent, so content taints
+# of data, key (and salt/personal for `-param`) join into the fresh digest string.
+def xct_rt_blake2b(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str):
+    a0 = xct_arg(args, 0)
+    a1 = xct_arg(args, 1)
+    a2 = xct_arg(args, 2)
+    p5 = al_equal(name, "rt_b_bytes_blake2b_param")
+    a3 = (xct_arg(args, 3) if al_truthy(p5) else None)
+    a4 = (xct_arg(args, 4) if al_truthy(p5) else None)
+    c1 = xct_need_pub(xct_need_pub(xct_need_pub(c, a0, ("data pointer passed to " + name), where), a1, ("output length passed to " + name), where), a2, ("key pointer passed to " + name), where)
+    c2 = (
+        c1
+        if (not al_truthy(p5))
+        else xct_need_pub(xct_need_pub(c1, a3, ("salt pointer passed to " + name), where), a4, ("personal pointer passed to " + name), where)
+    )
+    ids0 = xct_base_ids(a0)
+    ids2 = xct_base_ids(a2)
+    ids = (
+        append(ids0, append(ids2, append(xct_base_ids(a3), xct_base_ids(a4))))
+        if al_truthy(p5)
+        else append(ids0, ids2)
+    )
+    ln = (
+        map_put({}, (xct_ko(a1) >> 3), True)
+        if (al_truthy(xct_known_p(a1)) and
+            al_num_eq((xct_ko(a1) & 7), 0) and
+            ((xct_ko(a1) >> 3) >= 1) and
+            ((xct_ko(a1) >> 3) <= 64))
+        else None
+    )
+    ms, mfx = xct_rg_read_meta(c2, ids)
+    cs, cfx = xct_rg_read_loop(c2, ids, 16, None, True)
+    return (xct_rg_put((xct_viol(c2, (where + ": secret string length passed to " + name)) if al_truthy(ms) else c2), site, None, cs, None, "str"), xct_with_ln(xct_ptr_av(site, "str"), ln))
+
+# CT summary of the AEAD and AES-ECB builtins (`bytes-aes128-ecb-block`, `bytes-aes{128,256}-gcm-{seal,open}{,-iv}`,
+# `bytes-chacha20-poly1305-{seal,open}`): all input string pointers and lengths must be public (they determine key/IV
+# length checks, GHASH/CTR/Poly1305 block counts and allocation sizes); all byte processing is constant-time, so input
+# content taints join into the fresh result string. `open` returns `str | nil` (declassified auth verdict, unknown tag
+# bits so callers may branch on `(null pt)` while the plaintext bytes remain secret-tainted).
+def xct_rt_aead(c: XaiCfgMap, kind: str, name: str, args: list[Any], site: str, where: str):
+    ecb = al_equal(kind, "aead-ecb")
+    opn = al_equal(kind, "aead-open")
+    a0 = xct_arg(args, 0)
+    a1 = xct_arg(args, 1)
+    a2 = (None if al_truthy(ecb) else xct_arg(args, 2))
+    a3 = (None if al_truthy(ecb) else xct_arg(args, 3))
+    c1 = xct_need_pub(xct_need_pub(c, a0, ("key pointer passed to " + name), where), a1, (("block" if al_truthy(ecb) else "nonce/iv") + " pointer passed to " + name), where)
+    c2 = (
+        c1
+        if al_truthy(ecb)
+        else xct_need_pub(xct_need_pub(c1, a2, ("aad pointer passed to " + name), where), a3, (("ciphertext" if al_truthy(opn) else "plaintext") + " pointer passed to " + name), where)
+    )
+    ids0 = append(xct_base_ids(a0), xct_base_ids(a1))
+    ids = (ids0 if al_truthy(ecb) else append(ids0, append(xct_base_ids(a2), xct_base_ids(a3))))
+    ln = (map_put({}, 16, True) if al_truthy(ecb) else (xav_list_fold((lambda m, n: map_put(m, al_wrap((n + 16)), True)), {}, map_keys(xct_ln(a3))) if ((not al_truthy(opn)) and (not (xct_ln(a3) is None))) else None))
+    ms, mfx = xct_rg_read_meta(c2, ids)
+    cs, cfx = xct_rg_read_loop(c2, ids, 16, None, True)
+    c3 = xct_rg_put((xct_viol(c2, (where + ": secret string length passed to " + name)) if al_truthy(ms) else c2), site, None, cs, None, "str")
+    ret = (
+        xct_with_po(xct_mk(None, 0, 0, None, None, map_put({}, site, True), None), 2)
+        if al_truthy(opn)
+        else xct_with_ln(xct_ptr_av(site, "str"), ln)
+    )
+    return (c3, ret)
+
+# CT summary of `bytes-modexp-ct`: all three string pointers (`base`, `exp`, `mod`) and their lengths must be public
+# (lengths fix the limb count, fixed-window iterations, and allocation); Montgomery exponentiation with constant-time
+# linear table gather is data-independent, so content taints of base, exp, and mod join into the fresh len(mod)-byte result.
+def xct_rt_modexp(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str):
+    a0 = xct_arg(args, 0)
+    a1 = xct_arg(args, 1)
+    a2 = xct_arg(args, 2)
+    c1 = xct_need_pub(xct_need_pub(xct_need_pub(c, a0, ("base pointer passed to " + name), where), a1, ("exponent pointer passed to " + name), where), a2, ("modulus pointer passed to " + name), where)
+    ids = append(xct_base_ids(a0), append(xct_base_ids(a1), xct_base_ids(a2)))
+    ms, mfx = xct_rg_read_meta(c1, ids)
+    cs, cfx = xct_rg_read_loop(c1, ids, 16, None, True)
+    return (xct_rg_put((xct_viol(c1, (where + ": secret string length passed to " + name)) if al_truthy(ms) else c1), site, None, cs, None, "str"), xct_with_ln(xct_ptr_av(site, "str"), xct_ln(a2)))
+
+# Length set of a SHA-1, SHA-2 or sponge digest: 64, 48, 32 or 20 bytes, or the sponge's known positive output length (else nil).
 def xct_hash_ln(name: str, a3):
-    if al_equal(name, "rt_b_sha256"):
+    if al_equal(name, "rt_b_bytes_sha1"):
+        return map_put({}, 20, True)
+    elif al_equal(name, "rt_b_bytes_hmac_sha256_init"):
+        return map_put({}, 64, True)
+    elif al_equal(name, "rt_b_sha256"):
         return map_put({}, 32, True)
     elif al_equal(name, "rt_b_bytes_sha512"):
         return map_put({}, 64, True)
@@ -1931,13 +2178,26 @@ def xct_eval_store(c: XaiCfgMap, op: str, args: list[Any]):
         orel = xct_orel_w(xct_objrel(base, xct_disp_of(nth(3, sh)), indexed, (xct_idx_nn_p(c, nth(1, sh), idx) if al_truthy(indexed) else None)), w)
         return xct_heap_store(c2, xct_base_ids(base), orel, (0 if (al_truthy(indexed) or (not al_truthy(xct_word_ty_p(ty)))) else w), val, xct_store_taint(c2, val), fx)
 
-# Taint a store joins into the target regions: the value's own taint, or secret when it is a pointer to anything
-# secret (pointees of stored pointers are not tracked, so loads through the reloaded pointer must stay secret).
-def xct_store_taint(c: XaiCfgMap, v) -> bool:
+# True when v is secret or a pointer to anything secret: the taint of the data a store exposes, which the thread
+# control block sinks check (a frame address is public there only as the multi-value marker, xcb-tc-store-check).
+def xct_reach_taint(c: XaiCfgMap, v) -> bool:
     return (
         True
         if (not (xct_s(v) is None))
         else (xct_reach_secret_p(c, v) if (not (xct_rs(v) is None)) else None)
+    )
+
+# Taint a store joins into the target regions: xct-reach-taint, or secret for a stack address or a pointer that may
+# reach the thread control block (pointees of stored pointers are not tracked, and a partial, indexed or raw reload
+# drops a frame offset or the "tcb" attribution, after which xor with another pointer re-attributes it, so loads and
+# stores through the reloaded pointer must stay secret; compiled code stores neither into the heap or a global).
+def xct_store_taint(c: XaiCfgMap, v) -> bool:
+    return al_or(
+        xct_reach_taint(c, v),
+        lambda: (
+            al_bool((not (xct_so(v) is None))) or
+            (al_bool((not (xct_rs(v) is None))) and al_bool(("tcb" in xct_rs(v))))
+        )
     )
 
 # Shift transfer: constant counts keep known bits and the shl/sar fixnum identity (block-local: it holds only while
@@ -2416,7 +2676,9 @@ def xct_eval_inst(c: XaiCfgMap, ins) -> XaiCfgMap:
         return xct_eval_alloc(c_2, op, dst, args)
     elif al_truthy(xct_float_op_p(op)):
         return xct_eval_float(c_2, op, dsts, args)
-    elif (al_equal(op, "l.tc.load") or al_equal(op, "l.cycles") or al_equal(op, "l.cpu.has")):
+    elif al_equal(op, "l.tc.load"):
+        return xct_def_dsts(c_2, dsts, (xct_top() if al_truthy(c_2.get("unkst")) else xct_pub()))
+    elif (al_equal(op, "l.cycles") or al_equal(op, "l.cpu.has")):
         return xct_def_dsts(c_2, dsts, xct_pub())
     elif (al_equal(op, "l.fence") or al_equal(op, "l.spin-hint")):
         return c_2
@@ -2462,10 +2724,10 @@ def xct_eval_multi(c: XaiCfgMap, op: str, dsts: list[Any], args: list[Any]):
     else:
         return xct_def_dsts(c, dsts, xct_data(avs))
 
-# A secret store into the thread control block would make later runtime decisions secret: fail closed.
+# A secret store (or pointer to secret data) into the thread control block would make later runtime decisions secret: fail closed.
 def xct_eval_tcstore(c: XaiCfgMap, args: list[Any]):
     v = xct_opnd(c, xct_last(args))
-    if ((not (v is None)) and al_truthy(xct_s(v))):
+    if ((not (v is None)) and al_truthy(xct_store_taint(c, v))):
         return xct_viol(c, (xct_where(c) + ": secret store into the thread control block"))
     else:
         return c
@@ -2505,6 +2767,8 @@ def xct_eval_call(c: XaiCfgMap, op: str, dsts: list[Any], args: list[Any]):
     return xct_def_dsts(c2, dsts, r)
 
 # Shared call logic for call/call.rt/tailcall/tailcall.rt: (values c result) with result nil when it never returns.
+# A helper without a CT summary may still write public values through any pointer it reaches (an argument, or one
+# stored in memory, such as `rt_b_vec_set`), so it drops every field slot: no exact slot value outlives the call.
 def xct_do_call(c: XaiCfgMap, op: str, args: list[Any], dst: str):
     name = xct_sym_name(head(args))
     avs = xct_opnds(c, tail(args))
@@ -2517,14 +2781,16 @@ def xct_do_call(c: XaiCfgMap, op: str, args: list[Any], dst: str):
         return xct_call_fn(c, name, avs)
     else:
         c2, r, handled = xct_rt_apply(c, name, avs, (c.get("fn") + "@" + dst), where)
-        if ((not al_truthy(handled)) and
-            al_truthy(xav_list_any_p((lambda v: xct_reach_secret_p(c2, v)), avs))):
+        if al_truthy(handled):
+            return (c2, r)
+        elif al_truthy(xav_list_any_p((lambda v: xct_reach_secret_p(c2, v)), avs)):
             return (xct_viol(c2, (where + ": call to non-CT-summarized function " + name + " with secret input")), r)
         else:
-            return (c2, r)
+            return (xav_list_fold((lambda acc, id: xct_fld_kill(acc, id)), c2, map_keys(c2.get("fld"))), r)
 
 # Bind block parameters of bname to the edge arguments and mark the block reached (skipped while an argument is
-# not yet computed).
+# not yet computed). A branch fact about a target parameter (a loop header testing its own parameter) describes the
+# value being replaced, so it is dropped: only xct-param-nn, judged on the outgoing argument, reaches the parameter.
 def xct_edge(c: XaiCfgMap, bname: str, argforms: list[Any], extra: list[Any]) -> XaiCfgMap:
     b = (al_at(c.get("pf"), 3)).get(bname)
     avs = xct_opnds(c, argforms)
@@ -2538,7 +2804,12 @@ def xct_edge(c: XaiCfgMap, bname: str, argforms: list[Any], extra: list[Any]) ->
         ps = xav_list_fold((lambda acc, p: map_put(acc, p, True)), {}, al_at(b, 1))
         cx = map_put(c, "facts", xav_list_fold((lambda acc, n: map_put(acc, n, True)), c.get("facts"), extra))
         nn = xct_param_nn(cx, al_at(b, 1), argforms, avs, None)
-        c1 = xct_bind_params(xct_edge_facts(c, bname, append(extra, nn), ps), al_at(b, 1), avs)
+        ex = xav_list_fold(
+            (lambda acc, k: (acc if al_truthy(xct_fact_redef_p(ps, k)) else cons(k, acc))),
+            None,
+            extra
+        )
+        c1 = xct_bind_params(xct_edge_facts(c, bname, append(ex, nn), ps), al_at(b, 1), avs)
         reach = c1.get("reach")
         if (bname in reach):
             return c1

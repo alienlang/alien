@@ -1556,7 +1556,7 @@ def xae_mod_rw_expr(expr, lex, env):
             elif al_equal(hn, "module"):
                 return xae_raise("Module error: module must be at top level")
             elif al_equal(hn, "import"):
-                return xae_raise("Module error: import must be at top level")
+                return xae_raise("Module error: (import ...) is only allowed at top level or inside (module ...)")
             elif ((al_equal(hn, "let") or al_equal(hn, "par-let") or al_equal(hn, "let*")) and
                 pairp(args) and
                 al_truthy(xae_mod_bnds_pair_list_p(head(args)))):

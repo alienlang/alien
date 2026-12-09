@@ -165,26 +165,30 @@ pub fn xal_kind_avalfree_p(k: Val, smap: Val, dmap: Val) -> Val {
 }
 
 /// Checks whether `eq`, `equal` or a numeric comparison is faithfully modelled by Lean's relation on a kind; `equal`
-/// on lists/structs/ADTs is excluded (unchecked elements and payloads can make it non-reflexive, V-01/V-05).
+/// on lists/structs/ADTs is excluded (unchecked elements and payloads can make it non-reflexive, V-01/V-05), except a
+/// newtype over an `i64`, `str` or `bool` base (`xal-t21a-nt-cmp-kind-p`).
 pub fn xal_comparison_kind_p(op: Val, kind: Val, tenv: Val) -> Val {
     let __xar_case_k = op;
     if __xar_case_k == sym("eq") {
         al_eq(kind, sym("bool"))
     } else if __xar_case_k == sym("equal") {
-        if (al_eq(kind, sym("int")) ||
-                al_eq(kind, sym("str")) ||
-                al_eq(kind, sym("bool")) ||
-                al_eq(kind, sym("i64vec")) ||
-                al_eq(kind, sym("i32vec")) ||
-                al_eq(kind, sym("u8vec"))) {
-            if al_truthy(&(xal_kind_decidable_eq_p(kind, xal_tenv_smap(tenv), xal_tenv_dmap(tenv)))) {
-                xal_kind_avalfree_p(kind, xal_tenv_smap(tenv), xal_tenv_dmap(tenv))
+        al_or(
+            if (al_eq(kind, sym("int")) ||
+                    al_eq(kind, sym("str")) ||
+                    al_eq(kind, sym("bool")) ||
+                    al_eq(kind, sym("i64vec")) ||
+                    al_eq(kind, sym("i32vec")) ||
+                    al_eq(kind, sym("u8vec"))) {
+                if al_truthy(&(xal_kind_decidable_eq_p(kind, xal_tenv_smap(tenv), xal_tenv_dmap(tenv)))) {
+                    xal_kind_avalfree_p(kind, xal_tenv_smap(tenv), xal_tenv_dmap(tenv))
+                } else {
+                    None
+                }
             } else {
                 None
-            }
-        } else {
-            None
-        }
+            },
+            || xal_t21a_nt_cmp_kind_p(sym("equal"), kind, tenv)
+        )
     } else {
         al_eq(kind, sym("int"))
     }
@@ -1416,11 +1420,22 @@ pub fn xal_contract_prop(expr: Val, vt: Val, tsigs: Val, tenv: Val) -> Val {
                             || (if (head(r0) == head(r1)) { xal_comparison_kind_p(hd, head(r0), tenv) } else { None })
                         )
                     } else {
-                        xal_int_operand_pair_ok_p(head(r0), head(r1), xal_fx_cmp_op_p(hd))
+                        al_or(
+                            xal_int_operand_pair_ok_p(head(r0), head(r1), xal_fx_cmp_op_p(hd)),
+                            || (if (head(r0) == head(r1)) { xal_t21a_nt_cmp_kind_p(hd, head(r0), tenv) } else { None })
+                        )
                     }))) {
                     let is_fx = xal_fx_cmp_op_p(hd);
-                    let s0 = (if al_truthy(&(is_fx)) { concat("(aFxWrap ", tail(r0), ")") } else { tail(r0) });
-                    let s1 = (if al_truthy(&(is_fx)) { concat("(aFxWrap ", tail(r1), ")") } else { tail(r1) });
+                    let s0 = if al_truthy(&(is_fx)) {
+                        concat("(aFxWrap ", tail(r0), ")")
+                    } else {
+                        xal_t21a_nt_cmp_term(head(r0), tail(r0), tenv)
+                    };
+                    let s1 = if al_truthy(&(is_fx)) {
+                        concat("(aFxWrap ", tail(r1), ")")
+                    } else {
+                        xal_t21a_nt_cmp_term(head(r1), tail(r1), tenv)
+                    };
                     concat(s0, " ", cop, " ", s1)
                 } else {
                     None

@@ -131,6 +131,14 @@ typedef struct {
     uint32_t  *list_ht;      /* old list_id index */
     uint32_t   list_cap;
     AmExecCtx *ctx;
+    /* Flat pre-order traversal of nn[], populated by v_assign / v_renumber.
+     * Lets rec_emit's step 1 (v_create), step 4 (v_children) and step 5
+     * (rec_sort_ids memcpy) walk the new tree as a dense array (one cache-
+     * line load per node) instead of re-driving rec_preorder every time. */
+    uint32_t  *pre_order;
+    uint32_t   matched_count;   /* # of new nodes that matched an old node */
+    uint32_t   total_lazy;      /* # of AM_VIEW_LAZY_LIST nodes in nn[] */
+    uint32_t   total_scroll;    /* # of AM_VIEW_SCROLL_VIEW nodes in nn[] */
 } Rec;
 
 static uint64_t ident_hash(const AmTNode *n) {
@@ -265,6 +273,17 @@ static int rec_match_children(Rec *R, uint32_t oi, uint32_t ni, uint32_t depth) 
         uint32_t np = 0;
         for (uint32_t i = 0; i < ncount; ++i) {
             uint32_t c = nfirst + i;
+            if (i < ocount) {
+                uint32_t oc = ofirst + i;
+                if (R->old_to_new[oc] == 0U && match_ident_eq(R->ob, &R->on[oc], R->nb, &R->nn[c])) {
+                    R->old_to_new[oc] = c + 1U;
+                    R->nn[c].match = oc + 1U;
+                    pairs[2U * np] = oc;
+                    pairs[2U * np + 1U] = c;
+                    np += 1U;
+                    continue;
+                }
+            }
             for (uint32_t j = 0; j < ocount; ++j) {
                 uint32_t oc = ofirst + j;
                 if (R->old_to_new[oc] != 0U) continue;
@@ -282,6 +301,28 @@ static int rec_match_children(Rec *R, uint32_t oi, uint32_t ni, uint32_t depth) 
             if (rc != AM_OK) return rc;
         }
         return AM_OK;
+    }
+    /* Positional O(N) fast path for large containers (> 6 children): avoids hash-table
+     * scratch allocation & memset when every child matches at the same index. */
+    if (ocount == ncount) {
+        bool all_pos = true;
+        for (uint32_t i = 0; i < ncount; ++i) {
+            if (!match_ident_eq(R->ob, &R->on[ofirst + i], R->nb, &R->nn[nfirst + i])) {
+                all_pos = false;
+                break;
+            }
+        }
+        if (all_pos) {
+            for (uint32_t i = 0; i < ncount; ++i) {
+                R->old_to_new[ofirst + i] = nfirst + i + 1U;
+                R->nn[nfirst + i].match = ofirst + i + 1U;
+            }
+            for (uint32_t i = 0; i < ncount; ++i) {
+                int rc = rec_match_children(R, ofirst + i, nfirst + i, depth + 1U);
+                if (rc != AM_OK) return rc;
+            }
+            return AM_OK;
+        }
     }
     AmArena *s = &R->app->scratch;
     size_t mark = s->used;
@@ -450,21 +491,35 @@ static int rec_postorder(Rec *R, uint8_t *tb, RecVisit fn, void *arg) {
 /* ========================================================================= */
 
 typedef struct {
-    bool     full;
-    uint32_t next_id;
-    uint32_t count;
+    bool      full;
+    uint32_t  next_id;
+    uint32_t  count;
+    uint32_t  matched_count;
+    uint32_t  total_lazy;
+    uint32_t  total_scroll;
+    uint32_t *pre_order;    /* [0..count-1] filled with the visited idx */
 } AssignArg;
 
 static int v_assign(Rec *R, uint32_t idx, void *arg) {
     AssignArg *a = (AssignArg *)arg;
     AmTNode *n = &R->nn[idx];
+    if (a->pre_order != NULL) {
+        if (a->count >= R->nh->node_count) return AM_ERR_INVALID;
+        a->pre_order[a->count] = idx;
+    }
     a->count += 1U;
     if (!a->full && n->match != 0U) {
         n->node_id = R->on[n->match - 1U].node_id;
+        a->matched_count += 1U;
     } else {
         /* Stop before uint32 wrap can hide exhaustion from the reset check. */
         if (a->next_id >= AM_ROLLOVER_LIMIT) return AM_ERR_EPOCH_EXHAUSTED;
         n->node_id = a->next_id++;
+    }
+    if (n->kind == AM_VIEW_LAZY_LIST) {
+        a->total_lazy += 1U;
+    } else if (n->kind == AM_VIEW_SCROLL_VIEW) {
+        a->total_scroll += 1U;
     }
     return AM_OK;
 }
@@ -487,16 +542,38 @@ static bool tprop_str_eq(const uint8_t *ab, const AmTProp *a, const uint8_t *b, 
 static int rec_finalize(Rec *R, bool full, bool *need_reset) {
     AmApp *app = R->app;
     *need_reset = false;
+    uint32_t N = R->nh->node_count;
+    uint32_t old_n = (R->ob != NULL) ? R->oh->node_count : 0U;
+    size_t po_bytes = 4U * ((size_t)N + 1U);
+    /* Reserve worst-case v_children + am_lis_moves scratch:
+     *   rank: 4*(O->child_count+1) <= 4*(old_n+1)
+     *   opos/tk/out_k/out_ti: 16*cn <= 16*N
+     *   scr: 4*AM_LIS_SCRATCH(cn) = 40*cn + 32 <= 40*N + 32
+     * plus alignment slack across 6 allocations (also covers rec_sort_ids
+     * tmp <= 4*(N+1)+8). Full resets skip both LIS and radix sort, so keeping
+     * pre_order live can never cause an OOM that would have succeeded without it. */
+    size_t lis_reserve = full ? 0U : (56U * (size_t)N + 4U * (size_t)old_n + 136U);
+    size_t po_avail = R->app->scratch.cap - R->app->scratch.used;
+    R->pre_order = (po_bytes <= po_avail && lis_reserve <= po_avail - po_bytes)
+        ? (uint32_t *)am_arena_alloc_raw(&R->app->scratch, po_bytes)
+        : NULL;
     AssignArg a;
     a.full = full;
     a.next_id = full ? 1U : (R->ob != NULL ? R->oh->next_node_id : 1U);
     if (a.next_id == 0U) a.next_id = 1U;
     a.count = 0;
+    a.matched_count = 0;
+    a.total_lazy = 0;
+    a.total_scroll = 0;
+    a.pre_order = R->pre_order;
     int rc = rec_preorder(R, R->nb, v_assign, &a);
     if (rc != AM_OK) return rc;
+    if (a.count != N) return AM_ERR_INVALID;
     R->nh->next_node_id = a.next_id;
     if (a.next_id >= AM_ROLLOVER_LIMIT) *need_reset = true;
-    uint32_t N = R->nh->node_count;
+    R->matched_count = a.matched_count;
+    R->total_lazy = a.total_lazy;
+    R->total_scroll = a.total_scroll;
     for (uint32_t i = 0; i < N; ++i) {
         AmTNode *n = &R->nn[i];
         const AmTNode *o = (n->match != 0U) ? &R->on[n->match - 1U] : NULL;
@@ -592,12 +669,9 @@ typedef struct {
     bool  full;
 } EmitArg;
 
-static int v_create(Rec *R, uint32_t idx, void *arg) {
-    EmitArg *e = (EmitArg *)arg;
-    const AmTNode *n = &R->nn[idx];
-    if (e->full || n->match == 0U) am_pw_create(e->w, n->node_id, n->kind);
-    return AM_OK;
-}
+/* (v_create was inlined into rec_emit()'s flat pre_order loop; keeping the
+ *  single-call CREATE emission in one place lets the compiler keep ea in
+ *  registers and drops a RecVisit indirect call per node.) */
 
 static int v_remove(Rec *R, uint32_t idx, void *arg) {
     EmitArg *e = (EmitArg *)arg;
@@ -667,6 +741,7 @@ static int v_children(Rec *R, uint32_t idx, void *arg) {
             }
             s->used = mark;
         }
+        if (matched == cn) return AM_OK;
     }
     for (uint32_t i = 0; i < cn; ++i) {
         const AmTNode *c = &R->nn[P->first_child + i];
@@ -697,6 +772,23 @@ static void emit_props(Rec *R, AmPw *w, const AmTNode *n, const AmTNode *o) {
     uint32_t i = 0, j = 0;
     bool tf = n->kind == AM_VIEW_TEXT_FIELD;
     bool emit_text = (n->flags & AM_TN_EMIT_TEXT) != 0U;
+    if (o != NULL && nc == oc && !tf) {
+        _Static_assert(offsetof(AmTProp, prop_id) == 0U &&
+                       offsetof(AmTProp, is_str) == 2U &&
+                       offsetof(AmTProp, _pad) == 3U &&
+                       offsetof(AmTProp, i32) == 4U &&
+                       sizeof(int32_t) == 4U,
+                       "AmTProp first-8B layout must match fast compare");
+        for (; i < nc; ++i) {
+            const AmTProp *a = &np[i];
+            const AmTProp *b = &op[i];
+            if (!a->is_str && am_memcmp(a, b, 8U) == 0) continue;
+            if (a->prop_id != b->prop_id) { j = i; goto prop_merge; }
+            if (!tprop_eq(R->nb, a, R->ob, b)) emit_set(w, R->nb, n->node_id, a);
+        }
+        j = oc;
+    }
+prop_merge:
     while (i < nc || j < oc) {
         uint16_t ni = i < nc ? np[i].prop_id : 0xFFFFU;
         uint16_t oj = j < oc ? op[j].prop_id : 0xFFFFU;
@@ -721,6 +813,9 @@ static void emit_props(Rec *R, AmPw *w, const AmTNode *n, const AmTNode *o) {
     const AmTBind *nb = am_tree_binds(R->nb, n);
     const AmTBind *ob = o != NULL ? am_tree_binds(R->ob, o) : NULL;
     uint32_t nbc = n->bind_count, obc = o != NULL ? o->bind_count : 0U;
+    if (o != NULL && nbc == obc && (nbc == 0U || am_memcmp(nb, ob, (size_t)nbc * sizeof(AmTBind)) == 0)) {
+        return;
+    }
     i = 0;
     j = 0;
     while (i < nbc || j < obc) {
@@ -747,35 +842,41 @@ static bool list_window_changed(const AmTNode *n, const AmTNode *o) {
            n->scroll_gen != o->scroll_gen || n->jump_seq != o->jump_seq || n->h != o->h;
 }
 
-typedef struct {
-    Rec     *R;
-    uint32_t pos;
-} OrderArg;
-
-static int v_order(Rec *R, uint32_t idx, void *arg) {
-    OrderArg *a = (OrderArg *)arg;
-    R->order[a->pos++] = idx;
-    return AM_OK;
-}
-
 /* Builds R->order = new nodes sorted ascending by node_id. Full resets emit
  * IDs in pre-order (already sorted, next_id monotonically increasing), so the
  * sort is skipped. For incremental turns we use an insertion sort below the
  * 32-node threshold and a 4-pass 8-bit LSD radix above it; the 4x1KB bucket
  * clears beat the former 2x256KB (65k-bucket) zero on every tree size,
  * especially the tiny counter / detail-screen views where the 512KB memset
- * previously dominated the reconcile step. */
+ * previously dominated the reconcile step.
+ * The initial pre-order seed is cached in R->pre_order by rec_finalize /
+ * v_renumber, so we memcpy it instead of re-driving rec_preorder+v_order. */
+typedef struct { uint32_t *order; uint32_t count; } OrderArg;
+static int v_order_fill(Rec *R, uint32_t idx, void *arg) {
+    OrderArg *o = (OrderArg *)arg;
+    if (o->count >= R->nh->node_count) return AM_ERR_INVALID;
+    o->order[o->count++] = idx;
+    return AM_OK;
+}
+
 static int rec_sort_ids(Rec *R, bool full) {
     uint32_t N = R->nh->node_count;
     AmArena *s = &R->app->scratch;
-    R->order = (uint32_t *)am_arena_alloc_raw(s, 4U * (size_t)(N + 1U));
-    if (R->order == NULL) return AM_ERR_OOM;
-    OrderArg oa;
-    oa.R = R;
-    oa.pos = 0;
-    int rc = rec_preorder(R, R->nb, v_order, &oa);
-    if (rc != AM_OK) return rc;
-    if (oa.pos != N) return AM_ERR_INVALID;
+    /* Step 5 is the final consumer of R->pre_order (retry-with-full re-runs
+     * rec_finalize); sorting it in place avoids a second N-word allocation
+     * and preserves exact tight-scratch headroom on full, recovery & diff. */
+    if (R->pre_order != NULL) {
+        R->order = R->pre_order;
+    } else {
+        R->order = (uint32_t *)am_arena_alloc_raw(s, 4U * ((size_t)N + 1U));
+        if (R->order == NULL) return AM_ERR_OOM;
+        OrderArg oa;
+        oa.order = R->order;
+        oa.count = 0;
+        int rc = rec_preorder(R, R->nb, v_order_fill, &oa);
+        if (rc != AM_OK) return rc;
+        if (oa.count != N) return AM_ERR_INVALID;
+    }
     if (full || N < 2U) return AM_OK;
     AmTNode *nn = R->nn;
     bool sorted = true;
@@ -803,7 +904,7 @@ static int rec_sort_ids(Rec *R, bool full) {
         return AM_OK;
     }
     size_t mark = s->used;
-    uint32_t *tmp = (uint32_t *)am_arena_alloc_raw(s, 4U * (size_t)(N + 1U));
+    uint32_t *tmp = (uint32_t *)am_arena_alloc_raw(s, 4U * ((size_t)N + 1U));
     if (tmp == NULL) return AM_ERR_OOM;
     uint32_t cnt[257];
     uint32_t *src = R->order;
@@ -848,6 +949,13 @@ static bool present_changed(const Rec *R) {
     return false;
 }
 
+static int v_create_fallback(Rec *R, uint32_t idx, void *arg) {
+    EmitArg *e = (EmitArg *)arg;
+    const AmTNode *n = &R->nn[idx];
+    if (e->full || n->match == 0U) am_pw_create(e->w, n->node_id, n->kind);
+    return AM_OK;
+}
+
 static int rec_emit(Rec *R, AmPw *w, bool full) {
     EmitArg ea;
     ea.w = w;
@@ -855,9 +963,28 @@ static int rec_emit(Rec *R, AmPw *w, bool full) {
     AmArena *s = &R->app->scratch;
     size_t mark = s->used;
     bool has_old = !full && R->ob != NULL;
+    uint32_t N = R->nh->node_count;
+    const uint32_t *po = R->pre_order;
     int rc;
-    /* 1. CREATE (pre-order) */
-    if ((rc = rec_preorder(R, R->nb, v_create, &ea)) != AM_OK) return rc;
+    /* 1. CREATE (pre-order). O(1) skip when every new node matched an old one;
+     * otherwise walk the flat pre-order buffer (falling back to rec_preorder
+     * when tight scratch omitted pre_order). */
+    if (po != NULL) {
+        if (full) {
+            for (uint32_t k = 0; k < N; ++k) {
+                const AmTNode *n = &R->nn[po[k]];
+                am_pw_create(w, n->node_id, n->kind);
+            }
+        } else if (R->matched_count != N) {
+            for (uint32_t k = 0; k < N; ++k) {
+                uint32_t idx = po[k];
+                const AmTNode *n = &R->nn[idx];
+                if (n->match == 0U) am_pw_create(w, n->node_id, n->kind);
+            }
+        }
+    } else if (full || R->matched_count != N) {
+        if ((rc = rec_preorder(R, R->nb, v_create_fallback, &ea)) != AM_OK) return rc;
+    }
     /* 2. SET_ROOT, PRESENT_STACK */
     uint32_t new_root = R->nh->main_root ? R->nn[R->nh->main_root - 1U].node_id : 0U;
     uint32_t old_root = (has_old && R->oh->main_root) ? R->on[R->oh->main_root - 1U].node_id : 0U;
@@ -870,21 +997,51 @@ static int rec_emit(Rec *R, AmPw *w, bool full) {
                                 np[i].title_len ? R->nb + np[i].title_off : R->nb, np[i].title_len);
         }
     }
-    /* 3. REMOVE_CHILD then DESTROY (post-order over the committed tree) */
-    if (has_old) {
+    /* 3. REMOVE_CHILD then DESTROY (post-order over the committed tree). O(1)
+     * skip BOTH passes when every old node matched a new one: v_remove and
+     * v_destroy both gate on R->old_to_new[idx] == 0U, so no ops fire. */
+    if (has_old && R->matched_count != R->oh->node_count) {
         if ((rc = rec_postorder(R, R->ob, v_remove, &ea)) != AM_OK) return rc;
         if ((rc = rec_postorder(R, R->ob, v_destroy, &ea)) != AM_OK) return rc;
     }
-    /* 4. per parent pre-order: MOVE_CHILD (LIS), INSERT_CHILD ascending */
-    if ((rc = rec_preorder(R, R->nb, v_children, &ea)) != AM_OK) return rc;
-    /* 5-7. ascending node_id */
+    /* 4. per parent pre-order: MOVE_CHILD (LIS), INSERT_CHILD ascending.
+     * Iterate flat pre_order and skip leaves (v_children is a no-op when
+     * child_count == 0; a leaf-heavy tree saves one call per leaf). */
+    if (po != NULL) {
+        for (uint32_t k = 0; k < N; ++k) {
+            uint32_t idx = po[k];
+            const AmTNode *P = &R->nn[idx];
+            uint32_t cn = P->child_count;
+            if (cn == 0U) continue;
+            /* Fast path: matched parent whose children all matched in strictly increasing order
+             * produces 0 MOVE_CHILD and 0 INSERT_CHILD ops (skip v_children call + LIS). */
+            if (!full && P->match != 0U) {
+                uint32_t prev_m = 0;
+                bool ok = true;
+                for (uint32_t ci = 0; ci < cn; ++ci) {
+                    uint32_t mi = R->nn[P->first_child + ci].match;
+                    if (mi <= prev_m) { ok = false; break; }
+                    prev_m = mi;
+                }
+                if (ok) {
+                    if (am_ctx_charge_work(R->ctx, (int64_t)cn) != AM_OK) return AM_ERR_FUEL;
+                    continue;
+                }
+            }
+            if ((rc = v_children(R, idx, &ea)) != AM_OK) return rc;
+        }
+    } else {
+        if ((rc = rec_preorder(R, R->nb, v_children, &ea)) != AM_OK) return rc;
+    }
+    /* 5-7. ascending node_id (reuses R->pre_order inside rec_sort_ids). */
     if ((rc = rec_sort_ids(R, full)) != AM_OK) return rc;
-    uint32_t N = R->nh->node_count;
     if (am_ctx_charge_work(R->ctx, 3 * (int64_t)N) != AM_OK) return AM_ERR_FUEL;
     for (uint32_t k = 0; k < N; ++k) {
         const AmTNode *n = &R->nn[R->order[k]];
         const AmTNode *o = (!full && n->match != 0U) ? &R->on[n->match - 1U] : NULL;
-        emit_props(R, w, n, o);
+        if (o == NULL || (n->prop_count | o->prop_count | n->bind_count | o->bind_count) != 0U) {
+            emit_props(R, w, n, o);
+        }
     }
     for (uint32_t k = 0; k < N; ++k) {
         const AmTNode *n = &R->nn[R->order[k]];
@@ -893,23 +1050,27 @@ static int rec_emit(Rec *R, AmPw *w, bool full) {
             am_pw_frame(w, n->node_id, n->x, n->y, n->w, n->h);
         }
     }
-    for (uint32_t k = 0; k < N; ++k) {
-        const AmTNode *n = &R->nn[R->order[k]];
-        const AmTNode *o = (!full && n->match != 0U) ? &R->on[n->match - 1U] : NULL;
-        if (n->kind == AM_VIEW_LAZY_LIST) {
-            if (o == NULL || list_window_changed(n, o)) {
-                am_pw_list_window(w, n->node_id, n->list_id, n->total_items, n->first_idx, n->end_idx,
-                                  n->item_h, n->content_h, (int64_t)n->first_idx * n->item_h,
-                                  n->eff_scroll, n->scroll_gen, n->jump_seq);
-            }
-            if (!full && (n->flags & AM_TN_NEW_JUMP) != 0U) {
-                am_pw_scroll_to(w, n->node_id, n->eff_scroll, n->jump_seq);
-            }
-        } else if (n->kind == AM_VIEW_SCROLL_VIEW) {
-            if (full) {
-                am_pw_scroll_restore(w, n->node_id, n->eff_scroll, n->jump_seq);
-            } else if ((n->flags & AM_TN_NEW_JUMP) != 0U) {
-                am_pw_scroll_to(w, n->node_id, n->eff_scroll, n->jump_seq);
+    /* 7. LAZY_LIST / SCROLL_VIEW emissions. Skip the entire O(N) scan when the
+     * staged tree contains neither view kind (common for counter / chat UIs). */
+    if (R->total_lazy != 0U || R->total_scroll != 0U) {
+        for (uint32_t k = 0; k < N; ++k) {
+            const AmTNode *n = &R->nn[R->order[k]];
+            const AmTNode *o = (!full && n->match != 0U) ? &R->on[n->match - 1U] : NULL;
+            if (n->kind == AM_VIEW_LAZY_LIST) {
+                if (o == NULL || list_window_changed(n, o)) {
+                    am_pw_list_window(w, n->node_id, n->list_id, n->total_items, n->first_idx, n->end_idx,
+                                      n->item_h, n->content_h, (int64_t)n->first_idx * n->item_h,
+                                      n->eff_scroll, n->scroll_gen, n->jump_seq);
+                }
+                if (!full && (n->flags & AM_TN_NEW_JUMP) != 0U) {
+                    am_pw_scroll_to(w, n->node_id, n->eff_scroll, n->jump_seq);
+                }
+            } else if (n->kind == AM_VIEW_SCROLL_VIEW) {
+                if (full) {
+                    am_pw_scroll_restore(w, n->node_id, n->eff_scroll, n->jump_seq);
+                } else if ((n->flags & AM_TN_NEW_JUMP) != 0U) {
+                    am_pw_scroll_to(w, n->node_id, n->eff_scroll, n->jump_seq);
+                }
             }
         }
     }
@@ -1021,6 +1182,7 @@ int am_reconcile_emit(AmApp *app) {
         return AM_ERR_FRAME_LIMIT;
     }
 
+    size_t finalize_mark = app->scratch.used;
     AmPw w;
     bool full = want_full;
     if (!full) {
@@ -1036,6 +1198,10 @@ int am_reconcile_emit(AmApp *app) {
         }
     }
     if (full) {
+        /* Release any pre_order cached by the incremental attempt so retry-to-full
+         * never leaks scratch bytes ahead of rec_finalize(true) / rec_sort_ids. */
+        app->scratch.used = finalize_mark;
+        R.pre_order = NULL;
         if (app->next_view_epoch >= AM_ROLLOVER_LIMIT) return AM_ERR_EPOCH_EXHAUSTED;
         if ((rc = rec_finalize(&R, true, &need_reset)) != AM_OK) return rc;
         am_pw_begin(&w, app->patch_buf, app->cfg.patch_buf_bytes, false);
@@ -1058,29 +1224,42 @@ int am_reconcile_emit(AmApp *app) {
 }
 
 typedef struct {
-    uint32_t next;
+    uint32_t  next;
+    uint32_t  count;
+    uint32_t  total_lazy;
+    uint32_t  total_scroll;
+    uint32_t *pre_order;
 } RenumArg;
 
 static int v_renumber(Rec *R, uint32_t idx, void *arg) {
     RenumArg *a = (RenumArg *)arg;
     AmTNode *n = &R->nn[idx];
+    if (a->pre_order != NULL) {
+        if (a->count >= R->nh->node_count) return AM_ERR_INVALID;
+        a->pre_order[a->count] = idx;
+    }
+    a->count += 1U;
     n->node_id = a->next++;
     n->match = 0;
     n->flags &= (uint8_t)~(AM_TN_NEW_JUMP | AM_TN_GEN_BUMP);
     if (n->kind == AM_VIEW_LAZY_LIST) {
         n->scroll_gen = 0;
         n->last_sample_seq = 0;
+        a->total_lazy += 1U;
     } else if (n->kind == AM_VIEW_TEXT_FIELD) {
         n->text_rev = 1U;
         n->last_host_rev = 0U;
         n->flags |= AM_TN_EMIT_TEXT;
         AmTProp *rp = am_tree_find_prop(R->nb, n, AM_PROP_TEXT_REV);
         if (rp != NULL) rp->i32 = 1;
+    } else if (n->kind == AM_VIEW_SCROLL_VIEW) {
+        a->total_scroll += 1U;
     }
     return AM_OK;
 }
 
 int am_reconcile_recovery(AmApp *app) {
+    if (app->next_view_epoch >= AM_ROLLOVER_LIMIT) return AM_ERR_EPOCH_EXHAUSTED;
     uint8_t *src = app->tree_buf[app->tree_active];
     uint8_t *dst = app->tree_buf[1U - app->tree_active];
     AmTreeHdr *sh = am_tree_hdr(src);
@@ -1092,11 +1271,25 @@ int am_reconcile_recovery(AmApp *app) {
     am_arena_reset(&app->scratch);
     Rec R;
     rec_setup(&R, app, NULL, dst);
+    size_t po_bytes = 4U * ((size_t)sh->node_count + 1U);
+    size_t po_avail = app->scratch.cap - app->scratch.used;
+    /* Recovery always runs full=true (no LIS or radix sort in rec_emit). */
+    R.pre_order = (po_bytes <= po_avail)
+        ? (uint32_t *)am_arena_alloc_raw(&app->scratch, po_bytes)
+        : NULL;
     RenumArg ra;
     ra.next = 1U;
+    ra.count = 0;
+    ra.total_lazy = 0;
+    ra.total_scroll = 0;
+    ra.pre_order = R.pre_order;
     int rc = rec_preorder(&R, dst, v_renumber, &ra);
     if (rc != AM_OK) return rc;
+    if (ra.count != sh->node_count) return AM_ERR_INVALID;
     R.nh->next_node_id = ra.next;
+    R.matched_count = 0;
+    R.total_lazy = ra.total_lazy;
+    R.total_scroll = ra.total_scroll;
     AmPw w;
     am_pw_begin(&w, app->patch_buf, app->cfg.patch_buf_bytes, false);
     int64_t saved_work = app->ctx.work;

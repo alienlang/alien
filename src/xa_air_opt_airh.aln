@@ -223,7 +223,7 @@
          (equal rtn "rt_b_bytes_skip_ws") (equal rtn "rt_b_bytes_scan_atom")
          (equal rtn "rt_b_bytes_find_byte") (xa-word-rt-fixres-p rtn) (equal rtn "rt_b_bytes_crc32c") (equal rtn "rt_b_i64_vec_count_distinct_sel")
          (equal rtn "rt_b_bytes_find_json_special") (equal rtn "rt_b_bytes_skip_json_ws")
-         (equal rtn "rt_b_bytes_find_byte_in") (equal rtn "rt_b_bytes_find_non_ascii")
+         (equal rtn "rt_b_bytes_find_byte_in") (equal rtn "rt_b_bytes_find_non_ascii") (equal rtn "rt_b_bytes_find_html_special")
          (equal rtn "rt_ffi_read_u8") (equal rtn "rt_ffi_read_i64_fx") (equal rtn "rt_ffi_read_i32") (equal rtn "rt_ffi_read_u32") (equal rtn "rt_ffi_read_u32_be") (equal rtn "rt_ffi_memcpy") (equal rtn "rt_ffi_memset")
          (equal rtn "rt_ffi_find_json_special") (equal rtn "rt_ffi_skip_json_ws") (equal rtn "rt_ffi_copy_at")
          (equal rtn "rt_ffi_scan_copy_json_str") (equal rtn "rt_ffi_parse_i64_to") (equal rtn "rt_ffi_read_leb128_to") (equal rtn "rt_ffi_read_zigzag_to") (equal rtn "rt_ffi_read_zigzag_array")
@@ -246,7 +246,9 @@
      (list "kind" "f32-vec"))
     ((or (equal rtn "rt_b_u8_vec_make") (equal rtn "rt_b_u8_vec_from_list") (equal rtn "rt_b_fd_mmap_read_u8")
          (equal rtn "rt_b_u8_vec_set") (equal rtn "rt_fbip_u8_vec_set") (equal rtn "rt_b_i32_vec_mask_range")
-         (equal rtn "rt_b_u8_vec_copy_str") (equal rtn "rt_fbip_u8_vec_copy_str") (equal rtn "rt_b_f64_vec_mask_filter"))
+         (equal rtn "rt_b_u8_vec_copy_str") (equal rtn "rt_fbip_u8_vec_copy_str") (equal rtn "rt_b_f64_vec_mask_filter")
+         (equal rtn "rt_b_u8_vec_copy_str_2d") (equal rtn "rt_fbip_u8_vec_copy_str_2d")
+         (equal rtn "rt_b_u8_vec_blit_2d") (equal rtn "rt_fbip_u8_vec_blit_2d"))
      (list "kind" "u8-vec"))
     ((or (equal rtn "rt_b_make_map") (equal rtn "rt_b_map_put")
          (equal rtn "rt_fbip_map_put") (equal rtn "rt_b_map_from_pairs")
@@ -2827,20 +2829,32 @@
     (if (fx= (map-len targets) 0) funcs
       (xa-air-opt-h-known-clo-fns funcs targets nil))))
 
-;; Specialize known scalar calls, local closures, IPA HOFs, inlining, and IPA return-value SROA. This is the x86-64 `-O2`
-;; M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls (dropping inlined frames from backtraces).
+;; Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion.
+;; This is the x86-64 `-O2` M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls.
 (def xa-air-opt-h-inline-m4b-fns (funcs data-kinds)
-  (xa-air-ipa-ret-sroa (xa-air-opt-h-inline-local-fns (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns (xa-air-opt-h-known-clo-local funcs) data-kinds) data-kinds) data-kinds) data-kinds))
+  (xa-air-w13b-promote-mod
+    (xa-air-ipa-ret-sroa
+      (xa-air-opt-h-inline-local-fns
+        (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns (xa-air-opt-h-known-clo-local funcs) data-kinds) data-kinds)
+        data-kinds)
+      data-kinds)
+    data-kinds))
 
-;; Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, and IPA return-value SROA), sharing immutable data.
-;; Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an inlined callee never keeps a
-;; non-tail direct call, and every frame a runtime backtrace walks through such a call is still there.
+;; Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion),
+;; sharing immutable data. Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an
+;; inlined callee never keeps a non-tail direct call, and every frame a runtime backtrace walks through stays intact.
 (def xa-air-opt-h-inline-mod (hmod)
   (if (not (and (pairp hmod) (eq (car hmod) 'air-mod)))
     hmod
     (let* ((funcs (xa-air-mod-funcs hmod))
            (data-kinds (put (xa-air-opt-h-inline-build-data-kinds (xa-air-mod-data hmod) (map)) 'keep-frames t))
-           (nfuns (xa-air-ipa-ret-sroa (xa-air-opt-h-inline-local-fns (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns funcs data-kinds) data-kinds) data-kinds) data-kinds)))
+           (nfuns (xa-air-w13b-promote-mod
+                    (xa-air-ipa-ret-sroa
+                      (xa-air-opt-h-inline-local-fns
+                        (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns funcs data-kinds) data-kinds)
+                        data-kinds)
+                      data-kinds)
+                    data-kinds)))
       (if (eq nfuns funcs)
         hmod
         (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) nfuns (xa-air-mod-attrs hmod))))))
@@ -2946,11 +2960,12 @@
     ((not (eq (xa-air-blk-term (vec-ref old b)) (xa-air-blk-term (vec-ref new b)))) t)
     (t (xa-air-opt-h-term-folded-p old new (fx+ b 1) nb))))
 
-;; Applies the per-function AIR-H optimization pipeline across a module's function list.
-(def xa-air-opt-h-fns-loop (fns literals acc)
+;; Applies the per-function AIR-H optimization pipeline across a module's function list: the same SROA, box
+;; forwarding (with the H-to-L data kinds `dk`) and tag threading as native lowering (`xa-air-opt-h-fn-dk`).
+(def xa-air-opt-h-fns-loop (fns literals dk acc)
   (if (null fns)
     (reverse acc)
-    (xa-air-opt-h-fns-loop (cdr fns) literals (cons (xa-air-opt-h-fn-with-literals (xa-air-opt-sroa-fn (car fns)) literals) acc))))
+    (xa-air-opt-h-fns-loop (cdr fns) literals dk (cons (xa-air-opt-h-fn-dk-lit (car fns) dk literals) acc))))
 
 ;; Runs the AIR-H module optimization pipeline: optional inlining, per-function passes, a second inline+cfold
 ;; round so freshly-folded constants (such as devirted tailcalls now returning a `h.const (data vec_N)` leaf
@@ -2961,11 +2976,14 @@
     (let* ((kinds (xa-air-opt-h-inline-build-data-kinds (xa-air-mod-data hmod) (map)))
            (literals (get kinds 'literal-vecs))
            (hmod1 (if no-inline-p hmod (xa-air-opt-h-inline-mod hmod)))
-           (fns1 (xa-air-opt-h-fns-loop (xa-air-mod-funcs hmod1) literals nil))
+           (fns1 (xa-air-opt-h-fns-loop (xa-air-mod-funcs hmod1) literals
+                   (xa-air-h2l-build-data-kinds (xa-air-mod-data hmod1) (map)) nil))
            (hmod2 (if no-inline-p hmod1
                     (xa-air-opt-h-inline-mod
                       (xa-air-mk-mod (xa-air-mod-name hmod1) (xa-air-mod-data hmod1) fns1 (xa-air-mod-attrs hmod1)))))
-           (fns2 (if no-inline-p fns1 (xa-air-opt-h-fns-loop (xa-air-mod-funcs hmod2) literals nil)))
+           (fns2 (if no-inline-p fns1
+                   (xa-air-opt-h-fns-loop (xa-air-mod-funcs hmod2) literals
+                     (xa-air-h2l-build-data-kinds (xa-air-mod-data hmod2) (map)) nil)))
            (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs hmod2) "privileged"))
            (fns (xa-air-l-fix-effects-opts fns2 priv-p)))
       (xa-air-ok (xa-air-mk-mod (xa-air-mod-name hmod2) (xa-air-mod-data hmod2) fns (xa-air-mod-attrs hmod2))))))

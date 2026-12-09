@@ -35,7 +35,7 @@
  *   DS_MOE_GU_W4 x packed_gu scales_gu ids inter T I D E K   split-K W4A16 expert gate / up + SiLU for few tokens
  *
  * RT_DS_PTX is generated from the CUDA C reference source kept in the `#if 0` block below
- * (nvcc 12.8 -std=c++17 -arch=sm_80 -ptx -O3, ".version" pinned to 7.0; tools/scripts/verify_ptx_repro.py reproduces
+ * (nvcc 12.8 -std=c++17 -arch=sm_80 -ptx -O3, ".version" pinned to 7.0; tools/scripts/verify-ptx-repro.aln reproduces
  * it; ptxas -arch=sm_80/sm_90 -v: 0 bytes stack frame, 0 spill stores, 0 spill loads for every entry).
  * ------------------------------------------------------------------------- */
 

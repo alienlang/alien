@@ -340,6 +340,11 @@ public final class AlienTouchHost implements AutoCloseable {
         }
     }
 
+    /** Dev-only live reload flags mirroring ext/touch/core/am_runtime.h AM_RELOAD_FLAG_*. */
+    public static final int RELOAD_FLAG_DIFF = 1;
+    public static final int RELOAD_FLAG_AUTO_MIGRATE = 2;
+    public static final int RELOAD_FLAG_FORCE_RESET = 4;
+
     /** Dev-only differential hot reload (preserves live views when State schema is unchanged). */
     public int hotReloadDiff(byte[] ambc) {
         return hotReloadDiff(ambc, null);
@@ -352,6 +357,76 @@ public final class AlienTouchHost implements AutoCloseable {
         try {
             byte[] payload = AlienJniBridge.nativeHotReloadDiff(
                 handle, ambc, optViewportAmev, scratchMeta, scratchReceipts);
+            int payloadLen = (payload != null) ? payload.length : 0;
+            scratchMeta[AlienJniBridge.META_PAYLOAD_LEN] = payloadLen;
+            return finishTransactionScratch(payload, payloadLen, committedScaleQ4, hostMeasureEnvGen);
+        } finally {
+            finishTurnCleanup();
+        }
+    }
+
+    /** Dev-only live hot reload supporting diff + structural field-name State auto-migration. */
+    public int hotReloadLive(byte[] ambc, int flags) {
+        return hotReloadLive(ambc, null, flags);
+    }
+
+    public int hotReloadLive(byte[] ambc, byte[] optViewportAmev, int flags) {
+        checkOwnerAndOpen();
+        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
+        turnInProgress = true;
+        try {
+            byte[] payload = AlienJniBridge.nativeHotReloadLive(
+                handle, ambc, optViewportAmev, flags, scratchMeta, scratchReceipts);
+            int payloadLen = (payload != null) ? payload.length : 0;
+            scratchMeta[AlienJniBridge.META_PAYLOAD_LEN] = payloadLen;
+            return finishTransactionScratch(payload, payloadLen, committedScaleQ4, hostMeasureEnvGen);
+        } finally {
+            finishTurnCleanup();
+        }
+    }
+
+    /** Dev-only AMDP v1 delta applicator returning rebuilt full AMBC bytes, or null on error. */
+    public static byte[] applyDeltaAmdp(byte[] baseAmbc, byte[] amdp) {
+        return AlienJniBridge.nativeApplyDeltaAmdp(baseAmbc, amdp);
+    }
+
+    /**
+     * Dev-only AmDevTape: checkpoint the committed State and record every committed
+     * gesture turn (up to 64) so hotReloadReplayTape can re-run them on edited code.
+     */
+    public int startGestureTape() {
+        checkOwnerAndOpen();
+        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
+        return AlienJniBridge.nativeTapeStart(handle);
+    }
+
+    /** Dev-only: stop recording gestures; the recorded tape stays replayable. */
+    public int stopGestureTape() {
+        checkOwnerAndOpen();
+        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
+        return AlienJniBridge.nativeTapeStop(handle);
+    }
+
+    /** Dev-only: number of recorded gesture turns (0 when no tape was started). */
+    public int gestureTapeCount() {
+        checkOwnerAndOpen();
+        if (turnInProgress) return 0;
+        int n = AlienJniBridge.nativeTapeCount(handle);
+        return n < 0 ? 0 : n;
+    }
+
+    /**
+     * Dev-only: replay the checkpoint and recorded gestures through the new AMBC's
+     * update() and apply the final patch; a trapping turn rolls back to the prior frame.
+     * Pass RELOAD_FLAG_DIFF | RELOAD_FLAG_AUTO_MIGRATE to survive State schema edits.
+     */
+    public int hotReloadReplayTape(byte[] ambc, int flags) {
+        checkOwnerAndOpen();
+        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
+        turnInProgress = true;
+        try {
+            byte[] payload = AlienJniBridge.nativeTapeReplayReload(
+                handle, ambc, flags, scratchMeta, scratchReceipts);
             int payloadLen = (payload != null) ? payload.length : 0;
             scratchMeta[AlienJniBridge.META_PAYLOAD_LEN] = payloadLen;
             return finishTransactionScratch(payload, payloadLen, committedScaleQ4, hostMeasureEnvGen);
@@ -1595,6 +1670,167 @@ public final class AlienTouchHost implements AutoCloseable {
             return;
         }
         closeNow();
+    }
+
+    public interface PhysicsFrameListener {
+        void onPhysicsValue(int nodeId, int propKind, int valueFormat, boolean settled, int value);
+    }
+
+    private final int[] animTickScratch = new int[256];
+    private boolean animTickInProgress = false;
+
+    public long startSpringAnimation(int nodeId, int propKind, int valueFormat,
+                                     double pos, double vel, double target,
+                                     double stiffness, double damping) {
+        checkOwnerAndOpen();
+        return AlienJniBridge.nativeAnimStartSpring(handle, nodeId, propKind, valueFormat,
+                pos, vel, target, stiffness, damping);
+    }
+
+    public boolean retargetSpringAnimation(long animHandle, double newTarget) {
+        checkOwnerAndOpen();
+        return AlienJniBridge.nativeAnimRetargetSpring(handle, animHandle, newTarget);
+    }
+
+    public boolean cancelPhysicsAnimation(long animHandle) {
+        checkOwnerAndOpen();
+        return AlienJniBridge.nativeAnimCancel(handle, animHandle);
+    }
+
+    public int activePhysicsAnimations() {
+        checkOwnerAndOpen();
+        return AlienJniBridge.nativeAnimActiveCount(handle);
+    }
+
+    public int tickPhysics(int dtUs, PhysicsFrameListener listener) {
+        checkOwnerAndOpen();
+        if (animTickInProgress) {
+            throw new IllegalStateException("Re-entrant tickPhysics is not permitted");
+        }
+        animTickInProgress = true;
+        try {
+            int n = AlienJniBridge.nativeAnimTick(handle, dtUs, animTickScratch);
+            int maxRecords = animTickScratch.length / 4;
+            if (n < 0) n = 0;
+            if (n > maxRecords) n = maxRecords;
+            if (listener != null) {
+                for (int i = 0; i < n; i++) {
+                    int base = i * 4;
+                    int flags = animTickScratch[base + 2];
+                    listener.onPhysicsValue(
+                            animTickScratch[base],
+                            animTickScratch[base + 1],
+                            flags & 0xFF,
+                            ((flags >>> 8) & 1) != 0,
+                            animTickScratch[base + 3]);
+                }
+            }
+            return n;
+        } finally {
+            animTickInProgress = false;
+        }
+    }
+
+    public static int computeSheetAnchor(int detent, int viewport, int keyboard, int peek, int top) {
+        return AlienJniBridge.nativeSheetAnchor(detent, viewport, keyboard, peek, top);
+    }
+
+    /** Wave 13B: Gated direct single-buffer AMBP apply enforcing universal (epoch, seq) > wm. */
+    public int applyDirectAmbpGated(byte[] ambp) {
+        checkOwnerAndOpen();
+        if (turnInProgress || applyInProgress) return AmProtocol.AM_ERR_BUSY;
+        if (ambp == null || ambp.length < AmProtocol.AM_AMBP_HDR_SIZE) return AmProtocol.AM_ERR_INVALID;
+        long[] epochSeq = new long[2];
+        int rc = AlienJniBridge.nativeAmbsAdmitDirect(handle, ambp, epochSeq);
+        if (rc != AmProtocol.AM_OK) return rc;
+        AlienViewReconciler.ValidatedPatch validated;
+        try {
+            validated = reconciler.validatePatch(ambp, ambp.length, committedScaleQ4);
+        } catch (RuntimeException e) {
+            return AmProtocol.AM_ERR_INVALID;
+        }
+        applyInProgress = true;
+        try {
+            reconciler.applyValidated(validated, backend);
+        } catch (RuntimeException e) {
+            lastApplyError = e;
+            return AmProtocol.AM_ERR_INVALID;
+        } finally {
+            applyInProgress = false;
+        }
+        return AlienJniBridge.nativeAmbsCommitDirect(handle, epochSeq[0], epochSeq[1]);
+    }
+
+    /** Wave 13B: Multi-chunk AMBS v2 transport with envelope-vs-AMBP binding & atomic apply. */
+    public int applyAmbsChunk(byte[] chunk) {
+        checkOwnerAndOpen();
+        if (turnInProgress || applyInProgress) return AmProtocol.AM_ERR_BUSY;
+        if (chunk == null || chunk.length == 0) return AmProtocol.AM_ERR_INVALID;
+        long[] epochSeq = new long[2];
+        int rc = AlienJniBridge.nativeAmbsFeedChunk(handle, chunk, epochSeq);
+        if (rc != AmProtocol.AM_OK) return rc;
+        byte[] bp = AlienJniBridge.nativeAmbsTakeCompleted(handle);
+        if (bp == null) {
+            AlienJniBridge.nativeAmbsAbortInflight(handle);
+            return AmProtocol.AM_ERR_INVALID;
+        }
+        AlienViewReconciler.ValidatedPatch validated;
+        try {
+            validated = reconciler.validatePatch(bp, bp.length, committedScaleQ4);
+        } catch (RuntimeException e) {
+            AlienJniBridge.nativeAmbsAbortInflight(handle);
+            return AmProtocol.AM_ERR_INVALID;
+        }
+        applyInProgress = true;
+        try {
+            reconciler.applyValidated(validated, backend);
+        } catch (RuntimeException e) {
+            lastApplyError = e;
+            AlienJniBridge.nativeAmbsAbortInflight(handle);
+            return AmProtocol.AM_ERR_INVALID;
+        } finally {
+            applyInProgress = false;
+        }
+        return AlienJniBridge.nativeAmbsCommitCompleted(handle, epochSeq[0], epochSeq[1]);
+    }
+
+    /** Wave 14C: Initialize lazy variable-height LazyList (zero AM_SLAB_WIDGET growth). */
+    public int varlistInit(int count, int defaultHeightQ4) {
+        checkOwnerAndOpen();
+        return AlienJniBridge.nativeVarListInit(handle, count, defaultHeightQ4);
+    }
+
+    /** Wave 14C: O(log N) anchored height update; writes [delta, newScrollQ4] into outDeltaScroll. */
+    public int varlistSetHeightAnchored(int itemIdx, int newHeightQ4, int anchorIdx,
+                                        long oldScrollQ4, long viewportHQ4, long[] outDeltaScroll) {
+        checkOwnerAndOpen();
+        return AlienJniBridge.nativeVarListSetHeightAnchored(
+                handle, itemIdx, newHeightQ4, anchorIdx, oldScrollQ4, viewportHQ4, outDeltaScroll);
+    }
+
+    /** Wave 14C: O(log N) visible window query; writes 6 longs into outWindow. */
+    public int varlistWindow(long scrollYQ4, long viewportHQ4, int overscan, long[] outWindow) {
+        checkOwnerAndOpen();
+        return AlienJniBridge.nativeVarListWindow(handle, scrollYQ4, viewportHQ4, overscan, outWindow);
+    }
+
+    /** Wave 14C: Sticky section header lookup; returns 1 (pinned), 0 (none), or <0 (error). */
+    public static int stickyHeader(long[] ids, long[] tops, long[] heights,
+                                   long scrollYQ4, long[] outPinned) {
+        return AlienJniBridge.nativeStickyHeader(ids, tops, heights, scrollYQ4, outPinned);
+    }
+
+    public static long pullStep(long state, int ev, long dragQ4) {
+        return AlienJniBridge.nativePullStep(state, ev, dragQ4);
+    }
+
+    public static long sheetStep(long state, int ev, long yQ4, long velQ4,
+                                 long vpHQ4, long kbQ4, long peekQ4, long topQ4, boolean dismiss) {
+        return AlienJniBridge.nativeSheetStep(state, ev, yQ4, velQ4, vpHQ4, kbQ4, peekQ4, topQ4, dismiss);
+    }
+
+    public static long swipeStep(long state, int ev, long travelQ4, long rowWQ4, long actionWQ4) {
+        return AlienJniBridge.nativeSwipeStep(state, ev, travelQ4, rowWQ4, actionWQ4);
     }
 
     public boolean isClosed() {

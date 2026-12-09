@@ -9340,6 +9340,9 @@ fn xav_air_neg_group_40() -> Vec<Val> {
             vec![0, "xfn_w7c_9"],
             vec![15, 11, "xfn_w7c_9"],
             vec![14, 0, 12, 4],
+            vec![14, 2, 12, 16],
+            vec![22, 2, 13],
+            vec![5, "a", ".Lw7x"],
             vec![11, 12, 16],
             vec![3, 0, 4, 11],
             vec![14, 1, 0, -4],
@@ -11199,7 +11202,9 @@ pub fn xav_air_negative_tests() -> Val {
             xav_air_neg_group_47(),
             xav_air_negative_tests_r67_tc216(),
             xav_air_neg_group_48(),
-            xav_air_neg_group_49()
+            xav_air_neg_group_49(),
+            xav_air_neg_group_50(),
+            xav_air_neg_group_51()
         ],
         None
     )

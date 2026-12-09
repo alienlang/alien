@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 24 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 27 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_gtyp_eff_claim_neg_p/2, xa_gtyp_any_claim_push/3, xa_gtyp_any_claim_pair_bad_p/3, xa_gtyp_eff_cast_bad_at_p/3, xa_gtyp_claim_any_args_bad_p/6, xa_gtyp_inv_args_claim_ok_p/5, xa_gtyp_tvar_push_map/3, xa_gtyp_eff_claim_either_p/2, xa_gtyp_arg_skip_p/3, xa_gtyp_erase_neg_p/2, xa_gtyp_erase_neg_args_p/5, xa_gtyp_any_neg_p/2, xa_gtyp_join_keep_neg/4, xa_gtyp_join_top_keep_neg/3, xa_gtyp_vecref_neg_chk/5, xa_gtyp_nom_at_type/5, xa_gtyp_adt_held_slots/4, xa_gtyp_chk_apply_unk_callee/6, xa_gtyp_any_params/2, xa_gtyp_join_any_claim/3, xa_gtyp_or_refine_mem/3, xa_gtyp_gen_pred_call_p/3, xa_gtyp_chk_any_args/4, xa_gtyp_chk_any_args_loop/4]).
+-export([xa_gtyp_eff_claim_neg_p/2, xa_gtyp_any_claim_push/3, xa_gtyp_any_claim_pair_bad_p/3, xa_gtyp_eff_cast_bad_at_p/3, xa_gtyp_claim_any_args_bad_p/6, xa_gtyp_inv_args_claim_ok_p/5, xa_gtyp_tvar_push_map/3, xa_gtyp_eff_claim_either_p/2, xa_gtyp_arg_skip_p/3, xa_gtyp_erase_neg_p/2, xa_gtyp_erase_neg_args_p/5, xa_gtyp_any_neg_p/2, xa_gtyp_join_keep_neg/4, xa_gtyp_join_top_keep_neg/3, xa_gtyp_vecref_neg_chk/5, xa_gtyp_nom_at_type/5, xa_gtyp_adt_held_slots/5, xa_gtyp_chk_apply_unk_callee/6, xa_gtyp_any_params/2, xa_gtyp_join_any_claim/3, xa_gtyp_join_any_keep/2, xa_gtyp_fold_unk_join/2, xa_gtyp_tp_fn_neg_chk/4, xa_gtyp_or_refine_mem/3, xa_gtyp_gen_pred_call_p/3, xa_gtyp_chk_any_args/4, xa_gtyp_chk_any_args_loop/4]).
 
 %% True when `t0` claims in the NEGATIVE reading: its holder must SUPPLY a value carrying a definite effect contract, so letting it flow into `any` or a bare `fn` hands that obligation to code nothing checks. A bare
 %% nominal name claims through the negative table (`xa-gtyp-nom-negclaim-p`).
@@ -245,7 +245,7 @@ xa_gtyp_nom_at_type(T0, Idx, Tm, St0, Dyn1) ->
     Nt = case ((not (Tm =:= nil orelse Tm =:= [])) andalso
         al_truthy(al_nth(3, Tm)) andalso
         al_truthy(xa_gtyp_nom_negclaim_p(T0, al_car(Dyn1)))) of
-        true -> xa_gtyp_adt_held_slots(al_nth(2, Tm), Idx, St0, nil);
+        true -> xa_gtyp_adt_held_slots(al_nth(2, Tm), Idx, xa_gtyp_tm_own_tmap(Tm), St0, nil);
         false -> nil
     end,
     al_cons(case (Nt =:= nil orelse Nt =:= []) of
@@ -253,31 +253,36 @@ xa_gtyp_nom_at_type(T0, Idx, Tm, St0, Dyn1) ->
     false -> xa_gtyp_mk_or(Nt)
 end, Dyn1).
 
-%% Declared types of slot `idx` over the variants `vars` of an ADT that hold it (nil when none does).
-xa_gtyp_adt_held_slots(Vars, Idx, St0, Acc) ->
+%% Declared types of slot `idx` over the variants `vars` of an ADT that hold it (nil when none does), its own
+%% parameters read through `tmap`.
+xa_gtyp_adt_held_slots(Vars, Idx, Tmap, St0, Acc) ->
     case (Vars =:= nil orelse Vars =:= []) of
         true -> lists:reverse(Acc);
         false -> case (al_null(al_pairp(al_car(Vars))) orelse (xa_list_len(al_cdr(al_car(Vars))) < Idx)) of
-            true -> xa_gtyp_adt_held_slots(al_cdr(Vars), Idx, St0, Acc);
+            true -> xa_gtyp_adt_held_slots(al_cdr(Vars), Idx, Tmap, St0, Acc);
             false -> xa_gtyp_adt_held_slots(
                 al_cdr(Vars),
                 Idx,
+                Tmap,
                 St0,
-                al_cons(xa_gtyp_raw_eval(al_nth((Idx - 1), al_cdr(al_car(Vars))), nil, St0, nil), Acc)
+                al_cons(xa_gtyp_raw_eval(al_nth((Idx - 1), al_cdr(al_car(Vars))), Tmap, St0, nil), Acc)
             )
         end
     end.
 
-%% At `(apply f a1 ... an xs)` with `f` of unknown or bare `fn` type, checks every argument and spread element as one
-%% filling an `any` parameter (`xa-gtyp-chk-apply-claims`): nothing checks what such a callee does with a value owing a
-%% negative effect obligation, so `(apply f (list pure-g))` is refused as `(id-untyped pure-g)` is.
+%% At `(apply f a1 ... an xs)` or `(spawn f xs)` with `f` of unknown or bare `fn` type, or a `functionp`-refined type
+%% parameter, checks every argument and spread element as one filling an `any` parameter (`xa-gtyp-chk-apply-claims`):
+%% nothing checks what such a callee does with a value owing a negative effect obligation, so `(apply f (list
+%% pure-g))` is refused as `(id-untyped pure-g)` is.
 xa_gtyp_chk_apply_unk_callee(Hn, ArgVals, ArgsOrig, Env, State, Dyn) ->
-    case ((Hn =:= "apply") andalso
+    case (((Hn =:= "apply") orelse ((Hn =:= "spawn") andalso (xa_list_len(ArgVals) =:= 2))) andalso
         (is_list(ArgVals) andalso ArgVals =/= []) andalso
         al_pairp(al_cdr(ArgVals)) andalso
         al_truthy(begin
             Ft0 = xa_gtyp_deref(al_car(ArgVals), al_car(Dyn)),
-            ((Ft0 =:= nil orelse Ft0 =:= []) orelse (Ft0 =:= "fn"))
+            ((Ft0 =:= nil orelse Ft0 =:= []) orelse
+                (Ft0 =:= "fn") orelse
+                (xa_gtyp_tp_ref_kind(Ft0) =:= "fn"))
         end)) of
         true ->
             Lo = case (is_list(ArgsOrig) andalso ArgsOrig =/= []) of
@@ -289,6 +294,7 @@ xa_gtyp_chk_apply_unk_callee(Hn, ArgVals, ArgsOrig, Env, State, Dyn) ->
     false -> 1
 end),
             xa_gtyp_chk_apply_claims(
+                Hn,
                 al_cdr(ArgVals),
                 case (is_list(ArgsOrig) andalso ArgsOrig =/= []) of
                     true -> al_cdr(ArgsOrig);
@@ -312,11 +318,44 @@ xa_gtyp_any_params(N, Acc) ->
 %% Join of a gradual `any` with the other branch's type: the claiming side when that side owes an effect obligation (widening it away would drop it), else `any` as before.
 xa_gtyp_join_any_claim(D1, D2, Subst) ->
     case ((D1 =:= nil orelse D1 =:= []) andalso al_truthy(xa_gtyp_eff_claim_neg_p(D2, Subst))) of
-        true -> D2;
+        true -> xa_gtyp_join_any_keep(D2, Subst);
         false -> case ((D2 =:= nil orelse D2 =:= []) andalso al_truthy(xa_gtyp_eff_claim_neg_p(D1, Subst))) of
-            true -> D1;
+            true -> xa_gtyp_join_any_keep(D1, Subst);
             false -> nil
         end
+    end.
+
+%% The claiming side `d` a join with `any` keeps, once message 18 admits the unknown side flowing into it
+%% (`xa-nt-gchk-refined-in`): the joined value may be the unknown one, so `(if c x use2)`, with `use2` taking and
+%% returning a `Port`, must not read `x`'s result as a `Port`. A `d` that also makes a positive effect claim or holds
+%% bottom (`xa-gtyp-eff-cast-bad-p`, a `(Router !pure)` field beside a `Port`-taking one) is refused: keeping it would
+%% cast the unknown side into that claim, and widening it to `any` would drop the obligation.
+xa_gtyp_join_any_keep(D, Subst) ->
+    _R = xa_nt_gchk_refined_in(nil, D, xa_sb_get_val(" ?st0", Subst), Subst),
+    case al_truthy(xa_gtyp_eff_cast_bad_p(D, Subst)) of
+        true -> error(("Type error: a value of type any cannot be joined with " ++ (xa_gtyp_fmt_eval(D, Subst, nil) ++ ", which owes an effect obligation and makes an effect claim (give the unknown side a precise type)")));
+        false -> D
+    end.
+
+%% Result of a fold (`map-fold`, `pfold`) whose initial value or step result `d` meets an unknown other side: `d` when
+%% it owes a negative effect obligation (the join with `any` keeps it, `xa-gtyp-join-any-claim`), `any` when it makes a
+%% positive claim or holds bottom (the unknown side may be returned), else `d`.
+xa_gtyp_fold_unk_join(D, Subst) ->
+    case al_truthy(xa_gtyp_eff_claim_neg_p(D, Subst)) of
+        true -> xa_gtyp_join_any_claim(nil, D, Subst);
+        false -> case al_truthy(xa_gtyp_claim_bot_p([D], Subst)) of
+            true -> nil;
+            false -> D
+        end
+    end.
+
+%% Refuses calling (`funcall`, `apply`, `spawn` or a direct call, named `hn`) the `functionp`-refined type parameter
+%% `ft` once a generic re-check marks it as owing a negative effect obligation: its instance takes a refined newtype or
+%% trusts a pure callback, while neither the arguments nor the result are typed here. Returns t otherwise.
+xa_gtyp_tp_fn_neg_chk(Hn, Ft, State, Subst) ->
+    case al_truthy(xa_gtyp_eff_claim_neg_p(Ft, Subst)) of
+        true -> error(("Type error in " ++ (al_at(State, 0) ++ (": " ++ (Hn ++ (" cannot call functionp-refined type parameter of type " ++ (xa_gtyp_fmt_eval(Ft, Subst, nil) ++ ", whose instance owes an effect obligation (give the parameter a precise function type)")))))));
+        false -> true
     end.
 
 %% Refines a surviving closed-union member under a numeric predicate outcome, matching scalar narrowing: a held
@@ -378,11 +417,13 @@ xa_gtyp_gen_pred_call_p(Hn, Argc, State) ->
         false -> nil
     end.
 
-%% Checks call arguments passed to an all-`any` signature: every actual must owe no negative effect obligation (`xa-gtyp-eff-claim-neg-p`), matching `xa-gtyp-chk-arg-pairs` on expected `nil` slots; a generated struct or ADT predicate is exempt (`xa-gtyp-gen-pred-call-p`).
+%% Checks call arguments passed to an all-`any` signature: every actual must owe no negative effect obligation (`xa-gtyp-eff-claim-neg-p`), matching `xa-gtyp-chk-arg-pairs` on expected `nil` slots, and no function taking a refined newtype may meet the `any` parameter (message 18, `xa-nt-gchk-refined-unk`); a generated struct or ADT predicate is exempt (`xa-gtyp-gen-pred-call-p`).
 xa_gtyp_chk_any_args(Hn, Args, State, Dyn) ->
     case al_truthy(xa_gtyp_gen_pred_call_p(Hn, xa_list_len(Args), State)) of
         true -> Dyn;
-        false -> xa_gtyp_chk_any_args_loop(Hn, Args, State, Dyn)
+        false ->
+            _Nt = xa_nt_gchk_refined_unk(Args, State, Dyn),
+            xa_gtyp_chk_any_args_loop(Hn, Args, State, Dyn)
     end.
 
 %% Worker of `xa-gtyp-chk-any-args` raising the direct call's type error on the first obligated actual.

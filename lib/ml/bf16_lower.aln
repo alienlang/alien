@@ -4,9 +4,10 @@
 ;;; daemon's native CAST verb (CPU, eager CUDA, PLAN_RUN and CUDA Graphs all run the bit-exact kernels of
 ;;; ext/ml/rt_cuda_cast.h) instead of a generated PTX kernel, and builds full RecSys models (DLRM with a
 ;;; 16-bit TBE table, a multi-task MMoE ranker, and a self-attention session ranker) under one precision
-;;; switch: 'f32 is the plain FP32 graph, 'bf16 / 'f16 (aliases of 'bf16-pure / 'f16-pure) keep hidden
-;;; activations in 16-bit with fused paired-u32 epilogues, batched stacked-weight MMoE and fast f32
-;;; LayerNorm, and 'bf16-legacy / 'f16-legacy follow the CR9 per-layer f32 autocast policy. All modes
+;;; switch: 'f32 is the plain FP32 graph (batched stacked-weight MMoE, fast f32 LayerNorm, 2-D flattened session
+;;; projections), 'bf16 / 'f16 (aliases of 'bf16-pure / 'f16-pure) keep hidden activations in 16-bit with fused
+;;; paired-u32 epilogues, batched MMoE and fast f32 LayerNorm, and 'bf16-legacy / 'f16-legacy follow the CR9
+;;; per-layer f32 autocast policy (per-expert MMoE, f64-widened LayerNorm) for attribution parity. All modes
 ;;; compile through ml-plan-compile! / ml-compile-fast and reverse-mode AD differentiates every cast.
 
 (module ml.bf16_lower
@@ -23,8 +24,8 @@
           half-native-node-p half-native-step-p native-cast-node-p half-fold-skips half-views-folded-p half-folded-p half-view-line half-matmul-line
           t-to t-to-bf16 t-to-f16 t-to-f32
           prec-ok-p prec-half-dt prec-pure-p prec-legacy-p prec-linear prec-linear-keep prec-matmul prec-mlp-fwd prec-mlp-fwd-keep
-          dlrm-forward dlrm-loss init-mtml mtml-pack-params mtml-forward-batched mtml-forward mtml-loss
-          init-session session-forward session-loss)
+          dlrm-forward dlrm-loss init-mtml mtml-pack-params mtml-pack-params-dt mtml-forward-batched mtml-forward-unbatched mtml-forward
+          mtml-batched-p mtml-loss init-session session-pack-qkv-params session-forward session-loss)
 
   ;; ---------------------------------------------------------------------------
   ;; CAST lowering decisions
@@ -399,7 +400,8 @@
                          (cons (ten/t-reshape (ten/t-slice all 0 i (fx+ i 1)) (list b 1)) acc))))
 
   ;; Packs per-expert / per-gate / per-tower params of init-mtml into contiguous stacked parameter tensors
-  ;; (experts.{w,b}, gates.{w,b}, towers.{0,1}.{w,b}) so mtml-forward runs with zero weight-concat copies.
+  ;; (experts.{w,b}, gates.{w,b}, towers.{0,1}.{w,b}) preserving dtype (f32, bf16, f16). Re-packs whenever
+  ;; per-component keys exist so updated weights are never stale; reuses pre-stacked keys only when absent.
   (def mtml-pack-params ((params (map str ten/Tensor)) (n-exp i64) (n-task i64)) -> (map str ten/Tensor)
     (let* ((p0 (put (put (put (put (map)
                                    "bottom.0.w" (pget params "bottom.0.w"))
@@ -407,22 +409,51 @@
                          "bottom.1.w" (pget params "bottom.1.w"))
                     "bottom.1.b" (pget params "bottom.1.b")))
            (p1 (put (put p0
-                         "experts.w" (ops/t-concat (collect-indexed params "expert" ".0.w" 0 n-exp nil) 0))
-                    "experts.b" (ops/t-concat (collect-indexed params "expert" ".0.b" 0 n-exp nil) 0)))
+                         "experts.w" (repack-or-reuse params "experts.w" "expert0.0.w"
+                                                      (lambda () (ops/t-concat (collect-indexed params "expert" ".0.w" 0 n-exp nil) 0))))
+                    "experts.b" (repack-or-reuse params "experts.b" "expert0.0.b"
+                                                 (lambda () (ops/t-concat (collect-indexed params "expert" ".0.b" 0 n-exp nil) 0)))))
            (p2 (put (put p1
-                         "gates.w" (ops/t-concat (collect-indexed params "gate" ".0.w" 0 n-task nil) 0))
-                    "gates.b" (ops/t-concat (collect-indexed params "gate" ".0.b" 0 n-task nil) 0)))
+                         "gates.w" (repack-or-reuse params "gates.w" "gate0.0.w"
+                                                    (lambda () (ops/t-concat (collect-indexed params "gate" ".0.w" 0 n-task nil) 0))))
+                    "gates.b" (repack-or-reuse params "gates.b" "gate0.0.b"
+                                               (lambda () (ops/t-concat (collect-indexed params "gate" ".0.b" 0 n-task nil) 0)))))
            (p3 (put (put p2
-                         "towers.0.w" (ops/t-concat (unsqueeze-all0 (collect-indexed params "tower" ".0.w" 0 n-task nil) nil) 0))
-                    "towers.0.b" (ten/t-unsqueeze (ops/t-concat (unsqueeze-all0 (collect-indexed params "tower" ".0.b" 0 n-task nil) nil) 0) 1))))
+                         "towers.0.w" (repack-or-reuse params "towers.0.w" "tower0.0.w"
+                                                       (lambda () (ops/t-concat (unsqueeze-all0 (collect-indexed params "tower" ".0.w" 0 n-task nil) nil) 0))))
+                    "towers.0.b" (repack-or-reuse params "towers.0.b" "tower0.0.b"
+                                                  (lambda () (ten/t-unsqueeze (ops/t-concat (unsqueeze-all0 (collect-indexed params "tower" ".0.b" 0 n-task nil) nil) 0) 1))))))
       (put (put p3
-                "towers.1.w" (ops/t-concat (unsqueeze-all0 (collect-indexed params "tower" ".1.w" 0 n-task nil) nil) 0))
-           "towers.1.b" (ten/t-unsqueeze (ops/t-concat (unsqueeze-all0 (collect-indexed params "tower" ".1.b" 0 n-task nil) nil) 0) 1))))
+                "towers.1.w" (repack-or-reuse params "towers.1.w" "tower0.1.w"
+                                              (lambda () (ops/t-concat (unsqueeze-all0 (collect-indexed params "tower" ".1.w" 0 n-task nil) nil) 0))))
+           "towers.1.b" (repack-or-reuse params "towers.1.b" "tower0.1.b"
+                                         (lambda () (ten/t-unsqueeze (ops/t-concat (unsqueeze-all0 (collect-indexed params "tower" ".1.b" 0 n-task nil) nil) 0) 1))))))
+
+  ;; Packs MTML params and casts weight matrices to dt (f32 is a no-op; biases stay f32).
+  (def mtml-pack-params-dt ((params (map str ten/Tensor)) (n-exp i64) (n-task i64) (dt sym)) -> (map str ten/Tensor)
+    (let ((pk (mtml-pack-params params n-exp n-task)))
+      (if (eq dt 'f32)
+        pk
+        (put (put (put (put (put (put pk
+                                      "bottom.0.w" (t-to (get pk "bottom.0.w") dt))
+                                 "bottom.1.w" (t-to (get pk "bottom.1.w") dt))
+                            "experts.w" (t-to (get pk "experts.w") dt))
+                       "gates.w" (t-to (get pk "gates.w") dt))
+                  "towers.0.w" (t-to (get pk "towers.0.w") dt))
+             "towers.1.w" (t-to (get pk "towers.1.w") dt)))))
 
   ;; Returns a pre-stacked parameter key if present, otherwise builds it via fallback-fn.
-  (def- packed-or ((params (map str ten/Tensor)) (key str) (fallback-fn (fn () ten/Tensor))) -> ten/Tensor
+  (def- (packed-or !e) ((params (map str ten/Tensor)) (key str) (fallback-fn (fn () ten/Tensor !e))) -> ten/Tensor !e
     (let ((v (map-get-or params key nil)))
       (if (null v) (funcall fallback-fn) v)))
+
+  ;; Re-packs via build-fn whenever per-component key probe exists in params; only reuses pre-stacked
+  ;; key when per-component keys are absent (preventing stale packed weights after per-expert updates).
+  (def- (repack-or-reuse !e) ((params (map str ten/Tensor)) (key str) (probe str) (build-fn (fn () ten/Tensor !e)))
+      -> ten/Tensor !e
+    (if (has params probe)
+      (funcall build-fn)
+      (packed-or params key build-fn)))
 
   ;; Batched MMoE forward: 1 stacked GEMM for all experts, 1 stacked GEMM + 1 softmax for all gates, 1 BMM
   ;; for all gated mixes, and 2 batched BMMs for all task towers. Uses pre-stacked weights (from
@@ -459,13 +490,22 @@
            (t2 (ops/t-add (t-to-f32 (ops/t-matmul t1 (ten/t-transpose w-t1 1 2))) (t-to-f32 b-t1))))
       (split-task-logits t2 b 0 n-task nil)))
 
+  ;; True for the precisions whose MTML forward runs batched (stacked expert / gate / tower GEMMs): strict f32 (every
+  ;; t-to is the identity, so the batched graph computes the unbatched f32 model) and the pure 16-bit modes.
+  (def mtml-batched-p ((prec sym)) -> bool
+    (or (eq prec 'f32) (prec-pure-p prec)))
+
+  ;; Per-expert / per-gate / per-tower MTML forward (the CR9 graph; legacy precisions and attribution baselines).
+  (def mtml-forward-unbatched ((prec sym) (params (map str ten/Tensor)) (n-exp i64) (n-task i64) (x ten/Tensor)) -> (list ten/Tensor)
+    (let* ((h (prec-mlp-fwd prec params "bottom" 2 'relu t x))
+           (ex (mtml-experts prec params h 0 n-exp nil)))
+      (mtml-towers prec params h ex 0 n-task nil)))
+
   ;; MTML task logits, one (B, 1) tensor per task.
   (def mtml-forward ((prec sym) (params (map str ten/Tensor)) (n-exp i64) (n-task i64) (x ten/Tensor)) -> (list ten/Tensor)
-    (if (prec-pure-p prec)
+    (if (mtml-batched-p prec)
       (mtml-forward-batched prec params n-exp n-task x)
-      (let* ((h (prec-mlp-fwd prec params "bottom" 2 'relu t x))
-             (ex (mtml-experts prec params h 0 n-exp nil)))
-        (mtml-towers prec params h ex 0 n-task nil))))
+      (mtml-forward-unbatched prec params n-exp n-task x)))
 
   ;; Sum over tasks of the mean BCE against labels (B, n-task).
   (def mtml-loss ((prec sym) (params (map str ten/Tensor)) (n-exp i64) (n-task i64) (x ten/Tensor)
@@ -545,10 +585,36 @@
            (feat (ops/t-concat (list pooled user) 1)))
       (prec-mlp-fwd prec params "head" 2 'relu nil feat)))
 
+  ;; Strict f32 session ranker forward: fast f32 LayerNorm over 2-D [B s, d] rows, 2-D flattened Q / K / V and O
+  ;; projections (one GEMM each), batched scores / context BMMs and the f32 residual.
+  (def- session-forward-f32 ((params (map str ten/Tensor)) (ids ten/Tensor) (user ten/Tensor)) -> ten/Tensor
+    (let* ((sh (ten/tensor-shape ids)) (b (car sh)) (s (car (cdr sh))) (bs (fx* b s))
+           (d (car (cdr (ten/tensor-shape (pget params "items")))))
+           (x0 (ten/t-reshape (ops/t-add (ops/t-embedding (pget params "items") ids) (pget params "pos")) (list bs d)))
+           (x-flat (fast-layernorm-f32 x0 (pget params "ln.w") (pget params "ln.b") 1.0e-5))
+           (q (ten/t-reshape (proj 'f32 params 0 x-flat) (list b s d)))
+           (k (ten/t-reshape (proj 'f32 params 1 x-flat) (list b s d)))
+           (v (ten/t-reshape (proj 'f32 params 2 x-flat) (list b s d)))
+           (sc (ops/t-mul (ops/t-matmul q (ten/t-transpose k 1 2)) (ten/tensor-full '() 'f32 (f64/ 1.0 (f64sqrt (f64 d))))))
+           (att2 (ten/t-reshape (ops/t-matmul (ops/t-softmax sc -1) v) (list bs d)))
+           (y (ten/t-reshape (ops/t-add x-flat (proj 'f32 params 3 att2)) (list b s d)))
+           (feat (ops/t-concat (list (ops/t-mean y 1 nil) user) 1)))
+      (prec-mlp-fwd 'f32 params "head" 2 'relu nil feat)))
+
+  ;; Adds the stacked projections the fused session plans read: qkv.w [3d, d] / qkv.b [3d] (Q | K | V) and
+  ;; qk.w [2d, d] / qk.b [2d] (Q | K), as lazy concats of proj.0..2 (cast the matrices to the plan dtype as needed).
+  (def session-pack-qkv-params ((params (map str ten/Tensor))) -> (map str ten/Tensor)
+    (put (put (put (put params "qkv.w" (ops/t-concat (collect-indexed params "proj." ".w" 0 3 nil) 0))
+                   "qkv.b" (ops/t-concat (collect-indexed params "proj." ".b" 0 3 nil) 0))
+              "qk.w" (ops/t-concat (collect-indexed params "proj." ".w" 0 2 nil) 0))
+         "qk.b" (ops/t-concat (collect-indexed params "proj." ".b" 0 2 nil) 0)))
+
   ;; Session ranker logits (B, 1) from item ids (B, s) and user features (B, fu).
   (def session-forward ((prec sym) (params (map str ten/Tensor)) (ids ten/Tensor) (user ten/Tensor)) -> ten/Tensor
-    (if (prec-pure-p prec)
-      (session-forward-pure prec params ids user)
+    (cond
+      ((prec-pure-p prec) (session-forward-pure prec params ids user))
+      ((eq prec 'f32) (session-forward-f32 params ids user))
+      (t
       (let* ((sh (ten/tensor-shape ids))
              (b (car sh))
              (d (car (cdr (ten/tensor-shape (pget params "items")))))
@@ -563,7 +629,7 @@
              (y (ops/t-add x (proj prec params 3 att)))
              (pooled (ops/t-mean y 1 nil))
              (feat (ops/t-concat (list pooled user) 1)))
-        (prec-mlp-fwd prec params "head" 2 'relu nil feat))))
+        (prec-mlp-fwd prec params "head" 2 'relu nil feat)))))
 
   ;; Session ranker mean BCE loss.
   (def session-loss ((prec sym) (params (map str ten/Tensor)) (ids ten/Tensor) (user ten/Tensor)

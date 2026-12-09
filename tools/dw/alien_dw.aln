@@ -1,71 +1,141 @@
 ;;; tools/dw/alien_dw.aln -- Standalone Interactive & Batch AlienDW AlienQL (AQL) CLI / REPL
 ;;; Build: build/alien -O2 --lib-dir lib --file tools/dw/alien_dw.aln --out-elf build/alien-dw
 ;;; Usage:
-;;;   alien-dw --call main -- -e "(create-table s ((k i32) (v f64))) (insert s ((1 10.5) (2 20.5))) (query :from s :group (k) :select ((count *) (sum v)) :order ((asc k)))"
-;;;   alien-dw --call main -- -f script.aql
-;;;   alien-dw --call main             (interactive AlienQL REPL: .tables, .quit, AQL forms)
+;;;   alien-dw -e "(create-table s ((k i32) (v f64))) (insert s ((1 10.5) (2 20.5))) (query :from s :group (k) :select ((count *) (sum v)) :order ((asc k)))"
+;;;   alien-dw -f script.aql
+;;;   alien-dw                 (interactive AlienQL REPL: .tables, .quit, AQL forms)
 
 (import result :as res)
 (import dw.schema :as s)
 (import dw.aql :as aql)
 (import dw.aql_session :as ss)
 
-;; Split multiple top-level parenthesized AQL forms from a script string.
-(def- split-aql-forms ((src str) (i i64) (n i64) (depth i64) (start i64) (in-str bool) (acc (list str))) -> (list str)
-  (cond
-    ((fx>= i n) (reverse acc))
-    (in-str
-     (cond
-       ((and (fx= (byte src i) 92) (fx< (fx+ i 1) n)) (split-aql-forms src (fx+ i 2) n depth start t acc))
-       ((fx= (byte src i) 34) (split-aql-forms src (fx+ i 1) n depth start nil acc))
-       (t (split-aql-forms src (fx+ i 1) n depth start t acc))))
-    ((fx= (byte src i) 34) (split-aql-forms src (fx+ i 1) n depth start t acc))
-    ((fx= (byte src i) 40)
-     (split-aql-forms src (fx+ i 1) n (fx+ depth 1) (if (fx= depth 0) i start) nil acc))
-    ((fx= (byte src i) 41)
-     (let ((nd (fx- depth 1)))
-       (if (fx= nd 0)
-         (split-aql-forms src (fx+ i 1) n 0 (fx+ i 1) nil (cons (sub src start (fx+ i 1)) acc))
-         (split-aql-forms src (fx+ i 1) n (if (fx< nd 0) 0 nd) start nil acc))))
-    (t (split-aql-forms src (fx+ i 1) n depth start nil acc))))
+;; True iff byte `b` is ASCII whitespace (space, tab, LF, CR).
+(def- ws-byte-p ((b i64)) -> bool
+  (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
 
+;; Split multiple top-level parenthesized AQL forms from a script string.
+;; Honors `;` line comments and rejects unclosed parens, stray `)`, unclosed strings, and stray tokens.
+(def- split-aql-forms ((src str) (i i64) (n i64) (depth i64) (start i64)
+                       (in-str bool) (in-comment bool) (acc (list str)))
+                      -> (res/Result (list str) str)
+  (cond
+    ((fx>= i n)
+     (cond
+       (in-str (res/Err "unclosed string literal in AQL input"))
+       ((fx> depth 0) (res/Err "unclosed '(' in AQL input"))
+       (t (res/Ok (reverse acc)))))
+    (in-comment
+     (if (fx= (byte src i) 10)
+       (split-aql-forms src (fx+ i 1) n depth start nil nil acc)
+       (split-aql-forms src (fx+ i 1) n depth start nil t acc)))
+    (in-str
+     (let ((b (byte src i)))
+       (cond
+         ((fx= b 92)
+          (if (fx< (fx+ i 1) n)
+            (split-aql-forms src (fx+ i 2) n depth start t nil acc)
+            (res/Err "unclosed string literal (trailing backslash) in AQL input")))
+         ((fx= b 34) (split-aql-forms src (fx+ i 1) n depth start nil nil acc))
+         (t (split-aql-forms src (fx+ i 1) n depth start t nil acc)))))
+    (t
+     (let ((b (byte src i)))
+       (cond
+         ((fx= b 59) (split-aql-forms src (fx+ i 1) n depth start nil t acc))
+         ((fx= b 34)
+          (if (fx= depth 0)
+            (res/Err "unexpected string literal outside parenthesized AQL form")
+            (split-aql-forms src (fx+ i 1) n depth start t nil acc)))
+         ((fx= b 40)
+          (split-aql-forms src (fx+ i 1) n (fx+ depth 1) (if (fx= depth 0) i start) nil nil acc))
+         ((fx= b 41)
+          (if (fx<= depth 0)
+            (res/Err "unexpected stray ')' in AQL input")
+            (let ((nd (fx- depth 1)))
+              (if (fx= nd 0)
+                (split-aql-forms src (fx+ i 1) n 0 (fx+ i 1) nil nil (cons (sub src start (fx+ i 1)) acc))
+                (split-aql-forms src (fx+ i 1) n nd start nil nil acc)))))
+         ((and (fx= depth 0) (not (ws-byte-p b)))
+          (res/Err "unexpected token outside parenthesized AQL form"))
+         (t (split-aql-forms src (fx+ i 1) n depth start nil nil acc)))))))
+
+;; Execute a list of parsed AQL forms sequentially, printing errors to stderr.
 (def- run-forms-lp ((sess ss/DwAqlSession) (forms (list str))) -> (pair ss/DwAqlSession i64) (!io !fs !fs-ro !actors !try)
-  (if (null forms) (cons sess 0)
+  (if (null forms)
+    (cons sess 0)
     (match (ss/dw-aql-session-exec sess (car forms))
-      ((res/Err e) (progn (print "ERROR: " (s/dw-err-msg e)) (cons sess 1)))
+      ((res/Err e) (progn (print-err (cat "ERROR: " (s/dw-err-msg e))) (cons sess 1)))
       ((res/Ok pr)
        (progn
          (print (aql/dw-aql-format-table (cdr pr)))
          (run-forms-lp (car pr) (cdr forms)))))))
 
+;; Split and execute an AQL script string against `sess`, printing syntax/runtime errors to stderr.
+(def- run-script ((sess ss/DwAqlSession) (script str)) -> (pair ss/DwAqlSession i64) (!io !fs !fs-ro !actors !try)
+  (match (split-aql-forms script 0 (len script) 0 0 nil nil nil)
+    ((res/Err msg) (progn (print-err (cat "ERROR: " msg)) (cons sess 1)))
+    ((res/Ok forms) (run-forms-lp sess forms))))
+
+;; Interactive AlienQL REPL loop reading lines from stdin until EOF or .quit/.exit/\q.
 (def- repl-loop ((sess ss/DwAqlSession)) -> i64 (!io !fs !fs-ro !actors !try)
   (let ((ln (read-line)))
-    (if (null ln) 0
-      (cond
-        ((or (equal ln ".quit") (equal ln ".exit") (equal ln "\\q")) 0)
-        ((equal ln ".tables")
-         (let ((pr (run-forms-lp sess (list "(tables)")))) (repl-loop (car pr))))
-        (t
-         (let ((pr (run-forms-lp sess (split-aql-forms ln 0 (len ln) 0 0 nil nil))))
-           (repl-loop (car pr))))))))
+    (cond
+      ((null ln) 0)
+      ((or (equal ln ".quit") (equal ln ".exit") (equal ln "\\q")) 0)
+      ((equal ln ".tables")
+       (let ((pr (run-forms-lp sess (list "(tables)")))) (repl-loop (car pr))))
+      (t
+       (let ((pr (run-script sess ln)))
+         (repl-loop (car pr)))))))
 
+;; Emit CLI usage diagnostic to stderr and return exit code 2.
+(def- cli-usage-err ((msg str)) -> i64 !io
+  (progn (print-err (cat "alien-dw: error: " msg)) 2))
+
+;; Parse CLI arguments strictly: reject unknown flags, missing flag operands, and unexpected trailing args.
 (def- parse-args-loop ((args (list str)) (sess ss/DwAqlSession)) -> i64 (!io !fs !fs-ro !actors !try)
-  (cond
-    ((null args) (repl-loop sess))
-    ((and (or (equal (car args) "-e") (equal (car args) "-c") (equal (car args) "--aql")) (not (null (cdr args))))
-     (let* ((script (car (cdr args)))
-            (pr (run-forms-lp sess (split-aql-forms script 0 (len script) 0 0 nil nil))))
-       (cdr pr)))
-    ((and (or (equal (car args) "-f") (equal (car args) "--file")) (not (null (cdr args))))
-     (let* ((fp (car (cdr args))) (rr (xa-try (lambda () (read-file fp)))))
-       (if (not (eq (at rr 0) 'ok)) (progn (print "ERROR: cannot read AQL file: " fp) 1)
-         (let* ((script (str (at rr 1)))
-                (pr (run-forms-lp sess (split-aql-forms script 0 (len script) 0 0 nil nil))))
-           (cdr pr)))))
-    ((or (equal (car args) "-h") (equal (car args) "--help"))
-     (progn (print "AlienDW AlienQL (AQL) CLI/REPL — Usage: alien-dw --call main [-- -e \"(query ...)\" | -f file.aql]") 0))
-    (t (parse-args-loop (cdr args) sess))))
+  (if (null args)
+    (repl-loop sess)
+    (let ((flag (car args)) (rest (cdr args)))
+      (cond
+        ((or (equal flag "-h") (equal flag "--help"))
+         (if (not (null rest))
+           (cli-usage-err (cat "unexpected trailing argument: " (car rest)))
+           (progn (print "AlienDW AlienQL (AQL) CLI/REPL -- Usage: alien-dw [-e \"(query ...)\" | -f file.aql | -h]") 0)))
+        ((or (equal flag "-e") (equal flag "-c") (equal flag "--aql"))
+         (cond
+           ((null rest) (cli-usage-err (cat "missing AQL script operand for " flag)))
+           ((not (null (cdr rest))) (cli-usage-err (cat "unexpected trailing argument: " (car (cdr rest)))))
+           (t (cdr (run-script sess (car rest))))))
+        ((or (equal flag "-f") (equal flag "--file"))
+         (cond
+           ((null rest) (cli-usage-err (cat "missing file path operand for " flag)))
+           ((not (null (cdr rest))) (cli-usage-err (cat "unexpected trailing argument: " (car (cdr rest)))))
+           (t
+            (let* ((fp (car rest)) (rr (xa-try (lambda () (read-file fp)))))
+              (if (not (eq (at rr 0) 'ok))
+                (progn (print-err (cat "ERROR: cannot read AQL file: " fp)) 1)
+                (cdr (run-script sess (str (at rr 1)))))))))
+        (t (cli-usage-err (cat "unknown argument: " flag)))))))
 
-(def main () -> i64 (!io !fs !fs-ro !actors !try)
+;; Strip optional leading `--call <fn> [--]` prefix for compatibility with `--call main -- -e '...'`.
+(def- strip-call-prefix ((args (list str))) -> (res/Result (list str) str)
+  (if (and (not (null args)) (equal (car args) "--call"))
+    (if (null (cdr args))
+      (res/Err "missing function name operand for --call")
+      (let ((after (cdr (cdr args))))
+        (if (and (not (null after)) (equal (car after) "--"))
+          (res/Ok (cdr after))
+          (res/Ok after))))
+    (res/Ok args)))
+
+;; Standalone CLI entrypoint returning real POSIX exit status (0=ok, 1=AQL/IO error, 2=CLI usage error).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !actors !try)
   (let ((argv (sys-argv)) (sess (ss/dw-aql-session-new 8)))
-    (parse-args-loop (if (null argv) nil (cdr argv)) sess)))
+    (match (strip-call-prefix (if (null argv) nil (cdr argv)))
+      ((res/Err msg) (cli-usage-err msg))
+      ((res/Ok args) (parse-args-loop args sess)))))
+
+;; Compatibility alias for callers invoking `main`.
+(def main () -> i64 (!io !fs !fs-ro !actors !try)
+  (xa-cli-main))

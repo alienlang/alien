@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 169 fns, 0 structs | 50 effectful]
+// [Alien pure view (go) | 174 fns, 0 structs | 52 effectful]
 // effects: sys-exec=7
 package alien
 
@@ -1927,6 +1927,8 @@ func xacPrintHelp() int64 {
 	print("                            COFF .obj (Windows) or a .wasm module (wasm32); zero external tools")
 	print("  --lib                     Library mode (valid with --out-obj/--link-*; required on iOS targets, implied there)")
 	print("  --lib-prefix <ident>      ASCII C identifier prefix for the 5 library lifecycle exports")
+	print("  --strict-c-abi            Reject narrow 61-bit i64/fixnum Alien params for C i64/int64_t export-c/callback entries")
+	xacPrintHelpWasm()
 	print("  --emit-header <path>      Emit deterministic C99/C++ header for exported C-ABI symbols")
 	print("  --emit-modulemap <path>   Emit a Clang/Swift module.modulemap for the --emit-header header")
 	print("  --android-api <N>         Android API level 21..99 for NDK linking (default: 26)")
@@ -1942,6 +1944,7 @@ func xacPrintHelp() int64 {
 	print("  --link-lib <name>         Repeatable library name (-l<name>) for --link-exe/--link-shared")
 	print("  --link-dir <dir>          Repeatable library search dir (-L<dir>) for --link-exe/--link-shared")
 	print("  --check-contracts         Enable runtime requires/ensures contract checks")
+	print("  --verify-ir               Verify user AIR and post-RA MIR for native ELF, object, and XAO builds")
 	print("  --no-typecheck            Skip offline static type checking for fast scripting/JIT iteration")
 	print("                            (preserves runtime type/memory safety guards and capability checks)")
 	print("  --strict-types            Require explicit type annotations on all top-level defs and reject implicit any")
@@ -1988,6 +1991,33 @@ func xacPrintHelp() int64 {
 	print("  --workers <N>             Parallel compile workers for --xao-cache")
 	print("  --compiler, --native-compiler <path>")
 	print("                            Native stage-2 compiler binary (auto-probes alien-compiler, xa_stage2)")
+	xacPrintHelpRun()
+	print("  --help, -h                Show this help message")
+	return 0
+}
+
+// Print the opt-in freestanding wasm32 flags of the Target & Output help section (all off by default).
+// !caps: !io
+func xacPrintHelpWasm() int64 {
+	print("  --wasm-no-eh              wasm32: emit no exception handling (no tag section, try or throw; errors trap)")
+	print("                            a host exception thrown out of an extern-c import needs alien_wasm_reset()")
+	print("                            from top level before the instance is reused")
+	print("  --wasm-no-simd            wasm32: emit no v128 (runtime copies lowered to i64; loops stay scalar)")
+	print("  --wasm-no-tail-call       wasm32: emit call + return instead of return_call / return_call_indirect")
+	print("                            (self tail loops stay in constant stack; other tail-call chains use the host stack)")
+	print("  --wasm-compact            wasm32: 192 KiB shadow stack, 4 KiB output buffer, 64 KiB FFI arena and nursery")
+	print("  --wasm-strip              wasm32: omit the custom name section")
+	print("  --wasm-min-pages <N>      wasm32: initial memory floor in 64 KiB pages, 1..65536 (default: min(128, max-pages))")
+	print("  --wasm-max-pages <N>      wasm32: linear memory maximum in 64 KiB pages, 1..65536 (default: 4096)")
+	print("  --wasm-import-memory      wasm32-web: import non-shared env.memory (min/max pages) and omit section 5")
+	print("  --wasm-embedded           wasm32: --wasm-no-eh --wasm-no-simd --wasm-no-tail-call --wasm-compact --wasm-strip")
+	print("                            --wasm-min-pages 1 (no exception-handling, SIMD or tail-call proposal needed)")
+	return 0
+}
+
+// Print the Execution help section (run-time flags forwarded to --run / --call / --jit-aln).
+// !caps: !io
+func xacPrintHelpRun() int64 {
 	print("")
 	print("Execution (--run / --call / --jit-aln):")
 	print("  --run, --call <fn>        Exported function to invoke on compiled binary or JIT")
@@ -1999,7 +2029,6 @@ func xacPrintHelp() int64 {
 	print("  --bench <N>               Run benchmark loop N iterations")
 	print("  --gc-stats                Print GC statistics")
 	print("  --gc-size <bytes>         Override the GC nursery size (1..4294967296 bytes; clamped to 64 KiB..1 GiB)")
-	print("  --help, -h                Show this help message")
 	return 0
 }
 
@@ -2065,6 +2094,15 @@ func xacTakeGcSize(flag string, rest XacStrList, opts XacOpts) XacResult[any] {
 		} else {
 			return xacParseArgsLoop(alTail(rest), alPut(opts, "gc-size", raw))
 		}
+	}
+}
+
+// Record the hidden `--fp-contract=fast|off` float-contraction mode (forwarded to the compiler, inert until W13-D).
+func xacSetFpContract(val string, rest XacStrList, opts XacOpts) XacResult[any] {
+	if (alEqual(val, "fast") || alEqual(val, "off")) {
+		return xacParseArgsLoop(rest, alPut(opts, "fp-contract", val))
+	} else {
+		return alCons(nil, alCat("invalid --fp-contract value: ", val, " (expected fast or off)"))
 	}
 }
 
@@ -2254,6 +2292,20 @@ func xacWindowsTargetP(opts XacOpts) bool {
 func xacWasmTargetP(opts XacOpts) bool {
 	return (alEqual(alGet(opts, "target"), "wasm32-unknown-unknown") ||
 		alEqual(alGet(opts, "target"), "wasm32-wasi"))
+}
+
+// Check whether any opt-in wasm32 flag (--wasm-no-eh/-no-simd/-no-tail-call/-compact/-strip/-embedded/
+// -import-memory/-min-pages/-max-pages) is set.
+func xacWasmFlagsP(opts XacOpts) bool {
+	return (alTruthy(alGet(opts, "wasm-no-eh")) ||
+		alTruthy(alGet(opts, "wasm-no-simd")) ||
+		alTruthy(alGet(opts, "wasm-no-tail-call")) ||
+		alTruthy(alGet(opts, "wasm-compact")) ||
+		alTruthy(alGet(opts, "wasm-strip")) ||
+		alTruthy(alGet(opts, "wasm-embedded")) ||
+		alTruthy(alGet(opts, "wasm-import-memory")) ||
+		(!(alGet(opts, "wasm-min-pages") == nil)) ||
+		(!(alGet(opts, "wasm-max-pages") == nil)))
 }
 
 // Check whether the selected target can build a static --out-elf executable directly (Linux glibc-free ELF only).
@@ -2556,10 +2608,14 @@ func xacBoolFlagKey(a string) any {
 		return "check-only"
 	} else if alEqual(a, "--check-contracts") {
 		return "check-contracts"
+	} else if alEqual(a, "--verify-ir") {
+		return "verify-ir"
 	} else if alEqual(a, "--no-typecheck") {
 		return "no-typecheck"
 	} else if alEqual(a, "--strict-types") {
 		return "strict-types"
+	} else if alEqual(a, "--strict-c-abi") {
+		return "strict-c-abi"
 	} else if alEqual(a, "--acr-coop") {
 		return "acr-coop"
 	} else if alEqual(a, "--acr-rt-qos") {
@@ -2568,6 +2624,20 @@ func xacBoolFlagKey(a string) any {
 		return "no-actor-fastpath"
 	} else if alEqual(a, "--lib") {
 		return "lib"
+	} else if alEqual(a, "--wasm-no-eh") {
+		return "wasm-no-eh"
+	} else if alEqual(a, "--wasm-no-simd") {
+		return "wasm-no-simd"
+	} else if alEqual(a, "--wasm-no-tail-call") {
+		return "wasm-no-tail-call"
+	} else if alEqual(a, "--wasm-compact") {
+		return "wasm-compact"
+	} else if alEqual(a, "--wasm-strip") {
+		return "wasm-strip"
+	} else if alEqual(a, "--wasm-import-memory") {
+		return "wasm-import-memory"
+	} else if alEqual(a, "--wasm-embedded") {
+		return "wasm-embedded"
 	} else if alEqual(a, "--auto-xao") {
 		return "auto-xao"
 	} else if alEqual(a, "--raw") {
@@ -2675,6 +2745,21 @@ func xacStrFlagKey(a string) any {
 	}
 }
 
+// Consume and validate --wasm-min-pages / --wasm-max-pages as an integer in 1..65536.
+func xacTakeWasmPages(flag string, rest XacStrList, opts XacOpts, key string) XacResult[any] {
+	if (rest == nil) {
+		return alCons(nil, alCat("missing value for ", flag, " (expected integer 1..65536)"))
+	} else {
+		raw := alHead(rest)
+		n := xacParseUint(raw)
+		if ((!(n == nil)) && (n >= 1) && (n <= 65536)) {
+			return xacParseArgsLoop(alTail(rest), alPut(opts, key, alStr(n)))
+		} else {
+			return alCons(nil, alCat(flag, " expects a page count from 1 to 65536, got: ", raw))
+		}
+	}
+}
+
 // Map unsigned-integer CLI flags to their options map key, or nil when not a simple uint flag.
 // local
 func xacUintFlagKey(a string) any {
@@ -2721,12 +2806,18 @@ func xacParseArgsLoop(args XacStrList, opts XacOpts) XacResult[any] {
 			return xacTakeRuntime(rest, opts)
 		} else if alTruthy(xacStartsWithP(a, "--runtime=")) {
 			return xacSetRuntime(alSub(a, 10, alLen(a)), rest, opts)
+		} else if alTruthy(xacStartsWithP(a, "--fp-contract=")) {
+			return xacSetFpContract(alSub(a, 14, alLen(a)), rest, opts)
 		} else if alEqual(a, "--acr-workers") {
 			return xacTakeAcrWorkers(rest, opts)
 		} else if alTruthy(xacStartsWithP(a, "--acr-workers=")) {
 			return xacSetAcrWorkers(alSub(a, 14, alLen(a)), rest, opts)
 		} else if alEqual(a, "--target") {
 			return xacTakeTarget(rest, opts)
+		} else if alEqual(a, "--wasm-min-pages") {
+			return xacTakeWasmPages(a, rest, opts, "wasm-min-pages")
+		} else if alEqual(a, "--wasm-max-pages") {
+			return xacTakeWasmPages(a, rest, opts, "wasm-max-pages")
 		} else if alEqual(a, "--a64-lse") {
 			return xacParseArgsLoop(rest, alPut(opts, "a64-lse", "on"))
 		} else if alEqual(a, "--no-a64-lse") {

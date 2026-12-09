@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 81 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 120 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -39,6 +39,7 @@ function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROX
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
+const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 /** Identifies the compound slot; atomic counts and type parameter terms are unchanged. */
 export function xaVlinP(x: unknown): unknown {
@@ -75,20 +76,22 @@ export function xaVlinInBoundP(x: unknown, lim: unknown): unknown {
   return (al_truthy(xaVecnIntLitP(x)) ? (al_bool((x >= (0n - lim))) && al_bool((x <= lim))) : null);
 }
 
-/** Adds signed coefficients by identity and drops zero terms immediately. */
-export function xaVlinInsert(v: unknown, c: unknown, ts: unknown, acc: unknown): unknown {
+/**
+ * Adds signed coefficients by identity and drops zero terms immediately; `vk` is `v`'s identity key, computed once
+ * per insertion by the caller rather than on every step of the sorted walk.
+ */
+export function xaVlinInsert(v: unknown, vk: unknown, c: unknown, ts: unknown, acc: unknown): unknown {
   if (al_equal(c, 0n)) {
     return cons(true, xaAppendFast(reverse(acc), ts));
   } else if ((ts === null)) {
     return cons(true, reverse(cons(cons(v, c), acc)));
   } else {
     const e = head(ts);
-    const vk = xaVlinKey(v);
     const ek = xaVlinKey(head(e));
     if (al_truthy(xaRecStrLt(vk, ek))) {
       return cons(true, xaAppendFast(reverse(cons(cons(v, c), acc)), ts));
     } else if (al_truthy(xaRecStrLt(ek, vk))) {
-      return xaVlinInsert(v, c, tail(ts), cons(e, acc));
+      return xaVlinInsert(v, vk, c, tail(ts), cons(e, acc));
     } else {
       const n = (c + tail(e));
       if ((xaVlinInBoundP(n, 1073741824n) === null)) {
@@ -109,7 +112,7 @@ export function xaVlinInsertAll(xs: unknown, ts: unknown): unknown {
   } else {
     const v = head(head(xs));
     const c = tail(head(xs));
-    const r = (al_truthy(xaVlinInBoundP(c, 1073741824n)) ? xaVlinInsert(v, c, ts, null) : null);
+    const r = (al_truthy(xaVlinInBoundP(c, 1073741824n)) ? xaVlinInsert(v, xaVlinKey(v), c, ts, null) : null);
     if ((r === null)) {
       return null;
     } else {
@@ -527,7 +530,7 @@ export function xaVlinRoleItems(names: unknown, rem: unknown): unknown {
 
 /** Converts a canonical surface name to the enclosing unifier's rigid or flexible identity. */
 export function xaVlinRawName(nm: unknown, rawt: unknown, tmap: unknown, st0: unknown): unknown {
-  const hit = xaAvlGet(nm, tmap);
+  const hit = xaGtypLrGet(nm, tmap);
   if (al_truthy(hit)) {
     return tail(hit);
   } else if (al_truthy(xaSbHasP(nm, xaSbGetVal(" ?all_tparams", st0)))) {
@@ -1024,5 +1027,773 @@ export function xaVlinWrapRetExpected(body: unknown, rtype: unknown, expected: u
       ]
     ]
   ];
+}
+
+/** Maps a vector family name to its heap header subtag, or nil for non-vector kinds. */
+export function xaVlinSvKindSubtag(k: unknown): unknown {
+  if (al_equal(k, "f64-vec")) {
+    return 56n;
+  } else if (al_equal(k, "i64-vec")) {
+    return 136n;
+  } else if (al_equal(k, "f32-vec")) {
+    return 88n;
+  } else if (al_equal(k, "i32-vec")) {
+    return 184n;
+  } else if (al_equal(k, "u8-vec")) {
+    return 248n;
+  } else if (al_equal(k, "vec")) {
+    return 104n;
+  } else {
+    return null;
+  }
+}
+
+/** Maps a vector family header subtag back to its AIR kind name, or nil. */
+export function xaVlinSvSubtagKind(sub: unknown): unknown {
+  if ((sub === 56n)) {
+    return "f64-vec";
+  } else if ((sub === 136n)) {
+    return "i64-vec";
+  } else if ((sub === 88n)) {
+    return "f32-vec";
+  } else if ((sub === 184n)) {
+    return "i32-vec";
+  } else if ((sub === 248n)) {
+    return "u8-vec";
+  } else if ((sub === 104n)) {
+    return "vec";
+  } else {
+    return null;
+  }
+}
+
+/** Returns the byte stride per lane for a vector family header subtag. */
+export function xaVlinSvSubtagStride(sub: unknown): unknown {
+  if (((sub === 56n) || (sub === 136n) || (sub === 104n))) {
+    return 8n;
+  } else if (((sub === 88n) || (sub === 184n))) {
+    return 4n;
+  } else {
+    return 1n;
+  }
+}
+
+/** Returns the runtime maximum element count enforced by vec-append/vec-sub for subtag `sub`. */
+export function xaVlinSvMaxLen(sub: unknown): unknown {
+  if (((sub === 56n) || (sub === 136n) || (sub === 104n))) {
+    return 33554432n;
+  } else if (((sub === 88n) || (sub === 184n))) {
+    return 134217724n;
+  } else {
+    return 268435456n;
+  }
+}
+
+/** Maps a `rt_b_*_vec_make` constructor routine to its vector family subtag, or nil. */
+export function xaVlinSvMakeSubtag(rtn: unknown): unknown {
+  if (al_equal(rtn, "rt_b_f64_vec_make")) {
+    return 56n;
+  } else if (al_equal(rtn, "rt_b_i64_vec_make")) {
+    return 136n;
+  } else if (al_equal(rtn, "rt_b_f32_vec_make")) {
+    return 88n;
+  } else if (al_equal(rtn, "rt_b_i32_vec_make")) {
+    return 184n;
+  } else if (al_equal(rtn, "rt_b_u8_vec_make")) {
+    return 248n;
+  } else if (al_equal(rtn, "rt_b_vec_make")) {
+    return 104n;
+  } else {
+    return null;
+  }
+}
+
+/** Maps a `rt_{b,fbip}_*_vec_set` updater routine to its vector family subtag, or nil. */
+export function xaVlinSvSetSubtag(rtn: unknown): unknown {
+  if ((al_equal(rtn, "rt_b_f64_vec_set") || al_equal(rtn, "rt_fbip_f64_vec_set"))) {
+    return 56n;
+  } else if ((al_equal(rtn, "rt_b_i64_vec_set") || al_equal(rtn, "rt_fbip_i64_vec_set"))) {
+    return 136n;
+  } else if ((al_equal(rtn, "rt_b_f32_vec_set") || al_equal(rtn, "rt_fbip_f32_vec_set"))) {
+    return 88n;
+  } else if ((al_equal(rtn, "rt_b_i32_vec_set") || al_equal(rtn, "rt_fbip_i32_vec_set"))) {
+    return 184n;
+  } else if ((al_equal(rtn, "rt_b_u8_vec_set") ||
+    al_equal(rtn, "rt_fbip_u8_vec_set") ||
+    al_equal(rtn, "rt_b_u8_vec_set_u16") ||
+    al_equal(rtn, "rt_fbip_u8_vec_set_u16") ||
+    al_equal(rtn, "rt_b_u8_vec_set_u32") ||
+    al_equal(rtn, "rt_fbip_u8_vec_set_u32") ||
+    al_equal(rtn, "rt_b_u8_vec_set_u56") ||
+    al_equal(rtn, "rt_fbip_u8_vec_set_u56") ||
+    al_equal(rtn, "rt_b_u8_vec_copy") ||
+    al_equal(rtn, "rt_fbip_u8_vec_copy") ||
+    al_equal(rtn, "rt_b_u8_vec_fill") ||
+    al_equal(rtn, "rt_fbip_u8_vec_fill"))) {
+    return 248n;
+  } else if ((al_equal(rtn, "rt_b_vec_set") || al_equal(rtn, "rt_fbip_vec_set"))) {
+    return 104n;
+  } else {
+    return null;
+  }
+}
+
+/** Returns the lowering state's known-shape map (FBIP slot 2), or nil when absent. */
+export function xaVlinSvKm(st: unknown): unknown {
+  return xaAirLNthOrNil(xaAirLStFbip(st), 2n);
+}
+
+/** True when lowering runs under `--no-typecheck`, disabling the small-vector fast path completely. */
+export function xaVlinSvNotcP(st: unknown): unknown {
+  const km = xaVlinSvKm(st);
+  return ((!(km === null)) ? xaSbHasP(" ?notc", km) : null);
+}
+
+/** Builds the known-shape map key storing an SSA value's proven `(subtag . len)` pair. */
+export function xaVlinSvVsKey(v: unknown): unknown {
+  return (v + " vs");
+}
+
+/** Builds the known-shape map key storing an SSA value's proven constant fixnum value. */
+export function xaVlinSvCiKey(v: unknown): unknown {
+  return (v + " ci");
+}
+
+/** Stores a key-value entry into the lowering state's known-shape map (FBIP slot 2). */
+export function xaVlinSvPutKm(k: unknown, val: unknown, st: unknown): unknown {
+  const km = xaVlinSvKm(st);
+  return xaAirLStSetFbipAt(st, 2n, xaSbPut(k, val, ((km === null) ? new Map() : km)));
+}
+
+/** Looks up the first dominating `(subtag . len)` proof of SSA value `v` in `ps`, returning `(pair-or-nil . st)`. */
+export function xaVlinSvFindVsLoop(ps: unknown, st: unknown): unknown {
+  if ((!pairp(ps))) {
+    return cons(null, st);
+  } else {
+    const p = head(ps);
+    const dom = nth(2n, p);
+    if ((dom === null)) {
+      return cons(cons(nth(0n, p), nth(1n, p)), st);
+    } else {
+      const dr = xaAirOptKbSpDomP(null, dom, st);
+      if (al_truthy(head(dr))) {
+        return cons(cons(nth(0n, p), nth(1n, p)), tail(dr));
+      } else {
+        return xaVlinSvFindVsLoop(tail(ps), tail(dr));
+      }
+    }
+  }
+}
+
+/** Looks up the proven `(subtag . len)` pair of SSA value `v`, or nil under `--no-typecheck` or when unproven. */
+export function xaVlinSvGetVs(v: unknown, st: unknown): unknown {
+  if (((!stringp(v)) || al_truthy(xaVlinSvNotcP(st)))) {
+    return null;
+  } else {
+    const km = xaVlinSvKm(st);
+    const hit = ((km === null) ? null : xaSbGetVal(xaVlinSvVsKey(v), km));
+    if ((!pairp(hit))) {
+      return null;
+    } else if (numberp(head(hit))) {
+      if (numberp(tail(hit))) {
+        return hit;
+      } else {
+        return null;
+      }
+    } else {
+      return head(xaVlinSvFindVsLoop(hit, st));
+    }
+  }
+}
+
+/** Records a proven `(subtag . len)` pair for SSA value `v` (globally when `dom` is nil, else dominated by block `dom`). */
+export function xaVlinSvPutVsDom(v: unknown, sub: unknown, n: unknown, dom: unknown, st: unknown): unknown {
+  if (((!stringp(v)) ||
+    (!numberp(sub)) ||
+    (!numberp(n)) ||
+    f64p(n) ||
+    (n < 0n) ||
+    (n > xaVlinSvMaxLen(sub)) ||
+    al_truthy(xaVlinSvNotcP(st)))) {
+    return st;
+  } else if ((dom === null)) {
+    return xaVlinSvPutKm(xaVlinSvVsKey(v), cons(sub, n), st);
+  } else {
+    const km = xaVlinSvKm(st);
+    const k = xaVlinSvVsKey(v);
+    const old = ((km === null) ? null : xaSbGetVal(k, km));
+    const ent = [sub, n, dom];
+    if ((pairp(old) && numberp(head(old)))) {
+      return st;
+    } else {
+      return xaVlinSvPutKm(k, cons(ent, xaAirOptKbSpTake(old, 7n, null)), st);
+    }
+  }
+}
+
+/** Records a globally proven `(subtag . len)` pair for SSA value `v` when typechecking is active. */
+export function xaVlinSvPutVs(v: unknown, sub: unknown, n: unknown, st: unknown): unknown {
+  return xaVlinSvPutVsDom(v, sub, n, null, st);
+}
+
+/** Records a constant fixnum value for SSA value `v` when typechecking is active. */
+export function xaVlinSvPutCi(v: unknown, n: unknown, st: unknown): unknown {
+  if (((!stringp(v)) || (!numberp(n)) || f64p(n) || al_truthy(xaVlinSvNotcP(st)))) {
+    return st;
+  } else {
+    return xaVlinSvPutKm(xaVlinSvCiKey(v), n, st);
+  }
+}
+
+/** Looks up the constant fixnum value recorded for SSA value `v`, or nil when unknown or under `--no-typecheck`. */
+export function xaVlinSvGetCi(v: unknown, st: unknown): unknown {
+  if (((!stringp(v)) || al_truthy(xaVlinSvNotcP(st)))) {
+    return null;
+  } else {
+    const km = xaVlinSvKm(st);
+    const hit = ((km === null) ? null : xaSbGetVal(xaVlinSvCiKey(v), km));
+    if ((numberp(hit) && (!f64p(hit)))) {
+      return hit;
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Copies any globally proven `(sub . N)` vector-shape fact from SSA value `v` to its refinement `nv`. */
+export function xaVlinSvCopyVs(v: unknown, nv: unknown, st: unknown): unknown {
+  const km = xaVlinSvKm(st);
+  if (((km === null) || (!stringp(v)) || (!stringp(nv)))) {
+    return st;
+  } else {
+    const vs = xaSbGetVal(xaVlinSvVsKey(v), km);
+    if ((pairp(vs) && numberp(head(vs)))) {
+      return xaAirLStSetFbipAt(st, 2n, xaSbPut(xaVlinSvVsKey(nv), vs, km));
+    } else {
+      return st;
+    }
+  }
+}
+
+/** Marks every definition in `defs` with a `'notc` kst sentinel so `--no-typecheck` propagates into every worker. */
+export function xaVlinSvMarkNotcDefs(defs: unknown, acc: unknown): unknown {
+  if ((defs === null)) {
+    return reverse(acc);
+  } else {
+    const d = head(defs);
+    const d12 = xaAirLCwFirstN(d, 12n, null);
+    const nd = xaAppendFast(
+      xaAirLCwFirstN(d12, 10n, null),
+      xaAirLCwAppendKst(xaAirLDefTail(d12, 10n), [[" ?notc", sym("notc"), true]])
+    );
+    return xaVlinSvMarkNotcDefs(tail(defs), cons(xaDwsDefKeep(d, nd), acc));
+  }
+}
+
+/** Strips closed-world metadata from `defs` and attaches the `'notc` sentinel when `--no-typecheck` is set. */
+export function xaVlinSvStripDefs(defs: unknown, cmod: unknown): unknown {
+  const ds = xaAirLCwStripDefs(defs, null);
+  if (al_truthy(xaCmodNoTypecheckP(cmod))) {
+    return xaVlinSvMarkNotcDefs(ds, null);
+  } else {
+    return ds;
+  }
+}
+
+/** Adds a `'vs` kst entry for a CW-dropped length-indexed typed vector parameter `(S tvec kind N)`. */
+export function xaVlinSvCwDroppedVs(pn: unknown, g: unknown, ok: unknown, acc: unknown): unknown {
+  if ((al_truthy(ok) &&
+    stringp(pn) &&
+    al_truthy(xaAirLCwStP(g)) &&
+    al_eq(head(g), sym("s")) &&
+    al_eq(nth(1n, g), sym("tvec")) &&
+    numberp(nth(3n, g)))) {
+    const sub = xaVlinSvKindSubtag(nth(2n, g));
+    if (numberp(sub)) {
+      return cons([pn, sym("vs"), cons(sub, nth(3n, g))], acc);
+    } else {
+      return acc;
+    }
+  } else {
+    return acc;
+  }
+}
+
+/** Resolves a predicate head symbol to the exact vector subtag it enforces (never `vecp`, which accepts raw structs). */
+export function xaVlinSvPredHeadSubtag(hd: unknown, env: unknown, fnSigs: unknown): unknown {
+  if ((!symbolp(hd))) {
+    return null;
+  } else {
+    const raw = symbolToString(hd);
+    const isAlias = xaBiAliasP(raw);
+    const bn = (al_truthy(isAlias) ? xaBiName(raw) : raw);
+    if (al_equal(raw, "__xa_plain_vec_p")) {
+      return 104n;
+    } else if (((!al_truthy(isAlias)) && (!(al_truthy(xaAirLKwFreeP(raw, env, fnSigs)))))) {
+      return null;
+    } else if (al_equal(bn, "f64-vecp")) {
+      return 56n;
+    } else if (al_equal(bn, "i64-vecp")) {
+      return 136n;
+    } else if (al_equal(bn, "f32-vecp")) {
+      return 88n;
+    } else if (al_equal(bn, "i32-vecp")) {
+      return 184n;
+    } else if (al_equal(bn, "u8-vecp")) {
+      return 248n;
+    } else {
+      return null;
+    }
+  }
+}
+
+/** True when `e` is a call reading the exact element count of symbol `p` for vector family `sub`. */
+export function xaVlinSvLenCallP(e: unknown, p: unknown, sub: unknown, env: unknown, fnSigs: unknown): unknown {
+  return (
+    pairp(e)
+      ? (
+        al_truthy(xaAirProperListP(e))
+          ? (
+            (xaListLen(e) === 2n)
+              ? (
+                symbolp(head(e))
+                  ? (
+                    al_eq(nth(1n, e), p)
+                      ? (() => {
+                        const raw = symbolToString(head(e));
+                        const isAlias = xaBiAliasP(raw);
+                        const bn = (al_truthy(isAlias) ? xaBiName(raw) : raw);
+                        const ks = xaVlinSvSubtagKind(sub);
+                        return (
+                          al_truthy((al_truthy(isAlias) ? isAlias : xaAirLKwFreeP(raw, env, fnSigs)))
+                            ? (al_equal(bn, "len") || (stringp(ks) && al_equal(bn, (ks + "-len"))))
+                            : null
+                        );
+                      })()
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Extracts constant non-negative length `N` from `(fx= (len p) N)` or `(= (len p) N)` (either operand order). */
+export function xaVlinSvLenEqN(e: unknown, p: unknown, sub: unknown, env: unknown, fnSigs: unknown): unknown {
+  if ((!(pairp(e) && al_truthy(xaAirProperListP(e)) && (xaListLen(e) === 3n) && symbolp(head(e))))) {
+    return null;
+  } else {
+    const raw = symbolToString(head(e));
+    const isAlias = xaBiAliasP(raw);
+    const bn = (al_truthy(isAlias) ? xaBiName(raw) : raw);
+    const a1 = nth(1n, e);
+    const a2 = nth(2n, e);
+    if (((al_truthy(isAlias) || al_truthy(xaAirLKwFreeP(raw, env, fnSigs))) &&
+      (al_equal(bn, "fx=") || al_equal(bn, "=")))) {
+      if ((al_truthy(xaVlinSvLenCallP(a1, p, sub, env, fnSigs)) &&
+        numberp(a2) &&
+        (!f64p(a2)) &&
+        (a2 >= 0n) &&
+        (a2 <= xaVlinSvMaxLen(sub)))) {
+        return a2;
+      } else if ((al_truthy(xaVlinSvLenCallP(a2, p, sub, env, fnSigs)) &&
+        numberp(a1) &&
+        (!f64p(a1)) &&
+        (a1 >= 0n) &&
+        (a1 <= xaVlinSvMaxLen(sub)))) {
+        return a1;
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Recognizes an `if` test `(and (PRED p) (fx= (len p) N))` on an immutable local `p`, returning `(pname sub N)` or nil. */
+export function xaVlinSvIfGuard(tst: unknown, env: unknown, fnSigs: unknown, st: unknown): unknown {
+  if ((al_truthy(xaVlinSvNotcP(st)) ||
+    (!(pairp(tst) &&
+      al_truthy(xaAirProperListP(tst)) &&
+      (xaListLen(tst) === 3n) &&
+      symbolp(head(tst)) &&
+      al_equal(symbolToString(head(tst)), "and") &&
+      al_truthy(xaAirLKwFreeP("and", env, fnSigs)))))) {
+    return null;
+  } else {
+    const g1 = nth(1n, tst);
+    const g2 = nth(2n, tst);
+    if ((!(pairp(g1) &&
+      al_truthy(xaAirProperListP(g1)) &&
+      (xaListLen(g1) === 2n) &&
+      symbolp(nth(1n, g1)) &&
+      (!(nth(1n, g1) === null)) &&
+      (!(al_eq(nth(1n, g1), true)))))) {
+      return null;
+    } else {
+      const p = nth(1n, g1);
+      const pn = symbolToString(p);
+      const vh = xaSbGetVal(pn, env);
+      const sub = (stringp(vh) ? xaVlinSvPredHeadSubtag(head(g1), env, fnSigs) : null);
+      const n = (numberp(sub) ? xaVlinSvLenEqN(g2, p, sub, env, fnSigs) : null);
+      if (numberp(n)) {
+        return [pn, sub, n];
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Installs a block-dominated `(sub . N)` proof at the entry of an `if` true branch without emitting extra IR. */
+export function xaVlinSvApplyIfGuard(vg: unknown, env: unknown, st: unknown): unknown {
+  const b = xaAirLStBname(st);
+  if (((vg === null) || (!stringp(b)) || al_truthy(xaVlinSvNotcP(st)))) {
+    return cons(env, st);
+  } else {
+    const curV = xaSbGetVal(nth(0n, vg), env);
+    if ((!stringp(curV))) {
+      return cons(env, st);
+    } else {
+      return cons(env, xaVlinSvPutVsDom(curV, nth(1n, vg), nth(2n, vg), b, st));
+    }
+  }
+}
+
+/** Notes a proven vector shape from a direct callee's single return-guard descriptor `(tvec kind N)` or `(tup N)`. */
+export function xaVlinSvNoteRetguard(v: unknown, rg0: unknown, st: unknown): unknown {
+  if (((!stringp(v)) || (!pairp(rg0)) || al_truthy(xaVlinSvNotcP(st)))) {
+    return st;
+  } else if ((al_eq(head(rg0), sym("tvec")) && numberp(nth(2n, rg0)))) {
+    return xaVlinSvPutVs(v, xaVlinSvKindSubtag(nth(1n, rg0)), nth(2n, rg0), st);
+  } else if ((al_eq(head(rg0), sym("tup")) && numberp(nth(1n, rg0)))) {
+    return xaVlinSvPutVs(v, 104n, nth(1n, rg0), st);
+  } else {
+    return st;
+  }
+}
+
+/** Notes proven vector shapes produced by `rt_b_*_vec_make` (constant length) and `rt_{b,fbip}_*_vec_set` (preserved). */
+export function xaVlinSvNoteRtRes(rtName: unknown, vnames: unknown, resV: unknown, st: unknown): unknown {
+  const rlen = (stringp(rtName) ? al_len(rtName) : 0n);
+  if (((rlen < 12n) ||
+    (!stringp(resV)) ||
+    al_truthy(xaVlinSvNotcP(st)) ||
+    (vnames === null) ||
+    (!(al_truthy(stringEqAt(rtName, al_wrap((rlen - 9n)), "_vec_make")) ||
+      al_truthy(stringEqAt(rtName, al_wrap((rlen - 8n)), "_vec_set")))))) {
+    return st;
+  } else {
+    const msub = xaVlinSvMakeSubtag(rtName);
+    if (numberp(msub)) {
+      const n = xaVlinSvGetCi(head(vnames), st);
+      if ((numberp(n) && (n >= 0n) && (n <= xaVlinSvMaxLen(msub)))) {
+        return xaVlinSvPutVs(resV, msub, n, st);
+      } else {
+        return st;
+      }
+    } else {
+      const ssub = xaVlinSvSetSubtag(rtName);
+      if (numberp(ssub)) {
+        const sv = xaVlinSvGetVs(head(vnames), st);
+        if ((pairp(sv) && (head(sv) === ssub))) {
+          return xaVlinSvPutVs(resV, ssub, tail(sv), st);
+        } else {
+          return st;
+        }
+      } else {
+        return st;
+      }
+    }
+  }
+}
+
+/** Loads boxed `val` elements `[idx, end)` from plain vector SSA `src`, prepending them in reverse onto `acc`. */
+export function xaVlinSvLoadValElems(src: unknown, idx: unknown, end: unknown, acc: unknown, st: unknown): unknown {
+  if ((idx >= end)) {
+    return cons(acc, st);
+  } else {
+    const r = xaAirLEmit1(
+      "ve",
+      "val",
+      "l.load",
+      [[sym("imm-type"), "val"], [sym("var"), src], [sym("imm-i"), al_wrap((11n + al_wrap((8n * idx))))]],
+      st
+    );
+    return xaVlinSvLoadValElems(src, al_wrap((idx + 1n)), end, cons([sym("var"), head(r)], acc), tail(r));
+  }
+}
+
+/** Loads boxed `val` elements across `(src lo hi)` segments and constructs a fresh plain vector via `h.vec.new`. */
+export function xaVlinSvEmitBoxedSegs(out: unknown, segs: unknown, acc: unknown, st: unknown): unknown {
+  if ((segs === null)) {
+    const r = xaAirLEmit1("vn", "val", "h.vec.new", reverse(acc), st);
+    return cons(head(r), xaVlinSvPutVs(head(r), 104n, out, tail(r)));
+  } else {
+    const seg = head(segs);
+    const lr = xaVlinSvLoadValElems(nth(0n, seg), nth(1n, seg), nth(2n, seg), acc, st);
+    return xaVlinSvEmitBoxedSegs(out, tail(segs), head(lr), tail(lr));
+  }
+}
+
+/** Copies `nbytes` from tagged vector `src` at `src-off` to untagged alloc `p` at `dst-off` using 8/4/1-byte moves. */
+export function xaVlinSvCopyBytes(p: unknown, dstOff: unknown, src: unknown, srcOff: unknown, nbytes: unknown, st: unknown): unknown {
+  if ((nbytes <= 0n)) {
+    return st;
+  } else if ((nbytes >= 8n)) {
+    const lr = xaAirLEmit1(
+      "vw",
+      "i64",
+      "l.load",
+      [[sym("imm-type"), "i64"], [sym("var"), src], [sym("imm-i"), srcOff]],
+      st
+    );
+    const st1 = xaAirLEmit0(
+      "l.store",
+      [[sym("imm-type"), "i64"], [sym("var"), p], [sym("imm-i"), dstOff], [sym("var"), head(lr)]],
+      tail(lr)
+    );
+    return xaVlinSvCopyBytes(p, al_wrap((dstOff + 8n)), src, al_wrap((srcOff + 8n)), al_wrap((nbytes - 8n)), st1);
+  } else if ((nbytes >= 4n)) {
+    const lr = xaAirLEmit1(
+      "vd",
+      "i32",
+      "l.load",
+      [[sym("imm-type"), "i32"], [sym("var"), src], [sym("imm-i"), srcOff]],
+      st
+    );
+    const st1 = xaAirLEmit0(
+      "l.store",
+      [[sym("imm-type"), "i32"], [sym("var"), p], [sym("imm-i"), dstOff], [sym("var"), head(lr)]],
+      tail(lr)
+    );
+    return xaVlinSvCopyBytes(p, al_wrap((dstOff + 4n)), src, al_wrap((srcOff + 4n)), al_wrap((nbytes - 4n)), st1);
+  } else {
+    const lr = xaAirLEmit1(
+      "vb",
+      "i8",
+      "l.load",
+      [[sym("imm-type"), "i8"], [sym("var"), src], [sym("imm-i"), srcOff]],
+      st
+    );
+    const st1 = xaAirLEmit0(
+      "l.store",
+      [[sym("imm-type"), "i8"], [sym("var"), p], [sym("imm-i"), dstOff], [sym("var"), head(lr)]],
+      tail(lr)
+    );
+    return xaVlinSvCopyBytes(p, al_wrap((dstOff + 1n)), src, al_wrap((srcOff + 1n)), al_wrap((nbytes - 1n)), st1);
+  }
+}
+
+/** Copies packed `(src byte-off nbytes)` segments sequentially into untagged alloc `p` starting at `dst-off`. */
+export function xaVlinSvCopySegs(p: unknown, dstOff: unknown, segs: unknown, st: unknown): unknown {
+  if ((segs === null)) {
+    return st;
+  } else {
+    const seg = head(segs);
+    const nb = nth(2n, seg);
+    const st1 = xaVlinSvCopyBytes(p, dstOff, nth(0n, seg), nth(1n, seg), nb, st);
+    return xaVlinSvCopySegs(p, al_wrap((dstOff + nb)), tail(segs), st1);
+  }
+}
+
+/** Allocates a packed vector of `(sub . out)`, zeros any trailing padding word, copies `segs`, and tags with `(kind K)`. */
+export function xaVlinSvEmitPackedSegs(sub: unknown, out: unknown, segs: unknown, st: unknown): unknown {
+  const stride = xaVlinSvSubtagStride(sub);
+  const kindStr = xaVlinSvSubtagKind(sub);
+  const rawb = al_wrap((16n + al_wrap((out * stride))));
+  const totb = (al_wrap((rawb + 7n)) & -8n);
+  const hdr = al_wrap((al_wrap((totb * 256n)) + sub));
+  const pr = xaAirLEmit1("vp", "ptr", "l.alloc", [[sym("imm-i"), totb], [sym("imm-i"), hdr]], st);
+  const p = head(pr);
+  const st1 = xaAirLEmit0(
+    "l.store",
+    [[sym("imm-type"), "i64"], [sym("var"), p], [sym("imm-i"), 8n], [sym("imm-i"), out]],
+    tail(pr)
+  );
+  const st2 = (
+    (rawb < totb)
+      ? xaAirLEmit0(
+        "l.store",
+        [
+          [sym("imm-type"), "i64"],
+          [sym("var"), p],
+          [sym("imm-i"), al_wrap((totb - 8n))],
+          [sym("imm-i"), 0n]
+        ],
+        st1
+      )
+      : st1
+  );
+  const st3 = xaVlinSvCopySegs(p, 16n, segs, st2);
+  const tr = xaAirLEmit1Facts(
+    "vr",
+    "val",
+    "l.tag",
+    [[sym("var"), p], [sym("imm-i"), 5n]],
+    [["kind", kindStr]],
+    st3
+  );
+  return cons(head(tr), xaVlinSvPutVs(head(tr), sub, out, tail(tr)));
+}
+
+/** Emits a small constant-length slice `[lo, hi)` of proven vector `(v, sub, n)` when within the inline cap, else nil. */
+export function xaVlinSvTrySlice(v: unknown, sub: unknown, n: unknown, lo: unknown, hi: unknown, st: unknown): unknown {
+  const out = ((numberp(lo) && numberp(hi)) ? (hi - lo) : -1n);
+  const cap = ((sub === 104n) ? 12n : 16n);
+  if ((numberp(lo) &&
+    numberp(hi) &&
+    (lo >= 0n) &&
+    (lo <= hi) &&
+    (hi <= n) &&
+    (out >= 0n) &&
+    (out <= cap))) {
+    if ((sub === 104n)) {
+      return xaVlinSvEmitBoxedSegs(out, [[v, lo, hi]], null, st);
+    } else {
+      const stride = xaVlinSvSubtagStride(sub);
+      return xaVlinSvEmitPackedSegs(sub, out, [[v, al_wrap((11n + al_wrap((lo * stride)))), al_wrap((out * stride))]], st);
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Attempts inline AIR-H lowering for small constant-length `vec-append`, `vec-sub`, `vec-take`, `vec-drop`, `vec-tail`. */
+export function xaVlinSvTryCallRt(rtName: unknown, vnames: unknown, st: unknown): unknown {
+  if ((al_truthy(xaVlinSvNotcP(st)) || (vnames === null))) {
+    return null;
+  } else if ((al_equal(rtName, "rt_b_vecx_append") && (xaListLen(vnames) === 2n))) {
+    const va = nth(0n, vnames);
+    const vb = nth(1n, vnames);
+    const sa = xaVlinSvGetVs(va, st);
+    const sb = xaVlinSvGetVs(vb, st);
+    if ((pairp(sa) && pairp(sb) && (head(sa) === head(sb)) && (al_wrap((tail(sa) + tail(sb))) <= 12n))) {
+      const sub = head(sa);
+      const m = tail(sa);
+      const n = tail(sb);
+      const out = al_wrap((m + n));
+      if ((sub === 104n)) {
+        return xaVlinSvEmitBoxedSegs(out, [[va, 0n, m], [vb, 0n, n]], null, st);
+      } else {
+        const stride = xaVlinSvSubtagStride(sub);
+        return xaVlinSvEmitPackedSegs(sub, out, [[va, 11n, al_wrap((m * stride))], [vb, 11n, al_wrap((n * stride))]], st);
+      }
+    } else {
+      return null;
+    }
+  } else if ((al_equal(rtName, "rt_b_vecx_sub") && (xaListLen(vnames) === 3n))) {
+    const sv = xaVlinSvGetVs(nth(0n, vnames), st);
+    if (pairp(sv)) {
+      return xaVlinSvTrySlice(nth(0n, vnames), head(sv), tail(sv), xaVlinSvGetCi(nth(1n, vnames), st), xaVlinSvGetCi(nth(2n, vnames), st), st);
+    } else {
+      return null;
+    }
+  } else if ((al_equal(rtName, "rt_b_vecx_take") && (xaListLen(vnames) === 2n))) {
+    const sv = xaVlinSvGetVs(nth(0n, vnames), st);
+    if (pairp(sv)) {
+      return xaVlinSvTrySlice(nth(0n, vnames), head(sv), tail(sv), 0n, xaVlinSvGetCi(nth(1n, vnames), st), st);
+    } else {
+      return null;
+    }
+  } else if ((al_equal(rtName, "rt_b_vecx_drop") && (xaListLen(vnames) === 2n))) {
+    const sv = xaVlinSvGetVs(nth(0n, vnames), st);
+    if (pairp(sv)) {
+      return xaVlinSvTrySlice(nth(0n, vnames), head(sv), tail(sv), xaVlinSvGetCi(nth(1n, vnames), st), tail(sv), st);
+    } else {
+      return null;
+    }
+  } else if ((al_equal(rtName, "rt_b_vecx_tail") && (xaListLen(vnames) === 1n))) {
+    const sv = xaVlinSvGetVs(nth(0n, vnames), st);
+    if (pairp(sv)) {
+      return xaVlinSvTrySlice(nth(0n, vnames), head(sv), tail(sv), 1n, tail(sv), st);
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Builds a closed-world frame `'vop` for constant-length vector append/slice builtins, or nil for other builtins. */
+export function xaVlinSvCwFrame(bn: unknown, args: unknown, argc: unknown): unknown {
+  if ((al_equal(bn, "vec-append") && (argc === 2n))) {
+    return [sym("vop"), sym("append"), 0n, 0n, 2n];
+  } else if ((al_equal(bn, "vec-tail") && (argc === 1n))) {
+    return [sym("vop"), sym("tail"), 1n, 0n, 1n];
+  } else if ((al_equal(bn, "vec-sub") &&
+    (argc === 3n) &&
+    numberp(nth(1n, args)) &&
+    (!(f64p(nth(1n, args)))) &&
+    numberp(nth(2n, args)) &&
+    (!(f64p(nth(2n, args)))))) {
+    return [sym("vop"), sym("sub"), nth(1n, args), nth(2n, args), 3n];
+  } else if ((al_equal(bn, "vec-take") &&
+    (argc === 2n) &&
+    numberp(nth(1n, args)) &&
+    (!(f64p(nth(1n, args)))))) {
+    return [sym("vop"), sym("take"), 0n, nth(1n, args), 2n];
+  } else if ((al_equal(bn, "vec-drop") &&
+    (argc === 2n) &&
+    numberp(nth(1n, args)) &&
+    (!(f64p(nth(1n, args)))))) {
+    return [sym("vop"), sym("drop"), nth(1n, args), 0n, 2n];
+  } else {
+    return null;
+  }
+}
+
+/** Extracts `(air-kind . N)` from a closed-world fixed-length vector kind `(S tvec k N)` or plain-vec kind, else nil. */
+export function xaVlinSvCwVecShape(k: unknown): unknown {
+  if ((al_truthy(xaAirLCwStP(k)) &&
+    al_eq(head(k), sym("s")) &&
+    al_eq(nth(1n, k), sym("tvec")) &&
+    numberp(nth(3n, k)))) {
+    return cons(nth(2n, k), nth(3n, k));
+  } else {
+    const pl = xaAirLCwStPlainLen(k);
+    if (numberp(pl)) {
+      return cons("vec", pl);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Builds a closed-world fixed-length vector kind `(S tvec k N)` or `(S tup N)` for valid length `n`, else `'none`. */
+export function xaVlinSvCwMkKind(k: unknown, n: unknown): unknown {
+  const sub = xaVlinSvKindSubtag(k);
+  if (((sub === null) || (n < 0n) || (n > xaVlinSvMaxLen(sub)))) {
+    return sym("none");
+  } else if (al_equal(k, "vec")) {
+    return [sym("s"), sym("tup"), n];
+  } else {
+    return [sym("s"), sym("tvec"), k, n];
+  }
+}
+
+/** Evaluates a `'vop` closed-world frame over kind stack `vs`, preserving exact `(S tvec k N)`/`(S tup N)` shapes. */
+export function xaVlinSvCwStep(fr: unknown, vs: unknown, ctx: unknown): unknown {
+  const op = nth(1n, fr);
+  const a = nth(2n, fr);
+  const b = nth(3n, fr);
+  const pr = xaAirLCwTake(vs, nth(4n, fr), null);
+  const ks = xaAirLCwK1All(head(pr), null);
+  const k0 = head(ks);
+  const s0 = xaVlinSvCwVecShape(k0);
+  const res = (al_eq(k0, sym("bot")) ? sym("bot") : ((s0 === null) ? sym("none") : (al_eq(op, sym("append")) ? (() => {
+    const s1 = xaVlinSvCwVecShape(nth(1n, ks));
+    if ((pairp(s1) && al_equal(head(s0), head(s1)))) {
+      return xaVlinSvCwMkKind(head(s0), (tail(s0) + tail(s1)));
+    } else {
+      return sym("none");
+    }
+  })() : (al_eq(op, sym("sub")) ? (((a >= 0n) && (a <= b) && (b <= tail(s0))) ? xaVlinSvCwMkKind(head(s0), (b - a)) : sym("none")) : (al_eq(op, sym("take")) ? (((b >= 0n) && (b <= tail(s0))) ? xaVlinSvCwMkKind(head(s0), b) : sym("none")) : ((al_eq(op, sym("drop")) || al_eq(op, sym("tail"))) ? (((a >= 0n) && (a <= tail(s0))) ? xaVlinSvCwMkKind(head(s0), (tail(s0) - a)) : sym("none")) : sym("none")))))));
+  return cons(cons(res, tail(pr)), ctx);
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 242 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 248 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -194,6 +194,10 @@ export function xaInstSize(ins: unknown, pos: unknown): unknown {
     case 54n:
     case 68n:
     case 75n:
+    case 228n:
+    case 231n:
+    case 233n:
+    case 234n:
     {
       return 2n;
     }
@@ -236,6 +240,11 @@ export function xaInstSize(ins: unknown, pos: unknown): unknown {
       return xaPushiSize(nth(1n, ins));
     }
     case 21n:
+    case 227n:
+    case 229n:
+    case 230n:
+    case 232n:
+    case 237n:
     {
       return 1n;
     }
@@ -249,6 +258,8 @@ export function xaInstSize(ins: unknown, pos: unknown): unknown {
     case 76n:
     case 78n:
     case 139n:
+    case 235n:
+    case 236n:
     {
       return 4n;
     }
@@ -280,8 +291,42 @@ export function xaInstSize(ins: unknown, pos: unknown): unknown {
     }
     case 196n:
     case 197n:
+    case 210n:
+    case 211n:
     {
-      return al_wrap((xaXidxRexLen(ins) + al_wrap((3n + xaIdxDispTailLen(nth(2n, ins), nth(4n, ins))))));
+      return xaXidxSize(ins);
+    }
+    case 215n:
+    case 216n:
+    case 225n:
+    {
+      return 5n;
+    }
+    case 226n:
+    {
+      return 6n;
+    }
+    case 217n:
+    case 218n:
+    case 219n:
+    case 222n:
+    case 224n:
+    case 221n:
+    case 223n:
+    {
+      if (((nth(1n, ins) >= 8n) || (nth(2n, ins) >= 8n))) {
+        return 5n;
+      } else {
+        return 4n;
+      }
+    }
+    case 220n:
+    {
+      if ((nth(1n, ins) >= 8n)) {
+        return 6n;
+      } else {
+        return 5n;
+      }
     }
     case 46n:
     case 47n:
@@ -520,6 +565,9 @@ export function xaInstSize(ins: unknown, pos: unknown): unknown {
     case 206n:
     case 208n:
     case 209n:
+    case 240n:
+    case 241n:
+    case 242n:
     {
       if (((nth(1n, ins) >= 8n) || (nth(2n, ins) >= 8n))) {
         return 5n;
@@ -546,6 +594,9 @@ export function xaInstSize(ins: unknown, pos: unknown): unknown {
     case 176n:
     case 177n:
     case 178n:
+    case 212n:
+    case 213n:
+    case 214n:
     {
       return 5n;
     }
@@ -575,6 +626,7 @@ export function xaInstSize(ins: unknown, pos: unknown): unknown {
     }
     case 155n:
     case 156n:
+    case 239n:
     {
       if (((nth(1n, ins) >= 8n) || (nth(2n, ins) >= 8n))) {
         return 6n;
@@ -598,9 +650,42 @@ export function xaInstSize(ins: unknown, pos: unknown): unknown {
         return 2n;
       }
     }
-    default:
+    case 238n:
+    {
+      if ((nth(1n, ins) >= 8n)) {
+        return 3n;
+      } else {
+        return 2n;
+      }
+    }
+    case 1n:
+    case 22n:
+    case 23n:
+    case 24n:
+    case 25n:
+    case 26n:
+    case 27n:
+    case 28n:
+    case 29n:
+    case 30n:
+    case 55n:
+    case 56n:
+    case 57n:
+    case 58n:
+    case 61n:
+    case 62n:
+    case 63n:
+    case 64n:
+    case 65n:
+    case 66n:
+    case 67n:
+    case 182n:
     {
       return 3n;
+    }
+    default:
+    {
+      return xaX64MirUnknownErr(head(ins));
     }
   }
 }
@@ -1117,9 +1202,18 @@ function xaEncInstRawLow(ins: unknown, vaddr: unknown, lbls: unknown, acc: unkno
     {
       return xaEncPfxRexwXrRaw(102n, 110n, nth(1n, ins), nth(2n, ins), acc);
     }
-    default:
+    case 61n:
+    case 62n:
+    case 63n:
+    case 64n:
+    case 65n:
+    case 66n:
     {
       return xaEncUnaryRaw(op, nth(1n, ins), acc);
+    }
+    default:
+    {
+      return xaX64MirUnknownErr(op);
     }
   }
 }
@@ -1251,7 +1345,7 @@ function xaEncInstRawMid(ins: unknown, vaddr: unknown, lbls: unknown, acc: unkno
     }
     case 110n:
     {
-      return xaEncVexYyyRaw(2n, 1n, 184n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
+      return xaEncVexRrrPpRaw(2n, 1n, 1n, (al_equal(nth(4n, ins), 0n) ? 0n : 1n), 184n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
     }
     case 111n:
     {
@@ -1311,7 +1405,7 @@ function xaEncInstRawMid(ins: unknown, vaddr: unknown, lbls: unknown, acc: unkno
     }
     case 125n:
     {
-      return xaEncVexYyyPpRaw(2n, 1n, 0n, 184n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
+      return xaEncVexRrrPpRaw(2n, 1n, 0n, (al_equal(nth(4n, ins), 0n) ? 0n : 1n), 184n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
     }
     case 126n:
     {
@@ -1331,7 +1425,7 @@ function xaEncInstRawMid(ins: unknown, vaddr: unknown, lbls: unknown, acc: unkno
     }
     default:
     {
-      return xaEncUnaryRaw(op, nth(1n, ins), acc);
+      return xaX64MirUnknownErr(op);
     }
   }
 }
@@ -1468,6 +1562,22 @@ function xaEncInstRawHigh(ins: unknown, vaddr: unknown, lbls: unknown, acc: unkn
     case 160n:
     {
       return xaEnc0f38XxRaw(205n, nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 239n:
+    {
+      return xaEnc0f3aXxiRaw(204n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
+    }
+    case 240n:
+    {
+      return xaEnc0f38XxRaw(200n, nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 241n:
+    {
+      return xaEnc0f38XxRaw(201n, nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 242n:
+    {
+      return xaEnc0f38XxRaw(202n, nth(1n, ins), nth(2n, ins), acc);
     }
     case 161n:
     {
@@ -1617,6 +1727,18 @@ function xaEncInstRawHigh(ins: unknown, vaddr: unknown, lbls: unknown, acc: unkn
     {
       return xaEncXxRaw(102n, 81n, nth(1n, ins), nth(2n, ins), acc);
     }
+    case 212n:
+    {
+      return xaEncVexYyyRaw(1n, 0n, 92n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
+    }
+    case 213n:
+    {
+      return xaEncVexYyyRaw(1n, 0n, 94n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
+    }
+    case 214n:
+    {
+      return xaEncVexYyPpRaw(1n, 1n, 81n, nth(1n, ins), nth(2n, ins), acc);
+    }
     case 186n:
     {
       return xaEncFenceRaw(nth(1n, ins), acc);
@@ -1631,11 +1753,81 @@ function xaEncInstRawHigh(ins: unknown, vaddr: unknown, lbls: unknown, acc: unkn
     }
     case 196n:
     {
-      return xaEncPfxXidxRaw(242n, nth(1n, ins), nth(2n, ins), nth(3n, ins), nth(5n, ins), nth(4n, ins), acc);
+      return xaEncPfxXidxRaw(242n, 16n, nth(1n, ins), nth(2n, ins), nth(3n, ins), nth(5n, ins), nth(4n, ins), acc);
     }
     case 197n:
     {
-      return xaEncPfxXidxRaw(243n, nth(1n, ins), nth(2n, ins), nth(3n, ins), nth(5n, ins), nth(4n, ins), acc);
+      return xaEncPfxXidxRaw(243n, 16n, nth(1n, ins), nth(2n, ins), nth(3n, ins), nth(5n, ins), nth(4n, ins), acc);
+    }
+    case 210n:
+    case 211n:
+    {
+      return xaEncVsibRaw(ins, acc);
+    }
+    case 215n:
+    case 216n:
+    case 217n:
+    case 218n:
+    case 219n:
+    case 220n:
+    case 221n:
+    case 222n:
+    case 223n:
+    case 224n:
+    case 225n:
+    case 226n:
+    {
+      return xaEncFpxRaw(op, ins, acc);
+    }
+    case 227n:
+    {
+      return cons(xaPk1(236n), acc);
+    }
+    case 228n:
+    {
+      return cons(xaPk2(102n, 237n), acc);
+    }
+    case 229n:
+    {
+      return cons(xaPk1(237n), acc);
+    }
+    case 230n:
+    {
+      return cons(xaPk1(238n), acc);
+    }
+    case 231n:
+    {
+      return cons(xaPk2(102n, 239n), acc);
+    }
+    case 232n:
+    {
+      return cons(xaPk1(239n), acc);
+    }
+    case 233n:
+    {
+      return cons(xaPk2(15n, 50n), acc);
+    }
+    case 234n:
+    {
+      return cons(xaPk2(15n, 48n), acc);
+    }
+    case 235n:
+    {
+      const r = xaChkReg16(nth(1n, ins), "rdrand");
+      return cons(xaPk4((72n | xaRegHi(r)), 15n, 199n, (240n | (r & 7n))), acc);
+    }
+    case 236n:
+    {
+      const r = xaChkReg16(nth(1n, ins), "rdseed");
+      return cons(xaPk4((72n | xaRegHi(r)), 15n, 199n, (248n | (r & 7n))), acc);
+    }
+    case 237n:
+    {
+      return cons(xaPk1(244n), acc);
+    }
+    case 238n:
+    {
+      return xaEncDiv32Raw(nth(1n, ins), acc);
     }
     case 189n:
     {
@@ -1651,7 +1843,7 @@ function xaEncInstRawHigh(ins: unknown, vaddr: unknown, lbls: unknown, acc: unkn
     }
     default:
     {
-      return xaEncUnaryRaw(op, nth(1n, ins), acc);
+      return xaX64MirUnknownErr(op);
     }
   }
 }
@@ -2034,7 +2226,7 @@ export function xaEncPfx0f3aXxiRaw(pfx: unknown, opc3: unknown, xdst: unknown, x
   }
 }
 
-/** Encode unprefixed 3-byte 0x0F 0x38 XMM-to-XMM SHA-NI ops ([REX] 0x0F 0x38 opc3 ModRM: sha256rnds2/msg1/msg2). */
+/** Encode unprefixed 3-byte 0x0F 0x38 XMM-to-XMM SHA-NI ops ([REX] 0x0F 0x38 opc3 ModRM: sha1nexte/msg1/msg2, sha256rnds2/msg1/msg2). */
 export function xaEnc0f38XxRaw(opc3: unknown, xdst: unknown, xsrc: unknown, acc: unknown): unknown {
   const d = xaChkReg16(xdst, "0f38-xx");
   const s = xaChkReg16(xsrc, "0f38-xx");
@@ -2045,6 +2237,21 @@ export function xaEnc0f38XxRaw(opc3: unknown, xdst: unknown, xsrc: unknown, acc:
     return cons(xaPk5(xaRex(0n, dhi, 0n, shi), 15n, 56n, opc3, mrm), acc);
   } else {
     return cons(xaPk4(15n, 56n, opc3, mrm), acc);
+  }
+}
+
+/** Encode unprefixed 3-byte 0x0F 0x3A XMM-to-XMM immediate SHA-NI ops ([REX] 0x0F 0x3A opc3 ModRM imm8: sha1rnds4). */
+export function xaEnc0f3aXxiRaw(opc3: unknown, xdst: unknown, xsrc: unknown, imm8: unknown, acc: unknown): unknown {
+  const d = xaChkReg16(xdst, "0f3a-xxi");
+  const s = xaChkReg16(xsrc, "0f3a-xxi");
+  const ib = xaChkU8(imm8, "0f3a-xxi");
+  const dhi = xaRegHi(d);
+  const shi = xaRegHi(s);
+  const mrm = xaModrm(3n, xaRegLo(d), xaRegLo(s));
+  if (((dhi === 1n) || (shi === 1n))) {
+    return cons(xaPk6(xaRex(0n, dhi, 0n, shi), 15n, 58n, opc3, mrm, ib), acc);
+  } else {
+    return cons(xaPk5(15n, 58n, opc3, mrm, ib), acc);
   }
 }
 
@@ -2133,6 +2340,89 @@ export function xaEncVexYyPpRaw(m5: unknown, pp: unknown, opc: unknown, dst: unk
   const b2 = xaVexB2Pp(0n, 0n, 1n, pp);
   const mrm = xaModrm(3n, xaRegLo(dst), xaRegLo(src));
   return cons(xaPk5(196n, b1, b2, opc, mrm), acc);
+}
+
+/** Encode the W13-D SSE2 dot/mask and VEX scalar FMA / F16C forms, with no implicit operands. */
+export function xaEncFpxRaw(op: unknown, ins: unknown, acc: unknown): unknown {
+  const d = xaChkReg16(nth(1n, ins), "fpx");
+  const s = nth(2n, ins);
+  const u = nth(3n, ins);
+  switch (op) {
+    case 215n:
+    case 216n:
+    {
+      return xaEncVexRrrPpRaw(2n, 1n, ((op === 215n) ? 1n : 0n), 0n, 189n, d, xaChkReg16(s, "vfnmadd231"), xaChkReg16(u, "vfnmadd231"), acc);
+    }
+    case 217n:
+    case 218n:
+    case 219n:
+    case 222n:
+    case 224n:
+    {
+      return xaEncXxRaw(102n, (() => {
+        switch (op) {
+          case 217n:
+          {
+            return 245n;
+          }
+          case 218n:
+          {
+            return 96n;
+          }
+          case 219n:
+          {
+            return 104n;
+          }
+          case 222n:
+          {
+            return 107n;
+          }
+          default:
+          {
+            return 223n;
+          }
+        }
+      })(), d, s, acc);
+    }
+    case 220n:
+    {
+      const imm = xaChkU8(s, "psraw");
+      const m = xaModrm(3n, 4n, xaRegLo(d));
+      if ((d >= 8n)) {
+        return cons(xaPk6(102n, 65n, 15n, 113n, m, imm), acc);
+      } else {
+        return cons(xaPk5(102n, 15n, 113n, m, imm), acc);
+      }
+    }
+    case 221n:
+    case 223n:
+    {
+      const r = xaChkReg16(s, "shufps/cmpps");
+      const imm = xaChkU8(u, "shufps/cmpps");
+      const opc = ((op === 221n) ? 198n : 194n);
+      const m = xaModrm(3n, xaRegLo(d), xaRegLo(r));
+      if (((d >= 8n) || (r >= 8n))) {
+        return cons(xaPk5(xaRex(0n, xaRegHi(d), 0n, xaRegHi(r)), 15n, opc, m, imm), acc);
+      } else {
+        return cons(xaPk4(15n, opc, m, imm), acc);
+      }
+    }
+    case 225n:
+    {
+      return xaEncVexRrrPpRaw(2n, 1n, 0n, 0n, 19n, d, 0n, xaChkReg16(s, "vcvtph2ps"), acc);
+    }
+    default:
+    {
+      const r = xaChkReg16(s, "vcvtps2ph");
+      const b1 = xaVexB1(xaRegHi(r), xaRegHi(d), 3n);
+      const m = xaModrm(3n, xaRegLo(r), xaRegLo(d));
+      if (al_equal(u, 0n)) {
+        return cons(xaPk6(196n, b1, 121n, 29n, m, 0n), acc);
+      } else {
+        throw new Error("vcvtps2ph requires the RNE immediate 0");
+      }
+    }
+  }
 }
 
 /** Encode AVX vextractf128 xmm, ymm, imm8 (3-byte VEX map 0F3A, opcode 0x19). */
@@ -2430,42 +2720,91 @@ export function xaEncIdxopDispRaw(w: unknown, opc: unknown, r: unknown, base: un
 }
 
 /**
- * Byte count (0 or 1) of the optional REX prefix of a scalar SSE SIB load (196/197): present only when the XMM
- * register, the index or the base is an extended register (REX.R / REX.X / REX.B).
+ * Exact byte length of an XMM SIB memory op, the movsd / movss loads (196 / 197) and the vector moves (210 load, 211
+ * store): `pfx [REX] 0F opc` (REX only for an extended XMM, base or index register) or, for kinds 2 / 3 of 210 / 211,
+ * a 3-byte VEX + opc, then ModR/M, SIB and disp0/8/32.
  */
-export function xaXidxRexLen(ins: unknown): unknown {
-  if (((nth(1n, ins) >= 8n) || (nth(2n, ins) >= 8n) || (nth(3n, ins) >= 8n))) {
-    return 1n;
+export function xaXidxSize(ins: unknown): unknown {
+  return al_wrap(((
+    (((head(ins) >= 210n) && (nth(6n, ins) >= 2n)) ||
+      (nth(1n, ins) >= 8n) ||
+      (nth(2n, ins) >= 8n) ||
+      (nth(3n, ins) >= 8n))
+      ? 4n
+      : 3n
+  ) + xaIdxDispTailLen(((head(ins) === 211n) ? nth(1n, ins) : nth(2n, ins)), nth(4n, ins))));
+}
+
+/**
+ * Encode an XMM SIB memory op `pfx [REX] 0F opc2 /r` of xmm and [base + idx*2^sc + disp] (movsd / movss loads 196 /
+ * 197, the movupd / movdqu kinds of 210 / 211): rbp/r13 bases keep a disp8 0, rsp/r12 bases need no extra SIB, an
+ * rsp index is rejected and r12 is a legal index.
+ */
+export function xaEncPfxXidxRaw(pfx: unknown, opc2: unknown, xmm: unknown, base: unknown, idx: unknown, sc: unknown, disp: unknown, acc: unknown): unknown {
+  const x = xaChkReg16(xmm, "pfx-xidx");
+  const b = xaChkReg16(base, "pfx-xidx");
+  const i = xaChkSibIdx(idx, sc);
+  const rex = xaRex(0n, xaRegHi(x), xaRegHi(i), xaRegHi(b));
+  return xaEncSibTailRaw(xaRegLo(x), b, i, sc, disp, ((rex === 64n) ? cons(xaPk3(pfx, 15n, opc2), acc) : cons(xaPk4(pfx, rex, 15n, opc2), acc)));
+}
+
+/** Validate a SIB index register (reg 4 is the no-index encoding, so rsp is never an index) and scale log2 0..3. */
+export function xaChkSibIdx(idx: unknown, sc: unknown): unknown {
+  const i = xaChkReg16(idx, "sib-index");
+  if ((i === 4n)) {
+    throw new Error("x86-64 SIB index cannot be rsp (reg 4)");
+  } else if (((sc >= 0n) && (sc <= 3n))) {
+    return i;
   } else {
-    return 0n;
+    throw new Error(("Invalid SIB scale log2: " + al_str(sc)));
   }
 }
 
 /**
- * Encode a scalar SSE SIB load `pfx [REX] 0F 10 /r` (movsd F2 / movss F3) of xmm from [base + idx*2^sc + disp]:
- * rbp/r13 bases keep a disp8 0, rsp/r12 bases need no extra SIB, an rsp index is rejected and r12 is a legal index.
+ * Emit the ModR/M (rm = 100) + SIB + disp0/8/32 tail of [base + idx*2^sc + disp] with `rl` in ModR/M.reg; an
+ * rbp/r13 base has no disp0 form, so it keeps a disp8 of 0.
  */
-export function xaEncPfxXidxRaw(pfx: unknown, xmm: unknown, base: unknown, idx: unknown, sc: unknown, disp: unknown, acc: unknown): unknown {
-  const x = xaChkReg16(xmm, "pfx-xidx");
-  const b = xaChkReg16(base, "pfx-xidx");
-  const i = xaChkReg16(idx, "pfx-xidx");
-  const _i = ((i === 4n) ? (() => { throw new Error("x86-64 SIB index cannot be rsp (reg 4)"); })() : i);
-  const _sc = (
-    ((sc >= 0n) && (sc <= 3n))
-      ? sc
-      : (() => { throw new Error(("Invalid SIB scale log2: " + al_str(sc))); })()
-  );
-  const rex = xaRex(0n, xaRegHi(x), xaRegHi(i), xaRegHi(b));
-  const rl = xaRegLo(x);
+export function xaEncSibTailRaw(rl: unknown, b: unknown, i: unknown, sc: unknown, disp: unknown, acc: unknown): unknown {
   const bl = xaRegLo(b);
-  const sib = al_wrap((al_wrap((al_wrap((_sc * 64n)) + al_wrap((xaRegLo(i) * 8n)))) + bl));
-  const a1 = ((rex === 64n) ? cons(xaPk3(pfx, 15n, 16n), acc) : cons(xaPk4(pfx, rex, 15n, 16n), acc));
+  const sib = al_wrap((al_wrap((al_wrap((sc * 64n)) + al_wrap((xaRegLo(i) * 8n)))) + xaRegLo(b)));
   if (((disp === 0n) && (!(bl === 5n)))) {
-    return cons(xaPk2(xaModrm(0n, rl, 4n), sib), a1);
+    return cons(xaPk2(xaModrm(0n, rl, 4n), sib), acc);
   } else if (al_truthy(xaI8Fits(disp))) {
-    return cons(xaPk3(xaModrm(1n, rl, 4n), sib, disp), a1);
+    return cons(xaPk3(xaModrm(1n, rl, 4n), sib, disp), acc);
   } else {
-    return cons(xaPkU32(xaChkI32(disp, "xidx-disp32")), cons(xaPk2(xaModrm(2n, rl, 4n), sib), a1));
+    return cons(xaPkU32(xaChkI32(disp, "sib-disp32")), cons(xaPk2(xaModrm(2n, rl, 4n), sib), acc));
+  }
+}
+
+/**
+ * Encode a SIB vector move, load `(210 x base idx disp sc kind)` or store `(211 base idx x disp sc kind)`: kind 0
+ * movupd (66 0F 10/11), 1 movdqu (F3 0F 6F/7F), 2 vmovupd ymm and 3 vmovdqu ymm (3-byte VEX.256 66/F3 0F carrying
+ * ~R, ~X and ~B; vvvv unused).
+ */
+export function xaEncVsibRaw(ins: unknown, acc: unknown): unknown {
+  const stP = al_bool((head(ins) === 211n));
+  const x = (al_truthy(stP) ? nth(3n, ins) : nth(1n, ins));
+  const b = (al_truthy(stP) ? nth(1n, ins) : nth(2n, ins));
+  const i = (al_truthy(stP) ? nth(2n, ins) : nth(3n, ins));
+  const k = nth(6n, ins);
+  const opc = (((k & 1n) === 0n) ? (al_truthy(stP) ? 17n : 16n) : (al_truthy(stP) ? 127n : 111n));
+  if ((!((k >= 0n) && (k <= 3n)))) {
+    throw new Error(("Invalid SIB vector move kind (0..3): " + al_str(k)));
+  } else if ((k < 2n)) {
+    return xaEncPfxXidxRaw(((k === 0n) ? 102n : 243n), opc, x, b, i, nth(5n, ins), nth(4n, ins), acc);
+  } else {
+    const xc = xaChkReg16(x, "vsib");
+    const bc = xaChkReg16(b, "vsib");
+    const ic = xaChkSibIdx(i, nth(5n, ins));
+    return xaEncSibTailRaw(xaRegLo(xc), bc, ic, nth(5n, ins), nth(4n, ins), cons(
+      xaPk4(
+        196n,
+        (xaVexB1(xaRegHi(xc), xaRegHi(bc), 1n) ^ al_wrap((xaRegHi(ic) << 6n))),
+        xaVexB2Pp(0n, 0n, 1n, al_wrap((k - 1n))),
+        opc
+      ),
+      acc
+    ));
   }
 }
 
@@ -2592,6 +2931,16 @@ export function xaEncUnaryRaw(op: unknown, dst: unknown, acc: unknown): unknown 
   return cons(xaPk3(rex, 247n, mrm), acc);
 }
 
+/** Encode 32-bit unsigned `div r32` ([REX.B] 0xF7 /6), zero-extending quotient EAX -> RAX. */
+export function xaEncDiv32Raw(dst: unknown, acc: unknown): unknown {
+  const mrm = xaModrm(3n, 6n, xaRegLo(dst));
+  if ((dst >= 8n)) {
+    return cons(xaPk3(65n, 247n, mrm), acc);
+  } else {
+    return cons(xaPk2(247n, mrm), acc);
+  }
+}
+
 /** Encode test r64, imm using compact 8-bit test for 0..127 or REX.W 0xF7 /0 imm32 otherwise. */
 export function xaEncTestriRaw(dst: unknown, imm: unknown, acc: unknown): unknown {
   if (((imm >= 0n) && (imm <= 127n))) {
@@ -2677,10 +3026,10 @@ export function xaPass1Loop(insts: unknown, pos: unknown, vbase: unknown, tbl: u
 
 /**
  * Fuse the all-numeric check into sizing when emitting data. A mixed stream retries from the original
- * position and label table, returning `(numeric-insts size . labels)` for pass 2.
+ * position and label table, returning `(numeric-insts size . labels)` for pass 2. Public: src/xa_comp_mod_mir.aln
+ * sizes its data the same way, so a per-module XAO build must link it.
  */
-// local
-function xaPass1Data(insts: unknown, pos: unknown, vbase: unknown, tbl: unknown): unknown {
+export function xaPass1Data(insts: unknown, pos: unknown, vbase: unknown, tbl: unknown): unknown {
   const p1 = xaPass1Loop(insts, pos, vbase, tbl);
   if ((p1 === null)) {
     const norm = xaNormInstsLoop(insts, null);
@@ -4034,8 +4383,7 @@ export function xaStreamResolveLoop(revacc: unknown, tbl: unknown, out: unknown)
  * Only standalone runtime buffers may move. Other zero runs can be string padding, parts of
  * initialized records, or members of a range traversed through start/end labels.
  */
-// local
-function xaRtBssBufferP(lbl: unknown): unknown {
+export function xaRtBssBufferP(lbl: unknown): unknown {
   return (
     al_equal(lbl, "rt_actor_buckets") ||
     (
@@ -5032,6 +5380,7 @@ export function xaObjX64UnwPreOkP(ins: unknown): unknown {
     case 64n:
     case 65n:
     case 66n:
+    case 238n:
     case 67n:
     case 69n:
     case 70n:

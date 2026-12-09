@@ -41,9 +41,9 @@
   (def sysid-shape? ((v f64-vec) (rows int) (cols int) (cap int)) -> bool
     (and (fx= (sysid-cells rows cols cap) (len v)) (c/ctrl-vec-finite? v)))
 
-  ;; Writes a generated matrix into a single affine vector.
+  ;; Writes a generated matrix into a single affine vector (#505 BCE).
   (def- fill ((out !f64-vec) (f (fn (i64) f64)) (i i64) (stop i64)) -> f64-vec
-    (if (fx= i stop) out (fill (f64-vec-set out i (f i)) f (fx+ i 1) stop)))
+    (if (fx>= i stop) out (fill (f64-vec-set out i (f i)) f (fx+ i 1) stop)))
 
   ;; Allocates a packed matrix only for a word-sized count within the supplied cap.
   (def sysid-tabulate ((n int) (cap int) (f (fn (i64) f64))) -> f64-vec
@@ -58,10 +58,9 @@
 
   ;; ---------------------------------------------------------------------------
   ;; Lean SVD for private callers that read only singular values, V^T and the U columns of nonzero singular
-  ;; values. It repeats l/svd operation for operation (power-of-two prescaling, transposition of wide input,
-  ;; Householder pre-reduction of tall input, cyclic one-sided Jacobi, descending selection sort) except that U
-  ;; columns of numerically zero singular values stay zero instead of being completed to an orthonormal basis.
-  ;; Input whose pre-reduction would take l/qr's column-scaled path is factored by l/svd itself.
+  ;; values. Repeats l/svd operation for operation (power-of-two prescaling, wide transposition, Householder QR
+  ;; pre-reduction, cyclic one-sided Jacobi with exact AVX2 FMA dot/axpy, descending selection sort) while caching
+  ;; column squared norms and square roots, holding wp/vp in registers across row p, and using c == 1.0 fast paths.
   ;; ---------------------------------------------------------------------------
 
   ;; U data (row stride = number of singular values), singular values, and V^T data.
@@ -77,105 +76,193 @@
   (def- lean-of ((sv l/SvdResult)) -> LeanSvd
     (lean (m/matrix-data (l/svdresult-u sv)) (l/svdresult-s sv) (m/matrix-data (l/svdresult-vt sv))))
 
-  ;; sqrt(1 + t*t) without overflow, exactly as m/f64-hypot computes hypot(1, t).
+  ;; sqrt(1 + x*x) without overflow, bit-identical to m/f64-hypot(1.0, x), skipping /1.0 and *1.0 when |x| <= 1.0.
   (defmacro hypot1 (x)
-    `(let* ((b# (let ((t# ,x)) (if (f64< t# 0.0) (f64- 0.0 t#) t#))) (hi# (if (f64> 1.0 b#) 1.0 b#))
-            (lo# (if (f64> 1.0 b#) b# 1.0)) (r# (f64/ lo# hi#)))
-       (f64* hi# (f64sqrt (f64+ 1.0 (f64* r# r#))))))
+    `(let ((b# (let ((t# ,x)) (if (f64< t# 0.0) (f64- 0.0 t#) t#))))
+       (if (f64> b# 1.0)
+         (let ((r# (f64/ 1.0 b#))) (f64* b# (f64sqrt (f64+ 1.0 (f64* r# r#)))))
+         (f64sqrt (f64+ 1.0 (f64* b# b#))))))
 
-  ;; Cyclic one-sided Jacobi on W (lanes 0..n-1) and V (lanes n..2n-1) in place: pairs p < q in row order, at
-  ;; most 60 sweeps, stopping after a sweep without rotation, with linalg's threshold and rotation arithmetic.
-  (def- jacobi ((cs (!vec f64-vec)) (n i64) (sw i64) (p i64) (q i64) (rot bool) (wp f64-vec) (app f64)) -> (!vec f64-vec)
+  ;; Seeds W columns (lanes 0..n-1), V identity columns (lanes n..2n-1), plus cached squared norms and square roots.
+  (def- jacobi-seed ((w (vec f64-vec)) (zn f64-vec) (j i64) (n i64) (cs (!vec f64-vec))
+                     (norms !f64-vec) (rn !f64-vec)) -> (tuple (vec f64-vec) f64-vec f64-vec)
+    (if (fx>= j n)
+      (if (fx<= n 1) (vec cs norms rn)
+        (let ((w0 (at cs 0)) (v0 (at cs n)) (a0 (f64-vec-ref norms 0)) (r0 (f64-vec-ref rn 0)))
+          (jacobi cs norms rn n 0 0 1 nil nil w0 v0 a0 r0)))
+      (let* ((wj (at w j)) (dj (f64-vec-dot wj wj)))
+        (jacobi-seed w zn (fx+ j 1) n
+                     (put (put cs j wj) (fx+ n j) (f64-vec-set (f64-vec-scale zn 0.0) j 1.0))
+                     (f64-vec-set norms j dj) (f64-vec-set rn j (f64sqrt dj))))))
+
+  ;; Cyclic one-sided Jacobi on W (0..n-1) and V (n..2n-1) in place: caches norms[j]/rn[j], holds both wp and vp in
+  ;; registers across row p (halving vec-set traffic), uses exact c==1.0 fast path & branchless sqrt(1+tv^2).
+  (def- jacobi ((cs (!vec f64-vec)) (norms !f64-vec) (rn !f64-vec) (n i64) (sw i64) (p i64) (q i64)
+                (rot bool) (dirty bool) (wp f64-vec) (vp f64-vec) (app f64) (rpp f64))
+      -> (tuple (vec f64-vec) f64-vec f64-vec)
     (if (fx>= q n)
-      (let ((p1 (fx+ p 1)))
-        (cond ((fx< p1 (fx- n 1)) (let ((w1 (at cs p1))) (jacobi cs n sw p1 (fx+ p1 1) rot w1 (f64-vec-dot w1 w1))))
-              ((or (not rot) (fx>= (fx+ sw 1) 60)) cs)
-              (t (let ((w0 (at cs 0))) (jacobi cs n (fx+ sw 1) 0 1 nil w0 (f64-vec-dot w0 w0))))))
-      (let* ((wq (at cs q)) (aqq (f64-vec-dot wq wq)) (apq (f64-vec-dot wp wq))
-             (thresh (f64* 1.0e-15 (f64* (f64sqrt app) (f64sqrt aqq)))))
+      (let* (((cs1 (!vec f64-vec)) (if dirty (put (put cs p wp) (fx+ n p) vp) cs))
+             ((nm1 !f64-vec) (if dirty (f64-vec-set norms p app) norms))
+             ((rn1 !f64-vec) (if dirty (f64-vec-set rn p rpp) rn))
+             (p1 (fx+ p 1)))
+        (cond
+          ((fx< p1 (fx- n 1))
+           (let ((w1 (at cs1 p1)) (v1 (at cs1 (fx+ n p1))) (ap1 (f64-vec-ref nm1 p1)) (rp1 (f64-vec-ref rn1 p1)))
+             (jacobi cs1 nm1 rn1 n sw p1 (fx+ p1 1) rot nil w1 v1 ap1 rp1)))
+          ((or (not rot) (fx>= (fx+ sw 1) 60)) (vec cs1 nm1 rn1))
+          (t
+           (let ((w0 (at cs1 0)) (v0 (at cs1 n)) (ap0 (f64-vec-ref nm1 0)) (rp0 (f64-vec-ref rn1 0)))
+             (jacobi cs1 nm1 rn1 n (fx+ sw 1) 0 1 nil nil w0 v0 ap0 rp0)))))
+      (let* ((wq (at cs q)) (aqq (f64-vec-ref norms q)) (rqq (f64-vec-ref rn q))
+             (apq (f64-vec-dot wp wq))
+             (thresh (f64* 1.0e-15 (f64* rpp rqq))))
         (if (or (f64= apq 0.0) (not (f64> (if (f64< apq 0.0) (f64- 0.0 apq) apq) thresh)))
-          (jacobi cs n sw p (fx+ q 1) rot wp app)
+          (jacobi cs norms rn n sw p (fx+ q 1) rot dirty wp vp app rpp)
           (let* ((tau (f64/ (f64- aqq app) (f64* 2.0 apq))) (r (hypot1 tau))
                  (tv (if (not (f64< tau 0.0)) (f64/ 1.0 (f64+ tau r)) (f64/ -1.0 (f64- r tau))))
-                 (c (f64/ 1.0 (hypot1 tv))) (s (f64* c tv)) (vp (at cs (fx+ n p))) (vq (at cs (fx+ n q)))
-                 (nwp (f64-vec-axpy (f64- 0.0 s) wq (f64-vec-scale wp c))) (nwq (f64-vec-axpy s wp (f64-vec-scale wq c)))
-                 (nvp (f64-vec-axpy (f64- 0.0 s) vq (f64-vec-scale vp c))) (nvq (f64-vec-axpy s vp (f64-vec-scale vq c))))
-            (jacobi (put (put (put (put cs p nwp) q nwq) (fx+ n p) nvp) (fx+ n q) nvq) n sw p (fx+ q 1) t
-              nwp (if (fx< (fx+ q 1) n) (f64-vec-dot nwp nwp) 0.0)))))))
+                 (c (f64/ 1.0 (f64sqrt (f64+ 1.0 (f64* tv tv)))))
+                 (vq (at cs (fx+ n q))))
+            (if (f64= c 1.0)
+              (let* ((ms (f64- 0.0 tv))
+                     (nwp (f64-vec-axpy ms wq wp)) (nwq (f64-vec-axpy tv wp wq))
+                     (nvp (f64-vec-axpy ms vq vp)) (nvq (f64-vec-axpy tv vp vq))
+                     (napp (f64-vec-dot nwp nwp)) (nrpp (f64sqrt napp))
+                     (naqq (f64-vec-dot nwq nwq)) (nrqq (f64sqrt naqq)))
+                (jacobi (put (put cs q nwq) (fx+ n q) nvq)
+                        (f64-vec-set norms q naqq) (f64-vec-set rn q nrqq) n sw p (fx+ q 1) t t nwp nvp napp nrpp))
+              (let* ((s (f64* c tv)) (ms (f64- 0.0 s))
+                     (nwp (f64-vec-axpy ms wq (f64-vec-scale wp c))) (nwq (f64-vec-axpy s wp (f64-vec-scale wq c)))
+                     (nvp (f64-vec-axpy ms vq (f64-vec-scale vp c))) (nvq (f64-vec-axpy s vp (f64-vec-scale vq c)))
+                     (napp (f64-vec-dot nwp nwp)) (nrpp (f64sqrt napp))
+                     (naqq (f64-vec-dot nwq nwq)) (nrqq (f64sqrt naqq)))
+                (jacobi (put (put cs q nwq) (fx+ n q) nvq)
+                        (f64-vec-set norms q naqq) (f64-vec-set rn q nrqq) n sw p (fx+ q 1) t t nwp nvp napp nrpp))))))))
 
-  ;; Seeds W with the columns of a and V with the identity columns.
-  (def- jacobi-seed ((w (vec f64-vec)) (zn f64-vec) (j i64) (n i64) (cs (!vec f64-vec))) -> (!vec f64-vec)
-    (if (fx>= j n) cs
-      (jacobi-seed w zn (fx+ j 1) n (put (put cs j (at w j)) (fx+ n j) (f64-vec-set (f64-vec-scale zn 0.0) j 1.0)))))
+  ;; Seeds identity permutation [0, 1, ..., n-1] for zero-copy descending singular value selection sort.
+  (def- init-perm! ((perm !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) perm (init-perm! (i64-vec-set perm i i) (fx+ i 1) n)))
 
-  ;; Euclidean norms of the converged W columns, stored as the vector in lane 2n.
-  (def- jacobi-norms ((cs (!vec f64-vec)) (j i64) (n i64) (s !f64-vec)) -> (!vec f64-vec)
-    (if (fx>= j n) (put cs (fx* 2 n) s)
-      (let ((w (at cs j))) (jacobi-norms cs (fx+ j 1) n (f64-vec-set s j (f64sqrt (f64-vec-dot w w)))))))
-
-  ;; First index of the largest value in lanes j..n-1 (strictly larger wins), as linalg's descending search.
-  (def- peak-index ((s f64-vec) (j i64) (n i64) (bi i64) (bv f64)) -> i64
+  ;; First index of the largest value in lanes j..n-1 (strictly larger wins), matching linalg's descending search.
+  (def- peak-index ((s &f64-vec) (j i64) (n i64) (bi i64) (bv f64)) -> i64
     (if (fx>= j n) bi
       (let ((v (f64-vec-ref s j))) (if (f64> v bv) (peak-index s (fx+ j 1) n j v) (peak-index s (fx+ j 1) n bi bv)))))
 
-  ;; Selection-sorts the singular values (lane 2n) with their W and V columns in descending order.
-  (def- jacobi-sort ((cs (!vec f64-vec)) (i i64) (n i64)) -> (!vec f64-vec)
-    (if (fx>= i (fx- n 1)) cs
-      (let* ((s (at cs (fx* 2 n))) (k (peak-index s (fx+ i 1) n i (f64-vec-ref s i))))
-        (if (fx= k i) (jacobi-sort cs (fx+ i 1) n)
-          (let ((si (f64-vec-ref s i)) (sk (f64-vec-ref s k)) (wi (at cs i)) (wk (at cs k))
-                (vi (at cs (fx+ n i))) (vk (at cs (fx+ n k))))
-            (jacobi-sort (put (put (put (put (put cs i wk) k wi) (fx+ n i) vk) (fx+ n k) vi) (fx* 2 n)
-                           (f64-vec-set (f64-vec-set s i sk) k si))
-              (fx+ i 1) n))))))
+  ;; Selection-sorts singular values s in descending order, recording column permutation in perm.
+  (def- sort-perm! ((s !f64-vec) (perm !i64-vec) (i i64) (n i64)) -> (pair f64-vec i64-vec)
+    (if (fx>= i (fx- n 1)) (cons s perm)
+      (let ((k (peak-index s (fx+ i 1) n i (f64-vec-ref s i))))
+        (if (fx= k i) (sort-perm! s perm (fx+ i 1) n)
+          (let ((si (f64-vec-ref s i)) (sk (f64-vec-ref s k))
+                (pi (i64-vec-ref perm i)) (pk (i64-vec-ref perm k)))
+            (sort-perm! (f64-vec-set (f64-vec-set s i sk) k si)
+                        (i64-vec-set (i64-vec-set perm i pk) k pi) (fx+ i 1) n))))))
 
-  ;; U columns w_j / s_j for singular values above stol; numerically zero ones stay the zero column.
-  (def- lean-u ((cs (vec f64-vec)) (s f64-vec) (zm f64-vec) (j i64) (n i64) (stol f64) (out (!vec f64-vec))) -> (!vec f64-vec)
-    (if (fx>= j n) out
+  ;; Writes scaled column j of U (row-major rows x n) directly from converged column w (#505 BCE).
+  (def- emit-u-col! ((w f64-vec) (inv f64) (j i64) (n i64) (r i64) (rows i64) (u !f64-vec)) -> !f64-vec
+    (if (fx>= r rows) u
+      (emit-u-col! w inv j n (fx+ r 1) rows (f64-vec-set u (fx+ (fx* r n) j) (f64* (f64-vec-ref w r) inv)))))
+
+  ;; Assembles row-major U (rows x n) directly from converged W columns using sorted permutation perm.
+  (def- build-lean-u! ((cs (vec f64-vec)) (s f64-vec) (perm i64-vec) (rows i64) (n i64) (stol f64) (j i64) (u !f64-vec))
+      -> f64-vec
+    (if (fx>= j n) u
       (let ((sj (f64-vec-ref s j)))
-        (lean-u cs s zm (fx+ j 1) n stol (put out j (if (f64> sj stol) (f64-vec-scale (at cs j) (f64/ 1.0 sj)) zm))))))
+        (if (f64> sj stol)
+          (build-lean-u! cs s perm rows n stol (fx+ j 1)
+                         (emit-u-col! (at cs (i64-vec-ref perm j)) (f64/ 1.0 sj) j n 0 rows u))
+          (build-lean-u! cs s perm rows n stol (fx+ j 1) u)))))
 
-  ;; One-sided Jacobi SVD of a validated m x n matrix with m >= n >= 1 (linalg's svd-tall-core, lean U).
+  ;; Copies n contiguous lanes from src[0..n) into dst[doff..doff+n) (#505 BCE).
+  (def- copy-row-into! ((src f64-vec) (i i64) (n i64) (dst !f64-vec) (doff i64)) -> !f64-vec
+    (if (fx>= i n) dst (copy-row-into! src (fx+ i 1) n (f64-vec-set dst (fx+ doff i) (f64-vec-ref src i)) doff)))
+
+  ;; Assembles row-major V^T (n x n) directly from converged V columns using sorted permutation perm.
+  (def- build-lean-vt! ((cs (vec f64-vec)) (perm i64-vec) (n i64) (j i64) (vt !f64-vec)) -> f64-vec
+    (if (fx>= j n) vt
+      (build-lean-vt! cs perm n (fx+ j 1)
+                      (copy-row-into! (at cs (fx+ n (i64-vec-ref perm j))) 0 n vt (fx* j n)))))
+
+  ;; One-sided Jacobi SVD of a validated m x n matrix with m >= n >= 1 (cached norms/sqrts, direct U/Vt pack).
   (def- lean-tall ((a m/Matrix)) -> (tuple m/Matrix f64-vec m/Matrix)
     (let* ((rows (m/matrix-rows a)) (n (m/matrix-cols a)) (zn (m/alloc-zeros-f64 n))
-           (zm (if (fx= rows n) zn (m/alloc-zeros-f64 rows)))
-           ((cs (!vec f64-vec)) (jacobi-seed (m/mat-to-cols a) zn 0 n (vec-make (fx+ (fx* 2 n) 1) zn)))
-           ((cv (!vec f64-vec)) (if (fx<= n 1) cs (let ((w0 (at cs 0))) (jacobi cs n 0 0 1 nil w0 (f64-vec-dot w0 w0)))))
-           (sorted (jacobi-sort (jacobi-norms cv 0 n (f64-vec-make n 0.0)) 0 n))
-           (s (at sorted (fx* 2 n))) (smax (f64-vec-ref s 0)) (stol (if (f64> smax 0.0) (f64* 1.0e-15 smax) 0.0))
-           (us (lean-u sorted s zm 0 n stol (vec-make n zm))))
-      (factors (m/cols-to-mat us rows n) s (m/rows-to-mat (lean-v sorted n 0 (vec-make n zn)) n n))))
+           (conv (jacobi-seed (m/mat-to-cols a) zn 0 n (vec-make (fx* 2 n) zn)
+                              (f64-vec-make n 0.0) (f64-vec-make n 0.0)))
+           (cs (at conv 0))
+           (sp (sort-perm! (f64-vec-scale (at conv 2) 1.0) (init-perm! (i64-vec-make n 0) 0 n) 0 n))
+           (s (car sp)) (perm (cdr sp))
+           (smax (f64-vec-ref s 0)) (stol (if (f64> smax 0.0) (f64* 1.0e-15 smax) 0.0))
+           (u (build-lean-u! cs s perm rows n stol 0 (f64-vec-make (fx* rows n) 0.0)))
+           (vt (build-lean-vt! cs perm n 0 (f64-vec-make (fx* n n) 0.0))))
+      (factors (m/make-matrix rows n u) s (m/make-matrix n n vt))))
 
-  ;; The sorted V columns, which become the rows of V^T.
-  (def- lean-v ((cs (vec f64-vec)) (n i64) (j i64) (out (!vec f64-vec))) -> (!vec f64-vec)
-    (if (fx>= j n) out (lean-v cs n (fx+ j 1) (put out j (at cs (fx+ n j))))))
+  ;; Counts singular values strictly above stol in descending vector s.
+  (def- count-gt ((s f64-vec) (stol f64) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (f64> (f64-vec-ref s i) stol)) (count-gt s stol (fx+ i 1) n) i))
 
-  ;; Thin SVD of a tall matrix, with linalg's Householder pre-reduction when m > 2n (svd-ge).
+  ;; Pads an m x rnz matrix into m x n (zero-filled for columns >= rnz) without extra passes (#505 BCE).
+  (def- pad-cols-row! ((src f64-vec) (soff i64) (doff i64) (c i64) (rnz i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= c rnz) out (pad-cols-row! src soff doff (fx+ c 1) rnz (f64-vec-set out (fx+ doff c) (f64-vec-ref src (fx+ soff c))))))
+
+  ;; Outer loop padding an m x rnz matrix into row-major m x n.
+  (def- pad-cols! ((src f64-vec) (r i64) (rows i64) (rnz i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= r rows) out (pad-cols! src (fx+ r 1) rows rnz n (pad-cols-row! src (fx* r rnz) (fx* r n) 0 rnz out))))
+
+  ;; Thin SVD of a tall matrix (m >= n >= 1) with QR pre-reduction when m > 2n; skips zero U_R columns in Q*U_R.
   (def- lean-ge ((a m/Matrix)) -> (r/Result (tuple m/Matrix f64-vec m/Matrix) str)
-    (if (fx> (m/matrix-rows a) (fxshl (m/matrix-cols a) 1))
-      (match (l/qr a)
-        ((r/Err e) (r/Err e))
-        ((r/Ok f) (let ((t0 (lean-tall (l/qrfactor-r f))))
-                    (match (m/mat-mul (l/qrfactor-q f) (at t0 0))
-                      ((r/Err e) (r/Err e)) ((r/Ok u) (r/Ok (factors u (at t0 1) (at t0 2))))))))
-      (r/Ok (lean-tall a))))
+    (let ((rows (m/matrix-rows a)) (cols (m/matrix-cols a)))
+      (if (fx> rows (fxshl cols 1))
+        (match (l/qr a)
+          ((r/Err e) (r/Err e))
+          ((r/Ok f)
+           (let* ((t0 (lean-tall (l/qrfactor-r f))) (ur (at t0 0)) (s (at t0 1)) (vt (at t0 2))
+                  (smax (f64-vec-ref s 0)) (stol (if (f64> smax 0.0) (f64* 1.0e-15 smax) 0.0))
+                  (rnz (count-gt s stol 0 cols)))
+             (cond
+               ((fx= rnz cols)
+                (match (m/mat-mul (l/qrfactor-q f) ur)
+                  ((r/Err e) (r/Err e)) ((r/Ok u) (r/Ok (factors u s vt)))))
+               ((fx= rnz 0)
+                (r/Ok (factors (m/make-matrix rows cols (f64-vec-make (fx* rows cols) 0.0)) s vt)))
+               (t
+                (let ((urnz (m/make-matrix cols rnz (columns (m/matrix-data ur) cols rnz 0 cols (f64-vec-make (fx* cols rnz) 0.0)))))
+                  (match (m/mat-mul (l/qrfactor-q f) urnz)
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok unz)
+                     (r/Ok (factors (m/make-matrix rows cols
+                                      (pad-cols! (m/matrix-data unz) 0 rows rnz cols (f64-vec-make (fx* rows cols) 0.0)))
+                                    s vt))))))))))
+        (r/Ok (lean-tall a)))))
 
   ;; Largest magnitude of lanes i, i+stride, ... below n.
   (def- lane-peak ((d f64-vec) (i i64) (n i64) (stride i64) (best f64)) -> f64
     (if (fx>= i n) best
       (let* ((x (f64-vec-ref d i)) (v (if (f64< x 0.0) (f64- 0.0 x) x))) (lane-peak d (fx+ i stride) n stride (if (f64> v best) v best)))))
 
-  ;; True when every nonzero column (or, with by-row, row) peak lies in [1e-60, 1e60]: l/qr then takes its
-  ;; unscaled path, the one linalg's svd uses for its pre-reduction.
-  (def- peaks-in-range? ((d f64-vec) (j i64) (rows i64) (cols i64) (by-row bool)) -> bool
+  ;; Short-circuiting check when global max <= 1e60: true iff lane is all zero or hits |x| >= 1e-60 immediately.
+  (def- lane-ge-low? ((d f64-vec) (i i64) (n i64) (stride i64) (saw-nz bool)) -> bool
+    (if (fx>= i n) (not saw-nz)
+      (let* ((x (f64-vec-ref d i)) (v (if (f64< x 0.0) (f64- 0.0 x) x)))
+        (cond
+          ((not (f64< v 1.0e-60)) t)
+          ((f64> v 0.0) (lane-ge-low? d (fx+ i stride) n stride t))
+          (t (lane-ge-low? d (fx+ i stride) n stride saw-nz))))))
+
+  ;; True when every nonzero column (or, with by-row, row) peak lies in [1e-60, 1e60] (fast short-circuit when bounded).
+  (def- peaks-in-range? ((d f64-vec) (j i64) (rows i64) (cols i64) (by-row bool) (bounded bool)) -> bool
     (or (fx>= j (if by-row rows cols))
-      (let ((v (if by-row (lane-peak d (fx* j cols) (fx* (fx+ j 1) cols) 1 0.0) (lane-peak d j (fx* rows cols) cols 0.0))))
-        (and (or (f64= v 0.0) (and (not (f64< v 1.0e-60)) (not (f64> v 1.0e+60)))) (peaks-in-range? d (fx+ j 1) rows cols by-row)))))
+      (if bounded
+        (and (if by-row (lane-ge-low? d (fx* j cols) (fx* (fx+ j 1) cols) 1 nil)
+               (lane-ge-low? d j (fx* rows cols) cols nil))
+             (peaks-in-range? d (fx+ j 1) rows cols by-row bounded))
+        (let ((v (if by-row (lane-peak d (fx* j cols) (fx* (fx+ j 1) cols) 1 0.0) (lane-peak d j (fx* rows cols) cols 0.0))))
+          (and (or (f64= v 0.0) (and (not (f64< v 1.0e-60)) (not (f64> v 1.0e+60))))
+               (peaks-in-range? d (fx+ j 1) rows cols by-row bounded))))))
 
   ;; True when l/svd's pre-reduction of the prescaled matrix as would take l/qr's column-scaled path.
-  (def- scaled-qr? ((as m/Matrix) (rows i64) (cols i64)) -> bool
+  (def- scaled-qr? ((as m/Matrix) (rows i64) (cols i64) (bounded bool)) -> bool
     (let ((wide (fx< rows cols)))
-      (and (fx> (if wide cols rows) (fxshl (if wide rows cols) 1)) (not (peaks-in-range? (m/matrix-data as) 0 rows cols wide)))))
+      (and (fx> (if wide cols rows) (fxshl (if wide rows cols) 1))
+           (not (peaks-in-range? (m/matrix-data as) 0 rows cols wide bounded)))))
 
   ;; Lean factors of the prescaled matrix as (transposed first when wide), still at the prescaled magnitude.
   (def- lean-scaled ((as m/Matrix) (rows i64) (cols i64)) -> (r/Result LeanSvd str)
@@ -202,10 +289,12 @@
         (match (m/mat-validate am)
           ((r/Err e) (r/Err e))
           ((r/Ok tot)
-           (let* ((sf (m/pow2-scale-factors (m/vec-max-abs a 0 tot 0.0)))
-                  (as (if (and (f64= (at sf 0) 1.0) (f64= (at sf 1) 1.0)) am
-                        (m/make-matrix rows cols (m/scale-f64-vec-2step a (at sf 0) (at sf 1))))))
-             (if (scaled-qr? as rows cols)
+           (let* ((amax (m/vec-max-abs a 0 tot 0.0))
+                  (sf (m/pow2-scale-factors amax))
+                  (unscaled (and (f64= (at sf 0) 1.0) (f64= (at sf 1) 1.0)))
+                  (as (if unscaled am (m/make-matrix rows cols (m/scale-f64-vec-2step a (at sf 0) (at sf 1)))))
+                  (bounded (or (not unscaled) (not (f64> amax 1.0e+60)))))
+             (if (scaled-qr? as rows cols bounded)
                (match (l/svd am) ((r/Err e) (r/Err e)) ((r/Ok sv) (r/Ok (lean-of sv))))
                (match (lean-scaled as rows cols)
                  ((r/Err e) (r/Err e))
@@ -218,18 +307,41 @@
   (def- numerical-rank ((s f64-vec) (cut f64) (i i64)) -> i64
     (if (and (fx< i (len s)) (f64> (f64-vec-ref s i) cut)) (numerical-rank s cut (fx+ i 1)) i))
 
-  ;; Copies the leading columns c..w-1 of row-major rows r..h-1 (source row stride k) into a w-wide matrix.
-  (def- columns ((u f64-vec) (k i64) (w i64) (r i64) (c i64) (h i64) (out !f64-vec)) -> f64-vec
-    (cond ((fx= r h) out)
-          ((fx= c w) (columns u k w (fx+ r 1) 0 h out))
-          (t (columns u k w r (fx+ c 1) h (f64-vec-set out (fx+ (fx* r w) c) (f64-vec-ref u (fx+ (fx* r k) c)))))))
+  ;; Copies the leading columns c..w-1 of row-major rows r..h-1 (source row stride k) into a w-wide matrix (#505 BCE).
+  (def- columns-row! ((u f64-vec) (roff i64) (doff i64) (c i64) (w i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= c w) out (columns-row! u roff doff (fx+ c 1) w (f64-vec-set out (fx+ doff c) (f64-vec-ref u (fx+ roff c))))))
+
+  ;; Outer loop copying leading w columns of u (stride k) for rows r..h-1.
+  (def- columns ((u f64-vec) (k i64) (w i64) (r i64) (h i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= r h) out (columns u k w (fx+ r 1) h (columns-row! u (fx* r k) (fx* r w) 0 w out))))
+
+  ;; Extracts U^T (rank x rows) directly from row-major U (rows x stride) in one pass (avoids c/mat-t-mul transpose).
+  (def- u-trans-row! ((u f64-vec) (k i64) (rows i64) (r i64) (c i64) (rank i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= c rank) out
+      (u-trans-row! u k rows r (fx+ c 1) rank (f64-vec-set out (fx+ (fx* c rows) r) (f64-vec-ref u (fx+ (fx* r k) c))))))
+
+  ;; Outer loop extracting U^T (rank x rows) from row-major U (rows x k).
+  (def- u-trans ((u f64-vec) (k i64) (rank i64) (r i64) (rows i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= r rows) out (u-trans u k rank (fx+ r 1) rows (u-trans-row! u k rows r 0 rank out))))
+
+  ;; Divides row r of v (width w) by sr into out[roff..roff+w) (#505 BCE).
+  (def- row-divide-row! ((v f64-vec) (sr f64) (roff i64) (c i64) (w i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= c w) out
+      (let ((i (fx+ roff c))) (row-divide-row! v sr roff (fx+ c 1) w (f64-vec-set out i (f64/ (f64-vec-ref v i) sr))))))
 
   ;; Divides rows r..h-1 (width w) of v by the matching singular value.
-  (def- row-divide ((v f64-vec) (s f64-vec) (w i64) (r i64) (c i64) (h i64) (out !f64-vec)) -> f64-vec
-    (cond ((fx= r h) out)
-          ((fx= c w) (row-divide v s w (fx+ r 1) 0 h out))
-          (t (let ((i (fx+ (fx* r w) c)))
-               (row-divide v s w r (fx+ c 1) h (f64-vec-set out i (f64/ (f64-vec-ref v i) (f64-vec-ref s r))))))))
+  (def- row-divide ((v f64-vec) (s f64-vec) (w i64) (r i64) (h i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= r h) out (row-divide v s w (fx+ r 1) h (row-divide-row! v (f64-vec-ref s r) (fx* r w) 0 w out))))
+
+  ;; Builds V * Sigma^-1 (cols x rank) directly transposed from V^T (stride cols) in one pass (no c/mat-t-mul transpose).
+  (def- v-div-t-row! ((v f64-vec) (sr f64) (r i64) (rank i64) (roff i64) (c i64) (cols i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= c cols) out
+      (v-div-t-row! v sr r rank roff (fx+ c 1) cols
+                    (f64-vec-set out (fx+ (fx* c rank) r) (f64/ (f64-vec-ref v (fx+ roff c)) sr)))))
+
+  ;; Outer loop forming V * Sigma^-1 (cols x rank).
+  (def- v-div-t ((v f64-vec) (s f64-vec) (cols i64) (r i64) (rank i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= r rank) out (v-div-t v s cols (fx+ r 1) rank (v-div-t-row! v (f64-vec-ref s r) r rank (fx* r cols) 0 cols out))))
 
   ;; True when a tabulated buffer of n lanes fits the cap, exactly as sysid-tabulate decides.
   (def- tabulable? ((n i64) (cap i64)) -> bool
@@ -238,19 +350,22 @@
   ;; Forms the requested columns of U and rows of Sigma^-1 V^T (an over-cap buffer is empty, as in sysid-tabulate).
   (def- thin ((sv LeanSvd) (rows i64) (cols i64) (rank i64) (cap i64)) -> (pair f64-vec f64-vec)
     (let ((u (at sv 0)) (v (at sv 2)) (s (at sv 1)) (k (len (at sv 1))) (nu (fx* rows rank)) (nv (fx* rank cols)))
-      (cons (if (tabulable? nu cap) (columns u k rank 0 0 rows (f64-vec-make nu 0.0)) (f64-vec-make 0 0.0))
-        (if (tabulable? nv cap) (row-divide v s cols 0 0 rank (f64-vec-make nv 0.0)) (f64-vec-make 0 0.0)))))
+      (cons (if (tabulable? nu cap) (columns u k rank 0 rows (f64-vec-make nu 0.0)) (f64-vec-make 0 0.0))
+        (if (tabulable? nv cap) (row-divide v s cols 0 rank (f64-vec-make nv 0.0)) (f64-vec-make 0 0.0)))))
 
-  ;; Checks the finite output and preserves the zero solution for a zero design in pseudoinverse mode.
+  ;; Checks the finite output and preserves the zero solution for a zero design; builds U^T and V*Sigma^-1 directly
+  ;; so neither solve step pays a c/mat-t-mul transpose (100% bit-exact with dot-rr).
   (def- solve-svd ((sv LeanSvd) (b f64-vec) (rows i64) (cols i64) (rhs i64) (cap i64) (full bool))
     -> (r/Result f64-vec str)
     (let* ((s (at sv 1)) (cut (f64* 1.0e-13 (f64-vec-ref s 0))) (k (numerical-rank s cut 0)))
       (cond
         ((and full (fx< k cols)) (r/Err "sysid: rank deficient least squares"))
         ((fx= k 0) (r/Ok (f64-vec-make (fx* cols rhs) 0.0)))
-        (t (let* ((uv (thin sv rows cols k cap))
-                  (y (c/mat-t-mul (car uv) b k rows rhs))
-                  (x (c/mat-t-mul (cdr uv) y cols k rhs)))
+        (t (let* ((u (at sv 0)) (v (at sv 2)) (stride (len s)) (nu (fx* rows k)) (nv (fx* k cols))
+                  (ut (if (tabulable? nu cap) (u-trans u stride k 0 rows (f64-vec-make nu 0.0)) (f64-vec-make 0 0.0)))
+                  (vs (if (tabulable? nv cap) (v-div-t v s cols 0 k (f64-vec-make nv 0.0)) (f64-vec-make 0 0.0)))
+                  (y (if (fx= rhs 1) (c/mat-vec ut b k rows) (c/mat-mul ut b k rows rhs)))
+                  (x (if (fx= rhs 1) (c/mat-vec vs y cols k) (c/mat-mul vs y cols k rhs))))
              (if (sysid-shape? x cols rhs cap) (r/Ok x) (r/Err "sysid: nonfinite least squares")))))))
 
   ;; Row-major multiple-RHS least squares; optional minimum-norm solution for redundant regressors.
@@ -307,29 +422,45 @@
   (def (sysid-dmd-data a b) ((x a) (limits b)) -> (r/Result DmdData str)
     (match (sysid-budget limits) ((r/Err e) (r/Err e)) ((r/Ok p) (dmd-data x p))))
 
-  ;; Writes one complex eigenvector into its modal column (and optionally the conjugate column).
+  ;; Writes one complex eigenvector into its modal column (#505 BCE).
   (def- write-mode ((o !f64-vec) (v f64-vec) (n i64) (j i64) (off i64) (sg f64) (i i64)) -> !f64-vec
-    (if (fx= i n) o
+    (if (fx>= i n) o
       (write-mode (f64-vec-set o (fx+ (fx* i n) j) (f64* sg (f64-vec-ref v (fx+ off i)))) v n j off sg (fx+ i 1))))
 
-  ;; Reads one lane of A - lambda I after normalizing to the scale of the operator.
-  (def- shifted ((a f64-vec) (n i64) (i i64) (j i64) (er f64) (scale f64)) -> f64
-    (f64- (f64/ (f64-vec-ref a (fx+ (fx* i n) j)) scale) (if (fx= i j) er 0.0)))
+  ;; Fills one row of real shifted operator A/scale - er*I without div/mod (#505 BCE).
+  (def- fill-shifted-real-row! ((a f64-vec) (n i64) (r i64) (c i64) (er f64) (scale f64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= c n) out
+      (let* ((idx (fx+ (fx* r n) c)) (v (f64- (f64/ (f64-vec-ref a idx) scale) (if (fx= r c) er 0.0))))
+        (fill-shifted-real-row! a n r (fx+ c 1) er scale (f64-vec-set out idx v)))))
 
-  ;; Builds a real representation of the complex shifted operator, or just its real part for real poles.
-  (def- shifted-lane ((a f64-vec) (n i64) (w i64) (i i64) (er f64) (ei f64) (scale f64)) -> f64
-    (let ((row (fx/ i w)) (col (fxmod i w)))
-      (cond
-        ((and (fx< row n) (fx< col n)) (shifted a n row col er scale))
-        ((and (fx>= row n) (fx>= col n)) (shifted a n (fx- row n) (fx- col n) er scale))
-        ((fx= (fxmod row n) (fxmod col n)) (if (fx< row n) ei (f64- 0.0 ei)))
-        (t 0.0))))
+  ;; Builds real shifted operator A/scale - er*I (n x n) in one allocation.
+  (def- fill-shifted-real! ((a f64-vec) (n i64) (r i64) (er f64) (scale f64) (out !f64-vec)) -> f64-vec
+    (if (fx>= r n) out (fill-shifted-real! a n (fx+ r 1) er scale (fill-shifted-real-row! a n r 0 er scale out))))
+
+  ;; Fills row r and row r+n of the 2n x 2n real representation of (A/scale - (er + i*ei)*I) without div/mod.
+  (def- fill-shifted-cplx-col! ((a f64-vec) (n i64) (w i64) (r i64) (c i64) (er f64) (scale f64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= c n) out
+      (let* ((v (f64- (f64/ (f64-vec-ref a (fx+ (fx* r n) c)) scale) (if (fx= r c) er 0.0)))
+             ((o1 !f64-vec) (f64-vec-set out (fx+ (fx* r w) c) v)))
+        (fill-shifted-cplx-col! a n w r (fx+ c 1) er scale (f64-vec-set o1 (fx+ (fx* (fx+ r n) w) (fx+ c n)) v)))))
+
+  ;; Builds 2n x 2n real representation of complex shifted operator (A/scale - (er + i*ei)*I) without div/mod.
+  (def- fill-shifted-cplx! ((a f64-vec) (n i64) (w i64) (r i64) (er f64) (ei f64) (scale f64) (out !f64-vec)) -> f64-vec
+    (if (fx>= r n) out
+      (let* (((o1 !f64-vec) (fill-shifted-cplx-col! a n w r 0 er scale out))
+             ((o2 !f64-vec) (f64-vec-set o1 (fx+ (fx* r w) (fx+ r n)) ei)))
+        (fill-shifted-cplx! a n w (fx+ r 1) er ei scale
+                            (f64-vec-set o2 (fx+ (fx* (fx+ r n) w) r) (f64- 0.0 ei))))))
+
+  ;; Extracts column j of (pr, pi) into a w-lane real vector for complex inner-product projection (#505 BCE).
+  (def- gather-mode-col! ((pr &f64-vec) (pi &f64-vec) (n i64) (j i64) (i i64) (w i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i w) out
+      (let ((v (if (fx< i n) (f64-vec-ref pr (fx+ (fx* i n) j)) (f64-vec-ref pi (fx+ (fx* (fx- i n) n) j)))))
+        (gather-mode-col! pr pi n j (fx+ i 1) w (f64-vec-set out i v)))))
 
   ;; Subtracts a previous vector in the same eigenspace using a complex inner product.
-  (def- project-out ((v f64-vec) (pr f64-vec) (pi f64-vec) (n i64) (w i64) (j i64) (cap i64)) -> f64-vec
-    (let* ((u (sysid-tabulate w cap (lambda ((i i64)) -> f64
-                (if (fx< i n) (f64-vec-ref pr (fx+ (fx* i n) j))
-                  (f64-vec-ref pi (fx+ (fx* (fx- i n) n) j))))))
+  (def- project-out ((v f64-vec) (pr &f64-vec) (pi &f64-vec) (n i64) (w i64) (j i64) (cap i64)) -> f64-vec
+    (let* ((u (if (tabulable? w cap) (gather-mode-col! pr pi n j 0 w (f64-vec-make w 0.0)) (f64-vec-make 0 0.0)))
            (re (f64-vec-dot u v))
            (iu (if (fx= n w) u (sysid-tabulate w cap (lambda ((i i64)) -> f64
                   (if (fx< i n) (f64- 0.0 (f64-vec-ref u (fx+ i n))) (f64-vec-ref u (fx- i n))))))))
@@ -340,42 +471,50 @@
   (defmacro f64<= (a b) `(let ((x# ,a) (y# ,b)) (or (f64< x# y#) (f64= x# y#))))
 
   ;; Removes directions already taken when a semisimple pole is repeated.
-  (def- independent ((v f64-vec) (p (pair f64-vec f64-vec)) (re f64-vec) (im f64-vec)
+  (def- independent ((v f64-vec) (pr &f64-vec) (pi &f64-vec) (re f64-vec) (im f64-vec)
                      (n i64) (k i64) (j i64) (scale f64) (cap i64)) -> f64-vec
-    (if (fx= j k) v
+    (if (fx>= j k) v
       (let ((same (and (f64<= (c/ctrl-abs (f64/ (f64- (f64-vec-ref re j) (f64-vec-ref re k)) scale)) 2.0e-13)
                        (f64<= (c/ctrl-abs (f64/ (f64- (f64-vec-ref im j) (f64-vec-ref im k)) scale)) 2.0e-13))))
-        (independent (if same (project-out v (car p) (cdr p) n (len v) j cap) v) p re im n k (fx+ j 1) scale cap))))
+        (independent (if same (project-out v pr pi n (len v) j cap) v) pr pi re im n k (fx+ j 1) scale cap))))
 
   ;; Picks an independent right null vector, refusing a QR fallback pole with a large residual.
-  (def- null-vector ((sv LeanSvd) (p (pair f64-vec f64-vec)) (re f64-vec) (im f64-vec)
+  (def- null-vector ((sv LeanSvd) (pr &f64-vec) (pi &f64-vec) (re f64-vec) (im f64-vec)
                      (n i64) (k i64) (j i64) (scale f64) (cap i64)) -> (r/Result f64-vec str)
     (let ((s (at sv 1)))
       (if (or (fx< j 0) (f64> (f64-vec-ref s j) 5.0e-12)) (r/Err "sysid: unresolved or defective DMD eigenspace")
         (let* ((w (len s)) (v (at sv 2))
-               (q (sysid-tabulate w cap (lambda ((i i64)) -> f64 (f64-vec-ref v (fx+ (fx* j w) i)))))
-               (u (independent q p re im n k 0 scale cap)) (norm (f64sqrt (f64-vec-dot u u))))
+               (q (if (tabulable? w cap) (copy-span-from! v (fx* j w) 0 w (f64-vec-make w 0.0)) (f64-vec-make 0 0.0)))
+               (u (independent q pr pi re im n k 0 scale cap)) (norm (f64sqrt (f64-vec-dot u u))))
           (if (f64> norm 0.25) (r/Ok (f64-vec-scale u (f64/ 1.0 norm)))
-            (null-vector sv p re im n k (fx- j 1) scale cap))))))
+            (null-vector sv pr pi re im n k (fx- j 1) scale cap))))))
 
-  ;; Computes modal eigenvectors with conjugate symmetry preserved literally.
-  (def- eigenvectors ((a f64-vec) (re f64-vec) (im f64-vec) (wr f64-vec) (wi f64-vec)
+  ;; Copies n lanes from src[soff..soff+n) into dst[0..n) (#505 BCE).
+  (def- copy-span-from! ((src f64-vec) (soff i64) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n) dst (copy-span-from! src soff (fx+ i 1) n (f64-vec-set dst i (f64-vec-ref src (fx+ soff i))))))
+
+  ;; Computes modal eigenvectors in place on unique wr/wi buffers with conjugate symmetry preserved literally.
+  (def- eigenvectors ((a f64-vec) (re f64-vec) (im f64-vec) (wr !f64-vec) (wi !f64-vec)
                       (n i64) (j i64) (scale f64) (cap i64)) -> (r/Result (pair f64-vec f64-vec) str)
-    (if (fx= j n) (r/Ok (cons wr wi))
+    (if (fx>= j n) (r/Ok (cons wr wi))
       (let* ((xr (f64/ (f64-vec-ref re j) scale)) (xi (f64/ (f64-vec-ref im j) scale))
-             (real (f64= xi 0.0)) (w (if real n (fx* n 2))))
+             (real (f64= xi 0.0)) (w (if real n (fxshl n 1))))
         (if (or (f64< xi 0.0) (and (not real) (fx>= (fx+ j 1) n))) (r/Err "sysid: invalid conjugate ordering")
-          (let ((h (sysid-tabulate (fx* w w) cap (lambda ((i i64)) -> f64 (shifted-lane a n w i xr xi scale)))))
+          (let ((h (if (tabulable? (fx* w w) cap)
+                     (if real
+                       (fill-shifted-real! a n 0 xr scale (f64-vec-make (fx* w w) 0.0))
+                       (fill-shifted-cplx! a n w 0 xr xi scale (f64-vec-make (fx* w w) 0.0)))
+                     (f64-vec-make 0 0.0))))
             (match (lean-svd h w w cap)
               ((r/Err e) (r/Err e))
               ((r/Ok sv)
-               (match (null-vector sv (cons wr wi) re im n j (fx- w 1) scale cap)
+               (match (null-vector sv wr wi re im n j (fx- w 1) scale cap)
                  ((r/Err e) (r/Err e))
                  ((r/Ok v)
-                  (if real (eigenvectors a re im (write-mode (f64-vec-scale wr 1.0) v n j 0 1.0 0) wi n (fx+ j 1) scale cap)
+                  (if real (eigenvectors a re im (write-mode wr v n j 0 1.0 0) wi n (fx+ j 1) scale cap)
                     (eigenvectors a re im
-                      (write-mode (write-mode (f64-vec-scale wr 1.0) v n j 0 1.0 0) v n (fx+ j 1) 0 1.0 0)
-                      (write-mode (write-mode (f64-vec-scale wi 1.0) v n j n 1.0 0) v n (fx+ j 1) n -1.0 0)
+                      (write-mode (write-mode wr v n j 0 1.0 0) v n (fx+ j 1) 0 1.0 0)
+                      (write-mode (write-mode wi v n j n 1.0 0) v n (fx+ j 1) n -1.0 0)
                       n (fx+ j 2) scale cap)))))))))))
 
   ;; A numerically zero pole may need a projected mode, but only if the exact mode also vanished.
@@ -413,12 +552,21 @@
             (mode-scales e u p gscale ascale (fx+ j 1) n
               (f64-vec-set (f64-vec-set out off (if project? (f64- 0.0 peak) peak)) (fx+ off 1) root)))))))
 
-  ;; Applies the shared column scale to either Cartesian component of every mode.
-  (def- scale-modes ((e f64-vec) (u f64-vec) (sc f64-vec) (k i64) (cap i64)) -> f64-vec
-    (sysid-tabulate (len e) cap (lambda ((i i64)) -> f64
-      (let* ((j (fx* 2 (fxmod i k))) (peak (f64-vec-ref sc j))
+  ;; Scales one row of modes by the shared column scales without per-lane modulo (#505 BCE).
+  (def- scale-modes-row! ((e f64-vec) (u f64-vec) (sc f64-vec) (roff i64) (c i64) (k i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= c k) out
+      (let* ((j (fxshl c 1)) (peak (f64-vec-ref sc j)) (i (fx+ roff c))
              (x (f64-vec-ref (if (f64< peak 0.0) u e) i)))
-        (f64/ (f64/ x (c/ctrl-abs peak)) (f64-vec-ref sc (fx+ j 1)))))))
+        (scale-modes-row! e u sc roff (fx+ c 1) k
+                          (f64-vec-set out i (f64/ (f64/ x (c/ctrl-abs peak)) (f64-vec-ref sc (fx+ j 1))))))))
+
+  ;; Outer loop scaling all rows of one Cartesian component of every mode without closures or fxmod.
+  (def- scale-modes-loop! ((e f64-vec) (u f64-vec) (sc f64-vec) (r i64) (d i64) (k i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= r d) out (scale-modes-loop! e u sc (fx+ r 1) d k (scale-modes-row! e u sc (fx* r k) 0 k out))))
+
+  ;; Applies the shared column scale to either Cartesian component of every mode.
+  (def- scale-modes ((e f64-vec) (u f64-vec) (sc f64-vec) (d i64) (k i64) (cap i64)) -> f64-vec
+    (let ((n (len e))) (if (tabulable? n cap) (scale-modes-loop! e u sc 0 d k (f64-vec-make n 0.0)) (f64-vec-make 0 0.0))))
 
   ;; Preserves genuine exact modes orthogonal to the left singular space and substitutes projected
   ;; directions only when both the exact mode and its pole vanish at the working scale.
@@ -428,29 +576,39 @@
            (proj (if (any-small-pole? p 0 k ascale) (cons (c/mat-mul u (car w) d k k) (c/mat-mul u (cdr w) d k k)) e))
            (peak (c/mat-max-abs g)) (gs (if (f64> peak 0.0) peak 1.0))
            (sc (mode-scales e proj p gs ascale 0 k (f64-vec-make (fx* 2 k) 0.0))))
-      (cons (scale-modes (car e) (car proj) sc k cap) (scale-modes (cdr e) (cdr proj) sc k cap))))
+      (cons (scale-modes (car e) (car proj) sc d k cap) (scale-modes (cdr e) (cdr proj) sc d k cap))))
 
-  ;; Fills lambda^t sequentially for each modal row, avoiding repeated exponentiation.
+  ;; Fills lambda^t sequentially for each modal row, avoiding repeated exponentiation (#505 BCE).
   (def- power-row ((pr !f64-vec) (pi !f64-vec) (re f64-vec) (im f64-vec) (steps i64) (j i64) (t0 i64)
                    (ar f64) (ai f64)) -> (pair f64-vec f64-vec)
     (cond
-      ((fx= j (len re)) (cons pr pi))
-      ((fx= t0 steps) (power-row pr pi re im steps (fx+ j 1) 0 1.0 0.0))
+      ((fx>= j (len re)) (cons pr pi))
+      ((fx>= t0 steps) (power-row pr pi re im steps (fx+ j 1) 0 1.0 0.0))
       (t (let ((wr (f64-vec-ref re j)) (wi (f64-vec-ref im j)) (i (fx+ (fx* j steps) t0)))
            (power-row (f64-vec-set pr i ar) (f64-vec-set pi i ai) re im steps j (fx+ t0 1)
              (f64- (f64* ar wr) (f64* ai wi)) (f64+ (f64* ar wi) (f64* ai wr)))))))
 
-  ;; Converts paired complex modes into real least-squares coordinates without losing conjugacy.
-  (def- design-lane ((mode (pair f64-vec f64-vec)) (pw (pair f64-vec f64-vec)) (im f64-vec)
-                     (rank i64) (steps i64) (idx i64)) -> f64
-    (let* ((q (fx/ idx rank)) (j (fxmod idx rank)) (t0 (fxmod q steps))
-           (z (f64-vec-ref im j)) (k (if (f64< z 0.0) (fx- j 1) j))
-           (a (fx+ (fx* (fx/ q steps) rank) k)) (b (fx+ (fx* k steps) t0))
-           (pr (f64-vec-ref (car mode) a)) (pi (f64-vec-ref (cdr mode) a))
-           (wr (f64-vec-ref (car pw) b)) (wi (f64-vec-ref (cdr pw) b)))
-      (cond ((f64= z 0.0) (f64* pr wr))
-        ((f64> z 0.0) (f64* 2.0 (f64- (f64* pr wr) (f64* pi wi))))
-        (t (f64* -2.0 (f64+ (f64* pr wi) (f64* pi wr)))))))
+  ;; Fills one row of the real least-squares amplitude design matrix without integer division (#505 BCE).
+  (def- fill-design-col! ((mr f64-vec) (mi f64-vec) (pwr f64-vec) (pwi f64-vec) (im f64-vec)
+                          (ch-off i64) (t0 i64) (steps i64) (rank i64) (doff i64) (j i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= j rank) out
+      (let* ((z (f64-vec-ref im j)) (k (if (f64< z 0.0) (fx- j 1) j))
+             (a (fx+ ch-off k)) (b (fx+ (fx* k steps) t0))
+             (pr (f64-vec-ref mr a)) (pi (f64-vec-ref mi a))
+             (wr (f64-vec-ref pwr b)) (wi (f64-vec-ref pwi b))
+             (v (cond ((f64= z 0.0) (f64* pr wr))
+                      ((f64> z 0.0) (f64* 2.0 (f64- (f64* pr wr) (f64* pi wi))))
+                      (t (f64* -2.0 (f64+ (f64* pr wi) (f64* pi wr)))))))
+        (fill-design-col! mr mi pwr pwi im ch-off t0 steps rank doff (fx+ j 1) (f64-vec-set out (fx+ doff j) v)))))
+
+  ;; Outer loops assembling the (d * steps) x rank real amplitude design matrix without closures or fx/.
+  (def- fill-design! ((mr f64-vec) (mi f64-vec) (pwr f64-vec) (pwi f64-vec) (im f64-vec)
+                      (ch i64) (d i64) (t0 i64) (steps i64) (rank i64) (doff i64) (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx>= ch d) out)
+      ((fx>= t0 steps) (fill-design! mr mi pwr pwi im (fx+ ch 1) d 0 steps rank doff out))
+      (t (fill-design! mr mi pwr pwi im ch d (fx+ t0 1) steps rank (fx+ doff rank)
+                       (fill-design-col! mr mi pwr pwi im (fx* ch rank) t0 steps rank doff 0 out)))))
 
   ;; Unpacks the real least-squares coordinates into conjugate-symmetric initial amplitudes.
   (def- amplitudes ((b f64-vec) (im f64-vec) (cap i64)) -> (pair f64-vec f64-vec)
@@ -464,10 +622,12 @@
   ;; Solves the initial or all-snapshots Jovanovic amplitude objective directly, not via normal equations.
   (def- fit-amplitudes ((x f64-vec) (modes (pair f64-vec f64-vec)) (poles (pair f64-vec f64-vec))
                         (d i64) (samples i64) (k i64) (global bool) (cap i64)) -> (r/Result DmdModel str)
-    (let* ((steps (if global samples 1)) (rows (fx* d steps)) (im (cdr poles))
+    (let* ((steps (if global samples 1)) (rows (fx* d steps)) (im (cdr poles)) (na (fx* rows k))
            (pw (power-row (f64-vec-make (fx* k steps) 0.0) (f64-vec-make (fx* k steps) 0.0)
                  (car poles) im steps 0 0 1.0 0.0))
-           (a (sysid-tabulate (fx* rows k) cap (lambda ((i i64)) -> f64 (design-lane modes pw im k steps i))))
+           (a (if (tabulable? na cap)
+                (fill-design! (car modes) (cdr modes) (car pw) (cdr pw) im 0 d 0 steps k 0 (f64-vec-make na 0.0))
+                (f64-vec-make 0 0.0)))
            (y (if global x (sysid-tabulate d cap (lambda ((i i64)) -> f64 (f64-vec-ref x (fx* i samples)))))))
       (match (sysid-ls a y rows k 1 cap t)
         ((r/Err e) (r/Err e))
@@ -509,11 +669,17 @@
            (match (lean-svd x d samples cap)
              ((r/Err e) (r/Err e)) ((r/Ok sv) (fit-reduced x y sv d samples k global cap))))))))
 
-  ;; Scales each row of the temporal mode matrix by its complex initial amplitude.
-  (def- time-lane ((v DmdData) (pw (pair f64-vec f64-vec)) (steps i64) (i i64) (imag bool)) -> f64
-    (let* ((j (fx/ i steps)) (a (f64-vec-ref (at v 6) j)) (b (f64-vec-ref (at v 7) j))
-           (r0 (f64-vec-ref (car pw) i)) (i0 (f64-vec-ref (cdr pw) i)))
-      (if imag (f64+ (f64* a i0) (f64* b r0)) (f64- (f64* a r0) (f64* b i0)))))
+  ;; Single-pass complex amplitude scaling of both temporal matrices (zero extra copies, #641 2-store SLP).
+  (def- time-scale-flat! ((pwr f64-vec) (pwi f64-vec) (br f64-vec) (bi f64-vec) (j i64) (k i64) (t0 i64) (steps i64)
+                          (re !f64-vec) (im !f64-vec)) -> (pair f64-vec f64-vec)
+    (cond
+      ((fx>= j k) (cons re im))
+      ((fx>= t0 steps) (time-scale-flat! pwr pwi br bi (fx+ j 1) k 0 steps re im))
+      (t (let* ((i (fx+ (fx* j steps) t0)) (a (f64-vec-ref br j)) (b (f64-vec-ref bi j))
+                (r0 (f64-vec-ref pwr i)) (i0 (f64-vec-ref pwi i)))
+           (time-scale-flat! pwr pwi br bi j k (fx+ t0 1) steps
+                             (f64-vec-set re i (f64- (f64* a r0) (f64* b i0)))
+                             (f64-vec-set im i (f64+ (f64* a i0) (f64* b r0))))))))
 
   ;; Reconstructs real snapshots from t=0 through steps-1; unstable overflow is an error.
   (def (sysid-dmd-reconstruct a b) ((model a) (steps int) (limits b)) -> (r/Result f64-vec str)
@@ -528,9 +694,11 @@
               (r/Err "sysid: invalid DMD horizon")
               (let* ((size (fx* k steps))
                      (pw (power-row (f64-vec-make size 0.0) (f64-vec-make size 0.0) (at v 2) (at v 3) steps 0 0 1.0 0.0))
-                     (re (sysid-tabulate size cap (lambda ((i i64)) -> f64 (time-lane v pw steps i nil))))
-                     (im (sysid-tabulate size cap (lambda ((i i64)) -> f64 (time-lane v pw steps i t))))
-                     (x (c/mat-sub (c/mat-mul (at v 4) re d k steps) (c/mat-mul (at v 5) im d k steps))))
+                     (sc (if (tabulable? size cap)
+                           (time-scale-flat! (car pw) (cdr pw) (at v 6) (at v 7) 0 k 0 steps
+                                             (f64-vec-make size 0.0) (f64-vec-make size 0.0))
+                           (cons (f64-vec-make 0 0.0) (f64-vec-make 0 0.0))))
+                     (x (c/mat-sub (c/mat-mul (at v 4) (car sc) d k steps) (c/mat-mul (at v 5) (cdr sc) d k steps))))
                 (if (sysid-shape? x d steps cap) (r/Ok x) (r/Err "sysid: nonfinite DMD reconstruction"))))))))))
 
   ;; DMDc operators in original coordinates, followed by reduced A, reduced B and projection basis.

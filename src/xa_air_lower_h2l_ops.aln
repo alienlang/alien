@@ -625,7 +625,10 @@
       (list (list 'var rv) (list 'var (car tvr)) (list 'var (car nvr))) nil (cdr nvr))))
 
 ;; Lower `h.vec.len` inline for known `h.vec.new` (direct load), known `vec` (subtag 104 vs raw-struct
-;; 120/152 with zero runtime fallback), or general values falling back to `rt_b_vec_len`.
+;; 120/152 with zero runtime fallback), or general values falling back to `rt_b_vec_len`. A raw struct's length is its
+;; header size minus 8 (a multiple of 8, so already the tagged fixnum), but only the backend's `and -8` of an untagged
+;; `l.fix.word` shows that to the MIR verifier (no `tag0`): kept in a callee-saved GC root across a call, a
+;; `tag0`-trusted size fails R1 there (a newtype over a vector reaches these paths).
 (def xa-air-h2l-emit-vec-len (v-op dst known-vec-new known-vec st)
   (cond
     (known-vec-new
@@ -652,7 +655,7 @@
             (hdrr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") v-op (list 'imm-i -5)) st4))
             (szr (xa-air-h2l-emit-fresh "i64" "l.shr" (list (list 'var (car hdrr)) (list 'imm-i 8)) (cdr hdrr)))
             (sub8 (xa-air-h2l-emit-fresh "i64" "l.sub" (list (list 'var (car szr)) (list 'imm-i 8)) (cdr szr)))
-            (fwr0 (xa-air-h2l-emit-fresh-attrs "val" "l.fix.word" (list (list 'var (car sub8))) (list (list "tag0" t)) (cdr sub8)))
+            (fwr0 (xa-air-h2l-emit-fresh "val" "l.fix.word" (list (list 'var (car sub8))) (cdr sub8)))
             (st5 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car fwr0)) src) (cdr fwr0))))
        (xa-air-h2l-open-blk jblk (list (list dst "val" nil)) nil st5)))
     (t
@@ -689,7 +692,7 @@
             (st2d (xa-air-h2l-open-blk rblk nil nil st2c))
             (szr (xa-air-h2l-emit-fresh "i64" "l.shr" (list (list 'var (car hdrr)) (list 'imm-i 8)) st2d))
             (sub8 (xa-air-h2l-emit-fresh "i64" "l.sub" (list (list 'var (car szr)) (list 'imm-i 8)) (cdr szr)))
-            (fwr0 (xa-air-h2l-emit-fresh-attrs "val" "l.fix.word" (list (list 'var (car sub8))) (list (list "tag0" t)) (cdr sub8)))
+            (fwr0 (xa-air-h2l-emit-fresh "val" "l.fix.word" (list (list 'var (car sub8))) (cdr sub8)))
             (st3 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car fwr0)) src) (cdr fwr0)))
             (st4 (xa-air-h2l-open-blk fblk nil nil st3))
             (lr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") v-op (list 'imm-i 3)) st4))
@@ -1308,6 +1311,67 @@
     ((equal rtn "rt_b_f64_mul") "l.fmul")
     ((equal rtn "rt_b_f64_div") "l.fdiv")
     (t nil)))
+
+;; Find a contractible product used exactly once, counting edge arguments and terminators too.
+(def xa-air-h2l-contract-mul (a uses fn)
+  (if (and (eq (xa-air-v-op-tag a) 'var) (equal (get uses (nth 1 a)) 1))
+    (let* ((site (xa-air-opt-licm-site (nth 1 a) (xa-air-fn-valtbl fn) (xa-air-fn-blocks fn)))
+           (ins (nth 1 site)))
+      (if (and ins (equal (str (xa-air-inst-op ins)) "l.fmul")) (xa-air-inst-args ins) nil))
+    nil))
+
+;; Replace only add or subtract of a single-use product. FMSUB is c - a*b, never a*b - c.
+(def xa-air-h2l-contract-inst (ins uses fn)
+  (let ((op (str (xa-air-inst-op ins))))
+    (if (or (equal op "l.fadd") (equal op "l.fsub"))
+      (let* ((as (xa-air-inst-args ins)) (a (car as)) (b (nth 1 as))
+             (left (if (equal op "l.fadd") (xa-air-h2l-contract-mul a uses fn) nil))
+             (right (if left nil (xa-air-h2l-contract-mul b uses fn)))
+             (mp (if left left right)))
+        (if mp
+          (xa-air-mk-inst (xa-air-inst-dsts ins) (if (equal op "l.fadd") "l.fma" "l.fmsub")
+            (list (nth 0 mp) (nth 1 mp) (if left b a)) (xa-air-inst-facts ins)
+            (xa-air-inst-src ins) (xa-air-inst-attrs ins))
+          ins))
+      ins)))
+
+;; Rewrite arithmetic sites in one block using the original SSA graph and use counts.
+(def xa-air-h2l-contract-insts (is (i i64) (n i64) uses fn acc)
+  (if (fx= i n) (xa-air-list-to-vec (reverse acc))
+    (xa-air-h2l-contract-insts is (fx+ i 1) n uses fn (cons (xa-air-h2l-contract-inst (vec-ref is i) uses fn) acc))))
+
+;; Keep CFG and block parameters unchanged while contracting arithmetic sites.
+(def xa-air-h2l-contract-blks (bs (i i64) (n i64) uses fn acc)
+  (if (fx= i n) (xa-air-list-to-vec (reverse acc))
+    (let* ((b (vec-ref bs i)) (is (xa-air-blk-insts b)))
+      (xa-air-h2l-contract-blks bs (fx+ i 1) n uses fn
+        (cons (xa-air-mk-blk i (xa-air-blk-name b) (xa-air-blk-params b)
+                (xa-air-h2l-contract-insts is 0 (vec-len is) uses fn nil) (xa-air-blk-term b) (xa-air-blk-attrs b)) acc)))))
+
+;; Contract before AIR-L optimization, so the scalar remainder and optimized vector lanes agree.
+(def xa-air-h2l-contract-fn (fn)
+  (if (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "fp-contract-fast")
+    (let* ((bs (xa-air-fn-blocks fn)) (n (vec-len bs)) (uses (xa-air-opt-count-uses-blks bs 0 n (map))))
+      (xa-air-opt-rebuild-fn-bi fn (xa-air-h2l-contract-blks bs 0 n uses fn nil) (xa-air-fn-blkidx fn)))
+    fn))
+
+;; A typed FMA call can inline without changing runtime coercions or type errors.
+(def xa-air-h2l-fma-inline-p (cname args orig kmap)
+  (and (or (equal cname "rt_b_f64_fma") (equal cname "rt_b_f32_fma"))
+       (fx= (xa-list-len args) 4)
+       (xa-air-h2l-fma-known-p (cdr args) (cdr orig) kmap)))
+
+;; Check both the original and substituted names for the f64 proofs used by the raw FMA path.
+(def xa-air-h2l-fma-known-p (args orig kmap)
+  (or (null args)
+      (and (or (xa-air-h2l-op-is-kind-p (car orig) kmap "f64") (xa-air-h2l-op-is-kind-p (car args) kmap "f64"))
+           (xa-air-h2l-fma-known-p (cdr args) (cdr orig) kmap))))
+
+;; Let each proven float input reach an inline FMA unboxed where its raw definition dominates.
+(def xa-air-h2l-mark-fma-args (args orig b def-blk kmap pbox must-box)
+  (if (null args) must-box
+    (xa-air-h2l-mark-fma-args (cdr args) (cdr orig) b def-blk kmap pbox
+      (xa-air-h2l-mark-f64-arg (car args) (car orig) b nil nil nil def-blk kmap pbox must-box))))
 
 ;; Map f64 comparison runtime builtin names (`rt_b_f64_{lt,gt,eq}`) to ordered `l.fcmp` predicates
 ;; (`olt`/`ogt`/`oeq`).
@@ -1963,10 +2027,51 @@
                  (xa-air-h2l-op-known-fix-p a1 valtbl blocks))))
     (xa-air-h2l-emit-skip-ws a0 a1 ks kf dst st0)))
 
+;; Unbox an explicit FP operation's operand, retaining the checked runtime conversion for unknown numeric values.
+(def- xa-air-h2l-fpx-arg (op single orig kmap st)
+  (let* ((known (or (xa-air-h2l-op-is-kind-p op kmap "f64")
+                    (xa-air-h2l-op-is-kind-p orig kmap "f64")
+                    (not (null (xa-air-h2l-lookup-unboxed-f64 op st)))))
+         (raw (if known (xa-air-h2l-unbox-f64-chk op t nil (xa-air-h2l-st-src st) st)
+                (xa-air-h2l-emit-fresh "f64" "call.rt" (list (list 'imm-sym "rt_f64_unbox") op) st))))
+    (if single (xa-air-h2l-emit-fresh "f32" "l.cvt.f32.f64" (list (list 'var (car raw))) (cdr raw)) raw)))
+
+;; Emit one explicitly fused operation; binary32 rounds operands first and widens only the result for boxing.
+(def- xa-air-h2l-fpx-fma (single args orig kmap dst facts attrs st)
+  (let* ((a (xa-air-h2l-fpx-arg (nth 1 args) single (nth 1 orig) kmap st))
+         (b (xa-air-h2l-fpx-arg (nth 2 args) single (nth 2 orig) kmap (cdr a)))
+         (c (xa-air-h2l-fpx-arg (nth 3 args) single (nth 3 orig) kmap (cdr b)))
+         (f (xa-air-h2l-emit-fresh (if single "f32" "f64") "l.fma"
+              (list (list 'var (car a)) (list 'var (car b)) (list 'var (car c))) (cdr c)))
+         (r (if single (xa-air-h2l-emit-fresh "f64" "l.cvt.f64.f32" (list (list 'var (car f))) (cdr f)) f)))
+    (cdr (xa-air-h2l-box-f64-to (car r) dst facts attrs (cdr r)))))
+
+;; Convert a checked integer's low 16 bits and box the widened result without intervening arithmetic.
+(def- xa-air-h2l-fpx-widen (op known dst facts attrs st)
+  (let* ((w (if known (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list op) st)
+              (xa-air-h2l-emit-fresh "i64" "call.rt" (list (list 'imm-sym "rt_val_to_i64") op) st)))
+         (i (if known (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car w)) (list 'imm-i 3)) (cdr w)) w))
+         (f (xa-air-h2l-emit-fresh "f32" "l.f16.widen" (list (list 'var (car i))) (cdr i)))
+         (r (xa-air-h2l-emit-fresh "f64" "l.cvt.f64.f32" (list (list 'var (car f))) (cdr f))))
+    (cdr (xa-air-h2l-box-f64-to (car r) dst facts attrs (cdr r)))))
+
+;; The narrowed unsigned 16-bit pattern always fits in a fixnum, so no integer allocation is needed.
+(def- xa-air-h2l-fpx-narrow (op orig kmap dst st)
+  (let* ((f (xa-air-h2l-fpx-arg op t orig kmap st))
+         (h (xa-air-h2l-emit-fresh "i64" "l.f16.narrow" (list (list 'var (car f))) (cdr f)))
+         (w (xa-air-h2l-emit-fresh "i64" "l.shl" (list (list 'var (car h)) (list 'imm-i 3)) (cdr h))))
+    (xa-air-h2l-emit-dst dst "val" "l.fix.word" (list (list 'var (car w))) (list (list "tag0" t)) (cdr w))))
+
 ;; Specialize numeric runtime calls when operand facts justify a fast path.
 ;; Otherwise preserve the original call with its rewritten operands.
 (def- xa-air-h2l-lower-rt-number (ins dsts orig-args args facts src attrs valtbl blocks st0 kmap dst ak1 cname blop cpred)
   (cond
+    ((and dst (or (equal cname "rt_b_f64_fma") (equal cname "rt_b_f32_fma")) (fx= (xa-list-len args) 4))
+     (xa-air-h2l-fpx-fma (equal cname "rt_b_f32_fma") args orig-args kmap dst facts attrs st0))
+    ((and dst (equal cname "rt_b_f16_bits_to_f32") (fx= (xa-list-len args) 2))
+     (xa-air-h2l-fpx-widen (nth 1 args) (xa-air-h2l-arg-fix-p 1 ak1 orig-args args kmap valtbl blocks) dst facts attrs st0))
+    ((and dst (equal cname "rt_b_f32_to_f16_bits") (fx= (xa-list-len args) 2))
+     (xa-air-h2l-fpx-narrow (nth 1 args) (nth 1 orig-args) kmap dst st0))
     ((and (xa-air-h2l-f2i-p cname args valtbl dst)
           (or (equal cname "rt_b_f64_to_int")
               (not (null (xa-air-h2l-lookup-unboxed-f64 (nth 1 args) st0)))
@@ -2139,6 +2244,18 @@
                   (xa-air-h2l-arg-kind-p 3 nil orig-args args kmap "f64")
                   (xa-air-h2l-arg-fix-p 3 nil orig-args args kmap valtbl blocks))))
        (xa-air-h2l-emit-packed-set ek args kv ki kx dst st0)))
+    ((and (not (null dst)) (fx> (xa-word-u8set-width cname) 0)
+          (fx= (xa-list-len args) 4)
+          (eq (xa-air-v-op-tag (nth 1 args)) 'var)
+          (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")
+          (equal (xa-air-v-op-type (nth 2 args) valtbl) "val")
+          (equal (xa-air-v-op-type (nth 3 args) valtbl) "val"))
+     (let* ((w (xa-word-u8set-width cname))
+            (kv (xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap "u8-vec"))
+            (ck (xa-air-h2l-const-nonneg-idx (nth 2 args) nil (xa-air-h2l-const-fixnum (nth 2 args) valtbl blocks) 268435450))
+            (ki (or (not (null ck)) (xa-air-h2l-arg-fix-p 2 ak2 orig-args args kmap valtbl blocks)))
+            (kx (xa-air-h2l-arg-fix-p 3 nil orig-args args kmap valtbl blocks)))
+       (xa-air-h2l-word-emit-u8set w args kv ki kx ck dst st0)))
     ((and (equal cname "rt_fbip_strbuf_push_byte")
           (not (null dst))
           (fx= (xa-list-len args) 3)

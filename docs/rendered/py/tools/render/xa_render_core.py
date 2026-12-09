@@ -768,7 +768,7 @@ def xar_compact_str_loop(s, i, n, seg, acc, last_ws):
             return xar_compact_str_loop(s, al_wrap((i + 1)), n, seg, acc, None)
 
 # Strip line breaks (including U+2028/U+2029), NUL bytes, and ill-formed UTF-8 bytes, and break `*/`
-# inside block comments so rendered comments stay syntactically safe across all targets.
+# and `/*` inside block comments so rendered comments stay syntactically safe across all targets (including Rust nested comments).
 def xar_sanitize_comment_loop(s, i, n, seg, is_block, acc):
     if (i >= n):
         if ((acc is None) and al_num_eq(seg, 0)):
@@ -787,11 +787,16 @@ def xar_sanitize_comment_loop(s, i, n, seg, is_block, acc):
             acc2 = xar_core_m_flush(s, seg, i, acc)
             return xar_sanitize_comment_loop(s, al_wrap((i + 3)), n, al_wrap((i + 3)), is_block, cons(" ", acc2))
         elif (al_truthy(is_block) and
-            al_num_eq(cc, 42) and
             (al_wrap((i + 1)) < n) and
-            al_num_eq(al_at(s, al_wrap((i + 1))), 47)):
-            acc2 = xar_core_m_flush(s, seg, i, acc)
-            return xar_sanitize_comment_loop(s, al_wrap((i + 2)), n, al_wrap((i + 2)), is_block, cons("* /", acc2))
+            al_truthy((
+                lambda d:
+                    (
+                        (al_bool(al_num_eq(cc, 42)) and al_bool(al_num_eq(d, 47))) or
+                        (al_bool(al_num_eq(cc, 47)) and al_bool(al_num_eq(d, 42)))
+                    )
+            )(al_at(s, al_wrap((i + 1)))))):
+            acc2 = xar_core_m_flush(s, seg, al_wrap((i + 1)), acc)
+            return xar_sanitize_comment_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), is_block, cons(" ", acc2))
         elif (cc >= 128):
             k = xar_utf8_seq_len(s, i, n)
             if (k > 0):

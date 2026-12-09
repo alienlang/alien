@@ -141,6 +141,7 @@ typedef struct {
     void *p2p_shm_host;
     size_t p2p_shm_bytes;
     CUstream p2p_last_stream;
+    bool p2p_has_last_stream;
     CUevent p2p_order_ev;
     /* Fast schedule exchange, verified graph collectives, and one-shot/two-shot all-reduce */
     uint32_t fx_mode_cap;
@@ -170,11 +171,17 @@ typedef struct {
     CUevent nccl_ev_done[RT_NCCL_COMM_EV_SLOTS];
     bool nccl_ev_done_recorded[RT_NCCL_COMM_EV_SLOTS];
     int nccl_last_done_slot_plus1; /* 0 = none, 1..RT_NCCL_COMM_EV_SLOTS = last recorded slot + 1 */
-    bool nccl_compute_waited;      /* true after st->cu.stream waited on an event from nccl_comm_stream */
+    bool nccl_compute_waited;      /* true after a compute stream waited on an event from nccl_comm_stream */
+    uint8_t nccl_waited_mask;      /* bitmask of comm_done slots waited on by any compute stream */
+    CUstream nccl_waited_streams[RT_NCCL_COMM_EV_SLOTS][16]; /* exact compute streams waiting on each slot */
+    uint8_t nccl_waited_nstreams[RT_NCCL_COMM_EV_SLOTS];     /* count of distinct streams waiting on each slot */
     CUdeviceptr bf16_send_buf;
     size_t bf16_send_cap;
     CUdeviceptr bf16_recv_buf;
     size_t bf16_recv_cap;
+    CUmodule bf16_cast_mod;
+    CUfunction fn_f32_to_bf16;
+    CUfunction fn_bf16_to_f32;
 } RtDistGroup;
 
 static bool rt_streams_comm_idle(RtState *st);
@@ -488,47 +495,156 @@ static bool dist_ring_sendrecv(int send_fd, const void *sbuf, size_t slen,
     return true;
 }
 
+static bool dist_normalize_host(const char *host, char *buf, size_t bufsz) {
+    if (!buf || bufsz < 2) return false;
+    if (!host || !host[0]) {
+        buf[0] = '\0';
+        return true;
+    }
+    size_t len = strlen(host);
+    if (host[0] == '[') {
+        if (len < 3 || host[len - 1] != ']') return false;
+        size_t inner = len - 2;
+        if (inner >= bufsz) return false;
+        bool has_colon = false;
+        for (size_t i = 1; i < len - 1; ++i) {
+            if (host[i] == '[' || host[i] == ']') return false;
+            if (host[i] == ':') has_colon = true;
+        }
+        if (!has_colon) return false; /* RFC 3986 brackets apply only to IPv6 literals */
+        memcpy(buf, host + 1, inner);
+        buf[inner] = '\0';
+        return true;
+    }
+    if (len >= bufsz || strchr(host, '[') != NULL || strchr(host, ']') != NULL) return false;
+    memcpy(buf, host, len + 1);
+    return true;
+}
+
+static int dist_bind_addrlist(const struct addrinfo *res, bool dualstack_v6, int *out_err) {
+    int last_err = EADDRNOTAVAIL;
+    for (const struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        if (ai->ai_family != AF_INET && ai->ai_family != AF_INET6) continue;
+        int s = rt_socket_cloexec(ai->ai_family, ai->ai_socktype, false);
+        if (s < 0) {
+            last_err = errno;
+            continue;
+        }
+        int one = 1;
+        (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        if (ai->ai_family == AF_INET6 && dualstack_v6) {
+            int zero = 0;
+            (void)setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero));
+        }
+        if (bind(s, ai->ai_addr, ai->ai_addrlen) == 0 && listen(s, RT_DIST_MAX_WORLD) == 0) {
+            return s;
+        }
+        last_err = errno;
+        close(s);
+    }
+    if (out_err) *out_err = last_err;
+    return -1;
+}
+
 static int dist_listen_tcp(const char *host, int port, int *out_port, char *errbuf, size_t errsz) {
-    int fd = rt_socket_cloexec(AF_INET, SOCK_STREAM, false);
+    if (port < 0 || port > 65535) {
+        snprintf(errbuf, errsz, "invalid listen port: %d", port);
+        return -1;
+    }
+    char hbuf[256];
+    if (!dist_normalize_host(host, hbuf, sizeof(hbuf))) {
+        snprintf(errbuf, errsz, "invalid listen host: %s", host ? host : "");
+        return -1;
+    }
+    char port_s[16];
+    snprintf(port_s, sizeof(port_s), "%d", port);
+
+    bool wild_dual = (!hbuf[0] || strcmp(hbuf, "::") == 0 || strcmp(hbuf, "*") == 0);
+    bool wild_v4 = (strcmp(hbuf, "0.0.0.0") == 0);
+    int fd = -1;
+    int last_err = 0;
+    int last_gai = 0;
+
+    if (wild_dual) {
+        struct addrinfo hints, *res = NULL;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_INET6;
+        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_flags = AI_PASSIVE;
+        last_gai = getaddrinfo(NULL, port_s, &hints, &res);
+        if (last_gai == 0 && res) {
+            fd = dist_bind_addrlist(res, true, &last_err);
+            freeaddrinfo(res);
+            res = NULL;
+        }
+        /* Fall back to IPv4 wildcard ONLY when IPv6 is unavailable on an IPv4-only kernel;
+         * NEVER mask EADDRINUSE on any wildcard spelling (NULL, "", "*", "::"). */
+        if (fd < 0 && (last_gai != 0 ||
+                       last_err == EAFNOSUPPORT || last_err == EPROTONOSUPPORT ||
+                       last_err == EADDRNOTAVAIL)) {
+            memset(&hints, 0, sizeof(hints));
+            hints.ai_family = AF_INET;
+            hints.ai_socktype = SOCK_STREAM;
+            hints.ai_flags = AI_PASSIVE;
+            last_gai = getaddrinfo(NULL, port_s, &hints, &res);
+            if (last_gai == 0 && res) {
+                fd = dist_bind_addrlist(res, false, &last_err);
+                freeaddrinfo(res);
+                res = NULL;
+            }
+        }
+    } else if (wild_v4) {
+        struct addrinfo hints, *res = NULL;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_flags = AI_PASSIVE;
+        last_gai = getaddrinfo(NULL, port_s, &hints, &res);
+        if (last_gai == 0 && res) {
+            fd = dist_bind_addrlist(res, false, &last_err);
+            freeaddrinfo(res);
+            res = NULL;
+        }
+    } else {
+        struct addrinfo hints, *res = NULL;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        last_gai = getaddrinfo(hbuf, port_s, &hints, &res);
+        if (last_gai == 0 && res) {
+            fd = dist_bind_addrlist(res, false, &last_err);
+            freeaddrinfo(res);
+            res = NULL;
+        }
+    }
+
     if (fd < 0) {
-        snprintf(errbuf, errsz, "socket failed: %s", strerror(errno));
-        return -1;
-    }
-    int one = 1;
-    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)port);
-    if (!host || strcmp(host, "0.0.0.0") == 0) {
-        addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    } else if (strcmp(host, "localhost") == 0) {
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    } else if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
-        close(fd);
-        snprintf(errbuf, errsz, "invalid IPv4 host: %s", host);
-        return -1;
-    }
-
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        snprintf(errbuf, errsz, "bind(%s:%d) failed: %s", host ? host : "0.0.0.0", port, strerror(errno));
-        close(fd);
-        return -1;
-    }
-    if (listen(fd, RT_DIST_MAX_WORLD) != 0) {
-        snprintf(errbuf, errsz, "listen failed: %s", strerror(errno));
-        close(fd);
+        if (last_gai != 0) {
+            snprintf(errbuf, errsz, "getaddrinfo(%.96s:%d) failed: %.96s",
+                     hbuf[0] ? hbuf : "::", port, gai_strerror(last_gai));
+        } else {
+            snprintf(errbuf, errsz, "bind/listen(%.96s:%d) failed: %.96s",
+                     hbuf[0] ? hbuf : "::", port, strerror(last_err));
+        }
         return -1;
     }
     if (out_port) {
-        socklen_t alen = sizeof(addr);
-        if (getsockname(fd, (struct sockaddr *)&addr, &alen) != 0) {
+        struct sockaddr_storage bound;
+        socklen_t blen = sizeof(bound);
+        if (getsockname(fd, (struct sockaddr *)&bound, &blen) != 0) {
             snprintf(errbuf, errsz, "getsockname failed: %s", strerror(errno));
             close(fd);
             return -1;
         }
-        *out_port = (int)ntohs(addr.sin_port);
+        if (bound.ss_family == AF_INET) {
+            *out_port = (int)ntohs(((const struct sockaddr_in *)&bound)->sin_port);
+        } else if (bound.ss_family == AF_INET6) {
+            *out_port = (int)ntohs(((const struct sockaddr_in6 *)&bound)->sin6_port);
+        } else {
+            snprintf(errbuf, errsz, "getsockname returned unsupported family: %d", (int)bound.ss_family);
+            close(fd);
+            return -1;
+        }
     }
     return fd;
 }
@@ -565,56 +681,99 @@ static int dist_accept_timeout(int listen_fd, int64_t deadline, bool *timed_out)
 
 static int dist_connect_retry(const char *host, int port, int64_t deadline, bool *timed_out) {
     if (timed_out) *timed_out = false;
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)port);
-    if (!host || strcmp(host, "localhost") == 0) {
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    } else if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
-        return -1;
-    }
+    if (port < 1 || port > 65535) return -1;
 
+    char hbuf[256];
+    if (!dist_normalize_host(host, hbuf, sizeof(hbuf))) return -1;
+    if (strcmp(hbuf, "*") == 0 || strcmp(hbuf, "::") == 0 || strcmp(hbuf, "0.0.0.0") == 0) {
+        return -1; /* wildcard addresses are listen-only, not valid connect targets */
+    }
+    const char *target = hbuf[0] ? hbuf : "127.0.0.1";
+    char port_s[16];
+    snprintf(port_s, sizeof(port_s), "%d", port);
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *res = NULL;
     for (;;) {
+        int gai = getaddrinfo(target, port_s, &hints, &res);
+        if (gai == 0 && res) break;
+        if (res) { freeaddrinfo(res); res = NULL; }
+        if (gai != EAI_AGAIN) return -1;
         int64_t rem = deadline - dist_now_ms();
         if (rem <= 0) {
             if (timed_out) *timed_out = true;
             return -1;
         }
-        int fd = rt_socket_cloexec(AF_INET, SOCK_STREAM, true);
-        if (fd < 0) return -1;
-        int r = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
-        if (r == 0) {
-            dist_set_nonblock(fd, false);
-            return fd;
+        struct timespec sl;
+        int sleep_ms = (rem < 25) ? (int)rem : 25;
+        sl.tv_sec = 0;
+        sl.tv_nsec = (long)sleep_ms * 1000000L;
+        nanosleep(&sl, NULL);
+    }
+
+    for (;;) {
+        int64_t rem = deadline - dist_now_ms();
+        if (rem <= 0) {
+            freeaddrinfo(res);
+            if (timed_out) *timed_out = true;
+            return -1;
         }
-        if (errno == EINPROGRESS) {
-            struct pollfd pfd;
-            pfd.fd = fd;
-            pfd.events = POLLOUT;
-            pfd.revents = 0;
-            int pr = poll(&pfd, 1, (int)(rem > INT_MAX ? INT_MAX : rem));
-            if (pr > 0) {
-                int so_err = 0;
-                socklen_t slen = sizeof(so_err);
-                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
-                    dist_set_nonblock(fd, false);
-                    return fd;
-                }
-            } else if (pr == 0) {
-                close(fd);
+        for (const struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+            if (ai->ai_family != AF_INET && ai->ai_family != AF_INET6) continue;
+            rem = deadline - dist_now_ms();
+            if (rem <= 0) {
+                freeaddrinfo(res);
                 if (timed_out) *timed_out = true;
                 return -1;
             }
+            int fd = rt_socket_cloexec(ai->ai_family, ai->ai_socktype, true);
+            if (fd < 0) continue;
+            int r = connect(fd, ai->ai_addr, ai->ai_addrlen);
+            if (r == 0) {
+                freeaddrinfo(res);
+                dist_set_nonblock(fd, false);
+                return fd;
+            }
+            if (errno == EINPROGRESS) {
+                int64_t cap_ms = ai->ai_next ? 500 : 2000;
+                int64_t attempt_dl = dist_now_ms() + ((rem < cap_ms) ? rem : cap_ms);
+                for (;;) {
+                    int64_t p_rem = attempt_dl - dist_now_ms();
+                    if (p_rem <= 0) break;
+                    struct pollfd pfd;
+                    pfd.fd = fd;
+                    pfd.events = POLLOUT;
+                    pfd.revents = 0;
+                    int pr = poll(&pfd, 1, (int)(p_rem > INT_MAX ? INT_MAX : p_rem));
+                    if (pr < 0) {
+                        if (errno == EINTR) continue;
+                        break;
+                    }
+                    if (pr > 0) {
+                        int so_err = 0;
+                        socklen_t slen = sizeof(so_err);
+                        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
+                            freeaddrinfo(res);
+                            dist_set_nonblock(fd, false);
+                            return fd;
+                        }
+                    }
+                    break;
+                }
+            }
+            close(fd);
         }
-        close(fd);
         rem = deadline - dist_now_ms();
         if (rem <= 0) {
+            freeaddrinfo(res);
             if (timed_out) *timed_out = true;
             return -1;
         }
         struct timespec sl;
-        int sleep_ms = (rem < 20) ? (int)rem : 20;
+        int sleep_ms = (rem < 25) ? (int)rem : 25;
         sl.tv_sec = 0;
         sl.tv_nsec = (long)sleep_ms * 1000000L;
         nanosleep(&sl, NULL);
@@ -1135,10 +1294,17 @@ static bool dist_nccl_preflight(RtState *st, RtDistGroup *pg, const DistPrefligh
 /* Collectives synchronize the stream and stage through host memory; inside a CUDA Graph
  * capture that sync fails and permanently poisons the session (and an NCCL peer that is
  * not capturing would block forever). Reject before touching the stream. */
-static bool dist_reject_capture(const RtState *st, char *errcode, char *errbuf, size_t errsz) {
-    if (st && st->is_cuda && st->cu.is_capturing) {
-        strcpy(errcode, "ERR_INVALID_ARG");
+static bool dist_reject_capture(RtState *st, char *errcode, char *errbuf, size_t errsz) {
+    int cap_st = rt_cuda_capture_state(st);
+    if (cap_st > 0) {
+        strcpy(errcode, "ERR_CAPTURE");
         snprintf(errbuf, errsz, "dist operations cannot run during CUDA Graph capture");
+        return true;
+    }
+    if (cap_st < 0) {
+        st->poisoned = true;
+        strcpy(errcode, "ERR_SESSION_POISONED");
+        snprintf(errbuf, errsz, "CUDA stream fault detected during capture query");
         return true;
     }
     return false;

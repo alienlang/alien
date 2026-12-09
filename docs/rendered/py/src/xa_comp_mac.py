@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 193 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 196 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -760,8 +760,12 @@ def xa_builtin_info_a(name):
         return [2, "rt_b_assoc", "rt_clo_assoc"]
     elif al_equal(name, "apply"):
         return [-1, "rt_b_apply", "rt_clo_apply"]
+    elif al_equal(name, "adler32-update"):
+        return [4, "rt_b_adler32_update", "rt_clo_adler32_update"]
+    elif al_equal(name, "adler32-combine"):
+        return [3, "rt_b_adler32_combine", "rt_clo_adler32_combine"]
     else:
-        return None
+        return xa_word_builtin_info(name)
 
 # Builtin table partition (`b*`): byte/bytes primitives mapped to `(arity direct-rt-label closure-rt-label)`.
 def xa_builtin_info_b(name):
@@ -791,6 +795,8 @@ def xa_builtin_info_b(name):
         return [3, "rt_b_bytes_find_byte", "rt_clo_bytes_find_byte"]
     elif al_equal(name, "bytes-find-non-ascii"):
         return [2, "rt_b_bytes_find_non_ascii", "rt_clo_bytes_find_non_ascii"]
+    elif al_equal(name, "bytes-find-html-special"):
+        return [2, "rt_b_bytes_find_html_special", "rt_clo_bytes_find_html_special"]
     elif al_equal(name, "bytes-find-byte-in"):
         return [4, "rt_b_bytes_find_byte_in", "rt_clo_bytes_find_byte_in"]
     elif al_equal(name, "bytes-find-json-special"):
@@ -844,8 +850,12 @@ def xa_builtin_info_c(name):
         return [4, "rt_b_crc32c_u8_vec", "rt_clo_crc32c_u8_vec"]
     elif al_equal(name, "crc32c-str"):
         return [4, "rt_b_crc32c_str", "rt_clo_crc32c_str"]
+    elif al_equal(name, "crc32-ieee-u8-vec"):
+        return [4, "rt_b_crc32_ieee_u8_vec", "rt_clo_crc32_ieee_u8_vec"]
+    elif al_equal(name, "crc32-ieee-str"):
+        return [4, "rt_b_crc32_ieee_str", "rt_clo_crc32_ieee_str"]
     else:
-        return None
+        return xa_word_builtin_info(name)
 
 # Builtin table partition (`e*`): equality, element access, and error mapped to runtime labels.
 def xa_builtin_info_e(name):
@@ -931,6 +941,8 @@ def xa_builtin_info_f64(name):
         return [2, "rt_b_f64_div", "rt_clo_f64_div"]
     elif al_equal(name, "f64sqrt"):
         return [1, "rt_b_f64_sqrt", "rt_clo_f64_sqrt"]
+    elif al_equal(name, "f64-fma"):
+        return [3, "rt_b_f64_fma", "rt_clo_f64_fma"]
     elif al_equal(name, "f64<"):
         return [2, "rt_b_f64_lt", "rt_clo_f64_lt"]
     elif al_equal(name, "f64>"):
@@ -968,9 +980,11 @@ def xa_builtin_info_f64(name):
     else:
         return xa_word_builtin_info(name)
 
-# Builtin table partition (`f32*`): unboxed f32-vec constructors, element ops, and reductions.
+# Builtin table partition (`f32*`): binary32 arithmetic and unboxed vector operations.
 def xa_builtin_info_f32(name):
-    if al_equal(name, "f32-vec-make"):
+    if al_equal(name, "f32-fma"):
+        return [3, "rt_b_f32_fma", "rt_clo_f32_fma"]
+    elif al_equal(name, "f32-vec-make"):
         return [2, "rt_b_f32_vec_make", "rt_clo_f32_vec_make"]
     elif al_equal(name, "f32-vec-from-list"):
         return [1, "rt_b_f32_vec_from_list", "rt_clo_f32_vec_from_list"]
@@ -1003,7 +1017,7 @@ def xa_builtin_info_f32(name):
     elif al_equal(name, "f32-vec-rng-select"):
         return [10, "rt_b_f32_vec_rng_select", "rt_clo_f32_vec_rng_select"]
     else:
-        return None
+        return xa_word_builtin_info(name)
 
 # Builtin table partition (`ffi-*`): foreign memory and null-pointer primitives.
 def xa_builtin_info_ffi(name):
@@ -1132,6 +1146,8 @@ def xa_builtin_info_f(name):
             return xa_builtin_info_f64(name)
         elif al_equal(__xar_case_k, 51):
             return xa_builtin_info_f32(name)
+        elif al_equal(__xar_case_k, 49):
+            return xa_word_builtin_info(name)
         elif al_equal(__xar_case_k, 117):
             if al_equal(name, "functionp"):
                 return [1, "rt_b_functionp", "rt_clo_functionp"]
@@ -1469,7 +1485,7 @@ def xa_builtin_info_s(name):
             elif al_equal(name, "send"):
                 return [2, "rt_b_send", "rt_clo_send"]
             else:
-                return None
+                return xa_word_builtin_info(name)
         else:
             return None
 
@@ -1563,6 +1579,8 @@ def xa_builtin_info_i(name):
         return [4, "rt_b_i64_vec_ntt", "rt_clo_i64_vec_ntt"]
     elif al_equal(name, "i64-vec-pqmul"):
         return [4, "rt_b_i64_vec_pqmul", "rt_clo_i64_vec_pqmul"]
+    elif al_equal(name, "i64-vec-ecc"):
+        return [4, "rt_b_i64_vec_ecc", "rt_clo_i64_vec_ecc"]
     elif al_equal(name, "i64-popcnt"):
         return [1, "rt_b_i64_popcnt", "rt_clo_i64_popcnt"]
     elif al_equal(name, "i64-ctz"):
@@ -1572,7 +1590,8 @@ def xa_builtin_info_i(name):
     else:
         return xa_builtin_info_i32(name)
 
-# Builtin table partition (`u8*`): unboxed byte-vector (`u8-vec`) constructors, indexing, find, and sum.
+# Builtin table partition (`u8*`): unboxed byte-vector (`u8-vec`) constructors, indexing, byte and 2D rectangle
+# copies, find, sum, and the compact-code row scans.
 def xa_builtin_info_u8(name):
     if al_equal(name, "u8-vec-make"):
         return [2, "rt_b_u8_vec_make", "rt_clo_u8_vec_make"]
@@ -1588,6 +1607,26 @@ def xa_builtin_info_u8(name):
         return [3, "rt_b_u8_vec_set", "rt_clo_u8_vec_set"]
     elif al_equal(name, "u8-vec-copy-str"):
         return [3, "rt_b_u8_vec_copy_str", "rt_clo_u8_vec_copy_str"]
+    elif al_equal(name, "u8-vec-copy-str-2d"):
+        return [5, "rt_b_u8_vec_copy_str_2d", "rt_clo_u8_vec_copy_str_2d"]
+    elif al_equal(name, "u8-vec-blit-2d"):
+        return [8, "rt_b_u8_vec_blit_2d", "rt_clo_u8_vec_blit_2d"]
+    elif al_equal(name, "u8-vec-u16-at"):
+        return [2, "rt_b_u8_vec_u16_at", "rt_clo_u8_vec_u16_at"]
+    elif al_equal(name, "u8-vec-u32-at"):
+        return [2, "rt_b_u8_vec_u32_at", "rt_clo_u8_vec_u32_at"]
+    elif al_equal(name, "u8-vec-u56-at"):
+        return [2, "rt_b_u8_vec_u56_at", "rt_clo_u8_vec_u56_at"]
+    elif al_equal(name, "u8-vec-set-u16"):
+        return [3, "rt_b_u8_vec_set_u16", "rt_clo_u8_vec_set_u16"]
+    elif al_equal(name, "u8-vec-set-u32"):
+        return [3, "rt_b_u8_vec_set_u32", "rt_clo_u8_vec_set_u32"]
+    elif al_equal(name, "u8-vec-set-u56"):
+        return [3, "rt_b_u8_vec_set_u56", "rt_clo_u8_vec_set_u56"]
+    elif al_equal(name, "u8-vec-copy"):
+        return [5, "rt_b_u8_vec_copy", "rt_clo_u8_vec_copy"]
+    elif al_equal(name, "u8-vec-fill"):
+        return [4, "rt_b_u8_vec_fill", "rt_clo_u8_vec_fill"]
     elif al_equal(name, "u8-vec-find"):
         return [3, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"]
     elif al_equal(name, "u8-vec-sum"):
@@ -2405,6 +2444,22 @@ def xa_all_tparams_has_p(low, stbl, isstypes):
         else:
             return al_bool((not (xa_sb_has_p(low, tail(hit)) is None)))
 
+# Tests whether a lowercase name is a struct, ADT or newtype the unit declares with no type parameters, so a bare
+# mention of it in a type position is that declared type.
+def xa_tparam_shadowed_p(low, stbl, isstypes):
+    td = xa_lookup_tdecl_info(low, stbl, isstypes)
+    return (al_bool((not (td is None))) and al_equal(nth(1, td), 0))
+
+# `xa-all-tparams-has-p` for a type-name position: a generic declaration's header parameter is implicitly in scope
+# outside its own header, but never over a declared nullary type of the same name (`(struct Foo ...)` next to
+# `(struct (Box foo) ...)` keeps `Foo` meaning the struct); callers consult the enclosing header's own scope first.
+def xa_all_tparams_type_p(low, stbl, isstypes):
+    return (
+        al_bool((xa_tparam_shadowed_p(low, stbl, isstypes) is None))
+        if al_truthy(xa_all_tparams_has_p(low, stbl, isstypes))
+        else None
+    )
+
 # Pushes type arguments onto an explicit validation worklist tagged with `intarg` context.
 def xa_push_targs_tag(xs, tag, stk):
     if (xs is None):
@@ -2491,7 +2546,7 @@ def xa_is_type_expr_loop(stk, stbl, isstypes, tpset, allow_alltp, strict):
                     return xa_is_type_expr_loop(rem, stbl, isstypes, tpset, allow_alltp, strict)
             elif ((not (tpset is None)) and (not (xa_sb_has_p(s, tpset) is None))):
                 return xa_is_type_expr_loop(rem, stbl, isstypes, tpset, allow_alltp, strict)
-            elif (al_truthy(allow_alltp) and al_truthy(xa_all_tparams_has_p(s, stbl, isstypes))):
+            elif (al_truthy(allow_alltp) and al_truthy(xa_all_tparams_type_p(s, stbl, isstypes))):
                 return xa_is_type_expr_loop(rem, stbl, isstypes, tpset, allow_alltp, strict)
             else:
                 td = xa_lookup_tdecl_info(s, stbl, isstypes)
@@ -2654,7 +2709,7 @@ def xa_norm_type_validate_core(stk, stbl, isstypes, tpset, allow_alltp, partial,
                 else:
                     return xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
             elif (((not (tpset is None)) and (not (xa_sb_has_p(s, tpset) is None))) or
-                (al_truthy(allow_alltp) and al_truthy(xa_all_tparams_has_p(s, stbl, isstypes)))):
+                (al_truthy(allow_alltp) and al_truthy(xa_all_tparams_type_p(s, stbl, isstypes)))):
                 return xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
             else:
                 td = xa_lookup_tdecl_info(s, stbl, isstypes)
@@ -2919,6 +2974,20 @@ def xa_norm_or_type_in(ms, stbl, isstypes, tpset, allow_alltp):
     _d = xa_sym_chk_union_dups(ms)
     return xa_norm_or_members(ms, stbl, isstypes, tpset, allow_alltp, cons(None, None))
 
+# Tests whether a raw type is a bare symbol naming one of the enclosing header's own type parameters, which a
+# same-named newtype must not capture inside that header's scope.
+def xa_norm_own_tparam_p(typ, tpset):
+    return (
+        symbolp(typ) and
+        (
+            al_bool((not (typ is None))) and
+            (
+                al_bool((not (tpset is None))) and
+                al_bool((not (xa_sb_has_p(string_downcase(str(typ)), tpset) is None)))
+            )
+        )
+    )
+
 # Normalizes a type annotation to internal representation (`0`=any, `1`=i64, or canonical string), erasing type vars.
 def xa_norm_type_in(typ, stbl, isstypes, tpset, allow_alltp):
     resolved = (
@@ -2934,7 +3003,7 @@ def xa_norm_type_in(typ, stbl, isstypes, tpset, allow_alltp):
         return xa_norm_type_in(nth(1, typ), stbl, isstypes, tpset, allow_alltp)
     elif (al_truthy(xa_nt_ntu_p(typ)) or al_truthy(xa_nt_ntb_p(typ))):
         return xa_norm_type_in(nth(1, typ), stbl, isstypes, tpset, allow_alltp)
-    elif (not (xa_nt_code_of_raw(typ, stbl) is None)):
+    elif ((not (xa_nt_code_of_raw(typ, stbl) is None)) and (xa_norm_own_tparam_p(typ, tpset) is None)):
         return xa_nt_norm_code(typ, stbl)
     elif al_truthy(xa_bor_type_p(typ)):
         return xa_norm_type_in(xa_bor_erase(typ), stbl, isstypes, tpset, allow_alltp)
@@ -2960,7 +3029,7 @@ def xa_norm_type_in(typ, stbl, isstypes, tpset, allow_alltp):
     elif symbolp(typ):
         s = string_downcase(str(typ))
         if (((not (tpset is None)) and (not (xa_sb_has_p(s, tpset) is None))) or
-            (al_truthy(allow_alltp) and al_truthy(xa_all_tparams_has_p(s, stbl, isstypes)))):
+            (al_truthy(allow_alltp) and al_truthy(xa_all_tparams_type_p(s, stbl, isstypes)))):
             return 0
         elif (al_truthy(xa_num_prim_name_p(s)) and
             ((not (xa_lookup_tdecl_info(s, stbl, isstypes) is None)) or al_truthy(xa_tdecl_any_p(s, stbl)))):
@@ -3312,17 +3381,17 @@ def xa_typ_builtin_ret_fix(hname, argc):
             return 0
     elif al_equal(argc, 2):
         if (al_truthy(xa_word_pure2_p(hname)) or
-            al_truthy(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u32-be", "ffi-read-u8", "ffi-zeroize!"))):
+            al_truthy(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "bytes-find-html-special", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u32-be", "ffi-read-u8", "ffi-zeroize!"))):
             return 1
         else:
             return 0
     elif al_equal(argc, 3):
-        if al_truthy(xa_str_in(hname, "string-find", "bytes-find-byte", "bytes-crc32c", "u8-vec-find", "ffi-write-bytes", "bytes-find-json-special", "bytes-skip-json-ws", "ffi-find-json-special", "ffi-skip-json-ws", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec")):
+        if al_truthy(xa_str_in(hname, "string-find", "bytes-find-byte", "bytes-crc32c", "u8-vec-find", "ffi-write-bytes", "adler32-combine", "bytes-find-json-special", "bytes-skip-json-ws", "ffi-find-json-special", "ffi-skip-json-ws", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec")):
             return 1
         else:
             return 0
     elif al_equal(argc, 4):
-        if al_truthy(xa_str_in(hname, "bytes-find-byte-in", "sys-fd-write-bytes", "crc32c-u8-vec", "crc32c-str", "ffi-write-leb128", "ffi-write-zigzag", "ffi-write-i64-dec")):
+        if al_truthy(xa_str_in(hname, "bytes-find-byte-in", "sys-fd-write-bytes", "crc32c-u8-vec", "crc32c-str", "crc32-ieee-u8-vec", "crc32-ieee-str", "adler32-update", "ffi-write-leb128", "ffi-write-zigzag", "ffi-write-i64-dec")):
             return 1
         else:
             return 0
@@ -3428,7 +3497,7 @@ def xa_typ_builtin_ret(hname, argc):
                 (al_equal(argc, 3) and
                     al_truthy(xa_str_in(hname, "i64-vec-set", "fd-mmap-read-i64-vec", "bytes-to-i64-vec"))) or
                 (al_equal(argc, 4) and
-                    al_truthy(xa_str_in(hname, "i32-vec-hist", "i64-vec-ntt", "i64-vec-pqmul")))):
+                    al_truthy(xa_str_in(hname, "i32-vec-hist", "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc")))):
                 return "i64-vec"
             elif ((al_equal(argc, 1) and al_equal(hname, "i32-vec-from-list")) or
                 (al_equal(argc, 2) and al_truthy(xa_str_in(hname, "i32-vec-make", "i32-vec-add"))) or
@@ -3443,8 +3512,12 @@ def xa_typ_builtin_ret(hname, argc):
             elif ((al_equal(argc, 1) and al_equal(hname, "u8-vec-from-list")) or
                 (al_equal(argc, 2) and
                     al_truthy(xa_str_in(hname, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes"))) or
-                (al_equal(argc, 3) and al_truthy(xa_str_in(hname, "u8-vec-set", "fd-mmap-read-u8"))) or
-                (al_equal(argc, 5) and al_equal(hname, "i32-vec-mask-range")) or
+                (al_equal(argc, 3) and
+                    al_truthy(xa_str_in(hname, "u8-vec-set", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56", "fd-mmap-read-u8"))) or
+                (al_equal(argc, 4) and al_equal(hname, "u8-vec-fill")) or
+                (al_equal(argc, 5) and
+                    al_truthy(xa_str_in(hname, "i32-vec-mask-range", "u8-vec-copy-str-2d", "u8-vec-copy"))) or
+                (al_equal(argc, 8) and al_equal(hname, "u8-vec-blit-2d")) or
                 (al_equal(argc, 6) and al_equal(hname, "f64-vec-mask-filter"))):
                 return "u8-vec"
             elif (al_equal(argc, 2) and al_equal(hname, "ffi-read-cstr")):

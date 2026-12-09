@@ -8,6 +8,12 @@
 (import dw.exec_scan :as es)
 (import dw.ref_eval :as re)
 (import dw.aql :as aql)
+(import dw.aql_exec_agg :as av)
+(import dw.aql_exec_ext :as ext)
+(import dw.aql_exec_semi :as sj)
+(import dw.aql_exec_util :as au)
+(import dw.aql_exec_vec :as vec)
+(import dw.sql_render :as sr)
 
 ;; ---------------------------------------------------------------------------
 ;; Vectorized scan vs row oracle
@@ -320,8 +326,225 @@
                "(query :from t :select (id) :order ((asc nonexistent_col)))"
                "ERR corrupt:")))
 
+;; OFFSET without LIMIT must preserve offset (both ordered and unordered); negative LIMIT/OFFSET must fail closed.
+(def offset-and-neg-limit () -> bool
+  (let ((r-nlim (aql/dw-aql-parse-plan (tables) "(query :from t :select (id) :limit -1)"))
+        (r-noff (aql/dw-aql-parse-plan (tables) "(query :from t :select (id) :offset -2)")))
+    (and (expect "ordered OFFSET without LIMIT"
+                 "(query :from t :select (id) :order ((asc id)) :offset 4)"
+                 "[4][5]")
+         (expect "unordered OFFSET without LIMIT"
+                 "(query :from t :select (id) :offset 5)"
+                 "[-1152921504606846975]")
+         (match r-nlim ((res/Err (s/DwErrInvalidArg _)) t) (_ (error "negative :limit not rejected")))
+         (match r-noff ((res/Err (s/DwErrInvalidArg _)) t) (_ (error "negative :offset not rejected"))))))
+
+;; Fallible projection (division by zero on discarded group) must fail identically in ref_eval and vec_eval,
+;; and dw-simple-col-proj-p must reject both non-column expressions and out-of-bounds ExprCol ordinals.
+(def topn-fallible-proj () -> bool
+  (let* ((sc (match (s/dw-make-schema "gdiv"
+                      (s/dw-pvec-from-list
+                        (list (s/make-dwcoldef "k" (s/DwI64) nil)
+                              (s/make-dwcoldef "x" (s/DwI64) nil)))
+                      (pvec-empty))
+               ((res/Ok x) x) ((res/Err _) (error "schema gdiv"))))
+         (tbl (c/dw-build-table-from-rows (i64-vec-make 0 0) sc
+                (s/dw-pvec-from-list
+                  (list (s/dw-pvec-from-list (list (s/DwValI64 1) (s/DwValI64 10)))
+                        (s/dw-pvec-from-list (list (s/DwValI64 2) (s/DwValI64 0)))))
+                0))
+         (cat1 (map-put (make-map) "gdiv" tbl))
+         (scan (p/PlanScan "gdiv" (s/dw-pvec-from-list (list 0 1)) nil))
+         (agg (p/PlanHashAgg scan (s/dw-pvec-from-list (list 0))
+                             (s/dw-pvec-from-list (list (p/make-dwaggspec (p/AggSum) 1 nil "sx")))))
+         (srt (p/PlanSort agg (s/dw-pvec-from-list (list (p/make-dwsortkey 1 t nil)))))
+         (es-div (s/dw-pvec-from-list (list (p/ExprCol 0) (p/ExprBin (p/BinDivChecked) (p/ExprLit (s/DwValI64 100)) (p/ExprCol 1)))))
+         (es-oob (s/dw-pvec-from-list (list (p/ExprCol 0) (p/ExprCol 9))))
+         (es-ok (s/dw-pvec-from-list (list (p/ExprCol 0) (p/ExprCol 1))))
+         (pl (p/PlanLimit (p/PlanProject srt es-div (s/dw-pvec-from-list (list "k" "q"))) 1 0))
+         (cfg (s/dw-default-config))
+         (r-ref (re/dw-ref-eval-plan cfg cat1 pl))
+         (r-vec (vec/dw-vec-eval-plan cfg cat1 pl)))
+    (and (not (au/dw-simple-col-proj-p es-div 2 0 2))
+         (not (au/dw-simple-col-proj-p es-oob 2 0 2))
+         (au/dw-simple-col-proj-p es-ok 2 0 2)
+         (res/err-p r-ref)
+         (res/err-p r-vec))))
+
+;; SQL renderer regressions: explicit aliased join cols, literal "_l.x" col, OOB col idx, ESCAPE '!',
+;; high escape byte rejection, and unlimited-with-offset dialect rendering.
+(def sql-render-regress () -> bool
+  (let* ((sc-q (match (s/dw-make-schema "q"
+                        (s/dw-pvec-from-list
+                          (list (s/make-dwcoldef "_l.x" (s/DwStrView) nil)
+                                (s/make-dwcoldef "id" (s/DwI64) nil)))
+                        (pvec-empty))
+                 ((res/Ok x) x) ((res/Err _) (error "schema q"))))
+         (tq (c/dw-table-from-stripes sc-q (pvec-empty)))
+         (catq (map-put (tables) "q" tq))
+         ;; 1. Inner join with colliding column names emits explicit aliases (_l.id AS id, _r.id AS id_1).
+         (j-sql (match (aql/dw-aql-parse-plan catq
+                         "(query :from t :join ((inner (as t t2) :on (= t.id t2.id))) :select (t.id t2.id))")
+                  ((res/Err e) (error (cat "join parse: " (s/dw-err-msg e))))
+                  ((res/Ok b)
+                   (match (sr/dw-render-query (sr/DialectPostgres) catq (aql/dwaqlbound-plan b))
+                     ((res/Err e) (error (cat "join render: " (s/dw-err-msg e))))
+                     ((res/Ok r) (sr/renderedsql-sql r))))))
+         ;; 2. Literal column named "_l.x" outside a join is quoted as "\"_l.x\"", not _l."x".
+         (lit-col-sql (match (sr/dw-render-query (sr/DialectPostgres) catq
+                               (p/PlanScan "q" (s/dw-pvec-from-list (list 0)) nil))
+                        ((res/Err e) (error (cat "lit-col render: " (s/dw-err-msg e))))
+                        ((res/Ok r) (sr/renderedsql-sql r))))
+         ;; 3. OOB column indices in PlanScan proj, PlanHashAgg group col, and PlanProject ExprCol fail closed.
+         (oob-scan (sr/dw-render-query (sr/DialectPostgres) catq (p/PlanScan "q" (s/dw-pvec-from-list (list 9)) nil)))
+         (oob-agg (sr/dw-render-query (sr/DialectPostgres) catq
+                    (p/PlanHashAgg (p/PlanScan "q" (pvec-empty) nil) (s/dw-pvec-from-list (list 9)) (pvec-empty))))
+         (oob-proj (sr/dw-render-query (sr/DialectPostgres) catq
+                     (p/PlanProject (p/PlanScan "q" (pvec-empty) nil)
+                                    (s/dw-pvec-from-list (list (p/ExprCol 9)))
+                                    (s/dw-pvec-from-list (list "bad")))))
+         ;; 4. PredPrefix uses ESCAPE '!' on Postgres/DuckDB and bytewise GLOB on SQLite.
+         (pfx-res (match (sr/dw-render-query (sr/DialectPostgres) catq
+                           (p/PlanScan "q" (s/dw-pvec-from-list (list 0)) (p/PredPrefix 0 "a!%_b")))
+                    ((res/Err e) (error (cat "pfx render: " (s/dw-err-msg e))))
+                    ((res/Ok r) r)))
+         (pfx-sq (match (sr/dw-render-query (sr/DialectSqlite) catq
+                          (p/PlanScan "q" (s/dw-pvec-from-list (list 0)) (p/PredPrefix 0 "a*?[b")))
+                   ((res/Err e) (error (cat "pfx sq render: " (s/dw-err-msg e))))
+                   ((res/Ok r) r)))
+         ;; 5. PredLike rejects escape bytes > 127; no-escape on Postgres emits ESCAPE ''.
+         (hi-esc (sr/dw-render-query (sr/DialectPostgres) catq
+                   (p/PlanScan "q" (s/dw-pvec-from-list (list 0)) (p/PredLike 0 "a%" 200))))
+         (like-pg (match (sr/dw-render-query (sr/DialectPostgres) catq
+                           (p/PlanScan "q" (s/dw-pvec-from-list (list 0)) (p/PredLike 0 "a\\b%" -1)))
+                    ((res/Err e) (error (cat "like pg render: " (s/dw-err-msg e))))
+                    ((res/Ok r) (sr/renderedsql-sql r))))
+         (like-sq (match (sr/dw-render-query (sr/DialectSqlite) catq
+                           (p/PlanScan "q" (s/dw-pvec-from-list (list 0)) (p/PredLike 0 "a\\b%" -1)))
+                    ((res/Err e) (error (cat "like sq render: " (s/dw-err-msg e))))
+                    ((res/Ok r) (sr/renderedsql-sql r))))
+         ;; 6. OFFSET without LIMIT renders LIMIT ALL OFFSET N (Postgres/DuckDB) and LIMIT -1 OFFSET N (SQLite).
+         (off-bnd (match (aql/dw-aql-parse-plan catq "(query :from t :select (id) :order ((asc id)) :offset 2)")
+                    ((res/Err e) (error (cat "off parse: " (s/dw-err-msg e))))
+                    ((res/Ok b) b)))
+         (off-pg (match (sr/dw-render-query (sr/DialectPostgres) catq (aql/dwaqlbound-plan off-bnd))
+                   ((res/Err e) (error (cat "off pg: " (s/dw-err-msg e))))
+                   ((res/Ok r) (sr/renderedsql-sql r))))
+         (off-sq (match (sr/dw-render-query (sr/DialectSqlite) catq (aql/dwaqlbound-plan off-bnd))
+                   ((res/Err e) (error (cat "off sq: " (s/dw-err-msg e))))
+                   ((res/Ok r) (sr/renderedsql-sql r)))))
+    (and (fx>= (string-find j-sql "_l.id AS id" 0) 0)
+      (fx>= (string-find j-sql "_r.id AS id_1" 0) 0)
+      (fx< (string-find j-sql "SELECT * FROM" 0) 0)
+      (equal lit-col-sql "SELECT \"_l.x\" FROM q")
+      (match oob-scan ((res/Err (s/DwErrCorrupt _)) t) (_ nil))
+      (match oob-agg ((res/Err (s/DwErrCorrupt _)) t) (_ nil))
+      (match oob-proj ((res/Err (s/DwErrCorrupt _)) t) (_ nil))
+      (fx>= (string-find (sr/renderedsql-sql pfx-res) "ESCAPE '!'" 0) 0)
+      (match (car (sr/renderedsql-params pfx-res))
+        ((s/DwValStr pv) (equal pv "a!!!%!_b%"))
+        (_ nil))
+      (fx>= (string-find (sr/renderedsql-sql pfx-sq) "GLOB ?1" 0) 0)
+      (match (car (sr/renderedsql-params pfx-sq))
+        ((s/DwValStr pv) (equal pv "a[*][?][[]b*"))
+        (_ nil))
+      (match hi-esc ((res/Err (s/DwErrInvalidArg _)) t) (_ nil))
+      (fx>= (string-find like-pg "LIKE $1 ESCAPE ''" 0) 0)
+      (fx>= (string-find like-sq "LIKE ?1" 0) 0)
+      (fx< (string-find like-sq "ESCAPE ''" 0) 0)
+      (fx>= (string-find off-pg "LIMIT ALL OFFSET 2" 0) 0)
+      (fx>= (string-find off-sq "LIMIT -1 OFFSET 2" 0) 0))))
+
+;; Verify disjunctive/conjunctive side-predicate extraction, multi-way unique-key join slice, and partitioned COUNT(DISTINCT).
+(def p2-multijoin-regress () -> bool
+  (let* (;; 1. Disjunctive OR / conjunctive AND side-predicate extraction (soundness + non-total rejection).
+         (b1 (p/PredAnd (p/PredCmp (p/CmpEq) (p/ExprCol 4) (p/ExprLit (s/DwValI64 2)))
+                        (p/PredCmp (p/CmpGe) (p/ExprCol 1) (p/ExprLit (s/DwValI64 10)))))
+         (b2 (p/PredAnd (p/PredCmp (p/CmpEq) (p/ExprCol 5) (p/ExprLit (s/DwValI64 7)))
+                        (p/PredCmp (p/CmpLe) (p/ExprCol 1) (p/ExprLit (s/DwValI64 20)))))
+         (or-both (p/PredOr b1 b2))
+         (rp (au/dw-extract-side-pred or-both 3 7 3))
+         (lp (au/dw-extract-side-pred or-both 0 3 0))
+         ;; Mixed OR where one branch has no right-side conjunct must return nil (cannot drop rows).
+         (or-partial (p/PredOr b1 (p/PredCmp (p/CmpEq) (p/ExprCol 1) (p/ExprLit (s/DwValI64 5)))))
+         (rp-nil (au/dw-extract-side-pred or-partial 3 7 3))
+         ;; Non-total predicate (BinDivChecked) must NOT be extracted.
+         (impure-p (p/PredCmp (p/CmpEq) (p/ExprBin (p/BinDivChecked) (p/ExprCol 4) (p/ExprLit (s/DwValI64 0)))
+                              (p/ExprLit (s/DwValI64 1))))
+         (rp-impure (au/dw-extract-side-pred impure-p 3 7 3))
+         ;; 2. Multi-way unique-key INNER join with payload gather + post-filter vs 3VL reference.
+         (lsc (match (s/dw-make-schema "lf" (s/dw-pvec-from-list (list (s/make-dwcoldef "k1" (s/DwI64) nil)
+                                                                       (s/make-dwcoldef "k2" (s/DwI64) nil)
+                                                                       (s/make-dwcoldef "v" (s/DwI64) nil))) (pvec-empty))
+                ((res/Ok sc) sc) ((res/Err _) (error "lsc"))))
+         (r1sc (match (s/dw-make-schema "r1" (s/dw-pvec-from-list (list (s/make-dwcoldef "rk1" (s/DwI64) nil)
+                                                                        (s/make-dwcoldef "a" (s/DwI32) nil))) (pvec-empty))
+                 ((res/Ok sc) sc) ((res/Err _) (error "r1sc"))))
+         (r2sc (match (s/dw-make-schema "r2" (s/dw-pvec-from-list (list (s/make-dwcoldef "rk2" (s/DwI64) nil)
+                                                                        (s/make-dwcoldef "b" (s/DwI32) nil))) (pvec-empty))
+                 ((res/Ok sc) sc) ((res/Err _) (error "r2sc"))))
+         (ltbl (re/dw-rows->table "lf" (s/dw-pvec-from-list (list "k1" "k2" "v"))
+                 (list (s/dw-pvec-from-list (list (s/DwValI64 1) (s/DwValI64 10) (s/DwValI64 100)))
+                       (s/dw-pvec-from-list (list (s/DwValI64 2) (s/DwValI64 20) (s/DwValI64 200)))
+                       (s/dw-pvec-from-list (list (s/DwValI64 3) (s/DwValI64 10) (s/DwValI64 300))))))
+         (r1tbl (re/dw-rows->table "r1" (s/dw-pvec-from-list (list "rk1" "a"))
+                  (list (s/dw-pvec-from-list (list (s/DwValI64 1) (s/DwValI32 7)))
+                        (s/dw-pvec-from-list (list (s/DwValI64 2) (s/DwValI32 8))))))
+         (r2tbl (re/dw-rows->table "r2" (s/dw-pvec-from-list (list "rk2" "b"))
+                  (list (s/dw-pvec-from-list (list (s/DwValI64 10) (s/DwValI32 7)))
+                        (s/dw-pvec-from-list (list (s/DwValI64 20) (s/DwValI32 9))))))
+         (dup-tbl (re/dw-rows->table "dup" (s/dw-pvec-from-list (list "rk1" "a"))
+                    (list (s/dw-pvec-from-list (list (s/DwValI64 1) (s/DwValI32 7)))
+                          (s/dw-pvec-from-list (list (s/DwValI64 1) (s/DwValI32 8))))))
+         (mb1 (sj/dw-mp-build r1tbl 0 0))
+         (mb2 (sj/dw-mp-build r2tbl 1 0))
+         (mb-dup (sj/dw-mp-build dup-tbl 0 0))
+         (mp-ok (if (or (null mb1) (null mb2)) nil
+                  (let* ((bs (list mb1 mb2))
+                         (po (sj/dw-mp-sort-probe-order bs))
+                         (jsc (sj/dw-mp-join-schema lsc bs))
+                         (bpv (pvec-push (pvec-push (pvec-empty) mb1) mb2))
+                         (work (vec/dw-vec-collect-stripe-work ltbl nil))
+                         ;; Post-filter: r1.a == r2.b (cols 4 and 6 in joined schema [k1,k2,v,rk1,a,rk2,b]) -> only row 0!
+                         (post (p/PredCmp (p/CmpEq) (p/ExprCol 4) (p/ExprCol 6))))
+                    (match (sj/dw-mp-join-slice lsc jsc work (car po) (cdr po) bpv post 0 (pvec-len work))
+                      ((res/Err _) nil)
+                      ((res/Ok chs) (fx= (chunk-rows chs 0 0) 1))))))
+         ;; 3. Partitioned COUNT(DISTINCT) p-only slice + merge-part parity with full merge.
+         (cdtbl (re/dw-rows->table "cd" (s/dw-pvec-from-list (list "g0" "g1" "g2" "v"))
+                  (list (s/dw-pvec-from-list (list (s/DwValI32 1) (s/DwValI32 2) (s/DwValI32 3) (s/DwValI64 10)))
+                        (s/dw-pvec-from-list (list (s/DwValI32 1) (s/DwValI32 2) (s/DwValI32 3) (s/DwValI64 10)))
+                        (s/dw-pvec-from-list (list (s/DwValI32 1) (s/DwValI32 2) (s/DwValI32 3) (s/DwValI64 20)))
+                        (s/dw-pvec-from-list (list (s/DwValI32 2) (s/DwValI32 2) (s/DwValI32 3) (s/DwValI64 30))))))
+         (cdpl (ext/dw-ext-plan-grp-cd cdtbl (s/dw-pvec-from-list (list 0 1 2))
+                 (s/dw-pvec-from-list (list (p/make-dwaggspec (p/AggCountDistinct) 3 nil "cnt")))))
+         (cd-ok (if (null cdpl) nil
+                  (let* ((sc (c/dwtable-schema cdtbl))
+                         (its (au/dw-tbl-all-items-st (c/dwtable-stripes cdtbl) 0 (pvec-len (c/dwtable-stripes cdtbl)) (pvec-empty))))
+                    (match (ext/dw-ext-grp-cd-slice-ponly sc cdpl its 0 (pvec-len its))
+                      ((res/Err _) nil)
+                      ((res/Ok st)
+                       (let* ((sts (list st))
+                              (r0 (ext/dw-ext-grp-cd-finalize cdpl (ext/dw-ext-grp-cd-merge-part sts 0 2)))
+                              (r1 (ext/dw-ext-grp-cd-finalize cdpl (ext/dw-ext-grp-cd-merge-part sts 1 2))))
+                         (fx= (fx+ (length r0) (length r1)) 2))))))))
+    (and (not (null rp)) (not (null lp)) (null rp-nil) (null rp-impure)
+         (null mb-dup) mp-ok cd-ok)))
+
+;; Direct smoke checks on dw.aql_exec_agg, dw.aql_exec_semi, and dw.aql_exec_util.
+(def exec-helper-smoke () -> bool
+  (let ((fk (av/dw-match-f64-expr (p/ExprCol 2)))
+        (inl (sj/dw-semi-inline-build (tables) "c0" 1 (p/PlanScan "t" (pvec-empty) nil) (p/PlanScan "t" (pvec-empty) nil)))
+        (sl (au/dw-hash-i64-slot 42 63)))
+    (and (match fk ((av/F64Col 2) t) (_ nil))
+      (null inl)
+      (fx>= sl 0)
+      (fx<= sl 63))))
+
 ;; Runs every group; any failure raises with its label.
 (def main () -> str
-  (if (and (zone-differential) (zone-prunes) (between-dec64) (fixed-f32-zone) (join-scope))
+  (if (and (zone-differential) (zone-prunes) (between-dec64) (fixed-f32-zone)
+           (join-scope) (offset-and-neg-limit) (topn-fallible-proj)
+           (sql-render-regress) (exec-helper-smoke) (p2-multijoin-regress))
     "DW_R56_OK ALL_TESTS_PASSED"
     "FAIL dw r56"))

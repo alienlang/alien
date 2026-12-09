@@ -106,7 +106,16 @@
          (v (n/invntt-at (n/product-at (i64-vec-make 256 0) 0 a 0 b 0 256 nil) 0)))
     (and (fx= (n/freeze (i64-vec-ref v 0)) 8380416) (tail-zero v 1))))
 
-;; Assert all remaining product coefficients vanish modulo q.
+;; Pin the shipped inverse's Montgomery scaling: 1 does not round-trip to 1 without normalization.
+(def- check-ntt-roundtrip-scale () -> bool
+  (let* (((one !i64-vec) (put (i64-vec-make 256 0) 0 1))
+         (v (n/invntt-at (n/ntt-at one 0) 0))
+         (c (i64-vec-ref v 0)))
+    (and (fx= (n/freeze c) (fxmod 4294967296 8380417))
+         (fx= (n/freeze (n/montgomery-reduce c)) 1)
+         (tail-zero v 1))))
+
+;; Assert all remaining coefficients vanish modulo q.
 (def- tail-zero ((v i64-vec) (i i64)) -> bool
   (or (fx= i 256)
       (and (fx= (n/freeze (i64-vec-ref v i)) 0) (tail-zero v (fx+ i 1)))))
@@ -193,7 +202,7 @@
          (fx= (n/use-hint 1 190465 95232) 2)
          (fx= (n/use-hint 1 523776 261888) 0)
          (fx= (n/use-hint 1 523777 261888) 2)
-         (check-ntt) (check-zetas 0 (fxmod 4294967296 8380417))
+         (check-ntt) (check-ntt-roundtrip-scale) (check-zetas 0 (fxmod 4294967296 8380417))
          (check-z-bound 131072 78 1024) (check-z-bound 524288 196 1280) (check-z-bound 524288 120 1792)
          (ball-fixture) (ball-lane-fixture) (small-fixture 2 0) (small-fixture 4 -3)
          (fx= (n/norm-mask (i64-vec-make 2 7) 2 7) -1)

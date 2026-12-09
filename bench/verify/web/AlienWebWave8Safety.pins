@@ -1,0 +1,8 @@
+;;; bench/verify/web/AlienWebWave8Safety.pins -- Whole-prefix model pin for Wave 8 Lean 4 proofs
+;;; Pins the exact Lean 4 toolchain version and the SHA-256 of the entire normalized prefix of
+;;; `bench/verify/web/AlienWebWave8Safety.lean` before `-- BEGIN GENERATED W8 VECTORS`
+;;; (docs/ALIEN-WEB-WAVE8-DESIGN.md §8.1). Update only in a reviewed diff when changing model code.
+
+(w8-pin
+  (lean-version "4.36.0")
+  (prefix-sha256 "afe603e6071d5a223d0f2676de288d0dc6413676ae4ca8a3b64cf4da25289c59"))

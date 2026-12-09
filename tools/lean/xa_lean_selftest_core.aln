@@ -1619,10 +1619,12 @@
 
 ;; Offline self-test confirming every native byte/word primitive without a Lean model fails closed in call and in value
 ;; position (a first-class reference would otherwise extract to an unbound or user-aliased Lean name), while a local
-;; binding that reuses a primitive's name is still an ordinary variable.
+;; binding that reuses a primitive's name is still an ordinary variable. A constrained generic returning a native byte
+;; scan's i64 as its type variable fails in the T9C audit itself, with the trait error.
 (def xal-st-native-prim-reject () !io
-  (let* ((ops (list "bytes-find-non-ascii" "u8-vec-copy-str" "strbuf-push-backref!" "bytes-f64-at" "bytes-f32-at"
-                    "bytes-f64be-at" "bytes-ascii-upcase" "bytes-ascii-downcase" "strbuf-push-f64!" "strbuf-push-f32!"))
+  (let* ((ops (list "bytes-find-non-ascii" "bytes-find-html-special" "u8-vec-copy-str" "u8-vec-copy-str-2d" "u8-vec-blit-2d"
+                    "strbuf-push-backref!" "bytes-f64-at" "bytes-f32-at" "bytes-f64be-at" "bytes-ascii-upcase"
+                    "bytes-ascii-downcase" "strbuf-push-f64!" "strbuf-push-f32!"))
          (ops4 (list "bytes-xxh32" "bytes-xxh64" "bytes-xxh64-low"))
          (ops1 (list "f64->bits" "bits->f64"))
          (calls (xal-st-native-prim-srcs ops t "a b"
@@ -1636,10 +1638,31 @@
          (needle "No Lean model for native primitive ")
          (call-rej (xal-st-all-rejected-with-p calls needle))
          (val-rej (xal-st-all-rejected-with-p (append values alias) needle))
-         (pass (and call-rej val-rej good-ok)))
+         (sh "(trait (Sh a) (shw ((x a)) -> str)) (impl (Sh i64) (def shw ((x i64)) -> str \"i\")) (def (bad (a Sh)) ((x a) (s str)) -> a ")
+         (t9c-rej (and (xal-st-all-rejected-with-p
+                         (list (cat sh "(bytes-find-byte s 0 60))") (cat sh "(bytes-find-html-special s 0))")
+                               (cat sh "(crc32-ieee-str 0 s 0 0))")
+                               (cat sh "(crc32-ieee-u8-vec 0 (u8-vec-make 0 0) 0 0))")
+                               (cat sh "(adler32-update 1 s 0 0))")
+                               (cat sh "(adler32-combine 1 1 0))")
+                               (cat sh "(u8-vec-u16-at (u8-vec-make 8 0) 0))")
+                               (cat sh "(u8-vec-u32-at (u8-vec-make 8 0) 0))")
+                               (cat sh "(u8-vec-u56-at (u8-vec-make 8 0) 0))"))
+                         "Trait error: return in constrained generic bad expected a, got i64")
+                       (xal-st-all-rejected-with-p
+                         (list (cat sh "(u8-vec-set-u16 (u8-vec-make 8 0) 0 1))")
+                               (cat sh "(u8-vec-set-u32 (u8-vec-make 8 0) 0 1))")
+                               (cat sh "(u8-vec-set-u56 (u8-vec-make 8 0) 0 1))")
+                               (cat sh "(u8-vec-copy (u8-vec-make 8 0) 0 (u8-vec-make 8 0) 0 0))")
+                               (cat sh "(u8-vec-fill (u8-vec-make 8 0) 0 0 0))"))
+                         "Trait error: return in constrained generic bad expected a, got u8-vec")))
+         (pass (and call-rej val-rej good-ok t9c-rej)))
     (xal-st-report "native-primitive-fail-closed" pass
-      (if pass "15 unmodeled native primitives rejected in call and value position; bound locals with their names accepted"
-        (cat "calls=" (if call-rej "t" "nil") " values=" (if val-rej "t" "nil") " good=" (if good-ok "t" "nil"))))))
+      (if pass
+        (cat "15 unmodeled native primitives rejected in call and value position; bound locals with their names accepted; "
+             "i64 byte-scan results returned as a type variable fail the T9C audit")
+        (cat "calls=" (if call-rej "t" "nil") " values=" (if val-rej "t" "nil") " good=" (if good-ok "t" "nil") " t9c="
+             (if t9c-rej "t" "nil"))))))
 
 ;; Findings HIGH-1 (data-constructor representation), HIGH-2 (typed i64 range), LOW (bare nullary constructor).
 ;; Every expected value was observed from the COMPILED runtime (build/alien --run); the runtime's numeric ADT tag ids

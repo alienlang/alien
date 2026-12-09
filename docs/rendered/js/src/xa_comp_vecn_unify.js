@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 87 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 89 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -242,7 +242,7 @@ function xaVluTmapNamesLoop(ks, tmap, acc) {
   } else {
     const nm = head(ks);
     const v = (tmap.get(nm) ?? null);
-    return xaVluTmapNamesLoop(tail(ks), tmap, (al_truthy(xaVecnLenVarP(v)) ? xaAvlPut(xaGtypUvKey(nth(1n, v)), nm, acc) : acc));
+    return xaVluTmapNamesLoop(tail(ks), tmap, (al_truthy(xaVecnLenVarP(v)) ? xaAvlPut(xaGtypUvKey(nth(1n, v)), xaGtypLrPlain(nm), acc) : acc));
   }
 }
 
@@ -1134,7 +1134,7 @@ function xaVluApplyVn(hn, ft0, argsOrig, argVals, env, state, dyn) {
   if (al_truthy(nth(3n, ap))) {
     return xaGtypCallFnType(hn, ft0, nth(0n, ap), nth(1n, ap), env, state, nth(2n, ap));
   } else {
-    const dyn1 = xaGtypChkApplyClaims(tail(argVals), remOrig, nth(1n, ft0), env, state, nth(2n, ap));
+    const dyn1 = xaGtypChkApplyClaims(hn, tail(argVals), remOrig, nth(1n, ft0), env, state, nth(2n, ap));
     const npre = (pairp(tail(argVals)) ? (xaListLen(tail(argVals)) - 1n) : 0n);
     const av = xaVluApplyUnkTail(nth(0n, ap), npre, head(dyn1), null);
     const r = xaGtypCallFnType(hn, ft0, av, nth(1n, ap), env, state, dyn1);
@@ -1636,14 +1636,53 @@ function xaVluEvalSlice(hn, argc, argsOrig, argVals, env, state, dyn) {
   }
 }
 
-/** Dispatches the six Wave-T21 length-aware vector builtins in the generic checker. */
+/**
+ * Dispatches the six Wave-T21 length-aware vector builtins in the generic checker. A `vecp`-refined type parameter
+ * operand (`("tp" a "vec")`, `xa-vlu-tp-operands`) holds elements nothing types here: one whose instance owes a
+ * negative effect obligation is refused as an element read of it is (`xa-vlu-tp-neg-chk`), and under
+ * `--strict-types` the result stays an opaque vector derived from the parameter, as `vec-set` keeps it, rather than a
+ * bare `vec`.
+ */
 function xaVluEvalBi(hn, argc, argsOrig, argVals, env, state, dyn) {
-  if ((al_equal(hn, "vec-append") && al_equal(argc, 2n))) {
-    return xaVluEvalAppend(argVals, state, dyn);
-  } else if ((al_equal(hn, "vec-push") && al_equal(argc, 2n))) {
-    return xaVluEvalPush(argsOrig, argVals, state, dyn);
+  const tps = xaVluTpOperands(hn, argc, argVals, head(dyn));
+  const _ng = xaVluTpNegChk(hn, tps, state, dyn);
+  const res = ((al_equal(hn, "vec-append") && al_equal(argc, 2n)) ? xaVluEvalAppend(argVals, state, dyn) : ((al_equal(hn, "vec-push") && al_equal(argc, 2n)) ? xaVluEvalPush(argsOrig, argVals, state, dyn) : xaVluEvalSlice(hn, argc, argsOrig, argVals, env, state, dyn)));
+  if ((pairp(tps) && al_truthy(al_vec_ref(state, 10n)) && (!(al_equal(head(res), "__err__"))))) {
+    return cons(xaGtypTpDerived(head(tps), "#vx", "vec"), tail(res));
   } else {
-    return xaVluEvalSlice(hn, argc, argsOrig, argVals, env, state, dyn);
+    return res;
+  }
+}
+
+/**
+ * The `vecp`-refined type parameter operands (`("tp" a "vec")`) of vector builtin `hn`: its receiver, and the second
+ * vector of `vec-append`.
+ */
+function xaVluTpOperands(hn, argc, argVals, subst) {
+  const d0 = xaGtypDeref(nth(0n, argVals), subst);
+  const d1 = (
+    (al_equal(hn, "vec-append") && al_equal(argc, 2n))
+      ? xaGtypDeref(nth(1n, argVals), subst)
+      : null
+  );
+  const r1 = (al_truthy(xaGtypVecTpP(d1)) ? [d1] : null);
+  if (al_truthy(xaGtypVecTpP(d0))) {
+    return cons(d0, r1);
+  } else {
+    return r1;
+  }
+}
+
+/**
+ * Refuses vector builtin `hn` copying the elements of a type parameter operand of `tps` whose instance owes a negative
+ * effect obligation (`xa-gtyp-vecref-neg-chk`); returns t otherwise.
+ */
+function xaVluTpNegChk(hn, tps, state, dyn) {
+  if ((tps === null)) {
+    return true;
+  } else {
+    const _r = xaGtypVecrefNegChk(hn, head(tps), null, state, cons(null, dyn));
+    return xaVluTpNegChk(hn, tail(tps), state, dyn);
   }
 }
 

@@ -24458,16 +24458,16 @@ static bool rt_pt_lt_gemm(RtState *st, char **toks, int ntoks, char *errcode, ch
         PT_ERR("ERR_CAPTURE", "cuBLASLt is not initialized; run PT_LT_GEMM once before CUDA Graph capture");
         return false;
     }
-    /* Slot views of the token pointers for the S6 helpers (they only read dev_ptr). */
-    RtSlot va, vb, vbias, vaux;
-    memset(&va, 0, sizeof(va));
-    memset(&vb, 0, sizeof(vb));
-    memset(&vbias, 0, sizeof(vbias));
-    memset(&vaux, 0, sizeof(vaux));
-    va.dev_ptr = a.ptr;
-    vb.dev_ptr = b.ptr;
-    vbias.dev_ptr = bias.ptr;
-    vaux.dev_ptr = aux.ptr;
+    /* Slot views of the token pointers for the S6 helpers (with full dtype/numel metadata). */
+    size_t esz = rt_dtype_size(key.dtype);
+    RtSlot va = {.in_use = true, .is_cuda = true, .dtype = key.dtype, .dev_ptr = a.ptr,
+                 .numel = mk, .nbytes = (size_t)mk * esz, .alloc_bytes = (size_t)mk * esz};
+    RtSlot vb = {.in_use = true, .is_cuda = true, .dtype = key.dtype, .dev_ptr = b.ptr,
+                 .numel = kn, .nbytes = (size_t)kn * esz, .alloc_bytes = (size_t)kn * esz};
+    RtSlot vbias = {.in_use = bias.present, .is_cuda = true, .dtype = key.dtype, .dev_ptr = bias.ptr,
+                    .numel = key.n, .nbytes = (size_t)key.n * esz, .alloc_bytes = (size_t)key.n * esz};
+    RtSlot vaux = {.in_use = aux.present, .is_cuda = true, .dtype = key.dtype, .dev_ptr = aux.ptr,
+                   .numel = aux_len, .nbytes = (size_t)aux_len * esz, .alloc_bytes = (size_t)aux_len * esz};
     RtSlot *pbias = bias.present ? &vbias : NULL, *paux = aux.present ? &vaux : NULL;
     RtLtEntry *hit = NULL, *oldest = &lt->entries[0];
     for (int i = 0; i < RT_LT_CACHE_SIZE; ++i) {
@@ -24488,8 +24488,14 @@ static bool rt_pt_lt_gemm(RtState *st, char **toks, int ntoks, char *errcode, ch
     RtLtStreamWs *sw = rt_lt_stream_ws(st, errcode, errbuf, errsz);
     if (!sw) return false;
     if (!hit) {
-        if (!rt_lt_entry_prepare(st, sw, oldest, key, &va, &vb, pbias, paux, aux_ld, errcode, errbuf, errsz)) return false;
+        const RtSlot *heur_only = rt_lt_should_tune_now(st, false) ? NULL : &va;
+        if (!rt_lt_entry_prepare_ex(st, sw, oldest, key, &va, &vb, heur_only, pbias, paux, aux_ld,
+                                    errcode, errbuf, errsz))
+            return false;
         hit = oldest;
+        if (!hit->tune_done) hit->hot_calls = 1;
+    } else if (!rt_lt_maybe_tune_hot(st, sw, hit, false, &va, &vb, NULL, pbias, paux, errcode, errbuf, errsz)) {
+        return false;
     }
     hit->used = ++lt->clock;
     cublasStatus_t status = rt_lt_bind_aux(lt, hit->op, pbias, paux);

@@ -30,10 +30,67 @@
 
 ;; Keep successful snapshots replayable within the 2 MiB request limit even with an escaped next command.
 (def- write-response ((prefix str) (st (map str any)) (out-buf any) (out-cap i64)) -> i64 !ffi
-  (let ((body (json/stringify st)))
-    (if (fx> (len body) (max-snapshot-bytes))
+  (let ((lim (max-snapshot-bytes)))
+    (if (payloads-encoded-over-p st lim)
       (write-out "{\"ok\":false,\"output\":\"ERR_STATE: snapshot exceeds 1 MiB\"}" out-buf out-cap)
-      (write-out (cat prefix body "}") out-buf out-cap))))
+      (let ((body (json/stringify st)))
+        (if (fx> (len body) lim)
+          (write-out "{\"ok\":false,\"output\":\"ERR_STATE: snapshot exceeds 1 MiB\"}" out-buf out-cap)
+          (write-out (cat prefix body "}") out-buf out-cap))))))
+
+;; Lower-bound JSON-encoded byte length of valid UTF-8 string `s` (matching `json/stringify`), stopping past `lim`.
+(def- json-str-bytes ((s str) (i i64) (n i64) (acc i64) (lim i64)) -> i64
+  (if (or (fx>= i n) (fx> acc lim)) acc
+    (let* ((j (bytes-find-json-special s i n))
+           (a1 (fx+ acc (fx- j i))))
+      (if (or (fx>= j n) (fx> a1 lim)) a1
+        (let* ((b (byte s j))
+               (add (cond
+                      ((fx>= b 128) 1)
+                      ((or (fx= b 34) (fx= b 92) (fx= b 8) (fx= b 12) (fx= b 10) (fx= b 13) (fx= b 9)) 2)
+                      (t 6))))
+          (json-str-bytes s (fx+ j 1) n (fx+ a1 add) lim))))))
+
+;; Accumulate lower-bound encoded byte length of RamFS entries in `fs`, stopping once `acc > lim`.
+(def- fs-encoded-bytes ((ks (list str)) (fs (map str any)) (acc i64) (lim i64)) -> i64
+  (cond
+    ((or (fx> acc lim) (null ks)) acc)
+    (t (let* ((k (car ks))
+              (v (get fs k))
+              (a1 (fx+ acc (fx+ (len k) 5)))
+              (a2 (json-str-bytes v 0 (len v) a1 lim)))
+         (fs-encoded-bytes (cdr ks) fs a2 lim)))))
+
+;; Accumulate strict lower-bound encoded byte length of `frames` entries (97 fixed JSON bytes + 2*|id| + owner/state/prev_owner + encoded label/data), stopping once `acc > lim`.
+(def- frames-encoded-bytes ((ks (list str)) (frames (map str any)) (acc i64) (lim i64)) -> i64
+  (cond
+    ((or (fx> acc lim) (null ks)) acc)
+    (t (let* ((k (car ks))
+              (f (get frames k))
+              (d (get f "data"))
+              (lb (get f "label"))
+              (fixed (fx+ 97 (fx+ (fx* 2 (len k))
+                                  (fx+ (len (get f "owner"))
+                                       (fx+ (len (get f "state")) (len (get f "prev_owner")))))))
+              (a1 (json-str-bytes lb 0 (len lb) (fx+ acc fixed) lim))
+              (a2 (json-str-bytes d 0 (len d) a1 lim)))
+         (frames-encoded-bytes (cdr ks) frames a2 lim)))))
+
+;; True when encoded RamFS + physical frame payloads alone already exceed `lim`, avoiding a >1 MiB `json/stringify`.
+(def- payloads-encoded-over-p ((st (map str any)) (lim i64)) -> bool
+  (let* ((fs (get st "fs"))
+         (a1 (fs-encoded-bytes (map-keys fs) fs 0 lim)))
+    (if (fx> a1 lim)
+      t
+      (let ((frames (get st "frames")))
+        (fx> (frames-encoded-bytes (map-keys frames) frames a1 lim) lim)))))
+
+;; True when a validated snapshot fits within the 1 MiB canonical JSON budget.
+(def- snapshot-fits-p ((raw str) (st (map str any))) -> bool
+  (let ((lim (max-snapshot-bytes)))
+    (or (fx<= (len raw) lim)
+        (and (not (payloads-encoded-over-p st lim))
+             (fx<= (len (json/stringify st)) lim)))))
 
 ;; Boot a fresh AlienOS snapshot with a fixed response prefix.
 (def os-boot-json ((out-buf any) (out-cap i64)) -> i64 !ffi
@@ -43,28 +100,49 @@
         "{\"ok\":true,\"output\":\"AlienOS booted in WebAssembly (zero server, pure Alien microkernel core). Type 'help' or click a scenario.\",\"state\":"
         (k/os-boot) out-buf out-cap))))
 
+;; Fast O(1)-stack pre-scan rejecting JSON nested deeper than `lim` before recursive parsing (protects compact stacks).
+(def- json-depth-ok-p ((s str) (i i64) (n i64) (d i64) (in-str bool) (lim i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    (in-str
+     (let ((j (bytes-find-json-special s i n)))
+       (if (fx>= j n) t
+         (let ((b (byte s j)))
+           (cond ((fx= b 34) (json-depth-ok-p s (fx+ j 1) n d nil lim))
+                 ((fx= b 92) (json-depth-ok-p s (fx+ j 2) n d t lim))
+                 (t (json-depth-ok-p s (fx+ j 1) n d t lim)))))))
+    (t
+     (let ((b (byte s i)))
+       (cond ((fx= b 34) (json-depth-ok-p s (fx+ i 1) n d t lim))
+             ((or (fx= b 91) (fx= b 123))
+              (let ((d1 (fx+ d 1))) (and (fx<= d1 lim) (json-depth-ok-p s (fx+ i 1) n d1 nil lim))))
+             ((or (fx= b 93) (fx= b 125))
+              (json-depth-ok-p s (fx+ i 1) n (if (fx> d 0) (fx- d 1) 0) nil lim))
+             (t (json-depth-ok-p s (fx+ i 1) n d nil lim)))))))
+
 ;; Decode and validate before executing any command; missing or null state explicitly requests boot.
 ;; Oversized (>64 KiB) commands fail up front at the wire envelope with ERR_STATE: (ok=false, no state);
 ;; direct native `os-exec-cmd` callers bypass this adapter and receive ERR_SIZE: from `os_shell.aln`.
 (def- step-request ((raw str) (out-buf any) (out-cap i64)) -> i64 !ffi
-  (let* ((pr (json/parse-unique raw))
-         (req (cdr pr)))
-    (if (or (not (car pr)) (not (mapp req)))
-      (state-error out-buf out-cap)
-      (let* ((cmd (get-or req "cmd" nil))
-             (st (get-or req "state" (json/json-null)))
-             (boot-p (json/json-null-p st)))
-        (if (and (fx= (map-len req) (if (has req "state") 2 1))
-                 (stringp cmd) (fx<= (len cmd) 65536)
-                 (or boot-p
-                     (and (snapshot/os-valid-snapshot-p st)
-                          ;; Canonical JSON never lengthens this schema's valid UTF-8 strings or bounded integers.
-                          (or (fx<= (len raw) (max-snapshot-bytes))
-                              (fx<= (len (json/stringify st)) (max-snapshot-bytes))))))
-          (let* ((res (sh/os-exec-cmd (if boot-p (k/os-boot) st) cmd))
-                 (prefix (cat "{\"ok\":true,\"output\":" (json/quote-str (at res 1)) ",\"state\":")))
-            (write-response prefix (at res 0) out-buf out-cap))
-          (state-error out-buf out-cap))))))
+  (if (not (json-depth-ok-p raw 0 (len raw) 0 nil 32))
+    (state-error out-buf out-cap)
+    (let* ((pr (json/parse-unique raw))
+           (req (cdr pr)))
+      (if (or (not (car pr)) (not (mapp req)))
+        (state-error out-buf out-cap)
+        (let* ((cmd (get-or req "cmd" nil))
+               (st (get-or req "state" (json/json-null)))
+               (boot-p (json/json-null-p st)))
+          (if (and (fx= (map-len req) (if (has req "state") 2 1))
+                   (stringp cmd) (fx<= (len cmd) 65536)
+                   (or boot-p
+                       (and (snapshot/os-valid-snapshot-p st)
+                            ;; Canonical JSON never lengthens this schema's valid UTF-8 strings or bounded integers.
+                            (snapshot-fits-p raw st))))
+            (let* ((res (sh/os-exec-cmd (if boot-p (k/os-boot) st) cmd))
+                   (prefix (cat "{\"ok\":true,\"output\":" (json/quote-str (at res 1)) ",\"state\":")))
+              (write-response prefix (at res 0) out-buf out-cap))
+            (state-error out-buf out-cap)))))))
 
 ;; Execute one pure, resize-idempotent snapshot transition with a bounded input read.
 (def os-step-json ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi

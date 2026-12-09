@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 72 fns, 0 structs | 8 effectful]
+// [Alien pure view (ts) | 144 fns, 0 structs | 8 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6,6 +6,8 @@ const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned b
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
+const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a: any, b: any): any { // equal: structural; returns true or null
   if (a === b) return true;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
@@ -43,6 +45,11 @@ function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte coun
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
 function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
@@ -352,8 +359,9 @@ export function xaAirStripCmodWorker(cmodp: unknown, prof: unknown): unknown {
 }
 
 /** Compile AIR-L functions via 8-way `pmap-vec` parallelism when `>= 48` non-sandbox functions exist, else sequentially. */
-export function xaAirParCompileFns(funcs: unknown, modData: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, fastRaP: unknown, sst0: unknown): unknown {
+export function xaAirParCompileFns(funcs: unknown, modData: unknown, labels: unknown, dataMap: unknown, cmod: unknown, fastRaP: unknown, sst0: unknown): unknown {
   const nAirFns = xaListLen(funcs);
+  const fnLblMap = xaBeX64FpxLabelMap(labels);
   if (((nAirFns >= 48n) && (xaCmodSandboxP(cmod) === null))) {
     const cmodp = xaCmodPreregQuoteDm(dataMap, xaAirPreinternDataLoop(modData, cmod));
     const cmodw = xaAirStripCmodWorker(cmodp, xaCmodXcmprof(cmodp));
@@ -395,17 +403,27 @@ export function xaAirParCompileFns(funcs: unknown, modData: unknown, fnLblMap: u
  * Compile one native runtime routine on the live path, keeping the module data it emits. It compiles against an empty
  * data list, then stacks its items on `mod`'s, so FP pool reuse stays routine-local and matches its runtime template.
  */
-export function xaAirParRtCompileOne(form: unknown, targetS: unknown, sigs: unknown, fnLblMap: unknown, dataMap: unknown, mod: unknown, target: unknown): unknown {
-  const afn = xaAirRtLowerRoutineSigs(form, targetS, sigs);
+export function xaAirParRtCompileOne(form: unknown, targetS: unknown, sigs: unknown, fnLblMap: unknown, dataMap: unknown, mod: unknown, target: unknown, fpre: unknown): unknown {
+  const afn = xaBeX64LegalizeFpx(xaAirRtLowerRoutineSigs(form, targetS, sigs), fpre, true);
   const oldData = xaCmodXcmdata(mod);
-  const res = xaBeX64CompileFnWithTgt(
-    afn,
-    fnLblMap,
-    dataMap,
-    xaCmodUpd(mod, _data, null),
-    null,
-    al_bool((!(xaCmodSandboxP(mod) === null))),
-    target
+  const wide = xaBeX64WideAbiSite(afn);
+  const res = (
+    al_truthy(wide)
+      ? xaAirErr(("x64 runtime 256-bit vector crosses a function boundary: " + wide))
+      : xaBeX64CompileFnLegalized(
+        afn,
+        fnLblMap,
+        dataMap,
+        xaCmodUpd(mod, _data, null),
+        null,
+        al_bool((!(xaCmodSandboxP(mod) === null))),
+        target,
+        null,
+        null,
+        null,
+        sym("local"),
+        null
+      )
   );
   if (al_truthy(xaAirErrP(res))) {
     throw new Error(tail(res));
@@ -425,22 +443,28 @@ export function xaAirParRtCompileOne(form: unknown, targetS: unknown, sigs: unkn
  * boundary, so a single template layout reproduces the live bytes at any chunk position.
  */
 export function xaAirParRtLowerCompileLoop(rforms: unknown, targetS: unknown, sigs: unknown, bcloTbl: unknown, fnLblMap: unknown, dataMap: unknown, mod: unknown, sst: unknown, sdefs: unknown, target: unknown, bacc: unknown, tmpl: unknown): unknown {
+  return xaAirParRtLowerCompileLoopFpre(rforms, targetS, sigs, bcloTbl, fnLblMap, dataMap, mod, sst, sdefs, target, bacc, tmpl, xaAirRtFpreTable());
+}
+
+/** Share one precondition table across all routines in the worker rather than deriving it from a shard. */
+// local
+function xaAirParRtLowerCompileLoopFpre(rforms: unknown, targetS: unknown, sigs: unknown, bcloTbl: unknown, fnLblMap: unknown, dataMap: unknown, mod: unknown, sst: unknown, sdefs: unknown, target: unknown, bacc: unknown, tmpl: unknown, fpre: unknown): unknown {
   if ((rforms === null)) {
     return [mod, sst, sdefs, reverse(bacc)];
   } else {
     const form = head(rforms);
-    const start = xaAirM4bTmplFind(tmpl, xaAirRtRoutineName(form), mod);
+    const start = (al_truthy(tmpl) ? xaAirM4bTmplFind(tmpl, xaAirRtRoutineName(form), mod) : null);
     if ((start === null)) {
-      const res = xaAirParRtCompileOne(form, targetS, sigs, fnLblMap, dataMap, mod, target);
+      const res = xaAirParRtCompileOne(form, targetS, sigs, fnLblMap, dataMap, mod, target, fpre);
       const opt = head(res);
       const sst1 = (al_truthy(xaAirM4bTmplAlignP(opt)) ? xaAirM4bTmplAlign(sst) : sst);
       const nsst = xaStreamAddFnIr(opt, 0n, sst1);
       const nsdefs = xaParCollectStrDefs(opt, nth(1n, nsst), sdefs);
       const nbacc = ((bcloTbl === null) ? bacc : cons(xaAirRtFnBcloList(nth(2n, res), bcloTbl), bacc));
-      return xaAirParRtLowerCompileLoop(tail(rforms), targetS, sigs, bcloTbl, fnLblMap, dataMap, nth(1n, res), nsst, nsdefs, target, nbacc, tmpl);
+      return xaAirParRtLowerCompileLoopFpre(tail(rforms), targetS, sigs, bcloTbl, fnLblMap, dataMap, nth(1n, res), nsst, nsdefs, target, nbacc, tmpl, fpre);
     } else {
       const res = xaAirM4bTmplLink(tmpl, start, mod, sst, sdefs);
-      return xaAirParRtLowerCompileLoop(tail(rforms), targetS, sigs, bcloTbl, fnLblMap, dataMap, head(res), nth(1n, res), nth(2n, res), target, ((bcloTbl === null) ? bacc : cons(nth(3n, res), bacc)), tmpl);
+      return xaAirParRtLowerCompileLoopFpre(tail(rforms), targetS, sigs, bcloTbl, fnLblMap, dataMap, head(res), nth(1n, res), nth(2n, res), target, ((bcloTbl === null) ? bacc : cons(nth(3n, res), bacc)), tmpl, fpre);
     }
   }
 }
@@ -479,7 +503,7 @@ export function xaAirParRtLowerCompileChunk(task: unknown): unknown {
     null
   );
   const target = xaAirRaTargetX64();
-  const res = xaAirParRtLowerCompileLoop(chunkRforms, nth(0n, opts), sigs, nth(1n, opts), fnLblMap, dataMap, m0, xaStreamNew(0n, null), null, target, null, nth(2n, opts));
+  const res = xaAirParRtLowerCompileLoopFpre(chunkRforms, nth(0n, opts), sigs, nth(1n, opts), fnLblMap, dataMap, m0, xaStreamNew(0n, null), null, target, null, nth(2n, opts), nth(3n, opts));
   const mf = nth(0n, res);
   const csst = nth(1n, res);
   const cpos0 = head(csst);
@@ -593,11 +617,11 @@ export function xaCompTmplPieces(lut: unknown, s: unknown, i: unknown, end: unkn
   }
 }
 
-/** Fast drop-in replacement for `xa-air-m4b-tmpl-shard` returning the identical 4-element shard sub-index. */
-export function xaCompTmplShard(lut: unknown, text: unknown, shard: unknown, o1: unknown, o2: unknown): unknown {
+/** Fast template shard decoder with the same record and feature metadata as the reference decoder. */
+export function xaCompTmplShard(lut: unknown, text: unknown, shard: unknown, o1: unknown, o2: unknown, fpre: unknown): unknown {
   const n = al_len(text);
   if ((n === 0n)) {
-    return [[text, [], [], -1n], o1, o2];
+    return [[text, [], [], -1n], o1, o2, fpre];
   } else {
     const e1 = stringFind(text, "\n", 0n);
     const e2 = ((e1 < 0n) ? -1n : stringFind(text, "\n", al_wrap((e1 + 1n))));
@@ -607,31 +631,33 @@ export function xaCompTmplShard(lut: unknown, text: unknown, shard: unknown, o1:
       const lk = xaAirM4bTmplLinkAt(text, al_wrap((e2 + 1n)), n);
       const r0 = ((lk < 0n) ? al_wrap((e2 + 1n)) : al_wrap((stringFind(text, "\n", lk) + 1n)));
       const dict_2 = xaCompTmplWords(text, 0n, e1, null);
-      const recs = xaAirM4bTmplRecords(lut, text, r0, n, dict_2, shard, o1, o2);
+      const features = xaAirM4bTmplReadFpre(text, r0, n, fpre);
+      const recs = xaAirM4bTmplRecords(lut, text, head(features), n, dict_2, shard, o1, o2);
       return [
         [text, dict_2, xaCompTmplPieces(lut, text, al_wrap((e1 + 1n)), e2, null), lk],
         head(recs),
-        tail(recs)
+        tail(recs),
+        tail(features)
       ];
     }
   }
 }
 
 /** Parse the shard tables in order with the single-pass decoders, numbering them as the record starts encode them. */
-export function xaCompTmplIndexLoop(lut: unknown, texts: unknown, shard: unknown, subs: unknown, o1: unknown, o2: unknown): unknown {
+export function xaCompTmplIndexLoop(lut: unknown, texts: unknown, shard: unknown, subs: unknown, o1: unknown, o2: unknown, fpre: unknown): unknown {
   if ((texts === null)) {
-    return [xaAirListToVec(reverse(subs)), null, null, o1, lut, o2];
+    return [xaAirListToVec(reverse(subs)), null, null, o1, lut, o2, fpre];
   } else if ((shard >= xaAirM4bTmplMaxShards())) {
     return xaAirM4bTmplCorrupt();
   } else {
-    const r = xaCompTmplShard(lut, head(texts), shard, o1, o2);
-    return xaCompTmplIndexLoop(lut, tail(texts), al_wrap((shard + 1n)), cons(head(r), subs), nth(1n, r), nth(2n, r));
+    const r = xaCompTmplShard(lut, head(texts), shard, o1, o2, fpre);
+    return xaCompTmplIndexLoop(lut, tail(texts), al_wrap((shard + 1n)), cons(head(r), subs), nth(1n, r), nth(2n, r), nth(3n, r));
   }
 }
 
-/** Fast drop-in replacement for `xa-air-m4b-tmpl-index` returning the identical 6-element template index vector. */
+/** Fast drop-in replacement for `xa-air-m4b-tmpl-index`, including the computed feature precondition set. */
 export function xaCompTmplIndex(texts: unknown): unknown {
-  return xaCompTmplIndexLoop(xaAirM4bTmplLut(255n, null), texts, 0n, null, new Map(), new Map());
+  return xaCompTmplIndexLoop(xaAirM4bTmplLut(255n, null), texts, 0n, null, new Map(), new Map(), new Map());
 }
 
 /** Fast template string-label definition decoder appending `(label . addr)` directly to `sdefs` (workers do not use `gtbl`). */
@@ -923,7 +949,7 @@ export function xaAirParLowerCompileRt(rforms: unknown, targetS: unknown, sigs: 
           const sigs1 = ((sigs === null) ? xaAirRtScanModSigs(fullForms, xaAirRtDefaultSigs()) : sigs);
           const flm1 = ((sigs === null) ? xaAirRtAddTrampLbls(xaAirRtHdrLblLoop(fullForms, new Map())) : fnLblMap);
           const dm1 = ((dataMap === null) ? xaBeX64BuildDataMapLoop(modData, new Map()) : dataMap);
-          const tasks = xaAirSplitChunksRr(xaAirRtNamedForms(rforms), nworkers, id0, 10000000n, cmodw, flm1, dm1, sigs1, [targetS, bcloTbl, tmpl]);
+          const tasks = xaAirSplitChunksRr(xaAirRtNamedForms(rforms), nworkers, id0, 10000000n, cmodw, flm1, dm1, sigs1, [targetS, bcloTbl, tmpl, xaAirRtFpreTable()]);
           return pmapVec(xaAirParRtLowerCompileChunk, tasks);
         })()
     );
@@ -964,9 +990,8 @@ export function xaAirParLowerCompileRt(rforms: unknown, targetS: unknown, sigs: 
     const sigs1 = ((sigs === null) ? xaAirRtScanModSigs(fullForms, xaAirRtDefaultSigs()) : sigs);
     const flm1 = ((sigs === null) ? xaAirRtAddTrampLbls(xaAirRtHdrLblLoop(fullForms, new Map())) : fnLblMap);
     const dm1 = ((dataMap === null) ? xaBeX64BuildDataMapLoop(modData, new Map()) : dataMap);
-    const fns = xaAirRtLowerRoutines(xaAirRtNamedForms(rforms), targetS, sigs1);
-    const cpr = xaAirCompileFnsLoop(fns, flm1, dm1, cmod, null, sst0);
-    return [head(cpr), tail(cpr), ((bcloTbl === null) ? null : xaAirRtFnsBcloLists(fns, bcloTbl, null))];
+    const res = xaAirParRtLowerCompileLoop(xaAirRtNamedForms(rforms), targetS, sigs1, bcloTbl, flm1, dm1, cmod, sst0, null, xaAirRaTargetX64(), null, null);
+    return [head(res), nth(1n, res), nth(3n, res)];
   }
 }
 
@@ -1226,6 +1251,26 @@ export function xaAirM4bDataZ(lbl: unknown, n: unknown, acc: unknown): unknown {
   return xaAsm(acc, label(lbl), zeroBytes(n));
 }
 
+/** True when the kept runtime routine set `rt-names` retains any SHA-256 routine that calls `rt_sha256_blocks_shani`. */
+export function xaAirM4bRtShaniNeededP(rtNames: unknown): unknown {
+  return (
+    al_bool((!(xaSbHasP("rt_w1d_sha256_block", rtNames) === null))) ||
+    (
+      al_bool((!(xaSbHasP("rt_w1d_sha_update", rtNames) === null))) ||
+      (
+        al_bool((!(xaSbHasP("rt_sha256_raw", rtNames) === null))) ||
+        (
+          al_bool((!(xaSbHasP("rt_hmac_sha256_raw", rtNames) === null))) ||
+          (
+            al_bool((!(xaSbHasP("rt_w1d_hmac_sha256_init_raw", rtNames) === null))) ||
+            al_bool((!(xaSbHasP("rt_w1d_hmac_sha256_mac_raw", rtNames) === null)))
+          )
+        )
+      )
+    )
+  );
+}
+
 /** Emit all mutable runtime global scalars, spinlocks, actor/pool/networking state, and CLI option slots for M4b. */
 export function xaAirM4bRtDataScalars(acc: unknown): unknown {
   const __th_1 = acc;
@@ -1303,7 +1348,7 @@ export function xaAirM4bRtDataScalars(acc: unknown): unknown {
   const __th_73 = xaRtDataQ("m4b_opt_rreply", 0n, __th_72);
   const __th_74 = xaRtDataQ("m4b_opt_tsep", 0n, __th_73);
   const __th_75 = xaRtDataQ("m4b_opt_sfile", 0n, __th_74);
-  const __th_76 = xaRtDataQ("rt_has_avx2_fma", 0n, __th_75);
+  const __th_76 = xaAirM4bRtDataFpxFlags(__th_75);
   const __th_77 = xaRtDataQ("rt_has_sha_ni", 0n, __th_76);
   const __th_78 = xaRtDataQ("rt_has_sse42", 0n, __th_77);
   const __th_79 = xaRtDataQ("rt_nur_rsv_base", 0n, __th_78);
@@ -1352,20 +1397,31 @@ export function xaAirM4bRtDataCstrs(acc: unknown): unknown {
   const __th_34 = xaRtDataPackedCstr("m4b_fl_tsep", "--turn-sep", __th_33);
   const __th_35 = xaRtDataPackedCstr("m4b_fl_sfile", "--script-file", __th_34);
   const __th_36 = xaRtDataPackedCstr("m4b_env_no_shani", "ALIEN_NO_SHA_NI=", __th_35);
-  const __th_37 = xaAirM4bDataTstr("m4b_msg_bad_try", "xa-try expects a 0-arg function\n", __th_36);
-  const __th_38 = xaAirM4bDataTstr("m4b_msg_sb_try", "xa-try is not available inside a sandbox", __th_37);
-  const __th_39 = xaAirM4bDataTstr("m4b_msg_bad_ret", "return-val outside catch-return\n", __th_38);
-  const __th_40 = xaAirM4bDataTstr("m4b_msg_bad_call", "Unknown exported function\n", __th_39);
-  const __th_41 = xaAirM4bDataTstr("m4b_msg_bad_cli", "Invalid CLI option\n", __th_40);
-  const __th_42 = xaAirM4bDataTstr("m4b_msg_nl", "\n", __th_41);
-  const __th_43 = xaAirM4bDataTstr("m4b_msg_dot", ".", __th_42);
-  const __th_44 = xaAirM4bDataTstr("m4b_msg_bench_pfx", "BENCH_MS=", __th_43);
-  const __th_45 = xaAirM4bDataTstr("m4b_msg_gc_pfx", "GC_COLLECTIONS=", __th_44);
-  const __th_46 = xaAirM4bDataTstr("m4b_msg_gc_peak", " PEAK_LIVE=", __th_45);
-  const __th_47 = xaAirM4bDataTstr("m4b_msg_gc_alloc", " ALLOC_BYTES=", __th_46);
-  const __th_48 = xaAirM4bDataTstr("m4b_msg_gc_minor", " MINOR=", __th_47);
-  const __th_49 = xaAirM4bDataTstr("m4b_msg_gc_major", " MAJOR=", __th_48);
-  return xaAirM4bDataTstr("m4b_msg_gc_wswept", " WEAK_SWEPT=", __th_49);
+  const __th_37 = xaRtDataPackedCstr("m4b_env_force_no_fma3", "ALIEN_FORCE_NO_FMA3=1", __th_36);
+  const __th_38 = xaRtDataPackedCstr("m4b_env_force_no_f16c", "ALIEN_FORCE_NO_F16C=1", __th_37);
+  const __th_39 = xaRtDataPackedCstr("m4b_env_no_avx2", "ALIEN_NO_AVX2=1", __th_38);
+  const __th_40 = xaAirM4bDataTstr("m4b_msg_bad_try", "xa-try expects a 0-arg function\n", __th_39);
+  const __th_41 = xaAirM4bDataTstr("m4b_msg_sb_try", "xa-try is not available inside a sandbox", __th_40);
+  const __th_42 = xaAirM4bDataTstr("m4b_msg_bad_ret", "return-val outside catch-return\n", __th_41);
+  const __th_43 = xaAirM4bDataTstr("m4b_msg_bad_call", "Unknown exported function\n", __th_42);
+  const __th_44 = xaAirM4bDataTstr("m4b_msg_bad_cli", "Invalid CLI option\n", __th_43);
+  const __th_45 = xaAirM4bDataTstr("m4b_msg_nl", "\n", __th_44);
+  const __th_46 = xaAirM4bDataTstr("m4b_msg_dot", ".", __th_45);
+  const __th_47 = xaAirM4bDataTstr("m4b_msg_bench_pfx", "BENCH_MS=", __th_46);
+  const __th_48 = xaAirM4bDataTstr("m4b_msg_gc_pfx", "GC_COLLECTIONS=", __th_47);
+  const __th_49 = xaAirM4bDataTstr("m4b_msg_gc_peak", " PEAK_LIVE=", __th_48);
+  const __th_50 = xaAirM4bDataTstr("m4b_msg_gc_alloc", " ALLOC_BYTES=", __th_49);
+  const __th_51 = xaAirM4bDataTstr("m4b_msg_gc_minor", " MINOR=", __th_50);
+  const __th_52 = xaAirM4bDataTstr("m4b_msg_gc_major", " MAJOR=", __th_51);
+  return xaAirM4bDataTstr("m4b_msg_gc_wswept", " WEAK_SWEPT=", __th_52);
+}
+
+/** Reserve adjacent, independently addressable, file-backed feature flag words. */
+// local
+function xaAirM4bRtDataFpxFlags(acc: unknown): unknown {
+  const __th_1 = acc;
+  const __th_2 = xaRtDataQ("rt_has_avx2_fma", 0n, __th_1);
+  return xaRtDataQ("rt_has_f16c", 0n, __th_2);
 }
 
 /** Emit NUL-terminated symbol-name C-strings (`rt_js_<idx>`) for the M4b W^X JIT symbol table. */
@@ -1393,7 +1449,7 @@ export function xaAirM4bRtJsymEnts(syms: unknown, idx: unknown, acc: unknown): u
  */
 export function xaAirM4bRtSymtabOnto(jitSyms: unknown, acc: unknown): unknown {
   if ((jitSyms === null)) {
-    return xaAsm(acc, label("rt_jit_symtab"), quadData(0n), quadData(0n));
+    return xaAsm(acc, align8(), label("rt_jit_symtab"), quadData(0n), quadData(0n));
   } else {
     const acc1 = xaAsm(acc, label("rt_js_arch"), ascii("__xa_arch_x64_air"), zeroBytes(1n), align8());
     const __th_1 = acc1;
@@ -1420,6 +1476,128 @@ export function xaAirM4bCollectDataLbls(xs: unknown, tbl: unknown): unknown {
       return xaAirM4bCollectDataLbls(tail(xs), xaLblPut(nth(1n, f), true, tbl));
     } else {
       return xaAirM4bCollectDataLbls(tail(xs), tbl);
+    }
+  }
+}
+
+/** Collect target label names from a packed chunk's deferred relocation list `rels` into map `m`. */
+// local
+function xaAirM4bCollectRelsLbls(rels: unknown, m: unknown): unknown {
+  if ((rels === null)) {
+    return m;
+  } else {
+    const lbl = head(tail(head(rels)));
+    return xaAirM4bCollectRelsLbls(tail(rels), (stringp(lbl) ? xaSbPut(lbl, true, m) : m));
+  }
+}
+
+/** Collect all label names referenced by streaming x86-64 code accumulator `codeacc` into map `m`. */
+export function xaAirM4bCollectCodeaccLbls(codeacc: unknown, m: unknown): unknown {
+  if ((codeacc === null)) {
+    return m;
+  } else {
+    const el = head(codeacc);
+    if (pairp(el)) {
+      const lbl = head(el);
+      return xaAirM4bCollectCodeaccLbls(tail(codeacc), (stringp(lbl) ? xaSbPut(lbl, true, m) : m));
+    } else if (vecp(el)) {
+      return xaAirM4bCollectCodeaccLbls(tail(codeacc), xaAirM4bCollectRelsLbls(al_at(el, 2n), m));
+    } else {
+      return xaAirM4bCollectCodeaccLbls(tail(codeacc), m);
+    }
+  }
+}
+
+/** Collect all label names referenced by user data quad-label entries in `udata` into map `m`. */
+export function xaAirM4bCollectUdataLbls(udata: unknown, m: unknown): unknown {
+  if ((udata === null)) {
+    return m;
+  } else {
+    const it = head(udata);
+    if ((pairp(it) &&
+      (al_equal(head(it), 47n) || al_equal(head(it), "quad-label")) &&
+      stringp(nth(1n, it)))) {
+      return xaAirM4bCollectUdataLbls(tail(udata), xaSbPut(nth(1n, it), true, m));
+    } else {
+      return xaAirM4bCollectUdataLbls(tail(udata), m);
+    }
+  }
+}
+
+/**
+ * True when runtime `.data` label `nm` must be retained for `live-lbls` (referenced, zero-file-byte BSS buffer,
+ * `rt_clo_*`, or `rt_jit_symtab`).
+ */
+// local
+function xaAirM4bRtDataKeepLblP(nm: unknown, liveLbls: unknown): unknown {
+  return al_or(
+    xaSbHasP(nm, liveLbls),
+    () => al_or(
+      xaRtBssBufferP(nm),
+      () => (
+        al_equal(nm, "rt_jit_symtab") ||
+        (al_bool((al_len(nm) >= 7n)) && al_equal(al_sub(nm, 0n, 7n), "rt_clo_"))
+      )
+    )
+  );
+}
+
+/** Merge an incoming alignment directive `it` onto `pend-align`, keeping the stricter alignment (`51` > `50`). */
+// local
+function xaAirM4bMergeAlign(pendAlign: unknown, it: unknown): unknown {
+  if (((!(pendAlign === null)) && al_equal(head(pendAlign), 51n))) {
+    return pendAlign;
+  } else {
+    return it;
+  }
+}
+
+/**
+ * Shake canonical M4b runtime `.data` directives `xs` against referenced label map `live-lbls`, always preserving
+ * the GC root range (`rt_static_roots_start..rt_static_roots_end`), the 416-byte `--gc-size` anchor block
+ * (`rt_cli_argc..rt_peer_lock`), `rt_clo_*` closures, and `rt_jit_symtab`.
+ */
+// local
+function xaAirM4bShakeRtDataLoop(xs: unknown, liveLbls: unknown, pin: unknown, keep: unknown, pendAlign: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const it = head(xs);
+    const op = (pairp(it) ? head(it) : null);
+    if ((al_equal(op, 50n) || al_equal(op, 51n))) {
+      if ((!(pin === null))) {
+        return xaAirM4bShakeRtDataLoop(tail(xs), liveLbls, pin, keep, null, cons(it, acc));
+      } else {
+        return xaAirM4bShakeRtDataLoop(tail(xs), liveLbls, null, keep, xaAirM4bMergeAlign(pendAlign, it), acc);
+      }
+    } else if (al_equal(op, 0n)) {
+      const nm = nth(1n, it);
+      const accA = ((pendAlign === null) ? acc : cons(pendAlign, acc));
+      if (al_eq(pin, sym("roots"))) {
+        if (al_equal(nm, "rt_static_roots_end")) {
+          return xaAirM4bShakeRtDataLoop(tail(xs), liveLbls, null, null, null, cons(it, accA));
+        } else {
+          return xaAirM4bShakeRtDataLoop(tail(xs), liveLbls, sym("roots"), true, null, cons(it, accA));
+        }
+      } else if (al_eq(pin, sym("semi"))) {
+        if (al_equal(nm, "rt_peer_lock")) {
+          return xaAirM4bShakeRtDataLoop(tail(xs), liveLbls, null, true, null, cons(it, accA));
+        } else {
+          return xaAirM4bShakeRtDataLoop(tail(xs), liveLbls, sym("semi"), true, null, cons(it, accA));
+        }
+      } else if (al_equal(nm, "rt_static_roots_start")) {
+        return xaAirM4bShakeRtDataLoop(tail(xs), liveLbls, sym("roots"), true, null, cons(it, accA));
+      } else if (al_equal(nm, "rt_cli_argc")) {
+        return xaAirM4bShakeRtDataLoop(tail(xs), liveLbls, sym("semi"), true, null, cons(it, accA));
+      } else if (al_truthy(xaAirM4bRtDataKeepLblP(nm, liveLbls))) {
+        return xaAirM4bShakeRtDataLoop(tail(xs), liveLbls, null, true, null, cons(it, accA));
+      } else {
+        return xaAirM4bShakeRtDataLoop(tail(xs), liveLbls, null, null, null, acc);
+      }
+    } else if (al_truthy(keep)) {
+      return xaAirM4bShakeRtDataLoop(tail(xs), liveLbls, pin, true, pendAlign, cons(it, acc));
+    } else {
+      return xaAirM4bShakeRtDataLoop(tail(xs), liveLbls, pin, null, pendAlign, acc);
     }
   }
 }
@@ -1476,6 +1654,7 @@ export function xaAirM4bRtDataOpts(bcloRefs: unknown, jitSyms: unknown): unknown
     align8(),
     label("m4b_shani_shuf"),
     xaRtActEmitU32sOnto([66051n, 67438087n, 134810123n, 202182159n]),
+    align8(),
     label("m4b_shani_k32"),
     xaRtActEmitU32sOnto(xaRtActShaKList()),
     align8()
@@ -1485,6 +1664,19 @@ export function xaAirM4bRtDataOpts(bcloRefs: unknown, jitSyms: unknown): unknown
   const __th_4 = xaAirM4bDataBclos(bcloRefs, xaAirRtBcloTable(), __th_3);
   const __th_5 = xaAirM4bRtSymtabOnto(jitSyms, __th_4);
   return reverse(__th_5);
+}
+
+/**
+ * Assemble M4b runtime `.data` shaken directly by referenced label map `live-lbls` (full unshaken layout for JIT
+ * hosts or when `live-lbls` is nil). Both the ELF linker and `xa-m4b-verify-grounding` feed identical label sets.
+ */
+export function xaAirM4bRtDataShaken(bcloRefs: unknown, jitSyms: unknown, liveLbls: unknown): unknown {
+  const base = xaAirM4bRtDataOpts(bcloRefs, jitSyms);
+  if (((!(jitSyms === null)) || (liveLbls === null))) {
+    return base;
+  } else {
+    return xaAirM4bShakeRtDataLoop(base, liveLbls, null, null, null, null);
+  }
 }
 
 /**
@@ -1527,5 +1719,1232 @@ export function xaAirM4bRtDataPalFor(td: unknown): unknown {
   } else {
     return xaAirM4bRtDataPal();
   }
+}
+
+/** Advance offset over one normalized data directive, returning the new byte offset. */
+// local
+function xaM4bDataDirNext(ins: unknown, pos: unknown): unknown {
+  const op = head(ins);
+  switch (op) {
+    case 0n:
+    {
+      return pos;
+    }
+    case 46n:
+    case 47n:
+    {
+      return al_wrap((pos + 8n));
+    }
+    case 48n:
+    {
+      return al_wrap((pos + al_len(head(tail(ins)))));
+    }
+    case 49n:
+    {
+      return al_wrap((pos + head(tail(ins))));
+    }
+    case 50n:
+    {
+      return al_wrap((pos + xaAlign8Pad(pos)));
+    }
+    default:
+    {
+      if (numberp(op)) {
+        return al_wrap((pos + xaInstSize(ins, pos)));
+      } else {
+        return pos;
+      }
+    }
+  }
+}
+
+/** Walk normalized file-backed data directives and collect (sym start-va size) entries in reverse order. */
+// local
+function xaM4bDataObjsWalk(insts: unknown, pos: unknown, vaddr: unknown, curSym: unknown, curStart: unknown, acc: unknown): unknown {
+  if ((insts === null)) {
+    if ((curSym === null)) {
+      return acc;
+    } else {
+      return cons([curSym, al_wrap((vaddr + curStart)), al_wrap((pos - curStart))], acc);
+    }
+  } else {
+    const ins = head(insts);
+    const op = head(ins);
+    if (al_eq(op, 0n)) {
+      const acc1 = (
+        (curSym === null)
+          ? acc
+          : cons([curSym, al_wrap((vaddr + curStart)), al_wrap((pos - curStart))], acc)
+      );
+      return xaM4bDataObjsWalk(tail(insts), pos, vaddr, nth(1n, ins), pos, acc1);
+    } else {
+      return xaM4bDataObjsWalk(tail(insts), xaM4bDataDirNext(ins, pos), vaddr, curSym, curStart, acc);
+    }
+  }
+}
+
+/** Collect (sym base-va size) entries for relocated runtime BSS buffers from xa-rt-bss-split's (lbl . off) list. */
+// local
+function xaM4bRtBssObjs(lbls: unknown, base: unknown, tot: unknown, acc: unknown): unknown {
+  if ((lbls === null)) {
+    return acc;
+  } else {
+    const e = head(lbls);
+    const nxt = tail(lbls);
+    const off = tail(e);
+    const end = ((nxt === null) ? tot : tail(head(nxt)));
+    return xaM4bRtBssObjs(nxt, base, tot, cons([head(e), al_wrap((base + off)), al_wrap((end - off))], acc));
+  }
+}
+
+/**
+ * Derive the complete static RW (data-objs ...) list in VA coordinates: file-backed runtime+user objects, user BSS
+ * (`xa_bss_base`), and every relocated runtime BSS buffer (e.g. `rt_mmap_tab`).
+ */
+export function xaM4bDataObjsFromParts(rtdata: unknown, udata: unknown, bsssize: unknown, datavaddr: unknown): unknown {
+  const rtSplit = xaRtBssSplit(rtdata, 0n, 49n);
+  const prd = xaPass1Data(head(rtSplit), 0n, datavaddr, new Map());
+  const rtdsz = head(tail(prd));
+  const pud = xaPass1Data(udata, rtdsz, datavaddr, tail(tail(prd)));
+  const datasz = head(tail(pud));
+  const bssbase = al_wrap((datasz + xaAlign8Pad(datasz)));
+  const bssend = al_wrap((bssbase + bsssize));
+  const rtBssSize = head(tail(rtSplit));
+  const rtBssBase = ((rtBssSize === 0n) ? bssend : al_wrap((bssend + xaAlign16Pad(bssend))));
+  const __th_1 = xaM4bDataObjsWalk(head(prd), 0n, datavaddr, null, 0n, null);
+  const __th_2 = xaM4bDataObjsWalk(head(pud), rtdsz, datavaddr, null, rtdsz, __th_1);
+  const __th_3 = cons(["xa_bss_base", al_wrap((datavaddr + bssbase)), bsssize], __th_2);
+  const __th_4 = xaM4bRtBssObjs(tail(tail(rtSplit)), al_wrap((datavaddr + rtBssBase)), rtBssSize, __th_3);
+  return reverse(__th_4);
+}
+
+/** Read a little-endian 64-bit unsigned word from byte string `s` at `off`. */
+// local
+function xaM4bU64At(s: unknown, off: unknown, i: unknown, acc: unknown): unknown {
+  if ((i === 8n)) {
+    return acc;
+  } else {
+    return xaM4bU64At(s, off, al_wrap((i + 1n)), (acc + (al_at(s, al_wrap((off + i))) * al_wrap((1n << (al_wrap((8n * i)) & 63n))))));
+  }
+}
+
+/** Find the tiled code item `(name kind start end ...)` whose `[start, end)` contains `va`, or nil. */
+// local
+function xaM4bFindItemVa(itemsV: unknown, lo: unknown, hi: unknown, va: unknown): unknown {
+  if ((lo >= hi)) {
+    return null;
+  } else {
+    const mid = (al_wrap((lo + hi)) >> 1n);
+    const it = al_vec_ref(itemsV, mid);
+    const st = nth(2n, it);
+    const en = nth(3n, it);
+    if ((va < st)) {
+      return xaM4bFindItemVa(itemsV, lo, mid, va);
+    } else if ((va >= en)) {
+      return xaM4bFindItemVa(itemsV, al_wrap((mid + 1n)), hi, va);
+    } else {
+      return it;
+    }
+  }
+}
+
+/** Scan every 8-byte-aligned file-backed RW data word for pointers into `[vbase + 192, vbase + code-end)`. */
+// local
+function xaM4bScanDrefsLoop(elf: unknown, dataOff: unknown, dataVaddr: unknown, j: unknown, end: unknown, itemsV: unknown, nitems: unknown, vbase: unknown, codeEnd: unknown, acc: unknown): unknown {
+  if ((j >= end)) {
+    return reverse(acc);
+  } else {
+    const w = xaM4bU64At(elf, al_wrap((dataOff + j)), 0n, 0n);
+    if (((w >= al_wrap((vbase + 192n))) && (w < al_wrap((vbase + codeEnd))))) {
+      const it = xaM4bFindItemVa(itemsV, 0n, nitems, w);
+      return xaM4bScanDrefsLoop(elf, dataOff, dataVaddr, al_wrap((j + 8n)), end, itemsV, nitems, vbase, codeEnd, ((it === null) ? acc : cons([al_wrap((dataVaddr + j)), nth(0n, it), w], acc)));
+    } else {
+      return xaM4bScanDrefsLoop(elf, dataOff, dataVaddr, al_wrap((j + 8n)), end, itemsV, nitems, vbase, codeEnd, acc);
+    }
+  }
+}
+
+/** Collect top-level non-dot labels from an x86-64 IR list into a list of `(name . kind)` pairs. */
+export function xaM4bIrTopLabels(ir: unknown, kind: unknown, seen: unknown, acc: unknown): unknown {
+  if ((ir === null)) {
+    return cons(seen, acc);
+  } else {
+    const ins = head(ir);
+    const op = head(ins);
+    if (((al_eq(op, 0n) || al_eq(op, sym("label"))) &&
+      pairp(tail(ins)) &&
+      stringp(nth(1n, ins)) &&
+      (al_len(nth(1n, ins)) > 0n) &&
+      (!(al_at(nth(1n, ins), 0n) === 46n)) &&
+      (!(seen.has(nth(1n, ins)))))) {
+      return xaM4bIrTopLabels(tail(ir), kind, mapPut(seen, nth(1n, ins), true), cons(cons(nth(1n, ins), kind), acc));
+    } else {
+      return xaM4bIrTopLabels(tail(ir), kind, seen, acc);
+    }
+  }
+}
+
+/** Tail-recursively insert `x` into ascending `start-va` list `sorted`, prepending reversed prefix `pre`. */
+// local
+function xaM4bInsItem(x: unknown, sorted: unknown, pre: unknown): unknown {
+  if ((sorted === null)) {
+    return xaRevPrepend(pre, [x]);
+  } else if ((nth(2n, x) <= nth(2n, head(sorted)))) {
+    return xaRevPrepend(pre, cons(x, sorted));
+  } else {
+    return xaM4bInsItem(x, tail(sorted), cons(head(sorted), pre));
+  }
+}
+
+/** Sort a list of `(name kind start-va extra)` entries by ascending `start-va`. */
+// local
+function xaM4bSortItems(xs: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return acc;
+  } else {
+    return xaM4bSortItems(tail(xs), xaM4bInsItem(head(xs), acc, null));
+  }
+}
+
+/** 32-bit unsigned right-rotate of `x` by `n` bits. */
+// local
+function xaM4bRotr32(x: unknown, n: unknown): unknown {
+  return (((x >> (n & 63n)) | al_wrap((x << (al_wrap((32n - n)) & 63n)))) & 4294967295n);
+}
+
+/** Read one byte of the FIPS 180-4 SHA-256 padded message `s` (length `n`, total padded length `tot`) at index `i`. */
+// local
+function xaM4bShaPadByte(s: unknown, n: unknown, tot: unknown, i: unknown): unknown {
+  if ((i < n)) {
+    return al_at(s, i);
+  } else if ((i === n)) {
+    return 128n;
+  } else if ((i < al_wrap((tot - 8n)))) {
+    return 0n;
+  } else {
+    return ((al_wrap((n * 8n)) >> (al_wrap((al_wrap((al_wrap((tot - 1n)) - i)) * 8n)) & 63n)) & 255n);
+  }
+}
+
+/** Read big-endian u32 word `j` (0..15) of the 64-byte block starting at `blk` in padded `s`. */
+// local
+function xaM4bShaBlkW(s: unknown, n: unknown, tot: unknown, blk: unknown, j: unknown): unknown {
+  const p = al_wrap((blk + al_wrap((j * 4n))));
+  return (al_wrap((xaM4bShaPadByte(s, n, tot, p) << 24n)) | (al_wrap((xaM4bShaPadByte(s, n, tot, al_wrap((p + 1n))) << 16n)) | (al_wrap((xaM4bShaPadByte(s, n, tot, al_wrap((p + 2n))) << 8n)) | xaM4bShaPadByte(s, n, tot, al_wrap((p + 3n))))));
+}
+
+/** Expand the 64-word SHA-256 message schedule `w` (vector of 64 u32s) for block at `blk`. */
+// local
+function xaM4bShaSched(s: unknown, n: unknown, tot: unknown, blk: unknown, w: unknown, i: unknown): unknown {
+  if ((i >= 64n)) {
+    return w;
+  } else if ((i < 16n)) {
+    return xaM4bShaSched(s, n, tot, blk, vecSet(w, i, xaM4bShaBlkW(s, n, tot, blk, i)), al_wrap((i + 1n)));
+  } else {
+    const w15 = al_vec_ref(w, al_wrap((i - 15n)));
+    const w2 = al_vec_ref(w, al_wrap((i - 2n)));
+    const s0 = (xaM4bRotr32(w15, 7n) ^ (xaM4bRotr32(w15, 18n) ^ (w15 >> 3n)));
+    const s1 = (xaM4bRotr32(w2, 17n) ^ (xaM4bRotr32(w2, 19n) ^ (w2 >> 10n)));
+    const nv = (al_wrap((al_wrap((al_vec_ref(w, al_wrap((i - 16n))) + s0)) + al_wrap((al_vec_ref(w, al_wrap((i - 7n))) + s1)))) & 4294967295n);
+    return xaM4bShaSched(s, n, tot, blk, vecSet(w, i, nv), al_wrap((i + 1n)));
+  }
+}
+
+/** Run the 64 SHA-256 compression rounds on `(a b c d e f g h)` using schedule `w` and constants `kv`. */
+// local
+function xaM4bShaRounds(i: unknown, w: unknown, kv: unknown, a: unknown, b: unknown, c: unknown, d: unknown, e: unknown, f: unknown, g: unknown, h: unknown): unknown {
+  if ((i >= 64n)) {
+    return [a, b, c, d, e, f, g, h];
+  } else {
+    const s1 = (xaM4bRotr32(e, 6n) ^ (xaM4bRotr32(e, 11n) ^ xaM4bRotr32(e, 25n)));
+    const ch = ((e & f) ^ (((e ^ 4294967295n) & 4294967295n) & g));
+    const t1 = (al_wrap((al_wrap((al_wrap((h + s1)) + ch)) + al_wrap((al_vec_ref(kv, i) + al_vec_ref(w, i))))) & 4294967295n);
+    const s0 = (xaM4bRotr32(a, 2n) ^ (xaM4bRotr32(a, 13n) ^ xaM4bRotr32(a, 22n)));
+    const maj = ((a & b) ^ ((a & c) ^ (b & c)));
+    const t2 = (al_wrap((s0 + maj)) & 4294967295n);
+    return xaM4bShaRounds(al_wrap((i + 1n)), w, kv, (al_wrap((t1 + t2)) & 4294967295n), a, b, c, (al_wrap((d + t1)) & 4294967295n), e, f, g);
+  }
+}
+
+/** Process all 64-byte padded blocks of `s` into the 8-word SHA-256 state `st`. */
+// local
+function xaM4bShaBlocks(s: unknown, n: unknown, tot: unknown, blk: unknown, kv: unknown, w: unknown, st: unknown): unknown {
+  if ((blk >= tot)) {
+    return st;
+  } else {
+    const w1 = xaM4bShaSched(s, n, tot, blk, w, 0n);
+    const r = xaM4bShaRounds(0n, w1, kv, al_vec_ref(st, 0n), al_vec_ref(st, 1n), al_vec_ref(st, 2n), al_vec_ref(st, 3n), al_vec_ref(st, 4n), al_vec_ref(st, 5n), al_vec_ref(st, 6n), al_vec_ref(st, 7n));
+    const st1 = [
+      (al_wrap((al_vec_ref(st, 0n) + al_vec_ref(r, 0n))) & 4294967295n),
+      (al_wrap((al_vec_ref(st, 1n) + al_vec_ref(r, 1n))) & 4294967295n),
+      (al_wrap((al_vec_ref(st, 2n) + al_vec_ref(r, 2n))) & 4294967295n),
+      (al_wrap((al_vec_ref(st, 3n) + al_vec_ref(r, 3n))) & 4294967295n),
+      (al_wrap((al_vec_ref(st, 4n) + al_vec_ref(r, 4n))) & 4294967295n),
+      (al_wrap((al_vec_ref(st, 5n) + al_vec_ref(r, 5n))) & 4294967295n),
+      (al_wrap((al_vec_ref(st, 6n) + al_vec_ref(r, 6n))) & 4294967295n),
+      (al_wrap((al_vec_ref(st, 7n) + al_vec_ref(r, 7n))) & 4294967295n)
+    ];
+    return xaM4bShaBlocks(s, n, tot, al_wrap((blk + 64n)), kv, w1, st1);
+  }
+}
+
+/** Format one 32-bit unsigned integer `u` as 8 lowercase hex digits. */
+// local
+function xaM4bU32Hex(u: unknown, sh: unknown, acc: unknown): unknown {
+  if ((sh < 0n)) {
+    return xaJoinRev(acc);
+  } else {
+    const nib = ((u >> (sh & 63n)) & 15n);
+    const dig = "0123456789abcdef";
+    return xaM4bU32Hex(u, al_wrap((sh - 4n)), cons(al_sub(dig, nib, al_wrap((nib + 1n))), acc));
+  }
+}
+
+/** Format the 8-word SHA-256 state vector `st` into a 64-character lowercase hex digest. */
+// local
+function xaM4bShaStHex(st: unknown, i: unknown, acc: unknown): unknown {
+  if ((i >= 8n)) {
+    return xaJoinRev(acc);
+  } else {
+    return xaM4bShaStHex(st, al_wrap((i + 1n)), cons(xaM4bU32Hex(al_vec_ref(st, i), 28n, null), acc));
+  }
+}
+
+/** Pure Stage-0 FIPS 180-4 SHA-256 lowercase 64-char hex digest of raw bytes `s` for MACH-SHA item binding. */
+export function xaM4bSha256Hex(s: unknown): unknown {
+  const n = al_len(s);
+  const rem = (al_wrap((n + 9n)) & 63n);
+  const tot = ((rem === 0n) ? al_wrap((n + 9n)) : al_wrap((al_wrap((n + 9n)) + al_wrap((64n - rem)))));
+  const kv = xaAirListToVec(xaRtActShaKList());
+  const st0 = [
+    1779033703n,
+    3144134277n,
+    1013904242n,
+    2773480762n,
+    1359893119n,
+    2600822924n,
+    528734635n,
+    1541459225n
+  ];
+  const st1 = xaM4bShaBlocks(s, n, tot, 0n, kv, xaAirListToVec(xaRtActShaKList()), st0);
+  return xaM4bShaStHex(st1, 0n, null);
+}
+
+/** Assign `[start-va, end-va)` and SHA-256 byte digest to each sorted code item up to `code-end-va`. */
+// local
+function xaM4bFinalizeItems(xs: unknown, elf: unknown, vbase: unknown, codeEndVa: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const it = head(xs);
+    const nxt = tail(xs);
+    const st = nth(2n, it);
+    const en = ((nxt === null) ? codeEndVa : nth(2n, head(nxt)));
+    const bs = ((en > st) ? al_sub(elf, al_wrap((st - vbase)), al_wrap((en - vbase))) : "");
+    const sh = xaM4bSha256Hex(bs);
+    return xaM4bFinalizeItems(nxt, elf, vbase, codeEndVa, cons([nth(0n, it), nth(1n, it), st, en, nth(3n, it), sh], acc));
+  }
+}
+
+/** Classify one rel32 relocation `(lbl . next-va)` into `(kind callee)` and insert into `em` keyed by source item name. */
+// local
+function xaM4bAddRelEdge(lbl: unknown, nextVa: unknown, elf: unknown, vbase: unknown, itemsV: unknown, nitems: unknown, tbl: unknown, em: unknown): unknown {
+  const relVa = al_wrap((nextVa - 4n));
+  const srcIt = xaM4bFindItemVa(itemsV, 0n, nitems, relVa);
+  const tgtVa = ((srcIt === null) ? null : xaLblGetVal(lbl, tbl));
+  const tgtIt = (numberp(tgtVa) ? xaM4bFindItemVa(itemsV, 0n, nitems, tgtVa) : null);
+  if (((srcIt === null) || (tgtIt === null))) {
+    return em;
+  } else {
+    const fo = al_wrap((relVa - vbase));
+    const b1 = ((fo >= 1n) ? al_at(elf, al_wrap((fo - 1n))) : 0n);
+    const b2 = ((fo >= 2n) ? al_at(elf, al_wrap((fo - 2n))) : 0n);
+    const snm = nth(0n, srcIt);
+    const tnm = nth(0n, tgtIt);
+    const sameP = al_equal(snm, tnm);
+    const kd = ((b1 === 232n) ? sym("call") : ((b1 === 233n) ? (al_truthy(sameP) ? null : sym("tail")) : (((b2 === 15n) && (b1 >= 128n) && (b1 <= 143n)) ? (al_truthy(sameP) ? null : sym("cjmp")) : sym("addr"))));
+    if ((kd === null)) {
+      return em;
+    } else {
+      const cur = (em.get(snm) ?? null);
+      const ek = cons(kd, tnm);
+      if (al_truthy(member(ek, cur))) {
+        return em;
+      } else {
+        return mapPut(em, snm, cons(ek, cur));
+      }
+    }
+  }
+}
+
+/** Walk a chunk vector's relocation list `(idx . (lbl . next-off))` and record code edges in `em`. */
+// local
+function xaM4bChunkEdgesLoop(rels: unknown, cvbase: unknown, elf: unknown, vbase: unknown, itemsV: unknown, nitems: unknown, tbl: unknown, em: unknown): unknown {
+  if ((rels === null)) {
+    return em;
+  } else {
+    const r = head(rels);
+    const el = tail(r);
+    const lbl = head(el);
+    const nxt = al_wrap((cvbase + tail(el)));
+    return xaM4bChunkEdgesLoop(tail(rels), cvbase, elf, vbase, itemsV, nitems, tbl, xaM4bAddRelEdge(lbl, nxt, elf, vbase, itemsV, nitems, tbl, em));
+  }
+}
+
+/** Walk streaming `codeacc` (scalar `(lbl . next-va)` pairs and chunk vectors) to build `item-name -> ((kind . callee) ...)`. */
+// local
+function xaM4bCollectCodeEdges(codeacc: unknown, elf: unknown, vbase: unknown, itemsV: unknown, nitems: unknown, tbl: unknown, em: unknown): unknown {
+  if ((codeacc === null)) {
+    return em;
+  } else {
+    const el = head(codeacc);
+    if (pairp(el)) {
+      return xaM4bCollectCodeEdges(tail(codeacc), elf, vbase, itemsV, nitems, tbl, xaM4bAddRelEdge(head(el), tail(el), elf, vbase, itemsV, nitems, tbl, em));
+    } else if (vecp(el)) {
+      return xaM4bCollectCodeEdges(tail(codeacc), elf, vbase, itemsV, nitems, tbl, xaM4bChunkEdgesLoop(al_at(el, 2n), al_at(el, 3n), elf, vbase, itemsV, nitems, tbl, em));
+    } else {
+      return xaM4bCollectCodeEdges(tail(codeacc), elf, vbase, itemsV, nitems, tbl, em);
+    }
+  }
+}
+
+/** Compute max GC slot count from `(142 5 -8 c)` running-count stores in `insts` (0 if none). */
+// local
+function xaM4bIrMaxGcSlots(insts: unknown, mx: unknown): unknown {
+  if ((insts === null)) {
+    return mx;
+  } else {
+    const ins = head(insts);
+    if ((pairp(ins) &&
+      (head(ins) === 142n) &&
+      (nth(1n, ins) === 5n) &&
+      (nth(2n, ins) === -8n) &&
+      numberp(nth(3n, ins)))) {
+      return xaM4bIrMaxGcSlots(tail(insts), ((nth(3n, ins) > mx) ? nth(3n, ins) : mx));
+    } else {
+      return xaM4bIrMaxGcSlots(tail(insts), mx);
+    }
+  }
+}
+
+/** Index extracted jump-table entries `((jtbl-lbl tgt0 tgt1 ...) ...)` into a map keyed by `jtbl-lbl`. */
+export function xaM4bJtblsToMap(jtbls: unknown, m: unknown): unknown {
+  if ((jtbls === null)) {
+    return m;
+  } else {
+    const jt = head(jtbls);
+    return xaM4bJtblsToMap(tail(jtbls), mapPut(m, head(jt), jt));
+  }
+}
+
+/** Collect jump-table metadata entries referenced by `(15 _ jtbl-lbl)` in `insts` (deduplicated, in order). */
+// local
+function xaM4bFnJtbls(insts: unknown, jtblM: unknown, seen: unknown, acc: unknown): unknown {
+  if ((insts === null)) {
+    return reverse(acc);
+  } else {
+    const ins = head(insts);
+    if ((pairp(ins) &&
+      (head(ins) === 15n) &&
+      stringp(nth(2n, ins)) &&
+      jtblM.has(nth(2n, ins)) &&
+      (!(seen.has(nth(2n, ins)))))) {
+      const lbl = nth(2n, ins);
+      return xaM4bFnJtbls(tail(insts), jtblM, mapPut(seen, lbl, true), cons((jtblM.get(lbl) ?? null), acc));
+    } else {
+      return xaM4bFnJtbls(tail(insts), jtblM, seen, acc);
+    }
+  }
+}
+
+/** Build `fn-lbl -> normalized-insts` map across streamed `user-irs` for 1-to-1 `lfuncs`-ordered `--image` dumps. */
+// local
+function xaM4bIrsByLbl(irs: unknown, acc: unknown): unknown {
+  if ((irs === null)) {
+    return acc;
+  } else {
+    const ninsts = xaNormInsts(head(irs));
+    const flbl = (
+      (pairp(ninsts) &&
+        pairp(head(ninsts)) &&
+        (head(head(ninsts)) === 0n) &&
+        stringp(nth(1n, head(ninsts))))
+        ? nth(1n, head(ninsts))
+        : ""
+    );
+    return xaM4bIrsByLbl(tail(irs), (al_equal(flbl, "") ? acc : mapPut(acc, flbl, ninsts)));
+  }
+}
+
+/** Tail loop formatting `lfuncs` in AIR-L order using `ir-m` (`fn-lbl -> ninsts`) and `jtbl-m` with `(ev 1 ...)` evidence. */
+// local
+function xaM4bFmtLfuncsMir(lfuncs: unknown, fnLblMap: unknown, irM: unknown, jtblM: unknown, mdata: unknown, acc: unknown): unknown {
+  if ((lfuncs === null)) {
+    return xaJoinRev(cons(")\n", acc));
+  } else {
+    const afn = head(lfuncs);
+    const flbl = xaBeX64FnLbl(xaAirFnName(afn), fnLblMap);
+    const ninsts = (irM.has(flbl) ? (irM.get(flbl) ?? null) : null);
+    return xaM4bFmtLfuncsMir(tail(lfuncs), fnLblMap, irM, jtblM, mdata, (
+      (ninsts === null)
+        ? acc
+        : (() => {
+          const ngc = xaM4bIrMaxGcSlots(ninsts, 0n);
+          const jts = xaM4bFnJtbls(ninsts, jtblM, new Map(), null);
+          const evS = xaBeX64Tier2DumpEvData(afn, ninsts, mdata);
+          return cons(
+            xaCat5(
+              "(",
+              xaIrSexpEsc(flbl),
+              xaCat3(" ", al_str(ngc), " 0 nil\n"),
+              xaIrSexpList(ninsts),
+              xaCat4(" ", xaDumpAirMirJtblsSexp(jts), evS, ")\n")
+            ),
+            acc
+          );
+        })()
+    ));
+  }
+}
+
+/** Format exact streamed user IR lists `user-irs` in `lfuncs` order as `USER-MIR` entries `(flbl meta-ngc 0 nil ninsts jtbls ev)`. */
+export function xaM4bFmtUserMirIrs(irs: unknown, lfuncs: unknown, fnLblMap: unknown, jtblM: unknown, mdata: unknown, acc: unknown): unknown {
+  return xaM4bFmtLfuncsMir(lfuncs, fnLblMap, xaM4bIrsByLbl(irs, new Map()), jtblM, mdata, acc);
+}
+
+/** Record one code edge `(kd . tnm)` from `snm` into `em` if `lbl` resolves to a tiled code item in `items-v`. */
+// local
+function xaM4bAddIrEdge(snm: unknown, kd: unknown, lbl: unknown, itemsV: unknown, nitems: unknown, tbl: unknown, em: unknown): unknown {
+  const va = (stringp(lbl) ? xaLblGetVal(lbl, tbl) : null);
+  const tit = (numberp(va) ? xaM4bFindItemVa(itemsV, 0n, nitems, va) : null);
+  if ((tit === null)) {
+    return em;
+  } else {
+    const tnm = nth(0n, tit);
+    const sameP = al_equal(snm, tnm);
+    const k1 = (al_eq(kd, sym("call")) ? sym("call") : (al_eq(kd, sym("tail")) ? (al_truthy(sameP) ? null : sym("tail")) : (al_eq(kd, sym("cjmp")) ? (al_truthy(sameP) ? null : sym("cjmp")) : sym("addr"))));
+    if ((k1 === null)) {
+      return em;
+    } else {
+      const cur = (em.get(snm) ?? null);
+      const ek = cons(k1, tnm);
+      if (al_truthy(member(ek, cur))) {
+        return em;
+      } else {
+        return mapPut(em, snm, cons(ek, cur));
+      }
+    }
+  }
+}
+
+/** Walk normalized MIR instructions of user item `snm` and record all code edges (including backward calls) in `em`. */
+// local
+function xaM4bUserIrEdges(snm: unknown, insts: unknown, itemsV: unknown, nitems: unknown, tbl: unknown, em: unknown): unknown {
+  if ((insts === null)) {
+    return em;
+  } else {
+    const ins = head(insts);
+    const op = head(ins);
+    const em1 = ((op === 9n) ? xaM4bAddIrEdge(snm, sym("call"), nth(1n, ins), itemsV, nitems, tbl, em) : (((op === 7n) || (op === 8n)) ? xaM4bAddIrEdge(snm, sym("tail"), nth(1n, ins), itemsV, nitems, tbl, em) : (((op === 5n) || (op === 6n)) ? xaM4bAddIrEdge(snm, sym("cjmp"), nth(2n, ins), itemsV, nitems, tbl, em) : ((op === 15n) ? xaM4bAddIrEdge(snm, sym("addr"), nth(2n, ins), itemsV, nitems, tbl, em) : em))));
+    return xaM4bUserIrEdges(snm, tail(insts), itemsV, nitems, tbl, em1);
+  }
+}
+
+/** Walk all streamed user IR lists and record every user item's code edges in `em`. */
+// local
+function xaM4bCollectUserEdges(irs: unknown, itemsV: unknown, nitems: unknown, tbl: unknown, em: unknown): unknown {
+  if ((irs === null)) {
+    return em;
+  } else {
+    const ninsts = xaNormInsts(head(irs));
+    const flbl = (
+      (pairp(ninsts) &&
+        pairp(head(ninsts)) &&
+        (head(head(ninsts)) === 0n) &&
+        stringp(nth(1n, head(ninsts))))
+        ? nth(1n, head(ninsts))
+        : ""
+    );
+    return xaM4bCollectUserEdges(tail(irs), itemsV, nitems, tbl, (al_equal(flbl, "") ? em : xaM4bUserIrEdges(flbl, ninsts, itemsV, nitems, tbl, em)));
+  }
+}
+
+/** Scan an `rt` item's bytes `[fo, fe)` for a pre-resolved template self-call `e8 <rel32>` targeting `fo`. */
+// local
+function xaM4bRtHasSelfCallP(elf: unknown, fo: unknown, p: unknown, fe: unknown): unknown {
+  if ((al_wrap((p + 5n)) > fe)) {
+    return null;
+  } else if (((al_at(elf, p) === 232n) &&
+    al_truthy((() => {
+      const u = (al_at(elf, al_wrap((p + 1n))) | (al_wrap((al_at(elf, al_wrap((p + 2n))) << 8n)) | (al_wrap((al_at(elf, al_wrap((p + 3n))) << 16n)) | al_wrap((al_at(elf, al_wrap((p + 4n))) << 24n)))));
+      const rel = ((u >= 2147483648n) ? al_wrap((u - 4294967296n)) : u);
+      return al_bool((al_wrap((al_wrap((p + 5n)) + rel)) === fo));
+    })()))) {
+    return true;
+  } else {
+    return xaM4bRtHasSelfCallP(elf, fo, al_wrap((p + 1n)), fe);
+  }
+}
+
+/** Record template-resolved self-call edges `(call . nm)` for every `rt` item in `items`. */
+// local
+function xaM4bCollectRtSelfCalls(items: unknown, elf: unknown, vbase: unknown, em: unknown): unknown {
+  if ((items === null)) {
+    return em;
+  } else {
+    const it = head(items);
+    const nm = nth(0n, it);
+    const kd = nth(1n, it);
+    const fo = al_wrap((nth(2n, it) - vbase));
+    const fe = al_wrap((nth(3n, it) - vbase));
+    return xaM4bCollectRtSelfCalls(tail(items), elf, vbase, (
+      (al_eq(kd, sym("rt")) && al_truthy(xaM4bRtHasSelfCallP(elf, fo, fo, fe)))
+        ? (() => {
+          const cur = (em.get(nm) ?? null);
+          const ek = cons(sym("call"), nm);
+          if (al_truthy(member(ek, cur))) {
+            return em;
+          } else {
+            return mapPut(em, nm, cons(ek, cur));
+          }
+        })()
+        : em
+    ));
+  }
+}
+
+/** Format `(edges (kind "callee") ...)` for one item. */
+// local
+function xaM4bFmtEdges(es: unknown, acc: unknown): unknown {
+  if ((es === null)) {
+    return xaJoinRev(cons(")", acc));
+  } else {
+    const e = head(es);
+    return xaM4bFmtEdges(tail(es), cons(xaCat5(" (", al_str(head(e)), " \"", xaJsonEscStr(tail(e)), "\")"), acc));
+  }
+}
+
+/** Format a list of strings as quoted S-expression atoms separated by spaces. */
+// local
+function xaM4bFmtStrs(xs: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return xaJoinRev(acc);
+  } else {
+    return xaM4bFmtStrs(tail(xs), cons(xaCat3(" \"", xaJsonEscStr(head(xs)), "\""), acc));
+  }
+}
+
+/** Format `(data-objs ("sym" base size) ...)` as S-expression text. */
+// local
+function xaM4bFmtDataObjs(objs: unknown, acc: unknown): unknown {
+  if ((objs === null)) {
+    return xaJoinRev(cons(")\n", acc));
+  } else {
+    const o = head(objs);
+    return xaM4bFmtDataObjs(tail(objs), cons(
+      xaCat5(
+        " (\"",
+        xaJsonEscStr(nth(0n, o)),
+        "\" ",
+        al_str(nth(1n, o)),
+        xaCat3(" ", al_str(nth(2n, o)), ")")
+      ),
+      acc
+    ));
+  }
+}
+
+/** Format `(drefs (data-va "item" target-va) ...)` as S-expression text. */
+// local
+function xaM4bFmtDrefs(ds: unknown, acc: unknown): unknown {
+  if ((ds === null)) {
+    return xaJoinRev(cons(")\n", acc));
+  } else {
+    const d = head(ds);
+    return xaM4bFmtDrefs(tail(ds), cons(
+      xaCat5(
+        " (",
+        al_str(nth(0n, d)),
+        " \"",
+        xaJsonEscStr(nth(1n, d)),
+        xaCat3("\" ", al_str(nth(2n, d)), ")")
+      ),
+      acc
+    ));
+  }
+}
+
+/** Format `(items ...)` entries for stubs, runtime routines, and user functions (with recorded edges for T3). */
+// local
+function xaM4bFmtItems(items: unknown, edgesM: unknown, acc: unknown): unknown {
+  if ((items === null)) {
+    return xaJoinRev(cons("  )\n", acc));
+  } else {
+    const it = head(items);
+    const nm = nth(0n, it);
+    const kd = nth(1n, it);
+    const st = nth(2n, it);
+    const en = nth(3n, it);
+    const ex = nth(4n, it);
+    const sh = nth(5n, it);
+    const es = xaM4bFmtEdges(reverse((edgesM.get(nm) ?? null)), [" (edges"]);
+    const line = (al_eq(kd, sym("stub")) ? xaCat5(
+      "    (stub \"",
+      xaJsonEscStr(nm),
+      "\" tramp ",
+      al_str(st),
+      xaCat5(" ", al_str(en), " \"", sh, "\")\n")
+    ) : (al_eq(kd, sym("rt")) ? xaCat5(
+      "    (rt \"",
+      xaJsonEscStr(nm),
+      "\" tmpl ",
+      al_str(st),
+      xaCat5(" ", al_str(en), (al_truthy(ex) ? " t \"" : " nil \""), sh, xaCat3("\"", es, ")\n"))
+    ) : xaCat5(
+      "    (user \"",
+      xaJsonEscStr(nm),
+      "\" \"",
+      xaJsonEscStr((stringp(ex) ? ex : nm)),
+      xaCat5("\" ", al_str(st), " ", al_str(en), xaCat5(" \"", sh, "\"", es, ")\n"))
+    )));
+    return xaM4bFmtItems(tail(items), edgesM, cons(line, acc));
+  }
+}
+
+/**
+ * Format the complete `(rt-air-v1 ...)` section from a linked-image context vector:
+ * `#('rt-air-ctx elf tbl codeend dataoff datasz dmemsz bclo-refs jit-syms rtdata udata bsssize raw-items core-roots err-roots static-roots codeacc)`.
+ */
+export function xaM4bBuildRtAirV1(ctx: unknown): unknown {
+  const vbase = 4194304n;
+  const elf = al_at(ctx, 1n);
+  const tbl = al_at(ctx, 2n);
+  const codeend = al_at(ctx, 3n);
+  const dataoff = al_at(ctx, 4n);
+  const datasz = al_at(ctx, 5n);
+  const dmemsz = al_at(ctx, 6n);
+  const bcloRefs = al_at(ctx, 7n);
+  const jitSyms = al_at(ctx, 8n);
+  const rtdata = al_at(ctx, 9n);
+  const udata = al_at(ctx, 10n);
+  const bsssize = al_at(ctx, 11n);
+  const rawItems = al_at(ctx, 12n);
+  const coreRoots = al_at(ctx, 13n);
+  const errRoots = al_at(ctx, 14n);
+  const staticRoots = al_at(ctx, 15n);
+  const codeacc = ((al_len(ctx) > 16n) ? al_at(ctx, 16n) : null);
+  const userIrs = ((al_len(ctx) > 17n) ? al_at(ctx, 17n) : null);
+  const initArgs = ((al_len(ctx) > 18n) ? al_at(ctx, 18n) : null);
+  const datavaddr = al_wrap((vbase + dataoff));
+  const entry = xaLookupLabel("_start", tbl);
+  const sorted = xaM4bSortItems(rawItems, null);
+  const items = xaM4bFinalizeItems(sorted, elf, vbase, al_wrap((vbase + codeend)), null);
+  const itemsV = xaAirListToVec(items);
+  const edgesM0 = xaM4bCollectCodeEdges(codeacc, elf, vbase, itemsV, al_len(itemsV), tbl, new Map());
+  const edgesM1 = xaM4bCollectUserEdges(userIrs, itemsV, al_len(itemsV), tbl, edgesM0);
+  const edgesM = xaM4bCollectRtSelfCalls(items, elf, vbase, edgesM1);
+  const dobjs = xaM4bDataObjsFromParts(rtdata, udata, bsssize, datavaddr);
+  const drefs = xaM4bScanDrefsLoop(elf, dataoff, datavaddr, 0n, (datasz & -8n), itemsV, al_len(itemsV), vbase, codeend, null);
+  return xaCat5(
+    xaCat5(
+      "\n(rt-air-v1\n  (vbase 4194304)\n  (code-end ",
+      al_str(codeend),
+      ")\n  (data-off ",
+      al_str(dataoff),
+      xaCat5(
+        ")\n  (data-filesz ",
+        al_str(datasz),
+        ")\n  (data-memsz ",
+        al_str(dmemsz),
+        xaCat3(")\n  (entry ", al_str(entry), ")\n")
+      )
+    ),
+    xaCat5(
+      "  (data-args (",
+      xaM4bFmtStrs(bcloRefs, null),
+      ") (",
+      xaM4bFmtStrs(jitSyms, null),
+      xaCat3("))\n  ", formatSexp(cons(sym("init-args"), initArgs)), "\n")
+    ),
+    xaCat3(
+      "  (data-objs",
+      xaM4bFmtDataObjs(dobjs, null),
+      xaCat5(
+        "  (roots (core",
+        xaM4bFmtStrs(coreRoots, null),
+        ") (err",
+        xaM4bFmtStrs(errRoots, null),
+        xaCat3(") (static", xaM4bFmtStrs(staticRoots, null), "))\n")
+      )
+    ),
+    xaCat3("  (drefs", xaM4bFmtDrefs(drefs, null), "  (items\n"),
+    xaCat3(xaM4bFmtItems(items, edgesM, null), ")\n", "")
+  );
+}
+
+/** Add zero-byte label aliases `(orig -> alt-va)` to `tbl` for any compact alternative kept in place of `orig`. */
+export function xaM4bApplyZeroStubLbls(alts: unknown, tbl: unknown): unknown {
+  if ((alts === null)) {
+    return tbl;
+  } else {
+    const edge = head(alts);
+    const orig = head(edge);
+    const alt = tail(edge);
+    const va = (numberp(xaLblGetVal(orig, tbl)) ? null : xaLblGetVal(alt, tbl));
+    return xaM4bApplyZeroStubLbls(tail(alts), (numberp(va) ? xaLblPut(orig, va, tbl) : tbl));
+  }
+}
+
+/** Populate label table `tbl` from a list of `(name va)` pairs, rejecting duplicate names. */
+// local
+function xaM4bLblPairsToTbl(ps: unknown, tbl: unknown): unknown {
+  if ((ps === null)) {
+    return xaM4bApplyZeroStubLbls(xaAirRtZeroStubAlts(), tbl);
+  } else {
+    const p = head(ps);
+    const nm = nth(0n, p);
+    if (numberp(xaLblGetVal(nm, tbl))) {
+      throw new Error(("duplicate label in grounding table: " + nm));
+    } else {
+      return xaM4bLblPairsToTbl(tail(ps), xaLblPut(nm, nth(1n, p), tbl));
+    }
+  }
+}
+
+/** Reject raw-byte/data emission ops (`46..49`, `191`) or malformed instructions in USER-MIR before re-encoding. */
+// local
+function xaM4bUserIrSafeP(insts: unknown): unknown {
+  if ((insts === null)) {
+    return true;
+  } else if ((!pairp(insts))) {
+    return null;
+  } else {
+    const ins = head(insts);
+    if ((!(pairp(ins) && numberp(head(ins))))) {
+      return null;
+    } else {
+      const op = head(ins);
+      if ((((op >= 46n) && (op <= 49n)) || (op === 191n))) {
+        return null;
+      } else {
+        return xaM4bUserIrSafeP(tail(insts));
+      }
+    }
+  }
+}
+
+/** Merge local/re-encoded label entries from `src` over `dst` without mutating `dst`. */
+// local
+function xaM4bMergeTblLoop(ks: unknown, src: unknown, dst: unknown): unknown {
+  if ((ks === null)) {
+    return dst;
+  } else {
+    const k = head(ks);
+    return xaM4bMergeTblLoop(tail(ks), src, xaLblPut(k, (src.get(k) ?? null), dst));
+  }
+}
+
+/** Merge all label bindings in `src` onto `dst`. */
+// local
+function xaM4bMergeTbl(src: unknown, dst: unknown): unknown {
+  return xaM4bMergeTblLoop(mapKeys(src), src, dst);
+}
+
+/**
+ * Re-encode each `(flbl insts)` user function using the trusted encoder at its VA from `tbl`,
+ * rejecting raw-emission ops and returning `((flbl start-va reenc-len reenc-sha256) ... . ref-m)`.
+ */
+// local
+function xaM4bReencodeUserLoop(ufns: unknown, vbase: unknown, tbl: unknown, refM: unknown, acc: unknown): unknown {
+  if ((ufns === null)) {
+    return cons(reverse(acc), refM);
+  } else {
+    const u = head(ufns);
+    const flbl = nth(0n, u);
+    const insts = nth(1n, u);
+    const st = xaLblGetVal(flbl, tbl);
+    if ((!numberp(st))) {
+      throw new Error(("unknown user function label in re-encode: " + flbl));
+    } else if ((!al_truthy(xaM4bUserIrSafeP(insts)))) {
+      throw new Error(("forbidden raw-byte/align op in USER-MIR: " + flbl));
+    } else {
+      const pos0 = al_wrap((st - vbase));
+      const st1 = xaStreamAddFnIr(insts, vbase, [pos0, new Map(), null]);
+      const endOff = nth(0n, st1);
+      const tbl1 = xaM4bMergeTbl(nth(1n, st1), tbl);
+      const refM1 = xaAirM4bCollectCodeaccLbls(nth(2n, st1), refM);
+      const chunks = xaStreamResolveLoop(nth(2n, st1), tbl1, null);
+      const bs = xaChunksToBytes(chunks);
+      const sh = xaM4bSha256Hex(bs);
+      return xaM4bReencodeUserLoop(tail(ufns), vbase, tbl, refM1, cons([flbl, st, al_wrap((endOff - pos0)), sh], acc));
+    }
+  }
+}
+
+/** Collect generator event label names (`$ID:STR` -> `xstr_ID`, `'ID:F64` -> `xq_ID`, `&ID:PFX` -> `PFX<id>`) into `ev`. */
+// local
+function xaM4bTmplScanEvents(lut: unknown, s: unknown, i: unknown, end: unknown, dict_2: unknown, ev: unknown): unknown {
+  const c = ((i < end) ? al_at(s, i) : 0n);
+  if ((!((c === 36n) || (c === 39n) || (c === 38n)))) {
+    return cons(i, ev);
+  } else {
+    const j = xaAirM4bTmplTokEnd(s, i, end);
+    const colon = stringFind(s, ":", i);
+    const idS = (((colon > i) && (colon < j)) ? al_sub(s, al_wrap((i + 1n)), colon) : "");
+    const pfx = ((c === 36n) ? "xstr_" : ((c === 39n) ? "xq_" : ((al_wrap((j - colon)) === 3n) ? al_at(dict_2, xaAirM4bTmplIdx(lut, s, al_wrap((colon + 1n)))) : xaAirM4bTmplCorrupt())));
+    return xaM4bTmplScanEvents(lut, s, al_wrap((j + 1n)), end, dict_2, mapPut(ev, (pfx + idS), true));
+  }
+}
+
+/** Skip all consecutive space-delimited tokens starting with byte `ch` (used for `%` bclos and `.` static data). */
+// local
+function xaM4bTmplSkipKind(s: unknown, i: unknown, end: unknown, ch: unknown): unknown {
+  if (((i >= end) || (!(al_at(s, i) === ch)))) {
+    return i;
+  } else {
+    return xaM4bTmplSkipKind(s, al_wrap((xaAirM4bTmplTokEnd(s, i, end) + 1n)), end, ch);
+  }
+}
+
+/** Scan `!LBLOFF` routine-local label definitions into `ltbl` (`lbl -> st + off`). */
+// local
+function xaM4bTmplScanDefs(lut: unknown, s: unknown, i: unknown, end: unknown, dict_2: unknown, st: unknown, ltbl: unknown): unknown {
+  if (((i >= end) || (!(al_at(s, i) === 33n)))) {
+    return cons(i, ltbl);
+  } else {
+    const j = xaAirM4bTmplTokEnd(s, i, end);
+    const lbl = al_at(dict_2, xaAirM4bTmplIdx(lut, s, al_wrap((i + 1n))));
+    const off = xaAirM4bTmplNum(s, al_wrap((i + 3n)), j);
+    return xaM4bTmplScanDefs(lut, s, al_wrap((j + 1n)), end, dict_2, st, mapPut(ltbl, lbl, al_wrap((st + off))));
+  }
+}
+
+/**
+ * Re-encode a template record's `CODE` tokens at `st`, resolving local and global `@LBL` rel32s against `ltbl`/`tbl`,
+ * recording open 4-byte offsets (zeroed in the hash) for event-allocated data labels, and collecting global label refs.
+ */
+// local
+function xaM4bTmplReencCode(lut: unknown, s: unknown, i: unknown, end: unknown, sub: unknown, st: unknown, pos: unknown, ltbl: unknown, ev: unknown, tbl: unknown, refM: unknown, acc: unknown, opens: unknown): unknown {
+  if ((i >= end)) {
+    return [pos, acc, opens, refM];
+  } else {
+    const j = xaAirM4bTmplTokEnd(s, i, end);
+    const c = al_at(s, i);
+    if ((c === 64n)) {
+      if ((!(al_wrap((j - i)) === 3n))) {
+        return xaAirM4bTmplCorrupt();
+      } else {
+        const lbl = al_at(al_at(sub, 1n), xaAirM4bTmplIdx(lut, s, al_wrap((i + 1n))));
+        const next = al_wrap((pos + 4n));
+        const lva = (ltbl.get(lbl) ?? null);
+        if (numberp(lva)) {
+          const rel = al_wrap((lva - al_wrap((st + next))));
+          return xaM4bTmplReencCode(lut, s, al_wrap((j + 1n)), end, sub, st, next, ltbl, ev, tbl, refM, cons((288230376151711744n | (rel & 4294967295n)), acc), opens);
+        } else if ((!ev.has(lbl))) {
+          const gva = xaLblGetVal(lbl, tbl);
+          if ((!numberp(gva))) {
+            throw new Error(("unknown label in rt template re-encode: " + lbl));
+          } else {
+            const rel = al_wrap((gva - al_wrap((st + next))));
+            return xaM4bTmplReencCode(lut, s, al_wrap((j + 1n)), end, sub, st, next, ltbl, ev, tbl, xaSbPut(lbl, true, refM), cons((288230376151711744n | (rel & 4294967295n)), acc), opens);
+          }
+        } else {
+          return xaM4bTmplReencCode(lut, s, al_wrap((j + 1n)), end, sub, st, next, ltbl, ev, tbl, refM, cons(288230376151711744n, acc), cons(pos, opens));
+        }
+      }
+    } else if ((c === 35n)) {
+      if ((!(al_wrap((j - i)) === 3n))) {
+        return xaAirM4bTmplCorrupt();
+      } else {
+        const piece = al_at(al_at(sub, 2n), xaAirM4bTmplIdx(lut, s, al_wrap((i + 1n))));
+        return xaM4bTmplReencCode(lut, s, al_wrap((j + 1n)), end, sub, st, al_wrap((pos + head(piece))), ltbl, ev, tbl, refM, xaRevPrepend(tail(piece), acc), opens);
+      }
+    } else {
+      return xaM4bTmplReencCode(lut, s, al_wrap((j + 1n)), end, sub, st, al_wrap((pos + xaAirM4bTmplRunLen(i, j))), ltbl, ev, tbl, refM, xaAirM4bTmplRun(lut, s, i, j, acc), opens);
+    }
+  }
+}
+
+/** Re-encode one `rt` item `(nm st)` from the trusted x86-64 template shards, returning `((nm len sha256 open-offs) . ref-m)`. */
+// local
+function xaM4bReencodeRtOne(index: unknown, o2P: unknown, nm: unknown, st: unknown, tbl: unknown, refM: unknown): unknown {
+  const o1 = xaSbGetVal(nm, al_at(index, 3n));
+  const o2 = (al_truthy(o2P) ? xaSbGetVal(nm, al_at(index, 5n)) : null);
+  const start = ((o2 === null) ? o1 : o2);
+  if ((start === null)) {
+    throw new Error(("rt item missing from trusted x86-64 template shards: " + nm));
+  } else {
+    const sub = al_at(al_at(index, 0n), (start & 15n));
+    const s = al_at(sub, 0n);
+    const dict_2 = al_at(sub, 1n);
+    const lut = al_at(index, 4n);
+    const off = (start >> 4n);
+    const end = stringFind(s, "\n", off);
+    const hend = xaAirM4bTmplTokEnd(s, al_wrap((off + 3n)), end);
+    const i1 = xaAirM4bTmplSkipDeps(s, al_wrap((hend + 1n)), end);
+    const evr = xaM4bTmplScanEvents(lut, s, i1, end, dict_2, new Map());
+    const i3 = xaM4bTmplSkipKind(s, head(evr), end, 37n);
+    const dfr = xaM4bTmplScanDefs(lut, s, i3, end, dict_2, st, new Map());
+    const i5 = xaM4bTmplSkipKind(s, head(dfr), end, 46n);
+    const cr = xaM4bTmplReencCode(lut, s, i5, end, sub, st, 0n, tail(dfr), tail(evr), tbl, refM, null, null);
+    const bs = xaChunksToBytes(reverse(nth(1n, cr)));
+    return cons([nm, nth(0n, cr), xaM4bSha256Hex(bs), reverse(nth(2n, cr))], nth(3n, cr));
+  }
+}
+
+/** Re-encode every `rt` item `(nm st)` from the trusted template shards, returning `(entries . ref-m)`. */
+// local
+function xaM4bReencodeRtLoop(rtItems: unknown, index: unknown, o2P: unknown, tbl: unknown, refM: unknown, acc: unknown): unknown {
+  if ((rtItems === null)) {
+    return cons(reverse(acc), refM);
+  } else {
+    const it = head(rtItems);
+    const pr = xaM4bReencodeRtOne(index, o2P, nth(0n, it), nth(1n, it), tbl, refM);
+    return xaM4bReencodeRtLoop(tail(rtItems), index, o2P, tbl, tail(pr), cons(head(pr), acc));
+  }
+}
+
+/** Build kept runtime routine name set map from `rt-items` (`((nm st) ...)`). */
+// local
+function xaM4bRtKeptMap(rtItems: unknown, m: unknown): unknown {
+  if ((rtItems === null)) {
+    return m;
+  } else {
+    return xaM4bRtKeptMap(tail(rtItems), mapPut(m, nth(0n, head(rtItems)), true));
+  }
+}
+
+/** Extract `(stub-name stub-va)` pairs for every top-level label in `ir` from `tbl1`. */
+// local
+function xaM4bCollectStubVas(ir: unknown, tbl1: unknown, seen: unknown, acc: unknown): unknown {
+  if ((ir === null)) {
+    return reverse(acc);
+  } else {
+    const ins = head(ir);
+    if ((pairp(ins) && (head(ins) === 0n) && stringp(nth(1n, ins)))) {
+      const nm = nth(1n, ins);
+      if ((seen.has(nm) || al_truthy(stringEqAt(nm, 0n, ".")))) {
+        return xaM4bCollectStubVas(tail(ir), tbl1, seen, acc);
+      } else {
+        const va = xaLblGetVal(nm, tbl1);
+        return xaM4bCollectStubVas(tail(ir), tbl1, mapPut(seen, nm, true), (numberp(va) ? cons([nm, va], acc) : acc));
+      }
+    } else {
+      return xaM4bCollectStubVas(tail(ir), tbl1, seen, acc);
+    }
+  }
+}
+
+/**
+ * Regenerate the contiguous trampoline + non-JIT stub prefix from `(xa-elf-code-off)` using the trusted generators
+ * and resolve against `tbl`, returning `((tramp-len tramp-sha256 stub-vas) . ref-m)`.
+ */
+// local
+function xaM4bPinStubs(cliMainP: unknown, rtItems: unknown, tbl: unknown, vbase: unknown, refM: unknown): unknown {
+  const rtKept = xaM4bRtKeptMap(rtItems, new Map());
+  const trampIr = xaAirM4bTrampolineIrOpts(cliMainP);
+  const stubIr = xaAirM4bNonjitStubsIr(rtKept);
+  const code0 = xaElfCodeOff();
+  const sst0 = [code0, new Map(), null];
+  const sst1a = xaStreamAddIr(trampIr, vbase, sst0);
+  const sst1 = ((stubIr === null) ? sst1a : xaStreamAddIr(stubIr, vbase, sst1a));
+  const tbl1 = xaM4bMergeTbl(nth(1n, sst1), tbl);
+  const refM1 = xaAirM4bCollectCodeaccLbls(nth(2n, sst1), refM);
+  const chunks = xaStreamResolveLoop(nth(2n, sst1), tbl1, null);
+  const bs = xaChunksToBytes(chunks);
+  const s0 = xaM4bCollectStubVas(trampIr, tbl1, new Map(), null);
+  const s1 = xaM4bCollectStubVas(stubIr, tbl1, new Map(), null);
+  return cons([al_wrap((nth(0n, sst1) - code0)), xaM4bSha256Hex(bs), xaAppendFast(s0, s1)], refM1);
+}
+
+/** Convert `(lbl . off)` pairs from `xa-rt-bss-split` into `(lbl off)` lists for S-expression serialization. */
+// local
+function xaM4bBssPairsToLists(ps: unknown, acc: unknown): unknown {
+  if ((ps === null)) {
+    return reverse(acc);
+  } else {
+    return xaM4bBssPairsToLists(tail(ps), cons([head(head(ps)), tail(head(ps))], acc));
+  }
+}
+
+/** Validate that `ps` is a proper list of `(id . str)` pairs with non-negative integer ids and string values. */
+// local
+function xaM4bInitPairsOkP(ps: unknown): unknown {
+  if ((ps === null)) {
+    return true;
+  } else if ((!pairp(ps))) {
+    return null;
+  } else if ((pairp(head(ps)) &&
+    numberp(head(head(ps))) &&
+    (head(head(ps)) >= 0n) &&
+    stringp(tail(head(ps))))) {
+    return xaM4bInitPairsOkP(tail(ps));
+  } else {
+    return null;
+  }
+}
+
+/** Validate that `qs` is a proper list of `(qid . qval)` pairs with non-negative integer ids. */
+// local
+function xaM4bInitQuosOkP(qs: unknown): unknown {
+  if ((qs === null)) {
+    return true;
+  } else if ((!pairp(qs))) {
+    return null;
+  } else if ((pairp(head(qs)) && numberp(head(head(qs))) && (head(head(qs)) >= 0n))) {
+    return xaM4bInitQuosOkP(tail(qs));
+  } else {
+    return null;
+  }
+}
+
+/** Build a `str -> id` lookup map from validated `(id . str)` pairs. */
+// local
+function xaM4bInitPairsToMap(ps: unknown, m: unknown): unknown {
+  if ((ps === null)) {
+    return m;
+  } else {
+    return xaM4bInitPairsToMap(tail(ps), mapPut(m, tail(head(ps)), head(head(ps))));
+  }
+}
+
+/** True when `ufns` contains a verified user function with label `flbl`. */
+// local
+function xaM4bUfnHasP(ufns: unknown, flbl: unknown): unknown {
+  if ((ufns === null)) {
+    return null;
+  } else if (al_equal(nth(0n, head(ufns)), flbl)) {
+    return true;
+  } else {
+    return xaM4bUfnHasP(tail(ufns), flbl);
+  }
+}
+
+/**
+ * Regenerate `xa_init_program` bytes from validated `init-args` using the trusted init generator and resolve against `tbl`.
+ * Returns `((init-va init-len init-sha256) . ref-m)`.
+ */
+// local
+function xaM4bPinInit(initArgs: unknown, ufns: unknown, o2P: unknown, tbl: unknown, vbase: unknown, refM: unknown): unknown {
+  if ((!(pairp(initArgs) && (xaListLen(initArgs) === 7n)))) {
+    throw new Error("malformed init-args for xa_init_program regeneration");
+  } else {
+    const xcmid = nth(0n, initArgs);
+    const topFn = nth(1n, initArgs);
+    const hasTop = nth(2n, initArgs);
+    const symord = nth(3n, initArgs);
+    const bigord = nth(4n, initArgs);
+    const strord = nth(5n, initArgs);
+    const quos = nth(6n, initArgs);
+    const initVa = xaLblGetVal("xa_init_program", tbl);
+    if ((!numberp(initVa))) {
+      throw new Error("missing xa_init_program label in grounding table");
+    } else if ((!(numberp(xcmid) &&
+      (xcmid >= 0n) &&
+      stringp(topFn) &&
+      ((hasTop === null) || al_eq(hasTop, true))))) {
+      throw new Error("invalid init-args header fields");
+    } else if ((al_truthy(hasTop) && (!(al_truthy(xaM4bUfnHasP(ufns, ("xfn_" + topFn))))))) {
+      throw new Error(("init-args top-fn is not a verified user function: " + topFn));
+    } else if ((!(al_truthy(xaM4bInitPairsOkP(symord)) &&
+      al_truthy(xaM4bInitPairsOkP(bigord)) &&
+      al_truthy(xaM4bInitPairsOkP(strord)) &&
+      al_truthy(xaM4bInitQuosOkP(quos))))) {
+      throw new Error("malformed init-args literal/quote tables");
+    } else {
+      const cmodInit = makeXaCmod(
+        null,
+        null,
+        xcmid,
+        new Map(),
+        null,
+        new Map(),
+        null,
+        (al_truthy(hasTop) ? [true] : null),
+        new Map(),
+        xaM4bInitPairsToMap(symord, new Map()),
+        reverse(symord),
+        xaM4bInitPairsToMap(strord, new Map()),
+        reverse(strord),
+        xaM4bInitPairsToMap(bigord, new Map()),
+        reverse(bigord),
+        reverse(quos),
+        null,
+        new Map(),
+        new Map(),
+        null,
+        new Map(),
+        null,
+        "",
+        null,
+        o2P,
+        null,
+        null
+      );
+      const pos0 = al_wrap((initVa - vbase));
+      const res = xaAirM4bCompileInitProgram(cmodInit, topFn, [pos0, new Map(), null]);
+      const sst1 = tail(res);
+      const tbl1 = xaM4bMergeTbl(nth(1n, sst1), tbl);
+      const refM1 = xaAirM4bCollectCodeaccLbls(nth(2n, sst1), refM);
+      const chunks = xaStreamResolveLoop(nth(2n, sst1), tbl1, null);
+      const bs = xaChunksToBytes(chunks);
+      return cons([initVa, al_wrap((nth(0n, sst1) - pos0)), xaM4bSha256Hex(bs)], refM1);
+    }
+  }
+}
+
+/**
+ * Trusted verifier grounding entrypoint: independently rebuilds runtime `data-objs`, file-backed runtime data bytes,
+ * relocated BSS, trampoline/stub prefix, `xa_init_program`, template-backed `rt` items, roots/fpre, and user `MACH-INSTS`.
+ */
+export function xaM4bVerifyGrounding(req: unknown): unknown {
+  const bcloRefs = nth(0n, req);
+  const jitSyms = nth(1n, req);
+  const datavaddr = nth(2n, req);
+  const vbase = nth(3n, req);
+  const lblPairs = nth(4n, req);
+  const ufns = nth(5n, req);
+  const rtItems = nth(6n, req);
+  const opts = nth(7n, req);
+  const initArgs = nth(8n, req);
+  const o2P = nth(0n, opts);
+  const cliMainP = nth(1n, opts);
+  const coreRoots = xaAirRtShakeCoreRoots();
+  const errRoots = xaAirM4bTmplErrRoots(coreRoots, null);
+  const fpreNames = mapKeys(xaBeX64FpxUserTable());
+  const tbl = xaM4bLblPairsToTbl(lblPairs, new Map());
+  const stubPr = xaM4bPinStubs(cliMainP, rtItems, tbl, vbase, new Map());
+  const stubPin = head(stubPr);
+  const index = xaCompTmplIndex(xaAirM4bTmplTexts());
+  const rtPr = xaM4bReencodeRtLoop(rtItems, index, o2P, tbl, tail(stubPr), null);
+  const rtReenc = head(rtPr);
+  const uPr = xaM4bReencodeUserLoop(ufns, vbase, tbl, tail(rtPr), null);
+  const reenc = head(uPr);
+  const initPr = xaM4bPinInit(initArgs, ufns, o2P, tbl, vbase, tail(uPr));
+  const initPin = head(initPr);
+  const liveLbls = tail(initPr);
+  const rtdata = xaAirM4bRtDataShaken(bcloRefs, jitSyms, liveLbls);
+  const rtSplit = xaRtBssSplit(rtdata, 0n, 49n);
+  const prd = xaPass1Data(head(rtSplit), 0n, datavaddr, new Map());
+  const rtdsz = head(tail(prd));
+  const rtFbObjs = reverse(xaM4bDataObjsWalk(head(prd), 0n, datavaddr, null, 0n, null));
+  const rtBssSize = head(tail(rtSplit));
+  const rtBssLbls = xaM4bBssPairsToLists(tail(tail(rtSplit)), null);
+  const rtFbBytes = xaChunksToBytes(reverse(xaPass2RawLoop(head(rtSplit), 0n, datavaddr, tbl, null)));
+  const rtFbSha = xaM4bSha256Hex(rtFbBytes);
+  return [
+    rtFbObjs,
+    rtdsz,
+    rtBssSize,
+    rtBssLbls,
+    coreRoots,
+    errRoots,
+    fpreNames,
+    reenc,
+    rtFbSha,
+    stubPin,
+    rtReenc,
+    initPin
+  ];
 }
 

@@ -1,0 +1,528 @@
+;;; tests/web/w8_brotli_pure_test.aln -- Pure RFC 7932 Brotli decoder, transforms, aux caps, and br wiring suite
+;;; Runs under --caps none --strict-types at -O2, -O1, and --gc-size 65536.
+
+(import result :as res)
+(import crypto :as c)
+(import brotli :as br)
+(import brotli_dict :as bd)
+(import brotli_xform :as bx)
+(import web.types :as wt)
+(import web.http_cond :as hc)
+(import web.static_bundle :as sb)
+(import web.compress_static :as cstat)
+(import web.compress_req :as creq)
+
+;; Fail immediately with a descriptive label on any assertion failure.
+(def- chk ((label str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " label))))
+
+;; Decode one ASCII hex nibble (0..15).
+(def- hex-nib ((b i64)) -> i64
+  (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+        ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+        (t 0)))
+
+;; Decode lowercase hex string s into raw bytes.
+(def- hex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((hi (hex-nib (byte s i))) (lo (hex-nib (byte s (fx+ i 1)))))
+      (hex-loop s (fx+ i 2) n (strbuf-push-byte! sb (fxor (fxshl hi 4) lo))))))
+
+;; Convert lowercase hex fixture string into raw byte string.
+(def- hx ((s str)) -> str (hex-loop s 0 (len s) (strbuf-new (fxshr (len s) 1))))
+
+;; Repeat string s k times into a flat string.
+(def- rep-str-loop ((s str) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (rep-str-loop s (fx- k 1) (strbuf-push-str! sb s))))
+
+;; Repeat string s k times.
+(def- rep-str ((s str) (k i64)) -> str (rep-str-loop s k (strbuf-new (fx* (len s) k))))
+
+;; Reference-encoded 1,740-byte payload for static and request br tests.
+(def- sample-plain () -> str
+  (rep-str "AlienWeb Wave 8 pure RFC 7932 Brotli static and request body compression test payload! " 20))
+
+;; Reference-encoded q=11 Brotli bytes of sample-plain.
+(def- sample-br () -> str
+  (hx (cat "17cb0620c4f296ea7da804446cd61599edc36f3fccbe800d38705a029c701a0006e76163ecbc40e8"
+           "792ab20aefc16b0d4d54d0d95b4548dea1bc632af8271415e0dacab0c077fe2a7f914006")))
+
+;; Verify dictionary and transform-table SHA-256 self-checks and transform UTF-8/omit edge cases.
+(def- test-dict-and-xforms ((d br/BrotliDict)) -> bool
+  (let* ((dbytes (bd/brotli-dict-bytes d))
+         (xok (match (bx/brotli-xform-check bd/brotli-dict-check-digest) ((res/Ok v) v) (_ nil)))
+         (t0 (bx/brotli-xform-apply "testing" 0))
+         (t4 (bx/brotli-xform-apply "testing" 4))
+         (t44 (bx/brotli-xform-apply "testing" 44))
+         (t54 (bx/brotli-xform-apply "time" 54))
+         (t64 (bx/brotli-xform-apply "time" 64))
+         (t102 (bx/brotli-xform-apply "time" 102))
+         (t120 (bx/brotli-xform-apply "testing" 120))
+         (t-oob (bx/brotli-xform-apply "testing" 121))
+         (utf2 (bx/brotli-xform-apply (cat (bytes-byte 195) (bytes-byte 169) "abc") 9))
+         (utf3 (bx/brotli-xform-apply (cat (bytes-byte 225) (bytes-byte 131) (bytes-byte 144) "xy") 44)))
+    (and (chk "dict len 122784" (fx= (len dbytes) 122784))
+         (chk "dict sha256 pinned" (equal (c/sha256-hex dbytes) (bd/brotli-dict-expected-sha256-hex)))
+         (chk "xform canonical sha256 pinned" xok)
+         (chk "xform count 121" (fx= (bx/brotli-xform-count) 121))
+         (chk "xform 0 identity" (equal t0 (res/Ok "testing")))
+         (chk "xform 4 ucfirst+sp" (equal t4 (res/Ok "Testing ")))
+         (chk "xform 44 ucall" (equal t44 (res/Ok "TESTING")))
+         (chk "xform 54 omit-first-9 on 4B" (equal t54 (res/Ok "")))
+         (chk "xform 64 omit-last-9 on 4B" (equal t64 (res/Ok "")))
+         (chk "xform 102 nbsp prefix" (equal t102 (res/Ok (cat (bytes-byte 194) (bytes-byte 160) "time"))))
+         (chk "xform 120 last id" (equal t120 (res/Ok " Testing='")))
+         (chk "xform 121 rejected" (match t-oob ((res/Err _) t) (_ nil)))
+         (chk "xform utf8 2B uppercase" (equal utf2 (res/Ok (cat (bytes-byte 195) (bytes-byte 137) "abc"))))
+         (chk "xform utf8 3B uppercase-all" (equal utf3 (res/Ok (cat (bytes-byte 225) (bytes-byte 131) (bytes-byte 149) "XY")))))))
+
+;; Verify all 121 transforms produce non-error results and expected prefix/suffix/length bounds on "testing".
+(def- check-all-121-xforms ((i i64)) -> bool
+  (if (fx>= i 121)
+    t
+    (match (bx/brotli-xform-apply "testing" i)
+      ((res/Err msg) (error (cat "FAIL: xform " (str i) ": " msg)))
+      ((res/Ok out)
+       (let ((pre (bx/brotli-xform-prefix i)) (suf (bx/brotli-xform-suffix i)))
+         (and (chk (cat "xform " (str i) " prefix") (string-eq-at out 0 pre))
+              (chk (cat "xform " (str i) " suffix") (string-eq-at out (fx- (len out) (len suf)) suf))
+              (check-all-121-xforms (fx+ i 1))))))))
+
+;; Verify reference-encoded English prose at qualities 0, 5, and 11 (dictionary, transforms, context modes, block switch).
+(def- test-ref-qualities ((d br/BrotliDict)) -> bool
+  (let* ((sha "c09dd0b76135c78d1a0ccee33ba8f2dc330fa30e9215f82e2080d49e53a71465")
+         (q0 (hx (cat "83bf030080aaaaaaeaffee9713839d05ccee0e667671f0c3cd0f1735553553715355315751dbfcff"
+                      "aefaf7dc5bdd33aacbdb18ee8a170b0b0b1b1bab7a99511d7cf8f06330188ce34c56d56030180c06"
+                      "8339d419918ad2281c16da49f69ee0cfd72778fc76b62ba62267c62c17be7bda1472f8821a3ca2f9"
+                      "df70b2b4f80456b0c2c046a3ca16efbc44d600f5b9fa6c3d4eae015652920cc7b6b264536e9c529c"
+                      "22f2ea51832798ec0832133813aa10662984936b20cc451261ba0992094609ac045309596a8bdef1"
+                      "011b8dead05ccdd81b84e2e7a109b56efaec3a7f99b445df5a495d33be22dbb5efccd8778e8ff1f1"
+                      "29f36f47ba01")))
+         (q5 (hx (cat "137f0700c4c853afd05f3917c00815246b7ec7b6dcf1db013e90fedaafad5a41fc52208115166160"
+                      "1610a537ccf331432ea42fc9c3e65b989dcf40e08b72f5f5006fbfffc03837fd7f708c3249b4815b"
+                      "b6c097c17700ba04dd1bd88a805530edb03ca3cf020cc803272d70bfb92332eeec02e61370401f94"
+                      "a1cf6bf09470e178872b5a3acfb5b8354d5d54eaace8f6dbfabf922edf6af219")))
+         (q11 (hx (cat "137f07008cd3a5f6b115e2d2870acfdc56aa877918fb894c05d9812ebc0fffb9e3ec19e6feeba0ad"
+                       "d516e445d009079690a437ccf3614852b4d1fc38a4beb85c1f70cc0b2bc7e6ffd0353822542ebdac"
+                       "108c6f4dd2ed8625b9d570ed101b18dd206705a9ed3aa6a0188189de9ea080372c984f282b20dc2f"
+                       "c0e532d5575685db27fa2b8919"))))
+    (and (chk "prose q0" (match (br/brotli-decompress-limits d q0 4096 16777216)
+                           ((br/BrotliOk o) (and (fx= (len o) 1920) (equal (c/sha256-hex o) sha))) (_ nil)))
+         (chk "prose q5" (match (br/brotli-decompress-limits d q5 4096 16777216)
+                           ((br/BrotliOk o) (and (fx= (len o) 1920) (equal (c/sha256-hex o) sha))) (_ nil)))
+         (chk "prose q11" (match (br/brotli-decompress-limits d q11 4096 16777216)
+                            ((br/BrotliOk o) (and (fx= (len o) 1920) (equal (c/sha256-hex o) sha))) (_ nil)))
+         (chk "sample q11" (match (br/brotli-decompress-limits d (sample-br) 2048 16777216)
+                             ((br/BrotliOk o) (equal o (sample-plain))) (_ nil))))))
+
+;; Pure LSB bit-writer for constructing exact RFC 7932 hostile and boundary Brotli bitstreams.
+(struct Bw (bb i64) (bc i64) (bytes (list i64)))
+
+;; Empty bit-writer.
+(def- bw-new () -> Bw (make-bw 0 0 nil))
+
+;; Flush complete bytes from bb/bc into bytes list.
+(def- bw-flush ((bb i64) (bc i64) (acc (list i64))) -> Bw
+  (if (fx< bc 8)
+    (make-bw bb bc acc)
+    (bw-flush (fxshr bb 8) (fx- bc 8) (cons (fxand bb 255) acc))))
+
+;; Write n bits (0 <= n <= 24) little-endian into bw.
+(def- bw-put ((w Bw) (val i64) (n i64)) -> Bw
+  (let* ((mask (fx- (fxshl 1 n) 1))
+         (bb (fxor (bw-bb w) (fxshl (fxand val mask) (bw-bc w))))
+         (bc (fx+ (bw-bc w) n)))
+    (bw-flush bb bc (bw-bytes w))))
+
+;; Repeat writing val (n bits) count times into bw.
+(def- bw-put-rep ((w Bw) (val i64) (n i64) (k i64)) -> Bw
+  (if (fx<= k 0) w (bw-put-rep (bw-put w val n) val n (fx- k 1))))
+
+;; Convert reversed byte list to string.
+(def- bytes-list->str ((xs (list i64)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (bytes-list->str (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+;; Finalize bit-writer with zero padding to byte boundary.
+(def- bw-finish ((w Bw)) -> str
+  (let* ((w1 (if (fx> (bw-bc w) 0) (bw-put w 0 (fx- 8 (bw-bc w))) w))
+         (xs (reverse (bw-bytes w1))))
+    (bytes-list->str xs (strbuf-new (len xs)))))
+
+;; Write a 1-symbol simple prefix code for symbol sym with alphabet bit width albits.
+(def- bw-simple1 ((w Bw) (sym i64) (albits i64)) -> Bw
+  (bw-put (bw-put (bw-put w 1 2) 0 2) sym albits))
+
+;; Write a minimal valid 2-symbol complex prefix code (cl[1]=1, cl[2]=1; lens[0]=1, lens[1]=1; 12 bits).
+(def- bw-complex-2sym ((w Bw)) -> Bw
+  (bw-put (bw-put (bw-put (bw-put w 0 2) 7 4) 7 4) 0 2))
+
+;; Write a valid complex prefix code using code-17 zero repeats expanding 249 zero entries + 2 symbols of len 1.
+(def- bw-complex-rep17 ((w Bw)) -> Bw
+  (let* ((w1 (bw-put w 0 2))                   ;; hskip=0
+         (w2 (bw-put w1 7 4))                 ;; cl[1]=1 (0111)
+         (w3 (bw-put-rep w2 0 2 5))           ;; cl[2,3,4,0,5]=0
+         (w4 (bw-put w3 7 4))                 ;; cl[17]=1 (0111); Kraft=0 -> sym 1=bit0, sym 17=bit1
+         (w5 (bw-put (bw-put w4 1 1) 2 3))    ;; rep17 extra=2 -> r=5 (5 zeros)
+         (w6 (bw-put (bw-put w5 1 1) 5 3))    ;; rep17 extra=5 -> r=32 (+27 zeros)
+         (w7 (bw-put (bw-put w6 1 1) 6 3)))   ;; rep17 extra=6 -> r=249 (+217 zeros)
+    (bw-put (bw-put w7 0 1) 0 1)))            ;; lens[249]=1, lens[250]=1; Kraft=0
+
+;; Repeat emitting a complex tree writer k times.
+(def- bw-rep-complex ((w Bw) (k i64) (rep17 bool)) -> Bw
+  (if (fx<= k 0) w
+    (bw-rep-complex (if rep17 (bw-complex-rep17 w) (bw-complex-2sym w)) (fx- k 1) rep17)))
+
+;; Build a valid 1-byte compressed meta-block with 1 or 256 literal trees (complex 2sym or rep17) to test work budget.
+(def- build-hostile-trees-stream ((ntrees i64) (rep17 bool)) -> str
+  (let* ((w0 (bw-put (bw-put (bw-put (bw-put (bw-put (bw-new) 0 1) 1 1) 0 1) 0 2) 0 16)) ;; WBITS=16, ISLAST=1, MLEN=1
+         (w1 (bw-put (bw-put (bw-put w0 0 1) 0 1) 0 1))                                  ;; NBLTYPES L=1, I=1, D=1
+         (w2 (bw-put (bw-put (bw-put w1 0 2) 0 4) 0 2))                                  ;; NPOSTFIX=0, NDIRECT=0, cmode=0
+         (w3 (if (fx= ntrees 1)
+               (bw-put w2 0 1)
+               (let* ((wa (bw-put (bw-put (bw-put w2 1 1) 7 3) 127 7))                   ;; NTREESL=256
+                      (wb (bw-put wa 0 1))                                               ;; RLEMAX=0
+                      (wc (bw-simple1 wb 0 8)))                                          ;; cmap-l all 0
+                 (bw-put wc 0 1))))                                                      ;; IMTF=0
+         (w4 (bw-put w3 0 1))                                                            ;; NTREESD=1
+         (w5 (bw-rep-complex w4 ntrees rep17))                                           ;; literal trees
+         (w6 (bw-simple1 w5 8 10))                                                       ;; cmd tree: sym 8 (ins=1, cpy=2)
+         (w7 (bw-simple1 w6 0 6))                                                        ;; dist tree: sym 0
+         (w8 (bw-put w7 0 1)))                                                           ;; 1 literal bit (sym 0 or 249)
+    (bw-finish w8)))
+
+;; Build a 1-byte compressed meta-block with NBLTYPESL=256, NTREESL=256, cmap=all-255, and configurable IMTF bit.
+(def- build-hostile-imtf-stream ((use-imtf bool)) -> str
+  (let* ((w0 (bw-put (bw-put (bw-put (bw-put (bw-put (bw-new) 0 1) 1 1) 0 1) 0 2) 0 16)) ;; WBITS=16, ISLAST=1, MLEN=1
+         (w1 (bw-put (bw-put (bw-put w0 1 1) 7 3) 127 7))                                ;; NBLTYPESL=256
+         (w2 (bw-put (bw-simple1 (bw-simple1 w1 0 9) 0 5) 0 2))                          ;; bt-l, bc-l, init-blen=1
+         (w3 (bw-put (bw-put w2 0 1) 0 1))                                               ;; NBLTYPES I=1, D=1
+         (w4 (bw-put-rep (bw-put (bw-put w3 0 2) 0 4) 0 2 256))                          ;; NPF=0, NDIR=0, 256 cmodes
+         (w5 (bw-put (bw-put (bw-put w4 1 1) 7 3) 127 7))                                ;; NTREESL=256
+         (w6 (bw-put (bw-simple1 (bw-put w5 0 1) 255 8) (if use-imtf 1 0) 1))            ;; cmap all 255, IMTF=use-imtf
+         (w7 (bw-put w6 0 1))                                                            ;; NTREESD=1
+         (w8 (bw-simple-n w7 256 65 8))                                                  ;; 256 1-sym lit trees ('A')
+         (w9 (bw-simple1 w8 8 10))                                                       ;; cmd tree: sym 8 (ins=1)
+         (w10 (bw-simple1 w9 0 6)))                                                      ;; dist tree: sym 0
+    (bw-finish w10)))
+
+;; Build a 1-byte-output mega-tree bomb with 256 lit + 256 cmd (alpha=704) + 256 dist complex trees.
+(def- build-mega-tree-bomb () -> str
+  (let* ((w0 (bw-put (bw-put (bw-put (bw-put (bw-put (bw-new) 0 1) 1 1) 0 1) 0 2) 0 16)) ;; WBITS=16, ISLAST=1, MLEN=1
+         (w1 (bw-put (bw-put (bw-put (bw-put w0 0 1) 1 1) 7 3) 127 7))                    ;; NBLTYPESL=1, NBLTYPESI=256
+         (w2 (bw-put (bw-simple1 (bw-simple1 w1 0 9) 0 5) 0 2))                          ;; bt-i, bc-i, init-blen=1
+         (w3 (bw-put (bw-put (bw-put (bw-put w2 0 1) 0 2) 0 4) 0 2))                     ;; NBLTYPESD=1, NPF=0, NDIR=0, cmode=0
+         (w4 (bw-put (bw-simple1 (bw-put (bw-put (bw-put (bw-put w3 1 1) 7 3) 127 7) 0 1) 0 8) 0 1)) ;; NTREESL=256
+         (w5 (bw-put (bw-simple1 (bw-put (bw-put (bw-put (bw-put w4 1 1) 7 3) 127 7) 0 1) 0 8) 0 1)) ;; NTREESD=256
+         (w6 (bw-rep-complex (bw-rep-complex (bw-rep-complex w5 256 nil) 256 nil) 256 nil)))
+    (bw-finish (bw-put w6 0 1))))
+
+;; Emit a 4-symbol simple prefix code (tree shape 1: sym0=0 has 1-bit code 0) for alphabet width albits.
+(def- bw-simple4-t1 ((w Bw) (albits i64)) -> Bw
+  (let* ((w0 (bw-put (bw-put w 1 2) 3 2)) ;; hskip=1 (simple), nsym-1=3 (4 symbols)
+         (w1 (bw-put (bw-put (bw-put (bw-put w0 0 albits) 1 albits) 2 albits) 3 albits)))
+    (bw-put w1 1 1)))
+
+;; Append one 1,024-byte compressed meta-block using either 3 complex trees or 4-sym simple trees.
+(def- bw-append-1k-meta ((w Bw) (is-last bool) (use-complex bool)) -> Bw
+  (let* ((w0 (bw-put w (if is-last 1 0) 1))
+         (w1 (if is-last (bw-put w0 0 1) w0))                                  ;; ISLASTEMPTY=0
+         (w2 (bw-put (bw-put w1 0 2) 1023 16))                                 ;; MNIBBLES=4, MLEN=1024
+         (w3 (if is-last w2 (bw-put w2 0 1)))                                  ;; ISUNCOMPRESSED=0
+         (w4 (bw-put (bw-put (bw-put (bw-put (bw-put (bw-put w3 0 1) 0 1) 0 1) 0 2) 0 4) 0 2))
+         (w5 (bw-put (bw-put w4 0 1) 0 1))                                     ;; NTREESL=1, NTREESD=1
+         (w6 (if use-complex
+               (bw-complex-2sym (bw-complex-2sym (bw-complex-2sym w5)))
+               (bw-simple1 (bw-simple4-t1 (bw-simple1 w5 65 8) 10) 0 6))))
+    ;; 512 x cmd sym 0 (1-bit code 0 -> ins=0, cpy=2, imp0 using r0=4) = 1,024 bytes
+    (bw-put-rep w6 0 16 32)))
+
+;; Append count 1,024-byte compressed meta-blocks, setting ISLAST on the final block.
+(def- bw-append-1k-loop ((w Bw) (rem i64) (use-complex bool)) -> Bw
+  (if (fx<= rem 0)
+    w
+    (bw-append-1k-loop (bw-append-1k-meta w (fx= rem 1) use-complex) (fx- rem 1) use-complex)))
+
+;; Build a 307,204-byte small-window (lgwin 10 or 11) stream with 300 1 KiB compressed meta-blocks.
+(def- build-small-win-300k ((lgwin i64) (use-complex bool)) -> str
+  (let* ((w0 (bw-put (bw-put (bw-put (bw-new) 1 1) 0 3) (fx- lgwin 8) 3))      ;; WBITS=10 or 11 (7 bits)
+         (w1 (bw-put (bw-put (bw-put (bw-put w0 0 1) 0 2) 3 16) 1 1))          ;; 4B uncompressed meta-block (27 bits)
+         (w2 (bw-put w1 0 5))                                                  ;; zero-pad to byte boundary (32 bits)
+         (w3 (bw-put (bw-put (bw-put (bw-put w2 65 8) 66 8) 67 8) 68 8)))      ;; "ABCD"
+    (bw-finish (bw-append-1k-loop w3 300 use-complex))))
+
+;; Emit k identical 1-symbol simple prefix codes.
+(def- bw-simple-n ((w Bw) (k i64) (sym i64) (albits i64)) -> Bw
+  (if (fx<= k 0) w (bw-simple-n (bw-simple1 w sym albits) (fx- k 1) sym albits)))
+
+;; Verify RFC 7932 bit-level meta-block headers, padding, MNIBBLES, distance ring, and error cases.
+(def- test-rfc-bit-conformance ((d br/BrotliDict)) -> bool
+  (and (chk "empty ok" (equal (br/brotli-decompress-limits d (hx "06") 1024 65536) (br/BrotliOk "")))
+       (chk "empty trailing" (equal (br/brotli-decompress-limits d (hx "0600") 1024 65536) (br/BrotliTrailing)))
+       (chk "empty nonzero end pad" (match (br/brotli-decompress-limits d (hx "0e") 1024 65536)
+                                      ((br/BrotliCorrupt _) t) (_ nil)))
+       ;; M1: genuine libbrotli large-window vectors (bit 7 == 0, 6-bit w in 10..30) -> BrotliUnsupported "large-window"
+       (chk "large-window lgwin=25 unsupported"
+            (equal (br/brotli-decompress-limits d (hx "111908000268656c6c6f03") 1024 16777216)
+                   (br/BrotliUnsupported "large-window")))
+       (chk "large-window lgwin=26 unsupported"
+            (equal (br/brotli-decompress-limits d (hx "111a08000268656c6c6f03") 1024 16777216)
+                   (br/BrotliUnsupported "large-window")))
+       (chk "large-window lgwin=30 unsupported"
+            (equal (br/brotli-decompress-limits d (hx "111e08000268656c6c6f03") 1024 16777216)
+                   (br/BrotliUnsupported "large-window")))
+       (chk "large-window lgwin=20 header unsupported"
+            (equal (br/brotli-decompress-limits d (hx "11d4") 1024 16777216)
+                   (br/BrotliUnsupported "large-window")))
+       (chk "large-window lgwin=25 alt meta bits unsupported"
+            (equal (br/brotli-decompress-limits d (hx "115906") 1024 16777216)
+                   (br/BrotliUnsupported "large-window")))
+       ;; M1: reserved bit 7 == 1 (916c, 9119...) and out-of-range 6-bit w (9, 31) -> BrotliCorrupt
+       (chk "reserved-bit-set 916c corrupt"
+            (match (br/brotli-decompress-limits d (hx "916c") 1024 16777216)
+              ((br/BrotliCorrupt _) t) (_ nil)))
+       (chk "reserved-bit-set 9119 corrupt"
+            (match (br/brotli-decompress-limits d (hx "911908000268656c6c6f03") 1024 16777216)
+              ((br/BrotliCorrupt _) t) (_ nil)))
+       (chk "large-window w=9 corrupt"
+            (match (br/brotli-decompress-limits d (hx "11c9") 1024 16777216)
+              ((br/BrotliCorrupt _) t) (_ nil)))
+       (chk "large-window w=31 corrupt"
+            (match (br/brotli-decompress-limits d (hx "11df") 1024 16777216)
+              ((br/BrotliCorrupt _) t) (_ nil)))
+       (chk "metadata ok" (equal (br/brotli-decompress-limits d (hx "2c0158595a03") 1024 65536) (br/BrotliOk "")))
+       ;; RFC 7932 §10: an ISLAST metadata meta-block ends the stream, as in the reference decoder.
+       (chk "metadata in last ok" (equal (br/brotli-decompress-limits d (hx "1a") 1024 65536) (br/BrotliOk "")))
+       (chk "uncompressed then metadata in last" (equal (br/brotli-decompress-limits d (hx "20001078797a2d0000") 1024 65536)
+                                                   (br/BrotliOk "xyz")))
+       (chk "metadata in last trailing" (equal (br/brotli-decompress-limits d (hx "1a00") 1024 65536) (br/BrotliTrailing)))
+       ;; RFC 7932 §3.5: complex data-code lengths must fill the Kraft space; one symbol needs the simple form.
+       (chk "simple 1-symbol literal ok" (equal (br/brotli-decompress-limits d (hx "020000004450201000") 1024 65536)
+                                           (br/BrotliOk "A")))
+       (chk "complex 1-symbol literal corrupt" (match (br/brotli-decompress-limits d (hx "0200000070005cb7e90b040200") 1024 65536)
+                                                 ((br/BrotliCorrupt _) t) (_ nil)))
+       ;; A 3-tree literal context map coded with inverse move-to-front (nontrivial moves), decoded in place.
+       (chk "imtf 3-tree context map" (equal (br/brotli-decompress-limits d (hx (cat "e20400004319ffffffffffffff7ff8ddb394d5e8bdf7de7bb70f5bbf87fad9af1fdf7befbdf7de7bcfbfffb9bf9b7efe"
+                                                    "f6bdf7de7befbdf778efbdf7de7bf3de7befbdf7de7befbdf7de7befbdf7de7befbdf7f6e3bbf7de7befbd37dfbdf79e"
+                                                    "881c03000000b0dafed7074801d8ff5fffefefeb2ae7bdfe938efe96ae2b771a")) 1024 65536)
+                                             (br/BrotliOk "aZYYY!ZcZYaYc!ccY!bY!!!c!bYcZXbcYaYb!cYc")))
+       (chk "metadata reserved bit corrupt" (match (br/brotli-decompress-limits d (hx "1c03") 1024 65536)
+                                              ((br/BrotliCorrupt _) t) (_ nil)))
+       (chk "metadata non-shortest corrupt" (match (br/brotli-decompress-limits d (hx "cc020031323334353603") 1024 65536)
+                                              ((br/BrotliCorrupt _) t) (_ nil)))
+       (chk "mlen non-shortest corrupt" (match (br/brotli-decompress-limits d (hx "340000014142434403") 1024 65536)
+                                          ((br/BrotliCorrupt _) t) (_ nil)))
+       (chk "uncompressed ok" (equal (br/brotli-decompress-limits d (hx "40001048656c6c6f03") 1024 65536)
+                                (br/BrotliOk "Hello")))
+       (chk "uncompressed nonzero pad corrupt" (match (br/brotli-decompress-limits d (hx "40003048656c6c6f03") 1024 65536)
+                                                 ((br/BrotliCorrupt _) t) (_ nil)))
+       (chk "cross-meta overlapping + stream-wide distance ring"
+            (equal (br/brotli-decompress-limits d (hx "300010414243442800000422280889480c000080080a010200") 1024 65536)
+                   (br/BrotliOk "ABCDCDCDCDCDCD")))
+       (chk "non-positive distance rejected"
+            (match (br/brotli-decompress-limits d (hx "300010414243442800000422280889480c000080080a410201") 1024 65536)
+              ((br/BrotliCorrupt _) t) (_ nil)))
+       (chk "empty input corrupt" (match (br/brotli-decompress-limits d "" 1024 65536)
+                                    ((br/BrotliCorrupt _) t) (_ nil)))))
+
+;; Verify hostile table-init, repeat-expansion, and inverse-MTF streams trip BrotliWorkBudget cleanly.
+(def- test-hostile-work-streams ((d br/BrotliDict)) -> bool
+  (let ((ok-2sym (build-hostile-trees-stream 1 nil))
+        (bomb-2sym (build-hostile-trees-stream 256 nil))
+        (bomb-768 (build-mega-tree-bomb))
+        (ok-rep17 (build-hostile-trees-stream 1 t))
+        (bomb-rep17 (build-hostile-trees-stream 256 t))
+        (ok-noimtf (build-hostile-imtf-stream nil))
+        (bomb-imtf (build-hostile-imtf-stream t)))
+    (and (chk "1 complex 2-sym tree decodes cleanly"
+              (equal (br/brotli-decompress-limits d ok-2sym 16 65536) (br/BrotliOk (bytes-byte 0))))
+         (chk "256 complex 2-sym trees trip BrotliWorkBudget (alphabet + table-init charge)"
+              (equal (br/brotli-decompress-limits d bomb-2sym 16 65536) (br/BrotliWorkBudget)))
+         (chk "768 complex lit+cmd+dist mega-tree bomb trips BrotliWorkBudget"
+              (equal (br/brotli-decompress-limits d bomb-768 1 16777216) (br/BrotliWorkBudget)))
+         (chk "1 complex rep-17 tree decodes cleanly"
+              (equal (br/brotli-decompress-limits d ok-rep17 16 65536) (br/BrotliOk (bytes-byte 249))))
+         (chk "256 complex rep-17 trees trip BrotliWorkBudget (repeat-expansion charge)"
+              (equal (br/brotli-decompress-limits d bomb-rep17 16 65536) (br/BrotliWorkBudget)))
+         (chk "16384-entry cmap without IMTF decodes cleanly"
+              (equal (br/brotli-decompress-limits d ok-noimtf 16 65536) (br/BrotliOk "A")))
+         (chk "16384-entry cmap with IMTF=1 v=255 trips BrotliWorkBudget (1+v IMTF charge)"
+              (equal (br/brotli-decompress-limits d bomb-imtf 16 65536) (br/BrotliWorkBudget)))
+         (chk "256 complex trees rejected by aux-cap when capped below finished tables"
+              (equal (br/brotli-decompress-aux-cap d bomb-2sym 16 65536 8 4096)
+                     (br/BrotliUnsupported "aux-tables"))))))
+
+;; Verify 300 KiB small-window (lgwin 10/11) 300-meta-block streams decode cleanly under exact limits and static br.
+(def- test-small-window-300k ((d br/BrotliDict)) -> bool
+  (let* ((plain (rep-str "ABCD" 76801))
+         (br-w10-cpx (build-small-win-300k 10 t))
+         (br-w11-smp (build-small-win-300k 11 nil))
+         (b0 (match (sb/static-bundle-add-asset (sb/static-bundle-empty) "/assets" "/static/big.html" plain "\"big\"" t)
+               ((res/Ok b) b) ((res/Err m) (error m))))
+         (b1 (cstat/static-bundle-add-precompressed-br b0 "/static/big.html" br-w10-cpx d)))
+    (and (chk "300 KiB lgwin=10 300-meta-block complex trees decode under exact max-out"
+              (match (br/brotli-decompress-limits d br-w10-cpx (len plain) 16777216)
+                ((br/BrotliOk o) (equal o plain))
+                (_ nil)))
+         (chk "300 KiB lgwin=11 300-meta-block simple-4 trees decode under exact max-out"
+              (match (br/brotli-decompress-limits d br-w11-smp (len plain) 16777216)
+                ((br/BrotliOk o) (equal o plain))
+                (_ nil)))
+         (chk "300 KiB lgwin=10 stream registers via static-bundle-add-precompressed-br"
+              (match b1
+                ((res/Ok b) (has (get-or (sb/staticbundle-encoded b) "/static/big.html" (map)) "br"))
+                (_ nil))))))
+
+;; Verify strict Wave 8 §6.3 outcome precedence, work budgets, and lowered-cap Stage (a)/(b) aux checks.
+(def- test-precedence-and-aux-caps ((d br/BrotliDict)) -> bool
+  (let ((sub15 (hx "020000005055445555482c6a1e593d7bff81480000"))
+        (corrupt-cl (hx "0200000050554455554808"))
+        (sub15-then-corrupt (hx "020000005055445555482c6a1e593d7bff850822"))
+        (ten-meta (hx "0c06060606060606060603"))
+        (win24 (hx "3f")))
+    (and (chk "limits checked before corrupt"
+              (equal (br/brotli-decompress-budget d "" -1 65536 8) (br/BrotliUnsupported "limits")))
+         (chk "limits checked before window"
+              (equal (br/brotli-decompress-budget d win24 1024 512 8) (br/BrotliUnsupported "limits")))
+         (chk "limits max-out > 64MiB"
+              (equal (br/brotli-decompress-budget d (hx "06") 67108865 65536 8) (br/BrotliUnsupported "limits")))
+         (chk "limits max-empty > 64"
+              (equal (br/brotli-decompress-budget d (hx "06") 1024 65536 65) (br/BrotliUnsupported "limits")))
+         (chk "limits max-aux > cap"
+              (equal (br/brotli-decompress-aux-cap d (hx "06") 1024 65536 8 1048577) (br/BrotliUnsupported "limits")))
+         (chk "window limit checked before body"
+              (equal (br/brotli-decompress-limits d win24 1024 65536) (br/BrotliWindowLimit)))
+         (chk "output limit on sample"
+              (equal (br/brotli-decompress-limits d (sample-br) 100 16777216) (br/BrotliOutputLimit)))
+         (chk "max-empty=8 rejects 10 metadata + empty"
+              (equal (br/brotli-decompress-budget d ten-meta 1024 65536 8) (br/BrotliWorkBudget)))
+         (chk "max-empty=11 accepts 10 metadata + empty"
+              (equal (br/brotli-decompress-budget d ten-meta 1024 65536 11) (br/BrotliOk "")))
+         (chk "max-empty=0 rejects empty stream"
+              (equal (br/brotli-decompress-budget d (hx "06") 1024 65536 0) (br/BrotliWorkBudget)))
+         ;; Lowered-cap Stage (a) and Stage (b) auxiliary-table + scratch tests:
+         ;; sub15 has alpha=256, Stage (a) peak = 256 + 64 + 256 = 576, Stage (b) peak = 288 + 384 = 672, finished = 386.
+         (chk "sub15 ok at exact Stage (b) peak 672"
+              (equal (br/brotli-decompress-aux-cap d sub15 64 65536 8 672) (br/BrotliOk (bytes-byte 0))))
+         (chk "Stage (b) fires at 671 (finished 386 + root 576 fit, exact + scratch 672 does not)"
+              (equal (br/brotli-decompress-aux-cap d sub15 64 65536 8 671) (br/BrotliUnsupported "aux-tables")))
+         (chk "Stage (b) fires at 600 (root+scratch 576 fits, second-level 128 does not)"
+              (equal (br/brotli-decompress-aux-cap d sub15 64 65536 8 600) (br/BrotliUnsupported "aux-tables")))
+         (chk "Stage (a) fires at 575 before reading code lengths"
+              (equal (br/brotli-decompress-aux-cap d corrupt-cl 64 65536 8 575) (br/BrotliUnsupported "aux-tables")))
+         (chk "Corrupt code-length sequence wins over Stage (b) at 600"
+              (match (br/brotli-decompress-aux-cap d corrupt-cl 64 65536 8 600)
+                ((br/BrotliCorrupt _) t) (_ nil)))
+         (chk "aux-tables at Stage (b) wins over later Corrupt cmd tree at 600"
+              (equal (br/brotli-decompress-aux-cap d sub15-then-corrupt 64 65536 8 600)
+                     (br/BrotliUnsupported "aux-tables"))))))
+
+;; Verify web.compress_static verified br registration and web.compress_req opt-in br decoding (§6.4).
+(def- test-br-wiring ((d br/BrotliDict)) -> bool
+  (let* ((plain (sample-plain))
+         (br-ok (sample-br))
+         (b0 (match (sb/static-bundle-add-asset (sb/static-bundle-empty) "/assets" "/static/app.txt" plain "\"id1\"" nil)
+               ((res/Ok b) b) ((res/Err m) (error m))))
+         (b1 (match (cstat/static-bundle-add-precompressed-br b0 "/static/app.txt" br-ok d)
+               ((res/Ok b) b) ((res/Err m) (error m))))
+         (bad-mismatch (cstat/static-bundle-add-precompressed-br b0 "/static/app.txt" (hx "40001048656c6c6f03") d))
+         (bad-corrupt (cstat/static-bundle-add-precompressed-br b0 "/static/app.txt" (hx "ff00ff") d))
+         ;; Default req-decode-cfg MUST NOT accept br (415).
+         (def-plan (match (creq/req-decode-cfg-validate (creq/req-decode-cfg-default))
+                     ((res/Ok p) p) ((res/Err m) (error m))))
+         (br-req (wt/make-webreq (wt/ProtoH1) "POST" "/api" "" "localhost"
+                   (list (cons "content-encoding" "br")) #() (wt/ReqBytes br-ok) "127.0.0.1" "" 0 ""))
+         (def-res (creq/req-decode def-plan br-req))
+         ;; Opt-in plan with br enabled decodes valid br and maps errors structurally.
+         (opt-cfg (creq/make-reqdecodecfg 262144 4096 100 8 (list (hc/CodingGzip) (hc/CodingBr)) 8388608))
+         (opt-plan (match (creq/req-decode-cfg-validate opt-cfg) ((res/Ok p) p) ((res/Err m) (error m))))
+         (dec-ok (creq/req-decode opt-plan br-req))
+         (br-trail-req (wt/make-webreq (wt/ProtoH1) "POST" "/api" "" "localhost"
+                         (list (cons "content-encoding" "br")) #() (wt/ReqBytes (cat br-ok "X")) "127.0.0.1" "" 0 ""))
+         (br-win24-req (wt/make-webreq (wt/ProtoH1) "POST" "/api" "" "localhost"
+                         (list (cons "content-encoding" "br")) #() (wt/ReqBytes (hx "3f")) "127.0.0.1" "" 0 ""))
+         (small-cfg (creq/make-reqdecodecfg 262144 100 100 8 (list (hc/CodingBr)) 8388608))
+         (small-plan (match (creq/req-decode-cfg-validate small-cfg) ((res/Ok p) p) ((res/Err m) (error m)))))
+    (and (chk "static br registered" (has (get-or (sb/staticbundle-encoded b1) "/static/app.txt" (map)) "br"))
+         (chk "static br mismatch rejected" (match bad-mismatch ((res/Err _) t) (_ nil)))
+         (chk "static br corrupt rejected" (match bad-corrupt ((res/Err _) t) (_ nil)))
+         (chk "default req plan rejects br with 415"
+              (match def-res ((creq/ReqDecodeReject 415 _ _) t) (_ nil)))
+         (chk "opt-in req plan decodes br"
+              (match dec-ok
+                ((creq/ReqDecoded r2)
+                 (match (wt/webreq-body r2) ((wt/ReqBytes s) (equal s plain)) (_ nil)))
+                (_ nil)))
+         (chk "opt-in req br trailing -> 400 DecodeTrailing"
+              (match (creq/req-decode opt-plan br-trail-req)
+                ((creq/ReqDecodeReject 400 (creq/DecodeTrailing) _) t) (_ nil)))
+         (chk "opt-in req br WBITS=24 (>8MiB) -> 400 DecodeUnsupported"
+              (match (creq/req-decode opt-plan br-win24-req)
+                ((creq/ReqDecodeReject 400 (creq/DecodeUnsupported _) _) t) (_ nil)))
+         (chk "opt-in req br output limit -> 413 DecodeOutputLimit"
+              (match (creq/req-decode small-plan br-req)
+                ((creq/ReqDecodeReject 413 (creq/DecodeOutputLimit) _) t) (_ nil))))))
+
+;; Verify fast-path edge boundaries: dist == cpy-len, 16-byte blit threshold, overlapping backrefs,
+;; EOF near pos+4/pos+8, dynamic output growth (>64 KiB from tiny compressed input), and huge-mlen bombs.
+(def- test-fast-path-edges ((d br/BrotliDict)) -> bool
+  (let ((d15 (hx "1b3b00f8c50dc6f6c6ca702a04e8402c6a1e593d7b0f"))
+        (d16 (hx "1b3f00f8e5c1b8bd23c2a91840052416358fac9ebd07"))
+        (exact16 (hx "1b1f00f8e5c1b8bd2342a91840018945cd23ab67ef01"))
+        (d17 (hx "1b4300f8e5b1b1bda9d6b02a400003128b9a4756cfdefb00"))
+        (d32 (hx "1b7f00f865d8b87903dfb403c378c11a408409655c48a58d753ec4944b6d7dccb5cf7d1f"))
+        (ov1 (hx "1b3f00f825b0e28c00c000"))
+        (ov3 (hx "1b5900f825b1b2b402b320206a"))
+        (ov7 (hx "1b5300f80536606c6ecc802d127890d31d"))
+        (short4 (hx "8b0080616203"))
+        (short8 (hx "8b028068656c6c6f2103"))
+        (q4-multi (hx "1b4f0500444fd695f4144cea3766369ac9749272acac158d7ecb0d34781e51dc2522e7980f1c1d51"))
+        (big80k (hx "5bff3f815f1e8c9b37703a1e8c0154bd09002416358fac9ebd07"))
+        (compressed-huge-mlen (hx "f2ffff1f00549050601000")))
+    (and (chk "dist=15 below 16B blit threshold"
+              (equal (br/brotli-decompress-limits d d15 256 16777216) (br/BrotliOk (rep-str "ABCDEFGHIJKLMNO" 4))))
+         (chk "dist=16 exact 16B blit threshold (4x)"
+              (equal (br/brotli-decompress-limits d d16 256 16777216) (br/BrotliOk (rep-str "ABCDEFGHIJKLMNOP" 4))))
+         (chk "dist == cpy-len == 16 exact non-overlap boundary"
+              (equal (br/brotli-decompress-limits d exact16 256 16777216) (br/BrotliOk (rep-str "ABCDEFGHIJKLMNOP" 2))))
+         (chk "dist=17 above 16B blit threshold"
+              (equal (br/brotli-decompress-limits d d17 256 16777216) (br/BrotliOk (rep-str "ABCDEFGHIJKLMNOPQ" 4))))
+         (chk "dist=32 bulk blit"
+              (equal (br/brotli-decompress-limits d d32 256 16777216)
+                     (br/BrotliOk (rep-str "0123456789abcdefghijklmnopqrstuv" 4))))
+         (chk "overlapping backref dist=1 (RLE 64B)"
+              (equal (br/brotli-decompress-limits d ov1 256 16777216) (br/BrotliOk (rep-str "X" 64))))
+         (chk "overlapping backref dist=3 (90B)"
+              (equal (br/brotli-decompress-limits d ov3 256 16777216) (br/BrotliOk (rep-str "XYZ" 30))))
+         (chk "overlapping backref dist=7 (84B)"
+              (equal (br/brotli-decompress-limits d ov7 256 16777216) (br/BrotliOk (rep-str "1234567" 12))))
+         (chk "EOF near pos+4 (6-byte stream)"
+              (equal (br/brotli-decompress-limits d short4 64 16777216) (br/BrotliOk "ab")))
+         (chk "EOF near pos+8 (10-byte stream)"
+              (equal (br/brotli-decompress-limits d short8 64 16777216) (br/BrotliOk "hello!")))
+         (chk "q4 multi-tree context-modeled HTML"
+              (equal (br/brotli-decompress-limits d q4-multi 4096 16777216)
+                     (br/BrotliOk (rep-str "<div>alpha beta gamma delta</div>\n" 40))))
+         (chk "26B -> 80 KiB dynamic output growth past 64 KiB initial cap hint"
+              (equal (br/brotli-decompress-limits d big80k 131072 16777216)
+                     (br/BrotliOk (rep-str "0123456789ABCDEF" 5120))))
+         (chk "80 KiB stream hits OutputLimit at 65535"
+              (equal (br/brotli-decompress-limits d big80k 65535 16777216) (br/BrotliOutputLimit)))
+         (chk "11B compressed huge-mlen (16 MiB) stream reaches meta-block decode and fails closed without 16 MiB alloc"
+              (equal (br/brotli-decompress-limits d compressed-huge-mlen 16777216 16777216)
+                     (br/BrotliCorrupt "huff-eof"))))))
+
+;; Run all pure RFC 7932 Brotli conformance, precedence, aux-cap, and wiring checks.
+(def main () -> str
+  (match (br/brotli-dict-load)
+    ((res/Err msg) (error (cat "FAIL: brotli-dict-load: " msg)))
+    ((res/Ok d)
+     (if (and (test-dict-and-xforms d)
+              (check-all-121-xforms 0)
+              (test-ref-qualities d)
+              (test-rfc-bit-conformance d)
+              (test-hostile-work-streams d)
+              (test-small-window-300k d)
+              (test-precedence-and-aux-caps d)
+              (test-fast-path-edges d)
+              (test-br-wiring d))
+       "PASS w8_brotli_pure_test"
+       (error "FAIL: w8_brotli_pure_test")))))

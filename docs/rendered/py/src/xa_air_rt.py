@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 146 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 155 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -482,34 +482,103 @@ def xa_air_rt_nogc_ext_p(fnm):
     return (
         al_equal(fnm, "rt_sha256_blocks_shani") or
         (
-            al_equal(fnm, "rt_crc32c_hw") or
+            al_equal(fnm, "rt_sha1_blocks_shani") or
             (
-                al_equal(fnm, "rt_aead_hw_probe") or
+                al_equal(fnm, "rt_crc32c_hw") or
                 (
-                    al_equal(fnm, "rt_aead_aes128_ecb_hw") or
+                    al_equal(fnm, "rt_aead_hw_probe") or
                     (
-                        al_equal(fnm, "rt_aead_aes128_gcm_hw") or
+                        al_equal(fnm, "rt_aead_aes128_ecb_hw") or
                         (
-                            al_equal(fnm, "rt_aead_aes256_gcm_hw") or
+                            al_equal(fnm, "rt_aead_aes128_gcm_hw") or
                             (
-                                al_equal(fnm, "rt_aead_chacha20_avx2") or
+                                al_equal(fnm, "rt_aead_aes256_gcm_hw") or
                                 (
-                                    al_equal(fnm, "rt_sha512_hw_probe") or
+                                    al_equal(fnm, "rt_aead_chacha20_avx2") or
                                     (
-                                        al_equal(fnm, "rt_sha512_blocks_hw") or
+                                        al_equal(fnm, "rt_aead_chacha20_avx512") or
                                         (
-                                            al_equal(fnm, "rt_pqc_hw_probe") or
+                                            al_equal(fnm, "rt_aead_aes256_gcm_siv_hw") or
                                             (
-                                                al_equal(fnm, "rt_keccak4x_hw") or
+                                                al_equal(fnm, "rt_sha512_hw_probe") or
                                                 (
-                                                    al_equal(fnm, "rt_keccak1x_hw") or
+                                                    al_equal(fnm, "rt_sha512_blocks_hw") or
                                                     (
-                                                        al_equal(fnm, "rt_pqmul_avx2") or
+                                                        al_equal(fnm, "rt_sha512_blocks_avx512") or
                                                         (
-                                                            al_equal(fnm, "rt_ntt_avx2") or
+                                                            al_equal(fnm, "rt_pqc_hw_probe") or
                                                             (
-                                                                al_equal(fnm, "rt_ffi_bmi2_probe") or
-                                                                (al_equal(fnm, "rt_ffi_leb128_dec_bmi2") or al_equal(fnm, "rt_ffi_leb128_enc_bmi2"))
+                                                                al_equal(fnm, "rt_keccak4x_hw") or
+                                                                (
+                                                                    al_equal(fnm, "rt_keccak1x_hw") or
+                                                                    (
+                                                                        al_equal(fnm, "rt_pqmul_avx2") or
+                                                                        (
+                                                                            al_equal(fnm, "rt_ntt_avx2") or
+                                                                            (
+                                                                                al_equal(fnm, "rt_ecc_hw_probe") or
+                                                                                (
+                                                                                    al_equal(fnm, "rt_fe25519_mul_hw") or
+                                                                                    (
+                                                                                        al_equal(fnm, "rt_fe25519_sq_hw") or
+                                                                                        (
+                                                                                            al_equal(fnm, "rt_p256_mont_mul_hw") or
+                                                                                            (
+                                                                                                al_equal(fnm, "rt_p256_mont_sq_hw") or
+                                                                                                (
+                                                                                                    al_equal(fnm, "rt_fe25519_add_hw") or
+                                                                                                    (
+                                                                                                        al_equal(fnm, "rt_fe25519_sub_hw") or
+                                                                                                        (
+                                                                                                            al_equal(fnm, "rt_p256_add_hw") or
+                                                                                                            (
+                                                                                                                al_equal(fnm, "rt_p256_sub_hw") or
+                                                                                                                (
+                                                                                                                    al_equal(fnm, "rt_p256_dbl_hw") or
+                                                                                                                    (
+                                                                                                                        al_equal(fnm, "rt_p256_madd_hw") or
+                                                                                                                        (
+                                                                                                                            al_equal(fnm, "rt_fe25519_ed_dbl_hw") or
+                                                                                                                            (
+                                                                                                                                al_equal(fnm, "rt_fe25519_ed_add_hw") or
+                                                                                                                                (
+                                                                                                                                    al_equal(fnm, "rt_ecc_lookup_hw") or
+                                                                                                                                    (
+                                                                                                                                        al_equal(fnm, "rt_modexp_hw_probe") or
+                                                                                                                                        (
+                                                                                                                                            al_equal(fnm, "rt_mont_mul_hw") or
+                                                                                                                                            (
+                                                                                                                                                al_equal(fnm, "rt_mont_sqr_hw") or
+                                                                                                                                                (
+                                                                                                                                                    al_equal(fnm, "rt_mont_gather_hw") or
+                                                                                                                                                    (
+                                                                                                                                                        al_equal(fnm, "rt_mont_rmodn_hw") or
+                                                                                                                                                        (
+                                                                                                                                                            al_equal(fnm, "rt_ffi_bmi2_probe") or
+                                                                                                                                                            (al_equal(fnm, "rt_ffi_leb128_dec_bmi2") or al_equal(fnm, "rt_ffi_leb128_enc_bmi2"))
+                                                                                                                                                        )
+                                                                                                                                                    )
+                                                                                                                                                )
+                                                                                                                                            )
+                                                                                                                                        )
+                                                                                                                                    )
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
                                                             )
                                                         )
                                                     )
@@ -538,28 +607,51 @@ def xa_air_rt_default_sigs():
     m_8 = xa_sb_put("rt_jit_invoke_tramp", ["val"], m_7)
     m_9 = xa_sb_put("rt_sb_longjmp", None, m_8)
     m_10 = xa_sb_put("rt_sha256_blocks_shani", None, m_9)
-    m_11 = xa_sb_put("rt_crc32c_hw", ["i64"], m_10)
-    m_12 = xa_sb_put("rt_aead_hw_probe", ["i64"], m_11)
-    m_13 = xa_sb_put("rt_aead_aes128_ecb_hw", ["i64"], m_12)
-    m_14 = xa_sb_put("rt_aead_aes128_gcm_hw", ["i64"], m_13)
-    m_15 = xa_sb_put("rt_aead_aes256_gcm_hw", ["i64"], m_14)
-    m_16 = xa_sb_put("rt_aead_chacha20_avx2", ["i64"], m_15)
-    m_17 = xa_sb_put("rt_sha512_hw_probe", ["i64"], m_16)
-    m_18 = xa_sb_put("rt_sha512_blocks_hw", ["i64"], m_17)
-    m_19 = xa_sb_put("rt_pqc_hw_probe", ["i64"], m_18)
-    m_20 = xa_sb_put("rt_keccak4x_hw", ["i64"], m_19)
-    m_21 = xa_sb_put("rt_keccak1x_hw", ["i64"], m_20)
-    m_22 = xa_sb_put("rt_pqmul_avx2", ["i64"], m_21)
-    m_23 = xa_sb_put("rt_ntt_avx2", ["i64"], m_22)
-    m_24 = xa_sb_put("rt_ffi_bmi2_probe", ["i64"], m_23)
-    m_25 = xa_sb_put("rt_ffi_leb128_dec_bmi2", ["val"], m_24)
-    m_26 = xa_sb_put("rt_ffi_leb128_enc_bmi2", ["val"], m_25)
-    m_27 = xa_sb_put("rt_b_xa_try", ["val"], m_26)
-    m_28 = xa_sb_put("rt_unwind_return", None, m_27)
-    m_29 = xa_sb_put("rt_lib_run_init_on_tc", ["i64"], m_28)
-    m_30 = xa_sb_put("rt_restore_heap_regs", None, m_29)
-    m_31 = xa_sb_put("xa_init_program", None, m_30)
-    return m_31
+    m_11 = xa_sb_put("rt_sha1_blocks_shani", None, m_10)
+    m_12 = xa_sb_put("rt_crc32c_hw", ["i64"], m_11)
+    m_13 = xa_sb_put("rt_aead_hw_probe", ["i64"], m_12)
+    m_14 = xa_sb_put("rt_aead_aes128_ecb_hw", ["i64"], m_13)
+    m_15 = xa_sb_put("rt_aead_aes128_gcm_hw", ["i64"], m_14)
+    m_16 = xa_sb_put("rt_aead_aes256_gcm_hw", ["i64"], m_15)
+    m_17 = xa_sb_put("rt_aead_chacha20_avx2", ["i64"], m_16)
+    m_18 = xa_sb_put("rt_aead_chacha20_avx512", ["i64"], m_17)
+    m_19 = xa_sb_put("rt_aead_aes256_gcm_siv_hw", ["i64"], m_18)
+    m_20 = xa_sb_put("rt_sha512_hw_probe", ["i64"], m_19)
+    m_21 = xa_sb_put("rt_sha512_blocks_hw", ["i64"], m_20)
+    m_22 = xa_sb_put("rt_sha512_blocks_avx512", ["i64"], m_21)
+    m_23 = xa_sb_put("rt_pqc_hw_probe", ["i64"], m_22)
+    m_24 = xa_sb_put("rt_keccak4x_hw", ["i64"], m_23)
+    m_25 = xa_sb_put("rt_keccak1x_hw", ["i64"], m_24)
+    m_26 = xa_sb_put("rt_pqmul_avx2", ["i64"], m_25)
+    m_27 = xa_sb_put("rt_ntt_avx2", ["i64"], m_26)
+    m_28 = xa_sb_put("rt_ecc_hw_probe", ["i64"], m_27)
+    m_29 = xa_sb_put("rt_fe25519_mul_hw", ["i64"], m_28)
+    m_30 = xa_sb_put("rt_fe25519_sq_hw", ["i64"], m_29)
+    m_31 = xa_sb_put("rt_p256_mont_mul_hw", ["i64"], m_30)
+    m_32 = xa_sb_put("rt_p256_mont_sq_hw", ["i64"], m_31)
+    m_33 = xa_sb_put("rt_fe25519_add_hw", ["i64"], m_32)
+    m_34 = xa_sb_put("rt_fe25519_sub_hw", ["i64"], m_33)
+    m_35 = xa_sb_put("rt_p256_add_hw", ["i64"], m_34)
+    m_36 = xa_sb_put("rt_p256_sub_hw", ["i64"], m_35)
+    m_37 = xa_sb_put("rt_p256_dbl_hw", ["i64"], m_36)
+    m_38 = xa_sb_put("rt_p256_madd_hw", ["i64"], m_37)
+    m_39 = xa_sb_put("rt_fe25519_ed_dbl_hw", ["i64"], m_38)
+    m_40 = xa_sb_put("rt_fe25519_ed_add_hw", ["i64"], m_39)
+    m_41 = xa_sb_put("rt_ecc_lookup_hw", ["i64"], m_40)
+    m_42 = xa_sb_put("rt_modexp_hw_probe", ["i64"], m_41)
+    m_43 = xa_sb_put("rt_mont_mul_hw", ["i64"], m_42)
+    m_44 = xa_sb_put("rt_mont_sqr_hw", ["i64"], m_43)
+    m_45 = xa_sb_put("rt_mont_gather_hw", ["i64"], m_44)
+    m_46 = xa_sb_put("rt_mont_rmodn_hw", ["i64"], m_45)
+    m_47 = xa_sb_put("rt_ffi_bmi2_probe", ["i64"], m_46)
+    m_48 = xa_sb_put("rt_ffi_leb128_dec_bmi2", ["val"], m_47)
+    m_49 = xa_sb_put("rt_ffi_leb128_enc_bmi2", ["val"], m_48)
+    m_50 = xa_sb_put("rt_b_xa_try", ["val"], m_49)
+    m_51 = xa_sb_put("rt_unwind_return", None, m_50)
+    m_52 = xa_sb_put("rt_lib_run_init_on_tc", ["i64"], m_51)
+    m_53 = xa_sb_put("rt_restore_heap_regs", None, m_52)
+    m_54 = xa_sb_put("xa_init_program", None, m_53)
+    return m_54
 
 # Pre-scans module forms to collect every routine's declared return-type list before lowering calls.
 def xa_air_rt_scan_mod_sigs(forms, sigs):
@@ -1219,6 +1311,21 @@ def xa_air_rt_fresh_mv_dsts(bs, pfx, st, dsts_rev, vars_rev):
         vn = head(vr)
         return xa_air_rt_fresh_mv_dsts(tail(bs), pfx, tail(vr), cons([vn, ty], dsts_rev), cons([nm, ty, [sym("var"), vn]], vars_rev))
 
+# Emits branchless 64-bit SWAR Hamming weight using pure integer ALU ops (ISR-safe, zero CPUID/FP/SIMD).
+def xa_air_rt_emit_popcnt_swar(op, st):
+    s1 = xa_air_rt_emit1("ps_", "i64", "l.shr", [op, [sym("imm-i"), 1]], st)
+    m1 = xa_air_rt_emit1("ps_", "i64", "l.and", [head(head(s1)), [sym("imm-i"), 6148914691236517205]], tail(s1))
+    x1 = xa_air_rt_emit1("ps_", "i64", "l.sub", [op, head(head(m1))], tail(m1))
+    a2 = xa_air_rt_emit1("ps_", "i64", "l.and", [head(head(x1)), [sym("imm-i"), 3689348814741910323]], tail(x1))
+    s2 = xa_air_rt_emit1("ps_", "i64", "l.shr", [head(head(x1)), [sym("imm-i"), 2]], tail(a2))
+    b2 = xa_air_rt_emit1("ps_", "i64", "l.and", [head(head(s2)), [sym("imm-i"), 3689348814741910323]], tail(s2))
+    x2 = xa_air_rt_emit1("ps_", "i64", "l.add", [head(head(a2)), head(head(b2))], tail(b2))
+    s3 = xa_air_rt_emit1("ps_", "i64", "l.shr", [head(head(x2)), [sym("imm-i"), 4]], tail(x2))
+    a3 = xa_air_rt_emit1("ps_", "i64", "l.add", [head(head(x2)), head(head(s3))], tail(s3))
+    x3 = xa_air_rt_emit1("ps_", "i64", "l.and", [head(head(a3)), [sym("imm-i"), 1085102592571150095]], tail(a3))
+    p4 = xa_air_rt_emit1("ps_", "i64", "l.mul", [head(head(x3)), [sym("imm-i"), 72340172838076673]], tail(x3))
+    return xa_air_rt_emit1("ps_", "i64", "l.shr", [head(head(p4)), [sym("imm-i"), 56]], tail(p4))
+
 # Emits the AIR-L instruction for a unary Alien-S v2 operator (casts, bitops, float converts, boolean not).
 def xa_air_rt_apply_unop(hd, pair_op, st):
     op = head(pair_op)
@@ -1246,6 +1353,8 @@ def xa_air_rt_apply_unop(hd, pair_op, st):
         return xa_air_rt_emit1("cf_", "f32", "l.cvt.f32.f64", [op], st)
     elif al_equal(hd, "popcnt"):
         return xa_air_rt_emit1("pc_", "i64", "l.popcnt", [op], st)
+    elif al_equal(hd, "popcnt-swar"):
+        return xa_air_rt_emit_popcnt_swar(op, st)
     elif al_equal(hd, "clz"):
         return xa_air_rt_emit1("lz_", "i64", "l.clz", [op], st)
     elif al_equal(hd, "ctz"):
@@ -1442,35 +1551,61 @@ def xa_air_rt_s_put_w(w, off, mode, ptr, len_2, idx, val, st):
 
 # Checks both the mapping base and the byte offset for natural alignment, then bounds under `mode`.
 # Combining the low bits with OR prevents a misaligned base and offset cancelling each other; an aligned immediate
-# offset only needs to test `base & mask`.
+# offset only needs to test `base & mask`. 1-byte MMIO needs no alignment check.
 def xa_air_rt_s_mmio_checked(w, mode, len_2, base, idx, val, st):
-    mask = (3 if al_num_eq(w, 4) else (7 if al_num_eq(w, 8) else raise_err("xa-air-rt: invalid MMIO width")))
+    mask = (0 if al_num_eq(w, 1) else (1 if al_num_eq(w, 2) else (3 if al_num_eq(w, 4) else (7 if al_num_eq(w, 8) else raise_err("xa-air-rt: invalid MMIO width")))))
     native_p = (
         raise_err("Alien-S: MMIO is not supported on wasm32")
         if al_truthy(xa_air_rt_in_list_p("wasm32", xa_air_rt_target_chain(xa_air_rt_st_target(st))))
         else True
     )
-    idx_al = (
-        al_eq(xa_air_v_op_tag(idx), sym("imm-i")) and
-        al_bool(al_num_eq((xa_air_v_op_arg1(idx) % w), 0))
+    vmax = (255 if al_num_eq(w, 1) else (65535 if al_num_eq(w, 2) else (4294967295 if al_num_eq(w, 4) else -1)))
+    bchecks = xa_air_rt_s_idx_specs(mode, len_2, idx, w)
+    vchecks = (
+        xa_append_fast(bchecks, [["l.ugt", val, [sym("imm-i"), vmax]]])
+        if (al_truthy(val) and (vmax >= 0) and (not al_truthy(xa_air_rt_s_imm_fits_p(val, vmax))))
+        else bchecks
     )
-    low = (
-        xa_air_rt_emit1("ma_", "i64", "l.and", [base, [sym("imm-i"), mask]], st)
-        if al_truthy(idx_al)
-        else (
-            lambda bits:
-                xa_air_rt_emit1("ma_", "i64", "l.and", [head(head(bits)), [sym("imm-i"), mask]], tail(bits))
-        )(xa_air_rt_emit1("mo_", "i64", "l.or", [base, idx], st))
-    )
-    checks = cons(["l.ne", head(head(low)), [sym("imm-i"), 0]], xa_air_rt_s_idx_specs(mode, len_2, idx, w))
-    checks_2 = (
-        xa_append_fast(checks, [["l.ugt", val, [sym("imm-i"), 4294967295]]])
-        if (al_truthy(val) and
-            al_num_eq(w, 4) and
-            (not al_truthy(xa_air_rt_s_imm_fits_p(val, 4294967295))))
-        else checks
-    )
-    return xa_air_rt_s_guarded(checks_2, tail(low))
+    if al_num_eq(mask, 0):
+        if (vchecks is None):
+            return st
+        else:
+            return xa_air_rt_s_guarded(vchecks, st)
+    else:
+        idx_al = (
+            al_eq(xa_air_v_op_tag(idx), sym("imm-i")) and
+            al_bool(al_num_eq((xa_air_v_op_arg1(idx) % w), 0))
+        )
+        low = (
+            xa_air_rt_emit1("ma_", "i64", "l.and", [base, [sym("imm-i"), mask]], st)
+            if al_truthy(idx_al)
+            else (
+                lambda bits:
+                    xa_air_rt_emit1("ma_", "i64", "l.and", [head(head(bits)), [sym("imm-i"), mask]], tail(bits))
+            )(xa_air_rt_emit1("mo_", "i64", "l.or", [base, idx], st))
+        )
+        return xa_air_rt_s_guarded(cons(["l.ne", head(head(low)), [sym("imm-i"), 0]], vchecks), tail(low))
+
+# Verifies target architecture compatibility for an `l.isa` intrinsic and returns its attribute list.
+# local
+def xa_air_rt_isa_attrs(kind, sysreg, st):
+    info = xa_air_isa_info(kind)
+    _ok = (raise_err(("xa-air-rt: unknown ISA intrinsic " + kind)) if (info is None) else True)
+    arch = nth(0, info)
+    chain = xa_air_rt_target_chain(xa_air_rt_st_target(st))
+    _tgt = ((
+        True
+        if al_truthy(xa_air_rt_in_list_p("x86-64", chain))
+        else raise_err(("Alien-S: x86-64 ISA intrinsic " + kind + " is not supported on this target"))
+    ) if al_equal(arch, "x64") else ((
+        True
+        if al_truthy(xa_air_rt_in_list_p("aarch64", chain))
+        else raise_err(("Alien-S: AArch64 ISA intrinsic " + kind + " is not supported on this target"))
+    ) if al_equal(arch, "a64") else raise_err(("Alien-S: unsupported ISA arch for " + kind))))
+    if (sysreg is None):
+        return [["isa", kind]]
+    else:
+        return [["isa", kind], ["sysreg", sysreg]]
 
 # Issues a single volatile register read after validation; u32 is zero-extended to the leaf ABI.
 def xa_air_rt_s_mmio_load(extra, vals, st):
@@ -1505,10 +1640,92 @@ def xa_air_rt_s_mmio_put(extra, vals, st):
     )
     return xa_air_rt_emit0("l.store.vol", [[sym("imm-type"), ty], ptr, idx, head(v)], tail(v))
 
+# Checks 8-byte alignment (unless already proven) and bounds for a 64-bit atomic slice operation.
+def xa_air_rt_s_atomic_checked(extra, len_2, base, idx, st):
+    al_p = head(extra)
+    mode = xa_air_rt_kw_str(tail(extra))
+    _chk = (
+        raise_err("Alien-S: atomic slice ops are not supported on wasm32")
+        if al_truthy(xa_air_rt_in_list_p("wasm32", xa_air_rt_target_chain(xa_air_rt_st_target(st))))
+        else True
+    )
+    bchecks = xa_air_rt_s_idx_specs(mode, len_2, idx, 8)
+    if al_truthy(al_p):
+        if (bchecks is None):
+            return st
+        else:
+            return xa_air_rt_s_guarded(bchecks, st)
+    else:
+        idx_al = (
+            al_eq(xa_air_v_op_tag(idx), sym("imm-i")) and
+            al_bool(al_num_eq((xa_air_v_op_arg1(idx) % 8), 0))
+        )
+        low = (
+            xa_air_rt_emit1("aa_", "i64", "l.and", [base, [sym("imm-i"), 7]], st)
+            if al_truthy(idx_al)
+            else (
+                lambda bits:
+                    xa_air_rt_emit1("aa_", "i64", "l.and", [head(head(bits)), [sym("imm-i"), 7]], tail(bits))
+            )(xa_air_rt_emit1("ao_", "i64", "l.or", [base, idx], st))
+        )
+        return xa_air_rt_s_guarded(cons(["l.ne", head(head(low)), [sym("imm-i"), 0]], bchecks), tail(low))
+
+# `((base . off) . st)` for a checked atomic: a literal 8-aligned index stays a `[ptr + imm]` operand, any other
+# index becomes `ptr + idx` with offset 0, so the AIR verifier's atomic alignment rule never sees a misaligned
+# immediate (a literal one the guard always traps, or a local the AIR-L optimizer later folds to a constant).
+def xa_air_rt_s_atomic_addr(ptr, idx, st):
+    if (al_eq(xa_air_v_op_tag(idx), sym("imm-i")) and al_num_eq((xa_air_v_op_arg1(idx) % 8), 0)):
+        return cons(cons(ptr, idx), st)
+    else:
+        r = xa_air_rt_emit1("pa_", "ptr", "l.ptr.add", [ptr, idx], st)
+        return cons(cons(head(head(r)), [sym("imm-i"), 0]), tail(r))
+
+# Issues a checked 64-bit acquire atomic load from a byte slice.
+def xa_air_rt_s_atomic_load(extra, vals, st):
+    idx = head(nth(3, vals))
+    st1 = xa_air_rt_s_atomic_checked(extra, head(nth(1, vals)), head(nth(2, vals)), idx, st)
+    ad = xa_air_rt_s_atomic_addr(head(nth(0, vals)), idx, st1)
+    return xa_air_rt_emit1_attrs("la_", "i64", "l.load.acq", [[sym("imm-type"), "i64"], head(head(ad)), tail(head(ad))], [["ord", "acq"]], tail(ad))
+
+# Issues a checked 64-bit release atomic store to a mutable byte slice.
+def xa_air_rt_s_atomic_store(extra, vals, st):
+    idx = head(nth(3, vals))
+    val = head(nth(4, vals))
+    st1 = xa_air_rt_s_atomic_checked(extra, head(nth(1, vals)), head(nth(2, vals)), idx, st)
+    ad = xa_air_rt_s_atomic_addr(head(nth(0, vals)), idx, st1)
+    return xa_air_rt_emit0_attrs("l.store.rel", [[sym("imm-type"), "i64"], head(head(ad)), tail(head(ad)), val], [["ord", "rel"]], tail(ad))
+
+# Issues a checked 64-bit seq-cst compare-and-swap returning the previous 64-bit word.
+def xa_air_rt_s_atomic_cas(extra, vals, st):
+    idx = head(nth(3, vals))
+    exp = head(nth(4, vals))
+    des = head(nth(5, vals))
+    st1 = xa_air_rt_s_atomic_checked(extra, head(nth(1, vals)), head(nth(2, vals)), idx, st)
+    ad = xa_air_rt_s_atomic_addr(head(nth(0, vals)), idx, st1)
+    return xa_air_rt_emit1_attrs("ac_", "i64", "l.cas", [[sym("imm-type"), "i64"], head(head(ad)), tail(head(ad)), exp, des], [["ord", "sc"]], tail(ad))
+
+# Issues a checked 64-bit seq-cst atomic fetch-add returning the previous 64-bit word.
+def xa_air_rt_s_atomic_xadd(extra, vals, st):
+    idx = head(nth(3, vals))
+    delta = head(nth(4, vals))
+    st1 = xa_air_rt_s_atomic_checked(extra, head(nth(1, vals)), head(nth(2, vals)), idx, st)
+    ad = xa_air_rt_s_atomic_addr(head(nth(0, vals)), idx, st1)
+    return xa_air_rt_emit1_attrs("ax_", "i64", "l.xadd", [[sym("imm-type"), "i64"], head(head(ad)), tail(head(ad)), delta], [["ord", "sc"]], tail(ad))
+
 # Emits a non-GC leaf call with read/write/trap/div effects, plus sync only for I/O-bearing callees.
 def xa_air_rt_s_call_leaf(callee, vals, st):
     ops = xa_air_rt_collect_ops(vals, None)
     return xa_air_rt_emit1_attrs("sl_", "i64", "call.rt", cons([sym("imm-sym"), head(callee)], ops), [["nogc", True], ["eff", (227 if al_truthy(tail(callee)) else 99)]], st)
+
+# Emits a volatile load after rejecting wasm32 targets.
+# local
+def xa_air_rt_emit_load_vol(mty, vals, st):
+    _chk = (
+        raise_err("Alien-S: MMIO is not supported on wasm32")
+        if al_truthy(xa_air_rt_in_list_p("wasm32", xa_air_rt_target_chain(xa_air_rt_st_target(st))))
+        else True
+    )
+    return xa_air_rt_emit1("lv_", mty, "l.load.vol", [[sym("imm-type"), mty], head(nth(0, vals)), head(nth(1, vals))], st)
 
 # Emits the AIR instruction for a value-producing Alien-S v2 form once all argument expressions are lowered.
 def xa_air_rt_finish_expr_call(kind, extra, vals, st):
@@ -1539,6 +1756,8 @@ def xa_air_rt_finish_expr_call(kind, extra, vals, st):
         return xa_air_rt_emit1("fm_", extra, "l.fma", [head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], st)
     elif al_equal(kind, sym("fmsub")):
         return xa_air_rt_emit1("fms_", extra, "l.fmsub", [head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], st)
+    elif al_equal(kind, sym("f16")):
+        return xa_air_rt_emit1("hf_", tail(extra), head(extra), [head(nth(0, vals))], st)
     elif al_equal(kind, sym("s-byte-at")):
         return xa_air_rt_s_byte_at(extra, head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals)), st)
     elif al_equal(kind, sym("s-load-u64")):
@@ -1547,6 +1766,12 @@ def xa_air_rt_finish_expr_call(kind, extra, vals, st):
         return xa_air_rt_s_load_w(nth(0, extra), nth(1, extra), nth(2, extra), head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals)), st)
     elif al_equal(kind, sym("s-mmio-load")):
         return xa_air_rt_s_mmio_load(extra, vals, st)
+    elif al_equal(kind, sym("s-atomic-load")):
+        return xa_air_rt_s_atomic_load(extra, vals, st)
+    elif al_equal(kind, sym("s-atomic-cas")):
+        return xa_air_rt_s_atomic_cas(extra, vals, st)
+    elif al_equal(kind, sym("s-atomic-xadd")):
+        return xa_air_rt_s_atomic_xadd(extra, vals, st)
     elif al_equal(kind, sym("s-call-leaf")):
         return xa_air_rt_s_call_leaf(extra, vals, st)
     elif al_equal(kind, sym("load")):
@@ -1554,7 +1779,9 @@ def xa_air_rt_finish_expr_call(kind, extra, vals, st):
     elif al_equal(kind, sym("load-acq")):
         return xa_air_rt_emit1_attrs("la_", extra, "l.load.acq", [[sym("imm-type"), extra], head(nth(0, vals)), head(nth(1, vals))], [["ord", "acq"]], st)
     elif al_equal(kind, sym("load-vol")):
-        return xa_air_rt_emit1("lv_", extra, "l.load.vol", [[sym("imm-type"), extra], head(nth(0, vals)), head(nth(1, vals))], st)
+        return xa_air_rt_emit_load_vol(extra, vals, st)
+    elif al_equal(kind, sym("isa-expr")):
+        return xa_air_rt_emit1_attrs("is_", "i64", "l.isa", xa_air_rt_collect_ops(vals, None), extra, st)
     elif al_equal(kind, sym("xadd")):
         return xa_air_rt_emit1_attrs("xa_", extra, "l.xadd", [[sym("imm-type"), extra], head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], [["ord", "sc"]], st)
     elif al_equal(kind, sym("xchg")):
@@ -1649,6 +1876,12 @@ def xa_air_rt_finish_stmt_call(kind, extra, vals, st):
         return xa_air_rt_s_put_w(nth(0, extra), nth(1, extra), nth(2, extra), head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals)), head(nth(3, vals)), st)
     elif al_equal(kind, sym("s-mmio-put")):
         return xa_air_rt_s_mmio_put(extra, vals, st)
+    elif al_equal(kind, sym("s-atomic-store")):
+        return xa_air_rt_s_atomic_store(extra, vals, st)
+    elif al_equal(kind, sym("s-atomic-cas-void")):
+        return tail(xa_air_rt_s_atomic_cas(extra, vals, st))
+    elif al_equal(kind, sym("s-atomic-xadd-void")):
+        return tail(xa_air_rt_s_atomic_xadd(extra, vals, st))
     elif al_equal(kind, sym("store")):
         return xa_air_rt_emit0("l.store", [[sym("imm-type"), extra], head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], st)
     elif al_equal(kind, sym("store-rel")):
@@ -1684,6 +1917,8 @@ def xa_air_rt_finish_stmt_call(kind, extra, vals, st):
         return xa_air_rt_emit0("l.memset", xa_air_rt_collect_ops(vals, None), st)
     elif al_equal(kind, sym("icache-flush")):
         return xa_air_rt_emit0("l.icache.flush", xa_air_rt_collect_ops(vals, None), st)
+    elif al_equal(kind, sym("isa-void")):
+        return xa_air_rt_emit0_attrs("l.isa", xa_air_rt_collect_ops(vals, None), extra, st)
     elif al_equal(kind, sym("let-mv")):
         bs = nth(0, extra)
         aop = nth(1, extra)
@@ -2225,6 +2460,7 @@ def xa_air_rt_step_expr_alu(hd, form, kstk, st):
         al_equal(hd, "f32->f64") or
         al_equal(hd, "f64->f32") or
         al_equal(hd, "popcnt") or
+        al_equal(hd, "popcnt-swar") or
         al_equal(hd, "clz") or
         al_equal(hd, "ctz") or
         al_equal(hd, "bswap32") or
@@ -2298,6 +2534,10 @@ def xa_air_rt_step_expr_alu(hd, form, kstk, st):
         return xa_air_rt_eval_args(sym("fmsub"), "f64", [nth(1, form), nth(2, form), nth(3, form)], None, kstk, st)
     elif al_equal(hd, "f32-fmsub"):
         return xa_air_rt_eval_args(sym("fmsub"), "f32", [nth(1, form), nth(2, form), nth(3, form)], None, kstk, st)
+    elif al_equal(hd, "f16-widen"):
+        return xa_air_rt_eval_args(sym("f16"), cons("l.f16.widen", "f32"), [nth(1, form)], None, kstk, st)
+    elif al_equal(hd, "f16-narrow"):
+        return xa_air_rt_eval_args(sym("f16"), cons("l.f16.narrow", "i64"), [nth(1, form)], None, kstk, st)
     else:
         return xa_air_rt_step_expr_mem(hd, form, kstk, st)
 
@@ -2333,6 +2573,12 @@ def xa_air_rt_step_expr_mem(hd, form, kstk, st):
         return xa_air_rt_eval_args(sym("s-load-w"), [nth(1, form), nth(2, form), xa_air_rt_kw_str(nth(3, form))], tail(tail(tail(tail(form)))), None, kstk, st)
     elif al_equal(hd, "xa-s-mmio-load"):
         return xa_air_rt_eval_args(sym("s-mmio-load"), nth(1, form), tail(tail(form)), None, kstk, st)
+    elif al_equal(hd, "xa-s-atomic-load"):
+        return xa_air_rt_eval_args(sym("s-atomic-load"), nth(1, form), tail(tail(form)), None, kstk, st)
+    elif al_equal(hd, "xa-s-atomic-cas"):
+        return xa_air_rt_eval_args(sym("s-atomic-cas"), nth(1, form), tail(tail(form)), None, kstk, st)
+    elif al_equal(hd, "xa-s-atomic-xadd"):
+        return xa_air_rt_eval_args(sym("s-atomic-xadd"), nth(1, form), tail(tail(form)), None, kstk, st)
     elif (al_equal(hd, "xa-s-call-leaf") or al_equal(hd, "xa-s-call-leaf-sync")):
         return xa_air_rt_eval_args(sym("s-call-leaf"), cons(xa_air_rt_lbl_str(nth(1, form)), al_equal(hd, "xa-s-call-leaf-sync")), tail(tail(form)), None, kstk, st)
     elif al_equal(hd, "load"):
@@ -2348,6 +2594,13 @@ def xa_air_rt_step_expr_mem(hd, form, kstk, st):
     elif al_equal(hd, "load-vol"):
         mty = xa_air_rt_parse_ty(nth(1, form))
         return xa_air_rt_eval_args(sym("load-vol"), mty, [nth(2, form), nth(3, form)], None, kstk, st)
+    elif al_equal(hd, "isa"):
+        kind = nth(1, form)
+        has_sr = al_equal(kind, "a64-mrs")
+        sr = (nth(2, form) if al_truthy(has_sr) else None)
+        aforms = (tail(tail(tail(form))) if al_truthy(has_sr) else tail(tail(form)))
+        attrs = xa_air_rt_isa_attrs(kind, sr, st)
+        return xa_air_rt_eval_args(sym("isa-expr"), attrs, aforms, None, kstk, st)
     elif al_equal(hd, "xadd"):
         mty = xa_air_rt_parse_ty(nth(1, form))
         return xa_air_rt_eval_args(sym("xadd"), mty, [nth(2, form), nth(3, form), nth(4, form)], None, kstk, st)
@@ -2476,6 +2729,10 @@ def xa_air_rt_step_stmt(form, kstk, st):
                 return xa_air_rt_eval_args(sym("let-mv-call"), [bs, xa_air_rt_lbl_str(nth(1, expr))], tail(tail(expr)), True, kstk1, st)
             elif al_equal(ehd, "call-clo"):
                 return xa_air_rt_eval_args(sym("let-mv-clo"), [bs], tail(expr), True, kstk1, st)
+            elif al_equal(ehd, "isa"):
+                kind = nth(1, expr)
+                attrs = xa_air_rt_isa_attrs(kind, None, st)
+                return xa_air_rt_eval_args(sym("let-mv"), [bs, "l.isa", None, attrs], tail(tail(expr)), True, kstk1, st)
             else:
                 raise RuntimeError(("xa-air-rt: unsupported let-mv expr " + (ehd if stringp(ehd) else format_sexp(expr))))
         elif al_equal(hd, "set!"):
@@ -2593,6 +2850,12 @@ def xa_air_rt_step_stmt_ctl(hd, form, kstk, st):
         return xa_air_rt_eval_args(sym("s-put-w"), [nth(1, form), nth(2, form), xa_air_rt_kw_str(nth(3, form))], tail(tail(tail(tail(form)))), True, kstk, st)
     elif al_equal(hd, "xa-s-mmio-put"):
         return xa_air_rt_eval_args(sym("s-mmio-put"), nth(1, form), tail(tail(form)), True, kstk, st)
+    elif al_equal(hd, "xa-s-atomic-store"):
+        return xa_air_rt_eval_args(sym("s-atomic-store"), nth(1, form), tail(tail(form)), True, kstk, st)
+    elif al_equal(hd, "xa-s-atomic-cas"):
+        return xa_air_rt_eval_args(sym("s-atomic-cas-void"), nth(1, form), tail(tail(form)), True, kstk, st)
+    elif al_equal(hd, "xa-s-atomic-xadd"):
+        return xa_air_rt_eval_args(sym("s-atomic-xadd-void"), nth(1, form), tail(tail(form)), True, kstk, st)
     else:
         return xa_air_rt_step_stmt_mem(hd, form, kstk, st)
 
@@ -2621,6 +2884,13 @@ def xa_air_rt_step_stmt_mem(hd, form, kstk, st):
         return xa_air_rt_apply_k_unit(kstk, xa_air_rt_emit0_attrs("l.fence", None, [["ord", ord]], st))
     elif al_equal(hd, "spin-hint"):
         return xa_air_rt_apply_k_unit(kstk, xa_air_rt_emit0("l.spin-hint", None, st))
+    elif al_equal(hd, "isa-void"):
+        kind = nth(1, form)
+        has_sr = al_equal(kind, "a64-msr")
+        sr = (nth(2, form) if al_truthy(has_sr) else None)
+        aforms = (tail(tail(tail(form))) if al_truthy(has_sr) else tail(tail(form)))
+        attrs = xa_air_rt_isa_attrs(kind, sr, st)
+        return xa_air_rt_eval_args(sym("isa-void"), attrs, aforms, True, kstk, st)
     elif al_equal(hd, "storex"):
         mty = xa_air_rt_parse_ty(nth(1, form))
         sc = nth(4, form)

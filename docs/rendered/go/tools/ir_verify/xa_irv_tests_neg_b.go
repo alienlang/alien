@@ -9352,6 +9352,9 @@ func xavAirNegGroup40() []any {
 			[]any{0, "xfn_w7c_9"},
 			[]any{15, 11, "xfn_w7c_9"},
 			[]any{14, 0, 12, 4},
+			[]any{14, 2, 12, 16},
+			[]any{22, 2, 13},
+			[]any{5, "a", ".Lw7x"},
 			[]any{11, 12, 16},
 			[]any{3, 0, 4, 11},
 			[]any{14, 1, 0, -4},
@@ -11179,6 +11182,8 @@ func xavAirNegativeTests() any {
 			xavAirNegativeTestsR67Tc216(),
 			xavAirNegGroup48(),
 			xavAirNegGroup49(),
+			xavAirNegGroup50(),
+			xavAirNegGroup51(),
 		},
 		nil,
 	)

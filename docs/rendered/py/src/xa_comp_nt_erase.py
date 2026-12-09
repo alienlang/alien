@@ -497,20 +497,26 @@ def xa_nte_cmod_with(mod, ft, st):
     )
     return xa_cmod_set_typtbl(mod1, [ft1, xa_nte_st0(st)])
 
-# Adds every symbol name occurring in a form tree (quoted data skipped) to set `acc`.
-def xa_nte_syms(stk, acc):
-    if (stk is None):
-        return acc
-    elif (symbolp(head(stk)) and (not (head(stk) is None))):
-        return xa_nte_syms(tail(stk), map_put(acc, string_downcase(str(head(stk))), True))
-    elif (pairp(head(stk)) is None):
-        return xa_nte_syms(tail(stk), acc)
-    elif (symbolp(head(head(stk))) and al_equal(str(head(head(stk))), "quote")):
-        return xa_nte_syms(tail(stk), acc)
-    elif al_truthy(xa_proper_list_p(head(stk))):
-        return xa_nte_syms(xa_rev_prepend(head(stk), tail(stk)), acc)
+# Adds every symbol name occurring in the forms of proper list `cur` (quoted data skipped) to set `acc`, keeping
+# the pending list tails on `stk` so a nested list costs one cons instead of one per element.
+def xa_nte_syms(cur, stk, acc):
+    if (not pairp(cur)):
+        if (stk is None):
+            return acc
+        else:
+            return xa_nte_syms(head(stk), tail(stk), acc)
     else:
-        return xa_nte_syms(tail(stk), acc)
+        e = head(cur)
+        if (symbolp(e) and (not (e is None))):
+            return xa_nte_syms(tail(cur), stk, map_put(acc, string_downcase(str(e)), True))
+        elif (pairp(e) is None):
+            return xa_nte_syms(tail(cur), stk, acc)
+        elif (symbolp(head(e)) and al_equal(str(head(e)), "quote")):
+            return xa_nte_syms(tail(cur), stk, acc)
+        elif al_truthy(xa_proper_list_p(e)):
+            return xa_nte_syms(e, (stk if (tail(cur) is None) else cons(tail(cur), stk)), acc)
+        else:
+            return xa_nte_syms(tail(cur), stk, acc)
 
 # Symbols referenced by the bodies of the non-helper functions of `names`.
 def xa_nte_ref_syms(names, funs, hm, acc):
@@ -521,13 +527,13 @@ def xa_nte_ref_syms(names, funs, hm, acc):
         return xa_nte_ref_syms(tail(names), funs, hm, (
             acc
             if (al_truthy(xa_sb_has_p(head(names), hm)) or (pairp(frec) is None))
-            else xa_nte_syms([nth(3, frec)], acc)
+            else xa_nte_syms([nth(3, frec)], None, acc)
         ))
 
 # Function order without the erased helpers nothing references any more (exported helpers stay), so an erased
 # program carries no dead wrapper functions.
 def xa_nte_live_ord(names, funs, hm, tops, exps):
-    refs = xa_nte_ref_syms(names, funs, hm, xa_nte_syms([tops], {}))
+    refs = xa_nte_ref_syms(names, funs, hm, xa_nte_syms([tops], None, {}))
     return xa_nte_live_ord_loop(names, hm, refs, exps, None)
 
 # Filter loop of `xa-nte-live-ord`.
@@ -608,22 +614,27 @@ def xa_nte_ft_left(ks, ft):
     else:
         return xa_nte_ft_left(tail(ks), ft)
 
-# True when an expression tree still holds a cast.
-def xa_nte_cast_left_p(stk):
-    if (stk is None):
-        return None
-    elif (pairp(head(stk)) is None):
-        return xa_nte_cast_left_p(tail(stk))
-    elif (symbolp(head(head(stk))) and al_equal(str(head(head(stk))), "quote")):
-        return xa_nte_cast_left_p(tail(stk))
-    elif (symbolp(head(head(stk))) and
-        (not (head(head(stk)) is None)) and
-        al_truthy(xa_nt_cast_head_p(str(head(head(stk)))))):
-        return True
-    elif al_truthy(xa_proper_list_p(head(stk))):
-        return xa_nte_cast_left_p(xa_rev_prepend(head(stk), tail(stk)))
+# True when a form of proper list `cur` still holds a cast (quoted data skipped); pending list tails wait on `stk`,
+# so the walk conses once per nested list and converts each head symbol to a string once.
+def xa_nte_cast_left_p(cur, stk):
+    if (not pairp(cur)):
+        if (stk is None):
+            return None
+        else:
+            return xa_nte_cast_left_p(head(stk), tail(stk))
+    elif (pairp(head(cur)) is None):
+        return xa_nte_cast_left_p(tail(cur), stk)
     else:
-        return xa_nte_cast_left_p(tail(stk))
+        e = head(cur)
+        hs = (str(head(e)) if (symbolp(head(e)) and (not (head(e) is None))) else None)
+        if al_equal(hs, "quote"):
+            return xa_nte_cast_left_p(tail(cur), stk)
+        elif (al_truthy(hs) and al_truthy(xa_nt_cast_head_p(hs))):
+            return True
+        elif al_truthy(xa_proper_list_p(e)):
+            return xa_nte_cast_left_p(e, (stk if (tail(cur) is None) else cons(tail(cur), stk)))
+        else:
+            return xa_nte_cast_left_p(tail(cur), stk)
 
 # First function of `names` whose body still holds a cast, or nil.
 def xa_nte_fn_cast_left(names, funs):
@@ -631,7 +642,7 @@ def xa_nte_fn_cast_left(names, funs):
         return None
     elif al_truthy((
         lambda frec:
-            (xa_nte_cast_left_p([nth(3, frec)]) if pairp(frec) else None)
+            (xa_nte_cast_left_p([nth(3, frec)], None) if pairp(frec) else None)
     )(xa_sb_get_val(head(names), funs))):
         return head(names)
     else:

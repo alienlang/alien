@@ -31,7 +31,7 @@
  *
  * RT_W8A8_PTX is generated from the CUDA C source in the `#if 0` block below
  * (nvcc 12.8 -std=c++17 -arch=sm_80 -ptx -O3, ".version" pinned to 7.0;
- * verified by tools/scripts/verify_ptx_repro.py & audit_all_ptx_sass.py:
+ * verified by tools/scripts/verify-ptx-repro.aln & audit-all-ptx-sass.aln:
  * 0 bytes stack frame, 0 spill stores, 0 spill loads on sm_80 and sm_90).
  * ------------------------------------------------------------------------- */
 

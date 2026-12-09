@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T24 paper cut C: a quasiquote template is data for trait Pass A, but a forged dyn tag inside one is still
+;; rejected, in a trait-free unit too.
+(def f () -> sym `|__struct_ dyn:get|)
+(def main () -> sym (f))

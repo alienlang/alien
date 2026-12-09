@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 167 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 179 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -509,7 +509,7 @@ pub fn xa_be_a64_tco_fn_ok_p(xs: Val, sv_m: Val, has_cand: Val) -> Val {
                 let cand = if stringp(tgt) {
                     if (!al_truthy(&(xa_be_a64_peep_noreturn_trap_p(tgt)))) {
                         al_or(
-                            xa_be_a64_peep_rt_sv_p(tgt),
+                            xa_be_a64_tco_rt_ok_p(tgt),
                             || ((!sv_m.is_none()) && ((!(al_eq(sv_m, true))) && sv_m.contains_key(tgt)))
                         )
                     } else {
@@ -642,7 +642,7 @@ pub fn xa_be_a64_tco_rewrite(xs: Val, sv_m: Val, epi_m: Val, acc: Val) -> Val {
                 if stringp(tgt) {
                     if (!al_truthy(&(xa_be_a64_peep_noreturn_trap_p(tgt)))) {
                         al_or(
-                            xa_be_a64_peep_rt_sv_p(tgt),
+                            xa_be_a64_tco_rt_ok_p(tgt),
                             || ((!sv_m.is_none()) && ((!(al_eq(sv_m, true))) && sv_m.contains_key(tgt)))
                         )
                     } else {
@@ -662,6 +662,14 @@ pub fn xa_be_a64_tco_rewrite(xs: Val, sv_m: Val, epi_m: Val, acc: Val) -> Val {
             xa_be_a64_tco_rewrite(tail(xs), sv_m, epi_m, cons(ins, acc))
         }
     }
+}
+
+/// Runtime helpers the sibling TCO may tail-jump to: single-value allocators (`xa-be-a64-peep-rt-sv-p`) whose only
+/// failure, out of memory, is a fatal exit. Every other helper can raise a catchable error (`vec-ref` out of bounds,
+/// `car` of a non-pair, a non-fixnum `+`), whose backtrace would lose the frame of the function that tail-jumped, the one
+/// whose operation failed; x86-64 keeps that call a call, so both targets print the same frames.
+pub fn xa_be_a64_tco_rt_ok_p(lbl: Val) -> Val {
+    (stringp(lbl) && ((lbl == "rt_alloc") || ((lbl == "rt_alloc_slow") || (lbl == "rt_b_cons"))))
 }
 
 /// Sibling tail-call optimization for framed non-profiled functions without escaping `x29` or stack args:
@@ -803,8 +811,9 @@ pub fn xa_be_a64_ccsw_setup_ok_p(xs: Val, d16: Val, d17: Val, df: Val) -> Val {
 }
 
 /// Split a cold block starting right after `(lbl L_cold)` into a cold-block spec:
-/// - `(list 'trap lbl setup callee rest-after)` for noreturn trap blocks, or
-/// - `(list 'cold lbl setup callee post term-ins uses-fp-p rest-after)` for single cold-call blocks, or nil.
+/// - `(list 'trap lbl setup callee rest-after bl-ins)` for noreturn trap blocks, or
+/// - `(list 'cold lbl setup callee post term-ins uses-fp-p rest-after bl-ins)` for single cold-call blocks, or nil
+/// (`bl-ins` the original call instruction, re-emitted as the same object; `callee` is it while parsing).
 pub fn xa_be_a64_ccsw_parse_cold_blk(lbl: Val, xs: Val, seen_bl: Val, setup_rev: Val, callee: Val, post_rev: Val, uses_fp: Val, k: Val) -> Val {
     if (xs.is_none() || (k > 26)) {
         None
@@ -821,14 +830,14 @@ pub fn xa_be_a64_ccsw_parse_cold_blk(lbl: Val, xs: Val, seen_bl: Val, setup_rev:
                 pairp(r1) &&
                 al_eq(head(head(r1)), sym("brk"))) {
                 if al_truthy(&(xa_be_a64_ccsw_setup_ok_p(reverse(setup_rev), None, None, None))) {
-                    vec![sym("trap"), lbl, reverse(setup_rev), tgt, tail(r1)]
+                    vec![sym("trap"), lbl, reverse(setup_rev), tgt, tail(r1), ins]
                 } else {
                     None
                 }
             } else if al_truthy(&(xa_be_a64_ccsw_cold_callee_p(tgt))) {
                 let setup = reverse(setup_rev);
                 if al_truthy(&(xa_be_a64_ccsw_setup_ok_p(setup, None, None, None))) {
-                    xa_be_a64_ccsw_parse_cold_blk(lbl, r1, true, setup, tgt, None, uses_fp, al_wrap((k + 1)))
+                    xa_be_a64_ccsw_parse_cold_blk(lbl, r1, true, setup, ins, None, uses_fp, al_wrap((k + 1)))
                 } else {
                     None
                 }
@@ -838,7 +847,7 @@ pub fn xa_be_a64_ccsw_parse_cold_blk(lbl: Val, xs: Val, seen_bl: Val, setup_rev:
         } else if (al_truthy(&(seen_bl)) &&
             al_eq(op, sym("b")) &&
             al_truthy(&(xa_be_a64_peep_local_lbl_p(nth(1, ins))))) {
-            vec![sym("cold"), lbl, setup_rev, callee, reverse(post_rev), ins, uses_fp, r1]
+            vec![sym("cold"), lbl, setup_rev, nth(1, callee), reverse(post_rev), ins, uses_fp, r1, callee]
         } else if (al_truthy(&(seen_bl)) &&
             (ins == vec![sym("mov-rr"), 31, 29]) &&
             pairp(r1) &&
@@ -847,7 +856,17 @@ pub fn xa_be_a64_ccsw_parse_cold_blk(lbl: Val, xs: Val, seen_bl: Val, setup_rev:
             (al_eq(head(nth(1, r1)), sym("ret")) ||
                 (al_eq(head(nth(1, r1)), sym("b")) &&
                     (!(al_truthy(&(xa_be_a64_peep_local_lbl_p(nth(1, nth(1, r1)))))))))) {
-            vec![sym("cold"), lbl, setup_rev, callee, reverse(post_rev), nth(1, r1), uses_fp, tail(tail(r1))]
+            vec![
+                sym("cold"),
+                lbl,
+                setup_rev,
+                nth(1, callee),
+                reverse(post_rev),
+                nth(1, r1),
+                uses_fp,
+                tail(tail(r1)),
+                callee
+            ]
         } else if al_truthy(&({
             let __xar_case_k = op;
             if __xar_case_k == sym("bl") || __xar_case_k == sym("blr") || __xar_case_k == sym("br") || __xar_case_k == sym("b") || __xar_case_k == sym("b-far") || __xar_case_k == sym("bcond") || __xar_case_k == sym("bcond-far") || __xar_case_k == sym("cbz") || __xar_case_k == sym("cbz-far") || __xar_case_k == sym("cbnz") || __xar_case_k == sym("cbnz-far") || __xar_case_k == sym("tbz") || __xar_case_k == sym("tbz-far") || __xar_case_k == sym("tbnz") || __xar_case_k == sym("tbnz-far") || __xar_case_k == sym("ret") || __xar_case_k == sym("brk") || __xar_case_k == sym("svc") || __xar_case_k == sym("stp-pre") || __xar_case_k == sym("ldp-post") {
@@ -1311,13 +1330,24 @@ pub fn xa_be_a64_ccsw_emit_bridge_a(cb: Val, fr: Val, cs_gc: Val, cs_raw: Val, r
     };
     let __th_2 = xa_be_a64_ccsw_emit_saves(raw_saves, __th_1);
     let __th_3 = xa_be_a64_ccsw_subst_list(setup, remap_m, __th_2);
-    let __th_4 = cons(vec![sym("bl"), callee], __th_3);
+    let __th_4 = cons(xa_be_a64_ccsw_bl(cb, 8), __th_3);
     let __th_5 = xa_be_a64_ccsw_emit_loads(gc_saves, __th_4);
     let __th_6 = xa_be_a64_ccsw_emit_loads(raw_saves, __th_5);
     let __th_7 = xa_be_a64_ccsw_subst_list(post, remap_m, __th_6);
     let __th_8 = cons(vec![sym("mov-rr"), 31, 29], __th_7);
     let __th_9 = cons(vec![sym("ldp-post"), 29, 30, 31, 2], __th_8);
     cons(term, __th_9)
+}
+
+/// The call instruction of cold-block spec `cb`: its original object (element `k`) when kept, else a fresh
+/// `bl callee` (the dump evidence binds calls by object identity).
+pub fn xa_be_a64_ccsw_bl(cb: Val, k: Val) -> Val {
+    let o = (if (xa_list_len(cb) > k) { nth(k, cb) } else { None });
+    if pairp(o) {
+        o
+    } else {
+        vec![sym("bl"), nth(3, cb)]
+    }
 }
 
 /// Emit all partitioned hot items and cold bridges onto reversed accumulator `acc`.
@@ -1332,7 +1362,7 @@ pub fn xa_be_a64_ccsw_emit_items(items: Val, fr: Val, pro: Val, any_fp: Val, cs_
             let a1 = cons(
                 vec![sym("brk"), 0],
                 cons(
-                    vec![sym("bl"), nth(3, it)],
+                    xa_be_a64_ccsw_bl(it, 5),
                     cons(vec![sym("mov-rr"), 29, 31], cons(vec![sym("stp-pre"), 29, 30, 31, -2], a0))
                 )
             );
@@ -1341,7 +1371,7 @@ pub fn xa_be_a64_ccsw_emit_items(items: Val, fr: Val, pro: Val, any_fp: Val, cs_
             if al_truthy(&(any_fp)) {
                 let a0 = xa_rev_prepend(pro, cons(vec![sym("lbl"), nth(1, it)], acc));
                 let a1 = xa_rev_prepend(nth(2, it), a0);
-                let a2 = cons(vec![sym("bl"), nth(3, it)], a1);
+                let a2 = cons(xa_be_a64_ccsw_bl(it, 8), a1);
                 let a3 = xa_rev_prepend(nth(4, it), a2);
                 let a4 = cons(nth(5, it), cons(vec![sym("ldp-post"), 29, 30, 31, 2], cons(vec![sym("mov-rr"), 31, 29], a3)));
                 xa_be_a64_ccsw_emit_items(tail(items), fr, pro, any_fp, cs_gc, cs_raw, remap_m, cold_live_m, a4)
@@ -1693,7 +1723,7 @@ pub fn xa_be_a64_find_shared_epi(ord: Val, blks: Val, rets: Val, valtbl: Val, ho
 }
 
 /// Emit one function's prologue, entry parameter setup, lowered blocks, shared cold epilogue, and cold stubs.
-pub fn xa_be_a64_emit_fn_body_ex(air_l_fn: Val, ra_res: Val, loc_map: Val, vmap: Val, fr: Val, target: Val, clo_self_vids: Val, fn_lbl_map: Val, data_map: Val, blk_lbl_map: Val, bmap: Val, use_cnt_m: Val, bjoin_m: Val, emit_ord: Val, has_sw_p: Val, cmod1: Val) -> Val {
+pub fn xa_be_a64_emit_fn_body_ex(air_l_fn: Val, ra_res: Val, loc_map: Val, vmap: Val, fr: Val, target: Val, clo_self_vids: Val, fn_lbl_map: Val, data_map: Val, blk_lbl_map: Val, bmap: Val, use_cnt_m: Val, bjoin_m: Val, emit_ord: Val, has_sw_p: Val, cmod1: Val, ev_p: Val) -> Val {
     let fname = xa_air_fn_name(air_l_fn);
     let fn_lbl = xa_be_a64_fn_lbl(fname, fn_lbl_map);
     let fattrs = xa_air_fn_attrs(air_l_fn);
@@ -1743,19 +1773,24 @@ pub fn xa_be_a64_emit_fn_body_ex(air_l_fn: Val, ra_res: Val, loc_map: Val, vmap:
         head(jres),
         epi_info,
         cmod1,
-        no_tc_p
+        no_tc_p,
+        ev_p
     ];
     let st0 = vec![None, None, tail(epi_r)];
     let st1 = xa_be_a64_emit_prologue_opts(fn_lbl, entry_aliases, noguard_p, fr, st0);
     let st2 = xa_be_a64_emit_entry_params(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, st1);
     let st3 = xa_be_a64_lower_blks_loop(emit_ord, air_l_fn, ctx, st2);
-    let ir_list = xa_rev_prepend(nth(0, st3), reverse(nth(1, st3)));
+    let cold = reverse(nth(1, st3));
+    let ir_list = xa_rev_prepend(
+        nth(0, st3),
+        (if al_truthy(&(ev_p)) { cons(vec![sym("air-mark"), sym("cold")], cold) } else { cold })
+    );
     cons(ir_list, nth(2, st3))
 }
 
 /// Emit one function's lowered AArch64 IR using default switch and bool-join settings.
 pub fn xa_be_a64_emit_fn_body(air_l_fn: Val, ra_res: Val, loc_map: Val, vmap: Val, fr: Val, target: Val, clo_self_vids: Val, fn_lbl_map: Val, data_map: Val, blk_lbl_map: Val, bmap: Val, use_cnt_m: Val, emit_ord: Val, cmod1: Val) -> Val {
-    xa_be_a64_emit_fn_body_ex(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, fn_lbl_map, data_map, blk_lbl_map, bmap, use_cnt_m, None, emit_ord, true, cmod1)
+    xa_be_a64_emit_fn_body_ex(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, fn_lbl_map, data_map, blk_lbl_map, bmap, use_cnt_m, None, emit_ord, true, cmod1, None)
 }
 
 /// Scan one AIR-L function's block terminators to check single-value return eligibility, returning `(cons ok-p tail-dep-lbls)`.
@@ -2419,7 +2454,7 @@ fn xa_be_a64_ipra_put_lbls(ir: Val, mask: Val, m: Val) -> Val {
 fn xa_be_a64_ipra_ins_mask(ins: Val, own: Val, lbl_m: Val) -> Val {
     let op = head(ins);
     let __xar_case_k = op;
-    if __xar_case_k == sym("lbl") || __xar_case_k == sym("align8") || __xar_case_k == sym("align16") || __xar_case_k == sym("align32") || __xar_case_k == sym("nop") || __xar_case_k == sym("ret") || __xar_case_k == sym("brk") || __xar_case_k == sym("dmb-ish") || __xar_case_k == sym("dmb-ishld") || __xar_case_k == sym("dmb-osh") || __xar_case_k == sym("dmb-oshld") || __xar_case_k == sym("dsb-ish") || __xar_case_k == sym("dsb-sy") || __xar_case_k == sym("isb") || __xar_case_k == sym("yield") || __xar_case_k == sym("clrex") || __xar_case_k == sym("cmp-r") || __xar_case_k == sym("cmp-sp") || __xar_case_k == sym("cmp-r-asr63") || __xar_case_k == sym("cmp-r-lsl") || __xar_case_k == sym("cmp-r-lsr") || __xar_case_k == sym("cmp-r-asr") || __xar_case_k == sym("cmp-i") || __xar_case_k == sym("cmp-i12") || __xar_case_k == sym("cmn-i") || __xar_case_k == sym("cmn-i12") || __xar_case_k == sym("ccmp-i") || __xar_case_k == sym("tst-r") || __xar_case_k == sym("tst-r-lsl") || __xar_case_k == sym("tst-r-lsr") || __xar_case_k == sym("tst-r-asr") || __xar_case_k == sym("tst-bm") || __xar_case_k == sym("tst-bm0") || __xar_case_k == sym("str-x") || __xar_case_k == sym("stur-x") || __xar_case_k == sym("str-w") || __xar_case_k == sym("stur-w") || __xar_case_k == sym("str-h") || __xar_case_k == sym("stur-h") || __xar_case_k == sym("str-b") || __xar_case_k == sym("stur-b") || __xar_case_k == sym("str-rx") || __xar_case_k == sym("str-rw") || __xar_case_k == sym("str-rh") || __xar_case_k == sym("str-rb") || __xar_case_k == sym("stlr-x") || __xar_case_k == sym("stlr-w") || __xar_case_k == sym("stlr-h") || __xar_case_k == sym("stlr-b") || __xar_case_k == sym("stp-off") {
+    if __xar_case_k == sym("lbl") || __xar_case_k == sym("align8") || __xar_case_k == sym("align16") || __xar_case_k == sym("align32") || __xar_case_k == sym("nop") || __xar_case_k == sym("ret") || __xar_case_k == sym("brk") || __xar_case_k == sym("dmb-ish") || __xar_case_k == sym("dmb-ishld") || __xar_case_k == sym("dmb-osh") || __xar_case_k == sym("dmb-oshld") || __xar_case_k == sym("dsb-ish") || __xar_case_k == sym("dsb-ishst") || __xar_case_k == sym("dsb-sy") || __xar_case_k == sym("isb") || __xar_case_k == sym("wfi") || __xar_case_k == sym("yield") || __xar_case_k == sym("clrex") || __xar_case_k == sym("cmp-r") || __xar_case_k == sym("cmp-sp") || __xar_case_k == sym("cmp-r-asr63") || __xar_case_k == sym("cmp-r-lsl") || __xar_case_k == sym("cmp-r-lsr") || __xar_case_k == sym("cmp-r-asr") || __xar_case_k == sym("cmp-i") || __xar_case_k == sym("cmp-i12") || __xar_case_k == sym("cmn-i") || __xar_case_k == sym("cmn-i12") || __xar_case_k == sym("ccmp-i") || __xar_case_k == sym("tst-r") || __xar_case_k == sym("tst-r-lsl") || __xar_case_k == sym("tst-r-lsr") || __xar_case_k == sym("tst-r-asr") || __xar_case_k == sym("tst-bm") || __xar_case_k == sym("tst-bm0") || __xar_case_k == sym("str-x") || __xar_case_k == sym("stur-x") || __xar_case_k == sym("str-w") || __xar_case_k == sym("stur-w") || __xar_case_k == sym("str-h") || __xar_case_k == sym("stur-h") || __xar_case_k == sym("str-b") || __xar_case_k == sym("stur-b") || __xar_case_k == sym("str-rx") || __xar_case_k == sym("str-rw") || __xar_case_k == sym("str-rh") || __xar_case_k == sym("str-rb") || __xar_case_k == sym("stlr-x") || __xar_case_k == sym("stlr-w") || __xar_case_k == sym("stlr-h") || __xar_case_k == sym("stlr-b") || __xar_case_k == sym("stp-off") {
         0
     } else if __xar_case_k == sym("stp-pre") {
         if (nth(3, ins) == 31) {
@@ -2441,7 +2476,7 @@ fn xa_be_a64_ipra_ins_mask(ins: Val, own: Val, lbl_m: Val) -> Val {
         } else {
             -1
         }
-    } else if __xar_case_k == sym("mov-rr") || __xar_case_k == sym("movz") || __xar_case_k == sym("movn") || __xar_case_k == sym("movk") || __xar_case_k == sym("neg-r") || __xar_case_k == sym("mvn-r") || __xar_case_k == sym("add-i") || __xar_case_k == sym("sub-i") || __xar_case_k == sym("add-i12") || __xar_case_k == sym("sub-i12") || __xar_case_k == sym("adds-i") || __xar_case_k == sym("subs-i") || __xar_case_k == sym("adds-i12") || __xar_case_k == sym("subs-i12") || __xar_case_k == sym("add-r") || __xar_case_k == sym("sub-r") || __xar_case_k == sym("adds-r") || __xar_case_k == sym("subs-r") || __xar_case_k == sym("add-ext") || __xar_case_k == sym("sub-ext") || __xar_case_k == sym("add-r-lsl") || __xar_case_k == sym("add-r-lsr") || __xar_case_k == sym("add-r-asr") || __xar_case_k == sym("sub-r-lsl") || __xar_case_k == sym("sub-r-lsr") || __xar_case_k == sym("sub-r-asr") || __xar_case_k == sym("and-r") || __xar_case_k == sym("bic-r") || __xar_case_k == sym("orr-r") || __xar_case_k == sym("eor-r") || __xar_case_k == sym("orn-r") || __xar_case_k == sym("and-r-lsl") || __xar_case_k == sym("and-r-lsr") || __xar_case_k == sym("and-r-asr") || __xar_case_k == sym("orr-r-lsl") || __xar_case_k == sym("orr-r-lsr") || __xar_case_k == sym("orr-r-asr") || __xar_case_k == sym("eor-r-lsl") || __xar_case_k == sym("eor-r-lsr") || __xar_case_k == sym("eor-r-asr") || __xar_case_k == sym("and-bm") || __xar_case_k == sym("and-bm0") || __xar_case_k == sym("orr-bm") || __xar_case_k == sym("orr-bm0") || __xar_case_k == sym("eor-bm") || __xar_case_k == sym("eor-bm0") || __xar_case_k == sym("mul") || __xar_case_k == sym("smulh") || __xar_case_k == sym("umulh") || __xar_case_k == sym("madd") || __xar_case_k == sym("msub") || __xar_case_k == sym("sdiv") || __xar_case_k == sym("udiv") || __xar_case_k == sym("lslv") || __xar_case_k == sym("lsrv") || __xar_case_k == sym("asrv") || __xar_case_k == sym("rorv") || __xar_case_k == sym("rorv32") || __xar_case_k == sym("ror-i32") || __xar_case_k == sym("ror-i64") || __xar_case_k == sym("ubfm") || __xar_case_k == sym("sbfm") || __xar_case_k == sym("rbit") || __xar_case_k == sym("clz") || __xar_case_k == sym("rev") || __xar_case_k == sym("rev32") || __xar_case_k == sym("cset") || __xar_case_k == sym("csel") || __xar_case_k == sym("csinc") || __xar_case_k == sym("csinv") || __xar_case_k == sym("csneg") || __xar_case_k == sym("adr-lbl") || __xar_case_k == sym("adr-lbl-add") || __xar_case_k == sym("adr-ldr-x") || __xar_case_k == sym("mrs-cntvct") || __xar_case_k == sym("ldr-x") || __xar_case_k == sym("ldur-x") || __xar_case_k == sym("ldr-w") || __xar_case_k == sym("ldur-w") || __xar_case_k == sym("ldrsw-x") || __xar_case_k == sym("ldursw-x") || __xar_case_k == sym("ldr-h") || __xar_case_k == sym("ldur-h") || __xar_case_k == sym("ldrsh-x") || __xar_case_k == sym("ldursh-x") || __xar_case_k == sym("ldr-b") || __xar_case_k == sym("ldur-b") || __xar_case_k == sym("ldrsb-x") || __xar_case_k == sym("ldursb-x") || __xar_case_k == sym("ldr-rx") || __xar_case_k == sym("ldr-rw") || __xar_case_k == sym("ldrsw-rx") || __xar_case_k == sym("ldr-rh") || __xar_case_k == sym("ldrsh-rx") || __xar_case_k == sym("ldr-rb") || __xar_case_k == sym("ldrsb-rx") || __xar_case_k == sym("ldar-x") || __xar_case_k == sym("ldar-w") || __xar_case_k == sym("ldar-h") || __xar_case_k == sym("ldar-b") || __xar_case_k == sym("ldaxr-x") || __xar_case_k == sym("ldaxr-w") || __xar_case_k == sym("ldaxr-h") || __xar_case_k == sym("ldaxr-b") || __xar_case_k == sym("stlxr-x") || __xar_case_k == sym("stlxr-w") || __xar_case_k == sym("stlxr-h") || __xar_case_k == sym("stlxr-b") || __xar_case_k == sym("casal-x") || __xar_case_k == sym("casal-w") || __xar_case_k == sym("casal-h") || __xar_case_k == sym("casal-b") {
+    } else if __xar_case_k == sym("mov-rr") || __xar_case_k == sym("movz") || __xar_case_k == sym("movn") || __xar_case_k == sym("movk") || __xar_case_k == sym("neg-r") || __xar_case_k == sym("mvn-r") || __xar_case_k == sym("add-i") || __xar_case_k == sym("sub-i") || __xar_case_k == sym("add-i12") || __xar_case_k == sym("sub-i12") || __xar_case_k == sym("adds-i") || __xar_case_k == sym("subs-i") || __xar_case_k == sym("adds-i12") || __xar_case_k == sym("subs-i12") || __xar_case_k == sym("add-r") || __xar_case_k == sym("sub-r") || __xar_case_k == sym("adds-r") || __xar_case_k == sym("subs-r") || __xar_case_k == sym("add-ext") || __xar_case_k == sym("sub-ext") || __xar_case_k == sym("add-r-lsl") || __xar_case_k == sym("add-r-lsr") || __xar_case_k == sym("add-r-asr") || __xar_case_k == sym("sub-r-lsl") || __xar_case_k == sym("sub-r-lsr") || __xar_case_k == sym("sub-r-asr") || __xar_case_k == sym("and-r") || __xar_case_k == sym("bic-r") || __xar_case_k == sym("orr-r") || __xar_case_k == sym("eor-r") || __xar_case_k == sym("orn-r") || __xar_case_k == sym("and-r-lsl") || __xar_case_k == sym("and-r-lsr") || __xar_case_k == sym("and-r-asr") || __xar_case_k == sym("orr-r-lsl") || __xar_case_k == sym("orr-r-lsr") || __xar_case_k == sym("orr-r-asr") || __xar_case_k == sym("eor-r-lsl") || __xar_case_k == sym("eor-r-lsr") || __xar_case_k == sym("eor-r-asr") || __xar_case_k == sym("and-bm") || __xar_case_k == sym("and-bm0") || __xar_case_k == sym("orr-bm") || __xar_case_k == sym("orr-bm0") || __xar_case_k == sym("eor-bm") || __xar_case_k == sym("eor-bm0") || __xar_case_k == sym("mul") || __xar_case_k == sym("smulh") || __xar_case_k == sym("umulh") || __xar_case_k == sym("madd") || __xar_case_k == sym("msub") || __xar_case_k == sym("sdiv") || __xar_case_k == sym("udiv") || __xar_case_k == sym("udiv32") || __xar_case_k == sym("lslv") || __xar_case_k == sym("lsrv") || __xar_case_k == sym("asrv") || __xar_case_k == sym("rorv") || __xar_case_k == sym("rorv32") || __xar_case_k == sym("ror-i32") || __xar_case_k == sym("ror-i64") || __xar_case_k == sym("ubfm") || __xar_case_k == sym("sbfm") || __xar_case_k == sym("rbit") || __xar_case_k == sym("clz") || __xar_case_k == sym("rev") || __xar_case_k == sym("rev32") || __xar_case_k == sym("cset") || __xar_case_k == sym("csel") || __xar_case_k == sym("csinc") || __xar_case_k == sym("csinv") || __xar_case_k == sym("csneg") || __xar_case_k == sym("adr-lbl") || __xar_case_k == sym("adr-lbl-add") || __xar_case_k == sym("adr-ldr-x") || __xar_case_k == sym("mrs-cntvct") || __xar_case_k == sym("ldr-x") || __xar_case_k == sym("ldur-x") || __xar_case_k == sym("ldr-w") || __xar_case_k == sym("ldur-w") || __xar_case_k == sym("ldrsw-x") || __xar_case_k == sym("ldursw-x") || __xar_case_k == sym("ldr-h") || __xar_case_k == sym("ldur-h") || __xar_case_k == sym("ldrsh-x") || __xar_case_k == sym("ldursh-x") || __xar_case_k == sym("ldr-b") || __xar_case_k == sym("ldur-b") || __xar_case_k == sym("ldrsb-x") || __xar_case_k == sym("ldursb-x") || __xar_case_k == sym("ldr-rx") || __xar_case_k == sym("ldr-rw") || __xar_case_k == sym("ldrsw-rx") || __xar_case_k == sym("ldr-rh") || __xar_case_k == sym("ldrsh-rx") || __xar_case_k == sym("ldr-rb") || __xar_case_k == sym("ldrsb-rx") || __xar_case_k == sym("ldar-x") || __xar_case_k == sym("ldar-w") || __xar_case_k == sym("ldar-h") || __xar_case_k == sym("ldar-b") || __xar_case_k == sym("ldaxr-x") || __xar_case_k == sym("ldaxr-w") || __xar_case_k == sym("ldaxr-h") || __xar_case_k == sym("ldaxr-b") || __xar_case_k == sym("stlxr-x") || __xar_case_k == sym("stlxr-w") || __xar_case_k == sym("stlxr-h") || __xar_case_k == sym("stlxr-b") || __xar_case_k == sym("casal-x") || __xar_case_k == sym("casal-w") || __xar_case_k == sym("casal-h") || __xar_case_k == sym("casal-b") {
         xa_be_a64_ipra_rbit(nth(1, ins))
     } else if __xar_case_k == sym("adr-str-x") || __xar_case_k == sym("ldaddal-x") || __xar_case_k == sym("ldaddal-w") || __xar_case_k == sym("ldaddal-h") || __xar_case_k == sym("ldaddal-b") || __xar_case_k == sym("swpal-x") || __xar_case_k == sym("swpal-w") || __xar_case_k == sym("swpal-h") || __xar_case_k == sym("swpal-b") || __xar_case_k == sym("ldsetal-x") || __xar_case_k == sym("ldsetal-w") || __xar_case_k == sym("ldclral-x") || __xar_case_k == sym("ldclral-w") {
         xa_be_a64_ipra_rbit(nth(2, ins))
@@ -3392,12 +3427,205 @@ fn xa_be_a64_post_peep(ir: Val, call_use_m: Val, single_ret_p: Val) -> Val {
     }
 }
 
+/// Recover the ordered vector inputs of one scalarized fused-subtract lane. None of the erased SSA names may escape.
+// local
+fn xa_be_a64_fmls_lane(is: Val, i: Val, k: Val, ety: Val, dst: Val, off: Val, uses: Val) -> Val {
+    let ia = al_vec_ref(is, i);
+    let ib = al_vec_ref(is, al_wrap((i + 1)));
+    let ic = al_vec_ref(is, al_wrap((i + 2)));
+    let f = al_vec_ref(is, al_wrap((i + 3)));
+    let st = al_vec_ref(is, al_wrap((i + 4)));
+    let a = xa_be_a64_fmls_extract(ia, k, ety, uses);
+    let b = xa_be_a64_fmls_extract(ib, k, ety, uses);
+    let c = xa_be_a64_fmls_extract(ic, k, ety, uses);
+    let sd = xa_be_a64_fmls_single_dst(f, ety, uses);
+    let delta = al_wrap((k * (if (ety == "f64") { 8 } else { 4 })));
+    if (al_truthy(&(a)) &&
+        al_truthy(&(b)) &&
+        al_truthy(&(c)) &&
+        al_truthy(&(sd)) &&
+        (xa_air_inst_op(f) == "l.fmsub") &&
+        (xa_air_inst_args(f) == vec![tail(a), tail(b), tail(c)]) &&
+        (xa_air_inst_op(st) == "l.storex") &&
+        xa_air_inst_attrs(st).is_none() &&
+        (xa_air_inst_args(st) == vec![vec![sym("imm-type"), ety], dst, off, vec![sym("imm-i"), 1], vec![sym("imm-i"), delta], sd])) {
+        vec![head(a), head(b), head(c)]
+    } else {
+        None
+    }
+}
+
+/// Match one scalar destination consumed exactly once, so deleting or retyping it cannot affect another use.
+// local
+fn xa_be_a64_fmls_single_dst(ins: Val, ety: Val, uses: Val) -> Val {
+    let ds = xa_air_inst_dsts(ins);
+    let nm = xa_air_v_dst_name(head(ds));
+    if (pairp(ds) && tail(ds).is_none() && (xa_air_v_dst_type(head(ds)) == ety) && (uses.get(nm) == 1)) {
+        vec![sym("var"), nm]
+    } else {
+        None
+    }
+}
+
+/// Match a lane extraction precisely; using bitcasts or a different lane number is not equivalent.
+// local
+fn xa_be_a64_fmls_extract(ins: Val, k: Val, ety: Val, uses: Val) -> Val {
+    if (xa_air_inst_op(ins) == "v.extract") {
+        let as_ = xa_air_inst_args(ins);
+        let v = nth(1, as_);
+        let d = xa_be_a64_fmls_single_dst(ins, ety, uses);
+        if (al_truthy(&(d)) &&
+            al_eq(xa_air_v_op_tag(v), sym("var")) &&
+            (as_ == vec![vec![sym("imm-type"), ety], v, vec![sym("imm-i"), k]])) {
+            cons(v, d)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Require the same ordered inputs, base and offset for all contiguous lane stores.
+// local
+fn xa_be_a64_fmls_lanes_p(is: Val, i: Val, k: Val, n: Val, ety: Val, dst: Val, off: Val, uses: Val, args: Val) -> Val {
+    if (k == n) {
+        true
+    } else {
+        if (xa_be_a64_fmls_lane(is, i, k, ety, dst, off, uses) == args) {
+            xa_be_a64_fmls_lanes_p(is, al_wrap((i + 5)), al_wrap((k + 1)), n, ety, dst, off, uses, args)
+        } else {
+            None
+        }
+    }
+}
+
+/// Keep the portable AIR scalarized. AArch64 can combine exactly 16 bytes into FMLS + STR Q on an Alien vector.
+// local
+fn xa_be_a64_fmls_group(is: Val, i: Val, vt: Val, uses: Val) -> Val {
+    let f = al_vec_ref(is, al_wrap((i + 3)));
+    let st = al_vec_ref(is, al_wrap((i + 4)));
+    let sa = xa_air_inst_args(st);
+    let ety = xa_air_v_dst_type(head(xa_air_inst_dsts(f)));
+    let n = (if (ety == "f64") { 2 } else { (if (ety == "f32") { 4 } else { 0 }) });
+    let ty = vec![sym("vec"), ety, n];
+    let dst = nth(1, sa);
+    let off = nth(2, sa);
+    let as_ = if ((n > 0) &&
+            (al_wrap((i + al_wrap((n * 5)))) <= is.len()) &&
+            al_truthy(&(xa_air_v_type_is_p(xa_air_v_op_type(dst, vt), "val"))) &&
+            al_truthy(&(xa_air_v_type_is_p(xa_air_v_op_type(off, vt), "i64")))) {
+        xa_be_a64_fmls_lane(is, i, 0, ety, dst, off, uses)
+    } else {
+        None
+    };
+    if (al_truthy(&(as_)) &&
+        al_truthy(&(xa_air_type_eq_p(xa_air_v_op_type(nth(0, as_), vt), ty))) &&
+        al_truthy(&(xa_air_type_eq_p(xa_air_v_op_type(nth(1, as_), vt), ty))) &&
+        al_truthy(&(xa_air_type_eq_p(xa_air_v_op_type(nth(2, as_), vt), ty))) &&
+        al_truthy(&(xa_be_a64_fmls_lanes_p(is, al_wrap((i + 5)), 1, n, ety, dst, off, uses, as_)))) {
+        let nm = xa_air_v_dst_name(head(xa_air_inst_dsts(f)));
+        let op = xa_air_mk_inst(vec![vec![nm, ty]], "v.a64.fmls", as_, None, xa_air_inst_src(f), None);
+        let ss = xa_air_mk_inst(
+            None,
+            "v.store",
+            vec![vec![sym("imm-type"), ty], dst, off, vec![sym("var"), nm]],
+            None,
+            None,
+            None
+        );
+        vec![al_wrap((n * 5)), op, ss]
+    } else {
+        None
+    }
+}
+
+/// Cheap prefilter for the first lane; exact validation happens before the backend changes any instruction.
+// local
+fn xa_be_a64_fmls_candidate_p(is: Val, i: Val) -> Val {
+    (
+        (al_wrap((i + 10)) <= is.len()) &&
+        (
+            (xa_air_inst_op(al_vec_ref(is, i)) == "v.extract") &&
+            (xa_air_inst_op(al_vec_ref(is, al_wrap((i + 3)))) == "l.fmsub")
+        )
+    )
+}
+
+/// Rebuild only changed blocks, and compute function-wide use counts lazily on the first candidate.
+// local
+fn xa_be_a64_fmls_walk(bs: Val, b: Val, i: Val, vt: Val, uses: Val, changed: Val) -> Val {
+    if (b == bs.len()) {
+        if al_truthy(&(changed)) {
+            bs
+        } else {
+            None
+        }
+    } else {
+        let blk = al_vec_ref(bs, b);
+        let is = xa_air_blk_insts(blk);
+        if (i == is.len()) {
+            xa_be_a64_fmls_walk(bs, al_wrap((b + 1)), 0, vt, uses, changed)
+        } else if (!(al_truthy(&(xa_be_a64_fmls_candidate_p(is, i))))) {
+            xa_be_a64_fmls_walk(bs, b, al_wrap((i + 1)), vt, uses, changed)
+        } else {
+            let um = if al_truthy(&(uses)) {
+                uses
+            } else {
+                xa_air_opt_count_uses_blks(bs, 0, bs.len(), HashMap::new())
+            };
+            let r = xa_be_a64_fmls_group(is, i, vt, um);
+            if r.is_none() {
+                xa_be_a64_fmls_walk(bs, b, al_wrap((i + 1)), vt, um, changed)
+            } else {
+                let out = xa_be_a64_fmls_replace(is, i, r);
+                let bb = xa_air_mk_blk(
+                    b,
+                    xa_air_blk_name(blk),
+                    xa_air_blk_params(blk),
+                    out,
+                    xa_air_blk_term(blk),
+                    xa_air_blk_attrs(blk)
+                );
+                xa_be_a64_fmls_walk(vec_set(bs, b, bb), b, al_wrap((i + 2)), vt, um, true)
+            }
+        }
+    }
+}
+
+/// Replace the verified run and retain the surrounding instruction order.
+// local
+fn xa_be_a64_fmls_replace(is: Val, i: Val, r: Val) -> Val {
+    xa_air_list_to_vec(
+        xa_rev_prepend(
+            xa_air_opt_vec_to_rev_list(is, 0, i, None),
+            cons(
+                nth(1, r),
+                cons(nth(2, r), reverse(xa_air_opt_vec_to_rev_list(is, al_wrap((i + head(r))), is.len(), None)))
+            )
+        )
+    )
+}
+
+/// Run the combine before allocation so all three packed inputs and any spilled result get correct live ranges.
+// local
+fn xa_be_a64_fmls_combine(fn_: Val) -> Val {
+    let bs = xa_air_fn_blocks(fn_);
+    let out = xa_be_a64_fmls_walk(bs, 0, 0, xa_air_fn_valtbl(fn_), None, None);
+    if al_truthy(&(out)) {
+        xa_air_opt_rebuild_fn_bi(fn_, out, xa_air_fn_blkidx(fn_))
+    } else {
+        fn_
+    }
+}
+
 /// MIR build plus allocation `(air-fn mir-res ra-res)` with optional NHR non-safepoint map and AArch64 IPRA leaf clobbers,
-/// after the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
-pub fn xa_be_a64_ra_remat_nhr_ipra(air_fn00: Val, fast_ra_p: Val, check_p: Val, target: Val, fn_lbl_map: Val, nhr_m: Val, ipra_m: Val) -> Val {
-    let air_fn0 = xa_air_l_r1w_fn(air_fn00);
+/// after every dual-width AVX2 select is sent to its 128-bit arm (xa-air-opt-lv-avx2-strip-fn: AArch64 has no 256-bit
+/// vectors) and the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
+pub fn xa_be_a64_ra_remat_nhr_ipra(air_fn00: Val, fast_ra_p: Val, check_p: Val, target: Val, fn_lbl_map: Val, nhr_m: Val, ipra_m: Val, csp_on: Val) -> Val {
+    let air_fn0 = xa_be_a64_fmls_combine(xa_air_l_r1w_fn(xa_air_opt_lv_avx2_strip_fn(air_fn00)));
     let air_fn = (if al_truthy(&(fast_ra_p)) { air_fn0 } else { xa_air_ra_remat_presplit(air_fn0, target) });
-    let mir0 = xa_be_a64_ipra_apply(xa_be_a64_build_mir_with_scan_nhr(air_fn, target, fn_lbl_map, nhr_m), air_fn, ipra_m);
+    let mir0 = xa_be_a64_ipra_apply(xa_be_a64_build_mir_with_scan_nhr_csp(air_fn, target, fn_lbl_map, nhr_m, csp_on), air_fn, ipra_m);
     let ra0 = if al_truthy(&(fast_ra_p)) {
         xa_air_ra_allocate_fast_opts(nth(0, mir0), target, check_p)
     } else {
@@ -3411,7 +3639,7 @@ pub fn xa_be_a64_ra_remat_nhr_ipra(air_fn00: Val, fast_ra_p: Val, check_p: Val, 
     if fn1.is_none() {
         vec![air_fn, mir0, ra0]
     } else {
-        let mir1 = xa_be_a64_ipra_apply(xa_be_a64_build_mir_with_scan_nhr(fn1, target, fn_lbl_map, nhr_m), fn1, ipra_m);
+        let mir1 = xa_be_a64_ipra_apply(xa_be_a64_build_mir_with_scan_nhr_csp(fn1, target, fn_lbl_map, nhr_m, csp_on), fn1, ipra_m);
         let ra1 = xa_air_ra_allocate_opts(nth(0, mir1), target, check_p);
         if al_truthy(&(xa_air_ra_remat_better_p(ra0, ra1))) {
             vec![fn1, mir1, ra1]
@@ -3423,12 +3651,12 @@ pub fn xa_be_a64_ra_remat_nhr_ipra(air_fn00: Val, fast_ra_p: Val, check_p: Val, 
 
 /// `xa-be-a64-ra-remat` lowering direct calls to members of the NHR callee map `nhr-m` as non-safepoint calls.
 pub fn xa_be_a64_ra_remat_nhr(air_fn0: Val, fast_ra_p: Val, check_p: Val, target: Val, fn_lbl_map: Val, nhr_m: Val) -> Val {
-    xa_be_a64_ra_remat_nhr_ipra(air_fn0, fast_ra_p, check_p, target, fn_lbl_map, nhr_m, None)
+    xa_be_a64_ra_remat_nhr_ipra(air_fn0, fast_ra_p, check_p, target, fn_lbl_map, nhr_m, None, true)
 }
 
 /// MIR build plus allocation `(air-fn mir-res ra-res)` with optional AArch64 IPRA narrowed leaf call clobbers.
 pub fn xa_be_a64_ra_remat_ipra(air_fn0: Val, fast_ra_p: Val, check_p: Val, target: Val, fn_lbl_map: Val, ipra_m: Val) -> Val {
-    xa_be_a64_ra_remat_nhr_ipra(air_fn0, fast_ra_p, check_p, target, fn_lbl_map, None, ipra_m)
+    xa_be_a64_ra_remat_nhr_ipra(air_fn0, fast_ra_p, check_p, target, fn_lbl_map, None, ipra_m, true)
 }
 
 /// MIR build plus allocation `(air-fn mir-res ra-res)`: small constants live across a safepoint are first cloned at
@@ -3476,7 +3704,8 @@ pub fn xa_be_a64_remat_selftest() -> Val {
 
 /// `xa-be-a64-compile-fn-with-tgt-sv` with no-heap-regs facts `nhr` and optional module IPRA state `ipra`.
 pub fn xa_be_a64_compile_fn_with_tgt_sv_nhr_ipra(air_l_fn0: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val, nhr: Val, ipra: Val) -> Val {
-    if al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn0), "a64-aead-hw"))) {
+    let fattrs = xa_air_fn_attrs(air_l_fn0);
+    if al_truthy(&(xa_air_v_has_attr_p(fattrs, "a64-aead-hw"))) {
         let fname = xa_air_fn_name(air_l_fn0);
         xa_air_ok(
             vec![
@@ -3485,8 +3714,50 @@ pub fn xa_be_a64_compile_fn_with_tgt_sv_nhr_ipra(air_l_fn0: Val, fn_lbl_map: Val
                 vec![0, 0, 0, sym("fast")]
             ]
         )
+    } else if al_truthy(&(xa_air_v_has_attr_p(fattrs, "a64-media-hw"))) {
+        let fname = xa_air_fn_name(air_l_fn0);
+        xa_air_ok(
+            vec![
+                xa_a64_media_leaf_ir(fname, xa_be_a64_fn_lbl(fname, fn_lbl_map)),
+                cmod,
+                vec![0, 0, 0, sym("fast")]
+            ]
+        )
+    } else if (al_truthy(&(xa_air_v_has_attr_p(fattrs, "hw-sha1"))) &&
+        al_truthy(&(xa_air_v_has_attr_p(fattrs, "noguard"))) &&
+        (xa_air_fn_name(air_l_fn0) == "rt_sha1_blocks_shani")) {
+        xa_air_ok(
+            vec![
+                xa_a64_sha1_hw_ir(xa_be_a64_fn_lbl("rt_sha1_blocks_shani", fn_lbl_map)),
+                cmod,
+                vec![0, 0, 0, sym("fast")]
+            ]
+        )
     } else {
-        xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nhr, ipra)
+        xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nhr, ipra, None)
+    }
+}
+
+/// Dump-evidence compile of one AIR-L function (checked, no IPRA): the payload of xa-be-a64-compile-fn-with-tgt-sv-nhr
+/// extended with the entry's ` (ev 1 ...)` text bound to the compiled AIR-L function (xa-be-a64-csp-bind-ev) and that
+/// function itself, which the dump prints as its AIR-L.
+pub fn xa_be_a64_compile_fn_ev(air_l_fn0: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, target: Val, sv_m: Val, nhr: Val) -> Val {
+    let fattrs = xa_air_fn_attrs(air_l_fn0);
+    if al_truthy(&(xa_air_v_has_attr_p(fattrs, "a64-aead-hw"))) {
+        let fname = xa_air_fn_name(air_l_fn0);
+        let ir = xa_a64_aead_leaf_ir(fname, xa_be_a64_fn_lbl(fname, fn_lbl_map));
+        xa_air_ok(vec![ir, cmod, vec![0, 0, 0, sym("fast")], xa_be_a64_mir_dump_ev(air_l_fn0, ir), air_l_fn0])
+    } else if al_truthy(&(xa_air_v_has_attr_p(fattrs, "a64-media-hw"))) {
+        let fname = xa_air_fn_name(air_l_fn0);
+        let ir = xa_a64_media_leaf_ir(fname, xa_be_a64_fn_lbl(fname, fn_lbl_map));
+        xa_air_ok(vec![ir, cmod, vec![0, 0, 0, sym("fast")], xa_be_a64_mir_dump_ev(air_l_fn0, ir), air_l_fn0])
+    } else if (al_truthy(&(xa_air_v_has_attr_p(fattrs, "hw-sha1"))) &&
+        al_truthy(&(xa_air_v_has_attr_p(fattrs, "noguard"))) &&
+        (xa_air_fn_name(air_l_fn0) == "rt_sha1_blocks_shani")) {
+        let ir = xa_a64_sha1_hw_ir(xa_be_a64_fn_lbl("rt_sha1_blocks_shani", fn_lbl_map));
+        xa_air_ok(vec![ir, cmod, vec![0, 0, 0, sym("fast")], xa_be_a64_mir_dump_ev(air_l_fn0, ir), air_l_fn0])
+    } else {
+        xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, None, true, target, sv_m, nhr, None, true)
     }
 }
 
@@ -3502,10 +3773,11 @@ pub fn xa_be_a64_compile_fn_with_tgt_ipra(air_l_fn0: Val, fn_lbl_map: Val, data_
 
 /// Compile one AIR-L function body to peephole-optimized AArch64 IR with resolved NHR call facts `nhr` and optional IPRA state.
 // local
-fn xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val, nhr: Val, ipra: Val) -> Val {
+fn xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val, nhr: Val, ipra: Val, ev_p: Val) -> Val {
+    let air_l_fn0b = (if al_truthy(&(fast_ra_p)) { air_l_fn0 } else { xa_be_a64_hoist_loop_consts(air_l_fn0) });
     let ipra_m = (if ipra.is_none() { None } else { ipra[1] });
     let ipra_lbl_m = (if ipra.is_none() { None } else { ipra[2] });
-    let rm = xa_be_a64_ra_remat_nhr_ipra(air_l_fn0, fast_ra_p, check_p, target, fn_lbl_map, xa_be_a64_nhr_resolve(nhr, air_l_fn0, cmod, fast_ra_p), ipra_m);
+    let rm = xa_be_a64_ra_remat_nhr_ipra(air_l_fn0b, fast_ra_p, check_p, target, fn_lbl_map, xa_be_a64_nhr_resolve(nhr, air_l_fn0b, cmod, fast_ra_p), ipra_m, xa_be_a64_csp_mode_ok_p(cmod, fast_ra_p, fn_lbl_map));
     let air_l_fn = nth(0, rm);
     let mir_res = nth(1, rm);
     let mfn = nth(0, mir_res);
@@ -3540,7 +3812,8 @@ fn xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0: Val, fn_lbl_map: Val, data_map: V
         let emit_ord0 = xa_be_a64_partition_cold_order_ex(xa_air_ra_res_order(ra_res), blks, bjoin_m, None, None);
         let emit_ord = head(xa_air_opt_loop_layout(emit_ord0, blks, bmap, None, None));
         let fr0 = xa_be_a64_build_frame_with_scan(air_l_fn, mfn, ra_res, nth(2, mir_res), fscan, None);
-        let em0 = xa_be_a64_emit_fn_body_ex(air_l_fn, ra_res, loc_map, vmap, fr0, target, clo_self_vids, fn_lbl_map, data_map, blk_lbl_map, bmap, use_cnt_m, bjoin_m, emit_ord, has_sw, cmod1);
+        let em0r = xa_be_a64_emit_fn_body_ex(air_l_fn, ra_res, loc_map, vmap, fr0, target, clo_self_vids, fn_lbl_map, data_map, blk_lbl_map, bmap, use_cnt_m, bjoin_m, emit_ord, has_sw, cmod1, ev_p);
+        let em0 = xa_be_a64_ev_strip_em(ev_p, em0r);
         let need_retry = if al_truthy(&(xa_be_a64_fr_frameless_p(fr0))) {
             xa_be_a64_ir_uses_neg_fp_p(head(em0))
         } else {
@@ -3551,23 +3824,51 @@ fn xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0: Val, fn_lbl_map: Val, data_map: V
         } else {
             fr0
         };
-        let em = if al_truthy(&(need_retry)) {
-            xa_be_a64_emit_fn_body_ex(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, fn_lbl_map, data_map, blk_lbl_map, bmap, use_cnt_m, bjoin_m, emit_ord, has_sw, cmod1)
+        let emr = if al_truthy(&(need_retry)) {
+            xa_be_a64_emit_fn_body_ex(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, fn_lbl_map, data_map, blk_lbl_map, bmap, use_cnt_m, bjoin_m, emit_ord, has_sw, cmod1, ev_p)
         } else {
-            em0
+            em0r
         };
+        let em = (if al_truthy(&(need_retry)) { xa_be_a64_ev_strip_em(ev_p, emr) } else { em0 });
         let safe_slot_min = (if al_truthy(&(has_fp)) { 0 } else { (if (xa_be_a64_fr_alloca_base(fr) < 0) { xa_be_a64_fr_tmp3(fr) } else { -1000000000 }) });
-        let ir_peep = xa_be_a64_peephole_core_sv(xa_be_a64_peep_pre(head(em)), safe_slot_min, has_sw, call_use_m, sv_m);
-        let ir_tco = xa_be_a64_peep_sibling_tco(ir_peep, fr, has_fp, sv_m);
-        let ir_rcs = xa_be_a64_remap_callee_saved(ir_tco, fr, clo_self_vids, has_fp, call_use_m);
-        let ir_dss = xa_be_a64_dead_slot_stores(ir_rcs, fr, safe_slot_min, has_fp);
+        let isr_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "isr");
+        let ir_pre = (if al_truthy(&(isr_p)) { head(em) } else { xa_be_a64_peep_pre(head(em)) });
+        let ir_peep = if al_truthy(&(isr_p)) {
+            ir_pre
+        } else {
+            xa_be_a64_peephole_core_sv(ir_pre, safe_slot_min, has_sw, call_use_m, sv_m)
+        };
+        let ir_tco = if al_truthy(&(isr_p)) {
+            ir_peep
+        } else {
+            xa_be_a64_peep_sibling_tco(ir_peep, fr, has_fp, sv_m)
+        };
+        let ir_rcs = if al_truthy(&(isr_p)) {
+            ir_tco
+        } else {
+            xa_be_a64_remap_callee_saved(ir_tco, fr, clo_self_vids, has_fp, call_use_m)
+        };
+        let ir_dss = if al_truthy(&(isr_p)) {
+            ir_rcs
+        } else {
+            xa_be_a64_dead_slot_stores(ir_rcs, fr, safe_slot_min, has_fp)
+        };
         let ir_trim = xa_be_a64_trim_frame(ir_dss, fr);
-        let ir_ccsw = xa_be_a64_cold_call_sw(ir_trim, fr, clo_self_vids, has_fp, call_use_m, tail(em));
-        let sw_res = xa_be_a64_shrink_wrap(ir_ccsw, fr, noguard_p, has_fp, tail(em));
+        let ir_ccsw = if al_truthy(&(isr_p)) {
+            ir_trim
+        } else {
+            xa_be_a64_cold_call_sw(ir_trim, fr, clo_self_vids, has_fp, call_use_m, tail(em))
+        };
+        let sw_res = if al_truthy(&(isr_p)) {
+            cons(ir_ccsw, tail(em))
+        } else {
+            xa_be_a64_shrink_wrap(ir_ccsw, fr, noguard_p, has_fp, tail(em))
+        };
         let ir_scm = xa_be_a64_peep_sink_cold_mov(head(sw_res));
         let ir_thr = xa_be_a64_peep_thread_jmps_late(ir_scm);
         let has_vol = xa_be_a64_fn_has_vol_p(blks, 0, nblks);
-        let ir_pair = xa_be_a64_peep_pair_ldst_ex(xa_be_a64_peep_post(ir_thr), None, has_vol);
+        let ir_post = xa_be_a64_peep_post(ir_thr);
+        let ir_pair = xa_be_a64_peep_pair_ldst_ex(ir_post, None, has_vol);
         let ir_relo = xa_be_a64_peep_final_reloads(ir_pair, safe_slot_min, None);
         let no_tc_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "no-tc");
         let single_ret_p = if al_truthy(&(no_tc_p)) {
@@ -3579,11 +3880,19 @@ fn xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0: Val, fn_lbl_map: Val, data_map: V
         } else {
             None
         };
-        let ir_pp = xa_be_a64_post_peep(ir_relo, call_use_m, single_ret_p);
+        let ir_pp = if al_truthy(&(isr_p)) {
+            ir_relo
+        } else {
+            xa_be_a64_post_peep(ir_relo, call_use_m, single_ret_p)
+        };
         let new_cmod = tail(sw_res);
         let n_gc_slots = xa_be_a64_fr_n_tot(fr);
         let tot_bytes = xa_be_a64_fr_tot_below(fr);
-        let ir_list = xa_be_a64_compact_raw_frame(ir_pp, no_tc_p, noguard_p, xa_be_a64_fr_counted_p(fr), has_fp, ipra_lbl_m);
+        let ir_list = if al_truthy(&(isr_p)) {
+            ir_pp
+        } else {
+            xa_be_a64_compact_raw_frame(ir_pp, no_tc_p, noguard_p, xa_be_a64_fr_counted_p(fr), has_fp, ipra_lbl_m)
+        };
         let min_guard = (if al_truthy(&(xa_be_a64_fr_frameless_p(fr))) { 0 } else { al_wrap((tot_bytes + 16)) });
         let chk = if al_truthy(&(check_p)) {
             xa_be_a64_check_ir_full(ir_list, xa_be_a64_fr_counted_p(fr), n_gc_slots, noguard_p, min_guard)
@@ -3593,7 +3902,54 @@ fn xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0: Val, fn_lbl_map: Val, data_map: V
         if head(chk).is_none() {
             xa_air_err(concat("Post-emission A64 IR check failed in ", concat(fname, concat(": ", xa_be_a64_join_errs(tail(chk))))))
         } else {
-            xa_air_ok(vec![ir_list, new_cmod, vec![n_vregs, n_gc_slots, tot_bytes, xa_air_ra_res_mode(ra_res)]])
+            xa_air_ok(
+                xa_be_a64_ev_payload(
+                    ev_p,
+                    ir_list,
+                    new_cmod,
+                    vec![n_vregs, n_gc_slots, tot_bytes, xa_air_ra_res_mode(ra_res)],
+                    vec![
+                        air_l_fn,
+                        mfn,
+                        ra_res,
+                        emit_ord,
+                        fn_lbl_map,
+                        head(emr),
+                        head(em),
+                        vmap,
+                        loc_map,
+                        blk_lbl_map,
+                        xa_be_a64_own_chain(
+                            ev_p,
+                            if al_truthy(&(ev_p)) {
+                                tail(xa_be_a64_ev_split(head(emr), -1, -1, None, None, None, None))
+                            } else {
+                                None
+                            },
+                            vec![
+                                head(em),
+                                ir_pre,
+                                ir_peep,
+                                ir_tco,
+                                ir_rcs,
+                                ir_dss,
+                                ir_trim,
+                                ir_ccsw,
+                                head(sw_res),
+                                ir_scm,
+                                ir_thr,
+                                ir_post,
+                                ir_pair,
+                                ir_relo,
+                                ir_pp,
+                                ir_list
+                            ]
+                        ),
+                        None,
+                        fr
+                    ]
+                )
+            )
         }
     }
 }
@@ -4149,56 +4505,59 @@ pub fn xa_be_a64_ast_sv_builtin_p(bn: Val) -> Val {
                                                                                                                                                                                                                                                                                 (
                                                                                                                                                                                                                                                                                     (bn == "bytes-find-byte") ||
                                                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                                                        (bn == "str-range-to-sym") ||
+                                                                                                                                                                                                                                                                                        (bn == "bytes-find-html-special") ||
                                                                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                                                                            (bn == "str-range-to-str") ||
+                                                                                                                                                                                                                                                                                            (bn == "str-range-to-sym") ||
                                                                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                                                                (bn == "slice") ||
+                                                                                                                                                                                                                                                                                                (bn == "str-range-to-str") ||
                                                                                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                                                                                    (bn == "vec-ref") ||
+                                                                                                                                                                                                                                                                                                    (bn == "slice") ||
                                                                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                                                                        (bn == "vec-len") ||
+                                                                                                                                                                                                                                                                                                        (bn == "vec-ref") ||
                                                                                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                                                                                            (bn == "map") ||
+                                                                                                                                                                                                                                                                                                            (bn == "vec-len") ||
                                                                                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                                                                                (bn == "make-map") ||
+                                                                                                                                                                                                                                                                                                                (bn == "map") ||
                                                                                                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                                                                                                    (bn == "map-get") ||
+                                                                                                                                                                                                                                                                                                                    (bn == "make-map") ||
                                                                                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                                                                                        (bn == "map-put") ||
+                                                                                                                                                                                                                                                                                                                        (bn == "map-get") ||
                                                                                                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                                                                                                            (bn == "map-get-or") ||
+                                                                                                                                                                                                                                                                                                                            (bn == "map-put") ||
                                                                                                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                                                                                                (bn == "map-has") ||
+                                                                                                                                                                                                                                                                                                                                (bn == "map-get-or") ||
                                                                                                                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                                                                                                                    (bn == "map-del") ||
+                                                                                                                                                                                                                                                                                                                                    (bn == "map-has") ||
                                                                                                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                                                                                                        (bn == "map-keys") ||
+                                                                                                                                                                                                                                                                                                                                        (bn == "map-del") ||
                                                                                                                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                                                                                                                            (bn == "map-len") ||
+                                                                                                                                                                                                                                                                                                                                            (bn == "map-keys") ||
                                                                                                                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                                                                                                                (bn == "int") ||
+                                                                                                                                                                                                                                                                                                                                                (bn == "map-len") ||
                                                                                                                                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                                                                                                                                    (bn == "str") ||
+                                                                                                                                                                                                                                                                                                                                                    (bn == "int") ||
                                                                                                                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                                                                                                                        (bn == "sym") ||
+                                                                                                                                                                                                                                                                                                                                                        (bn == "str") ||
                                                                                                                                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                                                                                                                                            (bn == "format-sexp") ||
+                                                                                                                                                                                                                                                                                                                                                            (bn == "sym") ||
                                                                                                                                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                                                                                                                                (bn == "string-to-symbol") ||
+                                                                                                                                                                                                                                                                                                                                                                (bn == "format-sexp") ||
                                                                                                                                                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                                                                                                                                                    (bn == "symbol-to-string") ||
+                                                                                                                                                                                                                                                                                                                                                                    (bn == "string-to-symbol") ||
                                                                                                                                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                                                                                                                                        (bn == "string-to-number") ||
+                                                                                                                                                                                                                                                                                                                                                                        (bn == "symbol-to-string") ||
                                                                                                                                                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                                                                                                                                                            (bn == "number-to-string") ||
+                                                                                                                                                                                                                                                                                                                                                                            (bn == "string-to-number") ||
                                                                                                                                                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                                                                                                                                                (bn == "error") ||
+                                                                                                                                                                                                                                                                                                                                                                                (bn == "number-to-string") ||
                                                                                                                                                                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                                                                                                                                                                    (bn == "string-ref") ||
+                                                                                                                                                                                                                                                                                                                                                                                    (bn == "error") ||
                                                                                                                                                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                                                                                                                                                        (bn == "append") ||
-                                                                                                                                                                                                                                                                                                                                                                                        ((bn == "assoc") || ((bn == "nth") || ((bn == "elt") || (bn == "member"))))
+                                                                                                                                                                                                                                                                                                                                                                                        (bn == "string-ref") ||
+                                                                                                                                                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                                                                                                                                                            (bn == "append") ||
+                                                                                                                                                                                                                                                                                                                                                                                            ((bn == "assoc") || ((bn == "nth") || ((bn == "elt") || (bn == "member"))))
+                                                                                                                                                                                                                                                                                                                                                                                        )
                                                                                                                                                                                                                                                                                                                                                                                     )
                                                                                                                                                                                                                                                                                                                                                                                 )
                                                                                                                                                                                                                                                                                                                                                                             )

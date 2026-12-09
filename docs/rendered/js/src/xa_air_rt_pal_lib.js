@@ -459,6 +459,15 @@ function xaAirRtPalLibMessagesAndActors() {
           [sym("ret")]
         ]
       ]
+    ],
+    [
+      sym("routine"),
+      "rt_lib_actor_detach_nopar",
+      [[sym("act"), sym("i64")]],
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
+      [sym("ret")]
     ]
   ];
 }

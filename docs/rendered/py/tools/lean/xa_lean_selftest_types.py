@@ -1,4 +1,5 @@
-# [Alien pure view (python) | 56 fns, 0 structs | 21 effectful]
+# [Alien pure view (python) | 63 fns, 0 structs | 25 effectful]
+# effects: spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2312,238 +2313,172 @@ def xal_st_finish_t11_intnum(lean_bin, tmp_dir, prep, res_map, use_pre):
             )
         )
 
-# Runs all offline and Lean-kernel self-test suites sequentially using the precompiled AlienPrelude .olean (when Lean is present).
-# !caps: (!io !fs !exec !actors !try)
-def xal_run_self_test_serial(lean_bin, tmp_dir):
-    pre_ok = (True if (lean_bin is None) else xal_st_build_prelude(lean_bin, tmp_dir, 1, 1))
-    use_pre = (pre_ok if (not (lean_bin is None)) else None)
-    if (not al_truthy(pre_ok)):
+# Register extractors once for both serial and parallel self-test runs, with expensive suites near the front.
+# local
+def xal_st_preparers() -> list[list[int]]:
+    return [
+        [9],
+        [8],
+        [3],
+        [12],
+        [16],
+        [19],
+        [20],
+        [21],
+        [22],
+        [26],
+        [27],
+        [30],
+        [31],
+        [32],
+        [33],
+        [34],
+        [35],
+        [36],
+        [37],
+        [15],
+        [4],
+        [7],
+        [17],
+        [6],
+        [2],
+        [5],
+        [13],
+        [18],
+        [24],
+        [25],
+        [29]
+    ]
+
+# Keep all artifacts of a suite in its own directory under the run's private root.
+# local
+# !caps: !fs
+def xal_st_prepare_one(job, lean_bin, tmp_dir: str) -> list[Any]:
+    id = head(job)
+    dir = (tmp_dir + "/suite" + str(id))
+    pre = al_bool((not (lean_bin is None)))
+    sys_mkdir(dir)
+    __xar_case_k = id
+    if al_equal(__xar_case_k, 2):
+        return xal_st_prep_live(lean_bin, dir, pre)
+    elif al_equal(__xar_case_k, 3):
+        return xal_st_prep_typed(lean_bin, dir, pre)
+    elif al_equal(__xar_case_k, 4):
+        return xal_st_prep_contracts(lean_bin, dir, pre)
+    elif al_equal(__xar_case_k, 5):
+        return xal_st_prep_adt(lean_bin, dir, pre)
+    elif al_equal(__xar_case_k, 6):
+        return xal_st_prep_decreases(lean_bin, dir, pre)
+    elif al_equal(__xar_case_k, 7):
+        return xal_st_prep_hardening(lean_bin, dir, pre)
+    elif al_equal(__xar_case_k, 8):
+        return xal_st_prep_sprint234(lean_bin, dir, pre)
+    elif al_equal(__xar_case_k, 9):
+        return xal_st_prep_model_fidelity(lean_bin, dir, pre)
+    elif al_equal(__xar_case_k, 12):
+        return xal_st_prep_soundness2(lean_bin, dir, pre)
+    elif al_equal(__xar_case_k, 13):
+        return xal_st_prep_thread(lean_bin, dir, pre)
+    elif al_equal(__xar_case_k, 15):
+        return xal_st_prep_wave2(lean_bin, dir, pre)
+    elif al_equal(__xar_case_k, 16):
+        return xal_st_prep_types_audit(lean_bin, dir, pre)
+    elif al_equal(__xar_case_k, 17):
+        return xal_st_prep_t7_types(lean_bin, dir, pre)
+    elif al_equal(__xar_case_k, 18):
+        return xal_st_prep_r6(lean_bin, dir, pre)
+    elif al_equal(__xar_case_k, 19):
+        return xal_st_prep_w8(lean_bin, dir, pre)
+    elif al_equal(__xar_case_k, 20):
+        return xal_st_prep_t9a_types(lean_bin, dir, pre)
+    elif al_equal(__xar_case_k, 21):
+        return xal_st_prep_t9b_types(lean_bin, dir, pre)
+    elif al_equal(__xar_case_k, 22):
+        return xal_st_prep_t9c_traits(lean_bin, dir, pre)
+    elif al_equal(__xar_case_k, 24):
+        return xal_st_prep_dep_if_req(lean_bin, dir, pre)
+    elif al_equal(__xar_case_k, 25):
+        return xal_st_prep_scanner_live_bypasses(lean_bin, dir, pre)
+    elif al_equal(__xar_case_k, 26):
+        return xal_st_prep_t11_intnum(lean_bin, dir, pre)
+    elif al_equal(__xar_case_k, 27):
+        return xal_st_prep_t12(lean_bin, dir, pre)
+    elif al_equal(__xar_case_k, 29):
+        return xal_st_prep_bytes(lean_bin, dir, pre)
+    elif al_equal(__xar_case_k, 30):
+        return xal_st_prep_t14(lean_bin, dir, pre)
+    elif al_equal(__xar_case_k, 31):
+        return xal_st_prep_t15(lean_bin, dir, pre)
+    elif al_equal(__xar_case_k, 32):
+        return xal_st_prep_t18(lean_bin, dir, pre)
+    elif al_equal(__xar_case_k, 33):
+        return xal_st_prep_t18a(lean_bin, dir, pre)
+    elif al_equal(__xar_case_k, 34):
+        return xal_st_prep_t18b(lean_bin, dir, pre)
+    elif al_equal(__xar_case_k, 35):
+        return xal_st_prep_t21(lean_bin, dir, pre)
+    elif al_equal(__xar_case_k, 36):
+        return xal_st_prep_t21c(lean_bin, dir, pre)
+    elif al_equal(__xar_case_k, 37):
+        return xal_st_prep_t21a(lean_bin, dir, pre)
+    else:
+        raise RuntimeError(("unknown extraction suite " + str(id)))
+
+# Reply using the monitored kernel pool's protocol so a failed extractor cannot hang the coordinator.
+# local
+# !caps: (!actors !fs !try)
+def xal_st_prep_worker(parent, lean_bin, tmp_dir):
+    job = recv()
+    if (job is None):
         return None
     else:
-        k1 = xal_st_purity_reject()
-        k2 = xal_st_finish_live(lean_bin, tmp_dir, xal_st_prep_live(lean_bin, tmp_dir, use_pre), None, use_pre)
-        k3 = xal_st_finish_typed(lean_bin, tmp_dir, xal_st_prep_typed(lean_bin, tmp_dir, use_pre), None, use_pre)
-        k4 = xal_st_finish_contracts(
-            lean_bin,
-            tmp_dir,
-            xal_st_prep_contracts(lean_bin, tmp_dir, use_pre),
-            None,
-            use_pre
-        )
-        k5 = xal_st_finish_adt(lean_bin, tmp_dir, xal_st_prep_adt(lean_bin, tmp_dir, use_pre), None, use_pre)
-        k6 = xal_st_finish_decreases(
-            lean_bin,
-            tmp_dir,
-            xal_st_prep_decreases(lean_bin, tmp_dir, use_pre),
-            None,
-            use_pre
-        )
-        k7 = xal_st_finish_hardening(
-            lean_bin,
-            tmp_dir,
-            xal_st_prep_hardening(lean_bin, tmp_dir, use_pre),
-            None,
-            use_pre
-        )
-        k8 = xal_st_finish_sprint234(
-            lean_bin,
-            tmp_dir,
-            xal_st_prep_sprint234(lean_bin, tmp_dir, use_pre),
-            None,
-            use_pre
-        )
-        k9 = xal_st_finish_model_fidelity(
-            lean_bin,
-            tmp_dir,
-            xal_st_prep_model_fidelity(lean_bin, tmp_dir, use_pre),
-            None,
-            use_pre
-        )
-        k10 = xal_st_reader_parity()
-        k11 = xal_st_bare_ctor_reject()
-        k12 = xal_st_finish_soundness2(
-            lean_bin,
-            tmp_dir,
-            xal_st_prep_soundness2(lean_bin, tmp_dir, use_pre),
-            None,
-            use_pre
-        )
-        k13 = xal_st_finish_thread(
-            lean_bin,
-            tmp_dir,
-            xal_st_prep_thread(lean_bin, tmp_dir, use_pre),
-            None,
-            use_pre
-        )
-        k14 = xal_st_r5_soundness()
-        k15 = xal_st_finish_wave2(lean_bin, tmp_dir, xal_st_prep_wave2(lean_bin, tmp_dir, use_pre), None, use_pre)
-        k16 = xal_st_finish_types_audit(lean_bin, tmp_dir, xal_st_prep_types_audit(lean_bin, tmp_dir, use_pre), None, use_pre)
-        k17 = xal_st_finish_t7_types(lean_bin, tmp_dir, xal_st_prep_t7_types(lean_bin, tmp_dir, use_pre), None, use_pre)
-        k18 = xal_st_finish_r6(lean_bin, tmp_dir, xal_st_prep_r6(lean_bin, tmp_dir, use_pre), None, use_pre)
-        k19 = xal_st_finish_w8(lean_bin, tmp_dir, xal_st_prep_w8(lean_bin, tmp_dir, use_pre), None, use_pre)
-        k20 = xal_st_finish_t9a_types(lean_bin, tmp_dir, xal_st_prep_t9a_types(lean_bin, tmp_dir, use_pre), None, use_pre)
-        k21 = xal_st_finish_t9b_types(lean_bin, tmp_dir, xal_st_prep_t9b_types(lean_bin, tmp_dir, use_pre), None, use_pre)
-        k22 = xal_st_finish_t9c_traits(lean_bin, tmp_dir, xal_st_prep_t9c_traits(lean_bin, tmp_dir, use_pre), None, use_pre)
-        k23 = xal_st_kernel_trust_reject()
-        k24 = xal_st_finish_dep_if_req(
-            lean_bin,
-            tmp_dir,
-            xal_st_prep_dep_if_req(lean_bin, tmp_dir, use_pre),
-            None,
-            use_pre
-        )
-        k25 = xal_st_finish_scanner_live_bypasses(lean_bin, tmp_dir, xal_st_prep_scanner_live_bypasses(lean_bin, tmp_dir, use_pre), None, use_pre)
-        k26 = xal_st_finish_t11_intnum(lean_bin, tmp_dir, xal_st_prep_t11_intnum(lean_bin, tmp_dir, use_pre), None, use_pre)
-        k27 = xal_st_finish_t12(lean_bin, tmp_dir, xal_st_prep_t12(lean_bin, tmp_dir, use_pre), None, use_pre)
-        k28 = xal_st_native_prim_reject()
-        k29 = xal_st_finish_bytes(lean_bin, tmp_dir, xal_st_prep_bytes(lean_bin, tmp_dir, use_pre), None, use_pre)
-        k30 = xal_st_finish_t14(lean_bin, tmp_dir, xal_st_prep_t14(lean_bin, tmp_dir, use_pre), None, use_pre)
-        k31 = xal_st_finish_t15(lean_bin, tmp_dir, xal_st_prep_t15(lean_bin, tmp_dir, use_pre), None, use_pre)
-        k32 = xal_st_finish_t18(lean_bin, tmp_dir, xal_st_prep_t18(lean_bin, tmp_dir, use_pre), None, use_pre)
-        k33 = xal_st_finish_t18a(lean_bin, tmp_dir, xal_st_prep_t18a(lean_bin, tmp_dir, use_pre), None, use_pre)
-        k34 = xal_st_finish_t18b(lean_bin, tmp_dir, xal_st_prep_t18b(lean_bin, tmp_dir, use_pre), None, use_pre)
-        k35 = xal_st_finish_t21(lean_bin, tmp_dir, xal_st_prep_t21(lean_bin, tmp_dir, use_pre), None, use_pre)
-        k36 = xal_st_finish_t21c(lean_bin, tmp_dir, xal_st_prep_t21c(lean_bin, tmp_dir, use_pre), None, use_pre)
-        k37 = xal_st_finish_t21a(lean_bin, tmp_dir, xal_st_prep_t21a(lean_bin, tmp_dir, use_pre), None, use_pre)
-        return (
-            (
-                (
-                    (
-                        (
-                            (
-                                (
-                                    (
-                                        (
-                                            (
-                                                (
-                                                    (
-                                                        (
-                                                            (
-                                                                (
-                                                                    (
-                                                                        (
-                                                                            (
-                                                                                (
-                                                                                    (
-                                                                                        (
-                                                                                            (
-                                                                                                (
-                                                                                                    (
-                                                                                                        (
-                                                                                                            (
-                                                                                                                (
-                                                                                                                    (
-                                                                                                                        (
-                                                                                                                            (
-                                                                                                                                (
-                                                                                                                                    (
-                                                                                                                                        (
-                                                                                                                                            (
-                                                                                                                                                (((k37 if al_truthy(k36) else None) if al_truthy(k35) else None) if al_truthy(k34) else None)
-                                                                                                                                                if al_truthy(k33)
-                                                                                                                                                else None
-                                                                                                                                            )
-                                                                                                                                            if al_truthy(k32)
-                                                                                                                                            else None
-                                                                                                                                        )
-                                                                                                                                        if al_truthy(k31)
-                                                                                                                                        else None
-                                                                                                                                    )
-                                                                                                                                    if al_truthy(k30)
-                                                                                                                                    else None
-                                                                                                                                )
-                                                                                                                                if al_truthy(k29)
-                                                                                                                                else None
-                                                                                                                            )
-                                                                                                                            if al_truthy(k28)
-                                                                                                                            else None
-                                                                                                                        )
-                                                                                                                        if al_truthy(k27)
-                                                                                                                        else None
-                                                                                                                    )
-                                                                                                                    if al_truthy(k26)
-                                                                                                                    else None
-                                                                                                                )
-                                                                                                                if al_truthy(k25)
-                                                                                                                else None
-                                                                                                            )
-                                                                                                            if al_truthy(k24)
-                                                                                                            else None
-                                                                                                        )
-                                                                                                        if al_truthy(k23)
-                                                                                                        else None
-                                                                                                    )
-                                                                                                    if al_truthy(k22)
-                                                                                                    else None
-                                                                                                )
-                                                                                                if al_truthy(k21)
-                                                                                                else None
-                                                                                            )
-                                                                                            if al_truthy(k20)
-                                                                                            else None
-                                                                                        )
-                                                                                        if al_truthy(k19)
-                                                                                        else None
-                                                                                    )
-                                                                                    if al_truthy(k18)
-                                                                                    else None
-                                                                                )
-                                                                                if al_truthy(k17)
-                                                                                else None
-                                                                            )
-                                                                            if al_truthy(k16)
-                                                                            else None
-                                                                        )
-                                                                        if al_truthy(k15)
-                                                                        else None
-                                                                    )
-                                                                    if al_truthy(k14)
-                                                                    else None
-                                                                )
-                                                                if al_truthy(k13)
-                                                                else None
-                                                            )
-                                                            if al_truthy(k12)
-                                                            else None
-                                                        )
-                                                        if al_truthy(k11)
-                                                        else None
-                                                    )
-                                                    if al_truthy(k10)
-                                                    else None
-                                                )
-                                                if al_truthy(k9)
-                                                else None
-                                            )
-                                            if al_truthy(k8)
-                                            else None
-                                        )
-                                        if al_truthy(k7)
-                                        else None
-                                    )
-                                    if al_truthy(k6)
-                                    else None
-                                )
-                                if al_truthy(k5)
-                                else None
-                            )
-                            if al_truthy(k4)
-                            else None
-                        )
-                        if al_truthy(k3)
-                        else None
-                    )
-                    if al_truthy(k2)
-                    else None
-                )
-                if al_truthy(k1)
-                else None
-            )
-            if al_truthy(xal_st_callgraph_cycles())
-            else None
-        )
+        r = xa_try((lambda : xal_st_prepare_one(job, lean_bin, tmp_dir)))
+        result = (al_at(r, 1) if al_eq(al_at(r, 0), sym("ok")) else [-1, "", str(al_at(r, 1))])
+        send(parent, [self(), head(job), result])
+        return xal_st_prep_worker(parent, lean_bin, tmp_dir)
 
-# Put the slowest positive suites first, leaving the remaining proof and negative batches in their original order.
+# Start a bounded extraction pool using the shared crash-aware coordinator.
+# local
+# !caps: (!actors !fs !try)
+def xal_st_spawn_prep(parent, lean_bin, tmp_dir, n: int, acc):
+    if (n <= 0):
+        return acc
+    else:
+        pid = spawn(xal_st_prep_worker, [parent, lean_bin, tmp_dir])
+        monitor(pid)
+        return xal_st_spawn_prep(parent, lean_bin, tmp_dir, al_wrap((n - 1)), cons(pid, acc))
+
+# Share the same fixture registry with the no-Lean path, without starting unnecessary workers.
+# local
+# !caps: (!fs !try)
+def xal_st_prepare_serial(jobs, lean_bin, tmp_dir, acc):
+    if (jobs is None):
+        return acc
+    else:
+        return xal_st_prepare_serial(tail(jobs), lean_bin, tmp_dir, map_put(acc, head(head(jobs)), xal_st_prepare_one(head(jobs), lean_bin, tmp_dir)))
+
+# Recover results in the registered order, rejecting missing/crashed workers before reading their outputs.
+# local
+def xal_st_ordered_preps(jobs, results, acc):
+    if (jobs is None):
+        return reverse(acc)
+    else:
+        id = head(head(jobs))
+        r = results.get(id)
+        if vecp(r):
+            return xal_st_ordered_preps(tail(jobs), results, cons(r, acc))
+        else:
+            raise RuntimeError(("extraction suite " + str(id) + ": " + str(r)))
+
+# Count explicit suite skips rather than inferring them from the presence of a Lean binary.
+# local
+def xal_st_count_skips(preps, n: int) -> int:
+    if (preps is None):
+        return n
+    else:
+        return xal_st_count_skips(tail(preps), (al_wrap((n + 1)) if al_eq(al_at(head(preps), 0), sym("skip")) else n))
+
+# Start slow kernel batches first, maintaining registration order within each priority.
 # local
 def xal_st_prioritize_jobs(jobs: list[list[str]], heavy: list[list[str]], rest: list[list[str]]) -> list[list[str]]:
     if (jobs is None):
@@ -2551,7 +2486,9 @@ def xal_st_prioritize_jobs(jobs: list[list[str]], heavy: list[list[str]], rest: 
     else:
         job = head(jobs)
         key = head(job)
-        if (al_equal(key, "fid_pos") or
+        if (al_equal(key, "T18Neg0") or
+            al_equal(key, "T18Neg10") or
+            al_equal(key, "fid_pos") or
             al_equal(key, "types_audit") or
             al_equal(key, "w8_audit") or
             al_equal(key, "t9b_parity")):
@@ -2559,83 +2496,63 @@ def xal_st_prioritize_jobs(jobs: list[list[str]], heavy: list[list[str]], rest: 
         else:
             return xal_st_prioritize_jobs(tail(jobs), heavy, cons(job, rest))
 
-# Precompile the shared prelude, then verify independent prepared files with a bounded pool and report in suite order.
+# Extract fixtures with a bounded monitored pool; run offline preparation serially for consistent skip accounting.
+# local
+# !caps: (!fs !actors !try)
+def xal_st_prepare_all(specs, lean_bin, tmp_dir, njobs: int):
+    if (njobs <= 1):
+        return xal_st_prepare_serial(specs, lean_bin, tmp_dir, {})
+    else:
+        nw = xal_min2(8, xal_min2(njobs, xal_proper_list_len(specs)))
+        pids = xal_st_spawn_prep(self(), lean_bin, tmp_dir, nw, None)
+        live = xal_st_init_live(pids, {})
+        rem, pend, active = xal_st_dispatch_init(pids, specs, 0, {})
+        return xal_st_pool_loop(rem, pend, nw, {}, active, live)
+
+# Build the prelude, extract and check suites independently, then report in stable suite order.
 # !caps: (!io !fs !exec !actors !try)
-def xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads):
-    pre_ok = xal_st_build_prelude(lean_bin, tmp_dir, njobs, threads)
+def xal_run_self_test_suites(lean_bin, tmp_dir, njobs: int, threads: int):
+    pre_ok = (True if (lean_bin is None) else xal_st_build_prelude(lean_bin, tmp_dir, njobs, threads))
     if (not al_truthy(pre_ok)):
-        return None
+        return cons(None, 0)
     else:
         k1 = xal_st_purity_reject()
-        p2 = xal_st_prep_live(lean_bin, tmp_dir, True)
-        p3 = xal_st_prep_typed(lean_bin, tmp_dir, True)
-        p4 = xal_st_prep_contracts(lean_bin, tmp_dir, True)
-        p5 = xal_st_prep_adt(lean_bin, tmp_dir, True)
-        p6 = xal_st_prep_decreases(lean_bin, tmp_dir, True)
-        p7 = xal_st_prep_hardening(lean_bin, tmp_dir, True)
-        p8 = xal_st_prep_sprint234(lean_bin, tmp_dir, True)
-        p9 = xal_st_prep_model_fidelity(lean_bin, tmp_dir, True)
-        p12 = xal_st_prep_soundness2(lean_bin, tmp_dir, True)
-        p13 = xal_st_prep_thread(lean_bin, tmp_dir, True)
-        p15 = xal_st_prep_wave2(lean_bin, tmp_dir, True)
-        p16 = xal_st_prep_types_audit(lean_bin, tmp_dir, True)
-        p17 = xal_st_prep_t7_types(lean_bin, tmp_dir, True)
-        p18 = xal_st_prep_r6(lean_bin, tmp_dir, True)
-        p19 = xal_st_prep_w8(lean_bin, tmp_dir, True)
-        p20 = xal_st_prep_t9a_types(lean_bin, tmp_dir, True)
-        p21 = xal_st_prep_t9b_types(lean_bin, tmp_dir, True)
-        p22 = xal_st_prep_t9c_traits(lean_bin, tmp_dir, True)
-        p24 = xal_st_prep_dep_if_req(lean_bin, tmp_dir, True)
-        p25 = xal_st_prep_scanner_live_bypasses(lean_bin, tmp_dir, True)
-        p26 = xal_st_prep_t11_intnum(lean_bin, tmp_dir, True)
-        p27 = xal_st_prep_t12(lean_bin, tmp_dir, True)
-        p29 = xal_st_prep_bytes(lean_bin, tmp_dir, True)
-        p30 = xal_st_prep_t14(lean_bin, tmp_dir, True)
-        p31 = xal_st_prep_t15(lean_bin, tmp_dir, True)
-        p32 = xal_st_prep_t18(lean_bin, tmp_dir, True)
-        p33 = xal_st_prep_t18a(lean_bin, tmp_dir, True)
-        p34 = xal_st_prep_t18b(lean_bin, tmp_dir, True)
-        p35 = xal_st_prep_t21(lean_bin, tmp_dir, True)
-        p36 = xal_st_prep_t21c(lean_bin, tmp_dir, True)
-        p37 = xal_st_prep_t21a(lean_bin, tmp_dir, True)
-        jobs = xal_st_collect_jobs(
-            [
-                p9,
-                p8,
-                p3,
-                p12,
-                p16,
-                p19,
-                p20,
-                p21,
-                p22,
-                p26,
-                p27,
-                p30,
-                p31,
-                p32,
-                p33,
-                p34,
-                p35,
-                p36,
-                p37,
-                p15,
-                p4,
-                p7,
-                p17,
-                p6,
-                p2,
-                p5,
-                p13,
-                p18,
-                p24,
-                p25,
-                p29
-            ],
-            None
-        )
-        all_jobs = xal_st_prioritize_jobs(jobs, None, None)
-        res_map = xal_st_run_lean_pool(lean_bin, tmp_dir, all_jobs, njobs, threads, True)
+        specs = xal_st_preparers()
+        preps = xal_st_prepare_all(specs, lean_bin, tmp_dir, njobs)
+        ordered = xal_st_ordered_preps(specs, preps, None)
+        jobs = xal_st_prioritize_jobs(xal_st_collect_jobs(ordered, None), None, None)
+        res_map = (None if (njobs <= 1) else xal_st_run_lean_pool(lean_bin, tmp_dir, jobs, njobs, threads, True))
+        p2 = preps.get(2)
+        p3 = preps.get(3)
+        p4 = preps.get(4)
+        p5 = preps.get(5)
+        p6 = preps.get(6)
+        p7 = preps.get(7)
+        p8 = preps.get(8)
+        p9 = preps.get(9)
+        p12 = preps.get(12)
+        p13 = preps.get(13)
+        p15 = preps.get(15)
+        p16 = preps.get(16)
+        p17 = preps.get(17)
+        p18 = preps.get(18)
+        p19 = preps.get(19)
+        p20 = preps.get(20)
+        p21 = preps.get(21)
+        p22 = preps.get(22)
+        p24 = preps.get(24)
+        p25 = preps.get(25)
+        p26 = preps.get(26)
+        p27 = preps.get(27)
+        p29 = preps.get(29)
+        p30 = preps.get(30)
+        p31 = preps.get(31)
+        p32 = preps.get(32)
+        p33 = preps.get(33)
+        p34 = preps.get(34)
+        p35 = preps.get(35)
+        p36 = preps.get(36)
+        p37 = preps.get(37)
         k2 = xal_st_finish_live(lean_bin, tmp_dir, p2, res_map, True)
         k3 = xal_st_finish_typed(lean_bin, tmp_dir, p3, res_map, True)
         k4 = xal_st_finish_contracts(lean_bin, tmp_dir, p4, res_map, True)
@@ -2672,7 +2589,7 @@ def xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads):
         k35 = xal_st_finish_t21(lean_bin, tmp_dir, p35, res_map, True)
         k36 = xal_st_finish_t21c(lean_bin, tmp_dir, p36, res_map, True)
         k37 = xal_st_finish_t21a(lean_bin, tmp_dir, p37, res_map, True)
-        return (
+        return cons(
             (
                 (
                     (
@@ -2706,107 +2623,110 @@ def xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads):
                                                                                                                                     (
                                                                                                                                         (
                                                                                                                                             (
-                                                                                                                                                (((k37 if al_truthy(k36) else None) if al_truthy(k35) else None) if al_truthy(k34) else None)
-                                                                                                                                                if al_truthy(k33)
+                                                                                                                                                (
+                                                                                                                                                    (((k37 if al_truthy(k36) else None) if al_truthy(k35) else None) if al_truthy(k34) else None)
+                                                                                                                                                    if al_truthy(k33)
+                                                                                                                                                    else None
+                                                                                                                                                )
+                                                                                                                                                if al_truthy(k32)
                                                                                                                                                 else None
                                                                                                                                             )
-                                                                                                                                            if al_truthy(k32)
+                                                                                                                                            if al_truthy(k31)
                                                                                                                                             else None
                                                                                                                                         )
-                                                                                                                                        if al_truthy(k31)
+                                                                                                                                        if al_truthy(k30)
                                                                                                                                         else None
                                                                                                                                     )
-                                                                                                                                    if al_truthy(k30)
+                                                                                                                                    if al_truthy(k29)
                                                                                                                                     else None
                                                                                                                                 )
-                                                                                                                                if al_truthy(k29)
+                                                                                                                                if al_truthy(k28)
                                                                                                                                 else None
                                                                                                                             )
-                                                                                                                            if al_truthy(k28)
+                                                                                                                            if al_truthy(k27)
                                                                                                                             else None
                                                                                                                         )
-                                                                                                                        if al_truthy(k27)
+                                                                                                                        if al_truthy(k26)
                                                                                                                         else None
                                                                                                                     )
-                                                                                                                    if al_truthy(k26)
+                                                                                                                    if al_truthy(k25)
                                                                                                                     else None
                                                                                                                 )
-                                                                                                                if al_truthy(k25)
+                                                                                                                if al_truthy(k24)
                                                                                                                 else None
                                                                                                             )
-                                                                                                            if al_truthy(k24)
+                                                                                                            if al_truthy(k23)
                                                                                                             else None
                                                                                                         )
-                                                                                                        if al_truthy(k23)
+                                                                                                        if al_truthy(k22)
                                                                                                         else None
                                                                                                     )
-                                                                                                    if al_truthy(k22)
+                                                                                                    if al_truthy(k21)
                                                                                                     else None
                                                                                                 )
-                                                                                                if al_truthy(k21)
+                                                                                                if al_truthy(k20)
                                                                                                 else None
                                                                                             )
-                                                                                            if al_truthy(k20)
+                                                                                            if al_truthy(k19)
                                                                                             else None
                                                                                         )
-                                                                                        if al_truthy(k19)
+                                                                                        if al_truthy(k18)
                                                                                         else None
                                                                                     )
-                                                                                    if al_truthy(k18)
+                                                                                    if al_truthy(k17)
                                                                                     else None
                                                                                 )
-                                                                                if al_truthy(k17)
+                                                                                if al_truthy(k16)
                                                                                 else None
                                                                             )
-                                                                            if al_truthy(k16)
+                                                                            if al_truthy(k15)
                                                                             else None
                                                                         )
-                                                                        if al_truthy(k15)
+                                                                        if al_truthy(k14)
                                                                         else None
                                                                     )
-                                                                    if al_truthy(k14)
+                                                                    if al_truthy(k13)
                                                                     else None
                                                                 )
-                                                                if al_truthy(k13)
+                                                                if al_truthy(k12)
                                                                 else None
                                                             )
-                                                            if al_truthy(k12)
+                                                            if al_truthy(k11)
                                                             else None
                                                         )
-                                                        if al_truthy(k11)
+                                                        if al_truthy(k10)
                                                         else None
                                                     )
-                                                    if al_truthy(k10)
+                                                    if al_truthy(k9)
                                                     else None
                                                 )
-                                                if al_truthy(k9)
+                                                if al_truthy(k8)
                                                 else None
                                             )
-                                            if al_truthy(k8)
+                                            if al_truthy(k7)
                                             else None
                                         )
-                                        if al_truthy(k7)
+                                        if al_truthy(k6)
                                         else None
                                     )
-                                    if al_truthy(k6)
+                                    if al_truthy(k5)
                                     else None
                                 )
-                                if al_truthy(k5)
+                                if al_truthy(k4)
                                 else None
                             )
-                            if al_truthy(k4)
+                            if al_truthy(k3)
                             else None
                         )
-                        if al_truthy(k3)
+                        if al_truthy(k2)
                         else None
                     )
-                    if al_truthy(k2)
+                    if al_truthy(k1)
                     else None
                 )
-                if al_truthy(k1)
+                if al_truthy(xal_st_callgraph_cycles())
                 else None
-            )
-            if al_truthy(xal_st_callgraph_cycles())
-            else None
+            ),
+            xal_st_count_skips(ordered, 0)
         )
 

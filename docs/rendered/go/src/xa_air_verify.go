@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 112 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 124 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -117,6 +117,15 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alPut(m any, k, v any) any {
+	if mp, ok := m.(map[any]any); ok {
+		out := make(map[any]any, len(mp)+1)
+		for mk, mv := range mp { out[mk] = mv }
+		out[k] = v
+		return out
+	}
+	return m
+}
 
 // Validates every refinement fact in a list against xa-air-fact-valid-p, recording verifier errors.
 func xaAirVCheckFactsList(facts any, fnName any, blkName any, src any, ctx any, errs any) any {
@@ -1188,7 +1197,7 @@ func xaAirVCheckTcOp(opstr any, args any, dsts any, valtbl any, privP any, fnNam
 				e2 := func() any {
 					if pairp(dsts) {
 						dty := xaAirVDstType(alHead(dsts))
-						ea := func() any { if ((mty == nil) || alTruthy(xaAirTypeEqP(dty, mty))) { return e1 }; return xaAirVPushErr(e1, fnName, blkName, src, "l.tc.load dst type mismatches imm-type") }()
+						ea := func() any { if ((!(alTruthy(xaAirVTypeIsP(dty, "ptr")))) && ((mty == nil) || alTruthy(xaAirTypeEqP(dty, mty)))) { return e1 }; return xaAirVPushErr(e1, fnName, blkName, src, "l.tc.load dst type mismatches imm-type") }()
 						if (alTruthy(scannedP) && (xaAirVTypeIsP(dty, "val") == nil)) {
 							return xaAirVPushErr(
 								ea,
@@ -1216,7 +1225,15 @@ func xaAirVCheckTcOp(opstr any, args any, dsts any, valtbl any, privP any, fnNam
 				if (nrem == 2) {
 					valOp := nth(1, rem)
 					vty := xaAirVOpType(valOp, valtbl)
-					e1 := func() any { if ((mty == nil) || ((!(vty == nil)) && alTruthy(xaAirTypeEqP(vty, mty)))) { return e0 }; return xaAirVPushErr(e0, fnName, blkName, src, "l.tc.store value type mismatches imm-type") }()
+					e1 := func() any {
+						if ((!(vty == nil)) &&
+							(!(alTruthy(xaAirVTypeIsP(vty, "ptr")))) &&
+							((mty == nil) || alTruthy(xaAirTypeEqP(vty, mty)))) {
+							return e0
+						} else {
+							return xaAirVPushErr(e0, fnName, blkName, src, "l.tc.store value type mismatches imm-type")
+						}
+					}()
 					if (alTruthy(scannedP) && ((vty == nil) || (xaAirVTypeIsP(vty, "val") == nil))) {
 						return xaAirVPushErr(
 							e1,
@@ -1233,7 +1250,15 @@ func xaAirVCheckTcOp(opstr any, args any, dsts any, valtbl any, privP any, fnNam
 					valOp := nth(2, rem)
 					vty := xaAirVOpType(valOp, valtbl)
 					e1 := xaAirVCheckTcIdx(idxOp, opstr, sname, qwords, privP, valtbl, fnName, blkName, src, e0)
-					e2 := func() any { if ((mty == nil) || ((!(vty == nil)) && alTruthy(xaAirTypeEqP(vty, mty)))) { return e1 }; return xaAirVPushErr(e1, fnName, blkName, src, "l.tc.store value type mismatches imm-type") }()
+					e2 := func() any {
+						if ((!(vty == nil)) &&
+							(!(alTruthy(xaAirVTypeIsP(vty, "ptr")))) &&
+							((mty == nil) || alTruthy(xaAirTypeEqP(vty, mty)))) {
+							return e1
+						} else {
+							return xaAirVPushErr(e1, fnName, blkName, src, "l.tc.store value type mismatches imm-type")
+						}
+					}()
 					if (alTruthy(scannedP) && ((vty == nil) || (xaAirVTypeIsP(vty, "val") == nil))) {
 						return xaAirVPushErr(
 							e2,
@@ -2686,10 +2711,16 @@ func xaAirVCheckInstTypingVecA(inst any, valtbl any, blocks any, dataMap any, fn
 			if ((ndsts == 1) &&
 				alTruthy(xaAirVVecTypeP(d0ty)) &&
 				alEqual(alStr(nth(1, d0ty)), "f64") &&
-				alEqual(nth(2, d0ty), 2)) {
+				(alEqual(nth(2, d0ty), 2) || alEqual(nth(2, d0ty), 4))) {
 				return errs
 			} else {
-				return xaAirVPushErr(errs, fnName, blkName, src, alCat(opstr, " must produce one (vec f64 2) dst"))
+				return xaAirVPushErr(
+					errs,
+					fnName,
+					blkName,
+					src,
+					alCat(opstr, " must produce one (vec f64 2) or (vec f64 4) dst"),
+				)
 			}
 		}()
 		return xaAirVCheckAllArgsType(args, d0ty, valtbl, fnName, blkName, src, opstr, e1)
@@ -2872,7 +2903,8 @@ func xaAirVTypingMiscOpP(opstr any) bool {
 		alEqual(opstr, "l.hl.set") ||
 		alEqual(opstr, "l.sym.addr") ||
 		alEqual(opstr, "l.alloca") ||
-		alEqual(opstr, "l.icache.flush"))
+		alEqual(opstr, "l.icache.flush") ||
+		alEqual(opstr, "l.isa"))
 }
 
 // Closure, pointer, header-pointer, symbol, alloca, and cache-flush ops.
@@ -2974,6 +3006,8 @@ func xaAirVCheckInstTypingMisc(inst any, valtbl any, blocks any, dataMap any, fn
 		} else {
 			return xaAirVPushErr(e2, fnName, blkName, src, "l.icache.flush arg1 must have type i64")
 		}
+	} else if alEqual(opstr, "l.isa") {
+		return xaAirVCheckIsaInst(inst, valtbl, fnName, blkName, errs)
 	} else {
 		return errs
 	}
@@ -3105,7 +3139,338 @@ func xaAirVCheckInstTypingSys(inst any, valtbl any, blocks any, dataMap any, fnM
 	}
 }
 
-// Dispatches operand, result, and call-signature checks, preserving diagnostics for unhandled opcodes.
+// Check that a uniform-result operation defines only values of the requested type.
+func xaAirVUniformDstsP(dsts any, ty any) any {
+	if (dsts == nil) {
+		return true
+	} else if alTruthy(xaAirVTypeIsP(xaAirVDstType(alHead(dsts)), ty)) {
+		return xaAirVUniformDstsP(alTail(dsts), ty)
+	} else {
+		return nil
+	}
+}
+
+// Validate operands before they cross a boxed ABI, including the kind of static-data references.
+func xaAirVOperandsTypedP(args any, ty any, valtbl any, dataMap any) any {
+	if (args == nil) {
+		return true
+	} else if alTruthy(func() any { if alEqual(ty, "val") { return xaAirVOpIsValP(alHead(args), valtbl, dataMap) }; return xaAirVTypeIsP(xaAirVOpType(alHead(args), valtbl), ty) }()) {
+		return xaAirVOperandsTypedP(alTail(args), ty, valtbl, dataMap)
+	} else {
+		return nil
+	}
+}
+
+// Match the 45 canonical __acr_b_* builtin closure symbols emitted by xa-acr-pass.
+// local
+func xaAirVAcrCloTargetP(name any) any {
+	return alAnd(
+		stringEqAt(name, 0, "__acr_b_"),
+		func() any {
+			return func() any {
+				s := alSub(name, 8, alLen(name))
+				return (alEqual(s, "self") ||
+					alEqual(s, "spawn") ||
+					alEqual(s, "send") ||
+					alEqual(s, "recv") ||
+					alEqual(s, "recv_timeout") ||
+					alEqual(s, "recv_mbox_raw") ||
+					alEqual(s, "monitor") ||
+					alEqual(s, "read_file") ||
+					alEqual(s, "write_file") ||
+					alEqual(s, "append_file") ||
+					alEqual(s, "bytes_write_file") ||
+					alEqual(s, "fd_flock") ||
+					alEqual(s, "fd_fdatasync") ||
+					alEqual(s, "fd_fsync_dir") ||
+					alEqual(s, "sys_stat") ||
+					alEqual(s, "sys_mkdir") ||
+					alEqual(s, "sys_rename") ||
+					alEqual(s, "sys_unlink") ||
+					alEqual(s, "read_line") ||
+					alEqual(s, "sys_exec") ||
+					alEqual(s, "proc_spawn") ||
+					alEqual(s, "proc_write") ||
+					alEqual(s, "proc_read_line") ||
+					alEqual(s, "proc_wait") ||
+					alEqual(s, "sys_lstat") ||
+					alEqual(s, "sys_readlink") ||
+					alEqual(s, "sys_getcwd") ||
+					alEqual(s, "sys_readdir") ||
+					alEqual(s, "unix_listen") ||
+					alEqual(s, "unix_connect") ||
+					alEqual(s, "unix_accept") ||
+					alEqual(s, "unix_read_line") ||
+					alEqual(s, "unix_read_line_bounded") ||
+					alEqual(s, "unix_write") ||
+					alEqual(s, "unix_write_bounded") ||
+					alEqual(s, "unix_close") ||
+					alEqual(s, "future") ||
+					alEqual(s, "force") ||
+					alEqual(s, "pmap") ||
+					alEqual(s, "pmap_vec") ||
+					alEqual(s, "pfold") ||
+					alEqual(s, "par_run") ||
+					alEqual(s, "node_listen") ||
+					alEqual(s, "node_connect") ||
+					alEqual(s, "shm_ring_call"))
+			}()
+		},
+	)
+}
+
+// Require a known local target, or a capture-free registered builtin, ACR builtin, or XAO sibling.
+func xaAirVBoxedCloTargetP(args any, fnMap any) any {
+	name := xaAirVOpArg1(alHead(args))
+	if (!stringp(name)) {
+		return nil
+	} else {
+		alias := stringEqAt(name, 0, "__xa_b_")
+		fn := xaAirVCloLocal(name, fnMap)
+		if (fn == nil) {
+			return alAnd(
+				(alTail(args) == nil),
+				func() any {
+					return alOr(
+						xaAirVAcrCloTargetP(name),
+						func() any {
+							return alOr(
+								(!(xaAirVCloExt(name, fnMap) == nil)),
+								func() any {
+									return func() any {
+										bi := xaBuiltinInfo(func() any { if alTruthy(alias) { return alSub(name, 7, alLen(name)) }; return name }())
+										return (pairp(bi) && (!(nth(2, bi) == nil)))
+									}()
+								},
+							)
+						},
+					)
+				},
+			)
+		} else {
+			return true
+		}
+	}
+}
+
+// Resolve an explicit struct layout to the ABI type of its fields.
+func xaAirVStructFieldType(op any) any {
+	if alEq(xaAirVOpTag(op), alSym("imm-kind")) {
+		k := xaAirVOpArg1(op)
+		if alEqual(k, "raw-i64-struct") {
+			return "i64"
+		} else if alEqual(k, "raw-f64-struct") {
+			return "f64"
+		} else if (alEqual(k, "struct") || alEqual(k, "vec")) {
+			return "val"
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Match construction and field access to the tagged or raw struct layout.
+func xaAirVStructTypingP(op any, args any, dsts any, valtbl any, dataMap any) any {
+	newP := alEqual(op, "h.struct.new")
+	kindP := func() any { if alTruthy(newP) { return alEq(xaAirVOpTag(alHead(args)), alSym("imm-kind")) }; return (xaListLen(args) == 3) }()
+	field := func() any { if alTruthy(kindP) { return xaAirVStructFieldType(alHead(args)) }; return "val" }()
+	rem := func() any { if alTruthy(kindP) { return alTail(args) }; return args }()
+	return alAnd(
+		(!(field == nil)),
+		func() any {
+			return alAnd(
+				pairp(dsts),
+				func() any {
+					return alAnd(
+						(alTail(dsts) == nil),
+						func() any {
+							return alAnd(
+								xaAirVUniformDstsP(dsts, func() any { if alTruthy(newP) { return "val" }; return field }()),
+								func() any {
+									return func() any {
+										if alTruthy(newP) {
+											return xaAirVOperandsTypedP(rem, field, valtbl, dataMap)
+										} else {
+											return alAnd(
+												pairp(rem),
+												func() any {
+													return alAnd(
+														pairp(alTail(rem)),
+														func() any {
+															return alAnd(
+																(alTail(alTail(rem)) == nil),
+																func() any {
+																	return alAnd(
+																		xaAirVOpIsValP(alHead(rem), valtbl, dataMap),
+																		func() any {
+																			return func() any {
+																				idx := xaAirVOpType(nth(1, rem), valtbl)
+																				return alOr(xaAirVTypeIsP(idx, "val"), func() any { return xaAirVTypeIsP(idx, "i64") })
+																			}()
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										}
+									}()
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Match boxed closure ABI, structured control results, and machine intrinsic types.
+// Generic instruction validation also checks opcode arity and operand shape.
+func xaAirVExtraTypingP(op any, args any, dsts any, valtbl any, dataMap any, fnMap any) any {
+	if (alEqual(op, "call.clo") || alEqual(op, "h.mv.call")) {
+		return alAnd(
+			pairp(args),
+			func() any {
+				return alAnd(
+					xaAirVUniformDstsP(dsts, "val"),
+					func() any {
+						return xaAirVOperandsTypedP(args, "val", valtbl, dataMap)
+					},
+				)
+			},
+		)
+	} else if alEqual(op, "h.clo.new") {
+		return alAnd(
+			pairp(args),
+			func() any {
+				return alAnd(
+					alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")),
+					func() any {
+						return alAnd(
+							pairp(dsts),
+							func() any {
+								return alAnd(
+									(alTail(dsts) == nil),
+									func() any {
+										return alAnd(
+											xaAirVUniformDstsP(dsts, "val"),
+											func() any {
+												return alAnd(
+													xaAirVOperandsTypedP(alTail(args), "val", valtbl, dataMap),
+													func() any {
+														return xaAirVBoxedCloTargetP(args, fnMap)
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+	} else if (alEqual(op, "h.struct.new") || alEqual(op, "h.struct.get")) {
+		return xaAirVStructTypingP(op, args, dsts, valtbl, dataMap)
+	} else if alEqual(op, "h.case") {
+		return alAnd(
+			pairp(args),
+			func() any {
+				return alAnd(
+					xaAirVOpIsValP(alHead(args), valtbl, dataMap),
+					func() any {
+						return xaAirVUniformDstsP(dsts, "val")
+					},
+				)
+			},
+		)
+	} else if alEqual(op, "h.catch.enter") {
+		return ((dsts == nil) &&
+			pairp(args) &&
+			(alTail(args) == nil) &&
+			alEq(xaAirVOpTag(alHead(args)), alSym("blk-ref")))
+	} else if alEqual(op, "h.catch.exit") {
+		return alAnd((dsts == nil), func() any { return xaAirVOperandsTypedP(args, "val", valtbl, dataMap) })
+	} else if alEqual(op, "h.fuel") {
+		return alAnd(
+			(dsts == nil),
+			func() any {
+				return alOr(
+					(args == nil),
+					func() any {
+						return xaAirVTypeIsP(xaAirVOpType(alHead(args), valtbl), "i64")
+					},
+				)
+			},
+		)
+	} else if (alEqual(op, "h.arena.enter") || alEqual(op, "l.spin-hint")) {
+		return ((dsts == nil) && (args == nil))
+	} else if alEqual(op, "l.cycles") {
+		return alAnd(
+			(args == nil),
+			func() any {
+				return alAnd(
+					pairp(dsts),
+					func() any {
+						return alAnd((alTail(dsts) == nil), func() any { return xaAirVUniformDstsP(dsts, "i64") })
+					},
+				)
+			},
+		)
+	} else if alEqual(op, "l.cpu.has") {
+		return alAnd(
+			pairp(args),
+			func() any {
+				return alAnd(
+					alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")),
+					func() any {
+						return alAnd(
+							pairp(dsts),
+							func() any {
+								return alAnd(
+									(alTail(dsts) == nil),
+									func() any {
+										return func() any {
+											ty := xaAirVDstType(alHead(dsts))
+											return alOr(xaAirVTypeIsP(ty, "b1"), func() any { return xaAirVRawIntTypeP(ty) })
+										}()
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+	} else {
+		return nil
+	}
+}
+
+// Identify the boxed control and machine operations checked by the extra typing rules.
+func xaAirVExtraTypingOpP(op any) any {
+	return (alEqual(op, "call.clo") ||
+		alEqual(op, "h.mv.call") ||
+		alEqual(op, "h.clo.new") ||
+		alEqual(op, "h.struct.new") ||
+		alEqual(op, "h.struct.get") ||
+		alEqual(op, "h.case") ||
+		alEqual(op, "h.catch.enter") ||
+		alEqual(op, "h.catch.exit") ||
+		alEqual(op, "h.fuel") ||
+		alEqual(op, "h.arena.enter") ||
+		alEqual(op, "l.spin-hint") ||
+		alEqual(op, "l.cycles") ||
+		alEqual(op, "l.cpu.has"))
+}
+
+// Dispatch operand, result and call-signature checks, rejecting operations without a typing rule.
 func xaAirVCheckInstTyping(inst any, valtbl any, blocks any, dataMap any, fnMap any, privP any, fnName any, blkName any, errs any) any {
 	opstr := alStr(xaAirInstOp(inst))
 	if alEqual(opstr, "l.fence") {
@@ -3128,10 +3493,46 @@ func xaAirVCheckInstTyping(inst any, valtbl any, blocks any, dataMap any, fnMap 
 		return xaAirVCheckInstTypingVecB(inst, valtbl, blocks, dataMap, fnMap, privP, fnName, blkName, errs)
 	} else if alTruthy(xaAirVTypingMiscOpP(opstr)) {
 		return xaAirVCheckInstTypingMisc(inst, valtbl, blocks, dataMap, fnMap, privP, fnName, blkName, errs)
+	} else if alTruthy(xaAirVTypingW13OpP(opstr)) {
+		return xaAirVCheckInstTypingW13(inst, valtbl, fnName, blkName, errs)
+	} else if (alEqual(opstr, "l.tc.load") || alEqual(opstr, "l.tc.store")) {
+		return xaAirVCheckTcOp(
+			opstr,
+			xaAirInstArgs(inst),
+			xaAirInstDsts(inst),
+			valtbl,
+			privP,
+			fnName,
+			blkName,
+			xaAirInstSrc(inst),
+			errs,
+		)
+	} else if alTruthy(xaAirVExtraTypingOpP(opstr)) {
+		if alTruthy(xaAirVExtraTypingP(opstr, xaAirInstArgs(inst), xaAirInstDsts(inst), valtbl, dataMap, fnMap)) {
+			if alTruthy(xaAirVAnyCallOpP(opstr)) {
+				return xaAirVCheckInstTypingSys(inst, valtbl, blocks, dataMap, fnMap, privP, fnName, blkName, errs)
+			} else {
+				return errs
+			}
+		} else {
+			return xaAirVPushErr(
+				errs,
+				fnName,
+				blkName,
+				xaAirInstSrc(inst),
+				alCat("Invalid operands or destinations for ", opstr),
+			)
+		}
 	} else if alTruthy(xaAirVTypingSysOpP(opstr)) {
 		return xaAirVCheckInstTypingSys(inst, valtbl, blocks, dataMap, fnMap, privP, fnName, blkName, errs)
 	} else {
-		return errs
+		return xaAirVPushErr(
+			errs,
+			fnName,
+			blkName,
+			xaAirInstSrc(inst),
+			alCat("No typing rule for AIR opcode ", opstr),
+		)
 	}
 }
 
@@ -3737,11 +4138,10 @@ func xaAirVCheckInstsStruct(insts any, i any, n any, b any, seenNonRefine any, b
 				return e6
 			}
 		}()
-		__th_2 := xaAirVCheckTcOp(opstr, args, dsts, valtbl, privP, fnName, blkName, src, __th_1)
-		__th_3 := xaAirVCheckPtrMem(opstr, args, dsts, valtbl, privP, fnName, blkName, src, __th_2)
-		__th_4 := xaAirVCheckConstOffset(opstr, args, valtbl, blocks, fnName, blkName, src, __th_3)
-		__th_5 := xaAirVCheckAtomic(opstr, flags, args, attrs, valtbl, blocks, fnName, blkName, src, __th_4)
-		__th_6 := xaAirVCheckInstTyping(inst, valtbl, blocks, dataMap, fnMap, privP, fnName, blkName, __th_5)
+		__th_2 := xaAirVCheckPtrMem(opstr, args, dsts, valtbl, privP, fnName, blkName, src, __th_1)
+		__th_3 := xaAirVCheckConstOffset(opstr, args, valtbl, blocks, fnName, blkName, src, __th_2)
+		__th_4 := xaAirVCheckAtomic(opstr, flags, args, attrs, valtbl, blocks, fnName, blkName, src, __th_3)
+		__th_5 := xaAirVCheckInstTyping(inst, valtbl, blocks, dataMap, fnMap, privP, fnName, blkName, __th_4)
 		return xaAirVCheckInstsStruct(
 			insts,
 			alWrap((i + 1)),
@@ -3758,7 +4158,7 @@ func xaAirVCheckInstsStruct(insts any, i any, n any, b any, seenNonRefine any, b
 			fnName,
 			blkName,
 			privP,
-			__th_6,
+			__th_5,
 		)
 	}
 }
@@ -4384,6 +4784,69 @@ func xaAirVCheckAttrCaps(attrs any, allowed any, fnName any, blkName any, src an
 	}
 }
 
+// `(own . deps)` plus one op's charges (what xa-air-v-check-op-caps-eff requires of it, a module callee or closure
+// target counted as a dependency instead of by its caps, its declared caps forgiven on the closure's caps attrs, and
+// no (dyn Trait) thunk charged), or 'unk once a direct call leaves the module.
+func xaAirVEffAdd(acc any, op any, args any, attrs any, fnMap any) any {
+	if alEq(acc, alSym("unk")) {
+		return acc
+	} else {
+		opstr := alStr(op)
+		cn := xaAirVCalleeName(args)
+		dep := xaAirVEffDep(opstr, args, fnMap)
+		pa := xaAirVGetAttr(attrs, "pure")
+		am := xaAirVCapMinus(xaAirVAttrsReqMask(attrs, 0), xaAirVCloDeclMask(opstr, args, fnMap))
+		ext := func() any { if (alEqual(opstr, "h.clo.new") && (!alTruthy(xaAirVDynThunkP(cn)))) { return xaAirVCloExt(cn, fnMap) }; return nil }()
+		if ((dep == nil) && alTruthy(xaAirVCallOpP(opstr)) && stringp(cn)) {
+			return alSym("unk")
+		} else {
+			return alCons(((alHead(acc) | xaAirVReqMask(xaAirVOpExtraCap(xaAirOpInfo(op)), 0)) | ((am | xaAirVReqMask(func() any { if (ext == nil) { return nil }; return nth(2, ext) }(), 0)) | func() any {
+				if ((alEqual(opstr, "call.clo") || alEqual(opstr, "tailcall.clo") || alEqual(opstr, "h.mv.call")) &&
+					((pa == nil) || (alTail(pa) == nil))) {
+					return 256
+				} else {
+					return 0
+				}
+			}())), func() any { if (dep == nil) { return alTail(acc) }; return alCons(dep, alTail(acc)) }())
+		}
+	}
+}
+
+// `(own . deps)` charges of insts[i..n) onto `acc` (xa-air-v-eff-add).
+func xaAirVEffInsts(insts any, i any, n any, fnMap any, acc any) any {
+	if (alEq(acc, alSym("unk")) || (i >= n)) {
+		return acc
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		return xaAirVEffInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			fnMap,
+			xaAirVEffAdd(acc, xaAirInstOp(ins), xaAirInstArgs(ins), xaAirInstAttrs(ins), fnMap),
+		)
+	}
+}
+
+// `(own . deps)` charges of the instructions and terminators of blocks[b..) onto `acc`, or 'unk.
+func xaAirVEffBlks(blocks any, b any, nb any, fnMap any, acc any) any {
+	if (alEq(acc, alSym("unk")) || (b >= nb)) {
+		return acc
+	} else {
+		blk := xaAirVBlkAt(blocks, b)
+		insts := xaAirBlkInsts(blk)
+		a1 := xaAirVEffInsts(insts, 0, xaAirVNinsts(insts), fnMap, acc)
+		tm := xaAirBlkTerm(blk)
+		return xaAirVEffBlks(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			fnMap,
+			func() any { if (tm == nil) { return a1 }; return xaAirVEffAdd(a1, xaAirTermOp(tm), xaAirTermArgs(tm), xaAirTermAttrs(tm), fnMap) }(),
+		)
+	}
+}
+
 // Checks privilege/capability constraints for one op or terminator and accumulates its effect bitmask.
 func xaAirVCheckOpCapsEff(op any, args any, attrs any, src any, privP any, fnCaps any, fnMap any, fnName any, blkName any, usedEff any, errs any) any {
 	opstr := alStr(op)
@@ -4421,7 +4884,16 @@ func xaAirVCheckOpCapsEff(op any, args any, attrs any, src any, privP any, fnCap
 			return e0
 		} else {
 			ea := xaAirVCheckCapAllowed(extraCap, fnCaps, fnName, blkName, src, opstr, e0)
-			cr := xaAirVCheckAttrCaps(attrs, fnCaps, fnName, blkName, src, opstr, ea, nil)
+			cr := xaAirVCheckAttrCaps(
+				attrs,
+				xaAirVAttrAllowed(opstr, args, fnCaps, fnMap),
+				fnName,
+				blkName,
+				src,
+				opstr,
+				ea,
+				nil,
+			)
 			hasCap := alHead(cr)
 			eb := alTail(cr)
 			ec := func() any {
@@ -4446,12 +4918,11 @@ func xaAirVCheckOpCapsEff(op any, args any, attrs any, src any, privP any, fnCap
 				}
 			} else if alEqual(opstr, "h.clo.new") {
 				cname := xaAirVCalleeName(args)
-				ch := func() any { if (cname == nil) { return nil }; return xaSbHasP(cname, fnMap) }()
-				if (ch == nil) {
-					return ec
-				} else {
+				local := xaAirVCloLocal(cname, fnMap)
+				ext := xaAirVCloExt(cname, fnMap)
+				if ((alTruthy(local) || alTruthy(ext)) && (!alTruthy(xaAirVDynThunkP(cname)))) {
 					return xaAirVCheckCapAllowed(
-						xaAirFnCaps(xaSbGetVal(cname, fnMap)),
+						func() any { if alTruthy(local) { return xaAirVFnEffCaps(cname, local, fnMap) }; return nth(2, ext) }(),
 						fnCaps,
 						fnName,
 						blkName,
@@ -4459,6 +4930,8 @@ func xaAirVCheckOpCapsEff(op any, args any, attrs any, src any, privP any, fnCap
 						xaCat3(opstr, " ", cname),
 						ec,
 					)
+				} else {
+					return ec
 				}
 			} else {
 				return ec
@@ -4490,7 +4963,7 @@ func xaAirVCheckOpCapsEff(op any, args any, attrs any, src any, privP any, fnCap
 					return e1
 				} else {
 					return xaAirVCheckCapAllowed(
-						xaAirFnCaps(callee),
+						xaAirVFnEffCaps(cname, callee, fnMap),
 						fnCaps,
 						fnName,
 						blkName,
@@ -4699,7 +5172,21 @@ func xaAirVVerifyFnOpts(fn any, modAttrs any, fnMap any, dataMap any, allowPrivP
 	)
 	e0a := func() any { if ((privP == nil) && alTruthy(xaAirVHasAttrP(fattrs, "noguard"))) { return xaAirVPushErr(e0p, fnName, nil, nil, "Function attr noguard requires privileged module") }; return e0p }()
 	e0b := func() any { if ((privP == nil) && alTruthy(xaAirVHasAttrP(fattrs, "entry"))) { return xaAirVPushErr(e0a, fnName, nil, nil, "Function attr entry requires privileged module") }; return e0a }()
-	e1a := xaAirVCheckFnRets(frets, 0, fnName, e0b)
+	e0c := func() any {
+		if ((privP == nil) &&
+			(alTruthy(xaAirVHasAttrP(fattrs, "hw-sha1")) || alTruthy(xaAirVHasAttrP(fattrs, "a64-aead-hw")))) {
+			return xaAirVPushErr(
+				e0b,
+				fnName,
+				nil,
+				nil,
+				"Function attr hw-sha1/a64-aead-hw requires privileged module",
+			)
+		} else {
+			return e0b
+		}
+	}()
+	e1a := xaAirVCheckFnRets(frets, 0, fnName, e0c)
 	rmvc := xaAirVCountMvTypes(frets, 0, 0)
 	e1b := func() any {
 		if (alTruthy(xaAirVHasAttrP(fattrs, "var-results")) &&
@@ -4932,6 +5419,12 @@ func xaAirVVerifyFuncsLoop(funcs any, modAttrs any, fnMap any, dataMap any, allo
 
 // Verifies an AIR module's attributes, static data, entry aliases, and functions with optional privilege allowance.
 func xaAirVerifyModOpts(mod any, allowPrivP any) any {
+	return xaAirVerifyModExtOpts(mod, allowPrivP, nil)
+}
+
+// Verify a module with optional compiler-validated sibling closure signatures; AIR names are string keys. The W13-C
+// backstop (xa-air-wproof-verify-mod) rejects unproven worker calls and leaked claim facts.
+func xaAirVerifyModExtOpts(mod any, allowPrivP any, extSigs any) any {
 	funcs := xaAirModFuncs(mod)
 	modAttrs := xaAirModAttrs(mod)
 	dataList := xaAirModData(mod)
@@ -4941,11 +5434,17 @@ func xaAirVerifyModOpts(mod any, allowPrivP any) any {
 	dataMap := alHead(dmRes)
 	e0 := alTail(dmRes)
 	fmRes := xaAirVBuildFnMap(funcs, map[any]any{}, e0)
-	fnMap := alHead(fmRes)
+	fnMap0 := func() any { if alTruthy(extSigs) { return alPut(alHead(fmRes), alSym("xa-verify-extern-sigs"), extSigs) }; return alHead(fmRes) }()
+	fnMap := xaAirVAttachEffCaps(funcs, fnMap0, modPrivP)
 	e1 := alTail(fmRes)
 	e1b := xaAirVCheckAllEntryAliases(funcs, fnMap, map[any]any{}, e1)
-	e2 := xaAirVVerifyFuncsLoop(funcs, modAttrs, fnMap, dataMap, allowPrivP, e1b)
-	errs := reverse(e2)
+	e2 := xaAirWproofVerifyMod(
+		funcs,
+		xaAirVVerifyFuncsLoop(funcs, modAttrs, fnMap, dataMap, allowPrivP, e1b),
+	)
+	abiErr := xaAirW13bVerifyAbiMod(mod)
+	e3 := func() any { if (abiErr == nil) { return e2 }; return alCons(alCat("[AIR verify] ", alCat(alStr(xaAirModName(mod)), alCat(": ", abiErr))), e2) }()
+	errs := reverse(e3)
 	return []any{(errs == nil), errs}
 }
 

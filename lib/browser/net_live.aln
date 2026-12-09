@@ -2,7 +2,8 @@
 ;;; Consumes acr_net + acr_http read-only (zero custom cryptography) and enforces pure policy gates from
 ;;; browser.net + browser.sec_url: DNS-rebind IP pinning (validating every resolved IP against
 ;;; UrlPolicy before connecting), per-hop redirect validation (max 5 hops, no HTTPS->HTTP downgrade),
-;;; canonical AlienBrowser Accept negotiation, and bounded whole-buffer decompression.
+;;; canonical AlienBrowser Accept negotiation, AlienNet AOSN1 zone/host defense-in-depth, and
+;;; bounded whole-buffer decompression (zstd, br, gzip, deflate).
 ;;; Compile callers with: build/alien --acr --lib-dir lib ...
 
 (module browser.net_live
@@ -16,6 +17,8 @@
           PooledFetchOutcome make-pooledfetchoutcome pooledfetchoutcome-p
           pooledfetchoutcome-resp pooledfetchoutcome-pool pooledfetchoutcome-reused pooledfetchoutcome-protocol
           site-pool-new site-pool-count site-pool-close-all
+          net-live-aosn1-backend-id net-live-aosn1-check-host-ip
+          net-live-anet2-dns-answers-ok
           net-live-accept-header net-resolve-and-pin-ip net-live-fetch net-live-fetch-pinned
           net-live-fetch-tls net-live-fetch-cached net-live-fetch-cached-pinned
           net-live-fetch-h2 net-live-fetch-h3 net-live-fetch-pooled net-live-fetch-pooled-tls
@@ -24,7 +27,9 @@
 
   (import result :as res)
   (import acr_net :as anet)
+  (import acr_tls :as tls)
   (import acr_http :as http)
+  (import acr_http_parse :as hp)
   (import acr_http_client :as hc)
   (import acr_http_pool :as hpool)
   (import acr_h2 :as h2)
@@ -32,6 +37,12 @@
   (import acr_quic :as quic)
   (import acr_ws :as ws)
   (import deflate :as z)
+  (import compress_bytes :as cb)
+  (import compress_xxh :as xxh)
+  (import brotli :as br)
+  (import os_net_access :as ona)
+  (import os_net_profiles :as onp)
+  (import os_net_url :as onu)
   (import browser.verify_sec :as vs)
   (import browser.limits :as lim)
   (import browser.sec_url :as u)
@@ -51,18 +62,136 @@
     (pinned-ip str)
     (headers (map str str)))
 
-  ;; Validate every resolved IP against UrlPolicy (blocks DNS rebinding to private/loopback/metadata IPs!).
-  (def- validate-ip-list ((ips (list str)) (scheme str) (port i64) (upol u/UrlPolicy)) -> (res/Result str str)
+  ;; Return the AlienNet AOSN1 backend identifier for live browser fetches (BACKEND-BROWSER-LIVE = 3).
+  (def net-live-aosn1-backend-id () -> i64
+    (onp/BACKEND-BROWSER-LIVE))
+
+  ;; Strip optional IPv6 square brackets and lowercase an ASCII host or IP literal.
+  (def- strip-brackets-lower ((s str)) -> str
+    (let* ((n (len s))
+           (inner (if (and (fx>= n 2) (fx= (byte s 0) 91) (fx= (byte s (fx- n 1)) 93))
+                    (sub s 1 (fx- n 1))
+                    s)))
+      (bytes-ascii-downcase inner)))
+
+  ;; True when lowercased host is a standard loopback hostname permitted only under explicit allow-loopback.
+  (def- loopback-hostname-p ((h str)) -> bool
+    (or (equal h "localhost") (equal h "localhost.localdomain")
+        (equal h "ip6-localhost") (equal h "ip6-loopback")))
+
+  ;; Validate canonical IPv4 octets against AlienNet AOSN1 deny/LAN/zone rules.
+  (def- aosn1-check-v4 ((os (list i64)) (allow-loopback bool)) -> (res/Result i64 str)
+    (let ((a (at os 0)) (b (at os 1)) (c (at os 2)) (d (at os 3)))
+      (cond
+        ((ona/os-net-v4-deny-p a b c d)
+         (res/Err "ERR_AOSN1_DENY: IPv4 address in IANA/metadata denylist"))
+        ((ona/os-net-v4-lan-p a b)
+         (res/Err "ERR_AOSN1_LAN: private/LAN IPv4 address denied"))
+        (t
+         (let ((zone (ona/os-net-zone-v4 a b c d)))
+           (cond
+             ((fx= zone 3) (res/Ok zone))
+             ((and (fx= zone 1) allow-loopback) (res/Ok zone))
+             ((fx= zone 1) (res/Err "ERR_AOSN1_LOOPBACK: loopback IPv4 denied"))
+             (t (res/Err "ERR_AOSN1_ZONE: IPv4 zone denied by AlienNet"))))))))
+
+  ;; Validate canonical RFC 5952 IPv6 hextets against AlienNet AOSN1 GUA-deny/IMDS/zone rules.
+  (def- aosn1-check-v6 ((hs (list i64)) (allow-loopback bool)) -> (res/Result i64 str)
+    (let ((h0 (at hs 0)) (h1 (at hs 1)) (h2 (at hs 2)) (h3 (at hs 3))
+          (h4 (at hs 4)) (h5 (at hs 5)) (h6 (at hs 6)) (h7 (at hs 7)))
+      (if (ona/os-net-v6-gua-deny-p h0 h1)
+        (res/Err "ERR_AOSN1_DENY: IPv6 address in GUA special-purpose denylist")
+        (let ((zone (ona/os-net-zone-v6 h0 h1 h2 h3 h4 h5 h6 h7)))
+          (cond
+            ((fx= zone 3) (res/Ok zone))
+            ((and (fx= zone 1) allow-loopback) (res/Ok zone))
+            ((fx= zone 1) (res/Err "ERR_AOSN1_LOOPBACK: loopback IPv6 denied"))
+            (t (res/Err "ERR_AOSN1_ZONE: IPv6 zone denied by AlienNet")))))))
+
+  ;; Defense-in-depth AlienNet AOSN1 host and resolved-IP zone gate for BACKEND-BROWSER-LIVE.
+  ;; Respects explicit allow-loopback for loopback tests while failing closed on metadata, link-local,
+  ;; private/LAN/ULA, GUA-denied, and special-use DNS zones.
+  (def net-live-aosn1-check-host-ip ((host str) (ip str) (allow-loopback bool)) -> (res/Result i64 str)
+    (let* ((h (strip-brackets-lower host))
+           (ip-s (strip-brackets-lower ip))
+           (h-is-ip (or (res/ok-p (onu/os-net-parse-ipv4 h))
+                        (res/ok-p (onu/os-net-parse-ipv6-canonical h)))))
+      (cond
+        ((not (fx= (net-live-aosn1-backend-id) (onp/BACKEND-BROWSER-LIVE)))
+         (res/Err "ERR_AOSN1_BACKEND: invalid AlienNet browser backend ID"))
+        ((and (not h-is-ip) (onu/os-net-special-use-name-p h)
+              (not (and allow-loopback (loopback-hostname-p h))))
+         (res/Err "ERR_AOSN1_HOST: special-use DNS name denied by AlienNet"))
+        (t
+         (match (onu/os-net-parse-ipv4 ip-s)
+           ((res/Ok os) (aosn1-check-v4 os allow-loopback))
+           ((res/Err _)
+            (match (onu/os-net-parse-ipv6-canonical ip-s)
+              ((res/Ok hs) (aosn1-check-v6 hs allow-loopback))
+              ((res/Err _) (res/Err "ERR_AOSN1_IP: resolved IP is neither IPv4 nor canonical IPv6")))))))))
+
+  ;; Classify every resolved IP answer via the proven AlienNet kernel roots (os-net-zone-v4 / os-net-zone-v6),
+  ;; mirroring os_net_dns Section 5.4 all-answers homogeneity directly over os_net_access for --acr compatibility.
+  ;; Fails closed if any answer is unparseable, in ZONE-DENY (0), or spans more than one zone.
+  (def- classify-dns-ips ((ips (list str)) (want-zone i64)) -> (res/Result i64 str)
+    (if (null ips)
+      (if (fx>= want-zone 1) (res/Ok want-zone) (res/Err "ERR_ANET2_DNS: no valid DNS answers"))
+      (let ((ip-s (strip-brackets-lower (car ips))))
+        (match (onu/os-net-parse-ipv4 ip-s)
+          ((res/Ok os)
+           (let* ((a (at os 0)) (b (at os 1)) (c (at os 2)) (d (at os 3))
+                  (z (if (ona/os-net-v4-deny-p a b c d) 0 (ona/os-net-zone-v4 a b c d))))
+             (cond
+               ((or (fx< z 1) (fx> z 3))
+                (res/Err "ERR_ANET2_DNS_MIXED_ZONE: DNS answer in denied AlienNet zone"))
+               ((and (fx>= want-zone 1) (not (fx= z want-zone)))
+                (res/Err "ERR_ANET2_DNS_MIXED_ZONE: DNS answers span mixed AlienNet zones"))
+               (t (classify-dns-ips (cdr ips) z)))))
+          ((res/Err _)
+           (match (onu/os-net-parse-ipv6-canonical ip-s)
+             ((res/Ok hs)
+              (let* ((h0 (at hs 0)) (h1 (at hs 1)) (h2 (at hs 2)) (h3 (at hs 3))
+                     (h4 (at hs 4)) (h5 (at hs 5)) (h6 (at hs 6)) (h7 (at hs 7))
+                     (z (if (ona/os-net-v6-gua-deny-p h0 h1) 0 (ona/os-net-zone-v6 h0 h1 h2 h3 h4 h5 h6 h7))))
+                (cond
+                  ((or (fx< z 1) (fx> z 3))
+                   (res/Err "ERR_ANET2_DNS_MIXED_ZONE: IPv6 DNS answer in denied AlienNet zone"))
+                  ((and (fx>= want-zone 1) (not (fx= z want-zone)))
+                   (res/Err "ERR_ANET2_DNS_MIXED_ZONE: DNS answers span mixed AlienNet zones"))
+                  (t (classify-dns-ips (cdr ips) z)))))
+             ((res/Err _)
+              (res/Err "ERR_ANET2_DNS_IP: DNS answer is neither IPv4 nor canonical IPv6"))))))))
+
+  ;; Enforce AlienNet anet-2 strict all-answers zone homogeneity: multi-A / dual-stack responses mixing
+  ;; public + LAN/metadata/loopback zones or containing any denied/disallowed zone fail closed.
+  (def net-live-anet2-dns-answers-ok ((ips (list str)) (allow-loopback bool)) -> (res/Result i64 str)
+    (if (null ips)
+      (res/Err "ERR_ANET2_DNS: empty DNS answer set")
+      (match (classify-dns-ips ips 0)
+        ((res/Err e) (res/Err e))
+        ((res/Ok z)
+         (cond
+           ((fx= z 3) (res/Ok z))
+           ((and (fx= z 1) allow-loopback) (res/Ok z))
+           ((fx= z 1) (res/Err "ERR_ANET2_DNS_LOOPBACK: loopback DNS answer denied"))
+           (t (res/Err "ERR_ANET2_DNS_ZONE: private/LAN or denied DNS answer zone")))))))
+
+  ;; Validate every resolved IP against UrlPolicy and AlienNet AOSN1 (blocks DNS rebinding to private/metadata IPs!).
+  (def- validate-ip-list ((ips (list str)) (host str) (scheme str) (port i64) (upol u/UrlPolicy)) -> (res/Result str str)
     (if (null ips)
       (res/Err "ERR_DNS_SSRF: no public/permitted IP address resolved for host")
       (let* ((ip (car ips))
              (is-v6 (>= (bytes-find-byte ip 0 58) 0))
              (probe (cat scheme "://" (if is-v6 (cat "[" ip "]") ip) ":" (str port) "/")))
         (match (u/sec-url-parse probe upol)
-          ((res/Ok _) (res/Ok ip))
-          ((res/Err _) (validate-ip-list (cdr ips) scheme port upol))))))
+          ((res/Ok _)
+           (match (net-live-aosn1-check-host-ip host ip (u/urlpolicy-allow-loopback upol))
+             ((res/Ok _) (res/Ok ip))
+             ((res/Err _) (validate-ip-list (cdr ips) host scheme port upol))))
+          ((res/Err _) (validate-ip-list (cdr ips) host scheme port upol))))))
 
-  ;; Resolve hostname via pure RFC-1035 acr_net DNS and pin the first UrlPolicy-approved IP (zero TOCTOU rebind).
+  ;; Resolve hostname via pure RFC-1035 acr_net DNS, enforce anet-2 all-answers zone homogeneity,
+  ;; and pin the first UrlPolicy+AOSN1-approved IP (zero TOCTOU rebind).
   (def net-resolve-and-pin-ip ((su u/SafeUrl) (upol u/UrlPolicy) (timeout-ms i64))
       -> (res/Result str str) (!io !fs-ro !try)
     (let* ((orig (u/safeurl-origin su))
@@ -71,16 +200,73 @@
            (port (u/origin-port orig)))
       (if (equal host "localhost")
         (if (u/urlpolicy-allow-loopback upol)
-          (res/Ok "127.0.0.1")
+          (match (net-live-aosn1-check-host-ip host "127.0.0.1" t)
+            ((res/Ok _) (res/Ok "127.0.0.1"))
+            ((res/Err e) (res/Err e)))
           (res/Err "ERR_SSRF: localhost blocked by UrlPolicy"))
         (let ((ips (anet/acr-dns-resolve host timeout-ms)))
           (if (null ips)
             (res/Err (cat "ERR_DNS: failed to resolve host " host))
-            (validate-ip-list ips scheme port upol))))))
+            (match (net-live-anet2-dns-answers-ok ips (u/urlpolicy-allow-loopback upol))
+              ((res/Err e) (res/Err e))
+              ((res/Ok _) (validate-ip-list ips host scheme port upol))))))))
 
   ;; Convert HttpFetchPlan header pair-list into a map and force the canonical Host header for IP-pinned sockets.
   (def- pairs-to-hdr-map ((ps (list (pair str str))) (acc (map str str))) -> (map str str)
     (if (null ps) acc (pairs-to-hdr-map (cdr ps) (put acc (car (car ps)) (cdr (car ps))))))
+
+  ;; True when header name contains whitespace, CTL (<= 32 or >= 127), or `:` (non-tchar smuggling).
+  (def- anet5-hdr-name-bad-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte s i)))
+        (if (or (fx<= b 32) (fx>= b 127) (fx= b 58))
+          t
+          (anet5-hdr-name-bad-p s (fx+ i 1) n)))))
+
+  ;; True iff header name is invalid (empty/whitespace/CTL/colon) or an AlienNet Section 6.4 broker-owned/hop-by-hop header
+  ;; (mirrors browser.os_browser/os-browser-anet5-strip-headers directly for --acr compatibility).
+  (def- anet5-broker-owned-hdr-p ((name str)) -> bool
+    (let ((n (len name)))
+      (if (or (fx= n 0) (anet5-hdr-name-bad-p name 0 n))
+        t
+        (let ((lc (bytes-ascii-downcase name)))
+          (or (equal lc "accept-encoding")
+              (equal lc "host")
+              (equal lc "content-length")
+              (equal lc "transfer-encoding")
+              (equal lc "connection")
+              (equal lc "keep-alive")
+              (equal lc "te")
+              (equal lc "trailer")
+              (equal lc "upgrade")
+              (equal lc "expect")
+              (equal lc "via")
+              (equal lc "max-forwards")
+              (equal lc "idempotency-key")
+              (equal lc "forwarded")
+              (equal lc "x-forwarded-for")
+              (and (fx>= (len lc) 6) (equal (sub lc 0 6) "proxy-")))))))
+
+  ;; Case-insensitively strip AlienNet Section 6.4 broker-owned headers from outgoing request pair-lists.
+  (def- anet5-strip-hdr-pairs ((hs (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null hs)
+      (reverse acc)
+      (let ((p (car hs)))
+        (if (anet5-broker-owned-hdr-p (car p))
+          (anet5-strip-hdr-pairs (cdr hs) acc)
+          (anet5-strip-hdr-pairs (cdr hs) (cons p acc))))))
+
+  ;; Convert a header map into a pair-list for AlienNet Section 6.4 broker-owned header stripping.
+  (def- hdr-map-to-pairs ((ks (list str)) (hm (map str str)) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null ks)
+      (reverse acc)
+      (let ((k (car ks)))
+        (hdr-map-to-pairs (cdr ks) hm (cons (cons k (get hm k)) acc)))))
+
+  ;; Strip AlienNet Section 6.4 broker-owned and hop-by-hop headers from a caller-supplied header map.
+  (def- strip-hdr-map ((hm (map str str))) -> (map str str)
+    (pairs-to-hdr-map (anet5-strip-hdr-pairs (hdr-map-to-pairs (map-keys hm) hm nil) nil) (map)))
 
   ;; Flatten acr_http response header map (values may be str or list of str) into lowercase (map str str).
   (def- flatten-hdr-val ((v any)) -> str
@@ -129,6 +315,15 @@
           (strip-cred-hdrs (cdr hs) acc)
           (strip-cred-hdrs (cdr hs) (cons (car hs) acc))))))
 
+  ;; Strip target-specific conditional validators (If-None-Match) on same-origin redirects (RFC 9110 §15.4).
+  (def- strip-cond-hdrs ((hs (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null hs)
+      (reverse acc)
+      (let ((k (bytes-ascii-downcase (car (car hs)))))
+        (if (equal k "if-none-match")
+          (strip-cond-hdrs (cdr hs) acc)
+          (strip-cond-hdrs (cdr hs) (cons (car hs) acc))))))
+
   ;; Trim ASCII OWS (space/tab) around Content-Encoding token to match `browser.decode/decode-content-encoding`.
   (def- trim-ce-lo ((s str) (i i64) (n i64)) -> i64
     (if (and (< i n) (let ((b (byte s i))) (or (= b 32) (= b 9)))) (trim-ce-lo s (+ i 1) n) i))
@@ -136,8 +331,160 @@
   (def- trim-ce-hi ((s str) (lo i64) (hi i64)) -> i64
     (if (and (> hi lo) (let ((b (byte s (- hi 1)))) (or (= b 32) (= b 9)))) (trim-ce-hi s lo (- hi 1)) hi))
 
-  ;; Bounded gzip/deflate/identity decompression (ratio & max_response_bytes capped) compatible with --acr.
-  ;; Full RFC 8878 zstd decompression lives in the isolated pure decode domain (`browser.decode/decode-content-encoding`).
+  ;; Map every RFC 7932 BrotliOutcome to a fail-closed Result, re-checking the output ceiling on success.
+  (def- live-brotli-result ((o br/BrotliOutcome) (max-out i64)) -> (res/Result str str)
+    (match o
+      ((br/BrotliOk out)
+       (if (> (len out) max-out) (res/Err "ERR_DECOMPRESS_BOMB: br exceeded budget") (res/Ok out)))
+      ((br/BrotliOutputLimit) (res/Err "ERR_DECOMPRESS_BOMB: br exceeded budget"))
+      ((br/BrotliWindowLimit) (res/Err "ERR_DECOMPRESS_BOMB: br window limit"))
+      ((br/BrotliWorkBudget) (res/Err "ERR_DECOMPRESS_BOMB: br work budget"))
+      ((br/BrotliUnsupported why) (res/Err (cat "ERR_BROTLI: unsupported stream feature " why)))
+      ((br/BrotliCorrupt why) (res/Err (cat "ERR_BROTLI: corrupt stream " why)))
+      ((br/BrotliTrailing) (res/Err "ERR_BROTLI: trailing bytes after final meta-block"))))
+
+  ;; Decode a live `Content-Encoding: br` body under Lean-verified `sec-brotli-budget-ok` pre-decode cap and 4 MiB window.
+  (def- live-brotli-decode ((raw-body str) (eff-max i64)) -> (res/Result str str)
+    (let* ((rl (len raw-body))
+           (mo
+             (cond
+               ((> eff-max 67108864) 67108864)
+               ((< eff-max 0) 0)
+               (t eff-max)))
+           (r20 (if (> rl 3355443) 67108864 (* rl 20)))
+           (rcap (if (> r20 262144) r20 262144))
+           (eff (if (< mo rcap) mo rcap)))
+      (match (br/brotli-dict-load)
+        ((res/Err e) (res/Err (cat "ERR_BROTLI: static dictionary self-check failed " e)))
+        ((res/Ok d)
+         (match (live-brotli-result (br/brotli-decompress-limits d raw-body eff 4194304) eff)
+           ((res/Err e) (res/Err e))
+           ((res/Ok out)
+            (if (= (vs/sec-brotli-budget-ok (if (> rl 100000000) 100000000 rl) (if (> (len out) 100000000) 100000000 (len out)) eff 22) 1)
+              (res/Ok out)
+              (res/Err "ERR_DECOMPRESS_BOMB: br exceeded budget"))))))))
+
+  ;; Compute RFC 8878 Zstd window size from the 1-byte Window_Descriptor without allocating.
+  (def- zstd-window-size ((wd i64)) -> i64
+    (let ((base (fxshl 1 (fx+ 10 (fxshr wd 3)))))
+      (fx+ base (fx* (fxshr base 3) (fxand wd 7)))))
+
+  ;; Decode one RFC 8878 Zstandard block loop (raw and RLE blocks) under unified 8 MiB window, output cap, and 64 empty-block budget.
+  (def- zstd-blocks-loop ((s str) (p i64) (win i64) (cap i64) (fcs i64) (chk bool)
+                          (out-len i64) (empty-left i64) (buf !strbuf)) -> (res/Result (tuple str i64 i64) str)
+    (if (fx> (fx+ p 3) (len s))
+      (res/Err "ERR_DECOMPRESS_ZSTD: truncated block header")
+      (let* ((word (cb/le s p 3))
+             (last (fx= (fxand word 1) 1))
+             (kind (fxand (fxshr word 1) 3))
+             (n (fxshr word 3))
+             (q (fx+ p 3))
+             (end (fx+ q (if (fx= kind 1) 1 n)))
+             (max-blk (cb/min-size win 131072))
+             (el1 (if (fx= n 0) (fx- empty-left 1) empty-left)))
+        (cond
+          ((fx= kind 3) (res/Err "ERR_DECOMPRESS_ZSTD: reserved block type"))
+          ((fx= kind 2) (res/Err "ERR_DECOMPRESS_ZSTD: compressed zstd block requires pure browser.decode domain"))
+          ((fx< el1 0) (res/Err "ERR_DECOMPRESS_BOMB: zstd work budget exceeded"))
+          ((or (fx> n max-blk) (fx> end (len s))) (res/Err "ERR_DECOMPRESS_ZSTD: invalid block size"))
+          ((fx> (fx+ out-len n) cap) (res/Err "ERR_DECOMPRESS_BOMB: zstd output exceeds limit"))
+          (t
+           (let* (((b1 !strbuf)
+                   (cond
+                     ((fx= n 0) buf)
+                     ((fx= kind 0) (strbuf-push-slice! buf s q (fx+ q n)))
+                     (t (strbuf-push-str! buf (cb/repeat-byte (byte s q) n)))))
+                  (o1 (fx+ out-len n)))
+             (if (not last)
+               (zstd-blocks-loop s end win cap fcs chk o1 el1 b1)
+               (let ((data (strbuf-to-str b1)))
+                 (cond
+                   ((and (fx>= fcs 0) (not (fx= (len data) fcs)))
+                    (res/Err "ERR_DECOMPRESS_ZSTD: content size mismatch"))
+                   ((not chk) (res/Ok (vec data end el1)))
+                   ((fx> (fx+ end 4) (len s))
+                    (res/Err "ERR_DECOMPRESS_ZSTD: truncated content checksum"))
+                   ((not (fx= (xxh/xxh64-low data) (bytes-u32-at s end)))
+                    (res/Err "ERR_DECOMPRESS_ZSTD: content checksum mismatch"))
+                   (t (res/Ok (vec data (fx+ end 4) el1))))))))))))
+
+  ;; Parse and decode one RFC 8878 Zstandard frame under 8 MiB window limit, output cap, and shared empty-block budget.
+  (def- zstd-one-frame ((s str) (p i64) (cap i64) (empty-left i64)) -> (res/Result (tuple str i64 i64) str)
+    (if (fx>= p (len s))
+      (res/Err "ERR_DECOMPRESS_ZSTD: missing frame descriptor")
+      (let* ((flags (byte s p))
+             (one (fx> (fxand flags 32) 0))
+             (size-code (fxshr flags 6))
+             (id-code (fxand flags 3))
+             (ids (if (fx= id-code 3) 4 id-code))
+             (fs (if (fx= size-code 0) (if one 1 0) (fxshl 1 size-code)))
+             (q (fx+ p (if one 1 2)))
+             (r (fx+ q ids))
+             (end (fx+ r fs)))
+        (cond
+          ((fx> (fxand flags 8) 0) (res/Err "ERR_DECOMPRESS_ZSTD: reserved frame descriptor bit"))
+          ((fx> end (len s)) (res/Err "ERR_DECOMPRESS_ZSTD: truncated frame header"))
+          (t
+           (let* ((fcs (cond ((fx= fs 0) -1) ((fx= fs 8) (cb/fcs64 s r))
+                             ((fx= fs 2) (fx+ (cb/le16 s r) 256)) (t (cb/le s r fs))))
+                  (win (if one fcs (zstd-window-size (byte s (fx+ p 1)))))
+                  (did (cb/le s q ids))
+                  (chk (fx> (fxand flags 4) 0)))
+             (cond
+               ((not (fx= did 0)) (res/Err "ERR_DECOMPRESS_ZSTD: dictionary frame unsupported"))
+               ((fx> win 8388608) (res/Err "ERR_DECOMPRESS_BOMB: zstd: window exceeds limit"))
+               ((fx> fcs cap) (res/Err "ERR_DECOMPRESS_BOMB: zstd output exceeds limit"))
+               (t
+                (let ((hint (if (fx< fcs 0) 64 (cb/min-size fcs (cb/min-size cap 2097152)))))
+                  (zstd-blocks-loop s end win cap fcs chk 0 empty-left (strbuf-new hint)))))))))))
+
+  ;; Decode concatenated RFC 8878 Zstandard frames under unified 64-frame, 64-empty-block, and aggregate output budgets.
+  (def- zstd-frames-loop ((s str) (p i64) (cap i64) (frames-left i64) (empty-left i64) (acc !strbuf)) -> (res/Result str str)
+    (cond
+      ((fx= p (len s)) (res/Ok (strbuf-to-str acc)))
+      ((fx<= frames-left 0) (res/Err "ERR_DECOMPRESS_BOMB: zstd work budget exceeded"))
+      ((fx> (fx+ p 4) (len s)) (res/Err "ERR_DECOMPRESS_ZSTD: truncated frame magic"))
+      (t
+       (let ((magic (bytes-u32-at s p)))
+         (cond
+           ((fx= magic 4247762216)
+            (match (zstd-one-frame s (fx+ p 4) cap empty-left)
+              ((res/Err e) (res/Err e))
+              ((res/Ok t3)
+               (let ((data (at t3 0)) (nxt (at t3 1)) (el1 (at t3 2)))
+                 (zstd-frames-loop s nxt (fx- cap (len data)) (fx- frames-left 1) el1 (strbuf-push-str! acc data))))))
+           ((fx= (fxand magic 4294967280) 407710288)
+            (let ((q (cb/skip-frame s p)))
+              (if (fx< q 0)
+                (res/Err "ERR_DECOMPRESS_ZSTD: truncated skippable frame")
+                (zstd-frames-loop s q cap (fx- frames-left 1) empty-left acc))))
+           (t (res/Err "ERR_DECOMPRESS_ZSTD: invalid frame magic")))))))
+
+  ;; Decode a live `Content-Encoding: zstd` body under unified pre-decompression cap, 8 MiB window,
+  ;; 64-frame / 64-empty-block budgets, and Lean-verified `vs/sec-zstd-budget-ok` (--acr compatible).
+  (def- live-zstd-decode ((raw-body str) (eff-max i64)) -> (res/Result str str)
+    (let* ((rl (len raw-body))
+           (mo
+             (cond
+               ((fx> eff-max 67108864) 67108864)
+               ((fx< eff-max 0) 0)
+               (t eff-max)))
+           (r20 (if (fx> rl 3355443) 67108864 (fx* rl 20)))
+           (rcap (if (fx> r20 262144) r20 262144))
+           (cap (if (fx< mo rcap) mo rcap)))
+      (if (fx= rl 0)
+        (res/Err "ERR_DECOMPRESS_ZSTD: missing frame")
+        (match (zstd-frames-loop raw-body 0 cap 64 64 (strbuf-new 0))
+          ((res/Err e) (res/Err e))
+          ((res/Ok out)
+           (let ((rlc (if (fx> rl 100000000) 100000000 rl))
+                 (ol (len out))
+                 (olc (if (fx> (len out) 100000000) 100000000 (len out))))
+             (if (or (fx> ol cap) (not (fx= (vs/sec-zstd-budget-ok rlc olc 8388608 2000000) 1)))
+               (res/Err "ERR_DECOMPRESS_BOMB: zstd exceeded budget")
+               (res/Ok out))))))))
+
+  ;; Bounded zstd/br/gzip/deflate/identity decompression (ratio & max_response_bytes capped) compatible with --acr.
   (def- live-decompress-bounded ((encoding str) (raw-body str) (l lim/BrowserLimits)) -> (res/Result str str)
     (let* ((max-resp (lim/browserlimits-max-response-bytes l))
            (max-ratio (lim/browserlimits-max-decompress-ratio l))
@@ -153,6 +500,8 @@
                (eff-max (if (< with-floor max-resp) with-floor max-resp)))
           (cond
             ((or (= (len enc) 0) (equal enc "identity")) (res/Ok raw-body))
+            ((equal enc "zstd") (live-zstd-decode raw-body eff-max))
+            ((equal enc "br") (live-brotli-decode raw-body eff-max))
             ((equal enc "gzip") (z/gzip-decompress-limit raw-body eff-max))
             ((equal enc "deflate")
              (match (z/zlib-decompress-limit raw-body eff-max)
@@ -162,10 +511,9 @@
 
   ;; Validate TLS options: forbid any insecure-skip-verify != "false" and require 32-byte 'pin or non-empty 'ca-pem.
   (def- tls-opts-trust-ok? ((opts (map sym str))) -> bool
-    (let ((insec (get-or opts 'insecure-skip-verify "false"))
-          (pin (get-or opts 'pin ""))
+    (let ((pin (get-or opts 'pin ""))
           (ca (get-or opts 'ca-pem "")))
-      (and (equal insec "false")
+      (and (equal (get-or opts 'insecure-skip-verify "false") "false")
            (or (fx= (len pin) 32)
                (and (equal pin "") (fx> (len ca) 0))))))
 
@@ -173,8 +521,63 @@
   (def- tls-opts-from-pin ((pinned-tls-pub str)) -> (map sym str)
     (if (fx= (len pinned-tls-pub) 32) (map 'pin pinned-tls-pub) (map)))
 
+  ;; True when tls-opts carries mTLS client identity material that must never cross origins on redirect.
+  (def- tls-opts-has-client-cred? ((opts (map sym str))) -> bool
+    (or (fx> (len (get-or opts 'client-cert-pem "")) 0)
+        (fx> (len (get-or opts 'client-key-pem "")) 0)
+        (fx> (len (get-or opts 'client-cert-der "")) 0)
+        (fx> (len (get-or opts 'client-key "")) 0)))
+
+  ;; Strip single-use 'ephemeral-seed and 'session-ticket before any redirect hop.
+  (def- tls-opts-for-redirect ((opts (map sym str))) -> (map sym str)
+    (del (del opts 'ephemeral-seed) 'session-ticket))
+
+  ;; Override mTLS client identity and session ticket to empty strings when CORS credential mode omits credentials
+  ;; (explicit "" entries ensure pool-default mTLS credentials cannot shine through merge-sym-map).
+  (def- tls-opts-without-creds ((opts (map sym str))) -> (map sym str)
+    (put (put (put (put (put opts 'client-cert-pem "") 'client-key-pem "") 'client-cert-der "") 'client-key "") 'session-ticket ""))
+
+  ;; Scope HTTPS HTTP-cache entries by the active TLS trust policy so cache hits/304 cannot cross pins or CA bundles.
+  (def- tls-cache-accept ((sid i64) (acc str) (opts (map sym str))) -> str
+    (if (not (= sid (vs/SCHEME-HTTPS)))
+      acc
+      (let ((tag (sha256 (cat (get-or opts 'pin "") "\0" (get-or opts 'ca-pem "") "\0"
+                              (get-or opts 'client-cert-pem "") "\0" (get-or opts 'client-cert-der "")))))
+        (cat acc "|tls:" tag))))
+
+  ;; Close the latest TLS connection carried inside an HttpReadEx source on best effort.
+  (def- close-dl-tls ((src hp/DlSrc)) -> bool (!io !try)
+    (match src
+      ((hp/DlTls c) (let ((_ (xa-try (lambda () -> bool (tls/acr-tls-close c))))) t))
+      (_ t)))
+
+  ;; Perform one deadline-bounded DNS-rebind-safe HTTPS exchange using tls/acr-tls-write-deadline
+  ;; and hc/tls-read-http-response-ex so slowloris or half-open peers cannot hang writes or reads.
+  (def- https-fetch-dial-deadline ((dial-ip str) (port i64) (sni str) (method str) (req-path str)
+                                   (headers (map str str)) (body str) (tls-opts (map sym str))
+                                   (timeout-ms i64) (max-resp-bytes i64))
+      -> (? (map sym any)) (!io !fs-ro !try)
+    (let* ((tmo (if (fx> timeout-ms 0) timeout-ms 10000))
+           (deadline-ns (fx+ (anet/acr-monotonic-ns) (fx* tmo 1000000)))
+           (conn (hc/tls-connect-safe dial-ip port sni (put tls-opts 'timeout-ms (str tmo)))))
+      (if (null conn)
+        nil
+        (let* ((wire (hc/format-http-request-wire sni port method req-path headers body nil))
+               (c2 (tls/acr-tls-write-deadline conn wire deadline-ns)))
+          (if (null c2)
+            (let ((_ (close-dl-tls (hp/DlTls conn))))
+              nil)
+            (let* ((rx (hc/tls-read-http-response-ex c2 "" method deadline-ns 65536 max-resp-bytes))
+                   (rp (hc/httpreadex-resp rx))
+                   (_ (close-dl-tls (hc/httpreadex-src rx))))
+              (if (null rp)
+                nil
+                (map (quote :status) (hc/httprespex-status rp)
+                     (quote :headers) (norm-hdr-pairs-loop (hc/httprespex-header-list rp) (map))
+                     (quote :body) (hc/httprespex-body rp)))))))))
+
   ;; Perform one IP-pinned HTTP/HTTPS fetch hop, recursively following validated redirects (<= 5 hops).
-  ;; Uses ACR Wave 13E `hc/https-fetch-dial-impl` (dial-ip + explicit SNI + pin/ca-pem trust) on HTTPS.
+  ;; Uses deadline-bounded `tls/acr-tls-write-deadline` + explicit SNI + pin/ca-pem trust on HTTPS.
   (def- fetch-hop-loop-tls ((su u/SafeUrl) (hdr-pairs (list (pair str str))) (hops i64)
                             (upol u/UrlPolicy) (lims lim/BrowserLimits) (tls-opts (map sym str))
                             (timeout-ms i64) (check-sse? bool) (cap-mask i64)
@@ -187,18 +590,19 @@
         (match (net-resolve-and-pin-ip su upol timeout-ms)
           ((res/Err e) (res/Err e))
           ((res/Ok pinned-ip)
-           (let* ((hdrs0 (pairs-to-hdr-map hdr-pairs (map)))
-                  (hdrs (put hdrs0 "Host" (host-hdr-of orig)))
+           (let* ((hdrs0 (pairs-to-hdr-map (anet5-strip-hdr-pairs hdr-pairs nil) (map)))
+                  (hdrs (put (put hdrs0 "accept-encoding" "br, gzip, deflate") "Host" (host-hdr-of orig)))
                   (rpath (req-path-of su))
                   (port (u/origin-port orig))
                   (sni (u/origin-host orig))
                   (trust-ok? (tls-opts-trust-ok? tls-opts))
+                  (max-b (lim/browserlimits-max-response-bytes lims))
                   (raw-resp
                     (cond
                       ((= sid (vs/SCHEME-HTTP))
                        (http/acr-http-request pinned-ip port "GET" rpath hdrs "" timeout-ms))
                       ((and (= sid (vs/SCHEME-HTTPS)) trust-ok?)
-                       (hc/https-fetch-dial-impl pinned-ip port sni "GET" rpath hdrs "" tls-opts timeout-ms))
+                       (https-fetch-dial-deadline pinned-ip port sni "GET" rpath hdrs "" tls-opts timeout-ms max-b))
                       (t nil))))
              (if (null raw-resp)
                (if (and (= sid (vs/SCHEME-HTTPS)) (not trust-ok?))
@@ -216,7 +620,7 @@
                         ((res/Err e) (res/Err e))
                         ((res/Ok _)
                          (let* ((same? (u/origin-same? orig (u/safeurl-origin next-su)))
-                                (hdrs1 (if same? hdr-pairs (strip-cred-hdrs hdr-pairs nil)))
+                                (hdrs1 (if same? (strip-cond-hdrs hdr-pairs nil) (strip-cred-hdrs hdr-pairs nil)))
                                 (has-pin? (fx> (len (get-or tls-opts 'pin "")) 0)))
                            (cond
                              ((and check-sse? (not (null tab-orig))
@@ -224,9 +628,11 @@
                               (res/Err "ERR_CAP_SSE_REDIRECT: SSE redirect denied by origin/capability policy"))
                              ((and (not same?) has-pin?)
                               (res/Err "ERR_TLS_PIN: cross-origin redirect or scheme downgrade refused under single-origin TLS pin"))
+                             ((and (not same?) (tls-opts-has-client-cred? tls-opts))
+                              (res/Err "ERR_TLS_MTLS: cross-origin redirect refused under mTLS client credentials"))
                              ((and (= sid (vs/SCHEME-HTTPS)) (not (= (u/safeurl-scheme-id next-su) (vs/SCHEME-HTTPS))) has-pin?)
                               (res/Err "ERR_TLS_PIN: HTTPS->HTTP downgrade refused under TLS pin"))
-                             (t (fetch-hop-loop-tls next-su hdrs1 (+ hops 1) upol lims tls-opts timeout-ms
+                             (t (fetch-hop-loop-tls next-su hdrs1 (+ hops 1) upol lims (tls-opts-for-redirect tls-opts) timeout-ms
                                   check-sse? cap-mask tab-orig allow-origs))))))))
                    (let* ((enc (get-or nhdrs "content-encoding" ""))
                           (ct (get-or nhdrs "content-type" "application/octet-stream"))
@@ -262,20 +668,25 @@
     (match (u/sec-url-parse raw-url upol)
       ((res/Err e) (res/Err e))
       ((res/Ok su)
-       (if (= (u/safeurl-scheme-id su) (vs/SCHEME-DATA-IMG))
-         (res/Err "ERR_SCHEME: data: URLs forbidden for top-level navigation")
-         (let* ((acc (live-accept-header))
-                (canon (u/safeurl-canonical su))
-                (hit (nc/http-cache-lookup cache top-origin canon acc now-ms)))
-           (if (not (null hit))
-             (let ((resp (make-livefetchresp canon (u/safeurl-origin su) (nc/cacheentry-status hit)
-                           (nc/cacheentry-content-type hit) (nc/cacheentry-body hit)
-                           (sha256 (nc/cacheentry-body hit)) 0 "cache" (map))))
-               (res/Ok (make-cachedfetchoutcome resp cache jar t)))
-             (let* ((cond-h (nc/http-cache-conditional-headers cache top-origin canon acc))
+       (cond
+         ((= (u/safeurl-scheme-id su) (vs/SCHEME-DATA-IMG))
+          (res/Err "ERR_SCHEME: data: URLs forbidden for top-level navigation"))
+         ((and (= (u/safeurl-scheme-id su) (vs/SCHEME-HTTPS)) (not (fx= (len pinned-tls-pub) 32)))
+          (res/Err "ERR_TLS_PIN: HTTPS live fetch requires 32-byte 'pin or 'ca-pem (insecure-skip-verify forbidden)"))
+         (t
+          (let* ((acc (live-accept-header))
+                 (cache-acc (tls-cache-accept (u/safeurl-scheme-id su) acc (tls-opts-from-pin pinned-tls-pub)))
+                 (canon (u/safeurl-canonical su))
+                 (hit (nc/http-cache-lookup cache top-origin canon cache-acc now-ms)))
+            (if (not (null hit))
+              (let ((resp (make-livefetchresp canon (u/safeurl-origin su) (nc/cacheentry-status hit)
+                            (nc/cacheentry-content-type hit) (nc/cacheentry-body hit)
+                            (sha256 (nc/cacheentry-body hit)) 0 "cache" (map))))
+                (res/Ok (make-cachedfetchoutcome resp cache jar t)))
+              (let* ((cond-h (nc/http-cache-conditional-headers cache top-origin canon cache-acc))
                     (ck (nc/cookie-jar-build-header-at jar top-origin su now-ms))
                     (base-h (list (cons "accept" acc)
-                                  (cons "accept-encoding" "gzip, deflate")
+                                  (cons "accept-encoding" "br, gzip, deflate")
                                   (cons "referrer-policy" "no-referrer")
                                   (cons "user-agent" "AlienBrowser/7.0")))
                     (h1 (append cond-h base-h))
@@ -299,24 +710,24 @@
                          (cc (get-or nh "cache-control" ""))
                          (vary (get-or nh "vary" ""))
                          (vary-bad (nc/http-cache-vary-uncacheable? vary)))
-                    (if (= st 304)
-                      (let ((stale (nc/http-cache-lookup-stale cache top-origin canon acc)))
+                    (if (and (= st 304) (= (livefetchresp-hops resp) 0) (equal (livefetchresp-final-url resp) canon))
+                      (let ((stale (nc/http-cache-lookup-stale cache top-origin canon cache-acc)))
                         (if (null stale)
                           (res/Ok (make-cachedfetchoutcome resp cache jar1 nil))
                           (let* ((et1 (if (> (len et) 0) et (nc/cacheentry-etag stale)))
                                  (body1 (nc/cacheentry-body stale))
                                  (ct1 (nc/cacheentry-content-type stale))
-                                 (cache1 (if vary-bad cache
-                                           (nc/http-cache-put cache top-origin canon acc 200 ct1 et1 cc body1 now-ms)))
+                                 (cache1 (if (and vary-bad (not (nc/http-cache-has-no-store? cc))) cache
+                                           (nc/http-cache-put cache top-origin canon cache-acc 200 ct1 et1 cc body1 now-ms)))
                                  (resp200 (make-livefetchresp canon (livefetchresp-final-origin resp) 200 ct1
                                             body1 (sha256 body1) (livefetchresp-hops resp)
                                             (livefetchresp-pinned-ip resp) nh)))
                             (res/Ok (make-cachedfetchoutcome resp200 cache1 jar1 t)))))
-                      (let ((cache1 (if (and (= st 200) (not vary-bad))
-                                      (nc/http-cache-put cache top-origin (livefetchresp-final-url resp) acc
+                      (let ((cache1 (if (or (nc/http-cache-has-no-store? cc) (and (= st 200) (not vary-bad)))
+                                      (nc/http-cache-put cache top-origin (livefetchresp-final-url resp) cache-acc
                                         200 (livefetchresp-content-type resp) et cc (livefetchresp-body resp) now-ms)
                                       cache)))
-                        (res/Ok (make-cachedfetchoutcome resp cache1 jar1 nil))))))))))))))
+                        (res/Ok (make-cachedfetchoutcome resp cache1 jar1 nil)))))))))))))))
 
   ;; Convenience HTTP cached fetch wrapper (passes empty TLS pin).
   (def net-live-fetch-cached ((raw-url str) (top-origin u/Origin) (cache nc/HttpCache) (jar nc/CookieJar)
@@ -399,7 +810,7 @@
        (if (= (u/safeurl-scheme-id su) (vs/SCHEME-DATA-IMG))
          (res/Err "ERR_SCHEME: data: URLs forbidden for top-level navigation")
          (let ((hdrs (list (cons "accept" (live-accept-header))
-                           (cons "accept-encoding" "gzip, deflate")
+                           (cons "accept-encoding" "br, gzip, deflate")
                            (cons "referrer-policy" "no-referrer")
                            (cons "user-agent" "AlienBrowser/4.0"))))
            (fetch-hop-loop su hdrs 0 upol (lim/browser-clamp-limits limits) pinned-tls-pub timeout-ms
@@ -480,7 +891,7 @@
                                           (cat (u/safeurl-path su) "?" (u/safeurl-query su))
                                           (u/safeurl-path su)))
                               (req-hdrs (map "accept" (live-accept-header)
-                                             "accept-encoding" "gzip, deflate"
+                                             "accept-encoding" "br, gzip, deflate"
                                              "referrer-policy" "no-referrer"
                                              "user-agent" "AlienBrowser/4.0"))
                               (resp (h2/acr-h2-request-timeout cl "GET" req-path req-hdrs "" timeout-ms))
@@ -588,7 +999,7 @@
                 ((res/Ok pinned-ip)
                  (if (and (equal proto "h2c") (not (equal (u/safeurl-host su) pinned-ip)))
                    (res/Err "ERR_POOL_H2_AUTHORITY: pooled h2c requires IP-matching authority; use net-live-fetch-h2 for DNS hosts")
-                   (let* ((part-key (cat (u/origin-to-str top-origin) "\x00" (u/safeurl-host su)))
+                   (let* ((part-key (nc/site-pool-key top-origin (u/safeurl-host su)))
                           (pm (sitepool-pools sp))
                           (has-p (has pm part-key)))
                      (if (and (not has-p) (fx>= (len pm) (sitepool-max-sites sp)))
@@ -600,7 +1011,7 @@
                                           (cat (u/safeurl-path su) "?" (u/safeurl-query su))
                                           (u/safeurl-path su)))
                               (base-hdrs (map "accept" (live-accept-header)
-                                              "accept-encoding" "gzip, deflate"
+                                              "accept-encoding" "br, gzip, deflate"
                                               "referrer-policy" "no-referrer"
                                               "user-agent" "AlienBrowser/7.0"))
                               (req-hdrs (if (equal proto "http")
@@ -638,7 +1049,7 @@
        (if (fx= (u/safeurl-scheme-id su) (vs/SCHEME-DATA-IMG))
          (res/Err "ERR_SCHEME: data: URLs forbidden for top-level navigation")
          (let ((hdrs (list (cons "accept" (live-accept-header))
-                           (cons "accept-encoding" "gzip, deflate")
+                           (cons "accept-encoding" "br, gzip, deflate")
                            (cons "referrer-policy" "no-referrer")
                            (cons "user-agent" "AlienBrowser/7.0"))))
            (fetch-hop-loop-tls su hdrs 0 upol (lim/browser-clamp-limits limits) tls-opts timeout-ms
@@ -646,7 +1057,7 @@
 
   ;; Execute a site-partitioned, DNS-rebind IP-pinned pooled HTTP/HTTPS/H2C/H2 fetch over ACR Wave 13E
   ;; `acr_http_pool/http-pool-request-pinned` with mandatory TLS pin/CA trust, explicit SNI/:authority,
-  ;; partition-key isolation, gzip/deflate bounded decode, and transport-level max-response-bytes caps.
+  ;; partition-key isolation, br/gzip/deflate bounded decode, and transport-level max-response-bytes caps.
   (def net-live-fetch-pooled-tls ((sp SitePool) (top-origin u/Origin) (raw-url str) (proto str)
                                   (extra-hdrs (map str str)) (tls-opts (map sym str))
                                   (upol u/UrlPolicy) (limits lim/BrowserLimits) (timeout-ms i64))
@@ -672,7 +1083,7 @@
               (match (net-resolve-and-pin-ip su upol timeout-ms)
                 ((res/Err e) (res/Err e))
                 ((res/Ok pinned-ip)
-                 (let* ((part-key (cat (u/origin-to-str top-origin) "\x00" (u/safeurl-host su)))
+                 (let* ((part-key (nc/site-pool-key top-origin (u/safeurl-host su)))
                         (pm (sitepool-pools sp))
                         (has-p (has pm part-key)))
                    (if (and (not has-p) (fx>= (len pm) (sitepool-max-sites sp)))
@@ -685,8 +1096,8 @@
                             (max-b (lim/browserlimits-max-response-bytes l))
                             (dial (hpool/make-httppooldial pinned-ip auth (u/origin-to-str top-origin)
                                     (if is-tls? tls-opts (map)) max-b))
-                            (h0 (put (put (put (put extra-hdrs "accept" (live-accept-header))
-                                            "accept-encoding" "gzip, deflate")
+                            (h0 (put (put (put (put (strip-hdr-map extra-hdrs) "accept" (live-accept-header))
+                                            "accept-encoding" "br, gzip, deflate")
                                        "referrer-policy" "no-referrer")
                                   "user-agent" "AlienBrowser/7.0"))
                             (presp (hpool/http-pool-request-pinned pool1 proto dial (u/safeurl-port su)
@@ -740,12 +1151,15 @@
            ((cors/CorsDeny why) (res/Err why))
            ((cors/CorsNeedPreflight _ _) (res/Err "ERR_CORS_PREFLIGHT_REQUIRED: preflight required before fetch"))
            ((cors/CorsAllow)
-            (let* ((acc (live-accept-header))
+            (let* ((send-creds? (cors/cors-send-credentials? req-origin targ creds-mode))
+                   (eff-tls-opts (if send-creds? tls-opts (tls-opts-without-creds tls-opts)))
+                   (acc (live-accept-header))
+                   (cache-acc (tls-cache-accept (u/safeurl-scheme-id su) acc eff-tls-opts))
                    (canon (u/safeurl-canonical su))
-                   (cond-ps (nc/http-cache-conditional-headers cache req-origin canon acc))
+                   (cond-ps (nc/http-cache-conditional-headers cache req-origin canon cache-acc))
                    (eh0 (pairs-to-hdr-map cond-ps (map)))
                    (eh1 (if (u/origin-same? req-origin targ) eh0 (put eh0 "origin" (u/origin-to-str req-origin)))))
-              (match (net-live-fetch-pooled-tls sp req-origin raw-url proto eh1 tls-opts upol limits timeout-ms)
+              (match (net-live-fetch-pooled-tls sp req-origin raw-url proto eh1 eff-tls-opts upol limits timeout-ms)
                 ((res/Err e) (res/Err e))
                 ((res/Ok pout)
                  (let* ((sp1 (pooledfetchoutcome-pool pout))
@@ -761,7 +1175,7 @@
                          (let* ((et (get-or nh "etag" ""))
                                 (cc (get-or nh "cache-control" ""))
                                 (vary-bad (nc/http-cache-vary-uncacheable? (get-or nh "vary" "")))
-                                (stale (if (= st 304) (nc/http-cache-lookup-stale cache req-origin canon acc) nil)))
+                                (stale (if (= st 304) (nc/http-cache-lookup-stale cache req-origin canon cache-acc) nil)))
                            (if (and (= st 304) (null stale))
                              (verified-pool-err sp sp1 "ERR_CACHE_304: server returned 304 Not Modified without cached entry")
                              (let* ((eff-resp (if (and (= st 304) (not (null stale)))
@@ -777,8 +1191,9 @@
                                  ((res/Err e) (verified-pool-err sp sp1 e))
                                  ((res/Ok _)
                                   (let* ((no-store? (nc/http-cache-has-no-store? cc))
-                                         (cache1 (if (and (= (livefetchresp-status eff-resp) 200) (not vary-bad) (not no-store?))
-                                                   (nc/http-cache-put cache req-origin canon acc 200
+                                         (cache1 (if (or no-store?
+                                                         (and (= (livefetchresp-status eff-resp) 200) (not vary-bad)))
+                                                   (nc/http-cache-put cache req-origin canon cache-acc 200
                                                      (livefetchresp-content-type eff-resp)
                                                      (if (fx> (len et) 0) et (if (null stale) "" (nc/cacheentry-etag stale)))
                                                      cc eff-body now-ms)

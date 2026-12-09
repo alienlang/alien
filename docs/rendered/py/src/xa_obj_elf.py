@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 105 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 116 fns, 0 structs | 1 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1025,9 +1025,193 @@ def xa_obj_elf_size_funcs(defs, nxt, acc):
             acc
         ))
 
+# True when a symbol/reloc section tag denotes `.bss`.
+# local
+def xa_obj_bss_sec_p(sec):
+    return (al_eq(sec, sym("bss")) or al_equal(sec, "bss"))
+
+# True when `nm` is one of the standalone 16-byte-aligned runtime `.bss` buffers moved by `xa-rt-bss-split`.
+# local
+def xa_obj_rt_bss_prunable_p(nm):
+    return (
+        stringp(nm) and
+        (
+            al_equal(nm, "rt_actor_buckets") or
+            (
+                al_equal(nm, "rt_pool_l0_inline_job") or
+                (
+                    al_equal(nm, "rt_pool_l1_inline_job") or
+                    (
+                        al_equal(nm, "rt_peer_buckets") or
+                        (
+                            al_equal(nm, "rt_conn_pend") or
+                            (
+                                al_equal(nm, "rt_hs_slots") or
+                                (
+                                    al_equal(nm, "rt_unix_fd_tab") or
+                                    (
+                                        al_equal(nm, "rt_shm_tab") or
+                                        (
+                                            al_equal(nm, "rt_proc_tab") or
+                                            (
+                                                al_equal(nm, "rt_mmap_tab") or
+                                                (
+                                                    al_equal(nm, "rt_uring_tab") or
+                                                    (
+                                                        al_equal(nm, "rt_pal_futex_table") or
+                                                        (al_equal(nm, "rt_lib_init_errbuf") or al_equal(nm, "rt_lib_pool_thr"))
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Mark every target symbol referenced by `.text` relocations regardless of `skind` so no backend tagging quirk drops a `.bss` target.
+# local
+def xa_obj_bss_treloc_refs(trelocs, m):
+    if (trelocs is None):
+        return m
+    else:
+        nm = xa_obj_tr_sname(head(trelocs))
+        return xa_obj_bss_treloc_refs(tail(trelocs), (map_put(m, nm, True) if stringp(nm) else m))
+
+# Mark every target symbol referenced by `.data` relocations regardless of `skind` so no backend tagging quirk drops a `.bss` target.
+# local
+def xa_obj_bss_dreloc_refs(drelocs, m):
+    if (drelocs is None):
+        return m
+    else:
+        nm = xa_obj_dr_sname(head(drelocs))
+        return xa_obj_bss_dreloc_refs(tail(drelocs), (map_put(m, nm, True) if stringp(nm) else m))
+
+# True when any global symbol definition resides in `.bss`.
+# local
+def xa_obj_has_bss_global_p(gdefs):
+    if (gdefs is None):
+        return None
+    elif al_truthy(xa_obj_bss_sec_p(xa_obj_sym_sec(head(gdefs)))):
+        return True
+    else:
+        return xa_obj_has_bss_global_p(tail(gdefs))
+
+# Drop the first `n` elements of list `xs`.
+# local
+def xa_obj_bss_drop(xs, n):
+    if ((n <= 0) or (xs is None)):
+        return xs
+    else:
+        return xa_obj_bss_drop(tail(xs), al_wrap((n - 1)))
+
+# Partition local-defs into `(non-bss base-sym bss-syms)`, or `nil` if any non-base `.bss` symbol is not prunable.
+# local
+def xa_obj_split_bss_locals(locals, non_bss, base_sym, bss_syms):
+    if (locals is None):
+        return [reverse(non_bss), base_sym, bss_syms]
+    else:
+        s = head(locals)
+        if (not al_truthy(xa_obj_bss_sec_p(xa_obj_sym_sec(s)))):
+            return xa_obj_split_bss_locals(tail(locals), cons(s, non_bss), base_sym, bss_syms)
+        else:
+            nm = xa_obj_sym_name(s)
+            if (al_equal(nm, "xa_bss_base") and
+                al_num_eq(xa_obj_sym_off(s), 0) and
+                al_num_eq(xa_obj_sym_size(s), 0)):
+                return xa_obj_split_bss_locals(tail(locals), non_bss, s, bss_syms)
+            elif al_truthy(xa_obj_rt_bss_prunable_p(nm)):
+                return xa_obj_split_bss_locals(tail(locals), non_bss, base_sym, cons(s, bss_syms))
+            else:
+                return None
+
+# Tail-recursively insert `.bss` symbol `sym` into offset-ascending list `sorted`.
+# local
+def xa_obj_bss_insert(sym_2, sorted, rev_pfx):
+    if ((sorted is None) or (xa_obj_sym_off(sym_2) <= xa_obj_sym_off(head(sorted)))):
+        return xa_rev_prepend(rev_pfx, cons(sym_2, sorted))
+    else:
+        return xa_obj_bss_insert(sym_2, tail(sorted), cons(head(sorted), rev_pfx))
+
+# Sort prunable `.bss` symbols in ascending section-offset order.
+# local
+def xa_obj_bss_sort(syms, acc):
+    if (syms is None):
+        return acc
+    else:
+        return xa_obj_bss_sort(tail(syms), xa_obj_bss_insert(head(syms), acc, None))
+
+# Compact contiguous 16-byte-aligned runtime `.bss` symbols, dropping unreferenced tables; returns `(new-bss-sz . kept)` or `nil`.
+# local
+def xa_obj_compact_bss_syms(sorted, bss_sz, ref_m, prev_end, new_off, acc):
+    if (sorted is None):
+        if al_num_eq(prev_end, bss_sz):
+            return cons(new_off, reverse(acc))
+        else:
+            return None
+    else:
+        s = head(sorted)
+        off = xa_obj_sym_off(s)
+        next_off = (xa_obj_sym_off(head(tail(sorted))) if pairp(tail(sorted)) else bss_sz)
+        span = al_wrap((next_off - off))
+        orig_sz = xa_obj_sym_size(s)
+        if ((not al_num_eq(off, prev_end)) or
+            (span <= 0) or
+            (not al_num_eq((span & 15), 0)) or
+            (orig_sz < 0) or
+            (orig_sz > span)):
+            return None
+        elif (xa_obj_sym_name(s) in ref_m):
+            s1 = xa_append_fast([nth(0, s), nth(1, s), new_off, orig_sz, nth(4, s)], xa_obj_bss_drop(s, 5))
+            return xa_obj_compact_bss_syms(tail(sorted), bss_sz, ref_m, next_off, al_wrap((new_off + span)), cons(s1, acc))
+        else:
+            return xa_obj_compact_bss_syms(tail(sorted), bss_sz, ref_m, next_off, new_off, acc)
+
+# Prune unreferenced standalone runtime `.bss` buffers from a `--lib` ObjBundle before ELF64, Mach-O, or PE/COFF
+# emission (other objects keep the full runtime `.bss`). Fails closed (returning `bundle` unchanged) if `xa_bss_base`
+# is referenced, any global lies in `.bss`, or any non-runtime `.bss` layout is present.
+def xa_obj_prune_bss_bundle(bundle):
+    bss_sz = xa_obj_b_bss(bundle)
+    trelocs = xa_obj_b_trelocs(bundle)
+    drelocs = xa_obj_b_drelocs(bundle)
+    local_defs = xa_obj_b_locals(bundle)
+    global_defs = xa_obj_b_globals(bundle)
+    if ((not al_truthy(xa_obj_b_lib_p(bundle))) or
+        (not numberp(bss_sz)) or
+        (bss_sz <= 0) or
+        al_truthy(xa_obj_has_bss_global_p(global_defs))):
+        return bundle
+    else:
+        ref_m = xa_obj_bss_dreloc_refs(drelocs, xa_obj_bss_treloc_refs(trelocs, {}))
+        if ("xa_bss_base" in ref_m):
+            return bundle
+        else:
+            sp = xa_obj_split_bss_locals(local_defs, None, None, None)
+            if ((sp is None) or (nth(2, sp) is None)):
+                return bundle
+            else:
+                res = xa_obj_compact_bss_syms(xa_obj_bss_sort(nth(2, sp), None), bss_sz, ref_m, 0, 0, None)
+                if ((res is None) or al_num_eq(head(res), bss_sz)):
+                    return bundle
+                else:
+                    base_sym = nth(1, sp)
+                    bss_defs = (tail(res) if (base_sym is None) else cons(base_sym, tail(res)))
+                    new_locals = xa_append_fast(nth(0, sp), bss_defs)
+                    tail_2 = xa_obj_bss_drop(bundle, 15)
+                    return xa_append_fast(
+                        xa_obj_mk_bundle(xa_obj_b_arch(bundle), xa_obj_b_os(bundle), xa_obj_b_fmt(bundle), xa_obj_b_lib_p(bundle), xa_obj_b_lib_pfx(bundle), xa_obj_b_minos(bundle), xa_obj_b_sdk(bundle), xa_obj_b_text(bundle), xa_obj_b_data(bundle), head(res), trelocs, drelocs, new_locals, global_defs, xa_obj_b_exts(bundle)),
+                        tail_2
+                    )
+
 # Emit a standard ELF64 relocatable object (ET_REL) as one flat byte string from an ObjBundle (x86-64 or AArch64).
 # Sections, relocations, symbols, and strings stream into bounded string blocks to avoid per-byte cons OOM on large objects.
-def xa_obj_elf_emit(bundle):
+def xa_obj_elf_emit(bundle0):
+    bundle = xa_obj_prune_bss_bundle(bundle0)
     arch = xa_obj_b_arch(bundle)
     text_p = xa_obj_b_text(bundle)
     data_p = xa_obj_b_data(bundle)

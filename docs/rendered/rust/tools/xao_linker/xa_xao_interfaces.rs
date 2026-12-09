@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 246 fns, 0 structs | 47 effectful]
+// [Alien pure view (rust) | 253 fns, 0 structs | 48 effectful]
 // effects: sys-exec=5, spawn=3
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -402,6 +402,8 @@ pub fn xal_xao6_entry_name(fn_: String) -> Val {
         "xa-compile-rt-xao7-a64"
     } else if (fn_ == "xa-compile-rt-xao-air-x64") {
         "xa-compile-rt-xao7-air-x64"
+    } else if (fn_ == "xa-compile-rt-acr-xao-air-x64") {
+        "xa-compile-rt-acr-xao7-air-x64"
     } else {
         None
     }
@@ -503,19 +505,21 @@ pub fn xal_xao6_missing_err_p(out_s: String, err_s: String) -> bool {
 }
 
 /// Execute the compiler to emit an object file, preferring direct XAO7 with automatic fallback to XAO1.
+/// `dd` lists the compiler flags passed after `--` (`--verify-ir`, `--fp-contract=fast`).
 // !caps: (!io !fs !exec)
-pub fn xal_compile_one_xao_exec(cmd: XalStrlist, tmp_xao1: String) -> Val {
+pub fn xal_compile_one_xao_exec(cmd: XalStrlist, tmp_xao1: String, dd: XalStrlist) -> Val {
+    let tail_2 = append(vec!["--raw", "--out", tmp_xao1], (if dd.is_none() { None } else { cons("--", dd) }));
     let x6_cmd = xal_xao6_cmd(cmd);
     if x6_cmd.is_none() {
-        sys_exec(append(cmd, vec!["--raw", "--out", tmp_xao1]), "")
+        sys_exec(append(cmd, tail_2), "")
     } else {
-        let r6 = sys_exec(append(x6_cmd, vec!["--raw", "--out", tmp_xao1]), "");
+        let r6 = sys_exec(append(x6_cmd, tail_2), "");
         let rc6 = head(r6);
         if (rc6 == 0) {
             r6
         } else if al_truthy(&(xal_xao6_missing_err_p(head(tail(r6)), nth(2, r6)))) {
             sys_unlink(tmp_xao1);
-            sys_exec(append(cmd, vec!["--raw", "--out", tmp_xao1]), "")
+            sys_exec(append(cmd, tail_2), "")
         } else {
             r6
         }
@@ -525,8 +529,15 @@ pub fn xal_compile_one_xao_exec(cmd: XalStrlist, tmp_xao1: String) -> Val {
 /// Invoke the compiler into a temp file, convert XAO1 to XAO7 if needed, and atomically write an HMAC-signed .xao2.
 // !caps: (!io !fs !exec)
 pub fn xal_compile_one_xao_nt(cmd: XalStrlist, out_xao2: String, label: String, cache_dir: String, tag: String, key: String, ts: String) -> Val {
+    xal_compile_one_xao_mode(cmd, out_xao2, label, cache_dir, tag, key, ts, None)
+}
+
+/// Compile and authenticate a cache object under the job's explicit compiler flags `dd` (passed after `--`).
+// local
+// !caps: (!io !fs !exec)
+fn xal_compile_one_xao_mode(cmd: XalStrlist, out_xao2: String, label: String, cache_dir: String, tag: String, key: String, ts: String, dd: XalStrlist) -> Val {
     let tmp_xao1 = xal_path_join(cache_dir, concat(".tmp_x1_", tag, "_", ts, ".xao"));
-    let res = xal_compile_one_xao_exec(cmd, tmp_xao1);
+    let res = xal_compile_one_xao_exec(cmd, tmp_xao1, dd);
     let rc = head(res);
     let out_s = head(tail(res));
     let err_s = nth(2, res);
@@ -758,6 +769,50 @@ pub fn xal_exec_mexp_job_nt(job: Vec<Val>, ts: String) -> Val {
     }
 }
 
+/// Encode verification and float contraction in the compiler build mode used by both cache keys and worker jobs; the
+/// `+fp-contract=fast` suffix mirrors the compiler's xa-xao-fp-contract-key and is absent for the default (off).
+pub fn xal_compiler_build_mode(tc_mode: String, verify_ir: bool, fpc: String) -> String {
+    let m = (if al_truthy(&(verify_ir)) { concat(tc_mode, "+verify-ir") } else { tc_mode });
+    if (fpc == "fast") {
+        concat(m, "+fp-contract=fast")
+    } else {
+        m
+    }
+}
+
+/// Append `+a64-lse` or `+no-a64-lse` onto a compiler build mode when an AArch64 LSE override is active.
+pub fn xal_compiler_build_mode_lse(mode: String, lse: String) -> String {
+    if (lse == "on") {
+        concat(mode, "+a64-lse")
+    } else if (lse == "off") {
+        concat(mode, "+no-a64-lse")
+    } else {
+        mode
+    }
+}
+
+/// Detect the verification suffix in an internally constructed compiler build mode.
+pub fn xal_verify_ir_mode_p(mode: String) -> bool {
+    (string_find(mode, "+verify-ir", 0) >= 0)
+}
+
+/// Recover the typecheck mode (the text before the first `+` suffix) from an internally constructed build mode.
+// local
+fn xal_build_tc_mode(mode: String) -> String {
+    let i = string_find(mode, "+", 0);
+    if (i < 0) {
+        mode
+    } else {
+        (&mode[0..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    }
+}
+
+/// Compiler flags after `--` that a user-unit or stdlib job of build mode `mode` forwards (`--verify-ir`, `--fp-contract=fast`, `-O2`, `--acr`/`--acr-coop`).
+// local
+fn xal_build_dd_flags(mode: String) -> XalStrlist {
+    xal_build_dd_flags_ext(mode)
+}
+
 /// Execute a base (_runtime/_stdlib) or user-unit XAO compilation job with TOCTOU-checked temp inputs.
 // !caps: (!io !fs !exec)
 pub fn xal_exec_compile_job_xao_nt(job: Vec<Val>, ts: String) -> Val {
@@ -768,7 +823,9 @@ pub fn xal_exec_compile_job_xao_nt(job: Vec<Val>, ts: String) -> Val {
         let call_fn = al_at(job, 2);
         let label = al_at(job, 3);
         let cdir = al_at(job, 4);
-        xal_compile_one_xao_nt(vec![comp, "--call", call_fn], out_xao2, label, cdir, label, al_at(job, 7), ts)
+        let bmode = al_vec_get_or(job, 8, None);
+        let dd = (if stringp(bmode) { xal_build_dd_flags_ext(bmode) } else { (if al_truthy(&(bmode)) { vec!["--verify-ir"] } else { None }) });
+        xal_compile_one_xao_mode(vec![comp, "--call", call_fn], out_xao2, label, cdir, label, al_at(job, 7), ts, dd)
     } else {
         let src_path = al_at(job, 2);
         let obj_id = al_at(job, 3);
@@ -779,7 +836,8 @@ pub fn xal_exec_compile_job_xao_nt(job: Vec<Val>, ts: String) -> Val {
         let idx = al_at(meta, 3);
         let orig_path = al_vec_get_or(meta, 5, src_path);
         let mode_tag = al_vec_get_or(meta, 6, None);
-        let tc_mode = al_vec_get_or(meta, 7, "");
+        let mode = al_vec_get_or(meta, 7, "");
+        let tc_mode = xal_build_tc_mode(mode);
         let call_fn = xal_xme_call_fn(
             (if (al_eq(mode_tag, true) || (mode_tag == "aarch64-linux")) { "xa-compile-xao-a64" } else { "xa-compile-xao-air-x64" }),
             src_path
@@ -817,7 +875,7 @@ pub fn xal_exec_compile_job_xao_nt(job: Vec<Val>, ts: String) -> Val {
         } else {
             bytes_write_file(ext_b, ext_tmp, 420);
             bytes_write_file(source, src_tmp, 420);
-            let err = xal_compile_one_xao_nt(tc_argv, out_xao2, concat(stem, " (", orig_path, ")"), cdir, tag, al_at(job, 7), ts);
+            let err = xal_compile_one_xao_mode(tc_argv, out_xao2, concat(stem, " (", orig_path, ")"), cdir, tag, al_at(job, 7), ts, xal_build_dd_flags(mode));
             sys_unlink(ext_tmp);
             sys_unlink(src_tmp);
             err
@@ -861,6 +919,8 @@ pub fn xal_cleanup_job_tmps(job: Vec<Val>, ts: String) -> Val {
         sys_unlink(xal_path_join(cdir, concat(".tmp_mpre_", suffix)));
         sys_unlink(xal_path_join(cdir, concat(".tmp_xme_", suffix)));
         xal_cleanup_atomic_tmps(out, concat("xme", idx.to_string()), ts)
+    } else if al_eq(kind, sym("upre")) {
+        xal_cleanup_upre_tmps(job, ts)
     } else if al_eq(kind, sym("base")) {
         let label = al_at(job, 3);
         let cdir = al_at(job, 4);
@@ -881,13 +941,15 @@ pub fn xal_cleanup_job_tmps(job: Vec<Val>, ts: String) -> Val {
     }
 }
 
-/// Dispatch a tagged compile job ('iface, 'mexp, 'base, or 'user) without !try.
+/// Dispatch a tagged compile job ('iface, 'mexp, 'upre, 'base, or 'user) without !try.
 // !caps: (!io !fs !exec)
 pub fn xal_exec_compile_job_nt(job: Vec<Val>, ts: String) -> Val {
     if al_eq(al_at(job, 0), sym("iface")) {
         xal_exec_iface_job_nt(job, ts)
     } else if al_eq(al_at(job, 0), sym("mexp")) {
         xal_exec_mexp_job_nt(job, ts)
+    } else if al_eq(al_at(job, 0), sym("upre")) {
+        xal_exec_upre_job_nt(job, ts)
     } else {
         xal_exec_compile_job_xao_nt(job, ts)
     }
@@ -2085,6 +2147,8 @@ pub fn xal_xif_valid_meta_p(m: String) -> bool {
                                         xal_xif_valid_meta2_p(h, m, f)
                                     } else if al_truthy(&(xal_xu_head_p(h))) {
                                         xal_xu_valid_p(h, m, f)
+                                    } else if (h == "abi-entry") {
+                                        xa_xao_abi_entry_form_ok_p(f)
                                     } else {
                                         None
                                     }
@@ -2742,10 +2806,13 @@ pub fn xal_xif_parse_loop(text: String, pos: i64, n: i64, seen_t: bool, trigs: X
     }
 }
 
-/// Validate the 'XIF1\n' header and parse a cached module interface into triggers, metas, and typed signatures.
+/// Validate the 'XIF1\n' header and parse a cached module interface into triggers, metas, and typed signatures; the
+/// W13-C shard (xa-xao-abi-entry-check) vets the interface's `abi-entry` records first.
 pub fn xal_xif_parse(text: String) -> Val {
     if (!(al_truthy(&(string_eq_at(text, 0, "XIF1\n"))))) {
         (None, "Invalid interface header")
+    } else if (!al_truthy(&(xa_xao_abi_entry_check(text)))) {
+        (None, "Invalid interface abi-entry record")
     } else {
         xal_xif_parse_loop(text, 5, text.len(), None, None, None, None)
     }
@@ -3605,7 +3672,7 @@ pub fn xal_xif_refine_plan(idx: Val, mode: Val, pins: Val, imap: Val, ictx: Val,
             None
         };
         let sib = if al_truthy(&(needs_sib)) {
-            xal_xif_meta_text_for(idx, al_at(sum_2, 5), al_at(sum_2, 10), al_at(sum_2, 6), ictx)
+            xal_xif_meta_text_refine(idx, al_at(sum_2, 5), al_at(sum_2, 10), al_at(sum_2, 6), ictx)
         } else {
             ""
         };
@@ -4793,6 +4860,14 @@ pub fn xal_xif_union_keys(xs: XalStrlist, set_2: XalStrset) -> XalStrset {
 /// Only the `(xif-meta ...)` items module `self`'s compile receives grouped by producer (or "" when none), the input of interface phase 2.
 pub fn xal_xif_meta_text_for(self_: i64, cbin: String, pbin: String, ibin: String, ictx: Vec<Val>) -> String {
     xal_t21a_meta_text_for(al_at(xal_xif_mods_for(self_, cbin, pbin, ibin, ictx), 0), ictx)
+}
+
+/// Phase-2 sibling items for module `self`. While some unit's isolated interface still names a sibling newtype without
+/// the t21 marker only its own phase-2 re-derivation adds (`xal-t21a-any-pending-p`), those producers' groups are
+/// marked as this build's own (`xal-t21a-relax-pending`), so mutually dependent units refine in the same round; the
+/// strict producer check still runs on the final interfaces every object compile reads (fail closed).
+pub fn xal_xif_meta_text_refine(self_: i64, cbin: String, pbin: String, ibin: String, ictx: Vec<Val>) -> String {
+    xal_xif_meta_text_for(self_, cbin, pbin, ibin, (if al_truthy(&(xal_t21a_any_pending_p(ictx))) { xal_t21a_relax_pending(ictx) } else { ictx }))
 }
 
 /// Interface item text for module `self` (or "" when it references no sibling interface names)

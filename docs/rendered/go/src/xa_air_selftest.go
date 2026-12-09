@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 134 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 145 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -57,6 +57,34 @@ func alEqual(a, b any) bool { // structural equality
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alAt(v any, i int64) any {
+	switch x := v.(type) {
+	case string:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []any:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	default:
+		return nil
+	}
+}
+func alVecRef(v any, i int64) any { return alAt(v, i) }
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -77,6 +105,16 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	default:
 		return 0
+	}
+}
+func alSub(s any, i, j int64) any {
+	switch x := s.(type) {
+	case string:
+		return x[i:j]
+	case []any:
+		return x[i:j]
+	default:
+		return nil
 	}
 }
 func alStr(x any) string {
@@ -108,6 +146,17 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
+func alPut(m any, k, v any) any {
+	if mp, ok := m.(map[any]any); ok {
+		out := make(map[any]any, len(mp)+1)
+		for mk, mv := range mp { out[mk] = mv }
+		out[k] = v
+		return out
+	}
+	return m
+}
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 
 // Counts the number of active arena frames currently nested on a LIFO region stack.
 func xaAirVStackArenaDepth(rstk any, acc any) any {
@@ -4987,6 +5036,204 @@ func xaAirM4aTailcallStage(errs any) any {
 	return xaAirM4aCheckPassAll(good, nil, xaAirM4aCheckRejectMsg(bad, nil, errs))
 }
 
+// Effective capability masks: a call or closure of a module function charges what its body transitively uses (the
+// frontend's rule), so an over-declared pure helper verifies, while a transitive or mutually recursive print, a closure
+// of a printing function, a declared !dyn and a call out of the module still charge their callers.
+func xaAirM4aEffCapsStage(errs any) any {
+	e := "(attrs (effects read write alloc move hp trap div) (caps io))"
+	pr := "(= (r0 val) (call.rt (sym rt_b_print) x) (cap io))"
+	gp := alCat("(func g ((x val)) -> (val) ", e, " (block entry ((x val)) ", pr, " (ret x)))")
+	gq := alCat("(func g ((x val)) -> (val) ", e, " (block entry ((x val)) (ret x)))")
+	gm := alCat("(func g ((x val)) -> (val) ", e, " (block entry ((x val)) (= (r val) (call (sym f) x)) (ret r)))")
+	gmp := alCat("(func g ((x val)) -> (val) ", e, " (block entry ((x val)) ", pr, " (= (r val) (call (sym f) x)) (ret r)))")
+	f := alCat("(func f ((x val)) -> (val) ", e, " (block entry ((x val)) (tailcall (sym g) x)))")
+	m0 := "(func main () -> (val) (attrs (effects read write alloc move hp trap div) (caps)) (block entry () "
+	cf := alCat(m0, "(= (v val) (h.const (i 3))) (tailcall (sym f) v)))")
+	cg := alCat(m0, "(= (c val) (h.clo.new (sym g)) (cap io)) (ret c)))")
+	fd := "(func f ((x val)) -> (val) (attrs (effects read write alloc move hp trap div) (caps io dyn)) (block entry ((x val)) (ret x)))"
+	fx := alCat("(func f ((x val)) -> (val) ", e, " (block entry ((x val)) (= (r val) (call (sym ext_fn) x)) (ret r)))")
+	return xaAirM4aCheckPassAll(
+		[]any{
+			[]any{"effcap-overdeclared-call", alCat("(air-module m ", gq, " ", f, " ", cf, ")")},
+			[]any{"effcap-overdeclared-closure", alCat("(air-module m ", gq, " ", cg, ")")},
+			[]any{"effcap-overdeclared-mutual", alCat("(air-module m ", gm, " ", f, " ", cf, ")")},
+		},
+		nil,
+		xaAirM4aCheckRejectMsg(
+			[]any{
+				[]any{
+					"effcap-transitive-print",
+					alCat("(air-module m ", gp, " ", f, " ", cf, ")"),
+					"tailcall f: requires 1",
+				},
+				[]any{
+					"effcap-closure-print",
+					alCat("(air-module m ", gp, " ", cg, ")"),
+					"h.clo.new g: requires 1",
+				},
+				[]any{
+					"effcap-mutual-print",
+					alCat("(air-module m ", gmp, " ", f, " ", cf, ")"),
+					"tailcall f: requires 1",
+				},
+				[]any{
+					"effcap-declared-dyn",
+					alCat("(air-module m ", fd, " ", cf, ")"),
+					"tailcall f: requires 256",
+				},
+				[]any{
+					"effcap-outside-call",
+					alCat("(air-module m ", fx, " ", cf, ")"),
+					"tailcall f: requires 1",
+				},
+			},
+			nil,
+			errs,
+		),
+	)
+}
+
+// Verify AIR text as an unprivileged module given the compiler's sibling closure signatures `ext` (name -> sig).
+func xaAirM4aVerifyExt(src any, ext any) any {
+	pr := xaAirParseStr(src)
+	if alTruthy(alHead(pr)) {
+		return xaAirVerifyModExtOpts(alTail(pr), nil, ext)
+	} else {
+		return []any{nil, []any{"parse failed"}}
+	}
+}
+
+// Effective-mask closures stay sealed: a `__xa_b_*` or `__acr_b_*` closure is the builtin's even beside a same-named
+// decoy (pure, or declaring the cap it never uses), the caps attrs of a module function's closure may only name valid
+// caps the creator holds or the target declares (bits beyond the target's are charged to the creator's own mask), and a
+// sibling (dyn Trait) thunk charges nothing.
+func xaAirM4aEffCapsCloStage(errs any) any {
+	e := "(attrs (effects read write alloc move hp trap div) (caps"
+	xp := alCat(" ((a val) (b val)) -> (val) ", e, " exec)) (block entry ((a val) (b val)) (ret a)))")
+	dp := alCat("(func __xa_b_print ((x val)) -> (val) ", e, ")) (block entry ((x val)) (ret x)))")
+	m2 := alCat("(func main ((a val) (b val)) -> (val) ", e, ")) (block entry ((a val) (b val)) ", "(= (c val) (h.clo.new (sym ")
+	m2e := ")) (cap exec)) (= (r val) (call.clo c a b) (attr pure t)) (ret r)))"
+	g0 := alCat("(func g ((x val)) -> (val) ", e, ")) (block entry ((x val)) (ret x)))")
+	gq := alCat("(func g ((x val)) -> (val) ", e, " io)) (block entry ((x val)) (ret x)))")
+	m0 := alCat("(func main () -> (val) ", e, ")) (block entry () (= (c val) (h.clo.new (sym ")
+	cn := "(= (c val) (h.clo.new (sym g)) (cap net)) (ret c)))"
+	mn := alCat("(func main () -> (val) ", e, " net)) (block entry () ", cn)
+	mk := alCat("(func mk () -> (val) ", e, " io)) (block entry () (= (c val) (h.clo.new (sym g)) (cap io)) (ret c)))")
+	mkn := alCat("(func mk () -> (val) ", e, " net)) (block entry () ", cn)
+	mm := alCat("(func main () -> (val) ", e, ")) (block entry () (= (r val) (call (sym mk))) (ret r)))")
+	sigs := xaSbPut("__xat_dyn_t_u", []any{0, 1, 1}, xaSbPut("sib_io", []any{0, 1, 1}, map[any]any{}))
+	vt := xaAirM4aVerifyExt(
+		alCat("(air-module m (func mk () -> (val) ", e, ")) (block entry () (= (c val) ", "(h.clo.new (sym __xat_dyn_t_u))) (ret c))) ", mm, ")"),
+		sigs,
+	)
+	vs := xaAirM4aVerifyExt(
+		alCat("(air-module m (func mk () -> (val) ", e, " io)) (block entry () (= (c val) ", "(h.clo.new (sym sib_io))) (ret c))) ", mm, ")"),
+		sigs,
+	)
+	e1 := func() any {
+		if (!alTruthy(alHead(vt))) {
+			return alCons(alCat("effcap-ext-dyn-thunk: expected pass, got ", alStr(nth(1, vt))), errs)
+		} else if (alTruthy(alHead(vs)) || (!(alTruthy(xaAirM4aErrsHaveP(nth(1, vs), "call mk: requires 1"))))) {
+			return alCons(alCat("effcap-ext-sibling: expected call mk: requires 1, got ", alStr(nth(1, vs))), errs)
+		} else {
+			return errs
+		}
+	}()
+	return xaAirM4aCheckPassAll(
+		[]any{
+			[]any{"effcap-clo-attr-held", alCat("(air-module m ", g0, " ", mn, ")")},
+			[]any{"effcap-clo-attr-forgiven", alCat("(air-module m ", gq, " ", mk, " ", mm, ")")},
+		},
+		nil,
+		xaAirM4aCheckRejectMsg(
+			[]any{
+				[]any{
+					"effcap-alias-decoy-exec",
+					alCat("(air-module m (func __xa_b_sys-exec", xp, " ", m2, "__xa_b_sys-exec", m2e, ")"),
+					"h.clo.new: requires exec",
+				},
+				[]any{
+					"effcap-acr-decoy-exec",
+					alCat("(air-module m (func __acr_b_sys_exec", xp, " ", m2, "__acr_b_sys_exec", m2e, ")"),
+					"h.clo.new: requires exec",
+				},
+				[]any{
+					"effcap-alias-decoy-print",
+					alCat("(air-module m ", dp, " ", m0, "__xa_b_print)) (cap io)) (ret c)))", ")"),
+					"h.clo.new: requires io",
+				},
+				[]any{
+					"effcap-clo-attr-excess",
+					alCat("(air-module m ", g0, " ", m0, "g)) (cap net)) (ret c))))"),
+					"h.clo.new: requires net",
+				},
+				[]any{
+					"effcap-clo-attr-unknown",
+					alCat("(air-module m ", g0, " ", m0, "g)) (attr caps bogus)) (ret c))))"),
+					"Unknown capability bogus",
+				},
+				[]any{
+					"effcap-clo-attr-unknown-forgiven",
+					alCat("(air-module m ", gq, " ", m0, "g)) (cap io) (attr caps bogus)) (ret c))))"),
+					"Unknown capability bogus",
+				},
+				[]any{
+					"effcap-clo-attr-beyond-target",
+					alCat("(air-module m ", gq, " ", m0, "g)) (attr caps 9)) (ret c))))"),
+					"h.clo.new: requires (9)",
+				},
+				[]any{
+					"effcap-clo-attr-charged",
+					alCat("(air-module m ", g0, " ", mkn, " ", mm, ")"),
+					"call mk: requires 8",
+				},
+			},
+			nil,
+			e1,
+		),
+	)
+}
+
+// AIR text of trivial pure filler functions f_<i>..f_<n-1>, padding a module to the parallel verifier's size.
+func xaAirM4aAirFill(i any, n any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		return xaAirM4aAirFill(
+			alWrap((i + 1)),
+			n,
+			alCat(acc, " (func f_", alStr(i), " ((x val)) -> (val) (attrs (effects read write alloc move hp trap div) ", "(caps)) (block entry ((x val)) (ret x)))"),
+		)
+	}
+}
+
+// The ACR pass's parallel module verifier (xa-acr-verify-mod-par) returns exactly the sequential result, effective
+// masks included: at its parallel size a pure caller of an over-declared helper passes, and a printing one fails alike.
+func xaAirM4aEffCapsParStage(errs any) any {
+	e := "(attrs (effects read write alloc move hp trap div) (caps"
+	fill := xaAirM4aAirFill(0, xaAcrPgMinFns(), "")
+	main := alCat("(func main () -> (val) ", e, ")) (block entry () (= (v val) (h.const (i 3))) (tailcall (sym g) v)))")
+	pq := xaAirParseStr(alCat("(air-module m", fill, " (func g ((x val)) -> (val) ", e, " io)) (block entry ((x val)) ", "(ret x))) ", main, ")"))
+	pp := xaAirParseStr(alCat("(air-module m", fill, " (func g ((x val)) -> (val) ", e, " io)) (block entry ((x val)) ", "(= (r val) (call.rt (sym rt_b_print) x) (cap io)) (ret x))) ", main, ")"))
+	ok := alAnd(
+		alHead(pq),
+		func() any {
+			return alAnd(alHead(pp), func() any { return xaAcrPgP(xaAirModFuncs(alTail(pq))) })
+		},
+	)
+	vq := func() any { if alTruthy(ok) { return xaAcrVerifyModPar(alTail(pq), nil) }; return nil }()
+	vp := func() any { if alTruthy(ok) { return xaAcrVerifyModPar(alTail(pp), nil) }; return nil }()
+	if (!alTruthy(ok)) {
+		return alCons("effcap-par: parity modules did not parse at the parallel size", errs)
+	} else if (!(alEqual(vq, []any{true, nil}) && alEqual(vq, xaAirVerifyModOpts(alTail(pq), nil)))) {
+		return alCons(alCat("effcap-par-overdeclared: expected (t nil), got ", alStr(vq)), errs)
+	} else if (!((alHead(vp) == nil) && alEqual(vp, xaAirVerifyModOpts(alTail(pp), nil)))) {
+		return alCons(alCat("effcap-par-print: parallel and sequential results differ: ", alStr(vp)), errs)
+	} else {
+		return errs
+	}
+}
+
 // End-to-end M4a self-test covering privileged ops, round-trip printing, negative privilege/P1/TC/data/entry cases
 // and tail-call return signatures.
 func xaAirM4aSelftest() any {
@@ -5012,11 +5259,380 @@ func xaAirM4aSelftest() any {
 		nil,
 	)
 	e8 := xaAirM4aOwStage(xaAirM4aR1Stage(xaAirM4aDataStage(xaAirM4aPrivNegStage(xaAirM4aUnprivStage(xaAirM4aPrivStage(e0))))))
-	e9 := xaAirM4aTailcallStage(xaAirM4aMmioStage(e8))
+	e9 := xaAirM4aEffCapsParStage(xaAirM4aEffCapsCloStage(xaAirM4aEffCapsStage(xaAirM4aTailcallStage(xaAirM4aMmioStage(e8)))))
 	if (e9 == nil) {
 		return []any{true, "xa-air-m4a-selftest"}
 	} else {
 		return []any{nil, "xa-air-m4a-selftest", reverse(e9)}
+	}
+}
+
+// Audit every audited B3 cold-sink routine in `xa-air-dual-b3-sinks` from its actual AIR-L body in `xa-air-rt-core-mod`,
+// and confirm non-sinks (`rt_add2`, `rt_b_cons`) fail the body audit.
+func xaAirW13bAuditSinks(sinks any, errs any) any {
+	rm := xaAirRtCoreMod("x86-64")
+	if alTruthy(xaAirErrP(rm)) {
+		return alCons("b3-rt-core-mod-err", errs)
+	} else {
+		rtM := func() any { if (pairp(rm) && alEq(alHead(rm), alSym("air-mod"))) { return rm }; return alTail(rm) }()
+		rtFm := xaAirSroaFnMap(xaAirModFuncs(rtM), map[any]any{})
+		e1 := xaAirW13bAuditSinkList(sinks, rtFm, errs)
+		e2 := func() any { if (alHas(rtFm, "rt_add2") && alTruthy(xaAirW13bAuditSinkFn(alGet(rtFm, "rt_add2")))) { return alCons("b3-non-sink-rt_add2-passed", e1) }; return e1 }()
+		if (alHas(rtFm, "rt_b_cons") && alTruthy(xaAirW13bAuditSinkFn(alGet(rtFm, "rt_b_cons")))) {
+			return alCons("b3-non-sink-rt_b_cons-passed", e2)
+		} else {
+			return e2
+		}
+	}
+}
+
+// Build a list of `n` copies of `v`.
+func xaAirW13bRepN(n any, v any, acc any) any {
+	if (n <= 0) {
+		return acc
+	} else {
+		return xaAirW13bRepN(alWrap((n - 1)), v, alCons(v, acc))
+	}
+}
+
+// W13-B unit selftest: layout engine (x64 SysV, AArch64, Win64; Tier-1, Tier-2, raw-mv, standalone raw-mv, legacy
+// SIMD overflow), real AIR-body B3 sink audit & placement, `xa-air-dual-abi-desc` (XAO1 & XAO7), and ABI verifier.
+func xaAirW13bSelftest() any {
+	x64 := xaAirRaTargetX64()
+	a64 := xaAirRaTargetA64()
+	w64 := xaAirRaTargetWin64()
+	f17 := xaAirW13bRepN(17, "f64", nil)
+	f33 := xaAirW13bRepN(33, "f64", nil)
+	lx17 := xaAirIntArgLayout(x64, alSym("raw-f64-v2"), f17, []any{"f64"})
+	la17 := xaAirIntArgLayout(a64, alSym("raw-f64-v2"), f17, []any{"f64"})
+	lw17 := xaAirIntArgLayout(w64, alSym("raw-f64-v2"), f17, []any{"f64"})
+	lx33 := xaAirIntArgLayout(x64, alSym("raw-f64-v2"), f33, []any{"f64"})
+	lmv := xaAirIntArgLayout(x64, alSym("raw-mv"), []any{"val", "val"}, []any{"i64", "f64", "val", "f64"})
+	lmvw := xaAirIntArgLayout(
+		w64,
+		alSym("raw-mv"),
+		[]any{"val"},
+		[]any{"f64", "f64", "f64", "f64", "f64", "f64", "f64"},
+	)
+	e0 := xaAirW13bAuditSinks(xaAirDualB3Sinks(), nil)
+	e1 := func() any {
+		if (alEqual(xaAirIntArgSlot(lx17, 8), []any{alSym("fp"), "xmm8"}) &&
+			alEqual(xaAirIntArgSlot(lx17, 14), []any{alSym("fp"), "xmm14"}) &&
+			alEqual(xaAirIntArgSlot(lx17, 15), []any{alSym("tier2"), 0}) &&
+			alEqual(xaAirIntArgSlot(lx17, 16), []any{alSym("tier2"), 1}) &&
+			(xaAirIntTier2Count(lx17) == 2)) {
+			return e0
+		} else {
+			return alCons("x64-v2-17", e0)
+		}
+	}()
+	e2 := func() any {
+		if (alEqual(xaAirIntArgSlot(la17, 8), []any{alSym("fp"), "d16"}) &&
+			alEqual(xaAirIntArgSlot(la17, 15), []any{alSym("fp"), "d23"}) &&
+			alEqual(xaAirIntArgSlot(la17, 16), []any{alSym("tier2"), 0}) &&
+			(xaAirIntTier2Count(la17) == 1)) {
+			return e1
+		} else {
+			return alCons("a64-v2-17", e1)
+		}
+	}()
+	e3 := func() any {
+		if (alEqual(xaAirIntArgSlot(lw17, 5), []any{alSym("fp"), "xmm5"}) &&
+			alEqual(xaAirIntArgSlot(lw17, 6), []any{alSym("extra"), 0, alSym("fp")}) &&
+			(xaAirIntTier2Count(lw17) == 0)) {
+			return e2
+		} else {
+			return alCons("win64-v2-unchanged", e2)
+		}
+	}()
+	e4 := func() any {
+		if (alEqual(xaAirIntArgSlot(lx33, 31), []any{alSym("tier2"), 16}) &&
+			alEqual(xaAirIntArgSlot(lx33, 32), []any{alSym("boxed")}) &&
+			(xaAirIntTier2Count(lx33) == 17)) {
+			return e3
+		} else {
+			return alCons("x64-v2-33-boxed", e3)
+		}
+	}()
+	e5 := func() any {
+		if (alEqual(xaAirIntArgSlot(lmv, 0), []any{alSym("gpr"), 0}) &&
+			alEqual(xaAirIntRetSlot(lmv, 0), []any{alSym("gpr"), "rax"}) &&
+			alEqual(xaAirIntRetSlot(lmv, 1), []any{alSym("fp"), "xmm0"}) &&
+			alEqual(xaAirIntRetSlot(lmv, 2), []any{alSym("gpr"), "rdx"}) &&
+			alEqual(xaAirIntRetSlot(lmv, 3), []any{alSym("fp"), "xmm1"}) &&
+			alEqual(xaAirIntRetSlot(lmvw, 5), []any{alSym("fp"), "xmm5"}) &&
+			alEqual(xaAirIntRetSlot(lmvw, 6), []any{alSym("fp-overflow"), 6})) {
+			return e4
+		} else {
+			return alCons("raw-mv-layout", e4)
+		}
+	}()
+	b3Blk := xaAirMkBlk(
+		0,
+		"cold_err",
+		nil,
+		[]any{
+			xaAirMkInst(
+				[]any{[]any{"p0", "ptr"}},
+				"l.alloc",
+				[]any{[]any{alSym("imm-i"), 16}, []any{alSym("imm-i"), 0}},
+				nil,
+				nil,
+				nil,
+			),
+			xaAirMkInst(nil, "call.rt", []any{[]any{alSym("imm-sym"), "rt_err_type"}}, nil, nil, nil),
+			xaAirMkInst(
+				nil,
+				"call.rt",
+				[]any{[]any{alSym("imm-sym"), "rt_err_len_type"}, []any{alSym("var"), "x"}},
+				nil,
+				nil,
+				nil,
+			),
+		},
+		xaAirMkTerm("unreachable", nil, nil, nil),
+		[]any{"cold"},
+	)
+	b3Rw := xaAirH2lB3BoxAtSink(b3Blk, alPut(map[any]any{}, "x", true))
+	b3Is := xaAirBlkInsts(b3Rw)
+	e6 := func() any {
+		if ((alLen(b3Is) == 4) &&
+			alEqual(alStr(xaAirInstOp(alVecRef(b3Is, 0))), "l.alloc") &&
+			alEqual(alStr(xaAirInstOp(alVecRef(b3Is, 1))), "call.rt") &&
+			alEqual(alStr(xaAirInstOp(alVecRef(b3Is, 2))), "h.f64.box") &&
+			alEqual(alStr(xaAirInstOp(alVecRef(b3Is, 3))), "call.rt")) {
+			return e5
+		} else {
+			return alCons("b3-box-placement", e5)
+		}
+	}()
+	wmod0 := xaAirParseMod(alHead(xaStdParseLisp("(air-module m (func __air_lam_pt-x_f64 ((x f64)) -> (f64) (block entry ((x f64)) (ret x))))")))
+	wfn0 := func() any { if alTruthy(xaAirErrP(wmod0)) { return nil }; return alHead(xaAirModFuncs(alTail(wmod0))) }()
+	wmod := func() any {
+		if (wfn0 == nil) {
+			return wmod0
+		} else {
+			return xaAirOk(
+				xaAirMkMod(
+					"m",
+					nil,
+					[]any{
+						xaAirMkFn(
+							xaAirFnName(wfn0),
+							xaAirFnParams(wfn0),
+							xaAirFnRets(wfn0),
+							xaAirFnEffects(wfn0),
+							xaAirFnCaps(wfn0),
+							xaAirFnBlocks(wfn0),
+							xaAirFnValtbl(wfn0),
+							xaAirFnValord(wfn0),
+							xaAirFnBlkidx(wfn0),
+							[]any{"closed-world"},
+						),
+					},
+					nil,
+				),
+			)
+		}
+	}()
+	umod := xaAirParseMod(alHead(xaStdParseLisp("(air-module m (func __air_lam_q_f64 ((x f64)) -> (f64) (block entry ((x f64)) (ret x))))")))
+	xao7Min := bytesConcat([]any{"XAO7", bytesU32(0), xaAirStZeros(88, nil)})
+	d1 := func() any { if alTruthy(xaAirErrP(wmod)) { return "" }; return xaAirDualAbiDesc(nil, alTail(wmod), nil, "OBJ") }()
+	d7 := func() any { if alTruthy(xaAirErrP(wmod)) { return "" }; return xaAirDualAbiDesc(nil, alTail(wmod), true, xao7Min) }()
+	du := func() any { if alTruthy(xaAirErrP(umod)) { return "" }; return xaAirDualAbiDesc(nil, alTail(umod), nil, "OBJ") }()
+	p1 := xaAirDualAbiDescExtract(nil, d1)
+	recs := func() any { if stringp(p1) { return alHead(xaStdParseLisp(p1)) }; return nil }()
+	rec0 := func() any { if pairp(recs) { return alHead(recs) }; return nil }()
+	wsym := func() any { if (pairp(rec0) && (xaListLen(rec0) == 5)) { return nth(1, rec0) }; return "" }()
+	e7 := func() any {
+		if (!stringp(p1)) {
+			return alCons([]any{"b4-p1-nil", d1}, e6)
+		} else if (!(alEqual(d7, xao7Min))) {
+			return alCons("b4-xao7-modified", e6)
+		} else if (!(alEqual(du, "OBJ"))) {
+			return alCons([]any{"b4-user-name-spoof", du}, e6)
+		} else if (!(pairp(rec0) &&
+			(xaListLen(rec0) == 5) &&
+			alEq(nth(0, rec0), alSym("abi-desc")) &&
+			stringp(wsym) &&
+			(alLen(wsym) > 24) &&
+			alTruthy(stringEqAt(wsym, 0, "__air_w_")) &&
+			alEqual(alSub(wsym, alWrap((alLen(wsym) - 5)), alLen(wsym)), "_pt-x") &&
+			alEqual(nth(2, rec0), []any{alSym("params"), []any{0, "f64", alSym("fp"), "xmm0"}}) &&
+			alEqual(nth(3, rec0), []any{alSym("rets"), []any{0, "f64", alSym("fp"), "xmm0"}}) &&
+			alEqual(nth(4, rec0), []any{alSym("dropped-guards")}))) {
+			return alCons([]any{"b4-shape", rec0}, e6)
+		} else {
+			return e6
+		}
+	}()
+	w64Fn := xaAirMkFn(
+		"__air_lam_w64_f7",
+		[]any{
+			[]any{"a0", "f64", nil},
+			[]any{"a1", "f64", nil},
+			[]any{"a2", "f64", nil},
+			[]any{"a3", "f64", nil},
+			[]any{"a4", "f64", nil},
+			[]any{"a5", "f64", nil},
+			[]any{"a6", "f64", nil},
+		},
+		[]any{"f64"},
+		0,
+		0,
+		[]any{},
+		map[any]any{},
+		nil,
+		map[any]any{},
+		[]any{"raw-f64-v2"},
+	)
+	w64Ev := xaBeX64Tier2DumpEvTgt(w64Fn, nil, w64)
+	e8 := func() any {
+		if ((stringFind(w64Ev, "(5 f64 fp xmm5)", 0) >= 0) &&
+			(stringFind(w64Ev, "(6 f64 extra (0 fp))", 0) >= 0) &&
+			(stringFind(w64Ev, "xmm6", 0) < 0)) {
+			return e7
+		} else {
+			return alCons("win64-mir-dump-ev", e7)
+		}
+	}()
+	e9 := xaAirW13bVerifySt(e8)
+	if (e9 == nil) {
+		return []any{true, "xa-air-w13b-selftest"}
+	} else {
+		return []any{nil, "xa-air-w13b-selftest", reverse(e9)}
+	}
+}
+
+// Build a copy of caller function `fc` with `(attr abi abiv)` attached to its first instruction `ci0`.
+func xaAirW13bMkAbiC(fc any, cb0 any, ci0 any, abiv any) any {
+	nb := xaAirMkBlk(
+		0,
+		"e",
+		xaAirBlkParams(cb0),
+		[]any{
+			xaAirMkInst(
+				xaAirInstDsts(ci0),
+				xaAirInstOp(ci0),
+				xaAirInstArgs(ci0),
+				xaAirInstFacts(ci0),
+				xaAirInstSrc(ci0),
+				[]any{alCons("abi", abiv)},
+			),
+		},
+		xaAirBlkTerm(cb0),
+		nil,
+	)
+	return xaAirMkFn(
+		xaAirFnName(fc),
+		xaAirFnParams(fc),
+		xaAirFnRets(fc),
+		xaAirFnEffects(fc),
+		xaAirFnCaps(fc),
+		[]any{nb},
+		xaAirFnValtbl(fc),
+		xaAirFnValord(fc),
+		xaAirFnBlkidx(fc),
+		nil,
+	)
+}
+
+// M1-Opus unit check: parsed W13-B internal attrs fail `xa-air-verify-str` and inconsistent `(attr abi ...)` fails `xa-air-verify-mod`.
+func xaAirW13bVerifySt(acc any) any {
+	pRmv := xaAirVerifyStr("(air-module m (func f ((a val)) -> (val) (attrs raw-mv) (block e ((a val)) (ret a))))")
+	pV2 := xaAirVerifyStr("(air-module m (func f ((a val)) -> (val) (attrs raw-f64-v2) (block e ((a val)) (ret a))))")
+	pCw := xaAirVerifyStr("(air-module m (func f ((a val)) -> (val) (attrs closed-world) (block e ((a val)) (ret a))))")
+	pr := xaAirParseStr("(air-module m (func g ((a val)) -> (val val) (block e ((a val)) (ret a a))) (func c ((a val)) -> (val) (block e ((a val)) (= ((x val) (y val)) (call.u (sym g) a)) (ret x))))")
+	fns := func() any { if alTruthy(alHead(pr)) { return xaAirModFuncs(alTail(pr)) }; return nil }()
+	fg := nth(0, fns)
+	fc := nth(1, fns)
+	fgRmv := xaAirMkFn(
+		xaAirFnName(fg),
+		xaAirFnParams(fg),
+		xaAirFnRets(fg),
+		xaAirFnEffects(fg),
+		xaAirFnCaps(fg),
+		xaAirFnBlocks(fg),
+		xaAirFnValtbl(fg),
+		xaAirFnValord(fg),
+		xaAirFnBlkidx(fg),
+		[]any{"closed-world", "raw-mv"},
+	)
+	cb0 := alVecRef(xaAirFnBlocks(fc), 0)
+	ci0 := alVecRef(xaAirBlkInsts(cb0), 0)
+	vMiss := xaAirVerifyMod(xaAirMkMod("m", nil, []any{fgRmv, fc}, nil))
+	vBad := xaAirVerifyMod(
+		xaAirMkMod(
+			"m",
+			nil,
+			[]any{
+				fgRmv,
+				xaAirW13bMkAbiC(
+					fc,
+					cb0,
+					ci0,
+					[]any{
+						[]any{alSym("raw-f64-v2")},
+						[]any{alSym("params"), "val"},
+						[]any{alSym("rets"), "val", "val"},
+					},
+				),
+			},
+			nil,
+		),
+	)
+	vSwap := xaAirVerifyMod(
+		xaAirMkMod(
+			"m",
+			nil,
+			[]any{
+				fgRmv,
+				xaAirW13bMkAbiC(
+					fc,
+					cb0,
+					ci0,
+					[]any{[]any{alSym("raw-mv")}, []any{alSym("rets"), "val"}, []any{alSym("params"), "val", "val"}},
+				),
+			},
+			nil,
+		),
+	)
+	vStale := xaAirVerifyMod(
+		xaAirMkMod(
+			"m",
+			nil,
+			[]any{
+				fg,
+				xaAirW13bMkAbiC(
+					fc,
+					cb0,
+					ci0,
+					[]any{[]any{alSym("raw-mv")}, []any{alSym("params"), "val"}, []any{alSym("rets"), "val", "val"}},
+				),
+			},
+			nil,
+		),
+	)
+	e1 := func() any { if ((alHead(pRmv) == nil) && (alHead(pV2) == nil) && (alHead(pCw) == nil)) { return acc }; return alCons("w13b-reserved-attr-parse", acc) }()
+	e2 := func() any {
+		if ((alHead(vMiss) == nil) &&
+			(alHead(vBad) == nil) &&
+			(alHead(vSwap) == nil) &&
+			(alHead(vStale) == nil)) {
+			return e1
+		} else {
+			return alCons("w13b-verify-abi-mod", e1)
+		}
+	}()
+	return e2
+}
+
+// Build a string of `n` NUL bytes for minimal XAO7 framing selftest fixtures.
+func xaAirStZeros(n any, acc any) any {
+	if (n <= 0) {
+		return bytesConcat(acc)
+	} else {
+		return xaAirStZeros(alWrap((n - 1)), alCons(bytesByte(0), acc))
 	}
 }
 

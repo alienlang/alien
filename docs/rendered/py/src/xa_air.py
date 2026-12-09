@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 235 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 269 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -34,6 +34,9 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
@@ -1286,10 +1289,88 @@ def xa_air_fact_valid_p(f):
             )
         elif (al_equal(hd, "len-class") and al_equal(n, 2)):
             return (stringp(nth(1, f)) and al_bool((al_len(nth(1, f)) > 0)))
+        elif (al_equal(hd, "len-lin") and (n >= 2) and (n <= 6)):
+            return xa_air_fact_len_lin_ok_p(nth(1, f), tail(tail(f)))
+        elif (al_equal(hd, "shape") and al_equal(n, 2)):
+            return (stringp(nth(1, f)) and al_bool((al_len(nth(1, f)) > 0)))
         else:
             return None
     else:
         return None
+
+# True for one `(C P)` term of a `len-lin` fact: integer coefficient `1 <= C <= 2^16` over a named peer `P`.
+def xa_air_fact_len_lin_term_ok_p(tm):
+    return (
+        (
+            (
+                (
+                    lambda c, p:
+                        (
+                            numberp(c) and
+                            (
+                                al_bool((f64p(c) is None)) and
+                                (al_bool((c >= 1)) and (al_bool((c <= 65536)) and (stringp(p) and al_bool((al_len(p) > 0)))))
+                            )
+                        )
+                )(nth(0, tm), nth(1, tm))
+                if al_num_eq(xa_list_len(tm), 2)
+                else None
+            )
+            if al_truthy(xa_air_proper_list_p(tm))
+            else None
+        )
+        if pairp(tm)
+        else None
+    )
+
+# Validates the `len-lin` schema of Section 7.2: integer `K` with `|K| < 2^40` (`K >= 0` without terms) and
+# 0..4 well-formed peer terms.
+def xa_air_fact_len_lin_ok_p(k, terms):
+    return (
+        (
+            (
+                (
+                    (
+                        (xa_air_fact_len_lin_terms_ok_p(terms) if (xa_list_len(terms) <= 4) else None)
+                        if (pairp(terms) or (k >= 0))
+                        else None
+                    )
+                    if (k > -1099511627776)
+                    else None
+                )
+                if (k < 1099511627776)
+                else None
+            )
+            if (f64p(k) is None)
+            else None
+        )
+        if numberp(k)
+        else None
+    )
+
+# True when every element of a proper `len-lin` term list passes `xa-air-fact-len-lin-term-ok-p`.
+def xa_air_fact_len_lin_terms_ok_p(terms):
+    if (terms is None):
+        return True
+    elif (not pairp(terms)):
+        return None
+    elif al_truthy(xa_air_fact_len_lin_term_ok_p(head(terms))):
+        return xa_air_fact_len_lin_terms_ok_p(tail(terms))
+    else:
+        return None
+
+# True for a valid fact that names another value of the same function (`len-of`, `len-lin` with peer terms);
+# such facts must be dropped or renamed whenever their carrier is copied out of that function.
+def xa_air_fact_peer_p(f):
+    return (
+        (
+            (al_equal(head(f), "len-of") or (al_equal(head(f), "len-lin") and pairp(tail(tail(f)))))
+            if al_truthy(xa_air_fact_valid_p(f))
+            else None
+        )
+        if pairp(f)
+        else None
+    )
 
 # Tests whether a valid AIR fact is dynamically checkable at runtime vs. static ownership metadata.
 def xa_air_fact_dyn_p(f):
@@ -1297,8 +1378,10 @@ def xa_air_fact_dyn_p(f):
         return None
     elif stringp(f):
         return (al_equal(f, "fix") or al_equal(f, "nonzero"))
-    elif (al_equal(head(f), "len-is") or al_equal(head(f), "len-class")):
+    elif (al_equal(head(f), "len-is") or al_equal(head(f), "len-class") or al_equal(head(f), "len-lin")):
         return None
+    elif al_equal(head(f), "shape"):
+        return True
     else:
         return True
 
@@ -1525,6 +1608,10 @@ def xa_air_op_info_l_fl(op):
         return ["l", "op", 3, 3, 0, 0]
     elif al_equal(op, "l.fmsub"):
         return ["l", "op", 3, 3, 0, 0]
+    elif al_equal(op, "l.f16.widen"):
+        return ["l", "op", 1, 1, 0, 0]
+    elif al_equal(op, "l.f16.narrow"):
+        return ["l", "op", 1, 1, 0, 0]
     elif al_equal(op, "l.fcmp"):
         return ["l", "op", 2, 3, 0, 0]
     elif al_equal(op, "l.fmin"):
@@ -1553,6 +1640,8 @@ def xa_air_op_info_l_fl(op):
         return ["l", "op", 1, 1, 0, 1024]
     elif al_equal(op, "l.icache.flush"):
         return ["l", "op", 2, 2, 128, 1024]
+    elif al_equal(op, "l.isa"):
+        return ["l", "op", 0, 4, 131, 1552]
     elif al_equal(op, "l.le"):
         return ["l", "op", 2, 2, 0, 0]
     elif al_equal(op, "l.lt"):
@@ -1704,8 +1793,9 @@ def xa_air_op_info_l(op):
 
 # Operation metadata table for AIR-L SIMD vector ops (v.*). `v.widen` widens the low lanes of a vector to
 # double-width lanes (f32 -> f64 exactly, i32 -> i64 sign-extended); `v.or` is the lane-wise bitwise OR; `v.extract` reads lane k (scalar type) or the k-th narrower sub-vector (vector type);
-# `v.div` / `v.sqrt` are the lane-wise IEEE-754 `(vec f64 2)` quotient and square root (each lane exactly `l.fdiv` /
-# `l.fsqrt`); `v.zeroupper` marks the end of a 256-bit region (x86-64 `vzeroupper`, a no-op elsewhere).
+# `v.div` / `v.sqrt` are the lane-wise IEEE-754 `(vec f64 2)` (or x86-64 `(vec f64 4)`) quotient and square root (each
+# lane exactly `l.fdiv` / `l.fsqrt`); `v.zeroupper` marks the end of a 256-bit region (x86-64 `vzeroupper`, a no-op elsewhere).
+# `v.sdot` accumulates signed i16/i8 dot products in i32 lanes; FP16 conversions have separate width and lane rules.
 def xa_air_op_info_v(op):
     if al_equal(op, "v.load"):
         return ["l", "op", 3, 3, 1, 16]
@@ -1733,6 +1823,12 @@ def xa_air_op_info_v(op):
         return ["l", "op", 2, 2, 0, 0]
     elif al_equal(op, "v.fma"):
         return ["l", "op", 3, 3, 0, 0]
+    elif al_equal(op, "v.sdot"):
+        return ["l", "op", 3, 3, 0, 0]
+    elif al_equal(op, "v.f16.widen"):
+        return ["l", "op", 2, 2, 0, 0]
+    elif al_equal(op, "v.f16.narrow"):
+        return ["l", "op", 2, 2, 0, 0]
     elif al_equal(op, "v.broadcast"):
         return ["l", "op", 1, 2, 0, 0]
     elif al_equal(op, "v.cmpeq"):
@@ -2240,6 +2336,94 @@ def xa_air_v_float_type_p(ty):
 def xa_air_v_vec_type_p(ty):
     return (pairp(ty) and (al_equal(head(ty), sym("vec")) and (pairp(tail(ty)) and pairp(tail(tail(ty))))))
 
+# Identifies the signed-dot and FP16 conversion ops that use the W13-D operand shape checks.
+def xa_air_v_typing_w13_op_p(opstr) -> bool:
+    return (
+        al_equal(opstr, "v.sdot") or
+        (
+            al_equal(opstr, "v.f16.widen") or
+            (
+                al_equal(opstr, "v.f16.narrow") or
+                (al_equal(opstr, "l.f16.widen") or al_equal(opstr, "l.f16.narrow"))
+            )
+        )
+    )
+
+# True when `ty` is exactly the vector type `(vec EL N)`.
+def xa_air_v_vec_shape_p(ty, el: str, n: int) -> bool:
+    return (
+        (al_equal(str(nth(1, ty)), el) and al_equal(nth(2, ty), n))
+        if al_truthy(xa_air_v_vec_type_p(ty))
+        else None
+    )
+
+# Operand and result types of the W13-D ops (Section 8.1): `v.sdot` into `(vec i32 4)` from i16x8 or i8x16 pairs,
+# the f16 widen/narrow lane forms between `(vec i16 8)` and `(vec f32 4)`, and the scalar `i64` <-> `f32` forms.
+def xa_air_v_check_inst_typing_w13(inst, valtbl, fn_name, blk_name, errs):
+    opstr = str(xa_air_inst_op(inst))
+    args = xa_air_inst_args(inst)
+    dsts = xa_air_inst_dsts(inst)
+    src = xa_air_inst_src(inst)
+    d0ty = (xa_air_v_dst_type(head(dsts)) if (pairp(dsts) and (tail(dsts) is None)) else None)
+    nargs = xa_list_len(args)
+    t0 = (xa_air_v_op_type(nth(0, args), valtbl) if (nargs >= 1) else None)
+    t1 = (xa_air_v_op_type(nth(1, args), valtbl) if (nargs >= 2) else None)
+    t2 = (xa_air_v_op_type(nth(2, args), valtbl) if (nargs >= 3) else None)
+    ok = ((
+        (
+            (
+                al_or(
+                    (xa_air_v_vec_shape_p(t2, "i16", 8) if al_truthy(xa_air_v_vec_shape_p(t1, "i16", 8)) else None),
+                    lambda: (xa_air_v_vec_shape_p(t2, "i8", 16) if al_truthy(xa_air_v_vec_shape_p(t1, "i8", 16)) else None)
+                )
+                if al_truthy(xa_air_v_vec_shape_p(t0, "i32", 4))
+                else None
+            )
+            if al_truthy(xa_air_v_vec_shape_p(d0ty, "i32", 4))
+            else None
+        )
+        if al_num_eq(nargs, 3)
+        else None
+    ) if al_equal(opstr, "v.sdot") else ((
+        lambda h:
+            (
+                (
+                    (
+                        (
+                            al_eq(xa_air_v_op_tag(h), sym("imm-i")) and
+                            (al_equal(xa_air_v_op_arg1(h), 0) or al_equal(xa_air_v_op_arg1(h), 1))
+                        )
+                        if al_truthy(xa_air_v_vec_shape_p(t0, "i16", 8))
+                        else None
+                    )
+                    if al_truthy(xa_air_v_vec_shape_p(d0ty, "f32", 4))
+                    else None
+                )
+                if al_num_eq(nargs, 2)
+                else None
+            )
+    )(nth(1, args)) if al_equal(opstr, "v.f16.widen") else ((
+        (
+            (xa_air_v_vec_shape_p(t1, "f32", 4) if al_truthy(xa_air_v_vec_shape_p(t0, "f32", 4)) else None)
+            if al_truthy(xa_air_v_vec_shape_p(d0ty, "i16", 8))
+            else None
+        )
+        if al_num_eq(nargs, 2)
+        else None
+    ) if al_equal(opstr, "v.f16.narrow") else ((
+        (xa_air_v_type_is_p(t0, "i64") if al_truthy(xa_air_v_type_is_p(d0ty, "f32")) else None)
+        if al_num_eq(nargs, 1)
+        else None
+    ) if al_equal(opstr, "l.f16.widen") else (
+        (xa_air_v_type_is_p(t0, "f32") if al_truthy(xa_air_v_type_is_p(d0ty, "i64")) else None)
+        if al_num_eq(nargs, 1)
+        else None
+    )))))
+    if al_truthy(ok):
+        return errs
+    else:
+        return xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " has invalid operand or result types"))
+
 # Whether a `v.extract` sub-vector result is 4, 8 or 16 bytes (the part sizes both backends move as one unit).
 def xa_air_v_extract_part_bytes_ok_p(vty):
     ety = str(nth(1, vty))
@@ -2427,6 +2611,189 @@ def xa_air_v_call_op_p(opstr):
         al_equal(opstr, "call") or
         (al_equal(opstr, "call.u") or (al_equal(opstr, "tailcall") or al_equal(opstr, "tailcall.u")))
     )
+
+# Module function an op charges at its effective mask: a direct call's callee, or the module function an h.clo.new
+# packs (xa-air-v-clo-local) other than a (dyn Trait) thunk (whose packing charges nothing); nil for anything else.
+def xa_air_v_eff_dep(opstr, args, fn_map):
+    clo = al_equal(opstr, "h.clo.new")
+    cn = (
+        xa_air_v_callee_name(args)
+        if (al_truthy(clo) or al_truthy(xa_air_v_call_op_p(opstr)))
+        else None
+    )
+    if (stringp(cn) and
+        (not (al_truthy(clo) and al_truthy(xa_air_v_dyn_thunk_p(cn)))) and
+        (not ((xa_air_v_clo_local(cn, fn_map) if al_truthy(clo) else xa_sb_get_val(cn, fn_map)) is None))):
+        return cn
+    else:
+        return None
+
+# True for an h.clo.new target name that never denotes a module function: a `__xa_b_*` builtin alias, which every
+# backend resolves to the builtin's closure first, or an `__acr_b_*` ACR builtin closure, which the ACR backends' label
+# map (xa-acr-all-bclo-fn-lbls) binds over any module function of that name.
+def xa_air_v_clo_builtin_name_p(name):
+    return al_or(string_eq_at(name, 0, "__xa_b_"), lambda: string_eq_at(name, 0, "__acr_b_"))
+
+# Module function record an h.clo.new of `name` packs, resolved as the backends' closure labels are: nil for a builtin
+# closure name (xa-air-v-clo-builtin-name-p), even when a module function has that name.
+def xa_air_v_clo_local(name, fn_map):
+    if (stringp(name) and (not al_truthy(xa_air_v_clo_builtin_name_p(name)))):
+        return xa_sb_get_val(name, fn_map)
+    else:
+        return None
+
+# Compiler-validated sibling signature `(arity rets caps)` an h.clo.new of `name` packs when it names neither a module
+# function nor a builtin closure, or nil.
+def xa_air_v_clo_ext(name, fn_map):
+    if (stringp(name) and
+        (not al_truthy(xa_air_v_clo_builtin_name_p(name))) and
+        (xa_sb_get_val(name, fn_map) is None)):
+        return xa_sb_get_val(name, xa_sb_get_val(sym("xa-verify-extern-sigs"), fn_map))
+    else:
+        return None
+
+# True when `nm` is a compiler-generated `(dyn Trait)` vtable thunk (`__xat_dyn_*`): user source cannot name it,
+# and packing a dyn value does not charge the thunk's capabilities (each dyn method call charges its own effects).
+def xa_air_v_dyn_thunk_p(nm):
+    return (stringp(nm) and (al_bool((al_len(nm) > 10)) and al_equal(al_sub(nm, 0, 10), "__xat_dyn_")))
+
+# True for a capability mask, a fixnum in 0..1023.
+def xa_air_v_cap_mask_p(m):
+    return (numberp(m) and (al_bool((m >= 0)) and al_bool((m <= 1023))))
+
+# Declared caps of the module function an h.clo.new charges at its effective mask (xa-air-v-eff-dep): the lowering
+# copies them onto the op's (cap ...) / (caps ...) attrs, so those attrs may name them too; 0 for any other op.
+def xa_air_v_clo_decl_mask(opstr, args, fn_map):
+    dep = (xa_air_v_eff_dep(opstr, args, fn_map) if al_equal(opstr, "h.clo.new") else None)
+    d = (None if (dep is None) else xa_air_fn_caps(xa_sb_get_val(dep, fn_map)))
+    if al_truthy(xa_air_v_cap_mask_p(d)):
+        return d
+    else:
+        return 0
+
+# Capabilities an op's (cap ...) / (caps ...) attrs may name: the function's own, plus, once the module's effective
+# masks are attached to `fn-map`, the declared caps of the module function an h.clo.new packs (xa-air-v-clo-decl-mask).
+# Unknown names and bits beyond both still fail, and the target's effective mask is charged separately.
+def xa_air_v_attr_allowed(opstr, args, fn_caps, fn_map):
+    if (al_equal(opstr, "h.clo.new") and
+        al_truthy(xa_air_v_cap_mask_p(fn_caps)) and
+        (not (xa_sb_get_val(sym("xa-verify-eff-caps"), fn_map) is None))):
+        return (fn_caps | xa_air_v_clo_decl_mask(opstr, args, fn_map))
+    else:
+        return fn_caps
+
+# Bits of the mask `req` that `allowed` does not grant (fs-rw also granting fs-ro, as xa-air-cap-allowed-p reads it).
+def xa_air_v_cap_minus(req, allowed):
+    return al_wrap((req - (req & (allowed if al_num_eq((allowed & 4), 0) else (allowed | 2)))))
+
+# The function map a module's functions are verified against, with an unprivileged module's effective capability masks
+# (xa-air-v-eff-caps-map) attached; every module-level verifier entry builds it this way, so they agree.
+def xa_air_v_attach_eff_caps(funcs, fn_map, priv_p):
+    if al_truthy(priv_p):
+        return fn_map
+    else:
+        return map_put(fn_map, sym("xa-verify-eff-caps"), xa_air_v_eff_caps_map(funcs, fn_map))
+
+# Mask a capability requirement charges (nil, a mask, a name or a list of them) OR'ed onto `acc`.
+def xa_air_v_req_mask(req, acc):
+    if (req is None):
+        return acc
+    elif pairp(req):
+        return xa_air_v_req_mask(tail(req), (acc | xa_air_v_cap_atom_mask(head(req))))
+    else:
+        return (acc | xa_air_v_cap_atom_mask(req))
+
+# Mask one capability (a mask or a name) charges; an unknown name or a nested list, which the verifier's own check
+# rejects, charges all 10 bits.
+def xa_air_v_cap_atom_mask(r):
+    if numberp(r):
+        return r
+    elif pairp(r):
+        return 1023
+    else:
+        b = xa_air_cap_bit(str(r))
+        if al_num_eq(b, 0):
+            return 1023
+        else:
+            return b
+
+# Mask of the (cap ...) / (caps ...) attrs of an op, as the AIR verifier checks them, OR'ed onto `acc`.
+def xa_air_v_attrs_req_mask(attrs, acc):
+    if (attrs is None):
+        return acc
+    else:
+        a = head(attrs)
+        return xa_air_v_attrs_req_mask(tail(attrs), (acc if (not pairp(a)) else (xa_air_v_req_mask(nth(1, a), acc) if (al_equal(str(head(a)), "cap") and pairp(tail(a))) else (xa_air_v_req_mask(tail(a), acc) if al_equal(str(head(a)), "caps") else acc))))
+
+# Seed map of xa-air-v-eff-fp: the name of each `(name own . deps)` summary of `ss` to its own mask (OR'ed when a
+# name repeats).
+def xa_air_v_eff_seed(ss, em):
+    if (ss is None):
+        return em
+    else:
+        s = head(ss)
+        return xa_air_v_eff_seed(tail(ss), map_put(em, head(s), ((em.get(head(s)) if (head(s) in em) else 0) | nth(1, s))))
+
+# Least fixpoint of the capability summaries `ss` from the seed `em`: each mask grows by its dependencies' masks until a
+# sweep changes none (masks only grow, so it ends); an unknown dependency charges all 10 bits.
+def xa_air_v_eff_fp(ss, em):
+    r = xa_air_v_eff_sweep(ss, em, None)
+    if al_truthy(tail(r)):
+        return xa_air_v_eff_fp(ss, head(r))
+    else:
+        return head(r)
+
+# One sweep of xa-air-v-eff-fp over `ss`, returning `(em . changed)`.
+def xa_air_v_eff_sweep(ss, em, chg):
+    if (ss is None):
+        return cons(em, chg)
+    else:
+        s = head(ss)
+        old = em.get(head(s))
+        new = xa_air_v_eff_deps_or(tail(tail(s)), em, old)
+        if al_num_eq(new, old):
+            return xa_air_v_eff_sweep(tail(ss), em, chg)
+        else:
+            return xa_air_v_eff_sweep(tail(ss), map_put(em, head(s), new), True)
+
+# `acc` OR'ed with the masks in `em` of the names `deps`.
+def xa_air_v_eff_deps_or(deps, em, acc):
+    if (deps is None):
+        return acc
+    else:
+        return xa_air_v_eff_deps_or(tail(deps), em, (acc | (em.get(head(deps)) if (head(deps) in em) else 1023)))
+
+# `(name own . deps)` summaries of `funcs` onto `acc`: own is the body's charges plus the declared !dyn, or the declared
+# caps alone (every bit when not a mask) for a body with a direct call out of the module.
+def xa_air_v_eff_summs(funcs, fn_map, acc):
+    if (funcs is None):
+        return acc
+    else:
+        f = head(funcs)
+        d = xa_air_fn_caps(f)
+        bs = xa_air_fn_blocks(f)
+        s = (
+            xa_air_v_eff_blks(bs, 0, xa_air_v_nblks(bs), fn_map, cons((d & 256), None))
+            if numberp(d)
+            else sym("unk")
+        )
+        return xa_air_v_eff_summs(tail(funcs), fn_map, cons(cons(xa_air_fn_name(f), ([(d if numberp(d) else 1023)] if al_eq(s, sym("unk")) else s)), acc))
+
+# Effective capability masks (name -> mask) of `funcs`, the least fixpoint the frontend's transitive inference
+# (xa-fncap-fp-loop) computes: calling or packing a function that declares more than it uses needs only what it uses.
+def xa_air_v_eff_caps_map(funcs, fn_map):
+    ss = xa_air_v_eff_summs(funcs, fn_map, None)
+    return xa_air_v_eff_fp(ss, xa_air_v_eff_seed(ss, {}))
+
+# Capability mask a call or closure of module function `name` (record `f`) needs: its effective mask when the module's
+# xa-air-v-eff-caps-map is attached to `fn-map`, else its declared caps.
+def xa_air_v_fn_eff_caps(name, f, fn_map):
+    em = xa_sb_get_val(sym("xa-verify-eff-caps"), fn_map)
+    m = (em.get(name) if ((not (em is None)) and (name in em)) else None)
+    if numberp(m):
+        return m
+    else:
+        return xa_air_fn_caps(f)
 
 # Tests whether an instruction opcode is any non-tail call (call, call.u, call.clo, call.rt, call.ext, call.ext.raw, h.mv.call).
 def xa_air_v_any_call_op_p(opstr):
@@ -3280,4 +3647,202 @@ def xa_air_ffi_nogc_p(nm):
             )
         )
     )
+
+# Returns `(arch nargs ndsts sysreg-dir)` for a known privileged `l.isa` intrinsic kind, or nil when unknown.
+def xa_air_isa_info(kind):
+    if (al_equal(kind, "x64-in8") or
+        al_equal(kind, "x64-in16") or
+        al_equal(kind, "x64-in32") or
+        al_equal(kind, "x64-rdmsr")):
+        return ["x64", 1, 1, None]
+    elif (al_equal(kind, "x64-out8") or
+        al_equal(kind, "x64-out16") or
+        al_equal(kind, "x64-out32") or
+        al_equal(kind, "x64-wrmsr")):
+        return ["x64", 2, 0, None]
+    elif al_equal(kind, "x64-cpuid"):
+        return ["x64", 2, 4, None]
+    elif al_equal(kind, "x64-rdtsc"):
+        return ["x64", 0, 1, None]
+    elif (al_equal(kind, "x64-rdrand") or al_equal(kind, "x64-rdseed")):
+        return ["x64", 0, 2, None]
+    elif al_equal(kind, "x64-hlt"):
+        return ["x64", 0, 0, None]
+    elif al_equal(kind, "a64-mrs"):
+        return ["a64", 0, 1, "r"]
+    elif al_equal(kind, "a64-msr"):
+        return ["a64", 1, 0, "w"]
+    elif (al_equal(kind, "a64-rndr") or al_equal(kind, "a64-rndrrs")):
+        return ["a64", 0, 2, None]
+    elif (al_equal(kind, "a64-hvc0") or al_equal(kind, "a64-smc0")):
+        return ["a64", 4, 4, None]
+    elif (al_equal(kind, "a64-wfi") or
+        al_equal(kind, "a64-dsb-sy") or
+        al_equal(kind, "a64-dsb-ish") or
+        al_equal(kind, "a64-dsb-ishst") or
+        al_equal(kind, "a64-isb")):
+        return ["a64", 0, 0, None]
+    elif (al_equal(kind, "a64-dc-cvac") or
+        al_equal(kind, "a64-dc-civac") or
+        al_equal(kind, "a64-dc-ivac") or
+        al_equal(kind, "a64-ic-ivau")):
+        return ["a64", 1, 0, None]
+    else:
+        return None
+
+# Tail-recursively compares two strings of equal length ASCII case-insensitively.
+# local
+def xa_air_ascii_eq_ci_loop(a, b, i, n):
+    if (i >= n):
+        return True
+    else:
+        ca = al_at(a, i)
+        cb = al_at(b, i)
+        ua = (al_wrap((ca - 32)) if ((ca >= 97) and (ca <= 122)) else ca)
+        ub = (al_wrap((cb - 32)) if ((cb >= 97) and (cb <= 122)) else cb)
+        if al_num_eq(ua, ub):
+            return xa_air_ascii_eq_ci_loop(a, b, al_wrap((i + 1)), n)
+        else:
+            return None
+
+# True when string `a` equals ASCII uppercase string `b` case-insensitively.
+# local
+def xa_air_ascii_eq_ci(a, b):
+    return (
+        (xa_air_ascii_eq_ci_loop(a, b, 0, al_len(b)) if al_num_eq(al_len(a), al_len(b)) else None)
+        if stringp(a)
+        else None
+    )
+
+# Returns `(enc15 access)` (`"ro"`, `"wo"`, or `"rw"`) for an allowlisted AArch64 system register, or nil.
+def xa_air_a64_sysreg_info(name):
+    if al_truthy(xa_air_ascii_eq_ci(name, "CNTVCT_EL0")):
+        return [24322, "ro"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "CNTFRQ_EL0")):
+        return [24320, "ro"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "CNTV_CTL_EL0")):
+        return [24345, "rw"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "CNTV_CVAL_EL0")):
+        return [24346, "rw"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "CNTV_TVAL_EL0")):
+        return [24344, "rw"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "MPIDR_EL1")):
+        return [16389, "ro"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ID_AA64ISAR0_EL1")):
+        return [16432, "ro"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "RNDR")):
+        return [22816, "ro"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "RNDRRS")):
+        return [22817, "ro"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_PMR_EL1")):
+        return [16944, "rw"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_IAR0_EL1")):
+        return [17984, "ro"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_EOIR0_EL1")):
+        return [17985, "wo"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_HPPIR0_EL1")):
+        return [17986, "ro"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_BPR0_EL1")):
+        return [17987, "rw"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_DIR_EL1")):
+        return [18009, "wo"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_RPR_EL1")):
+        return [18011, "ro"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_SGI1R_EL1")):
+        return [18013, "wo"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_ASGI1R_EL1")):
+        return [18014, "wo"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_SGI0R_EL1")):
+        return [18015, "wo"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_IAR1_EL1")):
+        return [18016, "ro"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_EOIR1_EL1")):
+        return [18017, "wo"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_HPPIR1_EL1")):
+        return [18018, "ro"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_BPR1_EL1")):
+        return [18019, "rw"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_CTLR_EL1")):
+        return [18020, "rw"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_SRE_EL1")):
+        return [18021, "rw"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_IGRPEN0_EL1")):
+        return [18022, "rw"]
+    elif al_truthy(xa_air_ascii_eq_ci(name, "ICC_IGRPEN1_EL1")):
+        return [18023, "rw"]
+    else:
+        return None
+
+# Checks that every operand in `args` has type `i64` for `l.isa`.
+# local
+def xa_air_v_check_isa_args(args, valtbl, fn_name, blk_name, src, errs):
+    if (args is None):
+        return errs
+    else:
+        ty = xa_air_v_op_type(head(args), valtbl)
+        e1 = (
+            errs
+            if ((not (ty is None)) and al_truthy(xa_air_v_type_is_p(ty, "i64")))
+            else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.isa operands must have type i64")
+        )
+        return xa_air_v_check_isa_args(tail(args), valtbl, fn_name, blk_name, src, e1)
+
+# Checks that every destination in `dsts` has type `i64` for `l.isa`.
+# local
+def xa_air_v_check_isa_dsts(dsts, fn_name, blk_name, src, errs):
+    if (dsts is None):
+        return errs
+    else:
+        ty = xa_air_v_dst_type(head(dsts))
+        e1 = (
+            errs
+            if al_truthy(xa_air_v_type_is_p(ty, "i64"))
+            else xa_air_v_push_err(errs, fn_name, blk_name, src, "l.isa destinations must have type i64")
+        )
+        return xa_air_v_check_isa_dsts(tail(dsts), fn_name, blk_name, src, e1)
+
+# Fail-closed AIR verifier check for privileged `l.isa` instructions (kind, arity, i64 types, and sysreg allowlist).
+def xa_air_v_check_isa_inst(inst, valtbl, fn_name, blk_name, errs):
+    attrs = xa_air_inst_attrs(inst)
+    args = xa_air_inst_args(inst)
+    dsts = xa_air_inst_dsts(inst)
+    src = xa_air_inst_src(inst)
+    ka = xa_air_v_get_attr(attrs, "isa")
+    kind = (tail(ka) if ((not (ka is None)) and stringp(tail(ka))) else None)
+    info = (None if (kind is None) else xa_air_isa_info(kind))
+    if (info is None):
+        return xa_air_v_push_err(errs, fn_name, blk_name, src, "l.isa requires valid (attr isa ...) kind")
+    else:
+        nargs = nth(1, info)
+        ndsts = nth(2, info)
+        sdir = nth(3, info)
+        e1 = (
+            errs
+            if al_num_eq(xa_list_len(args), nargs)
+            else xa_air_v_push_err(errs, fn_name, blk_name, src, ("l.isa wrong arg count for " + kind))
+        )
+        e2 = (
+            e1
+            if al_num_eq(xa_list_len(dsts), ndsts)
+            else xa_air_v_push_err(e1, fn_name, blk_name, src, ("l.isa wrong dst count for " + kind))
+        )
+        e3 = xa_air_v_check_isa_args(args, valtbl, fn_name, blk_name, src, e2)
+        e4 = xa_air_v_check_isa_dsts(dsts, fn_name, blk_name, src, e3)
+        sa = xa_air_v_get_attr(attrs, "sysreg")
+        if (sdir is None):
+            if (sa is None):
+                return e4
+            else:
+                return xa_air_v_push_err(e4, fn_name, blk_name, src, ("l.isa unexpected sysreg attr for " + kind))
+        else:
+            sname = (tail(sa) if ((not (sa is None)) and stringp(tail(sa))) else None)
+            sinfo = (None if (sname is None) else xa_air_a64_sysreg_info(sname))
+            if (sinfo is None):
+                return xa_air_v_push_err(e4, fn_name, blk_name, src, "l.isa unknown or disallowed AArch64 sysreg")
+            elif (al_equal(sdir, "r") and al_equal(nth(1, sinfo), "wo")):
+                return xa_air_v_push_err(e4, fn_name, blk_name, src, ("l.isa cannot read write-only sysreg " + sname))
+            elif (al_equal(sdir, "w") and al_equal(nth(1, sinfo), "ro")):
+                return xa_air_v_push_err(e4, fn_name, blk_name, src, ("l.isa cannot write read-only sysreg " + sname))
+            else:
+                return e4
 

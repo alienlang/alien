@@ -1,0 +1,83 @@
+;;; audio_rt.kernels_w1 -- the four Wave 1 certified kernels built through audio_rt.graph and audio_rt.lower
+;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 9, 10.1, and 12). Pure.
+;;; 1. `adsp_w1_gain_mix`: stereo two-bus gain and mix (4 in -> 2 out).
+;;; 2. `adsp_w1_biquad8` (W1): stereo 8-section TDF-II biquad cascade (2 in -> 2 out, 40-coeff partial bank
+;;;    with 64-frame dual-instance crossfade and 64-frame input-history warm-up).
+;;; 3. `adsp_w2_svf16` (W2): bank of 16 topology-preserving SVFs lane-packed into 4 x f32x4 (1 in -> 1 out).
+;;; 4. `adsp_w1_delay`: stereo 4096-sample linear-interpolated feedback delay line (2 in -> 2 out, delay [1, 4096]).
+;;; Per-kernel Lean 4 certificates cover the `fused` profile checked into `AdspCertificates.lean`.
+(module audio_rt.kernels_w1
+  (export
+    w1-gain-mix-graph w1-biquad8-graph w2-svf16-graph w1-delay-graph
+    w1-gain-mix w1-biquad8 w2-svf16 w1-delay
+    wave1-certified-programs)
+
+  (import result :as res)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.graph :as gr)
+  (import audio_rt.lower :as lw)
+
+  ;; Unwrap a lowered Wave 1 kernel (raises only on an internal bug in the static kernel definitions).
+  (def- must-lower ((g gr/Graph)) -> sc/Program
+    (match (lw/lower-graph g)
+      ((res/Ok p) p)
+      ((res/Err m) (error (cat "audio_rt.kernels_w1: " m)))))
+
+  ;; Repeat a 5-coefficient biquad section `n` times.
+  (def- rep-sec ((sec (list f64)) (n i64) (acc (list f64))) -> (list f64)
+    (if (fx<= n 0) acc (rep-sec sec (fx- n 1) (append acc sec))))
+
+  ;; Graph of `adsp_w1_gain_mix`: two stereo gain nodes summed into one stereo mix node.
+  (def w1-gain-mix-graph ((fused bool)) -> gr/Graph
+    (let* ((params (list (gr/make-gparam 0 "gain_a" 0.0 2.0 1.0 0.0)
+                         (gr/make-gparam 1 "gain_b" 0.0 2.0 0.5 0.0)))
+           (n0 (gr/make-gnode 0 "gain_a" (gr/NGain 2 0) (list (gr/GIn 0) (gr/GIn 1))))
+           (n1 (gr/make-gnode 1 "gain_b" (gr/NGain 2 1) (list (gr/GIn 2) (gr/GIn 3))))
+           (n2 (gr/make-gnode 2 "mix" (gr/NMix 2 2)
+                              (list (gr/GNodePort 0 0) (gr/GNodePort 0 1) (gr/GNodePort 1 0) (gr/GNodePort 1 1)))))
+      (gr/make-graph "adsp_w1_gain_mix" 128 4 2 (list 44100 48000 96000) 6 16 8 fused 16384
+                     params nil (list n0 n1 n2) (list (gr/GNodePort 2 0) (gr/GNodePort 2 1)))))
+
+  ;; Graph of `adsp_w1_biquad8` (W1): stereo 8-section TDF-II biquad cascade with 64-frame dual-instance
+  ;; crossfade and 64-frame input-history warm-up (48 kHz gentle 2 kHz lowpass default).
+  (def w1-biquad8-graph ((fused bool)) -> gr/Graph
+    (let* ((lp-sec (list 0.015505288 0.031010576 0.015505288 -1.6299355 0.69195665))
+           (defs (rep-sec lp-sec 8 nil))
+           (banks (list (gr/make-gbank 0 "eq8" 8 t 100.0 0.001 defs 64 64)))
+           (n0 (gr/make-gnode 0 "bq8" (gr/NBiquad 2 8 0) (list (gr/GIn 0) (gr/GIn 1)))))
+      (gr/make-graph "adsp_w1_biquad8" 128 2 2 (list 44100 48000 96000) 6 16 8 fused 393216
+                     nil banks (list n0) (list (gr/GNodePort 0 0) (gr/GNodePort 0 1)))))
+
+  ;; Graph of `adsp_w2_svf16` (W2): bank of 16 parallel TPT SVFs lane-packed into 4 x f32x4.
+  (def w2-svf16-graph ((fused bool)) -> gr/Graph
+    (let* ((params (list (gr/make-gparam 0 "cutoff_g" 0.005 1.5 0.15 0.0)
+                         (gr/make-gparam 1 "damp_k" 0.1 4.0 1.4142135 0.0)))
+           (scales (list 0.25 0.3125 0.375 0.4375 0.5 0.5625 0.625 0.6875
+                         0.75 0.875 1.0 1.125 1.25 1.5 1.75 2.0))
+           (n0 (gr/make-gnode 0 "svf16" (gr/NSvf 16 0 1 (gr/SvfLP) scales) (list (gr/GIn 0)))))
+      (gr/make-graph "adsp_w2_svf16" 128 1 1 (list 44100 48000 96000) 6 16 8 fused 65536
+                     params nil (list n0) (list (gr/GNodePort 0 0)))))
+
+  ;; Graph of `adsp_w1_delay`: stereo 4096-sample linear-interpolated feedback delay line.
+  (def w1-delay-graph ((fused bool)) -> gr/Graph
+    (let* ((params (list (gr/make-gparam 0 "delay_samples" 1.0 4096.0 256.5 0.0)
+                         (gr/make-gparam 1 "feedback" -0.95 0.95 0.45 1.0)))
+           (n0 (gr/make-gnode 0 "dly" (gr/NDelayFrac 2 4096 0 1) (list (gr/GIn 0) (gr/GIn 1)))))
+      (gr/make-graph "adsp_w1_delay" 128 2 2 (list 44100 48000 96000) 6 16 8 fused 32768
+                     params nil (list n0) (list (gr/GNodePort 0 0) (gr/GNodePort 0 1)))))
+
+  ;; Lowered and validated `adsp_w1_gain_mix` Program.
+  (def w1-gain-mix ((fused bool)) -> sc/Program (must-lower (w1-gain-mix-graph fused)))
+
+  ;; Lowered and validated `adsp_w1_biquad8` Program (W1).
+  (def w1-biquad8 ((fused bool)) -> sc/Program (must-lower (w1-biquad8-graph fused)))
+
+  ;; Lowered and validated `adsp_w2_svf16` Program (W2).
+  (def w2-svf16 ((fused bool)) -> sc/Program (must-lower (w2-svf16-graph fused)))
+
+  ;; Lowered and validated `adsp_w1_delay` Program.
+  (def w1-delay ((fused bool)) -> sc/Program (must-lower (w1-delay-graph fused)))
+
+  ;; The four checked-in Wave 1 certified kernels (in canonical order for Lean certificate emission).
+  (def wave1-certified-programs () -> (list sc/Program)
+    (list (w1-gain-mix t) (w1-biquad8 t) (w2-svf16 t) (w1-delay t))))

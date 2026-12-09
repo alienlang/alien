@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 210 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 213 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2707,9 +2707,9 @@ def xa_ta_collect_sd_loop(forms, acc):
             hn = string_downcase(str(head(f)))
             if (al_equal(hn, "struct") or al_equal(hn, "defstruct") or al_equal(hn, "data")):
                 hinfo = xa_parse_type_hdr(nth(1, f), ("Data error" if al_equal(hn, "data") else "Struct error"))
-                return xa_ta_collect_sd_loop(tail(forms), xa_avl_put(nth(0, hinfo), nth(1, hinfo), acc))
+                return xa_ta_collect_sd_loop(tail(forms), xa_ta_sd_mark_nt(nth(0, hinfo), xa_nt_carrier_p(f), xa_avl_put(nth(0, hinfo), nth(1, hinfo), acc)))
             elif al_truthy(xa_nt_meta_form_p(f)):
-                return xa_ta_collect_sd_loop(tail(forms), xa_avl_put(nth(1, f), nth(2, f), acc))
+                return xa_ta_collect_sd_loop(tail(forms), xa_ta_sd_mark_nt(nth(1, f), True, xa_avl_put(nth(1, f), nth(2, f), acc)))
             elif (al_equal(hn, "__xa_struct_meta") or al_equal(hn, "__xa_data_meta")):
                 nt = (nth(4, f) if (pairp(tail(tail(tail(tail(f))))) and numberp(nth(4, f))) else 0)
                 return xa_ta_collect_sd_loop(tail(forms), xa_avl_put(nth(1, f), nt, acc))
@@ -2717,6 +2717,14 @@ def xa_ta_collect_sd_loop(forms, acc):
                 return xa_ta_collect_sd_loop(tail(forms), acc)
         else:
             return xa_ta_collect_sd_loop(tail(forms), acc)
+
+# Adds newtype name `nm` (when `nt-p`, for a carrier struct or a newtype record) to the reserved ` ?nts` name set of
+# `sdmap`, which tells `xa-ta-rw-type` a newtype from a declared struct; `xa-ta-put-decls` skips the key.
+def xa_ta_sd_mark_nt(nm, nt_p, sdmap):
+    if al_truthy(nt_p):
+        return xa_avl_put(" ?nts", xa_avl_put(nm, True, xa_sb_get_val(" ?nts", sdmap)), sdmap)
+    else:
+        return sdmap
 
 # Validates that a `__xa_type_meta` type-parameter list is a proper list of distinct non-reserved strings.
 # An `!e` entry is an EFFECT parameter and is accepted under the same rules a `(type (Handler !e) ...)`
@@ -3034,7 +3042,42 @@ def xa_ta_chk_size(etgt, lim):
 def xa_ta_rw_type(texpr, submap, sdmap, tamap, tlim):
     et = xa_ta_exp_eval(texpr, submap, None, sdmap, tamap, None, (0 - tlim))
     _n = xa_ta_chk_size(et, tlim)
-    return et
+    nts = xa_sb_get_val(" ?nts", sdmap)
+    if (nts is None):
+        return et
+    else:
+        return xa_ta_unwrap_nt(et, submap, nts)
+
+# Gives back the nominal `N` for every `(struct N)` reference the expansion wrote for a newtype `N` of the name set
+# `nts`, unless a type variable of `submap` shadows `N` (there the reference keeps the newtype apart from the variable):
+# an alias naming a newtype stands for the newtype, as the bare name does, and not for its carrier struct.
+def xa_ta_unwrap_nt(ty, submap, nts):
+    if (pairp(ty) is None):
+        return ty
+    elif (symbolp(head(ty)) and al_equal(str(head(ty)), "quote")):
+        return ty
+    elif (symbolp(head(ty)) and
+        al_equal(string_downcase(str(head(ty))), "struct") and
+        pairp(tail(ty)) and
+        (tail(tail(ty)) is None) and
+        symbolp(nth(1, ty)) and
+        (not (nth(1, ty) is None))):
+        low = string_downcase(str(nth(1, ty)))
+        if (al_truthy(xa_sb_has_p(low, nts)) and (xa_avl_get(low, submap) is None)):
+            return nth(1, ty)
+        else:
+            return ty
+    else:
+        return xa_ta_unwrap_nt_list(ty, submap, nts, None)
+
+# Spine walk of `xa-ta-unwrap-nt`, preserving a dotted tail.
+def xa_ta_unwrap_nt_list(xs, submap, nts, acc):
+    if (xs is None):
+        return reverse(acc)
+    elif (pairp(xs) is None):
+        return xa_rev_prepend(acc, xs)
+    else:
+        return xa_ta_unwrap_nt_list(tail(xs), submap, nts, cons(xa_ta_unwrap_nt(head(xs), submap, nts), acc))
 
 # Validates a fully expanded type-alias target expression against declared types and the alias's own `tpset`.
 def xa_ta_check_target(etgt, declstbl, tpset):
@@ -3517,6 +3560,8 @@ def xa_ta_rw_data_vars(vars, submap, sdmap, tamap, tlim, acc):
 def xa_ta_put_decls(ks, src, ista, stbl):
     if (ks is None):
         return stbl
+    elif al_equal(head(ks), " ?nts"):
+        return xa_ta_put_decls(tail(ks), src, ista, stbl)
     else:
         k = head(ks)
         v = tail(xa_avl_get(k, src))

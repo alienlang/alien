@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 103 fns, 0 structs | 13 effectful]
+// [Alien pure view (ts) | 112 fns, 0 structs | 13 effectful]
 // effects: sys-exec=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1493,9 +1493,9 @@ export function xavBuildMaskMapLoop<K, V>(xs: readonly K[], mask: V, m: Readonly
 }
 
 /**
- * Identifies the runtime calls whose result stays raw in rax: the checked signed integer unboxers and the 0/1
+ * Identifies the runtime calls whose result stays raw in rax: the checked signed integer unboxers, the 0/1
  * in-place probes the inline FBIP fast paths call (`rt_w1d_in_nursery`, `rt_w1d_strbuf_writable`,
- * `rt_w1d_vec_writable`; x86-64 normally expands the first and last inline, but a real call stays raw).
+ * `rt_w1d_vec_writable`), and the raw-pointer vector scratch helpers (which return their `rdi` frame buffer in `rax`).
  */
 export function xavRtI64UnboxP(tgt: unknown): unknown {
   return (
@@ -1504,7 +1504,10 @@ export function xavRtI64UnboxP(tgt: unknown): unknown {
       al_equal(tgt, "rt_val_to_raw_i64") ||
       (
         al_equal(tgt, "rt_w1d_in_nursery") ||
-        (al_equal(tgt, "rt_w1d_strbuf_writable") || al_equal(tgt, "rt_w1d_vec_writable"))
+        (
+          al_equal(tgt, "rt_w1d_strbuf_writable") ||
+          (al_equal(tgt, "rt_w1d_vec_writable") || al_bool((xavAmirVecScratchSize(tgt) > 0n)))
+        )
       )
     )
   );
@@ -1593,13 +1596,21 @@ export function xavRtStrictNoallocSet(): XaiStrSet {
     "rt_b_bytes_byte",
     "rt_b_bytes_find_non_ascii",
     "rt_b_bytes_find_byte_in",
+    "rt_b_crc32_ieee_str",
+    "rt_b_crc32_ieee_u8_vec",
+    "rt_b_adler32_update",
+    "rt_b_adler32_combine",
     "rt_b_bytes_find_json_special",
     "rt_b_bytes_skip_json_ws",
+    "rt_b_bytes_find_html_special",
     "rt_w1d_strbuf_writable",
     "rt_w1d_in_nursery",
     "rt_w1d_vec_writable",
     "rt_b_i32_vec_ref",
     "rt_b_u8_vec_ref",
+    "rt_b_u8_vec_u16_at",
+    "rt_b_u8_vec_u32_at",
+    "rt_b_u8_vec_u56_at",
     "rt_b_u8_vec_find",
     "rt_b_u8_vec_sum",
     "rt_b_nth",
@@ -1630,6 +1641,7 @@ export function xavRtStrictNoallocSet(): XaiStrSet {
     "rt_ryu_ent_mv",
     "rt_slice_chk",
     "rt_sha256_blocks_shani",
+    "rt_sha1_blocks_shani",
     "rt_ffi_find_json_special",
     "rt_ffi_skip_json_ws",
     "rt_ffi_span_eq",
@@ -1839,6 +1851,9 @@ export function xavRtXmmPreserveSet(): XaiStrSet {
     "rt_b_u8_vec_make",
     "rt_b_u8_vec_from_list",
     "rt_b_u8_vec_ref",
+    "rt_b_u8_vec_u16_at",
+    "rt_b_u8_vec_u32_at",
+    "rt_b_u8_vec_u56_at",
     "rt_b_u8_vec_set",
     "rt_fbip_u8_vec_set",
     "rt_b_u8_vec_sum",
@@ -2076,6 +2091,8 @@ export function xavCallClobberMasks(lbl: unknown, rtTbls: readonly unknown[], fn
     return [4038n, 1n, 0n, 0n];
   } else if (xmmPart.has(lbl)) {
     return [4038n, 1n, (xmmPart.get(lbl) ?? null), 0n];
+  } else if ((xavAmirVecScratchSize(lbl) > 0n)) {
+    return [4038n, 65537n, 65535n, 0n];
   } else {
     return [4038n, 1n, 65535n, 0n];
   }
@@ -2100,6 +2117,63 @@ export function xavI64OkP(x: unknown): boolean {
       (al_bool((x >= -9223372036854775808n)) && al_bool((x <= 18446744073709551615n)))
     )
   );
+}
+
+/** Check exact arity and register/immediate classes for the W13-D numeric MIR forms. */
+export function xavCheckFpxInst(ins: unknown, fnName: string, idx: bigint, op: bigint, alen: bigint): string | null {
+  const s = xavI2(ins);
+  const u = xavI3(ins);
+  const ok = (
+    al_truthy(xavRegOkP(xavI1(ins)))
+      ? (() => {
+        switch (op) {
+          case 215n:
+          case 216n:
+          {
+            return ((alen === 4n) ? (al_truthy(xavRegOkP(s)) ? xavRegOkP(u) : null) : null);
+          }
+          case 220n:
+          {
+            return (
+              (alen === 3n)
+                ? (al_truthy(fixnump(s)) ? (al_bool((s >= 0n)) && al_bool((s <= 255n))) : null)
+                : null
+            );
+          }
+          case 221n:
+          case 223n:
+          {
+            return (
+              (alen === 4n)
+                ? (
+                  al_truthy(xavRegOkP(s))
+                    ? (al_truthy(fixnump(u)) ? (al_bool((u >= 0n)) && al_bool((u <= 255n))) : null)
+                    : null
+                )
+                : null
+            );
+          }
+          case 226n:
+          {
+            return (
+              (alen === 4n)
+                ? (al_truthy(xavRegOkP(s)) ? (al_truthy(fixnump(u)) ? al_bool((u === 0n)) : null) : null)
+                : null
+            );
+          }
+          default:
+          {
+            return ((alen === 3n) ? xavRegOkP(s) : null);
+          }
+        }
+      })()
+      : null
+  );
+  if (al_truthy(ok)) {
+    return null;
+  } else {
+    return (fnName + "@" + al_str(idx) + ": invalid numeric SIMD operand in op " + al_str(op));
+  }
 }
 
 /** Check that a branch, call, or RIP-relative label operand is a non-empty string or numeric ID. */
@@ -2348,6 +2422,9 @@ function xavCheckInstOperands(ins: unknown, fnName: string, idx: bigint, op: unk
     case 67n:
     case 138n:
     case 207n:
+    case 235n:
+    case 236n:
+    case 238n:
     {
       if (((alen === 2n) && al_truthy(xavRegOkP(xavI1(ins))))) {
         return null;
@@ -2375,6 +2452,15 @@ function xavCheckInstOperands(ins: unknown, fnName: string, idx: bigint, op: unk
     case 103n:
     case 104n:
     case 105n:
+    case 227n:
+    case 228n:
+    case 229n:
+    case 230n:
+    case 231n:
+    case 232n:
+    case 233n:
+    case 234n:
+    case 237n:
     {
       if ((alen === 1n)) {
         return null;
@@ -2534,7 +2620,8 @@ function xavCheckInstOperandsB(ins: unknown, fnName: string, idx: bigint, op: un
     case 130n:
     case 131n:
     {
-      if (((alen === 4n) &&
+      if ((((alen === 4n) ||
+          ((alen === 5n) && ((op === 110n) || (op === 125n)) && al_equal(nth(4n, ins), 0n))) &&
         al_truthy(xavRegOkP(nth(1n, ins))) &&
         al_truthy(xavRegOkP(nth(2n, ins))) &&
         al_truthy(xavRegOkP(nth(3n, ins))))) {
@@ -2623,10 +2710,26 @@ function xavInstNeedsUbndP(ins: readonly unknown[], op: bigint): boolean {
     return al_equal(xavI1(ins), 216n);
   } else if ((((op === 5n) || (op === 6n)) && pairp(tail(ins)) && pairp(tail(tail(ins))))) {
     const tgt = xavI2(ins);
-    return (stringp(tgt) ? (al_equal(tgt, "rt_call_clo") ? true : xavRtVariadicNameP(tgt)) : null);
+    return (
+      stringp(tgt)
+        ? (
+          al_equal(tgt, "rt_call_clo")
+            ? true
+            : (al_equal(tgt, "rt_f16_widen_v") ? true : xavRtVariadicNameP(tgt))
+        )
+        : null
+    );
   } else if ((((op === 7n) || (op === 8n) || (op === 9n)) && pairp(tail(ins)))) {
     const tgt = xavI1(ins);
-    return (stringp(tgt) ? (al_equal(tgt, "rt_call_clo") ? true : xavRtVariadicNameP(tgt)) : null);
+    return (
+      stringp(tgt)
+        ? (
+          al_equal(tgt, "rt_call_clo")
+            ? true
+            : (al_equal(tgt, "rt_f16_widen_v") ? true : xavRtVariadicNameP(tgt))
+        )
+        : null
+    );
   } else {
     return null;
   }
@@ -2634,11 +2737,13 @@ function xavInstNeedsUbndP(ins: readonly unknown[], op: bigint): boolean {
 
 /**
  * True when MIR instruction `ins` (opcode `op`) can read `cd.ptr60` or distinguish `'nfx` from `'nfx-nil`
- * (`and-rr`, non-tag `and-ri`, lock RMW, GPR->XMM, XMM/YMM loads, `mov-ripr`, writable-TC `mov-gsr`, or `'tcb` base load `gs:[0]`).
+ * (`cmp-ri`, whose `r != 7` edge clears a nil-only `nfx` (xav-nonnil-guard-edge), `and-rr`, non-tag `and-ri`, lock RMW,
+ * GPR->XMM, XMM/YMM loads, `mov-ripr`, writable-TC `mov-gsr`, or `'tcb` base load `gs:[0]`).
  */
 // local
 function xavInstNeedsPtr60P(ins: readonly unknown[], op: bigint): boolean {
   switch (op) {
+    case 10n:
     case 17n:
     case 26n:
     case 72n:
@@ -2924,6 +3029,262 @@ export function xavBlockSuccs(b: bigint, nb: bigint, bmap: XaiBlkVec, imap: XaiI
     } else {
       return [fall, null, null];
     }
+  }
+}
+
+/**
+ * Rows `(KEY PRED (add EDGE ...) (remove EDGE ...))`: KEY an AIR-L op or terminator, or `(fn KIND)` for a
+ * function-level emission owned by no occurrence; PRED names the backend predicate under which the row applies.
+ */
+export function xavX64LowerEdges(): readonly unknown[] {
+  return [
+    ["l.sdiv", sym("always"), [sym("add"), [sym("call"), "rt_div_zero"]], [sym("remove")]],
+    ["l.udiv", sym("always"), [sym("add"), [sym("call"), "rt_div_zero"]], [sym("remove")]],
+    ["l.srem", sym("always"), [sym("add"), [sym("call"), "rt_div_zero"]], [sym("remove")]],
+    ["l.urem", sym("always"), [sym("add"), [sym("call"), "rt_div_zero"]], [sym("remove")]],
+    ["l.alloc", sym("always"), [sym("add"), [sym("call"), "rt_alloc"]], [sym("remove")]],
+    [
+      "l.alloc.fill",
+      sym("always"),
+      [sym("add"), [sym("call"), "rt_alloc"], [sym("call"), "rt_rem_slot"]],
+      [sym("remove")]
+    ],
+    ["l.store.wb", sym("always"), [sym("add"), [sym("call"), "rt_rem_slot"]], [sym("remove")]],
+    [
+      "h.clo.new",
+      sym("always"),
+      [sym("add"), [sym("call"), "rt_alloc_clo"], [sym("call"), "rt_rem_slot"]],
+      [sym("remove")]
+    ],
+    ["call.clo", sym("always"), [sym("add"), [sym("call"), "rt_call_clo"]], [sym("remove")]],
+    ["h.mv.call", sym("always"), [sym("add"), [sym("call"), "rt_call_clo"]], [sym("remove")]],
+    ["h.arena.enter", sym("always"), [sym("add"), [sym("call"), "rt_arena_enter"]], [sym("remove")]],
+    ["h.arena.exit", sym("one-value"), [sym("add"), [sym("call"), "rt_arena_exit"]], [sym("remove")]],
+    [
+      "h.arena.exit",
+      sym("multi-value"),
+      [sym("add"), [sym("call"), "rt_arena_exit_mv"]],
+      [sym("remove")]
+    ],
+    ["h.catch.enter", sym("always"), [sym("add"), [sym("call"), "rt_err_catch_depth"]], [sym("remove")]],
+    [
+      "call.rt",
+      sym("rt-in-nursery-1x1"),
+      [sym("add")],
+      [sym("remove"), [sym("call"), "rt_w1d_in_nursery"]]
+    ],
+    [
+      "call.rt",
+      sym("rt-vec-writable-1x1"),
+      [sym("add")],
+      [sym("remove"), [sym("call"), "rt_w1d_vec_writable"]]
+    ],
+    [
+      "br",
+      sym("fused-writable-probe"),
+      [sym("add")],
+      [sym("remove"), [sym("call"), "rt_w1d_in_nursery"], [sym("call"), "rt_w1d_vec_writable"]]
+    ],
+    ["tailcall.clo", sym("unguarded"), [sym("add"), [sym("call"), "rt_call_clo"]], [sym("remove")]],
+    [
+      "tailcall.clo",
+      sym("guarded"),
+      [
+        sym("add"),
+        [sym("call"), "rt_call_clo"],
+        [sym("tail"), "rt_tail_guard"],
+        [sym("call"), "rt_tail_guard_chk"]
+      ],
+      [sym("remove")]
+    ],
+    ["tailcall", sym("self-unguarded"), [sym("add")], [sym("remove"), [sym("tail"), "F"]]],
+    [
+      "tailcall",
+      sym("guarded"),
+      [sym("add"), [sym("addr"), "F"], [sym("tail"), "rt_tail_guard"]],
+      [sym("remove"), [sym("tail"), "F"]]
+    ],
+    ["tailcall.u", sym("self-unguarded"), [sym("add")], [sym("remove"), [sym("tail"), "F"]]],
+    [
+      "tailcall.u",
+      sym("guarded"),
+      [sym("add"), [sym("addr"), "F"], [sym("tail"), "rt_tail_guard"]],
+      [sym("remove"), [sym("tail"), "F"]]
+    ],
+    ["tailcall.rt", sym("self-unguarded"), [sym("add")], [sym("remove"), [sym("tail"), "F"]]],
+    [
+      "tailcall.rt",
+      sym("guarded"),
+      [sym("add"), [sym("addr"), "F"], [sym("tail"), "rt_tail_guard"]],
+      [sym("remove"), [sym("tail"), "F"]]
+    ],
+    [
+      "tailcall.rt",
+      sym("variadic"),
+      [sym("add"), [sym("call"), "F"], [sym("call"), "rt_tail_guard_chk"]],
+      [sym("remove"), [sym("tail"), "F"]]
+    ],
+    ["trap", sym("type"), [sym("add"), [sym("call"), "rt_err_type"]], [sym("remove")]],
+    ["trap", sym("pair"), [sym("add"), [sym("call"), "rt_err_pair"]], [sym("remove")]],
+    ["trap", sym("int"), [sym("add"), [sym("call"), "rt_err_not_num"]], [sym("remove")]],
+    ["trap", sym("i64"), [sym("add"), [sym("call"), "rt_err_i64_val"]], [sym("remove")]],
+    ["trap", sym("bounds"), [sym("add"), [sym("call"), "rt_prim_oob"]], [sym("remove")]],
+    ["trap", sym("arity"), [sym("add"), [sym("call"), "rt_err_arity"]], [sym("remove")]],
+    ["trap", sym("overflow"), [sym("add"), [sym("call"), "rt_err_i64raw_ovf"]], [sym("remove")]],
+    ["trap", sym("cap"), [sym("add"), [sym("call"), "rt_sb_cap_err"]], [sym("remove")]],
+    ["trap", sym("stack"), [sym("add"), [sym("call"), "rt_sb_stack_err"]], [sym("remove")]],
+    ["trap", sym("fuel"), [sym("add"), [sym("call"), "rt_sandbox_fuel_err"]], [sym("remove")]],
+    ["trap", sym("oom"), [sym("add"), [sym("call"), "rt_gc_oom"]], [sym("remove")]],
+    ["trap", sym("user"), [sym("add"), [sym("call"), "rt_b_error"]], [sym("remove")]],
+    ["unreachable", sym("always"), [sym("add"), [sym("call"), "rt_err_type"]], [sym("remove")]],
+    ["h.catch-ret", sym("values-0-1"), [sym("add"), [sym("tail"), "rt_unwind_return"]], [sym("remove")]],
+    [
+      "h.catch-ret",
+      sym("values-n"),
+      [sym("add"), [sym("cjmp"), "rt_unwind_return"], [sym("call"), "rt_arena_unwind_to"]],
+      [sym("remove")]
+    ],
+    [
+      [sym("fn"), sym("prologue")],
+      sym("stack-guard"),
+      [sym("add"), [sym("cjmp"), "rt_sb_stack_err"]],
+      [sym("remove")]
+    ],
+    [
+      [sym("fn"), sym("prologue")],
+      sym("frame-above-i32"),
+      [sym("add"), [sym("tail"), "rt_sb_stack_err"]],
+      [sym("remove")]
+    ],
+    [
+      [sym("fn"), sym("prologue")],
+      sym("sandbox-fuel"),
+      [sym("add"), [sym("cjmp"), "rt_sandbox_fuel_err"]],
+      [sym("remove")]
+    ],
+    [
+      [sym("fn"), sym("loop-header")],
+      sym("sandbox-fuel-frameless"),
+      [sym("add"), [sym("cjmp"), "rt_sandbox_fuel_err"]],
+      [sym("remove")]
+    ],
+    [
+      [sym("fn"), sym("loop-header")],
+      sym("sandbox-fuel-framed"),
+      [sym("add"), [sym("call"), "rt_sandbox_fuel_err"]],
+      [sym("remove")]
+    ]
+  ];
+}
+
+/**
+ * Runtime names the x86-64 selectors only compare and never emit as an edge: the syscall name table, the `nogc` /
+ * `nhr` whitelists, the noreturn-label predicate, the stack-guard matcher, name-prefix tests and the JIT-only init.
+ */
+export function xavX64LowerEdgeNonEdges(): readonly unknown[] {
+  return [
+    "rt_sigaction",
+    "rt_err_",
+    "rt_arena_",
+    "rt_fatal_str",
+    "rt_prim_oob_val",
+    "rt_map_get_str_range",
+    "rt_ffi_memset",
+    "rt_equal_bool",
+    "rt_b_recv_stash_put",
+    "rt_b_map_has_sym_raw",
+    "rt_b_map_has_raw",
+    "rt_b_map_has",
+    "rt_b_map_get_sym_raw",
+    "rt_b_map_get_raw",
+    "rt_b_map_get",
+    "rt_b_fx_sub",
+    "rt_b_fx_mul",
+    "rt_b_fx_mod",
+    "rt_b_fx_div",
+    "rt_b_fx_add",
+    "rt_b_equal",
+    "rt_w1d_strbuf_writable",
+    "rt_w2s_jit_init_freeze",
+    "rt_sha1_blocks_shani"
+  ];
+}
+
+/** RW data words the lowering reads RIP-relative (CPU feature flags): data references, never code-item edges. */
+export function xavX64LowerEdgeDataSyms(): readonly unknown[] {
+  return ["rt_has_fsgsbase", "rt_has_avx2_fma", "rt_has_f16c"];
+}
+
+/** True for a well-formed edge `(KIND CALLEE)` of the lowering edge table. */
+// local
+function xavX64EdgeOkP(e: unknown): boolean {
+  return (
+    pairp(e) &&
+    (
+      al_bool((xavListLen(e) === 2n)) &&
+      (
+        stringp(nth(1n, e)) &&
+        (
+          al_eq(head(e), sym("call")) ||
+          (al_eq(head(e), sym("tail")) || (al_eq(head(e), sym("cjmp")) || al_eq(head(e), sym("addr"))))
+        )
+      )
+    )
+  );
+}
+
+/** True when every element of `es` is a well-formed edge. */
+// local
+function xavX64EdgesOkP(es: unknown): boolean {
+  if ((es === null)) {
+    return true;
+  } else if (al_truthy(xavX64EdgeOkP(head(es)))) {
+    return xavX64EdgesOkP(tail(es));
+  } else {
+    return null;
+  }
+}
+
+/** First malformed row of the lowering edge table as a diagnostic, or "" when every row is well formed. */
+export function xavX64LowerEdgesErr(rows: readonly unknown[]): string {
+  if ((rows === null)) {
+    return "";
+  } else {
+    const r = head(rows);
+    if ((pairp(r) &&
+      (xavListLen(r) === 4n) &&
+      (stringp(nth(0n, r)) || pairp(nth(0n, r))) &&
+      symbolp(nth(1n, r)) &&
+      pairp(nth(2n, r)) &&
+      al_eq(head(nth(2n, r)), sym("add")) &&
+      al_truthy(xavX64EdgesOkP(tail(nth(2n, r)))) &&
+      pairp(nth(3n, r)) &&
+      al_eq(head(nth(3n, r)), sym("remove")) &&
+      al_truthy(xavX64EdgesOkP(tail(nth(3n, r)))) &&
+      (pairp(tail(nth(2n, r))) || pairp(tail(nth(3n, r)))))) {
+      return xavX64LowerEdgesErr(tail(rows));
+    } else {
+      return ("malformed x86-64 lowering edge row: " + al_str(r));
+    }
+  }
+}
+
+/** Callee names of every edge in `es` onto `acc`. */
+// local
+function xavX64EdgeNames(es: unknown, acc: unknown): unknown {
+  if ((es === null)) {
+    return acc;
+  } else {
+    return xavX64EdgeNames(tail(es), cons(nth(1n, head(es)), acc));
+  }
+}
+
+/** Every runtime name the table accounts for (row add / remove callees, non-edges, data symbols), for the static scan. */
+export function xavX64LowerEdgeNames(rows: readonly unknown[], acc: unknown): readonly unknown[] {
+  if ((rows === null)) {
+    return append(acc, xavX64LowerEdgeNonEdges(), xavX64LowerEdgeDataSyms());
+  } else {
+    return xavX64LowerEdgeNames(tail(rows), xavX64EdgeNames(tail(nth(2n, head(rows))), xavX64EdgeNames(tail(nth(3n, head(rows))), acc)));
   }
 }
 

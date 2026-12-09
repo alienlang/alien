@@ -1223,8 +1223,13 @@ xa_air_l_finish_args_simple(Tag, Data, Vnames, Kstk, St) ->
         WantMv = al_nth(1, Data),
         xa_air_l_return([mv, Vnames], InTail, WantMv, Kstk, St);
         false -> case (Tag =:= 'prim-h') of
-            true -> R = xa_air_l_emit1("v", "val", al_nth(0, Data), xa_air_l_map_vars(Vnames, nil), St),
-            xa_air_l_return([ok, al_car(R)], al_nth(1, Data), al_nth(2, Data), Kstk, al_cdr(R));
+            true -> Op = al_nth(0, Data),
+            R = xa_air_l_emit1("v", "val", Op, xa_air_l_map_vars(Vnames, nil), St),
+            St1 = case (Op =:= "h.vec.new") of
+                true -> xa_vlin_sv_put_vs(al_car(R), 104, xa_list_len(Vnames), al_cdr(R));
+                false -> al_cdr(R)
+            end,
+            xa_air_l_return([ok, al_car(R)], al_nth(1, Data), al_nth(2, Data), Kstk, St1);
             false -> case (Tag =:= 'prim-pair2') of
                 true -> R1 = xa_air_l_emit1("v", "val", al_nth(0, Data), [[var, al_car(Vnames)]], St),
                 R2 = xa_air_l_emit1("v", "val", al_nth(1, Data), [[var, al_car(R1)]], al_cdr(R1)),
@@ -1514,8 +1519,14 @@ xa_air_l_finish_args_call_rt(Data, Vnames, Kstk, St) ->
                         false -> case al_truthy(xa_air_l_ffi_inline_p(RtName)) of
                             true -> R_1 = xa_air_l_emit_ffi_scalar(RtName, Vnames, St1),
                             xa_air_l_return([ok, al_car(R_1)], InTail, WantMv, Kstk, al_cdr(R_1));
-                            false -> R_2 = xa_air_l_emit1_attrs("r", "val", "call.rt", CallArgs, Attrs, St1),
-                            xa_air_l_return([ok, al_car(R_2)], InTail, WantMv, Kstk, al_cdr(R_2))
+                            false -> Svr = xa_vlin_sv_try_call_rt(RtName, Vnames, St1),
+                            case (not (Svr =:= nil orelse Svr =:= [])) of
+                                true -> xa_air_l_return([ok, al_car(Svr)], InTail, WantMv, Kstk, al_cdr(Svr));
+                                false ->
+                                    R_2 = xa_air_l_emit1_attrs("r", "val", "call.rt", CallArgs, Attrs, St1),
+                                    St2_2 = xa_vlin_sv_note_rt_res(RtName, Vnames, al_car(R_2), al_cdr(R_2)),
+                                    xa_air_l_return([ok, al_car(R_2)], InTail, WantMv, Kstk, St2_2)
+                            end
                         end
                     end
                 end
@@ -1558,7 +1569,10 @@ xa_air_l_finish_args_call_fn(Data, Vnames, Kstk, St) ->
     end,
     RtyOk = (CalleeRty =:= xa_air_l_rcc_cur_rty(St0)),
     Tg = xa_air_l_tail_retguard_kind(St0),
-    Bm = xa_bor_utbl_bmask(Fname, xa_air_l_nth_or_nil(xa_air_l_st_fbip(St0), 5)),
+    Bm = xa_bor_utbl_bmask(
+        xa_air_l_dual_root(Fname, xa_air_l_st_fnsigs(St0)),
+        xa_air_l_nth_or_nil(xa_air_l_st_fbip(St0), 5)
+    ),
     Battrs = case (Bm > 0) of
         true -> [["bmask", Bm]];
         false -> nil
@@ -1637,7 +1651,7 @@ xa_air_l_finish_args_call_fn(Data, Vnames, Kstk, St) ->
                                                 InTail,
                                                 WantMv,
                                                 Kstk,
-                                                xa_air_l_sacc_note(al_car(R_3), Rg0, al_cdr(R_3))
+                                                xa_vlin_sv_note_retguard(al_car(R_3), Rg0, xa_air_l_sacc_note(al_car(R_3), Rg0, al_cdr(R_3)))
                                             );
                                             false -> R_4 = xa_air_l_emit_mv(
                                                 "r",
@@ -3161,13 +3175,19 @@ xa_air_l_known_struct_map(Kst, Env, Acc) ->
             xa_air_l_known_struct_map(
                 al_cdr(Kst),
                 Env,
-                case (not is_list(Vh)) of
-                    true -> Acc;
-                    false -> case (Tag =:= st) of
-                        true -> xa_sb_put(xa_air_l_sacc_key(Vh), al_nth(2, It), Acc);
-                        false -> case (is_number(Tag) orelse (Tag =:= opt)) of
-                            true -> xa_sb_put(Vh, al_cons(Tag, al_nth(2, It)), Acc);
-                            false -> Acc
+                case (Tag =:= notc) of
+                    true -> xa_sb_put(" ?notc", true, Acc);
+                    false -> case (not is_list(Vh)) of
+                        true -> Acc;
+                        false -> case (Tag =:= st) of
+                            true -> xa_sb_put(xa_air_l_sacc_key(Vh), al_nth(2, It), Acc);
+                            false -> case (Tag =:= vs) of
+                                true -> xa_sb_put(xa_vlin_sv_vs_key(Vh), al_nth(2, It), Acc);
+                                false -> case (is_number(Tag) orelse (Tag =:= opt)) of
+                                    true -> xa_sb_put(Vh, al_cons(Tag, al_nth(2, It)), Acc);
+                                    false -> Acc
+                                end
+                            end
                         end
                     end
                 end

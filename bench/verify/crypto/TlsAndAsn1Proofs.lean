@@ -4,8 +4,7 @@
   Init-only Lean 4.36.0 (no Mathlib, no Lake, zero sorry, zero axiom, zero opaque).
 
   Provenance (split by section):
-  - Sections 1-3: [Hand-Modeled M4 Target Specification] per `docs/ALIEN-CRYPTO-DESIGN.md`
-    (Section 3.2 & Section 5). These sections formalize the M4 target security requirements;
+  - Sections 1-3: [Hand-Modeled M4 Target Specification] per `docs/CRYPTOGRAPHY.md`. These sections formalize the M4 target security requirements;
     they do NOT describe the currently shipped `lib/acr_tls*.aln` or `lib/acr_quic*.aln` code:
       * Fail-closed missing trust store: NOT YET IMPLEMENTED in shipped `lib/acr_tls.aln`
         (`acr-tls-connect` / `acr-https-*` with empty CA and empty pin currently accept any
@@ -70,7 +69,7 @@ namespace TlsAndAsn1Proofs
 -- ============================================================================
 -- Section 1 [M4 Target Spec]: TLS 1.3 Nonce Uniqueness, Single-Owner State & AEAD Limits
 -- (Not yet implemented in shipped `lib/acr_tls*.aln` / `lib/acr_grpc_tls.aln`;
---  models the M4 target specification in `docs/ALIEN-CRYPTO-DESIGN.md` Section 3.2 & 5.)
+--  models the single-owner epoch & record-limit design in `docs/CRYPTOGRAPHY.md`.)
 -- ============================================================================
 
 inductive TlsCipherSuite where

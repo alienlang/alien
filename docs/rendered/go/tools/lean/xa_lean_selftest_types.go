@@ -1,4 +1,5 @@
-// [Alien pure view (go) | 56 fns, 0 structs | 21 effectful]
+// [Alien pure view (go) | 63 fns, 0 structs | 25 effectful]
+// effects: spawn=1
 package alien
 
 // Alien semantics helpers used below
@@ -12,6 +13,7 @@ type AlPair struct {
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -132,6 +134,7 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -2603,255 +2606,199 @@ func xalStFinishT11Intnum(leanBin any, tmpDir any, prep any, resMap any, usePre 
 	}
 }
 
-// Runs all offline and Lean-kernel self-test suites sequentially using the precompiled AlienPrelude .olean (when Lean is present).
-// !caps: (!io !fs !exec !actors !try)
-func xalRunSelfTestSerial(leanBin any, tmpDir any) any {
-	preOk := func() any { if (leanBin == nil) { return true }; return xalStBuildPrelude(leanBin, tmpDir, 1, 1) }()
-	usePre := alAnd((!(leanBin == nil)), func() any { return preOk })
-	if (!alTruthy(preOk)) {
+// Register extractors once for both serial and parallel self-test runs, with expensive suites near the front.
+// local
+func xalStPreparers() [][]int64 {
+	return []any{
+		[]any{9},
+		[]any{8},
+		[]any{3},
+		[]any{12},
+		[]any{16},
+		[]any{19},
+		[]any{20},
+		[]any{21},
+		[]any{22},
+		[]any{26},
+		[]any{27},
+		[]any{30},
+		[]any{31},
+		[]any{32},
+		[]any{33},
+		[]any{34},
+		[]any{35},
+		[]any{36},
+		[]any{37},
+		[]any{15},
+		[]any{4},
+		[]any{7},
+		[]any{17},
+		[]any{6},
+		[]any{2},
+		[]any{5},
+		[]any{13},
+		[]any{18},
+		[]any{24},
+		[]any{25},
+		[]any{29},
+	}
+}
+
+// Keep all artifacts of a suite in its own directory under the run's private root.
+// local
+// !caps: !fs
+func xalStPrepareOne(job any, leanBin any, tmpDir string) []any {
+	id := alHead(job)
+	dir := alCat(tmpDir, "/suite", alStr(id))
+	pre := (!(leanBin == nil))
+	sysMkdir(dir)
+	__xar_case_k := id
+	switch __xar_case_k {
+	case 2:
+		return xalStPrepLive(leanBin, dir, pre)
+	case 3:
+		return xalStPrepTyped(leanBin, dir, pre)
+	case 4:
+		return xalStPrepContracts(leanBin, dir, pre)
+	case 5:
+		return xalStPrepAdt(leanBin, dir, pre)
+	case 6:
+		return xalStPrepDecreases(leanBin, dir, pre)
+	case 7:
+		return xalStPrepHardening(leanBin, dir, pre)
+	case 8:
+		return xalStPrepSprint234(leanBin, dir, pre)
+	case 9:
+		return xalStPrepModelFidelity(leanBin, dir, pre)
+	case 12:
+		return xalStPrepSoundness2(leanBin, dir, pre)
+	case 13:
+		return xalStPrepThread(leanBin, dir, pre)
+	case 15:
+		return xalStPrepWave2(leanBin, dir, pre)
+	case 16:
+		return xalStPrepTypesAudit(leanBin, dir, pre)
+	case 17:
+		return xalStPrepT7Types(leanBin, dir, pre)
+	case 18:
+		return xalStPrepR6(leanBin, dir, pre)
+	case 19:
+		return xalStPrepW8(leanBin, dir, pre)
+	case 20:
+		return xalStPrepT9aTypes(leanBin, dir, pre)
+	case 21:
+		return xalStPrepT9bTypes(leanBin, dir, pre)
+	case 22:
+		return xalStPrepT9cTraits(leanBin, dir, pre)
+	case 24:
+		return xalStPrepDepIfReq(leanBin, dir, pre)
+	case 25:
+		return xalStPrepScannerLiveBypasses(leanBin, dir, pre)
+	case 26:
+		return xalStPrepT11Intnum(leanBin, dir, pre)
+	case 27:
+		return xalStPrepT12(leanBin, dir, pre)
+	case 29:
+		return xalStPrepBytes(leanBin, dir, pre)
+	case 30:
+		return xalStPrepT14(leanBin, dir, pre)
+	case 31:
+		return xalStPrepT15(leanBin, dir, pre)
+	case 32:
+		return xalStPrepT18(leanBin, dir, pre)
+	case 33:
+		return xalStPrepT18a(leanBin, dir, pre)
+	case 34:
+		return xalStPrepT18b(leanBin, dir, pre)
+	case 35:
+		return xalStPrepT21(leanBin, dir, pre)
+	case 36:
+		return xalStPrepT21c(leanBin, dir, pre)
+	case 37:
+		return xalStPrepT21a(leanBin, dir, pre)
+	default:
+		panic(alCat("unknown extraction suite ", alStr(id)))
+	}
+}
+
+// Reply using the monitored kernel pool's protocol so a failed extractor cannot hang the coordinator.
+// local
+// !caps: (!actors !fs !try)
+func xalStPrepWorker(parent any, leanBin any, tmpDir any) any {
+	job := recv()
+	if (job == nil) {
 		return nil
 	} else {
-		k1 := xalStPurityReject()
-		k2 := xalStFinishLive(leanBin, tmpDir, xalStPrepLive(leanBin, tmpDir, usePre), nil, usePre)
-		k3 := xalStFinishTyped(leanBin, tmpDir, xalStPrepTyped(leanBin, tmpDir, usePre), nil, usePre)
-		k4 := xalStFinishContracts(leanBin, tmpDir, xalStPrepContracts(leanBin, tmpDir, usePre), nil, usePre)
-		k5 := xalStFinishAdt(leanBin, tmpDir, xalStPrepAdt(leanBin, tmpDir, usePre), nil, usePre)
-		k6 := xalStFinishDecreases(leanBin, tmpDir, xalStPrepDecreases(leanBin, tmpDir, usePre), nil, usePre)
-		k7 := xalStFinishHardening(leanBin, tmpDir, xalStPrepHardening(leanBin, tmpDir, usePre), nil, usePre)
-		k8 := xalStFinishSprint234(leanBin, tmpDir, xalStPrepSprint234(leanBin, tmpDir, usePre), nil, usePre)
-		k9 := xalStFinishModelFidelity(
-			leanBin,
-			tmpDir,
-			xalStPrepModelFidelity(leanBin, tmpDir, usePre),
-			nil,
-			usePre,
-		)
-		k10 := xalStReaderParity()
-		k11 := xalStBareCtorReject()
-		k12 := xalStFinishSoundness2(
-			leanBin,
-			tmpDir,
-			xalStPrepSoundness2(leanBin, tmpDir, usePre),
-			nil,
-			usePre,
-		)
-		k13 := xalStFinishThread(leanBin, tmpDir, xalStPrepThread(leanBin, tmpDir, usePre), nil, usePre)
-		k14 := xalStR5Soundness()
-		k15 := xalStFinishWave2(leanBin, tmpDir, xalStPrepWave2(leanBin, tmpDir, usePre), nil, usePre)
-		k16 := xalStFinishTypesAudit(
-			leanBin,
-			tmpDir,
-			xalStPrepTypesAudit(leanBin, tmpDir, usePre),
-			nil,
-			usePre,
-		)
-		k17 := xalStFinishT7Types(leanBin, tmpDir, xalStPrepT7Types(leanBin, tmpDir, usePre), nil, usePre)
-		k18 := xalStFinishR6(leanBin, tmpDir, xalStPrepR6(leanBin, tmpDir, usePre), nil, usePre)
-		k19 := xalStFinishW8(leanBin, tmpDir, xalStPrepW8(leanBin, tmpDir, usePre), nil, usePre)
-		k20 := xalStFinishT9aTypes(leanBin, tmpDir, xalStPrepT9aTypes(leanBin, tmpDir, usePre), nil, usePre)
-		k21 := xalStFinishT9bTypes(leanBin, tmpDir, xalStPrepT9bTypes(leanBin, tmpDir, usePre), nil, usePre)
-		k22 := xalStFinishT9cTraits(leanBin, tmpDir, xalStPrepT9cTraits(leanBin, tmpDir, usePre), nil, usePre)
-		k23 := xalStKernelTrustReject()
-		k24 := xalStFinishDepIfReq(leanBin, tmpDir, xalStPrepDepIfReq(leanBin, tmpDir, usePre), nil, usePre)
-		k25 := xalStFinishScannerLiveBypasses(
-			leanBin,
-			tmpDir,
-			xalStPrepScannerLiveBypasses(leanBin, tmpDir, usePre),
-			nil,
-			usePre,
-		)
-		k26 := xalStFinishT11Intnum(leanBin, tmpDir, xalStPrepT11Intnum(leanBin, tmpDir, usePre), nil, usePre)
-		k27 := xalStFinishT12(leanBin, tmpDir, xalStPrepT12(leanBin, tmpDir, usePre), nil, usePre)
-		k28 := xalStNativePrimReject()
-		k29 := xalStFinishBytes(leanBin, tmpDir, xalStPrepBytes(leanBin, tmpDir, usePre), nil, usePre)
-		k30 := xalStFinishT14(leanBin, tmpDir, xalStPrepT14(leanBin, tmpDir, usePre), nil, usePre)
-		k31 := xalStFinishT15(leanBin, tmpDir, xalStPrepT15(leanBin, tmpDir, usePre), nil, usePre)
-		k32 := xalStFinishT18(leanBin, tmpDir, xalStPrepT18(leanBin, tmpDir, usePre), nil, usePre)
-		k33 := xalStFinishT18a(leanBin, tmpDir, xalStPrepT18a(leanBin, tmpDir, usePre), nil, usePre)
-		k34 := xalStFinishT18b(leanBin, tmpDir, xalStPrepT18b(leanBin, tmpDir, usePre), nil, usePre)
-		k35 := xalStFinishT21(leanBin, tmpDir, xalStPrepT21(leanBin, tmpDir, usePre), nil, usePre)
-		k36 := xalStFinishT21c(leanBin, tmpDir, xalStPrepT21c(leanBin, tmpDir, usePre), nil, usePre)
-		k37 := xalStFinishT21a(leanBin, tmpDir, xalStPrepT21a(leanBin, tmpDir, usePre), nil, usePre)
-		return alAnd(
-			xalStCallgraphCycles(),
+		r := xaTry(
 			func() any {
-				return alAnd(
-					k1,
-					func() any {
-						return alAnd(
-							k2,
-							func() any {
-								return alAnd(
-									k3,
-									func() any {
-										return alAnd(
-											k4,
-											func() any {
-												return alAnd(
-													k5,
-													func() any {
-														return alAnd(
-															k6,
-															func() any {
-																return alAnd(
-																	k7,
-																	func() any {
-																		return alAnd(
-																			k8,
-																			func() any {
-																				return alAnd(
-																					k9,
-																					func() any {
-																						return alAnd(
-																							k10,
-																							func() any {
-																								return alAnd(
-																									k11,
-																									func() any {
-																										return alAnd(
-																											k12,
-																											func() any {
-																												return alAnd(
-																													k13,
-																													func() any {
-																														return alAnd(
-																															k14,
-																															func() any {
-																																return alAnd(
-																																	k15,
-																																	func() any {
-																																		return alAnd(
-																																			k16,
-																																			func() any {
-																																				return alAnd(
-																																					k17,
-																																					func() any {
-																																						return alAnd(
-																																							k18,
-																																							func() any {
-																																								return alAnd(
-																																									k19,
-																																									func() any {
-																																										return alAnd(
-																																											k20,
-																																											func() any {
-																																												return alAnd(
-																																													k21,
-																																													func() any {
-																																														return alAnd(
-																																															k22,
-																																															func() any {
-																																																return alAnd(
-																																																	k23,
-																																																	func() any {
-																																																		return alAnd(
-																																																			k24,
-																																																			func() any {
-																																																				return alAnd(
-																																																					k25,
-																																																					func() any {
-																																																						return alAnd(
-																																																							k26,
-																																																							func() any {
-																																																								return alAnd(
-																																																									k27,
-																																																									func() any {
-																																																										return alAnd(
-																																																											k28,
-																																																											func() any {
-																																																												return alAnd(
-																																																													k29,
-																																																													func() any {
-																																																														return alAnd(
-																																																															k30,
-																																																															func() any {
-																																																																return alAnd(
-																																																																	k31,
-																																																																	func() any {
-																																																																		return alAnd(
-																																																																			k32,
-																																																																			func() any {
-																																																																				return alAnd(
-																																																																					k33,
-																																																																					func() any {
-																																																																						return alAnd(
-																																																																							k34,
-																																																																							func() any {
-																																																																								return alAnd(k35, func() any { return alAnd(k36, func() any { return k37 }) })
-																																																																							},
-																																																																						)
-																																																																					},
-																																																																				)
-																																																																			},
-																																																																		)
-																																																																	},
-																																																																)
-																																																															},
-																																																														)
-																																																													},
-																																																												)
-																																																											},
-																																																										)
-																																																									},
-																																																								)
-																																																							},
-																																																						)
-																																																					},
-																																																				)
-																																																			},
-																																																		)
-																																																	},
-																																																)
-																																															},
-																																														)
-																																													},
-																																												)
-																																											},
-																																										)
-																																									},
-																																								)
-																																							},
-																																						)
-																																					},
-																																				)
-																																			},
-																																		)
-																																	},
-																																)
-																															},
-																														)
-																													},
-																												)
-																											},
-																										)
-																									},
-																								)
-																							},
-																						)
-																					},
-																				)
-																			},
-																		)
-																	},
-																)
-															},
-														)
-													},
-												)
-											},
-										)
-									},
-								)
-							},
-						)
-					},
-				)
+				return xalStPrepareOne(job, leanBin, tmpDir)
 			},
+		)
+		result := func() any { if alEq(alAt(r, 0), alSym("ok")) { return alAt(r, 1) }; return []any{-1, "", alStr(alAt(r, 1))} }()
+		send(parent, []any{self(), alHead(job), result})
+		return xalStPrepWorker(parent, leanBin, tmpDir)
+	}
+}
+
+// Start a bounded extraction pool using the shared crash-aware coordinator.
+// local
+// !caps: (!actors !fs !try)
+func xalStSpawnPrep(parent any, leanBin any, tmpDir any, n int64, acc any) any {
+	if (n <= 0) {
+		return acc
+	} else {
+		pid := spawn(xalStPrepWorker, []any{parent, leanBin, tmpDir})
+		monitor(pid)
+		return xalStSpawnPrep(parent, leanBin, tmpDir, alWrap((n - 1)), alCons(pid, acc))
+	}
+}
+
+// Share the same fixture registry with the no-Lean path, without starting unnecessary workers.
+// local
+// !caps: (!fs !try)
+func xalStPrepareSerial(jobs any, leanBin any, tmpDir any, acc any) any {
+	if (jobs == nil) {
+		return acc
+	} else {
+		return xalStPrepareSerial(
+			alTail(jobs),
+			leanBin,
+			tmpDir,
+			alPut(acc, alHead(alHead(jobs)), xalStPrepareOne(alHead(jobs), leanBin, tmpDir)),
 		)
 	}
 }
 
-// Put the slowest positive suites first, leaving the remaining proof and negative batches in their original order.
+// Recover results in the registered order, rejecting missing/crashed workers before reading their outputs.
+// local
+func xalStOrderedPreps(jobs any, results any, acc any) any {
+	if (jobs == nil) {
+		return reverse(acc)
+	} else {
+		id := alHead(alHead(jobs))
+		r := alGet(results, id)
+		if vecp(r) {
+			return xalStOrderedPreps(alTail(jobs), results, alCons(r, acc))
+		} else {
+			panic(alCat("extraction suite ", alStr(id), ": ", alStr(r)))
+		}
+	}
+}
+
+// Count explicit suite skips rather than inferring them from the presence of a Lean binary.
+// local
+func xalStCountSkips(preps any, n int64) int64 {
+	if (preps == nil) {
+		return n
+	} else {
+		return xalStCountSkips(
+			alTail(preps),
+			func() any { if alEq(alAt(alHead(preps), 0), alSym("skip")) { return alWrap((n + 1)) }; return n }(),
+		)
+	}
+}
+
+// Start slow kernel batches first, maintaining registration order within each priority.
 // local
 func xalStPrioritizeJobs(jobs [][]string, heavy [][]string, rest [][]string) [][]string {
 	if (jobs == nil) {
@@ -2859,7 +2806,9 @@ func xalStPrioritizeJobs(jobs [][]string, heavy [][]string, rest [][]string) [][
 	} else {
 		job := alHead(jobs)
 		key := alHead(job)
-		if (alEqual(key, "fid_pos") ||
+		if (alEqual(key, "T18Neg0") ||
+			alEqual(key, "T18Neg10") ||
+			alEqual(key, "fid_pos") ||
 			alEqual(key, "types_audit") ||
 			alEqual(key, "w8_audit") ||
 			alEqual(key, "t9b_parity")) {
@@ -2870,83 +2819,65 @@ func xalStPrioritizeJobs(jobs [][]string, heavy [][]string, rest [][]string) [][
 	}
 }
 
-// Precompile the shared prelude, then verify independent prepared files with a bounded pool and report in suite order.
+// Extract fixtures with a bounded monitored pool; run offline preparation serially for consistent skip accounting.
+// local
+// !caps: (!fs !actors !try)
+func xalStPrepareAll(specs any, leanBin any, tmpDir any, njobs int64) any {
+	if (njobs <= 1) {
+		return xalStPrepareSerial(specs, leanBin, tmpDir, map[any]any{})
+	} else {
+		nw := xalMin2(8, xalMin2(njobs, xalProperListLen(specs)))
+		pids := xalStSpawnPrep(self(), leanBin, tmpDir, nw, nil)
+		live := xalStInitLive(pids, map[any]any{})
+		rem, pend, active := xalStDispatchInit(pids, specs, 0, map[any]any{})
+		return xalStPoolLoop(rem, pend, nw, map[any]any{}, active, live)
+	}
+}
+
+// Build the prelude, extract and check suites independently, then report in stable suite order.
 // !caps: (!io !fs !exec !actors !try)
-func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any {
-	preOk := xalStBuildPrelude(leanBin, tmpDir, njobs, threads)
+func xalRunSelfTestSuites(leanBin any, tmpDir any, njobs int64, threads int64) any {
+	preOk := alOr((leanBin == nil), func() any { return xalStBuildPrelude(leanBin, tmpDir, njobs, threads) })
 	if (!alTruthy(preOk)) {
-		return nil
+		return alCons(nil, 0)
 	} else {
 		k1 := xalStPurityReject()
-		p2 := xalStPrepLive(leanBin, tmpDir, true)
-		p3 := xalStPrepTyped(leanBin, tmpDir, true)
-		p4 := xalStPrepContracts(leanBin, tmpDir, true)
-		p5 := xalStPrepAdt(leanBin, tmpDir, true)
-		p6 := xalStPrepDecreases(leanBin, tmpDir, true)
-		p7 := xalStPrepHardening(leanBin, tmpDir, true)
-		p8 := xalStPrepSprint234(leanBin, tmpDir, true)
-		p9 := xalStPrepModelFidelity(leanBin, tmpDir, true)
-		p12 := xalStPrepSoundness2(leanBin, tmpDir, true)
-		p13 := xalStPrepThread(leanBin, tmpDir, true)
-		p15 := xalStPrepWave2(leanBin, tmpDir, true)
-		p16 := xalStPrepTypesAudit(leanBin, tmpDir, true)
-		p17 := xalStPrepT7Types(leanBin, tmpDir, true)
-		p18 := xalStPrepR6(leanBin, tmpDir, true)
-		p19 := xalStPrepW8(leanBin, tmpDir, true)
-		p20 := xalStPrepT9aTypes(leanBin, tmpDir, true)
-		p21 := xalStPrepT9bTypes(leanBin, tmpDir, true)
-		p22 := xalStPrepT9cTraits(leanBin, tmpDir, true)
-		p24 := xalStPrepDepIfReq(leanBin, tmpDir, true)
-		p25 := xalStPrepScannerLiveBypasses(leanBin, tmpDir, true)
-		p26 := xalStPrepT11Intnum(leanBin, tmpDir, true)
-		p27 := xalStPrepT12(leanBin, tmpDir, true)
-		p29 := xalStPrepBytes(leanBin, tmpDir, true)
-		p30 := xalStPrepT14(leanBin, tmpDir, true)
-		p31 := xalStPrepT15(leanBin, tmpDir, true)
-		p32 := xalStPrepT18(leanBin, tmpDir, true)
-		p33 := xalStPrepT18a(leanBin, tmpDir, true)
-		p34 := xalStPrepT18b(leanBin, tmpDir, true)
-		p35 := xalStPrepT21(leanBin, tmpDir, true)
-		p36 := xalStPrepT21c(leanBin, tmpDir, true)
-		p37 := xalStPrepT21a(leanBin, tmpDir, true)
-		jobs := xalStCollectJobs(
-			[]any{
-				p9,
-				p8,
-				p3,
-				p12,
-				p16,
-				p19,
-				p20,
-				p21,
-				p22,
-				p26,
-				p27,
-				p30,
-				p31,
-				p32,
-				p33,
-				p34,
-				p35,
-				p36,
-				p37,
-				p15,
-				p4,
-				p7,
-				p17,
-				p6,
-				p2,
-				p5,
-				p13,
-				p18,
-				p24,
-				p25,
-				p29,
-			},
-			nil,
-		)
-		allJobs := xalStPrioritizeJobs(jobs, nil, nil)
-		resMap := xalStRunLeanPool(leanBin, tmpDir, allJobs, njobs, threads, true)
+		specs := xalStPreparers()
+		preps := xalStPrepareAll(specs, leanBin, tmpDir, njobs)
+		ordered := xalStOrderedPreps(specs, preps, nil)
+		jobs := xalStPrioritizeJobs(xalStCollectJobs(ordered, nil), nil, nil)
+		resMap := func() any { if (njobs <= 1) { return nil }; return xalStRunLeanPool(leanBin, tmpDir, jobs, njobs, threads, true) }()
+		p2 := alGet(preps, 2)
+		p3 := alGet(preps, 3)
+		p4 := alGet(preps, 4)
+		p5 := alGet(preps, 5)
+		p6 := alGet(preps, 6)
+		p7 := alGet(preps, 7)
+		p8 := alGet(preps, 8)
+		p9 := alGet(preps, 9)
+		p12 := alGet(preps, 12)
+		p13 := alGet(preps, 13)
+		p15 := alGet(preps, 15)
+		p16 := alGet(preps, 16)
+		p17 := alGet(preps, 17)
+		p18 := alGet(preps, 18)
+		p19 := alGet(preps, 19)
+		p20 := alGet(preps, 20)
+		p21 := alGet(preps, 21)
+		p22 := alGet(preps, 22)
+		p24 := alGet(preps, 24)
+		p25 := alGet(preps, 25)
+		p26 := alGet(preps, 26)
+		p27 := alGet(preps, 27)
+		p29 := alGet(preps, 29)
+		p30 := alGet(preps, 30)
+		p31 := alGet(preps, 31)
+		p32 := alGet(preps, 32)
+		p33 := alGet(preps, 33)
+		p34 := alGet(preps, 34)
+		p35 := alGet(preps, 35)
+		p36 := alGet(preps, 36)
+		p37 := alGet(preps, 37)
 		k2 := xalStFinishLive(leanBin, tmpDir, p2, resMap, true)
 		k3 := xalStFinishTyped(leanBin, tmpDir, p3, resMap, true)
 		k4 := xalStFinishContracts(leanBin, tmpDir, p4, resMap, true)
@@ -2983,7 +2914,7 @@ func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any
 		k35 := xalStFinishT21(leanBin, tmpDir, p35, resMap, true)
 		k36 := xalStFinishT21c(leanBin, tmpDir, p36, resMap, true)
 		k37 := xalStFinishT21a(leanBin, tmpDir, p37, resMap, true)
-		return alAnd(
+		return alCons(alAnd(
 			xalStCallgraphCycles(),
 			func() any {
 				return alAnd(
@@ -3158,7 +3089,7 @@ func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any
 					},
 				)
 			},
-		)
+		), xalStCountSkips(ordered, 0))
 	}
 }
 

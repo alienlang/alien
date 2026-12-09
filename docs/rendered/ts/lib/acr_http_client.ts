@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 19 fns, 0 structs | 11 effectful]
+// [Alien pure view (ts) | 25 fns, 2 structs | 15 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 type AlRecord<T> = ReadonlyMap<symbol, T[keyof T]>;
@@ -61,7 +61,7 @@ import * as tls from "./acr_tls";
 import * as acr_http_parse from "./acr_http_parse";
 
 export namespace acr_http_client {
-  // export: httpclientresp, format-http-request-wire, read-http-response-loop, read-http-response-cap, http-request-impl, tls-read-http-response-loop, tls-read-http-response-cap, https-fetch-pinned-impl, https-fetch-dial-impl, tls-connect-safe, http-ipv4-literal-p, http-authority-split
+  // export: httpclientresp, format-http-request-wire, read-http-response-loop, read-http-response-cap, http-request-impl, tls-read-http-response-loop, tls-read-http-response-cap, https-fetch-pinned-impl, https-fetch-dial-impl, tls-connect-safe, http-ipv4-literal-p, http-authority-split, httprespex, make-httprespex, httprespex-p, httprespex-status, httprespex-version, httprespex-header-list, httprespex-head-bytes, httprespex-body, httprespex-keep-alive, httpreadex, make-httpreadex, httpreadex-p, httpreadex-tag, httpreadex-why, httpreadex-resp, httpreadex-rest, httpreadex-src, read-http-response-ex, tls-read-http-response-ex
 
   /** Parsed HTTP/1.1 client response record returned by plain TCP and TLS 1.3 client readers. */
   export type HttpClientResp = AlRecord<{ ":body": string; ":headers": ReadonlyMap<string, string | readonly string[]>; ":reason": string; ":status": bigint; ":version": string }>;
@@ -630,6 +630,201 @@ export namespace acr_http_client {
       } else {
         return tlsExchangeOnce(conn, sni, port, method, reqPath, headers, body, timeoutMs);
       }
+    }
+  }
+
+  /**
+   * Typed final response: status, version, raw header lines (name . value) in wire order, the final head's raw byte
+   * count, the body, and whether the connection may be pooled (RFC 9112 framing, no bytes past the body).
+   */
+  export interface HttpRespEx {
+    readonly status: bigint;
+    readonly version: string;
+    readonly headerList: readonly [string, string][];
+    readonly headBytes: bigint;
+    readonly body: string;
+    readonly keepAlive: boolean;
+  }
+
+  /**
+   * Outcome of an -ex read: tag 'ok (resp set), 'timeout, 'head-too-large, 'body-too-large, 'protocol, 'closed (clean
+   * EOF before any response byte), 'reset0 (a read failure before any byte) or 'reset; a detail, the rest and the source.
+   */
+  export interface HttpReadEx {
+    readonly tag: string;
+    readonly why: string;
+    readonly resp: HttpRespEx | null;
+    readonly rest: string;
+    readonly src: Dlsrc;
+  }
+
+  /**
+   * HttpReadEx of a failed -dl read: 'too-large becomes big, a clean EOF or read failure before any byte of the first
+   * head becomes 'closed / 'reset0. EOF or transport failure after any response bytes is 'reset.
+   */
+  // local
+  function exFail(r: Dlres, first: boolean, big: string): HttpReadEx {
+    const tg = dlresTag(r);
+    return makeHttpreadex(
+      (al_eq(tg, sym("timeout")) ? sym("timeout") : (al_eq(tg, sym("too-large")) ? big : ((al_truthy(first) && al_eq(tg, sym("eof"))) ? sym("closed") : ((al_truthy(first) && al_eq(tg, sym("err"))) ? sym("reset0") : ((al_eq(tg, sym("err")) ||
+        al_eq(tg, sym("err-partial")) ||
+        al_eq(tg, sym("eof")) ||
+        al_eq(tg, sym("eof-partial"))) ? sym("reset") : sym("protocol")))))),
+      dlresData(r),
+      null,
+      "",
+      dlresSrc(r)
+    );
+  }
+
+  /** Raw (name . OWS-trimmed value) header lines of the validated head blk[i, n) in wire order. */
+  // local
+  function rawHeaderList(blk: string, i: bigint, n: bigint, acc: readonly [string, string][]): readonly [string, string][] {
+    if ((i >= n)) {
+      return reverse(acc);
+    } else {
+      const e0 = stringFind(blk, "\r\n", i);
+      const e = (((e0 < 0n) || (e0 > n)) ? n : e0);
+      const c = bytesFindByte(blk, i, 58n);
+      return rawHeaderList(blk, al_wrap((e + 2n)), n, (
+        ((c < 0n) || (c > e))
+          ? acc
+          : cons(cons(al_sub(blk, i, c), httpTrimOws(al_sub(blk, al_wrap((c + 1n)), e))), acc)
+      ));
+    }
+  }
+
+  /**
+   * One HTTP/1.1 response from s (buf already buffered) before the absolute monotonic deadline dl: the raw bytes of every
+   * interim 1xx head (at most 8; 101 is 'protocol "switching-protocols") and of the final head count against one
+   * cumulative max-head cap, enforced before any body byte is parsed or read; the body is capped at max-body.
+   */
+  /** @caps !io */
+  export function readHttpResponseEx(s: Dlsrc, buf: string, method: string, dl: bigint, maxHead: bigint, maxBody: bigint): HttpReadEx {
+    return respExLoop(s, buf, method, dl, maxHead, maxBody, 0n, 0n);
+  }
+
+  /** read-http-response-ex over a TLS 1.3 connection (the result's source carries the latest connection). */
+  /** @caps !io */
+  export function tlsReadHttpResponseEx(conn: tls.Tlsconnection, buf: string, method: string, dl: bigint, maxHead: bigint, maxBody: bigint): HttpReadEx {
+    return readHttpResponseEx(dltls(conn), buf, method, dl, maxHead, maxBody);
+  }
+
+  /** Head loop of read-http-response-ex: used raw head bytes so far and n interim heads consumed. */
+  // local
+  /** @caps !io */
+  function respExLoop(s: Dlsrc, buf: string, method: string, dl: bigint, maxHead: bigint, maxBody: bigint, used: bigint, n: bigint): HttpReadEx {
+    const hr = (
+      (al_wrap((maxHead - used)) < 4n)
+        ? makeDlres(sym("too-large"), "head too large", "", s)
+        : readHeaderRangeDl(s, buf, "\r\n\r\n", al_wrap((al_wrap((maxHead - used)) - 4n)), dl)
+    );
+    if ((!(al_eq(dlresTag(hr), sym("ok"))))) {
+      return exFail(hr, al_bool((used === 0n)), sym("head-too-large"));
+    } else {
+      const blk = dlresData(hr);
+      const s1 = dlresSrc(hr);
+      const fc0 = stringFind(blk, "\r\n", 0n);
+      const fc = ((fc0 < 0n) ? al_len(blk) : fc0);
+      const hs = ((fc0 < 0n) ? al_len(blk) : al_wrap((fc0 + 2n)));
+      const sl = (
+        al_truthy(httpHeadFramingOkP(blk))
+          ? parseStatusLine(al_sub(blk, 0n, fc))
+          : [sym("err"), "invalid header framing", 0n, ""]
+      );
+      const hm = httpParseHeaders(blk, hs, al_len(blk));
+      const st = al_at(sl, 2n);
+      if (((!(al_eq(al_at(sl, 0n), sym("ok")))) || (hm === null))) {
+        return makeHttpreadex(sym("protocol"), "malformed response head", null, "", s1);
+      } else if ((st === 101n)) {
+        return makeHttpreadex(sym("protocol"), "switching-protocols", null, "", s1);
+      } else if (((st >= 100n) && (st < 200n))) {
+        if ((n >= 8n)) {
+          return makeHttpreadex(sym("head-too-large"), "too many interim heads", null, "", s1);
+        } else {
+          return respExLoop(s1, dlresRest(hr), method, dl, maxHead, maxBody, al_wrap((used + al_wrap((al_len(blk) + 4n)))), al_wrap((n + 1n)));
+        }
+      } else {
+        return respExBody(s1, dlresRest(hr), method, dl, maxBody, al_at(sl, 1n), st, hm, rawHeaderList(blk, hs, al_len(blk), null), al_wrap((al_len(blk) + 4n)));
+      }
+    }
+  }
+
+  /**
+   * Body of a final response (RFC 9112 framing: HEAD, 204 and 304 have none; Transfer-Encoding with Content-Length,
+   * a non-chunked coding or a bad length is 'protocol; a declared length over max-body fails before any body read).
+   */
+  // local
+  /** @caps !io */
+  function respExBody(s: Dlsrc, rest: string, method: string, dl: bigint, maxBody: bigint, ver: string, status: bigint, hm: Httpheaders, hl: readonly [string, string][], hb: bigint): HttpReadEx {
+    const hasTe = al_bool(hm.has("transfer-encoding"));
+    const hasCl = al_bool(hm.has("content-length"));
+    const te0 = (al_truthy(hasTe) ? (hm.get("transfer-encoding") ?? null) : "");
+    const te = (stringp(te0) ? te0 : "");
+    const cl0 = (al_truthy(hasCl) ? (hm.get("content-length") ?? null) : "");
+    const cl = (stringp(cl0) ? httpParseNonnegInt(cl0) : -1n);
+    const noBody = (
+      al_equal(method, "HEAD") ||
+      (
+        al_bool((status === 204n)) ||
+        (
+          al_bool((status === 304n)) ||
+          (al_equal(method, "CONNECT") && (al_bool((status >= 200n)) && al_bool((status < 300n))))
+        )
+      )
+    );
+    const br = (al_truthy(noBody) ? makeDlres(sym("ok"), "", rest, s) : ((al_truthy(hasTe) && al_truthy(hasCl)) ? makeDlres(sym("bad"), "transfer-encoding with content-length", "", s) : (al_truthy(hasTe) ? (
+      al_equal(httpAsciiLower(httpTrimOws(te)), "chunked")
+        ? readChunkedLoopDl(s, rest, maxBody, dl, 0n, null)
+        : makeDlres(sym("bad"), "unsupported transfer encoding", "", s)
+    ) : ((al_truthy(hasCl) && (cl < 0n)) ? makeDlres(sym("bad"), "invalid content length", "", s) : ((al_truthy(hasCl) && (cl > maxBody)) ? makeDlres(sym("too-large"), "body too large", "", s) : (al_truthy(hasCl) ? readExactLoopDl(s, rest, cl, dl) : readUntilEofDl(s, (al_equal(rest, "") ? null : [rest]), al_len(rest), maxBody, dl)))))));
+    if ((!(al_eq(dlresTag(br), sym("ok"))))) {
+      return exFail(br, null, sym("body-too-large"));
+    } else {
+      return makeHttpreadex(
+        sym("ok"),
+        "",
+        makeHttprespex(
+          status,
+          ver,
+          hl,
+          hb,
+          dlresData(br),
+          (
+            (!al_truthy(noBody))
+              ? (
+                (!(al_equal(method, "CONNECT")))
+                  ? (
+                    al_truthy((al_truthy(hasTe) ? hasTe : hasCl))
+                      ? (
+                        (al_len(dlresRest(br)) === 0n)
+                          ? (
+                            (!(al_truthy(hasTe) && al_equal(ver, "HTTP/1.0")))
+                              ? (
+                                al_truthy((() => {
+                                  const __xar_m = dlresSrc(br);
+                                  if (false) {
+                                    return al_bool((al_len(tls.acrTlsReadAhead(c)) === 0n));
+                                  }
+                                  return true;
+                                })())
+                                  ? httpShouldKeepAliveP(ver, hm)
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+        ),
+        dlresRest(br),
+        dlresSrc(br)
+      );
     }
   }
 

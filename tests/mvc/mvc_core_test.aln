@@ -212,7 +212,9 @@
       (check "HKDF domain separation" (not (equal key (s/sessionkeys-cookie-aead-key keys))))
       (check "HKDF db separation" (not (equal (s/sessionkeys-cookie-aead-key other-db) (s/sessionkeys-cookie-aead-key keys))))
       (check "HKDF kid separation" (not (equal (s/sessionkeys-cookie-aead-key other-id) (s/sessionkeys-cookie-aead-key keys))))
-      (check "HKDF CSRF literal label" (equal key (ok (crypto/hkdf-sha256 "alienmvc-v1-salt" (master) "alienmvc-v1-csrf-hmac" 32))))
+      (check "HKDF CSRF db separation" (not (equal (s/sessionkeys-csrf-hmac-key other-db) key)))
+      (check "HKDF CSRF kid separation" (not (equal (s/sessionkeys-csrf-hmac-key other-id) key)))
+      (check "HKDF CSRF scoped label" (equal key (ok (crypto/hkdf-sha256 "alienmvc-v1-salt" (master) "alienmvc-v1-csrf-hmac|db-1|k1" 32))))
       (check "nonce 12 zero bytes" (equal n0 (rep (bytes-byte 0) 12)))
       (check "nonce seq lane" (equal (crypto/hex-encode n1) "000000000000000000000001"))
       (check "nonce worker lane" (equal (crypto/hex-encode n2) "000000000001000000000000"))
@@ -239,6 +241,10 @@
       (check "name and host bound as AAD" (err? (s/session-cookie-open (s/sessioncfg-cookie (make-cfg nil)) value 1001)))
       (check "nonprefixed cookie not read on TLS"
         (null (ok (s/session-read cc (req "POST" (list (cons "Cookie" (cat "session=" value))) "") 1001))))
+      (check "linear cookie scan finds trailing session cookie"
+        (let* ((big-pad (strbuf-to-str (push-semi-pad (strbuf-new 16000) 8000)))
+               (got (ok (s/session-read cc (req "POST" (list (cons "Cookie" (cat big-pad "__Host-session=" value))) "") 1001))))
+          (and (not (null got)) (equal (mt/sessiondata-sid got) sid))))
       (check "2000-byte cap exact" (fx= (len (ok (mw/cookie-open cc (value-of edge-cookie) 1001))) 2000))
       (check "2001-byte cap" (err? (s/session-cookie-seal cc n2 too-large 1000)))
       (check "CSRF decoded 64 bytes" (fx= (len (ok (crypto/base64url-nopad-decode token))) 64))
@@ -258,6 +264,10 @@
              (req "DELETE" (cons (cons "X-CSRF-Token" (cat token "\t")) same) "") (core/rawparams-empty)))))
       (check "CSRF malformed token" (fx= 403 (csrf-code (s/session-csrf-check cfg anon (req "POST" same "") (csrf-field "x")))))
       (check "CSRF cannot cross session" (not (mw/csrf-verify-token key (mt/mvcentropy-sid-rand e2) token))))))
+
+;; Build n copies of "a;" into sb for O(N) cookie-scanner regression tests.
+(def- push-semi-pad ((sb !strbuf) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (push-semi-pad (strbuf-push-str! sb "a;") (fx- n 1))))
 
 (def- form-page ((ctx mt/MvcCtx)) -> html/SafeHtml
   (let* ((flash (mt/flash-message (mt/sessiondata-flash (mt/mvcctx-session ctx))))

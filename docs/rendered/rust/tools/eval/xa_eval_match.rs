@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 218 fns, 0 structs | 23 effectful]
+// [Alien pure view (rust) | 224 fns, 0 structs | 23 effectful]
 // effects: sys-exec=1, io=4
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -790,14 +790,15 @@ pub fn xae_smv_domains(raws: Val, tps: Val, targs: Val) -> Val {
 }
 
 /// Mirrors xa-mac-mat-resolve: (data-record . type-args) for a column type naming a declared ADT; a type parameter
-/// (any generic struct/data tparam or the definition's own), a builtin, a struct, an alias-wrapped `(struct Name)` or an
-/// unknown (0) type is an open domain (nil).
+/// (the definition's own, or a generic struct/data tparam no declared nullary type of the same name shadows), a builtin,
+/// a struct, an alias-wrapped `(struct Name)` or an unknown (0) type is an open domain (nil).
 pub fn xae_smv_resolve(rt: Val, tbl: Val, fntps: Val) -> Val {
     if rt.is_none() {
         None
     } else if symbolp(rt) {
         let s = string_downcase(rt.to_string());
-        if ((tbl.get(" tp")).contains_key(s) || fntps.contains_key(s)) {
+        if (((tbl.get(" tp")).contains_key(s) && (!(tbl.get(concat("n:", s)) == 0))) ||
+            fntps.contains_key(s)) {
             None
         } else {
             let d = tbl.get(concat("d:", s));
@@ -2394,6 +2395,7 @@ pub fn xae_eval_program(forms0: Val, genv: Val) -> Val {
     } else {
         true
     };
+    let _tpd = xae_chk_top_progn_decls(stripped, xae_top_def_names(stripped, HashMap::new()));
     let expanded_pre = if (al_truthy(&(hasm)) || (privmap.len() > 0)) {
         xae_mod_enforce_privs_loop(stripped, privmap, true, authcounts2, None)
     } else {
@@ -2404,14 +2406,23 @@ pub fn xae_eval_program(forms0: Val, genv: Val) -> Val {
     let smap1 = xae_t15_prescan_assocs(expanded, xae_prescan_type_decls_loop(expanded, xae_genv_structs(genv)));
     let _smv = xae_smv_program(expanded, smap1);
     let _tchk = xae_validate_top_types(expanded, smap1);
+    let _t21h = xae_t21a_chk_helper_redefs(expanded, smap1);
     let _t12 = xae_t12_static_program(expanded, smap1, privmap);
     let expanded_t15 = xae_t15_static_and_rewrite(expanded, smap1);
     let smap1d = xae_xat_prescan_defs(expanded_t15, smap1);
-    let g1 = xae_genv_with_structs(genv, smap1d);
+    let ntr = xae_t21n_rewrite(expanded_t15, smap1);
+    let g1 = xae_genv_with_structs(
+        genv,
+        if (al_at(ntr, 1)).is_none() {
+            smap1d
+        } else {
+            map_put(smap1d, sym("__t21n_dflt"), al_at(ntr, 1))
+        }
+    );
     let eval_forms = if al_truthy(&(xae_genv_ctr(genv))) {
-        xae_t12e_wr_program(expanded_t15, smap1)
+        xae_t12e_wr_program(al_at(ntr, 0), smap1)
     } else {
-        expanded_t15
+        al_at(ntr, 0)
     };
     let g2 = if al_eq(al_at(genv, 17), sym("check-maps")) {
         map_put(g1, 17, if ((!al_truthy(&(hasmac))) &&
@@ -2565,14 +2576,16 @@ pub fn xae_b_force(args: Val, genv: Val) -> Val {
     }
 }
 
-/// Maps a callable across vector elements under the task barrier, returning a new immutable vector.
+/// Maps a callable across vector elements under the task barrier, returning a new immutable vector. Each element call
+/// is non-tail (`xae-apply-task-nt`, like `pmap`): a typed callee's `-> T` checks its own element result, never the
+/// enclosing definition's pending typed tail return (that is the result vector).
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_pmap_vec_loop(fn_: Val, v: Val, i: Val, n: Val, genv: Val, acc: Val) -> Val {
     if (i >= n) {
         (apply(vec, reverse(acc)), genv)
     } else {
-        let (val, ng) = xae_apply_task(fn_, vec![al_at(v, i)], genv);
-        xae_pmap_vec_loop(fn_, v, al_wrap((i + 1)), n, ng, cons(xae_single(val), acc))
+        let (val, ng) = xae_apply_task_nt(fn_, vec![al_at(v, i)], genv);
+        xae_pmap_vec_loop(fn_, v, al_wrap((i + 1)), n, ng, cons(val, acc))
     }
 }
 
@@ -2591,12 +2604,13 @@ pub fn xae_b_pmap_vec(args: Val, genv: Val) -> Val {
     }
 }
 
-/// Evaluates one pfold element by applying fn then combine under the task barrier.
+/// Evaluates one pfold element by applying fn then combine under the task barrier, both non-tail so a typed callee's
+/// `-> T` checks its own result rather than joining the caller's pending typed tail return.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_pfold_step(fn_: Val, combine: Val, el: Val, acc: Val, genv: Val) -> Val {
-    let (mapped, ng1) = xae_apply_task(fn_, vec![el], genv);
-    let (nacc, ng2) = xae_apply_task(combine, vec![acc, xae_single(mapped)], ng1);
-    (xae_single(nacc), ng2)
+    let (mapped, ng1) = xae_apply_task_nt(fn_, vec![el], genv);
+    let (nacc, ng2) = xae_apply_task_nt(combine, vec![acc, mapped], ng1);
+    (nacc, ng2)
 }
 
 /// Folds a proper list left-to-right with xae-pfold-step under the task barrier.
@@ -2664,8 +2678,8 @@ pub fn xae_pfold_chunks(fn_: Val, combine: Val, init: Val, coll: Val, kind: Val,
         if (j == 0) {
             xae_pfold_chunks(fn_, combine, init, coll, kind, n, k, (j + 1), hi, r, g1)
         } else {
-            let (nt, g2) = xae_apply_task(combine, vec![total, xae_single(r)], g1);
-            xae_pfold_chunks(fn_, combine, init, coll, kind, n, k, (j + 1), hi, xae_single(nt), g2)
+            let (nt, g2) = xae_apply_task_nt(combine, vec![total, xae_single(r)], g1);
+            xae_pfold_chunks(fn_, combine, init, coll, kind, n, k, (j + 1), hi, nt, g2)
         }
     }
 }
@@ -2750,6 +2764,33 @@ pub fn xae_b_bytes_find_byte(args: Val, genv: Val) -> Val {
         bytes_find_byte(s, i, b)
     } else {
         xae_raise("Index out of bounds")
+    }
+}
+
+/// Native checks in native order (a string, then a fixnum start; a negative start scans from 0), then the reference
+/// scan below rather than the native kernel, so alien-eval parity independently checks the SIMD paths.
+pub fn xae_b_bytes_find_html_special(args: Val, genv: Val) -> Val {
+    xae_arity2(args, "bytes-find-html-special");
+    let s = xae_expect_str(head(args), "bytes-find-html-special");
+    let i = head(tail(args));
+    if (numberp(i) && al_truthy(&(xae_fix61p(i)))) {
+        xae_html_special_at(s, (if (i < 0) { 0 } else { i }), s.len())
+    } else {
+        xae_raise("Index out of bounds")
+    }
+}
+
+/// Reference HTML special scan: the first index >= i of `"` (34), `&` (38), `'` (39), `<` (60) or `>` (62), else -1.
+pub fn xae_html_special_at(s: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        -1
+    } else {
+        let b = al_at(s, i);
+        if ((b == 34) || (b == 38) || (b == 39) || (b == 60) || (b == 62)) {
+            i
+        } else {
+            xae_html_special_at(s, al_wrap((i + 1)), n)
+        }
     }
 }
 
@@ -3214,6 +3255,79 @@ pub fn xae_b_u8_vec_copy_str(args: Val, genv: Val) -> Val {
         xae_raise("Index out of bounds")
     } else {
         u8_vec_copy_str(v, i, s)
+    }
+}
+
+/// Enforces an exact argument count for the wide byte-buffer builtins, returning args.
+pub fn xae_arity_exact(args: Val, n: i64, name: Val) -> Val {
+    let got = xae_proper_list_len_loop(args, 0);
+    if (got == n) {
+        args
+    } else {
+        xae_raise_arity("function", n, got)
+    }
+}
+
+/// True when a 2D rectangle (rows rows of w bytes, row r at off + r * st) fits a len-byte vector, by the compiled
+/// runtime's rule: off <= len always, and with rows > 0 and w > 0 also w <= len - off and, compared by division so
+/// no product can overflow, (rows - 1) * st <= len - off - w. All arguments are non-negative fixnums.
+pub fn xae_span2d_ok(vlen: i64, off: i64, st: i64, w: i64, rows: i64) -> bool {
+    if (off > vlen) {
+        None
+    } else if ((rows == 0) || (w == 0)) {
+        true
+    } else if (w > (vlen - off)) {
+        None
+    } else if ((rows == 1) || (st == 0)) {
+        true
+    } else {
+        ((rows - 1) <= al_wrap(al_div(((vlen - off) - w), st)))
+    }
+}
+
+/// Copy a string into rows of a u8-vec with the compiled checks and error order (u8-vec, string, fixnum offset,
+/// stride and row count, all non-negative, rectangle inside the vector), then the native copy.
+pub fn xae_b_u8_vec_copy_str_2d(args: Val, genv: Val) -> Val {
+    xae_arity_exact(args, 5, "u8-vec-copy-str-2d");
+    let v = xae_expect_u8vec(head(args), "u8-vec-copy-str-2d");
+    let s = xae_expect_str(nth(4, args), "u8-vec-copy-str-2d");
+    let off = xae_expect_cidx(nth(1, args), "u8-vec-copy-str-2d");
+    let st = xae_expect_cidx(nth(2, args), "u8-vec-copy-str-2d");
+    let rows = xae_expect_cidx(nth(3, args), "u8-vec-copy-str-2d");
+    if ((off < 0) ||
+        (st < 0) ||
+        (rows < 0) ||
+        (!(al_truthy(&(xae_span2d_ok(v.len(), off, st, s.len(), rows)))))) {
+        xae_raise("Index out of bounds")
+    } else {
+        u8_vec_copy_str_2d(v, off, st, rows, s)
+    }
+}
+
+/// Blit a rectangle between u8-vecs with the compiled checks and error order (destination then source u8-vec, six
+/// non-negative fixnum counts, both rectangles inside their vectors), then the native blit, which reads the source as
+/// it was before the call even when it is the destination itself.
+pub fn xae_b_u8_vec_blit_2d(args: Val, genv: Val) -> Val {
+    xae_arity_exact(args, 8, "u8-vec-blit-2d");
+    let d = xae_expect_u8vec(head(args), "u8-vec-blit-2d");
+    let s = xae_expect_u8vec(nth(3, args), "u8-vec-blit-2d");
+    let doff = xae_expect_cidx(nth(1, args), "u8-vec-blit-2d");
+    let dst = xae_expect_cidx(nth(2, args), "u8-vec-blit-2d");
+    let soff = xae_expect_cidx(nth(4, args), "u8-vec-blit-2d");
+    let sst = xae_expect_cidx(nth(5, args), "u8-vec-blit-2d");
+    let w = xae_expect_cidx(nth(6, args), "u8-vec-blit-2d");
+    let rows = xae_expect_cidx(nth(7, args), "u8-vec-blit-2d");
+    if ((doff < 0) ||
+        (dst < 0) ||
+        (soff < 0) ||
+        (sst < 0) ||
+        (w < 0) ||
+        (rows < 0) ||
+        (!(al_truthy(&(xae_span2d_ok(d.len(), doff, dst, w, rows))))) ||
+        (!(al_truthy(&(xae_span2d_ok(s.len(), soff, sst, w, rows)))))) {
+        xae_raise("Index out of bounds")
+    } else {
+        u8_vec_blit_2d(d, doff, dst, s, soff, sst, w, rows)
     }
 }
 

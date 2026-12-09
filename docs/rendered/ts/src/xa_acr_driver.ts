@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 127 fns, 0 structs | 28 effectful]
+// [Alien pure view (ts) | 129 fns, 0 structs | 30 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1025,10 +1025,10 @@ function xaAcrReactorAsmLeaves(roots: unknown, m: unknown): unknown {
   }
 }
 
-/** Include the legacy epoll stub, reachable from the dirty-I/O dispatcher with the reactor enabled. */
+/** Add the optional reactor syscall labels to the assembly leaf map. */
 // local
 function xaAcrOptionalAsmLeaves(m: unknown): unknown {
-  return xaAcrReactorAsmLeaves(xaAcrReactorAsmRoots(true), xaSbPut("rt_acr_sys_epoll_wait", "rt_acr_sys_epoll_wait", m));
+  return xaAcrReactorAsmLeaves(xaAcrReactorAsmRoots(true), m);
 }
 
 /** Omit unreferenced syscall stub bodies. The x86-64 sigreturn failure label is local to its stub. */
@@ -2109,7 +2109,6 @@ function xaAcrStFillForms(i: unknown, n: unknown, acc: unknown): unknown {
 /** @caps (!jit !io !try) */
 function xaAcrStFrontRun(forms: unknown, o2P: unknown, fastP: unknown): unknown {
   const cmod0 = xaAirPrepCmodOpts(forms, "all", true, null, true, o2P, null, null, true);
-  const _bchk = xaBorpAcrReject(cmod0);
   const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
   const lm = xaAirBuildFnLblMap(cmod0, topFn);
   if (al_truthy(fastP)) {
@@ -3387,6 +3386,148 @@ function xaAcrStInlinePollCases(): unknown {
   ]);
 }
 
+/** Run the prefixed x86-64 verifier on IR with jump-table map jm and unit prefix pfx, asserting an acr-cfg reject. */
+// local
+/** @caps !try */
+function xaAcrStExpectCfgPfxMsg(label: unknown, ir: unknown, jm: unknown, pfx: unknown, needle: unknown): unknown {
+  const r = xaTry(
+    (() => {
+      return xaAcrVerifyPostRaCfgNormPfx(label, ir, jm, null, pfx);
+    })
+  );
+  if ((al_eq(al_at(r, 0n), sym("err")) &&
+    al_truthy(xaAcrPStartsWithP(al_at(r, 1n), "acr-cfg:")) &&
+    (stringFind(al_at(r, 1n), needle, 0n) >= 0n))) {
+    return true;
+  } else {
+    throw new Error(("acr-pass-selftest FAILED (expected acr-cfg reject containing \"" + needle + "\" for " + label + "): " + formatSexp(r)));
+  }
+}
+
+/**
+ * Verify exact unit-prefix anchoring in xa-acr-extract-jtbls-pfx and xa-acr-verify-post-ra-cfg-norm-pfx: accept the
+ * unit's own prefixed switch tables and reject unprefixed, foreign-unit, collision-prefix and unclaimed targets, and
+ * treat whole-program-style unprefixed xjta_/xjtd_ labels inside an XAO unit as entry roots.
+ */
+// local
+/** @caps !try */
+function xaAcrStJtblPfxCases(): unknown {
+  const pfx = "o16070c67_";
+  const data = [
+    [47n, "o16070c67_xjta_b_1"],
+    [0n, "o16070c67_xjtbl_1"],
+    [47n, "xjta_b_2"],
+    [0n, "xjtbl_2"],
+    [47n, "o99999999_xjta_b_3"],
+    [0n, "o99999999_xjtbl_3"],
+    [47n, "o16070c67_3_xjta_b_4"],
+    [0n, "o16070c67_3_xjtbl_4"]
+  ];
+  const ext = xaAcrExtractJtblsPfx(data, null, null, new Map(), (pfx + "xjtbl_"));
+  const okIr = [
+    [0n, "xfn:m/sw"],
+    [9n, "rt_acr_poll"],
+    [15n, 11n, "o16070c67_xjtbl_7"],
+    [44n, 11n, 11n, 0n],
+    [60n, 11n],
+    [0n, "o16070c67_xjta_b_1"],
+    [7n, "o16070c67_xfn:m/b"],
+    [0n, "o16070c67_xjta_b_2"],
+    [21n]
+  ];
+  const okJm = xaSbPut("o16070c67_xjtbl_7", ["o16070c67_xjta_b_1", "o16070c67_xjta_b_2"], new Map());
+  const t03Ir = [
+    [0n, "xfn:m/sw"],
+    [9n, "rt_acr_poll"],
+    [15n, 11n, "xjtbl_7"],
+    [44n, 11n, 11n, 0n],
+    [60n, 11n],
+    [0n, "o16070c67_xjta_b_1"],
+    [7n, "o16070c67_xfn:m/b"]
+  ];
+  const t03Jm = xaSbPut("xjtbl_7", ["o16070c67_xjta_b_1"], new Map());
+  const t04Ir = [
+    [0n, "xfn:m/sw"],
+    [9n, "rt_acr_poll"],
+    [15n, 11n, "o99999999_xjtbl_7"],
+    [44n, 11n, 11n, 0n],
+    [60n, 11n],
+    [0n, "o16070c67_xjta_b_1"],
+    [7n, "o16070c67_xfn:m/b"]
+  ];
+  const t04Jm = xaSbPut("o99999999_xjtbl_7", ["o16070c67_xjta_b_1"], new Map());
+  const t06Ir = [
+    [0n, "xfn:m/sw"],
+    [9n, "rt_acr_poll"],
+    [15n, 11n, "o16070c67_xjtbl_7"],
+    [44n, 11n, 11n, 0n],
+    [60n, 11n],
+    [0n, "o16070c67_xjta_b_1"],
+    [21n],
+    [0n, "o16070c67_xjta_b_2"],
+    [7n, "o16070c67_xfn:m/b"]
+  ];
+  const t06Jm = xaSbPut("o16070c67_xjtbl_7", ["o16070c67_xjta_b_1"], new Map());
+  const t23Ir = [
+    [0n, "xfn:m/sw"],
+    [9n, "rt_acr_poll"],
+    [15n, 11n, "o16070c67_3_xjtbl_7"],
+    [44n, 11n, 11n, 0n],
+    [60n, 11n],
+    [0n, "o16070c67_3_xjta_b_1"],
+    [7n, "o16070c67_xfn:m/b"],
+    [0n, "o16070c67_3_xjta_b_2"],
+    [21n]
+  ];
+  const t23Jm = xaSbPut("o16070c67_3_xjtbl_7", ["o16070c67_3_xjta_b_1", "o16070c67_3_xjta_b_2"], new Map());
+  const t24Ir = [
+    [0n, "xfn:m/sw"],
+    [9n, "rt_acr_poll"],
+    [15n, 11n, "o16070c67_xjtbl_7"],
+    [44n, 11n, 11n, 0n],
+    [60n, 11n],
+    [0n, "o16070c67_xjta_b_1"],
+    [21n],
+    [0n, "o16070c67_xjtd_b_9"],
+    [7n, "o16070c67_xfn:m/b"]
+  ];
+  const t31Ir = [
+    [0n, "xfn:m/sw"],
+    [9n, "rt_acr_poll"],
+    [15n, 11n, "o16070c67_xjtbl_7"],
+    [44n, 11n, 11n, 0n],
+    [60n, 11n],
+    [0n, "o16070c67_xjta_b_1"],
+    [21n],
+    [0n, "xjta_b_5"],
+    [7n, "o16070c67_xfn:m/b"]
+  ];
+  const t31dIr = [
+    [0n, "xfn:m/sw"],
+    [9n, "rt_acr_poll"],
+    [15n, 11n, "o16070c67_xjtbl_7"],
+    [44n, 11n, 11n, 0n],
+    [60n, 11n],
+    [0n, "o16070c67_xjta_b_1"],
+    [21n],
+    [0n, "xjtd_b_9"],
+    [7n, "o16070c67_xfn:m/b"]
+  ];
+  xaAcrStAssert(al_equal(xaSbGetVal("o16070c67_xjtbl_1", ext), ["o16070c67_xjta_b_1"]), "extract-jtbls-pfx dropped own prefixed table");
+  xaAcrStAssert(al_bool((!(al_truthy(xaSbHasP("xjtbl_2", ext))))), "extract-jtbls-pfx accepted unprefixed table");
+  xaAcrStAssert(al_bool((!(al_truthy(xaSbHasP("o99999999_xjtbl_3", ext))))), "extract-jtbls-pfx accepted foreign-unit table");
+  xaAcrStAssert(al_bool((!(al_truthy(xaSbHasP("o16070c67_3_xjtbl_4", ext))))), "extract-jtbls-pfx accepted collision-prefix table");
+  xaAcrStAssert(al_eq(head(xaAcrVerifyPostRaCfgNormPfx("pfx_ok", okIr, okJm, null, pfx)), true), "prefixed jump-table verifier rejected valid XAO switch arm tail-call");
+  xaAcrStExpectCfgPfxMsg("pfx_wp_reject", okIr, okJm, "", "unpolled external tail-jump");
+  xaAcrStExpectCfgPfxMsg("pfx_unprefixed_tbl", t03Ir, t03Jm, pfx, "unclaimed jump-table target");
+  xaAcrStExpectCfgPfxMsg("pfx_foreign_tbl", t04Ir, t04Jm, pfx, "unclaimed jump-table target");
+  xaAcrStExpectCfgPfxMsg("pfx_orphan_arm", t06Ir, t06Jm, pfx, "unclaimed jump-table target");
+  xaAcrStExpectCfgPfxMsg("pfx_collide_unit", t23Ir, t23Jm, pfx, "unpolled external tail-jump");
+  xaAcrStExpectCfgPfxMsg("pfx_unclaimed_default", t24Ir, t06Jm, pfx, "unclaimed jump-table target");
+  xaAcrStExpectCfgPfxMsg("pfx_unprefixed_arm", t31Ir, t06Jm, pfx, "unpolled external tail-jump");
+  return xaAcrStExpectCfgPfxMsg("pfx_unprefixed_default", t31dIr, t06Jm, pfx, "unpolled external tail-jump");
+}
+
 /** Check audit, actor rewrites, polls and post-RA CFG safety in pipeline order. */
 /** @caps (!jit !io !try) */
 export function xaAcrSelftestPass(): unknown {
@@ -3397,6 +3538,7 @@ export function xaAcrSelftestPass(): unknown {
   xaAcrStCfgCases();
   xaAcrStJtblMoveCases();
   xaAcrStJtRestoreCases();
+  xaAcrStJtblPfxCases();
   xaAcrStInlinePollCases();
   xaAcrStFrontFastPath();
   return ("acr-pass-selftest ok: funcs=" + al_str(head(cv)) + " rewrites=" + al_str(nth(1n, stats)) + " polls=" + al_str(nth(2n, stats)) + " max_nonpoll=" + al_str(tail(cv)));

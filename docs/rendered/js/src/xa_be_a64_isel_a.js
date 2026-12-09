@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 99 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 128 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -40,6 +40,11 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
 }
 function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_vec_ref(v, i) { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
 function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
@@ -518,7 +523,7 @@ function xaBeA64EntryParamSplit(params, gidx, fidx, eidx, locMap, vmap, liveM, t
     const targs = xaAirRaTgtArgs(target);
     const tfp = xaAirRaTgtFp(target);
     if (al_truthy(fpOrSimd)) {
-      if ((fidx < 8n)) {
+      if (al_truthy(xaAirIntFpArgRegP(null, fidx))) {
         return xaBeA64EntryParamSplit(tail(params), gidx, al_wrap((fidx + 1n)), eidx, locMap, vmap, liveM, target, ((loc === null) ? regPairs : cons(cons(loc, nth(fidx, tfp)), regPairs)), extras);
       } else {
         const nextEidx = al_wrap((eidx + (al_truthy(simdP) ? 2n : 1n)));
@@ -605,19 +610,23 @@ function xaBeA64CloSelfPairs(vids, locMap, liveM, acc) {
 
 /** Resolve and emit cycle-free entry parameter and `x9` closure-self copies plus overflow parameter loads. */
 function xaBeA64EmitEntryParams(airFn, raRes, locMap, vmap, fr, target, cloSelfVids, st) {
-  const params = xaAirFnParams(airFn);
-  const liveM = xaBeA64FrLiveM(fr);
-  const sp = xaBeA64EntryParamSplit(params, 0n, 0n, 0n, locMap, vmap, liveM, target, null, null);
-  const cloPairs = xaBeA64CloSelfPairs(cloSelfVids, locMap, liveM, null);
-  const regPairs = xaAppendFast(nth(0n, sp), cloPairs);
-  const extras = nth(1n, sp);
-  const hasExtraP = nth(2n, sp);
-  const movs = xaBeA64ResolveParcopyFast(regPairs);
-  if ((pairp(movs) && al_eq(head(movs), sym("err")))) {
-    throw new Error(("A64 entry parcopy error: " + nth(1n, movs)));
+  if (al_truthy(xaAirIntFnV2P(airFn))) {
+    return xaBeA64EmitEntryParamsV2(airFn, raRes, locMap, vmap, fr, target, cloSelfVids, st);
   } else {
-    const st1 = xaBeA64EmitParcopyMovs(movs, fr, st);
-    return xaBeA64LoadExtraParams(hasExtraP, extras, fr, st1);
+    const params = xaAirFnParams(airFn);
+    const liveM = xaBeA64FrLiveM(fr);
+    const sp = xaBeA64EntryParamSplit(params, 0n, 0n, 0n, locMap, vmap, liveM, target, null, null);
+    const cloPairs = xaBeA64CloSelfPairs(cloSelfVids, locMap, liveM, null);
+    const regPairs = xaAppendFast(nth(0n, sp), cloPairs);
+    const extras = nth(1n, sp);
+    const hasExtraP = nth(2n, sp);
+    const movs = xaBeA64ResolveParcopyFast(regPairs);
+    if ((pairp(movs) && al_eq(head(movs), sym("err")))) {
+      throw new Error(("A64 entry parcopy error: " + nth(1n, movs)));
+    } else {
+      const st1 = xaBeA64EmitParcopyMovs(movs, fr, st);
+      return xaBeA64LoadExtraParams(hasExtraP, extras, fr, st1);
+    }
   }
 }
 
@@ -1057,11 +1066,26 @@ function xaBeA64EmitShift(skind, dty, dstXloc, opA, opB, locMap, vmap, fr, dataM
   }
 }
 
-/** Signed/unsigned div/rem (AArch64 sdiv handles INT64_MIN/-1 -> INT64_MIN directly; must guard div0!) */
-function xaBeA64EmitDivrem(opstr, d0Ty, dstXloc, opA, opB, locMap, vmap, fr, dataMap, st) {
+/**
+ * Signed/unsigned div/rem (AArch64 sdiv handles INT64_MIN/-1 -> INT64_MIN directly; guards div0 unless `(attr nz t)`).
+ * Uses 32-bit `udiv32` when `(attr u32 t)` proves both operands fit in [0, 2^32-1], and stages constant operands
+ * in scratch `x16`/`x17` when `not rem-p` to avoid spilling live allocated GPRs.
+ */
+function xaBeA64EmitDivrem(opstr, d0Ty, dstXloc, opA, opB, attrs, locMap, vmap, fr, dataMap, st) {
   const signedP = (al_equal(opstr, "l.sdiv") || al_equal(opstr, "l.srem"));
   const remP = (al_equal(opstr, "l.srem") || al_equal(opstr, "l.urem"));
+  const nzP = xaBeA64AttrFlagP(attrs, "nz");
+  const u32P = (
+    (!al_truthy(signedP))
+      ? (
+        (!al_truthy(remP))
+          ? (al_equal(al_str(d0Ty), "i64") ? xaBeA64AttrFlagP(attrs, "u32") : null)
+          : null
+      )
+      : null
+  );
   const wty = al_str(d0Ty);
+  const sub64P = (al_equal(wty, "i8") || (al_equal(wty, "i16") || al_equal(wty, "i32")));
   const dg = xaBeA64OpGprId(dstXloc);
   const ag = (
     al_eq(xaAirVOpTag(opA), sym("var"))
@@ -1073,7 +1097,8 @@ function xaBeA64EmitDivrem(opstr, d0Ty, dstXloc, opA, opB, locMap, vmap, fr, dat
       ? xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(opB), locMap, vmap, fr))
       : -1n
   );
-  const needT0 = (al_truthy(remP) ? remP : (al_bool((ag < 0n)) || al_bool((bg < 0n))));
+  const aConstP = al_eq(xaAirVOpTag(opA), sym("imm-i"));
+  const bConstP = al_eq(xaAirVOpTag(opB), sym("imm-i"));
   const forb = (() => {
     const f0 = ((dg >= 0n) ? [dg] : null);
     const f1 = ((ag >= 0n) ? cons(ag, f0) : f0);
@@ -1087,23 +1112,19 @@ function xaBeA64EmitDivrem(opstr, d0Ty, dstXloc, opA, opB, locMap, vmap, fr, dat
   const t1 = xaBeA64PickGprTemp(cons(t0, forb));
   const tmp0 = xaBeA64FrTmp0(fr);
   const tmp1 = xaBeA64FrTmp1(fr);
-  const ra = (
-    ((ag >= 0n) && (!(al_equal(wty, "i8") || al_equal(wty, "i16") || al_equal(wty, "i32"))))
-      ? ag
-      : t0
-  );
-  const rb = (
-    ((bg >= 0n) && (!(al_equal(wty, "i8") || al_equal(wty, "i16") || al_equal(wty, "i32"))))
-      ? bg
-      : t1
-  );
-  const saveT0 = al_bool((!(ra === ag)));
-  const saveT1 = al_bool((!(rb === bg)));
+  const useS16A = ((!al_truthy(remP)) ? ((!al_truthy(sub64P)) ? ((ag < 0n) ? aConstP : null) : null) : null);
+  const useS17B = ((!al_truthy(remP)) ? ((!al_truthy(sub64P)) ? ((bg < 0n) ? bConstP : null) : null) : null);
+  const ra = (((ag >= 0n) && (!al_truthy(sub64P))) ? ag : (al_truthy(useS16A) ? 16n : t0));
+  const rb = (((bg >= 0n) && (!al_truthy(sub64P))) ? bg : (al_truthy(useS17B) ? 17n : t1));
+  const saveT0 = (al_bool((!(ra === ag))) && al_bool((!al_truthy(useS16A))));
+  const saveT1 = (al_bool((!(rb === bg))) && al_bool((!al_truthy(useS17B))));
+  const loadA = al_bool((!(ra === ag)));
+  const loadB = al_bool((!(rb === bg)));
   const rD = ((dg >= 0n) ? dg : 16n);
   const s0 = (al_truthy(saveT0) ? xaBeA64EmitStoreOff(sym("x"), ra, 29n, tmp0, 17n, st) : st);
   const s1 = (al_truthy(saveT1) ? xaBeA64EmitStoreOff(sym("x"), rb, 29n, tmp1, 17n, s0) : s0);
   const s2 = (
-    al_truthy(saveT0)
+    al_truthy(loadA)
       ? (() => {
         const __th_1 = s1;
         const __th_2 = xaBeA64LoadOpGpr(opA, ra, locMap, vmap, fr, null, dataMap, __th_1);
@@ -1112,7 +1133,7 @@ function xaBeA64EmitDivrem(opstr, d0Ty, dstXloc, opA, opB, locMap, vmap, fr, dat
       : s1
   );
   const s3 = (
-    al_truthy(saveT1)
+    al_truthy(loadB)
       ? (() => {
         const __th_1 = s2;
         const __th_2 = xaBeA64LoadOpGpr(opB, rb, locMap, vmap, fr, null, dataMap, __th_1);
@@ -1120,15 +1141,19 @@ function xaBeA64EmitDivrem(opstr, d0Ty, dstXloc, opA, opB, locMap, vmap, fr, dat
       })()
       : s2
   );
-  const divOp = (al_truthy(signedP) ? sym("sdiv") : sym("udiv"));
-  const lzR = xaBeA64NewLbl(".La_divz_", s3);
-  const ldivz = head(lzR);
-  const s4 = (() => {
-    const __th_1 = tail(lzR);
-    const __th_2 = xaBeA64Emit([sym("cbz"), rb, ldivz], __th_1);
-    const __th_3 = xaBeA64EmitCold([sym("lbl"), ldivz], __th_2);
-    return xaBeA64EmitTrapCallCold("rt_div_zero", fr, __th_3);
-  })();
+  const divOp = (al_truthy(signedP) ? sym("sdiv") : (al_truthy(u32P) ? sym("udiv32") : sym("udiv")));
+  const s4 = (
+    al_truthy(nzP)
+      ? s3
+      : (() => {
+        const lzR = xaBeA64NewLbl(".La_divz_", s3);
+        const ldivz = head(lzR);
+        const __th_1 = tail(lzR);
+        const __th_2 = xaBeA64Emit([sym("cbz"), rb, ldivz], __th_1);
+        const __th_3 = xaBeA64EmitCold([sym("lbl"), ldivz], __th_2);
+        return xaBeA64EmitTrapCallCold("rt_div_zero", fr, __th_3);
+      })()
+  );
   const s5 = (
     al_truthy(remP)
       ? (() => {
@@ -2410,7 +2435,7 @@ function xaBeA64SplitCallArgs(args, gidx, fidx, eidx, vmap, valtbl, locMap, regP
     const targs = ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"];
     const tfp = ["d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7"];
     if (al_truthy(fpOrSimd)) {
-      if ((fidx < 8n)) {
+      if (al_truthy(xaAirIntFpArgRegP(null, fidx))) {
         const dstReg = nth(fidx, tfp);
         if (al_eq(tag, sym("var"))) {
           const loc0 = xaBeA64RaLoc(locMap, xaAirRaVmapGet(vmap, xaAirVOpArg1(op)));
@@ -2897,5 +2922,667 @@ function xaBeA64EmitFminmax(opstr, dstXloc, opA, opB, locMap, vmap, fr, dataMap,
   const __th_2 = xaBeA64Emit([sym("fcmp-d"), ra, rb], __th_1);
   const __th_3 = xaBeA64Emit([sym("fcsel-d"), rD, ra, rb, (al_equal(opstr, "l.fmin") ? "mi" : "gt")], __th_2);
   return xaBeA64StoreFpr(dstXloc, rD, fr, __th_3);
+}
+
+/** Lower single- or multi-value call return reception across FPR and GPR/TC lanes, skipping unused MV lanes. */
+function xaBeA64EmitRecvResultsEx(dsts, locMap, vmap, fr, useCntM, st) {
+  if ((dsts === null)) {
+    return st;
+  } else {
+    const sp = xaBeA64SplitRecvDstsEx(dsts, locMap, vmap, fr, useCntM, 0n, null, null, null, null);
+    const gprRa = nth(0n, sp);
+    const gprXl = nth(1n, sp);
+    const gprLive = nth(2n, sp);
+    const fpPairs = nth(3n, sp);
+    const fpMovs = xaBeA64ResolveParcopyFast(fpPairs);
+    const st1 = (
+      (pairp(fpMovs) && al_eq(head(fpMovs), sym("err")))
+        ? (() => { throw new Error(("A64 recv FP parcopy error: " + nth(1n, fpMovs))); })()
+        : xaBeA64EmitParcopyMovs(fpMovs, fr, st)
+    );
+    const ng = xaListLen(gprXl);
+    if ((ng === 0n)) {
+      return st1;
+    } else if ((ng === 1n)) {
+      if (al_truthy(head(gprLive))) {
+        return xaBeA64StoreGpr(head(gprXl), 0n, st1);
+      } else {
+        return st1;
+      }
+    } else {
+      return xaBeA64EmitMvGprRecvCore(gprRa, gprXl, gprLive, fr, null, st1);
+    }
+  }
+}
+
+/** Lower single- or multi-value call return reception across both FPR and GPR/TC return lanes. */
+function xaBeA64EmitRecvResults(dsts, locMap, vmap, fr, st) {
+  return xaBeA64EmitRecvResultsEx(dsts, locMap, vmap, fr, null, st);
+}
+
+/** Compute the base pointer to GC-staged argv slots (or 0 when `argc == 0`) into `reg`. */
+function xaBeA64EmitArgvPtr(reg, argc, fr, st) {
+  if ((argc === 0n)) {
+    return xaBeA64Emit([sym("movz"), reg, 0n, 0n], st);
+  } else {
+    return xaBeA64EmitAddOff(reg, 29n, xaBeA64StageArgvOff(fr, argc), 17n, st);
+  }
+}
+
+/** Check whether all closure-call arguments are GPR/val (eligible for the inline direct `blr` fast path). */
+function xaBeA64ArgsAllGprP(args, valtbl) {
+  if ((args === null)) {
+    return true;
+  } else {
+    const oty = xaAirVOpType(head(args), valtbl);
+    const rk = xaAirRaRepKind(xaAirRaNormRep(((oty === null) ? "val" : oty)));
+    if ((al_eq(rk, sym("fp")) || al_eq(rk, sym("simd")))) {
+      return null;
+    } else {
+      return xaBeA64ArgsAllGprP(tail(args), valtbl);
+    }
+  }
+}
+
+/**
+ * Lower `call.clo` / `h.mv.call`: inline tag-4 + arity check with direct `blr` for <=8 GPR args,
+ * falling back to GC-staged argv + `rt_call_clo` for variadic, mismatched, or multi-value calls.
+ */
+function xaBeA64EmitCallCloEx(dsts, args, locMap, vmap, fr, valtbl, dataMap, useCntM, st) {
+  const opClo = head(args);
+  const cargs = tail(args);
+  const argc = xaListLen(cargs);
+  if (((argc <= 8n) && (xaListLen(dsts) <= 1n) && al_truthy(xaBeA64ArgsAllGprP(cargs, valtbl)))) {
+    const lslowR = xaBeA64NewLbl(".Lccslw_", st);
+    const lslow = head(lslowR);
+    const ldoneR = xaBeA64NewLbl(".Lccdn_", tail(lslowR));
+    const ldone = head(ldoneR);
+    const st0 = tail(ldoneR);
+    const st1a = (() => {
+      const __th_1 = st0;
+      const __th_2 = xaBeA64LoadOpGpr(opClo, 16n, locMap, vmap, fr, null, dataMap, __th_1);
+      const __th_3 = xaBeA64Emit([sym("and-bm"), 17n, 16n, 0n, 2n], __th_2);
+      const __th_4 = xaBeA64Emit([sym("cmp-i"), 17n, 4n], __th_3);
+      const __th_5 = xaBeA64Emit([sym("bcond"), "ne", lslow], __th_4);
+      return xaBeA64Emit([sym("ldur-x"), 17n, 16n, 12n], __th_5);
+    })();
+    const st1 = (
+      (argc === 0n)
+        ? xaBeA64Emit([sym("cbnz"), 17n, lslow], st1a)
+        : (() => {
+          const __th_1 = st1a;
+          const __th_2 = xaBeA64Emit([sym("cmp-i"), 17n, argc], __th_1);
+          return xaBeA64Emit([sym("bcond"), "ne", lslow], __th_2);
+        })()
+    );
+    const cloPair = (
+      al_eq(xaAirVOpTag(opClo), sym("var"))
+        ? [cons("x9", xaBeA64RaLoc(locMap, xaAirRaVmapGet(vmap, xaAirVOpArg1(opClo))))]
+        : null
+    );
+    const st2 = xaBeA64EmitFixedArgsSetup(cargs, cloPair, valtbl, locMap, vmap, fr, dataMap, st1);
+    const st3 = (
+      al_eq(xaAirVOpTag(opClo), sym("var"))
+        ? st2
+        : xaBeA64LoadOpGpr(opClo, 9n, locMap, vmap, fr, null, dataMap, st2)
+    );
+    const st4 = (() => {
+      const __th_1 = st3;
+      const __th_2 = xaBeA64Emit([sym("ldur-x"), 16n, 9n, 4n], __th_1);
+      const __th_3 = xaBeA64Emit([sym("blr"), 16n], __th_2);
+      return xaBeA64Emit([sym("lbl"), ldone], __th_3);
+    })();
+    const st5a = xaBeA64StageArgvLoop(cargs, 0n, argc, fr, locMap, vmap, dataMap, [cons([sym("lbl"), lslow], nth(1n, st4)), nth(0n, st4), nth(2n, st4)]);
+    const st5b = (() => {
+      const __th_1 = st5a;
+      const __th_2 = xaBeA64LoadOpGpr(opClo, 0n, locMap, vmap, fr, null, dataMap, __th_1);
+      const __th_3 = xaBeA64EmitImm64(1n, argc, __th_2);
+      const __th_4 = xaBeA64EmitArgvPtr(2n, argc, fr, __th_3);
+      const __th_5 = xaBeA64Emit([sym("bl"), "rt_call_clo"], __th_4);
+      const __th_6 = xaBeA64ScrubStageSlots(argc, fr, __th_5);
+      return xaBeA64Emit([sym("b"), ldone], __th_6);
+    })();
+    const st5 = [nth(1n, st5b), nth(0n, st5b), nth(2n, st5b)];
+    return xaBeA64EmitRecvResultsEx(dsts, locMap, vmap, fr, useCntM, st5);
+  } else {
+    const st0 = (
+      al_truthy(xaBeA64DstsNeedMvP(dsts, useCntM, null))
+        ? xaBeA64Emit([sym("str-x"), 31n, 28n, 224n], st)
+        : st
+    );
+    const st1 = xaBeA64StageArgvLoop(cargs, 0n, argc, fr, locMap, vmap, dataMap, st0);
+    const st2 = xaBeA64LoadOpGpr(opClo, 0n, locMap, vmap, fr, null, dataMap, st1);
+    const __th_1 = (() => {
+      const __th_1 = st2;
+      const __th_2 = xaBeA64EmitImm64(1n, argc, __th_1);
+      const __th_3 = xaBeA64EmitArgvPtr(2n, argc, fr, __th_2);
+      return xaBeA64Emit([sym("bl"), "rt_call_clo"], __th_3);
+    })();
+    const __th_2 = xaBeA64ScrubStageSlots(argc, fr, __th_1);
+    return xaBeA64EmitRecvResultsEx(dsts, locMap, vmap, fr, useCntM, __th_2);
+  }
+}
+
+/** Lower `call.clo` / `h.mv.call` using conservative full-MV reception when use counts are absent. */
+function xaBeA64EmitCallClo(dsts, args, locMap, vmap, fr, valtbl, dataMap, st) {
+  return xaBeA64EmitCallCloEx(dsts, args, locMap, vmap, fr, valtbl, dataMap, null, st);
+}
+
+/** Lower `call.rt` via GC-staged `(argc, argv)` for variadic runtime entries or fixed AAPCS64 register setup. */
+function xaBeA64EmitCallRtEx(dsts, args, locMap, vmap, fr, valtbl, dataMap, useCntM, st) {
+  const rtName = xaAirVCalleeName(args);
+  const cargs = tail(args);
+  const varP = xaBeA64RtVariadicP(rtName);
+  const st0 = (
+    al_truthy(xaBeA64DstsNeedMvP(dsts, useCntM, null))
+      ? xaBeA64Emit([sym("str-x"), 31n, 28n, 224n], st)
+      : st
+  );
+  if (al_truthy(varP)) {
+    const argc = xaListLen(cargs);
+    const st1 = xaBeA64StageArgvLoop(cargs, 0n, argc, fr, locMap, vmap, dataMap, st0);
+    const __th_1 = (() => {
+      const __th_1 = st1;
+      const __th_2 = xaBeA64EmitImm64(0n, argc, __th_1);
+      const __th_3 = xaBeA64EmitArgvPtr(1n, argc, fr, __th_2);
+      return xaBeA64Emit([sym("bl"), rtName], __th_3);
+    })();
+    const __th_2 = xaBeA64ScrubStageSlots(argc, fr, __th_1);
+    return xaBeA64EmitRecvResultsEx(dsts, locMap, vmap, fr, useCntM, __th_2);
+  } else {
+    const st1 = (() => {
+      const __th_1 = st0;
+      const __th_2 = xaBeA64EmitFixedArgsSetup(cargs, null, valtbl, locMap, vmap, fr, dataMap, __th_1);
+      return xaBeA64Emit([sym("bl"), rtName], __th_2);
+    })();
+    return xaBeA64EmitRecvResultsEx(dsts, locMap, vmap, fr, useCntM, st1);
+  }
+}
+
+/** Lower `call.rt` using conservative full-MV reception when use counts are absent. */
+function xaBeA64EmitCallRt(dsts, args, locMap, vmap, fr, valtbl, dataMap, st) {
+  return xaBeA64EmitCallRtEx(dsts, args, locMap, vmap, fr, valtbl, dataMap, null, st);
+}
+
+/**
+ * Stage the arguments of a direct `call` / `call.u` instruction `ins` (operands `args`, callee first) into
+ * `x0..x7` / `d0..d7` (+ Tier-1 `d16..d23` / Tier-2 `[sp + 8*j]` when `ins` carries `(attr abi ...)`).
+ */
+function xaBeA64CallStageArgs(ins, args, valtbl, locMap, vmap, fr, dataMap, st) {
+  const lay = xaAirIntCallLayout(ins, xaAirRaTargetA64());
+  if ((lay === null)) {
+    return xaBeA64EmitFixedArgsSetup(tail(args), null, valtbl, locMap, vmap, fr, dataMap, st);
+  } else {
+    return xaBeA64EmitAbiArgsSetup(lay, tail(args), null, valtbl, locMap, vmap, fr, dataMap, null, st);
+  }
+}
+
+/** Receive the results `dsts` of a direct call instruction `ins` from their ABI registers (direct parcopy for `raw-mv`). */
+function xaBeA64CallRecv(ins, dsts, locMap, vmap, fr, useCntM, st) {
+  if (al_truthy(xaAirIntCallRawMvP(ins))) {
+    return xaBeA64EmitRecvRawMv(dsts, locMap, vmap, fr, useCntM, st);
+  } else {
+    return xaBeA64EmitRecvResultsEx(dsts, locMap, vmap, fr, useCntM, st);
+  }
+}
+
+/** Maximum Tier-2 outgoing slot count across all instructions of block `insts` from `i` to `n`. */
+function xaBeA64Tier2MaxInsts(insts, i, n, tgt, acc) {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    const m = (
+      (al_equal(op, "call") || al_equal(op, "call.u"))
+        ? xaAirIntTier2Count(xaAirIntCallLayout(ins, tgt))
+        : 0n
+    );
+    return xaBeA64Tier2MaxInsts(insts, al_wrap((i + 1n)), n, tgt, ((m > acc) ? m : acc));
+  }
+}
+
+/** Maximum Tier-2 outgoing slot count across all blocks of `blks` from `b` to `nb`. */
+function xaBeA64Tier2MaxBlks(blks, b, nb, tgt, acc) {
+  if ((b >= nb)) {
+    return acc;
+  } else {
+    const insts = xaAirBlkInsts(al_vec_ref(blks, b));
+    const acc1 = xaBeA64Tier2MaxInsts(insts, 0n, al_len(insts), tgt, acc);
+    return xaBeA64Tier2MaxBlks(blks, al_wrap((b + 1n)), nb, tgt, acc1);
+  }
+}
+
+/**
+ * Bytes of the outgoing Tier-2 argument area reserved at the bottom of the frame of AIR function `x`: the 16-byte
+ * rounded maximum over its Tier-2 call sites, stored in the frame record (`fr-tier2-out-bytes`).
+ */
+function xaBeA64Tier2OutBytes(x) {
+  if ((!(pairp(x) && al_eq(head(x), sym("air-fn"))))) {
+    return 0n;
+  } else {
+    const blks = xaAirFnBlocks(x);
+    return xaAirIntTier2Bytes(xaBeA64Tier2MaxBlks(blks, 0n, al_len(blks), xaAirRaTargetA64(), 0n));
+  }
+}
+
+/** True when AArch64 MIR list `xs` loads any incoming Tier-2 parameter from `[x29 + disp]` (`disp >= 16`). */
+function xaBeA64IrHasTier2InP(xs) {
+  if ((xs === null)) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const op = (pairp(ins) ? head(ins) : null);
+    if (((al_eq(op, sym("ldr-d")) || al_eq(op, sym("ldr-x"))) &&
+      pairp(tail(tail(tail(ins)))) &&
+      (nth(2n, ins) === 29n) &&
+      (nth(3n, ins) >= 16n))) {
+      return true;
+    } else if (((al_eq(op, sym("ldp-d-off")) || al_eq(op, sym("ldp-off"))) &&
+      pairp(tail(tail(tail(tail(ins))))) &&
+      (nth(3n, ins) === 29n) &&
+      (nth(4n, ins) >= 2n))) {
+      return true;
+    } else {
+      return xaBeA64IrHasTier2InP(tail(xs));
+    }
+  }
+}
+
+/** True when `x` (an AIR function or its MIR list) has incoming Tier-2 parameters and so must stay framed. */
+function xaBeA64Tier2InP(x) {
+  if ((pairp(x) && al_eq(head(x), sym("air-fn")))) {
+    return al_bool((xaAirIntTier2Count(xaAirIntFnLayout(x, xaAirRaTargetA64())) > 0n));
+  } else if (pairp(x)) {
+    return xaBeA64IrHasTier2InP(x);
+  } else {
+    return null;
+  }
+}
+
+/** Split AArch64 entry parameters under a `raw-f64-v2` layout `lay` into `(reg-pairs extras has-extra-p t2-loads)`. */
+function xaBeA64EntrySplitV2(params, pos, lay, locMap, vmap, liveM, target, regPairs, extras, t2Loads, hasEx) {
+  if ((params === null)) {
+    return [reverse(regPairs), reverse(extras), hasEx, reverse(t2Loads)];
+  } else {
+    const p = head(params);
+    const pname = xaAirVParamName(p);
+    const vid0 = xaAirRaVmapGet(vmap, pname);
+    const vid = ((vid0 === null) ? -1n : vid0);
+    const liveP = (al_bool((vid >= 0n)) && al_bool(liveM.has(vid)));
+    const loc = (al_truthy(liveP) ? xaBeA64RaLoc(locMap, vid) : null);
+    const slot = xaAirIntArgSlot(lay, pos);
+    const kind = head(slot);
+    const targs = xaAirRaTgtArgs(target);
+    if (al_eq(kind, sym("gpr"))) {
+      return xaBeA64EntrySplitV2(tail(params), al_wrap((pos + 1n)), lay, locMap, vmap, liveM, target, ((loc === null) ? regPairs : cons(cons(loc, nth(nth(1n, slot), targs)), regPairs)), extras, t2Loads, hasEx);
+    } else if (al_eq(kind, sym("fp"))) {
+      return xaBeA64EntrySplitV2(tail(params), al_wrap((pos + 1n)), lay, locMap, vmap, liveM, target, ((loc === null) ? regPairs : cons(cons(loc, nth(1n, slot)), regPairs)), extras, t2Loads, hasEx);
+    } else if (al_eq(kind, sym("tier2"))) {
+      return xaBeA64EntrySplitV2(tail(params), al_wrap((pos + 1n)), lay, locMap, vmap, liveM, target, regPairs, extras, ((loc === null) ? t2Loads : cons(cons(nth(1n, slot), loc), t2Loads)), hasEx);
+    } else if (al_eq(kind, sym("extra"))) {
+      return xaBeA64EntrySplitV2(tail(params), al_wrap((pos + 1n)), lay, locMap, vmap, liveM, target, regPairs, ((loc === null) ? extras : cons([nth(1n, slot), nth(2n, slot), loc], extras)), t2Loads, true);
+    } else {
+      return xaBeA64EntrySplitV2(tail(params), al_wrap((pos + 1n)), lay, locMap, vmap, liveM, target, regPairs, extras, t2Loads, hasEx);
+    }
+  }
+}
+
+/** Emit loads for incoming Tier-2 stack parameters from `[x29 + 16 + 8*j]` into their AArch64 RA locations. */
+function xaBeA64LoadTier2Params(t2Loads, fr, st) {
+  if ((t2Loads === null)) {
+    return st;
+  } else {
+    const it = head(t2Loads);
+    const j = head(it);
+    const xloc = xaBeA64ResolveLoc(tail(it), fr);
+    const disp = al_wrap((16n + al_wrap((8n * j))));
+    const st1 = (al_eq(head(xloc), sym("fpr")) ? xaBeA64Emit([sym("ldr-d"), tail(xloc), 29n, disp], st) : (al_eq(head(xloc), sym("gpr")) ? xaBeA64Emit([sym("ldr-x"), tail(xloc), 29n, disp], st) : (() => {
+      const __th_1 = st;
+      const __th_2 = xaBeA64Emit([sym("ldr-x"), 16n, 29n, disp], __th_1);
+      return xaBeA64StoreGpr(xloc, 16n, __th_2);
+    })()));
+    return xaBeA64LoadTier2Params(tail(t2Loads), fr, st1);
+  }
+}
+
+/** Emit entry parameter copies for an AArch64 `raw-f64-v2` function (Tier-1 `d16..d23` + Tier-2 `[x29 + 16 + 8*j]`). */
+function xaBeA64EmitEntryParamsV2(airFn, raRes, locMap, vmap, fr, target, cloSelfVids, st) {
+  const params = xaAirFnParams(airFn);
+  const liveM = xaBeA64FrLiveM(fr);
+  const lay = xaAirIntFnLayout(airFn, target);
+  const sp = xaBeA64EntrySplitV2(params, 0n, lay, locMap, vmap, liveM, target, null, null, null, null);
+  const cloPairs = xaBeA64CloSelfPairs(cloSelfVids, locMap, liveM, null);
+  const regPairs = xaAppendFast(nth(0n, sp), cloPairs);
+  const extras = nth(1n, sp);
+  const hasExtraP = nth(2n, sp);
+  const t2Loads = nth(3n, sp);
+  const movs = xaBeA64ResolveParcopyFast(regPairs);
+  if ((pairp(movs) && al_eq(head(movs), sym("err")))) {
+    throw new Error(("A64 entry v2 parcopy error: " + nth(1n, movs)));
+  } else {
+    const __th_1 = st;
+    const __th_2 = xaBeA64EmitParcopyMovs(movs, fr, __th_1);
+    const __th_3 = xaBeA64LoadExtraParams(hasExtraP, extras, fr, __th_2);
+    return xaBeA64LoadTier2Params(t2Loads, fr, __th_3);
+  }
+}
+
+/** Split AArch64 call arguments `args` under layout `lay` into `(reg-pairs imm-regs extras max-e t2-stores)`. */
+function xaBeA64SplitCallArgsLay(args, pos, lay, vmap, locMap, target, regPairs, immRegs, extras, maxE, t2Stores) {
+  if ((args === null)) {
+    return [reverse(regPairs), reverse(immRegs), reverse(extras), maxE, reverse(t2Stores)];
+  } else {
+    const op = head(args);
+    const tag = xaAirVOpTag(op);
+    const slot = xaAirIntArgSlot(lay, pos);
+    const kind = head(slot);
+    const targs = xaAirRaTgtArgs(target);
+    if ((al_eq(kind, sym("gpr")) || al_eq(kind, sym("fp")))) {
+      const dstReg = (al_eq(kind, sym("gpr")) ? nth(nth(1n, slot), targs) : nth(1n, slot));
+      if (al_eq(tag, sym("var"))) {
+        const loc = xaBeA64RaLoc(locMap, xaAirRaVmapGet(vmap, xaAirVOpArg1(op)));
+        return xaBeA64SplitCallArgsLay(tail(args), al_wrap((pos + 1n)), lay, vmap, locMap, target, cons(cons(dstReg, loc), regPairs), immRegs, extras, maxE, t2Stores);
+      } else {
+        return xaBeA64SplitCallArgsLay(tail(args), al_wrap((pos + 1n)), lay, vmap, locMap, target, regPairs, cons(cons(dstReg, op), immRegs), extras, maxE, t2Stores);
+      }
+    } else if (al_eq(kind, sym("tier2"))) {
+      return xaBeA64SplitCallArgsLay(tail(args), al_wrap((pos + 1n)), lay, vmap, locMap, target, regPairs, immRegs, extras, maxE, cons(cons(nth(1n, slot), op), t2Stores));
+    } else if (al_eq(kind, sym("extra"))) {
+      const ei = nth(1n, slot);
+      const rk = nth(2n, slot);
+      const ne = al_wrap((ei + (al_eq(rk, sym("simd")) ? 2n : 1n)));
+      return xaBeA64SplitCallArgsLay(tail(args), al_wrap((pos + 1n)), lay, vmap, locMap, target, regPairs, immRegs, cons([ei, rk, op], extras), ((ne > maxE) ? ne : maxE), t2Stores);
+    } else {
+      return xaBeA64SplitCallArgsLay(tail(args), al_wrap((pos + 1n)), lay, vmap, locMap, target, regPairs, immRegs, extras, maxE, t2Stores);
+    }
+  }
+}
+
+/** Store AArch64 Tier-2 call arguments into `[sp + 8*j]` using only `x16` (before Tier-1/ABI register parcopy). */
+function xaBeA64StoreTier2Args(t2Stores, locMap, vmap, fr, dataMap, st) {
+  if ((t2Stores === null)) {
+    return st;
+  } else {
+    const it = head(t2Stores);
+    const j = head(it);
+    const op = tail(it);
+    const disp = al_wrap((8n * j));
+    const varP = al_eq(xaAirVOpTag(op), sym("var"));
+    const xloc = (al_truthy(varP) ? xaBeA64VregLoc(xaAirVOpArg1(op), locMap, vmap, fr) : null);
+    const st1 = ((al_truthy(varP) && al_eq(head(xloc), sym("fpr"))) ? xaBeA64Emit([sym("str-d"), tail(xloc), 31n, disp], st) : ((al_truthy(varP) && al_eq(head(xloc), sym("mem"))) ? (() => {
+      const __th_1 = st;
+      const __th_2 = xaBeA64EmitLoadOff(sym("x"), 16n, 29n, tail(xloc), 17n, __th_1);
+      return xaBeA64Emit([sym("str-x"), 16n, 31n, disp], __th_2);
+    })() : ((al_truthy(varP) && al_eq(head(xloc), sym("gpr"))) ? xaBeA64Emit([sym("str-x"), tail(xloc), 31n, disp], st) : (() => {
+      const __th_1 = st;
+      const __th_2 = xaBeA64LoadOpGpr(op, 16n, locMap, vmap, fr, null, dataMap, __th_1);
+      return xaBeA64Emit([sym("str-x"), 16n, 31n, disp], __th_2);
+    })())));
+    return xaBeA64StoreTier2Args(tail(t2Stores), locMap, vmap, fr, dataMap, st1);
+  }
+}
+
+/** Set up AArch64 arguments under layout `lay`: extras -> Tier-2 `[sp + 8*j]` -> register parcopy -> immediates. */
+function xaBeA64EmitAbiArgsSetup(lay, args, extraPairs, valtbl, locMap, vmap, fr, dataMap, isTailP, st) {
+  const _chk = (
+    (al_truthy(isTailP) && (xaAirIntTier2Count(lay) > 0n))
+      ? (() => { throw new Error("A64 Tier-2 tailcall is forbidden (must demote)"); })()
+      : null
+  );
+  const target = xaAirRaTargetA64();
+  const sp = xaBeA64SplitCallArgsLay(args, 0n, lay, vmap, locMap, target, null, null, null, 0n, null);
+  const regPairs = xaAppendFast(nth(0n, sp), extraPairs);
+  const immRegs = nth(1n, sp);
+  const extras = nth(2n, sp);
+  const nQwords = nth(3n, sp);
+  const t2Stores = nth(4n, sp);
+  const st1 = (() => {
+    const __th_1 = st;
+    const __th_2 = xaBeA64StoreExtraCallArgs(extras, nQwords, locMap, vmap, fr, dataMap, __th_1);
+    return xaBeA64StoreTier2Args(t2Stores, locMap, vmap, fr, dataMap, __th_2);
+  })();
+  const movs = xaBeA64ResolveParcopyFast(regPairs);
+  if ((pairp(movs) && al_eq(head(movs), sym("err")))) {
+    throw new Error(("A64 ABI call parcopy error: " + nth(1n, movs)));
+  } else {
+    const __th_1 = st1;
+    const __th_2 = xaBeA64EmitParcopyMovs(movs, fr, __th_1);
+    return xaBeA64LoadImmCallArgs(immRegs, locMap, vmap, fr, dataMap, __th_2);
+  }
+}
+
+/** Build parcopy pairs for direct `raw-mv` GPR results (`x0..x7`, no marker check, no nil clamp, no mv-roots). */
+function xaBeA64RawMvGprPairs(raLocs, lives, idx, acc) {
+  if (((raLocs === null) || (lives === null))) {
+    return reverse(acc);
+  } else if ((idx >= 8n)) {
+    throw new Error(("A64 raw-mv GPR recv overflow: max 8 regs, got idx " + al_str(idx)));
+  } else if (al_truthy(head(lives))) {
+    return xaBeA64RawMvGprPairs(tail(raLocs), tail(lives), al_wrap((idx + 1n)), cons(cons(head(raLocs), ("x" + al_str(idx))), acc));
+  } else {
+    return xaBeA64RawMvGprPairs(tail(raLocs), tail(lives), al_wrap((idx + 1n)), acc);
+  }
+}
+
+/** Receive `raw-mv` call results directly from `d0..d7` and `x0..x7` via parallel copies (zero TC access). */
+function xaBeA64EmitRecvRawMv(dsts, locMap, vmap, fr, useCntM, st) {
+  if ((dsts === null)) {
+    return st;
+  } else {
+    const sp = xaBeA64SplitRecvDstsEx(dsts, locMap, vmap, fr, useCntM, 0n, null, null, null, null);
+    const gprRa = nth(0n, sp);
+    const gprLive = nth(2n, sp);
+    const fpPairs = nth(3n, sp);
+    const fpMovs = xaBeA64ResolveParcopyFast(fpPairs);
+    const st1 = (
+      (pairp(fpMovs) && al_eq(head(fpMovs), sym("err")))
+        ? (() => { throw new Error(("A64 raw-mv recv FP parcopy error: " + nth(1n, fpMovs))); })()
+        : xaBeA64EmitParcopyMovs(fpMovs, fr, st)
+    );
+    const gprPairs = xaBeA64RawMvGprPairs(gprRa, gprLive, 0n, null);
+    const gprMovs = xaBeA64ResolveParcopyFast(gprPairs);
+    if ((pairp(gprMovs) && al_eq(head(gprMovs), sym("err")))) {
+      throw new Error(("A64 raw-mv recv GPR parcopy error: " + nth(1n, gprMovs)));
+    } else {
+      return xaBeA64EmitParcopyMovs(gprMovs, fr, st1);
+    }
+  }
+}
+
+/** Scan AArch64 MIR `ir-list` before the first call for `[x29 + 16 + 8*j]` Tier-2 entry loads (single or paired). */
+function xaBeA64T2ScanEntry(xs, idx, start, end, acc) {
+  if ((xs === null)) {
+    return [start, end, reverse(acc)];
+  } else {
+    const ins = head(xs);
+    const op = (pairp(ins) ? head(ins) : null);
+    if ((al_eq(op, sym("bl")) || al_eq(op, sym("blr")))) {
+      return [start, end, reverse(acc)];
+    } else if (((al_eq(op, sym("ldr-d")) || al_eq(op, sym("ldr-x"))) &&
+      pairp(tail(tail(tail(ins)))) &&
+      (nth(2n, ins) === 29n) &&
+      (nth(3n, ins) >= 16n) &&
+      (al_mod(al_wrap((nth(3n, ins) - 16n)), 8n) === 0n))) {
+      const j = al_wrap(al_div(al_wrap((nth(3n, ins) - 16n)), 8n));
+      return xaBeA64T2ScanEntry(tail(xs), al_wrap((idx + 1n)), ((start < 0n) ? idx : start), al_wrap((idx + 1n)), cons([j, idx, nth(1n, ins)], acc));
+    } else if (((al_eq(op, sym("ldp-d-off")) || al_eq(op, sym("ldp-off"))) &&
+      pairp(tail(tail(tail(tail(ins))))) &&
+      (nth(3n, ins) === 29n) &&
+      (nth(4n, ins) >= 2n))) {
+      const j = al_wrap((nth(4n, ins) - 2n));
+      return xaBeA64T2ScanEntry(tail(xs), al_wrap((idx + 1n)), ((start < 0n) ? idx : start), al_wrap((idx + 1n)), cons([al_wrap((j + 1n)), idx, nth(2n, ins)], cons([j, idx, nth(1n, ins)], acc)));
+    } else {
+      return xaBeA64T2ScanEntry(tail(xs), al_wrap((idx + 1n)), start, end, acc);
+    }
+  }
+}
+
+/** Scan AArch64 MIR `ir-list` for Tier-2 call sites: `(bl-idx callee (j store-idx) ...)` (single or paired stores). */
+function xaBeA64T2ScanCalls(xs, idx, curStores, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const ins = head(xs);
+    const op = (pairp(ins) ? head(ins) : null);
+    if (((al_eq(op, sym("str-d")) || al_eq(op, sym("str-x"))) &&
+      pairp(tail(tail(tail(ins)))) &&
+      (nth(2n, ins) === 31n) &&
+      (nth(3n, ins) >= 0n) &&
+      (al_mod(nth(3n, ins), 8n) === 0n))) {
+      const j = al_wrap(al_div(nth(3n, ins), 8n));
+      return xaBeA64T2ScanCalls(tail(xs), al_wrap((idx + 1n)), cons(cons(j, idx), curStores), acc);
+    } else if (((al_eq(op, sym("stp-d-off")) || al_eq(op, sym("stp-off"))) &&
+      pairp(tail(tail(tail(tail(ins))))) &&
+      (nth(3n, ins) === 31n) &&
+      (nth(4n, ins) >= 0n))) {
+      const j = nth(4n, ins);
+      return xaBeA64T2ScanCalls(tail(xs), al_wrap((idx + 1n)), cons(cons(al_wrap((j + 1n)), idx), cons(cons(j, idx), curStores)), acc);
+    } else if ((al_eq(op, sym("bl")) && pairp(tail(ins)))) {
+      return xaBeA64T2ScanCalls(tail(xs), al_wrap((idx + 1n)), null, ((curStores === null) ? acc : cons([idx, al_str(nth(1n, ins)), reverse(curStores)], acc)));
+    } else if ((al_eq(op, sym("lbl")) ||
+      al_eq(op, sym("b")) ||
+      al_eq(op, sym("bcond")) ||
+      al_eq(op, sym("cbz")) ||
+      al_eq(op, sym("cbnz")) ||
+      al_eq(op, sym("blr")) ||
+      al_eq(op, sym("ret")) ||
+      ((al_eq(op, sym("sub-i")) ||
+          al_eq(op, sym("add-i")) ||
+          al_eq(op, sym("sub-r")) ||
+          al_eq(op, sym("add-r")) ||
+          al_eq(op, sym("mov-rr"))) &&
+        pairp(tail(ins)) &&
+        (nth(1n, ins) === 31n)))) {
+      return xaBeA64T2ScanCalls(tail(xs), al_wrap((idx + 1n)), null, acc);
+    } else {
+      return xaBeA64T2ScanCalls(tail(xs), al_wrap((idx + 1n)), curStores, acc);
+    }
+  }
+}
+
+/** Text of the `(air-fn ...) (tier2-v1 ...)` sections of one AArch64 dump entry for AIR function `afn` and `ir-list`. */
+function xaBeA64Tier2DumpEv(afn, irList) {
+  const tgt = xaAirRaTargetA64();
+  const ob = xaBeA64Tier2OutBytes(afn);
+  const mIn = xaAirIntTier2Count(xaAirIntFnLayout(afn, tgt));
+  const ec = ((mIn > 0n) ? xaBeA64T2ScanEntry(irList, 0n, -1n, 0n, null) : [0n, 0n, null]);
+  const cs = ((ob > 0n) ? xaBeA64T2ScanCalls(irList, 0n, null, null) : null);
+  const afnSec = ("(air-fn " + (xaIrSexpEsc(xaAirFnName(afn)) + ") "));
+  return (afnSec + xaBeT2FmtSection(afn, tgt, ob, ec, cs));
+}
+
+/** Resolves the `i`-th destination `xloc` of a multi-dst AArch64 `l.isa` instruction. */
+// local
+function xaBeA64IsaDstXloc(dsts, i, locMap, vmap, fr) {
+  return xaBeA64VregLoc(xaAirVDstName(nth(i, dsts)), locMap, vmap, fr);
+}
+
+/** Lowers AArch64 `hvc #0` / `smc #0` (SMCCC `x0..x3` -> `x0..x3`) using frame temp slots to avoid overlaps. */
+// local
+function xaBeA64LowerIsaSmccc(op, dsts, args, locMap, vmap, fr, dataMap, st) {
+  const d0 = xaBeA64IsaDstXloc(dsts, 0n, locMap, vmap, fr);
+  const d1 = xaBeA64IsaDstXloc(dsts, 1n, locMap, vmap, fr);
+  const d2 = xaBeA64IsaDstXloc(dsts, 2n, locMap, vmap, fr);
+  const d3 = xaBeA64IsaDstXloc(dsts, 3n, locMap, vmap, fr);
+  const t0 = xaBeA64FrTmp0(fr);
+  const t1 = xaBeA64FrTmp1(fr);
+  const t2 = xaBeA64FrTmp2(fr);
+  const t3 = xaBeA64FrTmp3(fr);
+  const __th_1 = st;
+  const __th_2 = xaBeA64LoadOpGpr(nth(0n, args), 16n, locMap, vmap, fr, null, dataMap, __th_1);
+  const __th_3 = xaBeA64EmitStoreOff(sym("x"), 16n, 29n, t0, 17n, __th_2);
+  const __th_4 = xaBeA64LoadOpGpr(nth(1n, args), 16n, locMap, vmap, fr, null, dataMap, __th_3);
+  const __th_5 = xaBeA64EmitStoreOff(sym("x"), 16n, 29n, t1, 17n, __th_4);
+  const __th_6 = xaBeA64LoadOpGpr(nth(2n, args), 16n, locMap, vmap, fr, null, dataMap, __th_5);
+  const __th_7 = xaBeA64EmitStoreOff(sym("x"), 16n, 29n, t2, 17n, __th_6);
+  const __th_8 = xaBeA64LoadOpGpr(nth(3n, args), 16n, locMap, vmap, fr, null, dataMap, __th_7);
+  const __th_9 = xaBeA64EmitStoreOff(sym("x"), 16n, 29n, t3, 17n, __th_8);
+  const __th_10 = xaBeA64EmitLoadOff(sym("x"), 0n, 29n, t0, 17n, __th_9);
+  const __th_11 = xaBeA64EmitLoadOff(sym("x"), 1n, 29n, t1, 17n, __th_10);
+  const __th_12 = xaBeA64EmitLoadOff(sym("x"), 2n, 29n, t2, 17n, __th_11);
+  const __th_13 = xaBeA64EmitLoadOff(sym("x"), 3n, 29n, t3, 17n, __th_12);
+  const __th_14 = xaBeA64Emit([op, 0n], __th_13);
+  const __th_15 = xaBeA64EmitStoreOff(sym("x"), 0n, 29n, t0, 17n, __th_14);
+  const __th_16 = xaBeA64EmitStoreOff(sym("x"), 1n, 29n, t1, 17n, __th_15);
+  const __th_17 = xaBeA64EmitStoreOff(sym("x"), 2n, 29n, t2, 17n, __th_16);
+  const __th_18 = xaBeA64EmitStoreOff(sym("x"), 3n, 29n, t3, 17n, __th_17);
+  const __th_19 = xaBeA64EmitLoadOff(sym("x"), 16n, 29n, t0, 17n, __th_18);
+  const __th_20 = xaBeA64StoreGpr(d0, 16n, __th_19);
+  const __th_21 = xaBeA64EmitLoadOff(sym("x"), 16n, 29n, t1, 17n, __th_20);
+  const __th_22 = xaBeA64StoreGpr(d1, 16n, __th_21);
+  const __th_23 = xaBeA64EmitLoadOff(sym("x"), 16n, 29n, t2, 17n, __th_22);
+  const __th_24 = xaBeA64StoreGpr(d2, 16n, __th_23);
+  const __th_25 = xaBeA64EmitLoadOff(sym("x"), 16n, 29n, t3, 17n, __th_24);
+  return xaBeA64StoreGpr(d3, 16n, __th_25);
+}
+
+/**
+ * Lowers privileged & ISA AArch64 `l.isa` instructions (`mrs`/`msr`, `rndr`/`rndrrs`, `hvc0`/`smc0`, `wfi`,
+ * cache maintenance by VA, and explicit barriers); fails closed on non-AArch64 or disallowed sysregs.
+ */
+function xaBeA64LowerIsa(ins, dsts, args, locMap, vmap, fr, dataMap, st) {
+  const attrs = xaAirInstAttrs(ins);
+  const ka = xaAirVGetAttr(attrs, "isa");
+  const kind = (((!(ka === null)) && stringp(tail(ka))) ? tail(ka) : "");
+  if (al_equal(kind, "a64-mrs")) {
+    const sa = xaAirVGetAttr(attrs, "sysreg");
+    const sname = (((!(sa === null)) && stringp(tail(sa))) ? tail(sa) : "");
+    const sinfo = xaAirA64SysregInfo(sname);
+    const _ok = (
+      ((!(sinfo === null)) && (!(al_equal(nth(1n, sinfo), "wo"))))
+        ? true
+        : (() => { throw new Error(("xa_be_a64: disallowed mrs sysreg " + sname)); })()
+    );
+    const d0 = xaBeA64IsaDstXloc(dsts, 0n, locMap, vmap, fr);
+    const __th_1 = st;
+    const __th_2 = xaBeA64Emit([sym("mrs-sysreg"), 16n, nth(0n, sinfo)], __th_1);
+    return xaBeA64StoreGpr(d0, 16n, __th_2);
+  } else if (al_equal(kind, "a64-msr")) {
+    const sa = xaAirVGetAttr(attrs, "sysreg");
+    const sname = (((!(sa === null)) && stringp(tail(sa))) ? tail(sa) : "");
+    const sinfo = xaAirA64SysregInfo(sname);
+    const _ok = (
+      ((!(sinfo === null)) && (!(al_equal(nth(1n, sinfo), "ro"))))
+        ? true
+        : (() => { throw new Error(("xa_be_a64: disallowed msr sysreg " + sname)); })()
+    );
+    const __th_1 = st;
+    const __th_2 = xaBeA64LoadOpGpr(nth(0n, args), 16n, locMap, vmap, fr, null, dataMap, __th_1);
+    return xaBeA64Emit([sym("msr-sysreg"), 16n, nth(0n, sinfo)], __th_2);
+  } else if ((al_equal(kind, "a64-rndr") || al_equal(kind, "a64-rndrrs"))) {
+    const d0 = xaBeA64IsaDstXloc(dsts, 0n, locMap, vmap, fr);
+    const d1 = xaBeA64IsaDstXloc(dsts, 1n, locMap, vmap, fr);
+    const enc = (al_equal(kind, "a64-rndr") ? 22816n : 22817n);
+    const __th_1 = st;
+    const __th_2 = xaBeA64Emit([sym("mrs-sysreg"), 16n, enc], __th_1);
+    const __th_3 = xaBeA64Emit([sym("cset"), 17n, "ne"], __th_2);
+    const __th_4 = xaBeA64StoreGpr(d1, 17n, __th_3);
+    return xaBeA64StoreGpr(d0, 16n, __th_4);
+  } else if (al_equal(kind, "a64-hvc0")) {
+    return xaBeA64LowerIsaSmccc(sym("hvc"), dsts, args, locMap, vmap, fr, dataMap, st);
+  } else if (al_equal(kind, "a64-smc0")) {
+    return xaBeA64LowerIsaSmccc(sym("smc"), dsts, args, locMap, vmap, fr, dataMap, st);
+  } else if (al_equal(kind, "a64-wfi")) {
+    return xaBeA64Emit([sym("wfi")], st);
+  } else if (al_equal(kind, "a64-dsb-sy")) {
+    return xaBeA64Emit([sym("dsb-sy")], st);
+  } else if (al_equal(kind, "a64-dsb-ish")) {
+    return xaBeA64Emit([sym("dsb-ish")], st);
+  } else if (al_equal(kind, "a64-dsb-ishst")) {
+    return xaBeA64Emit([sym("dsb-ishst")], st);
+  } else if (al_equal(kind, "a64-isb")) {
+    return xaBeA64Emit([sym("isb")], st);
+  } else if ((al_equal(kind, "a64-dc-cvac") ||
+    al_equal(kind, "a64-dc-civac") ||
+    al_equal(kind, "a64-dc-ivac") ||
+    al_equal(kind, "a64-ic-ivau"))) {
+    const mop = (al_equal(kind, "a64-dc-cvac") ? sym("dc-cvac") : (al_equal(kind, "a64-dc-civac") ? sym("dc-civac") : (al_equal(kind, "a64-dc-ivac") ? sym("dc-ivac") : sym("ic-ivau"))));
+    const __th_1 = st;
+    const __th_2 = xaBeA64LoadOpGpr(nth(0n, args), 16n, locMap, vmap, fr, null, dataMap, __th_1);
+    return xaBeA64Emit([mop, 16n], __th_2);
+  } else {
+    throw new Error(("xa_be_a64: unsupported or wrong-arch l.isa kind: " + kind));
+  }
 }
 

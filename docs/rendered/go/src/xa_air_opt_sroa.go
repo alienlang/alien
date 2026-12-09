@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 250 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 251 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2534,8 +2534,9 @@ func xaAirSroaLoopGrpP(ps any, cand any, blocks any, blkidx any) any {
 	}
 }
 
-// One phi group `(ps fs fields consts r0 ext)` from a component `ps`, or nil without a uniformly shaped feeding root, a
-// parameter on a CFG cycle, or (unless `ext-ok`) with an entry value feeding it.
+// One phi group `(ps fs fields consts r0 ext)` from a component `ps`, or nil without a uniformly shaped feeding root,
+// or with an entry value feeding it unless `ext-ok` and the group is loop-carried (only a loop can version on its
+// shape). A group every edge feeds with fresh roots may be acyclic: an `if` or `match` whose arms each build the record.
 func xaAirSroaMkGroup(ps any, bx any, inc any, alias any, roots any, cand any, cvm any, extOk any) any {
 	fe := xaAirSroaGf(ps, inc, alias, roots, cand, alCons(map[any]any{}, nil))
 	fs := mapKeys(alHead(fe))
@@ -2543,7 +2544,7 @@ func xaAirSroaMkGroup(ps any, bx any, inc any, alias any, roots any, cand any, c
 	if ((r0 == nil) ||
 		(alTruthy(alTail(fe)) && (!alTruthy(extOk))) ||
 		(!(alTruthy(xaAirSroaShapesOk(fs, roots, r0)))) ||
-		(!(alTruthy(xaAirSroaLoopGrpP(ps, cand, alHead(bx), alTail(bx)))))) {
+		(alTruthy(alTail(fe)) && (!(alTruthy(xaAirSroaLoopGrpP(ps, cand, alHead(bx), alTail(bx))))))) {
 		return nil
 	} else {
 		sp := func() any { if alEqual(xaAirSroaRKind(r0), "pair") { return alCons(map[any]any{}, []any{alCons(-1, "val"), alCons(-2, "val")}) }; return xaAirSroaSlotSplit(mapKeys(xaAirSroaRSlots(r0)), r0, fs, roots, cvm, map[any]any{}, nil) }()
@@ -4821,26 +4822,31 @@ func xaAirOptSroaInlRtP(rtName any, dataKinds any) any {
 					return alOr(
 						xaWordRtBitopP(rtName),
 						func() any {
-							return (alEqual(rtName, "rt_val_to_raw_i64") ||
-								alEqual(rtName, "rt_i64_to_val") ||
-								alEqual(rtName, "rt_b_vec_ref") ||
-								alEqual(rtName, "rt_b_f64") ||
-								alEqual(rtName, "rt_b_f64_add") ||
-								alEqual(rtName, "rt_b_f64_sub") ||
-								alEqual(rtName, "rt_b_f64_mul") ||
-								alEqual(rtName, "rt_b_f64_div") ||
-								alEqual(rtName, "rt_b_f64_lt") ||
-								alEqual(rtName, "rt_b_f64_gt") ||
-								alEqual(rtName, "rt_b_f64_eq") ||
-								alEqual(rtName, "rt_b_f64_sqrt") ||
-								alEqual(rtName, "rt_b_f64_to_int") ||
-								alEqual(rtName, "rt_b_f64_to_bits") ||
-								alEqual(rtName, "rt_b_bits_to_f64") ||
-								alEqual(rtName, "rt_b_f64_vec_ref") ||
-								alEqual(rtName, "rt_b_f32_vec_ref") ||
-								alEqual(rtName, "rt_b_i64_vec_ref") ||
-								alEqual(rtName, "rt_b_i32_vec_ref") ||
-								alEqual(rtName, "rt_b_u8_vec_ref"))
+							return alOr(
+								xaWordRtFixP(rtName),
+								func() any {
+									return (alEqual(rtName, "rt_val_to_raw_i64") ||
+										alEqual(rtName, "rt_i64_to_val") ||
+										alEqual(rtName, "rt_b_vec_ref") ||
+										alEqual(rtName, "rt_b_f64") ||
+										alEqual(rtName, "rt_b_f64_add") ||
+										alEqual(rtName, "rt_b_f64_sub") ||
+										alEqual(rtName, "rt_b_f64_mul") ||
+										alEqual(rtName, "rt_b_f64_div") ||
+										alEqual(rtName, "rt_b_f64_lt") ||
+										alEqual(rtName, "rt_b_f64_gt") ||
+										alEqual(rtName, "rt_b_f64_eq") ||
+										alEqual(rtName, "rt_b_f64_sqrt") ||
+										alEqual(rtName, "rt_b_f64_to_int") ||
+										alEqual(rtName, "rt_b_f64_to_bits") ||
+										alEqual(rtName, "rt_b_bits_to_f64") ||
+										alEqual(rtName, "rt_b_f64_vec_ref") ||
+										alEqual(rtName, "rt_b_f32_vec_ref") ||
+										alEqual(rtName, "rt_b_i64_vec_ref") ||
+										alEqual(rtName, "rt_b_i32_vec_ref") ||
+										alEqual(rtName, "rt_b_u8_vec_ref"))
+								},
+							)
 						},
 					)
 				},
@@ -4860,9 +4866,31 @@ func xaAirOptSroaFnDk(fn any, dk any) any {
 }
 
 // Optimizes an isolated function (after `-O2` SROA and f64 box forwarding with the module data kinds `dk`, the
-// H-to-L data-kind table its caller lowers with).
+// H-to-L data-kind table its caller lowers with). A `loop-opt` function whose cleaned-up CFG then threads a constant
+// tag dispatch (`xa-air-sroa-tt-clean`) runs SROA, box forwarding and the AIR-H pipeline once more on the result.
 func xaAirOptHFnDk(fn any, dk any) any {
-	return xaAirOptHFnWithLiterals(xaAirOptSroaFnDk(fn, dk), nil)
+	return xaAirOptHFnDkLit(fn, dk, nil)
+}
+
+// `xa-air-opt-h-fn-dk` with the module's literal vectors `literals` for AIR-H constant folding (the module optimizer
+// `xa-air-opt-h-mod-opts`, so `--emit-air-l` shows the code native lowering emits). A function the W13-C certifier
+// already finalized (`h-final`) is returned unchanged, so the certified AIR-H text is exactly what H2L lowers.
+func xaAirOptHFnDkLit(fn any, dk any, literals any) any {
+	if alTruthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "h-final")) {
+		return fn
+	} else {
+		h1 := xaAirOptHFnWithLiterals(xaAirOptSroaFnDk(fn, dk), literals)
+		if (!(alTruthy(xaAirOptLicmTagP(xaAirFnAttrs(h1), "loop-opt")))) {
+			return h1
+		} else {
+			t1 := xaAirSroaTtClean(h1)
+			if alEq(t1, h1) {
+				return h1
+			} else {
+				return xaAirOptHFnWithLiterals(xaAirOptSroaFnDk(t1, dk), literals)
+			}
+		}
+	}
 }
 
 // Self-test fixture functions, part 1: a raw struct read through a join, its cold slow path and its header check (all
@@ -4875,9 +4903,10 @@ func xaAirSroaStSrcA() any {
 }
 
 // Self-test fixture functions, part 2: a pair forwarded through a block parameter (replaced), two pairs merged at a join
-// (kept), a pair compared by identity (kept), and a tuple read by constant index and length (replaced).
+// (replaced: an acyclic phi group) and returned from it (kept), a pair compared by identity (kept), and a tuple read by
+// constant index and length (replaced).
 func xaAirSroaStSrcB() any {
-	return alCat("  (func sroa_pair ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n", "    (block entry ((a val) (b val))\n      (= (c val) (h.cons a b))\n      (jump j c))\n", "    (block j ((d val))\n      (= (x val) (h.cdr d))\n      (ret x)))\n", "  (func sroa_merge ((a val) (b val) (f b1)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n", "    (block entry ((a val) (b val) (f b1))\n      (br f l r))\n", "    (block l ()\n      (= (c1 val) (h.cons a b))\n      (jump j c1))\n", "    (block r ()\n      (= (c2 val) (h.cons b a))\n      (jump j c2))\n", "    (block j ((d val))\n      (= (x val) (h.car d))\n      (ret x)))\n", "  (func sroa_eq ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n", "    (block entry ((a val) (b val))\n      (= (c val) (h.cons a b))\n      (= (e b1) (h.eq c c))\n", "      (br e y n))\n    (block y ()\n      (= (x val) (h.car c))\n      (ret x))\n", "    (block n ()\n      (ret b)))\n", "  (func sroa_vec ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n", "    (block entry ((a val) (b val))\n      (= (s val) (h.const (sym __struct_gp)))\n", "      (= (v val) (h.vec.new s a b))\n      (= (n val) (h.vec.len v))\n      (= (k val) (h.const (i 3)))\n", "      (= (ok b1) (h.fx.eq n k))\n      (br ok rd bad))\n", "    (block rd ()\n      (= (i2 val) (h.const (i 2)))\n      (= (x val) (h.vec.ref v i2))\n      (ret x))\n", "    (block bad ()\n      (ret v)))\n")
+	return alCat("  (func sroa_pair ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n", "    (block entry ((a val) (b val))\n      (= (c val) (h.cons a b))\n      (jump j c))\n", "    (block j ((d val))\n      (= (x val) (h.cdr d))\n      (ret x)))\n", "  (func sroa_merge ((a val) (b val) (f b1)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n", "    (block entry ((a val) (b val) (f b1))\n      (br f l r))\n", "    (block l ()\n      (= (c1 val) (h.cons a b))\n      (jump j c1))\n", "    (block r ()\n      (= (c2 val) (h.cons b a))\n      (jump j c2))\n", "    (block j ((d val))\n      (= (x val) (h.car d))\n      (ret x)))\n", "  (func sroa_merge_esc ((a val) (b val) (f b1)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n", "    (block entry ((a val) (b val) (f b1))\n      (br f l r))\n", "    (block l ()\n      (= (c1 val) (h.cons a b))\n      (jump j c1))\n", "    (block r ()\n      (= (c2 val) (h.cons b a))\n      (jump j c2))\n", "    (block j ((d val))\n      (ret d)))\n", "  (func sroa_eq ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n", "    (block entry ((a val) (b val))\n      (= (c val) (h.cons a b))\n      (= (e b1) (h.eq c c))\n", "      (br e y n))\n    (block y ()\n      (= (x val) (h.car c))\n      (ret x))\n", "    (block n ()\n      (ret b)))\n", "  (func sroa_vec ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n", "    (block entry ((a val) (b val))\n      (= (s val) (h.const (sym __struct_gp)))\n", "      (= (v val) (h.vec.new s a b))\n      (= (n val) (h.vec.len v))\n      (= (k val) (h.const (i 3)))\n", "      (= (ok b1) (h.fx.eq n k))\n      (br ok rd bad))\n", "    (block rd ()\n      (= (i2 val) (h.const (i 2)))\n      (= (x val) (h.vec.ref v i2))\n      (ret x))\n", "    (block bad ()\n      (ret v)))\n")
 }
 
 // Self-test fixture functions, part 3: a pair passed as an `h.case` target argument (kept: the nested block reference
@@ -5010,7 +5039,14 @@ func xaAirSroaSelftest() any {
 					"sroa-raw-struct-is-vec",
 				),
 				xaAirOptLicmStCheck((xaAirSroaStN(m, "sroa_pair", "h.cons") == 0), "sroa-pair-param-replaced"),
-				xaAirOptLicmStCheck((xaAirSroaStN(m, "sroa_merge", "h.cons") == 2), "sroa-merged-pairs-kept"),
+				xaAirOptLicmStCheck(
+					(xaAirSroaStN(m, "sroa_merge", "h.cons") == 0),
+					"sroa-merged-pairs-replaced",
+				),
+				xaAirOptLicmStCheck(
+					(xaAirSroaStN(m, "sroa_merge_esc", "h.cons") == 2),
+					"sroa-merged-returned-kept",
+				),
 				xaAirOptLicmStCheck((xaAirSroaStN(m, "sroa_eq", "h.cons") == 1), "sroa-identity-kept"),
 				xaAirOptLicmStCheck((xaAirSroaStN(m, "sroa_vec", "h.vec.new") == 0), "sroa-tuple-replaced"),
 				xaAirOptLicmStCheck((xaAirSroaStN(m, "sroa_case", "h.cons") == 1), "sroa-hcase-arg-kept"),

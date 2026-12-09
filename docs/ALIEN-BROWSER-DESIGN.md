@@ -44,11 +44,18 @@ Alien already provides pure, zero-dependency implementations of almost the entir
 
 AlienBrowser states explicitly what isolation holds on each execution host:
 
-| Execution Host | Domain Isolation Mechanism | TCB Includes | What Is Contained |
-|---|---|---|---|
-| **Single-Process Pure Model (`os_ref`)** | Deterministic kernel authorization, dedicated per-slot channels, trusted boundary ledger & per-principal frame quotas, isolated handle bags (`os-run` never mixes trusted & untrusted roles in one bag, blocking `os-switch-role` escalation) | Alien compiler/runtime, `os_ref`, trusted boundary adapter, `chrome`, `net`, `compositor`, `storage` | Authorization, capability attenuation, zero ambient I/O (`--caps none`), synchronous drain & state scrubbing across tab recycling. Does **not** provide hardware memory isolation or preempt an infinite native loop/OOM without process separation. |
-| **Wasm32 Browser Playground** | `alien_os.wasm` stateful kernel + main-thread `chrome`/`compositor` + dedicated Web Workers (`validator`, `decode`, `tab-*`) with `worker.terminate()` preemption and staged Transferable `ArrayBuffer` detachment (`byteLength == 0`), per [`docs/ALIEN-OS-PLAYGROUND-DESIGN.md`](ALIEN-OS-PLAYGROUND-DESIGN.md) §1.2 | Host browser JS engine, `alien_os.wasm`, `chrome` broker, static Worker bootstrap scripts, optional host HTTP bridge (browser Wasm has no raw TCP/CA store) | Preemptive Worker CPU/heap isolation, zero-copy staged transfer detachment, full kernel-mediated authorization. |
-| **Native Multi-Process / Future Layer-0 AlienOS** | Separate OS processes (Linux/macOS host) or Layer-0 hardware MMU+IOMMU domains ([`docs/ALIEN-OS-DESIGN.md`](ALIEN-OS-DESIGN.md)) | Host OS or Layer-0 microkernel, Alien compiler/runtime, `chrome`, `net`, `compositor`, `storage` | Hardware memory isolation, process-level OOM containment, true preemptive tab crash survival. |
+- **Single-Process Pure Model (`os_ref`):**
+  - **Domain Isolation Mechanism:** Deterministic kernel authorization, dedicated per-slot channels, trusted boundary ledger & per-principal frame quotas, isolated handle bags (`os-run` never mixes trusted & untrusted roles in one bag, blocking `os-switch-role` escalation)
+  - **TCB Includes:** Alien compiler/runtime, `os_ref`, trusted boundary adapter, `chrome`, `net`, `compositor`, `storage`
+  - **What Is Contained:** Authorization, capability attenuation, zero ambient I/O (`--caps none`), synchronous drain & state scrubbing across tab recycling. Does **not** provide hardware memory isolation or preempt an infinite native loop/OOM without process separation.
+- **Wasm32 Browser Playground:**
+  - **Domain Isolation Mechanism:** `alien_os.wasm` stateful kernel + main-thread `chrome`/`compositor` + dedicated Web Workers (`validator`, `decode`, `tab-*`) with `worker.terminate()` preemption and staged Transferable `ArrayBuffer` detachment (`byteLength == 0`), per [`docs/ALIEN-OS-PLAYGROUND-DESIGN.md`](ALIEN-OS-PLAYGROUND-DESIGN.md) §1.2
+  - **TCB Includes:** Host browser JS engine, `alien_os.wasm`, `chrome` broker, static Worker bootstrap scripts, optional host HTTP bridge (browser Wasm has no raw TCP/CA store)
+  - **What Is Contained:** Preemptive Worker CPU/heap isolation, zero-copy staged transfer detachment, full kernel-mediated authorization.
+- **Native Multi-Process / Future Layer-0 AlienOS:**
+  - **Domain Isolation Mechanism:** Separate OS processes (Linux/macOS host) or Layer-0 hardware MMU+IOMMU domains ([`docs/ALIEN-OS-DESIGN.md`](ALIEN-OS-DESIGN.md))
+  - **TCB Includes:** Host OS or Layer-0 microkernel, Alien compiler/runtime, `chrome`, `net`, `compositor`, `storage`
+  - **What Is Contained:** Hardware memory isolation, process-level OOM containment, true preemptive tab crash survival.
 
 **Untrusted Components**: All remote `.aml`, `.amlb`, HTML, CSS, SVG, font, image, and JS payloads; `validator` and `decode` sandbox domains; every `tab-*` and `embed-*` domain; all reactive bytecode and legacy JS scripts.
 
@@ -128,18 +135,56 @@ Because AlienOS manifest objects are fixed at boot (`<= 64`) and domain names ar
 
 **Complete Domain Table (20 domains <= 64)**:
 
-| Domain Name | Role | Supervisor | Crashable? | Notes |
-|---|---|---|---|---|
-| `kernel` | `microkernel` | `none` | No | Authoritative kernel state |
-| `init` | `supervisor` | `kernel` | No | Boot manifest operator & respawn broker (`domain_begin_recovery` / `domain_finish_respawn`) |
-| `chrome` | `supervisor` | `init` | No | Trusted Tier-2 browser UI, policy broker, gesture token minter; zero untrusted parsing |
-| `validator` | `service` | `chrome` | Yes | Zero-cap parser & `aml-sec-audit` sandbox; emits fixed-schema `CapRequest` + canonical `.amlb` |
-| `decode` | `service` | `chrome` | Yes | Zero-cap sandbox running `png`/`jpeg`/`gif`/`webp_lossless`/`bmp`/`svg`/`ttf` -> raw RGBA/alpha glyph bitmaps |
-| `net` | `service` | `chrome` | Yes | Network transport (`acr_http`/`acr_h2`/`acr_h3`/`acr_tls`); enforces `NavigationPolicy`, `TabPolicy`, SSRF, HTTPS, redirects |
-| `compositor` | `service` | `chrome` | Yes | Validates `DisplayList` + outer clip + `HitIndex`; blits pre-decoded bitmaps/glyphs only (zero codec parsers); `DisplaySink` output |
-| `storage` | `service` | `chrome` | Yes | Per-origin quota & prefix isolation (`/origins/<sha256>/`) over `os_vfs` (small) or `lib/db/store.aln` (native host) |
-| `tab-0`..`tab-7` | `untrusted` | `chrome` | Yes (recycled) | 8 origin-locked tab slots; zero ambient caps; never launched in a shared `os-run` bag with trusted roles |
-| `embed-0`..`embed-3` | `untrusted` | `chrome` | Yes (recycled) | 4 child-embed slots directly supervised by `chrome` (tabs never get `supervisor` role) |
+- **`kernel`:**
+  - **Role:** `microkernel`
+  - **Supervisor:** `none`
+  - **Crashable?:** No
+  - **Notes:** Authoritative kernel state
+- **`init`:**
+  - **Role:** `supervisor`
+  - **Supervisor:** `kernel`
+  - **Crashable?:** No
+  - **Notes:** Boot manifest operator & respawn broker (`domain_begin_recovery` / `domain_finish_respawn`)
+- **`chrome`:**
+  - **Role:** `supervisor`
+  - **Supervisor:** `init`
+  - **Crashable?:** No
+  - **Notes:** Trusted Tier-2 browser UI, policy broker, gesture token minter; zero untrusted parsing
+- **`validator`:**
+  - **Role:** `service`
+  - **Supervisor:** `chrome`
+  - **Crashable?:** Yes
+  - **Notes:** Zero-cap parser & `aml-sec-audit` sandbox; emits fixed-schema `CapRequest` + canonical `.amlb`
+- **`decode`:**
+  - **Role:** `service`
+  - **Supervisor:** `chrome`
+  - **Crashable?:** Yes
+  - **Notes:** Zero-cap sandbox running `png`/`jpeg`/`gif`/`webp_lossless`/`bmp`/`svg`/`ttf` -> raw RGBA/alpha glyph bitmaps
+- **`net`:**
+  - **Role:** `service`
+  - **Supervisor:** `chrome`
+  - **Crashable?:** Yes
+  - **Notes:** Network transport (`acr_http`/`acr_h2`/`acr_h3`/`acr_tls`); enforces `NavigationPolicy`, `TabPolicy`, SSRF, HTTPS, redirects
+- **`compositor`:**
+  - **Role:** `service`
+  - **Supervisor:** `chrome`
+  - **Crashable?:** Yes
+  - **Notes:** Validates `DisplayList` + outer clip + `HitIndex`; blits pre-decoded bitmaps/glyphs only (zero codec parsers); `DisplaySink` output
+- **`storage`:**
+  - **Role:** `service`
+  - **Supervisor:** `chrome`
+  - **Crashable?:** Yes
+  - **Notes:** Per-origin quota & prefix isolation (`/origins/<sha256>/`) over `os_vfs` (small) or `lib/db/store.aln` (native host)
+- **`tab-0`..`tab-7`:**
+  - **Role:** `untrusted`
+  - **Supervisor:** `chrome`
+  - **Crashable?:** Yes (recycled)
+  - **Notes:** 8 origin-locked tab slots; zero ambient caps; never launched in a shared `os-run` bag with trusted roles
+- **`embed-0`..`embed-3`:**
+  - **Role:** `untrusted`
+  - **Supervisor:** `chrome`
+  - **Crashable?:** Yes (recycled)
+  - **Notes:** 4 child-embed slots directly supervised by `chrome` (tabs never get `supervisor` role)
 
 **Complete Manifest Object Table (47 objects <= 64, ZERO Cross-Tab IPC, Complete Reverse ACK Paths)**:
 - **Infrastructure (11 objects)**:
@@ -222,17 +267,51 @@ Offset  Size  Field (40-byte little-endian header inside <= 4,096 B FrameCap pay
    - **Honest Failure Boundary**: Under a compromised `validator`, static audit warnings/UX badges are advisory, while `TabPolicy` (bound to `net`'s authenticated `final_origin` and verified by `chrome`'s scalar kernel) remains authoritatively enforced at runtime by `net`, `storage`, `decode`, and `compositor`.
 2. **Browser Capability to AlienOS Rights & Brokered Grant Mapping**:
 
-| Browser Cap Bit | Name | OS / Broker Mechanism | Scope & Attenuation | Enforcing Service |
-|---|---|---|---|---|
-| `0x0001` | `CAP_NET_SAME_ORIGIN` | `ch-u-svc` (`S`) | Resolved `{ final_origin }` in `TabPolicy.net_origins` | `net` (every hop) |
-| `0x0002` | `CAP_NET_ALLOWLIST` | `ch-u-svc` (`S`) | `TabPolicy.net_origins` (`<= 16` HTTPS origins) | `net` (every hop) |
-| `0x0004` | `CAP_IMG_ALLOWLIST` | `ch-u-svc` (`S`) | `TabPolicy.img_origins` (`<= 16` HTTPS origins) | `net` + `decode` |
-| `0x0008` | `CAP_STORAGE` | `ch-u-svc` (`S`) | `/origins/<sha256(origin)>/`, `quota_bytes` | `storage` (collapses all quota errors to `ERR_QUOTA`) |
-| `0x0010` | `CAP_EMBED` | `ch-u-svc` (`S`) | `TabPolicy.embed_origins`, depth `< 4` | Brokered by `chrome` into `embed-*` |
-| `0x0020` | `CAP_CLIPBOARD_W` | `chrome`-brokered one-shot grant over `ch-u-svc` | Single write `<= 64 KiB` bound to `(boot_id,dom,gen,origin,op,arg_hash,gesture_id)` | `chrome` (consumed on first use) |
-| `0x0040` | `CAP_CLIPBOARD_R` | `chrome`-brokered one-shot grant over `ch-u-svc` | Single read bound to `(boot_id,dom,gen,origin,op,gesture_id)` | `chrome` (consumed on first use) |
-| `0x0080` | `CAP_FILE_OPEN` | Kernel `CAP_FLAG_ONESHOT` (`rights & ~96`, strips `G` & `K`) on `vfs-root` | Single user-chosen canonical path argument | Kernel `os_ref` + `chrome` picker |
-| `0x0100` | `CAP_EXTERNAL_NAV` | `chrome`-brokered gesture-verified navigation | Top-level navigation only after user click | `chrome` (never auto-triggered) |
+- **`0x0001`:**
+  - **Name:** `CAP_NET_SAME_ORIGIN`
+  - **OS / Broker Mechanism:** `ch-u-svc` (`S`)
+  - **Scope & Attenuation:** Resolved `{ final_origin }` in `TabPolicy.net_origins`
+  - **Enforcing Service:** `net` (every hop)
+- **`0x0002`:**
+  - **Name:** `CAP_NET_ALLOWLIST`
+  - **OS / Broker Mechanism:** `ch-u-svc` (`S`)
+  - **Scope & Attenuation:** `TabPolicy.net_origins` (`<= 16` HTTPS origins)
+  - **Enforcing Service:** `net` (every hop)
+- **`0x0004`:**
+  - **Name:** `CAP_IMG_ALLOWLIST`
+  - **OS / Broker Mechanism:** `ch-u-svc` (`S`)
+  - **Scope & Attenuation:** `TabPolicy.img_origins` (`<= 16` HTTPS origins)
+  - **Enforcing Service:** `net` + `decode`
+- **`0x0008`:**
+  - **Name:** `CAP_STORAGE`
+  - **OS / Broker Mechanism:** `ch-u-svc` (`S`)
+  - **Scope & Attenuation:** `/origins/<sha256(origin)>/`, `quota_bytes`
+  - **Enforcing Service:** `storage` (collapses all quota errors to `ERR_QUOTA`)
+- **`0x0010`:**
+  - **Name:** `CAP_EMBED`
+  - **OS / Broker Mechanism:** `ch-u-svc` (`S`)
+  - **Scope & Attenuation:** `TabPolicy.embed_origins`, depth `< 4`
+  - **Enforcing Service:** Brokered by `chrome` into `embed-*`
+- **`0x0020`:**
+  - **Name:** `CAP_CLIPBOARD_W`
+  - **OS / Broker Mechanism:** `chrome`-brokered one-shot grant over `ch-u-svc`
+  - **Scope & Attenuation:** Single write `<= 64 KiB` bound to `(boot_id,dom,gen,origin,op,arg_hash,gesture_id)`
+  - **Enforcing Service:** `chrome` (consumed on first use)
+- **`0x0040`:**
+  - **Name:** `CAP_CLIPBOARD_R`
+  - **OS / Broker Mechanism:** `chrome`-brokered one-shot grant over `ch-u-svc`
+  - **Scope & Attenuation:** Single read bound to `(boot_id,dom,gen,origin,op,gesture_id)`
+  - **Enforcing Service:** `chrome` (consumed on first use)
+- **`0x0080`:**
+  - **Name:** `CAP_FILE_OPEN`
+  - **OS / Broker Mechanism:** Kernel `CAP_FLAG_ONESHOT` (`rights & ~96`, strips `G` & `K`) on `vfs-root`
+  - **Scope & Attenuation:** Single user-chosen canonical path argument
+  - **Enforcing Service:** Kernel `os_ref` + `chrome` picker
+- **`0x0100`:**
+  - **Name:** `CAP_EXTERNAL_NAV`
+  - **OS / Broker Mechanism:** `chrome`-brokered gesture-verified navigation
+  - **Scope & Attenuation:** Top-level navigation only after user click
+  - **Enforcing Service:** `chrome` (never auto-triggered)
 
 3. **Trusted Path & Anti-Clickjacking Invariants (`chrome` + `compositor`)**:
    - `chrome` exclusively receives raw host pointer/keyboard input and exclusively paints chrome-owned screen rectangles (URL bar, Security HUD, permission prompts).
@@ -398,29 +477,90 @@ Section Directory (12 * section_count bytes at offset 24):
 
 All checks verify nonnegative bounds (`0 <= used <= limit`, `need <= limit - used`) within 61-bit fixnum and runtime ceilings (`< 64 MiB` strings, `< 33,554,432` typed vec elements):
 
-| Budget Field | Default | Hard Ceiling | Scope / Protects Against |
-|---|---:|---:|---|
-| `max_doc_bytes` | 4 MiB | 16 MiB | Document payload OOM |
-| `max_response_bytes` / `max_decompress_ratio` | 16 MiB / 50x | 16 MiB / 100x | Network & zip/zstd bombs |
-| `max_redirects` | 5 | 5 | Redirect loop |
-| `max_depth` / `max_nodes` | 64 / 50,000 | 128 / 100,000 | Stack overflow & node flood |
-| `max_styles` / `max_style_depth` | 2,048 / 8 | 4,096 / 8 | Style table & cycle DoS |
-| `max_strings` / `max_string_bytes` | 32,768 / 4 MiB | 65,536 / 16 MiB | String pool flood |
-| `max_viewport_pixels` | 3,686,400 (2560×1440) | 8,294,400 (3840×2160) | RGBA `<= 33,177,600 B < 33.5M` `u8-vec` cap & `< 64 MiB` str cap |
-| `max_image_bytes` (compressed encoded input) | 8 MiB | 16 MiB | Compressed image wire DoS |
-| `max_image_pixels` (single decoded image) | 4,194,304 (16 MiB RGBA) | 8,294,400 (31.6 MiB RGBA) | Single decoded bitmap flood |
-| `max_total_decoded_image_bytes` (per tab) | 32 MiB | 64 MiB | Cumulative multi-image OOM |
-| `max_data_image_bytes` | 512 KiB | 1 MiB | Inline `data:image/*` abuse |
-| `max_font_bytes` / `max_subresources` | 4 MiB / 64 | 8 MiB / 128 | Hostile `.ttf` & subresource fan-out |
-| `max_glyph_cache_entries` / `_bytes` | 4,096 / 8 MiB | 8,192 / 16 MiB | Glyph cache OOM (FIFO eviction) |
-| `max_display_cmds` | 100,000 | 250,000 | Paint list DoS |
-| `max_inflight_frames_per_tab` | 8 | 8 | Enforced by trusted adapter before `os-alloc-frame` |
-| `max_vm_fuel` (turn) / `max_tab_cumulative_fuel` | 500,000 / 20,000,000 | 2,000,000 / 50,000,000 | Infinite loops & timer-loop starvation |
-| `max_vm_heap_objs` / `max_vm_heap_bytes` | 16,384 / 8 MiB | 65,536 / 16 MiB | Script object & string/array byte OOM |
-| `max_dom_mutations` / `max_pending_timers` / `max_microtasks_per_turn` | 10,000 / 32 / 256 | 20,000 / 64 / 512 | Event-loop & DOM thrash |
-| `max_selector_work` | 200,000 | 1,000,000 | Exponential CSS selector DoS |
-| `max_embeds` / `max_embed_depth` | 4 / 4 | 4 / 4 | Matches `embed-0..embed-3` pool |
-| `max_browser_total_reassembly_bytes` | 64 MiB | 128 MiB | Global concurrent BIPC reassembly ceiling |
+- **`max_doc_bytes`:**
+  - **Default:** 4 MiB
+  - **Hard Ceiling:** 16 MiB
+  - **Scope / Protects Against:** Document payload OOM
+- **`max_response_bytes` / `max_decompress_ratio`:**
+  - **Default:** 16 MiB / 50x
+  - **Hard Ceiling:** 16 MiB / 100x
+  - **Scope / Protects Against:** Network & zip/zstd bombs
+- **`max_redirects`:**
+  - **Default:** 5
+  - **Hard Ceiling:** 5
+  - **Scope / Protects Against:** Redirect loop
+- **`max_depth` / `max_nodes`:**
+  - **Default:** 64 / 50,000
+  - **Hard Ceiling:** 128 / 100,000
+  - **Scope / Protects Against:** Stack overflow & node flood
+- **`max_styles` / `max_style_depth`:**
+  - **Default:** 2,048 / 8
+  - **Hard Ceiling:** 4,096 / 8
+  - **Scope / Protects Against:** Style table & cycle DoS
+- **`max_strings` / `max_string_bytes`:**
+  - **Default:** 32,768 / 4 MiB
+  - **Hard Ceiling:** 65,536 / 16 MiB
+  - **Scope / Protects Against:** String pool flood
+- **`max_viewport_pixels`:**
+  - **Default:** 3,686,400 (2560×1440)
+  - **Hard Ceiling:** 8,294,400 (3840×2160)
+  - **Scope / Protects Against:** RGBA `<= 33,177,600 B < 33.5M` `u8-vec` cap & `< 64 MiB` str cap
+- **`max_image_bytes` (compressed encoded input):**
+  - **Default:** 8 MiB
+  - **Hard Ceiling:** 16 MiB
+  - **Scope / Protects Against:** Compressed image wire DoS
+- **`max_image_pixels` (single decoded image):**
+  - **Default:** 4,194,304 (16 MiB RGBA)
+  - **Hard Ceiling:** 8,294,400 (31.6 MiB RGBA)
+  - **Scope / Protects Against:** Single decoded bitmap flood
+- **`max_total_decoded_image_bytes` (per tab):**
+  - **Default:** 32 MiB
+  - **Hard Ceiling:** 64 MiB
+  - **Scope / Protects Against:** Cumulative multi-image OOM
+- **`max_data_image_bytes`:**
+  - **Default:** 512 KiB
+  - **Hard Ceiling:** 1 MiB
+  - **Scope / Protects Against:** Inline `data:image/*` abuse
+- **`max_font_bytes` / `max_subresources`:**
+  - **Default:** 4 MiB / 64
+  - **Hard Ceiling:** 8 MiB / 128
+  - **Scope / Protects Against:** Hostile `.ttf` & subresource fan-out
+- **`max_glyph_cache_entries` / `_bytes`:**
+  - **Default:** 4,096 / 8 MiB
+  - **Hard Ceiling:** 8,192 / 16 MiB
+  - **Scope / Protects Against:** Glyph cache OOM (FIFO eviction)
+- **`max_display_cmds`:**
+  - **Default:** 100,000
+  - **Hard Ceiling:** 250,000
+  - **Scope / Protects Against:** Paint list DoS
+- **`max_inflight_frames_per_tab`:**
+  - **Default:** 8
+  - **Hard Ceiling:** 8
+  - **Scope / Protects Against:** Enforced by trusted adapter before `os-alloc-frame`
+- **`max_vm_fuel` (turn) / `max_tab_cumulative_fuel`:**
+  - **Default:** 500,000 / 20,000,000
+  - **Hard Ceiling:** 2,000,000 / 50,000,000
+  - **Scope / Protects Against:** Infinite loops & timer-loop starvation
+- **`max_vm_heap_objs` / `max_vm_heap_bytes`:**
+  - **Default:** 16,384 / 8 MiB
+  - **Hard Ceiling:** 65,536 / 16 MiB
+  - **Scope / Protects Against:** Script object & string/array byte OOM
+- **`max_dom_mutations` / `max_pending_timers` / `max_microtasks_per_turn`:**
+  - **Default:** 10,000 / 32 / 256
+  - **Hard Ceiling:** 20,000 / 64 / 512
+  - **Scope / Protects Against:** Event-loop & DOM thrash
+- **`max_selector_work`:**
+  - **Default:** 200,000
+  - **Hard Ceiling:** 1,000,000
+  - **Scope / Protects Against:** Exponential CSS selector DoS
+- **`max_embeds` / `max_embed_depth`:**
+  - **Default:** 4 / 4
+  - **Hard Ceiling:** 4 / 4
+  - **Scope / Protects Against:** Matches `embed-0..embed-3` pool
+- **`max_browser_total_reassembly_bytes`:**
+  - **Default:** 64 MiB
+  - **Hard Ceiling:** 128 MiB
+  - **Scope / Protects Against:** Global concurrent BIPC reassembly ceiling
 
 `svg` (`SvgLimits`) and `ttf` (`TtfLimits`) are always clamped to `BrowserLimits` before invocation.
 
@@ -513,21 +653,19 @@ Additive module over `web.types` and `web.html` (acyclic import `web.aml -> brow
 - **Classification**: Every legacy HTML page is admitted as **Tier 2 (`SCOPED_ORIGIN`, same-origin default)**, or **Tier 0 (`PURE_STATIC`)** ONLY in **Safe Reader Mode**, which cancels pending timers/fetches, revokes grants, runs `html5_sanitize` fixpoint sanitization, disables JS completely, blocks ALL automatic subresource fetches, and re-admits before displaying the Tier-0 badge.
 - **Complete URL & Active-Sink Mediation Table**:
 
-| Legacy Construct | Policy Enforcement |
-|---|---|
-| `<script src>` | Same-origin HTTPS only; routed through `net` + `TabPolicy`; inline `<script>` runs inside per-tab fuel-bounded VM |
-| `<form action>` | User-submit gesture only; `sec-url-parse` + mixed-content + origin check |
-| `<meta http-equiv="refresh">` | Unconditionally blocked in v1 |
-| `<base href>` | Same-origin only after `sec-url-parse`; cross-origin `<base>` rejected |
-| `<a ping>` | Stripped / unconditionally ignored |
-| `img src` / `srcset` / CSS `url()` / `@import` / `@font-face` | Every URL passes `sec-url-parse` + mixed-content + `TabPolicy` before any fetch |
-| `eval` / `new Function` / `innerHTML` / `outerHTML` / `insertAdjacentHTML` / `document.write` | **Unconditionally forbidden in v1** (fail-closed `SecurityError`) |
+- **`<script src>`:** Same-origin HTTPS only; routed through `net` + `TabPolicy`; inline `<script>` runs inside per-tab fuel-bounded VM
+- **`<form action>`:** User-submit gesture only; `sec-url-parse` + mixed-content + origin check
+- **`<meta http-equiv="refresh">`:** Unconditionally blocked in v1
+- **`<base href>`:** Same-origin only after `sec-url-parse`; cross-origin `<base>` rejected
+- **`<a ping>`:** Stripped / unconditionally ignored
+- **`img src` / `srcset` / CSS `url()` / `@import` / `@font-face`:** Every URL passes `sec-url-parse` + mixed-content + `TabPolicy` before any fetch
+- **`eval` / `new Function` / `innerHTML` / `outerHTML` / `insertAdjacentHTML` / `document.write`:** **Unconditionally forbidden in v1** (fail-closed `SecurityError`)
 
 - **ES Subset VM & Mediated DOM**:
   - Pure `--caps none --strict-types` lexer, depth-capped parser, stack bytecode compiler, and fuel/heap-metered VM supporting `let`/`const`/`var`, `f64`, UTF-8 strings, booleans, `null`/`undefined`, arrays, objects, closures, control flow, `try`/`catch`/`finally`, `Array`/`String`/`Object`/`Math`/`JSON`, bounded `Promise` microtasks (`<= 256`/turn), and bounded `setTimeout` (`<= 32` pending timers driven by virtual/chrome clock ticks, capped by `max_tab_cumulative_fuel`).
   - **Uncatchable Resource Exhaustion & Builtin Work Charging**: Fuel exhaustion, `max_vm_heap_objs`, and `max_vm_heap_bytes` (`8 MiB` aggregate string/array/object bytes) terminate execution immediately and **bypass script `catch` and `finally` blocks**. Expensive builtins charge proportional work (`JSON.parse`/`stringify`: `1 + bytes / 8`; string/array ops: `1 + len / 16`; `querySelector*`: `selector_work`).
   - Per-tab isolated intrinsics (zero cross-tab prototype sharing).
-  - Mediated DOM (`getElementById`, `querySelector`/`All`, `createElement`, `createTextNode`, `appendChild`, `removeChild`, `textContent`, `getAttribute`/`setAttribute`/`removeAttribute`, `classList`, `style`, `addEventListener`, `console.log`) routes EVERY mutation through closed element/attribute/style allowlists.
+  - Mediated DOM (`getElementById`, `querySelector`/`All`, `createElement`, `createTextNode`, `appendChild`, `removeChild`, `textContent`, `getAttribute`/`setAttribute`/`removeAttribute`, `classList`, `style`, `addEventListener`, `console.log`) routes EVERY mutation through closed element/attribute/style allowlists (structural `createElement`/`appendChild`/`removeChild` live in the active `JsRealm` execution only; later page rebuilds restore saved text, attribute, and style diffs onto parsed HTML nodes).
   - `fetch(url, opts)` returns an async `JsEffect` mediated by `net` (never synchronous I/O), enforcing `TabPolicy`, SSRF blocking, per-hop redirect validation, and CORS response headers.
 
 ---
@@ -593,8 +731,8 @@ Reproducible quiet-window benchmarks comparing:
 
 ## Runnable Implementation & Verification
 
-- Examples & WebAssembly quickstart: [`examples/alien_browser/README.md`](../examples/alien_browser/README.md)
-- Unified test & Lean 4 proof runner: `./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln`
+- Examples & WebAssembly quickstart: [`examples/alien_browser/README.md`](../examples/alien_browser/README.md) (5 stripped zero-import Wasm32 profiles: Lean Web `3.29 MiB` / `1.28 MiB` gz9, Lazy Media `2.15 MiB` / `876 KiB` gz9, Full 43-export `5.40 MiB` / `2.12 MiB` gz9, Slim `1.04 MiB` / `422 KiB` gz9, Core `535 KiB` / `221 KiB` gz9; Wave 17E native mobile `--release --aot-only --a11y-strict` with `ios_arm64.o` `33,102 B` / `12,944 B` gz9 and `lint-a11y = 0`).
+- Unified test & Lean 4 proof runner (V12, **17/17** gates, **444** public Lean 4.36.0 `0 sorry` proofs, **731/731** security assertions, **7.0M** fuzz trials, **66/66** offline corpus pages): `./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln`
 
 ---
 

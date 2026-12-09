@@ -54,11 +54,23 @@
         (cons (aln-job-opt root name "-O1" (list "--caps" "none") "main" marker nil 120)
           (w7-pure-jobs root (cdr names)))))))
 
+;; Run a pure suite under tight 64 KiB GC nursery stress to catch rooting or write-barrier issues.
+(def- gc64k-pure-job ((root str) (name str) (marker str)) -> web-job
+  (vec (vec (cat name ".aln gc64k") marker)
+       (list (sh/path-join root "build/alien") "--lib-dir" "lib" "--strict-types" "-O2"
+             "--caps" "none" "--gc-size" "65536" "--file" (cat "tests/web/" name ".aln") "--run" "main")
+       nil root 120))
+
 ;; Pure suites and the upload memory check (which only needs a procfs read).
 (def- pure-jobs ((root str)) -> (list web-job)
   (append (w7-pure-jobs root (list "w7_http_cond_pure_test" "w7_compress_pure_test"
-                                 "w7_compress_req_pure_test" "w7_static_conformance_test"))
-    (list (pure-job root "pure_web_test" "42")
+                                 "w7_compress_req_pure_test" "w7_static_conformance_test"
+                                 "w8_brotli_pure_test" "w8_compress_stream_pure_test"
+                                 "w8_client_pure_test"))
+    (list (gc64k-pure-job root "w8_brotli_pure_test" "PASS w8_brotli_pure_test")
+        (gc64k-pure-job root "w8_compress_stream_pure_test" "PASS w8_compress_stream_pure_test")
+        (gc64k-pure-job root "w8_client_pure_test" "PASS w8_client_pure_test")
+        (pure-job root "pure_web_test" "42")
         (pure-job root "auth_test" "0")
         (pure-job root "otel_test" "0")
         (pure-job root "openapi_oidc_test" "0")
@@ -68,6 +80,9 @@
         (pure-job root "html_perf_test" "42")
         (pure-job root "static_bundle_range_test" "0")
         (pure-job root "fuzz_w7_hostile_test" "1500")
+        (pure-job root "fuzz_w8_hostile_test" "42")
+        (aln-job-opt root "fuzz_w8_hostile_test" "-O1" (list "--caps" "none") "main" "42" nil 120)
+        (gc64k-pure-job root "fuzz_w8_hostile_test" "42")
         (pure-job root "w7_cache_ratelimit_pure_test" "0")
         (aln-job-opt root "w7_cache_ratelimit_pure_test" "-O1" (list "--caps" "none") "main" "0" nil 120)
         ;; The Autobahn suite throws on failure and returns a growing case count.
@@ -81,12 +96,27 @@
 (def- acr-jobs ((root str)) -> (list web-job)
   (list (aln-job root "w7_static_gates_test" (list "--caps" "fs-ro,exec") "main" "PASS w7_static_gates_test" nil 180)
         (aln-job-opt root "w7_static_gates_test" "-O1" (list "--caps" "fs-ro,exec") "main-o1" "PASS w7_static_gates_test" nil 180)
+        (aln-job root "w8_verify_neg_test" (list "--caps" "io,fs,fs-ro,exec") "main" "PASS w8_verify_neg_test" nil 240)
+        (aln-job-opt root "w8_verify_neg_test" "-O1" (list "--caps" "io,fs,fs-ro,exec") "main" "PASS w8_verify_neg_test" nil 240)
+        (aln-job root "w8_static_gates_test" (list "--caps" "fs-ro") "main" "42" nil 120)
         (acr-job root "acr_web_test" "main" "42")
         (acr-job root "proxy_unified_test" "main" "PASS proxy_unified_test")
         (acr-job root "w7_compress_acr_test" "main" "PASS w7_compress_acr_test")
         (aln-job-opt root "w7_compress_acr_test" "-O1" (list "--acr") "main" "PASS w7_compress_acr_test" nil 120)
+        (acr-job root "w8_compress_acr_test" "main" "PASS w8_compress_acr_test")
+        (aln-job-opt root "w8_compress_acr_test" "-O1" (list "--acr") "main" "PASS w8_compress_acr_test" nil 180)
         (acr-job root "w75_transport_rfc_test" "main" "PASS w75_transport_rfc_test")
         (aln-job-opt root "w75_transport_rfc_test" "-O1" (list "--acr") "main" "PASS w75_transport_rfc_test" nil 180)
+        (acr-job root "w8_pool_ex_acr_test" "main" "PASS w8_pool_ex_acr_test")
+        ;; Real-browser AlienLive checks; prints [SKIP] w8_browser_test: headless browser not found when none is on PATH.
+        (aln-job root "w8_browser_test" nil "main" "PASS w8_browser_test" nil 120)
+        (aln-job-opt root "w8_pool_ex_acr_test" "-O1" (list "--acr") "main" "PASS w8_pool_ex_acr_test" nil 120)
+        (aln-job root "w8_client_acr_test" (list "--acr") "main" "PASS w8_client_acr_test"
+          (list (cons "ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST" "1")) 120)
+        (aln-job-opt root "w8_client_acr_test" "-O1" (list "--acr") "main" "PASS w8_client_acr_test"
+          (list (cons "ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST" "1")) 120)
+        (aln-job root "w8_client_acr_test" (list "--acr") "main-no-env" "0"
+          (list (cons "ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST" "0")) 120)
         (acr-job root "w7_cache_ratelimit_acr_test" "main" "0")
         (aln-job-opt root "w7_cache_ratelimit_acr_test" "-O1" (list "--acr") "main" "0" nil 120)
         (acr-job root "ws_devhost_test" "main" "0")

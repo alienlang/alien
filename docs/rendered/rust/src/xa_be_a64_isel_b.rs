@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 90 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 91 fns, 0 structs | 1 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -19,195 +19,6 @@ fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truth
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
-
-/// Lower single- or multi-value call return reception across FPR and GPR/TC lanes, skipping unused MV lanes.
-pub fn xa_be_a64_emit_recv_results_ex(dsts: Val, loc_map: Val, vmap: Val, fr: Val, use_cnt_m: Val, st: Val) -> Val {
-    if dsts.is_none() {
-        st
-    } else {
-        let sp = xa_be_a64_split_recv_dsts_ex(dsts, loc_map, vmap, fr, use_cnt_m, 0, None, None, None, None);
-        let gpr_ra = nth(0, sp);
-        let gpr_xl = nth(1, sp);
-        let gpr_live = nth(2, sp);
-        let fp_pairs = nth(3, sp);
-        let fp_movs = xa_be_a64_resolve_parcopy_fast(fp_pairs);
-        let st1 = if (pairp(fp_movs) && al_eq(head(fp_movs), sym("err"))) {
-            panic!("{}", concat("A64 recv FP parcopy error: ", nth(1, fp_movs)))
-        } else {
-            xa_be_a64_emit_parcopy_movs(fp_movs, fr, st)
-        };
-        let ng = xa_list_len(gpr_xl);
-        if (ng == 0) {
-            st1
-        } else if (ng == 1) {
-            if al_truthy(&(head(gpr_live))) {
-                xa_be_a64_store_gpr(head(gpr_xl), 0, st1)
-            } else {
-                st1
-            }
-        } else {
-            xa_be_a64_emit_mv_gpr_recv_core(gpr_ra, gpr_xl, gpr_live, fr, None, st1)
-        }
-    }
-}
-
-/// Lower single- or multi-value call return reception across both FPR and GPR/TC return lanes.
-pub fn xa_be_a64_emit_recv_results(dsts: Val, loc_map: Val, vmap: Val, fr: Val, st: Val) -> Val {
-    xa_be_a64_emit_recv_results_ex(dsts, loc_map, vmap, fr, None, st)
-}
-
-/// Compute the base pointer to GC-staged argv slots (or 0 when `argc == 0`) into `reg`.
-pub fn xa_be_a64_emit_argv_ptr(reg: Val, argc: Val, fr: Val, st: Val) -> Val {
-    if (argc == 0) {
-        xa_be_a64_emit(vec![sym("movz"), reg, 0, 0], st)
-    } else {
-        xa_be_a64_emit_add_off(reg, 29, xa_be_a64_stage_argv_off(fr, argc), 17, st)
-    }
-}
-
-/// Check whether all closure-call arguments are GPR/val (eligible for the inline direct `blr` fast path).
-pub fn xa_be_a64_args_all_gpr_p(args: Val, valtbl: Val) -> Val {
-    if args.is_none() {
-        true
-    } else {
-        let oty = xa_air_v_op_type(head(args), valtbl);
-        let rk = xa_air_ra_rep_kind(xa_air_ra_norm_rep((if oty.is_none() { "val" } else { oty })));
-        if (al_eq(rk, sym("fp")) || al_eq(rk, sym("simd"))) {
-            None
-        } else {
-            xa_be_a64_args_all_gpr_p(tail(args), valtbl)
-        }
-    }
-}
-
-/// Lower `call.clo` / `h.mv.call`: inline tag-4 + arity check with direct `blr` for <=8 GPR args,
-/// falling back to GC-staged argv + `rt_call_clo` for variadic, mismatched, or multi-value calls.
-pub fn xa_be_a64_emit_call_clo_ex(dsts: Val, args: Val, loc_map: Val, vmap: Val, fr: Val, valtbl: Val, data_map: Val, use_cnt_m: Val, st: Val) -> Val {
-    let op_clo = head(args);
-    let cargs = tail(args);
-    let argc = xa_list_len(cargs);
-    if ((argc <= 8) &&
-        (xa_list_len(dsts) <= 1) &&
-        al_truthy(&(xa_be_a64_args_all_gpr_p(cargs, valtbl)))) {
-        let lslow_r = xa_be_a64_new_lbl(".Lccslw_", st);
-        let lslow = head(lslow_r);
-        let ldone_r = xa_be_a64_new_lbl(".Lccdn_", tail(lslow_r));
-        let ldone = head(ldone_r);
-        let st0 = tail(ldone_r);
-        let st1a = {
-            let __th_1 = st0;
-            let __th_2 = xa_be_a64_load_op_gpr(op_clo, 16, loc_map, vmap, fr, None, data_map, __th_1);
-            let __th_3 = xa_be_a64_emit(vec![sym("and-bm"), 17, 16, 0, 2], __th_2);
-            let __th_4 = xa_be_a64_emit(vec![sym("cmp-i"), 17, 4], __th_3);
-            let __th_5 = xa_be_a64_emit(vec![sym("bcond"), "ne", lslow], __th_4);
-            xa_be_a64_emit(vec![sym("ldur-x"), 17, 16, 12], __th_5)
-        };
-        let st1 = if (argc == 0) {
-            xa_be_a64_emit(vec![sym("cbnz"), 17, lslow], st1a)
-        } else {
-            {
-                let __th_1 = st1a;
-                let __th_2 = xa_be_a64_emit(vec![sym("cmp-i"), 17, argc], __th_1);
-                xa_be_a64_emit(vec![sym("bcond"), "ne", lslow], __th_2)
-            }
-        };
-        let clo_pair = if al_eq(xa_air_v_op_tag(op_clo), sym("var")) {
-            vec![cons("x9", xa_be_a64_ra_loc(loc_map, xa_air_ra_vmap_get(vmap, xa_air_v_op_arg1(op_clo))))]
-        } else {
-            None
-        };
-        let st2 = xa_be_a64_emit_fixed_args_setup(cargs, clo_pair, valtbl, loc_map, vmap, fr, data_map, st1);
-        let st3 = if al_eq(xa_air_v_op_tag(op_clo), sym("var")) {
-            st2
-        } else {
-            xa_be_a64_load_op_gpr(op_clo, 9, loc_map, vmap, fr, None, data_map, st2)
-        };
-        let st4 = {
-            let __th_1 = st3;
-            let __th_2 = xa_be_a64_emit(vec![sym("ldur-x"), 16, 9, 4], __th_1);
-            let __th_3 = xa_be_a64_emit(vec![sym("blr"), 16], __th_2);
-            xa_be_a64_emit(vec![sym("lbl"), ldone], __th_3)
-        };
-        let st5a = xa_be_a64_stage_argv_loop(
-            cargs,
-            0,
-            argc,
-            fr,
-            loc_map,
-            vmap,
-            data_map,
-            vec![cons(vec![sym("lbl"), lslow], nth(1, st4)), nth(0, st4), nth(2, st4)]
-        );
-        let st5b = {
-            let __th_1 = st5a;
-            let __th_2 = xa_be_a64_load_op_gpr(op_clo, 0, loc_map, vmap, fr, None, data_map, __th_1);
-            let __th_3 = xa_be_a64_emit_imm64(1, argc, __th_2);
-            let __th_4 = xa_be_a64_emit_argv_ptr(2, argc, fr, __th_3);
-            let __th_5 = xa_be_a64_emit(vec![sym("bl"), "rt_call_clo"], __th_4);
-            let __th_6 = xa_be_a64_scrub_stage_slots(argc, fr, __th_5);
-            xa_be_a64_emit(vec![sym("b"), ldone], __th_6)
-        };
-        let st5 = vec![nth(1, st5b), nth(0, st5b), nth(2, st5b)];
-        xa_be_a64_emit_recv_results_ex(dsts, loc_map, vmap, fr, use_cnt_m, st5)
-    } else {
-        let st0 = if al_truthy(&(xa_be_a64_dsts_need_mv_p(dsts, use_cnt_m, None))) {
-            xa_be_a64_emit(vec![sym("str-x"), 31, 28, 224], st)
-        } else {
-            st
-        };
-        let st1 = xa_be_a64_stage_argv_loop(cargs, 0, argc, fr, loc_map, vmap, data_map, st0);
-        let st2 = xa_be_a64_load_op_gpr(op_clo, 0, loc_map, vmap, fr, None, data_map, st1);
-        let __th_1 = {
-            let __th_1 = st2;
-            let __th_2 = xa_be_a64_emit_imm64(1, argc, __th_1);
-            let __th_3 = xa_be_a64_emit_argv_ptr(2, argc, fr, __th_2);
-            xa_be_a64_emit(vec![sym("bl"), "rt_call_clo"], __th_3)
-        };
-        let __th_2 = xa_be_a64_scrub_stage_slots(argc, fr, __th_1);
-        xa_be_a64_emit_recv_results_ex(dsts, loc_map, vmap, fr, use_cnt_m, __th_2)
-    }
-}
-
-/// Lower `call.clo` / `h.mv.call` using conservative full-MV reception when use counts are absent.
-pub fn xa_be_a64_emit_call_clo(dsts: Val, args: Val, loc_map: Val, vmap: Val, fr: Val, valtbl: Val, data_map: Val, st: Val) -> Val {
-    xa_be_a64_emit_call_clo_ex(dsts, args, loc_map, vmap, fr, valtbl, data_map, None, st)
-}
-
-/// Lower `call.rt` via GC-staged `(argc, argv)` for variadic runtime entries or fixed AAPCS64 register setup.
-pub fn xa_be_a64_emit_call_rt_ex(dsts: Val, args: Val, loc_map: Val, vmap: Val, fr: Val, valtbl: Val, data_map: Val, use_cnt_m: Val, st: Val) -> Val {
-    let rt_name = xa_air_v_callee_name(args);
-    let cargs = tail(args);
-    let var_p = xa_be_a64_rt_variadic_p(rt_name);
-    let st0 = if al_truthy(&(xa_be_a64_dsts_need_mv_p(dsts, use_cnt_m, None))) {
-        xa_be_a64_emit(vec![sym("str-x"), 31, 28, 224], st)
-    } else {
-        st
-    };
-    if al_truthy(&(var_p)) {
-        let argc = xa_list_len(cargs);
-        let st1 = xa_be_a64_stage_argv_loop(cargs, 0, argc, fr, loc_map, vmap, data_map, st0);
-        let __th_1 = {
-            let __th_1 = st1;
-            let __th_2 = xa_be_a64_emit_imm64(0, argc, __th_1);
-            let __th_3 = xa_be_a64_emit_argv_ptr(1, argc, fr, __th_2);
-            xa_be_a64_emit(vec![sym("bl"), rt_name], __th_3)
-        };
-        let __th_2 = xa_be_a64_scrub_stage_slots(argc, fr, __th_1);
-        xa_be_a64_emit_recv_results_ex(dsts, loc_map, vmap, fr, use_cnt_m, __th_2)
-    } else {
-        let st1 = {
-            let __th_1 = st0;
-            let __th_2 = xa_be_a64_emit_fixed_args_setup(cargs, None, valtbl, loc_map, vmap, fr, data_map, __th_1);
-            xa_be_a64_emit(vec![sym("bl"), rt_name], __th_2)
-        };
-        xa_be_a64_emit_recv_results_ex(dsts, loc_map, vmap, fr, use_cnt_m, st1)
-    }
-}
-
-/// Lower `call.rt` using conservative full-MV reception when use counts are absent.
-pub fn xa_be_a64_emit_call_rt(dsts: Val, args: Val, loc_map: Val, vmap: Val, fr: Val, valtbl: Val, data_map: Val, st: Val) -> Val {
-    xa_be_a64_emit_call_rt_ex(dsts, args, loc_map, vmap, fr, valtbl, data_map, None, st)
-}
 
 /// Materialize `sp + off` into GPR rd (using `add rd, sp, #0` for off 0 since `mov` from sp needs the add form).
 pub fn xa_be_a64_emit_sp_addr(rd: Val, off: Val, st: Val) -> Val {
@@ -694,6 +505,46 @@ pub fn xa_be_a64_emit_fcvt(opc: Val, ety: Val, dst: Val, op: Val, loc_map: Val, 
     xa_be_a64_store_fpr(dst, rd, fr, xa_be_a64_emit(vec![opc, rd, rs], s0))
 }
 
+/// Widen the low 16 input bits with baseline FCVT, which preserves a NaN's sign and quieted payload.
+// local
+fn xa_be_a64_emit_f16_widen(dst: Val, op: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+    let dx = xa_be_a64_op_fpr_id(dst);
+    let rd = (if (dx >= 0) { dx } else { 30 });
+    let sx = xa_be_a64_op_gpr_reg(op, loc_map, vmap, fr);
+    let rs = (if (sx >= 0) { sx } else { 16 });
+    let s0 = if (sx >= 0) {
+        st
+    } else {
+        xa_be_a64_load_op_gpr(op, rs, loc_map, vmap, fr, None, data_map, st)
+    };
+    let __th_1 = s0;
+    let __th_2 = xa_be_a64_emit(vec![sym("fmov-sx"), rd, rs], __th_1);
+    let __th_3 = xa_be_a64_emit(vec![sym("fcvt-sh"), rd, rd], __th_2);
+    xa_be_a64_store_fpr(dst, rd, fr, __th_3)
+}
+
+/// Narrow with one IEEE rounding, replacing every unordered input with the positive canonical half NaN.
+// local
+fn xa_be_a64_emit_f16_narrow(dst: Val, op: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+    let dx = xa_be_a64_op_gpr_id(dst);
+    let rd = (if (dx >= 0) { dx } else { 16 });
+    let rc = (if (rd == 17) { 16 } else { 17 });
+    let sx = xa_be_a64_op_fpr_reg(op, loc_map, vmap, fr);
+    let rs = (if (sx >= 0) { sx } else { 30 });
+    let s0 = if (sx >= 0) {
+        st
+    } else {
+        xa_be_a64_load_op_fpr_typed(op, "f32", rs, loc_map, vmap, fr, data_map, st)
+    };
+    let __th_1 = s0;
+    let __th_2 = xa_be_a64_emit(vec![sym("fcmp-s"), rs, rs], __th_1);
+    let __th_3 = xa_be_a64_emit(vec![sym("fcvt-hs"), 30, rs], __th_2);
+    let __th_4 = xa_be_a64_emit(vec![sym("v-umov-h"), rd, 30, 0], __th_3);
+    let __th_5 = xa_be_a64_emit(vec![sym("movz"), rc, 32256, 0], __th_4);
+    let __th_6 = xa_be_a64_emit(vec![sym("csel"), rd, rc, rd, "vs"], __th_5);
+    xa_be_a64_store_gpr(dst, rd, __th_6)
+}
+
 /// Emit `fcmp-d` (promoting f32 operands via `fcvt-ds`) into NZCV flags and return the normalized predicate.
 pub fn xa_be_a64_emit_fcmp_flags(args: Val, valtbl: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
     let has_pred = (pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")));
@@ -842,7 +693,8 @@ pub fn xa_be_a64_mt_opts_with_lse(mo: Val, lse_mode: Val) -> Val {
     if lse_mode.is_none() {
         mo
     } else {
-        vec![
+        let strict_c = (if pairp(mo) { xa_nth_safe(7, mo) } else { None });
+        let base = vec![
             (if pairp(mo) { xa_nth_safe(0, mo) } else { None }),
             (if pairp(mo) { xa_nth_safe(1, mo) } else { None }),
             (if pairp(mo) { xa_nth_safe(2, mo) } else { None }),
@@ -850,7 +702,12 @@ pub fn xa_be_a64_mt_opts_with_lse(mo: Val, lse_mode: Val) -> Val {
             (if pairp(mo) { xa_nth_safe(4, mo) } else { 0 }),
             (if pairp(mo) { xa_nth_safe(5, mo) } else { 0 }),
             (if al_eq(lse_mode, sym("off")) { sym("off") } else { sym("on") })
-        ]
+        ];
+        if strict_c.is_none() {
+            base
+        } else {
+            xa_append_fast(base, vec![strict_c])
+        }
     }
 }
 
@@ -1782,6 +1639,56 @@ pub fn xa_be_a64_emit_v_neon_un(mn: Val, arr: Val, d0_xloc: Val, op_a: Val, loc_
     xa_be_a64_v_put(d0_xloc, rd, fr, xa_be_a64_emit(vec![mn, arr, rd, head(pa)], tail(pa)))
 }
 
+/// Widen the products and reduce adjacent lanes without overflowing an i16 intermediate.
+// local
+fn xa_be_a64_vsdot_partials(byte_p: Val, r0: Val, r1: Val, ra: Val, rb: Val, st: Val) -> Val {
+    let s0 = xa_be_a64_emit(
+        vec![(if al_truthy(&(byte_p)) { sym("v-smull-h8") } else { sym("v-smull-s4") }), r0, ra, rb],
+        st
+    );
+    let s1 = xa_be_a64_emit(
+        vec![(if al_truthy(&(byte_p)) { sym("v-smull2-h8") } else { sym("v-smull2-s4") }), r1, ra, rb],
+        s0
+    );
+    let s2 = if al_truthy(&(byte_p)) {
+        {
+            let __th_1 = s1;
+            let __th_2 = xa_be_a64_emit(vec![sym("v-saddlp-s4"), r0, r0], __th_1);
+            xa_be_a64_emit(vec![sym("v-saddlp-s4"), r1, r1], __th_2)
+        }
+    } else {
+        s1
+    };
+    xa_be_a64_emit(vec![sym("v-addp-s4"), r0, r0, r1], s2)
+}
+
+/// Lower signed byte or halfword dots on baseline NEON, preserving live vectors and permitting dst = acc.
+// local
+fn xa_be_a64_emit_vsdot(dst: Val, args: Val, valtbl: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+    let acc = head(args);
+    let a = nth(1, args);
+    let b = nth(2, args);
+    let byte_p = (nth(0, xa_be_a64_vec_info(xa_air_v_op_type(a, valtbl))) == "i8");
+    let pa = xa_be_a64_v_src(a, 30, loc_map, vmap, fr, data_map, st);
+    let pb = xa_be_a64_v_src(b, 31, loc_map, vmap, fr, data_map, tail(pa));
+    let rd = xa_be_a64_v_dst_reg(dst, 30);
+    let avoid = vec![rd, head(pa), head(pb), xa_be_a64_op_fpr_reg(acc, loc_map, vmap, fr)];
+    let r0 = xa_be_a64_pick_fpr_temp(avoid);
+    let r1 = xa_be_a64_pick_fpr_temp(cons(r0, avoid));
+    let s0 = {
+        let __th_1 = tail(pb);
+        let __th_2 = xa_be_a64_emit(vec![sym("sub-i"), 31, 31, 32], __th_1);
+        xa_be_a64_emit(vec![sym("stp-q-off"), r0, r1, 31, 0], __th_2)
+    };
+    let s1 = xa_be_a64_vsdot_partials(byte_p, r0, r1, head(pa), head(pb), s0);
+    let pc = xa_be_a64_v_src(acc, 31, loc_map, vmap, fr, data_map, s1);
+    let __th_1 = tail(pc);
+    let __th_2 = xa_be_a64_emit(vec![sym("v-add"), sym("s4"), rd, r0, head(pc)], __th_1);
+    let __th_3 = xa_be_a64_emit(vec![sym("ldp-q-off"), r0, r1, 31, 0], __th_2);
+    let __th_4 = xa_be_a64_emit(vec![sym("add-i"), 31, 31, 32], __th_3);
+    xa_be_a64_v_put(dst, rd, fr, __th_4)
+}
+
 /// Lower `v.fma` (a*b + c: FMLA single-rounding for float lanes, MLA wrapping for integer lanes) accumulating into
 /// c's value: in place when the result shares c's register, else in the result register when it aliases neither
 /// multiplicand, else in v31. A spilled multiplicand loads into v30; when both are spilled the second borrows a
@@ -1816,6 +1723,70 @@ pub fn xa_be_a64_emit_v_neon_fma(mn: Val, arr: Val, d0_xloc: Val, op_a: Val, op_
         s3
     };
     xa_be_a64_v_put(d0_xloc, acc, fr, s4)
+}
+
+/// Widen the selected half with baseline NEON, including exact subnormals and quieted NaN payloads.
+// local
+fn xa_be_a64_emit_vf16_widen(dst: Val, args: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+    let hi_p = (xa_air_v_op_arg1(nth(1, args)) == 1);
+    let ps = xa_be_a64_v_src(head(args), 30, loc_map, vmap, fr, data_map, st);
+    let rd = xa_be_a64_v_dst_reg(dst, 30);
+    xa_be_a64_v_put(dst, rd, fr, xa_be_a64_emit(
+        vec![(if al_truthy(&(hi_p)) { sym("v-fcvtl2-h") } else { sym("v-fcvtl-h") }), rd, head(ps)],
+        tail(ps)
+    ))
+}
+
+/// After IEEE half conversion, a lane is NaN iff its sign-cleared bits exceed +infinity.
+/// Classifying the packed result handles both halves with one mask and preserves signed zero and infinity.
+// local
+fn xa_be_a64_vf16_narrow_nan(rc: Val, st: Val) -> Val {
+    let __th_1 = st;
+    let __th_2 = xa_be_a64_emit(vec![sym("movz"), 16, 32767, 0], __th_1);
+    let __th_3 = xa_be_a64_emit(vec![sym("v-dup-gpr"), sym("h8"), 31, 16], __th_2);
+    let __th_4 = xa_be_a64_emit(vec![sym("v-and"), sym("b16"), 31, 30, 31], __th_3);
+    let __th_5 = xa_be_a64_emit(vec![sym("movz"), 16, 31744, 0], __th_4);
+    let __th_6 = xa_be_a64_emit(vec![sym("v-dup-gpr"), sym("h8"), rc, 16], __th_5);
+    let __th_7 = xa_be_a64_emit(vec![sym("v-cmgt"), sym("h8"), 31, 31, rc], __th_6);
+    let __th_8 = xa_be_a64_emit(vec![sym("movz"), 16, 32256, 0], __th_7);
+    let __th_9 = xa_be_a64_emit(vec![sym("v-dup-gpr"), sym("h8"), rc, 16], __th_8);
+    xa_be_a64_emit(vec![sym("v-bsl"), sym("b16"), 31, rc, 30], __th_9)
+}
+
+/// Pack into v30 before touching the allocated destination (which may alias either input).
+/// For a spilled destination borrow and restore one full V register for the NaN mask constants.
+// local
+fn xa_be_a64_emit_vf16_narrow(dst: Val, args: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+    let lo = xa_be_a64_v_src(head(args), 30, loc_map, vmap, fr, data_map, st);
+    let hi = xa_be_a64_v_src(nth(1, args), 31, loc_map, vmap, fr, data_map, tail(lo));
+    let dx = xa_be_a64_op_fpr_id(dst);
+    let spill_p = (dx < 0);
+    let rc = (if al_truthy(&(spill_p)) { xa_be_a64_pick_fpr_temp(vec![30, 31]) } else { dx });
+    let s0 = {
+        let __th_1 = tail(hi);
+        let __th_2 = xa_be_a64_emit(vec![sym("v-fcvtn-h"), 30, head(lo)], __th_1);
+        xa_be_a64_emit(vec![sym("v-fcvtn2-h"), 30, head(hi)], __th_2)
+    };
+    let s1 = if al_truthy(&(spill_p)) {
+        {
+            let __th_1 = s0;
+            let __th_2 = xa_be_a64_emit(vec![sym("sub-i"), 31, 31, 16], __th_1);
+            xa_be_a64_emit(vec![sym("str-q"), rc, 31, 0], __th_2)
+        }
+    } else {
+        s0
+    };
+    let s2 = xa_be_a64_vf16_narrow_nan(rc, s1);
+    let s3 = if al_truthy(&(spill_p)) {
+        {
+            let __th_1 = s2;
+            let __th_2 = xa_be_a64_emit(vec![sym("ldr-q"), rc, 31, 0], __th_1);
+            xa_be_a64_emit(vec![sym("add-i"), 31, 31, 16], __th_2)
+        }
+    } else {
+        s2
+    };
+    xa_be_a64_v_put(dst, 31, fr, s3)
 }
 
 /// Lower `v.widen` of the low lanes: f32 -> f64 exactly with FCVTL, i32 -> i64 sign-extended with SXTL.
@@ -2574,8 +2545,30 @@ pub fn xa_be_a64_lower_inst(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st: Val)
     xa_be_a64_lower_inst_op(ins, ipos, air_fn, ctx, st, opstr, c0)
 }
 
-/// Dispatch one AIR-L instruction on its pre-decoded opcode string and leading byte without symbol interning.
+/// Select the private pre-RA packed negative product, preserving the scalar operand and NaN order.
+// local
+fn xa_be_a64_lower_fmls(ins: Val, ctx: Val, st: Val) -> Val {
+    let d = head(xa_air_inst_dsts(ins));
+    let args = xa_air_inst_args(ins);
+    let lm = al_at(ctx, 2);
+    let vm = al_at(ctx, 3);
+    let fr = al_at(ctx, 4);
+    let dst = xa_be_a64_vreg_loc(xa_air_v_dst_name(d), lm, vm, fr);
+    xa_be_a64_emit_v_neon_fma(sym("v-fmls"), xa_be_a64_v_arr_of(xa_air_v_dst_type(d)), dst, head(args), nth(1, args), nth(2, args), lm, vm, fr, al_at(ctx, 1), st)
+}
+
+/// Dispatch private packed subtraction separately from portable AIR-L operations.
 pub fn xa_be_a64_lower_inst_op(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st: Val, opstr: Val, c0: Val) -> Val {
+    if (opstr == "v.a64.fmls") {
+        xa_be_a64_lower_fmls(ins, ctx, st)
+    } else {
+        xa_be_a64_lower_inst_portable(ins, ipos, air_fn, ctx, st, opstr, c0)
+    }
+}
+
+/// Dispatch one portable AIR-L instruction on its pre-decoded opcode and leading byte.
+// local
+fn xa_be_a64_lower_inst_portable(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st: Val, opstr: Val, c0: Val) -> Val {
     let args = xa_air_inst_args(ins);
     let dsts = xa_air_inst_dsts(ins);
     let fn_lbl_map = al_at(ctx, 0);
@@ -2598,32 +2591,7 @@ pub fn xa_be_a64_lower_inst_op(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st: V
     if (c0 == 108) {
         xa_be_a64_lower_inst_op_low(ins, ipos, ctx, st, opstr, args, dsts, data_map, loc_map, vmap, fr, valtbl, d0, d0_ty, d0_xloc)
     } else if (c0 == 99) {
-        if ((opstr == "call") || (opstr == "call.u")) {
-            let cname = xa_air_v_callee_name(args);
-            let flbl = xa_be_a64_fn_lbl(cname, fn_lbl_map);
-            let use_cnt_m = al_at(ctx, 8);
-            let st0 = if al_truthy(&(xa_be_a64_dsts_need_mv_p(dsts, use_cnt_m, None))) {
-                xa_be_a64_emit(vec![sym("str-x"), 31, 28, 224], st)
-            } else {
-                st
-            };
-            let st1 = {
-                let __th_1 = st0;
-                let __th_2 = xa_be_a64_emit_fixed_args_setup(tail(args), None, valtbl, loc_map, vmap, fr, data_map, __th_1);
-                xa_be_a64_emit(vec![sym("bl"), flbl], __th_2)
-            };
-            xa_be_a64_emit_recv_results_ex(dsts, loc_map, vmap, fr, use_cnt_m, st1)
-        } else if (opstr == "call.rt") {
-            xa_be_a64_emit_call_rt_ex(dsts, args, loc_map, vmap, fr, valtbl, data_map, al_at(ctx, 8), st)
-        } else if ((opstr == "call.ext") || (opstr == "call.ext.raw")) {
-            let cmod_c = (if (ctx.len() > 13) { al_at(ctx, 13) } else { None });
-            let td = (if cmod_c.is_none() { None } else { xa_cmod_target_desc(cmod_c) });
-            xa_be_a64_emit_call_ext((opstr == "call.ext.raw"), dsts, args, loc_map, vmap, fr, valtbl, data_map, cmod_c, td, st)
-        } else if (opstr == "call.clo") {
-            xa_be_a64_emit_call_clo_ex(dsts, args, loc_map, vmap, fr, valtbl, data_map, al_at(ctx, 8), st)
-        } else {
-            panic!("{}", concat("Unsupported AIR-L instruction in xa_be_a64: ", opstr));
-        }
+        xa_be_a64_lower_inst_op_c(ins, ctx, st, opstr, args, dsts, valtbl)
     } else if (c0 == 104) {
         if (opstr == "h.const") {
             xa_be_a64_store_const_xloc(d0_xloc, head(args), true, data_map, st)
@@ -2687,6 +2655,12 @@ pub fn xa_be_a64_lower_inst_op(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st: V
             }
         } else if (opstr == "v.sqrt") {
             xa_be_a64_emit_v_neon_un(sym("v-fsqrt"), xa_be_a64_v_arr_of(d0_ty), d0_xloc, head(args), loc_map, vmap, fr, data_map, st)
+        } else if (opstr == "v.sdot") {
+            xa_be_a64_emit_vsdot(d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st)
+        } else if (opstr == "v.f16.widen") {
+            xa_be_a64_emit_vf16_widen(d0_xloc, args, loc_map, vmap, fr, data_map, st)
+        } else if (opstr == "v.f16.narrow") {
+            xa_be_a64_emit_vf16_narrow(d0_xloc, args, loc_map, vmap, fr, data_map, st)
         } else if (opstr == "v.fma") {
             let op_a = nth(0, args);
             let op_b = nth(1, args);
@@ -2832,6 +2806,7 @@ fn xa_be_a64_lower_inst_op_low(ins: Val, ipos: Val, ctx: Val, st: Val, opstr: Va
                     d0_xloc,
                     nth(0, args),
                     nth(1, args),
+                    xa_air_inst_attrs(ins),
                     loc_map,
                     vmap,
                     fr,
@@ -3104,6 +3079,7 @@ fn xa_be_a64_lower_inst_op_g2(ins: Val, ipos: Val, ctx: Val, st: Val, opstr: Val
                     d0_xloc,
                     nth(0, args),
                     nth(1, args),
+                    xa_air_inst_attrs(ins),
                     loc_map,
                     vmap,
                     fr,
@@ -3283,6 +3259,8 @@ fn xa_be_a64_lower_inst_op_g3(ins: Val, st: Val, opstr: Val, args: Val, dsts: Va
         105 => {
             if (opstr == "l.i64.to.ptr") {
                 xa_be_a64_move_op_to_xloc(d0_xloc, head(args), loc_map, vmap, fr, None, data_map, st)
+            } else if (opstr == "l.isa") {
+                xa_be_a64_lower_isa(ins, dsts, args, loc_map, vmap, fr, data_map, st)
             } else if (opstr == "l.icache.flush") {
                 let ldc_r = xa_be_a64_new_lbl(".La_icdc_", st);
                 let ldc = head(ldc_r);
@@ -3402,6 +3380,10 @@ fn xa_be_a64_lower_inst_op_g4(ins: Val, st: Val, opstr: Val, args: Val, dsts: Va
                 xa_be_a64_emit_fma(d0_xloc, d0_ty, nth(0, args), nth(1, args), nth(2, args), loc_map, vmap, fr, data_map, st)
             } else if (opstr == "l.fmsub") {
                 xa_be_a64_emit_fma_op(true, d0_xloc, d0_ty, nth(0, args), nth(1, args), nth(2, args), loc_map, vmap, fr, data_map, st)
+            } else if (opstr == "l.f16.widen") {
+                xa_be_a64_emit_f16_widen(d0_xloc, head(args), loc_map, vmap, fr, data_map, st)
+            } else if (opstr == "l.f16.narrow") {
+                xa_be_a64_emit_f16_narrow(d0_xloc, head(args), loc_map, vmap, fr, data_map, st)
             } else if (opstr == "l.fcmp") {
                 xa_be_a64_emit_fcmp(d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st)
             } else if ((opstr == "l.fmin") || (opstr == "l.fmax")) {

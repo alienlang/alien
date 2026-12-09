@@ -58,10 +58,9 @@
       (cond
         ((or (fx= cc 0) (fx= cc 10) (fx= cc 13))
          (xar-sk-sanitize-blk-loop s (fx+ i 1) n (fx+ i 1) (cons " " (xar-cge-flush s seg i acc))))
-        ((and (fx= cc 42) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 47))
-         (xar-sk-sanitize-blk-loop s (fx+ i 2) n (fx+ i 2) (cons "* /" (xar-cge-flush s seg i acc))))
-        ((and (fx= cc 47) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 42))
-         (xar-sk-sanitize-blk-loop s (fx+ i 2) n (fx+ i 2) (cons "/ *" (xar-cge-flush s seg i acc))))
+        ((and (fx< (fx+ i 1) n)
+              (let ((d (at s (fx+ i 1)))) (or (and (fx= cc 42) (fx= d 47)) (and (fx= cc 47) (fx= d 42)))))
+         (xar-sk-sanitize-blk-loop s (fx+ i 1) n (fx+ i 1) (cons " " (xar-cge-flush s seg (fx+ i 1) acc))))
         ((fx>= cc 128)
          (let ((k (xar-utf8-seq-len s i n)))
            (if (fx> k 0)
@@ -73,15 +72,56 @@
 (def xar-sk-sanitize-blk-cmt ((s str)) -> str
   (xar-sk-sanitize-blk-loop s 0 (len s) 0 nil))
 
-;; Insert `?` on a rendered Swift/Kotlin type before any trailing ` /* ... */` comment, avoiding `??`.
+;; Skip a Swift/Kotlin nested `/* ... */` block comment starting right after its opening `/*`.
+(def- xar-sk-skip-blk-cmt ((s str) (i i64) (n i64) (cdepth i64)) -> i64
+  (cond
+    ((or (fx<= cdepth 0) (fx>= i n)) i)
+    ((and (fx<= (fx+ i 2) n) (string-eq-at s i "/*"))
+     (xar-sk-skip-blk-cmt s (fx+ i 2) n (fx+ cdepth 1)))
+    ((and (fx<= (fx+ i 2) n) (string-eq-at s i "*/"))
+     (xar-sk-skip-blk-cmt s (fx+ i 2) n (fx- cdepth 1)))
+    (t (xar-sk-skip-blk-cmt s (fx+ i 1) n cdepth))))
+
+;; Index of the first top-level ` /* ` trailing comment outside every `[...]`, `<...>`, and `(...)`
+;; of rendered Swift/Kotlin type `s` (ignoring `->` and nested `/* ... */`), or -1.
+(def- xar-sk-top-cmt ((s str) (i i64) (n i64) (depth i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((and (fx= depth 0) (fx<= (fx+ i 4) n) (string-eq-at s i " /* ")) i)
+    ((and (fx<= (fx+ i 2) n) (string-eq-at s i "/*"))
+     (xar-sk-top-cmt s (xar-sk-skip-blk-cmt s (fx+ i 2) n 1) n depth))
+    ((and (fx<= (fx+ i 2) n) (string-eq-at s i "->"))
+     (xar-sk-top-cmt s (fx+ i 2) n depth))
+    ((let ((c (at s i))) (or (fx= c 91) (fx= c 60) (fx= c 40)))
+     (xar-sk-top-cmt s (fx+ i 1) n (fx+ depth 1)))
+    ((let ((c (at s i))) (or (fx= c 93) (fx= c 62) (fx= c 41)))
+     (xar-sk-top-cmt s (fx+ i 1) n (if (fx> depth 0) (fx- depth 1) 0)))
+    (t (xar-sk-top-cmt s (fx+ i 1) n depth))))
+
+;; True when `->` appears at top level (outside `[...]`, `<...>`, `(...)`, and `/* ... */`) in Swift/Kotlin type `s`.
+(def- xar-sk-top-arrow-p ((s str) (i i64) (n i64) (depth i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((and (fx<= (fx+ i 2) n) (string-eq-at s i "/*"))
+     (xar-sk-top-arrow-p s (xar-sk-skip-blk-cmt s (fx+ i 2) n 1) n depth))
+    ((and (fx<= (fx+ i 2) n) (string-eq-at s i "->"))
+     (if (fx= depth 0) t (xar-sk-top-arrow-p s (fx+ i 2) n depth)))
+    ((let ((c (at s i))) (or (fx= c 91) (fx= c 60) (fx= c 40)))
+     (xar-sk-top-arrow-p s (fx+ i 1) n (fx+ depth 1)))
+    ((let ((c (at s i))) (or (fx= c 93) (fx= c 62) (fx= c 41)))
+     (xar-sk-top-arrow-p s (fx+ i 1) n (if (fx> depth 0) (fx- depth 1) 0)))
+    (t (xar-sk-top-arrow-p s (fx+ i 1) n depth))))
+
+;; Insert `?` on a rendered Swift/Kotlin type before any top-level trailing ` /* ... */` comment, avoiding `??`.
 (def xar-sk-make-optional ((inner str)) -> str
-  (let* ((cp (string-find inner " /* " 0))
+  (let* ((n (len inner))
+         (cp (xar-sk-top-cmt inner 0 n 0))
          (base (if (fx>= cp 0) (sub inner 0 cp) inner))
-         (tail (if (fx>= cp 0) (sub inner cp (len inner)) ""))
+         (tail (if (fx>= cp 0) (sub inner cp n) ""))
          (blen (len base))
          (opt (cond
+                ((xar-sk-top-arrow-p base 0 blen 0) (cat "(" base ")?"))
                 ((and (fx> blen 0) (fx= (at base (fx- blen 1)) 63)) base)
-                ((xar-str-contains-p base "->") (cat "(" base ")?"))
                 (t (cat base "?")))))
     (cat opt tail)))
 

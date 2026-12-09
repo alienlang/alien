@@ -1,0 +1,867 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_hal_modularity_test.aln -- HW-HAL profile manifests, import closures and linked deltas
+;;;
+;;; The shared modularity suite of docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 3.1, 3.2, 11 item 8 and 13.1 (created
+;;; by track ahal-2a; each module track appends the rows of its own modules in the shared append window):
+;;;   1. The manifest schema and the initial manifests: one per base profile (T0, BOOT-STAGE1, T1, T2, T3-Wasm,
+;;;      T3-HW), per exact board selection (T0 and T1 on x86-64 or AArch64, SPI-NOR or SPI-NAND, DTB and GICv3)
+;;;      and per optional variant (T1-Enc, T1-TLS, T1-RoT, T1-TLS-RoT, T2-RoT, T3-HW-RoT), with their artifacts,
+;;;      linked-symbol rules and targets, plus the module rows of Section 3.2 (owning track, Wave R0 line cap,
+;;;      allowed direct imports) and the implementation status table hal-pending.
+;;;   2. Every module row and artifact: on disk exactly when not pending, and an existing module's direct imports
+;;;      within its row and its line count within its cap.
+;;;   3. Every profile: the recursive import closure of its existing roots inside the profile allowlist and
+;;;      disjoint from its deny list (boards also inherit their base's); pending roots are reported with [SKIP].
+;;;   4. Negative forbidden-import probes (os_hal_types importing os_sys, a T0 closure reaching crypto, a
+;;;      T3-Wasm closure reaching a native leaf, driver families importing each other, a board reaching the
+;;;      alternative it excludes, an unknown module).
+;;;   5. The linked-delta report of examples/alien_os/hal/build_hal.aln (native ELF and wasm32-web probes, HAL and
+;;;      whole-system deltas, module and symbol audits of both artifacts), which reads the manifests below from
+;;;      this file, and a scratch-tree fixture proving the audit fails on forbidden code inside an allowed module
+;;;      and on a wasm32-web profile that does not build.
+;;;   6. The zero-crypto-edit check against origin/main ([SKIP] without git or origin/main), with rename
+;;;      detection off and both endpoints of a rename classified, and committed and staged rename fixtures.
+;;; Usage: run_os_hal_modularity_test.aln [--no-build] (skips the builds of item 5).
+
+(import str :as s)
+(import sh :as sh)
+
+;; ---------------------------------------------------------------------------
+;; 1. Manifests (shared append window: append rows, never rewrite another track's)
+;; ---------------------------------------------------------------------------
+
+;; Manifest schema, one row per profile:
+;;   (name kind extends description (roots ...) (sys ...) (deny ...) (artifacts ...) (syms ...) (targets ...))
+;; kind is "base", "optional" (a variant that adds modules, such as RoT or crypto) or "board" (an exact board
+;; selection within its base: a flash part, an architecture, a DTB or a GICv3); extends names the profile whose
+;; roots, sys and artifacts this one inherits ("" for none); roots are the HAL modules of the profile, sys the
+;; other modules its closure may reach; the effective allowlist is the union of inherited and own roots and sys.
+;; deny lists modules (a trailing "*" is a prefix) that must stay at 0 B in the closure and in the linked
+;; artifacts; only board rows inherit it, and it never overlaps the allowlist. artifacts are non-module files the
+;; profile ships (host bridges). syms are linked-symbol rules on the profile's artifacts: "-glob" forbids every
+;; matching module/name symbol (also inside allowed modules), "+glob" requires one once its module is on disk;
+;; board and optional rows inherit syms, while another base profile defines its own (so T1 does not inherit T0's
+;; read-only flash bans). targets are "native" and, for wasm32 profiles, "wasm32-web". Whether a module or
+;; artifact exists yet is not a manifest property: hal-pending below records it. build_hal.aln reads this table
+;; from this file.
+(def- hal-profiles () -> (list any)
+  '(("T0" "base" "" "embedded-min"
+     ("os_dev_access" "os_hal_leaf" "os_hal_core" "os_hal_uart" "os_hal_gpio" "os_time" "os_power" "os_hal_flash_ro"
+      "os_hal_spi")
+     ("result" "str" "os_sys" "os_hal_types")
+     ("os_hal_flash" "os_hal_i2c" "os_hal_dma" "os_rng" "os_time_auth" "os_power_xn" "os_hal_fdt" "os_hal_acpi"
+      "os_hal_pci" "os_hal_iommu" "os_hal_gic" "os_hal_nvme" "os_hal_xhci" "os_hal_hid" "os_hal_inputd" "os_hal_tpm"
+      "os_hal_otp" "os_hal_rot_drv" "os_hal_sensor" "os_hal_stage1" "os_hal_sim_*" "crypto*" "acr_tls*"
+      "acr_quic_crypto" "asn1" "webauth*" "browser/*" "db/*" "touch/*" "web/*" "mvc/*")
+     ()
+     ("+os_hal_core/hal-drive" "+os_hal_types/bus-op-valid-p" "-*flash-erase*" "-*flash-program*" "-*flash-write*"
+      "-os_hal_spinor/*erase*" "-os_hal_spinor/*program*" "-os_hal_spinand/*erase*" "-os_hal_spinand/*program*"
+      "-*stage1-scrub-and-enter*" "-*tpm-retire-buffers*" "-*otp-uds-read-once*")
+     ("native"))
+    ("T0-x64-nor" "board" "T0" "T0 on x86-64 with a SPI-NOR boot part" ("os_hal_spinor") () ("os_hal_spinand" "os_hal_psci")
+     () () ("native"))
+    ("T0-x64-nand" "board" "T0" "T0 on x86-64 with a SPI-NAND boot part" ("os_hal_spinand") () ("os_hal_spinor" "os_hal_psci")
+     () () ("native"))
+    ("T0-a64-nor" "board" "T0" "T0 on AArch64 (PSCI) with a SPI-NOR boot part" ("os_hal_psci" "os_hal_spinor") ()
+     ("os_hal_spinand") () () ("native"))
+    ("T0-a64-nand" "board" "T0" "T0 on AArch64 (PSCI) with a SPI-NAND boot part" ("os_hal_psci" "os_hal_spinand") ()
+     ("os_hal_spinor") () () ("native"))
+    ("BOOT-STAGE1" "base" "" "freestanding pre-kernel HAL transport"
+     ("os_hal_leaf" "os_hal_otp" "os_hal_tpm" "os_hal_stage1")
+     ("result" "os_hal_types")
+     ("os_sys" "str" "os_dev_access" "os_hal_core" "os_hal_flash*" "os_hal_spi*" "os_time*" "os_power*" "os_rng"
+      "os_hal_sim_*" "crypto*" "acr_tls*")
+     ()
+     ("+os_hal_stage1/stage1-scrub-and-enter" "+os_hal_stage1/tpm-retire-buffers" "+os_hal_stage1/otp-uds-read-once"
+      "-*flash-erase*" "-*flash-program*")
+     ("native"))
+    ("T1" "base" "T0" "embedded-io"
+     ("os_power_xn" "os_hal_i2c" "os_hal_dma" "os_hal_flash")
+     ()
+     ("os_rng" "os_time_auth" "os_hal_acpi" "os_hal_pci" "os_hal_iommu" "os_hal_nvme" "os_hal_xhci" "os_hal_hid"
+      "os_hal_inputd" "os_hal_sensor" "os_hal_stage1" "os_hal_sim_*" "crypto*" "acr_tls*" "browser/*" "db/*" "touch/*"
+      "web/*")
+     ()
+     ("+os_hal_core/hal-drive" "+os_hal_types/bus-op-valid-p" "-*flash-erase*" "-*flash-program*" "-*flash-write*"
+      "-os_hal_spinor/*erase*" "-os_hal_spinor/*program*" "-os_hal_spinand/*erase*" "-os_hal_spinand/*program*"
+      "-*stage1-scrub-and-enter*" "-*tpm-retire-buffers*" "-*otp-uds-read-once*")
+     ("native"))
+    ("T1-x64-nor" "board" "T1" "T1 on x86-64 with SPI-NOR, no DTB, no GIC" ("os_hal_spinor") ()
+     ("os_hal_spinand" "os_hal_psci" "os_hal_fdt" "os_hal_gic") () () ("native"))
+    ("T1-x64-nand" "board" "T1" "T1 on x86-64 with SPI-NAND, no DTB, no GIC" ("os_hal_spinand") ()
+     ("os_hal_spinor" "os_hal_psci" "os_hal_fdt" "os_hal_gic") () () ("native"))
+    ("T1-a64-dt-gicv3-nor" "board" "T1" "T1 on an AArch64 DTB board with GICv3 and SPI-NOR"
+     ("os_hal_psci" "os_hal_fdt" "os_hal_gic" "os_hal_spinor") () ("os_hal_spinand") () () ("native"))
+    ("T1-a64-dt-gicv3-nand" "board" "T1" "T1 on an AArch64 DTB board with GICv3 and SPI-NAND"
+     ("os_hal_psci" "os_hal_fdt" "os_hal_gic" "os_hal_spinand") () ("os_hal_spinor") () () ("native"))
+    ("T1-Enc" "optional" "T1" "T1 plus os_rng and the crypto-owned DRBG"
+     ("os_rng")
+     ("crypto" "crypto_hash" "crypto_field25519" "crypto_scalar25519" "crypto_ecc_vm")
+     ("os_time_auth" "os_hal_acpi" "os_hal_pci" "os_hal_iommu" "os_hal_nvme" "os_hal_xhci" "os_hal_hid"
+      "os_hal_sim_*" "acr_tls*" "browser/*")
+     () () ("native"))
+    ("T1-TLS" "optional" "T1-Enc" "T1-Enc plus os_time_auth (non-deployable until a joint amendment)"
+     ("os_time_auth")
+     ()
+     ("os_hal_acpi" "os_hal_pci" "os_hal_iommu" "os_hal_nvme" "os_hal_xhci" "os_hal_hid" "os_hal_sim_*" "browser/*")
+     () () ("native"))
+    ("T1-RoT" "optional" "T1-Enc" "T1-Enc plus the TPM, OTP and root-of-trust adapters"
+     ("os_hal_tpm" "os_hal_otp" "os_hal_rot_drv")
+     ()
+     ("os_hal_pci" "os_hal_iommu" "os_hal_nvme" "os_hal_xhci" "os_hal_sim_*" "browser/*")
+     () () ("native"))
+    ("T1-TLS-RoT" "optional" "T1-TLS" "T1-TLS plus the TPM, OTP and root-of-trust adapters"
+     ("os_hal_tpm" "os_hal_otp" "os_hal_rot_drv")
+     ()
+     ("os_hal_pci" "os_hal_iommu" "os_hal_nvme" "os_hal_xhci" "os_hal_sim_*" "browser/*")
+     () () ("native"))
+    ("T2" "base" "" "server-hw"
+     ("os_dev_access" "os_hal_leaf" "os_hal_core" "os_hal_uart" "os_time" "os_time_auth" "os_rng" "os_power"
+      "os_power_xn" "os_hal_fdt" "os_hal_acpi" "os_hal_pci" "os_hal_iommu" "os_hal_gic" "os_hal_psci" "os_hal_nvme")
+     ("result" "str" "os_sys" "os_hal_types" "crypto" "crypto_hash" "crypto_field25519" "crypto_scalar25519"
+      "crypto_ecc_vm")
+     ("os_hal_xhci" "os_hal_hid" "os_hal_inputd" "os_hal_sensor" "os_hal_tpm" "os_hal_otp" "os_hal_rot_drv"
+      "os_hal_stage1" "os_hal_sim_*" "browser/*" "db/*" "touch/*" "web/*" "mvc/*")
+     ()
+     ("+os_hal_core/hal-install" "-*stage1-scrub-and-enter*" "-*tpm-retire-buffers*" "-*otp-uds-read-once*")
+     ("native"))
+    ("T2-RoT" "optional" "T2" "T2 on boards with a TPM or OTP"
+     ("os_hal_tpm" "os_hal_otp" "os_hal_rot_drv")
+     ()
+     ("os_hal_xhci" "os_hal_hid" "os_hal_inputd" "os_hal_sensor" "os_hal_sim_*" "browser/*")
+     () () ("native"))
+    ("T3-Wasm" "base" "" "desktop-wasm through host bridges"
+     ("os_dev_access" "os_hal_core" "os_time" "os_power" "os_rng")
+     ("result" "str" "os_sys" "os_hal_types" "crypto" "crypto_hash" "crypto_field25519" "crypto_scalar25519"
+      "crypto_ecc_vm")
+     ("os_hal_leaf" "os_power_xn" "os_time_auth" "os_hal_uart" "os_hal_gpio" "os_hal_spi*" "os_hal_i2c" "os_hal_dma"
+      "os_hal_flash*" "os_hal_fdt" "os_hal_acpi" "os_hal_pci" "os_hal_iommu" "os_hal_gic" "os_hal_psci"
+      "os_hal_nvme" "os_hal_xhci" "os_hal_hid" "os_hal_inputd" "os_hal_sensor" "os_hal_tpm" "os_hal_otp"
+      "os_hal_rot_drv" "os_hal_stage1" "os_hal_sim_*")
+     ("examples/alien_os/web_hal_bridge.mjs")
+     ("+os_hal_core/hal-drive" "-*stage1-scrub-and-enter*" "-*tpm-retire-buffers*" "-*otp-uds-read-once*")
+     ("native" "wasm32-web"))
+    ("T3-HW" "base" "T2" "desktop-hw"
+     ("os_hal_xhci" "os_hal_hid" "os_hal_inputd" "os_hal_sensor")
+     ()
+     ("os_hal_tpm" "os_hal_otp" "os_hal_rot_drv" "os_hal_sim_*" "db/*" "touch/*" "mvc/*")
+     ()
+     ("+os_hal_core/hal-install" "-*stage1-scrub-and-enter*" "-*tpm-retire-buffers*" "-*otp-uds-read-once*")
+     ("native"))
+    ("T3-HW-RoT" "optional" "T3-HW" "T3-HW on boards with a TPM or OTP"
+     ("os_hal_tpm" "os_hal_otp" "os_hal_rot_drv")
+     ()
+     ("os_hal_sim_*" "db/*" "touch/*" "mvc/*")
+     () () ("native"))))
+
+;; Module rows of Section 3.2, one per module: (module owning-track line-cap (allowed direct imports ...)).
+;; System modules carry track "system"; a module reached by a closure without a row fails closed. An import list
+;; of ("*") marks a module owned outside HW-HAL (crypto, read-only) whose rows its owners append: its own imports
+;; are not checked here, so any module it reaches must still be in the profile allowlist. The crypto and
+;; networking closures are appended by their owning tracks before a profile that reaches them is enabled.
+(def- hal-module-rows () -> (list any)
+  '(("result" "system" 2000 ())
+    ("str" "system" 2000 ())
+    ("os_sys" "system" 2000 ("str"))
+    ("crypto" "crypto" 2000 ("*"))
+    ("crypto_hash" "crypto" 2000 ("*"))
+    ("crypto_field25519" "crypto" 2000 ("*"))
+    ("crypto_scalar25519" "crypto" 2000 ("*"))
+    ("crypto_ecc_vm" "crypto" 2000 ("*"))
+    ("os_dev_access" "ahal-1" 1300 ())
+    ("os_dev_profiles" "ahal-1" 1100 ("result" "str" "os_dev_access"))
+    ("os_dev_cert" "ahal-1" 700 ("result" "str" "os_dev_access" "os_dev_profiles"))
+    ("os_dev" "ahal-1" 800 ("result" "os_sys"))
+    ("os_hal_types" "ahal-2a" 400 ("result"))
+    ("os_hal_leaf" "ahal-2a" 700 ("result" "os_hal_types"))
+    ("os_hal_core" "ahal-2a" 1400 ("result" "os_sys" "os_dev_access" "os_hal_types"))
+    ("os_hal_stage1" "ahal-8" 500 ("result" "os_hal_leaf" "os_hal_tpm" "os_hal_otp" "os_hal_types"))
+    ("os_hal_uart" "ahal-3" 600 ("result" "os_hal_core" "os_hal_types"))
+    ("os_hal_gpio" "ahal-3" 600 ("result" "os_hal_core" "os_hal_types"))
+    ("os_hal_spi" "ahal-3" 800 ("result" "os_hal_core" "os_hal_types"))
+    ("os_hal_i2c" "ahal-3" 800 ("result" "os_hal_core" "os_hal_types"))
+    ("os_hal_dma" "ahal-3" 800 ("result" "os_hal_core" "os_hal_types"))
+    ("os_hal_flash" "ahal-2b" 1900 ("result" "os_sys" "os_dev_access" "os_hal_core" "os_hal_types"))
+    ("os_hal_flash_ro" "ahal-2b" 1900 ("result" "os_sys" "os_dev_access" "os_hal_core" "os_hal_types"))
+    ("os_hal_spinor" "ahal-3" 1000 ("result" "os_hal_core" "os_hal_types" "os_hal_spi"))
+    ("os_hal_spinand" "ahal-3" 1000 ("result" "os_hal_core" "os_hal_types" "os_hal_spi"))
+    ("os_time" "ahal-4a" 1100 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
+    ("os_time_auth" "ahal-4b" 1000 ("result" "os_dev_access" "os_hal_core" "os_time" "os_hal_types" "crypto"))
+    ("os_rng" "ahal-4b" 1000 ("result" "os_dev_access" "os_hal_core" "os_hal_types" "crypto"))
+    ("os_power" "ahal-4a" 1000 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
+    ("os_power_xn" "ahal-4b" 1000 ("result" "os_dev_access" "os_hal_core" "os_power" "os_hal_types"))
+    ("os_hal_fdt" "ahal-5" 1000 ("result" "os_hal_core"))
+    ("os_hal_acpi" "ahal-5" 1300 ("result" "os_hal_core"))
+    ("os_hal_pci" "ahal-5" 1400 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
+    ("os_hal_iommu" "ahal-5" 1900 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
+    ("os_hal_gic" "ahal-5" 900 ("result" "os_hal_core" "os_hal_types"))
+    ("os_hal_psci" "ahal-5" 500 ("result" "os_hal_core" "os_hal_types"))
+    ("os_hal_nvme" "ahal-6" 1700 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
+    ("os_hal_xhci" "ahal-6" 1900 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
+    ("os_hal_hid" "ahal-6" 700 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
+    ("os_hal_sensor" "ahal-6" 500 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
+    ("os_hal_inputd" "ahal-6" 800 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
+    ("os_hal_tpm" "ahal-8" 900 ("result" "os_hal_types"))
+    ("os_hal_otp" "ahal-8" 600 ("result" "os_hal_types"))
+    ("os_hal_rot_drv" "ahal-8" 600 ("result" "os_dev_access" "os_hal_core" "os_hal_tpm" "os_hal_otp" "os_hal_types"))
+    ("os_hal_sim_flash" "ahal-2b" 1600 ("result" "os_hal_core" "os_hal_types"))
+    ("os_hal_sim_bus" "ahal-3" 1400 ("result" "os_hal_core" "os_hal_types"))
+    ("os_hal_sim_plat" "ahal-5" 1800 ("result" "os_hal_core" "os_hal_types"))
+    ("os_hal_sim_dev" "ahal-6" 1900 ("result" "os_hal_core" "os_hal_types"))))
+
+
+;; Implementation status, separate from profile and board selection: every module row or artifact that is not on
+;; disk yet, with its owning track. A missing file that is not listed here fails, and so does a listed one that
+;; exists: the owning track removes its line in the commit that lands the file.
+(def- hal-pending () -> (list any)
+  '())
+
+;; True iff module or artifact x is listed as pending.
+(def- pending-p ((x str)) -> bool
+  (pending-loop x (hal-pending)))
+
+;; Loop of pending-p.
+(def- pending-loop ((x str) (ps (list any))) -> bool
+  (cond ((null ps) nil) ((equal (car (car ps)) x) t) (t (pending-loop x (cdr ps)))))
+;; ---------------------------------------------------------------------------
+;; Helpers
+;; ---------------------------------------------------------------------------
+
+;; One named check.
+(def- ck ((name str) (okp bool)) -> (pair str bool)
+  (cons name okp))
+
+;; Count failures of checks cs, printing each failing name.
+(def- tally ((sect str) (cs (list (pair str bool))) (fails i64)) -> i64 !io
+  (cond ((null cs) fails)
+        ((cdr (car cs)) (tally sect (cdr cs) fails))
+        (t (progn (print-err (cat "[FAIL] " sect ": " (car (car cs)))) (tally sect (cdr cs) (fx+ fails 1))))))
+
+;; Run one section, print its line and return (checks fails).
+(def- section ((name str) (cs (list (pair str bool)))) -> (vec i64) !io
+  (let ((f (tally name cs 0)))
+    (print (cat (if (fx= f 0) "[OK] " "[FAIL] ") name ": " (str (length cs)) " checks, " (str f) " failed"))
+    (vec (length cs) f)))
+
+;; True iff x is a string member of xs.
+(def- mem ((x str) (xs (list any))) -> bool
+  (cond ((null xs) nil) ((equal x (car xs)) t) (t (mem x (cdr xs)))))
+
+;; xs followed by the members of ys not already in xs.
+(def- union ((xs (list any)) (ys (list any))) -> (list any)
+  (cond ((null ys) xs) ((mem (car ys) xs) (union xs (cdr ys))) (t (union (append xs (list (car ys))) (cdr ys)))))
+
+;; True iff module m matches deny pattern p (exact, or a prefix when p ends with "*").
+(def- pat-match ((p str) (m str)) -> bool
+  (if (s/ends-with p "*") (s/starts-with m (sub p 0 (fx- (len p) 1))) (equal p m)))
+
+;; The first pattern of ps that m matches, or "".
+(def- denied-by ((ps (list any)) (m str)) -> str
+  (cond ((null ps) "") ((pat-match (car ps) m) (car ps)) (t (denied-by (cdr ps) m))))
+
+;; Manifest row of profile name, or nil.
+(def- profile-row ((name str) (ps (list any))) -> any
+  (cond ((null ps) nil) ((equal (car (car ps)) name) (car ps)) (t (profile-row name (cdr ps)))))
+
+;; Effective roots of profile name (inherited first), at most 8 extends levels.
+(def- eff-roots ((name str) (ps (list any)) (n i64)) -> (list any)
+  (let ((r (profile-row name ps)))
+    (if (or (null r) (fx> n 8)) nil
+      (union (if (equal (at-l r 2) "") nil (eff-roots (at-l r 2) ps (fx+ n 1))) (at-l r 4)))))
+
+;; Effective sys modules of profile name.
+(def- eff-sys ((name str) (ps (list any)) (n i64)) -> (list any)
+  (let ((r (profile-row name ps)))
+    (if (or (null r) (fx> n 8)) nil
+      (union (if (equal (at-l r 2) "") nil (eff-sys (at-l r 2) ps (fx+ n 1))) (at-l r 5)))))
+
+;; Effective deny list of profile name: its own, plus its base's for a board row (a board selects within its
+;; base, so the base's exclusions still hold).
+(def- eff-deny ((name str) (ps (list any))) -> (list any)
+  (let ((r (profile-row name ps)))
+    (cond ((null r) nil)
+          ((equal (at-l r 1) "board") (union (at-l r 6) (eff-deny (at-l r 2) ps)))
+          (t (at-l r 6)))))
+
+;; Effective symbol rules of profile name: inherited by board and optional rows, not by another base profile.
+(def- eff-syms ((name str) (ps (list any)) (n i64)) -> (list any)
+  (let ((r (profile-row name ps)))
+    (if (or (null r) (fx> n 8)) nil
+      (union (if (or (equal (at-l r 2) "") (equal (at-l r 1) "base")) nil (eff-syms (at-l r 2) ps (fx+ n 1)))
+             (at-l r 8)))))
+
+;; True iff symbol rules xs enforce both flash-erase and flash-program bans.
+(def- has-flash-ban-p ((xs (list any))) -> bool
+  (and (mem "-*flash-erase*" xs) (mem "-*flash-program*" xs)))
+
+;; Element i of list xs.
+(def- at-l ((xs (list any)) (i i64)) -> any
+  (if (fx= i 0) (car xs) (at-l (cdr xs) (fx- i 1))))
+
+;; Module row of m, or nil.
+(def- module-row ((m str) (rows (list any))) -> any
+  (cond ((null rows) nil) ((equal (car (car rows)) m) (car rows)) (t (module-row m (cdr rows)))))
+
+;; Source path of module m under lib (a "/" in m names a subdirectory).
+(def- mod-path ((root str) (m str)) -> str
+  (sh/path-join root (cat "lib/" m ".aln")))
+
+;; Import names of source text: every (import X ...) at top level or directly in a (module ...) form.
+(def- imports-of ((text str)) -> (list any)
+  (let* ((body (if (s/starts-with text "#!") (sub text (let ((i (string-find text "\n" 0))) (if (fx< i 0) (len text) i)) (len text)) text))
+         (r (try-parse-lisp body)))
+    (if (not (equal (str (at r 0)) "ok")) (list "<parse-error>") (imports-forms (at r 1) nil))))
+
+;; Collect imports of forms.
+(def- imports-forms ((fs (list any)) (acc (list any))) -> (list any)
+  (cond ((null fs) acc)
+        ((not (pairp (car fs))) (imports-forms (cdr fs) acc))
+        ((eq (car (car fs)) 'import) (imports-forms (cdr fs) (union acc (list (str (car (cdr (car fs))))))))
+        ((eq (car (car fs)) 'module) (imports-forms (cdr fs) (imports-forms (cdr (car fs)) acc)))
+        (t (imports-forms (cdr fs) acc))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Schema
+;; ---------------------------------------------------------------------------
+
+;; True iff every element of xs is a non-empty string.
+(def- strs-p ((xs any)) -> bool
+  (cond ((null xs) t) ((not (pairp xs)) nil) ((and (stringp (car xs)) (fx> (len (car xs)) 0)) (strs-p (cdr xs))) (t nil)))
+
+;; Schema checks of one profile row against the whole table.
+(def- profile-schema ((r any) (ps (list any)) (rows (list any))) -> (list (pair str bool))
+  (let* ((nm (if (and (pairp r) (stringp (car r))) (car r) "?"))
+         (shape (and (pairp r) (fx= (length r) 10) (stringp (at-l r 0)) (stringp (at-l r 1)) (stringp (at-l r 2))
+                     (stringp (at-l r 3)) (strs-p (at-l r 4)) (strs-p (at-l r 5)) (strs-p (at-l r 6)) (strs-p (at-l r 7))
+                     (strs-p (at-l r 8)) (strs-p (at-l r 9)))))
+    (if (not shape) (list (ck (cat nm " shape") nil))
+      (let* ((roots (eff-roots nm ps 0)) (allow (union roots (eff-sys nm ps 0))) (k (at-l r 1)) (base (profile-row (at-l r 2) ps)))
+        (list (ck (cat nm " kind") (or (equal k "base") (equal k "optional") (equal k "board")))
+              (ck (cat nm " unique") (fx= (count-name nm ps 0) 1))
+              (ck (cat nm " extends") (or (equal (at-l r 2) "") (not (null base))))
+              (ck (cat nm " optional extends") (or (equal k "base") (not (equal (at-l r 2) ""))))
+              (ck (cat nm " board extends a base") (or (not (equal k "board")) (and (not (null base)) (equal (at-l base 1) "base"))))
+              (ck (cat nm " rows") (all-have-rows allow rows))
+              (ck (cat nm " allow/deny disjoint") (disjoint allow (eff-deny nm ps)))
+              (ck (cat nm " non-empty roots") (not (null roots)))
+              (ck (cat nm " sym rules") (sym-rules-p (at-l r 8)))
+              (ck (cat nm " targets") (and (not (null (at-l r 9))) (targets-p (at-l r 9))))
+              (ck (cat nm " board excludes its siblings' selections")
+                  (or (not (equal k "board")) (siblings-denied r ps ps))))))))
+
+;; True iff every rule starts with "+" or "-" and has a non-empty glob.
+(def- sym-rules-p ((xs (list any))) -> bool
+  (cond ((null xs) t)
+        ((and (fx>= (len (car xs)) 2) (or (s/starts-with (car xs) "+") (s/starts-with (car xs) "-"))) (sym-rules-p (cdr xs)))
+        (t nil)))
+
+;; True iff every target is "native" or "wasm32-web".
+(def- targets-p ((xs (list any))) -> bool
+  (cond ((null xs) t) ((or (equal (car xs) "native") (equal (car xs) "wasm32-web")) (targets-p (cdr xs))) (t nil)))
+
+;; True iff board row b denies every own root of each sibling board (same base) that b does not select itself,
+;; and b's own roots differ from every sibling's (exact, disjoint selections).
+(def- siblings-denied ((b any) (xs (list any)) (ps (list any))) -> bool
+  (if (null xs) t
+    (let ((x (car xs)))
+      (and (or (equal (car x) (car b)) (not (equal (at-l x 1) "board")) (not (equal (at-l x 2) (at-l b 2)))
+               (and (not (equal (at-l x 4) (at-l b 4))) (all-denied (at-l x 4) (at-l b 4) (eff-deny (car b) ps))))
+           (siblings-denied b (cdr xs) ps)))))
+
+;; True iff every module of ms that is not in own matches a pattern of deny.
+(def- all-denied ((ms (list any)) (own (list any)) (deny (list any))) -> bool
+  (cond ((null ms) t)
+        ((or (mem (car ms) own) (not (equal (denied-by deny (car ms)) ""))) (all-denied (cdr ms) own deny))
+        (t nil)))
+
+;; Number of rows named nm.
+(def- count-name ((nm str) (ps (list any)) (n i64)) -> i64
+  (cond ((null ps) n) ((equal (car (car ps)) nm) (count-name nm (cdr ps) (fx+ n 1))) (t (count-name nm (cdr ps) n))))
+
+;; True iff every module of ms has a module row.
+(def- all-have-rows ((ms (list any)) (rows (list any))) -> bool
+  (cond ((null ms) t) ((null (module-row (car ms) rows)) nil) (t (all-have-rows (cdr ms) rows))))
+
+;; True iff no module of allow matches a deny pattern.
+(def- disjoint ((allow (list any)) (deny (list any))) -> bool
+  (cond ((null allow) t) ((not (equal (denied-by deny (car allow)) "")) nil) (t (disjoint (cdr allow) deny))))
+
+;; Schema checks of the module rows.
+(def- rows-schema ((rows (list any)) (seen (list any)) (acc (list (pair str bool)))) -> (list (pair str bool))
+  (if (null rows) acc
+    (let* ((r (car rows)) (nm (if (and (pairp r) (stringp (car r))) (car r) "?"))
+           (okr (and (pairp r) (fx= (length r) 4) (stringp (at-l r 1)) (fixnump (at-l r 2)) (fx> (at-l r 2) 0)
+                     (fx<= (at-l r 2) 2000) (or (null (at-l r 3)) (strs-p (at-l r 3)))))
+           (imps-ok (and okr (or (equal (at-l r 3) (list "*")) (all-have-rows (at-l r 3) (hal-module-rows))))))
+      (rows-schema (cdr rows) (cons nm seen)
+                   (append acc (list (ck (cat "row " nm " shape") okr) (ck (cat "row " nm " unique") (not (mem nm seen)))
+                                     (ck (cat "row " nm " imports have rows") imps-ok)))))))
+
+;; Schema section.
+(def- test-schema () -> (list (pair str bool))
+  (let ((ps (hal-profiles)) (rows (hal-module-rows)))
+    (append (rows-schema rows nil nil) (schema-loop ps ps rows nil)
+            (list (ck "base profiles" (equal (base-names ps nil) (list "T0" "BOOT-STAGE1" "T1" "T2" "T3-Wasm" "T3-HW")))
+                  (ck "T0 inherits nothing" (equal (at-l (profile-row "T0" ps) 2) ""))
+                  (ck "T1 extends T0" (mem "os_hal_uart" (eff-roots "T1" ps 0)))
+                  (ck "T3-HW extends T2" (mem "os_hal_nvme" (eff-roots "T3-HW" ps 0)))
+                  (ck "BOOT-STAGE1 has no os_sys" (not (mem "os_sys" (union (eff-roots "BOOT-STAGE1" ps 0) (eff-sys "BOOT-STAGE1" ps 0)))))
+                  (ck "T3-Wasm has no native leaf" (not (mem "os_hal_leaf" (eff-roots "T3-Wasm" ps 0))))
+                  (ck "native runtime closures carry os_hal_types" (native-types ps (list "T0" "T1" "T2" "T3-HW" "T3-Wasm")))
+                  (ck "T0 base selects no board module" (not (or (mem "os_hal_psci" (eff-roots "T0" ps 0)) (mem "os_hal_spinor" (eff-roots "T0" ps 0))
+                                                                  (mem "os_hal_spinand" (eff-roots "T0" ps 0)))))
+                  (ck "T1 base selects no DTB or GIC" (not (or (mem "os_hal_fdt" (eff-roots "T1" ps 0)) (mem "os_hal_gic" (eff-roots "T1" ps 0)))))
+                  (ck "x64 boards exclude PSCI" (and (mem "os_hal_psci" (eff-deny "T0-x64-nor" ps)) (mem "os_hal_psci" (eff-deny "T1-x64-nand" ps))))
+                  (ck "a64 boards select PSCI" (and (mem "os_hal_psci" (eff-roots "T0-a64-nand" ps 0)) (mem "os_hal_psci" (eff-roots "T1-a64-dt-gicv3-nor" ps 0))))
+                  (ck "boards inherit base exclusions" (mem "os_hal_i2c" (eff-deny "T0-a64-nor" ps)))
+                  (ck "RoT variant of T1-TLS" (and (mem "os_time_auth" (eff-roots "T1-TLS-RoT" ps 0)) (mem "os_hal_tpm" (eff-roots "T1-TLS-RoT" ps 0))))
+                  (ck "T3-Wasm ships the host bridge" (mem "examples/alien_os/web_hal_bridge.mjs" (at-l (profile-row "T3-Wasm" ps) 7)))
+                  (ck "T3-Wasm targets wasm32-web" (mem "wasm32-web" (at-l (profile-row "T3-Wasm" ps) 9)))
+                  (ck "T0 forbids flash erase symbols" (and (mem "-*flash-erase*" (eff-syms "T0" ps 0))
+                                                            (mem "-*flash-erase*" (eff-syms "T0-x64-nor" ps 0))
+                                                            (mem "-*flash-program*" (eff-syms "T0-a64-nand" ps 0))))
+                  (ck "T1 enforces v1 read-only flash erase and program bans"
+                      (and (has-flash-ban-p (eff-syms "T1" ps 0)) (has-flash-ban-p (eff-syms "T1-x64-nor" ps 0))
+                           (has-flash-ban-p (eff-syms "T1-a64-dt-gicv3-nand" ps 0)) (has-flash-ban-p (eff-syms "T1-Enc" ps 0))
+                           (has-flash-ban-p (eff-syms "T1-TLS" ps 0)) (has-flash-ban-p (eff-syms "T1-RoT" ps 0))
+                           (has-flash-ban-p (eff-syms "T1-TLS-RoT" ps 0))
+                           (mem "-*stage1-scrub-and-enter*" (eff-syms "T1" ps 0))
+                           (mem "+os_hal_core/hal-drive" (eff-syms "T1-x64-nor" ps 0))))
+                  (ck "T3-HW keeps stage1 ban and core symbol"
+                      (and (mem "+os_hal_core/hal-install" (eff-syms "T3-HW-RoT" ps 0))
+                           (mem "-*stage1-scrub-and-enter*" (eff-syms "T3-HW" ps 0))))
+                  (ck "pending rows are module rows or paths" (pending-shape (hal-pending) rows))))))
+
+;; True iff every pending entry names a module row or a repository path, with an owning track.
+(def- pending-shape ((xs (list any)) (rows (list any))) -> bool
+  (cond ((null xs) t)
+        ((and (fx= (length (car xs)) 2) (stringp (at-l (car xs) 1))
+              (or (not (null (module-row (car (car xs)) rows))) (fx>= (string-find (car (car xs)) "/" 0) 0)))
+         (pending-shape (cdr xs) rows))
+        (t nil)))
+
+;; Loop of schema checks over profiles.
+(def- schema-loop ((xs (list any)) (ps (list any)) (rows (list any)) (acc (list (pair str bool)))) -> (list (pair str bool))
+  (if (null xs) acc (schema-loop (cdr xs) ps rows (append acc (profile-schema (car xs) ps rows)))))
+
+;; Names of base profiles in order.
+(def- base-names ((ps (list any)) (acc (list any))) -> (list any)
+  (cond ((null ps) (reverse acc))
+        ((equal (at-l (car ps) 1) "base") (base-names (cdr ps) (cons (car (car ps)) acc)))
+        (t (base-names (cdr ps) acc))))
+
+;; True iff each named profile allows result, os_sys and os_hal_types.
+(def- native-types ((ps (list any)) (names (list any))) -> bool
+  (cond ((null names) t)
+        ((let ((a (eff-sys (car names) ps 0))) (and (mem "result" a) (mem "os_sys" a) (mem "os_hal_types" a)))
+         (native-types ps (cdr names)))
+        (t nil)))
+
+;; ---------------------------------------------------------------------------
+;; 2. Existing modules: direct imports and caps
+;; ---------------------------------------------------------------------------
+
+;; Violations of module m with text: imports outside its row, or more lines than its cap.
+(def- module-violations ((m str) (text str) (rows (list any))) -> (list any)
+  (let* ((r (module-row m rows)) (imps (imports-of text)))
+    (cond ((null r) (list (cat m ": no module row")))
+          ((equal (at-l r 3) (list "*")) nil)
+          (t (append (bad-imports m imps (at-l r 3) nil)
+              (if (fx> (length (s/split-lines text)) (at-l r 2))
+                (list (cat m ": " (str (length (s/split-lines text))) " lines > cap " (str (at-l r 2))))
+                nil))))))
+
+;; Imports of m outside allowed.
+(def- bad-imports ((m str) (imps (list any)) (allowed (list any)) (acc (list any))) -> (list any)
+  (cond ((null imps) (reverse acc))
+        ((mem (car imps) allowed) (bad-imports m (cdr imps) allowed acc))
+        (t (bad-imports m (cdr imps) allowed (cons (cat m " imports " (car imps)) acc)))))
+
+;; Direct-import section over every module row whose file exists; pending rows are counted.
+(def- test-modules ((root str)) -> (list (pair str bool)) (!io !fs-ro)
+  (modules-loop root (hal-module-rows) nil 0))
+
+;; Loop of test-modules.
+(def- modules-loop ((root str) (rows (list any)) (acc (list (pair str bool))) (pending i64)) -> (list (pair str bool)) (!io !fs-ro)
+  (if (null rows)
+    (progn (print (cat "[SKIP] module rows: " (str pending) " modules owned by later tracks are not on disk yet")) acc)
+    (let* ((m (car (car rows))) (p (mod-path root m)))
+      (if (not (sh/file-p p))
+        (modules-loop root (cdr rows) (cons (ck (cat m " missing and pending") (pending-p m)) acc) (fx+ pending 1))
+        (let ((v (module-violations m (read-file p) (hal-module-rows))))
+          (modules-loop root (cdr rows)
+                        (append (list (ck (cat m " imports and cap" (if (null v) "" (cat ": " (car v)))) (null v))
+                                      (ck (cat m " on disk and not pending") (not (pending-p m))))
+                                acc)
+                        pending))))))
+
+;; Artifact status: every artifact a profile ships is on disk or pending, and never both.
+(def- test-artifacts ((root str)) -> (list (pair str bool)) (!fs-ro !exec)
+  (artifacts-loop root (all-artifacts (hal-profiles) nil) nil))
+
+;; Union of the artifacts of every profile row.
+(def- all-artifacts ((ps (list any)) (acc (list any))) -> (list any)
+  (if (null ps) acc (all-artifacts (cdr ps) (union acc (at-l (car ps) 7)))))
+
+;; Loop of test-artifacts.
+(def- artifacts-loop ((root str) (as (list any)) (acc (list (pair str bool)))) -> (list (pair str bool)) (!fs-ro !exec)
+  (if (null as) acc
+    (let ((on (sh/file-p (sh/path-join root (car as)))))
+      (artifacts-loop root (cdr as) (cons (ck (cat "artifact " (car as) (if on " on disk, not pending" " missing, pending"))
+                                              (if on (not (pending-p (car as))) (pending-p (car as))))
+                                          acc)))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Profile closures
+;; ---------------------------------------------------------------------------
+
+;; Recursive closure of modules ms with source lookup src (returns "" for absent modules): (vec closure
+;; missing) where missing lists reached modules that are not on disk.
+(def- closure ((ms (list any)) (src (map str str)) (seen (list any)) (missing (list any)) (n i64)) -> (vec any)
+  (cond ((or (null ms) (fx> n 4096)) (vec seen missing))
+        ((mem (car ms) seen) (closure (cdr ms) src seen missing (fx+ n 1)))
+        (t (let ((txt (get-or src (car ms) "")))
+             (if (equal txt "")
+               (closure (cdr ms) src seen (union missing (list (car ms))) (fx+ n 1))
+               (closure (append (cdr ms) (imports-of txt)) src (append seen (list (car ms))) missing (fx+ n 1)))))))
+
+;; Violations of profile name's closure under src: (vec violations pending-roots closure).
+(def- profile-violations ((name str) (ps (list any)) (src (map str str))) -> (vec any)
+  (let* ((roots (eff-roots name ps 0)) (allow (union roots (eff-sys name ps 0)))
+         (present (present-roots roots src nil)) (pend (pending-roots roots src nil))
+         (cl (closure present src nil nil 0))
+         (deny (eff-deny name ps)))
+    (vec (append (outside (at cl 0) allow deny nil) (missing-msgs (at cl 1) roots nil)) pend (at cl 0))))
+
+;; Roots present on disk.
+(def- present-roots ((rs (list any)) (src (map str str)) (acc (list any))) -> (list any)
+  (cond ((null rs) (reverse acc))
+        ((equal (get-or src (car rs) "") "") (present-roots (cdr rs) src acc))
+        (t (present-roots (cdr rs) src (cons (car rs) acc)))))
+
+;; Roots not yet on disk.
+(def- pending-roots ((rs (list any)) (src (map str str)) (acc (list any))) -> (list any)
+  (cond ((null rs) (reverse acc))
+        ((equal (get-or src (car rs) "") "") (pending-roots (cdr rs) src (cons (car rs) acc)))
+        (t (pending-roots (cdr rs) src acc))))
+
+;; Closure members outside the allowlist or matching a deny pattern.
+(def- outside ((cl (list any)) (allow (list any)) (deny (list any)) (acc (list any))) -> (list any)
+  (if (null cl) (reverse acc)
+    (let ((m (car cl)) (d (denied-by deny (car cl))))
+      (outside (cdr cl) allow deny
+               (cond ((not (equal d "")) (cons (cat m " matches deny " d) acc))
+                     ((not (mem m allow)) (cons (cat m " outside the allowlist") acc))
+                     (t acc))))))
+
+;; A reached import that is not on disk is a violation (a pending root is not).
+(def- missing-msgs ((ms (list any)) (roots (list any)) (acc (list any))) -> (list any)
+  (cond ((null ms) (reverse acc))
+        ((mem (car ms) roots) (missing-msgs (cdr ms) roots acc))
+        (t (missing-msgs (cdr ms) roots (cons (cat (car ms) " imported but not on disk") acc)))))
+
+;; Sources of every module row on disk and of every module they reach (absent modules are left out).
+(def- load-sources ((root str)) -> (map str str) !fs-ro
+  (load-loop root (row-names (hal-module-rows) nil) (map) 0))
+
+;; Names of the module rows.
+(def- row-names ((rows (list any)) (acc (list any))) -> (list any)
+  (if (null rows) (reverse acc) (row-names (cdr rows) (cons (car (car rows)) acc))))
+
+;; Worklist loop of load-sources.
+(def- load-loop ((root str) (todo (list any)) (src (map str str)) (n i64)) -> (map str str) !fs-ro
+  (cond ((or (null todo) (fx> n 4096)) src)
+        ((has src (car todo)) (load-loop root (cdr todo) src (fx+ n 1)))
+        ((not (sh/file-p (mod-path root (car todo)))) (load-loop root (cdr todo) src (fx+ n 1)))
+        (t (let ((txt (read-file (mod-path root (car todo)))))
+             (load-loop root (append (cdr todo) (imports-of txt)) (put src (car todo) txt) (fx+ n 1))))))
+
+;; Closure section: every profile's existing closure is clean; pending roots print [SKIP].
+(def- test-closures ((src (map str str))) -> (list (pair str bool)) !io
+  (closures-loop (hal-profiles) (hal-profiles) src nil))
+
+;; Loop of test-closures.
+(def- closures-loop ((xs (list any)) (ps (list any)) (src (map str str)) (acc (list (pair str bool)))) -> (list (pair str bool)) !io
+  (if (null xs) acc
+    (let* ((nm (car (car xs))) (r (profile-violations nm ps src)) (v (at r 0)))
+      (if (not (null (at r 1)))
+        (print (cat "[SKIP] " nm " closure: pending roots (later tracks or D4a): " (s/join-nonempty (at r 1) " "))))
+      (print (cat "       " nm " closure now: " (s/join-nonempty (at r 2) " ")))
+      (closures-loop (cdr xs) ps src (append acc (list (ck (cat nm " closure" (if (null v) "" (cat ": " (car v)))) (null v))))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Negative forbidden-import probes
+;; ---------------------------------------------------------------------------
+
+;; Sources src with module m replaced (or added) by text.
+(def- overlay ((src (map str str)) (m str) (text str)) -> (map str str)
+  (put src m text))
+
+;; A small module source named m with imports imps.
+(def- fake-mod ((m str) (imps (list any))) -> str
+  (cat "(module " m " (export f)" (fake-imports imps "") " (def f () -> i64 0))"))
+
+;; Import forms of imps.
+(def- fake-imports ((imps (list any)) (acc str)) -> str
+  (if (null imps) acc (fake-imports (cdr imps) (cat acc " (import " (car imps) ")"))))
+
+;; True iff profile name has at least one violation under sources src.
+(def- violates ((name str) (src (map str str))) -> bool
+  (not (null (at (profile-violations name (hal-profiles) src) 0))))
+
+;; Probe section: every forbidden edge must be caught.
+(def- test-probes ((src (map str str))) -> (list (pair str bool))
+  (let* ((rows (hal-module-rows))
+         (types-text (get-or src "os_hal_types" ""))
+         (types-bad (s/replace-all types-text "(import result :as res)" "(import result :as res)\n  (import os_sys :as sys)"))
+         (core-text (get-or src "os_hal_core" ""))
+         (core-leaf (s/replace-all core-text "(import os_hal_types :as ht)" "(import os_hal_types :as ht)\n  (import os_hal_leaf :as lf)"))
+         (core-crypto (s/replace-all core-text "(import os_hal_types :as ht)" "(import os_hal_types :as ht)\n  (import crypto :as c)")))
+    (list (ck "probe edit applied" (not (equal types-bad types-text)))
+          (ck "os_hal_types importing os_sys refused" (not (null (module-violations "os_hal_types" types-bad rows))))
+          (ck "os_hal_types real text clean" (null (module-violations "os_hal_types" types-text rows)))
+          (ck "os_hal_types importing os_sys breaks BOOT-STAGE1"
+              (violates "BOOT-STAGE1" (overlay (overlay src "os_hal_types" types-bad) "os_hal_leaf"
+                                               (fake-mod "os_hal_leaf" (list "result" "os_hal_types")))))
+          (ck "real os_hal_types under a leaf keeps BOOT-STAGE1 clean"
+              (not (violates "BOOT-STAGE1" (overlay src "os_hal_leaf" (fake-mod "os_hal_leaf" (list "result" "os_hal_types"))))))
+          (ck "T0 closure reaching crypto refused" (violates "T0" (overlay src "os_hal_core" core-crypto)))
+          (ck "os_hal_core importing crypto refused" (not (null (module-violations "os_hal_core" core-crypto rows))))
+          (ck "T3-Wasm closure reaching os_hal_leaf refused"
+              (violates "T3-Wasm" (overlay src "os_hal_core" core-leaf)))
+          (ck "T1 driver families never import each other"
+              (not (null (module-violations "os_hal_uart" (fake-mod "os_hal_uart" (list "result" "os_hal_core" "os_hal_spi")) rows))))
+          (ck "T0 uart reaching os_hal_i2c refused"
+              (violates "T0" (overlay src "os_hal_uart" (fake-mod "os_hal_uart" (list "result" "os_hal_core" "os_hal_i2c")))))
+          (ck "T0 uart reaching acr_tls refused"
+              (violates "T0" (overlay src "os_hal_uart" (fake-mod "os_hal_uart" (list "result" "acr_tls")))))
+          (ck "T2 reaching a simulation model refused"
+              (violates "T2" (overlay src "os_hal_nvme" (fake-mod "os_hal_nvme" (list "result" "os_hal_sim_dev")))))
+          (ck "unknown module refused" (not (null (module-violations "os_hal_mystery" "(module os_hal_mystery)" rows))))
+          (ck "import of a module not on disk refused"
+              (violates "T2" (overlay src "os_hal_nvme" (fake-mod "os_hal_nvme" (list "result" "os_hal_core" "os_hal_nvme_q")))))
+          (ck "over-cap module refused" (not (null (module-violations "os_hal_types" (s/repeat "\n" 401) rows))))
+          (ck "real os_hal_core clean in T3-Wasm" (not (violates "T3-Wasm" (overlay src "os_hal_core" core-text))))
+          (ck "T0 base closure reaching a board module refused"
+              (violates "T0" (overlay src "os_hal_uart" (fake-mod "os_hal_uart" (list "result" "os_hal_core" "os_hal_spinor")))))
+          (ck "T0 NOR board reaching SPI-NAND refused"
+              (violates "T0-a64-nor" (overlay src "os_hal_uart" (fake-mod "os_hal_uart" (list "result" "os_hal_core" "os_hal_spinand")))))
+          (ck "T0 x64 board reaching PSCI refused"
+              (violates "T0-x64-nor" (overlay src "os_hal_uart" (fake-mod "os_hal_uart" (list "result" "os_hal_core" "os_hal_psci")))))
+          (ck "T0 a64 board reaching PSCI allowed"
+              (not (violates "T0-a64-nor" (overlay src "os_hal_uart" (fake-mod "os_hal_uart" (list "result" "os_hal_core" "os_hal_psci"))))))
+          (ck "T1 x64 board reaching the DTB parser refused"
+              (violates "T1-x64-nand" (overlay src "os_hal_i2c" (fake-mod "os_hal_i2c" (list "result" "os_hal_core" "os_hal_fdt")))))
+          (ck "T1 board inherits T1 exclusions"
+              (violates "T1-a64-dt-gicv3-nor" (overlay src "os_hal_i2c" (fake-mod "os_hal_i2c" (list "result" "os_hal_core" "os_hal_pci"))))))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Linked deltas (build_hal.aln) and 6. zero-crypto-edit check
+;; ---------------------------------------------------------------------------
+
+;; Run build_hal.aln over every manifest and check its report.
+(def- test-build ((root str)) -> (list (pair str bool)) (!io !fs-ro !exec)
+  (let* ((ar (sh/path-join root "build/alien-run"))
+         (r (sh/exec-cmd (list ar "--lib-dir" (sh/path-join root "lib") (sh/path-join root "examples/alien_os/hal/build_hal.aln")
+                               "--root" root)
+                         ""))
+         (out (at r 1)))
+    (print out)
+    (if (not (fx= (at r 0) 0)) (print-err (at r 2)))
+    (list (ck "build_hal exit 0" (fx= (at r 0) 0))
+          (ck "build_hal native T0 sizes" (s/contains out "[SIZE] T0 native probe"))
+          (ck "build_hal board rows" (s/contains out "PROFILE T1-a64-dt-gicv3-nor (board"))
+          (ck "build_hal native T3-Wasm sizes" (s/contains out "[SIZE] T3-Wasm native probe"))
+          (ck "build_hal wasm or skip" (or (s/contains out "[SIZE] T3-Wasm wasm32-web probe") (s/contains out "[SKIP] T3-Wasm wasm32-web: toolchain")))
+          (ck "build_hal wasm audit" (or (s/contains out "[SYMS] T3-Wasm wasm32-web probe") (s/contains out "[SKIP] T3-Wasm wasm32-web: toolchain")))
+          (ck "build_hal native-only profiles skip wasm" (s/contains out "[SKIP] T0 wasm32-web: not a wasm32-web profile"))
+          (ck "build_hal symbol rules" (and (s/contains out "[SYMS] T0 native probe")
+                                            (s/contains out "[SYMS] T1 native probe")
+                                            (s/contains out "symbol rules: 12 violations: 0")))
+          (ck "build_hal bridge artifact" (or (s/contains out "[SKIP] T3-Wasm artifact examples/alien_os/web_hal_bridge.mjs pending")
+                                             (s/contains out "[ARTIFACT] T3-Wasm artifact examples/alien_os/web_hal_bridge.mjs present")))
+          (ck "build_hal BOOT-STAGE1 & T3-HW complete" (and (s/contains out "PROFILE BOOT-STAGE1") (s/contains out "on-disk=4 pending=0") (s/contains out "PROFILE T3-HW") (s/contains out "on-disk=20 pending=0") (s/contains out "[SIZE] T3-HW native probe")))
+          (ck "build_hal no violation" (not (s/contains out "[FAIL]"))))))
+
+;; Write file path with text, creating its directory.
+(def- put-file ((path str) (text str)) -> bool (!fs !fs-ro !exec)
+  (and (sh/mkdir-p (sh/dirname path)) (progn (write-file path text) t)))
+
+;; Scratch root under dir for the artifact audit: build/ points at this tree's binaries, lib/ holds the modules
+;; the core closure needs plus a fake os_hal_spinor that os_hal_uart imports, exporting flash-erase (mode 1), a
+;; read-only flash-read (mode 0), an !exec flash-read that builds natively but not for wasm32-web (mode 2), a
+;; manifest requiring a missing symbol from a sys module (mode 3), a flash-read containing a lifted lambda
+;; audited with a module-qualified negative rule matching only the lifted name (mode 4), or a T1 profile whose
+;; os_hal_spinor exports flash-program caught by T1's -*flash-program* rule (mode 5).
+(def- scratch-root ((root str) (dir str) (mode i64)) -> bool (!fs !fs-ro !exec)
+  (let* ((lib (sh/path-join dir "lib"))
+         (fn (cond ((fx= mode 1) "flash-erase") ((fx= mode 5) "flash-program") (t "flash-read")))
+         (body (cond ((fx= mode 2) "-> i64 !exec (at (sys-exec (list \"true\") \"\") 0)")
+                     ((fx= mode 4) "-> i64 (let ((f (lambda ((y i64)) -> i64 (fx+ y 1)))) (funcall f x))")
+                     (t "-> i64 (fx+ x 1)")))
+         (req (cond ((fx= mode 3) "\"+os_hal_types/no-such-symbol\" ")
+                    ((fx= mode 4) "\"+os_hal_types/bus-op-valid-p\" \"-os_hal_spinor/flash-read_*\" \"+os_hal_spinor/flash-read_*\" ")
+                    (t "\"+os_hal_types/bus-op-valid-p\" ")))
+         (prof (if (fx= mode 5) "T1S" "T0S"))
+         (bans (if (fx= mode 5)
+                 "\"-*flash-erase*\" \"-*flash-program*\" \"-os_hal_spinor/*program*\""
+                 "\"-*flash-erase*\" \"-os_hal_spinor/*erase*\"")))
+    (and (sh/mkdir-p lib) (fx= (at (sh/exec-cmd (list "ln" "-s" (sh/path-join root "build") (sh/path-join dir "build")) "") 0) 0)
+         (copy-mods root lib (list "result" "str" "os_sys" "os_dev_access" "os_hal_types" "os_hal_core"))
+         (put-file (sh/path-join lib "os_hal_spinor.aln")
+                   (cat "(module os_hal_spinor (export " fn ")\n  (import result :as res)\n"
+                        "  ;; Scratch probe operation.\n  (def " fn " ((x i64)) " body "))\n"))
+         (put-file (sh/path-join lib "os_hal_uart.aln")
+                   "(module os_hal_uart (export uart-x)\n  (import os_hal_spinor :as nor)\n  ;; Scratch probe.\n  (def uart-x () -> i64 0))\n")
+         (put-file (sh/path-join dir "manifest.aln")
+                   (cat "(def- hal-profiles () -> (list any)\n  '((\"" prof "\" \"base\" \"\" \"scratch\" (\"os_dev_access\" \"os_hal_core\" \"os_hal_uart\" \"os_hal_spinor\")\n"
+                        "     (\"result\" \"str\" \"os_sys\" \"os_hal_types\") (\"crypto*\") ()\n"
+                        "     (\"+os_hal_core/hal-drive\" " req bans ") (\"native\" \"wasm32-web\"))))\n")))))
+
+;; Copy modules ms from root's lib into lib.
+(def- copy-mods ((root str) (lib str) (ms (list any))) -> bool (!fs !fs-ro !exec)
+  (cond ((null ms) t)
+        ((put-file (sh/path-join lib (cat (car ms) ".aln")) (read-file (sh/path-join root (cat "lib/" (car ms) ".aln"))))
+         (copy-mods root lib (cdr ms)))
+        (t nil)))
+
+;; Run build_hal on a scratch root: (vec exit stdout).
+(def- scratch-build ((root str) (dir str)) -> (vec any) (!exec)
+  (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                              (sh/path-join root "examples/alien_os/hal/build_hal.aln") "--root" dir "--manifest"
+                              (sh/path-join dir "manifest.aln"))
+                        "")))
+    (vec (at r 0) (at r 1))))
+
+;; Artifact audit fixture (review A M4): forbidden code inside an allowed module fails the build driver on native and
+;; wasm32-web artifacts, a profile that builds natively but not for wasm32-web fails while the empty wasm probe
+;; builds, and the same tree with a read-only module passes.
+(def- test-sym-audit ((root str)) -> (list (pair str bool)) (!io !fs !fs-ro !exec)
+  (let ((d1 (sh/mktemp-dir "alien-hal-sym")) (d2 (sh/mktemp-dir "alien-hal-sym"))
+        (d3 (sh/mktemp-dir "alien-hal-sym")) (d4 (sh/mktemp-dir "alien-hal-sym"))
+        (d5 (sh/mktemp-dir "alien-hal-sym")) (d6 (sh/mktemp-dir "alien-hal-sym")))
+    (if (or (null d1) (null d2) (null d3) (null d4) (null d5) (null d6)) (list (ck "scratch dirs" nil))
+      (let* ((ok (and (scratch-root root d1 1) (scratch-root root d2 0) (scratch-root root d3 2)
+                      (scratch-root root d4 3) (scratch-root root d5 4) (scratch-root root d6 5)))
+             (bad (scratch-build root d1)) (good (scratch-build root d2)) (wx (scratch-build root d3))
+             (ms (scratch-build root d4)) (lam (scratch-build root d5)) (t1p (scratch-build root d6))
+             (wasm-ok (s/contains (at good 1) "[SYMS] T0S wasm32-web probe")))
+        (sh/rm-rf d1) (sh/rm-rf d2) (sh/rm-rf d3) (sh/rm-rf d4) (sh/rm-rf d5) (sh/rm-rf d6)
+        (if (not wasm-ok) (print "[SKIP] symbol audit fixture wasm32-web legs: toolchain cannot build wasm32-web"))
+        (list (ck "scratch roots" ok)
+              (ck "erase inside an allowed module fails" (and (not (fx= (at bad 0) 0)) (s/contains (at bad 1) "native probe linked symbols: forbidden os_hal_spinor/flash-erase")))
+              (ck "wasm artifact audited too" (or (not wasm-ok) (s/contains (at bad 1) "wasm32-web probe linked symbols: forbidden os_hal_spinor/flash-erase")))
+              (ck "read-only module passes" (and (fx= (at good 0) 0) (s/contains (at good 1) "violations: 0")))
+              (ck "wasm profile build failure fails" (or (not wasm-ok) (and (not (fx= (at wx 0) 0)) (s/contains (at wx 1) "[FAIL] T0S wasm32-web probe build"))))
+              (ck "missing +sys/symbol fails native" (and (not (fx= (at ms 0) 0)) (s/contains (at ms 1) "native probe linked symbols: missing os_hal_types/no-such-symbol")))
+              (ck "missing +sys/symbol fails wasm" (or (not wasm-ok) (s/contains (at ms 1) "wasm32-web probe linked symbols: missing os_hal_types/no-such-symbol")))
+              (ck "lifted __air_lam_ caught by -mod/* rule and cannot satisfy +mod/* rule"
+                  (and (not (fx= (at lam 0) 0))
+                       (s/contains (at lam 1) "forbidden __air_lam_os_hal_spinor/flash-read_")
+                       (s/contains (at lam 1) "missing os_hal_spinor/flash-read_*")))
+              (ck "T1 flash-program inside an allowed module fails"
+                  (and (not (fx= (at t1p 0) 0))
+                       (s/contains (at t1p 1) "native probe linked symbols: forbidden os_hal_spinor/flash-program"))))))))
+
+;; True iff path p is crypto-owned (Hard Boundaries: CRYPTO_HITS = 0).
+(def- crypto-owned-p ((p str)) -> bool
+  (or (s/starts-with p "lib/crypto") (s/starts-with p "lib/acr_tls") (equal p "lib/acr_quic_crypto.aln") (equal p "lib/asn1.aln")
+      (equal p "lib/webauth.aln") (s/starts-with p "tools/ir_verify/xa_irv_ct") (s/starts-with p "bench/verify/crypto/")))
+
+;; Crypto-owned paths of a path list.
+(def- crypto-hits ((ps (list any)) (acc (list any))) -> (list any)
+  (cond ((null ps) (reverse acc))
+        ((crypto-owned-p (car ps)) (crypto-hits (cdr ps) (cons (car ps) acc)))
+        (t (crypto-hits (cdr ps) acc))))
+
+;; Fields of NUL-delimited git output.
+(def- nul-fields ((s0 str)) -> (list any)
+  (nul-loop s0 0 nil))
+
+;; Loop of nul-fields.
+(def- nul-loop ((s0 str) (i i64) (acc (list any))) -> (list any)
+  (if (fx>= i (len s0)) (reverse acc)
+    (let ((j (bytes-find-byte s0 i 0)))
+      (if (fx< j 0) (reverse (cons (sub s0 i (len s0)) acc))
+        (nul-loop s0 (fx+ j 1) (if (fx> j i) (cons (sub s0 i j) acc) acc))))))
+
+;; Paths of `git status --porcelain -z` entries: "XY path", and for a rename or copy the source path in the
+;; following field, so both endpoints are classified.
+(def- status-paths ((fs (list any)) (acc (list any))) -> (list any)
+  (cond ((null fs) (reverse acc))
+        ((fx< (len (car fs)) 4) (status-paths (cdr fs) acc))
+        ((and (or (s/starts-with (car fs) "R") (s/starts-with (car fs) "C")) (not (null (cdr fs))))
+         (status-paths (cdr (cdr fs)) (cons (car (cdr fs)) (cons (sub (car fs) 3 (len (car fs))) acc))))
+        (t (status-paths (cdr fs) (cons (sub (car fs) 3 (len (car fs))) acc)))))
+
+;; Every path changed in repository root since its merge base with origin/main, committed or in the working tree,
+;; with rename detection off so a move out of a protected path reports the old path: (vec ok paths), ok nil when
+;; git or origin/main is missing or a git command fails.
+(def- changed-paths ((git str) (root str)) -> (vec any) (!exec)
+  (let ((base (sh/exec-cmd (list git "-C" root "merge-base" "origin/main" "HEAD") "")))
+    (if (not (fx= (at base 0) 0)) (vec nil nil)
+      (let ((d1 (sh/exec-cmd (list git "-C" root "diff" "--name-only" "--no-renames" "-z" (s/trim (at base 1)) "HEAD") ""))
+            (d2 (sh/exec-cmd (list git "-C" root "status" "--porcelain" "-z" "--no-renames" "--untracked-files=all") "")))
+        (vec (and (fx= (at d1 0) 0) (fx= (at d2 0) 0)) (append (nul-fields (at d1 1)) (status-paths (nul-fields (at d2 1)) nil)))))))
+
+;; Run git in dir with a fixed identity.
+(def- git-in ((git str) (dir str) (args (list any))) -> bool (!exec)
+  (fx= (at (sh/exec-cmd (append (list git "-C" dir "-c" "user.name=hal-test" "-c" "user.email=hal-test@example.com") args) "") 0) 0))
+
+;; Scratch repository whose origin/main has lib/crypto_fixture.aln; staged leaves the rename out of it staged,
+;; otherwise committed. True iff every git step succeeded.
+(def- rename-repo ((git str) (dir str) (staged bool)) -> bool (!fs !fs-ro !exec)
+  (and (git-in git dir (list "init" "-q")) (put-file (sh/path-join dir "lib/crypto_fixture.aln") "(module crypto_fixture)\n")
+       (git-in git dir (list "add" "-A")) (git-in git dir (list "commit" "-q" "-m" "base"))
+       (git-in git dir (list "update-ref" "refs/remotes/origin/main" "HEAD"))
+       (git-in git dir (list "mv" "lib/crypto_fixture.aln" "lib/hal_fixture.aln"))
+       (or staged (git-in git dir (list "commit" "-q" "-m" "move")))))
+
+;; Rename fixtures (review A M5, C L1): a committed and a staged move out of a crypto path both count as hits.
+(def- test-crypto-renames ((git str)) -> (list (pair str bool)) (!io !fs !fs-ro !exec)
+  (let ((d1 (sh/mktemp-dir "alien-hal-git")) (d2 (sh/mktemp-dir "alien-hal-git")))
+    (if (or (null d1) (null d2)) (list (ck "scratch dirs" nil))
+      (let* ((ok1 (rename-repo git d1 nil)) (ok2 (rename-repo git d2 t))
+             (c1 (changed-paths git d1)) (c2 (changed-paths git d2)))
+        (sh/rm-rf d1) (sh/rm-rf d2)
+        (list (ck "rename fixtures built" (and ok1 ok2 (at c1 0) (at c2 0)))
+              (ck "committed rename out of crypto is a hit" (not (null (crypto-hits (at c1 1) nil))))
+              (ck "staged rename out of crypto is a hit" (not (null (crypto-hits (at c2 1) nil))))
+              (ck "porcelain rename endpoints" (equal (status-paths (list "R  lib/a.aln" "lib/crypto_x.aln" "?? x.txt") nil)
+                                                      (list "lib/a.aln" "lib/crypto_x.aln" "x.txt"))))))))
+
+;; Zero-crypto-edit check: committed changes since the merge base with origin/main plus the working tree.
+(def- test-crypto-edits ((root str)) -> (list (pair str bool)) (!io !fs !fs-ro !exec)
+  (let* ((g0 (sh/which "git")) (git (if (null g0) "" g0)) (c (if (null g0) (vec nil nil) (changed-paths git root))))
+    (if (not (at c 0))
+      (progn (print "[SKIP] zero-crypto-edit check: git or origin/main not found") nil)
+      (let ((hits (crypto-hits (at c 1) nil)))
+        (print (cat "CRYPTO_HITS=" (str (length hits))))
+        (append (list (ck (cat "CRYPTO_HITS = 0" (if (null hits) "" (cat ": " (s/join-nonempty hits " ")))) (null hits))
+                      (ck "crypto path classifier" (and (crypto-owned-p "lib/crypto_hash.aln") (crypto-owned-p "lib/acr_tls_msg.aln")
+                                                        (crypto-owned-p "bench/verify/crypto/X.lean") (not (crypto-owned-p "lib/os_hal_core.aln")))))
+                (test-crypto-renames git))))))
+
+;; CLI entrypoint: --no-build skips the linked-delta builds.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((args (cdr (sys-argv))) (cwd0 (sh/cwd)) (root (if (null cwd0) "." cwd0))
+         (src (load-sources root))
+         (rs (list (section "manifest schema" (test-schema))
+                   (section "module imports, caps and pending status" (test-modules root))
+                   (section "artifacts" (test-artifacts root))
+                   (section "profile closures" (test-closures src))
+                   (section "forbidden-import probes" (test-probes src))
+                   (if (mem "--no-build" args) (progn (print "[SKIP] linked deltas: --no-build") (vec 0 0))
+                     (section "linked deltas (build_hal)" (test-build root)))
+                   (if (mem "--no-build" args) (progn (print "[SKIP] symbol audit fixture: --no-build") (vec 0 0))
+                     (section "symbol audit fixture" (test-sym-audit root)))
+                   (section "zero-crypto-edit" (test-crypto-edits root))))
+         (n (sum-at rs 0 0)) (f (sum-at rs 1 0)))
+    (print (cat "OS_HAL_MODULARITY_CHECKS=" (str n) " FAILURES=" (str f)))
+    (if (fx= f 0)
+      (progn (print (cat "[PASS] run_os_hal_modularity_test: " (str n) " checks")) 0)
+      (progn (print-err (cat "[FAIL] run_os_hal_modularity_test: " (str f) " of " (str n) " checks failed")) 1))))
+
+;; Sum element i of every vector of rs.
+(def- sum-at ((rs (list (vec i64))) (i i64) (acc i64)) -> i64
+  (if (null rs) acc (sum-at (cdr rs) i (fx+ acc (at (car rs) i)))))

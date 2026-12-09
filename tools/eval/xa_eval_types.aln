@@ -1781,6 +1781,32 @@
       (let ((cur (get-or smap '__all_tparams (map))))
         (put smap '__all_tparams (xae-tparam-set vtps cur))))))
 
+;; The implicit type-parameter scope of a definition without a generic header: every generic struct and ADT parameter
+;; (`__all_tparams`). A name the program also declares as a nullary type (struct, ADT, newtype or alias) keeps its
+;; declared meaning outside its own header in type-name positions, as in the compiler (`xa-all-tparams-type-p`), so it
+;; stays in scope only as a vector length or record row variable, under its `xae-lr-key`.
+(def xae-implicit-tpset ((smap xae-sym-map)) -> xae-str-set
+  (let ((all (get-or smap '__all_tparams (map))))
+    (xae-implicit-tpset-loop (map-keys all) smap all)))
+
+;; Moves each name of `ks` that `smap` declares as a nullary type from `acc` to its `xae-lr-key`.
+(def xae-implicit-tpset-loop (ks (smap xae-sym-map) (acc xae-str-set)) -> xae-str-set
+  (cond
+    ((null ks) acc)
+    ((equal (get smap (sym (cat "__typ_decl:" (car ks)))) 0)
+     (xae-implicit-tpset-loop (cdr ks) smap (put (del acc (car ks)) (xae-lr-key (car ks)) t)))
+    (t (xae-implicit-tpset-loop (cdr ks) smap acc))))
+
+;; `tpset` key of an implicit parameter that a declared nullary type shadows in type-name positions
+;; (`xae-implicit-tpset`); no type name can spell it, and only the length and row variable checks read it.
+(def xae-lr-key ((nm str)) -> str
+  (cat " lr:" nm))
+
+;; True when `nm` is in scope under `tpset` as a vector length or record row variable: a header or implicit
+;; parameter, including one a declared nullary type shadows in type-name positions.
+(def xae-lr-tp-p (tpset (nm str)) -> bool
+  (or (has tpset nm) (has tpset (xae-lr-key nm))))
+
 ;; Builds a lookup set map from a list of keys to erase generic type parameters during normalization.
 (def (xae-tparam-set k) ((tps (list k)) (acc (map k bool))) -> (map k bool)
   (if (null tps) acc (xae-tparam-set (cdr tps) (put acc (car tps) t))))
@@ -2341,6 +2367,8 @@
           (get smap (sym (cat "__t15_ctor:" h))))
          ((not (null (get smap (sym (cat "__t15_gctor:" h)))))
           (xae-t18b-infer-t15-gctor (get smap (sym (cat "__t15_gctor:" h))) args env ctx))
+         ((and (pairp (get-or smap '__nt_names nil)) (not (null (xae-t21n-helper-ty h args env ctx))))
+          (xae-t21n-helper-ty h args env ctx))
          ((and (fx> (len h) 5) (equal (sub h 0 5) "make-")
                (not (null (get smap (sym (cat "__stype:" (sub h 5 (len h)))))))
                (equal (get smap (sym (cat "__typ_decl:" (sub h 5 (len h))))) 0))

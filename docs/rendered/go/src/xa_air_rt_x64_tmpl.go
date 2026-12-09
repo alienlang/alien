@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 57 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 62 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -401,13 +401,32 @@ func xaAirM4bTmplLinkAt(s any, i any, n any) any {
 	}
 }
 
-// Parse one shard table into its #(text labels pieces link) sub-index, where link is the offset of its link line or -1,
-// and add its records to the shared name maps. Returns (sub o1 o2); an empty shard (a stubbed or routine-free table)
-// contributes no records.
-func xaAirM4bTmplShard(lut any, text any, shard any, o1 any, o2 any) any {
+// Read the optional feature-precondition lines between link metadata and machine records (public: the MIR
+// emitter in src/xa_comp_mod_mir.aln reads them too, so a per-module XAO build must link it).
+func xaAirM4bTmplReadFpre(text any, i any, n any, p any) any {
+	if ((i >= n) || (!(alTruthy(stringEqAt(text, i, "(fpre "))))) {
+		return alCons(i, p)
+	} else {
+		start := alWrap((i + 6))
+		e := stringFind(text, " ", start)
+		eol := stringFind(text, "\n", start)
+		name := func() any { if (e > start) { return alSub(text, start, e) }; return "" }()
+		if (alEqual(name, "") ||
+			(!(eol == alWrap((e + 10)))) ||
+			(!(alTruthy(stringEqAt(text, e, " avx2-fma)")))) ||
+			alTruthy(xaSbGetVal(name, p))) {
+			return xaAirM4bTmplCorrupt()
+		} else {
+			return xaAirM4bTmplReadFpre(text, alWrap((eol + 1)), n, xaSbPut(name, true, p))
+		}
+	}
+}
+
+// Parse the shard sub-index and extend the shared record and feature-precondition name maps.
+func xaAirM4bTmplShard(lut any, text any, shard any, o1 any, o2 any, fpre any) any {
 	n := alLen(text)
 	if (n == 0) {
-		return []any{[]any{text, []any{}, []any{}, -1}, o1, o2}
+		return []any{[]any{text, []any{}, []any{}, -1}, o1, o2, fpre}
 	} else {
 		e1 := stringFind(text, "\n", 0)
 		e2 := func() any { if (e1 < 0) { return -1 }; return stringFind(text, "\n", alWrap((e1 + 1))) }()
@@ -417,24 +436,26 @@ func xaAirM4bTmplShard(lut any, text any, shard any, o1 any, o2 any) any {
 			lk := xaAirM4bTmplLinkAt(text, alWrap((e2 + 1)), n)
 			r0 := func() any { if (lk < 0) { return alWrap((e2 + 1)) }; return alWrap((stringFind(text, "\n", lk) + 1)) }()
 			dict := xaAirListToVec(xaAirM4bTmplWords(text, 0, e1, nil))
-			recs := xaAirM4bTmplRecords(lut, text, r0, n, dict, shard, o1, o2)
+			features := xaAirM4bTmplReadFpre(text, r0, n, fpre)
+			recs := xaAirM4bTmplRecords(lut, text, alHead(features), n, dict, shard, o1, o2)
 			return []any{
 				[]any{text, dict, xaAirM4bTmplPieces(lut, text, alWrap((e1 + 1)), e2, nil), lk},
 				alHead(recs),
 				alTail(recs),
+				alTail(features),
 			}
 		}
 	}
 }
 
 // Parse the shard tables in order, numbering them exactly as the record starts encode them.
-func xaAirM4bTmplIndexLoop(lut any, texts any, shard any, subs any, o1 any, o2 any) any {
+func xaAirM4bTmplIndexLoop(lut any, texts any, shard any, subs any, o1 any, o2 any, fpre any) any {
 	if (texts == nil) {
-		return []any{xaAirListToVec(reverse(subs)), nil, nil, o1, lut, o2}
+		return []any{xaAirListToVec(reverse(subs)), nil, nil, o1, lut, o2, fpre}
 	} else if (shard >= xaAirM4bTmplMaxShards()) {
 		return xaAirM4bTmplCorrupt()
 	} else {
-		r := xaAirM4bTmplShard(lut, alHead(texts), shard, o1, o2)
+		r := xaAirM4bTmplShard(lut, alHead(texts), shard, o1, o2, fpre)
 		return xaAirM4bTmplIndexLoop(
 			lut,
 			alTail(texts),
@@ -442,15 +463,49 @@ func xaAirM4bTmplIndexLoop(lut any, texts any, shard any, subs any, o1 any, o2 a
 			alCons(alHead(r), subs),
 			nth(1, r),
 			nth(2, r),
+			nth(3, r),
 		)
 	}
 }
 
 // Parse every shard's dictionary, pool and record starts once per air-m4b compile; the runtime workers share the
-// result. Returns #(subs nil nil records lut o2-records); all-empty shards have no records, so every routine
-// compiles live.
+// result. Empty shards have no records, so their routines compile live.
 func xaAirM4bTmplIndex(texts any) any {
-	return xaAirM4bTmplIndexLoop(xaAirM4bTmplLut(255, nil), texts, 0, nil, map[any]any{}, map[any]any{})
+	return xaAirM4bTmplIndexLoop(
+		xaAirM4bTmplLut(255, nil),
+		texts,
+		0,
+		nil,
+		map[any]any{},
+		map[any]any{},
+		map[any]any{},
+	)
+}
+
+// Expose shard feature metadata for whole-runtime equality checks.
+func xaAirM4bTmplFpreTable(index any) any {
+	return alAt(index, 6)
+}
+
+// Read only the generated feature metadata without decoding machine records or allocating the large label dictionaries.
+func xaAirM4bTmplFpreOnly(texts any, p any) any {
+	if (texts == nil) {
+		return p
+	} else {
+		s := alHead(texts)
+		n := alLen(s)
+		e1 := func() any { if (n > 0) { return stringFind(s, "\n", 0) }; return -1 }()
+		e2 := func() any { if (e1 >= 0) { return stringFind(s, "\n", alWrap((e1 + 1))) }; return -1 }()
+		lk := func() any { if (e2 >= 0) { return xaAirM4bTmplLinkAt(s, alWrap((e2 + 1)), n) }; return -1 }()
+		r0 := func() any { if (lk >= 0) { return alWrap((stringFind(s, "\n", lk) + 1)) }; return alWrap((e2 + 1)) }()
+		next := func() any { if (e2 >= 0) { return alTail(xaAirM4bTmplReadFpre(s, r0, n, p)) }; return p }()
+		return xaAirM4bTmplFpreOnly(alTail(texts), next)
+	}
+}
+
+// True when the shard records a computed AVX2/FMA precondition for this routine.
+func xaAirM4bTmplFpreP(index any, name any) any {
+	return xaSbHasP(name, xaAirM4bTmplFpreTable(index))
 }
 
 // Return the packed start of the record to link for a routine into module `mod`: its -O2 variant when the module
@@ -790,14 +845,13 @@ func xaAirM4bTmplHaveJitAltsP(alts any, recs any) any {
 	)
 }
 
-// Return (routine-names aliases records), optionally binding the compact static alternatives.
-func xaAirM4bTmplStandaloneLinkInfo(index any, compactP any) any {
+// Return (routine-names aliases records), binding the given alias list `alts` when non-nil and present in shards.
+func xaAirM4bTmplStandaloneLinkInfoAlts(index any, alts any) any {
 	li := xaAirM4bTmplLinkInfo(index, 0, nil, map[any]any{})
 	recs := alAt(index, 3)
-	alts := xaAirRtStandaloneJitAlts()
 	if (li == nil) {
 		return nil
-	} else if (!alTruthy(compactP)) {
+	} else if (alts == nil) {
 		return []any{alHead(li), alTail(li), recs}
 	} else if alTruthy(xaAirM4bTmplHaveJitAltsP(alts, recs)) {
 		link := xaAirRtStandaloneJitAliases(alts, recs, alTail(li))
@@ -805,6 +859,14 @@ func xaAirM4bTmplStandaloneLinkInfo(index any, compactP any) any {
 	} else {
 		return nil
 	}
+}
+
+// Return (routine-names aliases records), optionally binding the compact static alternatives.
+func xaAirM4bTmplStandaloneLinkInfo(index any, compactP any) any {
+	return xaAirM4bTmplStandaloneLinkInfoAlts(
+		index,
+		func() any { if alTruthy(compactP) { return xaAirRtStandaloneJitAlts() }; return nil }(),
+	)
 }
 
 // Emit original runtime entry labels for the alternatives reached by the standalone dependency walk.

@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 97 fns, 0 structs | 33 effectful]
-// effects: sys-exec=12, spawn=1
+// [Alien pure view (rust) | 99 fns, 0 structs | 34 effectful]
+// effects: sys-exec=9, spawn=1
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -526,16 +526,16 @@ pub fn xar_st_t9b_types_all_langs(td: Val) -> Val {
                         ),
                         {
                             let nodeb = xar_which_cached("node", td);
-                            let jr = if (nodeb == "") {
-                                {
-                                    xar_skip("node", "t9b-types node", concat(td, "/x"));
-                                    vec![0, "15", ""]
-                                }
-                            } else {
-                                sys_exec(vec![nodeb, "-"], concat(js, "\n", xar_st_t9b_js_tail()))
-                            };
+                            let js_run = xar_exec_expect_ok(
+                                "node",
+                                nodeb,
+                                vec![nodeb, "-"],
+                                concat(js, "\n", xar_st_t9b_js_tail()),
+                                "15",
+                                "t9b-types node",
+                                concat(td, "/x")
+                            );
                             let py_run = xar_st_run_py(td, "t9b-types python", py, xar_st_t9b_py_tail(), "15");
-                            let js_run = ((head(jr) == 0) && (xar_trim(head(tail(jr))) == "15"));
                             let py_chk = xar_st_t9b_py_ok(py);
                             let js_chk = xar_st_t9b_js_ok(js);
                             let ts_chk = xar_st_t9b_ts_ok(ts);
@@ -620,7 +620,7 @@ pub fn xar_st_t9b_types_all_langs(td: Val) -> Val {
                                         "rs"(rs_ok, rs_err),
                                         "erl"(erl_ok, erl_err),
                                         "cpp"(cpp_ok, cpp_err)
-                                    ), " py-run=", xar_st_m_tf(py_run), " js-run=", (if al_truthy(&(js_run)) { "t" } else { concat("nil(", head(tail(jr)), "|", nth(2, jr), ")") }), xar_st_m_flags(
+                                    ), " py-run=", xar_st_m_tf(py_run), " js-run=", xar_st_m_tf(js_run), xar_st_m_flags(
                                         "py"(py_chk),
                                         "js"(js_chk),
                                         "ts-c"(ts_chk),
@@ -982,16 +982,16 @@ pub fn xar_st_t9c_traits_all_langs(td: Val) -> Val {
                     ),
                     {
                         let nodeb = xar_which_cached("node", td);
-                        let jr = if (nodeb == "") {
-                            {
-                                xar_skip("node", "t9c-traits node", concat(td, "/x"));
-                                vec![0, "8:1", ""]
-                            }
-                        } else {
-                            sys_exec(vec![nodeb, "-"], concat(js, "\n", xar_st_t9c_js_tail()))
-                        };
+                        let js_run = xar_exec_expect_ok(
+                            "node",
+                            nodeb,
+                            vec![nodeb, "-"],
+                            concat(js, "\n", xar_st_t9c_js_tail()),
+                            "8:1",
+                            "t9c-traits node",
+                            concat(td, "/x")
+                        );
                         let py_run = xar_st_run_py(td, "t9c-traits python", py, xar_st_t9c_py_tail(), "8:1");
-                        let js_run = ((head(jr) == 0) && (xar_trim(head(tail(jr))) == "8:1"));
                         let py_chk = xar_st_t9c_py_ok(py);
                         let js_chk = xar_st_t9c_js_ok(js);
                         let ts_chk = xar_st_t9c_ts_ok(ts);
@@ -1302,16 +1302,16 @@ pub fn xar_st_w10_c_check(td: Val) -> Val {
                         xar_safe_unlink(fe2);
                         xar_safe_unlink(xar_path_join(td, "alien_mod.beam"));
                         let nodeb = xar_which_cached("node", td);
-                        let jr = if (nodeb == "") {
-                            {
-                                xar_skip("node", "w10-c2 node", concat(td, "/x"));
-                                vec![0, "1120", ""]
-                            }
-                        } else {
-                            sys_exec(vec![nodeb, "-"], concat(c2_js, "\nconsole.log(String(main()));\n"))
-                        };
+                        let js_run = xar_exec_expect_ok(
+                            "node",
+                            nodeb,
+                            vec![nodeb, "-"],
+                            concat(c2_js, "\nconsole.log(String(main()));\n"),
+                            "1120",
+                            "w10-c2 node",
+                            concat(td, "/x")
+                        );
                         let py_run = xar_st_run_py(td, "w10-c2 python", c2_py, "print(main())\n", "1120");
-                        let js_run = ((head(jr) == 0) && (xar_trim(head(tail(jr))) == "1120"));
                         let c1_txt = if al_truthy(&(xar_st_m_chk(
                                 c1_go,
                                 _has(
@@ -3033,7 +3033,17 @@ pub fn xar_st_t12_sym_vecn_refine(td: Val) -> Val {
     )
 }
 
+/// Create and return a `sub` directory under the case dir so a co-scheduled multi-tool suite never collides with the
+/// sibling case's fixture files; `[SKIP]` entries still land in the enclosing `c_<idx>/skips.log`.
+// !caps: !fs
+pub fn xar_st_subdir(td: Val, sub: Val) -> Val {
+    let d = concat(td, "/", sub);
+    sys_mkdir(d);
+    d
+}
+
 /// Dispatch one numbered self-test case (1..52) in an isolated temp directory for `--st-case` worker subprocesses.
+/// Cases 50 and 51 also carry the multi-tool t21c and t21b borrow suites so they run in the worker pool.
 // !caps: (!io !fs !exec !try)
 pub fn xar_st_run_one(idx: Val, td: Val) -> Val {
     match idx {
@@ -3185,10 +3195,14 @@ pub fn xar_st_run_one(idx: Val, td: Val) -> Val {
             xar_st_t12_sym_vecn_refine(td)
         }
         50 => {
-            xar_st_swift(td)
+            let a = xar_st_swift(td);
+            let b = xar_st_t21c(xar_st_subdir(td, "t21c"));
+            (if al_truthy(&(a)) { b } else { None })
         }
         51 => {
-            xar_st_kotlin(td)
+            let a = xar_st_kotlin(td);
+            let b = xar_st_t18c_borrows(xar_st_subdir(td, "t18c"));
+            (if al_truthy(&(a)) { b } else { None })
         }
         52 => {
             xar_st_t18(td)
@@ -3323,8 +3337,20 @@ pub fn xar_st_collect(i: Val, n: Val, td: Val, rmap: Val, all_ok: Val, nskip: Va
     }
 }
 
-/// Orchestrate all 51 built-in `--self-test` cases (55 reported checks), report optional-tool skip counts and elapsed
-/// time, clean up the temp dir, and return exit code 0 or 1.
+/// Final verdict line: `ALL PASSED` only with zero skips, `PASSED WITH N SKIP(S)` when optional tools were absent,
+/// else `FAILED`; skipped checks are never folded into the pass count.
+pub fn xar_st_verdict(all_ok: Val, nskip: Val) -> Val {
+    if (!al_truthy(&(all_ok))) {
+        "FAILED"
+    } else if (nskip == 0) {
+        "ALL PASSED"
+    } else {
+        concat("PASSED WITH ", nskip.to_string(), (if (nskip == 1) { " SKIP" } else { " SKIPS" }))
+    }
+}
+
+/// Orchestrate all 52 `--self-test` pool cases on 6 `--st-case` workers, merge the root and per-case skip logs,
+/// print the summary and elapsed time, clean up the temp dir, and return exit code 0 (no failures) or 1.
 // !caps: (!io !fs !exec !actors !try)
 pub fn xar_run_self_test() -> Val {
     let td = xar_make_temp_dir();
@@ -3335,14 +3361,12 @@ pub fn xar_run_self_test() -> Val {
     } else {
         let _pf = xar_preflight_td(td);
         let t0 = sys_time_ns();
-        let t18c_ok = xar_st_t18c_borrows(td);
-        let t21c_dir = concat(td, "/t21c");
-        let _mk21 = sys_mkdir(t21c_dir);
-        let t21c_ok = xar_st_t21c(t21c_dir);
         let argv0 = head(sys_argv());
         let self_exe = (if (stringp(argv0) && (string_find(argv0, "/", 0) >= 0)) { argv0 } else { "/proc/self/exe" });
         let order = vec![
             52,
+            51,
+            50,
             15,
             46,
             49,
@@ -3391,24 +3415,17 @@ pub fn xar_run_self_test() -> Val {
             26,
             27,
             5,
-            11,
-            50,
-            51
+            11
         ];
         let pids = xar_st_spawn_workers(self_(), self_exe, td, 6, None);
         let (rem, pend, active) = xar_st_dispatch_init(pids, order, 0, HashMap::new());
         let rmap = xar_st_pool_loop(rem, pend, 6, HashMap::new(), active);
-        let (all_ok0, nskip0) = xar_st_collect(1, 52, td, rmap, true, 0);
+        let (all_ok, nskip0) = xar_st_collect(1, 52, td, rmap, true, 0);
         let ms = xar_format_ms((sys_time_ns() - t0));
-        let nskip = al_wrap((nskip0 + xar_skip_count(t21c_dir)));
-        let all_ok = if al_truthy(&(all_ok0)) {
-            (if al_truthy(&(t18c_ok)) { t21c_ok } else { None })
-        } else {
-            None
-        };
+        let nskip = al_wrap((nskip0 + xar_skip_count(td)));
         print(concat("SUMMARY: ", (if al_truthy(&(all_ok)) { "all checks PASS" } else { "FAIL present" }), "; SKIP=", nskip.to_string(), " optional-tool checks skipped (not counted as PASS)"));
         xar_rm_temp_dir(td);
-        print(concat("SELF-TEST ", (if al_truthy(&(all_ok)) { "ALL PASSED" } else { "FAILED" }), " in ", ms, " ms"));
+        print(concat("SELF-TEST ", xar_st_verdict(all_ok, nskip), " in ", ms, " ms"));
         if al_truthy(&(all_ok)) {
             0
         } else {

@@ -550,14 +550,14 @@
     nil))
 
 ;; Mirrors xa-mac-mat-resolve: (data-record . type-args) for a column type naming a declared ADT; a type parameter
-;; (any generic struct/data tparam or the definition's own), a builtin, a struct, an alias-wrapped `(struct Name)` or an
-;; unknown (0) type is an open domain (nil).
+;; (the definition's own, or a generic struct/data tparam no declared nullary type of the same name shadows), a builtin,
+;; a struct, an alias-wrapped `(struct Name)` or an unknown (0) type is an open domain (nil).
 (def xae-smv-resolve (rt tbl fntps)
   (cond
     ((null rt) nil)
     ((symbolp rt)
      (let ((s (string-downcase (str rt))))
-       (if (or (has (get tbl " tp") s) (has fntps s))
+       (if (or (and (has (get tbl " tp") s) (not (equal (get tbl (cat "n:" s)) 0))) (has fntps s))
          nil
          (let ((d (get tbl (cat "d:" s)))) (if (null d) nil (cons d nil))))))
     ((and (pairp rt) (symbolp (car rt)) (not (null (car rt))) (xae-proper-list-p rt))
@@ -1599,17 +1599,20 @@
       (let* ((_mscw (if (fx> (len scope) 0) (xae-mod-chk-scope-binds expanded1 scope) t))
              (stripped (if (or hasm (fx> (len privmap) 0)) (xae-mh-strip-loop expanded1 nil) expanded1))
              (_gcol (if (or hasm (fx> (len privmap) 0)) (xae-mod-chk-gen-collisions stripped (map)) t))
+             (_tpd (xae-chk-top-progn-decls stripped (xae-top-def-names stripped (map))))
              (expanded-pre (if (or hasm (fx> (len privmap) 0)) (xae-mod-enforce-privs-loop stripped privmap t authcounts2 nil) expanded1))
              (_pv1 (if hasmac (xae-prevalidate expanded-pre) t))
              (expanded (if hasmac (xae-t21a-desugar-forms expanded-pre) expanded-pre))
              (smap1 (xae-t15-prescan-assocs expanded (xae-prescan-type-decls-loop expanded (xae-genv-structs genv))))
              (_smv (xae-smv-program expanded smap1))
              (_tchk (xae-validate-top-types expanded smap1))
+             (_t21h (xae-t21a-chk-helper-redefs expanded smap1))
              (_t12 (xae-t12-static-program expanded smap1 privmap))
              (expanded-t15 (xae-t15-static-and-rewrite expanded smap1))
              (smap1d (xae-xat-prescan-defs expanded-t15 smap1))
-             (g1 (xae-genv-with-structs genv smap1d))
-             (eval-forms (if (xae-genv-ctr genv) (xae-t12e-wr-program expanded-t15 smap1) expanded-t15))
+             (ntr (xae-t21n-rewrite expanded-t15 smap1))
+             (g1 (xae-genv-with-structs genv (if (null (at ntr 1)) smap1d (put smap1d '__t21n_dflt (at ntr 1)))))
+             (eval-forms (if (xae-genv-ctr genv) (xae-t12e-wr-program (at ntr 0) smap1) (at ntr 0)))
              (g2 (if (eq (at genv 17) 'check-maps)
                    (put g1 17 (if (and (not hasmac) (not hasm) (xae-plain-map-program-p expanded-t15)) 'plain-maps nil))
                    g1)))
@@ -1740,12 +1743,14 @@
 
 (xae-def-b xae-b-futurep "futurep" xae-futurep any)
 
-;; Maps a callable across vector elements under the task barrier, returning a new immutable vector.
+;; Maps a callable across vector elements under the task barrier, returning a new immutable vector. Each element call
+;; is non-tail (`xae-apply-task-nt`, like `pmap`): a typed callee's `-> T` checks its own element result, never the
+;; enclosing definition's pending typed tail return (that is the result vector).
 (def xae-pmap-vec-loop (fn v i n genv acc) (!io !fs !net !exec !actors !jit !try)
   (if (fx>= i n)
     (values (apply vec (reverse acc)) genv)
-    (bind (val ng) (xae-apply-task fn (list (at v i)) genv)
-      (xae-pmap-vec-loop fn v (fx+ i 1) n ng (cons (xae-single val) acc)))))
+    (bind (val ng) (xae-apply-task-nt fn (list (at v i)) genv)
+      (xae-pmap-vec-loop fn v (fx+ i 1) n ng (cons val acc)))))
 
 ;; Builtin handler for pmap-vec validating callable and boxed-vector arguments (rejecting raw structs for AOT parity) before task-isolated mapping.
 (def xae-b-pmap-vec (args genv) (!io !fs !net !exec !actors !jit !try)
@@ -1759,11 +1764,12 @@
        (xae-raise "Runtime type error"))
       (t (xae-pmap-vec-loop fn v 0 (len v) genv nil)))))
 
-;; Evaluates one pfold element by applying fn then combine under the task barrier.
+;; Evaluates one pfold element by applying fn then combine under the task barrier, both non-tail so a typed callee's
+;; `-> T` checks its own result rather than joining the caller's pending typed tail return.
 (def xae-pfold-step (fn combine el acc genv) (!io !fs !net !exec !actors !jit !try)
-  (bind (mapped ng1) (xae-apply-task fn (list el) genv)
-    (bind (nacc ng2) (xae-apply-task combine (list acc (xae-single mapped)) ng1)
-      (values (xae-single nacc) ng2))))
+  (bind (mapped ng1) (xae-apply-task-nt fn (list el) genv)
+    (bind (nacc ng2) (xae-apply-task-nt combine (list acc mapped) ng1)
+      (values nacc ng2))))
 
 ;; Folds a proper list left-to-right with xae-pfold-step under the task barrier.
 (def xae-pfold-list-loop (fn combine xs acc genv) (!io !fs !net !exec !actors !jit !try)
@@ -1804,8 +1810,8 @@
       (bind (r g1) (xae-pfold-idx-loop fn combine coll kind lo hi init genv)
         (if (= j 0)
           (xae-pfold-chunks fn combine init coll kind n k (+ j 1) hi r g1)
-          (bind (nt g2) (xae-apply-task combine (list total (xae-single r)) g1)
-            (xae-pfold-chunks fn combine init coll kind n k (+ j 1) hi (xae-single nt) g2)))))))
+          (bind (nt g2) (xae-apply-task-nt combine (list total (xae-single r)) g1)
+            (xae-pfold-chunks fn combine init coll kind n k (+ j 1) hi nt g2)))))))
 
 ;; Dispatches chunked pfold reduction over an indexed collection, returning init directly when empty.
 (def xae-pfold-run (fn combine init coll kind n genv) (!io !fs !net !exec !actors !jit !try)
@@ -1867,6 +1873,25 @@
     (if (and (numberp i) (xae-fix61p i) (numberp b) (xae-fix61p b))
       (bytes-find-byte s i b)
       (xae-raise "Index out of bounds"))))
+
+;; Native checks in native order (a string, then a fixnum start; a negative start scans from 0), then the reference
+;; scan below rather than the native kernel, so alien-eval parity independently checks the SIMD paths.
+(def xae-b-bytes-find-html-special (args genv)
+  (xae-arity2 args "bytes-find-html-special")
+  (let ((s (xae-expect-str (car args) "bytes-find-html-special"))
+        (i (cadr args)))
+    (if (and (numberp i) (xae-fix61p i))
+      (xae-html-special-at s (if (fx< i 0) 0 i) (len s))
+      (xae-raise "Index out of bounds"))))
+
+;; Reference HTML special scan: the first index >= i of `"` (34), `&` (38), `'` (39), `<` (60) or `>` (62), else -1.
+(def xae-html-special-at (s i n)
+  (if (fx>= i n)
+    -1
+    (let ((b (byte s i)))
+      (if (or (fx= b 34) (fx= b 38) (fx= b 39) (fx= b 60) (fx= b 62))
+        i
+        (xae-html-special-at s (fx+ i 1) n)))))
 ;; Mirror the runtime's checked start offset and end-of-string sentinel.
 (def xae-b-bytes-find-non-ascii (args genv)
   (xae-arity2 args "bytes-find-non-ascii")
@@ -2264,6 +2289,54 @@
     (if (or (< i 0) (> i (- (u8-vec-len v) (len s))))
       (xae-raise "Index out of bounds")
       (u8-vec-copy-str v i s))))
+
+;; Enforces an exact argument count for the wide byte-buffer builtins, returning args.
+(def xae-arity-exact (args (n i64) name)
+  (let ((got (xae-proper-list-len-loop args 0)))
+    (if (fx= got n) args (xae-raise-arity "function" n got))))
+
+;; True when a 2D rectangle (rows rows of w bytes, row r at off + r * st) fits a len-byte vector, by the compiled
+;; runtime's rule: off <= len always, and with rows > 0 and w > 0 also w <= len - off and, compared by division so
+;; no product can overflow, (rows - 1) * st <= len - off - w. All arguments are non-negative fixnums.
+(def xae-span2d-ok ((vlen i64) (off i64) (st i64) (w i64) (rows i64)) -> bool
+  (cond
+    ((> off vlen) nil)
+    ((or (= rows 0) (= w 0)) t)
+    ((> w (- vlen off)) nil)
+    ((or (= rows 1) (= st 0)) t)
+    (t (<= (- rows 1) (fx/ (- (- vlen off) w) st)))))
+
+;; Copy a string into rows of a u8-vec with the compiled checks and error order (u8-vec, string, fixnum offset,
+;; stride and row count, all non-negative, rectangle inside the vector), then the native copy.
+(def xae-b-u8-vec-copy-str-2d (args genv)
+  (xae-arity-exact args 5 "u8-vec-copy-str-2d")
+  (let* ((v (xae-expect-u8vec (car args) "u8-vec-copy-str-2d"))
+         (s (xae-expect-str (nth 4 args) "u8-vec-copy-str-2d"))
+         (off (xae-expect-cidx (nth 1 args) "u8-vec-copy-str-2d"))
+         (st (xae-expect-cidx (nth 2 args) "u8-vec-copy-str-2d"))
+         (rows (xae-expect-cidx (nth 3 args) "u8-vec-copy-str-2d")))
+    (if (or (< off 0) (< st 0) (< rows 0) (not (xae-span2d-ok (u8-vec-len v) off st (len s) rows)))
+      (xae-raise "Index out of bounds")
+      (u8-vec-copy-str-2d v off st rows s))))
+
+;; Blit a rectangle between u8-vecs with the compiled checks and error order (destination then source u8-vec, six
+;; non-negative fixnum counts, both rectangles inside their vectors), then the native blit, which reads the source as
+;; it was before the call even when it is the destination itself.
+(def xae-b-u8-vec-blit-2d (args genv)
+  (xae-arity-exact args 8 "u8-vec-blit-2d")
+  (let* ((d (xae-expect-u8vec (car args) "u8-vec-blit-2d"))
+         (s (xae-expect-u8vec (nth 3 args) "u8-vec-blit-2d"))
+         (doff (xae-expect-cidx (nth 1 args) "u8-vec-blit-2d"))
+         (dst (xae-expect-cidx (nth 2 args) "u8-vec-blit-2d"))
+         (soff (xae-expect-cidx (nth 4 args) "u8-vec-blit-2d"))
+         (sst (xae-expect-cidx (nth 5 args) "u8-vec-blit-2d"))
+         (w (xae-expect-cidx (nth 6 args) "u8-vec-blit-2d"))
+         (rows (xae-expect-cidx (nth 7 args) "u8-vec-blit-2d")))
+    (if (or (< doff 0) (< dst 0) (< soff 0) (< sst 0) (< w 0) (< rows 0)
+            (not (xae-span2d-ok (u8-vec-len d) doff dst w rows))
+            (not (xae-span2d-ok (u8-vec-len s) soff sst w rows)))
+      (xae-raise "Index out of bounds")
+      (u8-vec-blit-2d d doff dst s soff sst w rows))))
 
 ;; Builtin handler for u8-vec-find checking target byte range and start offset in 0..len before scanning.
 (def xae-b-u8-vec-find (args genv)

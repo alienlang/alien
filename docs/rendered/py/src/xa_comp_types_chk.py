@@ -146,7 +146,7 @@ def xa_gtyp_eval(expr, env, kstk, state, dyn):
                     items = xa_gtyp_short_circuit_items(args, None, env, state, dyn, None)
                     return xa_gtyp_eval(head(args), env, cons([1, "__err__", tail(items), sym("or")], kstk), state, dyn)
             elif al_equal(__xar_case_k, sym("catch-return")) or al_equal(__xar_case_k, sym("return-val")):
-                return xa_gtyp_eval_discard_args(args, env, kstk, state, dyn)
+                return xa_gtyp_eval_escape(str(hd), args, env, kstk, state, dyn)
             else:
                 return xa_gtyp_eval_else_arm(hd, args, expr, env, kstk, state, dyn)
 
@@ -240,7 +240,7 @@ def xa_gtyp_eval_else_arm(hd, args, expr, env, kstk, state, dyn):
         if pairp(lps):
             raise RuntimeError(("Type error in " + (state[0] + (": xa-try expects a 0-argument thunk, got " + (str(xa_list_len(lps)) + "-arg lambda")))))
         else:
-            return xa_gtyp_eval(head(args), env, cons([12, "vec", env], kstk), state, dyn)
+            return xa_gtyp_eval(head(args), env, cons([12, "vec", env, "xa-try"], kstk), state, dyn)
     elif (args is None):
         return xa_gtyp_apply_call(hn, None, None, env, kstk, state, dyn)
     elif (state[8] is None):
@@ -286,7 +286,9 @@ def xa_gtyp_cont(val, env, kstk, state, dyn):
     wlim = state[8]
     return xa_gtyp_cont_at(val, env, kstk, state, (dyn if (wlim is None) else xa_gtyp_charge(val, wlim, dyn)))
 
-# Continuation dispatcher of `xa-gtyp-cont` once the sub-expression result has been charged to the work clock.
+# Continuation dispatcher of `xa-gtyp-cont` once the sub-expression result has been charged to the work clock. A
+# kind-12 frame `(vec 12 type env hn)` takes a value that escapes into `any` (an `xa-try` thunk, the value a
+# `catch-return` or `return-val` hands over), checks it as an `any` argument of `hn` and continues with `type`.
 def xa_gtyp_cont_at(val, env, kstk, state, dyn):
     if (kstk is None):
         return cons(val, dyn)
@@ -386,7 +388,7 @@ def xa_gtyp_cont_at(val, env, kstk, state, dyn):
         elif al_equal(__xar_case_k, 11):
             return xa_gtyp_cont_at_11(val, fr, rem, state, dyn)
         elif al_equal(__xar_case_k, 12):
-            return xa_gtyp_cont(fr[1], fr[2], rem, state, dyn)
+            return xa_gtyp_cont(fr[1], fr[2], rem, state, xa_gtyp_chk_any_args(fr[3], [val], state, dyn))
         elif al_equal(__xar_case_k, 13):
             ndone = cons(xa_gtyp_primary_type(val, head(dyn)), fr[1])
             todo = fr[2]
@@ -557,6 +559,7 @@ def xa_gtyp_cont_at_11(val, fr, rem, state, dyn):
         return xa_gtyp_cont(declt, oenv, rem, state, dyn)
     else:
         _bc = xa_gtrec_chk_binder_cast(cval, declt, head(dyn), "let binder")
+        _nt = xa_nt_gchk_refined(cval, declt, state, dyn)
         ur0 = xa_gtyp_compat_one(cval, declt, dyn)
         ur = (ur0 if al_truthy(head(ur0)) else xa_gtyp_lit_fit(fr[3], cval, declt, oenv, state, dyn))
         if al_truthy(head(ur)):
@@ -586,7 +589,7 @@ def xa_gtyp_chk_ret(expr, env, exp, state, dyn):
     er = xa_gtyp_eval(expr, env, None, state, dyn)
     tr = head(er)
     dyn1 = tail(er)
-    _nt = (True if (exp is None) else xa_nt_gchk_refined(tr, exp, state, dyn1))
+    _nt = xa_nt_gchk_refined(tr, exp, state, dyn1)
     if ((exp is None) and (xa_gtyp_eff_claim_neg_p(tr, head(dyn1)) is None)):
         return dyn1
     else:
@@ -654,7 +657,8 @@ def xa_gtyp_chk_let_bnds(bnds, isstar, oenv, cenv, state, dyn):
         return xa_gtyp_chk_let_bnds(tail(bnds), isstar, oenv, nenv, state, dyn1)
 
 # Checks the value of a reachable test-only `cond` clause, which is its truthy test (`t` for a catch-all keyword): the
-# test's generic type `tt` without a `(? T)` wrapper must fit `exp`; a `nil`-typed test never takes the clause.
+# test's generic type `tt` without a `(? T)` wrapper must fit `exp` (message 18 included, so an `any` test never
+# returns as a refined newtype); a `nil`-typed test never takes the clause.
 def xa_gtyp_chk_test_only(tt, exp, state, dyn):
     dt = xa_gtyp_deref(xa_gtyp_primary_type(tt, head(dyn)), head(dyn))
     if ((exp is None) or al_equal(dt, "nil") or al_equal(dt, "__err__")):
@@ -665,6 +669,7 @@ def xa_gtyp_chk_test_only(tt, exp, state, dyn):
             if (pairp(dt) and al_equal(head(dt), "?") and pairp(tail(dt)))
             else dt
         )
+        _nt = (True if al_equal(vt, "nil") else xa_nt_gchk_refined(vt, exp, state, dyn))
         ur = (cons(True, dyn) if al_equal(vt, "nil") else xa_gtyp_compat_one(vt, exp, dyn))
         if al_truthy(head(ur)):
             return tail(ur)
@@ -1411,7 +1416,7 @@ def xa_gtyp_build_mono(ks, gidx, tpidx, efidx, alltp, st0, acc):
         elif ((rawret is None) and al_truthy(xa_gtyp_all_nil_p(rawps))):
             return xa_gtyp_build_mono(tail(ks), gidx, tpidx, efidx, alltp, st0, map_put(acc, fn, [xa_list_len(rawps), rawps, None, None, None, True]))
         elif ((not (alltp is None)) and
-            (not (head(xa_gtyp_fresh_tmap_loop([rawps, rawret], alltp, None, 0)) is None))):
+            (not (head(xa_gtyp_fresh_tmap_loop([rawps, rawret], alltp, None, 0, st0)) is None))):
             return xa_gtyp_build_mono(tail(ks), gidx, tpidx, efidx, alltp, st0, acc)
         else:
             iptypes = xa_gtyp_raw_list(rawps, None, st0, None)

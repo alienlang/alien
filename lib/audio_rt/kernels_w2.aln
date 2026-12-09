@@ -1,0 +1,88 @@
+;;; audio_rt.kernels_w2 -- Wave 2 certified synthesis and dynamics kernels built through audio_rt.graph and
+;;; audio_rt.lower (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 9, 10.1, and 12). Pure.
+;;; 1. `adsp_w3_synth64` (W3): 64-voice polyphonic synth packed into 16 x f32x4 SIMD128 groups with
+;;;    64 independent per-voice pitch parameters (`dt_0..dt_63` at ids 0..63), 64 independent per-voice
+;;;    gate parameters (`gate_0..gate_63` at ids 64..127, driven by `audio_rt.voice_alloc`), shared TPT SVF
+;;;    and ADSR controls (ids 128..133), 64 distinct initial phases, and stereo spread (0 in -> 2 out).
+;;; 2. `adsp_w6_comp_lim` (W6): stereo lookahead dB-domain compressor (16 frames) followed by stereo lookahead
+;;;    brickwall peak limiter (16 frames; total `latency_frames = 32`, 2 in -> 2 out).
+;;; Per-kernel Lean 4 certificates cover the `fused` profile checked into `AdspCertificates.lean`.
+(module audio_rt.kernels_w2
+  (export
+    w3-synth64-graph w6-comp-lim-graph
+    w3-synth64 w6-comp-lim
+    wave2-certified-programs)
+
+  (import result :as res)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.graph :as gr)
+  (import audio_rt.lower :as lw)
+
+  ;; Unwrap a lowered Wave 2 kernel (raises only on an internal bug in the static kernel definitions).
+  (def- must-lower ((g gr/Graph)) -> sc/Program
+    (match (lw/lower-graph g)
+      ((res/Ok p) p)
+      ((res/Err m) (error (cat "audio_rt.kernels_w2: " m)))))
+
+  ;; Build 64 distinct non-repeating voice pitch-increment parameters `dt_0 .. dt_63` spanning 4 octaves.
+  (def- make-dt-params ((i i64) (n i64) (acc (list gr/GParam))) -> (list gr/GParam)
+    (if (fx>= i n)
+      (reverse acc)
+      (let* ((oct (fx/ i 16))
+             (oct-mul (case oct (0 0.5) (1 1.0) (2 2.0) (else 4.0)))
+             (step (f64+ 1.0 (f64* (f64 (fxmod i 16)) 0.0615)))
+             (detune (f64+ 1.0 (f64* (f64 i) 0.00037)))
+             (dt (f64* 0.00229167 (f64* oct-mul (f64* step detune)))))
+        (make-dt-params (fx+ i 1) n
+                        (cons (gr/make-gparam i (cat "dt_" (str i)) 0.00001 0.45 dt 0.0) acc)))))
+
+  ;; Build 64 independent per-voice gate parameters `gate_0 .. gate_63` at ids `64 .. 127` (default 1.0).
+  (def- make-gate-params ((i i64) (n i64) (acc (list gr/GParam))) -> (list gr/GParam)
+    (if (fx>= i n)
+      (reverse acc)
+      (make-gate-params (fx+ i 1) n
+                        (cons (gr/make-gparam (fx+ 64 i) (cat "gate_" (str i)) 0.0 1.0 1.0 0.0) acc))))
+
+  ;; Build 64 distinct initial phases `[i / 64.0]` in `[0, 1)`.
+  (def- make-init-phases ((i i64) (n i64) (acc (list f64))) -> (list f64)
+    (if (fx>= i n) (reverse acc) (make-init-phases (fx+ i 1) n (cons (f64/ (f64 i) (f64 n)) acc))))
+
+  ;; Graph of W3 (`adsp_w3_synth64`): 64-voice independently addressable polyphonic synth -> stereo (0 in -> 2 out).
+  (def w3-synth64-graph ((fused bool)) -> gr/Graph
+    (let* ((shared-ps (list (gr/make-gparam 128 "svf_g" 0.01 1.5 0.25 0.0)
+                            (gr/make-gparam 129 "svf_k" 0.1 2.0 0.8 0.0)
+                            (gr/make-gparam 130 "atk" 0.0001 1.0 0.01 0.0)
+                            (gr/make-gparam 131 "dec" 0.0001 1.0 0.002 0.0)
+                            (gr/make-gparam 132 "sus" 0.0 1.0 0.7 0.0)
+                            (gr/make-gparam 133 "rel" 0.0001 1.0 0.005 0.0)))
+           (ps (append (make-dt-params 0 64 nil) (append (make-gate-params 0 64 nil) shared-ps)))
+           (n0 (gr/make-gnode 0 "synth64"
+                 (gr/NVoiceBank 64 0 64 128 129 130 131 132 133 (make-init-phases 0 64 nil))
+                 nil)))
+      (gr/make-graph "adsp_w3_synth64" 128 0 2 (list 44100 48000 96000) 6 16 8 fused 524288
+                     ps nil (list n0) (list (gr/GNodePort 0 0) (gr/GNodePort 0 1)))))
+
+  ;; Graph of W6 (`adsp_w6_comp_lim`): stereo lookahead dB compressor (16 fr) -> stereo lookahead limiter (16 fr).
+  (def w6-comp-lim-graph ((fused bool)) -> gr/Graph
+    (let* ((ps (list (gr/make-gparam 0 "comp_thr" 0.01 1.0 0.25 0.0)
+                     (gr/make-gparam 1 "comp_ratio" 1.0 20.0 4.0 0.0)
+                     (gr/make-gparam 2 "comp_atk" 0.0 0.999 0.9 0.0)
+                     (gr/make-gparam 3 "comp_rel" 0.0 0.9999 0.995 0.0)
+                     (gr/make-gparam 4 "comp_makeup" 0.25 8.0 1.5 0.0)
+                     (gr/make-gparam 5 "lim_ceil" 0.05 1.0 0.95 0.0)
+                     (gr/make-gparam 6 "lim_rel" 0.0 0.9999 0.995 0.0)))
+           (n0 (gr/make-gnode 0 "comp" (gr/NComp 2 32 16 0 1 2 3 4) (list (gr/GIn 0) (gr/GIn 1))))
+           (n1 (gr/make-gnode 1 "lim" (gr/NLimiter 2 32 16 5 6)
+                 (list (gr/GNodePort 0 0) (gr/GNodePort 0 1)))))
+      (gr/make-graph "adsp_w6_comp_lim" 128 2 2 (list 44100 48000 96000) 6 16 8 fused 131072
+                     ps nil (list n0 n1) (list (gr/GNodePort 1 0) (gr/GNodePort 1 1)))))
+
+  ;; Lowered W3 (`adsp_w3_synth64`) Program.
+  (def w3-synth64 ((fused bool)) -> sc/Program (must-lower (w3-synth64-graph fused)))
+
+  ;; Lowered W6 (`adsp_w6_comp_lim`) Program.
+  (def w6-comp-lim ((fused bool)) -> sc/Program (must-lower (w6-comp-lim-graph fused)))
+
+  ;; The two Wave 2 certified Programs (in the default `fused` profile for `AdspCertificates.lean`).
+  (def wave2-certified-programs () -> (list sc/Program)
+    (list (w3-synth64 t) (w6-comp-lim t))))

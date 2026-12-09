@@ -382,7 +382,7 @@
          (tco-ir '((lbl "r6_tco")
                    (stp-pre 29 30 31 -2)
                    (mov-rr 29 31)
-                   (bl "rt_str_range_to_sym")
+                   (bl "rt_b_cons")
                    (str-x 31 28 224)
                    (ldur-x 19 29 -16)
                    (mov-rr 31 29)
@@ -391,18 +391,28 @@
          (tco-out (xa-be-a64-peep-sibling-tco tco-ir fr-tco nil nil)))
     (list kt-out tag-out rng-out rng2-out rng-bad-out madd-out sink-out mv-fwd-out mv-bwd-out mv-keep-out fr-tco tco-out)))
 
-;; Runs bindings `tco-esc-ir` through `tco-esc-out` of `xa-be-a64-r6-codegen-selftest` in order and returns `tco-esc-out`.
+;; Runs `tco-esc-ir` (an escaping `x29`) and `tco-raise-ir` (a runtime callee that can raise, whose backtrace needs the
+;; caller's frame) through the sibling TCO for `xa-be-a64-r6-codegen-selftest`, returning both outputs appended.
 (def- xa-be-a64-r6-codegen-selftest-tco-esc-out (fr-tco)
   (let* ((tco-esc-ir '((lbl "r6_tco_esc")
                        (stp-pre 29 30 31 -2)
                        (mov-rr 29 31)
                        (add-i 0 29 16)
-                       (bl "rt_str_range_to_sym")
+                       (bl "rt_b_cons")
                        (mov-rr 31 29)
                        (ldp-post 29 30 31 2)
                        (ret)))
+         (tco-raise-ir '((lbl "r6_tco_raise")
+                         (stp-pre 29 30 31 -2)
+                         (mov-rr 29 31)
+                         (bl "rt_b_vec_ref")
+                         (str-x 31 28 224)
+                         (ldur-x 19 29 -16)
+                         (mov-rr 31 29)
+                         (ldp-post 29 30 31 2)
+                         (ret)))
          (tco-esc-out (xa-be-a64-peep-sibling-tco tco-esc-ir fr-tco nil nil)))
-    tco-esc-out))
+    (xa-append-fast tco-esc-out (xa-be-a64-peep-sibling-tco tco-raise-ir fr-tco nil nil))))
 
 ;; Check segment of `xa-be-a64-r6-codegen-selftest`: Cold-call shrink-wrap (positive frameless hot path + negative cold-setup cs-write guard)
 ;; Evaluates bindings `cc-ok-ir` through `ok-adv` in order and returns the list (ok-kt ok-tag ok-rng ok-rng2 ok-rng-bad ok-madd ok-sink ok-mv ok-tco ok-cc ok-adv) consumed by later checks.
@@ -518,9 +528,11 @@
          (ok-mv (and (fx= (xa-be-a64-ir-count-op-loop mv-fwd-out 'str-x 0) 1)
                      (fx= (xa-be-a64-ir-count-op-loop mv-bwd-out 'str-x 0) 1)
                      (fx= (xa-be-a64-ir-count-op-loop mv-keep-out 'str-x 0) 1)))
-         (ok-tco (and (xa-be-a64-ir-has-exact-op-p tco-out (list 'b "rt_str_range_to_sym"))
+         (ok-tco (and (xa-be-a64-ir-has-exact-op-p tco-out (list 'b "rt_b_cons"))
                       (not (xa-be-a64-ir-has-op-p tco-out 'bl))
-                      (xa-be-a64-ir-has-exact-op-p tco-esc-out (list 'bl "rt_str_range_to_sym"))))
+                      (xa-be-a64-ir-has-exact-op-p tco-esc-out (list 'bl "rt_b_cons"))
+                      (xa-be-a64-ir-has-exact-op-p tco-esc-out (list 'bl "rt_b_vec_ref"))
+                      (not (xa-be-a64-ir-has-exact-op-p tco-esc-out (list 'b "rt_b_vec_ref")))))
          (ok-cc (and (not (equal (nth 1 cc-ok-out) '(stp-pre 29 30 31 -2)))
                      (xa-be-a64-ir-has-op-p cc-ok-out 'stp-pre)
                      (equal cc-bad-out cc-bad-ir)))
@@ -1765,3 +1777,127 @@
              (= (xa-be-a64-inst-word '(dsb-sy) 0 nil) 3573759903))
       t
       (error "a64 selftest: MMIO volatile load/store and hardware I/O fence regression"))))
+
+;;; ============================================================================
+;;; W13-A: AArch64 cold-path safepoint calls (`--call xa-be-a64-w13a-csp-selftest`)
+;;; ============================================================================
+
+;; AIR-L fixture of one function `nm` whose cold block holds the call instruction text `call` (defining `r`), with
+;; `x` and `y` live across it; `blk-attr` is the cold block's attribute text (`cold`, or `handler` for the negative).
+(def xa-be-a64-w13a-fn-src (nm call blk-attr)
+  (cat "(func " (cat nm (cat " ((x val) (y val) (n i64)) -> (val) (attrs (effects read write alloc move hp trap div)) "
+    (cat "(block entry ((x val) (y val) (n i64)) (= (c b1) (l.eq n (i 0))) (br c slow fast)) "
+      (cat "(block slow () (attrs " (cat blk-attr (cat ") " (cat call
+        (cat " (jump j r)) "
+          (cat "(block fast () (jump j y)) "
+            "(block j ((p val)) (= (lp i64) (l.val.bits p)) (= (s i64) (l.add lp n)) (= (q val) (l.fix.word s)) (ret x)))")))))))))))
+
+;; Parsed AIR-L function of xa-be-a64-w13a-fn-src.
+(def xa-be-a64-w13a-fn (nm call blk-attr)
+  (cdr (xa-air-parse-func (car (xa-std-parse-lisp (xa-be-a64-w13a-fn-src nm call blk-attr))))))
+
+;; MIR flags of the first instruction named `op` across the MIR blocks `blks` from block `i`, or -1.
+(def xa-be-a64-w13a-op-flags (blks i op)
+  (if (fx>= i (vec-len blks))
+    -1
+    (let ((r (xa-be-a64-w13a-op-flags-insts (vec-ref (vec-ref blks i) 4) 0 op)))
+      (if (fx>= r 0) r (xa-be-a64-w13a-op-flags blks (fx+ i 1) op)))))
+
+;; MIR flags of the first instruction named `op` in minsts from `j`, or -1.
+(def xa-be-a64-w13a-op-flags-insts (ms j op)
+  (cond
+    ((fx>= j (vec-len ms)) -1)
+    ((equal (vec-ref (vec-ref ms j) 0) op) (vec-ref (vec-ref ms j) 4))
+    (t (xa-be-a64-w13a-op-flags-insts ms (fx+ j 1) op))))
+
+;; MIR flags of the call `op` of fixture function `f` built with NHR callee map `nhr-m`.
+(def xa-be-a64-w13a-call-flags (f op nhr-m)
+  (let ((mir (xa-be-a64-build-mir-with-scan-nhr f (xa-air-ra-target-a64) (map) nhr-m)))
+    (xa-be-a64-w13a-op-flags (vec-ref (nth 0 mir) 3) 0 op)))
+
+;; True when the call `op` of `f` is (`want-p`) or is not a MIR cold safepoint (flag 256).
+(def xa-be-a64-w13a-csp-is-p (f op nhr-m want-p)
+  (let ((fl (xa-be-a64-w13a-call-flags f op nhr-m)))
+    (and (fx>= fl 0) (if want-p (fx= (fxand fl 259) 259) (fx= (fxand fl 256) 0)))))
+
+;; MIR conversion checks: a safepoint `call.rt` / `call` in a cold block becomes a cold safepoint; a `nogc` runtime
+;; call, a `call.clo`, an NHR-demoted call, a hot-block call and any call of a function with a handler block stay
+;; ordinary. Returns nil or the first failing label.
+(def xa-be-a64-w13a-mir-checks ()
+  (let ((rt (xa-be-a64-w13a-fn "f_rt" "(= (r val) (call.rt (sym rt_add2) x y))" "cold"))
+        (ng (xa-be-a64-w13a-fn "f_ng" "(= (r val) (call.rt (sym rt_b_ge) x y))" "cold"))
+        (cl (xa-be-a64-w13a-fn "f_cl" "(= (r val) (call.clo y x))" "cold"))
+        (us (xa-be-a64-w13a-fn "f_us" "(= (r val) (call (sym g) x y))" "cold"))
+        (hd (xa-be-a64-w13a-fn "f_hd" "(= (r val) (call.rt (sym rt_add2) x y))" "handler"))
+        (ht (xa-be-a64-w13a-fn "f_ht" "(= (r val) (call.rt (sym rt_add2) x y))" "loop-header")))
+    (cond
+      ((not (xa-be-a64-w13a-csp-is-p rt "call.rt" nil t)) "cold call.rt is not a cold safepoint")
+      ((not (xa-be-a64-w13a-csp-is-p us "call" nil t)) "cold call is not a cold safepoint")
+      ((not (xa-be-a64-w13a-csp-is-p ng "call.rt" nil nil)) "nogc call.rt became a cold safepoint")
+      ((not (xa-be-a64-w13a-csp-is-p cl "call.clo" nil nil)) "call.clo became a cold safepoint")
+      ((not (xa-be-a64-w13a-csp-is-p us "call" (put (map) "g" t) nil)) "NHR-demoted call became a cold safepoint")
+      ((xa-be-a64-cold-csp-ok-p hd) "handler function admitted cold safepoints")
+      ((not (xa-be-a64-w13a-csp-is-p ht "call.rt" nil nil)) "hot-block call became a cold safepoint")
+      ((not (and (xa-air-ra-tgt-cold-calls-p (xa-air-ra-target-a64)) (xa-air-ra-tgt-cold-calls-p (xa-air-ra-target-x64))
+                 (not (xa-air-ra-tgt-cold-calls-p (xa-air-ra-target-x64-nhr)))))
+       "loop-exit cold-call target predicate")
+      (t nil))))
+
+;; Instruction list of the compiled fixture function `f` (checked; `fast-p` selects the O(N) allocator), or nil on a
+;; compile error.
+(def xa-be-a64-w13a-compile (f fast-p)
+  (let ((r (xa-be-a64-compile-fn-with-tgt f (map) (map) (xa-cmod-new) fast-p t (xa-air-ra-target-a64))))
+    (if (xa-air-err-p r) nil (nth 0 (cdr r)))))
+
+;; Emission and evidence checks on the compiled `f_rt` fixture: the cold block saves every value live across the call,
+;; reloads it after the result capture and scrubs its GC slot, and the `csp-v1` evidence records the frame, every call
+;; and the site. Returns nil or the first failing label.
+(def xa-be-a64-w13a-emit-checks ()
+  (let* ((f-rt (xa-be-a64-w13a-fn "f_rt" "(= (r val) (call.rt (sym rt_add2) x y))" "cold"))
+         (ir (xa-be-a64-w13a-compile f-rt nil))
+         (ir-fast (xa-be-a64-w13a-compile f-rt t))
+         (v (if (null ir) (vec) (xa-air-list-to-vec ir)))
+         (ev (if (null ir) "" (xa-be-a64-csp-ev-text v)))
+         (pr (xa-std-parse-lisp ev)))
+    (cond
+      ((null ir) "f_rt fixture failed to compile")
+      ((null ir-fast) "f_rt fixture failed to compile (and pass the post-RA check) with the O(N) allocator")
+      ((fx< (string-find ev "(site " 0) 0) (cat "no site record in the evidence: " ev))
+      ((fx< (string-find ev "(call \"rt_add2\") 1)" 0) 0) (cat "rt_add2 call record missing: " ev))
+      ((not (and (pairp pr) (fx>= (xa-list-len (car pr)) 7))) (cat "evidence does not parse: " ev))
+      ((fx< (string-find (xa-be-a64-mir-dump-ev nil ir) " (ev 1 (csp-v1 " 0) 0) "dump evidence element shape")
+      ((not (equal (xa-be-a64-mir-dump-root) "xa-air-a64-mir-dump-v2")) "dump root is not -v2")
+      ((fx< (string-find (xa-be-a64-mir-dump-head "a64-alien-s" nil nil) "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil" 0) 0)
+       "Typed Alien-S dump head")
+      ((xa-be-a64-csp-mode-ok-p (xa-cmod-new) t nil) "fast-RA / sandbox compile admitted cold safepoints")
+      ((xa-be-a64-csp-mode-ok-p (xa-cmod-new) nil (xa-sb-put "__acr_b_self" (list "rt_acr_self" "rt_acr_clo_self" 0) (map)))
+       "ACR compile admitted cold safepoints")
+      ((not (xa-be-a64-csp-mode-ok-p (xa-cmod-new) nil nil)) "stock compile refused cold safepoints")
+      (t nil))))
+
+;; Evidence fixture: a counted frame (N = 3), a saved x1 around `bl rt_add2` with reload and scrub, and a noreturn trap.
+(def xa-be-a64-w13a-ev-fixture ()
+  (list '(lbl "f") '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32) '(movz 16 3 0) '(stp-off 19 16 29 -2)
+        '(movz 16 7 0) '(stp-off 16 16 29 -4) '(cbz 0 9) '(stur-x 1 29 -32) '(mov-rr 0 19) '(bl "rt_add2")
+        '(mov-rr 2 0) '(ldur-x 1 29 -32) '(movz 16 7 0) '(stur-x 16 29 -32) '(mov-rr 0 1) '(ldur-x 19 29 -16)
+        '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret) '(lbl 9) '(bl "rt_err_type") '(brk 0)))
+
+;; Producer checks on the hand fixture: frame `(N . PEND)`, call origins and the recognized `val` site.
+(def xa-be-a64-w13a-ev-checks ()
+  (let* ((v (xa-air-list-to-vec (xa-be-a64-w13a-ev-fixture)))
+         (ev (xa-be-a64-csp-ev-text v))
+         (want (cat "(csp-v1 3 7 (imap) (def) (use) (calls (11 (call \"rt_add2\") 1) (22 (rt trap) 0))"
+                    " (site 11 (plan (\"x1\" val -32))))")))
+    (if (equal ev want) nil (cat "fixture evidence " ev " != " want))))
+
+;; W13-A selftest: MIR conversion, emission, producer evidence and the AArch64 RA cold-safepoint group; t on success,
+;; else an error naming the first failing check.
+(def xa-be-a64-w13a-csp-selftest ()
+  (let ((e1 (xa-be-a64-w13a-mir-checks)))
+    (if (not (null e1))
+      (error (cat "w13a csp selftest (MIR): " e1))
+      (let ((e2 (xa-be-a64-w13a-emit-checks)))
+        (if (not (null e2))
+          (error (cat "w13a csp selftest (emit): " e2))
+          (let ((e3 (xa-be-a64-w13a-ev-checks)))
+            (if (not (null e3)) (error (cat "w13a csp selftest (evidence): " e3)) t)))))))

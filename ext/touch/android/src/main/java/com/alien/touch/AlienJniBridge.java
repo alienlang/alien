@@ -8,6 +8,10 @@ package com.alien.touch;
  *   nativeStep, nativeProvideMeasures, nativeEmitRecoveryReset, nativeCommit,
  *   nativeReadEffects, nativeAckEffects, nativeAbort, nativeDestroy.
  *
+ * Dev-only AmDevTape gesture replay (absent, like nativeHotReload, from
+ * -DALIEN_TOUCH_RELEASE / -DALIEN_TOUCH_AOT_ONLY libraries):
+ *   nativeTapeStart, nativeTapeStop, nativeTapeCount, nativeTapeReplayReload.
+ *
  * Lifetime contract:
  *   - Every handle returned by nativeCreate() is bound to the creating thread (owner UI thread).
  *   - A valid handle cannot be used from a different thread, even after owner-thread exit.
@@ -203,6 +207,29 @@ public final class AlienJniBridge {
         return adoptResponse(handle, meta, payload, receipts);
     }
 
+    /** Dev-only: checkpoint committed State and record each committed step turn. */
+    public static int startGestureTape(long handle) {
+        return nativeTapeStart(handle);
+    }
+
+    /** Dev-only: stop recording; the tape stays available for replay. */
+    public static int stopGestureTape(long handle) {
+        return nativeTapeStop(handle);
+    }
+
+    /** Dev-only: number of recorded turns, or a negative AM_ERR_* status. */
+    public static int gestureTapeCount(long handle) {
+        return nativeTapeCount(handle);
+    }
+
+    /** Dev-only: replay the recorded tape against new AMBC and stage the final patch. */
+    public static StepResponse hotReloadReplayTape(long handle, byte[] ambc, int flags) {
+        long[] meta = new long[META_LEN];
+        int[] receipts = new int[RECEIPTS_BUF_LEN];
+        byte[] payload = nativeTapeReplayReload(handle, ambc, flags, meta, receipts);
+        return adoptResponse(handle, meta, payload, receipts);
+    }
+
     /* ---------------------------------------------------------------------- */
     /* feat-compact-slab: AmSlabConfig tier enum passed to nativeCreateWithTier */
     /* ---------------------------------------------------------------------- */
@@ -229,6 +256,14 @@ public final class AlienJniBridge {
                                                  long[] outMeta, int[] outReceipts);
     public static native byte[]  nativeHotReloadDiff(long handle, byte[] ambc, byte[] optViewportAmev,
                                                      long[] outMeta, int[] outReceipts);
+    public static native byte[]  nativeHotReloadLive(long handle, byte[] ambc, byte[] optViewportAmev,
+                                                     int flags, long[] outMeta, int[] outReceipts);
+    public static native byte[]  nativeApplyDeltaAmdp(byte[] baseAmbc, byte[] amdp);
+    public static native int     nativeTapeStart(long handle);
+    public static native int     nativeTapeStop(long handle);
+    public static native int     nativeTapeCount(long handle);
+    public static native byte[]  nativeTapeReplayReload(long handle, byte[] ambc, int flags,
+                                                        long[] outMeta, int[] outReceipts);
     public static native byte[]  nativeStep(long handle, byte[] amev, long[] outMeta, int[] outReceipts);
     public static native byte[]  nativeProvideMeasures(long handle, long token, byte[] ammr,
                                                        long[] outMeta, int[] outReceipts);
@@ -255,4 +290,39 @@ public final class AlienJniBridge {
     public static native int     nativeCommittedProfile(long handle);
     public static native boolean nativeIsReleaseBuild();
     public static native boolean nativeHasEmbeddedAot();
+
+    /* Wave 12A: 120 Hz interruptible physics (am_anim) + consumer primitives (am_primitives). */
+    public static native long    nativeAnimStartSpring(long handle, int nodeId, int propKind,
+                                                       int valueFormat, double pos, double vel,
+                                                       double target, double stiffness, double damping);
+    public static native boolean nativeAnimRetargetSpring(long handle, long animHandle, double newTarget);
+    public static native boolean nativeAnimCancel(long handle, long animHandle);
+    public static native int     nativeAnimActiveCount(long handle);
+    public static native int     nativeAnimTick(long handle, int dtUs, int[] outRecords);
+    public static native int     nativeSheetAnchor(int detent, int viewport, int keyboard,
+                                                   int peek, int top);
+
+    /* Wave 13B: Universal monotonic AMBS v2 chunk + gated direct AMBP transport. */
+    public static native int     nativeAmbsAdmitDirect(long handle, byte[] ambp, long[] outEpochSeq);
+    public static native int     nativeAmbsCommitDirect(long handle, long epoch, long seq);
+    public static native int     nativeAmbsFeedChunk(long handle, byte[] chunk, long[] outEpochSeq);
+    public static native byte[]  nativeAmbsTakeCompleted(long handle);
+    public static native int     nativeAmbsCommitCompleted(long handle, long epoch, long seq);
+    public static native void    nativeAmbsAbortInflight(long handle);
+
+    /* Wave 14C: Variable-Height LazyList (AmVarList) & Native Primitives. */
+    public static native int     nativeVarListInit(long handle, int count, int defaultHQ4);
+    public static native int     nativeVarListSetHeightAnchored(long handle, int itemIdx, int newHQ4,
+                                                                int anchorIdx, long oldScrollQ4,
+                                                                long viewportHQ4, long[] outDeltaScroll);
+    public static native int     nativeVarListWindow(long handle, long scrollYQ4, long viewportHQ4,
+                                                     int overscan, long[] outWindow);
+    public static native int     nativeStickyHeader(long[] ids, long[] tops, long[] heights,
+                                                    long scrollYQ4, long[] outPinned);
+    public static native long    nativePullStep(long state, int ev, long dragQ4);
+    public static native long    nativeSheetStep(long state, int ev, long yQ4, long velQ4,
+                                                 long vpHQ4, long kbQ4, long peekQ4, long topQ4,
+                                                 boolean dismiss);
+    public static native long    nativeSwipeStep(long state, int ev, long travelQ4,
+                                                 long rowWQ4, long actionWQ4);
 }

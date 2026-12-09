@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 132 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 138 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -193,13 +193,26 @@ func xaTrdynUnref(ty any) any {
 	}
 }
 
-// Trait of a dyn nominal name: the text after `" dyn:"` up to an optional `|` binding suffix.
+// Trait of a dyn nominal name (`xa-trdyn-nom-name` inverted): after `" dyn:"`, a `|<len>:` prefix gives the trait's
+// byte length; otherwise the trait runs up to an optional `|(...)` binding suffix (a plain trait name holds no `|(`,
+// and a binding list always starts with `(`).
 func xaTrdynNameTrait(nm any) any {
-	bar := stringFind(nm, "|", 5)
-	if (bar < 0) {
-		return alSub(nm, 5, alLen(nm))
+	if ((alLen(nm) > 6) && alEqual(alAt(nm, 5), 124)) {
+		c := stringFind(nm, ":", 6)
+		n := func() any { if (c > 6) { return xaTrKNum(nm, 6, c, 0) }; return -1 }()
+		e := (c + (1 + n))
+		if ((n < 0) || (e > alLen(nm))) {
+			return alSub(nm, 5, alLen(nm))
+		} else {
+			return alSub(nm, (c + 1), e)
+		}
 	} else {
-		return alSub(nm, 5, bar)
+		bar := stringFind(nm, "|(", 5)
+		if (bar < 0) {
+			return alSub(nm, 5, alLen(nm))
+		} else {
+			return alSub(nm, 5, bar)
+		}
 	}
 }
 
@@ -323,9 +336,22 @@ func xaTrdynInsBind(b any, xs any, acc any) any {
 	}
 }
 
-// Nominal struct name of a parsed spec.
+// Nominal struct name of a parsed spec, injective in (trait, bindings): `" dyn:<trait><bindings-key>"` for a plain
+// trait name, else `" dyn:|<len>:<trait><bindings-key>"`. A trait name may hold any bytes, so without the length
+// prefix trait `|tt\|(("a" . i64))|` spelled the nominal of `(dyn (TT (= (A) i64)))` and one dyn type packed or
+// dispatched as the other. The two forms never overlap: only the prefixed one has a `|` right after `" dyn:"`.
 func xaTrdynNomName(tlow any, binds any) any {
-	return alCat(" dyn:", alCat(tlow, xaTrdynBindsKey(binds)))
+	if alTruthy(xaTrdynPlainTraitP(tlow)) {
+		return alCat(" dyn:", alCat(tlow, xaTrdynBindsKey(binds)))
+	} else {
+		return alCat(" dyn:|", alCat(xaTrKlen(tlow), xaTrdynBindsKey(binds)))
+	}
+}
+
+// Tests whether a trait name keeps the readable nominal spelling `xa-trdyn-name-trait` splits back at the first
+// `|(`: non-empty, not `|`-led and holding no `|(` (`a|b` qualifies, `a|(b` does not).
+func xaTrdynPlainTraitP(tlow any) any {
+	return ((alLen(tlow) > 0) && (!(alEqual(alAt(tlow, 0), 124))) && (stringFind(tlow, "|(", 0) < 0))
 }
 
 // The nominal type of a struct name at effect arguments (rendered sets, or bare variable symbols).
@@ -661,6 +687,8 @@ func xaTrdynCollect(stk any, acc any, ctx any) any {
 		return xaTrdynCollect(alTail(stk), acc, ctx)
 	} else if alTruthy(xaTrdynHeadP(alHead(stk), "quote")) {
 		return xaTrdynCollect(alTail(stk), acc, ctx)
+	} else if alTruthy(xaTrdynQqFormP(alHead(stk))) {
+		return xaTrdynCollect(xaTrdynQqHoles(alHead(stk), alTail(stk)), acc, ctx)
 	} else if alTruthy(xaTrdynDynTyP(alHead(stk), ctx)) {
 		return xaTrdynCollect(alTail(stk), alCons(nth(1, alHead(stk)), acc), ctx)
 	} else if alTruthy(xaTrdynPackFormP(alHead(stk))) {
@@ -718,6 +746,22 @@ func xaTrdynPackFormP(x any) any {
 			return (pairp(alTail(x)) && pairp(alTail(alTail(x))) && (alTail(alTail(alTail(x))) == nil))
 		},
 	)
+}
+
+// Tests whether a form is a one-operand `quasiquote` template: its body is data, and only its depth-0 `,` and `,@`
+// holes are code, so a macro emitting `(pack-dyn Trait ,e)` names no trait of the unit that defines the macro.
+func xaTrdynQqFormP(x any) any {
+	return alAnd(
+		xaTrdynHeadP(x, "quasiquote"),
+		func() any {
+			return (pairp(alTail(x)) && (alTail(alTail(x)) == nil))
+		},
+	)
+}
+
+// Pushes the depth-0 hole expressions of a `quasiquote` template onto a walk stack (the template itself is data).
+func xaTrdynQqHoles(x any, rest any) any {
+	return xaAppendFast(xaChkPushQqUnqRaw([]any{alCons(nth(1, x), 0)}, nil), rest)
 }
 
 // Pushes the elements of a list onto a walk stack (a list's tail is never itself treated as a form, so
@@ -876,12 +920,14 @@ func xaTrdynMethodFty(ent any, selft any, binds any, ctx any, sigma any) any {
 }
 
 // Rewrites every `(dyn spec)` of a form to its nominal type and every `(pack-dyn spec e)` to
-// `(pack-dyn <nominal> e)`, quoted data excluded.
+// `(pack-dyn <nominal> e)`, quoted data and quasiquote templates (outside their holes) excluded.
 func xaTrdynRw(x any, ctx any) any {
 	if (pairp(x) == nil) {
 		return x
 	} else if alTruthy(xaTrdynHeadP(x, "quote")) {
 		return x
+	} else if alTruthy(xaTrdynQqFormP(x)) {
+		return []any{alHead(x), xaTrdynRwQq(nth(1, x), 0, ctx)}
 	} else if alTruthy(xaTrdynDynTyP(x, ctx)) {
 		return xaTrdynSpecType(nth(1, x), ctx)
 	} else if alTruthy(xaTrdynPackFormP(x)) {
@@ -903,6 +949,41 @@ func xaTrdynRwElems(xs any, ctx any, acc any) any {
 // Indirection keeping `xa-trdyn-rw` free of non-tail direct self-recursion.
 func xaTrdynRw1(x any, ctx any) any {
 	return xaTrdynRw(x, ctx)
+}
+
+// Rebuilds a quasiquote template at nesting `depth`, rewriting only its depth-0 `,` / `,@` holes as code; nested
+// templates step the depth exactly as `xa-chk-push-qq-unq-raw` does, and `__xa_vec_lit` elements stay elements.
+func xaTrdynRwQq(x any, depth any, ctx any) any {
+	if (pairp(x) == nil) {
+		return x
+	} else if ((alTruthy(xaTrdynHeadP(x, "unquote")) || alTruthy(xaTrdynHeadP(x, "unquote-splicing"))) &&
+		pairp(alTail(x)) &&
+		(alTail(alTail(x)) == nil)) {
+		return []any{
+			alHead(x),
+			func() any { if alEqual(depth, 0) { return xaTrdynRw1(nth(1, x), ctx) }; return xaTrdynRwQq1(nth(1, x), (depth - 1), ctx) }(),
+		}
+	} else if alTruthy(xaTrdynQqFormP(x)) {
+		return []any{alHead(x), xaTrdynRwQq1(nth(1, x), (depth + 1), ctx)}
+	} else if alTruthy(xaTrdynHeadP(x, "__xa_vec_lit")) {
+		return alCons(alHead(x), xaTrdynRwQqElems(alTail(x), depth, ctx, nil))
+	} else {
+		return alCons(xaTrdynRwQq1(alHead(x), depth, ctx), xaTrdynRwQq1(alTail(x), depth, ctx))
+	}
+}
+
+// Rebuilds each element of a quasiquoted `__xa_vec_lit` element list, keeping a dotted tail as written.
+func xaTrdynRwQqElems(xs any, depth any, ctx any, acc any) any {
+	if pairp(xs) {
+		return xaTrdynRwQqElems(alTail(xs), depth, ctx, alCons(xaTrdynRwQq1(alHead(xs), depth, ctx), acc))
+	} else {
+		return xaRevPrepend(acc, xs)
+	}
+}
+
+// Indirection keeping `xa-trdyn-rw-qq` free of non-tail direct self-recursion.
+func xaTrdynRwQq1(x any, depth any, ctx any) any {
+	return xaTrdynRwQq(x, depth, ctx)
 }
 
 // Pass A entry (Section 4.2): checks object safety for every trait a dyn type or pack-dyn names, prepends one
@@ -1197,7 +1278,7 @@ func xaTrdynChkPackBinds(binds any, tlow any, c any, tdisp any, cshow any, spec 
 		return true
 	} else {
 		ident := xaTrTyIdent(c)
-		ab := func() any { if (ident == nil) { return nil }; return xaAvlGet(alCat("ab:", alCat(tlow, alCat("|", ident))), ctx) }()
+		ab := func() any { if (ident == nil) { return nil }; return xaAvlGet(alCat("ab:", xaTrK2(tlow, ident)), ctx) }()
 		hit0 := func() any { if (ab == nil) { return nil }; return xaTrdynBindOf(alHead(alHead(binds)), alTail(ab)) }()
 		hit := func() any { if alTruthy(hit0) { return hit0 }; return xaTrdynProjBind(alHead(alHead(binds)), c, ctx) }()
 		want := alTail(alHead(binds))
@@ -1238,9 +1319,17 @@ func xaTrdynProjBind(aname any, c any, ctx any) any {
 	}
 }
 
-// Name of the thunk serving one slot of a pack of receiver type `c`.
-func xaTrdynThunkName(tlow any, comp any, m any) any {
-	return alCat("__xat_dyn_", alCat(xaTrZenc(tlow), alCat("_", alCat(xaTrZenc(comp), alCat("_", xaTrZenc(xaTrBaseName(m)))))))
+// Name of the thunk serving slot method `m` of trait `tlow` in a pack of receiver component `comp` into nominal `nm`.
+// The thunk's first parameter has the nominal's type, so the name keys on it: the plain nominal of `tlow` keeps
+// `__xat_dyn_<t>_<c>_<m>`, and any other one (a subtrait's, or one binding associated types) is prefixed as
+// `__xat_dyn__<nominal>_<t>_<c>_<m>`. z-encoded components hold no `_` and are never empty, so the forms never meet.
+func xaTrdynThunkName(nm any, tlow any, comp any, m any) any {
+	tail := alCat(xaTrZenc(tlow), alCat("_", alCat(xaTrZenc(comp), alCat("_", xaTrZenc(xaTrBaseName(m))))))
+	if alEqual(nm, xaTrdynNomName(tlow, nil)) {
+		return alCat("__xat_dyn_", tail)
+	} else {
+		return alCat("__xat_dyn__", alCat(xaTrZenc(alSub(nm, 5, alLen(nm))), alCat("_", tail)))
+	}
 }
 
 // Typed thunk parameters `((p1 A1) ...)`.
@@ -1256,15 +1345,25 @@ func xaTrdynThunkPs(tys any, i any, acc any) any {
 	}
 }
 
-// Builds (once per unit) and rewrites the thunk of one slot: a private `def-` taking the dyn value and the
-// method's other parameters, declaring only the method's own effects under the receiver's impl, and calling the
-// receiver's impl through a `__xa_dynself` read of slot 1. Returns `(name . state)`.
+// Builds (once per unit and nominal) and rewrites the thunk of one slot: a private `def-` taking the dyn value and
+// the method's other parameters, declaring only the method's own effects under the receiver's impl, and calling the
+// receiver's impl through a `__xa_dynself` read of slot 1. A receiver the naming contract cannot spell (`xa-tr-ty-comp`
+// nil) is refused with `xa-tr-rw-bmethod`'s diagnostic instead of reaching the name encoder. `dth:<name>` records the
+// canonical key (`xa-tr-ty-key`) of the receiver the thunk was built for: two receivers whose components meet (a `_`
+// join, or a printed-form argument against a type name) would otherwise share one thunk, which calls the first
+// receiver's impl on the second one's value, so a different key fails closed as in `xa-tr-enqueue`. Returns
+// `(name . state)`.
 func xaTrdynThunk(ent any, c any, dt any, nm any, binds any, ctx any, st any) any {
 	comp := xaTrmpTupleComp([]any{c}, nil)
-	name := xaTrdynThunkName(alHead(ent), comp, nth(0, alTail(ent)))
+	_c := func() any { if (comp == nil) { return func() any { panic(alCat("Type error: type ", alCat(xaTrTyShow(xaTrdynUnmark(c)), alCat(" cannot instantiate trait ", xaTrTraitDisp(alHead(ent), ctx))))) }() }; return true }()
+	name := xaTrdynThunkName(nm, alHead(ent), comp, nth(0, alTail(ent)))
 	key := alCat("dth:", name)
-	if alTruthy(xaSbHasP(key, nth(0, st))) {
+	okey := xaTrTyKey(c)
+	prev := xaAvlGet(key, nth(0, st))
+	if ((!(prev == nil)) && alEqual(alTail(prev), okey)) {
 		return alCons(name, st)
+	} else if (!(prev == nil)) {
+		panic(alCat("Impl error: pack-dyn receivers ", alCat(alTail(prev), alCat(" and ", alCat(okey, alCat(" both generate ", alCat(name, "; rename one so the generated names stay distinct")))))))
 	} else {
 		trec := xaTrmpTrec(alHead(ent), ctx)
 		sigma := xaTrefMkSigma(xaTrefTrecEps(trec), xaTrefInstEffs(alHead(ent), []any{c}, ctx, 0), nil)
@@ -1288,7 +1387,7 @@ func xaTrdynThunk(ent any, c any, dt any, nm any, binds any, ctx any, st any) an
 			xaAvlPut(
 				" ?dynths",
 				alCons(nth(0, r), func() any { if (old == nil) { return nil }; return alTail(old) }()),
-				xaAvlPut(key, true, s0),
+				xaAvlPut(key, okey, s0),
 			),
 			nth(1, nth(1, r)),
 			nth(2, nth(1, r)),
@@ -1399,7 +1498,7 @@ func xaTrdynFreeImplsP(tls any, head any, ctx any) any {
 	if (tls == nil) {
 		return true
 	} else {
-		pr := xaAvlGet(alCat("p:", alCat(alHead(tls), alCat("|", head))), ctx)
+		pr := xaAvlGet(alCat("p:", xaTrK2(alHead(tls), head)), ctx)
 		return alAnd(
 			pr,
 			func() any {
@@ -1488,7 +1587,7 @@ func xaTrdynDispTy(dty any, tlow any, tps any, ctx any) any {
 			(xaTrAbsP(tps) == nil) &&
 			alTruthy(xaTrTyOpenP(dty, tps)) &&
 			(!(xaTrTyHead(dty) == nil))) {
-			return xaAvlGet(alCat("p:", alCat(tlow, alCat("|", xaTrTyHead(dty)))), ctx)
+			return xaAvlGet(alCat("p:", xaTrK2(tlow, xaTrTyHead(dty))), ctx)
 		} else {
 			return nil
 		}

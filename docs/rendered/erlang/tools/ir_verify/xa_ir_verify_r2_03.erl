@@ -53,7 +53,7 @@ xav_cd_clr_ptr60(Cd, Mask) ->
 %% so they stay tracked as addresses until overwritten with a non-address, and monotone joins preserve one-arm paths.
 % -spec xav_amir_fixed_adr_mask(xai_fp_map()) -> integer().
 xav_amir_fixed_adr_mask(Fpm) ->
-    case (al_len(Fpm) =:= 0) of
+    case al_truthy(xav_fpm_bare_p(Fpm)) of
         true -> 12336;
         false ->
             Nhr = al_map_get_or(Fpm, 39, 0),
@@ -72,7 +72,7 @@ end))
 % -spec xav_amir_adr_reg_p(integer(), integer(), integer(), xai_fp_map(), integer()) -> boolean().
 xav_amir_adr_reg_p(R, Amask, Aux, Fpm, Cd) ->
     B = xav_bitm(R),
-    case (al_len(Fpm) =:= 0) of
+    case al_truthy(xav_fpm_bare_p(Fpm)) of
         true -> (not (((12336 bor (Amask bor (((Aux bsr 32) band 65535) bor xav_cd_adr(Cd)))) band B) =:= 0));
         false ->
             ((not (((xav_amir_fixed_adr_mask(Fpm) bor (Amask bor (((Aux bsr 32) band 65535) bor xav_cd_adr(Cd)))) band B) =:= 0)) orelse
@@ -101,7 +101,7 @@ xav_amir_adr_any_p(Mask, Amask, Aux, Fpm, Cd, R) ->
     case (Mask =:= 0) of
         true -> nil;
         false ->
-            EmptyP = (al_len(Fpm) =:= 0),
+            EmptyP = xav_fpm_bare_p(Fpm),
             FastMask = (case al_truthy(EmptyP) of
     true -> 12336;
     false -> xav_amir_fixed_adr_mask(Fpm)
@@ -268,7 +268,8 @@ xav_amir_adr_cd_load(Ins, Op, St, Cd, Wmask) ->
                 135 -> 4;
                 _ -> 8
             end,
-            case ((al_len(Fpm) > 0) andalso al_truthy(xav_amir_tcb_any_word_p(xav_i2(Ins), xav_i3(Ins), W, Fpm))) of
+            case ((not al_truthy(xav_fpm_bare_p(Fpm))) andalso
+                al_truthy(xav_amir_tcb_any_word_p(xav_i2(Ins), xav_i3(Ins), W, Fpm))) of
                 true -> ((Cd band (Clr bxor -1)) bor al_wrap(((Wmask band 65487) bsl 21)));
                 false -> case ((Cd band Clr) =:= 0) of
                     true -> Cd;
@@ -386,7 +387,7 @@ xav_amir_adr_cd_rmw(Ins, Op, St, Cd, Wmask) ->
                         end
                 end
         end;
-        false -> case (al_truthy(xav_cd_k59_p(Cd)) andalso (al_len(Fpm) > 0)) of
+        false -> case (al_truthy(xav_cd_k59_p(Cd)) andalso (not al_truthy(xav_fpm_bare_p(Fpm)))) of
             true -> xav_amir_tcb_any_word_p(Base, Off, 8, Fpm);
             false -> nil
         end
@@ -401,7 +402,7 @@ xav_amir_adr_cd_rmw(Ins, Op, St, Cd, Wmask) ->
         false -> 0
     end,
     SetK59 = case ((not al_truthy(xav_cd_k59_p(Cd))) andalso
-        (al_len(Fpm) > 0) andalso
+        (not al_truthy(xav_fpm_bare_p(Fpm))) andalso
         al_truthy(xav_amir_tcb_any_word_p(Base, Off, 8, Fpm)) andalso
         al_truthy(xav_amir_adr_taint_src_p(Src, Rsp, Framed, Amask, Aux, Nfx, Fpm, Cd))) of
         true -> 36028797018963968;
@@ -570,7 +571,7 @@ xav_amir_adr_cd_xmm_ld(Ins, Op, St, Cd) ->
     end,
     case (al_truthy(xav_amir_adr_xmm_ld_be_p(Be, xav_i3(Ins), W, Framed, Rslots)) orelse
         (al_truthy(xav_cd_k59_p(Cd)) andalso
-            (al_len(Fpm) > 0) andalso
+            (not al_truthy(xav_fpm_bare_p(Fpm))) andalso
             al_truthy(xav_amir_tcb_any_word_p(xav_i2(Ins), xav_i3(Ins), W, Fpm)))) of
         true -> (Cd bor 9007199254740992);
         false -> Cd
@@ -612,9 +613,9 @@ xav_amir_adr_cd_fast(Ins, PrevIns, Op, Mkind, Base, St, Cd0, Fpm, Amask, Aux, Rm
 xav_amir_adr_cd_step(Ins, PrevIns, St, Cd, Rw, CodeLbls) ->
     Op = al_car(Ins),
     case Op of
-        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 9; AlCase_1 =:= 10; AlCase_1 =:= 13; AlCase_1 =:= 18; AlCase_1 =:= 20; AlCase_1 =:= 21; AlCase_1 =:= 22; AlCase_1 =:= 28; AlCase_1 =:= 41; AlCase_1 =:= 43; AlCase_1 =:= 45; AlCase_1 =:= 46; AlCase_1 =:= 47; AlCase_1 =:= 48; AlCase_1 =:= 49; AlCase_1 =:= 50; AlCase_1 =:= 51; AlCase_1 =:= 59; AlCase_1 =:= 60; AlCase_1 =:= 75; AlCase_1 =:= 82; AlCase_1 =:= 83; AlCase_1 =:= 85; AlCase_1 =:= 86; AlCase_1 =:= 87; AlCase_1 =:= 88; AlCase_1 =:= 89; AlCase_1 =:= 90; AlCase_1 =:= 91; AlCase_1 =:= 94; AlCase_1 =:= 99; AlCase_1 =:= 100; AlCase_1 =:= 101; AlCase_1 =:= 102; AlCase_1 =:= 105; AlCase_1 =:= 108; AlCase_1 =:= 109; AlCase_1 =:= 110; AlCase_1 =:= 112; AlCase_1 =:= 113; AlCase_1 =:= 116; AlCase_1 =:= 117; AlCase_1 =:= 118; AlCase_1 =:= 119; AlCase_1 =:= 123; AlCase_1 =:= 124; AlCase_1 =:= 125; AlCase_1 =:= 129; AlCase_1 =:= 130; AlCase_1 =:= 131; AlCase_1 =:= 133; AlCase_1 =:= 142; AlCase_1 =:= 150; AlCase_1 =:= 152; AlCase_1 =:= 153; AlCase_1 =:= 154; AlCase_1 =:= 155; AlCase_1 =:= 156; AlCase_1 =:= 157; AlCase_1 =:= 158; AlCase_1 =:= 159; AlCase_1 =:= 160; AlCase_1 =:= 161; AlCase_1 =:= 162; AlCase_1 =:= 164; AlCase_1 =:= 165; AlCase_1 =:= 166; AlCase_1 =:= 167; AlCase_1 =:= 168; AlCase_1 =:= 169; AlCase_1 =:= 170; AlCase_1 =:= 172; AlCase_1 =:= 173; AlCase_1 =:= 174; AlCase_1 =:= 175; AlCase_1 =:= 176; AlCase_1 =:= 178; AlCase_1 =:= 179; AlCase_1 =:= 180; AlCase_1 =:= 181; AlCase_1 =:= 184; AlCase_1 =:= 185; AlCase_1 =:= 186; AlCase_1 =:= 188; AlCase_1 =:= 190; AlCase_1 =:= 191 -> Cd;
+        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 9; AlCase_1 =:= 10; AlCase_1 =:= 13; AlCase_1 =:= 18; AlCase_1 =:= 20; AlCase_1 =:= 21; AlCase_1 =:= 22; AlCase_1 =:= 28; AlCase_1 =:= 41; AlCase_1 =:= 43; AlCase_1 =:= 45; AlCase_1 =:= 46; AlCase_1 =:= 47; AlCase_1 =:= 48; AlCase_1 =:= 49; AlCase_1 =:= 50; AlCase_1 =:= 51; AlCase_1 =:= 59; AlCase_1 =:= 60; AlCase_1 =:= 75; AlCase_1 =:= 82; AlCase_1 =:= 83; AlCase_1 =:= 85; AlCase_1 =:= 86; AlCase_1 =:= 87; AlCase_1 =:= 88; AlCase_1 =:= 89; AlCase_1 =:= 90; AlCase_1 =:= 91; AlCase_1 =:= 94; AlCase_1 =:= 99; AlCase_1 =:= 100; AlCase_1 =:= 101; AlCase_1 =:= 102; AlCase_1 =:= 105; AlCase_1 =:= 108; AlCase_1 =:= 109; AlCase_1 =:= 110; AlCase_1 =:= 112; AlCase_1 =:= 113; AlCase_1 =:= 116; AlCase_1 =:= 117; AlCase_1 =:= 118; AlCase_1 =:= 119; AlCase_1 =:= 123; AlCase_1 =:= 124; AlCase_1 =:= 125; AlCase_1 =:= 129; AlCase_1 =:= 130; AlCase_1 =:= 131; AlCase_1 =:= 133; AlCase_1 =:= 142; AlCase_1 =:= 150; AlCase_1 =:= 152; AlCase_1 =:= 153; AlCase_1 =:= 154; AlCase_1 =:= 155; AlCase_1 =:= 156; AlCase_1 =:= 157; AlCase_1 =:= 158; AlCase_1 =:= 159; AlCase_1 =:= 160; AlCase_1 =:= 161; AlCase_1 =:= 162; AlCase_1 =:= 164; AlCase_1 =:= 165; AlCase_1 =:= 166; AlCase_1 =:= 167; AlCase_1 =:= 168; AlCase_1 =:= 169; AlCase_1 =:= 170; AlCase_1 =:= 172; AlCase_1 =:= 173; AlCase_1 =:= 174; AlCase_1 =:= 175; AlCase_1 =:= 176; AlCase_1 =:= 178; AlCase_1 =:= 179; AlCase_1 =:= 180; AlCase_1 =:= 181; AlCase_1 =:= 184; AlCase_1 =:= 185; AlCase_1 =:= 186; AlCase_1 =:= 188; AlCase_1 =:= 190; AlCase_1 =:= 191; AlCase_1 =:= 239; AlCase_1 =:= 240; AlCase_1 =:= 241; AlCase_1 =:= 242 -> Cd;
         AlCase_2 when AlCase_2 =:= 3; AlCase_2 =:= 39; AlCase_2 =:= 136; AlCase_2 =:= 144 -> Fpm = al_at(St, 10),
-        case ((al_len(Fpm) =:= 0) orelse al_truthy(xav_cd_k59_p(Cd))) of
+        case (al_truthy(xav_fpm_bare_p(Fpm)) orelse al_truthy(xav_cd_k59_p(Cd))) of
             true -> Cd;
             false -> case (al_truthy(xav_amir_tcb_any_word_p(
                     xav_i1(Ins),
@@ -797,7 +798,7 @@ end);
         AlCase_11 when AlCase_11 =:= 96; AlCase_11 =:= 98; AlCase_11 =:= 107; AlCase_11 =:= 115; AlCase_11 =:= 122; AlCase_11 =:= 128; AlCase_11 =:= 151 -> Fpm_4 = al_at(St, 10),
         case (al_truthy(xav_cd_k57_p(Cd)) andalso
             (not al_truthy(xav_cd_k59_p(Cd))) andalso
-            (al_len(Fpm_4) > 0) andalso
+            (not al_truthy(xav_fpm_bare_p(Fpm_4))) andalso
             al_truthy(xav_amir_tcb_any_word_p(xav_i1(Ins), xav_i2(Ins), 1, Fpm_4))) of
             true -> (Cd bor 36028797018963968);
             false -> Cd
@@ -2319,12 +2320,6 @@ al_map_get_or(M, K, D) when is_map(M) ->
         error -> D
     end;
 al_map_get_or(_, _, _) -> erlang:error(badarg).
-
-al_len(nil) -> 0;
-al_len({al_vec, L}) -> length(L);
-al_len(M) when is_map(M) -> map_size(M);
-al_len(L) when is_list(L) -> length(L);
-al_len(B) when is_binary(B) -> byte_size(B).
 
 al_car([H | _]) -> H;
 al_car(_) -> nil.

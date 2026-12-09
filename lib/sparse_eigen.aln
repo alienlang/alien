@@ -402,16 +402,37 @@
           (lin-comb q y acc (fx+ j 1) m)
           (lin-comb q y (f64-vec-axpy yj (vec-ref q j) acc) (fx+ j 1) m)))))
 
-  ;; Re-orthonormalizes k vectors via two-pass MGS so ||V^T V - I||_inf < 1e-14.
+  ;; Orthonormalizes one vector against out[0..i) with scale-safe pre-normalization (subnormal/huge/zero-safe)
+  ;; and a selective 3rd MGS pass on near-collinear norm drop so ||V^T V - I||_inf < 1e-14.
+  (def- reortho-one ((out (vec f64-vec)) (v f64-vec) (i i64) (n i64)) -> f64-vec
+    (let ((nrm0 (norm2 v)))
+      (if (or (f64= nrm0 0.0) (not (amd/sparse-finite-p nrm0)))
+        (find-basis-ortho out i n 0)
+        (let* (((w0 !f64-vec) (if (f64> (absf (f64- nrm0 1.0)) 1.0e-12)
+                                (vec-normalize-inplace (f64-vec-scale v 1.0) nrm0 n)
+                                (f64-vec-scale v 1.0)))
+               ((w1 !f64-vec) (mgs-pass out w0 0 i))
+               (nrm1 (norm2-uniq w1)))
+          (if (or (not (amd/sparse-finite-p nrm1)) (not (f64> nrm1 1.0e-14)))
+            (find-basis-ortho out i n 0)
+            (let* (((w2 !f64-vec) (mgs-pass out w1 0 i))
+                   (nrm2 (norm2-uniq w2)))
+              (cond
+                ((or (not (amd/sparse-finite-p nrm2)) (not (f64> nrm2 1.0e-14)))
+                 (find-basis-ortho out i n 0))
+                ((f64< nrm2 (f64* 0.7071067811865476 nrm1))
+                 (let* (((w3 !f64-vec) (mgs-pass out w2 0 i))
+                        (nrm3 (norm2-uniq w3)))
+                   (if (and (amd/sparse-finite-p nrm3) (f64> nrm3 1.0e-14))
+                     (vec-normalize-inplace w3 nrm3 n)
+                     (find-basis-ortho out i n 0))))
+                (t (vec-normalize-inplace w2 nrm2 n)))))))))
+
+  ;; Re-orthonormalizes k vectors via scale-safe MGS so ||V^T V - I||_inf < 1e-14.
   (def- reortho-vecs ((vs (vec f64-vec)) (out (vec f64-vec)) (i i64) (k i64) (n i64)) -> (vec f64-vec)
     (if (fx>= i k)
       out
-      (let* (((w0 !f64-vec) (f64-vec-scale (vec-ref vs i) 1.0))
-             ((w1 !f64-vec) (mgs-pass out w0 0 i))
-             ((w2 !f64-vec) (mgs-pass out w1 0 i))
-             (nrm (norm2-uniq w2))
-             (vi (if (f64> nrm 1.0e-12) (f64-vec-scale w2 (f64/ 1.0 nrm)) (find-basis-ortho out i n 0))))
-        (reortho-vecs vs (vec-set out i vi) (fx+ i 1) k n))))
+      (reortho-vecs vs (vec-set out i (reortho-one out (vec-ref vs i) i n)) (fx+ i 1) k n)))
 
   ;; ---------------------------------------------------------------------------
   ;; Small Symmetric Eigensolver (Householder Tridiagonalization + Implicit QL)
@@ -597,8 +618,7 @@
            ((not (amd/sparse-finite-p amax)) (res/Err "sparse_eigen: non-finite projected matrix"))
            ((f64= amax 0.0) (res/Ok (cons (f64-vec-make m 0.0) (make-eye-cols m 0 nil))))
            (t
-            (let* ((inv (f64/ 1.0 amax))
-                   (sc-rows (mat-rows-scale arows inv 0 m))
+            (let* ((sc-rows (if (f64> amax 1.0e-300) (mat-rows-scale arows (f64/ 1.0 amax) 0 m) (mat-rows-div arows amax 0 m)))
                    (v-init (make-col-vec m (f64-vec-make m 0.0) nil)))
               (match (small-sym-tridiag sc-rows v-init (f64-vec-make m 0.0) (f64-vec-make m 0.0) 0 m)
                 ((res/Err e) (res/Err e))
@@ -737,7 +757,9 @@
         ((f64= bmax 0.0) (res/Ok (vec (f64-vec-make m 0.0) (make-eye-cols m 0 nil) (make-eye-cols m 0 nil))))
         (t
          (let* ((mm (fx* m m))
-                ((wf !f64-vec) (flat-scale-cols bcols (f64/ 1.0 bmax) (f64-vec-make mm 0.0) 0 m))
+                ((wf !f64-vec) (if (f64> bmax 1.0e-300)
+                                 (flat-scale-cols bcols (f64/ 1.0 bmax) (f64-vec-make mm 0.0) 0 m)
+                                 (flat-div-cols bcols bmax (f64-vec-make mm 0.0) 0 m)))
                 (conv (jac-p wf (flat-eye (f64-vec-make mm 0.0) 0 m) (f64-vec-make m 0.0) (f64-vec-make m 0.0)
                              (f64-vec-make m 0.0) (f64-vec-make m 0.0) (f64-vec-make m 0.0) (f64-vec-make m 0.0)
                              0 m nil 0))
@@ -782,13 +804,13 @@
                (beta0 (norm2-uniq w1))
                (tr-j (f64-vec-set tr0 j alpha))
                (t1 (vec-set trows j tr-j))
-               (deflate (or (f64= beta0 0.0) (not (f64> beta0 (f64* 1.0e-14 w-nrm0))))))
+               (deflate (deflated-p beta0 w-nrm0)))
           (if (fx= j (fx- m 1))
             (let* ((beta (if deflate 0.0 beta0))
-                   (qm (if deflate (rand-unit-ortho q m n seed 8) (vec-scale-inplace w1 (f64/ 1.0 beta) 0 n))))
+                   (qm (if deflate (rand-unit-ortho q m n seed 8) (vec-normalize-inplace w1 beta n))))
               (res/Ok (vec q t1 beta qm (fx+ mv 1) (lcg-step seed))))
             (let* ((beta (if deflate 0.0 beta0))
-                   (qnext (if deflate (rand-unit-ortho q (fx+ j 1) n seed 8) (vec-scale-inplace w1 (f64/ 1.0 beta) 0 n)))
+                   (qnext (if deflate (rand-unit-ortho q (fx+ j 1) n seed 8) (vec-normalize-inplace w1 beta n)))
                    (j1 (fx+ j 1))
                    (t2 (vec-set (vec-set t1 j (f64-vec-set (vec-ref t1 j) j1 beta))
                                 j1 (f64-vec-set (vec-ref t1 j1) j beta))))
@@ -815,10 +837,18 @@
       (let* ((th (f64-vec-ref vals i))
              (r (absf (f64* beta (f64-vec-ref (vec-ref ycols i) m1))))
              (at (absf th))
-             (sc (if (f64> at (f64* 1.0e-12 scale)) at (f64* 1.0e-12 scale)))
-             (b0 (f64* tol sc))
-             (bnd (if (f64> abs-floor b0) abs-floor b0))
-             (ok (or (and (f64= scale 0.0) (f64= r 0.0)) (not (f64> r bnd)))))
+             (ok (cond
+                   ((and (f64= scale 0.0) (f64= r 0.0)) t)
+                   ((f64> scale 1.0e-290)
+                    (let* ((sc (if (f64> at (f64* 1.0e-12 scale)) at (f64* 1.0e-12 scale)))
+                           (b0 (f64* tol sc))
+                           (bnd (if (f64> abs-floor b0) abs-floor b0)))
+                      (not (f64> r bnd))))
+                   (t (let* ((ar (f64/ at scale))
+                             (sc (if (f64> ar 1.0e-12) ar 1.0e-12))
+                             (b0 (f64* tol sc))
+                             (bnd (if (f64> 1.0e-13 b0) 1.0e-13 b0)))
+                        (not (f64> (f64/ r scale) bnd)))))))
         (count-ritz-conv vals ycols beta (fx+ i 1) k m1 tol scale abs-floor (if ok (fx+ cnt 1) cnt)))))
 
   ;; Fixed inputs of one thick restart: old basis, sorted Ritz values and vectors, residual beta and sizes.
@@ -936,10 +966,17 @@
       t
       (let* ((r (f64-vec-ref resv i))
              (av (absf (f64-vec-ref vals i)))
-             (b0 (f64* tol av))
-             (b1 (f64* 1.0e-13 anorm))
-             (bnd (if (f64> b1 b0) b1 b0)))
-        (if (or (not (amd/sparse-finite-p r)) (f64> r bnd))
+             (bad (cond
+                    ((not (amd/sparse-finite-p r)) t)
+                    ((or (f64= anorm 0.0) (f64> anorm 1.0e-290))
+                     (let* ((b0 (f64* tol av))
+                            (b1 (f64* 1.0e-13 anorm))
+                            (bnd (if (f64> b1 b0) b1 b0)))
+                       (f64> r bnd)))
+                    (t (let* ((b0 (f64* tol (f64/ av anorm)))
+                              (bnd (if (f64> 1.0e-13 b0) 1.0e-13 b0)))
+                         (f64> (f64/ r anorm) bnd))))))
+        (if bad
           nil
           (all-true-res-ok vals resv (fx+ i 1) k tol anorm)))))
 
@@ -1015,7 +1052,7 @@
            (cand (make-sparseeigresult (at fin 0) (at fin 1) (at fin 2) mv k)))
       (match lu-opt
         ((res/None) cand)
-        ((res/Some fac) (if si-p (si-polish-subspace a fac cand k n sigma tol anorm 6) cand)))))
+        ((res/Some fac) (if si-p (si-polish-subspace a fac cand k n sigma tol anorm 24) cand)))))
 
   ;; Computes k raw Ritz vectors v_i = Q * y_i for i = 0..k-1.
   (def- build-ritz-k ((q (vec f64-vec)) (ycols (vec f64-vec)) (out (vec f64-vec))
@@ -1161,22 +1198,34 @@
                            ((res/Ok sym-p)
                             (if (not sym-p)
                               (res/Err "sparse_eigen: eigsh requires a symmetric matrix")
-                              (let ((si-p (eq which 'si)))
+                              (let* ((si-p (eq which 'si))
+                                     (ps0 (matrix-prescale a))
+                                     (use-ps (and (not (f64= (car ps0) 1.0))
+                                                  (or (not si-p) (and (f64> (car ps0) 1.0) (amd/sparse-finite-p (f64* sigma (car ps0)))))))
+                                     (sc (if use-ps (car ps0) 1.0))
+                                     (inv-sc (if use-ps (cdr ps0) 1.0))
+                                     (a-work (if use-ps
+                                               (sp/make-csrmatrix n n (sp/csrmatrix-indptr a) (sp/csrmatrix-indices a)
+                                                                  (f64-vec-scale (sp/csrmatrix-data a) sc))
+                                               a))
+                                     (sig-work (if use-ps (f64* sigma sc) sigma)))
                                 (match (if si-p
-                                         (match (build-si-factor a sigma lim)
+                                         (match (build-si-factor a-work sig-work lim)
                                            ((res/Err e) (res/Err e))
                                            ((res/Ok fac) (res/Ok (res/Some fac))))
                                          (res/Ok (res/None)))
                                   ((res/Err e) (res/Err e))
                                   ((res/Ok lu-opt)
-                                   (let* ((anorm (csr-inf-norm a))
+                                   (let* ((anorm (csr-inf-norm a-work))
                                           (maxw (amd/sparse-to-i64 (amd/sparsedirectlimits-max-work lim)))
                                           (q0 (make-col-vec ncv (f64-vec-make 0 0.0) nil))
                                           (v0 (rand-unit-ortho q0 0 n (validopts-seed vo) 8))
                                           (t0 (make-col-vec ncv (f64-vec-make ncv 0.0) nil)))
-                                     (lanczos-cycles (build-spop a) lu-opt (vec-set q0 0 v0) t0 0 kv ncv n mode si-p sigma
-                                                     (validopts-tol vo) anorm 0 (validopts-maxiter vo)
-                                                     (lcg-step (validopts-seed vo)) 0 0 maxw))))))))))))))))))))))
+                                     (unscale-eig-result
+                                       (lanczos-cycles (build-spop a-work) lu-opt (vec-set q0 0 v0) t0 0 kv ncv n mode si-p sig-work
+                                                       (validopts-tol vo) anorm 0 (validopts-maxiter vo)
+                                                       (lcg-step (validopts-seed vo)) 0 0 maxw)
+                                       inv-sc))))))))))))))))))))))
 
   ;; Computes k eigenpairs ('la, 'sa, or 'lm) of symmetric sparse matrix A with default options and limits.
   (def sparse-eigsh ((a sp/CsrMatrix) (k int) (which sym)) -> (res/Result SparseEigResult str)
@@ -1208,9 +1257,9 @@
                ((w0 !f64-vec) (sub-row-couplings u bcj av 0 j))
                ((w1 !f64-vec) (mgs-dgks u w0 j))
                (a0 (norm2-uniq w1))
-               (defl-u (or (f64= a0 0.0) (not (f64> a0 (f64* 1.0e-14 av-nrm)))))
+               (defl-u (deflated-p a0 av-nrm))
                (alpha (if defl-u 0.0 a0))
-               (uj (if defl-u (rand-unit-ortho u j m seed 8) (vec-scale-inplace w1 (f64/ 1.0 alpha) 0 m)))
+               (uj (if defl-u (rand-unit-ortho u j m seed 8) (vec-normalize-inplace w1 alpha m)))
                (u1 (vec-set u j uj))
                (bc1 (vec-set bcols j (f64-vec-set bcj j alpha)))
                ((atu !f64-vec) (fast-spmv atr uj))
@@ -1220,13 +1269,13 @@
             (let* (((r0 !f64-vec) (f64-vec-axpy (f64- 0.0 alpha) vj atu))
                    ((r1 !f64-vec) (mgs-dgks v r0 (fx+ j 1)))
                    (b0 (norm2-uniq r1))
-                   (defl-v (or (f64= b0 0.0) (not (f64> b0 (f64* 1.0e-14 atu-nrm)))))
+                   (defl-v (deflated-p b0 atu-nrm))
                    (beta (if defl-v 0.0 b0))
                    (seed1 (lcg-step seed)))
               (if (fx= j (fx- ncv 1))
-                (let ((fvec (if defl-v (rand-unit-ortho v ncv n seed1 8) (vec-scale-inplace r1 (f64/ 1.0 beta) 0 n))))
+                (let ((fvec (if defl-v (rand-unit-ortho v ncv n seed1 8) (vec-normalize-inplace r1 beta n))))
                   (res/Ok (vec u1 v bc1 beta fvec (fx+ mv 2) (lcg-step seed1))))
-                (let* ((vnext (if defl-v (rand-unit-ortho v (fx+ j 1) n seed1 8) (vec-scale-inplace r1 (f64/ 1.0 beta) 0 n)))
+                (let* ((vnext (if defl-v (rand-unit-ortho v (fx+ j 1) n seed1 8) (vec-normalize-inplace r1 beta n)))
                        (j1 (fx+ j 1))
                        (bc2 (vec-set bc1 j1 (f64-vec-set (vec-ref bc1 j1) j beta))))
                   (gkl-extend a atr u1 (vec-set v j1 vnext) bc2 j1 ncv m n (lcg-step seed1) (fx+ mv 2))))))))))
@@ -1238,8 +1287,14 @@
       cnt
       (let* ((si (f64-vec-ref s i))
              (r (absf (f64* beta (f64-vec-ref (vec-ref pcols i) ncv1))))
-             (sc (if (f64> si (f64* 1.0e-12 smax)) si (f64* 1.0e-12 smax)))
-             (ok (or (and (f64= smax 0.0) (f64= r 0.0)) (not (f64> r (f64* tol sc))))))
+             (ok (cond
+                   ((and (f64= smax 0.0) (f64= r 0.0)) t)
+                   ((f64> smax 1.0e-290)
+                    (let ((sc (if (f64> si (f64* 1.0e-12 smax)) si (f64* 1.0e-12 smax))))
+                      (not (f64> r (f64* tol sc)))))
+                   (t (let* ((sr (f64/ si smax))
+                             (sc (if (f64> sr 1.0e-12) sr 1.0e-12)))
+                        (not (f64> (f64/ r smax) (f64* tol sc))))))))
         (count-svd-conv s pcols beta (fx+ i 1) k ncv1 tol smax (if ok (fx+ cnt 1) cnt)))))
 
   ;; Prepares p thick-restart Ritz triplets (U_new[0..p-1], V_new[0..p-1], B_new diagonal + column p).
@@ -1388,20 +1443,98 @@
                                (fx> (fx* ncv ncv) (hard-max-lanes))
                                (fx> (fx* ncv (fx+ m n)) mf))
                          (res/Err "sparse_eigen: SVD Krylov basis exceeds factor/memory limit")
-                         (match (sp/csr-transpose a)
-                           ((res/Err e) (res/Err e))
-                           ((res/Ok atr)
-                            (let ((maxw (amd/sparse-to-i64 (amd/sparsedirectlimits-max-work lim))))
-                              (if (fx>= m n)
-                                (svds-tall (build-spop a) (build-spop atr) kv vo maxw)
-                                (match (svds-tall (build-spop atr) (build-spop a) kv vo maxw)
-                                ((res/Err e) (res/Err e))
-                                ((res/Ok sv)
-                                 (res/Ok (make-sparsesvdresult (sparsesvdresult-v sv) (sparsesvdresult-s sv)
-                                                               (sparsesvdresult-u sv) (sparsesvdresult-residuals sv)
-                                                               (sparsesvdresult-iterations sv)
-                                                               (sparsesvdresult-converged sv)))))))))))))))))))))))
+                         (let* ((ps (matrix-prescale a))
+                                (sc (car ps))
+                                (inv-sc (cdr ps))
+                                (a-work (if (f64= sc 1.0)
+                                          a
+                                          (sp/make-csrmatrix m n (sp/csrmatrix-indptr a) (sp/csrmatrix-indices a)
+                                                             (f64-vec-scale (sp/csrmatrix-data a) sc)))))
+                           (match (sp/csr-transpose a-work)
+                             ((res/Err e) (res/Err e))
+                             ((res/Ok atr)
+                              (let ((maxw (amd/sparse-to-i64 (amd/sparsedirectlimits-max-work lim))))
+                                (unscale-svd-result
+                                  (if (fx>= m n)
+                                    (svds-tall (build-spop a-work) (build-spop atr) kv vo maxw)
+                                    (match (svds-tall (build-spop atr) (build-spop a-work) kv vo maxw)
+                                      ((res/Err e) (res/Err e))
+                                      ((res/Ok sv)
+                                       (res/Ok (make-sparsesvdresult (sparsesvdresult-v sv) (sparsesvdresult-s sv)
+                                                                     (sparsesvdresult-u sv) (sparsesvdresult-residuals sv)
+                                                                     (sparsesvdresult-iterations sv)
+                                                                     (sparsesvdresult-converged sv))))))
+                                  inv-sc)))))))))))))))))))
 
   ;; Computes top-k truncated sparse SVD (U_k, S_k, V_k) with default options and limits.
   (def sparse-svds ((a sp/CsrMatrix) (k int)) -> (res/Result SparseSvdResult str)
-    (sparse-svds-opts a k (eigen-default-opts) (amd/sparse-direct-default-limits))))
+    (sparse-svds-opts a k (eigen-default-opts) (amd/sparse-direct-default-limits)))
+
+  ;; Divides unique !f64-vec v[i..n) /= s in place (subnormal-safe fallback when 1.0 / s overflows).
+  (def- vec-div-inplace ((v !f64-vec) (s f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v (vec-div-inplace (f64-vec-set v i (f64/ (f64-vec-ref v i) s)) s (fx+ i 1) n)))
+
+  ;; Normalizes unique !f64-vec by s > 0, using reciprocal multiply for normal s and direct division for subnormals.
+  (def- vec-normalize-inplace ((v !f64-vec) (s f64) (n i64)) -> !f64-vec
+    (if (f64> s 1.0e-300) (vec-scale-inplace v (f64/ 1.0 s) 0 n) (vec-div-inplace v s 0 n)))
+
+  ;; True when residual norm n1 is negligible relative to n0, avoiding threshold underflow for subnormal n0.
+  (def- deflated-p ((n1 f64) (n0 f64)) -> bool
+    (or (f64= n1 0.0)
+        (if (f64> n0 1.0e-290) (not (f64> n1 (f64* 1.0e-14 n0)))
+          (not (f64> (f64/ n1 n0) 1.0e-14)))))
+
+  ;; Divides one row by s directly when 1.0 / s would overflow for a subnormal scale.
+  (def- vec-div-row ((src f64-vec) (s f64) (dst !f64-vec) (i i64) (m i64)) -> f64-vec
+    (if (fx>= i m) dst (vec-div-row src s (f64-vec-set dst i (f64/ (f64-vec-ref src i) s)) (fx+ i 1) m)))
+
+  ;; Divides every row of arows by factor s (subnormal-safe fallback for small-sym-eig).
+  (def- mat-rows-div ((arows (vec f64-vec)) (s f64) (i i64) (m i64)) -> (vec f64-vec)
+    (if (fx>= i m) arows (mat-rows-div (vec-set arows i (vec-div-row (vec-ref arows i) s (f64-vec-make m 0.0) 0 m)) s (fx+ i 1) m)))
+
+  ;; dst[off + i] = src[i] / s: subnormal-safe counterpart of col-scale-at.
+  (def- col-div-at ((src &f64-vec) (s f64) (dst !f64-vec) (off i64) (i i64) (m i64)) -> !f64-vec
+    (if (fx>= i m) dst (col-div-at src s (f64-vec-set dst (fx+ off i) (f64/ (f64-vec-ref src i) s)) off (fx+ i 1) m)))
+
+  ;; Packs columns j..m-1 divided by s into column-major storage w (subnormal-safe fallback for small-svd).
+  (def- flat-div-cols ((cols (vec f64-vec)) (s f64) (w !f64-vec) (j i64) (m i64)) -> !f64-vec
+    (if (fx>= j m) w (flat-div-cols cols s (col-div-at (vec-ref cols j) s w (fx* j m) 0 m) (fx+ j 1) m)))
+
+  ;; Returns an exact power-of-two prescaling factor (1.0 for normal matrices) so subnormal or near-overflow
+  ;; matrices run Lanczos/GKL with full 53-bit normal precision without modifying hot loops.
+  (def- matrix-prescale ((a sp/CsrMatrix)) -> (pair f64 f64)
+    (let* ((ad (sp/csrmatrix-data a))
+           (mx (vec-max-abs ad 0 (f64-vec-len ad) 0.0)))
+      (cond
+        ((or (f64= mx 0.0) (not (amd/sparse-finite-p mx))) (cons 1.0 1.0))
+        ((f64< mx 1.0e-290) (cons 1.0715086071862673e+301 9.332636185032189e-302))
+        ((f64> mx 1.0e290) (cons 9.332636185032189e-302 1.0715086071862673e+301))
+        (t (cons 1.0 1.0)))))
+
+  ;; Rescales eigenvalues and residuals back from a power-of-two prescaled solve, rejecting overflow.
+  (def- unscale-eig-result ((res (res/Result SparseEigResult str)) (inv-sc f64)) -> (res/Result SparseEigResult str)
+    (if (f64= inv-sc 1.0)
+      res
+      (match res
+        ((res/Err e) (res/Err e))
+        ((res/Ok r0)
+         (let ((vs (f64-vec-scale (sparseeigresult-values r0) inv-sc))
+               (rs (f64-vec-scale (sparseeigresult-residuals r0) inv-sc)))
+           (if (and (amd/sparse-vec-finite-p vs) (amd/sparse-vec-finite-p rs))
+             (res/Ok (make-sparseeigresult vs (sparseeigresult-vectors r0) rs
+                                           (sparseeigresult-iterations r0) (sparseeigresult-converged r0)))
+             (res/Err "sparse_eigen: eigenvalue or residual overflow")))))))
+
+  ;; Rescales singular values and residuals back from a power-of-two prescaled solve, rejecting overflow.
+  (def- unscale-svd-result ((res (res/Result SparseSvdResult str)) (inv-sc f64)) -> (res/Result SparseSvdResult str)
+    (if (f64= inv-sc 1.0)
+      res
+      (match res
+        ((res/Err e) (res/Err e))
+        ((res/Ok r0)
+         (let ((ss (f64-vec-scale (sparsesvdresult-s r0) inv-sc))
+               (rs (f64-vec-scale (sparsesvdresult-residuals r0) inv-sc)))
+           (if (and (amd/sparse-vec-finite-p ss) (amd/sparse-vec-finite-p rs))
+             (res/Ok (make-sparsesvdresult (sparsesvdresult-u r0) ss (sparsesvdresult-v r0) rs
+                                           (sparsesvdresult-iterations r0) (sparsesvdresult-converged r0)))
+             (res/Err "sparse_eigen: singular value or residual overflow"))))))))

@@ -46,7 +46,7 @@
     "xa_air_rt_w1_data_pvec.aln"
     "xa_air_rt_w1_data_bytes.aln"
     "xa_air_rt_w1_data_poly.aln"
-    "xa_air_rt_w1_data_aead.aln"
+    "xa_air_rt_w1_data_aead.aln" "xa_air_rt_w1_data_blake2b.aln" "xa_air_rt_w1_data_sha1.aln" "xa_air_rt_w1_data_hmac.aln" "xa_air_rt_w1_data_modexp.aln" "xa_air_rt_w1_data_siv.aln"
     "xa_air_rt_w1_sys.aln" "xa_air_rt_w1_sys_gc.aln" "xa_air_rt_w1_sys_gc_b.aln" "xa_air_rt_w1_sys_io.aln"
     "xa_air_rt_w1_fd.aln"
     "xa_air_rt_w1_uring.aln"
@@ -65,7 +65,7 @@
     "xa_air_rt_x64_tmpl_pal.aln"
     "xa_air_opt.aln"
     "xa_air_opt_airh.aln"
-    "xa_air_opt_sroa.aln" "xa_air_opt_ipa.aln"
+    "xa_air_opt_sroa.aln" "xa_air_opt_ipa.aln" "xa_air_opt_ipa_ret.aln"
     "xa_air_opt_airl_a.aln"
     "xa_air_opt_licm.aln"
     "xa_air_opt_loop.aln"
@@ -93,7 +93,7 @@
     "xa_be_a64.aln" "xa_be_a64_asm_a.aln" "xa_be_a64_asm_b.aln" "xa_be_a64_elf.aln" "xa_be_a64_abi.aln" "xa_be_a64_isel_a.aln" "xa_be_a64_isel_b.aln"
     "xa_be_a64_term.aln" "xa_be_a64_api_a.aln" "xa_be_a64_api_b.aln" "xa_be_a64_peep.aln" "xa_be_a64_prog_a.aln" "xa_be_a64_prog_b.aln" "xa_be_a64_selftest_a.aln" "xa_be_a64_selftest_b.aln"
     "xa_be_wasm.aln"
-    "xa_be_wasm_isel.aln"
+    "xa_be_wasm_isel.aln" "xa_be_wasm_vec.aln"
     "xa_comp_mac.aln"
     "xa_comp_mac_struct.aln" "xa_comp_newtype.aln"
     "xa_comp_mac_match.aln"
@@ -141,7 +141,7 @@
     "xa_comp_mod_obj.aln"
     "xa_comp_modscope.aln"
     "xa_comp_word.aln"
-    "xa_comp_aead_x64.aln"
+    "xa_comp_aead_x64.aln" "xa_comp_aead_simd_x64.aln"
     "xa_comp_aead_a64.aln"
     "xa_dwarf_cfi.aln"
     "xa_dwarf.aln"
@@ -170,6 +170,7 @@
     ((equal k "aln-manifest") "--aln-manifest")
     ((equal k "link-libs-rev") "--link-lib")
     ((equal k "link-dirs-rev") "--link-dir")
+    ((equal k "a64-lse") (if (equal (get opts "a64-lse") "off") "--no-a64-lse" "--a64-lse"))
     (t (cat "--" k))))
 
 ;; Find the first active CLI option key incompatible with --fmt mode.
@@ -252,6 +253,7 @@
       ((not (null (get opts "run"))) "--check-only cannot be combined with --run")
       ((get opts "acr") "--check-only cannot be combined with --acr")
       ((get opts "lib") "--check-only cannot be combined with --lib")
+      ((get opts "strict-c-abi") "--check-only cannot be combined with --strict-c-abi")
       ((not (null (get opts "assemble"))) "--check-only cannot be combined with --assemble")
       (t nil))))
 
@@ -546,7 +548,7 @@
               (not (null (get opts "sdk-version")))))
      (cons "compile" (cat "--acr on " (get opts "target")
                           " supports --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size,"
-                          " --strict-types and -O2")))
+                          " --strict-types, --strict-c-abi and -O2")))
     ((and (xac-acr-obj-target-p opts) (get opts "no-typecheck"))
      (cons "compile" (cat "--acr on " (get opts "target") " does not support --no-typecheck")))
     ;; Only the --acr ELF executable entries take a capability set, contract checks and -g; objects fail closed.
@@ -568,8 +570,10 @@
      (cons "cli" "--acr cannot be combined with --sandbox or --safe-jit"))
     ((get opts "fast")
      (cons "compile" "--acr cannot be combined with --fast"))
-    ((or (get opts "xao-cache") (get opts "auto-xao"))
-     (cons "compile" "--acr cannot be combined with --xao-cache or --auto-xao"))
+    ((and (or (get opts "xao-cache") (get opts "auto-xao")) (xac-a64-target-p opts))
+     (cons "compile" "--acr with --xao-cache or --auto-xao is currently supported for x86-64-linux only"))
+    ((and (or (get opts "xao-cache") (get opts "auto-xao")) (get opts "acr-rt-qos"))
+     (cons "compile" "--acr-rt-qos cannot be combined with --xao-cache or --auto-xao"))
     ((not (null (get opts "eval-fast")))
      (cons "cli" "--acr cannot be combined with --eval-fast"))
     ((or (get opts "compile-daemon") (get opts "daemon-start")
@@ -665,6 +669,20 @@
                  (fx+ (if (not (null (get opts "link-shared"))) 1 0)
                       (if (not (null (get opts "link-staticlib"))) 1 0))))))
 
+;; Return the first active `--wasm-*` flag name in opts, or nil if none is set.
+(def- xac-first-wasm-flag ((opts xac-Opts)) -> any
+  (cond
+    ((get opts "wasm-no-eh") "--wasm-no-eh")
+    ((get opts "wasm-no-simd") "--wasm-no-simd")
+    ((get opts "wasm-no-tail-call") "--wasm-no-tail-call")
+    ((get opts "wasm-compact") "--wasm-compact")
+    ((get opts "wasm-strip") "--wasm-strip")
+    ((get opts "wasm-embedded") "--wasm-embedded")
+    ((get opts "wasm-import-memory") "--wasm-import-memory")
+    ((not (null (get opts "wasm-min-pages"))) "--wasm-min-pages")
+    ((not (null (get opts "wasm-max-pages"))) "--wasm-max-pages")
+    (t nil)))
+
 ;; Return the first active multi-target/object/link flag name in opts, or nil if none is set.
 (def xac-first-mt-flag ((opts xac-Opts)) -> any
   (cond
@@ -673,6 +691,7 @@
     ((not (null (get opts "link-shared"))) "--link-shared")
     ((not (null (get opts "link-staticlib"))) "--link-staticlib")
     ((get opts "lib") "--lib")
+    ((get opts "strict-c-abi") "--strict-c-abi")
     ((not (null (get opts "lib-prefix"))) "--lib-prefix")
     ((not (null (get opts "emit-header"))) "--emit-header")
     ((not (null (get opts "emit-modulemap"))) "--emit-modulemap")
@@ -681,6 +700,9 @@
     ((not (null (get opts "sdk-version"))) "--sdk-version")
     ((not (null (get opts "link-libs-rev"))) "--link-lib")
     ((not (null (get opts "link-dirs-rev"))) "--link-dir")
+    ((xac-wasm-flags-p opts) (xac-first-wasm-flag opts))
+    ((not (null (get opts "a64-lse")))
+     (if (equal (get opts "a64-lse") "off") "--no-a64-lse" "--a64-lse"))
     (t nil)))
 
 ;; Return the active non-compile mode flag name for conflict diagnostics, or nil.
@@ -703,6 +725,17 @@
     ((not (null (get opts "setup-git-diff"))) "--setup-git-diff")
     ((get opts "reader-self-test") "--reader-self-test")
     (t nil)))
+
+;; Reject modes that do not compile user code through a verified native backend.
+(def- xac-verify-ir-conflict-err ((opts xac-Opts)) -> any
+  (if (get opts "verify-ir")
+    (let ((other (or (xac-active-non-compile-flag opts)
+                     (if (get opts "check-only") "--check-only" nil)
+                     (if (get opts "assemble") "--assemble" nil)
+                     (if (get opts "acr") "--acr" nil)
+                     (if (xac-wasm-target-p opts) "--target wasm32" nil))))
+      (if other (cons "cli" (cat "--verify-ir cannot be combined with " other)) nil))
+    nil))
 
 ;; Validate multi-target, --out-obj, --lib, Apple version, and --link-* flag combinations fail-closed.
 (def xac-mt-conflict-err ((opts xac-Opts)) -> any !exec
@@ -737,6 +770,9 @@
        (cons "run" (cat "--run is not supported on " tgt " (cross-compiled artifact; run it on the target host)")))
       ((and (not (null (get opts "android-api"))) (not (xac-android-target-p opts)))
        (cons "cli" (cat "--android-api is only supported on Android targets (aarch64-linux-android, x86-64-linux-android); got " tgt)))
+      ((and (not (null (get opts "a64-lse"))) (not (xac-any-a64-target-p opts)))
+       (cons "cli" (cat (if (equal (get opts "a64-lse") "off") "--no-a64-lse" "--a64-lse")
+                        " is only supported on AArch64 targets; got " tgt)))
       ((and (not (null (get opts "emit-modulemap"))) (null (get opts "emit-header")))
        (cons "cli" "--emit-modulemap requires --emit-header <path>"))
       ((and ios (not (null (get opts "link-exe"))))
@@ -763,6 +799,8 @@
        (cons "cli" "--lib-prefix requires --lib (or --link-shared/--link-staticlib, or an iOS target)"))
       ((and (not (null (get opts "emit-header"))) (not (xac-obj-mode-p opts)))
        (cons "cli" "--emit-header requires --out-obj, --link-exe, --link-shared, or --link-staticlib"))
+      ((and (get opts "strict-c-abi") (not (xac-obj-mode-p opts)))
+       (cons "cli" "--strict-c-abi requires --out-obj, --link-exe, --link-shared, or --link-staticlib"))
       ((and (or (not (null (get opts "link-libs-rev"))) (not (null (get opts "link-dirs-rev"))))
             (null (get opts "link-exe"))
             (null (get opts "link-shared")))
@@ -780,6 +818,21 @@
             (or (not (null (get opts "file"))) (not (null (get opts "manifest")))))
        (cons "compile" (cat "--out-elf is not supported on " tgt " (" (xac-obj-only-hint opts) ")")))
       (t nil))))
+
+;; Apply ALIEN_A64_LSE=1|0 only for AArch64 compile invocations after non-compile mode conflict checks pass.
+(def- xac-apply-lse-env ((opts xac-Opts)) -> xac-Opts (!fs-ro !exec !try)
+  (if (and (null (get opts "a64-lse"))
+           (null (xac-active-non-compile-flag opts))
+           (not (get opts "check-only"))
+           (not (get opts "assemble"))
+           (not (get opts "help"))
+           (xac-any-a64-target-p opts))
+    (let ((lse-env (xac-getenv "ALIEN_A64_LSE")))
+      (cond
+        ((equal lse-env "1") (put opts "a64-lse" "on"))
+        ((equal lse-env "0") (put opts "a64-lse" "off"))
+        (t opts)))
+    opts))
 
 ;; Exported standalone xa_cli entrypoint: handle internal daemon RPC worker, parse/validate args, snapshot streams, and dispatch.
 (def xa-cli-main () -> i64 (!io !fs !net !exec !try)
@@ -799,20 +852,17 @@
        (xac-let-ok-with (e (if (xac-list-contains-p args "--json")
                              (xac-emit-json-err "cli" e 1 t0)
                              (xac-err e)))
-         ((opts00 (xac-host-darwin-result (xac-parse-args-loop args (xac-default-opts))))
-          (_args (xac-validate-args (get opts00 "args"))))
-         (let* ((lse-env (if (null (get opts00 "a64-lse")) (xac-getenv "ALIEN_A64_LSE") nil))
-                (opts0 (cond
-                         ((equal lse-env "1") (put opts00 "a64-lse" "on"))
-                         ((equal lse-env "0") (put opts00 "a64-lse" "off"))
-                         (t opts00)))
-                (source-output-err (xac-source-output-conflict-err opts0))
+         ((opts0 (xac-host-darwin-result (xac-parse-args-loop args (xac-default-opts))))
+          (_args (xac-validate-args (get opts0 "args"))))
+         (let* ((source-output-err (xac-source-output-conflict-err opts0))
+                (ir-err (xac-verify-ir-conflict-err opts0))
                 (pre-err
                  (cond
                    ((get opts0 "help") nil)
                    ((and (get opts0 "strict-types") (get opts0 "no-typecheck"))
                     (cons "cli" "--strict-types cannot be combined with --no-typecheck"))
                    (source-output-err (cons "cli" source-output-err))
+                   (ir-err ir-err)
                    ((not (null (xac-check-only-conflict-err opts0)))
                     (cons "cli" (xac-check-only-conflict-err opts0)))
                    ((and (get opts0 "native") (null (get opts0 "verify")) (null (get opts0 "verify-native")))
@@ -846,12 +896,13 @@
                    (t nil))))
            (if (not (null pre-err))
              (xac-err-opts opts0 (car pre-err) (cdr pre-err) 1 t0)
-             (let ((mres (xac-mat-keys (if (get opts0 "fmt-in-place")
-                                         (list "file-arg" "aln-file-arg" "jit-aln")
-                                         (list "file" "file-arg" "aln-file-arg" "jit-aln"))
-                                       opts0 nil)))
+             (let* ((opts1 (xac-apply-lse-env opts0))
+                    (mres (xac-mat-keys (if (get opts1 "fmt-in-place")
+                                          (list "file-arg" "aln-file-arg" "jit-aln")
+                                          (list "file" "file-arg" "aln-file-arg" "jit-aln"))
+                                        opts1 nil)))
                (if (null (car mres))
-                 (let ((rc (xac-err-opts opts0 "cli" (car (cdr mres)) 1 t0)))
+                 (let ((rc (xac-err-opts opts1 "cli" (car (cdr mres)) 1 t0)))
                    (progn (xac-rm-temp-dir (cdr (cdr mres))) rc))
                  (let* ((mp (cdr mres))
                         (rc (xac-dispatch-st (at mp 0) self-dir t0 (at mp 2))))

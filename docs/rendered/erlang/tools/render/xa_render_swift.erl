@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 70 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 73 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xar_sw_indent/1, xar_sw_escape_str/1, xar_sk_sanitize_blk_cmt/1, xar_sk_make_optional/1, xar_sk_sym_cmt/1, xar_sk_collect_muts/2, xar_sk_sym_mut_p/4, xar_sw_kw_map/0, xar_sw_mod_ns/2, xar_sw_sanitize_ident/2, xar_sw_pascal_ident/2, xar_sw_member_ident/2, xar_sw_build_mangle/2, xar_sw_stbl_kw/1, xar_sw_env_empty/1, xar_sw_env_alloc/2, xar_sw_env_alloc_wild/2, xar_sw_env_apply_import/3, xar_sw_env_seed_top_defs/3, xar_sw_lookup_pascal/4, xar_sw_env_lookup/3, xar_sw_render_type_list/6, xar_sw_render_type_tp/5, xar_sw_render_type/4, xar_sw_int_lit/1, xar_sw_f64_lit/1, xar_sw_render_quote/1, xar_sw_wrap_recv/1, xar_sw_render_expr_list/4, xar_sw_bool_expr_p/3, xar_sw_render_cond/3, xar_sw_prescan_lookup/4, xar_sw_qual_type/4, xar_sw_render_qq/4, xar_sw_render_iife/3, xar_sw_render_expr/3]).
 
@@ -89,37 +89,32 @@ xar_sk_sanitize_blk_loop(S, I, N, Seg, Acc) ->
                     al_wrap((I + 1)),
                     al_cons(" ", xar_cge_flush(S, Seg, I, Acc))
                 );
-                false -> case ((Cc =:= 42) andalso (al_wrap((I + 1)) < N) andalso (al_at(S, al_wrap((I + 1))) =:= 47)) of
+                false -> case ((al_wrap((I + 1)) < N) andalso
+                    al_truthy(begin
+                        D = al_at(S, al_wrap((I + 1))),
+                        (((Cc =:= 42) andalso (D =:= 47)) orelse ((Cc =:= 47) andalso (D =:= 42)))
+                    end)) of
                     true -> xar_sk_sanitize_blk_loop(
                         S,
-                        al_wrap((I + 2)),
+                        al_wrap((I + 1)),
                         N,
-                        al_wrap((I + 2)),
-                        al_cons("* /", xar_cge_flush(S, Seg, I, Acc))
+                        al_wrap((I + 1)),
+                        al_cons(" ", xar_cge_flush(S, Seg, al_wrap((I + 1)), Acc))
                     );
-                    false -> case ((Cc =:= 47) andalso (al_wrap((I + 1)) < N) andalso (al_at(S, al_wrap((I + 1))) =:= 42)) of
-                        true -> xar_sk_sanitize_blk_loop(
-                            S,
-                            al_wrap((I + 2)),
-                            N,
-                            al_wrap((I + 2)),
-                            al_cons("/ *", xar_cge_flush(S, Seg, I, Acc))
-                        );
-                        false -> case (Cc >= 128) of
-                            true -> K = xar_utf8_seq_len(S, I, N),
-                            case (K > 0) of
-                                true -> xar_sk_sanitize_blk_loop(S, al_wrap((I + K)), N, Seg, Acc);
-                                false ->
-                                    xar_sk_sanitize_blk_loop(
-                                        S,
-                                        al_wrap((I + 1)),
-                                        N,
-                                        al_wrap((I + 1)),
-                                        al_cons("?", xar_cge_flush(S, Seg, I, Acc))
-                                    )
-                            end;
-                            false -> xar_sk_sanitize_blk_loop(S, al_wrap((I + 1)), N, Seg, Acc)
-                        end
+                    false -> case (Cc >= 128) of
+                        true -> K = xar_utf8_seq_len(S, I, N),
+                        case (K > 0) of
+                            true -> xar_sk_sanitize_blk_loop(S, al_wrap((I + K)), N, Seg, Acc);
+                            false ->
+                                xar_sk_sanitize_blk_loop(
+                                    S,
+                                    al_wrap((I + 1)),
+                                    N,
+                                    al_wrap((I + 1)),
+                                    al_cons("?", xar_cge_flush(S, Seg, I, Acc))
+                                )
+                        end;
+                        false -> xar_sk_sanitize_blk_loop(S, al_wrap((I + 1)), N, Seg, Acc)
                     end
                 end
             end
@@ -130,23 +125,116 @@ xar_sk_sanitize_blk_loop(S, I, N, Seg, Acc) ->
 xar_sk_sanitize_blk_cmt(S) ->
     xar_sk_sanitize_blk_loop(S, 0, al_len(S), 0, nil).
 
-%% Insert `?` on a rendered Swift/Kotlin type before any trailing ` /* ... */` comment, avoiding `??`.
+%% Skip a Swift/Kotlin nested `/* ... */` block comment starting right after its opening `/*`.
+% local
+% -spec xar_sk_skip_blk_cmt(string(), integer(), integer(), integer()) -> integer().
+xar_sk_skip_blk_cmt(S, I, N, Cdepth) ->
+    case ((Cdepth =< 0) orelse (I >= N)) of
+        true -> I;
+        false -> case ((al_wrap((I + 2)) =< N) andalso al_truthy(string_eq_at(S, I, "/*"))) of
+            true -> xar_sk_skip_blk_cmt(S, al_wrap((I + 2)), N, al_wrap((Cdepth + 1)));
+            false -> case ((al_wrap((I + 2)) =< N) andalso al_truthy(string_eq_at(S, I, "*/"))) of
+                true -> xar_sk_skip_blk_cmt(S, al_wrap((I + 2)), N, al_wrap((Cdepth - 1)));
+                false -> xar_sk_skip_blk_cmt(S, al_wrap((I + 1)), N, Cdepth)
+            end
+        end
+    end.
+
+%% Index of the first top-level ` /* ` trailing comment outside every `[...]`, `<...>`, and `(...)`
+%% of rendered Swift/Kotlin type `s` (ignoring `->` and nested `/* ... */`), or -1.
+% local
+% -spec xar_sk_top_cmt(string(), integer(), integer(), integer()) -> integer().
+xar_sk_top_cmt(S, I, N, Depth) ->
+    case (I >= N) of
+        true -> -1;
+        false -> case ((Depth =:= 0) andalso (al_wrap((I + 4)) =< N) andalso al_truthy(string_eq_at(S, I, " /* "))) of
+            true -> I;
+            false -> case ((al_wrap((I + 2)) =< N) andalso al_truthy(string_eq_at(S, I, "/*"))) of
+                true -> xar_sk_top_cmt(S, xar_sk_skip_blk_cmt(S, al_wrap((I + 2)), N, 1), N, Depth);
+                false -> case ((al_wrap((I + 2)) =< N) andalso al_truthy(string_eq_at(S, I, "->"))) of
+                    true -> xar_sk_top_cmt(S, al_wrap((I + 2)), N, Depth);
+                    false -> case al_truthy(begin
+                        C = al_at(S, I),
+                        ((C =:= 91) orelse (C =:= 60) orelse (C =:= 40))
+                    end) of
+                        true -> xar_sk_top_cmt(S, al_wrap((I + 1)), N, al_wrap((Depth + 1)));
+                        false -> case al_truthy(begin
+                            C_1 = al_at(S, I),
+                            ((C_1 =:= 93) orelse (C_1 =:= 62) orelse (C_1 =:= 41))
+                        end) of
+                            true -> xar_sk_top_cmt(
+                                S,
+                                al_wrap((I + 1)),
+                                N,
+                                case (Depth > 0) of
+                                    true -> al_wrap((Depth - 1));
+                                    false -> 0
+                                end
+                            );
+                            false -> xar_sk_top_cmt(S, al_wrap((I + 1)), N, Depth)
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% True when `->` appears at top level (outside `[...]`, `<...>`, `(...)`, and `/* ... */`) in Swift/Kotlin type `s`.
+% local
+% -spec xar_sk_top_arrow_p(string(), integer(), integer(), integer()) -> boolean().
+xar_sk_top_arrow_p(S, I, N, Depth) ->
+    case (I >= N) of
+        true -> nil;
+        false -> case ((al_wrap((I + 2)) =< N) andalso al_truthy(string_eq_at(S, I, "/*"))) of
+            true -> xar_sk_top_arrow_p(S, xar_sk_skip_blk_cmt(S, al_wrap((I + 2)), N, 1), N, Depth);
+            false -> case ((al_wrap((I + 2)) =< N) andalso al_truthy(string_eq_at(S, I, "->"))) of
+                true -> case (Depth =:= 0) of
+                    true -> true;
+                    false -> xar_sk_top_arrow_p(S, al_wrap((I + 2)), N, Depth)
+                end;
+                false -> case al_truthy(begin
+                    C = al_at(S, I),
+                    ((C =:= 91) orelse (C =:= 60) orelse (C =:= 40))
+                end) of
+                    true -> xar_sk_top_arrow_p(S, al_wrap((I + 1)), N, al_wrap((Depth + 1)));
+                    false -> case al_truthy(begin
+                        C_1 = al_at(S, I),
+                        ((C_1 =:= 93) orelse (C_1 =:= 62) orelse (C_1 =:= 41))
+                    end) of
+                        true -> xar_sk_top_arrow_p(
+                            S,
+                            al_wrap((I + 1)),
+                            N,
+                            case (Depth > 0) of
+                                true -> al_wrap((Depth - 1));
+                                false -> 0
+                            end
+                        );
+                        false -> xar_sk_top_arrow_p(S, al_wrap((I + 1)), N, Depth)
+                    end
+                end
+            end
+        end
+    end.
+
+%% Insert `?` on a rendered Swift/Kotlin type before any top-level trailing ` /* ... */` comment, avoiding `??`.
 % -spec xar_sk_make_optional(string()) -> string().
 xar_sk_make_optional(Inner) ->
-    Cp = string_find(Inner, " /* ", 0),
+    N = al_len(Inner),
+    Cp = xar_sk_top_cmt(Inner, 0, N, 0),
     Base = case (Cp >= 0) of
         true -> al_sub(Inner, 0, Cp);
         false -> Inner
     end,
     Tail = case (Cp >= 0) of
-        true -> al_sub(Inner, Cp, al_len(Inner));
+        true -> al_sub(Inner, Cp, N);
         false -> ""
     end,
     Blen = al_len(Base),
-    Opt = case ((Blen > 0) andalso (al_at(Base, al_wrap((Blen - 1))) =:= 63)) of
-        true -> Base;
-        false -> case al_truthy(xar_str_contains_p(Base, "->")) of
-            true -> ("(" ++ Base ++ ")?");
+    Opt = case al_truthy(xar_sk_top_arrow_p(Base, 0, Blen, 0)) of
+        true -> ("(" ++ Base ++ ")?");
+        false -> case ((Blen > 0) andalso (al_at(Base, al_wrap((Blen - 1))) =:= 63)) of
+            true -> Base;
             false -> (Base ++ "?")
         end
     end,

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 131 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 143 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -109,8 +109,14 @@ def xar_t18_variants(vs, owner, index: dict[Any, Any], acc) -> dict[Any, Any]:
         name = (caar(vs) if pairp(head(vs)) else head(vs))
         return xar_t18_variants(tail(vs), owner, map_put(index, ("variant:" + str(name)), owner), cons(name, acc))
 
-# Keep raw aliases and nominal declarations available before target erasure; a parameterized `data` or `struct`
-# header `(Box a)` is indexed under its constructor name, so typed matches over its variants keep their fallthrough.
+# Drop prior declaration keys for a type name when an inner module or generic header shadows it.
+# local
+def xar_t18_clear_type_keys(acc: dict[Any, Any], name: str) -> dict[Any, Any]:
+    ns = str(name)
+    return map_del(map_del(map_del(map_del(acc, name), ("newtype:" + ns)), ("struct:" + ns)), ("data:" + ns))
+
+# Keep raw aliases, newtypes, and nominal declarations available before target erasure; parameterized `data`
+# and `struct` headers index under their constructor name, while parameterized `type` and `newtype` clear keys.
 # local
 def xar_t18_aliases(forms, acc: dict[Any, Any]) -> dict[Any, Any]:
     if (not pairp(forms)):
@@ -119,8 +125,15 @@ def xar_t18_aliases(forms, acc: dict[Any, Any]) -> dict[Any, Any]:
         f = head(forms)
         h = (head(f) if pairp(f) else None)
         raw = (head(tail(f)) if pairp(f) else None)
-        name = (head(raw) if (pairp(raw) and (not al_eq(h, sym("type"))) and symbolp(head(raw))) else raw)
-        return xar_t18_aliases(tail(forms), (map_put(acc, name, nth(2, f)) if (al_eq(h, sym("type")) and symbolp(name)) else (xar_t18_variants(tail(tail(f)), name, acc, None) if (al_eq(h, sym("data")) and symbolp(name)) else (map_put(acc, ("struct:" + str(name)), True) if ((al_eq(h, sym("struct")) or al_eq(h, sym("defstruct"))) and symbolp(name)) else acc))))
+        name = (
+            head(raw)
+            if (pairp(raw) and
+                (not al_eq(h, sym("type"))) and
+                (not al_eq(h, sym("newtype"))) and
+                symbolp(head(raw)))
+            else raw
+        )
+        return xar_t18_aliases(tail(forms), (map_put(xar_t18_clear_type_keys(acc, name), name, nth(2, f)) if (al_eq(h, sym("type")) and symbolp(name) and pairp(tail(tail(f)))) else (xar_t18_clear_type_keys(acc, head(raw)) if (al_eq(h, sym("type")) and pairp(raw) and symbolp(head(raw))) else (map_put(xar_t18_clear_type_keys(acc, name), ("newtype:" + str(name)), nth(2, f)) if (al_eq(h, sym("newtype")) and symbolp(name) and pairp(tail(tail(f)))) else (xar_t18_clear_type_keys(acc, head(raw)) if (al_eq(h, sym("newtype")) and pairp(raw) and symbolp(head(raw))) else (xar_t18_variants(tail(tail(f)), name, xar_t18_clear_type_keys(acc, name), None) if ((al_eq(h, sym("data")) or al_eq(h, sym("deftype"))) and symbolp(name)) else (map_put(xar_t18_clear_type_keys(acc, name), ("struct:" + str(name)), True) if ((al_eq(h, sym("struct")) or al_eq(h, sym("defstruct"))) and symbolp(name)) else acc)))))))
 
 # Detect typed fallthrough even when there is no new explicit pattern head.
 # local
@@ -283,6 +296,190 @@ def xar_t18_record_type(fs, v, aliases, seen, lang: str, checks, counts):
         test = xar_t18_type_test(ty, xar_t18_op(sym("__xar_t18_map_get"), v, key), aliases, seen, lang)
         return xar_t18_record_type(tail(fs), v, aliases, seen, lang, cons(([sym("or"), [sym("not"), has], test] if al_truthy(opt) else [sym("and"), has, test]), checks), cons(([sym("if"), has, 1, 0] if al_truthy(opt) else 1), counts))
 
+# True when a normalized primitive type name is provably disjoint from `str`/`string`/`slice` and `bool`/`boolean`.
+# local
+def xar_t18_str_disjoint_prim_p(nm: str) -> bool:
+    return (
+        al_equal(nm, "nil") or
+        (
+            al_equal(nm, "i64") or
+            (
+                al_equal(nm, "fixnum") or
+                (
+                    al_equal(nm, "int") or
+                    (
+                        al_equal(nm, "f64") or
+                        (
+                            al_equal(nm, "float") or
+                            (
+                                al_equal(nm, "f32") or
+                                (
+                                    al_equal(nm, "num") or
+                                    (
+                                        al_equal(nm, "number") or
+                                        (
+                                            al_equal(nm, "sym") or
+                                            (
+                                                al_equal(nm, "symbol") or
+                                                (
+                                                    al_equal(nm, "i64-vec") or
+                                                    (
+                                                        al_equal(nm, "f64-vec") or
+                                                        (
+                                                            al_equal(nm, "f32-vec") or
+                                                            (
+                                                                al_equal(nm, "i32-vec") or
+                                                                (
+                                                                    al_equal(nm, "u8-vec") or
+                                                                    (
+                                                                        al_equal(nm, "map") or
+                                                                        (
+                                                                            al_equal(nm, "vec") or
+                                                                            (
+                                                                                al_equal(nm, "vector") or
+                                                                                (
+                                                                                    al_equal(nm, "pvec") or
+                                                                                    (
+                                                                                        al_equal(nm, "list") or
+                                                                                        (
+                                                                                            al_equal(nm, "pair") or
+                                                                                            (
+                                                                                                al_equal(nm, "tuple") or
+                                                                                                (al_equal(nm, "fn") or (al_equal(nm, "pid") or al_equal(nm, "future")))
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# True when a compound type head always builds a non-string runtime representation.
+# local
+def xar_t18_str_disjoint_head_p(hn: str) -> bool:
+    return (
+        al_equal(hn, "record") or
+        (
+            al_equal(hn, "map") or
+            (
+                al_equal(hn, "vec") or
+                (
+                    al_equal(hn, "vector") or
+                    (
+                        al_equal(hn, "pvec") or
+                        (
+                            al_equal(hn, "list") or
+                            (
+                                al_equal(hn, "pair") or
+                                (
+                                    al_equal(hn, "tuple") or
+                                    (al_equal(hn, "fn") or (al_equal(hn, "pid") or al_equal(hn, "future")))
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Verify every alternative in a union type is provably disjoint from `str`.
+# local
+def xar_t18_str_disjoint_all_p(ts, aliases: dict[Any, Any], fuel: int) -> bool:
+    if (ts is None):
+        return True
+    elif (not pairp(ts)):
+        return None
+    elif al_truthy(xar_t18_str_disjoint_p(head(ts), aliases, fuel)):
+        return xar_t18_str_disjoint_all_p(tail(ts), aliases, fuel)
+    else:
+        return None
+
+# Return `t` only when every runtime value in `raw-ty` provably cannot be a `str`/`string`/`slice`;
+# fails closed (`nil`) on `str`, `any`, unknown type variables, fuel exhaustion, or unrecognized forms.
+# local
+def xar_t18_str_disjoint_p(raw_ty, aliases: dict[Any, Any], fuel: int) -> bool:
+    if (fuel <= 0):
+        return None
+    elif (raw_ty is None):
+        return True
+    elif symbolp(raw_ty):
+        ns = str(raw_ty)
+        if (raw_ty in aliases):
+            return xar_t18_str_disjoint_p(aliases.get(raw_ty), aliases, al_wrap((fuel - 1)))
+        elif (("newtype:" + ns) in aliases):
+            return xar_t18_str_disjoint_p(aliases.get(("newtype:" + ns)), aliases, al_wrap((fuel - 1)))
+        elif ((("struct:" + ns) in aliases) or (("data:" + ns) in aliases)):
+            return True
+        else:
+            return xar_t18_str_disjoint_prim_p(xar_t18_st_ty_name(raw_ty))
+    elif pairp(raw_ty):
+        hd = head(raw_ty)
+        if al_eq(hd, sym("quote")):
+            return (
+                pairp(tail(raw_ty)) and
+                (al_bool((tail(tail(raw_ty)) is None)) and al_bool((not stringp(head(tail(raw_ty))))))
+            )
+        elif al_eq(hd, sym("?")):
+            return (
+                (
+                    xar_t18_str_disjoint_p(head(tail(raw_ty)), aliases, al_wrap((fuel - 1)))
+                    if (tail(tail(raw_ty)) is None)
+                    else None
+                )
+                if pairp(tail(raw_ty))
+                else None
+            )
+        elif al_eq(hd, sym("or")):
+            return (
+                xar_t18_str_disjoint_all_p(tail(raw_ty), aliases, al_wrap((fuel - 1)))
+                if pairp(tail(raw_ty))
+                else None
+            )
+        elif (symbolp(hd) and ((("struct:" + str(hd)) in aliases) or (("data:" + str(hd)) in aliases))):
+            return True
+        elif (symbolp(hd) and al_truthy(xar_t18_str_disjoint_head_p(xar_t18_st_ty_name(hd)))):
+            return True
+        else:
+            return None
+    else:
+        return None
+
+# True when expression `v` has a known static type in `aliases` that is provably disjoint from `str`.
+# local
+def xar_t18_value_str_disjoint_p(v, aliases: dict[Any, Any]) -> bool:
+    raw_ty = xar_t18_value_type(v, aliases)
+    return (xar_t18_str_disjoint_p(raw_ty, aliases, 24) if (not (raw_ty is None)) else None)
+
+# True when Swift or Kotlin tests `sym`/`symbol` on a value whose static type excludes `str`.
+# local
+def xar_t18_sk_sym_disjoint_p(ty, v, aliases: dict[Any, Any], lang: str) -> bool:
+    return (
+        (
+            xar_t18_value_str_disjoint_p(v, aliases)
+            if al_truthy(xar_str_eq2(xar_t18_st_ty_name(ty), "sym", "symbol"))
+            else None
+        )
+        if (al_equal(lang, "swift") or al_equal(lang, "kotlin"))
+        else None
+    )
+
 # Expand aliases and composite predicates before sending runtime kinds to target emitters.
 # local
 def xar_t18_type_test(ty, v, aliases: dict[Any, Any], seen: dict[Any, Any], lang: str):
@@ -298,7 +495,10 @@ def xar_t18_type_test(ty, v, aliases: dict[Any, Any], seen: dict[Any, Any], lang
     elif (symbolp(ty) and (("struct:" + str(ty)) in aliases)):
         return xar_t18_op(sym("__xar_t18_nominal"), ty, v)
     elif (not pairp(ty)):
-        return xar_t18_kind(ty, v)
+        if al_truthy(xar_t18_sk_sym_disjoint_p(ty, v, aliases, lang)):
+            return xar_t18_op(sym("__xar_t18_sym_kind"), v)
+        else:
+            return xar_t18_kind(ty, v)
     elif al_eq(head(ty), sym("quote")):
         return xar_t18_equal(v, ty)
     elif (symbolp(head(ty)) and (("data:" + str(head(ty))) in aliases)):
@@ -335,6 +535,19 @@ def xar_t18_narrow(ty, v):
     else:
         return v
 
+# Narrow a typed-pattern binder, emitting the str-disjoint symbol narrow for Swift and Kotlin only on plain binders.
+# local
+def xar_t18_narrow_for(pat, ty, v, aliases: dict[Any, Any], lang: str):
+    base = xar_t18_base_type(ty, aliases, 24)
+    if (symbolp(pat) and
+        (not (pat is None)) and
+        (not al_eq(pat, True)) and
+        (not al_eq(pat, sym("_"))) and
+        al_truthy(xar_t18_sk_sym_disjoint_p(base, v, aliases, lang))):
+        return xar_t18_op(sym("__xar_t18_sym_as"), v)
+    else:
+        return xar_t18_narrow(ty, v)
+
 # Match records and types recursively; each plan carries a pure test and ordered bindings.
 # local
 def xar_t18_plan(p, v, aliases, lang: str):
@@ -355,7 +568,7 @@ def xar_t18_plan(p, v, aliases, lang: str):
             raise RuntimeError(("Match error: type pattern expects (: pattern type), got " + format_sexp(p)))
         else:
             ty = nth(2, p)
-            sub = xar_t18_plan(head(tail(p)), xar_t18_narrow(ty, v), aliases, lang)
+            sub = xar_t18_plan(head(tail(p)), xar_t18_narrow_for(head(tail(p)), ty, v, aliases, lang), aliases, lang)
             return [xar_t18_all([xar_t18_type_test(ty, v, aliases, {}, lang), al_at(sub, 0)]), al_at(sub, 1)]
     elif al_eq(head(p), sym("record")):
         return xar_t18_record_plan(tail(p), v, aliases, lang, {}, [xar_t18_kind(sym("map"), v)], None, None)
@@ -476,13 +689,23 @@ def xar_t18_field_type_union(ts, key, index: dict[Any, Any], hit):
         else:
             return sym("any")
 
-# Recover the raw type of the scrutinee or a nested record projection.
+# Recover the raw type of the scrutinee, a narrowed/nonnil wrapper, or a nested record projection.
 # local
 def xar_t18_value_type(v, index: dict[Any, Any]):
     if symbolp(v):
         return index.get(("value:" + str(v)))
     elif (pairp(v) and al_eq(head(v), sym("__xar_t18_map_get"))):
         return xar_t18_field_type(xar_t18_value_type(head(tail(v)), index), head(tail(nth(2, v))), index)
+    elif (pairp(v) and al_eq(head(v), sym("__xar_t18_nonnil"))):
+        inner = xar_t18_value_type(head(tail(v)), index)
+        if (inner is None):
+            return None
+        else:
+            return xar_t18_nonnil_type(inner, index)
+    elif (pairp(v) and al_eq(head(v), sym("__xar_t18_as"))):
+        return head(tail(v))
+    elif (pairp(v) and al_eq(head(v), sym("__xar_t18_sym_as"))):
+        return sym("sym")
     else:
         return None
 
@@ -962,34 +1185,114 @@ def xar_t18_walk_list(xs, index: dict[Any, Any], used: dict[Any, Any], lang: str
         else:
             return cons(hd, tl)
 
-# Only the expression side of a let binder may contain a Wave-T18 call.
+# Only the expression side of a let binder may contain a Wave-T18 call; thread sequential types for let*.
 # local
-def xar_t18_walk_bindings(bs, index: dict[Any, Any], used: dict[Any, Any], lang: str):
+def xar_t18_walk_bindings(bs, index: dict[Any, Any], used: dict[Any, Any], lang: str, sequential):
     if (not pairp(bs)):
         return bs
     else:
-        return cons(
-            (
-                cons(caar(bs), xar_t18_walk_list(tail(head(bs)), index, used, lang))
-                if pairp(head(bs))
-                else head(bs)
-            ),
-            xar_t18_walk_bindings(tail(bs), index, used, lang)
-        )
+        b = head(bs)
+        wb = (cons(head(b), xar_t18_walk_list(tail(b), index, used, lang)) if pairp(b) else b)
+        next = (xar_t18_let_types([b], index, index, True) if al_truthy(sequential) else index)
+        return cons(wb, xar_t18_walk_bindings(tail(bs), next, used, lang, sequential))
 
-# The clause head is a pattern, not an expression; only guard and body are walked here.
+# Clear outer type declarations shadowed by a generic function, trait, or parameterized impl's type parameters.
 # local
-def xar_t18_walk_clauses(cs, index: dict[Any, Any], used: dict[Any, Any], lang: str):
+def xar_t18_clear_tparams(tps, index: dict[Any, Any]) -> dict[Any, Any]:
+    if ((not pairp(tps)) or al_eq(head(tps), sym(":where"))):
+        return index
+    else:
+        tp = head(tps)
+        tn = (head(tp) if pairp(tp) else tp)
+        return xar_t18_clear_tparams(tail(tps), (
+            xar_t18_clear_type_keys(index, tn)
+            if (symbolp(tn) and (not (tn is None)) and (not al_truthy(string_eq_at(str(tn), 0, "!"))))
+            else index
+        ))
+
+# Clear outer value-type bindings shadowed by a list of match sub-patterns, including dotted tails.
+# local
+def xar_t18_clear_pat_list(ps, index: dict[Any, Any]) -> dict[Any, Any]:
+    if (ps is None):
+        return index
+    elif pairp(ps):
+        return xar_t18_clear_pat_list(tail(ps), xar_t18_clear_pat_binders(head(ps), index))
+    else:
+        return xar_t18_clear_pat_binders(ps, index)
+
+# Clear outer value-type bindings shadowed by `(record ...)` pattern fields (puns, required, and optional).
+# local
+def xar_t18_clear_rec_binders(fs, index: dict[Any, Any]) -> dict[Any, Any]:
+    if (not pairp(fs)):
+        return index
+    else:
+        f = head(fs)
+        return xar_t18_clear_rec_binders(tail(fs), (index if al_eq(f, sym("&open")) else (xar_t18_clear_pat_binders(string_to_symbol(al_sub(str(f), 1, al_len(str(f)))), index) if (symbolp(f) and (al_len(str(f)) > 1) and al_truthy(string_eq_at(str(f), 0, ":"))) else ((
+            lambda n:
+                (
+                    lambda k:
+                        (
+                            lambda ks:
+                                (
+                                    lambda opt:
+                                        (xar_t18_clear_pat_binders(string_to_symbol(al_sub(ks, 1, al_len(ks))), index) if (al_num_eq(n, 1) and (al_len(ks) > 1) and al_truthy(string_eq_at(ks, 0, ":"))) else (xar_t18_clear_pat_binders(nth(2, f), index) if (al_truthy(opt) and pairp(tail(tail(f)))) else (xar_t18_clear_pat_binders(head(tail(f)), index) if ((not al_truthy(opt)) and pairp(tail(f))) else index)))
+                                )((pairp(tail(f)) and al_eq(head(tail(f)), sym(":opt"))))
+                        )((str(k) if symbolp(k) else ""))
+                )(head(f))
+        )(xar_proper_list_len(f)) if pairp(f) else index))))
+
+# Clear outer value-type bindings shadowed by any variable binder introduced in match pattern `pat`.
+# local
+def xar_t18_clear_pat_binders(pat, index: dict[Any, Any]) -> dict[Any, Any]:
+    if ((pat is None) or al_eq(pat, True) or numberp(pat) or f64p(pat) or stringp(pat)):
+        return index
+    elif symbolp(pat):
+        s = str(pat)
+        if (al_equal(s, "_") or
+            al_equal(s, "else") or
+            al_equal(s, "nil") or
+            al_equal(s, "t") or
+            al_equal(s, "&rest") or
+            al_equal(s, "&open") or
+            al_truthy(string_eq_at(s, 0, ":"))):
+            return index
+        else:
+            return map_put(index, ("value:" + s), None)
+    elif (not pairp(pat)):
+        return index
+    elif symbolp(head(pat)):
+        h = head(pat)
+        if (al_eq(h, sym("quote")) or al_eq(h, sym("quasiquote"))):
+            return index
+        elif al_eq(h, sym(":")):
+            if pairp(tail(pat)):
+                return xar_t18_clear_pat_binders(head(tail(pat)), index)
+            else:
+                return index
+        elif al_eq(h, sym("record")):
+            return xar_t18_clear_rec_binders(tail(pat), index)
+        else:
+            return xar_t18_clear_pat_list(tail(pat), index)
+    else:
+        return xar_t18_clear_pat_list(pat, index)
+
+# Walk match/case/recv-match clauses; clear pattern binders before guard/body except for datum `case`.
+# local
+def xar_t18_walk_clauses(cs, index: dict[Any, Any], used: dict[Any, Any], lang: str, bind_p: bool):
     if (not pairp(cs)):
         return cs
     else:
+        c = head(cs)
         return cons(
             (
-                cons(caar(cs), xar_t18_walk_list(tail(head(cs)), index, used, lang))
-                if pairp(head(cs))
-                else head(cs)
+                (
+                    lambda inner:
+                        cons(head(c), xar_t18_walk_list(tail(c), inner, used, lang))
+                )((xar_t18_clear_pat_binders(head(c), index) if al_truthy(bind_p) else index))
+                if pairp(c)
+                else c
             ),
-            xar_t18_walk_clauses(tail(cs), index, used, lang)
+            xar_t18_walk_clauses(tail(cs), index, used, lang, bind_p)
         )
 
 # Reattach two fixed syntax fields in front of an already-walked tail.
@@ -1032,12 +1335,24 @@ def xar_t18_walk(e, index: dict[Any, Any], used: dict[Any, Any], lang: str):
             xar_t18_check_thread(tail(tail(e)))
             return xar_t18_walk_list(e, index, used, lang)
         elif al_eq(h, sym("recv-match")):
-            return cons(h, xar_t18_walk_clauses(tail(e), index, used, lang))
-        elif (al_eq(h, sym("match")) or al_eq(h, sym("case"))):
-            return xar_t18_list2(h, xar_t18_walk(head(tail(e)), index, used, lang), xar_t18_walk_clauses(tail(tail(e)), index, used, lang))
+            return cons(h, xar_t18_walk_clauses(tail(e), index, used, lang, True))
+        elif al_eq(h, sym("match")):
+            return xar_t18_list2(h, xar_t18_walk(head(tail(e)), index, used, lang), xar_t18_walk_clauses(tail(tail(e)), index, used, lang, True))
+        elif al_eq(h, sym("case")):
+            return xar_t18_list2(h, xar_t18_walk(head(tail(e)), index, used, lang), xar_t18_walk_clauses(tail(tail(e)), index, used, lang, None))
         elif al_eq(h, sym("module")):
             inside = xar_t18_aliases(tail(tail(e)), index)
             return xar_t18_list2(h, head(tail(e)), xar_t18_walk_list(tail(tail(e)), inside, used, lang))
+        elif al_eq(h, sym("impl")):
+            if al_truthy(xar_t15_param_impl_p(e)):
+                scoped = xar_t18_clear_tparams(xar_impl_cons(e), index)
+                return xar_t18_list3(h, head(tail(e)), nth(2, e), xar_t18_walk_list(tail(tail(tail(e))), scoped, used, lang))
+            else:
+                return xar_t18_list2(h, head(tail(e)), xar_t18_walk_list(tail(tail(e)), index, used, lang))
+        elif al_eq(h, sym("trait")):
+            hdr = head(tail(e))
+            scoped = (xar_t18_clear_tparams(tail(hdr), index) if pairp(hdr) else index)
+            return xar_t18_list2(h, hdr, xar_t18_walk_list(tail(tail(e)), scoped, used, lang))
         elif (al_eq(h, sym("type")) or
             al_eq(h, sym("struct")) or
             al_eq(h, sym("defstruct")) or
@@ -1051,15 +1366,17 @@ def xar_t18_walk(e, index: dict[Any, Any], used: dict[Any, Any], lang: str):
             al_eq(h, sym("defun")) or
             al_eq(h, sym("defun-local")) or
             al_eq(h, sym("defmacro"))):
+            hdr = head(tail(e))
             params = nth(2, e)
-            return xar_t18_list3(h, head(tail(e)), params, xar_t18_walk_list(tail(tail(tail(e))), xar_t18_parameters(params, index), used, lang))
+            scoped = (xar_t18_clear_tparams(tail(hdr), index) if pairp(hdr) else index)
+            return xar_t18_list3(h, hdr, params, xar_t18_walk_list(tail(tail(tail(e))), xar_t18_parameters(params, scoped), used, lang))
         elif al_eq(h, sym("lambda")):
             return xar_t18_list2(h, head(tail(e)), xar_t18_walk_list(tail(tail(e)), xar_t18_parameters(head(tail(e)), index), used, lang))
         elif (al_eq(h, sym("let")) or al_eq(h, sym("let*")) or al_eq(h, sym("par-let"))):
             bs = head(tail(e))
             star = al_eq(h, sym("let*"))
             inner = xar_t18_let_types(bs, index, index, star)
-            return xar_t18_list2(h, xar_t18_walk_bindings(bs, index, used, lang), xar_t18_walk_list(tail(tail(e)), inner, used, lang))
+            return xar_t18_list2(h, xar_t18_walk_bindings(bs, index, used, lang, star), xar_t18_walk_list(tail(tail(e)), inner, used, lang))
         elif (al_eq(h, sym("mv-let")) or al_eq(h, sym("bind"))):
             return xar_t18_list3(h, head(tail(e)), xar_t18_walk(nth(2, e), index, used, lang), xar_t18_walk_list(tail(tail(tail(e))), xar_t18_parameters(head(tail(e)), index), used, lang))
         else:
@@ -1085,6 +1402,8 @@ def xar_t18_marker_p(e) -> bool:
                     xar_t18_sealed_p(tail(e))
                     if (al_eq(h, sym("__xar_t18_kind")) or
                         al_eq(h, sym("__xar_t18_as")) or
+                        al_eq(h, sym("__xar_t18_sym_kind")) or
+                        al_eq(h, sym("__xar_t18_sym_as")) or
                         al_eq(h, sym("__xar_t18_map_has")) or
                         al_eq(h, sym("__xar_t18_map_get")) or
                         al_eq(h, sym("__xar_t18_map_get_req")) or
@@ -1109,10 +1428,13 @@ def xar_t18_predicate_p(e) -> bool:
         (
             al_eq(head(e), sym("__xar_t18_kind")) or
             (
-                al_eq(head(e), sym("__xar_t18_map_has")) or
+                al_eq(head(e), sym("__xar_t18_sym_kind")) or
                 (
-                    al_eq(head(e), sym("__xar_t18_nominal")) or
-                    (al_eq(head(e), sym("__xar_t18_equal")) or al_eq(head(e), sym("__xar_t18_exact")))
+                    al_eq(head(e), sym("__xar_t18_map_has")) or
+                    (
+                        al_eq(head(e), sym("__xar_t18_nominal")) or
+                        (al_eq(head(e), sym("__xar_t18_equal")) or al_eq(head(e), sym("__xar_t18_exact")))
+                    )
                 )
             )
         )
@@ -1886,6 +2208,12 @@ def xar_t18_st_sw_expr(expr, env, stbl) -> str:
         return xar_t18_st_sw_kind(head(tail(expr)), xar_t18_render_operand(nth(2, expr), env, stbl, "swift"), env, stbl)
     elif al_eq(h, sym("__xar_t18_as")):
         return xar_t18_st_sw_as(head(tail(expr)), xar_t18_render_operand(nth(2, expr), env, stbl, "swift"), env, stbl)
+    elif al_eq(h, sym("__xar_t18_sym_kind")):
+        v = xar_t18_render_operand(head(tail(expr)), env, stbl, "swift")
+        return ("({ (_ x: Any?) -> Bool in guard let v = x else { return false }; " + "if v is String { return true }; if let b = v as? Bool { return b }; return false }(" + v + "))")
+    elif al_eq(h, sym("__xar_t18_sym_as")):
+        v = xar_t18_render_operand(head(tail(expr)), env, stbl, "swift")
+        return ("({ (_ x: Any?) -> String in if let s = x as? String { return s }; " + "if let b = x as? Bool, b { return \"t\" }; fatalError(\"Match narrow failed\") }(" + v + "))")
     elif al_eq(h, sym("__xar_t18_map_has")):
         m = xar_t18_render_operand(head(tail(expr)), env, stbl, "swift")
         k = xar_t18_render_operand(nth(2, expr), env, stbl, "swift")
@@ -1974,6 +2302,12 @@ def xar_t18_st_kt_expr(expr, env, stbl) -> str:
         return xar_t18_st_kt_kind(head(tail(expr)), xar_t18_render_operand(nth(2, expr), env, stbl, "kotlin"), env, stbl)
     elif al_eq(h, sym("__xar_t18_as")):
         return xar_t18_st_kt_as(head(tail(expr)), xar_t18_render_operand(nth(2, expr), env, stbl, "kotlin"), env, stbl)
+    elif al_eq(h, sym("__xar_t18_sym_kind")):
+        v = xar_t18_render_operand(head(tail(expr)), env, stbl, "kotlin")
+        return ("((" + v + " as Any?).let { _x -> _x is String || _x == true })")
+    elif al_eq(h, sym("__xar_t18_sym_as")):
+        v = xar_t18_render_operand(head(tail(expr)), env, stbl, "kotlin")
+        return ("((" + v + " as Any?).let { _x -> when (_x) { is String -> _x; true -> \"t\"; else -> _x as String } })")
     elif al_eq(h, sym("__xar_t18_map_has")):
         m = xar_t18_render_operand(head(tail(expr)), env, stbl, "kotlin")
         k = xar_t18_render_operand(nth(2, expr), env, stbl, "kotlin")

@@ -1248,14 +1248,15 @@
     ((xa-air-sroa-on-cycle-p (car (get cand (car ps))) blocks blkidx) t)
     (t (xa-air-sroa-loop-grp-p (cdr ps) cand blocks blkidx))))
 
-;; One phi group `(ps fs fields consts r0 ext)` from a component `ps`, or nil without a uniformly shaped feeding root, a
-;; parameter on a CFG cycle, or (unless `ext-ok`) with an entry value feeding it.
+;; One phi group `(ps fs fields consts r0 ext)` from a component `ps`, or nil without a uniformly shaped feeding root,
+;; or with an entry value feeding it unless `ext-ok` and the group is loop-carried (only a loop can version on its
+;; shape). A group every edge feeds with fresh roots may be acyclic: an `if` or `match` whose arms each build the record.
 (def xa-air-sroa-mk-group (ps bx inc alias roots cand cvm ext-ok)
   (let* ((fe (xa-air-sroa-gf ps inc alias roots cand (cons (map) nil)))
          (fs (map-keys (car fe)))
          (r0 (if (null fs) nil (get roots (car fs)))))
     (if (or (null r0) (and (cdr fe) (not ext-ok)) (not (xa-air-sroa-shapes-ok fs roots r0))
-            (not (xa-air-sroa-loop-grp-p ps cand (car bx) (cdr bx))))
+            (and (cdr fe) (not (xa-air-sroa-loop-grp-p ps cand (car bx) (cdr bx)))))
       nil
       (let ((sp (if (equal (xa-air-sroa-r-kind r0) "pair")
                   (cons (map) (list (cons -1 "val") (cons -2 "val")))
@@ -2357,7 +2358,7 @@
 (def xa-air-opt-sroa-inl-rt-p (rt-name data-kinds)
   (or (xa-air-opt-h-inline-leaf-rt-p rt-name)
       (and (not (null (get data-kinds 'rt-ok)))
-           (or (xa-word-rt-bitop-p rt-name) (equal rt-name "rt_val_to_raw_i64") (equal rt-name "rt_i64_to_val") (equal rt-name "rt_b_vec_ref") (equal rt-name "rt_b_f64") (equal rt-name "rt_b_f64_add") (equal rt-name "rt_b_f64_sub") (equal rt-name "rt_b_f64_mul") (equal rt-name "rt_b_f64_div") (equal rt-name "rt_b_f64_lt") (equal rt-name "rt_b_f64_gt") (equal rt-name "rt_b_f64_eq") (equal rt-name "rt_b_f64_sqrt") (equal rt-name "rt_b_f64_to_int") (equal rt-name "rt_b_f64_to_bits") (equal rt-name "rt_b_bits_to_f64") (equal rt-name "rt_b_f64_vec_ref") (equal rt-name "rt_b_f32_vec_ref") (equal rt-name "rt_b_i64_vec_ref") (equal rt-name "rt_b_i32_vec_ref") (equal rt-name "rt_b_u8_vec_ref")))))
+           (or (xa-word-rt-bitop-p rt-name) (xa-word-rt-fix-p rt-name) (equal rt-name "rt_val_to_raw_i64") (equal rt-name "rt_i64_to_val") (equal rt-name "rt_b_vec_ref") (equal rt-name "rt_b_f64") (equal rt-name "rt_b_f64_add") (equal rt-name "rt_b_f64_sub") (equal rt-name "rt_b_f64_mul") (equal rt-name "rt_b_f64_div") (equal rt-name "rt_b_f64_lt") (equal rt-name "rt_b_f64_gt") (equal rt-name "rt_b_f64_eq") (equal rt-name "rt_b_f64_sqrt") (equal rt-name "rt_b_f64_to_int") (equal rt-name "rt_b_f64_to_bits") (equal rt-name "rt_b_bits_to_f64") (equal rt-name "rt_b_f64_vec_ref") (equal rt-name "rt_b_f32_vec_ref") (equal rt-name "rt_b_i64_vec_ref") (equal rt-name "rt_b_i32_vec_ref") (equal rt-name "rt_b_u8_vec_ref")))))
 
 ;; Per-function `-O2` entry with the module data kinds `dk` (or nil): SROA rounds, then f64 box forwarding, on
 ;; `loop-opt` functions; other functions (the runtime, `-O1` code) are returned unchanged.
@@ -2366,9 +2367,22 @@
     (xa-air-sroa-bx-fn (xa-air-sroa-fn-loop fn 6 nil) dk)
     fn))
 ;; Optimizes an isolated function (after `-O2` SROA and f64 box forwarding with the module data kinds `dk`, the
-;; H-to-L data-kind table its caller lowers with).
+;; H-to-L data-kind table its caller lowers with). A `loop-opt` function whose cleaned-up CFG then threads a constant
+;; tag dispatch (`xa-air-sroa-tt-clean`) runs SROA, box forwarding and the AIR-H pipeline once more on the result.
 (def xa-air-opt-h-fn-dk (fn dk)
-  (xa-air-opt-h-fn-with-literals (xa-air-opt-sroa-fn-dk fn dk) nil))
+  (xa-air-opt-h-fn-dk-lit fn dk nil))
+
+;; `xa-air-opt-h-fn-dk` with the module's literal vectors `literals` for AIR-H constant folding (the module optimizer
+;; `xa-air-opt-h-mod-opts`, so `--emit-air-l` shows the code native lowering emits). A function the W13-C certifier
+;; already finalized (`h-final`) is returned unchanged, so the certified AIR-H text is exactly what H2L lowers.
+(def xa-air-opt-h-fn-dk-lit (fn dk literals)
+  (if (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "h-final")
+    fn
+    (let ((h1 (xa-air-opt-h-fn-with-literals (xa-air-opt-sroa-fn-dk fn dk) literals)))
+      (if (not (xa-air-opt-licm-tag-p (xa-air-fn-attrs h1) "loop-opt"))
+        h1
+        (let ((t1 (xa-air-sroa-tt-clean h1)))
+          (if (eq t1 h1) h1 (xa-air-opt-h-fn-with-literals (xa-air-opt-sroa-fn-dk t1 dk) literals)))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Self-test
@@ -2403,7 +2417,8 @@
          "    (block yes ()\n      (ret y))\n    (block no ()\n      (ret n)))\n")))
 
 ;; Self-test fixture functions, part 2: a pair forwarded through a block parameter (replaced), two pairs merged at a join
-;; (kept), a pair compared by identity (kept), and a tuple read by constant index and length (replaced).
+;; (replaced: an acyclic phi group) and returned from it (kept), a pair compared by identity (kept), and a tuple read by
+;; constant index and length (replaced).
 (def xa-air-sroa-st-src-b ()
   (cat
     "  (func sroa_pair ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n"
@@ -2414,6 +2429,11 @@
     "    (block l ()\n      (= (c1 val) (h.cons a b))\n      (jump j c1))\n"
     "    (block r ()\n      (= (c2 val) (h.cons b a))\n      (jump j c2))\n"
     "    (block j ((d val))\n      (= (x val) (h.car d))\n      (ret x)))\n"
+    "  (func sroa_merge_esc ((a val) (b val) (f b1)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n"
+    "    (block entry ((a val) (b val) (f b1))\n      (br f l r))\n"
+    "    (block l ()\n      (= (c1 val) (h.cons a b))\n      (jump j c1))\n"
+    "    (block r ()\n      (= (c2 val) (h.cons b a))\n      (jump j c2))\n"
+    "    (block j ((d val))\n      (ret d)))\n"
     "  (func sroa_eq ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n"
     "    (block entry ((a val) (b val))\n      (= (c val) (h.cons a b))\n      (= (e b1) (h.eq c c))\n"
     "      (br e y n))\n    (block y ()\n      (= (x val) (h.car c))\n      (ret x))\n"
@@ -2566,7 +2586,8 @@
                                            (xa-air-sroa-st-blk-p m "sroa_vecp" "yes") (not (xa-air-sroa-st-blk-p m "sroa_vecp" "no")))
               "sroa-raw-struct-is-vec")
             (xa-air-opt-licm-st-check (fx= (xa-air-sroa-st-n m "sroa_pair" "h.cons") 0) "sroa-pair-param-replaced")
-            (xa-air-opt-licm-st-check (fx= (xa-air-sroa-st-n m "sroa_merge" "h.cons") 2) "sroa-merged-pairs-kept")
+            (xa-air-opt-licm-st-check (fx= (xa-air-sroa-st-n m "sroa_merge" "h.cons") 0) "sroa-merged-pairs-replaced")
+            (xa-air-opt-licm-st-check (fx= (xa-air-sroa-st-n m "sroa_merge_esc" "h.cons") 2) "sroa-merged-returned-kept")
             (xa-air-opt-licm-st-check (fx= (xa-air-sroa-st-n m "sroa_eq" "h.cons") 1) "sroa-identity-kept")
             (xa-air-opt-licm-st-check (fx= (xa-air-sroa-st-n m "sroa_vec" "h.vec.new") 0) "sroa-tuple-replaced")
             (xa-air-opt-licm-st-check (fx= (xa-air-sroa-st-n m "sroa_case" "h.cons") 1) "sroa-hcase-arg-kept")

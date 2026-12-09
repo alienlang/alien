@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 160 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -46,6 +46,11 @@ function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROX
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
+function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 /** Construct a normalized extern-c declaration record: (extern-c alien-name c-sym params-typed ret-type). */
@@ -53,9 +58,18 @@ export function xaFfiMkExtern(alienName: unknown, cSym: unknown, paramsTyped: un
   return [sym("extern-c"), alienName, cSym, paramsTyped, retType];
 }
 
-/** Construct a normalized export-c declaration record: (export-c c-sym alien-fn params-typed ret-type). */
+/** Construct a normalized export-c declaration record: (export-c c-sym alien-fn params-typed ret-type [on-error]). */
 export function xaFfiMkExport(cSym: unknown, alienFn: unknown, paramsTyped: unknown, retType: unknown): unknown {
   return [sym("export-c"), cSym, alienFn, paramsTyped, retType];
+}
+
+/** Construct a normalized export-c declaration record with an optional non-zero integer error sentinel at slot 5. */
+export function xaFfiMkExportErr(cSym: unknown, alienFn: unknown, paramsTyped: unknown, retType: unknown, onError: unknown): unknown {
+  if (((onError === null) || al_equal(onError, 0n))) {
+    return [sym("export-c"), cSym, alienFn, paramsTyped, retType];
+  } else {
+    return [sym("export-c"), cSym, alienFn, paramsTyped, retType, onError];
+  }
 }
 
 /** Return the Alien-side binding name of an extern-c declaration. */
@@ -96,6 +110,16 @@ export function xaFfiExpParams(d: unknown): unknown {
 /** Return the FFI return type string of an export-c declaration. */
 export function xaFfiExpRet(d: unknown): unknown {
   return nth(4n, d);
+}
+
+/** Return the compile-time integer error sentinel of an export-c declaration (default 0). */
+export function xaFfiExpOnError(d: unknown): unknown {
+  const t5 = tail(tail(tail(tail(tail(d)))));
+  if (pairp(t5)) {
+    return head(t5);
+  } else {
+    return 0n;
+  }
 }
 
 /** Check whether an ASCII byte code is a valid C identifier leading character (`A-Z`, `a-z`, `_`). */
@@ -539,10 +563,57 @@ export function xaFfiParseExtern(form: unknown): unknown {
   }
 }
 
-/** Parse and validate a top-level `(export-c "c_sym" alien-fn ((p0 ty0) ...) -> ret-ty)` form. */
+/** Return true when FFI return type `rty` supports a custom integer/pointer `:on-error` sentinel. */
+export function xaFfiOnErrorRetValidP(rty: unknown): unknown {
+  return (
+    stringp(rty) &&
+    (
+      al_equal(rty, "i64") ||
+      (
+        al_equal(rty, "u64") ||
+        (al_equal(rty, "i32") || (al_equal(rty, "u32") || al_equal(rty, "c-ptr")))
+      )
+    )
+  );
+}
+
+/** Return true when integer `v` fits in the exact signed or unsigned range of FFI return type `rty`. */
+export function xaFfiOnErrorInRangeP(rty: unknown, v: unknown): unknown {
+  if (al_equal(rty, "i32")) {
+    return (al_bool((v >= -2147483648n)) && al_bool((v <= 2147483647n)));
+  } else if (al_equal(rty, "u32")) {
+    return (al_bool((v >= 0n)) && al_bool((v <= 4294967295n)));
+  } else if (al_equal(rty, "i64")) {
+    return (al_bool((v >= -9223372036854775808n)) && al_bool((v <= 9223372036854775807n)));
+  } else if ((al_equal(rty, "u64") || al_equal(rty, "c-ptr"))) {
+    return (al_bool((v >= 0n)) && al_bool((v <= 18446744073709551615n)));
+  } else {
+    return null;
+  }
+}
+
+/** Validate the optional trailing `:on-error <const-int>` clause of an 8-element `export-c` form. */
+export function xaFfiParseExportOnError(form: unknown, ctx: unknown, rty: unknown): unknown {
+  const kw = nth(6n, form);
+  const val = nth(7n, form);
+  if (((symbolp(kw) === null) || (!(al_equal(stringDowncase(al_str(kw)), ":on-error"))))) {
+    throw new Error(("FFI error in " + (ctx + (": unknown export-c option " + (al_str(kw) + " (expected :on-error <const-int>)")))));
+  } else if ((xaFfiOnErrorRetValidP(rty) === null)) {
+    throw new Error(("FFI error in " + (ctx + (": :on-error is only allowed on integer/pointer return types (i64, int, u64, i32, u32, c-ptr), not " + rty))));
+  } else if (((numberp(val) === null) || f64p(val))) {
+    throw new Error(("FFI error in " + (ctx + (": :on-error value must be a compile-time integer literal, got " + al_str(val)))));
+  } else if ((xaFfiOnErrorInRangeP(rty, val) === null)) {
+    throw new Error(("FFI error in " + (ctx + (": :on-error value " + (al_str(val) + (" is out of range for return type " + rty))))));
+  } else {
+    return val;
+  }
+}
+
+/** Parse and validate a top-level `(export-c "c_sym" alien-fn ((p0 ty0) ...) -> ret-ty [:on-error <const-int>])` form. */
 export function xaFfiParseExport(form: unknown): unknown {
-  if (((pairp(form) === null) || (!(xaFfiListLen(form) === 6n)))) {
-    throw new Error("FFI error: export-c requires (export-c \"c_sym\" alien-fn ((p0 ty0) ...) -> ret-ty)");
+  const flen = (pairp(form) ? xaFfiListLen(form) : -1n);
+  if ((!((flen === 6n) || (flen === 8n)))) {
+    throw new Error("FFI error: export-c requires (export-c \"c_sym\" alien-fn ((p0 ty0) ...) -> ret-ty [:on-error <const-int>])");
   } else {
     const cSym = nth(1n, form);
     const afnSym = nth(2n, form);
@@ -571,7 +642,8 @@ export function xaFfiParseExport(form: unknown): unknown {
       } else if ((xaFfiRetTypeValidP(rty) === null)) {
         throw new Error(("FFI error in " + (ctx + (": invalid FFI return type " + al_str(rawRet)))));
       } else {
-        return xaFfiMkExport(cSym, al_str(afnSym), params, rty);
+        const onErr = ((flen === 8n) ? xaFfiParseExportOnError(form, ctx, rty) : 0n);
+        return xaFfiMkExportErr(cSym, al_str(afnSym), params, rty, onErr);
       }
     }
   }
@@ -895,20 +967,114 @@ export function xaFfiValidateExternsLoop(exts: unknown, isa: unknown, symPfx: un
   }
 }
 
-/** Check every `(export-c ...)` parameter type against the target Alien function's normalized and raw types. */
-export function xaFfiCheckExpParamsLoop(ffiPs: unknown, normPs: unknown, rawPs: unknown, idx: unknown, csym: unknown, afn: unknown): unknown {
+/** Return true when object-CLI flag `a` consumes a following value argument after `--`. */
+export function xaFfiCliObjValFlagP(a: unknown): unknown {
+  return xaFfiStrInP(a, [
+    "--target",
+    "--out-obj",
+    "--gc-size",
+    "--lib-prefix",
+    "--emit-header",
+    "--emit-modulemap",
+    "--minos",
+    "--sdk-version",
+    "--caps",
+    "--file",
+    "--aln-manifest",
+    "--wasm-min-pages",
+    "--wasm-max-pages",
+    "--debug-comp-dir",
+    "--debug-src",
+    "--debug-rt",
+    "--debug-rt-root"
+  ]);
+}
+
+/** Scan compiler argv after `--` for `--strict-c-abi`, skipping values of value-taking object flags. */
+export function xaFfiCliStrictCAbiAfterDdP(argv: unknown, seenDd: unknown): unknown {
+  if ((!pairp(argv))) {
+    return null;
+  } else {
+    const a = head(argv);
+    const rest = tail(argv);
+    if ((!al_truthy(seenDd))) {
+      return xaFfiCliStrictCAbiAfterDdP(rest, al_equal(a, "--"));
+    } else if (al_equal(a, "--strict-c-abi")) {
+      return true;
+    } else if (al_truthy(xaFfiCliObjValFlagP(a))) {
+      if (pairp(rest)) {
+        return xaFfiCliStrictCAbiAfterDdP(tail(rest), true);
+      } else {
+        return null;
+      }
+    } else {
+      return xaFfiCliStrictCAbiAfterDdP(rest, true);
+    }
+  }
+}
+
+/** Return true when `--strict-c-abi` was passed after `--` in the compiler process argv (nil under Stage-0 VM). */
+/** @caps (!io !try) */
+export function xaFfiCliStrictCAbiP(): unknown {
+  const r = xaTry(
+    (() => {
+      return sysArgv();
+    })
+  );
+  if ((al_eq(al_vec_ref(r, 0n), sym("ok")) && pairp(al_vec_ref(r, 1n)))) {
+    return xaFfiCliStrictCAbiAfterDdP(tail(al_vec_ref(r, 1n)), null);
+  } else {
+    return null;
+  }
+}
+
+/** Return true when C FFI parameter type `fty` is `i64` (int64_t) targeting a narrow 61-bit Alien `i64`/`fixnum` param. */
+export function xaFfiStrictI64NarrowP(fty: unknown, nty: unknown, rawTy: unknown): unknown {
+  return (
+    al_equal(fty, "i64")
+      ? (
+        al_equal(nty, 1n)
+          ? true
+          : (() => {
+            const ratom = xaFfiRawTypeAtom(rawTy);
+            return (al_equal(ratom, "i64") || al_equal(ratom, "fixnum"));
+          })()
+      )
+      : null
+  );
+}
+
+/** Raise an actionable `--strict-c-abi` diagnostic for a narrow 61-bit Alien parameter paired with C `i64`. */
+export function xaFfiStrictI64Err(ctx: unknown, idx: unknown, afn: unknown, rawTy: unknown): unknown {
+  const ratom = xaFfiRawTypeAtom(rawTy);
+  const disp = ((al_equal(ratom, "i64") || al_equal(ratom, "fixnum")) ? ratom : "i64");
+  throw new Error(("FFI error in " + (ctx + (": --strict-c-abi rejects narrow 61-bit Alien parameter " + (al_str(idx) + (" (" + (disp + (") of " + (afn + " for C i64 (int64_t); declare the Alien parameter as full 64-bit int (or narrow the C ABI type to i32/u32)")))))))));
+}
+
+/**
+ * Check every `(export-c ...)` parameter type against the target Alien function's normalized and raw types, enforcing
+ * `--strict-c-abi` 64-bit integer soundness when `strict-p` is non-nil.
+ */
+export function xaFfiCheckExpParamsLoopOpts(ffiPs: unknown, normPs: unknown, rawPs: unknown, idx: unknown, csym: unknown, afn: unknown, strictP: unknown): unknown {
   if ((ffiPs === null)) {
     return true;
   } else {
     const fty = tail(head(ffiPs));
     const nty = (pairp(normPs) ? head(normPs) : 0n);
     const rty = (pairp(rawPs) ? head(rawPs) : null);
-    if (al_truthy(xaFfiAlienTypeCompatP(fty, nty, rty, null))) {
-      return xaFfiCheckExpParamsLoop(tail(ffiPs), (pairp(normPs) ? tail(normPs) : null), (pairp(rawPs) ? tail(rawPs) : null), al_wrap((idx + 1n)), csym, afn);
+    if ((al_truthy(strictP) && al_truthy(xaFfiStrictI64NarrowP(fty, nty, rty)))) {
+      return xaFfiStrictI64Err(("export-c " + csym), idx, afn, rty);
+    } else if (al_truthy(xaFfiAlienTypeCompatP(fty, nty, rty, null))) {
+      return xaFfiCheckExpParamsLoopOpts(tail(ffiPs), (pairp(normPs) ? tail(normPs) : null), (pairp(rawPs) ? tail(rawPs) : null), al_wrap((idx + 1n)), csym, afn, strictP);
     } else {
       throw new Error(("FFI error in export-c " + (csym + (": parameter " + (al_str(idx) + (" of " + (afn + (" is incompatible with FFI type " + fty))))))));
     }
   }
+}
+
+/** Check every `(export-c ...)` parameter type against the target Alien function's normalized and raw types. */
+export function xaFfiCheckExpParamsLoop(ffiPs: unknown, normPs: unknown, rawPs: unknown, idx: unknown, csym: unknown, afn: unknown): unknown {
+  return xaFfiCheckExpParamsLoopOpts(ffiPs, normPs, rawPs, idx, csym, afn, null);
 }
 
 /** Detect optional-arity markers even when parsed as ordinary parameter names. */
@@ -941,6 +1107,8 @@ export function xaFfiValidateExportsLoop(exps: unknown, mod: unknown, isa: unkno
     const afn = xaFfiExpAlienFn(d);
     const ps = xaFfiExpParams(d);
     const rty = xaFfiExpRet(d);
+    const onErr = xaFfiExpOnError(d);
+    const strictP = xaCmodStrictCAbiP(mod);
     const nsym = xaFfiNormSym(symPfx, csym);
     const _ns = ((xaFfiInternalPrefix(csym) === null) ? xaFfiCheckCSymbolNamespace(nsym) : true);
     const why = xaFfiExportReservedWhy(csym, palImports);
@@ -950,6 +1118,11 @@ export function xaFfiValidateExportsLoop(exps: unknown, mod: unknown, isa: unkno
         : (() => { throw new Error(("FFI error: export-c symbol " + (csym + (" is reserved: " + why)))); })()
     );
     const _rok = xaFfiCheckAbiRegs(ps, isa, ("export-c " + csym));
+    const _werr = (
+      (al_equal(isa, "wasm32") && al_equal(rty, "c-ptr") && (onErr > 4294967295n))
+        ? (() => { throw new Error(("FFI error in export-c " + (csym + ": :on-error value for wasm32 c-ptr must fit in u32 [0, 4294967295]"))); })()
+        : true
+    );
     const hit = xaSbGetVal(nsym, tbl);
     if ((!(hit === null))) {
       throw new Error(("FFI error: export-c symbol collides with " + (al_str(head(hit)) + (" symbol " + nsym))));
@@ -978,7 +1151,7 @@ export function xaFfiValidateExportsLoop(exps: unknown, mod: unknown, isa: unkno
         const rawRec = ((stypes === null) ? null : xaSbGetVal((" ?ffi_raw:" + afn), stypes));
         const rawPs = (pairp(rawRec) ? head(rawRec) : null);
         const rawRet = (pairp(rawRec) ? tail(rawRec) : null);
-        const _pok = xaFfiCheckExpParamsLoop(ps, normPs, rawPs, 0n, csym, afn);
+        const _pok = xaFfiCheckExpParamsLoopOpts(ps, normPs, rawPs, 0n, csym, afn, strictP);
         if ((xaFfiAlienTypeCompatP(rty, normRet, rawRet, true) === null)) {
           throw new Error(("FFI error in export-c " + (csym + (": return type of " + (afn + (" is incompatible with FFI type " + rty))))));
         } else {
@@ -1395,20 +1568,30 @@ export function xaFfiCbDescsFrozen(ds: unknown, acc: unknown): unknown {
   }
 }
 
-/** Check every callback parameter type against the target Alien function's normalized and raw parameter types. */
-export function xaFfiCheckCbParamsLoop(ffiPs: unknown, normPs: unknown, rawPs: unknown, idx: unknown, afn: unknown): unknown {
+/**
+ * Check every callback parameter type against the target Alien function's normalized and raw parameter types,
+ * enforcing `--strict-c-abi` 64-bit integer soundness when `strict-p` is non-nil.
+ */
+export function xaFfiCheckCbParamsLoopOpts(ffiPs: unknown, normPs: unknown, rawPs: unknown, idx: unknown, afn: unknown, strictP: unknown): unknown {
   if ((ffiPs === null)) {
     return true;
   } else {
     const fty = tail(head(ffiPs));
     const nty = (pairp(normPs) ? head(normPs) : 0n);
     const rty = (pairp(rawPs) ? head(rawPs) : null);
-    if (al_truthy(xaFfiAlienTypeCompatP(fty, nty, rty, null))) {
-      return xaFfiCheckCbParamsLoop(tail(ffiPs), (pairp(normPs) ? tail(normPs) : null), (pairp(rawPs) ? tail(rawPs) : null), al_wrap((idx + 1n)), afn);
+    if ((al_truthy(strictP) && al_truthy(xaFfiStrictI64NarrowP(fty, nty, rty)))) {
+      return xaFfiStrictI64Err(("ffi-callback " + afn), idx, afn, rty);
+    } else if (al_truthy(xaFfiAlienTypeCompatP(fty, nty, rty, null))) {
+      return xaFfiCheckCbParamsLoopOpts(tail(ffiPs), (pairp(normPs) ? tail(normPs) : null), (pairp(rawPs) ? tail(rawPs) : null), al_wrap((idx + 1n)), afn, strictP);
     } else {
       throw new Error(("FFI error in ffi-callback " + (afn + (": parameter " + (al_str(idx) + (" of " + (afn + (" is incompatible with FFI type " + fty))))))));
     }
   }
+}
+
+/** Check every callback parameter type against the target Alien function's normalized and raw parameter types. */
+export function xaFfiCheckCbParamsLoop(ffiPs: unknown, normPs: unknown, rawPs: unknown, idx: unknown, afn: unknown): unknown {
+  return xaFfiCheckCbParamsLoopOpts(ffiPs, normPs, rawPs, idx, afn, null);
 }
 
 /** Validate all collected callback descriptors against their target top-level Alien `def` functions. */
@@ -1445,7 +1628,7 @@ export function xaFfiValidateCallbacksLoop(cbs: unknown, mod: unknown, isa: unkn
       const rawRec = ((stypes === null) ? null : xaSbGetVal((" ?ffi_raw:" + afn), stypes));
       const rawPs = (pairp(rawRec) ? head(rawRec) : null);
       const rawRet = (pairp(rawRec) ? tail(rawRec) : null);
-      const _pok = xaFfiCheckCbParamsLoop(ps, normPs, rawPs, 0n, afn);
+      const _pok = xaFfiCheckCbParamsLoopOpts(ps, normPs, rawPs, 0n, afn, xaCmodStrictCAbiP(mod));
       if ((xaFfiAlienTypeCompatP(rty, normRet, rawRet, true) === null)) {
         throw new Error(("FFI error in ffi-callback " + (afn + (": return type of " + (afn + (" is incompatible with FFI type " + rty))))));
       } else {
@@ -2196,8 +2379,11 @@ export function xaFfiCollectCbTypedefsDecls(decls: unknown, pfx: unknown, cbMap:
   }
 }
 
-/** Format all `(export-c ...)` entries into C99 function prototype lines, using `cb-map` for any callback typedefs. */
-export function xaFfiEmitExportsLoopCb(exps: unknown, cbMap: unknown, acc: unknown): unknown {
+/**
+ * Format all `(export-c ...)` entries into C99 function prototype lines, using `cb-map` for callback typedefs and
+ * annotating non-zero `:on-error` sentinels with `<pfx>alien_last_error()`.
+ */
+export function xaFfiEmitExportsLoopCbPfx(exps: unknown, cbMap: unknown, pfx: unknown, acc: unknown): unknown {
   if ((exps === null)) {
     return acc;
   } else {
@@ -2205,11 +2391,22 @@ export function xaFfiEmitExportsLoopCb(exps: unknown, cbMap: unknown, acc: unkno
     const csym = xaFfiExpCSym(d);
     const ps = xaFfiExpParams(d);
     const rty = xaFfiExpRet(d);
+    const onErr = xaFfiExpOnError(d);
     const retC = xaFfiTypeToC99(rty);
     const psC = xaFfiC99ParamsLoopCb(ps, 0n, new Map(), cbMap, "");
-    const line = (xaFfiC99Decl(retC, csym) + ("(" + (psC + ");\n")));
-    return xaFfiEmitExportsLoopCb(tail(exps), cbMap, (acc + line));
+    const note = (
+      al_equal(onErr, 0n)
+        ? ""
+        : (" /* returns " + (al_str(onErr) + (" on runtime/lifecycle error; inspect " + (pfx + "alien_last_error() */"))))
+    );
+    const line = (xaFfiC99Decl(retC, csym) + ("(" + (psC + (");" + (note + "\n")))));
+    return xaFfiEmitExportsLoopCbPfx(tail(exps), cbMap, pfx, (acc + line));
   }
+}
+
+/** Format all `(export-c ...)` entries into C99 function prototype lines, using `cb-map` for any callback typedefs. */
+export function xaFfiEmitExportsLoopCb(exps: unknown, cbMap: unknown, acc: unknown): unknown {
+  return xaFfiEmitExportsLoopCbPfx(exps, cbMap, "", acc);
 }
 
 /** Format all `(export-c ...)` entries into C99 function prototype lines. */
@@ -2306,7 +2503,7 @@ export function xaFfiEmitHeaderExt(exports: unknown, externs: unknown, libPfx: u
     const body = (
       (exports === null)
         ? ""
-        : ("/* User-exported Alien functions (export-c) */\n" + (xaFfiEmitExportsLoopCb(exports, cbMap, "") + "\n"))
+        : ("/* User-exported Alien functions (export-c) */\n" + (xaFfiEmitExportsLoopCbPfx(exports, cbMap, pfx, "") + "\n"))
     );
     const ftr = ("#ifdef __cplusplus\n}\n#endif\n\n#endif /* " + (guard + " */\n"));
     return xaFfiJoinStrs([hdr, incs, cbSec, life, body, ftr], "");

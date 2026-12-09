@@ -120,6 +120,7 @@ struct CUevent_st {
 
 static struct CUctx_st g_primary_ctx = {0, 0};
 static CUstream g_stream;
+static CUstream g_capture_stream;
 
 static struct CUgraph_st *g_capture;
 static int g_capture_mode;
@@ -989,6 +990,28 @@ static void mock_exec_fp8_qgemm(const MockGraphNode *n) {
     }
 }
 
+static void mock_exec_cr9_cast(const MockGraphNode *n, int kind) {
+    const void *in = (const void *)(uintptr_t)n->params[0];
+    void *out = (void *)(uintptr_t)n->params[1];
+    uint64_t cnt = n->params[3];
+    if (!in || !out || cnt == 0) return;
+    for (uint64_t i = 0; i < cnt; ++i) {
+        if (kind == 0) {
+            ((uint16_t *)out)[i] = mock_pr_f32_to_bf16(((const float *)in)[i]);
+        } else if (kind == 1) {
+            ((uint16_t *)out)[i] = mock_pr_f32_to_f16(((const float *)in)[i]);
+        } else if (kind == 2) {
+            ((float *)out)[i] = mock_pr_bf16_to_f32(((const uint16_t *)in)[i]);
+        } else if (kind == 3) {
+            ((float *)out)[i] = mock_pr_f16_to_f32(((const uint16_t *)in)[i]);
+        } else if (kind == 4) {
+            ((uint16_t *)out)[i] = mock_pr_f32_to_f16(mock_pr_bf16_to_f32(((const uint16_t *)in)[i]));
+        } else {
+            ((uint16_t *)out)[i] = mock_pr_f32_to_bf16(mock_pr_f16_to_f32(((const uint16_t *)in)[i]));
+        }
+    }
+}
+
 static void mock_dispatch_kernel(struct CUfunc_st *func, const MockGraphNode *n) {
     if (!func) return;
     const char *name = func->name;
@@ -1022,6 +1045,12 @@ static void mock_dispatch_kernel(struct CUfunc_st *func, const MockGraphNode *n)
     else if (strcmp(name, "alien_vec_mul_f32") == 0) mock_exec_vec_bin_f32(n, 2);
     else if (strcmp(name, "alien_vec_div_f32") == 0) mock_exec_vec_bin_f32(n, 3);
     else if (strcmp(name, "alien_vec_max_f32") == 0) mock_exec_vec_bin_f32(n, 4); /* CR3-W2: max.NaN.f32 */
+    else if (strcmp(name, "alien_cr9_cast_f32_bf16") == 0) mock_exec_cr9_cast(n, 0);
+    else if (strcmp(name, "alien_cr9_cast_f32_f16") == 0) mock_exec_cr9_cast(n, 1);
+    else if (strcmp(name, "alien_cr9_cast_bf16_f32") == 0) mock_exec_cr9_cast(n, 2);
+    else if (strcmp(name, "alien_cr9_cast_f16_f32") == 0) mock_exec_cr9_cast(n, 3);
+    else if (strcmp(name, "alien_cr9_cast_bf16_f16") == 0) mock_exec_cr9_cast(n, 4);
+    else if (strcmp(name, "alien_cr9_cast_f16_bf16") == 0) mock_exec_cr9_cast(n, 5);
     /* CR2-W3 end */
     /* Unknown kernels are silently ignored by the mock (other kernels under test
      * use their own mock paths; the plan auto-capture path only launches the 9 above). */
@@ -1080,6 +1109,11 @@ static int mock_kernel_schema(const char *name, int *out_sizes, int max_sizes) {
              strcmp(name, "alien_vec_mul_f32") == 0 || strcmp(name, "alien_vec_div_f32") == 0 ||
              strcmp(name, "alien_vec_max_f32") == 0) { src = PR_VB; n = 4; }
     else if (strcmp(name, "alien_topk_f32_radix") == 0) { src = TOPK; n = 6; } /* CR3-W1 */
+    else if (strcmp(name, "alien_cr9_cast_f32_bf16") == 0 || strcmp(name, "alien_cr9_cast_f32_f16") == 0 ||
+             strcmp(name, "alien_cr9_cast_bf16_f32") == 0 || strcmp(name, "alien_cr9_cast_f16_f32") == 0 ||
+             strcmp(name, "alien_cr9_cast_bf16_f16") == 0 || strcmp(name, "alien_cr9_cast_f16_bf16") == 0) {
+        src = PR_VB; n = 4;
+    }
     /* CR2-W3 end */
     else return 0;
     if (n > max_sizes) n = max_sizes;
@@ -1100,8 +1134,12 @@ static void mock_snapshot_params(MockGraphNode *node, const char *name,
     }
 }
 
+static int mock_stream_valid(CUstream s) {
+    return s != NULL && s->magic == MOCK_STREAM_MAGIC;
+}
+
 static int mock_capturing(CUstream s) {
-    return g_capture != NULL && s != NULL && s == g_stream;
+    return g_capture != NULL && s != NULL && s == g_capture_stream;
 }
 
 /* Fails a call that conflicts with the active capture and invalidates it. */
@@ -1112,7 +1150,8 @@ static CUresult mock_capture_violation(CUresult code) {
 
 /* Legacy-stream work is invalid while a blocking (non-NON_BLOCKING) stream captures. */
 static int mock_legacy_conflict(void) {
-    return g_capture != NULL && g_stream != NULL && (g_stream->flags & MOCK_STREAM_NON_BLOCKING) == 0;
+    return g_capture != NULL && g_capture_stream != NULL &&
+           (g_capture_stream->flags & MOCK_STREAM_NON_BLOCKING) == 0;
 }
 
 /* A potentially unsafe call is allowed mid-capture only when the capture or the calling
@@ -1158,7 +1197,7 @@ static void mock_memset_exec(CUdeviceptr dst, unsigned int value, unsigned int e
 
 static CUresult mock_memset_async(CUdeviceptr dst, unsigned int value, unsigned int elem_size,
                                   size_t count, CUstream stream) {
-    if (!stream || stream != g_stream) return CUDA_ERROR_INVALID_VALUE;
+    if (!mock_stream_valid(stream)) return CUDA_ERROR_INVALID_VALUE;
     if (count == 0) return CUDA_SUCCESS;
     if (dst == 0) return CUDA_ERROR_INVALID_VALUE;
     if (mock_capturing(stream)) {
@@ -1259,6 +1298,15 @@ CUresult cuDeviceGet(CUdevice *device, int ordinal) {
     return CUDA_SUCCESS;
 }
 
+CUresult cuCtxGetDevice(CUdevice *device) {
+    mock_log_call("cuCtxGetDevice");
+    if (!device) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    *device = g_primary_ctx.dev;
+    return CUDA_SUCCESS;
+}
+
 CUresult cuDeviceGetName(char *name, int len, CUdevice dev) {
     mock_log_call("cuDeviceGetName");
     if (!name || len <= 0 || dev < 0 || dev >= mock_num_gpus()) {
@@ -1279,10 +1327,19 @@ CUresult cuDeviceGetAttribute(int *pi, int attrib, CUdevice dev) {
     if (!pi || dev < 0 || dev >= mock_num_gpus()) {
         return CUDA_ERROR_INVALID_VALUE;
     }
-    if (attrib == 75) {
-        *pi = 8;
-    } else if (attrib == 76) {
-        *pi = 0;
+    if (attrib == CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR) {
+        const char *env_maj = getenv("ALIEN_ML_MOCK_CC_MAJOR");
+        *pi = (env_maj && env_maj[0] != '\0') ? (int)strtol(env_maj, NULL, 10) : 8;
+    } else if (attrib == CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR) {
+        const char *env_min = getenv("ALIEN_ML_MOCK_CC_MINOR");
+        *pi = (env_min && env_min[0] != '\0') ? (int)strtol(env_min, NULL, 10) : 0;
+    } else if (attrib == 16) { /* CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT */
+        const char *env_sms = getenv("ALIEN_ML_MOCK_SM_COUNT");
+        *pi = (env_sms && env_sms[0] != '\0') ? (int)strtol(env_sms, NULL, 10) : 108;
+    } else if (attrib == CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK) {
+        *pi = MOCK_DEFAULT_MAX_DYNAMIC_SMEM;
+    } else if (attrib == CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN) {
+        *pi = MOCK_SM80_MAX_DYNAMIC_SMEM;
     } else {
         *pi = 0;
     }
@@ -1456,7 +1513,7 @@ CUresult cuMemcpyDtoD_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size_t By
 #ifndef ALIEN_ML_MOCK_OMIT_DTOD_ASYNC
 CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size_t ByteCount, CUstream hStream) {
     mock_log_call("cuMemcpyDtoDAsync_v2");
-    if (!hStream || hStream != g_stream || mock_fault("ALIEN_ML_MOCK_CUDA_FAIL_DTOD_ASYNC")) {
+    if (!hStream || hStream->magic != MOCK_STREAM_MAGIC || mock_fault("ALIEN_ML_MOCK_CUDA_FAIL_DTOD_ASYNC")) {
         return CUDA_ERROR_INVALID_VALUE;
     }
     if (ByteCount == 0) return CUDA_SUCCESS;
@@ -1560,6 +1617,30 @@ CUresult cuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const char *name)
     return CUDA_SUCCESS;
 }
 
+CUresult cuFuncGetAttribute(int *pi, int attrib, CUfunction hfunc) {
+    mock_log_call("cuFuncGetAttribute");
+    if (!pi || !hfunc) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if (attrib == CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES) {
+        const char *env_s = getenv("ALIEN_ML_MOCK_STATIC_SMEM");
+        if (env_s && env_s[0] != '\0') {
+            long v = strtol(env_s, NULL, 10);
+            if (v >= 0 && v <= MOCK_SM80_MAX_DYNAMIC_SMEM) {
+                *pi = (int)v;
+                return CUDA_SUCCESS;
+            }
+        }
+        *pi = 0;
+        return CUDA_SUCCESS;
+    }
+    if (attrib == MOCK_FUNC_ATTR_MAX_DYNAMIC_SMEM) {
+        *pi = hfunc->max_dynamic_smem;
+        return CUDA_SUCCESS;
+    }
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+
 CUresult cuFuncSetAttribute(CUfunction hfunc, int attrib, int value) {
     mock_log_call("cuFuncSetAttribute");
     if (!hfunc) {
@@ -1570,6 +1651,12 @@ CUresult cuFuncSetAttribute(CUfunction hfunc, int attrib, int value) {
             return CUDA_ERROR_INVALID_VALUE;
         }
         hfunc->max_dynamic_smem = value;
+        return CUDA_SUCCESS;
+    }
+    if (attrib == CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT) {
+        if (value < 0 || value > 100) {
+            return CUDA_ERROR_INVALID_VALUE;
+        }
         return CUDA_SUCCESS;
     }
     return CUDA_ERROR_NOT_SUPPORTED;
@@ -1631,7 +1718,7 @@ CUresult cuLaunchKernel(CUfunction f,
                         void **kernelParams, void **extra) {
     (void)extra;
     mock_log_call("cuLaunchKernel");
-    if (!f || !hStream || hStream != g_stream) {
+    if (!f || !mock_stream_valid(hStream)) {
         return CUDA_ERROR_INVALID_VALUE;
     }
     if (sharedMemBytes > (unsigned int)f->max_dynamic_smem) {
@@ -1664,7 +1751,7 @@ CUresult cuThreadExchangeStreamCaptureMode(CUstreamCaptureMode *mode) {
 
 CUresult cuStreamBeginCapture_v2(CUstream hStream, CUstreamCaptureMode mode) {
     mock_log_call("cuStreamBeginCapture_v2");
-    if (!hStream || hStream != g_stream || mode < CU_STREAM_CAPTURE_MODE_GLOBAL ||
+    if (!mock_stream_valid(hStream) || mode < CU_STREAM_CAPTURE_MODE_GLOBAL ||
         mode > CU_STREAM_CAPTURE_MODE_RELAXED) {
         return CUDA_ERROR_INVALID_VALUE;
     }
@@ -1672,6 +1759,7 @@ CUresult cuStreamBeginCapture_v2(CUstream hStream, CUstreamCaptureMode mode) {
     struct CUgraph_st *g = (struct CUgraph_st *)calloc(1, sizeof(*g));
     if (!g) return CUDA_ERROR_OUT_OF_MEMORY;
     g_capture = g;
+    g_capture_stream = hStream;
     g_capture_mode = mode;
     g_capture_invalid = 0;
     return CUDA_SUCCESS;
@@ -1679,12 +1767,13 @@ CUresult cuStreamBeginCapture_v2(CUstream hStream, CUstreamCaptureMode mode) {
 
 CUresult cuStreamEndCapture(CUstream hStream, CUgraph *phGraph) {
     mock_log_call("cuStreamEndCapture");
-    if (!phGraph || !hStream || hStream != g_stream) return CUDA_ERROR_INVALID_VALUE;
+    if (!phGraph || !mock_stream_valid(hStream)) return CUDA_ERROR_INVALID_VALUE;
     *phGraph = NULL;
-    if (!g_capture) return CUDA_ERROR_ILLEGAL_STATE;
+    if (!g_capture || hStream != g_capture_stream) return CUDA_ERROR_ILLEGAL_STATE;
     struct CUgraph_st *g = g_capture;
     int invalid = g_capture_invalid;
     g_capture = NULL;
+    g_capture_stream = NULL;
     g_capture_invalid = 0;
     if (invalid) {
         free(g->nodes);
@@ -1698,8 +1787,11 @@ CUresult cuStreamEndCapture(CUstream hStream, CUgraph *phGraph) {
 /* Reports CU_STREAM_CAPTURE_STATUS_NONE (0), _ACTIVE (1) or _INVALIDATED (2). */
 CUresult cuStreamIsCapturing(CUstream hStream, int *captureStatus) {
     mock_log_call("cuStreamIsCapturing");
-    if (!hStream || !captureStatus) return CUDA_ERROR_INVALID_VALUE;
-    *captureStatus = mock_capturing(hStream) ? (g_capture_invalid ? 2 : 1) : 0;
+    if (!captureStatus || mock_fault("ALIEN_ML_MOCK_CUDA_FAIL_CAP_QUERY") || g_mock_ctx_fault) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if (hStream && !mock_stream_valid(hStream)) return CUDA_ERROR_INVALID_VALUE;
+    *captureStatus = (hStream && mock_capturing(hStream)) ? (g_capture_invalid ? 2 : 1) : 0;
     return CUDA_SUCCESS;
 }
 
@@ -1729,7 +1821,7 @@ CUresult cuGraphInstantiate(CUgraphExec *phExec, CUgraph hGraph, void *phErrorNo
 
 CUresult cuGraphLaunch(CUgraphExec hExec, CUstream hStream) {
     mock_log_call("cuGraphLaunch");
-    if (!hExec || !hStream || hStream != g_stream) return CUDA_ERROR_INVALID_VALUE;
+    if (!hExec || !mock_stream_valid(hStream)) return CUDA_ERROR_INVALID_VALUE;
     if (g_capture) return mock_capture_violation(CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
     /* ALIEN_ML_MOCK_CUDA_GRAPH_ABORT_LAUNCH=K makes the K-th launch (1-based) replay every node before
      * the graph's last kernel launch and then fail, like a graph aborted mid-run. */
@@ -1762,7 +1854,7 @@ CUresult cuGraphExecDestroy(CUgraphExec hExec) {
 
 /* Runs host work in stream order: recorded as a MOCK_NODE_HOST while the stream captures. */
 static CUresult mock_enqueue_host(CUstream s, MockHostFn fn, const void *ctx, size_t len) {
-    if (!s || s != g_stream || !fn || len > MOCK_HOST_CTX_MAX) return CUDA_ERROR_INVALID_VALUE;
+    if (!mock_stream_valid(s) || !fn || len > MOCK_HOST_CTX_MAX) return CUDA_ERROR_INVALID_VALUE;
     if (mock_capturing(s)) {
         MockGraphNode n;
         memset(&n, 0, sizeof(n));
@@ -1789,13 +1881,13 @@ CUresult cuStreamCreate(CUstream *phStream, unsigned int Flags) {
     s->magic = MOCK_STREAM_MAGIC;
     s->enqueue_host = mock_enqueue_host;
     *phStream = s;
-    g_stream = s;
+    if (!g_stream) g_stream = s;
     return CUDA_SUCCESS;
 }
 
 CUresult cuStreamSynchronize(CUstream hStream) {
     mock_log_call("cuStreamSynchronize");
-    if ((hStream && hStream != g_stream) || mock_fault("ALIEN_ML_MOCK_CUDA_FAIL_SYNC") || g_mock_ctx_fault) {
+    if ((hStream && hStream->magic != MOCK_STREAM_MAGIC) || mock_fault("ALIEN_ML_MOCK_CUDA_FAIL_SYNC") || g_mock_ctx_fault) {
         return CUDA_ERROR_INVALID_VALUE;
     }
     /* NULL is the legacy default stream. Mock work completes synchronously, so draining it only
@@ -1821,14 +1913,16 @@ CUresult cuStreamDestroy_v2(CUstream hStream) {
     if (!hStream) {
         return CUDA_ERROR_INVALID_VALUE;
     }
-    if (hStream == g_stream && g_capture) {
+    if (hStream == g_capture_stream && g_capture) {
         /* Destroying a capturing stream abandons (and frees) the partial graph. */
         free(g_capture->nodes);
         free(g_capture);
         g_capture = NULL;
+        g_capture_stream = NULL;
         g_capture_invalid = 0;
     }
-    g_stream = NULL;
+    if (hStream == g_stream) g_stream = NULL;
+    hStream->magic = 0;
     free(hStream);
     return CUDA_SUCCESS;
 }
@@ -1848,9 +1942,8 @@ CUresult cuEventCreate(CUevent *phEvent, unsigned int Flags) {
 }
 
 CUresult cuEventRecord(CUevent hEvent, CUstream hStream) {
-    (void)hStream;
     mock_log_call("cuEventRecord");
-    if (!hEvent) {
+    if (!hEvent || (hStream && !mock_stream_valid(hStream))) {
         return CUDA_ERROR_INVALID_VALUE;
     }
     clock_gettime(CLOCK_MONOTONIC, &hEvent->ts);
@@ -1889,3 +1982,79 @@ CUresult cuEventDestroy_v2(CUevent hEvent) {
     free(hEvent);
     return CUDA_SUCCESS;
 }
+
+CUresult cuStreamWaitEvent(CUstream hStream, CUevent hEvent, unsigned int Flags) {
+    (void)Flags;
+    mock_log_call("cuStreamWaitEvent");
+    if (!hEvent || (hStream && !mock_stream_valid(hStream))) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    return CUDA_SUCCESS;
+}
+
+CUresult cuStreamQuery(CUstream hStream) {
+    mock_log_call("cuStreamQuery");
+    if ((hStream && !mock_stream_valid(hStream)) ||
+        mock_fault("ALIEN_ML_MOCK_CUDA_FAIL_SYNC") || g_mock_ctx_fault) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    return CUDA_SUCCESS;
+}
+
+CUresult cuEventQuery(CUevent hEvent) {
+    mock_log_call("cuEventQuery");
+    if (!hEvent || mock_fault("ALIEN_ML_MOCK_CUDA_FAIL_SYNC") || g_mock_ctx_fault) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if (mock_fault("ALIEN_ML_MOCK_CUDA_EVENT_NOT_READY")) {
+        return (CUresult)600; /* CUDA_ERROR_NOT_READY */
+    }
+    return CUDA_SUCCESS;
+}
+
+CUresult cuTensorMapEncodeTiled(
+    void *tensorMap, int tensorDataType, uint32_t tensorRank, void *globalAddress,
+    const uint64_t *globalDim, const uint64_t *globalStrides, const uint32_t *boxDim,
+    const uint32_t *elementStrides, int interleave, int swizzle, int l2Promotion, int oobFill
+) {
+    (void)tensorDataType;
+    (void)globalStrides;
+    (void)interleave;
+    (void)swizzle;
+    (void)l2Promotion;
+    (void)oobFill;
+    mock_log_call("cuTensorMapEncodeTiled");
+    if (!tensorMap || !globalAddress || !globalDim || !boxDim || !elementStrides ||
+        tensorRank < 1u || tensorRank > 5u) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if ((((uintptr_t)globalAddress) & 15u) != 0u) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    for (uint32_t i = 0; i < tensorRank; ++i) {
+        if (globalDim[i] == 0 || boxDim[i] == 0 || elementStrides[i] == 0) {
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+    }
+    memset(tensorMap, 0, 128u);
+    return CUDA_SUCCESS;
+}
+
+#ifdef ALIEN_ML_MOCK_WITH_HOST_ALLOC
+/* Opt-in page-locked host allocations (malloc-backed), refused mid-capture like cuMemFree_v2. */
+CUresult cuMemHostAlloc(void **pp, size_t bytesize, unsigned int Flags) {
+    (void)Flags;
+    mock_log_call("cuMemHostAlloc");
+    if (g_capture) return mock_capture_violation(CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
+    if (!pp) return CUDA_ERROR_INVALID_VALUE;
+    *pp = malloc(bytesize ? bytesize : 1);
+    return *pp ? CUDA_SUCCESS : CUDA_ERROR_OUT_OF_MEMORY;
+}
+
+CUresult cuMemFreeHost(void *p) {
+    mock_log_call("cuMemFreeHost");
+    if (g_capture) return mock_capture_violation(CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
+    free(p);
+    return CUDA_SUCCESS;
+}
+#endif

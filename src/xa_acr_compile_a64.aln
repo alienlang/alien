@@ -94,9 +94,6 @@
 (def- xa-acr-a64-strip-svc-apple (ir acc)
   (cond
     ((null ir) (reverse acc))
-    ;; Drop dead Linux-only rt_acr_sys_epoll_wait stub completely on Apple.
-    ((equal (car ir) (list 'lbl "rt_acr_sys_epoll_wait"))
-     (xa-acr-a64-strip-svc-apple (xa-acr-a64-skip-to-ret (cdr ir)) acc))
     ;; Replace Linux SYS_madvise (233) with libSystem madvise(addr, len, MADV_FREE = 5) on Apple (any Linux advice
     ;; releases the pages lazily); returns the sign-extended int result (0, or -1 on failure).
     ((equal (car ir) (list 'lbl "rt_acr_madvise"))
@@ -162,23 +159,18 @@
         (if (not (xa-acr-ok-p lsr))
           (error (cdr lsr))
           (let* ((linux-k (or (null td) (xa-tgt-linux-kernel-p td)))
-                 (dio-forms (xa-acr-c-drop-dio-epoll-forms (xa-acr-dio-forms) nil))
-                 (dio-sigs (xa-acr-c-drop-dio-epoll-sigs (xa-acr-dio-expected-sigs) nil))
                  (asm-roots (if linux-k
-                              (xa-append-fast (xa-acr-rt-asm-roots)
-                                (xa-append-fast (xa-acr-reactor-asm-roots nil)
-                                  (list (list "rt_acr_sys_epoll_wait"
-                                          (list "i64" "i64" "i64" "i64") (list "i64")))))
+                              (xa-append-fast (xa-acr-rt-asm-roots) (xa-acr-reactor-asm-roots nil))
                               (xa-acr-rt-asm-roots))))
             (xa-acr-mk-manifest
               "xa_acr_runtime_dio_reactor_par_a64"
               (xa-append-fast (xa-acr-rt-forms)
-                (xa-append-fast dio-forms
+                (xa-append-fast (xa-acr-dio-forms)
                   (xa-append-fast (xa-acr-reactor-forms)
                     (xa-append-fast (xa-acr-reactor-apple-forms-for td)
                       (xa-append-fast (xa-acr-par-forms) (xa-acr-lib-forms))))))
               (xa-append-fast (xa-acr-rt-expected-sigs)
-                (xa-append-fast dio-sigs
+                (xa-append-fast (xa-acr-dio-expected-sigs)
                   (xa-append-fast (xa-acr-reactor-expected-sigs)
                     (xa-append-fast (xa-acr-reactor-apple-sigs-for td)
                       (xa-append-fast (xa-acr-par-expected-sigs) (xa-acr-lib-expected-sigs))))))
@@ -926,9 +918,12 @@
          (opt-fns (xa-acr-a64-take-n all-fns (xa-list-len opt-fns0) nil))
          (_asm-ok (xa-acr-a64-check-asm-calls opt-fns (xa-acr-man-asm-roots man)))
          (vdata (if (xa-air-rt-target-pal-sys-p td)
-                  ;; PAL routines also reference W1 sys strings (e.g. the /usr/bin/ search prefixes).
+                  ;; PAL routines also reference W1 sys strings (e.g. the /usr/bin/ search prefixes)
+                  ;; and W2 sandbox data (e.g. the Linux vDSO clock symbol names).
                   (xa-append-fast opt-data
-                    (car (xa-air-rt-split-mod-items (xa-append-fast (xa-air-rt-pal-data) (xa-air-rt-w1s-data)) nil nil)))
+                    (car (xa-air-rt-split-mod-items
+                           (xa-append-fast (xa-air-rt-pal-data)
+                             (xa-append-fast (xa-air-rt-w1s-data) (xa-air-rt-w2s-data))) nil nil)))
                   opt-data))
          (vmod (xa-air-mk-mod (xa-acr-man-name man) vdata all-fns (list "privileged")))
          (ver (xa-air-verify-mod-opts vmod t)))
@@ -994,6 +989,10 @@
 ;; routine shaking, post-RA CFG checks, acr_max_frame patch) and xa-obj-finish-a64 (object layout, .bss split);
 ;; nursery-bytes (--gc-size, xa-obj-main-nursery-bytes-td) sizes the main TC nursery of a non-library entry point.
 (def xa-acr-compile-a64-obj-td (forms td o2-p preempt-p lib-p lib-pfx nursery-bytes) (!jit !io !try)
+  (xa-acr-compile-a64-obj-td-fpc forms td o2-p preempt-p lib-p lib-pfx nursery-bytes nil))
+
+;; `xa-acr-compile-a64-obj-td` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for CLI fallback).
+(def xa-acr-compile-a64-obj-td-fpc (forms td o2-p preempt-p lib-p lib-pfx nursery-bytes fp-contract) (!jit !io !try)
   (let* ((td0 (xa-acr-a64-check-obj-target td))
          (td1 (xa-acr-lib-td td0 (or lib-p (xa-tgt-ios-p td0))))
          (apple-p (xa-tgt-apple-p td1))
@@ -1004,7 +1003,7 @@
          (lib-p1 (or lib-p (xa-tgt-ios-p td1)))
          (pfx (if (stringp lib-pfx) lib-pfx ""))
          ;; Object frontend: target capability denials, FFI validation and export-c / ffi-callback shake roots.
-         (s1 (xa-air-m4b-stage1-user-mt-opts forms "all" t t o2-p (xa-be-a64-mt-opts-with-lse (xa-mt-opts-mk td1 t lib-p1 pfx nil nil) (xa-be-a64-cli-lse-p)) preempt-p))
+         (s1 (xa-air-m4b-stage1-user-mt-fpc forms "all" t t o2-p (xa-mt-opts-mk-cli td1 t lib-p1 pfx nil nil (xa-be-a64-cli-lse-p)) preempt-p fp-contract))
          (top-fn (nth 0 s1))
          (fn-lbl-map0 (nth 1 s1))
          (cmod0b (nth 2 s1))
@@ -1161,10 +1160,10 @@
                   (error "xa-acr-compile-a64-obj-cli: missing --file <path.aln>")))
          (_chk3 (xa-acr-a64-check-obj-target tgt))
          (forms (xa-obj-read-forms-loop (list file-path) nil)))
-    (->> _chk3
-      (xa-obj-main-nursery-bytes-td (get opts "gc-size"))
-      (xa-acr-compile-a64-obj-td forms _chk3 o2 t lib-p lib-pfx)
-      (xa-acr-obj-write-outputs opts out-obj))))
+    (xa-acr-obj-write-outputs opts out-obj
+      (xa-acr-compile-a64-obj-td-fpc forms _chk3 o2 t lib-p lib-pfx
+        (xa-obj-main-nursery-bytes-td (get opts "gc-size") _chk3)
+        (get opts "fp-contract")))))
 
 ;; Check that an AArch64 ASM IR list contains zero raw svc instructions.
 (def- xa-acr-a64-ir-has-svc-p (ir)

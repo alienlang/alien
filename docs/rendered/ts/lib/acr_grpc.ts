@@ -558,10 +558,10 @@ export namespace acr_grpc {
   export type GsReadAck = { tag: "GsReadNext" };
   export function GsReadNext(): GsReadAck { return { tag: "GsReadNext" }; }
 
-  /** Incremental client-stream/bidi input buffer, O(1) FIFO message queue, and pull waiter state for one stream. */
+  /** Incremental segmented input, O(1) FIFO message queue, and pull waiter state for one stream. */
   export interface GsInState {
     readonly active: boolean;
-    readonly buf: string;
+    readonly buf: gs.Grpcinput;
     readonly msgs: gs.Msgqueue;
     readonly err: [bigint, string] | null;
     readonly waiter: [Pid<GsAck>, bigint] | null;
@@ -645,6 +645,7 @@ export namespace acr_grpc {
     readonly progressAt: bigint;
     readonly activity: bigint;
     readonly rxProgress: bigint;
+    readonly bufBytes: bigint;
     readonly watchers: ReadonlyMap<Pid<GsWatchMsg>, bigint>;
     readonly idle: readonly Pid<GsWatchMsg>[];
   }
@@ -1072,7 +1073,7 @@ export namespace acr_grpc {
     return true;
   }
 
-  /** Forget stream sid: cancel its handler watcher and release any waiting emit or pull. */
+  /** Forget stream sid: cancel its handler watcher, release buffered request bytes, and wake waiters. */
   // local
   /** @caps (!actors !e) */
   function gsDrop(st: GsConn, sid: bigint): GsConn {
@@ -1082,6 +1083,7 @@ export namespace acr_grpc {
     } else {
       const s = (ss.get(sid) ?? null);
       const w = gsstreamWatcher(s);
+      const nbuf = gs.grpcBufSub(gsconnBufBytes(st), gsstreamRecvBytes(s));
       if ((w === null)) {
         null;
       } else {
@@ -1089,7 +1091,7 @@ export namespace acr_grpc {
       }
       gsAck(gsstreamWaiter(s), null);
       gsAckPull(gsinstateWaiter(gsstreamIn(s)), gs.grpcrecverr(1n, "stream cancelled"));
-      return gsconnWithStreams(st, mapDel(ss, sid));
+      return gsconnWithBufBytes(gsconnWithStreams(st, mapDel(ss, sid)), nbuf);
     }
   }
 
@@ -1359,7 +1361,17 @@ export namespace acr_grpc {
         const st2 = gsTrailersOnly(st1, sid, status1, message1, md);
         return gsDrop((al_truthy(gsstreamRemoteClosed(s1)) ? st2 : gsPush(st2, h2.acrH2FrameRstStream(sid, 0n))), sid);
       } else {
-        return gsDrain(gsPut(st1, sid, gsstreamWithFinished(gsstreamWithTrailers(s1, gc.statusPairs(status1, message1, md)), true)));
+        const in1 = gsstreamIn(s1);
+        const nbuf = gs.grpcBufSub(gsconnBufBytes(st1), gsstreamRecvBytes(s1));
+        const s2 = gsstreamWithRecvBytes(
+          gsstreamWithIn(
+            gsstreamWithFinished(gsstreamWithTrailers(s1, gc.statusPairs(status1, message1, md)), true),
+            makeGsinstate(gsinstateActive(in1), gs.grpcInputEmpty(), gs.mqEmpty(), null, null)
+          ),
+          0n
+        );
+        gsAckPull(gsinstateWaiter(in1), gs.grpcrecverr(1n, "stream closed"));
+        return gsDrain(gsPut(gsconnWithBufBytes(st1, nbuf), sid, s2));
       }
     }
   }
@@ -1409,10 +1421,12 @@ export namespace acr_grpc {
       if ((!al_truthy(gs.mqEmptyP(mq)))) {
         const pr = gs.mqPop(mq);
         const m = head(pr);
+        const newHeld = gs.grpcInBuffered(gsinstateBuf(in_), tail(pr));
+        const nbuf = al_wrap((gs.grpcBufSub(gsconnBufBytes(st), gsstreamRecvBytes(s)) + newHeld));
         if ((!(m === null))) {
           gsAckPull(w, gs.grpcrecvmsg(m));
         }
-        return gsCreditStreamIn(gsPut(st, sid, gsstreamWithIn(s, gsinstateWithMsgs(in_, tail(pr)))), sid);
+        return gsCreditStreamIn(gsPut(gsconnWithBufBytes(st, nbuf), sid, gsstreamWithRecvBytes(gsstreamWithIn(s, gsinstateWithMsgs(in_, tail(pr))), newHeld)), sid);
       } else if ((!(err === null))) {
         gsAckPull(w, gs.grpcrecverr(head(err), tail(err)));
         return st;
@@ -2053,16 +2067,19 @@ export namespace acr_grpc {
   }
 
   /**
-   * Dispatch a stream whose request is complete; only a started handler counts as idle-budget progress,
-   * so malformed or empty requests cannot keep a connection alive.
+   * Dispatch a stream whose request is complete; releases buffered request bytes before running the
+   * handler. Only a started handler counts as idle-budget progress.
    */
   // local
   /** @caps (!io !actors !e !try) */
   function gsDispatch(st: GsConn, sid: bigint, s: GsStream): GsConn {
-    if (al_truthy(gsExpiredP(s, net.acrMonotonicNs()))) {
-      return gsExpire(st, sid, s);
+    const nbuf = gs.grpcBufSub(gsconnBufBytes(st), gsstreamRecvBytes(s));
+    const s0 = gsstreamWithRecvBytes(gsstreamWithChunks(s, null), 0n);
+    const st0 = gsPut(gsconnWithBufBytes(st, nbuf), sid, s0);
+    if (al_truthy(gsExpiredP(s0, net.acrMonotonicNs()))) {
+      return gsExpire(st0, sid, s0);
     } else {
-      return gsDispatchBody(st, sid, gsstreamWithChunks(s, null), bytesConcat(reverse(gsstreamChunks(s))));
+      return gsDispatchBody(st0, sid, s0, bytesConcat(reverse(gsstreamChunks(s))));
     }
   }
 
@@ -2114,7 +2131,7 @@ export namespace acr_grpc {
         null,
         gsDeadline(st, hs, atNs),
         atNs,
-        makeGsinstate(streamIn, "", gs.mqEmpty(), null, null)
+        makeGsinstate(streamIn, gs.grpcInputEmpty(), gs.mqEmpty(), null, null)
       );
       const st1 = gsPut(st, sid, s);
       if (al_truthy(gsExpiredP(s, net.acrMonotonicNs()))) {
@@ -2152,6 +2169,8 @@ export namespace acr_grpc {
           return gsReset(st1, sid, 1n);
         } else if ((!(al_equal(gc.gsreqhdrsErr(gc.gsParseHdrs(pairs, true, null, gc.makeGsreqhdrs("", new Map(), new Map()), new Map())), "")))) {
           return gsReset(st1, sid, 1n);
+        } else if (al_truthy(gsstreamFinished(s))) {
+          return gsPut(st1, sid, gsstreamWithRemoteClosed(s, true));
         } else if (al_truthy(gsinstateActive(gsstreamIn(s)))) {
           return gsOnDataStream(st1, sid, s, "", 0n, true, atNs);
         } else {
@@ -2260,68 +2279,79 @@ export namespace acr_grpc {
 
   /**
    * Feed DATA bytes into a streaming-input (client-stream or bidi) stream in O(1) amortized queue time,
-   * waking a pull waiter or failing on framing error.
+   * enforcing the per-connection buffered request cap and waking a pull waiter or failing on framing error.
    */
   // local
   /** @caps (!actors !e) */
   function gsOnDataStream(st: GsConn, sid: bigint, s: GsStream, data: string, n: bigint, es: boolean, atNs: bigint): GsConn {
     const in_ = gsstreamIn(s);
-    const fr = gs.grpcFeedFrames(gsinstateBuf(in_), data, grpcserveroptsMaxRecv(gsconnOpts(st)), es);
-    const ferr = gs.grpcfeedresErr(fr);
-    const mq1 = gs.mqPushList(gsinstateMsgs(in_), gs.grpcfeedresMsgs(fr));
     const pw = gsinstateWaiter(in_);
-    const deliverMsg = (al_bool((!(pw === null))) && al_bool((!al_truthy(gs.mqEmptyP(mq1)))));
-    const deliverErr = (
-      al_bool((!al_truthy(deliverMsg))) &&
-      (al_bool((!(pw === null))) && al_bool((!(ferr === null))))
-    );
-    const deliverEof = (
-      (!al_truthy(deliverMsg))
-        ? ((!al_truthy(deliverErr)) ? ((!(pw === null)) ? es : null) : null)
-        : null
-    );
-    const popRes = (al_truthy(deliverMsg) ? gs.mqPop(mq1) : cons(null, mq1));
-    const popM = head(popRes);
-    const in1 = makeGsinstate(
-      true,
-      gs.grpcfeedresBuf(fr),
-      tail(popRes),
-      ((gsinstateErr(in_) === null) ? ferr : gsinstateErr(in_)),
-      ((al_truthy(deliverMsg) || al_truthy(deliverErr) || al_truthy(deliverEof)) ? null : pw)
-    );
-    const s1 = gsstreamWithIn(
-      gsstreamWithRxAt(
-        gsstreamWithRemoteClosed(
-          gsstreamWithUnacked(
-            gsstreamWithRecvWin(s, al_wrap((gsstreamRecvWin(s) - n))),
-            al_wrap((gsstreamUnacked(s) + n))
+    const baseBuf = gs.grpcBufSub(gsconnBufBytes(st), gsstreamRecvBytes(s));
+    if (((pw === null) && (al_wrap((gsconnBufBytes(st) + al_len(data))) > gs.grpcMaxConnBuf()))) {
+      return gsReset(st, sid, 11n);
+    } else {
+      const fr = gs.grpcFeedFrames(gsinstateBuf(in_), data, grpcserveroptsMaxRecv(gsconnOpts(st)), es);
+      const ferr = gs.grpcfeedresErr(fr);
+      const mq1 = gs.mqPushList(gsinstateMsgs(in_), gs.grpcfeedresMsgs(fr));
+      const deliverMsg = (al_bool((!(pw === null))) && al_bool((!al_truthy(gs.mqEmptyP(mq1)))));
+      const deliverErr = (
+        al_bool((!al_truthy(deliverMsg))) &&
+        (al_bool((!(pw === null))) && al_bool((!(ferr === null))))
+      );
+      const deliverEof = (
+        (!al_truthy(deliverMsg))
+          ? ((!al_truthy(deliverErr)) ? ((!(pw === null)) ? es : null) : null)
+          : null
+      );
+      const popRes = (al_truthy(deliverMsg) ? gs.mqPop(mq1) : cons(null, mq1));
+      const popM = head(popRes);
+      const newHeld = gs.grpcInBuffered(gs.grpcfeedresBuf(fr), tail(popRes));
+      const nbuf = al_wrap((baseBuf + newHeld));
+      if ((nbuf > gs.grpcMaxConnBuf())) {
+        return gsReset(st, sid, 11n);
+      } else {
+        const in1 = makeGsinstate(
+          true,
+          gs.grpcfeedresBuf(fr),
+          tail(popRes),
+          ((gsinstateErr(in_) === null) ? ferr : gsinstateErr(in_)),
+          ((al_truthy(deliverMsg) || al_truthy(deliverErr) || al_truthy(deliverEof)) ? null : pw)
+        );
+        const s1 = gsstreamWithIn(
+          gsstreamWithRxAt(
+            gsstreamWithRemoteClosed(
+              gsstreamWithUnacked(
+                gsstreamWithRecvWin(gsstreamWithRecvBytes(s, newHeld), al_wrap((gsstreamRecvWin(s) - n))),
+                al_wrap((gsstreamUnacked(s) + n))
+              ),
+              es
+            ),
+            ((al_len(data) > 0n) ? atNs : gsstreamRxAt(s))
           ),
-          es
-        ),
-        ((al_len(data) > 0n) ? atNs : gsstreamRxAt(s))
-      ),
-      in1
-    );
-    const st1 = gsCreditStreamIn(gsPut(gsRxCredit(st, al_len(data)), sid, s1), sid);
-    if ((al_truthy(deliverMsg) && (!(pw === null)) && (!(popM === null)))) {
-      gsAckPull(pw, gs.grpcrecvmsg(popM));
-    } else if ((al_truthy(deliverErr) && (!(pw === null)) && (!(ferr === null)))) {
-      gsAckPull(pw, gs.grpcrecverr(head(ferr), tail(ferr)));
-    } else if ((al_truthy(deliverEof) && (!(pw === null)))) {
-      gsAckPull(pw, gs.grpcrecveof());
-    } else {
-      null;
-    }
-    if ((!(ferr === null))) {
-      return gsOnFinish(st1, sid, head(ferr), tail(ferr), "", null, new Map());
-    } else {
-      return st1;
+          in1
+        );
+        const st1 = gsCreditStreamIn(gsPut(gsRxCredit(gsconnWithBufBytes(st, nbuf), al_len(data)), sid, s1), sid);
+        if ((al_truthy(deliverMsg) && (!(pw === null)) && (!(popM === null)))) {
+          gsAckPull(pw, gs.grpcrecvmsg(popM));
+        } else if ((al_truthy(deliverErr) && (!(pw === null)) && (!(ferr === null)))) {
+          gsAckPull(pw, gs.grpcrecverr(head(ferr), tail(ferr)));
+        } else if ((al_truthy(deliverEof) && (!(pw === null)))) {
+          gsAckPull(pw, gs.grpcrecveof());
+        } else {
+          null;
+        }
+        if ((!(ferr === null))) {
+          return gsOnFinish(st1, sid, head(ferr), tail(ferr), "", null, new Map());
+        } else {
+          return st1;
+        }
+      }
     }
   }
 
   /**
-   * Handle DATA: enforce connection and stream receive windows, the request size bound and stream
-   * state, buffer the body (or decode incrementally for streaming input), and dispatch on END_STREAM.
+   * Handle DATA: enforce connection and stream receive windows, per-stream and per-connection request
+   * buffer caps, and stream state; buffer the body (or decode incrementally) and dispatch on END_STREAM.
    */
   // local
   /** @caps (!io !actors !e !try) */
@@ -2337,22 +2367,29 @@ export namespace acr_grpc {
     } else {
       const st0 = gsCreditConn(gsconnWithConnRecvWin(st, cwin), n);
       const ss = gsconnStreams(st0);
-      if (((!ss.has(sid)) && al_truthy(gsIdleSidP(st0, sid)))) {
+      const s0 = al_map_get_or(ss, sid, null);
+      if (((s0 === null) && al_truthy(gsIdleSidP(st0, sid)))) {
         return gsFatal(st0, 1n, "DATA on idle stream");
-      } else if ((!ss.has(sid))) {
+      } else if ((s0 === null)) {
         return st0;
-      } else if (al_truthy(gsstreamRemoteClosed((ss.get(sid) ?? null)))) {
+      } else if (al_truthy(gsstreamRemoteClosed(s0))) {
         return gsReset(st0, sid, 5n);
-      } else if ((al_wrap((gsstreamRecvWin((ss.get(sid) ?? null)) - n)) < 0n)) {
+      } else if ((al_wrap((gsstreamRecvWin(s0) - n)) < 0n)) {
         return gsReset(st0, sid, 3n);
-      } else if (al_truthy(gsinstateActive(gsstreamIn((ss.get(sid) ?? null))))) {
-        return gsOnDataStream(st0, sid, (ss.get(sid) ?? null), gc.stripData(flags, payload), n, es, atNs);
+      } else if (al_truthy(gsstreamFinished(s0))) {
+        return gsPut(st0, sid, gsstreamWithRemoteClosed(gsstreamWithRecvWin(s0, al_wrap((gsstreamRecvWin(s0) - n))), es));
+      } else if (al_truthy(gsinstateActive(gsstreamIn(s0)))) {
+        return gsOnDataStream(st0, sid, s0, gc.stripData(flags, payload), n, es, atNs);
       } else {
-        const s = (ss.get(sid) ?? null);
+        const s = s0;
         const data = gc.stripData(flags, payload);
-        const total = al_wrap((gsstreamRecvBytes(s) + al_len(data)));
+        const dlen = al_len(data);
+        const total = al_wrap((gsstreamRecvBytes(s) + dlen));
+        const nbuf = al_wrap((gsconnBufBytes(st0) + dlen));
         if ((total > al_wrap((grpcserveroptsMaxRecv(gsconnOpts(st0)) + 5n)))) {
           return gsReject(st0, sid, es, 8n, "request exceeds max receive message size");
+        } else if ((nbuf > gs.grpcMaxConnBuf())) {
+          return gsReset(st0, sid, 11n);
         } else {
           const un = al_wrap((gsstreamUnacked(s) + n));
           const credit = (al_bool((!al_truthy(es))) && al_bool((un >= al_wrap(al_div(gsStreamWindow(), 4n)))));
@@ -2361,7 +2398,7 @@ export namespace acr_grpc {
               gsstreamWithUnacked(
                 gsstreamWithRecvWin(
                   gsstreamWithRecvBytes(
-                    gsstreamWithChunks(s, ((al_len(data) > 0n) ? cons(data, gsstreamChunks(s)) : gsstreamChunks(s))),
+                    gsstreamWithChunks(s, ((dlen > 0n) ? cons(data, gsstreamChunks(s)) : gsstreamChunks(s))),
                     total
                   ),
                   al_wrap((al_wrap((gsstreamRecvWin(s) - n)) + (al_truthy(credit) ? un : 0n)))
@@ -2370,9 +2407,12 @@ export namespace acr_grpc {
               ),
               es
             ),
-            ((al_len(data) > 0n) ? atNs : gsstreamRxAt(s))
+            ((dlen > 0n) ? atNs : gsstreamRxAt(s))
           );
-          const st1 = gsPut(gsRxCredit((al_truthy(credit) ? gsPush(st0, h2.acrH2FrameWindowUpdate(sid, un)) : st0), al_len(data)), sid, s1);
+          const st1 = gsPut(gsRxCredit(gsconnWithBufBytes(
+            (al_truthy(credit) ? gsPush(st0, h2.acrH2FrameWindowUpdate(sid, un)) : st0),
+            nbuf
+          ), dlen), sid, s1);
           if (al_truthy(es)) {
             return gsDispatch(st1, sid, s1);
           } else {
@@ -2645,7 +2685,11 @@ export namespace acr_grpc {
     } else {
       const sid = head(keys);
       const s = (gsconnStreams(st).get(sid) ?? null);
-      return gsExpireDue((al_truthy(gsExpiredP(s, now)) ? gsExpire(st, sid, s) : (al_truthy(gsStalledP(s, now, gsIdleNs(st))) ? gsReject(st, sid, null, 1n, "request idle timeout") : st)), tail(keys), now);
+      return gsExpireDue((al_truthy(gsExpiredP(s, now)) ? gsExpire(st, sid, s) : (al_truthy(gsStalledP(s, now, gsIdleNs(st))) ? (
+        al_truthy(gsstreamRespStarted(s))
+          ? gsReset(st, sid, 8n)
+          : gsReject(st, sid, null, 1n, "request idle timeout")
+      ) : st)), tail(keys), now);
     }
   }
 
@@ -2921,6 +2965,7 @@ export namespace acr_grpc {
       until,
       0n,
       now,
+      0n,
       0n,
       0n,
       new Map(),

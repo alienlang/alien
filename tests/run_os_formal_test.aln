@@ -6,11 +6,13 @@
 ;;;   2. Pure static audit on every .lean file: zero sorry/admit/axiom/native_decide/bv_decide/meta/macro/
 ;;;      guillemet escape hatches, strict local-module + Init import allowlist, zero em dashes, exact inventory.
 ;;;      The audited counts must match the formal guide, OS design/API/example docs, and the broader
-;;;      proof summaries (`doc-count-claims`). Implementation fragments for T19..T34 must still appear
-;;;      in the leaf, hardware, SDK, or reference-kernel source (`model-anchors`).
+;;;      proof summaries (`doc-count-claims`). Implementation fragments for T19..T38 must still appear
+;;;      in the leaf, hardware, SDK, reference-kernel, or Wasm backend and adapter source (`model-anchors`).
+;;;      The T35..T38 pins quote whole definitions or guards with their neighbors, never test assertions.
 ;;;   3. Canonical `run_verify.aln --scan-lean-file` on all 6 modules + `--verify-native` on os_spec_extract.aln.
-;;;   4. With `lean` on PATH: builds all 6 modules in dependency order with `lean -DwarningAsError=true` into
-;;;      an isolated temp dir, runs `#print axioms` on EVERY public theorem across all 6 files (joining
+;;;   0. Every module is read once into a private 0700 temp snapshot; every later step reads only that snapshot.
+;;;   4. With `lean` on PATH: builds all 6 snapshots with `lean -DwarningAsError=true` into an isolated temp dir in
+;;;      dependency waves (independent modules in parallel via sh/run-parallel), runs `#print axioms` on EVERY public theorem across all 6 files (joining
 ;;;      multi-line wrapped reports and allowing only `propext`, `Quot.sound`, `Classical.choice`), runs
 ;;;      `run_verify.aln --verify-acr-file` on `AlienOSModel.lean`, and runs `build/alien --verify --json`
 ;;;      on `os_spec_extract.aln` (0 sorry).
@@ -23,6 +25,35 @@
 ;; Ordered list of AlienOS Lean 4 proof modules (dependency order: model -> subsystem proofs -> master invariants).
 (def- os-lean-modules () -> (list str)
   (list "AlienOSModel" "CapProofs" "FrameProofs" "IpcProofs" "MovePageProofs" "KernelInvariants"))
+
+;; AlienFS Proven Access Lean 4 modules audited separately by `make verify-alienfs` (tests/run_os_access_test.aln).
+(def- alienfs-lean-modules () -> (list str)
+  (list "OsAccessExtracted" "OsAccessSafety" "OsAccessObligations" "AlienOsAccessCert"))
+
+;; AlienOS boot, package and keystore Lean 4 modules audited separately by `make verify-alienboot`
+;; (tests/run_os_boot_access_test.aln).
+(def- alienboot-lean-modules () -> (list str)
+  (list "OsBootAccessExtracted" "OsBootAccessSafety" "OsBootAccessObligations" "AlienOsBootCert"))
+
+;; HW-HAL Proven Device Access Lean 4 modules audited separately by `make verify-alienhal`
+;; (tests/run_os_dev_access_test.aln).
+(def- alienhal-lean-modules () -> (list str)
+  (list "OsDevAccessExtracted" "OsDevAccessSafety" "OsDevAccessObligations" "AlienOsDevCert"))
+
+;; AlienOS desktop decision-kernel Lean 4 modules audited separately by `make verify-os-ui`
+;; (tests/run_os_ui_access_test.aln).
+(def- desktop-lean-modules () -> (list str)
+  (list "OsUiAccessExtracted" "OsUiAccessSafety" "OsUiAccessObligations" "AlienOsDesktopCert"))
+
+;; AlienNet decision-kernel Lean 4 modules audited separately by `make verify-aliennet`
+;; (tests/run_os_net_access_test.aln, docs/ALIEN-OS-NETWORKING-DESIGN.md Section 3.5).
+(def- aliennet-lean-modules () -> (list str)
+  (list "OsNetAccessExtracted" "OsNetAccessSafety" "OsNetAccessObligations" "AlienOsNetCert" "OsNetAccessBridge"))
+
+;; AlienOS Capstone compositional bridge Lean 4 module audited separately by `make verify-os-capstone`
+;; (tests/run_os_capstone_verify_test.aln, docs/ALIEN-OS-CAPSTONE-DESIGN.md Section 5.2).
+(def- capstone-lean-modules () -> (list str)
+  (list "OsCapstoneBridge"))
 
 ;; Allowed import targets inside bench/verify/os/*.lean (strict Init-only + local OS proof modules).
 (def- allowed-imports () -> (list str)
@@ -38,12 +69,12 @@
         "dbg_trace" "Macro.trace" "unreachable" "panic" "implemented_by" "extern" "attribute" "set_option"))
 
 ;; Pin the public audit size and the complete source inventory, including private helpers.
-(def- expected-public-theorems () -> i64 209)
+(def- expected-public-theorems () -> i64 215)
 
 ;; The count includes private helpers but excludes the separately extracted contracts.
-(def- expected-total-theorems () -> i64 348)
+(def- expected-total-theorems () -> i64 389)
 
-;; Require all 34 headline invariants in the public `#print axioms` inventory, including T31..T34.
+;; Require all 38 headline invariants in the public `#print axioms` inventory.
 (def- required-headline-theorems () -> (list str)
   (list "cap_derive_monotonic"
         "cap_revoke_epoch_monotonic_no_aba"
@@ -78,11 +109,16 @@
         "vfs_canonical_fold_commit_sound"
         "service_endpoint_replay_isolation"
         "elf64_pre_kvm_entry_page_sound"
-        "k4_io_payload_entry_flags_sound"))
+        "k4_io_payload_entry_flags_sound"
+        "sdk_frame_custody_conserved"
+        "sdk_incarnation_tombstone_isolation"
+        "sdk_reservation_cap_and_headroom"
+        "sdk_audit_fifo_and_wasm_recovery"))
 
 ;; Require concrete accepted and rejected executions in addition to general results.
 (def- required-witnesses () -> (list str)
-  (list "wave14_nonvacuity_witness" "wave16_nonvacuity_witness" "wave18_nonvacuity_witness"))
+  (list "wave14_nonvacuity_witness" "wave16_nonvacuity_witness" "wave18_nonvacuity_witness"
+        "wave19_nonvacuity_witness"))
 
 ;; Prevent duplicate inventory entries from satisfying the headline count.
 (def- unique-names-p ((names (list str))) -> bool
@@ -467,10 +503,10 @@
 ;; Step 1: Pure static audit of all bench/verify/os/*.lean modules
 ;; ---------------------------------------------------------------------------
 
-;; Audit one Lean file statically; returns `#(ok pub-names priv-cnt err-msg)`.
-(def- audit-file-static ((mod str)) -> (vec any) (!fs-ro !try)
+;; Audit the private snapshot of one Lean file in src-dir statically; returns `#(ok pub-names priv-cnt err-msg)`.
+(def- audit-file-static ((src-dir str) (mod str)) -> (vec any) (!fs-ro !try)
   (let* ((path (cat "bench/verify/os/" mod ".lean"))
-         (raw (sh/read-file-or path "")))
+         (raw (sh/read-file-or (sh/path-join src-dir (cat mod ".lean")) "")))
     (if (equal raw "")
       (vec nil nil 0 (cat "missing or empty " path))
       (let* ((em (count-em-dash raw 0 0))
@@ -499,19 +535,19 @@
                (vec nil nil 0 (cat path ": theorem keyword count mismatch")))
               (t (vec t pubs privs "")))))))))
 
-;; Statically audit every module in list; returns `#(ok all-pub-names total-privs err-msg)`.
-(def- audit-all-static ((mods (list str)) (pubs (list str)) (privs i64)) -> (vec any) (!io !fs-ro !try)
+;; Statically audit every module snapshot in list; returns `#(ok all-pub-names total-privs err-msg)`.
+(def- audit-all-static ((src-dir str) (mods (list str)) (pubs (list str)) (privs i64)) -> (vec any) (!io !fs-ro !try)
   (if (null mods)
     (vec t pubs privs "")
     (let* ((m (car mods))
-           (r (audit-file-static m)))
+           (r (audit-file-static src-dir m)))
       (if (not (at r 0))
         (vec nil nil 0 (at r 3))
         (let ((mpubs (at r 1))
               (mpriv (at r 2)))
           (print (cat "[PASS] static-audit bench/verify/os/" m ".lean (" (str (len mpubs))
                       " public, " (str mpriv) " private, 0 forbidden)"))
-          (audit-all-static (cdr mods) (append pubs mpubs) (fx+ privs mpriv)))))))
+          (audit-all-static src-dir (cdr mods) (append pubs mpubs) (fx+ privs mpriv)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Step 2 & 3: Native verifier, Lean 4 kernel build, `#print axioms`, `--verify`
@@ -527,26 +563,53 @@
       (progn (print (cat "[PASS] verify-native " (os-spec-path) ": " (s/trim out))) t)
       (progn (print-err (cat "[FAIL] verify-native " (os-spec-path) ": " out (at res 2))) nil))))
 
-;; Compile one Lean module into `tmp-dir` with `-DwarningAsError=true`.
-(def- build-lean-mod ((lean str) (tmp-dir str) (mod str)) -> bool (!io !fs-ro !exec)
-  (let* ((src (cat "bench/verify/os/" mod ".lean"))
-         (olean (sh/path-join tmp-dir (cat mod ".olean")))
-         (argv (list lean "-DwarningAsError=true" "-o" olean src))
-         (res (sh/exec-env (list (cons "LEAN_PATH" tmp-dir)) argv ""))
-         (rc (at res 0))
-         (out (s/trim (at res 1)))
-         (err (s/trim (at res 2))))
+;; Per-job time limit in seconds for every Lean build, gate and `--verify` subprocess.
+(def- job-timeout-secs () -> i64 1800)
+
+;; Copy every module once from bench/verify/os/ into the private src-dir snapshot (0600), so the static audit, the
+;; canonical scan, the Lean builds and the canonical gate all read the exact same bytes (no file-swap TOCTOU window).
+(def- snapshot-modules ((src-dir str) (mods (list str))) -> str (!fs !try)
+  (if (null mods)
+    ""
+    (let* ((m (car mods))
+           (raw (sh/read-file-or (cat "bench/verify/os/" m ".lean") "")))
+      (cond
+        ((equal raw "") (cat "missing or empty bench/verify/os/" m ".lean"))
+        ((not (sh/write-atomic (sh/path-join src-dir (cat m ".lean")) raw 384))
+         (cat "cannot snapshot bench/verify/os/" m ".lean"))
+        (t (snapshot-modules src-dir (cdr mods)))))))
+
+;; sh/run-parallel job compiling snapshot module mod to `<olean-dir>/<mod>.olean` with `-DwarningAsError=true`.
+(def- lean-build-job ((lean str) (src-dir str) (olean-dir str) (mod str)) -> any
+  (vec mod (list lean "-DwarningAsError=true" "-R" src-dir "-o" (sh/path-join olean-dir (cat mod ".olean"))
+                 (sh/path-join src-dir (cat mod ".lean")))
+       (list (cons "LEAN_PATH" olean-dir)) nil (job-timeout-secs)))
+
+;; Index sh/run-parallel results #(id rc stdout stderr ms) by job id into acc.
+(def- index-results ((rs (list any)) (acc (map str any))) -> (map str any)
+  (if (null rs) acc (index-results (cdr rs) (put acc (at (car rs) 0) (car rs)))))
+
+;; Run one wave of independent jobs in parallel and fold their results into acc.
+(def- run-wave ((specs (list any)) (acc (map str any))) -> (map str any) (!io !fs-ro !exec !actors !try)
+  (index-results (sh/run-parallel 16 specs) acc))
+
+;; True when build job mod exited 0 with no output; prints its verdict.
+(def- build-ok-p ((m (map str any)) (mod str)) -> bool !io
+  (let* ((r (if (has m mod) (get m mod) (vec mod 127 "" "did not run" 0)))
+         (rc (at r 1))
+         (out (s/trim (at r 2)))
+         (err (s/trim (at r 3)))
+         (src (cat "bench/verify/os/" mod ".lean")))
     (if (and (fx= rc 0) (equal out "") (equal err ""))
-      (progn (print (cat "[PASS] lean -DwarningAsError=true " src)) t)
+      (progn (print (cat "[PASS] lean -DwarningAsError=true " src " (" (str (at r 4)) " ms)")) t)
       (progn (print-err (cat "[FAIL] lean " src " (exit " (str rc) "): " out " " err)) nil))))
 
-;; Compile all ordered Lean modules sequentially into `tmp-dir`.
-(def- build-all-lean ((lean str) (tmp-dir str) (mods (list str))) -> bool (!io !fs-ro !exec)
-  (cond
-    ((null mods) t)
-    ((build-lean-mod lean tmp-dir (car mods))
-     (build-all-lean lean tmp-dir (cdr mods)))
-    (t nil)))
+;; True when every build job in mods succeeded (checks all, so every failure is reported).
+(def- builds-ok-p ((m (map str any)) (mods (list str))) -> bool !io
+  (if (null mods)
+    t
+    (let ((ok (build-ok-p m (car mods))))
+      (and (builds-ok-p m (cdr mods)) ok))))
 
 ;; Filter out exact local `import <AllowedMod>` lines so `run_verify.aln --scan-lean-file` can audit the full body.
 (def- strip-local-imports ((lines (list str)) (acc (list str))) -> (list str)
@@ -558,13 +621,14 @@
                            (not (null (member (car (cdr ws)) (allowed-imports)))))))
       (strip-local-imports (cdr lines) (if local-imp acc (cons ln acc))))))
 
-;; Run `run_verify.aln --scan-lean-file` on a temp copy of each module with only exact allowed local imports stripped.
-(def- canonical-scan-all ((runner str) (tmp-dir str) (mods (list str))) -> bool (!io !fs !exec !try)
+;; Run `run_verify.aln --scan-lean-file` on a temp copy of each module snapshot with only exact allowed local imports
+;; stripped.
+(def- canonical-scan-all ((runner str) (src-dir str) (tmp-dir str) (mods (list str))) -> bool (!io !fs !exec !try)
   (if (null mods)
     t
     (let* ((m (car mods))
            (src (cat "bench/verify/os/" m ".lean"))
-           (raw (sh/read-file-or src ""))
+           (raw (sh/read-file-or (sh/path-join src-dir (cat m ".lean")) ""))
            (filtered (cat (string-join (strip-local-imports (s/split-lines raw) nil) "\n") "\n"))
            (tmp-f (sh/path-join tmp-dir (cat m ".scan.lean"))))
       (if (not (sh/write-atomic tmp-f filtered 420))
@@ -572,7 +636,7 @@
         (let* ((argv (list runner "bench/verify/run_verify.aln" "--scan-lean-file" tmp-f))
                (res (sh/exec-cmd argv "")))
           (if (fx= (at res 0) 0)
-            (canonical-scan-all runner tmp-dir (cdr mods))
+            (canonical-scan-all runner src-dir tmp-dir (cdr mods))
             (progn (print-err (cat "[FAIL] canonical-scan " src ": " (at res 1) (at res 2))) nil)))))))
 
 ;; Run `#print axioms` on every public theorem and require 1-to-1 name match with standard axioms only.
@@ -595,45 +659,61 @@
                              " public theorems verified 1-to-1 (standard axioms only, 0 sorryAx)")) t)
           (progn (print-err (cat "[FAIL] #print axioms audit: rc=" (str rc) " " (at chk 2) " err=" err)) nil))))))
 
-;; Run canonical `run_verify.aln --verify-acr-file` on zero-import `AlienOSModel.lean`.
-(def- check-canonical-gate ((runner str)) -> bool (!io !fs-ro !exec)
-  (let* ((argv (list runner "bench/verify/run_verify.aln" "--verify-acr-file"
-                     "bench/verify/os/AlienOSModel.lean"))
-         (res (sh/exec-cmd argv "")))
-    (if (fx= (at res 0) 0)
-      (progn (print (cat "[PASS] canonical gate AlienOSModel.lean: " (s/trim (at res 1)))) t)
-      (progn (print-err (cat "[FAIL] canonical gate AlienOSModel.lean: " (at res 1) (at res 2))) nil))))
+;; Job running the canonical `run_verify.aln --verify-acr-file` on the zero-import `AlienOSModel.lean` snapshot.
+(def- canonical-gate-job ((runner str) (src-dir str)) -> any
+  (vec "gate" (list runner "bench/verify/run_verify.aln" "--verify-acr-file" (sh/path-join src-dir "AlienOSModel.lean"))
+       nil nil (job-timeout-secs)))
 
-;; Run `build/alien --verify --json` on os_spec_extract.aln and assert 0 sorry.
-(def- check-lean-spec ((alien str)) -> bool (!io !fs-ro !exec)
-  (let* ((argv (list alien "--file" (os-spec-path) "--verify" "--json"))
-         (res (sh/exec-cmd argv ""))
-         (rc (at res 0))
-         (out (at res 1)))
-    (if (and (fx= rc 0) (s/contains out "\"ok\":true") (s/contains out "\"lean_exit\":0")
+;; Check the canonical gate job result.
+(def- check-canonical-gate ((m (map str any))) -> bool !io
+  (let ((r (get m "gate")))
+    (if (and (fx= (at r 1) 0) (s/contains (at r 2) "[OK] AlienOSModel.lean: "))
+      (progn (print (cat "[PASS] canonical gate AlienOSModel.lean: " (s/trim (at r 2)))) t)
+      (progn (print-err (cat "[FAIL] canonical gate AlienOSModel.lean: " (at r 2) (at r 3))) nil))))
+
+;; Job running `build/alien --verify --json` on os_spec_extract.aln.
+(def- lean-spec-job ((alien str)) -> any
+  (vec "spec" (list alien "--file" (os-spec-path) "--verify" "--json") nil nil (job-timeout-secs)))
+
+;; Check the `--verify` job result: exit 0, ok, lean exit 0 and 0 sorry.
+(def- check-lean-spec ((m (map str any))) -> bool !io
+  (let* ((r (get m "spec"))
+         (out (at r 2)))
+    (if (and (fx= (at r 1) 0) (s/contains out "\"ok\":true") (s/contains out "\"lean_exit\":0")
              (s/contains out "\"sorry\":0"))
       (progn (print (cat "[PASS] alien --verify " (os-spec-path) ": " (s/trim out))) t)
-      (progn (print-err (cat "[FAIL] alien --verify " (os-spec-path) ": " out (at res 2))) nil))))
+      (progn (print-err (cat "[FAIL] alien --verify " (os-spec-path) ": " out (at r 3))) nil))))
 
-;; Execute canonical static scan on all 6 modules (works without lean).
-(def- run-canonical-scan ((runner str)) -> bool (!io !fs !exec !try)
+;; Execute canonical static scan on all 6 module snapshots (works without lean).
+(def- run-canonical-scan ((runner str) (src-dir str)) -> bool (!io !fs !exec !try)
   (sh/with-temp-dir "os-formal-scan"
     (lambda ((tmp-dir str))
-      (if (canonical-scan-all runner tmp-dir (os-lean-modules))
+      (if (canonical-scan-all runner src-dir tmp-dir (os-lean-modules))
         (progn (print "[PASS] canonical run_verify.aln --scan-lean-file on all 6 modules (0 forbidden, 0 core-shadows)") t)
         nil))))
 
-;; Execute all Lean 4 kernel checks inside an isolated temporary directory.
-(def- run-lean-checks ((lean str) (alien str) (runner str) (pubs (list str))) -> i64
-                      (!io !fs !exec !try)
-  (sh/with-temp-dir "os-formal-verify"
-    (lambda ((tmp-dir str))
-      (if (and (build-all-lean lean tmp-dir (os-lean-modules))
-               (run-axioms-audit lean tmp-dir pubs)
-               (check-canonical-gate runner)
-               (check-lean-spec alien))
-        0
-        1))))
+;; Execute all Lean 4 kernel checks on the snapshot in dependency waves, independent jobs in parallel: AlienOSModel;
+;; then CapProofs, FrameProofs, IpcProofs and the canonical gate; then MovePageProofs; then KernelInvariants with
+;; the `--verify` extraction of os_spec_extract.aln; then the 1-to-1 `#print axioms` audit of every public theorem.
+(def- run-lean-checks ((lean str) (alien str) (runner str) (pubs (list str)) (src-dir str) (olean-dir str)) -> i64
+                      (!io !fs !exec !actors !try)
+  (let* ((bj (lambda ((mod str)) -> any (lean-build-job lean src-dir olean-dir mod)))
+         (m1 (run-wave (list (bj "AlienOSModel")) (map)))
+         (ok1 (builds-ok-p m1 (list "AlienOSModel")))
+         (m2 (if ok1
+               (run-wave (list (bj "CapProofs") (bj "FrameProofs") (bj "IpcProofs") (canonical-gate-job runner src-dir)) m1)
+               m1))
+         (ok2 (and ok1 (builds-ok-p m2 (list "CapProofs" "FrameProofs" "IpcProofs"))))
+         (m3 (if ok2 (run-wave (list (bj "MovePageProofs")) m2) m2))
+         (ok3 (and ok2 (builds-ok-p m3 (list "MovePageProofs"))))
+         (m4 (if ok3 (run-wave (list (bj "KernelInvariants") (lean-spec-job alien)) m3) m3))
+         (ok4 (and ok3 (builds-ok-p m4 (list "KernelInvariants")))))
+    (if (and ok4
+             (run-axioms-audit lean olean-dir pubs)
+             (check-canonical-gate m4)
+             (check-lean-spec m4))
+      0
+      1)))
 
 ;; Verify that every .lean file in bench/verify/os/ is listed in os-lean-modules (no unaudited files).
 (def- check-all-lean-covered () -> bool (!io !fs-ro !exec)
@@ -641,7 +721,7 @@
          (lines (s/split-lines (at res 1))))
     (if (not (fx= (at res 0) 0))
       (progn (print-err "[FAIL] cannot enumerate bench/verify/os/*.lean") nil)
-      (all-paths-covered-p lines (os-lean-modules)))))
+      (all-paths-covered-p lines (append (os-lean-modules) (alienfs-lean-modules) (alienboot-lean-modules) (alienhal-lean-modules) (desktop-lean-modules) (aliennet-lean-modules) (capstone-lean-modules))))))
 
 ;; Check that each non-blank discovered path corresponds to a registered module name.
 (def- all-paths-covered-p ((lines (list str)) (mods (list str))) -> bool !io
@@ -672,13 +752,26 @@
           (vec "docs/ALIEN-OS-API.md" inventory)
           (vec "examples/alien_os/README.md" headline)
           (vec "examples/alien_os/README.md" inventory)
-          (vec "docs/cli-and-tooling.md" (cat m " modules, " p " public / " tot " total theorems"))
-          (vec "docs/verification-and-security.md" (cat "| " m " | " p " | " tot " | `make verify-os`"))
-          (vec "README.md" (cat "**" p "** public Lean 4 proofs."))
-          (vec "README.md" (cat "**" p " public (" tot " total)**"))
+          (vec "docs/cli-and-tooling.md" (cat m " modules, **" p " public / " tot " total** theorems"))
+          (vec "docs/verification-and-security.md"
+            (cat "  - **Files:** " m "\n  - **Public Theorems:** " p "\n  - **Total Theorems:** " tot "\n  - **Make Target / Notes:** `make verify-os`"))
+          (vec "README.md" (cat "<strong>" p "</strong> public Lean proofs"))
+          (vec "README.md" (cat "**" p "** public (**" tot "** total) Layer-0 microkernel proofs"))
           (vec "README.md" (cat "[" p " Lean proofs](docs/ALIEN-OS-FORMAL.md)"))
           (vec "docs/README.md" (cat "(" p " public / " tot " total theorems"))
           (vec "docs/benchmarks.md" (cat "**" p "** public (`" tot "` total) Init-only Lean 4.36.0 microkernel proofs")))))
+
+;; Extract the AlienOS pillar icon-table row (`7. Operating System (AlienOS)` .. `</tr>`) from `readme`, or "".
+(def- readme-os-tile ((readme str)) -> str
+  (let ((i (string-find readme "7. Operating System (AlienOS)" 0)))
+    (if (fx< i 0)
+      ""
+      (let ((j (string-find readme "</tr>" i)))
+        (if (fx< j 0) "" (sub readme i j))))))
+
+;; True when `readme` states `<strong><npub></strong> public Lean proofs` inside the AlienOS icon-table tile.
+(def- readme-os-tile-ok-p ((readme str) (npub i64)) -> bool
+  (s/contains (readme-os-tile readme) (cat "<strong>" (str npub) "</strong> public Lean proofs")))
 
 ;; One failure line per claim whose document text (keyed by path in `texts`) lacks the expected count text.
 (def- doc-count-errs ((claims (list (vec str))) (texts (map str str)) (acc (list str))) -> (list str)
@@ -694,14 +787,20 @@
     (let ((c (car claims)))
       (claim-texts (cdr claims) (put acc (at c 0) (cat (get-or acc (at c 0) "") " " (at c 1)))))))
 
-;; Accept the current inventory and reject both a stale inventory and a headline-only lag.
+;; Accept the current inventory and reject stale inventory, headline-only lag, and wrong-tile README counts.
 (def- doc-count-self-test () -> bool
   (let* ((npub (expected-public-theorems)) (ntot (expected-total-theorems))
-         (claims (doc-count-claims npub ntot 6 34)))
+         (claims (doc-count-claims npub ntot 6 38))
+         (p (str npub))
+         (tile-ok (cat "<tr><td>7. Operating System (AlienOS) <strong>" p "</strong> public Lean proofs</td></tr>"))
+         (tile-other (cat "<tr><td>6. Data Warehouse <strong>" p "</strong> public Lean proofs</td></tr>"
+                          "<tr><td>7. Operating System (AlienOS) <strong>209</strong> public Lean proofs</td></tr>")))
     (and (null (doc-count-errs claims (claim-texts claims (map)) nil))
-         (fx= (length (doc-count-errs claims (claim-texts (doc-count-claims 204 330 6 30) (map)) nil))
+         (fx= (length (doc-count-errs claims (claim-texts (doc-count-claims 209 348 6 34) (map)) nil))
               (length claims))
-         (fx= (length (doc-count-errs claims (claim-texts (doc-count-claims npub ntot 6 30) (map)) nil)) 4))))
+         (fx= (length (doc-count-errs claims (claim-texts (doc-count-claims npub ntot 6 34) (map)) nil)) 4)
+         (readme-os-tile-ok-p tile-ok npub)
+         (not (readme-os-tile-ok-p tile-other npub)))))
 
 ;; Read every claimed document once; a missing file reads as "" and so fails its claims.
 (def- read-claim-docs ((claims (list (vec str))) (acc (map str str))) -> (map str str) (!fs-ro !try)
@@ -716,10 +815,15 @@
 ;; Fail when any document states public/total AlienOS theorem counts other than the audited ones.
 (def- check-doc-counts ((npub i64) (ntot i64)) -> bool (!io !fs-ro !try)
   (let* ((claims (doc-count-claims npub ntot (len (os-lean-modules)) (len (required-headline-theorems))))
-         (errs (doc-count-errs claims (read-claim-docs claims (map)) nil)))
+         (texts (read-claim-docs claims (map)))
+         (errs0 (doc-count-errs claims texts nil))
+         (errs (if (readme-os-tile-ok-p (get-or texts "README.md" "") npub)
+                 errs0
+                 (cons (cat "README.md AlienOS tile must state `<strong>" (str npub) "</strong> public Lean proofs`")
+                       errs0))))
     (if (null errs)
       (progn (print (cat "[PASS] doc counts: " (str npub) " public / " (str ntot) " total theorems stated in all "
-                         (str (length claims)) " doc locations"))
+                         (str (length claims)) " doc locations (incl. AlienOS tile)"))
              t)
       (progn (print-errs errs) nil))))
 
@@ -1021,7 +1125,7 @@
 (def- pre-kvm-elf-anchors () -> (list (vec str))
   (let ((k4 "bench/alien_os/density/kvm_host.c") (abi "bench/alien_os/density/kvm_abi.h")
         (boot "examples/alien_os/boot_x64/kvm_boot_elf.h"))
-    (list (vec k4 "const bool elf_ok = opts->kernel_path ? k4_elf_load_file(opts->kernel_path, &g->img, &elf_err) : k4_elf_load_embedded(&g->img, &elf_err); if (!elf_ok) { fprintf(stderr, \"kvm_host: cannot load ELF64 guest kernel: %s\\n\", elf_err ? elf_err : \"invalid ELF64 image\"); guest_close(g); exit(EXIT_FAILURE); } g->kvm = open(opts->kvm_dev, O_RDWR | O_CLOEXEC);")
+    (list (vec k4 "const bool elf_ok = opts->kernel_path ? k4_elf_load_file(opts->kernel_path, &g->img, &elf_err) : k4_elf_load_embedded(&g->img, &elf_err); if (!elf_ok) { fprintf(stderr, \"kvm_host: cannot load ELF64 guest kernel: %s\\n\", elf_err ? elf_err : \"invalid ELF64 image\"); guest_close(g); exit(EXIT_FAILURE); } g->kvm = open(opts->kvm_dev, O_RDWR | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);")
           (vec k4 "if (ph.p_offset > size || ph.p_filesz > size - ph.p_offset)")
           (vec k4 "if (ph.p_type != PT_LOAD) continue; if (ph.p_filesz > ph.p_memsz)")
           (vec k4 "if ((ph.p_flags & ~(uint32_t)(PF_R | PF_W | PF_X)) != 0u)")
@@ -1081,13 +1185,90 @@
           (vec asm "mov %rcx, k4_entry_rflags(%rip) /* live CPL0 RFLAGS immediately after stub cld; clac */")
           (vec asm "k4_unexpected_trap: cld clac"))))
 
+;; Pin the default bounds, allocation/receive rollback, exact reservation accounting, and every unified-table
+;; edit and crash rule of the T35<->T36 bridge, each with its enclosing definition or neighboring guard.
+(def- sdk-custody-reservation-anchors () -> (list (vec str))
+  (let ((ip "lib/os_ref_ipc.aln") (ref "lib/os_ref.aln"))
+    (list (vec ref "\"limits\" (map \"caps\" 512 \"frames\" 256 \"queue\" 64)")
+          (vec ip "(n (get lim \"frames\")) (q (get lim \"dom_frames\"))) (if (and (fixnump q) (fx>= q 0)) (if (fx< q n) q n) (fx/ (fx+ n 1) 2))")
+          (vec ip "(n (get lim \"queue\")) (q (get lim \"dom_xfers\"))) (if (and (fixnump q) (fx>= q 0)) (if (fx< q n) q n) (fx/ (fx+ n 1) 2))")
+          (vec ip "(if (fx< (map-len frames) (r/ref-limit st \"frames\")) st (evict-oldest st frames))")
+          (vec ip "(def- evictable-p ((fr (map str any))) -> bool (let ((s (get fr \"state\"))) (or (equal s \"free\") (equal s \"reclaimed\"))))")
+          (vec ip "(def- alloc-err ((st (map str any)) (dom str) (n i64) (label str) (data any)) -> str (cond ((or (fx< n 1) (fx> n 16)) (y/os-err \"ERR_ARG\" \"page count must be 1..16\")) ((not (r/ref-name-p label)) (y/os-err \"ERR_ARG\" \"label must be a 1..64 byte name\")) ((not (stringp data)) (y/os-err \"ERR_ARG\" \"payload must be a string\")) ((fx> (len data) 4096) (y/os-err \"ERR_SIZE\" \"payload exceeds 4096 bytes\")) (t (frame-quota-err st dom n))))")
+          (vec ip "(alloc-err st (y/principal-dom p) n \"dma\" \"\")")
+          (vec ip "(if (null a) (y/os-fail st \"ERR_LIMIT\" \"frame table full\")")
+          (vec ip "(if (fx<= (fx+ (map-len (get st \"frames\")) n) q) \"\"")
+          (vec ip "(if (and (not (null held)) (fx<= (fx+ (map-len held) n) q)) \"\"")
+          (vec ip "(let ((used (custody-count st held dom))) (if (fx<= (fx+ used n) q) \"\" (y/os-err \"ERR_LIMIT\" (cat dom \" holds \" (str used) \" of its \" (str q) \" frames\"))))")
+          (vec ip "(and (vecp t1) (fx= (at t1 1) (fx- (get fr \"moves\") 1)))")
+          (vec ip "((or (equal s \"owned\") (equal s \"staged\")) (equal (get fr \"owner\") dom))")
+          (vec ip "(y/os-ok (put-frame next (put fr \"state\" \"owned\")) (y/os-handle-id (get fr \"id\") (get fr \"moves\"))) (recv-next next oid dst rest)")
+          (vec ip "(e (if (null (at r 2)) \"\" (frame-quota-err st dom 1)))) (if (equal e \"\") r (vec st nil e))")
+          (vec ip "(fx+ n (if (null idx) (xfer-count xs oid) (ci/chan-count idx oid)))")
+          (vec ip "(fx>= (chan-load st (get o \"id\")) (r/ref-limit st \"queue\"))")
+          (vec ip "(or (fx< (map-len xs) cap) (fx< (map-fold (lambda ((c i64) (k str) (x (map str any))) -> i64 (if (equal (get x \"src\") dom) (fx+ c 1) c)) 0 xs) cap))")
+          (vec ip "((not (xfer-room-p st (y/principal-dom p))) (y/os-fail st \"ERR_LIMIT\" \"sender holds its quota of pending reservations\"))")
+          (vec ip "(st2 (put-frame (ci/add-xfer st1 x) (put fr \"state\" \"staged\")))")
+          (vec ip "(commit-transfer (ci/drop-xfer st x) x e)")
+          (vec ip "(q (enqueue st1 (get x \"chan\") fid (get x \"dst\")))")
+          (vec ip "(put-frame (ci/drop-xfer st x) (put (put fr \"state\" \"owned\") \"moves\" k))")
+          (vec ip "(vec (evq-add (put-frame st (put (put (at chk 1) \"state\" \"free\") \"data\" \"\")) (get (at chk 1) \"id\")) t t)")
+          (vec ip "(def- held-state-p ((s str)) -> bool (or (equal s \"owned\") (equal s \"queued\") (equal s \"staged\")))")
+          (vec ip "(crash-xfers (cdr ks) (if (equal (get x \"src\") dom) (ci/drop-xfer st x) st) dom)")
+          (vec ip "(and (equal (get fr \"owner\") dom) (held-state-p (get fr \"state\")))")
+          (vec ip "(crash-queues (cdr ks) (if (fx= n 0) qs (put qs oid (drop-dst q dom 0 0 (vec-make (fx- (len q) n) nil)))) dom)")
+          (vec "lib/os_sys.aln" "(vec kst nil (os-err code detail))"))))
+
+;; Pin owner-first dispatch, the incarnation check, all tombstone writers and non-writers, and the principal gate
+;; whose verdict and detail belong to the caller (T36).
+(def- sdk-tombstone-anchors () -> (list (vec str))
+  (let ((ip "lib/os_ref_ipc.aln") (ref "lib/os_ref.aln") (life "lib/os_ref_life.aln"))
+    (list (vec ip "((or (null fr) (not (equal (get fr \"owner\") (y/principal-dom p)))) (vec nil (foreign-handle-err fr p h k)))")
+          (vec ip "(kept (if (and (vecp t1) (fx= (at t1 0) (y/principal-gen p))) (at t1 1) -1))")
+          (vec ip "(if (and (fx>= kept 0) (fx<= k kept)) (y/os-err \"ERR_MOVED\" (cat \"handle \" h \" used after move\")) (y/os-err \"ERR_PERM\" (cat \"frame handle \" h \" is not held by caller\")))")
+          (vec ip "(t1 (vec gen (get fr \"moves\")))) (cond ((equal old to) fr)")
+          (vec ip "((null tombs) (put fr \"tombs\" (map old t1))) (t (put fr \"tombs\" (put tombs old t1)))")
+          (vec ip "(put (put (put (tomb-owner fr (y/principal-gen p) dst) \"owner\" dst) \"state\" \"queued\") \"moves\" (fx+ (get fr \"moves\") 1))")
+          (vec ip "(get x \"src_gen\") (if (equal e \"\") (get x \"dst\") \"kernel\"))")
+          (vec ip "(put (put (put fr \"owner\" (get x \"dst\")) \"state\" \"queued\") \"moves\" (fx+ (get fr \"moves\") 1))")
+          (vec ip "(def- reclaim ((fr (map str any))) -> (map str any) (put (put (put fr \"owner\" \"kernel\") \"state\" \"reclaimed\") \"data\" \"\"))")
+          (vec ref "((null d) (y/os-err \"ERR_PRINCIPAL\" (cat \"unknown domain \" (y/principal-dom p))))")
+          (vec ref "((not (fx= (y/principal-gen p) (get d \"gen\"))) (y/os-err \"ERR_PRINCIPAL\" \"stale domain generation\"))")
+          (vec ref "((not (equal (get d \"state\") \"RUNNING\")) (y/os-err \"ERR_STATE\" (cat (y/principal-dom p) \" is \" (get d \"state\"))))")
+          (vec life "(let ((e (r/ref-principal-err kst p)))"))))
+
+;; Pin the FIFO ring, snapshot reboot, the transient arena of each snapshot step, the browser's top-level reset
+;; after a trap, and the guarded arena and FFI unwinds run at mark 0 or at an import record's saved marks (T38).
+(def- sdk-audit-reset-anchors () -> (list (vec str))
+  (let ((wasm "examples/alien_os/os_wasm.aln") (live "examples/alien_os/os_wasm_live.aln")
+        (demo "examples/alien_os/web/os_demo.mjs") (be "src/xa_be_wasm.aln"))
+    (list (vec "lib/os_sys.aln" "(def os-vec-push ((v (vec any)) (x any)) -> (vec any) (vec-push v x))")
+          (vec "lib/os_ref.aln" "(put st \"audit\" (if (fx< (len a) 64) (vec-push a l) (vec-push (vec-tail a) l)))")
+          (vec "lib/os_ref.aln" "\"caps\" (map) \"frames\" (map) \"queues\" (map) \"xfers\" (map) \"irqs\" (map)")
+          (vec "lib/os_ref.aln" "(vec t (ref-audit st1 (cat \"BOOT: boot_id=\" (str boot-id) (if ro \" framed_ro\" \"\"))))")
+          (vec wasm "(boot-p (json/json-null-p st))")
+          (vec wasm "(t (with-arena (step-request (ffi-read-str in-ptr in-len) out-buf out-cap)))")
+          (vec wasm "(sh/os-exec-cmd (if boot-p (k/os-boot) st) cmd)")
+          (vec "examples/alien_os/os_shell.aln" "((and (equal cmd \"reset\") (fx= na 0)) (let ((st0 (k/os-boot)))")
+          (vec demo "const req = cmd === \"reset\" || state === null ? { cmd } : { state, cmd };")
+          (vec demo "alien_wasm_reset(); recovered = true; } } catch { recovered = false; } if (!recovered) { freeOk = false; poisoned.add(exp); } throw new WasmTrapError(err, recovered);")
+          (vec live "(let ((st (ffi-state-get))) (if (null st) (svc/os-service-new) st))")
+          (vec live "(if (fx>= st 0) (progn (ffi-state-set (at r 0)) st) st)")
+          (vec "lib/os_service.aln" "((os-service-booted-p svc) (vec svc -6 \"\"))")
+          (vec be "(list \"alien_wasm_reset\" nil nil nil (xa-be-wasm-asm nil (i64 0) (gset (xa-be-wasm-g-imp-rec)) (call-fn \"rt_wasm_reset_state\" mc)))")
+          (vec be "(gget (xa-be-wasm-g-imp-rec)) (op 80) (if 64) (i64 (xa-be-wasm-shadow-hi mc)) (gset (xa-be-wasm-g-ssp)) (i64 0) (gset (xa-be-wasm-g-fp)) (xa-be-wasm-unwind-arena-to zero mc) (xa-be-wasm-unwind-ffi-to zero mc) (xa-be-wasm-set-cstr-top zero) (else) (xa-be-wasm-restore-imp-rec mc) (end) (i32 0) (gset (xa-be-wasm-g-act))")
+          (vec be "(gget (xa-be-wasm-g-imp-rec)) (op 167) (lset 0) (lget 0) (op 173) (gset (xa-be-wasm-g-ssp)) (lget 0) (mem 41 3 8) (gset (xa-be-wasm-g-fp)) (xa-be-wasm-unwind-arena-to (xa-obj-wasm-mem 41 3 16 rec) mc) (xa-be-wasm-unwind-ffi-to (xa-obj-wasm-mem 41 3 24 rec) mc) (xa-be-wasm-set-cstr-top (xa-obj-wasm-mem 41 3 32 rec))")
+          (vec be "(xa-obj-wasm-i32-const (xa-be-wasm-tc-arena-depth)) (xa-obj-wasm-mem 41 3 0) (xa-be-wasm-acc-append tgt) (xa-obj-wasm-op 82) (xa-obj-wasm-if 64) (xa-be-wasm-acc-append tgt) (xa-obj-wasm-i64-const 1) (xa-obj-wasm-call (xa-be-wasm-fidx \"rt_arena_unwind_to_depth\" mc))")
+          (vec be "(xa-obj-wasm-i32-const (xa-be-wasm-tc-ffi-top)) (xa-obj-wasm-mem 41 3 0) (xa-be-wasm-acc-append tgt) (xa-obj-wasm-op 82) (xa-obj-wasm-if 64) (xa-be-wasm-acc-append tgt) (xa-obj-wasm-call (xa-be-wasm-fidx \"rt_ffi_cleanup_unwind\" mc))"))))
+
 ;; Keep all handwritten correspondence pins in one inventory for the gate and negative self-test.
 (def- model-anchors () -> (list (vec str))
   (append (wave11-anchors) (append (elf-load-anchors) (append (x64-entry-anchors)
     (append (teardown-ipc-anchors) (append (borrowed-revoke-anchors) (append (vnet-safety-anchors)
       (append (kvm-policy-anchors) (append (snapshot-forest-anchors)
         (append (canonical-host-anchors) (append (service-replay-anchors)
-          (append (pre-kvm-elf-anchors) (k4-io-entry-anchors)))))))))))))
+          (append (pre-kvm-elf-anchors) (append (k4-io-entry-anchors)
+            (append (sdk-custody-reservation-anchors) (append (sdk-tombstone-anchors) (sdk-audit-reset-anchors))))))))))))))))
 
 ;; Collapse every run of ASCII whitespace to one space so formatter reflows do not break an anchor.
 (def- squash-ws ((x str)) -> str
@@ -1113,10 +1294,10 @@
   (let* ((original (squash-ws (get-or texts path ""))) (mutated (s/replace-all original before after)))
     (and (not (equal original mutated)) (not (null (anchor-errs as (put texts path mutated) nil))))))
 
-;; Require all 199 prior and 85 new pins; accept reflowed fixtures and reject absent or weakened guards.
+;; Require all pins; accept reflowed fixtures and reject absent or weakened guards.
 (def- anchor-self-test () -> bool
   (let* ((as (model-anchors)) (texts (claim-texts (reflow-anchors as nil) (map))))
-    (and (fx= (len as) 284)
+    (and (fx= (len as) 344)
          (null (anchor-errs as texts nil))
          (fx= (length (anchor-errs as (map) nil)) (length as))
          (rejects-anchor-mutation-p as texts "examples/alien_os/boot_x64/kvm_boot_elf.h"
@@ -1126,14 +1307,26 @@
          (rejects-anchor-mutation-p as texts "bench/alien_os/density/kvm_host.c"
            "if (ph.p_flags == (PF_R | PF_X))" "if (ph.p_flags == PF_R)")
          (rejects-anchor-mutation-p as texts "bench/alien_os/density/kvm_host.c"
-           "guest_fatal(g, \"disallowed I/O access width or count\");" "return;"))))
+           "guest_fatal(g, \"disallowed I/O access width or count\");" "return;")
+         (rejects-anchor-mutation-p as texts "lib/os_ref_ipc.aln"
+           "(frame-quota-err st dom 1)" "\"\"")
+         (rejects-anchor-mutation-p as texts "lib/os_ref_ipc.aln"
+           "(fx= (at t1 0) (y/principal-gen p))" "t")
+         (rejects-anchor-mutation-p as texts "lib/os_ref_ipc.aln"
+           "(not (xfer-room-p st (y/principal-dom p)))" "nil")
+         (rejects-anchor-mutation-p as texts "src/xa_be_wasm.aln"
+           "(xa-be-wasm-unwind-arena-to zero mc)" "nil")
+         (rejects-anchor-mutation-p as texts "src/xa_be_wasm.aln"
+           "(xa-be-wasm-unwind-arena-to (xa-obj-wasm-mem 41 3 16 rec) mc)" "nil")
+         (rejects-anchor-mutation-p as texts "lib/os_ref_ipc.aln"
+           "(held-state-p (get fr \"state\"))" "t"))))
 
-;; Fail if any of the implementation fragments modeled by T19..T34 has drifted.
+;; Fail if any of the implementation fragments modeled by T19..T38 has drifted.
 (def- check-model-anchors () -> bool (!io !fs-ro !try)
   (let* ((as (model-anchors)) (errs (anchor-errs as (read-claim-docs as (map)) nil)))
     (if (null errs)
       (progn (print (cat "[PASS] model anchors: " (str (length as))
-                         " source fragments transcribed by T19..T34 are present"))
+                         " source fragments transcribed by T19..T38 are present"))
              t)
       (progn (print-anchor-errs errs) nil))))
 
@@ -1143,15 +1336,29 @@
     (progn (print-err (cat "[FAIL] model anchor drift: " (car errs) " (update the Lean model and anchor)"))
            (print-anchor-errs (cdr errs)))))
 
-;; Entrypoint: runs scanner self-test + static + native checks always, then Lean 4 checks when lean is on PATH.
-(def xa-cli-main () -> i64 (!io !fs !exec !try)
+;; Entrypoint: snapshots the modules into a private temp dir, then runs the checks of os-formal-main on it.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (sh/with-temp-dir "os-formal"
+    (lambda ((tmp str)) -> i64
+      (let ((src-dir (sh/path-join tmp "src"))
+            (olean-dir (sh/path-join tmp "olean")))
+        (if (and (sh/mkdir-p src-dir) (sh/mkdir-p olean-dir))
+          (os-formal-main src-dir olean-dir)
+          (progn (print-err "[FAIL] os-formal: cannot create snapshot directories") 1))))))
+
+;; Runs scanner self-test + static + native checks always, then Lean 4 checks when lean is on PATH, all on the
+;; private module snapshot in src-dir.
+(def- os-formal-main ((src-dir str) (olean-dir str)) -> i64 (!io !fs !exec !actors !try)
   (let* ((args (cdr (sys-argv)))
          (require-lean (not (null (member "--require-lean" args))))
          (alien (sh/abs-path "build/alien"))
          (runner (sh/abs-path "build/alien-run"))
          (scan-ok (run-scanner-self-tests))
          (covered (if scan-ok (check-all-lean-covered) nil))
-         (st (if covered (audit-all-static (os-lean-modules) nil 0) (vec nil nil 0 "pre-check failed"))))
+         (snap-err (if covered (snapshot-modules src-dir (os-lean-modules)) "pre-check failed"))
+         (st (if (equal snap-err "")
+               (audit-all-static src-dir (os-lean-modules) nil 0)
+               (vec nil nil 0 snap-err))))
     (cond
       ((not (at st 0)) (progn (print-err (cat "[FAIL] " (at st 3))) 1))
       ((not (fx= (len (at st 1)) (expected-public-theorems)))
@@ -1160,9 +1367,9 @@
       ((not (fx= (fx+ (len (at st 1)) (at st 2)) (expected-total-theorems)))
        (progn (print-err (cat "[FAIL] total theorem inventory: got " (str (fx+ (len (at st 1)) (at st 2)))
                               ", expected " (str (expected-total-theorems)))) 1))
-      ((not (and (fx= (len (required-headline-theorems)) 34)
+      ((not (and (fx= (len (required-headline-theorems)) 38)
                  (unique-names-p (required-headline-theorems))))
-       (progn (print-err "[FAIL] expected exactly 34 distinct headline names") 1))
+       (progn (print-err "[FAIL] expected exactly 38 distinct headline names") 1))
       ((not (equal (missing-required-theorem (required-headline-theorems) (at st 1)) ""))
        (progn (print-err (cat "[FAIL] missing required headline theorem: "
                               (missing-required-theorem (required-headline-theorems) (at st 1)))) 1))
@@ -1175,7 +1382,7 @@
       ((not (check-model-anchors)) 1)
       ((not (sh/exec-p alien)) (progn (print-err "[FAIL] build/alien not found") 1))
       ((not (sh/exec-p runner)) (progn (print-err "[FAIL] build/alien-run not found") 1))
-      ((not (run-canonical-scan runner)) 1)
+      ((not (run-canonical-scan runner src-dir)) 1)
       ((not (check-native-spec alien)) 1)
       (t
        (let ((lean (find-on-path "lean"))
@@ -1183,14 +1390,14 @@
              (npriv (at st 2))
              (nhead (len (required-headline-theorems))))
          (print (cat "[PASS] headline theorems: " (str nhead) "/" (str nhead)
-                     " required OS invariants present (including T31..T34)"))
+                     " required OS invariants present (including T35..T38)"))
          (cond
            ((null lean)
             (if require-lean
               (progn (print-err "[FAIL] os-formal: lean not found on PATH (--require-lean)") 1)
               (progn (print "[SKIP] os-formal: lean not found") 0)))
            (t
-            (let ((rc (run-lean-checks lean alien runner (at st 1))))
+            (let ((rc (run-lean-checks lean alien runner (at st 1) src-dir olean-dir)))
               (if (fx= rc 0)
                 (progn
                   (print (cat "[PASS] os-formal: 6 Lean modules (" (str npub) " public / "

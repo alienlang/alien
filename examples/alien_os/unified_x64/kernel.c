@@ -7,7 +7,7 @@
 extern void isr_0(void), isr_1(void), isr_2(void), isr_3(void), isr_4(void), isr_5(void), isr_6(void);
 extern void isr_7(void), isr_8(void), isr_9(void), isr_10(void), isr_11(void), isr_12(void), isr_13(void);
 extern void isr_14(void), isr_15(void), isr_16(void), isr_17(void), isr_18(void), isr_19(void), isr_20(void);
-extern void isr_21(void), isr_48(void), isr_64(void), isr_65(void), isr_80(void), isr_81(void), isr_255(void);
+extern void isr_21(void), isr_48(void), isr_64(void), isr_65(void), isr_80(void), isr_81(void), isr_82(void), isr_83(void), isr_255(void);
 extern void isr_other(void), syscall_entry(void);
 extern void fpu_save_area(void *area, int xsave), fpu_restore_area(void *area, int xsave);
 extern u8 __kernel_text_start[], __kernel_text_end[], __kernel_ro_end[], __alien_leaves_vma[], __alien_leaves_end[];
@@ -20,6 +20,8 @@ extern u32 boot_info;
 #define CR0_FPU_TRAP 0xcull    /* EM | TS must stay clear */
 #define CR4_BASE 0x6a0ull      /* PAE | PGE | OSFXSR | OSXMMEXCPT */
 #define CR4_OSXSAVE (1ull << 18)
+#define RFLAGS_DF (1ull << 10)
+#define RFLAGS_AC (1ull << 18)
 #define EFER_WANT 0xd01ull     /* NXE | LMA | LME | SCE */
 #define STAR_VAL ((0x23ull << 48) | (0x18ull << 32)) /* SYSRET base 0x20 with RPL 3: AMD copies the RPL into SS */
 #define FMASK_VAL 0x47700ull   /* TF | IF | DF | IOPL | NT | AC */
@@ -52,7 +54,10 @@ struct percpu percpu[MAX_CPUS];
 u8 st[ST_LEN] __attribute__((aligned(64)));
 u8 mbox[MBOX_LEN] __attribute__((aligned(64)));
 volatile u32 sched_lock, print_lock;
-u64 tsc_khz, lapic_khz, ncpu, boot_tsc, xsave_mode, xcr0_val, pcid_on, cr4_prot_bits;
+volatile u64 flag_leaks;
+u64 tsc_khz, lapic_khz, ncpu, boot_tsc, xsave_mode, xcr0_val, pcid_on, cr4_prot_bits, capstone_mode;
+u64 g_max_vcpu_tsc_skew_us;
+static volatile u64 g_tsc_probe_cpu, g_tsc_probe_ap_tsc, g_tsc_probe_done;
 static u64 ncpu_req, fpu_size;
 static _Alignas(4096) u64 kernel_pt[3][512];
 static _Alignas(16) u64 gdt[MAX_CPUS][9];
@@ -74,27 +79,33 @@ void *memcpy(void *dst, const void *src, size_t len) {
     __asm__ volatile("rep movsb" : "+D"(d), "+S"(src), "+c"(len) : : "memory");
     return dst;
 }
-static inline void out8(u16 port, u8 v) { __asm__ volatile("outb %0,%1" : : "a"(v), "Nd"(port)); }
-static inline void out16(u16 port, u16 v) { __asm__ volatile("outw %0,%1" : : "a"(v), "Nd"(port)); }
-static inline u8 in8(u16 port) {
-    u8 v;
-    __asm__ volatile("inb %1,%0" : "=a"(v) : "Nd"(port));
-    return v;
-}
-u64 rdtsc(void) {
-    u32 lo, hi;
-    __asm__ volatile("lfence; rdtsc" : "=a"(lo), "=d"(hi) : : "memory");
-    return ((u64)hi << 32) | lo;
-}
+static inline void out8(u16 port, u8 v) { (void)uk_out8((i64)port, (i64)v); }
+static inline void out16(u16 port, u16 v) { (void)uk_out16((i64)port, (i64)v); }
+static inline u8 in8(u16 port) { return (u8)uk_in8((i64)port); }
+u64 rdtsc(void) { return (u64)uk_rdtsc(); }
 static inline void pause(void) { __asm__ volatile("pause" ::: "memory"); }
-static inline u64 rdmsr(u32 msr) {
-    u32 lo, hi;
-    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
-    return ((u64)hi << 32) | lo;
+static inline u64 rdmsr(u32 msr) { return (u64)uk_rdmsr((i64)msr); }
+static inline void wrmsr(u32 msr, u64 v) { (void)uk_wrmsr((i64)msr, (i64)v); }
+static inline u64 read_rflags(void) {
+    u64 f;
+    __asm__ volatile("pushfq; pop %0" : "=r"(f));
+    return f;
 }
-static inline void wrmsr(u32 msr, u64 v) { __asm__ volatile("wrmsr" : : "c"(msr), "a"((u32)v), "d"((u32)(v >> 32))); }
+void check_entry_flags(void) {
+    if (read_rflags() & (RFLAGS_AC | RFLAGS_DF)) {
+        __atomic_add_fetch(&flag_leaks, 1, __ATOMIC_RELAXED);
+        __asm__ volatile("cld\n\tpushfq\n\tandq $~0x40000, (%%rsp)\n\tpopfq" ::: "cc", "memory");
+    }
+}
 static inline void cpuid(u32 leaf, u32 sub, u32 r[4]) {
     __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(leaf), "c"(sub));
+}
+u64 umip_cpuid_bit(void) {
+    u32 r[4];
+    cpuid(0, 0, r);
+    if (r[0] < 7) return 0;
+    cpuid(7, 0, r);
+    return (r[2] >> 2) & 1;
 }
 static inline u64 read_cr2(void) {
     u64 v;
@@ -115,6 +126,16 @@ void spin_lock(volatile u32 *l) {
         while (*l) pause();
 }
 void spin_unlock(volatile u32 *l) { __atomic_store_n(l, 0, __ATOMIC_RELEASE); }
+u64 spin_lock_irqsave(volatile u32 *l) {
+    u64 rf;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(rf) :: "memory");
+    spin_lock(l);
+    return rf;
+}
+void spin_unlock_irqrestore(volatile u32 *l, u64 rf) {
+    spin_unlock(l);
+    if (rf & 0x200ull) __asm__ volatile("sti" ::: "memory");
+}
 u64 g64(const u8 *p, u64 off) {
     u64 v;
     memcpy(&v, p + off, 8);
@@ -273,6 +294,8 @@ static void idt_init(void) {
     set_gate(VEC_KICK, isr_65, 0);
     set_gate(VEC_BLK, isr_80, 0);
     set_gate(VEC_NET, isr_81, 0);
+    set_gate(VEC_GPU, isr_82, 0);
+    set_gate(VEC_INP, isr_83, 0);
     set_gate(VEC_SPURIOUS, isr_255, 0);
 }
 /* Expected 4 KiB kernel PTE (address | flags) for physical page `pa` below 6 MiB. */
@@ -282,6 +305,7 @@ static u64 kernel_pte_want(u64 pa) {
     u64 ro_hi = (u64)(uintptr_t)__kernel_ro_end, lv = (u64)(uintptr_t)__alien_leaves_vma;
     u64 lv_hi = (u64)(uintptr_t)__alien_leaves_end;
     if (pa == 0) return 0;
+    if (capstone_mode && pa == G_PVH_INFO) return pa | g | NX_BIT;
     if (pa == G_AP_TRAMP || (pa >= text_lo && pa < text_hi)) return pa | g;
     if (lv_hi > lv && pa >= (lv & ~4095ull) && pa < lv_hi) return pa | g;
     if (pa >= text_hi && pa < ro_hi) return pa | g | NX_BIT;
@@ -308,6 +332,7 @@ static void protect_kernel(void) {
         cpuid(7, 0, r);
         if (r[1] & (1u << 7)) cr4_prot_bits |= (1ull << 20);  /* SMEP */
         if (r[1] & (1u << 20)) cr4_prot_bits |= (1ull << 21); /* SMAP */
+        if (r[2] & (1u << 2)) cr4_prot_bits |= (1ull << 11);  /* UMIP: Ring-3 SGDT/SIDT/SLDT/SMSW/STR fault */
     }
     pcid_on = (cr4_prot_bits >> 17) & 1;
     cpuid(0x80000001u, 0, r);
@@ -433,6 +458,7 @@ static void parse_boot(void) {
     const char *cmd = (const char *)(uintptr_t)si->cmdline_paddr;
     tsc_khz = cmdline_value(cmd, "tsc_khz");
     ncpu_req = cmdline_value(cmd, "cpus");
+    capstone_mode = cmdline_value(cmd, "capstone");
     if (tsc_khz < 100000 || ncpu_req < 1 || ncpu_req > MAX_CPUS) panic("bad cpus= or tsc_khz= boot parameter");
 }
 static void lapic_calibrate(void) {
@@ -465,6 +491,19 @@ static void smp_boot(void) {
         if (percpu[c].apic != c) panic("unexpected AP APIC id");
         ++ncpu;
     }
+    /* Measure pairwise |tsc_ap - tsc_bsp| across all online APs before starting the scheduler. */
+    u64 max_skew_cyc = 0;
+    for (unsigned c = 1; c < ncpu; ++c) {
+        u64 bsp_before = rdtsc();
+        __atomic_store_n(&g_tsc_probe_cpu, (u64)c, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&g_tsc_probe_done, __ATOMIC_ACQUIRE) != (u64)c) pause();
+        u64 bsp_after = rdtsc();
+        u64 ap_tsc = __atomic_load_n(&g_tsc_probe_ap_tsc, __ATOMIC_ACQUIRE);
+        u64 bsp_mid = bsp_before + (bsp_after - bsp_before) / 2ull;
+        u64 diff = ap_tsc >= bsp_mid ? (ap_tsc - bsp_mid) : (bsp_mid - ap_tsc);
+        if (diff > max_skew_cyc) max_skew_cyc = diff;
+    }
+    g_max_vcpu_tsc_skew_us = tsc_khz ? (max_skew_cyc * 1000ull) / tsc_khz : 0ull;
 }
 void kick_cpu(unsigned c) {
     if (c < ncpu && c != cpu_id()) ipi_send(LAPIC, LAPIC_LEN, c, 0x4000 | VEC_KICK);
@@ -472,15 +511,16 @@ void kick_cpu(unsigned c) {
 
 /* ---- Scheduler glue: the leaves pick and swap contexts; the glue switches FPU state and CR3 under the lock ---- */
 static void switch_cr3(struct percpu *p, u64 cr3) {
-    if (p->cr3 != cr3) {
+    if (__atomic_load_n(&p->cr3, __ATOMIC_RELAXED) != cr3) {
         write_cr3(cr3); /* no PCID no-flush bit: a resumed PCID always starts with a cold TLB */
-        p->cr3 = cr3;
+        __atomic_store_n(&p->cr3, cr3, __ATOMIC_RELEASE);
     }
 }
 static void finish_switch(unsigned c, i64 prev, i64 next) {
     fpu_switch(prev, next);
     if (next >= 0) doms[next].cpu_mask |= 1u << c;
     switch_cr3(&percpu[c], next >= 0 ? doms[next].cr3 : (u64)(uintptr_t)kernel_pml4);
+    __atomic_add_fetch(&percpu[c].cr3_gen, 1, __ATOMIC_RELEASE);
 }
 void resched_locked(u64 *f, unsigned c) {
     i64 prev = (i64)g64(st, ST_CPU(c) + P_CUR);
@@ -510,9 +550,11 @@ static void timer_tick(u64 *f, int eoi) {
     unsigned c = cpu_id();
     struct percpu *p = &percpu[c];
     if ((f[F_CS] & 3) == 0 && (i64)g64(st, ST_CPU(c) + P_CUR) >= 0) {
+        if (capstone_mode && c == 0) capstone_timer_tick();
         if (eoi) lapic_eoi(LAPIC, LAPIC_LEN); /* a syscall waiting for I/O is never preempted */
         return;
     }
+    if (capstone_mode && c == 0) capstone_timer_tick();
     spin_lock(&sched_lock);
     if (c == 0 && sched_deadline && (t0 >= sched_deadline || !live_domains())) {
         run_timed_out = t0 >= sched_deadline && live_domains();
@@ -573,6 +615,7 @@ static _Noreturn void kernel_trap(const u64 *f) {
     poweroff(1);
 }
 void trap_dispatch(u64 *f) {
+    check_entry_flags();
     u64 vec = f[F_VEC];
     unsigned c = cpu_id();
     if (vec == VEC_TIMER) {
@@ -584,10 +627,12 @@ void trap_dispatch(u64 *f) {
         record_cpu_prot(&percpu[c]);
         lapic_eoi(LAPIC, LAPIC_LEN);
         if (__atomic_load_n(&percpu[c].timer_on, __ATOMIC_ACQUIRE)) timer_tick(f, 0);
-    } else if (vec == VEC_BLK || vec == VEC_NET) dev_irq(vec == VEC_NET);
+    } else if (vec == VEC_BLK || vec == VEC_NET || vec == VEC_GPU || vec == VEC_INP) dev_irq((unsigned)(vec - VEC_BLK));
     else if (vec == VEC_SPURIOUS) {
-    } else if (vec < 32 && (f[F_CS] & 3) == 3) domain_fault(f, vec);
-    else kernel_trap(f);
+    } else if (vec < 32 && (f[F_CS] & 3) == 3) {
+        if (f[F_RFLAGS] & (RFLAGS_AC | RFLAGS_DF)) ++percpu[c].dirty_faults;
+        domain_fault(f, vec);
+    } else kernel_trap(f);
 }
 static void start_timer(struct percpu *p, u64 count) {
     if (!count || count > 0xffffffffull || lapic_timer(LAPIC, LAPIC_LEN, LVT_PERIODIC | VEC_TIMER, (i64)count) != 0)
@@ -610,6 +655,9 @@ _Noreturn void ap_main(u64 apic) {
     if (apic == 0 || apic >= MAX_CPUS) panic("AP APIC id out of range");
     cpu_init((unsigned)apic);
     __atomic_store_n(&percpu[apic].online, 1, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&g_tsc_probe_cpu, __ATOMIC_ACQUIRE) != apic) pause();
+    __atomic_store_n(&g_tsc_probe_ap_tsc, rdtsc(), __ATOMIC_RELEASE);
+    __atomic_store_n(&g_tsc_probe_done, apic, __ATOMIC_RELEASE);
     ap_idle(&percpu[apic]);
 }
 void st_reset(void) {
@@ -618,7 +666,7 @@ void st_reset(void) {
         p64(st, ST_CPU(c) + P_CUR, (u64)-1);
         p64(st, ST_CPU(c) + P_LAST, (u64)-1);
         percpu[c].ticks = percpu[c].tick_cycles = percpu[c].faults = percpu[c].shoot_ipis = 0;
-        percpu[c].syscalls = percpu[c].sysret_fast = percpu[c].sysret_slow = 0;
+        percpu[c].syscalls = percpu[c].sysret_fast = percpu[c].sysret_slow = percpu[c].dirty_faults = 0;
     }
 }
 static void start_aps(u32 mask, u64 count) {
@@ -747,9 +795,12 @@ void cmd_prot(void) {
             pause();
         }
     int all = synced, smep = (cr4_prot_bits >> 20) & 1, smap = (cr4_prot_bits >> 21) & 1;
+    u64 umip_cpuid = umip_cpuid_bit();
+    int umip = (int)((percpu[0].cr4 >> 11) & 1);
+    u64 leaks = __atomic_load_n(&flag_leaks, __ATOMIC_RELAXED);
     for (unsigned c = 0; synced && c < ncpu; ++c) all &= (int)percpu[c].prot_ok;
     int wx = kernel_maps_ok(), ist = ist_ok(), guard = sysret_guard_selftest(), page0 = kernel_pt[0][0] == 0;
-    print(all && wx && ist && guard && page0 ? "prot ok" : "prot fail");
+    print(all && wx && ist && guard && page0 && leaks == 0 && umip == (int)umip_cpuid ? "prot ok" : "prot fail");
     kv("cpus", ncpu);
     kv("cr0_em", (percpu[0].cr0 >> 2) & 1);
     kv("cr0_ts", (percpu[0].cr0 >> 3) & 1);
@@ -762,6 +813,9 @@ void cmd_prot(void) {
     kv("fpu_bytes", fpu_size);
     kv("smep", (u64)smep);
     kv("smap", (u64)smap);
+    kv("umip_cpuid", umip_cpuid);
+    kv("umip", (u64)umip);
+    kv("flag_leaks", leaks);
     kv("pcid", pcid_on);
     kv("sce", percpu[0].efer & 1);
     kv("wx", (u64)wx);
@@ -790,6 +844,7 @@ _Noreturn void kernel_main(void) {
     st_reset();
     dom_boot();
     dev_boot();
+    if (capstone_mode) capstone_boot_stage1();
     print("AlienOS unified x86-64");
     kv("cpus", ncpu);
     kv("tsc_khz", tsc_khz);

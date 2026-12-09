@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 242 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 248 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -133,7 +133,7 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
         5 => {
             6
         }
-        6 | 8 | 52 | 53 | 54 | 68 | 75 => {
+        6 | 8 | 52 | 53 | 54 | 68 | 75 | 228 | 231 | 233 | 234 => {
             2
         }
         7 | 9 | 69 | 79 | 80 | 92 | 93 => {
@@ -154,13 +154,13 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
         20 => {
             xa_pushi_size(nth(1, ins))
         }
-        21 => {
+        21 | 227 | 229 | 230 | 232 | 237 => {
             1
         }
         34 | 35 | 36 => {
             xa_shiftri_size(nth(2, ins))
         }
-        37 | 76 | 78 | 139 => {
+        37 | 76 | 78 | 139 | 235 | 236 => {
             4
         }
         189 => {
@@ -178,8 +178,28 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
         42 | 44 | 187 => {
             al_wrap((2 + xa_idx_disp_tail_len(nth(2, ins), xa_idx_disp(ins))))
         }
-        196 | 197 => {
-            al_wrap((xa_xidx_rex_len(ins) + al_wrap((3 + xa_idx_disp_tail_len(nth(2, ins), nth(4, ins))))))
+        196 | 197 | 210 | 211 => {
+            xa_xidx_size(ins)
+        }
+        215 | 216 | 225 => {
+            5
+        }
+        226 => {
+            6
+        }
+        217 | 218 | 219 | 222 | 224 | 221 | 223 => {
+            if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
+                5
+            } else {
+                4
+            }
+        }
+        220 => {
+            if (nth(1, ins) >= 8) {
+                6
+            } else {
+                5
+            }
         }
         46 | 47 => {
             8
@@ -317,7 +337,7 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
                 al_wrap((3 + tl))
             }
         }
-        152 | 153 | 154 | 158 | 159 | 160 | 179 | 181 | 184 | 185 | 192 | 193 | 194 | 195 | 199 | 201 | 203 | 204 | 205 | 206 | 208 | 209 => {
+        152 | 153 | 154 | 158 | 159 | 160 | 179 | 181 | 184 | 185 | 192 | 193 | 194 | 195 | 199 | 201 | 203 | 204 | 205 | 206 | 208 | 209 | 240 | 241 | 242 => {
             if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
                 5
             } else {
@@ -331,7 +351,7 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
                 8
             }
         }
-        164 | 165 | 166 | 167 | 172 | 173 | 174 | 175 | 176 | 177 | 178 => {
+        164 | 165 | 166 | 167 | 172 | 173 | 174 | 175 | 176 | 177 | 178 | 212 | 213 | 214 => {
             5
         }
         168 => {
@@ -351,7 +371,7 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
         171 => {
             al_wrap((4 + xa_mem_tail_len(nth(2, ins), nth(3, ins))))
         }
-        155 | 156 => {
+        155 | 156 | 239 => {
             if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
                 6
             } else {
@@ -372,8 +392,18 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
                 2
             }
         }
-        _ => {
+        238 => {
+            if (nth(1, ins) >= 8) {
+                3
+            } else {
+                2
+            }
+        }
+        1 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 55 | 56 | 57 | 58 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 182 => {
             3
+        }
+        _ => {
+            xa_x64_mir_unknown_err(head(ins))
         }
     }
 }
@@ -791,8 +821,11 @@ fn xa_enc_inst_raw_low(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
         79 => {
             xa_enc_pfx_rexw_xr_raw(102, 110, nth(1, ins), nth(2, ins), acc)
         }
-        _ => {
+        61 | 62 | 63 | 64 | 65 | 66 => {
             xa_enc_unary_raw(op, nth(1, ins), acc)
+        }
+        _ => {
+            xa_x64_mir_unknown_err(op)
         }
     }
 }
@@ -893,7 +926,7 @@ fn xa_enc_inst_raw_mid(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
             xa_enc_vex_yyy_raw(1, 0, 89, nth(1, ins), nth(2, ins), nth(3, ins), acc)
         }
         110 => {
-            xa_enc_vex_yyy_raw(2, 1, 184, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+            xa_enc_vex_rrr_pp_raw(2, 1, 1, (if (nth(4, ins) == 0) { 0 } else { 1 }), 184, nth(1, ins), nth(2, ins), nth(3, ins), acc)
         }
         111 => {
             xa_enc_vex_ymem_raw(2, 25, nth(1, ins), nth(2, ins), nth(3, ins), acc)
@@ -938,7 +971,7 @@ fn xa_enc_inst_raw_mid(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
             xa_enc_vex_yyy_pp_raw(1, 0, 0, 89, nth(1, ins), nth(2, ins), nth(3, ins), acc)
         }
         125 => {
-            xa_enc_vex_yyy_pp_raw(2, 1, 0, 184, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+            xa_enc_vex_rrr_pp_raw(2, 1, 0, (if (nth(4, ins) == 0) { 0 } else { 1 }), 184, nth(1, ins), nth(2, ins), nth(3, ins), acc)
         }
         126 => {
             xa_enc_vex_ymem_pp_raw(2, 1, 24, nth(1, ins), nth(2, ins), nth(3, ins), acc)
@@ -953,7 +986,7 @@ fn xa_enc_inst_raw_mid(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
             xa_enc_vex_yyy_pp_raw(1, 1, 0, 254, nth(1, ins), nth(2, ins), nth(3, ins), acc)
         }
         _ => {
-            xa_enc_unary_raw(op, nth(1, ins), acc)
+            xa_x64_mir_unknown_err(op)
         }
     }
 }
@@ -1058,6 +1091,18 @@ fn xa_enc_inst_raw_high(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
         }
         160 => {
             xa_enc_0f38_xx_raw(205, nth(1, ins), nth(2, ins), acc)
+        }
+        239 => {
+            xa_enc_0f3a_xxi_raw(204, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        240 => {
+            xa_enc_0f38_xx_raw(200, nth(1, ins), nth(2, ins), acc)
+        }
+        241 => {
+            xa_enc_0f38_xx_raw(201, nth(1, ins), nth(2, ins), acc)
+        }
+        242 => {
+            xa_enc_0f38_xx_raw(202, nth(1, ins), nth(2, ins), acc)
         }
         161 => {
             xa_enc_vex_rrr_pp_raw(2, 1, 1, 0, 185, nth(1, ins), nth(2, ins), nth(3, ins), acc)
@@ -1170,6 +1215,15 @@ fn xa_enc_inst_raw_high(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
         209 => {
             xa_enc_xx_raw(102, 81, nth(1, ins), nth(2, ins), acc)
         }
+        212 => {
+            xa_enc_vex_yyy_raw(1, 0, 92, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        213 => {
+            xa_enc_vex_yyy_raw(1, 0, 94, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        214 => {
+            xa_enc_vex_yy_pp_raw(1, 1, 81, nth(1, ins), nth(2, ins), acc)
+        }
         186 => {
             xa_enc_fence_raw(nth(1, ins), acc)
         }
@@ -1180,10 +1234,54 @@ fn xa_enc_inst_raw_high(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
             xa_enc_idxop_disp_raw(1, 137, nth(3, ins), nth(1, ins), nth(2, ins), 0, xa_idx_disp(ins), acc)
         }
         196 => {
-            xa_enc_pfx_xidx_raw(242, nth(1, ins), nth(2, ins), nth(3, ins), nth(5, ins), nth(4, ins), acc)
+            xa_enc_pfx_xidx_raw(242, 16, nth(1, ins), nth(2, ins), nth(3, ins), nth(5, ins), nth(4, ins), acc)
         }
         197 => {
-            xa_enc_pfx_xidx_raw(243, nth(1, ins), nth(2, ins), nth(3, ins), nth(5, ins), nth(4, ins), acc)
+            xa_enc_pfx_xidx_raw(243, 16, nth(1, ins), nth(2, ins), nth(3, ins), nth(5, ins), nth(4, ins), acc)
+        }
+        210 | 211 => {
+            xa_enc_vsib_raw(ins, acc)
+        }
+        215 | 216 | 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 | 225 | 226 => {
+            xa_enc_fpx_raw(op, ins, acc)
+        }
+        227 => {
+            cons(xa_pk1(236), acc)
+        }
+        228 => {
+            cons(xa_pk2(102, 237), acc)
+        }
+        229 => {
+            cons(xa_pk1(237), acc)
+        }
+        230 => {
+            cons(xa_pk1(238), acc)
+        }
+        231 => {
+            cons(xa_pk2(102, 239), acc)
+        }
+        232 => {
+            cons(xa_pk1(239), acc)
+        }
+        233 => {
+            cons(xa_pk2(15, 50), acc)
+        }
+        234 => {
+            cons(xa_pk2(15, 48), acc)
+        }
+        235 => {
+            let r = xa_chk_reg16(nth(1, ins), "rdrand");
+            cons(xa_pk4((72 | xa_reg_hi(r)), 15, 199, (240 | (r & 7))), acc)
+        }
+        236 => {
+            let r = xa_chk_reg16(nth(1, ins), "rdseed");
+            cons(xa_pk4((72 | xa_reg_hi(r)), 15, 199, (248 | (r & 7))), acc)
+        }
+        237 => {
+            cons(xa_pk1(244), acc)
+        }
+        238 => {
+            xa_enc_div32_raw(nth(1, ins), acc)
         }
         189 => {
             xa_enc_tzcnt_raw(nth(1, ins), nth(2, ins), acc)
@@ -1195,7 +1293,7 @@ fn xa_enc_inst_raw_high(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
             xa_enc_idxop_disp_raw(1, xa_alu_rr_opcode(nth(5, ins)), nth(3, ins), nth(1, ins), nth(2, ins), 0, nth(4, ins), acc)
         }
         _ => {
-            xa_enc_unary_raw(op, nth(1, ins), acc)
+            xa_x64_mir_unknown_err(op)
         }
     }
 }
@@ -1572,7 +1670,7 @@ pub fn xa_enc_pfx_0f3a_xxi_raw(pfx: Val, opc3: Val, xdst: Val, xsrc: Val, imm8: 
     }
 }
 
-/// Encode unprefixed 3-byte 0x0F 0x38 XMM-to-XMM SHA-NI ops ([REX] 0x0F 0x38 opc3 ModRM: sha256rnds2/msg1/msg2).
+/// Encode unprefixed 3-byte 0x0F 0x38 XMM-to-XMM SHA-NI ops ([REX] 0x0F 0x38 opc3 ModRM: sha1nexte/msg1/msg2, sha256rnds2/msg1/msg2).
 pub fn xa_enc_0f38_xx_raw(opc3: Val, xdst: Val, xsrc: Val, acc: Val) -> Val {
     let d = xa_chk_reg16(xdst, "0f38-xx");
     let s = xa_chk_reg16(xsrc, "0f38-xx");
@@ -1583,6 +1681,21 @@ pub fn xa_enc_0f38_xx_raw(opc3: Val, xdst: Val, xsrc: Val, acc: Val) -> Val {
         cons(xa_pk5(xa_rex(0, dhi, 0, shi), 15, 56, opc3, mrm), acc)
     } else {
         cons(xa_pk4(15, 56, opc3, mrm), acc)
+    }
+}
+
+/// Encode unprefixed 3-byte 0x0F 0x3A XMM-to-XMM immediate SHA-NI ops ([REX] 0x0F 0x3A opc3 ModRM imm8: sha1rnds4).
+pub fn xa_enc_0f3a_xxi_raw(opc3: Val, xdst: Val, xsrc: Val, imm8: Val, acc: Val) -> Val {
+    let d = xa_chk_reg16(xdst, "0f3a-xxi");
+    let s = xa_chk_reg16(xsrc, "0f3a-xxi");
+    let ib = xa_chk_u8(imm8, "0f3a-xxi");
+    let dhi = xa_reg_hi(d);
+    let shi = xa_reg_hi(s);
+    let mrm = xa_modrm(3, xa_reg_lo(d), xa_reg_lo(s));
+    if ((dhi == 1) || (shi == 1)) {
+        cons(xa_pk6(xa_rex(0, dhi, 0, shi), 15, 58, opc3, mrm, ib), acc)
+    } else {
+        cons(xa_pk5(15, 58, opc3, mrm, ib), acc)
     }
 }
 
@@ -1671,6 +1784,72 @@ pub fn xa_enc_vex_yy_pp_raw(m5: Val, pp: Val, opc: Val, dst: Val, src: Val, acc:
     let b2 = xa_vex_b2_pp(0, 0, 1, pp);
     let mrm = xa_modrm(3, xa_reg_lo(dst), xa_reg_lo(src));
     cons(xa_pk5(196, b1, b2, opc, mrm), acc)
+}
+
+/// Encode the W13-D SSE2 dot/mask and VEX scalar FMA / F16C forms, with no implicit operands.
+pub fn xa_enc_fpx_raw(op: Val, ins: Val, acc: Val) -> Val {
+    let d = xa_chk_reg16(nth(1, ins), "fpx");
+    let s = nth(2, ins);
+    let u = nth(3, ins);
+    match op {
+        215 | 216 => {
+            xa_enc_vex_rrr_pp_raw(2, 1, (if (op == 215) { 1 } else { 0 }), 0, 189, d, xa_chk_reg16(s, "vfnmadd231"), xa_chk_reg16(u, "vfnmadd231"), acc)
+        }
+        217 | 218 | 219 | 222 | 224 => {
+            xa_enc_xx_raw(102, {
+                match op {
+                    217 => {
+                        245
+                    }
+                    218 => {
+                        96
+                    }
+                    219 => {
+                        104
+                    }
+                    222 => {
+                        107
+                    }
+                    _ => {
+                        223
+                    }
+                }
+            }, d, s, acc)
+        }
+        220 => {
+            let imm = xa_chk_u8(s, "psraw");
+            let m = xa_modrm(3, 4, xa_reg_lo(d));
+            if (d >= 8) {
+                cons(xa_pk6(102, 65, 15, 113, m, imm), acc)
+            } else {
+                cons(xa_pk5(102, 15, 113, m, imm), acc)
+            }
+        }
+        221 | 223 => {
+            let r = xa_chk_reg16(s, "shufps/cmpps");
+            let imm = xa_chk_u8(u, "shufps/cmpps");
+            let opc = (if (op == 221) { 198 } else { 194 });
+            let m = xa_modrm(3, xa_reg_lo(d), xa_reg_lo(r));
+            if ((d >= 8) || (r >= 8)) {
+                cons(xa_pk5(xa_rex(0, xa_reg_hi(d), 0, xa_reg_hi(r)), 15, opc, m, imm), acc)
+            } else {
+                cons(xa_pk4(15, opc, m, imm), acc)
+            }
+        }
+        225 => {
+            xa_enc_vex_rrr_pp_raw(2, 1, 0, 0, 19, d, 0, xa_chk_reg16(s, "vcvtph2ps"), acc)
+        }
+        _ => {
+            let r = xa_chk_reg16(s, "vcvtps2ph");
+            let b1 = xa_vex_b1(xa_reg_hi(r), xa_reg_hi(d), 3);
+            let m = xa_modrm(3, xa_reg_lo(r), xa_reg_lo(d));
+            if (u == 0) {
+                cons(xa_pk6(196, b1, 121, 29, m, 0), acc)
+            } else {
+                panic!("{}", "vcvtps2ph requires the RNE immediate 0");
+            }
+        }
+    }
 }
 
 /// Encode AVX vextractf128 xmm, ymm, imm8 (3-byte VEX map 0F3A, opcode 0x19).
@@ -1967,39 +2146,88 @@ pub fn xa_enc_idxop_disp_raw(w: Val, opc: Val, r: Val, base: Val, idx: Val, sc: 
     }
 }
 
-/// Byte count (0 or 1) of the optional REX prefix of a scalar SSE SIB load (196/197): present only when the XMM
-/// register, the index or the base is an extended register (REX.R / REX.X / REX.B).
-pub fn xa_xidx_rex_len(ins: Val) -> Val {
-    if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8) || (nth(3, ins) >= 8)) {
-        1
+/// Exact byte length of an XMM SIB memory op, the movsd / movss loads (196 / 197) and the vector moves (210 load, 211
+/// store): `pfx [REX] 0F opc` (REX only for an extended XMM, base or index register) or, for kinds 2 / 3 of 210 / 211,
+/// a 3-byte VEX + opc, then ModR/M, SIB and disp0/8/32.
+pub fn xa_xidx_size(ins: Val) -> Val {
+    al_wrap((if (((head(ins) >= 210) && (nth(6, ins) >= 2)) ||
+            (nth(1, ins) >= 8) ||
+            (nth(2, ins) >= 8) ||
+            (nth(3, ins) >= 8)) {
+        4
     } else {
-        0
+        3
+    } + xa_idx_disp_tail_len((if (head(ins) == 211) { nth(1, ins) } else { nth(2, ins) }), nth(4, ins))))
+}
+
+/// Encode an XMM SIB memory op `pfx [REX] 0F opc2 /r` of xmm and [base + idx*2^sc + disp] (movsd / movss loads 196 /
+/// 197, the movupd / movdqu kinds of 210 / 211): rbp/r13 bases keep a disp8 0, rsp/r12 bases need no extra SIB, an
+/// rsp index is rejected and r12 is a legal index.
+pub fn xa_enc_pfx_xidx_raw(pfx: Val, opc2: Val, xmm: Val, base: Val, idx: Val, sc: Val, disp: Val, acc: Val) -> Val {
+    let x = xa_chk_reg16(xmm, "pfx-xidx");
+    let b = xa_chk_reg16(base, "pfx-xidx");
+    let i = xa_chk_sib_idx(idx, sc);
+    let rex = xa_rex(0, xa_reg_hi(x), xa_reg_hi(i), xa_reg_hi(b));
+    xa_enc_sib_tail_raw(xa_reg_lo(x), b, i, sc, disp, if (rex == 64) {
+        cons(xa_pk3(pfx, 15, opc2), acc)
+    } else {
+        cons(xa_pk4(pfx, rex, 15, opc2), acc)
+    })
+}
+
+/// Validate a SIB index register (reg 4 is the no-index encoding, so rsp is never an index) and scale log2 0..3.
+pub fn xa_chk_sib_idx(idx: Val, sc: Val) -> Val {
+    let i = xa_chk_reg16(idx, "sib-index");
+    if (i == 4) {
+        panic!("{}", "x86-64 SIB index cannot be rsp (reg 4)");
+    } else if ((sc >= 0) && (sc <= 3)) {
+        i
+    } else {
+        panic!("{}", concat("Invalid SIB scale log2: ", sc.to_string()));
     }
 }
 
-/// Encode a scalar SSE SIB load `pfx [REX] 0F 10 /r` (movsd F2 / movss F3) of xmm from [base + idx*2^sc + disp]:
-/// rbp/r13 bases keep a disp8 0, rsp/r12 bases need no extra SIB, an rsp index is rejected and r12 is a legal index.
-pub fn xa_enc_pfx_xidx_raw(pfx: Val, xmm: Val, base: Val, idx: Val, sc: Val, disp: Val, acc: Val) -> Val {
-    let x = xa_chk_reg16(xmm, "pfx-xidx");
-    let b = xa_chk_reg16(base, "pfx-xidx");
-    let i = xa_chk_reg16(idx, "pfx-xidx");
-    let _i = (if (i == 4) { panic!("{}", "x86-64 SIB index cannot be rsp (reg 4)") } else { i });
-    let _sc = if ((sc >= 0) && (sc <= 3)) {
-        sc
-    } else {
-        panic!("{}", concat("Invalid SIB scale log2: ", sc.to_string()))
-    };
-    let rex = xa_rex(0, xa_reg_hi(x), xa_reg_hi(i), xa_reg_hi(b));
-    let rl = xa_reg_lo(x);
+/// Emit the ModR/M (rm = 100) + SIB + disp0/8/32 tail of [base + idx*2^sc + disp] with `rl` in ModR/M.reg; an
+/// rbp/r13 base has no disp0 form, so it keeps a disp8 of 0.
+pub fn xa_enc_sib_tail_raw(rl: Val, b: Val, i: Val, sc: Val, disp: Val, acc: Val) -> Val {
     let bl = xa_reg_lo(b);
-    let sib = al_wrap((al_wrap((al_wrap((_sc * 64)) + al_wrap((xa_reg_lo(i) * 8)))) + bl));
-    let a1 = (if (rex == 64) { cons(xa_pk3(pfx, 15, 16), acc) } else { cons(xa_pk4(pfx, rex, 15, 16), acc) });
+    let sib = al_wrap((al_wrap((al_wrap((sc * 64)) + al_wrap((xa_reg_lo(i) * 8)))) + xa_reg_lo(b)));
     if ((disp == 0) && (!(bl == 5))) {
-        cons(xa_pk2(xa_modrm(0, rl, 4), sib), a1)
+        cons(xa_pk2(xa_modrm(0, rl, 4), sib), acc)
     } else if al_truthy(&(xa_i8_fits(disp))) {
-        cons(xa_pk3(xa_modrm(1, rl, 4), sib, disp), a1)
+        cons(xa_pk3(xa_modrm(1, rl, 4), sib, disp), acc)
     } else {
-        cons(xa_pk_u32(xa_chk_i32(disp, "xidx-disp32")), cons(xa_pk2(xa_modrm(2, rl, 4), sib), a1))
+        cons(xa_pk_u32(xa_chk_i32(disp, "sib-disp32")), cons(xa_pk2(xa_modrm(2, rl, 4), sib), acc))
+    }
+}
+
+/// Encode a SIB vector move, load `(210 x base idx disp sc kind)` or store `(211 base idx x disp sc kind)`: kind 0
+/// movupd (66 0F 10/11), 1 movdqu (F3 0F 6F/7F), 2 vmovupd ymm and 3 vmovdqu ymm (3-byte VEX.256 66/F3 0F carrying
+/// ~R, ~X and ~B; vvvv unused).
+pub fn xa_enc_vsib_raw(ins: Val, acc: Val) -> Val {
+    let st_p = (head(ins) == 211);
+    let x = (if al_truthy(&(st_p)) { nth(3, ins) } else { nth(1, ins) });
+    let b = (if al_truthy(&(st_p)) { nth(1, ins) } else { nth(2, ins) });
+    let i = (if al_truthy(&(st_p)) { nth(2, ins) } else { nth(3, ins) });
+    let k = nth(6, ins);
+    let opc = (if ((k & 1) == 0) { (if al_truthy(&(st_p)) { 17 } else { 16 }) } else { (if al_truthy(&(st_p)) { 127 } else { 111 }) });
+    if (!((k >= 0) && (k <= 3))) {
+        panic!("{}", concat("Invalid SIB vector move kind (0..3): ", k.to_string()));
+    } else if (k < 2) {
+        xa_enc_pfx_xidx_raw((if (k == 0) { 102 } else { 243 }), opc, x, b, i, nth(5, ins), nth(4, ins), acc)
+    } else {
+        let xc = xa_chk_reg16(x, "vsib");
+        let bc = xa_chk_reg16(b, "vsib");
+        let ic = xa_chk_sib_idx(i, nth(5, ins));
+        xa_enc_sib_tail_raw(xa_reg_lo(xc), bc, ic, nth(5, ins), nth(4, ins), cons(
+            xa_pk4(
+                196,
+                (xa_vex_b1(xa_reg_hi(xc), xa_reg_hi(bc), 1) ^ al_wrap((xa_reg_hi(ic) << 6))),
+                xa_vex_b2_pp(0, 0, 1, al_wrap((k - 1))),
+                opc
+            ),
+            acc
+        ))
     }
 }
 
@@ -2122,6 +2350,16 @@ pub fn xa_enc_unary_raw(op: Val, dst: Val, acc: Val) -> Val {
     cons(xa_pk3(rex, 247, mrm), acc)
 }
 
+/// Encode 32-bit unsigned `div r32` ([REX.B] 0xF7 /6), zero-extending quotient EAX -> RAX.
+pub fn xa_enc_div32_raw(dst: Val, acc: Val) -> Val {
+    let mrm = xa_modrm(3, 6, xa_reg_lo(dst));
+    if (dst >= 8) {
+        cons(xa_pk3(65, 247, mrm), acc)
+    } else {
+        cons(xa_pk2(247, mrm), acc)
+    }
+}
+
 /// Encode test r64, imm using compact 8-bit test for 0..127 or REX.W 0xF7 /0 imm32 otherwise.
 pub fn xa_enc_testri_raw(dst: Val, imm: Val, acc: Val) -> Val {
     if ((imm >= 0) && (imm <= 127)) {
@@ -2197,9 +2435,9 @@ pub fn xa_pass1_loop(insts: Val, pos: Val, vbase: Val, tbl: Val) -> Val {
 }
 
 /// Fuse the all-numeric check into sizing when emitting data. A mixed stream retries from the original
-/// position and label table, returning `(numeric-insts size . labels)` for pass 2.
-// local
-fn xa_pass1_data(insts: Val, pos: Val, vbase: Val, tbl: Val) -> Val {
+/// position and label table, returning `(numeric-insts size . labels)` for pass 2. Public: src/xa_comp_mod_mir.aln
+/// sizes its data the same way, so a per-module XAO build must link it.
+pub fn xa_pass1_data(insts: Val, pos: Val, vbase: Val, tbl: Val) -> Val {
     let p1 = xa_pass1_loop(insts, pos, vbase, tbl);
     if p1.is_none() {
         let norm = xa_norm_insts_loop(insts, None);
@@ -3420,8 +3658,7 @@ pub fn xa_stream_resolve_loop(revacc: Val, tbl: Val, out: Val) -> Val {
 
 /// Only standalone runtime buffers may move. Other zero runs can be string padding, parts of
 /// initialized records, or members of a range traversed through start/end labels.
-// local
-fn xa_rt_bss_buffer_p(lbl: Val) -> Val {
+pub fn xa_rt_bss_buffer_p(lbl: Val) -> Val {
     (
         (lbl == "rt_actor_buckets") ||
         (
@@ -4319,7 +4556,7 @@ pub fn xa_obj_x64_unw_pre_ok_p(ins: Val) -> Val {
         19 => {
             None
         }
-        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 187 | 52 | 56 | 57 | 58 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 69 | 70 | 77 | 78 | 189 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 207 | 139 | 141 | 143 | 145 | 148 | 163 | 183 => {
+        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 187 | 52 | 56 | 57 | 58 | 61 | 62 | 63 | 64 | 65 | 66 | 238 | 67 | 69 | 70 | 77 | 78 | 189 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 207 | 139 | 141 | 143 | 145 | 148 | 163 | 183 => {
             let d = nth(1, ins);
             (!((d == 4) || (d == 5)))
         }

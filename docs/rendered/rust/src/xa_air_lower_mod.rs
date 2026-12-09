@@ -528,9 +528,9 @@ pub fn xa_air_l_cmod_wrap_param_guards_rev(rparams: Vec<Val>, rptypes: Vec<Val>,
     }
 }
 
-/// The struct/ADT guards are emitted as source calls to `__xa_b_*` aliases and special forms (and bind
-/// `__air_ret`/`__air_tag`). A user parameter with one of these names would capture them, so such params
-/// are alpha-renamed first.
+/// The struct/ADT and linear-length guards are emitted as source calls to pure `__xa_b_*` aliases and special forms
+/// (and bind `__air_ret`/`__air_tag`). A user parameter with one of these names would capture them, so such params
+/// are alpha-renamed first; the self-tail guard bypass (`xa-air-l-s1-pure-p`) also reads this list as the pure set.
 pub fn xa_air_l_cmod_guard_reserved_names() -> XaAirLStrList {
     vec![
         "__xa_b_vecp",
@@ -553,6 +553,12 @@ pub fn xa_air_l_cmod_guard_reserved_names() -> XaAirLStrList {
         "__xa_b_symbolp",
         "__xa_b_pairp",
         "__xa_b_not",
+        "__xa_b_=",
+        "__xa_b_+",
+        "__xa_b_*",
+        "__xa_b_fx-",
+        "__xa_b_fxmod",
+        "__xa_b_fx/",
         "__xa_b_functionp",
         "__xa_b_mapp",
         "__xa_b_slicep",
@@ -2643,7 +2649,10 @@ pub fn xa_air_l_cw_run(ks: Val, vs: Val, ctx: Val) -> Val {
             xa_air_l_cw_run(xa_air_l_cw_push_seq(nth(2, fr), head(br), rem), tail(vs), tail(br))
         } else if al_eq(tag, sym("thread")) {
             xa_air_l_cw_thread(nth(1, fr), nth(2, fr), rem, vs, ctx)
-        } else if (al_eq(tag, sym("rput")) || al_eq(tag, sym("rget")) || al_eq(tag, sym("rlit"))) {
+        } else if (al_eq(tag, sym("rput")) ||
+            al_eq(tag, sym("rget")) ||
+            al_eq(tag, sym("rlit")) ||
+            al_eq(tag, sym("vop"))) {
             let r = xa_rec_cw_step(fr, vs, ctx);
             xa_air_l_cw_run(rem, head(r), tail(r))
         } else {
@@ -3184,7 +3193,7 @@ pub fn xa_air_l_cw_dropped_kst(rnames: Val, cg: Val, proofs: Val, acc: Val) -> V
         } else {
             None
         };
-        let nacc = (if numberp(pl) { cons(vec![pn, 104, pl], xa_append_fast(sacc, acc)) } else { (if (!oknd.is_none()) { cons(vec![pn, sym("opt"), oknd], acc) } else { acc }) });
+        let nacc = (if numberp(pl) { cons(vec![pn, sym("vs"), cons(104, pl)], cons(vec![pn, 104, pl], xa_append_fast(sacc, acc))) } else { (if (!oknd.is_none()) { cons(vec![pn, sym("opt"), oknd], acc) } else { xa_vlin_sv_cw_dropped_vs(pn, g, ok, acc) }) });
         xa_air_l_cw_dropped_kst(tail(rnames), tail(cg), (if pairp(proofs) { tail(proofs) } else { None }), nacc)
     }
 }
@@ -3632,12 +3641,14 @@ pub fn xa_air_l_rcc_head(e: Val) -> Val {
     }
 }
 
-/// 2 for a binary f64 builtin H->L lowering consumes unboxed (arithmetic, comparison), 1 for a unary one
+/// Arity of an f64 builtin H->L lowering consumes unboxed: ternary fused ops, binary arithmetic/comparison, or unary
 /// (`f64sqrt`, `f64->str`, and the conversions `f64->int`, `int` and `f64->bits`), else 0 (user functions shadow
 /// builtins).
 pub fn xa_air_l_rcc_f64_op_class(hn: Val, fn_sigs: Val) -> Val {
     if al_truthy(&(xa_sb_has_p(hn, fn_sigs))) {
         0
+    } else if ((hn == "f64-fma") || (hn == "f32-fma")) {
+        3
     } else if ((hn == "f64+") ||
         (hn == "f64-") ||
         (hn == "f64*") ||
@@ -3675,28 +3686,34 @@ pub fn xa_air_l_rcc_known_f64_p(e: Val, fpar: Val, fn_sigs: Val) -> Val {
             (pairp(rg) && (tail(rg).is_none() && (head(rg) == "f64")))
         } else {
             (
-                (hn == "f64+") ||
+                (hn == "f64-fma") ||
                 (
-                    (hn == "f64-") ||
+                    (hn == "f32-fma") ||
                     (
-                        (hn == "f64*") ||
+                        (hn == "f64+") ||
                         (
-                            (hn == "f64/") ||
+                            (hn == "f64-") ||
                             (
-                                (hn == "f64sqrt") ||
+                                (hn == "f64*") ||
                                 (
-                                    (hn == "f64") ||
+                                    (hn == "f64/") ||
                                     (
-                                        (hn == "f64-vec-ref") ||
+                                        (hn == "f64sqrt") ||
                                         (
-                                            (hn == "f32-vec-ref") ||
+                                            (hn == "f64") ||
                                             (
-                                                (hn == "f64-vec-dot") ||
+                                                (hn == "f64-vec-ref") ||
                                                 (
-                                                    (hn == "ffi-read-f64") ||
+                                                    (hn == "f32-vec-ref") ||
                                                     (
-                                                        (hn == "ffi-read-f32") ||
-                                                        ((hn == "ffi-f64-dot-ptr") || ((hn == "f32-vec-dot") || (hn == "f32-vec-dot-at")))
+                                                        (hn == "f64-vec-dot") ||
+                                                        (
+                                                            (hn == "ffi-read-f64") ||
+                                                            (
+                                                                (hn == "ffi-read-f32") ||
+                                                                ((hn == "ffi-f64-dot-ptr") || ((hn == "f32-vec-dot") || (hn == "f32-vec-dot-at")))
+                                                            )
+                                                        )
                                                     )
                                                 )
                                             )
@@ -3812,6 +3829,8 @@ pub fn xa_air_l_rcc_push_f64_args(args: Val, cls: Val, fpar: Val, fn_sigs: Val, 
                 stk
             )
         )
+    } else if ((cls == 3) && (xa_list_len(args) == 3)) {
+        xa_air_l_rcc_push_none_ctx(args, sym("f64"), stk)
     } else if ((cls == 1) && pairp(args) && tail(args).is_none()) {
         cons(cons(head(args), sym("f64")), stk)
     } else {
@@ -4197,7 +4216,7 @@ pub fn xa_air_l_cw_apply(sd: Val, cmod: Val, tfn: Val) -> Val {
     let fn_sigs = nth(0, sd);
     let defs = nth(1, sd);
     if ((!xa_cmod_trace_fn(cmod).is_none()) || al_truthy(&(xa_cmod_no_typecheck_p(cmod)))) {
-        vec![fn_sigs, xa_air_l_cw_strip_defs(defs, None)]
+        vec![fn_sigs, xa_vlin_sv_strip_defs(defs, cmod)]
     } else {
         let locals = xa_cmod_xcmlocals(cmod);
         let exports = xa_air_l_cw_export_set(xa_cmod_xcmexports(cmod), HashMap::new());
@@ -4209,7 +4228,7 @@ pub fn xa_air_l_cw_apply(sd: Val, cmod: Val, tfn: Val) -> Val {
         };
         let cands = xa_air_l_dual_merge(map_keys(dset), dset, cands0);
         if ((cands.len() == 0) && (!(al_truthy(&(xa_air_l_cw_any_retguard_p(defs, tfn)))))) {
-            vec![fn_sigs, xa_air_l_cw_strip_defs(defs, None)]
+            vec![fn_sigs, xa_vlin_sv_strip_defs(defs, cmod)]
         } else {
             let sqs = xa_air_l_cw_setq_sets(defs, None);
             let sr = xa_cwh_solve(defs, sqs, cands, fn_sigs, xa_cwh_elig(defs, locals, exports, tfn, HashMap::new()));
@@ -4581,11 +4600,22 @@ pub fn xa_air_l_scan_cmod(cmod0: Val, top_fn: Val, ext_sigs: Val) -> Val {
 /// Marks every definition of an `-O2` module for the AIR-L loop pass (field 14: `'acr-preempt` under preemptive ACR,
 /// else `t`, wasm32 included via SIMD128); lowering turns it into function attributes.
 pub fn xa_air_l_loop_opt_apply(sd: Val, cmod: Val) -> Val {
-    if (!al_truthy(&(xa_cmod_o2_p(cmod)))) {
-        sd
+    let lo = if al_truthy(&(xa_cmod_o2_p(cmod))) {
+        (if al_truthy(&(xa_cmod_acr_preempt_p(cmod))) { sym("acr-preempt") } else { true })
     } else {
-        let tag = (if al_truthy(&(xa_cmod_acr_preempt_p(cmod))) { sym("acr-preempt") } else { true });
-        cons(nth(0, sd), cons(xa_air_l_loop_opt_defs(nth(1, sd), tag, None), tail(tail(sd))))
+        None
+    };
+    let fast = (xa_cmod_fp_contract_key(cmod) == "fp-contract=fast");
+    if (al_truthy(&(lo)) || al_truthy(&(fast))) {
+        cons(
+            nth(0, sd),
+            cons(
+                xa_air_l_loop_opt_defs(nth(1, sd), (if al_truthy(&(fast)) { cons(sym("fp-contract-fast"), lo) } else { lo }), None),
+                tail(tail(sd))
+            )
+        )
+    } else {
+        sd
     }
 }
 
@@ -4650,7 +4680,7 @@ pub fn xa_air_l_lower_mod_cmod_opts(cmod: Val, top_fn: Val, opts: Val) -> Val {
         } else {
             let fns0 = head(tail(lr));
             let data = tail(tail(lr));
-            let fns = xa_air_l_fix_effects_opts(fns0, has_ext);
+            let fns = xa_air_l_tag_mod_locals(xa_air_l_fix_effects_opts(fns0, has_ext), cmod, tfn, cb_map);
             let mattrs = if al_truthy(&(has_ext)) {
                 vec!["target-independent", "privileged"]
             } else {

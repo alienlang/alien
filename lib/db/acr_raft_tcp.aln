@@ -486,19 +486,24 @@
             (fx>= (fd-fsync-dir dir) 0)
             nil)))))
 
-  ;; Load <dir>/raft_meta.bin returning #(term voted-for snap-idx snap-term applied-idx), or defaults.
-  (def- load-raft-meta ((dir str)) -> (vec i64) (!fs-ro !try)
-    (let ((rd (xa-try (lambda () (read-file (cat dir "/raft_meta.bin"))))))
-      (if (not (and (vecp rd) (eq (vec-ref rd 0) 'ok)))
-        (vec 0 -1 0 0 0)
-        (let ((s (vec-ref rd 1)))
-          (if (and (fx= (len s) 48)
-                   (string-eq-at s 0 "RMET")
-                   (fx= (bytes-u32-at s 44) (dbt/crc32c (sub s 0 44))))
-            (vec (dec-i61-unchecked s 4) (dec-i61-unchecked s 12)
-                 (dec-i61-unchecked s 20) (dec-i61-unchecked s 28)
-                 (dec-i61-unchecked s 36))
-            (vec 0 -1 0 0 0))))))
+  ;; Load <dir>/raft_meta.bin returning #(term voted-for snap-idx snap-term applied-idx); initializes defaults only when
+  ;; the file is absent and fails closed on truncated, unreadable or CRC-corrupt metadata.
+  (def- load-raft-meta ((dir str)) -> (res/Result (vec i64) str) (!fs-ro !try)
+    (let* ((p (cat dir "/raft_meta.bin"))
+           (st (xa-try (lambda () (sys-stat p)))))
+      (if (and (vecp st) (eq (vec-ref st 0) 'ok) (null (vec-ref st 1)))
+        (res/Ok (vec 0 -1 0 0 0))
+        (let ((rd (xa-try (lambda () (read-file p)))))
+          (if (not (and (vecp rd) (eq (vec-ref rd 0) 'ok)))
+            (res/Err "raft_meta.bin read failed")
+            (let ((s (vec-ref rd 1)))
+              (if (and (fx= (len s) 48)
+                       (string-eq-at s 0 "RMET")
+                       (fx= (bytes-u32-at s 44) (dbt/crc32c (sub s 0 44))))
+                (res/Ok (vec (dec-i61-unchecked s 4) (dec-i61-unchecked s 12)
+                             (dec-i61-unchecked s 20) (dec-i61-unchecked s 28)
+                             (dec-i61-unchecked s 36)))
+                (res/Err "raft_meta.bin corrupt or truncated"))))))))
 
   ;; Append framed RaftLogRec entries to <dir>/raft_log.bin with fdatasync (flags 37 = WRONLY|CREAT|APPEND).
   (def- append-log-file ((dir str) (es (list RaftLogRec))) -> bool !fs
@@ -542,33 +547,47 @@
       acc
       (collect-log-range lg from (fx- to 1) (if (has lg to) (cons (get lg to) acc) acc))))
 
-  ;; Replay valid CRC32C-checked log frames from raft_log.bin buffer s starting at off.
+  ;; Replay valid CRC32C-checked log frames from raft_log.bin buffer s starting at off, returning the last valid offset.
   (def- replay-log-frames ((s str) (off i64) (n i64) (lg (map i64 RaftLogRec))
-                           (lidx i64) (ltm i64)) -> (tuple (map i64 RaftLogRec) i64 i64)
+                           (lidx i64) (ltm i64)) -> (tuple (map i64 RaftLogRec) i64 i64 i64)
     (if (fx> (fx+ off 8) n)
-      (vec lg lidx ltm)
+      (vec lg lidx ltm off)
       (let ((plen (dec-be-u32 s off)))
         (if (or (fx<= plen 0) (fx> (fx+ off (fx+ 8 plen)) n))
-          (vec lg lidx ltm)
+          (vec lg lidx ltm off)
           (let ((pay (sub s (fx+ off 4) (fx+ off (fx+ 4 plen))))
                 (crc (bytes-u32-at s (fx+ off (fx+ 4 plen)))))
             (if (not (fx= crc (dbt/crc32c pay)))
-              (vec lg lidx ltm)
+              (vec lg lidx ltm off)
               (match (dec-log-rec pay 0)
-                ((res/Err _) (vec lg lidx ltm))
+                ((res/Err _) (vec lg lidx ltm off))
                 ((res/Ok pr)
                  (let ((rec (car pr)))
                    (replay-log-frames s (fx+ off (fx+ 8 plen)) n
                                       (put lg (raftlogrec-index rec) rec)
                                       (raftlogrec-index rec) (raftlogrec-term rec)))))))))))
 
-  ;; Load <dir>/raft_log.bin returning #(log-map last-idx last-term).
-  (def- load-raft-log ((dir str) (sidx i64) (stm i64)) -> (tuple (map i64 RaftLogRec) i64 i64) (!fs-ro !try)
-    (let ((rd (xa-try (lambda () (read-file (cat dir "/raft_log.bin"))))))
-      (if (not (and (vecp rd) (eq (vec-ref rd 0) 'ok)))
-        (vec (map) sidx stm)
-        (let ((s (vec-ref rd 1)))
-          (replay-log-frames s 0 (len s) (map) sidx stm)))))
+  ;; Load <dir>/raft_log.bin returning #(log-map last-idx last-term); atomically truncates any torn tail before serving.
+  (def- load-raft-log ((dir str) (sidx i64) (stm i64))
+      -> (res/Result (tuple (map i64 RaftLogRec) i64 i64) str) (!fs !fs-ro !try)
+    (let* ((p (cat dir "/raft_log.bin"))
+           (st (xa-try (lambda () (sys-stat p)))))
+      (if (and (vecp st) (eq (vec-ref st 0) 'ok) (null (vec-ref st 1)))
+        (res/Ok (vec (map) sidx stm))
+        (let ((rd (xa-try (lambda () (read-file p)))))
+          (if (not (and (vecp rd) (eq (vec-ref rd 0) 'ok)))
+            (res/Err "raft_log.bin read failed")
+            (let* ((s (vec-ref rd 1))
+                   (r (replay-log-frames s 0 (len s) (map) sidx stm))
+                   (lg (vec-ref r 0))
+                   (lidx (vec-ref r 1))
+                   (ltm (vec-ref r 2))
+                   (voff (vec-ref r 3)))
+              (if (fx< voff (len s))
+                (if (rewrite-log-file dir lg (fx+ sidx 1) lidx)
+                  (res/Ok (vec lg lidx ltm))
+                  (res/Err "raft_log.bin torn-tail truncate failed"))
+                (res/Ok (vec lg lidx ltm)))))))))
 
   ;; Open existing Tier 2 DiskDb or create a fresh one with the default items table.
   (def- open-or-create-diskdb ((dir str) (node-id i64)) -> (res/Result stor/DiskDb str) (!fs !fs-ro !try)
@@ -623,15 +642,15 @@
     (let ((n (vec-len (nodestate-ports ns))))
       (fx+ 5 (fx* 2 (fxmod (fx+ (nodestate-id ns) (fx* 3 (nodestate-term ns))) (if (fx> n 0) n 1))))))
 
-  ;; Apply one committed RaftLogRec to Tier 2 DiskDb (idempotent on replay).
-  (def- apply-rec-to-diskdb ((ddb stor/DiskDb) (rec RaftLogRec)) -> stor/DiskDb (!fs !try)
+  ;; Apply one committed RaftLogRec to Tier 2 DiskDb (idempotent on replay; fails closed on decode/storage errors).
+  (def- apply-rec-to-diskdb ((ddb stor/DiskDb) (rec RaftLogRec)) -> (res/Result stor/DiskDb str) (!fs !try)
     (let ((opk (raftlogrec-op-kind rec))
           (tid (raftlogrec-tid rec))
           (pk (raftlogrec-pk rec)))
       (cond
         ((fx= opk (RAFT-OP-PUT))
          (match (dbt/dec-dbrow (raftlogrec-row-bytes rec))
-           ((res/Err _) ddb)
+           ((res/Err e) (res/Err (dbt/db-err-msg e)))
            ((res/Ok pr)
             (let ((row (cdr pr)))
               (match (stor/disk-db-exec-txn ddb
@@ -639,26 +658,41 @@
                          (match (st/db-txn-put tx tid row)
                            ((res/Err e) (res/Err e))
                            ((res/Ok tx2) (res/Ok (cons tx2 t))))))
-                ((res/Ok res-pr) (car res-pr))
-                ((res/Err _) ddb))))))
+                ((res/Ok res-pr) (res/Ok (car res-pr)))
+                ((res/Err e) (res/Err (dbt/db-err-msg e))))))))
         ((fx= opk (RAFT-OP-DEL))
          (match (st/db-snap-get (stor/diskdb-snap ddb) tid pk)
-           ((res/Err _) ddb)
+           ((res/Err _) (res/Ok ddb))
            ((res/Ok _)
             (match (stor/disk-db-exec-txn ddb
                      (lambda (tx)
                        (match (st/db-txn-del tx tid pk)
                          ((res/Err e) (res/Err e))
                          ((res/Ok tx2) (res/Ok (cons tx2 t))))))
-              ((res/Ok res-pr) (car res-pr))
-              ((res/Err _) ddb)))))
-        (t ddb))))
+              ((res/Ok res-pr) (res/Ok (car res-pr)))
+              ((res/Err e) (res/Err (dbt/db-err-msg e)))))))
+        (t (res/Ok ddb)))))
 
-  ;; Apply retained log entries [i..hi] to DiskDb in index order (an index absent from the log is skipped).
-  (def- apply-range-to-diskdb ((ddb stor/DiskDb) (lg (map i64 RaftLogRec)) (i i64) (hi i64)) -> stor/DiskDb (!fs !try)
-    (if (fx> i hi)
-      ddb
-      (apply-range-to-diskdb (if (has lg i) (apply-rec-to-diskdb ddb (get lg i)) ddb) lg (fx+ i 1) hi)))
+  ;; Apply retained log entries [i..hi] to DiskDb in index order, returning #(ddb-latest last-applied-idx had-err)
+  ;; so a mid-batch failure preserves every already-committed DiskDb handle and applied prefix.
+  (def- apply-range-to-diskdb ((ddb stor/DiskDb) (lg (map i64 RaftLogRec)) (i i64) (hi i64) (last-ok i64))
+      -> (tuple stor/DiskDb i64 bool) (!fs !try)
+    (cond
+      ((fx> i hi) (vec ddb last-ok nil))
+      ((not (has lg i)) (apply-range-to-diskdb ddb lg (fx+ i 1) hi i))
+      (t
+       (match (apply-rec-to-diskdb ddb (get lg i))
+         ((res/Err _) (vec ddb last-ok t))
+         ((res/Ok ddb1) (apply-range-to-diskdb ddb1 lg (fx+ i 1) hi i))))))
+
+  ;; Reply RAFT-ST-ERR to every pending client write in [i..hi] when state-machine application fails.
+  (def- fail-apply-writes ((pw (map i64 PendWrite)) (i i64) (hi i64) (hint i64)) -> (map i64 PendWrite) !actors
+    (cond
+      ((fx> i hi) pw)
+      ((not (has pw i)) (fail-apply-writes pw (fx+ i 1) hi hint))
+      (t
+       (let ((_ (send (pendwrite-reply-to (get pw i)) (ClientResp (RAFT-ST-ERR) hint ""))))
+         (fail-apply-writes (del pw i) (fx+ i 1) hi hint)))))
 
   ;; Answer each pending client write in [i..hi] once its entry is applied and durable (OK when it was
   ;; written in the current term, else NOT_LEADER) and return the writes still pending.
@@ -674,18 +708,31 @@
          (notify-applied-writes ns (del pw i) (fx+ i 1) hi)))))
 
   ;; Apply committed entries (applied-idx .. commit-idx] to DiskDb, persist raft_meta.bin once per batch (not per
-  ;; entry), then notify writers; replay is idempotent, so a failed meta write keeps applied-idx for a retry.
+  ;; entry), then notify writers; a partial apply error keeps the committed prefix's DiskDb handle and fails only
+  ;; the unapplied tail without advancing applied-idx past the last committed entry.
   (def- apply-committed-loop ((ns NodeState)) -> NodeState (!fs !try !actors)
     (let ((aidx (nodestate-applied-idx ns))
           (cidx (nodestate-commit-idx ns)))
       (if (fx>= aidx cidx)
         ns
-        (let ((ddb1 (apply-range-to-diskdb (nodestate-ddb ns) (nodestate-log ns) (fx+ aidx 1) cidx)))
-          (if (not (save-raft-meta (nodestate-dir ns) (nodestate-term ns) (nodestate-voted-for ns)
-                                   (nodestate-snap-idx ns) (nodestate-snap-term ns) cidx))
-            (nodestate-with-ddb ns ddb1)
-            (let ((pw1 (notify-applied-writes ns (nodestate-pend-w ns) (fx+ aidx 1) cidx)))
-              (nodestate-with-ddb (nodestate-with-applied-idx (nodestate-with-pend-w ns pw1) cidx) ddb1)))))))
+        (let* ((res (apply-range-to-diskdb (nodestate-ddb ns) (nodestate-log ns) (fx+ aidx 1) cidx aidx))
+               (ddb1 (vec-ref res 0))
+               (last-ok (vec-ref res 1))
+               (had-err (vec-ref res 2))
+               (ns1 (nodestate-with-ddb ns ddb1))
+               (ns2
+                 (cond
+                   ((fx<= last-ok aidx) ns1)
+                   ((not (save-raft-meta (nodestate-dir ns1) (nodestate-term ns1) (nodestate-voted-for ns1)
+                                         (nodestate-snap-idx ns1) (nodestate-snap-term ns1) last-ok))
+                    ns1)
+                   (t
+                    (let ((pw1 (notify-applied-writes ns1 (nodestate-pend-w ns1) (fx+ aidx 1) last-ok)))
+                      (nodestate-with-applied-idx (nodestate-with-pend-w ns1 pw1) last-ok))))))
+          (if had-err
+            (nodestate-with-pend-w ns2 (fail-apply-writes (nodestate-pend-w ns2) (fx+ last-ok 1) cidx
+                                                          (nodestate-leader-id ns2)))
+            ns2)))))
 
   ;; Fail all pending client writes and reads with NOT_LEADER when stepping down.
   (def- fail-pending-clients ((ns NodeState) (hint i64)) -> NodeState !actors
@@ -943,50 +990,64 @@
            ((res/Err e) (res/Err e))
            ((res/Ok tx2) (put-all-rows-tx tx2 (cdr rbs))))))))
 
-  ;; Handle an inbound InstallSnapshot RPC, verifying content CRC32C before replacing DiskDb rows.
+  ;; Handle an inbound InstallSnapshot RPC: verify CRC32C, reject stale snapshots (sidx <= commit/applied/snap),
+  ;; fail closed on DiskDb/log/meta persistence errors, and retain trailing log entries only when term-at(sidx) == stm
+  ;; per Raft Figure 13 Steps 6-7.
   (def- handle-snap-req ((ns NodeState) (tm i64) (lid i64) (sidx i64) (stm i64)
                          (rnd i64) (crc i64) (rows (list str))) -> (pair NodeState RaftTcpRpc) (!fs !try !actors)
     (if (fx< tm (nodestate-term ns))
       (cons ns (SnapResp (nodestate-term ns) nil (nodestate-snap-idx ns) (nodestate-id ns) rnd))
-      (let* ((ns1 (nodestate-with-idle-ticks (step-down ns tm lid) 0)))
+      (let* ((ns1 (nodestate-with-idle-ticks (step-down ns tm lid) 0))
+             (floor-idx (max-i64 (nodestate-snap-idx ns1)
+                          (max-i64 (nodestate-commit-idx ns1) (nodestate-applied-idx ns1)))))
         (cond
-          ((or (not (fx= (nodestate-term ns1) tm)) (not (fx= crc (raft-tcp-snap-rows-crc rows))))
+          ((or (not (fx= (nodestate-term ns1) tm)) (fx< stm 0) (fx> stm tm)
+               (not (fx= crc (raft-tcp-snap-rows-crc rows))))
            (cons ns1 (SnapResp (nodestate-term ns1) nil (nodestate-snap-idx ns1) (nodestate-id ns1) rnd)))
-          ((fx<= sidx (nodestate-snap-idx ns1))
-           (cons ns1 (SnapResp (nodestate-term ns1) t (nodestate-snap-idx ns1) (nodestate-id ns1) rnd)))
+          ((fx<= sidx floor-idx)
+           (cons ns1 (SnapResp (nodestate-term ns1) t floor-idx (nodestate-id ns1) rnd)))
           (t
-           (let* ((old-rows (st/db-pk-range (stor/diskdb-snap (nodestate-ddb ns1))
-                                            1 (dbt/DB-I61-MIN) (dbt/DB-I61-MAX) -1))
-                  (ddb1 (match (stor/disk-db-exec-txn (nodestate-ddb ns1)
-                                 (lambda (tx)
-                                   (match (del-all-rows-tx tx old-rows)
-                                     ((res/Err e) (res/Err e))
-                                     ((res/Ok tx2)
-                                      (match (put-all-rows-tx tx2 rows)
-                                        ((res/Err e) (res/Err e))
-                                        ((res/Ok tx3) (res/Ok (cons tx3 t))))))))
-                          ((res/Ok pr)
-                           (match (stor/disk-db-checkpoint (car pr))
-                             ((res/Ok d2) d2)
-                             ((res/Err _) (car pr))))
-                          ((res/Err _) (nodestate-ddb ns1))))
-                  (new-lidx (if (fx> sidx (nodestate-last-idx ns1)) sidx (nodestate-last-idx ns1)))
-                  (new-ltm (if (fx>= sidx (nodestate-last-idx ns1)) stm (nodestate-last-term ns1)))
-                  (new-c (if (fx> sidx (nodestate-commit-idx ns1)) sidx (nodestate-commit-idx ns1)))
-                  (lg2 (collect-log-map (nodestate-log ns1) (fx+ sidx 1) new-lidx (map)))
-                  (_ (rewrite-log-file (nodestate-dir ns1) lg2 (fx+ sidx 1) new-lidx))
-                  (_2 (save-raft-meta (nodestate-dir ns1) (nodestate-term ns1) (nodestate-voted-for ns1)
-                                      sidx stm new-c))
-                  (ns2 (nodestate-with-ddb
-                         (nodestate-with-log
-                           (nodestate-with-snap-idx
-                             (nodestate-with-snap-term
-                               (nodestate-with-last-idx
-                                 (nodestate-with-last-term
-                                   (nodestate-with-commit-idx
-                                     (nodestate-with-applied-idx ns1 new-c) new-c)
-                                   new-ltm) new-lidx) stm) sidx) lg2) ddb1)))
-             (cons ns2 (SnapResp (nodestate-term ns2) t sidx (nodestate-id ns2) rnd))))))))
+           (let ((old-rows (st/db-pk-range (stor/diskdb-snap (nodestate-ddb ns1))
+                                           1 (dbt/DB-I61-MIN) (dbt/DB-I61-MAX) -1)))
+             (match (stor/disk-db-exec-txn (nodestate-ddb ns1)
+                      (lambda (tx)
+                        (match (del-all-rows-tx tx old-rows)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok tx2)
+                           (match (put-all-rows-tx tx2 rows)
+                             ((res/Err e) (res/Err e))
+                             ((res/Ok tx3) (res/Ok (cons tx3 t))))))))
+               ((res/Err _)
+                (cons ns1 (SnapResp (nodestate-term ns1) nil (nodestate-snap-idx ns1) (nodestate-id ns1) rnd)))
+               ((res/Ok pr)
+                (let* ((ddb1 (match (stor/disk-db-checkpoint (car pr))
+                               ((res/Ok d2) d2)
+                               ((res/Err _) (car pr))))
+                       (keep-suffix (and (fx> (nodestate-last-idx ns1) sidx)
+                                         (fx>= (term-at ns1 sidx) 0)
+                                         (fx= (term-at ns1 sidx) stm)))
+                       (new-lidx (if keep-suffix (nodestate-last-idx ns1) sidx))
+                       (new-ltm (if keep-suffix (nodestate-last-term ns1) stm))
+                       (lg2 (if keep-suffix
+                              (collect-log-map (nodestate-log ns1) (fx+ sidx 1) new-lidx (map))
+                              (map)))
+                       (log-ok (rewrite-log-file (nodestate-dir ns1) lg2 (fx+ sidx 1) new-lidx))
+                       (meta-ok (and log-ok
+                                     (save-raft-meta (nodestate-dir ns1) (nodestate-term ns1)
+                                                     (nodestate-voted-for ns1) sidx stm sidx))))
+                  (if (not meta-ok)
+                    (cons (nodestate-with-ddb ns1 ddb1)
+                          (SnapResp (nodestate-term ns1) nil (nodestate-snap-idx ns1) (nodestate-id ns1) rnd))
+                    (let ((ns2 (nodestate-with-ddb
+                                 (nodestate-with-log
+                                   (nodestate-with-snap-idx
+                                     (nodestate-with-snap-term
+                                       (nodestate-with-last-idx
+                                         (nodestate-with-last-term
+                                           (nodestate-with-commit-idx
+                                             (nodestate-with-applied-idx ns1 sidx) sidx)
+                                           new-ltm) new-lidx) stm) sidx) lg2) ddb1)))
+                      (cons ns2 (SnapResp (nodestate-term ns2) t sidx (nodestate-id ns2) rnd)))))))))))))
 
   ;; Copy log entries in [from..to] into a fresh map.
   (def- collect-log-map ((lg (map i64 RaftLogRec)) (from i64) (to i64)
@@ -1093,15 +1154,19 @@
              ((fx> tm (nodestate-term ns0)) (step-down ns0 tm -1))
              ((not (and (eq (nodestate-role ns0) 'leader) (fx= tm (nodestate-term ns0)))) ns0)
              (ok
-              (let* ((cur-r (if (has (nodestate-round-acks ns0) from-id) (get (nodestate-round-acks ns0) from-id) 0))
+              (let* ((cur-m (if (has (nodestate-match-idx ns0) from-id) (get (nodestate-match-idx ns0) from-id) 0))
+                     (nm (if (fx> sidx cur-m) sidx cur-m))
+                     (cur-r (if (has (nodestate-round-acks ns0) from-id) (get (nodestate-round-acks ns0) from-id) 0))
                      (nr (if (fx> rnd cur-r) rnd cur-r))
                      (ns1 (nodestate-with-match-idx
                             (nodestate-with-next-idx
                               (nodestate-with-round-acks ns0 (put (nodestate-round-acks ns0) from-id nr))
-                              (put (nodestate-next-idx ns0) from-id (fx+ sidx 1)))
-                            (put (nodestate-match-idx ns0) from-id sidx)))
-                     (ns2 (serve-ready-reads ns1 (nodestate-pend-r ns1) nil)))
-                (if (fx< sidx (nodestate-last-idx ns2)) (send-append-to-peer ns2 core-pid from-id) ns2)))
+                              (put (nodestate-next-idx ns0) from-id (fx+ nm 1)))
+                            (put (nodestate-match-idx ns0) from-id nm)))
+                     (nc (find-new-commit ns1 (nodestate-last-idx ns1) n))
+                     (ns2 (apply-committed-loop (nodestate-with-commit-idx ns1 nc)))
+                     (ns3 (serve-ready-reads ns2 (nodestate-pend-r ns2) nil)))
+                (if (fx< nm (nodestate-last-idx ns3)) (send-append-to-peer ns3 core-pid from-id) ns3)))
              (t ns0)))
           (_ ns0)))))
 
@@ -1363,29 +1428,35 @@
       (match (open-or-create-diskdb ndir node-id)
         ((res/Err msg) (progn (print-err (cat "node " (str node-id) " diskdb err: " msg)) 1))
         ((res/Ok ddb)
-         (let* ((meta (load-raft-meta ndir))
-                (tm (vec-ref meta 0))
-                (vf (vec-ref meta 1))
-                (sidx (vec-ref meta 2))
-                (stm (vec-ref meta 3))
-                (aidx (vec-ref meta 4))
-                (lrec (load-raft-log ndir sidx stm))
-                (ns0 (make-nodestate node-id ports ndir ddb tm vf 'follower -1
-                                     (vec-ref lrec 0) (vec-ref lrec 1) (vec-ref lrec 2)
-                                     sidx stm aidx aidx (map) (map) (map) (map) 0 0 (map) (map) nil))
-                (lres (net/acr-tcp-listen-opt (vec-ref ports node-id))))
-           (if (null lres)
-             (progn (print-err (cat "node " (str node-id) " tcp listen failed")) 2)
-             (let* ((lfd (car lres))
-                    (core-pid (spawn core-actor-loop (list ns0)))
-                    (_tkr (spawn ticker-actor-loop (list core-pid)))
-                    (pid-s (let ((r (xa-try (lambda () (sys-readlink "/proc/self")))))
-                             (if (and (vecp r) (eq (vec-ref r 0) 'ok) (stringp (vec-ref r 1)))
-                               (vec-ref r 1)
-                               "0"))))
-               (print (cat "READY " pid-s))
-               (accept-loop lfd core-pid)
-               0)))))))
+         (match (load-raft-meta ndir)
+           ((res/Err msg) (progn (print-err (cat "node " (str node-id) " meta err: " msg)) 3))
+           ((res/Ok meta)
+            (let ((tm (vec-ref meta 0))
+                  (vf (vec-ref meta 1))
+                  (sidx (vec-ref meta 2))
+                  (stm (vec-ref meta 3))
+                  (aidx (vec-ref meta 4)))
+              (match (load-raft-log ndir sidx stm)
+                ((res/Err msg) (progn (print-err (cat "node " (str node-id) " log err: " msg)) 4))
+                ((res/Ok lrec)
+                 (if (or (fx< tm 0) (fx< sidx 0) (fx< aidx sidx) (fx< (vec-ref lrec 1) aidx))
+                   (progn (print-err (cat "node " (str node-id) " log err: raft_meta.bin/raft_log.bin index mismatch")) 4)
+                   (let ((ns0 (make-nodestate node-id ports ndir ddb tm vf 'follower -1
+                                              (vec-ref lrec 0) (vec-ref lrec 1) (vec-ref lrec 2)
+                                              sidx stm aidx aidx (map) (map) (map) (map) 0 0 (map) (map) nil))
+                         (lres (net/acr-tcp-listen-opt (vec-ref ports node-id))))
+                     (if (null lres)
+                       (progn (print-err (cat "node " (str node-id) " tcp listen failed")) 2)
+                       (let* ((lfd (car lres))
+                              (core-pid (spawn core-actor-loop (list ns0)))
+                              (_tkr (spawn ticker-actor-loop (list core-pid)))
+                              (pid-s (let ((r (xa-try (lambda () (sys-readlink "/proc/self")))))
+                                       (if (and (vecp r) (eq (vec-ref r 0) 'ok) (stringp (vec-ref r 1)))
+                                         (vec-ref r 1)
+                                         "0"))))
+                         (print (cat "READY " pid-s))
+                         (accept-loop lfd core-pid)
+                         0)))))))))))))
 
   ;; CLI entrypoint parsing --node-id N --ports p0,p1,p2 --dir <dir> and running the node server.
   (def raft-tcp-node-main ((args (list str))) -> i64 (!io !fs !fs-ro !try !actors)

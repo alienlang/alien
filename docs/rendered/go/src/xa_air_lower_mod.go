@@ -668,9 +668,9 @@ func xaAirLCmodWrapParamGuardsRev(rparams []any, rptypes []any, body []any, cmod
 	}
 }
 
-// The struct/ADT guards are emitted as source calls to `__xa_b_*` aliases and special forms (and bind
-// `__air_ret`/`__air_tag`). A user parameter with one of these names would capture them, so such params
-// are alpha-renamed first.
+// The struct/ADT and linear-length guards are emitted as source calls to pure `__xa_b_*` aliases and special forms
+// (and bind `__air_ret`/`__air_tag`). A user parameter with one of these names would capture them, so such params
+// are alpha-renamed first; the self-tail guard bypass (`xa-air-l-s1-pure-p`) also reads this list as the pure set.
 func xaAirLCmodGuardReservedNames() XaAirLStrList {
 	return []any{
 		"__xa_b_vecp",
@@ -693,6 +693,12 @@ func xaAirLCmodGuardReservedNames() XaAirLStrList {
 		"__xa_b_symbolp",
 		"__xa_b_pairp",
 		"__xa_b_not",
+		"__xa_b_=",
+		"__xa_b_+",
+		"__xa_b_*",
+		"__xa_b_fx-",
+		"__xa_b_fxmod",
+		"__xa_b_fx/",
 		"__xa_b_functionp",
 		"__xa_b_mapp",
 		"__xa_b_slicep",
@@ -3037,7 +3043,10 @@ func xaAirLCwRun(ks any, vs any, ctx any) any {
 			return xaAirLCwRun(xaAirLCwPushSeq(nth(2, fr), alHead(br), rem), alTail(vs), alTail(br))
 		} else if alEq(tag, alSym("thread")) {
 			return xaAirLCwThread(nth(1, fr), nth(2, fr), rem, vs, ctx)
-		} else if (alEq(tag, alSym("rput")) || alEq(tag, alSym("rget")) || alEq(tag, alSym("rlit"))) {
+		} else if (alEq(tag, alSym("rput")) ||
+			alEq(tag, alSym("rget")) ||
+			alEq(tag, alSym("rlit")) ||
+			alEq(tag, alSym("vop"))) {
 			r := xaRecCwStep(fr, vs, ctx)
 			return xaAirLCwRun(rem, alHead(r), alTail(r))
 		} else {
@@ -3664,11 +3673,11 @@ func xaAirLCwDroppedKst(rnames any, cg any, proofs any, acc any) any {
 		sacc := func() any { if (numberp(pl) && alEq(alHead(g), alSym("s")) && alEq(nth(1, g), alSym("struct"))) { return []any{[]any{pn, alSym("st"), alCons(nth(2, g), nth(3, g))}} }; return nil }()
 		nacc := func() any {
 			if numberp(pl) {
-				return alCons([]any{pn, 104, pl}, xaAppendFast(sacc, acc))
+				return alCons([]any{pn, alSym("vs"), alCons(104, pl)}, alCons([]any{pn, 104, pl}, xaAppendFast(sacc, acc)))
 			} else if (!(oknd == nil)) {
 				return alCons([]any{pn, alSym("opt"), oknd}, acc)
 			} else {
-				return acc
+				return xaVlinSvCwDroppedVs(pn, g, ok, acc)
 			}
 		}()
 		return xaAirLCwDroppedKst(
@@ -4197,12 +4206,14 @@ func xaAirLRccHead(e any) any {
 	}
 }
 
-// 2 for a binary f64 builtin H->L lowering consumes unboxed (arithmetic, comparison), 1 for a unary one
+// Arity of an f64 builtin H->L lowering consumes unboxed: ternary fused ops, binary arithmetic/comparison, or unary
 // (`f64sqrt`, `f64->str`, and the conversions `f64->int`, `int` and `f64->bits`), else 0 (user functions shadow
 // builtins).
 func xaAirLRccF64OpClass(hn any, fnSigs any) any {
 	if alTruthy(xaSbHasP(hn, fnSigs)) {
 		return 0
+	} else if (alEqual(hn, "f64-fma") || alEqual(hn, "f32-fma")) {
+		return 3
 	} else if (alEqual(hn, "f64+") ||
 		alEqual(hn, "f64-") ||
 		alEqual(hn, "f64*") ||
@@ -4239,7 +4250,9 @@ func xaAirLRccKnownF64P(e any, fpar any, fnSigs any) any {
 			rg := nth(3, xaSbGetVal(hn, fnSigs))
 			return (pairp(rg) && (alTail(rg) == nil) && alEqual(alHead(rg), "f64"))
 		} else {
-			return (alEqual(hn, "f64+") ||
+			return (alEqual(hn, "f64-fma") ||
+				alEqual(hn, "f32-fma") ||
+				alEqual(hn, "f64+") ||
 				alEqual(hn, "f64-") ||
 				alEqual(hn, "f64*") ||
 				alEqual(hn, "f64/") ||
@@ -4340,6 +4353,8 @@ func xaAirLRccPushF64Args(args any, cls any, fpar any, fnSigs any, stk any) any 
 		a := alHead(args)
 		b := alHead(alTail(args))
 		return alCons(alCons(b, func() any { if alTruthy(xaAirLRccKnownF64TailsP([]any{a}, fpar, fnSigs)) { return alSym("f64") }; return alSym("none") }()), alCons(alCons(a, func() any { if alTruthy(xaAirLRccKnownF64TailsP([]any{b}, fpar, fnSigs)) { return alSym("f64") }; return alSym("none") }()), stk))
+	} else if ((cls == 3) && (xaListLen(args) == 3)) {
+		return xaAirLRccPushNoneCtx(args, alSym("f64"), stk)
 	} else if ((cls == 1) && pairp(args) && (alTail(args) == nil)) {
 		return alCons(alCons(alHead(args), alSym("f64")), stk)
 	} else {
@@ -4850,7 +4865,7 @@ func xaAirLCwApply(sd any, cmod any, tfn any) any {
 	fnSigs := nth(0, sd)
 	defs := nth(1, sd)
 	if ((!(xaCmodTraceFn(cmod) == nil)) || alTruthy(xaCmodNoTypecheckP(cmod))) {
-		return []any{fnSigs, xaAirLCwStripDefs(defs, nil)}
+		return []any{fnSigs, xaVlinSvStripDefs(defs, cmod)}
 	} else {
 		locals := xaCmodXcmlocals(cmod)
 		exports := xaAirLCwExportSet(xaCmodXcmexports(cmod), map[any]any{})
@@ -4858,7 +4873,7 @@ func xaAirLCwApply(sd any, cmod any, tfn any) any {
 		dset := func() any { if alTruthy(xaAirLDualOnP(cmod)) { return xaAirLDualCands(defs, locals, exports, fnSigs, cmod, tfn, cands0, map[any]any{}) }; return map[any]any{} }()
 		cands := xaAirLDualMerge(mapKeys(dset), dset, cands0)
 		if ((alLen(cands) == 0) && (!(alTruthy(xaAirLCwAnyRetguardP(defs, tfn))))) {
-			return []any{fnSigs, xaAirLCwStripDefs(defs, nil)}
+			return []any{fnSigs, xaVlinSvStripDefs(defs, cmod)}
 		} else {
 			sqs := xaAirLCwSetqSets(defs, nil)
 			sr := xaCwhSolve(defs, sqs, cands, fnSigs, xaCwhElig(defs, locals, exports, tfn, map[any]any{}))
@@ -5251,17 +5266,21 @@ func xaAirLScanCmod(cmod0 any, topFn any, extSigs any) any {
 // Marks every definition of an `-O2` module for the AIR-L loop pass (field 14: `'acr-preempt` under preemptive ACR,
 // else `t`, wasm32 included via SIMD128); lowering turns it into function attributes.
 func xaAirLLoopOptApply(sd any, cmod any) any {
-	if (!alTruthy(xaCmodO2P(cmod))) {
-		return sd
+	lo := alAnd(
+		xaCmodO2P(cmod),
+		func() any {
+			return func() any { if alTruthy(xaCmodAcrPreemptP(cmod)) { return alSym("acr-preempt") }; return true }()
+		},
+	)
+	fast := alEqual(xaCmodFpContractKey(cmod), "fp-contract=fast")
+	if (alTruthy(lo) || alTruthy(fast)) {
+		return alCons(nth(0, sd), alCons(xaAirLLoopOptDefs(
+			nth(1, sd),
+			func() any { if alTruthy(fast) { return alCons(alSym("fp-contract-fast"), lo) }; return lo }(),
+			nil,
+		), alTail(alTail(sd))))
 	} else {
-		tag := func() any {
-			if alTruthy(xaCmodAcrPreemptP(cmod)) {
-				return alSym("acr-preempt")
-			} else {
-				return true
-			}
-		}()
-		return alCons(nth(0, sd), alCons(xaAirLLoopOptDefs(nth(1, sd), tag, nil), alTail(alTail(sd))))
+		return sd
 	}
 }
 
@@ -5336,7 +5355,7 @@ func xaAirLLowerModCmodOpts(cmod any, topFn any, opts any) any {
 		} else {
 			fns0 := alHead(alTail(lr))
 			data := alTail(alTail(lr))
-			fns := xaAirLFixEffectsOpts(fns0, hasExt)
+			fns := xaAirLTagModLocals(xaAirLFixEffectsOpts(fns0, hasExt), cmod, tfn, cbMap)
 			mattrs := func() any { if alTruthy(hasExt) { return []any{"target-independent", "privileged"} }; return []any{"target-independent"} }()
 			return xaAirOk(xaAirMkMod(mn, data, fns, mattrs))
 		}

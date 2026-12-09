@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 32 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 33 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -78,6 +78,41 @@ def al_list_head_or(xs, d):  # head of list or default when empty
     if not isinstance(xs, (list, tuple)): raise TypeError("list-head-or: expected list")
     return d if len(xs) == 0 else xs[0]
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
+def al_round_f32(x):
+    import math, struct
+    try:
+        return struct.unpack('>f', struct.pack('>f', x))[0]
+    except OverflowError:
+        return math.copysign(math.inf, x)
+def al_f64_fma(a, b, c):
+    from math import fma  # Python 3.13+; no unfused fallback.
+    return fma(a, b, c)
+def al_f32_fma(a, b, c):
+    import math, struct
+    a, b, c = al_round_f32(a), al_round_f32(b), al_round_f32(c)
+    p = a * b  # The binary32 product is exact in binary64.
+    if abs(p) < abs(c): p, c = c, p
+    s = p + c
+    if not math.isfinite(s): return s
+    err = c - (s - p)  # FastTwoSum residual.
+    if err != 0 and struct.pack('>d', s)[-1] & 1 == 0:
+        s = math.nextafter(s, math.copysign(math.inf, err))
+    return al_round_f32(s)
+def al_f16_widen(h):
+    import struct
+    sign, exp, frac = (h & 0x8000) << 48, (h >> 10) & 31, h & 1023
+    if exp == 0: return (-1.0 if sign else 1.0) * (frac * (2.0 ** -24))
+    if exp == 31 and frac: frac |= 512  # Quiet, preserving sign and payload.
+    bits = sign | ((2047 if exp == 31 else exp + 1008) << 52) | (frac << 42)
+    return struct.unpack('>d', struct.pack('>Q', bits))[0]
+def al_f16_narrow(x):
+    import math, struct
+    x = al_round_f32(x)
+    if math.isnan(x): return 0x7e00
+    try:
+        return int.from_bytes(struct.pack('>e', x), 'big')
+    except OverflowError:
+        return 0xfc00 if x < 0.0 else 0x7c00
 
 # Declare foundational C++20 value types selected by the dependency set.
 # local
@@ -1218,6 +1253,41 @@ def xar_cpp_scan_altypes_loop(body, pos, n, tset, acc):
         )
         return xar_cpp_scan_altypes_loop(body, end, n, tset, acc2)
 
+# Emit typed IEEE floating-point helpers, using the float overload for the binary32 FMA.
+# local
+def xar_cpp_fpx_prelude(used: dict[Any, Any]) -> str:
+    return xar_cge_m_prelude(
+        used,
+        "al_f64_fma"("inline double al_f64_fma(double a, double b, double c) { return std::fma(a, b, c); }\n"),
+        "al_f32_fma"(
+            "inline double al_f32_fma(double a, double b, double c) {\n",
+            "  return std::fma(static_cast<float>(a), static_cast<float>(b), static_cast<float>(c));\n}\n"
+        ),
+        "al_f16_widen"(
+            "inline double al_f16_widen(int64_t h) {\n",
+            "  uint64_t sign = (static_cast<uint64_t>(h) & 0x8000) << 48;\n",
+            "  uint64_t frac = h & 1023;\n",
+            "  unsigned exp = (h >> 10) & 31;\n",
+            "  if (exp == 0) return (sign ? -1.0 : 1.0) * (static_cast<double>(frac) * 0x1p-24);\n",
+            "  if (exp == 31 && frac != 0) frac |= 512; // Quiet, preserving sign and payload.\n",
+            "  return std::bit_cast<double>(sign | (uint64_t(exp == 31 ? 2047 : exp + 1008) << 52) | (frac << 42));\n}\n"
+        ),
+        "al_f16_narrow"(
+            "inline int64_t al_f16_narrow(double x) {\n",
+            "  uint32_t bits = std::bit_cast<uint32_t>(static_cast<float>(x));\n",
+            "  uint32_t sign = (bits >> 16) & 0x8000, exp = (bits >> 23) & 255, frac = bits & 0x7fffff;\n",
+            "  if (exp == 255 && frac != 0) return 0x7e00;\n",
+            "  if (exp >= 143) return sign | 0x7c00;\n",
+            "  if (exp < 102) return sign;\n",
+            "  unsigned shift = exp >= 113 ? 13 : 126 - exp;\n",
+            "  uint32_t mant = exp >= 113 ? frac : frac | 0x800000;\n",
+            "  uint32_t base = exp >= 113 ? (exp - 112) << 10 : 0;\n",
+            "  // Add half minus one, plus the retained bit for ties-to-even.\n",
+            "  uint32_t rounded = (mant + ((1u << (shift - 1)) - 1) + ((mant >> shift) & 1)) >> shift;\n",
+            "  return sign | (base + rounded);\n}\n"
+        )
+    )
+
 # Compute transitive helper/type dependencies via single-pass linear scanning and emit the selective C++20 runtime prelude.
 def xar_cpp_render_prelude(body):
     n = al_len(body)
@@ -1492,7 +1562,7 @@ def xar_cpp_render_prelude(body):
     if (al_num_eq(al_len(map_keys(u8)), 0) and al_num_eq(al_len(t21), 0)):
         return ""
     else:
-        return ("// Alien C++20 lightweight runtime declarations\n" + xar_cpp_prelude_code(u8) + t21 + "\n")
+        return ("// Alien C++20 lightweight runtime declarations\n" + xar_cpp_prelude_code(u8) + xar_cpp_fpx_prelude(u8) + t21 + "\n")
 
 # Check whether `needle` appears in the tiny `prelude` first before scanning `body`.
 def xar_cpp_has_in_either(prelude, body, needle):
@@ -1501,17 +1571,21 @@ def xar_cpp_has_in_either(prelude, body, needle):
 # Emit minimal standard C++20 `#include` headers, probing the small prelude before scanning `body`.
 def xar_cpp_render_includes(prelude, body):
     need_any = xar_str_contains_p(prelude, "std::any")
+    need_bit = xar_str_contains_p(prelude, "std::bit_cast")
     need_cmath = al_or(
-        xar_str_contains_p(prelude, "std::isnan"),
+        xar_str_contains_p(prelude, "std::fma"),
         lambda: al_or(
-            xar_str_contains_p(prelude, "std::sqrt"),
+            xar_str_contains_p(prelude, "std::isnan"),
             lambda: al_or(
-                xar_str_contains_p(prelude, "std::floor"),
+                xar_str_contains_p(prelude, "std::sqrt"),
                 lambda: al_or(
-                    xar_str_contains_p(prelude, "std::ceil"),
+                    xar_str_contains_p(prelude, "std::floor"),
                     lambda: al_or(
-                        xar_str_contains_p(prelude, "std::round"),
-                        lambda: xar_str_contains_p(prelude, "std::fabs")
+                        xar_str_contains_p(prelude, "std::ceil"),
+                        lambda: al_or(
+                            xar_str_contains_p(prelude, "std::round"),
+                            lambda: xar_str_contains_p(prelude, "std::fabs")
+                        )
                     )
                 )
             )
@@ -1557,7 +1631,7 @@ def xar_cpp_render_includes(prelude, body):
         xar_cpp_has_in_either(prelude, body, "std::convertible_to"),
         lambda: xar_cpp_has_in_either(prelude, body, "std::same_as")
     )
-    return (("#include <any>\n" if al_truthy(need_any) else "") + ("#include <cmath>\n" if al_truthy(need_cmath) else "") + ("#include <concepts>\n" if al_truthy(need_concepts) else "") + ("#include <cstddef>\n" if al_truthy(need_cstddef) else "") + "#include <cstdint>\n" + "#include <functional>\n" + ("#include <limits>\n" if al_truthy(need_limits) else "") + "#include <memory>\n" + "#include <optional>\n" + ("#include <stdexcept>\n" if al_truthy(need_stdexcept) else "") + "#include <string>\n" + ("#include <string_view>\n" if al_truthy(need_sv) else "") + ("#include <tuple>\n" if al_truthy(need_tuple) else "") + ("#include <type_traits>\n" if al_truthy(need_tt) else "") + "#include <unordered_map>\n" + "#include <utility>\n" + "#include <variant>\n" + "#include <vector>\n\n")
+    return (("#include <any>\n" if al_truthy(need_any) else "") + ("#include <bit>\n" if al_truthy(need_bit) else "") + ("#include <cmath>\n" if al_truthy(need_cmath) else "") + ("#include <concepts>\n" if al_truthy(need_concepts) else "") + ("#include <cstddef>\n" if al_truthy(need_cstddef) else "") + "#include <cstdint>\n" + "#include <functional>\n" + ("#include <limits>\n" if al_truthy(need_limits) else "") + "#include <memory>\n" + "#include <optional>\n" + ("#include <stdexcept>\n" if al_truthy(need_stdexcept) else "") + "#include <string>\n" + ("#include <string_view>\n" if al_truthy(need_sv) else "") + ("#include <tuple>\n" if al_truthy(need_tuple) else "") + ("#include <type_traits>\n" if al_truthy(need_tt) else "") + "#include <unordered_map>\n" + "#include <utility>\n" + "#include <variant>\n" + "#include <vector>\n\n")
 
 # Emit the C++20 view summary header comment and optional file-level effect summary.
 def xar_cpp_render_banner(stats):

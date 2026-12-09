@@ -1,0 +1,1070 @@
+;;; tests/ml/m13_cr17_wukong_fm_fused_test.aln -- Fused Wukong-FM (FMB + LCB + LayerNorm Residual) tests.
+;;;
+;;; Gate 1 (pure, no GPU):
+;;;   * ml.cuda_wukong_fm_fused compiles under --caps none, contains 0 !dyn and 0 bra.uni.
+;;;   * Fail-closed config / dtype / act / B / N / D / K / Nfmb+Nlcb / L / eps / compile! checks.
+;;;   * ptxas -v: all 27 forward + backward kernel variants have 0 stack, 0 spill, and 0 warnings
+;;;     across sm_80 / sm_86 / sm_90 / sm_100 (using native sm_90 emit for sm_90 and sm_100).
+;;; Gate 2 (live CUDA; [SKIP] when CUDA unavailable unless ALIEN_ML_REQUIRE_CUDA=1):
+;;;   * Independent pure-Alien CPU FP64 Wukong-FM forward + exact backward parity (x_out, dx,
+;;;     dw_y, dw_c, dw_proj, dw_fmb, db_fmb, dw_out, db_out) across odd & aligned shapes,
+;;;     L=1 & L=2 layers, f32/bf16/f16, SiLU & ReLU.
+;;;   * Alternating A/B/A CUDA Graph replay verifying A2 == A1 bit-identical across all outputs.
+;;;   * Live 719 trap guards across all 7 kernel families (OK controls + bad buf/grid -> ERR_SESSION_POISONED).
+;;; Gate 3 (ALIEN_CR17_SANITIZE=1):
+;;;   * compute-sanitizer memcheck (0 errors), racecheck (0 hazards), initcheck (0 errors).
+
+(import ml.runtime :as rt)
+(import ml.math_pure :as mp)
+(import ml.cuda_wukong_fm_fused :as wk)
+(import sh :as sh)
+(import str :as s)
+
+;; Aborts the test with a descriptive message when pass is nil.
+(def- check ((label str) (pass bool)) -> bool
+  (if pass t (error (cat "m13_cr17_wukong_fm_fused_test: " label))))
+
+;; Unwraps (ok . v) or raises with the error payload.
+(def- ok ((label str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r)
+    (error (cat "m13_cr17_wukong_fm_fused_test " label ": " (format-sexp r)))))
+
+;; Deterministic LCG step.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Fills v[i..n) with deterministic f32 values in (-scale, scale).
+(def- fill-f32! ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64)) -> !f32-vec
+  (if (fx>= i n) v
+    (let* ((nx (lcg seed))
+           (u (f64- (f64* 2.0 (f64/ (f64 nx) 2147483647.0)) 1.0))
+           ((v1 !f32-vec) (put v i (f64* scale u))))
+      (fill-f32! v1 (fx+ i 1) n nx scale))))
+
+;; Generates n deterministic f32 values in (-scale, scale).
+(def- gen-f32 ((n i64) (seed i64) (scale f64)) -> f32-vec
+  (fill-f32! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 19)) scale))
+
+;; Generates n positive f32 LayerNorm weights in (0.7, 1.3).
+(def- gen-ln-w ((n i64) (seed i64)) -> f32-vec
+  (let ((g (gen-f32 n seed 0.3)))
+    (add-const-f32! (f32-vec-make n 0.0) g 0 n 1.0)))
+
+;; Writes dst[i] = src[i] + c for i in [0, n).
+(def- add-const-f32! ((dst !f32-vec) (src f32-vec) (i i64) (n i64) (c f64)) -> !f32-vec
+  (if (fx>= i n) dst
+    (let (((d1 !f32-vec) (put dst i (f64+ (at src i) c))))
+      (add-const-f32! d1 src (fx+ i 1) n c))))
+
+;; Counts non-overlapping occurrences of needle in hay.
+(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find hay needle pos)))
+    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; True when thunk raises an error.
+(def- fails-p ((thunk (fn () any))) -> bool !try
+  (eq (at (xa-try thunk) 0) 'err))
+
+;; Positive f64 square root via ml.math_pure/rsqrt.
+(def- my-sqrt ((x f64)) -> f64
+  (if (not (f64> x 0.0)) 0.0 (f64/ 1.0 (mp/rsqrt x))))
+
+;; Relative L2 error between f32-vec a and f64-vec ref over [0, n).
+(def- rel-l2-f64 ((a f32-vec) (ref f64-vec) (i i64) (n i64) (d2 f64) (r2 f64)) -> f64
+  (if (fx>= i n)
+    (if (f64= r2 0.0) (my-sqrt d2) (f64/ (my-sqrt d2) (my-sqrt r2)))
+    (let* ((rv (at ref i)) (diff (f64- (at a i) rv)))
+      (rel-l2-f64 a ref (fx+ i 1) n (f64+ d2 (f64* diff diff)) (f64+ r2 (f64* rv rv))))))
+
+;; True when two f32-vecs are bit-equal over [0, n).
+(def- f32-bit-eq ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t)
+        ((not (f64= (at a i) (at b i))) nil)
+        (t (f32-bit-eq a b (fx+ i 1) n))))
+
+;; Relative L2 tolerance by storage dtype.
+(def- dt-tol ((dt sym)) -> f64
+  (cond ((eq dt 'f32) 1e-4) ((eq dt 'f16) 2e-2) (t 6e-2)))
+
+;; Converts an f32-vec to an f64-vec.
+(def- to-f64 ((v f32-vec)) -> f64-vec
+  (to-f64-lp! (f64-vec-make (len v) 0.0) v 0 (len v)))
+
+;; Tail loop for to-f64.
+(def- to-f64-lp! ((dst !f64-vec) (src f32-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) dst
+    (let (((d1 !f64-vec) (put dst i (at src i))))
+      (to-f64-lp! d1 src (fx+ i 1) n))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: --caps none, 0 !dyn, 0 bra.uni, fail-closed, ptxas -v
+;; ---------------------------------------------------------------------------
+
+;; Strips ; comments from source lines.
+(def- strip-comments ((lines (list str)) (acc (list str))) -> str
+  (if (null lines) (string-join (reverse acc) "\n")
+    (let* ((ln (car lines))
+           (i (string-find ln ";" 0))
+           (clean (if (fx< i 0) ln (sub ln 0 i))))
+      (strip-comments (cdr lines) (cons clean acc)))))
+
+;; Verifies ml.cuda_wukong_fm_fused compiles under --caps none with 0 !dyn and 0 bra.uni.
+(def- gate1a-caps! () -> bool (!io !fs-ro !exec !try)
+  (let* ((code (strip-comments (s/split-lines (read-file "lib/ml/cuda_wukong_fm_fused.aln")) nil))
+         (_nd (check "zero !dyn in cuda_wukong_fm_fused.aln" (fx= 0 (count-sub code "!dyn" 0 0))))
+         (_nb (check "zero bra.uni in cuda_wukong_fm_fused.aln" (fx= 0 (count-sub code "bra.uni" 0 0))))
+         (alien (if (sh/exec-p "build/alien") "build/alien" "alien"))
+         (r (sh/exec-cmd (list alien "--file" "lib/ml/cuda_wukong_fm_fused.aln"
+                               "--lib-dir" "lib" "--caps" "none" "--check-only") "")))
+    (check (cat "--caps none check-only failed: " (at r 2)) (fx= (at r 0) 0))
+    (print "[PASS] Gate 1a: ml.cuda_wukong_fm_fused --caps none, 0 !dyn, 0 bra.uni")
+    t))
+
+;; Populates dummy "p:0" refs for every key.
+(def- dummy-refs ((ks (list str)) (acc (map str str))) -> (map str str)
+  (if (null ks) acc (dummy-refs (cdr ks) (put acc (car ks) "p:0"))))
+
+;; Populates dummy kernel ids 1..N for a spec list.
+(def- dummy-kids ((ks (list wk/WukongKSpec)) (i i64) (acc (map str i64))) -> (map str i64)
+  (if (null ks) acc
+    (dummy-kids (cdr ks) (fx+ i 1) (put acc (wk/wukongkspec-name (car ks)) i))))
+
+;; Verifies fail-closed config / dtype / act / missing-kid / missing-ref / compile! checks.
+(def- gate1b-fail-closed! () -> bool (!io !try)
+  (let* ((good (wk/make-wukongcfg 'f32 'silu 5 7 13 3 4 3 1 1e-5))
+         (refs (dummy-refs (wk/wukong-train-input-keys good) (map)))
+         (kids (dummy-kids (wk/wukong-train-kernels good) 1 (map))))
+    (check "good cfg valid" (wk/wukong-cfg-ok-p good))
+    (check "bad dt rejected" (not (wk/wukong-cfg-ok-p (wk/make-wukongcfg 'f64 'silu 5 7 13 3 4 3 1 1e-5))))
+    (check "bad act rejected" (not (wk/wukong-cfg-ok-p (wk/make-wukongcfg 'f32 'gelu 5 7 13 3 4 3 1 1e-5))))
+    (check "B=0 rejected" (not (wk/wukong-cfg-ok-p (wk/make-wukongcfg 'f32 'silu 0 7 13 3 4 3 1 1e-5))))
+    (check "D=0 rejected" (not (wk/wukong-cfg-ok-p (wk/make-wukongcfg 'f32 'silu 5 7 0 3 4 3 1 1e-5))))
+    (check "K=0 rejected" (not (wk/wukong-cfg-ok-p (wk/make-wukongcfg 'f32 'silu 5 7 13 0 4 3 1 1e-5))))
+    (check "Nfmb+Nlcb!=N rejected" (not (wk/wukong-cfg-ok-p (wk/make-wukongcfg 'f32 'silu 5 7 13 3 3 3 1 1e-5))))
+    (check "L=0 rejected" (not (wk/wukong-cfg-ok-p (wk/make-wukongcfg 'f32 'silu 5 7 13 3 4 3 0 1e-5))))
+    (check "eps<=0 rejected" (not (wk/wukong-cfg-ok-p (wk/make-wukongcfg 'f32 'silu 5 7 13 3 4 3 1 0.0))))
+    (check "eps=1e-46 f32-zero rejected" (not (wk/wukong-cfg-ok-p (wk/make-wukongcfg 'f32 'silu 5 7 13 3 4 3 1 1e-46))))
+    (check "eps=1.0 rejected" (not (wk/wukong-cfg-ok-p (wk/make-wukongcfg 'f32 'silu 5 7 13 3 4 3 1 1.0))))
+    (check "index-ok 2^32*2^32 wrap rejected" (not (wk/wukong-index-ok-p 4294967296 4294967296)))
+    (check "index-ok signed i64 overflow rejected" (not (wk/wukong-index-ok-p 3037000500 3037000500)))
+    (check "gridDim.x B*N>INT32_MAX rejected" (not (wk/wukong-cfg-ok-p (wk/make-wukongcfg 'f32 'silu 1200000000 2 1 1 1 1 1 1e-5))))
+    (check "NK>INT32_MAX rejected" (not (wk/wukong-cfg-ok-p (wk/make-wukongcfg 'f32 'silu 1 2 1 2147483647 1 1 1 1e-5))))
+    (check "N>INT32_MAX wrap rejected" (not (wk/wukong-cfg-ok-p (wk/make-wukongcfg 'f32 'silu 1 4294967296 1 1 2147483648 2147483648 1 1e-5))))
+    (let ((p-fmb (wk/wukong-fmb-ln-act-ptx 'f32 'silu))
+          (p-fbwd-s (wk/wukong-fmb-ln-act-bwd-ptx 'f32 'silu))
+          (p-fbwd-r (wk/wukong-fmb-ln-act-bwd-ptx 'f32 'relu))
+          (p-cat (wk/wukong-concat-res-ln-ptx 'f32))
+          (p-cbwd (wk/wukong-concat-res-ln-bwd-ptx 'f32)))
+      (check "silu fwd -Inf guard present" (s/contains p-fmb "0fC2B00000"))
+      (check "fmb stride-256 wrap guard present" (s/contains p-fmb "4294967040"))
+      (check "silu bwd -Inf/+Inf guards present" (and (s/contains p-fbwd-s "0fC2B00000") (s/contains p-fbwd-s "0f42B00000")))
+      (check "fmb bwd stride-256 wrap guard present" (s/contains p-fbwd-s "4294967040"))
+      (check "relu bwd NaN propagation present" (s/contains p-fbwd-r "setp.nan.f32"))
+      (check "concat fwd stride-256 wrap guard present" (s/contains p-cat "4294967040"))
+      (check "concat bwd stride-256 wrap guard present" (s/contains p-cbwd "4294967040")))
+    (check "missing kid fails" (fails-p (lambda () (wk/wukong-fwd-plan-build good (map) refs))))
+    (check "missing ref fails" (fails-p (lambda () (wk/wukong-train-plan-build good kids (map)))))
+    (let* ((r-badc (wk/wukong-plan-compile!
+                     (lambda ((nm str) (ptx str) (bx i64)) (error "should not load on bad cfg"))
+                     (lambda ((ni i64) (or0 (list i64)) (ls (list str))) (cons 'ok 1))
+                     (wk/make-wukongcfg 'f32 'silu 0 7 13 3 4 3 1 1e-5) refs 8))
+           (r-miss (wk/wukong-train-plan-compile!
+                     (lambda ((nm str) (ptx str) (bx i64)) (error "should not load on missing ref"))
+                     (lambda ((ni i64) (or0 (list i64)) (ls (list str))) (cons 'ok 1))
+                     good (map) 9)))
+      (check "compile! bad cfg err" (eq (car r-badc) 'err))
+      (check "compile! missing ref err" (eq (car r-miss) 'err)))
+    (print "[PASS] Gate 1b: fail-closed config / dtype / act / dims / missing-kid / compile! checks")
+    t))
+
+;; Runs ptxas -v on one WukongKSpec for target arch, enforcing 0 stack, 0 spill, 0 warnings.
+(def- ptxas-one! ((dir str) (ptxas str) (target str) (k wk/WukongKSpec)) -> bool (!io !fs !exec !try)
+  (let* ((nm (wk/wukongkspec-name k))
+         (f (sh/path-join dir (cat nm "_" target ".ptx")))
+         (_w (write-file f (wk/wukongkspec-ptx k)))
+         (r (sh/exec-cmd (list ptxas "-v" "-arch" target f "-o" (cat f ".cubin")) "")))
+    (check (cat "ptxas " target " " nm ": " (at r 2)) (fx= (at r 0) 0))
+    (let ((err (at r 2)))
+      (check (cat "0 stack/spill " target " " nm ": " err)
+             (s/contains err "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"))
+      (check (cat "0 warnings " target " " nm ": " err) (not (s/contains err "warning")))
+      t)))
+
+;; Runs ptxas-one! across every kernel spec in ks.
+(def- ptxas-list! ((dir str) (ptxas str) (target str) (ks (list wk/WukongKSpec))) -> i64 (!io !fs !exec !try)
+  (if (null ks) 0
+    (let ((_ (ptxas-one! dir ptxas target (car ks))))
+      (fx+ 1 (ptxas-list! dir ptxas target (cdr ks))))))
+
+;; Verifies all 27 PTX kernels across sm_80/86/90/100 (native sm_90 emit for sm_90/100).
+(def- gate1c-ptxas! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((p0 (sh/which "ptxas"))
+         (ptxas (cond ((not (null p0)) p0)
+                      ((sh/exec-p "/usr/local/cuda-12.8/bin/ptxas") "/usr/local/cuda-12.8/bin/ptxas")
+                      ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
+                      (t ""))))
+    (if (equal ptxas "")
+      (print "[SKIP] Gate 1c: ptxas not found")
+      (let* ((k80 (wk/wukong-all-kernels-for "sm_80"))
+             (k90 (wk/wukong-all-kernels-for "sm_90"))
+             (n1 (ptxas-list! dir ptxas "sm_80" k80))
+             (n2 (ptxas-list! dir ptxas "sm_86" k80))
+             (n3 (ptxas-list! dir ptxas "sm_90" k90))
+             (n4 (ptxas-list! dir ptxas "sm_100" k90)))
+        (print (cat "[PASS] Gate 1c: ptxas -v 0-stack/0-spill/0-warn ("
+                    (str n1) " kernels x 4 arches = " (str (fx+ (fx+ n1 n2) (fx+ n3 n4))) " compiles)"))))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Independent Pure-Alien CPU FP64 Wukong-FM Reference (Forward + Backward)
+;; ---------------------------------------------------------------------------
+
+;; Per-layer FP64 parameter bundle.
+(struct CpuLayerP
+  (wy f64-vec) (wc f64-vec) (wp f64-vec)
+  (wf f64-vec) (bf f64-vec) (wo f64-vec) (bo f64-vec))
+
+;; Saved per-layer FP64 forward activations for exact backward.
+(struct CpuLayerA
+  (x f64-vec) (y f64-vec) (z f64-vec) (h f64-vec)
+  (fm f64-vec) (fr f64-vec) (fmb f64-vec) (lcb f64-vec)
+  (om f64-vec) (or0 f64-vec))
+
+;; Per-layer FP64 gradient bundle.
+(struct CpuLayerG
+  (dwy f64-vec) (dwc f64-vec) (dwp f64-vec)
+  (dwf f64-vec) (dbf f64-vec) (dwo f64-vec) (dbo f64-vec))
+
+;; FP64 sigmoid(x) = 1 / (1 + exp(-x)).
+(def- sig64 ((x f64)) -> f64
+  (f64/ 1.0 (f64+ 1.0 (mp/exp (f64- 0.0 x)))))
+
+;; FP64 act(x) for 'silu or 'relu.
+(def- act64 ((act sym) (x f64)) -> f64
+  (cond
+    ((eq act 'silu) (f64* x (sig64 x)))
+    ((f64> x 0.0) x)
+    (t 0.0)))
+
+;; FP64 act'(x) for 'silu or 'relu.
+(def- dact64 ((act sym) (x f64)) -> f64
+  (cond
+    ((eq act 'silu)
+     (let ((s (sig64 x))) (f64* s (f64+ 1.0 (f64* x (f64- 1.0 s))))))
+    ((f64> x 0.0) 1.0)
+    (t 0.0)))
+
+;; FP64 dot product over k in [0, K): sum_k a[ao + k*as] * b[bo + k*bs].
+(def- dot64 ((a f64-vec) (ao i64) (as i64) (b f64-vec) (bo i64) (bs i64) (k i64) (kk i64) (acc f64)) -> f64
+  (if (fx>= k kk) acc
+    (dot64 a ao as b bo bs (fx+ k 1) kk
+           (f64+ acc (f64* (at a (fx+ ao (fx* k as))) (at b (fx+ bo (fx* k bs))))))))
+
+;; FP64 2D matmul: C[m,n] = A @ B (ta/tb transpose flags).
+(def- mm64 ((a f64-vec) (b f64-vec) (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> f64-vec
+  (mm64-lp! (f64-vec-make (fx* m n) 0.0) a b m n k ta tb 0))
+
+;; Tail loop for mm64 over flat index idx in [0, m*n).
+(def- mm64-lp! ((c !f64-vec) (a f64-vec) (b f64-vec) (m i64) (n i64) (k i64) (ta bool) (tb bool) (idx i64)) -> !f64-vec
+  (if (fx>= idx (fx* m n)) c
+    (let* ((i (fx/ idx n)) (j (fxmod idx n))
+           (ao (if ta i (fx* i k))) (as (if ta m 1))
+           (bo (if tb (fx* j k) j)) (bs (if tb 1 n))
+           (v (dot64 a ao as b bo bs 0 k 0.0))
+           ((c1 !f64-vec) (put c idx v)))
+      (mm64-lp! c1 a b m n k ta tb (fx+ idx 1)))))
+
+;; FP64 batched matmul with shared A[M,K] (or batched A[B,M,K] when a-bcast is nil).
+(def- bmm64 ((a f64-vec) (a-bcast bool) (b f64-vec) (bb i64) (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> f64-vec
+  (bmm64-lp! (f64-vec-make (fx* bb (fx* m n)) 0.0) a a-bcast b bb m n k ta tb 0))
+
+;; Tail loop for bmm64.
+(def- bmm64-lp! ((c !f64-vec) (a f64-vec) (ab bool) (b f64-vec) (bb i64) (m i64) (n i64) (k i64)
+                 (ta bool) (tb bool) (idx i64)) -> !f64-vec
+  (let ((mn (fx* m n)))
+    (if (fx>= idx (fx* bb mn)) c
+      (let* ((bi (fx/ idx mn)) (rem (fxmod idx mn)) (i (fx/ rem n)) (j (fxmod rem n))
+             (a-base (if ab 0 (fx* bi (fx* m k))))
+             (b-base (fx* bi (fx* k n)))
+             (ao (fx+ a-base (if ta i (fx* i k)))) (as (if ta m 1))
+             (bo (fx+ b-base (if tb (fx* j k) j))) (bs (if tb 1 n))
+             (v (dot64 a ao as b bo bs 0 k 0.0))
+             ((c1 !f64-vec) (put c idx v)))
+        (bmm64-lp! c1 a ab b bb m n k ta tb (fx+ idx 1))))))
+
+;; FP64 row sum over [r*cols .. (r+1)*cols).
+(def- row-sum64 ((v f64-vec) (off i64) (c i64) (cols i64) (acc f64)) -> f64
+  (if (fx>= c cols) acc (row-sum64 v off (fx+ c 1) cols (f64+ acc (at v (fx+ off c))))))
+
+;; FP64 row variance sum over [off .. off+cols).
+(def- row-var64 ((v f64-vec) (off i64) (mean f64) (c i64) (cols i64) (acc f64)) -> f64
+  (if (fx>= c cols) acc
+    (let ((d (f64- (at v (fx+ off c)) mean)))
+      (row-var64 v off mean (fx+ c 1) cols (f64+ acc (f64* d d))))))
+
+;; FP64 LayerNorm + optional act ('none, 'silu, 'relu), returning (list out mean rstd).
+(def- ln-act-fwd64 ((x f64-vec) (w f64-vec) (b f64-vec) (rows i64) (cols i64) (eps f64) (act sym)) -> (list f64-vec)
+  (ln-act-fwd64-r! (f64-vec-make (fx* rows cols) 0.0) (f64-vec-make rows 0.0) (f64-vec-make rows 0.0)
+                   x w b rows cols eps act 0))
+
+;; Row loop for ln-act-fwd64.
+(def- ln-act-fwd64-r! ((out !f64-vec) (mv !f64-vec) (rv !f64-vec) (x f64-vec) (w f64-vec) (b f64-vec)
+                       (rows i64) (cols i64) (eps f64) (act sym) (r i64)) -> (list f64-vec)
+  (if (fx>= r rows) (list out mv rv)
+    (let* ((off (fx* r cols))
+           (mean (f64/ (row-sum64 x off 0 cols 0.0) (f64 cols)))
+           (var (f64/ (row-var64 x off mean 0 cols 0.0) (f64 cols)))
+           (rstd (mp/rsqrt (f64+ var eps)))
+           ((m1 !f64-vec) (put mv r mean))
+           ((r1 !f64-vec) (put rv r rstd))
+           ((o1 !f64-vec) (ln-act-fwd64-c! out x w b off mean rstd act 0 cols)))
+      (ln-act-fwd64-r! o1 m1 r1 x w b rows cols eps act (fx+ r 1)))))
+
+;; Column loop for ln-act-fwd64.
+(def- ln-act-fwd64-c! ((out !f64-vec) (x f64-vec) (w f64-vec) (b f64-vec)
+                       (off i64) (mean f64) (rstd f64) (act sym) (c i64) (cols i64)) -> !f64-vec
+  (if (fx>= c cols) out
+    (let* ((xh (f64* (f64- (at x (fx+ off c)) mean) rstd))
+           (pre (f64+ (f64* (at w c) xh) (at b c)))
+           (val (if (eq act 'none) pre (act64 act pre)))
+           ((o1 !f64-vec) (put out (fx+ off c) val)))
+      (ln-act-fwd64-c! o1 x w b off mean rstd act (fx+ c 1) cols))))
+
+;; FP64 concat [fmb || lcb] + x_res -> u[B, N, D].
+(def- concat-res64 ((fmb f64-vec) (lcb f64-vec) (xres f64-vec) (bb i64) (nf i64) (nl i64) (dd i64)) -> f64-vec
+  (concat-res64-lp! (f64-vec-make (fx* bb (fx* (fx+ nf nl) dd)) 0.0) fmb lcb xres bb nf nl dd 0))
+
+;; Tail loop for concat-res64.
+(def- concat-res64-lp! ((u !f64-vec) (fmb f64-vec) (lcb f64-vec) (xres f64-vec)
+                        (bb i64) (nf i64) (nl i64) (dd i64) (idx i64)) -> !f64-vec
+  (let* ((nn (fx+ nf nl)) (tot (fx* bb (fx* nn dd))))
+    (if (fx>= idx tot) u
+      (let* ((row (fx/ idx dd)) (d (fxmod idx dd))
+             (b (fx/ row nn)) (n (fxmod row nn))
+             (sv (if (fx< n nf)
+                   (at fmb (fx+ (fx* (fx+ (fx* b nf) n) dd) d))
+                   (at lcb (fx+ (fx* (fx+ (fx* b nl) (fx- n nf)) dd) d))))
+             ((u1 !f64-vec) (put u idx (f64+ sv (at xres idx)))))
+        (concat-res64-lp! u1 fmb lcb xres bb nf nl dd (fx+ idx 1))))))
+
+;; FP64 LayerNorm + optional act backward, returning (list dx dw db).
+(def- ln-act-bwd64 ((dy f64-vec) (x f64-vec) (w f64-vec) (b f64-vec) (mv f64-vec) (rv f64-vec)
+                    (rows i64) (cols i64) (act sym)) -> (list f64-vec)
+  (ln-act-bwd64-r! (f64-vec-make (fx* rows cols) 0.0) (f64-vec-make cols 0.0) (f64-vec-make cols 0.0)
+                   dy x w b mv rv rows cols act 0))
+
+;; Computes (ds . db) sums for one row of ln-act-bwd64.
+(def- ln-bwd-sums64 ((dy f64-vec) (x f64-vec) (w f64-vec) (b f64-vec) (off i64) (mean f64) (rstd f64)
+                     (act sym) (c i64) (cols i64) (ds f64) (db f64)) -> (pair f64 f64)
+  (if (fx>= c cols) (cons ds db)
+    (let* ((xh (f64* (f64- (at x (fx+ off c)) mean) rstd))
+           (pre (f64+ (f64* (at w c) xh) (at b c)))
+           (dpre (if (eq act 'none) (at dy (fx+ off c)) (f64* (at dy (fx+ off c)) (dact64 act pre))))
+           (dw (f64* dpre (at w c))))
+      (ln-bwd-sums64 dy x w b off mean rstd act (fx+ c 1) cols (f64+ ds dw) (f64+ db (f64* dw xh))))))
+
+;; Row loop for ln-act-bwd64.
+(def- ln-act-bwd64-r! ((dx f64-vec) (dwv f64-vec) (dbv f64-vec)
+                       (dy f64-vec) (x f64-vec) (w f64-vec) (b f64-vec) (mv f64-vec) (rv f64-vec)
+                       (rows i64) (cols i64) (act sym) (r i64)) -> (list f64-vec)
+  (if (fx>= r rows) (list dx dwv dbv)
+    (let* ((off (fx* r cols)) (mean (at mv r)) (rstd (at rv r))
+           (ss (ln-bwd-sums64 dy x w b off mean rstd act 0 cols 0.0 0.0))
+           (res (ln-act-bwd64-c! dx dwv dbv dy x w b off mean rstd (car ss) (cdr ss) act 0 cols)))
+      (ln-act-bwd64-r! (car res) (car (cdr res)) (car (cdr (cdr res)))
+                       dy x w b mv rv rows cols act (fx+ r 1)))))
+
+;; Column loop for ln-act-bwd64.
+(def- ln-act-bwd64-c! ((dx f64-vec) (dwv f64-vec) (dbv f64-vec)
+                       (dy f64-vec) (x f64-vec) (w f64-vec) (b f64-vec)
+                       (off i64) (mean f64) (rstd f64) (ds f64) (db f64) (act sym) (c i64) (cols i64)) -> (list f64-vec)
+  (if (fx>= c cols) (list dx dwv dbv)
+    (let* ((xh (f64* (f64- (at x (fx+ off c)) mean) rstd))
+           (pre (f64+ (f64* (at w c) xh) (at b c)))
+           (dpre (if (eq act 'none) (at dy (fx+ off c)) (f64* (at dy (fx+ off c)) (dact64 act pre))))
+           (dxv (f64* rstd (f64- (f64* dpre (at w c)) (f64/ (f64+ ds (f64* xh db)) (f64 cols)))))
+           (dx1 (put dx (fx+ off c) dxv))
+           (dw1 (put dwv c (f64+ (at dwv c) (f64* dpre xh))))
+           (db1 (put dbv c (f64+ (at dbv c) dpre))))
+      (ln-act-bwd64-c! dx1 dw1 db1 dy x w b off mean rstd ds db act (fx+ c 1) cols))))
+
+;; Splits du[B, N, D] into (cons dfmb[B, Nfmb, D] dlcb[B, Nlcb, D]).
+(def- split-du64 ((du f64-vec) (bb i64) (nf i64) (nl i64) (dd i64)) -> (pair f64-vec f64-vec)
+  (split-du64-lp! (f64-vec-make (fx* bb (fx* nf dd)) 0.0) (f64-vec-make (fx* bb (fx* nl dd)) 0.0)
+                  du bb nf nl dd 0))
+
+;; Tail loop for split-du64.
+(def- split-du64-lp! ((df !f64-vec) (dl !f64-vec) (du f64-vec)
+                      (bb i64) (nf i64) (nl i64) (dd i64) (idx i64)) -> (pair f64-vec f64-vec)
+  (let* ((nn (fx+ nf nl)) (tot (fx* bb (fx* nn dd))))
+    (if (fx>= idx tot) (cons df dl)
+      (let* ((row (fx/ idx dd)) (d (fxmod idx dd)) (b (fx/ row nn)) (n (fxmod row nn)))
+        (if (fx< n nf)
+          (let (((df1 !f64-vec) (put df (fx+ (fx* (fx+ (fx* b nf) n) dd) d) (at du idx))))
+            (split-du64-lp! df1 dl du bb nf nl dd (fx+ idx 1)))
+          (let (((dl1 !f64-vec) (put dl (fx+ (fx* (fx+ (fx* b nl) (fx- n nf)) dd) d) (at du idx))))
+            (split-du64-lp! df dl1 du bb nf nl dd (fx+ idx 1))))))))
+
+;; Reduces [B, C] -> [C] by summing over batch dimension.
+(def- sum-batch64 ((v f64-vec) (bb i64) (cols i64)) -> f64-vec
+  (sum-batch64-lp! (f64-vec-make cols 0.0) v bb cols 0 0))
+
+;; Tail loop for sum-batch64.
+(def- sum-batch64-lp! ((out !f64-vec) (v f64-vec) (bb i64) (cols i64) (b i64) (c i64)) -> !f64-vec
+  (cond ((fx>= b bb) out)
+        ((fx>= c cols) (sum-batch64-lp! out v bb cols (fx+ b 1) 0))
+        (t (let (((o1 !f64-vec) (put out c (f64+ (at out c) (at v (fx+ (fx* b cols) c))))))
+             (sum-batch64-lp! o1 v bb cols b (fx+ c 1))))))
+
+;; Elementwise 4-way FP64 sum.
+(def- add4-64 ((a f64-vec) (b f64-vec) (c f64-vec) (d f64-vec)) -> f64-vec
+  (add4-64-lp! (f64-vec-make (len a) 0.0) a b c d 0 (len a)))
+
+;; Tail loop for add4-64.
+(def- add4-64-lp! ((out !f64-vec) (a f64-vec) (b f64-vec) (c f64-vec) (d f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) out
+    (let (((o1 !f64-vec) (put out i (f64+ (f64+ (at a i) (at b i)) (f64+ (at c i) (at d i))))))
+      (add4-64-lp! o1 a b c d (fx+ i 1) n))))
+
+;; FP64 forward pass for one Wukong layer, returning (cons x_next CpuLayerA).
+(def- cpu-fwd-layer ((c wk/WukongCfg) (x f64-vec) (p CpuLayerP)) -> (pair f64-vec CpuLayerA)
+  (let* ((bb (wk/wukongcfg-b-sz c)) (nn (wk/wukongcfg-n-tok c)) (dd (wk/wukongcfg-d-dim c))
+         (kk (wk/wukongcfg-k-rank c)) (nf (wk/wukongcfg-n-fmb c)) (nl (wk/wukongcfg-n-lcb c))
+         (nk (fx* nn kk)) (nfd (fx* nf dd)) (eps (wk/wukongcfg-eps c)) (act (wk/wukongcfg-act c))
+         (y (bmm64 (cpulayerp-wy p) t x bb kk dd nn nil nil))
+         (z (bmm64 x nil y bb nn kk dd nil t))
+         (fln (ln-act-fwd64 z (cpulayerp-wf p) (cpulayerp-bf p) bb nk eps act))
+         (h (car fln)) (fm (car (cdr fln))) (fr (car (cdr (cdr fln))))
+         (fmb (mm64 h (cpulayerp-wp p) bb nfd nk nil t))
+         (lcb (bmm64 (cpulayerp-wc p) t x bb nl dd nn nil nil))
+         (u (concat-res64 fmb lcb x bb nf nl dd))
+         (oln (ln-act-fwd64 u (cpulayerp-wo p) (cpulayerp-bo p) (fx* bb nn) dd eps 'none))
+         (xn (car oln)) (om (car (cdr oln))) (or0 (car (cdr (cdr oln)))))
+    (cons xn (make-cpulayera x y z h fm fr fmb lcb om or0))))
+
+;; FP64 backward pass for one Wukong layer, returning (cons dx CpuLayerG).
+(def- cpu-bwd-layer ((c wk/WukongCfg) (dxn f64-vec) (p CpuLayerP) (a CpuLayerA)) -> (pair f64-vec CpuLayerG)
+  (let* ((bb (wk/wukongcfg-b-sz c)) (nn (wk/wukongcfg-n-tok c)) (dd (wk/wukongcfg-d-dim c))
+         (kk (wk/wukongcfg-k-rank c)) (nf (wk/wukongcfg-n-fmb c)) (nl (wk/wukongcfg-n-lcb c))
+         (nk (fx* nn kk)) (nfd (fx* nf dd)) (act (wk/wukongcfg-act c))
+         (u (concat-res64 (cpulayera-fmb a) (cpulayera-lcb a) (cpulayera-x a) bb nf nl dd))
+         (ob (ln-act-bwd64 dxn u (cpulayerp-wo p) (cpulayerp-bo p) (cpulayera-om a) (cpulayera-or0 a)
+                           (fx* bb nn) dd 'none))
+         (du (car ob)) (dwo (car (cdr ob))) (dbo (car (cdr (cdr ob))))
+         (sp (split-du64 du bb nf nl dd)) (dfmb (car sp)) (dlcb (cdr sp))
+         (dwc (sum-batch64 (bmm64 dlcb nil (cpulayera-x a) bb nl nn dd nil t) bb (fx* nl nn)))
+         (dxlcb (bmm64 (cpulayerp-wc p) t dlcb bb nn dd nl t nil))
+         (dh (mm64 dfmb (cpulayerp-wp p) bb nk nfd nil nil))
+         (dwp (mm64 dfmb (cpulayera-h a) nfd nk bb t nil))
+         (fb (ln-act-bwd64 dh (cpulayera-z a) (cpulayerp-wf p) (cpulayerp-bf p)
+                           (cpulayera-fm a) (cpulayera-fr a) bb nk act))
+         (dz (car fb)) (dwf (car (cdr fb))) (dbf (car (cdr (cdr fb))))
+         (dxz (bmm64 dz nil (cpulayera-y a) bb nn dd kk nil nil))
+         (dy (bmm64 dz nil (cpulayera-x a) bb kk dd nn t nil))
+         (dwy (sum-batch64 (bmm64 dy nil (cpulayera-x a) bb kk nn dd nil t) bb (fx* kk nn)))
+         (dxy (bmm64 (cpulayerp-wy p) t dy bb nn dd kk t nil))
+         (dx (add4-64 du dxlcb dxz dxy)))
+    (cons dx (make-cpulayerg dwy dwc dwp dwf dbf dwo dbo))))
+
+;; FP64 multi-layer forward + backward reference, returning (list x_out dx grads-list).
+(def- cpu-wukong-train ((c wk/WukongCfg) (x f64-vec) (ps (list CpuLayerP)) (dx-out f64-vec)) -> (list any)
+  (let* ((fr (cpu-fwd-all c x ps nil))
+         (x-out (car fr)) (acts-rev (cdr fr))
+         (br (cpu-bwd-all c dx-out (reverse ps) acts-rev nil)))
+    (list x-out (car br) (cdr br))))
+
+;; Forward loop across layers, returning (cons x_out acts-rev).
+(def- cpu-fwd-all ((c wk/WukongCfg) (x f64-vec) (ps (list CpuLayerP)) (acts (list CpuLayerA))) -> (pair f64-vec (list CpuLayerA))
+  (if (null ps) (cons x acts)
+    (let ((r (cpu-fwd-layer c x (car ps))))
+      (cpu-fwd-all c (car r) (cdr ps) (cons (cdr r) acts)))))
+
+;; Backward loop across reversed layers, returning (cons dx grads-in-layer-order).
+(def- cpu-bwd-all ((c wk/WukongCfg) (dx f64-vec) (ps-rev (list CpuLayerP)) (acts-rev (list CpuLayerA))
+                   (gs (list CpuLayerG))) -> (pair f64-vec (list CpuLayerG))
+  (if (null ps-rev) (cons dx gs)
+    (let ((r (cpu-bwd-layer c dx (car ps-rev) (car acts-rev))))
+      (cpu-bwd-all c (car r) (cdr ps-rev) (cdr acts-rev) (cons (cdr r) gs)))))
+
+;; ---------------------------------------------------------------------------
+;; GPU runtime helpers
+;; ---------------------------------------------------------------------------
+
+;; Returns current live handle count on sess via INFO.
+(def- live-handles ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (let* ((info (ok "INFO" (rt/rt-rpc sess "INFO")))
+         (i (string-find info "live_handles=" 0)))
+    (if (fx< i 0) -1
+      (let* ((s0 (sub info (fx+ i 13) (len info)))
+             (j (string-find s0 " " 0)))
+        (int (if (fx< j 0) s0 (sub s0 0 j)))))))
+
+;; Uploads f32-vec to device and casts to dt when dt != 'f32.
+(def- upload-dt! ((sess rt/RtSession) (v f32-vec) (dt sym)) -> i64 (!io !fs !net !try)
+  (let ((hf (ok "upload-f32" (rt/rt-upload-f32 sess v))))
+    (if (eq dt 'f32) hf
+      (let ((hc (ok (cat "cast-" (str dt)) (rt/rt-rpc-i64 sess (cat "CAST " (str dt) " " (str hf)) "cast"))))
+        (ok "free-f32" (rt/rt-free sess hf))
+        hc))))
+
+;; Downloads device handle (any float dtype) as f32-vec.
+(def- download-f32! ((sess rt/RtSession) (h i64) (dt sym)) -> f32-vec (!io !fs !net !try)
+  (if (eq dt 'f32) (ok "dl-f32" (rt/rt-download-f32 sess h))
+    (let* ((hf (ok "cast-f32" (rt/rt-rpc-i64 sess (cat "CAST f32 " (str h)) "cast-f32")))
+           (v (ok "dl-f32" (rt/rt-download-f32 sess hf))))
+      (ok "free-tmp" (rt/rt-free sess hf))
+      v)))
+
+;; Frees every handle in hs.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t
+    (progn (if (fx> (car hs) 0) (ok "free" (rt/rt-free sess (car hs))) nil)
+           (free-all! sess (cdr hs)))))
+
+;; Loads or reuses a PTX kernel on sess via BLOB_ALLOC + KERNEL_LOAD ptx.
+(def- load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
+  (let* ((kl (rt/rt-kernel-list sess))
+         (dhit (if (eq (car kl) 'ok) (map-get-or (cdr kl) nm 0) 0)))
+    (if (fx> dhit 0) (cons 'ok dhit)
+      (let ((ra (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (len ptx))))))
+        (if (eq (car ra) 'err) ra
+          (let* ((sra (str (cdr ra)))
+                 (sp (s/index-of sra " "))
+                 (bid (sub sra 0 sp))
+                 (path (sub sra (fx+ sp 1) (len sra)))
+                 (_w (write-file path ptx)))
+            (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " nm " " (str bx) " 1 1 0 0 " bid) "kload")))))))
+
+;; Maps ordered input keys to p:0, p:1, ...
+(def- keys-to-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
+  (if (null ks) acc
+    (keys-to-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
+
+;; Compiles a WukongHandle (forward or training) against sess.
+(def- compile-plan! ((sess rt/RtSession) (c wk/WukongCfg) (train-p bool)) -> wk/WukongHandle (!io !fs !net !try)
+  (let* ((ks (if train-p (wk/wukong-train-input-keys c) (wk/wukong-fwd-input-keys c)))
+         (refs (keys-to-refs ks 0 (map)))
+         (n-in (length ks)))
+    (ok "compile-plan"
+        (if train-p
+          (wk/wukong-train-plan-compile!
+            (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+            (lambda ((ni i64) (or0 (list i64)) (ls (list str))) (rt/rt-plan-create sess ni or0 ls))
+            c refs n-in)
+          (wk/wukong-plan-compile!
+            (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+            (lambda ((ni i64) (or0 (list i64)) (ls (list str))) (rt/rt-plan-create sess ni or0 ls))
+            c refs n-in)))))
+
+;; Runs a compiled WukongHandle on sess.
+(def- run-plan! ((sess rt/RtSession) (h wk/WukongHandle) (ins (list i64))) -> (list i64) (!io !fs !net !try)
+  (ok "run-plan"
+      (wk/wukong-plan-run!
+        (lambda ((pid i64) (ih (list i64)) (dh (list i64))) (rt/rt-plan-run sess pid ih dh))
+        h ins nil)))
+
+;; Frees a compiled WukongHandle on sess.
+(def- free-plan! ((sess rt/RtSession) (h wk/WukongHandle)) -> bool (!io !fs !net !try)
+  (ok "free-plan"
+      (wk/wukong-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) h))
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: Live GPU FP64 parity (L=1 & L=2, odd & aligned), A/B/A replay, traps
+;; ---------------------------------------------------------------------------
+
+;; Generates L deterministic layers of (f32-vecs-list . CpuLayerP-list).
+(def- gen-layers ((c wk/WukongCfg) (l i64) (seed i64) (h-acc (list (list f32-vec))) (p-acc (list CpuLayerP)))
+  -> (pair (list (list f32-vec)) (list CpuLayerP))
+  (if (fx>= l (wk/wukongcfg-layers c))
+    (cons (reverse h-acc) (reverse p-acc))
+    (let* ((nn (wk/wukongcfg-n-tok c)) (dd (wk/wukongcfg-d-dim c))
+           (kk (wk/wukongcfg-k-rank c)) (nf (wk/wukongcfg-n-fmb c)) (nl (wk/wukongcfg-n-lcb c))
+           (nk (fx* nn kk)) (nfd (fx* nf dd))
+           (s0 (fx+ seed (fx* l 97)))
+           (wy (gen-f32 (fx* kk nn) (fx+ s0 1) 0.4))
+           (wc (gen-f32 (fx* nl nn) (fx+ s0 2) 0.4))
+           (wp (gen-f32 (fx* nfd nk) (fx+ s0 3) 0.25))
+           (wf (gen-ln-w nk (fx+ s0 4)))
+           (bf (gen-f32 nk (fx+ s0 5) 0.2))
+           (wo (gen-ln-w dd (fx+ s0 6)))
+           (bo (gen-f32 dd (fx+ s0 7) 0.2))
+           (p64 (make-cpulayerp (to-f64 wy) (to-f64 wc) (to-f64 wp)
+                                (to-f64 wf) (to-f64 bf) (to-f64 wo) (to-f64 bo))))
+      (gen-layers c (fx+ l 1) seed (cons (list wy wc wp wf bf wo bo) h-acc) (cons p64 p-acc)))))
+
+;; Uploads per-layer weights (wy/wc/wp in dt, wf/bf/wo/bo in f32) as a flat handle list.
+(def- upload-layers! ((sess rt/RtSession) (dt sym) (ls (list (list f32-vec)))) -> (list i64) (!io !fs !net !try)
+  (if (null ls) nil
+    (let ((w (car ls)))
+      (append (list (upload-dt! sess (at w 0) dt)
+                    (upload-dt! sess (at w 1) dt)
+                    (upload-dt! sess (at w 2) dt)
+                    (upload-dt! sess (at w 3) 'f32)
+                    (upload-dt! sess (at w 4) 'f32)
+                    (upload-dt! sess (at w 5) 'f32)
+                    (upload-dt! sess (at w 6) 'f32))
+              (upload-layers! sess dt (cdr ls))))))
+
+;; Checks one output tensor against its FP64 reference.
+(def- check-tensor! ((sess rt/RtSession) (label str) (h i64) (dt sym) (ref f64-vec) (tol f64)) -> bool (!io !fs !net !try)
+  (let* ((g (download-f32! sess h dt))
+         (e (rel-l2-f64 g ref 0 (len ref) 0.0 0.0)))
+    (check (cat label " rel_l2=" (str e) " > tol=" (str tol)) (not (f64> e tol)))))
+
+;; Checks all 7 gradients for each layer against CpuLayerG list.
+(def- check-layer-grads! ((sess rt/RtSession) (label str) (dt sym) (tol f64)
+                          (ohs (list i64)) (gs (list CpuLayerG)) (l i64)) -> bool (!io !fs !net !try)
+  (if (null gs) t
+    (let ((g (car gs)) (pfx (cat label " l" (str l) "_")))
+      (check-tensor! sess (cat pfx "dw_y") (at ohs 0) dt (cpulayerg-dwy g) tol)
+      (check-tensor! sess (cat pfx "dw_c") (at ohs 1) dt (cpulayerg-dwc g) tol)
+      (check-tensor! sess (cat pfx "dw_proj") (at ohs 2) dt (cpulayerg-dwp g) tol)
+      (check-tensor! sess (cat pfx "dw_fmb") (at ohs 3) 'f32 (cpulayerg-dwf g) tol)
+      (check-tensor! sess (cat pfx "db_fmb") (at ohs 4) 'f32 (cpulayerg-dbf g) tol)
+      (check-tensor! sess (cat pfx "dw_out") (at ohs 5) 'f32 (cpulayerg-dwo g) tol)
+      (check-tensor! sess (cat pfx "db_out") (at ohs 6) 'f32 (cpulayerg-dbo g) tol)
+      (check-layer-grads! sess label dt tol (cdr (cdr (cdr (cdr (cdr (cdr (cdr ohs))))))) (cdr gs) (fx+ l 1)))))
+
+;; Verifies one full Wukong-FM training (forward + backward) cell against CPU FP64 reference.
+(def- test-train-cell! ((sess rt/RtSession) (label str) (c wk/WukongCfg) (seed i64)) -> bool (!io !fs !net !try)
+  (let* ((dt (wk/wukongcfg-dt c)) (tol (dt-tol dt))
+         (bb (wk/wukongcfg-b-sz c)) (nn (wk/wukongcfg-n-tok c)) (dd (wk/wukongcfg-d-dim c))
+         (h0 (live-handles sess))
+         (x (gen-f32 (fx* bb (fx* nn dd)) seed 0.6))
+         (dxo (gen-f32 (fx* bb (fx* nn dd)) (fx+ seed 500) 0.5))
+         (lp (gen-layers c 0 (fx+ seed 100) nil nil))
+         (ref (cpu-wukong-train c (to-f64 x) (cdr lp) (to-f64 dxo)))
+         (rxo (car ref)) (rdx (car (cdr ref))) (rgs (car (cdr (cdr ref))))
+         (hx (upload-dt! sess x dt))
+         (hws (upload-layers! sess dt (car lp)))
+         (hdxo (upload-dt! sess dxo dt))
+         (ins (append (cons hx hws) (list hdxo)))
+         (ph (compile-plan! sess c t))
+         (outs (run-plan! sess ph ins))
+         (_cx (check-tensor! sess (cat label " x_out") (at outs 0) dt rxo tol))
+         (_cd (check-tensor! sess (cat label " dx") (at outs 1) dt rdx tol))
+         (_cg (check-layer-grads! sess label dt tol (cdr (cdr outs)) rgs 0))
+         (_f1 (free-all! sess outs))
+         (_f2 (free-plan! sess ph))
+         (_f3 (free-all! sess ins))
+         (h1 (live-handles sess)))
+    (check (cat label " 0 handle leaks: " (str h0) " vs " (str h1)) (fx= h0 h1))
+    t))
+
+;; Runs odd + aligned parity cells across L=1 & L=2, f32/bf16/f16, silu & relu.
+(def- test-parity-suite! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  ;; Odd shape (B=5, N=7, D=13, K=3, Nfmb=4, Nlcb=3): L=1 across f32/bf16/f16 x silu/relu + L=2
+  (test-train-cell! sess "odd-L1-f32-silu" (wk/make-wukongcfg 'f32 'silu 5 7 13 3 4 3 1 1e-5) 11)
+  (test-train-cell! sess "odd-L1-f32-relu" (wk/make-wukongcfg 'f32 'relu 5 7 13 3 4 3 1 1e-5) 12)
+  (test-train-cell! sess "odd-L1-bf16-silu" (wk/make-wukongcfg 'bf16 'silu 5 7 13 3 4 3 1 1e-5) 13)
+  (test-train-cell! sess "odd-L1-f16-relu" (wk/make-wukongcfg 'f16 'relu 5 7 13 3 4 3 1 1e-5) 14)
+  (test-train-cell! sess "odd-L2-f32-silu" (wk/make-wukongcfg 'f32 'silu 5 7 13 3 4 3 2 1e-5) 15)
+  (test-train-cell! sess "odd-L2-bf16-relu" (wk/make-wukongcfg 'bf16 'relu 5 7 13 3 4 3 2 1e-5) 16)
+  ;; Aligned vectorized shape (B=8, N=8, D=32, K=4, Nfmb=4, Nlcb=4): L=1 & L=2
+  (test-train-cell! sess "aln-L1-f32-silu" (wk/make-wukongcfg 'f32 'silu 8 8 32 4 4 4 1 1e-5) 21)
+  (test-train-cell! sess "aln-L1-bf16-silu" (wk/make-wukongcfg 'bf16 'silu 8 8 32 4 4 4 1 1e-5) 22)
+  (test-train-cell! sess "aln-L1-f16-relu" (wk/make-wukongcfg 'f16 'relu 8 8 32 4 4 4 1 1e-5) 23)
+  (test-train-cell! sess "aln-L2-bf16-silu" (wk/make-wukongcfg 'bf16 'silu 8 8 32 4 4 4 2 1e-5) 24)
+  (test-train-cell! sess "aln-L2-f16-relu" (wk/make-wukongcfg 'f16 'relu 8 8 32 4 4 4 2 1e-5) 25)
+  ;; Multi-row splits, uneven last splits, empty tail splits, strided D > 256, and L=3
+  (test-train-cell! sess "multi-L3-f32-silu" (wk/make-wukongcfg 'f32 'silu 130 2 260 2 1 1 3 1e-5) 26)
+  (test-train-cell! sess "strided-odd-bf16-relu" (wk/make-wukongcfg 'bf16 'relu 135 2 257 2 1 1 1 1e-5) 27)
+  (test-train-cell! sess "vec-splits-L2-bf16-silu" (wk/make-wukongcfg 'bf16 'silu 130 4 64 2 2 2 2 1e-5) 28)
+  (test-train-cell! sess "L3-odd-bf16-relu" (wk/make-wukongcfg 'bf16 'relu 4 4 7 2 2 2 3 1e-5) 29)
+  (test-train-cell! sess "L3-odd-f32-silu" (wk/make-wukongcfg 'f32 'silu 4 4 33 2 2 2 3 1e-5) 30)
+  (print "[PASS] Gate 2a: FP64 forward + exact backward parity across odd, aligned, strided (D>256), multi-row/uneven/empty-tail splits, L=1..3, f32/bf16/f16, SiLU & ReLU (0 handle leaks)")
+  t)
+
+;; Verifies ReLU propagates NaN (max.NaN.f32) matching PyTorch semantics.
+(def- test-relu-nan! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((h0 (live-handles sess))
+         (nan (f64/ 0.0 0.0))
+         (z (let* (((v0 !f32-vec) (f32-vec-make 4 0.0))
+                   ((v1 !f32-vec) (put v0 0 nan))
+                   ((v2 !f32-vec) (put v1 1 1.0))
+                   ((v3 !f32-vec) (put v2 2 -2.0)))
+              (put v3 3 3.0)))
+         (hz (upload-dt! sess z 'f32))
+         (hw (ok "nan-w" (rt/rt-fill sess 'f32 4 1.0)))
+         (hb (ok "nan-b" (rt/rt-fill sess 'f32 4 0.0)))
+         (ho (ok "nan-o" (rt/rt-fill sess 'f32 4 0.0)))
+         (hm (ok "nan-m" (rt/rt-fill sess 'f32 1 0.0)))
+         (hr (ok "nan-r" (rt/rt-fill sess 'f32 1 0.0)))
+         (kid (ok "nan-k" (load-ptx! sess (wk/wukong-fmb-ln-act-name 'f32 'relu) (wk/wukong-fmb-ln-act-ptx 'f32 'relu) 256)))
+         (pid (ok "nan-p" (rt/rt-plan-create sess 6 '()
+                            (list (cat "KERNEL_LAUNCH " (str kid) " 1 1 1 256 1 1 0 9 "
+                                       "r:f32:p:0 r:f32:p:1 r:f32:p:2 w:f32:p:3 w:f32:p:4 w:f32:p:5 "
+                                       "s:u32:1 s:u32:4 s:f32:0x3727c5ac")))))
+         (_run (ok "nan-run" (rt/rt-plan-run sess pid (list hz hw hb ho hm hr) nil)))
+         (ov (download-f32! sess ho 'f32))
+         (_fp (ok "nan-fp" (rt/rt-plan-free sess pid)))
+         (_fa (free-all! sess (list hz hw hb ho hm hr)))
+         (h1 (live-handles sess)))
+    (check "ReLU(NaN) propagates NaN" (not (f64= (at ov 0) (at ov 0))))
+    (check (cat "ReLU(NaN) 0 handle leaks: " (str h0) " vs " (str h1)) (fx= h0 h1))
+    (print "[PASS] Gate 2a-nan: ReLU propagates NaN (max.NaN.f32, 0 handle leaks)")
+    t))
+
+;; Downloads every output tensor handle as f32-vec (using dt for x_out/dx/dw_y/dw_c/dw_proj, f32 for LN grads).
+(def- download-train-outs! ((sess rt/RtSession) (dt sym) (ohs (list i64)) (idx i64)) -> (list f32-vec) (!io !fs !net !try)
+  (if (null ohs) nil
+    (let* ((is-ln (and (fx>= idx 2) (fx>= (fxmod (fx- idx 2) 7) 3)))
+           (odt (if is-ln 'f32 dt)))
+      (cons (download-f32! sess (car ohs) odt)
+            (download-train-outs! sess dt (cdr ohs) (fx+ idx 1))))))
+
+;; Checks bit-equality across two lists of f32-vecs.
+(def- all-bit-eq ((as (list f32-vec)) (bs (list f32-vec)) (i i64)) -> bool
+  (if (or (null as) (null bs)) t
+    (progn
+      (check (cat "A/B/A bit-exact output[" (str i) "]") (f32-bit-eq (car as) (car bs) 0 (len (car as))))
+      (all-bit-eq (cdr as) (cdr bs) (fx+ i 1)))))
+
+;; Verifies alternating A/B/A CUDA Graph replay produces bit-identical A2 == A1 on every output.
+(def- test-aba-replay! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((c (wk/make-wukongcfg 'bf16 'silu 8 8 32 4 4 4 2 1e-5))
+         (dt (wk/wukongcfg-dt c)) (n-x (fx* 8 (fx* 8 32)))
+         (h0 (live-handles sess))
+         (lp-a (gen-layers c 0 101 nil nil)) (lp-b (gen-layers c 0 202 nil nil))
+         (in-a (append (cons (upload-dt! sess (gen-f32 n-x 1 0.5) dt) (upload-layers! sess dt (car lp-a)))
+                       (list (upload-dt! sess (gen-f32 n-x 2 0.5) dt))))
+         (in-b (append (cons (upload-dt! sess (gen-f32 n-x 3 0.5) dt) (upload-layers! sess dt (car lp-b)))
+                       (list (upload-dt! sess (gen-f32 n-x 4 0.5) dt))))
+         (ph (compile-plan! sess c t))
+         (oa1 (run-plan! sess ph in-a)) (va1 (download-train-outs! sess dt oa1 0)) (_fa1 (free-all! sess oa1))
+         (ob1 (run-plan! sess ph in-b)) (_fb1 (free-all! sess ob1))
+         (oa2 (run-plan! sess ph in-a)) (va2 (download-train-outs! sess dt oa2 0)) (_fa2 (free-all! sess oa2))
+         (_fp (free-plan! sess ph))
+         (_fi (free-all! sess in-a)) (_fj (free-all! sess in-b))
+         (h1 (live-handles sess)))
+    (all-bit-eq va1 va2 0)
+    (check (cat "A/B/A 0 handle leaks: " (str h0) " vs " (str h1)) (fx= h0 h1))
+    (print "[PASS] Gate 2b: A/B/A CUDA Graph replay bit-exact (A2 == A1 across all 16 L=2 bf16 training outputs, 0 leaks)")
+    t))
+
+;; Runs an OK control + a trap-triggering launch on isolated daemon sessions, stopping sessions even on error.
+(def- trap-case! ((launcher str) (label str) (nm str) (ptx str) (n-in i64)
+                  (mk-ins (fn (rt/RtSession) (list i64) (!io !fs !net !try)))
+                  (ok-line (fn (i64) str)) (bad-line (fn (i64) str))) -> bool (!io !fs !net !exec !try)
+  (let* ((s1 (ok (cat label "-s1") (rt/rt-start launcher "cuda")))
+         (r1 (xa-try (lambda ()
+                       (let* ((k1 (ok (cat label "-k1") (load-ptx! s1 nm ptx 256)))
+                              (in1 (funcall mk-ins s1))
+                              (p1 (ok (cat label "-p1") (rt/rt-plan-create s1 n-in '() (list (funcall ok-line k1))))))
+                         (ok (cat label "-ok-run") (rt/rt-plan-run s1 p1 in1 nil))))))
+         (_stop1 (rt/rt-stop s1))
+         (_chk1 (if (eq (at r1 0) 'ok) t (error (str (at r1 1)))))
+         (s2 (ok (cat label "-s2") (rt/rt-start launcher "cuda")))
+         (r2 (xa-try (lambda ()
+                       (let* ((k2 (ok (cat label "-k2") (load-ptx! s2 nm ptx 256)))
+                              (in2 (funcall mk-ins s2))
+                              (p2 (ok (cat label "-p2") (rt/rt-plan-create s2 n-in '() (list (funcall bad-line k2)))))
+                              (run2 (rt/rt-plan-run s2 p2 in2 nil))
+                              (run3 (rt/rt-fill s2 'f32 1 0.0)))
+                         (cat (format-sexp run2) " " (format-sexp run3))))))
+         (_stop2 (rt/rt-stop s2))
+         (msg (if (eq (at r2 0) 'ok) (str (at r2 1)) (error (str (at r2 1))))))
+    (check (cat label " trap poisoned (719/ERR_SESSION_POISONED): " msg)
+           (or (s/contains msg "ERR_SESSION_POISONED") (s/contains msg "719")))
+    t))
+
+;; Live 719 trap guard checks across all 7 Wukong-FM kernel families.
+(def- test-traps! ((launcher str)) -> bool (!io !fs !net !exec !try)
+  ;; 1. bcast-mat: short dst buffer
+  (trap-case! launcher "bcast-short" (wk/wukong-bcast-mat-name 'f32) (wk/wukong-bcast-mat-ptx 'f32) 2
+              (lambda ((s rt/RtSession)) (list (ok "a" (rt/rt-fill s 'f32 8 0.0)) (ok "b" (rt/rt-fill s 'f32 16 0.0))))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 4 r:f32:p:0 w:f32:p:1 s:u32:2 s:u32:8"))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 4 r:f32:p:0 w:f32:p:1 s:u32:3 s:u32:8")))
+  ;; 2. fmb-ln-act: bad grid (!= B)
+  (trap-case! launcher "fmb-ln-grid" (wk/wukong-fmb-ln-act-name 'f32 'silu) (wk/wukong-fmb-ln-act-ptx 'f32 'silu) 6
+              (lambda ((s rt/RtSession))
+                (list (ok "z" (rt/rt-fill s 'f32 16 0.1)) (ok "w" (rt/rt-fill s 'f32 8 1.0))
+                      (ok "b" (rt/rt-fill s 'f32 8 0.0)) (ok "o" (rt/rt-fill s 'f32 16 0.0))
+                      (ok "m" (rt/rt-fill s 'f32 2 0.0)) (ok "r" (rt/rt-fill s 'f32 2 0.0))))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 1 1 256 1 1 0 9 r:f32:p:0 r:f32:p:1 r:f32:p:2 w:f32:p:3 w:f32:p:4 w:f32:p:5 s:u32:2 s:u32:8 s:f32:0x3727c5ac"))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 9 r:f32:p:0 r:f32:p:1 r:f32:p:2 w:f32:p:3 w:f32:p:4 w:f32:p:5 s:u32:2 s:u32:8 s:f32:0x3727c5ac")))
+  ;; 3. concat-res-ln: short x_next buffer
+  (trap-case! launcher "crl-short" (wk/wukong-concat-res-ln-name 'f32) (wk/wukong-concat-res-ln-ptx 'f32) 8
+              (lambda ((s rt/RtSession))
+                (list (ok "f" (rt/rt-fill s 'f32 16 0.1)) (ok "l" (rt/rt-fill s 'f32 16 0.1))
+                      (ok "r" (rt/rt-fill s 'f32 32 0.1)) (ok "w" (rt/rt-fill s 'f32 8 1.0))
+                      (ok "b" (rt/rt-fill s 'f32 8 0.0)) (ok "n" (rt/rt-fill s 'f32 32 0.0))
+                      (ok "m" (rt/rt-fill s 'f32 4 0.0)) (ok "s" (rt/rt-fill s 'f32 4 0.0))))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 4 1 1 256 1 1 0 13 r:f32:p:0 r:f32:p:1 r:f32:p:2 r:f32:p:3 r:f32:p:4 w:f32:p:5 w:f32:p:6 w:f32:p:7 s:u32:2 s:u32:1 s:u32:1 s:u32:8 s:f32:0x3727c5ac"))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 4 1 1 256 1 1 0 13 r:f32:p:0 r:f32:p:1 r:f32:p:2 r:f32:p:3 r:f32:p:4 w:f32:p:5 w:f32:p:6 w:f32:p:7 s:u32:2 s:u32:1 s:u32:1 s:u32:9 s:f32:0x3727c5ac")))
+  ;; 4. add4: short out buffer
+  (trap-case! launcher "add4-short" (wk/wukong-add4-name 'f32) (wk/wukong-add4-ptx 'f32) 5
+              (lambda ((s rt/RtSession))
+                (list (ok "a" (rt/rt-fill s 'f32 8 0.1)) (ok "b" (rt/rt-fill s 'f32 8 0.1))
+                      (ok "c" (rt/rt-fill s 'f32 8 0.1)) (ok "d" (rt/rt-fill s 'f32 8 0.1))
+                      (ok "o" (rt/rt-fill s 'f32 8 0.0))))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 6 r:f32:p:0 r:f32:p:1 r:f32:p:2 r:f32:p:3 w:f32:p:4 s:u32:8"))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 6 r:f32:p:0 r:f32:p:1 r:f32:p:2 r:f32:p:3 w:f32:p:4 s:u32:9")))
+  ;; 5. colsum-s2: short input buffer
+  (trap-case! launcher "colsum-short" (wk/wukong-colsum-s2-name 'f32) (wk/wukong-colsum-s2-ptx 'f32) 2
+              (lambda ((s rt/RtSession)) (list (ok "i" (rt/rt-fill s 'f32 16 0.1)) (ok "o" (rt/rt-fill s 'f32 8 0.0))))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 4 r:f32:p:0 w:f32:p:1 s:u32:2 s:u32:8"))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 4 r:f32:p:0 w:f32:p:1 s:u32:3 s:u32:8")))
+  ;; 6. concat-res-ln-bwd: S > rows trap
+  (trap-case! launcher "crl-bwd-grid" (wk/wukong-concat-res-ln-bwd-name 'f32) (wk/wukong-concat-res-ln-bwd-ptx 'f32) 12
+              (lambda ((s rt/RtSession))
+                (list (ok "0" (rt/rt-fill s 'f32 32 0.1)) (ok "1" (rt/rt-fill s 'f32 16 0.1))
+                      (ok "2" (rt/rt-fill s 'f32 16 0.1)) (ok "3" (rt/rt-fill s 'f32 32 0.1))
+                      (ok "4" (rt/rt-fill s 'f32 8 1.0)) (ok "5" (rt/rt-fill s 'f32 4 0.0))
+                      (ok "6" (rt/rt-fill s 'f32 4 1.0)) (ok "7" (rt/rt-fill s 'f32 16 0.0))
+                      (ok "8" (rt/rt-fill s 'f32 16 0.0)) (ok "9" (rt/rt-fill s 'f32 32 0.0))
+                      (ok "a" (rt/rt-fill s 'f32 32 0.0)) (ok "b" (rt/rt-fill s 'f32 32 0.0))))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 1 1 256 1 1 0 17 r:f32:p:0 r:f32:p:1 r:f32:p:2 r:f32:p:3 r:f32:p:4 r:f32:p:5 r:f32:p:6 w:f32:p:7 w:f32:p:8 w:f32:p:9 w:f32:p:10 w:f32:p:11 s:u32:2 s:u32:1 s:u32:1 s:u32:8 s:u32:2"))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 3 1 1 256 1 1 0 17 r:f32:p:0 r:f32:p:1 r:f32:p:2 r:f32:p:3 r:f32:p:4 r:f32:p:5 r:f32:p:6 w:f32:p:7 w:f32:p:8 w:f32:p:9 w:f32:p:10 w:f32:p:11 s:u32:2 s:u32:1 s:u32:1 s:u32:8 s:u32:2")))
+  ;; 7. fmb-ln-act-bwd: S > B trap
+  (trap-case! launcher "fmb-bwd-s" (wk/wukong-fmb-ln-act-bwd-name 'f32 'silu) (wk/wukong-fmb-ln-act-bwd-ptx 'f32 'silu) 9
+              (lambda ((s rt/RtSession))
+                (list (ok "0" (rt/rt-fill s 'f32 16 0.1)) (ok "1" (rt/rt-fill s 'f32 16 0.1))
+                      (ok "2" (rt/rt-fill s 'f32 8 1.0)) (ok "3" (rt/rt-fill s 'f32 8 0.0))
+                      (ok "4" (rt/rt-fill s 'f32 2 0.0)) (ok "5" (rt/rt-fill s 'f32 2 1.0))
+                      (ok "6" (rt/rt-fill s 'f32 16 0.0)) (ok "7" (rt/rt-fill s 'f32 24 0.0))
+                      (ok "8" (rt/rt-fill s 'f32 24 0.0))))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 1 1 256 1 1 0 12 r:f32:p:0 r:f32:p:1 r:f32:p:2 r:f32:p:3 r:f32:p:4 r:f32:p:5 w:f32:p:6 w:f32:p:7 w:f32:p:8 s:u32:2 s:u32:8 s:u32:2"))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 3 1 1 256 1 1 0 12 r:f32:p:0 r:f32:p:1 r:f32:p:2 r:f32:p:3 r:f32:p:4 r:f32:p:5 w:f32:p:6 w:f32:p:7 w:f32:p:8 s:u32:2 s:u32:8 s:u32:3")))
+  ;; 8. concat-res-ln-bwd: gy = 2 trap (%nctaid.y != 1)
+  (trap-case! launcher "crl-bwd-gy2" (wk/wukong-concat-res-ln-bwd-name 'f32) (wk/wukong-concat-res-ln-bwd-ptx 'f32) 12
+              (lambda ((s rt/RtSession))
+                (list (ok "0" (rt/rt-fill s 'f32 32 0.1)) (ok "1" (rt/rt-fill s 'f32 16 0.1))
+                      (ok "2" (rt/rt-fill s 'f32 16 0.1)) (ok "3" (rt/rt-fill s 'f32 32 0.1))
+                      (ok "4" (rt/rt-fill s 'f32 8 1.0)) (ok "5" (rt/rt-fill s 'f32 4 0.0))
+                      (ok "6" (rt/rt-fill s 'f32 4 1.0)) (ok "7" (rt/rt-fill s 'f32 16 0.0))
+                      (ok "8" (rt/rt-fill s 'f32 16 0.0)) (ok "9" (rt/rt-fill s 'f32 32 0.0))
+                      (ok "a" (rt/rt-fill s 'f32 32 0.0)) (ok "b" (rt/rt-fill s 'f32 32 0.0))))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 1 1 256 1 1 0 17 r:f32:p:0 r:f32:p:1 r:f32:p:2 r:f32:p:3 r:f32:p:4 r:f32:p:5 r:f32:p:6 w:f32:p:7 w:f32:p:8 w:f32:p:9 w:f32:p:10 w:f32:p:11 s:u32:2 s:u32:1 s:u32:1 s:u32:8 s:u32:2"))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 2 1 256 1 1 0 17 r:f32:p:0 r:f32:p:1 r:f32:p:2 r:f32:p:3 r:f32:p:4 r:f32:p:5 r:f32:p:6 w:f32:p:7 w:f32:p:8 w:f32:p:9 w:f32:p:10 w:f32:p:11 s:u32:2 s:u32:1 s:u32:1 s:u32:8 s:u32:2")))
+  ;; 9. fmb-ln-act-bwd: gz = 2 trap (%nctaid.z != 1)
+  (trap-case! launcher "fmb-bwd-gz2" (wk/wukong-fmb-ln-act-bwd-name 'f32 'silu) (wk/wukong-fmb-ln-act-bwd-ptx 'f32 'silu) 9
+              (lambda ((s rt/RtSession))
+                (list (ok "0" (rt/rt-fill s 'f32 16 0.1)) (ok "1" (rt/rt-fill s 'f32 16 0.1))
+                      (ok "2" (rt/rt-fill s 'f32 8 1.0)) (ok "3" (rt/rt-fill s 'f32 8 0.0))
+                      (ok "4" (rt/rt-fill s 'f32 2 0.0)) (ok "5" (rt/rt-fill s 'f32 2 1.0))
+                      (ok "6" (rt/rt-fill s 'f32 16 0.0)) (ok "7" (rt/rt-fill s 'f32 16 0.0))
+                      (ok "8" (rt/rt-fill s 'f32 16 0.0))))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 1 1 256 1 1 0 12 r:f32:p:0 r:f32:p:1 r:f32:p:2 r:f32:p:3 r:f32:p:4 r:f32:p:5 w:f32:p:6 w:f32:p:7 w:f32:p:8 s:u32:2 s:u32:8 s:u32:2"))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 1 2 256 1 1 0 12 r:f32:p:0 r:f32:p:1 r:f32:p:2 r:f32:p:3 r:f32:p:4 r:f32:p:5 w:f32:p:6 w:f32:p:7 w:f32:p:8 s:u32:2 s:u32:8 s:u32:2")))
+  ;; 10. add4: upper grid bound trap (gx=2 > ceil(8/256)=1)
+  (trap-case! launcher "add4-gx-over" (wk/wukong-add4-name 'f32) (wk/wukong-add4-ptx 'f32) 5
+              (lambda ((s rt/RtSession))
+                (list (ok "a" (rt/rt-fill s 'f32 8 0.1)) (ok "b" (rt/rt-fill s 'f32 8 0.1))
+                      (ok "c" (rt/rt-fill s 'f32 8 0.1)) (ok "d" (rt/rt-fill s 'f32 8 0.1))
+                      (ok "o" (rt/rt-fill s 'f32 8 0.0))))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 6 r:f32:p:0 r:f32:p:1 r:f32:p:2 r:f32:p:3 w:f32:p:4 s:u32:8"))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 1 1 256 1 1 0 6 r:f32:p:0 r:f32:p:1 r:f32:p:2 r:f32:p:3 w:f32:p:4 s:u32:8")))
+  (print "[PASS] Gate 2c: live 719 trap guards across all 7 kernel families + gy=2/gz=2/upper-grid (OK controls + bad launches -> ERR_SESSION_POISONED)")
+  t)
+
+;; Standalone C CUDA driver probe source for misaligned-slice fallback parity + odd-byte/blockDim/gy traps.
+(def- driver-probe-c () -> str
+  (string-join
+    (list
+      "#include <dlfcn.h>"
+      "#include <math.h>"
+      "#include <stdint.h>"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "typedef int (*cu_init_t)(unsigned); typedef int (*cu_ret_t)(void**, int); typedef int (*cu_set_t)(void*);"
+      "typedef int (*cu_load_t)(void**, const void*); typedef int (*cu_fn_t)(void**, void*, const char*);"
+      "typedef int (*cu_alloc_t)(uint64_t*, size_t); typedef int (*cu_h2d_t)(uint64_t, const void*, size_t);"
+      "typedef int (*cu_d2h_t)(void*, uint64_t, size_t); typedef int (*cu_sync_t)(void);"
+      "typedef int (*cu_launch_t)(void*, unsigned,unsigned,unsigned, unsigned,unsigned,unsigned, unsigned, void*, void**, void**);"
+      "static uint16_t f2bf(float x){ uint32_t u; memcpy(&u,&x,4); return (uint16_t)((u + 0x7FFFu + ((u>>16)&1u)) >> 16); }"
+      "static float bf2f(uint16_t h){ uint32_t u = ((uint32_t)h)<<16; float f; memcpy(&f,&u,4); return f; }"
+      "static char *slurp(const char *p){ FILE *f=fopen(p,\"rb\"); if(!f) return NULL;"
+      "  fseek(f,0,SEEK_END); long n=ftell(f); fseek(f,0,SEEK_SET);"
+      "  char *b=(char*)malloc((size_t)n+1); if(fread(b,1,(size_t)n,f)!=(size_t)n){fclose(f);free(b);return NULL;}"
+      "  b[n]=0; fclose(f); return b; }"
+      "int main(int argc, char **argv){"
+      "  if(argc<3) return 2; const char *dir=argv[1], *mode=argv[2];"
+      "  void *lib=dlopen(\"libcuda.so.1\", RTLD_LAZY); if(!lib){fprintf(stderr,\"dlopen failed\\n\"); return 1;}"
+      "  cu_init_t cuInit=(cu_init_t)dlsym(lib,\"cuInit\");"
+      "  cu_ret_t cuRet=(cu_ret_t)dlsym(lib,\"cuDevicePrimaryCtxRetain\");"
+      "  cu_set_t cuSet=(cu_set_t)dlsym(lib,\"cuCtxSetCurrent\");"
+      "  cu_load_t cuLoad=(cu_load_t)dlsym(lib,\"cuModuleLoadData\");"
+      "  cu_fn_t cuFn=(cu_fn_t)dlsym(lib,\"cuModuleGetFunction\");"
+      "  cu_alloc_t cuAlloc=(cu_alloc_t)dlsym(lib,\"cuMemAlloc_v2\");"
+      "  cu_h2d_t cuH2D=(cu_h2d_t)dlsym(lib,\"cuMemcpyHtoD_v2\");"
+      "  cu_d2h_t cuD2H=(cu_d2h_t)dlsym(lib,\"cuMemcpyDtoH_v2\");"
+      "  cu_launch_t cuLaunch=(cu_launch_t)dlsym(lib,\"cuLaunchKernel\");"
+      "  cu_sync_t cuSync=(cu_sync_t)dlsym(lib,\"cuCtxSynchronize\");"
+      "  void *ctx=NULL; if(cuInit(0)||cuRet(&ctx,0)||cuSet(ctx)){fprintf(stderr,\"cuCtx failed\\n\"); return 1;}"
+      "  char path[512]; const char *fnm=NULL;"
+      "  if(!strcmp(mode,\"align-fallback\") || !strcmp(mode,\"trap-odd1\")){"
+      "    snprintf(path,sizeof(path),\"%s/crl_bf16.ptx\",dir); fnm=\"wukong_concat_res_ln_bf16\";"
+      "  } else if(!strcmp(mode,\"trap-bx128\")){"
+      "    snprintf(path,sizeof(path),\"%s/crl_f32.ptx\",dir); fnm=\"wukong_concat_res_ln_f32\";"
+      "  } else { fprintf(stderr,\"unknown mode %s\\n\",mode); return 2; }"
+      "  char *ptx=slurp(path); if(!ptx){fprintf(stderr,\"open %s failed\\n\",path); return 1;}"
+      "  void *mod=NULL, *fn=NULL; if(cuLoad(&mod,ptx)||cuFn(&fn,mod,fnm)){fprintf(stderr,\"load %s failed\\n\",fnm); return 1;}"
+      "  free(ptx);"
+      "  uint32_t B=2, Nf=1, Nl=1, D=32; float eps=1e-5f;"
+      "  uint64_t l_f=B*Nf*D, l_l=B*Nl*D, l_r=B*(Nf+Nl)*D, l_d=D, l_m=B*(Nf+Nl);"
+      "  uint64_t pf=0,pl=0,pr=0,pw=0,pb=0,po=0,pm=0,ps=0;"
+      "  if(cuAlloc(&pf,512)||cuAlloc(&pl,512)||cuAlloc(&pr,1024)||cuAlloc(&pw,256)||"
+      "     cuAlloc(&pb,256)||cuAlloc(&po,1024)||cuAlloc(&pm,128)||cuAlloc(&ps,128)) return 1;"
+      "  if(!strcmp(mode,\"align-fallback\")){"
+      "    uint16_t hf[64], hl[64], hr[128], ho1[128], ho2[128]; float hw[32], hb[32];"
+      "    for(int i=0;i<64;i++){ hf[i]=f2bf(0.25f*sinf((float)i+1.0f)); hl[i]=f2bf(-0.3f*cosf((float)i+0.5f)); }"
+      "    for(int i=0;i<128;i++){ hr[i]=f2bf(0.2f*sinf(0.7f*(float)i)); }"
+      "    for(int i=0;i<32;i++){ hw[i]=0.9f+0.01f*(float)i; hb[i]=-0.1f+0.005f*(float)i; }"
+      "    cuH2D(pf, hf, sizeof(hf)); cuH2D(pl, hl, sizeof(hl)); cuH2D(pr, hr, sizeof(hr));"
+      "    cuH2D(pw, hw, sizeof(hw)); cuH2D(pb, hb, sizeof(hb));"
+      "    void *a1[21]={&pf,&l_f,&pl,&l_l,&pr,&l_r,&pw,&l_d,&pb,&l_d,&po,&l_r,&pm,&l_m,&ps,&l_m,&B,&Nf,&Nl,&D,&eps};"
+      "    if(cuLaunch(fn,4,1,1,256,1,1,0,NULL,a1,NULL)||cuSync()){fprintf(stderr,\"aligned launch failed\\n\"); return 1;}"
+      "    cuD2H(ho1, po, sizeof(ho1));"
+      "    uint64_t pf2 = pf + 2; cuH2D(pf2, hf, sizeof(hf));"
+      "    void *a2[21]={&pf2,&l_f,&pl,&l_l,&pr,&l_r,&pw,&l_d,&pb,&l_d,&po,&l_r,&pm,&l_m,&ps,&l_m,&B,&Nf,&Nl,&D,&eps};"
+      "    if(cuLaunch(fn,4,1,1,256,1,1,0,NULL,a2,NULL)||cuSync()){fprintf(stderr,\"+2B fallback launch failed\\n\"); return 1;}"
+      "    cuD2H(ho2, po, sizeof(ho2));"
+      "    double max_err=0.0, max_diff=0.0;"
+      "    for(uint32_t b=0;b<B;b++) for(uint32_t n=0;n<Nf+Nl;n++){"
+      "      double row[32], mean=0.0, var=0.0;"
+      "      for(uint32_t d=0;d<D;d++){"
+      "        double s = (n<Nf) ? (double)bf2f(hf[b*D+d]) : (double)bf2f(hl[b*D+d]);"
+      "        row[d] = s + (double)bf2f(hr[(b*2+n)*D+d]); mean += row[d];"
+      "      }"
+      "      mean /= (double)D; for(uint32_t d=0;d<D;d++){ double t=row[d]-mean; var += t*t; }"
+      "      double rstd = 1.0 / sqrt(var/(double)D + (double)eps);"
+      "      for(uint32_t d=0;d<D;d++){"
+      "        double ref = (row[d]-mean)*rstd*(double)hw[d] + (double)hb[d];"
+      "        double v2 = (double)bf2f(ho2[(b*2+n)*D+d]), v1 = (double)bf2f(ho1[(b*2+n)*D+d]);"
+      "        double e = fabs(v2 - ref), df = fabs(v2 - v1);"
+      "        if(e > max_err) max_err = e; if(df > max_diff) max_diff = df;"
+      "      }"
+      "    }"
+      "    if(!(max_err < 1.5e-2) || !(max_diff < 1e-6)){ fprintf(stderr,\"fallback parity fail err=%g diff=%g\\n\",max_err,max_diff); return 1; }"
+      "    printf(\"[OK] +2B misaligned bf16 scalar fallback parity: max_err=%.4g max_diff=%.4g\\n\", max_err, max_diff);"
+      "    return 0;"
+      "  }"
+      "  uint64_t pbad = (!strcmp(mode,\"trap-odd1\")) ? (pf + 1) : pf;"
+      "  unsigned bx = (!strcmp(mode,\"trap-bx128\")) ? 128 : 256;"
+      "  void *ab[21]={&pbad,&l_f,&pl,&l_l,&pr,&l_r,&pw,&l_d,&pb,&l_d,&po,&l_r,&pm,&l_m,&ps,&l_m,&B,&Nf,&Nl,&D,&eps};"
+      "  int rc = cuLaunch(fn, 4,1,1, bx,1,1, 0, NULL, ab, NULL); int src = cuSync();"
+      "  if(rc == 0 && src != 719){ fprintf(stderr,\"%s expected 719, got rc=%d sync=%d\\n\", mode, rc, src); return 1; }"
+      "  printf(\"[OK] driver %s trapped (719)\\n\", mode);"
+      "  return 0;"
+      "}")
+    "\n"))
+
+;; Runs direct CUDA driver probes in a private temp dir (+2B scalar fallback FP64 parity, +1B odd trap, blockDim=128 trap).
+(def- test-driver-probes! ((dir str)) -> bool (!io !fs !exec !try)
+  (let ((cc (sh/which "cc")))
+    (if (null cc)
+      (progn (print "[SKIP] Gate 2d: cc not found for direct CUDA driver probes") t)
+      (let* ((_w1 (write-file (sh/path-join dir "crl_bf16.ptx") (wk/wukong-concat-res-ln-ptx 'bf16)))
+             (_w2 (write-file (sh/path-join dir "crl_f32.ptx") (wk/wukong-concat-res-ln-ptx 'f32)))
+             (src (sh/path-join dir "wk_drv_probe.c"))
+             (bin (sh/path-join dir "wk_drv_probe"))
+             (_wc (write-file src (driver-probe-c)))
+             (rc (sh/exec-cmd (list cc "-O2" src "-o" bin "-ldl" "-lm") ""))
+             (_cb (check (cat "compile wk_drv_probe: " (at rc 2)) (fx= (at rc 0) 0)))
+             (r1 (sh/exec-cmd (list bin dir "align-fallback") ""))
+             (_c1 (check (cat "driver align-fallback: " (at r1 2)) (fx= (at r1 0) 0)))
+             (r2 (sh/exec-cmd (list bin dir "trap-odd1") ""))
+             (_c2 (check (cat "driver trap-odd1: " (at r2 2)) (fx= (at r2 0) 0)))
+             (r3 (sh/exec-cmd (list bin dir "trap-bx128") ""))
+             (_c3 (check (cat "driver trap-bx128: " (at r3 2)) (fx= (at r3 0) 0))))
+        (print "[PASS] Gate 2d: direct CUDA driver probes (+2B bf16 scalar-fallback FP64 parity, +1B odd trap, blockDim.x=128 trap)")
+        t))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 3: compute-sanitizer (memcheck + racecheck + initcheck)
+;; ---------------------------------------------------------------------------
+
+;; Runs odd + aligned L=1 & L=2 training plans under compute-sanitizer.
+(def- sanitize-work! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (ok "no-tf32" (rt/rt-set-tf32 sess nil))
+  (test-train-cell! sess "san-odd-f32" (wk/make-wukongcfg 'f32 'silu 5 7 13 3 4 3 1 1e-5) 31)
+  (test-train-cell! sess "san-aln-bf16-L2" (wk/make-wukongcfg 'bf16 'relu 8 8 32 4 4 4 2 1e-5) 32)
+  t)
+
+;; Runs sanitize-work! under compute-sanitizer --tool <tool> with ALIEN_ML_PLAN_CGRAPH=1.
+(def- sanitize-tool! ((dir str) (bin str) (cs str) (tool str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((log (sh/path-join dir (cat tool ".log")))
+         (path (sh/path-join dir (cat "cuda-" tool)))
+         (_w (check (cat "write " tool " launcher")
+                    (sh/write-atomic path (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\nexec '" cs
+                                               "' --tool " tool " --log-file '" log "' '"
+                                               (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448)))
+         (sess (ok (cat tool " daemon") (rt/rt-start path "cuda")))
+         (_b (check (cat "compute-sanitizer " tool " backend==cuda") (equal (rt/rtsession-backend sess) "cuda")))
+         (_r (sanitize-work! sess))
+         (_s (rt/rt-stop sess))
+         (txt (read-file log)))
+    (check (cat "compute-sanitizer " tool ": " txt)
+           (if (equal tool "racecheck")
+             (s/contains txt "RACECHECK SUMMARY: 0 hazards")
+             (s/contains txt "ERROR SUMMARY: 0 errors")))
+    (print (cat "[PASS] Gate 3: compute-sanitizer --tool " tool " clean (0 errors/hazards)"))
+    t))
+
+;; Opt-in Gate 3 (ALIEN_CR17_SANITIZE=1).
+(def- gate3! ((dir str) (bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((p0 (sh/which "compute-sanitizer"))
+         (cs (cond ((not (null p0)) p0)
+                   ((sh/exec-p "/usr/local/cuda-12.8/bin/compute-sanitizer") "/usr/local/cuda-12.8/bin/compute-sanitizer")
+                   ((sh/exec-p "/usr/local/cuda/bin/compute-sanitizer") "/usr/local/cuda/bin/compute-sanitizer")
+                   (t ""))))
+    (cond ((not (equal (sh/getenv-or "ALIEN_CR17_SANITIZE" "") "1"))
+           (print "[SKIP] Gate 3: compute-sanitizer (set ALIEN_CR17_SANITIZE=1)"))
+          ((equal cs "") (print "[SKIP] Gate 3: compute-sanitizer not found"))
+          (t (sanitize-tool! dir bin cs "memcheck")
+             (sanitize-tool! dir bin cs "racecheck")
+             (sanitize-tool! dir bin cs "initcheck")))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; True when CUDA is explicitly disabled via CUDA_VISIBLE_DEVICES="".
+(def- cuda-masked-p () -> bool (!fs-ro !exec !try)
+  (let ((cvd (sh/getenv "CUDA_VISIBLE_DEVICES")))
+    (and (stringp cvd) (equal cvd ""))))
+
+;; Returns ALIEN_ML_RT_BIN or builds the source-fingerprinted daemon.
+(def- daemon-bin () -> str (!io !fs !fs-ro !exec !try)
+  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (if (equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)) bin)))
+
+;; Writes a launcher wrapper enabling CUDA Graph plan replay.
+(def- cg-launcher! ((dir str) (bin str)) -> str (!fs !try)
+  (let ((path (sh/path-join dir "cuda-cg-daemon")))
+    (check "write launcher"
+           (sh/write-atomic path (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\nexec '"
+                                      (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448))
+    path))
+
+;; Main test entrypoint.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((dir (sh/mktemp-dir "alien-cr17-w2"))
+         (_g1a (gate1a-caps!))
+         (_g1b (gate1b-fail-closed!))
+         (_g1c (gate1c-ptxas! dir)))
+    (if (and (cuda-masked-p) (not (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")))
+      (print "[SKIP] Gate 2 / 3: CUDA_VISIBLE_DEVICES is empty")
+      (let* ((bin (daemon-bin))
+             (launcher (cg-launcher! dir bin))
+             (gpu-r (rt/rt-start launcher "cuda")))
+        (if (or (not (eq (car gpu-r) 'ok)) (not (equal (rt/rtsession-backend (cdr gpu-r)) "cuda")))
+          (if (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")
+            (error (cat "ALIEN_ML_REQUIRE_CUDA=1 but CUDA failed: " (format-sexp gpu-r)))
+            (print "[SKIP] Gate 2 / 3: CUDA backend unavailable"))
+          (let ((sess (cdr gpu-r)))
+            (ok "no-tf32" (rt/rt-set-tf32 sess nil))
+            (test-parity-suite! sess)
+            (test-relu-nan! sess)
+            (test-aba-replay! sess)
+            (rt/rt-stop sess)
+            (test-traps! launcher)
+            (test-driver-probes! dir)
+            (gate3! dir bin)))))
+    (sh/rm-rf dir)
+    (print "M13_CR17_WUKONG_FM_FUSED_PASS")
+    0))

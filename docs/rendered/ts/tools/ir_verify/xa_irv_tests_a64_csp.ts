@@ -1,0 +1,1308 @@
+// [Alien pure view (ts) | 45 fns, 0 structs | 3 effectful]
+// integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
+// mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+// Alien semantics helpers used below
+const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
+const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a: any, b: any): any { // equal: structural; returns true or null
+  if (a === b) return true;
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+  }
+  return null;
+}
+function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out: number[] = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0)!;
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_idx(i: any): number { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_at(v: any, i: any): any { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_int(x: any): any { // int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; "12abc" -> 12, "abc" -> 0)
+  if (typeof x === "bigint") return x;
+  if (typeof x === "number") { if (!Number.isFinite(x)) throw new RangeError("int of a non-finite float"); return BigInt(Math.trunc(x)); }
+  if (typeof x === "string") { const m = /^[ \t\n\r]*([+-]?[0-9]+)/.exec(x); return m ? BigInt(m[1]) : 0n; }
+  throw new TypeError("int: unsupported operand");
+}
+const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
+
+/** Build a `-v2` AArch64 MIR dump of one entry `(fname ngc 80 t insts nil ev)` without AIR-L. */
+// local
+function xavA64CspV2(fname: string, ngc: bigint, insts: readonly unknown[], ev: unknown): readonly unknown[] {
+  return [sym("xa-air-a64-mir-dump-v2"), "a64-test", null, null, [[fname, ngc, 80n, true, insts, null, ev]]];
+}
+
+/** `(IDX ORIGIN SP)` records of every call of `v` from `i`, re-derived by xav-a64-csp-origin. */
+// local
+function xavA64CspTCalls(v: readonly unknown[], i: bigint, acc: readonly unknown[]): readonly unknown[] {
+  if ((i >= al_len(v))) {
+    return reverse(acc);
+  } else if (al_truthy(member(head(al_at(v, i)), [sym("bl"), sym("blr")]))) {
+    const o = xavA64CspOrigin(v, i, al_len(v));
+    return xavA64CspTCalls(v, al_wrap((i + 1n)), cons([i, head(parseLisp(head(o))), tail(o)], acc));
+  } else {
+    return xavA64CspTCalls(v, al_wrap((i + 1n)), acc);
+  }
+}
+
+/** Evidence element of machine-only `insts` re-derived with the verifier's own rules (empty binding, no site). */
+export function xavA64CspTEv(insts: readonly unknown[]): readonly unknown[] {
+  const v = vec(...insts);
+  const fr = xavA64CspFrame(v);
+  return [
+    sym("ev"),
+    1n,
+    [
+      sym("csp-v1"),
+      head(fr),
+      tail(fr),
+      [sym("imap")],
+      [sym("def")],
+      [sym("use")],
+      cons(sym("calls"), xavA64CspTCalls(v, 0n, null))
+    ]
+  ];
+}
+
+/** `-v2` dump of `insts` with its derived evidence. */
+// local
+function xavA64CspTDump(fname: string, ngc: bigint, insts: readonly unknown[]): readonly unknown[] {
+  return xavA64CspV2(fname, ngc, insts, xavA64CspTEv(insts));
+}
+
+/** `xs` with the first element equal to `old` replaced by the elements of `new` (none: deleted). */
+// local
+function xavA64CspSubst(xs: readonly unknown[], old: unknown, new_: readonly unknown[]): readonly unknown[] {
+  return xavA64CspSubstAcc(xs, old, new_, null);
+}
+
+/** Tail loop of xav-a64-csp-subst with the passed prefix reversed on `acc`. */
+// local
+function xavA64CspSubstAcc(xs: readonly unknown[], old: unknown, new_: readonly unknown[], acc: readonly unknown[]): readonly unknown[] {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else if (al_equal(head(xs), old)) {
+    return append(reverse(acc), append(new_, tail(xs)));
+  } else {
+    return xavA64CspSubstAcc(tail(xs), old, new_, cons(head(xs), acc));
+  }
+}
+
+/** `ev` (an `(ev 1 (csp-v1 ...))` element) with its csp-v1 section transformed by `f`. */
+// local
+function xavA64CspMapSec(ev: readonly unknown[], f: ((a0: readonly unknown[]) => readonly unknown[])): readonly unknown[] {
+  return [sym("ev"), 1n, f(nth(2n, ev))];
+}
+
+/** `trap user` fixture: two staged arguments, `bl rt_b_error`, the stage scrub and the forwarding epilogue. */
+// local
+function xavA64CspFTrapu(fname: string): readonly unknown[] {
+  return append(
+    [[sym("lbl"), fname]],
+    [
+      [sym("ldr-x"), 16n, 28n, 504n],
+      [sym("cmp-sp"), 31n, 16n],
+      [sym("bcond"), "ls", "rt_sb_stack_err"],
+      [sym("stp-pre"), 29n, 30n, 31n, -2n],
+      [sym("mov-rr"), 29n, 31n],
+      [sym("sub-i"), 31n, 31n, 48n],
+      [sym("movz"), 16n, 5n, 0n],
+      [sym("movz"), 17n, 7n, 0n],
+      [sym("stp-off"), 17n, 16n, 29n, -2n],
+      [sym("stp-off"), 17n, 17n, 29n, -4n],
+      [sym("stp-off"), 17n, 17n, 29n, -6n],
+      [sym("cmp-i"), 0n, 0n],
+      [sym("bcond"), "le", 7n],
+      [sym("str-x"), 31n, 28n, 224n],
+      [sym("mov-rr"), 31n, 29n],
+      [sym("ldp-post"), 29n, 30n, 31n, 2n],
+      [sym("ret")],
+      [sym("lbl"), 7n],
+      [sym("adr-lbl-add"), 2n, "xstr_9", 2n],
+      [sym("stp-off"), 2n, 0n, 29n, -5n],
+      [sym("stur-x"), 1n, 29n, -24n],
+      [sym("movz"), 0n, 3n, 0n],
+      [sym("sub-i"), 1n, 29n, 40n],
+      [sym("bl"), "rt_b_error"],
+      [sym("movz"), 16n, 7n, 0n],
+      [sym("stp-off"), 16n, 16n, 29n, -4n],
+      [sym("stur-x"), 16n, 29n, -40n],
+      [sym("ldr-x"), 16n, 28n, 224n],
+      [sym("cmp-r"), 16n, 29n],
+      [sym("bcond"), "ne", 10n],
+      [sym("ldr-x"), 16n, 29n, 0n],
+      [sym("str-x"), 16n, 28n, 224n],
+      [sym("lbl"), 10n],
+      [sym("mov-rr"), 31n, 29n],
+      [sym("ldp-post"), 29n, 30n, 31n, 2n],
+      [sym("ret")]
+    ]
+  );
+}
+
+/** Divide fixture: the hot `sdiv` / `msub` remainder with frameless `rt_div_zero` noreturn trap pads. */
+// local
+function xavA64CspFDiv(fname: string): readonly unknown[] {
+  return append(
+    [[sym("lbl"), fname]],
+    [
+      [sym("ldr-x"), 16n, 28n, 504n],
+      [sym("cmp-sp"), 31n, 16n],
+      [sym("bcond"), "ls", "rt_sb_stack_err"],
+      [sym("cbz"), 1n, 13n],
+      [sym("sbfm"), 0n, 0n, 3n, 63n],
+      [sym("sbfm"), 2n, 1n, 3n, 63n],
+      [sym("cbz"), 2n, 16n],
+      [sym("sdiv"), 3n, 0n, 2n],
+      [sym("msub"), 0n, 3n, 2n, 0n],
+      [sym("ubfm"), 0n, 0n, 61n, 60n],
+      [sym("str-x"), 31n, 28n, 224n],
+      [sym("ret")],
+      [sym("lbl"), 13n],
+      [sym("stp-pre"), 29n, 30n, 31n, -2n],
+      [sym("mov-rr"), 29n, 31n],
+      [sym("bl"), "rt_div_zero"],
+      [sym("brk"), 0n],
+      [sym("lbl"), 16n],
+      [sym("stp-pre"), 29n, 30n, 31n, -2n],
+      [sym("mov-rr"), 29n, 31n],
+      [sym("bl"), "rt_div_zero"],
+      [sym("brk"), 0n]
+    ]
+  );
+}
+
+/** The trap-user fixture with `ins` inserted after its counted prologue (before `(cmp-i 0 0)`). */
+// local
+function xavA64CspFBody(fname: string, ins: readonly unknown[]): readonly unknown[] {
+  return xavA64CspSubst(xavA64CspFTrapu(fname), [sym("cmp-i"), 0n, 0n], append(ins, [[sym("cmp-i"), 0n, 0n]]));
+}
+
+/** The trap-user fixture with an explicit, continuing `rt_b_error` call followed by `ins`. */
+// local
+function xavA64CspFCall(fname: string, ins: readonly unknown[]): readonly unknown[] {
+  return xavA64CspSubst(xavA64CspFTrapu(fname), [sym("movz"), 16n, 7n, 0n], append(ins, [[sym("movz"), 0n, 7n, 0n], [sym("movz"), 16n, 7n, 0n]]));
+}
+
+/** Positive machine-only csp-v1 fixtures. */
+// local
+function xavA64CspPosCases(): readonly unknown[] {
+  return [
+    ["a64-csp-pos-trap-user", null, xavA64CspTDump("xfn_csp3", 5n, xavA64CspFTrapu("xfn_csp3"))],
+    [
+      "a64-csp-pos-trap-user-far-scrub",
+      null,
+      xavA64CspTDump("xfn_csp3f", 5n, xavA64CspSubst(xavA64CspFTrapu("xfn_csp3f"), [sym("stur-x"), 16n, 29n, -40n], [[sym("sub-i"), 17n, 29n, 40n], [sym("str-x"), 16n, 17n, 0n]]))
+    ],
+    ["a64-csp-pos-div-trap", null, xavA64CspTDump("xfn_csp4", 0n, xavA64CspFDiv("xfn_csp4"))],
+    [
+      "a64-csp-pos-x16-across-lbl",
+      null,
+      xavA64CspTDump("xfn_csp7", 5n, xavA64CspFBody("xfn_csp7", [[sym("movz"), 16n, 9n, 0n], [sym("lbl"), 98n], [sym("mov-rr"), 3n, 16n]]))
+    ],
+    [
+      "a64-csp-pos-frame-store",
+      null,
+      xavA64CspTDump("xfn_csp6", 5n, xavA64CspFBody("xfn_csp6", [[sym("sub-i"), 8n, 29n, 24n], [sym("stur-x"), 0n, 8n, 0n]]))
+    ],
+    [
+      "a64-csp-pos-air-rt-b-error",
+      null,
+      xavA64CspTDump("xfn_csp5", 5n, xavA64CspFCall("xfn_csp5", null))
+    ]
+  ];
+}
+
+/** Machine-fault negative with re-derived evidence (`want` the rejecting rule's message). */
+// local
+function xavA64CspMfault(nm: string, ngc: bigint, insts: readonly unknown[], want: string): readonly unknown[] {
+  return [nm, null, xavA64CspTDump("xfn_cspm", ngc, insts), want];
+}
+
+/** Negative machine-only fixtures: evidence shape, frame and prologue footprint stores (A-CSP-4). */
+// local
+function xavA64NegCspCasesA(): readonly unknown[] {
+  const f = xavA64CspFTrapu("xfn_cspn");
+  const ev = xavA64CspTEv(f);
+  const fm = xavA64CspFTrapu("xfn_cspm");
+  const pro = ((ins: readonly unknown[]): readonly unknown[] => {
+    return xavA64CspSubst(fm, [sym("stp-off"), 17n, 17n, 29n, -6n], cons([sym("stp-off"), 17n, 17n, 29n, -6n], ins));
+  });
+  return [
+    [
+      "a64-csp-neg-no-ev",
+      null,
+      [sym("xa-air-a64-mir-dump-v2"), "a64-test", null, null, [["xfn_cspn", 5n, 80n, true, f, null]]],
+      "lacks its (ev 1"
+    ],
+    [
+      "a64-csp-neg-no-csp-sec",
+      null,
+      xavA64CspV2("xfn_cspn", 5n, f, [sym("ev"), 1n, [sym("tier2-v1")]]),
+      "lacks its (csp-v1"
+    ],
+    [
+      "a64-csp-neg-unknown-sec",
+      null,
+      xavA64CspV2("xfn_cspn", 5n, f, append(ev, [[sym("bogus-v9")]])),
+      "unknown evidence section"
+    ],
+    [
+      "a64-csp-neg-imap-claim",
+      null,
+      xavA64CspV2("xfn_cspn", 5n, f, xavA64CspMapSec(ev, ((s: readonly unknown[]): readonly unknown[] => {
+        return xavA64CspSubst(s, [sym("imap")], [[sym("imap"), [sym("fn"), "f"], [0n, 0n, sym("main"), 0n, 1n]]]);
+      }))),
+      "bindings in a dump without AIR-L"
+    ],
+    [
+      "a64-csp-neg-site-no-air",
+      null,
+      xavA64CspV2("xfn_cspn", 5n, f, xavA64CspMapSec(ev, ((s: readonly unknown[]): readonly unknown[] => {
+        return append(s, [[sym("site"), 24n, [sym("plan")]]]);
+      }))),
+      "site record on a noreturn trap call"
+    ],
+    [
+      "a64-csp-neg-use-claim",
+      null,
+      xavA64CspV2("xfn_cspn", 5n, f, xavA64CspMapSec(ev, ((s: readonly unknown[]): readonly unknown[] => {
+        return xavA64CspSubst(s, [sym("use")], [[sym("use"), [sym("x")]]]);
+      }))),
+      "malformed (csp-v1"
+    ],
+    [
+      "a64-csp-neg-delete-call",
+      null,
+      xavA64CspV2("xfn_cspn", 5n, f, xavA64CspMapSec(ev, ((s: readonly unknown[]): readonly unknown[] => {
+        return xavA64CspSubst(s, nth(6n, s), [[sym("calls")]]);
+      }))),
+      "has no call record"
+    ],
+    [
+      "a64-csp-neg-pend",
+      null,
+      xavA64CspV2("xfn_cspn", 5n, f, xavA64CspMapSec(ev, ((s: readonly unknown[]): readonly unknown[] => {
+        return cons(nth(0n, s), cons(nth(1n, s), cons(3n, xavA64CspDropN(s, 3n))));
+      }))),
+      "differs from the prologue"
+    ],
+    [
+      "a64-csp-neg-ngc",
+      null,
+      xavA64CspV2("xfn_cspn", 4n, f, ev),
+      "differs from the entry's counted slots"
+    ],
+    xavA64CspMfault("a64-csp-neg-pro-stur-d", 5n, pro([[sym("stur-d"), 8n, 29n, -24n]]), "raw, FP or non-root word"),
+    xavA64CspMfault("a64-csp-neg-pro-stp-d", 5n, pro([[sym("stp-d-off"), 8n, 9n, 29n, -4n]]), "raw, FP or non-root word"),
+    xavA64CspMfault("a64-csp-neg-pro-x23", 5n, pro([[sym("stur-x"), 23n, 29n, -24n]]), "raw, FP or non-root word"),
+    xavA64CspMfault("a64-csp-neg-pro-xzr", 5n, pro([[sym("stur-x"), 31n, 29n, -48n]]), "raw, FP or non-root word"),
+    xavA64CspMfault("a64-csp-neg-prologue-count", 5n, xavA64CspSubst(fm, [sym("movz"), 16n, 5n, 0n], [[sym("movz"), 16n, 2n, 0n]]), "differs from the entry's counted slots")
+  ];
+}
+
+/**
+ * Negative machine-only fixtures: body stores through x29-derived registers, the count header, raw words in GC slots
+ * and clobbered scratch reads (A-CSP-4/6).
+ */
+// local
+function xavA64NegCspCasesB(): readonly unknown[] {
+  const bd = ((ins: readonly unknown[]): readonly unknown[] => {
+    return xavA64CspFBody("xfn_cspm", ins);
+  });
+  return [
+    xavA64CspMfault("a64-csp-neg-str-d-top", 5n, bd([[sym("stur-d"), 0n, 29n, -16n]]), "into the GC slot footprint"),
+    xavA64CspMfault("a64-csp-neg-str-d-bottom", 5n, bd([[sym("stur-d"), 0n, 29n, -48n]]), "into the GC slot footprint"),
+    xavA64CspMfault("a64-csp-neg-str-w-slot", 5n, bd([[sym("stur-w"), 3n, 29n, -40n]]), "into the GC slot footprint"),
+    xavA64CspMfault("a64-csp-neg-hdr-store", 5n, bd([[sym("stur-x"), 2n, 29n, -8n]]), "store to the count header"),
+    xavA64CspMfault("a64-csp-neg-mov-x29-d", 5n, bd([[sym("mov-rr"), 8n, 29n], [sym("stur-d"), 0n, 8n, -16n]]), "into the GC slot footprint"),
+    xavA64CspMfault("a64-csp-neg-sub-i-x29-d", 5n, bd([[sym("sub-i"), 8n, 29n, 16n], [sym("stur-d"), 0n, 8n, 0n]]), "into the GC slot footprint"),
+    xavA64CspMfault("a64-csp-neg-sub-r-hdr", 5n, bd([[sym("movz"), 17n, 8n, 0n], [sym("sub-r"), 17n, 29n, 17n], [sym("stur-x"), 0n, 17n, 0n]]), "store to the count header"),
+    xavA64CspMfault("a64-csp-neg-sub-i12-slot", 5n, bd([[sym("sub-i12"), 17n, 29n, 1n], [sym("add-i"), 17n, 17n, 4080n], [sym("stur-d"), 0n, 17n, 0n]]), "into the GC slot footprint"),
+    xavA64CspMfault("a64-csp-neg-sub-r-unknown", 5n, bd([[sym("sub-r"), 17n, 29n, 9n], [sym("stur-x"), 0n, 17n, 0n]]), "unknown-offset"),
+    xavA64CspMfault("a64-csp-neg-clob-into-slot", 5n, xavA64CspFCall("xfn_cspm", [[sym("stur-x"), 9n, 29n, -24n]]), "a clobbered register"),
+    xavA64CspMfault("a64-csp-neg-x16-after-call", 5n, xavA64CspFCall("xfn_cspm", [[sym("mov-rr"), 3n, 16n]]), "x16 read after a call"),
+    xavA64CspMfault("a64-csp-neg-x16-fallthrough-lbl", 5n, xavA64CspFCall("xfn_cspm", [[sym("lbl"), 99n], [sym("mov-rr"), 3n, 16n]]), "x16 read after a call"),
+    xavA64CspMfault("a64-csp-neg-x9-after-call", 5n, xavA64CspFCall("xfn_cspm", [[sym("mov-rr"), 3n, 9n]]), "x9 read after a call")
+  ];
+}
+
+/** Negatives over the trap fixtures: forwarding-trap and noreturn-trap origins must match their machine shapes. */
+// local
+function xavA64NegCspCasesC(): readonly unknown[] {
+  const tu = xavA64CspFTrapu("xfn_cspt");
+  const dv = xavA64CspFDiv("xfn_cspt");
+  const evTu = xavA64CspTEv(tu);
+  const evDv = xavA64CspTEv(dv);
+  const ab = xavA64CspFCall("xfn_cspt", null);
+  const cs = ((ev: readonly unknown[], c: readonly unknown[]): readonly unknown[] => {
+    return xavA64CspMapSec(ev, ((s: readonly unknown[]): readonly unknown[] => {
+      return xavA64CspSubst(s, nth(6n, s), c);
+    }));
+  });
+  return [
+    [
+      "a64-csp-neg-trap-user-as-trap",
+      null,
+      xavA64CspV2("xfn_cspt", 5n, tu, cs(evTu, [[sym("calls"), [24n, [sym("rt"), sym("trap")], 0n]]])),
+      "does not match its machine shape"
+    ],
+    [
+      "a64-csp-neg-trap-user-brk",
+      null,
+      xavA64CspV2("xfn_cspt", 5n, xavA64CspSubst(tu, [sym("movz"), 16n, 7n, 0n], [[sym("brk"), 0n], [sym("movz"), 16n, 7n, 0n]]), evTu),
+      "does not match its machine shape"
+    ],
+    [
+      "a64-csp-neg-trap-user-no-ret",
+      null,
+      xavA64CspV2("xfn_cspt", 5n, xavA64CspSubst(tu, [sym("lbl"), 10n], [[sym("lbl"), 10n], [sym("b"), 10n]]), evTu),
+      "does not match its machine shape"
+    ],
+    [
+      "a64-csp-neg-trap-user-bne-target",
+      null,
+      xavA64CspV2("xfn_cspt", 5n, xavA64CspSubst(xavA64CspSubst(tu, [sym("bcond"), "ne", 10n], [[sym("bcond"), "ne", 11n]]), [sym("lbl"), 10n], [[sym("lbl"), 10n], [sym("lbl"), 11n]]), evTu),
+      "does not match its machine shape"
+    ],
+    [
+      "a64-csp-neg-trap-user-no-forward",
+      null,
+      xavA64CspV2("xfn_cspt", 5n, xavA64CspSubst(tu, [sym("str-x"), 16n, 28n, 224n], [[sym("nop")]]), evTu),
+      "does not match its machine shape"
+    ],
+    [
+      "a64-csp-neg-air-rt-b-error-as-trap-user",
+      null,
+      xavA64CspV2("xfn_cspt", 5n, ab, cs(xavA64CspTEv(ab), [[sym("calls"), [24n, [sym("rt"), sym("trap-user")], 0n]]])),
+      "does not match its machine shape"
+    ],
+    [
+      "a64-csp-neg-div-trap-as-call",
+      null,
+      xavA64CspV2("xfn_cspt", 0n, dv, cs(evDv, [[sym("calls"), [16n, [sym("call"), "rt_div_zero"], 1n], [21n, [sym("rt"), sym("trap")], 0n]]])),
+      "does not match its machine shape"
+    ],
+    [
+      "a64-csp-neg-div-trap-as-trap-user",
+      null,
+      xavA64CspV2("xfn_cspt", 0n, dv, cs(evDv, [[sym("calls"), [16n, [sym("rt"), sym("trap-user")], 0n], [21n, [sym("rt"), sym("trap")], 0n]]])),
+      "does not match its machine shape"
+    ],
+    [
+      "a64-csp-neg-sp-bit",
+      null,
+      xavA64CspV2("xfn_cspt", 5n, ab, cs(xavA64CspTEv(ab), [[sym("calls"), [24n, [sym("call"), "rt_b_error"], 0n]]])),
+      "recorded safepoint bit"
+    ],
+    [
+      "a64-csp-neg-dup-call",
+      null,
+      xavA64CspV2("xfn_cspt", 5n, ab, cs(xavA64CspTEv(ab), [[sym("calls"), [24n, [sym("call"), "rt_b_error"], 1n], [24n, [sym("call"), "rt_b_error"], 1n]]])),
+      "duplicate call record"
+    ]
+  ];
+}
+
+/** Build an unprivileged AIR-bound AArch64 MIR dump with one function `fname` and instruction list `insts`. */
+// local
+function xavA64L2AirDump(fname: string, insts: readonly unknown[]): readonly unknown[] {
+  return [
+    sym("xa-air-a64-mir-dump-v2"),
+    "l2-neg",
+    null,
+    [
+      sym("air-module"),
+      sym("m"),
+      [
+        sym("func"),
+        stringToSymbol(fname),
+        [[sym("a"), sym("val")]],
+        sym("->"),
+        [sym("val")],
+        [sym("attrs"), sym("noguard")],
+        [sym("block"), sym("b0"), [[sym("a"), sym("val")]], [sym("ret"), sym("a")]]
+      ]
+    ],
+    [[fname, 0n, 16n, true, insts, null, [sym("ev"), 1n]]]
+  ];
+}
+
+/** L2-Opus (privileged D4a/system opcodes in unprivileged AArch64 AIR-bound MIR) and L1-Opus (large rt_alloc > 32768 B). */
+// local
+function xavA64NegL2Cases(): readonly unknown[] {
+  return [
+    [
+      "l2-neg-a64-unpriv-air-msr",
+      null,
+      xavA64L2AirDump("xfn_a64l2_1", [
+        [sym("lbl"), "xfn_a64l2_1"],
+        [sym("msr-sysreg"), 0n, 24345n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("ret")]
+      ]),
+      "xfn_a64l2_1@1: forbidden privileged/system instruction in unprivileged AIR-bound MIR: msr-sysreg"
+    ],
+    [
+      "l2-neg-a64-unpriv-air-dc-ivac",
+      null,
+      xavA64L2AirDump("xfn_a64l2_2", [[sym("lbl"), "xfn_a64l2_2"], [sym("dc-ivac"), 0n], [sym("movz"), 0n, 7n, 0n], [sym("ret")]]),
+      "xfn_a64l2_2@1: forbidden privileged/system instruction in unprivileged AIR-bound MIR: dc-ivac"
+    ],
+    [
+      "l2-neg-a64-unpriv-air-wfi-dead",
+      null,
+      xavA64L2AirDump("xfn_a64l2_3", [[sym("lbl"), "xfn_a64l2_3"], [sym("movz"), 0n, 7n, 0n], [sym("ret")], [sym("wfi")]]),
+      "xfn_a64l2_3@3: forbidden privileged/system instruction in unprivileged AIR-bound MIR: wfi"
+    ],
+    [
+      "l1-neg-a64-x27-large-rt-alloc",
+      null,
+      xavA64CspTDump("xfn_a64l1_1", 0n, [
+        [sym("lbl"), "xfn_a64l1_1"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 16n],
+        [sym("movz"), 0n, 16n, 1n],
+        [sym("bl"), "rt_alloc"],
+        [sym("add-i"), 27n, 0n, 8n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]),
+      "xfn_a64l1_1@6: unaligned or unchecked batch bump on x27 after rt_alloc"
+    ]
+  ];
+}
+
+/** All machine-only csp-v1 and L2-Opus AIR-bound negative fixtures. */
+// local
+function xavA64NegCspCases(): readonly unknown[] {
+  return append(
+    xavA64NegCspCasesA(),
+    append(xavA64NegCspCasesB(), append(xavA64NegCspCasesC(), xavA64NegL2Cases()))
+  );
+}
+
+/** `xs` without its first `k` elements. */
+// local
+function xavA64CspDropN(xs: readonly unknown[], k: bigint): readonly unknown[] {
+  if (((k <= 0n) || (xs === null))) {
+    return xs;
+  } else {
+    return xavA64CspDropN(tail(xs), al_wrap((k - 1n)));
+  }
+}
+
+/** Cold-call kernel compiled for the real-dump csp fixtures: `val` values live across cold `call.rt` slow paths. */
+// local
+function xavA64CspRealSrc(): string {
+  return ("(def walk (xs k acc big)\n" + "  (if (null xs) (list acc big k)\n" + "    (let* ((s (car xs)) (b2 (+ big (* big 3))) (k2 (+ k (len s))))\n" + "      (walk (cdr xs) k2 (+ acc (len s)) (if (> b2 100000000000000000000000000000) 7 b2)))))\n" + "(def main () !io (print (walk (list \"a\" \"bb\") 0 0 4611686018427387000)) 0)\n(main)\n");
+}
+
+/**
+ * Far-offset kernel: 48 `val` values live across a cold `rt_mul2` call, so its save slots lie below `x29 - 256`; `usemv`
+ * keeps two `val`s across the cold slow path of an argument and receives eight results of a branching `values` call.
+ */
+// local
+function xavA64CspFarSrc(): string {
+  return ("(def big (a b) (let* (" + xavA64CspFarBinds(0n, null) + " (s (+ b (* b 3)))) (list " + xavA64CspFarUses(0n, null) + " s)))\n" + "(def mv8 (a) (if (> a 5) (values a 1 2 3 4 5 6 7) (values 7 6 5 4 3 2 1 a)))\n" + "(def usemv (a b) (let* ((x (cons a b)) (y (cons b a)))\n" + "  (bind (p0 p1 p2 p3 p4 p5 p6 p7) (mv8 (+ a (* b 4611686018427387000))) (list x y p0 p7))))\n" + "(def main () !io (print (len (big 1 4611686018427387000))) (print (usemv 3 4)) 0)\n(main)\n");
+}
+
+/** Binding text `(v0 (cons a 0)) ...` of the far-offset kernel from `i` to 47. */
+// local
+function xavA64CspFarBinds(i: bigint, acc: readonly unknown[]): string {
+  if ((i >= 48n)) {
+    return bytesConcat(reverse(acc));
+  } else {
+    return xavA64CspFarBinds(al_wrap((i + 1n)), cons((" (v" + al_str(i) + " (cons a " + al_str(i) + "))"), acc));
+  }
+}
+
+/** Use text `v0 v1 ...` of the far-offset kernel from `i` to 47. */
+// local
+function xavA64CspFarUses(i: bigint, acc: readonly unknown[]): string {
+  if ((i >= 48n)) {
+    return bytesConcat(reverse(acc));
+  } else {
+    return xavA64CspFarUses(al_wrap((i + 1n)), cons((" v" + al_str(i)), acc));
+  }
+}
+
+/** `(e k (REG CLASS OFF))` of the first site of `fents` with a plan entry below `x29 - 256`, or nil. */
+// local
+function xavA64CspPickFar(fents: readonly unknown[], e: bigint): unknown {
+  if ((fents === null)) {
+    return null;
+  } else {
+    const hit = xavListFold(
+      ((acc: any, st: any): unknown => {
+        if ((!(acc === null))) {
+          return acc;
+        } else {
+          const p = xavListFold(
+            ((a: any, q: any): unknown => {
+              if (((a === null) && (nth(2n, q) < -256n))) {
+                return q;
+              } else {
+                return a;
+              }
+            }),
+            null,
+            tail(nth(2n, st))
+          );
+          if ((p === null)) {
+            return null;
+          } else {
+            return [e, nth(1n, st), p];
+          }
+        }
+      }),
+      null,
+      xavA64CspDropN(nth(2n, nth(6n, head(fents))), 7n)
+    );
+    if ((hit === null)) {
+      return xavA64CspPickFar(tail(fents), al_wrap((e + 1n)));
+    } else {
+      return hit;
+    }
+  }
+}
+
+/**
+ * Far-offset real-dump cases of dump `form`: `(pos negs)`; the negatives drop the far nil scrub of one save slot and
+ * reload one saved register from the neighbouring slot.
+ */
+// local
+function xavA64CspFarMuts(form: readonly unknown[], pick: readonly unknown[]): readonly unknown[] {
+  const e = nth(0n, pick);
+  const k = nth(1n, pick);
+  const ent = nth(2n, pick);
+  const v = vec(...(nth(4n, nth(e, nth(4n, form)))));
+  const r = xavA64CspRnum(nth(0n, ent));
+  const no = al_wrap((0n - nth(2n, ent)));
+  const ri = xavA64CspFind(v, al_wrap((k + 1n)), 1n, ((x: readonly unknown[]): boolean => {
+    return al_equal(x, [sym("sub-i"), r, 29n, no]);
+  }));
+  const sc = xavA64CspFind(v, al_wrap((k + 1n)), 1n, ((x: readonly unknown[]): boolean => {
+    return al_equal(x, [sym("sub-i"), 17n, 29n, no]);
+  }));
+  const insF = ((g: ((a0: readonly unknown[]) => readonly unknown[])): readonly unknown[] => {
+    return xavA64CspUpdEnt(form, e, ((x: readonly unknown[]): readonly unknown[] => {
+      return xavA64CspSetNth(x, 4n, g(nth(4n, x)));
+    }));
+  });
+  return [
+    [["a64-csp-real-pos-far", null, form]],
+    (
+      ((ri < 0n) || (sc < 0n))
+        ? [["a64-csp-real-far-shape", null, "far-offset kernel lacks its reload or scrub"]]
+        : [
+          [
+            "a64-csp-real-neg-far-drop-scrub",
+            insF(((xs: readonly unknown[]): readonly unknown[] => {
+              return xavA64CspSetNth(xavA64CspSetNth(xs, sc, [sym("nop")]), al_wrap((sc + 1n)), [sym("nop")]);
+            })),
+            "without a nil scrub"
+          ],
+          [
+            "a64-csp-real-neg-far-wrong-reload",
+            insF(((xs: readonly unknown[]): readonly unknown[] => {
+              return xavA64CspSetNth(xs, ri, [sym("sub-i"), r, 29n, al_wrap((no + 8n))]);
+            })),
+            "differs from the machine saves"
+          ]
+        ]
+    )
+  ];
+}
+
+/** `xs` with element `i` replaced by `x`. */
+// local
+function xavA64CspSetNth(xs: readonly unknown[], i: bigint, x: unknown): readonly unknown[] {
+  return xavA64CspSetNthAcc(xs, i, x, null);
+}
+
+/** Tail loop of xav-a64-csp-set-nth. */
+// local
+function xavA64CspSetNthAcc(xs: readonly unknown[], i: bigint, x: unknown, acc: readonly unknown[]): readonly unknown[] {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else if ((i === 0n)) {
+    return append(reverse(acc), cons(x, tail(xs)));
+  } else {
+    return xavA64CspSetNthAcc(tail(xs), al_wrap((i - 1n)), x, cons(head(xs), acc));
+  }
+}
+
+/** `xs` with `x` inserted before element `i`. */
+// local
+function xavA64CspInsNth(xs: readonly unknown[], i: bigint, x: unknown): readonly unknown[] {
+  return append(xavA64CspTakeN(xs, i), cons(x, xavA64CspDropN(xs, i)));
+}
+
+/** The first `k` elements of `xs`. */
+// local
+function xavA64CspTakeN(xs: readonly unknown[], k: bigint): readonly unknown[] {
+  if (((k <= 0n) || (xs === null))) {
+    return null;
+  } else {
+    return cons(head(xs), xavA64CspTakeN(tail(xs), al_wrap((k - 1n))));
+  }
+}
+
+/** Dump `form` with entry `e` transformed by `f`. */
+// local
+function xavA64CspUpdEnt(form: readonly unknown[], e: bigint, f: ((a0: readonly unknown[]) => readonly unknown[])): readonly unknown[] {
+  return xavA64CspSetNth(form, 4n, xavA64CspSetNth(nth(4n, form), e, f(nth(e, nth(4n, form)))));
+}
+
+/** Entry `fe` with its csp-v1 section transformed by `f`. */
+// local
+function xavA64CspUpdSec(fe: readonly unknown[], f: ((a0: readonly unknown[]) => readonly unknown[])): readonly unknown[] {
+  const ev = nth(6n, fe);
+  return xavA64CspSetNth(fe, 6n, xavA64CspSetNth(ev, 2n, f(nth(2n, ev))));
+}
+
+/** Index `x` shifted for an instruction inserted before index `j`. */
+// local
+function xavA64CspSh(x: unknown, j: bigint): unknown {
+  if ((al_truthy(fixnump(x)) && (x >= j))) {
+    return al_wrap((x + 1n));
+  } else {
+    return x;
+  }
+}
+
+/** csp-v1 section `s` with every machine index shifted for an instruction inserted before `j`. */
+// local
+function xavA64CspShiftSec(s: readonly unknown[], j: bigint): readonly unknown[] {
+  const im = nth(3n, s);
+  return append(
+    [
+      nth(0n, s),
+      nth(1n, s),
+      nth(2n, s),
+      cons(
+        sym("imap"),
+        cons(
+          nth(1n, im),
+          xavA64CspLmap(((r) => {
+            return [
+              nth(0n, r),
+              nth(1n, r),
+              nth(2n, r),
+              ((nth(3n, r) > j) ? al_wrap((nth(3n, r) + 1n)) : nth(3n, r)),
+              ((nth(4n, r) > j) ? al_wrap((nth(4n, r) + 1n)) : nth(4n, r))
+            ];
+          }), tail(tail(im)))
+        )
+      ),
+      cons(
+        sym("def"),
+        xavA64CspLmap(((d) => {
+          return [
+            nth(0n, d),
+            xavA64CspLmap(((a) => {
+              return [nth(0n, a), xavA64CspSh(nth(1n, a), j), nth(2n, a)];
+            }), nth(1n, d)),
+            nth(2n, d)
+          ];
+        }), tail(nth(4n, s)))
+      ),
+      nth(5n, s),
+      cons(
+        sym("calls"),
+        xavA64CspLmap(((r) => {
+          return cons(xavA64CspSh(nth(0n, r), j), tail(r));
+        }), tail(nth(6n, s)))
+      )
+    ],
+    xavA64CspLmap(((x) => {
+      return [sym("site"), xavA64CspSh(nth(1n, x), j), nth(2n, x)];
+    }), xavA64CspDropN(s, 7n))
+  );
+}
+
+/** Entry `fe` with `ins` inserted before instruction `j` and its evidence shifted. */
+// local
+function xavA64CspInsert(fe: readonly unknown[], j: bigint, ins: readonly unknown[]): readonly unknown[] {
+  return xavA64CspUpdSec(xavA64CspSetNth(fe, 4n, xavA64CspInsNth(nth(4n, fe), j, ins)), ((s: readonly unknown[]): readonly unknown[] => {
+    return xavA64CspShiftSec(s, j);
+  }));
+}
+
+/**
+ * `(e k ent)` of the first entry with a site on an AIR-origin call whose plan holds the one `val` entry `ent` (a
+ * single-register save, reload and scrub), or nil.
+ */
+// local
+function xavA64CspPickSite(fents: readonly unknown[], e: bigint): unknown {
+  if ((fents === null)) {
+    return null;
+  } else {
+    const s = nth(2n, nth(6n, head(fents)));
+    const calls = tail(nth(6n, s));
+    const hit = xavListFold(
+      ((acc: any, st: any): unknown => {
+        if (((!(acc === null)) || (tail(nth(2n, st)) === null) || pairp(tail(tail(nth(2n, st)))))) {
+          return acc;
+        } else {
+          const rec = xavListFold(
+            ((a: any, r: any): unknown => {
+              if (al_equal(nth(0n, r), nth(1n, st))) {
+                return r;
+              } else {
+                return a;
+              }
+            }),
+            null,
+            calls
+          );
+          if ((pairp(rec) && al_equal(xavA64CspHead(nth(1n, rec)), "air"))) {
+            return [e, nth(1n, st), head(tail(nth(2n, st)))];
+          } else {
+            return null;
+          }
+        }
+      }),
+      null,
+      xavA64CspDropN(s, 7n)
+    );
+    if ((hit === null)) {
+      return xavA64CspPickSite(tail(fents), al_wrap((e + 1n)));
+    } else {
+      return hit;
+    }
+  }
+}
+
+/** Index of the first instruction of `insts` from `i` satisfying `p`, or -1 (scanning toward `step`). */
+// local
+function xavA64CspFind(v: readonly unknown[], i: bigint, step: bigint, p: ((a0: readonly unknown[]) => boolean)): bigint {
+  if (((i < 0n) || (i >= al_len(v)))) {
+    return -1n;
+  } else if (al_truthy(p(al_at(v, i)))) {
+    return i;
+  } else {
+    return xavA64CspFind(v, al_wrap((i + step)), step, p);
+  }
+}
+
+/** `f` applied to every element of `xs`, in order. */
+// local
+function xavA64CspLmap(f: ((a0: unknown) => unknown), xs: unknown): readonly unknown[] {
+  return reverse(
+    xavListFold(
+      ((acc: readonly unknown[], x: any): readonly unknown[] => {
+        return cons(f(x), acc);
+      }),
+      null,
+      (pairp(xs) ? xs : null)
+    )
+  );
+}
+
+/** Register number of a plan register name ("x3" -> 3). */
+// local
+function xavA64CspRnum(s: string): bigint {
+  return al_int(al_sub(s, 1n, al_len(s)));
+}
+
+/**
+ * Real-dump mutations around the site `(e k (REG CLASS OFF))` of dump `form`: `(name dump want)` cases (nil when the
+ * machine shape a mutation needs is absent).
+ */
+// local
+function xavA64CspSiteMuts(form: readonly unknown[], pick: readonly unknown[]): readonly unknown[] {
+  const e = nth(0n, pick);
+  const k = nth(1n, pick);
+  const ent = nth(2n, pick);
+  const fe = nth(e, nth(4n, form));
+  const v = vec(...(nth(4n, fe)));
+  const r = xavA64CspRnum(nth(0n, ent));
+  const off = nth(2n, ent);
+  const si = xavA64CspFind(v, al_wrap((k - 1n)), -1n, ((x: readonly unknown[]): boolean => {
+    return al_equal(tail(x), [r, 29n, off]);
+  }));
+  const ri = xavA64CspFind(v, al_wrap((k + 1n)), 1n, ((x: readonly unknown[]): boolean => {
+    return (
+      al_truthy(member(head(x), [sym("ldur-x"), sym("ldr-x")]))
+        ? al_equal(tail(x), [r, 29n, off])
+        : null
+    );
+  }));
+  const sc = (
+    (ri < 0n)
+      ? -1n
+      : xavA64CspFind(v, al_wrap((ri + 1n)), 1n, ((x: readonly unknown[]): boolean => {
+        return al_equal(tail(x), [16n, 29n, off]);
+      }))
+  );
+  const secF = ((f: ((a0: readonly unknown[]) => readonly unknown[])): readonly unknown[] => {
+    return xavA64CspUpdEnt(form, e, ((x: readonly unknown[]): readonly unknown[] => {
+      return xavA64CspUpdSec(x, f);
+    }));
+  });
+  const insF = ((g: ((a0: readonly unknown[]) => readonly unknown[])): readonly unknown[] => {
+    return xavA64CspUpdEnt(form, e, ((x: readonly unknown[]): readonly unknown[] => {
+      return xavA64CspSetNth(x, 4n, g(nth(4n, x)));
+    }));
+  });
+  const nop3 = ((xs: readonly unknown[]): readonly unknown[] => {
+    return xavA64CspSetNth(xavA64CspSetNth(xavA64CspSetNth(xs, si, [sym("nop")]), ri, [sym("nop")]), sc, [sym("nop")]);
+  });
+  const noSite = ((s: readonly unknown[]): readonly unknown[] => {
+    return xavListFold(
+      ((a: readonly unknown[], x: any): readonly unknown[] => {
+        if ((pairp(x) && al_equal(xavA64CspHead(x), "site") && al_equal(nth(1n, x), k))) {
+          return a;
+        } else {
+          return append(a, [x]);
+        }
+      }),
+      null,
+      s
+    );
+  });
+  return append(
+    [
+      ["a64-csp-real-neg-delete-site", secF(noSite), "has no site record"],
+      [
+        "a64-csp-real-neg-sp-bit",
+        secF(((s: readonly unknown[]): readonly unknown[] => {
+          return xavA64CspSetNth(s, 6n, cons(
+            sym("calls"),
+            xavA64CspLmap(((c) => {
+              if (al_equal(nth(0n, c), k)) {
+                return [k, nth(1n, c), 0n];
+              } else {
+                return c;
+              }
+            }), tail(nth(6n, s)))
+          ));
+        })),
+        "recorded safepoint bit"
+      ],
+      [
+        "a64-csp-real-neg-relabel",
+        secF(((s: readonly unknown[]): readonly unknown[] => {
+          return xavA64CspSetNth(s, 6n, cons(
+            sym("calls"),
+            xavA64CspLmap(((c) => {
+              if (al_equal(nth(0n, c), k)) {
+                return [k, [sym("call"), nth(1n, al_at(v, k))], 1n];
+              } else {
+                return c;
+              }
+            }), tail(nth(6n, s)))
+          ));
+        })),
+        "carries the backend origin"
+      ],
+      [
+        "a64-csp-real-neg-plan-class",
+        secF(((s: readonly unknown[]): readonly unknown[] => {
+          return xavA64CspLmap(((x) => {
+            if ((pairp(x) && al_equal(xavA64CspHead(x), "site") && al_equal(nth(1n, x), k))) {
+              return [
+                sym("site"),
+                k,
+                cons(
+                  sym("plan"),
+                  xavA64CspLmap(((p) => {
+                    if (al_equal(p, ent)) {
+                      return [nth(0n, p), sym("raw"), nth(2n, p)];
+                    } else {
+                      return p;
+                    }
+                  }), tail(nth(2n, x)))
+                )
+              ];
+            } else {
+              return x;
+            }
+          }), s);
+        })),
+        "differs from the machine saves"
+      ],
+      [
+        "a64-csp-real-neg-plan-delete",
+        secF(((s: readonly unknown[]): readonly unknown[] => {
+          return xavA64CspLmap(((x) => {
+            if ((pairp(x) && al_equal(xavA64CspHead(x), "site") && al_equal(nth(1n, x), k))) {
+              return [
+                sym("site"),
+                k,
+                cons(
+                  sym("plan"),
+                  xavListFold(
+                    ((a: readonly unknown[], p: any): readonly unknown[] => {
+                      if (al_equal(p, ent)) {
+                        return a;
+                      } else {
+                        return append(a, [p]);
+                      }
+                    }),
+                    null,
+                    tail(nth(2n, x))
+                  )
+                )
+              ];
+            } else {
+              return x;
+            }
+          }), s);
+        })),
+        "differs from the machine saves"
+      ]
+    ],
+    (
+      ((si < 0n) || (ri < 0n) || (sc < 0n))
+        ? null
+        : [
+          [
+            "a64-csp-real-neg-clob-into-slot",
+            xavA64CspUpdEnt(form, e, ((x: readonly unknown[]): readonly unknown[] => {
+              return xavA64CspInsert(x, al_wrap((sc + 1n)), [sym("stur-x"), 9n, 29n, off]);
+            })),
+            "a clobbered register"
+          ],
+          [
+            "a64-csp-real-neg-x16-across-lbl",
+            xavA64CspUpdEnt(form, e, ((x: readonly unknown[]): readonly unknown[] => {
+              const li = xavA64CspFind(v, al_wrap((sc + 1n)), 1n, ((y: readonly unknown[]): boolean => {
+                return al_eq(head(y), sym("lbl"));
+              }));
+              return xavA64CspInsert(xavA64CspInsert(x, al_wrap((li + 1n)), [sym("mov-rr"), 16n, 16n]), li, [sym("movz"), 16n, 9n, 0n]);
+            })),
+            "x16 read after a call clobbered it (live across the call or a label)"
+          ],
+          [
+            "a64-csp-real-neg-drop-scrub",
+            insF(((xs: readonly unknown[]): readonly unknown[] => {
+              return xavA64CspSetNth(xs, sc, [sym("nop")]);
+            })),
+            "without a nil scrub"
+          ],
+          [
+            "a64-csp-real-neg-delete-site-and-saves",
+            xavA64CspUpdEnt(secF(noSite), e, ((x: readonly unknown[]): readonly unknown[] => {
+              return xavA64CspSetNth(x, 4n, nop3(nth(4n, x)));
+            })),
+            "has no site record"
+          ],
+          [
+            "a64-csp-real-neg-wrong-reload-slot",
+            insF(((xs: readonly unknown[]): readonly unknown[] => {
+              return xavA64CspSetNth(xs, ri, [head(al_at(v, ri)), r, 29n, al_wrap((off - 8n))]);
+            })),
+            "differs from the machine saves"
+          ],
+          [
+            "a64-csp-real-neg-saved-reg-clobbered",
+            xavA64CspUpdEnt(secF(((s: readonly unknown[]): readonly unknown[] => {
+              return xavA64CspLmap(((x) => {
+                if ((pairp(x) && al_equal(xavA64CspHead(x), "site") && al_equal(nth(1n, x), k))) {
+                  return [
+                    sym("site"),
+                    k,
+                    cons(
+                      sym("plan"),
+                      xavA64CspLmap(((p) => {
+                        if (al_equal(p, ent)) {
+                          return ["x9", nth(1n, p), nth(2n, p)];
+                        } else {
+                          return p;
+                        }
+                      }), tail(nth(2n, x)))
+                    )
+                  ];
+                } else {
+                  return x;
+                }
+              }), s);
+            })), e, ((x: readonly unknown[]): readonly unknown[] => {
+              return xavA64CspInsert(xavA64CspSetNth(x, 4n, xavA64CspSetNth(xavA64CspSetNth(nth(4n, x), si, [head(al_at(v, si)), 9n, 29n, off]), ri, [head(al_at(v, ri)), 9n, 29n, off])), al_wrap((k + 1n)), [sym("movz"), 9n, 0n, 0n]);
+            })),
+            "written between the call and its reload"
+          ]
+        ]
+    )
+  );
+}
+
+/**
+ * The reload-before-capture mutation of the site `(e k ...)`: when `x0` is saved and the call's result is captured by
+ * `mov Xd, x0` before the `x0` reload, the reload and the capture swap places (the result token is lost).
+ */
+// local
+function xavA64CspCaptureMut(form: readonly unknown[], pick: readonly unknown[]): readonly unknown[] {
+  const e = nth(0n, pick);
+  const k = nth(1n, pick);
+  const fe = nth(e, nth(4n, form));
+  const v = vec(...(nth(4n, fe)));
+  const site = xavListFold(
+    ((a: any, x: any): unknown => {
+      if ((pairp(x) && al_equal(xavA64CspHead(x), "site") && al_equal(nth(1n, x), k))) {
+        return x;
+      } else {
+        return a;
+      }
+    }),
+    null,
+    xavA64CspDropN(nth(2n, nth(6n, fe)), 7n)
+  );
+  const x0 = xavListFold(
+    ((a: any, p: any): unknown => {
+      if (al_equal(nth(0n, p), "x0")) {
+        return p;
+      } else {
+        return a;
+      }
+    }),
+    null,
+    tail(nth(2n, site))
+  );
+  const ri = (
+    (x0 === null)
+      ? -1n
+      : xavA64CspFind(v, al_wrap((k + 1n)), 1n, ((x: readonly unknown[]): boolean => {
+        return (
+          al_truthy(member(head(x), [sym("ldur-x"), sym("ldr-x")]))
+            ? al_equal(tail(x), [0n, 29n, nth(2n, x0)])
+            : null
+        );
+      }))
+  );
+  const ci = (
+    (ri < 0n)
+      ? -1n
+      : xavA64CspFind(v, al_wrap((k + 1n)), 1n, ((x: readonly unknown[]): boolean => {
+        return (al_eq(head(x), sym("mov-rr")) && al_equal(nth(2n, x), 0n));
+      }))
+  );
+  if (((ci < 0n) || (ci > ri))) {
+    return null;
+  } else {
+    return [
+      [
+        "a64-csp-real-neg-reload-before-capture",
+        xavA64CspUpdEnt(form, e, ((x: readonly unknown[]): readonly unknown[] => {
+          return xavA64CspSetNth(x, 4n, xavA64CspSetNth(xavA64CspSetNth(nth(4n, x), ci, al_at(v, ri)), ri, al_at(v, ci)));
+        })),
+        "no longer held anywhere"
+      ]
+    ];
+  }
+}
+
+/**
+ * Binding mutations of entry `e` of dump `form`: a deleted or shifted imap range, a def bound outside its range, an
+ * unknown AIR function, a moved call origin.
+ */
+// local
+function xavA64CspBindMuts(form: readonly unknown[], e: bigint): readonly unknown[] {
+  const fe = nth(e, nth(4n, form));
+  const s = nth(2n, nth(6n, fe));
+  const rs = tail(tail(nth(3n, s)));
+  const secF = ((f: ((a0: readonly unknown[]) => readonly unknown[])): readonly unknown[] => {
+    return xavA64CspUpdEnt(form, e, ((x: readonly unknown[]): readonly unknown[] => {
+      return xavA64CspUpdSec(x, f);
+    }));
+  });
+  const ds = tail(nth(4n, s));
+  const d0 = xavListFold(
+    ((a: any, d: any): unknown => {
+      if (((a === null) && (!(al_truthy(xavStrStartsWithP(nth(2n, d), "=")))))) {
+        return d;
+      } else {
+        return a;
+      }
+    }),
+    null,
+    ds
+  );
+  const ds_2 = xavListFold(
+    ((a: readonly unknown[], d: any): readonly unknown[] => {
+      if (al_equal(d, d0)) {
+        return a;
+      } else {
+        return append(a, [d]);
+      }
+    }),
+    null,
+    ds
+  );
+  const far = xavListFold(
+    ((a: any, r: any): unknown => {
+      if (((a === null) && (nth(4n, r) < nth(3n, head(rs))))) {
+        return r;
+      } else {
+        return a;
+      }
+    }),
+    null,
+    reverse(rs)
+  );
+  return [
+    [
+      "a64-csp-real-neg-imap-delete",
+      secF(((x: readonly unknown[]): readonly unknown[] => {
+        return xavA64CspSetNth(x, 3n, cons(sym("imap"), cons(nth(1n, nth(3n, x)), tail(rs))));
+      })),
+      "imap"
+    ],
+    [
+      "a64-csp-real-neg-imap-shift",
+      secF(((x: readonly unknown[]): readonly unknown[] => {
+        const r0 = head(rs);
+        return xavA64CspSetNth(x, 3n, cons(
+          sym("imap"),
+          cons(
+            nth(1n, nth(3n, x)),
+            cons([nth(0n, r0), nth(1n, r0), nth(2n, r0), nth(3n, r0), al_wrap((nth(4n, r0) + 1n))], tail(rs))
+          )
+        ));
+      })),
+      "imap"
+    ],
+    [
+      "a64-csp-real-neg-imap-fn",
+      secF(((x: readonly unknown[]): readonly unknown[] => {
+        return xavA64CspSetNth(x, 3n, cons(sym("imap"), cons([sym("fn"), "no_such_fn"], rs)));
+      })),
+      "names no AIR-L function"
+    ],
+    [
+      "a64-csp-real-neg-def-anchor",
+      secF(((x: readonly unknown[]): readonly unknown[] => {
+        return xavA64CspSetNth(x, 4n, cons(
+          sym("def"),
+          cons(
+            [nth(0n, d0), [[sym("main"), al_wrap((nth(1n, head(nth(1n, d0))) + 1n)), 0n]], nth(2n, d0)],
+            tail(ds_2)
+          )
+        ));
+      })),
+      "def"
+    ]
+  ];
+}
+
+/**
+ * Real-dump csp fixtures: `(pos negs strict-negs)` built from a compiled `-v2` dump of xav-a64-csp-real-src, or a
+ * diagnostic string when the dump cannot be produced.
+ */
+/** @caps (!fs !exec !try) */
+export function xavA64CspRealCases(comp: string, td: string): unknown {
+  const fa = xavA64CspRealDump(comp, td, "a64_csp_real", xavA64CspRealSrc());
+  const fb = xavA64CspRealDump(comp, td, "a64_csp_far", xavA64CspFarSrc());
+  if (stringp(fa)) {
+    return fa;
+  } else if (stringp(fb)) {
+    return fb;
+  } else {
+    const pick = xavA64CspPickSite(nth(4n, fa), 0n);
+    const pfar = xavA64CspPickFar(nth(4n, fb), 0n);
+    if ((pick === null)) {
+      return "real csp dump has no val cold-safepoint site";
+    } else if ((pfar === null)) {
+      return "far-offset csp dump has no save slot below x29 - 256";
+    } else {
+      const far = xavA64CspFarMuts(fb, pfar);
+      return [
+        cons(["a64-csp-real-pos", null, fa], nth(0n, far)),
+        append(
+          xavA64CspSiteMuts(fa, pick),
+          append(xavA64CspCaptureMut(fa, pick), append(xavA64CspBindMuts(fa, nth(0n, pick)), nth(1n, far)))
+        ),
+        [
+          [
+            "a64-csp-real-neg-v1-root",
+            cons(sym("xa-air-a64-mir-dump"), tail(xavA64CspTakeN(fa, 5n))),
+            "requires --legacy-dump"
+          ]
+        ]
+      ];
+    }
+  }
+}
+
+/** Parsed `-v2` dump form of the kernel `src` compiled under the name `nm` in `td`, or a diagnostic string. */
+// local
+/** @caps (!fs !exec !try) */
+function xavA64CspRealDump(comp: string, td: string, nm: string, src: string): unknown {
+  const sp = xavPathJoin(td, (nm + ".aln"));
+  const dp = xavPathJoin(td, (nm + ".a64dump"));
+  const _w = writeFile(sp, src);
+  const [ok, msg] = xavRunCmd(
+  [comp, "--call", "xa-dump-air-a64-mir-to", "--aln-file-arg", sp, "--arg", dp],
+  ("dump-a64 " + nm)
+);
+  if ((!al_truthy(ok))) {
+    return msg;
+  } else {
+    return head(parseLisp(readFile(dp)));
+  }
+}
+
+/**
+ * Run the real-dump csp fixtures (xav-a64-csp-real-cases) under Tier A with `--strict-binding` and without
+ * `--legacy-dump` (the -v1 root case): the number of cases, or the first failure.
+ */
+// local
+/** @caps (!fs !exec !try) */
+function xavA64CspRunReal(comp: string, td: string, rtA: readonly unknown[]): unknown {
+  const rc = xavA64CspRealCases(comp, td);
+  if (stringp(rc)) {
+    return ("A64 csp real-dump fixtures: " + rc);
+  } else {
+    const [okp, np, errp] = xavA64RunPosLoop(nth(0n, rc), xavA64CspStrictTbls(rtA), rtA, 0n);
+    if ((okp === null)) {
+      return errp;
+    } else {
+      const [okn, nn, errn] = xavA64RunNegLoop(
+  xavA64CspLmap(((c) => {
+    return [nth(0n, c), null, nth(1n, c), nth(2n, c)];
+  }), append(nth(1n, rc), nth(2n, rc))),
+  xavA64CspStrictTbls(rtA),
+  rtA,
+  0n
+);
+      if ((okn === null)) {
+        return errn;
+      } else {
+        return al_wrap((np + nn));
+      }
+    }
+  }
+}
+

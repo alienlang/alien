@@ -98,6 +98,10 @@
 ;; isolated-sandbox diagnostics, worker exec flags, and ok/err result tags.
 (def xa-air-rt-w2s-data ()
   '(
+    ;; Static two-argument closure: header, atomic entry point, arity, environment size.
+    (data "rt_vdso_clock_clo" "raw" (32 32 0 0 0 0 0 0 0 0 0 0 0 0 0 0 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+    (data "rt_d_vdso_clock_x64" "raw" "__vdso_clock_gettime")
+    (data "rt_d_vdso_clock_a64" "raw" "__kernel_clock_gettime")
     (data "rt_d_w2s_ok" "string" "ok")
     (data "rt_d_w2s_err" "string" "err")
     (data "rt_d_w2s_jit_comp" "string" "xa-jit-compile")
@@ -1725,7 +1729,9 @@
       (if (== (arch-id) 0)
         (let ((m i64 (sys mmap 0 33554432 3 98 -1 0)))
           (if (and (> m 0) (u<= m -4096))
-            (ret m))))
+            (if (and (u<= m 1515870975) (u> (+ m 33554432) 1515870720))
+              (sys-void munmap m 33554432)
+              (ret m)))))
       (let ((m2 i64 (sys mmap 0 33554432 3 34 -1 0)))
         (if (or (<= m2 0) (u> m2 -4096))
           (ret -1))

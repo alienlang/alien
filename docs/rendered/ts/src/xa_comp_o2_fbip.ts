@@ -509,6 +509,9 @@ export function xaO2FbipBodyMaskLoop(stk: unknown, fname: unknown, mask: unknown
           al_equal(hn, "f32-vec-set") ||
           al_equal(hn, "i32-vec-set") ||
           al_equal(hn, "u8-vec-set") ||
+          al_equal(hn, "u8-vec-set-u16") ||
+          al_equal(hn, "u8-vec-set-u32") ||
+          al_equal(hn, "u8-vec-set-u56") ||
           al_equal(hn, "f64-vec-axpy")) ? (m1 | 4n) : m1)))));
         return xaO2FbipBodyMaskLoop(cons(tail(e), rem), fname, m2);
       } else {
@@ -804,7 +807,10 @@ export function xaO2FreshVecP(expr: unknown, shad: unknown, mod: unknown): unkno
           "f64-vec-axpy",
           "f32-vec-set",
           "i32-vec-set",
-          "u8-vec-set"
+          "u8-vec-set",
+          "u8-vec-set-u16",
+          "u8-vec-set-u32",
+          "u8-vec-set-u56"
         );
       } else {
         return null;
@@ -949,6 +955,9 @@ export function xaO2VlinSafeReadPush(hn: unknown, args: unknown, active: unknown
         "f32-vec-ref",
         "i32-vec-ref",
         "u8-vec-ref",
+        "u8-vec-u16-at",
+        "u8-vec-u32-at",
+        "u8-vec-u56-at",
         "at"
       ))) {
         if (al_truthy(xaO2IsVarP(head(args), active))) {
@@ -1006,7 +1015,10 @@ export function xaO2VlinSelfArgK(ak: unknown, active: unknown, shad: unknown, fu
       al_equal(op, "put") ||
       al_equal(op, "f32-vec-set") ||
       al_equal(op, "i32-vec-set") ||
-      al_equal(op, "u8-vec-set"))) {
+      al_equal(op, "u8-vec-set") ||
+      al_equal(op, "u8-vec-set-u16") ||
+      al_equal(op, "u8-vec-set-u32") ||
+      al_equal(op, "u8-vec-set-u56"))) {
       if (al_truthy(xaO2IsVarP(head(args), active))) {
         return cons(1n, [nth(1n, args), nth(2n, args)]);
       } else {

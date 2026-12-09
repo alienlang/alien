@@ -294,13 +294,13 @@ export function xaGtrecFieldDel(fields: unknown, k: unknown, acc: unknown): unkn
 
 /**
  * Row term of a raw row variable name: its binding in `tmap` (an instantiated variable at a call site, a skolem in
- * its own body), else a rigid `("tp" r)` when it is a declared type parameter, else nil (anonymous).
+ * its own body, `xa-gtyp-lr-get`), else a rigid `("tp" r)` when it is a declared type parameter, else nil (anonymous).
  */
 export function xaGtrecRawRow(rv: unknown, tmap: unknown, st0: unknown): unknown {
   if ((rv === null)) {
     return null;
   } else {
-    const hit = xaAvlGet(rv, tmap);
+    const hit = xaGtypLrGet(rv, tmap);
     if ((!(hit === null))) {
       return tail(hit);
     } else if (al_truthy(xaSbHasP(rv, xaSbGetVal(" ?all_tparams", st0)))) {

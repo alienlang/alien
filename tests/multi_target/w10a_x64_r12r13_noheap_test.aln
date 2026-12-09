@@ -181,7 +181,91 @@
               (progn (print "[PASS] aarch64-linux -O2 GC64K") t)
               (progn (print (cat "[FAIL] aarch64 rc=" (cat (str (at rr 0)) (cat " got=" got)))) nil))))))))
 
-;; Entry point: verify ir-verify, objdump, x86-64 O1/O2/GC64K, unwind, sandbox, and AArch64 parity.
+;; Alien source for runtime error-trap & 0x5A5A5A return-address collision regression checks.
+(def- w10a-sec-aln () -> str
+  (cat "(extern-c c-trap-probe \"c_trap_probe\" ((mode i64)) -> i64)\n"
+    (cat "(def two-arg ((a i64) (b i64)) -> i64 (+ a b))\n"
+      (cat "(def- churn ((n i64) (acc i64)) -> i64\n"
+        (cat "  (if (fx<= n 0) acc (let ((v (list n (fx+ n 1)))) (churn (fx- n 1) (fx+ acc (car v))))))\n"
+          (cat "(def- run-case ((m i64)) -> str (!try !ffi)\n"
+            (cat "  (let ((r (xa-try (lambda () (c-trap-probe m)))))\n"
+              (cat "    (if (and (vecp r) (eq (at r 0) 'err)) (at r 1) \"NO-ERR\")))\n"
+                (cat "(def main () -> i64 (!io !try !ffi)\n"
+                  (cat "  (let* ((f (car (list two-arg)))\n"
+                    (cat "         (e-ok (xa-try (lambda () (funcall f 1))))\n"
+                      (cat "         (e-vsz (xa-try (lambda () (i64-vec-make 33554433 0))))\n"
+                        (cat "         (_k1 (if (= 1 2) (/ 1 0) 0))\n"
+                          (cat "         (_k2 (if (= 1 2) (len 42) 0))\n"
+                            (cat "         (m1 (run-case 1))\n"
+                              (cat "         (c1 (churn 2000 0))\n"
+                                (cat "         (m2 (run-case 2))\n"
+                                  (cat "         (m3 (run-case 3))\n"
+                                    (cat "         (m4 (run-case 4))\n"
+                                      (cat "         (m5 (run-case 5))\n"
+                                        (cat "         (c2 (churn 2000 0))\n"
+                                          (cat "         (ok (and (equal (at e-ok 1) \"Arity mismatch: two-arg expects 2 arguments, got 1\\n\")\n"
+                                            (cat "                  (equal (at e-vsz 1) \"Vector size out of range (valid sizes are 0 to 33554432 elements)\\n\")\n"
+                                              (cat "                  (equal m1 \"Division by zero\\n\")\n"
+                                                (cat "                  (equal m2 \"Arity mismatch\\n\")\n"
+                                                  (cat "                  (equal m3 \"Arity mismatch\\n\")\n"
+                                                    (cat "                  (equal m4 \"Index out of bounds\\n\")\n"
+                                                      (cat "                  (equal m5 \"Runtime type error\\n\")\n"
+                                                        (cat "                  (= c1 2001000) (= c2 2001000))))\n"
+                                                          "    (print (if ok \"SEC-OK\" (cat \"SEC-FAIL:\" m1 \"|\" m2 \"|\" m3 \"|\" m4 \"|\" m5)))\n"
+                                                            "    (if ok 0 1)))\n")))))))))))))))))))))))))))))
+
+;; C harness exercising a 0x5A5A5A23 trap return address and forged rt_err_arity_clo / rt_err_vsz / rt_err_expects inputs.
+(def- w10a-sec-c () -> str
+  (cat "#include <stdint.h>\n#include <string.h>\n#include <sys/mman.h>\n"
+    (cat "extern void rt_div_zero(void);\nextern void rt_err_arity_clo(int64_t clo, int64_t got);\n"
+      (cat "extern void rt_err_vsz(int64_t mx);\nextern void rt_err_expects(int64_t pfx, int64_t w);\n"
+        (cat "int64_t c_trap_probe(int64_t mode) {\n"
+          (cat "  if (mode == 1) {\n"
+            (cat "    void *pg = mmap((void *)0x5A5A5000ULL, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|0x100000, -1, 0);\n"
+              (cat "    if (pg == MAP_FAILED) rt_div_zero();\n"
+                (cat "    uint8_t *p = (uint8_t *)0x5A5A5A10ULL; int i = 0;\n"
+                  (cat "    p[i++]=0x55; p[i++]=0x48; p[i++]=0x89; p[i++]=0xe5;\n"
+                    (cat "    p[i++]=0x49; p[i++]=0xbb; uint64_t t=(uint64_t)(uintptr_t)&rt_div_zero; memcpy(p+i,&t,8); i+=8;\n"
+                      (cat "    p[i++]=0x90; p[i++]=0x90; p[i++]=0x41; p[i++]=0xff; p[i++]=0xd3; p[i++]=0x0f; p[i++]=0x0b;\n"
+                        (cat "    mprotect(pg, 4096, PROT_READ|PROT_EXEC);\n"
+                          (cat "    return ((int64_t (*)(void))0x5A5A5A10ULL)();\n  }\n"
+                            (cat "  if (mode == 2) { volatile int64_t s = 0x00123456789ABCDEULL; rt_err_arity_clo(((int64_t)&s) - 12, 0); }\n"
+                              (cat "  if (mode == 3) { volatile int64_t b[4] = {0, 0, 0x000ABCDEF0123456ULL, 0}; rt_err_arity_clo(((int64_t)&b[0]) | 4, (int64_t)&b[0]); }\n"
+                                (cat "  if (mode == 4) { volatile int64_t v = 0; rt_err_vsz((int64_t)&v); }\n"
+                                  (cat "  if (mode == 5) { rt_err_expects(0x12345678LL, 0); }\n"
+                                    "  return 0;\n}\n"))))))))))))))))))
+
+;; Verify rt_restore_heap_regs skips 0x5A5A5A23 trap return addresses and error traps reject forged stack pointers.
+(def- w10a-run-trap-hardening ((tmp str)) -> bool (!io !fs-ro !fs-rw !exec)
+  (let ((cc-bin (sh/which "cc"))
+        (oc-bin (sh/which "objcopy")))
+    (if (or (null cc-bin) (null oc-bin))
+      (progn (print "[SKIP] trap-hardening (cc or objcopy not found)") t)
+      (let* ((asrc (cat tmp "/sec.aln"))
+             (csrc (cat tmp "/sec.c"))
+             (obj0 (cat tmp "/sec.o"))
+             (obj1 (cat tmp "/sec_g.o"))
+             (bin (cat tmp "/sec_bin"))
+             (_1 (write-file asrc (w10a-sec-aln)))
+             (_2 (write-file csrc (w10a-sec-c)))
+             (r1 (sh/exec-cmd (list "./build/alien" "--no-typecheck" "--file" asrc "--out-obj" obj0) ""))
+             (r2 (if (= (at r1 0) 0)
+                   (sh/exec-cmd (list oc-bin "--globalize-symbol=rt_div_zero" "--globalize-symbol=rt_err_arity_clo"
+                                  "--globalize-symbol=rt_err_vsz" "--globalize-symbol=rt_err_expects" obj0 obj1)
+                     "")
+                   r1))
+             (r3 (if (= (at r2 0) 0)
+                   (sh/exec-cmd (list cc-bin "-O0" "-fno-omit-frame-pointer" "-no-pie" csrc obj1 "-lpthread" "-lm" "-o" bin) "")
+                   r2)))
+        (if (not (= (at r3 0) 0))
+          (progn (print (cat "[FAIL] trap-hardening build: " (at r3 2))) nil)
+          (let* ((rr (sh/exec-cmd (list bin "--gc-size" "65536") ""))
+                 (got (at rr 1)))
+            (if (and (= (at rr 0) 0) (equal got "SEC-OK\n"))
+              (progn (print "[PASS] rt_restore_heap_regs 0x5A5A5A23 trap + rt_err_arity_clo/vsz/expects fail-closed") t)
+              (progn (print (cat "[FAIL] trap-hardening rc=" (cat (str (at rr 0)) (cat " got=" got)))) nil))))))))
+
+;; Entry point: verify ir-verify, objdump, x86-64 O1/O2/GC64K, unwind, sandbox, trap hardening, and AArch64 parity.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs-rw !exec)
   (let* ((tmp (sh/mktemp-dir "w10a_noheap_"))
          (src (cat tmp "/e2e.aln"))
@@ -196,9 +280,10 @@
          (ok-o2 (w10a-run-lane src (cat tmp "/bin_o2") "-O2" nil expected "x86-64-linux -O2"))
          (ok-gc (w10a-run-lane src (cat tmp "/bin_o2") "-O2" (list "--gc-size" "65536") expected "x86-64-linux -O2 gc64k"))
          (ok-sb (w10a-run-sandbox tmp))
+         (ok-sec (w10a-run-trap-hardening tmp))
          (ok-a64 (w10a-run-aarch64 src tmp expected))
          (_ (sh/rm-rf tmp))
-         (all-ok (and ok-dis ok-jit ok-o1 ok-o2 ok-gc ok-sb ok-a64)))
+         (all-ok (and ok-dis ok-jit ok-o1 ok-o2 ok-gc ok-sb ok-sec ok-a64)))
     (if all-ok
       (progn (print "W10A r12/r13 noheap: all passed") 0)
       (progn (print "W10A r12/r13 noheap: FAILED") 1))))

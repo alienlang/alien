@@ -22,7 +22,7 @@
     qpack-encode-ric qpack-decode-ric
     qpack-enc-set-cap qpack-enc-insert-name-ref qpack-enc-insert-literal qpack-enc-duplicate
     qpack-enc-section-ack qpack-enc-stream-cancel qpack-enc-ic-inc
-    qpack-apply-encoder-stream qpack-apply-decoder-stream
+    qpack-enc-stream-need qpack-apply-encoder-stream qpack-apply-decoder-stream
     qpack-encode-field-section-static qpack-decode-field-section-static
     qpack-encode-section-dyn qpack-encode-section-stream qpack-decode-section-dyn)
   (import acr_huff :as huff)
@@ -344,67 +344,161 @@
   ;; Encode Insert Count Increment (00xxxxxx, 6-bit prefix increment > 0).
   (def qpack-enc-ic-inc ((inc i64)) -> str (qpack-encode-int 0 6 inc))
 
-  ;; True when a prefix integer starting at off is merely truncated (more stream bytes may complete it).
-  (def- int-truncated-p ((s str) (off i64) (n i64)) -> bool
-    (let ((lim (len s)))
-      (if (fx>= off lim) t
-        (let ((maxp (fx- (fxshl 1 n) 1)))
-          (if (fx< (fxand (byte s off) maxp) maxp) nil
-            (int-trunc-loop s (fx+ off 1) 0))))))
-
-  ;; Walk continuation bytes to distinguish truncation from shift/value overflow.
-  (def- int-trunc-loop ((s str) (off i64) (shift i64)) -> bool
+  ;; Walk continuation bytes to distinguish truncation from shift overflow or value > max-val.
+  (def- int-trunc-loop ((s str) (off i64) (acc i64) (shift i64) (max-val i64)) -> bool
     (cond
-      ((fx> shift 49) nil)
+      ((or (fx> shift 49) (fx> acc max-val)) nil)
       ((fx>= off (len s)) t)
       ((fx< (byte s off) 128) nil)
-      (t (int-trunc-loop s (fx+ off 1) (fx+ shift 7)))))
+      (t
+       (let ((next-acc (fx+ acc (fxshl (fxand (byte s off) 127) shift))))
+         (if (or (fx< next-acc 0) (fx> next-acc max-val))
+           nil
+           (int-trunc-loop s (fx+ off 1) next-acc (fx+ shift 7) max-val))))))
 
-  ;; True when a string literal starting at off is merely truncated (header or payload incomplete).
-  (def- str-truncated-p ((s str) (off i64) (n i64)) -> bool
-    (if (fx>= off (len s)) t
-      (let ((r (qpack-decode-int s off n)))
-        (if (null r) (int-truncated-p s off n)
-          (and (fx>= (car r) 0) (fx<= (car r) (hard-max-table-cap)) (fx> (car r) (fx- (len s) (cdr r))))))))
+  ;; True when a prefix integer starting at off is truncated and can still decode <= max-val.
+  (def- int-truncated-bounded-p ((s str) (off i64) (n i64) (max-val i64)) -> bool
+    (let ((lim (len s)))
+      (cond
+        ((fx< max-val 0) nil)
+        ((fx>= off lim) t)
+        (t
+         (let ((maxp (fx- (fxshl 1 n) 1)))
+           (if (or (fx< (fxand (byte s off) maxp) maxp) (fx> maxp max-val))
+             nil
+             (int-trunc-loop s (fx+ off 1) maxp 0 max-val)))))))
+
+  ;; True when a prefix integer starting at off is merely truncated (more stream bytes may complete it).
+  (def- int-truncated-p ((s str) (off i64) (n i64)) -> bool
+    (int-truncated-bounded-p s off n (qint-max)))
+
+  ;; True when a string literal starting at off is truncated and its declared length fits in max-len.
+  (def- str-truncated-p ((s str) (off i64) (n i64) (max-len i64)) -> bool
+    (cond
+      ((fx< max-len 0) nil)
+      ((fx>= off (len s)) t)
+      (t
+       (let ((r (qpack-decode-int s off n)))
+         (if (null r) (int-truncated-bounded-p s off n max-len)
+           (and (fx>= (car r) 0) (fx<= (car r) max-len) (fx> (car r) (fx- (len s) (cdr r)))))))))
+
+  ;; Resolve a QPACK encoder name reference: fixed table when is-st, else relative dynamic index; nil if invalid.
+  (def- enc-ref-name ((tbl QpackTable) (is-st bool) (idx i64)) -> (? str)
+    (if is-st
+      (if (or (fx< idx 0) (fx>= idx 99)) nil (qpack-static-name idx))
+      (let ((e (qpack-table-get-abs tbl (fx- (fx- (qpacktable-insert-count tbl) 1) idx))))
+        (if (null e) nil (qpackentry-name e)))))
+
+  ;; Minimum total buffer length needed for a string literal at off (plus tail following bytes),
+  ;; 0 when all bytes are already present, or -1 if invalid/oversized for max-len.
+  (def- str-need-bytes ((s str) (off i64) (n i64) (max-len i64) (tail i64)) -> i64
+    (let ((slen (len s)))
+      (cond
+        ((fx< max-len 0) -1)
+        ((fx>= off slen) (fx+ off (fx+ 1 tail)))
+        (t
+         (let ((r (qpack-decode-int s off n)))
+           (if (null r)
+             (if (int-truncated-bounded-p s off n max-len) (fx+ slen 1) -1)
+             (let ((dlen (car r))
+                   (start (cdr r)))
+               (if (or (fx< dlen 0) (fx> dlen max-len))
+                 -1
+                 (let ((need (fx+ (fx+ start dlen) tail)))
+                   (if (fx> need slen) need 0))))))))))
+
+  ;; Minimum total bytes required before the pending encoder stream instruction at offset 0 of buf
+  ;; can complete: returns > len(buf) when more bytes are needed, 0 when ready to decode, or -1 on error 513.
+  (def qpack-enc-stream-need ((tbl QpackTable) (buf str)) -> i64
+    (let ((slen (len buf)))
+      (if (fx= slen 0)
+        0
+        (let ((b (byte buf 0))
+              (cap (qpacktable-cap tbl)))
+          (cond
+            ((fx= (fxand b 128) 128)
+             (if (fx< cap 32) -1
+               (let* ((is-st (fx= (fxand b 64) 64))
+                      (ri (qpack-decode-int buf 0 6)))
+                 (if (null ri)
+                   (if (int-truncated-bounded-p buf 0 6 (if is-st 98 (fx- (qpacktable-insert-count tbl) 1)))
+                     (fx+ slen 1) -1)
+                   (let ((nm (enc-ref-name tbl is-st (car ri))))
+                     (if (null nm) -1
+                       (str-need-bytes buf (cdr ri) 7 (fx- (fx- cap 32) (len nm)) 0)))))))
+            ((fx= (fxand b 192) 64)
+             (let* ((name-max (fx- cap 32))
+                    (nn (str-need-bytes buf 0 5 name-max 1)))
+               (if (not (fx= nn 0)) nn
+                 (let ((rn (qpack-decode-str buf 0 5 t (qpacktable-huff tbl) name-max)))
+                   (if (null rn) -1
+                     (str-need-bytes buf (cdr rn) 7 (fx- name-max (len (car rn))) 0))))))
+            ((fx= (fxand b 224) 32)
+             (let ((rc (qpack-decode-int buf 0 5)))
+               (cond
+                 ((null rc)
+                  (if (int-truncated-bounded-p buf 0 5 (qpacktable-max-cap tbl)) (fx+ slen 1) -1))
+                 ((or (fx< (car rc) 0) (fx> (car rc) (qpacktable-max-cap tbl)))
+                  -1)
+                 (t 0))))
+            (t
+             (let ((rd (qpack-decode-int buf 0 5)))
+               (if (null rd)
+                 (if (int-truncated-bounded-p buf 0 5 (fx- (qpacktable-insert-count tbl) 1)) (fx+ slen 1) -1)
+                 0))))))))
+
+  ;; Apply Insert With Name Reference (1Txxxxxx) at off; status 0=ok, 1=need-more, 2=error 513.
+  (def- enc-inst-name-ref ((tbl QpackTable) (s str) (off i64) (is-st bool)) -> (pair i64 (pair QpackTable i64))
+    (let ((cap (qpacktable-cap tbl))
+          (ht (qpacktable-huff tbl)))
+      (if (fx< cap 32) (cons 2 (cons tbl off))
+        (let ((ri (qpack-decode-int s off 6)))
+          (if (null ri)
+            (cons (if (int-truncated-bounded-p s off 6 (if is-st 98 (fx- (qpacktable-insert-count tbl) 1))) 1 2)
+              (cons tbl off))
+            (let ((nm (enc-ref-name tbl is-st (car ri))))
+              (if (null nm) (cons 2 (cons tbl off))
+                (let ((val-max (fx- (fx- cap 32) (len nm))))
+                  (if (fx< val-max 0) (cons 2 (cons tbl off))
+                    (let ((rv (qpack-decode-str s (cdr ri) 7 t ht val-max)))
+                      (if (null rv)
+                        (cons (if (str-truncated-p s (cdr ri) 7 val-max) 1 2) (cons tbl off))
+                        (let ((t2 (qpack-table-insert tbl nm (car rv))))
+                          (if (null t2) (cons 2 (cons tbl off)) (cons 0 (cons t2 (cdr rv))))))))))))))))
+
+  ;; Apply Insert With Literal Name (01Hxxxxx) at off; status 0=ok, 1=need-more, 2=error 513.
+  (def- enc-inst-lit-name ((tbl QpackTable) (s str) (off i64)) -> (pair i64 (pair QpackTable i64))
+    (let ((name-max (fx- (qpacktable-cap tbl) 32))
+          (ht (qpacktable-huff tbl)))
+      (if (fx< name-max 0) (cons 2 (cons tbl off))
+        (let ((rn (qpack-decode-str s off 5 t ht name-max)))
+          (if (null rn)
+            (cons (if (str-truncated-p s off 5 name-max) 1 2) (cons tbl off))
+            (let ((val-max (fx- name-max (len (car rn)))))
+              (if (fx< val-max 0) (cons 2 (cons tbl off))
+                (let ((rv (qpack-decode-str s (cdr rn) 7 t ht val-max)))
+                  (if (null rv)
+                    (cons (if (str-truncated-p s (cdr rn) 7 val-max) 1 2) (cons tbl off))
+                    (let ((t2 (qpack-table-insert tbl (car rn) (car rv))))
+                      (if (null t2) (cons 2 (cons tbl off)) (cons 0 (cons t2 (cdr rv))))))))))))))
 
   ;; Apply one QPACK encoder stream instruction at off; returns (status . (tbl . next-off)) where
   ;; status 0 = consumed, 1 = need more bytes, 2 = QPACK_ENCODER_STREAM_ERROR (513).
   (def- enc-inst-step ((tbl QpackTable) (s str) (off i64)) -> (pair i64 (pair QpackTable i64))
-    (let ((b (byte s off))
-          (ht (qpacktable-huff tbl))
-          (cap (qpacktable-cap tbl)))
+    (let ((b (byte s off)))
       (cond
-        ((fx= (fxand b 128) 128)
-         (let ((is-st (fx= (fxand b 64) 64))
-               (ri (qpack-decode-int s off 6)))
-           (if (null ri) (cons (if (int-truncated-p s off 6) 1 2) (cons tbl off))
-             (let ((rv (qpack-decode-str s (cdr ri) 7 t ht cap)))
-               (if (null rv)
-                 (cons (if (str-truncated-p s (cdr ri) 7) 1 2) (cons tbl off))
-                 (let ((nm (if is-st
-                             (if (or (fx< (car ri) 0) (fx>= (car ri) 99)) nil (qpack-static-name (car ri)))
-                             (let ((e (qpack-table-get-abs tbl (fx- (fx- (qpacktable-insert-count tbl) 1) (car ri)))))
-                               (if (null e) nil (qpackentry-name e))))))
-                   (if (null nm) (cons 2 (cons tbl off))
-                     (let ((t2 (qpack-table-insert tbl nm (car rv))))
-                       (if (null t2) (cons 2 (cons tbl off)) (cons 0 (cons t2 (cdr rv))))))))))))
-        ((fx= (fxand b 192) 64)
-         (let ((rn (qpack-decode-str s off 5 t ht cap)))
-           (if (null rn)
-             (cons (if (str-truncated-p s off 5) 1 2) (cons tbl off))
-             (let ((rv (qpack-decode-str s (cdr rn) 7 t ht cap)))
-               (if (null rv)
-                 (cons (if (str-truncated-p s (cdr rn) 7) 1 2) (cons tbl off))
-                 (let ((t2 (qpack-table-insert tbl (car rn) (car rv))))
-                   (if (null t2) (cons 2 (cons tbl off)) (cons 0 (cons t2 (cdr rv))))))))))
+        ((fx= (fxand b 128) 128) (enc-inst-name-ref tbl s off (fx= (fxand b 64) 64)))
+        ((fx= (fxand b 192) 64) (enc-inst-lit-name tbl s off))
         ((fx= (fxand b 224) 32)
          (let ((rc (qpack-decode-int s off 5)))
-           (if (null rc) (cons (if (int-truncated-p s off 5) 1 2) (cons tbl off))
+           (if (null rc)
+             (cons (if (int-truncated-bounded-p s off 5 (qpacktable-max-cap tbl)) 1 2) (cons tbl off))
              (let ((t2 (qpack-table-set-cap tbl (car rc))))
                (if (null t2) (cons 2 (cons tbl off)) (cons 0 (cons t2 (cdr rc))))))))
         (t
          (let ((rd (qpack-decode-int s off 5)))
-           (if (null rd) (cons (if (int-truncated-p s off 5) 1 2) (cons tbl off))
+           (if (null rd)
+             (cons (if (int-truncated-bounded-p s off 5 (fx- (qpacktable-insert-count tbl) 1)) 1 2) (cons tbl off))
              (let ((e (qpack-table-get-abs tbl (fx- (fx- (qpacktable-insert-count tbl) 1) (car rd)))))
                (if (null e) (cons 2 (cons tbl off))
                  (let ((t2 (qpack-table-insert tbl (qpackentry-name e) (qpackentry-value e))))

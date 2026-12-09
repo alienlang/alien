@@ -15,13 +15,13 @@
     pad20-nonneg job-q-key stamp-row-pk other-pk-in-rows-p
     check-uniques-staged apply-txn-ops apply-delta-to-snap
     flush-group-seqs group-seq-cur
-    unindexed-table-p stage-unindexed-auto-puts
+    unindexed-table-p stage-unindexed-auto-puts stage-unindexed-auto-puts-opts
     job-lease-error job-deadline-ms job-backoff-ms move-job-to-dlq find-actionable-job claim-next-loop check-job-fence del-rows-loop
     find-col-idx-pub find-idx-for-col-pub find-ord-fk-idx-pub txn-alloc-seq-pub txn-seq-floor-pub stage-pinned-put blob-gen-current-pub
     check-one-precond-pub stage-put-row-pub stage-fast-put-pub
-    resolve-uniques-pub snap-verify-fk-index-pub snap-check-session-auth-pub
+    resolve-uniques-pub snap-verify-fk-index-pub verify-fk-checks-pub unique-idx-names-pub snap-check-session-auth-pub
     txn-insert-job-pub txn-bump-stream-watermark-pub txn-revoke-sid-pub txn-bump-user-epoch-pub
-    txn-set-user-role-pub txn-prune-revoked-sids-pub txn-finish-job-pub txn-job-renew-lease-pub
+    txn-set-user-role-pub txn-assert-not-expired-pub txn-prune-revoked-sids-pub txn-finish-job-pub txn-job-renew-lease-pub
     txn-job-fail-or-retry-pub txn-cron-tick-pub txn-next-blob-gen-pub txn-publish-blob-pub
     dec-opt-pub dec-list-pub dec-groups-pub dec-map-pub collect-pks-pub
     pack-groups-pub! unpack-groups-pub
@@ -35,6 +35,7 @@
   (import db.btree :as bt)
   (import mvc.rowpack :as rp)
   (import mvc.core :as core)
+  (import mvc.migrate :as mig)
 
   ;; Bounded cache of pre-chunked packed replies valid solely at exact snapshot tx-id.
   (struct ReadCache
@@ -398,18 +399,29 @@
       (let ((ok (match (at vs i) ((dbt/DbReal r) (dbt/db-f64-finite-p r)) (_ t))))
         (and ok (row-vals-finite-p vs (fx+ i 1) n)))))
 
-  ;; Rebuild ascending PK order keys from the reversed allocation list.
-  (def- pk-ord-keys ((pks-rev (list i64)) (acc (list bt/OrdKey))) -> (list bt/OrdKey)
-    (if (null pks-rev) acc (pk-ord-keys (cdr pks-rev) (cons (bt/make-ordkey (dbt/DbInt (car pks-rev)) (car pks-rev)) acc))))
+  ;; Build ascending integer range [lo..hi] in order (used only by the 4-arg compatibility wrapper).
+  (def- seq-range-list ((lo i64) (hi i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((fx> hi lo) (seq-range-list lo (fx- hi 1) (cons hi acc)))
+      ((fx= hi lo) (cons lo acc))
+      (t acc)))
 
   ;; Bulk-stage a list of auto-PK row inserts into unindexed table tid with ONE TableData and ONE DbSnap rebuild.
-  ;; The PK order tree takes the whole run in one bt/ord-append-asc instead of one AVL path copy per row.
-  ;; Returns (Ok (vec next-tx next-seq allocated-pks-in-order)) or (Err DbErr) if any row violates arity/pk/float rules.
-  (def- unindexed-puts-loop ((tid i64) (ncols i64) (batch (list dbt/DbRow)) (cur-seq i64)
-                             (rows (map i64 dbt/DbRow)) (pk-ord bt/OrdTree)
-                             (ops (list st/TxnOp)) (pks-rev (list i64))) -> (res/Result (tuple (map i64 dbt/DbRow) bt/OrdTree (list st/TxnOp) i64 (list i64)) dbt/DbErr)
+  ;; Skips per-row (has rows pk) when mono is proven (max existing PK < first new PK) and skips discarded TxnPut
+  ;; allocations when emit-ops is nil (DurableMemory + all Readers behind), keeping one sentinel TxnPut for max_mem_rows.
+  (def- unindexed-puts-loop ((tid i64) (ncols i64) (batch (list dbt/DbRow)) (cur-seq i64) (mono bool) (emit-ops bool)
+                             (rows (map i64 dbt/DbRow)) (pk-ord bt/OrdTree) (ops (list st/TxnOp))
+                             (keys-rev (list bt/OrdKey)) (cnt i64) (last-row (? dbt/DbRow)))
+      -> (res/Result (tuple (map i64 dbt/DbRow) bt/OrdTree (list st/TxnOp) i64) dbt/DbErr)
     (cond
-      ((null batch) (res/Ok (vec rows (bt/ord-append-asc pk-ord (pk-ord-keys pks-rev nil)) ops cur-seq (reverse pks-rev))))
+      ((null batch)
+       (let* ((pk-ord2 (if mono
+                         (bt/ord-append-mono-rev pk-ord keys-rev cnt)
+                         (bt/ord-append-asc pk-ord (reverse keys-rev))))
+              (ops2 (if (and (not emit-ops) (not (null last-row)))
+                      (cons (st/TxnPut tid (dbt/dbrow-pk last-row) last-row) ops)
+                      ops)))
+         (res/Ok (vec rows pk-ord2 ops2 cur-seq))))
       ((fx>= cur-seq (dbt/DB-I61-MAX))
        (res/Err (dbt/DbErrRange (cat "sequence exhausted for table-id=" (str tid)))))
       (t
@@ -421,38 +433,62 @@
             (res/Err (dbt/DbErrConstraint (cat "row arity mismatch: expected " (str ncols) " got " (str (len vs0))))))
            ((not (row-vals-finite-p vs0 0 ncols))
             (res/Err (dbt/DbErrConstraint "non-finite float rejected on row write")))
-           ((has rows pk)
+           ((and (not mono) (has rows pk))
             (res/Err (dbt/DbErrConflict (cat "auto-pk collision: row already exists pk=" (str pk)))))
            (t
-            (let ((r1 (stamp-row-pk row0 pk)))
-              (unindexed-puts-loop tid ncols (cdr batch) pk
-                (put rows pk r1) pk-ord
-                (cons (st/TxnPut tid pk r1) ops) (cons pk pks-rev)))))))))
+            (let* ((pk-val (dbt/DbInt pk))
+                   (r1 (dbt/make-dbrow pk (if (fx> ncols 0) (put vs0 0 pk-val) vs0)))
+                   (ok (bt/make-ordkey pk-val pk))
+                   (ops1 (if emit-ops (cons (st/TxnPut tid pk r1) ops) ops)))
+              (unindexed-puts-loop tid ncols (cdr batch) pk mono emit-ops
+                (put rows pk r1) pk-ord ops1 (cons ok keys-rev) (fx+ cnt 1) r1))))))))
+
+  ;; Commit a homogeneous run of auto-PK inserts into unindexed table tid on tx in ONE TableData/DbSnap update,
+  ;; returning (next-tx . next-seq). Checks max existing PK once via ord-max-key; when emit-ops is nil (DurableMemory
+  ;; with all Readers behind), retains one sentinel TxnPut for max_mem_rows so LSN advances by the condensed op count.
+  (def stage-unindexed-auto-puts-opts ((tx st/DbTxn) (tid i64) (cur-seq i64) (batch (list dbt/DbRow)) (emit-ops bool))
+      -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
+    (if (not (fx= (st/dbtxn-lease-id tx) 0))
+      (res/Err (dbt/DbErrUnsupported "bulk unindexed staging requires lease-id 0"))
+      (let ((snap (st/dbtxn-staging-snap tx)))
+        (match (st/db-table-by-id snap tid)
+          ((res/Err e) (res/Err e))
+          ((res/Ok td)
+           (let* ((sc (st/tabledata-schema td))
+                  (ncols (len (dbt/tableschema-cols sc))))
+             (cond
+               ((not (null (dbt/tableschema-indexes sc)))
+                (res/Err (dbt/DbErrUnsupported "table has secondary indexes")))
+               ((null batch) (res/Ok (cons tx cur-seq)))
+               (t
+                (let* ((rows0 (st/tabledata-rows td))
+                       (pk-ord0 (st/tabledata-pk-ord td))
+                       (mx (bt/ord-max-key pk-ord0))
+                       (mono (and (fx< cur-seq (dbt/DB-I61-MAX))
+                                  (fx= (len rows0) (bt/ord-size pk-ord0))
+                                  (let ((first-pk (fx+ cur-seq 1)))
+                                    (or (null mx)
+                                        (match (bt/ordkey-val mx)
+                                          ((dbt/DbInt v) (and (fx< v first-pk) (fx< (bt/ordkey-pk mx) first-pk)))
+                                          (_ nil)))))))
+                  (match (unindexed-puts-loop tid ncols batch cur-seq mono emit-ops
+                           rows0 pk-ord0 (st/dbtxn-ops tx) nil 0 nil)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok tup)
+                     (let* ((td2 (st/make-tabledata sc (at tup 0) (st/tabledata-hash-idxs td) (st/tabledata-ord-idxs td)
+                                   (at tup 1) (map) ncols nil))
+                            (s2 (st/make-dbsnap (st/dbsnap-db-uuid snap) (st/dbsnap-tx-id snap) (st/dbsnap-lsn snap)
+                                  (put (st/dbsnap-tables snap) tid td2) (st/dbsnap-name-to-id snap)))
+                            (tx2 (st/make-dbtxn (st/dbtxn-base-snap tx) s2 (at tup 2) (st/dbtxn-touched-keys tx)
+                                   (st/dbtxn-touched-tables tx) (st/dbtxn-lease-id tx) (st/dbtxn-lease-deadline tx))))
+                       (res/Ok (cons tx2 (at tup 3)))))))))))))))
 
   ;; Commit a homogeneous run of auto-PK inserts into unindexed table tid on tx in ONE TableData/DbSnap update.
   (def stage-unindexed-auto-puts ((tx st/DbTxn) (tid i64) (cur-seq i64) (batch (list dbt/DbRow)))
       -> (res/Result (tuple st/DbTxn i64 (list i64)) dbt/DbErr)
-    (if (not (fx= (st/dbtxn-lease-id tx) 0))
-      (res/Err (dbt/DbErrUnsupported "bulk unindexed staging requires lease-id 0"))
-      (let ((snap (st/dbtxn-staging-snap tx)))
-      (match (st/db-table-by-id snap tid)
-        ((res/Err e) (res/Err e))
-        ((res/Ok td)
-         (let* ((sc (st/tabledata-schema td))
-                (ncols (len (dbt/tableschema-cols sc))))
-           (if (not (null (dbt/tableschema-indexes sc)))
-             (res/Err (dbt/DbErrUnsupported "table has secondary indexes"))
-             (match (unindexed-puts-loop tid ncols batch cur-seq
-                      (st/tabledata-rows td) (st/tabledata-pk-ord td) (st/dbtxn-ops tx) nil)
-               ((res/Err e) (res/Err e))
-               ((res/Ok tup)
-                (let* ((td2 (st/make-tabledata sc (at tup 0) (st/tabledata-hash-idxs td) (st/tabledata-ord-idxs td)
-                              (at tup 1) (map) ncols nil))
-                       (s2 (st/make-dbsnap (st/dbsnap-db-uuid snap) (st/dbsnap-tx-id snap) (st/dbsnap-lsn snap)
-                             (put (st/dbsnap-tables snap) tid td2) (st/dbsnap-name-to-id snap)))
-                       (tx2 (st/make-dbtxn (st/dbtxn-base-snap tx) s2 (at tup 2) (st/dbtxn-touched-keys tx)
-                              (st/dbtxn-touched-tables tx) (st/dbtxn-lease-id tx) (st/dbtxn-lease-deadline tx))))
-                  (res/Ok (vec tx2 (at tup 3) (at tup 4)))))))))))))
+    (res/result-map (stage-unindexed-auto-puts-opts tx tid cur-seq batch t)
+      (lambda ((pr (pair st/DbTxn i64))) -> (tuple st/DbTxn i64 (list i64))
+        (vec (car pr) (cdr pr) (seq-range-list (fx+ cur-seq 1) (cdr pr) nil)))))
 
   ;; Extract string payload from a DbVal, defaulting to "" for non-text values.
   (def- val-str ((v dbt/DbVal)) -> str
@@ -980,6 +1016,18 @@
       (res/result-map (st/db-txn-put tx ep-tid (dbt/make-dbrow uid (vec (dbt/DbInt uid) (dbt/DbInt ep) (dbt/DbText role))))
         (lambda ((t2 st/DbTxn)) -> (pair st/DbTxn i64) (cons t2 ep)))))
 
+  ;; Writer-side expiry check that writes nothing: tx unchanged iff row pk of tid exists and its DbInt column ci holds
+  ;; Unix seconds v with 0 <= v <= 2^50 (checked before 1000 * v) and t-ms <= 1000 * v; else DbErrConflict "expired pk=".
+  (def txn-assert-not-expired-pub ((tx st/DbTxn) (tid i64) (pk i64) (ci i64) (t-ms i64)) -> (res/Result st/DbTxn dbt/DbErr)
+    (let* ((got (st/db-snap-get (st/dbtxn-staging-snap tx) tid pk))
+           (v (match got
+                ((res/Err _) -1)
+                ((res/Ok row) (let ((vs (dbt/dbrow-vals row)))
+                                (if (or (fx< ci 0) (fx>= ci (len vs))) -1 (match (at vs ci) ((dbt/DbInt x) x) (_ -1))))))))
+      (if (and (fx>= v 0) (fx<= v 1125899906842624) (fx<= t-ms (fx* 1000 v)))
+        (res/Ok tx)
+        (res/Err (dbt/DbErrConflict (cat "expired pk=" (str pk)))))))
+
   ;; Delete up to lim (clamped 1..500) expired revoked-SID rows with abs-exp < now-unix.
   (def txn-prune-revoked-sids-pub ((tx st/DbTxn) (rev-tid i64) (now-unix i64) (lim i64))
       -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
@@ -1147,10 +1195,22 @@
              (fast (collect-pks-asc-pub (cdr xs) f k0 (list k0))))
         (if (not (null fast)) fast (collect-pks-loop-pub xs f (map) nil)))))
 
-  ;; Check one row precondition on tx; returns DbErrPrecondFailed when pin-mode is t.
+  ;; Revoked SIDs use sequence PKs. The reserved (pk=0, ver=0, col=1) precondition checks absence by SID index.
   (def check-one-precond-pub ((tx st/DbTxn) (tid i64) (pk i64) (ever i64) (ocol i64)
                               (oval dbt/DbVal) (vidx i64) (pin-mode bool)) -> (res/Result bool dbt/DbErr)
-    (let ((got (st/db-snap-get (st/dbtxn-staging-snap tx) tid pk)))
+    (let ((snap (st/dbtxn-staging-snap tx)))
+      (if (and (fx= tid (mig/MVC-TBL-REVOKED-SIDS)) (fx= pk 0) (fx= ever 0) (fx= ocol 1))
+        (match oval
+          ((dbt/DbText sid)
+           (if (and (not (equal sid "")) (null (st/db-index-eq snap tid "_mvc_revoked_sids_sid" oval))) (res/Ok t)
+             (res/Err (dbt/DbErrConflict "pin failed: session revoked"))))
+          (_ (res/Err (dbt/DbErrConflict "pin failed: invalid SID"))))
+        (check-row-precond snap tid pk ever ocol oval vidx pin-mode))))
+
+  ;; Check PK/row-version/owner preconditions, distinguishing ordinary conflicts from target pin failures.
+  (def- check-row-precond ((snap st/DbSnap) (tid i64) (pk i64) (ever i64) (ocol i64)
+                            (oval dbt/DbVal) (vidx i64) (pin-mode bool)) -> (res/Result bool dbt/DbErr)
+    (let ((got (st/db-snap-get snap tid pk)))
       (if (fx= ever 0)
         (match got
           ((res/Ok _) (res/Err (if pin-mode (dbt/DbErrPrecondFailed (cat "pin failed: row exists pk=" (str pk)))
@@ -1206,4 +1266,16 @@
                  (lambda ((_ bool)) -> (res/Result (tuple st/DbTxn (map i64 i64) i64) dbt/DbErr)
                    (res/result-map (st/db-txn-put tx tid r1)
                      (lambda ((tx1 st/DbTxn)) -> (tuple st/DbTxn (map i64 i64) i64)
-                       (vec tx1 (put seqs sid pk) pk)))))))))))))
+                       (vec tx1 (put seqs sid pk) pk))))))))))))
+
+  ;; Verify every (child-tid . fk-col) pair has an ordered index on snap, failing closed on the first missing one.
+  (def verify-fk-checks-pub ((snap st/DbSnap) (checks (list (pair i64 str)))) -> (res/Result bool core/RepoErr)
+    (if (null checks)
+      (res/Ok t)
+      (match (snap-verify-fk-index-pub snap (car (car checks)) (cdr (car checks)))
+        ((res/Err e) (res/Err e))
+        ((res/Ok _) (verify-fk-checks-pub snap (cdr checks))))))
+
+  ;; Extract unique index names from a table's resolved unique-specs list (nil when empty).
+  (def unique-idx-names-pub ((us (list (pair i64 str))) (acc (list str))) -> (list str)
+    (if (null us) (reverse acc) (unique-idx-names-pub (cdr us) (cons (cdr (car us)) acc)))))

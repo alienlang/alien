@@ -278,14 +278,56 @@
          (split-physical? e4 206.4799869648158 188058.01446113456
            (fv (0.30803082901815143 0.2349965515097932 0.2942562563114362 0.16271636316061913))))))
 
+;; Fill padding atoms away from the test pair (>= 1.5 rc in x) so the cell grid exercises the exact nx target.
+(def- fill-seam-pad ((v !f64-vec) (i i64) (n i64) (lx f64) (ly f64) (lz f64) (xa f64) (span f64)) -> f64-vec
+  (if (fx>= i n) v
+    (let* ((o (fx* 3 i)) (t0 (f64/ (f64 (fx- i 2)) (f64 (fx- n 2))))
+           (xr (f64+ xa (f64* span t0))) (x (if (f64< xr lx) xr (f64- xr lx)))
+           (fy (f64* (f64 (fx- i 2)) 0.6180339887498949)) (fz (f64* (f64 (fx- i 2)) 0.41421356237309503))
+           (y (f64* ly (f64- fy (f64 (f64->int fy))))) (z (f64* lz (f64- fz (f64 (f64->int fz))))))
+      (fill-seam-pad (f64-vec-set (f64-vec-set (f64-vec-set v o x) (fx+ o 1) y) (fx+ o 2) z) (fx+ i 1) n lx ly lz xa span))))
+
+;; Check cell-list vs direct forces parity on a pair straddling a potential two-cell bin rounding seam.
+(def- seam-pair-ok? ((n i64) (lx f64) (ly f64) (lz f64) (rc f64) (x0 f64) (x1 f64) (charged bool) (full-direct bool)) -> bool
+  (let* ((lim (p/md-default-limits)) (box (fv (lx ly lz)))
+         ((q0 !f64-vec) (f64-vec-make (fx* 3 n) 0.0))
+         ((q1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set q0 0 x0) 1 0.1) 2 0.1))
+         ((q2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set q1 3 x1) 4 0.1) 5 0.1))
+         (q (fill-seam-pad q2 2 n lx ly lz (f64+ x1 (f64* 1.5 rc)) (f64- (f64- lx (f64- x1 x0)) (f64* 3.0 rc))))
+         (m (if charged
+              (ok (p/md-model rc 1.0 1.0e50 0.5 1.0e50 (f64-vec-make n 1.0) (i32-vec-make 0 0) (f64-vec-make 0 0.0) lim))
+              (ok (p/md-lj-model rc 1.0 1.0e50))))
+         (fc (ok (p/md-cell-forces q box m lim)))
+         (fd (if full-direct
+               (ok (p/md-direct-forces q box m lim))
+               (ok (p/md-direct-forces (fv (x0 0.1 0.1 x1 0.1 0.1)) box
+                     (if charged
+                       (ok (p/md-model rc 1.0 1.0e50 0.5 1.0e50 (f64-vec-make 2 1.0) (i32-vec-make 0 0) (f64-vec-make 0 0.0) lim))
+                       (ok (p/md-lj-model rc 1.0 1.0e50))) lim))))
+         (f0c (f64-vec-ref fc 0)) (f0d (f64-vec-ref fd 0)))
+    (and (f64> (rm/f64-abs f0d) 1.0e30) (f64< (rm/f64-abs (f64- (f64/ f0c f0d) 1.0)) 1.0e-12))))
+
+;; Cell binning must never miss a within-cutoff pair on small or large (b >= 130) cell-count rounding seams.
+(def cell-bin-seam () -> bool
+  (and (seam-pair-ok? 70 13.0 2.0 2.0 0.7647058823529412 2.2941176470588234 3.0588235294117645 nil t)
+       (seam-pair-ok? 70 13.0 2.0 2.0 0.7647058823529412 2.2941176470588234 3.0588235294117645 t t)
+       (seam-pair-ok? 24 3.0 1.5 1.5 0.6 1.1999999999999997 1.7999999999999996 nil t)
+       (seam-pair-ok? 640 592.0000000000098 9.25 9.25 3.7 473.6000000000078 477.3000000000078 nil t)
+       (seam-pair-ok? 640 592.0000000000098 9.25 9.25 3.7 473.6000000000078 477.3000000000078 t t)
+       (seam-pair-ok? 2560 592.0000000000098 16.65 16.65 3.7 473.6000000000078 477.3000000000078 nil nil)
+       (seam-pair-ok? 800 740.0000000000075 9.25 9.25 3.7 492.10000000000497 495.80000000000496 nil t)
+       (seam-pair-ok? 800 740.0000000000075 9.25 9.25 3.7 492.10000000000497 495.80000000000496 t t)
+       (seam-pair-ok? 3200 740.0000000000075 16.65 16.65 3.7 492.10000000000497 495.80000000000496 nil nil)))
+
 ;; Report each check separately so the old failure is distinguishable from a crash or compile failure.
 (def evidence () -> (list bool)
   (list (metastable) (second-probe) (near-critical-probe) (torsion-collinear) (torsion-scale) (angle-collinear)
         (wrap-seam) (co2-water-vle) (symmetric-lle-azeotrope) (tight-liquid-root) (low-tr-saturation)
-        (proven-instability-fails-closed) (vapor-feed-lle-min-gibbs) (corner-screen-fresh) (trial-seed-fallback)))
+        (proven-instability-fails-closed) (vapor-feed-lle-min-gibbs) (corner-screen-fresh) (trial-seed-fallback)
+        (cell-bin-seam)))
 
 ;; The full verdict is hashed across all four compiler/GC/target combinations.
 (def main () -> str
   (let ((x (evidence)))
-    (if (equal x (list t t t t t t t t t t t t t t t)) "MD_THERMO_REVIEW_OK ALL_TESTS_PASSED"
+    (if (equal x (list t t t t t t t t t t t t t t t t)) "MD_THERMO_REVIEW_OK ALL_TESTS_PASSED"
       (error (cat "MD/thermo review regression: " (str x))))))

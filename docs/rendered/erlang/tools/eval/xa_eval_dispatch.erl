@@ -16,6 +16,10 @@ xae_dispatch_pure_tail(Bname, ArgVals, Genv) ->
         'f64*' -> xae_b_f64_mul(ArgVals, Genv);
         'f64/' -> xae_b_f64_div(ArgVals, Genv);
         f64sqrt -> xae_b_f64sqrt(ArgVals, Genv);
+        'f64-fma' -> xae_b_f64_fma(ArgVals, Genv);
+        'f32-fma' -> xae_b_f32_fma(ArgVals, Genv);
+        'f16-bits->f32' -> xae_b_f16_widen(ArgVals, Genv);
+        'f32->f16-bits' -> xae_b_f16_narrow(ArgVals, Genv);
         'f64<' -> xae_b_f64_lt(ArgVals, Genv);
         'f64>' -> xae_b_f64_gt(ArgVals, Genv);
         'f64=' -> xae_b_f64_eq(ArgVals, Genv);
@@ -81,6 +85,7 @@ xae_dispatch_pure_2(Bname, ArgVals, Genv) ->
         'bytes-scan-atom' -> xae_b_bytes_scan_atom(ArgVals, Genv);
         'bytes-find-byte' -> xae_b_bytes_find_byte(ArgVals, Genv);
         'bytes-find-non-ascii' -> xae_b_bytes_find_non_ascii(ArgVals, Genv);
+        'bytes-find-html-special' -> xae_b_bytes_find_html_special(ArgVals, Genv);
         'bytes-find-byte-in' -> xae_b_bounded_scan(ArgVals, "bytes-find-byte-in", find);
         'bytes-find-json-special' -> xae_b_bounded_scan(ArgVals, "bytes-find-json-special", special);
         'bytes-skip-json-ws' -> xae_b_bounded_scan(ArgVals, "bytes-skip-json-ws", ws);
@@ -149,6 +154,8 @@ xae_dispatch_pure_2(Bname, ArgVals, Genv) ->
         'u8-vec-ref' -> xae_b_u8_vec_ref(ArgVals, Genv);
         'u8-vec-set' -> xae_b_u8_vec_set(ArgVals, Genv);
         'u8-vec-copy-str' -> xae_b_u8_vec_copy_str(ArgVals, Genv);
+        'u8-vec-copy-str-2d' -> xae_b_u8_vec_copy_str_2d(ArgVals, Genv);
+        'u8-vec-blit-2d' -> xae_b_u8_vec_blit_2d(ArgVals, Genv);
         'u8-vec-find' -> xae_b_u8_vec_find(ArgVals, Genv);
         'u8-vec-sum' -> xae_b_u8_vec_sum(ArgVals, Genv);
         _ -> xae_dispatch_pure_tail(Bname, ArgVals, Genv)
@@ -362,7 +369,7 @@ xae_dispatch_builtin_go(Bname, ArgVals, Genv) ->
         'map-fold' -> xae_b_map_fold(ArgVals, Genv);
         force -> xae_b_force(ArgVals, Genv);
         AlCase_1 when AlCase_1 =:= 'strbuf-new'; AlCase_1 =:= 'strbuf-len'; AlCase_1 =:= 'strbuf-push-byte!'; AlCase_1 =:= 'strbuf-push-str!'; AlCase_1 =:= 'strbuf-push-slice!'; AlCase_1 =:= 'strbuf-push-i64!'; AlCase_1 =:= 'strbuf-push-backref!'; AlCase_1 =:= 'strbuf-to-str'; AlCase_1 =:= 'strbuf-clear!'; AlCase_1 =:= 'strbuf-push-u16!'; AlCase_1 =:= 'strbuf-push-u32!'; AlCase_1 =:= 'strbuf-push-u56!'; AlCase_1 =:= 'strbuf-push-u64!'; AlCase_1 =:= 'strbuf-push-f64!'; AlCase_1 =:= 'strbuf-push-f32!' -> xae_dispatch_strbuf(Bname, ArgVals, Genv);
-        AlCase_2 when AlCase_2 =:= 'read-file'; AlCase_2 =:= 'mmap-file'; AlCase_2 =:= 'write-file'; AlCase_2 =:= 'write-stdout'; AlCase_2 =:= 'append-file'; AlCase_2 =:= 'read-line'; AlCase_2 =:= 'bytes-write-file'; AlCase_2 =:= spawn; AlCase_2 =:= 'make-pid'; AlCase_2 =:= send; AlCase_2 =:= recv; AlCase_2 =:= 'recv-timeout'; AlCase_2 =:= monitor; AlCase_2 =:= 'node-listen'; AlCase_2 =:= 'node-connect'; AlCase_2 =:= 'sys-stat'; AlCase_2 =:= 'sys-lstat'; AlCase_2 =:= 'sys-readlink'; AlCase_2 =:= 'sys-getcwd'; AlCase_2 =:= 'sys-mkdir'; AlCase_2 =:= 'sys-rename'; AlCase_2 =:= 'sys-unlink'; AlCase_2 =:= 'sys-readdir'; AlCase_2 =:= 'sys-exec'; AlCase_2 =:= 'proc-spawn'; AlCase_2 =:= 'proc-write'; AlCase_2 =:= 'proc-read-line'; AlCase_2 =:= 'proc-wait'; AlCase_2 =:= f64; AlCase_2 =:= 'f64->int'; AlCase_2 =:= int; AlCase_2 =:= 'string-to-number'; AlCase_2 =:= 'f64->str'; AlCase_2 =:= f64sqrt; AlCase_2 =:= 'f64-vec-from-list'; AlCase_2 =:= 'f64-vec-dot'; AlCase_2 =:= 'f64-vec-add'; AlCase_2 =:= 'f64-vec-mul'; AlCase_2 =:= 'f64-vec-scale'; AlCase_2 =:= 'f64-vec-axpy'; AlCase_2 =:= 'i64-vec-make'; AlCase_2 =:= 'i64-vec-from-list'; AlCase_2 =:= 'i64-vec-sum'; AlCase_2 =:= 'f32-vec-make'; AlCase_2 =:= 'f32-vec-from-list'; AlCase_2 =:= 'f32-vec-dot'; AlCase_2 =:= 'f32-vec-add'; AlCase_2 =:= 'f32-vec-scale'; AlCase_2 =:= 'i32-vec-make'; AlCase_2 =:= 'i32-vec-from-list'; AlCase_2 =:= 'i32-vec-sum'; AlCase_2 =:= 'u8-vec-make'; AlCase_2 =:= 'u8-vec-from-list'; AlCase_2 =:= 'u8-vec-sum'; AlCase_2 =:= 'bytes-byte'; AlCase_2 =:= 'bytes-u32'; AlCase_2 =:= 'bytes-u64'; AlCase_2 =:= 'bytes-concat'; AlCase_2 =:= 'bytes-patch-u32'; AlCase_2 =:= 'bytes-u32-at'; AlCase_2 =:= 'bytes-u64-at'; AlCase_2 =:= 'bytes-i64-at'; AlCase_2 =:= 'bytes-xxh32'; AlCase_2 =:= 'bytes-xxh64'; AlCase_2 =:= 'bytes-xxh64-low'; AlCase_2 =:= 'f64-vec-make'; AlCase_2 =:= 'vec-make'; AlCase_2 =:= 'f64->bits'; AlCase_2 =:= 'bits->f64'; AlCase_2 =:= 'i64-popcnt'; AlCase_2 =:= 'i64-ctz'; AlCase_2 =:= 'i64-clz'; AlCase_2 =:= sha256; AlCase_2 =:= 'hmac-sha256' -> case (xae_genv_try_depth(Genv) > 0) of
+        AlCase_2 when AlCase_2 =:= 'read-file'; AlCase_2 =:= 'mmap-file'; AlCase_2 =:= 'write-file'; AlCase_2 =:= 'write-stdout'; AlCase_2 =:= 'append-file'; AlCase_2 =:= 'read-line'; AlCase_2 =:= 'bytes-write-file'; AlCase_2 =:= spawn; AlCase_2 =:= 'make-pid'; AlCase_2 =:= send; AlCase_2 =:= recv; AlCase_2 =:= 'recv-timeout'; AlCase_2 =:= monitor; AlCase_2 =:= 'node-listen'; AlCase_2 =:= 'node-connect'; AlCase_2 =:= 'sys-stat'; AlCase_2 =:= 'sys-lstat'; AlCase_2 =:= 'sys-readlink'; AlCase_2 =:= 'sys-getcwd'; AlCase_2 =:= 'sys-mkdir'; AlCase_2 =:= 'sys-rename'; AlCase_2 =:= 'sys-unlink'; AlCase_2 =:= 'sys-readdir'; AlCase_2 =:= 'sys-exec'; AlCase_2 =:= 'proc-spawn'; AlCase_2 =:= 'proc-write'; AlCase_2 =:= 'proc-read-line'; AlCase_2 =:= 'proc-wait'; AlCase_2 =:= f64; AlCase_2 =:= 'f64->int'; AlCase_2 =:= int; AlCase_2 =:= 'string-to-number'; AlCase_2 =:= 'f64->str'; AlCase_2 =:= f64sqrt; AlCase_2 =:= 'f64-fma'; AlCase_2 =:= 'f32-fma'; AlCase_2 =:= 'f16-bits->f32'; AlCase_2 =:= 'f32->f16-bits'; AlCase_2 =:= 'f64-vec-from-list'; AlCase_2 =:= 'f64-vec-dot'; AlCase_2 =:= 'f64-vec-add'; AlCase_2 =:= 'f64-vec-mul'; AlCase_2 =:= 'f64-vec-scale'; AlCase_2 =:= 'f64-vec-axpy'; AlCase_2 =:= 'i64-vec-make'; AlCase_2 =:= 'i64-vec-from-list'; AlCase_2 =:= 'i64-vec-sum'; AlCase_2 =:= 'f32-vec-make'; AlCase_2 =:= 'f32-vec-from-list'; AlCase_2 =:= 'f32-vec-dot'; AlCase_2 =:= 'f32-vec-add'; AlCase_2 =:= 'f32-vec-scale'; AlCase_2 =:= 'i32-vec-make'; AlCase_2 =:= 'i32-vec-from-list'; AlCase_2 =:= 'i32-vec-sum'; AlCase_2 =:= 'u8-vec-make'; AlCase_2 =:= 'u8-vec-from-list'; AlCase_2 =:= 'u8-vec-sum'; AlCase_2 =:= 'bytes-byte'; AlCase_2 =:= 'bytes-u32'; AlCase_2 =:= 'bytes-u64'; AlCase_2 =:= 'bytes-concat'; AlCase_2 =:= 'bytes-patch-u32'; AlCase_2 =:= 'bytes-u32-at'; AlCase_2 =:= 'bytes-u64-at'; AlCase_2 =:= 'bytes-i64-at'; AlCase_2 =:= 'bytes-xxh32'; AlCase_2 =:= 'bytes-xxh64'; AlCase_2 =:= 'bytes-xxh64-low'; AlCase_2 =:= 'f64-vec-make'; AlCase_2 =:= 'vec-make'; AlCase_2 =:= 'f64->bits'; AlCase_2 =:= 'bits->f64'; AlCase_2 =:= 'i64-popcnt'; AlCase_2 =:= 'i64-ctz'; AlCase_2 =:= 'i64-clz'; AlCase_2 =:= 'crc32-ieee-str'; AlCase_2 =:= 'crc32-ieee-u8-vec'; AlCase_2 =:= 'adler32-update'; AlCase_2 =:= 'adler32-combine'; AlCase_2 =:= 'u8-vec-u16-at'; AlCase_2 =:= 'u8-vec-u32-at'; AlCase_2 =:= 'u8-vec-u56-at'; AlCase_2 =:= 'u8-vec-set-u16'; AlCase_2 =:= 'u8-vec-set-u32'; AlCase_2 =:= 'u8-vec-set-u56'; AlCase_2 =:= 'u8-vec-copy'; AlCase_2 =:= 'u8-vec-fill'; AlCase_2 =:= sha256; AlCase_2 =:= 'hmac-sha256' -> case (xae_genv_try_depth(Genv) > 0) of
             true -> xae_dispatch_leaf(Bname, ArgVals, Genv);
             false ->
                 xae_unwrap_guard_mv(
@@ -538,6 +545,7 @@ xae_make_env_ex(IsChild) ->
             'bytes-scan-atom',
             'bytes-find-byte',
             'bytes-find-non-ascii',
+            'bytes-find-html-special',
             'bytes-i64-at',
             'bytes-find-byte-in',
             'bytes-find-json-special',
@@ -607,6 +615,8 @@ xae_make_env_ex(IsChild) ->
             'u8-vec-ref',
             'u8-vec-set',
             'u8-vec-copy-str',
+            'u8-vec-copy-str-2d',
+            'u8-vec-blit-2d',
             'u8-vec-find',
             'u8-vec-sum',
             f64,
@@ -621,6 +631,10 @@ xae_make_env_ex(IsChild) ->
             'f64<',
             'f64>',
             'f64=',
+            'f64-fma',
+            'f32-fma',
+            'f16-bits->f32',
+            'f32->f16-bits',
             'pvec-empty',
             pvecp,
             'pvec-len',

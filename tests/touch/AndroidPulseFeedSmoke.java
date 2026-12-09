@@ -825,7 +825,18 @@ public final class AndroidPulseFeedSmoke {
                 check(AlienJniBridge.nativeDestroy(h) == AmProtocol.AM_OK, "release destroy");
             }
             check(missingSymbol, "nativeHotReload must be omitted in release build");
-            System.out.println("[PASS] 9. -DALIEN_TOUCH_RELEASE verified: nativeHotReload symbol absent (UnsatisfiedLinkError)");
+            long t = AlienJniBridge.nativeCreate(0);
+            check(t != 0L, "release tape handle");
+            boolean missingTape = false;
+            try {
+                AlienJniBridge.startGestureTape(t);
+            } catch (UnsatisfiedLinkError expected) {
+                missingTape = true;
+            } finally {
+                check(AlienJniBridge.nativeDestroy(t) == AmProtocol.AM_OK, "release tape destroy");
+            }
+            check(missingTape, "nativeTapeStart must be omitted in release build");
+            System.out.println("[PASS] 9. -DALIEN_TOUCH_RELEASE verified: nativeHotReload + nativeTape* symbols absent (UnsatisfiedLinkError)");
             return;
         }
 
@@ -854,7 +865,44 @@ public final class AndroidPulseFeedSmoke {
             check((expectedPrefix + "4").equals(backend.getNode(newLabel).getText()),
                 "post-reload increment, got=" + backend.getNode(newLabel).getText());
         }
+        testGestureTape(counterBc);
         System.out.println("[PASS] 9. dev nativeHotReload state preservation + codeEpoch 1 -> 2");
+    }
+
+    /* Dev-only AmDevTape over JNI: record committed taps, replay them on reload. */
+    private static void testGestureTape(byte[] counterBc) {
+        HeadlessAndroidBackend backend = new HeadlessAndroidBackend();
+        int flags = AlienTouchHost.RELOAD_FLAG_DIFF | AlienTouchHost.RELOAD_FLAG_AUTO_MIGRATE;
+        try (AlienTouchHost host = new AlienTouchHost(0, backend)) {
+            check(host.loadBytecode(counterBc) == AmProtocol.AM_OK, "tape load");
+            check(host.sendViewport(16, 320 * 16, 640 * 16, 0, 0) == AmProtocol.AM_OK, "tape mount");
+            HeadlessAndroidBackend.HeadlessNode root = backend.getNode(backend.getRootId());
+            long label = root.children.get(0);
+            long button = root.children.get(1);
+            check(host.gestureTapeCount() == 0, "no tape before start");
+            check(host.hotReloadReplayTape(counterBc, flags) < 0, "replay without a tape is refused");
+            check(backend.simulateTap(button), "pre-tape tap");
+            check(host.startGestureTape() == AmProtocol.AM_OK, "tape start");
+            for (int i = 0; i < 4; i++) {
+                check(backend.simulateTap(button), "taped tap " + i);
+            }
+            check(host.gestureTapeCount() == 4, "four committed taps recorded, got=" + host.gestureTapeCount());
+            check("Count: 5".equals(backend.getNode(label).getText()), "Count: 5 before replay");
+            long epoch = host.getActiveCodeEpoch();
+            check(host.hotReloadReplayTape(counterBc, flags) == AmProtocol.AM_OK, "tape replay");
+            check(host.getActiveCodeEpoch() == epoch + 1L, "replay installs new code");
+            check("Count: 5".equals(backend.getNode(label).getText()),
+                "checkpoint 1 + 4 replayed taps, got=" + backend.getNode(label).getText());
+            check(host.gestureTapeCount() == 4, "replay does not re-record its history");
+            check(backend.simulateTap(button) && host.gestureTapeCount() == 5, "recording continues after replay");
+            check(host.stopGestureTape() == AmProtocol.AM_OK, "tape stop");
+            check(backend.simulateTap(button) && host.gestureTapeCount() == 5, "stopped tape records nothing");
+            check("Count: 7".equals(backend.getNode(label).getText()), "Count: 7 after stop");
+            check(host.hotReloadReplayTape(counterBc, flags) == AmProtocol.AM_OK, "replay after stop");
+            check("Count: 6".equals(backend.getNode(label).getText()),
+                "replay rebuilds checkpoint + 5 taps, got=" + backend.getNode(label).getText());
+        }
+        check(backend.getNodesView().isEmpty(), "tape host cleanup");
     }
 
     public static void main(String[] argv) throws Exception {

@@ -197,6 +197,71 @@
           (near "Granger null p" (at miss 1) 0.3544808199907867 1e-11)
           (fevd (ok (v/tsa-var-fevd m 40 l)) 0 0.0))))))
 
+;; Deterministic extreme-scale helper series for overflow and cancellation regressions.
+(def- scaled-seq ((i i64) (n i64) (sc f64) (idx i64) (val f64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (let ((x (if (fx= i idx) val (f64* sc (f64- (f64 (fxmod (fx+ (fx* i 37) 13) 19)) 9.2)))))
+      (scaled-seq (fx+ i 1) n sc idx val (f64-vec-set out i x)))))
+
+;; Verifies negative-gamma GJR-GARCH cancellation, alpha=0/Student-t 1e155 overflow, and extreme-scale ARIMA/VAR/HW.
+(def- numerical-extremes ((l b/TsaLimits)) -> (list int)
+  (let* ((y1 (f64-vec-from-list (list 0.5 -1.0e9 0.5 -0.5 0.3 -0.2 0.1 -0.1)))
+         (m1 (ok (g/tsa-garch-model 1 1 0 'normal (f64-vec-from-list (list 1.0 0.3 -0.3)) l)))
+         (m1b (ok (g/tsa-garch-model 1 1 1 'normal (f64-vec-from-list (list 1.0 0.3 -0.3 0.5)) l)))
+         (m2g (ok (g/tsa-garch-model 2 2 0 'normal (f64-vec-from-list (list 1.0 0.2 0.1 -0.2 -0.1)) l)))
+         (yfc (f64-vec-from-list (list 0.5 -0.5 0.3 -0.2 0.1 -0.1 0.2 -1.0e9)))
+         (y2 (scaled-seq 0 260 0.1 5 -1.0e9 (f64-vec-make 260 0.0)))
+         (y2p (scaled-seq 0 260 0.1 -1 0.0 (f64-vec-make 260 0.0)))
+         (y2z (scaled-seq 0 260 0.1 127 1.0e155 (f64-vec-make 260 0.0)))
+         (y2g (scaled-seq 0 260 1.0e19 -1 0.0 (f64-vec-make 260 0.0)))
+         (m2g-simd (ok (g/tsa-garch-model 1 1 1 'normal (f64-vec-from-list (list 1.0 0.3 -0.2 0.5)) l)))
+         (m2t (ok (g/tsa-garch-model 1 1 1 'student (f64-vec-from-list (list 1.0 0.3 -0.3 0.5 5.0)) l)))
+         (m2n (ok (g/tsa-garch-model 1 1 1 'student (f64-vec-from-list (list 0.05 0.15 -0.12 0.8 8.0)) l)))
+         (y3 (f64-vec-from-list (list 0.5 1.0e155 0.5 -0.5 0.3 -0.2 0.1 -0.1)))
+         (m3 (ok (g/tsa-garch-model 1 1 1 'student (f64-vec-from-list (list 1.0 0.0 0.1 0.5 5.0)) l)))
+         (m3p0 (ok (g/tsa-garch-model 0 1 1 'student (f64-vec-from-list (list 1.0 0.1 0.5 5.0)) l)))
+         (y4 (f64-vec-from-list (list 0.5 -0.5 0.3 -0.2 0.1 -0.1 0.2 1.0e155)))
+         (m4 (ok (g/tsa-garch-model 1 0 1 'student (f64-vec-from-list (list 1.0 0.1 0.5 5.0)) l)))
+         (y5 (f64-vec-from-list (list 0.5 1.0e147 0.5 -0.5 0.3 -0.2 0.1 -0.1)))
+         (m5 (ok (g/tsa-garch-model 1 0 1 'student (f64-vec-from-list (list 1.0 0.05 0.5 (f64+ 2.0 1.0e-15))) l)))
+         (ybc (scaled-seq 0 75 1.0e153 -1 0.0 (f64-vec-make 75 0.0)))
+         (yhi (scaled-seq 0 20 1.0e155 -1 0.0 (f64-vec-make 20 0.0)))
+         (yprof (scaled-seq 0 20 1.0e153 -1 0.0 (f64-vec-make 20 0.0)))
+         (yvar (scaled-seq 0 80 1.0e153 -1 0.0 (f64-vec-make 80 0.0)))
+         (yhw (b/tsa-tabulate 60 (lambda ((i i64)) -> f64
+                (f64+ 1.5e307 (f64* 2.0e306 (f64- (f64 (fxmod (fx+ (fx* i 31) 11) 13)) 6.1))))))
+         (fc1 (ok (g/tsa-garch-forecast y1 m1b 1.0 3 l)))
+         (fc-tail (ok (g/tsa-garch-forecast yfc m1 1.0 2 l)))
+         (sc3 (ok (g/tsa-garch-score y3 m3p0 1.0 l)))
+         (sc4 (ok (g/tsa-garch-score y4 m4 1.0 l)))
+         (sc5 (ok (g/tsa-garch-score y5 m5 1.0 l)))
+         (prof (ok (a/tsa-arma-profile yprof (f64-vec-make 1 0.5) (f64-vec-make 1 0.2) 0.0 l)))
+         (vm (ok (v/tsa-var-fit yvar 2 1 l)))
+         (hw (ok (a/tsa-holt-winters yhw 20 2 nil 0.3 0.1 0.2 l)))
+         (li (b/tsa-log1p (f64/ 1.0 0.0))))
+    (if (not (and (f64> li 1.0e308) (c/ctrl-vec-finite? sc3) (c/ctrl-vec-finite? sc4) (c/ctrl-vec-finite? sc5)
+                  (c/ctrl-vec-finite? (ok (v/tsa-var-fevd vm 4 l))) (c/ctrl-vec-finite? hw)))
+      (error "TSA numerical extreme check failed")
+      (list
+        (near "GJR neg-gamma b=0 loglik" (ok (g/tsa-garch-loglik y1 m1 1.0 l)) -4.6511627906976742e+17 1.0e6)
+        (near "GJR gen-order (2,2,0) safe loglik" (ok (g/tsa-garch-loglik y1 m2g 1.0 l)) -4.545454545454545e+17 1.0e6)
+        (near "GJR neg-gamma forecast" (f64-vec-ref fc1 0) 2.0064375 1e-12)
+        (near "GJR tail-shock forecast h1" (f64-vec-ref fc-tail 0) 1.0 1e-12)
+        (near "GJR tail-shock forecast h2" (f64-vec-ref fc-tail 1) 1.15 1e-12)
+        (near "GJR neg-gamma SIMD Student" (ok (g/tsa-garch-loglik y2 m2t 1.0 l)) -434.75820644815258 1e-10)
+        (near "GJR neg-gamma SIMD plain" (ok (g/tsa-garch-loglik y2p m2n 1.0 l)) -228.41172868290449 1e-10)
+        (near "GJR neg-gamma SIMD Gauss fallback" (ok (g/tsa-garch-loglik y2g m2g-simd 1.0e40 l)) -12457.79753024634 1e-8)
+        (near "GJR alpha=0 SIMD boundary 1e155" (ok (g/tsa-garch-loglik y2z m3 1.0 l)) -2448.4439186314544 1e-10)
+        (near "GJR alpha=0 pos 1e155 p=1" (ok (g/tsa-garch-loglik y3 m3 1.0 l)) -2145.1221587502814 1e-10)
+        (near "GJR alpha=0 pos 1e155 p=0" (ok (g/tsa-garch-loglik y3 m3p0 1.0 l)) -2145.1221587502814 1e-10)
+        (near "Student last 1e155" (ok (g/tsa-garch-loglik y4 m4 1.0 l)) -2144.7034352042201 1e-10)
+        (near "Student nu=2+1e-15 e=1e147" (ok (g/tsa-garch-loglik y5 m5 1.0 l)) -2999.9235813045466 1e-10)
+        (near "Backcast 1e153" (ok (g/tsa-garch-backcast ybc l)) 2.364411041006124e+307 1.0e293)
+        (near "ARMA scale-invariant 1e155" (ok (a/tsa-arma-loglik yhi (f64-vec-make 1 0.5) (f64-vec-make 1 0.2) 0.0 1.0e308 l))
+          -22190.769215989683 1e-8)
+        (near "ARMA profile scaled ll" (car prof) -7101.6825229984802 1e-8)
+        (near "ARMA profile scaled var" (cdr prof) 1.5080168796690638e+307 1.0e294)))))
+
 ;; Keep a raw binary64 transcript of all checked values for SHA-256 parity across targets.
 (def main () -> str
   (let ((y (small)) (l (b/tsa-default-limits)))
@@ -206,4 +271,4 @@
       (str (arma y (list 0.51 -0.27) (list 0.32) -17.60870660393885 l)) " "
       (str (integrated y l)) " " (str (diagnostics y l)) " " (str (smoothing l)) " "
       (str (arma-fit l)) " " (str (densities y l)) " " (str (garch-fit l)) " "
-      (str (student-fit l)) " " (str (var-fit l)))))
+      (str (student-fit l)) " " (str (var-fit l)) " " (str (numerical-extremes l)))))

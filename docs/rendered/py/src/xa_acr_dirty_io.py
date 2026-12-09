@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 27 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 25 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -317,42 +317,6 @@ def xa_acr_dio_reloc_targets():
         "rt_acr_io_fd_fsync_dir"
     ]
 
-# Emit forward normalized x86-64 ASM IR for raw Linux epoll and eventfd2 syscalls.
-# Linux x86-64 numbers: epoll_create1=291, epoll_ctl=233, epoll_wait=232, eventfd2=290.
-def xa_acr_dio_asm_ir():
-    return reverse(
-        xa_asm(
-            None,
-            label("rt_acr_sys_epoll_create1"),
-            mov_ri(0, 291),
-            syscall(),
-            ret(),
-            label("rt_acr_sys_epoll_ctl"),
-            mov_rr(10, 1),
-            mov_ri(0, 233),
-            syscall(),
-            ret(),
-            label("rt_acr_sys_epoll_wait"),
-            mov_rr(10, 1),
-            mov_ri(0, 232),
-            syscall(),
-            ret(),
-            label("rt_acr_sys_eventfd2"),
-            mov_ri(0, 290),
-            syscall(),
-            ret()
-        )
-    )
-
-# Declare handwritten ASM root signatures checked by xa-acr-c-check-asm-calls.
-def xa_acr_dio_asm_roots():
-    return [
-        ["rt_acr_sys_epoll_create1", ["i64"], ["i64"]],
-        ["rt_acr_sys_epoll_ctl", ["i64", "i64", "i64", "i64"], ["i64"]],
-        ["rt_acr_sys_epoll_wait", ["i64", "i64", "i64", "i64"], ["i64"]],
-        ["rt_acr_sys_eventfd2", ["i64", "i64"], ["i64"]]
-    ]
-
 # Return static AIR (data ...) forms for dirty I/O env key, empty string, and errors.
 # local
 def xa_acr_dio_data_forms():
@@ -386,42 +350,10 @@ def xa_acr_dio_data_forms():
         ]
     ]
 
-# Emit the actor-side epoll wait and read-file wrappers.
+# Emit the actor-side read-file wrapper that parks the caller during blocking reads.
 # local
 def xa_acr_dio_abi_read():
     return [
-        [
-            sym("routine"),
-            "rt_acr_epoll_wait_fd",
-            [[sym("fd_i64"), sym("i64")], [sym("events_i64"), sym("i64")], [sym("timeout_ms_i64"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
-            [
-                sym("let*"),
-                [
-                    [sym("act"), sym("i64"), [sym("call"), "rt_acr_current_actor"]],
-                    [sym("job"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 128]]],
-                    [
-                        sym("tmo"),
-                        sym("i64"),
-                        [
-                            sym("if"),
-                            [sym("or"), [sym("<"), sym("timeout_ms_i64"), 0], [sym(">"), sym("timeout_ms_i64"), 60000]],
-                            60000,
-                            sym("timeout_ms_i64")
-                        ]
-                    ]
-                ],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 16, 9],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 24, sym("fd_i64")],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 32, sym("events_i64")],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 40, sym("tmo")],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 48, 0],
-                [sym("call-void"), "rt_acr_dio_submit_and_wait", sym("act"), sym("job")],
-                [sym("ret"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("job")], 56]]
-            ]
-        ],
         [
             sym("routine"),
             "rt_acr_io_read_file",
@@ -2414,7 +2346,6 @@ def xa_acr_dio_expected_sigs():
         ["rt_acr_dio_fast_ensure", None, None],
         ["rt_acr_dio_enqueue", ["i64", "i64"], None],
         ["rt_acr_dio_submit_and_wait", ["i64", "i64"], None],
-        ["rt_acr_epoll_wait_fd", ["i64", "i64", "i64"], ["i64"]],
         ["rt_acr_io_read_file", ["val"], ["val"]],
         ["rt_acr_dio_finish_write_handoff", ["i64", "i64", "i64", "i64", "i64", "i64"], None],
         ["rt_acr_io_write_file", ["val", "val"], ["val"]],
@@ -2499,8 +2430,8 @@ def xa_acr_dio_combined_manifest():
         xa_append_fast(xa_acr_rt_forms(), xa_acr_dio_forms()),
         xa_append_fast(xa_acr_rt_expected_sigs(), xa_acr_dio_expected_sigs()),
         None,
-        xa_append_fast(xa_acr_rt_asm_ir(), xa_acr_dio_asm_ir()),
-        xa_append_fast(xa_acr_rt_asm_roots(), xa_acr_dio_asm_roots()),
+        xa_acr_rt_asm_ir(),
+        xa_acr_rt_asm_roots(),
         xa_append_fast(xa_acr_rt_data_ir(), xa_acr_dio_data_ir()),
         xa_append_fast(xa_acr_rt_data_labels(), xa_acr_dio_data_labels()),
         xa_append_fast(xa_acr_rt_reloc_targets(), xa_acr_dio_reloc_targets())

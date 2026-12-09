@@ -1,0 +1,583 @@
+;;; Capability-free Q4 layout, text measurement, gesture, and accessibility models.
+;;; Coordinates are sixteenths of a point. Viewports and item windows are half-open.
+;;; The optional C11 companion consumes the same Q4 geometry, gesture state, and normalized
+;;; text/a11y metrics. Hosts own font shaping, platform role mapping, and animation.
+
+(module touch.primitives
+  (export Grid grid grid-height grid-item grid-window
+          ItemRect Range Masonry masonry masonry-height masonry-item masonry-window
+          masonry-column-window masonry-column-index
+          Section make-Section PinnedHeader sticky-header
+          TextSpan make-TextSpan TextCluster make-TextCluster text-clusters
+          TextLine TextMeasure measure-clusters measure-text TextCache text-cache
+          Gesture state-kind state-offset pull-step sheet-anchor sheet-step swipe-step
+          A11yNode make-A11yNode A11yIssue focus-order lint-a11y
+          ItemRect-row ItemRect-column ItemRect-x-q4 ItemRect-y-q4 ItemRect-w-q4 ItemRect-h-q4
+          Range-first Range-end PinnedHeader-id PinnedHeader-y-q4
+          TextSpan-text TextSpan-bold TextSpan-italic TextSpan-color-rgba TextSpan-font-size-q4 TextSpan-link-id
+          TextCluster-start TextCluster-end TextCluster-width TextCluster-height TextCluster-ellipsis-width
+          TextCluster-kind TextCluster-break-before
+          TextLine-start TextLine-end TextLine-width-q4 TextLine-height-q4 TextLine-ellipsis
+          TextMeasure-width-q4 TextMeasure-height-q4 TextMeasure-line-count TextMeasure-truncated TextMeasure-lines
+          TextCache-measure A11yNode-id A11yIssue-id A11yIssue-code)
+  (import result :as res)
+  (import unicode :as uc)
+  (import unicode_seg :as seg)
+  (import unicode_utf8 :as utf)
+
+  ;; Small scalar arithmetic keeps the gesture hot paths in the fixnum range.
+  (def- min2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Return the larger coordinate without constructing a numeric object.
+  (def- max2 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Bound external coordinates before multiplying or adding them.
+  (def- clamp ((x i64) (lo i64) (hi i64)) -> i64 (min2 hi (max2 lo x)))
+
+  ;; Normalize an individual extent; aggregate layout coordinates may be wider.
+  (def- extent ((x i64)) -> i64 (clamp x 0 2147483647))
+
+  ;; Normalize a scroll coordinate so padded viewport arithmetic cannot overflow.
+  (def- scroll ((x i64)) -> i64 (clamp x -72057594037927936 72057594037927936))
+
+  ;; Row-major uniform geometry, with no trailing spacing.
+  (struct Grid (count i64) (columns i64) (width i64) (cell-height i64) (x-gap i64) (y-gap i64))
+
+  ;; Rectangle in content coordinates; row is the ordinal within the column.
+  (struct ItemRect (row i64) (column i64) (x-q4 i64) (y-q4 i64) (w-q4 i64) (h-q4 i64))
+
+  ;; A half-open range of candidate indices, empty when first equals end.
+  (struct Range (first i64) (end i64))
+
+  ;; Normalize dimensions and bound counts so even the largest row offset fits a fixnum.
+  (def grid ((count i64) (columns i64) (width i64) (height i64) (x-gap i64) (y-gap i64)) -> Grid
+    (make-Grid (clamp count 0 16777216) (clamp columns 1 16777216)
+               (max2 1 (extent width)) (max2 1 (extent height)) (extent x-gap) (extent y-gap)))
+
+  ;; Exact content height includes the final partial row but no trailing gap.
+  (def grid-height ((g Grid)) -> i64
+    (let ((n (Grid-count g)) (c (Grid-columns g)))
+      (if (= n 0) 0 (+ (Grid-cell-height g) (* (/ (- n 1) c) (+ (Grid-cell-height g) (Grid-y-gap g)))))))
+
+  ;; Resolve an index without reading any layout cache, or nil outside the grid.
+  (def grid-item ((g Grid) (i i64)) -> (? ItemRect)
+    (if (or (< i 0) (>= i (Grid-count g))) nil
+      (let* ((row (/ i (Grid-columns g))) (col (fxmod i (Grid-columns g))))
+        (make-ItemRect row col (* col (+ (Grid-width g) (Grid-x-gap g)))
+                       (* row (+ (Grid-cell-height g) (Grid-y-gap g))) (Grid-width g) (Grid-cell-height g)))))
+
+  ;; Window whole rows intersecting the vertically overscanned viewport, excluding gaps.
+  (def grid-window ((g Grid) (y i64) (height i64) (overscan i64)) -> Range
+    (if (<= height 0) (make-Range 0 0)
+      (let* ((pad (extent overscan)) (lo (- (scroll y) pad)) (hi (+ (scroll y) (extent height) pad))
+             (step (+ (Grid-cell-height g) (Grid-y-gap g))) (c (Grid-columns g)) (n (Grid-count g))
+             (first (if (< lo 0) 0 (/ (+ lo (Grid-y-gap g)) step)))
+             (end (if (<= hi 0) 0 (+ 1 (/ (- hi 1) step))))
+             ;; Clamp row indices before multiplication, even for a distant scroll position.
+             (rows (+ 1 (/ (max2 0 (- n 1)) c))))
+        (make-Range (min2 n (* c (min2 rows first))) (min2 n (* c (min2 rows end)))))))
+
+  ;; Each item stores (column, row, top, bottom, prefix-max-bottom). Column windows use a second,
+  ;; compact column-major index; starts holds the offsets of its contiguous column slices.
+  (struct Masonry (count i64) (columns i64) (width i64) (x-gap i64) (content-height i64)
+                   (items i64-vec) (starts i64-vec) (indices i64-vec))
+
+  ;; Column heap entries are (next-top, column, row); ties go to the leftmost column.
+  (def- heap-write ((heap !i64-vec) (i i64) (y i64) (c i64) (row i64)) -> !i64-vec
+    (let* ((off (* i 3))
+           ((a !i64-vec) (i64-vec-set heap off y))
+           ((b !i64-vec) (i64-vec-set a (+ off 1) c)))
+      (i64-vec-set b (+ off 2) row)))
+
+  ;; Initially all columns are empty and ID order already satisfies the heap invariant.
+  (def- heap-init ((i i64) (n i64) (heap !i64-vec)) -> !i64-vec
+    (if (= i n) heap (heap-init (+ i 1) n (heap-write heap i 0 i 0))))
+
+  ;; Compare the heap key without packing coordinates or losing tie precision.
+  (def- column-before? ((ay i64) (ac i64) (by i64) (bc i64)) -> bool
+    (or (< ay by) (and (= ay by) (< ac bc))))
+
+  ;; The only changed key increased; sift it down from the root in O(log columns).
+  (def- heap-drop ((heap !i64-vec) (i i64) (n i64) (y i64) (c i64) (row i64)) -> !i64-vec
+    (let ((left (+ (* i 2) 1)))
+      (if (>= left n) (heap-write heap i y c row)
+        (let* ((right (+ left 1)) (a (* left 3)) (b (* right 3))
+               (child (if (and (< right n) (column-before? (at heap b) (at heap (+ b 1))
+                                                          (at heap a) (at heap (+ a 1)))) right left))
+               (off (* child 3)) (cy (at heap off)) (cc (at heap (+ off 1))) (cr (at heap (+ off 2))))
+          (if (column-before? cy cc y c)
+            (heap-drop (heap-write heap i cy cc cr) child n y c row)
+            (heap-write heap i y c row))))))
+
+  ;; Advance the shortest column and record monotone top and prefix-bottom indices.
+  (def- place ((hs i64-vec) (i i64) (n i64) (columns i64) (gap i64) (highest i64)
+               (heap !i64-vec) (items !i64-vec)) -> i64-vec
+    (if (= i n) items
+      (let* ((y (at heap 0)) (c (at heap 1)) (row (at heap 2))
+             (bottom (+ y (max2 1 (extent (at hs i))))) (peak (max2 highest bottom)) (o (* i 5))
+             ((next !i64-vec) (heap-drop heap 0 columns (+ bottom gap) c (+ row 1)))
+             ((a !i64-vec) (i64-vec-set items o c))
+             ((b !i64-vec) (i64-vec-set a (+ o 1) row))
+             ((d !i64-vec) (i64-vec-set b (+ o 2) y))
+             ((e !i64-vec) (i64-vec-set d (+ o 3) bottom))
+             ((f !i64-vec) (i64-vec-set e (+ o 4) peak)))
+        (place hs (+ i 1) n columns gap peak next f))))
+
+  ;; Count column membership for the compact index, including empty columns.
+  (def- count-columns ((items i64-vec) (i i64) (n i64) (out !i64-vec)) -> i64-vec
+    (if (= i n) out
+      (let* ((c (at items (* i 5))) (v (+ 1 (at out c))))
+        (count-columns items (+ i 1) n (i64-vec-set out c v)))))
+
+  ;; Use prefix sums to partition the column-major index.
+  (def- column-starts ((counts i64-vec) (i i64) (n i64) (pos i64) (out !i64-vec)) -> i64-vec
+    (if (= i n) (i64-vec-set out i pos)
+      (column-starts counts (+ i 1) n (+ pos (at counts i)) (i64-vec-set out i pos))))
+
+  ;; Map column-local ordinal back to the original item index in O(1).
+  (def- column-indices ((items i64-vec) (starts i64-vec) (i i64) (n i64) (out !i64-vec)) -> i64-vec
+    (if (= i n) out
+      (let* ((o (* i 5)) (c (at items o)) (row (at items (+ o 1))))
+        (column-indices items starts (+ i 1) n (i64-vec-set out (+ (at starts c) row) i)))))
+
+  ;; Build once in O(items × log(columns + 1)), with O(items) storage. Scroll never rebuilds it.
+  (def masonry ((heights i64-vec) (columns i64) (width i64) (x-gap i64) (y-gap i64)) -> Masonry
+    (let* ((n (min2 (len heights) 16777216)) (c (clamp columns 1 (max2 1 n)))
+           ((heap !i64-vec) (heap-init 0 c (i64-vec-make (* c 3) 0)))
+           (items (place heights 0 n c (extent y-gap) 0 heap (i64-vec-make (* n 5) 0)))
+           (counts (count-columns items 0 n (i64-vec-make c 0)))
+           (starts (column-starts counts 0 c 0 (i64-vec-make (+ c 1) 0))))
+      (make-Masonry n c (max2 1 (extent width)) (extent x-gap)
+        (if (= n 0) 0 (at items (- (* n 5) 1))) items starts
+        (column-indices items starts 0 n (i64-vec-make n 0)))))
+
+  ;; Retrieve content height without walking column tails.
+  (def masonry-height ((m Masonry)) -> i64 (Masonry-content-height m))
+
+  ;; Resolve one waterfall item in constant time, or nil outside the layout.
+  (def masonry-item ((m Masonry) (i i64)) -> (? ItemRect)
+    (if (or (< i 0) (>= i (Masonry-count m))) nil
+      (let* ((items (Masonry-items m)) (o (* i 5)) (c (at items o)) (y (at items (+ o 2))))
+        (make-ItemRect (at items (+ o 1)) c (* c (+ (Masonry-width m) (Masonry-x-gap m))) y
+                       (Masonry-width m) (- (at items (+ o 3)) y)))))
+
+  ;; Upper bound on a monotone field. A column search dereferences its index slice.
+  (def- masonry-search ((m Masonry) (lo i64) (hi i64) (field i64) (key i64) (by-column bool)) -> i64
+    (if (>= lo hi) lo
+      (let* ((mid (+ lo (/ (- hi lo) 2))) (i (if by-column (at (Masonry-indices m) mid) mid))
+             (v (at (Masonry-items m) (+ (* i 5) field))))
+        (if (<= v key) (masonry-search m (+ mid 1) hi field key by-column)
+          (masonry-search m lo mid field key by-column)))))
+
+  ;; O(log items) enclosing range. An earlier tall item can enclose offscreen items in other columns.
+  ;; For exact visibility without scanning that envelope, use masonry-column-window on each column.
+  (def masonry-window ((m Masonry) (y i64) (height i64) (overscan i64)) -> Range
+    (if (<= height 0) (make-Range 0 0)
+      (let* ((pad (extent overscan)) (lo (- (scroll y) pad)) (hi (+ (scroll y) (extent height) pad))
+             (n (Masonry-count m)) (end (masonry-search m 0 n 2 (- hi 1) nil)))
+        (make-Range (masonry-search m 0 end 4 lo nil) end))))
+
+  ;; O(log items-in-column) exact visible range, in column-local ordinals.
+  (def masonry-column-window ((m Masonry) (column i64) (y i64) (height i64) (overscan i64)) -> Range
+    (if (or (<= height 0) (< column 0) (>= column (Masonry-columns m))) (make-Range 0 0)
+      (let* ((starts (Masonry-starts m)) (start (at starts column)) (stop (at starts (+ column 1)))
+             (pad (extent overscan)) (lo (- (scroll y) pad)) (hi (+ (scroll y) (extent height) pad))
+             (end (masonry-search m start stop 2 (- hi 1) t)))
+        (make-Range (- (masonry-search m start end 3 lo t) start) (- end start)))))
+
+  ;; Translate an ordinal from a column window to a data-source index; -1 for bad coordinates.
+  (def masonry-column-index ((m Masonry) (column i64) (row i64)) -> i64
+    (if (or (< column 0) (>= column (Masonry-columns m)) (< row 0)) -1
+      (let* ((s (Masonry-starts m)) (base (at s column)) (count (- (at s (+ column 1)) base)))
+        (if (>= row count) -1 (at (Masonry-indices m) (+ base row))))))
+
+  ;; Input headers are sorted by content offset. Equal starts select the later entry.
+  (struct Section (id i64) (top-q4 i64) (height-q4 i64))
+
+  ;; The pinned header's viewport-local translation, always nonpositive.
+  (struct PinnedHeader (id i64) (y-q4 i64))
+
+  ;; Find the first section strictly after the viewport origin.
+  (def- section-end ((xs (vec Section)) (y i64) (lo i64) (hi i64)) -> i64
+    (if (>= lo hi) lo
+      (let ((mid (+ lo (/ (- hi lo) 2))))
+        (if (<= (Section-top-q4 (at xs mid)) y) (section-end xs y (+ mid 1) hi)
+          (section-end xs y lo mid)))))
+
+  ;; Pin the active header at zero until the next header pushes its bottom out of the way.
+  (def sticky-header ((xs (vec Section)) (y i64)) -> (? PinnedHeader)
+    (let ((i (section-end xs y 0 (len xs))))
+      (if (= i 0) nil
+        (let* ((current (at xs (- i 1))) (h (extent (Section-height-q4 current)))
+               (push (if (= i (len xs)) 0
+                       (let ((distance (- (Section-top-q4 (at xs i)) y)))
+                         (if (>= distance h) 0 (- distance h))))))
+          (make-PinnedHeader (Section-id current) push)))))
+
+  ;; Attributed runs are retained by the caller; line ranges address their concatenated UTF-8 bytes.
+  (struct TextSpan (text str) (bold bool) (italic bool) (color-rgba i64) (font-size-q4 i64) (link-id i64))
+
+  ;; Renderer-neutral cluster metrics. Kind: 0 content, 1 trimmable space, 2 mandatory break.
+  (struct TextCluster (start i64) (end i64) (width i64) (height i64) (ellipsis-width i64)
+                      (kind i64) (break-before bool))
+
+  ;; Lines may end with an implicit U+2026 in the first cluster's style, outside the byte range.
+  (struct TextLine (start i64) (end i64) (width-q4 i64) (height-q4 i64) (ellipsis bool))
+
+  ;; A deterministic measurement model, not font shaping or a bidi renderer.
+  (struct TextMeasure (width-q4 i64) (height-q4 i64) (line-count i64) (truncated bool) (lines (list TextLine)))
+
+  ;; Span data needed by the sequential source-byte cursor.
+  (struct Run (end i64) (em i64) (extra i64))
+
+  ;; Build one validated buffer so styling changes cannot split words or grapheme clusters.
+  (def- text-source ((spans (list TextSpan)) (pos i64) (buf !strbuf) (runs (list Run)))
+    -> (res/Result (pair str (list Run)) str)
+    (if (null spans) (res/Ok (cons (strbuf-to-str buf) (reverse runs)))
+      (let* ((s (car spans)) (txt (TextSpan-text s)) (n (len txt)) (end (+ pos n))
+             (em (clamp (TextSpan-font-size-q4 s) 1 65536))
+             (extra (+ (if (TextSpan-bold s) (/ (+ em 15) 16) 0)
+                       (if (TextSpan-italic s) (/ (+ em 31) 32) 0))))
+        (cond
+          ((= n 0) (text-source (cdr spans) pos buf runs))
+          ((> end (utf/max-bytes)) (res/Err "touch text exceeds 64 MiB"))
+          ((< (utf/valid-to txt 0 n) n) (res/Err "invalid UTF-8 in touch text span"))
+          (t (text-source (cdr spans) end (strbuf-push-str! buf txt) (cons (make-Run end em extra) runs)))))))
+
+  ;; Advance past exhausted styled runs, including changes inside a grapheme.
+  (def- run-at ((runs (list Run)) (i i64)) -> (list Run)
+    (if (or (null runs) (< i (Run-end (car runs)))) runs (run-at (cdr runs) i)))
+
+  ;; Classify mandatory Unicode separators and discardable whitespace, not NBSP or narrow NBSP.
+  (def- cluster-kind ((cp i64)) -> i64
+    (cond ((or (and (>= cp 10) (<= cp 13)) (= cp 133) (= cp 8232) (= cp 8233)) 2)
+          ((or (= cp 9) (= cp 32) (= cp 5760) (and (>= cp 8192) (<= cp 8203) (not (= cp 8199)))
+               (= cp 8287) (= cp 12288)) 1)
+          (t 0)))
+
+  ;; Suppress optional breaks adjacent to nonbreaking spaces or word joiners.
+  (def- glue? ((cp i64)) -> bool
+    (or (= cp 160) (= cp 8199) (= cp 8239) (= cp 8288) (= cp 65279)))
+
+  ;; Approximate one glyph. Tabs are four narrow spaces, wide/emoji scalars one em.
+  (def- advance ((cp i64) (em i64) (extra i64)) -> i64
+    (let ((cols (cond ((= cp 9) 4) ((and (>= cp 127462) (<= cp 127487)) 2) (t (uc/cp-width cp)))))
+      (if (<= cols 0) 0 (+ (/ (+ (* cols em) 1) 2) extra))))
+
+  ;; Fold the full grapheme, counting joined emoji once and keeping the tallest intersecting style.
+  (def- cluster-metrics ((s str) (i i64) (end i64) (runs (list Run)) (emoji-base bool)
+                         (width i64) (height i64)) -> (pair (list Run) (pair i64 i64))
+    (if (>= i end) (cons runs (cons width height))
+      (let* ((rs (run-at runs i)) (run (car rs)) (em (Run-em run)) (d (utf/dec s i end))
+             (cp (fxshr d 3)) (w (if (and emoji-base (= cp 65039)) (+ em (Run-extra run))
+                                    (advance cp em (Run-extra run)))))
+        (cluster-metrics s (+ i (fxand d 7)) end rs emoji-base (max2 width w)
+                         (max2 height (/ (+ (* em 5) 3) 4))))))
+
+  ;; Consume Unicode word boundaries up to the current grapheme position.
+  (def- words-at ((words (list i64)) (i i64)) -> (list i64)
+    (if (or (null words) (>= (car words) i)) words (words-at (cdr words) i)))
+
+  ;; Produce measurable graphemes in source order with optional word/CJK breaks.
+  (def- clusters ((s str) (i i64) (n i64) (runs (list Run)) (words (list i64))
+                  (prev i64) (acc (list TextCluster))) -> (list TextCluster)
+    (if (>= i n) (reverse acc)
+      (let* ((rs (run-at runs i)) (run (car rs)) (ws (words-at words i))
+             (end (seg/grapheme-next s i n)) (cp (fxshr (utf/dec s i n) 3))
+             (m (cluster-metrics s i end rs (uc/emoji? cp) 0 0)) (kind (cluster-kind cp))
+             (soft (and (> i 0) (not (= kind 1)) (not (glue? prev)) (not (glue? cp))
+                        (or (= (cluster-kind prev) 1) (and (not (null ws)) (= (car ws) i))))))
+        (clusters s end n (car m) ws cp
+          (cons (make-TextCluster i end (if (= kind 2) 0 (car (cdr m))) (cdr (cdr m))
+                  (advance 8230 (Run-em run) (Run-extra run)) kind soft) acc)))))
+
+  ;; Expose the canonical metric stream for hosts that have their own line renderer.
+  (def text-clusters ((spans (list TextSpan))) -> (res/Result (list TextCluster) str)
+    (match (text-source spans 0 (strbuf-new 64) nil)
+      ((res/Err e) (res/Err e))
+      ((res/Ok src)
+       (match (seg/word-bounds (car src))
+         ((res/Err e) (res/Err e))
+         ((res/Ok words) (res/Ok (clusters (car src) 0 (len (car src)) (cdr src) words -1 nil)))))))
+
+  ;; Snapshot the trimmed line and the continuation, which may be after whitespace or a newline.
+  (struct Fit (end i64) (width i64) (height i64) (next (list TextCluster)) (break-tail (? TextCluster)))
+
+  ;; A space that overflows is omitted, together with the rest of that whitespace run.
+  (def- skip-spaces ((xs (list TextCluster))) -> (list TextCluster)
+    (if (or (null xs) (not (= (TextCluster-kind (car xs)) 1))) xs (skip-spaces (cdr xs))))
+
+  ;; Continue at a new position without adding trimmed whitespace to the line box.
+  (def- fit-continue ((f Fit) (next (list TextCluster))) -> Fit
+    (make-Fit (Fit-end f) (Fit-width f) (Fit-height f) next nil))
+
+  ;; A whitespace run may lead straight to a mandatory break; consume that break on this line.
+  (def- after-spaces ((fit Fit) (xs (list TextCluster))) -> Fit
+    (let ((next (skip-spaces xs)))
+      (if (and (not (null next)) (= (TextCluster-kind (car next)) 2))
+        (make-Fit (Fit-end fit) (Fit-width fit) (Fit-height fit) (cdr next) (car next))
+        (fit-continue fit next))))
+
+  ;; Greedy fit with one rollback checkpoint. If an unbreakable word is too wide, split at a grapheme.
+  (def- fit-line ((xs (list TextCluster)) (limit i64) (raw i64) (raw-h i64) (seen bool)
+                  (fit Fit) (checkpoint (? Fit))) -> Fit
+    (if (null xs) (fit-continue fit nil)
+      (let* ((c (car xs)) (kind (TextCluster-kind c)) (width (+ raw (TextCluster-width c)))
+             (h (max2 raw-h (TextCluster-height c)))
+             (break (if (and seen (TextCluster-break-before c)) (fit-continue fit xs) checkpoint)))
+        (cond
+          ((= kind 2)
+           (make-Fit (Fit-end fit) (Fit-width fit) (if seen (Fit-height fit) h) (cdr xs) c))
+          ((and seen (> width limit))
+           (cond ((= kind 1) (after-spaces fit xs))
+                 ((not (null break)) break)
+                 (t (fit-continue fit xs))))
+          ((= kind 1) (fit-line (cdr xs) limit width h t fit break))
+          (t (let ((w (min2 width limit)))
+               (fit-line (cdr xs) limit w h t (make-Fit (TextCluster-end c) w h (cdr xs) nil) break)))))))
+
+  ;; Refit a prefix of the final line with space reserved for the ellipsis, without trimming mid-grapheme.
+  (def- ellipsis-fit ((xs (list TextCluster)) (end i64) (limit i64) (w i64) (h i64) (fit Fit)) -> Fit
+    (if (null xs) fit
+      (let* ((c (car xs)) (width (+ w (TextCluster-width c))) (height (max2 h (TextCluster-height c))))
+        (if (or (> (TextCluster-end c) end) (> width limit) (= (TextCluster-kind c) 2)) fit
+          (ellipsis-fit (cdr xs) end limit width height
+            (if (= (TextCluster-kind c) 1) fit (make-Fit (TextCluster-end c) width height nil nil)))))))
+
+  ;; Collect measured lines and account for a terminal mandatory break as a trailing blank line.
+  (def- measure-lines ((xs (list TextCluster)) (limit i64) (max-lines i64) (n i64) (w i64) (h i64)
+                       (acc (list TextLine))) -> TextMeasure
+    (if (null xs) (make-TextMeasure w h n nil (reverse acc))
+      (let* ((head (skip-spaces xs)) (c (if (null head) (car xs) (car head)))
+             (start (TextCluster-start c)) (base (TextCluster-height c))
+             (fit (fit-line head limit 0 0 nil (make-Fit start 0 base nil nil) nil))
+             (next (Fit-next fit)) (tail (Fit-break-tail fit)) (more (or (not (null next)) (not (null tail))))
+             (cut (and (= (+ n 1) max-lines) more)) (ew (TextCluster-ellipsis-width c))
+             (dots (and cut (<= ew limit)))
+             (part (if dots (ellipsis-fit head (Fit-end fit) (- limit ew) 0 0 (make-Fit start 0 0 nil nil)) fit))
+             (lw (+ (Fit-width part) (if dots ew 0))) (lh (if dots (max2 base (Fit-height part)) (Fit-height part)))
+             (line (make-TextLine start (Fit-end part) lw lh dots))
+             (lines (cons line acc)) (width (max2 w lw)) (height (+ h lh)) (count (+ n 1)))
+        (cond
+          (cut (make-TextMeasure width height count t (reverse lines)))
+          ((and (null next) (not (null tail)))
+           (let ((end (TextCluster-end tail)) (blank (TextCluster-height tail)))
+             (make-TextMeasure width (+ height blank) (+ count 1) nil
+               (reverse (cons (make-TextLine end end 0 blank nil) lines)))))
+          (t (measure-lines next limit max-lines count width height lines))))))
+
+  ;; Lay out the canonical text-clusters stream. Trim edge whitespace, clip oversized clusters,
+  ;; and treat nonpositive max-lines as unlimited.
+  (def measure-clusters ((cs (list TextCluster)) (width i64) (max-lines i64)) -> TextMeasure
+    (measure-lines cs (extent width) max-lines 0 0 0 nil))
+
+  ;; Measure styled text with deterministic approximations; UTF-8 errors fail before wrapping.
+  (def measure-text ((spans (list TextSpan)) (width i64) (max-lines i64)) -> (res/Result TextMeasure str)
+    (match (text-clusters spans)
+      ((res/Err e) (res/Err e))
+      ((res/Ok cs) (res/Ok (measure-clusters cs width max-lines)))))
+
+  ;; Caller-owned single-entry cache, keyed structurally by all style/run fields and wrapping constraints.
+  (struct TextCache (spans (list TextSpan)) (width i64) (max-lines i64) (measure TextMeasure))
+
+  ;; Reuse the old memo by identity on a hit; invalid text never poisons a previous memo.
+  (def text-cache ((old (? TextCache)) (spans (list TextSpan)) (width i64) (max-lines i64))
+    -> (res/Result TextCache str)
+    (let ((w (extent width)) (n (max2 0 max-lines)))
+      (if (and (not (null old)) (= (TextCache-width old) w) (= (TextCache-max-lines old) n)
+               (equal (TextCache-spans old) spans))
+        (res/Ok old)
+        (match (measure-text spans w n)
+          ((res/Err e) (res/Err e))
+          ((res/Ok m) (res/Ok (make-TextCache spans w n m)))))))
+
+  ;; Lower three bits hold the phase/detent, upper bits hold a nonnegative Q4 offset.
+  (type Gesture i64)
+
+  ;; Access the scalar phase without allocating a tuple or return record.
+  (def state-kind ((state Gesture)) -> i64 (fxand state 7))
+
+  ;; Access the display offset (or the snap target during a settling phase).
+  (def state-offset ((state Gesture)) -> i64 (fxshr state 3))
+
+  ;; Pack a bounded offset and a phase into an immediate fixnum.
+  (def- gesture ((kind i64) (offset i64)) -> Gesture (fxor (fxshl offset 3) kind))
+
+  ;; Idle=0, pulling=1, armed=2, refreshing=3, settling=4. A refresh starts only on release.
+  ;; Events: drag, release, cancel, finish, settled. Drag is total displacement from the top edge.
+  (def pull-step ((state Gesture) (event sym) (drag i64)) -> Gesture
+    (let ((phase (state-kind state)))
+      (cond
+        ((eq event 'drag)
+         (if (fx>= phase 3) state
+           (let* ((d (extent drag)) (p (fx/ (fx* 2048 d) (fx+ 2048 d))))
+             (gesture (cond ((fx= p 0) 0) ((fx>= p 1024) 2) ((and (fx= phase 2) (fx>= p 896)) 2) (t 1)) p))))
+        ((and (eq event 'release) (fx= phase 2)) (gesture 3 1024))
+        ((and (or (eq event 'release) (eq event 'cancel)) (or (fx= phase 1) (fx= phase 2))) (gesture 4 0))
+        ((and (eq event 'finish) (fx= phase 3)) (gesture 4 0))
+        ((and (eq event 'settled) (fx= phase 4)) 0)
+        (t state))))
+
+  ;; Detents are collapsed=0, half=1, expanded=2, dismissed=3. Clamp against the usable viewport.
+  (def sheet-anchor ((detent i64) (viewport i64) (keyboard i64) (peek i64) (top i64)) -> i64
+    (let* ((h (extent viewport)) (usable (fx- h (min2 h (extent keyboard))))
+           (expanded (min2 usable (extent top))) (collapsed (max2 expanded (fx- usable (extent peek)))))
+      (cond ((fx= detent 0) collapsed) ((fx= detent 1) (clamp (fx/ usable 2) expanded collapsed))
+            ((fx= detent 2) expanded) (t h))))
+
+  ;; Absolute distance between bounded coordinates, for scalar detent comparisons.
+  (def- distance ((a i64) (b i64)) -> i64 (fx- (max2 a b) (min2 a b)))
+
+  ;; Travel of a clamped Q4/s velocity over the 180 ms release projection, truncated toward zero like the C11
+  ;; companion (`fx/` floors), so an upward and a downward fling of the same speed project the same distance.
+  (def- fling ((v i64)) -> i64
+    (let ((p (fx* v 180))) (if (fx< p 0) (fx- 0 (fx/ (fx- 0 p) 1000)) (fx/ p 1000))))
+
+  ;; Keep the current detent on ties (including detents merged by a large keyboard inset).
+  (def- sheet-nearest ((y i64) (h i64) (kb i64) (peek i64) (top i64) (dismiss bool)
+                       (i i64) (best i64) (dist i64)) -> i64
+    (if (fx>= i (if dismiss 4 3)) best
+      (let ((d (distance y (sheet-anchor i h kb peek top))))
+        (if (fx< d dist) (sheet-nearest y h kb peek top dismiss (fx+ i 1) i d)
+          (sheet-nearest y h kb peek top dismiss (fx+ i 1) best dist)))))
+
+  ;; Drag/release y is an absolute top coordinate; velocity is Q4 points per second, downward positive.
+  ;; Release projects 180 ms. Cancel/insets snaps to the current detent; open resets a dismissed sheet.
+  (def sheet-step ((state Gesture) (event sym) (y i64) (velocity i64) (viewport i64)
+                   (keyboard i64) (peek i64) (top i64) (dismiss bool)) -> Gesture
+    (let* ((kind (state-kind state)) (h (extent viewport)) (kb (min2 h (extent keyboard)))
+           (open (if (fx> kind 2) 0 kind)) (anchor (sheet-anchor open h kb peek top))
+           (low (sheet-anchor 2 h kb peek top)) (high (if (and dismiss (fx= kb 0)) h (fx- h kb))))
+      (cond
+        ((eq event 'open) (gesture 0 (sheet-anchor 0 h kb peek top)))
+        ((fx>= kind 3) (gesture 3 h))
+        ((eq event 'drag) (gesture kind (clamp y low high)))
+        ((eq event 'release)
+         (let* ((v (clamp velocity -2147483647 2147483647))
+                (projected (clamp (fx+ (clamp y low high) (fling v)) low high))
+                (next (sheet-nearest projected h kb peek top (and dismiss (fx= kb 0)) 0 kind (distance projected anchor))))
+           (gesture next (sheet-anchor next h kb peek top))))
+        ((or (eq event 'cancel) (eq event 'insets)) (gesture kind anchor))
+        (t state))))
+
+  ;; Closed=0, dragging=1, revealed=2, committed=3, bouncing=4. Travel is toward the leading edge.
+  ;; Release commits at half a row (never before full action reveal); cancel bounces to zero.
+  ;; Send settled after the bounce, or reset to recycle a committed row.
+  (def swipe-step ((state Gesture) (event sym) (travel i64) (row-width i64) (action-width i64)) -> Gesture
+    (let* ((phase (state-kind state)) (w (max2 1 (extent row-width))) (a (clamp action-width 1 w))
+           (d (clamp travel 0 w)))
+      (cond
+        ((eq event 'reset) 0)
+        ((fx= phase 3) state)
+        ((eq event 'drag) (gesture 1 d))
+        ((and (eq event 'release) (fx= phase 1))
+         (cond ((fx>= d (max2 a (fx/ (fx+ w 1) 2))) (gesture 3 w))
+               ((fx>= d (fx/ (fx+ a 1) 2)) (gesture 2 a))
+               (t (gesture 4 0))))
+        ((and (eq event 'cancel) (or (fx= phase 1) (fx= phase 2))) (gesture 4 0))
+        ((and (eq event 'settled) (fx= phase 4)) 0)
+        (t state))))
+
+  ;; Normalized semantics from VoiceOver/TalkBack/ARIA adapters. Children are in author order.
+  ;; Role is a semantic token, not a visual/chrome role; heading-level 0 means unspecified.
+  (struct A11yNode (id i64) (role sym) (label str) (interactive bool) (focusable bool) (hidden bool)
+                   (disabled bool) (modal bool) (trap bool) (heading-level i64) (z i64) (order i64)
+                   (w-q4 i64) (h-q4 i64) (children (list A11yNode)))
+
+  ;; A lint record relates a stable node ID to an actionable check code.
+  (struct A11yIssue (id i64) (code sym))
+
+  ;; Skip hidden and disabled subtrees, including any modal traps they may contain.
+  (def- pruned? ((n A11yNode)) -> bool (or (A11yNode-hidden n) (A11yNode-disabled n)))
+
+  ;; Higher layers precede lower layers; inside a layer use logical reading order, then source order.
+  (def- a11y-first? ((a A11yNode) (b A11yNode)) -> bool
+    (or (> (A11yNode-z a) (A11yNode-z b))
+        (and (= (A11yNode-z a) (A11yNode-z b)) (<= (A11yNode-order a) (A11yNode-order b)))))
+
+  ;; Stable merge for accessibility sibling order.
+  (def- a11y-merge ((a (list A11yNode)) (b (list A11yNode)) (acc (list A11yNode))) -> (list A11yNode)
+    (cond ((null a) (append (reverse acc) b))
+          ((null b) (append (reverse acc) a))
+          ((a11y-first? (car a) (car b)) (a11y-merge (cdr a) b (cons (car a) acc)))
+          (t (a11y-merge a (cdr b) (cons (car b) acc)))))
+
+  ;; Split a contiguous prefix so ties retain author order across the merge.
+  (def- a11y-split ((xs (list A11yNode)) (n i64) (acc (list A11yNode))) -> (pair (list A11yNode) (list A11yNode))
+    (if (= n 0) (cons (reverse acc) xs) (a11y-split (cdr xs) (- n 1) (cons (car xs) acc))))
+
+  ;; Sort siblings in O(k log k), never reordering children across semantic groups.
+  (def- a11y-sort ((xs (list A11yNode)) (n i64)) -> (list A11yNode)
+    (if (<= n 1) xs
+      (let* ((mid (/ n 2)) (parts (a11y-split xs mid nil)))
+        (a11y-merge (a11y-sort (car parts) mid) (a11y-sort (cdr parts) (- n mid)) nil))))
+
+  ;; Select the first (topmost) visible trap, preferring nested overlays within that branch.
+  (def- find-trap ((xs (list A11yNode))) -> (? A11yNode)
+    (if (null xs) nil
+      (let* ((n (car xs)) (kids (A11yNode-children n)))
+        (if (pruned? n) (find-trap (cdr xs))
+          (let ((inner (find-trap (a11y-sort kids (len kids)))))
+            (cond ((not (null inner)) inner) ((A11yNode-trap n) n) (t (find-trap (cdr xs)))))))))
+
+  ;; Visit focus stops parent-first in each sorted subtree; structural nodes are not stops.
+  (def- focus-go ((xs (list A11yNode)) (acc (list i64))) -> (list i64)
+    (if (null xs) acc
+      (let* ((n (car xs)) (kids (A11yNode-children n)))
+        (if (pruned? n) (focus-go (cdr xs) acc)
+          (let ((a (if (or (A11yNode-focusable n) (A11yNode-interactive n) (eq (A11yNode-role n) 'heading)
+                              (control-role? (A11yNode-role n)))
+                     (cons (A11yNode-id n) acc) acc)))
+            (focus-go (cdr xs) (focus-go (a11y-sort kids (len kids)) a)))))))
+
+  ;; Restrict logical focus stops to the active modal subtree when it traps accessibility focus.
+  (def focus-order ((root A11yNode)) -> (list i64)
+    (let ((trap (find-trap (list root))))
+      (reverse (focus-go (if (null trap) (list root) (list trap)) nil))))
+
+  ;; Recognize the actionable roles expected from an adapter rather than generic visual roles.
+  (def- control-role? ((r sym)) -> bool
+    (or (eq r 'button) (eq r 'link) (eq r 'textbox) (eq r 'switch) (eq r 'checkbox) (eq r 'radio)
+        (eq r 'tab) (eq r 'slider) (eq r 'menuitem) (eq r 'combobox) (eq r 'spinbutton)
+        (eq r 'searchbox) (eq r 'option)))
+
+  ;; Treat Unicode spaces and invisible default-ignorable scalars as empty accessible names.
+  (def- blank-label? ((s str) (i i64) (end i64)) -> bool
+    (if (>= i end) t
+      (let* ((d (utf/dec s i end)) (cp (fxshr d 3)))
+        (and (>= d 0) (or (not (= (cluster-kind cp) 0)) (glue? cp) (uc/default-ignorable? cp))
+             (blank-label? s (+ i (fxand d 7)) end)))))
+
+  ;; Accumulate individual label, role, mobile target size, and modal containment failures.
+  (def- lint-node ((n A11yNode) (issues (list A11yIssue))) -> (list A11yIssue)
+    (let* ((id (A11yNode-id n)) (role (A11yNode-role n)) (label (A11yNode-label n))
+           (control (or (A11yNode-interactive n) (control-role? role)))
+           (a (if (and control (or (< (utf/valid-to label 0 (len label)) (len label)) (blank-label? label 0 (len label)))) (cons (make-A11yIssue id 'missing-label) issues) issues))
+           (b (if (and control (or (< (A11yNode-w-q4 n) 704) (< (A11yNode-h-q4 n) 704)))
+                (cons (make-A11yIssue id 'small-target) a) a))
+           (modal (A11yNode-modal n))
+           (c (if (or (and control (not (control-role? role)))
+                      (and modal (not (or (eq role 'dialog) (eq role 'alertdialog)))))
+                (cons (make-A11yIssue id 'missing-role) b) b)))
+      (if (and modal (not (A11yNode-trap n))) (cons (make-A11yIssue id 'modal-no-trap) c) c)))
+
+  ;; Lint an entire outline, retaining the last valid heading level across structural groups.
+  ;; Dialog descendants have their own outline and do not supply the page's heading.
+  (def- lint-go ((xs (list A11yNode)) (level i64) (issues (list A11yIssue))) -> (pair i64 (list A11yIssue))
+    (if (null xs) (cons level issues)
+      (let ((n (car xs)))
+        (if (pruned? n) (lint-go (cdr xs) level issues)
+          (let* ((modal (A11yNode-modal n)) (prev (if modal 0 level)) (rank (A11yNode-heading-level n))
+                 (heading (eq (A11yNode-role n) 'heading)) (valid (and heading (>= rank 1) (<= rank 6)))
+                 (a (lint-node n issues))
+                 (b (if (and (or heading (not (= rank 0))) (or (not valid) (> rank (+ prev 1))))
+                      (cons (make-A11yIssue (A11yNode-id n) 'heading-hierarchy) a) a))
+                 (kids (A11yNode-children n))
+                 (next (lint-go (a11y-sort kids (len kids)) (if valid rank prev) b)))
+            (lint-go (cdr xs) (if modal level (car next)) (cdr next)))))))
+
+  ;; Audit active and background screens; a non-modal page must provide a heading.
+  (def lint-a11y ((root A11yNode)) -> (list A11yIssue)
+    (let* ((out (lint-go (list root) 0 nil)) (issues (cdr out)))
+      (reverse (if (and (not (pruned? root)) (not (A11yNode-modal root)) (= (car out) 0))
+                 (cons (make-A11yIssue (A11yNode-id root) 'missing-heading) issues) issues)))))

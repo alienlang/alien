@@ -3,7 +3,12 @@
   (import str :as s)
   (import ml.gpu_ir :as ir)
   (import ml.gpu_verify :as gv)
-  (export planning-enabled! alias-ready-entry alias-ready-kernel rewrite-batch estimate-batch-peak)
+  (import ml.cuda_mem_slots :as slots)
+  (export planning-enabled! alias-ready-entry alias-ready-kernel rewrite-batch estimate-batch-peak mem-plan-reuse-slots)
+
+  ;; Plan an arena through the effect-free workspace planner.
+  (def mem-plan-reuse-slots ((lifetimes (list slots/TensorLifetime))) -> (? slots/ReusePlan)
+    (slots/mem-plan-reuse-slots lifetimes))
 
   ;; Read the process opt-in without launching a subprocess for each training step.
   (def planning-enabled! () -> bool (!fs-ro !try)

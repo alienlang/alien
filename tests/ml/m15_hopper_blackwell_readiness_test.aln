@@ -1,0 +1,512 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m15_hopper_blackwell_readiness_test.aln -- Hopper SM90a + Blackwell SM100a + Grace aarch64 Gate
+;;;
+;;; Permanent Day-1 architecture readiness CI gate verifying:
+;;;   1. Hopper SM90a WGMMA FFI + pure-CPU FP64 reference parity (tests/ml/m17_sm90a_wgmma_ffi_test.aln).
+;;;   2. Offline ptxas >= 13.0 zero-error / zero-stack / zero-spill assembly of EVERY PTX module in
+;;;      ext/ml/rt_cuda_sm90a_wgmma.h (sm_90a, sm_89, sm_80) and ext/ml/rt_cuda_nvfp4.h (sm_80, sm_90a, sm_100a).
+;;;   3. Native aarch64-linux cross-compilation (build/alien --target aarch64-linux) of a pure Alien-ML
+;;;      NVFP4 + Gemma-4 math kernel binary + live execution under qemu-aarch64 (Grace-Blackwell readiness).
+;;;   4. Mock-CUDA C11 guard regressions for ext/ml/rt_cuda_nvfp4.h (overlap + alignment) and
+;;;      ext/ml/rt_cuda_awq_gptq.h (SYMGPTQ token/alignment + sibling AWQ/GPTQ alignment), built fresh in tmp.
+
+(import str :as s)
+(import sh :as sh)
+
+;; Asserts cond-p is true or aborts with message msg.
+(def- assert! ((cond-p bool) (msg str)) -> nil !try
+  (if cond-p nil (error (cat "m15_hopper_blackwell_readiness: " msg))))
+
+;; Resolves the Alien compiler binary from ALIEN_BIN or build/alien.
+(def- find-alien-bin () -> str !exec
+  (let ((env (sh/getenv "ALIEN_BIN")))
+    (if (and (stringp env) (fx> (len env) 0)) env "build/alien")))
+
+;; Resolves ptxas binary from ALIEN_ML_PTXAS, /usr/local/cuda-13.0/bin/ptxas, PATH, or /usr/local/cuda/bin/ptxas.
+(def- find-ptxas () -> str (!fs-ro !exec)
+  (let ((env (sh/getenv "ALIEN_ML_PTXAS"))
+        (wp (sh/which "ptxas")))
+    (cond
+      ((and (stringp env) (fx> (len env) 0) (sh/file-p env)) env)
+      ((sh/file-p "/usr/local/cuda-13.0/bin/ptxas") "/usr/local/cuda-13.0/bin/ptxas")
+      ((stringp wp) wp)
+      ((sh/file-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
+      (t ""))))
+
+;; Returns true iff ptxas --version reports CUDA release >= 13.0.
+(def- ptxas-ge-13-p ((ptxas str)) -> bool (!exec)
+  (if (fx= (len ptxas) 0)
+    nil
+    (let* ((r (sh/exec-cmd (list ptxas "--version") ""))
+           (txt (cat (at r 1) (at r 2)))
+           (idx (string-find txt "release " 0)))
+      (if (or (not (fx= (at r 0) 0)) (fx< idx 0))
+        nil
+        (let* ((rest (sub txt (fx+ idx 8) (len txt)))
+               (dot (string-find rest "." 0))
+               (maj-s (if (fx> dot 0) (sub rest 0 dot) "")))
+          (and (fx> (len maj-s) 0) (fx>= (int maj-s) 13)))))))
+
+;; Resolves qemu-aarch64 from ALIEN_QEMU_AARCH64, PATH, or $HOME/bin/qemu-aarch64.
+(def- find-qemu-aarch64 () -> str (!fs-ro !exec)
+  (let* ((env (sh/getenv "ALIEN_QEMU_AARCH64"))
+         (wq (sh/which "qemu-aarch64"))
+         (home (sh/getenv "HOME"))
+         (home-q (if (and (stringp home) (fx> (len home) 0))
+                   (sh/path-join (sh/path-join home "bin") "qemu-aarch64")
+                   "")))
+    (cond
+      ((and (stringp env) (fx> (len env) 0) (sh/file-p env)) env)
+      ((stringp wq) wq)
+      ((and (fx> (len home-q) 0) (sh/file-p home-q)) home-q)
+      (t ""))))
+
+;; Gate 1: Runs tests/ml/m17_sm90a_wgmma_ffi_test.aln to verify Hopper SM90a WGMMA FFI + CPU FP64 parity.
+(def- run-gate1-sm90a-ffi! ((alien-bin str) (rt-dir str)) -> nil (!io !fs-ro !exec !try)
+  (let* ((runner (if (sh/file-p "build/alien-run") "build/alien-run" "alien-run"))
+         (env (if (fx> (len rt-dir) 0)
+                (list (cons "ALIEN_BIN" alien-bin) (cons "ALIEN_ML_RT_LIBDIR" rt-dir))
+                (list (cons "ALIEN_BIN" alien-bin))))
+         (r (sh/exec-env env (list runner "--lib-dir" "lib" "tests/ml/m17_sm90a_wgmma_ffi_test.aln") ""))
+         (rc (at r 0))
+         (out (at r 1))
+         (err (at r 2)))
+    (assert! (fx= rc 0) (cat "Gate 1 m17_sm90a_wgmma_ffi_test failed (rc=" (str rc) "): " out err))
+    (assert! (or (s/contains out "M17_SM90A_WGMMA_FFI_OK") (s/contains out "[SKIP]"))
+             "Gate 1 missing M17_SM90A_WGMMA_FFI_OK")
+    (print "  [PASS] Gate 1: Hopper SM90a WGMMA FFI + CPU FP64 reference parity (m17_sm90a_wgmma_ffi_test)")))
+
+;; Scans inside one C string literal starting at i (after opening quote), appending unescaped bytes to sb,
+;; and calls cont with the next index after the closing quote.
+(def- scan-c-str-array ((src str) (i i64) (n i64) (in-q bool) (sb !strbuf)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (let ((c (byte src i)))
+      (cond
+        (in-q
+         (cond
+           ((fx= c 34) (scan-c-str-array src (fx+ i 1) n nil sb))
+           ((and (fx= c 92) (fx< (fx+ i 1) n))
+            (let* ((nx (byte src (fx+ i 1)))
+                   (b (cond
+                        ((fx= nx 110) 10)
+                        ((fx= nx 116) 9)
+                        ((fx= nx 114) 13)
+                        (t nx))))
+              (scan-c-str-array src (fx+ i 2) n t (strbuf-push-byte! sb b))))
+           (t (scan-c-str-array src (fx+ i 1) n t (strbuf-push-byte! sb c)))))
+        ((fx= c 59) sb)
+        ((fx= c 34) (scan-c-str-array src (fx+ i 1) n t sb))
+        (t (scan-c-str-array src (fx+ i 1) n nil sb))))))
+
+;; Extracts the full PTX string from `static const char <sym>[] = ...;` in a C header file.
+(def- extract-c-ptx ((path str) (sym str)) -> str (!fs-ro !try)
+  (let* ((src (read-file path))
+         (needle (cat "static const char " sym "[]"))
+         (pos (string-find src needle 0)))
+    (assert! (fx>= pos 0) (cat "symbol not found: " sym " in " path))
+    (let ((eqp (string-find src "=" pos)))
+      (assert! (fx>= eqp 0) (cat "missing '=' for " sym))
+      (strbuf-to-str (scan-c-str-array src (fx+ eqp 1) (len src) nil (strbuf-new 65536))))))
+
+;; Replaces the first occurrence of old with rep in txt.
+(def- replace-first ((txt str) (old str) (rep str)) -> str
+  (let ((p (string-find txt old 0)))
+    (if (fx< p 0) txt (cat (sub txt 0 p) (cat rep (sub txt (fx+ p (len old)) (len txt)))))))
+
+;; Audits all lines of ptxas --verbose output, returning (pair kernel-count bad-spill-count).
+(def- audit-ptxas-lines ((lines (list str)) (nk i64) (bad i64)) -> (pair i64 i64)
+  (if (null lines)
+    (cons nk bad)
+    (let* ((ln (car lines))
+           (nk2 (if (s/contains ln "Compiling entry function") (fx+ nk 1) nk))
+           (has-sf (s/contains ln "bytes stack frame"))
+           (zero-ok (s/contains ln "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"))
+           (bad2 (if (and has-sf (not zero-ok)) (fx+ bad 1) bad)))
+      (audit-ptxas-lines (cdr lines) nk2 bad2))))
+
+;; Assembles one extracted PTX module with ptxas -arch=<arch> --verbose and asserts 0 stack & 0 spill.
+(def- check-ptx-module! ((ptxas str) (tmp str) (hdr str) (sym str) (arch str)
+                         (from-t str) (from-v str) (to-v str) (min-k i64)) -> nil (!io !fs !fs-ro !exec !try)
+  (let* ((raw (extract-c-ptx hdr sym))
+         (p1 (if (fx> (len from-t) 0)
+               (replace-first raw (cat ".target " from-t) (cat ".target " arch))
+               raw))
+         (ptx (if (fx> (len from-v) 0)
+                (replace-first p1 (cat ".version " from-v) (cat ".version " to-v))
+                p1))
+         (pfile (sh/path-join tmp (cat sym "_" arch ".ptx")))
+         (cfile (sh/path-join tmp (cat sym "_" arch ".cubin")))
+         (_w (write-file pfile ptx))
+         (r (sh/exec-cmd (list ptxas (cat "-arch=" arch) "--verbose" pfile "-o" cfile) ""))
+         (rc (at r 0))
+         (log (cat (at r 1) "\n" (at r 2)))
+         (stats (audit-ptxas-lines (s/split-lines log) 0 0))
+         (nk (car stats))
+         (bad (cdr stats)))
+    (assert! (fx= rc 0) (cat sym " (" arch ") ptxas failed rc=" (str rc) ": " log))
+    (assert! (fx>= nk min-k) (cat sym " (" arch ") compiled " (str nk) " kernels < " (str min-k)))
+    (assert! (fx= bad 0) (cat sym " (" arch ") had " (str bad) " kernels with stack/spill > 0"))
+    (print (cat "    [OK] " sym " -> " arch ": " (str nk) " kernels, 0 B stack, 0 B spill"))))
+
+;; Gate 2: Runs ptxas 13.0 zero-spill audit on all SM90a WGMMA & NVFP4/SM100a PTX modules.
+(def- run-gate2-ptxas! ((tmp str)) -> nil (!io !fs !fs-ro !exec !try)
+  (let ((ptxas (find-ptxas)))
+    (if (not (ptxas-ge-13-p ptxas))
+      (print "[SKIP] Gate 2 ptxas-13.0 audit: ptxas >= 13.0 not found")
+      (progn
+        (print (cat "  [RUN] Gate 2: Offline ptxas 13.0 zero-spill audit (" ptxas ")"))
+        (check-ptx-module! ptxas tmp "ext/ml/rt_cuda_sm90a_wgmma.h" "RT_CUDA_SM90A_WGMMA_PTX"
+                           "sm_90a" "" "" "" 17)
+        (check-ptx-module! ptxas tmp "ext/ml/rt_cuda_sm90a_wgmma.h" "RT_CUDA_SM89_WGMMA_FB_PTX"
+                           "sm_89" "" "" "" 17)
+        (check-ptx-module! ptxas tmp "ext/ml/rt_cuda_sm90a_wgmma.h" "RT_CUDA_SM80_WGMMA_FB_PTX"
+                           "sm_80" "" "" "" 17)
+        (check-ptx-module! ptxas tmp "ext/ml/rt_cuda_nvfp4.h" "RT_NVFP4_PTX"
+                           "sm_80" "" "" "" 35)
+        (check-ptx-module! ptxas tmp "ext/ml/rt_cuda_nvfp4.h" "RT_NVFP4_PTX"
+                           "sm_90a" "sm_80" "7.0" "8.7" 35)
+        (check-ptx-module! ptxas tmp "ext/ml/rt_cuda_nvfp4.h" "RT_NVFP4_PTX"
+                           "sm_100a" "sm_80" "7.0" "8.7" 35)
+        (print "  [PASS] Gate 2: All 156 SM90a/SM89/SM80/SM100a kernel compilations = 0 errors, 0 B stack, 0 B spill")))))
+
+;; Pure Alien-ML NVFP4 + Gemma-4 math kernel source cross-compiled to aarch64-linux for Grace readiness.
+(def- aarch64-kernel-source () -> str
+  (string-join
+    (list
+      ";; Grace-Blackwell GB200 aarch64 pure-math NVFP4 + Gemma-4 readiness probe."
+      "(def- e2m1 ((nib i64)) -> f64"
+      "  (let* ((m (fxand nib 7))"
+      "         (v (cond ((fx= m 0) 0.0) ((fx= m 1) 0.5) ((fx= m 2) 1.0) ((fx= m 3) 1.5)"
+      "                  ((fx= m 4) 2.0) ((fx= m 5) 3.0) ((fx= m 6) 4.0) (t 6.0))))"
+      "    (if (fx= (fxand nib 8) 0) v (f64- 0.0 v))))"
+      "(def- dot16 ((i i64) (acc f64)) -> f64"
+      "  (if (fx>= i 16) acc"
+      "    (let ((w (e2m1 (fxand (fx+ (fx* i 3) 1) 15))) (x (f64* 0.125 (f64 (fx+ i 1)))))"
+      "      (dot16 (fx+ i 1) (f64+ acc (f64* w x))))))"
+      "(def- exp-t ((x f64) (i i64) (tm f64) (acc f64)) -> f64"
+      "  (if (fx> i 18) acc (let ((nt (f64/ (f64* tm x) (f64 i)))) (exp-t x (fx+ i 1) nt (f64+ acc nt)))))"
+      "(def- pexp ((x f64)) -> f64"
+      "  (let* ((e1 (exp-t (f64* x 0.125) 1 1.0 1.0)) (e2 (f64* e1 e1)) (e4 (f64* e2 e2))) (f64* e4 e4)))"
+      "(def- softcap30 ((x f64)) -> f64"
+      "  (let ((e (pexp (f64* 2.0 (f64/ x 30.0)))))"
+      "    (f64* 30.0 (f64/ (f64- e 1.0) (f64+ e 1.0)))))"
+      "(def main () -> i64 !io"
+      "  (let* ((d (f64* (dot16 0 0.0) 1.5))"
+      "         (sc (softcap30 60.0))"
+      "         (ok1 (and (f64> d -15.01) (f64< d -14.99)))"
+      "         (ok2 (and (f64> sc 28.920) (f64< sc 28.922))))"
+      "    (if (and ok1 ok2)"
+      "      (progn (print (cat \"AARCH64_GRACE_NVFP4_OK dot=\" (str d) \" softcap=\" (str sc))) 0)"
+      "      (progn (print (cat \"AARCH64_FAIL dot=\" (str d) \" softcap=\" (str sc))) 1))))"
+    )
+    "\n"))
+
+;; Verifies ELF64 header bytes match little-endian AArch64 (EM_AARCH64 == 183).
+(def- verify-elf-aarch64! ((path str)) -> nil (!fs-ro !try)
+  (let ((bs (read-file path)))
+    (assert! (fx>= (len bs) 20) "aarch64 ELF truncated")
+    (assert! (and (fx= (byte bs 0) 127) (fx= (byte bs 1) 69) (fx= (byte bs 2) 76) (fx= (byte bs 3) 70))
+             "invalid ELF magic")
+    (assert! (fx= (byte bs 4) 2) "not ELF64")
+    (let ((em (fx+ (byte bs 18) (fx* (byte bs 19) 256))))
+      (assert! (fx= em 183) (cat "expected EM_AARCH64 (183), got " (str em))))))
+
+;; Gate 3: Cross-compiles Alien-ML math kernel to aarch64-linux and executes under qemu-aarch64.
+(def- run-gate3-aarch64! ((alien-bin str) (tmp str)) -> nil (!io !fs !fs-ro !exec !try)
+  (let* ((src (sh/path-join tmp "grace_nvfp4_probe.aln"))
+         (elf (sh/path-join tmp "grace_nvfp4_probe_aarch64"))
+         (_w (write-file src (aarch64-kernel-source)))
+         (cr (sh/exec-cmd (list alien-bin "--target" "aarch64-linux" "-O2" "--lib-dir" "lib"
+                                "--file" src "--out-elf" elf) ""))
+         (crc (at cr 0)))
+    (assert! (fx= crc 0) (cat "aarch64-linux cross-compile failed: " (at cr 1) (at cr 2)))
+    (verify-elf-aarch64! elf)
+    (let ((qemu (find-qemu-aarch64)))
+      (if (fx= (len qemu) 0)
+        (print "[SKIP] Gate 3 qemu-aarch64 execution: qemu-aarch64 not found (cross-compile ELF64 AArch64 verified)")
+        (let* ((rr (sh/exec-cmd (list qemu elf "--call" "main") ""))
+               (rrc (at rr 0))
+               (out (at rr 1)))
+          (assert! (fx= rrc 0) (cat "qemu-aarch64 execution failed: " out (at rr 2)))
+          (assert! (s/contains out "AARCH64_GRACE_NVFP4_OK") (cat "unexpected qemu output: " out))
+          (print (cat "  [PASS] Gate 3: Grace aarch64-linux cross-compile + live qemu-aarch64 (" (s/rstrip-nl out) ")")))))))
+
+;; C11 source for Gate 4a: exercises external/DLPack overlap & alignment guards in rt_cuda_nvfp4.h.
+(def- gate4-nvfp4-c-source () -> str
+  (string-join
+    (list
+      "#define _POSIX_C_SOURCE 200809L"
+      "#include <stdint.h>"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "#include \"rt_ffi_api.h\""
+      "#include \"rt_dlpack.h\""
+      "static int v1(RtFfiState *st, const char *body, char *resp, size_t cap) {"
+      "  char line[512]; uint64_t n = 0; resp[0] = 0;"
+      "  snprintf(line, sizeof(line), \"V1 1 %s\", body);"
+      "  if (alien_ml_ffi_rpc(st, line, (uint64_t)strlen(line), resp, (uint64_t)cap - 1u, &n) != RT_FFI_OK) return -1;"
+      "  resp[n < cap ? n : cap - 1u] = 0;"
+      "  return (strncmp(resp, \"OK \", 3) == 0 || strcmp(resp, \"OK\\n\") == 0) ? 1 : 0;"
+      "}"
+      "#define CHK(cond, msg) do { if (!(cond)) { fprintf(stderr, \"FAIL %s (resp=%s)\\n\", msg, resp); return 1; } } while (0)"
+      "int main(void) {"
+      "  RtFfiState *st = alien_ml_ffi_gpu_create(\"cuda\", 0, 1);"
+      "  if (!st) { fprintf(stderr, \"gpu_create failed: %s\\n\", alien_ml_ffi_last_error()); return 2; }"
+      "  char resp[512], cmd[512]; uint64_t bh = 0;"
+      "  uint8_t *z = (uint8_t *)calloc(1, 65536);"
+      "  if (!z || alien_ml_ffi_upload(st, RT_FFI_U8, z, 65536, &bh) != RT_FFI_OK) return 2;"
+      "  free(z); RtFfiTensorView tv;"
+      "  if (alien_ml_ffi_tensor_view(st, bh, &tv) != RT_FFI_OK || tv.dev_ptr == 0) return 2;"
+      "  uint64_t b = (tv.dev_ptr + 255ULL) & ~255ULL;"
+      "  uint64_t hq = 0, hk = 0, hv = 0, ho = 0, ho_ov = 0, hpb = 0, hkf_bad = 0, hvf_bad = 0, hkf_ok = 0, hvf_ok = 0;"
+      "  uint64_t hgm = 0, hum = 0, hom = 0, hgo = 0, huo = 0, hoo = 0, he8 = 0, ho8 = 0;"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_BF16, b, 256, &hq);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_BF16, b + 512, 256, &hk);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_BF16, b + 1024, 256, &hv);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_BF16, b + 1536, 256, &ho);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_BF16, b + 256, 256, &ho_ov);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_I32, b + 2048, 1, &hpb);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_U8, b + 2065, 256, &hkf_bad);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_U8, b + 2577, 256, &hvf_bad);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_U8, b + 2068, 256, &hkf_ok);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_U8, b + 2580, 256, &hvf_ok);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_BF16, b + 2, 16, &hgm);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_BF16, b + 66, 16, &hum);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_BF16, b + 130, 16, &hom);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_BF16, b + 3072, 16, &hgo);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_BF16, b + 3136, 16, &huo);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_BF16, b + 3200, 16, &hoo);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_BF16, b + 3080, 16, &he8);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_BF16, b + 3144, 8, &ho8);"
+      "  snprintf(cmd, sizeof(cmd), \"G4_ATTN_PREFILL %llu %llu %llu %llu 1 1 1 1 256 1 0 0 1.0\", (unsigned long long)hq, (unsigned long long)hk, (unsigned long long)hv, (unsigned long long)hq);"
+      "  CHK(v1(st, cmd, resp, sizeof(resp)) == 0 && strstr(resp, \"ERR_INVALID_ARG\"), \"prefill_alias_self\");"
+      "  snprintf(cmd, sizeof(cmd), \"G4_ATTN_PREFILL %llu %llu %llu %llu 1 1 1 1 256 1 0 0 1.0\", (unsigned long long)hq, (unsigned long long)hk, (unsigned long long)hv, (unsigned long long)ho_ov);"
+      "  CHK(v1(st, cmd, resp, sizeof(resp)) == 0 && strstr(resp, \"ERR_INVALID_ARG\"), \"prefill_alias_partial\");"
+      "  snprintf(cmd, sizeof(cmd), \"G4_ATTN_PREFILL %llu %llu %llu %llu 1 1 1 1 256 1 0 0 1.0\", (unsigned long long)hq, (unsigned long long)hk, (unsigned long long)hv, (unsigned long long)ho);"
+      "  CHK(v1(st, cmd, resp, sizeof(resp)) == 1, \"prefill_disjoint_ok\");"
+      "  snprintf(cmd, sizeof(cmd), \"G4_ATTN_DECODE %llu %llu %llu %llu 0 0 %llu 1 1 1 256 1 0 1 1 1.0\", (unsigned long long)hq, (unsigned long long)hkf_bad, (unsigned long long)hvf_bad, (unsigned long long)hpb, (unsigned long long)ho);"
+      "  CHK(v1(st, cmd, resp, sizeof(resp)) == 0 && strstr(resp, \"ERR_INVALID_ARG\"), \"decode_fp8_misalign\");"
+      "  snprintf(cmd, sizeof(cmd), \"G4_ATTN_DECODE %llu %llu %llu %llu 0 0 %llu 1 1 1 256 1 0 1 1 1.0\", (unsigned long long)hq, (unsigned long long)hkf_ok, (unsigned long long)hvf_ok, (unsigned long long)hpb, (unsigned long long)ho);"
+      "  CHK(v1(st, cmd, resp, sizeof(resp)) == 1, \"decode_fp8_aligned_ok\");"
+      "  snprintf(cmd, sizeof(cmd), \"G4_ATTN_DECODE %llu %llu %llu %llu 0 0 %llu 1 1 1 256 1 0 1 1 1.0\", (unsigned long long)hq, (unsigned long long)hkf_bad, (unsigned long long)hvf_ok, (unsigned long long)hpb, (unsigned long long)ho);"
+      "  CHK(v1(st, cmd, resp, sizeof(resp)) == 0 && strstr(resp, \"ERR_INVALID_ARG\"), \"decode_fp8_kc_only_misalign\");"
+      "  snprintf(cmd, sizeof(cmd), \"G4_ATTN_DECODE %llu %llu %llu %llu 0 0 %llu 1 1 1 256 1 0 1 1 1.0\", (unsigned long long)hq, (unsigned long long)hkf_ok, (unsigned long long)hvf_bad, (unsigned long long)hpb, (unsigned long long)ho);"
+      "  CHK(v1(st, cmd, resp, sizeof(resp)) == 0 && strstr(resp, \"ERR_INVALID_ARG\"), \"decode_fp8_vc_only_misalign\");"
+      "  snprintf(cmd, sizeof(cmd), \"G4_GEGLU %llu %llu %llu 1 16\", (unsigned long long)hgm, (unsigned long long)hum, (unsigned long long)hom);"
+      "  CHK(v1(st, cmd, resp, sizeof(resp)) == 0 && strstr(resp, \"ERR_INVALID_ARG\"), \"geglu_misalign\");"
+      "  snprintf(cmd, sizeof(cmd), \"G4_GEGLU %llu %llu %llu 1 16\", (unsigned long long)hgo, (unsigned long long)huo, (unsigned long long)hoo);"
+      "  CHK(v1(st, cmd, resp, sizeof(resp)) == 1, \"geglu_aligned_ok\");"
+      "  snprintf(cmd, sizeof(cmd), \"G4_GEGLU %llu %llu %llu 1 16\", (unsigned long long)hgm, (unsigned long long)huo, (unsigned long long)hoo);"
+      "  CHK(v1(st, cmd, resp, sizeof(resp)) == 0 && strstr(resp, \"ERR_INVALID_ARG\"), \"geglu_gate_only_misalign\");"
+      "  snprintf(cmd, sizeof(cmd), \"G4_GEGLU %llu %llu %llu 1 16\", (unsigned long long)hgo, (unsigned long long)hum, (unsigned long long)hoo);"
+      "  CHK(v1(st, cmd, resp, sizeof(resp)) == 0 && strstr(resp, \"ERR_INVALID_ARG\"), \"geglu_up_only_misalign\");"
+      "  snprintf(cmd, sizeof(cmd), \"G4_GEGLU %llu %llu %llu 1 16\", (unsigned long long)hgo, (unsigned long long)huo, (unsigned long long)hom);"
+      "  CHK(v1(st, cmd, resp, sizeof(resp)) == 0 && strstr(resp, \"ERR_INVALID_ARG\"), \"geglu_out_only_misalign\");"
+      "  snprintf(cmd, sizeof(cmd), \"G4_EMBED_SCALE %llu %llu %llu 1 8 1.0\", (unsigned long long)hpb, (unsigned long long)hgm, (unsigned long long)hom);"
+      "  CHK(v1(st, cmd, resp, sizeof(resp)) == 0 && strstr(resp, \"ERR_INVALID_ARG\"), \"embed_misalign\");"
+      "  snprintf(cmd, sizeof(cmd), \"G4_EMBED_SCALE %llu %llu %llu 1 8 1.0\", (unsigned long long)hpb, (unsigned long long)hgo, (unsigned long long)hoo);"
+      "  CHK(v1(st, cmd, resp, sizeof(resp)) == 1, \"embed_aligned_ok\");"
+      "  snprintf(cmd, sizeof(cmd), \"G4_EMBED_SCALE %llu %llu %llu 1 8 1.0\", (unsigned long long)hpb, (unsigned long long)he8, (unsigned long long)hoo);"
+      "  CHK(v1(st, cmd, resp, sizeof(resp)) == 0 && strstr(resp, \"ERR_INVALID_ARG\"), \"embed_emb_only_8b\");"
+      "  snprintf(cmd, sizeof(cmd), \"G4_EMBED_SCALE %llu %llu %llu 1 8 1.0\", (unsigned long long)hpb, (unsigned long long)hgo, (unsigned long long)ho8);"
+      "  CHK(v1(st, cmd, resp, sizeof(resp)) == 0 && strstr(resp, \"ERR_INVALID_ARG\"), \"embed_out_only_8b\");"
+      "  uint64_t ax = 0, axm2 = 0, ax8 = 0, ax16 = 0, ax16m8 = 0, apk = 0, apkm4 = 0, asc = 0, aso = 0, azr = 0, aout = 0, aom2 = 0, ao16 = 0, ao16m2 = 0, axg = 0, aqw = 0, aqz = 0, adq = 0, adqm2 = 0;"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_BF16, b + 8192, 128, &ax);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_BF16, b + 9218, 128, &axm2);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_BF16, b + 10248, 128, &ax8);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_BF16, b + 12288, 2048, &ax16);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_BF16, b + 16392, 2048, &ax16m8);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_U32, b + 20480, 256, &apk);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_U32, b + 22532, 256, &apkm4);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_F32, b + 24576, 8, &asc);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_F32, b + 24704, 8, &aso);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_U8, b + 24832, 8, &azr);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_BF16, b + 25088, 8, &aout);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_BF16, b + 25346, 8, &aom2);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_BF16, b + 25600, 128, &ao16);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_BF16, b + 26114, 128, &ao16m2);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_F32, b + 26624, 16, &axg);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_I32, b + 27648, 128, &aqw);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_I32, b + 28672, 1, &aqz);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_BF16, b + 32768, 1024, &adq);"
+      "  alien_ml_dlpack_wrap_cuda(st, RT_FFI_BF16, b + 36866, 1024, &adqm2);"
+      "  snprintf(cmd, sizeof(cmd), \"AWQ_W4_GEMM %llu %llu %llu %llu 0 0 %llu 0 0 %llu 1 8 128 0\", (unsigned long long)ax, (unsigned long long)apk, (unsigned long long)asc, (unsigned long long)azr, (unsigned long long)aout, (unsigned long long)axg);"
+      "  CHK(v1(st, cmd, resp, sizeof(resp)) == 1, \"awq_gemm_m1_ok\");"
+      "  snprintf(cmd, sizeof(cmd), \"AWQ_W4_GEMM %llu %llu %llu %llu 0 0 %llu 0 0 %llu 1 8 128 0\", (unsigned long long)ax8, (unsigned long long)apk, (unsigned long long)asc, (unsigned long long)azr, (unsigned long long)aom2, (unsigned long long)axg);"
+      "  CHK(v1(st, cmd, resp, sizeof(resp)) == 1, \"awq_gemm_m1_x8_out2_ok\");"
+      "  snprintf(cmd, sizeof(cmd), \"AWQ_W4_GEMM %llu %llu %llu %llu 0 0 %llu 0 0 %llu 1 8 128 0\", (unsigned long long)ax, (unsigned long long)apkm4, (unsigned long long)asc, (unsigned long long)azr, (unsigned long long)aout, (unsigned long long)axg);"
+      "  CHK(v1(st, cmd, resp, sizeof(resp)) == 0 && strstr(resp, \"ERR_INVALID_ARG\"), \"awq_gemm_pk_mis4\");"
+      "  snprintf(cmd, sizeof(cmd), \"AWQ_W4_GEMM %llu %llu %llu %llu 0 0 %llu 0 0 %llu 1 8 128 0\", (unsigned long long)axm2, (unsigned long long)apk, (unsigned long long)asc, (unsigned long long)azr, (unsigned long long)aout, (unsigned long long)axg);"
+      "  CHK(v1(st, cmd, resp, sizeof(resp)) == 0 && strstr(resp, \"ERR_INVALID_ARG\"), \"awq_gemm_m1_x_mis2\");"
+      "  snprintf(cmd, sizeof(cmd), \"AWQ_W4_GEMM %llu %llu %llu %llu 0 0 %llu 0 0 %llu 16 8 128 1\", (unsigned long long)ax16, (unsigned long long)apk, (unsigned long long)asc, (unsigned long long)azr, (unsigned long long)ao16, (unsigned long long)axg);"
+      "  CHK(v1(st, cmd, resp, sizeof(resp)) == 1, \"awq_gemm_m16_ok\");"
+      "  snprintf(cmd, sizeof(cmd), \"AWQ_W4_GEMM %llu %llu %llu %llu 0 0 %llu 0 0 %llu 16 8 128 1\", (unsigned long long)ax16m8, (unsigned long long)apk, (unsigned long long)asc, (unsigned long long)azr, (unsigned long long)ao16, (unsigned long long)axg);"
+      "  CHK(v1(st, cmd, resp, sizeof(resp)) == 0 && strstr(resp, \"ERR_INVALID_ARG\"), \"awq_gemm_m16_x_mis8\");"
+      "  snprintf(cmd, sizeof(cmd), \"AWQ_W4_GEMM %llu %llu %llu %llu 0 0 %llu 0 0 %llu 16 8 128 1\", (unsigned long long)ax16, (unsigned long long)apk, (unsigned long long)asc, (unsigned long long)azr, (unsigned long long)ao16m2, (unsigned long long)axg);"
+      "  CHK(v1(st, cmd, resp, sizeof(resp)) == 0 && strstr(resp, \"ERR_INVALID_ARG\"), \"awq_gemm_m16_out_mis2\");"
+      "  snprintf(cmd, sizeof(cmd), \"AWQ_REPACK_GPTQ %llu %llu %llu 0 %llu %llu %llu 0 8 128 128 0 0\", (unsigned long long)aqw, (unsigned long long)aqz, (unsigned long long)asc, (unsigned long long)apk, (unsigned long long)aso, (unsigned long long)azr);"
+      "  CHK(v1(st, cmd, resp, sizeof(resp)) == 1, \"awq_repack_gptq_ok\");"
+      "  snprintf(cmd, sizeof(cmd), \"AWQ_REPACK_GPTQ %llu %llu %llu 0 %llu %llu %llu 0 8 128 128 0 0\", (unsigned long long)aqw, (unsigned long long)aqz, (unsigned long long)asc, (unsigned long long)apkm4, (unsigned long long)aso, (unsigned long long)azr);"
+      "  CHK(v1(st, cmd, resp, sizeof(resp)) == 0 && strstr(resp, \"ERR_INVALID_ARG\"), \"awq_repack_gptq_pk_mis4\");"
+      "  snprintf(cmd, sizeof(cmd), \"AWQ_REPACK_AWQ %llu %llu %llu %llu %llu %llu 8 128 128 0\", (unsigned long long)aqw, (unsigned long long)aqz, (unsigned long long)asc, (unsigned long long)apk, (unsigned long long)aso, (unsigned long long)azr);"
+      "  CHK(v1(st, cmd, resp, sizeof(resp)) == 1, \"awq_repack_awq_ok\");"
+      "  snprintf(cmd, sizeof(cmd), \"AWQ_REPACK_AWQ %llu %llu %llu %llu %llu %llu 8 128 128 0\", (unsigned long long)aqw, (unsigned long long)aqz, (unsigned long long)asc, (unsigned long long)apkm4, (unsigned long long)aso, (unsigned long long)azr);"
+      "  CHK(v1(st, cmd, resp, sizeof(resp)) == 0 && strstr(resp, \"ERR_INVALID_ARG\"), \"awq_repack_awq_pk_mis4\");"
+      "  snprintf(cmd, sizeof(cmd), \"AWQ_W4_DEQUANT %llu %llu %llu 0 %llu 8 128\", (unsigned long long)apk, (unsigned long long)asc, (unsigned long long)azr, (unsigned long long)adq);"
+      "  CHK(v1(st, cmd, resp, sizeof(resp)) == 1, \"awq_dequant_ok\");"
+      "  snprintf(cmd, sizeof(cmd), \"AWQ_W4_DEQUANT %llu %llu %llu 0 %llu 8 128\", (unsigned long long)apkm4, (unsigned long long)asc, (unsigned long long)azr, (unsigned long long)adq);"
+      "  CHK(v1(st, cmd, resp, sizeof(resp)) == 0 && strstr(resp, \"ERR_INVALID_ARG\"), \"awq_dequant_pk_mis4\");"
+      "  snprintf(cmd, sizeof(cmd), \"AWQ_W4_DEQUANT %llu %llu %llu 0 %llu 8 128\", (unsigned long long)apk, (unsigned long long)asc, (unsigned long long)azr, (unsigned long long)adqm2);"
+      "  CHK(v1(st, cmd, resp, sizeof(resp)) == 0 && strstr(resp, \"ERR_INVALID_ARG\"), \"awq_dequant_out_mis2\");"
+      "  alien_ml_ffi_destroy(st); puts(\"GATE4_NVFP4_GUARDS_OK\"); return 0;"
+      "}")
+    "\n"))
+
+;; C11 source for Gate 4b: exercises SYMGPTQ malformed-token error & 16B alignment guards in rt_cuda_awq_gptq.h.
+(def- gate4-symgptq-c-source () -> str
+  (string-join
+    (list
+      "#define _POSIX_C_SOURCE 200809L"
+      "#include <stdint.h>"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "#include <sys/socket.h>"
+      "#include <sys/un.h>"
+      "#include <sys/wait.h>"
+      "#include <unistd.h>"
+      "static void write_st(const char *p) {"
+      "  const char *h = \"{\\\"p.qweight\\\":{\\\"dtype\\\":\\\"I32\\\",\\\"shape\\\":[16,16],\\\"data_offsets\\\":[0,1024]},\\\"p.qzeros\\\":{\\\"dtype\\\":\\\"I32\\\",\\\"shape\\\":[1,2],\\\"data_offsets\\\":[1024,1032]},\\\"p.scales\\\":{\\\"dtype\\\":\\\"F32\\\",\\\"shape\\\":[1,16],\\\"data_offsets\\\":[1032,1096]}}\";"
+      "  uint64_t hl = (uint64_t)strlen(h); FILE *f = fopen(p, \"wb\"); if (!f) exit(2);"
+      "  fwrite(&hl, 8, 1, f); fwrite(h, 1, (size_t)hl, f);"
+      "  uint8_t z[1024]; memset(z, 0, sizeof(z)); fwrite(z, 1, sizeof(z), f);"
+      "  uint32_t qz[2] = {0x77777777u, 0x77777777u}; fwrite(qz, 4, 2, f);"
+      "  float sc[16]; for (int i = 0; i < 16; ++i) sc[i] = 1.0f; fwrite(sc, 4, 16, f); fclose(f);"
+      "}"
+      "static void sr(int fd, const char *c, char *r, size_t cap) {"
+      "  char b[512]; int n = snprintf(b, sizeof(b), \"%s\\n\", c);"
+      "  if (write(fd, b, (size_t)n) != n) exit(2);"
+      "  size_t g = 0; while (g + 1 < cap) { ssize_t k = read(fd, r + g, 1); if (k <= 0) break; if (r[g++] == '\\n') break; }"
+      "  r[g] = 0;"
+      "}"
+      "int main(int argc, char **argv) {"
+      "  if (argc < 3) return 2;"
+      "  write_st(argv[2]);"
+      "  int pfd[2]; if (pipe(pfd) != 0) return 2;"
+      "  pid_t pid = fork();"
+      "  if (pid == 0) { close(pfd[0]); dup2(pfd[1], 1); close(pfd[1]); execl(argv[1], argv[1], \"--backend\", \"cuda\", (char *)NULL); _exit(127); }"
+      "  close(pfd[1]); char ready[512]; size_t rn = 0;"
+      "  while (rn + 1 < sizeof(ready)) { ssize_t k = read(pfd[0], ready + rn, 1); if (k <= 0) break; if (ready[rn++] == '\\n') break; }"
+      "  ready[rn] = 0; close(pfd[0]); char sock[256] = {0};"
+      "  if (sscanf(ready, \"READY %255s\", sock) != 1) return 2;"
+      "  int fd = socket(AF_UNIX, SOCK_STREAM, 0); struct sockaddr_un sa; memset(&sa, 0, sizeof(sa)); sa.sun_family = AF_UNIX;"
+      "  snprintf(sa.sun_path, sizeof(sa.sun_path), \"%s\", sock);"
+      "  if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) return 2;"
+      "  char resp[512], cmd[512]; int fid = -1; unsigned long long hpk = 0, hsc = 0;"
+      "  snprintf(cmd, sizeof(cmd), \"V1 1 SAFETENSORS_OPEN %s\", argv[2]); sr(fd, cmd, resp, sizeof(resp));"
+      "  if (sscanf(resp, \"OK 1 %d\", &fid) != 1) return 2;"
+      "  sr(fd, \"V1 2 ALLOC u32 256\", resp, sizeof(resp)); sscanf(resp, \"OK 2 %llu\", &hpk);"
+      "  sr(fd, \"V1 3 ALLOC f32 16\", resp, sizeof(resp)); sscanf(resp, \"OK 3 %llu\", &hsc);"
+      "  int rc = 0;"
+      "  snprintf(cmd, sizeof(cmd), \"V1 4 AWQ_LOAD_SYMGPTQ_W4 %d %llu %llu p@bad\", fid, hpk, hsc);"
+      "  sr(fd, cmd, resp, sizeof(resp));"
+      "  if (!strstr(resp, \"ERR_INVALID_ARG\")) { fprintf(stderr, \"FAIL bad_tok: %s\", resp); rc = 1; }"
+      "  snprintf(cmd, sizeof(cmd), \"V1 5 AWQ_LOAD_SYMGPTQ_W4 %d %llu %llu p\", fid, hpk, hsc);"
+      "  sr(fd, cmd, resp, sizeof(resp));"
+      "  if (getenv(\"MISALIGN_MOCK\") ? !strstr(resp, \"ERR_INVALID_ARG\") : strncmp(resp, \"OK \", 3) != 0) { fprintf(stderr, \"FAIL align: %s\", resp); rc = 1; }"
+      "  sr(fd, \"V1 9 SHUTDOWN\", resp, sizeof(resp)); close(fd); int st = 0; waitpid(pid, &st, 0);"
+      "  if (rc == 0) puts(\"GATE4_SYMGPTQ_GUARDS_OK\");"
+      "  return rc;"
+      "}")
+    "\n"))
+
+;; Builds fresh libalien_ml_rt.so and alien-ml-rt into tmp/rt (or reuses ALIEN_ML_RT_LIBDIR when both exist).
+(def- prepare-ml-rt-dir! ((tmp str)) -> str (!io !fs !fs-ro !exec !try)
+  (let ((cc (sh/which "cc")))
+    (if (not (stringp cc))
+      ""
+      (let* ((raw (sh/getenv "ALIEN_ML_RT_LIBDIR"))
+             (env-dir (if (stringp raw) raw "")))
+        (if (and (fx> (len env-dir) 0)
+                 (sh/file-p (sh/path-join env-dir "libalien_ml_rt.so"))
+                 (sh/file-p (sh/path-join env-dir "alien-ml-rt")))
+          env-dir
+          (let* ((rt-dir (sh/path-join tmp "rt"))
+                 (_mk (sh/exec-cmd (list "mkdir" "-p" rt-dir) ""))
+                 (so-path (sh/path-join rt-dir "libalien_ml_rt.so"))
+                 (bin-path (sh/path-join rt-dir "alien-ml-rt"))
+                 (r-so (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                                          "-Wall" "-Wextra" "-Werror" "-Iext/ml" "-fPIC" "-shared"
+                                          "-fvisibility=hidden" "ext/ml/alien_ml_rt_lib.c"
+                                          "-o" so-path "-pthread" "-ldl" "-lm") ""))
+                 (_ok1 (assert! (fx= (at r-so 0) 0) (cat "fresh libalien_ml_rt.so build failed: " (at r-so 2))))
+                 (r-bin (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                                           "-Wall" "-Wextra" "-Werror" "-Iext/ml" "ext/ml/alien_ml_rt.c"
+                                           "-o" bin-path "-pthread" "-ldl" "-lm") ""))
+                 (_ok2 (assert! (fx= (at r-bin 0) 0) (cat "fresh alien-ml-rt build failed: " (at r-bin 2)))))
+            rt-dir))))))
+
+;; Gate 4: Mock-CUDA C11 guard regressions for rt_cuda_nvfp4.h (overlap + alignment) and rt_cuda_awq_gptq.h (SYMGPTQ/AWQ).
+(def- run-gate4-mock-guards! ((tmp str) (rt-dir str)) -> nil (!io !fs !fs-ro !exec !try)
+  (let ((cc (sh/which "cc")))
+    (if (or (not (stringp cc)) (fx= (len rt-dir) 0))
+      (print "[SKIP] Gate 4 mock-CUDA guard regressions: cc not found")
+      (let* ((rt-bin (sh/path-join rt-dir "alien-ml-rt"))
+             (mock-c (sh/path-join tmp "mock_wrap.c"))
+             (mock-so (sh/path-join tmp "libcuda.so.1"))
+             (nv-c (sh/path-join tmp "g4_nvfp4.c"))
+             (nv-bin (sh/path-join tmp "g4_nvfp4"))
+             (sq-c (sh/path-join tmp "g4_symgptq.c"))
+             (sq-bin (sh/path-join tmp "g4_symgptq"))
+             (st-path (sh/path-join tmp "symgptq.safetensors"))
+             (_w0 (write-file mock-c
+                    (cat "#define cuMemAlloc_v2 orig_cuMemAlloc_v2\n#define cuMemFree_v2 orig_cuMemFree_v2\n"
+                         "#include \"mock_libcuda.c\"\n#undef cuMemAlloc_v2\n#undef cuMemFree_v2\n"
+                         "CUresult cuMemAlloc_v2(CUdeviceptr *d, size_t n) { CUresult r = orig_cuMemAlloc_v2(d, n + 16);"
+                         " if (r == CUDA_SUCCESS && getenv(\"MISALIGN_MOCK\")) *d += (CUdeviceptr)atoi(getenv(\"MISALIGN_MOCK\")); return r; }\n"
+                         "CUresult cuMemFree_v2(CUdeviceptr d) { if (getenv(\"MISALIGN_MOCK\")) {"
+                         " CUdeviceptr o = (CUdeviceptr)atoi(getenv(\"MISALIGN_MOCK\")); if (d >= o) d -= o; }"
+                         " return orig_cuMemFree_v2(d); }\n")))
+             (_w1 (write-file nv-c (gate4-nvfp4-c-source)))
+             (_w2 (write-file sq-c (gate4-symgptq-c-source)))
+             (b0 (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared"
+                                    "-Iext/ml" "-o" mock-so mock-c "-ldl") ""))
+             (_c0 (assert! (fx= (at b0 0) 0) (cat "Gate 4 mock build failed: " (at b0 2))))
+             (b1 (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml" nv-c
+                                    (cat "-L" rt-dir) "-lalien_ml_rt" (cat "-Wl,-rpath," rt-dir) "-o" nv-bin) ""))
+             (_c1 (assert! (fx= (at b1 0) 0) (cat "Gate 4 nvfp4 harness build failed: " (at b1 2))))
+             (b2 (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" sq-c "-o" sq-bin) ""))
+             (_c2 (assert! (fx= (at b2 0) 0) (cat "Gate 4 symgptq harness build failed: " (at b2 2))))
+             (env-ok (list (cons "LD_LIBRARY_PATH" (cat tmp ":" rt-dir))))
+             (env-mis (list (cons "LD_LIBRARY_PATH" (cat tmp ":" rt-dir)) (cons "MISALIGN_MOCK" "4")))
+             (env-mis8 (list (cons "LD_LIBRARY_PATH" (cat tmp ":" rt-dir)) (cons "MISALIGN_MOCK" "8")))
+             (r1 (sh/exec-env env-ok (list nv-bin) ""))
+             (_k1 (assert! (and (fx= (at r1 0) 0) (s/contains (at r1 1) "GATE4_NVFP4_GUARDS_OK"))
+                           (cat "Gate 4a failed: " (at r1 1) (at r1 2))))
+             (r2 (sh/exec-env env-mis (list sq-bin rt-bin st-path) ""))
+             (_k2 (assert! (and (fx= (at r2 0) 0) (s/contains (at r2 1) "GATE4_SYMGPTQ_GUARDS_OK"))
+                           (cat "Gate 4b misaligned failed: " (at r2 1) (at r2 2))))
+             (r2b (sh/exec-env env-mis8 (list sq-bin rt-bin st-path) ""))
+             (_k2b (assert! (and (fx= (at r2b 0) 0) (s/contains (at r2b 1) "GATE4_SYMGPTQ_GUARDS_OK"))
+                            (cat "Gate 4b 8-byte misaligned failed: " (at r2b 1) (at r2b 2))))
+             (r3 (sh/exec-env env-ok (list sq-bin rt-bin st-path) ""))
+             (_k3 (assert! (and (fx= (at r3 0) 0) (s/contains (at r3 1) "GATE4_SYMGPTQ_GUARDS_OK"))
+                           (cat "Gate 4b aligned failed: " (at r3 1) (at r3 2)))))
+        (print "  [PASS] Gate 4: Mock-CUDA NVFP4 overlap/alignment & SYMGPTQ/AWQ token/alignment guards PASS")))))
+
+;; CLI entry point for permanent Hopper SM90a + Blackwell SM100a + Grace aarch64 readiness CI gate.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (print "=== M15 Hopper SM90a + Blackwell SM100a + Grace aarch64 Day-1 Readiness Gate ===")
+  (let ((alien-bin (find-alien-bin)))
+    (sh/with-temp-dir
+      "m15_hopper_blackwell"
+      (lambda (tmp)
+        (let ((rt-dir (prepare-ml-rt-dir! tmp)))
+          (run-gate1-sm90a-ffi! alien-bin rt-dir)
+          (run-gate2-ptxas! tmp)
+          (run-gate3-aarch64! alien-bin tmp)
+          (run-gate4-mock-guards! tmp rt-dir)
+          (print "M15_HOPPER_BLACKWELL_READINESS_PASSED")
+          0)))))

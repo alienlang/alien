@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 69 fns, 0 structs | 13 effectful]
+# [Alien pure view (python) | 70 fns, 0 structs | 14 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -140,8 +140,6 @@ def xa_acr_a64_scan_asm_lbls(insts, seen, acc):
 def xa_acr_a64_strip_svc_apple(ir, acc):
     if (ir is None):
         return reverse(acc)
-    elif al_equal(head(ir), [sym("lbl"), "rt_acr_sys_epoll_wait"]):
-        return xa_acr_a64_strip_svc_apple(xa_acr_a64_skip_to_ret(tail(ir)), acc)
     elif al_equal(head(ir), [sym("lbl"), "rt_acr_madvise"]):
         return xa_acr_a64_strip_svc_apple(xa_acr_a64_skip_to_ret(tail(ir)), xa_rev_prepend(
             [
@@ -214,16 +212,8 @@ def xa_acr_a64_manifest_for(a64_asm_ir, td):
             raise RuntimeError(tail(lsr))
         else:
             linux_k = (True if (td is None) else xa_tgt_linux_kernel_p(td))
-            dio_forms = xa_acr_c_drop_dio_epoll_forms(xa_acr_dio_forms(), None)
-            dio_sigs = xa_acr_c_drop_dio_epoll_sigs(xa_acr_dio_expected_sigs(), None)
             asm_roots = (
-                xa_append_fast(
-                    xa_acr_rt_asm_roots(),
-                    xa_append_fast(
-                        xa_acr_reactor_asm_roots(None),
-                        [["rt_acr_sys_epoll_wait", ["i64", "i64", "i64", "i64"], ["i64"]]]
-                    )
-                )
+                xa_append_fast(xa_acr_rt_asm_roots(), xa_acr_reactor_asm_roots(None))
                 if al_truthy(linux_k)
                 else xa_acr_rt_asm_roots()
             )
@@ -232,7 +222,7 @@ def xa_acr_a64_manifest_for(a64_asm_ir, td):
                 xa_append_fast(
                     xa_acr_rt_forms(),
                     xa_append_fast(
-                        dio_forms,
+                        xa_acr_dio_forms(),
                         xa_append_fast(
                             xa_acr_reactor_forms(),
                             xa_append_fast(
@@ -245,7 +235,7 @@ def xa_acr_a64_manifest_for(a64_asm_ir, td):
                 xa_append_fast(
                     xa_acr_rt_expected_sigs(),
                     xa_append_fast(
-                        dio_sigs,
+                        xa_acr_dio_expected_sigs(),
                         xa_append_fast(
                             xa_acr_reactor_expected_sigs(),
                             xa_append_fast(
@@ -1144,7 +1134,11 @@ def xa_acr_a64_lower_and_verify_opt(man, opt_data, opt_rforms, merged_sigs, td):
     vdata = (
         xa_append_fast(
             opt_data,
-            head(xa_air_rt_split_mod_items(xa_append_fast(xa_air_rt_pal_data(), xa_air_rt_w1s_data()), None, None))
+            head(xa_air_rt_split_mod_items(
+                xa_append_fast(xa_air_rt_pal_data(), xa_append_fast(xa_air_rt_w1s_data(), xa_air_rt_w2s_data())),
+                None,
+                None
+            ))
         )
         if al_truthy(xa_air_rt_target_pal_sys_p(td))
         else opt_data
@@ -1223,6 +1217,11 @@ def xa_acr_a64_check_obj_target(td):
 # nursery-bytes (--gc-size, xa-obj-main-nursery-bytes-td) sizes the main TC nursery of a non-library entry point.
 # !caps: (!jit !io !try)
 def xa_acr_compile_a64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nursery_bytes):
+    return xa_acr_compile_a64_obj_td_fpc(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nursery_bytes, None)
+
+# `xa-acr-compile-a64-obj-td` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for CLI fallback).
+# !caps: (!jit !io !try)
+def xa_acr_compile_a64_obj_td_fpc(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nursery_bytes, fp_contract):
     td0 = xa_acr_a64_check_obj_target(td)
     td1 = xa_acr_lib_td(td0, (lib_p if al_truthy(lib_p) else xa_tgt_ios_p(td0)))
     apple_p = xa_tgt_apple_p(td1)
@@ -1230,14 +1229,15 @@ def xa_acr_compile_a64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nurser
     pthread_p = (apple_p if al_truthy(apple_p) else android_p)
     lib_p1 = (lib_p if al_truthy(lib_p) else xa_tgt_ios_p(td1))
     pfx = (lib_pfx if stringp(lib_pfx) else "")
-    s1 = xa_air_m4b_stage1_user_mt_opts(
+    s1 = xa_air_m4b_stage1_user_mt_fpc(
         forms,
         "all",
         True,
         True,
         o2_p,
-        xa_be_a64_mt_opts_with_lse(xa_mt_opts_mk(td1, True, lib_p1, pfx, None, None), xa_be_a64_cli_lse_p()),
-        preempt_p
+        xa_mt_opts_mk_cli(td1, True, lib_p1, pfx, None, None, xa_be_a64_cli_lse_p()),
+        preempt_p,
+        fp_contract
     )
     top_fn = nth(0, s1)
     fn_lbl_map0 = nth(1, s1)
@@ -1435,10 +1435,11 @@ def xa_acr_compile_a64_obj_cli():
     )
     _chk3 = xa_acr_a64_check_obj_target(tgt)
     forms = xa_obj_read_forms_loop([file_path], None)
-    __th_1 = _chk3
-    __th_2 = xa_obj_main_nursery_bytes_td(opts.get("gc-size"), __th_1)
-    __th_3 = xa_acr_compile_a64_obj_td(forms, _chk3, o2, True, lib_p, lib_pfx, __th_2)
-    return xa_acr_obj_write_outputs(opts, out_obj, __th_3)
+    return xa_acr_obj_write_outputs(
+        opts,
+        out_obj,
+        xa_acr_compile_a64_obj_td_fpc(forms, _chk3, o2, True, lib_p, lib_pfx, xa_obj_main_nursery_bytes_td(opts.get("gc-size"), _chk3), opts.get("fp-contract"))
+    )
 
 # Check that an AArch64 ASM IR list contains zero raw svc instructions.
 # local

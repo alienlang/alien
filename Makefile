@@ -4,7 +4,6 @@
 # `make verify` needs lean (it fails closed without it; zero python3).
 
 CC ?= cc
-PTX_PYTHON ?= $(or $(wildcard /usr/bin/python3),python3)
 COMPILER ?= build/alien-compiler
 # Host detection: Linux x86-64 is the default build; a macOS Apple Silicon host (Darwin + arm64) builds native arm64
 # Mach-O executables instead (the `ifdef DARWIN_HOST` recipes below; docs/MULTI-TARGET.md#native-macos-apple-silicon-host-build).
@@ -69,7 +68,7 @@ endif
 TMPL_SHARDS := $(addprefix src/xa_air_rt_x64_tmpl_,core.aln num.aln data.aln sys.aln sb.aln par.aln pal.aln)
 TMPL_GEN_SRCS := tests/run_air_m4b_gen_templates.aln tests/air_m4b_gen_templates.aln \
 	lib/str.aln lib/cli.aln lib/sh.aln lib/testkit.aln
-COMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln ir_asm_enc.aln obj_elf.aln obj_macho.aln obj_coff.aln obj_wasm.aln stdlib.aln stdlib_embed.aln air.aln air_fmt.aln air_verify.aln air_selftest.aln air_lower.aln air_lower_plan.aln air_lower_expr.aln air_lower_mod.aln air_lower_dual.aln air_lower_h2l.aln air_lower_h2l_ops.aln air_lower_h2l_flow.aln air_lower_tvec.aln ffi_abi.aln air_rt.aln air_rt_expand.aln air_rt_core.aln air_rt_core_str.aln air_rt_link.aln air_rt_pal.aln air_rt_pal_ffi.aln air_rt_pal_lib.aln air_rt_pal_win.aln air_rt_w1_num.aln air_rt_w1_num_big.aln air_rt_w1_data.aln air_rt_w1_data_hamt_a.aln air_rt_w1_data_hamt_b.aln air_rt_w1_data_str.aln air_rt_w1_data_pvec.aln air_rt_w1_data_bytes.aln air_rt_w1_data_poly.aln air_rt_w1_data_aead.aln air_rt_w1_sys.aln air_rt_w1_sys_gc.aln air_rt_w1_sys_gc_b.aln air_rt_w1_sys_io.aln air_rt_w1_fd.aln air_rt_w1_uring.aln air_rt_w2_sb.aln air_rt_w2_sb_iso.aln air_rt_w2_par.aln air_rt_w2_par_lock.aln air_rt_w2_par_pool.aln air_rt_w2_par_tcp.aln air_rt_x64_tmpl.aln air_rt_x64_tmpl_core.aln air_rt_x64_tmpl_num.aln air_rt_x64_tmpl_data.aln air_rt_x64_tmpl_sys.aln air_rt_x64_tmpl_sb.aln air_rt_x64_tmpl_par.aln air_rt_x64_tmpl_pal.aln air_opt.aln air_opt_airh.aln air_opt_sroa.aln air_opt_ipa.aln air_opt_airl_a.aln air_opt_licm.aln air_opt_loop.aln air_opt_loop_vec.aln air_opt_loop_slp.aln air_opt_loop_bw.aln air_opt_kb.aln air_opt_airl_b.aln air_opt_pwf.aln air_opt_selftest.aln air_ra.aln air_ra_live.aln air_ra_alloc.aln air_ra_emit.aln be_x64.aln be_x64_isel_a.aln be_x64_isel_b.aln be_x64_term.aln be_x64_peep.aln be_x64_opts_a.aln be_x64_opts_b.aln be_x64_api.aln be_x64_selftest_a.aln be_x64_selftest_b.aln be_x64_leaf.aln be_a64.aln be_a64_asm_a.aln be_a64_asm_b.aln be_a64_elf.aln be_a64_abi.aln be_a64_isel_a.aln be_a64_isel_b.aln be_a64_term.aln be_a64_api_a.aln be_a64_api_b.aln be_a64_peep.aln be_a64_prog_a.aln be_a64_prog_b.aln be_a64_selftest_a.aln be_a64_selftest_b.aln be_wasm.aln be_wasm_isel.aln comp_mac.aln comp_mac_struct.aln comp_newtype.aln comp_mac_match.aln comp_mpat.aln comp_mac_expand.aln comp_mac_hygiene.aln comp_mac_module.aln comp_traits.aln comp_traits_mono.aln comp_traits_prepass.aln comp_traits_mp.aln comp_traits_at.aln comp_traits_xu.aln comp_tref.aln comp_trdyn.aln comp_types.aln comp_types_unify.aln comp_types_join.aln comp_types_bipoly.aln comp_types_apply.aln comp_types_chk.aln comp_types_strict.aln comp_nt_erase.aln comp_o2.aln comp_o2_rewrite.aln comp_o2_fbip.aln comp_o2_noalloc.aln comp_caps.aln comp_caps_check.aln comp_borrow.aln comp_effclaim.aln comp_sym.aln comp_vecn.aln comp_vecn_lin.aln comp_vecn_unify.aln comp_refine.aln comp_refine_ctr.aln comp_rec.aln comp_rec_ty.aln comp_mty.aln comp_mod.aln comp_mod_xao.aln comp_mod_iface.aln comp_mod_macro.aln comp_mod_mprelude.aln comp_mod_mir.aln comp_mod_tramp.aln comp_mod_m4b.aln comp_mod_obj.aln comp_modscope.aln comp_word.aln comp_aead_x64.aln comp_aead_a64.aln dwarf_cfi.aln dwarf.aln dwarf_obj.aln dwarf_stmt.aln dwarf_a64.aln dwarf_loc.aln acr_driver.aln acr_x64_switch.aln acr_a64_switch.aln acr_links.aln acr_runtime.aln acr_runtime_core.aln acr_runtime_sched.aln acr_dirty_io.aln acr_dirty_io_pool.aln acr_reactor.aln acr_reactor_uring.aln acr_reactor_core.aln acr_reactor_net.aln acr_reactor_node.aln acr_reactor_tcp.aln acr_uring_pbuf.aln acr_par.aln acr_pass.aln acr_compile.aln acr_compile_a64.aln)
+COMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln ir_asm_enc.aln obj_elf.aln obj_macho.aln obj_coff.aln obj_wasm.aln stdlib.aln stdlib_embed.aln air.aln air_fmt.aln air_verify.aln air_selftest.aln air_lower.aln air_lower_plan.aln air_lower_expr.aln air_lower_mod.aln air_lower_dual.aln air_lower_h2l.aln air_lower_h2l_ops.aln air_lower_h2l_flow.aln air_lower_tvec.aln ffi_abi.aln air_rt.aln air_rt_expand.aln air_rt_core.aln air_rt_core_str.aln air_rt_link.aln air_rt_pal.aln air_rt_pal_ffi.aln air_rt_pal_lib.aln air_rt_pal_win.aln air_rt_w1_num.aln air_rt_w1_num_big.aln air_rt_w1_data.aln air_rt_w1_data_hamt_a.aln air_rt_w1_data_hamt_b.aln air_rt_w1_data_str.aln air_rt_w1_data_pvec.aln air_rt_w1_data_bytes.aln air_rt_w1_data_poly.aln air_rt_w1_data_aead.aln air_rt_w1_data_blake2b.aln air_rt_w1_data_sha1.aln air_rt_w1_data_hmac.aln air_rt_w1_data_modexp.aln air_rt_w1_data_siv.aln air_rt_w1_sys.aln air_rt_w1_sys_gc.aln air_rt_w1_sys_gc_b.aln air_rt_w1_sys_io.aln air_rt_w1_fd.aln air_rt_w1_uring.aln air_rt_w2_sb.aln air_rt_w2_sb_iso.aln air_rt_w2_par.aln air_rt_w2_par_lock.aln air_rt_w2_par_pool.aln air_rt_w2_par_tcp.aln air_rt_x64_tmpl.aln air_rt_x64_tmpl_core.aln air_rt_x64_tmpl_num.aln air_rt_x64_tmpl_data.aln air_rt_x64_tmpl_sys.aln air_rt_x64_tmpl_sb.aln air_rt_x64_tmpl_par.aln air_rt_x64_tmpl_pal.aln air_opt.aln air_opt_airh.aln air_opt_sroa.aln air_opt_ipa.aln air_opt_ipa_ret.aln air_opt_airl_a.aln air_opt_licm.aln air_opt_loop.aln air_opt_loop_vec.aln air_opt_loop_slp.aln air_opt_loop_bw.aln air_opt_kb.aln air_opt_airl_b.aln air_opt_pwf.aln air_opt_selftest.aln air_ra.aln air_ra_live.aln air_ra_alloc.aln air_ra_emit.aln be_x64.aln be_x64_isel_a.aln be_x64_isel_b.aln be_x64_term.aln be_x64_peep.aln be_x64_opts_a.aln be_x64_opts_b.aln be_x64_api.aln be_x64_selftest_a.aln be_x64_selftest_b.aln be_x64_leaf.aln be_a64.aln be_a64_asm_a.aln be_a64_asm_b.aln be_a64_elf.aln be_a64_abi.aln be_a64_isel_a.aln be_a64_isel_b.aln be_a64_term.aln be_a64_api_a.aln be_a64_api_b.aln be_a64_peep.aln be_a64_prog_a.aln be_a64_prog_b.aln be_a64_selftest_a.aln be_a64_selftest_b.aln be_wasm.aln be_wasm_isel.aln be_wasm_vec.aln comp_mac.aln comp_mac_struct.aln comp_newtype.aln comp_mac_match.aln comp_mpat.aln comp_mac_expand.aln comp_mac_hygiene.aln comp_mac_module.aln comp_traits.aln comp_traits_mono.aln comp_traits_prepass.aln comp_traits_mp.aln comp_traits_at.aln comp_traits_xu.aln comp_tref.aln comp_trdyn.aln comp_types.aln comp_types_unify.aln comp_types_join.aln comp_types_bipoly.aln comp_types_apply.aln comp_types_chk.aln comp_types_strict.aln comp_nt_erase.aln comp_o2.aln comp_o2_rewrite.aln comp_o2_fbip.aln comp_o2_noalloc.aln comp_caps.aln comp_caps_check.aln comp_borrow.aln comp_effclaim.aln comp_sym.aln comp_vecn.aln comp_vecn_lin.aln comp_vecn_unify.aln comp_refine.aln comp_refine_ctr.aln comp_rec.aln comp_rec_ty.aln comp_mty.aln comp_mod.aln comp_mod_xao.aln comp_mod_iface.aln comp_mod_macro.aln comp_mod_mprelude.aln comp_mod_mir.aln comp_mod_tramp.aln comp_mod_m4b.aln comp_mod_obj.aln comp_modscope.aln comp_word.aln comp_aead_x64.aln comp_aead_simd_x64.aln comp_aead_a64.aln dwarf_cfi.aln dwarf.aln dwarf_obj.aln dwarf_stmt.aln dwarf_a64.aln dwarf_loc.aln acr_driver.aln acr_x64_switch.aln acr_a64_switch.aln acr_links.aln acr_runtime.aln acr_runtime_core.aln acr_runtime_sched.aln acr_dirty_io.aln acr_dirty_io_pool.aln acr_reactor.aln acr_reactor_uring.aln acr_reactor_core.aln acr_reactor_net.aln acr_reactor_node.aln acr_reactor_tcp.aln acr_uring_pbuf.aln acr_par.aln acr_pass.aln acr_compile.aln acr_compile_a64.aln)
 TMPL_NON_SHARD_MODULES := $(filter-out $(TMPL_SHARDS),$(COMPILER_MODULES))
 # alien-render source shards, in concatenation order: shared core, shared Python/JS/TS/Rust renderer,
 # then Compact, Go, Erlang, C++, Swift, Kotlin, the self-tests and finally the tools/xa_render.aln CLI driver.
@@ -78,7 +77,7 @@ RENDER_MODULES := $(addprefix tools/render/xa_render_,core.aln core_traits.aln c
 # runtime-call/SIMD evaluation, instruction dispatch and step loop, the self-test suite, then the tools/xa_air_eval.aln
 # CLI driver.
 # Linker forms are assembled in their original order, from the scope scanner through the CLI driver.
-XAO_LINKER_MODULES := tools/link/xa_xao_scope.aln tools/link/xa_xao_t15.aln tools/link/xa_xao_xu.aln tools/link/xa_xao_t18.aln tools/link/xa_xao_t21.aln tools/link/xa_xao_t21a.aln tools/xao_linker/xa_xao_objects.aln tools/xao_linker/xa_xao_elf.aln tools/xao_linker/xa_xao_interfaces.aln tools/xao_linker/xa_xao_build.aln tools/xao_linker/xa_xao_self_test.aln tools/xao_linker/xa_xao_cli.aln tools/xa_xao_linker.aln
+XAO_LINKER_MODULES := tools/link/xa_xao_scope.aln tools/link/xa_xao_t15.aln tools/link/xa_xao_xu.aln tools/link/xa_xao_t18.aln tools/link/xa_xao_t21.aln tools/link/xa_xao_t21a.aln tools/xao_linker/xa_xao_objects.aln tools/xao_linker/xa_xao_elf.aln tools/xao_linker/xa_xao_abi_entry.aln tools/xao_linker/xa_xao_interfaces.aln tools/xao_linker/xa_xao_build.aln tools/xao_linker/xa_xao_self_test.aln tools/xao_linker/xa_xao_cli.aln tools/xa_xao_linker.aln
 # alien-eval source shards, in concatenation order: scope scanner, reference evaluator, CLI driver,
 # word builtins, then the later language features and their suites.
 EVAL_MODULES := tools/eval/xa_eval_scope.aln tools/eval/xa_eval_core.aln tools/eval/xa_eval_control.aln tools/eval/xa_eval_types.aln tools/eval/xa_eval_traits.aln tools/eval/xa_eval_hot.aln tools/eval/xa_eval_builtins.aln tools/eval/xa_eval_modules.aln tools/eval/xa_eval_validate.aln tools/eval/xa_eval_match.aln tools/eval/xa_eval_dispatch.aln tools/eval/xa_eval_tests_a.aln tools/eval/xa_eval_tests_b.aln tools/xa_eval_ext.aln tools/eval/xa_eval_word.aln tools/eval/xa_eval_t12.aln tools/eval/xa_eval_t12s.aln tools/eval/xa_eval_t12e.aln tools/eval/xa_eval_caps.aln tools/eval/xa_eval_t15.aln tools/eval/xa_eval_t15_rec.aln tools/eval/xa_eval_t18.aln tools/eval/xa_eval_t18b.aln tools/eval/xa_eval_t21.aln tools/eval/xa_eval_t21a.aln tools/eval/xa_eval_t11_tests.aln tools/eval/xa_eval_t12_tests.aln tools/eval/xa_eval_t15_tests.aln tools/eval/xa_eval_t18_tests.aln tools/eval/xa_eval_t18b_tests.aln tools/eval/xa_eval_t21_tests.aln tools/eval/xa_eval_t21a_tests.aln
@@ -95,7 +94,7 @@ LEAN_MODULES := $(T9C_MODULES) tools/verify/xa_verify_t21.aln $(LEAN_MODULES)
 # alien-fmt source shards, in concatenation order: core/parser/analysis/flattening, macro folding, span-reindenting
 # emitter, macro discovery, self-test suite, then the tools/xa_fmt.aln CLI driver.
 FMT_MODULES := $(addprefix tools/fmt/xa_fmt_,core.aln fold.aln emit.aln discover.aln t15.aln t18.aln t18b.aln t21.aln t21a.aln selftest.aln) tools/xa_fmt.aln
-IR_VERIFY_MODULES := tools/ir_verify/xa_irv_core.aln tools/ir_verify/xa_ir_verify_r2_03.aln $(addprefix tools/ir_verify/xa_irv_,dataflow.aln encoder.aln air.aln mir.aln mir_step.aln mir_policy.aln mir_interproc.aln a64.aln ct_air.aln ct.aln ct_a64.aln ct_leaf.aln ct_leaf_a64.aln tests_neg_a.aln tests_neg_b.aln tests_policy.aln tests_a64.aln elf_bind.aln tests_sip.aln selftest.aln) tools/xa_ir_verify.aln
+IR_VERIFY_MODULES := tools/ir_verify/xa_irv_core.aln tools/ir_verify/xa_ir_verify_r2_03.aln $(addprefix tools/ir_verify/xa_irv_,dataflow.aln encoder.aln air.aln mir.aln mir_step.aln mir_policy.aln mir_interproc.aln a64.aln a64_csp.aln a64_csp_bind.aln a64_tier2.aln a64_frame.aln ct_air.aln ct.aln ct_a64.aln ct_leaf.aln ct_leaf_a64.aln tests_neg_a.aln tests_neg_b.aln tests_policy.aln tests_nhr.aln tests_a64.aln tests_a64_csp.aln elf_bind.aln fpre.aln tests_sip.aln selftest.aln) tools/xa_ir_verify.aln
 # alien CLI source shards, in concatenation order: core/parsing, daemon/JIT, compile/eval-fast, import/macro bundler,
 # verification/pruner/streams, then the tools/xa_cli.aln driver.
 CLI_MODULES := $(addprefix tools/alien_cli/xa_cli_,core.aln daemon_jit.aln compile.aln bundle.aln verify.aln) tools/xa_cli.aln
@@ -297,7 +296,7 @@ fi
 endef
 endif
 
-.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene setup-deps setup-git-merge clean clean-cache test-db test-dw test-touch test-browser test-ml-cpu verify-web-core verify-db verify-dw
+.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-os-unified-extract verify-os-capstone test-alienfs test-alienfs-modularity verify-alienfs verify-aliennet test-aliennet verify-alienboot verify-alienhal test-os-hal bench-alienhal test-os-unified test-os-capstone verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-dw test-touch test-browser test-ml-cpu test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-db-mobile verify-media verify-dw verify-touch verify-browser verify-contracts verify-domains verify-os-ui test-os-desktop test-media bench-media
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -786,35 +785,40 @@ test-mt: build/alien-compiler build/alien build/alien-run build/alien-link build
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/p10_mt_apple_android_ml_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/p12_wasm32_opt_w2_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/wasm_embedded_example_test.aln
 
-# Cold bootstrap includes an uncached byte-for-byte Stage-2/Stage-3 Mach-O object comparison.
+# Cold bootstrap includes an uncached byte-for-byte Stage-2/Stage-3 Mach-O object comparison, so the full alien-test
+# run (which includes Phase 0) passes --skip-bootstrap.
 .PHONY: test-darwin-full
 test-darwin-full:
 	@for t in "$(CC)" "$(DARWIN_CC)" cmp shasum; do \
 		command -v "$$t" >/dev/null || { echo "test-darwin-full: $$t not found" >&2; exit 1; }; done
 	$(MAKE) bootstrap
-	build/alien-test --only 0
 	$(MAKE) render-src
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-test
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-test --skip-bootstrap
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/p10_mt_apple_android_ml_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln
 else
-test-mt: build/alien-compiler build/alien build/alien-run build/alien-eval
+test-mt: build/alien-compiler build/alien build/alien-run build/alien-eval build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tools/scripts/mt-swarm.aln selftest
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/mt_fuzz_oracle.aln --seed 42 --iters 2
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib tests/multi_target/win64_simd_spill_r16_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/ffi_polish_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/exportc_strict_sentinel_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/obj_quoted_bignum_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/mobile_wasm_audit_pins_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/p8_a64_parity_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib tests/multi_target/r16_loop_pwf_bce_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib tests/multi_target/r16_slp_multistore_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/irv_file_imports_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/irv_regress_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/p9_mt_a64_android_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib tests/multi_target/p9_a64_opt_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib tests/multi_target/p10_a64_codegen_w2_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib tests/multi_target/p10_mt_apple_android_ml_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/p12_wasm32_opt_w2_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/wasm_embedded_example_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib tests/multi_target/acr_lib_mobile_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 180 build/alien-run --lib-dir lib tests/multi_target/compiler_concat_test.aln
 endif
@@ -828,10 +832,12 @@ ML_RT_CFLAGS ?= -O2
 ML_RT_FLAGS := -std=c11 $(ML_RT_CFLAGS) -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -DALIEN_ML_WITH_VULKAN
 ML_RT_LIBS := -pthread -ldl -lm
 ML_RT_SHARED := -shared
+ML_DW_LINK = -L$(ML_RT_BUILD) -lalien_ml_rt -Wl,-rpath,'$$ORIGIN'
 ifdef DARWIN_HOST
 ML_RT_METAL := $(ML_RT_BUILD)/rt_metal_ops.o
 ML_RT_LIBS := -framework Metal -framework Foundation
 ML_RT_SHARED := -dynamiclib -install_name @rpath/libalien_ml_rt.so
+ML_DW_LINK = $(ML_RT_BUILD)/libalien_ml_rt.so -Wl,-rpath,@loader_path
 ML_RT_FLAGS += -arch arm64 -mmacosx-version-min=$(MACOS_MINOS)
 
 $(ML_RT_BUILD)/rt_metal_ops.o: $(ML_RT_DIR)/rt_metal_ops.m $(ML_RT_HEADERS) Makefile
@@ -839,18 +845,43 @@ $(ML_RT_BUILD)/rt_metal_ops.o: $(ML_RT_DIR)/rt_metal_ops.m $(ML_RT_HEADERS) Make
 	$(CC) $(ML_RT_FLAGS) -fPIC -fobjc-arc -c $< -o $@
 endif
 
-.PHONY: ml-runtime test-ml-vulkan ptx-check alien-serve
+.PHONY: ml-runtime test-ml-vulkan test-dw-stream ptx-check alien-serve
 ml-runtime: $(ML_RT_BUILD)/alien-ml-rt $(ML_RT_BUILD)/libalien_ml_rt.so
+
+# Optional C ABI gate, built against the same shared library used by callers.
+ALIEN_DW_TEST_COMPILER ?= $(CURDIR)/build/alien
+test-dw-stream:
+	@if ! command -v $(firstword $(CC)) >/dev/null 2>&1; then \
+		printf '[SKIP] test-dw-stream: %s not found\n' '$(firstword $(CC))'; \
+	else $(MAKE) $(ML_RT_BUILD)/test_rt_dw_stream && $(ML_RT_BUILD)/test_rt_dw_stream; fi
+	@set -eu; \
+	if ! command -v $(firstword $(CC)) >/dev/null 2>&1 || ! test -x "$(ALIEN_DW_TEST_COMPILER)"; then \
+		printf '[SKIP] test-dw-stream wrappers: requires CC and a prebuilt Alien compiler\n'; \
+	else \
+		$(MAKE) $(ML_RT_BUILD)/test_rt_dw_ffi_fork; \
+		tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+		"$(ALIEN_DW_TEST_COMPILER)" --lib-dir lib --file tests/ml/dw_stream_ffi_test.aln \
+			--link-exe "$$tmp/aldw-ffi" --link-lib alien_ml_rt --link-dir "$(abspath $(ML_RT_BUILD))"; \
+		printf '%s\n' "$$tmp/fixture.aldw" | \
+			LD_LIBRARY_PATH="$(abspath $(ML_RT_BUILD))" DYLD_LIBRARY_PATH="$(abspath $(ML_RT_BUILD))" "$$tmp/aldw-ffi"; \
+		$(ML_RT_BUILD)/test_rt_dw_ffi_fork "$$tmp/fixture.aldw"; \
+	fi
+
+$(ML_RT_BUILD)/test_rt_dw_ffi_fork: tests/ml/dw_stream_ffi_fork_test.c $(ML_RT_BUILD)/libalien_ml_rt.so
+	$(CC) $(ML_RT_FLAGS) -I$(ML_RT_DIR) $< $(ML_DW_LINK) -o $@ $(ML_RT_LIBS)
+
+$(ML_RT_BUILD)/test_rt_dw_stream: $(ML_RT_DIR)/test_rt_dw_stream.c $(ML_RT_BUILD)/libalien_ml_rt.so
+	$(CC) $(ML_RT_FLAGS) -DRT_DW_TEST_LINKED $< $(ML_DW_LINK) -o $@ $(ML_RT_LIBS)
 
 alien-serve: build/alien-serve
 build/alien-serve: tools/ml/alien_serve.aln lib/ml/openai_server.aln build/alien
 	build/alien --acr -O2 --lib-dir lib --file tools/ml/alien_serve.aln --out-elf $@
 
 # Optional CUDA gate. Check shipped PTX images even when a generator is unavailable or drifts.
-ptx-check:
-	@status=0; \
-	$(PTX_PYTHON) -B tools/scripts/verify_ptx_repro.py || status=1; \
-	$(PTX_PYTHON) -B tools/scripts/audit_all_ptx_sass.py --fail-on-spill || status=1; \
+ptx-check: build/alien-run
+	@status=0; $(SCRIPT_CACHE_SH); \
+	PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/verify-ptx-repro.aln || status=1; \
+	PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/audit-all-ptx-sass.aln --fail-on-spill || status=1; \
 	exit $$status
 
 test-ml-vulkan: build/alien-run
@@ -861,7 +892,7 @@ $(ML_RT_BUILD)/alien-ml-rt: $(ML_RT_DIR)/alien_ml_rt.c $(ML_VULKAN_SRCS) $(ML_RT
 	mkdir -p $(ML_RT_BUILD)
 	$(CC) $(ML_RT_FLAGS) $< $(ML_VULKAN_SRCS) $(ML_RT_METAL) -o $@ $(ML_RT_LIBS)
 
-$(ML_RT_BUILD)/libalien_ml_rt.so: $(ML_RT_DIR)/alien_ml_rt_lib.c $(ML_RT_DIR)/alien_ml_dlpack.c $(ML_RT_DIR)/alien_ml_rt.c $(ML_VULKAN_SRCS) $(ML_RT_HEADERS) $(ML_RT_METAL) Makefile
+$(ML_RT_BUILD)/libalien_ml_rt.so: $(ML_RT_DIR)/alien_ml_rt_lib.c $(ML_RT_DIR)/alien_ml_dlpack.c $(ML_RT_DIR)/alien_ml_rt.c $(ML_RT_DIR)/rt_dw_stream.c $(ML_VULKAN_SRCS) $(ML_RT_HEADERS) $(ML_RT_METAL) Makefile
 	mkdir -p $(ML_RT_BUILD)
 	$(CC) $(ML_RT_FLAGS) -fPIC $(ML_RT_SHARED) -fvisibility=hidden $< $(ML_VULKAN_SRCS) $(ML_RT_METAL) -o $@ $(ML_RT_LIBS)
 
@@ -870,10 +901,12 @@ $(ML_RT_BUILD)/libalien_ml_rt.so: $(ML_RT_DIR)/alien_ml_rt_lib.c $(ML_RT_DIR)/al
 PKG_TEST_JOBS ?= 16
 test-lib: build/alien-compiler build/alien build/alien-run build/alien-eval build/alien-air-eval
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_pkg_test.aln --jobs $(PKG_TEST_JOBS) $(PKG_TEST_ARGS) all
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/run_alienhal_platform_test.aln
 
 # Fast library tier (-O2 + -O2 GC64K across PKG_TEST_JOBS workers; omits -O1 duplicates & QEMU aarch64).
 test-lib-fast: build/alien-compiler build/alien build/alien-run build/alien-eval build/alien-air-eval
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_pkg_test.aln --fast --jobs $(PKG_TEST_JOBS) $(PKG_TEST_ARGS) all
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/run_alienhal_platform_test.aln
 
 # Run AlienWeb regressions. Use WEB_TEST_ARGS='--full -j 4' to include the long fuzz and DST suites.
 test-web: build/alien-compiler build/alien build/alien-run
@@ -893,6 +926,38 @@ DB_TEST_JOBS ?= 16
 test-db: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/db/run_all_db_tests.aln --jobs $(DB_TEST_JOBS)
 
+# Run the AlienDB Mobile pure-engine suites in tests/db_mobile/ (docs/ALIEN-DB-MOBILE-DESIGN.md). DB_MOBILE_TEST_JOBS must
+# be one integer in 1..16, so the setting can never carry other runner options (such as --filter) into make check.
+DB_MOBILE_TEST_JOBS ?= 8
+DB_MOBILE_JOB_VALUES := 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16
+DB_MOBILE_JOBS_GUARD = $(if $(filter-out 1,$(words $(DB_MOBILE_TEST_JOBS)))$(filter-out $(DB_MOBILE_JOB_VALUES),$(DB_MOBILE_TEST_JOBS)),$(error DB_MOBILE_TEST_JOBS must be one integer in 1..16))
+# Fail fast: a bad value stops make check before any prerequisite runs.
+ifneq ($(filter check test-db-mobile,$(MAKECMDGOALS)),)
+$(DB_MOBILE_JOBS_GUARD)
+endif
+test-db-mobile: build/alien-compiler build/alien build/alien-run
+	$(DB_MOBILE_JOBS_GUARD)
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/db_mobile/run_db_mobile_tests.aln --jobs $(strip $(DB_MOBILE_TEST_JOBS))
+
+# Run the audio_rt suites and Lean gate in tests/audio_rt/ (docs/ALIEN-AUDIO-DSP-DESIGN.md). Without lean the
+# Lean proofs are skipped with a [SKIP] line; make verify-audio-rt fails closed instead.
+AUDIO_RT_TEST_JOBS ?= 4
+test-audio-rt: build/alien-compiler build/alien build/alien-run build/alien-lean
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/audio_rt/run_audio_rt_tests.aln --jobs $(AUDIO_RT_TEST_JOBS)
+
+# Verify the audio_rt Lean 4 gate (docs/ALIEN-AUDIO-DSP-DESIGN.md section 6.4): the generated
+# bench/verify/audio_rt/AdspCertificates.lean must equal the audio_rt.cert rendering of
+# bench/verify/audio_rt/AdspModel.lean.in byte for byte, bench/verify/audio_rt/AdspHelpers.lean must match
+# the fresh alien-lean extraction of lib/audio_rt/voice_alloc.aln, and both must pass
+# run_verify.aln --verify-acr-file (0 sorry, every theorem axiom-audited, exact Lean 4.36.0) with negative tests.
+# FAILS, exit 1, if lean is missing.
+verify-audio-rt: build/alien-compiler build/alien build/alien-run build/alien-lean
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	test -f bench/verify/audio_rt/AdspCertificates.lean; \
+	test -f bench/verify/audio_rt/AdspHelpers.lean; \
+	build/alien-run --lib-dir lib tests/audio_rt/run_audio_rt_tests.aln --lean-only --require-lean
+
 # Run AlienDW warehouse regression suite.
 test-dw: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_pkg_test.aln dw
@@ -900,6 +965,16 @@ test-dw: build/alien-compiler build/alien build/alien-run
 # Run AlienTouch consolidated mobile/Wasm/AOT test suite.
 test-touch: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; TD=$$(mktemp -d); trap 'rm -rf "$$TD"' EXIT; trap 'exit 1' HUP INT TERM; build/alien-run --lib-dir lib tests/touch/run_touch_tests.aln "$$TD"
+
+# Run the mobile media suite: golden vectors, PNG and VP8L presubmit fuzz tiers, extraction freshness, and the wasm32 build check
+# (fast tier by default; MEDIA_TIER=full runs the 100,000-mutant tier and adds -O1, -O1 GC64K, and AArch64 under qemu-aarch64).
+test-media: build/alien-compiler build/alien build/alien-lean build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; TD=$$(mktemp -d); trap 'rm -rf "$$TD"' EXIT; trap 'exit 1' HUP INT TERM; WFLAG="--require-wasm-rt"; [ "$${MEDIA_WASM_OPT:-0}" = "1" ] && WFLAG=""; build/alien-run --lib-dir lib tests/media/run_media_tests.aln $$WFLAG "$$TD"
+
+# Run the mobile media benchmark: pinned C arms, parity, and timed rounds (MEDIA_BENCH_DIR, MEDIA_BENCH_ROUNDS,
+# MEDIA_BENCH_CPU; see bench/media/README.md for the oracle job and chart regeneration).
+bench-media: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; TD=$${MEDIA_BENCH_DIR:-$$(mktemp -d)}; build/alien-run --lib-dir lib bench/media/run.aln "$$TD" $${MEDIA_BENCH_ROUNDS:-3} $${MEDIA_BENCH_CPU:-4}
 
 # Run AlienBrowser security, corpus, fuzz, and regression test suite.
 test-browser: build/alien-compiler build/alien build/alien-run
@@ -909,6 +984,74 @@ test-browser: build/alien-compiler build/alien build/alien-run
 ML_TEST_JOBS ?= 8
 test-ml-cpu: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/ml/run_ml_tests.aln --fast --jobs $(ML_TEST_JOBS) $(ML_TEST_ARGS) cpu
+
+# Alien-ML mobile runtime (ml_mobile, docs/ALIEN-ML-MOBILE-DESIGN.md): the AMPK executor's C11 objects for
+# the host. -fno-lto keeps the FP-environment boundary of Section 5.1 a real call boundary, and every unit
+# builds with contraction and fast math off (mandatory: Clang's -ffp-contract=fast
+# overrides the in-file pragmas); the FP-environment unit adds -frounding-math, which wasm32 rejects. AArch64
+# hosts pin baseline ARMv8-A, and ARMv8.2-A plus DotProd for the DotProd tier unit only; Apple clang also needs
+# -mcpu=generic because its driver keeps the Apple CPU, with DotProd, when only -march is given (Section 7.1).
+MLM_DIR := ext/ml_mobile
+MLM_BUILD := build/ml_mobile
+MLM_ISA :=
+MLM_ISA_DOTPROD :=
+MLM_ISA_I8MM :=
+ifeq ($(HOST_ARCH),aarch64)
+MLM_ISA := -march=armv8-a -mno-outline-atomics
+MLM_ISA_DOTPROD := -march=armv8.2-a+dotprod -mno-outline-atomics
+MLM_ISA_I8MM := -march=armv8.2-a+dotprod+i8mm -mno-outline-atomics
+endif
+ifeq ($(HOST_ARCH),arm64)
+MLM_ISA := -mcpu=generic -march=armv8-a
+MLM_ISA_DOTPROD := -mcpu=generic -march=armv8.2-a+dotprod
+MLM_ISA_I8MM := -mcpu=generic -march=armv8.2-a+dotprod+i8mm
+endif
+MLM_CFLAGS := -std=c11 -O2 -ffp-contract=off -fno-fast-math -fno-lto -Wall -Wextra -Werror
+MLM_UNITS := ampk_tier_scalar ampk_tier_neon ampk_tiers ampk_cpu ampk_ops_text
+# The cold validation, open, pool, state, sampler and tokenizer units, built for size (Section 7.1).
+MLM_COLD_UNITS := ampk_validate ampk_plan ampk_plan_ops ampk_run ampk_sample ampk_tok ampk_pool ampk_open ampk_ffi
+MLM_COLD_FLAGS := -Os
+MLM_TEST_JOBS ?= 4
+MLM_TEST_ARGS ?= --full
+.PHONY: ml-mobile-runtime test-ml-mobile verify-ml-mobile
+ml-mobile-runtime: $(MLM_BUILD)/libampk.a
+
+$(MLM_BUILD)/libampk.a: $(MLM_UNITS:%=$(MLM_DIR)/%.c) $(MLM_COLD_UNITS:%=$(MLM_DIR)/%.c) $(MLM_DIR)/ampk_tier_dotprod.c $(MLM_DIR)/ampk_tier_i8mm.c $(MLM_DIR)/ampk_fenv.c $(wildcard $(MLM_DIR)/*.h) Makefile
+	mkdir -p $(MLM_BUILD)
+	for u in $(MLM_UNITS); do $(CC) $(MLM_CFLAGS) $(MLM_ISA) -I$(MLM_DIR) -c $(MLM_DIR)/$$u.c -o $(MLM_BUILD)/$$u.o || exit 1; done
+	for u in $(MLM_COLD_UNITS); do $(CC) $(MLM_CFLAGS) $(MLM_COLD_FLAGS) $(MLM_ISA) -I$(MLM_DIR) -c $(MLM_DIR)/$$u.c -o $(MLM_BUILD)/$$u.o || exit 1; done
+	$(CC) $(MLM_CFLAGS) $(MLM_ISA_DOTPROD) -I$(MLM_DIR) -c $(MLM_DIR)/ampk_tier_dotprod.c -o $(MLM_BUILD)/ampk_tier_dotprod.o
+	$(CC) $(MLM_CFLAGS) $(MLM_ISA_I8MM) -I$(MLM_DIR) -c $(MLM_DIR)/ampk_tier_i8mm.c -o $(MLM_BUILD)/ampk_tier_i8mm.o
+	$(CC) $(MLM_CFLAGS) $(MLM_ISA) -frounding-math -I$(MLM_DIR) -c $(MLM_DIR)/ampk_fenv.c -o $(MLM_BUILD)/ampk_fenv.o
+	rm -f $@
+	$(AR) rcs $@ $(MLM_UNITS:%=$(MLM_BUILD)/%.o) $(MLM_COLD_UNITS:%=$(MLM_BUILD)/%.o) $(MLM_BUILD)/ampk_tier_dotprod.o $(MLM_BUILD)/ampk_tier_i8mm.o $(MLM_BUILD)/ampk_fenv.o
+
+# Run the Alien-ML mobile (ml_mobile) domain gate: every suite of tests/ml_mobile/manifest.txt in parallel
+# (manifest, strict pure builds, alien-fmt, size caps, bit-exact kernels, build audits, container). MLM_TEST_ARGS=--fast
+# builds -O2 only. AArch64 runs need qemu-aarch64 and ld.lld (or LLD=path), wasm32 runs wasm-ld (or WASM_LD),
+# and the AArch64 decoded-object canaries llvm-objdump (or LLVM_OBJDUMP) on non-AArch64 hosts.
+test-ml-mobile: build/alien-compiler build/alien build/alien-run build/alien-fmt
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; TD=$$(mktemp -d); trap 'rm -rf "$$TD"' EXIT; trap 'exit 1' HUP INT TERM; build/alien-run --lib-dir lib tests/ml_mobile/run_ml_mobile_tests.aln $(MLM_TEST_ARGS) --jobs $(MLM_TEST_JOBS) "$$TD"
+
+# Run the Lean 4 formal-verification gate for ml_mobile (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 10.1 & Appendix B):
+# checks pinned Lean 4.36.0 version + commit, byte-exact alien-lean extraction freshness on single-read snapshots,
+# run_verify.aln --verify-acr-file (0 sorry, standard axioms only, public theorem count equality), kernel-elaborated
+# SHA-256 obligation closures for all 32 obligations, and 16 self-tests. Fails closed (exit 1) if lean is missing.
+verify-ml-mobile: build/alien-compiler build/alien build/alien-run build/alien-lean
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	build/alien-run --lib-dir lib bench/verify/ml_mobile/check_manifest.aln \
+	  bench/verify/ml_mobile/MlMobileQuantContracts.lean \
+	  bench/verify/ml_mobile/MlMobileLayoutContracts.lean \
+	  bench/verify/ml_mobile/MlMobilePlanContracts.lean \
+	  bench/verify/ml_mobile/MlMobileQuantProofs.lean \
+	  bench/verify/ml_mobile/MlMobileLayoutProofs.lean \
+	  bench/verify/ml_mobile/MlMobilePlanProofs.lean
+
+# Run C11 sanitizer gate (-Wall -Wextra -Werror + ASan+UBSan, trapping UBSan, and Valgrind on stage0_vm.c, AlienTouch core & ml_mobile units).
+SAN_STRICT_FLAG ?=
+test-sanitizers: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/run_sanitizers_test.aln $(SAN_STRICT_FLAG)
 
 # Run the opt-in ACR (Alien Concurrent Runtime) x86-64 test, fairness ablation, parity & scale suite.
 # Override ACR_STRICT_FLAG=--strict to also fail on optional host-tool sub-check skips (e.g. gdb, OpenSSL 3.5+).
@@ -920,44 +1063,42 @@ test-acr: build/alien-compiler build/alien build/alien-run
 # Verify all Lean 4 formal proofs for ACR runtime protocols, Raft safety, and CRDT convergence (0 sorry/axiom)
 # `run_verify.aln --verify-acr-file` runs the static proof gate on each ACR proof file (forbidden tokens,
 # import/attribute/set_option allowlists, no macros), then `lean -DwarningAsError=true`, which must exit 0.
-# Every public theorem across all 16 files is axiom-audited with `#print axioms` (inline or appended by the gate),
+# Every public theorem across all 17 files is axiom-audited with `#print axioms` (inline or appended by the gate),
 # and Lean must print exactly those axiom reports, with only propext/Classical.choice/Quot.sound and no other line.
 VERIFY_JOBS ?= 16
 verify-acr: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
-	for req in A64PreemptSafe AcrProtocols CrdtSec DirectHandoff DirtyIoOffloadSafety GcSemiSpaceSafety PreemptSafe QuicH2Safety RaftSafety RaftWalMembershipSafety SessionSafety SlabDetachment TemplateDeltaLaneSafety TreeShakePoolSafety UringPbufSafety UringSendZcSafety; do \
+	for req in A64PreemptSafe AcrProtocols AdaptiveNurseryEpollH3Safety CrdtSec DirectHandoff DirtyIoOffloadSafety GcSemiSpaceSafety PreemptSafe QuicH2Safety RaftSafety RaftWalMembershipSafety SessionSafety SlabDetachment TemplateDeltaLaneSafety TreeShakePoolSafety UringPbufSafety UringSendZcSafety; do \
 		[ -f "bench/verify/acr/$$req.lean" ] || { echo "ERROR: missing bench/verify/acr/$$req.lean" >&2; exit 1; }; \
 	done; \
 	ls bench/verify/acr/*.lean >/dev/null 2>&1 || { echo "ERROR: no bench/verify/acr/*.lean files found" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib --build-only bench/verify/run_verify.aln >/dev/null; \
 	printf '%s\n' bench/verify/acr/*.lean | xargs -d '\n' -P "$(VERIFY_JOBS)" -I{} sh -c 'echo "[verify-acr] $$1"; ./bench/verify/run_verify.aln --verify-acr-file "$$1" || { echo "ERROR: proof gate rejected $$1" >&2; exit 255; }' _ {}
 
-# Verify the six Init-only AlienMVC safety models with the same proof gate as verify-acr and verify-ml.
+# Verify the six Init-only AlienMVC safety models with the same proof gate as verify-acr and verify-ml, and the
+# extracted privacy chain: AlienPicPrivacyCert.lean is re-emitted from alienpic_privacy.aln by a driver built from a
+# private temp snapshot (nothing is written into the source tree) and must match byte for byte; then
+# `run_verify.aln --verify-acr-file` on it re-extracts PrivacyPolicyExtracted.lean from lib/privacy/policy.aln (any
+# stale byte fails), and runs the full static gate, `lean -DwarningAsError=true` and a 1-to-1 `#print axioms` audit
+# of every public theorem on all three files (PrivacyPolicyExtracted, PrivacySafety, AlienPicPrivacyCert).
 verify-mvc: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
-	./bench/verify/run_verify.aln --verify-acr-file bench/verify/mvc/AlienMvcSafety.lean; \
-	PV_TMP=$$(mktemp -d); trap 'rm -rf "$$PV_TMP" examples/alienpic/mvc/.verify_emit_cert.aln' EXIT; \
-	PV_ROOTS="privacy.policy/privacy-single-purpose-p,privacy.policy/privacy-valid-id-p,privacy.policy/privacy-valid-purp-mask-p,privacy.policy/privacy-valid-role-mask-p,privacy.policy/privacy-vis-code-ok,privacy.policy/privacy-purpose-ok,privacy.policy/privacy-consent-ok,privacy.policy/privacy-field-allowed-core,privacy.policy/privacy-public-sink-allowed-core,privacy.policy/privacy-shared-export-allowed-core,privacy.policy/privacy-filter-field-pairs"; \
-	./build/alien --expand-macros --file lib/privacy/policy.aln --lib-dir lib --out "$$PV_TMP/policy.expanded.aln"; \
-	./build/alien-lean --file "$$PV_TMP/policy.expanded.aln" --module PrivacyPolicyExtracted --roots "$$PV_ROOTS" --out "$$PV_TMP/PrivacyPolicyExtracted.lean"; \
-	cmp -s "$$PV_TMP/PrivacyPolicyExtracted.lean" bench/verify/privacy/PrivacyPolicyExtracted.lean || { echo "ERROR: bench/verify/privacy/PrivacyPolicyExtracted.lean is stale" >&2; exit 1; }; \
-	printf '(import result :as res)\n(import alienpic_privacy :as apriv)\n(def main () -> i64 (!io !fs)\n  (match (apriv/ap-emit-privacy-lean-cert) ((res/Err e) (progn (print-err e) 1)) ((res/Ok s) (progn (write-file "%s/AlienPicPrivacyCert.lean" s) 0))))\n' "$$PV_TMP" > examples/alienpic/mvc/.verify_emit_cert.aln; \
-	./build/alien --file examples/alienpic/mvc/.verify_emit_cert.aln --lib-dir lib --out-elf "$$PV_TMP/emit_cert" >/dev/null; \
-	rm -f examples/alienpic/mvc/.verify_emit_cert.aln; \
+	build/alien-run --lib-dir lib --build-only bench/verify/run_verify.aln >/dev/null; \
+	PV_TMP=$$(mktemp -d); MVC_PID=""; \
+	trap 'if [ -n "$$MVC_PID" ]; then kill "$$MVC_PID" 2>/dev/null || true; wait "$$MVC_PID" 2>/dev/null || true; fi; rm -rf "$$PV_TMP"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	./bench/verify/run_verify.aln --verify-acr-file bench/verify/mvc/AlienMvcSafety.lean > "$$PV_TMP/mvc.log" 2>&1 & MVC_PID=$$!; \
+	cp examples/alienpic/mvc/alienpic_privacy.aln examples/alienpic/mvc/alienpic_schema.aln examples/alienpic/mvc/alienpic_store.aln "$$PV_TMP/"; \
+	printf '(import result :as res)\n(import alienpic_privacy :as apriv)\n(def main () -> i64 (!io !fs)\n  (match (apriv/ap-emit-privacy-lean-cert) ((res/Err e) (progn (print-err e) 1)) ((res/Ok s) (progn (write-file "%s/AlienPicPrivacyCert.lean" s) 0))))\n' "$$PV_TMP" > "$$PV_TMP/emit_cert.aln"; \
+	./build/alien --file "$$PV_TMP/emit_cert.aln" --lib-dir lib --out-elf "$$PV_TMP/emit_cert" >/dev/null; \
 	"$$PV_TMP/emit_cert" --call main >/dev/null; \
 	cmp -s "$$PV_TMP/AlienPicPrivacyCert.lean" bench/verify/privacy/AlienPicPrivacyCert.lean || { echo "ERROR: bench/verify/privacy/AlienPicPrivacyCert.lean is stale vs alienpic_privacy.aln" >&2; exit 1; }; \
-	awk 'BEGIN{blk=0} {l=$$0; if(blk){if(sub(/.*-\//,"",l)){blk=0}else{next}} while(match(l,/\/-.*-\//)){l=substr(l,1,RSTART-1) substr(l,RSTART+RLENGTH)} if(sub(/\/-.*/,"",l)){blk=1} sub(/--.*/,"",l); print l}' bench/verify/privacy/PrivacySafety.lean bench/verify/privacy/AlienPicPrivacyCert.lean > "$$PV_TMP/code.lean"; \
-	! grep -Eq "(^|[^A-Za-z0-9_])(axiom|opaque|unsafe|native_decide|implemented_by|extern|sorry|admit)([^A-Za-z0-9_]|$$)" "$$PV_TMP/code.lean" || { echo "ERROR: forbidden Lean construct in bench/verify/privacy/" >&2; exit 1; }; \
-	lean -DwarningAsError=true bench/verify/privacy/PrivacyPolicyExtracted.lean -o "$$PV_TMP/PrivacyPolicyExtracted.olean"; \
-	LEAN_PATH="$$PV_TMP" lean -DwarningAsError=true bench/verify/privacy/PrivacySafety.lean -o "$$PV_TMP/PrivacySafety.olean" > "$$PV_TMP/safety.ax"; \
-	LEAN_PATH="$$PV_TMP" lean -DwarningAsError=true bench/verify/privacy/AlienPicPrivacyCert.lean -o "$$PV_TMP/AlienPicPrivacyCert.olean" > "$$PV_TMP/cert.ax"; \
-	awk 'BEGIN{inb=0; buf=""} /depends on axioms:/ { inb=1; buf=$$0; if(index(buf,"]")){ inb=0; check(buf) } next } inb { buf=buf " " $$0; if(index(buf,"]")){ inb=0; check(buf) } } function check(s, n,a,i){ sub(/.*\[/,"",s); sub(/\].*/,"",s); n=split(s,a,/[[:space:],]+/); for(i=1;i<=n;i++){ if(a[i]!="" && a[i]!="propext" && a[i]!="Classical.choice" && a[i]!="Quot.sound"){ print "DISALLOWED AXIOM: " a[i] > "/dev/stderr"; exit 1 } } }' "$$PV_TMP/safety.ax" "$$PV_TMP/cert.ax"; \
-	S_THMS=$$(grep -c "^theorem " bench/verify/privacy/PrivacySafety.lean); S_AX=$$(grep -Ec "depends on axioms:|does not depend on any axioms" "$$PV_TMP/safety.ax"); \
-	C_THMS=$$(grep -c "^theorem " bench/verify/privacy/AlienPicPrivacyCert.lean); C_AX=$$(grep -Ec "depends on axioms:|does not depend on any axioms" "$$PV_TMP/cert.ax"); \
-	[ "$$S_THMS" = "$$S_AX" ] && [ "$$C_THMS" = "$$C_AX" ] || { echo "ERROR: axiom audit count mismatch in bench/verify/privacy/" >&2; exit 1; }; \
-	echo "[OK] Privacy extracted chain: PrivacyPolicyExtracted.lean (fresh) + PrivacySafety.lean ($$S_THMS theorems, allowlist OK) + AlienPicPrivacyCert.lean ($$C_THMS theorems, fresh + allowlist OK), lean exit 0"
+	./bench/verify/run_verify.aln --verify-acr-file bench/verify/privacy/AlienPicPrivacyCert.lean; \
+	MVC_RC=0; wait "$$MVC_PID" || MVC_RC=$$?; MVC_PID=""; cat "$$PV_TMP/mvc.log"; \
+	[ "$$MVC_RC" = 0 ] || { echo "ERROR: proof gate rejected bench/verify/mvc/AlienMvcSafety.lean" >&2; exit 1; }; \
+	echo "[OK] Privacy extracted chain: PrivacyPolicyExtracted.lean (fresh) + PrivacySafety.lean + AlienPicPrivacyCert.lean (fresh), all public theorems axiom-audited, lean exit 0"
 
 # Verify the seven Init-only AlienWeb + AlienMVC Wave 6 safety models (W6-M1..W6-M7, docs/ALIEN-WEB-WAVE6-DESIGN.md
 # §6.2) with the same proof gate: static scan, the in-file `#print axioms` audit of every public theorem, the Wave 6
@@ -980,6 +1121,29 @@ verify-wave7: build/alien-compiler build/alien build/alien-run
 	[ -f tests/web/w7_vectors.sexp ] || { echo "ERROR: missing tests/web/w7_vectors.sexp" >&2; exit 1; }; \
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/web/AlienWebWave7Safety.lean
 
+# Verify the three Init-only AlienWeb + AlienMVC Wave 7.5 safety models (W75-M1..W75-M3: HEAD framing,
+# single byte-range / If-Range / bounded pread slicing, and 103 Early Hints injection freedom & suppression)
+# with static scan, required headline-theorem manifest, explicit `#print axioms` audit of every public theorem,
+# and `lean -DwarningAsError=true`. FAILS, exit 1, if lean is missing.
+verify-wave75: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	[ -f bench/verify/web/AlienWebWave75Safety.lean ] || { echo "ERROR: missing bench/verify/web/AlienWebWave75Safety.lean" >&2; exit 1; }; \
+	./bench/verify/run_verify.aln --verify-acr-file bench/verify/web/AlienWebWave75Safety.lean
+
+# Verify the five Init-only AlienWeb + AlienMVC Wave 8 safety models (W8-M1..W8-M5, docs/ALIEN-WEB-WAVE8-DESIGN.md
+# §8) with whole-prefix SHA-256 pinning (AlienWebWave8Safety.pins), exact regenerated vector bytes against
+# tests/web/w8_vectors.sexp, the Wave 8 headline/witness manifest, explicit `#print axioms` audit of every
+# public theorem (including every `vec_<n>`), and `lean -DwarningAsError=true`. FAILS, exit 1, if lean is missing.
+verify-wave8: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	[ -f bench/verify/web/AlienWebWave8Safety.lean ] || { echo "ERROR: missing bench/verify/web/AlienWebWave8Safety.lean" >&2; exit 1; }; \
+	[ -f bench/verify/web/AlienWebWave8Safety.pins ] || { echo "ERROR: missing bench/verify/web/AlienWebWave8Safety.pins" >&2; exit 1; }; \
+	[ -f tests/web/w8_vectors.sexp ] || { echo "ERROR: missing tests/web/w8_vectors.sexp" >&2; exit 1; }; \
+	./bench/verify/run_verify.aln --gen-w8-vectors --check; \
+	./bench/verify/run_verify.aln --verify-acr-file bench/verify/web/AlienWebWave8Safety.lean
+
 # Verify AlienWeb core protocol safety proofs (bench/verify/web/AlienWebSafety.lean).
 verify-web-core: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
@@ -987,12 +1151,38 @@ verify-web-core: build/alien-compiler build/alien build/alien-run
 	[ -f bench/verify/web/AlienWebSafety.lean ] || { echo "ERROR: missing bench/verify/web/AlienWebSafety.lean" >&2; exit 1; }; \
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/web/AlienWebSafety.lean
 
-# Verify AlienDB safety proofs (bench/verify/db/AlienDbSafety.lean).
-verify-db: build/alien-compiler build/alien build/alien-run
+# Verify AlienDB safety proofs (model proofs + live alien-lean extracted-code proofs).
+verify-db: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	[ -f bench/verify/db/AlienDbSafety.lean ] || { echo "ERROR: missing bench/verify/db/AlienDbSafety.lean" >&2; exit 1; }; \
-	./bench/verify/run_verify.aln --verify-acr-file bench/verify/db/AlienDbSafety.lean
+	[ -f bench/verify/db/AlienDbSafetyContract.txt ] || { echo "ERROR: missing bench/verify/db/AlienDbSafetyContract.txt" >&2; exit 1; }; \
+	[ -f bench/verify/db/AlienDbExtracted.lean ] || { echo "ERROR: missing bench/verify/db/AlienDbExtracted.lean" >&2; exit 1; }; \
+	[ -f bench/verify/db/AlienDbExtractedProof.lean ] || { echo "ERROR: missing bench/verify/db/AlienDbExtractedProof.lean" >&2; exit 1; }; \
+	[ -f bench/verify/db/AlienDbExtractedContract.txt ] || { echo "ERROR: missing bench/verify/db/AlienDbExtractedContract.txt" >&2; exit 1; }; \
+	./bench/verify/db/check-db-extraction.aln --check; \
+	./bench/verify/run_verify.aln --verify-acr-file bench/verify/db/AlienDbSafety.lean; \
+	./bench/verify/run_verify.aln --verify-acr-file bench/verify/db/AlienDbExtractedProof.lean
+
+# Verify AlienDB Mobile formal safety & convergence proofs (bench/verify/db_mobile/DbMobileProofs.lean, P1-P6).
+verify-db-mobile: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	[ -f bench/verify/db_mobile/DbMobileProofs.lean ] || { echo "ERROR: missing bench/verify/db_mobile/DbMobileProofs.lean" >&2; exit 1; }; \
+	./bench/verify/run_verify.aln --verify-acr-file bench/verify/db_mobile/DbMobileProofs.lean
+
+# Mobile media Lean 4 files (generated extraction + proofs; referenced by verify-domains and check-test-hygiene).
+MEDIA_LEAN_FILES := bench/verify/media/MediaExtracted.lean bench/verify/media/MediaProofs.lean
+
+# Verify mobile media extracted Lean 4 proofs (bench/verify/media/MediaExtracted.lean + MediaProofs.lean, obligations P1-P3).
+verify-media: build/alien-compiler build/alien build/alien-lean build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	for req in $(MEDIA_LEAN_FILES) bench/verify/media/MediaContract.txt; do \
+		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
+	done; \
+	./bench/verify/media/check-media-extraction.aln --check; \
+	./bench/verify/run_verify.aln --verify-acr-file bench/verify/media/MediaProofs.lean
 
 # Verify AlienDW optimizer & storage proofs (bench/verify/dw/DwOptProofs.lean).
 verify-dw: build/alien-compiler build/alien build/alien-run
@@ -1000,6 +1190,59 @@ verify-dw: build/alien-compiler build/alien build/alien-run
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	[ -f bench/verify/dw/DwOptProofs.lean ] || { echo "ERROR: missing bench/verify/dw/DwOptProofs.lean" >&2; exit 1; }; \
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/dw/DwOptProofs.lean
+
+# Verify the Init-only AlienTouch LazyList, Wave 3, ARM64/Wasm32 and C11 model proofs (lib/touch/verify_touch_theorems.lean)
+# with the canonical proof gate, including its AlienTouch headline-theorem manifest. FAILS, exit 1, if lean is missing.
+verify-touch: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	[ -f lib/touch/verify_touch_theorems.lean ] || { echo "ERROR: missing lib/touch/verify_touch_theorems.lean" >&2; exit 1; }; \
+	./bench/verify/run_verify.aln --verify-acr-file lib/touch/verify_touch_theorems.lean
+
+# Verify the AlienBrowser security theorems (lib/browser/verify_sec_theorems.lean) with the canonical proof gate.
+# FAILS, exit 1, if lean is missing.
+verify-browser: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	[ -f lib/browser/verify_sec_theorems.lean ] || { echo "ERROR: missing lib/browser/verify_sec_theorems.lean" >&2; exit 1; }; \
+	./bench/verify/run_verify.aln --verify-acr-file lib/browser/verify_sec_theorems.lean
+
+# Fail unless bench/verify/contracts_demo.lean equals a fresh `alien-lean` extraction of contracts_demo.aln (shared by
+# verify-contracts and verify-domains).
+CONTRACTS_FRESH_SH = CD_TMP=$$(mktemp -d); trap 'rm -rf "$$CD_TMP"' EXIT; trap 'exit 1' HUP INT TERM; \
+	./build/alien-lean --file bench/verify/contracts_demo.aln --module ContractsDemo --out "$$CD_TMP/contracts_demo.lean" >/dev/null; \
+	cmp -s "$$CD_TMP/contracts_demo.lean" bench/verify/contracts_demo.lean || { echo "ERROR: bench/verify/contracts_demo.lean is stale (run build/alien-lean --file bench/verify/contracts_demo.aln --module ContractsDemo --out bench/verify/contracts_demo.lean)" >&2; exit 1; }; \
+	echo "[OK] bench/verify/contracts_demo.lean matches a fresh extraction of contracts_demo.aln"
+
+# Verify the auto-extracted contract proofs: contracts_demo.lean must be a fresh extraction of contracts_demo.aln,
+# then the canonical proof gate audits every public theorem. FAILS, exit 1, if lean is missing.
+verify-contracts: build/alien-compiler build/alien build/alien-lean build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	$(CONTRACTS_FRESH_SH); \
+	./bench/verify/run_verify.aln --verify-acr-file bench/verify/contracts_demo.lean
+
+# Single-file domain proof gates that verify-domains runs in parallel (each also has its own standalone target:
+# verify-web-core, verify-wave6, verify-wave7, verify-wave75, verify-wave8, verify-db, verify-db-mobile, verify-media, verify-dw, verify-browser, verify-touch, verify-contracts).
+VERIFY_DOMAIN_FILES := bench/verify/web/AlienWebSafety.lean bench/verify/web/AlienWebWave6Safety.lean \
+	bench/verify/web/AlienWebWave7Safety.lean bench/verify/web/AlienWebWave75Safety.lean \
+	bench/verify/web/AlienWebWave8Safety.lean \
+	bench/verify/db/AlienDbSafety.lean bench/verify/db/AlienDbExtractedProof.lean \
+	bench/verify/db_mobile/DbMobileProofs.lean bench/verify/media/MediaProofs.lean \
+	bench/verify/dw/DwOptProofs.lean \
+	lib/browser/verify_sec_theorems.lean lib/touch/verify_touch_theorems.lean bench/verify/contracts_demo.lean
+
+# Run every single-file domain proof gate concurrently (VERIFY_JOBS workers) after one run_verify pre-build and the
+# contracts_demo.lean freshness check. FAILS, exit 1, if lean is missing or any gate rejects its file.
+verify-domains: build/alien-compiler build/alien build/alien-lean build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	for req in $(VERIFY_DOMAIN_FILES) $(MEDIA_LEAN_FILES) bench/verify/db/AlienDbExtracted.lean bench/verify/db/AlienDbExtractedContract.txt bench/verify/db/AlienDbSafetyContract.txt bench/verify/media/MediaContract.txt bench/verify/web/AlienWebWave7Safety.pins tests/web/w7_vectors.sexp bench/verify/web/AlienWebWave8Safety.pins tests/web/w8_vectors.sexp; do \
+		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
+	done; \
+	build/alien-run --lib-dir lib --build-only bench/verify/run_verify.aln >/dev/null; \
+	$(CONTRACTS_FRESH_SH); \
+	printf '%s\n' $(VERIFY_DOMAIN_FILES) | xargs -d '\n' -P "$(VERIFY_JOBS)" -I{} sh -c 'echo "[verify-domains] $$1"; ./bench/verify/run_verify.aln --verify-acr-file "$$1" || { echo "ERROR: proof gate rejected $$1" >&2; exit 255; }' _ {}
 
 # Verify the AlienOS Layer-0 microkernel Lean 4 formal proofs in bench/verify/os/ (Init-only, 0 sorry,
 # 0 custom axioms, 100% #print axioms audited) and the pure-Alien --verify extraction of os_spec_extract.aln.
@@ -1017,8 +1260,226 @@ verify-os-extract: build/alien-compiler build/alien build/alien-run
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tests/run_os_extract_lean_test.aln --require-lean
 
-# Regenerate the checked-in extracted crypto bridge modules (bench/verify/crypto/*Extracted.lean) from their lib
-# sources with alien --expand-macros + alien-lean --roots (the module/source/roots table lives in run_verify.aln).
+# Verify the extracted unified_x64 Typed Alien-S refinement proofs (Cap32 one-shot/ABA, VirtIO-GPU trusted overlay,
+# linear moved-page IPC, D4a 8/16-bit VirtIO/IOAPIC ring bounds) in bench/verify/os/extract/ (0-drift re-extraction,
+# tail & mid-file mutation rejection, Init-only lean -DwarningAsError=true, 45/45 #print axioms audited).
+verify-os-unified-extract: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	build/alien-run --lib-dir lib tests/run_os_unified_extract_test.aln --require-lean
+
+# Verify the AlienOS Capstone Lean 4 compositional bridge proofs (C1..C7) in
+# bench/verify/os/OsCapstoneBridge.lean (0-drift extraction, canonical scan, static audit,
+# Init-only lean -DwarningAsError=true < 30 s, 24/24 #print axioms audited).
+verify-os-capstone: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	build/alien-run --lib-dir lib tests/run_os_capstone_verify_test.aln --require-lean
+
+# Verify the AlienFS Proven Access Lean 4 proofs (bench/verify/os/{OsAccessExtracted,OsAccessSafety,
+# OsAccessObligations,AlienOsAccessCert}.lean: 0-drift re-extraction from lib/os_access.aln, byte-exact
+# cert freshness, static gate, lean -DwarningAsError=true, 100% #print axioms, negative mutation tests,
+# plus A1..A16 and AOSP1/AOSBS1 runtime parity). FAILS, exit 1, if lean is missing from PATH.
+# Run standalone native AlienFS runtime, crash-consistency, fast-log, GC & AlienPic demo suite (no Lean required).
+test-alienfs: build/alien-compiler build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	build/alien-run --lib-dir lib tests/run_alienfs_test.aln
+
+ALIENFS_MODULARITY_BASE_REF ?=
+ifdef ALIENFS_MODULARITY_BASE_REF
+ALIENFS_MODULARITY_BASE_REF_RAW = $(value ALIENFS_MODULARITY_BASE_REF)
+export ALIENFS_MODULARITY_BASE_REF_RAW
+ALIENFS_MODULARITY_BASE_ARGS := --base-ref "$$ALIENFS_MODULARITY_BASE_REF_RAW"
+else
+ALIENFS_MODULARITY_BASE_ARGS :=
+endif
+test-alienfs-modularity: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	build/alien-run --lib-dir lib tests/run_os_fs_modularity_test.aln --require-git-base $(ALIENFS_MODULARITY_BASE_ARGS)
+
+verify-alienfs: build/alien-compiler build/alien build/alien-lean build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	build/alien-run --lib-dir lib tests/run_os_access_test.aln --require-lean; \
+	build/alien-run --lib-dir lib tests/run_alienfs_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_fs_modularity_test.aln $(ALIENFS_MODULARITY_BASE_ARGS)
+
+# Verify the AlienOS boot, package and keystore Lean 4 proofs (bench/verify/os/{OsBootAccessExtracted,
+# OsBootAccessSafety,OsBootAccessObligations,AlienOsBootCert}.lean: frozen companion inventory and 0-drift
+# re-extraction from lib/os_boot_access.aln, byte-exact cert emission from lib/os_boot_cert.aln, static gate,
+# lean -DwarningAsError=true, 100% #print axioms, byte-exact Appendix D witnesses, runtime mutation gate, B0
+# bounds and B4/B15/B16/B22 sequences, negative tests), then tests/run_os_bpk_codec_test.aln (the boot-pkg codecs,
+# BlobRef streaming, SIG-HYBRID-1, the boot KDF, the os_init policy checks and tools/scripts/alien-pkg.aln against
+# every Appendix C vector they own), then tests/run_os_vboot_test.aln (lib/os_boot_ctl.aln AOSC codec, selection,
+# transitions, BootBackend execution over the shared AlienFS NOR SimMedia fixture, FloorPort sequencing, anchor-copy
+# planner, and lib/os_keystore_be.aln + lib/os_keystore_sim.aln), then tests/run_os_keystore_tpm_s1_test.aln
+# (lib/os_keystore_tpm_wire.aln and lib/os_keystore_tpm_s1.aln Appendix B.12 conformance vectors, CS-7 ct-eq,
+# creation checks, Section 6.2 (i)-(v) verification, 10-step PROVISION and crash cuts over an in-process TCG TPM 2.0
+# emulator; external reference TPM simulator hostile-transport validation remains pending), then
+# tests/run_os_stage1_commit_test.aln (Appendix B.13 BootHandoff and secret-page wire codecs, Section 6.5 static
+# ET_EXEC ELF64 admission across 13 negative classes, lib/os_boot_commit.aln StoreStatusWord/HealthToken/C2..C6/R0/
+# phase-2 formatter, and examples/alien_os/boot_stage1/{stage1.aln,stage1_test.aln} Steps 0..10 end to end), then
+# tests/run_os_keystore_tpm_test.aln and tests/run_os_keystore_test.aln (lib/os_keystore_tpm.aln runtime TPM 2.0
+# MODE-VENDOR sessions/pacing/hostile-transport/os_hal_rot_drv bridge and lib/os_keystore.aln KeystoreCap broker,
+# opaque crypto_safe key hierarchy, Root 21/ONESHOT, BootOutcome & Section 8.6 AoskAnchor/genesis).
+# FAILS, exit 1, if lean is missing.
+verify-alienboot: build/alien-compiler build/alien build/alien-lean build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	build/alien-run --lib-dir lib tests/run_os_boot_access_test.aln --require-lean; \
+	build/alien-run --lib-dir lib tests/run_os_bpk_codec_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_vboot_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_keystore_tpm_s1_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_stage1_commit_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_keystore_tpm_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_keystore_test.aln
+
+# Verify the HW-HAL Proven Device Access Lean 4 proofs (bench/verify/os/{OsDevAccessExtracted,OsDevAccessSafety}.lean:
+# 0-drift re-extraction from lib/os_dev_access.aln, H1..H27 inventory, static gate, lean -DwarningAsError=true,
+# 100% #print axioms, 11 negative mutation tests, plus runtime parity of all 28 roots and Root 1 parity with
+# AlienFS os-acc-chain-alive). FAILS, exit 1, if lean is missing from PATH.
+verify-alienhal: build/alien-compiler build/alien build/alien-lean build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	build/alien-run --lib-dir lib tests/run_os_dev_access_test.aln --require-lean; \
+	build/alien-run --lib-dir lib tests/run_alienhal_platform_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_hal_core_test.aln; \
+	build/alien-run --lib-dir lib tests/run_alienhal_rot_test.aln; \
+	build/alien-run --lib-dir lib tests/run_alienhal_bus_test.aln; \
+	build/alien-run --lib-dir lib tests/run_alienhal_brokers_test.aln; \
+	build/alien-run --lib-dir lib tests/run_alienhal_flash_test.aln; \
+	build/alien-run --lib-dir lib tests/run_alienhal_auth_rng_test.aln; \
+	build/alien-run --lib-dir lib tests/run_alienhal_drivers_test.aln
+
+# Verify the AlienOS desktop decision kernel (Track osh-1): runtime witnesses, the AOSD1 golden vector and the
+# Lean 4 gate over OsUiAccessExtracted/Safety/Obligations (docs/ALIEN-OS-DESKTOP-SHELL-DESIGN.md Section 4.5).
+verify-os-ui: build/alien-compiler build/alien build/alien-lean build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	build/alien-run --lib-dir lib tests/run_os_ui_access_test.aln --require-lean
+
+# Run the AlienOS desktop suite (runtime checks; the Lean gate runs when lean is installed).
+test-os-desktop: build/alien-compiler build/alien build/alien-lean build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	build/alien-run --lib-dir lib tests/run_os_ui_access_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_desktop_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_desktop_svc_test.aln; \
+	build/alien-run --lib-dir lib examples/alien_os/desktop/apps/test_desktop_apps.aln; \
+	d=$$(mktemp -d); trap 'rm -rf "$$d"' EXIT; \
+	ALIEN_DESKTOP_DIST="$$d" build/alien-run --lib-dir lib examples/alien_os/desktop/build_desktop.aln; \
+	if command -v node >/dev/null 2>&1; then ALIEN_DESKTOP_DIST="$$d" node tests/web/desktop_e2e_test.mjs; else echo "[SKIP] tests/web/desktop_e2e_test.mjs: node not found"; fi
+
+# Verify the AlienNet decision-kernel Lean 4 proofs (bench/verify/os/{OsNetAccessExtracted,OsNetAccessSafety,
+# OsNetAccessObligations,AlienOsNetCert,OsNetAccessBridge}.lean: 0-drift re-extraction from lib/os_net_access.aln,
+# byte-exact certificate freshness, N17 AlienFS provenance bridge, lean -DwarningAsError=true, 100% #print axioms,
+# mutation tests, plus the runtime kernel, URL, AOSN1, ABI, L2/L3/UDP, DNS, NetBroker core, pipeline, FLOW,
+# HTTP/1.1, host TLS/TCP, T2 host-loop, and modularity checks). FAILS, exit 1, if lean is missing.
+verify-aliennet: build/alien-compiler build/alien build/alien-lean build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	build/alien-run --lib-dir lib tests/run_os_net_access_test.aln --require-lean; \
+	build/alien-run --lib-dir lib tests/run_aliennet_l2l3_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_dns_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_pipe_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_flow_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_proto_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_modularity_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_integration_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_mock_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_flow_exec_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_fuzz_test.aln
+
+# Run the AlienNet runtime checks only (no Lean): kernel roots, URL grammar, AOSN1, ABI, L2/L3/UDP, DNS, NetBroker core, pipeline, FLOW, HTTP/1.1, host TLS/TCP, T2 host-loop, modularity, native integration, hosted FLOW execution, and deterministic mutation fuzzing.
+test-aliennet: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	build/alien-run --lib-dir lib tests/run_os_net_access_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_l2l3_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_dns_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_pipe_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_flow_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_proto_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_modularity_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_integration_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_mock_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_flow_exec_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_fuzz_test.aln; \
+	build/alien-run --lib-dir lib bench/alien_os/aliennet_bench.aln --check
+
+# Run the HW-HAL core API suites (docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 3 and 11): the strict pure build of
+# lib/os_hal_types.aln, the pure builds of lib/os_hal_leaf.aln and lib/os_hal_core.aln, the os_hal_types/
+# os_hal_core unit and adversarial suite, the layer-1 Typed Alien-S leaf verification and execution suite, the
+# modularity suite (profile manifests, import closures, forbidden-import probes, build_hal.aln linked deltas,
+# zero-crypto-edit), and the firmware-table parser suite.
+test-os-hal: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	build/alien --caps none --strict-types --lib-dir lib --file lib/os_hal_types.aln --bin "$$tmp/os_hal_types.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_leaf.aln --bin "$$tmp/os_hal_leaf.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_core.aln --bin "$$tmp/os_hal_core.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_pci.aln --bin "$$tmp/os_hal_pci.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_iommu.aln --bin "$$tmp/os_hal_iommu.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_sim_plat.aln --bin "$$tmp/os_hal_sim_plat.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_gic.aln --bin "$$tmp/os_hal_gic.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_psci.aln --bin "$$tmp/os_hal_psci.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_tpm.aln --bin "$$tmp/os_hal_tpm.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_otp.aln --bin "$$tmp/os_hal_otp.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_stage1.aln --bin "$$tmp/os_hal_stage1.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_rot_drv.aln --bin "$$tmp/os_hal_rot_drv.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_time.aln --bin "$$tmp/os_time.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_time_auth.aln --bin "$$tmp/os_time_auth.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_rng.aln --bin "$$tmp/os_rng.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_power.aln --bin "$$tmp/os_power.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_power_xn.aln --bin "$$tmp/os_power_xn.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_flash_ro.aln --bin "$$tmp/os_hal_flash_ro.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_flash.aln --bin "$$tmp/os_hal_flash.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_sim_flash.aln --bin "$$tmp/os_hal_sim_flash.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_nvme.aln --bin "$$tmp/os_hal_nvme.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_sim_dev.aln --bin "$$tmp/os_hal_sim_dev.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_xhci.aln --bin "$$tmp/os_hal_xhci.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_hid.aln --bin "$$tmp/os_hal_hid.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_inputd.aln --bin "$$tmp/os_hal_inputd.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_sensor.aln --bin "$$tmp/os_hal_sensor.bin"; \
+	build/alien-run --lib-dir lib tests/run_os_hal_core_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_hal_leaf_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_hal_modularity_test.aln; \
+	build/alien-run --lib-dir lib tests/run_alienhal_platform_test.aln; \
+	build/alien-run --lib-dir lib tests/run_alienhal_rot_test.aln; \
+	build/alien-run --lib-dir lib tests/run_alienhal_bus_test.aln; \
+	build/alien-run --lib-dir lib tests/run_alienhal_brokers_test.aln; \
+	build/alien-run --lib-dir lib tests/run_alienhal_flash_test.aln; \
+	build/alien-run --lib-dir lib tests/run_alienhal_auth_rng_test.aln; \
+	build/alien-run --lib-dir lib tests/run_alienhal_drivers_test.aln; \
+	build/alien-run --lib-dir lib bench/alien_os/alienhal_bench.aln --check
+
+# Run the full AlienOS HW-HAL Section 10 benchmark suite (native x86-64 -O2, Typed Alien-S S2 seqlock
+# leaf, Wasm32 -O2, C11 -O3 twin, linked-delta footprints, JSON + responsive Light/Dark SVGs).
+bench-alienhal: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	build/alien-run -O2 --lib-dir lib bench/alien_os/alienhal_bench.aln
+
+# Run the AlienOS unified SMP + Ring-3 KVM suite (D4a MMIO/ISA MIR gate, pre-KVM ELF64/CLI/file guards,
+# Ring-3 AC/DF/UMIP witness, --nosmap/--noumip, watchdog, XSAVE, VirtIO-Blk/Net/GPU/Input, Cap32, IPC, faults).
+test-os-unified: build/alien-compiler build/alien-ir-verify build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	build/alien-run --lib-dir lib tests/run_os_unified_test.aln
+
+# Run the AlienOS Capstone Wave-1 full adversarial & positive KVM suite (preflight, offline packer/leaf gates,
+# 4-vCPU KVM verified boot + FloorPort + AlienFS persistence + cold reboot, NEG-1/2/3/7D/8, strict VMM CLI).
+test-os-capstone: build/alien build/alien-compiler build/alien-ir-verify build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	./build/alien-run --lib-dir lib tests/run_os_capstone_test.aln --require-kvm
+
+# Verify the generic hardware sensor-interlock FSM Lean 4 proof (bench/verify/interlock/InterlockFsm.lean)
+# and compiled-binary equivalence + SHA-256 tamper detection (bench/verify/interlock/interlock_fsm.aln).
+verify-interlock: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	build/alien-run --lib-dir lib tests/run_interlock_verify_test.aln --require-lean
+
+# Regenerate the checked-in extracted bridge modules (bench/verify/crypto/*Extracted.lean and shared extracted
+# modules such as bench/verify/db/AlienDbExtracted.lean) from shipped sources with alien --expand-macros +
+# alien-lean --roots (the module/source/roots table lives in run_verify.aln).
 crypto-extract: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); export PATH="$(TOOL_PATH)"; \
 		./bench/verify/run_verify.aln --crypto-extract; \
@@ -1033,18 +1494,17 @@ verify-crypto-lean: build/alien-compiler build/alien build/alien-lean build/alie
 
 # Canonical full cryptography CI gate (pure Alien driver tests/crypto/run_verify_crypto.aln):
 #   1. All bench/verify/crypto/*.lean files via `run_verify.aln --verify-acr-file` (0 sorry, 100% `#print axioms`)
-#      (incl. P256Extracted/Proof, MlDsaNttExtracted/Proof, ChaChaGhashExtracted/Proof, QuicTlsStateProofs)
-#      + hand-edited Field25519, ML-DSA, P-256 and ChaCha20/GHASH provenance negatives and the five live
-#      extraction drift checks (check-{mldsa,p256,crypto,aes-poly,chacha-ghash}-extraction.aln --check)
+#      + hand-edited Field25519, ML-DSA, P-256, ChaCha20/GHASH and TLS/QUIC provenance negatives and live
+#      extraction drift checks (check-{mldsa,p256,crypto,aes-poly,chacha-ghash,tls-quic}-extraction.aln --check)
 #      (FAILS without lean).
-#   2. `tests/run_pkg_test.aln crypto` (16 zero-cap compiles + crypto, scalar25519, ML-KEM, ML-DSA,
-#      SLH-DSA/HPKE, JWKS, P-256 fast path, crypto_safe, Wycheproof/ACVP, Wycheproof corpus, ACVP PQC KATs, SHA-256 and
+#   2. `tests/run_pkg_test.aln crypto` (14 zero-cap compiles + crypto, scalar25519, ML-KEM, ML-DSA,
+#      HPKE/X-Wing, JWKS, P-256 fast path, crypto_safe, Wycheproof/ACVP, Wycheproof corpus, ACVP PQC KATs, SHA-256 and
 #      SHA-512 HW parity, linked dudect smoke across -O1/-O2/GC64K/AArch64).
 #   3. Remaining tests/crypto/*_test.aln (bitsliced AES CT, OS CSPRNG/SecretBuf, HW AEAD v2 via its driver with
-#      ALIEN_NO_HW_AEAD=1 and qemu-aarch64, ML-DSA X.509 / SSH PQ KEX with live OpenSSL and ssh-keygen,
-#      SCRAM-SHA-256, crypto_safe compile-time misuse rejection + GCM-SIV CT-taint audit).
+#      ALIEN_NO_HW_AEAD=1 and qemu-aarch64, ML-DSA X.509 with live OpenSSL,
+#      crypto_safe compile-time misuse rejection + GCM-SIV CT-taint audit).
 #   4. dudect positive control (`ct_dudect_harness.aln`).
-#   5. All 7 OpenSSL 3.5+ differential drivers (`tests/crypto/diff_*.py`, PYTHON3 default /usr/bin/python3).
+#   5. All 6 OpenSSL 3.5+ differential drivers (`tests/crypto/diff_*.py`, PYTHON3 default /usr/bin/python3).
 #   6. Two-level CT-taint verifier (`alien-ir-verify --ct-check` via `tests/crypto/ct_taint_test.aln`) and the
 #      machine-code audit of every hand-emitted crypto leaf (`alien-ir-verify --ct-leaf` via
 #      `tests/crypto/ct_leaf_audit_test.aln`).
@@ -1092,13 +1552,57 @@ air-m6-selftest: build/alien-compiler build/alien build/alien-link build/alien-r
 air-m6-selfhost: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/air_m6_selfhost.aln
 
-# Run the consolidated full verification gate (test + examples + verify + stage0-smoke, zero duplicate runs)
+# Run the consolidated full verification gate (test + examples + test-db-mobile + verify + stage0-smoke, zero duplicate
+# runs): the W7 vector check, `alien-runner all` (test + examples + one core run_verify.aln reusing the test-wave
+# lean/ir-verify logs, in gate mode so tracked verif_results.json, SVGs and Markdown stay untouched), the AlienDB
+# Mobile suites, then the domain Lean proof gates.
 check: all stage0-smoke
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" CC="$(CC)" MAKE="$(MAKE)" build/alien-runner all
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/gen-w7-vectors.aln --check
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/gen-w8-vectors.aln --check
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS=0 CC="$(CC)" MAKE="$(MAKE)" build/alien-runner all
+	@$(MAKE) --no-print-directory test-db-mobile
+	@UPDATE_BENCH_DOCS=0 $(MAKE) --no-print-directory verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-os verify-os-extract verify-os-unified-extract verify-os-capstone verify-alienboot verify-os-ui verify-audio-rt verify-ml-mobile verify-alienfs
 
 # Run pure-Alien differential fuzzer with Lean 4 oracle
 fuzz: all
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-runner fuzz
+
+# Native ML utilities are opt-in and do not change the core tools build.
+ALN_TOOLS_COMPILER ?= build/alien
+ALN_TOOLS_BACKEND ?=
+ALN_TOOL_NAMES := aln_ckpt_tool aln_scorecard_report aln_recsys_runner
+ALN_TOOL_BINS := $(addprefix build/aln/,$(ALN_TOOL_NAMES))
+ALN_TOOL_LIBS := $(wildcard lib/*.aln) lib/ml/math_pure.aln
+# The model server is an ACR HTTP front plus an engine process that links the in-process ML runtime.
+ALN_SERVE_BINS := build/aln/aln_serve_daemon build/aln/aln_serve_engine
+ALN_SERVE_LIBS := $(wildcard lib/*.aln lib/ml/*.aln)
+ALN_TOOLS_RECSYS ?= $(ML_RT_BUILD)/alien-recsys-e2e
+
+.PHONY: build-aln-tools test-aln-tools
+build-aln-tools: $(ALN_TOOL_BINS) $(ALN_SERVE_BINS)
+
+build/aln/%: tools/aln/%.aln $(ALN_TOOLS_COMPILER) $(ALN_TOOLS_BACKEND) $(ALN_TOOL_LIBS) | build
+	@mkdir -p build/aln
+	"$(ALN_TOOLS_COMPILER)" $(if $(ALN_TOOLS_BACKEND),--compiler "$(abspath $(ALN_TOOLS_BACKEND))") -O2 --lib-dir lib --file "$<" --bin "$@"
+
+build/aln/aln_serve_daemon: tools/aln/aln_serve_daemon.aln $(ALN_TOOLS_COMPILER) $(ALN_TOOLS_BACKEND) $(ALN_SERVE_LIBS) | build
+	@mkdir -p build/aln
+	"$(ALN_TOOLS_COMPILER)" $(if $(ALN_TOOLS_BACKEND),--compiler "$(abspath $(ALN_TOOLS_BACKEND))") --acr -O2 --lib-dir lib --file "$<" --bin "$@"
+
+# --link-exe links through the host C compiler driver; run the engine with LD_LIBRARY_PATH=$(ML_RT_BUILD).
+build/aln/aln_serve_engine: tools/aln/aln_serve_engine.aln $(ALN_TOOLS_COMPILER) $(ALN_TOOLS_BACKEND) $(ALN_SERVE_LIBS) $(ML_RT_BUILD)/libalien_ml_rt.so | build
+	@command -v cc >/dev/null 2>&1 || { printf '[SKIP] build-aln-tools: cc not found (aln_serve_engine)\n'; exit 1; }
+	@mkdir -p build/aln
+	"$(ALN_TOOLS_COMPILER)" $(if $(ALN_TOOLS_BACKEND),--compiler "$(abspath $(ALN_TOOLS_BACKEND))") -O2 --lib-dir lib --file "$<" \
+		--link-exe "$@" --link-lib alien_ml_rt --link-dir "$(abspath $(ML_RT_BUILD))"
+
+$(ML_RT_BUILD)/alien-recsys-e2e: $(ML_RT_DIR)/alien_recsys_e2e.c $(ML_RT_HEADERS)
+	@command -v "$(firstword $(CC))" >/dev/null 2>&1 || { printf '[SKIP] test-aln-tools: %s not found\n' '$(firstword $(CC))'; exit 1; }
+	@mkdir -p $(ML_RT_BUILD)
+	$(CC) -O3 -std=c11 -Wall -Wextra -Werror -pthread "$<" -lm -ldl -o "$@"
+
+test-aln-tools: build-aln-tools $(ALN_TOOLS_RECSYS)
+	sh tools/aln/test_aln_tools.sh build/aln "$(ALN_TOOLS_RECSYS)" "$(abspath $(ML_RT_BUILD))" "$(ALN_TOOLS_COMPILER)"
 
 # Fast (<1s) check that compiler/web/multi_target tests and Lean proofs are wired with zero orphans or verify: duplicates.
 check-test-hygiene: build/alien-compiler build/alien build/alien-run
@@ -1113,10 +1617,11 @@ sync-doc-links: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tools/scripts/sync-doc-links.aln
 
 # Verify the Alien-ML Lean 4 proofs bench/verify/ml/*.lean (arena/plan memory safety, lossless speculative decoding,
-# Q8_0/Q4 quantization bounds). Each file goes through `run_verify.aln --verify-acr-file`, the proof gate verify-acr
-# uses (its static scan, then `lean -DwarningAsError=true`, which must exit 0 and print nothing); then the m13 driver
-# checks theorem counts, the Neon R32 bypass regression (each fixture must fail that gate) and the gate again on each
-# file plus one `#print axioms` per theorem (every public theorem audited, standard axioms only).
+# Q8_0/Q4 quantization bounds) through the m13 driver: one parallel batch (VERIFY_JOBS workers) compiles and audits
+# each file exactly once with `run_verify.aln --verify-acr-file` (the verify-acr gate: static scan, then
+# `lean -DwarningAsError=true` with a synthetic `#print axioms` per public theorem, standard axioms only, and the gate's
+# audited count must equal the driver's own theorem count), alongside the gate's `--scan-lean-file` on each file and
+# the Neon R32 bypass regression (each fixture must fail that gate while plain lean compiles it silently).
 # FAILS, exit 1, if lean is missing, like verify-acr: the proofs are the point of this target.
 verify-ml: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
@@ -1125,15 +1630,17 @@ verify-ml: build/alien-compiler build/alien build/alien-run
 		[ -f "bench/verify/ml/$$req.lean" ] || { echo "ERROR: missing bench/verify/ml/$$req.lean" >&2; exit 1; }; \
 	done; \
 	build/alien-run --lib-dir lib --build-only bench/verify/run_verify.aln >/dev/null; \
-	printf '%s\n' bench/verify/ml/*.lean | xargs -d '\n' -P "$(VERIFY_JOBS)" -I{} sh -c 'echo "[verify-ml] $$1"; ./bench/verify/run_verify.aln --verify-acr-file "$$1" || { echo "ERROR: proof gate rejected $$1" >&2; exit 255; }' _ {}; \
-	build/alien-run --lib-dir lib tests/ml/m13_lean_ml_proofs_test.aln --require-lean
+	build/alien-run --lib-dir lib tests/ml/m13_lean_ml_proofs_test.aln --require-lean --jobs "$(VERIFY_JOBS)"
 
 # Run Lean 4 formal verifiability benchmark (FAILS, exit 1, if lean is missing: the proof stages are the point of this target; pure Alien harness, zero python3)
-# Note: verify-crypto already runs all 24 crypto Lean files + drift checks, so verify-crypto-lean is not repeated here.
-verify: all verify-acr verify-ml verify-crypto verify-mvc verify-web-core verify-wave6 verify-wave7 verify-db verify-dw verify-os
+# Note: verify-crypto already runs all 24 crypto Lean files + drift checks, so verify-crypto-lean is not repeated here,
+# and verify-domains already runs every single-file domain gate (web-core, wave6, wave7, wave75, db, dw, browser, touch,
+# contracts) in parallel. With UPDATE_BENCH_DOCS=0 (gate mode) run_verify extracts once and writes its JSON to a temp
+# file, leaving the tracked bench/verify/verif_results.json and docs untouched; otherwise (benchmark mode) it reports
+# the median of 5 extractions, rewrites verif_results.json and regenerates the benchmark docs itself.
+verify: all verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-os verify-os-extract verify-os-unified-extract verify-os-capstone verify-alienfs verify-aliennet verify-alienboot verify-alienhal verify-os-ui verify-interlock verify-audio-rt verify-ml-mobile
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-runner deps
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS=0 ./bench/verify/run_verify.aln
-	@if [ "$${UPDATE_BENCH_DOCS:-1}" = "1" ]; then $(MAKE) update-bench-docs; fi
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS="$${UPDATE_BENCH_DOCS:-1}" ./bench/verify/run_verify.aln
 
 # Run 7-language head-to-head benchmark (Alien vs Python vs Node.js vs C vs Rust vs Go vs Erlang)
 # bench/run_bench.aln gates update-bench-docs on full 7-language runs and honors UPDATE_BENCH_DOCS=0.

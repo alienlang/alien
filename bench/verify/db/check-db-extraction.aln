@@ -1,0 +1,21 @@
+#!/usr/bin/env alien-run
+;;; Compare the checked-in AlienDB Lean extraction with a fresh alien-lean run, without invoking Lean.
+(import sh :as sh)
+
+;; Delegate to run_verify.aln so generation, comparison, and proof imports share one manifest.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+  (let ((args (cdr (sys-argv)))
+        (runner (sh/abs-path "build/alien-run")))
+    (cond
+      ((not (or (null args) (equal args (list "--check"))))
+       (progn (print-err "usage: check-db-extraction.aln [--check] (regenerate with ./bench/verify/run_verify.aln --db-extract)") 2))
+      ((not (sh/exec-p runner))
+       (progn (print-err "[FAIL] AlienDB extraction: build/alien-run not found") 1))
+      (t
+       (let ((r (sh/exec-cmd
+                  (list runner "--lib-dir" "lib" "bench/verify/run_verify.aln" "--check-crypto-extraction"
+                        "AlienDbExtracted") "")))
+         (progn
+           (if (fx> (len (at r 1)) 0) (print (at r 1)) nil)
+           (if (fx> (len (at r 2)) 0) (print-err (at r 2)) nil)
+           (at r 0)))))))

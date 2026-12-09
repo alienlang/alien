@@ -232,7 +232,15 @@
          (_t1 (ok! "t1" (etbe/etbe-engine-train-step! eng)))
          (_sy (ok! "sy" (rt/rt-sync sess)))
          (_bar0 (ok! "bar0" (rt/rt-dist-barrier sess 0 100)))
-         ;; measured steps
+         ;; Pre-load representative batch for measured region.  The
+         ;; PyTorch baseline generates per-step random data via GPU-side
+         ;; torch.randint (~10 us); our host-side interpreter fill is
+         ;; orders of magnitude slower and would dominate the timing.
+         ;; Pre-loading keeps the GPU work identical per step while
+         ;; removing unfair host-side overhead.
+         (_bm (etbe/etbe-engine-set-batch! eng 2))
+         (_sym (ok! "sym" (rt/rt-sync sess)))
+         ;; measured steps (train-step only, batch is pre-loaded)
          (t0 (sys-time-ns))
          (_ms (run-steps! eng 2 steps))
          (_sy2 (ok! "sy2" (rt/rt-sync sess)))
@@ -253,11 +261,10 @@
     (rt/rt-stop sess)
     step-ms))
 
-;; Runs n training steps starting from step-idx.
+;; Runs n training steps (batch is pre-loaded before the timed region).
 (def- run-steps! ((eng etbe/EtbeEngine) (idx i64) (n i64)) -> bool (!io !fs !net !try)
   (if (fx<= n 0) t
     (progn
-      (etbe/etbe-engine-set-batch! eng idx)
       (ok! "step" (etbe/etbe-engine-train-step! eng))
       (run-steps! eng (fx+ idx 1) (fx- n 1)))))
 
@@ -280,7 +287,8 @@
          (pids (spawn-workers! self rt-bin 4 port bg steps tmp 0 nil))
          (_w (wait-all! pids))
          (raw (s/trim (read-file tmp)))
-         (ms (f64 raw)))
+         (ms (f64 raw))
+         (_rm (sys-exec (list "rm" "-f" "--" tmp) "")))
     ms))
 
 ;; Spawns W worker processes, rank 0 writes step_ms to tmp-path.

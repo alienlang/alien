@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 44 fns, 0 structs | 10 effectful]
+% [Alien pure view (erlang) | 45 fns, 0 structs | 10 effectful]
 % effects: sys-exec=3
 -module(alien_mod).
 -export([xal_emit_rip/5, xal_emit_raw/3, xal_self_test_build_obj2/0, xal_run_self_test_sigs/0, xal_run_self_test_xif/0, xal_run_self_test_t15_records/0, xal_run_self_test_t7_types/0, xal_run_self_test_t7_multi_unit_eff/0, xal_run_self_test_w8_fixes/0, xal_run_self_test_t9a_types/0, xal_run_self_test_t9b_types/0, xal_run_self_test_t9c_types/0, xal_run_self_test_t11_types/0, xal_run_self_test_xif_closure/0, xal_st_uniq_link_checks/0, xal_st_dollar_u_checks/0, xal_st_cap_roundtrip/1, xal_st_cap_link_checks/0, xal_st_cap_link_verdicts/16, xal_mktemp_dir/1, xal_rm_temp_dir/1, xal_rc_expected_defs/2, xal_rc_map_same/3, xal_rc_check_text/2, xal_rc_corpus_path/0, xal_st_reader_parity/0, xal_run_self_test/0, xal_st_defs_bin/2, xal_st_dup_obj/3, xal_run_self_test_t14_tgen/0, xal_st_any_valid_meta_p/1, xal_st_has_p/2, xal_st_t14_lib/0, xal_st_xif_t14_cross_unit/2]).
@@ -419,31 +419,35 @@ xal_run_self_test_sigs() ->
                             case xal_run_self_test_xif_closure() of
                                 AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
                                 _ ->
-                                    case xal_st_sigs_privacy() of
+                                    case xal_st_sig_overrides() of
                                         AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
                                         _ ->
-                                            case xal_st_sigs_cache() of
+                                            case xal_st_sigs_privacy() of
                                                 AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
                                                 _ ->
-                                                    case xal_st_sigs_unique() of
+                                                    case xal_st_sigs_cache() of
                                                         AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
                                                         _ ->
-                                                            case xal_st_sigs_effects() of
+                                                            case xal_st_sigs_unique() of
                                                                 AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
                                                                 _ ->
-                                                                    case xal_run_self_test_t14_tgen() of
+                                                                    case xal_st_sigs_effects() of
                                                                         AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
                                                                         _ ->
-                                                                            case xal_run_self_test_t15() of
+                                                                            case xal_run_self_test_t14_tgen() of
                                                                                 AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
                                                                                 _ ->
-                                                                                    case xal_st_ref_marks() of
+                                                                                    case xal_run_self_test_t15() of
                                                                                         AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
                                                                                         _ ->
-                                                                                            case xal_run_self_test_xu() of
+                                                                                            case xal_st_ref_marks() of
                                                                                                 AlOr_12 when AlOr_12 =/= nil, AlOr_12 =/= false -> AlOr_12;
                                                                                                 _ ->
-                                                                                                    xal_run_self_test_t18()
+                                                                                                    case xal_run_self_test_xu() of
+                                                                                                        AlOr_13 when AlOr_13 =/= nil, AlOr_13 =/= false -> AlOr_13;
+                                                                                                        _ ->
+                                                                                                            xal_run_self_test_t18()
+                                                                                                    end
                                                                                             end
                                                                                     end
                                                                             end
@@ -1226,6 +1230,44 @@ xal_run_self_test_t11_types() ->
                         end
                     end
                 end
+            end
+        end
+    end.
+
+%% A generated helper a unit publishes over a stdlib name (`get-or` of `(newtype Get i64 or)`) joins the override set,
+%% while module-qualified and non-stdlib names do not, and its own arity replaces the stdlib's with the stdlib's masks
+%% dropped, unless a scanned top-level `def` (`sovr`) already supplied it.
+% local
+% -spec xal_st_sig_overrides() -> string() | nil.
+xal_st_sig_overrides() ->
+    Imap = al_put(al_put(#{}, 0, al_vec([
+    nil,
+    nil,
+    [
+        al_vec(["get-or", 1, "(def get-or ((__xa_sv get)) -> i64 nil)"]),
+        al_vec(["mk", 1, "(def mk ((n i64)) -> get nil)"])
+    ]
+])), 1, al_vec([nil, nil, [al_vec(["m/vec-get-or", 3, "(def m/vec-get-or (v i d) nil)"])]])),
+    Std = al_put(al_put(#{}, "get-or", 3), "vec-get-or", 3),
+    Ovr = xal_sig_stdlib_overrides(0, 2, Imap, Std, #{}),
+    Smap = al_at(xal_xif_context(Imap, 2, Ovr), 2),
+    Cm = al_put(al_put(#{}, "get-or", 2), xal_t18c_bor_key("get-or"), 1),
+    {values, G1, U1, C1} = xal_sig_override_sigs(maps:keys(Smap), Smap, Ovr, #{}, Std, al_put(#{}, "get-or", 1), Cm),
+    {values, G2, _U2, C2} = xal_sig_override_sigs(maps:keys(Smap), Smap, Ovr, al_put(#{}, "get-or", true), Std, #{}, Cm),
+    case (not (maps:is_key("get-or", Ovr) andalso
+        (not maps:is_key("mk", Ovr)) andalso
+        (not maps:is_key("vec-get-or", Ovr)) andalso
+        (not maps:is_key("m/vec-get-or", Ovr)))) of
+        true -> "Self-test failed: XIF1 signature stdlib-override set wrong";
+        false -> case (not ((maps:get("get-or", G1, nil) =:= 1) andalso
+            (maps:get("vec-get-or", G1, nil) =:= 3) andalso
+            (not maps:is_key("get-or", U1)) andalso
+            (not maps:is_key("get-or", C1)) andalso
+            (not maps:is_key(xal_t18c_bor_key("get-or"), C1)))) of
+            true -> "Self-test failed: a helper over a stdlib name kept the stdlib arity or masks";
+            false -> case (not ((maps:get("get-or", G2, nil) =:= 3) andalso maps:is_key("get-or", C2))) of
+                true -> "Self-test failed: a scanned def over a stdlib name lost its own signature";
+                false -> nil
             end
         end
     end.

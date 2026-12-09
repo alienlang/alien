@@ -60,12 +60,13 @@
   (def float-ty-p ((ty sym)) -> bool
     (or (eq ty 'f32) (eq ty 'f64)))
 
-  ;; Returns the byte size of scalar type ty (4 for 32-bit, 8 for 64-bit, 1 for bool).
+  ;; Returns the byte size of a scalar or packed global storage element.
   (def ty-bytes ((ty sym)) -> i64
     (cond
       ((or (eq ty 'f32) (eq ty 'i32) (eq ty 'u32)) 4)
       ((or (eq ty 'f64) (eq ty 'i64) (eq ty 'u64)) 8)
       ((eq ty 'bool) 1)
+      ((eq ty 'u16) 2)
       (t 0)))
 
   ;; Returns t iff which is a valid SIMT thread/block/grid/warp coordinate symbol.

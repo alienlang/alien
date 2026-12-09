@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 131 fns, 0 structs | 1 effectful]
+// [Alien pure view (js) | 133 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1810,7 +1810,7 @@ function xaAcrVerifyModPar(mod, allowPrivP) {
     const dmRes = xaAirVBuildDataMapOpts(xaAirModData(mod), new Map(), modPrivP, ep);
     const dataMap = head(dmRes);
     const fmRes = xaAirVBuildFnMap(funcs, new Map(), tail(dmRes));
-    const fnMap = head(fmRes);
+    const fnMap = xaAirVAttachEffCaps(funcs, head(fmRes), modPrivP);
     const e1b = xaAirVCheckAllEntryAliases(funcs, fnMap, new Map(), tail(fmRes));
     const tasks = xaAcrMkVerifyTasks(xaAcrPgFnGroups(funcs, xaAcrPgNtasks()), modAttrs, fnMap, dataMap, allowPrivP, null);
     const resVec = pmapVec(xaAcrVerifyChunk, tasks);
@@ -1825,7 +1825,6 @@ function xaAcrVerifyModPar(mod, allowPrivP) {
  * Large modules audit/rewrite and verify in ordered parallel groups (same result and first error).
  */
 function xaAcrAuditAndRewriteMod(lmod, cmod0b, bcloRefs0, preemptP) {
-  const _bchk = ((cmod0b === null) ? true : xaBorpAcrReject(cmod0b));
   const _d0 = xaAcrPAuditSexpStk([xaAirModData(lmod)], "lmod-data");
   const _d1 = ((cmod0b === null) ? true : xaAcrPAuditSexpStk([xaCmodXcmdata(cmod0b)], "cmod-data"));
   const _d2 = ((cmod0b === null) ? true : xaAcrPAuditSexpStk([xaCmodXcmquos(cmod0b)], "cmod-quotes"));
@@ -2016,7 +2015,6 @@ function xaAcrFrFold(rm, i, n, accRev, nFns, nRw, nPolls, jitP, seen, bacc) {
  * Fused parallel front half for a parallel-size stage 1 (see the section comment); raises on any error, which
  * xa-acr-front answers by replaying the canonical front half.
  */
-// local
 function xaAcrFrFast(cmod0, topFn, fnLblMap0, preemptP, jitMsg) {
   const sr = xaAirLScanCmod(cmod0, topFn, null);
   if (al_truthy(xaAirErrP(sr))) {
@@ -2079,7 +2077,6 @@ function xaAcrFrFast(cmod0, topFn, fnLblMap0, preemptP, jitMsg) {
  * 8-chunk or sequential lowering exactly as xa-air-m4b-stage1-user), the JIT-host rejection with jit-msg, and
  * xa-acr-audit-and-rewrite-mod. Returns (top-fn fn-lbl-map cmod0b data-map lmod1 bclo-refs1 stats).
  */
-// local
 function xaAcrFrSeq(cmod0, topFn, fnLblMap0, parP, preemptP, jitMsg) {
   const resPr = (
     al_truthy(parP)
@@ -2152,13 +2149,18 @@ function xaAcrFrSeq(cmod0, topFn, fnLblMap0, parP, preemptP, jitMsg) {
 /** @caps (!jit !io !try) */
 function xaAcrFront(forms, o2P, preemptP, jitMsg) {
   const cmod00 = xaAirPrepCmodOpts(forms, "all", true, null, true, o2P, null, null, true);
-  const _bchk = xaBorpAcrReject(cmod00);
   const cmod0 = (al_truthy(preemptP) ? xaCmodWithAcrPreempt(cmod00) : cmod00);
   const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
   const nF0 = al_wrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))));
   const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
   const sb = xaCmodSandboxP(cmod0);
-  const parP = (al_bool((sb === null)) && (al_bool((xaCmodCaps(cmod0) === null)) && al_bool((nF0 >= 160n))));
+  const parP = (
+    al_bool((sb === null)) &&
+    (
+      al_bool((xaCmodCaps(cmod0) === null)) &&
+      (al_bool((nF0 >= 160n)) && al_bool((xaAirWproofModuleProposalsP(cmod0) === null)))
+    )
+  );
   if ((!al_truthy(parP))) {
     return xaAcrFrSeq(cmod0, topFn, fnLblMap0, null, preemptP, jitMsg);
   } else {
@@ -2217,11 +2219,11 @@ function xaAcrCfgKnownTrapP(lbl) {
  * whitelist matching xa-be-x64-emit-switch-jtbl so no clobber can spoof a jump-table dispatch.
  */
 // local
-function xaAcrCfgStepJtbl(op, ins, jst) {
+function xaAcrCfgStepJtbl(op, ins, jst, tpfx) {
   if ((op === 15n)) {
     const r = nth(1n, ins);
     const lbl = nth(2n, ins);
-    if ((stringp(lbl) && al_truthy(xaAcrPStartsWithP(lbl, "xjtbl_")))) {
+    if ((stringp(lbl) && al_truthy(xaAcrPStartsWithP(lbl, tpfx)))) {
       return [sym("lea"), r, lbl];
     } else {
       return null;
@@ -2451,7 +2453,7 @@ function xaAcrCfgMkRaw(bid, icnt, pollP, tkind, targ, fallP, lblsRev) {
  * (call "rt_acr_poll") or verified inline decrement+jcc+cold-stub poll so every poll-free path is exact.
  */
 // local
-function xaAcrCfgSplit(xs, bid, icnt, jst, lblsRev, lblMap, rawAcc, coldMap, decB) {
+function xaAcrCfgSplit(xs, bid, icnt, jst, lblsRev, lblMap, rawAcc, coldMap, decB, tpfx) {
   if ((xs === null)) {
     if (((icnt > 0n) || (!(lblsRev === null)))) {
       return cons(
@@ -2469,49 +2471,49 @@ function xaAcrCfgSplit(xs, bid, icnt, jst, lblsRev, lblMap, rawAcc, coldMap, dec
     if ((!(inRes === null))) {
       const blk = xaAcrCfgMkRaw(bid, al_wrap((icnt + 2n)), true, sym("poll"), null, null, lblsRev);
       const nbid = al_wrap((bid + 1n));
-      return xaAcrCfgSplit(tail(tail(rest)), nbid, 0n, null, [inRes], xaSbPut(inRes, nbid, lblMap), cons(blk, rawAcc), coldMap, decB);
+      return xaAcrCfgSplit(tail(tail(rest)), nbid, 0n, null, [inRes], xaSbPut(inRes, nbid, lblMap), cons(blk, rawAcc), coldMap, decB, tpfx);
     } else if ((op === 0n)) {
       const lbl = nth(1n, ins);
       if ((icnt > 0n)) {
         const blk = xaAcrCfgMkRaw(bid, icnt, null, sym("fall"), null, true, lblsRev);
         const nbid = al_wrap((bid + 1n));
-        return xaAcrCfgSplit(rest, nbid, 0n, null, [lbl], xaSbPut(lbl, nbid, lblMap), cons(blk, rawAcc), coldMap, decB);
+        return xaAcrCfgSplit(rest, nbid, 0n, null, [lbl], xaSbPut(lbl, nbid, lblMap), cons(blk, rawAcc), coldMap, decB, tpfx);
       } else {
-        return xaAcrCfgSplit(rest, bid, 0n, null, cons(lbl, lblsRev), xaSbPut(lbl, bid, lblMap), rawAcc, coldMap, decB);
+        return xaAcrCfgSplit(rest, bid, 0n, null, cons(lbl, lblsRev), xaSbPut(lbl, bid, lblMap), rawAcc, coldMap, decB, tpfx);
       }
     } else if (((op === 50n) || (op === 51n) || (op === 191n))) {
-      return xaAcrCfgSplit(rest, bid, icnt, jst, lblsRev, lblMap, rawAcc, coldMap, decB);
+      return xaAcrCfgSplit(rest, bid, icnt, jst, lblsRev, lblMap, rawAcc, coldMap, decB, tpfx);
     } else if ((op === 9n)) {
       const tgt = nth(1n, ins);
       const nic = al_wrap((icnt + 1n));
       if (al_equal(tgt, "rt_acr_poll")) {
         const blk = xaAcrCfgMkRaw(bid, nic, true, sym("poll"), null, null, lblsRev);
-        return xaAcrCfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), coldMap, decB);
+        return xaAcrCfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), coldMap, decB, tpfx);
       } else if (al_truthy(xaAcrCfgKnownTrapP(tgt))) {
         const hasUd2 = (pairp(rest) && (pairp(head(rest)) && al_bool((head(head(rest)) === 75n))));
         const rest1 = (al_truthy(hasUd2) ? tail(rest) : rest);
         const nic1 = (al_truthy(hasUd2) ? al_wrap((nic + 1n)) : nic);
         const blk = xaAcrCfgMkRaw(bid, nic1, null, sym("trap"), tgt, null, lblsRev);
-        return xaAcrCfgSplit(rest1, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), coldMap, decB);
+        return xaAcrCfgSplit(rest1, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), coldMap, decB, tpfx);
       } else {
-        return xaAcrCfgSplit(rest, bid, nic, null, lblsRev, lblMap, rawAcc, coldMap, decB);
+        return xaAcrCfgSplit(rest, bid, nic, null, lblsRev, lblMap, rawAcc, coldMap, decB, tpfx);
       }
     } else if (((op === 5n) || (op === 6n))) {
       const blk = xaAcrCfgMkRaw(bid, al_wrap((icnt + 1n)), null, sym("jcc"), nth(2n, ins), true, lblsRev);
-      return xaAcrCfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), coldMap, decB);
+      return xaAcrCfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), coldMap, decB, tpfx);
     } else if (((op === 7n) || (op === 8n))) {
       const blk = xaAcrCfgMkRaw(bid, al_wrap((icnt + 1n)), null, sym("jmp"), nth(1n, ins), null, lblsRev);
-      return xaAcrCfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), coldMap, decB);
+      return xaAcrCfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), coldMap, decB, tpfx);
     } else if ((op === 21n)) {
       const blk = xaAcrCfgMkRaw(bid, al_wrap((icnt + 1n)), null, sym("ret"), null, null, lblsRev);
-      return xaAcrCfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), coldMap, decB);
+      return xaAcrCfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), coldMap, decB, tpfx);
     } else if ((op === 60n)) {
       const r = nth(1n, ins);
       const isJtbl = (pairp(jst) && (al_eq(head(jst), sym("loaded")) && al_bool((nth(1n, jst) === r))));
       const blk = xaAcrCfgMkRaw(bid, al_wrap((icnt + 1n)), null, (al_truthy(isJtbl) ? sym("jtbl") : sym("jmp-r")), (al_truthy(isJtbl) ? nth(2n, jst) : r), null, lblsRev);
-      return xaAcrCfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), coldMap, decB);
+      return xaAcrCfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), coldMap, decB, tpfx);
     } else {
-      return xaAcrCfgSplit(rest, bid, al_wrap((icnt + 1n)), xaAcrCfgStepJtbl(op, ins, jst), lblsRev, lblMap, rawAcc, coldMap, decB);
+      return xaAcrCfgSplit(rest, bid, al_wrap((icnt + 1n)), xaAcrCfgStepJtbl(op, ins, jst, tpfx), lblsRev, lblMap, rawAcc, coldMap, decB, tpfx);
     }
   }
 }
@@ -2530,37 +2532,37 @@ function xaAcrCfgLblsHasPfxP(lbls, pfx) {
 
 /**
  * Collect local block IDs for one switch jump table starting immediately after its jmp-r block:
- * contiguous xjta_* trampoline blocks up through the switch's xjtd_* default block.
+ * contiguous <objpfx>xjta_* trampoline blocks up through the switch's <objpfx>xjtd_* default block.
  */
 // local
-function xaAcrCfgScanLocalJtbl(rawVec, i, nb, acc) {
+function xaAcrCfgScanLocalJtbl(rawVec, i, nb, apfx, dpfx, acc) {
   if ((i >= nb)) {
     return reverse(acc);
   } else {
     const lbls = nth(6n, al_at(rawVec, i));
-    if (al_truthy(xaAcrCfgLblsHasPfxP(lbls, "xjta_"))) {
-      return xaAcrCfgScanLocalJtbl(rawVec, al_wrap((i + 1n)), nb, cons(i, acc));
-    } else if (al_truthy(xaAcrCfgLblsHasPfxP(lbls, "xjtd_"))) {
+    if (al_truthy(xaAcrCfgLblsHasPfxP(lbls, apfx))) {
+      return xaAcrCfgScanLocalJtbl(rawVec, al_wrap((i + 1n)), nb, apfx, dpfx, cons(i, acc));
+    } else if (al_truthy(xaAcrCfgLblsHasPfxP(lbls, dpfx))) {
       return reverse(cons(i, acc));
     } else if (al_truthy(xaAcrCfgLblsHasPfxP(lbls, ".Lswdr_"))) {
-      return xaAcrCfgScanLocalJtbl(rawVec, al_wrap((i + 1n)), nb, acc);
+      return xaAcrCfgScanLocalJtbl(rawVec, al_wrap((i + 1n)), nb, apfx, dpfx, acc);
     } else {
       return reverse(acc);
     }
   }
 }
 
-/** Fallback: collect all block IDs in the function carrying any xjta_* or xjtd_* label. */
+/** Fallback: collect all block IDs in the function carrying any <objpfx>xjta_* or <objpfx>xjtd_* label. */
 // local
-function xaAcrCfgAllJtblTargets(rawVec, i, nb, acc) {
+function xaAcrCfgAllJtblTargets(rawVec, i, nb, apfx, dpfx, acc) {
   if ((i >= nb)) {
     return reverse(acc);
   } else {
     const lbls = nth(6n, al_at(rawVec, i));
-    if ((al_truthy(xaAcrCfgLblsHasPfxP(lbls, "xjta_")) || al_truthy(xaAcrCfgLblsHasPfxP(lbls, "xjtd_")))) {
-      return xaAcrCfgAllJtblTargets(rawVec, al_wrap((i + 1n)), nb, cons(i, acc));
+    if ((al_truthy(xaAcrCfgLblsHasPfxP(lbls, apfx)) || al_truthy(xaAcrCfgLblsHasPfxP(lbls, dpfx)))) {
+      return xaAcrCfgAllJtblTargets(rawVec, al_wrap((i + 1n)), nb, apfx, dpfx, cons(i, acc));
     } else {
-      return xaAcrCfgAllJtblTargets(rawVec, al_wrap((i + 1n)), nb, acc);
+      return xaAcrCfgAllJtblTargets(rawVec, al_wrap((i + 1n)), nb, apfx, dpfx, acc);
     }
   }
 }
@@ -2576,26 +2578,31 @@ function xaAcrCfgAddSucc(dst, succs) {
 }
 
 /**
- * Walk newly prepended cmod .data entries (from cur down to stop-tail) and map each xjtbl_* label
+ * Walk newly prepended cmod .data entries (from cur down to stop-tail) and map each <tpfx>* label
  * to its list of target label strings for exact post-RA x86-64 jump-table CFG verification.
  */
-function xaAcrExtractJtbls(cur, stopTail, tgts, acc) {
+function xaAcrExtractJtblsPfx(cur, stopTail, tgts, acc, tpfx) {
   if (((cur === null) || al_eq(cur, stopTail))) {
     return acc;
   } else {
     const it = head(cur);
     const op = ((pairp(it) && numberp(head(it))) ? head(it) : -1n);
     if (((op === 47n) && pairp(tail(it)) && stringp(nth(1n, it)))) {
-      return xaAcrExtractJtbls(tail(cur), stopTail, cons(nth(1n, it), tgts), acc);
+      return xaAcrExtractJtblsPfx(tail(cur), stopTail, cons(nth(1n, it), tgts), acc, tpfx);
     } else if (((op === 0n) &&
       pairp(tail(it)) &&
       stringp(nth(1n, it)) &&
-      al_truthy(xaAcrPStartsWithP(nth(1n, it), "xjtbl_")))) {
-      return xaAcrExtractJtbls(tail(cur), stopTail, null, xaSbPut(nth(1n, it), tgts, acc));
+      al_truthy(xaAcrPStartsWithP(nth(1n, it), tpfx)))) {
+      return xaAcrExtractJtblsPfx(tail(cur), stopTail, null, xaSbPut(nth(1n, it), tgts, acc), tpfx);
     } else {
-      return xaAcrExtractJtbls(tail(cur), stopTail, null, acc);
+      return xaAcrExtractJtblsPfx(tail(cur), stopTail, null, acc, tpfx);
     }
   }
+}
+
+/** Whole-program wrapper for `xa-acr-extract-jtbls-pfx` matching unprefixed `xjtbl_*` labels. */
+function xaAcrExtractJtbls(cur, stopTail, tgts, acc) {
+  return xaAcrExtractJtblsPfx(cur, stopTail, tgts, acc, "xjtbl_");
 }
 
 /** Resolve a table's target labels to unique blocks, including repeated default slots and aliases. */
@@ -2617,7 +2624,7 @@ function xaAcrCfgResolveJtblTgts(tgts, lblMap, fnName, tlbl, seen, acc) {
 
 /** Resolve raw machine blocks into (list icnt-vec succs-vec ext-vec) representing the poll-free CFG. */
 // local
-function xaAcrCfgResolve(rawVec, i, nb, lblMap, jtblMap, fnName, icAcc, scAcc, exAcc) {
+function xaAcrCfgResolve(rawVec, i, nb, lblMap, jtblMap, fnName, apfx, dpfx, icAcc, scAcc, exAcc) {
   if ((i >= nb)) {
     return [xaAirListToVec(reverse(icAcc)), xaAirListToVec(reverse(scAcc)), xaAirListToVec(reverse(exAcc))];
   } else {
@@ -2650,8 +2657,8 @@ function xaAcrCfgResolve(rawVec, i, nb, lblMap, jtblMap, fnName, icAcc, scAcc, e
       } else if ((!(jtblMap === null))) {
         throw new Error(xaCat4("acr-cfg: jump table ", al_str(targ), " missing from .data metadata in ", fnName));
       } else {
-        const loc = xaAcrCfgScanLocalJtbl(rawVec, nextBid, nb, null);
-        const tgts = ((!(loc === null)) ? loc : xaAcrCfgAllJtblTargets(rawVec, 0n, nb, null));
+        const loc = xaAcrCfgScanLocalJtbl(rawVec, nextBid, nb, apfx, dpfx, null);
+        const tgts = ((!(loc === null)) ? loc : xaAcrCfgAllJtblTargets(rawVec, 0n, nb, apfx, dpfx, null));
         if ((tgts === null)) {
           throw new Error(("acr-cfg: switch jump table has no local xjta_/xjtd_ targets in " + fnName));
         } else {
@@ -2659,7 +2666,7 @@ function xaAcrCfgResolve(rawVec, i, nb, lblMap, jtblMap, fnName, icAcc, scAcc, e
         }
       }
     })() : (al_eq(tkind, sym("jmp-r")) ? cons(null, ("jmp-r:" + al_str(targ))) : cons(s0, null)))));
-    return xaAcrCfgResolve(rawVec, al_wrap((i + 1n)), nb, lblMap, jtblMap, fnName, cons(icnt, icAcc), cons(head(res), scAcc), cons(tail(res), exAcc));
+    return xaAcrCfgResolve(rawVec, al_wrap((i + 1n)), nb, lblMap, jtblMap, fnName, apfx, dpfx, cons(icnt, icAcc), cons(head(res), scAcc), cons(tail(res), exAcc));
   }
 }
 
@@ -2697,19 +2704,19 @@ function xaAcrCfgLocalLblP(lbl) {
 }
 
 /**
- * True iff a block's labels include a global entry label other than an xjta_/xjtd_ jump-table target, which
- * is entered only through a jtbl edge (enforced by xa-acr-cfg-check-jtbl-covered).
+ * True iff a block's labels include a global entry label other than an <objpfx>xjta_/<objpfx>xjtd_ jump-table target,
+ * which is entered only through a jtbl edge (enforced by xa-acr-cfg-check-jtbl-covered).
  */
 // local
-function xaAcrCfgLblsGlobalP(lbls) {
+function xaAcrCfgLblsGlobalP(lbls, apfx, dpfx) {
   if ((lbls === null)) {
     return null;
   } else if (((!al_truthy(xaAcrCfgLocalLblP(head(lbls)))) &&
-    (!(al_truthy(xaAcrPStartsWithP(head(lbls), "xjta_")))) &&
-    (!(al_truthy(xaAcrPStartsWithP(head(lbls), "xjtd_")))))) {
+    (!(al_truthy(xaAcrPStartsWithP(head(lbls), apfx)))) &&
+    (!(al_truthy(xaAcrPStartsWithP(head(lbls), dpfx)))))) {
     return true;
   } else {
-    return xaAcrCfgLblsGlobalP(tail(lbls));
+    return xaAcrCfgLblsGlobalP(tail(lbls), apfx, dpfx);
   }
 }
 
@@ -2772,33 +2779,33 @@ function xaAcrCfgLblsInRefsP(lbls, refs) {
  * jump threading) never executes, so its block is not a root.
  */
 // local
-function xaAcrCfgCollectRoots(rawVec, i, nb, refs, acc) {
+function xaAcrCfgCollectRoots(rawVec, i, nb, refs, apfx, dpfx, acc) {
   if ((i >= nb)) {
     return reverse(acc);
   } else {
     const lbls = nth(6n, al_at(rawVec, i));
     if (((i === 0n) ||
-      al_truthy(xaAcrCfgLblsGlobalP(lbls)) ||
+      al_truthy(xaAcrCfgLblsGlobalP(lbls, apfx, dpfx)) ||
       al_truthy(xaAcrCfgLblsInRefsP(lbls, refs)))) {
-      return xaAcrCfgCollectRoots(rawVec, al_wrap((i + 1n)), nb, refs, cons(i, acc));
+      return xaAcrCfgCollectRoots(rawVec, al_wrap((i + 1n)), nb, refs, apfx, dpfx, cons(i, acc));
     } else {
-      return xaAcrCfgCollectRoots(rawVec, al_wrap((i + 1n)), nb, refs, acc);
+      return xaAcrCfgCollectRoots(rawVec, al_wrap((i + 1n)), nb, refs, apfx, dpfx, acc);
     }
   }
 }
 
-/** Fail closed if any xjta_/xjtd_ jump-table target block was not claimed by at least one jtbl edge. */
+/** Fail closed if any <objpfx>xjta_/<objpfx>xjtd_ jump-table target block was not claimed by at least one jtbl edge. */
 // local
-function xaAcrCfgCheckJtblCovered(rawVec, i, nb, hasIn, fnName) {
+function xaAcrCfgCheckJtblCovered(rawVec, i, nb, hasIn, fnName, apfx, dpfx) {
   if ((i >= nb)) {
     return true;
   } else {
     const lbls = nth(6n, al_at(rawVec, i));
-    if (((al_truthy(xaAcrCfgLblsHasPfxP(lbls, "xjta_")) || al_truthy(xaAcrCfgLblsHasPfxP(lbls, "xjtd_"))) &&
+    if (((al_truthy(xaAcrCfgLblsHasPfxP(lbls, apfx)) || al_truthy(xaAcrCfgLblsHasPfxP(lbls, dpfx))) &&
       (!(al_truthy(xaSbHasP(i, hasIn)))))) {
       throw new Error(xaCat4("acr-cfg: unclaimed jump-table target in ", fnName, " at block ", al_str(i)));
     } else {
-      return xaAcrCfgCheckJtblCovered(rawVec, al_wrap((i + 1n)), nb, hasIn, fnName);
+      return xaAcrCfgCheckJtblCovered(rawVec, al_wrap((i + 1n)), nb, hasIn, fnName, apfx, dpfx);
     }
   }
 }
@@ -2874,19 +2881,21 @@ function xaAcrCfgAllPaths(b, nb, state, mx, icntV, succsV, fnName, prefix) {
 }
 
 /**
- * Verify post-RA numeric IR from the peepholer, which has already normalized every opcode.
- * r15-p selects the sole accepted inline decrement encoding (nil = GS-mode ELF, truthy = tc-r15 Android obj).
- * An exact .data jump-table map, when supplied, still controls all indirect-switch edges.
+ * Verify post-RA numeric IR from the peepholer with an explicit unit label prefix (`""` for whole-program builds,
+ * `objid` for XAO units) so `<objpfx>xjtbl_*` / `<objpfx>xjta_*` / `<objpfx>xjtd_*` switch tables verify fail-closed.
  */
-function xaAcrVerifyPostRaCfgNorm(fnName, insts, jtblMap, r15P) {
+function xaAcrVerifyPostRaCfgNormPfx(fnName, insts, jtblMap, r15P, pfx) {
   const insts_2 = insts;
   if ((insts_2 === null)) {
     throw new Error(("acr-cfg: empty IR for " + fnName));
   } else {
+    const tpfx = (pfx + "xjtbl_");
+    const apfx = (pfx + "xjta_");
+    const dpfx = (pfx + "xjtd_");
     const addrRefs = xaAcrCfgAddrRefs(insts_2, new Map());
     const coldMap = xaAcrCfgScanColdStubs(insts_2, addrRefs, new Map());
     const decB = (al_truthy(r15P) ? xaAcrInlineDecBytesR15() : xaAcrInlineDecBytesGs());
-    const sr = xaAcrCfgSplit(insts_2, 0n, 0n, null, null, new Map(), null, coldMap, decB);
+    const sr = xaAcrCfgSplit(insts_2, 0n, 0n, null, null, new Map(), null, coldMap, decB, tpfx);
     const rawBlks = head(sr);
     const lblMap = tail(sr);
     const rawVec = xaAirListToVec(rawBlks);
@@ -2894,13 +2903,13 @@ function xaAcrVerifyPostRaCfgNorm(fnName, insts, jtblMap, r15P) {
     if ((nb <= 0n)) {
       throw new Error(("acr-cfg: no machine blocks for " + fnName));
     } else {
-      const rr = xaAcrCfgResolve(rawVec, 0n, nb, lblMap, jtblMap, fnName, null, null, null);
+      const rr = xaAcrCfgResolve(rawVec, 0n, nb, lblMap, jtblMap, fnName, apfx, dpfx, null, null, null);
       const icntV = nth(0n, rr);
       const succsV = nth(1n, rr);
       const extV = nth(2n, rr);
       const hasIn = xaAcrCfgCollectIndeg(rawVec, succsV, 0n, nb, new Map());
-      const _jcov = xaAcrCfgCheckJtblCovered(rawVec, 0n, nb, hasIn, fnName);
-      const roots = xaAcrCfgCollectRoots(rawVec, 0n, nb, addrRefs, null);
+      const _jcov = xaAcrCfgCheckJtblCovered(rawVec, 0n, nb, hasIn, fnName, apfx, dpfx);
+      const roots = xaAcrCfgCollectRoots(rawVec, 0n, nb, addrRefs, apfx, dpfx, null);
       const _e = xaAcrCfgCheckEntryTail(roots, new Map(), succsV, extV, fnName);
       const mx = xaAcrCfgAllPaths(0n, nb, null, 0n, icntV, succsV, fnName, "acr-cfg: poll-free cycle detected in ");
       if ((mx > 100000n)) {
@@ -2910,6 +2919,15 @@ function xaAcrVerifyPostRaCfgNorm(fnName, insts, jtblMap, r15P) {
       }
     }
   }
+}
+
+/**
+ * Verify post-RA numeric IR from the peepholer, which has already normalized every opcode.
+ * r15-p selects the sole accepted inline decrement encoding (nil = GS-mode ELF, truthy = tc-r15 Android obj).
+ * An exact .data jump-table map, when supplied, still controls all indirect-switch edges.
+ */
+function xaAcrVerifyPostRaCfgNorm(fnName, insts, jtblMap, r15P) {
+  return xaAcrVerifyPostRaCfgNormPfx(fnName, insts, jtblMap, r15P, "");
 }
 
 /** Normalize symbolic and mixed-opcode fixtures before using the numeric verifier (defaults to GS mode). */

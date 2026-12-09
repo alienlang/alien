@@ -30,6 +30,14 @@ def xa_air_rt_w2s_concat(parts):
 # isolated-sandbox diagnostics, worker exec flags, and ok/err result tags.
 def xa_air_rt_w2s_data():
     return [
+        [
+            sym("data"),
+            "rt_vdso_clock_clo",
+            "raw",
+            [32, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        ],
+        [sym("data"), "rt_d_vdso_clock_x64", "raw", "__vdso_clock_gettime"],
+        [sym("data"), "rt_d_vdso_clock_a64", "raw", "__kernel_clock_gettime"],
         [sym("data"), "rt_d_w2s_ok", "string", "ok"],
         [sym("data"), "rt_d_w2s_err", "string", "err"],
         [sym("data"), "rt_d_w2s_jit_comp", "string", "xa-jit-compile"],
@@ -4453,7 +4461,16 @@ def xa_air_rt_w2s_jit_helpers_part_03():
                     [
                         sym("if"),
                         [sym("and"), [sym(">"), sym("m"), 0], [sym("u<="), sym("m"), -4096]],
-                        [sym("ret"), sym("m")]
+                        [
+                            sym("if"),
+                            [
+                                sym("and"),
+                                [sym("u<="), sym("m"), 1515870975],
+                                [sym("u>"), [sym("+"), sym("m"), 33554432], 1515870720]
+                            ],
+                            [sym("sys-void"), sym("munmap"), sym("m"), 33554432],
+                            [sym("ret"), sym("m")]
+                        ]
                     ]
                 ]
             ],

@@ -1,0 +1,28 @@
+;;; examples/alienpic/studio/studio_app.aln -- Pure AlienTouch UI app for AlienPic Studio.
+;;; Emits an AM_EFF_NATIVE (kind=6) touch.bridge.ml.v1 scoring effect on tap (handler 1),
+;;; then displays the classified alien world tag returned via AM_EV_EFFECT_RESULT (kind=9).
+
+(caps native)
+
+(struct State (photo-idx i64) (tag str) (runs i64))
+
+(def init () -> State
+  (make-State 13 "Untagged" 0))
+
+(def update ((s State) (ev Event))
+  (let ((k (ev-kind ev))
+        (hid (ev-handler-id ev)))
+    (cond
+      ((and (= k 2) (= hid 1))
+       (let ((eff (make-effect 6 "touch.bridge.ml.v1\n{\"model\":\"alienpic_tagger_q8\",\"backend\":\"auto\",\"budget_us\":\"4000\"}")))
+         (cons s (list eff))))
+      ((= k 9)
+       (cons (make-State (State-photo-idx s) (ev-text ev) (+ (State-runs s) 1)) nil))
+      (t (cons s nil)))))
+
+(def view ((s State))
+  (let ((root-st (make-style -1 -1 0 536870911 0 536870911 160 160 160 160 128 0 1 -1 3 0 255))
+        (btn-st (make-style 2880 704 0 536870911 0 536870911 0 0 0 0 0 0 0 -1 1 1 255)))
+    (v-vstack 1 root-st
+      (vec (v-text 2 (default-style) (str-cat "AlienPic Studio Tag: " (State-tag s)))
+           (v-button 3 btn-st "Auto-Tag Photo (ml_mobile)" 1)))))

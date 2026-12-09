@@ -5,7 +5,7 @@
 ;;; live SSE /mvc/stream, kernel WebReq.peer-addr, loopback /metrics, verified blob storage, transactional
 ;;; outbox mail, signed webhooks, cooperative SIGTERM drain, BREACH-safe compression + ETag/304, bomb-capped
 ;;; request body-decode, S3-FIFO/TTL HTTP response cache + durable cache_repo warm-start, bounded GCRA rate
-;;; gate, optimistic If-Match (200 vs 412 vs 404), and loopback-gated /openapi.json.
+;;; gate, optimistic If-Match (200 vs 412 vs 428 vs 404), and loopback-gated /openapi.json.
 
 (import result :as res)
 (import acr_net :as net)
@@ -1470,7 +1470,8 @@
                        (has-sub (http/httpreply-body oa-op) "\"428\":")
                        (has-sub (http/httpreply-body oa-op) "\"412\":")
                        (has-sub (http/httpreply-body oa-op) "\"if-match\"")
-                       (if (null checked-spec) t
+                       (if (null checked-spec)
+                         (null (sys-stat "examples/mvc/alienmvc_saas.aln"))
                          (equal (http/httpreply-body oa-op) (trim-trailing-nl checked-spec)))
                        (not (has-sub (http/httpreply-body oa-op) "webhook-secret"))
                        (not (has-sub (http/httpreply-body oa-op) "webhook_secret"))

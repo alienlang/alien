@@ -1,0 +1,169 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; bytes-find-html-special corpus: every byte 0..255 at every offset 0..65 of a 98-byte string whose other bytes are
+;; varied non-special filler (near misses `#`, `!`, `%`, `(`, `;`, `=`, `?`, `/`, NUL, DEL and every special + 128
+;; included), then short tails 0..31, start offsets before, at and after the byte, every pair of specials in the first
+;; 66 bytes, lengths 0..300 and around 512, 1024 and 4096, a find-all walk over mixed markup, every start of two
+;; pseudo-random strings (uniform bytes, and a dense alphabet of specials and near misses), and first-class calls.
+;; Each check counts mismatches against the expected index (known by construction), so the line is all zeros plus
+;; fixed sums on every target and in alien-eval.
+
+;; Hides a value's static type.
+(def- hide (x) x)
+
+;; True iff byte b is one of the five HTML specials.
+(def- special-p ((b i64)) -> bool
+  (or (fx= b 34) (fx= b 38) (fx= b 39) (fx= b 60) (fx= b 62)))
+
+;; Filler byte i: a varied non-special byte (a special maps to `#`, the classic SWAR false positive).
+(def- fill-byte ((i i64)) -> i64
+  (let ((b (fxand (fx+ (fx* i 37) 11) 255)))
+    (if (special-p b) 35 b)))
+
+;; Filler string of n bytes.
+(def- filler ((n i64)) -> str
+  (filler-loop 0 n (strbuf-new n)))
+
+;; Appends filler bytes i..n-1.
+(def- filler-loop ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (filler-loop (fx+ i 1) n (strbuf-push-byte! sb (fill-byte i)))))
+
+;; fl with byte b at offset o.
+(def- with-byte ((fl str) (o i64) (b i64)) -> str
+  (cat (sub fl 0 o) (bytes-byte b) (sub fl (fx+ o 1) (len fl))))
+
+;; 1 when got differs from want, else 0.
+(def- miss ((got i64) (want i64)) -> i64 (if (fx= got want) 0 1))
+
+;; Mismatches of one byte b at offset o of the 98-byte filler fl: from 0, o, o mod 17, past the byte, and a tail of
+;; b mod 32 bytes.
+(def- truth-case ((fl str) (o i64) (b i64)) -> i64
+  (let* ((s (with-byte fl o b))
+         (want (if (special-p b) o -1))
+         (s2 (sub s 0 (fx+ (fx+ o 1) (fxand b 31)))))
+    (fx+ (fx+ (miss (bytes-find-html-special s 0) want) (miss (bytes-find-html-special s o) want))
+         (fx+ (fx+ (miss (bytes-find-html-special s (fxmod o 17)) want) (miss (bytes-find-html-special s (fx+ o 1)) -1))
+              (miss (bytes-find-html-special s2 0) want)))))
+
+;; Truth-table mismatches over every byte b at offsets o..65.
+(def- truth-offsets ((fl str) (b i64) (o i64) (acc i64)) -> i64
+  (if (fx> o 65) acc (truth-offsets fl b (fx+ o 1) (fx+ acc (truth-case fl o b)))))
+
+;; Truth-table mismatches over bytes b..255.
+(def- truth-bytes ((fl str) (b i64) (acc i64)) -> i64
+  (if (fx> b 255) acc (truth-bytes fl (fx+ b 1) (truth-offsets fl b 0 acc))))
+
+;; The k-th special byte, cycling `" & ' < >`.
+(def- spec ((k i64)) -> i64
+  (let ((r (fxmod k 5)))
+    (cond ((fx= r 0) 34) ((fx= r 1) 38) ((fx= r 2) 39) ((fx= r 3) 60) (t 62))))
+
+;; Mismatches for specials at p1 < p2: the earliest wins, then the second, then none.
+(def- pair-case ((fl str) (p1 i64) (p2 i64)) -> i64
+  (let ((s (with-byte (with-byte fl p1 (spec p1)) p2 (spec p2))))
+    (fx+ (fx+ (miss (bytes-find-html-special s 0) p1) (miss (bytes-find-html-special s p1) p1))
+         (fx+ (miss (bytes-find-html-special s (fx+ p1 1)) p2) (miss (bytes-find-html-special s (fx+ p2 1)) -1)))))
+
+;; Pair mismatches over p2 in (p1, 65].
+(def- pairs-2 ((fl str) (p1 i64) (p2 i64) (acc i64)) -> i64
+  (if (fx> p2 65) acc (pairs-2 fl p1 (fx+ p2 1) (fx+ acc (pair-case fl p1 p2)))))
+
+;; Pair mismatches over p1 in [p1, 65).
+(def- pairs-1 ((fl str) (p1 i64) (acc i64)) -> i64
+  (if (fx>= p1 65) acc (pairs-1 fl (fx+ p1 1) (pairs-2 fl p1 (fx+ p1 1) acc))))
+
+;; Mismatches at length n: clean prefix, a special last, a special in the middle, and starts at len and past it.
+(def- len-case ((fl str) (n i64)) -> i64
+  (let ((c (sub fl 0 n)))
+    (if (fx= n 0)
+      (fx+ (miss (bytes-find-html-special c 0) -1) (miss (bytes-find-html-special c 1) -1))
+      (let ((last (with-byte c (fx- n 1) (spec n)))
+            (mid (with-byte c (fxshr n 1) (spec (fx+ n 1)))))
+        (fx+ (fx+ (miss (bytes-find-html-special c 0) -1) (miss (bytes-find-html-special last 0) (fx- n 1)))
+             (fx+ (fx+ (miss (bytes-find-html-special mid 0) (fxshr n 1)) (miss (bytes-find-html-special last n) -1))
+                  (miss (bytes-find-html-special mid (fx+ n 7)) -1)))))))
+
+;; Length mismatches over the listed lengths.
+(def- lens ((fl str) (ns list) (acc i64)) -> i64
+  (if (null ns) acc (lens fl (cdr ns) (fx+ acc (len-case fl (car ns))))))
+
+;; The lengths 0..300 and the 16/32/64-byte neighbourhoods of 512, 1024 and 4096.
+(def- len-list ((n i64) (acc list)) -> list
+  (if (fx< n 0)
+    (append acc (list 511 512 513 1023 1024 1025 1056 4064 4095 4096 4097))
+    (len-list (fx- n 1) (cons n acc))))
+
+;; Positions of every special in s from i, by repeated calls.
+(def- walk ((s str) (i i64) (acc list)) -> list
+  (let ((j (bytes-find-html-special s i)))
+    (if (fx< j 0) (reverse acc) (walk s (fx+ j 1) (cons j acc)))))
+
+;; Positions of every special in s from i, by a byte loop.
+(def- ref-walk ((s str) (i i64) (acc list)) -> list
+  (cond
+    ((fx>= i (len s)) (reverse acc))
+    ((special-p (byte s i)) (ref-walk s (fx+ i 1) (cons i acc)))
+    (t (ref-walk s (fx+ i 1) acc))))
+
+;; Mixed markup with every special, UTF-8 and near misses, 9 times over (about 1.2 KB).
+(def- markup () -> str
+  (let ((u (cat "<p class=\"note\" data-x='1&2'>Caf" (bytes-byte 195) (bytes-byte 169) " #1 / 50% (a=b; c?) "
+                (bytes-byte 226) (bytes-byte 130) (bytes-byte 172) " Tom & Jerry's \"show\" <b>&amp;</b></p>\n")))
+    (cat u u u u u u u u u)))
+
+;; Pseudo-random string of n bytes from a fixed LCG: uniform bytes 0..255, or (`dense`) bytes of the alphabet `al`.
+(def- rnd-str ((n i64) (al str) (x i64) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((x2 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+           (r (fxand (fxshr x2 8) 255)))
+      (rnd-str n al x2 (fx+ i 1) (strbuf-push-byte! sb (if (fx= (len al) 0) r (byte al (fxmod r (len al)))))))))
+
+;; Ascending positions ps without the leading ones below i.
+(def- drop-below ((ps list) (i i64)) -> list
+  (if (and (pairp ps) (fx< (car ps) i)) (drop-below (cdr ps) i) ps))
+
+;; Mismatches of every start i..n of s (and n + 3 past the end) against the first of the positions ps at or after it.
+(def- starts ((s str) (i i64) (n i64) (ps list) (acc i64)) -> i64
+  (if (fx> i n)
+    (fx+ acc (miss (bytes-find-html-special s (fx+ n 3)) -1))
+    (let ((ps2 (drop-below ps i)))
+      (starts s (fx+ i 1) n ps2 (fx+ acc (miss (bytes-find-html-special s i) (if (pairp ps2) (car ps2) -1)))))))
+
+;; Every-start mismatches over a pseudo-random string.
+(def- every-start ((s str)) -> i64
+  (starts s 0 (len s) (ref-walk s 0 nil) 0))
+
+;; Sum of a list of fixnums.
+(def- sum ((xs list) (acc i64)) -> i64
+  (if (null xs) acc (sum (cdr xs) (fx+ acc (car xs)))))
+
+;; Near misses and every special + 128: `#`, `/`, `!`, `%`, `=`, `?`, NUL, DEL, 0xa2, 0xa6, 0xa7, 0xbc, 0xbe.
+(def- high-near-misses () -> str
+  (cat "#/!%=?" (bytes-byte 0) (bytes-byte 127) (bytes-byte 162) (bytes-byte 166) (bytes-byte 167) (bytes-byte 188)
+       (bytes-byte 190)))
+
+;; First-class calls and direct edge values.
+(def- edges () -> list
+  (let ((f bytes-find-html-special)
+        (s "abc<def>"))
+    (list (funcall f s 0) (apply bytes-find-html-special (list s 4)) (funcall (hide f) s 8)
+          (bytes-find-html-special s -5) (bytes-find-html-special s (hide -1152921504606846976))
+          (bytes-find-html-special s (hide 1152921504606846975)) (bytes-find-html-special "" 0)
+          (bytes-find-html-special "" -1) (bytes-find-html-special (high-near-misses) 0)
+          (bytes-find-html-special "'" 0) (bytes-find-html-special "\"" 0) (bytes-find-html-special "&" 0)
+          (bytes-find-html-special "<" 0) (bytes-find-html-special ">" 0))))
+
+;; Runs every check.
+(def main ()
+  (let* ((fl (filler 98))
+         (long (filler 4200))
+         (m (markup))
+         (w (walk m 0 nil))
+         (r1 (rnd-str 2048 "" 7 0 (strbuf-new 2048)))
+         (r2 (rnd-str 1500 "ab\"#&'()<=>?!/;%" 11 0 (strbuf-new 1500))))
+    (list 'truth (truth-bytes fl 0 0)
+          'pairs (pairs-1 fl 0 0)
+          'lens (lens long (len-list 300 nil) 0)
+          'walk (if (equal w (ref-walk m 0 nil)) 0 1) (len w) (sum w 0)
+          'starts (every-start r1) (len (ref-walk r1 0 nil)) (every-start r2) (len (ref-walk r2 0 nil))
+          'edges (edges))))

@@ -946,8 +946,8 @@ xa_tref_reg(Tlow, Trec, Pimpl, Ident, Comp, Ie, Ctx) ->
     case al_null(xa_tref_trec_eps(Trec)) of
         true -> Ctx;
         false -> case al_truthy(Pimpl) of
-            true -> xa_avl_put(("pe:" ++ (Tlow ++ ("|" ++ Comp))), [al_nth(2, Ie), al_nth(1, Ie), al_nth(3, Ie)], Ctx);
-            false -> xa_avl_put(("ie:" ++ (Tlow ++ ("|" ++ Ident))), al_nth(1, Ie), Ctx)
+            true -> xa_avl_put(("pe:" ++ xa_tr_k2(Tlow, Comp)), [al_nth(2, Ie), al_nth(1, Ie), al_nth(3, Ie)], Ctx);
+            false -> xa_avl_put(("ie:" ++ xa_tr_k2(Tlow, Ident)), al_nth(1, Ie), Ctx)
         end
     end.
 
@@ -959,7 +959,7 @@ xa_tref_inst_effs(Tlow, Tys, Ctx, D) ->
     N = xa_list_len(xa_tref_trec_eps(Trec)),
     Ident = xa_trmp_tuple_ident(Tys),
     Ie = case (al_truthy(Ident) andalso (N > 0)) of
-        true -> xa_avl_get(("ie:" ++ (Tlow ++ ("|" ++ Ident))), Ctx);
+        true -> xa_avl_get(("ie:" ++ xa_tr_k2(Tlow, Ident)), Ctx);
         false -> nil
     end,
     case (N =:= 0) of
@@ -967,7 +967,7 @@ xa_tref_inst_effs(Tlow, Tys, Ctx, D) ->
         false -> case (not (Ie =:= nil orelse Ie =:= [])) of
             true -> al_cdr(Ie);
             false -> case ((D > xa_tr_depth_cap()) orelse
-                (al_truthy(Ident) andalso al_truthy(xa_sb_has_p(("i:" ++ (Tlow ++ ("|" ++ Ident))), Ctx)))) of
+                (al_truthy(Ident) andalso al_truthy(xa_sb_has_p(("i:" ++ xa_tr_k2(Tlow, Ident)), Ctx)))) of
                 true -> xa_tref_pad(nil, N, nil);
                 false -> xa_tref_pimpl_effs(Tlow, Tys, N, Ctx, D)
             end
@@ -979,7 +979,7 @@ xa_tref_pimpl_effs(Tlow, Tys, N, Ctx, D) ->
     Pm = xa_trmp_match_pimpl(Tys, xa_trmp_pp_of(Tlow, Ctx)),
     Pe = case (Pm =:= nil orelse Pm =:= []) of
         true -> nil;
-        false -> xa_avl_get(("pe:" ++ (Tlow ++ ("|" ++ xa_trmp_patterns_comp(al_car(al_car(Pm)), nil)))), Ctx)
+        false -> xa_avl_get(("pe:" ++ xa_tr_k2(Tlow, xa_trmp_patterns_comp(al_car(al_car(Pm)), nil))), Ctx)
     end,
     case (Pe =:= nil orelse Pe =:= []) of
         true -> xa_tref_pad(nil, N, nil);
@@ -1993,7 +1993,7 @@ xa_tref_seed_impl(F, Tlow, Trec, Pats, Tys, Ctx) ->
         true -> Ctx;
         false -> case al_pairp(al_nth(4, F)) of
             true -> xa_avl_put(
-                ("pe:" ++ (Tlow ++ ("|" ++ xa_trmp_patterns_comp(Pats, nil)))),
+                ("pe:" ++ xa_tr_k2(Tlow, xa_trmp_patterns_comp(Pats, nil))),
                 [
                     al_nth(1, S),
                     xa_tref_pad(xa_tref_unpub_sets(al_nth(2, S), nil), N, nil),
@@ -2002,7 +2002,7 @@ xa_tref_seed_impl(F, Tlow, Trec, Pats, Tys, Ctx) ->
                 Ctx
             );
             false -> xa_avl_put(
-                ("ie:" ++ (Tlow ++ ("|" ++ xa_trmp_tuple_ident(Tys)))),
+                ("ie:" ++ xa_tr_k2(Tlow, xa_trmp_tuple_ident(Tys))),
                 xa_tref_pad(xa_tref_unpub_sets(al_nth(2, S), nil), N, nil),
                 Ctx
             )

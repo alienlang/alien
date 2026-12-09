@@ -130,7 +130,6 @@
                     (inv-norm f64) (j i64)) -> f64
   (let* ((hist (host-cand-hc-s q kh vh th bp bt h c-idx c-cnt 0 s-len dh pm tb t-req inv-sd inv-norm j 0.0))
          ;; Candidate self-attention: silu(dot(q_c,k_c)*inv_sqrt_d + bp[h,0] + bt[h,0]) * v_c
-         (d (fx* (fx/ (len kc) c-cnt) 1))  ;; total D = len(kc)/C, but we use dh*nheads per c
          (qk-self (host-dot-hcd q kc h c-idx c-cnt h c-idx c-cnt dh 0 0.0))
          (self-bias (f64+ (fv bp (fx* h pm)) (fv bt (fx* h tb))))
          (self-attn (silu-f64 (f64+ (f64* qk-self inv-sd) self-bias)))

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 193 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 196 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -872,8 +872,12 @@ pub fn xa_builtin_info_a(name: Val) -> Val {
         vec![2, "rt_b_assoc", "rt_clo_assoc"]
     } else if (name == "apply") {
         vec![-1, "rt_b_apply", "rt_clo_apply"]
+    } else if (name == "adler32-update") {
+        vec![4, "rt_b_adler32_update", "rt_clo_adler32_update"]
+    } else if (name == "adler32-combine") {
+        vec![3, "rt_b_adler32_combine", "rt_clo_adler32_combine"]
     } else {
-        None
+        xa_word_builtin_info(name)
     }
 }
 
@@ -905,6 +909,8 @@ pub fn xa_builtin_info_b(name: Val) -> Val {
         vec![3, "rt_b_bytes_find_byte", "rt_clo_bytes_find_byte"]
     } else if (name == "bytes-find-non-ascii") {
         vec![2, "rt_b_bytes_find_non_ascii", "rt_clo_bytes_find_non_ascii"]
+    } else if (name == "bytes-find-html-special") {
+        vec![2, "rt_b_bytes_find_html_special", "rt_clo_bytes_find_html_special"]
     } else if (name == "bytes-find-byte-in") {
         vec![4, "rt_b_bytes_find_byte_in", "rt_clo_bytes_find_byte_in"]
     } else if (name == "bytes-find-json-special") {
@@ -960,8 +966,12 @@ pub fn xa_builtin_info_c(name: Val) -> Val {
         vec![4, "rt_b_crc32c_u8_vec", "rt_clo_crc32c_u8_vec"]
     } else if (name == "crc32c-str") {
         vec![4, "rt_b_crc32c_str", "rt_clo_crc32c_str"]
+    } else if (name == "crc32-ieee-u8-vec") {
+        vec![4, "rt_b_crc32_ieee_u8_vec", "rt_clo_crc32_ieee_u8_vec"]
+    } else if (name == "crc32-ieee-str") {
+        vec![4, "rt_b_crc32_ieee_str", "rt_clo_crc32_ieee_str"]
     } else {
-        None
+        xa_word_builtin_info(name)
     }
 }
 
@@ -1053,6 +1063,8 @@ pub fn xa_builtin_info_f64(name: Val) -> Val {
         vec![2, "rt_b_f64_div", "rt_clo_f64_div"]
     } else if (name == "f64sqrt") {
         vec![1, "rt_b_f64_sqrt", "rt_clo_f64_sqrt"]
+    } else if (name == "f64-fma") {
+        vec![3, "rt_b_f64_fma", "rt_clo_f64_fma"]
     } else if (name == "f64<") {
         vec![2, "rt_b_f64_lt", "rt_clo_f64_lt"]
     } else if (name == "f64>") {
@@ -1092,9 +1104,11 @@ pub fn xa_builtin_info_f64(name: Val) -> Val {
     }
 }
 
-/// Builtin table partition (`f32*`): unboxed f32-vec constructors, element ops, and reductions.
+/// Builtin table partition (`f32*`): binary32 arithmetic and unboxed vector operations.
 pub fn xa_builtin_info_f32(name: Val) -> Val {
-    if (name == "f32-vec-make") {
+    if (name == "f32-fma") {
+        vec![3, "rt_b_f32_fma", "rt_clo_f32_fma"]
+    } else if (name == "f32-vec-make") {
         vec![2, "rt_b_f32_vec_make", "rt_clo_f32_vec_make"]
     } else if (name == "f32-vec-from-list") {
         vec![1, "rt_b_f32_vec_from_list", "rt_clo_f32_vec_from_list"]
@@ -1127,7 +1141,7 @@ pub fn xa_builtin_info_f32(name: Val) -> Val {
     } else if (name == "f32-vec-rng-select") {
         vec![10, "rt_b_f32_vec_rng_select", "rt_clo_f32_vec_rng_select"]
     } else {
-        None
+        xa_word_builtin_info(name)
     }
 }
 
@@ -1263,6 +1277,9 @@ pub fn xa_builtin_info_f(name: Val) -> Val {
             }
             51 => {
                 xa_builtin_info_f32(name)
+            }
+            49 => {
+                xa_word_builtin_info(name)
             }
             117 => {
                 if (name == "functionp") {
@@ -1637,7 +1654,7 @@ pub fn xa_builtin_info_s(name: Val) -> Val {
                 } else if (name == "send") {
                     vec![2, "rt_b_send", "rt_clo_send"]
                 } else {
-                    None
+                    xa_word_builtin_info(name)
                 }
             }
             _ => {
@@ -1741,6 +1758,8 @@ pub fn xa_builtin_info_i(name: Val) -> Val {
         vec![4, "rt_b_i64_vec_ntt", "rt_clo_i64_vec_ntt"]
     } else if (name == "i64-vec-pqmul") {
         vec![4, "rt_b_i64_vec_pqmul", "rt_clo_i64_vec_pqmul"]
+    } else if (name == "i64-vec-ecc") {
+        vec![4, "rt_b_i64_vec_ecc", "rt_clo_i64_vec_ecc"]
     } else if (name == "i64-popcnt") {
         vec![1, "rt_b_i64_popcnt", "rt_clo_i64_popcnt"]
     } else if (name == "i64-ctz") {
@@ -1752,7 +1771,8 @@ pub fn xa_builtin_info_i(name: Val) -> Val {
     }
 }
 
-/// Builtin table partition (`u8*`): unboxed byte-vector (`u8-vec`) constructors, indexing, find, and sum.
+/// Builtin table partition (`u8*`): unboxed byte-vector (`u8-vec`) constructors, indexing, byte and 2D rectangle
+/// copies, find, sum, and the compact-code row scans.
 pub fn xa_builtin_info_u8(name: Val) -> Val {
     if (name == "u8-vec-make") {
         vec![2, "rt_b_u8_vec_make", "rt_clo_u8_vec_make"]
@@ -1768,6 +1788,26 @@ pub fn xa_builtin_info_u8(name: Val) -> Val {
         vec![3, "rt_b_u8_vec_set", "rt_clo_u8_vec_set"]
     } else if (name == "u8-vec-copy-str") {
         vec![3, "rt_b_u8_vec_copy_str", "rt_clo_u8_vec_copy_str"]
+    } else if (name == "u8-vec-copy-str-2d") {
+        vec![5, "rt_b_u8_vec_copy_str_2d", "rt_clo_u8_vec_copy_str_2d"]
+    } else if (name == "u8-vec-blit-2d") {
+        vec![8, "rt_b_u8_vec_blit_2d", "rt_clo_u8_vec_blit_2d"]
+    } else if (name == "u8-vec-u16-at") {
+        vec![2, "rt_b_u8_vec_u16_at", "rt_clo_u8_vec_u16_at"]
+    } else if (name == "u8-vec-u32-at") {
+        vec![2, "rt_b_u8_vec_u32_at", "rt_clo_u8_vec_u32_at"]
+    } else if (name == "u8-vec-u56-at") {
+        vec![2, "rt_b_u8_vec_u56_at", "rt_clo_u8_vec_u56_at"]
+    } else if (name == "u8-vec-set-u16") {
+        vec![3, "rt_b_u8_vec_set_u16", "rt_clo_u8_vec_set_u16"]
+    } else if (name == "u8-vec-set-u32") {
+        vec![3, "rt_b_u8_vec_set_u32", "rt_clo_u8_vec_set_u32"]
+    } else if (name == "u8-vec-set-u56") {
+        vec![3, "rt_b_u8_vec_set_u56", "rt_clo_u8_vec_set_u56"]
+    } else if (name == "u8-vec-copy") {
+        vec![5, "rt_b_u8_vec_copy", "rt_clo_u8_vec_copy"]
+    } else if (name == "u8-vec-fill") {
+        vec![4, "rt_b_u8_vec_fill", "rt_clo_u8_vec_fill"]
     } else if (name == "u8-vec-find") {
         vec![3, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"]
     } else if (name == "u8-vec-sum") {
@@ -2744,6 +2784,24 @@ pub fn xa_all_tparams_has_p(low: Val, stbl: Val, isstypes: Val) -> Val {
     }
 }
 
+/// Tests whether a lowercase name is a struct, ADT or newtype the unit declares with no type parameters, so a bare
+/// mention of it in a type position is that declared type.
+pub fn xa_tparam_shadowed_p(low: Val, stbl: Val, isstypes: Val) -> Val {
+    let td = xa_lookup_tdecl_info(low, stbl, isstypes);
+    ((!td.is_none()) && (nth(1, td) == 0))
+}
+
+/// `xa-all-tparams-has-p` for a type-name position: a generic declaration's header parameter is implicitly in scope
+/// outside its own header, but never over a declared nullary type of the same name (`(struct Foo ...)` next to
+/// `(struct (Box foo) ...)` keeps `Foo` meaning the struct); callers consult the enclosing header's own scope first.
+pub fn xa_all_tparams_type_p(low: Val, stbl: Val, isstypes: Val) -> Val {
+    if al_truthy(&(xa_all_tparams_has_p(low, stbl, isstypes))) {
+        (xa_tparam_shadowed_p(low, stbl, isstypes)).is_none()
+    } else {
+        None
+    }
+}
+
 /// Pushes type arguments onto an explicit validation worklist tagged with `intarg` context.
 pub fn xa_push_targs_tag(xs: Val, tag: Val, stk: Val) -> Val {
     if xs.is_none() {
@@ -2842,7 +2900,7 @@ pub fn xa_is_type_expr_loop(stk: Val, stbl: Val, isstypes: Val, tpset: Val, allo
                 }
             } else if ((!tpset.is_none()) && (!(xa_sb_has_p(s, tpset)).is_none())) {
                 xa_is_type_expr_loop(rem, stbl, isstypes, tpset, allow_alltp, strict)
-            } else if (al_truthy(&(allow_alltp)) && al_truthy(&(xa_all_tparams_has_p(s, stbl, isstypes)))) {
+            } else if (al_truthy(&(allow_alltp)) && al_truthy(&(xa_all_tparams_type_p(s, stbl, isstypes)))) {
                 xa_is_type_expr_loop(rem, stbl, isstypes, tpset, allow_alltp, strict)
             } else {
                 let td = xa_lookup_tdecl_info(s, stbl, isstypes);
@@ -3030,7 +3088,7 @@ pub fn xa_norm_type_validate_core(stk: Val, stbl: Val, isstypes: Val, tpset: Val
                     xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
                 }
             } else if (((!tpset.is_none()) && (!(xa_sb_has_p(s, tpset)).is_none())) ||
-                (al_truthy(&(allow_alltp)) && al_truthy(&(xa_all_tparams_has_p(s, stbl, isstypes))))) {
+                (al_truthy(&(allow_alltp)) && al_truthy(&(xa_all_tparams_type_p(s, stbl, isstypes))))) {
                 xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
             } else {
                 let td = xa_lookup_tdecl_info(s, stbl, isstypes);
@@ -3340,6 +3398,18 @@ pub fn xa_norm_or_type_in(ms: Val, stbl: Val, isstypes: Val, tpset: Val, allow_a
     xa_norm_or_members(ms, stbl, isstypes, tpset, allow_alltp, cons(None, None))
 }
 
+/// Tests whether a raw type is a bare symbol naming one of the enclosing header's own type parameters, which a
+/// same-named newtype must not capture inside that header's scope.
+pub fn xa_norm_own_tparam_p(typ: Val, tpset: Val) -> Val {
+    (
+        symbolp(typ) &&
+        (
+            (!typ.is_none()) &&
+            ((!tpset.is_none()) && (!(xa_sb_has_p(string_downcase(typ.to_string()), tpset)).is_none()))
+        )
+    )
+}
+
 /// Normalizes a type annotation to internal representation (`0`=any, `1`=i64, or canonical string), erasing type vars.
 pub fn xa_norm_type_in(typ: Val, stbl: Val, isstypes: Val, tpset: Val, allow_alltp: Val) -> Val {
     let resolved = if stbl.is_none() {
@@ -3355,7 +3425,7 @@ pub fn xa_norm_type_in(typ: Val, stbl: Val, isstypes: Val, tpset: Val, allow_all
         xa_norm_type_in(nth(1, typ), stbl, isstypes, tpset, allow_alltp)
     } else if (al_truthy(&(xa_nt_ntu_p(typ))) || al_truthy(&(xa_nt_ntb_p(typ)))) {
         xa_norm_type_in(nth(1, typ), stbl, isstypes, tpset, allow_alltp)
-    } else if (!(xa_nt_code_of_raw(typ, stbl)).is_none()) {
+    } else if ((!(xa_nt_code_of_raw(typ, stbl)).is_none()) && (xa_norm_own_tparam_p(typ, tpset)).is_none()) {
         xa_nt_norm_code(typ, stbl)
     } else if al_truthy(&(xa_bor_type_p(typ))) {
         xa_norm_type_in(xa_bor_erase(typ), stbl, isstypes, tpset, allow_alltp)
@@ -3382,7 +3452,7 @@ pub fn xa_norm_type_in(typ: Val, stbl: Val, isstypes: Val, tpset: Val, allow_all
     } else if symbolp(typ) {
         let s = string_downcase(typ.to_string());
         if (((!tpset.is_none()) && (!(xa_sb_has_p(s, tpset)).is_none())) ||
-            (al_truthy(&(allow_alltp)) && al_truthy(&(xa_all_tparams_has_p(s, stbl, isstypes))))) {
+            (al_truthy(&(allow_alltp)) && al_truthy(&(xa_all_tparams_type_p(s, stbl, isstypes))))) {
             0
         } else if (al_truthy(&(xa_num_prim_name_p(s))) &&
             ((!(xa_lookup_tdecl_info(s, stbl, isstypes)).is_none()) ||
@@ -3807,19 +3877,19 @@ pub fn xa_typ_builtin_ret_fix(hname: Val, argc: Val) -> Val {
         }
     } else if (argc == 2) {
         if (al_truthy(&(xa_word_pure2_p(hname))) ||
-            al_truthy(&(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u32-be", "ffi-read-u8", "ffi-zeroize!")))) {
+            al_truthy(&(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "bytes-find-html-special", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u32-be", "ffi-read-u8", "ffi-zeroize!")))) {
             1
         } else {
             0
         }
     } else if (argc == 3) {
-        if al_truthy(&(xa_str_in(hname, "string-find", "bytes-find-byte", "bytes-crc32c", "u8-vec-find", "ffi-write-bytes", "bytes-find-json-special", "bytes-skip-json-ws", "ffi-find-json-special", "ffi-skip-json-ws", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec"))) {
+        if al_truthy(&(xa_str_in(hname, "string-find", "bytes-find-byte", "bytes-crc32c", "u8-vec-find", "ffi-write-bytes", "adler32-combine", "bytes-find-json-special", "bytes-skip-json-ws", "ffi-find-json-special", "ffi-skip-json-ws", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec"))) {
             1
         } else {
             0
         }
     } else if (argc == 4) {
-        if al_truthy(&(xa_str_in(hname, "bytes-find-byte-in", "sys-fd-write-bytes", "crc32c-u8-vec", "crc32c-str", "ffi-write-leb128", "ffi-write-zigzag", "ffi-write-i64-dec"))) {
+        if al_truthy(&(xa_str_in(hname, "bytes-find-byte-in", "sys-fd-write-bytes", "crc32c-u8-vec", "crc32c-str", "crc32-ieee-u8-vec", "crc32-ieee-str", "adler32-update", "ffi-write-leb128", "ffi-write-zigzag", "ffi-write-i64-dec"))) {
             1
         } else {
             0
@@ -3933,7 +4003,8 @@ pub fn xa_typ_builtin_ret(hname: Val, argc: Val) -> Val {
                 ((argc == 2) && (hname == "ffi-read-i64-vec")) ||
                 ((argc == 3) &&
                     al_truthy(&(xa_str_in(hname, "i64-vec-set", "fd-mmap-read-i64-vec", "bytes-to-i64-vec")))) ||
-                ((argc == 4) && al_truthy(&(xa_str_in(hname, "i32-vec-hist", "i64-vec-ntt", "i64-vec-pqmul"))))) {
+                ((argc == 4) &&
+                    al_truthy(&(xa_str_in(hname, "i32-vec-hist", "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc"))))) {
                 "i64-vec"
             } else if (((argc == 1) && (hname == "i32-vec-from-list")) ||
                 ((argc == 2) && al_truthy(&(xa_str_in(hname, "i32-vec-make", "i32-vec-add")))) ||
@@ -3947,8 +4018,12 @@ pub fn xa_typ_builtin_ret(hname: Val, argc: Val) -> Val {
             } else if (((argc == 1) && (hname == "u8-vec-from-list")) ||
                 ((argc == 2) &&
                     al_truthy(&(xa_str_in(hname, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes")))) ||
-                ((argc == 3) && al_truthy(&(xa_str_in(hname, "u8-vec-set", "fd-mmap-read-u8")))) ||
-                ((argc == 5) && (hname == "i32-vec-mask-range")) ||
+                ((argc == 3) &&
+                    al_truthy(&(xa_str_in(hname, "u8-vec-set", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56", "fd-mmap-read-u8")))) ||
+                ((argc == 4) && (hname == "u8-vec-fill")) ||
+                ((argc == 5) &&
+                    al_truthy(&(xa_str_in(hname, "i32-vec-mask-range", "u8-vec-copy-str-2d", "u8-vec-copy")))) ||
+                ((argc == 8) && (hname == "u8-vec-blit-2d")) ||
                 ((argc == 6) && (hname == "f64-vec-mask-filter"))) {
                 "u8-vec"
             } else if ((argc == 2) && (hname == "ffi-read-cstr")) {

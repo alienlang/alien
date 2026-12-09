@@ -563,6 +563,12 @@ function xarHelperNames() {
     "al_map_fold",
     "al_vec_get_or",
     "al_list_head_or",
+    "al_f64_fma",
+    "al_f32_fma",
+    "al_f16_widen",
+    "al_f16_narrow",
+    "al_soft_fma",
+    "al_round_f32",
     "al_div",
     "al_mod",
     "al_wrap",
@@ -783,7 +789,7 @@ function xarRenderPrelude(body, lang) {
     );
     const cmt = (al_equal(lang, "py") ? "# " : "// ");
     const code = (al_equal(lang, "py") ? xarPreludePy(used) : (al_equal(lang, "js") ? xarPreludeJs(used, null) : (al_equal(lang, "ts") ? xarPreludeJs(used, true) : xarPreludeRust(used))));
-    return (t15Pre + t21Pre + cmt + "Alien semantics helpers used below\n" + code);
+    return (t15Pre + t21Pre + cmt + "Alien semantics helpers used below\n" + code + xarPjtrFpxPrelude(used, lang));
   }
 }
 
@@ -2174,6 +2180,8 @@ function xarRenderBuiltinExpr(expr, env, stbl, lang) {
     );
     const fn = xarEnvLookupInOpt(hn, env, stbl, lang, null);
     return (fn + "(" + stringJoin(vals, ", ") + ")");
+  } else if (al_truthy(xarFpxBuiltinP(hn))) {
+    return xarPjtrMCallList(xarFpxHelper(hn, n, lang), args, env, stbl, lang);
   } else if (al_equal(hn, "quote")) {
     if (pairp(args)) {
       return xarRenderQuote(head(args), lang);

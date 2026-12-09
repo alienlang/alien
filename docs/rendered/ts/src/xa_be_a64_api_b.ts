@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 167 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 179 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -548,7 +548,7 @@ export function xaBeA64TcoFnOkP(xs: unknown, svM: unknown, hasCand: unknown): un
               ? (
                 (!al_truthy(xaBeA64PeepNoreturnTrapP(tgt)))
                   ? al_or(
-                    xaBeA64PeepRtSvP(tgt),
+                    xaBeA64TcoRtOkP(tgt),
                     () => (al_bool((!(svM === null))) && (al_bool((!(al_eq(svM, true)))) && al_bool(svM.has(tgt))))
                   )
                   : null
@@ -749,7 +749,7 @@ export function xaBeA64TcoRewrite(xs: unknown, svM: unknown, epiM: unknown, acc:
             ? (
               (!al_truthy(xaBeA64PeepNoreturnTrapP(tgt)))
                 ? al_or(
-                  xaBeA64PeepRtSvP(tgt),
+                  xaBeA64TcoRtOkP(tgt),
                   () => (al_bool((!(svM === null))) && (al_bool((!(al_eq(svM, true)))) && al_bool(svM.has(tgt))))
                 )
                 : null
@@ -767,6 +767,19 @@ export function xaBeA64TcoRewrite(xs: unknown, svM: unknown, epiM: unknown, acc:
       return xaBeA64TcoRewrite(tail(xs), svM, epiM, cons(ins, acc));
     }
   }
+}
+
+/**
+ * Runtime helpers the sibling TCO may tail-jump to: single-value allocators (`xa-be-a64-peep-rt-sv-p`) whose only
+ * failure, out of memory, is a fatal exit. Every other helper can raise a catchable error (`vec-ref` out of bounds,
+ * `car` of a non-pair, a non-fixnum `+`), whose backtrace would lose the frame of the function that tail-jumped, the one
+ * whose operation failed; x86-64 keeps that call a call, so both targets print the same frames.
+ */
+export function xaBeA64TcoRtOkP(lbl: unknown): unknown {
+  return (
+    stringp(lbl) &&
+    (al_equal(lbl, "rt_alloc") || (al_equal(lbl, "rt_alloc_slow") || al_equal(lbl, "rt_b_cons")))
+  );
 }
 
 /**
@@ -926,8 +939,9 @@ export function xaBeA64CcswSetupOkP(xs: unknown, d16: unknown, d17: unknown, df:
 
 /**
  * Split a cold block starting right after `(lbl L_cold)` into a cold-block spec:
- * - `(list 'trap lbl setup callee rest-after)` for noreturn trap blocks, or
- * - `(list 'cold lbl setup callee post term-ins uses-fp-p rest-after)` for single cold-call blocks, or nil.
+ * - `(list 'trap lbl setup callee rest-after bl-ins)` for noreturn trap blocks, or
+ * - `(list 'cold lbl setup callee post term-ins uses-fp-p rest-after bl-ins)` for single cold-call blocks, or nil
+ * (`bl-ins` the original call instruction, re-emitted as the same object; `callee` is it while parsing).
  */
 export function xaBeA64CcswParseColdBlk(lbl: unknown, xs: unknown, seenBl: unknown, setupRev: unknown, callee: unknown, postRev: unknown, usesFp: unknown, k: unknown): unknown {
   if (((xs === null) || (k > 26n))) {
@@ -945,14 +959,14 @@ export function xaBeA64CcswParseColdBlk(lbl: unknown, xs: unknown, seenBl: unkno
         pairp(r1) &&
         al_eq(head(head(r1)), sym("brk")))) {
         if (al_truthy(xaBeA64CcswSetupOkP(reverse(setupRev), null, null, null))) {
-          return [sym("trap"), lbl, reverse(setupRev), tgt, tail(r1)];
+          return [sym("trap"), lbl, reverse(setupRev), tgt, tail(r1), ins];
         } else {
           return null;
         }
       } else if (al_truthy(xaBeA64CcswColdCalleeP(tgt))) {
         const setup = reverse(setupRev);
         if (al_truthy(xaBeA64CcswSetupOkP(setup, null, null, null))) {
-          return xaBeA64CcswParseColdBlk(lbl, r1, true, setup, tgt, null, usesFp, al_wrap((k + 1n)));
+          return xaBeA64CcswParseColdBlk(lbl, r1, true, setup, ins, null, usesFp, al_wrap((k + 1n)));
         } else {
           return null;
         }
@@ -960,7 +974,7 @@ export function xaBeA64CcswParseColdBlk(lbl: unknown, xs: unknown, seenBl: unkno
         return null;
       }
     } else if ((al_truthy(seenBl) && al_eq(op, sym("b")) && al_truthy(xaBeA64PeepLocalLblP(nth(1n, ins))))) {
-      return [sym("cold"), lbl, setupRev, callee, reverse(postRev), ins, usesFp, r1];
+      return [sym("cold"), lbl, setupRev, nth(1n, callee), reverse(postRev), ins, usesFp, r1, callee];
     } else if ((al_truthy(seenBl) &&
       al_equal(ins, [sym("mov-rr"), 31n, 29n]) &&
       pairp(r1) &&
@@ -969,7 +983,17 @@ export function xaBeA64CcswParseColdBlk(lbl: unknown, xs: unknown, seenBl: unkno
       (al_eq(head(nth(1n, r1)), sym("ret")) ||
         (al_eq(head(nth(1n, r1)), sym("b")) &&
           (!(al_truthy(xaBeA64PeepLocalLblP(nth(1n, nth(1n, r1)))))))))) {
-      return [sym("cold"), lbl, setupRev, callee, reverse(postRev), nth(1n, r1), usesFp, tail(tail(r1))];
+      return [
+        sym("cold"),
+        lbl,
+        setupRev,
+        nth(1n, callee),
+        reverse(postRev),
+        nth(1n, r1),
+        usesFp,
+        tail(tail(r1)),
+        callee
+      ];
     } else if (al_truthy((() => {
       switch (op) {
         case sym("bl"):
@@ -1452,13 +1476,26 @@ export function xaBeA64CcswEmitBridgeA(cb: unknown, fr: unknown, csGc: unknown, 
   const __th_1 = ((nNil > 0n) ? xaBeA64CcswEmitNils(nNil, tail(gcPr), cons([sym("movz"), 16n, 7n, 0n], a2)) : a2);
   const __th_2 = xaBeA64CcswEmitSaves(rawSaves, __th_1);
   const __th_3 = xaBeA64CcswSubstList(setup, remapM, __th_2);
-  const __th_4 = cons([sym("bl"), callee], __th_3);
+  const __th_4 = cons(xaBeA64CcswBl(cb, 8n), __th_3);
   const __th_5 = xaBeA64CcswEmitLoads(gcSaves, __th_4);
   const __th_6 = xaBeA64CcswEmitLoads(rawSaves, __th_5);
   const __th_7 = xaBeA64CcswSubstList(post, remapM, __th_6);
   const __th_8 = cons([sym("mov-rr"), 31n, 29n], __th_7);
   const __th_9 = cons([sym("ldp-post"), 29n, 30n, 31n, 2n], __th_8);
   return cons(term, __th_9);
+}
+
+/**
+ * The call instruction of cold-block spec `cb`: its original object (element `k`) when kept, else a fresh
+ * `bl callee` (the dump evidence binds calls by object identity).
+ */
+export function xaBeA64CcswBl(cb: unknown, k: unknown): unknown {
+  const o = ((xaListLen(cb) > k) ? nth(k, cb) : null);
+  if (pairp(o)) {
+    return o;
+  } else {
+    return [sym("bl"), nth(3n, cb)];
+  }
 }
 
 /** Emit all partitioned hot items and cold bridges onto reversed accumulator `acc`. */
@@ -1473,7 +1510,7 @@ export function xaBeA64CcswEmitItems(items: unknown, fr: unknown, pro: unknown, 
       const a1 = cons(
         [sym("brk"), 0n],
         cons(
-          [sym("bl"), nth(3n, it)],
+          xaBeA64CcswBl(it, 5n),
           cons([sym("mov-rr"), 29n, 31n], cons([sym("stp-pre"), 29n, 30n, 31n, -2n], a0))
         )
       );
@@ -1482,7 +1519,7 @@ export function xaBeA64CcswEmitItems(items: unknown, fr: unknown, pro: unknown, 
       if (al_truthy(anyFp)) {
         const a0 = xaRevPrepend(pro, cons([sym("lbl"), nth(1n, it)], acc));
         const a1 = xaRevPrepend(nth(2n, it), a0);
-        const a2 = cons([sym("bl"), nth(3n, it)], a1);
+        const a2 = cons(xaBeA64CcswBl(it, 8n), a1);
         const a3 = xaRevPrepend(nth(4n, it), a2);
         const a4 = cons(nth(5n, it), cons([sym("ldp-post"), 29n, 30n, 31n, 2n], cons([sym("mov-rr"), 31n, 29n], a3)));
         return xaBeA64CcswEmitItems(tail(items), fr, pro, anyFp, csGc, csRaw, remapM, coldLiveM, a4);
@@ -1824,7 +1861,7 @@ export function xaBeA64FindSharedEpi(ord: unknown, blks: unknown, rets: unknown,
 }
 
 /** Emit one function's prologue, entry parameter setup, lowered blocks, shared cold epilogue, and cold stubs. */
-export function xaBeA64EmitFnBodyEx(airLFn: unknown, raRes: unknown, locMap: unknown, vmap: unknown, fr: unknown, target: unknown, cloSelfVids: unknown, fnLblMap: unknown, dataMap: unknown, blkLblMap: unknown, bmap: unknown, useCntM: unknown, bjoinM: unknown, emitOrd: unknown, hasSwP: unknown, cmod1: unknown): unknown {
+export function xaBeA64EmitFnBodyEx(airLFn: unknown, raRes: unknown, locMap: unknown, vmap: unknown, fr: unknown, target: unknown, cloSelfVids: unknown, fnLblMap: unknown, dataMap: unknown, blkLblMap: unknown, bmap: unknown, useCntM: unknown, bjoinM: unknown, emitOrd: unknown, hasSwP: unknown, cmod1: unknown, evP: unknown): unknown {
   const fname = xaAirFnName(airLFn);
   const fnLbl = xaBeA64FnLbl(fname, fnLblMap);
   const fattrs = xaAirFnAttrs(airLFn);
@@ -1862,19 +1899,21 @@ export function xaBeA64EmitFnBodyEx(airLFn: unknown, raRes: unknown, locMap: unk
     head(jres),
     epiInfo,
     cmod1,
-    noTcP
+    noTcP,
+    evP
   ];
   const st0 = [null, null, tail(epiR)];
   const st1 = xaBeA64EmitPrologueOpts(fnLbl, entryAliases, noguardP, fr, st0);
   const st2 = xaBeA64EmitEntryParams(airLFn, raRes, locMap, vmap, fr, target, cloSelfVids, st1);
   const st3 = xaBeA64LowerBlksLoop(emitOrd, airLFn, ctx, st2);
-  const irList = xaRevPrepend(nth(0n, st3), reverse(nth(1n, st3)));
+  const cold = reverse(nth(1n, st3));
+  const irList = xaRevPrepend(nth(0n, st3), (al_truthy(evP) ? cons([sym("air-mark"), sym("cold")], cold) : cold));
   return cons(irList, nth(2n, st3));
 }
 
 /** Emit one function's lowered AArch64 IR using default switch and bool-join settings. */
 export function xaBeA64EmitFnBody(airLFn: unknown, raRes: unknown, locMap: unknown, vmap: unknown, fr: unknown, target: unknown, cloSelfVids: unknown, fnLblMap: unknown, dataMap: unknown, blkLblMap: unknown, bmap: unknown, useCntM: unknown, emitOrd: unknown, cmod1: unknown): unknown {
-  return xaBeA64EmitFnBodyEx(airLFn, raRes, locMap, vmap, fr, target, cloSelfVids, fnLblMap, dataMap, blkLblMap, bmap, useCntM, null, emitOrd, true, cmod1);
+  return xaBeA64EmitFnBodyEx(airLFn, raRes, locMap, vmap, fr, target, cloSelfVids, fnLblMap, dataMap, blkLblMap, bmap, useCntM, null, emitOrd, true, cmod1, null);
 }
 
 /** Scan one AIR-L function's block terminators to check single-value return eligibility, returning `(cons ok-p tail-dep-lbls)`. */
@@ -2668,8 +2707,10 @@ function xaBeA64IpraInsMask(ins: unknown, own: unknown, lblM: unknown): unknown 
     case sym("dmb-osh"):
     case sym("dmb-oshld"):
     case sym("dsb-ish"):
+    case sym("dsb-ishst"):
     case sym("dsb-sy"):
     case sym("isb"):
+    case sym("wfi"):
     case sym("yield"):
     case sym("clrex"):
     case sym("cmp-r"):
@@ -2803,6 +2844,7 @@ function xaBeA64IpraInsMask(ins: unknown, own: unknown, lblM: unknown): unknown 
     case sym("msub"):
     case sym("sdiv"):
     case sym("udiv"):
+    case sym("udiv32"):
     case sym("lslv"):
     case sym("lsrv"):
     case sym("asrv"):
@@ -4004,14 +4046,192 @@ function xaBeA64PostPeep(ir: unknown, callUseM: unknown, singleRetP: unknown): u
   }
 }
 
+/** Recover the ordered vector inputs of one scalarized fused-subtract lane. None of the erased SSA names may escape. */
+// local
+function xaBeA64FmlsLane(is: unknown, i: unknown, k: unknown, ety: unknown, dst: unknown, off: unknown, uses: unknown): unknown {
+  const ia = al_vec_ref(is, i);
+  const ib = al_vec_ref(is, al_wrap((i + 1n)));
+  const ic = al_vec_ref(is, al_wrap((i + 2n)));
+  const f = al_vec_ref(is, al_wrap((i + 3n)));
+  const st = al_vec_ref(is, al_wrap((i + 4n)));
+  const a = xaBeA64FmlsExtract(ia, k, ety, uses);
+  const b = xaBeA64FmlsExtract(ib, k, ety, uses);
+  const c = xaBeA64FmlsExtract(ic, k, ety, uses);
+  const sd = xaBeA64FmlsSingleDst(f, ety, uses);
+  const delta = al_wrap((k * (al_equal(ety, "f64") ? 8n : 4n)));
+  if ((al_truthy(a) &&
+    al_truthy(b) &&
+    al_truthy(c) &&
+    al_truthy(sd) &&
+    al_equal(xaAirInstOp(f), "l.fmsub") &&
+    al_equal(xaAirInstArgs(f), [tail(a), tail(b), tail(c)]) &&
+    al_equal(xaAirInstOp(st), "l.storex") &&
+    (xaAirInstAttrs(st) === null) &&
+    al_equal(xaAirInstArgs(st), [[sym("imm-type"), ety], dst, off, [sym("imm-i"), 1n], [sym("imm-i"), delta], sd]))) {
+    return [head(a), head(b), head(c)];
+  } else {
+    return null;
+  }
+}
+
+/** Match one scalar destination consumed exactly once, so deleting or retyping it cannot affect another use. */
+// local
+function xaBeA64FmlsSingleDst(ins: unknown, ety: unknown, uses: unknown): unknown {
+  const ds = xaAirInstDsts(ins);
+  const nm = xaAirVDstName(head(ds));
+  if ((pairp(ds) &&
+    (tail(ds) === null) &&
+    al_equal(xaAirVDstType(head(ds)), ety) &&
+    al_equal((uses.get(nm) ?? null), 1n))) {
+    return [sym("var"), nm];
+  } else {
+    return null;
+  }
+}
+
+/** Match a lane extraction precisely; using bitcasts or a different lane number is not equivalent. */
+// local
+function xaBeA64FmlsExtract(ins: unknown, k: unknown, ety: unknown, uses: unknown): unknown {
+  if (al_equal(xaAirInstOp(ins), "v.extract")) {
+    const as = xaAirInstArgs(ins);
+    const v = nth(1n, as);
+    const d = xaBeA64FmlsSingleDst(ins, ety, uses);
+    if ((al_truthy(d) &&
+      al_eq(xaAirVOpTag(v), sym("var")) &&
+      al_equal(as, [[sym("imm-type"), ety], v, [sym("imm-i"), k]]))) {
+      return cons(v, d);
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Require the same ordered inputs, base and offset for all contiguous lane stores. */
+// local
+function xaBeA64FmlsLanesP(is: unknown, i: unknown, k: unknown, n: unknown, ety: unknown, dst: unknown, off: unknown, uses: unknown, args: unknown): unknown {
+  return (
+    (k === n)
+      ? true
+      : (
+        al_equal(xaBeA64FmlsLane(is, i, k, ety, dst, off, uses), args)
+          ? xaBeA64FmlsLanesP(is, al_wrap((i + 5n)), al_wrap((k + 1n)), n, ety, dst, off, uses, args)
+          : null
+      )
+  );
+}
+
+/** Keep the portable AIR scalarized. AArch64 can combine exactly 16 bytes into FMLS + STR Q on an Alien vector. */
+// local
+function xaBeA64FmlsGroup(is: unknown, i: unknown, vt: unknown, uses: unknown): unknown {
+  const f = al_vec_ref(is, al_wrap((i + 3n)));
+  const st = al_vec_ref(is, al_wrap((i + 4n)));
+  const sa = xaAirInstArgs(st);
+  const ety = xaAirVDstType(head(xaAirInstDsts(f)));
+  const n = (al_equal(ety, "f64") ? 2n : (al_equal(ety, "f32") ? 4n : 0n));
+  const ty = [sym("vec"), ety, n];
+  const dst = nth(1n, sa);
+  const off = nth(2n, sa);
+  const as = (
+    ((n > 0n) &&
+      (al_wrap((i + al_wrap((n * 5n)))) <= al_len(is)) &&
+      al_truthy(xaAirVTypeIsP(xaAirVOpType(dst, vt), "val")) &&
+      al_truthy(xaAirVTypeIsP(xaAirVOpType(off, vt), "i64")))
+      ? xaBeA64FmlsLane(is, i, 0n, ety, dst, off, uses)
+      : null
+  );
+  if ((al_truthy(as) &&
+    al_truthy(xaAirTypeEqP(xaAirVOpType(nth(0n, as), vt), ty)) &&
+    al_truthy(xaAirTypeEqP(xaAirVOpType(nth(1n, as), vt), ty)) &&
+    al_truthy(xaAirTypeEqP(xaAirVOpType(nth(2n, as), vt), ty)) &&
+    al_truthy(xaBeA64FmlsLanesP(is, al_wrap((i + 5n)), 1n, n, ety, dst, off, uses, as)))) {
+    const nm = xaAirVDstName(head(xaAirInstDsts(f)));
+    const op = xaAirMkInst([[nm, ty]], "v.a64.fmls", as, null, xaAirInstSrc(f), null);
+    const ss = xaAirMkInst(null, "v.store", [[sym("imm-type"), ty], dst, off, [sym("var"), nm]], null, null, null);
+    return [al_wrap((n * 5n)), op, ss];
+  } else {
+    return null;
+  }
+}
+
+/** Cheap prefilter for the first lane; exact validation happens before the backend changes any instruction. */
+// local
+function xaBeA64FmlsCandidateP(is: unknown, i: unknown): unknown {
+  return (
+    al_bool((al_wrap((i + 10n)) <= al_len(is))) &&
+    (
+      al_equal(xaAirInstOp(al_vec_ref(is, i)), "v.extract") &&
+      al_equal(xaAirInstOp(al_vec_ref(is, al_wrap((i + 3n)))), "l.fmsub")
+    )
+  );
+}
+
+/** Rebuild only changed blocks, and compute function-wide use counts lazily on the first candidate. */
+// local
+function xaBeA64FmlsWalk(bs: unknown, b: unknown, i: unknown, vt: unknown, uses: unknown, changed: unknown): unknown {
+  if ((b === al_len(bs))) {
+    if (al_truthy(changed)) {
+      return bs;
+    } else {
+      return null;
+    }
+  } else {
+    const blk = al_vec_ref(bs, b);
+    const is = xaAirBlkInsts(blk);
+    if ((i === al_len(is))) {
+      return xaBeA64FmlsWalk(bs, al_wrap((b + 1n)), 0n, vt, uses, changed);
+    } else if ((!(al_truthy(xaBeA64FmlsCandidateP(is, i))))) {
+      return xaBeA64FmlsWalk(bs, b, al_wrap((i + 1n)), vt, uses, changed);
+    } else {
+      const um = (al_truthy(uses) ? uses : xaAirOptCountUsesBlks(bs, 0n, al_len(bs), new Map()));
+      const r = xaBeA64FmlsGroup(is, i, vt, um);
+      if ((r === null)) {
+        return xaBeA64FmlsWalk(bs, b, al_wrap((i + 1n)), vt, um, changed);
+      } else {
+        const out = xaBeA64FmlsReplace(is, i, r);
+        const bb = xaAirMkBlk(b, xaAirBlkName(blk), xaAirBlkParams(blk), out, xaAirBlkTerm(blk), xaAirBlkAttrs(blk));
+        return xaBeA64FmlsWalk(vecSet(bs, b, bb), b, al_wrap((i + 2n)), vt, um, true);
+      }
+    }
+  }
+}
+
+/** Replace the verified run and retain the surrounding instruction order. */
+// local
+function xaBeA64FmlsReplace(is: unknown, i: unknown, r: unknown): unknown {
+  return xaAirListToVec(
+    xaRevPrepend(
+      xaAirOptVecToRevList(is, 0n, i, null),
+      cons(
+        nth(1n, r),
+        cons(nth(2n, r), reverse(xaAirOptVecToRevList(is, al_wrap((i + head(r))), al_len(is), null)))
+      )
+    )
+  );
+}
+
+/** Run the combine before allocation so all three packed inputs and any spilled result get correct live ranges. */
+// local
+function xaBeA64FmlsCombine(fn: unknown): unknown {
+  const bs = xaAirFnBlocks(fn);
+  const out = xaBeA64FmlsWalk(bs, 0n, 0n, xaAirFnValtbl(fn), null, null);
+  if (al_truthy(out)) {
+    return xaAirOptRebuildFnBi(fn, out, xaAirFnBlkidx(fn));
+  } else {
+    return fn;
+  }
+}
+
 /**
  * MIR build plus allocation `(air-fn mir-res ra-res)` with optional NHR non-safepoint map and AArch64 IPRA leaf clobbers,
- * after the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
+ * after every dual-width AVX2 select is sent to its 128-bit arm (xa-air-opt-lv-avx2-strip-fn: AArch64 has no 256-bit
+ * vectors) and the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
  */
-export function xaBeA64RaRematNhrIpra(airFn00: unknown, fastRaP: unknown, checkP: unknown, target: unknown, fnLblMap: unknown, nhrM: unknown, ipraM: unknown): unknown {
-  const airFn0 = xaAirLR1wFn(airFn00);
+export function xaBeA64RaRematNhrIpra(airFn00: unknown, fastRaP: unknown, checkP: unknown, target: unknown, fnLblMap: unknown, nhrM: unknown, ipraM: unknown, cspOn: unknown): unknown {
+  const airFn0 = xaBeA64FmlsCombine(xaAirLR1wFn(xaAirOptLvAvx2StripFn(airFn00)));
   const airFn = (al_truthy(fastRaP) ? airFn0 : xaAirRaRematPresplit(airFn0, target));
-  const mir0 = xaBeA64IpraApply(xaBeA64BuildMirWithScanNhr(airFn, target, fnLblMap, nhrM), airFn, ipraM);
+  const mir0 = xaBeA64IpraApply(xaBeA64BuildMirWithScanNhrCsp(airFn, target, fnLblMap, nhrM, cspOn), airFn, ipraM);
   const ra0 = (
     al_truthy(fastRaP)
       ? xaAirRaAllocateFastOpts(nth(0n, mir0), target, checkP)
@@ -4021,7 +4241,7 @@ export function xaBeA64RaRematNhrIpra(airFn00: unknown, fastRaP: unknown, checkP
   if ((fn1 === null)) {
     return [airFn, mir0, ra0];
   } else {
-    const mir1 = xaBeA64IpraApply(xaBeA64BuildMirWithScanNhr(fn1, target, fnLblMap, nhrM), fn1, ipraM);
+    const mir1 = xaBeA64IpraApply(xaBeA64BuildMirWithScanNhrCsp(fn1, target, fnLblMap, nhrM, cspOn), fn1, ipraM);
     const ra1 = xaAirRaAllocateOpts(nth(0n, mir1), target, checkP);
     if (al_truthy(xaAirRaRematBetterP(ra0, ra1))) {
       return [fn1, mir1, ra1];
@@ -4033,12 +4253,12 @@ export function xaBeA64RaRematNhrIpra(airFn00: unknown, fastRaP: unknown, checkP
 
 /** `xa-be-a64-ra-remat` lowering direct calls to members of the NHR callee map `nhr-m` as non-safepoint calls. */
 export function xaBeA64RaRematNhr(airFn0: unknown, fastRaP: unknown, checkP: unknown, target: unknown, fnLblMap: unknown, nhrM: unknown): unknown {
-  return xaBeA64RaRematNhrIpra(airFn0, fastRaP, checkP, target, fnLblMap, nhrM, null);
+  return xaBeA64RaRematNhrIpra(airFn0, fastRaP, checkP, target, fnLblMap, nhrM, null, true);
 }
 
 /** MIR build plus allocation `(air-fn mir-res ra-res)` with optional AArch64 IPRA narrowed leaf call clobbers. */
 export function xaBeA64RaRematIpra(airFn0: unknown, fastRaP: unknown, checkP: unknown, target: unknown, fnLblMap: unknown, ipraM: unknown): unknown {
-  return xaBeA64RaRematNhrIpra(airFn0, fastRaP, checkP, target, fnLblMap, null, ipraM);
+  return xaBeA64RaRematNhrIpra(airFn0, fastRaP, checkP, target, fnLblMap, null, ipraM, true);
 }
 
 /**
@@ -4079,11 +4299,44 @@ export function xaBeA64RematSelftest(): unknown {
 
 /** `xa-be-a64-compile-fn-with-tgt-sv` with no-heap-regs facts `nhr` and optional module IPRA state `ipra`. */
 export function xaBeA64CompileFnWithTgtSvNhrIpra(airLFn0: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, fastRaP: unknown, checkP: unknown, target: unknown, svM: unknown, nhr: unknown, ipra: unknown): unknown {
-  if (al_truthy(xaAirVHasAttrP(xaAirFnAttrs(airLFn0), "a64-aead-hw"))) {
+  const fattrs = xaAirFnAttrs(airLFn0);
+  if (al_truthy(xaAirVHasAttrP(fattrs, "a64-aead-hw"))) {
     const fname = xaAirFnName(airLFn0);
     return xaAirOk([xaA64AeadLeafIr(fname, xaBeA64FnLbl(fname, fnLblMap)), cmod, [0n, 0n, 0n, sym("fast")]]);
+  } else if (al_truthy(xaAirVHasAttrP(fattrs, "a64-media-hw"))) {
+    const fname = xaAirFnName(airLFn0);
+    return xaAirOk([xaA64MediaLeafIr(fname, xaBeA64FnLbl(fname, fnLblMap)), cmod, [0n, 0n, 0n, sym("fast")]]);
+  } else if ((al_truthy(xaAirVHasAttrP(fattrs, "hw-sha1")) &&
+    al_truthy(xaAirVHasAttrP(fattrs, "noguard")) &&
+    al_equal(xaAirFnName(airLFn0), "rt_sha1_blocks_shani"))) {
+    return xaAirOk([xaA64Sha1HwIr(xaBeA64FnLbl("rt_sha1_blocks_shani", fnLblMap)), cmod, [0n, 0n, 0n, sym("fast")]]);
   } else {
-    return xaBeA64CompileAirFnSvIpra(airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nhr, ipra);
+    return xaBeA64CompileAirFnSvIpra(airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nhr, ipra, null);
+  }
+}
+
+/**
+ * Dump-evidence compile of one AIR-L function (checked, no IPRA): the payload of xa-be-a64-compile-fn-with-tgt-sv-nhr
+ * extended with the entry's ` (ev 1 ...)` text bound to the compiled AIR-L function (xa-be-a64-csp-bind-ev) and that
+ * function itself, which the dump prints as its AIR-L.
+ */
+export function xaBeA64CompileFnEv(airLFn0: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, target: unknown, svM: unknown, nhr: unknown): unknown {
+  const fattrs = xaAirFnAttrs(airLFn0);
+  if (al_truthy(xaAirVHasAttrP(fattrs, "a64-aead-hw"))) {
+    const fname = xaAirFnName(airLFn0);
+    const ir = xaA64AeadLeafIr(fname, xaBeA64FnLbl(fname, fnLblMap));
+    return xaAirOk([ir, cmod, [0n, 0n, 0n, sym("fast")], xaBeA64MirDumpEv(airLFn0, ir), airLFn0]);
+  } else if (al_truthy(xaAirVHasAttrP(fattrs, "a64-media-hw"))) {
+    const fname = xaAirFnName(airLFn0);
+    const ir = xaA64MediaLeafIr(fname, xaBeA64FnLbl(fname, fnLblMap));
+    return xaAirOk([ir, cmod, [0n, 0n, 0n, sym("fast")], xaBeA64MirDumpEv(airLFn0, ir), airLFn0]);
+  } else if ((al_truthy(xaAirVHasAttrP(fattrs, "hw-sha1")) &&
+    al_truthy(xaAirVHasAttrP(fattrs, "noguard")) &&
+    al_equal(xaAirFnName(airLFn0), "rt_sha1_blocks_shani"))) {
+    const ir = xaA64Sha1HwIr(xaBeA64FnLbl("rt_sha1_blocks_shani", fnLblMap));
+    return xaAirOk([ir, cmod, [0n, 0n, 0n, sym("fast")], xaBeA64MirDumpEv(airLFn0, ir), airLFn0]);
+  } else {
+    return xaBeA64CompileAirFnSvIpra(airLFn0, fnLblMap, dataMap, cmod, null, true, target, svM, nhr, null, true);
   }
 }
 
@@ -4099,10 +4352,11 @@ export function xaBeA64CompileFnWithTgtIpra(airLFn0: unknown, fnLblMap: unknown,
 
 /** Compile one AIR-L function body to peephole-optimized AArch64 IR with resolved NHR call facts `nhr` and optional IPRA state. */
 // local
-function xaBeA64CompileAirFnSvIpra(airLFn0: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, fastRaP: unknown, checkP: unknown, target: unknown, svM: unknown, nhr: unknown, ipra: unknown): unknown {
+function xaBeA64CompileAirFnSvIpra(airLFn0: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, fastRaP: unknown, checkP: unknown, target: unknown, svM: unknown, nhr: unknown, ipra: unknown, evP: unknown): unknown {
+  const airLFn0b = (al_truthy(fastRaP) ? airLFn0 : xaBeA64HoistLoopConsts(airLFn0));
   const ipraM = ((ipra === null) ? null : al_vec_ref(ipra, 1n));
   const ipraLblM = ((ipra === null) ? null : al_vec_ref(ipra, 2n));
-  const rm = xaBeA64RaRematNhrIpra(airLFn0, fastRaP, checkP, target, fnLblMap, xaBeA64NhrResolve(nhr, airLFn0, cmod, fastRaP), ipraM);
+  const rm = xaBeA64RaRematNhrIpra(airLFn0b, fastRaP, checkP, target, fnLblMap, xaBeA64NhrResolve(nhr, airLFn0b, cmod, fastRaP), ipraM, xaBeA64CspModeOkP(cmod, fastRaP, fnLblMap));
   const airLFn = nth(0n, rm);
   const mirRes = nth(1n, rm);
   const mfn = nth(0n, mirRes);
@@ -4133,30 +4387,43 @@ function xaBeA64CompileAirFnSvIpra(airLFn0: unknown, fnLblMap: unknown, dataMap:
     const emitOrd0 = xaBeA64PartitionColdOrderEx(xaAirRaResOrder(raRes), blks, bjoinM, null, null);
     const emitOrd = head(xaAirOptLoopLayout(emitOrd0, blks, bmap, null, null));
     const fr0 = xaBeA64BuildFrameWithScan(airLFn, mfn, raRes, nth(2n, mirRes), fscan, null);
-    const em0 = xaBeA64EmitFnBodyEx(airLFn, raRes, locMap, vmap, fr0, target, cloSelfVids, fnLblMap, dataMap, blkLblMap, bmap, useCntM, bjoinM, emitOrd, hasSw, cmod1);
+    const em0r = xaBeA64EmitFnBodyEx(airLFn, raRes, locMap, vmap, fr0, target, cloSelfVids, fnLblMap, dataMap, blkLblMap, bmap, useCntM, bjoinM, emitOrd, hasSw, cmod1, evP);
+    const em0 = xaBeA64EvStripEm(evP, em0r);
     const needRetry = (al_truthy(xaBeA64FrFramelessP(fr0)) ? xaBeA64IrUsesNegFpP(head(em0)) : null);
     const fr = (
       al_truthy(needRetry)
         ? xaBeA64BuildFrameWithScan(airLFn, mfn, raRes, nth(2n, mirRes), fscan, true)
         : fr0
     );
-    const em = (
+    const emr = (
       al_truthy(needRetry)
-        ? xaBeA64EmitFnBodyEx(airLFn, raRes, locMap, vmap, fr, target, cloSelfVids, fnLblMap, dataMap, blkLblMap, bmap, useCntM, bjoinM, emitOrd, hasSw, cmod1)
-        : em0
+        ? xaBeA64EmitFnBodyEx(airLFn, raRes, locMap, vmap, fr, target, cloSelfVids, fnLblMap, dataMap, blkLblMap, bmap, useCntM, bjoinM, emitOrd, hasSw, cmod1, evP)
+        : em0r
     );
+    const em = (al_truthy(needRetry) ? xaBeA64EvStripEm(evP, emr) : em0);
     const safeSlotMin = (al_truthy(hasFp) ? 0n : ((xaBeA64FrAllocaBase(fr) < 0n) ? xaBeA64FrTmp3(fr) : -1000000000n));
-    const irPeep = xaBeA64PeepholeCoreSv(xaBeA64PeepPre(head(em)), safeSlotMin, hasSw, callUseM, svM);
-    const irTco = xaBeA64PeepSiblingTco(irPeep, fr, hasFp, svM);
-    const irRcs = xaBeA64RemapCalleeSaved(irTco, fr, cloSelfVids, hasFp, callUseM);
-    const irDss = xaBeA64DeadSlotStores(irRcs, fr, safeSlotMin, hasFp);
+    const isrP = xaAirVHasAttrP(xaAirFnAttrs(airLFn), "isr");
+    const irPre = (al_truthy(isrP) ? head(em) : xaBeA64PeepPre(head(em)));
+    const irPeep = (al_truthy(isrP) ? irPre : xaBeA64PeepholeCoreSv(irPre, safeSlotMin, hasSw, callUseM, svM));
+    const irTco = (al_truthy(isrP) ? irPeep : xaBeA64PeepSiblingTco(irPeep, fr, hasFp, svM));
+    const irRcs = (al_truthy(isrP) ? irTco : xaBeA64RemapCalleeSaved(irTco, fr, cloSelfVids, hasFp, callUseM));
+    const irDss = (al_truthy(isrP) ? irRcs : xaBeA64DeadSlotStores(irRcs, fr, safeSlotMin, hasFp));
     const irTrim = xaBeA64TrimFrame(irDss, fr);
-    const irCcsw = xaBeA64ColdCallSw(irTrim, fr, cloSelfVids, hasFp, callUseM, tail(em));
-    const swRes = xaBeA64ShrinkWrap(irCcsw, fr, noguardP, hasFp, tail(em));
+    const irCcsw = (
+      al_truthy(isrP)
+        ? irTrim
+        : xaBeA64ColdCallSw(irTrim, fr, cloSelfVids, hasFp, callUseM, tail(em))
+    );
+    const swRes = (
+      al_truthy(isrP)
+        ? cons(irCcsw, tail(em))
+        : xaBeA64ShrinkWrap(irCcsw, fr, noguardP, hasFp, tail(em))
+    );
     const irScm = xaBeA64PeepSinkColdMov(head(swRes));
     const irThr = xaBeA64PeepThreadJmpsLate(irScm);
     const hasVol = xaBeA64FnHasVolP(blks, 0n, nblks);
-    const irPair = xaBeA64PeepPairLdstEx(xaBeA64PeepPost(irThr), null, hasVol);
+    const irPost = xaBeA64PeepPost(irThr);
+    const irPair = xaBeA64PeepPairLdstEx(irPost, null, hasVol);
     const irRelo = xaBeA64PeepFinalReloads(irPair, safeSlotMin, null);
     const noTcP = xaAirVHasAttrP(xaAirFnAttrs(airLFn), "no-tc");
     const singleRetP = (
@@ -4164,11 +4431,15 @@ function xaBeA64CompileAirFnSvIpra(airLFn0: unknown, fnLblMap: unknown, dataMap:
         ? ((xaListLen(xaAirFnRets(airLFn)) <= 1n) ? xaBeA64NoMvFwdBlksP(blks, 0n, nblks) : null)
         : null
     );
-    const irPp = xaBeA64PostPeep(irRelo, callUseM, singleRetP);
+    const irPp = (al_truthy(isrP) ? irRelo : xaBeA64PostPeep(irRelo, callUseM, singleRetP));
     const newCmod = tail(swRes);
     const nGcSlots = xaBeA64FrNTot(fr);
     const totBytes = xaBeA64FrTotBelow(fr);
-    const irList = xaBeA64CompactRawFrame(irPp, noTcP, noguardP, xaBeA64FrCountedP(fr), hasFp, ipraLblM);
+    const irList = (
+      al_truthy(isrP)
+        ? irPp
+        : xaBeA64CompactRawFrame(irPp, noTcP, noguardP, xaBeA64FrCountedP(fr), hasFp, ipraLblM)
+    );
     const minGuard = (al_truthy(xaBeA64FrFramelessP(fr)) ? 0n : al_wrap((totBytes + 16n)));
     const chk = (
       al_truthy(checkP)
@@ -4178,7 +4449,50 @@ function xaBeA64CompileAirFnSvIpra(airLFn0: unknown, fnLblMap: unknown, dataMap:
     if ((head(chk) === null)) {
       return xaAirErr(("Post-emission A64 IR check failed in " + (fname + (": " + xaBeA64JoinErrs(tail(chk))))));
     } else {
-      return xaAirOk([irList, newCmod, [nVregs, nGcSlots, totBytes, xaAirRaResMode(raRes)]]);
+      return xaAirOk(
+        xaBeA64EvPayload(
+          evP,
+          irList,
+          newCmod,
+          [nVregs, nGcSlots, totBytes, xaAirRaResMode(raRes)],
+          [
+            airLFn,
+            mfn,
+            raRes,
+            emitOrd,
+            fnLblMap,
+            head(emr),
+            head(em),
+            vmap,
+            locMap,
+            blkLblMap,
+            xaBeA64OwnChain(
+              evP,
+              (al_truthy(evP) ? tail(xaBeA64EvSplit(head(emr), -1n, -1n, null, null, null, null)) : null),
+              [
+                head(em),
+                irPre,
+                irPeep,
+                irTco,
+                irRcs,
+                irDss,
+                irTrim,
+                irCcsw,
+                head(swRes),
+                irScm,
+                irThr,
+                irPost,
+                irPair,
+                irRelo,
+                irPp,
+                irList
+              ]
+            ),
+            null,
+            fr
+          ]
+        )
+      );
     }
   }
 }
@@ -4744,58 +5058,61 @@ export function xaBeA64AstSvBuiltinP(bn: unknown): unknown {
                                                                                                                                         (
                                                                                                                                           al_equal(bn, "bytes-find-byte") ||
                                                                                                                                           (
-                                                                                                                                            al_equal(bn, "str-range-to-sym") ||
+                                                                                                                                            al_equal(bn, "bytes-find-html-special") ||
                                                                                                                                             (
-                                                                                                                                              al_equal(bn, "str-range-to-str") ||
+                                                                                                                                              al_equal(bn, "str-range-to-sym") ||
                                                                                                                                               (
-                                                                                                                                                al_equal(bn, "slice") ||
+                                                                                                                                                al_equal(bn, "str-range-to-str") ||
                                                                                                                                                 (
-                                                                                                                                                  al_equal(bn, "vec-ref") ||
+                                                                                                                                                  al_equal(bn, "slice") ||
                                                                                                                                                   (
-                                                                                                                                                    al_equal(bn, "vec-len") ||
+                                                                                                                                                    al_equal(bn, "vec-ref") ||
                                                                                                                                                     (
-                                                                                                                                                      al_equal(bn, "map") ||
+                                                                                                                                                      al_equal(bn, "vec-len") ||
                                                                                                                                                       (
-                                                                                                                                                        al_equal(bn, "make-map") ||
+                                                                                                                                                        al_equal(bn, "map") ||
                                                                                                                                                         (
-                                                                                                                                                          al_equal(bn, "map-get") ||
+                                                                                                                                                          al_equal(bn, "make-map") ||
                                                                                                                                                           (
-                                                                                                                                                            al_equal(bn, "map-put") ||
+                                                                                                                                                            al_equal(bn, "map-get") ||
                                                                                                                                                             (
-                                                                                                                                                              al_equal(bn, "map-get-or") ||
+                                                                                                                                                              al_equal(bn, "map-put") ||
                                                                                                                                                               (
-                                                                                                                                                                al_equal(bn, "map-has") ||
+                                                                                                                                                                al_equal(bn, "map-get-or") ||
                                                                                                                                                                 (
-                                                                                                                                                                  al_equal(bn, "map-del") ||
+                                                                                                                                                                  al_equal(bn, "map-has") ||
                                                                                                                                                                   (
-                                                                                                                                                                    al_equal(bn, "map-keys") ||
+                                                                                                                                                                    al_equal(bn, "map-del") ||
                                                                                                                                                                     (
-                                                                                                                                                                      al_equal(bn, "map-len") ||
+                                                                                                                                                                      al_equal(bn, "map-keys") ||
                                                                                                                                                                       (
-                                                                                                                                                                        al_equal(bn, "int") ||
+                                                                                                                                                                        al_equal(bn, "map-len") ||
                                                                                                                                                                         (
-                                                                                                                                                                          al_equal(bn, "str") ||
+                                                                                                                                                                          al_equal(bn, "int") ||
                                                                                                                                                                           (
-                                                                                                                                                                            al_equal(bn, "sym") ||
+                                                                                                                                                                            al_equal(bn, "str") ||
                                                                                                                                                                             (
-                                                                                                                                                                              al_equal(bn, "format-sexp") ||
+                                                                                                                                                                              al_equal(bn, "sym") ||
                                                                                                                                                                               (
-                                                                                                                                                                                al_equal(bn, "string-to-symbol") ||
+                                                                                                                                                                                al_equal(bn, "format-sexp") ||
                                                                                                                                                                                 (
-                                                                                                                                                                                  al_equal(bn, "symbol-to-string") ||
+                                                                                                                                                                                  al_equal(bn, "string-to-symbol") ||
                                                                                                                                                                                   (
-                                                                                                                                                                                    al_equal(bn, "string-to-number") ||
+                                                                                                                                                                                    al_equal(bn, "symbol-to-string") ||
                                                                                                                                                                                     (
-                                                                                                                                                                                      al_equal(bn, "number-to-string") ||
+                                                                                                                                                                                      al_equal(bn, "string-to-number") ||
                                                                                                                                                                                       (
-                                                                                                                                                                                        al_equal(bn, "error") ||
+                                                                                                                                                                                        al_equal(bn, "number-to-string") ||
                                                                                                                                                                                         (
-                                                                                                                                                                                          al_equal(bn, "string-ref") ||
+                                                                                                                                                                                          al_equal(bn, "error") ||
                                                                                                                                                                                           (
-                                                                                                                                                                                            al_equal(bn, "append") ||
+                                                                                                                                                                                            al_equal(bn, "string-ref") ||
                                                                                                                                                                                             (
-                                                                                                                                                                                              al_equal(bn, "assoc") ||
-                                                                                                                                                                                              (al_equal(bn, "nth") || (al_equal(bn, "elt") || al_equal(bn, "member")))
+                                                                                                                                                                                              al_equal(bn, "append") ||
+                                                                                                                                                                                              (
+                                                                                                                                                                                                al_equal(bn, "assoc") ||
+                                                                                                                                                                                                (al_equal(bn, "nth") || (al_equal(bn, "elt") || al_equal(bn, "member")))
+                                                                                                                                                                                              )
                                                                                                                                                                                             )
                                                                                                                                                                                           )
                                                                                                                                                                                         )

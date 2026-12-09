@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 87 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 89 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -206,7 +206,11 @@ def xa_vlu_tmap_names_loop(ks, tmap, acc):
     else:
         nm = head(ks)
         v = tmap.get(nm)
-        return xa_vlu_tmap_names_loop(tail(ks), tmap, (xa_avl_put(xa_gtyp_uv_key(nth(1, v)), nm, acc) if al_truthy(xa_vecn_len_var_p(v)) else acc))
+        return xa_vlu_tmap_names_loop(tail(ks), tmap, (
+            xa_avl_put(xa_gtyp_uv_key(nth(1, v)), xa_gtyp_lr_plain(nm), acc)
+            if al_truthy(xa_vecn_len_var_p(v))
+            else acc
+        ))
 
 # Merges `tmap` length display names into `subst`'s `" ?vlnames"` map when `tmap` is non-empty.
 def xa_vlu_note_tmap_names(tmap, subst):
@@ -953,7 +957,7 @@ def xa_vlu_apply_vn(hn, ft0, args_orig, arg_vals, env, state, dyn):
     if al_truthy(nth(3, ap)):
         return xa_gtyp_call_fn_type(hn, ft0, nth(0, ap), nth(1, ap), env, state, nth(2, ap))
     else:
-        dyn1 = xa_gtyp_chk_apply_claims(tail(arg_vals), rem_orig, nth(1, ft0), env, state, nth(2, ap))
+        dyn1 = xa_gtyp_chk_apply_claims(hn, tail(arg_vals), rem_orig, nth(1, ft0), env, state, nth(2, ap))
         npre = ((xa_list_len(tail(arg_vals)) - 1) if pairp(tail(arg_vals)) else 0)
         av = xa_vlu_apply_unk_tail(nth(0, ap), npre, head(dyn1), None)
         r = xa_gtyp_call_fn_type(hn, ft0, av, nth(1, ap), env, state, dyn1)
@@ -1391,14 +1395,43 @@ def xa_vlu_eval_slice(hn, argc, args_orig, arg_vals, env, state, dyn):
             )
             return cons(xa_vlu_mk_vec_res(fam, elem, (dres if al_truthy(ok) else None), facts), dyn1)
 
-# Dispatches the six Wave-T21 length-aware vector builtins in the generic checker.
+# Dispatches the six Wave-T21 length-aware vector builtins in the generic checker. A `vecp`-refined type parameter
+# operand (`("tp" a "vec")`, `xa-vlu-tp-operands`) holds elements nothing types here: one whose instance owes a
+# negative effect obligation is refused as an element read of it is (`xa-vlu-tp-neg-chk`), and under
+# `--strict-types` the result stays an opaque vector derived from the parameter, as `vec-set` keeps it, rather than a
+# bare `vec`.
 def xa_vlu_eval_bi(hn, argc, args_orig, arg_vals, env, state, dyn):
-    if (al_equal(hn, "vec-append") and al_equal(argc, 2)):
-        return xa_vlu_eval_append(arg_vals, state, dyn)
-    elif (al_equal(hn, "vec-push") and al_equal(argc, 2)):
-        return xa_vlu_eval_push(args_orig, arg_vals, state, dyn)
+    tps = xa_vlu_tp_operands(hn, argc, arg_vals, head(dyn))
+    _ng = xa_vlu_tp_neg_chk(hn, tps, state, dyn)
+    res = (xa_vlu_eval_append(arg_vals, state, dyn) if (al_equal(hn, "vec-append") and al_equal(argc, 2)) else (xa_vlu_eval_push(args_orig, arg_vals, state, dyn) if (al_equal(hn, "vec-push") and al_equal(argc, 2)) else xa_vlu_eval_slice(hn, argc, args_orig, arg_vals, env, state, dyn)))
+    if (pairp(tps) and al_truthy(state[10]) and (not al_equal(head(res), "__err__"))):
+        return cons(xa_gtyp_tp_derived(head(tps), "#vx", "vec"), tail(res))
     else:
-        return xa_vlu_eval_slice(hn, argc, args_orig, arg_vals, env, state, dyn)
+        return res
+
+# The `vecp`-refined type parameter operands (`("tp" a "vec")`) of vector builtin `hn`: its receiver, and the second
+# vector of `vec-append`.
+def xa_vlu_tp_operands(hn, argc, arg_vals, subst):
+    d0 = xa_gtyp_deref(nth(0, arg_vals), subst)
+    d1 = (
+        xa_gtyp_deref(nth(1, arg_vals), subst)
+        if (al_equal(hn, "vec-append") and al_equal(argc, 2))
+        else None
+    )
+    r1 = ([d1] if al_truthy(xa_gtyp_vec_tp_p(d1)) else None)
+    if al_truthy(xa_gtyp_vec_tp_p(d0)):
+        return cons(d0, r1)
+    else:
+        return r1
+
+# Refuses vector builtin `hn` copying the elements of a type parameter operand of `tps` whose instance owes a negative
+# effect obligation (`xa-gtyp-vecref-neg-chk`); returns t otherwise.
+def xa_vlu_tp_neg_chk(hn, tps, state, dyn):
+    if (tps is None):
+        return True
+    else:
+        _r = xa_gtyp_vecref_neg_chk(hn, head(tps), None, state, cons(None, dyn))
+        return xa_vlu_tp_neg_chk(hn, tail(tps), state, dyn)
 
 # Maps a mono-checker type code to its vector family string, `'unk`, or `'bad`.
 def xa_vlu_mono_vec_kind(t0):

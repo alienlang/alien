@@ -22,6 +22,7 @@
  */
 #define _POSIX_C_SOURCE 200809L
 #include "AMUIKitMockRuntime.h"
+#include "am_aot_rt.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -332,9 +333,27 @@ static void test_sizes(void) {
     need(widget  > 0 && widget  < 1024U * 1024U,       "WIDGET tier < 1 MiB");
 #if defined(__LP64__)
 #ifdef ALIEN_TOUCH_RELEASE
+#if defined(ALIEN_TOUCH_AOT_ONLY) || defined(AM_WASM_AOT_ONLY)
+    /* AOT-only builds dead-strip the AMBC verifier, VM interpreter, slot-1 code
+     * buffers and vm_regs 128 KiB register file. The WIDGET tier shrinks from
+     * the 908,096 B -DALIEN_TOUCH_RELEASE baseline to ~629 KiB (~31% smaller),
+     * well under the 640 KiB ceiling this check enforces. */
+    need(widget <= 640U * 1024U,
+         "WIDGET LP64 Release+AOT_ONLY <= 640 KiB (vm_regs/verifier/slot-1 stripped)");
+    need(widget < 908096U,
+         "WIDGET LP64 Release+AOT_ONLY strictly smaller than Release baseline");
+#else
     need(widget == 908096U, "WIDGET LP64 Release == 908,096 B (ALIEN-UI-DESIGN §3.1)");
+#endif
+#else
+#if defined(ALIEN_TOUCH_AOT_ONLY) || defined(AM_WASM_AOT_ONLY)
+    need(widget <= 680U * 1024U,
+         "WIDGET LP64 Dev+AOT_ONLY <= 680 KiB (vm_regs/verifier/slot-1 stripped)");
+    need(widget < 940864U,
+         "WIDGET LP64 Dev+AOT_ONLY strictly smaller than Dev baseline");
 #else
     need(widget == 940864U, "WIDGET LP64 Dev == 940,864 B (ALIEN-UI-DESIGN §3.1)");
+#endif
 #endif
 #endif
     need(AM_SLAB_WIDGET.frame_arena_bytes == 32U * 1024U &&
@@ -790,6 +809,153 @@ static void test_pulse_parity(const char *ambc) {
          "10,000 rows and 120 scroll samples");
 }
 
+static const uint8_t k_tight_lis_schema[] = { 0U, 0U, 2U }; /* 0 user types, root = SD_I59 */
+
+static int tight_lis_init(AmExecCtx *ctx, AmVal *out) {
+    (void)ctx;
+    *out = am_val_from_i59(0);
+    return AM_OK;
+}
+
+static int tight_lis_update(AmExecCtx *ctx, AmVal state, AmVal ev, AmVal *out) {
+    (void)ev;
+    int64_t v = 0;
+    am_val_get_i64(state, &v);
+    int err = 0;
+    *out = am_rt_mk_pair(ctx, am_val_from_i59(v + 1), AM_NIL, &err);
+    return err;
+}
+
+static int tight_lis_view(AmExecCtx *ctx, AmVal state, AmVal *out) {
+    int64_t rev = 0;
+    am_val_get_i64(state, &rev);
+    int err = 0;
+    /* rev 0: 160 children ascending; rev 1: 160 reversed (full LIS); rev 2: 2 reversed (old_n >> N). */
+    uint32_t n = (rev >= 2) ? 2U : 160U;
+    AmVal kids[160];
+    for (uint32_t i = 0; i < n; ++i) {
+        uint32_t kidx = (rev == 0) ? i : (rev == 1 ? (n - 1U - i) : (i == 0 ? 159U : 0U));
+        AmVal args[5] = {
+            am_val_from_i59(AM_VIEW_BOX),
+            am_val_from_i59((int64_t)(100U + kidx)),
+            AM_NIL,
+            AM_NIL,
+            AM_NIL
+        };
+        kids[i] = am_rt_mk_vnode(ctx, args, 5, &err);
+        if (err != 0) return err;
+    }
+    AmVal cv = am_rt_mk_vec(ctx, kids, n, &err);
+    if (err != 0) return err;
+    AmVal bp = am_rt_mk_pair(ctx, am_val_from_i59(AM_EV_TAP), am_val_from_i59(1), &err);
+    if (err != 0) return err;
+    AmVal binds = am_rt_mk_vec(ctx, &bp, 1, &err);
+    if (err != 0) return err;
+    AmVal rargs[5] = {
+        am_val_from_i59(AM_VIEW_BOX),
+        am_val_from_i59(1),
+        AM_NIL,
+        binds,
+        cv
+    };
+    *out = am_rt_mk_vnode(ctx, rargs, 5, &err);
+    return err;
+}
+
+static void run_tight_lis_cfg(const AmSlabConfig *cfg, uint8_t *out_p2, uint32_t *out_l2,
+                              uint8_t *out_p3, uint32_t *out_l3) {
+    AmAotVTable vt;
+    memset(&vt, 0, sizeof(vt));
+    vt.abi_version = 1U;
+    vt.fn_init = tight_lis_init;
+    vt.fn_update = tight_lis_update;
+    vt.fn_view = tight_lis_view;
+    vt.schema_desc = k_tight_lis_schema;
+    vt.schema_desc_len = sizeof(k_tight_lis_schema);
+    vt.schema_hash = am_schema_hash(k_tight_lis_schema, sizeof(k_tight_lis_schema));
+
+    AmApp *app = am_app_create_with_config(0U, cfg);
+    need(app != NULL, "tight_lis create");
+    need(am_app_register_aot(app, &vt) == AM_OK, "tight_lis register_aot");
+
+    uint8_t ev[256];
+    AmEvRec rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.kind = AM_EV_VIEWPORT;
+    rec.timestamp_ms = 1U;
+    rec.arg0 = 32;
+    rec.arg1 = 390 * 16;
+    rec.arg2 = 844 * 16;
+    rec.aux_seq = 1U;
+    size_t elen = encode_single_event(ev, sizeof(ev), 0U, app->committed_view_epoch,
+                                      app->committed_frame_seq, &rec);
+    AmPatchEnvelope pe;
+    AmMeasureEnvelope me;
+    int rc = am_app_step(app, ev, elen, &pe, &me);
+    need(rc == AM_STATUS_PATCH_PENDING, "tight_lis turn 1 mount");
+    need(am_app_commit(app, pe.pending_token) >= 0, "tight_lis turn 1 commit");
+
+    /* Turn 2: reverse all 160 children -> exercises worst-case v_children LIS scratch. */
+    memset(&rec, 0, sizeof(rec));
+    rec.kind = AM_EV_TAP;
+    rec.target_node_id = 1U;
+    rec.handler_id = 1U;
+    rec.arg3 = (int32_t)app->committed_view_epoch;
+    rec.timestamp_ms = 2U;
+    elen = encode_single_event(ev, sizeof(ev), 0U, app->committed_view_epoch,
+                               app->committed_frame_seq, &rec);
+    rc = am_app_step(app, ev, elen, &pe, &me);
+    need(rc == AM_STATUS_PATCH_PENDING, "tight_lis turn 2 full-reverse must not OOM");
+    need(app->stats.last_patch_ops == 159U, "tight_lis turn 2 emits 159 MOVE_CHILD ops");
+    need(pe.patch_len <= 8192U, "tight_lis turn 2 patch fits");
+    memcpy(out_p2, pe.patch_bytes, pe.patch_len);
+    *out_l2 = pe.patch_len;
+    need(am_app_commit(app, pe.pending_token) >= 0, "tight_lis turn 2 commit");
+
+    /* Turn 3: shrink from 160 -> 2 reversed children (old_n >> N tests rank[O->child_count+1] reserve). */
+    rec.arg3 = (int32_t)app->committed_view_epoch;
+    rec.timestamp_ms = 3U;
+    elen = encode_single_event(ev, sizeof(ev), 0U, app->committed_view_epoch,
+                               app->committed_frame_seq, &rec);
+    rc = am_app_step(app, ev, elen, &pe, &me);
+    need(rc == AM_STATUS_PATCH_PENDING, "tight_lis turn 3 shrink-reverse must not OOM");
+    need(pe.patch_len <= 8192U, "tight_lis turn 3 patch fits");
+    memcpy(out_p3, pe.patch_bytes, pe.patch_len);
+    *out_l3 = pe.patch_len;
+    need(am_app_commit(app, pe.pending_token) >= 0, "tight_lis turn 3 commit");
+
+    am_app_destroy(app);
+}
+
+static void test_reconcile_tight_scratch_lis(void) {
+    /* 160-child reorder needs ~10,288 B of scratch without pre_order (old_to_new + v_children LIS).
+     * At 10,432 B, rec_finalize must skip pre_order (avoiding spurious AM_ERR_OOM) and emit
+     * byte-identical AMBP patches to AM_SLAB_MAX across both 160->160 and 160->2 reorders. */
+    uint8_t *p2_t = (uint8_t *)malloc(8192U);
+    uint8_t *p3_t = (uint8_t *)malloc(8192U);
+    uint8_t *p2_m = (uint8_t *)malloc(8192U);
+    uint8_t *p3_m = (uint8_t *)malloc(8192U);
+    need(p2_t && p3_t && p2_m && p3_m, "tight_lis buffers");
+    uint32_t l2_t = 0, l3_t = 0, l2_m = 0, l3_m = 0;
+    run_tight_lis_cfg(&AM_SLAB_MAX, p2_m, &l2_m, p3_m, &l3_m);
+    /* Sweep the whole band from the no-cache minimum (10,288 B) to where the old 36*N+136 reserve stopped
+     * starving v_children (10,936 B), so both the 56*N and the 4*old_n terms of lis_reserve are pinned. */
+    for (uint32_t sc = 10288U; sc <= 10936U; sc += 8U) {
+        AmSlabConfig tight = AM_SLAB_COMPACT;
+        tight.tree_snapshot_bytes = 24000U;
+        tight.layout_scratch_bytes = sc;
+        run_tight_lis_cfg(&tight, p2_t, &l2_t, p3_t, &l3_t);
+        need(l2_t == l2_m && memcmp(p2_t, p2_m, l2_t) == 0, "tight_lis turn 2 AMBP identical to MAX");
+        need(l3_t == l3_m && memcmp(p3_t, p3_m, l3_t) == 0, "tight_lis turn 3 AMBP identical to MAX");
+    }
+
+    free(p2_t);
+    free(p3_t);
+    free(p2_m);
+    free(p3_m);
+    puts("[PASS] am_reconcile tight-scratch LIS reserve (160->160 & 160->2 reorder): zero spurious OOM, AMBP == MAX");
+}
+
 static void test_create_with_config_free(void) {
     /* Allocator-backed path: am_app_create_with_config must free its own slab
      * on am_app_destroy (verified under Valgrind by the test runner). */
@@ -823,10 +989,27 @@ int main(int argc, char **argv) {
     }
     test_sizes();
     test_validation();
+#if defined(ALIEN_TOUCH_AOT_ONLY) || defined(AM_WASM_AOT_ONLY)
+    /* AMBC loading, text-measurement rounds, and ambc-driven fixture parity
+     * are all unreachable under AOT_ONLY: am_app_load_bytecode / am_vm_* are
+     * dead-stripped and return AM_ERR_INVALID. The slab-size + validation gate
+     * is the AOT-only envelope this test owns. */
+    (void)argv;
+    (void)run_counter_trace;
+    (void)run_pulse_trace;
+    (void)run_alienpic_trace;
+    (void)test_custom_config_bounds;
+    (void)test_counter_parity;
+    (void)test_pulse_parity;
+    (void)test_alienpic_parity;
+    puts("[SKIP] AMBC-driven parity suites: AOT_ONLY build has no VM interpreter");
+#else
     test_custom_config_bounds(argv[1]);
     test_counter_parity(argv[1]);
     test_pulse_parity(argv[2]);
     if (argc == 4) test_alienpic_parity(argv[3]);
+#endif
+    test_reconcile_tight_scratch_lis();
     test_create_with_config_free();
     puts("\n[PASS] feat-compact-slab verification suite");
     return 0;

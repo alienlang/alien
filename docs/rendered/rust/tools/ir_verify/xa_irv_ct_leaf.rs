@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 128 fns, 0 structs | 5 effectful]
+// [Alien pure view (rust) | 135 fns, 0 structs | 5 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -13,6 +13,7 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
@@ -89,8 +90,10 @@ pub fn xcl_join(a: i64, b: i64) -> i64 {
         2
     } else if ((xcl_k(a) == 5) && (xcl_k(b) == 5)) {
         xcl_spv(xcl_min(xcl_splo(a), xcl_splo(b)), xcl_max(xcl_sphi(a), xcl_sphi(b)))
-    } else if (al_truthy(&(xcl_stk_p(a))) || al_truthy(&(xcl_stk_p(b)))) {
+    } else if (al_truthy(&(xcl_stk_p(a))) || al_truthy(&(xcl_stk_p(b))) || (a == 7) || (b == 7)) {
         4
+    } else if ((a == 0) || (b == 0) || (a == 3) || (b == 3)) {
+        0
     } else if ((xcl_k(a) == 1) && (xcl_k(b) == 1)) {
         if ((xcl_ub(a) < 0) || (xcl_ub(b) < 0)) {
             1
@@ -116,12 +119,15 @@ pub fn xcl_widen(old: i64, new: i64) -> i64 {
     }
 }
 
-/// Result of an arithmetic instruction over value v: stack pointers become X, contexts and bounds are dropped.
+/// Result of an arithmetic instruction over value v: stack pointers and wide-pointer upper sentinel (7) become X (4),
+/// context/global provenance becomes M (0: may alias context/global -- loads as secret, forbids secret stores).
 pub fn xcl_norm(v: i64) -> i64 {
     if (v == 2) {
         2
-    } else if al_truthy(&(xcl_stk_p(v))) {
+    } else if (al_truthy(&(xcl_stk_p(v))) || (v == 7)) {
         4
+    } else if ((v == 3) || (v == 0)) {
+        0
     } else {
         1
     }
@@ -137,9 +143,9 @@ pub fn xcl_set(st: Val, k: i64, v: i64) -> Val {
     vec![i64_vec_set(al_at(st, 0), k, v), al_at(st, 1)]
 }
 
-/// Value of frame cell c (never written cells are public).
+/// Value of frame cell c (never-written cells are secret fail-closed).
 pub fn xcl_cget(st: Val, c: i64) -> i64 {
-    al_map_get_or(al_at(st, 1), c, 1)
+    al_map_get_or(al_at(st, 1), c, 2)
 }
 
 /// State with frame cell c set to v.
@@ -172,35 +178,55 @@ pub fn xcl_set_args(st: Val, args: Val) -> Val {
     }
 }
 
-/// Pointwise join (widening when w) of the frame cells of b into map acc over keys ks.
+/// Pointwise join (widening when w) of frame cells over keys ks.
+/// Enforce lattice: public < absent (unwritten -> secret on read) < 2 (secret-written -> must wipe on ret).
 pub fn xcl_cjoin_keys(ks: Val, acc: Val, a: Val, b: Val, w: bool) -> Val {
     if ks.is_none() {
         acc
     } else {
         let c = head(ks);
-        let x = al_map_get_or(a, c, 1);
-        let y = al_map_get_or(b, c, 1);
-        xcl_cjoin_keys(tail(ks), map_put(acc, c, (if al_truthy(&(w)) { xcl_widen(x, y) } else { xcl_join(x, y) })), a, b, w)
+        let ha = a.contains_key(c);
+        let hb = b.contains_key(c);
+        if (al_truthy(&(ha)) && al_truthy(&(hb))) {
+            let x = a.get(c);
+            let y = b.get(c);
+            xcl_cjoin_keys(tail(ks), map_put(acc, c, (if al_truthy(&(w)) { xcl_widen(x, y) } else { xcl_join(x, y) })), a, b, w)
+        } else if ((al_truthy(&(ha)) && (a.get(c) == 2)) || (al_truthy(&(hb)) && (b.get(c) == 2))) {
+            xcl_cjoin_keys(tail(ks), map_put(acc, c, 2), a, b, w)
+        } else {
+            xcl_cjoin_keys(tail(ks), acc, a, b, w)
+        }
     }
 }
 
-/// Pointwise join of register keys i..84 into the i64-vec acc (the compare slots 81..83 survive only when equal).
+/// Pointwise join of register keys i..80 into the i64-vec acc.
 pub fn xcl_rjoin(acc: Val, ra: Val, rb: Val, i: i64, w: bool) -> Val {
-    if (i > 84) {
+    if (i > 80) {
         acc
     } else {
         let x = al_vec_ref(ra, i);
         let y = al_vec_ref(rb, i);
-        let v = (if (x == y) { x } else { (if (i >= 81) { -1 } else { (if al_truthy(&(w)) { xcl_widen(x, y) } else { xcl_join(x, y) }) }) });
+        let v = (if (x == y) { x } else { (if al_truthy(&(w)) { xcl_widen(x, y) } else { xcl_join(x, y) }) });
         xcl_rjoin((if (v == x) { acc } else { i64_vec_set(acc, i, v) }), ra, rb, al_wrap((i + 1)), w)
     }
 }
 
-/// Join of two states (widening when w).
+/// Join of two states (widening when w); the compare tuple (81..83) survives only when all three slots match.
 pub fn xcl_sjoin(a: Val, b: Val, w: bool) -> Val {
-    let r = xcl_rjoin(al_at(a, 0), al_at(a, 0), al_at(b, 0), 0, w);
+    let ra = al_at(a, 0);
+    let rb = al_at(b, 0);
+    let r0 = xcl_rjoin(ra, ra, rb, 0, w);
+    let cmp_ok = ((ra[81] == rb[81]) && ((ra[82] == rb[82]) && (ra[83] == rb[83])));
+    let r1 = if al_truthy(&(cmp_ok)) {
+        r0
+    } else {
+        i64_vec_set(i64_vec_set(i64_vec_set(r0, 81, -1), 82, -1), 83, 0)
+    };
+    let va = ra[84];
+    let vb = rb[84];
+    let r2 = (if (va >= vb) { r1 } else { i64_vec_set(r1, 84, vb) });
     let cs = xcl_cjoin_keys(map_keys(al_at(b, 1)), xcl_cjoin_keys(map_keys(al_at(a, 1)), HashMap::new(), al_at(a, 1), al_at(b, 1), w), al_at(a, 1), al_at(b, 1), w);
-    vec![(if (r[81] == -1) { i64_vec_set(r, 81, -1) } else { r }), cs]
+    vec![r2, cs]
 }
 
 /// True when register vectors agree on keys i..84.
@@ -214,11 +240,11 @@ pub fn xcl_req(ra: Val, rb: Val, i: i64) -> bool {
     }
 }
 
-/// True when every cell of map a has the same value in b.
+/// True when every cell of map a has the same value in b (-1 sentinel keeps absent distinct from public 1).
 pub fn xcl_ceq(ks: Val, a: Val, b: Val) -> bool {
     if ks.is_none() {
         true
-    } else if (al_map_get_or(a, head(ks), 1) == al_map_get_or(b, head(ks), 1)) {
+    } else if (al_map_get_or(a, head(ks), -1) == al_map_get_or(b, head(ks), -1)) {
         xcl_ceq(tail(ks), a, b)
     } else {
         None
@@ -248,7 +274,7 @@ pub fn xcl_ea(st: Val, mem: Val) -> Val {
     let xv = (if (x >= 0) { xcl_rv(st, x) } else { xcl_pv(0) });
     if ((bv == 2) || (xv == 2)) {
         vec![5, 0, 0]
-    } else if (b == -2) {
+    } else if ((b == -2) || ((b == -1) && (x == -1))) {
         vec![4, 0, 0]
     } else if al_truthy(&(xcl_stk_p(xv))) {
         vec![1, 0, 0]
@@ -265,6 +291,8 @@ pub fn xcl_ea(st: Val, mem: Val) -> Val {
         }
     } else if (bv == 4) {
         vec![1, 0, 0]
+    } else if ((bv == 0) || (xv == 0) || ((bv == 3) && (x >= 0)) || (xv == 3)) {
+        vec![6, 0, 0]
     } else if ((bv == 3) && (x < 0)) {
         vec![2, d, d]
     } else {
@@ -328,7 +356,7 @@ pub fn xcl_load(st: Val, ea: Val, w: i64, pubm: bool) -> i64 {
             }
         }
     } else if (k == 1) {
-        xcl_norm(xcl_call_join(st, map_keys(al_at(st, 1)), 1))
+        2
     } else if ((k == 2) || (k == 4) || al_truthy(&(pubm))) {
         1
     } else {
@@ -370,7 +398,8 @@ pub fn xcl_cell_v(v: i64, o: i64, lo: i64, w: i64) -> i64 {
     }
 }
 
-/// Store v over bytes [lo, hi + w): cells fully covered by an exact (lo = hi) store take v, others join it.
+/// Store v over bytes [lo, hi + w): cells fully covered by an exact (lo = hi) store take v; weak stores join into
+/// already-written cells and record only secrets into previously unwritten cells (preserving unwritten-read secrecy).
 pub fn xcl_cstore(st: Val, c: i64, ce: i64, lo: i64, end: i64, v: i64, strong: bool) -> Val {
     if (c > ce) {
         st
@@ -378,7 +407,9 @@ pub fn xcl_cstore(st: Val, c: i64, ce: i64, lo: i64, end: i64, v: i64, strong: b
         let o = xcl_coff(c);
         let full = (if al_truthy(&(strong)) { ((o >= lo) && (al_wrap((o + 4)) <= end)) } else { None });
         let cv = xcl_cell_v(v, o, lo, al_wrap((end - lo)));
-        xcl_cstore(xcl_cput(st, c, (if al_truthy(&(full)) { cv } else { xcl_join(xcl_cget(st, c), xcl_norm(v)) })), al_wrap((c + 1)), ce, lo, end, v, strong)
+        let nv = xcl_norm(v);
+        let st1 = (if al_truthy(&(full)) { xcl_cput(st, c, cv) } else { (if (al_at(st, 1)).contains_key(c) { xcl_cput(st, c, xcl_join(xcl_cget(st, c), nv)) } else { (if (nv == 2) { xcl_cput(st, c, 2) } else { st }) }) });
+        xcl_cstore(st1, al_wrap((c + 1)), ce, lo, end, v, strong)
     }
 }
 
@@ -423,6 +454,10 @@ pub fn xcl_store(st: Val, ea: Val, w: i64, v: i64, sp: i64) -> Val {
         cons(st, "secret stored into the public context struct")
     } else if ((v == 2) && (k == 4)) {
         cons(st, "secret stored to pc-relative global memory")
+    } else if ((v == 2) && (k == 6)) {
+        cons(st, "secret stored through a pointer that may alias context or global memory")
+    } else if (((v == 3) || (v == 0)) && ((k == 2) || (k == 4) || (k == 6))) {
+        cons(st, "context/global pointer stored into public-read memory")
     } else if (k == 5) {
         cons(st, "secret-indexed memory access")
     } else {
@@ -489,7 +524,8 @@ pub fn xcl_finish(st: Val, ins: Val, v: i64, av: Val, errs: Val) -> Val {
     cons(xcl_cmp_slots(head(r), ins, fk), (if tail(r).is_none() { errs } else { cons(tail(r), errs) }))
 }
 
-/// Value read through the load operand of ins (or `none` when it has none), with a secret-address error.
+/// Value read through the load operand of ins (or `none` when it has none), failing closed on secret-indexed
+/// addresses and (for secret-bearing leaves, pubm=nil) stack loads at or above the entry stack pointer.
 pub fn xcl_mload(st: Val, ins: Val, pubm: bool) -> (i64, Val) {
     let mem = al_at(ins, 4);
     if (mem.is_none() || (al_at(mem, 4) == 2)) {
@@ -498,8 +534,10 @@ pub fn xcl_mload(st: Val, ins: Val, pubm: bool) -> (i64, Val) {
         let ea = xcl_ea(st, mem);
         if (al_at(ea, 0) == 5) {
             cons(2, "secret-indexed memory access")
+        } else if ((!al_truthy(&(pubm))) && (al_at(ea, 0) == 0) && (al_wrap((al_at(ea, 2) + al_at(mem, 3))) > 0)) {
+            cons(2, "stack load above the entry stack pointer")
         } else {
-            cons(xcl_load(st, ea, al_at(mem, 3), pubm), None)
+            cons((if al_truthy(&(pubm)) { 1 } else { xcl_load(st, ea, al_at(mem, 3), pubm) }), None)
         }
     }
 }
@@ -514,7 +552,7 @@ pub fn xcl_saddr_err(st: Val, ins: Val) -> Val {
     }
 }
 
-/// Value of an add-immediate: stack offsets shift, bounds grow for non-negative immediates.
+/// Value of an add-immediate: stack offsets shift, context/global pointers downgrade to M (0), bounds grow for imm >= 0.
 pub fn xcl_addi_v(v: i64, imm: i64) -> i64 {
     if (xcl_k(v) == 5) {
         xcl_spv(al_wrap((xcl_splo(v) + imm)), al_wrap((xcl_sphi(v) + imm)))
@@ -522,6 +560,8 @@ pub fn xcl_addi_v(v: i64, imm: i64) -> i64 {
         2
     } else if al_truthy(&(xcl_stk_p(v))) {
         4
+    } else if ((v == 3) || (v == 0)) {
+        0
     } else if ((imm >= 0) && (xcl_ub(v) >= 0)) {
         xcl_pv(al_wrap((xcl_ub(v) + imm)))
     } else {
@@ -544,7 +584,7 @@ pub fn xcl_add2_v(a: i64, b: i64) -> i64 {
     }
 }
 
-/// Value of `lea` of mem.
+/// Value of `lea` of mem (materialized RIP-relative or context-derived addresses become M = 0 via xcl-norm/join).
 pub fn xcl_lea_v(st: Val, mem: Val) -> i64 {
     let b = al_at(mem, 0);
     let x = al_at(mem, 1);
@@ -554,7 +594,7 @@ pub fn xcl_lea_v(st: Val, mem: Val) -> i64 {
     if ((bv == 2) || (xv == 2)) {
         2
     } else if (b == -2) {
-        1
+        0
     } else if ((xcl_k(bv) == 5) && (xcl_ub(xv) >= 0)) {
         xcl_spv(al_wrap((xcl_splo(bv) + d)), al_wrap((al_wrap((xcl_sphi(bv) + d)) + al_wrap((xcl_ub(xv) * al_at(mem, 5))))))
     } else {
@@ -583,11 +623,33 @@ pub fn xcl_step_stack(st: Val, ins: Val, op: i64, av: Val) -> Val {
         if ((dv == 2) || (cv == 2)) {
             cons(st, vec!["secret-indexed memory access"])
         } else {
-            let r = xcl_store(st, (if al_truthy(&(xcl_stk_p(dv))) { vec![1, 0, 0] } else { (if (dv == 3) { vec![2, 0, 0] } else { vec![3, 0, 0] }) }), 1, xcl_rv(st, 0), xcl_rv(st, spk));
+            let r = xcl_store(st, (if al_truthy(&(xcl_stk_p(dv))) { vec![1, 0, 0] } else { (if (dv == 0) { vec![6, 0, 0] } else { (if (dv == 3) { vec![2, 0, 0] } else { vec![3, 0, 0] }) }) }), 1, xcl_rv(st, 0), xcl_rv(st, spk));
             cons(
                 xcl_set(xcl_set(xcl_set(head(r), 7, xcl_norm(dv)), 1, xcl_pv(0)), 81, -1),
                 (if tail(r).is_none() { None } else { vec![tail(r)] })
             )
+        }
+    }
+}
+
+/// AArch64 has no red zone: tracked stack accesses must fit in the currently allocated frame.
+pub fn xcl_a64_frame_err(st: Val, ins: Val, av: Val) -> Val {
+    let mem = al_at(ins, 4);
+    if (mem.is_none() || (!(al_at(av, 0) == 31))) {
+        None
+    } else {
+        let ea = xcl_ea(st, mem);
+        let k = al_at(ea, 0);
+        let sp = xcl_rv(st, 31);
+        if (k == 1) {
+            "unbounded offset in AArch64 stack access"
+        } else if ((k == 0) &&
+            ((!(xcl_k(sp) == 5)) ||
+                (al_at(ea, 1) < xcl_sphi(sp)) ||
+                (al_wrap((al_at(ea, 2) + al_at(mem, 3))) > 0))) {
+            "stack access outside the allocated frame"
+        } else {
+            None
         }
     }
 }
@@ -599,18 +661,8 @@ pub fn xcl_step(st: Val, ins: Val, av: Val) -> Val {
     let pubm = al_at(av, 3);
     let ml = xcl_mload(st, ins, pubm);
     let lv = head(ml);
-    let e0 = if tail(ml).is_none() {
-        {
-            let e = xcl_saddr_err(st, ins);
-            if e.is_none() {
-                None
-            } else {
-                vec![e]
-            }
-        }
-    } else {
-        vec![tail(ml)]
-    };
+    let err = al_or(xcl_a64_frame_err(st, ins, av), || al_or(tail(ml), || xcl_saddr_err(st, ins)));
+    let e0 = (if err.is_none() { None } else { vec![err] });
     let sv = xcl_jkeys(st, al_at(ins, 3), (if (lv == -1) { -1 } else { lv }));
     let gv = (if (sv == -1) { 1 } else { sv });
     if (op == 14) {
@@ -621,9 +673,18 @@ pub fn xcl_step(st: Val, ins: Val, av: Val) -> Val {
         } else if (op == 11) {
             xcl_finish(st, ins, xcl_addi_v(xcl_rv(st, head(al_at(ins, 3))), al_at(ins, 9)), av, e0)
         } else if (op == 12) {
-            xcl_finish(st, ins, xcl_lea_v(st, al_at(ins, 4)), av, e0)
+            let lv_2 = xcl_lea_v(st, al_at(ins, 4));
+            xcl_finish(st, ins, if (al_at(ins, 3)).is_none() {
+                lv_2
+            } else {
+                xcl_join(xcl_jkeys(st, al_at(ins, 3), -1), lv_2)
+            }, av, e0)
         } else if (op == 13) {
             xcl_finish(st, ins, xcl_norm(gv), av, (if (gv == 2) { cons("bit scan of a secret operand", e0) } else { e0 }))
+        } else if (op == 16) {
+            xcl_finish(st, ins, (if (xcl_k(gv) == 1) { xcl_pv(al_at(ins, 9)) } else { xcl_norm(gv) }), av, e0)
+        } else if (op == 17) {
+            xcl_finish(st, ins, xcl_norm(gv), av, (if (xcl_rv(st, al_at(ins, 9)) == 2) { cons("secret variable shift count", e0) } else { e0 }))
         } else {
             xcl_finish(st, ins, xcl_add2_v(xcl_rv(st, head(al_at(ins, 3))), xcl_rv(st, nth(1, al_at(ins, 3)))), av, e0)
         }
@@ -716,8 +777,53 @@ pub fn xcl_prop(cx: Val, j0: i64, st: Val) -> Val {
     }
 }
 
-/// Check that a conditional branch tests public data, or is a declared verdict branch (prev is an OR fold / vptest
-/// whose result the branch tests): (pair cx verdict-p).
+/// Check that no branch can enter a verdict sequence after its first instruction.
+pub fn xcl_verdict_linear(lo: i64, hi: i64, leaders: Val) -> Val {
+    if (lo > hi) {
+        true
+    } else {
+        if (!leaders.contains_key(lo)) {
+            xcl_verdict_linear(al_wrap((lo + 1)), hi, leaders)
+        } else {
+            None
+        }
+    }
+}
+
+/// The AArch64 ChaCha verdict must test both tag words from ctx+56. Pin the contiguous six-word sequence
+/// (tag pointer load, two tag loads, two XORs, ORR); the only variable encoding is the CBZ target.
+pub fn xcl_cc_verdict(cx: Val, i: i64, ins: Val, st: Val, key: i64) -> Val {
+    let sig = cx.get("cc-verdict");
+    let off = al_wrap((al_at(ins, 11) - 24));
+    if sig.is_none() {
+        true
+    } else {
+        if (off >= 0) {
+            if (key == 8) {
+                if (al_at(ins, 9) == 10) {
+                    if (xcl_rv(st, 15) == 3) {
+                        if al_truthy(&(xcl_verdict_linear(al_wrap((i - 5)), i, cx.get("lead")))) {
+                            string_eq_at(cx.get("code"), al_wrap((cx.get("base") + off)), sig)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Check that a conditional branch tests public data, or directly tests a declared OR fold / vptest verdict.
+/// Both x86-64 (jz/jnz only) and AArch64 (cbz/cbnz only) require a zero test with no edge bypassing the fold.
 pub fn xcl_cond_chk(cx: Val, i: i64, ins: Val, st: Val, prev: Val) -> Val {
     let fk = al_at(cx.get("av"), 1);
     let key = (if (al_at(ins, 1) == 3) { fk } else { head(al_at(ins, 3)) });
@@ -726,7 +832,21 @@ pub fn xcl_cond_chk(cx: Val, i: i64, ins: Val, st: Val, prev: Val) -> Val {
     } else if ((!prev.is_none()) &&
         al_truthy(&(al_at(prev, 7))) &&
         al_truthy(&(member(key, al_at(prev, 2)))) &&
-        (al_at(cx.get("pol"), 1) > 0)) {
+        (al_at(cx.get("pol"), 1) > 0) &&
+        al_truthy(&(if (cx.get("arch") == "aarch64") {
+            if al_truthy(&(member(al_at(ins, 9), vec![10, 11]))) {
+                (!cx.get("lead").contains_key(i))
+            } else {
+                None
+            }
+        } else {
+            if al_truthy(&(member(al_at(ins, 9), vec![5, 6]))) {
+                (!cx.get("lead").contains_key(i))
+            } else {
+                None
+            }
+        })) &&
+        al_truthy(&(xcl_cc_verdict(cx, i, ins, st, key)))) {
         cons(map_put(cx, "vd", map_put(cx.get("vd"), i, true)), true)
     } else {
         cons(xcl_err(cx, i, "conditional branch on secret data"), None)
@@ -802,7 +922,22 @@ pub fn xcl_sec_keys(st: Val, ks: Val, acc: Val) -> Val {
     }
 }
 
-/// Checks at `ret`: balanced stack pointer, untainted AArch64 link register, no secret vector register and no secret frame cell.
+/// ECC arithmetic leaves must clear scratch registers and flags, or restore their public entry values.
+pub fn xcl_ret_ecc(cx: Val, i: i64, st: Val) -> Val {
+    if (!(al_at(cx.get("pol"), 0) == 3)) {
+        cx
+    } else {
+        let lim = (if (cx.get("arch") == "aarch64") { 31 } else { 16 });
+        let ks = xcl_sec_keys(st, xcl_range(0, lim, vec![80]), None);
+        if ks.is_none() {
+            cx
+        } else {
+            xcl_err_k(cx, i, "gpr", "missing zeroization: secret left in ECC registers or flags at ret")
+        }
+    }
+}
+
+/// Check stack balance, AArch64 link register taint, and the register and frame wipe requirements at each return.
 pub fn xcl_ret(cx: Val, i: i64, st: Val) -> Val {
     let av = cx.get("av");
     let sp = xcl_rv(st, al_at(av, 0));
@@ -812,11 +947,12 @@ pub fn xcl_ret(cx: Val, i: i64, st: Val) -> Val {
     } else {
         cx0
     };
-    let vs = xcl_sec_keys(st, al_at(av, 2), None);
+    let cx1_2 = xcl_ret_ecc(cx1, i, st);
+    let vs = xcl_sec_keys(st, append(cx.get("wipe-gprs"), al_at(av, 2)), None);
     let cx2 = if vs.is_none() {
-        cx1
+        cx1_2
     } else {
-        xcl_err_k(cx1, i, "vec", concat("missing zeroization: secret left in ", string_join(
+        xcl_err_k(cx1_2, i, "vec", concat("missing zeroization: secret left in ", string_join(
             xcl_mapl((|k| {
                 xcl_kname(cx, k)
             }), vs),
@@ -956,20 +1092,48 @@ pub fn xcl_resolve(im: Val, om: Val, n: i64, addr: i64, i: i64, lead: Val, errs:
     }
 }
 
-/// Policy of a known leaf: (vec kind max-verdicts) with kind 0 = probe (public inputs only), 1 = context struct in the
-/// first argument register, 2 = pointer arguments; nil for an unknown symbol.
+/// The x86-64 ECC arithmetic leaves share the stricter register scrub policy and allow no verdict branches.
+pub fn xcl_x64_ecc_leaves() -> Val {
+    vec![
+        "rt_fe25519_mul_hw",
+        "rt_fe25519_sq_hw",
+        "rt_fe25519_add_hw",
+        "rt_fe25519_sub_hw",
+        "rt_p256_mont_mul_hw",
+        "rt_p256_mont_sq_hw",
+        "rt_p256_add_hw",
+        "rt_p256_sub_hw",
+        "rt_p256_dbl_hw",
+        "rt_p256_madd_hw",
+        "rt_fe25519_ed_dbl_hw",
+        "rt_fe25519_ed_add_hw",
+        "rt_ecc_lookup_hw",
+        "rt_mont_mul_hw",
+        "rt_mont_sqr_hw",
+        "rt_mont_gather_hw",
+        "rt_mont_rmodn_hw"
+    ]
+}
+
+/// Policy of a known leaf: (vec kind max-verdicts [strict-cc or GPR wipe list]), or nil for unknown symbols. Kind 0 is a
+/// probe (public inputs only), 1 is a context pointer in the first argument, 2 is pointer arguments, and 3 is
+/// pointer arguments with the ECC register and flag scrub.
 pub fn xcl_policy(arch: String, name: String) -> Val {
     let tbl = if (arch == "aarch64") {
         vec![
             vec!["rt_aead_hw_probe", 0, 0],
             vec!["rt_sha512_hw_probe", 0, 0],
             vec!["rt_pqc_hw_probe", 0, 0],
-            vec!["rt_aead_aes128_ecb_hw", 1, 0],
+            vec!["rt_aead_aes128_ecb_hw", 1, 0, vec![1, 2, 3, 4, 9]],
             vec!["rt_aead_aes128_gcm_hw", 1, 1],
             vec!["rt_aead_aes256_gcm_hw", 1, 1],
-            vec!["rt_aead_chacha20_avx2", 1, 0],
+            vec!["rt_aead_chacha20_avx2", 1, 1, sym("strict-cc")],
             vec!["rt_sha512_blocks_hw", 2, 0],
-            vec!["rt_sha256_blocks_shani", 2, 0]
+            vec!["rt_keccak1x_hw", 2, 0],
+            vec!["rt_sha256_blocks_shani", 2, 0],
+            vec!["rt_sha1_blocks_shani", 2, 0],
+            vec!["rt_ntt_a64", 2, 0],
+            vec!["rt_pqmul_a64", 2, 0]
         ]
     } else {
         vec![
@@ -980,23 +1144,38 @@ pub fn xcl_policy(arch: String, name: String) -> Val {
             vec!["rt_aead_aes128_gcm_hw", 1, 1],
             vec!["rt_aead_aes256_gcm_hw", 1, 1],
             vec!["rt_aead_chacha20_avx2", 1, 1],
+            vec!["rt_aead_chacha20_avx512", 1, 1],
+            vec!["rt_aead_aes256_gcm_siv_hw", 1, 1],
             vec!["rt_sha512_blocks_hw", 2, 0],
+            vec!["rt_sha512_blocks_avx512", 2, 0],
             vec!["rt_keccak1x_hw", 2, 0],
             vec!["rt_keccak4x_hw", 2, 0],
             vec!["rt_ntt_avx2", 2, 4],
             vec!["rt_pqmul_avx2", 2, 2],
-            vec!["rt_sha256_blocks_shani", 2, 0]
+            vec!["rt_sha256_blocks_shani", 2, 0],
+            vec!["rt_sha1_blocks_shani", 2, 0]
         ]
     };
-    xcl_policy_find(tbl, name)
+    if ((arch == "x86-64") && ((name == "rt_ecc_hw_probe") || (name == "rt_modexp_hw_probe"))) {
+        vec![0, 0]
+    } else if ((arch == "x86-64") && al_truthy(&(member(name, xcl_x64_ecc_leaves())))) {
+        vec![3, 0]
+    } else {
+        xcl_policy_find(tbl, name)
+    }
 }
 
 /// Linear lookup in a policy table.
 pub fn xcl_policy_find(tbl: Val, name: String) -> Val {
     if tbl.is_none() {
         None
-    } else if (head(head(tbl)) == name) {
-        vec![nth(1, head(tbl)), nth(2, head(tbl))]
+    } else if (caar(tbl) == name) {
+        let row = cdar(tbl);
+        if tail(tail(row)).is_none() {
+            vec![head(row), nth(1, row)]
+        } else {
+            vec![head(row), nth(1, row), nth(2, row)]
+        }
     } else {
         xcl_policy_find(tail(tbl), name)
     }
@@ -1014,24 +1193,37 @@ pub fn xcl_known_leaves(arch: String) -> Val {
             "rt_aead_aes256_gcm_hw",
             "rt_aead_chacha20_avx2",
             "rt_sha512_blocks_hw",
-            "rt_sha256_blocks_shani"
+            "rt_keccak1x_hw",
+            "rt_sha256_blocks_shani",
+            "rt_sha1_blocks_shani",
+            "rt_ntt_a64",
+            "rt_pqmul_a64"
         ]
     } else {
-        vec![
-            "rt_aead_hw_probe",
-            "rt_sha512_hw_probe",
-            "rt_pqc_hw_probe",
-            "rt_aead_aes128_ecb_hw",
-            "rt_aead_aes128_gcm_hw",
-            "rt_aead_aes256_gcm_hw",
-            "rt_aead_chacha20_avx2",
-            "rt_sha512_blocks_hw",
-            "rt_keccak1x_hw",
-            "rt_keccak4x_hw",
-            "rt_ntt_avx2",
-            "rt_pqmul_avx2",
-            "rt_sha256_blocks_shani"
-        ]
+        xav_append_fast(
+            vec![
+                "rt_aead_hw_probe",
+                "rt_sha512_hw_probe",
+                "rt_pqc_hw_probe",
+                "rt_aead_aes128_ecb_hw",
+                "rt_aead_aes128_gcm_hw",
+                "rt_aead_aes256_gcm_hw",
+                "rt_aead_chacha20_avx2",
+                "rt_aead_chacha20_avx512",
+                "rt_aead_aes256_gcm_siv_hw",
+                "rt_sha512_blocks_hw",
+                "rt_sha512_blocks_avx512",
+                "rt_keccak1x_hw",
+                "rt_keccak4x_hw",
+                "rt_ntt_avx2",
+                "rt_pqmul_avx2",
+                "rt_sha256_blocks_shani",
+                "rt_sha1_blocks_shani",
+                "rt_ecc_hw_probe",
+                "rt_modexp_hw_probe"
+            ],
+            xcl_x64_ecc_leaves()
+        )
     }
 }
 
@@ -1119,8 +1311,27 @@ pub fn xcl_audit(code: String, p: i64, size: i64, addr: i64, arch: String, sym_2
     let pk = al_at(pol, 0);
     let av = xcl_av(arch, pk);
     let ctxk = (if (arch == "aarch64") { 0 } else { 7 });
-    let st0 = xcl_init_st(al_at(av, 0), (if (pk == 1) { vec![cons(ctxk, 3)] } else { None }));
+    let init_regs = (if (pk == 1) { vec![cons(ctxk, 3)] } else { (if ((arch == "x86-64") &&
+        ((sym_2 == "rt_p256_madd_hw") ||
+            (sym_2 == "rt_fe25519_ed_add_hw") ||
+            (sym_2 == "rt_mont_gather_hw"))) { vec![cons(2, 2)] } else { (if ((arch == "x86-64") && (sym_2 == "rt_ecc_lookup_hw")) { vec![cons(8, 2)] } else { None }) }) });
+    let st0 = xcl_init_st(al_at(av, 0), init_regs);
+    let extra = (if (pol.len() > 2) { al_at(pol, 2) } else { None });
+    let strict_cc = al_eq(extra, sym("strict-cc"));
+    let cc_sig = if al_truthy(&(strict_cc)) {
+        xcl_unhex("ee1d40f9 c60140f9 c70540f9 080106ca 290107ca 080109aa", 0, None)
+    } else {
+        None
+    };
     let cx0 = xcl_cx_new(vec![
+        "cc-verdict",
+        cc_sig,
+        "wipe-gprs",
+        (if al_truthy(&(strict_cc)) { None } else { extra }),
+        "code",
+        code,
+        "base",
+        p,
         "ins",
         al_at(r, 0),
         "n",
@@ -1300,7 +1511,7 @@ pub fn xcl_vd(ins: Val) -> Val {
     vec_set(ins, 7, true)
 }
 
-/// Condition class of x86 condition code cc for compare refinement.
+/// Condition class of x86 condition code cc for compare refinement (1..4) and verdict zero-test (5=jz, 6=jnz).
 pub fn xcl_x86_cls(cc: i64) -> i64 {
     if (cc == 2) {
         1
@@ -1310,6 +1521,10 @@ pub fn xcl_x86_cls(cc: i64) -> i64 {
         3
     } else if (cc == 7) {
         4
+    } else if (cc == 4) {
+        5
+    } else if (cc == 5) {
+        6
     } else {
         0
     }
@@ -1421,7 +1636,7 @@ pub fn xcl_x86_alu(code: String, p0: i64, q: i64, end: i64, pf: i64, rex: i64, b
                 } else {
                     xcl_eop(n, 0, mr, vec![ek], w, true, None, vec![gk, 80], xcl_alu_ss(k, vec![gk]), nm)
                 };
-                if (al_truthy(&(r3)) && (k == 1) && (!(gk == ek))) {
+                if (al_truthy(&(r3)) && (k == 1) && (w == 8) && (!(gk == ek))) {
                     xcl_vd(ins)
                 } else {
                     ins
@@ -1488,7 +1703,12 @@ pub fn xcl_x86_grp2(code: String, p0: i64, q: i64, end: i64, pf: i64, rex: i64, 
         if (al_wrap((p0 + n)) > end) {
             xcl_bad(0, "truncated")
         } else {
-            xcl_eop(n, 0, mr, vec![ek], (if al_truthy(&(byte)) { 1 } else { xcl_ow(pf, rex) }), true, true, vec![80], (if (b >= 210) { vec![1, 80] } else { vec![80] }), "shift")
+            let ins = xcl_eop(n, (if (b >= 210) { 17 } else { 0 }), mr, vec![ek], (if al_truthy(&(byte)) { 1 } else { xcl_ow(pf, rex) }), true, true, vec![80], (if (b >= 210) { vec![1, 80] } else { vec![80] }), "shift");
+            if (b >= 210) {
+                vec_set(ins, 9, 1)
+            } else {
+                ins
+            }
         }
     }
 }
@@ -1581,10 +1801,10 @@ pub fn xcl_x86_movs(code: String, p0: i64, q: i64, end: i64, pf: i64, rex: i64, 
         } else if (b == 141) {
             if (al_at(mr, 1) == 3) {
                 xcl_bad(n, "lea with a register operand")
+            } else if ((w == 8) || (al_at(al_at(mr, 4), 0) == -2)) {
+                xcl_ins(n, 12, vec![gk], (if (w == 2) { vec![gk] } else { None }), xcl_memw(al_at(mr, 4), 0, 0), -1, "lea")
             } else if (w == 2) {
                 xcl_ins(n, 0, vec![gk], cons(gk, xcl_mregs(al_at(mr, 4))), None, -1, "lea")
-            } else if (w == 8) {
-                xcl_ins(n, 12, vec![gk], None, xcl_memw(al_at(mr, 4), 0, 0), -1, "lea")
             } else {
                 xcl_ins(n, 0, vec![gk], xcl_mregs(al_at(mr, 4)), None, -1, "lea")
             }
@@ -1622,6 +1842,8 @@ pub fn xcl_x86_1b(code: String, p0: i64, q: i64, end: i64, addr: i64, pf: i64, r
         } else {
             xcl_ins(n1, 9, vec![(al_wrap((b - 88)) | bx)], None, None, -1, "pop")
         }
+    } else if ((!((pf & 1) == 0)) && (((b >= 112) && (b < 128)) || (b == 195) || (b == 233) || (b == 235))) {
+        xcl_bad(n1, "operand-size prefixed near branch or return (vendor-dependent width)")
     } else if ((b >= 112) && (b < 128)) {
         if (al_wrap((q + 1)) >= end) {
             xcl_bad(0, "truncated")
@@ -1708,9 +1930,11 @@ pub fn xcl_x86_0f(code: String, p0: i64, q: i64, end: i64, addr: i64, pf: i64, r
         } else if (b == 58) {
             xcl_x86_0f3a(code, p0, al_wrap((q + 1)), end, pf, rex)
         } else if (b == 162) {
-            xcl_pub(n1, vec![0, 1, 2, 3], -1, "cpuid")
+            xcl_ins(n1, 0, vec![0, 1, 2, 3], vec![0, 1], None, -1, "cpuid")
         } else if ((b == 1) && (al_wrap((q + 1)) < end) && (al_at(code, al_wrap((q + 1))) == 208)) {
-            xcl_pub(al_wrap((n1 + 1)), vec![0, 2], -1, "xgetbv")
+            xcl_ins(al_wrap((n1 + 1)), 0, vec![0, 2], vec![1], None, -1, "xgetbv")
+        } else if ((b >= 128) && (b < 144) && (!((pf & 1) == 0))) {
+            xcl_bad(n1, "operand-size prefixed near branch or return (vendor-dependent width)")
         } else if ((b >= 128) && (b < 144)) {
             if (al_wrap((q + 5)) > end) {
                 xcl_bad(0, "truncated")
@@ -1843,18 +2067,35 @@ pub fn xcl_x86_sse(code: String, p0: i64, q: i64, end: i64, pf: i64, rex: i64, b
     }
 }
 
-/// Three-byte map 0F 38 (pshufb, aesenc*, aesimc, ptest, sha256rnds2/msg1/msg2).
+/// ADX preserves every flag except its own carry bit. The shared flags key joins all flags, so it is both read
+/// and written, even when the two explicit operands are public.
+pub fn xcl_x86_adx(code: String, p0: i64, q: i64, end: i64, pf: i64, rex: i64) -> Val {
+    let mr = xcl_modrm(code, al_wrap((q + 1)), end, rex);
+    if mr.is_none() {
+        xcl_bad(0, "truncated ADX operand")
+    } else {
+        let g = al_at(mr, 2);
+        let n = al_wrap((al_wrap((al_wrap((q - p0)) + 1)) + al_at(mr, 0)));
+        xcl_eop(n, 0, mr, vec![al_at(mr, 3)], (if ((rex & 8) == 0) { 4 } else { 8 }), true, None, vec![g, 80], vec![g, 80], (if (pf == 1) { "adcx" } else { "adox" }))
+    }
+}
+
+/// Three-byte map 0F 38 (ADX, pshufb, aesenc*, aesimc, ptest, sha1nexte/msg1/msg2, sha256rnds2/msg1/msg2).
 pub fn xcl_x86_0f38(code: String, p0: i64, q: i64, end: i64, pf: i64, rex: i64) -> Val {
     if (q >= end) {
         xcl_bad(0, "truncated")
     } else {
         let b = al_at(code, q);
-        if ((pf == 1) && al_truthy(&(member(b, vec![0, 220, 221, 222, 223, 4, 11, 28, 29, 30])))) {
+        if ((b == 246) && ((pf == 1) || (pf == 4))) {
+            xcl_x86_adx(code, p0, q, end, pf, rex)
+        } else if ((pf == 1) && al_truthy(&(member(b, vec![0, 220, 221, 222, 223, 4, 11, 28, 29, 30])))) {
             xcl_xop(code, p0, q, end, rex, 0, 16, 0, "sse38", None, None, None)
         } else if ((pf == 1) && (b == 219)) {
             xcl_xop(code, p0, q, end, rex, 1, 16, 0, "aesimc", None, None, None)
         } else if ((pf == 1) && (b == 23)) {
             xcl_xop(code, p0, q, end, rex, 3, 16, 0, "ptest", None, None, None)
+        } else if ((pf == 0) && ((b == 200) || (b == 201) || (b == 202))) {
+            xcl_xop(code, p0, q, end, rex, 0, 16, 0, "sha1", None, None, None)
         } else if ((pf == 0) && (b == 203)) {
             xcl_xop(code, p0, q, end, rex, 0, 16, 0, "sha256rnds2", None, None, vec![16])
         } else if ((pf == 0) && ((b == 204) || (b == 205))) {
@@ -1865,7 +2106,7 @@ pub fn xcl_x86_0f38(code: String, p0: i64, q: i64, end: i64, pf: i64, rex: i64) 
     }
 }
 
-/// Three-byte map 0F 3A (palignr, pclmulqdq, aeskeygenassist, pblendw).
+/// Three-byte map 0F 3A (palignr, pclmulqdq, aeskeygenassist, pblendw, sha1rnds4).
 pub fn xcl_x86_0f3a(code: String, p0: i64, q: i64, end: i64, pf: i64, rex: i64) -> Val {
     if (q >= end) {
         xcl_bad(0, "truncated")
@@ -1875,6 +2116,8 @@ pub fn xcl_x86_0f3a(code: String, p0: i64, q: i64, end: i64, pf: i64, rex: i64) 
             xcl_xop(code, p0, q, end, rex, 0, 16, 1, "sse3a", None, None, None)
         } else if ((pf == 1) && (b == 223)) {
             xcl_xop(code, p0, q, end, rex, 1, 16, 1, "aeskeygenassist", None, None, None)
+        } else if ((pf == 0) && (b == 204)) {
+            xcl_xop(code, p0, q, end, rex, 0, 16, 1, "sha1rnds4", None, None, None)
         } else {
             xcl_bad(al_wrap((al_wrap((q - p0)) + 1)), concat("unknown opcode 0x0f 0x3a 0x", xcl_hex(b)))
         }
@@ -2024,7 +2267,7 @@ pub fn xcl_vex_op(code: String, p0: i64, q: i64, end: i64, rx: i64, mm: i64, pp:
     } else {
         let f = xcl_vex_form(mm, pp, o);
         let mr = xcl_modrm(code, al_wrap((q + 1)), end, rx);
-        if ((f == 0) || mr.is_none()) {
+        if ((f == 0) || mr.is_none() || ((f == 8) && (!(l == 0)))) {
             xcl_bad(n1, concat("unmodeled VEX opcode map ", mm.to_string(), " 0x", xcl_hex(o)))
         } else {
             let isz = (if ((mm == 3) || ((mm == 1) && (o >= 112) && (o <= 115))) { 1 } else { 0 });
@@ -2282,8 +2525,60 @@ pub fn xcl_find_symtab(s: String, shoff: i64, i: i64, n: i64) -> i64 {
     }
 }
 
-/// Collect executable STT_FUNC symbols: map name -> (vec file-offset address size).
-pub fn xcl_syms(s: String, shoff: i64, shnum: i64, so: i64, stro: i64, i: i64, n: i64, acc: Val) -> Val {
+/// Verify that virtual range [va, va + sz) maps uniquely into one executable file-backed PT_LOAD at file offset foff
+/// with no other PT_LOAD overlapping any 4 KiB loader page intersecting [va, va + sz).
+pub fn xcl_ptload_ok(s: String, phoff: i64, phent: i64, phnum: i64, i: i64, va: i64, sz: i64, foff: i64, hits: i64) -> bool {
+    if (i >= phnum) {
+        (hits == 1)
+    } else {
+        let p = al_wrap((phoff + al_wrap((i * phent))));
+        let pt = bytes_u32_at(s, p);
+        if (!(pt == 1)) {
+            xcl_ptload_ok(s, phoff, phent, phnum, al_wrap((i + 1)), va, sz, foff, hits)
+        } else {
+            let pf = bytes_u32_at(s, al_wrap((p + 4)));
+            let po = bytes_u64_at(s, al_wrap((p + 8)));
+            let pv = bytes_u64_at(s, al_wrap((p + 16)));
+            let pfsz = bytes_u64_at(s, al_wrap((p + 32)));
+            let pmsz = bytes_u64_at(s, al_wrap((p + 40)));
+            let end = al_wrap((va + sz));
+            let pve = al_wrap((pv + pmsz));
+            let pfe = al_wrap((po + pfsz));
+            let va_pg = (va & -4096);
+            let end_pg = (al_wrap((end + 4095)) & -4096);
+            let pv_pg = (pv & -4096);
+            let pve_pg = (al_wrap((pve + 4095)) & -4096);
+            if ((po < 0) ||
+                (pv < 0) ||
+                (pfsz < 0) ||
+                (pmsz < 0) ||
+                (pfsz > pmsz) ||
+                (pve < pv) ||
+                (pfe < po) ||
+                (pfe > s.len()) ||
+                (va < 0) ||
+                (end < va) ||
+                (end_pg < va_pg) ||
+                (pve_pg < pv_pg)) {
+                None
+            } else if ((end_pg <= pv_pg) || (va_pg >= pve_pg)) {
+                xcl_ptload_ok(s, phoff, phent, phnum, al_wrap((i + 1)), va, sz, foff, hits)
+            } else if ((!((pf & 1) == 0)) &&
+                (va >= 0) &&
+                (end >= va) &&
+                (va >= pv) &&
+                (end <= al_wrap((pv + pfsz))) &&
+                (al_wrap((po + al_wrap((va - pv)))) == foff)) {
+                xcl_ptload_ok(s, phoff, phent, phnum, al_wrap((i + 1)), va, sz, foff, al_wrap((hits + 1)))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Collect executable STT_FUNC symbols: map name -> (vec file-offset address size), or 'dup if distinct ranges share a name.
+pub fn xcl_syms(s: String, shoff: i64, shnum: i64, so: i64, stro: i64, phoff: i64, phent: i64, phnum: i64, i: i64, n: i64, acc: Val) -> Val {
     if (i >= n) {
         acc
     } else {
@@ -2293,25 +2588,37 @@ pub fn xcl_syms(s: String, shoff: i64, shnum: i64, so: i64, stro: i64, i: i64, n
         let sz = bytes_u64_at(s, al_wrap((e + 16)));
         let ok = (((al_at(s, al_wrap((e + 4))) & 15) == 2) && ((shndx > 0) && (shndx < shnum)));
         let sh = (if al_truthy(&(ok)) { xcl_shdr(s, shoff, shndx) } else { None });
+        let foff = (if al_truthy(&(ok)) { al_wrap((al_at(sh, 3) + al_wrap((val - al_at(sh, 2))))) } else { 0 });
         let good = if al_truthy(&(ok)) {
-            (
-                (!((al_at(sh, 1) & 4) == 0)) &&
-                (
-                    (val >= al_at(sh, 2)) &&
-                    (
-                        (al_wrap((val + sz)) <= al_wrap((al_at(sh, 2) + al_at(sh, 4)))) &&
-                        (al_wrap((al_wrap((al_at(sh, 3) + al_wrap((val - al_at(sh, 2))))) + sz)) <= s.len())
-                    )
-                )
-            )
+            if (!((al_at(sh, 1) & 4) == 0)) {
+                if (sz > 0) {
+                    if (val >= al_at(sh, 2)) {
+                        if (al_wrap((val + sz)) <= al_wrap((al_at(sh, 2) + al_at(sh, 4)))) {
+                            if (al_wrap((foff + sz)) <= s.len()) {
+                                (if (phnum == 0) { true } else { xcl_ptload_ok(s, phoff, phent, phnum, 0, val, sz, foff, 0) })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else {
             None
         };
-        xcl_syms(s, shoff, shnum, so, stro, al_wrap((i + 1)), n, if al_truthy(&(good)) {
-            map_put(acc, xcl_cstr(s, al_wrap((stro + bytes_u32_at(s, e)))), vec![al_wrap((al_at(sh, 3) + al_wrap((val - al_at(sh, 2))))), val, sz])
-        } else {
-            acc
-        })
+        let nm = (if al_truthy(&(ok)) { xcl_cstr(s, al_wrap((stro + bytes_u32_at(s, e)))) } else { "" });
+        let rec = (if al_truthy(&(good)) { vec![foff, val, sz] } else { sym("bad") });
+        let prev = (if al_truthy(&(ok)) { acc.get(nm) } else { None });
+        let next_v = (if (!al_truthy(&(good))) { sym("bad") } else { (if al_eq(prev, sym("bad")) { sym("bad") } else { (if (prev.is_none() || (prev == rec)) { rec } else { sym("dup") }) }) });
+        xcl_syms(s, shoff, shnum, so, stro, phoff, phent, phnum, al_wrap((i + 1)), n, (if (al_truthy(&(ok)) && (nm.len() > 0)) { map_put(acc, nm, next_v) } else { acc }))
     }
 }
 
@@ -2323,12 +2630,22 @@ pub fn xcl_elf(s: String) -> Val {
         (!(al_at(s, 5) == 1))) {
         "not an ELF64 little-endian file"
     } else {
+        let etype = bytes_u16_at(s, 16);
         let mach = bytes_u16_at(s, 18);
+        let phoff = bytes_u64_at(s, 32);
+        let phent = bytes_u16_at(s, 54);
+        let phnum = bytes_u16_at(s, 56);
         let shoff = bytes_u64_at(s, 40);
         let shnum = bytes_u16_at(s, 60);
         let arch = (if (mach == 62) { "x86-64" } else { (if (mach == 183) { "aarch64" } else { None }) });
         if arch.is_none() {
             "unsupported ELF machine (expected x86-64 or AArch64)"
+        } else if ((!(etype == 1)) &&
+            ((phnum == 0) ||
+                (phent < 56) ||
+                (phoff < 0) ||
+                (al_wrap((phnum * phent)) > al_wrap((s.len() - phoff))))) {
+            "missing or truncated ELF program headers"
         } else if (shnum == 0) {
             "no section headers and no .symtab (build the binary with -g)"
         } else if (al_wrap((shoff + al_wrap((shnum * 64)))) > s.len()) {
@@ -2345,7 +2662,7 @@ pub fn xcl_elf(s: String) -> Val {
                 } else {
                     vec![
                         arch,
-                        xcl_syms(s, shoff, shnum, al_at(sh, 3), al_at(xcl_shdr(s, shoff, lk), 3), 0, al_wrap(al_div(al_at(sh, 4), 24)), HashMap::new())
+                        xcl_syms(s, shoff, shnum, al_at(sh, 3), al_at(xcl_shdr(s, shoff, lk), 3), phoff, phent, (if (etype == 1) { 0 } else { phnum }), 0, al_wrap(al_div(al_at(sh, 4), 24)), HashMap::new())
                     ]
                 }
             }
@@ -2380,6 +2697,12 @@ pub fn xcl_run_syms(s: String, arch: String, syms: Val, names: Val, req: bool, o
             } else {
                 xcl_run_syms(s, arch, syms, tail(names), req, ok, cnt)
             }
+        } else if al_eq(e, sym("dup")) {
+            print(concat("CT-LEAF FAIL ", arch, " ", nm, ": duplicate executable symbol definitions"));
+            xcl_run_syms(s, arch, syms, tail(names), req, None, al_wrap((cnt + 1)))
+        } else if al_eq(e, sym("bad")) {
+            print(concat("CT-LEAF FAIL ", arch, " ", nm, ": symbol failed executable PT_LOAD/section validation"));
+            xcl_run_syms(s, arch, syms, tail(names), req, None, al_wrap((cnt + 1)))
         } else {
             let pol = {
                 let p = xcl_policy(arch, nm);

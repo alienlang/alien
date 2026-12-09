@@ -218,7 +218,7 @@ func xclA64Dpi(w int64) any {
 	k := xclAb(w, 23, 3)
 	s := (xclAb(w, 29, 1) == 1)
 	if (k < 2) {
-		return xclPub(4, xclAz(rd), -1, "adr")
+		return xclIns(4, 12, xclAz(rd), nil, []any{-2, -1, 0, 0, 0, 1}, -1, "adr")
 	} else if (k == 2) {
 		imm := alWrap(alShl(xclAb(w, 10, 12), func() any { if (xclAb(w, 22, 1) == 1) { return 12 }; return 0 }()))
 		sub := (xclAb(w, 30, 1) == 1)
@@ -277,6 +277,12 @@ func xclA64Dpi(w int64) any {
 		}
 	} else if (k == 3) {
 		return xclBad(4, "add/sub immediate with tags")
+	} else if ((k == 6) && (xclAb(w, 29, 3) == 6) && (xclAb(w, 16, 7) == 64) && (xclAb(w, 10, 6) <= 30)) {
+		return vecSet(
+			xclIns(4, 16, xclAz(rd), xclAz(rn), nil, -1, "ubfx lo"),
+			9,
+			alWrap((alWrap(alShl(2, xclAb(w, 10, 6))) - 1)),
+		)
 	} else if (k == 6) {
 		return xclA4(
 			xclAz(rd),
@@ -313,7 +319,13 @@ func xclA64Dpr(w int64) any {
 			}
 		} else if (opc == 3) {
 			return xclA4(alCons(80, xclAz(rd)), xavAppendFast(xclAz(rn), xclAz(rm)), "ands")
-		} else if ((opc == 1) && (nb == 0) && (!(rn == rm)) && (!(rn == 31)) && (!(rm == 31))) {
+		} else if ((opc == 1) &&
+			(nb == 0) &&
+			alTruthy(sh0) &&
+			(xclAb(w, 31, 1) == 1) &&
+			(!(rn == rm)) &&
+			(!(rn == 31)) &&
+			(!(rm == 31))) {
 			return xclVd(xclA4(xclAz(rd), []any{rn, rm}, "orr"))
 		} else {
 			return xclA4(xclAz(rd), xavAppendFast(xclAz(rn), xclAz(rm)), "logic")
@@ -354,11 +366,11 @@ func xclA64Dpr(w int64) any {
 		} else {
 			return xclA4(ds, alCons(rn, xclAz(rm)), "addsub-ext")
 		}
-	} else if ((w & 534773760) == 436207616) {
+	} else if ((w & 534838272) == 436207616) {
 		return xclA4(
 			func() any { if alTruthy(s) { return alCons(80, xclAz(rd)) }; return xclAz(rd) }(),
 			alCons(80, xavAppendFast(xclAz(rn), xclAz(rm))),
-			"adc",
+			func() any { if alTruthy(s) { return "adcs/sbcs" }; return "adc/sbc" }(),
 		)
 	} else if ((w & 534773760) == 440401920) {
 		return xclA4(
@@ -376,8 +388,8 @@ func xclA64Dpr(w int64) any {
 	}
 }
 
-// Data processing (register), remaining groups: 2-source (divides forbidden), 1-source (clz/cls are bit scans),
-// 3-source multiplies.
+// Data processing (register), remaining groups: 2-source (divides forbidden), 1-source (clz/cls are bit scans;
+// pointer authentication fails closed), 3-source multiplies.
 func xclA64Dpr2(w int64, rd int64, rn int64, rm int64) any {
 	if ((w & 1608515584) == 448790528) {
 		o := xclAb(w, 10, 6)
@@ -386,20 +398,30 @@ func xclA64Dpr2(w int64, rd int64, rn int64, rm int64) any {
 				4,
 				func() any { if (o == 2) { return "udiv (variable-latency divide)" }; return "sdiv (variable-latency divide)" }(),
 			)
-		} else if (((o >= 8) && (o <= 11)) || ((o >= 16) && (o <= 23))) {
-			return xclA4(xclAz(rd), xavAppendFast(xclAz(rn), xclAz(rm)), "shiftv/crc32")
+		} else if ((o >= 8) && (o <= 11)) {
+			if (rm == 31) {
+				return xclA4(xclAz(rd), xclAz(rn), "shiftv")
+			} else {
+				return vecSet(xclIns(4, 17, xclAz(rd), xavAppendFast(xclAz(rn), []any{rm}), nil, -1, "shiftv"), 9, rm)
+			}
+		} else if ((o >= 16) && (o <= 23)) {
+			return xclA4(xclAz(rd), xavAppendFast(xclAz(rn), xclAz(rm)), "crc32")
 		} else {
 			return xclBad(4, "unmodeled 2-source")
 		}
 	} else if ((w & 1608515584) == 1522532352) {
 		o := xclAb(w, 10, 6)
-		if (o <= 3) {
+		if ((!(xclAb(w, 16, 5) == 0)) || (xclAb(w, 29, 1) == 1)) {
+			return xclBad(4, "unmodeled 1-source (pointer authentication)")
+		} else if (o <= 3) {
 			return xclA4(xclAz(rd), xclAz(rn), "rbit/rev")
 		} else if (o <= 5) {
 			return xclIns(4, 13, xclAz(rd), xclAz(rn), nil, -1, "clz/cls")
 		} else {
 			return xclBad(4, "unmodeled 1-source")
 		}
+	} else if ((w & 4292934656) == 2613083136) {
+		return xclA4(xclAz(rd), xavAppendFast(xclAz(rn), xclAz(rm)), "umulh")
 	} else if ((w & 520093696) == 452984832) {
 		return xclA4(
 			xclAz(rd),
@@ -579,11 +601,15 @@ func xclA64Simd(w int64) any {
 			func() any { if (xclAb(w, 12, 5) < 6) { return []any{rd, rn} }; return []any{rn} }(),
 			"aes",
 		)
-	} else if ((w & 4280323072) == 1577058304) {
-		return xclA4([]any{rd}, []any{rd, rn, rm}, "sha256 3-reg")
-	} else if ((w & 4294839296) == 1579681792) {
-		return xclA4([]any{rd}, []any{rd, rn}, "sha256su0")
-	} else if ((w & 4292915200) == 3462430720) {
+	} else if (((w & 4292905984) == 1577058304) && (xclAb(w, 12, 3) <= 6)) {
+		return xclA4([]any{rd}, []any{rd, rn, rm}, "sha 3-reg")
+	} else if ((w & 4294966272) == 1579681792) {
+		return xclA4([]any{rd}, []any{rn}, "sha1h")
+	} else if (((w & 4294966272) == 1579685888) || ((w & 4294966272) == 1579689984)) {
+		return xclA4([]any{rd}, []any{rd, rn}, "sha1su1/sha256su0")
+	} else if ((w & 4292934656) == 3462433792) {
+		return xclA4([]any{rd}, []any{rn, rm}, "rax1")
+	} else if (((w & 4292931584) == 3462430720) && (xclAb(w, 10, 2) <= 2)) {
 		return xclA4([]any{rd}, []any{rd, rn, rm}, "sha512 3-reg")
 	} else if ((w & 4294963200) == 3468722176) {
 		return xclA4([]any{rd}, []any{rd, rn}, "sha512su0")
@@ -616,7 +642,7 @@ func xclA64Simd(w int64) any {
 		o := xclAb(w, 12, 5)
 		return xclA4(
 			[]any{rd},
-			func() any { if ((o == 3) || (alTruthy(member(o, []any{18, 20, 22})) && (xclAb(w, 30, 1) == 1))) { return []any{rd, rn} }; return []any{rn} }(),
+			func() any { if ((o == 3) || (o == 6) || (alTruthy(member(o, []any{18, 20, 22})) && (xclAb(w, 30, 1) == 1))) { return []any{rd, rn} }; return []any{rn} }(),
 			"simd 2-misc",
 		)
 	} else if ((w & 2671643648) == 238028800) {
@@ -666,7 +692,7 @@ func xclA64Simd(w int64) any {
 }
 
 // Advanced SIMD three-same: eor v, v (same register) is a zero idiom, orr v, v a move; bsl/bit/bif, mla/mls,
-// saba/uaba and fmla also read the destination.
+// saba/uaba, fmla/fmls, fmlal/fmlsl (opcode 29, U = 0) and fmlal2/fmlsl2 also read the destination.
 func xclA643same(w int64, rd int64, rn int64, rm int64) any {
 	o := xclAb(w, 11, 5)
 	u := xclAb(w, 29, 1)
@@ -677,7 +703,11 @@ func xclA643same(w int64, rd int64, rn int64, rm int64) any {
 		return xclPub(4, []any{rd}, 0, "eor zero")
 	} else if ((o == 3) && (u == 0) && (sz == 2) && (rn == rm)) {
 		return xclIns(4, 1, []any{rd}, []any{rn}, nil, -1, "mov")
-	} else if (((o == 3) && (u == 1) && (sz > 0)) || (o == 15) || (o == 18) || (o == 25)) {
+	} else if (((o == 3) && (u == 1) && (sz > 0)) ||
+		(o == 15) ||
+		(o == 18) ||
+		(o == 25) ||
+		((o == 29) && (u == 0))) {
 		return xclA4([]any{rd}, []any{rd, rn, rm}, "simd 3-same acc")
 	} else {
 		return xclA4([]any{rd}, []any{rn, rm}, "simd 3-same")
@@ -799,12 +829,64 @@ func xclUnitCases() any {
 		},
 		[]any{
 			"x86-64",
-			"488b7708 488b5710 31c9 4531c9 0fb6040e 440fb6040a 4431c0 4409c8 750d 4883c101 4883f910 72e5 31c0 c3 b801000000 c3",
+			"488b7708 488b5710 31c9 4531c9 0fb6040e 440fb6040a 4431c0 4c09c8 750d 4883c101 4883f910 72e5 31c0 c3 b801000000 c3",
 			nil,
 			"verdict branch inside a loop",
 			"rt_aead_aes128_gcm_hw",
 		},
 		[]any{"x86-64", "488b7708 488b06 488b4e08 4809c8 7400 c3", true, "", "rt_aead_aes128_gcm_hw"},
+		[]any{"x86-64", "488b442408 4885c0 7400 c3", nil, "stack load above the entry stack pointer"},
+		[]any{"x86-64", "488b4424c0 4885c0 7400 c3", nil, "conditional branch on secret data"},
+		[]any{
+			"aarch64",
+			"ff4300d1 e10340f9 610000b4 ff430091 c0035fd6 ff430091 c0035fd6",
+			nil,
+			"conditional branch on secret data",
+		},
+		[]any{
+			"x86-64",
+			"488b7708 488b06 488b4e08 08c8 7a00 c3",
+			nil,
+			"conditional branch on secret data",
+			"rt_aead_aes128_gcm_hw",
+		},
+		[]any{
+			"x86-64",
+			"488b7708 488b06 488b4e08 09c8 7800 c3",
+			nil,
+			"conditional branch on secret data",
+			"rt_aead_aes128_gcm_hw",
+		},
+		[]any{
+			"x86-64",
+			"4883ec10 4885ff 740a 48c7042400000000 eb02 eb00 488b0424 4885c0 7400 4883c410 c3",
+			nil,
+			"conditional branch on secret data",
+		},
+		[]any{
+			"x86-64",
+			"4883ec10 4885ff 7408 48c7042400000000 488b0424 4885c0 7400 4883c410 c3",
+			nil,
+			"conditional branch on secret data",
+		},
+		[]any{
+			"x86-64",
+			"4883ec10 4885ff 7416 48c7042400000000 488b0424 4885c0 7400 4883c410 c3 48c7042401000000 ebe8",
+			true,
+			"",
+		},
+		[]any{
+			"aarch64",
+			"ff4300d1 610000b4 ff0300f9 02000014 01000014 e20340f9 220000b4 ff430091 c0035fd6",
+			nil,
+			"conditional branch on secret data",
+		},
+		[]any{
+			"x86-64",
+			"4883ec10 4885ff 740d f30f6f07 f30f7f0424 660fefc0 eb00 4883c410 c3",
+			nil,
+			"stack cells hold secret",
+		},
 		[]any{
 			"aarch64",
 			"010440f9 020840f9 030080d2 24686338 45686338 8400054a 840007aa a40000b5 63040091 7f4000f1 23ffff54 c0035fd6 c0035fd6",
@@ -819,8 +901,77 @@ func xclUnitCases() any {
 			"",
 			"rt_aead_aes128_gcm_hw",
 		},
+		[]any{
+			"aarch64",
+			"010440f9 240040f9 250440f9 8400052a 240000b4 c0035fd6",
+			nil,
+			"conditional branch on secret data",
+			"rt_aead_aes128_gcm_hw",
+		},
+		[]any{
+			"aarch64",
+			"010440f9 240040f9 250440f9 84fc45aa 240000b4 c0035fd6",
+			nil,
+			"conditional branch on secret data",
+			"rt_aead_aes128_gcm_hw",
+		},
+		[]any{
+			"aarch64",
+			"010440f9 240040f9 250440f9 840005aa 24000034 c0035fd6",
+			nil,
+			"conditional branch on secret data",
+			"rt_aead_aes128_gcm_hw",
+		},
+		[]any{
+			"aarch64",
+			"010440f9 240040f9 250440f9 840005aa 24000036 c0035fd6",
+			nil,
+			"conditional branch on secret data",
+			"rt_aead_aes128_gcm_hw",
+		},
+		[]any{
+			"aarch64",
+			"010440f9 240040f9 250440f9 400000b4 840005aa 240000b4 c0035fd6",
+			nil,
+			"conditional branch on secret data",
+			"rt_aead_aes128_gcm_hw",
+		},
 		[]any{"aarch64", "0000c03d 2028a14e c0035fd6", nil, "secret left in v0"},
 		[]any{"aarch64", "0000c03d 2040a14e c0035fd6", nil, "secret left in v0"},
+		[]any{"aarch64", "0000c03d 038c65ce 00e4006f c0035fd6", nil, "secret left in v3"},
+		[]any{"aarch64", "0000c03d 038c65ce 00e4006f 03e4006f c0035fd6", true, ""},
+		[]any{"aarch64", "0000c03d 808c65ce c0035fd6", true, ""},
+		[]any{"aarch64", "ff831ff8 c0035fd6", nil, "outside the allocated frame"},
+		[]any{"aarch64", "e10340f9 c0035fd6", nil, "outside the allocated frame"},
+		[]any{"aarch64", "ff4308d1 212040d3 e06ba13c 00e4006f ff430891 c0035fd6", true, ""},
+		[]any{
+			"aarch64",
+			"010040f9 212040d3 410000b4 c0035fd6 c0035fd6",
+			nil,
+			"conditional branch on secret data",
+		},
+		[]any{
+			"aarch64",
+			"0b0040f9 610140b9 c0035fd6",
+			nil,
+			"secret left in x1",
+			"rt_aead_aes128_ecb_hw",
+		},
+		[]any{"aarch64", "0b0040f9 610140b9 010080d2 c0035fd6", true, "", "rt_aead_aes128_ecb_hw"},
+		[]any{
+			"aarch64",
+			"ef0300aa ee1d40f9 c60140f9 c70540f9 080106ca 290107ca 080109aa 280000b4 c0035fd6",
+			true,
+			"",
+			"rt_aead_chacha20_avx2",
+		},
+		[]any{
+			"aarch64",
+			"ef0300aa ee1d40f9 c60140f9 c70540f9 080106ca 1f2003d5 080109aa 280000b4 c0035fd6",
+			nil,
+			"conditional branch on secret data",
+			"rt_aead_chacha20_avx2",
+		},
 		[]any{
 			"aarch64",
 			"ff8300d1 0000c03d e003803d e10b8039 00e4006f e003803d ff830091 410000b4 c0035fd6 c0035fd6",
@@ -902,6 +1053,31 @@ func xclUnitCases() any {
 			nil,
 			"missing zeroization",
 		},
+		[]any{"aarch64", "200040f9 4000c1da 400000b4 c0035fd6 c0035fd6", nil, "pointer authentication"},
+		[]any{"aarch64", "200040f9 4010c1da 400000b4 c0035fd6 c0035fd6", nil, "pointer authentication"},
+		[]any{"aarch64", "0000c03d 01e4006f 2068204e 01e4006f c0035fd6", nil, "secret left in v0"},
+		[]any{"aarch64", "0000c03d 01e4006f 2068204e 00e4006f 01e4006f c0035fd6", true, ""},
+		[]any{
+			"aarch64",
+			"0000c03d 01e4006f 02e4006f 20ec220e 01e4006f 02e4006f c0035fd6",
+			nil,
+			"secret left in v0",
+		},
+		[]any{
+			"aarch64",
+			"0000c03d 01e4006f 02e4006f 20eca20e 01e4006f 02e4006f c0035fd6",
+			nil,
+			"secret left in v0",
+		},
+		[]any{"x86-64", "488b07 31c9 660f8500000000 c3", nil, "operand-size prefixed"},
+		[]any{"x86-64", "66eb00 c3", nil, "operand-size prefixed"},
+		[]any{"x86-64", "66c3", nil, "operand-size prefixed"},
+		[]any{"x86-64", "f3c3", true, ""},
+		[]any{"x86-64", "31c9 480f8500000000 c3", true, ""},
+		[]any{"x86-64", "488b0f 48d3e0 c3", nil, "secret variable shift count"},
+		[]any{"x86-64", "b903000000 488b07 48d3e0 c3", true, ""},
+		[]any{"aarch64", "020040f9 2020c29a c0035fd6", nil, "secret variable shift count"},
+		[]any{"aarch64", "010040f9 620080d2 2020c29a c0035fd6", true, ""},
 	}
 }
 

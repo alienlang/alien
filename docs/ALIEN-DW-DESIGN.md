@@ -106,38 +106,72 @@ AlienWeb (live serving & dashboards via ColumnarStreamCap)
 
 Because Alien's `--acr` compiler mode currently rejects restrictive `--caps`, `--check-contracts`, `xa-jit-sandbox`, and `--link-exe` (`extern-c`), AlienDW defines two explicitly separated deployment profiles (tested separately in CI, including negative compile tests proving `--acr` rejects `!ffi` adapter imports):
 
-| Feature / Gate | Stock AOT / Embedded Mode | ACR Server / Distributed Mode (`--acr`) |
-|---|---|---|
-| `--strict-types` on `lib/dw/` | Supported | Supported |
-| `--caps none` static enforcement on pure core | Enforced at build time | Verified on pure core in Stock CI build (note: Stock CI is NOT a runtime sandbox for ACR server!) |
-| `--check-contracts` | Supported | Not supported (fail-closed) |
-| Parallel query execution | `pmap` / `future` worker pool (`exec_par.aln`) | ACR green actors (`exec_acr.aln`, M2) |
-| Dynamic untrusted UDFs | `xa-jit-sandbox` (`udf_jit.aln`, W^X, `--caps none`, memory + fuel) | **Metered pure-Alien expression interpreter** (every primitive charged against step & byte budgets) or isolated non-ACR worker subprocess |
-| `!ffi` adapters (`ml_ffi_bridge`, `codec_parquet_ffi`) | Supported via `--link-exe` | **Not supported** (strictly non-ACR; IPC/subprocess bridge if needed) |
-| Network servers (`server_{alnr,pg,http,flight}`) | Not applicable | Supported (M2; non-loopback refused unless BOTH auth AND `acr_tls` are active) |
+- **`--strict-types` on `lib/dw/`:**
+  - **Stock AOT / Embedded Mode:** Supported
+  - **ACR Server / Distributed Mode (`--acr`):** Supported
+- **`--caps none` static enforcement on pure core:**
+  - **Stock AOT / Embedded Mode:** Enforced at build time
+  - **ACR Server / Distributed Mode (`--acr`):** Verified on pure core in Stock CI build (note: Stock CI is NOT a runtime sandbox for ACR server!)
+- **`--check-contracts`:**
+  - **Stock AOT / Embedded Mode:** Supported
+  - **ACR Server / Distributed Mode (`--acr`):** Not supported (fail-closed)
+- **Parallel query execution:**
+  - **Stock AOT / Embedded Mode:** `pmap` / `future` worker pool (`exec_par.aln`)
+  - **ACR Server / Distributed Mode (`--acr`):** ACR green actors (`exec_acr.aln`, M2)
+- **Dynamic untrusted UDFs:**
+  - **Stock AOT / Embedded Mode:** `xa-jit-sandbox` (`udf_jit.aln`, W^X, `--caps none`, memory + fuel)
+  - **ACR Server / Distributed Mode (`--acr`):** **Metered pure-Alien expression interpreter** (every primitive charged against step & byte budgets) or isolated non-ACR worker subprocess
+- **`!ffi` adapters (`ml_ffi_bridge`, `codec_parquet_ffi`):**
+  - **Stock AOT / Embedded Mode:** Supported via `--link-exe`
+  - **ACR Server / Distributed Mode (`--acr`):** **Not supported** (strictly non-ACR; IPC/subprocess bridge if needed)
+- **Network servers (`server_{alnr,pg,http,flight}`):**
+  - **Stock AOT / Embedded Mode:** Not applicable
+  - **ACR Server / Distributed Mode (`--acr`):** Supported (M2; non-loopback refused unless BOTH auth AND `acr_tls` are active)
 
 ### 2.3 Ownership, Copy & Lifetime Matrix
 
-| Boundary | Actual Data Movement | Lifetime / Safety Contract |
-|---|---|---|
-| Single `2,048`-row `DwChunk` (`i64`/`f64`/`f32`/`i32`-vec) -> pure `ml.tensor` | **Zero-copy share** (immutable managed vector) | Only when layout & NotNull match; multi-chunk flattening (e.g., Q6 `[100K, 4]` `f32`) or null-mask conversion performs **1 explicit copy** |
-| `DwChunk` -> `ext/ml` C11 / DLPack / GPU (`ml_ffi_bridge`) | **Explicit copy** via `rtf-upload-*` into pinned C11/CUDA buffers | Never exposes raw nursery/GC pointers to C or DLPack (eliminates minor-GC dangling pointers) |
-| `db.store/ColSegment` -> `DwChunk` (same process) | **Zero-copy adopt** ONLY when `len <= 2048` and types match; otherwise **1 explicit chunk-split copy** | Preserves the `DW_VEC_LEN = 2048` chunk invariant everywhere |
-| Stock `pmap` morsel inputs (`cnt <= 126` slices) | **Read-only borrow** (`rt_b_pmap` `mbytes == 0`, verified `src/xa_air_rt_w2_par.aln:5195`) | Input stripes/chunks are read-only; empirically verified on nested structs |
-| Stock `pmap` worker return values | **Copied back across heaps** (`rt_w2p_pool_dec_out`) | Mitigated via compact per-morsel summaries (`< 8 KiB` total for Q1/Q2/Q4) and partitioned Top-K merges (Q3) |
-| ACR inter-actor bulk column transfer | **Copy** for `2,048`-row (`<= 16 KiB`) chunks; **O(1) page move** ONLY for coalesced uniquely-owned `!i64-vec`/`!f64-vec >= 64 KiB` on Linux x86-64 (`acr_linear`) | Colocated actor page moves are NOT wire zero-copy; `ALNR`/`ABV1` TCP/H2 always encodes wire frames |
-| Disk `ALNDW1` -> in-memory vector (M1a / M1b) | **Full stripe `read-file` + decode copy** (M1a: pure fixnum loop via `bin_codec`; M1b: bulk `bytes->*-vec` copy) | M1 claims **decode skipping** (zone maps / column projection / per-chunk framing), NOT disk-read skipping; partial reads via `fd-pread-u8` arrive in M2 |
+- **Single `2,048`-row `DwChunk` (`i64`/`f64`/`f32`/`i32`-vec) -> pure `ml.tensor`:**
+  - **Actual Data Movement:** **Zero-copy share** (immutable managed vector)
+  - **Lifetime / Safety Contract:** Only when layout & NotNull match; multi-chunk flattening (e.g., Q6 `[100K, 4]` `f32`) or null-mask conversion performs **1 explicit copy**
+- **`DwChunk` -> `ext/ml` C11 / DLPack / GPU (`ml_ffi_bridge`):**
+  - **Actual Data Movement:** **Explicit copy** via `rtf-upload-*` into pinned C11/CUDA buffers
+  - **Lifetime / Safety Contract:** Never exposes raw nursery/GC pointers to C or DLPack (eliminates minor-GC dangling pointers)
+- **`db.store/ColSegment` -> `DwChunk` (same process):**
+  - **Actual Data Movement:** **Zero-copy adopt** ONLY when `len <= 2048` and types match; otherwise **1 explicit chunk-split copy**
+  - **Lifetime / Safety Contract:** Preserves the `DW_VEC_LEN = 2048` chunk invariant everywhere
+- **Stock `pmap` morsel inputs (`cnt <= 126` slices):**
+  - **Actual Data Movement:** **Read-only borrow** (`rt_b_pmap` `mbytes == 0`, verified `src/xa_air_rt_w2_par.aln:5195`)
+  - **Lifetime / Safety Contract:** Input stripes/chunks are read-only; empirically verified on nested structs
+- **Stock `pmap` worker return values:**
+  - **Actual Data Movement:** **Copied back across heaps** (`rt_w2p_pool_dec_out`)
+  - **Lifetime / Safety Contract:** Mitigated via compact per-morsel summaries (`< 8 KiB` total for Q1/Q2/Q4) and partitioned Top-K merges (Q3)
+- **ACR inter-actor bulk column transfer:**
+  - **Actual Data Movement:** **Copy** for `2,048`-row (`<= 16 KiB`) chunks; **O(1) page move** ONLY for coalesced uniquely-owned `!i64-vec`/`!f64-vec >= 64 KiB` on Linux x86-64 (`acr_linear`)
+  - **Lifetime / Safety Contract:** Colocated actor page moves are NOT wire zero-copy; `ALNR`/`ABV1` TCP/H2 always encodes wire frames
+- **Disk `ALNDW1` -> in-memory vector (M1a / M1b):**
+  - **Actual Data Movement:** **Full stripe `read-file` + decode copy** (M1a: pure fixnum loop via `bin_codec`; M1b: bulk `bytes->*-vec` copy)
+  - **Lifetime / Safety Contract:** M1 claims **decode skipping** (zone maps / column projection / per-chunk framing), NOT disk-read skipping; partial reads via `fd-pread-u8` arrive in M2
 
 ### 2.4 Tradeoff Summary: Tier 1 Native vs. Tier 2 Legacy
 
-| Dimension | Tier 1: Alien-Native (`ALNDW1` + `(defquery)`) | Tier 2: Legacy (`SQL` / `Parquet` / `PG` / `Flight`) |
-|---|---|---|
-| **Query Planning** | Compile-time via `(deftable)` + `(defquery)` + canonical schema check | Runtime `sql_parser.aln` + bind + `plan.aln` |
-| **Type & Null Safety** | Static `--strict-types`; `NotNull` default (0 branch checks) | Dynamic SQL 3-valued NULL & coercions |
-| **Execution** | M1a staged fused loop (scan/filter/agg) / vectorized `DwPlan` | Vectorized 2,048-row pipeline |
-| **Storage** | `ALNDW1`: flat LE header, CRC32C, total-order zone maps, tabulation SBBF | CSV (M1a), Arrow IPC & Parquet (M2) |
-| **Verification** | `--caps none`, Lean 4 `0 sorry` model proofs + `#eval` conformance | Pure SQL/CSV/Arrow/Parquet; optional `!ffi` Zstd/DLPack verified operationally |
-| **Benchmark Goal** | Competitive & measured scorecard vs DuckDB/Polars/DataFusion/SQLite + held-out TPC-H/ClickBench | Drop-in compatibility with measured, documented adapter overhead |
+- **Query Planning:**
+  - **Tier 1: Alien-Native (`ALNDW1` + `(defquery)`):** Compile-time via `(deftable)` + `(defquery)` + canonical schema check
+  - **Tier 2: Legacy (`SQL` / `Parquet` / `PG` / `Flight`):** Runtime `sql_parser.aln` + bind + `plan.aln`
+- **Type & Null Safety:**
+  - **Tier 1: Alien-Native (`ALNDW1` + `(defquery)`):** Static `--strict-types`; `NotNull` default (0 branch checks)
+  - **Tier 2: Legacy (`SQL` / `Parquet` / `PG` / `Flight`):** Dynamic SQL 3-valued NULL & coercions
+- **Execution:**
+  - **Tier 1: Alien-Native (`ALNDW1` + `(defquery)`):** M1a staged fused loop (scan/filter/agg) / vectorized `DwPlan`
+  - **Tier 2: Legacy (`SQL` / `Parquet` / `PG` / `Flight`):** Vectorized 2,048-row pipeline
+- **Storage:**
+  - **Tier 1: Alien-Native (`ALNDW1` + `(defquery)`):** `ALNDW1`: flat LE header, CRC32C, total-order zone maps, tabulation SBBF
+  - **Tier 2: Legacy (`SQL` / `Parquet` / `PG` / `Flight`):** CSV (M1a), Arrow IPC & Parquet (M2)
+- **Verification:**
+  - **Tier 1: Alien-Native (`ALNDW1` + `(defquery)`):** `--caps none`, Lean 4 `0 sorry` model proofs + `#eval` conformance
+  - **Tier 2: Legacy (`SQL` / `Parquet` / `PG` / `Flight`):** Pure SQL/CSV/Arrow/Parquet; optional `!ffi` Zstd/DLPack verified operationally
+- **Benchmark Goal:**
+  - **Tier 1: Alien-Native (`ALNDW1` + `(defquery)`):** Competitive & measured scorecard vs DuckDB/Polars/DataFusion/SQLite + held-out TPC-H/ClickBench
+  - **Tier 2: Legacy (`SQL` / `Parquet` / `PG` / `Flight`):** Drop-in compatibility with measured, documented adapter overhead
 
 ---
 
@@ -417,16 +451,30 @@ Typed `DwPlan` ADT: `Scan`, `Filter`, `Project`, `HashAgg`, `HashJoin(Inner|Left
 
 **Verified Optimizer Rewrite Matrix**:
 
-| Rewrite Rule | Verified Preconditions | Named Lean Theorem (`DwOptProofs.lean`) |
-|---|---|---|
-| Conjunctive Filter Split / Merge | Both preds total (`error-free`) | `filter_and_split_merge` |
-| Unsatisfiable `WHERE` Fold (`Empty`) | Filter context ONLY; child exprs total; never removes `GlobalAgg` 1-row output! | `filter_unsat_empty` |
-| Projection Pruning | Dropped exprs total & unreferenced | `project_prune_equiv` |
-| Filter Pushdown Past `Project` | Pred AND all other projected exprs total; pred uses pass-through cols | `filter_push_project` |
-| Filter Pushdown Past `Join` | Pushed pred AND `residual_on` AND sibling join filters ALL total; `Inner`: both; `Semi`/`Anti`: left; `Left`: left only (right only after null-rejecting check on null-extended right row converts `Left -> Inner`!) | `filter_push_inner`, `filter_push_semi_anti`, `left_null_reject_to_inner`, `left_right_push_counterexample` |
-| Build Min/Max & SBBF Pushdown | Canonical equality; all skipped/reordered probe exprs & `residual_on` total; **`Inner` & `Semi` probe ONLY** (forbidden on `Left` preserved & `Anti`!) | `bloom_inner_semi_sound`, `bloom_left_anti_forbidden` |
-| Zone-Map / Sorted-Chunk Pruning | `TrustWarehouse` (or validated import); total-order `[eff_min, eff_max]`; all non-pushed predicates/projections on skipped stripes are total (so pruning cannot hide a checked-expression error; tested explicitly!) | `zm_skip_*` (16 `Int` theorems) |
-| Parallel Partial-Agg Split | Exact `Int` `SUM`, `COUNT`, `AVG(sum,cnt)`, `DwTotalOrder` `MIN`/`MAX` | `agg_monoid_*` (6 theorems) |
+- **Conjunctive Filter Split / Merge:**
+  - **Verified Preconditions:** Both preds total (`error-free`)
+  - **Named Lean Theorem (`DwOptProofs.lean`):** `filter_and_split_merge`
+- **Unsatisfiable `WHERE` Fold (`Empty`):**
+  - **Verified Preconditions:** Filter context ONLY; child exprs total; never removes `GlobalAgg` 1-row output!
+  - **Named Lean Theorem (`DwOptProofs.lean`):** `filter_unsat_empty`
+- **Projection Pruning:**
+  - **Verified Preconditions:** Dropped exprs total & unreferenced
+  - **Named Lean Theorem (`DwOptProofs.lean`):** `project_prune_equiv`
+- **Filter Pushdown Past `Project`:**
+  - **Verified Preconditions:** Pred AND all other projected exprs total; pred uses pass-through cols
+  - **Named Lean Theorem (`DwOptProofs.lean`):** `filter_push_project`
+- **Filter Pushdown Past `Join`:**
+  - **Verified Preconditions:** Pushed pred AND `residual_on` AND sibling join filters ALL total; `Inner`: both; `Semi`/`Anti`: left; `Left`: left only (right only after null-rejecting check on null-extended right row converts `Left -> Inner`!)
+  - **Named Lean Theorem (`DwOptProofs.lean`):** `filter_push_inner`, `filter_push_semi_anti`, `left_null_reject_to_inner`, `left_right_push_counterexample`
+- **Build Min/Max & SBBF Pushdown:**
+  - **Verified Preconditions:** Canonical equality; all skipped/reordered probe exprs & `residual_on` total; **`Inner` & `Semi` probe ONLY** (forbidden on `Left` preserved & `Anti`!)
+  - **Named Lean Theorem (`DwOptProofs.lean`):** `bloom_inner_semi_sound`, `bloom_left_anti_forbidden`
+- **Zone-Map / Sorted-Chunk Pruning:**
+  - **Verified Preconditions:** `TrustWarehouse` (or validated import); total-order `[eff_min, eff_max]`; all non-pushed predicates/projections on skipped stripes are total (so pruning cannot hide a checked-expression error; tested explicitly!)
+  - **Named Lean Theorem (`DwOptProofs.lean`):** `zm_skip_*` (16 `Int` theorems)
+- **Parallel Partial-Agg Split:**
+  - **Verified Preconditions:** Exact `Int` `SUM`, `COUNT`, `AVG(sum,cnt)`, `DwTotalOrder` `MIN`/`MAX`
+  - **Named Lean Theorem (`DwOptProofs.lean`):** `agg_monoid_*` (6 theorems)
 
 ### 5.2 Hygienic Staged Query Compiler (`(deftable)` + `(defquery)` in `query_dsl.aln`)
 
@@ -474,7 +522,7 @@ Typed `DwPlan` ADT: `Scan`, `Filter`, `Project`, `HashAgg`, `HashJoin(Inner|Left
   - **Read-Path Merge**: Suppresses any base or delta row `r` iff a delete-vector entry exists for `r.pk` with lexicographic `(del_tx, del_seq) > (r.tx, r.seq)`. Thus a `Put` at `(2, 5)` emits tombstone `(2, 4)` which suppresses all prior versions `(1, *)` and base `(1, 0)` while leaving the new `(2, 5)` row visible, and `Del; Put` or `Put; Del` within one transaction resolves cleanly! Manifest-only `COUNT(*)` shortcuts are **strictly disabled** whenever `delete_vectors` is non-empty!
   - **Lossless Subscribe-First / `DbChangeGap` Resync State Machine (Unified Retry Budget, Terminal Source-Mismatch Gate, Works for Bootstrap, Sparse `tx_id`s, Zero-Row-After-Delete, Idle DBs & Restores)**:
     * **Unified Retry Budget & Terminal Errors**: A single `resync_retries` counter (cap **`max_resync_retries = 8`** with exponential backoff -> terminal **`Err(DwErrResyncExhausted)`**) governs **EVERY retryable Step 1 restart across Steps 1, 2, and 3**, and resets to `0` ONLY after a baseline publishes cleanly AND buffered events drain cleanly (entering live steady-state). Permanent **`Err(DwErrSourceMismatch)`** (table already bound to a different `source_id`), NULL PK **`Err(DwErrInvalidArg)`**, and oversized PK **`Err(DwErrValueTooLarge)`** are **TERMINAL operator errors** and NEVER restart Step 1!
-    1. Register a fresh subscriber with `DbShard`; `DbShard` returns an explicit atomic subscription fence **`(sub_source_id, sub_incarnation, stream_start_tx_id)`** (co-designed M2 extensions to `db.acr_shard/db-shard-subscribe`, where `db` durably bumps `stream_incarnation` on any restore/PITR/rebuild that can reuse `tx_id`s, keeps `stream_start_tx_id = last_committed_tx_id` even if all rows were deleted, using `0` strictly for an incarnation with zero commits, and guarantees every complete committed txn of `(sub_source_id, sub_incarnation)` with `tx_id > stream_start_tx_id` is delivered in order unless `DbChangeGap` or an incarnation-change notice is emitted). If the table already has `head.source_id != 0 && sub_source_id != head.source_id`, fail immediately with terminal **`Err(DwErrSourceMismatch)`**! Buffer incoming events inside the bounded in-flight transaction buffer and bounded complete-transaction queue (if a `DbChangeGap`, an **incarnation-change notice** even with zero subsequent txns, in-flight buffer or queue overflow, OR any event with `ev_incarnation != sub_incarnation` arrives, discard all buffered/partial state without advancing `last_complete_tx_id`, increment `resync_retries`, and restart at step 1; any event with `ev_source_id != sub_source_id` fails terminally with `Err(DwErrSourceMismatch)`!).
+    1. Register a fresh subscriber with `DbShard`; `DbShard` returns an explicit atomic subscription fence **`(sub_source_id, sub_incarnation, stream_start_tx_id)`** (co-designed M2 extensions to the former in-process `db-shard-subscribe` API, removed with `acr_shard` in the AlienDB Tier-1 pruning; live multi-shard CDC now flows through `db.acr_dist_stream`, where `db` durably bumps `stream_incarnation` on any restore/PITR/rebuild that can reuse `tx_id`s, keeps `stream_start_tx_id = last_committed_tx_id` even if all rows were deleted, using `0` strictly for an incarnation with zero commits, and guarantees every complete committed txn of `(sub_source_id, sub_incarnation)` with `tx_id > stream_start_tx_id` is delivered in order unless `DbChangeGap` or an incarnation-change notice is emitted). If the table already has `head.source_id != 0 && sub_source_id != head.source_id`, fail immediately with terminal **`Err(DwErrSourceMismatch)`**! Buffer incoming events inside the bounded in-flight transaction buffer and bounded complete-transaction queue (if a `DbChangeGap`, an **incarnation-change notice** even with zero subsequent txns, in-flight buffer or queue overflow, OR any event with `ev_incarnation != sub_incarnation` arrives, discard all buffered/partial state without advancing `last_complete_tx_id`, increment `resync_retries`, and restart at step 1; any event with `ev_source_id != sub_source_id` fails terminally with `Err(DwErrSourceMismatch)`!).
     2. Capture immutable `DbSnap` carrying atomic **`(snap.source_id, snap.stream_incarnation, snap.tx_id)`** where `snap.tx_id` is the **exact `tx_id` of the last committed transaction visible in `DbSnap`** (`0` strictly when the incarnation has **ZERO committed transactions** -- a zero-row snapshot after a committed `DELETE` MUST retain that `DELETE`'s `tx_id >= 1`, NOT `0`!). **BEFORE comparing `snap.tx_id` against `stream_start_tx_id`**: if `snap.source_id != sub_source_id`, fail terminally with `Err(DwErrSourceMismatch)`; if `snap.stream_incarnation != sub_incarnation` OR `snap.tx_id < stream_start_tx_id`, discard snapshot & queue, increment `resync_retries`, and restart at step 1! Run the **exact same shared baseline PK validator** on EVERY row BEFORE publishing: reject ANY NULL PK component with **`Err(DwErrInvalidArg)`** and ANY canonical PK `> 4,096` bytes with **`Err(DwErrValueTooLarge)`** as a **terminal error surfaced to the operator** (never looping back to step 1!).
     3. Atomically publish a **full replacement baseline snapshot** (replacing ALL prior `active_stripes` and `delete_vectors`, NOT appending!) tagged with `commit_kind = Baseline` and the exact atomic `DbSnap` tuple `(snap.source_id, snap.stream_incarnation, last_complete_tx_id = snap.tx_id)` (with base rows tagged `(snap.tx_id, 0)`). **Concurrent-writer outcomes on baseline publish**:
        - On `Ok(Committed)` or `Ok(AlreadyApplied)`: proceed below.
@@ -503,16 +551,30 @@ Typed `DwPlan` ADT: `Scan`, `Filter`, `Project`, `HashAgg`, `HashJoin(Inner|Left
 
 Verified via `make verify-dw` invoking `lean` directly (zero Mathlib dependency; uses local `DwTotalOrder` typeclass; `#print axioms` strictly allowlisted to `propext`, `Quot.sound`, `Classical.choice`; `0 sorry`, `0 sorryAx`). Bridged to `lib/dw/` via Lean `#eval` conformance vectors executed as mandatory unit tests:
 
-| Category | Count | Model Types & Named Theorems |
-|---|---|---|
-| **`Int` Zone-Map Pruning** | **16** | `7` ops (`<, <=, =, >=, >, <>, BETWEEN`) x `{NotNull, Nullable}` + `IS NULL` / `IS NOT NULL` over `Int` / `Option Int` (`zm_skip_*`). (Float & `u56`-prefix pruning are verified operationally, not modeled here.) |
-| **3VL & Bag Relational Rewrites** | **8** | Over `Option Bool` + `List.Perm`: `filter_and_split_merge`, `filter_unsat_empty`, `project_prune_equiv`, `filter_push_project`, `filter_push_inner`, `filter_push_semi_anti`, `left_null_reject_to_inner`, `left_right_push_counterexample` (incl. `residual_on` preservation). |
-| **Exact / Total-Order Agg Monoids** | **6** | `agg_monoid_int_sum`, `agg_monoid_count`, `agg_monoid_avg_pair`, `agg_monoid_min`, `agg_monoid_max`, `agg_morsel_partition_equiv` (over `Int` & local `DwTotalOrder`; IEEE `f64` explicitly excluded). |
-| **Bloom Semi-Join Soundness** | **3** | `bloom_insert_mono`, `bloom_inner_semi_sound`, `bloom_left_anti_forbidden`. |
-| **`ASOF JOIN` Causality & Ties** | **3** | `asof_backward_avail_causality` (availability filter BEFORE nearest event-time), `asof_forward_causality`, `asof_tie_seq_det`. |
-| **Bounds & Conditional MVCC** | **7** | `bounds_sub_no_overflow`, `pages_non_overlap`, `chunk_rows_partition`, `mvcc_snap_immutable_cond`, `mvcc_version_mono_cond`, `mvcc_lease_gc_safe_cond`, and layout bounds (explicitly conditional on atomic publish + lease protocol). |
-| **Wave 5E Lakehouse, Windows & Sketches** | **10** | `mvcc_vacuum_reclaims_unreferenced`, `raft_catalog_cas_linearizable`, `raft_content_addressed_no_overwrite`, `rangeSum_split`, `van_herk_block_decomp_exact`, `asof_within_tol_exact`, `bitset_probe_range_exact`, `lakehouse_gc_prefix_disjoint`, `lakehouse_gc_protects_live_and_meta`, `hll_register_max_monoid`. |
-| **Total** | **53 public (`57` total)** | Plus executable contract checks via `--verify-native` in `lib/dw/verify_dw.aln`. |
+- **`Int` Zone-Map Pruning:**
+  - **Count:** **16**
+  - **Model Types & Named Theorems:** `7` ops (`<, <=, =, >=, >, <>, BETWEEN`) x `{NotNull, Nullable}` + `IS NULL` / `IS NOT NULL` over `Int` / `Option Int` (`zm_skip_*`). (Float & `u56`-prefix pruning are verified operationally, not modeled here.)
+- **3VL & Bag Relational Rewrites:**
+  - **Count:** **8**
+  - **Model Types & Named Theorems:** Over `Option Bool` + `List.Perm`: `filter_and_split_merge`, `filter_unsat_empty`, `project_prune_equiv`, `filter_push_project`, `filter_push_inner`, `filter_push_semi_anti`, `left_null_reject_to_inner`, `left_right_push_counterexample` (incl. `residual_on` preservation).
+- **Exact / Total-Order Agg Monoids:**
+  - **Count:** **6**
+  - **Model Types & Named Theorems:** `agg_monoid_int_sum`, `agg_monoid_count`, `agg_monoid_avg_pair`, `agg_monoid_min`, `agg_monoid_max`, `agg_morsel_partition_equiv` (over `Int` & local `DwTotalOrder`; IEEE `f64` explicitly excluded).
+- **Bloom Semi-Join Soundness:**
+  - **Count:** **3**
+  - **Model Types & Named Theorems:** `bloom_insert_mono`, `bloom_inner_semi_sound`, `bloom_left_anti_forbidden`.
+- **`ASOF JOIN` Causality & Ties:**
+  - **Count:** **3**
+  - **Model Types & Named Theorems:** `asof_backward_avail_causality` (availability filter BEFORE nearest event-time), `asof_forward_causality`, `asof_tie_seq_det`.
+- **Bounds & Conditional MVCC:**
+  - **Count:** **7**
+  - **Model Types & Named Theorems:** `bounds_sub_no_overflow`, `pages_non_overlap`, `chunk_rows_partition`, `mvcc_snap_immutable_cond`, `mvcc_version_mono_cond`, `mvcc_lease_gc_safe_cond`, and layout bounds (explicitly conditional on atomic publish + lease protocol).
+- **Wave 5E Lakehouse, Windows & Sketches:**
+  - **Count:** **10**
+  - **Model Types & Named Theorems:** `mvcc_vacuum_reclaims_unreferenced`, `raft_catalog_cas_linearizable`, `raft_content_addressed_no_overwrite`, `rangeSum_split`, `van_herk_block_decomp_exact`, `asof_within_tol_exact`, `bitset_probe_range_exact`, `lakehouse_gc_prefix_disjoint`, `lakehouse_gc_protects_live_and_meta`, `hll_register_max_monoid`.
+- **Total:**
+  - **Count:** **53 public (`57` total)**
+  - **Model Types & Named Theorems:** Plus executable contract checks via `--verify-native` in `lib/dw/verify_dw.aln`.
 
 ### 7.2 Operational & Differential Verification (`tests/dw/run_dw_tests.aln`)
 
@@ -533,18 +595,46 @@ Verified via `make verify-dw` invoking `lean` directly (zero Mathlib dependency;
 
 ### 8.2 The 10 Small-Scale Queries & Honest M1a Arm Labels
 
-| ID | Query Pattern | M1a Native Arm | Fairness Controls |
-|---|---|---|---|
-| **Q1** | Sorted-Range Filtered Agg (`ts BETWEEN t0 AND t1 AND region = 3 AND amount > 10.0`) | Staged `(defquery)` + Vectorized `DwPlan` | Identical sort order & 65,536 row-groups in rivals |
-| **Q2** | Low-Card Group-By (`GROUP BY category_id` [64]) | Staged `(defquery)` + Vectorized `DwPlan` | Runtime-detected `DirectArray` (never hardcoded) |
-| **Q3** | High-Card Group-By + Top-20 (`GROUP BY user_id` [50K] `ORDER BY rev DESC, user_id ASC LIMIT 20`) | Vectorized `DwPlan` (explicitly NOT labeled staged) | Deterministic tie-break (`rev DESC, user_id ASC`) |
-| **Q4** | Star-Schema Hash Join + Filter + Group-By (`events JOIN users ON user_id WHERE tier >= 2 AND ts >= t0 GROUP BY segment`) | Vectorized `DwPlan` | Identical build/probe inputs |
-| **Q5** | Dict String Prefix Filter + Group-By (`WHERE url LIKE 'https://shop/%' GROUP BY country`) | Vectorized `DwPlan` | DuckDB `ENUM` & Polars `Categorical` given parity |
-| **Q6** | ML PIT `ASOF JOIN` + `[100K, 4]` `f32` Feature Prep (`labels LEFT ASOF JOIN events ON user_id, events.ts <= label_ts`) | Vectorized `DwPlan` + `ml_bridge` (sort & concat cost charged!) | SQLite & DataFusion marked `N/A` (no native ASOF) |
-| **Q7** | Cold-Process File-to-Result (Warm OS Page Cache, explicitly labeled): `ALNDW1` vs **DuckDB `.duckdb`**, DuckDB/Polars/DataFusion Parquet, SQLite `.db` (Q1+Q2) | Staged + Vectorized; separately reports I/O, CRC32C, decode, exec | SQLite `.db` noted as B-tree row-store baseline |
-| **Q8** | Multi-Core Scaling (`T=8` vs `T=1` on Q1-Q4; SQLite marked `N/A`) | `exec_par.aln` (two-phase exact Q3 charged in full!) | Matched `SET threads=T`, `POLARS_MAX_THREADS=T`, `target_partitions=T` |
-| **Q9** | Unsorted + Nullable + Multi-Key Group-By (`WHERE unsorted_val > 500000000 GROUP BY region, category_id` -> `COUNT(*), COUNT(opt_metric), SUM(opt_metric)`) | Vectorized `DwPlan` | Tests unsorted scan + 56b NULL bitmap + `COUNT(col)` |
-| **Q10** | High-Card Non-Dict `DwStrView` Literal Prefix (`WHERE raw_tag LIKE 'promo-42-%'` -> `COUNT(*), SUM(amount)`) | Vectorized `DwPlan` | Uses `-` (no unescaped SQL `_` wildcard!) |
+- **Q1:**
+  - **Query Pattern:** Sorted-Range Filtered Agg (`ts BETWEEN t0 AND t1 AND region = 3 AND amount > 10.0`)
+  - **M1a Native Arm:** Staged `(defquery)` + Vectorized `DwPlan`
+  - **Fairness Controls:** Identical sort order & 65,536 row-groups in rivals
+- **Q2:**
+  - **Query Pattern:** Low-Card Group-By (`GROUP BY category_id` [64])
+  - **M1a Native Arm:** Staged `(defquery)` + Vectorized `DwPlan`
+  - **Fairness Controls:** Runtime-detected `DirectArray` (never hardcoded)
+- **Q3:**
+  - **Query Pattern:** High-Card Group-By + Top-20 (`GROUP BY user_id` [50K] `ORDER BY rev DESC, user_id ASC LIMIT 20`)
+  - **M1a Native Arm:** Vectorized `DwPlan` (explicitly NOT labeled staged)
+  - **Fairness Controls:** Deterministic tie-break (`rev DESC, user_id ASC`)
+- **Q4:**
+  - **Query Pattern:** Star-Schema Hash Join + Filter + Group-By (`events JOIN users ON user_id WHERE tier >= 2 AND ts >= t0 GROUP BY segment`)
+  - **M1a Native Arm:** Vectorized `DwPlan`
+  - **Fairness Controls:** Identical build/probe inputs
+- **Q5:**
+  - **Query Pattern:** Dict String Prefix Filter + Group-By (`WHERE url LIKE 'https://shop/%' GROUP BY country`)
+  - **M1a Native Arm:** Vectorized `DwPlan`
+  - **Fairness Controls:** DuckDB `ENUM` & Polars `Categorical` given parity
+- **Q6:**
+  - **Query Pattern:** ML PIT `ASOF JOIN` + `[100K, 4]` `f32` Feature Prep (`labels LEFT ASOF JOIN events ON user_id, events.ts <= label_ts`)
+  - **M1a Native Arm:** Vectorized `DwPlan` + `ml_bridge` (sort & concat cost charged!)
+  - **Fairness Controls:** SQLite & DataFusion marked `N/A` (no native ASOF)
+- **Q7:**
+  - **Query Pattern:** Cold-Process File-to-Result (Warm OS Page Cache, explicitly labeled): `ALNDW1` vs **DuckDB `.duckdb`**, DuckDB/Polars/DataFusion Parquet, SQLite `.db` (Q1+Q2)
+  - **M1a Native Arm:** Staged + Vectorized; separately reports I/O, CRC32C, decode, exec
+  - **Fairness Controls:** SQLite `.db` noted as B-tree row-store baseline
+- **Q8:**
+  - **Query Pattern:** Multi-Core Scaling (`T=8` vs `T=1` on Q1-Q4; SQLite marked `N/A`)
+  - **M1a Native Arm:** `exec_par.aln` (two-phase exact Q3 charged in full!)
+  - **Fairness Controls:** Matched `SET threads=T`, `POLARS_MAX_THREADS=T`, `target_partitions=T`
+- **Q9:**
+  - **Query Pattern:** Unsorted + Nullable + Multi-Key Group-By (`WHERE unsorted_val > 500000000 GROUP BY region, category_id` -> `COUNT(*), COUNT(opt_metric), SUM(opt_metric)`)
+  - **M1a Native Arm:** Vectorized `DwPlan`
+  - **Fairness Controls:** Tests unsorted scan + 56b NULL bitmap + `COUNT(col)`
+- **Q10:**
+  - **Query Pattern:** High-Card Non-Dict `DwStrView` Literal Prefix (`WHERE raw_tag LIKE 'promo-42-%'` -> `COUNT(*), SUM(amount)`)
+  - **M1a Native Arm:** Vectorized `DwPlan`
+  - **Fairness Controls:** Uses `-` (no unescaped SQL `_` wildcard!)
 
 ### 8.3 Rigorous Protocol & Falsifiable Scorecard Criteria
 
@@ -557,7 +647,9 @@ Verified via `make verify-dw` invoking `lean` directly (zero Mathlib dependency;
 
 ## 9. Unified Milestone Roadmap (`M1a -> M1b -> M2 -> M3`)
 
-**Status on `main` (35 modules in `lib/dw/`, `53` public / `57` total Lean 4 theorems, 20 test suites in `tests/dw/run_dw_tests.aln`):** M1a, M1b/M1c, M2a, M2b, M3, and Waves 5A-6C are landed and verified on `main` (see [AlienDW User Guide](ALIEN-DW-GUIDE.md) for current module inventory and reproduction commands):
+**Status on `main`:** AlienDW is now an **AlienQL (`AQL`)-only** analytical lakehouse comprising **52 modules** in `lib/dw/`, **150 public (`159` total)** `#print axioms`-verified Lean 4 theorems, **33 core test suites** (`88` multi-mode + AArch64 package checks), and the asynchronous ALDW streaming C ABI (`ext/ml/rt_dw_stream*`). For the live module map, deployment footprint, and reproduction commands, see the **[AlienDW User Guide](ALIEN-DW-GUIDE.md)**; the sections below preserve the original milestone design record and initial M1a budgets (note that the legacy SQL parser/engine and PGWire modules listed in the historical M1a/Wave 6C plan were retired in favor of pure AlienQL execution and `dw.sql_render` export-only rendering).
+
+*Historical design milestone summary (original M1a-Wave 6C plan):*
 
 - **M1a (Landed -- Zero `src/` Changes, Pure Core, Proofs, Tests & Honest Baseline)**: Pure `lib/dw/` core modules (§10), Lean 4 `0 sorry` theorems (now expanded to `53` public / `57` total) + `#eval` conformance vectors, `-O1`/`-O2`/`GC64K` tests, Wave R0 Phase 0, zero-stock-cost SHA-256 parity, cross-model adversarial review APPROVE, and Q1-Q10 scorecard.
 - **M1b / M1c (Landed -- Profile-Driven General-Purpose `src/` Acceleration & Benchmark Iteration)**: Separate reviewed `src/` PRs: inline `i32`/`f32`/`u8` vec refs & nursery-fast-path `*-vec-set`, bulk `bytes<->*-vec` copy, hardware Castagnoli `crc32c`, SIMD range-filter/gather/min/max, and AVX2 vectorized kernels.
@@ -568,32 +660,138 @@ Verified via `make verify-dw` invoking `lean` directly (zero Mathlib dependency;
 
 ## 10. Module Inventory & Wave R0 Size Budget (`<= 2,000 LOC` / file, `<= 150 LOC` / fn)
 
-| File | Milestone | Responsibility | Budget LOC | Caps |
-|---|---|---|---|---|
-| `lib/dw/schema.aln` | M1a | `DwType`, `DwSchema`, canonical check + `u60` `schema_hash`, `(deftable)` | `<= 650` | `none` |
-| `lib/dw/column.aln` | M1a | Packed vecs, 56b `ValidityBits`, `DictStrCol` (`u56` BE prefix), `SafeNeumaier`, tabulation hash | `<= 1,200` | `none` |
-| `lib/dw/format.aln` | M1a | `ALNDW1` (`PLAIN`/`DICT`/`RLE`, `NONE`/`DEFLATE` via `deflate`), vendored CRC32C, `ZoneMap`, tabulation SBBF, `ALNDWC1` | `<= 1,600` | `none` |
-| `lib/dw/plan.aln` | M1a | `DwPlan` ADT (incl. `residual_on`, `NullAwareAnti`), 3VL/bag optimizer, error barriers | `<= 1,200` | `none` |
-| `lib/dw/query_dsl.aln` | M1a | Hygienic `(defquery)` macro (M1a: single-table scan/filter/agg, canonical schema guard) | `<= 900` | `none` |
-| `lib/dw/exec_scan.aln` | M1a | `2,048`-row scan, chunk decode skip, `SelVec`, dict LUT filter, step/mem governor | `<= 950` | `none` |
-| `lib/dw/exec_agg.aln` | M1a | Per-morsel fresh-nursery `GlobalScalar`/`DirectArray`, fanout-bounded multi-pass `RadixHash`, `TopN` | `<= 1,350` | `none` |
-| `lib/dw/exec_join.aln` | M1a | Flat hash join, SBBF pushdown (`Inner`/`Semi`), `Left`/`Anti`/`NullAwareAnti`, complete `ASOF JOIN` | `<= 1,350` | `none` |
-| `lib/dw/ref_eval.aln` | M1a | Independent naive 3VL/bag reference evaluator mirroring Lean model | `<= 800` | `none` |
-| `lib/dw/sql_parser.aln` | M1a | Standalone bounded-depth/token/node SQL-99/DuckDB-subset lexer & parser | `<= 1,200` | `none` |
-| `lib/dw/sql_bridge.aln` | M1a | SQL AST binder & lowering -> `DwPlan` | `<= 1,000` | `none` |
-| `lib/dw/codec_csv.aln` | M1a | Pure-Alien chunked CSV/TSV scanner/writer (strict f64 rounding via `str`) | `<= 800` | `none` |
-| `lib/dw/ml_bridge.aln` | M1a | Pure chunk share `DwChunk` <-> `ml.tensor`/`featprep`/`ann` (explicit flatten copy) | `<= 550` | `none` |
-| `lib/dw/db_bridge.aln` | M1a | Pure `db` schema/`DbSnap`/`ColSegment`/txn-framed delete-vector adapter (opt-in) | `<= 650` | `none` |
-| `lib/dw/exec_par.aln` | M1a | Stock `pmap` morsel coordinator, `0..M-1` ordered merge, 2-phase exact Top-K | `<= 600` | `!actors` |
-| `lib/dw/storage.aln` | M1a | Thin filesystem shell (lockdir / M2 `fd-flock` commit, fail-closed recovery, lease/retention vacuum) | `<= 750` | `!fs` |
-| `lib/dw/verify_dw.aln` | M1a | Executable contract specs (`--verify-native`) & Lean `#eval` conformance runner | `<= 600` | `none` |
-| `bench/verify/dw/DwOptProofs.lean` | M1a / W5E | `53` public (`57` total) Init-only Lean `4.36.0` `0 sorry` model theorems + `#eval` conformance generator | `<= 1,600` | Lean 4 |
-| `lib/dw/codec_lz4.aln` | M2 | Pure-Alien LZ4 block + bitpacking codecs for `ALNDW1` | `<= 900` | `none` |
-| `lib/dw/codec_arrow.aln` | M2 | Pure-Alien Arrow IPC (File & Stream) reader/writer | `<= 1,400` | `none` |
-| `lib/dw/codec_parquet_{thrift,pages,rw}.aln` | M2 | Sharded pure-Alien Parquet reader/writer (PLAIN/RLE/Dict/Snappy/Gzip/LZ4) | `3 x <= 1,400` | `none` |
-| `lib/dw/udf_jit.aln` | M2 | Stock-only W^X `xa-jit-sandbox` UDF executor (non-ACR) | `<= 450` | `!jit` |
-| `lib/dw/ml_ffi_bridge.aln` | M2 | Non-ACR `!ffi` pinned DLPack/GPU upload bridge (`libalien_ml_rt.so`) | `<= 500` | `!ffi` |
-| `lib/dw/codec_parquet_ffi.aln` | M2 | Non-ACR `!ffi` optional C11 Zstd / Arrow C Data Interface adapter | `<= 600` | `!ffi` |
-| `lib/dw/exec_acr.aln` | M2 | ACR green-actor parallel morsel executor & metered UDF interpreter | `<= 800` | `!actors` |
-| `lib/dw/db_cdc_actor.aln` | M2 | ACR reactive AlienDB CDC compactor (`DbChangeMsg`/`DbChangeGap`, txn-framed) | `<= 750` | `!actors !fs` |
-| `lib/dw/server_{alnr,pg,http,flight}.aln` | M2 | Sharded ACR servers (`ALNR`/ABV1, PG v3, HTTP/JSON, Arrow Flight; loopback+TLS/auth) | `4 x <= 1,200` | `!net !actors` |
+- **`lib/dw/schema.aln`:**
+  - **Milestone:** M1a
+  - **Responsibility:** `DwType`, `DwSchema`, canonical check + `u60` `schema_hash`, `(deftable)`
+  - **Budget LOC:** `<= 650`
+  - **Caps:** `none`
+- **`lib/dw/column.aln`:**
+  - **Milestone:** M1a
+  - **Responsibility:** Packed vecs, 56b `ValidityBits`, `DictStrCol` (`u56` BE prefix), `SafeNeumaier`, tabulation hash
+  - **Budget LOC:** `<= 1,200`
+  - **Caps:** `none`
+- **`lib/dw/format.aln`:**
+  - **Milestone:** M1a
+  - **Responsibility:** `ALNDW1` (`PLAIN`/`DICT`/`RLE`, `NONE`/`DEFLATE` via `deflate`), vendored CRC32C, `ZoneMap`, tabulation SBBF, `ALNDWC1`
+  - **Budget LOC:** `<= 1,600`
+  - **Caps:** `none`
+- **`lib/dw/plan.aln`:**
+  - **Milestone:** M1a
+  - **Responsibility:** `DwPlan` ADT (incl. `residual_on`, `NullAwareAnti`), 3VL/bag optimizer, error barriers
+  - **Budget LOC:** `<= 1,200`
+  - **Caps:** `none`
+- **`lib/dw/query_dsl.aln`:**
+  - **Milestone:** M1a
+  - **Responsibility:** Hygienic `(defquery)` macro (M1a: single-table scan/filter/agg, canonical schema guard)
+  - **Budget LOC:** `<= 900`
+  - **Caps:** `none`
+- **`lib/dw/exec_scan.aln`:**
+  - **Milestone:** M1a
+  - **Responsibility:** `2,048`-row scan, chunk decode skip, `SelVec`, dict LUT filter, step/mem governor
+  - **Budget LOC:** `<= 950`
+  - **Caps:** `none`
+- **`lib/dw/exec_agg.aln`:**
+  - **Milestone:** M1a
+  - **Responsibility:** Per-morsel fresh-nursery `GlobalScalar`/`DirectArray`, fanout-bounded multi-pass `RadixHash`, `TopN`
+  - **Budget LOC:** `<= 1,350`
+  - **Caps:** `none`
+- **`lib/dw/exec_join.aln`:**
+  - **Milestone:** M1a
+  - **Responsibility:** Flat hash join, SBBF pushdown (`Inner`/`Semi`), `Left`/`Anti`/`NullAwareAnti`, complete `ASOF JOIN`
+  - **Budget LOC:** `<= 1,350`
+  - **Caps:** `none`
+- **`lib/dw/ref_eval.aln`:**
+  - **Milestone:** M1a
+  - **Responsibility:** Independent naive 3VL/bag reference evaluator mirroring Lean model
+  - **Budget LOC:** `<= 800`
+  - **Caps:** `none`
+- **`lib/dw/sql_parser.aln`:**
+  - **Milestone:** M1a
+  - **Responsibility:** Standalone bounded-depth/token/node SQL-99/DuckDB-subset lexer & parser
+  - **Budget LOC:** `<= 1,200`
+  - **Caps:** `none`
+- **`lib/dw/sql_bridge.aln`:**
+  - **Milestone:** M1a
+  - **Responsibility:** SQL AST binder & lowering -> `DwPlan`
+  - **Budget LOC:** `<= 1,000`
+  - **Caps:** `none`
+- **`lib/dw/codec_csv.aln`:**
+  - **Milestone:** M1a
+  - **Responsibility:** Pure-Alien chunked CSV/TSV scanner/writer (strict f64 rounding via `str`)
+  - **Budget LOC:** `<= 800`
+  - **Caps:** `none`
+- **`lib/dw/ml_bridge.aln`:**
+  - **Milestone:** M1a
+  - **Responsibility:** Pure chunk share `DwChunk` <-> `ml.tensor`/`featprep`/`ann` (explicit flatten copy)
+  - **Budget LOC:** `<= 550`
+  - **Caps:** `none`
+- **`lib/dw/db_bridge.aln`:**
+  - **Milestone:** M1a
+  - **Responsibility:** Pure `db` schema/`DbSnap`/`ColSegment`/txn-framed delete-vector adapter (opt-in)
+  - **Budget LOC:** `<= 650`
+  - **Caps:** `none`
+- **`lib/dw/exec_par.aln`:**
+  - **Milestone:** M1a
+  - **Responsibility:** Stock `pmap` morsel coordinator, `0..M-1` ordered merge, 2-phase exact Top-K
+  - **Budget LOC:** `<= 600`
+  - **Caps:** `!actors`
+- **`lib/dw/storage.aln`:**
+  - **Milestone:** M1a
+  - **Responsibility:** Thin filesystem shell (lockdir / M2 `fd-flock` commit, fail-closed recovery, lease/retention vacuum)
+  - **Budget LOC:** `<= 750`
+  - **Caps:** `!fs`
+- **`lib/dw/verify_dw.aln`:**
+  - **Milestone:** M1a
+  - **Responsibility:** Executable contract specs (`--verify-native`) & Lean `#eval` conformance runner
+  - **Budget LOC:** `<= 600`
+  - **Caps:** `none`
+- **`bench/verify/dw/DwOptProofs.lean`:**
+  - **Milestone:** M1a / W5E
+  - **Responsibility:** `53` public (`57` total) Init-only Lean `4.36.0` `0 sorry` model theorems + `#eval` conformance generator
+  - **Budget LOC:** `<= 1,600`
+  - **Caps:** Lean 4
+- **`lib/dw/codec_lz4.aln`:**
+  - **Milestone:** M2
+  - **Responsibility:** Pure-Alien LZ4 block + bitpacking codecs for `ALNDW1`
+  - **Budget LOC:** `<= 900`
+  - **Caps:** `none`
+- **`lib/dw/codec_arrow.aln`:**
+  - **Milestone:** M2
+  - **Responsibility:** Pure-Alien Arrow IPC (File & Stream) reader/writer
+  - **Budget LOC:** `<= 1,400`
+  - **Caps:** `none`
+- **`lib/dw/codec_parquet_{thrift,pages,rw}.aln`:**
+  - **Milestone:** M2
+  - **Responsibility:** Sharded pure-Alien Parquet reader/writer (PLAIN/RLE/Dict/Snappy/Gzip/LZ4)
+  - **Budget LOC:** `3 x <= 1,400`
+  - **Caps:** `none`
+- **`lib/dw/udf_jit.aln`:**
+  - **Milestone:** M2
+  - **Responsibility:** Stock-only W^X `xa-jit-sandbox` UDF executor (non-ACR)
+  - **Budget LOC:** `<= 450`
+  - **Caps:** `!jit`
+- **`lib/dw/ml_ffi_bridge.aln`:**
+  - **Milestone:** M2
+  - **Responsibility:** Non-ACR `!ffi` pinned DLPack/GPU upload bridge (`libalien_ml_rt.so`)
+  - **Budget LOC:** `<= 500`
+  - **Caps:** `!ffi`
+- **`lib/dw/codec_parquet_ffi.aln`:**
+  - **Milestone:** M2
+  - **Responsibility:** Non-ACR `!ffi` optional C11 Zstd / Arrow C Data Interface adapter
+  - **Budget LOC:** `<= 600`
+  - **Caps:** `!ffi`
+- **`lib/dw/exec_acr.aln`:**
+  - **Milestone:** M2
+  - **Responsibility:** ACR green-actor parallel morsel executor & metered UDF interpreter
+  - **Budget LOC:** `<= 800`
+  - **Caps:** `!actors`
+- **`lib/dw/db_cdc_actor.aln`:**
+  - **Milestone:** M2
+  - **Responsibility:** ACR reactive AlienDB CDC compactor (`DbChangeMsg`/`DbChangeGap`, txn-framed)
+  - **Budget LOC:** `<= 750`
+  - **Caps:** `!actors !fs`
+- **`lib/dw/server_{alnr,pg,http,flight}.aln`:**
+  - **Milestone:** M2
+  - **Responsibility:** Sharded ACR servers (`ALNR`/ABV1, PG v3, HTTP/JSON, Arrow Flight; loopback+TLS/auth)
+  - **Budget LOC:** `4 x <= 1,200`
+  - **Caps:** `!net !actors`

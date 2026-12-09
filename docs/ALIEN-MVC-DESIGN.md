@@ -17,13 +17,21 @@ Alien already ships a complete, high-performance full-stack runtime and library 
 
 Yet writing a real CRUD + real-time MVC application today still incurs heavy manual plumbing. In `examples/web/alienweb_fullstack.aln`, a minimal 2-entity real-time board (`BoardItem` + `counter`) takes **1,036 LOC**:
 
-| Boilerplate Category in `alienweb_fullstack.aln` | Approx. LOC | Why It Hurts |
-|---|---:|---|
-| Manual MVCC store actor, `BoardCmd`/`BoardReply` ADTs, timeout `recv-match` loops, lease acquire/release, CDC JSON formatting | ~210 | Repeated for every single entity |
-| Deeply nested `(wh/h-el 'span (list (wh/AAttr ...)) (list (wh/h-text ...)))` and manual `SafeHtmlBuilder` chains | ~120 | Hard to read/refactor; no layouts, partials, or CSRF form helpers |
-| Magic-integer `RouteSpec` IDs + giant `(case id ...)` dispatch + per-handler Origin/Content-Type/JSON/400/415/422 checks | ~110 | Brittle route numbering; easy to forget CSRF/auth/validation |
-| Hand-rolled HTTP/WS/SSE TCP accept/frame loops, `LiveHub` actor, and raw browser `app.js` DOM mutation script | ~380 | Every real-time app re-invents streaming + reconnection + DOM updates |
-| Manual CLI args, startup wiring, and test harness | ~216 | No single-call app boot or in-process test client |
+- **Manual MVCC store actor, `BoardCmd`/`BoardReply` ADTs, timeout `recv-match` loops, lease acquire/release, CDC JSON formatting:**
+  - **Approx. LOC:** ~210
+  - **Why It Hurts:** Repeated for every single entity
+- **Deeply nested `(wh/h-el 'span (list (wh/AAttr ...)) (list (wh/h-text ...)))` and manual `SafeHtmlBuilder` chains:**
+  - **Approx. LOC:** ~120
+  - **Why It Hurts:** Hard to read/refactor; no layouts, partials, or CSRF form helpers
+- **Magic-integer `RouteSpec` IDs + giant `(case id ...)` dispatch + per-handler Origin/Content-Type/JSON/400/415/422 checks:**
+  - **Approx. LOC:** ~110
+  - **Why It Hurts:** Brittle route numbering; easy to forget CSRF/auth/validation
+- **Hand-rolled HTTP/WS/SSE TCP accept/frame loops, `LiveHub` actor, and raw browser `app.js` DOM mutation script:**
+  - **Approx. LOC:** ~380
+  - **Why It Hurts:** Every real-time app re-invents streaming + reconnection + DOM updates
+- **Manual CLI args, startup wiring, and test harness:**
+  - **Approx. LOC:** ~216
+  - **Why It Hurts:** No single-call app boot or in-process test client
 
 ### 1.2 Primary Goals
 
@@ -349,6 +357,9 @@ Every request passes through **ONE non-removable, fixed-order framework pipeline
            * Open AEAD session cookie (web.mw/cookie-open) -> verify abs-exp.
            * In default 'epoch-checked mode (for authenticated uid > 0): authoritatively verify BOTH
              user session-epoch == cookie.ep AND sid NOT IN _mvc_revoked_sids (loading live role from DB!).
+           * In 'epoch-checked-all mode (mvc.app's mode) an anonymous (uid = 0) cookie sid is also checked
+             against _mvc_revoked_sids on every method: a revoked one is replaced on GET and refused (403)
+             on mutations.
            * If (orig-method NOT IN {GET, HEAD, OPTIONS}) OR (effective-method NOT IN {GET, HEAD, OPTIONS}):
                1. Enforce AlienWeb 3-check Fetch Metadata / Origin rule (mw-csrf / auth csrf-origin-ok-p):
                   - Reject if BOTH Origin and Sec-Fetch-Site are absent
@@ -420,9 +431,9 @@ Every request passes through **ONE non-removable, fixed-order framework pipeline
   - Fail-closed: if `sys-random-bytes` or epoch `fdatasync` fails, abort immediately (zero deterministic production fallback!).
 - **Master secret HKDF separation**:
   - Operator provides `ALIEN_MVC_SECRET` (`>= 32` raw bytes; startup aborts if shorter unless explicit `--dev` ephemeral CSPRNG secret).
-  - Startup derives independent 32B keys via `(crypto/hkdf-sha256 ...)` (fail-closed unwrap!): per-`(db-uuid, key-id)` `cookie-aead-key` and `csrf-hmac-key` (`info = "alienmvc-v1-csrf-hmac"`).
+  - Startup derives independent 32B keys via `(crypto/hkdf-sha256 ...)` (fail-closed unwrap!): per-`(db-uuid, key-id)` `cookie-aead-key` and `csrf-hmac-key` (`info = "alienmvc-v1-csrf-hmac|<db-uuid>|<key-id>"`).
 - **Exact live `web.mw/CookieCfg` alignment & immediate revocation**:
-  - Plaintext session JSON `{"sid":"...","uid":42,"ep":3,"abs":1796600000,"fn":"...","fa":"..."}` is hard-capped at **`<= 2,000` bytes** (fail-closed `ErrSessionTooLarge`).
+  - Plaintext session payloads are hard-capped at **`<= 2,000` bytes** (fail-closed `ErrSessionTooLarge`). A flash-free session seals the compact form `~<sid>.<uid>.<ep>.<abs>.` (about 39 bytes, so the framed plaintext fits one ChaCha20 block); a session carrying a flash, or a field longer than 18 digits, seals JSON `{"sid":"...","uid":42,"ep":3,"abs":1796600000,"fn":"...","fa":"..."}`. Opening accepts both: the compact form is parsed strictly (exact layout, canonical 1..18 digit fields, no trailing bytes) and both forms pass the same sid, epoch and expiry validation.
   - `CookieCfg.host` is always canonical host `str` (AAD); when `tls = t`, `cookie-seal` unconditionally prepends `"__Host-"`; open/clear always uses the exact prefixed name.
   - **Synchronous revocation on logout & demotion (default `'epoch-checked` mode)**:
     - Cookie stores `uid`, `ep`, and immutable `abs` (NO stale `"role"` in cookie!).
@@ -471,7 +482,7 @@ Every request passes through **ONE non-removable, fixed-order framework pipeline
    - **Incremental `O(|ops|)` Delta Replication to Reader Actors (NO full `DbSnap` copies!)**:
      - `MvcRepo` runs 1 serialized **Writer Actor** owning `DiskDb` + `R` configurable **Reader Actors** (`R = 0..4`; `R = 0` routes reads to Writer matching `bench_w6_db.aln`, `R = 2` default for read-heavy / `DurableTier2Sync` workloads to avoid `fdatasync` head-of-line blocking, explicitly noting `R+1` RAM footprint).
      - Each Reader Actor owns its own **`web.data/AmortizedLease`** (promoted to **Phase 2**!) saving the per-request `LeaseAuthority` hop.
-     - Following `lib/db/acr_shard.aln`'s `apply-delta-to-snap` pattern: on commit, Writer broadcasts ONLY the compact committed **`(tx-id, lsn, ops: (list st/TxnOp))` delta** (`O(|ops|)` per commit!) to Readers; a full `DbSnap` is sent ONLY once at Reader startup or on sequence-gap resync!
+     - Following the `apply-delta-to-snap` pattern of the former AlienDB `acr_shard` module (removed in the Tier-1 pruning): on commit, Writer broadcasts ONLY the compact committed **`(tx-id, lsn, ops: (list st/TxnOp))` delta** (`O(|ops|)` per commit!) to Readers; a full `DbSnap` is sent ONLY once at Reader startup or on sequence-gap resync!
      - **Read-your-writes**: write replies return committed `tx-id`; callers can pass `min-tx-id` so Reader waits/syncs until `snap.tx-id >= min-tx-id`.
    - **Writer-owned uniqueness & row-version CAS**:
      - Writer maintains registered `TableSchema` + unique-column definitions at boot and **derives all uniqueness checks inside the Writer Actor** against the staged transaction batch (never trusting a caller-supplied check list!).
@@ -612,18 +623,36 @@ Pure-Alien zero-Python CLI (`<= 3,000` LOC, every fn `<= 150` LOC):
 
 ## 8. Security Architecture & Threat Model
 
-| Threat Class | Structural Defense in AlienMVC | Fail-Closed Guarantee |
-|---|---|---|
-| **Stored / Reflected XSS** | Closed `defview` S-expr DSL -> `SafeHtmlBuilder` (metadata computed on ALL 3 `SafeHtml` minting paths); opaque `SafeHtmlFragment` for streams; client inert `<template>` allowlist clone | Disallowed tags/attrs/URLs rejected at compile time AND dropped/refused at runtime |
-| **Nested Form / Interactive / DOM Clobbering** | Unconditional `"u-"` prefix on `id`/`name`/`<label for>`; trusted `(:live-root ...)` `#aw-live-root`; pre-seal `html-sb-embed` blocks nested `<form>`, nested `<a>`/`<button>`, doc-root at any depth, depth `>= 128`, dup `aw-*` IDs; sticky byte-cap overflow preserves closing tags | Refused embed is an exact no-op; `defschema` bans `u-*`/`_*` cols and duplicate emitted symbols |
-| **CSRF & `_method` Smuggling** | Mandatory non-removable pipeline: path-first `BearerScopeTable` -> 3-check `Sec-Fetch-Site` + `Origin` + single-cookie BREACH-masked `mw/csrf-verify-token` (incl. anon pre-login `sid`); `_method` POST-form-only `{PATCH,PUT,DELETE}`; rejects dup/conflicting CSRF tokens | Missing/bad Origin, Fetch Metadata, or token -> 403 before any action; Bearer routes never read cookies |
-| **Mass Assignment & Secret Leakage** | Mandatory explicit `:permit (...)` (separate create/update) AND explicit `:expose t/nil` on every non-PK `defschema` column; writer-derived uniqueness + `row-ver` CAS precondition | Compile error if `:permit` or `:expose` omitted; concurrent ownership/row races -> `RepoErrConflict` |
-| **Parameter Pollution & IDOR** | Post-decode UTF-8 + single `u-` strip on query & form + reject spelling conflicts & dup `_csrf`/`_method`; scalar accessors reject `len > 1` with 400; separate `path`/`query`/`body` namespaces; `ctx-user-id -> (? i64)` | Conflicting/ambiguous keys -> 400; body/query never shadow path params or auth user |
-| **Open Redirect** | `mvc-safe-local-redirect-p` (`1..4096 B`, single `/`, zero `\`, zero C0/DEL anywhere); external requires parsed canonical `https://` origin allowlist | Unsafe redirects fall back fail-closed to `"/"` |
-| **Session Forgery / Nonce Reuse / Stale Role** | Per-`(db-uuid, key-id)` HKDF-separated AEAD & CSRF subkeys; single authoritative `flock`+`fdatasync` 96-bit `boot-epoch:32 \|\| worker-slot:16 \|\| seal-seq:48` nonces (or fresh per-boot CSPRNG HKDF key in zero-DB/memory mode; backup restore/clone must rotate `key-id`); `<= 2,000 B`; immutable `abs-exp`; synchronous `RevokeBarrier` to Readers & `StreamBroker` + live DB `role` | `< 32 B` secret, missing epoch file on existing DB, or missing wall clock aborts startup; logout/demotion revokes synchronously before reply |
-| **Stream IDOR / Lost Publish / Upload DoS** | Pre-body Origin+session gate on H1 POST forms; deny-all default `stream-authz` + `AttachGrant` (`POST /mvc/stream/grant`) + DB `_mvc_stream_watermarks` gap detection + synchronous `StreamRevoke` | Unapproved channel -> 403; missed publish triggers `mvc-resync`; spoofed `X-Forwarded-For` ignored when `peer-addr` empty/untrusted |
-| **Fenced Storage / Job Split-Brain** | Check `diskdb-fenced-p` on BOTH `DiskTxnOk` and `DiskTxnErr`; expiry-checked `status==running ∧ lease-epoch==expected ∧ now<=lease-until` job CAS + claim-time `attempts >= max-attempts` DLQ | Fenced repo rejects writes fail-closed (`RepoErrFenced`); expired workers fenced immediately at expiry |
-| **Crypto Ownership Boundary** | Zero hand-rolled crypto; strictly calls `crypto/hkdf-sha256`, `web.{mw,auth}`, `webauth` public APIs (the crypto owner owns all internals) | Enforced by module import boundary |
+- **Stored / Reflected XSS:**
+  - **Structural Defense in AlienMVC:** Closed `defview` S-expr DSL -> `SafeHtmlBuilder` (metadata computed on ALL 3 `SafeHtml` minting paths); opaque `SafeHtmlFragment` for streams; client inert `<template>` allowlist clone
+  - **Fail-Closed Guarantee:** Disallowed tags/attrs/URLs rejected at compile time AND dropped/refused at runtime
+- **Nested Form / Interactive / DOM Clobbering:**
+  - **Structural Defense in AlienMVC:** Unconditional `"u-"` prefix on `id`/`name`/`<label for>`; trusted `(:live-root ...)` `#aw-live-root`; pre-seal `html-sb-embed` blocks nested `<form>`, nested `<a>`/`<button>`, doc-root at any depth, depth `>= 128`, dup `aw-*` IDs; sticky byte-cap overflow preserves closing tags
+  - **Fail-Closed Guarantee:** Refused embed is an exact no-op; `defschema` bans `u-*`/`_*` cols and duplicate emitted symbols
+- **CSRF & `_method` Smuggling:**
+  - **Structural Defense in AlienMVC:** Mandatory non-removable pipeline: path-first `BearerScopeTable` -> 3-check `Sec-Fetch-Site` + `Origin` + single-cookie BREACH-masked `mw/csrf-verify-token` (incl. anon pre-login `sid`); `_method` POST-form-only `{PATCH,PUT,DELETE}`; rejects dup/conflicting CSRF tokens
+  - **Fail-Closed Guarantee:** Missing/bad Origin, Fetch Metadata, or token -> 403 before any action; Bearer routes never read cookies
+- **Mass Assignment & Secret Leakage:**
+  - **Structural Defense in AlienMVC:** Mandatory explicit `:permit (...)` (separate create/update) AND explicit `:expose t/nil` on every non-PK `defschema` column; writer-derived uniqueness + `row-ver` CAS precondition
+  - **Fail-Closed Guarantee:** Compile error if `:permit` or `:expose` omitted; concurrent ownership/row races -> `RepoErrConflict`
+- **Parameter Pollution & IDOR:**
+  - **Structural Defense in AlienMVC:** Post-decode UTF-8 + single `u-` strip on query & form + reject spelling conflicts & dup `_csrf`/`_method`; scalar accessors reject `len > 1` with 400; separate `path`/`query`/`body` namespaces; `ctx-user-id -> (? i64)`
+  - **Fail-Closed Guarantee:** Conflicting/ambiguous keys -> 400; body/query never shadow path params or auth user
+- **Open Redirect:**
+  - **Structural Defense in AlienMVC:** `mvc-safe-local-redirect-p` (`1..4096 B`, single `/`, zero `\`, zero C0/DEL anywhere); external requires parsed canonical `https://` origin allowlist
+  - **Fail-Closed Guarantee:** Unsafe redirects fall back fail-closed to `"/"`
+- **Session Forgery / Nonce Reuse / Stale Role:**
+  - **Structural Defense in AlienMVC:** Per-`(db-uuid, key-id)` HKDF-separated AEAD & CSRF subkeys; single authoritative `flock`+`fdatasync` 96-bit `boot-epoch:32 || worker-slot:16 || seal-seq:48` nonces (or fresh per-boot CSPRNG HKDF key in zero-DB/memory mode; backup restore/clone must rotate `key-id`); `<= 2,000 B`; immutable `abs-exp`; synchronous `RevokeBarrier` to Readers & `StreamBroker` + live DB `role`
+  - **Fail-Closed Guarantee:** `< 32 B` secret, missing epoch file on existing DB, or missing wall clock aborts startup; logout/demotion revokes synchronously before reply
+- **Stream IDOR / Lost Publish / Upload DoS:**
+  - **Structural Defense in AlienMVC:** Pre-body Origin+session gate on H1 POST forms; deny-all default `stream-authz` + `AttachGrant` (`POST /mvc/stream/grant`) + DB `_mvc_stream_watermarks` gap detection + synchronous `StreamRevoke`
+  - **Fail-Closed Guarantee:** Unapproved channel -> 403; missed publish triggers `mvc-resync`; spoofed `X-Forwarded-For` ignored when `peer-addr` empty/untrusted
+- **Fenced Storage / Job Split-Brain:**
+  - **Structural Defense in AlienMVC:** Check `diskdb-fenced-p` on BOTH `DiskTxnOk` and `DiskTxnErr`; expiry-checked `status==running ∧ lease-epoch==expected ∧ now<=lease-until` job CAS + claim-time `attempts >= max-attempts` DLQ
+  - **Fail-Closed Guarantee:** Fenced repo rejects writes fail-closed (`RepoErrFenced`); expired workers fenced immediately at expiry
+- **Crypto Ownership Boundary:**
+  - **Structural Defense in AlienMVC:** Zero hand-rolled crypto; strictly calls `crypto/hkdf-sha256`, `web.{mw,auth}`, `webauth` public APIs (the crypto owner owns all internals)
+  - **Fail-Closed Guarantee:** Enforced by module import boundary
 
 ---
 
@@ -631,14 +660,30 @@ Pure-Alien zero-Python CLI (`<= 3,000` LOC, every fn `<= 150` LOC):
 
 Dependency-free Lean 4.36.0 (Init core only, 0 `sorry`, 0 `admit`, 0 custom axioms), modeling the abstract state-transition invariants of the pure MVC modules (complemented by `alien --verify` extraction on pure helpers and differential/hostile/crash-injection runtime suites):
 
-| # | Lean 4 Model | Invariant Proved | Correspondence & Assumptions |
-|---|---|---|---|
-| **M1** | `SafeHtmlEmbedStateMachine` | Proves inductive invariants `total-bytes + reserved-close-bytes <= HTML-MAX-BUILDER-BYTES` and `depth <= 128`. `html-sb-open` refuses at post-seal depth `>= 128`; sealing a pending void tag can free one level before a sibling opens. Refused `html-sb-embed` is an exact no-op, including for nesting, document-root, depth, ID collision and RCDATA checks. Also proves void `html-sb-leaf` never pops the parent, rejects `"aw-live-root"` as a JSON script ID, and models `SafeHtmlFragment` admissibility | `lib/web/html.aln` & `lib/mvc/view.aln` (assumes `html-escape-*` escapes `< > & " '` as proved in `AlienWebSafety.lean`) |
-| **M2** | `PipelineCsrfMethodSafety` | Models full composed trace `headers -> pathAuthMode -> preBodyGate -> route -> authCsrfGate -> before* -> action` (assuming safe `GET`/`HEAD`/`OPTIONS` handlers perform no writes and `defroutes` enforces `BearerScopeTable == RoutePolicy.auth-mode`): proves Bearer routes never read cookies or apply `_method` and parse body only post-auth, `_method` only fires on session `POST` form for `{PATCH,PUT,DELETE}`, never downgrades to safe methods, dup/coalesced/conflicting CSRF tokens yield `400` across all mutating session methods, and every mutating session request is unreachable at `action` unless 3-check Fetch Metadata/Origin AND 64-byte masked CSRF verify | `lib/mvc/{params,router,session,controller}.aln` |
-| **M3** | `StrongParamsAndNamespaceSafety` | Models post-decode `u-` normalization + spelling-conflict reject + multi-map `RawParams` + scalar 400 on `len > 1` + opt-in `:permit` allowlist `P` + separate `path`/`query`/`body` namespaces: proves `u-k`+`k` yields `Err` for schema keys `k` without a `u-` prefix, `∀ k ∈ dom(permit(raw, P)), k ∈ P`, and both path-only and path-first lookup return the path value even when query and body both supply the same key | `lib/mvc/{params,schema}.aln` |
-| **M4** | `BeforeActionFailClosed` | Over generic `(BeforeOutcome ctx resp)`: for any chain `[f_1, ..., f_n]` followed by `A`, if any `f_i` returns `BeforeHalt r`, `A` is never called and output equals `r` | `lib/mvc/core.aln` & `controller.aln` |
-| **M5** | `ChangesetRedirectNonceSafety` | Cast establishes `valid = true` iff `errors` is empty; arbitrary chains of validation, data changes, and error additions preserve it. Once invalid, no edit can restore validity, and the write gate rejects the result for every `(model-tag, op-kind)`; `mvc-safe-local-redirect-p` guarantees `1..4096 B`, single leading `/`, zero `\` and zero C0/DEL bytes anywhere; under a single authoritative non-rollback `boot-epoch` per `(db-uuid, key-id)` (or fresh per-boot CSPRNG HKDF key) + static `worker-slot:16` + bounded `seal-seq:48 < 2^40`, lexicographic injectivity proves strictly distinct 96-bit AEAD nonces per key across requests, workers, and restarts (explicitly assuming no un-rotated backup rollback/clone) | `lib/mvc/{changeset,controller,session}.aln` |
-| **M6** | `MigrationStreamJobFencingSafety` | Forward-only migrations reject duplicate/out-of-order/drifted checksums unconditionally and are idempotent on re-run; `StreamBroker` drops duplicate `op.seq <= broker-seq`, preserves `last-sent-seq >= broker-seq` for reachable authorized, non-gapped subscribers across attach, receive, sweep and revoke, and either delivers a contiguous op or skips it because the subscriber already covers it. Resync retries strictly increase the snapshot floor and are bounded by a finite broker sequence bound. Revocation fences active streams and in-flight attaches, and patches carry `SafeHtmlFragment` payloads (except removal) and validated `u-`-namespaced targets; job claim enforces `attempts < max-attempts` (else DLQ) and increments `(attempts, lease-epoch)`, while renew/complete/retry require `status == running ∧ lease-epoch == expected ∧ now <= lease-until` | `lib/mvc/{migrate,stream,job}.aln` |
+- **M1:**
+  - **Lean 4 Model:** `SafeHtmlEmbedStateMachine`
+  - **Invariant Proved:** Proves inductive invariants `total-bytes + reserved-close-bytes <= HTML-MAX-BUILDER-BYTES` and `depth <= 128`. `html-sb-open` refuses at post-seal depth `>= 128`; sealing a pending void tag can free one level before a sibling opens. Refused `html-sb-embed` is an exact no-op, including for nesting, document-root, depth, ID collision and RCDATA checks. Also proves void `html-sb-leaf` never pops the parent, rejects `"aw-live-root"` as a JSON script ID, and models `SafeHtmlFragment` admissibility
+  - **Correspondence & Assumptions:** `lib/web/html.aln` & `lib/mvc/view.aln` (assumes `html-escape-*` escapes `< > & " '` as proved in `AlienWebSafety.lean`)
+- **M2:**
+  - **Lean 4 Model:** `PipelineCsrfMethodSafety`
+  - **Invariant Proved:** Models full composed trace `headers -> pathAuthMode -> preBodyGate -> route -> authCsrfGate -> before* -> action` (assuming safe `GET`/`HEAD`/`OPTIONS` handlers perform no writes and `defroutes` enforces `BearerScopeTable == RoutePolicy.auth-mode`): proves Bearer routes never read cookies or apply `_method` and parse body only post-auth, `_method` only fires on session `POST` form for `{PATCH,PUT,DELETE}`, never downgrades to safe methods, dup/coalesced/conflicting CSRF tokens yield `400` across all mutating session methods, and every mutating session request is unreachable at `action` unless 3-check Fetch Metadata/Origin AND 64-byte masked CSRF verify
+  - **Correspondence & Assumptions:** `lib/mvc/{params,router,session,controller}.aln`
+- **M3:**
+  - **Lean 4 Model:** `StrongParamsAndNamespaceSafety`
+  - **Invariant Proved:** Models post-decode `u-` normalization + spelling-conflict reject + multi-map `RawParams` + scalar 400 on `len > 1` + opt-in `:permit` allowlist `P` + separate `path`/`query`/`body` namespaces: proves `u-k`+`k` yields `Err` for schema keys `k` without a `u-` prefix, `∀ k ∈ dom(permit(raw, P)), k ∈ P`, and both path-only and path-first lookup return the path value even when query and body both supply the same key
+  - **Correspondence & Assumptions:** `lib/mvc/{params,schema}.aln`
+- **M4:**
+  - **Lean 4 Model:** `BeforeActionFailClosed`
+  - **Invariant Proved:** Over generic `(BeforeOutcome ctx resp)`: for any chain `[f_1, ..., f_n]` followed by `A`, if any `f_i` returns `BeforeHalt r`, `A` is never called and output equals `r`
+  - **Correspondence & Assumptions:** `lib/mvc/core.aln` & `controller.aln`
+- **M5:**
+  - **Lean 4 Model:** `ChangesetRedirectNonceSafety`
+  - **Invariant Proved:** Cast establishes `valid = true` iff `errors` is empty; arbitrary chains of validation, data changes, and error additions preserve it. Once invalid, no edit can restore validity, and the write gate rejects the result for every `(model-tag, op-kind)`; `mvc-safe-local-redirect-p` guarantees `1..4096 B`, single leading `/`, zero `\` and zero C0/DEL bytes anywhere; under a single authoritative non-rollback `boot-epoch` per `(db-uuid, key-id)` (or fresh per-boot CSPRNG HKDF key) + static `worker-slot:16` + bounded `seal-seq:48 < 2^40`, lexicographic injectivity proves strictly distinct 96-bit AEAD nonces per key across requests, workers, and restarts (explicitly assuming no un-rotated backup rollback/clone)
+  - **Correspondence & Assumptions:** `lib/mvc/{changeset,controller,session}.aln`
+- **M6:**
+  - **Lean 4 Model:** `MigrationStreamJobFencingSafety`
+  - **Invariant Proved:** Forward-only migrations reject duplicate/out-of-order/drifted checksums unconditionally and are idempotent on re-run; `StreamBroker` drops duplicate `op.seq <= broker-seq`, preserves `last-sent-seq >= broker-seq` for reachable authorized, non-gapped subscribers across attach, receive, sweep and revoke, and either delivers a contiguous op or skips it because the subscriber already covers it. Resync retries strictly increase the snapshot floor and are bounded by a finite broker sequence bound. Revocation fences active streams and in-flight attaches, and patches carry `SafeHtmlFragment` payloads (except removal) and validated `u-`-namespaced targets; job claim enforces `attempts < max-attempts` (else DLQ) and increments `(attempts, lease-epoch)`, while renew/complete/retry require `status == running ∧ lease-epoch == expected ∧ now <= lease-until`
+  - **Correspondence & Assumptions:** `lib/mvc/{migrate,stream,job}.aln`
 
 ---
 
@@ -648,14 +693,24 @@ Dependency-free Lean 4.36.0 (Init core only, 0 `sorry`, 0 `admit`, 0 custom axio
 
 Feature-matched **Multi-User Board MVC App** (`Post`, `Comment`; 50 seeded posts + 100 comments; authenticated session cookies, 3-check Origin/Fetch-Metadata, 64-byte BREACH-masked CSRF, validation, preloaded comments, HS256 Bearer JWT; same `mvc_loadgen.go` harness, 12 conformance requests / 28 checks verified before timing, `W = 4` workers pinned to disjoint `SERVER_CPUS` / `CLIENT_CPUS`, `64` warmup reqs/client, `>= 2,000 ms` and `>= 8,000` reqs/sample, median and `[min-max]` spread of 5 rotated runs; results and auto-generated SVG in [`bench/web/mvc/README.md`](../bench/web/mvc/README.md) and [`bench/web/mvc/results.json`](../bench/web/mvc/results.json)):
 
-| Stack (Delivered Stdlib-Only Arms) | Workloads Measured | Metrics Recorded |
-|---|---|---|
-| **AlienMVC (`--acr --strict-types -O2`, AlienDB MVCC)** | M1: SSR Index (50 posts + preloaded comments)<br>M2: JSON REST API (`GET /api/v1/posts`)<br>M3: Form POST Create (CSRF + Changeset + AlienDB commit)<br>M4: Validation Error (`422` SSR form re-render)<br>+ `SafeHtmlBuilder` microbenchmark vs deferred `TablePage` | **Median + min-max/IQR throughput (req/s)**<br>**p50 / p99 latency (us)**<br>**Peak RSS across all workloads (MB)**<br>**App LOC, cold compile ms, reconnects** |
-| **Raw AlienWeb (`web` + `db`, AlienDB MVCC)** | Identical M1-M4 (same session, CSRF, validation, MVCC) | **Abstraction-overhead comparison (M1 2.78x, M2 0.85x, M3 0.43x, M4 0.57x; target `>= 0.95x` still open on M2-M4)** |
-| **Go (`net/http` + `html/template`, `RWMutex` slices)** | M1-M4 | Stdlib baseline comparison |
-| **Bun (`worker_threads` + `SO_REUSEPORT`)** | M1-M4 | Stdlib baseline comparison |
-| **Node.js (`worker_threads` + `SO_REUSEPORT`, `process.execPath`)** | M1-M4 | Stdlib baseline comparison |
-| **Python (`/usr/bin/python3` asyncio + SQLite WAL `synchronous=OFF`)** | M1-M4 | Stdlib baseline comparison |
+- **AlienMVC (`--acr --strict-types -O2`, AlienDB MVCC):**
+  - **Workloads Measured:** M1: SSR Index (50 posts + preloaded comments)<br>M2: JSON REST API (`GET /api/v1/posts`)<br>M3: Form POST Create (CSRF + Changeset + AlienDB commit)<br>M4: Validation Error (`422` SSR form re-render)<br>+ `SafeHtmlBuilder` microbenchmark vs deferred `TablePage`
+  - **Metrics Recorded:** **Median + min-max/IQR throughput (req/s)**<br>**p50 / p99 latency (us)**<br>**Peak RSS across all workloads (MB)**<br>**App LOC, cold compile ms, reconnects**
+- **Raw AlienWeb (`web` + `db`, AlienDB MVCC):**
+  - **Workloads Measured:** Identical M1-M4 (same session, CSRF, validation, MVCC)
+  - **Metrics Recorded:** **Abstraction-overhead comparison (M1 2.78x, M2 0.85x, M3 0.43x, M4 0.57x; target `>= 0.95x` still open on M2-M4)**
+- **Go (`net/http` + `html/template`, `RWMutex` slices):**
+  - **Workloads Measured:** M1-M4
+  - **Metrics Recorded:** Stdlib baseline comparison
+- **Bun (`worker_threads` + `SO_REUSEPORT`):**
+  - **Workloads Measured:** M1-M4
+  - **Metrics Recorded:** Stdlib baseline comparison
+- **Node.js (`worker_threads` + `SO_REUSEPORT`, `process.execPath`):**
+  - **Workloads Measured:** M1-M4
+  - **Metrics Recorded:** Stdlib baseline comparison
+- **Python (`/usr/bin/python3` asyncio + SQLite WAL `synchronous=OFF`):**
+  - **Workloads Measured:** M1-M4
+  - **Metrics Recorded:** Stdlib baseline comparison
 
 *(Note: per-arm storage and session-cookie internals differ by stdlib -- AlienDB MVCC vs `RWMutex` slices vs `worker_threads` vs SQLite WAL; Python uses stdlib SHA-256-CTR + HMAC-SHA256 cookies -- and response byte lengths vary slightly on M1/M2/M4 due to Go `html/template` / `encoding/json` escaping and AlienMVC's two inline error paragraphs; see `bench/web/mvc/README.md` for full disclosure.)*
 
@@ -674,32 +729,102 @@ Feature-matched **Multi-User Board MVC App** (`Post`, `Comment`; 50 seeded posts
 
 ### 11.1 Modular File Layout
 
-| File | Cap / Target LOC | Purity / Caps | Responsibility |
-|---|---:|---|---|
-| `lib/web/html.aln` *(additive)* | ~1,180 / 2,000 | `!pure` | All-3-producer `SafeHtml` metadata, sticky `overflowed`, opaque `SafeHtmlFragment`, `html-sb-live-root-open`, pre-seal `html-sb-embed` / `embed-checked`, void-safe `leaf`, `data`/`aria`/`bool`/`json-script`/`bootstrap`/`doctype`/`open-class`, 7B SWAR clean-text + exact-cap flush |
-| `lib/web/data.aln` *(additive, Phase 2)* | ~640 / 2,000 | `!io !actors` | Reusable `AmortizedLease` helper for Reader Actors & W6 |
-| `lib/web/proxy.aln` *(Wave 5 prereq)* | <= 1,400 / 2,000 | `!pure` + `!io !actors` | `TrustedProxyCfg`, `proxy-extract-client` (on `cidr`), `DrainCoord` graceful drain |
-| `lib/mvc/core.aln` | ~200 / 2,000 | `!pure` (imports ONLY `result`) | Zero-dep leaf shared with `touch`/Wasm: `(BeforeOutcome ctx resp)`, `FieldErr`, `(Changeset a)`, `RawParams`, `PermittedParams`, `Page`, `RouteDoc`, `RepoErr` |
-| `lib/mvc/changeset.aln` | ~320 / 2,000 | `!pure` | Pure validation combinators + `cs-errors->json` |
-| `lib/mvc/schema.aln` | ~480 / 2,000 | `!pure` (zero `web.*`) | Pure `defschema` macro (struct + `row-ver`, `table-id`, `TableSchema`, unique metadata, mandatory opt-in `:permit` create/update, mandatory `:expose` JSON, `DbRow` codecs, symbol-collision check) |
-| `lib/mvc/types.aln` | ~280 / 2,000 | `!pure` | Web ADTs (`MvcEntropy`, `MvcReq`, `MvcResp`, `MvcCtx`, `Flash`, `SessionData`, `AuthUser`, `StreamOp`, `RoutePolicy`, `AppCfg`) |
-| `lib/mvc/params.aln` | ~460 / 2,000 | `!pure` | Post-decode `u-` normalization (query & form), spelling-conflict reject, `RawParams` multi-map + scalar 400 on `len>1`, multipart, depth-32 unique-key JSON, `_method` gate, separate path/query/body namespaces |
-| `lib/mvc/view.aln` | ~560 / 2,000 | `!pure` | Compile-time `defview`, `deflayout`, `mvc-html` flat `:keyword` S-expr macros (`let*` flat emission, `mvc__fold-html`, unconditional `<label :for>` `"u-"` prefix, `(:live-root ...)`, static nested-form/interactive rejection) |
-| `lib/mvc/form.aln` | ~340 / 2,000 | `!pure` | CSRF-bound `form-for`, `field-*`, `_method` hidden input, `u-` `<label for>`, inline `Changeset` errors |
-| `lib/mvc/session.aln` | ~440 / 2,000 | `!pure` | HKDF subkey derivation (`crypto/hkdf-sha256` fail-closed), deterministic 96-bit AEAD nonces, AEAD cookies (`<= 2,000 B`, `abs-exp`, `session-epoch`), single-cookie BREACH-masked CSRF + 3-check Fetch Metadata/Origin (`web.mw`) |
-| `lib/mvc/router.aln` | ~500 / 2,000 | `!pure` | `defroutes` macro (`BearerScopeTable`, `:resources`, `:nested` shared parent param, `:scope`/`:prefix`, `RoutePolicy`, round-trip URL helpers, `router-match-with-head`, monomorphic dispatch) |
-| `lib/mvc/controller.aln` | ~380 / 2,000 | `!pure` (poly `!e`) | `defcontroller` (compile-time inlined `before-action` chains), `render`/`render-json`/`redirect-to` (`<= 4,096 B` local-only)/`respond-to` |
-| `lib/mvc/test_pure.aln` | ~320 / 2,000 | `!pure` (poly `!e`) | Pure zero-socket in-process MVC pipeline test client (deterministic `MvcEntropy`, cookie jar, auto-CSRF) |
-| `lib/mvc/migrate.aln` | ~300 / 2,000 | `!fs !try` | Forward-only `defmigration` (macro-time schema+up checksum), `_mvc_migrations`, startup `migrate-up!` directly on `DiskDb` |
-| `lib/mvc/model.aln` | ~700 / 2,000 | `!fs !io !actors !try` | `defmodel` macro + data-only `MvcRepo` Writer + `O(|ops|)` delta-replicated Reader actors (`AmortizedLease`, both-branch `diskdb-fenced-p`, `row-ver` CAS, writer-owned uniqueness, `RevokeBarrier`, `RepoCompoundRead`, batch preloaders) |
-| `lib/mvc/stream.aln` | ~540 / 2,000 | `!io !actors` | Typed per-channel `StreamBroker` (`SafeHtmlFragment`, `AttachGrant`, `POST /mvc/stream/grant`, `_mvc_stream_watermarks`, sync `StreamRevoke`) + SSE/WS framing + hardened inert `<template>` `/mvc/stream.js` (`aw-csrf` JSON script) |
-| `lib/mvc/job.aln` | ~480 / 2,000 | `!fs !io !actors !try` | `defjob`, durable `_mvc_jobs`/`_mvc_job_dlq`/`_mvc_cron_state`, expiry-checked `lease-epoch` fencing, claim-time `attempts < max-attempts`, `acr_supervisor` workers, `cron` |
-| `lib/mvc/app.aln` | ~1,100 / 2,000 | `!fs !io !actors !try` | `defapp`, `mvc-serve` (H1 and SSE, `ReqEnv.nonce`, rate limiting, `DrainCoord`, and an in-memory `StaticBundle` with MVC CSP) |
-| `lib/mvc/test_acr.aln` | ~260 / 2,000 | `!fs !io !actors !try` | Full-stack ACR + `DurableMemory` `DiskDb` integration & crash/fence/stale-lease injection harness |
-| `tools/mvc/alien_mvc.aln` | ~750 / 3,000 | `!fs !io !try` | `alien-mvc` CLI (`new`, `gen scaffold/model/migration/touch-schema`, `routes`, `db:migrate/status`, `dev`) |
-| `examples/mvc/alienmvc_board.aln` | ~150 | `--acr --strict-types` | Full-stack real-time board showcase replacing 1,036-LOC manual plumbing |
-| `bench/verify/mvc/AlienMvcSafety.lean` | ~1,400 | Lean 4.36.0 Init-only | 6 formal safety models (0 `sorry`, 0 `admit`, 0 custom axioms) |
-| `tests/mvc/*.aln` & `bench/web/mvc/*` | — | — | Unit, security/adversarial, multi-module/`.xao`/wasm32, integration, crash/fence/stale-lease injection, and matched MVC benchmarks |
+- **`lib/web/html.aln` *(additive)*:**
+  - **Cap / Target LOC:** ~1,180 / 2,000
+  - **Purity / Caps:** `!pure`
+  - **Responsibility:** All-3-producer `SafeHtml` metadata, sticky `overflowed`, opaque `SafeHtmlFragment`, `html-sb-live-root-open`, pre-seal `html-sb-embed` / `embed-checked`, void-safe `leaf`, `data`/`aria`/`bool`/`json-script`/`bootstrap`/`doctype`/`open-class`, 7B SWAR clean-text + exact-cap flush
+- **`lib/web/data.aln` *(additive, Phase 2)*:**
+  - **Cap / Target LOC:** ~640 / 2,000
+  - **Purity / Caps:** `!io !actors`
+  - **Responsibility:** Reusable `AmortizedLease` helper for Reader Actors & W6
+- **`lib/web/proxy.aln` *(Wave 5 prereq)*:**
+  - **Cap / Target LOC:** <= 1,400 / 2,000
+  - **Purity / Caps:** `!pure` + `!io !actors`
+  - **Responsibility:** `TrustedProxyCfg`, `proxy-extract-client` (on `cidr`), `DrainCoord` graceful drain
+- **`lib/mvc/core.aln`:**
+  - **Cap / Target LOC:** ~200 / 2,000
+  - **Purity / Caps:** `!pure` (imports ONLY `result`)
+  - **Responsibility:** Zero-dep leaf shared with `touch`/Wasm: `(BeforeOutcome ctx resp)`, `FieldErr`, `(Changeset a)`, `RawParams`, `PermittedParams`, `Page`, `RouteDoc`, `RepoErr`
+- **`lib/mvc/changeset.aln`:**
+  - **Cap / Target LOC:** ~320 / 2,000
+  - **Purity / Caps:** `!pure`
+  - **Responsibility:** Pure validation combinators + `cs-errors->json`
+- **`lib/mvc/schema.aln`:**
+  - **Cap / Target LOC:** ~480 / 2,000
+  - **Purity / Caps:** `!pure` (zero `web.*`)
+  - **Responsibility:** Pure `defschema` macro (struct + `row-ver`, `table-id`, `TableSchema`, unique metadata, mandatory opt-in `:permit` create/update, mandatory `:expose` JSON, `DbRow` codecs, symbol-collision check)
+- **`lib/mvc/types.aln`:**
+  - **Cap / Target LOC:** ~280 / 2,000
+  - **Purity / Caps:** `!pure`
+  - **Responsibility:** Web ADTs (`MvcEntropy`, `MvcReq`, `MvcResp`, `MvcCtx`, `Flash`, `SessionData`, `AuthUser`, `StreamOp`, `RoutePolicy`, `AppCfg`)
+- **`lib/mvc/params.aln`:**
+  - **Cap / Target LOC:** ~460 / 2,000
+  - **Purity / Caps:** `!pure`
+  - **Responsibility:** Post-decode `u-` normalization (query & form), spelling-conflict reject, `RawParams` multi-map + scalar 400 on `len>1`, multipart, depth-32 unique-key JSON, `_method` gate, separate path/query/body namespaces
+- **`lib/mvc/view.aln`:**
+  - **Cap / Target LOC:** ~560 / 2,000
+  - **Purity / Caps:** `!pure`
+  - **Responsibility:** Compile-time `defview`, `deflayout`, `mvc-html` flat `:keyword` S-expr macros (`let*` flat emission, `mvc__fold-html`, unconditional `<label :for>` `"u-"` prefix, `(:live-root ...)`, static nested-form/interactive rejection)
+- **`lib/mvc/form.aln`:**
+  - **Cap / Target LOC:** ~340 / 2,000
+  - **Purity / Caps:** `!pure`
+  - **Responsibility:** CSRF-bound `form-for`, `field-*`, `_method` hidden input, `u-` `<label for>`, inline `Changeset` errors
+- **`lib/mvc/session.aln`:**
+  - **Cap / Target LOC:** ~440 / 2,000
+  - **Purity / Caps:** `!pure`
+  - **Responsibility:** HKDF subkey derivation (`crypto/hkdf-sha256` fail-closed), deterministic 96-bit AEAD nonces, AEAD cookies (`<= 2,000 B`, `abs-exp`, `session-epoch`), single-cookie BREACH-masked CSRF + 3-check Fetch Metadata/Origin (`web.mw`)
+- **`lib/mvc/router.aln`:**
+  - **Cap / Target LOC:** ~500 / 2,000
+  - **Purity / Caps:** `!pure`
+  - **Responsibility:** `defroutes` macro (`BearerScopeTable`, `:resources`, `:nested` shared parent param, `:scope`/`:prefix`, `RoutePolicy`, round-trip URL helpers, `router-match-with-head`, monomorphic dispatch)
+- **`lib/mvc/controller.aln`:**
+  - **Cap / Target LOC:** ~380 / 2,000
+  - **Purity / Caps:** `!pure` (poly `!e`)
+  - **Responsibility:** `defcontroller` (compile-time inlined `before-action` chains), `render`/`render-json`/`redirect-to` (`<= 4,096 B` local-only)/`respond-to`
+- **`lib/mvc/test_pure.aln`:**
+  - **Cap / Target LOC:** ~320 / 2,000
+  - **Purity / Caps:** `!pure` (poly `!e`)
+  - **Responsibility:** Pure zero-socket in-process MVC pipeline test client (deterministic `MvcEntropy`, cookie jar, auto-CSRF)
+- **`lib/mvc/migrate.aln`:**
+  - **Cap / Target LOC:** ~300 / 2,000
+  - **Purity / Caps:** `!fs !try`
+  - **Responsibility:** Forward-only `defmigration` (macro-time schema+up checksum), `_mvc_migrations`, startup `migrate-up!` directly on `DiskDb`
+- **`lib/mvc/model.aln`:**
+  - **Cap / Target LOC:** ~700 / 2,000
+  - **Purity / Caps:** `!fs !io !actors !try`
+  - **Responsibility:** `defmodel` macro + data-only `MvcRepo` Writer + `O(|ops|)` delta-replicated Reader actors (`AmortizedLease`, both-branch `diskdb-fenced-p`, `row-ver` CAS, writer-owned uniqueness, `RevokeBarrier`, `RepoCompoundRead`, batch preloaders)
+- **`lib/mvc/stream.aln`:**
+  - **Cap / Target LOC:** ~540 / 2,000
+  - **Purity / Caps:** `!io !actors`
+  - **Responsibility:** Typed per-channel `StreamBroker` (`SafeHtmlFragment`, `AttachGrant`, `POST /mvc/stream/grant`, `_mvc_stream_watermarks`, sync `StreamRevoke`) + SSE/WS framing + hardened inert `<template>` `/mvc/stream.js` (`aw-csrf` JSON script)
+- **`lib/mvc/job.aln`:**
+  - **Cap / Target LOC:** ~480 / 2,000
+  - **Purity / Caps:** `!fs !io !actors !try`
+  - **Responsibility:** `defjob`, durable `_mvc_jobs`/`_mvc_job_dlq`/`_mvc_cron_state`, expiry-checked `lease-epoch` fencing, claim-time `attempts < max-attempts`, `acr_supervisor` workers, `cron`
+- **`lib/mvc/app.aln`:**
+  - **Cap / Target LOC:** ~1,100 / 2,000
+  - **Purity / Caps:** `!fs !io !actors !try`
+  - **Responsibility:** `defapp`, `mvc-serve` (H1 and SSE, `ReqEnv.nonce`, rate limiting, `DrainCoord`, and an in-memory `StaticBundle` with MVC CSP)
+- **`lib/mvc/test_acr.aln`:**
+  - **Cap / Target LOC:** ~260 / 2,000
+  - **Purity / Caps:** `!fs !io !actors !try`
+  - **Responsibility:** Full-stack ACR + `DurableMemory` `DiskDb` integration & crash/fence/stale-lease injection harness
+- **`tools/mvc/alien_mvc.aln`:**
+  - **Cap / Target LOC:** ~750 / 3,000
+  - **Purity / Caps:** `!fs !io !try`
+  - **Responsibility:** `alien-mvc` CLI (`new`, `gen scaffold/model/migration/touch-schema`, `routes`, `db:migrate/status`, `dev`)
+- **`examples/mvc/alienmvc_board.aln`:**
+  - **Cap / Target LOC:** ~150
+  - **Purity / Caps:** `--acr --strict-types`
+  - **Responsibility:** Full-stack real-time board showcase replacing 1,036-LOC manual plumbing
+- **`bench/verify/mvc/AlienMvcSafety.lean`:**
+  - **Cap / Target LOC:** ~1,400
+  - **Purity / Caps:** Lean 4.36.0 Init-only
+  - **Responsibility:** 6 formal safety models (0 `sorry`, 0 `admit`, 0 custom axioms)
+- **`tests/mvc/*.aln` & `bench/web/mvc/*`:**
+  - **Cap / Target LOC:** n/a
+  - **Purity / Caps:** n/a
+  - **Responsibility:** Unit, security/adversarial, multi-module/`.xao`/wasm32, integration, crash/fence/stale-lease injection, and matched MVC benchmarks
 
 *Cross-team ownership boundary:* the web owner owns `lib/mvc/*`, `docs/ALIEN-MVC-{DESIGN,GUIDE}.md`, `tools/mvc/`, `examples/mvc/`, `tests/mvc/`, `bench/web/mvc/`, and `bench/verify/mvc/`. The mobile owner owns the mobile/AlienPic adapter `lib/touch/mvc.aln` consuming `mvc.core` + `mvc.{changeset,schema,router}` (AOT/Wasm) or standalone monomorphic `gen touch-schema` output (`.ambc`) and sharing the §3.1 portable `:keyword` view subset. The crypto owner owns all cryptographic internals (`lib/crypto*`, `lib/webauth.aln`, `lib/acr_tls*`). The acr owner coordinates Phase 4 runtime work in `src/xa_acr_*` and `lib/acr_net.aln`.
 

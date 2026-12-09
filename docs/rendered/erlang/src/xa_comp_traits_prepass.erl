@@ -843,25 +843,12 @@ xa_scan_pre_metas(Forms, Mod00) ->
     end,
     xa_scan_pre_metas_loop(Forms, xa_nt_scan_seed(Forms, Mod0), nil, 0, StrictP).
 
-%% Returns `cflags` with slot 8 (`strict-tc`) cleared, preserving slots 0..7 and slots 9..10 (`mt-opts`, `acr-preempt`).
+%% Returns `cflags` with slot 8 (`strict-tc`) cleared, preserving slots 0..7 and slots 9..11 (`mt-opts`, `acr-preempt`, fp-contract key).
 xa_cflags_drop_strict(Cf) ->
     Mt = xa_nth_safe(9, Cf),
     Acr = xa_nth_safe(10, Cf),
-    case (not (Acr =:= nil orelse Acr =:= [])) of
-        true -> [
-            xa_nth_safe(0, Cf),
-            xa_nth_safe(1, Cf),
-            xa_nth_safe(2, Cf),
-            xa_nth_safe(3, Cf),
-            xa_nth_safe(4, Cf),
-            xa_nth_safe(5, Cf),
-            xa_nth_safe(6, Cf),
-            xa_nth_safe(7, Cf),
-            nil,
-            Mt,
-            Acr
-        ];
-        false -> case (not (Mt =:= nil orelse Mt =:= [])) of
+    xa_cflags_keep11(
+        case (not (Acr =:= nil orelse Acr =:= [])) of
             true -> [
                 xa_nth_safe(0, Cf),
                 xa_nth_safe(1, Cf),
@@ -872,20 +859,36 @@ xa_cflags_drop_strict(Cf) ->
                 xa_nth_safe(6, Cf),
                 xa_nth_safe(7, Cf),
                 nil,
-                Mt
+                Mt,
+                Acr
             ];
-            false -> [
-                xa_nth_safe(0, Cf),
-                xa_nth_safe(1, Cf),
-                xa_nth_safe(2, Cf),
-                xa_nth_safe(3, Cf),
-                xa_nth_safe(4, Cf),
-                xa_nth_safe(5, Cf),
-                xa_nth_safe(6, Cf),
-                xa_nth_safe(7, Cf)
-            ]
-        end
-    end.
+            false -> case (not (Mt =:= nil orelse Mt =:= [])) of
+                true -> [
+                    xa_nth_safe(0, Cf),
+                    xa_nth_safe(1, Cf),
+                    xa_nth_safe(2, Cf),
+                    xa_nth_safe(3, Cf),
+                    xa_nth_safe(4, Cf),
+                    xa_nth_safe(5, Cf),
+                    xa_nth_safe(6, Cf),
+                    xa_nth_safe(7, Cf),
+                    nil,
+                    Mt
+                ];
+                false -> [
+                    xa_nth_safe(0, Cf),
+                    xa_nth_safe(1, Cf),
+                    xa_nth_safe(2, Cf),
+                    xa_nth_safe(3, Cf),
+                    xa_nth_safe(4, Cf),
+                    xa_nth_safe(5, Cf),
+                    xa_nth_safe(6, Cf),
+                    xa_nth_safe(7, Cf)
+                ]
+            end
+        end,
+        Cf
+    ).
 
 %% Full compiler scan entry point running pure/module/seeded-macro expansion before collecting functions and metadata.
 xa_scan_top_loop_if(Forms, Mod, Ifm) ->
@@ -1491,7 +1494,7 @@ xa_scan_record_ffi_raw_fntype(Fname, Rawptypes, Rawrtype, Hasret, Mod) ->
     _Th3 = [Ft, _Th2],
     xa_cmod_set_typtbl(Mod, _Th3).
 
-%% Records a function's declared `values` return arity in `cflags` slot 5 while preserving slots 6..9 (`no-tc`, `pend`, `strict-tc`, `mt-opts`).
+%% Records a function's declared `values` return arity in `cflags` slot 5 while preserving slots 6..9 (`no-tc`, `pend`, `strict-tc`, `mt-opts`) and slot 11.
 xa_scan_record_declared_retcnt(Fname, Hasret, Rawret, Mod) ->
     Cf = xa_cmod_cflags(Mod),
     Declared = xa_nth_safe(5, Cf),
@@ -1554,10 +1557,10 @@ xa_scan_record_declared_retcnt(Fname, Hasret, Rawret, Mod) ->
                     end
                 end
             end,
-            xa_cmod_set_cflags(Mod, Ncf)
+            xa_cmod_set_cflags(Mod, xa_cflags_keep11(Ncf, Cf))
     end.
 
-%% Records or clears a deferred multi-value `ensures` contract spec in `cflags` slot 7 while preserving slots 8..9 (`strict-tc`, `mt-opts`).
+%% Records or clears a deferred multi-value `ensures` contract spec in `cflags` slot 7 while preserving slots 8..9 (`strict-tc`, `mt-opts`) and slot 11.
 xa_scan_record_pending_contract(Fname, Spec, Mod) ->
     Cf = xa_cmod_cflags(Mod),
     Pend = xa_nth_safe(7, Cf),
@@ -1570,20 +1573,8 @@ xa_scan_record_pending_contract(Fname, Spec, Mod) ->
             Updated = xa_sb_put(Fname, Spec, Pend),
             xa_cmod_set_cflags(
                 Mod,
-                case (not (Mt =:= nil orelse Mt =:= [])) of
-                    true -> [
-                        xa_nth_safe(0, Cf),
-                        xa_nth_safe(1, Cf),
-                        xa_nth_safe(2, Cf),
-                        xa_nth_safe(3, Cf),
-                        xa_nth_safe(4, Cf),
-                        xa_nth_safe(5, Cf),
-                        xa_nth_safe(6, Cf),
-                        Updated,
-                        Strict,
-                        Mt
-                    ];
-                    false -> case (not (Strict =:= nil orelse Strict =:= [])) of
+                xa_cflags_keep11(
+                    case (not (Mt =:= nil orelse Mt =:= [])) of
                         true -> [
                             xa_nth_safe(0, Cf),
                             xa_nth_safe(1, Cf),
@@ -1593,20 +1584,35 @@ xa_scan_record_pending_contract(Fname, Spec, Mod) ->
                             xa_nth_safe(5, Cf),
                             xa_nth_safe(6, Cf),
                             Updated,
-                            Strict
+                            Strict,
+                            Mt
                         ];
-                        false -> [
-                            xa_nth_safe(0, Cf),
-                            xa_nth_safe(1, Cf),
-                            xa_nth_safe(2, Cf),
-                            xa_nth_safe(3, Cf),
-                            xa_nth_safe(4, Cf),
-                            xa_nth_safe(5, Cf),
-                            xa_nth_safe(6, Cf),
-                            Updated
-                        ]
-                    end
-                end
+                        false -> case (not (Strict =:= nil orelse Strict =:= [])) of
+                            true -> [
+                                xa_nth_safe(0, Cf),
+                                xa_nth_safe(1, Cf),
+                                xa_nth_safe(2, Cf),
+                                xa_nth_safe(3, Cf),
+                                xa_nth_safe(4, Cf),
+                                xa_nth_safe(5, Cf),
+                                xa_nth_safe(6, Cf),
+                                Updated,
+                                Strict
+                            ];
+                            false -> [
+                                xa_nth_safe(0, Cf),
+                                xa_nth_safe(1, Cf),
+                                xa_nth_safe(2, Cf),
+                                xa_nth_safe(3, Cf),
+                                xa_nth_safe(4, Cf),
+                                xa_nth_safe(5, Cf),
+                                xa_nth_safe(6, Cf),
+                                Updated
+                            ]
+                        end
+                    end,
+                    Cf
+                )
             )
     end.
 
@@ -1694,7 +1700,7 @@ xa_wrap_pending_contracts_loop(Names, Pend, Counts, Declarations, State, Funs) -
             end
     end.
 
-%% Wraps deferred `ensures` contracts once all module functions and return declarations are scanned, clearing slot 7 and preserving slot 8 (`strict-tc`).
+%% Wraps deferred `ensures` contracts once all module functions and return declarations are scanned, clearing slot 7 and preserving slot 8 (`strict-tc`) and slot 11.
 xa_scan_finish_pending_contracts(Mod) ->
     Cf = xa_cmod_cflags(Mod),
     Pend = xa_nth_safe(7, Cf),
@@ -1716,30 +1722,33 @@ xa_scan_finish_pending_contracts(Mod) ->
             Mod1 = xa_cmod_with_v(Mod, al_put(V, 0, Nfuns)),
             xa_cmod_set_cflags(
                 Mod1,
-                case (not (Strict =:= nil orelse Strict =:= [])) of
-                    true ->
-                        [
-                            xa_nth_safe(0, Cf),
-                            xa_nth_safe(1, Cf),
-                            xa_nth_safe(2, Cf),
-                            xa_nth_safe(3, Cf),
-                            xa_nth_safe(4, Cf),
-                            Declarations,
-                            xa_nth_safe(6, Cf),
-                            nil,
-                            Strict
-                        ];
-                    false ->
-                        [
-                            xa_nth_safe(0, Cf),
-                            xa_nth_safe(1, Cf),
-                            xa_nth_safe(2, Cf),
-                            xa_nth_safe(3, Cf),
-                            xa_nth_safe(4, Cf),
-                            Declarations,
-                            xa_nth_safe(6, Cf)
-                        ]
-                end
+                xa_cflags_keep11(
+                    case (not (Strict =:= nil orelse Strict =:= [])) of
+                        true ->
+                            [
+                                xa_nth_safe(0, Cf),
+                                xa_nth_safe(1, Cf),
+                                xa_nth_safe(2, Cf),
+                                xa_nth_safe(3, Cf),
+                                xa_nth_safe(4, Cf),
+                                Declarations,
+                                xa_nth_safe(6, Cf),
+                                nil,
+                                Strict
+                            ];
+                        false ->
+                            [
+                                xa_nth_safe(0, Cf),
+                                xa_nth_safe(1, Cf),
+                                xa_nth_safe(2, Cf),
+                                xa_nth_safe(3, Cf),
+                                xa_nth_safe(4, Cf),
+                                Declarations,
+                                xa_nth_safe(6, Cf)
+                            ]
+                    end,
+                    Cf
+                )
             )
     end.
 
@@ -2632,7 +2641,8 @@ xa_op_required_cap(Hname0) ->
                                     (Nm =:= "sys-lstat") orelse
                                     (Nm =:= "sys-readlink") orelse
                                     (Nm =:= "sys-getcwd") orelse
-                                    (Nm =:= "sys-random-bytes")) of
+                                    (Nm =:= "sys-random-bytes") orelse
+                                    (Nm =:= "secret-slot-random")) of
                                     true -> "fs-ro";
                                     false -> case ((Nm =:= "sys-mkdir") orelse (Nm =:= "sys-rename") orelse (Nm =:= "sys-unlink")) of
                                         true -> "fs-rw";
@@ -3406,6 +3416,13 @@ xa_static_fix_expr_p(Expr, Pfix, Funs) ->
                                         "bytes-scan-atom",
                                         "bytes-find-byte",
                                         "bytes-crc32c",
+                                        "bytes-find-html-special",
+                                        "crc32c-str",
+                                        "crc32c-u8-vec",
+                                        "crc32-ieee-str",
+                                        "crc32-ieee-u8-vec",
+                                        "adler32-update",
+                                        "adler32-combine",
                                         "slice-len",
                                         "slice-ref",
                                         "f64-vec-len",

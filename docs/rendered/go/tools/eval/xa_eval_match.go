@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 218 fns, 0 structs | 23 effectful]
+// [Alien pure view (go) | 224 fns, 0 structs | 23 effectful]
 // effects: sys-exec=1, io=4
 package alien
 
@@ -1152,14 +1152,15 @@ func xaeSmvDomains(raws any, tps any, targs any) any {
 }
 
 // Mirrors xa-mac-mat-resolve: (data-record . type-args) for a column type naming a declared ADT; a type parameter
-// (any generic struct/data tparam or the definition's own), a builtin, a struct, an alias-wrapped `(struct Name)` or an
-// unknown (0) type is an open domain (nil).
+// (the definition's own, or a generic struct/data tparam no declared nullary type of the same name shadows), a builtin,
+// a struct, an alias-wrapped `(struct Name)` or an unknown (0) type is an open domain (nil).
 func xaeSmvResolve(rt any, tbl any, fntps any) any {
 	if (rt == nil) {
 		return nil
 	} else if symbolp(rt) {
 		s := stringDowncase(alStr(rt))
-		if (alHas(alGet(tbl, " tp"), s) || alHas(fntps, s)) {
+		if ((alHas(alGet(tbl, " tp"), s) && (!(alEqual(alGet(tbl, alCat("n:", s)), 0)))) ||
+			alHas(fntps, s)) {
 			return nil
 		} else {
 			d := alGet(tbl, alCat("d:", s))
@@ -2877,17 +2878,23 @@ func xaeEvalProgram(forms0 any, genv any) (any, any) {
 	_mscw := func() any { if (alLen(scope) > 0) { return xaeModChkScopeBinds(expanded1, scope) }; return true }()
 	stripped := func() any { if (alTruthy(hasm) || (alLen(privmap) > 0)) { return xaeMhStripLoop(expanded1, nil) }; return expanded1 }()
 	_gcol := func() any { if (alTruthy(hasm) || (alLen(privmap) > 0)) { return xaeModChkGenCollisions(stripped, map[any]any{}) }; return true }()
+	_tpd := xaeChkTopPrognDecls(stripped, xaeTopDefNames(stripped, map[any]any{}))
 	expandedPre := func() any { if (alTruthy(hasm) || (alLen(privmap) > 0)) { return xaeModEnforcePrivsLoop(stripped, privmap, true, authcounts2, nil) }; return expanded1 }()
 	_pv1 := func() any { if alTruthy(hasmac) { return xaePrevalidate(expandedPre) }; return true }()
 	expanded := func() any { if alTruthy(hasmac) { return xaeT21aDesugarForms(expandedPre) }; return expandedPre }()
 	smap1 := xaeT15PrescanAssocs(expanded, xaePrescanTypeDeclsLoop(expanded, xaeGenvStructs(genv)))
 	_smv := xaeSmvProgram(expanded, smap1)
 	_tchk := xaeValidateTopTypes(expanded, smap1)
+	_t21h := xaeT21aChkHelperRedefs(expanded, smap1)
 	_t12 := xaeT12StaticProgram(expanded, smap1, privmap)
 	expandedT15 := xaeT15StaticAndRewrite(expanded, smap1)
 	smap1d := xaeXatPrescanDefs(expandedT15, smap1)
-	g1 := xaeGenvWithStructs(genv, smap1d)
-	evalForms := func() any { if alTruthy(xaeGenvCtr(genv)) { return xaeT12eWrProgram(expandedT15, smap1) }; return expandedT15 }()
+	ntr := xaeT21nRewrite(expandedT15, smap1)
+	g1 := xaeGenvWithStructs(
+		genv,
+		func() any { if (alAt(ntr, 1) == nil) { return smap1d }; return alPut(smap1d, alSym("__t21n_dflt"), alAt(ntr, 1)) }(),
+	)
+	evalForms := func() any { if alTruthy(xaeGenvCtr(genv)) { return xaeT12eWrProgram(alAt(ntr, 0), smap1) }; return alAt(ntr, 0) }()
 	g2 := func() any { if alEq(alAt(genv, 17), alSym("check-maps")) { return alPut(g1, 17, func() any { if ((!alTruthy(hasmac)) && (!alTruthy(hasm)) && alTruthy(xaePlainMapProgramP(expandedT15))) { return alSym("plain-maps") }; return nil }()) }; return g1 }()
 	v, ng := xaeEvalFormsLoop(xaeTraitOrder(evalForms), g2, nil)
 	smap2 := xaeGenvStructs(ng)
@@ -3075,14 +3082,16 @@ func init() {
 	xaeDefB(xaeBFuturep, "futurep", xaeFuturep, any)
 }
 
-// Maps a callable across vector elements under the task barrier, returning a new immutable vector.
+// Maps a callable across vector elements under the task barrier, returning a new immutable vector. Each element call
+// is non-tail (`xae-apply-task-nt`, like `pmap`): a typed callee's `-> T` checks its own element result, never the
+// enclosing definition's pending typed tail return (that is the result vector).
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaePmapVecLoop(fn any, v any, i any, n any, genv any, acc any) (any, any) {
 	if (i >= n) {
 		return alApply(vec, reverse(acc)), genv
 	} else {
-		val, ng := xaeApplyTask(fn, []any{alAt(v, i)}, genv)
-		return xaePmapVecLoop(fn, v, alWrap((i + 1)), n, ng, alCons(xaeSingle(val), acc))
+		val, ng := xaeApplyTaskNt(fn, []any{alAt(v, i)}, genv)
+		return xaePmapVecLoop(fn, v, alWrap((i + 1)), n, ng, alCons(val, acc))
 	}
 }
 
@@ -3101,12 +3110,13 @@ func xaeBPmapVec(args any, genv any) any {
 	}
 }
 
-// Evaluates one pfold element by applying fn then combine under the task barrier.
+// Evaluates one pfold element by applying fn then combine under the task barrier, both non-tail so a typed callee's
+// `-> T` checks its own result rather than joining the caller's pending typed tail return.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaePfoldStep(fn any, combine any, el any, acc any, genv any) (any, any) {
-	mapped, ng1 := xaeApplyTask(fn, []any{el}, genv)
-	nacc, ng2 := xaeApplyTask(combine, []any{acc, xaeSingle(mapped)}, ng1)
-	return xaeSingle(nacc), ng2
+	mapped, ng1 := xaeApplyTaskNt(fn, []any{el}, genv)
+	nacc, ng2 := xaeApplyTaskNt(combine, []any{acc, mapped}, ng1)
+	return nacc, ng2
 }
 
 // Folds a proper list left-to-right with xae-pfold-step under the task barrier.
@@ -3175,8 +3185,8 @@ func xaePfoldChunks(fn any, combine any, init any, coll any, kind any, n any, k 
 		if (j == 0) {
 			return xaePfoldChunks(fn, combine, init, coll, kind, n, k, (j + 1), hi, r, g1)
 		} else {
-			nt, g2 := xaeApplyTask(combine, []any{total, xaeSingle(r)}, g1)
-			return xaePfoldChunks(fn, combine, init, coll, kind, n, k, (j + 1), hi, xaeSingle(nt), g2)
+			nt, g2 := xaeApplyTaskNt(combine, []any{total, xaeSingle(r)}, g1)
+			return xaePfoldChunks(fn, combine, init, coll, kind, n, k, (j + 1), hi, nt, g2)
 		}
 	}
 }
@@ -3261,6 +3271,33 @@ func xaeBBytesFindByte(args any, genv any) any {
 		return bytesFindByte(s, i, b)
 	} else {
 		return xaeRaise("Index out of bounds")
+	}
+}
+
+// Native checks in native order (a string, then a fixnum start; a negative start scans from 0), then the reference
+// scan below rather than the native kernel, so alien-eval parity independently checks the SIMD paths.
+func xaeBBytesFindHtmlSpecial(args any, genv any) any {
+	xaeArity2(args, "bytes-find-html-special")
+	s := xaeExpectStr(alHead(args), "bytes-find-html-special")
+	i := alHead(alTail(args))
+	if (numberp(i) && alTruthy(xaeFix61p(i))) {
+		return xaeHtmlSpecialAt(s, func() any { if (i < 0) { return 0 }; return i }(), alLen(s))
+	} else {
+		return xaeRaise("Index out of bounds")
+	}
+}
+
+// Reference HTML special scan: the first index >= i of `"` (34), `&` (38), `'` (39), `<` (60) or `>` (62), else -1.
+func xaeHtmlSpecialAt(s any, i any, n any) any {
+	if (i >= n) {
+		return -1
+	} else {
+		b := alAt(s, i)
+		if ((b == 34) || (b == 38) || (b == 39) || (b == 60) || (b == 62)) {
+			return i
+		} else {
+			return xaeHtmlSpecialAt(s, alWrap((i + 1)), n)
+		}
 	}
 }
 
@@ -3881,6 +3918,79 @@ func xaeBU8VecCopyStr(args any, genv any) any {
 		return xaeRaise("Index out of bounds")
 	} else {
 		return u8VecCopyStr(v, i, s)
+	}
+}
+
+// Enforces an exact argument count for the wide byte-buffer builtins, returning args.
+func xaeArityExact(args any, n int64, name any) any {
+	got := xaeProperListLenLoop(args, 0)
+	if (got == n) {
+		return args
+	} else {
+		return xaeRaiseArity("function", n, got)
+	}
+}
+
+// True when a 2D rectangle (rows rows of w bytes, row r at off + r * st) fits a len-byte vector, by the compiled
+// runtime's rule: off <= len always, and with rows > 0 and w > 0 also w <= len - off and, compared by division so
+// no product can overflow, (rows - 1) * st <= len - off - w. All arguments are non-negative fixnums.
+func xaeSpan2dOk(vlen int64, off int64, st int64, w int64, rows int64) bool {
+	if (off > vlen) {
+		return nil
+	} else if ((rows == 0) || (w == 0)) {
+		return true
+	} else if (w > (vlen - off)) {
+		return nil
+	} else if ((rows == 1) || (st == 0)) {
+		return true
+	} else {
+		return ((rows - 1) <= alWrap(alDiv(((vlen - off) - w), st)))
+	}
+}
+
+// Copy a string into rows of a u8-vec with the compiled checks and error order (u8-vec, string, fixnum offset,
+// stride and row count, all non-negative, rectangle inside the vector), then the native copy.
+func xaeBU8VecCopyStr2d(args any, genv any) any {
+	xaeArityExact(args, 5, "u8-vec-copy-str-2d")
+	v := xaeExpectU8vec(alHead(args), "u8-vec-copy-str-2d")
+	s := xaeExpectStr(nth(4, args), "u8-vec-copy-str-2d")
+	off := xaeExpectCidx(nth(1, args), "u8-vec-copy-str-2d")
+	st := xaeExpectCidx(nth(2, args), "u8-vec-copy-str-2d")
+	rows := xaeExpectCidx(nth(3, args), "u8-vec-copy-str-2d")
+	if ((off < 0) ||
+		(st < 0) ||
+		(rows < 0) ||
+		(!(alTruthy(xaeSpan2dOk(alLen(v), off, st, alLen(s), rows))))) {
+		return xaeRaise("Index out of bounds")
+	} else {
+		return u8VecCopyStr2d(v, off, st, rows, s)
+	}
+}
+
+// Blit a rectangle between u8-vecs with the compiled checks and error order (destination then source u8-vec, six
+// non-negative fixnum counts, both rectangles inside their vectors), then the native blit, which reads the source as
+// it was before the call even when it is the destination itself.
+func xaeBU8VecBlit2d(args any, genv any) any {
+	xaeArityExact(args, 8, "u8-vec-blit-2d")
+	d := xaeExpectU8vec(alHead(args), "u8-vec-blit-2d")
+	s := xaeExpectU8vec(nth(3, args), "u8-vec-blit-2d")
+	doff := xaeExpectCidx(nth(1, args), "u8-vec-blit-2d")
+	dst := xaeExpectCidx(nth(2, args), "u8-vec-blit-2d")
+	soff := xaeExpectCidx(nth(4, args), "u8-vec-blit-2d")
+	sst := xaeExpectCidx(nth(5, args), "u8-vec-blit-2d")
+	w := xaeExpectCidx(nth(6, args), "u8-vec-blit-2d")
+	rows := xaeExpectCidx(nth(7, args), "u8-vec-blit-2d")
+	if ((doff < 0) ||
+		(dst < 0) ||
+		(soff < 0) ||
+		(sst < 0) ||
+		(w < 0) ||
+		(rows < 0) ||
+		(!(alTruthy(xaeSpan2dOk(alLen(d), doff, dst, w, rows)))) ||
+		(!(alTruthy(xaeSpan2dOk(alLen(s), soff, sst, w, rows))))) {
+		return xaeRaise("Index out of bounds")
+	} else {
+		return u8VecBlit2d(d, doff, dst, s, soff, sst, w, rows)
 	}
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 81 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 120 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -14,6 +14,7 @@ macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t {
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Identifies the compound slot; atomic counts and type parameter terms are unchanged.
 pub fn xa_vlin_p(x: Val) -> Val {
@@ -50,20 +51,20 @@ pub fn xa_vlin_in_bound_p(x: Val, lim: Val) -> Val {
     (if al_truthy(&(xa_vecn_int_lit_p(x))) { ((x >= (0 - lim)) && (x <= lim)) } else { None })
 }
 
-/// Adds signed coefficients by identity and drops zero terms immediately.
-pub fn xa_vlin_insert(v: Val, c: Val, ts: Val, acc: Val) -> Val {
+/// Adds signed coefficients by identity and drops zero terms immediately; `vk` is `v`'s identity key, computed once
+/// per insertion by the caller rather than on every step of the sorted walk.
+pub fn xa_vlin_insert(v: Val, vk: Val, c: Val, ts: Val, acc: Val) -> Val {
     if (c == 0) {
         cons(true, xa_append_fast(reverse(acc), ts))
     } else if ts.is_none() {
         cons(true, reverse(cons(cons(v, c), acc)))
     } else {
         let e = head(ts);
-        let vk = xa_vlin_key(v);
         let ek = xa_vlin_key(head(e));
         if al_truthy(&(xa_rec_str_lt(vk, ek))) {
             cons(true, xa_append_fast(reverse(cons(cons(v, c), acc)), ts))
         } else if al_truthy(&(xa_rec_str_lt(ek, vk))) {
-            xa_vlin_insert(v, c, tail(ts), cons(e, acc))
+            xa_vlin_insert(v, vk, c, tail(ts), cons(e, acc))
         } else {
             let n = (c + tail(e));
             if (xa_vlin_in_bound_p(n, 1073741824)).is_none() {
@@ -85,7 +86,7 @@ pub fn xa_vlin_insert_all(xs: Val, ts: Val) -> Val {
         let v = head(head(xs));
         let c = tail(head(xs));
         let r = if al_truthy(&(xa_vlin_in_bound_p(c, 1073741824))) {
-            xa_vlin_insert(v, c, ts, None)
+            xa_vlin_insert(v, xa_vlin_key(v), c, ts, None)
         } else {
             None
         };
@@ -520,7 +521,7 @@ pub fn xa_vlin_role_items(names: Val, rem: Val) -> Val {
 
 /// Converts a canonical surface name to the enclosing unifier's rigid or flexible identity.
 pub fn xa_vlin_raw_name(nm: Val, rawt: Val, tmap: Val, st0: Val) -> Val {
-    let hit = xa_avl_get(nm, tmap);
+    let hit = xa_gtyp_lr_get(nm, tmap);
     if al_truthy(&(hit)) {
         tail(hit)
     } else if al_truthy(&(xa_sb_has_p(nm, xa_sb_get_val(" ?all_tparams", st0)))) {
@@ -1039,5 +1040,799 @@ pub fn xa_vlin_wrap_ret_expected(body: Val, rtype: Val, expected: Val) -> Val {
             ]
         ]
     ]
+}
+
+/// Maps a vector family name to its heap header subtag, or nil for non-vector kinds.
+pub fn xa_vlin_sv_kind_subtag(k: Val) -> Val {
+    if (k == "f64-vec") {
+        56
+    } else if (k == "i64-vec") {
+        136
+    } else if (k == "f32-vec") {
+        88
+    } else if (k == "i32-vec") {
+        184
+    } else if (k == "u8-vec") {
+        248
+    } else if (k == "vec") {
+        104
+    } else {
+        None
+    }
+}
+
+/// Maps a vector family header subtag back to its AIR kind name, or nil.
+pub fn xa_vlin_sv_subtag_kind(sub: Val) -> Val {
+    if (sub == 56) {
+        "f64-vec"
+    } else if (sub == 136) {
+        "i64-vec"
+    } else if (sub == 88) {
+        "f32-vec"
+    } else if (sub == 184) {
+        "i32-vec"
+    } else if (sub == 248) {
+        "u8-vec"
+    } else if (sub == 104) {
+        "vec"
+    } else {
+        None
+    }
+}
+
+/// Returns the byte stride per lane for a vector family header subtag.
+pub fn xa_vlin_sv_subtag_stride(sub: Val) -> Val {
+    if ((sub == 56) || (sub == 136) || (sub == 104)) {
+        8
+    } else if ((sub == 88) || (sub == 184)) {
+        4
+    } else {
+        1
+    }
+}
+
+/// Returns the runtime maximum element count enforced by vec-append/vec-sub for subtag `sub`.
+pub fn xa_vlin_sv_max_len(sub: Val) -> Val {
+    if ((sub == 56) || (sub == 136) || (sub == 104)) {
+        33554432
+    } else if ((sub == 88) || (sub == 184)) {
+        134217724
+    } else {
+        268435456
+    }
+}
+
+/// Maps a `rt_b_*_vec_make` constructor routine to its vector family subtag, or nil.
+pub fn xa_vlin_sv_make_subtag(rtn: Val) -> Val {
+    if (rtn == "rt_b_f64_vec_make") {
+        56
+    } else if (rtn == "rt_b_i64_vec_make") {
+        136
+    } else if (rtn == "rt_b_f32_vec_make") {
+        88
+    } else if (rtn == "rt_b_i32_vec_make") {
+        184
+    } else if (rtn == "rt_b_u8_vec_make") {
+        248
+    } else if (rtn == "rt_b_vec_make") {
+        104
+    } else {
+        None
+    }
+}
+
+/// Maps a `rt_{b,fbip}_*_vec_set` updater routine to its vector family subtag, or nil.
+pub fn xa_vlin_sv_set_subtag(rtn: Val) -> Val {
+    if ((rtn == "rt_b_f64_vec_set") || (rtn == "rt_fbip_f64_vec_set")) {
+        56
+    } else if ((rtn == "rt_b_i64_vec_set") || (rtn == "rt_fbip_i64_vec_set")) {
+        136
+    } else if ((rtn == "rt_b_f32_vec_set") || (rtn == "rt_fbip_f32_vec_set")) {
+        88
+    } else if ((rtn == "rt_b_i32_vec_set") || (rtn == "rt_fbip_i32_vec_set")) {
+        184
+    } else if ((rtn == "rt_b_u8_vec_set") ||
+        (rtn == "rt_fbip_u8_vec_set") ||
+        (rtn == "rt_b_u8_vec_set_u16") ||
+        (rtn == "rt_fbip_u8_vec_set_u16") ||
+        (rtn == "rt_b_u8_vec_set_u32") ||
+        (rtn == "rt_fbip_u8_vec_set_u32") ||
+        (rtn == "rt_b_u8_vec_set_u56") ||
+        (rtn == "rt_fbip_u8_vec_set_u56") ||
+        (rtn == "rt_b_u8_vec_copy") ||
+        (rtn == "rt_fbip_u8_vec_copy") ||
+        (rtn == "rt_b_u8_vec_fill") ||
+        (rtn == "rt_fbip_u8_vec_fill")) {
+        248
+    } else if ((rtn == "rt_b_vec_set") || (rtn == "rt_fbip_vec_set")) {
+        104
+    } else {
+        None
+    }
+}
+
+/// Returns the lowering state's known-shape map (FBIP slot 2), or nil when absent.
+pub fn xa_vlin_sv_km(st: Val) -> Val {
+    xa_air_l_nth_or_nil(xa_air_l_st_fbip(st), 2)
+}
+
+/// True when lowering runs under `--no-typecheck`, disabling the small-vector fast path completely.
+pub fn xa_vlin_sv_notc_p(st: Val) -> Val {
+    let km = xa_vlin_sv_km(st);
+    (if (!km.is_none()) { xa_sb_has_p(" ?notc", km) } else { None })
+}
+
+/// Builds the known-shape map key storing an SSA value's proven `(subtag . len)` pair.
+pub fn xa_vlin_sv_vs_key(v: Val) -> Val {
+    concat(v, " vs")
+}
+
+/// Builds the known-shape map key storing an SSA value's proven constant fixnum value.
+pub fn xa_vlin_sv_ci_key(v: Val) -> Val {
+    concat(v, " ci")
+}
+
+/// Stores a key-value entry into the lowering state's known-shape map (FBIP slot 2).
+pub fn xa_vlin_sv_put_km(k: Val, val: Val, st: Val) -> Val {
+    let km = xa_vlin_sv_km(st);
+    xa_air_l_st_set_fbip_at(st, 2, xa_sb_put(k, val, (if km.is_none() { HashMap::new() } else { km })))
+}
+
+/// Looks up the first dominating `(subtag . len)` proof of SSA value `v` in `ps`, returning `(pair-or-nil . st)`.
+pub fn xa_vlin_sv_find_vs_loop(ps: Val, st: Val) -> Val {
+    if (!pairp(ps)) {
+        cons(None, st)
+    } else {
+        let p = head(ps);
+        let dom = nth(2, p);
+        if dom.is_none() {
+            cons(cons(nth(0, p), nth(1, p)), st)
+        } else {
+            let dr = xa_air_opt_kb_sp_dom_p(None, dom, st);
+            if al_truthy(&(head(dr))) {
+                cons(cons(nth(0, p), nth(1, p)), tail(dr))
+            } else {
+                xa_vlin_sv_find_vs_loop(tail(ps), tail(dr))
+            }
+        }
+    }
+}
+
+/// Looks up the proven `(subtag . len)` pair of SSA value `v`, or nil under `--no-typecheck` or when unproven.
+pub fn xa_vlin_sv_get_vs(v: Val, st: Val) -> Val {
+    if ((!stringp(v)) || al_truthy(&(xa_vlin_sv_notc_p(st)))) {
+        None
+    } else {
+        let km = xa_vlin_sv_km(st);
+        let hit = (if km.is_none() { None } else { xa_sb_get_val(xa_vlin_sv_vs_key(v), km) });
+        if (!pairp(hit)) {
+            None
+        } else if numberp(head(hit)) {
+            if numberp(tail(hit)) {
+                hit
+            } else {
+                None
+            }
+        } else {
+            head(xa_vlin_sv_find_vs_loop(hit, st))
+        }
+    }
+}
+
+/// Records a proven `(subtag . len)` pair for SSA value `v` (globally when `dom` is nil, else dominated by block `dom`).
+pub fn xa_vlin_sv_put_vs_dom(v: Val, sub: Val, n: Val, dom: Val, st: Val) -> Val {
+    if ((!stringp(v)) ||
+        (!numberp(sub)) ||
+        (!numberp(n)) ||
+        f64p(n) ||
+        (n < 0) ||
+        (n > xa_vlin_sv_max_len(sub)) ||
+        al_truthy(&(xa_vlin_sv_notc_p(st)))) {
+        st
+    } else if dom.is_none() {
+        xa_vlin_sv_put_km(xa_vlin_sv_vs_key(v), cons(sub, n), st)
+    } else {
+        let km = xa_vlin_sv_km(st);
+        let k = xa_vlin_sv_vs_key(v);
+        let old = (if km.is_none() { None } else { xa_sb_get_val(k, km) });
+        let ent = vec![sub, n, dom];
+        if (pairp(old) && numberp(head(old))) {
+            st
+        } else {
+            xa_vlin_sv_put_km(k, cons(ent, xa_air_opt_kb_sp_take(old, 7, None)), st)
+        }
+    }
+}
+
+/// Records a globally proven `(subtag . len)` pair for SSA value `v` when typechecking is active.
+pub fn xa_vlin_sv_put_vs(v: Val, sub: Val, n: Val, st: Val) -> Val {
+    xa_vlin_sv_put_vs_dom(v, sub, n, None, st)
+}
+
+/// Records a constant fixnum value for SSA value `v` when typechecking is active.
+pub fn xa_vlin_sv_put_ci(v: Val, n: Val, st: Val) -> Val {
+    if ((!stringp(v)) || (!numberp(n)) || f64p(n) || al_truthy(&(xa_vlin_sv_notc_p(st)))) {
+        st
+    } else {
+        xa_vlin_sv_put_km(xa_vlin_sv_ci_key(v), n, st)
+    }
+}
+
+/// Looks up the constant fixnum value recorded for SSA value `v`, or nil when unknown or under `--no-typecheck`.
+pub fn xa_vlin_sv_get_ci(v: Val, st: Val) -> Val {
+    if ((!stringp(v)) || al_truthy(&(xa_vlin_sv_notc_p(st)))) {
+        None
+    } else {
+        let km = xa_vlin_sv_km(st);
+        let hit = (if km.is_none() { None } else { xa_sb_get_val(xa_vlin_sv_ci_key(v), km) });
+        if (numberp(hit) && (!f64p(hit))) {
+            hit
+        } else {
+            None
+        }
+    }
+}
+
+/// Copies any globally proven `(sub . N)` vector-shape fact from SSA value `v` to its refinement `nv`.
+pub fn xa_vlin_sv_copy_vs(v: Val, nv: Val, st: Val) -> Val {
+    let km = xa_vlin_sv_km(st);
+    if (km.is_none() || (!stringp(v)) || (!stringp(nv))) {
+        st
+    } else {
+        let vs = xa_sb_get_val(xa_vlin_sv_vs_key(v), km);
+        if (pairp(vs) && numberp(head(vs))) {
+            xa_air_l_st_set_fbip_at(st, 2, xa_sb_put(xa_vlin_sv_vs_key(nv), vs, km))
+        } else {
+            st
+        }
+    }
+}
+
+/// Marks every definition in `defs` with a `'notc` kst sentinel so `--no-typecheck` propagates into every worker.
+pub fn xa_vlin_sv_mark_notc_defs(defs: Val, acc: Val) -> Val {
+    if defs.is_none() {
+        reverse(acc)
+    } else {
+        let d = head(defs);
+        let d12 = xa_air_l_cw_first_n(d, 12, None);
+        let nd = xa_append_fast(
+            xa_air_l_cw_first_n(d12, 10, None),
+            xa_air_l_cw_append_kst(xa_air_l_def_tail(d12, 10), vec![vec![" ?notc", sym("notc"), true]])
+        );
+        xa_vlin_sv_mark_notc_defs(tail(defs), cons(xa_dws_def_keep(d, nd), acc))
+    }
+}
+
+/// Strips closed-world metadata from `defs` and attaches the `'notc` sentinel when `--no-typecheck` is set.
+pub fn xa_vlin_sv_strip_defs(defs: Val, cmod: Val) -> Val {
+    let ds = xa_air_l_cw_strip_defs(defs, None);
+    if al_truthy(&(xa_cmod_no_typecheck_p(cmod))) {
+        xa_vlin_sv_mark_notc_defs(ds, None)
+    } else {
+        ds
+    }
+}
+
+/// Adds a `'vs` kst entry for a CW-dropped length-indexed typed vector parameter `(S tvec kind N)`.
+pub fn xa_vlin_sv_cw_dropped_vs(pn: Val, g: Val, ok: Val, acc: Val) -> Val {
+    if (al_truthy(&(ok)) &&
+        stringp(pn) &&
+        al_truthy(&(xa_air_l_cw_st_p(g))) &&
+        al_eq(head(g), sym("s")) &&
+        al_eq(nth(1, g), sym("tvec")) &&
+        numberp(nth(3, g))) {
+        let sub = xa_vlin_sv_kind_subtag(nth(2, g));
+        if numberp(sub) {
+            cons(vec![pn, sym("vs"), cons(sub, nth(3, g))], acc)
+        } else {
+            acc
+        }
+    } else {
+        acc
+    }
+}
+
+/// Resolves a predicate head symbol to the exact vector subtag it enforces (never `vecp`, which accepts raw structs).
+pub fn xa_vlin_sv_pred_head_subtag(hd: Val, env: Val, fn_sigs: Val) -> Val {
+    if (!symbolp(hd)) {
+        None
+    } else {
+        let raw = symbol_to_string(hd);
+        let is_alias = xa_bi_alias_p(raw);
+        let bn = (if al_truthy(&(is_alias)) { xa_bi_name(raw) } else { raw });
+        if (raw == "__xa_plain_vec_p") {
+            104
+        } else if ((!al_truthy(&(is_alias))) && (!(al_truthy(&(xa_air_l_kw_free_p(raw, env, fn_sigs)))))) {
+            None
+        } else if (bn == "f64-vecp") {
+            56
+        } else if (bn == "i64-vecp") {
+            136
+        } else if (bn == "f32-vecp") {
+            88
+        } else if (bn == "i32-vecp") {
+            184
+        } else if (bn == "u8-vecp") {
+            248
+        } else {
+            None
+        }
+    }
+}
+
+/// True when `e` is a call reading the exact element count of symbol `p` for vector family `sub`.
+pub fn xa_vlin_sv_len_call_p(e: Val, p: Val, sub: Val, env: Val, fn_sigs: Val) -> Val {
+    if pairp(e) {
+        if al_truthy(&(xa_air_proper_list_p(e))) {
+            if (xa_list_len(e) == 2) {
+                if symbolp(head(e)) {
+                    if al_eq(nth(1, e), p) {
+                        {
+                            let raw = symbol_to_string(head(e));
+                            let is_alias = xa_bi_alias_p(raw);
+                            let bn = (if al_truthy(&(is_alias)) { xa_bi_name(raw) } else { raw });
+                            let ks = xa_vlin_sv_subtag_kind(sub);
+                            if al_truthy(&((if al_truthy(&(is_alias)) { is_alias } else { xa_air_l_kw_free_p(raw, env, fn_sigs) }))) {
+                                ((bn == "len") || (stringp(ks) && (bn == concat(ks, "-len"))))
+                            } else {
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Extracts constant non-negative length `N` from `(fx= (len p) N)` or `(= (len p) N)` (either operand order).
+pub fn xa_vlin_sv_len_eq_n(e: Val, p: Val, sub: Val, env: Val, fn_sigs: Val) -> Val {
+    if (!(pairp(e) && al_truthy(&(xa_air_proper_list_p(e))) && (xa_list_len(e) == 3) && symbolp(head(e)))) {
+        None
+    } else {
+        let raw = symbol_to_string(head(e));
+        let is_alias = xa_bi_alias_p(raw);
+        let bn = (if al_truthy(&(is_alias)) { xa_bi_name(raw) } else { raw });
+        let a1 = nth(1, e);
+        let a2 = nth(2, e);
+        if ((al_truthy(&(is_alias)) || al_truthy(&(xa_air_l_kw_free_p(raw, env, fn_sigs)))) &&
+            ((bn == "fx=") || (bn == "="))) {
+            if (al_truthy(&(xa_vlin_sv_len_call_p(a1, p, sub, env, fn_sigs))) &&
+                numberp(a2) &&
+                (!f64p(a2)) &&
+                (a2 >= 0) &&
+                (a2 <= xa_vlin_sv_max_len(sub))) {
+                a2
+            } else if (al_truthy(&(xa_vlin_sv_len_call_p(a2, p, sub, env, fn_sigs))) &&
+                numberp(a1) &&
+                (!f64p(a1)) &&
+                (a1 >= 0) &&
+                (a1 <= xa_vlin_sv_max_len(sub))) {
+                a1
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Recognizes an `if` test `(and (PRED p) (fx= (len p) N))` on an immutable local `p`, returning `(pname sub N)` or nil.
+pub fn xa_vlin_sv_if_guard(tst: Val, env: Val, fn_sigs: Val, st: Val) -> Val {
+    if (al_truthy(&(xa_vlin_sv_notc_p(st))) ||
+        (!(pairp(tst) &&
+            al_truthy(&(xa_air_proper_list_p(tst))) &&
+            (xa_list_len(tst) == 3) &&
+            symbolp(head(tst)) &&
+            (symbol_to_string(head(tst)) == "and") &&
+            al_truthy(&(xa_air_l_kw_free_p("and", env, fn_sigs)))))) {
+        None
+    } else {
+        let g1 = nth(1, tst);
+        let g2 = nth(2, tst);
+        if (!(pairp(g1) &&
+            al_truthy(&(xa_air_proper_list_p(g1))) &&
+            (xa_list_len(g1) == 2) &&
+            symbolp(nth(1, g1)) &&
+            (!(nth(1, g1)).is_none()) &&
+            (!(al_eq(nth(1, g1), true))))) {
+            None
+        } else {
+            let p = nth(1, g1);
+            let pn = symbol_to_string(p);
+            let vh = xa_sb_get_val(pn, env);
+            let sub = (if stringp(vh) { xa_vlin_sv_pred_head_subtag(head(g1), env, fn_sigs) } else { None });
+            let n = (if numberp(sub) { xa_vlin_sv_len_eq_n(g2, p, sub, env, fn_sigs) } else { None });
+            if numberp(n) {
+                vec![pn, sub, n]
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Installs a block-dominated `(sub . N)` proof at the entry of an `if` true branch without emitting extra IR.
+pub fn xa_vlin_sv_apply_if_guard(vg: Val, env: Val, st: Val) -> Val {
+    let b = xa_air_l_st_bname(st);
+    if (vg.is_none() || (!stringp(b)) || al_truthy(&(xa_vlin_sv_notc_p(st)))) {
+        cons(env, st)
+    } else {
+        let cur_v = xa_sb_get_val(nth(0, vg), env);
+        if (!stringp(cur_v)) {
+            cons(env, st)
+        } else {
+            cons(env, xa_vlin_sv_put_vs_dom(cur_v, nth(1, vg), nth(2, vg), b, st))
+        }
+    }
+}
+
+/// Notes a proven vector shape from a direct callee's single return-guard descriptor `(tvec kind N)` or `(tup N)`.
+pub fn xa_vlin_sv_note_retguard(v: Val, rg0: Val, st: Val) -> Val {
+    if ((!stringp(v)) || (!pairp(rg0)) || al_truthy(&(xa_vlin_sv_notc_p(st)))) {
+        st
+    } else if (al_eq(head(rg0), sym("tvec")) && numberp(nth(2, rg0))) {
+        xa_vlin_sv_put_vs(v, xa_vlin_sv_kind_subtag(nth(1, rg0)), nth(2, rg0), st)
+    } else if (al_eq(head(rg0), sym("tup")) && numberp(nth(1, rg0))) {
+        xa_vlin_sv_put_vs(v, 104, nth(1, rg0), st)
+    } else {
+        st
+    }
+}
+
+/// Notes proven vector shapes produced by `rt_b_*_vec_make` (constant length) and `rt_{b,fbip}_*_vec_set` (preserved).
+pub fn xa_vlin_sv_note_rt_res(rt_name: Val, vnames: Val, res_v: Val, st: Val) -> Val {
+    let rlen = (if stringp(rt_name) { rt_name.len() } else { 0 });
+    if ((rlen < 12) ||
+        (!stringp(res_v)) ||
+        al_truthy(&(xa_vlin_sv_notc_p(st))) ||
+        vnames.is_none() ||
+        (!(al_truthy(&(string_eq_at(rt_name, al_wrap((rlen - 9)), "_vec_make"))) ||
+            al_truthy(&(string_eq_at(rt_name, al_wrap((rlen - 8)), "_vec_set")))))) {
+        st
+    } else {
+        let msub = xa_vlin_sv_make_subtag(rt_name);
+        if numberp(msub) {
+            let n = xa_vlin_sv_get_ci(head(vnames), st);
+            if (numberp(n) && (n >= 0) && (n <= xa_vlin_sv_max_len(msub))) {
+                xa_vlin_sv_put_vs(res_v, msub, n, st)
+            } else {
+                st
+            }
+        } else {
+            let ssub = xa_vlin_sv_set_subtag(rt_name);
+            if numberp(ssub) {
+                let sv = xa_vlin_sv_get_vs(head(vnames), st);
+                if (pairp(sv) && (head(sv) == ssub)) {
+                    xa_vlin_sv_put_vs(res_v, ssub, tail(sv), st)
+                } else {
+                    st
+                }
+            } else {
+                st
+            }
+        }
+    }
+}
+
+/// Loads boxed `val` elements `[idx, end)` from plain vector SSA `src`, prepending them in reverse onto `acc`.
+pub fn xa_vlin_sv_load_val_elems(src: Val, idx: Val, end: Val, acc: Val, st: Val) -> Val {
+    if (idx >= end) {
+        cons(acc, st)
+    } else {
+        let r = xa_air_l_emit1(
+            "ve",
+            "val",
+            "l.load",
+            vec![
+                vec![sym("imm-type"), "val"],
+                vec![sym("var"), src],
+                vec![sym("imm-i"), al_wrap((11 + al_wrap((8 * idx))))]
+            ],
+            st
+        );
+        xa_vlin_sv_load_val_elems(src, al_wrap((idx + 1)), end, cons(vec![sym("var"), head(r)], acc), tail(r))
+    }
+}
+
+/// Loads boxed `val` elements across `(src lo hi)` segments and constructs a fresh plain vector via `h.vec.new`.
+pub fn xa_vlin_sv_emit_boxed_segs(out: Val, segs: Val, acc: Val, st: Val) -> Val {
+    if segs.is_none() {
+        let r = xa_air_l_emit1("vn", "val", "h.vec.new", reverse(acc), st);
+        cons(head(r), xa_vlin_sv_put_vs(head(r), 104, out, tail(r)))
+    } else {
+        let seg = head(segs);
+        let lr = xa_vlin_sv_load_val_elems(nth(0, seg), nth(1, seg), nth(2, seg), acc, st);
+        xa_vlin_sv_emit_boxed_segs(out, tail(segs), head(lr), tail(lr))
+    }
+}
+
+/// Copies `nbytes` from tagged vector `src` at `src-off` to untagged alloc `p` at `dst-off` using 8/4/1-byte moves.
+pub fn xa_vlin_sv_copy_bytes(p: Val, dst_off: Val, src: Val, src_off: Val, nbytes: Val, st: Val) -> Val {
+    if (nbytes <= 0) {
+        st
+    } else if (nbytes >= 8) {
+        let lr = xa_air_l_emit1(
+            "vw",
+            "i64",
+            "l.load",
+            vec![vec![sym("imm-type"), "i64"], vec![sym("var"), src], vec![sym("imm-i"), src_off]],
+            st
+        );
+        let st1 = xa_air_l_emit_0(
+            "l.store",
+            vec![
+                vec![sym("imm-type"), "i64"],
+                vec![sym("var"), p],
+                vec![sym("imm-i"), dst_off],
+                vec![sym("var"), head(lr)]
+            ],
+            tail(lr)
+        );
+        xa_vlin_sv_copy_bytes(p, al_wrap((dst_off + 8)), src, al_wrap((src_off + 8)), al_wrap((nbytes - 8)), st1)
+    } else if (nbytes >= 4) {
+        let lr = xa_air_l_emit1(
+            "vd",
+            "i32",
+            "l.load",
+            vec![vec![sym("imm-type"), "i32"], vec![sym("var"), src], vec![sym("imm-i"), src_off]],
+            st
+        );
+        let st1 = xa_air_l_emit_0(
+            "l.store",
+            vec![
+                vec![sym("imm-type"), "i32"],
+                vec![sym("var"), p],
+                vec![sym("imm-i"), dst_off],
+                vec![sym("var"), head(lr)]
+            ],
+            tail(lr)
+        );
+        xa_vlin_sv_copy_bytes(p, al_wrap((dst_off + 4)), src, al_wrap((src_off + 4)), al_wrap((nbytes - 4)), st1)
+    } else {
+        let lr = xa_air_l_emit1(
+            "vb",
+            "i8",
+            "l.load",
+            vec![vec![sym("imm-type"), "i8"], vec![sym("var"), src], vec![sym("imm-i"), src_off]],
+            st
+        );
+        let st1 = xa_air_l_emit_0(
+            "l.store",
+            vec![
+                vec![sym("imm-type"), "i8"],
+                vec![sym("var"), p],
+                vec![sym("imm-i"), dst_off],
+                vec![sym("var"), head(lr)]
+            ],
+            tail(lr)
+        );
+        xa_vlin_sv_copy_bytes(p, al_wrap((dst_off + 1)), src, al_wrap((src_off + 1)), al_wrap((nbytes - 1)), st1)
+    }
+}
+
+/// Copies packed `(src byte-off nbytes)` segments sequentially into untagged alloc `p` starting at `dst-off`.
+pub fn xa_vlin_sv_copy_segs(p: Val, dst_off: Val, segs: Val, st: Val) -> Val {
+    if segs.is_none() {
+        st
+    } else {
+        let seg = head(segs);
+        let nb = nth(2, seg);
+        let st1 = xa_vlin_sv_copy_bytes(p, dst_off, nth(0, seg), nth(1, seg), nb, st);
+        xa_vlin_sv_copy_segs(p, al_wrap((dst_off + nb)), tail(segs), st1)
+    }
+}
+
+/// Allocates a packed vector of `(sub . out)`, zeros any trailing padding word, copies `segs`, and tags with `(kind K)`.
+pub fn xa_vlin_sv_emit_packed_segs(sub: Val, out: Val, segs: Val, st: Val) -> Val {
+    let stride = xa_vlin_sv_subtag_stride(sub);
+    let kind_str = xa_vlin_sv_subtag_kind(sub);
+    let rawb = al_wrap((16 + al_wrap((out * stride))));
+    let totb = (al_wrap((rawb + 7)) & -8);
+    let hdr = al_wrap((al_wrap((totb * 256)) + sub));
+    let pr = xa_air_l_emit1("vp", "ptr", "l.alloc", vec![vec![sym("imm-i"), totb], vec![sym("imm-i"), hdr]], st);
+    let p = head(pr);
+    let st1 = xa_air_l_emit_0(
+        "l.store",
+        vec![
+            vec![sym("imm-type"), "i64"],
+            vec![sym("var"), p],
+            vec![sym("imm-i"), 8],
+            vec![sym("imm-i"), out]
+        ],
+        tail(pr)
+    );
+    let st2 = if (rawb < totb) {
+        xa_air_l_emit_0(
+            "l.store",
+            vec![
+                vec![sym("imm-type"), "i64"],
+                vec![sym("var"), p],
+                vec![sym("imm-i"), al_wrap((totb - 8))],
+                vec![sym("imm-i"), 0]
+            ],
+            st1
+        )
+    } else {
+        st1
+    };
+    let st3 = xa_vlin_sv_copy_segs(p, 16, segs, st2);
+    let tr = xa_air_l_emit1_facts(
+        "vr",
+        "val",
+        "l.tag",
+        vec![vec![sym("var"), p], vec![sym("imm-i"), 5]],
+        vec![vec!["kind", kind_str]],
+        st3
+    );
+    cons(head(tr), xa_vlin_sv_put_vs(head(tr), sub, out, tail(tr)))
+}
+
+/// Emits a small constant-length slice `[lo, hi)` of proven vector `(v, sub, n)` when within the inline cap, else nil.
+pub fn xa_vlin_sv_try_slice(v: Val, sub: Val, n: Val, lo: Val, hi: Val, st: Val) -> Val {
+    let out = (if (numberp(lo) && numberp(hi)) { (hi - lo) } else { -1 });
+    let cap = (if (sub == 104) { 12 } else { 16 });
+    if (numberp(lo) &&
+        numberp(hi) &&
+        (lo >= 0) &&
+        (lo <= hi) &&
+        (hi <= n) &&
+        (out >= 0) &&
+        (out <= cap)) {
+        if (sub == 104) {
+            xa_vlin_sv_emit_boxed_segs(out, vec![vec![v, lo, hi]], None, st)
+        } else {
+            let stride = xa_vlin_sv_subtag_stride(sub);
+            xa_vlin_sv_emit_packed_segs(sub, out, vec![vec![v, al_wrap((11 + al_wrap((lo * stride)))), al_wrap((out * stride))]], st)
+        }
+    } else {
+        None
+    }
+}
+
+/// Attempts inline AIR-H lowering for small constant-length `vec-append`, `vec-sub`, `vec-take`, `vec-drop`, `vec-tail`.
+pub fn xa_vlin_sv_try_call_rt(rt_name: Val, vnames: Val, st: Val) -> Val {
+    if (al_truthy(&(xa_vlin_sv_notc_p(st))) || vnames.is_none()) {
+        None
+    } else if ((rt_name == "rt_b_vecx_append") && (xa_list_len(vnames) == 2)) {
+        let va = nth(0, vnames);
+        let vb = nth(1, vnames);
+        let sa = xa_vlin_sv_get_vs(va, st);
+        let sb = xa_vlin_sv_get_vs(vb, st);
+        if (pairp(sa) && pairp(sb) && (head(sa) == head(sb)) && (al_wrap((tail(sa) + tail(sb))) <= 12)) {
+            let sub = head(sa);
+            let m = tail(sa);
+            let n = tail(sb);
+            let out = al_wrap((m + n));
+            if (sub == 104) {
+                xa_vlin_sv_emit_boxed_segs(out, vec![vec![va, 0, m], vec![vb, 0, n]], None, st)
+            } else {
+                let stride = xa_vlin_sv_subtag_stride(sub);
+                xa_vlin_sv_emit_packed_segs(sub, out, vec![vec![va, 11, al_wrap((m * stride))], vec![vb, 11, al_wrap((n * stride))]], st)
+            }
+        } else {
+            None
+        }
+    } else if ((rt_name == "rt_b_vecx_sub") && (xa_list_len(vnames) == 3)) {
+        let sv = xa_vlin_sv_get_vs(nth(0, vnames), st);
+        if pairp(sv) {
+            xa_vlin_sv_try_slice(nth(0, vnames), head(sv), tail(sv), xa_vlin_sv_get_ci(nth(1, vnames), st), xa_vlin_sv_get_ci(nth(2, vnames), st), st)
+        } else {
+            None
+        }
+    } else if ((rt_name == "rt_b_vecx_take") && (xa_list_len(vnames) == 2)) {
+        let sv = xa_vlin_sv_get_vs(nth(0, vnames), st);
+        if pairp(sv) {
+            xa_vlin_sv_try_slice(nth(0, vnames), head(sv), tail(sv), 0, xa_vlin_sv_get_ci(nth(1, vnames), st), st)
+        } else {
+            None
+        }
+    } else if ((rt_name == "rt_b_vecx_drop") && (xa_list_len(vnames) == 2)) {
+        let sv = xa_vlin_sv_get_vs(nth(0, vnames), st);
+        if pairp(sv) {
+            xa_vlin_sv_try_slice(nth(0, vnames), head(sv), tail(sv), xa_vlin_sv_get_ci(nth(1, vnames), st), tail(sv), st)
+        } else {
+            None
+        }
+    } else if ((rt_name == "rt_b_vecx_tail") && (xa_list_len(vnames) == 1)) {
+        let sv = xa_vlin_sv_get_vs(nth(0, vnames), st);
+        if pairp(sv) {
+            xa_vlin_sv_try_slice(nth(0, vnames), head(sv), tail(sv), 1, tail(sv), st)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Builds a closed-world frame `'vop` for constant-length vector append/slice builtins, or nil for other builtins.
+pub fn xa_vlin_sv_cw_frame(bn: Val, args: Val, argc: Val) -> Val {
+    if ((bn == "vec-append") && (argc == 2)) {
+        vec![sym("vop"), sym("append"), 0, 0, 2]
+    } else if ((bn == "vec-tail") && (argc == 1)) {
+        vec![sym("vop"), sym("tail"), 1, 0, 1]
+    } else if ((bn == "vec-sub") &&
+        (argc == 3) &&
+        numberp(nth(1, args)) &&
+        (!(f64p(nth(1, args)))) &&
+        numberp(nth(2, args)) &&
+        (!(f64p(nth(2, args))))) {
+        vec![sym("vop"), sym("sub"), nth(1, args), nth(2, args), 3]
+    } else if ((bn == "vec-take") && (argc == 2) && numberp(nth(1, args)) && (!(f64p(nth(1, args))))) {
+        vec![sym("vop"), sym("take"), 0, nth(1, args), 2]
+    } else if ((bn == "vec-drop") && (argc == 2) && numberp(nth(1, args)) && (!(f64p(nth(1, args))))) {
+        vec![sym("vop"), sym("drop"), nth(1, args), 0, 2]
+    } else {
+        None
+    }
+}
+
+/// Extracts `(air-kind . N)` from a closed-world fixed-length vector kind `(S tvec k N)` or plain-vec kind, else nil.
+pub fn xa_vlin_sv_cw_vec_shape(k: Val) -> Val {
+    if (al_truthy(&(xa_air_l_cw_st_p(k))) &&
+        al_eq(head(k), sym("s")) &&
+        al_eq(nth(1, k), sym("tvec")) &&
+        numberp(nth(3, k))) {
+        cons(nth(2, k), nth(3, k))
+    } else {
+        let pl = xa_air_l_cw_st_plain_len(k);
+        if numberp(pl) {
+            cons("vec", pl)
+        } else {
+            None
+        }
+    }
+}
+
+/// Builds a closed-world fixed-length vector kind `(S tvec k N)` or `(S tup N)` for valid length `n`, else `'none`.
+pub fn xa_vlin_sv_cw_mk_kind(k: Val, n: Val) -> Val {
+    let sub = xa_vlin_sv_kind_subtag(k);
+    if (sub.is_none() || (n < 0) || (n > xa_vlin_sv_max_len(sub))) {
+        sym("none")
+    } else if (k == "vec") {
+        vec![sym("s"), sym("tup"), n]
+    } else {
+        vec![sym("s"), sym("tvec"), k, n]
+    }
+}
+
+/// Evaluates a `'vop` closed-world frame over kind stack `vs`, preserving exact `(S tvec k N)`/`(S tup N)` shapes.
+pub fn xa_vlin_sv_cw_step(fr: Val, vs: Val, ctx: Val) -> Val {
+    let op = nth(1, fr);
+    let a = nth(2, fr);
+    let b = nth(3, fr);
+    let pr = xa_air_l_cw_take(vs, nth(4, fr), None);
+    let ks = xa_air_l_cw_k1_all(head(pr), None);
+    let k0 = head(ks);
+    let s0 = xa_vlin_sv_cw_vec_shape(k0);
+    let res = (if al_eq(k0, sym("bot")) { sym("bot") } else { (if s0.is_none() { sym("none") } else { (if al_eq(op, sym("append")) { {
+        let s1 = xa_vlin_sv_cw_vec_shape(nth(1, ks));
+        if (pairp(s1) && (head(s0) == head(s1))) {
+            xa_vlin_sv_cw_mk_kind(head(s0), (tail(s0) + tail(s1)))
+        } else {
+            sym("none")
+        }
+    } } else { (if al_eq(op, sym("sub")) { if ((a >= 0) && (a <= b) && (b <= tail(s0))) {
+        xa_vlin_sv_cw_mk_kind(head(s0), (b - a))
+    } else {
+        sym("none")
+    } } else { (if al_eq(op, sym("take")) { (if ((b >= 0) && (b <= tail(s0))) { xa_vlin_sv_cw_mk_kind(head(s0), b) } else { sym("none") }) } else { (if (al_eq(op, sym("drop")) || al_eq(op, sym("tail"))) { if ((a >= 0) && (a <= tail(s0))) {
+        xa_vlin_sv_cw_mk_kind(head(s0), (tail(s0) - a))
+    } else {
+        sym("none")
+    } } else { sym("none") }) }) }) }) }) });
+    cons(cons(res, tail(pr)), ctx)
 }
 

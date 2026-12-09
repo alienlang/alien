@@ -835,8 +835,7 @@ pub fn xa_tr_has_impl_p(tlow: Val, ty: Val, ctx: Val, d: Val) -> Val {
     let ident = xa_tr_ty_ident(ty);
     if (d > xa_tr_depth_cap()) {
         None
-    } else if (al_truthy(&(ident)) &&
-        al_truthy(&(xa_sb_has_p(concat("i:", concat(tlow, concat("|", ident))), ctx)))) {
+    } else if (al_truthy(&(ident)) && al_truthy(&(xa_sb_has_p(concat("i:", xa_tr_k2(tlow, ident)), ctx)))) {
         true
     } else {
         xa_tr_has_pimpl_p(tlow, ty, ctx, d)
@@ -846,11 +845,7 @@ pub fn xa_tr_has_impl_p(tlow: Val, ty: Val, ctx: Val, d: Val) -> Val {
 /// Resolution of one trait obligation through the parameterized impl of the type's own constructor.
 pub fn xa_tr_has_pimpl_p(tlow: Val, ty: Val, ctx: Val, d: Val) -> Val {
     let head_2 = (if (pairp(ty) && al_truthy(&(xa_proper_list_p(ty)))) { xa_tr_ty_head(ty) } else { None });
-    let pr = if head_2.is_none() {
-        None
-    } else {
-        xa_avl_get(concat("p:", concat(tlow, concat("|", head_2))), ctx)
-    };
+    let pr = (if head_2.is_none() { None } else { xa_avl_get(concat("p:", xa_tr_k2(tlow, head_2)), ctx) });
     if pr.is_none() {
         None
     } else {
@@ -988,13 +983,13 @@ pub fn xa_tr_subst_params(ps: Val, tyenv: Val, acc: Val) -> Val {
     }
 }
 
-/// Builds the canonical owner key `<fn>|<t1>|<t2>...` of a monomorphized instance so two distinct concrete
-/// type-argument tuples whose z-encoded `<fn>__xat_...` symbols ever collide are detected as defense in depth.
+/// Builds the canonical owner key `<fn>|<t1>|<t2>...` (each part `xa-tr-klen`, so injective) of a monomorphized instance
+/// so two distinct concrete type-argument tuples whose z-encoded `<fn>__xat_...` symbols ever collide are detected.
 pub fn xa_tr_spec_owner_loop(names: Val, acc: Val) -> Val {
     if names.is_none() {
         acc
     } else {
-        xa_tr_spec_owner_loop(tail(names), concat(acc, concat("|", head(names))))
+        xa_tr_spec_owner_loop(tail(names), concat(acc, concat("|", xa_tr_klen(head(names)))))
     }
 }
 
@@ -1003,7 +998,7 @@ pub fn xa_tr_spec_owner_loop(names: Val, acc: Val) -> Val {
 /// every type parameter of its template rather than only the constrained ones; `owner` names the module that
 /// wrote such an impl, so the generated helper keeps that module's privacy.
 pub fn xa_tr_enqueue(fnlow: Val, spec: Val, names: Val, tyargs: Val, benv: Val, owner: Val, st: Val) -> Val {
-    let okey = xa_tr_spec_owner_loop(names, fnlow);
+    let okey = xa_tr_spec_owner_loop(names, xa_tr_klen(fnlow));
     let prev = xa_avl_get(concat("s:", spec), nth(0, st));
     if ((!prev.is_none()) && (tail(prev) == okey)) {
         st
@@ -1255,7 +1250,7 @@ pub fn xa_tr_impl_hit(tlow: Val, dty: Val, hn: Val, ctx: Val) -> Val {
     if ident.is_none() {
         None
     } else {
-        xa_avl_get(concat("im:", concat(tlow, concat("|", concat(ident, concat("|", hn))))), ctx)
+        xa_avl_get(concat("im:", xa_tr_k3(tlow, ident, hn)), ctx)
     }
 }
 
@@ -1321,11 +1316,7 @@ pub fn xa_tr_rw_method_1(hn: Val, args: Val, tys: Val, tps: Val, ctx: Val, st: V
 /// template's own type variables are shown to cover the impl's element constraints.
 pub fn xa_tr_rw_bmethod(hn: Val, args: Val, tps: Val, ctx: Val, st: Val, tlow: Val, tdisp: Val, tp: Val, mrec: Val, dty: Val, rty: Val) -> Val {
     let head_2 = (if (pairp(dty) && al_truthy(&(xa_proper_list_p(dty)))) { xa_tr_ty_head(dty) } else { None });
-    let pr = if head_2.is_none() {
-        None
-    } else {
-        xa_avl_get(concat("p:", concat(tlow, concat("|", head_2))), ctx)
-    };
+    let pr = (if head_2.is_none() { None } else { xa_avl_get(concat("p:", xa_tr_k2(tlow, head_2)), ctx) });
     let _im = (if al_truthy(&(pr)) { true } else { (if (al_truthy(&(head_2)) && al_truthy(&(xa_trxu_pimpl_refusal(tlow, xa_tr_zenc(head_2), ctx)))) { xa_trxu_refused(tdisp, xa_tr_ty_show(dty), xa_trxu_pimpl_refusal(tlow, xa_tr_zenc(head_2), ctx)) } else { panic!("{}", concat("Type error: type ", concat(xa_tr_ty_disp_of(dty, ctx), concat(" does not implement trait ", tdisp)))) }) });
     let rec = tail(pr);
     let targs = nth(1, rec);
@@ -1399,7 +1390,7 @@ pub fn xa_tr_chk_abs_traits(traits: Val, ty: Val, ctx: Val) -> Val {
 pub fn xa_tr_chk_abs_loop(traits: Val, ty: Val, h: Val, ctx: Val) -> Val {
     if traits.is_none() {
         true
-    } else if al_truthy(&(xa_sb_has_p(concat("p:", concat(string_downcase(head(traits)), concat("|", h))), ctx))) {
+    } else if al_truthy(&(xa_sb_has_p(concat("p:", xa_tr_k2(string_downcase(head(traits)), h)), ctx))) {
         xa_tr_chk_abs_loop(tail(traits), ty, h, ctx)
     } else {
         panic!("{}", concat("Type error: type ", concat(xa_tr_ty_show(ty), concat(" does not implement trait ", head(traits)))));

@@ -776,12 +776,13 @@
 (def (xav-build-mask-map-loop k v) ((xs (list k)) (mask v) (m (map k v))) -> (map k v)
   (xav-list-fold (lambda ((acc (map k v)) (x k)) -> (map k v) (put acc x mask)) m xs))
 
-;; Identifies the runtime calls whose result stays raw in rax: the checked signed integer unboxers and the 0/1
+;; Identifies the runtime calls whose result stays raw in rax: the checked signed integer unboxers, the 0/1
 ;; in-place probes the inline FBIP fast paths call (`rt_w1d_in_nursery`, `rt_w1d_strbuf_writable`,
-;; `rt_w1d_vec_writable`; x86-64 normally expands the first and last inline, but a real call stays raw).
+;; `rt_w1d_vec_writable`), and the raw-pointer vector scratch helpers (which return their `rdi` frame buffer in `rax`).
 (def xav-rt-i64-unbox-p (tgt)
   (or (equal tgt "rt_val_to_i64") (equal tgt "rt_val_to_raw_i64")
-      (equal tgt "rt_w1d_in_nursery") (equal tgt "rt_w1d_strbuf_writable") (equal tgt "rt_w1d_vec_writable")))
+      (equal tgt "rt_w1d_in_nursery") (equal tgt "rt_w1d_strbuf_writable") (equal tgt "rt_w1d_vec_writable")
+      (fx> (xav-amir-vec-scratch-size tgt) 0)))
 
 ;; Strictly non-allocating rt_* helpers (verified via CFG fixed-point over src/xa_rt_*.aln)
 (def xav-rt-strict-noalloc-set () -> xai-str-set
@@ -806,9 +807,10 @@
       "rt_b_bytes_u16_at" "rt_b_bytes_u56_at" "rt_b_bytes_u16be_at" "rt_b_bytes_u32be_at" "rt_b_fxmulhi"
       "rt_b_i64_bit_raw" "rt_b_i64_popcnt" "rt_b_i64_ctz" "rt_b_i64_clz"
       "rt_b_bytes_byte" "rt_b_bytes_find_non_ascii" "rt_b_bytes_find_byte_in"
-      "rt_b_bytes_find_json_special" "rt_b_bytes_skip_json_ws"
+      "rt_b_crc32_ieee_str" "rt_b_crc32_ieee_u8_vec" "rt_b_adler32_update" "rt_b_adler32_combine"
+      "rt_b_bytes_find_json_special" "rt_b_bytes_skip_json_ws" "rt_b_bytes_find_html_special"
       "rt_w1d_strbuf_writable" "rt_w1d_in_nursery" "rt_w1d_vec_writable"
-      "rt_b_i32_vec_ref" "rt_b_u8_vec_ref"
+      "rt_b_i32_vec_ref" "rt_b_u8_vec_ref" "rt_b_u8_vec_u16_at" "rt_b_u8_vec_u32_at" "rt_b_u8_vec_u56_at"
       "rt_b_u8_vec_find" "rt_b_u8_vec_sum" "rt_b_nth" "rt_b_assoc" "rt_b_member"
       ;; raw-f64 reductions: checks and a tail-called kernel, allocating only on their raising paths
       "rt_b_f64_vec_sum_u" "rt_b_f64_vec_dot_u"
@@ -817,6 +819,7 @@
       "rt_b_string_eq_at" "rt_b_string_find" "rt_b_slice_ref" "rt_b_slice_eq" "rt_str_range_eq"
       "rt_b_f64_eq" "rt_b_f64_lt" "rt_b_f64_gt" "rt_f64_unbox" "rt_f64_both"
       "rt_big_cmp_abs" "rt_crc32c_hw" "rt_el_core" "rt_ryu_ent_mv" "rt_slice_chk" "rt_sha256_blocks_shani"
+      "rt_sha1_blocks_shani"
       "rt_ffi_find_json_special" "rt_ffi_skip_json_ws" "rt_ffi_span_eq" "rt_ffi_memeq" "rt_ffi_copy_at"
       "rt_ffi_memcpy" "rt_ffi_read_u8" "rt_ffi_write_u8" "rt_ffi_read_i64_fx" "rt_ffi_read_i32" "rt_ffi_read_u32" "rt_ffi_write_i32" "rt_ffi_write_i64" "rt_ffi_write_f64" "rt_ffi_write_f32" "rt_ffi_read_u32_be" "rt_ffi_write_u32_be" "rt_ffi_write_u64_be" "rt_ffi_f64_dot_ptr_u"
       "rt_ffi_scan_copy_json_str" "rt_ffi_parse_i64_to" "rt_ffi_parse_f64_to"
@@ -887,6 +890,7 @@
       "rt_b_i32_vec_make" "rt_b_i32_vec_from_list" "rt_b_i32_vec_ref"
       "rt_b_i32_vec_set" "rt_fbip_i32_vec_set" "rt_b_i32_vec_sum"
       "rt_b_u8_vec_make" "rt_b_u8_vec_from_list" "rt_b_u8_vec_ref"
+      "rt_b_u8_vec_u16_at" "rt_b_u8_vec_u32_at" "rt_b_u8_vec_u56_at"
       "rt_b_u8_vec_set" "rt_fbip_u8_vec_set" "rt_b_u8_vec_sum"
       "rt_b_f64_vec_ref"
       ;; Strings / slices / bytes / symbols (excluding SSE2 skip_ws & find_byte)
@@ -1031,6 +1035,10 @@
       ((has xmm-part lbl)
        ;; Audited partial-XMM clobbering helper (e.g. axpy -> 511, f64_* -> 15, map_* -> 3)
        (values 4038 1 (get xmm-part lbl) 0))
+      ((fx> (xav-amir-vec-scratch-size lbl) 0)
+       ;; Vector soft helpers return their `rdi` frame-buffer pointer in `rax` (bit 16 of `gclr` asks
+       ;; `xav-fpm-del-mask` to copy `fpm[7]` onto `fpm[0]` while bits 0..15 stay `(4038 1)`).
+       (values 4038 65537 65535 0))
       (t
        ;; FAIL-CLOSED DEFAULT: any unaudited/higher-order rt_* helper clobbers ALL xmm0..15!
        (values 4038 1 65535 0)))))
@@ -1050,6 +1058,18 @@
 ;; Check that a 64-bit immediate is an exact integer (never an f64) within signed/unsigned 64-bit bounds.
 (def xav-i64-ok-p (x) -> bool
   (and (numberp x) (not (f64p x)) (>= x -9223372036854775808) (<= x 18446744073709551615)))
+
+;; Check exact arity and register/immediate classes for the W13-D numeric MIR forms.
+(def xav-check-fpx-inst (ins (fn-name str) (idx i64) (op i64) (alen i64)) -> (? str)
+  (let* ((s (xav-i2 ins)) (u (xav-i3 ins))
+         (ok (and (xav-reg-ok-p (xav-i1 ins))
+                  (case op
+                    ((215 216) (and (fx= alen 4) (xav-reg-ok-p s) (xav-reg-ok-p u)))
+                    (220 (and (fx= alen 3) (fixnump s) (fx>= s 0) (fx<= s 255)))
+                    ((221 223) (and (fx= alen 4) (xav-reg-ok-p s) (fixnump u) (fx>= u 0) (fx<= u 255)))
+                    (226 (and (fx= alen 4) (xav-reg-ok-p s) (fixnump u) (fx= u 0)))
+                    (else (and (fx= alen 3) (xav-reg-ok-p s)))))))
+    (if ok nil (cat fn-name "@" (str idx) ": invalid numeric SIMD operand in op " (str op)))))
 
 ;; Check that a branch, call, or RIP-relative label operand is a non-empty string or numeric ID.
 (def xav-lbl-operand-ok-p (x) -> bool
@@ -1163,8 +1183,8 @@
      (if (and (fx= alen 3) (xav-lbl-operand-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)))
        nil
        (cat fn-name "@" (str idx) ": invalid mov-ripr operand")))
-    ;; 18,19,57,58,59,60,61,62,63,64,65,66,67,138,207: (op r)
-    ((18 19 57 58 59 60 61 62 63 64 65 66 67 138 207)
+    ;; 18,19,57,58,59,60,61,62,63,64,65,66,67,138,207,235,236,238: (op r)
+    ((18 19 57 58 59 60 61 62 63 64 65 66 67 138 207 235 236 238)
      (if (and (fx= alen 2) (xav-reg-ok-p (xav-i1 ins)))
        nil
        (cat fn-name "@" (str idx) ": invalid unary reg operand in op " (str op))))
@@ -1173,8 +1193,8 @@
      (if (and (fx= alen 2) (xav-i32-ok-p (xav-i1 ins)))
        nil
        (cat fn-name "@" (str idx) ": invalid push-i imm32")))
-    ;; 21,50,51,52,53,54,55,68,75,103,104,105: (op)
-    ((21 50 51 52 53 54 55 68 75 103 104 105)
+    ;; 21,50,51,52,53,54,55,68,75,103,104,105,227..234,237: (op)
+    ((21 50 51 52 53 54 55 68 75 103 104 105 227 228 229 230 231 232 233 234 237)
      (if (fx= alen 1)
        nil
        (cat fn-name "@" (str idx) ": unexpected operands on 0-arg op " (str op))))
@@ -1270,9 +1290,10 @@
               (xav-i32-ok-p (nth 3 ins)))
        nil
        (cat fn-name "@" (str idx) ": invalid imul-rri operand")))
-    ;; 108,109,110,113,123..125,129..131: (op ydst y1 y2)
+    ;; 108..110,113,123..125,129..131: (op ydst y1 y2); packed FMA231 110/125 also has the 128-bit form
+    ;; (op xdst x1 x2 0) that W13-D's v.fma dispatch emits (the trailing 0 selects XMM, xa-gas-packed-fma).
     ((108 109 110 113 123 124 125 129 130 131)
-     (if (and (fx= alen 4)
+     (if (and (or (fx= alen 4) (and (fx= alen 5) (or (fx= op 110) (fx= op 125)) (equal (nth 4 ins) 0)))
               (xav-reg-ok-p (nth 1 ins))
               (xav-reg-ok-p (nth 2 ins))
               (xav-reg-ok-p (nth 3 ins)))
@@ -1320,17 +1341,18 @@
     ((fx= op 71) (equal (xav-i1 ins) 216))
     ((and (or (fx= op 5) (fx= op 6)) (pairp (cdr ins)) (pairp (cdr (cdr ins))))
      (let ((tgt (xav-i2 ins)))
-       (and (stringp tgt) (or (equal tgt "rt_call_clo") (xav-rt-variadic-name-p tgt)))))
+       (and (stringp tgt) (or (equal tgt "rt_call_clo") (equal tgt "rt_f16_widen_v") (xav-rt-variadic-name-p tgt)))))
     ((and (or (fx= op 7) (fx= op 8) (fx= op 9)) (pairp (cdr ins)))
      (let ((tgt (xav-i1 ins)))
-       (and (stringp tgt) (or (equal tgt "rt_call_clo") (xav-rt-variadic-name-p tgt)))))
+       (and (stringp tgt) (or (equal tgt "rt_call_clo") (equal tgt "rt_f16_widen_v") (xav-rt-variadic-name-p tgt)))))
     (t nil)))
 
 ;; True when MIR instruction `ins` (opcode `op`) can read `cd.ptr60` or distinguish `'nfx` from `'nfx-nil`
-;; (`and-rr`, non-tag `and-ri`, lock RMW, GPR->XMM, XMM/YMM loads, `mov-ripr`, writable-TC `mov-gsr`, or `'tcb` base load `gs:[0]`).
+;; (`cmp-ri`, whose `r != 7` edge clears a nil-only `nfx` (xav-nonnil-guard-edge), `and-rr`, non-tag `and-ri`, lock RMW,
+;; GPR->XMM, XMM/YMM loads, `mov-ripr`, writable-TC `mov-gsr`, or `'tcb` base load `gs:[0]`).
 (def- xav-inst-needs-ptr60-p ((ins list) (op i64)) -> bool
   (case op
-    ((17 26 72 73 74 79 81 92 95 97 106 111 114 121 126 127 134 171) t)
+    ((10 17 26 72 73 74 79 81 92 95 97 106 111 114 121 126 127 134 171) t)
     (31 (and (pairp (cdr ins)) (not (equal (xav-i1 ins) 4)) (pairp (cdr (cdr ins)))
              (let ((imm (xav-i2 ins))) (not (and (numberp imm) (>= imm 0) (<= imm 7))))))
     (70 (and (pairp (cdr ins)) (pairp (cdr (cdr ins))) (equal (xav-i2 ins) 0)))
@@ -1474,3 +1496,106 @@
          (values nil nil (cat fn-name "@" (str last-idx)
                               ": control falls off end of function without ret/jmp/trap"))
          (values fall nil nil))))))
+
+;;; ============================================================================
+;;; Section 15: x86-64 Lowering Edge Table (W13-0; consumed by the W13-D `fpre` verifier)
+;;; ============================================================================
+;;; The verifier's own model of the inter-routine edges the x86-64 lowering adds to or removes from an AIR-L occurrence
+;;; (Section 8.2 of docs/AIR-PARETO-W13-DESIGN.md): edges(o) = (E(o) \ R(o)) U Syn(o), A(f) = U edges(o) U FnEdges(f).
+;;; An edge is `(KIND CALLEE)` with KIND `call`, `tail`, `cjmp` or `addr`; the callee "F" names the occurrence's own
+;;; explicit target. The rows are data: tests/compiler/w13_x64_edge_table_test.aln checks every `"rt_` literal of the
+;;; x86-64 instruction selectors against them, so a new runtime emission fails until it gains a row here.
+
+;; Rows `(KEY PRED (add EDGE ...) (remove EDGE ...))`: KEY an AIR-L op or terminator, or `(fn KIND)` for a
+;; function-level emission owned by no occurrence; PRED names the backend predicate under which the row applies.
+(def xav-x64-lower-edges () -> list
+  '(("l.sdiv" always (add (call "rt_div_zero")) (remove))
+    ("l.udiv" always (add (call "rt_div_zero")) (remove))
+    ("l.srem" always (add (call "rt_div_zero")) (remove))
+    ("l.urem" always (add (call "rt_div_zero")) (remove))
+    ("l.alloc" always (add (call "rt_alloc")) (remove))
+    ("l.alloc.fill" always (add (call "rt_alloc") (call "rt_rem_slot")) (remove))
+    ("l.store.wb" always (add (call "rt_rem_slot")) (remove))
+    ("h.clo.new" always (add (call "rt_alloc_clo") (call "rt_rem_slot")) (remove))
+    ("call.clo" always (add (call "rt_call_clo")) (remove))
+    ("h.mv.call" always (add (call "rt_call_clo")) (remove))
+    ("h.arena.enter" always (add (call "rt_arena_enter")) (remove))
+    ("h.arena.exit" one-value (add (call "rt_arena_exit")) (remove))
+    ("h.arena.exit" multi-value (add (call "rt_arena_exit_mv")) (remove))
+    ("h.catch.enter" always (add (call "rt_err_catch_depth")) (remove))
+    ("call.rt" rt-in-nursery-1x1 (add) (remove (call "rt_w1d_in_nursery")))
+    ("call.rt" rt-vec-writable-1x1 (add) (remove (call "rt_w1d_vec_writable")))
+    ("br" fused-writable-probe (add) (remove (call "rt_w1d_in_nursery") (call "rt_w1d_vec_writable")))
+    ("tailcall.clo" unguarded (add (call "rt_call_clo")) (remove))
+    ("tailcall.clo" guarded (add (call "rt_call_clo") (tail "rt_tail_guard") (call "rt_tail_guard_chk")) (remove))
+    ("tailcall" self-unguarded (add) (remove (tail "F")))
+    ("tailcall" guarded (add (addr "F") (tail "rt_tail_guard")) (remove (tail "F")))
+    ("tailcall.u" self-unguarded (add) (remove (tail "F")))
+    ("tailcall.u" guarded (add (addr "F") (tail "rt_tail_guard")) (remove (tail "F")))
+    ("tailcall.rt" self-unguarded (add) (remove (tail "F")))
+    ("tailcall.rt" guarded (add (addr "F") (tail "rt_tail_guard")) (remove (tail "F")))
+    ("tailcall.rt" variadic (add (call "F") (call "rt_tail_guard_chk")) (remove (tail "F")))
+    ("trap" type (add (call "rt_err_type")) (remove))
+    ("trap" pair (add (call "rt_err_pair")) (remove))
+    ("trap" int (add (call "rt_err_not_num")) (remove))
+    ("trap" i64 (add (call "rt_err_i64_val")) (remove))
+    ("trap" bounds (add (call "rt_prim_oob")) (remove))
+    ("trap" arity (add (call "rt_err_arity")) (remove))
+    ("trap" overflow (add (call "rt_err_i64raw_ovf")) (remove))
+    ("trap" cap (add (call "rt_sb_cap_err")) (remove))
+    ("trap" stack (add (call "rt_sb_stack_err")) (remove))
+    ("trap" fuel (add (call "rt_sandbox_fuel_err")) (remove))
+    ("trap" oom (add (call "rt_gc_oom")) (remove))
+    ("trap" user (add (call "rt_b_error")) (remove))
+    ("unreachable" always (add (call "rt_err_type")) (remove))
+    ("h.catch-ret" values-0-1 (add (tail "rt_unwind_return")) (remove))
+    ("h.catch-ret" values-n (add (cjmp "rt_unwind_return") (call "rt_arena_unwind_to")) (remove))
+    ((fn prologue) stack-guard (add (cjmp "rt_sb_stack_err")) (remove))
+    ((fn prologue) frame-above-i32 (add (tail "rt_sb_stack_err")) (remove))
+    ((fn prologue) sandbox-fuel (add (cjmp "rt_sandbox_fuel_err")) (remove))
+    ((fn loop-header) sandbox-fuel-frameless (add (cjmp "rt_sandbox_fuel_err")) (remove))
+    ((fn loop-header) sandbox-fuel-framed (add (call "rt_sandbox_fuel_err")) (remove))))
+
+;; Runtime names the x86-64 selectors only compare and never emit as an edge: the syscall name table, the `nogc` /
+;; `nhr` whitelists, the noreturn-label predicate, the stack-guard matcher, name-prefix tests and the JIT-only init.
+(def xav-x64-lower-edge-non-edges () -> list
+  '("rt_sigaction" "rt_err_" "rt_arena_" "rt_fatal_str" "rt_prim_oob_val" "rt_map_get_str_range" "rt_ffi_memset"
+    "rt_equal_bool" "rt_b_recv_stash_put" "rt_b_map_has_sym_raw" "rt_b_map_has_raw" "rt_b_map_has"
+    "rt_b_map_get_sym_raw" "rt_b_map_get_raw" "rt_b_map_get" "rt_b_fx_sub" "rt_b_fx_mul" "rt_b_fx_mod" "rt_b_fx_div"
+    "rt_b_fx_add" "rt_b_equal" "rt_w1d_strbuf_writable" "rt_w2s_jit_init_freeze" "rt_sha1_blocks_shani"))
+
+;; RW data words the lowering reads RIP-relative (CPU feature flags): data references, never code-item edges.
+(def xav-x64-lower-edge-data-syms () -> list
+  '("rt_has_fsgsbase" "rt_has_avx2_fma" "rt_has_f16c"))
+
+;; True for a well-formed edge `(KIND CALLEE)` of the lowering edge table.
+(def- xav-x64-edge-ok-p (e) -> bool
+  (and (pairp e) (fx= (xav-list-len e) 2) (stringp (nth 1 e))
+       (or (eq (car e) 'call) (eq (car e) 'tail) (eq (car e) 'cjmp) (eq (car e) 'addr))))
+
+;; True when every element of `es` is a well-formed edge.
+(def- xav-x64-edges-ok-p (es) -> bool
+  (cond ((null es) t) ((xav-x64-edge-ok-p (car es)) (xav-x64-edges-ok-p (cdr es))) (t nil)))
+
+;; First malformed row of the lowering edge table as a diagnostic, or "" when every row is well formed.
+(def xav-x64-lower-edges-err ((rows list)) -> str
+  (if (null rows)
+    ""
+    (let ((r (car rows)))
+      (if (and (pairp r) (fx= (xav-list-len r) 4) (or (stringp (nth 0 r)) (pairp (nth 0 r))) (symbolp (nth 1 r))
+               (pairp (nth 2 r)) (eq (car (nth 2 r)) 'add) (xav-x64-edges-ok-p (cdr (nth 2 r)))
+               (pairp (nth 3 r)) (eq (car (nth 3 r)) 'remove) (xav-x64-edges-ok-p (cdr (nth 3 r)))
+               (or (pairp (cdr (nth 2 r))) (pairp (cdr (nth 3 r)))))
+        (xav-x64-lower-edges-err (cdr rows))
+        (cat "malformed x86-64 lowering edge row: " (str r))))))
+
+;; Callee names of every edge in `es` onto `acc`.
+(def- xav-x64-edge-names (es acc)
+  (if (null es) acc (xav-x64-edge-names (cdr es) (cons (nth 1 (car es)) acc))))
+
+;; Every runtime name the table accounts for (row add / remove callees, non-edges, data symbols), for the static scan.
+(def xav-x64-lower-edge-names ((rows list) acc) -> list
+  (if (null rows)
+    (append acc (xav-x64-lower-edge-non-edges) (xav-x64-lower-edge-data-syms))
+    (xav-x64-lower-edge-names (cdr rows)
+      (xav-x64-edge-names (cdr (nth 2 (car rows))) (xav-x64-edge-names (cdr (nth 3 (car rows))) acc)))))

@@ -226,15 +226,15 @@ export function xarCppSanitizeCommentLoop(s: unknown, i: unknown, n: unknown, se
     } else if (((cc === 63n) && (al_wrap((i + 1n)) < n) && (al_at(s, al_wrap((i + 1n))) === 63n))) {
       return xarCppSanitizeCommentLoop(s, al_wrap((i + 1n)), n, al_wrap((i + 1n)), isBlock, cons("? ", xarCgeFlush(s, seg, i, acc)));
     } else if ((al_truthy(isBlock) &&
-      (cc === 42n) &&
       (al_wrap((i + 1n)) < n) &&
-      (al_at(s, al_wrap((i + 1n))) === 47n))) {
-      return xarCppSanitizeCommentLoop(s, al_wrap((i + 2n)), n, al_wrap((i + 2n)), isBlock, cons("* /", xarCgeFlush(s, seg, i, acc)));
-    } else if ((al_truthy(isBlock) &&
-      (cc === 47n) &&
-      (al_wrap((i + 1n)) < n) &&
-      (al_at(s, al_wrap((i + 1n))) === 42n))) {
-      return xarCppSanitizeCommentLoop(s, al_wrap((i + 2n)), n, al_wrap((i + 2n)), isBlock, cons("/ *", xarCgeFlush(s, seg, i, acc)));
+      al_truthy((() => {
+        const d = al_at(s, al_wrap((i + 1n)));
+        return (
+          (al_bool((cc === 42n)) && al_bool((d === 47n))) ||
+          (al_bool((cc === 47n)) && al_bool((d === 42n)))
+        );
+      })()))) {
+      return xarCppSanitizeCommentLoop(s, al_wrap((i + 1n)), n, al_wrap((i + 1n)), isBlock, cons(" ", xarCgeFlush(s, seg, al_wrap((i + 1n)), acc)));
     } else if (((cc === 226n) &&
       (al_wrap((i + 2n)) < n) &&
       (al_at(s, al_wrap((i + 1n))) === 128n) &&
@@ -470,6 +470,10 @@ export function xarCppHelperNames(): XarStrlist {
     "al_mod",
     "al_shl",
     "al_shr",
+    "al_f64_fma",
+    "al_f32_fma",
+    "al_f16_widen",
+    "al_f16_narrow",
     "al_fx_add",
     "al_fx_sub",
     "al_fx_mul",
@@ -1329,7 +1333,7 @@ export function xarCppMemberPtysLoop(params: unknown, kw: unknown, env: unknown,
   }
 }
 
-/** Canonical C++ overload signature key of an impl member (`name(T1,T2)` with `/* len=N * /` stripped). */
+/** Canonical C++ overload signature key of an impl member (`name(T1,T2)` with `/ * len=N * /` stripped). */
 export function xarCppMemberSigKey(d: unknown, tkey: string, env: unknown, stbl: unknown): string {
   const base = xarCppMethodRaw(tkey, xarImplMemberName(d), stbl);
   const kw = xarEnvKw(env);
@@ -3666,6 +3670,7 @@ export function xarCppRenderBuiltinExpr(expr: unknown, env: unknown, stbl: unkno
       al_bool((!al_truthy(xarCppSpecialHeadP(hn)))) &&
       al_bool((!((xarEnvRmap(env).get(hn) ?? null) === null)))
     )(xarCppRenderUserCall(hn, args, env, stbl)),
+    xarFpxBuiltinP(hn)(xarCppMCall((xarFpxHelper(hn, n, "cpp") + "("), ")", args, env, stbl)),
     (al_equal(hn, "quote"))((pairp(args) ? xarCppRenderQuote(head(args)) : "nullptr")),
     (al_equal(hn, "quasiquote"))((pairp(args) ? ("al_quasiquote(" + xarCppRenderQq(head(args), env, stbl, 1n) + ")") : "nullptr")),
     "al_unquote"(1n, "unquote"),

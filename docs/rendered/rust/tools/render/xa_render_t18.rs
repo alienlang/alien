@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 131 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 143 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -96,8 +96,15 @@ fn xar_t18_variants(vs: Val, owner: Val, index: HashMap<Val, Val>, acc: Val) -> 
     }
 }
 
-/// Keep raw aliases and nominal declarations available before target erasure; a parameterized `data` or `struct`
-/// header `(Box a)` is indexed under its constructor name, so typed matches over its variants keep their fallthrough.
+/// Drop prior declaration keys for a type name when an inner module or generic header shadows it.
+// local
+fn xar_t18_clear_type_keys(acc: HashMap<Val, Val>, name: Symbol) -> HashMap<Val, Val> {
+    let ns = name.to_string();
+    map_del(map_del(map_del(map_del(acc, name), concat("newtype:", ns)), concat("struct:", ns)), concat("data:", ns))
+}
+
+/// Keep raw aliases, newtypes, and nominal declarations available before target erasure; parameterized `data`
+/// and `struct` headers index under their constructor name, while parameterized `type` and `newtype` clear keys.
 // local
 fn xar_t18_aliases(forms: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
     if (!pairp(forms)) {
@@ -106,8 +113,15 @@ fn xar_t18_aliases(forms: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
         let f = head(forms);
         let h = (if pairp(f) { head(f) } else { None });
         let raw = (if pairp(f) { head(tail(f)) } else { None });
-        let name = (if (pairp(raw) && (!(al_eq(h, sym("type")))) && symbolp(head(raw))) { head(raw) } else { raw });
-        xar_t18_aliases(tail(forms), (if (al_eq(h, sym("type")) && symbolp(name)) { map_put(acc, name, nth(2, f)) } else { (if (al_eq(h, sym("data")) && symbolp(name)) { xar_t18_variants(tail(tail(f)), name, acc, None) } else { (if ((al_eq(h, sym("struct")) || al_eq(h, sym("defstruct"))) && symbolp(name)) { map_put(acc, concat("struct:", name.to_string()), true) } else { acc }) }) }))
+        let name = if (pairp(raw) &&
+                (!(al_eq(h, sym("type")))) &&
+                (!(al_eq(h, sym("newtype")))) &&
+                symbolp(head(raw))) {
+            head(raw)
+        } else {
+            raw
+        };
+        xar_t18_aliases(tail(forms), (if (al_eq(h, sym("type")) && symbolp(name) && pairp(tail(tail(f)))) { map_put(xar_t18_clear_type_keys(acc, name), name, nth(2, f)) } else { (if (al_eq(h, sym("type")) && pairp(raw) && symbolp(head(raw))) { xar_t18_clear_type_keys(acc, head(raw)) } else { (if (al_eq(h, sym("newtype")) && symbolp(name) && pairp(tail(tail(f)))) { map_put(xar_t18_clear_type_keys(acc, name), concat("newtype:", name.to_string()), nth(2, f)) } else { (if (al_eq(h, sym("newtype")) && pairp(raw) && symbolp(head(raw))) { xar_t18_clear_type_keys(acc, head(raw)) } else { (if ((al_eq(h, sym("data")) || al_eq(h, sym("deftype"))) && symbolp(name)) { xar_t18_variants(tail(tail(f)), name, xar_t18_clear_type_keys(acc, name), None) } else { (if ((al_eq(h, sym("struct")) || al_eq(h, sym("defstruct"))) && symbolp(name)) { map_put(xar_t18_clear_type_keys(acc, name), concat("struct:", name.to_string()), true) } else { acc }) }) }) }) }) }))
     }
 }
 
@@ -309,6 +323,187 @@ fn xar_t18_record_type(fs: Val, v: Val, aliases: Val, seen: Val, lang: String, c
     }
 }
 
+/// True when a normalized primitive type name is provably disjoint from `str`/`string`/`slice` and `bool`/`boolean`.
+// local
+fn xar_t18_str_disjoint_prim_p(nm: String) -> bool {
+    (
+        (nm == "nil") ||
+        (
+            (nm == "i64") ||
+            (
+                (nm == "fixnum") ||
+                (
+                    (nm == "int") ||
+                    (
+                        (nm == "f64") ||
+                        (
+                            (nm == "float") ||
+                            (
+                                (nm == "f32") ||
+                                (
+                                    (nm == "num") ||
+                                    (
+                                        (nm == "number") ||
+                                        (
+                                            (nm == "sym") ||
+                                            (
+                                                (nm == "symbol") ||
+                                                (
+                                                    (nm == "i64-vec") ||
+                                                    (
+                                                        (nm == "f64-vec") ||
+                                                        (
+                                                            (nm == "f32-vec") ||
+                                                            (
+                                                                (nm == "i32-vec") ||
+                                                                (
+                                                                    (nm == "u8-vec") ||
+                                                                    (
+                                                                        (nm == "map") ||
+                                                                        (
+                                                                            (nm == "vec") ||
+                                                                            (
+                                                                                (nm == "vector") ||
+                                                                                (
+                                                                                    (nm == "pvec") ||
+                                                                                    (
+                                                                                        (nm == "list") ||
+                                                                                        ((nm == "pair") || ((nm == "tuple") || ((nm == "fn") || ((nm == "pid") || (nm == "future")))))
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// True when a compound type head always builds a non-string runtime representation.
+// local
+fn xar_t18_str_disjoint_head_p(hn: String) -> bool {
+    (
+        (hn == "record") ||
+        (
+            (hn == "map") ||
+            (
+                (hn == "vec") ||
+                (
+                    (hn == "vector") ||
+                    (
+                        (hn == "pvec") ||
+                        (
+                            (hn == "list") ||
+                            ((hn == "pair") || ((hn == "tuple") || ((hn == "fn") || ((hn == "pid") || (hn == "future")))))
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Verify every alternative in a union type is provably disjoint from `str`.
+// local
+fn xar_t18_str_disjoint_all_p(ts: Val, aliases: HashMap<Val, Val>, fuel: i64) -> bool {
+    if ts.is_none() {
+        true
+    } else if (!pairp(ts)) {
+        None
+    } else if al_truthy(&(xar_t18_str_disjoint_p(head(ts), aliases, fuel))) {
+        xar_t18_str_disjoint_all_p(tail(ts), aliases, fuel)
+    } else {
+        None
+    }
+}
+
+/// Return `t` only when every runtime value in `raw-ty` provably cannot be a `str`/`string`/`slice`;
+/// fails closed (`nil`) on `str`, `any`, unknown type variables, fuel exhaustion, or unrecognized forms.
+// local
+fn xar_t18_str_disjoint_p(raw_ty: Val, aliases: HashMap<Val, Val>, fuel: i64) -> bool {
+    if (fuel <= 0) {
+        None
+    } else if raw_ty.is_none() {
+        true
+    } else if symbolp(raw_ty) {
+        let ns = raw_ty.to_string();
+        if aliases.contains_key(raw_ty) {
+            xar_t18_str_disjoint_p(aliases.get(raw_ty), aliases, al_wrap((fuel - 1)))
+        } else if aliases.contains_key(concat("newtype:", ns)) {
+            xar_t18_str_disjoint_p(aliases.get(concat("newtype:", ns)), aliases, al_wrap((fuel - 1)))
+        } else if (aliases.contains_key(concat("struct:", ns)) || aliases.contains_key(concat("data:", ns))) {
+            true
+        } else {
+            xar_t18_str_disjoint_prim_p(xar_t18_st_ty_name(raw_ty))
+        }
+    } else if pairp(raw_ty) {
+        let hd = head(raw_ty);
+        if al_eq(hd, sym("quote")) {
+            (pairp(tail(raw_ty)) && (tail(tail(raw_ty)).is_none() && (!stringp(head(tail(raw_ty))))))
+        } else if al_eq(hd, sym("?")) {
+            if pairp(tail(raw_ty)) {
+                if tail(tail(raw_ty)).is_none() {
+                    xar_t18_str_disjoint_p(head(tail(raw_ty)), aliases, al_wrap((fuel - 1)))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else if al_eq(hd, sym("or")) {
+            if pairp(tail(raw_ty)) {
+                xar_t18_str_disjoint_all_p(tail(raw_ty), aliases, al_wrap((fuel - 1)))
+            } else {
+                None
+            }
+        } else if (symbolp(hd) &&
+            (aliases.contains_key(concat("struct:", hd.to_string())) ||
+                aliases.contains_key(concat("data:", hd.to_string())))) {
+            true
+        } else if (symbolp(hd) && al_truthy(&(xar_t18_str_disjoint_head_p(xar_t18_st_ty_name(hd))))) {
+            true
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when expression `v` has a known static type in `aliases` that is provably disjoint from `str`.
+// local
+fn xar_t18_value_str_disjoint_p(v: Val, aliases: HashMap<Val, Val>) -> bool {
+    let raw_ty = xar_t18_value_type(v, aliases);
+    (if (!raw_ty.is_none()) { xar_t18_str_disjoint_p(raw_ty, aliases, 24) } else { None })
+}
+
+/// True when Swift or Kotlin tests `sym`/`symbol` on a value whose static type excludes `str`.
+// local
+fn xar_t18_sk_sym_disjoint_p(ty: Val, v: Val, aliases: HashMap<Val, Val>, lang: String) -> bool {
+    if ((lang == "swift") || (lang == "kotlin")) {
+        if al_truthy(&(xar_str_eq2(xar_t18_st_ty_name(ty), "sym", "symbol"))) {
+            xar_t18_value_str_disjoint_p(v, aliases)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Expand aliases and composite predicates before sending runtime kinds to target emitters.
 // local
 fn xar_t18_type_test(ty: Val, v: Val, aliases: HashMap<Val, Val>, seen: HashMap<Val, Val>, lang: String) -> Val {
@@ -325,7 +520,11 @@ fn xar_t18_type_test(ty: Val, v: Val, aliases: HashMap<Val, Val>, seen: HashMap<
     } else if (symbolp(ty) && aliases.contains_key(concat("struct:", ty.to_string()))) {
         xar_t18_op(sym("__xar_t18_nominal"), vec![ty, v])
     } else if (!pairp(ty)) {
-        xar_t18_kind(ty, v)
+        if al_truthy(&(xar_t18_sk_sym_disjoint_p(ty, v, aliases, lang))) {
+            xar_t18_op(sym("__xar_t18_sym_kind"), vec![v])
+        } else {
+            xar_t18_kind(ty, v)
+        }
     } else if al_eq(head(ty), sym("quote")) {
         xar_t18_equal(v, ty)
     } else if (symbolp(head(ty)) && aliases.contains_key(concat("data:", head(ty).to_string()))) {
@@ -366,6 +565,21 @@ fn xar_t18_narrow(ty: Val, v: Val) -> Val {
     }
 }
 
+/// Narrow a typed-pattern binder, emitting the str-disjoint symbol narrow for Swift and Kotlin only on plain binders.
+// local
+fn xar_t18_narrow_for(pat: Val, ty: Val, v: Val, aliases: HashMap<Val, Val>, lang: String) -> Val {
+    let base = xar_t18_base_type(ty, aliases, 24);
+    if (symbolp(pat) &&
+        (!pat.is_none()) &&
+        (!(al_eq(pat, true))) &&
+        (!(al_eq(pat, sym("_")))) &&
+        al_truthy(&(xar_t18_sk_sym_disjoint_p(base, v, aliases, lang)))) {
+        xar_t18_op(sym("__xar_t18_sym_as"), vec![v])
+    } else {
+        xar_t18_narrow(ty, v)
+    }
+}
+
 /// Match records and types recursively; each plan carries a pure test and ordered bindings.
 // local
 fn xar_t18_plan(p: Val, v: Val, aliases: Val, lang: String) -> Val {
@@ -386,7 +600,7 @@ fn xar_t18_plan(p: Val, v: Val, aliases: Val, lang: String) -> Val {
             panic!("{}", concat("Match error: type pattern expects (: pattern type), got ", format_sexp(p)));
         } else {
             let ty = nth(2, p);
-            let sub = xar_t18_plan(head(tail(p)), xar_t18_narrow(ty, v), aliases, lang);
+            let sub = xar_t18_plan(head(tail(p)), xar_t18_narrow_for(head(tail(p)), ty, v, aliases, lang), aliases, lang);
             vec![
                 xar_t18_all(vec![xar_t18_type_test(ty, v, aliases, HashMap::new(), lang), al_at(sub, 0)]),
                 al_at(sub, 1)
@@ -533,13 +747,24 @@ fn xar_t18_field_type_union(ts: Val, key: Val, index: HashMap<Val, Val>, hit: Va
     }
 }
 
-/// Recover the raw type of the scrutinee or a nested record projection.
+/// Recover the raw type of the scrutinee, a narrowed/nonnil wrapper, or a nested record projection.
 // local
 fn xar_t18_value_type(v: Val, index: HashMap<Val, Val>) -> Val {
     if symbolp(v) {
         index.get(concat("value:", v.to_string()))
     } else if (pairp(v) && al_eq(head(v), sym("__xar_t18_map_get"))) {
         xar_t18_field_type(xar_t18_value_type(head(tail(v)), index), head(tail(nth(2, v))), index)
+    } else if (pairp(v) && al_eq(head(v), sym("__xar_t18_nonnil"))) {
+        let inner = xar_t18_value_type(head(tail(v)), index);
+        if inner.is_none() {
+            None
+        } else {
+            xar_t18_nonnil_type(inner, index)
+        }
+    } else if (pairp(v) && al_eq(head(v), sym("__xar_t18_as"))) {
+        head(tail(v))
+    } else if (pairp(v) && al_eq(head(v), sym("__xar_t18_sym_as"))) {
+        sym("sym")
     } else {
         None
     }
@@ -1102,36 +1327,129 @@ fn xar_t18_walk_list(xs: Val, index: HashMap<Val, Val>, used: HashMap<Val, Val>,
     }
 }
 
-/// Only the expression side of a let binder may contain a Wave-T18 call.
+/// Only the expression side of a let binder may contain a Wave-T18 call; thread sequential types for let*.
 // local
-fn xar_t18_walk_bindings(bs: Val, index: HashMap<Val, Val>, used: HashMap<Val, Val>, lang: String) -> Val {
+fn xar_t18_walk_bindings(bs: Val, index: HashMap<Val, Val>, used: HashMap<Val, Val>, lang: String, sequential: Val) -> Val {
     if (!pairp(bs)) {
         bs
     } else {
-        cons(
-            if pairp(head(bs)) {
-                cons(caar(bs), xar_t18_walk_list(tail(head(bs)), index, used, lang))
-            } else {
-                head(bs)
-            },
-            xar_t18_walk_bindings(tail(bs), index, used, lang)
-        )
+        let b = head(bs);
+        let wb = (if pairp(b) { cons(head(b), xar_t18_walk_list(tail(b), index, used, lang)) } else { b });
+        let next = (if al_truthy(&(sequential)) { xar_t18_let_types(vec![b], index, index, true) } else { index });
+        cons(wb, xar_t18_walk_bindings(tail(bs), next, used, lang, sequential))
     }
 }
 
-/// The clause head is a pattern, not an expression; only guard and body are walked here.
+/// Clear outer type declarations shadowed by a generic function, trait, or parameterized impl's type parameters.
 // local
-fn xar_t18_walk_clauses(cs: Val, index: HashMap<Val, Val>, used: HashMap<Val, Val>, lang: String) -> Val {
+fn xar_t18_clear_tparams(tps: Val, index: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if ((!pairp(tps)) || al_eq(head(tps), sym(":where"))) {
+        index
+    } else {
+        let tp = head(tps);
+        let tn = (if pairp(tp) { head(tp) } else { tp });
+        xar_t18_clear_tparams(tail(tps), if (symbolp(tn) && (!tn.is_none()) && (!(al_truthy(&(string_eq_at(tn.to_string(), 0, "!")))))) {
+            xar_t18_clear_type_keys(index, tn)
+        } else {
+            index
+        })
+    }
+}
+
+/// Clear outer value-type bindings shadowed by a list of match sub-patterns, including dotted tails.
+// local
+fn xar_t18_clear_pat_list(ps: Val, index: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if ps.is_none() {
+        index
+    } else if pairp(ps) {
+        xar_t18_clear_pat_list(tail(ps), xar_t18_clear_pat_binders(head(ps), index))
+    } else {
+        xar_t18_clear_pat_binders(ps, index)
+    }
+}
+
+/// Clear outer value-type bindings shadowed by `(record ...)` pattern fields (puns, required, and optional).
+// local
+fn xar_t18_clear_rec_binders(fs: Val, index: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if (!pairp(fs)) {
+        index
+    } else {
+        let f = head(fs);
+        xar_t18_clear_rec_binders(tail(fs), (if al_eq(f, sym("&open")) { index } else { (if (symbolp(f) && (f.to_string().len() > 1) && al_truthy(&(string_eq_at(f.to_string(), 0, ":")))) { xar_t18_clear_pat_binders(string_to_symbol((&f.to_string()[1..f.to_string().len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)), index) } else { (if pairp(f) { {
+            let n = xar_proper_list_len(f);
+            let k = head(f);
+            let ks = (if symbolp(k) { k.to_string() } else { "" });
+            let opt = (pairp(tail(f)) && al_eq(head(tail(f)), sym(":opt")));
+            if ((n == 1) && (ks.len() > 1) && al_truthy(&(string_eq_at(ks, 0, ":")))) {
+                xar_t18_clear_pat_binders(string_to_symbol((&ks[1..ks.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)), index)
+            } else if (al_truthy(&(opt)) && pairp(tail(tail(f)))) {
+                xar_t18_clear_pat_binders(nth(2, f), index)
+            } else if ((!al_truthy(&(opt))) && pairp(tail(f))) {
+                xar_t18_clear_pat_binders(head(tail(f)), index)
+            } else {
+                index
+            }
+        } } else { index }) }) }))
+    }
+}
+
+/// Clear outer value-type bindings shadowed by any variable binder introduced in match pattern `pat`.
+// local
+fn xar_t18_clear_pat_binders(pat: Val, index: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if (pat.is_none() || al_eq(pat, true) || numberp(pat) || f64p(pat) || stringp(pat)) {
+        index
+    } else if symbolp(pat) {
+        let s = pat.to_string();
+        if ((s == "_") ||
+            (s == "else") ||
+            (s == "nil") ||
+            (s == "t") ||
+            (s == "&rest") ||
+            (s == "&open") ||
+            al_truthy(&(string_eq_at(s, 0, ":")))) {
+            index
+        } else {
+            map_put(index, concat("value:", s), None)
+        }
+    } else if (!pairp(pat)) {
+        index
+    } else if symbolp(head(pat)) {
+        let h = head(pat);
+        if (al_eq(h, sym("quote")) || al_eq(h, sym("quasiquote"))) {
+            index
+        } else if al_eq(h, sym(":")) {
+            if pairp(tail(pat)) {
+                xar_t18_clear_pat_binders(head(tail(pat)), index)
+            } else {
+                index
+            }
+        } else if al_eq(h, sym("record")) {
+            xar_t18_clear_rec_binders(tail(pat), index)
+        } else {
+            xar_t18_clear_pat_list(tail(pat), index)
+        }
+    } else {
+        xar_t18_clear_pat_list(pat, index)
+    }
+}
+
+/// Walk match/case/recv-match clauses; clear pattern binders before guard/body except for datum `case`.
+// local
+fn xar_t18_walk_clauses(cs: Val, index: HashMap<Val, Val>, used: HashMap<Val, Val>, lang: String, bind_p: bool) -> Val {
     if (!pairp(cs)) {
         cs
     } else {
+        let c = head(cs);
         cons(
-            if pairp(head(cs)) {
-                cons(caar(cs), xar_t18_walk_list(tail(head(cs)), index, used, lang))
+            if pairp(c) {
+                {
+                    let inner = (if al_truthy(&(bind_p)) { xar_t18_clear_pat_binders(head(c), index) } else { index });
+                    cons(head(c), xar_t18_walk_list(tail(c), inner, used, lang))
+                }
             } else {
-                head(cs)
+                c
             },
-            xar_t18_walk_clauses(tail(cs), index, used, lang)
+            xar_t18_walk_clauses(tail(cs), index, used, lang, bind_p)
         )
     }
 }
@@ -1181,12 +1499,25 @@ fn xar_t18_walk(e: Val, index: HashMap<Val, Val>, used: HashMap<Val, Val>, lang:
             xar_t18_check_thread(tail(tail(e)));
             xar_t18_walk_list(e, index, used, lang)
         } else if al_eq(h, sym("recv-match")) {
-            cons(h, xar_t18_walk_clauses(tail(e), index, used, lang))
-        } else if (al_eq(h, sym("match")) || al_eq(h, sym("case"))) {
-            xar_t18_list2(h, xar_t18_walk(head(tail(e)), index, used, lang), xar_t18_walk_clauses(tail(tail(e)), index, used, lang))
+            cons(h, xar_t18_walk_clauses(tail(e), index, used, lang, true))
+        } else if al_eq(h, sym("match")) {
+            xar_t18_list2(h, xar_t18_walk(head(tail(e)), index, used, lang), xar_t18_walk_clauses(tail(tail(e)), index, used, lang, true))
+        } else if al_eq(h, sym("case")) {
+            xar_t18_list2(h, xar_t18_walk(head(tail(e)), index, used, lang), xar_t18_walk_clauses(tail(tail(e)), index, used, lang, None))
         } else if al_eq(h, sym("module")) {
             let inside = xar_t18_aliases(tail(tail(e)), index);
             xar_t18_list2(h, head(tail(e)), xar_t18_walk_list(tail(tail(e)), inside, used, lang))
+        } else if al_eq(h, sym("impl")) {
+            if al_truthy(&(xar_t15_param_impl_p(e))) {
+                let scoped = xar_t18_clear_tparams(xar_impl_cons(e), index);
+                xar_t18_list3(h, head(tail(e)), nth(2, e), xar_t18_walk_list(tail(tail(tail(e))), scoped, used, lang))
+            } else {
+                xar_t18_list2(h, head(tail(e)), xar_t18_walk_list(tail(tail(e)), index, used, lang))
+            }
+        } else if al_eq(h, sym("trait")) {
+            let hdr = head(tail(e));
+            let scoped = (if pairp(hdr) { xar_t18_clear_tparams(tail(hdr), index) } else { index });
+            xar_t18_list2(h, hdr, xar_t18_walk_list(tail(tail(e)), scoped, used, lang))
         } else if (al_eq(h, sym("type")) ||
             al_eq(h, sym("struct")) ||
             al_eq(h, sym("defstruct")) ||
@@ -1200,15 +1531,17 @@ fn xar_t18_walk(e: Val, index: HashMap<Val, Val>, used: HashMap<Val, Val>, lang:
             al_eq(h, sym("defun")) ||
             al_eq(h, sym("defun-local")) ||
             al_eq(h, sym("defmacro"))) {
+            let hdr = head(tail(e));
             let params = nth(2, e);
-            xar_t18_list3(h, head(tail(e)), params, xar_t18_walk_list(tail(tail(tail(e))), xar_t18_parameters(params, index), used, lang))
+            let scoped = (if pairp(hdr) { xar_t18_clear_tparams(tail(hdr), index) } else { index });
+            xar_t18_list3(h, hdr, params, xar_t18_walk_list(tail(tail(tail(e))), xar_t18_parameters(params, scoped), used, lang))
         } else if al_eq(h, sym("lambda")) {
             xar_t18_list2(h, head(tail(e)), xar_t18_walk_list(tail(tail(e)), xar_t18_parameters(head(tail(e)), index), used, lang))
         } else if (al_eq(h, sym("let")) || al_eq(h, sym("let*")) || al_eq(h, sym("par-let"))) {
             let bs = head(tail(e));
             let star = al_eq(h, sym("let*"));
             let inner = xar_t18_let_types(bs, index, index, star);
-            xar_t18_list2(h, xar_t18_walk_bindings(bs, index, used, lang), xar_t18_walk_list(tail(tail(e)), inner, used, lang))
+            xar_t18_list2(h, xar_t18_walk_bindings(bs, index, used, lang, star), xar_t18_walk_list(tail(tail(e)), inner, used, lang))
         } else if (al_eq(h, sym("mv-let")) || al_eq(h, sym("bind"))) {
             xar_t18_list3(h, head(tail(e)), xar_t18_walk(nth(2, e), index, used, lang), xar_t18_walk_list(tail(tail(tail(e))), xar_t18_parameters(head(tail(e)), index), used, lang))
         } else {
@@ -1238,6 +1571,8 @@ pub fn xar_t18_marker_p(e: Val) -> bool {
             let h = head(e);
             if (al_eq(h, sym("__xar_t18_kind")) ||
                     al_eq(h, sym("__xar_t18_as")) ||
+                    al_eq(h, sym("__xar_t18_sym_kind")) ||
+                    al_eq(h, sym("__xar_t18_sym_as")) ||
                     al_eq(h, sym("__xar_t18_map_has")) ||
                     al_eq(h, sym("__xar_t18_map_get")) ||
                     al_eq(h, sym("__xar_t18_map_get_req")) ||
@@ -1265,10 +1600,13 @@ pub fn xar_t18_predicate_p(e: Val) -> bool {
         (
             al_eq(head(e), sym("__xar_t18_kind")) ||
             (
-                al_eq(head(e), sym("__xar_t18_map_has")) ||
+                al_eq(head(e), sym("__xar_t18_sym_kind")) ||
                 (
-                    al_eq(head(e), sym("__xar_t18_nominal")) ||
-                    (al_eq(head(e), sym("__xar_t18_equal")) || al_eq(head(e), sym("__xar_t18_exact")))
+                    al_eq(head(e), sym("__xar_t18_map_has")) ||
+                    (
+                        al_eq(head(e), sym("__xar_t18_nominal")) ||
+                        (al_eq(head(e), sym("__xar_t18_equal")) || al_eq(head(e), sym("__xar_t18_exact")))
+                    )
                 )
             )
         )
@@ -2133,6 +2471,12 @@ fn xar_t18_st_sw_expr(expr: Val, env: Val, stbl: Val) -> String {
         xar_t18_st_sw_kind(head(tail(expr)), xar_t18_render_operand(nth(2, expr), env, stbl, "swift"), env, stbl)
     } else if al_eq(h, sym("__xar_t18_as")) {
         xar_t18_st_sw_as(head(tail(expr)), xar_t18_render_operand(nth(2, expr), env, stbl, "swift"), env, stbl)
+    } else if al_eq(h, sym("__xar_t18_sym_kind")) {
+        let v = xar_t18_render_operand(head(tail(expr)), env, stbl, "swift");
+        concat("({ (_ x: Any?) -> Bool in guard let v = x else { return false }; ", "if v is String { return true }; if let b = v as? Bool { return b }; return false }(", v, "))")
+    } else if al_eq(h, sym("__xar_t18_sym_as")) {
+        let v = xar_t18_render_operand(head(tail(expr)), env, stbl, "swift");
+        concat("({ (_ x: Any?) -> String in if let s = x as? String { return s }; ", "if let b = x as? Bool, b { return \"t\" }; fatalError(\"Match narrow failed\") }(", v, "))")
     } else if al_eq(h, sym("__xar_t18_map_has")) {
         let m = xar_t18_render_operand(head(tail(expr)), env, stbl, "swift");
         let k = xar_t18_render_operand(nth(2, expr), env, stbl, "swift");
@@ -2227,6 +2571,12 @@ fn xar_t18_st_kt_expr(expr: Val, env: Val, stbl: Val) -> String {
         xar_t18_st_kt_kind(head(tail(expr)), xar_t18_render_operand(nth(2, expr), env, stbl, "kotlin"), env, stbl)
     } else if al_eq(h, sym("__xar_t18_as")) {
         xar_t18_st_kt_as(head(tail(expr)), xar_t18_render_operand(nth(2, expr), env, stbl, "kotlin"), env, stbl)
+    } else if al_eq(h, sym("__xar_t18_sym_kind")) {
+        let v = xar_t18_render_operand(head(tail(expr)), env, stbl, "kotlin");
+        concat("((", v, " as Any?).let { _x -> _x is String || _x == true })")
+    } else if al_eq(h, sym("__xar_t18_sym_as")) {
+        let v = xar_t18_render_operand(head(tail(expr)), env, stbl, "kotlin");
+        concat("((", v, " as Any?).let { _x -> when (_x) { is String -> _x; true -> \"t\"; else -> _x as String } })")
     } else if al_eq(h, sym("__xar_t18_map_has")) {
         let m = xar_t18_render_operand(head(tail(expr)), env, stbl, "kotlin");
         let k = xar_t18_render_operand(nth(2, expr), env, stbl, "kotlin");

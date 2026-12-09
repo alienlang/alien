@@ -1,0 +1,140 @@
+{
+  "benchmark": "msl_gpt_oss_120b_mxfp4_oss",
+  "meta": {
+    "gpu": "NVIDIA A100-SXM4-80GB",
+    "model": "OpenAI GPT-OSS-120B MXFP4 (36 layers, D=2880, 128 experts top-4, 201088 vocab)",
+    "checkpoint": "real pretrained 61 GB OCP MXFP4 (E2M1 + UE8M0 block-32) safetensors",
+    "kv_dtype": "bf16",
+    "trials_per_cell": 3,
+    "alien_weight_storage": "native packed MXFP4 in HBM (~61 GiB) with zero-smem SIMT prmt+fma.rn.bf16x2 grouped decode MoE PTX and SMEM mma.sync Tensor-Core grouped prefill MoE PTX",
+    "pytorch_weight_storage": "PyTorch 2.6.0+cu124 + Triton 3.2.0: packed MXFP4 in HBM (~61 GiB; 240 GB BF16 cannot fit in 80 GB), fused QKV cuBLAS BF16 + fused Triton residual-add+RMSNorm + Triton FA2/Split-KV sink-attention + graph-safe grouped Triton tl.dot MXFP4 MoE (zero .tolist(), zero Python expert loops, B>=8 grouped decode + BLOCK_N=128 prefill) + static torch.cuda.CUDAGraph() decode",
+    "alien_load_ms": 18347.5231,
+    "pytorch_load_ms": 26457.5782,
+    "alien_resident_vram_gib": 61.6679,
+    "pytorch_resident_vram_gib": 61.5234,
+    "alien_active_handles": 0,
+    "alien_live_graphs": 0,
+    "script_sha256": {
+      "bench/ml/bench_msl_gpt_oss_120b_mxfp4_oss.aln": "e0704bf9d0b36a7ce3a0140b1d361c13038bafa8f9a366b7301466c03ce8fde9",
+      "bench/ml/bench_msl_gpt_oss_120b_mxfp4_oss.py": "48efa9ccc36ffcd448851b8003efbaaedadd5b6e0b3a78294532fd67e5322122",
+      "tests/ml/m15_msl_gpt_oss_120b_mxfp4_oss_parity_test.aln": "f9537372a4f913028b3340c3e8443ec9e827e9402c7988058d6f37c5d6c7c82a"
+    }
+  },
+  "parity": {
+    "vocab_size": 201088,
+    "alien_greedy_token": 200005,
+    "pytorch_greedy_token": 200005,
+    "exact_greedy_token_match": true,
+    "logit_head256_cosine": 0.999333,
+    "logit_stride1024_cosine": 0.999187,
+    "alien_logits_l2": 1849.2141,
+    "pytorch_logits_l2": 1845.9671,
+    "alien_generated_text": "<|channel|>analysis<|message|>The capital is Canberra. Provide short sentence.<|end|><|start|>assistant<|channel|>final<|message|>The capital of Australia is Canberra.<|return|>",
+    "pytorch_generated_text": "<|channel|>analysis<|message|>The answer: Canberra.<|end|><|start|>assistant<|channel|>final<|message|>Canberra is the capital of Australia.<|return|>",
+    "exact_generated_text_match": false
+  },
+  "results": {
+    "gptoss_120b_decode_b1_ctx1024": {
+      "alien_ml": {
+        "kv_gib": 0.0545,
+        "ms_per_step": 8.9937,
+        "peak_vram_gib": 61.8769,
+        "reps_ms": [
+          8.9965,
+          8.9937,
+          8.9923
+        ],
+        "tok_per_s": 111.1889
+      },
+      "pytorch": {
+        "ms_per_step": 12.6724,
+        "reps_ms": [
+          13.5435,
+          12.669,
+          12.6724
+        ],
+        "tok_per_s": 78.9117,
+        "peak_vram_gib": 61.5937
+      },
+      "speedup_vs_pt": 1.409
+    },
+    "gptoss_120b_decode_b8_ctx1024": {
+      "alien_ml": {
+        "kv_gib": 0.434,
+        "ms_per_step": 23.5542,
+        "peak_vram_gib": 62.3339,
+        "reps_ms": [
+          23.5654,
+          23.5542,
+          23.5479
+        ],
+        "tok_per_s": 339.6422
+      },
+      "pytorch": {
+        "ms_per_step": 38.992,
+        "reps_ms": [
+          40.695,
+          38.9871,
+          38.992
+        ],
+        "tok_per_s": 205.1703,
+        "peak_vram_gib": 62.1249
+      },
+      "speedup_vs_pt": 1.6554
+    },
+    "gptoss_120b_decode_b32_ctx1024": {
+      "alien_ml": {
+        "kv_gib": 1.7314,
+        "ms_per_step": 66.1674,
+        "peak_vram_gib": 63.6113,
+        "reps_ms": [
+          66.0375,
+          66.1674,
+          66.1877
+        ],
+        "tok_per_s": 483.6218
+      },
+      "pytorch": {
+        "ms_per_step": 74.3438,
+        "reps_ms": [
+          74.5355,
+          74.3438,
+          74.3113
+        ],
+        "tok_per_s": 430.4327,
+        "peak_vram_gib": 63.371
+      },
+      "speedup_vs_pt": 1.1236
+    },
+    "gptoss_120b_prefill_s512": {
+      "alien_ml": {
+        "ms_per_step": 195.7877,
+        "peak_vram_gib": 61.8749,
+        "reps_ms": [
+          196.1043,
+          195.7877,
+          195.7309
+        ],
+        "tok_per_s": 2615.0775
+      },
+      "pytorch": {
+        "ms_per_step": 231.8452,
+        "reps_ms": [
+          231.8452,
+          232.1151,
+          231.1545
+        ],
+        "tok_per_s": 2208.3701,
+        "peak_vram_gib": 61.6816
+      },
+      "speedup_vs_pt": 1.1842
+    }
+  },
+  "summary": {
+    "cells_total": 4,
+    "alien_wins": 4,
+    "geomean_speedup": 1.3273,
+    "min_speedup": 1.1236,
+    "max_speedup": 1.6554
+  }
+}

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 132 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 138 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -62,13 +62,26 @@ pub fn xa_trdyn_unref(ty: Val) -> Val {
     }
 }
 
-/// Trait of a dyn nominal name: the text after `" dyn:"` up to an optional `|` binding suffix.
+/// Trait of a dyn nominal name (`xa-trdyn-nom-name` inverted): after `" dyn:"`, a `|<len>:` prefix gives the trait's
+/// byte length; otherwise the trait runs up to an optional `|(...)` binding suffix (a plain trait name holds no `|(`,
+/// and a binding list always starts with `(`).
 pub fn xa_trdyn_name_trait(nm: Val) -> Val {
-    let bar = string_find(nm, "|", 5);
-    if (bar < 0) {
-        (&nm[5..nm.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    if ((nm.len() > 6) && (al_at(nm, 5) == 124)) {
+        let c = string_find(nm, ":", 6);
+        let n = (if (c > 6) { xa_tr_k_num(nm, 6, c, 0) } else { -1 });
+        let e = (c + (1 + n));
+        if ((n < 0) || (e > nm.len())) {
+            (&nm[5..nm.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        } else {
+            (&nm[(c + 1)..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        }
     } else {
-        (&nm[5..bar] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        let bar = string_find(nm, "|(", 5);
+        if (bar < 0) {
+            (&nm[5..nm.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        } else {
+            (&nm[5..bar] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        }
     }
 }
 
@@ -183,9 +196,22 @@ pub fn xa_trdyn_ins_bind(b: Val, xs: Val, acc: Val) -> Val {
     }
 }
 
-/// Nominal struct name of a parsed spec.
+/// Nominal struct name of a parsed spec, injective in (trait, bindings): `" dyn:<trait><bindings-key>"` for a plain
+/// trait name, else `" dyn:|<len>:<trait><bindings-key>"`. A trait name may hold any bytes, so without the length
+/// prefix trait `|tt\|(("a" . i64))|` spelled the nominal of `(dyn (TT (= (A) i64)))` and one dyn type packed or
+/// dispatched as the other. The two forms never overlap: only the prefixed one has a `|` right after `" dyn:"`.
 pub fn xa_trdyn_nom_name(tlow: Val, binds: Val) -> Val {
-    concat(" dyn:", concat(tlow, xa_trdyn_binds_key(binds)))
+    if al_truthy(&(xa_trdyn_plain_trait_p(tlow))) {
+        concat(" dyn:", concat(tlow, xa_trdyn_binds_key(binds)))
+    } else {
+        concat(" dyn:|", concat(xa_tr_klen(tlow), xa_trdyn_binds_key(binds)))
+    }
+}
+
+/// Tests whether a trait name keeps the readable nominal spelling `xa-trdyn-name-trait` splits back at the first
+/// `|(`: non-empty, not `|`-led and holding no `|(` (`a|b` qualifies, `a|(b` does not).
+pub fn xa_trdyn_plain_trait_p(tlow: Val) -> Val {
+    ((tlow.len() > 0) && ((!(al_at(tlow, 0) == 124)) && (string_find(tlow, "|(", 0) < 0)))
 }
 
 /// The nominal type of a struct name at effect arguments (rendered sets, or bare variable symbols).
@@ -485,6 +511,8 @@ pub fn xa_trdyn_collect(stk: Val, acc: Val, ctx: Val) -> Val {
         xa_trdyn_collect(tail(stk), acc, ctx)
     } else if al_truthy(&(xa_trdyn_head_p(head(stk), "quote"))) {
         xa_trdyn_collect(tail(stk), acc, ctx)
+    } else if al_truthy(&(xa_trdyn_qq_form_p(head(stk)))) {
+        xa_trdyn_collect(xa_trdyn_qq_holes(head(stk), tail(stk)), acc, ctx)
     } else if al_truthy(&(xa_trdyn_dyn_ty_p(head(stk), ctx))) {
         xa_trdyn_collect(tail(stk), cons(nth(1, head(stk)), acc), ctx)
     } else if al_truthy(&(xa_trdyn_pack_form_p(head(stk)))) {
@@ -537,6 +565,21 @@ pub fn xa_trdyn_pack_form_p(x: Val) -> Val {
     } else {
         None
     }
+}
+
+/// Tests whether a form is a one-operand `quasiquote` template: its body is data, and only its depth-0 `,` and `,@`
+/// holes are code, so a macro emitting `(pack-dyn Trait ,e)` names no trait of the unit that defines the macro.
+pub fn xa_trdyn_qq_form_p(x: Val) -> Val {
+    if al_truthy(&(xa_trdyn_head_p(x, "quasiquote"))) {
+        (pairp(tail(x)) && tail(tail(x)).is_none())
+    } else {
+        None
+    }
+}
+
+/// Pushes the depth-0 hole expressions of a `quasiquote` template onto a walk stack (the template itself is data).
+pub fn xa_trdyn_qq_holes(x: Val, rest: Val) -> Val {
+    xa_append_fast(xa_chk_push_qq_unq_raw(vec![cons(nth(1, x), 0)], None), rest)
 }
 
 /// Pushes the elements of a list onto a walk stack (a list's tail is never itself treated as a form, so
@@ -704,12 +747,14 @@ pub fn xa_trdyn_method_fty(ent: Val, selft: Val, binds: Val, ctx: Val, sigma: Va
 }
 
 /// Rewrites every `(dyn spec)` of a form to its nominal type and every `(pack-dyn spec e)` to
-/// `(pack-dyn <nominal> e)`, quoted data excluded.
+/// `(pack-dyn <nominal> e)`, quoted data and quasiquote templates (outside their holes) excluded.
 pub fn xa_trdyn_rw(x: Val, ctx: Val) -> Val {
     if pairp(x).is_none() {
         x
     } else if al_truthy(&(xa_trdyn_head_p(x, "quote"))) {
         x
+    } else if al_truthy(&(xa_trdyn_qq_form_p(x))) {
+        vec![head(x), xa_trdyn_rw_qq(nth(1, x), 0, ctx)]
     } else if al_truthy(&(xa_trdyn_dyn_ty_p(x, ctx))) {
         xa_trdyn_spec_type(nth(1, x), ctx)
     } else if al_truthy(&(xa_trdyn_pack_form_p(x))) {
@@ -731,6 +776,46 @@ pub fn xa_trdyn_rw_elems(xs: Val, ctx: Val, acc: Val) -> Val {
 /// Indirection keeping `xa-trdyn-rw` free of non-tail direct self-recursion.
 pub fn xa_trdyn_rw1(x: Val, ctx: Val) -> Val {
     xa_trdyn_rw(x, ctx)
+}
+
+/// Rebuilds a quasiquote template at nesting `depth`, rewriting only its depth-0 `,` / `,@` holes as code; nested
+/// templates step the depth exactly as `xa-chk-push-qq-unq-raw` does, and `__xa_vec_lit` elements stay elements.
+pub fn xa_trdyn_rw_qq(x: Val, depth: Val, ctx: Val) -> Val {
+    if pairp(x).is_none() {
+        x
+    } else if ((al_truthy(&(xa_trdyn_head_p(x, "unquote"))) ||
+            al_truthy(&(xa_trdyn_head_p(x, "unquote-splicing")))) &&
+        pairp(tail(x)) &&
+        tail(tail(x)).is_none()) {
+        vec![
+            head(x),
+            if (depth == 0) {
+                xa_trdyn_rw1(nth(1, x), ctx)
+            } else {
+                xa_trdyn_rw_qq1(nth(1, x), (depth - 1), ctx)
+            }
+        ]
+    } else if al_truthy(&(xa_trdyn_qq_form_p(x))) {
+        vec![head(x), xa_trdyn_rw_qq1(nth(1, x), (depth + 1), ctx)]
+    } else if al_truthy(&(xa_trdyn_head_p(x, "__xa_vec_lit"))) {
+        cons(head(x), xa_trdyn_rw_qq_elems(tail(x), depth, ctx, None))
+    } else {
+        cons(xa_trdyn_rw_qq1(head(x), depth, ctx), xa_trdyn_rw_qq1(tail(x), depth, ctx))
+    }
+}
+
+/// Rebuilds each element of a quasiquoted `__xa_vec_lit` element list, keeping a dotted tail as written.
+pub fn xa_trdyn_rw_qq_elems(xs: Val, depth: Val, ctx: Val, acc: Val) -> Val {
+    if pairp(xs) {
+        xa_trdyn_rw_qq_elems(tail(xs), depth, ctx, cons(xa_trdyn_rw_qq1(head(xs), depth, ctx), acc))
+    } else {
+        xa_rev_prepend(acc, xs)
+    }
+}
+
+/// Indirection keeping `xa-trdyn-rw-qq` free of non-tail direct self-recursion.
+pub fn xa_trdyn_rw_qq1(x: Val, depth: Val, ctx: Val) -> Val {
+    xa_trdyn_rw_qq(x, depth, ctx)
 }
 
 /// Pass A entry (Section 4.2): checks object safety for every trait a dyn type or pack-dyn names, prepends one
@@ -982,11 +1067,7 @@ pub fn xa_trdyn_chk_pack_binds(binds: Val, tlow: Val, c: Val, tdisp: Val, cshow:
         true
     } else {
         let ident = xa_tr_ty_ident(c);
-        let ab = if ident.is_none() {
-            None
-        } else {
-            xa_avl_get(concat("ab:", concat(tlow, concat("|", ident))), ctx)
-        };
+        let ab = (if ident.is_none() { None } else { xa_avl_get(concat("ab:", xa_tr_k2(tlow, ident)), ctx) });
         let hit0 = (if ab.is_none() { None } else { xa_trdyn_bind_of(head(head(binds)), tail(ab)) });
         let hit = (if al_truthy(&(hit0)) { hit0 } else { xa_trdyn_proj_bind(head(head(binds)), c, ctx) });
         let want = tail(head(binds));
@@ -1031,9 +1112,17 @@ pub fn xa_trdyn_proj_bind(aname: Val, c: Val, ctx: Val) -> Val {
     }
 }
 
-/// Name of the thunk serving one slot of a pack of receiver type `c`.
-pub fn xa_trdyn_thunk_name(tlow: Val, comp: Val, m: Val) -> Val {
-    concat("__xat_dyn_", concat(xa_tr_zenc(tlow), concat("_", concat(xa_tr_zenc(comp), concat("_", xa_tr_zenc(xa_tr_base_name(m)))))))
+/// Name of the thunk serving slot method `m` of trait `tlow` in a pack of receiver component `comp` into nominal `nm`.
+/// The thunk's first parameter has the nominal's type, so the name keys on it: the plain nominal of `tlow` keeps
+/// `__xat_dyn_<t>_<c>_<m>`, and any other one (a subtrait's, or one binding associated types) is prefixed as
+/// `__xat_dyn__<nominal>_<t>_<c>_<m>`. z-encoded components hold no `_` and are never empty, so the forms never meet.
+pub fn xa_trdyn_thunk_name(nm: Val, tlow: Val, comp: Val, m: Val) -> Val {
+    let tail_2 = concat(xa_tr_zenc(tlow), concat("_", concat(xa_tr_zenc(comp), concat("_", xa_tr_zenc(xa_tr_base_name(m))))));
+    if (nm == xa_trdyn_nom_name(tlow, None)) {
+        concat("__xat_dyn_", tail_2)
+    } else {
+        concat("__xat_dyn__", concat(xa_tr_zenc((&nm[5..nm.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)), concat("_", tail_2)))
+    }
 }
 
 /// Typed thunk parameters `((p1 A1) ...)`.
@@ -1045,15 +1134,29 @@ pub fn xa_trdyn_thunk_ps(tys: Val, i: Val, acc: Val) -> Val {
     }
 }
 
-/// Builds (once per unit) and rewrites the thunk of one slot: a private `def-` taking the dyn value and the
-/// method's other parameters, declaring only the method's own effects under the receiver's impl, and calling the
-/// receiver's impl through a `__xa_dynself` read of slot 1. Returns `(name . state)`.
+/// Builds (once per unit and nominal) and rewrites the thunk of one slot: a private `def-` taking the dyn value and
+/// the method's other parameters, declaring only the method's own effects under the receiver's impl, and calling the
+/// receiver's impl through a `__xa_dynself` read of slot 1. A receiver the naming contract cannot spell (`xa-tr-ty-comp`
+/// nil) is refused with `xa-tr-rw-bmethod`'s diagnostic instead of reaching the name encoder. `dth:<name>` records the
+/// canonical key (`xa-tr-ty-key`) of the receiver the thunk was built for: two receivers whose components meet (a `_`
+/// join, or a printed-form argument against a type name) would otherwise share one thunk, which calls the first
+/// receiver's impl on the second one's value, so a different key fails closed as in `xa-tr-enqueue`. Returns
+/// `(name . state)`.
 pub fn xa_trdyn_thunk(ent: Val, c: Val, dt: Val, nm: Val, binds: Val, ctx: Val, st: Val) -> Val {
     let comp = xa_trmp_tuple_comp(vec![c], None);
-    let name = xa_trdyn_thunk_name(head(ent), comp, nth(0, tail(ent)));
+    let _c = if comp.is_none() {
+        panic!("{}", concat("Type error: type ", concat(xa_tr_ty_show(xa_trdyn_unmark(c)), concat(" cannot instantiate trait ", xa_tr_trait_disp(head(ent), ctx)))))
+    } else {
+        true
+    };
+    let name = xa_trdyn_thunk_name(nm, head(ent), comp, nth(0, tail(ent)));
     let key = concat("dth:", name);
-    if al_truthy(&(xa_sb_has_p(key, nth(0, st)))) {
+    let okey = xa_tr_ty_key(c);
+    let prev = xa_avl_get(key, nth(0, st));
+    if ((!prev.is_none()) && (tail(prev) == okey)) {
         cons(name, st)
+    } else if (!prev.is_none()) {
+        panic!("{}", concat("Impl error: pack-dyn receivers ", concat(tail(prev), concat(" and ", concat(okey, concat(" both generate ", concat(name, "; rename one so the generated names stay distinct")))))));
     } else {
         let trec = xa_trmp_trec(head(ent), ctx);
         let sigma = xa_tref_mk_sigma(xa_tref_trec_eps(trec), xa_tref_inst_effs(head(ent), vec![c], ctx, 0), None);
@@ -1085,7 +1188,7 @@ pub fn xa_trdyn_thunk(ent: Val, c: Val, dt: Val, nm: Val, binds: Val, ctx: Val, 
                 xa_avl_put(
                     " ?dynths",
                     cons(nth(0, r), (if old.is_none() { None } else { tail(old) })),
-                    xa_avl_put(key, true, s0)
+                    xa_avl_put(key, okey, s0)
                 ),
                 nth(1, nth(1, r)),
                 nth(2, nth(1, r))
@@ -1184,7 +1287,7 @@ pub fn xa_trdyn_free_impls_p(tls: Val, head_2: Val, ctx: Val) -> Val {
     if tls.is_none() {
         true
     } else {
-        let pr = xa_avl_get(concat("p:", concat(head(tls), concat("|", head_2))), ctx);
+        let pr = xa_avl_get(concat("p:", xa_tr_k2(head(tls), head_2)), ctx);
         if al_truthy(&(pr)) {
             if al_truthy(&(xa_trdyn_cps_free_p(nth(0, tail(pr))))) {
                 xa_trdyn_free_impls_p(tail(tls), head_2, ctx)
@@ -1267,7 +1370,7 @@ pub fn xa_trdyn_disp_ty(dty: Val, tlow: Val, tps: Val, ctx: Val) -> Val {
             xa_tr_abs_p(tps).is_none() &&
             al_truthy(&(xa_tr_ty_open_p(dty, tps))) &&
             (!xa_tr_ty_head(dty).is_none())) {
-        xa_avl_get(concat("p:", concat(tlow, concat("|", xa_tr_ty_head(dty)))), ctx)
+        xa_avl_get(concat("p:", xa_tr_k2(tlow, xa_tr_ty_head(dty))), ctx)
     } else {
         None
     };

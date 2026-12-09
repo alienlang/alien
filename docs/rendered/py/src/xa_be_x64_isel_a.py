@@ -382,7 +382,7 @@ def xa_be_x64_entry_param_split(params, gidx, fidx, eidx, loc_map, vmap, live_m,
         targs = xa_air_ra_tgt_args(target)
         tfp = xa_air_ra_tgt_fp(target)
         if al_truthy(fp_or_simd):
-            if (fidx < 8):
+            if al_truthy(xa_air_int_fp_arg_reg_p(None, fidx)):
                 return xa_be_x64_entry_param_split(tail(params), gidx, al_wrap((fidx + 1)), eidx, loc_map, vmap, live_m, target, (reg_pairs if (loc is None) else cons(cons(loc, nth(fidx, tfp)), reg_pairs)), extras)
             else:
                 next_eidx = al_wrap((eidx + (2 if al_truthy(simd_p) else 1)))
@@ -482,19 +482,22 @@ def xa_be_x64_clo_self_pairs(vids, loc_map, live_m, acc):
 
 # Resolve and emit cycle-free entry parameter and r10 closure-self copies plus overflow arg loads.
 def xa_be_x64_emit_entry_params(air_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, st):
-    params = xa_air_fn_params(air_fn)
-    live_m = xa_be_x64_fr_live_m(fr)
-    sp = xa_be_x64_entry_param_split(params, 0, 0, 0, loc_map, vmap, live_m, target, None, None)
-    clo_pairs = xa_be_x64_clo_self_pairs(clo_self_vids, loc_map, live_m, None)
-    reg_pairs = xa_append_fast(nth(0, sp), clo_pairs)
-    extras = nth(1, sp)
-    has_extra_p = nth(2, sp)
-    movs = (None if (reg_pairs is None) else xa_be_x64_resolve_parcopy_fr(reg_pairs, fr))
-    if (pairp(movs) and al_eq(head(movs), sym("err"))):
-        raise RuntimeError(("Entry parcopy error: " + nth(1, movs)))
+    if al_truthy(xa_air_int_fn_v2_p(air_fn)):
+        return xa_be_x64_emit_entry_params_v2(air_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, st)
     else:
-        st1 = xa_be_x64_emit_parcopy_movs(movs, fr, st)
-        return xa_be_x64_load_extra_params(has_extra_p, extras, fr, st1)
+        params = xa_air_fn_params(air_fn)
+        live_m = xa_be_x64_fr_live_m(fr)
+        sp = xa_be_x64_entry_param_split(params, 0, 0, 0, loc_map, vmap, live_m, target, None, None)
+        clo_pairs = xa_be_x64_clo_self_pairs(clo_self_vids, loc_map, live_m, None)
+        reg_pairs = xa_append_fast(nth(0, sp), clo_pairs)
+        extras = nth(1, sp)
+        has_extra_p = nth(2, sp)
+        movs = (None if (reg_pairs is None) else xa_be_x64_resolve_parcopy_fr(reg_pairs, fr))
+        if (pairp(movs) and al_eq(head(movs), sym("err"))):
+            raise RuntimeError(("Entry parcopy error: " + nth(1, movs)))
+        else:
+            st1 = xa_be_x64_emit_parcopy_movs(movs, fr, st)
+            return xa_be_x64_load_extra_params(has_extra_p, extras, fr, st1)
 
 # Map immediate multipliers 3, 5, and 9 to LEA SIB scale shifts (1, 2, 3) for single-cycle multiply.
 def xa_be_x64_mul_lea_sc(imm):
@@ -1062,13 +1065,24 @@ def xa_be_x64_wrap_reg_width(reg, wty, signed_p, st):
 
 # Lower signed/unsigned division and remainder with explicit zero-divisor trap (rt_div_zero)
 # and signed INT64_MIN / -1 overflow guard so x86-64 idiv never raises #DE.
-def xa_be_x64_emit_divrem(opstr, d0_ty, dst_xloc, op_a, op_b, loc_map, vmap, fr, data_map, st):
+# Signed/unsigned div/rem (`l.sdiv`/`l.udiv`/`l.srem`/`l.urem`) with div-by-zero trap (skipped when `(attr nz t)`),
+# 32-bit `div r32` fast path when `(attr u32 t)` proves operands in `[0, 2^32-1]`, and INT64_MIN/-1 guard
+# (skipped when numerator is a known non-INT64_MIN immediate).
+def xa_be_x64_emit_divrem(opstr, d0_ty, dst_xloc, op_a, op_b, attrs, loc_map, vmap, fr, data_map, st):
     signed_p = (al_equal(opstr, "l.sdiv") or al_equal(opstr, "l.srem"))
     rem_p = (al_equal(opstr, "l.srem") or al_equal(opstr, "l.urem"))
+    nz_p = xa_be_x64_attr_flag_p(attrs, "nz")
     wty = str(d0_ty)
-    lz_r = xa_be_x64_new_lbl(".Ldivz_", st)
-    ldivz = head(lz_r)
-    st1 = (
+    u32_p = (
+        (
+            (xa_be_x64_attr_flag_p(attrs, "u32") if al_equal(wty, "i64") else None)
+            if (not al_truthy(rem_p))
+            else None
+        )
+        if (not al_truthy(signed_p))
+        else None
+    )
+    st0 = (
         lambda __th_1:
             (
                 lambda __th_2:
@@ -1076,67 +1090,36 @@ def xa_be_x64_emit_divrem(opstr, d0_ty, dst_xloc, op_a, op_b, loc_map, vmap, fr,
                         lambda __th_3:
                             (
                                 lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            (
-                                                lambda __th_6:
-                                                    (
-                                                        lambda __th_7:
-                                                            (
-                                                                lambda __th_8:
-                                                                    xa_be_x64_emit_trap_call_cold("rt_div_zero", fr, __th_8)
-                                                            )(xa_be_x64_emit_cold([0, ldivz], __th_7))
-                                                    )(xa_be_x64_emit([5, "e", ldivz], __th_6))
-                                            )(xa_be_x64_emit([28, 11, 11], __th_5))
-                                    )(xa_be_x64_wrap_reg_width(0, wty, signed_p, __th_4))
+                                    xa_be_x64_wrap_reg_width(0, wty, signed_p, __th_4)
                             )(xa_be_x64_wrap_reg_width(11, wty, signed_p, __th_3))
                     )(xa_be_x64_load_op_gpr(op_a, 0, loc_map, vmap, fr, None, data_map, __th_2))
             )(xa_be_x64_load_op_gpr(op_b, 11, loc_map, vmap, fr, None, data_map, __th_1))
-    )(tail(lz_r))
-    if al_truthy(signed_p):
-        l1 = xa_be_x64_new_lbl(".Ldivok_", st1)
-        lok = head(l1)
-        l2 = xa_be_x64_new_lbl(".Ldivdn_", tail(l1))
-        ldn = head(l2)
-        res_r = (2 if al_truthy(rem_p) else 0)
-        st2 = (
-            lambda __th_1:
+    )(st)
+    st1 = (
+        st0
+        if al_truthy(nz_p)
+        else (
+            lambda lz_r:
                 (
-                    lambda __th_2:
+                    lambda ldivz:
                         (
-                            lambda __th_3:
+                            lambda __th_1:
                                 (
-                                    lambda __th_4:
+                                    lambda __th_2:
                                         (
-                                            lambda __th_5:
+                                            lambda __th_3:
                                                 (
-                                                    lambda __th_6:
-                                                        (
-                                                            lambda __th_7:
-                                                                (
-                                                                    lambda __th_8:
-                                                                        (
-                                                                            lambda __th_9:
-                                                                                (
-                                                                                    lambda __th_10:
-                                                                                        (
-                                                                                            lambda __th_11:
-                                                                                                (
-                                                                                                    lambda __th_12:
-                                                                                                        xa_be_x64_wrap_reg_width(res_r, wty, signed_p, __th_12)
-                                                                                                )(xa_be_x64_emit([0, ldn], __th_11))
-                                                                                        )(xa_be_x64_emit([66, 11], __th_10))
-                                                                                )(xa_be_x64_emit([52], __th_9))
-                                                                        )(xa_be_x64_emit([0, lok], __th_8))
-                                                                )(xa_be_x64_emit([7, ldn], __th_7))
-                                                        )(xa_be_x64_emit([4, res_r, (0 if al_truthy(rem_p) else -9223372036854775808)], __th_6))
-                                                )(xa_be_x64_emit([5, "ne", lok], __th_5))
-                                        )(xa_be_x64_emit([22, 0, 2], __th_4))
-                                )(xa_be_x64_emit([4, 2, -9223372036854775808], __th_3))
-                        )(xa_be_x64_emit([5, "ne", lok], __th_2))
-                )(xa_be_x64_emit([10, 11, -1], __th_1))
-        )(tail(l2))
-        return xa_be_x64_store_gpr(dst_xloc, res_r, st2)
+                                                    lambda __th_4:
+                                                        xa_be_x64_emit_trap_call_cold("rt_div_zero", fr, __th_4)
+                                                )(xa_be_x64_emit_cold([0, ldivz], __th_3))
+                                        )(xa_be_x64_emit([5, "e", ldivz], __th_2))
+                                )(xa_be_x64_emit([28, 11, 11], __th_1))
+                        )(tail(lz_r))
+                )(head(lz_r))
+        )(xa_be_x64_new_lbl(".Ldivz_", st0))
+    )
+    if al_truthy(signed_p):
+        return xa_be_x64_emit_divrem_signed(rem_p, wty, dst_xloc, op_a, st1)
     else:
         res_r = (2 if al_truthy(rem_p) else 0)
         st2 = (
@@ -1146,8 +1129,8 @@ def xa_be_x64_emit_divrem(opstr, d0_ty, dst_xloc, op_a, op_b, loc_map, vmap, fr,
                         (
                             lambda __th_3:
                                 xa_be_x64_wrap_reg_width(res_r, wty, True, __th_3)
-                        )(xa_be_x64_emit([65, 11], __th_2))
-                )(xa_be_x64_emit([27, 2, 2], __th_1))
+                        )(xa_be_x64_emit([(238 if al_truthy(u32_p) else 65), 11], __th_2))
+                )(xa_be_x64_emit([163, 2, 2], __th_1))
         )(st1)
         return xa_be_x64_store_gpr(dst_xloc, res_r, st2)
 
@@ -2385,18 +2368,12 @@ def xa_be_x64_emit_csp_restores_in(cold_p, saves, fr, st):
 # (the RA save plan at `ipos`) are stored before its argument setup and reloaded after its results are received.
 def xa_be_x64_lower_inst_op_c(ins, ipos, air_fn, ctx, st, opstr, c0, c2, args, dsts, data_map, loc_map, vmap, fr, valtbl, has_d0, d0, d0_ty, d0_xloc):
     saves = xa_be_x64_csp_saves(ctx, ipos)
-    return xa_be_x64_emit_csp_restores_in(None, saves, fr, xa_be_x64_lower_call_op(
-        ins,
-        ctx,
-        xa_be_x64_emit_csp_saves_in(None, saves, fr, st),
-        opstr,
-        args,
-        dsts,
-        data_map,
-        loc_map,
-        vmap,
-        fr,
-        valtbl
+    st0 = xa_be_x64_emit_csp_saves_in(None, saves, fr, st)
+    return xa_be_x64_emit_csp_restores_in(None, saves, fr, (
+        xa_be_x64_lower_abi_call(ins, ctx, st0, args, dsts, data_map, loc_map, vmap, fr, valtbl)
+        if ((al_equal(opstr, "call") or al_equal(opstr, "call.u")) and
+            (not (xa_air_int_abi_attr(ins) is None)))
+        else xa_be_x64_lower_call_op(ins, ctx, st0, opstr, args, dsts, data_map, loc_map, vmap, fr, valtbl)
     ))
 
 # Store a newly allocated object's 64-bit header word at `[r-dst + 0]`, using an immediate store when it fits in i32.
@@ -2979,7 +2956,7 @@ def xa_be_x64_split_call_args(args, gidx, fidx, eidx, vmap, valtbl, loc_map, reg
         targs = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"]
         tfp = ["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7"]
         if al_truthy(fp_or_simd):
-            if (fidx < 8):
+            if al_truthy(xa_air_int_fp_arg_reg_p(None, fidx)):
                 dst_reg = nth(fidx, tfp)
                 if al_eq(tag, sym("var")):
                     loc0 = loc_map.get(xa_air_ra_vmap_get(vmap, xa_air_v_op_arg1(op)))

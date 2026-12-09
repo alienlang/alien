@@ -420,11 +420,59 @@ export function xaoPureOpP(sym_2: unknown): unknown {
     {
       return true;
     }
+    case sym("u8-vec-u16-at"):
+    {
+      return true;
+    }
+    case sym("u8-vec-u32-at"):
+    {
+      return true;
+    }
+    case sym("u8-vec-u56-at"):
+    {
+      return true;
+    }
+    case sym("u8-vec-set-u16"):
+    {
+      return true;
+    }
+    case sym("u8-vec-set-u32"):
+    {
+      return true;
+    }
+    case sym("u8-vec-set-u56"):
+    {
+      return true;
+    }
+    case sym("u8-vec-copy"):
+    {
+      return true;
+    }
+    case sym("u8-vec-fill"):
+    {
+      return true;
+    }
     case sym("u8-vec-find"):
     {
       return true;
     }
     case sym("u8-vec-sum"):
+    {
+      return true;
+    }
+    case sym("crc32-ieee-str"):
+    {
+      return true;
+    }
+    case sym("crc32-ieee-u8-vec"):
+    {
+      return true;
+    }
+    case sym("adler32-update"):
+    {
+      return true;
+    }
+    case sym("adler32-combine"):
     {
       return true;
     }

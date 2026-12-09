@@ -73,13 +73,15 @@
          (r (sh/exec-cmd (list cc flag src "-o" out) "")))
     (and (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list out) "") 0) 0))))
 
-;; Picks the sanitizer compiler: ALIEN_ML_SAN_CC, else the first of clang / gcc on PATH whose ASan and
-;; TSan runtimes link; "" when none does.
+;; Picks the sanitizer compiler: ALIEN_ML_SAN_CC, ALIEN_SANITIZER_CC, else the first of clang / gcc on PATH whose
+;; ASan and TSan runtimes link; "" when none does.
 (def- find-san-cc ((tmp str)) -> str (!fs !fs-ro !exec !try)
   (let* ((env-cc (sh/getenv "ALIEN_ML_SAN_CC"))
+         (env-san (sh/getenv "ALIEN_SANITIZER_CC"))
          (cands (append (if (and (stringp env-cc) (fx> (len env-cc) 0)) (list env-cc) nil)
-                        (append (let ((c (sh/which "clang"))) (if (null c) nil (list c)))
-                                (let ((g (sh/which "gcc"))) (if (null g) nil (list g)))))))
+                        (append (if (and (stringp env-san) (fx> (len env-san) 0)) (list env-san) nil)
+                                (append (let ((c (sh/which "clang"))) (if (null c) nil (list c)))
+                                        (let ((g (sh/which "gcc"))) (if (null g) nil (list g))))))))
     (first-san-cc cands tmp)))
 
 ;; Returns the first candidate that links both ASan+UBSan and TSan programs.
@@ -886,6 +888,8 @@ CUresult mock_impl_cuMemFree_v2(CUdeviceptr dptr);
 CUresult mock_impl_cuMemcpyHtoD_v2(CUdeviceptr dst, const void *src, size_t n);
 CUresult mock_impl_cuMemcpyDtoH_v2(void *dst, CUdeviceptr src, size_t n);
 CUresult mock_impl_cuStreamSynchronize(CUstream stream);
+CUresult mock_impl_cuMemHostAlloc(void **pp, size_t bytesize, unsigned int Flags);
+CUresult mock_impl_cuMemFreeHost(void *p);
 
 CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev);
 CUresult cuDevicePrimaryCtxRelease(CUdevice dev);
@@ -898,6 +902,8 @@ CUresult cuMemFree_v2(CUdeviceptr dptr);
 CUresult cuMemcpyHtoD_v2(CUdeviceptr dst, const void *src, size_t n);
 CUresult cuMemcpyDtoH_v2(void *dst, CUdeviceptr src, size_t n);
 CUresult cuStreamSynchronize(CUstream stream);
+CUresult cuMemHostAlloc(void **pp, size_t bytesize, unsigned int Flags);
+CUresult cuMemFreeHost(void *p);
 long alien_mock_unbound_calls(void);
 long alien_mock_foreign_calls(void);
 void alien_mock_fail_ctx_set(int n);
@@ -988,13 +994,21 @@ CUresult cuMemcpyDtoH_v2(void *dst, CUdeviceptr src, size_t n) {
 CUresult cuStreamSynchronize(CUstream stream) {
     return shim_bound() ? mock_impl_cuStreamSynchronize(stream) : 201;
 }
+
+CUresult cuMemHostAlloc(void **pp, size_t bytesize, unsigned int Flags) {
+    return shim_bound() ? mock_impl_cuMemHostAlloc(pp, bytesize, Flags) : 201;
+}
+
+CUresult cuMemFreeHost(void *p) {
+    return shim_bound() ? mock_impl_cuMemFreeHost(p) : 201;
+}
 ")
 
 ;; Entry points of mock_libcuda.c that the shim wraps; the mock is compiled with each renamed mock_impl_*.
 (def- cuda-shim-renames () -> (list str)
   (rename-flags (list "cuDevicePrimaryCtxRetain" "cuDevicePrimaryCtxRelease" "cuDevicePrimaryCtxRelease_v2"
                       "cuCtxSetCurrent" "cuMemAlloc_v2" "cuMemFree_v2" "cuMemcpyHtoD_v2" "cuMemcpyDtoH_v2"
-                      "cuStreamSynchronize")
+                      "cuStreamSynchronize" "cuMemHostAlloc" "cuMemFreeHost")
                 nil))
 
 ;; Maps each function name f to "-Df=mock_impl_f".
@@ -1008,7 +1022,7 @@ CUresult cuStreamSynchronize(CUstream stream) {
          (shim-o (sh/path-join tmp "cuda_ctx_shim.o"))
          (so (sh/path-join tmp "libcuda_ctxmock.so"))
          (_w (write-file shim-c (cuda-shim-src)))
-         (r1 (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-fPIC" "-Iext/ml")
+         (r1 (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-fPIC" "-Iext/ml" "-DALIEN_ML_MOCK_WITH_HOST_ALLOC")
                                   (append (cuda-shim-renames) (list "-c" "ext/ml/mock_libcuda.c" "-o" mock-o))) ""))
          (r2 (if (fx= (at r1 0) 0)
                (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror" "-Iext/ml" "-c" shim-c "-o" shim-o) "")
@@ -1054,6 +1068,17 @@ CUresult cuStreamSynchronize(CUstream stream) {
                l (sh/path-join tmp "selftest_asan"))
           (job "selftest TSan" san-cc (list "-O1" "-g" "-march=native")
                (list "-fsanitize=thread" "-DALIEN_ML_RT_FFI_SELFTEST") l (sh/path-join tmp "selftest_tsan")))))
+
+;; Compiles the focused native FFI regression with the shared library built by this suite.
+(def- run-native-ffi-driver ((tmp str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((exe (sh/path-join tmp "ml_ffi_native_driver"))
+         (cr (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--file" "tests/ml/fixtures/ml_ffi_native_driver.aln"
+                               "--link-exe" exe "--link-lib" "alien_ml_rt" "--link-dir" tmp) "")))
+    (if (not (fx= (at cr 0) 0))
+      (progn (relay "  [FFI build] " (cat (at cr 1) (at cr 2))) 1)
+      (let ((r (sh/exec-timeout 60 (list (cons "LD_LIBRARY_PATH" tmp)) (list exe) "")))
+        (relay "  " (cat (at r 1) (at r 2)))
+        (if (and (fx= (at r 0) 0) (s/contains (at r 1) "ML_FFI_NATIVE_OK")) 0 1)))))
 
 ;; Compiles and runs the Alien driver against the daemon and the library twice: the default build (with the
 ;; benchmark and its speedup gate) and an -O1 --gc-size 65536 build (everything but the benchmark).
@@ -1156,7 +1181,8 @@ CUresult cuStreamSynchronize(CUstream stream) {
          (rt-bin (if (and (stringp env-rt) (fx> (len env-rt) 0)) env-rt (ok "build daemon" (rt/rt-build-daemon "." nil))))
          (rt-abs (sh/abs-path rt-bin))
          (scale-env (sh/getenv "ALIEN_ML_FFI_BENCH_SCALE"))
-         (drv-bad (run-driver tmp (if (stringp rt-abs) rt-abs rt-bin) (if (stringp scale-env) scale-env "1")))
+         (drv-bad (fx+ (run-native-ffi-driver tmp)
+                       (run-driver tmp (if (stringp rt-abs) rt-abs rt-bin) (if (stringp scale-env) scale-env "1"))))
          (py (run-bridge tmp lib))
          (total (fx+ st-bad (fx+ drv-bad (car py)))))
     (print (cat "[SUMMARY] builds ok, self-tests failed=" (str st-bad) ", driver failed=" (str drv-bad)

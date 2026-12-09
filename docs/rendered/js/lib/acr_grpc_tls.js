@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 32 fns, 3 structs | 21 effectful]
+// [Alien pure view (js) | 34 fns, 3 structs | 21 effectful]
 // effects: spawn=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -75,14 +75,17 @@ function acr_grpc_tls__grpcSend(to, msg) {
   return (vecp(r) && al_eq(al_at(r, 0n), sym("ok")));
 }
 
-/** A single TLS application direction; each actor owns only its own record keys and sequence. */
+/** A single TLS application direction; each actor owns its non-moving SecretSlots (zero GC key copies) and sequence. */
 class AcrGrpcTls__GrpcTlsDir {
-  constructor(secret, key, iv, seqHi, seqLo) {
+  constructor(secret, key, iv, seqHi, seqLo, cipher, keySlot, secSlot) {
     this.secret = secret;
     this.key = key;
     this.iv = iv;
     this.seqHi = seqHi;
     this.seqLo = seqLo;
+    this.cipher = cipher;
+    this.keySlot = keySlot;
+    this.secSlot = secSlot;
     Object.freeze(this);
   }
 }
@@ -128,11 +131,34 @@ function acr_grpc_tls__tlsDirCountGe(d, n) {
   );
 }
 
+/** Effective key-length tag of a direction for RFC 8446 5.5 record budgets. */
+// local
+/** @param {AcrGrpcTls__GrpcTlsDir} d @returns {bigint} */
+function acr_grpc_tls__tlsDirKlen(d) {
+  if ((acr_grpc_tls__grpctlsdirKeySlot(d) > 0n)) {
+    return tpq.tlsSlotKlenTag(acr_grpc_tls__grpctlsdirCipher(d));
+  } else {
+    return al_len(acr_grpc_tls__grpctlsdirKey(d));
+  }
+}
+
+/** Wipe a direction's SecretSlots deterministically on actor exit/teardown. */
+// local
+/** @param {AcrGrpcTls__GrpcTlsDir} d @returns {boolean} */
+function acr_grpc_tls__tlsDirWipeBang(d) {
+  return tpq.tlsSlotWipeAllBang(
+    acr_grpc_tls__grpctlsdirKeySlot(d),
+    acr_grpc_tls__grpctlsdirSecSlot(d),
+    0n,
+    0n
+  );
+}
+
 /** The next record of a sending direction must be a KeyUpdate (RFC 8446 5.5 budget of tls/acr-tls-record-limit). */
 // local
 /** @param {AcrGrpcTls__GrpcTlsDir} d @returns {boolean} */
 function acr_grpc_tls__tlsDirTxFull(d) {
-  return acr_grpc_tls__tlsDirCountGe(d, al_wrap((tls.acrTlsRecordLimit(al_len(acr_grpc_tls__grpctlsdirKey(d)), null) - 1n)));
+  return acr_grpc_tls__tlsDirCountGe(d, al_wrap((tls.acrTlsRecordLimit(acr_grpc_tls__tlsDirKlen(d), null) - 1n)));
 }
 
 /** Advance after exactly one successfully authenticated or transmitted record. */
@@ -149,24 +175,48 @@ function acr_grpc_tls__tlsDirNext(d) {
   }
 }
 
-/**
- * KeyUpdate installs the next traffic secret (under the suite hash of the direction's key) and restarts this
- * direction at sequence zero.
- */
+/** KeyUpdate installs the next traffic secret directly SecretSlot -> SecretSlot (wiping old slots) and restarts at seq 0. */
 /** @param {AcrGrpcTls__GrpcTlsDir} d @returns {AcrGrpcTls__GrpcTlsDir} */
 function acr_grpc_tls__tlsDirRotate(d) {
-  const nx = tpq.tlsNextTraffic(acr_grpc_tls__grpctlsdirSecret(d), acr_grpc_tls__grpctlsdirKey(d));
-  return acr_grpc_tls__makeGrpctlsdir(al_at(nx, 0n), al_at(nx, 1n), al_at(nx, 2n), 0n, 0n);
+  if ((acr_grpc_tls__grpctlsdirSecSlot(d) > 0n)) {
+    const nx = tpq.tlsSlotNextTraffic(
+      acr_grpc_tls__grpctlsdirCipher(d),
+      acr_grpc_tls__grpctlsdirSecSlot(d),
+      acr_grpc_tls__grpctlsdirKeySlot(d)
+    );
+    return acr_grpc_tls__makeGrpctlsdir(
+      "",
+      "",
+      al_at(nx, 2n),
+      0n,
+      0n,
+      acr_grpc_tls__grpctlsdirCipher(d),
+      al_at(nx, 1n),
+      al_at(nx, 0n)
+    );
+  } else {
+    const nx = tpq.tlsNextTraffic(acr_grpc_tls__grpctlsdirSecret(d), acr_grpc_tls__grpctlsdirKey(d));
+    return acr_grpc_tls__makeGrpctlsdir(
+      al_at(nx, 0n),
+      al_at(nx, 1n),
+      al_at(nx, 2n),
+      0n,
+      0n,
+      acr_grpc_tls__grpctlsdirCipher(d),
+      0n,
+      0n
+    );
+  }
 }
 
-/** XOR the TLS static IV and padded sequence number, both exactly twelve bytes. */
+/** XOR the TLS static IV and padded sequence number into sb without secret-indexed table lookups. */
 // local
-/** @param {string} iv @param {string} seq @param {bigint} i @param {readonly string[]} acc @returns {string} */
-function acr_grpc_tls__tlsNonceXor(iv, seq, i, acc) {
-  if ((i < 0n)) {
-    return bytesConcat(acc);
+/** @param {string} iv @param {string} seq @param {bigint} i @param {Strbuf} sb @unique sb: !strbuf @returns {string} */
+function acr_grpc_tls__tlsNonceXor(iv, seq, i, sb) {
+  if ((i >= 12n)) {
+    return strbufToStr(sb);
   } else {
-    return acr_grpc_tls__tlsNonceXor(iv, seq, al_wrap((i - 1n)), cons(bytesByte((al_at(iv, i) ^ al_at(seq, i))), acc));
+    return acr_grpc_tls__tlsNonceXor(iv, seq, al_wrap((i + 1n)), strbufPushByteBang(sb, (al_at(iv, i) ^ al_at(seq, i))));
   }
 }
 
@@ -174,21 +224,31 @@ function acr_grpc_tls__tlsNonceXor(iv, seq, i, acc) {
 // local
 /** @param {AcrGrpcTls__GrpcTlsDir} d @returns {string} */
 function acr_grpc_tls__tlsDirNonce(d) {
-  return acr_grpc_tls__tlsNonceXor(acr_grpc_tls__grpctlsdirIv(d), (gc.u32Be(0n) + gc.u32Be(acr_grpc_tls__grpctlsdirSeqHi(d)) + gc.u32Be(acr_grpc_tls__grpctlsdirSeqLo(d))), 11n, null);
+  return acr_grpc_tls__tlsNonceXor(acr_grpc_tls__grpctlsdirIv(d), (gc.u32Be(0n) + gc.u32Be(acr_grpc_tls__grpctlsdirSeqHi(d)) + gc.u32Be(acr_grpc_tls__grpctlsdirSeqLo(d))), 0n, strbufNew(12n));
 }
 
-/** Encrypt one TLSInnerPlaintext using the negotiated cipher's key and the exact outer header as AAD. */
+/** Encrypt one TLSInnerPlaintext using the negotiated cipher's SecretSlot (or legacy key) and outer header as AAD. */
 /** @param {bigint} fd @param {AcrGrpcTls__GrpcTlsDir} d @param {bigint} typ @param {string} body @param {bigint} until @caps !io @returns {boolean} */
 function acr_grpc_tls__tlsRecordWrite(fd, d, typ, body, until) {
   if (((!al_truthy(acr_grpc_tls__tlsDirLive(d))) ||
-    al_truthy(acr_grpc_tls__tlsDirCountGe(d, tls.acrTlsRecordLimit(al_len(acr_grpc_tls__grpctlsdirKey(d)), null))))) {
+    al_truthy(acr_grpc_tls__tlsDirCountGe(d, tls.acrTlsRecordLimit(acr_grpc_tls__tlsDirKlen(d), null))))) {
     return null;
   } else {
-    const key = acr_grpc_tls__grpctlsdirKey(d);
     const nonce = acr_grpc_tls__tlsDirNonce(d);
     const header = (bytesByte(23n) + gc.u16Be(771n) + gc.u16Be(al_wrap((al_len(body) + 17n))));
     const inner = (body + bytesByte(typ));
-    const wire = (header + tpq.tlsRecordSeal(key, nonce, header, inner));
+    const ct = (
+      (acr_grpc_tls__grpctlsdirKeySlot(d) > 0n)
+        ? tpq.tlsSlotSeal(
+          acr_grpc_tls__grpctlsdirCipher(d),
+          acr_grpc_tls__grpctlsdirKeySlot(d),
+          nonce,
+          header,
+          inner
+        )
+        : tpq.tlsRecordSeal(acr_grpc_tls__grpctlsdirKey(d), nonce, header, inner)
+    );
+    const wire = (header + ct);
     const left = acr_grpc_tls__tlsLeft(until);
     return (al_bool((!(left === 0n))) && al_equal(net.acrTcpWriteOpt(fd, wire, left), al_len(wire)));
   }
@@ -274,7 +334,7 @@ function acr_grpc_tls__tlsInner(s, i) {
 function acr_grpc_tls__tlsRecordRead(fd, d, raw, until) {
   const buf = (
     (al_truthy(acr_grpc_tls__tlsDirLive(d)) &&
-      (!(al_truthy(acr_grpc_tls__tlsDirCountGe(d, tls.acrTlsRecordLimit(al_len(acr_grpc_tls__grpctlsdirKey(d)), true))))))
+      (!(al_truthy(acr_grpc_tls__tlsDirCountGe(d, tls.acrTlsRecordLimit(acr_grpc_tls__tlsDirKlen(d), true))))))
       ? acr_grpc_tls__tlsFill(fd, raw, 5n, until)
       : null
   );
@@ -292,9 +352,18 @@ function acr_grpc_tls__tlsRecordRead(fd, d, raw, until) {
     } else {
       const header = al_sub(all, 0n, 5n);
       const wire = al_sub(all, 5n, al_wrap((5n + n)));
-      const key = acr_grpc_tls__grpctlsdirKey(d);
       const nonce = acr_grpc_tls__tlsDirNonce(d);
-      const inner = tpq.tlsRecordOpen(key, nonce, header, wire);
+      const inner = (
+        (acr_grpc_tls__grpctlsdirKeySlot(d) > 0n)
+          ? tpq.tlsSlotOpen(
+            acr_grpc_tls__grpctlsdirCipher(d),
+            acr_grpc_tls__grpctlsdirKeySlot(d),
+            nonce,
+            header,
+            wire
+          )
+          : tpq.tlsRecordOpen(acr_grpc_tls__grpctlsdirKey(d), nonce, header, wire)
+      );
       const rec = ((inner === null) ? null : acr_grpc_tls__tlsInner(inner, al_wrap((al_len(inner) - 1n))));
       if ((rec === null)) {
         return null;
@@ -489,11 +558,11 @@ function acr_grpc_tls__tlsWriteOwed(fd, d, until) {
     const __xar_m = __xar_msg[1];
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrGrpcTls__GrpcTlsPeerUpdated")) {
       const next = acr_grpc_tls__tlsWriteUpdate(fd, d, null, until);
-      if ((next === null)) {
-        return null;
-      } else {
-        return acr_grpc_tls__tlsWriteOwed(fd, next, until);
+      const res = ((next === null) ? null : acr_grpc_tls__tlsWriteOwed(fd, next, until));
+      if (((!(next === null)) && (res === null))) {
+        acr_grpc_tls__tlsDirWipeBang(next);
       }
+      return res;
     }
     return null;
   }
@@ -501,7 +570,7 @@ function acr_grpc_tls__tlsWriteOwed(fd, d, until) {
 
 /**
  * Chunk a transport write into TLS records, sharing the same deadline throughout, and rotate with an unrequested
- * KeyUpdate before a key reaches its record budget.
+ * KeyUpdate before a key reaches its record budget; wipe any rotated slots before returning nil on failure.
  */
 // local
 /** @param {bigint} fd @param {AcrGrpcTls__GrpcTlsDir} d @param {string} data @param {bigint} off @param {bigint} until @caps (!io !actors) @returns {(AcrGrpcTls__GrpcTlsDir | null)} */
@@ -514,13 +583,29 @@ function acr_grpc_tls__tlsWriteData(fd, d, data, off, until) {
     const ready = (
       ((owed === null) || (!al_truthy(acr_grpc_tls__tlsDirTxFull(owed))))
         ? owed
-        : acr_grpc_tls__tlsWriteUpdate(fd, owed, null, until)
+        : (() => {
+          const r = acr_grpc_tls__tlsWriteUpdate(fd, owed, null, until);
+          if ((r === null)) {
+            acr_grpc_tls__tlsDirWipeBang(owed);
+            return null;
+          } else {
+            return r;
+          }
+        })()
     );
-    if (((!(ready === null)) &&
-      al_truthy(acr_grpc_tls__tlsRecordWrite(fd, ready, 23n, al_sub(data, off, end), until)))) {
-      return acr_grpc_tls__tlsWriteData(fd, acr_grpc_tls__tlsDirNext(ready), data, end, until);
-    } else {
+    if ((ready === null)) {
       return null;
+    } else if ((!(al_truthy(acr_grpc_tls__tlsRecordWrite(fd, ready, 23n, al_sub(data, off, end), until))))) {
+      acr_grpc_tls__tlsDirWipeBang(ready);
+      return null;
+    } else {
+      const res = acr_grpc_tls__tlsWriteData(fd, acr_grpc_tls__tlsDirNext(ready), data, end, until);
+      if ((res === null)) {
+        acr_grpc_tls__tlsDirWipeBang(ready);
+        return null;
+      } else {
+        return res;
+      }
     }
   }
 }
@@ -536,6 +621,7 @@ function acr_grpc_tls__tlsWriterLoop(fd, d, closed) {
   const __xar_msg = recv(); // recv-match
   if (false) {
     const next = ((d === null) ? null : acr_grpc_tls__tlsWriteData(fd, d, data, 0n, acr_grpc_tls__tlsUntil(ms)));
+    const _w = (((!(d === null)) && (next === null)) ? acr_grpc_tls__tlsDirWipeBang(d) : null);
     const done = (((d === null) || (!(next === null))) ? closed : net.acrTcpClose(fd));
     if (al_truthy(acr_grpc_tls__grpcSend(reply, h2.h2trwriteres(me, ((next === null) ? null : al_len(data)))))) {
       return acr_grpc_tls__tlsWriterLoop(fd, next, done);
@@ -543,6 +629,7 @@ function acr_grpc_tls__tlsWriterLoop(fd, d, closed) {
       if ((next === null)) {
         null;
       } else {
+        acr_grpc_tls__tlsDirWipeBang(next);
         net.acrTcpClose(fd);
       }
       return sym("reply-failed");
@@ -565,6 +652,7 @@ function acr_grpc_tls__tlsWriterLoop(fd, d, closed) {
         ? closed
         : (() => {
           acr_grpc_tls__tlsRecordWrite(fd, d, 21n, gc.u16Be(256n), acr_grpc_tls__tlsUntil(500n));
+          acr_grpc_tls__tlsDirWipeBang(d);
           return net.acrTcpClose(fd);
         })()
     );
@@ -586,6 +674,9 @@ function acr_grpc_tls__tlsWriterUpdate(fd, d, closed, request) {
     return acr_grpc_tls__tlsWriterLoop(fd, null, closed);
   } else {
     const next = acr_grpc_tls__tlsWriteUpdate(fd, d, request, acr_grpc_tls__tlsUntil(1500n));
+    if ((next === null)) {
+      acr_grpc_tls__tlsDirWipeBang(d);
+    }
     return acr_grpc_tls__tlsWriterLoop(fd, next, ((next === null) ? net.acrTcpClose(fd) : null));
   }
 }
@@ -662,7 +753,13 @@ function acr_grpc_tls__tlsReadData(fd, d, raw, client, writer, until, p, budget)
       if ((up === null)) {
         return null;
       } else {
-        return acr_grpc_tls__tlsReadData(fd, head(up), rest, client, writer, until, tail(up), al_wrap((budget - 1n)));
+        const r2 = acr_grpc_tls__tlsReadData(fd, head(up), rest, client, writer, until, tail(up), al_wrap((budget - 1n)));
+        if ((r2 === null)) {
+          acr_grpc_tls__tlsDirWipeBang(head(up));
+          return null;
+        } else {
+          return r2;
+        }
       }
     } else if ((!(acr_grpc_tls__grpctlspostHave(p) === 0n))) {
       return null;
@@ -694,6 +791,7 @@ function acr_grpc_tls__tlsReaderLoop(fd, d, buf, raw, client, writer) {
         : acr_grpc_tls__tlsReadData(fd, d, raw, client, writer, acr_grpc_tls__tlsUntil(ms), acr_grpc_tls__makeGrpctlspost(null, 0n, 4n), 32n)
     );
     if (((r === null) || (al_len(al_at(r, 1n)) === 0n))) {
+      acr_grpc_tls__tlsDirWipeBang(d);
       if ((r === null)) {
         net.acrTcpClose(fd);
       }
@@ -706,11 +804,13 @@ function acr_grpc_tls__tlsReaderLoop(fd, d, buf, raw, client, writer) {
       if (al_truthy(acr_grpc_tls__grpcSend(reply, h2.h2trreadres(me, al_sub(data, 0n, take))))) {
         return acr_grpc_tls__tlsReaderLoop(fd, al_at(r, 0n), al_sub(data, take, n), al_at(r, 2n), client, writer);
       } else {
+        acr_grpc_tls__tlsDirWipeBang(al_at(r, 0n));
         return sym("reply-failed");
       }
     }
   }
   if (false) {
+    acr_grpc_tls__tlsDirWipeBang(d);
     acr_grpc_tls__grpcSend(reply, h2.h2trcloseres(me, true));
     return sym("closed");
   }
@@ -739,6 +839,8 @@ function acr_grpc_tls__tlsStartSplit(fd, out, in_, raw, client) {
     })
   );
   if ((!(vecp(w) && al_eq(al_at(w, 0n), sym("ok"))))) {
+    acr_grpc_tls__tlsDirWipeBang(out);
+    acr_grpc_tls__tlsDirWipeBang(in_);
     net.acrTcpClose(fd);
     return null;
   } else {
@@ -755,6 +857,8 @@ function acr_grpc_tls__tlsStartSplit(fd, out, in_, raw, client) {
       })
     );
     if ((!(vecp(r) && al_eq(al_at(r, 0n), sym("ok"))))) {
+      acr_grpc_tls__tlsDirWipeBang(out);
+      acr_grpc_tls__tlsDirWipeBang(in_);
       net.acrTcpClose(fd);
       sup.exitActor(wCmd, sym("kill"));
       return null;
@@ -778,8 +882,27 @@ function acr_grpc_tls__tlsSplit(conn) {
   } else {
     const __xar_m = owned;
     if (false) {
-      const c = acr_grpc_tls__makeGrpctlsdir(cs, ck, ci, al_at(cq, 1n), al_at(cq, 2n));
-      const s = acr_grpc_tls__makeGrpctlsdir(ss, sk, si, al_at(sq, 1n), al_at(sq, 2n));
+      const sl = tls.acrTlsDirSlots(owned);
+      const c = acr_grpc_tls__makeGrpctlsdir(
+        cs,
+        ck,
+        ci,
+        al_at(cq, 1n),
+        al_at(cq, 2n),
+        al_at(sl, 0n),
+        al_at(sl, 1n),
+        al_at(sl, 3n)
+      );
+      const s = acr_grpc_tls__makeGrpctlsdir(
+        ss,
+        sk,
+        si,
+        al_at(sq, 1n),
+        al_at(sq, 2n),
+        al_at(sl, 0n),
+        al_at(sl, 2n),
+        al_at(sl, 4n)
+      );
       const raw = tls.acrTlsReadAhead(owned);
       const out = (al_truthy(client) ? c : s);
       const in_ = (al_truthy(client) ? s : c);
@@ -789,6 +912,8 @@ function acr_grpc_tls__tlsSplit(conn) {
           : out
       );
       if ((ready === null)) {
+        acr_grpc_tls__tlsDirWipeBang(out);
+        acr_grpc_tls__tlsDirWipeBang(in_);
         net.acrTcpClose(fd);
         return null;
       } else {

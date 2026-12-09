@@ -43,9 +43,10 @@
   (def- finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
 
   ;; Expands ascending polynomial coefficients into a left-nested typed Horner chain (1 live accumulator, zero spills).
+  ;; The accumulator leads each product (acc x = x acc), so its dying register takes the product without a copy.
   (defmacro horner (x &rest cs)
     (let ((go (lambda (self co)
-                (if (null (cdr co)) (car co) `(f64+ (f64* ,x ,(self self (cdr co))) ,(car co))))))
+                (if (null (cdr co)) (car co) `(f64+ (f64* ,(self self (cdr co)) ,x) ,(car co))))))
       (go go cs)))
 
   ;; Local raw-f64 mirror of stats_num/scale2-loop to avoid cross-module f64 boxing.

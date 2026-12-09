@@ -168,6 +168,13 @@ func xrtFmtCheckBenchFiles() []string {
 		"bench/physics3d/run.aln",
 		"bench/gif_webp/run.aln",
 		"bench/gif_webp/alien_arm.aln",
+		"bench/media/run.aln",
+		"bench/media/alien_arm.aln",
+		"bench/media/gen_fixtures.aln",
+		"bench/media/gen_divergences.aln",
+		"bench/media/classify.aln",
+		"bench/media/gen_charts.aln",
+		"bench/verify/media/check-media-extraction.aln",
 		"bench/raft/run.aln",
 		"bench/raft/driver.aln",
 		"bench/ecc_qr/alien_arm.aln",
@@ -289,9 +296,9 @@ func xrtFmtCheckBenchFiles() []string {
 	}
 }
 
-// Test sources and existing check descriptors formatter manifest, part 1.
+// Test source formatter manifest, part 1 (plain repository-relative paths only).
 // local
-func xrtFmtCheckTestFilesA() []any {
+func xrtFmtCheckTestFilesA() []string {
 	return []any{
 		"tests/turbo_cycle_test.aln",
 		"tests/turbo_cycle_edge_test.aln",
@@ -400,18 +407,29 @@ func xrtFmtCheckTestFilesA() []any {
 		"tests/compiler/p13_slp_divsqrt_test.aln",
 		"tests/compiler/r16_f64vec_raw_entries_airl_test.aln",
 		"tests/compiler/p13_simd_lane_emul_test.aln",
-		[]any{"p12-typefacts", "tests/compiler/p12_typefacts_debug_compat_test.aln", "run", nil},
-		[]any{"p12-scalar-fp-los", "tests/compiler/p12_scalar_fp_los_test.aln", "run", nil},
-		[]any{
-			"p12-compile-speed-inliner",
-			"tests/compiler/p12_compile_speed_inliner_test.aln",
-			"run",
-			nil,
-		},
+		"tests/compiler/x64_sib_vec_test.aln",
+		"tests/compiler/avx2_v4f64_test.aln",
+		"tests/compiler/avx2_wide_map_test.aln",
+		"tests/compiler/w13_x64_edge_table_test.aln",
+		"tests/compiler/w13a_a64_cold_call_test.aln",
+		"tests/compiler/p2_rt_shake_test.aln",
+		"tests/compiler/w13c_wproof_airl_test.aln",
+		"tests/compiler/w13c_abi_entry_test.aln",
+		"tests/compiler/w13b_layout_sites_test.aln",
+		"tests/multi_target/w13b_mv_f64_abi_test.aln",
+		"tests/multi_target/w13a_csp_targets_test.aln",
+		"tests/compiler/p12_typefacts_debug_compat_test.aln",
+		"tests/compiler/p12_scalar_fp_los_test.aln",
+		"tests/compiler/p12_compile_speed_inliner_test.aln",
+		"tests/compiler/u8_vec_blit_2d_test.aln",
+		"tests/compiler/bytes_find_html_special_test.aln",
 		"tests/multi_target/p10_a64_codegen_w2_test.aln",
 		"tests/multi_target/p10_mt_apple_android_ml_test.aln",
 		"tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln",
 		"tests/multi_target/p12_wasm32_opt_w2_test.aln",
+		"tests/multi_target/wasm32_serial_par_r6_test.aln",
+		"tests/multi_target/r2_r3_crc32_adler32_test.aln",
+		"tests/multi_target/r1_u8_vec_word_copy_fill_test.aln",
 		"tests/tooling_harness_check.aln",
 		"tests/t2_cli_flags.aln",
 		"tests/act2_oom_check.aln",
@@ -421,6 +439,8 @@ func xrtFmtCheckTestFilesA() []any {
 		"tests/run_alien_s_num_selftest.aln",
 		"tests/run_alien_s_s2_mmio_test.aln",
 		"tests/alien_s_s2_mmio_test.aln",
+		"tests/run_alien_s_s2_atomics_test.aln",
+		"tests/alien_s_s2_atomics_selftest.aln",
 		"tests/run_air_selftest.aln",
 		"tests/run_air_m1_selftest.aln",
 		"tests/run_air_m2_selftest.aln",
@@ -526,9 +546,9 @@ func xrtFmtCheckTestFilesA() []any {
 	}
 }
 
-// Test sources and existing check descriptors formatter manifest, part 2.
+// Test source formatter manifest, part 2 (plain repository-relative paths only).
 // local
-func xrtFmtCheckTestFilesB() []any {
+func xrtFmtCheckTestFilesB() []string {
 	return []any{
 		"tests/datetime_test.aln",
 		"tests/datetime_cron_time.aln",
@@ -588,6 +608,9 @@ func xrtFmtCheckTestFilesB() []any {
 		"tests/git_test.aln",
 		"tests/git_scale_test.aln",
 		"tests/git_oracle_test.aln",
+		"tests/epi_pop_test.aln",
+		"tests/epi_pop_edge_test.aln",
+		"tests/epi_pop_review_test.aln",
 		"tests/survival_test.aln",
 		"tests/survival_edge_test.aln",
 		"tests/survival_review_test.aln",
@@ -705,6 +728,14 @@ func xrtFmtCheckTestFilesB() []any {
 		"tests/gif_webp_test.aln",
 		"tests/gif_webp_hostile_test.aln",
 		"tests/gif_oracle_test.aln",
+		"tests/media/run_media_tests.aln",
+		"tests/media/golden_test.aln",
+		"tests/media/png_mutants_test.aln",
+		"tests/media/vp8l_mutants_test.aln",
+		"tests/media/routing_scale_test.aln",
+		"tests/media/w5_camera_test.aln",
+		"tests/media/w5_admission_test.aln",
+		"tests/media/wasm_parity_test.aln",
 		"tests/raft_test.aln",
 		"tests/raft_hostile_test.aln",
 		"tests/rope_crdt_test.aln",
@@ -788,9 +819,9 @@ func xrtFmtCheckTestFilesB() []any {
 	}
 }
 
-// Test sources and existing check descriptors formatter manifest, part 3.
+// Test source formatter manifest, part 3 (plain repository-relative paths only).
 // local
-func xrtFmtCheckTestFilesC() []any {
+func xrtFmtCheckTestFilesC() []string {
 	return []any{
 		"tests/html5_test.aln",
 		"tests/html5_hostile_test.aln",
@@ -817,11 +848,14 @@ func xrtFmtCheckTestFilesC() []any {
 		"tests/queue_rely_edge_test.aln",
 		"tests/textidx_test.aln",
 		"tests/textidx_edge_test.aln",
+		"tests/act_harness_common.aln",
+		"tests/act_auth_check.aln",
+		"tests/act_tcp_check.aln",
 	}
 }
 
-// Formatter manifest for test sources and existing check descriptors, in the runner's original order.
-func xrtFmtCheckTestFiles() []any {
+// Formatter manifest for test sources in the runner's original order; every entry is a path string passed to alien-fmt.
+func xrtFmtCheckTestFiles() []string {
 	return append(xrtFmtCheckTestFilesA(), append(xrtFmtCheckTestFilesB(), xrtFmtCheckTestFilesC()))
 }
 
@@ -883,6 +917,9 @@ func xrtWave1LibJobsA() []XrtLibJobSpec {
 		pkgJob("lib-git-test", []any{"git"}),
 		pkgJob("lib-flatbuffers-test", []any{"flatbuffers"}),
 		pkgJob("lib-cheb-test", []any{"cheb"}),
+		pkgJob("lib-nurbs-test", []any{"nurbs"}),
+		pkgJob("lib-optics-ray-test", []any{"optics_ray"}),
+		pkgJob("lib-vector-test", []any{"vector"}),
 	}
 }
 
@@ -923,6 +960,7 @@ func xrtWave1LibJobsB() []XrtLibJobSpec {
 		pkgJob("lib-geodesy-test", []any{"geodesy"}),
 		pkgJob("lib-gopt-test", []any{"gopt"}),
 		pkgJob("lib-prox-opt-test", []any{"prox_opt"}),
+		pkgJob("lib-epi-pop-test", []any{"epi_pop"}),
 		pkgJob("lib-survival-test", []any{"survival"}),
 		pkgJob("lib-econ-test", []any{"econ"}),
 		pkgJob("lib-milp-test", []any{"milp"}),
@@ -965,6 +1003,7 @@ func xrtWave1LibJobsB() []XrtLibJobSpec {
 		pkgJob("lib-binfmt-test", []any{"binfmt"}),
 		pkgJob("lib-bpe-test", []any{"bpe"}),
 		pkgJob("lib-audio-test", []any{"audio"}),
+		pkgJob("lib-audio-rt-test", []any{"audio_rt"}),
 		pkgJob("lib-ot-test", []any{"ot"}),
 		pkgJob("lib-tsdb-test", []any{"tsdb"}),
 		pkgJob("lib-cp-test", []any{"cp"}),
@@ -979,6 +1018,7 @@ func xrtWave1LibJobsB() []XrtLibJobSpec {
 		pkgJob("lib-robo-test", []any{"robo"}),
 		pkgJob("lib-x509-test", []any{"x509"}),
 		pkgJob("lib-gif-test", []any{"gif"}),
+		pkgJob("lib-media-test", []any{"media"}),
 		pkgJob("lib-automata-test", []any{"automata"}),
 		pkgJob("lib-bio-test", []any{"bio"}),
 		pkgJob("lib-raft-test", []any{"raft"}),

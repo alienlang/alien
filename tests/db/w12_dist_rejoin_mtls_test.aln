@@ -189,6 +189,41 @@
 ;; HEALTH seq of the replica at port (-1 when unreachable).
 (def- seq-at ((port i64)) -> i64 !io (let ((h (da/dist-alnr-health port))) (if (null h) -1 (da/danhealth-seq h))))
 
+;; Follower replica of gid (non-primary).
+(def- follower-proc ((ps (list da/DanProc)) (gid i64)) -> da/DanProc
+  (cond ((null ps) (error "no follower")) ((and (fx= (da/danproc-gid (car ps)) gid) (not (da/danproc-primary (car ps)))) (car ps))
+        (t (follower-proc (cdr ps) gid))))
+
+;; M7 regression: send forged stale-epoch REPL and network INSTALL frames (1-byte phase 0, stale-epoch 9-byte
+;; phase 0, forged high-epoch 9-byte phase 0, and stale-epoch phase 2) to a fenced follower and verify every one
+;; is rejected with status 4 while leaving seq intact.
+(def- check-stale-epoch-fenced ((fport i64)) -> bool !io
+  (let* ((fseq (seq-at fport))
+         (row-b (match (dbt/enc-dbrow 1 (dbt/make-dbrow 899999 (vec (dbt/DbInt 899999) (dbt/DbInt 12345) (dbt/DbInt 1))))
+                  ((res/Ok bs) bs) ((res/Err _) (error "enc-dbrow failed"))))
+         (put-body (cat (bytes-u32 1) row-b))
+         (repl-body (cat (dn/dan-i61 0) (dn/dan-i61 (fx+ fseq 1)) (bytes-byte 3) put-body))
+         (inst0-1b (bytes-byte 0))
+         (inst0-stale (cat (bytes-byte 0) (dn/dan-i61 0)))
+         (inst0-high (cat (bytes-byte 0) (dn/dan-i61 999999)))
+         (inst2-body (cat (bytes-byte 2) (dn/dan-i61 0) (dn/dan-i61 100) (dn/dan-i61 1) (dn/dan-i61 0) (dn/dan-i61 999) (dn/dan-i61 0)))
+         (fd (net/acr-tcp-connect-opt "127.0.0.1" fport 2000))
+         (r (if (null fd) nil (rpc/alnr-client-call fd 57 1 repl-body)))
+         (ri0-1b (if (null fd) nil (rpc/alnr-client-call fd 61 2 inst0-1b)))
+         (ri0-st (if (null fd) nil (rpc/alnr-client-call fd 61 3 inst0-stale)))
+         (ri0-hi (if (null fd) nil (rpc/alnr-client-call fd 61 4 inst0-high)))
+         (ri2 (if (null fd) nil (rpc/alnr-client-call fd 61 5 inst2-body)))
+         (_ (if (null fd) t (net/acr-tcp-close fd)))
+         (ok1 (check "M7 fenced follower rejects stale-epoch (epoch 0) REPL frame with status 4 and keeps seq unchanged"
+                (and (not (null r)) (fx>= (len r) 1) (fx= (byte r 0) 4) (fx= (seq-at fport) fseq))))
+         (ok2 (check "fenced follower rejects 1-byte, stale-epoch, high-epoch and phase-2 network INSTALL frames with status 4 without wiping seq"
+                (and (not (null ri0-1b)) (fx>= (len ri0-1b) 1) (fx= (byte ri0-1b 0) 4)
+                     (not (null ri0-st)) (fx>= (len ri0-st) 1) (fx= (byte ri0-st 0) 4)
+                     (not (null ri0-hi)) (fx>= (len ri0-hi) 1) (fx= (byte ri0-hi 0) 4)
+                     (not (null ri2)) (fx>= (len ri2) 1) (fx= (byte ri2 0) 4)
+                     (fx= (seq-at fport) fseq)))))
+    (and ok1 ok2)))
+
 ;; Phase 2: kill the primary under writes, promote, restart the old primary as a rejoining follower until rf = 3
 ;; is restored, kill the new primary and promote the rejoined replica: every acknowledged write must survive.
 (def- rejoin-phase ((exe str) (base str)) -> bool (!io !actors !try !exec)
@@ -199,7 +234,9 @@
          (_k (check "SIGKILL of the group primary under writes (exit 137)" (fx= (cdr k) 137)))
          (p1 (must (da/dist-alnr-promote (car k) 0)))
          (_p (check "follower promoted with the other follower attached (rf 3 -> 2 live replicas)" (fx= (cdr p1) 1)))
-         (a (join-puts)) (_w2 (spawn-writer seeds 1303 820001 7 nil 400))
+         (a (join-puts))
+         (_m7 (check-stale-epoch-fenced (da/danproc-port (follower-proc (da/dancluster-procs (car p1)) 0))))
+         (_w2 (spawn-writer seeds 1303 820001 7 nil 400))
          (cl2 (must (da/dist-alnr-rejoin (car p1) old)))
          (nf (da/dist-alnr-wait-followers cl2 0 2 30000))
          (_r (check (cat "restarted old primary rejoined via paginated snapshot + WAL tail (followers " (str nf) ", rf 3 restored)") (fx= nf 2)))
@@ -396,7 +433,7 @@
          (s4 (db-ok (st/db-create-table s3 (tschema 4 "history"))))
          (eng (st/make-dbengine (zero-rows (zero-rows (zero-rows s4 1 1 1000) 2 1 10) 3 1 100) nil 0 (map) 1 nil 0))
          (staged (disk/make-diskdb dir (disk/diskdb-mode d) (disk/diskdb-epoch d) (disk/diskdb-wal-bytes d) 0 eng (disk/diskdb-crc-tbl d)
-                   (disk/diskdb-wal-fd d) (disk/diskdb-lock-fd d) (disk/diskdb-wal-scratch d) 0))
+                   (disk/diskdb-wal-fd d) (disk/diskdb-lock-fd d) (disk/diskdb-wal-scratch d) 0 ""))
          (saved (db-ok (disk/disk-db-checkpoint staged))) (_ (disk/disk-db-close saved)))
     t))
 

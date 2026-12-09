@@ -1,0 +1,992 @@
+;;; tools/scripts/sync_doc_lean.aln -- Live Lean 4 verification inventory guard ([LEAN-INVENTORY])
+;;;
+;;; Verifies that docs/verification-and-security.md (Complete Lean 4 Verification
+;;; Inventory rows, Total row, prose summary, and library-local bullets) and
+;;; cross-doc Lean theorem counts in README.md, docs/ALIEN-OS-FORMAL-EXTRACT.md,
+;;; and docs/cli-and-tooling.md match the live .lean files under bench/verify/**
+;;; and lib/{browser,touch}/, failing closed on symlinks.
+
+(module sync_doc_lean
+  (export sdl-check-lean-inventory)
+  (import str :as s)
+  (import sh :as sh)
+  (import fs_safe :as fs)
+  (import path :as path)
+
+  ;; ===========================================================================
+  ;; Pure Core: String, Integer & Lean 4 Theorem Counting Helpers
+  ;; ===========================================================================
+
+  ;; Tests whether byte c is an ASCII decimal digit (0..9).
+  (def- sdl-digit-p ((c i64)) -> bool
+    (and (fx>= c 48) (fx<= c 57)))
+
+  ;; Tests whether byte c is horizontal whitespace (space or tab).
+  (def- sdl-hws-p ((c i64)) -> bool
+    (or (fx= c 32) (fx= c 9)))
+
+  ;; Returns t when hay[pos..pos+len(lit)) equals lit exactly.
+  (def- sdl-match-at ((hay str) (pos i64) (lit str)) -> bool
+    (let ((n (len lit)))
+      (and (fx>= pos 0) (fx<= (fx+ pos n) (len hay))
+           (equal (sub hay pos (fx+ pos n)) lit))))
+
+  ;; Advances past leading spaces and tabs in s[i..n).
+  (def- sdl-skip-hws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (sdl-hws-p (byte s i)))
+      (sdl-skip-hws s (fx+ i 1) n)
+      i))
+
+  ;; Parses a comma-grouped non-negative integer starting at s[i..n), saturating at 1e9.
+  (def- sdl-parse-int-loop ((s str) (i i64) (n i64) (acc i64) (got bool)) -> (? (pair i64 i64))
+    (cond
+      ((and (fx< i n) (sdl-digit-p (byte s i)))
+       (let ((nxt (if (fx>= acc 100000000) 1000000000 (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+         (sdl-parse-int-loop s (fx+ i 1) n nxt t)))
+      ((and got (fx< (fx+ i 3) n) (fx= (byte s i) 44)
+            (sdl-digit-p (byte s (fx+ i 1)))
+            (sdl-digit-p (byte s (fx+ i 2)))
+            (sdl-digit-p (byte s (fx+ i 3)))
+            (or (fx>= (fx+ i 4) n) (not (sdl-digit-p (byte s (fx+ i 4))))))
+       (sdl-parse-int-loop s (fx+ i 1) n acc t))
+      (got (cons acc i))
+      (t nil)))
+
+  ;; Scans forward from s[i..n) for the first non-negative comma-grouped integer.
+  (def- sdl-find-int ((s str) (i i64) (n i64)) -> (? (pair i64 i64))
+    (cond
+      ((fx>= i n) nil)
+      ((sdl-digit-p (byte s i)) (sdl-parse-int-loop s i n 0 nil))
+      (t (sdl-find-int s (fx+ i 1) n))))
+
+  ;; Finds the last non-negative comma-grouped integer inside s[i..n), returning (val . end) or nil.
+  (def- sdl-find-last-int-loop ((s str) (i i64) (n i64) (last (? (pair i64 i64)))) -> (? (pair i64 i64))
+    (let ((r (sdl-find-int s i n)))
+      (if (null r)
+        last
+        (sdl-find-last-int-loop s (cdr r) n r))))
+
+  ;; Strips Lean -- line comments and nested /- ... -/ block comments while respecting string literals.
+  (def- sdl-strip-lean-comments-loop ((txt str) (i i64) (n i64) (depth i64)
+                                      (in-str bool) (acc (list str))) -> str
+    (cond
+      ((fx>= i n) (bytes-concat (reverse acc)))
+      ((and (fx= depth 0) in-str)
+       (let ((c (byte txt i)))
+         (cond
+           ((and (fx= c 92) (fx< (fx+ i 1) n))
+            (sdl-strip-lean-comments-loop txt (fx+ i 2) n 0 t (cons (sub txt i (fx+ i 2)) acc)))
+           ((fx= c 34)
+            (sdl-strip-lean-comments-loop txt (fx+ i 1) n 0 nil (cons "\"" acc)))
+           (t (sdl-strip-lean-comments-loop txt (fx+ i 1) n 0 t (cons (bytes-byte c) acc))))))
+      ((and (fx= depth 0) (fx= (byte txt i) 34))
+       (sdl-strip-lean-comments-loop txt (fx+ i 1) n 0 t (cons "\"" acc)))
+      ((and (fx= depth 0) (fx< (fx+ i 1) n) (fx= (byte txt i) 45) (fx= (byte txt (fx+ i 1)) 45))
+       (let ((nl (bytes-find-byte txt (fx+ i 2) 10)))
+         (if (fx< nl 0)
+           (bytes-concat (reverse acc))
+           (sdl-strip-lean-comments-loop txt (fx+ nl 1) n 0 nil (cons "\n" acc)))))
+      ((and (fx< (fx+ i 1) n) (fx= (byte txt i) 47) (fx= (byte txt (fx+ i 1)) 45))
+       (sdl-strip-lean-comments-loop txt (fx+ i 2) n (fx+ depth 1) nil acc))
+      ((and (fx> depth 0) (fx< (fx+ i 1) n) (fx= (byte txt i) 45) (fx= (byte txt (fx+ i 1)) 47))
+       (sdl-strip-lean-comments-loop txt (fx+ i 2) n (fx- depth 1) nil acc))
+      ((fx= depth 0)
+       (let* ((nxt-q (bytes-find-byte txt i 34))
+              (nxt-s (bytes-find-byte txt i 47))
+              (nxt-d (bytes-find-byte txt i 45))
+              (lim1 (if (fx< nxt-q 0) n nxt-q))
+              (lim2 (if (fx< nxt-s 0) n nxt-s))
+              (lim3 (if (fx< nxt-d 0) n nxt-d))
+              (m1 (if (fx< lim1 lim2) lim1 lim2))
+              (lim (if (fx< m1 lim3) m1 lim3)))
+         (if (fx> lim i)
+           (sdl-strip-lean-comments-loop txt lim n 0 nil (cons (sub txt i lim) acc))
+           (sdl-strip-lean-comments-loop txt (fx+ i 1) n 0 nil (cons (bytes-byte (byte txt i)) acc)))))
+      (t
+       (let* ((nl (bytes-find-byte txt i 10))
+              (op (bytes-find-byte txt i 47))
+              (cl (bytes-find-byte txt i 45))
+              (a (if (fx< nl 0) n nl))
+              (b (if (fx< op 0) n op))
+              (c (if (fx< cl 0) n cl))
+              (m1 (if (fx< a b) a b))
+              (m (if (fx< m1 c) m1 c)))
+         (cond
+           ((fx> m i) (sdl-strip-lean-comments-loop txt m n depth nil acc))
+           ((fx= (byte txt i) 10) (sdl-strip-lean-comments-loop txt (fx+ i 1) n depth nil (cons "\n" acc)))
+           (t (sdl-strip-lean-comments-loop txt (fx+ i 1) n depth nil acc)))))))
+
+  ;; Advances past one balanced [...] bracket body starting right after '[' at s[i..n).
+  (def- sdl-skip-brackets ((s str) (i i64) (n i64) (depth i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((fx= (byte s i) 91) (sdl-skip-brackets s (fx+ i 1) n (fx+ depth 1)))
+      ((fx= (byte s i) 93)
+       (if (fx<= depth 1) (fx+ i 1) (sdl-skip-brackets s (fx+ i 1) n (fx- depth 1))))
+      (t (sdl-skip-brackets s (fx+ i 1) n depth))))
+
+  ;; Strips zero or more leading @[...] Lean attribute prefixes from s[i..n).
+  (def- sdl-strip-lean-attrs ((s str) (i i64) (n i64)) -> i64
+    (let ((j (sdl-skip-hws s i n)))
+      (if (and (fx< (fx+ j 1) n) (fx= (byte s j) 64) (fx= (byte s (fx+ j 1)) 91))
+        (sdl-strip-lean-attrs s (sdl-skip-brackets s (fx+ j 2) n 1) n)
+        j)))
+
+  ;; Matches a keyword followed by horizontal whitespace, returning the index after the whitespace or -1.
+  (def- sdl-match-kw-ws ((s str) (i i64) (n i64) (kw str)) -> i64
+    (let ((klen (len kw)))
+      (if (and (sdl-match-at s i kw) (fx< (fx+ i klen) n) (sdl-hws-p (byte s (fx+ i klen))))
+        (sdl-skip-hws s (fx+ i klen) n)
+        -1)))
+
+  ;; Skips zero or more protected/noncomputable modifiers on a public Lean declaration line.
+  (def- sdl-skip-pub-mods ((s str) (i i64) (n i64)) -> i64
+    (let ((p1 (sdl-match-kw-ws s i n "protected")))
+      (if (fx>= p1 0)
+        (sdl-skip-pub-mods s p1 n)
+        (let ((p2 (sdl-match-kw-ws s i n "noncomputable")))
+          (if (fx>= p2 0) (sdl-skip-pub-mods s p2 n) i)))))
+
+  ;; Classifies one stripped Lean line as 'pub, 'priv, or 'none for theorem/lemma counting.
+  (def- sdl-classify-lean-line ((line str)) -> sym
+    (let* ((n (len line))
+           (i0 (sdl-skip-hws line 0 n)))
+      (if (fx>= i0 n)
+        'none
+        (let* ((i1 (sdl-strip-lean-attrs line i0 n))
+               (p-priv (sdl-match-kw-ws line i1 n "private")))
+          (if (fx>= p-priv 0)
+            (let* ((p-nc (sdl-match-kw-ws line p-priv n "noncomputable"))
+                   (j (if (fx>= p-nc 0) p-nc p-priv)))
+              (if (or (fx>= (sdl-match-kw-ws line j n "theorem") 0)
+                      (fx>= (sdl-match-kw-ws line j n "lemma") 0))
+                'priv
+                'none))
+            (let ((j (sdl-skip-pub-mods line i1 n)))
+              (if (or (fx>= (sdl-match-kw-ws line j n "theorem") 0)
+                      (fx>= (sdl-match-kw-ws line j n "lemma") 0))
+                'pub
+                'none)))))))
+
+  ;; Counts public and total (public + private) theorems across stripped Lean lines.
+  (def- sdl-count-lean-lines ((lines (list str)) (pub i64) (priv i64)) -> (pair i64 i64)
+    (if (null lines)
+      (cons pub (fx+ pub priv))
+      (let ((k (sdl-classify-lean-line (car lines))))
+        (cond
+          ((eq k 'pub) (sdl-count-lean-lines (cdr lines) (fx+ pub 1) priv))
+          ((eq k 'priv) (sdl-count-lean-lines (cdr lines) pub (fx+ priv 1)))
+          (t (sdl-count-lean-lines (cdr lines) pub priv))))))
+
+  ;; Counts public and total theorems and returns #(pub tot stripped-text) for Lean source text.
+  (def- sdl-analyze-lean-text ((txt str)) -> (vec any)
+    (let* ((clean (sdl-strip-lean-comments-loop txt 0 (len txt) 0 nil nil))
+           (cnt (sdl-count-lean-lines (s/split-lines clean) 0 0)))
+      (vec (car cnt) (cdr cnt) clean)))
+
+  ;; ===========================================================================
+  ;; Filesystem Helpers: Symlink-Safe Traversal of bench/verify/ & lib/
+  ;; ===========================================================================
+
+  ;; Runs sys-lstat safely, returning the stat list on success or nil if absent/inaccessible.
+  (def- sdl-try-lstat ((p str)) -> (? (list i64)) (!fs-ro !try)
+    (let ((r (xa-try (lambda () (sys-lstat p)))))
+      (if (eq (at r 0) 'ok) (at r 1) nil)))
+
+  ;; Reads a file via xa-try, returning its contents or nil on error.
+  (def- sdl-read-file-fast ((p str)) -> (? str) (!fs-ro !try)
+    (let ((r (xa-try (lambda () (read-file p)))))
+      (if (eq (at r 0) 'ok) (at r 1) nil)))
+
+  ;; Verifies a regular file directly under root without traversing any symlink component.
+  (def- sdl-read-safe-file ((root str) (rel str)) -> (pair sym any) (!fs-ro !try)
+    (let* ((raw-p (path/normalize-lexical (sh/path-join root rel)))
+           (st (sdl-try-lstat raw-p)))
+      (cond
+        ((null st) (cons 'absent ""))
+        ((fx= (fxand (nth 2 st) 61440) 40960)
+         (cons 'err (cat "[SYMLINK] " rel ": refusing symlinked file")))
+        ((not (fx= (fxand (nth 2 st) 61440) 32768))
+         (cons 'err (cat "[ERROR] " rel ": expected a regular file")))
+        (t
+         (let ((cr (fs/resolve-canonical root rel)))
+           (if (or (null (car cr)) (not (equal (cdr cr) raw-p)))
+             (cons 'err (cat "[SYMLINK] " rel ": refusing path traversing symlink"))
+             (let ((txt (sdl-read-file-fast raw-p)))
+               (if (null txt)
+                 (cons 'err (cat "[ERROR] " rel ": failed to read file"))
+                 (cons 'ok txt)))))))))
+
+  ;; Returns t when basename ends with ".lean" and does not contain "_neg_".
+  (def- sdl-counted-lean-p ((name str)) -> bool
+    (and (s/ends-with name ".lean") (not (s/contains name "_neg_"))))
+
+  ;; Walks one directory under bench/verify/ recursively, collecting non-neg .lean files and symlink errors.
+  (def- sdl-walk-verify-dir ((root str) (rel-dir str) (ents (list str))
+                             (files (list str)) (errs (list str))) -> (pair (list str) (list str)) (!fs-ro !try)
+    (if (null ents)
+      (cons files errs)
+      (let ((name (car ents)))
+        (if (or (equal name ".") (equal name ".."))
+          (sdl-walk-verify-dir root rel-dir (cdr ents) files errs)
+          (let* ((rel (cat rel-dir "/" name))
+                 (abs (path/normalize-lexical (sh/path-join root rel)))
+                 (st (sdl-try-lstat abs)))
+            (cond
+          ((null st)
+           (sdl-walk-verify-dir root rel-dir (cdr ents) files
+             (cons (cat "[ERROR] " rel ": failed to lstat entry") errs)))
+          ((fx= (fxand (nth 2 st) 61440) 40960)
+           (sdl-walk-verify-dir root rel-dir (cdr ents) files
+             (cons (cat "[SYMLINK] " rel ": refusing symlinked entry under bench/verify/") errs)))
+          ((fx= (fxand (nth 2 st) 61440) 16384)
+           (let ((cr (fs/resolve-canonical root rel)))
+             (if (or (null (car cr)) (not (equal (cdr cr) abs)))
+               (sdl-walk-verify-dir root rel-dir (cdr ents) files
+                 (cons (cat "[SYMLINK] " rel ": refusing directory traversing symlink") errs))
+               (let* ((sub-ents (sys-readdir abs))
+                      (sub-r (if (null sub-ents) (cons files errs)
+                               (sdl-walk-verify-dir root rel sub-ents files errs))))
+                 (sdl-walk-verify-dir root rel-dir (cdr ents) (car sub-r) (cdr sub-r))))))
+          ((and (fx= (fxand (nth 2 st) 61440) 32768) (sdl-counted-lean-p name))
+           (sdl-walk-verify-dir root rel-dir (cdr ents) (cons rel files) errs))
+          (t (sdl-walk-verify-dir root rel-dir (cdr ents) files errs))))))))
+
+  ;; Maps a bench/verify/... relative path to its top-level bucket key ("(root)" or "<subdir>").
+  (def- sdl-bucket-key ((rel str)) -> str
+    (let* ((tail (if (s/starts-with rel "bench/verify/") (sub rel 13 (len rel)) rel))
+           (sl (bytes-find-byte tail 0 47)))
+      (if (fx< sl 0) "(root)" (sub tail 0 sl))))
+
+  ;; Adds (df, dp, dt) into bucket map entry for key, returning the updated map.
+  (def- sdl-add-bucket ((bmap (map str (vec i64))) (key str) (df i64) (dp i64) (dt i64)) -> (map str (vec i64))
+    (let ((cur (get-or bmap key (vec 0 0 0))))
+      (put bmap key (vec (fx+ (at cur 0) df) (fx+ (at cur 1) dp) (fx+ (at cur 2) dt)))))
+
+  ;; Finds the last "/" byte offset in rel starting at pos, or last if none.
+  (def- sdl-last-slash-loop ((rel str) (pos i64) (last i64)) -> i64
+    (let ((hit (bytes-find-byte rel pos 47)))
+      (if (fx< hit 0) last (sdl-last-slash-loop rel (fx+ hit 1) hit))))
+
+  ;; Extracts the basename component of a slash-separated relative path.
+  (def- sdl-basename ((rel str)) -> str
+    (let ((p (sdl-last-slash-loop rel 0 -1)))
+      (if (fx< p 0) rel (sub rel (fx+ p 1) (len rel)))))
+
+  ;; Registers a unique basename -> #(pub tot) mapping, marking collisions as #(-1 -1).
+  (def- sdl-put-bname ((bnmap (map str (vec i64))) (base str) (pub i64) (tot i64)) -> (map str (vec i64))
+    (if (has bnmap base)
+      (put bnmap base (vec -1 -1))
+      (put bnmap base (vec pub tot))))
+
+  ;; Tallies live Lean files into bucket, per-file, basename, and os/extract totals (deduplicating inline prelude).
+  (def- sdl-tally-verify-files ((root str) (files (list str)) (pre-pub i64)
+                                (bmap (map str (vec i64))) (fmap (map str (vec i64)))
+                                (bnmap (map str (vec i64))) (ex-pub i64) (ex-tot i64)
+                                (tf i64) (tp i64) (tt i64)
+                                (errs (list str))) -> (vec any) (!fs-ro !try)
+    (if (null files)
+      (vec bmap tf tp tt errs fmap bnmap ex-pub ex-tot)
+      (let* ((rel (car files))
+             (rd (sdl-read-safe-file root rel)))
+        (if (not (eq (car rd) 'ok))
+          (sdl-tally-verify-files root (cdr files) pre-pub bmap fmap bnmap ex-pub ex-tot
+            tf tp tt (cons (str (cdr rd)) errs))
+          (let* ((info (sdl-analyze-lean-text (str (cdr rd))))
+                 (raw-pub (at info 0))
+                 (raw-tot (at info 1))
+                 (clean (str (at info 2)))
+                 (key (sdl-bucket-key rel))
+                 (inline-pre (and (not (equal key "(root)")) (fx> pre-pub 0)
+                                  (not (s/contains clean "import AlienPrelude"))
+                                  (s/contains clean "def aFxWrap")
+                                  (fx>= raw-pub pre-pub)))
+                 (pub (if inline-pre (fx- raw-pub pre-pub) raw-pub))
+                 (tot (if inline-pre (fx- raw-tot pre-pub) raw-tot))
+                 (is-ex (s/starts-with rel "bench/verify/os/extract/"))
+                 (f1 (put fmap rel (vec pub tot)))
+                 (bn1 (sdl-put-bname bnmap (sdl-basename rel) pub tot)))
+            (sdl-tally-verify-files root (cdr files) pre-pub
+              (sdl-add-bucket bmap key 1 pub tot) f1 bn1
+              (if is-ex (fx+ ex-pub pub) ex-pub)
+              (if is-ex (fx+ ex-tot tot) ex-tot)
+              (fx+ tf 1) (fx+ tp pub) (fx+ tt tot) errs))))))
+
+  ;; ===========================================================================
+  ;; Markdown Parsing: Verification Inventory & Library-Local Proof Counts
+  ;; ===========================================================================
+
+  ;; Advances fence state on one Markdown line, returning #(in-fence-now next-fence-char).
+  (def- sdl-step-fence ((line str) (fence (? i64))) -> (vec any)
+    (let* ((n (len line))
+           (i (sdl-skip-hws line 0 n))
+           (ch (if (fx< i n) (byte line i) -1))
+           (is-bt (and (fx= ch 96) (sdl-match-at line i "```")))
+           (is-td (and (fx= ch 126) (sdl-match-at line i "~~~"))))
+      (cond
+        ((null fence)
+         (cond
+           (is-bt (vec t 96))
+           (is-td (vec t 126))
+           (t (vec nil nil))))
+        ((or (and (fx= fence 96) is-bt) (and (fx= fence 126) is-td))
+         (vec t nil))
+        (t (vec t fence)))))
+
+  ;; Returns t when line starts an indented code block (4+ spaces or leading tab) and is non-blank.
+  (def- sdl-indented-code-p ((line str)) -> bool
+    (let ((n (len line)))
+      (cond
+        ((fx= n 0) nil)
+        ((fx= (byte line 0) 9) (not (equal (s/trim line) "")))
+        ((and (fx>= n 4) (s/starts-with line "    ")) (not (equal (s/trim line) "")))
+        (t nil))))
+
+  ;; Strips HTML <!-- ... --> comments across one Markdown line, returning #(visible next-in-comm).
+  (def- sdl-strip-html-comments-loop ((line str) (i i64) (n i64) (in-comm bool)
+                                      (acc (list str))) -> (vec any)
+    (cond
+      ((fx>= i n) (vec (bytes-concat (reverse acc)) in-comm))
+      (in-comm
+       (let ((ep (string-find line "-->" i)))
+         (if (fx< ep 0)
+           (vec (bytes-concat (reverse acc)) t)
+           (sdl-strip-html-comments-loop line (fx+ ep 3) n nil acc))))
+      (t
+       (let ((sp (string-find line "<!--" i)))
+         (if (fx< sp 0)
+           (vec (bytes-concat (reverse (cons (sub line i n) acc))) nil)
+           (sdl-strip-html-comments-loop line (fx+ sp 4) n t
+             (if (fx> sp i) (cons (sub line i sp) acc) acc)))))))
+
+  ;; Extracts the first bench/verify/... bucket key from a Directory/Files sub-bullet line.
+  (def- sdl-parse-dir-bucket ((line str)) -> (? str)
+    (let ((p (string-find line "bench/verify/" 0)))
+      (if (fx< p 0)
+        nil
+        (let* ((rest (sub line (fx+ p 13) (len line)))
+               (n (len rest))
+               (sl (bytes-find-byte rest 0 47))
+               (bt (bytes-find-byte rest 0 96))
+               (end (cond
+                      ((and (fx>= sl 0) (or (fx< bt 0) (fx< sl bt))) sl)
+                      ((fx>= bt 0) bt)
+                      (t n)))
+               (seg (sub rest 0 end)))
+          (if (or (fx= (len seg) 0) (s/ends-with seg ".lean")) "(root)" seg)))))
+
+  ;; Extracts the first integer after label on line, or nil if label is not present.
+  (def- sdl-parse-labeled-int ((line str) (label str)) -> (? i64)
+    (let ((p (string-find line label 0)))
+      (if (fx< p 0)
+        nil
+        (let ((ir (sdl-find-int line (fx+ p (len label)) (len line))))
+          (if (null ir) nil (car ir))))))
+
+  ;; Parses the inventory prose summary line "**N** Lean 4 proof files prove **P public / T total**".
+  (def- sdl-parse-summary-line ((line str) (ln i64)) -> (? (vec i64))
+    (let ((p (string-find line "Lean 4 proof files prove" 0)))
+      (if (fx< p 0)
+        nil
+        (let* ((n-r (sdl-find-last-int-loop line 0 p nil))
+               (p-r (sdl-find-int line (fx+ p 24) (len line)))
+               (t-r (if (null p-r) nil (sdl-find-int line (cdr p-r) (len line)))))
+          (if (or (null n-r) (null p-r) (null t-r))
+            nil
+            (vec ln (car n-r) (car p-r) (car t-r)))))))
+
+  ;; Commits one completed non-Total inventory row into the doc bucket map and running sums.
+  (def- sdl-commit-row ((bmap (map str (vec i64))) (cur-dir (? str)) (cf i64) (cp i64) (ct i64)
+                        (sf i64) (sp i64) (st i64)) -> (vec any)
+    (if (or (null cur-dir) (fx< cf 0) (fx< cp 0) (fx< ct 0))
+      (vec bmap sf sp st)
+      (vec (sdl-add-bucket bmap cur-dir cf cp ct) (fx+ sf cf) (fx+ sp cp) (fx+ st ct))))
+
+  ;; Parses the Complete Lean 4 Verification Inventory section of docs/verification-and-security.md.
+  (def- sdl-parse-inv-loop ((lines (list str)) (ln i64) (fence (? i64)) (in-comm bool)
+                            (prev-blank bool) (in-indent bool)
+                            (in-sec bool) (in-tot bool) (summary (? (vec i64)))
+                            (cur-dir (? str)) (cf i64) (cp i64) (ct i64)
+                            (bmap (map str (vec i64))) (sf i64) (sp i64) (st i64)
+                            (tf i64) (tp i64) (tt i64) (tln i64)) -> (vec any)
+    (if (null lines)
+      (let ((fin (if in-tot (vec bmap sf sp st) (sdl-commit-row bmap cur-dir cf cp ct sf sp st))))
+        (vec summary (at fin 0) (at fin 1) (at fin 2) (at fin 3) tf tp tt tln))
+      (let* ((raw-line (car lines))
+             (is-blank (equal (s/trim raw-line) ""))
+             (ind-now (and (null fence) (not in-comm) (or prev-blank in-indent) (sdl-indented-code-p raw-line)))
+             (fr (if ind-now (vec nil nil) (sdl-step-fence raw-line fence)))
+             (in-f (or ind-now (at fr 0)))
+             (nf (if ind-now nil (at fr 1)))
+             (cr (if in-f (vec "" in-comm) (sdl-strip-html-comments-loop raw-line 0 (len raw-line) in-comm nil)))
+             (line (str (at cr 0)))
+             (nc (at cr 1))
+             (next-ind (or ind-now (and in-indent is-blank))))
+        (cond
+          (in-f
+           (sdl-parse-inv-loop (cdr lines) (fx+ ln 1) nf nc is-blank next-ind in-sec in-tot summary
+             cur-dir cf cp ct bmap sf sp st tf tp tt tln))
+          ((not in-sec)
+           (let ((start (s/starts-with (s/trim line) "### Complete Lean 4 Verification Inventory")))
+             (sdl-parse-inv-loop (cdr lines) (fx+ ln 1) nf nc is-blank next-ind start nil summary
+               nil -1 -1 -1 bmap sf sp st tf tp tt tln)))
+          ((s/starts-with line "## ")
+           (let ((fin (if in-tot (vec bmap sf sp st) (sdl-commit-row bmap cur-dir cf cp ct sf sp st))))
+             (vec summary (at fin 0) (at fin 1) (at fin 2) (at fin 3) tf tp tt tln)))
+          (t
+           (let* ((sum1 (if (null summary) (sdl-parse-summary-line line ln) summary))
+                  (is-top-tot (s/starts-with line "- **Total:**"))
+                  (is-top-row (and (s/starts-with line "- **") (not is-top-tot)))
+                  (dir-m (if (s/starts-with line "  - **Directory / Files:**")
+                           (sdl-parse-dir-bucket line) nil))
+                  (f-m (sdl-parse-labeled-int line "  - **Files:**"))
+                  (p-m (sdl-parse-labeled-int line "  - **Public Theorems:**"))
+                  (t-m (sdl-parse-labeled-int line "  - **Total Theorems:**")))
+             (cond
+               (is-top-tot
+                (let ((fin (sdl-commit-row bmap cur-dir cf cp ct sf sp st)))
+                  (sdl-parse-inv-loop (cdr lines) (fx+ ln 1) nf nc is-blank next-ind t t sum1
+                    nil -1 -1 -1 (at fin 0) (at fin 1) (at fin 2) (at fin 3) tf tp tt ln)))
+               (is-top-row
+                (let ((fin (if in-tot (vec bmap sf sp st) (sdl-commit-row bmap cur-dir cf cp ct sf sp st))))
+                  (sdl-parse-inv-loop (cdr lines) (fx+ ln 1) nf nc is-blank next-ind t nil sum1
+                    nil -1 -1 -1 (at fin 0) (at fin 1) (at fin 2) (at fin 3) tf tp tt tln)))
+               (in-tot
+                (sdl-parse-inv-loop (cdr lines) (fx+ ln 1) nf nc is-blank next-ind t t sum1
+                  nil -1 -1 -1 bmap sf sp st
+                  (if (null f-m) tf f-m) (if (null p-m) tp p-m) (if (null t-m) tt t-m) tln))
+               (t
+                (sdl-parse-inv-loop (cdr lines) (fx+ ln 1) nf nc is-blank next-ind t nil sum1
+                  (if (null dir-m) cur-dir dir-m)
+                  (if (null f-m) cf f-m) (if (null p-m) cp p-m) (if (null t-m) ct t-m)
+                  bmap sf sp st tf tp tt tln)))))))))
+
+  ;; Compares each bucket key in keys between doc-map and live-map, accumulating diagnostics.
+  (def- sdl-compare-buckets ((keys (list str)) (dmap (map str (vec i64)))
+                             (lmap (map str (vec i64))) (errs (list str))) -> (list str)
+    (if (null keys)
+      errs
+      (let* ((k (car keys))
+             (dv (get-or dmap k (vec 0 0 0)))
+             (lv (get-or lmap k (vec 0 0 0)))
+             (label (if (equal k "(root)") "bench/verify/ (root)" (cat "bench/verify/" k "/")))
+             (e1 (if (and (fx= (at dv 0) (at lv 0))
+                          (fx= (at dv 1) (at lv 1))
+                          (fx= (at dv 2) (at lv 2)))
+                   errs
+                   (cons (cat "[LEAN-INVENTORY] docs/verification-and-security.md: " label
+                              " documented " (str (at dv 0)) " files / "
+                              (str (at dv 1)) " public / " (str (at dv 2)) " total, live tree has "
+                              (str (at lv 0)) " files / " (str (at lv 1)) " public / "
+                              (str (at lv 2)) " total")
+                         errs))))
+        (sdl-compare-buckets (cdr keys) dmap lmap e1))))
+
+  ;; Collects the deduplicated union of two string key lists in deterministic order.
+  (def- sdl-union-keys ((a (list str)) (b (list str)) (seen (map str bool)) (acc (list str))) -> (list str)
+    (cond
+      ((not (null a))
+       (let ((k (car a)))
+         (if (has seen k)
+           (sdl-union-keys (cdr a) b seen acc)
+           (sdl-union-keys (cdr a) b (put seen k t) (cons k acc)))))
+      ((not (null b))
+       (let ((k (car b)))
+         (if (has seen k)
+           (sdl-union-keys nil (cdr b) seen acc)
+           (sdl-union-keys nil (cdr b) (put seen k t) (cons k acc)))))
+      (t (reverse acc))))
+
+  ;; Checks a single doc line for "P public" (and optional "/ T total") after marker needle.
+  (def- sdl-check-local-line ((doc-rel str) (ln i64) (line str) (needle str)
+                              (live-pub i64) (live-tot i64) (errs (list str))) -> (list str)
+    (let ((p (string-find line needle 0)))
+      (if (fx< p 0)
+        errs
+        (let* ((after (fx+ p (len needle)))
+               (pub-pos (string-find line " public" after)))
+          (if (fx< pub-pos 0)
+            errs
+            (let ((pr (sdl-find-last-int-loop line after pub-pos nil)))
+              (if (null pr)
+                errs
+                (let* ((doc-pub (car pr))
+                       (e1 (if (fx= doc-pub live-pub)
+                             errs
+                             (cons (cat "[LEAN-INVENTORY] " doc-rel ":" (str ln) ": stale " needle
+                                        " public theorem count '" (str doc-pub) "' (live file has "
+                                        (str live-pub) ")")
+                                   errs)))
+                       (tail-start (fx+ pub-pos 7))
+                       (tot-tail (sub line tail-start (len line)))
+                       (sl-pos (string-find tot-tail " / " 0))
+                       (tot-pos (string-find tot-tail " total" 0)))
+                  (if (and (fx>= sl-pos 0) (fx<= sl-pos 3) (fx> tot-pos sl-pos))
+                    (let ((tr (sdl-find-int tot-tail (fx+ sl-pos 3) tot-pos)))
+                      (if (or (null tr) (fx= (car tr) live-tot))
+                        e1
+                        (cons (cat "[LEAN-INVENTORY] " doc-rel ":" (str ln) ": stale " needle
+                                   " total theorem count '" (str (car tr)) "' (live file has "
+                                   (str live-tot) ")")
+                              e1)))
+                    e1)))))))))
+
+  ;; Scans doc lines (skipping fences, indented code, and HTML comments) checking library-local proof counts.
+  (def- sdl-check-local-doc-loop ((doc-rel str) (lines (list str)) (ln i64) (fence (? i64))
+                                  (in-comm bool) (prev-blank bool) (in-indent bool)
+                                  (needle str) (live-pub i64) (live-tot i64)
+                                  (errs (list str))) -> (list str)
+    (if (null lines)
+      errs
+      (let* ((raw-line (car lines))
+             (is-blank (equal (s/trim raw-line) ""))
+             (ind-now (and (null fence) (not in-comm) (or prev-blank in-indent) (sdl-indented-code-p raw-line)))
+             (fr (if ind-now (vec nil nil) (sdl-step-fence raw-line fence)))
+             (in-f (or ind-now (at fr 0)))
+             (nf (if ind-now nil (at fr 1)))
+             (cr (if in-f (vec "" in-comm)
+                   (sdl-strip-html-comments-loop raw-line 0 (len raw-line) in-comm nil)))
+             (vis (str (at cr 0)))
+             (e1 (if (or in-f (fx= (len vis) 0)) errs
+                   (sdl-check-local-line doc-rel ln vis needle live-pub live-tot errs))))
+        (sdl-check-local-doc-loop doc-rel (cdr lines) (fx+ ln 1) nf (at cr 1)
+          is-blank (or ind-now (and in-indent is-blank)) needle live-pub live-tot e1))))
+
+  ;; Checks library-local Lean files (lib/browser, lib/touch) against verification-and-security and cli-and-tooling.
+  (def- sdl-check-lib-local ((root str) (vs-lines (list str)) (cli-lines (list str))
+                             (specs (list (vec str))) (errs (list str))) -> (list str) (!fs-ro !try)
+    (if (null specs)
+      errs
+      (let* ((sp (car specs))
+             (rel (at sp 0))
+             (base (at sp 1))
+             (rd (sdl-read-safe-file root rel)))
+        (cond
+          ((eq (car rd) 'absent)
+           (sdl-check-lib-local root vs-lines cli-lines (cdr specs) errs))
+          ((eq (car rd) 'err)
+           (sdl-check-lib-local root vs-lines cli-lines (cdr specs) (cons (str (cdr rd)) errs)))
+          (t
+           (let* ((info (sdl-analyze-lean-text (str (cdr rd))))
+                  (lpub (at info 0))
+                  (ltot (at info 1))
+                  (e1 (sdl-check-local-doc-loop "docs/verification-and-security.md"
+                        vs-lines 1 nil nil t nil base lpub ltot errs))
+                  (e2 (if (null cli-lines) e1
+                        (sdl-check-local-doc-loop "docs/cli-and-tooling.md"
+                          cli-lines 1 nil nil t nil rel lpub ltot e1))))
+             (sdl-check-lib-local root vs-lines cli-lines (cdr specs) e2)))))))
+
+  ;; Validates parsed inventory totals, summary line, and per-subdir buckets against live tree counts.
+  (def- sdl-validate-inventory ((parsed (vec any)) (live (vec any))) -> (list str)
+    (let* ((summary (at parsed 0))
+           (dmap (at parsed 1))
+           (sf (at parsed 2))
+           (sp (at parsed 3))
+           (st (at parsed 4))
+           (tf (at parsed 5))
+           (tp (at parsed 6))
+           (tt (at parsed 7))
+           (tln (at parsed 8))
+           (lmap (at live 0))
+           (lf (at live 1))
+           (lp (at live 2))
+           (lt (at live 3))
+           (e0 (if (or (fx< tf 0) (fx< tp 0) (fx< tt 0))
+                 (list "[LEAN-INVENTORY] docs/verification-and-security.md: missing Complete Lean 4 Verification Inventory Total row")
+                 nil))
+           (e1 (if (and (null e0) (or (not (fx= sf tf)) (not (fx= sp tp)) (not (fx= st tt))))
+                 (cons (cat "[LEAN-INVENTORY] docs/verification-and-security.md:" (str tln)
+                            ": Total row (" (str tf) " files / " (str tp) " public / " (str tt)
+                            " total) does not equal sum of inventory rows (" (str sf) " / "
+                            (str sp) " / " (str st) ")")
+                       e0)
+                 e0))
+           (e2 (cond
+                 ((and (null summary) (null e0))
+                  (cons "[LEAN-INVENTORY] docs/verification-and-security.md: missing Complete Lean 4 Verification Inventory prose summary line" e1))
+                 ((and (not (null summary)) (null e0)
+                       (or (not (fx= (at summary 1) tf))
+                           (not (fx= (at summary 2) tp))
+                           (not (fx= (at summary 3) tt))))
+                  (cons (cat "[LEAN-INVENTORY] docs/verification-and-security.md:" (str (at summary 0))
+                             ": prose summary (" (str (at summary 1)) " files / "
+                             (str (at summary 2)) " public / " (str (at summary 3))
+                             " total) disagrees with Total row (" (str tf) " / "
+                             (str tp) " / " (str tt) ")")
+                        e1))
+                 (t e1)))
+           (e3 (if (and (null e0) (or (not (fx= tf lf)) (not (fx= tp lp)) (not (fx= tt lt))))
+                 (cons (cat "[LEAN-INVENTORY] docs/verification-and-security.md:" (str tln)
+                            ": Total row (" (str tf) " files / " (str tp) " public / " (str tt)
+                            " total) disagrees with live bench/verify/ tree (" (str lf) " / "
+                            (str lp) " / " (str lt) ")")
+                       e2)
+                 e2))
+           (keys (sdl-union-keys (map-keys dmap) (map-keys lmap) (map) nil)))
+      (reverse (sdl-compare-buckets keys dmap lmap e3))))
+
+  ;; ===========================================================================
+  ;; Cross-Doc Lean Proof Count Verification (CLI, README, OS Extract)
+  ;; ===========================================================================
+
+  ;; Strips Markdown bold "**" and inline-code "`" markers from s[i..n), keeping single "*" for glob detection.
+  (def- sdl-strip-md-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 96) (sdl-strip-md-loop s (fx+ i 1) n acc))
+          ((and (fx= c 42) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42))
+           (sdl-strip-md-loop s (fx+ i 2) n acc))
+          (t (sdl-strip-md-loop s (fx+ i 1) n (cons (bytes-byte c) acc)))))))
+
+  ;; Strips "**" and "`" from s for uniform prose count matching while preserving glob "*".
+  (def- sdl-strip-md ((s str)) -> str
+    (sdl-strip-md-loop s 0 (len s) nil))
+
+  ;; Tests whether byte c can appear inside a relative .lean path token.
+  (def- sdl-path-byte-p ((c i64)) -> bool
+    (or (and (fx>= c 48) (fx<= c 57))
+        (and (fx>= c 65) (fx<= c 90))
+        (and (fx>= c 97) (fx<= c 122))
+        (fx= c 95) (fx= c 45) (fx= c 46) (fx= c 47)))
+
+  ;; Walks backward from pos to find the start of a path token ending at pos.
+  (def- sdl-path-start-loop ((s str) (pos i64)) -> i64
+    (if (and (fx> pos 0) (sdl-path-byte-p (byte s (fx- pos 1))))
+      (sdl-path-start-loop s (fx- pos 1))
+      pos))
+
+  ;; Resolves a doc .lean path token against fmap (exact) or bnmap (unique basename), returning #(pub tot) or nil.
+  (def- sdl-resolve-lean-ref ((tok str) (fmap (map str (vec i64)))
+                              (bnmap (map str (vec i64)))) -> (? (vec i64))
+    (let* ((norm (if (s/starts-with tok "../") (sub tok 3 (len tok)) tok))
+           (exact (if (has fmap norm) (get-or fmap norm (vec -1 -1)) nil)))
+      (cond
+        ((not (null exact)) exact)
+        ((or (s/contains norm "/") (not (has bnmap norm))) nil)
+        (t
+         (let ((v (get-or bnmap norm (vec -1 -1))))
+           (if (fx>= (at v 0) 0) v nil))))))
+
+  ;; Walks backward from pos across ASCII digits and commas to find the integer start >= lo.
+  (def- sdl-int-start-before ((s str) (lo i64) (pos i64)) -> i64
+    (if (and (fx> pos lo)
+             (let ((c (byte s (fx- pos 1))))
+               (or (sdl-digit-p c) (fx= c 44))))
+      (sdl-int-start-before s lo (fx- pos 1))
+      pos))
+
+  ;; Parses a comma-grouped integer immediately ending at end-pos (preceded by non-alnum/non-hyphen), or nil.
+  (def- sdl-int-before ((s str) (lo i64) (end-pos i64)) -> (? i64)
+    (let ((pr (sdl-find-last-int-loop s lo end-pos nil)))
+      (if (or (null pr) (not (fx= (cdr pr) end-pos)))
+        nil
+        (let* ((v (car pr))
+               ;; Ensure the byte right before the integer start is not "-" or ASCII letter (avoid "SHA-256").
+               (p (sdl-int-start-before s lo end-pos))
+               (prev (if (fx> p lo) (byte s (fx- p 1)) 32)))
+          (if (or (fx= prev 45)
+                  (and (fx>= prev 65) (fx<= prev 90))
+                  (and (fx>= prev 97) (fx<= prev 122)))
+            nil
+            v)))))
+
+  ;; Checks the first adjacent "P public" (and optional "/ T total") inside s[lo..hi) against live-pub/live-tot.
+  (def- sdl-check-span-pub-tot ((doc-rel str) (ln i64) (s str) (lo i64) (hi i64)
+                                (label str) (live-pub i64) (live-tot i64)
+                                (errs (list str))) -> (list str)
+    (let ((pub-pos (string-find s " public" lo)))
+      (if (or (fx< pub-pos 0) (fx>= pub-pos hi))
+        errs
+        (let ((doc-pub (sdl-int-before s lo pub-pos)))
+          (if (null doc-pub)
+            (sdl-check-span-pub-tot doc-rel ln s (fx+ pub-pos 7) hi label live-pub live-tot errs)
+            (let* ((e1 (if (fx= doc-pub live-pub)
+                         errs
+                         (cons (cat "[LEAN-INVENTORY] " doc-rel ":" (str ln) ": stale " label
+                                    " public theorem count '" (str doc-pub) "' (live has "
+                                    (str live-pub) ")")
+                               errs)))
+                   (tail-start (fx+ pub-pos 7))
+                   (tail-end (if (fx< hi (len s)) hi (len s)))
+                   (tail (if (fx< tail-start tail-end) (sub s tail-start tail-end) ""))
+                   (sl-pos (string-find tail " / " 0))
+                   (tot-pos (string-find tail " total" 0)))
+              (if (and (fx>= sl-pos 0) (fx<= sl-pos 3) (fx> tot-pos sl-pos))
+                (let ((doc-tot (sdl-int-before tail (fx+ sl-pos 3) tot-pos)))
+                  (if (or (null doc-tot) (fx= doc-tot live-tot))
+                    e1
+                    (cons (cat "[LEAN-INVENTORY] " doc-rel ":" (str ln) ": stale " label
+                               " total theorem count '" (str doc-tot) "' (live has "
+                               (str live-tot) ")")
+                          e1)))
+                e1)))))))
+
+  ;; Scans one stripped cli-and-tooling.md line for .lean refs followed by "(P public [/ T total])".
+  (def- sdl-check-cli-refs-loop ((doc-rel str) (ln i64) (s str) (pos i64)
+                                 (fmap (map str (vec i64))) (bnmap (map str (vec i64)))
+                                 (errs (list str))) -> (list str)
+    (let ((hit (string-find s ".lean" pos)))
+      (if (fx< hit 0)
+        errs
+        (let* ((end (fx+ hit 5))
+               (st (sdl-path-start-loop s hit))
+               (tok (sub s st end))
+               (is-glob (and (fx> st 0) (fx= (byte s (fx- st 1)) 42)))
+               (info (if is-glob nil (sdl-resolve-lean-ref tok fmap bnmap)))
+               (nxt-lean (string-find s ".lean" end))
+               (nxt-semi (bytes-find-byte s end 59))
+               (lim1 (if (fx< nxt-lean 0) (len s) nxt-lean))
+               (lim (if (and (fx>= nxt-semi 0) (fx< nxt-semi lim1)) nxt-semi lim1))
+               (e1 (if (null info)
+                     errs
+                     (sdl-check-span-pub-tot doc-rel ln s end lim tok (at info 0) (at info 1) errs))))
+          (sdl-check-cli-refs-loop doc-rel ln s end fmap bnmap e1)))))
+
+  ;; Walks docs/cli-and-tooling.md checking bench/verify/*.lean refs and verify-ml-mobile / verify-audio-rt totals.
+  (def- sdl-check-cli-doc-loop ((lines (list str)) (ln i64) (fence (? i64)) (in-comm bool)
+                                (prev-blank bool) (in-indent bool) (sec str)
+                                (bmap (map str (vec i64))) (fmap (map str (vec i64)))
+                                (bnmap (map str (vec i64))) (errs (list str))) -> (list str)
+    (if (null lines)
+      errs
+      (let* ((raw-line (car lines))
+             (is-blank (equal (s/trim raw-line) ""))
+             (ind-now (and (null fence) (not in-comm) (or prev-blank in-indent) (sdl-indented-code-p raw-line)))
+             (fr (if ind-now (vec nil nil) (sdl-step-fence raw-line fence)))
+             (in-f (or ind-now (at fr 0)))
+             (nf (if ind-now nil (at fr 1)))
+             (cr (if in-f (vec "" in-comm)
+                   (sdl-strip-html-comments-loop raw-line 0 (len raw-line) in-comm nil)))
+             (vis (str (at cr 0)))
+             (clean (if (or in-f (fx= (len vis) 0)) "" (sdl-strip-md vis)))
+             (next-sec (cond
+                         ((fx= (len clean) 0) sec)
+                         ((s/starts-with clean "- make verify-ml-mobile:") "ml_mobile")
+                         ((s/starts-with clean "- make verify-audio-rt:") "audio_rt")
+                         ((or (s/starts-with clean "- ") (s/starts-with clean "#")) "")
+                         (t sec)))
+             (e1 (if (fx= (len clean) 0)
+                   errs
+                   (sdl-check-cli-refs-loop "docs/cli-and-tooling.md" ln clean 0 fmap bnmap errs)))
+             (e2 (cond
+                   ((and (equal next-sec "ml_mobile") (has bmap "ml_mobile")
+                         (s/contains clean " public / ") (s/contains clean " total"))
+                    (let ((mv (get-or bmap "ml_mobile" (vec 0 0 0))))
+                      (sdl-check-span-pub-tot "docs/cli-and-tooling.md" ln clean 0 (len clean)
+                        "bench/verify/ml_mobile/" (at mv 1) (at mv 2) e1)))
+                   ((and (equal next-sec "audio_rt") (has bmap "audio_rt")
+                         (s/contains clean "--verify-acr-file ("))
+                    (let* ((av (get-or bmap "audio_rt" (vec 0 0 0)))
+                           (ap (string-find clean "--verify-acr-file (" 0)))
+                      (sdl-check-span-pub-tot "docs/cli-and-tooling.md" ln clean ap (len clean)
+                        "bench/verify/audio_rt/" (at av 1) (at av 2) e1)))
+                   (t e1))))
+        (sdl-check-cli-doc-loop (cdr lines) (fx+ ln 1) nf (at cr 1)
+          is-blank (or ind-now (and in-indent is-blank)) next-sec bmap fmap bnmap e2))))
+
+  ;; Returns the byte offset immediately after the last " and " strictly before end-pos in s, or 0 if none.
+  (def- sdl-last-and-before ((s str) (pos i64) (end-pos i64) (last i64)) -> i64
+    (let ((hit (string-find s " and " pos)))
+      (if (or (fx< hit 0) (fx>= hit end-pos))
+        last
+        (sdl-last-and-before s (fx+ hit 5) end-pos (fx+ hit 5)))))
+
+  ;; Checks a "P public (T total)" pair immediately preceding marker in stripped line s.
+  (def- sdl-check-pub-paren-before ((doc-rel str) (ln i64) (s str) (marker str)
+                                    (label str) (live-pub i64) (live-tot i64)
+                                    (errs (list str))) -> (list str)
+    (let ((mp (string-find s marker 0)))
+      (if (fx< mp 0)
+        errs
+        (let* ((seg-lo (sdl-last-and-before s 0 mp 0))
+               (pub-pos (string-find s " public" seg-lo)))
+          (if (or (fx< pub-pos 0) (fx>= pub-pos mp))
+            errs
+            (let ((doc-pub (sdl-int-before s seg-lo pub-pos)))
+              (if (null doc-pub)
+                errs
+                (let* ((e1 (if (fx= doc-pub live-pub)
+                             errs
+                             (cons (cat "[LEAN-INVENTORY] " doc-rel ":" (str ln) ": stale " label
+                                        " public theorem count '" (str doc-pub) "' (live has "
+                                        (str live-pub) ")")
+                                   errs)))
+                       (tail-lo (fx+ pub-pos 7))
+                       (lp (bytes-find-byte s tail-lo 40))
+                       (tp (string-find s " total)" tail-lo)))
+                  (if (and (fx>= lp 0) (fx< lp mp) (fx> tp lp) (fx<= tp mp))
+                    (let ((doc-tot (sdl-int-before s (fx+ lp 1) tp)))
+                      (if (or (null doc-tot) (fx= doc-tot live-tot))
+                        e1
+                        (cons (cat "[LEAN-INVENTORY] " doc-rel ":" (str ln) ": stale " label
+                                   " total theorem count '" (str doc-tot) "' (live has "
+                                   (str live-tot) ")")
+                              e1)))
+                    e1)))))))))
+
+  ;; Checks a bullet line "- P ... (file.lean)" in README.md against fmap[rel].
+  (def- sdl-check-readme-db-file ((ln i64) (clean str) (rel str) (base str)
+                                  (fmap (map str (vec i64))) (errs (list str))) -> (list str)
+    (if (and (has fmap rel) (s/contains clean base) (s/contains clean "theorems"))
+      (let* ((tr (s/trim clean))
+             (fv (get-or fmap rel (vec -1 -1)))
+             (pr (if (s/starts-with tr "- ") (sdl-find-int tr 2 (len tr)) nil)))
+        (if (or (null pr) (fx= (car pr) (at fv 0)))
+          errs
+          (cons (cat "[LEAN-INVENTORY] README.md:" (str ln) ": stale " base
+                     " public theorem count '" (str (car pr)) "' (live has "
+                     (str (at fv 0)) ")")
+                errs)))
+      errs))
+
+  ;; Walks README.md checking AlienOS aggregate, os/extract, and AlienDB proof counts.
+  (def- sdl-check-readme-loop ((lines (list str)) (ln i64) (fence (? i64)) (in-comm bool)
+                               (prev-blank bool) (in-indent bool)
+                               (bmap (map str (vec i64))) (fmap (map str (vec i64)))
+                               (ex-pub i64) (ex-tot i64) (errs (list str))) -> (list str)
+    (if (null lines)
+      errs
+      (let* ((raw-line (car lines))
+             (is-blank (equal (s/trim raw-line) ""))
+             (ind-now (and (null fence) (not in-comm) (or prev-blank in-indent) (sdl-indented-code-p raw-line)))
+             (fr (if ind-now (vec nil nil) (sdl-step-fence raw-line fence)))
+             (in-f (or ind-now (at fr 0)))
+             (nf (if ind-now nil (at fr 1)))
+             (cr (if in-f (vec "" in-comm)
+                   (sdl-strip-html-comments-loop raw-line 0 (len raw-line) in-comm nil)))
+             (vis (str (at cr 0)))
+             (clean (if (or in-f (fx= (len vis) 0)) "" (sdl-strip-md vis)))
+             (e1 (if (and (fx> (len clean) 0) (has bmap "os"))
+                   (let ((ov (get-or bmap "os" (vec 0 0 0))))
+                     (sdl-check-pub-paren-before "README.md" ln clean "AlienOS proofs"
+                       "AlienOS (bench/verify/os/)" (at ov 1) (at ov 2) errs))
+                   errs))
+             (e2 (if (and (fx> (len clean) 0) (fx> ex-pub 0))
+                   (sdl-check-pub-paren-before "README.md" ln clean
+                     "extracted S1, unified_x64, and SMP proofs"
+                     "bench/verify/os/extract/" ex-pub ex-tot e1)
+                   e1))
+             (e3 (if (fx> (len clean) 0)
+                   (sdl-check-readme-db-file ln clean "bench/verify/db/AlienDbSafety.lean"
+                     "AlienDbSafety.lean" fmap e2)
+                   e2))
+             (e4 (if (fx> (len clean) 0)
+                   (sdl-check-readme-db-file ln clean "bench/verify/db/AlienDbExtractedProof.lean"
+                     "AlienDbExtractedProof.lean" fmap e3)
+                   e3)))
+        (sdl-check-readme-loop (cdr lines) (fx+ ln 1) nf (at cr 1)
+          is-blank (or ind-now (and in-indent is-blank)) bmap fmap ex-pub ex-tot e4))))
+
+  ;; Walks docs/ALIEN-OS-FORMAL-EXTRACT.md checking UnifiedRefinementProofs.lean and extract total counts.
+  (def- sdl-check-os-extract-loop ((lines (list str)) (ln i64) (fence (? i64)) (in-comm bool)
+                                   (prev-blank bool) (in-indent bool)
+                                   (fmap (map str (vec i64))) (ex-pub i64)
+                                   (errs (list str))) -> (list str)
+    (if (null lines)
+      errs
+      (let* ((raw-line (car lines))
+             (is-blank (equal (s/trim raw-line) ""))
+             (ind-now (and (null fence) (not in-comm) (or prev-blank in-indent) (sdl-indented-code-p raw-line)))
+             (fr (if ind-now (vec nil nil) (sdl-step-fence raw-line fence)))
+             (in-f (or ind-now (at fr 0)))
+             (nf (if ind-now nil (at fr 1)))
+             (cr (if in-f (vec "" in-comm)
+                   (sdl-strip-html-comments-loop raw-line 0 (len raw-line) in-comm nil)))
+             (vis (str (at cr 0)))
+             (clean (if (or in-f (fx= (len vis) 0)) "" (sdl-strip-md vis)))
+             (u-rel "bench/verify/os/extract/UnifiedRefinementProofs.lean")
+             (u-mark " in UnifiedRefinementProofs.lean:")
+             (mp (if (and (fx> (len clean) 0) (has fmap u-rel))
+                   (string-find clean u-mark 0)
+                   -1))
+             (e1 (if (fx< mp 0)
+                   errs
+                   (let* ((uv (get-or fmap u-rel (vec 0 0)))
+                          (pp (sdl-int-before clean 0 mp))
+                          (ea (if (or (null pp) (fx= pp (at uv 0)))
+                                errs
+                                (cons (cat "[LEAN-INVENTORY] docs/ALIEN-OS-FORMAL-EXTRACT.md:" (str ln)
+                                           ": stale UnifiedRefinementProofs.lean public theorem count '"
+                                           (str pp) "' (live has " (str (at uv 0)) ")")
+                                      errs)))
+                          (after (fx+ mp (len u-mark)))
+                          (pt (string-find clean " public total" after)))
+                     (if (and (fx> pt after) (fx> ex-pub 0))
+                       (let ((sp (sdl-int-before clean after pt)))
+                         (if (or (null sp) (fx= sp ex-pub))
+                           ea
+                           (cons (cat "[LEAN-INVENTORY] docs/ALIEN-OS-FORMAL-EXTRACT.md:" (str ln)
+                                      ": stale bench/verify/os/extract/ public total '"
+                                      (str sp) "' (live has " (str ex-pub) ")")
+                                 ea)))
+                       ea)))))
+        (sdl-check-os-extract-loop (cdr lines) (fx+ ln 1) nf (at cr 1)
+          is-blank (or ind-now (and in-indent is-blank)) fmap ex-pub e1))))
+
+  ;; Runs cross-doc Lean proof checks across README.md, docs/ALIEN-OS-FORMAL-EXTRACT.md, and docs/cli-and-tooling.md.
+  (def- sdl-check-cross-docs ((root str) (cli-lines (list str)) (bmap (map str (vec i64)))
+                              (fmap (map str (vec i64))) (bnmap (map str (vec i64)))
+                              (ex-pub i64) (ex-tot i64)) -> (list str) (!fs-ro !try)
+    (let* ((e-cli (if (null cli-lines) nil
+                    (reverse (sdl-check-cli-doc-loop cli-lines 1 nil nil t nil "" bmap fmap bnmap nil))))
+           (rm-rd (sdl-read-safe-file root "README.md"))
+           (e-rm (cond
+                   ((eq (car rm-rd) 'err) (list (str (cdr rm-rd))))
+                   ((eq (car rm-rd) 'ok)
+                    (reverse (sdl-check-readme-loop (s/split-lines (str (cdr rm-rd))) 1 nil nil t nil
+                               bmap fmap ex-pub ex-tot nil)))
+                   (t nil)))
+           (ox-rd (sdl-read-safe-file root "docs/ALIEN-OS-FORMAL-EXTRACT.md"))
+           (e-ox (cond
+                   ((eq (car ox-rd) 'err) (list (str (cdr ox-rd))))
+                   ((eq (car ox-rd) 'ok)
+                    (reverse (sdl-check-os-extract-loop (s/split-lines (str (cdr ox-rd))) 1 nil nil t nil
+                               fmap ex-pub nil)))
+                   (t nil))))
+      (append e-cli (append e-rm e-ox))))
+
+  ;; Verifies bench/verify/** and lib/{browser,touch}/ Lean 4 proof counts against docs.
+  (def sdl-check-lean-inventory ((root str)) -> (list str) (!fs-ro !try)
+    (let* ((bv-p (path/normalize-lexical (sh/path-join root "bench/verify")))
+           (bv-st (sdl-try-lstat bv-p))
+           (vs-rd (sdl-read-safe-file root "docs/verification-and-security.md")))
+      (cond
+        ((eq (car vs-rd) 'err) (list (str (cdr vs-rd))))
+        ((and (not (null bv-st)) (fx= (fxand (nth 2 bv-st) 61440) 40960))
+         (list "[SYMLINK] bench/verify: refusing symlinked bench/verify/ directory"))
+        ((or (null bv-st) (eq (car vs-rd) 'absent)) nil)
+        ((not (fx= (fxand (nth 2 bv-st) 61440) 16384))
+         (list "[ERROR] bench/verify: expected a directory"))
+        (t
+         (let ((cr (fs/resolve-canonical root "bench/verify")))
+           (if (or (null (car cr)) (not (equal (cdr cr) bv-p)))
+             (list "[SYMLINK] bench/verify: refusing directory traversing symlink")
+             (let* ((ents (sys-readdir bv-p))
+                    (walked (if (null ents) (cons nil nil)
+                              (sdl-walk-verify-dir root "bench/verify" ents nil nil)))
+                    (walk-errs (reverse (cdr walked)))
+                    (pre-rd (sdl-read-safe-file root "bench/verify/AlienPrelude.lean"))
+                    (pre-errs (if (eq (car pre-rd) 'err) (list (str (cdr pre-rd))) nil))
+                    (pre-pub (if (eq (car pre-rd) 'ok) (at (sdl-analyze-lean-text (str (cdr pre-rd))) 0) 0))
+                    (live (sdl-tally-verify-files root (car walked) pre-pub (map) (map) (map) 0 0 0 0 0 nil))
+                    (tally-errs (reverse (at live 4)))
+                    (vs-lines (s/split-lines (str (cdr vs-rd))))
+                    (parsed (sdl-parse-inv-loop vs-lines 1 nil nil t nil nil nil nil nil -1 -1 -1 (map) 0 0 0 -1 -1 -1 0))
+                    (inv-errs (sdl-validate-inventory parsed live))
+                    (cli-rd (sdl-read-safe-file root "docs/cli-and-tooling.md"))
+                    (cli-errs (if (eq (car cli-rd) 'err) (list (str (cdr cli-rd))) nil))
+                    (cli-lines (if (eq (car cli-rd) 'ok) (s/split-lines (str (cdr cli-rd))) nil))
+                    (loc-errs (reverse (sdl-check-lib-local root vs-lines cli-lines
+                                         (list (vec "lib/browser/verify_sec_theorems.lean" "verify_sec_theorems.lean")
+                                               (vec "lib/touch/verify_touch_theorems.lean" "verify_touch_theorems.lean"))
+                                         nil)))
+                    (cross-errs (sdl-check-cross-docs root cli-lines (at live 0) (at live 5) (at live 6)
+                                  (at live 7) (at live 8))))
+               (append walk-errs
+                 (append pre-errs
+                   (append tally-errs
+                     (append inv-errs
+                       (append cli-errs (append loc-errs cross-errs))))))))))))))

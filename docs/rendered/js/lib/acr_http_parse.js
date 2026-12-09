@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 110 fns, 2 structs | 22 effectful]
+// [Alien pure view (js) | 128 fns, 4 structs | 37 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m, k, v) { const out = new Map(m); out.set(k, v); return out; }
@@ -66,7 +66,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_http_parse
 
-// export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked
+// export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked, dlsrc, dlfd, dltls, dlres, make-dlres, dlres-tag, dlres-data, dlres-rest, dlres-src, dl-left-ms, read-header-range-dl, read-exact-loop-dl, read-line-crlf-dl, read-chunked-loop-dl, read-chunked-trailers-dl, read-until-eof-dl
 
 // import acr_net as net
 
@@ -297,41 +297,41 @@ function acr_http_parse__chunkExtOkP(s, i, n, sawWs) {
 }
 
 /**
- * Parses leading ASCII hex digits of a chunk-size line, returning -1 on invalid framing or a size
- * above 2^60-1 so a lenient front end and this parser can never disagree on chunk boundaries.
+ * Parses leading ASCII hex digits of a chunk-size line, returning (values size ext-bytes) or (values -1 0) on error.
+ * Rejects sizes above 2^60-1 so a lenient front end and this parser can never disagree on chunk boundaries.
  */
 // local
-/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} acc @param {bigint} digits @returns {bigint} */
+/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} acc @param {bigint} digits @returns {[bigint, bigint]} */
 function acr_http_parse__parseHexLoop(s, i, n, acc, digits) {
   if ((i >= n)) {
     if ((digits > 0n)) {
-      return acc;
+      return [acc, 0n];
     } else {
-      return -1n;
+      return [-1n, 0n];
     }
   } else {
     const v = acr_http_parse__hexDigitVal(al_at(s, i));
     if ((v >= 0n)) {
       if ((acc > 72057594037927935n)) {
-        return -1n;
+        return [-1n, 0n];
       } else {
         return acr_http_parse__parseHexLoop(s, al_wrap((i + 1n)), n, al_wrap((al_wrap((acc * 16n)) + v)), al_wrap((digits + 1n)));
       }
     } else if (((digits > 0n) && al_truthy(acr_http_parse__chunkExtOkP(s, i, n, null)))) {
-      return acc;
+      return [acc, al_wrap((n - i))];
     } else {
-      return -1n;
+      return [-1n, 0n];
     }
   }
 }
 
-/** Parses an HTTP/1.1 chunk-size line strictly (1*HEXDIG with an optional ';ext'), returning -1 on error. */
+/** Parses an HTTP/1.1 chunk-size line strictly (1*HEXDIG with an optional ';ext'), returning (values size ext-bytes). */
 // local
-/** @param {string} s @returns {bigint} */
-function acr_http_parse__parseHexInt(s) {
+/** @param {string} s @returns {[bigint, bigint]} */
+function acr_http_parse__parseHexIntExt(s) {
   const n = al_len(s);
   if ((n === 0n)) {
-    return -1n;
+    return [-1n, 0n];
   } else {
     return acr_http_parse__parseHexLoop(s, 0n, n, 0n, 0n);
   }
@@ -555,7 +555,8 @@ function acr_http_parse__formatStatusLine(code) {
     }
     default:
     {
-      return ("HTTP/1.1 " + al_str(code) + " " + acr_http_parse__statusReason(code) + "\r\n");
+      const c = (((code >= 100n) && (code <= 999n)) ? code : 200n);
+      return ("HTTP/1.1 " + al_str(c) + " " + acr_http_parse__statusReason(c) + "\r\n");
     }
   }
 }
@@ -1571,22 +1572,29 @@ function acr_http_parse__consumeTrailers(fd, buf, timeoutMs, maxLines) {
   }
 }
 
-/**
- * Reads HTTP/1.1 chunked transfer-encoded body chunks, returning #('ok body rest-buf),
- * #('body-too-large detail ""), or #('err detail ""). Checks 61-bit sum wrap before max-body - total.
- */
+/** Packed initial chunked amplification budget: (65536 chunks << 20) | 65536 cumulative extension bytes. */
 // local
-/** @param {bigint} fd @param {string} buf @param {bigint} maxBody @param {bigint} timeoutMs @param {bigint} total @param {readonly string[]} parts @caps !io @returns {AcrHttpParse__RdRes} */
-function acr_http_parse__readChunkedLoop(fd, buf, maxBody, timeoutMs, total, parts) {
+/** @returns {bigint} */
+function acr_http_parse__chunkBudgetInit() {
+  return 68719542272n;
+}
+
+/** Reads HTTP/1.1 chunked body with packed chunk-count (<= 65536) and cumulative extension-byte (<= 64 KiB) bounds. */
+// local
+/** @param {bigint} fd @param {string} buf @param {bigint} maxBody @param {bigint} timeoutMs @param {bigint} total @param {bigint} budget @param {readonly string[]} parts @caps !io @returns {AcrHttpParse__RdRes} */
+function acr_http_parse__readChunkedBounded(fd, buf, maxBody, timeoutMs, total, budget, parts) {
   const lr = acr_http_parse__readLineCrlf(fd, buf, 1024n, timeoutMs, 0n);
   if ((!(al_eq(al_at(lr, 0n), sym("ok"))))) {
     return lr;
   } else {
-    const szLine = al_at(lr, 1n);
     const buf1 = al_at(lr, 2n);
-    const sz = acr_http_parse__parseHexInt(szLine);
+    const chunksLeft = (budget >> 20n);
+    const extLeft = (budget & 1048575n);
+    const [sz, elen] = acr_http_parse__parseHexIntExt(al_at(lr, 1n));
     if ((sz < 0n)) {
       return [sym("err"), "invalid chunk size", ""];
+    } else if ((elen > extLeft)) {
+      return [sym("err"), "chunk extensions too large", ""];
     } else if ((sz === 0n)) {
       const tr = acr_http_parse__consumeTrailers(fd, buf1, timeoutMs, 64n);
       if ((!(al_eq(al_at(tr, 0n), sym("ok"))))) {
@@ -1594,28 +1602,36 @@ function acr_http_parse__readChunkedLoop(fd, buf, maxBody, timeoutMs, total, par
       } else {
         return [sym("ok"), bytesConcat(reverse(parts)), al_at(tr, 2n)];
       }
-    } else if ((sz > al_wrap((1152921504606846975n - total)))) {
+    } else if ((chunksLeft <= 0n)) {
+      return [sym("err"), "too many chunks", ""];
+    } else if ((sz > al_wrap((1152921504606846973n - total)))) {
       return [sym("err"), "chunk size overflow", ""];
     } else if ((sz > al_wrap((maxBody - total)))) {
       return [sym("body-too-large"), "chunked body too large", ""];
     } else {
-      const br = acr_http_parse__readExactBody(fd, buf1, sz, timeoutMs);
+      const br = acr_http_parse__readExactBody(fd, buf1, al_wrap((sz + 2n)), timeoutMs);
       if ((!(al_eq(al_at(br, 0n), sym("ok"))))) {
         return br;
       } else {
-        const chunkData = al_at(br, 1n);
-        const buf2 = al_at(br, 2n);
-        const cr = acr_http_parse__readExactBody(fd, buf2, 2n, timeoutMs);
-        if ((!(al_eq(al_at(cr, 0n), sym("ok"))))) {
-          return cr;
-        } else if ((!(al_equal(al_at(cr, 1n), "\r\n")))) {
+        const chunkWire = al_at(br, 1n);
+        if ((!(al_truthy(stringEqAt(chunkWire, sz, "\r\n"))))) {
           return [sym("err"), "missing chunk CRLF", ""];
         } else {
-          return acr_http_parse__readChunkedLoop(fd, al_at(cr, 2n), maxBody, timeoutMs, al_wrap((total + sz)), cons(chunkData, parts));
+          return acr_http_parse__readChunkedBounded(fd, al_at(br, 2n), maxBody, timeoutMs, al_wrap((total + sz)), al_wrap((al_wrap((budget - 1048576n)) - elen)), cons(al_sub(chunkWire, 0n, sz), parts));
         }
       }
     }
   }
+}
+
+/**
+ * Reads HTTP/1.1 chunked transfer-encoded body chunks, returning #('ok body rest-buf),
+ * #('body-too-large detail ""), or #('err detail ""). Checks 61-bit sum wrap before max-body - total.
+ */
+// local
+/** @param {bigint} fd @param {string} buf @param {bigint} maxBody @param {bigint} timeoutMs @param {bigint} total @param {readonly string[]} parts @caps !io @returns {AcrHttpParse__RdRes} */
+function acr_http_parse__readChunkedLoop(fd, buf, maxBody, timeoutMs, total, parts) {
+  return acr_http_parse__readChunkedBounded(fd, buf, maxBody, timeoutMs, total, acr_http_parse__chunkBudgetInit(), parts);
 }
 
 /** Reads all remaining bytes from fd until clean EOF, allowing up to max-body bytes inclusively. */
@@ -1809,12 +1825,10 @@ function acr_http_parse__tlsConsumeTrailers(conn, buf, timeoutMs, maxLines) {
   }
 }
 
-/**
- * Reads HTTP/1.1 chunked transfer-encoded body chunks over TLS 1.3.
- * Checks 61-bit sum wrap before max-body - total and distinguishes body-too-large (413) from parse errors.
- */
-/** @param {tls.Tlsconnection} conn @param {string} buf @param {bigint} maxBody @param {bigint} timeoutMs @param {bigint} total @param {readonly string[]} parts @caps !io @returns {AcrHttpParse__TlsBufRes} */
-function acr_http_parse__tlsReadChunkedLoop(conn, buf, maxBody, timeoutMs, total, parts) {
+/** Reads HTTP/1.1 chunked body over TLS 1.3 with packed chunk-count and cumulative extension-byte bounds. */
+// local
+/** @param {tls.Tlsconnection} conn @param {string} buf @param {bigint} maxBody @param {bigint} timeoutMs @param {bigint} total @param {bigint} budget @param {readonly string[]} parts @caps !io @returns {AcrHttpParse__TlsBufRes} */
+function acr_http_parse__tlsReadChunkedBounded(conn, buf, maxBody, timeoutMs, total, budget, parts) {
   const __xar_m = acr_http_parse__tlsReadLineCrlf(conn, buf, 1024n, timeoutMs, 0n);
   if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpParse__TlsBufErr")) {
     const c1 = __xar_m.conn;
@@ -1830,9 +1844,13 @@ function acr_http_parse__tlsReadChunkedLoop(conn, buf, maxBody, timeoutMs, total
     const c1 = __xar_m.conn;
     const szLine = __xar_m.data;
     const buf1 = __xar_m.rest;
-    const sz = acr_http_parse__parseHexInt(szLine);
+    const chunksLeft = (budget >> 20n);
+    const extLeft = (budget & 1048575n);
+    const [sz, elen] = acr_http_parse__parseHexIntExt(szLine);
     if ((sz < 0n)) {
       return AcrHttpParse__TlsBufErr(c1, "invalid chunk size");
+    } else if ((elen > extLeft)) {
+      return AcrHttpParse__TlsBufErr(c1, "chunk extensions too large");
     } else if ((sz === 0n)) {
       const __xar_m_2 = acr_http_parse__tlsConsumeTrailers(c1, buf1, timeoutMs, 64n);
       if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrHttpParse__TlsBufErr")) {
@@ -1851,7 +1869,9 @@ function acr_http_parse__tlsReadChunkedLoop(conn, buf, maxBody, timeoutMs, total
         return AcrHttpParse__TlsBufOk(c2, bytesConcat(reverse(parts)), rest);
       }
       return null;
-    } else if ((sz > al_wrap((1152921504606846975n - total)))) {
+    } else if ((chunksLeft <= 0n)) {
+      return AcrHttpParse__TlsBufErr(c1, "too many chunks");
+    } else if ((sz > al_wrap((1152921504606846973n - total)))) {
       return AcrHttpParse__TlsBufErr(c1, "chunk size overflow");
     } else if ((sz > al_wrap((maxBody - total)))) {
       return AcrHttpParse__TlsBufTooLarge(c1, "chunked body too large");
@@ -1889,7 +1909,7 @@ function acr_http_parse__tlsReadChunkedLoop(conn, buf, maxBody, timeoutMs, total
           if ((!(al_equal(crlf, "\r\n")))) {
             return AcrHttpParse__TlsBufErr(c3, "missing chunk CRLF");
           } else {
-            return acr_http_parse__tlsReadChunkedLoop(c3, buf3, maxBody, timeoutMs, al_wrap((total + sz)), cons(chunkData, parts));
+            return acr_http_parse__tlsReadChunkedBounded(c3, buf3, maxBody, timeoutMs, al_wrap((total + sz)), al_wrap((al_wrap((budget - 1048576n)) - elen)), cons(chunkData, parts));
           }
         }
         return null;
@@ -1898,6 +1918,15 @@ function acr_http_parse__tlsReadChunkedLoop(conn, buf, maxBody, timeoutMs, total
     }
   }
   return null;
+}
+
+/**
+ * Reads HTTP/1.1 chunked transfer-encoded body chunks over TLS 1.3.
+ * Checks 61-bit sum wrap before max-body - total and distinguishes body-too-large (413) from parse errors.
+ */
+/** @param {tls.Tlsconnection} conn @param {string} buf @param {bigint} maxBody @param {bigint} timeoutMs @param {bigint} total @param {readonly string[]} parts @caps !io @returns {AcrHttpParse__TlsBufRes} */
+function acr_http_parse__tlsReadChunkedLoop(conn, buf, maxBody, timeoutMs, total, parts) {
+  return acr_http_parse__tlsReadChunkedBounded(conn, buf, maxBody, timeoutMs, total, acr_http_parse__chunkBudgetInit(), parts);
 }
 
 /** Reads all remaining TLS application data until authenticated close_notify EOF, allowing up to max-body bytes inclusively. */
@@ -1919,6 +1948,292 @@ function acr_http_parse__tlsReadUntilEofLoop(conn, maxBody, timeoutMs, total, ch
       } else {
         return acr_http_parse__tlsReadUntilEofLoop(c1, maxBody, timeoutMs, al_wrap((total + al_len(d1))), cons(d1, chunks));
       }
+    }
+  }
+}
+
+/** A byte source of the -dl readers: a plain TCP fd, or a TLS 1.3 connection threaded through every read. */
+/** @typedef {{ tag: "AcrHttpParse__DlFd", fd: bigint } | { tag: "AcrHttpParse__DlTls", conn: tls.Tlsconnection }} AcrHttpParse__DlSrc */
+/** @param {bigint} fd @returns {AcrHttpParse__DlSrc} */
+function AcrHttpParse__DlFd(fd) { return { tag: "AcrHttpParse__DlFd", fd }; }
+/** @param {tls.Tlsconnection} conn @returns {AcrHttpParse__DlSrc} */
+function AcrHttpParse__DlTls(conn) { return { tag: "AcrHttpParse__DlTls", conn }; }
+
+/**
+ * -dl reader result: tag 'ok, 'timeout, 'too-large, 'eof / 'err (nothing read), 'eof-partial / 'err-partial, or
+ * 'bad (malformed framing); the bytes read (or a detail), the bytes buffered past them, and the latest source.
+ */
+class AcrHttpParse__DlRes {
+  constructor(tag, data, rest, src) {
+    this.tag = tag;
+    this.data = data;
+    this.rest = rest;
+    this.src = src;
+    Object.freeze(this);
+  }
+}
+
+/** Milliseconds left before the monotonic deadline dl-ns (0 once it passed). */
+/** @param {bigint} dlNs @caps !io @returns {bigint} */
+function acr_http_parse__dlLeftMs(dlNs) {
+  const rem = al_wrap((dlNs - net.acrMonotonicNs()));
+  if ((rem <= 0n)) {
+    return 0n;
+  } else {
+    return al_wrap(al_div(al_wrap((rem + 999999n)), 1000000n));
+  }
+}
+
+/** Plain socket reads may resume after a one-second slice, but early failures are terminal. */
+// local
+/** @param {AcrHttpParse__DlSrc} s @param {bigint} fd @param {bigint} want @param {bigint} dl @caps !io @returns {[string, AcrHttpParse__DlSrc, string]} */
+function acr_http_parse__dlReadFd(s, fd, want, dl) {
+  const left = acr_http_parse__dlLeftMs(dl);
+  const w = ((left > 1000n) ? 1000n : left);
+  const slack = ((w < 40n) ? al_wrap(al_div(al_wrap((w + 1n)), 2n)) : 20n);
+  const t0 = net.acrMonotonicNs();
+  const r = ((left <= 0n) ? null : net.acrTcpReadOpt(fd, want, w));
+  if ((!(r === null))) {
+    return [sym("ok"), s, r];
+  } else if ((left <= 0n)) {
+    return [sym("timeout"), s, ""];
+  } else if ((al_wrap((net.acrMonotonicNs() - t0)) < al_wrap((al_wrap((w - slack)) * 1000000n)))) {
+    return [sym("err"), s, ""];
+  } else if ((acr_http_parse__dlLeftMs(dl) <= 0n)) {
+    return [sym("timeout"), s, ""];
+  } else {
+    return acr_http_parse__dlReadFd(s, fd, want, dl);
+  }
+}
+
+/** A TLS read claims its state and closes on failure, so it gets the full remaining deadline exactly once. */
+// local
+/** @param {AcrHttpParse__DlSrc} s @param {bigint} want @param {bigint} dl @caps !io @returns {[string, AcrHttpParse__DlSrc, string]} */
+function acr_http_parse__dlRead(s, want, dl) {
+  const __xar_m = s;
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpParse__DlFd")) {
+    const fd = __xar_m.fd;
+    return acr_http_parse__dlReadFd(s, fd, want, dl);
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrHttpParse__DlTls")) {
+    const c = __xar_m.conn;
+    const r = tlsReadChunkDl(c, dl);
+    return [al_at(r, 0n), AcrHttpParse__DlTls(al_at(r, 1n)), al_at(r, 2n)];
+  }
+  return null;
+}
+
+/** DlRes for a failed dl-read: 'timeout, or err-tag for any other failure. */
+// local
+/** @param {[string, AcrHttpParse__DlSrc, string]} rd @param {string} errTag @returns {AcrHttpParse__DlRes} */
+function acr_http_parse__dlFail(rd, errTag) {
+  return acr_http_parse__makeDlres(
+    (al_eq(al_at(rd, 0n), sym("timeout")) ? sym("timeout") : errTag),
+    "read failed",
+    "",
+    al_at(rd, 1n)
+  );
+}
+
+/** Joined reversed pieces. */
+// local
+/** @param {readonly string[]} parts @returns {string} */
+function acr_http_parse__dlJoin(parts) {
+  if ((tail(parts) === null)) {
+    if ((parts === null)) {
+      return "";
+    } else {
+      return head(parts);
+    }
+  } else {
+    return bytesConcat(reverse(parts));
+  }
+}
+
+/**
+ * Bytes from buf then s until delim, the cap checked as bytes arrive: 'ok with the bytes before delim and the rest,
+ * 'too-large once cap bytes hold no delimiter or it starts beyond cap (no byte after it is ever parsed).
+ */
+/** @param {AcrHttpParse__DlSrc} s @param {string} buf @param {string} delim @param {bigint} cap @param {bigint} dl @caps !io @returns {AcrHttpParse__DlRes} */
+function acr_http_parse__readHeaderRangeDl(s, buf, delim, cap, dl) {
+  const k = stringFind(buf, delim, 0n);
+  if ((k > cap)) {
+    return acr_http_parse__makeDlres(sym("too-large"), "head too large", "", s);
+  } else if ((k >= 0n)) {
+    return acr_http_parse__makeDlres(
+      sym("ok"),
+      al_sub(buf, 0n, k),
+      al_sub(buf, al_wrap((k + al_len(delim))), al_len(buf)),
+      s
+    );
+  } else if ((al_len(buf) >= al_wrap((cap + al_len(delim))))) {
+    return acr_http_parse__makeDlres(sym("too-large"), "head too large", "", s);
+  } else {
+    return acr_http_parse__delimDlLoop(s, (al_equal(buf, "") ? null : [buf]), al_len(buf), tlsTail(buf, al_wrap((al_len(delim) - 1n))), delim, cap, dl);
+  }
+}
+
+/** Gather loop of read-header-range-dl: searches only each new read and the tail before it. */
+// local
+/** @param {AcrHttpParse__DlSrc} s @param {readonly string[]} parts @param {bigint} total @param {string} tail_2 @param {string} delim @param {bigint} cap @param {bigint} dl @caps !io @returns {AcrHttpParse__DlRes} */
+function acr_http_parse__delimDlLoop(s, parts, total, tail_2, delim, cap, dl) {
+  const rd = acr_http_parse__dlRead(s, 4096n, dl);
+  if ((!(al_eq(al_at(rd, 0n), sym("ok"))))) {
+    return acr_http_parse__dlFail(rd, ((total === 0n) ? sym("err") : sym("err-partial")));
+  } else if ((al_len(al_at(rd, 2n)) === 0n)) {
+    return acr_http_parse__makeDlres(
+      ((total === 0n) ? sym("eof") : sym("eof-partial")),
+      "eof",
+      "",
+      al_at(rd, 1n)
+    );
+  } else {
+    const d = al_at(rd, 2n);
+    const probe = (tail_2 + d);
+    const k = stringFind(probe, delim, 0n);
+    const n = al_wrap((total + al_len(d)));
+    if ((k >= 0n)) {
+      return acr_http_parse__readHeaderRangeDl(al_at(rd, 1n), acr_http_parse__dlJoin(cons(d, parts)), delim, cap, dl);
+    } else if ((n >= al_wrap((cap + al_len(delim))))) {
+      return acr_http_parse__makeDlres(sym("too-large"), "head too large", "", al_at(rd, 1n));
+    } else {
+      return acr_http_parse__delimDlLoop(al_at(rd, 1n), cons(d, parts), n, tlsTail(probe, al_wrap((al_len(delim) - 1n))), delim, cap, dl);
+    }
+  }
+}
+
+/** Exactly want bytes from buf then s before dl: 'ok bytes rest, or 'timeout / 'err-partial / 'eof-partial. */
+/** @param {AcrHttpParse__DlSrc} s @param {string} buf @param {bigint} want @param {bigint} dl @caps !io @returns {AcrHttpParse__DlRes} */
+function acr_http_parse__readExactLoopDl(s, buf, want, dl) {
+  if ((al_len(buf) >= want)) {
+    return acr_http_parse__makeDlres(sym("ok"), al_sub(buf, 0n, want), al_sub(buf, want, al_len(buf)), s);
+  } else {
+    return acr_http_parse__exactDlLoop(s, [buf], al_len(buf), want, dl);
+  }
+}
+
+/** Read loop of read-exact-loop-dl over reversed pieces (no quadratic copying). */
+// local
+/** @param {AcrHttpParse__DlSrc} s @param {readonly string[]} parts @param {bigint} got @param {bigint} want @param {bigint} dl @caps !io @returns {AcrHttpParse__DlRes} */
+function acr_http_parse__exactDlLoop(s, parts, got, want, dl) {
+  if ((got >= want)) {
+    return acr_http_parse__readExactLoopDl(s, acr_http_parse__dlJoin(parts), want, dl);
+  } else {
+    const rd = acr_http_parse__dlRead(s, ((al_wrap((want - got)) < 16384n) ? al_wrap((want - got)) : 16384n), dl);
+    if ((!(al_eq(al_at(rd, 0n), sym("ok"))))) {
+      return acr_http_parse__dlFail(rd, sym("err-partial"));
+    } else if ((al_len(al_at(rd, 2n)) === 0n)) {
+      return acr_http_parse__makeDlres(sym("eof-partial"), "eof in body", "", al_at(rd, 1n));
+    } else {
+      return acr_http_parse__exactDlLoop(al_at(rd, 1n), cons(al_at(rd, 2n), parts), al_wrap((got + al_len(al_at(rd, 2n)))), want, dl);
+    }
+  }
+}
+
+/** One CRLF-terminated line of at most max-line bytes before dl. */
+/** @param {AcrHttpParse__DlSrc} s @param {string} buf @param {bigint} maxLine @param {bigint} dl @caps !io @returns {AcrHttpParse__DlRes} */
+function acr_http_parse__readLineCrlfDl(s, buf, maxLine, dl) {
+  const r = acr_http_parse__readHeaderRangeDl(s, buf, "\r\n", maxLine, dl);
+  if (al_eq(acr_http_parse__dlresTag(r), sym("too-large"))) {
+    return acr_http_parse__makeDlres(sym("bad"), "line too long", "", acr_http_parse__dlresSrc(r));
+  } else {
+    return r;
+  }
+}
+
+/** Chunked trailer lines until the empty line (each checked by trailer-line-ok-p, at most n lines). */
+// local
+/** @param {AcrHttpParse__DlSrc} s @param {string} buf @param {bigint} dl @param {bigint} n @caps !io @returns {AcrHttpParse__DlRes} */
+function acr_http_parse__trailersDl(s, buf, dl, n) {
+  const lr = acr_http_parse__readLineCrlfDl(s, buf, 8192n, dl);
+  if ((!(al_eq(acr_http_parse__dlresTag(lr), sym("ok"))))) {
+    return lr;
+  } else if ((al_len(acr_http_parse__dlresData(lr)) === 0n)) {
+    return acr_http_parse__makeDlres(
+      sym("ok"),
+      "",
+      acr_http_parse__dlresRest(lr),
+      acr_http_parse__dlresSrc(lr)
+    );
+  } else if (((n <= 0n) || (!al_truthy(acr_http_parse__trailerLineOkP(acr_http_parse__dlresData(lr)))))) {
+    return acr_http_parse__makeDlres(sym("bad"), "invalid trailer line", "", acr_http_parse__dlresSrc(lr));
+  } else {
+    return acr_http_parse__trailersDl(acr_http_parse__dlresSrc(lr), acr_http_parse__dlresRest(lr), dl, al_wrap((n - 1n)));
+  }
+}
+
+/** Discard up to 64 well-formed HTTP/1.1 trailers, requiring a final empty line before reporting success. */
+/** @param {AcrHttpParse__DlSrc} s @param {string} buf @param {bigint} dl @caps !io @returns {AcrHttpParse__DlRes} */
+function acr_http_parse__readChunkedTrailersDl(s, buf, dl) {
+  return acr_http_parse__trailersDl(s, buf, dl, 64n);
+}
+
+/** Deadline-bounded chunked body loop with packed chunk-count and cumulative extension-byte bounds. */
+// local
+/** @param {AcrHttpParse__DlSrc} s @param {string} buf @param {bigint} maxBody @param {bigint} dl @param {bigint} total @param {bigint} budget @param {readonly string[]} parts @caps !io @returns {AcrHttpParse__DlRes} */
+function acr_http_parse__readChunkedDlBounded(s, buf, maxBody, dl, total, budget, parts) {
+  const lr = acr_http_parse__readLineCrlfDl(s, buf, 1024n, dl);
+  if ((!(al_eq(acr_http_parse__dlresTag(lr), sym("ok"))))) {
+    return lr;
+  } else {
+    const s1 = acr_http_parse__dlresSrc(lr);
+    const chunksLeft = (budget >> 20n);
+    const extLeft = (budget & 1048575n);
+    const [sz, elen] = acr_http_parse__parseHexIntExt(acr_http_parse__dlresData(lr));
+    if ((sz < 0n)) {
+      return acr_http_parse__makeDlres(sym("bad"), "invalid chunk size", "", s1);
+    } else if ((elen > extLeft)) {
+      return acr_http_parse__makeDlres(sym("bad"), "chunk extensions too large", "", s1);
+    } else if ((sz === 0n)) {
+      const tr = acr_http_parse__readChunkedTrailersDl(s1, acr_http_parse__dlresRest(lr), dl);
+      if (al_eq(acr_http_parse__dlresTag(tr), sym("ok"))) {
+        return acr_http_parse__makeDlres(
+          sym("ok"),
+          acr_http_parse__dlJoin(parts),
+          acr_http_parse__dlresRest(tr),
+          acr_http_parse__dlresSrc(tr)
+        );
+      } else {
+        return tr;
+      }
+    } else if ((chunksLeft <= 0n)) {
+      return acr_http_parse__makeDlres(sym("bad"), "too many chunks", "", s1);
+    } else if ((sz > al_wrap((1152921504606846973n - total)))) {
+      return acr_http_parse__makeDlres(sym("bad"), "chunk size overflow", "", s1);
+    } else if ((sz > al_wrap((maxBody - total)))) {
+      return acr_http_parse__makeDlres(sym("too-large"), "chunked body too large", "", s1);
+    } else {
+      const br = acr_http_parse__readExactLoopDl(s1, acr_http_parse__dlresRest(lr), al_wrap((sz + 2n)), dl);
+      if ((!(al_eq(acr_http_parse__dlresTag(br), sym("ok"))))) {
+        return br;
+      } else if ((!(al_truthy(stringEqAt(acr_http_parse__dlresData(br), sz, "\r\n"))))) {
+        return acr_http_parse__makeDlres(sym("bad"), "missing chunk CRLF", "", acr_http_parse__dlresSrc(br));
+      } else {
+        return acr_http_parse__readChunkedDlBounded(acr_http_parse__dlresSrc(br), acr_http_parse__dlresRest(br), maxBody, dl, al_wrap((total + sz)), al_wrap((al_wrap((budget - 1048576n)) - elen)), cons(al_sub(acr_http_parse__dlresData(br), 0n, sz), parts));
+      }
+    }
+  }
+}
+
+/** Chunked body of at most max-body bytes before dl ('too-large past max-body, 'bad on malformed framing). */
+/** @param {AcrHttpParse__DlSrc} s @param {string} buf @param {bigint} maxBody @param {bigint} dl @param {bigint} total @param {readonly string[]} parts @caps !io @returns {AcrHttpParse__DlRes} */
+function acr_http_parse__readChunkedLoopDl(s, buf, maxBody, dl, total, parts) {
+  return acr_http_parse__readChunkedDlBounded(s, buf, maxBody, dl, total, acr_http_parse__chunkBudgetInit(), parts);
+}
+
+/** Body delimited by connection close: every byte until EOF, at most max-body bytes, before dl. */
+/** @param {AcrHttpParse__DlSrc} s @param {readonly string[]} parts @param {bigint} total @param {bigint} maxBody @param {bigint} dl @caps !io @returns {AcrHttpParse__DlRes} */
+function acr_http_parse__readUntilEofDl(s, parts, total, maxBody, dl) {
+  if ((total > maxBody)) {
+    return acr_http_parse__makeDlres(sym("too-large"), "body too large", "", s);
+  } else {
+    const rd = acr_http_parse__dlRead(s, 16384n, dl);
+    if ((!(al_eq(al_at(rd, 0n), sym("ok"))))) {
+      return acr_http_parse__dlFail(rd, sym("err-partial"));
+    } else if ((al_len(al_at(rd, 2n)) === 0n)) {
+      return acr_http_parse__makeDlres(sym("ok"), acr_http_parse__dlJoin(parts), "", al_at(rd, 1n));
+    } else {
+      return acr_http_parse__readUntilEofDl(al_at(rd, 1n), cons(al_at(rd, 2n), parts), al_wrap((total + al_len(al_at(rd, 2n)))), maxBody, dl);
     }
   }
 }

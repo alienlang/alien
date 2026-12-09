@@ -1,0 +1,279 @@
+;;; tests/web/w8_verify_neg_test.aln -- Fail-closed negative verification suite for Wave 8 Lean 4 proofs (§8.1)
+;;; Tests every Wave 8 integrity rejection reason independently on isolated scratch mirror trees
+;;; (re-pinning prefix-sha256 for every defect except the deliberate prefix edit so each case trips
+;;; only its intended check), plus the positive control and the direct `rv_pins/verify-wave8-all-map`
+;;; missing-witness-map seam (which needs no `lean` and always runs).
+
+(import crypto :as crypto)
+
+;; True iff haystack contains needle at or after byte 0.
+(def- str-has ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Trim leading and trailing ASCII whitespace (space, tab, CR, LF).
+(def- ws-byte-p ((c i64)) -> bool
+  (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
+
+;; Scan forward to first non-whitespace byte in s.
+(def- trim-lo ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (ws-byte-p (byte s i))) (trim-lo s (fx+ i 1) n) i))
+
+;; Scan backward to end of non-whitespace bytes in s.
+(def- trim-hi ((s str) (lo i64) (hi i64)) -> i64
+  (if (and (fx> hi lo) (ws-byte-p (byte s (fx- hi 1)))) (trim-hi s lo (fx- hi 1)) hi))
+
+;; Trim surrounding ASCII whitespace from s.
+(def- str-trim ((s str)) -> str
+  (let* ((n (len s)) (lo (trim-lo s 0 n)) (hi (trim-hi s lo n)))
+    (sub s lo hi)))
+
+;; Normalize CRLF pairs to LF.
+(def- norm-lf-loop ((txt str) (pos i64) (n i64) (acc (list str))) -> str
+  (let ((hit (string-find txt "\r\n" pos)))
+    (if (fx< hit 0)
+      (bytes-concat (reverse (cons (sub txt pos n) acc)))
+      (norm-lf-loop txt (fx+ hit 2) n (cons "\n" (cons (sub txt pos hit) acc))))))
+
+;; Split LF-normalized text into lines.
+(def- split-lf-loop ((txt str) (pos i64) (n i64) (acc (list str))) -> (list str)
+  (let ((hit (bytes-find-byte txt pos 10)))
+    (if (fx< hit 0)
+      (reverse (cons (sub txt pos n) acc))
+      (split-lf-loop txt (fx+ hit 1) n (cons (sub txt pos hit) acc)))))
+
+;; Replace all occurrences of old with repl inside txt.
+(def- replace-all-loop ((txt str) (old str) (repl str) (pos i64) (n i64) (olen i64) (acc (list str))) -> str
+  (let ((hit (string-find txt old pos)))
+    (if (fx< hit 0)
+      (bytes-concat (reverse (cons (sub txt pos n) acc)))
+      (replace-all-loop txt old repl (fx+ hit olen) n olen (cons repl (cons (sub txt pos hit) acc))))))
+
+;; Compute the SHA-256 hex digest of the prefix before `-- BEGIN GENERATED W8 VECTORS`.
+(def- calc-prefix-sha ((raw str)) -> str
+  (let* ((norm (norm-lf-loop raw 0 (len raw) nil))
+         (hit (string-find norm "-- BEGIN GENERATED W8 VECTORS" 0))
+         (pref (if (fx>= hit 0) (sub norm 0 hit) norm)))
+    (crypto/sha256-hex pref)))
+
+;; Format a valid `(w8-pin ...)` file for the given Lean version and prefix SHA-256.
+(def- make-pins-text ((lver str) (sha str)) -> str
+  (cat "(w8-pin\n  (lean-version \"" lver "\")\n  (prefix-sha256 \"" sha "\"))\n"))
+
+;; Remove every line whose trimmed prefix starts with `pfx`.
+(def- drop-lines-starting ((lines (list str)) (pfx str) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let ((ln (car lines)))
+      (drop-lines-starting (cdr lines) pfx
+        (if (string-eq-at (str-trim ln) 0 pfx) acc (cons ln acc))))))
+
+;; Remove only the first line matching exact trimmed text `target`.
+(def- drop-first-exact ((lines (list str)) (target str) (done bool) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let ((ln (car lines)))
+      (if (and (not done) (equal (str-trim ln) target))
+        (drop-first-exact (cdr lines) target t acc)
+        (drop-first-exact (cdr lines) target done (cons ln acc))))))
+
+;; Insert `ins` immediately after line 1 (preserving the Wave 8 file marker on line 1).
+(def- insert-after-line1 ((raw str) (ins str)) -> str
+  (let ((nl (bytes-find-byte raw 0 10)))
+    (if (fx< nl 0)
+      (cat raw "\n" ins "\n")
+      (cat (sub raw 0 (fx+ nl 1)) ins "\n" (sub raw (fx+ nl 1) (len raw))))))
+
+;; Run a POSIX sh command via sys-exec and return `#(rc stdout stderr)`.
+(def- run-sh ((cmd str)) -> (tuple i64 str str) !exec
+  (let ((r (sys-exec (list "/bin/sh" "-c" cmd) "")))
+    (vec (at r 0) (at r 1) (at r 2))))
+
+;; Locate repository root via `pwd -P`.
+(def- detect-root () -> (? str) !exec
+  (let* ((r (run-sh "d=$(pwd -P); while [ \"$d\" != / ]; do [ -f \"$d/bench/verify/run_verify.aln\" ] && [ -f \"$d/bench/verify/web/AlienWebWave8Safety.lean\" ] && { printf '%s' \"$d\"; exit 0; }; d=$(dirname \"$d\"); done; exit 1"))
+         (out (str-trim (at r 1))))
+    (if (and (fx= (at r 0) 0) (fx> (len out) 0)) out nil)))
+
+;; Probe for `lean` on PATH.
+(def- has-lean-p () -> bool !exec
+  (fx= (at (run-sh "command -v lean >/dev/null 2>&1") 0) 0))
+
+;; Create an isolated temporary directory via `mktemp -d`.
+(def- mktemp-dir ((pfx str)) -> (? str) !exec
+  (let* ((r (run-sh (cat "mktemp -d \"${TMPDIR:-/tmp}/" pfx ".XXXXXX\"")))
+         (out (str-trim (at r 1))))
+    (if (and (fx= (at r 0) 0) (fx> (len out) 0)) out nil)))
+
+;; Remove a temporary directory recursively.
+(def- rm-rf ((dir str)) -> i64 !exec
+  (at (run-sh (cat "rm -rf -- '" dir "'")) 0))
+
+;; Create a directory path via `mkdir -p`.
+(def- mkdir-p ((dir str)) -> i64 !exec
+  (at (run-sh (cat "mkdir -p -- '" dir "'")) 0))
+
+;; Populate a private scratch mirror root containing canonical relative Wave 8 paths.
+(def- setup-mirror ((dir str) (lean-txt str) (pins-txt (? str)) (vecs-txt str)) -> bool (!fs !exec)
+  (progn
+    (mkdir-p (cat dir "/bench/verify/web"))
+    (mkdir-p (cat dir "/tests/web"))
+    (write-file (cat dir "/bench/verify/verif_targets.aln") "; mirror marker\n")
+    (write-file (cat dir "/bench/verify/web/AlienWebWave8Safety.lean") lean-txt)
+    (if (not (null pins-txt))
+      (write-file (cat dir "/bench/verify/web/AlienWebWave8Safety.pins") pins-txt)
+      0)
+    (write-file (cat dir "/tests/web/w8_vectors.sexp") vecs-txt)
+    t))
+
+;; Run `run_verify.aln --verify-acr-file <target>` with `mirror` as working directory.
+(def- run-mirror-verify ((root str) (mirror str) (target str)) -> (tuple i64 str) !exec
+  (let* ((cmd (cat "cd '" mirror "' && exec '" root "/build/alien-run' --lib-dir '" root "/lib' '"
+                   root "/bench/verify/run_verify.aln' --verify-acr-file '" target "'"))
+         (r (run-sh cmd)))
+    (vec (at r 0) (cat (at r 1) "\n" (at r 2)))))
+
+;; Execute one negative mirror test case: assert non-zero exit AND exact expected rejection substring.
+(def- check-neg-case ((root str) (name str) (lean-txt str) (pins-opt (? str)) (vecs-txt str)
+                      (repin bool) (want-substr str) (alt-rel (? str))) -> bool (!io !fs !exec)
+  (let ((tmp (mktemp-dir "w8_neg_mirror")))
+    (if (null tmp)
+      (progn (print-err (cat "[FAIL] " name ": mktemp-dir failed")) nil)
+      (let* ((pins (cond
+                     ((null pins-opt) nil)
+                     (repin (make-pins-text "4.36.0" (calc-prefix-sha lean-txt)))
+                     (t pins-opt)))
+             (_ (setup-mirror tmp lean-txt pins vecs-txt))
+             (target (if (null alt-rel)
+                       (cat tmp "/bench/verify/web/AlienWebWave8Safety.lean")
+                       (let ((tp (cat tmp "/" alt-rel)))
+                         (progn
+                           (mkdir-p (cat tmp "/bench/verify/web"))
+                           (write-file tp lean-txt)
+                           tp))))
+             (res (run-mirror-verify root tmp target))
+             (rc (at res 0))
+             (out (at res 1))
+             (ok (and (not (fx= rc 0))
+                      (str-has out "[REJECT] ")
+                      (str-has out want-substr))))
+        (progn
+          (rm-rf tmp)
+          (if ok
+            (progn (print (cat "  [PASS] neg:" name)) t)
+            (progn
+              (print-err (cat "  [FAIL] neg:" name " (rc=" (str rc) ", want '" want-substr "')"))
+              (print-err (cat "         output: " (str-trim out)))
+              nil)))))))
+
+;; Run the direct `rv_pins/verify-wave8-all-map` unit seam (needs no `lean`, always runs).
+(def- run-witness-map-seam ((root str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((tmp (mktemp-dir "w8_map_seam")))
+    (if (null tmp)
+      (progn (print-err "[FAIL] witness-map-seam: mktemp-dir failed") nil)
+      (let* ((seam-path (cat tmp "/seam_driver.aln"))
+             (seam-src (cat
+               "(import str :as s)\n"
+               "(import rv_pins :as rvp)\n"
+               "(def main () -> i64 (!io !fs-ro)\n"
+               "  (let* ((raw (read-file \"" root "/bench/verify/web/AlienWebWave8Safety.lean\"))\n"
+               "         (pins (read-file \"" root "/bench/verify/web/AlienWebWave8Safety.pins\"))\n"
+               "         (vecs (read-file \"" root "/tests/web/w8_vectors.sexp\"))\n"
+               "         (wmap (rvp/wave8-witness-map))\n"
+               "         (dropped (car (car wmap)))\n"
+               "         (r-neg (rvp/verify-wave8-all-map raw pins vecs \"Lean (version 4.36.0, release)\" (cdr wmap)))\n"
+               "         (r-pos (rvp/verify-wave8-all-map raw pins vecs \"Lean (version 4.36.0, release)\" wmap))\n"
+               "         (neg-ok (and (eq (car r-neg) 'err) (s/contains (cdr r-neg) (cat \"no witness-map entry for \" dropped))))\n"
+               "         (pos-ok (eq (car r-pos) 'ok)))\n"
+               "    (if (and neg-ok pos-ok)\n"
+               "      (progn (print \"SEAM_PASS\") 0)\n"
+               "      (progn (print-err (cat \"SEAM_FAIL neg=\" (str r-neg) \" pos=\" (str r-pos))) 1))))\n")))
+        (progn
+          (write-file (cat tmp "/rv_pins.aln") (read-file (cat root "/bench/verify/rv_pins.aln")))
+          (write-file (cat tmp "/rv_w7_vectors.aln") (read-file (cat root "/bench/verify/rv_w7_vectors.aln")))
+          (write-file (cat tmp "/rv_w8_vectors.aln") (read-file (cat root "/bench/verify/rv_w8_vectors.aln")))
+          (write-file seam-path seam-src)
+          (let* ((cmd (cat "'" root "/build/alien' -O2 --caps io,fs-ro --lib-dir '" root "/lib' --file '" seam-path "' --run main"))
+                 (r (run-sh cmd))
+                 (rc (at r 0))
+                 (out (cat (at r 1) "\n" (at r 2)))
+                 (ok (and (fx= rc 0) (str-has out "SEAM_PASS"))))
+            (progn
+              (rm-rf tmp)
+              (if ok
+                (progn (print "  [PASS] seam:verify-wave8-all-map (missing entry rejected + full map accepted)") t)
+                (progn (print-err (cat "  [FAIL] seam:verify-wave8-all-map: " (str-trim out))) nil)))))))))
+
+;; Run all 15 negative mirror cases + positive control when `lean` is available.
+(def- run-mirror-suite ((root str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((lean-raw (read-file (cat root "/bench/verify/web/AlienWebWave8Safety.lean")))
+         (pins-raw (read-file (cat root "/bench/verify/web/AlienWebWave8Safety.pins")))
+         (vecs-raw (read-file (cat root "/tests/web/w8_vectors.sexp")))
+         (norm (norm-lf-loop lean-raw 0 (len lean-raw) nil))
+         (lines (split-lf-loop norm 0 (len norm) nil))
+         (no-one-aud (string-join (drop-first-exact lines "#print axioms AlienWebWave8Safety.LivePatchSafety.patch_bounded" nil nil) "\n"))
+         (no-all-aud (string-join (drop-lines-starting lines "#print axioms" nil) "\n"))
+         (no-markers (string-join (drop-lines-starting (drop-lines-starting lines "-- BEGIN GENERATED W8 VECTORS" nil) "-- END GENERATED W8 VECTORS" nil) "\n"))
+         (old-v40 "theorem vec_40 : AlienWebWave8Safety.VectorHelpers.vCfinishTwice = true := by decide")
+         (stale-vec (replace-all-loop lean-raw old-v40 "theorem vec_40 : True := by decide" 0 (len lean-raw) (len old-v40) nil))
+         (old-wit "theorem live_witness_move ")
+         (no-wit (replace-all-loop lean-raw old-wit "private theorem live_witness_move_renamed " 0 (len lean-raw) (len old-wit) nil))
+         (no-marker1 (string-join (cdr lines) "\n"))
+         (edited-prefix (insert-after-line1 lean-raw "-- deliberate prefix edit"))
+         (with-mathlib (insert-after-line1 lean-raw "import Mathlib"))
+         (with-std (insert-after-line1 lean-raw "import Std"))
+         (with-sorry (insert-after-line1 lean-raw "theorem bad_sorry : False := by sorry"))
+         (with-char-quote-sorry (insert-after-line1 lean-raw "def bad_q_char : Char := '\"'\ntheorem bad_q_sorry : False := by sorry"))
+         (with-axiom (insert-after-line1 lean-raw "axiom bad_ax : False"))
+         (bad-ver-pins (make-pins-text "4.99.0" (calc-prefix-sha lean-raw)))
+         (_pre (run-sh (cat "'" root "/build/alien-run' --lib-dir '" root "/lib' --build-only '" root "/bench/verify/run_verify.aln' >/dev/null")))
+         (c1 (check-neg-case root "missing-pins" lean-raw nil vecs-raw nil "AlienWebWave8Safety.pins:" nil))
+         (c2 (check-neg-case root "wrong-lean-version" lean-raw bad-ver-pins vecs-raw nil "Lean toolchain mismatch" nil))
+         (c3 (check-neg-case root "edited-prefix-sha" edited-prefix pins-raw vecs-raw nil "prefix-sha256 mismatch" nil))
+         (c4 (check-neg-case root "import-mathlib" with-mathlib pins-raw vecs-raw t "forbidden import 'Mathlib'" nil))
+         (c5 (check-neg-case root "import-std" with-std pins-raw vecs-raw t "forbidden import 'Std'" nil))
+         (c6 (check-neg-case root "missing-one-print-axioms" no-one-aud pins-raw vecs-raw t
+                             "missing explicit '#print axioms' for AlienWebWave8Safety.LivePatchSafety.patch_bounded" nil))
+         (c7 (check-neg-case root "no-print-axioms-at-all" no-all-aud pins-raw vecs-raw t "no explicit axiom audits" nil))
+         (c8 (check-neg-case root "missing-gen-markers" no-markers pins-raw vecs-raw nil "generated-region marker error" nil))
+         (c9 (check-neg-case root "stale-gen-region" stale-vec pins-raw vecs-raw t "generated vector region differs" nil))
+         (c10 (check-neg-case root "added-sorry" with-sorry pins-raw vecs-raw t "forbidden token 'sorry'" nil))
+         (c10b (check-neg-case root "char-lit-quote-sorry" with-char-quote-sorry pins-raw vecs-raw t "forbidden token 'sorry'" nil))
+         (c11 (check-neg-case root "added-axiom" with-axiom pins-raw vecs-raw t "forbidden token 'axiom'" nil))
+         (c12 (check-neg-case root "missing-witness" no-wit pins-raw vecs-raw t "witness missing" nil))
+         (c13 (check-neg-case root "missing-marker-line" no-marker1 pins-raw vecs-raw t "missing Wave 8 marker line" nil))
+         (c14 (check-neg-case root "renamed-copy-with-marker" lean-raw pins-raw vecs-raw nil
+                              "marker outside the canonical file" "bench/verify/web/Copy.lean"))
+         (c15 (check-neg-case root "wrong-canonical-dir" lean-raw pins-raw vecs-raw nil
+                              "not the canonical path" "bench/verify/AlienWebWave8Safety.lean"))
+         (pos-tmp (mktemp-dir "w8_pos_mirror"))
+         (c16 (if (null pos-tmp)
+                (progn (print-err "  [FAIL] pos:unmodified-mirror: mktemp-dir failed") nil)
+                (let* ((_ (setup-mirror pos-tmp lean-raw pins-raw vecs-raw))
+                       (res (run-mirror-verify root pos-tmp (cat pos-tmp "/bench/verify/web/AlienWebWave8Safety.lean")))
+                       (rc (at res 0))
+                       (out (at res 1))
+                       (ok (and (fx= rc 0) (str-has out "[OK] AlienWebWave8Safety.lean:"))))
+                  (progn
+                    (rm-rf pos-tmp)
+                    (if ok
+                      (progn (print "  [PASS] pos:unmodified-mirror") t)
+                      (progn (print-err (cat "  [FAIL] pos:unmodified-mirror (rc=" (str rc) "): " (str-trim out))) nil)))))))
+    (and c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c10b c11 c12 c13 c14 c15 c16)))
+
+;; Main entrypoint: runs direct unit seam unconditionally and mirror suite when `lean` is on PATH.
+(def main () -> i64 (!io !fs !fs-ro !exec)
+  (let ((root (detect-root)))
+    (if (null root)
+      (progn (print-err "ERROR: could not locate repo root") 1)
+      (let ((seam-ok (run-witness-map-seam root)))
+        (cond
+          ((not seam-ok) 1)
+          ((not (has-lean-p))
+           (progn
+             (print "[SKIP] w8_verify_neg_test: lean not found")
+             (print "PASS w8_verify_neg_test")
+             0))
+          (t
+           (if (run-mirror-suite root)
+             (progn (print "PASS w8_verify_neg_test") 0)
+             1)))))))

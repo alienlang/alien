@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 134 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 145 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -28,8 +28,21 @@ function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+
   }
   return Uint8Array.from(out);
 }
+function al_idx(i: any): number { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
 function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
 function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
@@ -3630,6 +3643,159 @@ export function xaAirM4aTailcallStage(errs: unknown): unknown {
 }
 
 /**
+ * Effective capability masks: a call or closure of a module function charges what its body transitively uses (the
+ * frontend's rule), so an over-declared pure helper verifies, while a transitive or mutually recursive print, a closure
+ * of a printing function, a declared !dyn and a call out of the module still charge their callers.
+ */
+export function xaAirM4aEffCapsStage(errs: unknown): unknown {
+  const e = "(attrs (effects read write alloc move hp trap div) (caps io))";
+  const pr = "(= (r0 val) (call.rt (sym rt_b_print) x) (cap io))";
+  const gp = ("(func g ((x val)) -> (val) " + e + " (block entry ((x val)) " + pr + " (ret x)))");
+  const gq = ("(func g ((x val)) -> (val) " + e + " (block entry ((x val)) (ret x)))");
+  const gm = ("(func g ((x val)) -> (val) " + e + " (block entry ((x val)) (= (r val) (call (sym f) x)) (ret r)))");
+  const gmp = ("(func g ((x val)) -> (val) " + e + " (block entry ((x val)) " + pr + " (= (r val) (call (sym f) x)) (ret r)))");
+  const f = ("(func f ((x val)) -> (val) " + e + " (block entry ((x val)) (tailcall (sym g) x)))");
+  const m0 = "(func main () -> (val) (attrs (effects read write alloc move hp trap div) (caps)) (block entry () ";
+  const cf = (m0 + "(= (v val) (h.const (i 3))) (tailcall (sym f) v)))");
+  const cg = (m0 + "(= (c val) (h.clo.new (sym g)) (cap io)) (ret c)))");
+  const fd = "(func f ((x val)) -> (val) (attrs (effects read write alloc move hp trap div) (caps io dyn)) (block entry ((x val)) (ret x)))";
+  const fx = ("(func f ((x val)) -> (val) " + e + " (block entry ((x val)) (= (r val) (call (sym ext_fn) x)) (ret r)))");
+  return xaAirM4aCheckPassAll([
+    ["effcap-overdeclared-call", ("(air-module m " + gq + " " + f + " " + cf + ")")],
+    ["effcap-overdeclared-closure", ("(air-module m " + gq + " " + cg + ")")],
+    ["effcap-overdeclared-mutual", ("(air-module m " + gm + " " + f + " " + cf + ")")]
+  ], null, xaAirM4aCheckRejectMsg([
+    [
+      "effcap-transitive-print",
+      ("(air-module m " + gp + " " + f + " " + cf + ")"),
+      "tailcall f: requires 1"
+    ],
+    ["effcap-closure-print", ("(air-module m " + gp + " " + cg + ")"), "h.clo.new g: requires 1"],
+    [
+      "effcap-mutual-print",
+      ("(air-module m " + gmp + " " + f + " " + cf + ")"),
+      "tailcall f: requires 1"
+    ],
+    ["effcap-declared-dyn", ("(air-module m " + fd + " " + cf + ")"), "tailcall f: requires 256"],
+    ["effcap-outside-call", ("(air-module m " + fx + " " + cf + ")"), "tailcall f: requires 1"]
+  ], null, errs));
+}
+
+/** Verify AIR text as an unprivileged module given the compiler's sibling closure signatures `ext` (name -> sig). */
+export function xaAirM4aVerifyExt(src: unknown, ext: unknown): unknown {
+  const pr = xaAirParseStr(src);
+  if (al_truthy(head(pr))) {
+    return xaAirVerifyModExtOpts(tail(pr), null, ext);
+  } else {
+    return [null, ["parse failed"]];
+  }
+}
+
+/**
+ * Effective-mask closures stay sealed: a `__xa_b_*` or `__acr_b_*` closure is the builtin's even beside a same-named
+ * decoy (pure, or declaring the cap it never uses), the caps attrs of a module function's closure may only name valid
+ * caps the creator holds or the target declares (bits beyond the target's are charged to the creator's own mask), and a
+ * sibling (dyn Trait) thunk charges nothing.
+ */
+export function xaAirM4aEffCapsCloStage(errs: unknown): unknown {
+  const e = "(attrs (effects read write alloc move hp trap div) (caps";
+  const xp = (" ((a val) (b val)) -> (val) " + e + " exec)) (block entry ((a val) (b val)) (ret a)))");
+  const dp = ("(func __xa_b_print ((x val)) -> (val) " + e + ")) (block entry ((x val)) (ret x)))");
+  const m2 = ("(func main ((a val) (b val)) -> (val) " + e + ")) (block entry ((a val) (b val)) " + "(= (c val) (h.clo.new (sym ");
+  const m2e = ")) (cap exec)) (= (r val) (call.clo c a b) (attr pure t)) (ret r)))";
+  const g0 = ("(func g ((x val)) -> (val) " + e + ")) (block entry ((x val)) (ret x)))");
+  const gq = ("(func g ((x val)) -> (val) " + e + " io)) (block entry ((x val)) (ret x)))");
+  const m0 = ("(func main () -> (val) " + e + ")) (block entry () (= (c val) (h.clo.new (sym ");
+  const cn = "(= (c val) (h.clo.new (sym g)) (cap net)) (ret c)))";
+  const mn = ("(func main () -> (val) " + e + " net)) (block entry () " + cn);
+  const mk = ("(func mk () -> (val) " + e + " io)) (block entry () (= (c val) (h.clo.new (sym g)) (cap io)) (ret c)))");
+  const mkn = ("(func mk () -> (val) " + e + " net)) (block entry () " + cn);
+  const mm = ("(func main () -> (val) " + e + ")) (block entry () (= (r val) (call (sym mk))) (ret r)))");
+  const sigs = xaSbPut("__xat_dyn_t_u", [0n, 1n, 1n], xaSbPut("sib_io", [0n, 1n, 1n], new Map()));
+  const vt = xaAirM4aVerifyExt(("(air-module m (func mk () -> (val) " + e + ")) (block entry () (= (c val) " + "(h.clo.new (sym __xat_dyn_t_u))) (ret c))) " + mm + ")"), sigs);
+  const vs = xaAirM4aVerifyExt(("(air-module m (func mk () -> (val) " + e + " io)) (block entry () (= (c val) " + "(h.clo.new (sym sib_io))) (ret c))) " + mm + ")"), sigs);
+  const e1 = ((!al_truthy(head(vt))) ? cons(("effcap-ext-dyn-thunk: expected pass, got " + al_str(nth(1n, vt))), errs) : ((al_truthy(head(vs)) || (!(al_truthy(xaAirM4aErrsHaveP(nth(1n, vs), "call mk: requires 1"))))) ? cons(("effcap-ext-sibling: expected call mk: requires 1, got " + al_str(nth(1n, vs))), errs) : errs));
+  return xaAirM4aCheckPassAll([
+    ["effcap-clo-attr-held", ("(air-module m " + g0 + " " + mn + ")")],
+    ["effcap-clo-attr-forgiven", ("(air-module m " + gq + " " + mk + " " + mm + ")")]
+  ], null, xaAirM4aCheckRejectMsg([
+    [
+      "effcap-alias-decoy-exec",
+      ("(air-module m (func __xa_b_sys-exec" + xp + " " + m2 + "__xa_b_sys-exec" + m2e + ")"),
+      "h.clo.new: requires exec"
+    ],
+    [
+      "effcap-acr-decoy-exec",
+      ("(air-module m (func __acr_b_sys_exec" + xp + " " + m2 + "__acr_b_sys_exec" + m2e + ")"),
+      "h.clo.new: requires exec"
+    ],
+    [
+      "effcap-alias-decoy-print",
+      ("(air-module m " + dp + " " + m0 + "__xa_b_print)) (cap io)) (ret c)))" + ")"),
+      "h.clo.new: requires io"
+    ],
+    [
+      "effcap-clo-attr-excess",
+      ("(air-module m " + g0 + " " + m0 + "g)) (cap net)) (ret c))))"),
+      "h.clo.new: requires net"
+    ],
+    [
+      "effcap-clo-attr-unknown",
+      ("(air-module m " + g0 + " " + m0 + "g)) (attr caps bogus)) (ret c))))"),
+      "Unknown capability bogus"
+    ],
+    [
+      "effcap-clo-attr-unknown-forgiven",
+      ("(air-module m " + gq + " " + m0 + "g)) (cap io) (attr caps bogus)) (ret c))))"),
+      "Unknown capability bogus"
+    ],
+    [
+      "effcap-clo-attr-beyond-target",
+      ("(air-module m " + gq + " " + m0 + "g)) (attr caps 9)) (ret c))))"),
+      "h.clo.new: requires (9)"
+    ],
+    [
+      "effcap-clo-attr-charged",
+      ("(air-module m " + g0 + " " + mkn + " " + mm + ")"),
+      "call mk: requires 8"
+    ]
+  ], null, e1));
+}
+
+/** AIR text of trivial pure filler functions f_<i>..f_<n-1>, padding a module to the parallel verifier's size. */
+export function xaAirM4aAirFill(i: unknown, n: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    return xaAirM4aAirFill(al_wrap((i + 1n)), n, (acc + " (func f_" + numberToString(i) + " ((x val)) -> (val) (attrs (effects read write alloc move hp trap div) " + "(caps)) (block entry ((x val)) (ret x)))"));
+  }
+}
+
+/**
+ * The ACR pass's parallel module verifier (xa-acr-verify-mod-par) returns exactly the sequential result, effective
+ * masks included: at its parallel size a pure caller of an over-declared helper passes, and a printing one fails alike.
+ */
+export function xaAirM4aEffCapsParStage(errs: unknown): unknown {
+  const e = "(attrs (effects read write alloc move hp trap div) (caps";
+  const fill = xaAirM4aAirFill(0n, xaAcrPgMinFns(), "");
+  const main = ("(func main () -> (val) " + e + ")) (block entry () (= (v val) (h.const (i 3))) (tailcall (sym g) v)))");
+  const pq = xaAirParseStr(("(air-module m" + fill + " (func g ((x val)) -> (val) " + e + " io)) (block entry ((x val)) " + "(ret x))) " + main + ")"));
+  const pp = xaAirParseStr(("(air-module m" + fill + " (func g ((x val)) -> (val) " + e + " io)) (block entry ((x val)) " + "(= (r val) (call.rt (sym rt_b_print) x) (cap io)) (ret x))) " + main + ")"));
+  const ok = (al_truthy(head(pq)) ? (al_truthy(head(pp)) ? xaAcrPgP(xaAirModFuncs(tail(pq))) : null) : null);
+  const vq = (al_truthy(ok) ? xaAcrVerifyModPar(tail(pq), null) : null);
+  const vp = (al_truthy(ok) ? xaAcrVerifyModPar(tail(pp), null) : null);
+  if ((!al_truthy(ok))) {
+    return cons("effcap-par: parity modules did not parse at the parallel size", errs);
+  } else if ((!(al_equal(vq, [true, null]) && al_equal(vq, xaAirVerifyModOpts(tail(pq), null))))) {
+    return cons(("effcap-par-overdeclared: expected (t nil), got " + al_str(vq)), errs);
+  } else if ((!((head(vp) === null) && al_equal(vp, xaAirVerifyModOpts(tail(pp), null))))) {
+    return cons(("effcap-par-print: parallel and sequential results differ: " + al_str(vp)), errs);
+  } else {
+    return errs;
+  }
+}
+
+/**
  * End-to-end M4a self-test covering privileged ops, round-trip printing, negative privilege/P1/TC/data/entry cases
  * and tail-call return signatures.
  */
@@ -3653,11 +3819,331 @@ export function xaAirM4aSelftest(): unknown {
     ["efw", 66560n]
   ], null);
   const e8 = xaAirM4aOwStage(xaAirM4aR1Stage(xaAirM4aDataStage(xaAirM4aPrivNegStage(xaAirM4aUnprivStage(xaAirM4aPrivStage(e0))))));
-  const e9 = xaAirM4aTailcallStage(xaAirM4aMmioStage(e8));
+  const e9 = xaAirM4aEffCapsParStage(xaAirM4aEffCapsCloStage(xaAirM4aEffCapsStage(xaAirM4aTailcallStage(xaAirM4aMmioStage(e8)))));
   if ((e9 === null)) {
     return [true, "xa-air-m4a-selftest"];
   } else {
     return [null, "xa-air-m4a-selftest", reverse(e9)];
+  }
+}
+
+/**
+ * Audit every audited B3 cold-sink routine in `xa-air-dual-b3-sinks` from its actual AIR-L body in `xa-air-rt-core-mod`,
+ * and confirm non-sinks (`rt_add2`, `rt_b_cons`) fail the body audit.
+ */
+export function xaAirW13bAuditSinks(sinks: unknown, errs: unknown): unknown {
+  const rm = xaAirRtCoreMod("x86-64");
+  if (al_truthy(xaAirErrP(rm))) {
+    return cons("b3-rt-core-mod-err", errs);
+  } else {
+    const rtM = ((pairp(rm) && al_eq(head(rm), sym("air-mod"))) ? rm : tail(rm));
+    const rtFm = xaAirSroaFnMap(xaAirModFuncs(rtM), new Map());
+    const e1 = xaAirW13bAuditSinkList(sinks, rtFm, errs);
+    const e2 = (
+      (rtFm.has("rt_add2") && al_truthy(xaAirW13bAuditSinkFn((rtFm.get("rt_add2") ?? null))))
+        ? cons("b3-non-sink-rt_add2-passed", e1)
+        : e1
+    );
+    if ((rtFm.has("rt_b_cons") && al_truthy(xaAirW13bAuditSinkFn((rtFm.get("rt_b_cons") ?? null))))) {
+      return cons("b3-non-sink-rt_b_cons-passed", e2);
+    } else {
+      return e2;
+    }
+  }
+}
+
+/** Build a list of `n` copies of `v`. */
+export function xaAirW13bRepN(n: unknown, v: unknown, acc: unknown): unknown {
+  if ((n <= 0n)) {
+    return acc;
+  } else {
+    return xaAirW13bRepN(al_wrap((n - 1n)), v, cons(v, acc));
+  }
+}
+
+/**
+ * W13-B unit selftest: layout engine (x64 SysV, AArch64, Win64; Tier-1, Tier-2, raw-mv, standalone raw-mv, legacy
+ * SIMD overflow), real AIR-body B3 sink audit & placement, `xa-air-dual-abi-desc` (XAO1 & XAO7), and ABI verifier.
+ */
+export function xaAirW13bSelftest(): unknown {
+  const x64 = xaAirRaTargetX64();
+  const a64 = xaAirRaTargetA64();
+  const w64 = xaAirRaTargetWin64();
+  const f17 = xaAirW13bRepN(17n, "f64", null);
+  const f33 = xaAirW13bRepN(33n, "f64", null);
+  const lx17 = xaAirIntArgLayout(x64, sym("raw-f64-v2"), f17, ["f64"]);
+  const la17 = xaAirIntArgLayout(a64, sym("raw-f64-v2"), f17, ["f64"]);
+  const lw17 = xaAirIntArgLayout(w64, sym("raw-f64-v2"), f17, ["f64"]);
+  const lx33 = xaAirIntArgLayout(x64, sym("raw-f64-v2"), f33, ["f64"]);
+  const lmv = xaAirIntArgLayout(x64, sym("raw-mv"), ["val", "val"], ["i64", "f64", "val", "f64"]);
+  const lmvw = xaAirIntArgLayout(w64, sym("raw-mv"), ["val"], ["f64", "f64", "f64", "f64", "f64", "f64", "f64"]);
+  const e0 = xaAirW13bAuditSinks(xaAirDualB3Sinks(), null);
+  const e1 = (
+    (al_equal(xaAirIntArgSlot(lx17, 8n), [sym("fp"), "xmm8"]) &&
+      al_equal(xaAirIntArgSlot(lx17, 14n), [sym("fp"), "xmm14"]) &&
+      al_equal(xaAirIntArgSlot(lx17, 15n), [sym("tier2"), 0n]) &&
+      al_equal(xaAirIntArgSlot(lx17, 16n), [sym("tier2"), 1n]) &&
+      (xaAirIntTier2Count(lx17) === 2n))
+      ? e0
+      : cons("x64-v2-17", e0)
+  );
+  const e2 = (
+    (al_equal(xaAirIntArgSlot(la17, 8n), [sym("fp"), "d16"]) &&
+      al_equal(xaAirIntArgSlot(la17, 15n), [sym("fp"), "d23"]) &&
+      al_equal(xaAirIntArgSlot(la17, 16n), [sym("tier2"), 0n]) &&
+      (xaAirIntTier2Count(la17) === 1n))
+      ? e1
+      : cons("a64-v2-17", e1)
+  );
+  const e3 = (
+    (al_equal(xaAirIntArgSlot(lw17, 5n), [sym("fp"), "xmm5"]) &&
+      al_equal(xaAirIntArgSlot(lw17, 6n), [sym("extra"), 0n, sym("fp")]) &&
+      (xaAirIntTier2Count(lw17) === 0n))
+      ? e2
+      : cons("win64-v2-unchanged", e2)
+  );
+  const e4 = (
+    (al_equal(xaAirIntArgSlot(lx33, 31n), [sym("tier2"), 16n]) &&
+      al_equal(xaAirIntArgSlot(lx33, 32n), [sym("boxed")]) &&
+      (xaAirIntTier2Count(lx33) === 17n))
+      ? e3
+      : cons("x64-v2-33-boxed", e3)
+  );
+  const e5 = (
+    (al_equal(xaAirIntArgSlot(lmv, 0n), [sym("gpr"), 0n]) &&
+      al_equal(xaAirIntRetSlot(lmv, 0n), [sym("gpr"), "rax"]) &&
+      al_equal(xaAirIntRetSlot(lmv, 1n), [sym("fp"), "xmm0"]) &&
+      al_equal(xaAirIntRetSlot(lmv, 2n), [sym("gpr"), "rdx"]) &&
+      al_equal(xaAirIntRetSlot(lmv, 3n), [sym("fp"), "xmm1"]) &&
+      al_equal(xaAirIntRetSlot(lmvw, 5n), [sym("fp"), "xmm5"]) &&
+      al_equal(xaAirIntRetSlot(lmvw, 6n), [sym("fp-overflow"), 6n]))
+      ? e4
+      : cons("raw-mv-layout", e4)
+  );
+  const b3Blk = xaAirMkBlk(
+    0n,
+    "cold_err",
+    null,
+    [
+      xaAirMkInst([["p0", "ptr"]], "l.alloc", [[sym("imm-i"), 16n], [sym("imm-i"), 0n]], null, null, null),
+      xaAirMkInst(null, "call.rt", [[sym("imm-sym"), "rt_err_type"]], null, null, null),
+      xaAirMkInst(
+        null,
+        "call.rt",
+        [[sym("imm-sym"), "rt_err_len_type"], [sym("var"), "x"]],
+        null,
+        null,
+        null
+      )
+    ],
+    xaAirMkTerm("unreachable", null, null, null),
+    ["cold"]
+  );
+  const b3Rw = xaAirH2lB3BoxAtSink(b3Blk, mapPut(new Map(), "x", true));
+  const b3Is = xaAirBlkInsts(b3Rw);
+  const e6 = (
+    ((al_len(b3Is) === 4n) &&
+      al_equal(al_str(xaAirInstOp(al_vec_ref(b3Is, 0n))), "l.alloc") &&
+      al_equal(al_str(xaAirInstOp(al_vec_ref(b3Is, 1n))), "call.rt") &&
+      al_equal(al_str(xaAirInstOp(al_vec_ref(b3Is, 2n))), "h.f64.box") &&
+      al_equal(al_str(xaAirInstOp(al_vec_ref(b3Is, 3n))), "call.rt"))
+      ? e5
+      : cons("b3-box-placement", e5)
+  );
+  const wmod0 = xaAirParseMod(head(xaStdParseLisp("(air-module m (func __air_lam_pt-x_f64 ((x f64)) -> (f64) (block entry ((x f64)) (ret x))))")));
+  const wfn0 = (al_truthy(xaAirErrP(wmod0)) ? null : head(xaAirModFuncs(tail(wmod0))));
+  const wmod = (
+    (wfn0 === null)
+      ? wmod0
+      : xaAirOk(
+        xaAirMkMod(
+          "m",
+          null,
+          [
+            xaAirMkFn(
+              xaAirFnName(wfn0),
+              xaAirFnParams(wfn0),
+              xaAirFnRets(wfn0),
+              xaAirFnEffects(wfn0),
+              xaAirFnCaps(wfn0),
+              xaAirFnBlocks(wfn0),
+              xaAirFnValtbl(wfn0),
+              xaAirFnValord(wfn0),
+              xaAirFnBlkidx(wfn0),
+              ["closed-world"]
+            )
+          ],
+          null
+        )
+      )
+  );
+  const umod = xaAirParseMod(head(xaStdParseLisp("(air-module m (func __air_lam_q_f64 ((x f64)) -> (f64) (block entry ((x f64)) (ret x))))")));
+  const xao7Min = bytesConcat(["XAO7", bytesU32(0n), xaAirStZeros(88n, null)]);
+  const d1 = (al_truthy(xaAirErrP(wmod)) ? "" : xaAirDualAbiDesc(null, tail(wmod), null, "OBJ"));
+  const d7 = (al_truthy(xaAirErrP(wmod)) ? "" : xaAirDualAbiDesc(null, tail(wmod), true, xao7Min));
+  const du = (al_truthy(xaAirErrP(umod)) ? "" : xaAirDualAbiDesc(null, tail(umod), null, "OBJ"));
+  const p1 = xaAirDualAbiDescExtract(null, d1);
+  const recs = (stringp(p1) ? head(xaStdParseLisp(p1)) : null);
+  const rec0 = (pairp(recs) ? head(recs) : null);
+  const wsym = ((pairp(rec0) && (xaListLen(rec0) === 5n)) ? nth(1n, rec0) : "");
+  const e7 = ((!stringp(p1)) ? cons(["b4-p1-nil", d1], e6) : ((!(al_equal(d7, xao7Min))) ? cons("b4-xao7-modified", e6) : ((!(al_equal(du, "OBJ"))) ? cons(["b4-user-name-spoof", du], e6) : ((!(pairp(rec0) &&
+    (xaListLen(rec0) === 5n) &&
+    al_eq(nth(0n, rec0), sym("abi-desc")) &&
+    stringp(wsym) &&
+    (al_len(wsym) > 24n) &&
+    al_truthy(stringEqAt(wsym, 0n, "__air_w_")) &&
+    al_equal(al_sub(wsym, al_wrap((al_len(wsym) - 5n)), al_len(wsym)), "_pt-x") &&
+    al_equal(nth(2n, rec0), [sym("params"), [0n, "f64", sym("fp"), "xmm0"]]) &&
+    al_equal(nth(3n, rec0), [sym("rets"), [0n, "f64", sym("fp"), "xmm0"]]) &&
+    al_equal(nth(4n, rec0), [sym("dropped-guards")]))) ? cons(["b4-shape", rec0], e6) : e6))));
+  const w64Fn = xaAirMkFn(
+    "__air_lam_w64_f7",
+    [
+      ["a0", "f64", null],
+      ["a1", "f64", null],
+      ["a2", "f64", null],
+      ["a3", "f64", null],
+      ["a4", "f64", null],
+      ["a5", "f64", null],
+      ["a6", "f64", null]
+    ],
+    ["f64"],
+    0n,
+    0n,
+    [],
+    new Map(),
+    null,
+    new Map(),
+    ["raw-f64-v2"]
+  );
+  const w64Ev = xaBeX64Tier2DumpEvTgt(w64Fn, null, w64);
+  const e8 = (
+    ((stringFind(w64Ev, "(5 f64 fp xmm5)", 0n) >= 0n) &&
+      (stringFind(w64Ev, "(6 f64 extra (0 fp))", 0n) >= 0n) &&
+      (stringFind(w64Ev, "xmm6", 0n) < 0n))
+      ? e7
+      : cons("win64-mir-dump-ev", e7)
+  );
+  const e9 = xaAirW13bVerifySt(e8);
+  if ((e9 === null)) {
+    return [true, "xa-air-w13b-selftest"];
+  } else {
+    return [null, "xa-air-w13b-selftest", reverse(e9)];
+  }
+}
+
+/** Build a copy of caller function `fc` with `(attr abi abiv)` attached to its first instruction `ci0`. */
+export function xaAirW13bMkAbiC(fc: unknown, cb0: unknown, ci0: unknown, abiv: unknown): unknown {
+  const nb = xaAirMkBlk(
+    0n,
+    "e",
+    xaAirBlkParams(cb0),
+    [
+      xaAirMkInst(
+        xaAirInstDsts(ci0),
+        xaAirInstOp(ci0),
+        xaAirInstArgs(ci0),
+        xaAirInstFacts(ci0),
+        xaAirInstSrc(ci0),
+        [cons("abi", abiv)]
+      )
+    ],
+    xaAirBlkTerm(cb0),
+    null
+  );
+  return xaAirMkFn(
+    xaAirFnName(fc),
+    xaAirFnParams(fc),
+    xaAirFnRets(fc),
+    xaAirFnEffects(fc),
+    xaAirFnCaps(fc),
+    [nb],
+    xaAirFnValtbl(fc),
+    xaAirFnValord(fc),
+    xaAirFnBlkidx(fc),
+    null
+  );
+}
+
+/** M1-Opus unit check: parsed W13-B internal attrs fail `xa-air-verify-str` and inconsistent `(attr abi ...)` fails `xa-air-verify-mod`. */
+export function xaAirW13bVerifySt(acc: unknown): unknown {
+  const pRmv = xaAirVerifyStr("(air-module m (func f ((a val)) -> (val) (attrs raw-mv) (block e ((a val)) (ret a))))");
+  const pV2 = xaAirVerifyStr("(air-module m (func f ((a val)) -> (val) (attrs raw-f64-v2) (block e ((a val)) (ret a))))");
+  const pCw = xaAirVerifyStr("(air-module m (func f ((a val)) -> (val) (attrs closed-world) (block e ((a val)) (ret a))))");
+  const pr = xaAirParseStr("(air-module m (func g ((a val)) -> (val val) (block e ((a val)) (ret a a))) (func c ((a val)) -> (val) (block e ((a val)) (= ((x val) (y val)) (call.u (sym g) a)) (ret x))))");
+  const fns = (al_truthy(head(pr)) ? xaAirModFuncs(tail(pr)) : null);
+  const fg = nth(0n, fns);
+  const fc = nth(1n, fns);
+  const fgRmv = xaAirMkFn(
+    xaAirFnName(fg),
+    xaAirFnParams(fg),
+    xaAirFnRets(fg),
+    xaAirFnEffects(fg),
+    xaAirFnCaps(fg),
+    xaAirFnBlocks(fg),
+    xaAirFnValtbl(fg),
+    xaAirFnValord(fg),
+    xaAirFnBlkidx(fg),
+    ["closed-world", "raw-mv"]
+  );
+  const cb0 = al_vec_ref(xaAirFnBlocks(fc), 0n);
+  const ci0 = al_vec_ref(xaAirBlkInsts(cb0), 0n);
+  const vMiss = xaAirVerifyMod(xaAirMkMod("m", null, [fgRmv, fc], null));
+  const vBad = xaAirVerifyMod(
+    xaAirMkMod(
+      "m",
+      null,
+      [
+        fgRmv,
+        xaAirW13bMkAbiC(fc, cb0, ci0, [[sym("raw-f64-v2")], [sym("params"), "val"], [sym("rets"), "val", "val"]])
+      ],
+      null
+    )
+  );
+  const vSwap = xaAirVerifyMod(
+    xaAirMkMod(
+      "m",
+      null,
+      [
+        fgRmv,
+        xaAirW13bMkAbiC(fc, cb0, ci0, [[sym("raw-mv")], [sym("rets"), "val"], [sym("params"), "val", "val"]])
+      ],
+      null
+    )
+  );
+  const vStale = xaAirVerifyMod(
+    xaAirMkMod(
+      "m",
+      null,
+      [
+        fg,
+        xaAirW13bMkAbiC(fc, cb0, ci0, [[sym("raw-mv")], [sym("params"), "val"], [sym("rets"), "val", "val"]])
+      ],
+      null
+    )
+  );
+  const e1 = (
+    ((head(pRmv) === null) && (head(pV2) === null) && (head(pCw) === null))
+      ? acc
+      : cons("w13b-reserved-attr-parse", acc)
+  );
+  const e2 = (
+    ((head(vMiss) === null) &&
+      (head(vBad) === null) &&
+      (head(vSwap) === null) &&
+      (head(vStale) === null))
+      ? e1
+      : cons("w13b-verify-abi-mod", e1)
+  );
+  return e2;
+}
+
+/** Build a string of `n` NUL bytes for minimal XAO7 framing selftest fixtures. */
+export function xaAirStZeros(n: unknown, acc: unknown): unknown {
+  if ((n <= 0n)) {
+    return bytesConcat(acc);
+  } else {
+    return xaAirStZeros(al_wrap((n - 1n)), cons(bytesByte(0n), acc));
   }
 }
 

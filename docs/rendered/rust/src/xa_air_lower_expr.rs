@@ -293,6 +293,7 @@ pub fn xa_air_l_eval_call_control(hd: Val, hn: Val, argc: Val, args: Val, env: V
             let bre = xa_air_l_fresh_blk("els_", tail(brt));
             let els_b = head(bre);
             let st1 = xa_air_opt_kb_sp_guard(tst, env, thn_b, tail(bre));
+            let vg = xa_vlin_sv_if_guard(tst, env, fn_sigs, st1);
             xa_air_l_eval_cond(
                 tst,
                 env,
@@ -300,7 +301,7 @@ pub fn xa_air_l_eval_call_control(hd: Val, hn: Val, argc: Val, args: Val, env: V
                 els_b,
                 true,
                 true,
-                cons(vec![sym("if-after-test"), thn_b, els_b, thn, els, env, in_tail, want_mv], kstk),
+                cons(vec![sym("if-after-test"), thn_b, els_b, thn, els, env, in_tail, want_mv, vg], kstk),
                 st1
             )
         }
@@ -613,7 +614,9 @@ pub fn xa_air_l_eval_call_planned(hd: Val, hn: Val, argc: Val, args: Val, env: V
             } else if ((al_eq(tag, sym("prim-h")) || al_eq(tag, sym("prim-call-rt"))) &&
                 ((argc == 3) ||
                     al_truthy(&(string_eq_at(xa_bi_name(hn), 0, "strbuf-"))) ||
-                    (xa_air_l_ro_upd_idx(xa_bi_name(hn), argc) >= 0)) &&
+                    (xa_air_l_ro_upd_idx(xa_bi_name(hn), argc) >= 0) ||
+                    ((argc == 4) && (xa_bi_name(hn) == "u8-vec-fill")) ||
+                    ((argc == 5) && (xa_bi_name(hn) == "u8-vec-copy-str-2d"))) &&
                 (!(xa_air_l_fbip_upd_lbl(hn, args, env, st)).is_none())) {
                 xa_air_l_eval_args(
                     args,
@@ -823,10 +826,14 @@ pub fn xa_air_l_uniq_fresh_base(bn: Val, argc: Val) -> Val {
 
 /// Index of the packed vector an in-place SIMD builtin updates and returns (the trailing out f64-vec of the f32
 /// gather-dot builtins, the leading f64-vec of the f64 beam builtins and beam step, the leading i32-vec of the
-/// diversity selection), else -1.
+/// diversity selection, the destination u8-vec of `u8-vec-blit-2d`), else -1.
 pub fn xa_air_l_ro_upd_idx(bn: Val, argc: Val) -> Val {
     if ((argc == 8) && (bn == "f32-vec-dot-batch")) {
         7
+    } else if ((argc == 8) && (bn == "u8-vec-blit-2d")) {
+        0
+    } else if ((argc == 5) && (bn == "u8-vec-copy")) {
+        0
     } else if ((argc == 7) && (bn == "f32-vec-dot-rows")) {
         6
     } else if ((argc == 6) && ((bn == "u8-vec-hamming-rows") || (bn == "u8-vec-adc-rows"))) {
@@ -838,7 +845,7 @@ pub fn xa_air_l_ro_upd_idx(bn: Val, argc: Val) -> Val {
         ((argc == 10) && (bn == "f32-vec-rng-select")) ||
         ((argc == 10) && (bn == "f32-beam-step")) ||
         ((argc == 10) && (bn == "f32-beam-search")) ||
-        ((argc == 4) && ((bn == "i64-vec-ntt") || (bn == "i64-vec-pqmul")))) {
+        ((argc == 4) && ((bn == "i64-vec-ntt") || (bn == "i64-vec-pqmul") || (bn == "i64-vec-ecc")))) {
         0
     } else {
         -1
@@ -846,11 +853,13 @@ pub fn xa_air_l_ro_upd_idx(bn: Val, argc: Val) -> Val {
 }
 
 /// Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
-/// `i64-vec-ntt` and `i64-vec-pqmul`, else f64-vec.
+/// `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d` and `u8-vec-copy`, else f64-vec.
 pub fn xa_air_l_ro_upd_base(bn: Val) -> Val {
     if (bn == "f32-vec-rng-select") {
         "i32-vec"
-    } else if ((bn == "i64-vec-ntt") || (bn == "i64-vec-pqmul")) {
+    } else if ((bn == "u8-vec-blit-2d") || (bn == "u8-vec-copy")) {
+        "u8-vec"
+    } else if ((bn == "i64-vec-ntt") || (bn == "i64-vec-pqmul") || (bn == "i64-vec-ecc")) {
         "i64-vec"
     } else {
         "f64-vec"
@@ -873,9 +882,16 @@ pub fn xa_air_l_uniq_upd_idx(bn: Val, argc: Val) -> Val {
             (bn == "f32-vec-set") ||
             (bn == "i32-vec-set") ||
             (bn == "u8-vec-set") ||
+            (bn == "u8-vec-set-u16") ||
+            (bn == "u8-vec-set-u32") ||
+            (bn == "u8-vec-set-u56") ||
             (bn == "u8-vec-copy-str") ||
             (bn == "map-put") ||
             (bn == "ffi-read-f64-vec-into!"))) {
+        0
+    } else if ((argc == 4) && (bn == "u8-vec-fill")) {
+        0
+    } else if ((argc == 5) && (bn == "u8-vec-copy-str-2d")) {
         0
     } else {
         -1
@@ -949,10 +965,15 @@ pub fn xa_air_l_uniq_call_base(hn: Val, st: Val) -> Val {
 /// inside the closure body also updates in place (the closure's own ownership maps start empty).
 pub fn xa_air_l_st_inherit_uret(st: Val, st_lam: Val) -> Val {
     let ut = xa_air_l_nth_or_nil(xa_air_l_st_fbip(st), 5);
-    if ut.is_none() {
+    let km = if al_truthy(&(xa_vlin_sv_notc_p(st))) {
+        xa_sb_put(" ?notc", true, HashMap::new())
+    } else {
+        None
+    };
+    if (ut.is_none() && km.is_none()) {
         st_lam
     } else {
-        xa_air_l_st_set_fbip(st_lam, vec![None, None, None, None, None, ut])
+        xa_air_l_st_set_fbip(st_lam, vec![None, None, km, None, None, ut])
     }
 }
 
@@ -1003,6 +1024,24 @@ pub fn xa_air_l_fbip_upd_lbl(hn: Val, args: Val, env: Val, st: Val) -> Val {
     } else if (bn == "u8-vec-copy-str") {
         if (xa_air_l_uniq_expr_base(head(args), env, st) == "u8-vec") {
             "rt_fbip_u8_vec_copy_str"
+        } else {
+            None
+        }
+    } else if (bn == "u8-vec-copy-str-2d") {
+        if (xa_air_l_uniq_expr_base(head(args), env, st) == "u8-vec") {
+            "rt_fbip_u8_vec_copy_str_2d"
+        } else {
+            None
+        }
+    } else if (bn == "u8-vec-fill") {
+        if (xa_air_l_uniq_expr_base(head(args), env, st) == "u8-vec") {
+            "rt_fbip_u8_vec_fill"
+        } else {
+            None
+        }
+    } else if ((bn == "u8-vec-set-u16") || (bn == "u8-vec-set-u32") || (bn == "u8-vec-set-u56")) {
+        if (xa_air_l_uniq_expr_base(head(args), env, st) == "u8-vec") {
+            concat("rt_fbip_", (&(nth(1, xa_builtin_info(bn)))[5..(nth(1, xa_builtin_info(bn))).len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
         } else {
             None
         }
@@ -1310,7 +1349,7 @@ pub fn xa_air_l_eval(expr: Val, env: Val, in_tail: Val, want_mv: Val, kstk: Val,
         if (!vh.is_none()) {
             xa_air_l_return(vec![sym("ok"), xa_air_l_lookup_var(vh, st)], in_tail, want_mv, kstk, st)
         } else if (!fh.is_none()) {
-            let fcaps = nth(2, fh);
+            let fcaps = (if al_truthy(&(xa_air_v_dyn_thunk_p(nm))) { 0 } else { nth(2, fh) });
             let attrs = xa_air_l_caps_attrs(fcaps);
             let st0 = xa_air_l_st_add_cap(st, fcaps);
             let r = xa_air_l_emit1_attrs("clo", "val", "h.clo.new", vec![vec![sym("imm-sym"), nm]], attrs, st0);
@@ -2194,11 +2233,13 @@ fn xa_air_l_cont_if_after_test(vres: Val, fr: Val, rem: Val, st: Val) -> Val {
         let fenv = nth(5, vres);
         if (al_truthy(&(ht)) && al_truthy(&(hf))) {
             let st1 = xa_air_l_open_blk_mut(thn_b, None, None, st);
-            let ar = xa_air_l_apply_refine(thn_b, rinfo, tenv, st1);
+            let ar0 = xa_air_l_apply_refine(thn_b, rinfo, tenv, st1);
+            let ar = xa_vlin_sv_apply_if_guard(xa_air_l_nth_or_nil(fr, 8), head(ar0), tail(ar0));
             xa_air_l_eval(thn, head(ar), in_tail, want_mv, cons(vec![sym("if-after-then"), els_b, els, fenv, rinfo, in_tail, want_mv], rem), tail(ar))
         } else if al_truthy(&(ht)) {
             let st1 = xa_air_l_open_blk_mut(thn_b, None, None, st);
-            let ar = xa_air_l_apply_refine(thn_b, rinfo, tenv, st1);
+            let ar0 = xa_air_l_apply_refine(thn_b, rinfo, tenv, st1);
+            let ar = xa_vlin_sv_apply_if_guard(xa_air_l_nth_or_nil(fr, 8), head(ar0), tail(ar0));
             xa_air_l_eval(thn, head(ar), in_tail, want_mv, rem, tail(ar))
         } else if al_truthy(&(hf)) {
             let st1 = xa_air_l_open_blk_mut(els_b, None, None, st);
@@ -3284,7 +3325,7 @@ pub fn xa_air_l_lower_def(def_item: Val, st: Val) -> Val {
                 nth(1, bi),
                 nth(2, bi),
                 nth(3, bi),
-                xa_air_l_def_fn_attrs(def_item, retcnt)
+                xa_air_w13b_def_attrs(fname, xa_air_l_st_fnsigs(st), xa_air_l_def_fn_attrs(def_item, retcnt))
             );
             cons(xa_air_ok(fn_), st2)
         }
@@ -3294,12 +3335,15 @@ pub fn xa_air_l_lower_def(def_item: Val, st: Val) -> Val {
 /// Function attributes of a lowered definition: `var-results` for a callee-forwarded return arity, and `loop-opt`
 /// (plus `no-loop-vec` for a `'no-vec` mark, `acr-preempt` under preemptive ACR) when `-O2` marked field 14.
 pub fn xa_air_l_def_fn_attrs(def_item: Val, retcnt: Val) -> Val {
-    let lo = (if (xa_list_len(def_item) > 14) { nth(14, def_item) } else { None });
+    let tag = (if (xa_list_len(def_item) > 14) { nth(14, def_item) } else { None });
+    let fast = (pairp(tag) && al_eq(head(tag), sym("fp-contract-fast")));
+    let lo = (if al_truthy(&(fast)) { tail(tag) } else { tag });
     let a0 = (if al_eq(lo, sym("no-vec")) { vec!["loop-opt", "no-loop-vec"] } else { (if al_eq(lo, sym("acr-preempt")) { vec!["loop-opt", "acr-preempt"] } else { (if (!lo.is_none()) { vec!["loop-opt"] } else { None }) }) });
+    let a = (if al_truthy(&(fast)) { cons("fp-contract-fast", a0) } else { a0 });
     if (retcnt < 0) {
-        cons("var-results", a0)
+        cons("var-results", a)
     } else {
-        a0
+        a
     }
 }
 
@@ -3508,10 +3552,14 @@ pub fn xa_air_l_s1_specs(names: Val, ptys: Val, facts: Val, acc: Val) -> Val {
 pub fn xa_air_l_s1_km_copy(v: Val, nv: Val, st: Val) -> Val {
     let km = xa_air_l_nth_or_nil(xa_air_l_st_fbip(st), 2);
     let hit = (if km.is_none() { None } else { xa_sb_get_val(v, km) });
-    xa_air_l_sacc_copy(
+    xa_vlin_sv_copy_vs(
         v,
         nv,
-        (if hit.is_none() { st } else { xa_air_l_st_set_fbip_at(st, 2, xa_sb_put(nv, hit, km)) })
+        xa_air_l_sacc_copy(
+            v,
+            nv,
+            (if hit.is_none() { st } else { xa_air_l_st_set_fbip_at(st, 2, xa_sb_put(nv, hit, km)) })
+        )
     )
 }
 

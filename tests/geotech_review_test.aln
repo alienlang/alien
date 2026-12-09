@@ -138,7 +138,29 @@
                       ((r/Ok j) (and (near (s/geotechequilibrium-unadjusted j) 1.354558707785293 1e-12)
                                   (near (s/geotechequilibrium-factor j) 1.4295391861333936 1e-12))))))))))))))
 
-;; Keep all seven checks independently observable on the baseline and revised implementations.
+;; Far-field compact and long/narrow rectangles must remain positive and match exact Boussinesq integrals.
+(def- far-rect () -> bool
+  (and (match (b/geotech-boussinesq-rect 1.0 8.053022501647229 8.05307082319242
+                -0.006606358392168614 -0.00657340258717011 0.004114399366772388)
+         ((r/Err _) nil)
+         ((r/Ok v) (and (f64> v 0.0) (near (f64/ v 1.5636205492959576e-21) 1.0 1e-10))))
+       (match (b/geotech-boussinesq-rect 1.0 10.0 10.001 0.0 0.001 0.01)
+         ((r/Err _) nil)
+         ((r/Ok v) (and (f64> v 0.0) (near (f64/ v 4.773442897173847e-18) 1.0 1e-10))))
+       (match (b/geotech-boussinesq-rect 1.0 -1.0e-12 1.0e-12 -1.0e6 1.0e6 1.0)
+         ((r/Err _) nil)
+         ((r/Ok v) (and (f64> v 0.0) (near (f64/ v 1.2732395447351627e-12) 1.0 1e-10))))
+       (match (b/geotech-boussinesq-rect 1.0 100.0 100.001 -1.0e6 1.0e6 1.0)
+         ((r/Err _) nil)
+         ((r/Ok v) (and (f64> v 0.0) (near (f64/ v 6.364797391478156e-12) 1.0 1e-10))))
+       (match (b/geotech-boussinesq-rect 1.0 30.0 1.0e12 -1.0e12 1.0e12 1.0)
+         ((r/Err _) nil)
+         ((r/Ok v) (and (f64> v 0.0) (near (f64/ v 7.8490364857895133e-6) 1.0 1e-10))))
+       (match (b/geotech-boussinesq-rect 1.0 30.0 1.0e300 -1.0e300 1.0e300 1.0)
+         ((r/Err _) nil)
+         ((r/Ok v) (and (f64> v 0.0) (near (f64/ v 7.8490364857895133e-6) 1.0 1e-10))))))
+
+;; Keep all eight checks independently observable on the baseline and revised implementations.
 (def main () -> str
-  (let ((out (list (tilt) (sliding) (steep) (uplift) (inertia) (span) (pole))))
-    (cat (str out) (if (equal out '(t t t t t t t)) " GEOTECH_REVIEW_OK cases=7 ALL_TESTS_PASSED" " GEOTECH_REVIEW_FAILED"))))
+  (let ((out (list (tilt) (sliding) (steep) (uplift) (inertia) (span) (pole) (far-rect))))
+    (cat (str out) (if (equal out '(t t t t t t t t)) " GEOTECH_REVIEW_OK cases=8 ALL_TESTS_PASSED" " GEOTECH_REVIEW_FAILED"))))
