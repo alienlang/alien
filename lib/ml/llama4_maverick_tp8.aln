@@ -919,7 +919,10 @@
            (al (pa/pa-bm-alloc (pa/pa-bm-new (l4engine-nblocks e)) (pa/pa-blocks-needed sl 16)))
            (blocks (list (if (eq (car al) 'ok) (car (cdr al)) (error (cat "llama4_maverick_tp8: " (str (cdr al)))))))
            (out (l3/l3-alloc! sess "f32" (l4shard-vl (l4model-shard m))))
-           (_e (ok! "epoch push" (rt/rt-epoch-push sess)))
+           (ep (rt/rt-epoch-push sess))
+           (_e (if (eq (car ep) 'ok)
+                 nil
+                 (progn (rt/rt-free sess out) (error (cat "llama4_maverick_tp8: epoch push: " (str (cdr ep)))))))
            (r (xa-try (lambda ()
                         (if (and (l4-engine-turbo-p e) (fx= rec 0))
                           (gemm-nt! sess (turbo-last-row! sess e prompt (car blocks)) (l4model-lm m) out 1
@@ -933,7 +936,7 @@
                                                        0)))
                             (gemm-nt! sess xlast (l4model-lm m) out 1 (l4shard-vl (l4model-shard m)) d 0.0))))))
            (_p (rt/rt-epoch-pop sess nil)))
-      (if (eq (at r 0) 'ok) out (error (str (at r 1))))))
+      (if (eq (at r 0) 'ok) out (progn (rt/rt-free sess out) (error (str (at r 1)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Turbo prefill (opt-in, single prompt): one captured graph per fixed-size chunk
