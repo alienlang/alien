@@ -265,18 +265,20 @@ static u32 g_r3_inflight_writes = 0;
 static u64 g_r3_live_bitmap[4]; /* 256 sectors */
 static u64 g_r3_staged_bitmap[4];
 
-/* Authoritative per-sequence manifest (256 LBAs) + authenticated sealed manifest sectors
- * so retained older blocks stay write-protected across subsequent commits AND across reboot RECONCILE,
- * and UNSEAL_BLOCK enforces per-sequence minimum-generation anti-rollback. */
+/* Authoritative per-sequence manifest (256 entries: generation + actual physical Region-3 LBA)
+ * persisted as AES-256-GCM-SIV sealed AOSKMAN1 sectors on real VirtIO-Blk Region-3 disk
+ * (CAP_R3_MANIFEST_CUR_SEC = LBA 8208, CAP_R3_MANIFEST_STAGED_SEC = LBA 8216) and cryptographically
+ * bound via SHA-256 into TPM_H_FRESH.cur_root / pend_root! Zero RAM-only persistence! */
+#define CAP_R3_MANIFEST_CUR_SEC    8208ULL /* Region-3 sector 0 (offset 4,202,496 B) */
+#define CAP_R3_MANIFEST_STAGED_SEC 8216ULL /* Region-3 sector 1 (offset 4,206,592 B) */
 static u64 g_cur_seq_gen[256];
+static u8  g_cur_seq_lba[256];
 static u64 g_staged_seq_gen[256];
+static u8  g_staged_seq_lba[256];
 static u64 g_tx_sealed_mask[4];
+static u8  g_tx_sealed_lba[256];
 static u32 g_cur_mirror_lba = 0;
 static u32 g_staged_mirror_lba = 0;
-static u8  g_r3_cur_manifest_sec[4096];
-static u8  g_r3_staged_manifest_sec[4096];
-static int g_r3_cur_manifest_valid = 0;
-static int g_r3_staged_manifest_valid = 0;
 
 static u64 g_aosk_tx_seq = 0;
 static u64 g_aosk_tx_token = 0;
@@ -434,6 +436,7 @@ static i64 aosk_unseal_sector(const u8 key[32], const u8 store_uuid[16],
     return 0;
 }
 
+#ifdef CAPSTONE_W1_TESTS
 static void aosk_compute_manifest_root(u64 gen, const u8 sb_tag[16],
                                        const u8 *entries32, u32 n_entries, u8 out_root[32]) {
     u8 merkle[32];
@@ -468,6 +471,7 @@ static void aosk_compute_manifest_root(u64 gen, const u8 sb_tag[16],
     ks_cpy(root_in + 33, merkle, 32);
     ktpm_sha256_pub(root_in, sizeof root_in, out_root);
 }
+#endif
 
 /* --- KeystoreCap Ancestry & Initialization --- */
 static int ks_ancestry_alive(u32 slot) {
@@ -509,37 +513,54 @@ static void ks_revoke_subtree(u32 slot) {
     }
 }
 
-static void aosk_rebuild_bitmap_from_manifest(const u64 seq_gen[256], u32 mirror_lba, u64 out_bm[4]) {
+static void aosk_rebuild_bitmap_from_manifest(const u64 seq_gen[256], const u8 seq_lba[256],
+                                              u32 mirror_lba, u64 out_bm[4]) {
     for (int bi = 0; bi < 4; bi++) out_bm[bi] = 0ULL;
     out_bm[0] = 0x7ULL; /* genesis metadata blocks 0, 1, 2 */
     if (mirror_lba < 256u) out_bm[mirror_lba >> 6] |= (1ULL << (mirror_lba & 63u));
     for (u32 s = 0; s < 256u; s++) {
-        if (seq_gen[s] != 0ULL) out_bm[s >> 6] |= (1ULL << (s & 63u));
+        if (seq_gen[s] != 0ULL) {
+            u32 lba = seq_lba[s];
+            out_bm[lba >> 6] |= (1ULL << (lba & 63u));
+        }
     }
 }
 
-/* Seal compact authenticated manifest (magic "AOSKMAN1", mirror_lba, 256 x u64 seq_gen = 2064 B <= 4032 B)
- * into a 4096-byte AOSKBLK1 sector using g_aosk_r3_key so RECONCILE can rebuild full live_bitmap & seq_gen after reboot. */
-static void aosk_seal_manifest_sector(u64 gen, u32 mirror_lba, const u64 seq_gen[256], u32 wctr, u8 out_sec[4096]) {
-    static u8 pt[4032];
+/* Seal authenticated manifest ("AOSKMAN1", mirror_lba, seq_gen[256], seq_lba[256] = 2320 B <= 4032 B)
+ * into a 4096-byte AOSKBLK1 sector, compute SHA-256(sector) -> out_root[32] (bound into TPM_H_FRESH),
+ * and write directly to persistent VirtIO-Blk disk at disk_sector. */
+static int aosk_persist_manifest_sector(u64 disk_sector, u64 gen, u32 mirror_lba,
+                                        const u64 seq_gen[256], const u8 seq_lba[256],
+                                        u32 wctr, u8 out_root[32]) {
+    static u8 pt[4032], sec[4096], sc[512];
     ks_zero(pt, sizeof pt);
     ks_cpy(pt, "AOSKMAN1", 8);
     ks_wr_le32(pt + 8, mirror_lba);
     ks_wr_le32(pt + 12, 0u);
     for (u32 s = 0; s < 256u; s++) ks_wr_le64(pt + 16 + s * 8u, seq_gen[s]);
-    (void)aosk_seal_sector(g_aosk_r3_key, STORE_REGION3, gen, gen, 0u, wctr, 1u, 2064u, pt, out_sec);
+    for (u32 s = 0; s < 256u; s++) pt[16 + 2048 + s] = seq_lba[s];
+    if (aosk_seal_sector(g_aosk_r3_key, STORE_REGION3, gen, gen, 0u, wctr, 1u, 2320u, pt, sec) != 0)
+        return 0;
+    if (cap_sha256(sec, 4096, out_root, 32, sc, sizeof sc) != 0) return 0;
+    return blk_kernel_rw4k_timeout(disk_sector, sec, 1, 500) == 0;
 }
 
-/* Authenticate and unseal manifest sector during RECONCILE; returns 1 on verified match with expected_gen. */
-static int aosk_load_manifest_sector(const u8 sec[4096], u64 expected_gen, u64 out_seq_gen[256], u32 *out_mirror) {
-    static u8 pt[4032];
+/* Read manifest sector from persistent VirtIO-Blk disk, verify SHA-256(sec) == expected_root[32]
+ * (binding manifest strictly to TPM_H_FRESH anchor), and unseal/authenticate via AES-256-GCM-SIV! */
+static int aosk_load_manifest_from_disk(u64 disk_sector, u64 expected_gen, const u8 expected_root[32],
+                                        u64 out_seq_gen[256], u8 out_seq_lba[256], u32 *out_mirror) {
+    static u8 sec[4096], pt[4032], got_root[32], sc[512];
+    if (blk_kernel_rw4k_timeout(disk_sector, sec, 0, 500) != 0) return 0;
+    if (cap_sha256(sec, 4096, got_root, 32, sc, sizeof sc) != 0) return 0;
+    if (!ks_ct_eq(got_root, expected_root, 32)) return 0;
     u64 fgen = 0, bgen = 0; u32 bseq = 0, wctr = 0, plen = 0; u16 fl = 0;
     if (aosk_unseal_sector(g_aosk_r3_key, STORE_REGION3, sec, &fgen, &bgen, &bseq, &wctr, &plen, &fl, pt) != 0)
         return 0;
-    if (fgen != expected_gen || plen < 2064u || !ks_ct_eq(pt, (const u8 *)"AOSKMAN1", 8)) return 0;
+    if (fgen != expected_gen || plen < 2320u || !ks_ct_eq(pt, (const u8 *)"AOSKMAN1", 8)) return 0;
     u32 mlba = ks_le32(pt + 8);
     if (mlba >= 256u) return 0;
     for (u32 s = 0; s < 256u; s++) out_seq_gen[s] = ks_le64(pt + 16 + s * 8u);
+    for (u32 s = 0; s < 256u; s++) out_seq_lba[s] = pt[16 + 2048 + s];
     *out_mirror = mlba;
     return 1;
 }
@@ -606,7 +627,8 @@ static i64 aosk_internal_abort_pending(void) {
         g_r3_write_frozen = 0;
         spin_unlock_irqrestore(&frame_lock, rf);
         ks_zero(g_staged_seq_gen, sizeof g_staged_seq_gen);
-        g_r3_staged_manifest_valid = 0;
+        ks_zero(g_staged_seq_lba, sizeof g_staged_seq_lba);
+        ks_zero(g_tx_sealed_lba, sizeof g_tx_sealed_lba);
         g_aosk_seal_open = 0;
         g_aosk_tx_token = 0;
         g_aosk_owner_gen = 0;
@@ -636,7 +658,8 @@ static i64 aosk_internal_abort_pending(void) {
         spin_unlock_irqrestore(&frame_lock, rf);
     }
     ks_zero(g_staged_seq_gen, sizeof g_staged_seq_gen);
-    g_r3_staged_manifest_valid = 0;
+    ks_zero(g_staged_seq_lba, sizeof g_staged_seq_lba);
+    ks_zero(g_tx_sealed_lba, sizeof g_tx_sealed_lba);
     g_aosk_seal_open = 0;
     g_aosk_tx_token = 0;
     g_aosk_owner_gen = 0;
@@ -1014,21 +1037,35 @@ i64 kkeystore_syscall(unsigned caller_slot, u32 caller_dom, u64 caller_gen,
             }
             ks_cpy(g_aosk_cur_anchor, anchor, 112);
             u64 mounted_gen = ks_le64(anchor + 8);
-            u64 rebuilt_bm[4];
-            if (pstate == AOSK_PEND_STAGED && g_r3_staged_manifest_valid &&
-                aosk_load_manifest_sector(g_r3_staged_manifest_sec, mounted_gen, g_cur_seq_gen, &g_cur_mirror_lba)) {
-                ks_cpy(g_r3_cur_manifest_sec, g_r3_staged_manifest_sec, 4096);
-                g_r3_cur_manifest_valid = 1;
-            } else if (g_r3_cur_manifest_valid &&
-                       aosk_load_manifest_sector(g_r3_cur_manifest_sec, mounted_gen, g_cur_seq_gen, &g_cur_mirror_lba)) {
-                /* Rebuilt g_cur_seq_gen & g_cur_mirror_lba directly from authenticated manifest sector! */
-            } else {
-                ks_zero(g_cur_seq_gen, sizeof g_cur_seq_gen);
-                g_cur_mirror_lba = 0u;
+            const u8 *mounted_root = anchor + 16;
+            u64 disk_sec = (pstate == AOSK_PEND_STAGED) ? CAP_R3_MANIFEST_STAGED_SEC : CAP_R3_MANIFEST_CUR_SEC;
+            /* Fail closed: reload & authenticate manifest strictly from persistent disk matching TPM_H_FRESH.cur_root! */
+            if (!aosk_load_manifest_from_disk(disk_sec, mounted_gen, mounted_root,
+                                              g_cur_seq_gen, g_cur_seq_lba, &g_cur_mirror_lba)) {
+                g_tpm_frozen = 1;
+                u64 rf = spin_lock_irqsave(&frame_lock);
+                g_r3_write_frozen = 1;
+                g_r3_bitmap_ready = 0;
+                spin_unlock_irqrestore(&frame_lock, rf);
+                if (rdx_out) *rdx_out = BOOT_ERR_INDET;
+                ks_mutex_unlock();
+                return AOS_EAOSK_STALE;
             }
-            aosk_rebuild_bitmap_from_manifest(g_cur_seq_gen, g_cur_mirror_lba, rebuilt_bm);
+            if (pstate == AOSK_PEND_STAGED) {
+                /* Promote staged manifest onto primary CUR disk sector. */
+                static u8 prom_sec[4096];
+                if (blk_kernel_rw4k_timeout(CAP_R3_MANIFEST_STAGED_SEC, prom_sec, 0, 500) != 0 ||
+                    blk_kernel_rw4k_timeout(CAP_R3_MANIFEST_CUR_SEC, prom_sec, 1, 500) != 0) {
+                    g_tpm_frozen = 1;
+                    if (rdx_out) *rdx_out = BOOT_ERR_INDET;
+                    ks_mutex_unlock();
+                    return AOS_EAOSK_STALE;
+                }
+            }
+            u64 rebuilt_bm[4];
+            aosk_rebuild_bitmap_from_manifest(g_cur_seq_gen, g_cur_seq_lba, g_cur_mirror_lba, rebuilt_bm);
             ks_zero(g_staged_seq_gen, sizeof g_staged_seq_gen);
-            g_r3_staged_manifest_valid = 0;
+            ks_zero(g_staged_seq_lba, sizeof g_staged_seq_lba);
             u64 rf = spin_lock_irqsave(&frame_lock);
             for (int bi = 0; bi < 4; bi++) {
                 g_r3_live_bitmap[bi] = rebuilt_bm[bi];
@@ -1075,13 +1112,19 @@ i64 kkeystore_syscall(unsigned caller_slot, u32 caller_dom, u64 caller_gen,
             ks_mutex_unlock();
             return AOS_ETPM_FAULT;
         }
-        /* Compute authenticated genesis root over 3 initial sealed blocks. */
-        u8 gen_sb[4096], pt0[4032], gen_root[32];
-        ks_zero(pt0, sizeof pt0);
-        ks_cpy(pt0, "AOSKGEN1", 8);
-        aosk_seal_sector(g_aosk_r3_key, STORE_REGION3, 1ULL, 1ULL, 0u, (u32)old_floor, 0u, 8u, pt0, gen_sb);
-        aosk_compute_manifest_root(1ULL, gen_sb + 0x30, NULL, 0u, gen_root);
-        /* Write 2: commit genesis_done = 1, cur_gen = 1, cur_root = gen_root. */
+        /* Persist initial genesis manifest sector to Region-3 disk and bind its SHA-256 as cur_root! */
+        u8 gen_root[32];
+        ks_zero(g_cur_seq_gen, sizeof g_cur_seq_gen);
+        ks_zero(g_cur_seq_lba, sizeof g_cur_seq_lba);
+        g_cur_mirror_lba = 0u;
+        if (!aosk_persist_manifest_sector(CAP_R3_MANIFEST_CUR_SEC, 1ULL, 0u,
+                                          g_cur_seq_gen, g_cur_seq_lba, (u32)(old_floor + 2ULL), gen_root)) {
+            g_tpm_frozen = 1;
+            if (rdx_out) *rdx_out = BOOT_ERR_INDET;
+            ks_mutex_unlock();
+            return AOS_ETPM_FAULT;
+        }
+        /* Write 2: commit genesis_done = 1, cur_gen = 1, cur_root = SHA-256(persisted_manifest_sec). */
         u8 w2[112];
         ks_zero(w2, 112);
         w2[0] = 1u;
@@ -1095,11 +1138,7 @@ i64 kkeystore_syscall(unsigned caller_slot, u32 caller_dom, u64 caller_gen,
             return AOS_ETPM_FAULT;
         }
         ks_cpy(g_aosk_cur_anchor, w2, 112);
-        ks_zero(g_cur_seq_gen, sizeof g_cur_seq_gen);
-        g_cur_mirror_lba = 0u;
-        aosk_seal_manifest_sector(1ULL, 0u, g_cur_seq_gen, (u32)(old_floor + 2ULL), g_r3_cur_manifest_sec);
-        g_r3_cur_manifest_valid = 1;
-        aosk_rebuild_bitmap_from_manifest(g_cur_seq_gen, 0u, g_r3_live_bitmap);
+        aosk_rebuild_bitmap_from_manifest(g_cur_seq_gen, g_cur_seq_lba, 0u, g_r3_live_bitmap);
         g_r3_bitmap_ready = 1;
         ks_wr_le64(g_ks_rsp_buf + 0, 1ULL);
         ks_wr_le64(g_ks_rsp_buf + 8, old_floor + 3ULL);
@@ -1153,6 +1192,7 @@ i64 kkeystore_syscall(unsigned caller_slot, u32 caller_dom, u64 caller_gen,
         g_aosk_next_wctr = (u32)cur_floor;
         g_aosk_limit_wctr = (u32)(cur_floor + blk_cnt);
         for (int bi = 0; bi < 4; bi++) g_tx_sealed_mask[bi] = 0ULL;
+        ks_zero(g_tx_sealed_lba, sizeof g_tx_sealed_lba);
         ks_wr_le64(g_ks_rsp_buf + 0, g_aosk_tx_token);
         ks_wr_le64(g_ks_rsp_buf + 8, cur_floor);
         ks_wr_le64(g_ks_rsp_buf + 16, cur_floor + blk_cnt);
@@ -1193,6 +1233,7 @@ i64 kkeystore_syscall(unsigned caller_slot, u32 caller_dom, u64 caller_gen,
             ks_mutex_unlock(); return rc;
         }
         g_tx_sealed_mask[bseq >> 6] |= (1ULL << (bseq & 63u));
+        g_tx_sealed_lba[bseq] = (u8)(3u + (wctr % 253u));
         if (!ks_copy_out(caller_slot, caller_dom, caller_gen, buf_va, g_ks_rsp_buf, 4096)) {
             ks_zero(g_ks_req_buf, 4056); ks_zero(g_ks_rsp_buf, 4096);
             ks_mutex_unlock(); return AOS_EFAULT;
@@ -1299,33 +1340,43 @@ i64 kkeystore_syscall(unsigned caller_slot, u32 caller_dom, u64 caller_gen,
             spin_unlock_irqrestore(&frame_lock, rf);
             ks_zero(g_ks_req_buf, 56); ks_mutex_unlock(); return AOS_EAOSK_STALE;
         }
-        /* Build authoritative candidate manifest g_staged_seq_gen from retained g_cur_seq_gen
-         * overlaid with every newly sealed bseq in g_tx_sealed_mask (bounded <= 64 reserved counters),
-         * rebuild g_r3_staged_bitmap cleanly from that full manifest, and seal g_r3_staged_manifest_sec. */
+        /* Build authoritative candidate manifest (seq_gen + actual physical seq_lba) from retained g_cur_*
+         * overlaid with every newly sealed bseq in g_tx_sealed_mask, persist sealed AOSKMAN1 sector to disk
+         * at CAP_R3_MANIFEST_STAGED_SEC, and bind its exact SHA-256 into TPM_H_FRESH.pend_root! */
         u32 stage_lo = g_aosk_old_floor;
         u32 stage_hi = g_aosk_limit_wctr;
-        if (stage_hi < stage_lo || (stage_hi - stage_lo) > 64u) {
-            rf = spin_lock_irqsave(&frame_lock);
-            g_r3_write_frozen = 0;
-            spin_unlock_irqrestore(&frame_lock, rf);
+        if (stage_hi <= stage_lo || (stage_hi - stage_lo) > 64u) {
+            (void)aosk_internal_abort_pending();
             ks_zero(g_ks_req_buf, 56); ks_mutex_unlock(); return AOS_EINVAL;
         }
         g_aosk_seal_open = 0;
         g_aosk_next_wctr = 0;
         g_aosk_limit_wctr = 0;
         for (u32 s = 0; s < 256u; s++) {
-            g_staged_seq_gen[s] = ((g_tx_sealed_mask[s >> 6] >> (s & 63u)) & 1ULL) ? next_gen : g_cur_seq_gen[s];
+            if ((g_tx_sealed_mask[s >> 6] >> (s & 63u)) & 1ULL) {
+                g_staged_seq_gen[s] = next_gen;
+                g_staged_seq_lba[s] = g_tx_sealed_lba[s];
+            } else {
+                g_staged_seq_gen[s] = g_cur_seq_gen[s];
+                g_staged_seq_lba[s] = g_cur_seq_lba[s];
+            }
         }
         g_staged_mirror_lba = mirror_lba;
-        aosk_seal_manifest_sector(next_gen, mirror_lba, g_staged_seq_gen, stage_hi - 1u, g_r3_staged_manifest_sec);
-        g_r3_staged_manifest_valid = 1;
+        u8 manifest_root[32];
+        if (!aosk_persist_manifest_sector(CAP_R3_MANIFEST_STAGED_SEC, next_gen, mirror_lba,
+                                          g_staged_seq_gen, g_staged_seq_lba, stage_hi - 1u, manifest_root)) {
+            rf = spin_lock_irqsave(&frame_lock);
+            g_r3_write_frozen = 0;
+            spin_unlock_irqrestore(&frame_lock, rf);
+            ks_zero(g_ks_req_buf, 56); ks_mutex_unlock(); return AOS_ETPM_FAULT;
+        }
         rf = spin_lock_irqsave(&frame_lock);
-        aosk_rebuild_bitmap_from_manifest(g_staged_seq_gen, mirror_lba, g_r3_staged_bitmap);
+        aosk_rebuild_bitmap_from_manifest(g_staged_seq_gen, g_staged_seq_lba, mirror_lba, g_r3_staged_bitmap);
         spin_unlock_irqrestore(&frame_lock, rf);
         u8 next[112];
         ks_cpy(next, anchor, 112);
         ks_wr_le64(next + 56, AOSK_PEND_STAGED);
-        ks_cpy(next + 72, pend_root, 32);
+        ks_cpy(next + 72, manifest_root, 32);
         if (ktpm_fresh_write(next) != 0) {
             g_tpm_frozen = 1; if (rdx_out) *rdx_out = BOOT_ERR_INDET;
             ks_zero(g_ks_req_buf, 56); ks_mutex_unlock(); return AOS_ETPM_FAULT;
@@ -1357,19 +1408,24 @@ i64 kkeystore_syscall(unsigned caller_slot, u32 caller_dom, u64 caller_gen,
         ks_wr_le64(next + 8, next_gen);
         ks_cpy(next + 16, anchor + 72, 32);
         ks_wr_le64(next + 48, ks_le64(anchor + 104));
+        /* Copy staged manifest sector to persistent CUR disk sector BEFORE advancing TPM_H_FRESH! */
+        static u8 prom_sec[4096];
+        if (blk_kernel_rw4k_timeout(CAP_R3_MANIFEST_STAGED_SEC, prom_sec, 0, 500) != 0 ||
+            blk_kernel_rw4k_timeout(CAP_R3_MANIFEST_CUR_SEC, prom_sec, 1, 500) != 0) {
+            g_tpm_frozen = 1; if (rdx_out) *rdx_out = BOOT_ERR_INDET;
+            ks_zero(g_ks_req_buf, 16); ks_mutex_unlock(); return AOS_ETPM_FAULT;
+        }
         if (ktpm_fresh_write(next) != 0) {
             g_tpm_frozen = 1; if (rdx_out) *rdx_out = BOOT_ERR_INDET;
             ks_zero(g_ks_req_buf, 16); ks_mutex_unlock(); return AOS_ETPM_FAULT;
         }
         ks_cpy(g_aosk_cur_anchor, next, 112);
         ks_cpy(g_cur_seq_gen, g_staged_seq_gen, sizeof g_cur_seq_gen);
+        ks_cpy(g_cur_seq_lba, g_staged_seq_lba, sizeof g_cur_seq_lba);
         g_cur_mirror_lba = g_staged_mirror_lba;
-        if (g_r3_staged_manifest_valid) {
-            ks_cpy(g_r3_cur_manifest_sec, g_r3_staged_manifest_sec, 4096);
-            g_r3_cur_manifest_valid = 1;
-        }
         ks_zero(g_staged_seq_gen, sizeof g_staged_seq_gen);
-        g_r3_staged_manifest_valid = 0;
+        ks_zero(g_staged_seq_lba, sizeof g_staged_seq_lba);
+        ks_zero(g_tx_sealed_lba, sizeof g_tx_sealed_lba);
         /* M2: Atomically replace g_r3_live_bitmap with g_r3_staged_bitmap and clear staging. */
         u64 rf = spin_lock_irqsave(&frame_lock);
         for (int bi = 0; bi < 4; bi++) {
@@ -1550,8 +1606,13 @@ void kkeystore_run_v21_test(u64 test_mode, u64 rel_svn) {
         if (kkeystore_syscall(ST_ND, 3u, 1ULL, files_cap, KS_OP_AOSK_COMMIT, 0, 0, (u64)com_in, 16, &rdx) != 0)
             ks_test_halt(0, "w2_r3_commit4");
 
-        /* Retained bseq=1 (from gen 2), bseq=5, and bseq=6 MUST ALL remain write-protected! */
-        if (kkeystore_r3_write_admit(1u) != 0 || kkeystore_r3_write_admit(5u) != 0 || kkeystore_r3_write_admit(6u) != 0)
+        /* Retained gen-2 bseq=1, gen-4 bseq=6, and gen-4 bseq=5 MUST ALL have their ACTUAL physical LBAs protected! */
+        u32 lba_b1 = g_cur_seq_lba[1];
+        u32 lba_b5 = g_cur_seq_lba[5];
+        u32 lba_b6 = g_cur_seq_lba[6];
+        if (lba_b1 < 3u || lba_b5 < 3u || lba_b6 < 3u || lba_b1 == lba_b5 || lba_b5 == lba_b6)
+            ks_test_halt(0, "w2_r3_distinct_lbas");
+        if (kkeystore_r3_write_admit(lba_b1) != 0 || kkeystore_r3_write_admit(lba_b5) != 0 || kkeystore_r3_write_admit(lba_b6) != 0)
             ks_test_halt(0, "w2_r3_retained_protected");
         /* Stale gen-3 bseq=5 MUST fail UNSEAL with AOS_EAOSK_STALE while gen-4 new_b5 succeeds! */
         if (kkeystore_syscall(ST_ND, 3u, 1ULL, files_cap, KS_OP_AOSK_UNSEAL_BLOCK, 0, 0, (u64)old_b5, 4096, &rdx) != AOS_EAOSK_STALE)
@@ -1559,15 +1620,25 @@ void kkeystore_run_v21_test(u64 test_mode, u64 rel_svn) {
         if (kkeystore_syscall(ST_ND, 3u, 1ULL, files_cap, KS_OP_AOSK_UNSEAL_BLOCK, 0, 0, (u64)new_b5, 4096, &rdx) != 0 ||
             !ks_ct_eq(new_b5 + 32, (const u8 *)"v4b5", 4))
             ks_test_halt(0, "w2_r3_unseal_fresh_seq");
-        /* Simulate cold reboot RAM clear -> RECONCILE must rebuild protection for bseq=5 and bseq=6! */
+        /* Full RAM wipe -> RECONCILE MUST reload & SHA-256-verify manifest directly from persistent VirtIO-Blk disk! */
         ks_zero(g_r3_live_bitmap, sizeof g_r3_live_bitmap);
+        ks_zero(g_r3_staged_bitmap, sizeof g_r3_staged_bitmap);
         ks_zero(g_cur_seq_gen, sizeof g_cur_seq_gen);
+        ks_zero(g_cur_seq_lba, sizeof g_cur_seq_lba);
+        ks_zero(g_staged_seq_gen, sizeof g_staged_seq_gen);
+        ks_zero(g_staged_seq_lba, sizeof g_staged_seq_lba);
+        g_cur_mirror_lba = 0u;
         g_r3_bitmap_ready = 0;
         if (kkeystore_syscall(ST_ND, 3u, 1ULL, files_cap, KS_OP_AOSK_RECONCILE, 0, 0, (u64)rec, 56, &rdx) != 0 ||
             ks_le64(rec) != 4ULL)
             ks_test_halt(0, "w2_r3_reboot_reconcile");
-        if (kkeystore_r3_write_admit(5u) != 0 || kkeystore_r3_write_admit(6u) != 0)
+        if (g_cur_seq_lba[1] != lba_b1 || g_cur_seq_lba[5] != lba_b5 || g_cur_seq_lba[6] != lba_b6)
+            ks_test_halt(0, "w2_r3_reboot_lba_match");
+        if (kkeystore_r3_write_admit(lba_b1) != 0 || kkeystore_r3_write_admit(lba_b5) != 0 || kkeystore_r3_write_admit(lba_b6) != 0)
             ks_test_halt(0, "w2_r3_reboot_protected");
+        /* Stale gen-3 bseq=5 MUST STILL fail UNSEAL after full RAM wipe + disk RECONCILE! */
+        if (kkeystore_syscall(ST_ND, 3u, 1ULL, files_cap, KS_OP_AOSK_UNSEAL_BLOCK, 0, 0, (u64)old_b5, 4096, &rdx) != AOS_EAOSK_STALE)
+            ks_test_halt(0, "w2_r3_reboot_unseal_stale");
         ks_test_halt(1, "w2_aead_and_cow_lifecycle");
     }
 
