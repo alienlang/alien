@@ -356,8 +356,14 @@
     "  if (got_sum != want_sum) { fprintf(stderr, \"FAIL sum %lld != %lld\\n\", (long long)got_sum, (long long)want_sum); return 1; }\n"
     "  if (got_wal != 65) { fprintf(stderr, \"FAIL wal %lld != 65\\n\", (long long)got_wal); return 1; }\n"
     "  if (got_react != want_react) { fprintf(stderr, \"FAIL react %lld != %lld\\n\", (long long)got_react, (long long)want_react); return 1; }\n"
-    "  if (alndb_lite_pk_batch(0, 10) != -1) { fprintf(stderr, \"FAIL bounds pk\\n\"); return 1; }\n"
-    "  if (alndb_lite_wal_roundtrip(0) != -1) { fprintf(stderr, \"FAIL bounds wal\\n\"); return 1; }\n"
+    "  if (alndb_lite_pk_batch(0, 10) != -1) { fprintf(stderr, \"FAIL bounds pk low\\n\"); return 1; }\n"
+    "  if (alndb_lite_pk_batch(10, 1000001) != -1) { fprintf(stderr, \"FAIL bounds pk cap\\n\"); return 1; }\n"
+    "  if (alndb_lite_idx_batch(10, 200001) != -1) { fprintf(stderr, \"FAIL bounds idx cap\\n\"); return 1; }\n"
+    "  if (alndb_lite_sum_ge(10, 50000, 10001) != -1) { fprintf(stderr, \"FAIL bounds sum cap\\n\"); return 1; }\n"
+    "  if (alndb_lite_wal_roundtrip(0) != -1) { fprintf(stderr, \"FAIL bounds wal low\\n\"); return 1; }\n"
+    "  if (alndb_lite_wal_roundtrip(100001) != -1) { fprintf(stderr, \"FAIL bounds wal cap\\n\"); return 1; }\n"
+    "  if (alndb_lite_reactive_delta(10, 100001, 50000) != -1) { fprintf(stderr, \"FAIL bounds react ticks cap\\n\"); return 1; }\n"
+    "  if (alndb_lite_reactive_delta(4097, 10, 50000) != -1) { fprintf(stderr, \"FAIL bounds react rows cap\\n\"); return 1; }\n"
     "  printf(\"EMBED_LITE_C_OK\\n\");\n"
     "  return 0;\n"
     "}\n"))
@@ -373,14 +379,14 @@
         ((ws-byte-p b) (parse-dec-loop s (fx+ i 1) n acc))
         (t acc)))))
 
-;; Compile the release lib/db/embed_lite_wasm.aln (native --wasm-strip --wasm-min-pages 16) and verify it
-;; on Node.js and Bun, returning 0 on success.
+;; Compile the release lib/db/embed_lite_wasm.aln (native --wasm-strip --wasm-compact --wasm-no-eh --wasm-min-pages 16)
+;; and verify it on Node.js and Bun, returning 0 on success.
 (def- test-embed-lite-wasm ((tmp str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((wasm-path (cat tmp "/embed_lite_wasm.wasm"))
          (js-path (cat tmp "/verify_lite_wasm.js"))
          (b (sys-exec (list "build/alien" "--target" "wasm32" "--caps" "none" "--strict-types" "-O2"
-                            "--lib" "--lib-dir" "lib" "--wasm-strip" "--wasm-min-pages" "16"
-                            "--file" "lib/db/embed_lite_wasm.aln" "--out-obj" wasm-path) "")))
+                            "--lib" "--lib-dir" "lib" "--wasm-strip" "--wasm-compact" "--wasm-no-eh"
+                            "--wasm-min-pages" "16" "--file" "lib/db/embed_lite_wasm.aln" "--out-obj" wasm-path) "")))
     (if (not (fx= (at b 0) 0))
       (progn (print (cat "  [FAIL] compile embed_lite_wasm.aln: " (at b 2))) 1)
       (let* ((_ (write-file js-path (wasm-lite-verify-js)))
@@ -389,9 +395,9 @@
              (gz-bytes (parse-dec-loop gz-s 0 (len gz-s) 0))
              (node-bin (find-tool "node"))
              (bun-bin (find-tool "bun"))
-             (ok-sz (and (fx> gz-bytes 0) (fx< gz-bytes 92160)))
+             (ok-sz (and (fx> gz-bytes 0) (fx< gz-bytes 87000)))
              (_ (print (cat (if ok-sz "  [PASS] " "  [FAIL] ")
-                            "embed_lite_wasm.wasm.gz size = " (str gz-bytes) " B (< 90 KiB release budget)")))
+                            "embed_lite_wasm.wasm.gz size = " (str gz-bytes) " B (< 87,000 B release budget)")))
              (f0 (if ok-sz 0 1))
              (f1 (if (equal node-bin "")
                    (progn (print "  [SKIP] embed_lite_wasm Node.js E2E: node not found") f0)

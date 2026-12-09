@@ -181,35 +181,36 @@
         (error "invalid fast WAL record"))))
 
   ;; Replay chunks ending on a frame boundary unless this is the final chunk.
-  ;; A partial or CRC-bad final append is discardable, never a checkpoint or interior frame.
-  (def- replay-rows ((raw str) (i i64) (fd i64) (off i64) (end i64) (base i64) (req i64) (buf !u8-vec))
+  ;; Checkpoint frames (< req) always fail closed; past req, FastSync (strict?) only discards a torn final frame,
+  ;; whereas FastBuffered/FastUnbuffered truncate cleanly at the first bad frame from unsynced writeback.
+  (def- replay-rows ((raw str) (i i64) (fd i64) (off i64) (end i64) (base i64) (req i64) (strict? bool) (buf !u8-vec))
       -> !u8-vec (!fs-ro !try)
     (let* ((pos (fx+ off i)) (r (fx/ (fx- pos 24) 48)) (rem (fx- (len raw) i)))
       (cond
-        ((fx= rem 0) (replay fd pos end base req buf))
+        ((fx= rem 0) (replay fd pos end base req strict? buf))
         ((or (fx< rem 48) (not (fx= (crc32c-str 0 raw i 44) (bytes-u32-at raw (fx+ i 44)))))
-         (if (and (fx>= pos req) (fx<= (fx- end pos) 48)) (cursor buf r 0)
+         (if (and (fx>= pos req) (or (not strict?) (fx<= (fx- end pos) 48))) (cursor buf r 0)
            (error "fast WAL interior or checkpoint CRC mismatch")))
-        (t (replay-rows raw (fx+ i 48) fd off end base req
+        (t (replay-rows raw (fx+ i 48) fd off end base req strict?
              (apply-record raw i (fx+ base (fx+ r 1)) (fx< pos req) buf))))))
 
   ;; A read failure is not a torn tail. Bound each pread so log length does not drive allocation size.
-  (def- replay ((fd i64) (off i64) (end i64) (base i64) (req i64) (buf !u8-vec)) -> !u8-vec (!fs-ro !try)
+  (def- replay ((fd i64) (off i64) (end i64) (base i64) (req i64) (strict? bool) (buf !u8-vec)) -> !u8-vec (!fs-ro !try)
     (if (fx= off end) (cursor buf (fx/ (fx- off 24) 48) 0)
       (let* ((rem (fx- end off)) (n (if (fx< rem 65520) rem 65520)) (raw (read-at fd off n)))
-        (if (and raw (fx= n (len raw))) (replay-rows raw 0 fd off end base req buf)
+        (if (and raw (fx= n (len raw))) (replay-rows raw 0 fd off end base req strict? buf)
           (error "fast WAL short read")))))
 
   ;; Allocate the one transferable buffer with room for scratch, cursor and dense KV slots.
   (def- scratch ((slots i64)) -> !u8-vec (u8-vec-make (fx+ 32784 (fx* slots 25)) 0))
 
   ;; Keep the replay result cold and immutable until the owner claims its working buffer.
-  (def- recover ((fd i64) (slots i64) (raw str)) -> str (!fs-ro !try)
+  (def- recover ((fd i64) (slots i64) (strict? bool) (raw str)) -> str (!fs-ro !try)
     (let* ((end (fd-size fd)) (base (bytes-i64-at raw 8)) (req (fx+ 24 (fx* 48 (bytes-u32-at raw 16))))
            (records (fx/ (fx- end 24) 48)))
       (if (and (fixnump base) (fx>= base 0) (fx<= base (fx- 1152921504606846975 records))
                (fx>= end req) (fx<= records 4294967295))
-        (let ((buf (replay fd 24 end base req (scratch slots))))
+        (let ((buf (replay fd 24 end base req strict? (scratch slots))))
           (bytes-from-tvec buf 32776 (fx- (len buf) 32776)))
         (error "invalid fast WAL header bounds"))))
 
@@ -267,7 +268,7 @@
   ;; Finish open only after validating recovery and durably truncating any incomplete final append.
   (def- open-replayed ((dir str) (fd i64) (lock i64) (slots i64) (mode WalFastMode) (raw str))
       -> (? WalFastLog) (!fs !fs-ro !try)
-    (match (res/from-try (xa-try (lambda () -> str (recover fd slots raw))))
+    (match (res/from-try (xa-try (lambda () -> str (recover fd slots (FastSync-p mode) raw))))
       ((res/Ok rows)
        (let* ((records (bytes-u32-at rows 0)) (off (disk-off records 0)))
           (if (or (fx= off (fd-size fd)) (and (fx= (fd-ftruncate fd off) 0) (fx= (fd-fdatasync fd) 0)))
@@ -291,16 +292,18 @@
   (def- count-rows ((buf &u8-vec) (p i64) (n i64)) -> i64
     (if (fx>= p (len buf)) n (count-rows buf (fx+ p 25) (fx+ n (at buf p)))))
 
-  ;; Write current rows into the staged checkpoint; its append sequence starts after the old log's.
-  (def- checkpoint-rows ((fd i64) (rows &u8-vec) (p i64) (off i64) (lsn i64) (buf !u8-vec)) -> i64 !fs
+  ;; Batch current rows into 32 KiB scratch chunks (up to 682 frames per pwrite) instead of one 48B pwrite per row.
+  (def- checkpoint-rows ((fd i64) (rows &u8-vec) (p i64) (off i64) (lsn i64) (fill i64) (buf !u8-vec)) -> i64 !fs
     (cond
-      ((fx>= p (len rows)) 0)
-      ((fx= (at rows p) 0) (checkpoint-rows fd rows (fx+ p 25) off lsn buf))
+      ((fx>= p (len rows)) (if (fx= fill 0) 0 (write-pending fd buf off fill nil)))
+      ((fx= (at rows p) 0) (checkpoint-rows fd rows (fx+ p 25) off lsn fill buf))
+      ((fx> (fx+ fill 48) 32768)
+       (let ((rc (write-pending fd buf off fill nil)))
+         (if (fx< rc 0) rc (checkpoint-rows fd rows p (fx+ off fill) lsn 0 buf))))
       (t
-       (let* (((out !u8-vec) (encode buf 0 (fx+ lsn 1) (fx/ (fx- p 32784) 25)
-                              (signed-at rows (fx+ p 1)) (signed-at rows (fx+ p 9)) (signed-at rows (fx+ p 17))))
-              (rc (write-pending fd out off 48 nil)))
-         (if (fx< rc 0) rc (checkpoint-rows fd rows (fx+ p 25) (fx+ off 48) (fx+ lsn 1) out))))))
+       (let (((out !u8-vec) (encode buf fill (fx+ lsn 1) (fx/ (fx- p 32784) 25)
+                              (signed-at rows (fx+ p 1)) (signed-at rows (fx+ p 9)) (signed-at rows (fx+ p 17)))))
+         (checkpoint-rows fd rows (fx+ p 25) off (fx+ lsn 1) (fx+ fill 48) out)))))
 
   ;; Sync and atomically publish the new inode; keep either crash outcome recoverable.
   (def- publish ((log WalFastLog) (fd i64) (tmp str) (base i64) (count i64) (buf !u8-vec))
@@ -332,6 +335,6 @@
       (cond
         ((fx< fd 0) (let ((_ (fence log -5))) nil))
         ((and (fx= (fd-pwrite fd (header base count) 0) 24)
-              (fx= (checkpoint-rows fd next 32784 24 base (u8-vec-make 48 0)) 0))
+              (fx= (checkpoint-rows fd next 32784 24 base 0 (u8-vec-make 32768 0)) 0))
          (publish log fd tmp base count next))
         (t (let ((_ (fd-close fd)) (_f (fence log -5))) nil))))))
