@@ -110,7 +110,9 @@
                    (sn/is-token-cp-p 65313) (sn/is-token-cp-p 65338)
                    (not (sn/is-token-cp-p 65339)) (not (sn/is-token-cp-p 65344))
                    (sn/is-token-cp-p 65345) (sn/is-token-cp-p 65370)
-                   (not (sn/is-token-cp-p 65371)) (not (sn/is-token-cp-p 65381)) (sn/is-token-cp-p 65382))))))
+                   (not (sn/is-token-cp-p 65371)) (not (sn/is-token-cp-p 65381)) (sn/is-token-cp-p 65382)
+                   (sn/is-token-cp-p 55295) (not (sn/is-token-cp-p 55296)) (not (sn/is-token-cp-p 57343))
+                   (sn/is-token-cp-p 57344) (sn/is-token-cp-p 1114111) (not (sn/is-token-cp-p 1114112)))))))
 
 ;; Group 1b: end-to-end tokenization (multi-token, ligatures, valid UTF-8 boundary edges, truncated/malformed UTF-8).
 (def- g-tokenize-utf8 () -> bool

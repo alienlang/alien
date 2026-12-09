@@ -19,6 +19,7 @@
     dw-iceberg-query-files)
 
   (import result :as res)
+  (import thrift_compact :as tc)
   (import parquet :as pq)
   (import parquet_meta :as pqm)
   (import parquet_pages :as pqp)
@@ -67,6 +68,35 @@
   (def- safe-close-uring ((rh i64)) -> i64 (!fs !fs-ro !try)
     (if (fx> rh 0) (let ((_r (xa-try (lambda () -> i64 (uring-close rh))))) 0) 0))
 
+  ;; Sum RowGroup.num_rows across all row groups [i..n) of pf.
+  (def- sum-rg-rows ((pf pq/File) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (sum-rg-rows pf (fx+ i 1) n (fx+ acc (pq/group-rows pf i)))))
+
+  ;; Verify FileMetaData.num_rows == sum(RowGroup.num_rows) on parsed footer `pf` (rejecting corrupt mismatches).
+  (def- verify-footer-rows ((pf pq/File) (fstr str) (flen i64) (from-fast bool)) -> (res/Result (pair pq/File i64) s/DwErr)
+    (let ((rg-sum (sum-rg-rows pf 0 (pq/group-count pf) 0)))
+      (cond
+        ((not (fx= (pqm/file-count pf) rg-sum))
+         (res/Err (s/DwErrCorrupt "parquet footer num_rows does not match sum of row group num_rows")))
+        (from-fast (res/Ok (cons pf (fx+ 12 flen))))
+        (t
+         (match (tc/decode-prefix fstr 0 (len fstr) 4000000)
+           ((res/Err msg) (res/Err (s/DwErrCorrupt msg)))
+           ((res/Ok pr)
+            (let ((frows (tc/number-field (cdr pr) 3 6)))
+              (if (and (not (null frows)) (fixnump frows) (fx= frows rg-sum))
+                (res/Ok (cons pf (fx+ 12 flen)))
+                (res/Err (s/DwErrCorrupt "parquet footer num_rows does not match sum of row group num_rows"))))))))))
+
+  ;; Parse Parquet footer bytes via fast path or generic fallback, enforcing FileMetaData.num_rows == sum(rg.num_rows).
+  (def- parse-footer-bytes ((fstr str) (foff i64) (flen i64)) -> (res/Result (pair pq/File i64) s/DwErr)
+    (let ((fast (pff/dw-pq-open-footer-fast fstr foff)))
+      (if (not (null fast))
+        (verify-footer-rows fast fstr flen t)
+        (match (pqm/open-footer-bytes fstr foff 4000000)
+          ((res/Err msg) (res/Err (s/DwErrCorrupt msg)))
+          ((res/Ok pf) (verify-footer-rows pf fstr flen nil))))))
+
   ;; Read PAR1 header + trailer + footer on an ALREADY-OPEN fd using a single 64 KiB tail pread when footer <= 65528 B!
   (def- read-footer-on-fd ((fd i64) (sz i64)) -> (res/Result (pair pq/File i64) s/DwErr) (!fs-ro !try)
     (if (fx< sz 12)
@@ -87,23 +117,11 @@
                 (res/Err (s/DwErrCorrupt "parquet invalid footer extent")))
                ((fx>= foff tail-off)
                 ;; Fast path: entire footer already in single tail pread -> zero-DOM streaming Thrift parse (10x faster)!
-                (let* ((fstr (sub ts (fx- foff tail-off) (fx- tail-n 8)))
-                       (fast (pff/dw-pq-open-footer-fast fstr foff)))
-                  (if (not (null fast))
-                    (res/Ok (cons fast (fx+ 12 flen)))
-                    (match (pqm/open-footer-bytes fstr foff 4000000)
-                      ((res/Err msg) (res/Err (s/DwErrCorrupt msg)))
-                      ((res/Ok pf) (res/Ok (cons pf (fx+ 12 flen))))))))
+                (parse-footer-bytes (sub ts (fx- foff tail-off) (fx- tail-n 8)) foff flen))
                (t
                 (match (safe-pread fd flen foff)
                   ((res/Err e) (res/Err e))
-                  ((res/Ok fb)
-                   (let* ((fstr (u8->str fb)) (fast (pff/dw-pq-open-footer-fast fstr foff)))
-                     (if (not (null fast))
-                       (res/Ok (cons fast (fx+ 12 flen)))
-                       (match (pqm/open-footer-bytes fstr foff 4000000)
-                         ((res/Err msg) (res/Err (s/DwErrCorrupt msg)))
-                         ((res/Ok pf) (res/Ok (cons pf (fx+ 12 flen)))))))))))))))))
+                  ((res/Ok fb) (parse-footer-bytes (u8->str fb) foff flen)))))))))))
 
   ;; Read ONLY the PAR1 trailer and footer via single tail pread (0 data pages read!).
   (def dw-parquet-open-footer-io ((path str)) -> (res/Result (pair pq/File i64) s/DwErr) (!fs !fs-ro !try)
