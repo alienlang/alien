@@ -684,6 +684,9 @@
   (cond
     ((equal name "arena-base")     '(65488 nil))
     ((equal name "arena-depth")    '(65496 nil))
+    ((equal name "arena-epoch")    '(70112 nil))
+    ((equal name "arena-epoch-gen") '(70120 nil))
+    ((equal name "arena-epochs")   '(72192 nil))
     ((equal name "arena-stack")    '(63424 nil))
     ((equal name "base")           '(0     nil))
     ((equal name "caps-mask")      '(496   nil))
@@ -772,6 +775,7 @@
     ((equal slot "sandbox") 10)
     ((equal slot "catch-records") 6836)
     ((equal slot "arena-stack") 256)
+    ((equal slot "arena-epochs") 64)
     ((equal slot "errbuf") 128)
     ((equal slot "efw") 8)
     ((not (null (xa-air-tc-slot-info slot))) 1)
