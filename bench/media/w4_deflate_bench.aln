@@ -1,0 +1,206 @@
+#!/usr/bin/env alien-run
+;;; bench/media/w4_deflate_bench.aln -- Reproducible Wave 4A deflate/zlib/gzip/checksum benchmark arm
+;;; Usage:
+;;;   ./build/alien -O2 --lib-dir lib --file bench/media/w4_deflate_bench.aln --bin <bin>
+;;;   <bin> --call main --args '("<mode>" "<arg>" "<reps>")'
+;;; Modes:
+;;;   png-idat <file.png> <reps>   extract IDAT zlib stream and time deflate/zlib-decompress-limit
+;;;   dec-png <file.png> <reps>    time png/png-decode-image
+;;;   rand-zlib | rand-gzip <reps> 1 MiB deterministic xorshift64 (seed 20261209) literal-heavy stream
+;;;   zero-zlib | zero-gzip <reps> 1 MiB all-zeros RLE match-heavy stream
+;;;   tiny256-raw <reps>           single valid raw DEFLATE stream of 256 consecutive 256-byte dynamic blocks (65536 B)
+;;;   tiny256-gzip <reps>          256 concatenated 256-byte gzip members (65536 B)
+;;;   small512-zlib | small512-gzip <reps>  512-byte pseudo-text boundary stream
+;;;   file-gzip <path> <reps>      level-6 gzip decompress of a pinned file
+;;;   crc32-1m | adler32-1m <reps> 1 MiB deterministic xorshift64 (seed 20261209) checksum timing
+;;; Prints: "ns=<s0,s1,...> bytes=<out_bytes> sha=<16hex> in_sha=<16hex>"
+
+(import deflate :as z)
+(import image :as img)
+(import png :as png)
+(import result :as res)
+
+;; Hex digit for nibble 0..15.
+(def- hex-ch ((n i64)) -> i64
+  (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
+
+;; First 8 bytes (16 hex chars) of SHA-256 of s.
+(def- sha16-go ((h str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i 8)
+    (strbuf-to-str sb)
+    (let ((b (byte h i)))
+      (sha16-go h (fx+ i 1)
+                (strbuf-push-byte! (strbuf-push-byte! sb (hex-ch (fxshr b 4))) (hex-ch (fxand b 15)))))))
+
+;; Short 16-hex SHA-256 digest of s.
+(def- sha16 ((s str)) -> str
+  (sha16-go (sha256 s) 0 (strbuf-new 16)))
+
+;; Joins nanosecond samples with commas.
+(def- join-ns ((xs (list i64)) (acc str)) -> str
+  (if (null xs)
+    acc
+    (join-ns (cdr xs) (if (fx= (len acc) 0) (str (car xs)) (cat acc "," (str (car xs)))))))
+
+;; Formats benchmark output line with raw ns samples, decoded byte length, output digest, and input digest.
+(def- fmt-res ((samples (list i64)) (out-len i64) (out-sha str) (in-sha str)) -> str
+  (cat "ns=" (join-ns (reverse samples) "") " bytes=" (str out-len) " sha=" out-sha " in_sha=" in-sha))
+
+;; Deterministic xorshift64 byte generator (seed 20261209, 4-byte little-endian words -> 1 MiB or n bytes).
+(def- gen-rand-go ((seed i64) (i i64) (n i64) (v !u8-vec)) -> str
+  (if (fx>= i n)
+    (bytes-from-tvec v 0 n)
+    (let* ((x (fxxor seed (fxshl (fxand seed 131071) 13)))
+           (y (fxxor x (fxshr x 7)))
+           (s (fxxor y (fxshl (fxand y 65535) 17))))
+      (gen-rand-go s (fx+ i 4) n (u8-vec-set-u32 v i (fxand s 4294967295))))))
+
+;; Generates n deterministic pseudo-random bytes (n multiple of 4).
+(def- gen-rand ((n i64)) -> str
+  (gen-rand-go 20261209 0 n (u8-vec-make n 0)))
+
+;; Generates a 256-byte structured block that compresses as a dynamic Huffman block for seed k.
+(def- gen-dyn-blk ((k i64) (i i64) (v !u8-vec)) -> str
+  (if (fx>= i 256)
+    (bytes-from-tvec v 0 256)
+    (let ((b (if (fx< i 160) (fx+ 65 (fxand (fx+ i k) 15)) (fxand (fx+ (fx* i 37) (fx* k 13)) 127))))
+      (gen-dyn-blk k (fx+ i 1) (u8-vec-set v i b)))))
+
+;; Builds ONE valid raw DEFLATE stream containing 256 consecutive 256-byte dynamic blocks (255 non-final + 1 final)
+;; via deflate-compress-chunk; returns (compressed-raw . expected-plain).
+(def- gen-tiny256-raw ((k i64) (bits i64) (cnt i64) (csb !strbuf) (psb !strbuf)) -> (pair str str)
+  (if (fx>= k 256)
+    (cons (strbuf-to-str csb) (strbuf-to-str psb))
+    (let* ((blk (gen-dyn-blk k 0 (u8-vec-make 256 0)))
+           (ch (z/deflate-compress-chunk blk 6 (fx= k 255) bits cnt)))
+      (gen-tiny256-raw (fx+ k 1) (z/deflatechunk-pending-bits ch) (z/deflatechunk-pending-cnt ch)
+                       (strbuf-push-str! csb (z/deflatechunk-bytes ch)) (strbuf-push-str! psb blk)))))
+
+;; Builds 256 concatenated 256-byte gzip members; returns (compressed-gz . expected-plain).
+(def- gen-tiny256-gz ((k i64) (csb !strbuf) (psb !strbuf)) -> (pair str str)
+  (if (fx>= k 256)
+    (cons (strbuf-to-str csb) (strbuf-to-str psb))
+    (let ((blk (gen-dyn-blk k 0 (u8-vec-make 256 0))))
+      (gen-tiny256-gz (fx+ k 1) (strbuf-push-str! csb (z/gzip-compress-level blk 6)) (strbuf-push-str! psb blk)))))
+
+;; Extracts concatenated IDAT payload from a PNG file.
+(def- parse-idat ((s str) (pos i64) (acc !strbuf)) -> str
+  (if (fx> (fx+ pos 12) (len s))
+    (strbuf-to-str acc)
+    (let* ((ln (bytes-u32be-at s pos))
+           (ty (sub s (fx+ pos 4) (fx+ pos 8)))
+           (nx (fx+ pos (fx+ 12 ln))))
+      (if (equal ty "IDAT")
+        (parse-idat s nx (strbuf-push-slice! acc s (fx+ pos 8) (fx+ (fx+ pos 8) ln)))
+        (parse-idat s nx acc)))))
+
+;; Unwraps (Result str str) or raises on benchmark error.
+(def- ok-str ((r (res/Result str str))) -> str
+  (match r ((res/Ok s) s) ((res/Err e) (error e))))
+
+;; Times reps iterations of zlib-decompress-limit.
+(def- time-zlib ((inp str) (lim i64) (reps i64) (acc (list i64)) (sink i64)) -> (list i64) (!io)
+  (if (fx<= reps 0)
+    (if (fx= sink -1) acc acc)
+    (let* ((t0 (sys-time-ns))
+           (o (ok-str (z/zlib-decompress-limit inp lim)))
+           (t1 (sys-time-ns)))
+      (time-zlib inp lim (fx- reps 1) (cons (fx- t1 t0) acc) (fx+ sink (len o))))))
+
+;; Times reps iterations of gzip-decompress-limit.
+(def- time-gzip ((inp str) (lim i64) (reps i64) (acc (list i64)) (sink i64)) -> (list i64) (!io)
+  (if (fx<= reps 0)
+    (if (fx= sink -1) acc acc)
+    (let* ((t0 (sys-time-ns))
+           (o (ok-str (z/gzip-decompress-limit inp lim)))
+           (t1 (sys-time-ns)))
+      (time-gzip inp lim (fx- reps 1) (cons (fx- t1 t0) acc) (fx+ sink (len o))))))
+
+;; Times reps iterations of deflate-decompress-limit.
+(def- time-raw ((inp str) (lim i64) (reps i64) (acc (list i64)) (sink i64)) -> (list i64) (!io)
+  (if (fx<= reps 0)
+    (if (fx= sink -1) acc acc)
+    (let* ((t0 (sys-time-ns))
+           (o (ok-str (z/deflate-decompress-limit inp lim)))
+           (t1 (sys-time-ns)))
+      (time-raw inp lim (fx- reps 1) (cons (fx- t1 t0) acc) (fx+ sink (len o))))))
+
+;; Times reps iterations of png-decode-image.
+(def- time-png ((raw str) (reps i64) (acc (list i64)) (sink i64)) -> (list i64) (!io)
+  (if (fx<= reps 0)
+    (if (fx= sink -1) acc acc)
+    (let* ((t0 (sys-time-ns))
+           (im (match (png/png-decode-image raw) ((res/Ok x) x) ((res/Err e) (error e))))
+           (t1 (sys-time-ns)))
+      (time-png raw (fx- reps 1) (cons (fx- t1 t0) acc) (fx+ sink (img/image-byte-at im 0))))))
+
+;; Times reps iterations of crc32 or adler32 on 1 MiB buffer.
+(def- time-cksum ((buf str) (is-crc bool) (reps i64) (acc (list i64)) (sink i64)) -> (list i64) (!io)
+  (if (fx<= reps 0)
+    (if (fx= sink -1) acc acc)
+    (let* ((t0 (sys-time-ns))
+           (v (if is-crc (z/crc32 buf) (z/adler32 buf)))
+           (t1 (sys-time-ns)))
+      (time-cksum buf is-crc (fx- reps 1) (cons (fx- t1 t0) acc) (fxxor sink v)))))
+
+;; Parses a positive decimal integer string.
+(def- parse-pos ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s)) acc (parse-pos s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+;; Runs a single zlib workload with 1 untimed warmup and exact output verification.
+(def- run-zlib-wl ((inp str) (want-plain str) (lim i64) (reps i64)) -> str (!io)
+  (let* ((w (ok-str (z/zlib-decompress-limit inp lim)))
+         (_ (if (and (fx> (len want-plain) 0) (not (equal w want-plain))) (error "zlib parity mismatch") 0)))
+    (fmt-res (time-zlib inp lim reps nil 0) (len w) (sha16 w) (sha16 inp))))
+
+;; Runs a single gzip workload with 1 untimed warmup and exact output verification.
+(def- run-gzip-wl ((inp str) (want-plain str) (lim i64) (reps i64)) -> str (!io)
+  (let* ((w (ok-str (z/gzip-decompress-limit inp lim)))
+         (_ (if (and (fx> (len want-plain) 0) (not (equal w want-plain))) (error "gzip parity mismatch") 0)))
+    (fmt-res (time-gzip inp lim reps nil 0) (len w) (sha16 w) (sha16 inp))))
+
+;; Entry point: main(mode, arg, reps_str).
+(def main ((mode str) (arg str) (reps-s str)) -> str (!fs !io)
+  (let ((reps (parse-pos reps-s 0 0)))
+    (cond
+      ((equal mode "png-idat")
+       (let* ((raw (read-file arg))
+              (idat (parse-idat raw 8 (strbuf-new 65536))))
+         (run-zlib-wl idat "" 67108864 reps)))
+      ((equal mode "dec-png")
+       (let* ((raw (read-file arg))
+              (im (match (png/png-decode-image raw) ((res/Ok x) x) ((res/Err e) (error e))))
+              (b (img/image-bytes im))
+              (s (bytes-from-tvec b 0 (u8-vec-len b))))
+         (fmt-res (time-png raw reps nil 0) (len s) (sha16 s) (sha16 raw))))
+      ((equal mode "rand-zlib")
+       (let ((p (gen-rand 1048576))) (run-zlib-wl (z/zlib-compress-level p 6) p 2097152 reps)))
+      ((equal mode "rand-gzip")
+       (let ((p (gen-rand 1048576))) (run-gzip-wl (z/gzip-compress-level p 6) p 2097152 reps)))
+      ((equal mode "zero-zlib")
+       (let ((p (bytes-from-tvec (u8-vec-make 1048576 0) 0 1048576))) (run-zlib-wl (z/zlib-compress-level p 6) p 2097152 reps)))
+      ((equal mode "zero-gzip")
+       (let ((p (bytes-from-tvec (u8-vec-make 1048576 0) 0 1048576))) (run-gzip-wl (z/gzip-compress-level p 6) p 2097152 reps)))
+      ((equal mode "tiny256-raw")
+       (let* ((pr (gen-tiny256-raw 0 0 0 (strbuf-new 32768) (strbuf-new 65536)))
+              (w (ok-str (z/deflate-decompress-limit (car pr) 131072)))
+              (_ (if (not (equal w (cdr pr))) (error "tiny256-raw mismatch") 0)))
+         (fmt-res (time-raw (car pr) 131072 reps nil 0) (len w) (sha16 w) (sha16 (car pr)))))
+      ((equal mode "tiny256-gzip")
+       (let ((pr (gen-tiny256-gz 0 (strbuf-new 49152) (strbuf-new 65536))))
+         (run-gzip-wl (car pr) (cdr pr) 131072 reps)))
+      ((equal mode "small512-zlib")
+       (let ((p (cat (gen-dyn-blk 1 0 (u8-vec-make 256 0)) (gen-dyn-blk 2 0 (u8-vec-make 256 0)))))
+         (run-zlib-wl (z/zlib-compress-level p 6) p 4096 reps)))
+      ((equal mode "small512-gzip")
+       (let ((p (cat (gen-dyn-blk 1 0 (u8-vec-make 256 0)) (gen-dyn-blk 2 0 (u8-vec-make 256 0)))))
+         (run-gzip-wl (z/gzip-compress-level p 6) p 4096 reps)))
+      ((equal mode "file-gzip")
+       (let ((p (read-file arg))) (run-gzip-wl (z/gzip-compress-level p 6) p 16777216 reps)))
+      ((equal mode "crc32-1m")
+       (let* ((p (gen-rand 1048576)) (v (z/crc32 p)))
+         (fmt-res (time-cksum p t reps nil 0) (len p) (str v) (sha16 p))))
+      ((equal mode "adler32-1m")
+       (let* ((p (gen-rand 1048576)) (v (z/adler32 p)))
+         (fmt-res (time-cksum p nil reps nil 0) (len p) (str v) (sha16 p))))
+      (t (error (cat "unknown mode: " mode))))))
