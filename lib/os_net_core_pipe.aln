@@ -57,9 +57,9 @@
     net-hdns-udp-post-query net-hdns-udp-reply-eligible-p net-hdns-udp-rollover
     net-s3-speculative net-s3-gated-commit
     ;; Outbound S4..S9 pipeline, net-send & read-start permits (Sections 4.1, 4.3, 6.4)
-    net-s4-commit net-s5-hdial-claim net-s6-session-ready
+    net-s4-commit net-s4-commit-ports net-s5-hdial-claim net-s6-session-ready
     net-pipe-retire-conn net-pipe-retire-resolve
-    net-s8-tx-reserve net-s8-htx-claim net-send
+    net-s8-tx-reserve net-s8-htx-claim net-s8-tx-retire net-send
     net-s9-rx-framing-charge net-s9-complete-m3
     net-read-permit-admit net-read-permit-dispatch net-read-permit-abandon
     ;; Redirect hop stepping (Section 6.4, K13)
@@ -935,11 +935,13 @@
                 (equal (routechoice-next-hop rt2) (routechoice-next-hop route))
                 (equal (routechoice-src-addr rt2) (routechoice-src-addr route))))))))
 
-  ;; S4 commit (Sections 4.1, 4.3, 4.6, 5.3, 5.4): source ticket, native route re-check, dial root,
-  ;; AlienFS egress, atomic native UDP tuple reservation, K7 charge, K3 ONESHOT burn, ConnRecord install.
-  (def net-s4-commit ((pipe NetPipeState) (op-id i64) (route RouteChoice)
-                      (ticket-opt (? DnsSourceTicket)) (pu url/ParsedUrl)
-                      (handle i64) (handle-gen i64) (is-udp-native bool)) -> PipeResult
+  ;; S4 commit with explicit candidate ephemeral ports (Sections 4.1, 4.3, 4.6, 5.3, 5.4, 6.7):
+  ;; source ticket, native route re-check, dial root, AlienFS egress, atomic native UDP tuple reservation
+  ;; using caller-supplied entropy ports (when non-empty), K7 charge, K3 ONESHOT burn, ConnRecord install.
+  (def net-s4-commit-ports ((pipe NetPipeState) (op-id i64) (route RouteChoice)
+                            (ticket-opt (? DnsSourceTicket)) (pu url/ParsedUrl)
+                            (handle i64) (handle-gen i64) (is-udp-native bool)
+                            (candidate-ports (list i64))) -> PipeResult
     (let* ((st (netpipestate-broker pipe))
            (pol (cs/netbrokerstate-policy st))
            (b (prof/netpolicy-backend pol))
@@ -1005,7 +1007,9 @@
                                   nil
                                   (let* ((tbl (if (has ttm iid) (get ttm iid) (ifc/net-tuple-table-new iid)))
                                          (seed (fx+ (fx* op-id 131) (ifc/tupletable-next-token-id tbl)))
-                                         (cands (s4-candidate-ports-loop 0 seed nil)))
+                                         (cands (if (null candidate-ports)
+                                                  (s4-candidate-ports-loop 0 seed nil)
+                                                  candidate-ports)))
                                     (ifc/net-tuple-reserve
                                       tbl iep (cs/oprecord-owner-dom op) (cs/oprecord-owner-gen op)
                                       (routechoice-src-addr route) (routechoice-peer-addr route)
@@ -1065,6 +1069,12 @@
                                              (netpipestate-read-permits pipe) (netpipestate-redirects pipe)
                                              (netpipestate-op-stages pipe) (netpipestate-next-ticket-id pipe))))
                                (pipe-ok pipe2 "s4_committed" 1 0 cid tid)))))))))))))))))
+
+  ;; S4 commit (Sections 4.1, 4.3, 4.6, 5.3, 5.4): delegates to net-s4-commit-ports with default candidates.
+  (def net-s4-commit ((pipe NetPipeState) (op-id i64) (route RouteChoice)
+                      (ticket-opt (? DnsSourceTicket)) (pu url/ParsedUrl)
+                      (handle i64) (handle-gen i64) (is-udp-native bool)) -> PipeResult
+    (net-s4-commit-ports pipe op-id route ticket-opt pu handle handle-gen is-udp-native nil))
 
   ;; Retire a ConnRecord at the pipeline level: close its bound native UDP tuple token (if any),
   ;; mark CLOSING, refund K7 ledgers, retire ConnRecord + unpinned OpRecord, and clear TX queue.
@@ -1374,6 +1384,29 @@
                                  (netpipestate-redirects pipe) (netpipestate-op-stages pipe)
                                  (netpipestate-next-ticket-id pipe))))
                    (pipe-ok pipe2 "htx_claimed" ms2 0 conn-id ticket-id))))))))))
+
+  ;; Remove one spent TxTicket by ticket-id from a connection's TX queue.
+  (def- retire-tx-ticket-loop ((qs (list TxTicket)) (tid i64)
+                               (acc-rev (list TxTicket))) -> (list TxTicket)
+    (if (null qs)
+      (reverse acc-rev)
+      (let ((tkt (car qs)))
+        (if (fx= (txticket-ticket-id tkt) tid)
+          (retire-tx-ticket-loop (cdr qs) tid acc-rev)
+          (retire-tx-ticket-loop (cdr qs) tid (cons tkt acc-rev))))))
+
+  ;; Retire a spent TxTicket from tx-queues[conn-id] once its last transport write returns (Section 4.6).
+  (def net-s8-tx-retire ((pipe NetPipeState) (conn-id i64) (ticket-id i64)) -> NetPipeState
+    (let ((qmap (netpipestate-tx-queues pipe)))
+      (if (not (has qmap conn-id))
+        pipe
+        (let* ((q2 (retire-tx-ticket-loop (get qmap conn-id) ticket-id nil))
+               (qmap2 (if (null q2) (del qmap conn-id) (put qmap conn-id q2))))
+          (make-netpipestate
+            (netpipestate-broker pipe) (netpipestate-dns-cache pipe) (netpipestate-dns-rates pipe)
+            (netpipestate-tuple-tables pipe) (netpipestate-ifcs pipe)
+            qmap2 (netpipestate-read-permits pipe) (netpipestate-redirects pipe)
+            (netpipestate-op-stages pipe) (netpipestate-next-ticket-id pipe))))))
 
   ;; Atomic net-send reservation-and-merge (Sections 4.1, 4.2, K17): adds DEP-PEER, reserves TX unit,
   ;; merges into caller provenance; on merge failure, refunds reservation BEFORE any claim sees it!

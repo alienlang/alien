@@ -1293,7 +1293,8 @@ verify-alienhal: build/alien-compiler build/alien build/alien-lean build/alien-r
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tests/run_os_dev_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/run_alienhal_platform_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_hal_core_test.aln
+	build/alien-run --lib-dir lib tests/run_os_hal_core_test.aln; \
+	build/alien-run --lib-dir lib tests/run_alienhal_bus_test.aln
 
 # Verify the AlienOS desktop decision kernel (Track osh-1): runtime witnesses, the AOSD1 golden vector and the
 # Lean 4 gate over OsUiAccessExtracted/Safety/Obligations (docs/ALIEN-OS-DESKTOP-SHELL-DESIGN.md Section 4.5).
@@ -1311,7 +1312,8 @@ test-os-desktop: build/alien-compiler build/alien build/alien-lean build/alien-r
 # Verify the AlienNet decision-kernel Lean 4 proofs (bench/verify/os/{OsNetAccessExtracted,OsNetAccessSafety,
 # OsNetAccessObligations,AlienOsNetCert,OsNetAccessBridge}.lean: 0-drift re-extraction from lib/os_net_access.aln,
 # byte-exact certificate freshness, N17 AlienFS provenance bridge, lean -DwarningAsError=true, 100% #print axioms,
-# mutation tests, plus the runtime kernel, URL, AOSN1, ABI, L2/L3/UDP, DNS, NetBroker core, pipeline, and FLOW checks). FAILS, exit 1, if lean is missing.
+# mutation tests, plus the runtime kernel, URL, AOSN1, ABI, L2/L3/UDP, DNS, NetBroker core, pipeline, FLOW,
+# HTTP/1.1, host TLS/TCP, T2 host-loop, and modularity checks). FAILS, exit 1, if lean is missing.
 verify-aliennet: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
@@ -1320,9 +1322,12 @@ verify-aliennet: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib tests/run_aliennet_dns_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_pipe_test.aln; \
-	build/alien-run --lib-dir lib tests/run_aliennet_flow_test.aln
+	build/alien-run --lib-dir lib tests/run_aliennet_flow_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_proto_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_modularity_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_integration_test.aln
 
-# Run the AlienNet runtime checks only (no Lean): kernel roots, URL grammar, AOSN1, ABI, L2/L3/UDP, DNS, NetBroker core, pipeline, and FLOW.
+# Run the AlienNet runtime checks only (no Lean): kernel roots, URL grammar, AOSN1, ABI, L2/L3/UDP, DNS, NetBroker core, pipeline, FLOW, HTTP/1.1, host TLS/TCP, T2 host-loop, and modularity.
 test-aliennet: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib tests/run_os_net_access_test.aln; \
@@ -1330,7 +1335,10 @@ test-aliennet: build/alien-compiler build/alien build/alien-run
 	build/alien-run --lib-dir lib tests/run_aliennet_dns_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_pipe_test.aln; \
-	build/alien-run --lib-dir lib tests/run_aliennet_flow_test.aln
+	build/alien-run --lib-dir lib tests/run_aliennet_flow_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_proto_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_modularity_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_integration_test.aln
 
 # Run the HW-HAL core API suites (docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 3 and 11): the strict pure build of
 # lib/os_hal_types.aln, the pure builds of lib/os_hal_leaf.aln and lib/os_hal_core.aln, the os_hal_types/
@@ -1345,10 +1353,13 @@ test-os-hal: build/alien-compiler build/alien build/alien-run build/alien-ir-ver
 	build/alien --caps none --lib-dir lib --file lib/os_hal_pci.aln --bin "$$tmp/os_hal_pci.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_iommu.aln --bin "$$tmp/os_hal_iommu.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_sim_plat.aln --bin "$$tmp/os_hal_sim_plat.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_gic.aln --bin "$$tmp/os_hal_gic.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_psci.aln --bin "$$tmp/os_hal_psci.bin"; \
 	build/alien-run --lib-dir lib tests/run_os_hal_core_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_hal_leaf_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_hal_modularity_test.aln; \
-	build/alien-run --lib-dir lib tests/run_alienhal_platform_test.aln
+	build/alien-run --lib-dir lib tests/run_alienhal_platform_test.aln; \
+	build/alien-run --lib-dir lib tests/run_alienhal_bus_test.aln
 
 # Run the AlienOS unified SMP + Ring-3 KVM suite (D4a MMIO/ISA MIR gate, pre-KVM ELF64/CLI/file guards,
 # Ring-3 AC/DF/UMIP witness, --nosmap/--noumip, watchdog, XSAVE, VirtIO-Blk/Net/GPU/Input, Cap32, IPC, faults).
