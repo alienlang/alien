@@ -1133,6 +1133,52 @@
 (def h-obj-actor-cb-gsset-c () -> str
   (cat (h-obj-gs-c) (h-obj-actor-cb-common-c)))
 
+;; Standalone --out-obj actor with-arena exit and foreign-pthread fail-closed check: verifies TC+70112 arena-epoch
+;; does not collide with the standalone thread-registry next pointer at TC+70096.
+(def h-obj-actor-arena-src () -> str
+  (cat
+    "(extern-c c-tick \"c_tick\" ((x i64)) -> i64)\n"
+    "(extern-c c-foreign \"c_foreign\" ((x i64)) -> i64)\n"
+    "(def exp-work ((x i64)) -> i64 (fx* x 3))\n"
+    "(export-c \"al_sa_arena_exp\" exp-work ((x i64)) -> i64)\n"
+    "(def arena-len ((k i64)) -> i64\n"
+    "  (with-arena (len (strbuf-to-str (strbuf-push-str! (strbuf-new 16) (if (fx> k 0) \"abc\" \"de\"))))))\n"
+    "(def exiting-child ((p any) (k i64)) (!actors !ffi)\n"
+    "  (send p (fx+ (arena-len k) (c-tick k))))\n"
+    "(def parked-child ((p any) (k i64)) (!actors)\n"
+    "  (progn (send p (arena-len k)) (recv) (send p 0)))\n"
+    "(def wait-ms ((n i64)) -> i64 (!ffi) (if (fx<= n 0) 0 (progn (c-tick 0) (wait-ms (fx- n 1)))))\n"
+    "(def main () -> i64 (!io !actors !ffi)\n"
+    "  (let* ((me (self))\n"
+    "         (_e (spawn exiting-child (list me 1)))\n"
+    "         (re (recv))\n"
+    "         (_w (wait-ms 50))\n"
+    "         (a (spawn parked-child (list me 1)))\n"
+    "         (ra (recv))\n"
+    "         (b (spawn parked-child (list me 1)))\n"
+    "         (rb (recv))\n"
+    "         (f (c-foreign 7)))\n"
+    "    (progn (send a 'go) (send b 'go) (recv) (recv)\n"
+    "           (if (and (fx= re 3) (fx= ra 3) (fx= rb 3) (fx= f 0))\n"
+    "             (progn (print \"OBJ_ACT_ARENA_OK\") 0)\n"
+    "             (progn (print (cat \"OBJ_ACT_ARENA_FAIL \" (str re) \" \" (str ra) \" \" (str rb) \" \" (str f))) 1)))))\n"))
+
+;; C helper for h-obj-actor-arena-src: provides sleep tick and foreign pthread calling al_sa_arena_exp.
+(def h-obj-actor-arena-c () -> str
+  (cat
+    "#include <stdint.h>\n"
+    "#include <unistd.h>\n"
+    "#include <pthread.h>\n"
+    "extern int64_t al_sa_arena_exp(int64_t);\n"
+    "int64_t c_tick(int64_t x) { if (x == 0) usleep(1000); return 0; }\n"
+    "static void *foreign_exp(void *a) { return (void *)(intptr_t)al_sa_arena_exp((int64_t)(intptr_t)a); }\n"
+    "int64_t c_foreign(int64_t x) {\n"
+    "  pthread_t t; void *fr = (void *)1;\n"
+    "  pthread_create(&t, 0, foreign_exp, (void *)(intptr_t)x);\n"
+    "  pthread_join(t, &fr);\n"
+    "  return (int64_t)(intptr_t)fr;\n"
+    "}\n"))
+
 ;; getauxval interposer appended to a standalone helper: hides HWCAP2_FSGSBASE (AT_HWCAP2 bit 1) so the runtime takes
 ;; its arch_prctl gs: path, and prints NOFS_HIT at exit once the runtime asked for AT_HWCAP2.
 (def h-nofsgs-c () -> str
@@ -1240,9 +1286,12 @@
          (racs (h-live-standalone alien tmp "obj_act_cb_gsset" (h-obj-actor-cb-src) (h-obj-actor-cb-gsset-c)))
          (st25 (h-check st24 "C1-standalone-out-obj-actor-ffi-callback-export-c-host-gs"
                  (h-ok-marker-p racs "OBJ_ACT_CB_OK")))
-         (racsn (h-live-standalone alien tmp "obj_act_cb_gsset_nofs" (h-obj-actor-cb-src) (cat (h-obj-actor-cb-gsset-c) (h-nofsgs-c)))))
-    (h-check st25 "C1-standalone-out-obj-actor-ffi-callback-export-c-host-gs-arch-prctl"
-      (and (h-ok-marker-p racsn "OBJ_ACT_CB_OK") (h-ok-marker-p racsn "NOFS_HIT")))))
+         (racsn (h-live-standalone alien tmp "obj_act_cb_gsset_nofs" (h-obj-actor-cb-src) (cat (h-obj-actor-cb-gsset-c) (h-nofsgs-c))))
+         (st26 (h-check st25 "C1-standalone-out-obj-actor-ffi-callback-export-c-host-gs-arch-prctl"
+                 (and (h-ok-marker-p racsn "OBJ_ACT_CB_OK") (h-ok-marker-p racsn "NOFS_HIT"))))
+         (rara (h-live-standalone alien tmp "obj_act_arena" (h-obj-actor-arena-src) (h-obj-actor-arena-c))))
+    (h-check st26 "C1-standalone-out-obj-actor-with-arena-exit-and-foreign-pthread"
+      (h-ok-marker-p rara "OBJ_ACT_ARENA_OK"))))
 
 ;; Run every check: H2/H3 compile-time rejects, AArch64 ELF64 + Mach-O catch-return objects, and the live checks.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
