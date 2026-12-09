@@ -36,10 +36,13 @@
 #define HAVE_GUARDS 1
 #endif
 
+#define WORK_CAP (4u << 20)
+
 static uint8_t g_prefix_static[AMPK_PREFIX_BYTES];
 static uint8_t g_tensors_static[TENSORS_CAP];
 static uint8_t g_plan_static[PLAN_CAP];
 static uint8_t g_memplan_static[MEMPLAN_CAP];
+static uint64_t g_work[WORK_CAP / 8u];
 
 /* The part buffers: prefix, TENSORS, PLAN and MEMPLAN, each against a trailing and a leading guard. */
 typedef struct {
@@ -92,7 +95,7 @@ static int run_parts(const record_parts *r, uint8_t *pbuf, uint8_t *t, uint8_t *
     if (rc != AMPK_OK || r->mode == 0) return rc;
     copy_bytes(pl, r->plan, r->pllen);
     copy_bytes(m, r->mem, r->mlen);
-    return ampk_validate_plan(pl, r->pllen, m, r->mlen, t, r->tlen, &pi, d);
+    return ampk_validate_plan(pl, r->pllen, m, r->mlen, t, r->tlen, &pi, g_work, sizeof g_work, d);
 }
 
 /* Validate a record against the trailing guards and, natively, against the leading guards; -1 when the two

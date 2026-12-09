@@ -1,6 +1,7 @@
-/* AMPK PLAN and MEMPLAN: byte layouts and structural validation (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 6.1
- * to 6.3 and Appendix A.5 and A.6). lib/ml_mobile/ampk_format.aln writes these layouts and
- * lib/ml_mobile/ampk_plan_check.aln mirrors the validation rule for rule and in the same order. */
+/* AMPK PLAN and MEMPLAN: byte layouts and full validation (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 6.1 to 6.3,
+ * Section 7.3 step 6, and Appendix A.5, A.6 and A.9). lib/ml_mobile/ampk_format.aln writes these layouts and
+ * lib/ml_mobile/ampk_plan_check.aln + lib/ml_mobile/ampk_plan_ops_check.aln mirror the validation rule for rule
+ * and in the same order. */
 #ifndef AMPK_PLAN_H
 #define AMPK_PLAN_H
 
@@ -42,6 +43,23 @@ enum { AMPK_ROWS_CONST = 0, AMPK_ROWS_N = 1, AMPK_ROWS_ONE = 2 };
 #define AMPK_O_INTS 32u
 #define AMPK_O_F32 56u
 #define AMPK_OP_SLOTS 6u
+
+/* Op flags (u16 flags field). Undefined bits for an opcode must be zero. */
+#define AMPK_OPF_QUANT_A8_32 1u
+#define AMPK_OPF_QUANT_A8_256 2u
+#define AMPK_OPF_BIAS 4u
+#define AMPK_OPF_FUSED_ROPE 8u
+
+/* Derived activation and role representations (Section 6.2, Appendix A.9). */
+enum {
+    AMPK_REP_NONE = 0,
+    AMPK_REP_F32 = 1,
+    AMPK_REP_F16 = 2,
+    AMPK_REP_I32 = 3,
+    AMPK_REP_U8 = 4,
+    AMPK_REP_A8_32 = 5,
+    AMPK_REP_A8_256 = 6
+};
 
 /* Opcodes (Section 6.1), numbered in the order the design lists them. */
 enum {
@@ -121,14 +139,18 @@ enum {
 };
 #define AMPK_ROLE_MAX 13u
 
-/* TOKENIZER_SCRATCH: the tokenizer's working arrays for the 65,536-byte input cap (Section 7.2): a 16-byte piece
- * record and an 8-byte merge-queue entry per input byte. */
+/* TOKENIZER_SCRATCH: working arrays for the 65,536-byte input cap (Section 7.2): 16-byte piece record and
+ * 8-byte merge-queue entry per input byte. */
 #define AMPK_TOKENIZER_INPUT_CAP 65536u
 #define AMPK_TOKENIZER_SCRATCH_PER_BYTE 24u
 #define AMPK_TOKENIZER_SCRATCH_BYTES (AMPK_TOKENIZER_SCRATCH_PER_BYTE * AMPK_TOKENIZER_INPUT_CAP)
 
+/* Bounded checking limits (Section 6.3). */
+#define AMPK_BUF_MAX_OPS_PER_PROG 256u
+#define AMPK_INIT_RECENT_WRITES 16u
+
 /* Validation rules of the PLAN and MEMPLAN sections, in the order they are checked (where: a field offset, a
- * record index, a role or a program kind). */
+ * record index, a role, a program kind, a layer or a region id). */
 enum ampk_plan_check {
     AMPK_CHK_PLAN_HEADER = 80,
     AMPK_CHK_PROGRAM = 81,
@@ -149,21 +171,38 @@ enum ampk_plan_check {
     AMPK_CHK_ROLE_SHARED = 107,
     AMPK_CHK_ROLE_PERSISTENT = 108,
     AMPK_CHK_ROLE_SIZE = 109,
-    AMPK_CHK_ROLE_SET = 110
+    AMPK_CHK_ROLE_SET = 110,
+    /* Op semantics and predicates 3 to 7 plus Section 7.3 step 6 canonical/tight layout. */
+    AMPK_CHK_OP_ALLOWLIST = 120,
+    AMPK_CHK_OP_SIG = 121,
+    AMPK_CHK_OP_FOOTPRINT = 122,
+    AMPK_CHK_OP_REP_ALIGN = 123,
+    AMPK_CHK_OP_ALIAS = 124,
+    AMPK_CHK_OP_ROLE = 125,
+    AMPK_CHK_OP_SCRATCH = 126,
+    AMPK_CHK_BUF_REFS = 127,
+    AMPK_CHK_INIT = 128,
+    AMPK_CHK_LIVE_OVERLAP = 129,
+    AMPK_CHK_REGIONS = 130,
+    AMPK_CHK_DATAFLOW = 131,
+    AMPK_CHK_CANONICAL = 132
 };
 
-/* Validate the PLAN and MEMPLAN sections (their slab copies) of a package whose prefix (pi) and TENSORS section
- * (tensors, tensors_len) were accepted: the PLAN header against META's counts and the exact length; program
- * descriptors whose op ranges are disjoint and cover every op (in any descriptor order) with the program set of the
- * model kind; view records (target, row mode and count, row mode n only with a STEP program, tensor views in
- * constant mode with the layout geometry of Section 6.2, buffer view offsets below 2^48); op record framing; the
- * MEMPLAN header against META; buffer entries inside the static region (predicate 1); and the role table:
- * entries, distinct roles on distinct buffers, persistence exactly for role buffers, the exact role sizes over
- * META and the exact role set (predicate 2). Operand signatures, footprints, views inside their buffers, liveness,
- * initialization, aliasing (including of persistent buffers) and the dataflow rules (predicates 3 to 7) are the
- * next stage's. Returns AMPK_OK, AMPK_ERR_FORMAT with diag set, or AMPK_ERR_ARG when pi lacks a TENSORS, PLAN or
- * MEMPLAN section or the TENSORS bytes are not that section's (wrong length or tables). */
+/* Per-thread Region 4 scratch budget computed from an accepted META prefix (Section 6.3). */
+uint64_t ampk_per_thread_scratch(const ampk_prefix_info *pi);
+
+/* Workspace bytes required by ampk_validate_plan for an accepted prefix (carved from Region 1 at open). */
+size_t ampk_plan_work_bytes(const ampk_prefix_info *pi);
+
+/* Validate PLAN and MEMPLAN completely (predicates 1 to 7 and Section 7.3 step 6 canonical/tight layouts).
+ * Returns AMPK_OK, AMPK_ERR_FORMAT with diag set, or AMPK_ERR_ARG when pi lacks required sections, TENSORS
+ * does not match pi, or work is null / smaller than ampk_plan_work_bytes(pi). */
 int ampk_validate_plan(const uint8_t *plan, uint64_t plan_len, const uint8_t *memplan, uint64_t memplan_len,
-                       const uint8_t *tensors, uint64_t tensors_len, const ampk_prefix_info *pi, ampk_diag *diag);
+                       const uint8_t *tensors, uint64_t tensors_len, const ampk_prefix_info *pi,
+                       void *work, size_t work_bytes, ampk_diag *diag);
+
+/* Internal entry called by ampk_validate_plan after predicates 1 and 2 pass (ext/ml_mobile/ampk_plan_ops.c). */
+int ampk_validate_plan_ops(const uint8_t *plan, const uint8_t *memplan, const uint8_t *tensors,
+                           const ampk_prefix_info *pi, void *work, size_t work_bytes, ampk_diag *diag);
 
 #endif /* AMPK_PLAN_H */
