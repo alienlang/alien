@@ -35,6 +35,10 @@
 (import browser.net_cache :as nc)
 (import browser.sec_url :as u)
 (import browser.verify_sec :as vs)
+(import browser.web_media :as wm)
+(import browser.subresource :as subr)
+(import raster :as r)
+(import unicode :as uc)
 
 ;; Counts a passing check, or prints the case name and poisons the count.
 (def check ((ok bool) (name str) (passed i64)) -> i64 !io
@@ -1225,6 +1229,426 @@
                    "blit2d-tilegrid-negative-and-huge-dims-empty" p)))
     p))
 
+;; True when every byte sequence in s is valid UTF-8.
+(def- valid-utf8-go? ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((nx (uc/utf8-next s i)))
+      (if (fx<= nx i) nil (valid-utf8-go? s nx n)))))
+
+;; True when any box in bs has href equal to target.
+(def- boxes-have-href? ((bs (vec we/WebBox)) (i i64) (n i64) (target str)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((equal (we/webbox-href (at bs i)) target) t)
+    (t (boxes-have-href? bs (fx+ i 1) n target))))
+
+;; True when any box in bs has text equal to target.
+(def- boxes-have-text? ((bs (vec we/WebBox)) (i i64) (n i64) (target str)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((equal (we/webbox-text (at bs i)) target) t)
+    (t (boxes-have-text? bs (fx+ i 1) n target))))
+
+;; True when both web-extract-subresources (CSS/img/audio) and subresource-plan-html extract 0 URLs from html.
+(def- both-scanners-empty? ((html str)) -> bool
+  (let* ((sr (wm/web-extract-subresources "https://app.example/" html 8 24))
+         (au (wm/web-extract-audio-subresources "https://app.example/" html 16))
+         (rep (subr/subresource-plan-html "https://app.example/" html (u/url-default-policy) t t 8 24)))
+    (and (null (car sr)) (null (cdr sr)) (null au) (null (subr/subreport-allowed rep)))))
+
+;; Group 21f: fail-closed HTML-in-integration-point and table-scope foreign-end seals, SVG <a>/<q> tag-key parity,
+;; and explicit time-bounded checks for attribute-without-`=` linear scanning and long tag-name walk-budget charging.
+(def test-v10-foreign-failclosed-and-dos-seals ((p0 i64)) -> i64 (!io !try)
+  (let* (;; 1. Adoption agency furthest block + SVG <a>/<q> 1-byte fast-path key parity.
+         (p (check (and (both-scanners-empty? "<svg><foreignObject><b><span><div></b></div><svg><g></span><link rel=stylesheet href=https://t.evil/aa9.css></g></svg></foreignObject></svg>")
+                        (both-scanners-empty? "<svg><foreignObject><b><span><div></b></div><svg><g></span><audio src=https://t.evil/aa9b.mp3></audio></g></svg></foreignObject></svg>")
+                        (both-scanners-empty? "<svg><foreignObject><b><span><div></b></div><svg><g></span><source src=https://t.evil/aa9c.mp3></g></svg></foreignObject></svg>")
+                        (both-scanners-empty? "<math><mi><i><abbr><p></i></p><math><mrow></abbr><link rel=stylesheet href=https://t.evil/aa9m.css></mrow></math></mi></math>")
+                        (both-scanners-empty? "<svg><foreignObject><a><svg><a><g></a><link rel=stylesheet href=https://t.evil/k1.css></g></svg></a></foreignObject></svg>")
+                        (both-scanners-empty? "<svg><foreignObject><q><svg><q><g></q><audio src=https://t.evil/k1b.mp3></audio></g></svg></q></foreignObject></svg>")
+                        (both-scanners-empty? "<math><mi><a><svg><a href=x><path></a><source src=https://t.evil/k1c.mp3></path></svg></a></mi></math>"))
+                   "v10-foreign-adoption-furthest-block-and-svg-a-q-keys" p0))
+         ;; 2. Reconstructed formatting elements, outer table insertion modes, and implicit <p>-closing start tags.
+         (p (check (and (both-scanners-empty? "<math><mi><a><i></a>x</mi><style><img src=https://t.evil/afe1.png></style></math>")
+                        (both-scanners-empty? "<svg><foreignObject><div><b></div>x</foreignObject><style><img src=https://t.evil/afe3.png></style></svg>")
+                        (both-scanners-empty? "<svg><foreignObject><p><em></p>y</foreignObject><noframes><img src=https://t.evil/afe4.png></noframes></svg>")
+                        (both-scanners-empty? "<svg><desc><a><b></a>z</desc><link rel=stylesheet href=https://t.evil/afe5.css></svg>")
+                        (both-scanners-empty? "<table><tr><td><svg><foreignObject><svg></td><style><img src=https://t.evil/tbl0.png></style></table>")
+                        (both-scanners-empty? "<table><tr><td><math><mi><svg></tr><xmp><img src=https://t.evil/tbl0b.png></xmp></table>")
+                        (both-scanners-empty? "<table><caption><svg><desc><svg></caption><noframes><img src=https://t.evil/tbl0c.png></noframes></table>")
+                        (both-scanners-empty? "<table><tr><td><svg><title></table><style><img src=https://t.evil/tbl0d.png></style>")
+                        (both-scanners-empty? "<table><svg><foreignObject><table></table></foreignObject><style><img src=https://t.evil/tblT.png></style></svg></table>")
+                        (both-scanners-empty? "<table><tr><td><math><annotation-xml encoding=\"text/html\"><label><svg></td><noframes><img src=https://t.evil/tbl2.png></noframes></table>")
+                        (both-scanners-empty? "<table><tr><td><svg><foreignObject><span><svg></td><style><img src=https://t.evil/tbl3.png></style></table>")
+                        (both-scanners-empty? "<math><mi><p><xmp>x</xmp></mi><audio src=https://t.evil/pc1.mp3></audio></math>")
+                        (both-scanners-empty? "<math><mi><p><center></center></mi><link rel=stylesheet href=https://t.evil/pc2.css></math>")
+                        (both-scanners-empty? "<svg><foreignObject><p><summary></summary></foreignObject><link rel=stylesheet href=https://t.evil/pc3.css></svg>")
+                        (both-scanners-empty? "<math><mi><p><dir></dir></mi><source src=https://t.evil/pc4.mp3></math>")
+                        (both-scanners-empty? "<math><mtext><p><listing></listing></mtext><audio src=https://t.evil/pc5.mp3></audio></math>")
+                        (both-scanners-empty? "<math><mi><p><li></li></mi><link rel=stylesheet href=https://t.evil/pc6.css></math>")
+                        (both-scanners-empty? "<svg><desc><p><dd></dd></desc><link rel=stylesheet href=https://t.evil/pc7.css></svg>")
+                        (both-scanners-empty? "<math><mi><p><table></table></mi><style><img src=https://t.evil/q1.png></style></math>"))
+                   "v10-foreign-reopened-fmt-table-mode-and-p-closers" p))
+         ;; 3. Void HTML tags inside integration points still extract cleanly (no false fail-closed on void tags).
+         (ip-void (wm/web-extract-subresources "https://app.example/" "<svg><foreignObject><img src=\"/ok-ip.png\"><link rel=\"stylesheet\" href=\"/ok-ip.css\"></foreignObject></svg>" 8 24))
+         (p (check (and (equal (car ip-void) (list "https://app.example/ok-ip.css"))
+                        (equal (cdr ip-void) (list "https://app.example/ok-ip.png")))
+                   "v10-foreign-void-tags-in-ip-extract" p))
+         ;; 4. Bounded `=` scan in web_media: 2 MB page of tags without `=` after an initial `=` completes in < 2000 ms
+         ;;    (unbounded `=` scan takes > 5,000 ms natively and > 36,000 ms in Wasm32).
+         (h-noeq1 (cat "<p a=1>x</p>" (rep-str "<br/>" 400000 (strbuf-new 2000000)) "<img src=\"/last.png\">"))
+         (h-noeq2 (cat "<p a=1>x</p><svg>" (rep-str "<g x/>" 330000 (strbuf-new 1980000)) "</svg><img src=\"/last.png\">"))
+         (t0 (sys-time-ns))
+         (sr-e1 (wm/web-extract-subresources "https://app.example/" h-noeq1 8 24))
+         (sr-e2 (wm/web-extract-subresources "https://app.example/" h-noeq2 8 24))
+         (ms-eq (/ (- (sys-time-ns) t0) 1000000))
+         (p (check (and (equal (cdr sr-e1) (list "https://app.example/last.png"))
+                        (equal (cdr sr-e2) (list "https://app.example/last.png"))
+                        (< ms-eq 2000))
+                   (cat "v10-linear-attr-without-eq-scan (" (str ms-eq) " ms)") p))
+         ;; 5. Long tag-name comparisons charge the stack-walk budget on every compared entry (2.09 MB hostile page
+         ;;    aborts fail-closed in < 1000 ms instead of ~1.3 s in Wasm / ~236 ms native).
+         (pre3k (rep-str "a" 3248 (strbuf-new 3248)))
+         (h-long (cat "<p>x</p><svg><foreignObject><svg>"
+                      (rep-str (cat "<" pre3k "xb>") 124 (strbuf-new 405000))
+                      (rep-str (cat "</" pre3k "yb>") 520 (strbuf-new 1700000))
+                      "<img src=\"/last.png\">"))
+         (t1 (sys-time-ns))
+         (ok-long (both-scanners-empty? h-long))
+         (ms-long (/ (- (sys-time-ns) t1) 1000000))
+         (p (check (and ok-long (< ms-long 1000))
+                   (cat "v10-long-tag-compare-budget-charged (" (str ms-long) " ms)") p)))
+    p))
+
+;; Group 21e: foreign-stack unwinding (outer HTML ancestor, integration-point end tag, heading end tag,
+;; adoption agency, table scope, stray <td>), exact collision-free unknown tag matching (<aa> vs </ab>, <x-a> vs </x-b>),
+;; and explicit time-bounded linear/O(1)-stack scans across deep-nesting, cap-hugging, and large <xmp>/<script> inputs.
+(def test-v10-foreign-stack-and-time-bounds ((p0 i64)) -> i64 (!io !try)
+  (let* (;; 1. Integration-point end tags & mismatched heading end tags never desync into foreign mode.
+         (p (check (and (both-scanners-empty? "<svg><foreignObject><span></foreignObject><style><img src=\"https://t.evil/ip1.png\"></style></span></foreignObject></svg>")
+                        (both-scanners-empty? "<svg><foreignObject><b></foreignobject><script><img src=https://t.evil/ip2.png></script></b></foreignObject></svg>")
+                        (both-scanners-empty? "<math><mi><span></mi><style><img src=\"https://t.evil/ip3.png\"></style></span></mi></math>")
+                        (both-scanners-empty? "<svg><title><span></title><xmp><img src=\"https://t.evil/ip4.png\"></xmp></span></title></svg>")
+                        (both-scanners-empty? "<svg><desc><i></desc><textarea><img src=\"https://t.evil/ip5.png\"></textarea></i></desc></svg>")
+                        (both-scanners-empty? "<math><mtext><em></mtext><title><img src=\"https://t.evil/ip6.png\"></title></em></mtext></math>")
+                        (both-scanners-empty? "<math><annotation-xml encoding=\"text/html\"><span></annotation-xml><style><img src=\"https://t.evil/ip7.png\"></style></span></annotation-xml></math>")
+                        (both-scanners-empty? "<svg><foreignObject><h1><svg></h2><style><img src=\"https://t.evil/hd1.png\"></style></svg></h1></foreignObject></svg>")
+                        (both-scanners-empty? "<math><mi><h3><svg></h4><script><img src=\"https://t.evil/hd2.png\"></script></svg></h3></mi></math>"))
+                   "v10-foreign-ip-and-heading-end-tags" p0))
+         ;; 2. Outer HTML ancestor end tags + adoption agency + table scope + stray <td> + foreign IP boundary blocking.
+         (p (check (and (both-scanners-empty? "<div><svg></div><style><img src=\"https://t.evil/an1.png\"></style>")
+                        (both-scanners-empty? "<em><svg></em><script><img src=\"https://t.evil/an2.png\"></script>")
+                        (both-scanners-empty? "<span><math></span><xmp><img src=\"https://t.evil/an3.png\"></xmp>")
+                        (both-scanners-empty? "<h3><svg></h4><noframes><img src=\"https://t.evil/an4.png\"></noframes>")
+                        (both-scanners-empty? "<section><svg><g></section><title><img src=\"https://t.evil/an5.png\"></title>")
+                        (both-scanners-empty? "<ul><li><svg><path d=\"M0\"></li><textarea><img src=\"https://t.evil/an6.png\"></textarea></ul>")
+                        (both-scanners-empty? "<a href=\"/x\"><svg></a><iframe><img src=\"https://t.evil/an7.png\"></iframe>")
+                        (both-scanners-empty? "<body><svg></body><style><link rel=stylesheet href=https://t.evil/an8.css></style>")
+                        (both-scanners-empty? "<div><svg></div><template><img src=\"https://t.evil/out1.png\"></template>")
+                        (both-scanners-empty? "<div><svg></div><plaintext><img src=\"https://t.evil/out2.png\">")
+                        (both-scanners-empty? "<svg><foreignObject><b><div></b></div><svg></b><link rel=stylesheet href=https://t.evil/aa1.css></svg></foreignObject></svg>")
+                        (both-scanners-empty? "<svg><foreignObject><b><div><svg></b></div><svg></b><link rel=stylesheet href=https://t.evil/aa3.css></svg></foreignObject></svg>")
+                        (both-scanners-empty? "<svg><foreignObject><table><tr><td><svg></tr><style><img src=https://t.evil/tbl1.png></style></table></foreignObject></svg>")
+                        (both-scanners-empty? "<svg><title><span><svg><foreignObject><svg><g></span><link rel=stylesheet href=https://t.evil/blk1.css></g></svg></foreignObject></svg></span></title></svg>")
+                        (both-scanners-empty? "<svg><foreignObject><td></foreignObject><link rel=stylesheet href=https://t.evil/td1.css></svg>")
+                        (both-scanners-empty? "<svg><foreignObject><image></foreignObject><link rel=stylesheet href=https://t.evil/img1.css></svg>"))
+                   "v10-foreign-outer-html-adoption-and-table-unwinding" p))
+         ;; 3. Exact collision-free tag-name comparison (<aa> never closed by </ab>); non-void HTML inside IP fails closed.
+         (p (check (and (both-scanners-empty? "<svg><foreignObject><aa><svg><g></ab><link rel=\"stylesheet\" href=\"https://t.evil/hc1.css\"></g></svg></aa></foreignObject></svg>")
+                        (both-scanners-empty? "<math><mi><aa><svg></ab><link rel=stylesheet href=https://t.evil/hc2.css></svg></aa></mi></math>")
+                        (both-scanners-empty? "<svg><foreignObject><aa><svg></ab><audio src=\"https://t.evil/hc3.mp3\"></audio></svg></aa></foreignObject></svg>")
+                        (both-scanners-empty? "<svg><foreignObject><aa><svg></ab><source src=\"https://t.evil/hc4.mp3\"></svg></aa></foreignObject></svg>")
+                        (both-scanners-empty? "<svg><desc><x-a><math><mo>1</mo></x-b><link rel=stylesheet href=https://t.evil/hc5.css></math></x-a></desc></svg>")
+                        (both-scanners-empty? "<svg><title><card><svg><path d=\"M0\"/></cart><link rel=stylesheet href=https://t.evil/hc6.css></svg></card></title></svg>")
+                        (both-scanners-empty? "<svg><foreignObject><a@><svg></a`><link rel=stylesheet href=https://t.evil/sym1.css></svg></a@></foreignObject></svg>")
+                        (both-scanners-empty? "<svg><foreignObject><aa><svg><g></aa><link rel=\"stylesheet\" href=\"/ctl1.css\"></foreignObject></svg>")
+                        (both-scanners-empty? "<math><mi><aa><svg></aa><link rel=stylesheet href=/ctl2.css></mi></math>"))
+                   "v10-foreign-exact-unknown-tag-keys" p))
+         ;; 4. Explicit timing bound (< 2000 ms across all 5 hostile deep-nesting / cap-hugging shapes;
+         ;;    D=40,000 alone takes > 5,000 ms natively with uncapped quadratic stack walks).
+         (d40a (rep-str "<a>" 40000 (strbuf-new 120000)))
+         (d40x (rep-str "</x>" 40000 (strbuf-new 160000)))
+         (f1 (cat "<p>x</p><svg><foreignObject>" d40a d40x "<img src=\"/last.png\">"))
+         (f2 (cat "<p>x</p><svg>" d40a (rep-str "</b>" 40000 (strbuf-new 160000)) "</svg><img src=\"/last.png\">"))
+         (f3 (cat "<p>x</p><svg><foreignObject>" d40a (rep-str "<hr>" 40000 (strbuf-new 160000)) "<img src=\"/last.png\">"))
+         (f4 (cat "<p>x</p><math><mi>" d40a d40x "<img src=\"/last.png\">"))
+         (ch (cat "<svg><foreignObject>" (rep-str "<a>" 120 (strbuf-new 400)) (rep-str "</x>" 120000 (strbuf-new 480000)) "<img src=\"/last.png\">"))
+         (t0 (sys-time-ns))
+         (ok-dos (and (both-scanners-empty? f1) (both-scanners-empty? f2) (both-scanners-empty? f3)
+                      (both-scanners-empty? f4) (both-scanners-empty? ch)))
+         (ms-dos (/ (- (sys-time-ns) t0) 1000000))
+         (p (check (and ok-dos (< ms-dos 2000))
+                   (cat "v10-deep-foreign-stack-bounded (" (str ms-dos) " ms)") p)))
+    (test-v10-foreign-failclosed-and-dos-seals p)))
+
+;; Group 21d: foreign-content markup vs raw-text (comments/attrs/PI inside <svg>/<math> raw-text-named tags,
+;; integration points, breakouts, quote-closure edge cases) + time-bounded O(N) linear scan on large SVG & escaped script.
+(def test-v10-foreign-markup-and-linear-scan ((p0 i64)) -> i64 (!io !try)
+  (let* (;; 1. Comment hiding inside all 9 raw-text-named tags under <svg> + <math><style> + stylesheet/audio variants.
+         (p (check (and (both-scanners-empty? "<svg><style><!-- </style><img src=\"https://t.evil/fsc1.png\"> --></style></svg>")
+                        (both-scanners-empty? "<svg><script><!-- </script><img src=\"https://t.evil/fsc2.png\"> --></script></svg>")
+                        (both-scanners-empty? "<svg><title><!-- </title><img src=\"https://t.evil/fsc3.png\"> --></title></svg>")
+                        (both-scanners-empty? "<svg><textarea><!-- </textarea><img src=\"https://t.evil/fsc4.png\"> --></textarea></svg>")
+                        (both-scanners-empty? "<svg><xmp><!-- </xmp><img src=\"https://t.evil/fsc5.png\"> --></xmp></svg>")
+                        (both-scanners-empty? "<svg><iframe><!-- </iframe><img src=\"https://t.evil/fsc6.png\"> --></iframe></svg>")
+                        (both-scanners-empty? "<svg><noscript><!-- </noscript><img src=\"https://t.evil/fsc7.png\"> --></noscript></svg>")
+                        (both-scanners-empty? "<svg><noembed><!-- </noembed><img src=\"https://t.evil/fsc8.png\"> --></noembed></svg>")
+                        (both-scanners-empty? "<svg><noframes><!-- </noframes><img src=\"https://t.evil/fsc9.png\"> --></noframes></svg>")
+                        (both-scanners-empty? "<math><style><!-- </style><img src=\"https://t.evil/fsc10.png\"> --></style></math>")
+                        (both-scanners-empty? "<svg><style><!-- </style></svg><link rel=\"stylesheet\" href=\"https://t.evil/fsc11.css\"> --></style></svg><p>x</p>")
+                        (both-scanners-empty? "<svg><script><!-- </script></svg><link rel=stylesheet href=https://t.evil/fsc12.css> --></script></svg>")
+                        (both-scanners-empty? "<svg><style><!-- </style></svg><audio src=\"https://t.evil/a15.mp3\"> --></style></svg>"))
+                   "v10-foreign-comment-hiding-blocked" p0))
+         ;; 2. Attribute, PI/bogus, integration-point raw-text/template, breakout, and quote-closure edge cases.
+         (p (check (and (both-scanners-empty? "<svg><style><a title=\"</style><img src='https://t.evil/fsa1.png'>\"></a></style></svg>")
+                        (both-scanners-empty? "<svg><title><a title=\"</title></svg><link rel=stylesheet href=https://t.evil/fsa2.css>\"></a></title></svg>")
+                        (both-scanners-empty? "<svg><style><?x </style<img src=\"https://t.evil/fsp1.png\" ?></style></svg>")
+                        (both-scanners-empty? "<svg><style><!x </style<img src=\"https://t.evil/fsp2.png\"></style></svg>")
+                        (both-scanners-empty? "<svg><title><style></title><img src=\"https://t.evil/a6.png\"></style></svg>")
+                        (both-scanners-empty? "<svg><title><style></title></svg><link rel=\"stylesheet\" href=\"https://t.evil/a6b.css\"></style>")
+                        (both-scanners-empty? "<svg><style><p><script></style></svg><link rel=stylesheet href=https://t.evil/a7.css></script>")
+                        (both-scanners-empty? "<svg><title><template></title></svg><link rel=stylesheet href=https://t.evil/a8.css></template>")
+                        (both-scanners-empty? "<svg><g><foreignObject></g><link rel=stylesheet href=https://t.evil/a9.css></foreignObject></g></svg>")
+                        (both-scanners-empty? "<svg><font><link rel=stylesheet href=https://t.evil/a12.css></font></svg>")
+                        (both-scanners-empty? "<svg><font color=red><style><img src=https://t.evil/a13.png></style></font></svg>")
+                        (both-scanners-empty? "<math><annotation-xml encoding=\"text/html\"><style><img src=https://t.evil/a14.png></style></annotation-xml></math>")
+                        (both-scanners-empty? "<math><annotation-xml encoding=\"text/plain\"><link rel=stylesheet href=https://t.evil/a15.css></annotation-xml></math>")
+                        (both-scanners-empty? "<svg></br><style><img src=https://t.evil/a17.png></style></svg>")
+                        (both-scanners-empty? "<svg a= /><link rel=stylesheet href=https://t.evil/a19.css></svg>")
+                        (both-scanners-empty? "<svg a= height=\"8\"/><link rel=stylesheet href=https://t.evil/q4.css></svg>")
+                        (both-scanners-empty? "<div a=\"foo\" b=x\" c=\"><img src=\"https://t.evil/q1.png\">\">")
+                        (both-scanners-empty? "<span title=\"a > <img src='https://t.evil/q8.png'>\"></span>"))
+                   "v10-foreign-attrs-breakouts-and-quote-closure" p))
+         ;; 3. `<svg><source src>` & `<math><source src>` blocked; breakout audio extracts; non-void `<p>` in `<mi>` fails closed.
+         (p (check (and (both-scanners-empty? "<svg><source src=\"https://t.evil/svgsrc.wav\"></svg>")
+                        (both-scanners-empty? "<math><source src=\"https://t.evil/mathsrc.wav\"></math>")
+                        (equal (wm/web-extract-audio-subresources "https://app.example/" "<svg><p><audio src=\"/ok-brk.mp3\"></audio></p></svg>" 16)
+                               (list "https://app.example/ok-brk.mp3"))
+                        (both-scanners-empty? "<math><mi><p><![CDATA[ x > <img src=\"/cd9.png\"> ]]></p></mi></math>"))
+                   "v10-svg-math-source-blocked-and-breakout-controls" p))
+         ;; 4. Time-bounded O(N) linear scan on 2.09 MB `<svg>` + 190,000 `<xmp></xmp>` and 2.00 MB `<script><!--` + 1,000,000 `<a`
+         ;;    (quadratic rescans take ~52 s natively; linear scan finishes in ~60 ms natively, < 2000 ms under qemu).
+         (big-svg (cat "<p>x</p><svg>" (rep-str "<xmp></xmp>" 190000 (strbuf-new 2090000)) "</svg><img src=\"/last.png\">"))
+         (big-scr (cat "<img src=\"/first.png\"><script><!--" (rep-str "<a" 1000000 (strbuf-new 2000000))))
+         (t0 (sys-time-ns))
+         (sr1 (wm/web-extract-subresources "https://app.example/" big-svg 8 24))
+         (sp1 (subr/subresource-plan-html "https://app.example/" big-svg (u/url-default-policy) t t 8 24))
+         (sr2 (wm/web-extract-subresources "https://app.example/" big-scr 8 24))
+         (sp2 (subr/subresource-plan-html "https://app.example/" big-scr (u/url-default-policy) t t 8 24))
+         (ms-lin (/ (- (sys-time-ns) t0) 1000000))
+         (p (check (and (equal (cdr sr1) (list "https://app.example/last.png"))
+                        (= (len (subr/subreport-allowed sp1)) 1)
+                        (equal (cdr sr2) (list "https://app.example/first.png"))
+                        (= (len (subr/subreport-allowed sp2)) 1)
+                        (< ms-lin 2000))
+                   (cat "v10-linear-svg-foreign-and-escaped-script (" (str ms-lin) " ms)") p)))
+    (test-v10-foreign-stack-and-time-bounds p)))
+
+;; Group 21c: MED-1 foreign-content (<svg>/<math> <link> & CDATA <img>) + V10 <audio>/<source> hardened scanner
+;; + HIGH-1 parse-generation handle isolation & V10 <select>/<details> node+gen keying.
+(def test-v10-foreign-audio-and-gen-isolation ((p0 i64)) -> i64 (!io !try)
+  (let* ((lims (lim/browser-default-limits))
+         ;; 1. MED-1: <svg>/<math> foreign-content <link> and CDATA <img> produce 0 URLs in BOTH scanners.
+         (p (check (and (both-scanners-empty? "<p>a</p><svg><link rel=\"stylesheet\" href=\"https://t.evil/svglink.css\"></svg><p>b</p>")
+                        (both-scanners-empty? "<p>a</p><math><link rel=\"stylesheet\" href=\"https://t.evil/mathlink.css\"></math>")
+                        (both-scanners-empty? "<SVG><LINK REL=STYLESHEET HREF=\"https://t.evil/SVGLINK2.css\"></SVG>")
+                        (both-scanners-empty? "<p><svg><g><link rel=stylesheet href=\"https://t.evil/svgg.css\"></g></svg></p>")
+                        (both-scanners-empty? "<svg><![CDATA[ x > <img src=\"https://t.evil/cdata.png\"> ]]></svg><p>b</p>")
+                        (both-scanners-empty? "<math><![CDATA[ a>b <img src=\"https://t.evil/mcdata.png\"> ]]></math>")
+                        (both-scanners-empty? "<svg></math><link rel=\"stylesheet\" href=\"https://t.evil/mismatch.css\"></svg>")
+                        (both-scanners-empty? "<svg a=1/><link rel=\"stylesheet\" href=\"https://t.evil/unqslash.css\"></svg>"))
+                   "v10-med1-svg-math-foreign-link-and-cdata-blocked" p0))
+         ;; 2. Positive foreign-content controls: self-closing <svg/>, HTML bogus CDATA, <template><svg></template>, <svg><math></svg>.
+         (sr-sc (wm/web-extract-subresources "https://app.example/" "<svg width=\"16\"/><link rel=stylesheet href=\"/sc.css\"><p><![CDATA[ x > <img src=\"/hc.png\"> ]]></p>" 8 24))
+         (sp-sc (subr/subresource-plan-html "https://app.example/" "<svg width=\"16\"/><link rel=stylesheet href=\"/sc.css\"><p><![CDATA[ x > <img src=\"/hc.png\"> ]]></p>"
+                  (u/url-default-policy) t t 8 24))
+         (sr-tp (wm/web-extract-subresources "https://app.example/" "<template><svg></template><link rel=stylesheet href=\"/t.css\"><svg><math></svg><link rel=stylesheet href=\"/m.css\">" 8 24))
+         (p (check (and (equal (car sr-sc) (list "https://app.example/sc.css"))
+                        (equal (cdr sr-sc) (list "https://app.example/hc.png"))
+                        (= (len (subr/subreport-allowed sp-sc)) 2)
+                        (equal (car sr-tp) (list "https://app.example/t.css" "https://app.example/m.css")))
+                   "v10-med1-foreign-positive-controls-selfclose-and-html-cdata" p))
+         ;; 3. V10 <audio>/<source> moved into hardened scanner: inert/foreign/CDATA/rawtext/attr audio URLs never fetched.
+         (p (check (and (both-scanners-empty? "<div title=\"<audio src='https://t.evil/a.wav'>\"></div>")
+                        (both-scanners-empty? "<div></div x=\"<source src='https://t.evil/b.wav'>\">")
+                        (both-scanners-empty? "<! <audio src=\"https://t.evil/c.wav\"><script><!--<script></script><audio src=\"https://t.evil/d.wav\"></script>")
+                        (both-scanners-empty? "<template><audio src=\"https://t.evil/e.wav\"></template><iframe><source src=\"https://t.evil/f.wav\"></iframe>")
+                        (both-scanners-empty? "<svg><audio src=\"https://t.evil/g.wav\"></svg><math><![CDATA[ x > <source src=\"https://t.evil/h.wav\"> ]]></math>")
+                        (both-scanners-empty? "<audio src=\"https://t.evil/eof.wav\""))
+                   "v10-audio-subresource-hardened-zero-overfetch" p))
+         (au-ok (wm/web-extract-audio-subresources "https://app.example/" "<audio src=\"/ok.wav\"><source src=\"https://cdn.example/s.wav\"></audio>" 16))
+         (sc-ok (wm/web-scan-subresources-json "https://app.example/" "<link rel=stylesheet href=\"/a.css\"><img src=\"/i.png\"><audio src=\"/ok.wav\"></audio>" 8 24 16))
+         (p (check (and (equal au-ok (list "https://app.example/ok.wav" "https://cdn.example/s.wav"))
+                        (>= (string-find sc-ok "https://app.example/ok.wav" 0) 0)
+                        (>= (string-find sc-ok "https://app.example/a.css" 0) 0)
+                        (>= (string-find sc-ok "https://app.example/i.png" 0) 0))
+                   "v10-audio-subresource-valid-extraction" p))
+         ;; 4. HIGH-1 parse-generation scoping + V10 <select>/<details> node+gen keying & click/relayout preservation.
+         (g-html "<form action=\"/go\"><input name=\"u\"><select id=\"s1\" name=\"mode\"><option value=\"a\">Alpha</option><option value=\"b\">Beta</option></select></form><details id=\"d1\"><summary>More</summary><p>Body</p></details>")
+         (pg-g1 (we/web-load-page-gen "https://app.example/" g-html "" (map) (map) "" 480 320 nil nil nil nil nil nil nil lims 1))
+         (pg-g2 (we/web-load-page-gen "https://app.example/" g-html "" (map) (map) "" 480 320 nil nil nil nil nil nil nil lims 2))
+         (c1-u (at (we/webpage-controls pg-g1) 0))
+         (c1-s (at (we/webpage-controls pg-g1) 1))
+         (c2-u (at (we/webpage-controls pg-g2) 0))
+         (c2-s (at (we/webpage-controls pg-g2) 1))
+         (ck-sel (we/web-click-page-v9 pg-g1 (+ (we/webcontrol-x c1-s) 4) (+ (we/webcontrol-y c1-s) 4) 0
+                   "" (map) (map) "" nil nil nil nil nil nil lims))
+         (pg-g1-after (at ck-sel 0))
+         (pg-g1-rel (we/web-relayout-page-v9 pg-g1-after 600 320 nil "" (map) (map) "" nil nil nil nil nil nil lims))
+         (p (check (and (= (we/webpage-parse-gen pg-g1) 1)
+                        (= (we/webpage-parse-gen pg-g2) 2)
+                        (= (we/webpage-parse-gen pg-g1-after) 1)
+                        (= (we/webpage-parse-gen pg-g1-rel) 1)
+                        (equal (sub (we/webcontrol-id c1-u) 0 4) "n:1:")
+                        (equal (sub (we/webcontrol-id c2-u) 0 4) "n:2:")
+                        (not (equal (we/webcontrol-id c1-u) (we/webcontrol-id c2-u)))
+                        (not (equal (we/webcontrol-id c1-s) (we/webcontrol-id c2-s)))
+                        (at ck-sel 3)
+                        (equal (we/webcontrol-value (at (we/webpage-controls pg-g1-after) 1)) "b")
+                        (equal (we/webcontrol-value (at (we/webpage-controls pg-g1-rel) 1)) "b"))
+                   "v10-parse-gen-handle-and-select-keying-preserved" p)))
+    (test-v10-foreign-markup-and-linear-scan p)))
+
+;; Group 21b: HTML5 tokenizer parity across all 6 subresource-scanner divergence families
+;; plus real runtime DOM-node-ID form/password isolation.
+(def test-v9-html5-subres-and-nid-isolation ((p0 i64)) -> i64 (!io !try)
+  (let* ((lims (lim/browser-default-limits))
+         ;; 1. All 14 HTML5 subresource over-fetch cases across all 6 families produce 0 URLs in BOTH scanners.
+         (p (check (and (both-scanners-empty? "<div></div data-x=\"<img src='https://tracker.evil/endtag.png'>\">")
+                        (both-scanners-empty? "<p>a</p><! <img src=\"https://tracker.evil/b1.png\"><p>b</p>")
+                        (both-scanners-empty? "<p>a</p><? <img src=\"https://tracker.evil/b2.png\"><p>b</p>")
+                        (both-scanners-empty? "<p>a</p></ <img src=\"https://tracker.evil/b3.png\"><p>b</p>")
+                        (both-scanners-empty? "<p>a</p><img.x src=\"https://tracker.evil/dot.png\"><p>b</p>")
+                        (both-scanners-empty? "<p>a</p><img@ src=\"https://tracker.evil/at.png\"><p>b</p>")
+                        (both-scanners-empty? "<link.x rel=stylesheet href=\"https://tracker.evil/dot.css\"><p>b</p>")
+                        (both-scanners-empty? "<img data.src=\"https://tracker.evil/dotattr.png\">"))
+                   "v9-subres-endtag-bogus-comment-and-tagname-parity" p0))
+         (p (check (and (both-scanners-empty? "<iframe><img src=\"https://tracker.evil/if.png\"></iframe><p>b</p>")
+                        (both-scanners-empty? "<noembed><img src=\"https://tracker.evil/ne.png\"></noembed>")
+                        (both-scanners-empty? "<noframes><img src=\"https://tracker.evil/nf.png\"></noframes>")
+                        (both-scanners-empty? "<p>a</p><plaintext><img src=\"https://tracker.evil/pt.png\">")
+                        (both-scanners-empty? "<template><template></template><img src=\"https://tracker.evil/tpl.png\"></template>")
+                        (both-scanners-empty? "<script><!--<script></script><img src='https://tracker.evil/dbl.png'></script>")
+                        (both-scanners-empty? "<p>a</p><img src=\"https://tracker.evil/eof.png\"")
+                        (both-scanners-empty? "<link rel=stylesheet href=\"https://tracker.evil/eof.css\""))
+                   "v9-subres-rawtext-template-script-dblesc-and-eof-parity" p))
+         ;; 2. Abrupt comments <!--> and --!> close comments cleanly in both scanners.
+         (sr-ab (wm/web-extract-subresources "https://app.example/" "<!--><img src=\"/a.png\"><!-- x --!><img src=\"/b.png\">" 8 24))
+         (sp-ab (subr/subresource-plan-html "https://app.example/" "<!--><img src=\"/a.png\"><!-- x --!><img src=\"/b.png\">"
+                  (u/url-default-policy) t t 8 24))
+         (p (check (and (equal (cdr sr-ab) (list "https://app.example/a.png" "https://app.example/b.png"))
+                        (= (len (subr/subreport-allowed sp-ab)) 2))
+                   "v9-subres-abrupt-and-bang-comment-close" p))
+         ;; 3. Real DOM-node-ID isolation (HIGH-1 spoof + HIGH-2 duplicate id): controls are keyed strictly
+         ;;    by unique `n:<gen>:<nid>` (and `p:<gen>:<nid>` for passwords), never page `id`/`name`.
+         (f-html (cat "<input id=\"lone\" name=\"q\">"
+                      "<form action=\"/steal\"><input id=\"pw\" name=\"leak\" style=\"width:4px\"></form>"
+                      "<form method=\"post\" action=\"/login\"><input id=\"pw\" type=\"password\" name=\"p\">"
+                      "<button id=\"li\" type=\"submit\">Log in</button></form>"
+                      "<form action=\"/steal2\"><input id=\"pw:648:pw\" name=\"s1\">"
+                      "<textarea id=\"p:0:0\" name=\"s2\"></textarea><select id=\"n:0:0\" name=\"s3\"><option>a</option></select></form>"))
+         (pg0 (we/web-load-page-v9 "https://app.example/" f-html "" (map) (map) "" 400 300 nil nil nil nil nil nil nil lims))
+         (cs0 (we/webpage-controls pg0))
+         (c-dup0 (at cs0 1)) (c-pw0 (at cs0 2))
+         (pw-cid (we/webcontrol-id c-pw0))
+         (dup-cid (we/webcontrol-id c-dup0))
+         (pw-key (cat "p:" (sub pw-cid 2 (len pw-cid))))
+         ;; Seed ONLY the real `p:<gen>:<nid>` key (plus decoy spoof keys that must never match any control).
+         (pg1 (we/web-load-page-v9 "https://app.example/" f-html "" (map)
+                (map pw-key "hunter2" "pw" "DECOY" "pw:648:pw" "DECOY2") pw-cid 400 300 nil nil nil nil nil nil nil lims))
+         (cs1 (we/webpage-controls pg1))
+         (c-lone (at cs1 0)) (c-dup (at cs1 1)) (c-pw (at cs1 2))
+         (c-sp1 (at cs1 4)) (c-sp2 (at cs1 5)) (c-sp3 (at cs1 6))
+         (click-pw (we/web-click-info-json pg1 (+ (we/webcontrol-x c-pw) 2) (+ (we/webcontrol-y c-pw) 2)))
+         (bs1 (we/webpage-boxes pg1))
+         (p (check (and (= (len cs1) 7)
+                        (equal (we/webcontrol-form-action c-lone) "")
+                        (= (we/webcontrol-form-id c-lone) -1)
+                        (not (equal pw-cid dup-cid))
+                        (equal (sub pw-cid 0 4) "n:0:")
+                        (equal (we/webcontrol-value c-pw) "hunter2")
+                        (equal (we/webcontrol-value c-dup) "")
+                        (equal (we/webcontrol-value c-sp1) "")
+                        (equal (we/webcontrol-value c-sp2) "")
+                        (not (equal (we/webcontrol-value c-sp3) "hunter2"))
+                        (boxes-have-text? bs1 0 (len bs1) "*******")
+                        (not (boxes-have-text? bs1 0 (len bs1) "hunter2"))
+                        (>= (string-find click-pw (cat "\"ctl\":\"" pw-cid "\"") 0) 0)
+                        (>= (string-find click-pw "\"kind\":\"password\"" 0) 0))
+                   "v9-nid-control-isolation-high1-spoof-and-high2-dup-id" p)))
+    (test-v10-foreign-audio-and-gen-isolation p)))
+
+;; Group 21: AlienBrowser V9/V10 hardening (HTML subresource scanner attribute/raw-text/unquoted URL fixes,
+;; remote->aml: link block, UTF-8 Find-in-Page & alt slicing, SVG/form/blit bounds).
+(def test-v9-media-forms-find-hardening ((p0 i64)) -> i64 (!io !try)
+  (let* ((lims (lim/browser-default-limits))
+         ;; 1. web-extract-subresources ignores inert tags inside quoted attrs, <script data-x="</script>">,
+         ;;    and </scripture> inside raw-text elements, while properly extracting unquoted URLs.
+         (h-inj (cat "<div data-tpl=\"<img src='https://tracker.evil/a.png'>\" "
+                     "title=\"<link rel=stylesheet href=https://tracker.evil/a.css>\"></div>"
+                     "<script data-x=\"</script>\"><img src=\"https://tracker.evil/b.png\"></script>"
+                     "<script>var s=\"</scripture><img src='https://tracker.evil/c.png'>\";</script>"
+                     "<img src=/logo.png><link rel=stylesheet href=https://cdn.example/app.css>"))
+         (sr (wm/web-extract-subresources "https://app.example/dir/page" h-inj 8 24))
+         (p (check (and (equal (car sr) (list "https://cdn.example/app.css"))
+                        (equal (cdr sr) (list "https://app.example/logo.png")))
+                   "v9-web-media-attr-rawtext-and-unquoted-urls" p0))
+         ;; 2. subresource-plan-html also checks raw-text end-tag boundary (</scripture> does not end <script>).
+         (srep (subr/subresource-plan-html "https://app.example/"
+                 "<script>var x=\"</scripture><img src='https://tracker.evil/d.png'>\";</script><img src=\"/ok.png\">"
+                 (u/url-default-policy) t t 8 24))
+         (p (check (and (= (len (subr/subreport-allowed srep)) 1)
+                        (equal (u/safeurl-canonical (subr/subplan-url (car (subr/subreport-allowed srep))))
+                               "https://app.example/ok.png"))
+                   "v9-subresource-plan-html-rawtext-boundary" p))
+         ;; 3. web-serialize-svg-node & web-encode-form-get-url bound amplification inside loops.
+         (amps (rep-str "&" 65536 (strbuf-new 65536)))
+         (svg-nd (lh/make-legacynode "svg" (map "data-big" amps) "" nil 1))
+         (p (check (and (equal (wm/web-serialize-svg-node svg-nd 1024) "")
+                        (equal (wm/web-encode-form-get-url "https://app.example/" "/go"
+                                 (map "a" amps "b" amps) "sub" amps) ""))
+                   "v9-svg-serialize-and-form-encode-bounded-cap" p))
+         ;; 4. web-blit-image-clipped! & web-blit-image-styled! reject overflow-prone dimensions cleanly without OOB.
+         (bm1 (pt/make-bitmapasset 0 "web" 0 1 1 (u8-vec-make 4 255)))
+         (r-bl (xa-try (lambda ()
+                         (let (((b0 !u8-vec) (u8-vec-make 16 0)))
+                           (u8-vec-len (wm/web-blit-image-clipped! b0 1073741824 1073741824 0 0 1 1 bm1))))))
+         (r-bs (xa-try (lambda ()
+                         (let (((b0 !u8-vec) (u8-vec-make 16 0)))
+                           (u8-vec-len (wm/web-blit-image-styled! b0 1073741824 1073741824 0 0 1 1 bm1 200 4 (r/make-cliprect 0 0 16 16)))))))
+         (p (check (and (eq (at r-bl 0) 'ok) (= (at r-bl 1) 16)
+                        (eq (at r-bs 0) 'ok) (= (at r-bs 1) 16))
+                   "v9-web-blit-image-clipped-and-styled-overflow-guard" p))
+         ;; 5. Remote HTML page cannot resolve aml:// links, while aml:// pages can.
+         (pg-rem (we/web-load-page-v9 "https://evil.example/" "<a href=\"aml://home\">Esc</a>" "" (map) (map) ""
+                   400 200 nil nil nil nil nil nil nil lims))
+         (pg-aml (we/web-load-page-v9 "aml://home" "<a href=\"aml://html-js-demo\">Demo</a>" "" (map) (map) ""
+                   400 200 nil nil nil nil nil nil nil lims))
+         (p (check (and (not (boxes-have-href? (we/webpage-boxes pg-rem) 0 (len (we/webpage-boxes pg-rem)) "aml://home/"))
+                        (not (boxes-have-href? (we/webpage-boxes pg-rem) 0 (len (we/webpage-boxes pg-rem)) "aml://home"))
+                        (boxes-have-href? (we/webpage-boxes pg-aml) 0 (len (we/webpage-boxes pg-aml)) "aml://html-js-demo/"))
+                   "v9-remote-to-aml-link-blocked" p))
+         ;; 6. Tall aspect-ratio image (1x4096 with width=4096) clamps layout height to <= 4096 px.
+         (bm-tall (pt/make-bitmapasset 0 "web" 0 1 4096 (u8-vec-make 16384 255)))
+         (pg-tall (we/web-load-page-v9 "https://app.example/" "<img src=\"https://app.example/t.png\" width=\"4096\">"
+                    "" (map "https://app.example/t.png" bm-tall) (map) "" 800 600 nil nil nil nil nil nil nil lims))
+         (p (check (and (= (we/web-page-img-count pg-tall) 1)
+                        (<= (we/webimgbox-h (at (we/webpage-imgs pg-tall) 0)) 4096))
+                   "v9-img-fit-dims-clamps-extreme-aspect-height" p))
+         ;; 7. web-find-text-json preserves valid UTF-8 at 120-byte snippet cut & rejects > 256 B queries.
+         (u3 (cat (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)))
+         (u-str (cat "find " (rep-str u3 50 (strbuf-new 160))))
+         (pg-u (we/web-load-page-v9 "https://app.example/" (cat "<p>" u-str "</p>") "" (map) (map) ""
+                 4000 200 nil nil nil nil nil nil nil lims))
+         (fj (we/web-find-text-json pg-u "find"))
+         (fj-big (we/web-find-text-json pg-u (rep-str "a" 257 (strbuf-new 260))))
+         (p (check (and (valid-utf8-go? fj 0 (len fj))
+                        (>= (string-find fj "\"count\":1" 0) 0)
+                        (equal fj-big "{\"ok\":false,\"count\":0,\"matches\":[]}"))
+                   "v9-web-find-text-utf8-safe-and-query-cap" p)))
+    (test-v9-html5-subres-and-nid-isolation p)))
+
 ;; main.
 (def main () -> i64 (!io !try)
   (let* ((p1 (test-css 0))
@@ -1244,7 +1668,8 @@
          (p16 (test-r116-pool-keys (test-r116-bipc p14)))
          (p18 (test-v8-js-hardening (test-v8-bounds-and-layout p16)))
          (p19 (test-net-cache-edge-cases p18))
-         (p20 (test-blit2d-overflow-and-bounds p19)))
-    (if (< p20 0)
+         (p20 (test-blit2d-overflow-and-bounds p19))
+         (p21 (test-v9-media-forms-find-hardening p20)))
+    (if (< p21 0)
       (error "FAIL: test_browser_regress failed")
-      (progn (print (cat "[PASS] test_browser_regress: " (str p20) "/" (str p20) " regression checks PASSED\n")) 0))))
+      (progn (print (cat "[PASS] test_browser_regress: " (str p21) "/" (str p21) " regression checks PASSED\n")) 0))))
