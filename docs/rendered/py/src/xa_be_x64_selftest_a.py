@@ -1881,6 +1881,7 @@ def xa_be_x64_selftest():
     _nhr_harden_check = xa_be_x64_nhr_harden_selftest()
     _dss_nhr_check = xa_be_x64_dss_nhr_selftest()
     _vsib_check = xa_be_x64_vsib_selftest()
+    _raw_mv_peep_check = xa_be_x64_raw_mv_peep_selftest()
     _word_abi_check = xa_word_abi_selftest()
     abi_vec = xa_be_x64_rt_abi("rt_b_vec")
     abi_cons = xa_be_x64_rt_abi("rt_b_cons")

@@ -926,7 +926,108 @@
         (sdl-check-os-extract-loop (cdr lines) (fx+ ln 1) nf (at cr 1)
           is-blank (or ind-now (and in-indent is-blank)) fmap ex-pub e1))))
 
-  ;; Runs cross-doc Lean proof checks across README.md, docs/ALIEN-OS-FORMAL-EXTRACT.md, and docs/cli-and-tooling.md.
+  ;; Walks docs/benchmarks.md checking Touch and Capstone bridge Lean proof counts.
+  (def- sdl-check-bench-doc-loop ((lines (list str)) (ln i64) (fence (? i64)) (in-comm bool)
+                                  (prev-blank bool) (in-indent bool)
+                                  (fmap (map str (vec i64))) (t-pub i64) (t-tot i64)
+                                  (errs (list str))) -> (list str)
+    (if (null lines)
+      errs
+      (let* ((raw-line (car lines))
+             (is-blank (equal (s/trim raw-line) ""))
+             (ind-now (and (null fence) (not in-comm) (or prev-blank in-indent) (sdl-indented-code-p raw-line)))
+             (fr (if ind-now (vec nil nil) (sdl-step-fence raw-line fence)))
+             (in-f (or ind-now (at fr 0)))
+             (nf (if ind-now nil (at fr 1)))
+             (cr (if in-f (vec "" in-comm)
+                   (sdl-strip-html-comments-loop raw-line 0 (len raw-line) in-comm nil)))
+             (vis (str (at cr 0)))
+             (clean (if (or in-f (fx= (len vis) 0)) "" (sdl-strip-md vis)))
+             (is-touch-ln (and (fx> (len clean) 0)
+                               (or (s/contains clean "Direct ARM64 AOT")
+                                   (s/contains clean "Web/PWA")
+                                   (s/contains clean "AlienTouch"))))
+             (e1 (if (and is-touch-ln (fx> t-pub 0))
+                   (sdl-check-pub-paren-before "docs/benchmarks.md" ln clean "Init-only Lean 4 proofs"
+                     "lib/touch/verify_touch_theorems.lean" t-pub t-tot errs)
+                   errs))
+             (cap-rel "bench/verify/os/OsCapstoneBridge.lean")
+             (e2 (if (and (fx> (len clean) 0) (has fmap cap-rel))
+                   (let ((cv (get-or fmap cap-rel (vec 0 0))))
+                     (sdl-check-pub-paren-before "docs/benchmarks.md" ln clean "Capstone bridge proofs"
+                       "OsCapstoneBridge.lean" (at cv 0) (at cv 1) e1))
+                   e1)))
+        (sdl-check-bench-doc-loop (cdr lines) (fx+ ln 1) nf (at cr 1)
+          is-blank (or ind-now (and in-indent is-blank)) fmap t-pub t-tot e2))))
+
+  ;; Walks docs/README.md checking `make verify-os-capstone P public / T total` against live OsCapstoneBridge.lean.
+  (def- sdl-check-docs-readme-loop ((lines (list str)) (ln i64) (fence (? i64)) (in-comm bool)
+                                    (prev-blank bool) (in-indent bool)
+                                    (fmap (map str (vec i64))) (errs (list str))) -> (list str)
+    (if (null lines)
+      errs
+      (let* ((raw-line (car lines))
+             (is-blank (equal (s/trim raw-line) ""))
+             (ind-now (and (null fence) (not in-comm) (or prev-blank in-indent) (sdl-indented-code-p raw-line)))
+             (fr (if ind-now (vec nil nil) (sdl-step-fence raw-line fence)))
+             (in-f (or ind-now (at fr 0)))
+             (nf (if ind-now nil (at fr 1)))
+             (cr (if in-f (vec "" in-comm)
+                   (sdl-strip-html-comments-loop raw-line 0 (len raw-line) in-comm nil)))
+             (vis (str (at cr 0)))
+             (clean (if (or in-f (fx= (len vis) 0)) "" (sdl-strip-md vis)))
+             (cap-rel "bench/verify/os/OsCapstoneBridge.lean")
+             (mp (if (and (fx> (len clean) 0) (has fmap cap-rel))
+                   (string-find clean "make verify-os-capstone " 0)
+                   -1))
+             (e1 (if (fx< mp 0)
+                   errs
+                   (let ((cv (get-or fmap cap-rel (vec 0 0))))
+                     (sdl-check-span-pub-tot "docs/README.md" ln clean (fx+ mp 23) (len clean)
+                       "OsCapstoneBridge.lean" (at cv 0) (at cv 1) errs)))))
+        (sdl-check-docs-readme-loop (cdr lines) (fx+ ln 1) nf (at cr 1)
+          is-blank (or ind-now (and in-indent is-blank)) fmap e1))))
+
+  ;; Checks every "N public theorems" occurrence on an aggregate ACR summary line against live acr-pub.
+  (def- sdl-check-acr-line-all ((ln i64) (clean str) (pos i64) (acr-pub i64)
+                                (errs (list str))) -> (list str)
+    (let ((p (string-find clean " public theorems" pos)))
+      (if (fx< p 0)
+        errs
+        (let* ((dp (sdl-int-before clean pos p))
+               (e1 (if (or (null dp) (fx= dp acr-pub))
+                     errs
+                     (cons (cat "[LEAN-INVENTORY] bench/verify/acr/README.md:" (str ln)
+                                ": stale ACR aggregate public theorem count '" (str dp)
+                                "' (live has " (str acr-pub) ")")
+                           errs))))
+          (sdl-check-acr-line-all ln clean (fx+ p 16) acr-pub e1)))))
+
+  ;; Walks bench/verify/acr/README.md checking aggregate ACR public theorem totals against live bench/verify/acr/.
+  (def- sdl-check-acr-readme-loop ((lines (list str)) (ln i64) (fence (? i64)) (in-comm bool)
+                                   (prev-blank bool) (in-indent bool)
+                                   (acr-pub i64) (errs (list str))) -> (list str)
+    (if (null lines)
+      errs
+      (let* ((raw-line (car lines))
+             (is-blank (equal (s/trim raw-line) ""))
+             (ind-now (and (null fence) (not in-comm) (or prev-blank in-indent) (sdl-indented-code-p raw-line)))
+             (fr (if ind-now (vec nil nil) (sdl-step-fence raw-line fence)))
+             (in-f (or ind-now (at fr 0)))
+             (nf (if ind-now nil (at fr 1)))
+             (cr (if in-f (vec "" in-comm)
+                   (sdl-strip-html-comments-loop raw-line 0 (len raw-line) in-comm nil)))
+             (vis (str (at cr 0)))
+             (clean (if (or in-f (fx= (len vis) 0)) "" (sdl-strip-md vis)))
+             (is-tot (and (fx> (len clean) 0) (fx> acr-pub 0)
+                          (s/contains clean " public theorems")
+                          (or (s/contains clean "and axiom reports in total")
+                              (s/contains clean "The proof suite covers "))))
+             (e1 (if is-tot (sdl-check-acr-line-all ln clean 0 acr-pub errs) errs)))
+        (sdl-check-acr-readme-loop (cdr lines) (fx+ ln 1) nf (at cr 1)
+          is-blank (or ind-now (and in-indent is-blank)) acr-pub e1))))
+
+  ;; Runs cross-doc Lean proof checks across README, benchmarks, docs/README, OS extract, ACR README, and cli-and-tooling.
   (def- sdl-check-cross-docs ((root str) (cli-lines (list str)) (bmap (map str (vec i64)))
                               (fmap (map str (vec i64))) (bnmap (map str (vec i64)))
                               (ex-pub i64) (ex-tot i64)) -> (list str) (!fs-ro !try)
@@ -945,8 +1046,32 @@
                    ((eq (car ox-rd) 'ok)
                     (reverse (sdl-check-os-extract-loop (s/split-lines (str (cdr ox-rd))) 1 nil nil t nil
                                fmap ex-pub nil)))
+                   (t nil)))
+           (tc-rd (sdl-read-safe-file root "lib/touch/verify_touch_theorems.lean"))
+           (tc-cnt (if (eq (car tc-rd) 'ok) (sdl-analyze-lean-text (str (cdr tc-rd))) (vec 0 0)))
+           (bm-rd (sdl-read-safe-file root "docs/benchmarks.md"))
+           (e-bm (cond
+                   ((eq (car bm-rd) 'err) (list (str (cdr bm-rd))))
+                   ((eq (car bm-rd) 'ok)
+                    (reverse (sdl-check-bench-doc-loop (s/split-lines (str (cdr bm-rd))) 1 nil nil t nil
+                               fmap (at tc-cnt 0) (at tc-cnt 1) nil)))
+                   (t nil)))
+           (dr-rd (sdl-read-safe-file root "docs/README.md"))
+           (e-dr (cond
+                   ((eq (car dr-rd) 'err) (list (str (cdr dr-rd))))
+                   ((eq (car dr-rd) 'ok)
+                    (reverse (sdl-check-docs-readme-loop (s/split-lines (str (cdr dr-rd))) 1 nil nil t nil
+                               fmap nil)))
+                   (t nil)))
+           (acr-pub (if (has bmap "acr") (at (get-or bmap "acr" (vec 0 0 0)) 1) 0))
+           (ar-rd (sdl-read-safe-file root "bench/verify/acr/README.md"))
+           (e-ar (cond
+                   ((eq (car ar-rd) 'err) (list (str (cdr ar-rd))))
+                   ((eq (car ar-rd) 'ok)
+                    (reverse (sdl-check-acr-readme-loop (s/split-lines (str (cdr ar-rd))) 1 nil nil t nil
+                               acr-pub nil)))
                    (t nil))))
-      (append e-cli (append e-rm e-ox))))
+      (append e-cli (append e-rm (append e-ox (append e-bm (append e-dr e-ar)))))))
 
   ;; Verifies bench/verify/** and lib/{browser,touch}/ Lean 4 proof counts against docs.
   (def sdl-check-lean-inventory ((root str)) -> (list str) (!fs-ro !try)
