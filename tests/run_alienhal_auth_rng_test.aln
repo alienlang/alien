@@ -580,6 +580,38 @@
       (ck "rng-private-make-broker-not-exported" (compile-must-fail "rng-mkb" no-mk-brk))
       (ck "rng-private-make-latch-not-exported" (compile-must-fail "rng-mkl" no-mk-lat)))))
 
+;; Live runtime probe: when tx-finish(None) raises on pre-finish quarantine denial after nonzero fill,
+;; the fault must occur strictly inside wipe-and-abort (after in-place wipe + zero check, never before).
+(def- probe-wipe-before-abort-fault () -> bool (!io !fs !exec)
+  (let* ((dir (sh/mktemp-dir "fixer-rng-wipe"))
+         (src-p (cat dir "/probe.aln"))
+         (code
+           (cat "(import result :as res)\n(import os_rng :as rng)\n"
+                "(def main () -> i64\n"
+                "  (let* ((g0 (rng/make-rnggen128 1 2 3 4))\n"
+                "         (sp (rng/make-rngsourcespec 3 (rng/RNG-SRC-VIRTIO-RNG) 2 256 2 0 0 t nil))\n"
+                "         (inst (lambda ((ikm str) (p str)) (res/Ok ikm)))\n"
+                "         (rs (lambda ((st any) (ikm str) (p str)) (res/Ok ikm)))\n"
+                "         (zr (lambda ((st any)) \"\"))\n"
+                "         (beg (lambda ((st any) (n i64)) (rng/RngTxReady (rng/LatchSetQuarantined t) st)))\n"
+                "         (fill (lambda ((h any) (i i64)) (fx+ (fxand i 127) 1)))\n"
+                "         (fin (lambda ((h any) (po (res/Option rng/RngReleasePermit)))\n"
+                "                (match po ((res/None) (error \"PRE-FINISH-ABORT-CB-FAULT\"))\n"
+                "                  ((res/Some p) (rng/RngTxCommitted p h \"\")))))\n"
+                "         (ops (rng/make-rngdrbgops t inst rs zr beg fill fin))\n"
+                "         ((s0 rng/RngState) (rng/rng-state-open 1 g0 t nil 100 (list sp) ops))\n"
+                "         ((s1 rng/RngState) (rng/rng-state-ingest-sample s0 3 1 \"0123456789abcdef0123456789abcdef\"))\n"
+                "         ((s2 rng/RngState) (rng/rng-state-reseed s1 \"\"))\n"
+                "         ((s3 rng/RngState) (rng/rng-state-release s2 5 32 1000 4096)))\n"
+                "    (if (rng/rng-state-drbg-init-p s3) 0 1)))\n")))
+    (write-file src-p code)
+    (let* ((r (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--run" "main" "--file" src-p) nil))
+           (out (cat (at r 1) (at r 2))))
+      (sh/rm-rf dir)
+      (and (not (fx= (at r 0) 0))
+           (fx>= (string-find out "PRE-FINISH-ABORT-CB-FAULT" 0) 0)
+           (fx>= (string-find out "wipe-and-abort" 0) 0)))))
+
 ;; Seed a fresh RngState with 256 bits from source 3 and reseed once.
 (def- open-seeded-rng ((g0 rng/RngGen128) (specs (list rng/RngSourceSpec)) (drbg rng/RngDrbgOps)) -> rng/RngState
   (let* (((s0 rng/RngState) (open-rng 1 g0 t nil 100 specs drbg))
@@ -781,9 +813,18 @@
          ((ss6 rng/RngState) (rng/rng-state-set-restore-gen ss5 g1))
          ((ss7 rng/RngState) (rng/rng-state-ingest-boot-seed ss6 6 (mk32 82)))
          (bs-post-tag (ht/dev-outcome-tag (rng/rng-state-outcome ss7)))
-         ;; Verify release-tx-step materializes immutable str strictly AFTER tx-finish commit & permit check.
+         ;; Verify release-tx-step materializes immutable str strictly AFTER tx-finish commit & permit check,
+         ;; and wipe-and-abort wipes + zero-verifies pre-gate !u8-vec strictly BEFORE calling tx-abort-st.
          (rng-src (read-file "lib/os_rng.aln"))
+         (p-wa (string-find rng-src "(def- wipe-and-abort" 0))
          (p-step (string-find rng-src "(def- release-tx-step" 0))
+         (p-wbuf (string-find rng-src "wipe-u8-buf" p-wa))
+         (p-zchk (string-find rng-src "u8-buf-zero-p" p-wbuf))
+         (p-ab (string-find rng-src "tx-abort-st" p-wa))
+         (p-ab-after (string-find rng-src "tx-abort-st" p-step))
+         (wipe-before-abort (and (fx>= p-wa 0) (fx> p-wbuf p-wa) (fx> p-zchk p-wbuf)
+                                 (fx> p-ab p-zchk) (fx> p-step p-ab) (fx< p-ab-after 0)
+                                 (probe-wipe-before-abort-fault)))
          (p-fin (string-find rng-src "rngdrbgops-tx-finish" p-step))
          (p-com (string-find rng-src "RngTxCommitted" p-fin))
          (p-pid (string-find rng-src "rngreleasepermit-call-id" p-com))
@@ -806,7 +847,8 @@
         (ck "rng-seed-apis-require-matching-spec"
             (and (equal s1-bad-tok "ERR_ARG") (fx= s1-ok-tag 0) (fx= s1-dup-tag 1)
                  (fx= bs-ok-tag 0) (fx= bs-post-tag 1) (equal rst-pre-tok "ERR_STATE")))
-        (ck "rng-delivered-str-materialized-after-commit-validation" str-after-commit))
+        (ck "rng-delivered-str-materialized-after-commit-validation" str-after-commit)
+        (ck "rng-pre-finish-abort-wipes-before-tx-finish-none" wipe-before-abort))
       (append (test-rng-opacity-and-commit-regress g0 all-sp)
               (probe-rng-opacity-and-affine)))))
 
