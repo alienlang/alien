@@ -13,11 +13,19 @@
 (def- check! ((label str) (ok bool)) -> bool
   (if ok t (error (cat "m16_swish_ln_ffi_test: " label))))
 
+;; Counts non-overlapping occurrences of needle in hay at or after index i.
+(def- count-occ ((hay str) (needle str) (i i64) (acc i64)) -> i64
+  (let ((j (string-find hay needle i)))
+    (if (fx< j 0) acc (count-occ hay needle (fx+ j (len needle)) (fx+ acc 1)))))
+
 ;; Pins finite and non-subnormal ssq guards on every SwishLN forward NR rsqrt refinement.
 (def- ptx-nr-guard-pin! () -> bool (!io !fs-ro)
-  (let ((hdr (read-file "ext/ml/rt_cuda_swish_ln.h")))
-    (check! "SwishLN rsqrt NR guards finite +Inf ssq" (s/contains hdr "setp.lt.f32 %p_t0, %f_ssq, 0f7F800000;"))
-    (check! "SwishLN rsqrt NR guards subnormal ssq" (s/contains hdr "setp.ge.and.f32 %p_t0, %f_ssq, 0f00800000, %p_t0;"))
+  (let* ((hdr (read-file "ext/ml/rt_cuda_swish_ln.h"))
+         (nr (count-occ hdr "rsqrt.approx.f32 %f_rstd, %f_ssq;" 0 0)))
+    (check! "SwishLN rsqrt NR guards finite +Inf ssq"
+            (and (fx> nr 0) (fx= (count-occ hdr "setp.lt.f32 %p_t0, %f_ssq, 0f7F800000;" 0 0) nr)))
+    (check! "SwishLN rsqrt NR guards subnormal ssq"
+            (fx= (count-occ hdr "setp.ge.and.f32 %p_t0, %f_ssq, 0f00800000, %p_t0;" 0 0) nr))
     (print "[PASS] PTX SwishLN rsqrt NR finite + non-subnormal ssq guard pins")
     t))
 
