@@ -782,7 +782,13 @@ typedef struct {
     CUfunction awq_fn[16];
     /* Native NVFP4 (E2M1 + FP8-E4M3) kernels (rt_cuda_nvfp4.h) */
     CUmodule nvfp4_mod;
-    CUfunction nvfp4_fn[36];
+    CUfunction nvfp4_fn[64];
+    CUstream nvfp4_aux_stream;
+    CUevent nvfp4_deq_done[2];
+    CUevent nvfp4_gemm_done[2];
+    CUevent nvfp4_main_ready[2];
+    bool nvfp4_deq_rec[2];
+    bool nvfp4_gemm_rec[2];
     /* GPU constrained structured decoding (rt_cuda_grammar.h) */
     CUmodule grammar_mod;
     CUfunction grammar_fn[4];
