@@ -12,7 +12,7 @@ Pinned 5-round interleaved benchmark suite (`192-vCPU AMD EPYC Genoa`, Linux x86
 ## 1. 5-Engine Scorecard (5-Round Pinned Medians)
 
 - **Full-Fidelity 720p Paint** (200 cards, rounded corners + glyphs):
-  - **AlienBrowser (`-O2`):** **98 us** (`10,204 FPS`; fresh+tiles `226 us`)
+  - **AlienBrowser (`-O2`):** **98 us** (`10,204 FPS`; fresh+tiles `223 us`)
   - **C11 (`-O3`):** 222 us
   - **Rust (`-O3`):** 279 us
   - **Bun (JSC):** 1,322 us
@@ -32,20 +32,18 @@ Pinned 5-round interleaved benchmark suite (`192-vCPU AMD EPYC Genoa`, Linux x86
   - **Bun (JSC):** 27 us (flat)
   - **Node.js (V8):** 71 us (flat)
   - **Speedup:** **#1:** Full fidelity beats flat C11/Rust by **1.22x** (`9 vs 11 us`), Bun/Node by **3.00x-7.89x**
-- **AlienOS `os_ref` Reference-Model Tab Recycle** (20-domain `DRAIN_SLOT` vs proc/VM ctx):
-  - **AlienBrowser (`-O2`):** **86 us**
-  - **C11 (`-O3`):** 125 us (`fork`)
-  - **Rust (`-O3`):** 378 us (`Command`)
-  - **Bun (JSC):** 124 us (`vm`)
-  - **Node.js (V8):** 509 us (`vm`)
-  - **Speedup:** **1.44x** Bun, **1.45x** C11, **4.40x** Rust, **5.92x** Node
+- **AlienOS `os_ref` Reference-Model Tab Recycle** (20-domain `DRAIN_SLOT` vs OS proc/VM ctx):
+  - **AlienBrowser (`-O2`) idle-slot `os_ref` recycle (0 queued frames):** **7 us**
+  - **AlienBrowser (`-O2`) loaded-queue drained recycle (2 queued outbound IPC frames on `ch-tab-0-svc` and `ch-tab-0-comp`):** **165 us** (full cap-table lookup + `ipc_recv` + `mem_unmap` + crash/recovery/respawn)
+  - **Reference OS process / VM context baselines:** Bun (JSC) `124 us` (`vm`), C11 (`-O3`) `125 us` (`fork`), Rust (`-O3`) `378 us` (`Command`), Node.js (V8) `509 us` (`vm`)
+  - **Scope note:** C11/Rust/Bun/Node baselines measure OS process or VM teardown rather than in-process reference-kernel slots, so no cross-paradigm speedup ratio is claimed
 - **Sandboxed Reactive Update** (`AMLV1` / Legacy JS `JBC`):
-  - **AlienBrowser (`-O2`):** **56 ns** / **74 ns**
+  - **AlienBrowser (`-O2`):** **57 ns** / **70 ns**
   - **C11 (`-O3`):** 42 ns (native)
   - **Rust (`-O3`):** 33 ns (native)
   - **Bun (JSC):** 480 ns
   - **Node.js (V8):** 297 ns
-  - **Speedup:** **AMLV1 5.30x** V8 & **8.57x** JSC; **Legacy JS JBC 4.01x** V8 & **6.49x** JSC
+  - **Speedup:** **AMLV1 5.21x** V8 & **8.42x** JSC; **Legacy JS JBC 4.24x** V8 & **6.86x** JSC
 
 ## 2. AML (`.amlb` v2 / `AMLP1`) vs Legacy HTML5+CSS4+JS Pipeline
 
@@ -55,57 +53,58 @@ Pinned 5-round interleaved benchmark suite (`192-vCPU AMD EPYC Genoa`, Linux x86
   - **Legacy HTML5+CSS4:** 20,041 B (`905 B` gz)
   - **Advantage:** **3.49x** smaller raw wire (`30 B` `AMLP1` live patch)
 - **Parse + Security Audit:**
-  - **`.amlb` v2 / `AMLP1`:** **37 us**
-  - **`.aml` (Text):** 374 us
-  - **Legacy HTML5+CSS4:** 1,180 us
-  - **Advantage:** **31.9x** faster than Legacy HTML5+CSS4
+  - **`.amlb` v2 / `AMLP1`:** **35 us**
+  - **`.aml` (Text):** 414 us
+  - **Legacy HTML5+CSS4:** 449 us
+  - **Advantage:** **12.8x** faster than Legacy HTML5+CSS4
 - **2D Grid Layout:**
-  - **`.amlb` v2 / `AMLP1`:** **30 us**
-  - **`.aml` (Text):** 30 us
+  - **`.amlb` v2 / `AMLP1`:** **27 us**
+  - **`.aml` (Text):** 27 us
   - **Legacy HTML5+CSS4:** 19 us
-  - **Advantage:** Sub-35 us full 200-card 2D CSS Grid layout
+  - **Advantage:** Sub-30 us full 200-card 2D CSS Grid layout
 - **720p Full-Fidelity Paint:**
-  - **`.amlb` v2 / `AMLP1`:** **98 us** (`10,204 FPS`; fresh+tiles `226 us`)
+  - **`.amlb` v2 / `AMLP1`:** **98 us** (`10,204 FPS`; fresh+tiles `223 us`)
   - **`.aml` (Text):** 98 us
   - **Legacy HTML5+CSS4:** 81 us
   - **Advantage:** Native `u8-vec-copy-str-2d` + `u8-vec-blit-2d` 10-row run-cache + zero-overdraw band compositor
 - **Cold 720p First Frame (E2E):**
-  - **`.amlb` v2 / `AMLP1`:** **203 us**
-  - **Legacy HTML5+CSS4:** 1,323 us
-  - **Advantage:** **6.52x** faster cold load than Legacy HTML5+CSS4
+  - **`.amlb` v2 / `AMLP1`:** **191 us**
+  - **Legacy HTML5+CSS4:** 577 us
+  - **Advantage:** **3.02x** faster cold load than Legacy HTML5+CSS4
 - **Live `AMLP1` Diff (`30 B` CRC-32):**
   - **`.amlb` v2 / `AMLP1`:** **1 us** layout / **10 us** E2E
   - **`.aml` (Text):** -
   - **Legacy HTML5+CSS4:** -
   - **Advantage:** **100,000** live incremental updates/sec
 - **Reactive Handler (`AMLV1` / `JBC`):**
-  - **`.amlb` v2 / `AMLP1`:** **56 ns** (`AMLV1`)
+  - **`.amlb` v2 / `AMLP1`:** **57 ns** (`AMLV1`)
   - **`.aml` (Text):** -
-  - **Legacy HTML5+CSS4:** **74 ns** (`JBC`, compile+run `2 us`) / `217 us` (`AST`)
-  - **Advantage:** **AMLV1 5.30x** V8 & **8.57x** JSC; **JBC 2,932x** vs AST
+  - **Legacy HTML5+CSS4:** **70 ns** (`JBC`, compile+run `2 us`) / `210 us` (`AST`)
+  - **Advantage:** **AMLV1 5.21x** V8 & **8.42x** JSC; **JBC 3,000x** vs AST
 
 ## 3. Live Loopback QUIC HTTP/3, Wasm32 Profiles & Native Mobile AOT
 
 - **Live Loopback HTTP/3 QUIC (`acr_h3` + `net-live-fetch-h3`, pinned 32-byte Ed25519 key):**
   - Fresh QUIC/TLS 1.3 handshake + `5,760 B` `.amlb` v2 fetch: **`3,083 us`** (`3.08 ms`); `30 B` `AMLP1` fetch: **`2,974 us`** (`2.97 ms`).
-  - End-to-end **cold HTTP/3-to-720p-first-pixel**: **`3.29 ms`** (`3.08 ms` H3 + `203 us` decode/layout/paint).
-- **Zero-Import Stripped `wasm32-web` Profiles (`--target wasm32-web -O2 --wasm-strip`, `0` imports each, `gzip -9`):**
-  - **Lean Split Live Web (`alien_browser_web.wasm`, cold boot):** `3,450,335 B` (`3.29 MiB`) raw | `1,344,900 B` (`1.28 MiB`) gz9 (**`-39.6%` gz / `-39.1%` raw smaller than Full**; cold boot fetches zero `alien_browser_media.wasm`; iOS Simulator Mobile Safari localhost smoke run serving `examples/alien_browser/web/` on `http://127.0.0.1` with `?v=12.0`: `17 ms` warm / `129 ms` cold Wasm32 boot, `27 ms` render, 0 cold media fetches).
-  - **Lazy On-Demand Media (`alien_browser_media.wasm`, PNG/JPEG/GIF/WebP/BMP/SVG + PDF + FLAC/WAV + Zstd):** `2,259,600 B` (`2.15 MiB`) raw | `896,712 B` (`876 KiB`) gz9.
-  - **Unified Full Interactive Real Browser (`alien_browser.wasm`, 43 exports, stateful HiDPI TrueType + V9-V12 media/CSS/forms/find/Reader/ADML v1 WAL/BM25 Omnibox; Merkle sync is a pure library capability in `lib/browser/storage_sync.aln`, not a Full Wasm export):** `5,665,811 B` (`5.40 MiB`) raw | `2,226,274 B` (`2.12 MiB`) gz9 + `51 KiB` gz SIL OFL 1.1 subsetted TTFs (`sans`, `bold`, `mono`); `8.5 ms` cold 3-TTF boot (`10.75 MB` RAM); `1600x1000` 2x Retina scroll **`0.8-3.0 ms`**; **0.00 MB** drift (`48.69 MB` peak with `rt_wasm_sys_munmap` coalescing) across 100 navigations + 500 scrolls + 100 resizes.
-  - **Slim AML+Paint (`alien_browser_slim.wasm`, 3 exports):** `1,093,898 B` (`1.04 MiB`) raw | `432,472 B` (`422 KiB`) gz9.
-  - **Ultra-Slim Binary AML & Security Core (`alien_browser_core.wasm`, 4 exports):** **`547,655 B` (`535 KiB`)** raw | **`226,144 B` (`221 KiB`)** gz9 (**`9.8x` gz / `10.3x` raw smaller than Full**).
-- **Lean Native Mobile (AlienTouch `--release --aot-only --a11y-strict`, `lint-a11y = 0`, 0 VM/reload/tape symbols):**
-  - `app.ambc`: `10,380 B` raw | `5,151 B` gz9.
-  - `app.c` (`--aot-only`): `158,371 B` raw | `15,919 B` gz9 (`40,384 B` compiled with Apple Clang `-O2` (iPhoneOS/iPhoneSimulator SDK)).
-  - Direct Native iOS `arm64` Mach-O (`ios_arm64.o`): **`33,102 B`** raw | **`12,944 B`** gz9 (**`-18.0%` smaller than Apple Clang `-O2`**).
-  - Direct Native Android `AArch64` ELF64 (`android_arm64.o`): `38,320 B` raw | `13,317 B` gz9.
-  - Direct Wasm32 AOT (`app.wasm`): `22,677 B` raw | `7,350 B` gz9.
+  - End-to-end **cold HTTP/3-to-720p-first-pixel**: **`3.27 ms`** (`3,083 us` H3 + `191 us` decode/layout/paint = `3,274 us`).
+- **6 Zero-Import Stripped `wasm32-web` Profiles (`--target wasm32-web -O2 --wasm-strip`, `0` imports each, `gzip -9`):**
+  - **Lean Split Live Web (`alien_browser_web.wasm`, cold boot):** `2,741,889 B` (`2.61 MiB`) raw | `1,081,765 B` (`1.03 MiB`) gz9 (**`-52.5%` cold gz / `-52.6%` raw smaller than Full**; cold boot fetches zero `alien_browser_js.wasm` and zero `alien_browser_media.wasm`; iOS Simulator Mobile Safari localhost smoke run serving `examples/alien_browser/web/` on `http://127.0.0.1` with `?v=13.0`: `36 ms` cold / `15 ms` warm boot, `13 ms` lazy JS boot, `23 ms` render, 0 cold JS & 0 cold media fetches).
+  - **Lazy On-Demand JS (`alien_browser_js.wasm`):** `1,541,450 B` (`1.47 MiB`) raw | `597,899 B` (`584 KiB`) gz9.
+  - **Lazy On-Demand Media (`alien_browser_media.wasm`, PNG/JPEG/GIF/WebP/BMP/SVG + PDF + FLAC/WAV + Zstd):** `2,288,749 B` (`2.18 MiB`) raw | `907,948 B` (`887 KiB`) gz9.
+  - **Unified Full Interactive Real Browser (`alien_browser.wasm`, 46 exports, stateful HiDPI TrueType + media/CSS/forms/find/Reader/ADML v1 WAL/BM25 Omnibox; Merkle sync is a pure library capability in `lib/browser/storage_sync.aln`, not a Full Wasm export):** `5,782,181 B` (`5.51 MiB`) raw | `2,275,557 B` (`2.17 MiB`) gz9 + `51 KiB` gz SIL OFL 1.1 subsetted TTFs (`sans`, `bold`, `mono`); `8.5 ms` cold 3-TTF boot (`10.75 MB` RAM); `1600x1000` 2x Retina scroll **`0.8-3.0 ms`**; **0.00 MB** drift (`48.69 MB` peak with `rt_wasm_sys_munmap` coalescing) across 100 navigations + 500 scrolls + 100 resizes.
+  - **Slim AML+Paint (`alien_browser_slim.wasm`, 3 exports):** `1,079,858 B` (`1.03 MiB`) raw | `428,895 B` (`419 KiB`) gz9.
+  - **Ultra-Slim Binary AML & Security Core (`alien_browser_core.wasm`, 4 exports):** **`538,051 B` (`525 KiB`)** raw | **`223,917 B` (`219 KiB`)** gz9 (**`10.2x` gz / `10.7x` raw smaller than Full**).
+- **Lean Native Mobile (Wave 19E, `examples/alien_browser/mobile/`, AlienTouch `--release --aot-only --a11y-strict`, `lint-a11y = 0`, 0 VM/reload/tape symbols):**
+  - `app.ambc`: `11,283 B` raw | `5,576 B` gz9.
+  - `app.c` (`--aot-only`): `172,259 B` raw | `17,180 B` gz9 (`45,528 B` compiled with Apple Clang `-O2` (iPhoneOS/iPhoneSimulator SDK)).
+  - Direct Native iOS `arm64` Mach-O (`ios-arm64.o`): **`34,514 B`** raw | **`13,587 B`** gz9 (**`-24.2%` smaller than Apple Clang `-O2`**).
+  - Direct Native Android `AArch64` ELF64 (`android-arm64.o`): `40,128 B` raw | `14,102 B` gz9.
+  - Direct Wasm32 AOT (`app.aot.wasm`): `21,639 B` raw | `7,351 B` gz9.
 
 ## 4. Verification & Reproducing
 
-- **Formal proofs:** **444 public Lean 4.36.0 `0 sorry` theorems** (`48` extracted from `lib/browser/verify_sec.aln` + `396` audited in `lib/browser/verify_sec_theorems.lean`).
-- **Testing:** **731/731** adversarial security assertions (verified under both `-O2` and `-O1 --check-contracts`), **66/66** real-world offline corpus pages, **7,000,000** (7.0M) hostile + differential fuzz trials (including 500,000 V12 trials: 499k verified-contract differential trials + targeted hostile `@media`/Find/WebStorage/header-smuggling trials), **17/17** V12 unified verification gates (`./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln`).
+- **Formal proofs:** **490 public / 511 total Lean 4.36.0 `0 sorry` theorems** (`52` extracted from `lib/browser/verify_sec.aln` + `438` public / `459` total audited in `lib/browser/verify_sec_theorems.lean`).
+- **Testing:** **816/816** adversarial security assertions (verified under both `-O2` and `-O1 --check-contracts`), **74** offline corpus pages (authored V13 fixtures alongside real-world captures), **7,500,000** (7.5M) hostile + differential fuzz trials (including 500,000 V13 trials: 499k verified-contract differential trials + targeted hostile `@media`/Find/WebStorage/header-smuggling trials), **18/18** V13 unified verification gates (`./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln`).
 
 ```sh
 build/alien --lib-dir lib -O2 --file bench/browser/run_browser_bench.aln --bin /tmp/ab_bench

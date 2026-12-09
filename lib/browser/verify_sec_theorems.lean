@@ -5846,4 +5846,572 @@ theorem v12_end_to_end_confinement
     omega
   omega
 
+-- ============================================================================
+-- Section 21 (V13): Position/Z-Index Stacking, ADMC v1 Wire Frames,
+-- Deterministic JS Async/Fetch Fuel, CSS Pseudo-Element Recursion Cap,
+-- and 3-Tier Lazy Wasm32 Module Isolation
+-- ============================================================================
+
+/-- Position:absolute and z-index stacking predicate matching `sec-zindex-stack-ok`. -/
+def zindexStackOk (zIndex layerCount absDepth : Int) : Bool :=
+  decide (-100000 ≤ zIndex ∧ zIndex ≤ 100000 ∧
+          0 ≤ layerCount ∧ layerCount ≤ 4096 ∧
+          0 ≤ absDepth ∧ absDepth ≤ 32)
+
+/-- Untrusted CSS `z-index` clamping operator into `[-100000, 100000]`. -/
+def clampZIndex100k (z : Int) : Int :=
+  if z < -100000 then -100000
+  else if z > 100000 then 100000
+  else z
+
+/-- Theorem 397 (Z-Index Stacking Soundness): any admitted stacking configuration satisfies
+    `zIndex in [-100000, 100000]`, `layerCount in [0, 4096]`, and `absDepth in [0, 32]`. -/
+theorem zindex_stack_soundness (zIndex layerCount absDepth : Int)
+    (hok : zindexStackOk zIndex layerCount absDepth = true) :
+    -100000 ≤ zIndex ∧ zIndex ≤ 100000 ∧
+    0 ≤ layerCount ∧ layerCount ≤ 4096 ∧
+    0 ≤ absDepth ∧ absDepth ≤ 32 := by
+  unfold zindexStackOk at hok
+  simp only [decide_eq_true_eq] at hok
+  omega
+
+/-- Theorem 398 (Z-Index Stacking Completeness): any configuration within bounds is admitted. -/
+theorem zindex_stack_completeness (zIndex layerCount absDepth : Int)
+    (hz1 : -100000 ≤ zIndex) (hz2 : zIndex ≤ 100000)
+    (hl1 : 0 ≤ layerCount) (hl2 : layerCount ≤ 4096)
+    (hd1 : 0 ≤ absDepth) (hd2 : absDepth ≤ 32) :
+    zindexStackOk zIndex layerCount absDepth = true := by
+  unfold zindexStackOk
+  simp only [decide_eq_true_eq]
+  omega
+
+/-- Theorem 399 (Z-Index Out-of-Range Denial): `zIndex < -100000` or `zIndex > 100000` fails closed. -/
+theorem zindex_out_of_range_denied (zIndex layerCount absDepth : Int)
+    (hbad : zIndex < -100000 ∨ zIndex > 100000) :
+    zindexStackOk zIndex layerCount absDepth = false := by
+  unfold zindexStackOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 400 (Z-Index Layer & Absolute Depth Overflow Denial): negative counts, `layerCount > 4096`,
+    or `absDepth > 32` fail closed. -/
+theorem zindex_layer_or_depth_overflow_denied (zIndex layerCount absDepth : Int)
+    (hbad : layerCount < 0 ∨ layerCount > 4096 ∨ absDepth < 0 ∨ absDepth > 32) :
+    zindexStackOk zIndex layerCount absDepth = false := by
+  unfold zindexStackOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 401 (Z-Index Stacking Monotonicity): reducing non-negative layer count or absolute
+    nesting depth preserves `zindexStackOk` admission. -/
+theorem zindex_stack_monotone_subset (zIndex l1 l2 d1 d2 : Int)
+    (hl0 : 0 ≤ l1) (hlle : l1 ≤ l2)
+    (hd0 : 0 ≤ d1) (hdle : d1 ≤ d2)
+    (hok : zindexStackOk zIndex l2 d2 = true) :
+    zindexStackOk zIndex l1 d1 = true := by
+  unfold zindexStackOk at *
+  simp only [decide_eq_true_eq] at *
+  omega
+
+/-- Theorem 402 (Z-Index Stacking Exact Boundary Admission & Off-By-1 Rejection): exact extreme
+    boundaries are admitted, while exceeding any bound by 1 fails closed. -/
+theorem zindex_stack_exact_boundary :
+    zindexStackOk (-100000) 0 0 = true ∧
+    zindexStackOk 100000 4096 32 = true ∧
+    zindexStackOk (-100001) 0 0 = false ∧
+    zindexStackOk 100001 4096 32 = false ∧
+    zindexStackOk 0 4097 0 = false ∧
+    zindexStackOk 0 0 33 = false := by
+  unfold zindexStackOk
+  decide
+
+/-- Theorem 403 (Z-Index Clamping Idempotence & Range): `clampZIndex100k` is idempotent on all
+    integers and always maps into `[-100000, 100000]`. -/
+theorem clamp_zindex_idempotent (z : Int) :
+    clampZIndex100k (clampZIndex100k z) = clampZIndex100k z ∧
+    -100000 ≤ clampZIndex100k z ∧ clampZIndex100k z ≤ 100000 := by
+  unfold clampZIndex100k
+  by_cases h1 : z < -100000
+  · simp [h1]
+  · by_cases h2 : z > 100000
+    · simp [h1, h2]
+    · simp [h1, h2]
+      omega
+
+/-- Theorem 404 (Clamped Z-Index Always Admitted): clamping any untrusted `zIndex` with valid
+    `layerCount in [0, 4096]` and `absDepth in [0, 32]` always satisfies `zindexStackOk`. -/
+theorem clamp_zindex_always_admitted (z layerCount absDepth : Int)
+    (hl1 : 0 ≤ layerCount) (hl2 : layerCount ≤ 4096)
+    (hd1 : 0 ≤ absDepth) (hd2 : absDepth ≤ 32) :
+    zindexStackOk (clampZIndex100k z) layerCount absDepth = true := by
+  have hc := clamp_zindex_idempotent z
+  unfold zindexStackOk
+  simp only [decide_eq_true_eq]
+  omega
+
+/-- ADMC v1 symmetric wire frame guard matching `sec-admc-wire-ok`. -/
+def admcWireOk (frameBytes rowCount fpCount hasMagic : Int) : Bool :=
+  decide (hasMagic = 1 ∧
+          64 ≤ frameBytes ∧ frameBytes ≤ 262144 ∧
+          0 ≤ rowCount ∧ rowCount ≤ 4096 ∧
+          0 ≤ fpCount ∧ fpCount ≤ 4096)
+
+/-- Theorem 405 (ADMC v1 Wire Frame Soundness): any admitted ADMC frame has valid magic prefix,
+    size in `[64, 262144]`, row count in `[0, 4096]`, and fingerprint count in `[0, 4096]`. -/
+theorem admc_wire_soundness (frameBytes rowCount fpCount hasMagic : Int)
+    (hok : admcWireOk frameBytes rowCount fpCount hasMagic = true) :
+    hasMagic = 1 ∧ 64 ≤ frameBytes ∧ frameBytes ≤ 262144 ∧
+    0 ≤ rowCount ∧ rowCount ≤ 4096 ∧ 0 ≤ fpCount ∧ fpCount ≤ 4096 := by
+  unfold admcWireOk at hok
+  simp only [decide_eq_true_eq] at hok
+  omega
+
+/-- Theorem 406 (ADMC v1 Wire Frame Completeness): any frame satisfying magic and all bounds is admitted. -/
+theorem admc_wire_completeness (frameBytes rowCount fpCount hasMagic : Int)
+    (hm : hasMagic = 1)
+    (hb1 : 64 ≤ frameBytes) (hb2 : frameBytes ≤ 262144)
+    (hr1 : 0 ≤ rowCount) (hr2 : rowCount ≤ 4096)
+    (hf1 : 0 ≤ fpCount) (hf2 : fpCount ≤ 4096) :
+    admcWireOk frameBytes rowCount fpCount hasMagic = true := by
+  unfold admcWireOk
+  simp only [decide_eq_true_eq]
+  omega
+
+/-- Theorem 407 (ADMC v1 Magic Prefix Fail-Closed Rejection): any frame with `hasMagic != 1`
+    fails closed regardless of byte size or row counts. -/
+theorem admc_wire_missing_magic_denied (frameBytes rowCount fpCount hasMagic : Int)
+    (hnomagic : hasMagic ≠ 1) :
+    admcWireOk frameBytes rowCount fpCount hasMagic = false := by
+  unfold admcWireOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 408 (ADMC v1 Wire Frame Size Bounds Denial): truncated frames (`< 64` bytes) or
+    oversized frames (`> 262144` bytes) fail closed. -/
+theorem admc_wire_frame_size_out_of_range_denied (frameBytes rowCount fpCount hasMagic : Int)
+    (hbad : frameBytes < 64 ∨ frameBytes > 262144) :
+    admcWireOk frameBytes rowCount fpCount hasMagic = false := by
+  unfold admcWireOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 409 (ADMC v1 Row & Fingerprint Ceiling Denial): negative counts, `rowCount > 4096`,
+    or `fpCount > 4096` fail closed. -/
+theorem admc_wire_row_or_fp_overflow_denied (frameBytes rowCount fpCount hasMagic : Int)
+    (hbad : rowCount < 0 ∨ rowCount > 4096 ∨ fpCount < 0 ∨ fpCount > 4096) :
+    admcWireOk frameBytes rowCount fpCount hasMagic = false := by
+  unfold admcWireOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 410 (ADMC v1 Symmetric Wire Monotonicity & Exact Boundaries): shrinking a valid
+    frame down to the 64-byte header floor preserves admission, and exact off-by-1 boundary checks hold. -/
+theorem admc_wire_monotone_and_boundary (b1 b2 r1 r2 f1 f2 hasMagic : Int)
+    (hb0 : 64 ≤ b1) (hble : b1 ≤ b2)
+    (hr0 : 0 ≤ r1) (hrle : r1 ≤ r2)
+    (hf0 : 0 ≤ f1) (hfle : f1 ≤ f2)
+    (hok : admcWireOk b2 r2 f2 hasMagic = true) :
+    admcWireOk b1 r1 f1 hasMagic = true ∧
+    admcWireOk 64 0 0 1 = true ∧
+    admcWireOk 262144 4096 4096 1 = true ∧
+    admcWireOk 63 0 0 1 = false ∧
+    admcWireOk 262145 4096 4096 1 = false ∧
+    admcWireOk 64 4097 0 1 = false ∧
+    admcWireOk 64 0 4097 1 = false ∧
+    admcWireOk 64 0 0 0 = false := by
+  unfold admcWireOk at *
+  simp only [decide_eq_true_eq] at hok
+  refine ⟨?_, by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
+  simp only [decide_eq_true_eq]
+  omega
+
+/-- Deterministic JS async timer/microtask/fetch guard matching `sec-js-async-fetch-ok`. -/
+def jsAsyncFetchOk (timers microtasks pendingFetches cspOk : Int) : Bool :=
+  decide (cspOk = 1 ∧
+          0 ≤ timers ∧ timers ≤ 32 ∧
+          0 ≤ microtasks ∧ microtasks ≤ 64 ∧
+          0 ≤ pendingFetches ∧ pendingFetches ≤ 8)
+
+/-- Total deterministic JS event-loop dispatch work over `ticks` ticks. -/
+def jsEventLoopStepFuel (timers microtasks ticks : Int) : Int :=
+  ticks * (timers + microtasks)
+
+/-- Theorem 411 (JS Async/Fetch Soundness): any admitted async state has `cspOk = 1`,
+    `timers <= 32`, `microtasks <= 64`, and `pendingFetches <= 8`. -/
+theorem js_async_fetch_soundness (timers microtasks pendingFetches cspOk : Int)
+    (hok : jsAsyncFetchOk timers microtasks pendingFetches cspOk = true) :
+    cspOk = 1 ∧ 0 ≤ timers ∧ timers ≤ 32 ∧
+    0 ≤ microtasks ∧ microtasks ≤ 64 ∧
+    0 ≤ pendingFetches ∧ pendingFetches ≤ 8 := by
+  unfold jsAsyncFetchOk at hok
+  simp only [decide_eq_true_eq] at hok
+  omega
+
+/-- Theorem 412 (JS Async/Fetch Completeness): any state with `cspOk = 1` and queues within
+    bounds is admitted. -/
+theorem js_async_fetch_completeness (timers microtasks pendingFetches cspOk : Int)
+    (hc : cspOk = 1)
+    (ht1 : 0 ≤ timers) (ht2 : timers ≤ 32)
+    (hm1 : 0 ≤ microtasks) (hm2 : microtasks ≤ 64)
+    (hf1 : 0 ≤ pendingFetches) (hf2 : pendingFetches ≤ 8) :
+    jsAsyncFetchOk timers microtasks pendingFetches cspOk = true := by
+  unfold jsAsyncFetchOk
+  simp only [decide_eq_true_eq]
+  omega
+
+/-- Theorem 413 (JS Async/Fetch CSP Fail-Closed Denial): whenever `cspOk != 1`, async fetch
+    admission fails closed. -/
+theorem js_async_fetch_csp_denied (timers microtasks pendingFetches cspOk : Int)
+    (hnocsp : cspOk ≠ 1) :
+    jsAsyncFetchOk timers microtasks pendingFetches cspOk = false := by
+  unfold jsAsyncFetchOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 414 (JS Async/Fetch Queue Overflow Denial): negative counts or exceeding `32` timers,
+    `64` microtasks, or `8` pending fetches fails closed. -/
+theorem js_async_fetch_queue_overflow_denied (timers microtasks pendingFetches cspOk : Int)
+    (hbad : timers < 0 ∨ timers > 32 ∨ microtasks < 0 ∨ microtasks > 64 ∨
+            pendingFetches < 0 ∨ pendingFetches > 8) :
+    jsAsyncFetchOk timers microtasks pendingFetches cspOk = false := by
+  unfold jsAsyncFetchOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 415 (JS Async/Fetch Monotonic Queue Drain): draining timers, microtasks, or pending
+    fetches while remaining non-negative preserves `jsAsyncFetchOk`. -/
+theorem js_async_fetch_monotone_subset (t1 t2 m1 m2 f1 f2 cspOk : Int)
+    (ht0 : 0 ≤ t1) (htle : t1 ≤ t2)
+    (hm0 : 0 ≤ m1) (hmle : m1 ≤ m2)
+    (hf0 : 0 ≤ f1) (hfle : f1 ≤ f2)
+    (hok : jsAsyncFetchOk t2 m2 f2 cspOk = true) :
+    jsAsyncFetchOk t1 m1 f1 cspOk = true := by
+  unfold jsAsyncFetchOk at *
+  simp only [decide_eq_true_eq] at *
+  omega
+
+/-- Theorem 416 (JS Async/Fetch Exact Boundary Admission & +1 Rejection): exact `(32, 64, 8, 1)`
+    is admitted, while exceeding any ceiling by 1 or clearing CSP fails closed. -/
+theorem js_async_fetch_exact_boundary :
+    jsAsyncFetchOk 32 64 8 1 = true ∧
+    jsAsyncFetchOk 0 0 0 1 = true ∧
+    jsAsyncFetchOk 33 64 8 1 = false ∧
+    jsAsyncFetchOk 32 65 8 1 = false ∧
+    jsAsyncFetchOk 32 64 9 1 = false ∧
+    jsAsyncFetchOk 32 64 8 0 = false := by
+  unfold jsAsyncFetchOk
+  decide
+
+/-- Theorem 417 (Deterministic JS Timer/Microtask Fuel Termination Bound): when `jsAsyncFetchOk`
+    holds and event-loop ticks are capped at `ticks <= 8`, total scheduled dispatch fuel is
+    strictly bounded in `[0, 768]`. -/
+theorem js_event_loop_fuel_termination_bound (timers microtasks pendingFetches cspOk ticks : Int)
+    (hok : jsAsyncFetchOk timers microtasks pendingFetches cspOk = true)
+    (htk0 : 0 ≤ ticks) (htk8 : ticks ≤ 8) :
+    0 ≤ jsEventLoopStepFuel timers microtasks ticks ∧
+    jsEventLoopStepFuel timers microtasks ticks ≤ 768 := by
+  have hs := js_async_fetch_soundness timers microtasks pendingFetches cspOk hok
+  unfold jsEventLoopStepFuel
+  have hsum_lo : 0 ≤ timers + microtasks := by omega
+  have hsum_hi : timers + microtasks ≤ 96 := by omega
+  constructor
+  · exact Int.mul_nonneg htk0 hsum_lo
+  · have h1 : ticks * (timers + microtasks) ≤ ticks * 96 :=
+      Int.mul_le_mul_of_nonneg_left hsum_hi htk0
+    have h2 : ticks * 96 ≤ 8 * 96 := by omega
+    omega
+
+/-- Theorem 418 (JS Event-Loop Tick Variant Strict Decrease): each positive tick strictly
+    decreases remaining ticks and total fuel whenever `timers + microtasks > 0`. -/
+theorem js_event_loop_single_tick_strict_decrease (timers microtasks ticks : Int)
+    (hwork : 0 < timers + microtasks) :
+    ticks - 1 < ticks ∧
+    jsEventLoopStepFuel timers microtasks (ticks - 1) <
+      jsEventLoopStepFuel timers microtasks ticks := by
+  unfold jsEventLoopStepFuel
+  constructor
+  · omega
+  · have hsub : (ticks - 1) * (timers + microtasks) =
+        ticks * (timers + microtasks) - (timers + microtasks) := by
+      rw [Int.sub_mul, Int.one_mul]
+    omega
+
+/-- CSS selector and pseudo-element anti-DoS predicate matching `sec-css-sel-pseudo-ok`. -/
+def cssSelPseudoOk (selTokens compoundCnt pseudoLen pseudoDepth : Int) : Bool :=
+  decide (0 ≤ selTokens ∧ selTokens ≤ 128 ∧
+          0 ≤ compoundCnt ∧ compoundCnt ≤ 64 ∧
+          0 ≤ pseudoLen ∧ pseudoLen ≤ 256 ∧
+          0 ≤ pseudoDepth ∧ pseudoDepth ≤ 1)
+
+/-- Pseudo-element expansion depth step (`::before` -> `::before::before`). -/
+def cssPseudoExpandDepth (baseDepth : Int) : Int :=
+  baseDepth + 1
+
+/-- Theorem 419 (CSS Selector & Pseudo-Element Soundness): any admitted selector satisfies
+    `selTokens <= 128`, `compoundCnt <= 64`, `pseudoLen <= 256`, and `pseudoDepth <= 1`. -/
+theorem css_sel_pseudo_soundness (selTokens compoundCnt pseudoLen pseudoDepth : Int)
+    (hok : cssSelPseudoOk selTokens compoundCnt pseudoLen pseudoDepth = true) :
+    0 ≤ selTokens ∧ selTokens ≤ 128 ∧
+    0 ≤ compoundCnt ∧ compoundCnt ≤ 64 ∧
+    0 ≤ pseudoLen ∧ pseudoLen ≤ 256 ∧
+    0 ≤ pseudoDepth ∧ pseudoDepth ≤ 1 := by
+  unfold cssSelPseudoOk at hok
+  simp only [decide_eq_true_eq] at hok
+  omega
+
+/-- Theorem 420 (CSS Selector & Pseudo-Element Completeness): any selector within all four
+    anti-DoS ceilings is admitted. -/
+theorem css_sel_pseudo_completeness (selTokens compoundCnt pseudoLen pseudoDepth : Int)
+    (ht1 : 0 ≤ selTokens) (ht2 : selTokens ≤ 128)
+    (hc1 : 0 ≤ compoundCnt) (hc2 : compoundCnt ≤ 64)
+    (hl1 : 0 ≤ pseudoLen) (hl2 : pseudoLen ≤ 256)
+    (hd1 : 0 ≤ pseudoDepth) (hd2 : pseudoDepth ≤ 1) :
+    cssSelPseudoOk selTokens compoundCnt pseudoLen pseudoDepth = true := by
+  unfold cssSelPseudoOk
+  simp only [decide_eq_true_eq]
+  omega
+
+/-- Theorem 421 (CSS Selector Token/Compound/Content Overflow Denial): negative counts or
+    exceeding `128` tokens, `64` compounds, or `256` content bytes fails closed. -/
+theorem css_sel_pseudo_overflow_denied (selTokens compoundCnt pseudoLen pseudoDepth : Int)
+    (hbad : selTokens < 0 ∨ selTokens > 128 ∨ compoundCnt < 0 ∨ compoundCnt > 64 ∨
+            pseudoLen < 0 ∨ pseudoLen > 256) :
+    cssSelPseudoOk selTokens compoundCnt pseudoLen pseudoDepth = false := by
+  unfold cssSelPseudoOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 422 (CSS Pseudo-Element Recursion Impossible): any nested pseudo-element expansion
+    from `baseDepth >= 1` (such as `::before::before` at depth `2`) fails closed unconditionally. -/
+theorem css_sel_pseudo_nested_expansion_impossible (selTokens compoundCnt pseudoLen baseDepth : Int)
+    (hbase : 1 ≤ baseDepth) :
+    cssSelPseudoOk selTokens compoundCnt pseudoLen (cssPseudoExpandDepth baseDepth) = false := by
+  unfold cssSelPseudoOk cssPseudoExpandDepth
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 423 (CSS Selector & Pseudo-Element Monotonicity): simplifying a selector (fewer
+    tokens, compounds, pseudo content bytes, or pseudo depth) preserves admission. -/
+theorem css_sel_pseudo_monotone_subset (t1 t2 c1 c2 l1 l2 d1 d2 : Int)
+    (ht0 : 0 ≤ t1) (htle : t1 ≤ t2)
+    (hc0 : 0 ≤ c1) (hcle : c1 ≤ c2)
+    (hl0 : 0 ≤ l1) (hlle : l1 ≤ l2)
+    (hd0 : 0 ≤ d1) (hdle : d1 ≤ d2)
+    (hok : cssSelPseudoOk t2 c2 l2 d2 = true) :
+    cssSelPseudoOk t1 c1 l1 d1 = true := by
+  unfold cssSelPseudoOk at *
+  simp only [decide_eq_true_eq] at *
+  omega
+
+/-- Theorem 424 (CSS Selector & Pseudo-Element Exact Boundary Admission & +1 Rejection):
+    exact `(128, 64, 256, 1)` is admitted, while exceeding any bound by 1 fails closed. -/
+theorem css_sel_pseudo_exact_boundary :
+    cssSelPseudoOk 128 64 256 1 = true ∧
+    cssSelPseudoOk 0 0 0 0 = true ∧
+    cssSelPseudoOk 129 64 256 1 = false ∧
+    cssSelPseudoOk 128 65 256 1 = false ∧
+    cssSelPseudoOk 128 64 257 1 = false ∧
+    cssSelPseudoOk 128 64 256 2 = false := by
+  unfold cssSelPseudoOk
+  decide
+
+/-- Theorem 425 (CSS Pseudo-Element Depth Dichotomy): every admitted selector has either no
+    pseudo-element (`pseudoDepth = 0`) or a single non-nested pseudo-element (`pseudoDepth = 1`). -/
+theorem css_sel_pseudo_depth_dichotomy (selTokens compoundCnt pseudoLen pseudoDepth : Int)
+    (hok : cssSelPseudoOk selTokens compoundCnt pseudoLen pseudoDepth = true) :
+    pseudoDepth = 0 ∨ pseudoDepth = 1 := by
+  have hs := css_sel_pseudo_soundness selTokens compoundCnt pseudoLen pseudoDepth hok
+  omega
+
+/-- Abstract Lean decision model for 3-tier lazy Wasm32 module isolation:
+    `tier = 0` (`web` cold core: 0 JS imports, 0 media imports),
+    `tier = 1` (`js` lazy tier: 0 media imports),
+    `tier = 2` (`media` lazy tier), and 0 ambient host imports across all tiers.
+    Theorems over `wasmTierIsolationOk` are abstract model properties paired with
+    Gate 6 compiled Wasm32 zero-import checks and Gate 18 source-import hygiene. -/
+def wasmTierIsolationOk (tier jsImports mediaImports ambientHostImports : Int) : Bool :=
+  decide (0 ≤ tier ∧ tier ≤ 2 ∧
+          ambientHostImports = 0 ∧
+          0 ≤ jsImports ∧ 0 ≤ mediaImports ∧
+          (tier ≠ 0 ∨ (jsImports = 0 ∧ mediaImports = 0)) ∧
+          (tier ≠ 1 ∨ mediaImports = 0))
+
+/-- Theorem 426 (Wasm32 Cold `web` Profile Isolation): any admitted cold `web` (`tier = 0`)
+    module has strictly zero JS imports, zero media imports, and zero ambient host imports. -/
+theorem wasm_tier_web_cold_zero_js_media (jsImports mediaImports ambientHostImports : Int)
+    (hok : wasmTierIsolationOk 0 jsImports mediaImports ambientHostImports = true) :
+    jsImports = 0 ∧ mediaImports = 0 ∧ ambientHostImports = 0 := by
+  unfold wasmTierIsolationOk at hok
+  simp only [decide_eq_true_eq] at hok
+  omega
+
+/-- Theorem 427 (Wasm32 Lazy `js` Profile Isolation): any admitted `js` (`tier = 1`) module has
+    strictly zero raster/media imports and zero ambient host imports. -/
+theorem wasm_tier_js_zero_media (jsImports mediaImports ambientHostImports : Int)
+    (hok : wasmTierIsolationOk 1 jsImports mediaImports ambientHostImports = true) :
+    mediaImports = 0 ∧ ambientHostImports = 0 := by
+  unfold wasmTierIsolationOk at hok
+  simp only [decide_eq_true_eq] at hok
+  omega
+
+/-- Theorem 428 (Wasm32 Zero Ambient Host Imports): every admitted profile has zero ambient host
+    imports, and any non-zero ambient host import fails closed across all tiers. -/
+theorem wasm_tier_all_zero_ambient_host (tier jsImports mediaImports ambientHostImports : Int) :
+    (wasmTierIsolationOk tier jsImports mediaImports ambientHostImports = true →
+      ambientHostImports = 0) ∧
+    (ambientHostImports ≠ 0 →
+      wasmTierIsolationOk tier jsImports mediaImports ambientHostImports = false) := by
+  unfold wasmTierIsolationOk
+  constructor
+  · intro hok
+    simp only [decide_eq_true_eq] at hok
+    omega
+  · intro hne
+    simp only [decide_eq_false_iff_not]
+    omega
+
+/-- Theorem 429 (Wasm32 Cold `web` Profile Rejects JS or Media): importing any JS or media
+    capability into the cold `web` (`tier = 0`) bundle fails closed. -/
+theorem wasm_tier_web_rejects_js_or_media (jsImports mediaImports ambientHostImports : Int)
+    (hbad : jsImports > 0 ∨ mediaImports > 0) :
+    wasmTierIsolationOk 0 jsImports mediaImports ambientHostImports = false := by
+  unfold wasmTierIsolationOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 430 (Wasm32 `js` Profile Rejects Media): importing any raster/media capability into
+    the `js` (`tier = 1`) bundle fails closed. -/
+theorem wasm_tier_js_rejects_media (jsImports mediaImports ambientHostImports : Int)
+    (hbad : mediaImports > 0) :
+    wasmTierIsolationOk 1 jsImports mediaImports ambientHostImports = false := by
+  unfold wasmTierIsolationOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 431 (Wasm32 Tier Lattice Monotonicity & Unknown Tier Denial): any module valid at
+    `tier = 0` is valid at `tier = 1`, any module valid at `tier = 1` is valid at `tier = 2`,
+    and any out-of-range tier fails closed. -/
+theorem wasm_tier_monotone_upgrade (tier jsImports mediaImports ambientHostImports : Int) :
+    (wasmTierIsolationOk 0 jsImports mediaImports ambientHostImports = true →
+      wasmTierIsolationOk 1 jsImports mediaImports ambientHostImports = true) ∧
+    (wasmTierIsolationOk 1 jsImports mediaImports ambientHostImports = true →
+      wasmTierIsolationOk 2 jsImports mediaImports ambientHostImports = true) ∧
+    ((tier < 0 ∨ tier > 2) →
+      wasmTierIsolationOk tier jsImports mediaImports ambientHostImports = false) := by
+  unfold wasmTierIsolationOk
+  refine ⟨?_, ?_, ?_⟩
+  · intro h0
+    simp only [decide_eq_true_eq] at *
+    omega
+  · intro h1
+    simp only [decide_eq_true_eq] at *
+    omega
+  · intro hbad
+    simp only [decide_eq_false_iff_not]
+    omega
+
+/-- Theorem 432 (V13 ADMC v1 + Merkle Replica Sync Abstract Model Composition): abstract
+    model-composition theorem over the `admcWireOk` and `syncReplicaOk` Lean decision models.
+    When both admit a shared wire message, magic prefix and peer confirmation both hold with
+    exact `[64, 262144]` byte bounds and `<= 4096` rows/fingerprints (paired with Gate 6 Wasm
+    import checks and Gate 18 source-import hygiene for concrete builds). -/
+theorem v13_admc_sync_composition (msgBytes rows fpCount hasMagic peers isConfirmed : Int)
+    (ha : admcWireOk msgBytes rows fpCount hasMagic = true)
+    (hs : syncReplicaOk peers rows msgBytes isConfirmed = true) :
+    hasMagic = 1 ∧ isConfirmed = 1 ∧
+    64 ≤ msgBytes ∧ msgBytes ≤ 262144 ∧
+    0 ≤ rows ∧ rows ≤ 4096 ∧
+    0 ≤ fpCount ∧ fpCount ≤ 4096 ∧
+    0 ≤ peers ∧ peers ≤ 4 := by
+  have h1 := admc_wire_soundness msgBytes rows fpCount hasMagic ha
+  unfold syncReplicaOk at hs
+  simp only [decide_eq_true_eq] at hs
+  omega
+
+/-- Theorem 433 (V13 Layout Z-Index + CSS Pseudo-Element Abstract Model Composition): abstract
+    model-composition theorem over the `zindexStackOk` and `cssSelPseudoOk` Lean decision models.
+    When both pass, stacking stays bounded (`zIndex in [-100000, 100000]`,
+    `layerCount <= 4096`, `absDepth <= 32`) and pseudo-elements cannot nest (`pseudoDepth <= 1`). -/
+theorem v13_layout_css_zindex_composition
+    (zIndex layerCount absDepth selTokens compoundCnt pseudoLen pseudoDepth : Int)
+    (hz : zindexStackOk zIndex layerCount absDepth = true)
+    (hc : cssSelPseudoOk selTokens compoundCnt pseudoLen pseudoDepth = true) :
+    -100000 ≤ zIndex ∧ zIndex ≤ 100000 ∧
+    layerCount ≤ 4096 ∧ absDepth ≤ 32 ∧
+    selTokens ≤ 128 ∧ compoundCnt ≤ 64 ∧ pseudoLen ≤ 256 ∧
+    (pseudoDepth = 0 ∨ pseudoDepth = 1) := by
+  have h1 := zindex_stack_soundness zIndex layerCount absDepth hz
+  have h2 := css_sel_pseudo_soundness selTokens compoundCnt pseudoLen pseudoDepth hc
+  omega
+
+/-- Theorem 434 (V13 End-to-End Browser Confinement Abstract Model Composition): abstract
+    model-composition theorem over the four V13 Lean decision models (`zindexStackOk`,
+    `admcWireOk`, `jsAsyncFetchOk`, `cssSelPseudoOk`) and `wasmTierIsolationOk` (paired with
+    Gate 6 compiled Wasm32 import checks and Gate 18 source-import hygiene). When all five
+    predicates hold simultaneously with `ticks <= 8`, z-index stacking is bounded, ADMC v1 wire
+    frames carry magic and stay within `[64, 262144]`, JS async dispatch fuel is capped at
+    `<= 768` under CSP, CSS pseudo-elements cannot recurse (`<= 1`), and Wasm32 modules carry
+    zero ambient host imports. -/
+theorem v13_end_to_end_confinement
+    (zIndex layerCount absDepth frameBytes rowCount fpCount hasMagic
+     timers microtasks pendingFetches cspOk ticks
+     selTokens compoundCnt pseudoLen pseudoDepth
+     tier jsImports mediaImports ambientHostImports : Int)
+    (hz : zindexStackOk zIndex layerCount absDepth = true)
+    (ha : admcWireOk frameBytes rowCount fpCount hasMagic = true)
+    (hj : jsAsyncFetchOk timers microtasks pendingFetches cspOk = true)
+    (htk0 : 0 ≤ ticks) (htk8 : ticks ≤ 8)
+    (hc : cssSelPseudoOk selTokens compoundCnt pseudoLen pseudoDepth = true)
+    (hw : wasmTierIsolationOk tier jsImports mediaImports ambientHostImports = true) :
+    -100000 ≤ zIndex ∧ zIndex ≤ 100000 ∧ absDepth ≤ 32 ∧
+    hasMagic = 1 ∧ 64 ≤ frameBytes ∧ frameBytes ≤ 262144 ∧
+    cspOk = 1 ∧ jsEventLoopStepFuel timers microtasks ticks ≤ 768 ∧
+    pseudoDepth ≤ 1 ∧ ambientHostImports = 0 := by
+  have h1 := zindex_stack_soundness zIndex layerCount absDepth hz
+  have h2 := admc_wire_soundness frameBytes rowCount fpCount hasMagic ha
+  have h3 := js_async_fetch_soundness timers microtasks pendingFetches cspOk hj
+  have h4 := js_event_loop_fuel_termination_bound timers microtasks pendingFetches cspOk ticks hj htk0 htk8
+  have h5 := css_sel_pseudo_soundness selTokens compoundCnt pseudoLen pseudoDepth hc
+  have h6 := (wasm_tier_all_zero_ambient_host tier jsImports mediaImports ambientHostImports).1 hw
+  omega
+
+/-- Theorem 435 (ADMC v1 Header Floor Prevents Truncated Frames): even with valid magic and zero
+    rows/fingerprints, any wire frame shorter than the 64-byte ADMC v1 header fails closed. -/
+theorem admc_wire_header_floor_prevents_truncation (frameBytes : Int)
+    (hshort : frameBytes < 64) :
+    admcWireOk frameBytes 0 0 1 = false := by
+  unfold admcWireOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 436 (JS Event-Loop Zero-Tick & Idle-Queue Zero Fuel): with zero remaining ticks or
+    empty timer/microtask queues, total event-loop dispatch fuel is identically zero. -/
+theorem js_async_fetch_zero_ticks_zero_fuel (timers microtasks ticks : Int) :
+    jsEventLoopStepFuel timers microtasks 0 = 0 ∧
+    jsEventLoopStepFuel 0 0 ticks = 0 := by
+  unfold jsEventLoopStepFuel
+  constructor
+  · exact Int.zero_mul (timers + microtasks)
+  · simp
+
+/-- Theorem 437 (Z-Index 100k Clamping Monotonicity): `clampZIndex100k` preserves relative
+    stacking order (`z1 <= z2 -> clampZIndex100k z1 <= clampZIndex100k z2`). -/
+theorem clamp_zindex_100k_monotone (z1 z2 : Int) (hle : z1 ≤ z2) :
+    clampZIndex100k z1 ≤ clampZIndex100k z2 := by
+  unfold clampZIndex100k
+  by_cases h1 : z1 < -100000 <;> by_cases h2 : z1 > 100000 <;>
+    by_cases h3 : z2 < -100000 <;> by_cases h4 : z2 > 100000 <;>
+    simp [h1, h2, h3, h4] <;> omega
+
+/-- Theorem 438 (Wasm32 3-Tier Isolation Exhaustive Partition): every admitted Wasm32 profile
+    belongs to exactly one tier (`0 = web`, `1 = js`, `2 = media`) with its strict import cap. -/
+theorem wasm_tier_isolation_partition (tier jsImports mediaImports ambientHostImports : Int)
+    (hok : wasmTierIsolationOk tier jsImports mediaImports ambientHostImports = true) :
+    (tier = 0 ∧ jsImports = 0 ∧ mediaImports = 0 ∧ ambientHostImports = 0) ∨
+    (tier = 1 ∧ 0 ≤ jsImports ∧ mediaImports = 0 ∧ ambientHostImports = 0) ∨
+    (tier = 2 ∧ 0 ≤ jsImports ∧ 0 ≤ mediaImports ∧ ambientHostImports = 0) := by
+  unfold wasmTierIsolationOk at hok
+  simp only [decide_eq_true_eq] at hok
+  omega
+
 end AlienBrowserSec

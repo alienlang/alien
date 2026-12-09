@@ -712,6 +712,20 @@ body.loading .progress .bar { opacity: 1; transition: width 0.22s ease-out, opac
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.dt-repl {
+  padding: 6px 12px 0;
+}
+.dt-repl input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
 
 /* ---------- small screens: drawers become bottom sheets ---------- */
 @media (max-width: 720px) {
