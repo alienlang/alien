@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 139 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 166 fns, 0 structs | 3 effectful]
 
 #include <any>
 #include <cstddef>
@@ -449,6 +449,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
   else return AlVal(xs);
 }
+inline std::string al_format_sexp(const AlVal&) { return {}; }
 inline std::string al_string_downcase(std::string s) {
   for (char& c : s) { if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32); }
   return s;
@@ -462,6 +463,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   if (pos < 0 || static_cast<std::size_t>(pos) + pat.size() > s.size()) return false;
   return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;
 }
+inline AlVal al_print(const AlVal&) { return nullptr; }
 template <typename C> inline std::string al_bytes_concat(const C& xs) {
   if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {
     std::string out; for (const auto& s : xs) out += al_str(s); return out;
@@ -7431,8 +7433,24 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 [[nodiscard]] AlVal xa_be_wasm_treeable_op_p(auto op) {
   return xa_be_wasm_str_case(
     op,
-    ("l.add"("l.sub", "l.mul", "l.and", "l.or", "l.xor", "l.eq", "l.ne", "l.lt", "l.le", "l.gt", "l.ge", "l.ult", "l.ule", "l.ugt", "l.uge", "l.shl", "l.shr", "l.sar", "l.not", "l.neg", "l.clz", "l.ctz", "l.popcnt", "l.zext", "l.sext", "l.trunc", "l.bitcast", "l.fadd", "l.fsub", "l.fmul", "l.fdiv", "l.fsqrt", "l.cvt.f64.i64", "l.cvt.f32.f64", "l.cvt.f64.f32", "l.tag", "l.addr", "l.fix.word", "l.val.bits", "l.ptr.to.i64", "l.i64.to.ptr", "l.val.from.i64", "h.refine", "l.select", "l.rotr32", "l.alloca", "l.sym.addr"))(true),
+    ("l.add"("l.sub", "l.mul", "l.and", "l.or", "l.xor", "l.eq", "l.ne", "l.lt", "l.le", "l.gt", "l.ge", "l.ult", "l.ule", "l.ugt", "l.uge", "l.shl", "l.shr", "l.sar", "l.not", "l.neg", "l.clz", "l.ctz", "l.popcnt", "l.zext", "l.sext", "l.trunc", "l.bitcast", "l.fadd", "l.fsub", "l.fmul", "l.fdiv", "l.fsqrt", "l.cvt.f64.i64", "l.cvt.f32.f64", "l.cvt.f64.f32", "l.tag", "l.addr", "l.fix.word", "l.val.bits", "l.ptr.to.i64", "l.i64.to.ptr", "l.val.from.i64", "h.refine", "l.select", "l.rotr32", "l.alloca", "l.sym.addr", "v.add", "v.sub", "v.mul", "v.div", "v.sqrt", "v.min", "v.max", "v.and", "v.or", "v.xor", "v.cmpeq", "v.cmpgt"))(true),
     else_(nullptr)
+  );
+}
+
+/// Exclude multi-eval SIMD expansions (`v.mul` on `i8`, `v.min`/`v.max` on `i64`) from expression treeing.
+// local
+[[nodiscard]] AlVal xa_be_wasm_treeable_inst_p(auto op, auto dty) {
+  return al_and(
+    xa_be_wasm_treeable_op_p(op),
+    [&]() -> AlVal {
+      return ((!(al_equal(op, "v.mul") &&
+          al_is_pair(dty) &&
+          al_equal(al_str(al_nth(int64_t{1}, dty)), "i8"))) &&
+        (!((al_equal(op, "v.min") || al_equal(op, "v.max")) &&
+          al_is_pair(dty) &&
+          al_equal(al_str(al_nth(int64_t{1}, dty)), "i64"))));
+    }
   );
 }
 
@@ -7502,7 +7520,9 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     const auto ep1 = al_if(al_truthy(xa_be_wasm_tree_barrier_p(op)), [&]() { return al_fx_add(ep0, int64_t{1}); }, [&]() { return ep0; });
     const auto ds = xa_air_inst_dsts(ins);
     const auto dst1 = [&]() -> AlVal {
-      if (al_is_pair(ds) && al_is_null(al_tail(ds)) && al_truthy(xa_be_wasm_treeable_op_p(op))) {
+      if (al_is_pair(ds) &&
+        al_is_null(al_tail(ds)) &&
+        al_truthy(xa_be_wasm_treeable_inst_p(op, xa_air_v_dst_type(al_head(ds))))) {
         const auto nm = xa_air_v_dst_name(al_head(ds));
         return al_list(
           al_put(al_nth(int64_t{0}, dst), nm, bi),
@@ -8077,6 +8097,14 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         int64_t{126}
       );
     }()),
+    ("v.add"("v.sub", "v.mul", "v.div", "v.min", "v.max", "v.and", "v.or", "v.xor", "v.cmpeq", "v.cmpgt"))([&]() -> AlVal {
+      const auto r = xa_be_wasm_push_vbin(ins, op, fx, mc, acc);
+      return al_list(al_head(r), al_tail(r), int64_t{123});
+    }()),
+    "v.sqrt"([&]() -> AlVal {
+      const auto r = xa_be_wasm_push_vsqrt(ins, fx, mc, acc);
+      return al_list(al_head(r), al_tail(r), int64_t{123});
+    }()),
     else_(xa_be_wasm_push_unary(ins, op, fx, mc, acc))
   );
   return al_cons(xa_be_wasm_conv(al_nth(int64_t{2}, res), want, al_nth(int64_t{0}, res)), al_nth(int64_t{1}, res));
@@ -8286,6 +8314,20 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       nullptr,
       al_list(int64_t{126}, int64_t{127}, int64_t{126}),
       nullptr
+    ),
+    al_list(
+      "__wasm_chk32",
+      al_list("i64"),
+      al_list("i32"),
+      al_list(int64_t{126}),
+      al_list(int64_t{127})
+    ),
+    al_list(
+      "__wasm_chk32_off",
+      al_list("i64", "i64"),
+      al_list("i32"),
+      al_list(int64_t{126}, int64_t{126}),
+      al_list(int64_t{127})
     )
   );
 }
@@ -8592,6 +8634,38 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         op(int64_t{167}),
         mfill(),
         end()
+      )
+    )),
+    "__wasm_chk32"(al_list(
+      nullptr,
+      xa_be_wasm_asm(
+        nullptr,
+        lget(int64_t{0}),
+        i64(int64_t{4096}),
+        op(int64_t{125}),
+        gget(xa_be_wasm_g_lim(int64_t{16})),
+        i64(int64_t{16}),
+        op(int64_t{125}),
+        op(int64_t{86}),
+        trap_if("rt_wasm_oob_trap", mc),
+        lget(int64_t{0}),
+        op(int64_t{167})
+      )
+    )),
+    "__wasm_chk32_off"(al_list(
+      nullptr,
+      xa_be_wasm_asm(
+        nullptr,
+        lget(int64_t{0}),
+        lget(int64_t{1}),
+        op(int64_t{125}),
+        gget(xa_be_wasm_g_lim(int64_t{16})),
+        i64(int64_t{16}),
+        op(int64_t{125}),
+        op(int64_t{86}),
+        trap_if("rt_wasm_oob_trap", mc),
+        lget(int64_t{0}),
+        op(int64_t{167})
       )
     )),
     else_(al_error(al_cat("xa-be-wasm: no stub body for ", nm)))
@@ -8916,5 +8990,646 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       return al_cons(xa_be_wasm_store_ty_o(mty, xa_be_wasm_moff(off), al_head(r1)), al_tail(r1));
     }
   }
+}
+
+/// True when a wide vector instruction `ins` uses only ops Wasm32 SIMD128 can lower after 2x128-bit splitting.
+// local
+[[nodiscard]] AlVal xa_be_wasm_w256_inst_ok_p(auto ins, auto valtbl, auto mc) {
+  const auto op = al_str(xa_air_inst_op(ins));
+  const auto ds = xa_air_inst_dsts(ins);
+  const auto d0 = al_if(al_is_pair(ds), [&]() { return al_head(ds); }, [&]() { return nullptr; });
+  const auto dty = al_if(al_is_null(d0), [&]() { return nullptr; }, [&]() { return xa_air_v_dst_type(d0); });
+  const auto has_w = al_or(
+    xa_be_a64_v_wide_ty_p(dty),
+    [&]() -> AlVal {
+      return xa_be_a64_v_wide_ops_p(xa_air_inst_args(ins), valtbl);
+    }
+  );
+  if (!al_truthy(has_w)) {
+    return true;
+  } else if (al_equal(op, "v.div") || al_equal(op, "v.sqrt")) {
+    return al_and(
+      al_is_pair(dty),
+      [&]() -> AlVal {
+        return xa_be_wasm_vfl_p(al_str(al_nth(int64_t{1}, dty)));
+      }
+    );
+  } else if (al_equal(op, "v.fma")) {
+    if (al_is_pair(dty) && al_truthy(xa_be_wasm_vfl_p(al_str(al_nth(int64_t{1}, dty))))) {
+      return (!(al_is_null(xa_be_wasm_fn_info(
+        xa_be_wasm_fma_helper(al_equal(al_str(al_nth(int64_t{1}, dty)), "f32"), nullptr),
+        mc
+      ))));
+    } else {
+      return true;
+    }
+  } else {
+    return true;
+  }
+}
+
+/// Check Wasm32 SIMD128 lowering support across instructions `i..n-1` of one block.
+// local
+[[nodiscard]] AlVal xa_be_wasm_w256_insts_ok_p(auto insts, auto i, auto n, auto valtbl, auto mc) {
+  if (i >= n) {
+    return true;
+  } else if (al_truthy(xa_be_wasm_w256_inst_ok_p(xa_air_v_inst_at(insts, i), valtbl, mc))) {
+    return xa_be_wasm_w256_insts_ok_p(insts, al_fx_add(i, int64_t{1}), n, valtbl, mc);
+  } else {
+    return nullptr;
+  }
+}
+
+/// Check Wasm32 SIMD128 lowering support across all blocks `b..nb-1` before 2x128-bit legalization.
+// local
+[[nodiscard]] AlVal xa_be_wasm_w256_blks_ok_p(auto blks, auto b, auto nb, auto valtbl, auto mc) {
+  if (b >= nb) {
+    return true;
+  } else {
+    const auto insts = xa_air_blk_insts(xa_air_v_blk_at(blks, b));
+    if (al_truthy(xa_be_wasm_w256_insts_ok_p(insts, int64_t{0}, xa_air_v_ninsts(insts), valtbl, mc))) {
+      return xa_be_wasm_w256_blks_ok_p(blks, al_fx_add(b, int64_t{1}), nb, valtbl, mc);
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Legalize dual-width `lv-avx2` 256-bit arms into 2x128-bit Wasm32 SIMD128 loops via `xa-be-a64-neon-w256-fn`,
+/// failing closed to `xa-air-opt-lv-avx2-strip-fn` on any unsupported op or malformed select.
+[[nodiscard]] AlVal xa_be_wasm_w256_fn(auto fn, auto mc) {
+  if (!al_truthy(xa_air_opt_lv_avx2_p(fn))) {
+    return fn;
+  } else {
+    const auto blks = xa_air_fn_blocks(fn);
+    if (al_truthy(xa_be_wasm_w256_blks_ok_p(
+      blks,
+      int64_t{0},
+      xa_air_v_nblks(blks),
+      xa_air_fn_valtbl(fn),
+      mc
+    ))) {
+      return xa_be_a64_neon_w256_fn(fn);
+    } else {
+      return xa_air_opt_lv_avx2_strip_fn(fn);
+    }
+  }
+}
+
+/// True when operand `op` has an i64-backed Wasm representation suitable for offset+16 matching.
+// local
+[[nodiscard]] AlVal xa_be_wasm_vpair_i64_op_p(auto op, auto lvt) {
+  const auto tg = xa_air_v_op_tag(op);
+  return al_or(
+    al_eq(tg, al_sym("imm-i")),
+    [&]() -> AlVal {
+      return al_and(
+        al_eq(tg, al_sym("var")),
+        [&]() -> AlVal {
+          return [&]() -> AlVal {
+            const auto v = al_get(lvt, xa_air_v_op_arg1(op));
+            return (al_is_null(v) || (v == int64_t{126}));
+          }();
+        }
+      );
+    }
+  );
+}
+
+/// Collect same-block `v = l.add off0 (imm-i 16)` definitions of i64 type into `m` (`v -> off0`).
+// local
+[[nodiscard]] AlVal xa_be_wasm_vpair_blk_add16(auto insts, auto i, auto n, auto lvt, auto m) {
+  if (i >= n) {
+    return m;
+  } else {
+    const auto ins = xa_air_v_inst_at(insts, i);
+    const auto op = al_str(xa_air_inst_op(ins));
+    const auto ds = xa_air_inst_dsts(ins);
+    const auto args = xa_air_inst_args(ins);
+    const auto m1 = [&]() -> AlVal {
+      if (al_equal(op, "l.add") &&
+        al_is_pair(ds) &&
+        al_is_null(al_tail(ds)) &&
+        al_equal(xa_be_wasm_tyname(xa_air_v_dst_type(al_head(ds))), "i64") &&
+        al_is_pair(args) &&
+        al_is_pair(al_tail(args))) {
+        const auto a0 = al_nth(int64_t{0}, args);
+        const auto a1 = al_nth(int64_t{1}, args);
+        const auto dn = xa_air_v_dst_name(al_head(ds));
+        if (al_eq(xa_air_v_op_tag(a1), al_sym("imm-i")) &&
+          (xa_air_v_op_arg1(a1) == int64_t{16}) &&
+          al_truthy(xa_be_wasm_vpair_i64_op_p(a0, lvt))) {
+          return al_put(m, dn, a0);
+        } else if (al_eq(xa_air_v_op_tag(a0), al_sym("imm-i")) &&
+          (xa_air_v_op_arg1(a0) == int64_t{16}) &&
+          al_truthy(xa_be_wasm_vpair_i64_op_p(a1, lvt))) {
+          return al_put(m, dn, a1);
+        } else {
+          return m;
+        }
+      } else {
+        return m;
+      }
+    }();
+    return xa_be_wasm_vpair_blk_add16(insts, al_fx_add(i, int64_t{1}), n, lvt, m1);
+  }
+}
+
+/// True when offset `off1` equals `off0 + 16` via immediate arithmetic or a same-block `add16` definition.
+// local
+[[nodiscard]] AlVal xa_be_wasm_vpair_off16_p(auto off0, auto off1, auto add16) {
+  if (al_eq(xa_air_v_op_tag(off0), al_sym("imm-i")) &&
+    al_eq(xa_air_v_op_tag(off1), al_sym("imm-i"))) {
+    const auto k0 = xa_air_v_op_arg1(off0);
+    const auto k1 = xa_air_v_op_arg1(off1);
+    return ((k0 >= int64_t{-9223372036854775807LL-1}) &&
+      (k0 <= int64_t{9223372036854775791LL}) &&
+      (k1 == (k0 + int64_t{16})));
+  } else if (al_eq(xa_air_v_op_tag(off1), al_sym("var"))) {
+    const auto src = al_get(add16, xa_air_v_op_arg1(off1));
+    return ((!al_is_null(src)) && al_equal(src, off0));
+  } else {
+    return nullptr;
+  }
+}
+
+/// True when consecutive instructions `ins0` and `ins1` form a fusible 2x128-bit `v.load` or `v.store` pair.
+// local
+[[nodiscard]] AlVal xa_be_wasm_vpair_match_p(auto ins0, auto ins1, auto add16, auto valtbl) {
+  const auto op0 = al_str(xa_air_inst_op(ins0));
+  const auto op1 = al_str(xa_air_inst_op(ins1));
+  const auto a0 = xa_air_inst_args(ins0);
+  const auto a1 = xa_air_inst_args(ins1);
+  if (al_equal(op0, "v.load") && al_equal(op1, "v.load")) {
+    const auto d0 = al_head(xa_air_inst_dsts(ins0));
+    const auto d1 = al_head(xa_air_inst_dsts(ins1));
+    return al_and(
+      al_equal(al_nth(int64_t{1}, a0), al_nth(int64_t{1}, a1)),
+      [&]() -> AlVal {
+        return al_and(
+          xa_be_wasm_vpair_off16_p(al_nth(int64_t{2}, a0), al_nth(int64_t{2}, a1), add16),
+          [&]() -> AlVal {
+            return al_and(
+              xa_be_wasm_v128_ty_p(xa_air_v_dst_type(d0)),
+              [&]() -> AlVal {
+                return al_and(
+                  xa_be_wasm_v128_ty_p(xa_air_v_dst_type(d1)),
+                  [&]() -> AlVal {
+                    return (!(al_equal(xa_air_v_dst_name(d0), xa_air_v_dst_name(d1))));
+                  }
+                );
+              }
+            );
+          }
+        );
+      }
+    );
+  } else if (al_equal(op0, "v.store") && al_equal(op1, "v.store")) {
+    return al_and(
+      al_equal(al_nth(int64_t{1}, a0), al_nth(int64_t{1}, a1)),
+      [&]() -> AlVal {
+        return al_and(
+          xa_be_wasm_vpair_off16_p(al_nth(int64_t{2}, a0), al_nth(int64_t{2}, a1), add16),
+          [&]() -> AlVal {
+            return al_and(
+              xa_be_wasm_v128_ty_p(xa_air_v_op_type(al_nth(int64_t{3}, a0), valtbl)),
+              [&]() -> AlVal {
+                return xa_be_wasm_v128_ty_p(xa_air_v_op_type(al_nth(int64_t{3}, a1), valtbl));
+              }
+            );
+          }
+        );
+      }
+    );
+  } else {
+    return nullptr;
+  }
+}
+
+/// Greedily match adjacent 2x128-bit load/store pairs in block `bi`, recording pair positions and fused `add16` uses.
+// local
+[[nodiscard]] AlVal xa_be_wasm_vpair_scan_insts(auto insts, auto i, auto n, auto bi, auto add16, auto valtbl, auto ppos, auto fused) {
+  if (i >= n) {
+    return al_cons(ppos, fused);
+  } else if ((al_fx_add(i, int64_t{1}) < n) &&
+    al_truthy(xa_be_wasm_vpair_match_p(
+      xa_air_v_inst_at(insts, i),
+      xa_air_v_inst_at(insts, al_fx_add(i, int64_t{1})),
+      add16,
+      valtbl
+    ))) {
+    const auto off1 = al_nth(int64_t{2}, xa_air_inst_args(xa_air_v_inst_at(insts, al_fx_add(i, int64_t{1}))));
+    const auto v1 = al_if(al_eq(xa_air_v_op_tag(off1), al_sym("var")), [&]() { return xa_air_v_op_arg1(off1); }, [&]() { return nullptr; });
+    const auto fused1 = [&]() -> AlVal {
+      if ((!al_is_null(v1)) && (!(al_is_null(al_get(add16, v1))))) {
+        const auto c = al_get(fused, v1);
+        return al_put(fused, v1, al_if(al_is_null(c), [&]() { return int64_t{1}; }, [&]() { return al_fx_add(c, int64_t{1}); }));
+      } else {
+        return fused;
+      }
+    }();
+    return xa_be_wasm_vpair_scan_insts(
+      insts,
+      al_fx_add(i, int64_t{2}),
+      n,
+      bi,
+      add16,
+      valtbl,
+      al_put(ppos, al_fx_add(al_fx_mul(bi, int64_t{4294967296LL}), i), true),
+      fused1
+    );
+  } else {
+    return xa_be_wasm_vpair_scan_insts(
+      insts,
+      al_fx_add(i, int64_t{1}),
+      n,
+      bi,
+      add16,
+      valtbl,
+      ppos,
+      fused
+    );
+  }
+}
+
+/// Scan all blocks `bi..nb-1` for paired 2x128-bit accesses, accumulating `(ppos . fused)`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_vpair_scan_blks(auto blks, auto bi, auto nb, auto lvt, auto valtbl, auto ppos, auto fused) {
+  if (bi >= nb) {
+    return al_cons(ppos, fused);
+  } else {
+    const auto insts = xa_air_blk_insts(xa_air_v_blk_at(blks, bi));
+    const auto n = xa_air_v_ninsts(insts);
+    const auto add16 = xa_be_wasm_vpair_blk_add16(insts, int64_t{0}, n, lvt, AlMap{});
+    const auto r = xa_be_wasm_vpair_scan_insts(insts, int64_t{0}, n, bi, add16, valtbl, ppos, fused);
+    return xa_be_wasm_vpair_scan_blks(
+      blks,
+      al_fx_add(bi, int64_t{1}),
+      nb,
+      lvt,
+      valtbl,
+      al_head(r),
+      al_tail(r)
+    );
+  }
+}
+
+/// Select `add16` variables whose every use across the function was absorbed into paired `offset=16` accesses.
+// local
+[[nodiscard]] AlVal xa_be_wasm_vpair_dead(auto ks, auto fused, auto uses, auto srm, auto slots, auto dead) {
+  if (al_is_null(ks)) {
+    return dead;
+  } else {
+    const auto k = al_head(ks);
+    const auto ok = (al_equal(al_get(fused, k), al_get(uses, k)) &&
+      al_is_null(al_get(srm, k)) &&
+      al_is_null(al_get(slots, k)));
+    return xa_be_wasm_vpair_dead(
+      al_tail(ks),
+      fused,
+      uses,
+      srm,
+      slots,
+      al_if(al_truthy(ok), [&]() { return al_put(dead, k, true); }, [&]() { return dead; })
+    );
+  }
+}
+
+/// Plan paired 2x128-bit `v.load`/`v.store` fusion for a function: returns `(cons pair-positions dead-add16-set)`.
+[[nodiscard]] AlVal xa_be_wasm_vpair_plan(auto blks, auto nb, auto lvt, auto valtbl, auto uses, auto srm, auto slots) {
+  const auto r = xa_be_wasm_vpair_scan_blks(blks, int64_t{0}, nb, lvt, valtbl, AlMap{}, AlMap{});
+  const auto fused = al_tail(r);
+  return al_cons(al_head(r), xa_be_wasm_vpair_dead(al_map_keys(fused), fused, uses, srm, slots, AlMap{}));
+}
+
+/// Check a 32-byte vector access span `[base + off, base + off + 32)` once, folding `1..4080` into memarg offsets.
+// local
+[[nodiscard]] AlVal xa_be_wasm_vmem_addr32(auto base, auto off, auto fx, auto mc, auto acc) {
+  const auto k = al_if(al_eq(xa_air_v_op_tag(off), al_sym("imm-i")), [&]() { return xa_air_v_op_arg1(off); }, [&]() { return int64_t{0}; });
+  const auto ioff = xa_be_wasm_fn_info("__wasm_chk32_off", mc);
+  const auto ichk = xa_be_wasm_fn_info("__wasm_chk32", mc);
+  if ((!al_is_null(ioff)) && (int64_t{1} <= k) && (k <= int64_t{4080})) {
+    const auto r = xa_be_wasm_op(base, int64_t{126}, nullptr, fx, mc, acc);
+    return al_list(
+      xa_obj_wasm_call(
+        al_nth(int64_t{0}, ioff),
+        xa_obj_wasm_i64_const((int64_t{4096} - k), al_head(r))
+      ),
+      al_tail(r),
+      k
+    );
+  } else {
+    const auto r0 = xa_be_wasm_op(base, int64_t{126}, nullptr, fx, mc, acc);
+    const auto r1 = [&]() -> AlVal {
+      if (al_eq(xa_air_v_op_tag(off), al_sym("imm-i")) && (xa_air_v_op_arg1(off) == int64_t{0})) {
+        return r0;
+      } else {
+        const auto r = xa_be_wasm_op(off, int64_t{126}, nullptr, fx, al_tail(r0), al_head(r0));
+        return al_cons(al_cons(int64_t{124}, al_head(r)), al_tail(r));
+      }
+    }();
+    const auto a = al_if((!al_is_null(ichk)), [&]() { return xa_obj_wasm_call(al_nth(int64_t{0}, ichk), al_head(r1)); }, [&]() { return xa_be_wasm_chk_addr(int64_t{32}, fx, al_tail(r1), al_head(r1)); });
+    return al_list(a, al_tail(r1), int64_t{0});
+  }
+}
+
+/// Emit a fused 2x128-bit `v.load` or `v.store` pair sharing one checked i32 pointer and `offset=mo` / `offset=mo+16`.
+[[nodiscard]] AlVal xa_be_wasm_emit_vpair(auto ins0, auto ins1, auto fx, auto mc, auto acc) {
+  const auto op = al_str(xa_air_inst_op(ins0));
+  const auto a0 = xa_air_inst_args(ins0);
+  const auto a1 = xa_air_inst_args(ins1);
+  const auto ti = al_get(fx, "ti");
+  const auto r0 = xa_be_wasm_vmem_addr32(al_nth(int64_t{1}, a0), al_nth(int64_t{2}, a0), fx, mc, acc);
+  const auto mo = al_nth(int64_t{2}, r0);
+  if (al_equal(op, "v.load")) {
+    const auto d0 = xa_air_v_dst_name(al_head(xa_air_inst_dsts(ins0)));
+    const auto d1 = xa_air_v_dst_name(al_head(xa_air_inst_dsts(ins1)));
+    const auto a = [&]() -> AlVal {
+      [[maybe_unused]] const auto _x_th_1 = al_nth(int64_t{0}, r0);
+      [[maybe_unused]] const auto _x_th_2 = xa_obj_wasm_local_tee(ti, _x_th_1);
+      [[maybe_unused]] const auto _x_th_3 = xa_be_wasm_load_ty_o("vec", mo, _x_th_2);
+      [[maybe_unused]] const auto _x_th_4 = xa_be_wasm_set(d0, int64_t{123}, fx, _x_th_3);
+      [[maybe_unused]] const auto _x_th_5 = xa_obj_wasm_local_get(ti, _x_th_4);
+      [[maybe_unused]] const auto _x_th_6 = xa_be_wasm_load_ty_o("vec", al_fx_add(mo, int64_t{16}), _x_th_5);
+      return xa_be_wasm_set(d1, int64_t{123}, fx, _x_th_6);
+    }();
+    return al_cons(a, al_nth(int64_t{1}, r0));
+  } else {
+    const auto r1 = xa_be_wasm_op(
+      al_nth(int64_t{3}, a0),
+      int64_t{123},
+      nullptr,
+      fx,
+      al_nth(int64_t{1}, r0),
+      xa_obj_wasm_local_tee(ti, al_nth(int64_t{0}, r0))
+    );
+    const auto a_st0 = xa_obj_wasm_local_get(ti, xa_be_wasm_store_ty_o("vec", mo, al_head(r1)));
+    const auto r2 = xa_be_wasm_op(al_nth(int64_t{3}, a1), int64_t{123}, nullptr, fx, al_tail(r1), a_st0);
+    return al_cons(xa_be_wasm_store_ty_o("vec", al_fx_add(mo, int64_t{16}), al_head(r2)), al_tail(r2));
+  }
+}
+
+/// True when every predecessor `p` of loop header `h` is either a forward entry `< h` or the loop body `b`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_nloop_preds_ok_p(auto ps, auto h, auto b) {
+  if (al_is_null(ps)) {
+    return true;
+  } else if ((al_head(ps) < h) || (al_head(ps) == b)) {
+    return xa_be_wasm_nloop_preds_ok_p(al_tail(ps), h, b);
+  } else {
+    return nullptr;
+  }
+}
+
+/// Detect consecutive 2-block natural loops `(h, h+1)` eligible for a native reducible Wasm `loop ... br 0 ... end`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_nloops_scan(auto blks, auto bidx, auto preds, auto h, auto nb, auto hdrs, auto bodies) {
+  if (al_fx_add(h, int64_t{1}) >= nb) {
+    return al_cons(hdrs, bodies);
+  } else {
+    const auto b = al_fx_add(h, int64_t{1});
+    const auto bh = xa_air_v_blk_at(blks, h);
+    const auto bb = xa_air_v_blk_at(blks, b);
+    const auto th = xa_air_blk_term(bh);
+    const auto tb = xa_air_blk_term(bb);
+    const auto ok_t = al_and(
+      (!al_is_null(th)),
+      [&]() -> AlVal {
+        return al_and(
+          al_equal(al_str(xa_air_term_op(th)), "br"),
+          [&]() -> AlVal {
+            return al_and(
+              al_is_null(xa_air_blk_params(bb)),
+              [&]() -> AlVal {
+                return al_and(
+                  (!al_is_null(tb)),
+                  [&]() -> AlVal {
+                    return al_and(
+                      al_equal(al_str(xa_air_term_op(tb)), "jump"),
+                      [&]() -> AlVal {
+                        return al_and(
+                          (al_get(bidx, xa_air_v_op_arg1(al_head(xa_air_term_args(tb)))) == h),
+                          [&]() -> AlVal {
+                            return al_and(
+                              al_equal(al_get(preds, b), al_list(h)),
+                              [&]() -> AlVal {
+                                return xa_be_wasm_nloop_preds_ok_p(al_get(preds, h), h, b);
+                              }
+                            );
+                          }
+                        );
+                      }
+                    );
+                  }
+                );
+              }
+            );
+          }
+        );
+      }
+    );
+    if (!al_truthy(ok_t)) {
+      return xa_be_wasm_nloops_scan(blks, bidx, preds, al_fx_add(h, int64_t{1}), nb, hdrs, bodies);
+    } else {
+      const auto targs = xa_air_term_args(th);
+      const auto bt = al_nth(int64_t{1}, targs);
+      const auto bf = al_nth(int64_t{2}, targs);
+      const auto ti = al_get(bidx, xa_air_v_op_arg1(bt));
+      const auto fi = al_get(bidx, xa_air_v_op_arg1(bf));
+      const auto is_t = ((ti == b) && al_is_null(xa_air_v_op_arg2(bt)) && ((fi < h) || (fi > b)));
+      const auto is_f = ((fi == b) && al_is_null(xa_air_v_op_arg2(bf)) && ((ti < h) || (ti > b)));
+      if (al_truthy(is_t) || al_truthy(is_f)) {
+        return xa_be_wasm_nloops_scan(
+          blks,
+          bidx,
+          preds,
+          al_fx_add(h, int64_t{2}),
+          nb,
+          al_put(hdrs, h, al_cons(b, is_t)),
+          al_put(bodies, b, h)
+        );
+      } else {
+        return xa_be_wasm_nloops_scan(blks, bidx, preds, al_fx_add(h, int64_t{1}), nb, hdrs, bodies);
+      }
+    }
+  }
+}
+
+/// Plan native reducible 2-block Wasm loops for a function: returns `(cons hdr-map body-map)`.
+[[nodiscard]] AlVal xa_be_wasm_nloops(auto blks, auto infos, auto bidx, auto nb) {
+  return xa_be_wasm_nloops_scan(
+    blks,
+    bidx,
+    xa_be_wasm_ssync_preds(infos, int64_t{0}, nb, AlMap{}),
+    int64_t{0},
+    nb,
+    AlMap{},
+    AlMap{}
+  );
+}
+
+/// Emit the header branch of a native 2-block loop, exiting out of `loop` (depth +1/+2) and falling through to body `h+1`.
+[[nodiscard]] AlVal xa_be_wasm_emit_nloop_br(auto tm, auto bi, auto fx, auto mc, auto acc) {
+  const auto args = xa_air_term_args(tm);
+  const auto c0 = al_nth(int64_t{0}, args);
+  const auto bt = al_nth(int64_t{1}, args);
+  const auto bf = al_nth(int64_t{2}, args);
+  const auto body_is_t = al_tail(al_get(al_get(fx, "nloop-hdr"), bi));
+  const auto ex = al_if(al_truthy(body_is_t), [&]() { return bf; }, [&]() { return bt; });
+  const auto j = xa_be_wasm_edge_idx(ex, fx);
+  if ((j > bi) && al_is_null(xa_air_v_op_arg2(ex))) {
+    const auto r0 = xa_be_wasm_push_br_cond(c0, body_is_t, fx, mc, acc);
+    return al_cons(xa_be_wasm_brif(ex, bi, int64_t{1}, fx, al_head(r0)), al_tail(r0));
+  } else {
+    const auto r0 = xa_be_wasm_push_br_cond(c0, body_is_t, fx, mc, acc);
+    const auto r1 = xa_be_wasm_edge(
+      ex,
+      bi,
+      int64_t{2},
+      fx,
+      al_tail(r0),
+      xa_obj_wasm_if(int64_t{64}, al_head(r0))
+    );
+    return al_cons(xa_obj_wasm_end(al_head(r1)), al_tail(r1));
+  }
+}
+
+/// Emit the back-edge jump of a native 2-block loop body directly to its enclosing `loop` (`br 0`).
+[[nodiscard]] AlVal xa_be_wasm_emit_nloop_back(auto tm, auto h, auto fx, auto mc, auto acc) {
+  const auto r = xa_be_wasm_edge_copy(al_head(xa_air_term_args(tm)), h, fx, mc, acc);
+  return al_cons(xa_obj_wasm_br(int64_t{0}, al_head(r)), al_tail(r));
+}
+
+/// True when forward Wasm byte list `bs` contains contiguous 4-byte sequence `(b0 b1 b2 b3)`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_bytes_has4_p(auto bs, auto b0, auto b1, auto b2, auto b3) {
+  if (al_is_null(bs) ||
+    al_is_null(al_tail(bs)) ||
+    al_is_null(al_tail(al_tail(bs))) ||
+    al_is_null(al_tail(al_tail(al_tail(bs))))) {
+    return nullptr;
+  } else if (al_equal(al_nth(int64_t{0}, bs), b0) &&
+    al_equal(al_nth(int64_t{1}, bs), b1) &&
+    al_equal(al_nth(int64_t{2}, bs), b2) &&
+    al_equal(al_nth(int64_t{3}, bs), b3)) {
+    return true;
+  } else {
+    return xa_be_wasm_bytes_has4_p(al_tail(bs), b0, b1, b2, b3);
+  }
+}
+
+/// True when forward Wasm byte list `bs` contains contiguous 3-byte sequence `(b0 b1 b2)`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_bytes_has3_p(auto bs, auto b0, auto b1, auto b2) {
+  if (al_is_null(bs) || al_is_null(al_tail(bs)) || al_is_null(al_tail(al_tail(bs)))) {
+    return nullptr;
+  } else if (al_equal(al_nth(int64_t{0}, bs), b0) &&
+    al_equal(al_nth(int64_t{1}, bs), b1) &&
+    al_equal(al_nth(int64_t{2}, bs), b2)) {
+    return true;
+  } else {
+    return xa_be_wasm_bytes_has3_p(al_tail(bs), b0, b1, b2);
+  }
+}
+
+/// Minimal `f32` `v.div` + `v.sqrt` AIR-L module verifying `f32x4.div` (231) and `f32x4.sqrt` (227) emission.
+// local
+[[nodiscard]] AlVal xa_be_wasm_f32_divsqrt_src() {
+  return al_cat("(air-module wasm_f32_ds\n", "  (func f32_ds ((d val ((kind f32-vec))) (a val ((kind f32-vec))) (b val ((kind f32-vec)))) -> (val)\n", "    (attrs (effects read write) loop-opt)\n", "    (block entry ((d val ((kind f32-vec))) (a val ((kind f32-vec))) (b val ((kind f32-vec))))\n", "      (= (va (vec f32 4)) (v.load (type (vec f32 4)) a (i 11)))\n", "      (= (vb (vec f32 4)) (v.load (type (vec f32 4)) b (i 11)))\n", "      (= (vs (vec f32 4)) (v.sqrt va))\n", "      (= (vr (vec f32 4)) (v.div vs vb))\n", "      (v.store (type (vec f32 4)) d (i 11) vr)\n", "      (ret d))))\n");
+}
+
+/// Minimal dual-width `lv-avx2` f64 add map fixture for `xa-be-wasm-w256-selftest`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_w256_st_src() {
+  return al_cat("(air-module wasm_w256\n", "  (func w256_add ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (b val ((kind f64-vec))) (n i64)) -> (val)\n", "    (attrs (effects read write div sync) loop-opt)\n", "    (block entry ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (b val ((kind f64-vec))) (n i64))\n", "      (= (l4 i64) (l.sub n (i 4))) (= (l2 i64) (l.sub n (i 2))) (jump sel))\n", "    (block sel () (attrs lv-avx2) (= (hx b1) (l.cpu.has (sym avx2-fma))) (br hx (h4 (i 0)) (h2 (i 0))))\n", "    (block h4 ((i4 i64)) (attrs loop-header) (= (c4 b1) (l.le i4 l4)) (br c4 b4 vz))\n", "    (block b4 () (= (s4 i64) (l.shl i4 (i 3))) (= (o4 i64) (l.add s4 (i 11)))\n", "      (= (va (vec f64 4)) (v.load (type (vec f64 4)) a o4)) (= (vb (vec f64 4)) (v.load (type (vec f64 4)) b o4))\n", "      (= (vr (vec f64 4)) (v.add va vb)) (v.store (type (vec f64 4)) d o4 vr) (= (n4 i64) (l.add i4 (i 4))) (jump h4 n4))\n", "    (block vz () (v.zeroupper) (jump done i4))\n", "    (block h2 ((i2 i64)) (attrs loop-header) (= (c2 b1) (l.le i2 l2)) (br c2 b2 (done i2)))\n", "    (block b2 () (= (s2 i64) (l.shl i2 (i 3))) (= (o2 i64) (l.add s2 (i 11)))\n", "      (= (va2 (vec f64 2)) (v.load (type (vec f64 2)) a o2)) (= (vb2 (vec f64 2)) (v.load (type (vec f64 2)) b o2))\n", "      (= (vr2 (vec f64 2)) (v.add va2 vb2)) (v.store (type (vec f64 2)) d o2 vr2) (= (n2 i64) (l.add i2 (i 2))) (jump h2 n2))\n", "    (block done ((ix i64)) (ret d))))\n");
+}
+
+/// Mismatched-exit `lv-avx2` fixture (`vz` exits to `done`, `h2` exits to `done2`): must fail closed to 128-bit strip.
+// local
+[[nodiscard]] AlVal xa_be_wasm_w256_bad_src() {
+  return al_cat("(air-module wasm_w256_bad\n", "  (func w256_bad ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (n i64)) -> (val)\n", "    (attrs (effects read write div sync) loop-opt)\n", "    (block entry ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (n i64))\n", "      (= (l4 i64) (l.sub n (i 4))) (= (l2 i64) (l.sub n (i 2))) (jump sel))\n", "    (block sel () (attrs lv-avx2) (= (hx b1) (l.cpu.has (sym avx2-fma))) (br hx (h4 (i 0)) (h2 (i 0))))\n", "    (block h4 ((i4 i64)) (attrs loop-header) (= (c4 b1) (l.le i4 l4)) (br c4 b4 vz))\n", "    (block b4 () (= (s4 i64) (l.shl i4 (i 3))) (= (o4 i64) (l.add s4 (i 11)))\n", "      (= (va (vec f64 4)) (v.load (type (vec f64 4)) a o4)) (v.store (type (vec f64 4)) d o4 va) (= (n4 i64) (l.add i4 (i 4))) (jump h4 n4))\n", "    (block vz () (v.zeroupper) (jump done i4))\n", "    (block h2 ((i2 i64)) (attrs loop-header) (= (c2 b1) (l.le i2 l2)) (br c2 b2 (done2 i2)))\n", "    (block b2 () (= (s2 i64) (l.shl i2 (i 3))) (= (o2 i64) (l.add s2 (i 11)))\n", "      (= (va2 (vec f64 2)) (v.load (type (vec f64 2)) a o2)) (v.store (type (vec f64 2)) d o2 va2) (= (n2 i64) (l.add i2 (i 2))) (jump h2 n2))\n", "    (block done ((ix i64)) (ret d))\n", "    (block done2 ((iy i64)) (ret a))))\n");
+}
+
+/// Unit self-test for Wasm32 2x128-bit SIMD128 legalization, `offset=16` fusion, fail-closed bad-exit, and f32 div/sqrt.
+[[nodiscard]] AlVal xa_be_wasm_w256_selftest() {
+  const auto infos = al_put(al_put(al_put(al_put(AlMap{}, "rt_wasm_oob_trap", sexp(int64_t{0})), "__wasm_chk16", sexp(int64_t{1})), "__wasm_chk32", sexp(int64_t{2})), "__wasm_chk32_off", sexp(int64_t{3}));
+  const auto mc = al_put(al_put(AlMap{}, "nogc", AlMap{}), "fns", infos);
+  const auto pr = xa_air_parse_str(xa_be_wasm_w256_st_src());
+  const auto fn0 = al_if(al_truthy(al_head(pr)), [&]() { return al_head(xa_air_mod_funcs(al_tail(pr))); }, [&]() { return nullptr; });
+  const auto fn1 = al_if(al_is_null(fn0), [&]() { return nullptr; }, [&]() { return xa_be_wasm_w256_fn(fn0, mc); });
+  const auto rec = al_if(al_is_null(fn1), [&]() { return nullptr; }, [&]() { return al_head(xa_be_wasm_compile_fn(fn0, nullptr, nullptr, nullptr, mc)); });
+  const auto body = al_if(al_is_null(rec), [&]() { return nullptr; }, [&]() { return al_reverse(al_nth(int64_t{4}, rec)); });
+  const auto has_ld16 = xa_be_wasm_bytes_has4_p(body, int64_t{253}, int64_t{0}, int64_t{4}, int64_t{16});
+  const auto has_st16 = xa_be_wasm_bytes_has4_p(body, int64_t{253}, int64_t{11}, int64_t{4}, int64_t{16});
+  const auto has_nloop = xa_be_wasm_bytes_has3_p(body, int64_t{12}, int64_t{0}, int64_t{11});
+  const auto bpr = xa_air_parse_str(xa_be_wasm_w256_bad_src());
+  const auto bfn0 = al_if(al_truthy(al_head(bpr)), [&]() { return al_head(xa_air_mod_funcs(al_tail(bpr))); }, [&]() { return nullptr; });
+  const auto bfn1 = al_if(al_is_null(bfn0), [&]() { return nullptr; }, [&]() { return xa_be_wasm_w256_fn(bfn0, mc); });
+  const auto bad_ok = ((!al_is_null(bfn1)) &&
+    (!al_truthy(xa_air_opt_lv_avx2_p(bfn1))) &&
+    al_is_null(al_get(xa_air_fn_blkidx(bfn1), "h4")));
+  const auto dpr = xa_air_parse_str(xa_be_wasm_f32_divsqrt_src());
+  const auto dfn0 = al_if(al_truthy(al_head(dpr)), [&]() { return al_head(xa_air_mod_funcs(al_tail(dpr))); }, [&]() { return nullptr; });
+  const auto drec = al_if(al_is_null(dfn0), [&]() { return nullptr; }, [&]() { return al_head(xa_be_wasm_compile_fn(dfn0, nullptr, nullptr, nullptr, mc)); });
+  const auto dbody = al_if(al_is_null(drec), [&]() { return nullptr; }, [&]() { return al_reverse(al_nth(int64_t{4}, drec)); });
+  const auto has_f32_sqrt = xa_be_wasm_bytes_has3_p(dbody, int64_t{253}, int64_t{227}, int64_t{1});
+  const auto has_f32_div = xa_be_wasm_bytes_has3_p(dbody, int64_t{253}, int64_t{231}, int64_t{1});
+  const auto ok = al_and(
+    (!al_is_null(fn1)),
+    [&]() -> AlVal {
+      return al_and(
+        (!al_truthy(xa_air_opt_lv_avx2_p(fn1))),
+        [&]() -> AlVal {
+          return al_and(
+            has_ld16,
+            [&]() -> AlVal {
+              return al_and(
+                has_st16,
+                [&]() -> AlVal {
+                  return al_and(
+                    has_nloop,
+                    [&]() -> AlVal {
+                      return al_and(
+                        bad_ok,
+                        [&]() -> AlVal {
+                          return al_and(has_f32_sqrt, [&]() -> AlVal { return has_f32_div; });
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+  if (al_truthy(ok)) {
+    return true;
+  } else {
+    throw std::runtime_error(al_str(al_cat("wasm-w256 selftest: ", al_format_sexp(al_list(
+  al_sym("ld16"),
+  has_ld16,
+  al_sym("st16"),
+  has_st16,
+  al_sym("nloop"),
+  has_nloop,
+  al_sym("bad"),
+  bad_ok,
+  al_sym("f32-sqrt"),
+  has_f32_sqrt,
+  al_sym("f32-div"),
+  has_f32_div
+)))));
+  }
+}
+
+/// CLI entry point for `xa-be-wasm-w256-selftest` (`--call xa-be-wasm-w256-selftest-cli`).
+// effects: !io
+[[nodiscard]] AlVal xa_be_wasm_w256_selftest_cli() {
+  (void)(xa_be_wasm_w256_selftest());
+  (void)(al_print("[PASS] wasm32 2x128 SIMD128 legalization, offset=16 fusion, native loop, bad-exit & f32 div/sqrt"));
+  return int64_t{0};
 }
 

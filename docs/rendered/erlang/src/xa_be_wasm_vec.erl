@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 139 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 166 fns, 0 structs | 3 effectful]
 -module(alien_mod).
--export([xa_be_wasm_vec_ready_p/0, xa_be_wasm_emit_fma/5, xa_be_wasm_emit_f16/5, xa_be_wasm_emit_vfma/4, xa_be_wasm_emit_vf16/5, xa_be_wasm_emit_vsdot/4, xa_be_wasm_sdot_fixture_bytes/1, xa_be_wasm_sdot_fixture_cli/0, xa_be_wasm_mem_plan/4, xa_be_wasm_init_heap_pages/1, xa_be_wasm_env_import_p/2, xa_be_wasm_scan_rec_body/5, xa_be_wasm_scan_recs/6, xa_be_wasm_split_data_blocks/6, xa_be_wasm_flatten_live_blks/3, xa_be_wasm_layout_data_shaken/5, xa_be_wasm_finish_funcs_live/8, xa_be_wasm_shake_user_lmod/6, xa_be_wasm_refine_caps_from_rt/3, xa_be_wasm_analyze_caps/5, xa_be_wasm_extra_roots/4, xa_be_wasm_gen_init_program_diet/3, xa_be_wasm_filter_present_forms/3, xa_be_wasm_rt_diet_overrides/2, xa_be_wasm_prune_fn/1, xa_be_wasm_build_trees/5, xa_be_wasm_tree_of/2, xa_be_wasm_push_alu/6, xa_be_wasm_push_cmp/6, xa_be_wasm_push_br_cond/5, xa_be_wasm_emit_tree/5, xa_be_wasm_peep_setget/2, xa_be_wasm_diet_stub_specs/0, xa_be_wasm_diet_stub_body/2, xa_be_wasm_divrem_diet/5, xa_be_wasm_emit_loadx_diet/4, xa_be_wasm_fcmp_diet/4, xa_be_wasm_emit_storex_diet/4]).
+-export([xa_be_wasm_vec_ready_p/0, xa_be_wasm_emit_fma/5, xa_be_wasm_emit_f16/5, xa_be_wasm_emit_vfma/4, xa_be_wasm_emit_vf16/5, xa_be_wasm_emit_vsdot/4, xa_be_wasm_sdot_fixture_bytes/1, xa_be_wasm_sdot_fixture_cli/0, xa_be_wasm_mem_plan/4, xa_be_wasm_init_heap_pages/1, xa_be_wasm_env_import_p/2, xa_be_wasm_scan_rec_body/5, xa_be_wasm_scan_recs/6, xa_be_wasm_split_data_blocks/6, xa_be_wasm_flatten_live_blks/3, xa_be_wasm_layout_data_shaken/5, xa_be_wasm_finish_funcs_live/8, xa_be_wasm_shake_user_lmod/6, xa_be_wasm_refine_caps_from_rt/3, xa_be_wasm_analyze_caps/5, xa_be_wasm_extra_roots/4, xa_be_wasm_gen_init_program_diet/3, xa_be_wasm_filter_present_forms/3, xa_be_wasm_rt_diet_overrides/2, xa_be_wasm_prune_fn/1, xa_be_wasm_build_trees/5, xa_be_wasm_tree_of/2, xa_be_wasm_push_alu/6, xa_be_wasm_push_cmp/6, xa_be_wasm_push_br_cond/5, xa_be_wasm_emit_tree/5, xa_be_wasm_peep_setget/2, xa_be_wasm_diet_stub_specs/0, xa_be_wasm_diet_stub_body/2, xa_be_wasm_divrem_diet/5, xa_be_wasm_emit_loadx_diet/4, xa_be_wasm_fcmp_diet/4, xa_be_wasm_emit_storex_diet/4, xa_be_wasm_w256_fn/2, xa_be_wasm_vpair_plan/7, xa_be_wasm_emit_vpair/5, xa_be_wasm_nloops/4, xa_be_wasm_emit_nloop_br/5, xa_be_wasm_emit_nloop_back/5, xa_be_wasm_w256_selftest/0, xa_be_wasm_w256_selftest_cli/0]).
 
 %% Keep the scaffolding readiness query until all SIMD128 lowering has moved to this shard.
 xa_be_wasm_vec_ready_p() ->
@@ -4238,9 +4238,23 @@ xa_be_wasm_prune_fn(Fn) ->
 xa_be_wasm_treeable_op_p(Op) ->
     xa_be_wasm_str_case(
         Op,
-        (("l.add")("l.sub", "l.mul", "l.and", "l.or", "l.xor", "l.eq", "l.ne", "l.lt", "l.le", "l.gt", "l.ge", "l.ult", "l.ule", "l.ugt", "l.uge", "l.shl", "l.shr", "l.sar", "l.not", "l.neg", "l.clz", "l.ctz", "l.popcnt", "l.zext", "l.sext", "l.trunc", "l.bitcast", "l.fadd", "l.fsub", "l.fmul", "l.fdiv", "l.fsqrt", "l.cvt.f64.i64", "l.cvt.f32.f64", "l.cvt.f64.f32", "l.tag", "l.addr", "l.fix.word", "l.val.bits", "l.ptr.to.i64", "l.i64.to.ptr", "l.val.from.i64", "h.refine", "l.select", "l.rotr32", "l.alloca", "l.sym.addr"))(true),
+        (("l.add")("l.sub", "l.mul", "l.and", "l.or", "l.xor", "l.eq", "l.ne", "l.lt", "l.le", "l.gt", "l.ge", "l.ult", "l.ule", "l.ugt", "l.uge", "l.shl", "l.shr", "l.sar", "l.not", "l.neg", "l.clz", "l.ctz", "l.popcnt", "l.zext", "l.sext", "l.trunc", "l.bitcast", "l.fadd", "l.fsub", "l.fmul", "l.fdiv", "l.fsqrt", "l.cvt.f64.i64", "l.cvt.f32.f64", "l.cvt.f64.f32", "l.tag", "l.addr", "l.fix.word", "l.val.bits", "l.ptr.to.i64", "l.i64.to.ptr", "l.val.from.i64", "h.refine", "l.select", "l.rotr32", "l.alloca", "l.sym.addr", "v.add", "v.sub", "v.mul", "v.div", "v.sqrt", "v.min", "v.max", "v.and", "v.or", "v.xor", "v.cmpeq", "v.cmpgt"))(true),
         else_(nil)
     ).
+
+%% Exclude multi-eval SIMD expansions (`v.mul` on `i8`, `v.min`/`v.max` on `i64`) from expression treeing.
+% local
+xa_be_wasm_treeable_inst_p(Op, Dty) ->
+    case al_truthy(xa_be_wasm_treeable_op_p(Op)) of
+        true ->
+            ((not ((Op =:= "v.mul") andalso
+                    (is_list(Dty) andalso Dty =/= []) andalso
+                    (al_str(al_nth(1, Dty)) =:= "i8"))) andalso
+                (not (((Op =:= "v.min") orelse (Op =:= "v.max")) andalso
+                    (is_list(Dty) andalso Dty =/= []) andalso
+                    (al_str(al_nth(1, Dty)) =:= "i64"))));
+        false -> nil
+    end.
 
 %% True when an instruction is a safepoint barrier for expression treeing.
 % local
@@ -4310,7 +4324,7 @@ xa_be_wasm_tree_scan_insts(Insts, I, N, Bi, Ep, Ust, Dst) ->
             Ds = xa_air_inst_dsts(Ins),
             Dst1 = case ((is_list(Ds) andalso Ds =/= []) andalso
                 al_null(al_cdr(Ds)) andalso
-                al_truthy(xa_be_wasm_treeable_op_p(Op))) of
+                al_truthy(xa_be_wasm_treeable_inst_p(Op, xa_air_v_dst_type(al_car(Ds))))) of
                 true ->
                     Nm = xa_air_v_dst_name(al_car(Ds)),
                     [al_put(al_nth(0, Dst), Nm, Bi), al_put(al_nth(1, Dst), Nm, Ep1), al_put(al_nth(2, Dst), Nm, Ins)];
@@ -4829,6 +4843,14 @@ xa_be_wasm_emit_tree(Ins, Want, Fx, Mc, Acc) ->
                 126
             ]
         end),
+        (("v.add")("v.sub", "v.mul", "v.div", "v.min", "v.max", "v.and", "v.or", "v.xor", "v.cmpeq", "v.cmpgt"))(begin
+            R_6 = xa_be_wasm_push_vbin(Ins, Op, Fx, Mc, Acc),
+            [al_car(R_6), al_cdr(R_6), 123]
+        end),
+        ("v.sqrt")(begin
+            R_7 = xa_be_wasm_push_vsqrt(Ins, Fx, Mc, Acc),
+            [al_car(R_7), al_cdr(R_7), 123]
+        end),
         else_(xa_be_wasm_push_unary(Ins, Op, Fx, Mc, Acc))
     ),
     al_cons(xa_be_wasm_conv(al_nth(2, Res), Want, al_nth(0, Res)), al_nth(1, Res)).
@@ -4946,7 +4968,9 @@ xa_be_wasm_diet_stub_specs() ->
         ["__wasm_urem", ["i64", "i64"], ["i64"], [126, 126], [126]],
         ["__wasm_f64_to_i64", ["f64"], ["i64"], [124], [126]],
         ["__wasm_memcpy", ["i64", "i64", "i64"], nil, [126, 126, 126], nil],
-        ["__wasm_memset", ["i64", "i32", "i64"], nil, [126, 127, 126], nil]
+        ["__wasm_memset", ["i64", "i32", "i64"], nil, [126, 127, 126], nil],
+        ["__wasm_chk32", ["i64"], ["i32"], [126], [127]],
+        ["__wasm_chk32_off", ["i64", "i64"], ["i32"], [126, 126], [127]]
     ].
 
 %% Body of `__wasm_pro_nat` / `__wasm_pro_nat_ng`: 1-arg shadow-frame prologue for framed `N=0, alloca=0` functions.
@@ -5199,6 +5223,38 @@ xa_be_wasm_diet_stub_body(Nm, Mc) ->
                 op(167),
                 mfill(),
                 end_()
+            )
+        ]),
+        ("__wasm_chk32")([
+            nil,
+            xa_be_wasm_asm(
+                nil,
+                lget(0),
+                i64(4096),
+                op(125),
+                gget(xa_be_wasm_g_lim(16)),
+                i64(16),
+                op(125),
+                op(86),
+                trap_if("rt_wasm_oob_trap", Mc),
+                lget(0),
+                op(167)
+            )
+        ]),
+        ("__wasm_chk32_off")([
+            nil,
+            xa_be_wasm_asm(
+                nil,
+                lget(0),
+                lget(1),
+                op(125),
+                gget(xa_be_wasm_g_lim(16)),
+                i64(16),
+                op(125),
+                op(86),
+                trap_if("rt_wasm_oob_trap", Mc),
+                lget(0),
+                op(167)
             )
         ]),
         else_(error(("xa-be-wasm: no stub body for " ++ Nm)))
@@ -5546,6 +5602,585 @@ xa_be_wasm_emit_storex_diet(Ins, Fx, Mc, Acc) ->
                     al_cons(xa_be_wasm_store_ty_o(Mty, xa_be_wasm_moff(Off), al_car(R1_2)), al_cdr(R1_2))
             end
     end.
+
+%% True when a wide vector instruction `ins` uses only ops Wasm32 SIMD128 can lower after 2x128-bit splitting.
+% local
+xa_be_wasm_w256_inst_ok_p(Ins, Valtbl, Mc) ->
+    Op = al_str(xa_air_inst_op(Ins)),
+    Ds = xa_air_inst_dsts(Ins),
+    D0 = case (is_list(Ds) andalso Ds =/= []) of
+        true -> al_car(Ds);
+        false -> nil
+    end,
+    Dty = case (D0 =:= nil orelse D0 =:= []) of
+        true -> nil;
+        false -> xa_air_v_dst_type(D0)
+    end,
+    HasW = case xa_be_a64_v_wide_ty_p(Dty) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_be_a64_v_wide_ops_p(xa_air_inst_args(Ins), Valtbl)
+    end,
+    case (not al_truthy(HasW)) of
+        true -> true;
+        false -> case ((Op =:= "v.div") orelse (Op =:= "v.sqrt")) of
+            true -> case (is_list(Dty) andalso Dty =/= []) of
+                true ->
+                    xa_be_wasm_vfl_p(al_str(al_nth(1, Dty)));
+                false -> nil
+            end;
+            false -> case (Op =:= "v.fma") of
+                true -> case ((is_list(Dty) andalso Dty =/= []) andalso al_truthy(xa_be_wasm_vfl_p(al_str(al_nth(1, Dty))))) of
+                    true -> (not al_null(xa_be_wasm_fn_info(xa_be_wasm_fma_helper((al_str(al_nth(1, Dty)) =:= "f32"), nil), Mc)));
+                    false -> true
+                end;
+                false -> true
+            end
+        end
+    end.
+
+%% Check Wasm32 SIMD128 lowering support across instructions `i..n-1` of one block.
+% local
+xa_be_wasm_w256_insts_ok_p(Insts, I, N, Valtbl, Mc) ->
+    case (I >= N) of
+        true -> true;
+        false -> case al_truthy(xa_be_wasm_w256_inst_ok_p(xa_air_v_inst_at(Insts, I), Valtbl, Mc)) of
+            true -> xa_be_wasm_w256_insts_ok_p(Insts, al_wrap((I + 1)), N, Valtbl, Mc);
+            false -> nil
+        end
+    end.
+
+%% Check Wasm32 SIMD128 lowering support across all blocks `b..nb-1` before 2x128-bit legalization.
+% local
+xa_be_wasm_w256_blks_ok_p(Blks, B, Nb, Valtbl, Mc) ->
+    case (B >= Nb) of
+        true -> true;
+        false ->
+            Insts = xa_air_blk_insts(xa_air_v_blk_at(Blks, B)),
+            case al_truthy(xa_be_wasm_w256_insts_ok_p(Insts, 0, xa_air_v_ninsts(Insts), Valtbl, Mc)) of
+                true -> xa_be_wasm_w256_blks_ok_p(Blks, al_wrap((B + 1)), Nb, Valtbl, Mc);
+                false -> nil
+            end
+    end.
+
+%% Legalize dual-width `lv-avx2` 256-bit arms into 2x128-bit Wasm32 SIMD128 loops via `xa-be-a64-neon-w256-fn`,
+%% failing closed to `xa-air-opt-lv-avx2-strip-fn` on any unsupported op or malformed select.
+xa_be_wasm_w256_fn(Fn, Mc) ->
+    case (not al_truthy(xa_air_opt_lv_avx2_p(Fn))) of
+        true -> Fn;
+        false ->
+            Blks = xa_air_fn_blocks(Fn),
+            case al_truthy(xa_be_wasm_w256_blks_ok_p(Blks, 0, xa_air_v_nblks(Blks), xa_air_fn_valtbl(Fn), Mc)) of
+                true -> xa_be_a64_neon_w256_fn(Fn);
+                false -> xa_air_opt_lv_avx2_strip_fn(Fn)
+            end
+    end.
+
+%% True when operand `op` has an i64-backed Wasm representation suitable for offset+16 matching.
+% local
+xa_be_wasm_vpair_i64_op_p(Op, Lvt) ->
+    Tg = xa_air_v_op_tag(Op),
+    case (Tg =:= 'imm-i') of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (Tg =:= var) of
+                true ->
+                    begin
+                        V = maps:get(xa_air_v_op_arg1(Op), Lvt, nil),
+                        ((V =:= nil orelse V =:= []) orelse (V =:= 126))
+                    end;
+                false -> nil
+            end
+    end.
+
+%% Collect same-block `v = l.add off0 (imm-i 16)` definitions of i64 type into `m` (`v -> off0`).
+% local
+xa_be_wasm_vpair_blk_add16(Insts, I, N, Lvt, M) ->
+    case (I >= N) of
+        true -> M;
+        false ->
+            Ins = xa_air_v_inst_at(Insts, I),
+            Op = al_str(xa_air_inst_op(Ins)),
+            Ds = xa_air_inst_dsts(Ins),
+            Args = xa_air_inst_args(Ins),
+            M1 = case ((Op =:= "l.add") andalso
+                (is_list(Ds) andalso Ds =/= []) andalso
+                al_null(al_cdr(Ds)) andalso
+                (xa_be_wasm_tyname(xa_air_v_dst_type(al_car(Ds))) =:= "i64") andalso
+                (is_list(Args) andalso Args =/= []) andalso
+                al_pairp(al_cdr(Args))) of
+                true ->
+                    A0 = al_nth(0, Args),
+                    A1 = al_nth(1, Args),
+                    Dn = xa_air_v_dst_name(al_car(Ds)),
+                    case ((xa_air_v_op_tag(A1) =:= 'imm-i') andalso
+                        (xa_air_v_op_arg1(A1) == 16) andalso
+                        al_truthy(xa_be_wasm_vpair_i64_op_p(A0, Lvt))) of
+                        true -> al_put(M, Dn, A0);
+                        false -> case ((xa_air_v_op_tag(A0) =:= 'imm-i') andalso
+                            (xa_air_v_op_arg1(A0) == 16) andalso
+                            al_truthy(xa_be_wasm_vpair_i64_op_p(A1, Lvt))) of
+                            true -> al_put(M, Dn, A1);
+                            false -> M
+                        end
+                    end;
+                false -> M
+            end,
+            xa_be_wasm_vpair_blk_add16(Insts, al_wrap((I + 1)), N, Lvt, M1)
+    end.
+
+%% True when offset `off1` equals `off0 + 16` via immediate arithmetic or a same-block `add16` definition.
+% local
+xa_be_wasm_vpair_off16_p(Off0, Off1, Add16) ->
+    case ((xa_air_v_op_tag(Off0) =:= 'imm-i') andalso (xa_air_v_op_tag(Off1) =:= 'imm-i')) of
+        true -> K0 = xa_air_v_op_arg1(Off0),
+        K1 = xa_air_v_op_arg1(Off1),
+        ((K0 >= -9223372036854775808) andalso (K0 =< 9223372036854775791) andalso (K1 == (K0 + 16)));
+        false -> case (xa_air_v_op_tag(Off1) =:= var) of
+            true -> Src = maps:get(xa_air_v_op_arg1(Off1), Add16, nil),
+            ((not (Src =:= nil orelse Src =:= [])) andalso (Src =:= Off0));
+            false -> nil
+        end
+    end.
+
+%% True when consecutive instructions `ins0` and `ins1` form a fusible 2x128-bit `v.load` or `v.store` pair.
+% local
+xa_be_wasm_vpair_match_p(Ins0, Ins1, Add16, Valtbl) ->
+    Op0 = al_str(xa_air_inst_op(Ins0)),
+    Op1 = al_str(xa_air_inst_op(Ins1)),
+    A0 = xa_air_inst_args(Ins0),
+    A1 = xa_air_inst_args(Ins1),
+    case ((Op0 =:= "v.load") andalso (Op1 =:= "v.load")) of
+        true -> D0 = al_car(xa_air_inst_dsts(Ins0)),
+        D1 = al_car(xa_air_inst_dsts(Ins1)),
+        case (al_nth(1, A0) =:= al_nth(1, A1)) of
+            true ->
+                case al_truthy(xa_be_wasm_vpair_off16_p(al_nth(2, A0), al_nth(2, A1), Add16)) of
+                    true ->
+                        case al_truthy(xa_be_wasm_v128_ty_p(xa_air_v_dst_type(D0))) of
+                            true ->
+                                case al_truthy(xa_be_wasm_v128_ty_p(xa_air_v_dst_type(D1))) of
+                                    true ->
+                                        (not (xa_air_v_dst_name(D0) =:= xa_air_v_dst_name(D1)));
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end;
+                    false -> nil
+                end;
+            false -> nil
+        end;
+        false -> case ((Op0 =:= "v.store") andalso (Op1 =:= "v.store")) of
+            true -> case (al_nth(1, A0) =:= al_nth(1, A1)) of
+                true ->
+                    case al_truthy(xa_be_wasm_vpair_off16_p(al_nth(2, A0), al_nth(2, A1), Add16)) of
+                        true ->
+                            case al_truthy(xa_be_wasm_v128_ty_p(xa_air_v_op_type(al_nth(3, A0), Valtbl))) of
+                                true ->
+                                    xa_be_wasm_v128_ty_p(xa_air_v_op_type(al_nth(3, A1), Valtbl));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+            false -> nil
+        end
+    end.
+
+%% Greedily match adjacent 2x128-bit load/store pairs in block `bi`, recording pair positions and fused `add16` uses.
+% local
+xa_be_wasm_vpair_scan_insts(Insts, I, N, Bi, Add16, Valtbl, Ppos, Fused) ->
+    case (I >= N) of
+        true -> al_cons(Ppos, Fused);
+        false -> case ((al_wrap((I + 1)) < N) andalso
+            al_truthy(xa_be_wasm_vpair_match_p(
+                xa_air_v_inst_at(Insts, I),
+                xa_air_v_inst_at(Insts, al_wrap((I + 1))),
+                Add16,
+                Valtbl
+            ))) of
+            true -> Off1 = al_nth(2, xa_air_inst_args(xa_air_v_inst_at(Insts, al_wrap((I + 1))))),
+            V1 = case (xa_air_v_op_tag(Off1) =:= var) of
+                true -> xa_air_v_op_arg1(Off1);
+                false -> nil
+            end,
+            Fused1 = case ((not (V1 =:= nil orelse V1 =:= [])) andalso (not al_null(maps:get(V1, Add16, nil)))) of
+                true ->
+                    C = maps:get(V1, Fused, nil),
+                    al_put(Fused, V1, case (C =:= nil orelse C =:= []) of
+    true -> 1;
+    false -> al_wrap((C + 1))
+end);
+                false -> Fused
+            end,
+            xa_be_wasm_vpair_scan_insts(
+                Insts,
+                al_wrap((I + 2)),
+                N,
+                Bi,
+                Add16,
+                Valtbl,
+                al_put(Ppos, al_wrap((al_wrap((Bi * 4294967296)) + I)), true),
+                Fused1
+            );
+            false -> xa_be_wasm_vpair_scan_insts(Insts, al_wrap((I + 1)), N, Bi, Add16, Valtbl, Ppos, Fused)
+        end
+    end.
+
+%% Scan all blocks `bi..nb-1` for paired 2x128-bit accesses, accumulating `(ppos . fused)`.
+% local
+xa_be_wasm_vpair_scan_blks(Blks, Bi, Nb, Lvt, Valtbl, Ppos, Fused) ->
+    case (Bi >= Nb) of
+        true -> al_cons(Ppos, Fused);
+        false ->
+            Insts = xa_air_blk_insts(xa_air_v_blk_at(Blks, Bi)),
+            N = xa_air_v_ninsts(Insts),
+            Add16 = xa_be_wasm_vpair_blk_add16(Insts, 0, N, Lvt, #{}),
+            R = xa_be_wasm_vpair_scan_insts(Insts, 0, N, Bi, Add16, Valtbl, Ppos, Fused),
+            xa_be_wasm_vpair_scan_blks(Blks, al_wrap((Bi + 1)), Nb, Lvt, Valtbl, al_car(R), al_cdr(R))
+    end.
+
+%% Select `add16` variables whose every use across the function was absorbed into paired `offset=16` accesses.
+% local
+xa_be_wasm_vpair_dead(Ks, Fused, Uses, Srm, Slots, Dead) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Dead;
+        false ->
+            K = al_car(Ks),
+            Ok = ((maps:get(K, Fused, nil) =:= maps:get(K, Uses, nil)) andalso
+                al_null(maps:get(K, Srm, nil)) andalso
+                al_null(maps:get(K, Slots, nil))),
+            xa_be_wasm_vpair_dead(
+                al_cdr(Ks),
+                Fused,
+                Uses,
+                Srm,
+                Slots,
+                case al_truthy(Ok) of
+                    true -> al_put(Dead, K, true);
+                    false -> Dead
+                end
+            )
+    end.
+
+%% Plan paired 2x128-bit `v.load`/`v.store` fusion for a function: returns `(cons pair-positions dead-add16-set)`.
+xa_be_wasm_vpair_plan(Blks, Nb, Lvt, Valtbl, Uses, Srm, Slots) ->
+    R = xa_be_wasm_vpair_scan_blks(Blks, 0, Nb, Lvt, Valtbl, #{}, #{}),
+    Fused = al_cdr(R),
+    al_cons(al_car(R), xa_be_wasm_vpair_dead(maps:keys(Fused), Fused, Uses, Srm, Slots, #{})).
+
+%% Check a 32-byte vector access span `[base + off, base + off + 32)` once, folding `1..4080` into memarg offsets.
+% local
+xa_be_wasm_vmem_addr32(Base, Off, Fx, Mc, Acc) ->
+    K = case (xa_air_v_op_tag(Off) =:= 'imm-i') of
+        true -> xa_air_v_op_arg1(Off);
+        false -> 0
+    end,
+    Ioff = xa_be_wasm_fn_info("__wasm_chk32_off", Mc),
+    Ichk = xa_be_wasm_fn_info("__wasm_chk32", Mc),
+    case ((not (Ioff =:= nil orelse Ioff =:= [])) andalso (1 =< K) andalso (K =< 4080)) of
+        true ->
+            R = xa_be_wasm_op(Base, 126, nil, Fx, Mc, Acc),
+            [xa_obj_wasm_call(al_nth(0, Ioff), xa_obj_wasm_i64_const((4096 - K), al_car(R))), al_cdr(R), K];
+        false ->
+            R0 = xa_be_wasm_op(Base, 126, nil, Fx, Mc, Acc),
+            R1 = case ((xa_air_v_op_tag(Off) =:= 'imm-i') andalso (xa_air_v_op_arg1(Off) == 0)) of
+                true -> R0;
+                false ->
+                    R_1 = xa_be_wasm_op(Off, 126, nil, Fx, al_cdr(R0), al_car(R0)),
+                    al_cons(al_cons(124, al_car(R_1)), al_cdr(R_1))
+            end,
+            A = case (not (Ichk =:= nil orelse Ichk =:= [])) of
+                true -> xa_obj_wasm_call(al_nth(0, Ichk), al_car(R1));
+                false -> xa_be_wasm_chk_addr(32, Fx, al_cdr(R1), al_car(R1))
+            end,
+            [A, al_cdr(R1), 0]
+    end.
+
+%% Emit a fused 2x128-bit `v.load` or `v.store` pair sharing one checked i32 pointer and `offset=mo` / `offset=mo+16`.
+xa_be_wasm_emit_vpair(Ins0, Ins1, Fx, Mc, Acc) ->
+    Op = al_str(xa_air_inst_op(Ins0)),
+    A0 = xa_air_inst_args(Ins0),
+    A1 = xa_air_inst_args(Ins1),
+    Ti = maps:get("ti", Fx, nil),
+    R0 = xa_be_wasm_vmem_addr32(al_nth(1, A0), al_nth(2, A0), Fx, Mc, Acc),
+    Mo = al_nth(2, R0),
+    case (Op =:= "v.load") of
+        true ->
+            D0 = xa_air_v_dst_name(al_car(xa_air_inst_dsts(Ins0))),
+            D1 = xa_air_v_dst_name(al_car(xa_air_inst_dsts(Ins1))),
+            A = begin
+                _Th1 = al_nth(0, R0),
+                _Th2 = xa_obj_wasm_local_tee(Ti, _Th1),
+                _Th3 = xa_be_wasm_load_ty_o("vec", Mo, _Th2),
+                _Th4 = xa_be_wasm_set(D0, 123, Fx, _Th3),
+                _Th5 = xa_obj_wasm_local_get(Ti, _Th4),
+                _Th6 = xa_be_wasm_load_ty_o("vec", al_wrap((Mo + 16)), _Th5),
+                xa_be_wasm_set(D1, 123, Fx, _Th6)
+            end,
+            al_cons(A, al_nth(1, R0));
+        false ->
+            R1 = xa_be_wasm_op(al_nth(3, A0), 123, nil, Fx, al_nth(1, R0), xa_obj_wasm_local_tee(Ti, al_nth(0, R0))),
+            ASt0 = xa_obj_wasm_local_get(Ti, xa_be_wasm_store_ty_o("vec", Mo, al_car(R1))),
+            R2 = xa_be_wasm_op(al_nth(3, A1), 123, nil, Fx, al_cdr(R1), ASt0),
+            al_cons(xa_be_wasm_store_ty_o("vec", al_wrap((Mo + 16)), al_car(R2)), al_cdr(R2))
+    end.
+
+%% True when every predecessor `p` of loop header `h` is either a forward entry `< h` or the loop body `b`.
+% local
+xa_be_wasm_nloop_preds_ok_p(Ps, H, B) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> true;
+        false -> case ((al_car(Ps) < H) orelse (al_car(Ps) =:= B)) of
+            true -> xa_be_wasm_nloop_preds_ok_p(al_cdr(Ps), H, B);
+            false -> nil
+        end
+    end.
+
+%% Detect consecutive 2-block natural loops `(h, h+1)` eligible for a native reducible Wasm `loop ... br 0 ... end`.
+% local
+xa_be_wasm_nloops_scan(Blks, Bidx, Preds, H, Nb, Hdrs, Bodies) ->
+    case (al_wrap((H + 1)) >= Nb) of
+        true -> al_cons(Hdrs, Bodies);
+        false ->
+            B = al_wrap((H + 1)),
+            Bh = xa_air_v_blk_at(Blks, H),
+            Bb = xa_air_v_blk_at(Blks, B),
+            Th = xa_air_blk_term(Bh),
+            Tb = xa_air_blk_term(Bb),
+            OkT = case (not (Th =:= nil orelse Th =:= [])) of
+                true ->
+                    case (al_str(xa_air_term_op(Th)) =:= "br") of
+                        true ->
+                            case al_null(xa_air_blk_params(Bb)) of
+                                true ->
+                                    case (not (Tb =:= nil orelse Tb =:= [])) of
+                                        true ->
+                                            case (al_str(xa_air_term_op(Tb)) =:= "jump") of
+                                                true ->
+                                                    case (maps:get(xa_air_v_op_arg1(al_car(xa_air_term_args(Tb))), Bidx, nil) =:= H) of
+                                                        true ->
+                                                            case (maps:get(B, Preds, nil) =:= [H]) of
+                                                                true ->
+                                                                    xa_be_wasm_nloop_preds_ok_p(maps:get(H, Preds, nil), H, B);
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            case (not al_truthy(OkT)) of
+                true -> xa_be_wasm_nloops_scan(Blks, Bidx, Preds, al_wrap((H + 1)), Nb, Hdrs, Bodies);
+                false ->
+                    Targs = xa_air_term_args(Th),
+                    Bt = al_nth(1, Targs),
+                    Bf = al_nth(2, Targs),
+                    Ti = maps:get(xa_air_v_op_arg1(Bt), Bidx, nil),
+                    Fi = maps:get(xa_air_v_op_arg1(Bf), Bidx, nil),
+                    IsT = ((Ti =:= B) andalso al_null(xa_air_v_op_arg2(Bt)) andalso ((Fi < H) orelse (Fi > B))),
+                    IsF = ((Fi =:= B) andalso al_null(xa_air_v_op_arg2(Bf)) andalso ((Ti < H) orelse (Ti > B))),
+                    case (al_truthy(IsT) orelse al_truthy(IsF)) of
+                        true ->
+                            xa_be_wasm_nloops_scan(
+                                Blks,
+                                Bidx,
+                                Preds,
+                                al_wrap((H + 2)),
+                                Nb,
+                                al_put(Hdrs, H, al_cons(B, IsT)),
+                                al_put(Bodies, B, H)
+                            );
+                        false -> xa_be_wasm_nloops_scan(Blks, Bidx, Preds, al_wrap((H + 1)), Nb, Hdrs, Bodies)
+                    end
+            end
+    end.
+
+%% Plan native reducible 2-block Wasm loops for a function: returns `(cons hdr-map body-map)`.
+xa_be_wasm_nloops(Blks, Infos, Bidx, Nb) ->
+    xa_be_wasm_nloops_scan(Blks, Bidx, xa_be_wasm_ssync_preds(Infos, 0, Nb, #{}), 0, Nb, #{}, #{}).
+
+%% Emit the header branch of a native 2-block loop, exiting out of `loop` (depth +1/+2) and falling through to body `h+1`.
+xa_be_wasm_emit_nloop_br(Tm, Bi, Fx, Mc, Acc) ->
+    Args = xa_air_term_args(Tm),
+    C0 = al_nth(0, Args),
+    Bt = al_nth(1, Args),
+    Bf = al_nth(2, Args),
+    BodyIsT = al_cdr(maps:get(Bi, maps:get("nloop-hdr", Fx, nil), nil)),
+    Ex = case al_truthy(BodyIsT) of
+        true -> Bf;
+        false -> Bt
+    end,
+    J = xa_be_wasm_edge_idx(Ex, Fx),
+    case ((J > Bi) andalso al_null(xa_air_v_op_arg2(Ex))) of
+        true ->
+            R0 = xa_be_wasm_push_br_cond(C0, BodyIsT, Fx, Mc, Acc),
+            al_cons(xa_be_wasm_brif(Ex, Bi, 1, Fx, al_car(R0)), al_cdr(R0));
+        false ->
+            R0_1 = xa_be_wasm_push_br_cond(C0, BodyIsT, Fx, Mc, Acc),
+            R1 = xa_be_wasm_edge(Ex, Bi, 2, Fx, al_cdr(R0_1), xa_obj_wasm_if(64, al_car(R0_1))),
+            al_cons(xa_obj_wasm_end(al_car(R1)), al_cdr(R1))
+    end.
+
+%% Emit the back-edge jump of a native 2-block loop body directly to its enclosing `loop` (`br 0`).
+xa_be_wasm_emit_nloop_back(Tm, H, Fx, Mc, Acc) ->
+    R = xa_be_wasm_edge_copy(al_car(xa_air_term_args(Tm)), H, Fx, Mc, Acc),
+    al_cons(xa_obj_wasm_br(0, al_car(R)), al_cdr(R)).
+
+%% True when forward Wasm byte list `bs` contains contiguous 4-byte sequence `(b0 b1 b2 b3)`.
+% local
+xa_be_wasm_bytes_has4_p(Bs, B0, B1, B2, B3) ->
+    case ((Bs =:= nil orelse Bs =:= []) orelse
+        al_null(al_cdr(Bs)) orelse
+        al_null(al_cdr(al_cdr(Bs))) orelse
+        al_null(al_cdr(al_cdr(al_cdr(Bs))))) of
+        true -> nil;
+        false -> case ((al_nth(0, Bs) =:= B0) andalso
+            (al_nth(1, Bs) =:= B1) andalso
+            (al_nth(2, Bs) =:= B2) andalso
+            (al_nth(3, Bs) =:= B3)) of
+            true -> true;
+            false -> xa_be_wasm_bytes_has4_p(al_cdr(Bs), B0, B1, B2, B3)
+        end
+    end.
+
+%% True when forward Wasm byte list `bs` contains contiguous 3-byte sequence `(b0 b1 b2)`.
+% local
+xa_be_wasm_bytes_has3_p(Bs, B0, B1, B2) ->
+    case ((Bs =:= nil orelse Bs =:= []) orelse al_null(al_cdr(Bs)) orelse al_null(al_cdr(al_cdr(Bs)))) of
+        true -> nil;
+        false -> case ((al_nth(0, Bs) =:= B0) andalso (al_nth(1, Bs) =:= B1) andalso (al_nth(2, Bs) =:= B2)) of
+            true -> true;
+            false -> xa_be_wasm_bytes_has3_p(al_cdr(Bs), B0, B1, B2)
+        end
+    end.
+
+%% Minimal `f32` `v.div` + `v.sqrt` AIR-L module verifying `f32x4.div` (231) and `f32x4.sqrt` (227) emission.
+% local
+xa_be_wasm_f32_divsqrt_src() ->
+    ("(air-module wasm_f32_ds\n" ++ "  (func f32_ds ((d val ((kind f32-vec))) (a val ((kind f32-vec))) (b val ((kind f32-vec)))) -> (val)\n" ++ "    (attrs (effects read write) loop-opt)\n" ++ "    (block entry ((d val ((kind f32-vec))) (a val ((kind f32-vec))) (b val ((kind f32-vec))))\n" ++ "      (= (va (vec f32 4)) (v.load (type (vec f32 4)) a (i 11)))\n" ++ "      (= (vb (vec f32 4)) (v.load (type (vec f32 4)) b (i 11)))\n" ++ "      (= (vs (vec f32 4)) (v.sqrt va))\n" ++ "      (= (vr (vec f32 4)) (v.div vs vb))\n" ++ "      (v.store (type (vec f32 4)) d (i 11) vr)\n" ++ "      (ret d))))\n").
+
+%% Minimal dual-width `lv-avx2` f64 add map fixture for `xa-be-wasm-w256-selftest`.
+% local
+xa_be_wasm_w256_st_src() ->
+    ("(air-module wasm_w256\n" ++ "  (func w256_add ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (b val ((kind f64-vec))) (n i64)) -> (val)\n" ++ "    (attrs (effects read write div sync) loop-opt)\n" ++ "    (block entry ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (b val ((kind f64-vec))) (n i64))\n" ++ "      (= (l4 i64) (l.sub n (i 4))) (= (l2 i64) (l.sub n (i 2))) (jump sel))\n" ++ "    (block sel () (attrs lv-avx2) (= (hx b1) (l.cpu.has (sym avx2-fma))) (br hx (h4 (i 0)) (h2 (i 0))))\n" ++ "    (block h4 ((i4 i64)) (attrs loop-header) (= (c4 b1) (l.le i4 l4)) (br c4 b4 vz))\n" ++ "    (block b4 () (= (s4 i64) (l.shl i4 (i 3))) (= (o4 i64) (l.add s4 (i 11)))\n" ++ "      (= (va (vec f64 4)) (v.load (type (vec f64 4)) a o4)) (= (vb (vec f64 4)) (v.load (type (vec f64 4)) b o4))\n" ++ "      (= (vr (vec f64 4)) (v.add va vb)) (v.store (type (vec f64 4)) d o4 vr) (= (n4 i64) (l.add i4 (i 4))) (jump h4 n4))\n" ++ "    (block vz () (v.zeroupper) (jump done i4))\n" ++ "    (block h2 ((i2 i64)) (attrs loop-header) (= (c2 b1) (l.le i2 l2)) (br c2 b2 (done i2)))\n" ++ "    (block b2 () (= (s2 i64) (l.shl i2 (i 3))) (= (o2 i64) (l.add s2 (i 11)))\n" ++ "      (= (va2 (vec f64 2)) (v.load (type (vec f64 2)) a o2)) (= (vb2 (vec f64 2)) (v.load (type (vec f64 2)) b o2))\n" ++ "      (= (vr2 (vec f64 2)) (v.add va2 vb2)) (v.store (type (vec f64 2)) d o2 vr2) (= (n2 i64) (l.add i2 (i 2))) (jump h2 n2))\n" ++ "    (block done ((ix i64)) (ret d))))\n").
+
+%% Mismatched-exit `lv-avx2` fixture (`vz` exits to `done`, `h2` exits to `done2`): must fail closed to 128-bit strip.
+% local
+xa_be_wasm_w256_bad_src() ->
+    ("(air-module wasm_w256_bad\n" ++ "  (func w256_bad ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (n i64)) -> (val)\n" ++ "    (attrs (effects read write div sync) loop-opt)\n" ++ "    (block entry ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (n i64))\n" ++ "      (= (l4 i64) (l.sub n (i 4))) (= (l2 i64) (l.sub n (i 2))) (jump sel))\n" ++ "    (block sel () (attrs lv-avx2) (= (hx b1) (l.cpu.has (sym avx2-fma))) (br hx (h4 (i 0)) (h2 (i 0))))\n" ++ "    (block h4 ((i4 i64)) (attrs loop-header) (= (c4 b1) (l.le i4 l4)) (br c4 b4 vz))\n" ++ "    (block b4 () (= (s4 i64) (l.shl i4 (i 3))) (= (o4 i64) (l.add s4 (i 11)))\n" ++ "      (= (va (vec f64 4)) (v.load (type (vec f64 4)) a o4)) (v.store (type (vec f64 4)) d o4 va) (= (n4 i64) (l.add i4 (i 4))) (jump h4 n4))\n" ++ "    (block vz () (v.zeroupper) (jump done i4))\n" ++ "    (block h2 ((i2 i64)) (attrs loop-header) (= (c2 b1) (l.le i2 l2)) (br c2 b2 (done2 i2)))\n" ++ "    (block b2 () (= (s2 i64) (l.shl i2 (i 3))) (= (o2 i64) (l.add s2 (i 11)))\n" ++ "      (= (va2 (vec f64 2)) (v.load (type (vec f64 2)) a o2)) (v.store (type (vec f64 2)) d o2 va2) (= (n2 i64) (l.add i2 (i 2))) (jump h2 n2))\n" ++ "    (block done ((ix i64)) (ret d))\n" ++ "    (block done2 ((iy i64)) (ret a))))\n").
+
+%% Unit self-test for Wasm32 2x128-bit SIMD128 legalization, `offset=16` fusion, fail-closed bad-exit, and f32 div/sqrt.
+xa_be_wasm_w256_selftest() ->
+    Infos = al_put(al_put(al_put(al_put(#{}, "rt_wasm_oob_trap", [0]), "__wasm_chk16", [1]), "__wasm_chk32", [2]), "__wasm_chk32_off", [3]),
+    Mc = al_put(al_put(#{}, "nogc", #{}), "fns", Infos),
+    Pr = xa_air_parse_str(xa_be_wasm_w256_st_src()),
+    Fn0 = case al_truthy(al_car(Pr)) of
+        true -> al_car(xa_air_mod_funcs(al_cdr(Pr)));
+        false -> nil
+    end,
+    Fn1 = case (Fn0 =:= nil orelse Fn0 =:= []) of
+        true -> nil;
+        false -> xa_be_wasm_w256_fn(Fn0, Mc)
+    end,
+    Rec = case (Fn1 =:= nil orelse Fn1 =:= []) of
+        true -> nil;
+        false -> al_car(xa_be_wasm_compile_fn(Fn0, nil, nil, nil, Mc))
+    end,
+    Body = case (Rec =:= nil orelse Rec =:= []) of
+        true -> nil;
+        false -> lists:reverse(al_nth(4, Rec))
+    end,
+    HasLd16 = xa_be_wasm_bytes_has4_p(Body, 253, 0, 4, 16),
+    HasSt16 = xa_be_wasm_bytes_has4_p(Body, 253, 11, 4, 16),
+    HasNloop = xa_be_wasm_bytes_has3_p(Body, 12, 0, 11),
+    Bpr = xa_air_parse_str(xa_be_wasm_w256_bad_src()),
+    Bfn0 = case al_truthy(al_car(Bpr)) of
+        true -> al_car(xa_air_mod_funcs(al_cdr(Bpr)));
+        false -> nil
+    end,
+    Bfn1 = case (Bfn0 =:= nil orelse Bfn0 =:= []) of
+        true -> nil;
+        false -> xa_be_wasm_w256_fn(Bfn0, Mc)
+    end,
+    BadOk = ((not (Bfn1 =:= nil orelse Bfn1 =:= [])) andalso
+        (not al_truthy(xa_air_opt_lv_avx2_p(Bfn1))) andalso
+        al_null(maps:get("h4", xa_air_fn_blkidx(Bfn1), nil))),
+    Dpr = xa_air_parse_str(xa_be_wasm_f32_divsqrt_src()),
+    Dfn0 = case al_truthy(al_car(Dpr)) of
+        true -> al_car(xa_air_mod_funcs(al_cdr(Dpr)));
+        false -> nil
+    end,
+    Drec = case (Dfn0 =:= nil orelse Dfn0 =:= []) of
+        true -> nil;
+        false -> al_car(xa_be_wasm_compile_fn(Dfn0, nil, nil, nil, Mc))
+    end,
+    Dbody = case (Drec =:= nil orelse Drec =:= []) of
+        true -> nil;
+        false -> lists:reverse(al_nth(4, Drec))
+    end,
+    HasF32Sqrt = xa_be_wasm_bytes_has3_p(Dbody, 253, 227, 1),
+    HasF32Div = xa_be_wasm_bytes_has3_p(Dbody, 253, 231, 1),
+    Ok = case (not (Fn1 =:= nil orelse Fn1 =:= [])) of
+        true ->
+            case (not al_truthy(xa_air_opt_lv_avx2_p(Fn1))) of
+                true ->
+                    case al_truthy(HasLd16) of
+                        true ->
+                            case al_truthy(HasSt16) of
+                                true ->
+                                    case al_truthy(HasNloop) of
+                                        true ->
+                                            case al_truthy(BadOk) of
+                                                true ->
+                                                    case al_truthy(HasF32Sqrt) of true -> HasF32Div; false -> nil end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
+    case al_truthy(Ok) of
+        true -> true;
+        false ->
+            error(("wasm-w256 selftest: " ++ format_sexp(
+    [
+        ld16,
+        HasLd16,
+        st16,
+        HasSt16,
+        nloop,
+        HasNloop,
+        bad,
+        BadOk,
+        'f32-sqrt',
+        HasF32Sqrt,
+        'f32-div',
+        HasF32Div
+    ]
+)))
+    end.
+
+%% CLI entry point for `xa-be-wasm-w256-selftest` (`--call xa-be-wasm-w256-selftest-cli`).
+% !caps: !io
+xa_be_wasm_w256_selftest_cli() ->
+    xa_be_wasm_w256_selftest(),
+    print("[PASS] wasm32 2x128 SIMD128 legalization, offset=16 fusion, native loop, bad-exit & f32 div/sqrt"),
+    0.
 
 %% Alien semantics helpers
 

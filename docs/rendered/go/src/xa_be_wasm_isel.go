@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 230 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 232 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3997,16 +3997,19 @@ func xaBeWasmLabelTargets(succs any, i any, minJ any, marks any, back any) any {
 	}
 }
 
-// Ignore normal fallthroughs. An immediate successor of a switch can still be the target of a nested arm.
-func xaBeWasmLabelMarks(blks any, infos any, i any, n any, layout any) any {
+// Ignore normal fallthroughs and native 2-block loop bodies. An immediate successor of a switch can still be the target of a nested arm.
+func xaBeWasmLabelMarks(blks any, infos any, nlb any, i any, n any, layout any) any {
 	if (i >= n) {
 		return layout
+	} else if (!(alGet(nlb, i) == nil)) {
+		return xaBeWasmLabelMarks(blks, infos, nlb, alWrap((i + 1)), n, layout)
 	} else {
 		tm := xaAirBlkTerm(xaAirVBlkAt(blks, i))
 		minJ := func() any { if ((!(tm == nil)) && alEqual(alStr(xaAirTermOp(tm)), "switch")) { return alWrap((i + 1)) }; return alWrap((i + 2)) }()
 		return xaBeWasmLabelMarks(
 			blks,
 			infos,
+			nlb,
 			alWrap((i + 1)),
 			n,
 			xaBeWasmLabelTargets(nth(0, alGet(infos, i)), i, minJ, alHead(layout), alTail(layout)),
@@ -4094,7 +4097,8 @@ func xaBeWasmMkFx(fn any, dm any, flm any, rtP any, mc any) any {
 	lvtbl := func() any { if (alLen(alTail(kcs)) == 0) { return valtbl }; return xaBeWasmKconstValtbl(mapKeys(alTail(kcs)), valtbl) }()
 	cfg := xaBeWasmCfgInfo(blks, lvtbl)
 	infos := nth(2, cfg)
-	layout := xaBeWasmLabelMarks(blks, infos, 0, nb, alCons(map[any]any{}, map[any]any{}))
+	nloops := xaBeWasmNloops(blks, infos, nth(1, cfg), nb)
+	layout := xaBeWasmLabelMarks(blks, infos, alTail(nloops), 0, nb, alCons(map[any]any{}, map[any]any{}))
 	levels := xaBeWasmLabelLevels(alHead(layout), 0, nb, 0, map[any]any{})
 	back := alTail(layout)
 	entryOnly := alEq(alLen(back), func() any { if (alGet(back, 0) == nil) { return 0 }; return 1 }())
@@ -4103,6 +4107,7 @@ func xaBeWasmMkFx(fn any, dm any, flm any, rtP any, mc any) any {
 	across := xaBeWasmAcrossAll(blks, infos, livein, 0, nb, lvtbl, alGet(mc, "nogc"), map[any]any{})
 	sl := xaBeWasmAssignSlots(mapKeys(across), across, map[any]any{}, 0)
 	srm := xaBeWasmSlotResMap(alHead(sl), across, uses)
+	vpair := xaBeWasmVpairPlan(blks, nb, nth(1, al), valtbl, uses, srm, alHead(sl))
 	bparams := xaBeWasmBparams(blks, 0, nb, map[any]any{})
 	k := alTail(sl)
 	scan := xaBeWasmScanFn(blks, 0, nb, mc, 0, 0, map[any]any{}, nil, nil)
@@ -4122,44 +4127,48 @@ func xaBeWasmMkFx(fn any, dm any, flm any, rtP any, mc any) any {
 	__th_3 := xaBeWasmMput("valtbl", valtbl, __th_2)
 	__th_4 := xaBeWasmMput("kconst", kc, __th_3)
 	__th_5 := xaBeWasmMput("tree", xaBeWasmBuildTrees(blks, nb, kc, srm, alHead(sl)), __th_4)
-	__th_6 := xaBeWasmMput("lvtbl", lvtbl, __th_5)
-	__th_7 := xaBeWasmMput("loc", nth(0, al), __th_6)
-	__th_8 := xaBeWasmMput("lvt", nth(1, al), __th_7)
-	__th_9 := xaBeWasmMput("ltypes", xaBeWasmRevcat(temps, nth(3, al)), __th_8)
-	__th_10 := xaBeWasmMput("ta", next, __th_9)
-	__th_11 := xaBeWasmMput("tb", alWrap((next + 1)), __th_10)
-	__th_12 := xaBeWasmMput("tc", alWrap((next + 2)), __th_11)
-	__th_13 := xaBeWasmMput("tf", alWrap((next + 3)), __th_12)
-	__th_14 := xaBeWasmMput("tf2", alWrap((next + 4)), __th_13)
-	__th_15 := xaBeWasmMput("tg", alWrap((next + 5)), __th_14)
-	__th_16 := xaBeWasmMput("tg2", alWrap((next + 6)), __th_15)
-	__th_17 := xaBeWasmMput("ti", alWrap((next + 7)), __th_16)
-	__th_18 := xaBeWasmMput("ti2", alWrap((next + 8)), __th_17)
-	__th_19 := xaBeWasmMput("tpc", alWrap((next + 9)), __th_18)
-	__th_20 := xaBeWasmMput("tsb", alWrap((next + 10)), __th_19)
-	__th_21 := xaBeWasmMput("tlow", alWrap((next + 11)), __th_20)
-	__th_22 := xaBeWasmMput("tprev", alWrap((next + 12)), __th_21)
-	__th_23 := xaBeWasmMput("slots", alHead(sl), __th_22)
-	__th_24 := xaBeWasmMput("slot-res", srm, __th_23)
-	__th_25 := xaBeWasmMput("K", k, __th_24)
-	__th_26 := xaBeWasmMput("S", s, __th_25)
-	__th_27 := xaBeWasmMput("N", alWrap((k + s)), __th_26)
-	__th_28 := xaBeWasmMput("R", alWrap((xaBeWasmAlign(r, 16) + nat)), __th_27)
-	__th_29 := xaBeWasmMput("alloca", nth(2, scan), __th_28)
-	__th_30 := xaBeWasmMput("framed", framed, __th_29)
-	__th_31 := xaBeWasmMput("has-hnd", xaBeWasmFnHasHndP(blks, 0, nb), __th_30)
-	__th_32 := xaBeWasmMput("noguard", xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard"), __th_31)
-	__th_33 := xaBeWasmMput("across", across, __th_32)
-	__th_34 := xaBeWasmMput("ssync", xaBeWasmSsyncSkip(blks, infos, nb, across, bparams), __th_33)
-	__th_35 := xaBeWasmMput("bidx", nth(1, cfg), __th_34)
-	__th_36 := xaBeWasmMput("bparams", bparams, __th_35)
-	__th_37 := xaBeWasmMput("nb", nb, __th_36)
-	__th_38 := xaBeWasmMput("back", (alLen(back) > 0), __th_37)
-	__th_39 := xaBeWasmMput("dispatch", alHead(dispatch), __th_38)
-	__th_40 := xaBeWasmMput("dispatch-depths", alTail(dispatch), __th_39)
-	__th_41 := xaBeWasmMput("label-levels", levels, __th_40)
-	__th_42 := xaBeWasmMput("nlabels", alLen(alHead(layout)), __th_41)
-	__th_43 := xaBeWasmMput(
+	__th_6 := xaBeWasmMput("vpair-pos", alHead(vpair), __th_5)
+	__th_7 := xaBeWasmMput("dead-add16", alTail(vpair), __th_6)
+	__th_8 := xaBeWasmMput("nloop-hdr", alHead(nloops), __th_7)
+	__th_9 := xaBeWasmMput("nloop-body", alTail(nloops), __th_8)
+	__th_10 := xaBeWasmMput("lvtbl", lvtbl, __th_9)
+	__th_11 := xaBeWasmMput("loc", nth(0, al), __th_10)
+	__th_12 := xaBeWasmMput("lvt", nth(1, al), __th_11)
+	__th_13 := xaBeWasmMput("ltypes", xaBeWasmRevcat(temps, nth(3, al)), __th_12)
+	__th_14 := xaBeWasmMput("ta", next, __th_13)
+	__th_15 := xaBeWasmMput("tb", alWrap((next + 1)), __th_14)
+	__th_16 := xaBeWasmMput("tc", alWrap((next + 2)), __th_15)
+	__th_17 := xaBeWasmMput("tf", alWrap((next + 3)), __th_16)
+	__th_18 := xaBeWasmMput("tf2", alWrap((next + 4)), __th_17)
+	__th_19 := xaBeWasmMput("tg", alWrap((next + 5)), __th_18)
+	__th_20 := xaBeWasmMput("tg2", alWrap((next + 6)), __th_19)
+	__th_21 := xaBeWasmMput("ti", alWrap((next + 7)), __th_20)
+	__th_22 := xaBeWasmMput("ti2", alWrap((next + 8)), __th_21)
+	__th_23 := xaBeWasmMput("tpc", alWrap((next + 9)), __th_22)
+	__th_24 := xaBeWasmMput("tsb", alWrap((next + 10)), __th_23)
+	__th_25 := xaBeWasmMput("tlow", alWrap((next + 11)), __th_24)
+	__th_26 := xaBeWasmMput("tprev", alWrap((next + 12)), __th_25)
+	__th_27 := xaBeWasmMput("slots", alHead(sl), __th_26)
+	__th_28 := xaBeWasmMput("slot-res", srm, __th_27)
+	__th_29 := xaBeWasmMput("K", k, __th_28)
+	__th_30 := xaBeWasmMput("S", s, __th_29)
+	__th_31 := xaBeWasmMput("N", alWrap((k + s)), __th_30)
+	__th_32 := xaBeWasmMput("R", alWrap((xaBeWasmAlign(r, 16) + nat)), __th_31)
+	__th_33 := xaBeWasmMput("alloca", nth(2, scan), __th_32)
+	__th_34 := xaBeWasmMput("framed", framed, __th_33)
+	__th_35 := xaBeWasmMput("has-hnd", xaBeWasmFnHasHndP(blks, 0, nb), __th_34)
+	__th_36 := xaBeWasmMput("noguard", xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard"), __th_35)
+	__th_37 := xaBeWasmMput("across", across, __th_36)
+	__th_38 := xaBeWasmMput("ssync", xaBeWasmSsyncSkip(blks, infos, nb, across, bparams), __th_37)
+	__th_39 := xaBeWasmMput("bidx", nth(1, cfg), __th_38)
+	__th_40 := xaBeWasmMput("bparams", bparams, __th_39)
+	__th_41 := xaBeWasmMput("nb", nb, __th_40)
+	__th_42 := xaBeWasmMput("back", (alLen(back) > 0), __th_41)
+	__th_43 := xaBeWasmMput("dispatch", alHead(dispatch), __th_42)
+	__th_44 := xaBeWasmMput("dispatch-depths", alTail(dispatch), __th_43)
+	__th_45 := xaBeWasmMput("label-levels", levels, __th_44)
+	__th_46 := xaBeWasmMput("nlabels", alLen(alHead(layout)), __th_45)
+	__th_47 := xaBeWasmMput(
 		"res",
 		func() any {
 			info := func() any { if (alGet(mc, "fns") == nil) { return nil }; return xaBeWasmFnInfo(xaAirFnName(fn), mc) }()
@@ -4169,35 +4178,54 @@ func xaBeWasmMkFx(fn any, dm any, flm any, rtP any, mc any) any {
 				return xaBeWasmInfoRvts(info)
 			}
 		}(),
-		__th_42,
+		__th_46,
 	)
-	__th_44 := xaBeWasmMput("rets", rets, __th_43)
-	__th_45 := xaBeWasmMput("dm", dm, __th_44)
-	__th_46 := xaBeWasmMput("flm", flm, __th_45)
-	return xaBeWasmMput("rt-p", rtP, __th_46)
+	__th_48 := xaBeWasmMput("rets", rets, __th_47)
+	__th_49 := xaBeWasmMput("dm", dm, __th_48)
+	__th_50 := xaBeWasmMput("flm", flm, __th_49)
+	return xaBeWasmMput("rt-p", rtP, __th_50)
 }
 
-// Emit one block's instructions and terminator.
+// Emit one block's instructions and terminator, wrapping native 2-block loops in a direct Wasm `loop ... br 0 ... end`.
 func xaBeWasmEmitBlk(b any, bi any, fx any, mc any, acc any) any {
+	hdr := alGet(alGet(fx, "nloop-hdr"), bi)
+	bodyH := alGet(alGet(fx, "nloop-body"), bi)
+	a0 := func() any { if (hdr == nil) { return acc }; return xaObjWasmLoop(64, acc) }()
 	insts := xaAirBlkInsts(b)
-	r := xaBeWasmEmitInsts(insts, 0, xaAirVNinsts(insts), bi, fx, mc, acc)
+	r := xaBeWasmEmitInsts(insts, 0, xaAirVNinsts(insts), bi, fx, mc, a0)
 	tm := xaAirBlkTerm(b)
-	if (tm == nil) {
-		return alCons(xaObjWasmUnreachable(alHead(r)), alTail(r))
+	r1 := func() any {
+		if (tm == nil) {
+			return alCons(xaObjWasmUnreachable(alHead(r)), alTail(r))
+		} else if (!(hdr == nil)) {
+			return xaBeWasmEmitNloopBr(tm, bi, fx, alTail(r), alHead(r))
+		} else if (!(bodyH == nil)) {
+			return xaBeWasmEmitNloopBack(tm, bodyH, fx, alTail(r), alHead(r))
+		} else {
+			return xaBeWasmLowerTerm(tm, bi, fx, alTail(r), alHead(r))
+		}
+	}()
+	if (bodyH == nil) {
+		return r1
 	} else {
-		return xaBeWasmLowerTerm(tm, bi, fx, alTail(r), alHead(r))
+		return alCons(xaObjWasmEnd(alHead(r1)), alTail(r1))
 	}
 }
 
-// Emit a block's instructions in order (skipping defs treed inline at their sole same-block use).
+// Emit a block's instructions in order (skipping treed or fused-add16 defs, and fusing paired 2x128-bit vector accesses).
 func xaBeWasmEmitInsts(insts any, i any, n any, bi any, fx any, mc any, acc any) any {
 	if (i >= n) {
 		return alCons(acc, mc)
 	} else {
 		ins := xaAirVInstAt(insts, i)
 		ds := xaAirInstDsts(ins)
-		if (pairp(ds) && (alTail(ds) == nil) && (!(xaBeWasmTreeOf(xaAirVDstName(alHead(ds)), fx) == nil))) {
+		dn := func() any { if (pairp(ds) && (alTail(ds) == nil)) { return xaAirVDstName(alHead(ds)) }; return nil }()
+		if ((!(dn == nil)) &&
+			((!(xaBeWasmTreeOf(dn, fx) == nil)) || (!(alGet(alGet(fx, "dead-add16"), dn) == nil)))) {
 			return xaBeWasmEmitInsts(insts, alWrap((i + 1)), n, bi, fx, mc, acc)
+		} else if (!(alGet(alGet(fx, "vpair-pos"), alWrap((alWrap((bi * 4294967296)) + i))) == nil)) {
+			r := xaBeWasmEmitVpair(ins, xaAirVInstAt(insts, alWrap((i + 1))), fx, mc, acc)
+			return xaBeWasmEmitInsts(insts, alWrap((i + 2)), n, bi, fx, alTail(r), alHead(r))
 		} else {
 			r := xaBeWasmLowerInst(ins, bi, i, fx, mc, acc)
 			return xaBeWasmEmitInsts(insts, alWrap((i + 1)), n, bi, fx, alTail(r), alHead(r))
@@ -4338,12 +4366,12 @@ func xaBeWasmEmitBody(fn any, fx any, mc any) any {
 	return alCons(xaObjWasmUnreachable(a2), alTail(r))
 }
 
-// Compile one AIR function to (list name type-params type-results locals body-rev), threading mc. Every dual-width
-// AVX2 select first goes to its 128-bit arm (xa-air-opt-lv-avx2-strip-fn: SIMD128 has no 256-bit vectors); under
-// --wasm-no-simd 128-bit copies are scalarized first and any v128 local, parameter or result left fails closed.
+// Compile one AIR function to (list name type-params type-results locals body-rev), threading mc. Dual-width AVX2
+// selects legalize to 2x128-bit SIMD128 loops (failing closed to xa-air-opt-lv-avx2-strip-fn on unsupported shapes);
+// under --wasm-no-simd they strip to 128-bit, scalarize 128-bit copies, and reject any remaining v128 value.
 func xaBeWasmCompileFn(fn00 any, dm any, flm any, rtP any, mc any) any {
 	ns := xaBeWasmO(mc, "no-simd")
-	fn0 := xaAirOptLvAvx2StripFn(fn00)
+	fn0 := func() any { if alTruthy(ns) { return xaAirOptLvAvx2StripFn(fn00) }; return xaBeWasmW256Fn(fn00, mc) }()
 	fn1 := func() any { if alTruthy(ns) { return xaBeWasmNosimdFn(fn0) }; return fn0 }()
 	fn := xaBeWasmPruneFn(fn1)
 	nm := xaAirFnName(fn)
@@ -4608,7 +4636,7 @@ func xaBeWasmVbinCode(op any, ety any) any {
 		"v.add"(nth(k, []any{110, 142, 174, 206, 228, 240})),
 		"v.sub"(nth(k, []any{113, 145, 177, 209, 229, 241})),
 		"v.mul"(nth(k, []any{nil, 149, 181, 213, 230, 242})),
-		"v.div"(nth(k, []any{nil, nil, nil, nil, nil, 243})),
+		"v.div"(nth(k, []any{nil, nil, nil, nil, 231, 243})),
 		"v.cmpeq"(nth(k, []any{35, 45, 55, 214, 65, 71})),
 		"v.cmpgt"(nth(k, []any{39, 49, 59, 217, 68, 74})),
 		"v.min"(nth(k, []any{118, 150, 182, nil, nil, nil})),
@@ -4662,37 +4690,57 @@ func xaBeWasmEmitVI8mul(a any, b any, fx any, mc any, acc any) any {
 	), alTail(r1))
 }
 
-// Lower a lane-wise binary v.* op (add sub mul div min max and or xor cmpeq cmpgt) into its v128 destination, keeping
+// Push a lane-wise binary v.* op (add sub mul div min max and or xor cmpeq cmpgt) onto the Wasm stack, keeping
 // the exact AIR operand order of every float op so NaN payload selection matches the scalar -O1 code.
-func xaBeWasmEmitVbin(ins any, op any, fx any, mc any, acc any) any {
+func xaBeWasmPushVbin(ins any, op any, fx any, mc any, acc any) any {
 	args := xaAirInstArgs(ins)
 	a := nth(0, args)
 	b := nth(1, args)
-	d0 := xaAirVDstName(alHead(xaAirInstDsts(ins)))
 	ety := nth(0, xaBeWasmVinfo(xaBeWasmVopTy(a, fx)))
 	code := xaBeWasmVbinCode(op, ety)
 	mm := (alEqual(op, "v.min") || alEqual(op, "v.max"))
-	r := func() any {
-		if (!(code == nil)) {
-			return xaBeWasmVpush2(a, b, code, fx, mc, acc)
-		} else if (alTruthy(mm) && alTruthy(xaBeWasmVflP(ety))) {
-			return xaBeWasmVpush2(b, a, xaBeWasmVfmmCode(alEqual(op, "v.min"), ety), fx, mc, acc)
-		} else if (alTruthy(mm) && alEqual(ety, "i64")) {
-			return xaBeWasmEmitVI64mm(alEqual(op, "v.min"), a, b, fx, mc, acc)
-		} else if (alEqual(op, "v.mul") && alEqual(ety, "i8")) {
-			return xaBeWasmEmitVI8mul(a, b, fx, mc, acc)
-		} else {
-			panic(alCat("unsupported on wasm32: ", alCat(op, alCat(" on ", ety))))
-		}
-	}()
+	if (!(code == nil)) {
+		return xaBeWasmVpush2(a, b, code, fx, mc, acc)
+	} else if (alTruthy(mm) && alTruthy(xaBeWasmVflP(ety))) {
+		return xaBeWasmVpush2(b, a, xaBeWasmVfmmCode(alEqual(op, "v.min"), ety), fx, mc, acc)
+	} else if (alTruthy(mm) && alEqual(ety, "i64")) {
+		return xaBeWasmEmitVI64mm(alEqual(op, "v.min"), a, b, fx, mc, acc)
+	} else if (alEqual(op, "v.mul") && alEqual(ety, "i8")) {
+		return xaBeWasmEmitVI8mul(a, b, fx, mc, acc)
+	} else {
+		panic(alCat("unsupported on wasm32: ", alCat(op, alCat(" on ", ety))))
+	}
+}
+
+// Lower a lane-wise binary v.* op into its v128 destination.
+func xaBeWasmEmitVbin(ins any, op any, fx any, mc any, acc any) any {
+	d0 := xaAirVDstName(alHead(xaAirInstDsts(ins)))
+	r := xaBeWasmPushVbin(ins, op, fx, mc, acc)
 	return alCons(xaBeWasmSet(d0, 123, fx, alHead(r)), alTail(r))
 }
 
-// Lower `v.sqrt` of a `(vec f64 2)` as `f64x2.sqrt` (sub-opcode 239), lane-wise IEEE-754 exactly like `l.fsqrt`.
+// Push `v.sqrt` of `(vec f32 4)` (`f32x4.sqrt`, 227) or `(vec f64 2)` (`f64x2.sqrt`, 239) onto the Wasm stack.
+func xaBeWasmPushVsqrt(ins any, fx any, mc any, acc any) any {
+	src := alHead(xaAirInstArgs(ins))
+	ety := nth(0, xaBeWasmVinfo(xaBeWasmVopTy(src, fx)))
+	code := func() any {
+		if alEqual(ety, "f32") {
+			return 227
+		} else if alEqual(ety, "f64") {
+			return 239
+		} else {
+			panic(alCat("unsupported on wasm32: v.sqrt on ", ety))
+		}
+	}()
+	r := xaBeWasmOp(src, 123, nil, fx, mc, acc)
+	return alCons(xaObjWasmSimd(code, alHead(r)), alTail(r))
+}
+
+// Lower `v.sqrt` into its v128 destination, lane-wise IEEE-754 exactly like `l.fsqrt`.
 func xaBeWasmEmitVsqrt(ins any, fx any, mc any, acc any) any {
 	d0 := xaAirVDstName(alHead(xaAirInstDsts(ins)))
-	r := xaBeWasmOp(alHead(xaAirInstArgs(ins)), 123, nil, fx, mc, acc)
-	return alCons(xaBeWasmSet(d0, 123, fx, xaObjWasmSimd(239, alHead(r))), alTail(r))
+	r := xaBeWasmPushVsqrt(ins, fx, mc, acc)
+	return alCons(xaBeWasmSet(d0, 123, fx, alHead(r)), alTail(r))
 }
 
 // Push lane k of float vector op as an f64 (f32 lanes promoted exactly). Returns (acc . mc).
