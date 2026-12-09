@@ -2996,6 +2996,30 @@ pub fn xaire_packed_rt_spec(rname: String) -> Val {
         "rt_b_u8_vec_set" | "rt_fbip_u8_vec_set" => {
             cons(3, u8_vec_set)
         }
+        "rt_b_u8_vec_u16_at" => {
+            cons(2, u8_vec_u16_at)
+        }
+        "rt_b_u8_vec_u32_at" => {
+            cons(2, u8_vec_u32_at)
+        }
+        "rt_b_u8_vec_u56_at" => {
+            cons(2, u8_vec_u56_at)
+        }
+        "rt_b_u8_vec_set_u16" | "rt_fbip_u8_vec_set_u16" => {
+            cons(3, u8_vec_set_u16)
+        }
+        "rt_b_u8_vec_set_u32" | "rt_fbip_u8_vec_set_u32" => {
+            cons(3, u8_vec_set_u32)
+        }
+        "rt_b_u8_vec_set_u56" | "rt_fbip_u8_vec_set_u56" => {
+            cons(3, u8_vec_set_u56)
+        }
+        "rt_b_u8_vec_copy" | "rt_fbip_u8_vec_copy" => {
+            cons(5, u8_vec_copy)
+        }
+        "rt_b_u8_vec_fill" | "rt_fbip_u8_vec_fill" => {
+            cons(4, u8_vec_fill)
+        }
         "rt_b_u8_vec_sum" => {
             cons(1, u8_vec_sum)
         }

@@ -345,10 +345,15 @@
 (def xa-xao-ae-provider-desc ((prov vec) (sym str)) -> any
   nil)
 
-;; Diagnostic (or nil) for the relocations against worker alias `sym` in object `obj` (index `oi`) of the link
-;; `(vec iobjs is-a64 owners)`: a defining owner other than the importer, no data reference, the direct-call shape on
-;; the importer's verified text, the provider's alias on a decoded boundary, and a provider descriptor.
-(def xa-xao-ae-rel-diag ((sym str) (oi i64) (obj vec) (ctx vec)) -> any
+;; Cached x86-64 layout lookup for object `obj` (index `oi`), decoding `.text` at most once per object index.
+(def xa-xao-ae-x64-layout-cached ((oi i64) (obj vec) (lcache (map i64 vec))) -> (values vec (map i64 vec))
+  (if (has lcache oi)
+    (values (get lcache oi) lcache)
+    (let ((lay (xa-xao-ae-x64-layout obj)))
+      (values lay (put lcache oi lay)))))
+
+;; Memoized diagnostic (or nil) plus updated layout cache for relocations against worker alias `sym` in `obj` (`oi`).
+(def xa-xao-ae-rel-diag-cached ((sym str) (oi i64) (obj vec) (ctx vec) (lcache (map i64 vec))) -> (values any (map i64 vec))
   (let* ((k (xa-xao-ae-sym-idx (at obj 13) 0 (len (at obj 13)) 0 sym))
          (trels (if (fx< k 0) nil (xa-xao-ae-rels-to (at obj 11) 0 k nil)))
          (crels (if (fx< k 0) nil (xa-xao-ae-rels-to (at obj 12) 0 k nil)))
@@ -356,24 +361,48 @@
          (oid (str (at obj 0)))
          (is-a64 (at ctx 1)))
     (cond
-      ((pairp crels) (cat "Link error: data relocation against guard-eliding worker alias " (cat sym (cat " in " oid))))
-      ((null owner) (cat "Link error: guard-eliding worker alias " (cat sym " has no defining object")))
-      ((fx= owner oi) (cat "Link error: object " (cat oid (cat " references its own worker alias " sym))))
-      (is-a64 (or (xa-xao-ae-a64-direct (at obj 3) trels oid sym) (xa-xao-ae-provider-diag sym owner ctx)))
-      (t (let ((lay (xa-xao-ae-x64-layout obj)))
-           (or (at lay 0) (xa-xao-ae-x64-direct (at lay 1) trels oid sym) (xa-xao-ae-provider-diag sym owner ctx)))))))
+      ((pairp crels)
+       (values (cat "Link error: data relocation against guard-eliding worker alias " (cat sym (cat " in " oid))) lcache))
+      ((null owner)
+       (values (cat "Link error: guard-eliding worker alias " (cat sym " has no defining object")) lcache))
+      ((fx= owner oi)
+       (values (cat "Link error: object " (cat oid (cat " references its own worker alias " sym))) lcache))
+      (is-a64
+       (let ((derr (xa-xao-ae-a64-direct (at obj 3) trels oid sym)))
+         (if derr (values derr lcache) (xa-xao-ae-provider-diag-cached sym owner ctx lcache))))
+      (t
+       (bind (lay lc1) (xa-xao-ae-x64-layout-cached oi obj lcache)
+         (let ((derr (or (at lay 0) (xa-xao-ae-x64-direct (at lay 1) trels oid sym))))
+           (if derr (values derr lc1) (xa-xao-ae-provider-diag-cached sym owner ctx lc1))))))))
+
+;; Memoized diagnostic (or nil) plus updated layout cache for the provider object `owner` of worker alias `sym`.
+(def xa-xao-ae-provider-diag-cached ((sym str) (owner i64) (ctx vec) (lcache (map i64 vec))) -> (values any (map i64 vec))
+  (let ((prov (xa-xao-ae-obj-at (at ctx 0) owner)))
+    (cond
+      ((null prov)
+       (values (cat "Link error: provider of guard-eliding worker alias " (cat sym " is not linked")) lcache))
+      ((not (at ctx 1))
+       (bind (lay lc1) (xa-xao-ae-x64-layout-cached owner prov lcache)
+         (cond
+           ((stringp (at lay 0)) (values (at lay 0) lc1))
+           ((null (xa-xao-ae-provider-desc prov sym))
+            (values (cat "Link error: stale abi-entry for " (cat sym (cat "; rebuild " (cat (str (at prov 0)) " importers (provider has no abi-desc)")))) lc1))
+           (t (values nil lc1)))))
+      ((null (xa-xao-ae-provider-desc prov sym))
+       (values (cat "Link error: stale abi-entry for " (cat sym (cat "; rebuild " (cat (str (at prov 0)) " importers (provider has no abi-desc)")))) lcache))
+      (t (values nil lcache)))))
+
+;; Diagnostic (or nil) for the relocations against worker alias `sym` in object `obj` (index `oi`) of the link
+;; `(vec iobjs is-a64 owners)`: a defining owner other than the importer, no data reference, the direct-call shape on
+;; the importer's verified text, the provider's alias on a decoded boundary, and a provider descriptor.
+(def xa-xao-ae-rel-diag ((sym str) (oi i64) (obj vec) (ctx vec)) -> any
+  (bind (err _lc) (xa-xao-ae-rel-diag-cached sym oi obj ctx (map)) err))
 
 ;; Diagnostic (or nil) for the provider object of worker alias `sym` (index `owner` of the link's objects): on x86-64
 ;; its own text must decode with the alias on a boundary (xa-xao-ae-x64-layout covers every global definition), and
 ;; it must carry the emitter descriptor of the alias.
 (def xa-xao-ae-provider-diag ((sym str) (owner i64) (ctx vec)) -> any
-  (let ((prov (xa-xao-ae-obj-at (at ctx 0) owner)))
-    (cond
-      ((null prov) (cat "Link error: provider of guard-eliding worker alias " (cat sym " is not linked")))
-      ((and (not (at ctx 1)) (stringp (at (xa-xao-ae-x64-layout prov) 0))) (at (xa-xao-ae-x64-layout prov) 0))
-      ((null (xa-xao-ae-provider-desc prov sym))
-       (cat "Link error: stale abi-entry for " (cat sym (cat "; rebuild " (cat (str (at prov 0)) " importers (provider has no abi-desc)")))))
-      (t nil))))
+  (bind (err _lc) (xa-xao-ae-provider-diag-cached sym owner ctx (map)) err))
 
 ;; Linked object with index `oi` among `iobjs`, else nil.
 (def xa-xao-ae-obj-at ((iobjs (list xal-IdxObjPair)) (oi i64)) -> any
@@ -543,29 +572,30 @@
                (r2 (if (at r1 1) r1 (xa-xao-abi-entry-owners-bin (at obj 15) 0 (len (at obj 15)) oi (at r1 0)))))
           (if (at r2 1) r2 (xa-xao-abi-entry-owners (cdr iobjs) (at r2 0))))))))
 
-;; First diagnostic for a relocation of object `obj` (index `oi`, packed relocation symbol table `rbin`) against a
-;; worker alias that xa-xao-abi-entry-rel-ok-p rejects, or nil; `ctx` is `(vec iobjs is-a64 owners)`.
-(def xa-xao-abi-entry-obj-rels ((rbin str) (pos i64) (n i64) (oi i64) (obj vec) (ctx vec)) -> any
+;; First diagnostic (plus updated layout cache) for a relocation of object `obj` (`oi`) against a worker alias.
+(def xa-xao-abi-entry-obj-rels ((rbin str) (pos i64) (n i64) (oi i64) (obj vec) (ctx vec) (lcache (map i64 vec)))
+  -> (values any (map i64 vec))
   (if (fx>= pos n)
-    nil
+    (values nil lcache)
     (bind (sym npos) (xal-read-str-at rbin pos)
-      (if (and (string-eq-at sym 0 "__air_w_")
-               (not (xa-xao-abi-entry-rel-ok-p sym oi obj (at ctx 0) (at ctx 1) (at ctx 2))))
-        (or (xa-xao-ae-rel-diag sym oi obj ctx)
-            (cat "Link error: relocation against guard-eliding worker alias " sym " in " (str (at obj 0))
-                 " is not a checked direct call"))
-        (xa-xao-abi-entry-obj-rels rbin npos n oi obj ctx)))))
+      (if (string-eq-at sym 0 "__air_w_")
+        (bind (err lc1) (xa-xao-ae-rel-diag-cached sym oi obj ctx lcache)
+          (if err
+            (values err lc1)
+            (xa-xao-abi-entry-obj-rels rbin npos n oi obj ctx lc1)))
+        (xa-xao-abi-entry-obj-rels rbin npos n oi obj ctx lcache)))))
 
 ;; First relocation diagnostic over the final packed relocation tables of the objects `xs` (fresh or decoded), or nil.
-(def xa-xao-abi-entry-rels-loop ((xs (list xal-IdxObjPair)) (ctx vec)) -> any
+(def xa-xao-abi-entry-rels-loop ((xs (list xal-IdxObjPair)) (ctx vec) (lcache (map i64 vec))) -> any
   (if (null xs)
     nil
-    (let* ((obj (cdr (car xs)))
-           (err (xa-xao-abi-entry-obj-rels (at obj 13) 0 (len (at obj 13)) (car (car xs)) obj ctx)))
-      (if err err (xa-xao-abi-entry-rels-loop (cdr xs) ctx)))))
+    (let ((oi (car (car xs)))
+          (obj (cdr (car xs))))
+      (bind (err lc1) (xa-xao-abi-entry-obj-rels (at obj 13) 0 (len (at obj 13)) oi obj ctx lcache)
+        (if err err (xa-xao-abi-entry-rels-loop (cdr xs) ctx lc1))))))
 
 ;; Full `abi-entry` link check over every linked object `iobjs` for the target `is-a64`: pin each worker alias to one
 ;; defining object, then check every relocation against one; returns the first diagnostic or nil.
 (def xa-xao-abi-entry-verify-links ((iobjs (list xal-IdxObjPair)) (is-a64 bool)) -> any
   (let ((ow (xa-xao-abi-entry-owners iobjs (map))))
-    (if (at ow 1) (at ow 1) (xa-xao-abi-entry-rels-loop iobjs (vec iobjs is-a64 (at ow 0))))))
+    (if (at ow 1) (at ow 1) (xa-xao-abi-entry-rels-loop iobjs (vec iobjs is-a64 (at ow 0)) (map)))))
