@@ -379,7 +379,8 @@ static void handle_consent_req(u64 rtok, u32 src_dom, u64 sgen, const u8 *pl, u1
         send_env_reply(rtok, OP_UI_CONSENT_REQ, CAP_ERR_DEV_FAULT, OUTCOME_CLEAN_NONE, op_id, 0, 0);
         return;
     }
-    u64 presented_us_2 = (u64)sys0(SYS_CLOCK_NS) / 1000ull;
+    u64 overlay_flush_ns = (u64)sys0(SYS_CLOCK_NS);
+    u64 presented_us_2 = overlay_flush_ns / 1000ull;
     u64 last_nonenter_us = presented_us_2;
     u64 presented_seq_2 = g_last_in_seq;
 
@@ -413,7 +414,8 @@ static void handle_consent_req(u64 rtok, u32 src_dom, u64 sgen, const u8 *pl, u1
     }
 
     /* 7. Create kernel-held ARMED ConsentTicket via SYS_CAP32_OP(TICKET_CREATE). */
-    u64 expiry_ms = ((u64)sys0(SYS_CLOCK_NS) / 1000000ull) + 4000ull;
+    u64 confirm_ns = (u64)sys0(SYS_CLOCK_NS);
+    u64 expiry_ms = (confirm_ns / 1000000ull) + 4000ull;
     struct consent_ticket_req *treq = (struct consent_ticket_req *)(uintptr_t)(SCRATCH_VA + OFF_TICKET);
     u_memset(treq, 0, sizeof *treq);
     treq->req_dom_id = src_dom;
@@ -469,9 +471,11 @@ static void handle_consent_req(u64 rtok, u32 src_dom, u64 sgen, const u8 *pl, u1
     u64 cap32_h = u_g64((const u8 *)(uintptr_t)(nrep_va + 72), 0);
     (void)sys2(SYS_MEM_UNMAP, nrep_va, 1);
 
-    u8 hrep[8];
+    u8 hrep[24];
     u_p64(hrep, 0, cap32_h);
-    send_env_reply(rtok, OP_UI_CONSENT_REQ, CAP_ERR_OK, OUTCOME_COMMITTED, op_id, 8u, hrep);
+    u_p64(hrep, 8, overlay_flush_ns);
+    u_p64(hrep, 16, confirm_ns);
+    send_env_reply(rtok, OP_UI_CONSENT_REQ, CAP_ERR_OK, OUTCOME_COMMITTED, op_id, 24u, hrep);
 }
 
 i64 user_main(u64 a0, u64 a1, u64 a2) {
