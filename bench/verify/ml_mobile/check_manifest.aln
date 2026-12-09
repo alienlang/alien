@@ -1111,6 +1111,6 @@
                         (progn (print (cat "[PASS] verify-ml-mobile: "
                                            (cat (str (len files))
                                                 (cat " Lean files, "
-                                                     (cat (str (len reqs)) " W1 obligations + extraction drift + 16 self-tests verified")))))
+                                                     (cat (str (len reqs)) " pinned obligations + extraction drift + 16 self-tests verified")))))
                                0)
                         (progn (print-err (cat "[FAIL] verify-ml-mobile: " (cat (str tot) " check(s) failed"))) 1))))))))))))))

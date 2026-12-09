@@ -1,16 +1,7 @@
 /* The AArch64 Advanced SIMD kernels shared by the NEON and DotProd tiers (docs/ALIEN-ML-MOBILE-DESIGN.md,
- * Sections 5.4, 5.5 and 7.1). Each tier unit defines AMPK_NEON_TIER (its name suffix) and, for DotProd,
- * AMPK_NEON_DOTPROD, then includes this header once. Every kernel performs the scalar tier's operation
- * sequence lane by lane, so results are bit-identical:
- * - A8_32: the same finiteness check, done on the bits before any floating-point instruction touches an
- *   input (a signaling NaN must not raise the invalid flag), the exact maximum of absolute values as an
- *   unsigned maximum of the sign-cleared bits (order-preserving for finite values), the same scalar division and
- *   integer binary16 narrowing, a binary32 multiply per lane and fcvtns (round to nearest, ties to even,
- *   independent of FPCR), the same clamp and an exact integer sum.
- * - Q8_0 and Q4_0 with A8_32: the exact int32 block sum (smull and sadalp, or sdot), then the scalar
- *   block arithmetic and the two-accumulator rule.
- * - f32: the eight partials live in two vectors (lanes 0 to 3 and 4 to 7), each updated with a separate
- *   multiply and add, a scalar tail, and the fixed pairwise combine. */
+ * Sections 4.3, 5.3, 5.4, 5.5 and 7.1). Each tier unit defines AMPK_NEON_TIER (its name suffix) and, for
+ * DotProd, AMPK_NEON_DOTPROD, then includes this header once. Baseline-only kernels (A8_32, A8_256, f32)
+ * are emitted once in the NEON unit and shared by DotProd and I8MM to minimize binary size. */
 #ifndef AMPK_NEON_IMPL_H
 #define AMPK_NEON_IMPL_H
 
@@ -33,53 +24,99 @@ static inline int32x4_t ampk_neon_dot16(int32x4_t acc, int8x16_t a, int8x16_t b)
 #endif
 }
 
-/* Quantize one block of 32 inputs; the Section 5.4 steps in order. */
-static int ampk_neon_quant_block(const float *x, uint8_t *blk) {
-    float32x4_t v[8];
-    uint32x4_t bad = vdupq_n_u32(0);
-    uint32x4_t mag = vdupq_n_u32(0);
-    const uint32x4_t expo = vdupq_n_u32(0x7F800000u);
-    const uint32x4_t abs_mask = vdupq_n_u32(0x7FFFFFFFu);
-    for (int i = 0; i < 8; i++) {
-        v[i] = vld1q_f32(x + 4 * i);
-        uint32x4_t u = vreinterpretq_u32_f32(v[i]);
-        bad = vorrq_u32(bad, vceqq_u32(vandq_u32(u, expo), expo));
-        mag = vmaxq_u32(mag, vandq_u32(u, abs_mask));
-    }
-    if (vmaxvq_u32(bad) != 0) return AMPK_ERR_NONFINITE;
-    float amax = ampk_bits_f32(vmaxvq_u32(mag));
-    uint16_t h = ampk_f32_to_f16(amax / 127.0f);
-    if (h == 0x7C00u) return AMPK_ERR_RANGE;
-    if (h == 0) {
-        AMPK_MEMSET(blk, 0, AMPK_A8_32_BYTES);
-        return AMPK_OK;
-    }
-    float id = 127.0f / amax;
+#if !defined(AMPK_NEON_DOTPROD)
+/* Quantize 32 finite floats with multiplier id into 32 int8 quants, returning their exact sum. */
+static inline int32_t ampk_neon_quant32(const float *x, float id, uint8_t *dst) {
     const int32x4_t lo = vdupq_n_s32(-127), hi = vdupq_n_s32(127);
     int32x4_t sum = vdupq_n_s32(0);
     int8_t q[32];
     for (int i = 0; i < 8; i += 2) {
-        int32x4_t q0 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_n_f32(v[i], id)), lo), hi);
-        int32x4_t q1 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_n_f32(v[i + 1], id)), lo), hi);
+        int32x4_t q0 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(x + 4 * i), id)), lo), hi);
+        int32x4_t q1 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(x + 4 * i + 4), id)), lo), hi);
         sum = vaddq_s32(sum, vaddq_s32(q0, q1));
         int16x8_t q16 = vcombine_s16(vmovn_s32(q0), vmovn_s32(q1));
         vst1_s8(q + 4 * i, vmovn_s16(q16));
     }
-    int32_t s = vaddvq_s32(sum);
-    ampk_store_u16(blk, h);
-    ampk_store_u16(blk + 2, (uint16_t)(int16_t)s);
-    AMPK_MEMCPY(blk + 4, q, 32);
-    return AMPK_OK;
+    AMPK_MEMCPY(dst, q, 32);
+    return vaddvq_s32(sum);
 }
 
-int AMPK_TIER_FN(ampk_quant_a8_32_)(const float *x, size_t k, uint8_t *out) {
+/* Scan n_vec4 * 4 floats for non-finite bits and max magnitude bits; returns 0 on non-finite. */
+static inline int ampk_neon_scan_amax(const float *x, int n_vec4, uint32_t *out_amax_bits) {
+    uint32x4_t bad = vdupq_n_u32(0);
+    uint32x4_t mag = vdupq_n_u32(0);
+    const uint32x4_t expo = vdupq_n_u32(0x7F800000u);
+    const uint32x4_t abs_mask = vdupq_n_u32(0x7FFFFFFFu);
+    for (int i = 0; i < n_vec4; i++) {
+        uint32x4_t u = vreinterpretq_u32_f32(vld1q_f32(x + 4 * i));
+        bad = vorrq_u32(bad, vceqq_u32(vandq_u32(u, expo), expo));
+        mag = vmaxq_u32(mag, vandq_u32(u, abs_mask));
+    }
+    if (vmaxvq_u32(bad) != 0) return 0;
+    *out_amax_bits = vmaxvq_u32(mag);
+    return 1;
+}
+
+int ampk_quant_a8_32_neon(const float *x, size_t k, uint8_t *out) {
     if (k % 32 != 0) return AMPK_ERR_ARG;
     for (size_t b = 0; b < k / 32; b++) {
-        int rc = ampk_neon_quant_block(x + b * 32, out + b * AMPK_A8_32_BYTES);
-        if (rc != AMPK_OK) return rc;
+        uint32_t amax_bits = 0u;
+        uint8_t *blk = out + b * AMPK_A8_32_BYTES;
+        if (!ampk_neon_scan_amax(x + b * 32, 8, &amax_bits)) return AMPK_ERR_NONFINITE;
+        float amax = ampk_bits_f32(amax_bits);
+        uint16_t h = ampk_f32_to_f16(amax / 127.0f);
+        if (h == 0x7C00u) return AMPK_ERR_RANGE;
+        if (h == 0) {
+            AMPK_MEMSET(blk, 0, AMPK_A8_32_BYTES);
+        } else {
+            int32_t s = ampk_neon_quant32(x + b * 32, 127.0f / amax, blk + 4);
+            ampk_store_u16(blk, h);
+            ampk_store_u16(blk + 2, (uint16_t)(int16_t)s);
+        }
     }
     return AMPK_OK;
 }
+
+int ampk_quant_a8_256_neon(const float *x, size_t k, uint8_t *out) {
+    if (k % 256 != 0) return AMPK_ERR_ARG;
+    for (size_t b = 0; b < k / 256; b++) {
+        uint32_t amax_bits = 0u;
+        uint8_t *blk = out + b * AMPK_A8_256_BYTES;
+        if (!ampk_neon_scan_amax(x + b * 256, 64, &amax_bits)) return AMPK_ERR_NONFINITE;
+        if (amax_bits > AMPK_A8_256_MAX_BITS) return AMPK_ERR_RANGE;
+        if (amax_bits < AMPK_A8_256_MIN_BITS) {
+            AMPK_MEMSET(blk, 0, AMPK_A8_256_BYTES);
+        } else {
+            float amax = ampk_bits_f32(amax_bits);
+            float d = amax / 127.0f;
+            float id = 127.0f / amax;
+            ampk_store_u32(blk, ampk_f32_bits(d));
+            for (int g = 0; g < 8; g++) {
+                int32_t bs = ampk_neon_quant32(x + b * 256 + g * 32, id, blk + 20 + g * 32);
+                ampk_store_u16(blk + 4 + g * 2, (uint16_t)(int16_t)bs);
+            }
+        }
+    }
+    return AMPK_OK;
+}
+
+float ampk_dot_f32_neon(const float *x, const float *y, size_t n) {
+    float32x4_t p03 = vdupq_n_f32(0.0f), p47 = vdupq_n_f32(0.0f);
+    size_t e = 0;
+    for (; e + 8 <= n; e += 8) {
+        p03 = vaddq_f32(p03, vmulq_f32(vld1q_f32(x + e), vld1q_f32(y + e)));
+        p47 = vaddq_f32(p47, vmulq_f32(vld1q_f32(x + e + 4), vld1q_f32(y + e + 4)));
+    }
+    float p[8];
+    vst1q_f32(p, p03);
+    vst1q_f32(p + 4, p47);
+    for (size_t j = 0; e < n; e++, j++) {
+        float prod = x[e] * y[e];
+        p[j] += prod;
+    }
+    return ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
+}
+#endif /* !AMPK_NEON_DOTPROD */
 
 /* The scalar block step: p = f32(isum) * (dw * da), added to acc[b & 1]. */
 static inline void ampk_neon_block_step(float acc[2], size_t b, int32_t isum, const uint8_t *wb, const uint8_t *ab) {
@@ -110,7 +147,6 @@ float AMPK_TIER_FN(ampk_dot_q4_0_a8_32_)(const uint8_t *w, const uint8_t *a, siz
         const uint8_t *wb = w + b * AMPK_Q4_0_BYTES;
         const uint8_t *ab = a + b * AMPK_A8_32_BYTES;
         uint8x16_t packed = vld1q_u8(wb + 2);
-        /* Low nibbles are elements 0 to 15, high nibbles 16 to 31; each weight is n - 8. */
         int8x16_t w_lo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(packed, low_mask)), eight);
         int8x16_t w_hi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(packed, 4)), eight);
         int32x4_t s = vdupq_n_s32(0);
@@ -164,21 +200,153 @@ void AMPK_TIER_FN(ampk_dot_q4_0_l1_a8_32_)(const uint8_t *wq, const uint8_t *ws,
     for (size_t l = 0; l < 4u; l++) out[l] = acc[l][0] + acc[l][1];
 }
 
-float AMPK_TIER_FN(ampk_dot_f32_)(const float *x, const float *y, size_t n) {
-    float32x4_t p03 = vdupq_n_f32(0.0f), p47 = vdupq_n_f32(0.0f);
-    size_t e = 0;
-    for (; e + 8 <= n; e += 8) {
-        p03 = vaddq_f32(p03, vmulq_f32(vld1q_f32(x + e), vld1q_f32(y + e)));
-        p47 = vaddq_f32(p47, vmulq_f32(vld1q_f32(x + e + 4), vld1q_f32(y + e + 4)));
+void AMPK_TIER_FN(ampk_dot_q8_0_l2_a8_32_)(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
+                                          size_t m, size_t nb, float *out) {
+    for (size_t t = 0; t < m; t++) {
+        float acc[8][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f},
+                           {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
+        const uint8_t *a = a_ptrs[t];
+        for (size_t b = 0; b < nb; b++) {
+            const uint8_t *ab = a + b * AMPK_A8_32_BYTES;
+            const uint8_t *wb = wq + b * 256u;
+            int8x16_t a0 = vld1q_s8((const int8_t *)(ab + 4));
+            int8x16_t a1 = vld1q_s8((const int8_t *)(ab + 20));
+            float da = ampk_f16_to_f32(ampk_load_u16(ab));
+            for (size_t l = 0; l < 8u; l++) {
+                int8x16_t w0 = vcombine_s8(vld1_s8((const int8_t *)(wb + l * 8u)),
+                                           vld1_s8((const int8_t *)(wb + 64u + l * 8u)));
+                int8x16_t w1 = vcombine_s8(vld1_s8((const int8_t *)(wb + 128u + l * 8u)),
+                                           vld1_s8((const int8_t *)(wb + 192u + l * 8u)));
+                int32x4_t s = ampk_neon_dot16(ampk_neon_dot16(vdupq_n_s32(0), w0, a0), w1, a1);
+                float dw = ampk_f16_to_f32(ampk_load_u16(ws + (b * 8u + l) * 2u));
+                acc[l][b & 1u] += (float)vaddvq_s32(s) * (dw * da);
+            }
+        }
+        for (size_t l = 0; l < 8u; l++) out[t * 8u + l] = acc[l][0] + acc[l][1];
     }
-    float p[8];
-    vst1q_f32(p, p03);
-    vst1q_f32(p + 4, p47);
-    for (size_t j = 0; e < n; e++, j++) {
-        float prod = x[e] * y[e];
-        p[j] += prod;
+}
+
+void AMPK_TIER_FN(ampk_dot_q4_0_l2_a8_32_)(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
+                                          size_t m, size_t nb, float *out) {
+    const uint8x16_t hi_mask = vdupq_n_u8(0xF0u);
+    for (size_t t = 0; t < m; t++) {
+        float acc[8][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f},
+                           {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
+        const uint8_t *a = a_ptrs[t];
+        for (size_t b = 0; b < nb; b++) {
+            const uint8_t *ab = a + b * AMPK_A8_32_BYTES;
+            const uint8_t *wb = wq + b * 128u;
+            int8x16_t a0 = vld1q_s8((const int8_t *)(ab + 4));
+            int8x16_t a1 = vld1q_s8((const int8_t *)(ab + 20));
+            float da = ampk_f16_to_f32(ampk_load_u16(ab));
+            for (size_t l = 0; l < 8u; l++) {
+                uint8x16_t packed = vcombine_u8(vld1_u8(wb + l * 8u), vld1_u8(wb + 64u + l * 8u));
+                int8x16_t w_lo = vreinterpretq_s8_u8(vshlq_n_u8(packed, 4));
+                int8x16_t w_hi = vreinterpretq_s8_u8(vandq_u8(packed, hi_mask));
+                int32x4_t s = ampk_neon_dot16(ampk_neon_dot16(vdupq_n_s32(0), w_lo, a0), w_hi, a1);
+                int32_t isum = vaddvq_s32(s) / 16;
+                float dw = ampk_f16_to_f32(ampk_load_u16(ws + (b * 8u + l) * 2u));
+                acc[l][b & 1u] += (float)isum * (dw * da);
+            }
+        }
+        for (size_t l = 0; l < 8u; l++) out[t * 8u + l] = acc[l][0] + acc[l][1];
     }
-    return ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
+}
+
+/* Shared strided Q4_K dot core for Layout 0 and Layout 3 (noinline keeps both entry points tiny). */
+__attribute__((noinline))
+static float ampk_neon_dot_q4_k_strided(const uint8_t *hdr, size_t h_stride, const uint8_t *qs,
+                                        size_t q_stride, const uint8_t *a, size_t nb) {
+    float acc[2] = {0.0f, 0.0f};
+    const uint8x16_t low_mask = vdupq_n_u8(0x0Fu);
+    for (size_t s = 0; s < nb; s++) {
+        const uint8_t *hb = hdr + s * h_stride;
+        const uint8_t *qb = qs + s * q_stride;
+        const uint8_t *ab = a + s * AMPK_A8_256_BYTES;
+        int32_t sum_s = 0, sum_m = 0;
+        for (unsigned p = 0; p < 4u; p++) {
+            int32_t sc0, m0, sc1, m1;
+            ampk_q4_k_decode_sc_m(hb + 4, 2u * p, &sc0, &m0);
+            ampk_q4_k_decode_sc_m(hb + 4, 2u * p + 1u, &sc1, &m1);
+            const uint8_t *qp = qb + p * 32u;
+            const uint8_t *ap0 = ab + 20u + p * 64u;
+            const uint8_t *ap1 = ap0 + 32u;
+            uint8x16_t q0 = vld1q_u8(qp), q1 = vld1q_u8(qp + 16);
+            int32x4_t d0 = ampk_neon_dot16(vdupq_n_s32(0), vreinterpretq_s8_u8(vandq_u8(q0, low_mask)),
+                                           vld1q_s8((const int8_t *)ap0));
+            d0 = ampk_neon_dot16(d0, vreinterpretq_s8_u8(vandq_u8(q1, low_mask)), vld1q_s8((const int8_t *)(ap0 + 16)));
+            int32x4_t d1 = ampk_neon_dot16(vdupq_n_s32(0), vreinterpretq_s8_u8(vshrq_n_u8(q0, 4)),
+                                           vld1q_s8((const int8_t *)ap1));
+            d1 = ampk_neon_dot16(d1, vreinterpretq_s8_u8(vshrq_n_u8(q1, 4)), vld1q_s8((const int8_t *)(ap1 + 16)));
+            int32_t bs0 = (int32_t)(int16_t)ampk_load_u16(ab + 4u + (2u * p) * 2u);
+            int32_t bs1 = (int32_t)(int16_t)ampk_load_u16(ab + 4u + (2u * p + 1u) * 2u);
+            sum_s += sc0 * vaddvq_s32(d0) + sc1 * vaddvq_s32(d1);
+            sum_m += m0 * bs0 + m1 * bs1;
+        }
+        float dw = ampk_f16_to_f32(ampk_load_u16(hb));
+        float dmin = ampk_f16_to_f32(ampk_load_u16(hb + 2));
+        float da = ampk_bits_f32(ampk_load_u32(ab));
+        float t1 = (float)sum_s * (dw * da);
+        float t2 = (float)sum_m * (dmin * da);
+        acc[s & 1u] += (t1 - t2);
+    }
+    return acc[0] + acc[1];
+}
+
+float AMPK_TIER_FN(ampk_dot_q4_k_a8_256_)(const uint8_t *w, const uint8_t *a, size_t nb) {
+    return ampk_neon_dot_q4_k_strided(w, AMPK_Q4_K_BYTES, w + 16, AMPK_Q4_K_BYTES, a, nb);
+}
+
+float AMPK_TIER_FN(ampk_dot_q4_k_l3_a8_256_)(const uint8_t *wq, const uint8_t *wh, const uint8_t *a, size_t nb) {
+    return ampk_neon_dot_q4_k_strided(wh, AMPK_Q4_K_HDR_BYTES, wq, AMPK_Q4_K_Q_BYTES, a, nb);
+}
+
+/* Shared strided Q6_K dot core for Layout 0 and Layout 3. */
+__attribute__((noinline))
+static float ampk_neon_dot_q6_k_strided(const uint8_t *hdr, size_t h_stride, const uint8_t *qs,
+                                        size_t q_stride, const uint8_t *a, size_t nb) {
+    float acc[2] = {0.0f, 0.0f};
+    const uint8x16_t m0f = vdupq_n_u8(0x0Fu);
+    const uint8x16_t m03 = vdupq_n_u8(0x03u);
+    const int8x16_t c32 = vdupq_n_s8(32);
+    for (size_t s = 0; s < nb; s++) {
+        const uint8_t *hb = hdr + s * h_stride;
+        const uint8_t *qb = qs + s * q_stride;
+        const uint8_t *ab = a + s * AMPK_A8_256_BYTES;
+        int32_t sum_s = 0;
+        for (unsigned half = 0; half < 2u; half++) {
+            const uint8_t *ql = qb + half * 64u;
+            const uint8_t *qh = qb + 128u + half * 32u;
+            const uint8_t *sc = hb + half * 8u;
+            const uint8_t *aq = ab + 20u + half * 128u;
+            for (unsigned is = 0; is < 2u; is++) {
+                unsigned o = is * 16u;
+                uint8x16_t ql0 = vld1q_u8(ql + o), ql1 = vld1q_u8(ql + o + 32u), qh0 = vld1q_u8(qh + o);
+                int8x16_t q1 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql0, m0f), vshlq_n_u8(vandq_u8(qh0, m03), 4))), c32);
+                int8x16_t q2 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql1, m0f), vshlq_n_u8(vandq_u8(vshrq_n_u8(qh0, 2), m03), 4))), c32);
+                int8x16_t q3 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(ql0, 4), vshlq_n_u8(vandq_u8(vshrq_n_u8(qh0, 4), m03), 4))), c32);
+                int8x16_t q4 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(ql1, 4), vshlq_n_u8(vshrq_n_u8(qh0, 6), 4))), c32);
+                int32_t d0 = vaddvq_s32(ampk_neon_dot16(vdupq_n_s32(0), q1, vld1q_s8((const int8_t *)(aq + o))));
+                int32_t d2 = vaddvq_s32(ampk_neon_dot16(vdupq_n_s32(0), q2, vld1q_s8((const int8_t *)(aq + o + 32u))));
+                int32_t d4 = vaddvq_s32(ampk_neon_dot16(vdupq_n_s32(0), q3, vld1q_s8((const int8_t *)(aq + o + 64u))));
+                int32_t d6 = vaddvq_s32(ampk_neon_dot16(vdupq_n_s32(0), q4, vld1q_s8((const int8_t *)(aq + o + 96u))));
+                sum_s += (int32_t)(int8_t)sc[is] * d0 + (int32_t)(int8_t)sc[is + 2u] * d2 +
+                         (int32_t)(int8_t)sc[is + 4u] * d4 + (int32_t)(int8_t)sc[is + 6u] * d6;
+            }
+        }
+        float dw = ampk_f16_to_f32(ampk_load_u16(hb + 16));
+        float da = ampk_bits_f32(ampk_load_u32(ab));
+        acc[s & 1u] += (float)sum_s * (dw * da);
+    }
+    return acc[0] + acc[1];
+}
+
+float AMPK_TIER_FN(ampk_dot_q6_k_a8_256_)(const uint8_t *w, const uint8_t *a, size_t nb) {
+    return ampk_neon_dot_q6_k_strided(w + 192, AMPK_Q6_K_BYTES, w, AMPK_Q6_K_BYTES, a, nb);
+}
+
+float AMPK_TIER_FN(ampk_dot_q6_k_l3_a8_256_)(const uint8_t *wq, const uint8_t *wh, const uint8_t *a, size_t nb) {
+    return ampk_neon_dot_q6_k_strided(wh, AMPK_Q6_K_HDR_BYTES, wq, AMPK_Q6_K_Q_BYTES, a, nb);
 }
 
 #endif /* AMPK_NEON_IMPL_H */

@@ -9,7 +9,7 @@
   (export inputs-from input-from
           skip-mark fails-of skips-of skip
           mk-assigns mk-flags prod-flags base-flags
-          host-os-arch host-isa host-dotprod native-tiers
+          host-os-arch host-isa host-isa-feat host-dotprod host-i8mm native-tiers
           opt-list find-lld find-wasm-clang find-wasm-ld wasm-compile-objs
           strip-index first-diff at-list compare-verdicts
           canary-run mutate-source mutant-outcome memory-cap
@@ -87,15 +87,20 @@
   (def host-os-arch () -> (pair str str) (!io !exec)
     (cons (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)) (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
 
-  ;; The native architecture flags of a unit on this host, matching Makefile's MLM_ISA and MLM_ISA_DOTPROD: none
-  ;; off AArch64, -march=armv8-a or -march=armv8.2-a+dotprod on AArch64, plus -mcpu=generic on Apple.
-  (def host-isa ((dotprod bool)) -> (list str) (!io !exec)
+  ;; The native architecture flags of a unit on this host for feature set feat ("" / "dotprod" / "i8mm").
+  (def host-isa-feat ((feat str)) -> (list str) (!io !exec)
     (let* ((h (host-os-arch))
-           (march (if dotprod "-march=armv8.2-a+dotprod" "-march=armv8-a")))
+           (march (cond ((equal feat "i8mm") "-march=armv8.2-a+dotprod+i8mm")
+                        ((equal feat "dotprod") "-march=armv8.2-a+dotprod")
+                        (t "-march=armv8-a"))))
       (cond
         ((equal (cdr h) "aarch64") (list march))
         ((equal (cdr h) "arm64") (list "-mcpu=generic" march))
         (t nil))))
+
+  ;; Compatibility wrapper for host-isa-feat (nil -> baseline, t -> dotprod).
+  (def host-isa ((dotprod bool)) -> (list str) (!io !exec)
+    (host-isa-feat (if dotprod "dotprod" "")))
 
   ;; DotProd on this host from a source independent of ampk_cpu.c: 1 present, 0 absent, -1 when the probe is
   ;; unavailable (Apple: /usr/sbin/sysctl hw.optional.arm.FEAT_DotProd; Linux: asimddp in /proc/cpuinfo).
@@ -111,12 +116,25 @@
              (cond ((not (fx= (at r 0) 0)) -1) ((equal (s/trim (at r 1)) "1") 1) (t 0)))))
         (t 0))))
 
-  ;; The tiers a native harness runs on this host: scalar everywhere; on AArch64 also neon, and dotprod when
-  ;; host-dotprod reports DotProd.
+  ;; I8MM on this host from a source independent of ampk_cpu.c: 1 present, 0 absent, -1 when unavailable.
+  (def host-i8mm () -> i64 (!io !fs-ro !exec)
+    (let ((h (host-os-arch)))
+      (cond
+        ((equal (cdr h) "aarch64")
+         (if (sh/file-p "/proc/cpuinfo") (if (s/contains (read-file "/proc/cpuinfo") " i8mm") 1 0) -1))
+        ((equal (cdr h) "arm64")
+         (if (not (sh/exec-p "/usr/sbin/sysctl"))
+           -1
+           (let ((r (sh/exec-cmd (list "/usr/sbin/sysctl" "-n" "hw.optional.arm.FEAT_I8MM") "")))
+             (cond ((not (fx= (at r 0) 0)) -1) ((equal (s/trim (at r 1)) "1") 1) (t 0)))))
+        (t 0))))
+
+  ;; The tiers a native harness runs on this host: scalar everywhere; on AArch64 also neon, dotprod and i8mm.
   (def native-tiers () -> (list str) (!io !fs-ro !exec)
     (let ((h (host-os-arch)))
       (cond
         ((not (or (equal (cdr h) "aarch64") (equal (cdr h) "arm64"))) (list "scalar"))
+        ((and (fx= (host-dotprod) 1) (fx= (host-i8mm) 1)) (list "scalar" "neon" "dotprod" "i8mm"))
         ((fx= (host-dotprod) 1) (list "scalar" "neon" "dotprod"))
         (t (list "scalar" "neon")))))
 
