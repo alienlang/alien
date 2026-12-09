@@ -13,10 +13,10 @@ Runnable examples demonstrating **AlienBrowser**: the live zero-import Retina Hi
 ## 2. Live Interactive WebAssembly Browser Playground (`web/` + `browser_wasm.aln`)
 
 Try it live at **[https://alienlang.github.io/alien/browser/](https://alienlang.github.io/alien/browser/)**!
-Compiled to `wasm32-web` with **0 Wasm imports** (Lean Split Live Web `3.98 MiB` raw / `1.56 MiB` gz + Lazy Media `1.01 MiB` raw / `413 KiB` gz, or Unified Full `5.13 MiB` raw / `2.02 MiB` gz with **39 C-ABI exports**: 16 core/audit/render + 8 HiDPI real-web + 6 V9 media/forms/find + 5 V10 PDF/WAV/FLAC/hover/select + 4 V11 Reader Mode/focus/ADML v1 WAL):
+Compiled to `wasm32-web` with **0 Wasm imports** (Lean Split Live Web `3.29 MiB` raw / `1.28 MiB` gz9, `-39.6%` gz smaller than Full with 0 cold media fetches, + Lazy On-Demand Media `2.15 MiB` raw / `876 KiB` gz9 for PNG/JPEG/GIF/WebP/BMP/SVG + PDF + FLAC/WAV + Zstd, or Unified Full `5.40 MiB` raw / `2.12 MiB` gz9 with **43 C-ABI exports**; iOS Simulator Mobile Safari localhost smoke run serving `examples/alien_browser/web/` on `http://127.0.0.1` with `?v=12.0`: `17 ms` warm / `129 ms` cold Wasm32 boot and `27 ms` render):
 - **Real URL loading & forgiving HTML5/CSS4/JS-DOM engine (`browser.web_engine`):** Enter real `https://` URLs (`example.com`, `info.cern.ch`, `lite.cnn.com`, `text.npr.org`, `en.wikipedia.org/wiki/...`) or `aml://home`, with `sec_url` SSRF auditing, sleek top loading progress indicator, clickable links with hover preview, smooth wheel/touch scroll, and graceful ignore of unknown tags/CSS/ES2024 syntax.
 - **Crisp Retina HiDPI TrueType typography:** Pure-Alien `lib/ttf.aln` + `browser.glyph_atlas` rendering SIL OFL 1.1 subsetted `sans.ttf`, `bold.ttf`, and `mono.ttf` (`51 KiB` gz total) at exact `devicePixelRatio` physical pixels (`8.3 ms` 1600x1000 scroll repaint).
-- **Live Markup (`</>`) & DevTools (`⚙`) drawers:** Edit HTML, CSS, JS, or AML live with immediate keystroke rerendering, plus read-only DevTools security/DOM inspection (**408** Lean 4 `0 sorry` proofs, **655/655** security assertions).
+- **Live Markup (`</>`) & DevTools (`⚙`) drawers:** Edit HTML, CSS, JS, or AML live with immediate keystroke rerendering, plus read-only DevTools security/DOM inspection (**444** Lean 4 `0 sorry` proofs, **731/731** security assertions, **7.0M** fuzz trials, **66/66** offline corpus pages).
 
 ```sh
 # 1. Lean Split Live Web + Lazy Media (recommended for web/mobile cold start; 0 Wasm imports each)
@@ -27,7 +27,7 @@ build/alien --target wasm32-web -O2 --wasm-strip --lib-dir lib \
   --file examples/alien_browser/browser_wasm_media.aln \
   --out-obj examples/alien_browser/web/alien_browser_media.wasm
 
-# 2. Unified Full Playground (all 39 C-ABI exports in one zero-import module)
+# 2. Unified Full Playground (all 43 C-ABI exports in one zero-import module)
 build/alien --target wasm32-web -O2 --wasm-strip --lib-dir lib \
   --file examples/alien_browser/browser_wasm.aln \
   --out-obj examples/alien_browser/web/alien_browser.wasm
@@ -37,8 +37,8 @@ python3 -m http.server 8088 --directory examples/alien_browser/web
 ```
 
 Two additional stripped zero-import Wasm32 profiles are also provided:
-- **Slim AML+Paint (`browser_wasm_slim.aln`):** `1.04 MiB` raw (`421 KiB` gz), 3 exports.
-- **Ultra-Slim Binary AML & Security Core (`browser_wasm_core.aln`):** `535 KiB` raw (`221 KiB` gz), 4 exports.
+- **Slim AML+Paint (`browser_wasm_slim.aln`):** `1.04 MiB` raw (`422 KiB` gz9), 3 exports.
+- **Ultra-Slim Binary AML & Security Core (`browser_wasm_core.aln`):** `535 KiB` raw (`221 KiB` gz9, `9.8x` gz / `10.3x` raw smaller than Full), 4 exports.
 
 ## 1. Native CLI (`browser_cli.aln`)
 
@@ -63,7 +63,7 @@ build/alien --lib-dir lib -O2 --file examples/alien_browser/browser_cli.aln --bi
 - `examples/alien_browser/os_app_browser.aln` & `examples/alien_browser/os_shell_browser_demo.aln` -- Tier-1 AlienOS pure browser app
 - `examples/alien_browser/touch_browser_demo.aln` -- Bidirectional `AML <-> AlienTouch` UI bridge + 2D CSS Grid lowering
 
-Run all **16 unified verification gates**:
+Run all **17 unified verification gates**:
 
 ```sh
 ./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln
