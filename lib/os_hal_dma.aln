@@ -5,9 +5,12 @@
 ;;; identity (Peripheral/PrimeCell IDs checked by dma-init-begin), exclusive cache-line-aligned bounce buffers,
 ;;; CPU-to-DMA bus address offset, and qualified fixed-address FIFO endpoints (width, request line, direction).
 ;;; Transfers use single-transfer mode (LLI = 0) chunked to the 12-bit TransferSize limit (4095 transfers).
-;;; On success, timeout, error, or abort, halts Configuration.H, polls Active == 0, disables the channel,
-;;; clears TC/Error interrupt status, runs post-retirement cache invalidation, and only then reports the
-;;; bounce buffer as retired (diag = DMA-DIAG-RETIRED); an unconfirmed halt returns diag = 0 (quarantined).
+;;; On success, timeout, error, or abort, directly clears Configuration.E = 0 (ARM DDI 0196 Section 3.3.13,
+;;; avoiding autonomous-completion re-enable races; aborts may leave a partial transfer), polls E == 0 and
+;;; Active == 0, clears TC/Error interrupt status, runs post-retirement cache invalidation, confirms
+;;; ENBLD_CHNS == 0, and only then reports the bounce buffer as retired (diag = DMA-DIAG-RETIRED); an
+;;; unconfirmed disable returns diag = 0 (quarantined). All transfer and abort paths require a DmaBound
+;;; attachment produced by dma-init-begin + dma-bind-from-init pinning the full DmaCfg resource policy.
 ;;; Specification: docs/ALIEN-OS-HW-HAL-DESIGN.md (Sections 3.2, 3.3, 4.2, 6.1, 7.1, A.1).
 
 (module os_hal_dma
@@ -28,7 +31,7 @@
     DmaDesc make-dmadesc dmadesc-p dmadesc-src dmadesc-dst dmadesc-len dmadesc-dir
     DmaRegSpec make-dmaregspec dmaregspec-p dmaregspec-off dmaregspec-width
     dmaregspec-rw dmaregspec-readback
-    DmaBound dmabound-p dmabound-cfg-fp dmabound-gen dmabound-qualified
+    DmaBound dmabound-p dmabound-cfg dmabound-gen dmabound-qualified
     dma-cfg-ok-p dma-desc-ok-p dma-reg-table dma-bind-from-init dma-bound-ok-p
     dma-init-begin dma-xfer-begin dma-xfer-begin-bound dma-abort-begin dma-step)
 
@@ -131,8 +134,8 @@
   ;; Frozen register table entry: byte offset, exact width (4), rw mask (1 RO, 2 WO, 3 RW) and readback flag.
   (struct DmaRegSpec (off i64) (width i64) (rw i64) (readback bool))
 
-  ;; Identity-qualified PL080 controller attachment produced from dma-init-begin (constructor is private).
-  (struct DmaBound (cfg-fp i64) (gen i64) (qualified bool))
+  ;; Identity-qualified PL080 controller attachment produced from dma-init-begin pinning the full DmaCfg policy.
+  (struct DmaBound (cfg DmaCfg) (gen i64) (qualified bool))
 
   ;; Compute deterministic 31-bit fingerprint of DmaCfg controller identity (kind, win, ch, dma-offset).
   (def- dma-cfg-fp ((cfg DmaCfg)) -> i64
@@ -343,12 +346,12 @@
   (def- bad-state ((code-id i64)) -> ht/DrvState
     (ht/make-drvstate 0 (vec 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 code-id) ""))
 
-  ;; Verify that bound is a qualified PL080 init attachment bound to cfg and live epoch gen.
+  ;; Verify that bound is a qualified PL080 init attachment bound to exact cfg policy and live epoch gen.
   (def dma-bound-ok-p ((cfg DmaCfg) (bound DmaBound) (gen i64)) -> bool
     (and (dma-cfg-ok-p cfg) (dmabound-qualified bound) (fx> gen 0)
-         (fx= (dmabound-gen bound) gen) (fx= (dmabound-cfg-fp bound) (dma-cfg-fp cfg))))
+         (fx= (dmabound-gen bound) gen) (equal (dmabound-cfg bound) cfg)))
 
-  ;; Build a qualified DmaBound from a successful dma-init-begin DevOutcome (kernel adapter trust boundary).
+  ;; Build a qualified DmaBound from a successful dma-init-begin DevOutcome pinning the full DmaCfg policy.
   (def dma-bind-from-init ((cfg DmaCfg) (out ht/DevOutcome) (gen i64)) -> (res/Result DmaBound str)
     (if (or (not (dma-cfg-ok-p cfg)) (fx<= gen 0) (not (fx= (ht/dev-outcome-tag out) 0)))
       (res/Err "ERR_ARG")
@@ -360,7 +363,7 @@
              (cond
                ((not (fx= magic 1347170384)) (res/Err "ERR_CORRUPT"))
                ((not (fx= fp (dma-cfg-fp cfg))) (res/Err "ERR_RIGHTS"))
-               (t (res/Ok (make-dmabound fp gen t)))))))
+               (t (res/Ok (make-dmabound cfg gen t)))))))
         (_ (res/Err "ERR_ARG")))))
 
   ;; Map refusal token string to numeric code-id (1 ERR_ARG, 2 ERR_RIGHTS, 3 ERR_LIMIT, 4 ERR_KIND).
@@ -377,36 +380,41 @@
                              0 0 0 0 (dma-cfg-fp cfg) 0 0)
                         "")))
 
-  ;; Begin a validated PL080 DMA transfer bound to an identity-verified DmaBound attachment and live gen.
+  ;; Begin a validated PL080 DMA transfer bound to exact cfg policy, identity-verified DmaBound and live gen.
   (def dma-xfer-begin-bound ((cfg DmaCfg) (bound DmaBound) (gen i64) (desc DmaDesc)) -> ht/DrvState
     (if (not (dma-bound-ok-p cfg bound gen))
       (bad-state 4)
-      (dma-xfer-begin cfg desc)))
+      (dma-xfer-begin bound gen desc)))
 
-  ;; Begin a validated PL080 DMA transfer (LLI = 0, chunked to 4095 transfers); invalid descriptors emit 0 ops.
+  ;; Begin a validated PL080 DMA transfer (LLI = 0, chunked to 4095 transfers) using a qualified DmaBound.
   ;; Words: [0]=op [1]=win [2]=ch [3]=cl [4]=cpu-src [5]=cpu-dst [6]=full-len [7]=dir
   ;;        [8]=poll-us [9]=max-polls [10]=dma-off [11]=width [12]=req-line [13]=done-bytes
   ;;        [14]=chunk-bytes [15]=polls [16]=final-status (0=ok, 1=timeout, 2=fault)
-  (def dma-xfer-begin ((cfg DmaCfg) (desc DmaDesc)) -> ht/DrvState
-    (match (desc-resolve cfg desc)
-      ((res/Err tok) (bad-state (err-id tok)))
-      ((res/Ok wr)
-       (ht/make-drvstate 0
-                         (vec 1 (dmacfg-win cfg) (dmacfg-ch cfg) (dmacfg-cache-line cfg)
-                              (dmadesc-src desc) (dmadesc-dst desc) (dmadesc-len desc) (dmadesc-dir desc)
-                              (dmacfg-poll-us cfg) (dmacfg-max-polls cfg) (dmacfg-dma-offset cfg)
-                              (at wr 0) (at wr 1) 0 0 0 0)
-                         ""))))
+  (def dma-xfer-begin ((bound DmaBound) (gen i64) (desc DmaDesc)) -> ht/DrvState
+    (let ((cfg (dmabound-cfg bound)))
+      (if (not (dma-bound-ok-p cfg bound gen))
+        (bad-state 4)
+        (match (desc-resolve cfg desc)
+          ((res/Err tok) (bad-state (err-id tok)))
+          ((res/Ok wr)
+           (ht/make-drvstate 0
+                             (vec 1 (dmacfg-win cfg) (dmacfg-ch cfg) (dmacfg-cache-line cfg)
+                                  (dmadesc-src desc) (dmadesc-dst desc) (dmadesc-len desc) (dmadesc-dir desc)
+                                  (dmacfg-poll-us cfg) (dmacfg-max-polls cfg) (dmacfg-dma-offset cfg)
+                                  (at wr 0) (at wr 1) 0 0 0 0)
+                             ""))))))
 
-  ;; Begin aborting an active PL080 channel: halts Configuration.H, waits Active=0, disables, clears IRQs.
-  (def dma-abort-begin ((cfg DmaCfg)) -> ht/DrvState
-    (if (not (dma-cfg-ok-p cfg))
-      (bad-state 1)
-      (ht/make-drvstate 0
-                        (vec 2 (dmacfg-win cfg) (dmacfg-ch cfg) (dmacfg-cache-line cfg)
-                             0 0 0 0 (dmacfg-poll-us cfg) (dmacfg-max-polls cfg)
-                             (dmacfg-dma-offset cfg) 0 0 0 0 0 0)
-                        "")))
+  ;; Begin aborting an active PL080 channel via direct E=0 disable (ARM DDI 0196 Section 3.3.13); waits
+  ;; E=0 and Active=0, clears IRQs and checks ENBLD_CHNS (possible partial transfer; reports QUARANTINED).
+  (def dma-abort-begin ((bound DmaBound) (gen i64)) -> ht/DrvState
+    (let ((cfg (dmabound-cfg bound)))
+      (if (not (dma-bound-ok-p cfg bound gen))
+        (bad-state 4)
+        (ht/make-drvstate 0
+                          (vec 2 (dmacfg-win cfg) (dmacfg-ch cfg) (dmacfg-cache-line cfg)
+                               0 0 0 0 (dmacfg-poll-us cfg) (dmacfg-max-polls cfg)
+                               (dmacfg-dma-offset cfg) 0 0 0 0 0 0)
+                          ""))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. PL080 programming, chunking and retirement helpers
