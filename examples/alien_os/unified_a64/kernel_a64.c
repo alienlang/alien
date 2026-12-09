@@ -41,8 +41,17 @@ static int64_t sys_floor_advance(void) {
   return (int64_t)ver;
 }
 
+static void a64_idle_el1(void) {
+  /* EL1 idle loop with IRQs unmasked so scheduler ticks / SGI kicks can dispatch runnable domains. */
+  __asm__ volatile("msr daifclr, #2" ::: "memory");
+  for (;;) {
+    __asm__ volatile("wfi");
+  }
+}
+
 /* EL0 synchronous exception dispatcher: only EC==0x15 with imm16==0 enters a64_handle_svc;
- * all other EL0 sync faults (aborts, FP traps, non-zero SVC) terminate the faulting domain. */
+ * all other EL0 sync faults (aborts, FP traps, non-zero SVC) terminate the faulting domain,
+ * switch TTBR0_EL1 away, and eret to the IRQ-enabled EL1 idle scheduler loop (never hanging the CPU). */
 void a64_handle_el0_sync(a64_trap_frame_t *tf, uint64_t esr) {
   uint32_t ec = (uint32_t)((esr >> 26) & 0x3fU);
   uint32_t imm = (uint32_t)(esr & 0xffffU);
@@ -56,11 +65,14 @@ void a64_handle_el0_sync(a64_trap_frame_t *tf, uint64_t esr) {
   a64_spin_lock(&g_sched_lock);
   (void)cut1_end_locked(caller_slot, caller_gen);
   g_percpu[cpu].cur_dom_dying = 1U;
+  g_percpu[cpu].loaded_slot = ST_ND;
+  g_percpu[cpu].loaded_gen = 0ULL;
   a64_spin_unlock(&g_sched_lock);
-  /* Never eret back to the faulting EL0 instruction; park until scheduler switches away. */
-  for (;;) {
-    __asm__ volatile("wfe");
-  }
+  /* Switch TTBR0_EL1 away from the retiring user ASID and eret to EL1h with IRQs unmasked (SPSR=0x5). */
+  __asm__ volatile("msr ttbr0_el1, xzr\n"
+                   "isb\n" ::: "memory");
+  tf->elr_el1 = (uint64_t)(uintptr_t)a64_idle_el1;
+  tf->spsr_el1 = 0x5ULL;
 }
 
 void a64_handle_svc(a64_trap_frame_t *tf, uint64_t esr) {
@@ -117,6 +129,7 @@ void a64_handle_svc(a64_trap_frame_t *tf, uint64_t esr) {
         ret = sys_floor_advance();
         break;
       case SYS_DOMAIN_SPAWN_CERT:
+        /* Fail-closed until Stage-1 verified snapshot loading binds g_kernel_snapshot_valid = 1. */
         if (!a64_dom_id_allowed(a0) || !__atomic_load_n(&g_kernel_snapshot_valid, __ATOMIC_ACQUIRE)) {
           ret = AOS_EPERM;
         } else {
@@ -152,12 +165,19 @@ void a64_handle_irq(a64_trap_frame_t *tf) {
 
 void a64_kernel_main(uint64_t dtb_pa) {
   (void)dtb_pa;
+  uint64_t mpidr = 0ULL;
+  __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+  uint64_t cpu_id = mpidr & 0xffULL;
+  if (cpu_id >= A64_MAX_CPUS) {
+    for (;;) {
+      __asm__ volatile("wfe");
+    }
+  }
+  __asm__ volatile("msr tpidr_el1, %0\nisb\n" :: "r"(cpu_id) : "memory");
   a64_mmu_init_el1();
   a64_gicv3_init();
   if (a64_virtio_probe_all() != 0) {
     g_health_state = HEALTH_DEGRADED;
   }
-  for (;;) {
-    __asm__ volatile("wfi");
-  }
+  a64_idle_el1();
 }
