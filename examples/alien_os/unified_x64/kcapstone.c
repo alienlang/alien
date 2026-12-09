@@ -619,6 +619,7 @@ static i64 spawn_from_snapshot(u32 dom_id, int parent_slot) {
 static u64 ticket_ttl_ns(u32 dst_dom_id, u16 opcode) {
     if (dst_dom_id == DOM_DISPLAY && opcode == OP_UI_POLL_GESTURE) return 1000000000ull;
     if (dst_dom_id == DOM_DISPLAY && opcode == OP_UI_CONSENT_REQ) return 5000000000ull;
+    if (dst_dom_id == DOM_FILES && opcode == OP_FS_CREATE) return 2000000000ull;
     if (dst_dom_id == DOM_KERNEL && (opcode == OP_NET_UDP_DIAL_SEND || opcode == OP_NET_CONSENT_UDP_SEND))
         return 2000000000ull;
     return 500000000ull;
