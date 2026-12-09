@@ -170,7 +170,24 @@
                    (match (rg/hlc-receive h-loc h-last c-max skew)
                      ((res/Ok r) (and (not (rg/hlcreceiveresult-quarantined r))
                                       (rg/hlcreceiveresult-ceiling-clamped r)
-                                      (fx= (rg/hlc-cmp (rg/hlcreceiveresult-clock r) h-loc) 0))) (_ nil))))
+                                      (fx= (rg/hlc-cmp (rg/hlcreceiveresult-clock r) h-loc) 0))) (_ nil))
+                   ;; Large max-skew = DB-U60-MAX with pt > 0 must never overflow pt + max-skew!
+                   (match (rg/hlc-receive h-loc (rg/make-hlc 2000 3) 1000 (dbt/DB-U60-MAX))
+                     ((res/Ok r) (and (not (rg/hlcreceiveresult-quarantined r))
+                                      (not (rg/hlcreceiveresult-ceiling-clamped r))
+                                      (fx= (rg/hlc-ms (rg/hlcreceiveresult-clock r)) 2000)
+                                      (fx= (rg/hlc-counter (rg/hlcreceiveresult-clock r)) 4))) (_ nil))
+                   ;; Exact last valid stamp (C-1, 0xFFFF) reachable via receive from (C-1, 65534)!
+                   (match (rg/hlc-receive (rg/make-hlc c-max 65534) (rg/make-hlc c-max 65534) c-max skew)
+                     ((res/Ok r) (and (not (rg/hlcreceiveresult-quarantined r))
+                                      (not (rg/hlcreceiveresult-ceiling-clamped r))
+                                      (fx= (rg/hlc-cmp (rg/hlcreceiveresult-clock r) h-last) 0))) (_ nil))
+                   ;; Local (C-1, 65534) receiving (C-1, 65535) clamps instead of overflowing C!
+                   (match (rg/hlc-receive (rg/make-hlc c-max 65534) h-last c-max skew)
+                     ((res/Ok r) (and (not (rg/hlcreceiveresult-quarantined r))
+                                      (rg/hlcreceiveresult-ceiling-clamped r)
+                                      (fx= (rg/hlc-cmp (rg/hlcreceiveresult-clock r) (rg/make-hlc c-max 65534)) 0)))
+                     (_ nil))))
          (chk "write-version: no-overwritten, ev>sup, quarantined sup without moving local clock, C-exhaust"
               (and (fx= (err-code (rg/hlc-write-version h-loc 1000 (rg/hlc-zero) nil 0)) 1)
                    (match (rg/hlc-write-version h-loc 2000 (rg/hlc-zero) nil 42)

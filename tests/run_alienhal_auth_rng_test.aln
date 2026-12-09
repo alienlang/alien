@@ -1214,11 +1214,31 @@
                  "assert.throws(() => brStuck.getRandomBytes(32), /refused release/);"
                  "assert.throws(() => br.getRandomBytes(0), RangeError); assert.throws(() => br.getRandomBytes(65537), RangeError);"
                  "br.registerWorker(7, { terminate() { terminated++; } }, 1000, 200, 100);"
+                 "assert.throws(() => br.registerWorker(7, { terminate() {} }, 1000, 0, 100), /already registered/);"
                  "assert.deepEqual(br.pollWatchdog(1200), []);"
                  "assert.equal(br.heartbeat(7, 1200), true);"
                  "assert.equal(br.heartbeat(7, 2500), false);"
                  "assert.deepEqual(br.pollWatchdog(2500), [7]);"
                  "assert.equal(terminated, 1);"
+                 "const fakeMem = new Uint8Array(4096);"
+                 "const fakeWasm = { memory: { buffer: fakeMem.buffer }, alien_wasm_alloc: () => 64, alien_wasm_free: () => {}, hal_rng_ingest: () => 0, hal_rng_release: (n, now, p) => { fakeMem.fill(0xab, p, p + Number(n)); return Number(n); } };"
+                 "const fh = createWasmRngHooks(fakeWasm, () => 1000);"
+                 "fh.onEntropySample({ srcKind: 7, sampleSeq: 1, bytes: new Uint8Array(32).fill(0xcd) });"
+                 "assert.equal(fakeMem.slice(64, 96).every((b) => b === 0), true);"
+                 "assert.equal(fh.releaseGate(32).length, 32);"
+                 "assert.equal(fakeMem.slice(64, 96).every((b) => b === 0), true);"
+                 "const oomH = createWasmRngHooks({ ...fakeWasm, alien_wasm_alloc: () => 0 }, () => 1000);"
+                 "assert.throws(() => oomH.onEntropySample({ srcKind: 7, sampleSeq: 1, bytes: new Uint8Array(32) }), /alien_wasm_alloc failed/);"
+                 "assert.throws(() => oomH.releaseGate(32), /alien_wasm_alloc failed/);"
+                 "assert.throws(() => fh.onEntropySample({ srcKind: 7, sampleSeq: 1, bytes: [1, 2, 3] }), TypeError);"
+                 "assert.throws(() => fh.onEntropySample({ srcKind: 7, sampleSeq: 1, bytes: new Uint8Array(0) }), RangeError);"
+                 "assert.throws(() => fh.onEntropySample({ srcKind: 7, sampleSeq: 1, bytes: new Uint8Array(65537) }), RangeError);"
+                 "assert.throws(() => fh.releaseGate(0), RangeError);"
+                 "let oobFrees = 0;"
+                 "const oobH = createWasmRngHooks({ ...fakeWasm, alien_wasm_alloc: () => 4096, alien_wasm_free: () => { oobFrees++; } }, () => 1000);"
+                 "assert.throws(() => oobH.onEntropySample({ srcKind: 7, sampleSeq: 1, bytes: new Uint8Array(32) }), RangeError);"
+                 "assert.throws(() => oobH.releaseGate(32), RangeError);"
+                 "assert.equal(oobFrees, 2);"
                  "const detach = br.attachPowerHooks((e) => hooks.push(e.event));"
                  "br.triggerLifecycle('beforeunload'); br.triggerLifecycle('pagehide'); detach();"
                  "assert.deepEqual(hooks, ['beforeunload', 'pagehide']);"
@@ -1313,6 +1333,47 @@
       (ck "fuzz-rng-cutoffs-h1-8" (fuzz-rng-cutoffs 1))
       (ck "fuzz-brownout-root23-all8" (fuzz-brownout 0 xn-pf)))))
 
+;; Section 6b: Boundary hardening regressions across Roughtime, k-hull, os_rng quota bounds, and os_power_xn.
+(def- test-boundary-hardening () -> (list (pair str bool))
+  (let* ((req (res/ok-val (ta/rt-build-request (fill-bytes 32 82 (strbuf-new 32)))))
+         (path32 (fill-bytes 1024 80 (strbuf-new 1024)))
+         (merkle-ovf (ta/rt-merkle-root req 4294967296 path32))
+         (kh-inv (ta/time-auth-k-hull (list (cons 10 200) (cons 100 50)) 1))
+         (u32-oob (ta/rt-u32-le-dec "AB" 0))
+         (u32-neg (ta/rt-u32-le-dec "ABCD" -1))
+         (u64-oob (ta/rt-u64-le-dec "ABCDEF" 0))
+         ;; os_rng enforces exact 52-bit bounds on quota-bps and now-ms (2^52-1 accepted, 2^52 rejected).
+         (g128 (rng/make-rnggen128 1 0 0 0))
+         (sp-s1 (rng/make-rngsourcespec 1 (rng/RNG-SRC-STAGE1-SEED) (rng/RNG-CLASS-STAGE1-SEED) 256 0 0 0 t nil))
+         (ops (mk-test-drbg))
+         ((rs0 rng/RngState) (rng/rng-state-open 1 g128 t nil 1000 (list sp-s1) ops))
+         ((rs1 rng/RngState) (rng/rng-state-ingest-stage1-seed rs0 1 (fill-bytes 32 83 (strbuf-new 32))))
+         ((rs2 rng/RngState) (rng/rng-state-reseed rs1 "p"))
+         ((rs3 rng/RngState) (rng/rng-state-release rs2 10 32 1000 4503599627370496))
+         (rng-bad-q (fx= (ht/dev-outcome-tag (rng/rng-state-outcome rs3)) 1))
+         ((rs4 rng/RngState) (rng/rng-state-release rs3 10 32 4503599627370496 100000))
+         (rng-bad-t (fx= (ht/dev-outcome-tag (rng/rng-state-outcome rs4)) 1))
+         ((rs5 rng/RngState) (rng/rng-state-release rs4 10 32 4503599627370495 4503599627370495))
+         (rng-ok-max52 (fx= (ht/dev-outcome-tag (rng/rng-state-outcome rs5)) 0))
+         ;; os_power_xn rejects worker=0 on QUARANTINING group.
+         (g0 (hc/hal-reg-empty 1 1000 1 1 1))
+         (g1 (hc/halres-reg (hc/hal-add-device g0 10 1 1)))
+         (g2 (hc/halres-reg (hc/hal-attach g1 1 2 1)))
+         (g3 (hc/halres-reg (hc/hal-enter-quarantine g2 1 99 (hc/CAUSE-IOMMU-FAULT))))
+         (g4 (hc/halres-reg (hc/hal-power-latch g3 77)))
+         (cfg-p (pwr/make-powerconfig 1 10 5000 1000 3000 5000 10000 2000 nil nil t t))
+         (pb0 (res/ok-val (pwr/power-broker-init cfg-p 0)))
+         (pm0 (res/ok-val (pxn/permit-init 1 1 1 1)))
+         (xn-q (pxn/make-powerxnstate (pxn/XN-QUIESCED) 77 (pwr/PWR-REBOOT) 1 0 0 t nil nil t nil nil nil (pxn/PLAT-ACT-NONE)))
+         (pf-badw (pxn/power-xn-planned-fence-group xn-q pb0 g4 pm0 1 0 t)))
+    (list
+      (ck "rt-merkle-root-depth32-indx-2p32-rejected" (res/err-p merkle-ovf))
+      (ck "k-hull-inverted-interval-rejected" (res/none-p kh-inv))
+      (ck "rt-u32-u64-oob-returns-neg1" (and (fx= u32-oob -1) (fx= u32-neg -1) (fx= u64-oob -1)))
+      (ck "rng-release-52bit-quota-bounds" (and rng-bad-q rng-ok-max52))
+      (ck "rng-release-52bit-time-bounds" rng-bad-t)
+      (ck "power-xn-planned-fence-bad-worker-rejected" (fx= (ht/dev-outcome-tag (pxn/powerxnres-outcome pf-badw)) 1)))))
+
 ;; Entrypoint running all HW-HAL auth time, RNG, consented power transition and T3-Wasm bridge tests.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((s1a (section "roughtime-golden" (test-roughtime-golden)))
@@ -1325,9 +1386,10 @@
          (s4b (section "power-xn-flow-and-teardown" (test-power-xn-flow-and-teardown)))
          (s5 (section "web-hal-bridge" (test-web-hal-bridge)))
          (s6 (section "deterministic-fuzzes" (test-fuzzes)))
+         (s7 (section "boundary-hardening" (test-boundary-hardening)))
          (tot (fx+ (at s1a 0) (fx+ (at s1b 0) (fx+ (at s2 0) (fx+ (at s3a 0) (fx+ (at s3b 0)
-                   (fx+ (at s3c 0) (fx+ (at s4a 0) (fx+ (at s4b 0) (fx+ (at s5 0) (at s6 0)))))))))))
+                   (fx+ (at s3c 0) (fx+ (at s4a 0) (fx+ (at s4b 0) (fx+ (at s5 0) (fx+ (at s6 0) (at s7 0))))))))))))
          (fails (fx+ (at s1a 1) (fx+ (at s1b 1) (fx+ (at s2 1) (fx+ (at s3a 1) (fx+ (at s3b 1)
-                     (fx+ (at s3c 1) (fx+ (at s4a 1) (fx+ (at s4b 1) (fx+ (at s5 1) (at s6 1))))))))))))
+                     (fx+ (at s3c 1) (fx+ (at s4a 1) (fx+ (at s4b 1) (fx+ (at s5 1) (fx+ (at s6 1) (at s7 1)))))))))))))
     (print (cat "SUMMARY: " (str tot) " checks, " (str fails) " failed"))
     (if (fx= fails 0) 0 1)))
