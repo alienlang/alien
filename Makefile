@@ -1433,6 +1433,16 @@ test-os-hal: build/alien-compiler build/alien build/alien-run build/alien-ir-ver
 	build/alien --caps none --strict-types --lib-dir lib --file lib/os_hal_types.aln --bin "$$tmp/os_hal_types.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_leaf.aln --bin "$$tmp/os_hal_leaf.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_core.aln --bin "$$tmp/os_hal_core.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_uart.aln --bin "$$tmp/os_hal_uart.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_gpio.aln --bin "$$tmp/os_hal_gpio.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_spi.aln --bin "$$tmp/os_hal_spi.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_i2c.aln --bin "$$tmp/os_hal_i2c.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_dma.aln --bin "$$tmp/os_hal_dma.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_spinor.aln --bin "$$tmp/os_hal_spinor.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_spinand.aln --bin "$$tmp/os_hal_spinand.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_sim_bus.aln --bin "$$tmp/os_hal_sim_bus.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_fdt.aln --bin "$$tmp/os_hal_fdt.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_acpi.aln --bin "$$tmp/os_hal_acpi.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_pci.aln --bin "$$tmp/os_hal_pci.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_iommu.aln --bin "$$tmp/os_hal_iommu.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_sim_plat.aln --bin "$$tmp/os_hal_sim_plat.bin"; \
