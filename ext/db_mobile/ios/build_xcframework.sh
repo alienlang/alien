@@ -155,10 +155,14 @@ build_slice "ios-arm64-sim" "aarch64-apple-ios-sim" "iphonesimulator" "-mios-sim
 
 HEADERS_DIR="$WORK_DIR/headers"
 mkdir -p -- "$HEADERS_DIR"
+cp -- "$CORE_DIR/adm_types.h" "$HEADERS_DIR/adm_types.h"
+cp -- "$CORE_DIR/adm_store.h" "$HEADERS_DIR/adm_store.h"
 cp -- "$CORE_DIR/adm_core.h" "$HEADERS_DIR/adm_core.h"
 
 cat > "$HEADERS_DIR/module.modulemap" <<'EOF'
 module AlienDBMobileCore {
+    header "adm_types.h"
+    header "adm_store.h"
     header "adm_core.h"
     export *
 }
