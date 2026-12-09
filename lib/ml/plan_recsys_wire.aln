@@ -18,6 +18,7 @@
   (import ml.tensor :as ten)
   (import ml.cuda_split_cat_fused :as scf)
   (import ml.cuda_ln_warp :as lw)
+  (import ml.cuda_ln_bwd_warp :as lbw)
   (import ml.cuda_split_row_vec8 :as v8)
   (import ml.gpu_ir :as ir)
   (import ml.gpu_fe :as fe)
@@ -27,8 +28,10 @@
           sc-grid sc-scalars SplitGroup splitgroup-base splitgroup-slices splitgroup-spec split-groups
           LnMatch lnmatch-p lnmatch-root lnmatch-x lnmatch-w lnmatch-b lnmatch-eps lnmatch-rows lnmatch-cols
           ln-match ln-kernel-ast ln-grid ln-rpb ln-lanes
-          LnPkMatch lnpkmatch-p lnpkmatch-root lnpkmatch-x lnpkmatch-w lnpkmatch-b lnpkmatch-dt lnpkmatch-eps lnpkmatch-rows lnpkmatch-cols
+          ln-bwd-dx-ast ln-bwd-partial-ast ln-bwd-final-ast ln-bwd-tile-rows
+          LnPkMatch lnpkmatch-p lnpkmatch-root lnpkmatch-x lnpkmatch-w lnpkmatch-b lnpkmatch-dt lnpkmatch-eps lnpkmatch-rows lnpkmatch-cols lnpkmatch-pre-silu
           ln-pk-match ln-pk-key ln-pk-ptx ln-pk-grid ln-pk-args
+          ln-bwd-pk-s1-args ln-bwd-pk-s2-args
           AmsMatch amsmatch-p amsmatch-root amsmatch-a amsmatch-b amsmatch-c amsmatch-dt amsmatch-n
           ams-match ams-pk-key ams-pk-ptx ams-pk-grid ams-pk-args
           BarMatch barmatch-p barmatch-root barmatch-x barmatch-bias barmatch-res barmatch-act barmatch-dt barmatch-rows barmatch-cols
@@ -414,6 +417,22 @@
   (def ln-grid ((m LnMatch)) -> (list i64)
     (let ((rpb (ln-rpb m))) (list (fx/ (fx+ (lnmatch-rows m) (fx- rpb 1)) rpb) 1 1)))
 
+  ;; Fused warp-parallel f32 LayerNorm backward dX kernel AST (32-lane blocks, f64 stats).
+  (def ln-bwd-dx-ast () -> any
+    (lw/ln-warp-dx-ast))
+
+  ;; Fused 2-stage f32 LayerNorm backward dW[/dB] partial kernel AST (128-thread blocks).
+  (def ln-bwd-partial-ast ((biased bool)) -> any
+    (lw/ln-warp-affine-partial-ast biased))
+
+  ;; Fused 2-stage f32 LayerNorm backward dW[/dB] final-fold kernel AST (128-thread blocks).
+  (def ln-bwd-final-ast ((biased bool)) -> any
+    (lw/ln-warp-affine-final-ast biased))
+
+  ;; Rows per affine partial tile for warp LayerNorm backward.
+  (def ln-bwd-tile-rows ((rows i64)) -> i64
+    (lw/ln-warp-tile-rows rows))
+
   ;; ---------------------------------------------------------------------------
   ;; CR15-W4: 128-bit vec8 sequence-op matchers (bf16 / f16)
   ;; ---------------------------------------------------------------------------
@@ -470,11 +489,11 @@
   ;; 1. 16-bit LayerNorm forward (ln-pk-match)
   ;; ---------------------------------------------------------------------------
 
-  ;; One 16-bit (bf16 / f16) biased LayerNorm over the last axis served by ml.cuda_ln_warp's 128-bit PTX kernel.
+  ;; One 16-bit (bf16 / f16) biased LayerNorm (optional fused pre-SiLU) over the last axis served by ml.cuda_ln_warp.
   (struct LnPkMatch (root ten/Tensor) (x ten/Tensor) (w ten/Tensor) (b ten/Tensor)
-          (dt sym) (eps f64) (rows i64) (cols i64))
+          (dt sym) (eps f64) (rows i64) (cols i64) (pre-silu bool))
 
-  ;; Matches ops/t-layernorm (cast(dt, add(mul(mul(xc, rstd), expand(cast(w))), expand(cast(b))))) for bf16 / f16.
+  ;; Matches ops/t-layernorm (and ops/t-layernorm(ops/t-silu(x), ...)) for bf16 / f16.
   (def ln-pk-match ((tn ten/Tensor) (ctx any) (memo any)) -> (? LnPkMatch)
     (let ((dt (ten/tensor-dtype tn)))
       (if (or (null ctx) (not (eq (node-op tn) 'cast)) (not (half-dt-p dt)))
@@ -498,18 +517,29 @@
                    (xh (if (and (not (null a)) (equal (ten/tensor-id a) (ten/tensor-id (car sub))))
                          (unwrap-half-cast a dt) nil)))
               (if (and (not (null xh)) (equal (ten/tensor-shape xh) sh))
-                (make-lnpkmatch tn xh (cdr qw) (cdr pb) dt (f64 (f32-round (cdr re))) rows cols)
+                (let* ((fuse-silu (and (lw/ln-pk-warp-ok-p dt cols) (eq (node-op xh) 'silu)
+                                       (inner-n-p xh 1 ctx memo)
+                                       (eq (ten/tensor-dtype (car (node-ins xh))) dt)
+                                       (equal (ten/tensor-shape (car (node-ins xh))) sh)))
+                       (x-src (if fuse-silu (car (node-ins xh)) xh)))
+                  (make-lnpkmatch tn x-src (cdr qw) (cdr pb) dt (f64 (f32-round (cdr re))) rows cols fuse-silu))
                 nil)))))))
 
   ;; Entry name / cache key of the 16-bit LayerNorm PTX kernel.
   (def ln-pk-key ((m LnPkMatch)) -> str
     (let ((dt (lnpkmatch-dt m)) (cols (lnpkmatch-cols m)))
-      (if (lw/ln-pk-warp-ok-p dt cols) (lw/ln-pk-warp-name dt cols) (lw/ln-pk-name-for dt cols))))
+      (cond
+        ((lnpkmatch-pre-silu m) (lw/ln-pk-warp-swish-name dt cols))
+        ((lw/ln-pk-warp-ok-p dt cols) (lw/ln-pk-warp-name dt cols))
+        (t (lw/ln-pk-name-for dt cols)))))
 
   ;; PTX module text of the 16-bit LayerNorm PTX kernel.
   (def ln-pk-ptx ((m LnPkMatch)) -> str
     (let ((dt (lnpkmatch-dt m)) (cols (lnpkmatch-cols m)))
-      (if (lw/ln-pk-warp-ok-p dt cols) (lw/ln-pk-warp-module dt cols) (lw/ln-pk-module dt cols))))
+      (cond
+        ((lnpkmatch-pre-silu m) (lw/ln-pk-warp-swish-module dt cols))
+        ((lw/ln-pk-warp-ok-p dt cols) (lw/ln-pk-warp-module dt cols))
+        (t (lw/ln-pk-module dt cols)))))
 
   ;; Launch grid of the 16-bit LayerNorm PTX kernel.
   (def ln-pk-grid ((m LnPkMatch)) -> (list i64)
@@ -523,6 +553,21 @@
       (list (cat "r:" dt ":" x-ref) (cat "r:" dt ":" w-ref) (cat "r:" dt ":" b-ref) (cat "w:" dt ":" y-ref)
             (cat "s:u32:" (str (lnpkmatch-rows m))) (cat "s:u32:" (str (lnpkmatch-cols m)))
             (cat "s:f32:" (cdr (ew/format-fill-scalar 'f32 (lnpkmatch-eps m)))))))
+
+  ;; KERNEL_LAUNCH arguments of the fused 1-pass (Swish-)LayerNorm backward Stage 1 PTX kernel.
+  (def ln-bwd-pk-s1-args ((dt sym) (rows i64) (cols i64) (eps f64)
+                          (dy-ref str) (x-ref str) (w-ref str) (dx-ref str) (pdw-ref str) (pdb-ref str)) -> (list str)
+    (let ((dts (str dt)))
+      (list (cat "r:" dts ":" dy-ref) (cat "r:" dts ":" x-ref) (cat "r:" dts ":" w-ref)
+            (cat "w:" dts ":" dx-ref) (cat "w:f32:" pdw-ref) (cat "w:f32:" pdb-ref)
+            (cat "s:u32:" (str rows)) (cat "s:u32:" (str cols))
+            (cat "s:u32:" (str (lbw/ln-bwd-pk-rps rows cols)))
+            (cat "s:f32:" (cdr (ew/format-fill-scalar 'f32 eps))))))
+
+  ;; KERNEL_LAUNCH arguments of the fused 1-pass (Swish-)LayerNorm backward Stage 2 PTX kernel.
+  (def ln-bwd-pk-s2-args ((rows i64) (cols i64) (pdw-ref str) (pdb-ref str) (dw-ref str) (db-ref str)) -> (list str)
+    (list (cat "r:f32:" pdw-ref) (cat "r:f32:" pdb-ref) (cat "w:f32:" dw-ref) (cat "w:f32:" db-ref)
+          (cat "s:u32:" (str cols)) (cat "s:u32:" (str (lbw/ln-bwd-pk-splits rows cols)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. 16-bit add-mul-silu (ams-match): silu(a + b) * c

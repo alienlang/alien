@@ -10,7 +10,7 @@
 
 #define R3_BASE_LBA 1026u
 #define R3_TOTAL_BYTES 4194304ull /* 4 MiB Region 3 */
-#define MAX_OBJS 16u
+#define MAX_OBJS 24u
 
 struct fs_obj {
     int used;
@@ -605,6 +605,44 @@ static void obj_meta_cid(const struct fs_obj *o, u8 out[32]) {
     fs_sha256(om_hash_in, 6 + om_len, out);
 }
 
+static u8 g_trie_bufs[16][8 + 16 * 32];
+
+static u32 oid_nibble(u64 oid, int depth) { return (u32)((oid >> ((15 - depth) * 4)) & 0xfu); }
+
+/* General 16-depth Radix-16 Merkle trie hash over sorted (u64_be(obj_id)) objects, matching lib/os_fs_wire.aln. */
+static void sp3_radix16_hash(const struct fs_obj *const *items, u32 cnt, int depth, u8 out[32]) {
+    if (cnt == 0u) {
+        empty_trie_cid(out);
+        return;
+    }
+    if (cnt == 1u || depth >= 16) {
+        obj_meta_cid(items[0], out);
+        return;
+    }
+    u8 *buf = g_trie_bufs[depth];
+    buf[0] = 'A';
+    buf[1] = 'O';
+    buf[2] = 'S';
+    buf[3] = 'N';
+    buf[4] = '1';
+    buf[5] = 6u;
+    u16 bmap = 0;
+    u32 nchild = 0;
+    u32 pos = 0;
+    for (u32 nib = 0; nib < 16u; ++nib) {
+        u32 start = pos;
+        while (pos < cnt && oid_nibble(items[pos]->obj_id, depth) == nib) ++pos;
+        u32 sub_cnt = pos - start;
+        if (sub_cnt > 0u) {
+            bmap |= (u16)(1u << nib);
+            sp3_radix16_hash(items + start, sub_cnt, depth + 1, buf + 8 + nchild * 32);
+            nchild++;
+        }
+    }
+    u_p16(buf, 6, bmap);
+    fs_sha256(buf, 8 + (size_t)nchild * 32, out);
+}
+
 /* Compute exact AlienFS Radix-16 entries trie root CID over Space 3 (all live Space-3 objects + cand). */
 static void sp3_entries_root_with(const struct fs_obj *cand, u8 out[32]) {
     const struct fs_obj *list[MAX_OBJS + 1];
@@ -614,7 +652,7 @@ static void sp3_entries_root_with(const struct fs_obj *cand, u8 out[32]) {
             list[cnt++] = &g_objs[i];
     }
     list[cnt++] = cand;
-    /* Insertion sort ascending by obj_id. */
+    /* Insertion sort ascending by obj_id (= lexicographic u64_be(obj_id)). */
     for (u32 i = 1; i < cnt; ++i) {
         const struct fs_obj *k = list[i];
         u32 j = i;
@@ -624,33 +662,7 @@ static void sp3_entries_root_with(const struct fs_obj *cand, u8 out[32]) {
         }
         list[j] = k;
     }
-    if (cnt == 1u) {
-        obj_meta_cid(list[0], out);
-        return;
-    }
-    /* Depth 15 branch over low nibble (obj_id in 1..15) + 15 single-child nibble-0 branches (depths 14..0). */
-    u8 buf[8 + 16 * 32];
-    buf[0] = 'A';
-    buf[1] = 'O';
-    buf[2] = 'S';
-    buf[3] = 'N';
-    buf[4] = '1';
-    buf[5] = 6u;
-    u16 bmap = 0;
-    for (u32 i = 0; i < cnt; ++i) {
-        u32 nib = (u32)(list[i]->obj_id & 0xfu);
-        bmap |= (u16)(1u << nib);
-        obj_meta_cid(list[i], buf + 8 + i * 32);
-    }
-    u_p16(buf, 6, bmap);
-    u8 cur[32];
-    fs_sha256(buf, 8 + (size_t)cnt * 32, cur);
-    for (int d = 14; d >= 0; --d) {
-        u_p16(buf, 6, 1u); /* nibble 0 */
-        u_memcpy(buf + 8, cur, 32);
-        fs_sha256(buf, 40, cur);
-    }
-    u_memcpy(out, cur, 32);
+    sp3_radix16_hash(list, cnt, 0, out);
 }
 
 /* Returns CAP_ERR_OK on atomic commit, CAP_ERR_LIMIT if log ring is full, or CAP_ERR_DEV_FAULT (setting g_store_halted=1). */

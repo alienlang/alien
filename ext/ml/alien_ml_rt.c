@@ -1697,7 +1697,9 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
         goto unknown_verb;
     }
     if (strcmp(verb, "ALLOC") == 0) {
-        if (ntoks != 3) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "ALLOC expects 2 args"); return false; }
+        if ((ntoks != 3 && ntoks != 4) || (ntoks == 4 && strcmp(toks[3], "UNINIT") != 0)) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "ALLOC expects <dtype> <numel> [UNINIT]"); return false;
+        }
         RtDtype dt;
         int64_t numel = 0;
         if (!rt_parse_dtype(toks[1], &dt) || !rt_parse_i64(toks[2], &numel) || numel < 0) {
@@ -4056,6 +4058,10 @@ static void rt_handle_plan_cg_patch(RtState *st, int fd, uint64_t req_id, char *
         return;
     }
     bool on = toks[4][0] == '1';
+    if (on && pl->has_adamw_multi_in_ref) {
+        send_err(fd, req_id, 0, "ERR_INVALID_ARG", "PLAN_CG_PATCH is unsupported on plans with p: ADAMW_MULTI_STEP inputs");
+        return;
+    }
     if (on != pl->cg_patch_enable && (pl->cg_exec || pl->cg_captured) && !rt_plan_cg_destroy(st, pl)) {
         send_err(fd, req_id, 0, "ERR_SESSION_POISONED", "session poisoned; plan CUDA Graph storage quarantined");
         return;
@@ -4153,6 +4159,19 @@ static bool handle_line(RtState *st, int fd, char *line) {
 
     /* Fast dispatch for highest-frequency verbs before generic split_ws. */
     switch (verb[0]) {
+        case 'A':
+            if (strcmp(verb, "ADAMW_MULTI_STEP") == 0) {
+                static char *atoks[RT_PLAN_MAX_IO + 16];
+                atoks[0] = t0; atoks[1] = t1; atoks[2] = t2;
+                int nr = split_ws(rest, atoks + 3, RT_PLAN_MAX_IO + 13);
+                if (nr < 0) {
+                    send_err(fd, req_id, 0, "ERR_PARSE", "ADAMW_MULTI_STEP too many tokens");
+                    return true;
+                }
+                handle_adamw_multi_step(st, fd, req_id, atoks, 3 + nr);
+                return true;
+            }
+            break;
         case 'B':
             if (strcmp(verb, "BATCH_INLINE") == 0) {
                 handle_batch_run_buf(st, fd, req_id, rest, 0u, false, true);
@@ -4591,7 +4610,24 @@ static bool handle_line(RtState *st, int fd, char *line) {
             send_err(fd, req_id, 0, "ERR_INVALID_ARG", "SET_TF32 is not allowed during CUDA Graph capture");
             return true;
         }
-        st->tf32 = toks[3][0] == '1';
+        bool next_tf32 = toks[3][0] == '1';
+        if (st->tf32 != next_tf32) {
+            st->tf32 = next_tf32;
+            rt_plan_on_tf32_change(st);
+        }
+        send_ok(fd, req_id, NULL);
+        return true;
+    }
+    if (strcmp(verb, "SET_PLAN_CGRAPH") == 0) {
+        if (ntoks != 4 || (strcmp(toks[3], "0") != 0 && strcmp(toks[3], "1") != 0)) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "SET_PLAN_CGRAPH expects 0 or 1");
+            return true;
+        }
+        if (st->is_cuda && st->cu.is_capturing) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", "SET_PLAN_CGRAPH is not allowed during CUDA Graph capture");
+            return true;
+        }
+        st->plan_cgraph_mode = toks[3][0] == '1' ? 1 : -1;
         send_ok(fd, req_id, NULL);
         return true;
     }
@@ -5879,6 +5915,8 @@ int main(int argc, char **argv) {
     st->handle_seed &= RT_HANDLE_GEN_MASK;
     const char *env_det = getenv("ALIEN_ML_DETERMINISTIC");
     st->deterministic = env_det && strcmp(env_det, "1") == 0;
+    const char *env_tf32 = getenv("ALIEN_ML_TF32");
+    st->tf32 = env_tf32 && strcmp(env_tf32, "1") == 0;
     rt_cu_pool_cap_from_env(st); /* CR11-W5 */
 
     char errbuf[256] = {0};

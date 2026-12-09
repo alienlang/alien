@@ -129,10 +129,10 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
   - **1.5x–1.9x fewer LLM tokens** (**12.0k** vs 18.3k–22.5k) than Go, Rust, and C
   - **2.0x–2.5x fewer LOC** than Go, Rust, and C
 - **Lock-Free Parallelism & Green Actors (`--acr` · [ACR](docs/ACR.md) · [Benchmarks](bench/acr/conc_bench/README.md)):**
-  - **612.4k req/s** HTTP/1.1 keep-alive
-  - **0.92 KB/actor** at 50k actors
-  - **71.2 ns/hop** actor ping-pong
-  - Beats Go **1.4x–3.0x**, Erlang **2.6x–7.4x**, and Node **1.2x–5.0x**
+  - **663.1k req/s** HTTP/1.1 keep-alive (**1.19x** C `epoll` and Rust)
+  - **0.68 KB/actor** at 50k actors (**34.77 ms** fan-out)
+  - **70.0 ns/hop** actor ping-pong
+  - Beats Go **1.9x–3.3x**, Erlang **2.6x–7.7x**, and Node **1.2x–5.3x**
 - **Compact Standalone Native Binaries:**
   - Emits **356-381 KB** static zero-libc ELF64 executables with no VM or runtime dependencies ([binary footprint](docs/benchmarks.md#72-code--compiled-binary-footprint)).
   - **15x** smaller than Go (`5.65 MB`) and **28x** smaller than Rust (`10.78 MB`), second only to dynamic C (`66 KB`).
@@ -501,7 +501,7 @@ fun view(s: State): Any? {
 
 ## 4. Machine Learning (Alien-ML)
 
-**Alien-ML (`lib/ml/`, 244 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
+**Alien-ML (`lib/ml/`, 245 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
 
 - **Single-GPU Llama-3 1B/3B/8B inference (A100-80GB):**
   - Faster than PyTorch `gpt-fast` across 60 configs (**0** PyTorch wins, 7 ties within 3%; full numerical parity).

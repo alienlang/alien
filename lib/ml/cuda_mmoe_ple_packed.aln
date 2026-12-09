@@ -33,9 +33,9 @@
   ;; Shared PTX helpers (0 bra.uni, 0 stack, 0 spill, sm_80/sm_90)
   ;; ---------------------------------------------------------------------------
 
-  ;; Ceiling division of positive a by positive b.
+  ;; Ceiling division of positive a by positive b (0 if a <= 0 or b <= 0, overflow-safe near fixnum max).
   (def ceil-div ((a i64) (b i64)) -> i64
-    (if (fx<= a 0) 0 (fx/ (fx+ a (fx- b 1)) b)))
+    (if (or (fx<= a 0) (fx<= b 0)) 0 (fx+ (fx/ (fx- a 1) b) 1)))
 
   ;; True when dt is one of 'f32, 'bf16, 'f16.
   (def dt-ok-p ((dt sym)) -> bool
@@ -419,6 +419,7 @@
                         '("%rd23" "%r80" "%r82" "%r85")))
            (extra (list '("setp.eq.u32 %p29, %r80, 0")
                         '("setp.eq.u32 %p29, %r81, 0")
+                        '("setp.gt.u32 %p29, %r81, 4294967039")
                         '("setp.eq.u32 %p29, %r82, 0")
                         '("setp.gt.u32 %p29, %r82, 16")
                         '("setp.eq.u32 %p29, %r83, 0")
@@ -476,7 +477,7 @@
 
   ;; Grid dims (ceil_div(B, 8) T 1) for mmoe-relu-tower1-fwd.
   (def mmoe-relu-tower1-fwd-grid ((bb i64) (tt i64)) -> (list i64)
-    (list (ceil-div bb 8) tt 1))
+    (list (ceil-div bb 8) (if (fx<= tt 0) 0 tt) 1))
 
   ;; Emits 128-bit vectorized ReLU + dot product step into %f0.
   (def- t1-fwd-vec-step ((dt sym)) -> (list str)
@@ -512,6 +513,7 @@
                         '("%rd22" "%r80" "%r81")))
            (extra (list '("setp.eq.u32 %p29, %r80, 0") '("setp.gt.u32 %p29, %r80, 16")
                         '("setp.eq.u32 %p29, %r81, 0") '("setp.eq.u32 %p29, %r82, 0")
+                        '("setp.gt.u32 %p29, %r82, 4294967039")
                         (gridx-ceil8-1 "%r81")
                         '("mov.u32 %r91, %nctaid.y" "setp.ne.u32 %p29, %r91, %r80")
                         (ptr-align-chk "%rd1" amask) (ptr-align-chk "%rd2" amask)
@@ -572,7 +574,7 @@
 
   ;; Grid dims (ceil_div(B, 8) T 1) for mmoe-tower1-bwd-dpre.
   (def mmoe-tower1-bwd-dpre-grid ((bb i64) (tt i64)) -> (list i64)
-    (list (ceil-div bb 8) tt 1))
+    (list (ceil-div bb 8) (if (fx<= tt 0) 0 tt) 1))
 
   ;; Emits 128-bit vectorized d_t0_pre = (t0_act > 0) ? dlogit * w_t1 : 0 (%f0 = dlogit).
   (def- t1-bwd-vec-step ((dt sym)) -> (list str)
@@ -615,6 +617,7 @@
                         '("%rd22" "%r80" "%r81" "%r82") '("%rd23" "%r80" "%r81" "%r82")))
            (extra (list '("setp.eq.u32 %p29, %r80, 0") '("setp.gt.u32 %p29, %r80, 16")
                         '("setp.eq.u32 %p29, %r81, 0") '("setp.eq.u32 %p29, %r82, 0")
+                        '("setp.gt.u32 %p29, %r82, 4294967039")
                         (gridx-ceil8-1 "%r81")
                         '("mov.u32 %r91, %nctaid.y" "setp.ne.u32 %p29, %r91, %r80")
                         (ptr-align-chk "%rd1" amask) (ptr-align-chk "%rd2" amask)
@@ -675,7 +678,7 @@
 
   ;; Grid dims (ceil_div(B * E_total, 8) 1 1) for mmoe-gate-combine-bwd-exp-relu.
   (def mmoe-gate-combine-bwd-exp-relu-grid ((bb i64) (etot i64)) -> (list i64)
-    (list (ceil-div (fx* bb etot) 8) 1 1))
+    (if (or (fx<= bb 0) (fx<= etot 0)) (list 0 1 1) (list (ceil-div (fx* bb etot) 8) 1 1)))
 
   ;; Emits 128-bit vectorized d_ExpertPre = (expert_out > 0) ? d_ExpertOut : 0.
   ;; %r1 = idx (b*E_total+e_g), %r4 = b, %r5 = e_g, %r15 = d0.
@@ -801,6 +804,7 @@
                         '("%rd22" "%r80" "%r86" "%r81")
                         '("%rd23" "%r80" "%r86" "%r81")))
            (extra (list '("setp.eq.u32 %p29, %r80, 0") '("setp.eq.u32 %p29, %r81, 0")
+                        '("setp.gt.u32 %p29, %r81, 4294967039")
                         '("setp.eq.u32 %p29, %r82, 0") '("setp.gt.u32 %p29, %r82, 16")
                         '("setp.eq.u32 %p29, %r83, 0")
                         '("cvt.u64.u32 %rd30, %r83" "cvt.u64.u32 %rd31, %r84"
@@ -855,7 +859,7 @@
 
   ;; Grid dims (ceil_div(B * T, 8) 1 1) for mmoe-gate-combine-bwd-gate-packed.
   (def mmoe-gate-combine-bwd-gate-packed-grid ((bb i64) (tt i64)) -> (list i64)
-    (list (ceil-div (fx* bb tt) 8) 1 1))
+    (if (or (fx<= bb 0) (fx<= tt 0)) (list 0 1 1) (list (ceil-div (fx* bb tt) 8) 1 1)))
 
   ;; Emits 128-bit vectorized dot step into %f0 from dY [%rd32] and ReLU(expert_pre [%rd34]).
   (def- bwd-gp-vec-dot ((dt sym)) -> (list str)
@@ -888,6 +892,7 @@
            (needs (list '("%rd20" "%r82" "%r80" "%r81") '("%rd21" "%r80" "%r86" "%r81")
                         '("%rd22" "%r80" "%r82" "%r85") '("%rd23" "%r80" "%r82" "%r85")))
            (extra (list '("setp.eq.u32 %p29, %r80, 0") '("setp.eq.u32 %p29, %r81, 0")
+                        '("setp.gt.u32 %p29, %r81, 4294967039")
                         '("setp.eq.u32 %p29, %r82, 0") '("setp.gt.u32 %p29, %r82, 16")
                         '("setp.eq.u32 %p29, %r83, 0")
                         '("cvt.u64.u32 %rd30, %r83" "cvt.u64.u32 %rd31, %r84"

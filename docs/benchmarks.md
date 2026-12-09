@@ -235,10 +235,10 @@ See the [Concurrency Guide](concurrency-guide.md), [ACR Runtime Reference](ACR.m
 </p>
 
 <!-- BENCH:CONCURRENCY_SUMMARY:START -->
-- **Ping-pong (W=4 workers, median of 5 runs, verified checksums):** Leads at **71.2 ns/hop** (**2.34x** Go, **2.18x** Node.js, **5.28x** Erlang, **94x–99x** C/Rust; **1.54 MB** VmHWM).
-- **Ring & actor churn:** `ring` at **128.4 ns/hop** (**1.57x** Go, **1.97x** Node.js, **4.28x** Erlang); `churn` at **0.46 us/actor** (**7.43x** Erlang, **49.2x–52.3x** C/Rust).
-- **HTTP/1.1 keep-alive:** Delivers **612.4k req/s** (**3.03x** Go `net/http`, **2.76x** Erlang, **4.69x** Node.js) with actor-per-connection isolation.
-- **Fanout scale-up:** Scales to **50,000** live actors on 4 workers at **0.92 KB/actor** (vs Go 2.80, Node.js 3.58, Erlang 3.87 KB/actor; C/Rust hit OS-thread limits at 1,000).
+- **Ping-pong (W=4 workers, median of 5 runs, verified checksums):** Leads at **70.0 ns/hop** (**2.35x** Go, **2.20x** Node.js, **5.33x** Erlang, **91x–98x** C/Rust; **1.54 MB** VmHWM).
+- **Ring & actor churn:** `ring` at **105.1 ns/hop** (**1.85x** Go, **2.30x** Node.js, **5.03x** Erlang); `churn` at **0.45 us/actor** (**7.66x** Erlang, **51.1x–51.7x** C/Rust).
+- **HTTP/1.1 keep-alive:** Delivers **663.1k req/s** (**3.31x** Go `net/http`, **2.83x** Erlang, **5.32x** Node.js) with actor-per-connection isolation.
+- **Fanout scale-up:** Scales to **50,000** live actors on 4 workers at **0.68 KB/actor** (vs Go 2.77, Node.js 3.58, Erlang 4.06 KB/actor; C/Rust hit OS-thread limits at 1,000).
 <!-- BENCH:CONCURRENCY_SUMMARY:END -->
 
 <details>
@@ -247,54 +247,54 @@ See the [Concurrency Guide](concurrency-guide.md), [ACR Runtime Reference](ACR.m
 <!-- BENCH:CONCURRENCY_TABLE:START -->
 - **`pingpong` (`100k` rounds / `200k` hops):**
   - **Metric:** ns/hop (wall ms)
-  - **Alien ACR:** **71.20** (14.24 ms)
-  - **Go (`go1.27.3`):** 166.31 (33.26 ms)
-  - **Erlang (`OTP-26`):** 375.98 (75.20 ms)
-  - **Node.js (`v24.19.0`):** 155.10 (31.02 ms)
-  - **C (`pthreads`/`epoll`):** 6,716.31 (1,343.26 ms)
-  - **Rust (`std`):** 7,020.50 (1,404.10 ms)
+  - **Alien ACR:** **70.04** (14.00 ms)
+  - **Go (`go1.27.3`):** 164.55 (32.91 ms)
+  - **Erlang (`OTP-26`):** 373.61 (74.72 ms)
+  - **Node.js (`v24.19.0`):** 154.26 (30.85 ms)
+  - **C (`pthreads`/`epoll`):** 6,374.12 (1,274.82 ms)
+  - **Rust (`std`):** 6,873.93 (1,374.79 ms)
 - **`ring` (`N=1,000`, `M=100` / `100k` hops):**
   - **Metric:** ns/hop (wall ms)
-  - **Alien ACR:** **128.38** (12.83 ms)
-  - **Go (`go1.27.3`):** 201.87 (20.19 ms)
-  - **Erlang (`OTP-26`):** 549.43 (54.94 ms)
-  - **Node.js (`v24.19.0`):** 253.27 (25.33 ms)
-  - **C (`pthreads`/`epoll`):** 14,038.30 (1,403.83 ms)
-  - **Rust (`std`):** 14,778.07 (1,477.81 ms)
+  - **Alien ACR:** **105.11** (10.51 ms)
+  - **Go (`go1.27.3`):** 194.69 (19.47 ms)
+  - **Erlang (`OTP-26`):** 528.18 (52.82 ms)
+  - **Node.js (`v24.19.0`):** 242.01 (24.20 ms)
+  - **C (`pthreads`/`epoll`):** 13,578.66 (1,357.87 ms)
+  - **Rust (`std`):** 13,691.27 (1,369.13 ms)
 - **`fanout` (live barrier + sum `1..N`):**
   - **Metric:** wall ms / VmHWM (`KB/actor`)
-  - **Alien ACR:** **82.24 ms / 46,080 KB** (0.92 KB/act, N=50k)
-  - **Go (`go1.27.3`):** 116.24 ms / 139,880 KB (2.80 KB/act, N=50k)
-  - **Erlang (`OTP-26`):** 255.24 ms / 193,668 KB (3.87 KB/act, N=50k)
-  - **Node.js (`v24.19.0`):** 101.32 ms / 178,892 KB (3.58 KB/act, N=50k)
-  - **C (`pthreads`/`epoll`):** 42.20 ms / 3,072 KB (3.07 KB/act, N=1k OS-limit)
-  - **Rust (`std`):** 56.26 ms / 4,628 KB (4.63 KB/act, N=1k OS-limit)
+  - **Alien ACR:** **34.77 ms / 33,792 KB** (0.68 KB/act, N=50k)
+  - **Go (`go1.27.3`):** 111.69 ms / 138,344 KB (2.77 KB/act, N=50k)
+  - **Erlang (`OTP-26`):** 268.84 ms / 202,868 KB (4.06 KB/act, N=50k)
+  - **Node.js (`v24.19.0`):** 106.20 ms / 178,772 KB (3.58 KB/act, N=50k)
+  - **C (`pthreads`/`epoll`):** 39.30 ms / 3,072 KB (3.07 KB/act, N=1k OS-limit)
+  - **Rust (`std`):** 55.63 ms / 6,172 KB (6.17 KB/act, N=1k OS-limit)
 - **`churn` (`N=10,000`, `batch=64`):**
   - **Metric:** us/actor (wall ms)
-  - **Alien ACR:** **0.46** (4.63 ms)
-  - **Go (`go1.27.3`):** 1.00 (9.97 ms)
-  - **Erlang (`OTP-26`):** 3.44 (34.45 ms)
-  - **Node.js (`v24.19.0`):** 0.54 (5.43 ms)
-  - **C (`pthreads`/`epoll`):** 22.84 (228.40 ms)
-  - **Rust (`std`):** 24.25 (242.54 ms)
+  - **Alien ACR:** **0.45** (4.59 ms)
+  - **Go (`go1.27.3`):** 0.98 (9.79 ms)
+  - **Erlang (`OTP-26`):** 3.52 (35.23 ms)
+  - **Node.js (`v24.19.0`):** 0.56 (5.63 ms)
+  - **C (`pthreads`/`epoll`):** 23.51 (235.07 ms)
+  - **Rust (`std`):** 23.79 (237.87 ms)
 - **`http_ka` (`64x200` = `12,800` reqs):**
   - **Metric:** req/s (`p50` / `p99` us, server VmHWM)
-  - **Alien ACR:** 612,449.9 (89.9 / 207.2 us, 3,980 KB)
-  - **Go (`go1.27.3`):** 202,011.6 (232.1 / 1,253.8 us, 14,364 KB)
-  - **Erlang (`OTP-26`):** 221,798.6 (144.8 / 560.6 us, 68,504 KB)
-  - **Node.js (`v24.19.0`):** 130,608.7 (304.5 / 1,632.4 us, 353,708 KB)
-  - **C (`pthreads`/`epoll`):** **614,418.2** (71.9 / 224.7 us, 2,220 KB)
-  - **Rust (`std`):** 586,334.9 (68.4 / 241.3 us, 3,484 KB)
+  - **Alien ACR:** **663,121.0** (82.6 / 216.5 us, 4,004 KB)
+  - **Go (`go1.27.3`):** 200,507.2 (237.1 / 1,265.9 us, 14,136 KB)
+  - **Erlang (`OTP-26`):** 234,118.1 (196.7 / 480.2 us, 72,452 KB)
+  - **Node.js (`v24.19.0`):** 124,534.6 (308.9 / 2,205.3 us, 350,496 KB)
+  - **C (`pthreads`/`epoll`):** 555,580.6 (82.9 / 238.8 us, 2,176 KB)
+  - **Rust (`std`):** 556,050.0 (61.2 / 230.8 us, 3,480 KB)
 - **`http_ka_varied` (`64x200` = `12,800` reqs, unique `X-Request-Id`):**
   - **Metric:** req/s (`p50` / `p99` us, server VmHWM)
-  - **Alien ACR:** 576,795.8 (90.8 / 216.9 us, 3,476 KB)
-  - **Go (`go1.27.3`):** 202,861.1 (233.6 / 1,267.1 us, 14,344 KB)
-  - **Erlang (`OTP-26`):** 218,536.2 (232.0 / 535.9 us, 69,392 KB)
-  - **Node.js (`v24.19.0`):** 115,693.1 (333.6 / 1,856.0 us, 354,056 KB)
-  - **C (`pthreads`/`epoll`):** **642,460.5** (73.4 / 210.1 us, 2,216 KB)
-  - **Rust (`std`):** 581,327.2 (67.8 / 268.4 us, 3,476 KB)
+  - **Alien ACR:** **572,503.0** (88.7 / 247.8 us, 3,500 KB)
+  - **Go (`go1.27.3`):** 196,525.1 (238.1 / 1,218.0 us, 14,244 KB)
+  - **Erlang (`OTP-26`):** 216,863.8 (250.3 / 520.9 us, 69,280 KB)
+  - **Node.js (`v24.19.0`):** 113,305.9 (351.7 / 2,457.0 us, 354,192 KB)
+  - **C (`pthreads`/`epoll`):** 523,625.2 (85.9 / 278.5 us, 2,208 KB)
+  - **Rust (`std`):** 480,357.1 (77.7 / 324.1 us, 3,460 KB)
 
-Verified bit-for-bit identical checksums across all 6 languages (`W=4` workers, median of 5 runs, stdlib-only with zero external packages, commit `866d478d6`): `pingpong=100000`, `ring=100000`, `fanout=1250025000` (`N=50,000`) / `500500` (`N=1,000` OS-limit), `churn=150055000`, `http_ka=39129600`.
+Verified bit-for-bit identical checksums across all 6 languages (`W=4` workers, median of 5 runs, stdlib-only with zero external packages, commit `411bbceb3`): `pingpong=100000`, `ring=100000`, `fanout=1250025000` (`N=50,000`) / `500500` (`N=1,000` OS-limit), `churn=150055000`, `http_ka=39129600`.
 <!-- BENCH:CONCURRENCY_TABLE:END -->
 
 </details>
@@ -846,21 +846,21 @@ Generated by [`bench/media/gen_charts.aln`](../bench/media/gen_charts.aln) from 
 </p>
 
 - **Scope:** the frozen 18-row W1 scored set of the [mobile media design](ALIEN-MOBILE-MEDIA-DESIGN.md#102-waves).
-  - Alien at `-O2`, library tree `70d20e4f3641`.
+  - Alien at `-O2`, library tree `c2e1cf879c2d`.
   - Pinned libpng 1.6.59 (zlib 1.3.1), Wuffs 0.4.0-alpha.12, and libwebp 1.6.0.
   - One pinned AMD EPYC-Genoa Processor core, 3 rotated rounds.
   - Every row has identical plain and sanitized parity (bytes and geometry) before timing.
-- **PNG decode:** Alien takes **1.06x to 1.35x** the libpng time across 8 rows.
-- **PNG encode:** Alien takes **0.92x to 2.03x** the libpng time across 4 rows.
-- **Lossless WebP decode:** Alien takes **2.93x to 3.37x** the libwebp time across 3 rows.
-- **Lossless WebP encode time:** Alien takes **0.44x to 0.64x** the libwebp preset 0 time (`exact = 1`).
+- **PNG decode:** Alien takes **1.05x to 1.32x** the libpng time across 8 rows.
+- **PNG encode:** Alien takes **0.93x to 2.01x** the libpng time across 4 rows.
+- **Lossless WebP decode:** Alien takes **1.52x to 1.61x** the libwebp time across 3 rows.
+- **Lossless WebP encode time:** Alien takes **0.44x to 0.62x** the libwebp preset 0 time (`exact = 1`).
 - **Lossless WebP encode size:** Alien's files are **2.00x to 2.83x** the preset 0 size.
-- **Camera pipeline (1080p NV21 to 720p RGBA8):** `camera/w5_static_1080p_grade_to_720p` takes **154.47 ms** (1 core, serial `media_pipeline`) and **58.01 ms** (4 cores, stock `media_par`, bit-identical output SHA-256 `0777c96fd030`).
-  - 1080p building blocks (1 core, scalar pure Alien): `nv21-rgba` **11.59 ms** reused / **13.54 ms** fresh (`identical` to libyuv `MaskCpuFlags(1)` C path), `bilinear-720p` **26.70 ms**, `box-480x270` **20.04 ms**, `rgba-gray` **3.60 ms**.
+- **Camera pipeline (1080p NV21 to 720p RGBA8):** `camera/w5_static_1080p_grade_to_720p` takes **153.36 ms** (1 core, serial `media_pipeline`) and **43.51 ms** (4 cores, stock `media_par`, bit-identical output SHA-256 `0777c96fd030`).
+  - 1080p building blocks (1 core, scalar pure Alien): `nv21-rgba` **11.52 ms** reused / **12.32 ms** fresh (`identical` to libyuv `MaskCpuFlags(1)` C path), `bilinear-720p` **26.43 ms**, `box-480x270` **19.64 ms**, `rgba-gray` **3.55 ms**.
   - Promoted `wasm32` parity verified on pinned Node `v24.19.0` and Bun `1.3.11` across all 16 allowlisted modules and 4 cells.
 - **Status:** exploratory (Section 9.3), so these are exploratory measurements, not published results:
   - Host load was above 10% in 18 of 18 rows.
-  - The CV was 3% or more in 15 of 18 rows.
+  - The CV was 3% or more in 13 of 18 rows.
 - **Data:** raw samples, report-only rows, oracle classes, fault tests, and memory telemetry are in [`bench/media/results.json`](../bench/media/results.json).
 <!-- BENCH:MEDIA:END -->
 
