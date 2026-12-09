@@ -215,7 +215,7 @@
          (wvs (wl/wasm-layout-violations p-bad wml)))
     (and (not (null wvs))
          (has (car wvs) needle)
-         (if (and (fx= sbytes-add 0) (fx= sa 128)) (emit-rejects p-bad nil needle) t))))
+         (match (ew/emit-wasm p-bad nil) ((res/Err _) t) ((res/Ok _) nil)))))
 
 ;; Run all pure wasm_enc, wasm_layout, and emit_wasm checks.
 (def main () -> i64
