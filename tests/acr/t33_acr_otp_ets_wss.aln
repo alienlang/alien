@@ -608,10 +608,9 @@
          ((not (stringp (cdr rd))) nil)
          (t (raw-read-until (car rd) (cat acc (cdr rd)) want (fx+ n 1))))))))
 
-;; Secret protecting records a client receives (the server direction).
-(def- raw-server-secret ((c tls/TLSConnection)) -> str
-  (match c
-    ((tls/TLSConnection _ _ _ _ _ _ _ _ _ s-sec _) s-sec)))
+;; Live SecretSlot handle protecting records a client receives (the server direction; zero GC secret).
+(def- raw-server-sec-slot ((c tls/TLSConnection)) -> i64
+  (at (tls/acr-tls-dir-slots c) 4))
 
 ;; Regression (CRITICAL): a rejected upgrade sends its HTTP error, then a close_notify that decrypts
 ;; under the next sequence number (the old code reused the response's AEAD nonce, so it failed).
@@ -645,13 +644,14 @@
          (hr (require-val "wss-ku-101" (raw-read-until c1 "" -1 0)))
          (c2 (car hr))
          (_h (assert-ok "wss-ku-101-status" (s-starts-with (cdr hr) "HTTP/1.1 101")))
-         (sec0 (raw-server-secret c2))
+         (sec0 (raw-server-sec-slot c2))
          (c3 (require-val "wss-ku-request" (tls/acr-tls-key-update c2 t)))
          (c4 (require-val "wss-ku-frame-write" (tls/acr-tls-write c3 (raw-client-text-frame "ku-test"))))
          (er (require-val "wss-ku-echo" (raw-read-until c4 "" 9 0)))
          (frame (cdr er)))
     (assert-ok "wss-ku-echo-data" (and (fx= (byte frame 0) 129) (equal (sub frame 2 9) "ku-test")))
-    (assert-ok "wss-ku-server-rotated" (not (equal (raw-server-secret (car er)) sec0)))
+    (assert-ok "wss-ku-server-rotated" (not (fx= (raw-server-sec-slot (car er)) sec0)))
+    (tls/acr-tls-scrub (car er))
     (net/acr-tcp-close (wss-raw-fd (car er)))))
 
 ;; Regression (HIGH): a 1 MiB echo arrives intact while the client polls with 1 ms receive timeouts that
