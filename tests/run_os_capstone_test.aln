@@ -227,6 +227,48 @@
                       (if mir-ok "" (why rmir)))))
     (list st1 st2)))
 
+;; Read little-endian u64 from byte string `raw` at offset `off` (0 <= off, off+8 <= len).
+(def- rd-u64-le ((raw str) (off i64)) -> i64
+  (let ((lo (fx+ (fx+ (byte raw off) (fxshl (byte raw (fx+ off 1)) 8))
+                 (fx+ (fxshl (byte raw (fx+ off 2)) 16) (fxshl (byte raw (fx+ off 3)) 24))))
+        (hi (fx+ (fx+ (byte raw (fx+ off 4)) (fxshl (byte raw (fx+ off 5)) 8))
+                 (fx+ (fxshl (byte raw (fx+ off 6)) 16) (fxshl (byte raw (fx+ off 7)) 24)))))
+    (fx+ lo (fxshl hi 32))))
+
+;; Build a 4,096-byte zero buffer cleanly by doubling.
+(def- zero-4k () -> str
+  (let* ((z1 (bytes-byte 0))
+         (z4 (cat z1 z1 z1 z1))
+         (z16 (cat z4 z4 z4 z4))
+         (z64 (cat z16 z16 z16 z16))
+         (z256 (cat z64 z64 z64 z64))
+         (z1k (cat z256 z256 z256 z256)))
+    (cat z1k z1k z1k z1k)))
+
+;; Scan Region-3 block 0 (8 x 512B AOSB slots) for highest sb_seq and return its ring_tail, or -1 if none.
+(def- scan-aosb-tail ((raw str) (base i64) (slot i64) (best-seq i64) (best-tail i64)) -> i64
+  (if (fx>= slot 8) best-tail
+    (let ((off (fx+ base (fx* slot 512))))
+      (if (and (fx<= (fx+ off 100) (len raw)) (equal (sub raw off (fx+ off 4)) "AOSB"))
+        (let ((s (rd-u64-le raw (fx+ off 8)))
+              (tl (rd-u64-le raw (fx+ off 56))))
+          (if (fx> s best-seq) (scan-aosb-tail raw base (fx+ slot 1) s tl)
+            (scan-aosb-tail raw base (fx+ slot 1) best-seq best-tail)))
+        (scan-aosb-tail raw base (fx+ slot 1) best-seq best-tail)))))
+
+;; Verify post-commit ring_tail is 4 KiB-aligned and simulate a torn TWO-PHASE 0x00 erase on the next log block.
+;; Returns ring_tail (>= 8192) on success, or -1 on error / misalignment.
+(def- inject-torn-next-log-block ((img str)) -> i64 (!fs !fs-ro)
+  (let* ((raw (read-file img))
+         (r3-base 4202496)
+         (tail (scan-aosb-tail raw r3-base 0 -1 -1))
+         (wr-off (fx+ r3-base tail)))
+    (if (and (fx>= tail 8192) (fx= (fxand tail 4095) 0) (fx<= (fx+ wr-off 4096) (len raw)))
+      (let ((patched (cat (sub raw 0 wr-off) (zero-4k) (sub raw (fx+ wr-off 4096) (len raw)))))
+        (write-file img patched)
+        tail)
+      -1)))
+
 ;; Run fresh 4-vCPU boot (svn=2 > floor=1), host AlienFS Region-3 mount witness, cold reboot (svn=2 == floor=2)
 ;; with exact Space-3 CID persistence, and live Ring-3 init multi-caller path on clean release unified.elf.
 (def- check-positive ((work str)) -> (list sym) (!io !fs !fs-ro !exec)
@@ -262,6 +304,11 @@
                         (fx= (len cid1) 64)))
              (st2 (report okv1 "pos: host --verify-fs-region AlienFS mount (Space 1+2+3, exact 1 boot.log)"
                           (if okv1 "" (why rv1))))
+             (torn-tail (if okv1 (inject-torn-next-log-block img) -1))
+             (ok-torn (fx>= torn-tail 8192))
+             (st-torn (report ok-torn
+                              "pos: 4 KiB-aligned ring_tail + simulated torn 0x00 TWO-PHASE erase at next log block"
+                              (if ok-torn (cat "ring_tail=" (str torn-tail)) "misaligned or unreadable AOSB")))
              (r2 (run-vmm work img flp nil))
              (out2 (at r2 1))
              (fl2 (read-floor-svn flp))
@@ -296,7 +343,7 @@
                         (has-sub (at rmc 1) "CAPSTONE_W1_OK floor=2 space3_objs=1")))
              (st5 (report okmc "pos: live Ring-3 init multi-caller path on release unified.elf"
                           (if okmc "" (why rmc)))))
-        (list st1 st2 st3 st4 st5)))))
+        (list st1 st2 st-torn st3 st4 st5)))))
 
 ;; ---- Phase 3: NEG-1 & NEG-2 Variant Matrix ----
 
