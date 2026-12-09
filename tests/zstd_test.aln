@@ -181,14 +181,37 @@
          (rej-win (match (z/decompress-stream-budget (cat (hex "28b52ffd00ff010000")) 64 1024 10 8 8)
                     ((res/Err (z/ZstdUnsupported _)) t)
                     (_ nil)))
+         ;; Explicit-window frame with both window > window-cap and FCS > cap stays ZstdUnsupported (400).
+         (rej-ew-both (match (z/decompress-stream-budget (cat (hex "28b52ffd80ff00080000010000")) 64 1024 10 8 8)
+                        ((res/Err (z/ZstdUnsupported _)) t)
+                        (_ nil)))
          ;; Single-segment frame with FCS=2048 (> 64 B cap and > 1024 B window) must report ZstdOutputLimit, not Unsupported.
          (rej-ss-out (match (z/decompress-stream-budget (cat (hex "28b52ffda000080000010000")) 64 1024 10 8 8)
                        ((res/Err (z/ZstdOutputLimit)) t)
                        (_ nil)))
          (rej-ss-win (match (z/decompress-stream-budget (cat (hex "28b52ffda000080000010000")) 4096 1024 10 8 8)
                        ((res/Err (z/ZstdUnsupported _)) t)
-                       (_ nil))))
-    (and ok-flush ok-cat rej-seq rej-empty rej-frames rej-win rej-ss-out rej-ss-win)))
+                       (_ nil)))
+         ;; Exact-cap single-segment stream pins: FCS==cap succeeds (or ZstdUnsupported if > window-cap); FCS==cap+1 -> OutputLimit.
+         (want64 (rep-bytes "a" 64 (strbuf-new 64)))
+         (ok-ss-exact (match (z/decompress-stream-budget (cat (hex "28b52ffd2040010200") want64) 64 1024 10 8 8)
+                        ((res/Ok s) (equal s want64))
+                        ((res/Err _) nil)))
+         (rej-ss-exact-win (match (z/decompress-stream-budget (cat (hex "28b52ffda000080000010000")) 2048 1024 10 8 8)
+                             ((res/Err (z/ZstdUnsupported _)) t)
+                             (_ nil)))
+         (rej-ss-cap1 (match (z/decompress-stream-budget (cat (hex "28b52ffd2041010000")) 64 1024 10 8 8)
+                        ((res/Err (z/ZstdOutputLimit)) t)
+                        (_ nil)))
+         ;; Exact-cap multi-frame aggregate stream: 48 B fits cap=48, exceeds cap=47.
+         (ok-cat-exact (match (z/decompress-stream-budget (cat wire wire) 48 1024 4 8 8)
+                         ((res/Ok s) (equal s (cat want want)))
+                         ((res/Err _) nil)))
+         (rej-cat-over (match (z/decompress-stream-budget (cat wire wire) 47 1024 4 8 8)
+                         ((res/Err (z/ZstdOutputLimit)) t)
+                         (_ nil))))
+    (and ok-flush ok-cat rej-seq rej-empty rej-frames rej-win rej-ew-both rej-ss-out rej-ss-win
+         ok-ss-exact rej-ss-exact-win rej-ss-cap1 ok-cat-exact rej-cat-over)))
 
 ;; Tests unsigned XXH64 values as well as parsing and history semantics.
 (def main () -> str
