@@ -1,8 +1,8 @@
 ;;; lib/os_net_core_pipe.aln -- Pure NetBroker Phase 2A Pipeline: S1..S9, DNS, Redirects & net-step.
 ;;;
 ;;; Pure (--caps none --strict-types), imports ONLY os_net_abi, os_net_access,
-;;; os_net_url, os_net_profiles, os_net_dns, os_net_core_state, os_net_core,
-;;; os_net_core_ifc, and result.
+;;; os_net_url, os_net_profiles, os_net_core_state, os_net_core,
+;;; os_net_core_ifc, and result (os_net_dns/dns-free so T3-Wasm mock builds on wasm32).
 ;;; Specification: docs/ALIEN-OS-NETWORKING-DESIGN.md Sections 4.1-4.3, 4.6, 4.9, 5.3, 5.4, 6.4, 6.6, 6.7, 7.2, 7.5.
 
 (module os_net_core_pipe
@@ -71,7 +71,6 @@
   (import os_net_access :as acc)
   (import os_net_url :as url)
   (import os_net_profiles :as prof)
-  (import os_net_dns :as ndns)
   (import os_net_core_state :as cs)
   (import os_net_core :as core)
   (import os_net_core_ifc :as ifc)
@@ -776,29 +775,57 @@
                                                 (cs/net-resolve-with-state r-bumped (cs/RES-STATE-CLOSING))))))
                                 (pipe-fail (net-pipe-with-broker p2 s3) (piperesult-code cl))))))))))))))))))
 
-  ;; Build DnsIfcPrefix list from NetBrokerState interfaces for Section 5.4 effective-zone classification.
-  (def- build-ifc-prefixes-loop ((ks (list i64)) (imap (map i64 cs/NetInterfaceState))
-                                 (acc-ps (list ndns/DnsIfcPrefix))) -> (list ndns/DnsIfcPrefix)
+  ;; Scan certified native interfaces for own-address, network/broadcast deny, and on-link membership (Section 5.4).
+  ;; Fails closed (denied = t) if any interface row has a malformed IP or prefix outside 1..32.
+  (def- scan-ifcs-eff-loop ((ks (list i64)) (imap (map i64 cs/NetInterfaceState))
+                            (addr str) (on-link bool)) -> (pair bool bool)
     (if (null ks)
-      acc-ps
-      (let ((is (get imap (car ks))))
-        (build-ifc-prefixes-loop
-          (cdr ks) imap
-          (cons (ndns/make-dnsifcprefix (cs/netinterfacestate-addr is)
-                                        (cs/netinterfacestate-prefix-len is))
-                acc-ps)))))
+      (cons nil on-link)
+      (let* ((is (get imap (car ks)))
+             (own (cs/netinterfacestate-addr is))
+             (plen (cs/netinterfacestate-prefix-len is)))
+        (if (or (not (fx= (len own) 4)) (fx< plen 1) (fx> plen 32))
+          (cons t on-link)
+          (let* ((same-pfx (ifc/net-ipv4-on-link-p addr own plen))
+                 (is-nb (and same-pfx (ifc/net-ipv4-network-or-bcast-p addr own plen))))
+            (if (or (equal addr own) is-nb)
+              (cons t on-link)
+              (scan-ifcs-eff-loop (cdr ks) imap addr (or on-link same-pfx))))))))
 
-  ;; Convert a list of 4-byte IPv4 strings into DnsAddrV4 values via os-net-dns-classify-v4.
-  (def- classify-v4-list-loop ((addrs (list str)) (acc-rev (list ndns/DnsAddrV4))) -> (res/Result (list ndns/DnsAddrV4) str)
+  ;; Compute Section 5.4 effective IPv4 zone for one 4-byte address (native interface-aware or raw host).
+  (def- pipe-effective-zone-v4 ((addr str) (is-native bool) (ks (list i64))
+                                (imap (map i64 cs/NetInterfaceState))) -> i64
+    (if (not (fx= (len addr) 4))
+      0
+      (let ((z (acc/os-net-zone-v4 (byte addr 0) (byte addr 1) (byte addr 2) (byte addr 3))))
+        (if (not is-native)
+          z
+          (let* ((scan (scan-ifcs-eff-loop ks imap addr nil))
+                 (denied (car scan))
+                 (on-link (cdr scan)))
+            (cond
+              (denied 0)
+              ((or (fx= z 0) (fx= z 1)) z)
+              (on-link 2)
+              ((fx= z 2) 0)
+              (t z)))))))
+
+  ;; Enforce Section 5.4 strict all-answers zone and sink-ceiling rule over raw 4-byte IPv4 addresses.
+  (def- check-all-v4-addrs-loop ((addrs (list str)) (is-native bool) (ks (list i64))
+                                 (imap (map i64 cs/NetInterfaceState)) (cap-zones i64)
+                                 (cap-sinks i64) (untrusted i64) (lo-dev i64)) -> bool
     (if (null addrs)
-      (res/Ok (reverse acc-rev))
+      t
       (let ((ab (car addrs)))
         (if (not (fx= (len ab) 4))
-          (res/Err "ERR_ARG")
-          (let* ((a (byte ab 0)) (b (byte ab 1)) (c (byte ab 2)) (d (byte ab 3))
-                 (z (ndns/os-net-dns-classify-v4 ab))
-                 (da (ndns/make-dnsaddrv4 ab a b c d z)))
-            (classify-v4-list-loop (cdr addrs) (cons da acc-rev)))))))
+          nil
+          (let* ((z (pipe-effective-zone-v4 ab is-native ks imap))
+                 (zs (acc/os-net-zone-sink z)))
+            (if (and (acc/os-net-zone-ok z cap-zones untrusted lo-dev)
+                     (fx> zs 0)
+                     (fx= (fxand cap-sinks zs) zs))
+              (check-all-v4-addrs-loop (cdr addrs) is-native ks imap cap-zones cap-sinks untrusted lo-dev)
+              nil))))))
 
   ;; Deterministic native longest-prefix route selection (ties: lowest ifc_id, never 127/8 or gateway, Section 5.4).
   (def- select-native-route-loop ((ks (list i64)) (imap (map i64 cs/NetInterfaceState))
@@ -838,44 +865,33 @@
                     (pol (cs/netbrokerstate-policy st))
                     (b (prof/netpolicy-backend pol))
                     (is-native (or (fx= b (prof/BACKEND-NATIVE)) (fx= b (prof/BACKEND-NATIVE-VMM))))
-                    (prefixes (if is-native
-                                (build-ifc-prefixes-loop (map-keys (cs/netbrokerstate-ifcs st))
-                                                         (cs/netbrokerstate-ifcs st) nil)
-                                nil))
-                    (zone-fn (if is-native
-                               (lambda ((da ndns/DnsAddrV4)) -> i64
-                                 (ndns/os-net-dns-effective-zone-v4 da prefixes))
-                               ndns/dnsaddrv4-zone)))
-               (match (classify-v4-list-loop addrs nil)
-                 ((res/Err _) (make-s3specresult nil "ERR_RIGHTS: zone" nil ticket from-cache cache-expires-ms))
-                 ((res/Ok daddrs)
-                   (match (ndns/os-net-dns-check-answers-effective
-                            daddrs zone-fn (cs/netcaprecord-zone-mask slot)
-                            (cs/netcaprecord-sink-mask slot)
-                            (b01 (cs/netprincipal-untrusted p))
-                            (cs/netbrokerstate-allow-loopback st))
-                     ((res/Err _) (make-s3specresult nil "ERR_RIGHTS: zone" nil ticket from-cache cache-expires-ms))
-                     ((res/Ok first-da)
-                       (let* ((first-ip (ndns/dnsaddrv4-bytes first-da))
-                              (eff-z (funcall zone-fn first-da)))
-                         (cond
-                           ((not is-native)
-                            (make-s3specresult t "" (make-routechoice 0 1 first-ip "" first-ip eff-z)
-                                               ticket from-cache cache-expires-ms))
-                           ((fx= (ndns/dnsaddrv4-a first-da) 127)
-                            (make-s3specresult nil "ERR_RIGHTS: no_route" nil ticket from-cache cache-expires-ms))
-                           (t
-                            (let ((rt-opt (select-native-route-loop
-                                            (map-keys (cs/netbrokerstate-ifcs st))
-                                            (cs/netbrokerstate-ifcs st) first-ip 0 -1 0 "")))
-                              (if (null rt-opt)
-                                (make-s3specresult nil "ERR_RIGHTS: no_route" nil ticket from-cache cache-expires-ms)
-                                (make-s3specresult
-                                  t ""
-                                  (make-routechoice (routechoice-ifc-id rt-opt) (routechoice-ifc-epoch rt-opt)
-                                                    (routechoice-next-hop rt-opt) (routechoice-src-addr rt-opt)
-                                                    first-ip eff-z)
-                                  ticket from-cache cache-expires-ms)))))))))))))))))
+                    (imap (cs/netbrokerstate-ifcs st))
+                    (iks (if is-native (map-keys imap) nil))
+                    (cap-zones (cs/netcaprecord-zone-mask slot))
+                    (cap-sinks (cs/netcaprecord-sink-mask slot))
+                    (untr (b01 (cs/netprincipal-untrusted p)))
+                    (lo-dev (cs/netbrokerstate-allow-loopback st)))
+               (if (or (not (acc/os-net-sinks-shape-p cap-sinks))
+                       (not (check-all-v4-addrs-loop addrs is-native iks imap cap-zones cap-sinks untr lo-dev)))
+                 (make-s3specresult nil "ERR_RIGHTS: zone" nil ticket from-cache cache-expires-ms)
+                 (let* ((first-ip (car addrs))
+                        (eff-z (pipe-effective-zone-v4 first-ip is-native iks imap)))
+                   (cond
+                     ((not is-native)
+                      (make-s3specresult t "" (make-routechoice 0 1 first-ip "" first-ip eff-z)
+                                         ticket from-cache cache-expires-ms))
+                     ((fx= (byte first-ip 0) 127)
+                      (make-s3specresult nil "ERR_RIGHTS: no_route" nil ticket from-cache cache-expires-ms))
+                     (t
+                      (let ((rt-opt (select-native-route-loop iks imap first-ip 0 -1 0 "")))
+                        (if (null rt-opt)
+                          (make-s3specresult nil "ERR_RIGHTS: no_route" nil ticket from-cache cache-expires-ms)
+                          (make-s3specresult
+                            t ""
+                            (make-routechoice (routechoice-ifc-id rt-opt) (routechoice-ifc-epoch rt-opt)
+                                              (routechoice-next-hop rt-opt) (routechoice-src-addr rt-opt)
+                                              first-ip eff-z)
+                            ticket from-cache cache-expires-ms))))))))))))))
 
   ;; S3 gated commit (Section 4.3): re-checks source-live, source ticket, and fresh clock for cache expiry;
   ;; discards speculative answer without adding DEP-RESOLVER on loss; installs DEP-RESOLVER on success.
