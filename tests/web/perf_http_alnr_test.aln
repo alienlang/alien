@@ -423,6 +423,28 @@
        (check "terminal static after param" (equal (funcall rd "GET" "/deep/42/leaf") "10:id=42"))
        (check "terminal param no-handler 404" (equal (funcall rd "GET" "/onlydeep/42") "404"))))))
 
+;; Exercise the 1-hop static-then-leaf-param fast path (/prefix/:param) and sibling static > param precedence.
+(def- test-router-static-leaf-param () -> bool
+  (match (wr/router-build
+           (list (wr/make-routespec "GET" "/kv/:id<i64>" 20)
+                 (wr/make-routespec "GET" "/posts/new" 21)
+                 (wr/make-routespec "GET" "/posts/:id" 22)
+                 (wr/make-routespec "GET" "/blog/featured/:slug" 23)
+                 (wr/make-routespec "GET" "/blog/:id" 24)))
+    ((res/Err _) (error "router build leaf-param"))
+    ((res/Ok r)
+     (let ((rd (lambda ((m str) (p str)) -> str (route-detail (wr/router-match-with-head r m p)))))
+       (check "leaf-param i64 hit" (equal (funcall rd "GET" "/kv/1234") "20:id=1234"))
+       (check "leaf-param i64 non-int 404" (equal (funcall rd "GET" "/kv/notanint") "404"))
+       (check "leaf-param dot 404" (equal (funcall rd "GET" "/kv/.") "404"))
+       (check "leaf-param dotdot 404" (equal (funcall rd "GET" "/kv/..") "404"))
+       (check "leaf-param trailing slash 404" (equal (funcall rd "GET" "/kv/") "404"))
+       (check "leaf-param extra segment 404" (equal (funcall rd "GET" "/kv/12/extra") "404"))
+       (check "exact static beats leaf-param" (equal (funcall rd "GET" "/posts/new") "21:"))
+       (check "leaf-param str hit" (equal (funcall rd "GET" "/posts/42") "22:id=42"))
+       (check "sibling static subtree beats param" (equal (funcall rd "GET" "/blog/featured/hello") "23:slug=hello"))
+       (check "param alongside sibling static" (equal (funcall rd "GET" "/blog/99") "24:id=99"))))))
+
 ;; Encode canonical frames through the public codec as a wire equality oracle.
 (def- frame ((kind i64) (flags i64) (sid i64) (body str)) -> str
   (match (alnr/alnr-encode-frame (alnr/make-alnrframe kind flags sid body) (alnr/ALNR-DEFAULT-MAX-FRAME))
@@ -626,15 +648,162 @@
          (test-http-host-reuse p)
          (srv/web-server-stop server))))))
 
+;; Handler exposing path, raw query, and authority, plus fixed-length responses with distinct header lists/statuses
+;; to test ka-heads cache hits/misses/invalidation, large-prefix bypass, and the fused fast-get-h11-hm0 path.
+(def- v2-perf-http ((plain-hs (list (pair str str))) (json-hs (list (pair str str))) (big-hs (list (pair str str)))
+                    (req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp
+  (let ((path (wt/webreq-path req)))
+    (cond
+      ((and (fx> (len path) 3) (string-eq-at path 0 "/p/"))
+       (wt/make-webresp 200 plain-hs nil (wt/RespBytes (sub path 3 (len path))) nil))
+      ((and (fx> (len path) 3) (string-eq-at path 0 "/j/"))
+       (wt/make-webresp 200 json-hs nil (wt/RespBytes (sub path 3 (len path))) nil))
+      ((and (fx> (len path) 6) (string-eq-at path 0 "/j201/"))
+       (wt/make-webresp 201 json-hs nil (wt/RespBytes (sub path 6 (len path))) nil))
+      ((and (fx> (len path) 5) (string-eq-at path 0 "/big/"))
+       (wt/make-webresp 200 big-hs nil (wt/RespBytes (sub path 5 (len path))) nil))
+      (t (wt/make-webresp 200 plain-hs nil
+           (wt/RespBytes (cat path "|" (wt/webreq-raw-query req) "|" (wt/webreq-authority req))) nil)))))
+
+;; Expected wire response for v2-perf-http with a custom status line and Content-Type.
+(def- v2-wire ((st-line str) (ct str) (extra str) (body str) (ka bool) (head bool)) -> str
+  (cat st-line "\r\ncontent-type: " ct "\r\n" extra "x-content-type-options: nosniff\r\ncontent-length: "
+    (str (len body)) (if ka "\r\nconnection: keep-alive\r\n\r\n" "\r\nconnection: close\r\n\r\n")
+    (if head "" body)))
+
+;; Prime a connection past the 4-miss req-memo hysteresis so subsequent GETs enter fast-get-h11-hm0.
+(def- prime-dynamic-hm0 ((fd i64) (host str) (i i64)) -> bool !io
+  (if (fx>= i 5)
+    t
+    (let ((p (cat "/warm/" (str i))))
+      (send-wire fd (ka-get p host))
+      (expect-wire fd (v2-wire "HTTP/1.1 200 OK" "text/plain; charset=utf-8" "" (cat p "||" host) t nil)
+        (cat "prime hm0 " (str i)))
+      (prime-dynamic-hm0 fd host (fx+ i 1)))))
+
+;; Send a /p/<body> keep-alive request and assert the exact plain-text wire response.
+(def- send-v2-plain ((fd i64) (b str) (lbl str)) -> bool !io
+  (send-wire fd (ka-get (cat "/p/" b) "ka.example"))
+  (expect-wire fd (v2-wire "HTTP/1.1 200 OK" "text/plain; charset=utf-8" "" b t nil) lbl))
+
+;; Send a JSON keep-alive request under pfx and assert the exact wire response with x-hdr: v2.
+(def- send-v2-json ((fd i64) (pfx str) (st-line str) (b str) (lbl str)) -> bool !io
+  (send-wire fd (ka-get (cat pfx b) "ka.example"))
+  (expect-wire fd (v2-wire st-line "application/json; charset=utf-8" "x-hdr: v2\r\n" b t nil) lbl))
+
+;; Test ka-heads hits/misses across 1, 25, 26, 127, 128 B bodies, large-prefix (> 512 B) bypass, and invalidation.
+(def- test-ka-heads-cache ((p i64) (big-val str)) -> bool !io
+  (let* ((fd (connect p))
+         (b1 "a")
+         (b25 "abcdefghijklmnopqrstuvwxy")
+         (b26 "abcdefghijklmnopqrstuvwxyz")
+         (b127 (sub (doubled "01234567" 4) 0 127))
+         (b128 (sub (doubled "01234567" 4) 0 128))
+         (big-extra (cat "x-big: " big-val "\r\n")))
+    (send-v2-plain fd b1 "ka-heads 1B miss")
+    (send-v2-plain fd b1 "ka-heads 1B hit")
+    (send-v2-plain fd b25 "ka-heads 25B miss")
+    (send-v2-plain fd b25 "ka-heads 25B hit")
+    (send-v2-plain fd b26 "ka-heads 26B miss")
+    (send-v2-plain fd b26 "ka-heads 26B hit")
+    (send-v2-plain fd b127 "ka-heads 127B miss")
+    (send-v2-plain fd b127 "ka-heads 127B hit")
+    (send-v2-plain fd b128 "ka-heads 128B boundary")
+    ;; Switch header list on same connection and same body lengths: old plain prefix must never leak.
+    (send-v2-json fd "/j/" "HTTP/1.1 200 OK" b1 "ka-heads hdr-change 1B")
+    (send-v2-json fd "/j/" "HTTP/1.1 200 OK" b25 "ka-heads hdr-change 25B")
+    (send-v2-json fd "/j/" "HTTP/1.1 200 OK" b26 "ka-heads hdr-change 26B")
+    (send-v2-json fd "/j/" "HTTP/1.1 200 OK" b25 "ka-heads json 25B hit")
+    ;; Switch status on same header list and same body length: old 200 OK prefix must never leak.
+    (send-v2-json fd "/j201/" "HTTP/1.1 201 Created" b25 "ka-heads status-change 25B")
+    (send-v2-json fd "/j201/" "HTTP/1.1 201 Created" b25 "ka-heads status-change 25B hit")
+    ;; Prefix > 512 B bypasses ka-heads retention while preserving exact wire output across small body lengths.
+    (send-wire fd (ka-get (cat "/big/" b1) "ka.example"))
+    (expect-wire fd (v2-wire "HTTP/1.1 200 OK" "text/plain; charset=utf-8" big-extra b1 t nil) "ka-heads big-prefix 1B")
+    (send-wire fd (ka-get (cat "/big/" b25) "ka.example"))
+    (expect-wire fd (v2-wire "HTTP/1.1 200 OK" "text/plain; charset=utf-8" big-extra b25 t nil) "ka-heads big-prefix 25B")
+    (send-v2-plain fd b25 "ka-heads back from big-prefix 25B")
+    (net/acr-tcp-close fd)))
+
+;; Test fast-get-h11-hm0 after >= 4 dynamic misses: query-less, query, percent-encoding, pipelining with hm0 hot,
+;; hm1/unknown header switch, HEAD, and fail-closed error parity (505 space, 400 bad %ZZ, 414 oversized request line).
+(def- test-fast-get-h11-hm0 ((p i64)) -> bool !io
+  (let* ((pct "text/plain; charset=utf-8")
+         (ok200 (lambda ((body str) (head bool)) -> str (v2-wire "HTTP/1.1 200 OK" pct "" body t head)))
+         (fd (connect p)))
+    (prime-dynamic-hm0 fd "h1.example" 0)
+    ;; Query-less targets: < 7 B, exact 7 B, > 7 B.
+    (send-wire fd (ka-get "/a" "h1.example"))
+    (expect-wire fd (funcall ok200 "/a||h1.example" nil) "fast-get short noq")
+    (send-wire fd (ka-get "/123456" "h1.example"))
+    (expect-wire fd (funcall ok200 "/123456||h1.example" nil) "fast-get 7B noq")
+    (send-wire fd (ka-get "/kv/1234567890" "h1.example"))
+    (expect-wire fd (funcall ok200 "/kv/1234567890||h1.example" nil) "fast-get long noq")
+    ;; Target with query string and target with valid percent-encoding.
+    (send-wire fd (ka-get "/dyn?k=v&x=1" "h1.example"))
+    (expect-wire fd (funcall ok200 "/dyn|k=v&x=1|h1.example" nil) "fast-get query")
+    (send-wire fd (ka-get "/hello%20world" "h1.example"))
+    (expect-wire fd (funcall ok200 "/hello%20world||h1.example" nil) "fast-get pct20")
+    (send-wire fd (ka-get "/hello%20world?q=a%20b" "h1.example"))
+    (expect-wire fd (funcall ok200 "/hello%20world|q=a%20b|h1.example" nil) "fast-get pct20+query")
+    ;; Pipelined 2-request packet while h1.example is hot in hm0 (first request hits fast-get-h11-hm0 with trailing bytes).
+    (send-wire fd (cat (ka-get "/pipe1" "h1.example") (ka-get "/pipe2" "h1.example")))
+    (expect-wire fd (cat (funcall ok200 "/pipe1||h1.example" nil) (funcall ok200 "/pipe2||h1.example" nil))
+      "fast-get pipelined 2 requests with hm0 hot")
+    ;; Switch to hm1, back to hm0, and to an unknown 3rd header block.
+    (send-wire fd (ka-get "/switch-h2" "h2.example"))
+    (expect-wire fd (funcall ok200 "/switch-h2||h2.example" nil) "fast-get switch hm1")
+    (send-wire fd (ka-get "/back-h1" "h1.example"))
+    (expect-wire fd (funcall ok200 "/back-h1||h1.example" nil) "fast-get back hm0")
+    (send-wire fd "GET /unknown-hdr HTTP/1.1\r\nHost: h3.example\r\nX-Extra: 1\r\nConnection: keep-alive\r\n\r\n")
+    (expect-wire fd (funcall ok200 "/unknown-hdr||h3.example" nil) "fast-get unknown hdr block")
+    ;; HEAD after GETs on warmed connection.
+    (send-wire fd "HEAD /after-gets HTTP/1.1\r\nHost: h1.example\r\nConnection: keep-alive\r\n\r\n")
+    (expect-wire fd (funcall ok200 "/after-gets||h1.example" t) "fast-get HEAD after GETs")
+    (net/acr-tcp-close fd)
+    ;; Error parity on warmed connections: space in target -> 505, bad %ZZ -> 400, > WEB-MAX-REQ-LINE -> 414.
+    (let ((fd-sp (connect p)))
+      (prime-dynamic-hm0 fd-sp "h1.example" 0)
+      (send-wire fd-sp "GET /bad space HTTP/1.1\r\nHost: h1.example\r\nConnection: keep-alive\r\n\r\n")
+      (expect-wire fd-sp (response 505 "HTTP Version Not Supported" nil nil) "fast-get space -> 505")
+      (expect-closed fd-sp))
+    (let ((fd-pct (connect p)))
+      (prime-dynamic-hm0 fd-pct "h1.example" 0)
+      (send-wire fd-pct "GET /bad%ZZ HTTP/1.1\r\nHost: h1.example\r\nConnection: keep-alive\r\n\r\n")
+      (expect-wire fd-pct (response 400 "Bad Request" nil nil) "fast-get bad %ZZ -> 400")
+      (expect-closed fd-pct))
+    (let ((fd-long (connect p)))
+      (prime-dynamic-hm0 fd-long "h1.example" 0)
+      (send-wire fd-long (cat "GET /" (doubled "abcdefgh" 10) " HTTP/1.1\r\nHost: h1.example\r\nConnection: keep-alive\r\n\r\n"))
+      (expect-wire fd-long (response 414 "URI Too Long" nil nil) "fast-get oversized line -> 414")
+      (expect-closed fd-long))))
+
+;; Run the ka-heads cache and fast-get-h11-hm0 regressions against one live server.
+(def- test-http-v2-perf-paths () -> bool (!io !fs-ro !actors)
+  (let* ((big-val (sub (doubled "01234567" 7) 0 600))
+         (plain-hs (list (cons "content-type" "text/plain; charset=utf-8")))
+         (json-hs (list (cons "content-type" "application/json; charset=utf-8") (cons "x-hdr" "v2")))
+         (big-hs (list (cons "content-type" "text/plain; charset=utf-8") (cons "x-big" big-val))))
+    (match (srv/web-server-start 0
+             (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (v2-perf-http plain-hs json-hs big-hs req env)))
+      ((res/Err e) (error e))
+      ((res/Ok server)
+       (let ((p (srv/web-server-port server)))
+         (test-ka-heads-cache p big-val)
+         (test-fast-get-h11-hm0 p)
+         (srv/web-server-stop server))))))
+
 ;; Run both transports through the same loopback regression gate.
 (def main () -> i64 (!io !fs-ro !actors)
   (test-parse-fast-paths)
   (test-router-canonical)
+  (test-router-static-leaf-param)
   (test-http)
   (test-http-hdr-cache)
   (test-http-bad-status)
   (test-http-stream-host)
   (test-http-reuse)
+  (test-http-v2-perf-paths)
   (test-alnr)
   (print "PASS: HTTP/1.1 and ALNR buffered pipelines")
   0)
