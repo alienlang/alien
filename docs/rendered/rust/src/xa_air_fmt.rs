@@ -2531,10 +2531,14 @@ pub fn xa_air_fmt_fn_extra_attrs(xs: Val, acc: Val) -> Val {
         reverse(acc)
     } else {
         let x = head(xs);
-        xa_air_fmt_fn_extra_attrs(tail(xs), cons(
-            (if stringp(x) { xa_air_sym_repr(x) } else { (if (pairp(x) && (head(x) == "wproof-body")) { xa_air_wproof_fmt_body(x) } else { xa_std_format_sexp(x) }) }),
-            acc
-        ))
+        if (x == "mod-local") {
+            xa_air_fmt_fn_extra_attrs(tail(xs), acc)
+        } else {
+            xa_air_fmt_fn_extra_attrs(tail(xs), cons(
+                (if stringp(x) { xa_air_sym_repr(x) } else { (if (pairp(x) && (head(x) == "wproof-body")) { xa_air_wproof_fmt_body(x) } else { xa_std_format_sexp(x) }) }),
+                acc
+            ))
+        }
     }
 }
 

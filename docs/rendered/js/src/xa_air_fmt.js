@@ -2548,10 +2548,14 @@ function xaAirFmtFnExtraAttrs(xs, acc) {
     return reverse(acc);
   } else {
     const x = head(xs);
-    return xaAirFmtFnExtraAttrs(tail(xs), cons(
-      (stringp(x) ? xaAirSymRepr(x) : ((pairp(x) && al_equal(head(x), "wproof-body")) ? xaAirWproofFmtBody(x) : xaStdFormatSexp(x))),
-      acc
-    ));
+    if (al_equal(x, "mod-local")) {
+      return xaAirFmtFnExtraAttrs(tail(xs), acc);
+    } else {
+      return xaAirFmtFnExtraAttrs(tail(xs), cons(
+        (stringp(x) ? xaAirSymRepr(x) : ((pairp(x) && al_equal(head(x), "wproof-body")) ? xaAirWproofFmtBody(x) : xaStdFormatSexp(x))),
+        acc
+      ));
+    }
   }
 }
 

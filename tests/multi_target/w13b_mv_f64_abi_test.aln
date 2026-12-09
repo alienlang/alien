@@ -222,7 +222,7 @@
          (_m1 (sh/exec-cmd (list "/bin/sh" "-c"
                 (cat "sed 's/ (ev 1 (air-fn \"__air_lam_sum20-mixed_cwv2\") .*)/)/' '" dx "' > '" dx-del "'")) ""))
          (_m2 (sh/exec-cmd (list "/bin/sh" "-c"
-                (cat "sed 's/ (ev 1 (air-fn \"__air_lam_sum20-mixed_cwv2\") .*)/)/' '" da "' > '" da-del "'")) ""))
+                (cat "sed 's/ (ev 1 .*(air-fn \"__air_lam_sum20-mixed_cwv2\") .*)/)/' '" da "' > '" da-del "'")) ""))
          ;; Mutation 2: permute a Tier-2 store source in sum20-mixed (replace first `(2 11 5 -N)` load before `(3 4 0 11)` with the next slot's load)
          (_m3 (sh/exec-cmd (list "/bin/sh" "-c"
                 (cat "awk '/\\(air-fn \"__air_lam_sum20-mixed_cwv2\"\\)/{in_fn=0} in_fn && !done && /^\\(2 11 5 -[0-9]+\\)$/{if (seen==0){first=$0; seen=1} else {print first; done=1; next}} /\"__air_lam_sum20-mixed_cwv2\"/{} {print}' '" dx "' > '" dx-perm "'")) ""))
@@ -592,9 +592,9 @@
                        "f && /^\\)/{gsub(/\\(calls \\(78/, \"(calls (79\"); gsub(/ 77\\)/, \" 78)\"); gsub(/ 75\\)/, \" 76)\"); gsub(/ 74\\)/, \" 75)\"); f=0} {print}' '"
                        cr-dx "' > '" cr-atk-x "'")) ""))
          (_mcra (sh/exec-cmd (list "/bin/sh" "-c"
-                  (cat "awk '/^\\(\"xfn_3\"/{f=1} f && !done && /^\\(adr-lbl 0 /{h=$3; sub(/\\)$/, \"\", h)} "
+                  (cat "awk 'NR==1{sub(/xa-air-a64-mir-dump-v2/, \"xa-air-a64-mir-dump\")} /^\\(\"xfn_3\"/{f=1} f && !done && /^\\(adr-lbl 0 /{h=$3; sub(/\\)$/, \"\", h)} "
                        "f && !done && h!=\"\" && $0==\"(lbl \" h \")\"{print; print \"(stur-x 31 29 -144)\"; done=1; next} "
-                       "f && /^\\)/{gsub(/\\(calls \\(85/, \"(calls (86\"); gsub(/ 84\\)/, \" 85)\"); gsub(/ 82\\)/, \" 83)\"); f=0} {print}' '"
+                       "f && /^\\)/{sub(/\\(csp-v1 .*\\(air-fn /, \"(air-fn \"); gsub(/\\(calls \\(85/, \"(calls (86\"); gsub(/ 84\\)/, \" 85)\"); gsub(/ 82\\)/, \" 83)\"); f=0} {print}' '"
                        cr-da "' > '" cr-atk-a "'")) ""))
          (_mpop (sh/exec-cmd (list "/bin/sh" "-c"
                   (cat "awk '/^\\(\"xfn_lam_0\"/{in_fn=1} in_fn && !d1 && $0==\"(12 4 8)\"{print \"(12 4 24)\"; d1=1; next} "
@@ -607,7 +607,7 @@
          (vcrx (sh/exec-cmd (list irv "--air-file" cr-dx "--compiler" comp) ""))
          (vcra (sh/exec-cmd (list irv "--air-file" cr-da "--compiler" comp) ""))
          (vatkx (sh/exec-cmd (list irv "--air-file" cr-atk-x "--compiler" comp) ""))
-         (vatka (sh/exec-cmd (list irv "--air-file" cr-atk-a "--compiler" comp) ""))
+         (vatka (sh/exec-cmd (list irv "--legacy-dump" "--air-file" cr-atk-a "--compiler" comp) ""))
          (vl5x (sh/exec-cmd (list irv "--air-file" ldr5-dx "--compiler" comp) ""))
          (vl5a (sh/exec-cmd (list irv "--air-file" ldr5-da "--compiler" comp) ""))
          (vpop (sh/exec-cmd (list irv "--air-file" pop-after "--compiler" comp) ""))
@@ -665,26 +665,26 @@
                        "f && /^\\)/{gsub(/\\(calls \\(78/, \"(calls (81\"); gsub(/ 77\\)/, \" 80)\"); gsub(/ 75\\)/, \" 78)\"); gsub(/ 74\\)/, \" 77)\"); f=0} {print}' '"
                        cr-dx "' > '" al-sub "'")) ""))
          (_maal (sh/exec-cmd (list "/bin/sh" "-c"
-                  (cat "awk '/^\\(\"xfn_3\"/{f=1} f && !done && $0==\"(stur-d 30 29 -144)\"{print; print \"(movz 10 144 0)\"; print \"(sub-r 9 29 10)\"; print \"(str-x 31 9 0)\"; done=1; next} "
-                       "f && /^\\)/{gsub(/\\(calls \\(85/, \"(calls (88\"); gsub(/ 84\\)/, \" 87)\"); gsub(/ 82\\)/, \" 85)\"); f=0} {print}' '"
+                  (cat "awk 'NR==1{sub(/xa-air-a64-mir-dump-v2/, \"xa-air-a64-mir-dump\")} /^\\(\"xfn_3\"/{f=1} f && !done && $0==\"(stur-d 30 29 -144)\"{print; print \"(movz 10 144 0)\"; print \"(sub-r 9 29 10)\"; print \"(str-x 31 9 0)\"; done=1; next} "
+                       "f && /^\\)/{sub(/\\(csp-v1 .*\\(air-fn /, \"(air-fn \"); gsub(/\\(calls \\(85/, \"(calls (88\"); gsub(/ 84\\)/, \" 87)\"); gsub(/ 82\\)/, \" 85)\"); f=0} {print}' '"
                        cr-da "' > '" a-alias "'")) ""))
          (_mccx (sh/exec-cmd (list "/bin/sh" "-c"
                   (cat "awk '/^\\(\"xfn_193\"/{f=1} f && !done && $0==\"(9 \\\"xfn_192\\\")\"{c++; if(c==3){print; print \"(1 14 0)\"; done=1; next}} "
                        "f && /^\\)/{gsub(/\\(calls \\(57/, \"(calls (58\"); gsub(/ 56\\)/, \" 57)\"); gsub(/ 54\\)/, \" 55)\"); gsub(/ 52\\)/, \" 53)\"); f=0} {print}' '"
                        cc-dx "' > '" cc-atk-x "'")) ""))
          (_mcca (sh/exec-cmd (list "/bin/sh" "-c"
-                  (cat "awk '/^\\(\"xfn_3\"/{f=1} f && $0==\"(lbl 23)\"{j=1} f && j && !done && $0==\"(bl \\\"xfn_2\\\")\"{print; print \"(mov-rr 20 0)\"; done=1; next} "
-                       "f && /^\\)/{gsub(/\\(calls \\(50/, \"(calls (51\"); gsub(/ 49\\)/, \" 50)\"); f=0} {print}' '"
+                  (cat "awk 'NR==1{sub(/xa-air-a64-mir-dump-v2/, \"xa-air-a64-mir-dump\")} /^\\(\"xfn_3\"/{f=1} f && $0==\"(lbl 23)\"{j=1} f && j && !done && $0==\"(bl \\\"xfn_2\\\")\"{print; print \"(mov-rr 20 0)\"; done=1; next} "
+                       "f && /^\\)/{sub(/\\(csp-v1 .*\\(air-fn /, \"(air-fn \"); gsub(/\\(calls \\(50/, \"(calls (51\"); gsub(/ 49\\)/, \" 50)\"); f=0} {print}' '"
                        cc-da "' > '" cc-atk-a "'")) ""))
          (vadd (sh/exec-cmd (list irv "--air-file" al-add "--compiler" comp) ""))
          (vsub (sh/exec-cmd (list irv "--air-file" al-sub "--compiler" comp) ""))
-         (vaal (sh/exec-cmd (list irv "--air-file" a-alias "--compiler" comp) ""))
+         (vaal (sh/exec-cmd (list irv "--legacy-dump" "--air-file" a-alias "--compiler" comp) ""))
          (vg2x (sh/exec-cmd (list irv "--air-file" g2-dx "--compiler" comp) ""))
          (vg2a (sh/exec-cmd (list irv "--air-file" g2-da "--compiler" comp) ""))
          (vccx (sh/exec-cmd (list irv "--air-file" cc-dx "--compiler" comp) ""))
          (vcca (sh/exec-cmd (list irv "--air-file" cc-da "--compiler" comp) ""))
          (vcatkx (sh/exec-cmd (list irv "--air-file" cc-atk-x "--compiler" comp) ""))
-         (vcatka (sh/exec-cmd (list irv "--air-file" cc-atk-a "--compiler" comp) "")))
+         (vcatka (sh/exec-cmd (list irv "--legacy-dump" "--air-file" cc-atk-a "--compiler" comp) "")))
     (fx+ (ck (and (not (fx= (vec-ref vadd 0) 0)) (s/contains (cat (vec-ref vadd 1) (vec-ref vadd 2)) "expected '(fadd"))
            "R7 Finding #1a: x86-64 al_add aliased frame clobber rejected" (cat (vec-ref vadd 1) (vec-ref vadd 2)))
       (fx+ (ck (and (not (fx= (vec-ref vsub 0) 0)) (s/contains (cat (vec-ref vsub 1) (vec-ref vsub 2)) "expected '(fadd"))
@@ -737,11 +737,11 @@
          (_d3 (sh/exec-cmd (list comp "--call" "xa-dump-air-mir-o2-to" "--aln-file-arg" ncr-src "--arg" ncr-dx) ""))
          (_d4 (sh/exec-cmd (list comp "--call" "xa-dump-air-a64-mir-o2-to" "--aln-file-arg" ncr-src "--arg" ncr-da) ""))
          (_mx1 (sh/exec-cmd (list "/bin/sh" "-c"
-                 (cat "awk '/^\\(\"xfn_3\"/{f=1} f && !done && $0==\"(stp-d-off 24 25 31 0)\"{print \"(movz 10 48 0)\"; print \"(add-r 9 31 10)\"; print \"(str-d 24 9 0)\"; print \"(ldur-d 24 29 -64)\"; print; done=1; next} "
-                      "f && /^\\)/{gsub(/\\(calls \\(36/, \"(calls (40\"); gsub(/ 35\\)/, \" 39)\"); f=0} {print}' '" g2-da "' > '" xzr-a "'")) ""))
+                 (cat "awk 'NR==1{sub(/xa-air-a64-mir-dump-v2/, \"xa-air-a64-mir-dump\")} /^\\(\"xfn_3\"/{f=1} f && !done && $0==\"(stp-d-off 24 25 31 0)\"{print \"(movz 10 48 0)\"; print \"(add-r 9 31 10)\"; print \"(str-d 24 9 0)\"; print \"(ldur-d 24 29 -64)\"; print; done=1; next} "
+                      "f && /^\\)/{sub(/\\(csp-v1 .*\\(air-fn /, \"(air-fn \"); gsub(/\\(calls \\(36/, \"(calls (40\"); gsub(/ 35\\)/, \" 39)\"); f=0} {print}' '" g2-da "' > '" xzr-a "'")) ""))
          (_mx2 (sh/exec-cmd (list "/bin/sh" "-c"
-                 (cat "awk '/^\\(\"xfn_3\"/{f=1} f && !done && $0==\"(stp-d-off 24 25 31 0)\"{print \"(movz 10 48 0)\"; print \"(add-r 9 10 31)\"; print \"(str-d 24 9 0)\"; print \"(ldur-d 24 29 -64)\"; print; done=1; next} "
-                      "f && /^\\)/{gsub(/\\(calls \\(36/, \"(calls (40\"); gsub(/ 35\\)/, \" 39)\"); f=0} {print}' '" g2-da "' > '" xzrc-a "'")) ""))
+                 (cat "awk 'NR==1{sub(/xa-air-a64-mir-dump-v2/, \"xa-air-a64-mir-dump\")} /^\\(\"xfn_3\"/{f=1} f && !done && $0==\"(stp-d-off 24 25 31 0)\"{print \"(movz 10 48 0)\"; print \"(add-r 9 10 31)\"; print \"(str-d 24 9 0)\"; print \"(ldur-d 24 29 -64)\"; print; done=1; next} "
+                      "f && /^\\)/{sub(/\\(csp-v1 .*\\(air-fn /, \"(air-fn \"); gsub(/\\(calls \\(36/, \"(calls (40\"); gsub(/ 35\\)/, \" 39)\"); f=0} {print}' '" g2-da "' > '" xzrc-a "'")) ""))
          (_mox (sh/exec-cmd (list "/bin/sh" "-c"
                  (cat "awk '/^\\(\"xfn_193\"/{f=1} f && !done && $0==\"(2 0 3 3)\"{print \"(2 0 14 3)\"; done=1; next} f && /^\\)/{f=0} {print}' '" ord-dx "' > '" ord-atk-x "'")) ""))
          (_moa (sh/exec-cmd (list "/bin/sh" "-c"
@@ -750,26 +750,26 @@
                  (cat "awk '/^\\(\"xfn_193\"/{f=1} f && !done && $0==\"(2 0 3 3)\"{print \"(3 3 3 11)\"; print; done=1; next} "
                       "f && /^\\)/{gsub(/\\(calls \\(42/, \"(calls (43\"); gsub(/ 37\\)/, \" 38)\"); gsub(/ 39\\)/, \" 40)\"); gsub(/ 41\\)/, \" 42)\"); f=0} {print}' '" g2-dx "' > '" box3-x "'")) ""))
          (_mba (sh/exec-cmd (list "/bin/sh" "-c"
-                 (cat "awk '/^\\(\"xfn_3\"/{f=1} f && !done && $0==\"(ldur-d 25 19 3)\"{print \"(stur-d 24 19 3)\"; print; done=1; next} "
-                      "f && /^\\)/{gsub(/\\(calls \\(36/, \"(calls (37\"); gsub(/ 35\\)/, \" 36)\"); f=0} {print}' '" g2-da "' > '" box3-a "'")) ""))
+                 (cat "awk 'NR==1{sub(/xa-air-a64-mir-dump-v2/, \"xa-air-a64-mir-dump\")} /^\\(\"xfn_3\"/{f=1} f && !done && $0==\"(ldur-d 25 19 3)\"{print \"(stur-d 24 19 3)\"; print; done=1; next} "
+                      "f && /^\\)/{sub(/\\(csp-v1 .*\\(air-fn /, \"(air-fn \"); gsub(/\\(calls \\(36/, \"(calls (37\"); gsub(/ 35\\)/, \" 36)\"); f=0} {print}' '" g2-da "' > '" box3-a "'")) ""))
          (_mnx (sh/exec-cmd (list "/bin/sh" "-c"
                  (cat "awk '/^\\(\"xfn_193\"/{f=1} f && /^\\(15 0 /{hl=$3; sub(/\\)$/, \"\", hl)} f && hl!=\"\" && $0==\"(0 \" hl \")\"{h=1} f && h && !done && $0==\"(1 3 0)\"{print; print \"(142 5 -48 0)\"; print \"(4 7 8)\"; print \"(9 \\\"xfn_192\\\")\"; print \"(7 \" hl \")\"; done=1; next} "
                       "f && /^\\)/{gsub(/\\(calls \\(117/, \"(calls (121\"); gsub(/ 113\\)/, \" 117)\"); gsub(/ 114\\)/, \" 118)\"); gsub(/ 116\\)/, \" 120)\"); f=0} {print}' '" ncr-dx "' > '" ncr-atk-x "'")) ""))
          (_mna (sh/exec-cmd (list "/bin/sh" "-c"
-                 (cat "awk '/^\\(\"xfn_3\"/{f=1} f && !done && $0==\"(lbl 15)\"{print; print \"(stur-x 31 29 -144)\"; print \"(bl \\\"xfn_2\\\")\"; print \"(b 15)\"; done=1; next} "
-                      "f && /^\\)/{gsub(/\\(calls \\(127/, \"(calls (130\"); gsub(/ 124\\)/, \" 127)\"); gsub(/ 126\\)/, \" 129)\"); f=0} {print}' '" ncr-da "' > '" ncr-atk-a "'")) ""))
-         (vx1 (sh/exec-cmd (list irv "--air-file" xzr-a "--compiler" comp) ""))
-         (vx2 (sh/exec-cmd (list irv "--air-file" xzrc-a "--compiler" comp) ""))
+                 (cat "awk 'NR==1{sub(/xa-air-a64-mir-dump-v2/, \"xa-air-a64-mir-dump\")} /^\\(\"xfn_3\"/{f=1} f && !done && $0==\"(lbl 15)\"{print; print \"(stur-x 31 29 -144)\"; print \"(bl \\\"xfn_2\\\")\"; print \"(b 15)\"; done=1; next} "
+                      "f && /^\\)/{sub(/\\(csp-v1 .*\\(air-fn /, \"(air-fn \"); gsub(/\\(calls \\(127/, \"(calls (130\"); gsub(/ 124\\)/, \" 127)\"); gsub(/ 126\\)/, \" 129)\"); f=0} {print}' '" ncr-da "' > '" ncr-atk-a "'")) ""))
+         (vx1 (sh/exec-cmd (list irv "--legacy-dump" "--air-file" xzr-a "--compiler" comp) ""))
+         (vx2 (sh/exec-cmd (list irv "--legacy-dump" "--air-file" xzrc-a "--compiler" comp) ""))
          (vox (sh/exec-cmd (list irv "--air-file" ord-dx "--compiler" comp) ""))
          (voa (sh/exec-cmd (list irv "--air-file" ord-da "--compiler" comp) ""))
          (voax (sh/exec-cmd (list irv "--air-file" ord-atk-x "--compiler" comp) ""))
          (voaa (sh/exec-cmd (list irv "--air-file" ord-atk-a "--compiler" comp) ""))
          (vbx (sh/exec-cmd (list irv "--air-file" box3-x "--compiler" comp) ""))
-         (vba (sh/exec-cmd (list irv "--air-file" box3-a "--compiler" comp) ""))
+         (vba (sh/exec-cmd (list irv "--legacy-dump" "--air-file" box3-a "--compiler" comp) ""))
          (vnx (sh/exec-cmd (list irv "--air-file" ncr-dx "--compiler" comp) ""))
          (vna (sh/exec-cmd (list irv "--air-file" ncr-da "--compiler" comp) ""))
          (vnax (sh/exec-cmd (list irv "--air-file" ncr-atk-x "--compiler" comp) ""))
-         (vnaa (sh/exec-cmd (list irv "--air-file" ncr-atk-a "--compiler" comp) "")))
+         (vnaa (sh/exec-cmd (list irv "--legacy-dump" "--air-file" ncr-atk-a "--compiler" comp) "")))
     (fx+ (ck (and (not (fx= (vec-ref vx1 0) 0)) (s/contains (cat (vec-ref vx1 1) (vec-ref vx1 2)) "expected 'imm:4625478292286210048'"))
            "R8 Finding #1a: AArch64 xzr.a (add-r 9 31 10) reg-31=xzr rejected" (cat (vec-ref vx1 1) (vec-ref vx1 2)))
       (fx+ (ck (and (not (fx= (vec-ref vx2 0) 0)) (s/contains (cat (vec-ref vx2 1) (vec-ref vx2 2)) "expected 'imm:4625478292286210048'"))
@@ -829,8 +829,8 @@
                  (cat "awk '/^\\(\"xfn_193\"/{f=1} f && !done && $0==\"(2 0 3 3)\"{print \"(3 3 3 11)\"; print; done=1; next} "
                       "f && /^\\)/{gsub(/\\(calls \\(42/, \"(calls (43\"); gsub(/ 37\\)/, \" 38)\"); gsub(/ 39\\)/, \" 40)\"); gsub(/ 41\\)/, \" 42)\"); f=0} {print}' '" rb-dx "' > '" rb-atk-x "'")) ""))
          (_mba (sh/exec-cmd (list "/bin/sh" "-c"
-                 (cat "awk '/^\\(\"xfn_3\"/{f=1} f && !done && $0==\"(ldur-d 25 19 3)\"{print \"(stur-d 24 19 3)\"; print; done=1; next} "
-                      "f && /^\\)/{gsub(/\\(calls \\(36/, \"(calls (37\"); gsub(/ 35\\)/, \" 36)\"); f=0} {print}' '" rb-da "' > '" rb-atk-a "'")) ""))
+                 (cat "awk 'NR==1{sub(/xa-air-a64-mir-dump-v2/, \"xa-air-a64-mir-dump\")} /^\\(\"xfn_3\"/{f=1} f && !done && $0==\"(ldur-d 25 19 3)\"{print \"(stur-d 24 19 3)\"; print; done=1; next} "
+                      "f && /^\\)/{sub(/\\(csp-v1 .*\\(air-fn /, \"(air-fn \"); gsub(/\\(calls \\(36/, \"(calls (37\"); gsub(/ 35\\)/, \" 36)\"); f=0} {print}' '" rb-da "' > '" rb-atk-a "'")) ""))
          (vfx (sh/exec-cmd (list irv "--air-file" rf-dx "--compiler" comp) ""))
          (vfa (sh/exec-cmd (list irv "--air-file" rf-da "--compiler" comp) ""))
          (vfax (sh/exec-cmd (list irv "--air-file" rf-atk-x "--compiler" comp) ""))
@@ -838,7 +838,7 @@
          (vbx (sh/exec-cmd (list irv "--air-file" rb-dx "--compiler" comp) ""))
          (vba (sh/exec-cmd (list irv "--air-file" rb-da "--compiler" comp) ""))
          (vbax (sh/exec-cmd (list irv "--air-file" rb-atk-x "--compiler" comp) ""))
-         (vbaa (sh/exec-cmd (list irv "--air-file" rb-atk-a "--compiler" comp) "")))
+         (vbaa (sh/exec-cmd (list irv "--legacy-dump" "--air-file" rb-atk-a "--compiler" comp) "")))
     (fx+ (ck (and (fx= (vec-ref vfx 0) 0) (fx= (vec-ref vfa 0) 0))
            "R9 Finding #1a: rf.aln user rt_b_str isolated from runtime rt_b_str PASS (x64 & a64)"
            (cat (vec-ref vfx 1) (vec-ref vfx 2) (vec-ref vfa 1) (vec-ref vfa 2)))

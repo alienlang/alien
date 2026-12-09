@@ -10101,7 +10101,10 @@ func xavRunA64Selftest(comp string, td string, rtA []any, verbose any) []any {
 																																xavA64NegR159bCases(),
 																																append(
 																																	xavA64NegR159bCasesB(),
-																																	append(xavA64NegR159cCases(), append(xavA64NegR159cCasesB(), xavA64NegR181bCases())),
+																																	append(
+																																		xavA64NegR159cCases(),
+																																		append(xavA64NegR159cCasesB(), append(xavA64NegR181bCases(), xavA64NegCspCases())),
+																																	),
 																																),
 																															),
 																														),
@@ -10160,7 +10163,10 @@ func xavRunA64Selftest(comp string, td string, rtA []any, verbose any) []any {
 													xavA64R141cPosCases(),
 													append(
 														xavA64R159PosCases(),
-														append(xavA64R159bPosCases(), append(xavA64R159cPosCases(), xavA64R181bPosCases())),
+														append(
+															xavA64R159bPosCases(),
+															append(xavA64R159cPosCases(), append(xavA64R181bPosCases(), xavA64CspPosCases())),
+														),
 													),
 												),
 											),
@@ -10174,28 +10180,33 @@ func xavRunA64Selftest(comp string, td string, rtA []any, verbose any) []any {
 			),
 		),
 	)
-	okp, np, errp := xavA64RunPosLoop(poss, rtA, rtB, 0)
+	okp, np, errp := xavA64RunPosLoop(poss, xavA64CspLegacyTbls(rtA), xavA64CspLegacyTbls(rtB), 0)
 	if (okp == nil) {
 		return []any{nil, 0, np, nil, errp}
 	} else {
-		okn, nn, errn := xavA64RunNegLoop(negs, rtA, rtB, 0)
+		okn, nn, errn := xavA64RunNegLoop(negs, xavA64CspLegacyTbls(rtA), xavA64CspLegacyTbls(rtB), 0)
 		if (okn == nil) {
 			return []any{nil, nn, np, nil, errn}
 		} else {
-			okct, nct, errct := xavA64RunCtSimdLoop(xavA64CtSimdCases(), rtA, 0)
-			if (okct == nil) {
-				return []any{nil, nn, np, nil, errct}
+			rc := xavA64CspRunReal(comp, td, rtA)
+			if stringp(rc) {
+				return []any{nil, nn, np, nil, rc}
 			} else {
-				okr, rf, ri, logs, errr := xavA64RunRealDumps(comp, td, rtA, rtB, verbose)
-				if (okr == nil) {
-					return []any{nil, nn, np, logs, errr}
+				okct, nct, errct := xavA64RunCtSimdLoop(xavA64CtSimdCases(), rtA, 0)
+				if (okct == nil) {
+					return []any{nil, nn, np, nil, errct}
 				} else {
-					return []any{
-						true,
-						alWrap((nn + nct)),
-						np,
-						logs,
-						alCat("a64_fns=", alStr(rf), " a64_insts=", alStr(ri)),
+					okr, rf, ri, logs, errr := xavA64RunRealDumps(comp, td, rtA, rtB, verbose)
+					if (okr == nil) {
+						return []any{nil, nn, np, logs, errr}
+					} else {
+						return []any{
+							true,
+							alWrap((alWrap((nn + nct)) + rc)),
+							np,
+							logs,
+							alCat("a64_fns=", alStr(rf), " a64_insts=", alStr(ri)),
+						}
 					}
 				}
 			}
