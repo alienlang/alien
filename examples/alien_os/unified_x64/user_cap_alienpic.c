@@ -124,6 +124,8 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
         return 7;
     }
     u64 cap32_h = u_g64((const u8 *)(uintptr_t)(pva + 72), 0);
+    u64 overlay_flush_ns = u_g64((const u8 *)(uintptr_t)(pva + 72), 8);
+    u64 confirm_ns = u_g64((const u8 *)(uintptr_t)(pva + 72), 16);
     (void)sys2(SYS_MEM_UNMAP, pva, 1);
     if (cap32_h == 0ull) return 8;
 
@@ -222,6 +224,15 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
     rep = disp_rpc(OP_UI_SUBMIT_DL, dl2, sizeof dl2, 206ull, &pva, &src_dom);
     if (pva) (void)sys2(SYS_MEM_UNMAP, pva, 1);
     if (rep < 0 || ((rep >> 16) & 0xffffu) != 0) return 12;
+
+    u64 t_end_ns = (u64)sys0(SYS_CLOCK_NS);
+    struct line b2 = {.n = 0};
+    l_str(&b2, "CAP_B2_GUEST");
+    l_kv(&b2, "start_ns", (i64)t_start_ns);
+    l_kv(&b2, "overlay_ns", (i64)overlay_flush_ns);
+    l_kv(&b2, "confirm_ns", (i64)confirm_ns);
+    l_kv(&b2, "end_ns", (i64)t_end_ns);
+    l_end(&b2);
 
     struct line ln = {.n = 0};
     l_str(&ln, "CAPSTONE_W3_OK handle=");

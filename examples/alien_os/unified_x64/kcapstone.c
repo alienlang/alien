@@ -43,6 +43,8 @@ int g_neg_probe_mode;
 static int g_init_slot = -1;
 static volatile int g_init_done;
 static volatile int g_init_exit_code;
+static u64 g_b1_boot_ns, g_b1_stage1_done_ns, g_b1_spawn_done_ns;
+static int g_b1_seen_client, g_b1_logged;
 
 /* Wave-2 Cap32, ConsentTicket, ConsentBindTable & SpaceEpoch state (all under PermitLock IRQ-save). */
 u8 g_cap32_tbl[CAP32_LEN] __attribute__((aligned(64)));
@@ -1136,6 +1138,8 @@ static i64 sys_svc_ready(unsigned d, u64 obs_va, u64 store_gen) {
     }
 
     u64 rver = __atomic_add_fetch(&doms[d].ready_ver, 1, __ATOMIC_SEQ_CST);
+    if (doms[d].dom_id == DOM_ALIEN_PIC && !__atomic_load_n(&g_b1_spawn_done_ns, __ATOMIC_RELAXED))
+        __atomic_store_n(&g_b1_spawn_done_ns, clock_ns(), __ATOMIC_RELEASE);
     if (doms[d].dom_id == DOM_BLK_DRV) rebind_files_blk_cap_locked(d);
     if (all_crit_ready()) {
         u32 exp_h = HEALTH_NOT_READY;
@@ -2044,7 +2048,26 @@ static i64 sys_gpu_commit(unsigned d, u64 gpu_cap, u64 band, u64 rect_xy, u64 re
     for (u64 pg = pg_lo; pg < pg_hi; pg += PG) {
         if (upt_lookup(pt, PG, (i64)pg, 0) < 0) return AOS_EFAULT;
     }
-    return capstone_gpu_commit_user(d, (u32)band, rx, ry, rw, rh, buf_va, 500);
+    i64 cr = capstone_gpu_commit_user(d, (u32)band, rx, ry, rw, rh, buf_va, 500);
+    if (cr == 0 && g_b1_boot_ns != 0) {
+        if (band == 0) {
+            __atomic_store_n(&g_b1_seen_client, 1, __ATOMIC_RELEASE);
+        } else if (band == 1 && __atomic_load_n(&g_b1_seen_client, __ATOMIC_ACQUIRE) &&
+                   !__atomic_exchange_n(&g_b1_logged, 1, __ATOMIC_ACQ_REL)) {
+            u64 flush_ns = clock_ns();
+            u64 s1_us = g_b1_stage1_done_ns >= g_b1_boot_ns ? (g_b1_stage1_done_ns - g_b1_boot_ns) / 1000ull : 0ull;
+            u64 sp_end = __atomic_load_n(&g_b1_spawn_done_ns, __ATOMIC_ACQUIRE);
+            if (!sp_end) sp_end = flush_ns;
+            u64 sp_us = sp_end >= g_b1_stage1_done_ns ? (sp_end - g_b1_stage1_done_ns) / 1000ull : 0ull;
+            u64 ff_us = flush_ns >= g_b1_boot_ns ? (flush_ns - g_b1_boot_ns) / 1000ull : 0ull;
+            print("CAP_B1_GUEST stage1_us=");
+            num(s1_us);
+            kv("spawn_us", sp_us);
+            kv("first_flush_us", ff_us);
+            print("\n");
+        }
+    }
+    return cr;
 }
 
 /* ---- Wave-2 Syscall 22: SYS_INP_RECV ---- */
@@ -2233,6 +2256,7 @@ int capstone_syscall_dispatch(unsigned d, unsigned c, u64 *f) {
 
 /* ---- Boot Stage 1: full verified boot from AOSC -> AOSSLOT1 -> Ed25519 -> AOSU1 -> AOSB1 -> vdev_reset -> init ---- */
 _Noreturn void capstone_boot_stage1(void) {
+    g_b1_boot_ns = clock_ns();
     /* 1. Verify G_BOOT_INFO & G_FLOOR_MMIO. */
     const struct boot_info_cap *bi = (const struct boot_info_cap *)(uintptr_t)G_BOOT_INFO;
     static const u8 bi_magic[8] = {'A', 'O', 'S', 'B', 'I', '1', 0, 0};
@@ -2492,7 +2516,8 @@ _Noreturn void capstone_boot_stage1(void) {
 
 #ifdef CAPSTONE_W1_TESTS
     if (bi->test_mode == 154 || bi->test_mode == 161 || bi->test_mode == 162 ||
-        (bi->test_mode >= 177 && bi->test_mode <= 179) || bi->test_mode == 184 || bi->test_mode == 191)
+        (bi->test_mode >= 177 && bi->test_mode <= 179) || bi->test_mode == 184 || bi->test_mode == 191 ||
+        bi->test_mode == 192)
         capstone_run_w3_test(bi->test_mode);
     if (bi->test_mode == 134 || (bi->test_mode >= 141 && bi->test_mode <= 153))
         capstone_run_w2_test(bi->test_mode);
@@ -2502,6 +2527,7 @@ _Noreturn void capstone_boot_stage1(void) {
 #endif
 
     /* 9. Spawn init (dom_id = 2) from verified non-DMA snapshot and run SMP scheduler + Cut-2 reaper! */
+    g_b1_stage1_done_ns = clock_ns();
     i64 init_h = spawn_from_snapshot(DOM_INIT, -1);
     if (init_h < 0) boot_err("ERR_LIMIT", "spawn_init");
     g_init_slot = (int)((u64)init_h >> 52);
