@@ -215,6 +215,59 @@
   (def- pairs-to-hdr-map ((ps (list (pair str str))) (acc (map str str))) -> (map str str)
     (if (null ps) acc (pairs-to-hdr-map (cdr ps) (put acc (car (car ps)) (cdr (car ps))))))
 
+  ;; True when header name contains whitespace, CTL (<= 32 or >= 127), or `:` (non-tchar smuggling).
+  (def- anet5-hdr-name-bad-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte s i)))
+        (if (or (fx<= b 32) (fx>= b 127) (fx= b 58))
+          t
+          (anet5-hdr-name-bad-p s (fx+ i 1) n)))))
+
+  ;; True iff header name is invalid (empty/whitespace/CTL/colon) or an AlienNet Section 6.4 broker-owned/hop-by-hop header
+  ;; (mirrors browser.os_browser/os-browser-anet5-strip-headers directly for --acr compatibility).
+  (def- anet5-broker-owned-hdr-p ((name str)) -> bool
+    (let ((n (len name)))
+      (if (or (fx= n 0) (anet5-hdr-name-bad-p name 0 n))
+        t
+        (let ((lc (bytes-ascii-downcase name)))
+          (or (equal lc "accept-encoding")
+              (equal lc "host")
+              (equal lc "content-length")
+              (equal lc "transfer-encoding")
+              (equal lc "connection")
+              (equal lc "keep-alive")
+              (equal lc "te")
+              (equal lc "trailer")
+              (equal lc "upgrade")
+              (equal lc "expect")
+              (equal lc "via")
+              (equal lc "max-forwards")
+              (equal lc "idempotency-key")
+              (equal lc "forwarded")
+              (equal lc "x-forwarded-for")
+              (and (fx>= (len lc) 6) (equal (sub lc 0 6) "proxy-")))))))
+
+  ;; Case-insensitively strip AlienNet Section 6.4 broker-owned headers from outgoing request pair-lists.
+  (def- anet5-strip-hdr-pairs ((hs (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null hs)
+      (reverse acc)
+      (let ((p (car hs)))
+        (if (anet5-broker-owned-hdr-p (car p))
+          (anet5-strip-hdr-pairs (cdr hs) acc)
+          (anet5-strip-hdr-pairs (cdr hs) (cons p acc))))))
+
+  ;; Convert a header map into a pair-list for AlienNet Section 6.4 broker-owned header stripping.
+  (def- hdr-map-to-pairs ((ks (list str)) (hm (map str str)) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null ks)
+      (reverse acc)
+      (let ((k (car ks)))
+        (hdr-map-to-pairs (cdr ks) hm (cons (cons k (get hm k)) acc)))))
+
+  ;; Strip AlienNet Section 6.4 broker-owned and hop-by-hop headers from a caller-supplied header map.
+  (def- strip-hdr-map ((hm (map str str))) -> (map str str)
+    (pairs-to-hdr-map (anet5-strip-hdr-pairs (hdr-map-to-pairs (map-keys hm) hm nil) nil) (map)))
+
   ;; Flatten acr_http response header map (values may be str or list of str) into lowercase (map str str).
   (def- flatten-hdr-val ((v any)) -> str
     (cond
@@ -316,9 +369,9 @@
     (let ((base (fxshl 1 (fx+ 10 (fxshr wd 3)))))
       (fx+ base (fx* (fxshr base 3) (fxand wd 7)))))
 
-  ;; Decode one RFC 8878 Zstandard block loop (raw and RLE blocks) under strict output and window caps.
+  ;; Decode one RFC 8878 Zstandard block loop (raw and RLE blocks) under unified 8 MiB window, output cap, and 64 empty-block budget.
   (def- zstd-blocks-loop ((s str) (p i64) (win i64) (cap i64) (fcs i64) (chk bool)
-                          (out-len i64) (buf !strbuf)) -> (res/Result (pair str i64) str)
+                          (out-len i64) (empty-left i64) (buf !strbuf)) -> (res/Result (tuple str i64 i64) str)
     (if (fx> (fx+ p 3) (len s))
       (res/Err "ERR_DECOMPRESS_ZSTD: truncated block header")
       (let* ((word (cb/le s p 3))
@@ -327,10 +380,12 @@
              (n (fxshr word 3))
              (q (fx+ p 3))
              (end (fx+ q (if (fx= kind 1) 1 n)))
-             (max-blk (cb/min-size win 131072)))
+             (max-blk (cb/min-size win 131072))
+             (el1 (if (fx= n 0) (fx- empty-left 1) empty-left)))
         (cond
           ((fx= kind 3) (res/Err "ERR_DECOMPRESS_ZSTD: reserved block type"))
           ((fx= kind 2) (res/Err "ERR_DECOMPRESS_ZSTD: compressed zstd block requires pure browser.decode domain"))
+          ((fx< el1 0) (res/Err "ERR_DECOMPRESS_BOMB: zstd work budget exceeded"))
           ((or (fx> n max-blk) (fx> end (len s))) (res/Err "ERR_DECOMPRESS_ZSTD: invalid block size"))
           ((fx> (fx+ out-len n) cap) (res/Err "ERR_DECOMPRESS_BOMB: zstd output exceeds limit"))
           (t
@@ -341,20 +396,20 @@
                      (t (strbuf-push-str! buf (cb/repeat-byte (byte s q) n)))))
                   (o1 (fx+ out-len n)))
              (if (not last)
-               (zstd-blocks-loop s end win cap fcs chk o1 b1)
+               (zstd-blocks-loop s end win cap fcs chk o1 el1 b1)
                (let ((data (strbuf-to-str b1)))
                  (cond
                    ((and (fx>= fcs 0) (not (fx= (len data) fcs)))
                     (res/Err "ERR_DECOMPRESS_ZSTD: content size mismatch"))
-                   ((not chk) (res/Ok (cons data end)))
+                   ((not chk) (res/Ok (vec data end el1)))
                    ((fx> (fx+ end 4) (len s))
                     (res/Err "ERR_DECOMPRESS_ZSTD: truncated content checksum"))
                    ((not (fx= (xxh/xxh64-low data) (bytes-u32-at s end)))
                     (res/Err "ERR_DECOMPRESS_ZSTD: content checksum mismatch"))
-                   (t (res/Ok (cons data (fx+ end 4)))))))))))))
+                   (t (res/Ok (vec data (fx+ end 4) el1))))))))))))
 
-  ;; Parse and decode one RFC 8878 Zstandard frame, enforcing 8 MiB window limit and output cap before allocation.
-  (def- zstd-one-frame ((s str) (p i64) (cap i64)) -> (res/Result (pair str i64) str)
+  ;; Parse and decode one RFC 8878 Zstandard frame under 8 MiB window limit, output cap, and shared empty-block budget.
+  (def- zstd-one-frame ((s str) (p i64) (cap i64) (empty-left i64)) -> (res/Result (tuple str i64 i64) str)
     (if (fx>= p (len s))
       (res/Err "ERR_DECOMPRESS_ZSTD: missing frame descriptor")
       (let* ((flags (byte s p))
@@ -380,31 +435,33 @@
                ((fx> win 8388608) (res/Err "ERR_DECOMPRESS_BOMB: zstd: window exceeds limit"))
                ((fx> fcs cap) (res/Err "ERR_DECOMPRESS_BOMB: zstd output exceeds limit"))
                (t
-                (let ((hint (if (fx< fcs 0) 64 (cb/min-size fcs cap))))
-                  (zstd-blocks-loop s end win cap fcs chk 0 (strbuf-new hint)))))))))))
+                (let ((hint (if (fx< fcs 0) 64 (cb/min-size fcs (cb/min-size cap 2097152)))))
+                  (zstd-blocks-loop s end win cap fcs chk 0 empty-left (strbuf-new hint)))))))))))
 
-  ;; Decode concatenated RFC 8878 Zstandard frames (skipping skippable metadata frames) within aggregate cap.
-  (def- zstd-frames-loop ((s str) (p i64) (cap i64) (acc !strbuf)) -> (res/Result str str)
+  ;; Decode concatenated RFC 8878 Zstandard frames under unified 64-frame, 64-empty-block, and aggregate output budgets.
+  (def- zstd-frames-loop ((s str) (p i64) (cap i64) (frames-left i64) (empty-left i64) (acc !strbuf)) -> (res/Result str str)
     (cond
       ((fx= p (len s)) (res/Ok (strbuf-to-str acc)))
+      ((fx<= frames-left 0) (res/Err "ERR_DECOMPRESS_BOMB: zstd work budget exceeded"))
       ((fx> (fx+ p 4) (len s)) (res/Err "ERR_DECOMPRESS_ZSTD: truncated frame magic"))
       (t
        (let ((magic (bytes-u32-at s p)))
          (cond
            ((fx= magic 4247762216)
-            (match (zstd-one-frame s (fx+ p 4) cap)
+            (match (zstd-one-frame s (fx+ p 4) cap empty-left)
               ((res/Err e) (res/Err e))
-              ((res/Ok pr)
-               (let ((data (car pr)) (nxt (cdr pr)))
-                 (zstd-frames-loop s nxt (fx- cap (len data)) (strbuf-push-str! acc data))))))
+              ((res/Ok t3)
+               (let ((data (at t3 0)) (nxt (at t3 1)) (el1 (at t3 2)))
+                 (zstd-frames-loop s nxt (fx- cap (len data)) (fx- frames-left 1) el1 (strbuf-push-str! acc data))))))
            ((fx= (fxand magic 4294967280) 407710288)
             (let ((q (cb/skip-frame s p)))
               (if (fx< q 0)
                 (res/Err "ERR_DECOMPRESS_ZSTD: truncated skippable frame")
-                (zstd-frames-loop s q cap acc))))
+                (zstd-frames-loop s q cap (fx- frames-left 1) empty-left acc))))
            (t (res/Err "ERR_DECOMPRESS_ZSTD: invalid frame magic")))))))
 
-  ;; Decode a live `Content-Encoding: zstd` body under unified pre-decompression cap and 8 MiB window limit.
+  ;; Decode a live `Content-Encoding: zstd` body under unified pre-decompression cap, 8 MiB window,
+  ;; 64-frame / 64-empty-block budgets, and Lean-verified `vs/sec-zstd-budget-ok` (--acr compatible).
   (def- live-zstd-decode ((raw-body str) (eff-max i64)) -> (res/Result str str)
     (let* ((rl (len raw-body))
            (mo
@@ -417,12 +474,15 @@
            (cap (if (fx< mo rcap) mo rcap)))
       (if (fx= rl 0)
         (res/Err "ERR_DECOMPRESS_ZSTD: missing frame")
-        (match (zstd-frames-loop raw-body 0 cap (strbuf-new 0))
+        (match (zstd-frames-loop raw-body 0 cap 64 64 (strbuf-new 0))
           ((res/Err e) (res/Err e))
           ((res/Ok out)
-           (if (fx> (len out) cap)
-             (res/Err "ERR_DECOMPRESS_BOMB: zstd exceeded budget")
-             (res/Ok out)))))))
+           (let ((rlc (if (fx> rl 100000000) 100000000 rl))
+                 (ol (len out))
+                 (olc (if (fx> (len out) 100000000) 100000000 (len out))))
+             (if (or (fx> ol cap) (not (fx= (vs/sec-zstd-budget-ok rlc olc 8388608 2000000) 1)))
+               (res/Err "ERR_DECOMPRESS_BOMB: zstd exceeded budget")
+               (res/Ok out))))))))
 
   ;; Bounded zstd/br/gzip/deflate/identity decompression (ratio & max_response_bytes capped) compatible with --acr.
   (def- live-decompress-bounded ((encoding str) (raw-body str) (l lim/BrowserLimits)) -> (res/Result str str)
@@ -530,8 +590,8 @@
         (match (net-resolve-and-pin-ip su upol timeout-ms)
           ((res/Err e) (res/Err e))
           ((res/Ok pinned-ip)
-           (let* ((hdrs0 (pairs-to-hdr-map hdr-pairs (map)))
-                  (hdrs (put hdrs0 "Host" (host-hdr-of orig)))
+           (let* ((hdrs0 (pairs-to-hdr-map (anet5-strip-hdr-pairs hdr-pairs nil) (map)))
+                  (hdrs (put (put hdrs0 "accept-encoding" "br, gzip, deflate") "Host" (host-hdr-of orig)))
                   (rpath (req-path-of su))
                   (port (u/origin-port orig))
                   (sni (u/origin-host orig))
@@ -1036,7 +1096,7 @@
                             (max-b (lim/browserlimits-max-response-bytes l))
                             (dial (hpool/make-httppooldial pinned-ip auth (u/origin-to-str top-origin)
                                     (if is-tls? tls-opts (map)) max-b))
-                            (h0 (put (put (put (put extra-hdrs "accept" (live-accept-header))
+                            (h0 (put (put (put (put (strip-hdr-map extra-hdrs) "accept" (live-accept-header))
                                             "accept-encoding" "br, gzip, deflate")
                                        "referrer-policy" "no-referrer")
                                   "user-agent" "AlienBrowser/7.0"))

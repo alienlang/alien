@@ -311,7 +311,7 @@ func xalUnitNeedsMexpP(_ src: Any?, _ pmset: Any?) -> Any? {
 func xalXmePathNarrow(_ cacheDir: String, _ compKey: String, _ idx: Int64, _ srcSha: String, _ typesSha: String, _ macSha: String, _ modsSha: String) -> String {
     return xalPathJoin(
         cacheDir,
-        "xme_" + xalSha256MultiHex([compKey, "xme5", String(idx), srcSha, typesSha, macSha, modsSha]) + ".xme"
+        "xme_" + xalSha256MultiHex([compKey, "xme6", String(idx), srcSha, typesSha, macSha, modsSha]) + ".xme"
     )
 }
 
@@ -536,7 +536,7 @@ func xalXmeLoadFstats(_ entries: [Any], _ secret: String, _ idx: Int64, _ pathsR
 
 /// Compute the per-unit prelude slice cache path (`xpu_<sha256>.xpu`), mixing unit index only when `defmacro` may appear.
 func xalUprePath(_ cacheDir: String, _ compKey: String, _ idx: Int64, _ srcSha: String, _ mayMac: Bool) -> String {
-    let parts = (mayMac ? [compKey, "xpu3", String(idx), srcSha] : [compKey, "xpu3", srcSha])
+    let parts = (mayMac ? [compKey, "xpu4", String(idx), srcSha] : [compKey, "xpu4", srcSha])
     return xalPathJoin(cacheDir, "xpu_" + xalSha256MultiHex(parts) + ".xpu")
 }
 
@@ -739,7 +739,7 @@ func xalUprePutModPubs(_ ms: Any?, _ pubSet: Any?) -> Any? {
     }
 }
 
-/// Insert `mnm/exp` entries for one module's export list into `pub-set`.
+/// Insert `mnm/exp` and `@t:mnm/exp` entries for one module's export list into `pub-set`.
 func xalUprePutModExps(_ mnm: String, _ exps: Any?, _ pubSet: Any?) -> Any? {
     if !pairp(exps) {
         return pubSet
@@ -747,7 +747,14 @@ func xalUprePutModExps(_ mnm: String, _ exps: Any?, _ pubSet: Any?) -> Any? {
         return xalUprePutModExps(
             mnm,
             exps.1,
-            (stringp(exps.0) ? pubSet.merging([mnm + "/" + stringDowncase(exps.0): true]) { _, new in new } : pubSet)
+            ({
+                if stringp(exps.0) {
+                    let q = mnm + "/" + stringDowncase(exps.0)
+                    return (pubSet.merging([q: true]) { _, new in new }).merging(["@t:" + q: true]) { _, new in new }
+                } else {
+                    return pubSet
+                }
+            }())
         )
     }
 }
