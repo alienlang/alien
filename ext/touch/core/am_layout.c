@@ -580,64 +580,106 @@ static int lay_fill(Lay *L, uint32_t idx, const AmVNodeObj *vn, uint32_t parent,
     n->bind_count = vn->bind_count;
     AmTProp *tp = am_tree_props(L->tb, n);
     uint32_t w = 0;
-    bool rev_done = !inj_rev, sch_done = !inj_sch, text_done = !inj_text;
-    for (uint32_t i = 0; i <= vn->prop_count; ++i) {
-        uint16_t next_id = (i < vn->prop_count) ? vn->props[i].prop_id : 0xFFFFU;
-        if (!rev_done && AM_PROP_TEXT_REV < next_id) {
-            tp[w].prop_id = AM_PROP_TEXT_REV;
-            tp[w].is_str = 0; tp[w]._pad = 0;
-            tp[w].i32 = 1; tp[w].str_off = 0; tp[w].str_len = 0;
-            w += 1U;
-            rev_done = true;
-        }
-        if (!sch_done && AM_PROP_SCROLL_CONTENT_H < next_id) {
-            tp[w].prop_id = AM_PROP_SCROLL_CONTENT_H;
-            tp[w].is_str = 0; tp[w]._pad = 0;
-            tp[w].i32 = 0; tp[w].str_off = 0; tp[w].str_len = 0;
-            w += 1U;
-            sch_done = true;
-        }
-        if (!text_done && AM_PROP_TEXT < next_id) {
-            tp[w].prop_id = AM_PROP_TEXT;
-            tp[w].is_str = 1; tp[w]._pad = 0;
-            tp[w].i32 = 0; tp[w].str_off = 0; tp[w].str_len = 0;
-            w += 1U;
-            text_done = true;
-        }
-        if (i == vn->prop_count) break;
-        if ((keep_mask & (UINT64_C(1) << i)) == 0U) continue;
-        const AmPropEntry *e = &vn->props[i];
-        tp[w].prop_id = e->prop_id;
-        tp[w]._pad = 0;
-        if (e->is_str) {
-            const uint8_t *s = L->prop_sp[i];
-            uint32_t l = L->prop_sl[i];
-            tp[w].is_str = 1;
-            tp[w].i32 = 0;
-            tp[w].str_len = l;
-            if (l != 0U) {
-                uint32_t soff;
-                rc = lay_alloc_back(L, l, &soff);
-                if (rc != AM_OK) return rc;
-                am_memcpy(L->tb + soff, s, l);
-                tp[w].str_off = soff;
+    if (!inj_rev && !inj_sch && !inj_text) {
+        /* Hot path (>98% of VNodes): copy only kept props directly via bitmask scan. */
+        uint64_t km = keep_mask;
+        while (km != 0U) {
+#if defined(__clang__) || defined(__GNUC__)
+            uint32_t i = (uint32_t)__builtin_ctzll(km);
+#else
+            uint32_t i = 0;
+            while (((km >> i) & 1U) == 0U) i += 1U;
+#endif
+            km &= km - 1U;
+            const AmPropEntry *e = &vn->props[i];
+            tp[w].prop_id = e->prop_id;
+            tp[w]._pad = 0;
+            if (e->is_str) {
+                const uint8_t *s = L->prop_sp[i];
+                uint32_t l = L->prop_sl[i];
+                tp[w].is_str = 1;
+                tp[w].i32 = 0;
+                tp[w].str_len = l;
+                if (l != 0U) {
+                    uint32_t soff;
+                    rc = lay_alloc_back(L, l, &soff);
+                    if (rc != AM_OK) return rc;
+                    am_memcpy(L->tb + soff, s, l);
+                    tp[w].str_off = soff;
+                } else {
+                    tp[w].str_off = 0;
+                }
             } else {
+                tp[w].is_str = 0;
+                tp[w].i32 = e->i32_val;
                 tp[w].str_off = 0;
+                tp[w].str_len = 0;
             }
-        } else {
-            tp[w].is_str = 0;
-            tp[w].i32 = e->i32_val;
-            tp[w].str_off = 0;
-            tp[w].str_len = 0;
+            w += 1U;
         }
-        w += 1U;
+    } else {
+        bool rev_done = !inj_rev, sch_done = !inj_sch, text_done = !inj_text;
+        for (uint32_t i = 0; i <= vn->prop_count; ++i) {
+            uint16_t next_id = (i < vn->prop_count) ? vn->props[i].prop_id : 0xFFFFU;
+            if (!rev_done && AM_PROP_TEXT_REV < next_id) {
+                tp[w].prop_id = AM_PROP_TEXT_REV;
+                tp[w].is_str = 0; tp[w]._pad = 0;
+                tp[w].i32 = 1; tp[w].str_off = 0; tp[w].str_len = 0;
+                w += 1U;
+                rev_done = true;
+            }
+            if (!sch_done && AM_PROP_SCROLL_CONTENT_H < next_id) {
+                tp[w].prop_id = AM_PROP_SCROLL_CONTENT_H;
+                tp[w].is_str = 0; tp[w]._pad = 0;
+                tp[w].i32 = 0; tp[w].str_off = 0; tp[w].str_len = 0;
+                w += 1U;
+                sch_done = true;
+            }
+            if (!text_done && AM_PROP_TEXT < next_id) {
+                tp[w].prop_id = AM_PROP_TEXT;
+                tp[w].is_str = 1; tp[w]._pad = 0;
+                tp[w].i32 = 0; tp[w].str_off = 0; tp[w].str_len = 0;
+                w += 1U;
+                text_done = true;
+            }
+            if (i == vn->prop_count) break;
+            if ((keep_mask & (UINT64_C(1) << i)) == 0U) continue;
+            const AmPropEntry *e = &vn->props[i];
+            tp[w].prop_id = e->prop_id;
+            tp[w]._pad = 0;
+            if (e->is_str) {
+                const uint8_t *s = L->prop_sp[i];
+                uint32_t l = L->prop_sl[i];
+                tp[w].is_str = 1;
+                tp[w].i32 = 0;
+                tp[w].str_len = l;
+                if (l != 0U) {
+                    uint32_t soff;
+                    rc = lay_alloc_back(L, l, &soff);
+                    if (rc != AM_OK) return rc;
+                    am_memcpy(L->tb + soff, s, l);
+                    tp[w].str_off = soff;
+                } else {
+                    tp[w].str_off = 0;
+                }
+            } else {
+                tp[w].is_str = 0;
+                tp[w].i32 = e->i32_val;
+                tp[w].str_off = 0;
+                tp[w].str_len = 0;
+            }
+            w += 1U;
+        }
     }
-    AmTBind *tbd = am_tree_binds(L->tb, n);
-    for (uint32_t i = 0; i < vn->bind_count; ++i) {
-        tbd[i].ev_kind = vn->binds[i].ev_kind;
-        tbd[i]._pad[0] = 0; tbd[i]._pad[1] = 0; tbd[i]._pad[2] = 0;
-        tbd[i].handler_id = vn->binds[i].handler_id;
+    if (vn->bind_count != 0U) {
+        AmTBind *tbd = am_tree_binds(L->tb, n);
+        for (uint32_t i = 0; i < vn->bind_count; ++i) {
+            tbd[i].ev_kind = vn->binds[i].ev_kind;
+            tbd[i]._pad[0] = 0; tbd[i]._pad[1] = 0; tbd[i]._pad[2] = 0;
+            tbd[i].handler_id = vn->binds[i].handler_id;
+        }
     }
+    if (vn->child_count == 0U) return AM_OK;
     return lay_fill_children(L, idx, vn, depth, in_row);
 }
 

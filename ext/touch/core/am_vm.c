@@ -401,8 +401,9 @@ static bool vn_is_container(uint8_t k) {
 }
 
 static bool vn_prop_raw_u32(uint16_t id) {
-    return id == AM_PROP_BG_RGBA || id == AM_PROP_FG_RGBA || id == AM_PROP_BORDER_RGBA ||
-           id == AM_PROP_FIELD_ID;
+    const uint32_t mask = (1U << AM_PROP_BG_RGBA) | (1U << AM_PROP_FG_RGBA) |
+                          (1U << AM_PROP_BORDER_RGBA) | (1U << AM_PROP_FIELD_ID);
+    return id < 32U && ((mask >> id) & 1U) != 0U;
 }
 
 static void vn_default_style(AmLayoutStyle *s) {
@@ -491,6 +492,244 @@ static uint32_t ctx_profile(const AmExecCtx *ctx) {
         : (uint32_t)AM_PROFILE_LEGACY_V1;
 }
 
+typedef struct {
+    uint32_t np;
+    uint32_t nb;
+    uint32_t field_id;
+    uint32_t list_id;
+    uint32_t total;
+    int32_t  item_h;
+    uint16_t bov;
+    uint16_t mov;
+    int64_t  jtarget;
+    uint32_t jseq;
+    uint8_t  vflags;
+} VnParsedMeta;
+
+static inline int vn_fill_body(AmExecCtx *ctx, uint32_t profile, uint8_t k,
+                               const AmVal *pv, uint32_t pn,
+                               const AmVal *bv, uint32_t bn,
+                               AmVal arg_style, AmVal arg_extra,
+                               AmPropEntry *props, AmBindEntry *binds,
+                               AmLayoutStyle *style_dst, VnParsedMeta *m) {
+    uint16_t max_i32_pid = (profile == AM_PROFILE_UI_V1) ? (uint16_t)AM_PROP_SHEET_DETENT
+                         : (profile == AM_PROFILE_WAVE3_V1) ? (uint16_t)AM_PROP_A11Y_TRAITS
+                         : (uint16_t)AM_PROP_SCROLL_CONTENT_H;
+    uint16_t max_str_pid = (profile == AM_PROFILE_UI_V1) ? (uint16_t)AM_PROP_NATIVE_CONFIG
+                         : (profile == AM_PROFILE_WAVE3_V1) ? (uint16_t)AM_PROP_IMAGE_PLACEHOLDER
+                         : (uint16_t)AM_PROP_TEST_ID;
+
+    uint32_t np = 0;
+    uint32_t field_id = 0;
+    bool has_native_kind = false;
+    for (uint32_t i = 0; i < pn; ++i) {
+        AmPairObj *pr = (AmPairObj *)am_val_obj(ctx, pv[i], AM_TAG_PAIR);
+        if (pr == NULL) return AM_ERR_INVALID;
+        AmVal car = pr->car;
+        if ((car & ~UINT64_C(0x7FFF8)) != 0U) return AM_ERR_INVALID;
+        uint16_t pid = (uint16_t)(car >> 3);
+        AmPropEntry e;
+        e.prop_id = pid;
+        e._pad = 0;
+        if (pid >= AM_PROP_BG_RGBA && pid <= max_i32_pid) {
+            if (pid == AM_PROP_TEXT_REV || pid == AM_PROP_SCROLL_CONTENT_H) return AM_ERR_INVALID;
+            int64_t x;
+            AmVal cdr = pr->cdr;
+            if (am_val_get_i64(cdr, &x)) {
+                /* hot path: i59 fixnum */
+            } else if (cdr == AM_TRUE) {
+                x = 1;
+            } else if (cdr == AM_FALSE) {
+                x = 0;
+            } else {
+                return AM_ERR_INVALID;
+            }
+            int32_t v32;
+            if (vn_prop_raw_u32(pid)) {
+                if (x < INT64_C(-2147483648) || x > INT64_C(4294967295)) return AM_ERR_INVALID;
+                v32 = am_u32_to_i32(am_i64_to_u32_bits(x));
+            } else {
+                if (x < INT64_C(-2147483648) || x > INT64_C(2147483647)) return AM_ERR_INVALID;
+                v32 = (int32_t)x;
+            }
+            if (!am_prop_i32_valid(pid, v32)) return AM_ERR_INVALID;
+            if (pid == AM_PROP_FIELD_ID) {
+                if (k != AM_VIEW_TEXT_FIELD || v32 == 0) return AM_ERR_INVALID;
+                field_id = (uint32_t)am_i64_to_u32_bits(x);
+            }
+            e.is_str = 0;
+            e.i32_val = v32;
+            e.str_val = AM_NIL;
+        } else if (pid >= AM_PROP_TEXT && pid <= max_str_pid) {
+            const uint8_t *s;
+            uint32_t l;
+            if (!am_val_get_str(ctx, pr->cdr, &s, &l) || l > AM_STR_MAX_BYTES) return AM_ERR_INVALID;
+            if (pid == AM_PROP_NATIVE_KIND) {
+                if (k != AM_VIEW_NATIVE || !am_ascii_id_valid(s, l, AM_NATIVE_KIND_MAX_BYTES)) {
+                    return AM_ERR_INVALID;
+                }
+                has_native_kind = true;
+            } else if (pid == AM_PROP_NATIVE_CONFIG) {
+                if (k != AM_VIEW_NATIVE || l > AM_NATIVE_CONFIG_MAX_BYTES || am_bytes_have_nul(s, l)) {
+                    return AM_ERR_INVALID;
+                }
+                if (!am_utf8_valid(s, l)) return AM_ERR_UTF8;
+            }
+            e.is_str = 1;
+            e.i32_val = 0;
+            e.str_val = pr->cdr;
+        } else {
+            return AM_ERR_INVALID;
+        }
+        if (np == 0U || props[np - 1U].prop_id < pid) {
+            props[np++] = e;
+        } else {
+            uint32_t j = np;
+            while (j > 0U && props[j - 1U].prop_id > pid) {
+                props[j] = props[j - 1U];
+                j -= 1U;
+            }
+            if (j > 0U && props[j - 1U].prop_id == pid) return AM_ERR_INVALID;
+            props[j] = e;
+            np += 1U;
+        }
+    }
+    if (k == AM_VIEW_TEXT_FIELD && field_id == 0U) return AM_ERR_INVALID;
+    if (k == AM_VIEW_NATIVE && !has_native_kind) return AM_ERR_INVALID;
+
+    uint32_t nb = 0;
+    for (uint32_t i = 0; i < bn; ++i) {
+        AmPairObj *pr = (AmPairObj *)am_val_obj(ctx, bv[i], AM_TAG_PAIR);
+        int64_t ek, hid;
+        if (pr == NULL || !am_val_get_i64(pr->car, &ek) || !am_val_get_i64(pr->cdr, &hid)) {
+            return AM_ERR_INVALID;
+        }
+        if (ek < 0 || ek > 255 || !am_profile_event_bindable(profile, (uint32_t)k, (uint32_t)ek) ||
+            hid < 0 || hid > INT64_C(0xFFFFFFFF)) {
+            return AM_ERR_INVALID;
+        }
+        if (hid == 0) continue;
+        AmBindEntry b;
+        b.ev_kind = (uint8_t)ek;
+        b._pad[0] = 0;
+        b._pad[1] = 0;
+        b._pad[2] = 0;
+        b.handler_id = (uint32_t)hid;
+        if (nb == 0U || binds[nb - 1U].ev_kind < b.ev_kind) {
+            binds[nb++] = b;
+        } else {
+            uint32_t j = nb;
+            while (j > 0U && binds[j - 1U].ev_kind > b.ev_kind) {
+                binds[j] = binds[j - 1U];
+                j -= 1U;
+            }
+            if (j > 0U && binds[j - 1U].ev_kind == b.ev_kind) return AM_ERR_INVALID;
+            binds[j] = b;
+            nb += 1U;
+        }
+    }
+
+    if (vn_parse_style(ctx, arg_style, style_dst) != AM_OK) return AM_ERR_INVALID;
+
+    uint32_t list_id = 0, total = 0;
+    int32_t item_h = 0;
+    uint16_t bov = 0, mov = 0;
+    int64_t jtarget = 0;
+    uint32_t jseq = 0;
+    uint8_t vflags = 0;
+    if (k == AM_VIEW_LAZY_LIST) {
+        AmVal *ev;
+        uint32_t en;
+        if (!am_val_get_vec(ctx, arg_extra, &ev, &en) || en != 7U) return AM_ERR_INVALID;
+        int64_t x[7];
+        for (uint32_t i = 0; i < 7U; ++i) {
+            if (!am_val_get_i64(ev[i], &x[i])) return AM_ERR_INVALID;
+        }
+        if (x[0] <= 0 || x[0] > INT64_C(0xFFFFFFFF)) return AM_ERR_INVALID;
+        if (x[1] < 0 || x[1] > (int64_t)AM_MAX_LAZY_TOTAL) return AM_ERR_INVALID;
+        if (x[2] < AM_LAZY_ITEM_H_MIN || x[2] > AM_LAZY_ITEM_H_MAX) return AM_ERR_INVALID;
+        if (x[3] < 0 || x[4] < 0 || x[3] + x[4] > (int64_t)AM_LAZY_OVERSCAN_MAX) return AM_ERR_INVALID;
+        if (x[5] < 0 || x[6] < 0 || x[6] > INT64_C(0xFFFFFFFF)) return AM_ERR_INVALID;
+        list_id = (uint32_t)x[0];
+        total = (uint32_t)x[1];
+        item_h = (int32_t)x[2];
+        bov = (uint16_t)x[3];
+        mov = (uint16_t)x[4];
+        jtarget = x[5];
+        jseq = (uint32_t)x[6];
+    } else if (k == AM_VIEW_SCROLL_VIEW && arg_extra != AM_NIL) {
+        AmVal *ev;
+        uint32_t en;
+        int64_t t, sq;
+        if (!am_val_get_vec(ctx, arg_extra, &ev, &en) || en != 2U) return AM_ERR_INVALID;
+        if (!am_val_get_i64(ev[0], &t) || !am_val_get_i64(ev[1], &sq)) return AM_ERR_INVALID;
+        if (t < 0 || sq < 0 || sq > INT64_C(0xFFFFFFFF)) return AM_ERR_INVALID;
+        jtarget = t;
+        jseq = (uint32_t)sq;
+        vflags |= AM_VN_FLAG_HAS_JUMP;
+    } else if (arg_extra != AM_NIL) {
+        return AM_ERR_INVALID;
+    }
+
+    m->np = np; m->nb = nb; m->field_id = field_id;
+    m->list_id = list_id; m->total = total; m->item_h = item_h;
+    m->bov = bov; m->mov = mov; m->jtarget = jtarget;
+    m->jseq = jseq; m->vflags = vflags;
+    return AM_OK;
+}
+
+/* Cold OOM fallback kept out-of-line so hot am_rt_mk_vnode avoids a 1.5 KiB stack frame. */
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static AmVal mk_vnode_oom_slow(AmExecCtx *ctx, uint32_t profile, uint8_t k, int64_t key,
+                               const AmVal *pv, uint32_t pn, const AmVal *bv, uint32_t bn,
+                               const AmVal *cv, uint32_t cn, AmVal arg_style, AmVal arg_extra,
+                               size_t base, size_t props_al, int *err) {
+    AmPropEntry oom_props[64];
+    AmBindEntry oom_binds[16];
+    AmLayoutStyle oom_style;
+    VnParsedMeta m;
+    int frc = vn_fill_body(ctx, profile, k, pv, pn, bv, bn, arg_style, arg_extra,
+                           oom_props, oom_binds, &oom_style, &m);
+    if (frc != AM_OK) {
+        ctx->trap = 0;
+        return rt_err(ctx, err, frc);
+    }
+    size_t exact_binds = am_align8((size_t)m.nb * sizeof(AmBindEntry));
+    if (m.nb >= bn) return AM_NIL;
+    ctx->trap = 0;
+    AmObjHdr *h = rt_alloc_uninit(ctx, AM_TAG_VNODE, base + props_al + exact_binds + 8U * (size_t)cn, err);
+    if (h == NULL) return AM_NIL;
+    AmVNodeObj *vn = (AmVNodeObj *)h;
+    vn->style = oom_style;
+    AmPropEntry *props = (AmPropEntry *)(void *)((uint8_t *)h + 8U + base);
+    AmBindEntry *binds = (AmBindEntry *)(void *)((uint8_t *)h + 8U + base + props_al);
+    for (uint32_t i = 0; i < m.np; ++i) props[i] = oom_props[i];
+    for (uint32_t i = 0; i < m.nb; ++i) binds[i] = oom_binds[i];
+    vn->kind = k;
+    vn->prop_count = (uint8_t)m.np;
+    vn->bind_count = (uint8_t)m.nb;
+    vn->flags = m.vflags;
+    vn->child_count = cn;
+    vn->key = key;
+    vn->field_id = m.field_id;
+    vn->list_id = m.list_id;
+    vn->lazy_total_items = m.total;
+    vn->lazy_item_h_q4 = m.item_h;
+    vn->lazy_base_overscan = m.bov;
+    vn->lazy_max_overscan = m.mov;
+    vn->scroll_target_y_q4 = m.jtarget;
+    vn->scroll_jump_seq = m.jseq;
+    vn->_pad1 = 0;
+    vn->props = props;
+    vn->binds = binds;
+    vn->children = (AmVal *)(void *)((uint8_t *)h + 8U + base + props_al + exact_binds);
+    for (uint32_t i = 0; i < cn; ++i) vn->children[i] = cv[i];
+    rt_ok(err);
+    return am_val_make_ptr(h, AM_TAG_VNODE);
+}
+
 AmVal am_rt_mk_vnode(AmExecCtx *ctx, const AmVal *args, uint32_t argc, int *err) {
     if (argc < AM_VN_ARGC_MIN || argc > AM_VN_ARGC_MAX || args == NULL) return rt_err(ctx, err, AM_ERR_INVALID);
     uint32_t profile = ctx_profile(ctx);
@@ -535,214 +774,44 @@ AmVal am_rt_mk_vnode(AmExecCtx *ctx, const AmVal *args, uint32_t argc, int *err)
     size_t payload = base + props_al + binds_al + 8U * (size_t)cn;
     size_t saved_used = ctx->arena->used;
     AmObjHdr *h = rt_alloc_uninit(ctx, AM_TAG_VNODE, payload, err);
-    /* Write props/binds/style directly into the arena VNode on the hot path
-     * (zero 1.1 KiB stack copy & store-forwarding stall). On OOM, fall back to
-     * compact stack scratch only to preserve exact INVALID > OOM precedence. */
-    AmPropEntry *props;
-    AmBindEntry *binds;
-    AmLayoutStyle *style_dst;
+    if (h == NULL) {
+        return mk_vnode_oom_slow(ctx, profile, k, key, pv, pn, bv, bn, cv, cn,
+                                 arg_style, arg_extra, base, props_al, err);
+    }
     AmVNodeObj *vn = (AmVNodeObj *)h;
-    bool oom = (h == NULL);
-    AmPropEntry oom_props[64];
-    AmBindEntry oom_binds[16];
-    AmLayoutStyle oom_style;
-    if (!oom) {
-        props = (AmPropEntry *)(void *)((uint8_t *)h + 8U + base);
-        binds = (AmBindEntry *)(void *)((uint8_t *)h + 8U + base + props_al);
-        style_dst = &vn->style;
-    } else {
-        props = oom_props;
-        binds = oom_binds;
-        style_dst = &oom_style;
+    AmPropEntry *props = (AmPropEntry *)(void *)((uint8_t *)h + 8U + base);
+    AmBindEntry *binds = (AmBindEntry *)(void *)((uint8_t *)h + 8U + base + props_al);
+    VnParsedMeta m;
+    int frc = vn_fill_body(ctx, profile, k, pv, pn, bv, bn, arg_style, arg_extra,
+                           props, binds, &vn->style, &m);
+    if (frc != AM_OK) {
+        ctx->arena->used = saved_used;
+        return rt_err(ctx, err, frc);
     }
-#define VN_FAIL(code) do { if (!oom) { ctx->arena->used = saved_used; } else { ctx->trap = 0; } return rt_err(ctx, err, (code)); } while (0)
-
-    uint32_t np = 0;
-    uint32_t field_id = 0;
-    bool has_native_kind = false;
-    for (uint32_t i = 0; i < pn; ++i) {
-        AmPairObj *pr = (AmPairObj *)am_val_obj(ctx, pv[i], AM_TAG_PAIR);
-        if (pr == NULL) VN_FAIL(AM_ERR_INVALID);
-        AmVal car = pr->car;
-        /* Valid prop_id is an i59 in [0, 65535] => tag [2:0]==0 and upper bits [63:19]==0. */
-        if ((car & ~UINT64_C(0x7FFF8)) != 0U) VN_FAIL(AM_ERR_INVALID);
-        uint16_t pid = (uint16_t)(car >> 3);
-        AmPropEntry e;
-        e.prop_id = pid;
-        e._pad = 0;
-        if (am_profile_prop_i32_admitted(profile, pid)) {
-            if (pid == AM_PROP_TEXT_REV || pid == AM_PROP_SCROLL_CONTENT_H) VN_FAIL(AM_ERR_INVALID);
-            int64_t x;
-            if (pr->cdr == AM_TRUE) x = 1;
-            else if (pr->cdr == AM_FALSE) x = 0;
-            else if (!am_val_get_i64(pr->cdr, &x)) VN_FAIL(AM_ERR_INVALID);
-            int32_t v32;
-            if (vn_prop_raw_u32(pid)) {
-                if (x < INT64_C(-2147483648) || x > INT64_C(4294967295)) VN_FAIL(AM_ERR_INVALID);
-                v32 = am_u32_to_i32(am_i64_to_u32_bits(x));
-            } else {
-                if (x < INT64_C(-2147483648) || x > INT64_C(2147483647)) VN_FAIL(AM_ERR_INVALID);
-                v32 = (int32_t)x;
-            }
-            if (!am_prop_i32_valid(pid, v32)) VN_FAIL(AM_ERR_INVALID);
-            if (pid == AM_PROP_FIELD_ID) {
-                if (k != AM_VIEW_TEXT_FIELD || v32 == 0) VN_FAIL(AM_ERR_INVALID);
-                field_id = (uint32_t)am_i64_to_u32_bits(x);
-            }
-            e.is_str = 0;
-            e.i32_val = v32;
-            e.str_val = AM_NIL;
-        } else if (am_profile_prop_str_admitted(profile, pid)) {
-            const uint8_t *s;
-            uint32_t l;
-            if (!am_val_get_str(ctx, pr->cdr, &s, &l) || l > AM_STR_MAX_BYTES) VN_FAIL(AM_ERR_INVALID);
-            if (pid == AM_PROP_NATIVE_KIND) {
-                if (k != AM_VIEW_NATIVE || !am_ascii_id_valid(s, l, AM_NATIVE_KIND_MAX_BYTES)) {
-                    VN_FAIL(AM_ERR_INVALID);
-                }
-                has_native_kind = true;
-            } else if (pid == AM_PROP_NATIVE_CONFIG) {
-                if (k != AM_VIEW_NATIVE || l > AM_NATIVE_CONFIG_MAX_BYTES || am_bytes_have_nul(s, l)) {
-                    VN_FAIL(AM_ERR_INVALID);
-                }
-                if (!am_utf8_valid(s, l)) VN_FAIL(AM_ERR_UTF8);
-            }
-            e.is_str = 1;
-            e.i32_val = 0;
-            e.str_val = pr->cdr;
-        } else {
-            VN_FAIL(AM_ERR_INVALID);
-        }
-        /* insertion sort by prop_id, rejecting duplicates (O(1) append when sorted) */
-        if (np == 0U || props[np - 1U].prop_id < pid) {
-            props[np++] = e;
-        } else {
-            uint32_t j = np;
-            while (j > 0U && props[j - 1U].prop_id > pid) {
-                props[j] = props[j - 1U];
-                j -= 1U;
-            }
-            if (j > 0U && props[j - 1U].prop_id == pid) VN_FAIL(AM_ERR_INVALID);
-            props[j] = e;
-            np += 1U;
-        }
-    }
-    if (k == AM_VIEW_TEXT_FIELD && field_id == 0U) VN_FAIL(AM_ERR_INVALID);
-    if (k == AM_VIEW_NATIVE && !has_native_kind) VN_FAIL(AM_ERR_INVALID);
-
-    uint32_t nb = 0;
-    for (uint32_t i = 0; i < bn; ++i) {
-        AmPairObj *pr = (AmPairObj *)am_val_obj(ctx, bv[i], AM_TAG_PAIR);
-        int64_t ek, hid;
-        if (pr == NULL || !am_val_get_i64(pr->car, &ek) || !am_val_get_i64(pr->cdr, &hid)) {
-            VN_FAIL(AM_ERR_INVALID);
-        }
-        if (ek < 0 || ek > 255 || !am_profile_event_bindable(profile, (uint32_t)k, (uint32_t)ek) ||
-            hid < 0 || hid > INT64_C(0xFFFFFFFF)) {
-            VN_FAIL(AM_ERR_INVALID);
-        }
-        if (hid == 0) continue;
-        AmBindEntry b;
-        b.ev_kind = (uint8_t)ek;
-        b._pad[0] = 0;
-        b._pad[1] = 0;
-        b._pad[2] = 0;
-        b.handler_id = (uint32_t)hid;
-        if (nb == 0U || binds[nb - 1U].ev_kind < b.ev_kind) {
-            binds[nb++] = b;
-        } else {
-            uint32_t j = nb;
-            while (j > 0U && binds[j - 1U].ev_kind > b.ev_kind) {
-                binds[j] = binds[j - 1U];
-                j -= 1U;
-            }
-            if (j > 0U && binds[j - 1U].ev_kind == b.ev_kind) VN_FAIL(AM_ERR_INVALID);
-            binds[j] = b;
-            nb += 1U;
-        }
-    }
-
-    if (vn_parse_style(ctx, arg_style, style_dst) != AM_OK) VN_FAIL(AM_ERR_INVALID);
-
-    uint32_t list_id = 0, total = 0;
-    int32_t item_h = 0;
-    uint16_t bov = 0, mov = 0;
-    int64_t jtarget = 0;
-    uint32_t jseq = 0;
-    uint8_t vflags = 0;
-    if (k == AM_VIEW_LAZY_LIST) {
-        AmVal *ev;
-        uint32_t en;
-        if (!am_val_get_vec(ctx, arg_extra, &ev, &en) || en != 7U) VN_FAIL(AM_ERR_INVALID);
-        int64_t x[7];
-        for (uint32_t i = 0; i < 7U; ++i) {
-            if (!am_val_get_i64(ev[i], &x[i])) VN_FAIL(AM_ERR_INVALID);
-        }
-        if (x[0] <= 0 || x[0] > INT64_C(0xFFFFFFFF)) VN_FAIL(AM_ERR_INVALID);
-        if (x[1] < 0 || x[1] > (int64_t)AM_MAX_LAZY_TOTAL) VN_FAIL(AM_ERR_INVALID);
-        if (x[2] < AM_LAZY_ITEM_H_MIN || x[2] > AM_LAZY_ITEM_H_MAX) VN_FAIL(AM_ERR_INVALID);
-        if (x[3] < 0 || x[4] < 0 || x[3] + x[4] > (int64_t)AM_LAZY_OVERSCAN_MAX) VN_FAIL(AM_ERR_INVALID);
-        if (x[5] < 0 || x[6] < 0 || x[6] > INT64_C(0xFFFFFFFF)) VN_FAIL(AM_ERR_INVALID);
-        list_id = (uint32_t)x[0];
-        total = (uint32_t)x[1];
-        item_h = (int32_t)x[2];
-        bov = (uint16_t)x[3];
-        mov = (uint16_t)x[4];
-        jtarget = x[5];
-        jseq = (uint32_t)x[6];
-    } else if (k == AM_VIEW_SCROLL_VIEW && arg_extra != AM_NIL) {
-        AmVal *ev;
-        uint32_t en;
-        int64_t t, sq;
-        if (!am_val_get_vec(ctx, arg_extra, &ev, &en) || en != 2U) VN_FAIL(AM_ERR_INVALID);
-        if (!am_val_get_i64(ev[0], &t) || !am_val_get_i64(ev[1], &sq)) VN_FAIL(AM_ERR_INVALID);
-        if (t < 0 || sq < 0 || sq > INT64_C(0xFFFFFFFF)) VN_FAIL(AM_ERR_INVALID);
-        jtarget = t;
-        jseq = (uint32_t)sq;
-        vflags |= AM_VN_FLAG_HAS_JUMP;
-    } else if (arg_extra != AM_NIL) {
-        VN_FAIL(AM_ERR_INVALID);
-    }
-#undef VN_FAIL
-
-    size_t exact_binds = am_align8((size_t)nb * sizeof(AmBindEntry));
-    if (oom) {
-        if (nb >= bn) return AM_NIL;
-        ctx->trap = 0;
-        h = rt_alloc_uninit(ctx, AM_TAG_VNODE, base + props_al + exact_binds + 8U * (size_t)cn, err);
-        if (h == NULL) return AM_NIL;
-        vn = (AmVNodeObj *)h;
-        vn->style = oom_style;
-        props = (AmPropEntry *)(void *)((uint8_t *)h + 8U + base);
-        binds = (AmBindEntry *)(void *)((uint8_t *)h + 8U + base + props_al);
-        for (uint32_t i = 0; i < np; ++i) props[i] = oom_props[i];
-        for (uint32_t i = 0; i < nb; ++i) binds[i] = oom_binds[i];
-    } else if (exact_binds < binds_al) {
+    size_t exact_binds = am_align8((size_t)m.nb * sizeof(AmBindEntry));
+    if (exact_binds < binds_al) {
         size_t shrink = binds_al - exact_binds;
         h->payload_len = (uint32_t)(payload - shrink);
         ctx->arena->used -= shrink;
     }
-    uint8_t *cursor = (uint8_t *)h + 8U + base;
     vn->kind = k;
-    vn->prop_count = (uint8_t)np;
-    vn->bind_count = (uint8_t)nb;
-    vn->flags = vflags;
+    vn->prop_count = (uint8_t)m.np;
+    vn->bind_count = (uint8_t)m.nb;
+    vn->flags = m.vflags;
     vn->child_count = cn;
     vn->key = key;
-    vn->field_id = field_id;
-    vn->list_id = list_id;
-    vn->lazy_total_items = total;
-    vn->lazy_item_h_q4 = item_h;
-    vn->lazy_base_overscan = bov;
-    vn->lazy_max_overscan = mov;
-    vn->scroll_target_y_q4 = jtarget;
-    vn->scroll_jump_seq = jseq;
+    vn->field_id = m.field_id;
+    vn->list_id = m.list_id;
+    vn->lazy_total_items = m.total;
+    vn->lazy_item_h_q4 = m.item_h;
+    vn->lazy_base_overscan = m.bov;
+    vn->lazy_max_overscan = m.mov;
+    vn->scroll_target_y_q4 = m.jtarget;
+    vn->scroll_jump_seq = m.jseq;
     vn->_pad1 = 0;
     vn->props = props;
-    cursor += props_al;
     vn->binds = binds;
-    cursor += exact_binds;
-    vn->children = (AmVal *)(void *)cursor;
+    vn->children = (AmVal *)(void *)((uint8_t *)h + 8U + base + props_al + exact_binds);
     for (uint32_t i = 0; i < cn; ++i) vn->children[i] = cv[i];
     rt_ok(err);
     return am_val_make_ptr(h, AM_TAG_VNODE);
