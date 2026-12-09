@@ -52,7 +52,7 @@
     devinstalled-kind devinstalled-target-dom devinstalled-target-gen devinstalled-base devinstalled-len
     HalRetire make-halretire halretire-p halretire-slot-id halretire-slot-epoch halretire-group halretire-ticket
     halretire-iovas halretire-aliases halretire-barrier halretire-held
-    HalReg halreg-p halreg-boot halreg-now-ms halreg-power-latch halreg-seq halreg-installed halreg-retiring
+    HalReg halreg-p halreg-boot halreg-now-ms halreg-power-latch halreg-seq halreg-groups halreg-installed halreg-retiring
     halreg-retired-vectors halreg-vbinds halreg-lost halreg-frozen halreg-with-ir-enabled halreg-with-cfi-blocked
     halreg-with-iommu-ok
     HalRes make-halres halres-p halres-reg halres-ok halres-code halres-acts
