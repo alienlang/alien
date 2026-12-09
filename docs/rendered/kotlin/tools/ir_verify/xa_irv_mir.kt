@@ -651,8 +651,8 @@ fun <V> xavAmirCheckInstBounds(ins: Any?, fnName: String, idx: Long, localLbls: 
     } else {
         val op = ins.first
         val alen = xavListLen(ins)
-        if (!numberp(op) || op < 0L || op > 238L || op == 146L || op == 147L || op == 149L || op == 182L) {
-            return fnName + "@" + idx.toString() + ": MIR opcode out of range 0..238: " + op.toString()
+        if (!numberp(op) || op < 0L || op > 242L || op == 146L || op == 147L || op == 149L || op == 182L) {
+            return fnName + "@" + idx.toString() + ": MIR opcode out of range 0..242: " + op.toString()
         } else {
             when (op) {
                 0L, 5L, 6L, 7L, 8L, 9L, 15L, 16L, 17L, 47L, 180L -> {
@@ -874,14 +874,14 @@ fun <V> xavAmirCheckInstBounds(ins: Any?, fnName: String, idx: Long, localLbls: 
                         return fnName + "@" + idx.toString() + ": invalid movdqu-mx operand in op 151"
                     }
                 }
-                152L, 153L, 154L, 156L, 158L, 159L, 160L, 179L, 181L, 184L, 185L, 192L, 193L, 194L, 195L, 198L, 199L, 200L, 201L, 202L, 203L, 204L, 205L, 206L, 208L, 209L -> {
+                152L, 153L, 154L, 156L, 158L, 159L, 160L, 179L, 181L, 184L, 185L, 192L, 193L, 194L, 195L, 198L, 199L, 200L, 201L, 202L, 203L, 204L, 205L, 206L, 208L, 209L, 240L, 241L, 242L -> {
                     if (alen == 3L && xavRegOkP(xavI1(ins)) != null && xavRegOkP(xavI2(ins)) != null) {
                         return null
                     } else {
                         return fnName + "@" + idx.toString() + ": invalid SSE/SHA-NI reg-reg operand in op " + op.toString()
                     }
                 }
-                155L, 157L -> {
+                155L, 157L, 239L -> {
                     if (alen == 4L &&
                         xavRegOkP(xavI1(ins)) != null &&
                         xavRegOkP(xavI2(ins)) != null &&
@@ -1975,7 +1975,7 @@ private fun xavAmirNhrScanInsts(insts: List<Any?>, idx: Long, blkStart: Long, im
                     blkStart
                 }
             }
-            if (!numberp(op) || op < 0L || op > 238L || op == 146L || op == 147L || op == 149L || op == 182L) {
+            if (!numberp(op) || op < 0L || op > 242L || op == 146L || op == 147L || op == 149L || op == 182L) {
                 return Pair(null, 0L)
             } else {
                 val (rmask, wmask, _xrm, _xwm) = xavAmirRwMasks(ins)

@@ -376,7 +376,10 @@ def xa_be_a64_rt_nogc_p(rt_name: str) -> bool:
                         al_equal(rt_name, "rt_b_map_has_sym_raw") or
                         (
                             al_equal(rt_name, "rt_b_bytes_find_byte") or
-                            (al_equal(rt_name, "rt_b_recv_stash_take") or al_equal(rt_name, "rt_b_shm_ring_attach"))
+                            (
+                                al_equal(rt_name, "rt_b_recv_stash_take") or
+                                (al_equal(rt_name, "rt_b_shm_ring_attach") or al_equal(rt_name, "rt_sha1_blocks_shani"))
+                            )
                         )
                     )
                 )
@@ -761,7 +764,8 @@ def xa_be_a64_rt_fixed_arity_1_g2(rt_name):
             return 2
         elif (al_equal(rt_name, "rt_b_bytes_find_byte") or
             al_equal(rt_name, "rt_b_bytes_patch_u32") or
-            al_equal(rt_name, "rt_ffi_f64_dot_ptr_u")):
+            al_equal(rt_name, "rt_ffi_f64_dot_ptr_u") or
+            al_equal(rt_name, "rt_sha1_blocks_shani")):
             return 3
         elif al_equal(rt_name, "rt_map_get_str_range"):
             return 4

@@ -1216,9 +1216,9 @@ func xcaSimdSrcs(ins []any) []any {
 		return []any{xcaV(nth(2, ins)), xcaV(nth(3, ins))}
 	case alSym("v-dup-gpr"):
 		return []any{nth(3, ins)}
-	case alSym("v-sha256h"), alSym("v-sha256h2"), alSym("v-sha256su1"):
+	case alSym("v-sha1c"), alSym("v-sha1p"), alSym("v-sha1m"), alSym("v-sha1su0"), alSym("v-sha256h"), alSym("v-sha256h2"), alSym("v-sha256su1"):
 		return []any{xcaV(nth(1, ins)), xcaV(nth(2, ins)), xcaV(nth(3, ins))}
-	case alSym("v-sha256su0"), alSym("v-fcvtn2-h"):
+	case alSym("v-sha1su1"), alSym("v-sha256su0"), alSym("v-fcvtn2-h"):
 		return []any{xcaV(nth(1, ins)), xcaV(nth(2, ins))}
 	case alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fadd-s"), alSym("fsub-s"), alSym("fmul-s"), alSym("fdiv-s"):
 		return []any{xcaV(nth(2, ins)), xcaV(nth(3, ins))}
@@ -1755,7 +1755,7 @@ func xcaSimdOpP(op any) bool {
 		alTruthy(func() any {
 			__xar_case_k := op
 			switch __xar_case_k {
-			case alSym("fmov-dd"), alSym("fmov-dx"), alSym("fmov-xd"), alSym("fmov-ss"), alSym("fmov-sx"), alSym("fmov-xs"), alSym("cnt-8b"), alSym("addv-8b"), alSym("v-add"), alSym("v-sub"), alSym("v-mul"), alSym("v-mla"), alSym("v-smin"), alSym("v-smax"), alSym("v-cmeq"), alSym("v-cmgt"), alSym("v-orr"), alSym("v-and"), alSym("v-eor"), alSym("v-bsl"), alSym("v-mov"), alSym("v-sxtl"), alSym("v-ushr"), alSym("v-usra"), alSym("v-addv"), alSym("v-sminv"), alSym("v-smaxv"), alSym("v-addp-d"), alSym("v-dup-gpr"), alSym("v-dup-elt"), alSym("v-dup-s"), alSym("v-dup-d"), alSym("v-movi0"), alSym("v-umov-b"), alSym("v-umov-h"), alSym("v-umov-s"), alSym("v-umov-d"), alSym("v-smov-b"), alSym("v-smov-h"), alSym("v-smov-s"), alSym("v-rev32"), alSym("v-sha256h"), alSym("v-sha256h2"), alSym("v-sha256su0"), alSym("v-sha256su1"):
+			case alSym("fmov-dd"), alSym("fmov-dx"), alSym("fmov-xd"), alSym("fmov-ss"), alSym("fmov-sx"), alSym("fmov-xs"), alSym("cnt-8b"), alSym("addv-8b"), alSym("v-add"), alSym("v-sub"), alSym("v-mul"), alSym("v-mla"), alSym("v-smin"), alSym("v-smax"), alSym("v-cmeq"), alSym("v-cmgt"), alSym("v-orr"), alSym("v-and"), alSym("v-eor"), alSym("v-bsl"), alSym("v-mov"), alSym("v-sxtl"), alSym("v-ushr"), alSym("v-usra"), alSym("v-addv"), alSym("v-sminv"), alSym("v-smaxv"), alSym("v-addp-d"), alSym("v-dup-gpr"), alSym("v-dup-elt"), alSym("v-dup-s"), alSym("v-dup-d"), alSym("v-movi0"), alSym("v-umov-b"), alSym("v-umov-h"), alSym("v-umov-s"), alSym("v-umov-d"), alSym("v-smov-b"), alSym("v-smov-h"), alSym("v-smov-s"), alSym("v-rev32"), alSym("v-sha1c"), alSym("v-sha1p"), alSym("v-sha1m"), alSym("v-sha1su0"), alSym("v-sha1h"), alSym("v-sha1su1"), alSym("v-sha256h"), alSym("v-sha256h2"), alSym("v-sha256su0"), alSym("v-sha256su1"):
 				return true
 			default:
 				return nil
