@@ -14,6 +14,15 @@ For target `wasm` (unfused profile only; every emitted binary is decoded and ver
 3. `<stem>.cert.lean` - standalone self-contained Lean 4 certificate.
 4. `<stem>.wasm.manifest.json` - written last (`adsp-wasm32-bundle-v1`), recording `wasm_pages`, `slab_offset`, `header_offsets`, `wasm_offsets` (`mailbox`, `ring`, `io_in`, `io_out`, `table_stage`, `bank_stage`), bank logical-to-physical metadata, and per-artifact SHA-256 digests.
 
+For target `a64` (fused profile only; every emitted ELF64 and Mach-O relocatable object is independently decoded and verified by `audio_rt.a64_audit` against all section 6.5 object rules and decoded section 6.6 CFG, dominator, loop-nest, AAPCS64 frame, NZCV flag, interval-dataflow, ring-protocol, and access invariants):
+1. `<stem>.android.arm64.o` - freestanding AArch64 ELF64 (`ET_REL`) object for Android API 29+.
+2. `<stem>.macos.arm64.o` - freestanding `arm64` Mach-O (`MH_OBJECT`) object for macOS 14+.
+3. `<stem>.ios.arm64.o` - freestanding `arm64` Mach-O (`MH_OBJECT`) object for iOS 17+.
+4. `<stem>.iossim.arm64.o` - freestanding `arm64` Mach-O (`MH_OBJECT`) object for iOS 17+ Simulator.
+5. `<stem>.h` - matching C ABI header declaring all 18 entry points.
+6. `<stem>.cert.lean` - standalone self-contained Lean 4 certificate.
+7. `<stem>.a64.manifest.json` - written last (`adsp-a64-bundle-v1`) binding all 6 artifacts by SHA-256.
+
 Validation completes in memory before any file is written, and the CLI driver uses only `(!io !fs !fs-ro !try)` (zero subprocess execution).
 
 ## Usage
@@ -27,6 +36,9 @@ build/alien-run --lib-dir lib examples/audio_rt/emit_kernel.aln biquad8 /tmp/out
 
 # Emit the audited wasm32 SIMD128 bundle (unshared + shared + cert + manifest) for unfused W1:
 build/alien-run --lib-dir lib examples/audio_rt/emit_kernel.aln biquad8_unfused /tmp/out_w1_wasm wasm
+
+# Emit the audited direct AArch64 NEON bundle (ELF64 + 3 Mach-O + header + cert + manifest) for fused W1:
+build/alien-run --lib-dir lib examples/audio_rt/emit_kernel.aln biquad8 /tmp/out_w1_a64 a64
 
 # Verify the emitted standalone Lean 4 certificate directly:
 build/alien-run --lib-dir lib bench/verify/run_verify.aln \
