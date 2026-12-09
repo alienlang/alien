@@ -184,6 +184,7 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
     rt_cuda_load_opt_sym(h, "cuStreamBeginCapture_v2", &cu.cuStreamBeginCapture_v2);
     rt_cuda_load_opt_sym(h, "cuStreamEndCapture", &cu.cuStreamEndCapture);
     rt_cuda_load_opt_sym(h, "cuStreamIsCapturing", &cu.cuStreamIsCapturing);
+    rt_cuda_load_opt_sym(h, "cuStreamGetCaptureInfo_v2", &cu.cuStreamGetCaptureInfo_v2);
     rt_cuda_load_opt_sym(h, "cuGraphInstantiateWithFlags", &cu.cuGraphInstantiateWithFlags);
     rt_cuda_load_opt_sym(h, "cuGraphLaunch", &cu.cuGraphLaunch);
     rt_cuda_load_opt_sym(h, "cuGraphExecDestroy", &cu.cuGraphExecDestroy);
@@ -499,6 +500,10 @@ static void rt_cuda_shutdown(RtState *st) {
         if (st->cu.ev_stop) {
             st->cu.cuEventDestroy_v2(st->cu.ev_stop);
             st->cu.ev_stop = NULL;
+        }
+        if (st->cu.cap_rejoin_ev && st->cu.cuEventDestroy_v2) {
+            (void)st->cu.cuEventDestroy_v2(st->cu.cap_rejoin_ev);
+            st->cu.cap_rejoin_ev = NULL;
         }
         st->cu.has_batch_events = false;
 

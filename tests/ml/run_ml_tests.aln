@@ -1797,6 +1797,9 @@
       (run-marker-check repo-dir "oblivious & leaf-wise histogram GBDT, NaN routing, bounds & extreme-scale hardening (--caps try)"
         (list "build/alien" "-O1" "--caps" "try" "--lib-dir" "lib" "--file" "tests/ml/m22_gbdt_test.aln" "--run" "main") nil
         "M22_GBDT_OK")
+      (run-marker-check repo-dir "MSL-13 4-GPU live HTTP/SSE serving parity, radix prefix cache & schema check (GPU / CPU-SKIP)"
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_msl_4gpu_live_serving_oss_parity_test.aln") nil
+        "m15_msl_4gpu_live_serving_oss")
       (run-marker-check repo-dir "m13_ffi_inproc_rt_test (runtime_ffi --link-exe drivers, C ABI self-tests)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m13_ffi_inproc_rt_test.aln") nil
         "[PASS] m13_ffi_inproc_rt_test")
