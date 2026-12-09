@@ -31,7 +31,8 @@
           os-browser-derive-file-oneshot os-browser-staged-check
           os-browser-storage-save-vfs os-browser-storage-load-vfs
           os-browser-aosd1-tab-surface-ok os-browser-aosd1-media-cap-ok
-          os-browser-aosn1-zone-ok os-browser-afs2-space-ok)
+          os-browser-aosn1-zone-ok os-browser-afs2-space-ok
+          os-browser-anet5-strip-headers os-browser-anet5-nav-req-ok?)
 
   (import result :as res)
   (import json :as json)
@@ -344,6 +345,67 @@
          (fx<= max-bytes 16777216)
          (fx> max-objs 0)
          (fx<= max-objs 4096)))
+
+  ;; True when header name contains whitespace, CTL (<= 32 or >= 127), or `:` (non-tchar smuggling).
+  (def- anet5-hdr-name-bad-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte s i)))
+        (if (or (fx<= b 32) (fx>= b 127) (fx= b 58))
+          t
+          (anet5-hdr-name-bad-p s (fx+ i 1) n)))))
+
+  ;; True iff header name is invalid (empty/whitespace/CTL/colon) or an AlienNet Section 6.4 broker-owned/hop-by-hop header.
+  (def- anet5-broker-owned-hdr-p ((name str)) -> bool
+    (let ((n (len name)))
+      (if (or (fx= n 0) (anet5-hdr-name-bad-p name 0 n))
+        t
+        (let ((lc (bytes-ascii-downcase name)))
+          (or (equal lc "accept-encoding")
+              (equal lc "host")
+              (equal lc "content-length")
+              (equal lc "transfer-encoding")
+              (equal lc "connection")
+              (equal lc "keep-alive")
+              (equal lc "te")
+              (equal lc "trailer")
+              (equal lc "upgrade")
+              (equal lc "expect")
+              (equal lc "via")
+              (equal lc "max-forwards")
+              (equal lc "idempotency-key")
+              (equal lc "forwarded")
+              (equal lc "x-forwarded-for")
+              (and (fx>= (len lc) 6) (equal (sub lc 0 6) "proxy-")))))))
+
+  ;; Tail-recursive filter stripping AlienNet Section 6.4 broker-owned headers while preserving order.
+  (def- anet5-strip-hdrs-loop ((hs (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null hs)
+      (reverse acc)
+      (let ((p (car hs)))
+        (if (anet5-broker-owned-hdr-p (car p))
+          (anet5-strip-hdrs-loop (cdr hs) acc)
+          (anet5-strip-hdrs-loop (cdr hs) (cons p acc))))))
+
+  ;; Case-insensitively strip all AlienNet Section 6.4 broker-owned and hop-by-hop headers
+  ;; (accept-encoding, host, content-length, transfer-encoding, connection, keep-alive, te,
+  ;; trailer, upgrade, expect, via, max-forwards, idempotency-key, proxy-*).
+  (def os-browser-anet5-strip-headers ((headers (list (pair str str)))) -> (list (pair str str))
+    (anet5-strip-hdrs-loop headers nil))
+
+  ;; Validate an HTTPS/HTTP navigation request against AlienNet Section 8.2:
+  ;; requires method in {GET, HEAD, POST}, redirect-limit = 0, valid http/https URL, and
+  ;; non-private AOSN1 target host (loopback permitted only when allow-loopback is true).
+  (def os-browser-anet5-nav-req-ok? ((url str) (method str) (redirect-limit i64) (allow-loopback bool)) -> bool
+    (if (or (not (or (equal method "GET") (equal method "HEAD") (equal method "POST")))
+            (not (fx= redirect-limit 0)))
+      nil
+      (match (u/sec-url-parse url (u/make-urlpolicy t nil allow-loopback 0))
+        ((res/Err _) nil)
+        ((res/Ok su)
+         (let ((sid (u/safeurl-scheme-id su)))
+           (and (or (fx= sid (vs/SCHEME-HTTP)) (fx= sid (vs/SCHEME-HTTPS)))
+                (os-browser-aosn1-zone-ok (u/safeurl-host su) allow-loopback)))))))
 
   ;; Trusted adapter frame allocation: enforces 8-frame per-principal quota AND AOSD1 tab surface commit policy
   ;; BEFORE invoking os-alloc-frame!
