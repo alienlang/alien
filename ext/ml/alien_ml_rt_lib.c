@@ -818,6 +818,8 @@ static RtFfiState *ffi_create_impl(const char *backend, int32_t explicit_device_
         st->handle_seed &= RT_HANDLE_GEN_MASK;
         const char *env_det = getenv("ALIEN_ML_DETERMINISTIC");
         st->deterministic = env_det && strcmp(env_det, "1") == 0;
+        const char *env_tf32 = getenv("ALIEN_ML_TF32");
+        st->tf32 = env_tf32 && strcmp(env_tf32, "1") == 0;
         if (vulkan) {
             RtVulkanStatus vk = rt_open_vulkan(st, false, errbuf, sizeof(errbuf));
             if (vk == RT_VULKAN_ERR_UNAVAILABLE)
@@ -2071,8 +2073,9 @@ static int ffi_plan_try_cg_replay(RtState *st, RtCompiledPlan *pl, RtSlot **in_s
     bool cg_alias = st->is_cuda && st->cu.loaded && !st->cu.is_capturing && pl->cgraph_enable &&
                     rt_plan_input_aliases_update(st, pl, in_slots, (int)n_in);
     if (cg_alias) rt_plan_cg_destroy(st, pl);
-    bool cg_elig = st->is_cuda && st->cu.loaded && !st->cu.is_capturing && pl->cgraph_enable && !cg_alias;
-    bool cg_sig = cg_elig && rt_plan_cg_sig_match(pl, in_slots, (int)n_in);
+    bool cg_elig = st->is_cuda && st->cu.loaded && !st->cu.is_capturing && pl->cgraph_enable &&
+                   st->plan_cgraph_mode >= 0 && !cg_alias;
+    bool cg_sig = cg_elig && rt_plan_cg_sig_match(st, pl, in_slots, (int)n_in);
     bool cg_bind_cap = cg_elig && rt_plan_cg_bind_moves(st, pl, in_slots, (int)n_in) && cg_sig;
     if (!(cg_elig && !pl->cg_disabled && cg_sig && pl->cg_captured && rt_plan_ref_handles_live(st, pl) &&
           rt_plan_cg_bind_gate(st, pl, in_slots, (int)n_in, &cg_bind_cap))) {
@@ -2242,16 +2245,16 @@ static int32_t ffi_plan_run_resolved_locked(RtState *st, RtCompiledPlan *pl, con
                                             RtSlot **reuse_slots, int32_t max_out, int32_t *out_n, uint32_t flags,
                                             bool skip_async_mark) {
     if ((flags & RT_FFI_PLAN_CG_PATCH) != 0u && (!pl->cgraph_enable || !pl->cg_patch_enable) &&
-        st->is_cuda && st->cu.loaded && !st->cu.is_capturing) {
+        st->plan_cgraph_mode >= 0 && st->is_cuda && st->cu.loaded && !st->cu.is_capturing) {
         const char *cg_env = getenv("ALIEN_ML_PLAN_CGRAPH");
-        bool cg_env_off = (cg_env != NULL && strcmp(cg_env, "0") == 0);
+        bool cg_env_off = (st->plan_cgraph_mode == 0 && cg_env != NULL && strcmp(cg_env, "0") == 0);
         if (!cg_env_off && rt_cgraph_plan_supported(st) && rt_plan_is_cgraph_safe(pl)) {
             if (!pl->cgraph_enable) {
                 pl->cgraph_enable = true;
                 pl->cg_bind_enable = true;
                 pl->cg_bcopy_enable = true;
             }
-            if (!pl->cg_patch_enable) {
+            if (!pl->cg_patch_enable && !pl->has_adamw_multi_in_ref) {
                 const char *ren = getenv("ALIEN_ML_PLAN_CG_PATCH_RELEASE");
                 pl->cg_patch_enable = true;
                 pl->cg_patch_release = !(ren != NULL && strcmp(ren, "0") == 0);

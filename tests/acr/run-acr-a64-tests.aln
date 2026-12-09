@@ -947,7 +947,8 @@
               (t157 (run-a64-t68 t156 acr-comp alien-cli qemu verbose))
               (t158 (run-a64-t69 t157 acr-comp alien-cli qemu verbose))
               (t159 (run-a64-t70 t158 acr-comp alien-cli qemu verbose))
-              (final (run-a64-w14b t159 acr-comp alien-cli qemu verbose)))
+              (t160 (run-a64-t71 t159 acr-comp alien-cli qemu verbose))
+              (final (run-a64-w14b t160 acr-comp alien-cli qemu verbose)))
          (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at final 0))
                      " FAIL=" (str (at final 1)) " SKIP=" (str (at final 2)) " ==="))
          (if (fx= (at final 1) 0) 0 1))))))
@@ -1061,6 +1062,15 @@
            (o1 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "4" 240 verbose nil nil " W=4")))
       (run-a64-lib-case-flags-env o1 acr-comp alien-cli qemu name "8" 240 verbose (list "-O2") nil " W=8"))
     (record-skip tly "t70_acr_tcp_pin_close_stress [aarch64]: build/alien CLI not found")))
+
+;; Verify 50k fanout barrier, lazy-armed green fan-in lane FIFO spill, concurrent kill storms, and cap recovery on AArch64.
+(def- run-a64-t71 ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
+  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+    (let* ((name "t71_acr_fanout_glane_stress")
+           (env (list (cons "T71_FANOUT_N" "10000") (cons "T71_KILL_ROUNDS" "12")))
+           (o1 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "4" 240 verbose nil env " W=4")))
+      (run-a64-lib-case-flags-env o1 acr-comp alien-cli qemu name "8" 240 verbose (list "-O2") env " W=8"))
+    (record-skip tly "t71_acr_fanout_glane_stress [aarch64]: build/alien CLI not found")))
 
 ;; Exercise mapped peer formatting and signal delivery on AArch64 with a single worker.
 (def- run-a64-w65 ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
