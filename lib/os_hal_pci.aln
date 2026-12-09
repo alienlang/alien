@@ -1298,8 +1298,8 @@
   ;; Target- and generation-bound post-reset BAR revalidation receipt required by pci-post-reset-enable-decode-ops.
   (struct PciRevalReceipt (hal hc/HalRes) (group-id i64) (target-bdf i64) (gen i64) (saved-cmd i64) (ok bool))
 
-  ;; Re-validate reset completion (target & live fence-gen match) and BARs; returns valid receipt, ERR_STALE on
-  ;; stale/mismatched reset step, ERR_DEV_FAULT + GS-DEAD (CAUSE-BAR-MOVED) on fault while fenced, or quarantines.
+  ;; Re-validate terminal reset completion (target & live fence-gen match) and BARs; returns valid receipt,
+  ;; ERR_STATE on non-terminal step, ERR_STALE on mismatch, ERR_DEV_FAULT + GS-DEAD on fault while fenced, or quarantines.
   (def pci-post-reset-revalidate-bars ((reg hc/HalReg) (group-id i64) (detector i64) (target-func PciFunc)
                                        (reset-step ht/DrvStep) (old-bars (vec PciBar)) (new-bars (vec PciBar))
                                        (host-windows (list PciRange)) (ram-ranges (list PciRange))
@@ -1316,6 +1316,7 @@
       (if (and id-ok fenced-ok step-ok step-m bars-ok)
         (make-pcirevalreceipt (hc/make-halres reg t "" nil) group-id tbdf lgen (fxand (pcifunc-cmd target-func) 65535) t)
         (let ((hr (cond ((not id-ok) (hc/make-halres reg nil "ERR_RIGHTS" nil))
+                        ((not (ht/drvstep-done reset-step)) (hc/make-halres reg nil "ERR_STATE" nil))
                         (can-q (hc/hal-enter-quarantine reg group-id detector (hc/CAUSE-BAR-MOVED)))
                         ((not fenced-ok) (hc/make-halres reg nil "ERR_STATE" nil))
                         ((not step-m) (hc/make-halres reg nil "ERR_STALE" nil))
