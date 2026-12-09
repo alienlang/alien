@@ -14,6 +14,7 @@
  *     ext/audio_rt/linux/adsp_rt_interpose.c -ldl -pthread -o libadsp_rt_interpose.so
  */
 #define _GNU_SOURCE
+#undef _FORTIFY_SOURCE
 #include "adsp_rt_interpose.h"
 
 #include <dlfcn.h>
@@ -24,6 +25,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <semaphore.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -76,8 +78,10 @@ static void *boot_alloc(size_t sz, int zero) {
 }
 
 static size_t boot_alloc_size(const void *p) {
+  uintptr_t a = (uintptr_t)p;
+  uintptr_t lo = (uintptr_t)g_boot_buf;
+  if (a < lo + BOOT_ALIGN || a >= lo + BOOT_ARENA_BYTES) return 0u;
   const unsigned char *base = (const unsigned char *)p - BOOT_ALIGN;
-  if ((uintptr_t)base < (uintptr_t)g_boot_buf) return 0u;
   size_t sz = 0u;
   memcpy(&sz, base, sizeof(sz));
   return sz;
@@ -118,6 +122,9 @@ static int (*real_usleep)(useconds_t) = NULL;
 static unsigned int (*real_sleep)(unsigned int) = NULL;
 static int (*real_sched_yield)(void) = NULL;
 static int (*real_poll)(struct pollfd *, nfds_t, int) = NULL;
+static int (*real_poll_chk)(struct pollfd *, nfds_t, int, size_t) = NULL;
+static int (*real_ppoll)(struct pollfd *, nfds_t, const struct timespec *, const sigset_t *) = NULL;
+static int (*real_ppoll_chk)(struct pollfd *, nfds_t, const struct timespec *, const sigset_t *, size_t) = NULL;
 static int (*real_select)(int, fd_set *, fd_set *, fd_set *, struct timeval *) = NULL;
 static int (*real_epoll_wait)(int, struct epoll_event *, int, int) = NULL;
 static int (*real_pause)(void) = NULL;
@@ -125,22 +132,34 @@ static int (*real_pause)(void) = NULL;
 static int (*real_open)(const char *, int, ...) = NULL;
 static int (*real_open64)(const char *, int, ...) = NULL;
 static int (*real_openat)(int, const char *, int, ...) = NULL;
+static int (*real_openat64)(int, const char *, int, ...) = NULL;
 static int (*real_open_2)(const char *, int) = NULL;
 static int (*real_open64_2)(const char *, int) = NULL;
+static int (*real_openat_2)(int, const char *, int) = NULL;
+static int (*real_openat64_2)(int, const char *, int) = NULL;
 static int (*real_close)(int) = NULL;
 static ssize_t (*real_read)(int, void *, size_t) = NULL;
 static ssize_t (*real_read_chk)(int, void *, size_t, size_t) = NULL;
 static ssize_t (*real_pread)(int, void *, size_t, off_t) = NULL;
+static ssize_t (*real_pread64)(int, void *, size_t, off64_t) = NULL;
+static ssize_t (*real_pread_chk)(int, void *, size_t, off_t, size_t) = NULL;
+static ssize_t (*real_pread64_chk)(int, void *, size_t, off64_t, size_t) = NULL;
 static ssize_t (*real_write)(int, const void *, size_t) = NULL;
 static ssize_t (*real_pwrite)(int, const void *, size_t, off_t) = NULL;
+static ssize_t (*real_pwrite64)(int, const void *, size_t, off64_t) = NULL;
 static ssize_t (*real_writev)(int, const struct iovec *, int) = NULL;
 static FILE *(*real_fopen)(const char *, const char *) = NULL;
 static FILE *(*real_fopen64)(const char *, const char *) = NULL;
 static int (*real_fclose)(FILE *) = NULL;
 static size_t (*real_fwrite)(const void *, size_t, size_t, FILE *) = NULL;
 static size_t (*real_fread)(void *, size_t, size_t, FILE *) = NULL;
+static size_t (*real_fread_chk)(void *, size_t, size_t, size_t, FILE *) = NULL;
+static size_t (*real_fread_unlocked)(void *, size_t, size_t, FILE *) = NULL;
+static size_t (*real_fread_unlocked_chk)(void *, size_t, size_t, size_t, FILE *) = NULL;
 static int (*real_vfprintf)(FILE *, const char *, va_list) = NULL;
+static int (*real_vfprintf_chk)(FILE *, int, const char *, va_list) = NULL;
 static int (*real_vdprintf)(int, const char *, va_list) = NULL;
+static int (*real_vdprintf_chk)(int, int, const char *, va_list) = NULL;
 static int (*real_puts)(const char *) = NULL;
 static int (*real_fputs)(const char *, FILE *) = NULL;
 static int (*real_putchar)(int) = NULL;
@@ -211,6 +230,9 @@ static void ensure_initialized(void) {
     load_sym(&real_sleep, "sleep");
     load_sym(&real_sched_yield, "sched_yield");
     load_sym(&real_poll, "poll");
+    load_sym(&real_poll_chk, "__poll_chk");
+    load_sym(&real_ppoll, "ppoll");
+    load_sym(&real_ppoll_chk, "__ppoll_chk");
     load_sym(&real_select, "select");
     load_sym(&real_epoll_wait, "epoll_wait");
     load_sym(&real_pause, "pause");
@@ -218,22 +240,34 @@ static void ensure_initialized(void) {
     load_sym(&real_open, "open");
     load_sym(&real_open64, "open64");
     load_sym(&real_openat, "openat");
+    load_sym(&real_openat64, "openat64");
     load_sym(&real_open_2, "__open_2");
     load_sym(&real_open64_2, "__open64_2");
+    load_sym(&real_openat_2, "__openat_2");
+    load_sym(&real_openat64_2, "__openat64_2");
     load_sym(&real_close, "close");
     load_sym(&real_read, "read");
     load_sym(&real_read_chk, "__read_chk");
     load_sym(&real_pread, "pread");
+    load_sym(&real_pread64, "pread64");
+    load_sym(&real_pread_chk, "__pread_chk");
+    load_sym(&real_pread64_chk, "__pread64_chk");
     load_sym(&real_write, "write");
     load_sym(&real_pwrite, "pwrite");
+    load_sym(&real_pwrite64, "pwrite64");
     load_sym(&real_writev, "writev");
     load_sym(&real_fopen, "fopen");
     load_sym(&real_fopen64, "fopen64");
     load_sym(&real_fclose, "fclose");
     load_sym(&real_fwrite, "fwrite");
     load_sym(&real_fread, "fread");
+    load_sym(&real_fread_chk, "__fread_chk");
+    load_sym(&real_fread_unlocked, "fread_unlocked");
+    load_sym(&real_fread_unlocked_chk, "__fread_unlocked_chk");
     load_sym(&real_vfprintf, "vfprintf");
+    load_sym(&real_vfprintf_chk, "__vfprintf_chk");
     load_sym(&real_vdprintf, "vdprintf");
+    load_sym(&real_vdprintf_chk, "__vdprintf_chk");
     load_sym(&real_puts, "puts");
     load_sym(&real_fputs, "fputs");
     load_sym(&real_putchar, "putchar");
@@ -318,7 +352,9 @@ void *realloc(void *ptr, size_t sz) {
     }
     return nptr;
   }
-  if (g_resolving || !real_realloc) return NULL;
+  if (g_resolving || !real_realloc) {
+    return (ptr == NULL) ? boot_alloc(sz, 0) : NULL;
+  }
   return real_realloc(ptr, sz);
 }
 
@@ -329,9 +365,13 @@ void *reallocarray(void *ptr, size_t nmemb, size_t sz) {
     errno = ENOMEM;
     return NULL;
   }
-  if (is_boot_ptr(ptr)) return realloc(ptr, nmemb * sz);
-  if (g_resolving || !real_reallocarray) {
-    return real_realloc ? real_realloc(ptr, nmemb * sz) : NULL;
+  size_t total = nmemb * sz;
+  if (is_boot_ptr(ptr)) return realloc(ptr, total);
+  if (g_resolving) {
+    return (ptr == NULL) ? boot_alloc(total, 0) : NULL;
+  }
+  if (!real_reallocarray) {
+    return real_realloc ? real_realloc(ptr, total) : NULL;
   }
   return real_reallocarray(ptr, nmemb, sz);
 }
@@ -516,7 +556,10 @@ int nanosleep(const struct timespec *req, struct timespec *rem) {
 int clock_nanosleep(clockid_t clockid, int flags, const struct timespec *req, struct timespec *rem) {
   check_rt("clock_nanosleep");
   ensure_initialized();
-  if (!real_clock_nanosleep) return (int)syscall(SYS_clock_nanosleep, clockid, flags, req, rem);
+  if (!real_clock_nanosleep) {
+    long r = syscall(SYS_clock_nanosleep, clockid, flags, req, rem);
+    return (r == 0) ? 0 : (errno ? errno : ENOSYS);
+  }
   return real_clock_nanosleep(clockid, flags, req, rem);
 }
 
@@ -546,6 +589,36 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout) {
   ensure_initialized();
   if (!real_poll) { errno = ENOSYS; return -1; }
   return real_poll(fds, nfds, timeout);
+}
+
+int __poll_chk(struct pollfd *fds, nfds_t nfds, int timeout, size_t fdslen) {
+  check_rt("__poll_chk");
+  ensure_initialized();
+  if (!real_poll_chk) {
+    if (nfds > fdslen / sizeof(struct pollfd)) abort();
+    if (!real_poll) { errno = ENOSYS; return -1; }
+    return real_poll(fds, nfds, timeout);
+  }
+  return real_poll_chk(fds, nfds, timeout, fdslen);
+}
+
+int ppoll(struct pollfd *fds, nfds_t nfds, const struct timespec *tmo_p, const sigset_t *sigmask) {
+  check_rt("ppoll");
+  ensure_initialized();
+  if (!real_ppoll) { errno = ENOSYS; return -1; }
+  return real_ppoll(fds, nfds, tmo_p, sigmask);
+}
+
+int __ppoll_chk(struct pollfd *fds, nfds_t nfds, const struct timespec *tmo_p,
+                const sigset_t *sigmask, size_t fdslen) {
+  check_rt("__ppoll_chk");
+  ensure_initialized();
+  if (!real_ppoll_chk) {
+    if (nfds > fdslen / sizeof(struct pollfd)) abort();
+    if (!real_ppoll) { errno = ENOSYS; return -1; }
+    return real_ppoll(fds, nfds, tmo_p, sigmask);
+  }
+  return real_ppoll_chk(fds, nfds, tmo_p, sigmask, fdslen);
 }
 
 int select(int nfds, fd_set *r, fd_set *w, fd_set *e, struct timeval *tv) {
@@ -616,6 +689,21 @@ int openat(int dirfd, const char *pathname, int flags, ...) {
   return real_openat(dirfd, pathname, flags);
 }
 
+int openat64(int dirfd, const char *pathname, int flags, ...) {
+  check_rt("openat64");
+  ensure_initialized();
+  if (open_needs_mode(flags)) {
+    va_list ap;
+    va_start(ap, flags);
+    mode_t mode = (mode_t)va_arg(ap, unsigned int);
+    va_end(ap);
+    if (!real_openat64) return (int)syscall(SYS_openat, dirfd, pathname, flags, mode);
+    return real_openat64(dirfd, pathname, flags, mode);
+  }
+  if (!real_openat64) return (int)syscall(SYS_openat, dirfd, pathname, flags, 0);
+  return real_openat64(dirfd, pathname, flags);
+}
+
 int __open_2(const char *pathname, int flags) {
   check_rt("__open_2");
   ensure_initialized();
@@ -628,6 +716,20 @@ int __open64_2(const char *pathname, int flags) {
   ensure_initialized();
   if (!real_open64_2) return (int)syscall(SYS_openat, AT_FDCWD, pathname, flags, 0);
   return real_open64_2(pathname, flags);
+}
+
+int __openat_2(int dirfd, const char *pathname, int flags) {
+  check_rt("__openat_2");
+  ensure_initialized();
+  if (!real_openat_2) return (int)syscall(SYS_openat, dirfd, pathname, flags, 0);
+  return real_openat_2(dirfd, pathname, flags);
+}
+
+int __openat64_2(int dirfd, const char *pathname, int flags) {
+  check_rt("__openat64_2");
+  ensure_initialized();
+  if (!real_openat64_2) return (int)syscall(SYS_openat, dirfd, pathname, flags, 0);
+  return real_openat64_2(dirfd, pathname, flags);
 }
 
 int close(int fd) {
@@ -647,7 +749,10 @@ ssize_t read(int fd, void *buf, size_t count) {
 ssize_t __read_chk(int fd, void *buf, size_t nbytes, size_t buflen) {
   check_rt("__read_chk");
   ensure_initialized();
-  if (!real_read_chk) return (ssize_t)syscall(SYS_read, fd, buf, nbytes);
+  if (!real_read_chk) {
+    if (nbytes > buflen) abort();
+    return (ssize_t)syscall(SYS_read, fd, buf, nbytes);
+  }
   return real_read_chk(fd, buf, nbytes, buflen);
 }
 
@@ -656,6 +761,33 @@ ssize_t pread(int fd, void *buf, size_t count, off_t offset) {
   ensure_initialized();
   if (!real_pread) return (ssize_t)syscall(SYS_pread64, fd, buf, count, offset);
   return real_pread(fd, buf, count, offset);
+}
+
+ssize_t pread64(int fd, void *buf, size_t count, off64_t offset) {
+  check_rt("pread64");
+  ensure_initialized();
+  if (!real_pread64) return (ssize_t)syscall(SYS_pread64, fd, buf, count, offset);
+  return real_pread64(fd, buf, count, offset);
+}
+
+ssize_t __pread_chk(int fd, void *buf, size_t nbytes, off_t offset, size_t buflen) {
+  check_rt("__pread_chk");
+  ensure_initialized();
+  if (!real_pread_chk) {
+    if (nbytes > buflen) abort();
+    return (ssize_t)syscall(SYS_pread64, fd, buf, nbytes, offset);
+  }
+  return real_pread_chk(fd, buf, nbytes, offset, buflen);
+}
+
+ssize_t __pread64_chk(int fd, void *buf, size_t nbytes, off64_t offset, size_t buflen) {
+  check_rt("__pread64_chk");
+  ensure_initialized();
+  if (!real_pread64_chk) {
+    if (nbytes > buflen) abort();
+    return (ssize_t)syscall(SYS_pread64, fd, buf, nbytes, offset);
+  }
+  return real_pread64_chk(fd, buf, nbytes, offset, buflen);
 }
 
 ssize_t write(int fd, const void *buf, size_t count) {
@@ -670,6 +802,13 @@ ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset) {
   ensure_initialized();
   if (!real_pwrite) return (ssize_t)syscall(SYS_pwrite64, fd, buf, count, offset);
   return real_pwrite(fd, buf, count, offset);
+}
+
+ssize_t pwrite64(int fd, const void *buf, size_t count, off64_t offset) {
+  check_rt("pwrite64");
+  ensure_initialized();
+  if (!real_pwrite64) return (ssize_t)syscall(SYS_pwrite64, fd, buf, count, offset);
+  return real_pwrite64(fd, buf, count, offset);
 }
 
 ssize_t writev(int fd, const struct iovec *iov, int iovcnt) {
@@ -712,6 +851,34 @@ size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream) {
   ensure_initialized();
   if (!real_fread) return 0u;
   return real_fread(ptr, size, nmemb, stream);
+}
+
+size_t __fread_chk(void *ptr, size_t ptrlen, size_t size, size_t nmemb, FILE *stream) {
+  check_rt("__fread_chk");
+  ensure_initialized();
+  if (!real_fread_chk) {
+    if (size != 0u && nmemb > ptrlen / size) abort();
+    return real_fread ? real_fread(ptr, size, nmemb, stream) : 0u;
+  }
+  return real_fread_chk(ptr, ptrlen, size, nmemb, stream);
+}
+
+size_t (fread_unlocked)(void *ptr, size_t size, size_t nmemb, FILE *stream) {
+  check_rt("fread_unlocked");
+  ensure_initialized();
+  if (!real_fread_unlocked) return real_fread ? real_fread(ptr, size, nmemb, stream) : 0u;
+  return real_fread_unlocked(ptr, size, nmemb, stream);
+}
+
+size_t __fread_unlocked_chk(void *ptr, size_t ptrlen, size_t size, size_t nmemb, FILE *stream) {
+  check_rt("__fread_unlocked_chk");
+  ensure_initialized();
+  if (!real_fread_unlocked_chk) {
+    if (size != 0u && nmemb > ptrlen / size) abort();
+    if (real_fread_unlocked) return real_fread_unlocked(ptr, size, nmemb, stream);
+    return real_fread ? real_fread(ptr, size, nmemb, stream) : 0u;
+  }
+  return real_fread_unlocked_chk(ptr, ptrlen, size, nmemb, stream);
 }
 
 int vfprintf(FILE *stream, const char *fmt, va_list ap) {
@@ -761,45 +928,62 @@ int dprintf(int fd, const char *fmt, ...) {
   return r;
 }
 
-/* Test-only FORTIFY_SOURCE wrappers: flag is ignored when forwarding outside callback scope. */
+/* FORTIFY_SOURCE wrappers: forward flag to libc __vfprintf_chk/__vdprintf_chk when resolved. */
 int __printf_chk(int flag, const char *fmt, ...) {
-  (void)flag;
   check_rt("__printf_chk");
   ensure_initialized();
-  if (!real_vfprintf) return -1;
+  if (!real_vfprintf_chk && !real_vfprintf) return -1;
   va_list ap;
   va_start(ap, fmt);
-  int r = real_vfprintf(stdout, fmt, ap);
+  int r = real_vfprintf_chk ? real_vfprintf_chk(stdout, flag, fmt, ap) : real_vfprintf(stdout, fmt, ap);
   va_end(ap);
   return r;
 }
 
 int __fprintf_chk(FILE *stream, int flag, const char *fmt, ...) {
-  (void)flag;
   check_rt("__fprintf_chk");
   ensure_initialized();
-  if (!real_vfprintf) return -1;
+  if (!real_vfprintf_chk && !real_vfprintf) return -1;
   va_list ap;
   va_start(ap, fmt);
-  int r = real_vfprintf(stream, fmt, ap);
+  int r = real_vfprintf_chk ? real_vfprintf_chk(stream, flag, fmt, ap) : real_vfprintf(stream, fmt, ap);
   va_end(ap);
   return r;
 }
 
 int __vprintf_chk(int flag, const char *fmt, va_list ap) {
-  (void)flag;
   check_rt("__vprintf_chk");
   ensure_initialized();
+  if (real_vfprintf_chk) return real_vfprintf_chk(stdout, flag, fmt, ap);
   if (!real_vfprintf) return -1;
   return real_vfprintf(stdout, fmt, ap);
 }
 
 int __vfprintf_chk(FILE *stream, int flag, const char *fmt, va_list ap) {
-  (void)flag;
   check_rt("__vfprintf_chk");
   ensure_initialized();
+  if (real_vfprintf_chk) return real_vfprintf_chk(stream, flag, fmt, ap);
   if (!real_vfprintf) return -1;
   return real_vfprintf(stream, fmt, ap);
+}
+
+int __dprintf_chk(int fd, int flag, const char *fmt, ...) {
+  check_rt("__dprintf_chk");
+  ensure_initialized();
+  if (!real_vdprintf_chk && !real_vdprintf) return -1;
+  va_list ap;
+  va_start(ap, fmt);
+  int r = real_vdprintf_chk ? real_vdprintf_chk(fd, flag, fmt, ap) : real_vdprintf(fd, fmt, ap);
+  va_end(ap);
+  return r;
+}
+
+int __vdprintf_chk(int fd, int flag, const char *fmt, va_list ap) {
+  check_rt("__vdprintf_chk");
+  ensure_initialized();
+  if (real_vdprintf_chk) return real_vdprintf_chk(fd, flag, fmt, ap);
+  if (!real_vdprintf) return -1;
+  return real_vdprintf(fd, fmt, ap);
 }
 
 int puts(const char *s) {
