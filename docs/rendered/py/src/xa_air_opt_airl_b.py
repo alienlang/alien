@@ -3693,9 +3693,9 @@ def xa_air_opt_l_kind_guard_fold(fn):
 # merge when edges changed, pruning, DCE, and alloc coalescing, then on `-O2` (`loop-opt`) functions cold-path f64
 # box sinking (xa-air-opt-licm-sink-fn), branchless f64 min/max fusion (xa-air-opt-l-fminmax-fn), natural-loop
 # invariant code motion (xa-air-opt-licm-fn), on `loop-opt` functions the counted-loop pass (xa-air-opt-loop-fn) and
-# straight-line bounds-check window coalescing (xa-air-opt-bw-fn), and, last, writable-flag threading between chained
-# in-place FBIP updates (xa-air-opt-pwf-fn, final CFG); W13-C first drops stale peer facts (xa-air-wproof-peer-drop)
-# and last revalidates (or demotes) `wproof` sites on the result.
+# straight-line bounds-check window coalescing (xa-air-opt-bw-fn), writable-flag threading between chained in-place
+# FBIP updates (xa-air-opt-pwf-fn) and back-edge identity trampoline collapse (xa-air-opt-lv-id-tramp-fn, final CFG);
+# W13-C first drops stale peer facts (xa-air-wproof-peer-drop) and last revalidates (or demotes) `wproof` sites.
 def xa_air_opt_l_fn(fn0):
     f0 = xa_air_opt_l_fminmax_fn(xa_air_opt_l_str_bypass_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_l_fn_core(xa_air_wproof_peer_drop(fn0))))))
     f1 = xa_air_opt_licm_fn(f0)
@@ -3708,7 +3708,7 @@ def xa_air_opt_l_fn(fn0):
             (not al_num_eq(al_len(xa_air_fn_blocks(f1)), al_len(xa_air_fn_blocks(f0)))))
         else f1
     )
-    return xa_air_wproof_l_check(xa_air_opt_pwf_fn(xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_unroll_scan_fn(f2)))))))
+    return xa_air_wproof_l_check(xa_air_opt_lv_id_tramp_fn(xa_air_opt_pwf_fn(xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_unroll_scan_fn(f2))))))))
 
 # The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; exact f64 constant folding and
 # strength reduction (xa-air-opt-kb-f64-fn) and the known-bits pass (xa-air-opt-kb-fn) run first, so strength

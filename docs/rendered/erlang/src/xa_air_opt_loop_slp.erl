@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 185 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 193 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_lv_u_rel/2, xa_air_opt_lv_u_xside/3, xa_air_opt_lv_u_guard/2, xa_air_opt_lv_u_disj_p/3, xa_air_opt_lv_u_rec/3, xa_air_opt_lv_u_iv/3, xa_air_opt_lv_u_res/3, xa_air_opt_lv_u_lenld_p/3, xa_air_opt_lv_u_class/3, xa_air_opt_lv_u_ws/3, xa_air_opt_lv_u_inst/4, xa_air_opt_lv_u_insts/5, xa_air_opt_lv_u_chk/3, xa_air_opt_lv_u_next/4, xa_air_opt_lv_u_bind/3, xa_air_opt_lv_u_args/4, xa_air_opt_lv_u_walk/6, xa_air_opt_lv_u_run/5, xa_air_opt_lv_u_hinv/5, xa_air_opt_lv_ev/6, xa_air_opt_lv_ev_var/6, xa_air_opt_lv_ev_ins/6, xa_air_opt_lv_ev_args/10, xa_air_opt_lv_ev_factor/3, xa_air_opt_lv_ev_op/10, xa_air_opt_lv_u_noflags/4, xa_air_opt_lv_sk/3, xa_air_opt_lv_sks/4, xa_air_opt_lv_small/1, xa_air_opt_lv_u_bkey/2, xa_air_opt_lv_u_bgroups/4, xa_air_opt_lv_u_bidx/7, xa_air_opt_lv_u_bconds/8, xa_air_opt_lv_u_ults/5, xa_air_opt_lv_u_wchks/5, xa_air_opt_lv_u_hoist/7, xa_air_opt_lv_cn/3, xa_air_opt_lv_cn_var/3, xa_air_opt_lv_cn_comb/3, xa_air_opt_lv_cn_sar/2, xa_air_opt_lv_m8_p/2, xa_air_opt_lv_bpos/3, xa_air_opt_lv_mem/2, xa_air_opt_lv_vt/5, xa_air_opt_lv_vt_op/5, xa_air_opt_lv_vt_eq/3, xa_air_opt_lv_vt_leaves/3, xa_air_opt_lv_slp_ents/3, xa_air_opt_lv_slp_min/2, xa_air_opt_lv_slp_lanes/6, xa_air_opt_lv_slp_trees/9, xa_air_opt_lv_slp_unwritten_p/3, xa_air_opt_lv_ms_same_p/5, xa_air_opt_lv_pair_plus_/3, xa_air_opt_lv_ms_x/6, xa_air_opt_lv_ms_alias/10, xa_air_opt_lv_ms_gpairs/3, xa_air_opt_lv_ms_trees/2, xa_air_opt_lv_ms_ld_p/2, xa_air_opt_lv_ms_early/3, xa_air_opt_lv_nn_scan/2, xa_air_opt_lv_ms_plan/8, xa_air_opt_lv_slp_chk/3, xa_air_opt_lv_slp_st_chk_p/2, xa_air_opt_lv_mem_op_p/2, xa_air_opt_lv_slp_part/3, xa_air_opt_lv_slp_part_out/3, xa_air_opt_lv_slp_gbuild/5, xa_air_opt_lv_slp_plan/2, xa_air_opt_lv_sv_boff/7, xa_air_opt_lv_sv/8, xa_air_opt_lv_sv_op/8, xa_air_opt_lv_sv_fmsub/8, xa_air_opt_lv_sv_comm_p/5, xa_air_opt_lv_sv_rebc/6, xa_air_opt_lv_slp_keep/3, xa_air_opt_lv_uses_any_p/2, xa_air_opt_lv_put_ds/2, xa_air_opt_lv_slp_pre/8, xa_air_opt_lv_slp_groups/9, xa_air_opt_lv_slp_gk/10, xa_air_opt_lv_slp_stores/5, xa_air_opt_lv_u_addk/1, xa_air_opt_lv_u_fold_idx/5, xa_air_opt_lv_u_items/2, xa_air_opt_lv_u_fold/3, xa_air_opt_lv_u_body/8, xa_air_opt_lv_u_sink/2, xa_air_opt_lv_u_sink_names/2, xa_air_opt_lv_u_sink_scan/4, xa_air_opt_lv_u_sink_op_p/1, xa_air_opt_lv_u_sink_pick/4, xa_air_opt_lv_u_d1/5, xa_air_opt_lv_u_route/5, xa_air_opt_lv_u_routes/7, xa_air_opt_lv_u_rsel/8, xa_air_opt_lv_u_env_plus_/3, xa_air_opt_lv_u_pfx/7, xa_air_opt_lv_u_d2/8, xa_air_opt_lv_u_build/9, xa_air_opt_lv_slp_nn/6, xa_air_opt_lv_u_arm/15, xa_air_opt_lv_u_dual_names/3, xa_air_opt_lv_u_dual/10, xa_air_opt_lv_u_dual_asm/10, xa_air_opt_lv_mark_wfh/1, xa_air_opt_lv_u_has_w_p/1, xa_air_opt_lv_u_slp/9, xa_air_opt_lv_w4_plan/1, xa_air_opt_lv_w4_ety_p/2, xa_air_opt_lv_w4_ops_p/2, xa_air_opt_lv_w4_gs_p/2, xa_air_opt_lv_press_ok_p/6, xa_air_opt_lv_press/4, xa_air_opt_lv_press_gvn/6, xa_air_opt_lv_press_scan/7, xa_air_opt_lv_press_live_p/2, xa_air_opt_lv_press_use/6, xa_air_opt_lv_press_kill/2, xa_air_opt_lv_ps_set/3, xa_air_opt_lv_press_dnames/2, xa_air_opt_lv_press_defs/4, xa_air_opt_lv_press_ds/2, xa_air_opt_lv_press_of/5, xa_air_opt_lv_press_cls/1, xa_air_opt_lv_dv/4, xa_air_opt_lv_dv1/4, xa_air_opt_lv_dv2/4, xa_air_opt_lv_s_gbuild/8, xa_air_opt_lv_s_plan/4, xa_air_opt_lv_s_try/4, xa_air_opt_lv_u_facc_p/4, xa_air_opt_lv_u_try/3, xa_air_opt_lv_st_ptr_src/0, xa_air_opt_lv_st_warm/3, xa_air_opt_lv_st_wrem/0, xa_air_opt_lv_st_w4/0, xa_air_opt_lv_st_ms_fn/2, xa_air_opt_lv_st_bc_fn/3, xa_air_opt_lv_st_mw2/0, xa_air_opt_lv_st_ms_src/0, xa_air_opt_lv_st_bc_scan/6, xa_air_opt_lv_st_comm_n/2, xa_air_opt_lv_st_unforced/2, xa_air_opt_lv_st_stripped/2, xa_air_opt_lv_st_dual_ok/4, xa_air_opt_lv_st_unforce_ok/2, xa_air_opt_lv_selftest/0, xa_air_opt_loop_ffi_cold_p/2, xa_air_opt_loop_ffi_check/4, xa_air_opt_loop_ffi_checks/5, xa_air_opt_loop_ffi_fmap/2, xa_air_opt_loop_ffi_force/4, xa_air_opt_loop_ffi_conds/8]).
+-export([xa_air_opt_lv_u_rel/2, xa_air_opt_lv_u_xside/3, xa_air_opt_lv_u_guard/2, xa_air_opt_lv_u_disj_p/3, xa_air_opt_lv_u_rec/3, xa_air_opt_lv_u_iv/3, xa_air_opt_lv_u_res/3, xa_air_opt_lv_u_lenld_p/3, xa_air_opt_lv_u_class/3, xa_air_opt_lv_u_ws/3, xa_air_opt_lv_u_inst/4, xa_air_opt_lv_u_insts/5, xa_air_opt_lv_u_chk/3, xa_air_opt_lv_u_next/4, xa_air_opt_lv_u_bind/3, xa_air_opt_lv_u_args/4, xa_air_opt_lv_u_walk/6, xa_air_opt_lv_u_run/5, xa_air_opt_lv_u_hinv/5, xa_air_opt_lv_ev/6, xa_air_opt_lv_ev_var/6, xa_air_opt_lv_ev_ins/6, xa_air_opt_lv_ev_args/10, xa_air_opt_lv_ev_factor/3, xa_air_opt_lv_ev_op/10, xa_air_opt_lv_u_noflags/4, xa_air_opt_lv_sk/3, xa_air_opt_lv_sks/4, xa_air_opt_lv_small/1, xa_air_opt_lv_u_bkey/2, xa_air_opt_lv_u_bgroups/4, xa_air_opt_lv_u_bidx/7, xa_air_opt_lv_u_bconds/8, xa_air_opt_lv_u_ults/5, xa_air_opt_lv_u_wchks/5, xa_air_opt_lv_u_hoist/7, xa_air_opt_lv_cn/3, xa_air_opt_lv_cn_var/3, xa_air_opt_lv_cn_comb/3, xa_air_opt_lv_cn_sar/2, xa_air_opt_lv_m8_p/2, xa_air_opt_lv_bpos/3, xa_air_opt_lv_mem/2, xa_air_opt_lv_vt/5, xa_air_opt_lv_vt_op/5, xa_air_opt_lv_vt_eq/3, xa_air_opt_lv_vt_leaves/3, xa_air_opt_lv_slp_ents/3, xa_air_opt_lv_slp_min/2, xa_air_opt_lv_slp_lanes/6, xa_air_opt_lv_slp_trees/9, xa_air_opt_lv_slp_unwritten_p/3, xa_air_opt_lv_ms_same_p/5, xa_air_opt_lv_pair_plus_/3, xa_air_opt_lv_ms_x/6, xa_air_opt_lv_ms_alias/10, xa_air_opt_lv_ms_gpairs/3, xa_air_opt_lv_ms_trees/2, xa_air_opt_lv_ms_ld_p/2, xa_air_opt_lv_ms_early/3, xa_air_opt_lv_nn_scan/2, xa_air_opt_lv_ms_plan/8, xa_air_opt_lv_slp_chk/3, xa_air_opt_lv_slp_st_chk_p/2, xa_air_opt_lv_mem_op_p/2, xa_air_opt_lv_slp_part/3, xa_air_opt_lv_slp_part_out/3, xa_air_opt_lv_slp_gbuild/5, xa_air_opt_lv_slp_plan/2, xa_air_opt_lv_sv_boff/7, xa_air_opt_lv_sv/8, xa_air_opt_lv_sv_op/8, xa_air_opt_lv_sv_fmsub/8, xa_air_opt_lv_sv_comm_p/5, xa_air_opt_lv_sv_rebc/6, xa_air_opt_lv_slp_keep/3, xa_air_opt_lv_uses_any_p/2, xa_air_opt_lv_put_ds/2, xa_air_opt_lv_slp_pre/8, xa_air_opt_lv_slp_groups/9, xa_air_opt_lv_slp_gk/10, xa_air_opt_lv_slp_stores/5, xa_air_opt_lv_u_addk/1, xa_air_opt_lv_u_fold_idx/5, xa_air_opt_lv_u_items/2, xa_air_opt_lv_u_fold/3, xa_air_opt_lv_u_body/8, xa_air_opt_lv_u_sink/2, xa_air_opt_lv_u_sink_names/2, xa_air_opt_lv_u_sink_scan/4, xa_air_opt_lv_u_sink_op_p/1, xa_air_opt_lv_u_sink_pick/4, xa_air_opt_lv_u_d1/5, xa_air_opt_lv_u_route/5, xa_air_opt_lv_u_routes/7, xa_air_opt_lv_u_rsel/8, xa_air_opt_lv_u_env_plus_/3, xa_air_opt_lv_u_pfx/7, xa_air_opt_lv_u_d2/8, xa_air_opt_lv_u_build/9, xa_air_opt_lv_slp_nn/6, xa_air_opt_lv_u_arm/15, xa_air_opt_lv_u_dual_names/3, xa_air_opt_lv_u_dual/10, xa_air_opt_lv_u_dual_asm/10, xa_air_opt_lv_mark_wfh/1, xa_air_opt_lv_u_has_w_p/1, xa_air_opt_lv_u_slp/9, xa_air_opt_lv_w4_plan/1, xa_air_opt_lv_w4_ety_p/2, xa_air_opt_lv_w4_ops_p/2, xa_air_opt_lv_w4_gs_p/2, xa_air_opt_lv_press_ok_p/6, xa_air_opt_lv_press/4, xa_air_opt_lv_press_gvn/6, xa_air_opt_lv_press_scan/7, xa_air_opt_lv_press_live_p/2, xa_air_opt_lv_press_use/6, xa_air_opt_lv_press_kill/2, xa_air_opt_lv_ps_set/3, xa_air_opt_lv_press_dnames/2, xa_air_opt_lv_press_defs/4, xa_air_opt_lv_press_ds/2, xa_air_opt_lv_press_of/5, xa_air_opt_lv_press_cls/1, xa_air_opt_lv_dv/4, xa_air_opt_lv_dv1/4, xa_air_opt_lv_dv2/4, xa_air_opt_lv_s_gbuild/8, xa_air_opt_lv_s_plan/4, xa_air_opt_lv_s_try/4, xa_air_opt_lv_u_facc_p/4, xa_air_opt_lv_u_try/3, xa_air_opt_lv_st_ptr_src/0, xa_air_opt_lv_st_warm/3, xa_air_opt_lv_st_wrem/0, xa_air_opt_lv_st_w4/0, xa_air_opt_lv_st_ms_fn/2, xa_air_opt_lv_st_bc_fn/3, xa_air_opt_lv_st_mw2/0, xa_air_opt_lv_st_ms_src/0, xa_air_opt_lv_st_bc_scan/6, xa_air_opt_lv_st_comm_n/2, xa_air_opt_lv_st_unforced/2, xa_air_opt_lv_st_stripped/2, xa_air_opt_lv_st_dual_ok/4, xa_air_opt_lv_st_unforce_ok/2, xa_air_opt_lv_selftest/0, xa_air_opt_loop_ffi_cold_p/2, xa_air_opt_loop_ffi_check/4, xa_air_opt_loop_ffi_checks/5, xa_air_opt_loop_ffi_fmap/2, xa_air_opt_loop_ffi_force/4, xa_air_opt_loop_ffi_conds/8, xa_air_opt_lv_id_fwd_p/3, xa_air_opt_lv_any_tramp_p/3, xa_air_opt_lv_id_tramps/8, xa_air_opt_lv_tramp_tgt/4, xa_air_opt_lv_tramp_res/3, xa_air_opt_lv_tramp_rw/5, xa_air_opt_lv_id_tramp_fn/1, xa_air_opt_lv_st_mbce_ok/0]).
 
 %% Normalized relation (rel . t-on-true) of a header comparison `cop` read as `A rel B` with A its first operand, or
 %% its second when `swapped` (`(l.lt B A)` is `not (A <= B)`); nil for any other opcode.
@@ -5245,7 +5245,8 @@ xa_air_opt_lv_selftest() ->
                             (xa_air_opt_loop_st_n(M, "lv_mw2", 'lv-wfh') =:= 1)),
                         "lv-mw2-slp"
                     ),
-                    xa_air_opt_licm_st_check(xa_air_opt_lv_st_unforce_ok(M, "lv_mw2"), "lv-mw2-unforce")
+                    xa_air_opt_licm_st_check(xa_air_opt_lv_st_unforce_ok(M, "lv_mw2"), "lv-mw2-unforce"),
+                    xa_air_opt_licm_st_check(xa_air_opt_lv_st_mbce_ok(), "lv-mbce-merged-latch-ovf-tramp")
                 ],
                 xa_air_opt_bw_selftest()
             )
@@ -5657,6 +5658,235 @@ xa_air_opt_loop_ffi_conds(Fcks, Lp, Iv, Fx, Am, Ep, St, Seen) ->
             false -> xa_air_opt_loop_ffi_conds(al_cdr(Fcks), Lp, Iv, Fx, Am, Ep, al_car(R), al_cdr(R))
         end
     end.
+
+%% True when `args` forwards `ps` unchanged (`((var p0) ... (var pk))`) and (when `uses` is non-nil) every param has
+%% at most one operand use.
+xa_air_opt_lv_id_fwd_p(Ps, Args, Uses) ->
+    case ((Ps =:= nil orelse Ps =:= []) andalso (Args =:= nil orelse Args =:= [])) of
+        true -> true;
+        false -> case ((Ps =:= nil orelse Ps =:= []) orelse (Args =:= nil orelse Args =:= [])) of
+            true -> nil;
+            false -> case al_truthy(begin
+                Pn = xa_air_v_param_name(al_car(Ps)),
+                case (al_car(Args) =:= [var, Pn]) of
+                    true ->
+                        case (Uses =:= nil orelse Uses =:= []) of
+                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                            _ ->
+                                begin
+                                    C = maps:get(Pn, Uses, nil),
+                                    (is_number(C) andalso (C =< 1))
+                                end
+                        end;
+                    false -> nil
+                end
+            end) of
+                true -> xa_air_opt_lv_id_fwd_p(al_cdr(Ps), al_cdr(Args), Uses);
+                false -> nil
+            end
+        end
+    end.
+
+%% True when any non-entry block has parameters, 0 insts, no attrs, and a `jump` forwarding its params unchanged.
+xa_air_opt_lv_any_tramp_p(Blocks, B, Nb) ->
+    case (B >= Nb) of
+        true -> nil;
+        false ->
+            Blk = al_at(Blocks, B),
+            Ps = xa_air_blk_params(Blk),
+            Term = xa_air_blk_term(Blk),
+            Targs = case (Term =:= nil orelse Term =:= []) of
+                true -> nil;
+                false -> xa_air_term_args(Term)
+            end,
+            case ((is_list(Ps) andalso Ps =/= []) andalso
+                (xa_air_v_ninsts(xa_air_blk_insts(Blk)) =:= 0) andalso
+                al_null(xa_air_blk_attrs(Blk)) andalso
+                (not (Term =:= nil orelse Term =:= [])) andalso
+                (al_str(xa_air_term_op(Term)) =:= "jump") andalso
+                (is_list(Targs) andalso Targs =/= []) andalso
+                al_null(al_cdr(Targs)) andalso
+                (xa_air_v_op_tag(al_car(Targs)) =:= 'blk-ref') andalso
+                al_truthy(xa_air_opt_lv_id_fwd_p(Ps, xa_air_v_op_arg2(al_car(Targs)), nil))) of
+                true -> true;
+                false -> xa_air_opt_lv_any_tramp_p(Blocks, al_wrap((B + 1)), Nb)
+            end
+    end.
+
+%% Map of back-edge identity jump trampolines `B -> T` (`b > 0`, 0 insts, no attrs, not irregular, `T != B`, `T`
+%% strictly dominates `B` so `B` dominates no other block and is never a preheader, and `B` forwards single-use params).
+xa_air_opt_lv_id_tramps(Blocks, B, Nb, Idom, Irr, Uses, Blkidx, M) ->
+    case (B >= Nb) of
+        true -> M;
+        false ->
+            Blk = al_at(Blocks, B),
+            Ps = xa_air_blk_params(Blk),
+            Term = xa_air_blk_term(Blk),
+            Targs = case (Term =:= nil orelse Term =:= []) of
+                true -> nil;
+                false -> xa_air_term_args(Term)
+            end,
+            Bref = case ((is_list(Ps) andalso Ps =/= []) andalso
+                (not maps:is_key(B, Irr)) andalso
+                (xa_air_v_ninsts(xa_air_blk_insts(Blk)) =:= 0) andalso
+                al_null(xa_air_blk_attrs(Blk)) andalso
+                (not (Term =:= nil orelse Term =:= [])) andalso
+                (al_str(xa_air_term_op(Term)) =:= "jump") andalso
+                (is_list(Targs) andalso Targs =/= []) andalso
+                al_null(al_cdr(Targs)) andalso
+                (xa_air_v_op_tag(al_car(Targs)) =:= 'blk-ref')) of
+                true -> al_car(Targs);
+                false -> nil
+            end,
+            Tn = case (Bref =:= nil orelse Bref =:= []) of
+                true -> nil;
+                false -> xa_air_v_op_arg1(Bref)
+            end,
+            Ti = case (Tn =:= nil orelse Tn =:= []) of
+                true -> nil;
+                false -> maps:get(Tn, Blkidx, nil)
+            end,
+            xa_air_opt_lv_id_tramps(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                Idom,
+                Irr,
+                Uses,
+                Blkidx,
+                case (is_number(Ti) andalso
+                    (not (Ti =:= B)) andalso
+                    al_truthy(xa_air_v_dom_p(Ti, B, Idom)) andalso
+                    al_truthy(xa_air_opt_lv_id_fwd_p(Ps, xa_air_v_op_arg2(Bref), Uses))) of
+                    true -> al_put(M, xa_air_blk_name(Blk), Tn);
+                    false -> M
+                end
+            )
+    end.
+
+%% Follows trampoline chains in `tm` from `nm` up to `left` steps; returns nil if a cycle or step cap is hit.
+% -spec xa_air_opt_lv_tramp_tgt(any(), any(), any(), integer()) -> any().
+xa_air_opt_lv_tramp_tgt(Nm, Tm, Seen, Left) ->
+    Nx = maps:get(Nm, Tm, nil),
+    case (Nx =:= nil orelse Nx =:= []) of
+        true -> Nm;
+        false -> case ((Left =< 0) orelse maps:is_key(Nx, Seen)) of
+            true -> nil;
+            false -> xa_air_opt_lv_tramp_tgt(Nx, Tm, al_put(Seen, Nm, true), al_wrap((Left - 1)))
+        end
+    end.
+
+%% Resolves every key `ks` of `tm` to its final target, dropping any cycle or self-mapping entry.
+xa_air_opt_lv_tramp_res(Ks, Tm, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false ->
+            T1 = xa_air_opt_lv_tramp_tgt(al_car(Ks), Tm, al_put(#{}, al_car(Ks), true), 16),
+            xa_air_opt_lv_tramp_res(
+                al_cdr(Ks),
+                Tm,
+                case ((T1 =:= nil orelse T1 =:= []) orelse (T1 =:= al_car(Ks))) of
+                    true -> Acc;
+                    false -> al_put(Acc, al_car(Ks), T1)
+                end
+            )
+    end.
+
+%% Retargets terminators of `blocks[b..nb-1]` through trampoline map `tm`.
+xa_air_opt_lv_tramp_rw(Blocks, B, Nb, Tm, Acc) ->
+    case (B >= Nb) of
+        true -> xa_air_list_to_vec(lists:reverse(Acc));
+        false ->
+            xa_air_opt_lv_tramp_rw(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                Tm,
+                al_cons(xa_air_opt_loop_retarget(al_at(Blocks, B), Tm, nil, nil), Acc)
+            )
+    end.
+
+%% Collapses back-edge parameterized identity jump trampolines (merged-latch forwarders left by loop BCE) on `loop-opt`
+%% functions of at most 600 blocks (the loop pass's growth limit) after PWF; keeps preheaders (`T` strictly dominates `B`).
+xa_air_opt_lv_id_tramp_fn(Fn) ->
+    B0 = xa_air_fn_blocks(Fn),
+    N0 = case (is_tuple(B0) andalso element(1, B0) =:= al_vec) of
+        true -> al_len(B0);
+        false -> 0
+    end,
+    case ((N0 < 3) orelse
+        (N0 > 600) orelse
+        (not al_truthy(xa_air_opt_loop_enabled_p(Fn))) orelse
+        (not al_truthy(xa_air_opt_lv_any_tramp_p(B0, 1, N0)))) of
+        true -> Fn;
+        false ->
+            Pr0 = xa_air_opt_prune_unreachable_core(B0, xa_air_fn_blkidx(Fn)),
+            F0 = case al_truthy(al_nth(2, Pr0)) of
+                true -> xa_air_opt_rebuild_fn(Fn, al_car(Pr0));
+                false -> Fn
+            end,
+            Blks = xa_air_fn_blocks(F0),
+            Nb = al_len(Blks),
+            Bi = xa_air_fn_blkidx(F0),
+            Cfg = xa_air_pwf_cfg(Blks, 0, Nb, Bi, #{}, #{}),
+            Idom = al_nth(2, xa_air_opt_blks_pri(Blks, Bi)),
+            Tm0 = xa_air_opt_lv_id_tramps(Blks, 1, Nb, Idom, al_cdr(Cfg), xa_air_pwf_uses(Blks, 0, Nb, #{}), Bi, #{}),
+            Tm = case (al_len(Tm0) =:= 0) of
+                true -> Tm0;
+                false -> xa_air_opt_lv_tramp_res(maps:keys(Tm0), Tm0, #{})
+            end,
+            case (al_len(Tm) =:= 0) of
+                true -> Fn;
+                false ->
+                    F1 = xa_air_opt_rebuild_fn(F0, xa_air_opt_lv_tramp_rw(Blks, 0, Nb, Tm, nil)),
+                    Pr1 = xa_air_opt_prune_unreachable_core(xa_air_fn_blocks(F1), xa_air_fn_blkidx(F1)),
+                    F2 = case al_truthy(al_nth(2, Pr1)) of
+                        true -> xa_air_opt_rebuild_fn(F1, al_car(Pr1));
+                        false -> F1
+                    end,
+                    case al_truthy(xa_air_opt_loop_fn_ok_p(F2)) of
+                        true -> F2;
+                        false -> Fn
+                    end
+            end
+    end.
+
+%% Verifies merged-latch BCE on an entry-block 2-latch loop with invariant params + trampoline collapse, merged-latch
+%% overflow-checked (`l.add.ovf`) IV step forcing, and non-splitting of sibling-branch variable-stride loops.
+xa_air_opt_lv_st_mbce_ok() ->
+    S1 = ("(air-module mbce_st (attrs privileged) " ++ "(func mbce_hist ((v val ((kind i64-vec))) (w val ((kind i64-vec))) (i val (fix)) (n val (fix)) (acc i64)) -> (i64) (attrs (effects read trap div noreturn) loop-opt) " ++ "(block entry ((v val ((kind i64-vec))) (w val ((kind i64-vec))) (i val (fix)) (n val (fix)) (acc i64)) (attrs loop-header) (= (x i64) (l.val.bits i)) (= (lim i64) (l.val.bits n)) (= (c b1) (l.ge x lim)) (br c done body)) " ++ "(block body () (= (lv i64) (l.load (type i64) v (i 3))) (= (lv8 i64) (l.shl lv (i 3))) (= (ok1 b1) (l.ult x lv8)) (br ok1 r1 oob)) " ++ "(block r1 () (= (e1 i64) (l.loadx (type i64) v x (i 1) (i 11))) (= (m b1) (l.eq e1 (i 1))) (br m hit skip)) " ++ "(block hit () (= (lw i64) (l.load (type i64) w (i 3))) (= (lw8 i64) (l.shl lw (i 3))) (= (ok2 b1) (l.ult x lw8)) (br ok2 r2 oob)) " ++ "(block r2 () (= (e2 i64) (l.loadx (type i64) w x (i 1) (i 11))) (= (a2 i64) (l.add acc e2)) (= (x1 i64) (l.val.bits i)) (= (x2 i64) (l.add x1 (i 8))) (= (nx val) (l.fix.word x2) (attr tag0 t)) (jump entry v w nx n a2)) " ++ "(block skip () (= (x3 i64) (l.add x (i 8))) (= (nx2 val) (l.fix.word x3) (attr tag0 t)) (jump entry v w nx2 n acc)) (block oob () (attrs cold) (trap (sym bounds))) (block done () (ret acc))) " ++ "(func mbce_ovf ((v val ((kind i64-vec))) (i val (fix)) (n val (fix)) (acc i64)) -> (i64) (attrs (effects read write alloc move hp trap div noreturn) loop-opt) " ++ "(block entry ((v val ((kind i64-vec))) (i val (fix)) (n val (fix)) (acc i64)) (jump hdr i acc)) " ++ "(block hdr ((bi val (fix)) (a i64)) (attrs loop-header) (= (x i64) (l.val.bits bi)) (= (lim i64) (l.val.bits n)) (= (c b1) (l.ge x lim)) (br c done b0)) " ++ "(block b0 () (= (lv i64) (l.load (type i64) v (i 3))) (= (lv8 i64) (l.shl lv (i 3))) (= (ok b1) (l.ult x lv8)) (br ok b1 oob)) " ++ "(block b1 () (= (e i64) (l.loadx (type i64) v x (i 1) (i 11))) (= (m b1) (l.eq e (i 0))) (br m l1 l2)) " ++ "(block l1 () (= ((w1 i64) (f1 b1)) (l.add.ovf x (i 8))) (br f1 s1 f1b)) (block f1b () (= (u1 val) (l.fix.word w1) (attr tag0 t)) (jump m1 u1)) " ++ "(block s1 () (attrs cold) (= (u1s val) (call.rt (sym rt_add_ovf) bi (i 8))) (jump m1 u1s)) (block m1 ((n1 val)) (jump hdr n1 a)) " ++ "(block l2 () (= (a2 i64) (l.add a e)) (= ((w2 i64) (f2 b1)) (l.add.ovf x (i 8))) (br f2 s2 f2b)) (block f2b () (= (u2 val) (l.fix.word w2) (attr tag0 t)) (jump m2 u2)) " ++ "(block s2 () (attrs cold) (= (u2s val) (call.rt (sym rt_add_ovf) bi (i 8))) (jump m2 u2s)) (block m2 ((n2 val)) (jump hdr n2 a2)) " ++ "(block oob () (attrs cold) (trap (sym bounds))) (block done () (ret a))) " ++ "(func mbce_sib ((v val ((kind i64-vec))) (i i64) (n i64) (acc i64)) -> (i64) (attrs (effects read trap div noreturn) loop-opt) (block entry ((v val ((kind i64-vec))) (i i64) (n i64) (acc i64)) (jump hdr i acc)) " ++ "(block hdr ((k i64) (a i64)) (attrs loop-header) (= (c b1) (l.ge k n)) (br c done b0)) (block b0 () (= (ln i64) (l.load (type i64) v (i 3))) (= (o0 b1) (l.ult k ln)) (br o0 b1 oob)) " ++ "(block b1 () (= (e0 i64) (l.loadx (type i64) v k (i 8) (i 11))) (= (m b1) (l.eq e0 (i 0))) (br m s2 b2)) (block b2 () (= (o1 b1) (l.ult k ln)) (br o1 b3 oob)) (block b3 () (= (o2 b1) (l.ult k ln)) (br o2 b4 oob)) " ++ "(block b4 () (= (o3 b1) (l.ult k ln)) (br o3 b5 oob)) (block b5 () (= (k1 i64) (l.add k (i 1))) (= (a1 i64) (l.add a e0)) (jump hdr k1 a1)) (block s2 () (= (k2 i64) (l.add k (i 2))) (jump hdr k2 a)) " ++ "(block oob () (attrs cold) (trap (sym bounds))) (block done () (ret a))))"),
+    Pr = xa_air_parse_str(S1),
+    M0 = case al_truthy(xa_air_err_p(Pr)) of
+        true -> nil;
+        false -> xa_air_opt_loop_mod(al_cdr(Pr))
+    end,
+    F1 = case (M0 =:= nil orelse M0 =:= []) of
+        true -> nil;
+        false -> xa_air_opt_lv_id_tramp_fn(xa_air_opt_licm_st_find_fn(M0, "mbce_hist"))
+    end,
+    F2 = case (M0 =:= nil orelse M0 =:= []) of
+        true -> nil;
+        false -> xa_air_opt_lv_id_tramp_fn(xa_air_opt_licm_st_find_fn(M0, "mbce_ovf"))
+    end,
+    F3 = case (M0 =:= nil orelse M0 =:= []) of
+        true -> nil;
+        false -> xa_air_opt_licm_st_find_fn(M0, "mbce_sib")
+    end,
+    M1 = case ((F1 =:= nil orelse F1 =:= []) orelse
+        (F2 =:= nil orelse F2 =:= []) orelse
+        (F3 =:= nil orelse F3 =:= [])) of
+        true -> nil;
+        false -> xa_air_mk_mod("mbce_st", nil, [F1, F2, F3], xa_air_mod_attrs(M0))
+    end,
+    ((not (M1 =:= nil orelse M1 =:= [])) andalso
+        (not al_null(al_car(xa_air_verify_mod_opts(M1, true)))) andalso
+        (xa_air_opt_loop_st_n(M1, "mbce_hist", 'loop-header') =:= 2) andalso
+        (xa_air_opt_loop_st_n(M1, "mbce_hist", "l.ult") =:= 2) andalso
+        (not al_truthy(xa_air_opt_lv_any_tramp_p(xa_air_fn_blocks(F1), 1, al_len(xa_air_fn_blocks(F1))))) andalso
+        (xa_air_opt_loop_st_n(M1, "mbce_ovf", 'loop-header') =:= 2) andalso
+        (xa_air_opt_loop_st_n(M1, "mbce_ovf", "l.ult") =:= 1) andalso
+        (xa_air_opt_loop_st_n(M1, "mbce_ovf", "call.rt") =:= 2) andalso
+        (xa_air_opt_loop_st_n(M1, "mbce_sib", 'loop-header') =:= 1)).
 
 %% Alien semantics helpers
 
