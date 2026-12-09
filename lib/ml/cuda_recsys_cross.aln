@@ -1,0 +1,1129 @@
+;;; lib/ml/cuda_recsys_cross.aln -- Pure-Alien fused GPU Low-Rank DCN-V2 Cross (+ WHEN gating)
+;;; and Dense Bilinear Factorization Machine (FM) PTX kernels & CUDA-Graph plans.
+;;;
+;;; 100% pure (--caps none, zero C runtime edits, warp-safe branches). Emits zero-spill,
+;;; 0-stack sm_80/sm_90 PTX kernels (f32, bf16, f16) and replayable CUDA-Graph PLAN_CREATE plans:
+;;;   * rc-cross-fwd-ptx: fuses post-GEMM DCN-V2 cross epilogue (plain x0*(z+b)+x, sigmoid-gated
+;;;     x + sigmoid(g)*(x0*(z+b)), or silu-gated x + silu(g)*(x0*(z+b))) in one coalesced pass
+;;;     keeping bias b[c] resident in registers across grid-strided batch rows (zero yb write).
+;;;   * rc-cross-bwd-ptx + rc-colsum-s2-ptx: deterministic zero-atomic 2-stage split-row backward
+;;;     computing dz, dx0 (+= optional), dg (when gated), and db_part[S, D] -> db[D] in f32
+;;;     accumulation with bit-identical A2 == A1 CUDA-Graph replay (recomputes z+b in registers).
+;;;   * rc-sq-ptx / rc-bfm-combine-ptx / rc-bfm-bwd-prep-ptx / rc-bfm-bwd-merge-ptx: fused
+;;;     128-bit vectorized Dense Bilinear-FM y = 0.5 * ((X@V)^2 - (X^2)@(V^2)) forward & backward.
+;;;   * rc-dcn-lr-{fwd,train}-plan-compile! & rc-bfm-{fwd,train}-plan-compile!: end-to-end
+;;;     CUDA-Graph PLAN_CREATE lifecycles composing LT_GEMM/GEMM with the fused PTX epilogues.
+;;; Launch safety: every kernel traps fail-closed before any global/shared access on bad block
+;;; or grid dims, zero dims, undersized slice lengths (64-bit mul.wide), or sub-element pointer
+;;; misalignment. Element-aligned buffers or odd widths run an identical scalar fallback.
+
+(module ml.cuda_recsys_cross
+  (import ml.cuda_moe_route_fused :as mr)
+  (export RcDcnLrCfg make-rcdcnlrcfg rcdcnlrcfg-p
+          rcdcnlrcfg-dt rcdcnlrcfg-gate rcdcnlrcfg-b-size rcdcnlrcfg-d-dim
+          rcdcnlrcfg-rank rcdcnlrcfg-layers
+          RcBfmCfg make-rcbfmcfg rcbfmcfg-p
+          rcbfmcfg-dt rcbfmcfg-b-size rcbfmcfg-d-dim rcbfmcfg-rank
+          RcKSpec make-rckspec rckspec-p rckspec-name rckspec-ptx rckspec-threads
+          RcPlan make-rcplan rcplan-p
+          rcplan-lines rcplan-out-regs rcplan-out-names rcplan-regs
+          RcHandle make-rchandle rchandle-p rchandle-pid rchandle-plan rchandle-kids
+          rc-gate-ok-p rc-dcn-lr-cfg-ok-p rc-bfm-cfg-ok-p rc-num-splits
+          rc-cross-fwd-name rc-cross-fwd-grid rc-cross-fwd-ptx-for rc-cross-fwd-ptx
+          rc-cross-bwd-name rc-cross-bwd-grid rc-cross-bwd-ptx-for rc-cross-bwd-ptx
+          rc-colsum-s2-name rc-colsum-s2-grid rc-colsum-s2-ptx-for rc-colsum-s2-ptx
+          rc-add2-name rc-add2-grid rc-add2-ptx-for rc-add2-ptx
+          rc-sq-name rc-sq-grid rc-sq-ptx-for rc-sq-ptx
+          rc-bfm-combine-name rc-bfm-combine-grid rc-bfm-combine-ptx-for rc-bfm-combine-ptx
+          rc-bfm-bwd-prep-name rc-bfm-bwd-prep-grid rc-bfm-bwd-prep-ptx-for rc-bfm-bwd-prep-ptx
+          rc-bfm-bwd-merge-name rc-bfm-bwd-merge-grid rc-bfm-bwd-merge-ptx-for rc-bfm-bwd-merge-ptx
+          rc-dcn-lr-layer-key rc-dcn-lr-fwd-input-keys rc-dcn-lr-train-input-keys
+          rc-dcn-lr-fwd-kernels-for rc-dcn-lr-train-kernels-for
+          rc-dcn-lr-fwd-plan-build rc-dcn-lr-train-plan-build
+          rc-dcn-lr-fwd-plan-compile! rc-dcn-lr-train-plan-compile!
+          rc-bfm-fwd-input-keys rc-bfm-train-input-keys
+          rc-bfm-fwd-kernels-for rc-bfm-train-kernels-for
+          rc-bfm-fwd-plan-build rc-bfm-train-plan-build
+          rc-bfm-fwd-plan-compile! rc-bfm-train-plan-compile!
+          rc-plan-run! rc-plan-free! rc-all-kernels-for)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Configs, structs, validation, and split/grid helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Low-Rank DCN-V2 config: dtype ('f32/'bf16/'f16), gate ('none/'sigmoid/'silu),
+  ;; batch size B, feature width D, low rank R, and layer count L >= 1.
+  (struct RcDcnLrCfg
+    (dt sym) (gate sym) (b-size i64) (d-dim i64) (rank i64) (layers i64))
+
+  ;; Dense Bilinear-FM config: dtype ('f32/'bf16/'f16), batch B, input dim D, factor rank R.
+  (struct RcBfmCfg (dt sym) (b-size i64) (d-dim i64) (rank i64))
+
+  ;; One PTX kernel spec: entry symbol, PTX source text, and threads per CTA.
+  (struct RcKSpec (name str) (ptx str) (threads i64))
+
+  ;; Pure compiled PLAN_CREATE plan: lines, output reg indices, names, and named reg map.
+  (struct RcPlan
+    (lines (list str)) (out-regs (list i64)) (out-names (list str)) (regs (map str i64)))
+
+  ;; Live compiled plan handle returned by rc-*-plan-compile!.
+  (struct RcHandle (pid i64) (plan RcPlan) (kids (map str i64)))
+
+  ;; True when gate is a supported cross-gating mode ('none, 'sigmoid, or 'silu).
+  (def rc-gate-ok-p ((g any)) -> bool
+    (or (eq g 'none) (eq g 'sigmoid) (eq g 'silu)))
+
+  (def- check-gate! ((who str) (g sym)) -> bool
+    (if (rc-gate-ok-p g) t (error (cat who ": unsupported gate " (str g)))))
+
+  ;; Deterministic split-row count S in [1, 128] targeting >= 128 CTAs for SM saturation.
+  (def rc-num-splits ((b i64)) -> i64
+    (let ((s (mr/ceil-div b 32)))
+      (cond ((fx< s 1) 1) ((fx> s 128) 128) (t s))))
+
+  ;; True when c satisfies all Low-Rank DCN-V2 bounds and 32-bit element index ceilings.
+  (def rc-dcn-lr-cfg-ok-p ((c RcDcnLrCfg)) -> bool
+    (let* ((dt (rcdcnlrcfg-dt c)) (g (rcdcnlrcfg-gate c))
+           (bb (rcdcnlrcfg-b-size c)) (dd (rcdcnlrcfg-d-dim c))
+           (rr (rcdcnlrcfg-rank c)) (ll (rcdcnlrcfg-layers c))
+           (gx (mr/ceil-div dd 256)) (sp (rc-num-splits bb)))
+      (and (mr/moe-dt-ok-p dt) (rc-gate-ok-p g)
+           (fx>= bb 1) (fx>= dd 1) (fx>= rr 1) (fx>= ll 1) (fx<= ll 32)
+           (fx<= gx 65535)
+           (mr/moe-index-ok-p bb dd) (mr/moe-index-ok-p bb rr)
+           (mr/moe-index-ok-p dd rr) (mr/moe-index-ok-p sp dd))))
+
+  ;; True when c satisfies all Bilinear-FM bounds and 32-bit element index ceilings.
+  (def rc-bfm-cfg-ok-p ((c RcBfmCfg)) -> bool
+    (let* ((dt (rcbfmcfg-dt c)) (bb (rcbfmcfg-b-size c))
+           (dd (rcbfmcfg-d-dim c)) (rr (rcbfmcfg-rank c)))
+      (and (mr/moe-dt-ok-p dt) (fx>= bb 1) (fx>= dd 1) (fx>= rr 1)
+           (mr/moe-index-ok-p bb dd) (mr/moe-index-ok-p bb rr)
+           (mr/moe-index-ok-p dd rr))))
+
+  (def- check-dcn-cfg! ((who str) (c RcDcnLrCfg)) -> bool
+    (if (rc-dcn-lr-cfg-ok-p c) t
+      (error (cat who ": invalid RcDcnLrCfg dt=" (str (rcdcnlrcfg-dt c))
+                  " gate=" (str (rcdcnlrcfg-gate c)) " B=" (str (rcdcnlrcfg-b-size c))
+                  " D=" (str (rcdcnlrcfg-d-dim c)) " R=" (str (rcdcnlrcfg-rank c))
+                  " L=" (str (rcdcnlrcfg-layers c))))))
+
+  (def- check-bfm-cfg! ((who str) (c RcBfmCfg)) -> bool
+    (if (rc-bfm-cfg-ok-p c) t
+      (error (cat who ": invalid RcBfmCfg dt=" (str (rcbfmcfg-dt c))
+                  " B=" (str (rcbfmcfg-b-size c)) " D=" (str (rcbfmcfg-d-dim c))
+                  " R=" (str (rcbfmcfg-rank c))))))
+
+  ;; Caps grid.y so total CTAs saturate SMs while keeping per-column bias in registers.
+  (def- cap-gy ((b i64) (gx i64)) -> i64
+    (let* ((tgt0 (fx/ (fx+ 512 (fx- gx 1)) (if (fx> gx 0) gx 1)))
+           (tgt (cond ((fx< tgt0 1) 1) ((fx> tgt0 65535) 65535) (t tgt0))))
+      (if (fx> b tgt) tgt b)))
+
+  ;; Caps 1D grid.x at 65535 CTAs (threads grid-stride across arbitrary 32-bit element counts).
+  (def- cap-gx-1d ((n i64) (vw i64)) -> i64
+    (let ((g (mr/ceil-div n (fx* 256 vw))))
+      (cond ((fx< g 1) 1) ((fx> g 65535) 65535) (t g))))
+
+  (def- dt-align-mask ((dt sym)) -> i64 (if (eq dt 'f32) 3 1))
+
+  ;; Fail-closed CTA-uniform launch guard (blockDim == 256x1x1, gridDim.z == 1, bounds, align).
+  (def- rc-guard ((needs (list any)) (extra (list (list str)))) -> (list str)
+    (mr/cat-lines
+      (list
+        (mr/map-ins
+          (list "mov.u32 %r92, %ntid.x" "setp.ne.u32 %p28, %r92, 256"
+                "mov.u32 %r92, %ntid.y" "setp.ne.u32 %p29, %r92, 1" "or.pred %p28, %p28, %p29"
+                "mov.u32 %r92, %ntid.z" "setp.ne.u32 %p29, %r92, 1" "or.pred %p28, %p28, %p29"
+                "mov.u32 %r92, %nctaid.z" "setp.ne.u32 %p29, %r92, 1" "or.pred %p28, %p28, %p29"))
+        (mr/need-lines needs nil)
+        (mr/extra-lines extra)
+        (list (mr/ins "@%p28 trap")))))
+
+  ;; Sigmoid(g) in f32 into dst using scratch s0 (clamped-free IEEE exact via ex2.approx).
+  (def- sigmoid-f32 ((dst str) (g str)) -> (list str)
+    (mr/map-ins
+      (list (cat "neg.f32 " dst ", " g)
+            (cat "mul.rn.f32 " dst ", " dst ", 0f3FB8AA3B")
+            (cat "ex2.approx.f32 " dst ", " dst)
+            (cat "add.rn.f32 " dst ", " dst ", 0f3F800000")
+            (cat "rcp.rn.f32 " dst ", " dst))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 1: rc_cross_fwd_{none,sigmoid,silu}_{f32,bf16,f16}
+  ;; 128-bit vectorized (v4.f32 = 4 f32 / v4.b32 = 8 halves per thread) with in-kernel
+  ;; scalar fallback for odd widths or sub-16B-aligned DLPack slices.
+  ;; ---------------------------------------------------------------------------
+
+  (def rc-cross-fwd-name ((dt sym) (gate sym)) -> str
+    (let ((_d (mr/check-dt! "rc-cross-fwd-name" dt)) (_g (check-gate! "rc-cross-fwd-name" gate)))
+      (cat "alien_rc_cross_fwd_" (str gate) "_" (str dt))))
+
+  (def rc-cross-fwd-grid ((b i64) (d i64)) -> (list i64)
+    (let ((gx (mr/ceil-div d 256))) (list gx (cap-gy b gx) 1)))
+
+  (def- cross-fwd-grid-dt ((dt sym) (b i64) (d i64)) -> (list i64)
+    (let ((vw (mr/dt-vec-w dt)))
+      (if (fx= (fxmod d vw) 0)
+        (list (cap-gx-1d (fx* b d) vw) 1 1)
+        (rc-cross-fwd-grid b d))))
+
+  ;; Emits cross-fwd math on explicit register names: x0, z, b, x, g -> out (uses %f40..43).
+  (def- cross-fwd-lane ((gate sym) (x0 str) (z str) (b str) (x str) (g str) (out str)) -> (list str)
+    (cond
+      ((eq gate 'none)
+       (mr/map-ins (list (cat "add.rn.f32 %f40, " z ", " b)
+                         (cat "fma.rn.f32 " out ", " x0 ", %f40, " x))))
+      ((eq gate 'sigmoid)
+       (append (sigmoid-f32 "%f41" g)
+               (mr/map-ins (list (cat "add.rn.f32 %f40, " z ", " b)
+                                 (cat "mul.rn.f32 %f40, " x0 ", %f40")
+                                 (cat "fma.rn.f32 " out ", %f41, %f40, " x)))))
+      (t
+       (append (sigmoid-f32 "%f41" g)
+               (mr/map-ins (list (cat "mul.rn.f32 %f41, " g ", %f41")
+                                 (cat "add.rn.f32 %f40, " z ", " b)
+                                 (cat "mul.rn.f32 %f40, " x0 ", %f40")
+                                 (cat "fma.rn.f32 " out ", %f41, %f40, " x)))))))
+
+  (def- emit-row-vec-check ((dt sym) (ptrs (list str))) -> (list str)
+    (let ((mask (if (eq dt 'f32) "3" "7")))
+      (mr/cat-lines
+        (list (mr/map-ins (list (cat "and.b32 %r90, %r81, " mask)
+                                "setp.ne.u32 %p10, %r90, 0"))
+              (mr/map-ins (mr/elem-align-or ptrs t))
+              (mr/map-ins (list "and.b64 %rd30, %rd30, 15"
+                                "setp.ne.u64 %p11, %rd30, 0"
+                                "or.pred %p10, %p10, %p11"
+                                "@%p10 bra L_SCALAR"))))))
+
+  (def- cross-fwd-vec-body ((dt sym) (gate sym) (out-rd str)) -> (list str)
+    (let ((gated (not (eq gate 'none))))
+      (if (eq dt 'f32)
+        ;; %f12..15 = b[c..c+3], load x0(%f0..3), z(%f4..7), x(%f8..11), g(%f16..19) -> out(%f24..27)
+        (mr/cat-lines
+          (list
+            (mr/addr "%rd32" "%rd1" "%r7" 16)
+            (list (mr/ins "ld.global.nc.v4.f32 {%f0, %f1, %f2, %f3}, [%rd32]"))
+            (mr/addr "%rd32" "%rd2" "%r7" 16)
+            (list (mr/ins "ld.global.nc.v4.f32 {%f4, %f5, %f6, %f7}, [%rd32]"))
+            (mr/addr "%rd32" "%rd4" "%r7" 16)
+            (list (mr/ins "ld.global.nc.v4.f32 {%f8, %f9, %f10, %f11}, [%rd32]"))
+            (if gated
+              (append (mr/addr "%rd32" "%rd5" "%r7" 16)
+                      (list (mr/ins "ld.global.nc.v4.f32 {%f16, %f17, %f18, %f19}, [%rd32]")))
+              nil)
+            (mr/for-n 4 (lambda ((i i64))
+              (cross-fwd-lane gate (cat "%f" (str i)) (cat "%f" (str (fx+ 4 i)))
+                              (cat "%f" (str (fx+ 12 i))) (cat "%f" (str (fx+ 8 i)))
+                              (cat "%f" (str (fx+ 16 i))) (cat "%f" (str (fx+ 24 i))))))
+            (mr/addr "%rd33" out-rd "%r7" 16)
+            (list (mr/ins "st.global.v4.f32 [%rd33], {%f24, %f25, %f26, %f27}"))))
+        ;; 16-bit: %r10..13 = b (8 halves), load x0(%r14..17), z(%r18..21), x(%r22..25), g(%r26..29) -> out(%r30..33)
+        (mr/cat-lines
+          (list
+            (mr/addr "%rd32" "%rd1" "%r7" 16)
+            (list (mr/ins "ld.global.nc.v4.b32 {%r14, %r15, %r16, %r17}, [%rd32]"))
+            (mr/addr "%rd32" "%rd2" "%r7" 16)
+            (list (mr/ins "ld.global.nc.v4.b32 {%r18, %r19, %r20, %r21}, [%rd32]"))
+            (mr/addr "%rd32" "%rd4" "%r7" 16)
+            (list (mr/ins "ld.global.nc.v4.b32 {%r22, %r23, %r24, %r25}, [%rd32]"))
+            (if gated
+              (append (mr/addr "%rd32" "%rd5" "%r7" 16)
+                      (list (mr/ins "ld.global.nc.v4.b32 {%r26, %r27, %r28, %r29}, [%rd32]")))
+              nil)
+            (mr/for-n 4 (lambda ((p i64))
+              (mr/cat-lines
+                (list
+                  (mr/unpack2 dt "%f0" "%f1" (cat "%r" (str (fx+ 14 p))))
+                  (mr/unpack2 dt "%f2" "%f3" (cat "%r" (str (fx+ 18 p))))
+                  (mr/unpack2 dt "%f4" "%f5" (cat "%r" (str (fx+ 10 p))))
+                  (mr/unpack2 dt "%f6" "%f7" (cat "%r" (str (fx+ 22 p))))
+                  (if gated (mr/unpack2 dt "%f8" "%f9" (cat "%r" (str (fx+ 26 p)))) nil)
+                  (cross-fwd-lane gate "%f0" "%f2" "%f4" "%f6" "%f8" "%f10")
+                  (cross-fwd-lane gate "%f1" "%f3" "%f5" "%f7" "%f9" "%f11")
+                  (mr/pack2 dt (cat "%r" (str (fx+ 30 p))) "%f10" "%f11")))))
+            (mr/addr "%rd33" out-rd "%r7" 16)
+            (list (mr/ins "st.global.v4.b32 [%rd33], {%r30, %r31, %r32, %r33}")))))))
+
+  (def- cross-fwd-entry ((dt sym) (gate sym)) -> (list str)
+    (let* ((gated (not (eq gate 'none)))
+           (ps (if gated
+                 (list (cons 'ptr "x0") (cons 'ptr "z") (cons 'ptr "b") (cons 'ptr "x")
+                       (cons 'ptr "g") (cons 'ptr "out") (cons 'u32 "b_sz") (cons 'u32 "d_dim"))
+                 (list (cons 'ptr "x0") (cons 'ptr "z") (cons 'ptr "b") (cons 'ptr "x")
+                       (cons 'ptr "out") (cons 'u32 "b_sz") (cons 'u32 "d_dim"))))
+           (needs (if gated
+                    (list (cons "%rd20" (list "%r80" "%r81")) (cons "%rd21" (list "%r80" "%r81"))
+                          (cons "%rd22" (list "%r81")) (cons "%rd23" (list "%r80" "%r81"))
+                          (cons "%rd24" (list "%r80" "%r81")) (cons "%rd25" (list "%r80" "%r81")))
+                    (list (cons "%rd20" (list "%r80" "%r81")) (cons "%rd21" (list "%r80" "%r81"))
+                          (cons "%rd22" (list "%r81")) (cons "%rd23" (list "%r80" "%r81"))
+                          (cons "%rd24" (list "%r80" "%r81")))))
+           (ptrs (if gated (list "%rd1" "%rd2" "%rd3" "%rd4" "%rd5" "%rd6")
+                   (list "%rd1" "%rd2" "%rd3" "%rd4" "%rd5")))
+           (extra (list (list "setp.eq.u32 %p29, %r80, 0") (list "setp.eq.u32 %p29, %r81, 0")
+                        (mr/elem-align-check ptrs (dt-align-mask dt))))
+           (out-rd (if gated "%rd6" "%rd5"))
+           (sh (if (eq dt 'f32) "2" "3")))
+      (mr/cat-lines
+        (list (mr/head (rc-cross-fwd-name dt gate) (mr/decl-params ps) 256 0)
+              (mr/load-params ps 1 80)
+              (rc-guard needs extra)
+              (emit-row-vec-check dt ptrs)
+              ;; 128-bit fast path: linear grid-stride over B * d_vec chunks!
+              ;; All 256 threads/CTA stay 100% active even when d_vec < 256!
+              (mr/map-ins (list (cat "shr.u32 %r8, %r81, " sh)
+                                "mul.lo.u32 %r9, %r80, %r8"
+                                "mov.u32 %r1, %ctaid.y" "mov.u32 %r2, %nctaid.x"
+                                "mov.u32 %r3, %ctaid.x" "mad.lo.u32 %r4, %r1, %r2, %r3"
+                                "mov.u32 %r5, %tid.x" "mad.lo.u32 %r7, %r4, 256, %r5"
+                                "mov.u32 %r6, %nctaid.y" "mul.lo.u32 %r6, %r6, %r2"
+                                "mul.lo.u32 %r6, %r6, 256"))
+              (list "L_CF_V:")
+              (mr/map-ins (list "setp.ge.u32 %p2, %r7, %r9" "@%p2 bra L_CF_DONE"
+                                "rem.u32 %r40, %r7, %r8"))
+              ;; Load L1-resident 128-bit bias chunk b[col_v]
+              (mr/addr "%rd32" "%rd3" "%r40" 16)
+              (if (eq dt 'f32)
+                (list (mr/ins "ld.global.nc.v4.f32 {%f12, %f13, %f14, %f15}, [%rd32]"))
+                (list (mr/ins "ld.global.nc.v4.b32 {%r10, %r11, %r12, %r13}, [%rd32]")))
+              (cross-fwd-vec-body dt gate out-rd)
+              (mr/map-ins (list "add.u32 %r7, %r7, %r6" "bra L_CF_V"))
+              ;; Scalar fallback (odd D or element-aligned buffer)
+              (list "L_SCALAR:")
+              (mr/map-ins (list "mov.u32 %r1, %ctaid.x" "mov.u32 %r2, %tid.x"
+                                "mad.lo.u32 %r3, %r1, 256, %r2"
+                                "setp.ge.u32 %p1, %r3, %r81" "@%p1 bra L_CF_DONE"))
+              (mr/ld-elem dt "%f2" "%rd3" "%r3")
+              (mr/map-ins (list "mov.u32 %r5, %ctaid.y" "mov.u32 %r6, %nctaid.y"))
+              (list "L_CF_B:")
+              (mr/map-ins (list "setp.ge.u32 %p2, %r5, %r80" "@%p2 bra L_CF_DONE"
+                                "mad.lo.u32 %r7, %r5, %r81, %r3"))
+              (mr/ld-elem dt "%f0" "%rd1" "%r7")
+              (mr/ld-elem dt "%f1" "%rd2" "%r7")
+              (mr/ld-elem dt "%f3" "%rd4" "%r7")
+              (if gated (mr/ld-elem dt "%f4" "%rd5" "%r7") nil)
+              (cross-fwd-lane gate "%f0" "%f1" "%f2" "%f3" "%f4" "%f7")
+              (mr/st-elem dt out-rd "%r7" "%f7")
+              (mr/map-ins (list "add.u32 %r5, %r5, %r6" "bra L_CF_B"))
+              (list "L_CF_DONE:" (mr/ins "ret") "}")))))
+
+  (def rc-cross-fwd-ptx-for ((arch str) (dt sym) (gate sym)) -> str
+    (let ((_a (mr/check-arch! "rc-cross-fwd-ptx-for" arch))
+          (_d (mr/check-dt! "rc-cross-fwd-ptx-for" dt))
+          (_g (check-gate! "rc-cross-fwd-ptx-for" gate)))
+      (mr/moe-ptx-module-for arch (list (cross-fwd-entry dt gate)))))
+
+  (def rc-cross-fwd-ptx ((dt sym) (gate sym)) -> str
+    (rc-cross-fwd-ptx-for "sm_80" dt gate))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 2: rc_cross_bwd_{none,sigmoid,silu}_{f32,bf16,f16}
+  ;; 128-bit vectorized deterministic 2-stage zero-atomic backward (recomputes z+b in regs)
+  ;; with register-resident bias & db_part accumulation + runtime scalar fallback.
+  ;; ---------------------------------------------------------------------------
+
+  (def rc-cross-bwd-name ((dt sym) (gate sym)) -> str
+    (let ((_d (mr/check-dt! "rc-cross-bwd-name" dt)) (_g (check-gate! "rc-cross-bwd-name" gate)))
+      (cat "alien_rc_cross_bwd_" (str gate) "_" (str dt))))
+
+  (def rc-cross-bwd-grid ((b i64) (d i64)) -> (list i64)
+    (list (mr/ceil-div d 256) (rc-num-splits b) 1))
+
+  (def- cross-bwd-grid-dt ((dt sym) (b i64) (d i64)) -> (list i64)
+    (let* ((vw (mr/dt-vec-w dt))
+           (cols (if (fx= (fxmod d vw) 0) (fx/ d vw) d)))
+      (list (mr/ceil-div cols 256) (rc-num-splits b) 1)))
+
+  ;; Emits cross-bwd math on explicit registers (uses %f40..45):
+  ;; Inputs: dy, x0, z, b, g -> Outputs: dz, dx0, dg; accumulates acc_db += dz.
+  (def- cross-bwd-lane ((gate sym) (dy str) (x0 str) (z str) (b str) (g str)
+                        (dz str) (dx0 str) (dg str) (accdb str)) -> (list str)
+    (cond
+      ((eq gate 'none)
+       (mr/map-ins (list (cat "add.rn.f32 %f40, " z ", " b)
+                         (cat "mul.rn.f32 " dz ", " dy ", " x0)
+                         (cat "mul.rn.f32 " dx0 ", " dy ", %f40")
+                         (cat "add.rn.f32 " accdb ", " accdb ", " dz))))
+      ((eq gate 'sigmoid)
+       (append (sigmoid-f32 "%f41" g)
+               (mr/map-ins (list (cat "add.rn.f32 %f40, " z ", " b)
+                                 (cat "mul.rn.f32 %f42, " dy ", %f41")
+                                 (cat "mul.rn.f32 " dz ", %f42, " x0)
+                                 (cat "mul.rn.f32 " dx0 ", %f42, %f40")
+                                 (cat "sub.rn.f32 %f43, 0f3F800000, %f41")
+                                 (cat "mul.rn.f32 %f43, %f41, %f43")
+                                 (cat "mul.rn.f32 %f44, " dy ", " x0)
+                                 (cat "mul.rn.f32 %f44, %f44, %f40")
+                                 (cat "mul.rn.f32 " dg ", %f44, %f43")
+                                 (cat "add.rn.f32 " accdb ", " accdb ", " dz)))))
+      (t
+       (append (sigmoid-f32 "%f41" g)
+               (mr/map-ins (list (cat "add.rn.f32 %f40, " z ", " b)
+                                 (cat "mul.rn.f32 %f45, " g ", %f41")
+                                 (cat "mul.rn.f32 %f42, " dy ", %f45")
+                                 (cat "mul.rn.f32 " dz ", %f42, " x0)
+                                 (cat "mul.rn.f32 " dx0 ", %f42, %f40")
+                                 (cat "sub.rn.f32 %f43, 0f3F800000, %f41")
+                                 (cat "fma.rn.f32 %f43, " g ", %f43, 0f3F800000")
+                                 (cat "mul.rn.f32 %f43, %f41, %f43")
+                                 (cat "mul.rn.f32 %f44, " dy ", " x0)
+                                 (cat "mul.rn.f32 %f44, %f44, %f40")
+                                 (cat "mul.rn.f32 " dg ", %f44, %f43")
+                                 (cat "add.rn.f32 " accdb ", " accdb ", " dz)))))))
+
+  (def- cross-bwd-vec-body ((dt sym) (gate sym) (dz-rd str) (dx0-rd str)) -> (list str)
+    (let ((gated (not (eq gate 'none))))
+      (if (eq dt 'f32)
+        ;; %f16..19=b, %f20..23=acc_db; load dy(%f0..3), x0(%f4..7), z(%f8..11), g(%f12..15)
+        ;; compute dz(%f24..27), dx0(%f28..31), dg(%f32..35)
+        (mr/cat-lines
+          (list
+            (mr/addr "%rd32" "%rd1" "%r7" 16)
+            (list (mr/ins "ld.global.nc.v4.f32 {%f0, %f1, %f2, %f3}, [%rd32]"))
+            (mr/addr "%rd32" "%rd2" "%r7" 16)
+            (list (mr/ins "ld.global.nc.v4.f32 {%f4, %f5, %f6, %f7}, [%rd32]"))
+            (mr/addr "%rd32" "%rd3" "%r7" 16)
+            (list (mr/ins "ld.global.nc.v4.f32 {%f8, %f9, %f10, %f11}, [%rd32]"))
+            (if gated
+              (append (mr/addr "%rd32" "%rd5" "%r7" 16)
+                      (list (mr/ins "ld.global.nc.v4.f32 {%f12, %f13, %f14, %f15}, [%rd32]")))
+              nil)
+            (mr/for-n 4 (lambda ((i i64))
+              (cross-bwd-lane gate (cat "%f" (str i)) (cat "%f" (str (fx+ 4 i)))
+                              (cat "%f" (str (fx+ 8 i))) (cat "%f" (str (fx+ 16 i)))
+                              (cat "%f" (str (fx+ 12 i))) (cat "%f" (str (fx+ 24 i)))
+                              (cat "%f" (str (fx+ 28 i))) (cat "%f" (str (fx+ 32 i)))
+                              (cat "%f" (str (fx+ 20 i))))))
+            (mr/addr "%rd33" dz-rd "%r7" 16)
+            (list (mr/ins "st.global.v4.f32 [%rd33], {%f24, %f25, %f26, %f27}"))
+            (if gated
+              (append (mr/addr "%rd33" "%rd8" "%r7" 16)
+                      (list (mr/ins "st.global.v4.f32 [%rd33], {%f32, %f33, %f34, %f35}")))
+              nil)
+            (mr/map-ins (list "@!%p5 bra L_CBV_NOACC"))
+            (mr/addr "%rd32" dx0-rd "%r7" 16)
+            (mr/map-ins (list "ld.global.v4.f32 {%f36, %f37, %f38, %f39}, [%rd32]"
+                              "add.rn.f32 %f28, %f28, %f36" "add.rn.f32 %f29, %f29, %f37"
+                              "add.rn.f32 %f30, %f30, %f38" "add.rn.f32 %f31, %f31, %f39"))
+            (list "L_CBV_NOACC:")
+            (mr/addr "%rd33" dx0-rd "%r7" 16)
+            (list (mr/ins "st.global.v4.f32 [%rd33], {%f28, %f29, %f30, %f31}"))))
+        ;; 16-bit: %r10..13=b (8 halves), %f20..27=acc_db (8 f32s!)
+        ;; load dy(%r14..17), x0(%r18..21), z(%r22..25), g(%r26..29); out dz(%r30..33), dx0(%r34..37), dg(%r38..41)
+        (mr/cat-lines
+          (list
+            (mr/addr "%rd32" "%rd1" "%r7" 16)
+            (list (mr/ins "ld.global.nc.v4.b32 {%r14, %r15, %r16, %r17}, [%rd32]"))
+            (mr/addr "%rd32" "%rd2" "%r7" 16)
+            (list (mr/ins "ld.global.nc.v4.b32 {%r18, %r19, %r20, %r21}, [%rd32]"))
+            (mr/addr "%rd32" "%rd3" "%r7" 16)
+            (list (mr/ins "ld.global.nc.v4.b32 {%r22, %r23, %r24, %r25}, [%rd32]"))
+            (if gated
+              (append (mr/addr "%rd32" "%rd5" "%r7" 16)
+                      (list (mr/ins "ld.global.nc.v4.b32 {%r26, %r27, %r28, %r29}, [%rd32]")))
+              nil)
+            (mr/map-ins (list "@!%p5 bra L_CBV_SKIP_LD"))
+            (mr/addr "%rd32" dx0-rd "%r7" 16)
+            (list (mr/ins "ld.global.v4.b32 {%r42, %r43, %r44, %r45}, [%rd32]"))
+            (list "L_CBV_SKIP_LD:")
+            (mr/for-n 4 (lambda ((p i64))
+              (mr/cat-lines
+                (list
+                  (mr/unpack2 dt "%f0" "%f1" (cat "%r" (str (fx+ 14 p))))
+                  (mr/unpack2 dt "%f2" "%f3" (cat "%r" (str (fx+ 18 p))))
+                  (mr/unpack2 dt "%f4" "%f5" (cat "%r" (str (fx+ 22 p))))
+                  (mr/unpack2 dt "%f6" "%f7" (cat "%r" (str (fx+ 10 p))))
+                  (if gated (mr/unpack2 dt "%f8" "%f9" (cat "%r" (str (fx+ 26 p)))) nil)
+                  (cross-bwd-lane gate "%f0" "%f2" "%f4" "%f6" "%f8" "%f10" "%f12" "%f14" (cat "%f" (str (fx+ 20 (fx* p 2)))))
+                  (cross-bwd-lane gate "%f1" "%f3" "%f5" "%f7" "%f9" "%f11" "%f13" "%f15" (cat "%f" (str (fx+ 21 (fx* p 2)))))
+                  (mr/pack2 dt (cat "%r" (str (fx+ 30 p))) "%f10" "%f11")
+                  (if gated (mr/pack2 dt (cat "%r" (str (fx+ 38 p))) "%f14" "%f15") nil)
+                  (mr/map-ins (list (cat "@!%p5 bra L_CBV_NA" (str p))))
+                  (mr/unpack2 dt "%f16" "%f17" (cat "%r" (str (fx+ 42 p))))
+                  (mr/map-ins (list "add.rn.f32 %f12, %f12, %f16" "add.rn.f32 %f13, %f13, %f17"))
+                  (list (cat "L_CBV_NA" (str p) ":"))
+                  (mr/pack2 dt (cat "%r" (str (fx+ 34 p))) "%f12" "%f13")))))
+            (mr/addr "%rd33" dz-rd "%r7" 16)
+            (list (mr/ins "st.global.v4.b32 [%rd33], {%r30, %r31, %r32, %r33}"))
+            (if gated
+              (append (mr/addr "%rd33" "%rd8" "%r7" 16)
+                      (list (mr/ins "st.global.v4.b32 [%rd33], {%r38, %r39, %r40, %r41}")))
+              nil)
+            (mr/addr "%rd33" dx0-rd "%r7" 16)
+            (list (mr/ins "st.global.v4.b32 [%rd33], {%r34, %r35, %r36, %r37}")))))))
+
+  (def- cross-bwd-entry ((dt sym) (gate sym)) -> (list str)
+    (let* ((gated (not (eq gate 'none)))
+           (ps (if gated
+                 (list (cons 'ptr "dy") (cons 'ptr "x0") (cons 'ptr "z") (cons 'ptr "b")
+                       (cons 'ptr "g") (cons 'ptr "dz") (cons 'ptr "dx0") (cons 'ptr "dg")
+                       (cons 'ptr "db_part")
+                       (cons 'u32 "b_sz") (cons 'u32 "d_dim") (cons 'u32 "splits") (cons 'u32 "accum_dx0"))
+                 (list (cons 'ptr "dy") (cons 'ptr "x0") (cons 'ptr "z") (cons 'ptr "b")
+                       (cons 'ptr "dz") (cons 'ptr "dx0") (cons 'ptr "db_part")
+                       (cons 'u32 "b_sz") (cons 'u32 "d_dim") (cons 'u32 "splits") (cons 'u32 "accum_dx0"))))
+           (needs (if gated
+                    (list (cons "%rd20" (list "%r80" "%r81")) (cons "%rd21" (list "%r80" "%r81"))
+                          (cons "%rd22" (list "%r80" "%r81")) (cons "%rd23" (list "%r81"))
+                          (cons "%rd24" (list "%r80" "%r81")) (cons "%rd25" (list "%r80" "%r81"))
+                          (cons "%rd26" (list "%r80" "%r81")) (cons "%rd27" (list "%r80" "%r81"))
+                          (cons "%rd28" (list "%r82" "%r81")))
+                    (list (cons "%rd20" (list "%r80" "%r81")) (cons "%rd21" (list "%r80" "%r81"))
+                          (cons "%rd22" (list "%r80" "%r81")) (cons "%rd23" (list "%r81"))
+                          (cons "%rd24" (list "%r80" "%r81")) (cons "%rd25" (list "%r80" "%r81"))
+                          (cons "%rd26" (list "%r82" "%r81")))))
+           (dt-ptrs (if gated (list "%rd1" "%rd2" "%rd3" "%rd4" "%rd5" "%rd6" "%rd7" "%rd8")
+                      (list "%rd1" "%rd2" "%rd3" "%rd4" "%rd5" "%rd6")))
+           (dbp-rd (if gated "%rd9" "%rd7"))
+           (dz-rd (if gated "%rd6" "%rd5"))
+           (dx0-rd (if gated "%rd7" "%rd6"))
+           (all-ptrs (append dt-ptrs (list dbp-rd)))
+           (extra (list (list "setp.eq.u32 %p29, %r80, 0") (list "setp.eq.u32 %p29, %r81, 0")
+                        (list "setp.eq.u32 %p29, %r82, 0")
+                        (list "mov.u32 %r92, %nctaid.y" "setp.ne.u32 %p29, %r92, %r82")
+                        (list "setp.gt.u32 %p29, %r83, 1")
+                        (mr/elem-align-check dt-ptrs (dt-align-mask dt))
+                        (mr/elem-align-check (list dbp-rd) 3)))
+           (sh (if (eq dt 'f32) "2" "3")))
+      (mr/cat-lines
+        (list (mr/head (rc-cross-bwd-name dt gate) (mr/decl-params ps) 256 0)
+              (mr/load-params ps 1 80)
+              (rc-guard needs extra)
+              (emit-row-vec-check dt all-ptrs)
+              ;; 128-bit vectorized path: col_v = ctaid.x * 256 + tid.x < d_vec
+              (mr/map-ins (list (cat "shr.u32 %r8, %r81, " sh)
+                                "mov.u32 %r1, %ctaid.x" "mov.u32 %r2, %tid.x"
+                                "mad.lo.u32 %r3, %r1, 256, %r2"
+                                "setp.ge.u32 %p1, %r3, %r8" "@%p1 bra L_CB_DONE"))
+              ;; Load bias b[col_v] ONCE into registers
+              (mr/addr "%rd32" "%rd4" "%r3" 16)
+              (if (eq dt 'f32)
+                (list (mr/ins "ld.global.nc.v4.f32 {%f16, %f17, %f18, %f19}, [%rd32]"))
+                (list (mr/ins "ld.global.nc.v4.b32 {%r10, %r11, %r12, %r13}, [%rd32]")))
+              (mr/map-ins (list "mov.f32 %f20, 0f00000000" "mov.f32 %f21, 0f00000000"
+                                "mov.f32 %f22, 0f00000000" "mov.f32 %f23, 0f00000000"
+                                "mov.f32 %f24, 0f00000000" "mov.f32 %f25, 0f00000000"
+                                "mov.f32 %f26, 0f00000000" "mov.f32 %f27, 0f00000000"
+                                "mov.u32 %r5, %ctaid.y" "mov.u32 %r6, %r82"
+                                "setp.ne.u32 %p5, %r83, 0"))
+              (list "L_CBV_B:")
+              (mr/map-ins (list "setp.ge.u32 %p2, %r5, %r80" "@%p2 bra L_CBV_ST"
+                                "mad.lo.u32 %r7, %r5, %r8, %r3"))
+              (cross-bwd-vec-body dt gate dz-rd dx0-rd)
+              (mr/map-ins (list "add.u32 %r5, %r5, %r6" "bra L_CBV_B"))
+              (list "L_CBV_ST:")
+              ;; Store f32 partial bias sums db_part[ctaid.y, col_v * vw .. +vw-1]
+              (if (eq dt 'f32)
+                (mr/cat-lines
+                  (list (mr/map-ins (list "mov.u32 %r9, %ctaid.y" "mad.lo.u32 %r9, %r9, %r8, %r3"))
+                        (mr/addr "%rd33" dbp-rd "%r9" 16)
+                        (list (mr/ins "st.global.v4.f32 [%rd33], {%f20, %f21, %f22, %f23}")
+                              (mr/ins "bra L_CB_DONE"))))
+                (mr/cat-lines
+                  (list (mr/map-ins (list "mov.u32 %r9, %ctaid.y" "mad.lo.u32 %r9, %r9, %r8, %r3"
+                                          "shl.b32 %r9, %r9, 1"))
+                        (mr/addr "%rd33" dbp-rd "%r9" 16)
+                        (list (mr/ins "st.global.v4.f32 [%rd33], {%f20, %f21, %f22, %f23}"))
+                        (mr/map-ins (list "add.u32 %r9, %r9, 1"))
+                        (mr/addr "%rd33" dbp-rd "%r9" 16)
+                        (list (mr/ins "st.global.v4.f32 [%rd33], {%f24, %f25, %f26, %f27}")
+                              (mr/ins "bra L_CB_DONE")))))
+              ;; Scalar fallback (odd D or sub-16B-aligned buffer)
+              (list "L_SCALAR:")
+              (mr/map-ins (list "mov.u32 %r1, %ctaid.x" "mov.u32 %r2, %tid.x"
+                                "mad.lo.u32 %r3, %r1, 256, %r2"
+                                "setp.ge.u32 %p1, %r3, %r81" "@%p1 bra L_CB_DONE"))
+              (mr/ld-elem dt "%f3" "%rd4" "%r3")
+              (mr/map-ins (list "mov.f32 %f10, 0f00000000"
+                                "mov.u32 %r5, %ctaid.y" "mov.u32 %r6, %r82"
+                                "setp.ne.u32 %p5, %r83, 0"))
+              (list "L_CB_B:")
+              (mr/map-ins (list "setp.ge.u32 %p2, %r5, %r80" "@%p2 bra L_CB_ST"
+                                "mad.lo.u32 %r7, %r5, %r81, %r3"))
+              (mr/ld-elem dt "%f0" "%rd1" "%r7")
+              (mr/ld-elem dt "%f1" "%rd2" "%r7")
+              (mr/ld-elem dt "%f2" "%rd3" "%r7")
+              (if gated (mr/ld-elem dt "%f4" "%rd5" "%r7") nil)
+              (cross-bwd-lane gate "%f0" "%f1" "%f2" "%f3" "%f4" "%f6" "%f7" "%f8" "%f10")
+              (mr/st-elem dt dz-rd "%r7" "%f6")
+              (if gated (mr/st-elem dt "%rd8" "%r7" "%f8") nil)
+              (mr/map-ins (list "@!%p5 bra L_CB_NOACC"))
+              (mr/ld-elem dt "%f14" dx0-rd "%r7")
+              (mr/map-ins (list "add.rn.f32 %f7, %f7, %f14"))
+              (list "L_CB_NOACC:")
+              (mr/st-elem dt dx0-rd "%r7" "%f7")
+              (mr/map-ins (list "add.u32 %r5, %r5, %r6" "bra L_CB_B"))
+              (list "L_CB_ST:")
+              (mr/map-ins (list "mov.u32 %r8, %ctaid.y" "mad.lo.u32 %r9, %r8, %r81, %r3"))
+              (mr/st-elem 'f32 dbp-rd "%r9" "%f10")
+              (list "L_CB_DONE:" (mr/ins "ret") "}")))))
+
+  (def rc-cross-bwd-ptx-for ((arch str) (dt sym) (gate sym)) -> str
+    (let ((_a (mr/check-arch! "rc-cross-bwd-ptx-for" arch))
+          (_d (mr/check-dt! "rc-cross-bwd-ptx-for" dt))
+          (_g (check-gate! "rc-cross-bwd-ptx-for" gate)))
+      (mr/moe-ptx-module-for arch (list (cross-bwd-entry dt gate)))))
+
+  (def rc-cross-bwd-ptx ((dt sym) (gate sym)) -> str
+    (rc-cross-bwd-ptx-for "sm_80" dt gate))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 3: rc_colsum_s2_{f32,bf16,f16} -- Deterministic stage-2 reduction [S, D] f32 -> [D] dt
+  ;; ---------------------------------------------------------------------------
+
+  (def rc-colsum-s2-name ((dt sym)) -> str
+    (let ((_d (mr/check-dt! "rc-colsum-s2-name" dt)))
+      (cat "alien_rc_colsum_s2_" (str dt))))
+
+  (def rc-colsum-s2-grid ((d i64)) -> (list i64)
+    (list (mr/ceil-div d 256) 1 1))
+
+  (def- colsum-s2-entry ((dt sym)) -> (list str)
+    (let* ((ps (list (cons 'ptr "part") (cons 'ptr "out") (cons 'u32 "splits") (cons 'u32 "d_dim")))
+           (needs (list (cons "%rd20" (list "%r80" "%r81")) (cons "%rd21" (list "%r81"))))
+           (extra (list (list "setp.eq.u32 %p29, %r80, 0") (list "setp.eq.u32 %p29, %r81, 0")
+                        (list "mov.u32 %r92, %nctaid.y" "setp.ne.u32 %p29, %r92, 1")))
+           (align (list (mr/elem-align-check (list "%rd1") 3)
+                        (mr/elem-align-check (list "%rd2") (dt-align-mask dt)))))
+      (mr/cat-lines
+        (list (mr/head (rc-colsum-s2-name dt) (mr/decl-params ps) 256 0)
+              (mr/load-params ps 1 80)
+              (rc-guard needs (append extra align))
+              (mr/map-ins (list "mov.u32 %r1, %ctaid.x" "mov.u32 %r2, %tid.x"
+                                "mad.lo.u32 %r3, %r1, 256, %r2"
+                                "setp.ge.u32 %p1, %r3, %r81" "@%p1 bra L_CS_DONE"
+                                "mov.f32 %f0, 0f00000000" "mov.u32 %r4, 0"))
+              (list "L_CS_LOOP:")
+              (mr/map-ins (list "setp.ge.u32 %p2, %r4, %r80" "@%p2 bra L_CS_ST"
+                                "mad.lo.u32 %r5, %r4, %r81, %r3"))
+              (mr/ld-elem 'f32 "%f1" "%rd1" "%r5")
+              (mr/map-ins (list "add.rn.f32 %f0, %f0, %f1" "add.u32 %r4, %r4, 1" "bra L_CS_LOOP"))
+              (list "L_CS_ST:")
+              (mr/st-elem dt "%rd2" "%r3" "%f0")
+              (list "L_CS_DONE:" (mr/ins "ret") "}")))))
+
+  (def rc-colsum-s2-ptx-for ((arch str) (dt sym)) -> str
+    (let ((_a (mr/check-arch! "rc-colsum-s2-ptx-for" arch))
+          (_d (mr/check-dt! "rc-colsum-s2-ptx-for" dt)))
+      (mr/moe-ptx-module-for arch (list (colsum-s2-entry dt)))))
+
+  (def rc-colsum-s2-ptx ((dt sym)) -> str (rc-colsum-s2-ptx-for "sm_80" dt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Generic 1D Grid-Stride 128-Bit Vectorized + Scalar Fallback Kernel Builder
+  ;; Powers: rc_add2, rc_sq, rc_bfm_combine, rc_bfm_bwd_prep, rc_bfm_bwd_merge
+  ;; ---------------------------------------------------------------------------
+
+  (def- emit-1d-vec-check ((dt sym) (ptrs (list str))) -> (list str)
+    (let ((mask (if (eq dt 'f32) "3" "7")))
+      (mr/cat-lines
+        (list (mr/map-ins (list (cat "and.b32 %r90, %r80, " mask)
+                                "setp.ne.u32 %p10, %r90, 0"))
+              (mr/map-ins (mr/elem-align-or ptrs t))
+              (mr/map-ins (list "and.b64 %rd30, %rd30, 15"
+                                "setp.ne.u64 %p11, %rd30, 0"
+                                "or.pred %p10, %p10, %p11"
+                                "@%p10 bra L_SCALAR"))))))
+
+  ;; Loads 4 f32s (from base at v-idx*16) into %f0..3, or 8 halves into %r10..13.
+  (def- ld-v4 ((dt sym) (base str) (vidx str) (fregs (list str)) (rregs (list str))) -> (list str)
+    (append (mr/addr "%rd32" base vidx 16)
+            (if (eq dt 'f32)
+              (list (mr/ins (cat "ld.global.nc.v4.f32 {" (string-join fregs ", ") "}, [%rd32]")))
+              (list (mr/ins (cat "ld.global.nc.v4.b32 {" (string-join rregs ", ") "}, [%rd32]"))))))
+
+  (def- st-v4 ((dt sym) (base str) (vidx str) (fregs (list str)) (rregs (list str))) -> (list str)
+    (append (mr/addr "%rd33" base vidx 16)
+            (if (eq dt 'f32)
+              (list (mr/ins (cat "st.global.v4.f32 [%rd33], {" (string-join fregs ", ") "}")))
+              (list (mr/ins (cat "st.global.v4.b32 [%rd33], {" (string-join rregs ", ") "}"))))))
+
+  ;; Generates 1D vectorized (128-bit) + scalar fallback kernel body for elementwise ops.
+  ;; op-f32-1: (fn (i) -> lines) operates on %f{i} / %f{8+i} / %f{16+i} -> %f{24+i} [, %f{32+i}]
+  (def- mk-ptr-params ((pfx str) (i i64) (n i64)) -> (list any)
+    (if (fx>= i n) nil (cons (cons 'ptr (cat pfx (str i))) (mk-ptr-params pfx (fx+ i 1) n))))
+
+  (def- mk-1d-needs ((i i64) (n i64)) -> (list any)
+    (if (fx>= i n) nil (cons (cons (cat "%rd" (str (fx+ 20 i))) (list "%r80")) (mk-1d-needs (fx+ i 1) n))))
+
+  (def- elem1d-entry ((name str) (dt sym) (n-in i64) (n-out i64)
+                      (op-lane (fn (str str str str str) (list str)))) -> (list str)
+    (let* ((vw (if (eq dt 'f32) 4 8))
+           (in-ps (mk-ptr-params "in" 0 n-in))
+           (out-ps (mk-ptr-params "out" 0 n-out))
+           (ps (append in-ps (append out-ps (list (cons 'u32 "n")))))
+           (ntot (fx+ n-in n-out))
+           (needs (mk-1d-needs 0 ntot))
+           (ptrs (mr/for-n ntot (lambda ((i i64)) (list (cat "%rd" (str (fx+ 1 i)))))))
+           (extra (list (list "setp.eq.u32 %p29, %r80, 0")
+                        (list "mov.u32 %r92, %nctaid.y" "setp.ne.u32 %p29, %r92, 1")))
+           (out0-rd (cat "%rd" (str (fx+ n-in 1))))
+           (out1-rd (cat "%rd" (str (fx+ n-in 2))))
+           ;; F32 v4 body (4 lanes: %f0..3, %f8..11, %f16..19 -> %f24..27, %f32..35)
+           (f32-vec-body
+             (mr/cat-lines
+               (list
+                 (ld-v4 'f32 "%rd1" "%r3" '("%f0" "%f1" "%f2" "%f3") nil)
+                 (if (fx>= n-in 2) (ld-v4 'f32 "%rd2" "%r3" '("%f8" "%f9" "%f10" "%f11") nil) nil)
+                 (if (fx>= n-in 3) (ld-v4 'f32 "%rd3" "%r3" '("%f16" "%f17" "%f18" "%f19") nil) nil)
+                 (mr/for-n 4 (lambda ((i i64))
+                   (funcall op-lane (cat "%f" (str i)) (cat "%f" (str (fx+ 8 i)))
+                            (cat "%f" (str (fx+ 16 i))) (cat "%f" (str (fx+ 24 i)))
+                            (cat "%f" (str (fx+ 32 i))))))
+                 (st-v4 'f32 out0-rd "%r3" '("%f24" "%f25" "%f26" "%f27") nil)
+                 (if (fx>= n-out 2) (st-v4 'f32 out1-rd "%r3" '("%f32" "%f33" "%f34" "%f35") nil) nil))))
+           ;; 16-bit v4 body (4 pairs = 8 lanes: %r10..13, %r14..17, %r18..21 -> %r22..25, %r26..29)
+           (h16-vec-body
+             (mr/cat-lines
+               (list
+                 (ld-v4 dt "%rd1" "%r3" nil '("%r10" "%r11" "%r12" "%r13"))
+                 (if (fx>= n-in 2) (ld-v4 dt "%rd2" "%r3" nil '("%r14" "%r15" "%r16" "%r17")) nil)
+                 (if (fx>= n-in 3) (ld-v4 dt "%rd3" "%r3" nil '("%r18" "%r19" "%r20" "%r21")) nil)
+                 (mr/for-n 4 (lambda ((p i64))
+                   (mr/cat-lines
+                     (list
+                       (mr/unpack2 dt "%f0" "%f1" (cat "%r" (str (fx+ 10 p))))
+                       (if (fx>= n-in 2) (mr/unpack2 dt "%f2" "%f3" (cat "%r" (str (fx+ 14 p)))) nil)
+                       (if (fx>= n-in 3) (mr/unpack2 dt "%f4" "%f5" (cat "%r" (str (fx+ 18 p)))) nil)
+                       (funcall op-lane "%f0" "%f2" "%f4" "%f6" "%f8")
+                       (funcall op-lane "%f1" "%f3" "%f5" "%f7" "%f9")
+                       (mr/pack2 dt (cat "%r" (str (fx+ 22 p))) "%f6" "%f7")
+                       (if (fx>= n-out 2) (mr/pack2 dt (cat "%r" (str (fx+ 26 p))) "%f8" "%f9") nil)))))
+                 (st-v4 dt out0-rd "%r3" nil '("%r22" "%r23" "%r24" "%r25"))
+                 (if (fx>= n-out 2) (st-v4 dt out1-rd "%r3" nil '("%r26" "%r27" "%r28" "%r29")) nil)))))
+      (mr/cat-lines
+        (list (mr/head name (mr/decl-params ps) 256 0)
+              (mr/load-params ps 1 80)
+              (rc-guard needs (append extra (list (mr/elem-align-check ptrs (dt-align-mask dt)))))
+              (emit-1d-vec-check dt ptrs)
+              ;; Vectorized grid-stride loop (v-idx in 0 .. n/vw)
+              (mr/map-ins (list (cat "shr.u32 %r4, %r80, " (if (eq dt 'f32) "2" "3"))
+                                "mov.u32 %r1, %ctaid.x" "mov.u32 %r2, %tid.x"
+                                "mad.lo.u32 %r3, %r1, 256, %r2"
+                                "mov.u32 %r5, %nctaid.x" "mul.lo.u32 %r5, %r5, 256"))
+              (list "L_VL:")
+              (mr/map-ins (list "setp.ge.u32 %p1, %r3, %r4" "@%p1 bra L_DONE"))
+              (if (eq dt 'f32) f32-vec-body h16-vec-body)
+              (mr/map-ins (list "add.u32 %r3, %r3, %r5" "bra L_VL"))
+              ;; Scalar fallback grid-stride loop
+              (list "L_SCALAR:")
+              (mr/map-ins (list "mov.u32 %r1, %ctaid.x" "mov.u32 %r2, %tid.x"
+                                "mad.lo.u32 %r3, %r1, 256, %r2"
+                                "mov.u32 %r5, %nctaid.x" "mul.lo.u32 %r5, %r5, 256"))
+              (list "L_SL:")
+              (mr/map-ins (list "setp.ge.u32 %p1, %r3, %r80" "@%p1 bra L_DONE"))
+              (mr/ld-elem dt "%f0" "%rd1" "%r3")
+              (if (fx>= n-in 2) (mr/ld-elem dt "%f2" "%rd2" "%r3") nil)
+              (if (fx>= n-in 3) (mr/ld-elem dt "%f4" "%rd3" "%r3") nil)
+              (funcall op-lane "%f0" "%f2" "%f4" "%f6" "%f8")
+              (mr/st-elem dt out0-rd "%r3" "%f6")
+              (if (fx>= n-out 2) (mr/st-elem dt out1-rd "%r3" "%f8") nil)
+              (mr/map-ins (list "add.u32 %r3, %r3, %r5" "bra L_SL"))
+              (list "L_DONE:" (mr/ins "ret") "}")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernels 4-8: rc_add2, rc_sq, rc_bfm_combine, rc_bfm_bwd_prep, rc_bfm_bwd_merge
+  ;; ---------------------------------------------------------------------------
+
+  (def rc-add2-name ((dt sym)) -> str
+    (let ((_d (mr/check-dt! "rc-add2-name" dt))) (cat "alien_rc_add2_" (str dt))))
+
+  (def rc-add2-grid ((dt sym) (n i64)) -> (list i64)
+    (let ((_d (mr/check-dt! "rc-add2-grid" dt))) (list (cap-gx-1d n (mr/dt-vec-w dt)) 1 1)))
+
+  (def rc-add2-ptx-for ((arch str) (dt sym)) -> str
+    (let ((_a (mr/check-arch! "rc-add2-ptx-for" arch)) (_d (mr/check-dt! "rc-add2-ptx-for" dt)))
+      (mr/moe-ptx-module-for arch
+        (list (elem1d-entry (rc-add2-name dt) dt 2 1
+          (lambda ((a str) (b str) (_c str) (o0 str) (_o1 str))
+            (list (mr/ins (cat "add.rn.f32 " o0 ", " a ", " b)))))))))
+
+  (def rc-add2-ptx ((dt sym)) -> str (rc-add2-ptx-for "sm_80" dt))
+
+  (def rc-sq-name ((dt sym)) -> str
+    (let ((_d (mr/check-dt! "rc-sq-name" dt))) (cat "alien_rc_sq_" (str dt))))
+
+  (def rc-sq-grid ((dt sym) (n i64)) -> (list i64)
+    (let ((_d (mr/check-dt! "rc-sq-grid" dt))) (list (cap-gx-1d n (mr/dt-vec-w dt)) 1 1)))
+
+  (def rc-sq-ptx-for ((arch str) (dt sym)) -> str
+    (let ((_a (mr/check-arch! "rc-sq-ptx-for" arch)) (_d (mr/check-dt! "rc-sq-ptx-for" dt)))
+      (mr/moe-ptx-module-for arch
+        (list (elem1d-entry (rc-sq-name dt) dt 1 1
+          (lambda ((a str) (_b str) (_c str) (o0 str) (_o1 str))
+            (list (mr/ins (cat "mul.rn.f32 " o0 ", " a ", " a)))))))))
+
+  (def rc-sq-ptx ((dt sym)) -> str (rc-sq-ptx-for "sm_80" dt))
+
+  (def rc-bfm-combine-name ((dt sym)) -> str
+    (let ((_d (mr/check-dt! "rc-bfm-combine-name" dt))) (cat "alien_rc_bfm_combine_" (str dt))))
+
+  (def rc-bfm-combine-grid ((dt sym) (n i64)) -> (list i64)
+    (let ((_d (mr/check-dt! "rc-bfm-combine-grid" dt))) (list (cap-gx-1d n (mr/dt-vec-w dt)) 1 1)))
+
+  (def rc-bfm-combine-ptx-for ((arch str) (dt sym)) -> str
+    (let ((_a (mr/check-arch! "rc-bfm-combine-ptx-for" arch)) (_d (mr/check-dt! "rc-bfm-combine-ptx-for" dt)))
+      (mr/moe-ptx-module-for arch
+        (list (elem1d-entry (rc-bfm-combine-name dt) dt 2 1
+          (lambda ((xv str) (x2v2 str) (_c str) (o0 str) (_o1 str))
+            (mr/map-ins (list (cat "mul.rn.f32 %f40, " xv ", " xv)
+                              (cat "sub.rn.f32 %f40, %f40, " x2v2)
+                              (cat "mul.rn.f32 " o0 ", %f40, 0f3F000000")))))))))
+
+  (def rc-bfm-combine-ptx ((dt sym)) -> str (rc-bfm-combine-ptx-for "sm_80" dt))
+
+  (def rc-bfm-bwd-prep-name ((dt sym)) -> str
+    (let ((_d (mr/check-dt! "rc-bfm-bwd-prep-name" dt))) (cat "alien_rc_bfm_bwd_prep_" (str dt))))
+
+  (def rc-bfm-bwd-prep-grid ((dt sym) (n i64)) -> (list i64)
+    (let ((_d (mr/check-dt! "rc-bfm-bwd-prep-grid" dt))) (list (cap-gx-1d n (mr/dt-vec-w dt)) 1 1)))
+
+  (def rc-bfm-bwd-prep-ptx-for ((arch str) (dt sym)) -> str
+    (let ((_a (mr/check-arch! "rc-bfm-bwd-prep-ptx-for" arch)) (_d (mr/check-dt! "rc-bfm-bwd-prep-ptx-for" dt)))
+      (mr/moe-ptx-module-for arch
+        (list (elem1d-entry (rc-bfm-bwd-prep-name dt) dt 2 2
+          ;; in0=d_out, in1=xv -> out0=d_out*xv, out1=-0.5*d_out
+          (lambda ((dy str) (xv str) (_c str) (o0 str) (o1 str))
+            (mr/map-ins (list (cat "mul.rn.f32 " o0 ", " dy ", " xv)
+                              (cat "mul.rn.f32 " o1 ", " dy ", 0fBF000000")))))))))
+
+  (def rc-bfm-bwd-prep-ptx ((dt sym)) -> str (rc-bfm-bwd-prep-ptx-for "sm_80" dt))
+
+  (def rc-bfm-bwd-merge-name ((dt sym)) -> str
+    (let ((_d (mr/check-dt! "rc-bfm-bwd-merge-name" dt))) (cat "alien_rc_bfm_bwd_merge_" (str dt))))
+
+  (def rc-bfm-bwd-merge-grid ((dt sym) (n i64)) -> (list i64)
+    (let ((_d (mr/check-dt! "rc-bfm-bwd-merge-grid" dt))) (list (cap-gx-1d n (mr/dt-vec-w dt)) 1 1)))
+
+  (def rc-bfm-bwd-merge-ptx-for ((arch str) (dt sym)) -> str
+    (let ((_a (mr/check-arch! "rc-bfm-bwd-merge-ptx-for" arch)) (_d (mr/check-dt! "rc-bfm-bwd-merge-ptx-for" dt)))
+      (mr/moe-ptx-module-for arch
+        (list (elem1d-entry (rc-bfm-bwd-merge-name dt) dt 3 1
+          ;; in0=a, in1=x, in2=b -> out0 = a + 2.0 * x * b
+          (lambda ((a str) (x str) (b str) (o0 str) (_o1 str))
+            (mr/map-ins (list (cat "mul.rn.f32 %f40, " x ", " b)
+                              (cat "fma.rn.f32 " o0 ", %f40, 0f40000000, " a)))))))))
+
+  (def rc-bfm-bwd-merge-ptx ((dt sym)) -> str (rc-bfm-bwd-merge-ptx-for "sm_80" dt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Plan helpers, input/kernel manifests, and CUDA-Graph PLAN_CREATE builders
+  ;; ---------------------------------------------------------------------------
+
+  (def- u32a ((n i64)) -> str (cat "s:u32:" (str n)))
+  (def- rd ((dt sym) (r str)) -> str (cat "r:" (str dt) ":" r))
+  (def- wr ((dt sym) (r str)) -> str (cat "w:" (str dt) ":" r))
+
+  (def- pe-gemm ((p mr/Mpe) (a str) (b str) (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> mr/Mpe
+    (let ((tas (if ta "1" "0")) (tbs (if tb "1" "0")))
+      (if (and (fx= (fxmod n 8) 0) (fx= (fxmod k 8) 0))
+        (mr/pe-emit p (string-join (list "LT_GEMM" "none" a b "none" (str m) (str n) (str k) tas tbs) " "))
+        (mr/pe-emit p (string-join (list "GEMM" a b (str m) (str n) (str k) tas tbs) " ")))))
+
+  (def- (load-kspecs! !e) ((load-k (fn (str str i64) (pair sym any) !e)) (ks (list RcKSpec))
+                           (acc (map str i64))) -> (pair sym any) !e
+    (if (null ks) (cons 'ok acc)
+      (let* ((k (car ks)) (r (funcall load-k (rckspec-name k) (rckspec-ptx k) (rckspec-threads k))))
+        (if (eq (car r) 'err) r (load-kspecs! load-k (cdr ks) (put acc (rckspec-name k) (cdr r)))))))
+
+  (def rc-dcn-lr-layer-key ((l i64) (nm str)) -> str (cat "l" (str l) "_" nm))
+
+  (def- dcn-layer-keys-loop ((l i64) (nl i64) (gated bool) (acc (list str))) -> (list str)
+    (if (fx>= l nl) acc
+      (let ((ks (if gated
+                  (list (rc-dcn-lr-layer-key l "u") (rc-dcn-lr-layer-key l "v")
+                        (rc-dcn-lr-layer-key l "b") (rc-dcn-lr-layer-key l "g"))
+                  (list (rc-dcn-lr-layer-key l "u") (rc-dcn-lr-layer-key l "v")
+                        (rc-dcn-lr-layer-key l "b")))))
+        (dcn-layer-keys-loop (fx+ l 1) nl gated (append acc ks)))))
+
+  (def rc-dcn-lr-fwd-input-keys ((c RcDcnLrCfg)) -> (list str)
+    (let ((_ok (check-dcn-cfg! "rc-dcn-lr-fwd-input-keys" c)))
+      (cons "x0" (dcn-layer-keys-loop 0 (rcdcnlrcfg-layers c) (not (eq (rcdcnlrcfg-gate c) 'none)) nil))))
+
+  (def rc-dcn-lr-train-input-keys ((c RcDcnLrCfg)) -> (list str)
+    (append (rc-dcn-lr-fwd-input-keys c) (list "d_out")))
+
+  (def rc-dcn-lr-fwd-kernels-for ((arch str) (c RcDcnLrCfg)) -> (list RcKSpec)
+    (let ((_ok (check-dcn-cfg! "rc-dcn-lr-fwd-kernels-for" c))
+          (dt (rcdcnlrcfg-dt c)) (g (rcdcnlrcfg-gate c)))
+      (list (make-rckspec (rc-cross-fwd-name dt g) (rc-cross-fwd-ptx-for arch dt g) 256))))
+
+  (def rc-dcn-lr-train-kernels-for ((arch str) (c RcDcnLrCfg)) -> (list RcKSpec)
+    (let ((_ok (check-dcn-cfg! "rc-dcn-lr-train-kernels-for" c))
+          (dt (rcdcnlrcfg-dt c)) (g (rcdcnlrcfg-gate c)))
+      (list (make-rckspec (rc-cross-fwd-name dt g) (rc-cross-fwd-ptx-for arch dt g) 256)
+            (make-rckspec (rc-cross-bwd-name dt g) (rc-cross-bwd-ptx-for arch dt g) 256)
+            (make-rckspec (rc-colsum-s2-name dt) (rc-colsum-s2-ptx-for arch dt) 256)
+            (make-rckspec (rc-add2-name dt) (rc-add2-ptx-for arch dt) 256))))
+
+  (def- dcn-fwd-layers-loop ((p mr/Mpe) (c RcDcnLrCfg) (refs (map str str)) (kids (map str i64))
+                             (l i64) (nl i64) (x0-r str) (x-r str) (sv (map str str))) -> (pair mr/Mpe (map str str))
+    (if (fx>= l nl) (cons p (put sv "out" x-r))
+      (let* ((dt (rcdcnlrcfg-dt c)) (g (rcdcnlrcfg-gate c)) (gated (not (eq g 'none)))
+             (bb (rcdcnlrcfg-b-size c)) (dd (rcdcnlrcfg-d-dim c)) (rr (rcdcnlrcfg-rank c))
+             (u-r (mr/pe-ref-of "rc-plan" refs (rc-dcn-lr-layer-key l "u")))
+             (v-r (mr/pe-ref-of "rc-plan" refs (rc-dcn-lr-layer-key l "v")))
+             (b-r (mr/pe-ref-of "rc-plan" refs (rc-dcn-lr-layer-key l "b")))
+             (p1 (pe-gemm p x-r u-r bb rr dd nil nil))
+             (h-r (mr/pe-rref (mr/pe-last-reg p1)))
+             (p2 (pe-gemm p1 h-r v-r bb dd rr nil nil))
+             (z-r (mr/pe-rref (mr/pe-last-reg p2)))
+             (p3 (mr/pe-alloc p2 dt (fx* bb dd) nil))
+             (o-r (mr/pe-rref (mr/pe-last-reg p3)))
+             (kargs (if gated
+                      (list (rd dt x0-r) (rd dt z-r) (rd dt b-r) (rd dt x-r) (rd dt (mr/pe-ref-of "rc-plan" refs (rc-dcn-lr-layer-key l "g"))) (wr dt o-r) (u32a bb) (u32a dd))
+                      (list (rd dt x0-r) (rd dt z-r) (rd dt b-r) (rd dt x-r) (wr dt o-r) (u32a bb) (u32a dd))))
+             (p4 (mr/pe-klaunch "rc-plan" p3 kids (rc-cross-fwd-name dt g) (cross-fwd-grid-dt dt bb dd) 256 kargs))
+             (sv1 (put (put (put sv (rc-dcn-lr-layer-key l "x") x-r)
+                            (rc-dcn-lr-layer-key l "h") h-r)
+                       (rc-dcn-lr-layer-key l "z") z-r)))
+        (dcn-fwd-layers-loop p4 c refs kids (fx+ l 1) nl x0-r o-r sv1))))
+
+  (def rc-dcn-lr-fwd-plan-build ((c RcDcnLrCfg) (refs (map str str)) (kids (map str i64))) -> RcPlan
+    (let* ((_ok (check-dcn-cfg! "rc-dcn-lr-fwd-plan-build" c))
+           (x0-r (mr/pe-ref-of "rc-plan" refs "x0"))
+           (res (dcn-fwd-layers-loop (mr/make-mpe nil 0) c refs kids 0 (rcdcnlrcfg-layers c) x0-r x0-r (map)))
+           (p (car res)) (out-reg (fx- (mr/mpe-n p) 2)))
+      (make-rcplan (reverse (mr/mpe-rev p)) (list out-reg) (list "out") (put (map) "out" out-reg))))
+
+  (def- dcn-bwd-layers-loop ((p mr/Mpe) (c RcDcnLrCfg) (refs (map str str)) (kids (map str i64))
+                             (sv (map str str)) (l i64) (nl i64) (dy-r str) (dx0-r str) (dx0-init bool)
+                             (out-regs (list i64)) (out-names (list str)) (rmap (map str i64))) -> (list any)
+    (if (fx< l 0)
+      ;; Add final dy_0 into dx0_acc -> final dx0!
+      (let* ((dt (rcdcnlrcfg-dt c)) (bb (rcdcnlrcfg-b-size c)) (dd (rcdcnlrcfg-d-dim c))
+             (p1 (mr/pe-alloc p dt (fx* bb dd) nil))
+             (dx-fin (mr/pe-last-reg p1))
+             (p2 (mr/pe-klaunch "rc-plan" p1 kids (rc-add2-name dt) (rc-add2-grid dt (fx* bb dd)) 256
+                                (list (rd dt dy-r) (rd dt dx0-r) (wr dt (mr/pe-rref dx-fin)) (u32a (fx* bb dd))))))
+        (list p2 (cons dx-fin out-regs) (cons "dx0" out-names) (put rmap "dx0" dx-fin)))
+      (let* ((dt (rcdcnlrcfg-dt c)) (g (rcdcnlrcfg-gate c)) (gated (not (eq g 'none)))
+             (bb (rcdcnlrcfg-b-size c)) (dd (rcdcnlrcfg-d-dim c)) (rr (rcdcnlrcfg-rank c))
+             (sp (rc-num-splits bb))
+             (x0-r (mr/pe-ref-of "rc-plan" refs "x0"))
+             (xl-r (get sv (rc-dcn-lr-layer-key l "x")))
+             (hl-r (get sv (rc-dcn-lr-layer-key l "h")))
+             (zl-r (get sv (rc-dcn-lr-layer-key l "z")))
+             (u-r (mr/pe-ref-of "rc-plan" refs (rc-dcn-lr-layer-key l "u")))
+             (v-r (mr/pe-ref-of "rc-plan" refs (rc-dcn-lr-layer-key l "v")))
+             (b-r (mr/pe-ref-of "rc-plan" refs (rc-dcn-lr-layer-key l "b")))
+             (p1 (mr/pe-alloc p dt (fx* bb dd) nil))
+             (dz-r (mr/pe-rref (mr/pe-last-reg p1)))
+             (p2 (mr/pe-alloc p1 'f32 (fx* sp dd) nil))
+             (dbp-r (mr/pe-rref (mr/pe-last-reg p2)))
+             (p3 (if gated (mr/pe-alloc p2 dt (fx* bb dd) nil) p2))
+             (dg-reg (if gated (mr/pe-last-reg p3) -1))
+             (kargs (if gated
+                      (list (rd dt dy-r) (rd dt x0-r) (rd dt zl-r) (rd dt b-r) (rd dt (mr/pe-ref-of "rc-plan" refs (rc-dcn-lr-layer-key l "g"))) (wr dt dz-r) (wr dt dx0-r) (wr dt (mr/pe-rref dg-reg)) (wr 'f32 dbp-r) (u32a bb) (u32a dd) (u32a sp) (u32a (if dx0-init 1 0)))
+                      (list (rd dt dy-r) (rd dt x0-r) (rd dt zl-r) (rd dt b-r) (wr dt dz-r) (wr dt dx0-r) (wr 'f32 dbp-r) (u32a bb) (u32a dd) (u32a sp) (u32a (if dx0-init 1 0)))))
+             (p4 (mr/pe-klaunch "rc-plan" p3 kids (rc-cross-bwd-name dt g) (cross-bwd-grid-dt dt bb dd) 256 kargs))
+             (p5 (mr/pe-alloc p4 dt dd nil))
+             (db-reg (mr/pe-last-reg p5))
+             (p6 (mr/pe-klaunch "rc-plan" p5 kids (rc-colsum-s2-name dt) (rc-colsum-s2-grid dd) 256
+                                (list (rd 'f32 dbp-r) (wr dt (mr/pe-rref db-reg)) (u32a sp) (u32a dd))))
+             ;; dV = h_l^T @ dz [R, D], dh = dz @ V^T [B, R], dU = x_l^T @ dh [D, R], dx_br = dh @ U^T [B, D]
+             (p7 (pe-gemm p6 hl-r dz-r rr dd bb t nil))
+             (dv-reg (mr/pe-last-reg p7))
+             (p8 (pe-gemm p7 dz-r v-r bb rr dd nil t))
+             (dh-r (mr/pe-rref (mr/pe-last-reg p8)))
+             (p9 (pe-gemm p8 xl-r dh-r dd rr bb t nil))
+             (du-reg (mr/pe-last-reg p9))
+             (p10 (pe-gemm p9 dh-r u-r bb dd rr nil t))
+             (dxb-r (mr/pe-rref (mr/pe-last-reg p10)))
+             ;; dy_prev = dy + dx_br (for l > 0; for l == 0 pass dy_prev to final add into dx0!)
+             (p11 (mr/pe-alloc p10 dt (fx* bb dd) nil))
+             (dyn-r (mr/pe-rref (mr/pe-last-reg p11)))
+             (p12 (mr/pe-klaunch "rc-plan" p11 kids (rc-add2-name dt) (rc-add2-grid dt (fx* bb dd)) 256
+                                 (list (rd dt dy-r) (rd dt dxb-r) (wr dt dyn-r) (u32a (fx* bb dd)))))
+             (ku (rc-dcn-lr-layer-key l "du")) (kv (rc-dcn-lr-layer-key l "dv"))
+             (kb (rc-dcn-lr-layer-key l "db")) (kg (rc-dcn-lr-layer-key l "dg"))
+             (or1 (if gated (append (list du-reg dv-reg db-reg dg-reg) out-regs)
+                    (append (list du-reg dv-reg db-reg) out-regs)))
+             (on1 (if gated (append (list ku kv kb kg) out-names)
+                    (append (list ku kv kb) out-names)))
+             (rm1 (put (put (put rmap ku du-reg) kv dv-reg) kb db-reg))
+             (rm2 (if gated (put rm1 kg dg-reg) rm1)))
+        (dcn-bwd-layers-loop p12 c refs kids sv (fx- l 1) nl dyn-r dx0-r t or1 on1 rm2))))
+
+  (def rc-dcn-lr-train-plan-build ((c RcDcnLrCfg) (refs (map str str)) (kids (map str i64))) -> RcPlan
+    (let* ((_ok (check-dcn-cfg! "rc-dcn-lr-train-plan-build" c))
+           (dt (rcdcnlrcfg-dt c)) (bb (rcdcnlrcfg-b-size c)) (dd (rcdcnlrcfg-d-dim c))
+           (nl (rcdcnlrcfg-layers c))
+           (x0-r (mr/pe-ref-of "rc-plan" refs "x0"))
+           (dy-r (mr/pe-ref-of "rc-plan" refs "d_out"))
+           (fres (dcn-fwd-layers-loop (mr/make-mpe nil 0) c refs kids 0 nl x0-r x0-r (map)))
+           (pf (car fres)) (sv (cdr fres))
+           (out-reg (fx- (mr/mpe-n pf) 2))
+           (pa (mr/pe-alloc pf dt (fx* bb dd) nil))
+           (dx0-r (mr/pe-rref (mr/pe-last-reg pa)))
+           (bres (dcn-bwd-layers-loop pa c refs kids sv (fx- nl 1) nl dy-r dx0-r nil nil nil (map)))
+           (pb (car bres))
+           (oregs (cons out-reg (at bres 1)))
+           (onames (cons "out" (at bres 2)))
+           (rmap (put (at bres 3) "out" out-reg)))
+      (make-rcplan (reverse (mr/mpe-rev pb)) oregs onames rmap)))
+
+  (def (rc-dcn-lr-fwd-plan-compile! !e)
+    ((load-k (fn (str str i64) (pair sym any) !e))
+     (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
+     (c RcDcnLrCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
+    (let ((kr (load-kspecs! load-k (rc-dcn-lr-fwd-kernels-for "sm_80" c) (map))))
+      (if (eq (car kr) 'err) kr
+        (let* ((kids (cdr kr)) (pl (rc-dcn-lr-fwd-plan-build c refs kids))
+               (pr (funcall plan-c n-ins (rcplan-out-regs pl) (rcplan-lines pl))))
+          (if (eq (car pr) 'err) pr (cons 'ok (make-rchandle (cdr pr) pl kids)))))))
+
+  (def (rc-dcn-lr-train-plan-compile! !e)
+    ((load-k (fn (str str i64) (pair sym any) !e))
+     (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
+     (c RcDcnLrCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
+    (let ((kr (load-kspecs! load-k (rc-dcn-lr-train-kernels-for "sm_80" c) (map))))
+      (if (eq (car kr) 'err) kr
+        (let* ((kids (cdr kr)) (pl (rc-dcn-lr-train-plan-build c refs kids))
+               (pr (funcall plan-c n-ins (rcplan-out-regs pl) (rcplan-lines pl))))
+          (if (eq (car pr) 'err) pr (cons 'ok (make-rchandle (cdr pr) pl kids)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Dense Bilinear-FM CUDA-Graph Plans (Forward & Training Fwd+Bwd)
+  ;; ---------------------------------------------------------------------------
+
+  (def rc-bfm-fwd-input-keys () -> (list str) (list "x" "v"))
+  (def rc-bfm-train-input-keys () -> (list str) (list "x" "v" "d_out"))
+
+  (def rc-bfm-fwd-kernels-for ((arch str) (c RcBfmCfg)) -> (list RcKSpec)
+    (let ((_ok (check-bfm-cfg! "rc-bfm-fwd-kernels-for" c)) (dt (rcbfmcfg-dt c)))
+      (list (make-rckspec (rc-sq-name dt) (rc-sq-ptx-for arch dt) 256)
+            (make-rckspec (rc-bfm-combine-name dt) (rc-bfm-combine-ptx-for arch dt) 256))))
+
+  (def rc-bfm-train-kernels-for ((arch str) (c RcBfmCfg)) -> (list RcKSpec)
+    (let ((_ok (check-bfm-cfg! "rc-bfm-train-kernels-for" c)) (dt (rcbfmcfg-dt c)))
+      (list (make-rckspec (rc-sq-name dt) (rc-sq-ptx-for arch dt) 256)
+            (make-rckspec (rc-bfm-combine-name dt) (rc-bfm-combine-ptx-for arch dt) 256)
+            (make-rckspec (rc-bfm-bwd-prep-name dt) (rc-bfm-bwd-prep-ptx-for arch dt) 256)
+            (make-rckspec (rc-bfm-bwd-merge-name dt) (rc-bfm-bwd-merge-ptx-for arch dt) 256))))
+
+  (def rc-bfm-fwd-plan-build ((c RcBfmCfg) (refs (map str str)) (kids (map str i64))) -> RcPlan
+    (let* ((_ok (check-bfm-cfg! "rc-bfm-fwd-plan-build" c))
+           (dt (rcbfmcfg-dt c)) (bb (rcbfmcfg-b-size c)) (dd (rcbfmcfg-d-dim c)) (rr (rcbfmcfg-rank c))
+           (x-r (mr/pe-ref-of "rc-plan" refs "x")) (v-r (mr/pe-ref-of "rc-plan" refs "v"))
+           (p0 (mr/make-mpe nil 0))
+           (p1 (pe-gemm p0 x-r v-r bb rr dd nil nil))
+           (xv-r (mr/pe-rref (mr/pe-last-reg p1)))
+           (p2 (mr/pe-alloc p1 dt (fx* bb dd) nil))
+           (x2-r (mr/pe-rref (mr/pe-last-reg p2)))
+           (p3 (mr/pe-klaunch "rc-plan" p2 kids (rc-sq-name dt) (rc-sq-grid dt (fx* bb dd)) 256 (list (rd dt x-r) (wr dt x2-r) (u32a (fx* bb dd)))))
+           (p4 (mr/pe-alloc p3 dt (fx* dd rr) nil))
+           (v2-r (mr/pe-rref (mr/pe-last-reg p4)))
+           (p5 (mr/pe-klaunch "rc-plan" p4 kids (rc-sq-name dt) (rc-sq-grid dt (fx* dd rr)) 256 (list (rd dt v-r) (wr dt v2-r) (u32a (fx* dd rr)))))
+           (p6 (pe-gemm p5 x2-r v2-r bb rr dd nil nil))
+           (x2v2-r (mr/pe-rref (mr/pe-last-reg p6)))
+           (p7 (mr/pe-alloc p6 dt (fx* bb rr) nil))
+           (out-reg (mr/pe-last-reg p7))
+           (p8 (mr/pe-klaunch "rc-plan" p7 kids (rc-bfm-combine-name dt) (rc-bfm-combine-grid dt (fx* bb rr)) 256
+                              (list (rd dt xv-r) (rd dt x2v2-r) (wr dt (mr/pe-rref out-reg)) (u32a (fx* bb rr))))))
+      (make-rcplan (reverse (mr/mpe-rev p8)) (list out-reg) (list "out") (put (map) "out" out-reg))))
+
+  (def rc-bfm-train-plan-build ((c RcBfmCfg) (refs (map str str)) (kids (map str i64))) -> RcPlan
+    (let* ((_ok (check-bfm-cfg! "rc-bfm-train-plan-build" c))
+           (dt (rcbfmcfg-dt c)) (bb (rcbfmcfg-b-size c)) (dd (rcbfmcfg-d-dim c)) (rr (rcbfmcfg-rank c))
+           (x-r (mr/pe-ref-of "rc-plan" refs "x")) (v-r (mr/pe-ref-of "rc-plan" refs "v")) (dy-r (mr/pe-ref-of "rc-plan" refs "d_out"))
+           (p0 (mr/make-mpe nil 0))
+           ;; Forward
+           (p1 (pe-gemm p0 x-r v-r bb rr dd nil nil))
+           (xv-r (mr/pe-rref (mr/pe-last-reg p1)))
+           (p2 (mr/pe-alloc p1 dt (fx* bb dd) nil))
+           (x2-r (mr/pe-rref (mr/pe-last-reg p2)))
+           (p3 (mr/pe-klaunch "rc-plan" p2 kids (rc-sq-name dt) (rc-sq-grid dt (fx* bb dd)) 256 (list (rd dt x-r) (wr dt x2-r) (u32a (fx* bb dd)))))
+           (p4 (mr/pe-alloc p3 dt (fx* dd rr) nil))
+           (v2-r (mr/pe-rref (mr/pe-last-reg p4)))
+           (p5 (mr/pe-klaunch "rc-plan" p4 kids (rc-sq-name dt) (rc-sq-grid dt (fx* dd rr)) 256 (list (rd dt v-r) (wr dt v2-r) (u32a (fx* dd rr)))))
+           (p6 (pe-gemm p5 x2-r v2-r bb rr dd nil nil))
+           (x2v2-r (mr/pe-rref (mr/pe-last-reg p6)))
+           (p7 (mr/pe-alloc p6 dt (fx* bb rr) nil))
+           (out-reg (mr/pe-last-reg p7))
+           (p8 (mr/pe-klaunch "rc-plan" p7 kids (rc-bfm-combine-name dt) (rc-bfm-combine-grid dt (fx* bb rr)) 256
+                              (list (rd dt xv-r) (rd dt x2v2-r) (wr dt (mr/pe-rref out-reg)) (u32a (fx* bb rr)))))
+           ;; Fused Backward: [d_xv, d_x2v2] = prep(d_out, xv)
+           (p9 (mr/pe-alloc p8 dt (fx* bb rr) nil))
+           (dxv-r (mr/pe-rref (mr/pe-last-reg p9)))
+           (p10 (mr/pe-alloc p9 dt (fx* bb rr) nil))
+           (ds2-r (mr/pe-rref (mr/pe-last-reg p10)))
+           (p11 (mr/pe-klaunch "rc-plan" p10 kids (rc-bfm-bwd-prep-name dt) (rc-bfm-bwd-prep-grid dt (fx* bb rr)) 256
+                               (list (rd dt dy-r) (rd dt xv-r) (wr dt dxv-r) (wr dt ds2-r) (u32a (fx* bb rr)))))
+           ;; dX = merge(d_xv @ V^T, X, d_x2v2 @ (V^2)^T)
+           (p12 (pe-gemm p11 dxv-r v-r bb dd rr nil t))
+           (xa-r (mr/pe-rref (mr/pe-last-reg p12)))
+           (p13 (pe-gemm p12 ds2-r v2-r bb dd rr nil t))
+           (xb-r (mr/pe-rref (mr/pe-last-reg p13)))
+           (p14 (mr/pe-alloc p13 dt (fx* bb dd) nil))
+           (dx-reg (mr/pe-last-reg p14))
+           (p15 (mr/pe-klaunch "rc-plan" p14 kids (rc-bfm-bwd-merge-name dt) (rc-bfm-bwd-merge-grid dt (fx* bb dd)) 256
+                               (list (rd dt xa-r) (rd dt x-r) (rd dt xb-r) (wr dt (mr/pe-rref dx-reg)) (u32a (fx* bb dd)))))
+           ;; dV = merge(X^T @ d_xv, V, (X^2)^T @ d_x2v2)
+           (p16 (pe-gemm p15 x-r dxv-r dd rr bb t nil))
+           (va-r (mr/pe-rref (mr/pe-last-reg p16)))
+           (p17 (pe-gemm p16 x2-r ds2-r dd rr bb t nil))
+           (vb-r (mr/pe-rref (mr/pe-last-reg p17)))
+           (p18 (mr/pe-alloc p17 dt (fx* dd rr) nil))
+           (dv-reg (mr/pe-last-reg p18))
+           (p19 (mr/pe-klaunch "rc-plan" p18 kids (rc-bfm-bwd-merge-name dt) (rc-bfm-bwd-merge-grid dt (fx* dd rr)) 256
+                               (list (rd dt va-r) (rd dt v-r) (rd dt vb-r) (wr dt (mr/pe-rref dv-reg)) (u32a (fx* dd rr)))))
+           (rm (put (put (put (map) "out" out-reg) "dx" dx-reg) "dv" dv-reg)))
+      (make-rcplan (reverse (mr/mpe-rev p19)) (list out-reg dx-reg dv-reg) (list "out" "dx" "dv") rm)))
+
+  (def (rc-bfm-fwd-plan-compile! !e)
+    ((load-k (fn (str str i64) (pair sym any) !e))
+     (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
+     (c RcBfmCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
+    (let ((kr (load-kspecs! load-k (rc-bfm-fwd-kernels-for "sm_80" c) (map))))
+      (if (eq (car kr) 'err) kr
+        (let* ((kids (cdr kr)) (pl (rc-bfm-fwd-plan-build c refs kids))
+               (pr (funcall plan-c n-ins (rcplan-out-regs pl) (rcplan-lines pl))))
+          (if (eq (car pr) 'err) pr (cons 'ok (make-rchandle (cdr pr) pl kids)))))))
+
+  (def (rc-bfm-train-plan-compile! !e)
+    ((load-k (fn (str str i64) (pair sym any) !e))
+     (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
+     (c RcBfmCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
+    (let ((kr (load-kspecs! load-k (rc-bfm-train-kernels-for "sm_80" c) (map))))
+      (if (eq (car kr) 'err) kr
+        (let* ((kids (cdr kr)) (pl (rc-bfm-train-plan-build c refs kids))
+               (pr (funcall plan-c n-ins (rcplan-out-regs pl) (rcplan-lines pl))))
+          (if (eq (car pr) 'err) pr (cons 'ok (make-rchandle (cdr pr) pl kids)))))))
+
+  (def (rc-plan-run! !e)
+    ((run-p (fn (i64 (list i64) (list i64)) (pair sym any) !e)) (h RcHandle)
+     (in-hs (list i64)) (out-hs (list i64))) -> (pair sym any) !e
+    (funcall run-p (rchandle-pid h) in-hs out-hs))
+
+  (def (rc-plan-free! !e)
+    ((free-p (fn (i64) (pair sym any) !e)) (h RcHandle)) -> (pair sym any) !e
+    (funcall free-p (rchandle-pid h)))
+
+  (def- rc-gates-kernels ((arch str) (dt sym) (gs (list sym))) -> (list RcKSpec)
+    (if (null gs) nil
+      (let ((g (car gs)))
+        (cons (make-rckspec (rc-cross-fwd-name dt g) (rc-cross-fwd-ptx-for arch dt g) 256)
+              (cons (make-rckspec (rc-cross-bwd-name dt g) (rc-cross-bwd-ptx-for arch dt g) 256)
+                    (rc-gates-kernels arch dt (cdr gs)))))))
+
+  (def- rc-dts-kernels ((arch str) (dts (list sym))) -> (list RcKSpec)
+    (if (null dts) nil
+      (let ((dt (car dts)))
+        (append
+          (rc-gates-kernels arch dt '(none sigmoid silu))
+          (append
+            (list (make-rckspec (rc-colsum-s2-name dt) (rc-colsum-s2-ptx-for arch dt) 256)
+                  (make-rckspec (rc-add2-name dt) (rc-add2-ptx-for arch dt) 256)
+                  (make-rckspec (rc-sq-name dt) (rc-sq-ptx-for arch dt) 256)
+                  (make-rckspec (rc-bfm-combine-name dt) (rc-bfm-combine-ptx-for arch dt) 256)
+                  (make-rckspec (rc-bfm-bwd-prep-name dt) (rc-bfm-bwd-prep-ptx-for arch dt) 256)
+                  (make-rckspec (rc-bfm-bwd-merge-name dt) (rc-bfm-bwd-merge-ptx-for arch dt) 256))
+            (rc-dts-kernels arch (cdr dts)))))))
+
+  ;; Full 36-kernel inventory (3 dtypes x 12 entry points) for multi-arch ptxas verification.
+  (def rc-all-kernels-for ((arch str)) -> (list RcKSpec)
+    (rc-dts-kernels arch '(f32 bf16 f16))))
