@@ -36,47 +36,214 @@ This document is the self-contained scoping package for an **independent third-p
 
 Runtime evidence below comes from a baseline `VERIFY_CRYPTO_STRICT=1 make verify-crypto` run on x86-64 with Lean 4.36.0, OpenSSL 3.5.9 and `qemu-aarch64`. The current proof inventory is in [Section 4](#4-lean-4-proof-inventory-extraction-vs-reference-model).
 
-| Evidence | Measured value | Source |
-|---|---|---|
-| Lean 4.36.0 proof gate | `AlienPrelude.lean` + **26** crypto files, **1,328** deduplicated public theorems (101 prelude + 1,227 crypto domain theorems); 0 `sorry` / `axiom` / `opaque` / `native_decide` / `macro`, `-DwarningAsError=true`, all public theorems axiom-audited | [Section 4](#4-lean-4-proof-inventory-extraction-vs-reference-model), [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln) |
-| Extraction drift checks | `AlienPrelude` + all 9 bridges re-extracted on every gate run; 6/6 live drift checks; 5/5 negative checks (hand-edited Field25519, ML-DSA, P-256, ChaCha20/GHASH and TLS/QUIC bridges must be rejected) | `check-mldsa-extraction.aln`, `check-p256-extraction.aln`, `check-crypto-extraction.aln`, `check-aes-poly-extraction.aln`, `check-chacha-ghash-extraction.aln`, `check-tls-quic-extraction.aln` |
-| OpenSSL 3.5.9 differential checks | **86,437**, 0 mismatches (41,484 classical + runtime AEAD: 28,080 classical runs, 13,302 runtime AEAD in 6 modes, 102 direct ChaCha20-Poly1305 leaf; 42,452 SHA-3 / ML-KEM / hybrids; 1,080 ML-DSA of which 945 are OpenSSL checks; 96 JWKS/JWS; 485 RFC 9180 HPKE / X-Wing; 840 RFC 8452 AES-256-GCM-SIV) | [`tests/crypto/diff_*.py`](../tests/crypto/) |
-| HW AEAD v2 OpenSSL sweep | 1,289 lengths in `0..16384`, 6 sweeps (6,773 digest comparisons) across hardware, `ALIEN_NO_HW_AEAD=2` (4-block AES-NI), `ALIEN_NO_HW_AEAD=1` and AArch64, plus the Windows x64 / Apple arm64 leaf-linkage audit; 17/17 checks | [`tests/crypto/hw_aead_v2_driver.aln`](../tests/crypto/hw_aead_v2_driver.aln) |
-| Live protocol interop | ML-DSA-44/65/87 X.509 with OpenSSL, TLS 1.3 and QUIC `X25519MLKEM768` with OpenSSL `s_server` / `s_client` on x86-64 and AArch64; QUIC at TLS parity for `TLS_AES_256_GCM_SHA384` and ML-DSA-44/65/87 certificates (`t64`: 111 offline vectors, 11 `SecretBuf` vault checks, 7 live handshakes of which 6 PQ, 2 OpenSSL PQ and 2 OpenSSL AES-256-GCM-SHA384 interop runs, 1 `ALIEN_NO_HW_AEAD=1` child) | `pqc_x509_ssh_test.aln`, `t63_acr_tls_aes256_mldsa_pq.aln`, `t64_acr_quic_pq_hw_aead.aln` |
-| CT-taint verifier | **741** checks in `ct_taint_test.aln` (AIR-L Level A + post-RA MIR Level B on **x86-64 and AArch64** at `-O1` and `-O2`, field-sensitive struct taint, **zero pinned findings**) + **49** user-facing diagnostic & `;; ct-check:` docblock checks + **53** `crypto_safe` static misuse/CT checks | [`tests/crypto/ct_taint_test.aln`](../tests/crypto/ct_taint_test.aln), [`user_ct_ergonomics_test.aln`](../tests/crypto/user_ct_ergonomics_test.aln), [`crypto_safe_static_test.aln`](../tests/crypto/crypto_safe_static_test.aln) |
-| Machine-code CT leaf audit | **129** end-to-end leaf checks across x86-64 (VAES, AVX-512, AVX2, BMI2/ADX ECC, SHA-NI) and AArch64 (AESE/PMULL, NEON, SHA-2/SHA-3) plus **71/71** decoder and taint unit tests | [`tests/crypto/ct_leaf_audit_test.aln`](../tests/crypto/ct_leaf_audit_test.aln), `alien-ir-verify --ct-leaf` |
-| Hostile-input CVE fuzzer & repo footgun audit | **190** CVE-class parser/verifier checks + **2,800** deterministic fuzz mutations (1,600 asserted + 1,200 crash-only) across `-O1`/`-O2`/GC64K; repo-wide static crypto footgun linter + **26** pure `--caps none --strict-types` crypto modules + Web Live import-size budget (`705,088 <= 819,200 B`) | [`adversarial_cve_suite.aln`](../tests/crypto/adversarial_cve_suite.aln), [`crypto_footgun_audit.aln`](../tests/crypto/crypto_footgun_audit.aln) |
-| Statistical timing | `dudect` Welch t-test harnesses (7 CT rows + gated non-CT positive control; 7 linked native experiments + early-exit control) | [`ct_dudect_harness.aln`](../tests/crypto/ct_dudect_harness.aln), [`ct_dudect_linked.aln`](../tests/crypto/ct_dudect_linked.aln) |
-| Adversarial vectors | **946** Wycheproof-derived assertions over every classical primitive (AES-128/256-GCM, ChaCha20-Poly1305, X25519, Ed25519, ECDSA P-256, RSA PKCS#1 v1.5 / PSS, HMAC, HKDF, PBKDF2) and **271** ACVP-style FIPS 203 / 204 known-answer and edge assertions (ML-KEM-768/1024, ML-DSA-44/65/87), every expected value pinned against OpenSSL 3.5.9, at `-O1`/`-O2`/GC64K and AArch64 (all 946 + 271 pass); plus the earlier curated set. Vectors are generated locally in the upstream Wycheproof and ACVP test-group taxonomy (**not** an import of the upstream JSON files and **not** an ACVP certificate) | [`wycheproof_corpus_test.aln`](../tests/crypto/wycheproof_corpus_test.aln), [`acvp_pqc_kat_test.aln`](../tests/crypto/acvp_pqc_kat_test.aln), [`wycheproof_acvp_test.aln`](../tests/crypto/wycheproof_acvp_test.aln) |
+- **Lean 4.36.0 proof gate:**
+  - **Measured value:** `AlienPrelude.lean` + **26** crypto files, **1,328** deduplicated public theorems (101 prelude + 1,227 crypto domain theorems); 0 `sorry` / `axiom` / `opaque` / `native_decide` / `macro`, `-DwarningAsError=true`, all public theorems axiom-audited
+  - **Source:** [Section 4](#4-lean-4-proof-inventory-extraction-vs-reference-model), [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln)
+- **Extraction drift checks:**
+  - **Measured value:** `AlienPrelude` + all 9 bridges re-extracted on every gate run; 6/6 live drift checks; 5/5 negative checks (hand-edited Field25519, ML-DSA, P-256, ChaCha20/GHASH and TLS/QUIC bridges must be rejected)
+  - **Source:** `check-mldsa-extraction.aln`, `check-p256-extraction.aln`, `check-crypto-extraction.aln`, `check-aes-poly-extraction.aln`, `check-chacha-ghash-extraction.aln`, `check-tls-quic-extraction.aln`
+- **OpenSSL 3.5.9 differential checks:**
+  - **Measured value:** **86,437**, 0 mismatches (41,484 classical + runtime AEAD: 28,080 classical runs, 13,302 runtime AEAD in 6 modes, 102 direct ChaCha20-Poly1305 leaf; 42,452 SHA-3 / ML-KEM / hybrids; 1,080 ML-DSA of which 945 are OpenSSL checks; 96 JWKS/JWS; 485 RFC 9180 HPKE / X-Wing; 840 RFC 8452 AES-256-GCM-SIV)
+  - **Source:** [`tests/crypto/diff_*.py`](../tests/crypto/)
+- **HW AEAD v2 OpenSSL sweep:**
+  - **Measured value:** 1,289 lengths in `0..16384`, 6 sweeps (6,773 digest comparisons) across hardware, `ALIEN_NO_HW_AEAD=2` (4-block AES-NI), `ALIEN_NO_HW_AEAD=1` and AArch64, plus the Windows x64 / Apple arm64 leaf-linkage audit; 17/17 checks
+  - **Source:** [`tests/crypto/hw_aead_v2_driver.aln`](../tests/crypto/hw_aead_v2_driver.aln)
+- **Live protocol interop:**
+  - **Measured value:** ML-DSA-44/65/87 X.509 with OpenSSL, TLS 1.3 and QUIC `X25519MLKEM768` with OpenSSL `s_server` / `s_client` on x86-64 and AArch64; QUIC at TLS parity for `TLS_AES_256_GCM_SHA384` and ML-DSA-44/65/87 certificates (`t64`: 111 offline vectors, 11 `SecretBuf` vault checks, 7 live handshakes of which 6 PQ, 2 OpenSSL PQ and 2 OpenSSL AES-256-GCM-SHA384 interop runs, 1 `ALIEN_NO_HW_AEAD=1` child)
+  - **Source:** `pqc_x509_ssh_test.aln`, `t63_acr_tls_aes256_mldsa_pq.aln`, `t64_acr_quic_pq_hw_aead.aln`
+- **CT-taint verifier:**
+  - **Measured value:** **741** checks in `ct_taint_test.aln` (AIR-L Level A + post-RA MIR Level B on **x86-64 and AArch64** at `-O1` and `-O2`, field-sensitive struct taint, **zero pinned findings**) + **49** user-facing diagnostic & `;; ct-check:` docblock checks + **53** `crypto_safe` static misuse/CT checks
+  - **Source:** [`tests/crypto/ct_taint_test.aln`](../tests/crypto/ct_taint_test.aln), [`user_ct_ergonomics_test.aln`](../tests/crypto/user_ct_ergonomics_test.aln), [`crypto_safe_static_test.aln`](../tests/crypto/crypto_safe_static_test.aln)
+- **Machine-code CT leaf audit:**
+  - **Measured value:** **129** end-to-end leaf checks across x86-64 (VAES, AVX-512, AVX2, BMI2/ADX ECC, SHA-NI) and AArch64 (AESE/PMULL, NEON, SHA-2/SHA-3) plus **71/71** decoder and taint unit tests
+  - **Source:** [`tests/crypto/ct_leaf_audit_test.aln`](../tests/crypto/ct_leaf_audit_test.aln), `alien-ir-verify --ct-leaf`
+- **Hostile-input CVE fuzzer & repo footgun audit:**
+  - **Measured value:** **190** CVE-class parser/verifier checks + **2,800** deterministic fuzz mutations (1,600 asserted + 1,200 crash-only) across `-O1`/`-O2`/GC64K; repo-wide static crypto footgun linter + **26** pure `--caps none --strict-types` crypto modules + Web Live import-size budget (`705,088 <= 819,200 B`)
+  - **Source:** [`adversarial_cve_suite.aln`](../tests/crypto/adversarial_cve_suite.aln), [`crypto_footgun_audit.aln`](../tests/crypto/crypto_footgun_audit.aln)
+- **Statistical timing:**
+  - **Measured value:** `dudect` Welch t-test harnesses (7 CT rows + gated non-CT positive control; 7 linked native experiments + early-exit control)
+  - **Source:** [`ct_dudect_harness.aln`](../tests/crypto/ct_dudect_harness.aln), [`ct_dudect_linked.aln`](../tests/crypto/ct_dudect_linked.aln)
+- **Adversarial vectors:**
+  - **Measured value:** **946** Wycheproof-derived assertions over every classical primitive (AES-128/256-GCM, ChaCha20-Poly1305, X25519, Ed25519, ECDSA P-256, RSA PKCS#1 v1.5 / PSS, HMAC, HKDF, PBKDF2) and **271** ACVP-style FIPS 203 / 204 known-answer and edge assertions (ML-KEM-768/1024, ML-DSA-44/65/87), every expected value pinned against OpenSSL 3.5.9, at `-O1`/`-O2`/GC64K and AArch64 (all 946 + 271 pass); plus the earlier curated set. Vectors are generated locally in the upstream Wycheproof and ACVP test-group taxonomy (**not** an import of the upstream JSON files and **not** an ACVP certificate)
+  - **Source:** [`wycheproof_corpus_test.aln`](../tests/crypto/wycheproof_corpus_test.aln), [`acvp_pqc_kat_test.aln`](../tests/crypto/acvp_pqc_kat_test.aln), [`wycheproof_acvp_test.aln`](../tests/crypto/wycheproof_acvp_test.aln)
 
 ## 3. Primitive Inventory
 
 Line counts are physical lines (`wc -l`), refreshed for v2.0. "CT-taint" means the named functions pass `alien-ir-verify --ct-check` at both levels on both targets; "not audited" means no function of that primitive is checked by the verifier today (its CT status rests on construction, review and `dudect` sampling). OpenSSL, Wycheproof-style and `dudect` columns refer to the drivers in [Section 2](#2-assurance-evidence-at-a-glance).
 
-| Primitive | Standard | Code (lines) | Capability | Constant-time status / CT-taint | Lean 4 | Tests | Known boundaries |
-|---|---|---|---|---|---|---|---|
-| SHA-256, HMAC-SHA256 | FIPS 180-4, RFC 2104/4231 | Builtin in [`src/xa_air_rt_w1_data_str.aln`](../src/xa_air_rt_w1_data_str.aln) (2,032), SHA-NI leaf in [`src/xa_comp_mod_tramp.aln`](../src/xa_comp_mod_tramp.aln) (2,566), [`lib/crypto.aln`](../lib/crypto.aln) (1,467), [`lib/crypto_hash.aln`](../lib/crypto_hash.aln) (189) | Pure builtin / `--caps none` | Data-independent compression; the hand-emitted `rt_sha256_blocks_shani` leaf (x86-64 SHA-NI, AArch64 SHA-2) is audited by `--ct-leaf`; the portable compressor is not CT-taint audited | None | OpenSSL diff (`sha256`, `hmac_sha256`), HW/scalar parity at 518 lengths on both targets | Tag compare must use `ct-eq` / `bytes-ct-eq` |
-| SHA-512 / HMAC-SHA512 / HKDF / PBKDF2 | FIPS 180-4, RFC 4231/5869/8018 | `bytes-sha512` / `bytes-sha384` builtins in [`src/xa_air_rt_w1_data_aead.aln`](../src/xa_air_rt_w1_data_aead.aln), [`lib/crypto.aln`](../lib/crypto.aln), [`lib/acr_tls_crypto.aln`](../lib/acr_tls_crypto.aln) (559) | `--caps none` | Data-independent; the BMI2 + AVX (x86-64) and SHA512H (AArch64) `rt_sha512_blocks_hw` leaves are audited by `--ct-leaf`; the portable compressor (`ALIEN_NO_HW_SHA=1`) and HMAC / HKDF / PBKDF2 wrappers are not CT-taint audited | None | OpenSSL diff (`sha512`, `hmac_sha512`, `hkdf_sha256`, `pbkdf2_sha256`), Wycheproof corpus (block-size keys, HKDF-SHA256/512 `255 * HashLen` limits, `iterations = 0`), SHA-512/384 HW/portable parity over 4,101 lengths on both targets | TLS SHA-384 uses the same hardware-dispatched builtin |
-| SHA-3 / SHAKE | FIPS 202 | Keccak builtins in [`src/xa_air_rt_w1_data_aead.aln`](../src/xa_air_rt_w1_data_aead.aln) (1,861), [`lib/crypto_sha3.aln`](../lib/crypto_sha3.aln) (146) | `--caps none` | Branch-free builtins with a CT summary (public pointer, lengths, rate, domain byte); SHA3-256/512 and SHAKE128 callers pass CT-taint | None | 42,452-check PQC OpenSSL driver incl. every rate boundary | Builtin bodies are trusted through the summary |
-| ChaCha20, Poly1305, ChaCha20-Poly1305 | RFC 8439 | [`lib/crypto.aln`](../lib/crypto.aln), AVX2 leaf in [`src/xa_comp_aead_x64.aln`](../src/xa_comp_aead_x64.aln) (2,024), portable runtime in [`src/xa_air_rt_w1_data_aead.aln`](../src/xa_air_rt_w1_data_aead.aln), [`lib/acr_quic_crypto.aln`](../lib/acr_quic_crypto.aln) (868) | `--caps none` / pure builtin | ARX and masked Poly1305 final subtraction; fused AVX2 / NEON opens authenticate while decrypting into a private buffer and wipe on mismatch. Portable opens verify before decrypting. Pure Alien: the quarter round, the full ChaCha20 block, the Poly1305 clamp, limb update, full-block loop, freeze and finish pass CT-taint on both targets; hand-emitted AVX2 / NEON leaves audited by `--ct-leaf` | `ChaChaGhashAesProofs` (model), `ChaChaGhashExtractedProof` (extracted quarter round), `Poly1305Proofs` (model), `Poly1305ExtractedProof` (extraction) | OpenSSL diff (`chacha20_xor`, `poly1305`, seal/open, runtime AEAD incl. forced portable and AArch64, 7 AVX2 leaf cases), Wycheproof corpus (15/16/17-byte padding, every tag byte), `dudect` rows | Hardware leaves sit outside MIR (machine-code audit by `--ct-leaf`) |
-| AES-128/256 bitsliced | FIPS 197, SP 800-38A | [`lib/crypto_aes_ct.aln`](../lib/crypto_aes_ct.aln) (335) | `--caps none` | Table-free Boyar-Peralta S-box; S-box circuit and linear layers pass CT-taint; full AES-128 / AES-256 block encryption (rounds, multi-value plane returns) and key schedule pass CT-taint on both targets | `AesCtExtractedProof` (extraction, 67) + `ChaChaGhashAesProofs` | 638 checks at `-O1`/`-O2`/GC64K, OpenSSL diff (`aes_ct_ecb`, `aes_ct_ctr`) | Used by HPKE and the portable path |
-| AES-128/256-GCM (runtime) | FIPS 197, SP 800-38D | [`src/xa_air_rt_w1_data_aead.aln`](../src/xa_air_rt_w1_data_aead.aln), [`src/xa_comp_aead_x64.aln`](../src/xa_comp_aead_x64.aln), [`src/xa_comp_aead_a64.aln`](../src/xa_comp_aead_a64.aln) | Pure builtin | VAES + VPCLMULQDQ or AES-NI + PCLMULQDQ (x86-64), 4-block AESE/AESMC + Karatsuba PMULL/PMULL2 with stitched seal rounds (AArch64 Linux, `AT_HWCAP`-gated); arithmetic S-box + masked GHASH fallback (`ALIEN_NO_HW_AEAD=1`). Hand-emitted GCM leaves audited by `--ct-leaf` (1 declared verdict branch per open); the portable runtime fallback is not CT-taint audited | `ChaChaGhashAesProofs` (model, GHASH and GCM algebra), `ChaChaGhashExtractedProof` (extracted software GHASH multiplication and reduction) | Runtime AEAD OpenSSL diff (2,217 cases x 6 modes), HW AEAD v2 sweep, NIST SP 800-38D cases 1-4 / 13-16, QEMU op-log evidence, Wycheproof corpus (runtime and pure paths: tag / AAD / ciphertext mutations, inc32 wrap) | Only 96-bit IVs (other Wycheproof-valid IV sizes fail closed); feature-detection and dispatch are in scope |
-| AES-256-GCM-SIV, nonce-unique AEAD streams, typed keys | RFC 8452, RFC 8439, SP 800-38D, RFC 5869 | [`lib/crypto_safe.aln`](../lib/crypto_safe.aln) (529) | `--caps none` | GCM-SIV per-nonce key derivation, POLYVAL (RFC 8452 Appendix A mapping onto the fused GHASH segment loop `ghash-blocks3` of `crypto_hpke`), tag block and little-endian CTR (`aes-ct-ctr32le`) pass CT-taint on both targets, checked by [`tests/crypto/crypto_safe_static_test.aln`](../tests/crypto/crypto_safe_static_test.aln) with a mutation control; the `cat` / `Result` wrappers are not audited. Streams and typed keys compose the primitives above | None | RFC 8452 C.2 / C.3 vectors, 840 OpenSSL `AES-256-GCM-SIV` checks, stream wire-format KATs, 12 compile-time misuse rejections (uniqueness and nominal key types) | Uniqueness stops accidental nonce reuse, not deliberate re-wrapping of the opaque state in a fresh record literal; one stream per `(key, alg, role, context)` |
-| X25519 | RFC 7748 | [`lib/crypto_field25519.aln`](../lib/crypto_field25519.aln) (511), [`lib/crypto.aln`](../lib/crypto.aln), [`lib/acr_tls.aln`](../lib/acr_tls.aln) (1,981) | `--caps none` | Fixed 255-step ladder with masked swaps; CT low-order rejection; `acr_tls` base uses a masked comb. The native ladder caller passes CT-taint on both targets using the `i64-vec-ecc` summary; Wasm32 keeps the pure Alien field path | `Field25519Proofs` (model, 132), `Field25519ExtractedProof` (extraction, 72) | RFC 7748 1,000-iteration, OpenSSL diff (`x25519`, `x25519_base`), Wycheproof corpus (all low-order encodings, twist points, `u >= p`), `dudect` | |
-| Ed25519 | RFC 8032 | [`lib/crypto.aln`](../lib/crypto.aln), [`lib/crypto_scalar25519.aln`](../lib/crypto_scalar25519.aln) (185), [`lib/acr_tls.aln`](../lib/acr_tls.aln) | `--caps none` | Masked fixed-base comb; scalar `mod L` (`ed-reduce64-ct`, `ed-scalar-muladd-ct`, `ed-scalar-lt-l-ct`) passes CT-taint; verification vartime on public data | `Ed25519Proofs` (model, 71), `Scalar25519ExtractedProof` (extraction, 23) | 3,047 scalar checks, OpenSSL diff (sign/verify/pub, TLS variants), Wycheproof corpus (S >= L, small-order and non-canonical A / R, lengths), `dudect` | Native signing uses the ECC VM's masked table scan. The `fp-*` field code and test-only `EdPoint` formulas also pass CT-taint |
-| ECDSA P-256 (sign, keygen, verify) | FIPS 186-4, RFC 6979 | [`lib/crypto_p256.aln`](../lib/crypto_p256.aln), re-exported by [`lib/x509_crypto.aln`](../lib/x509_crypto.aln), delegated from [`lib/acr_tls_crypto.aln`](../lib/acr_tls_crypto.aln) | `--caps none` | Precomputed fixed-base comb (masked full-table scans, exception-free mixed additions), complete formulas for the final combination, allocation-free fixed-limb Montgomery mod `p` and `n`, constant-time safegcd inversions; the limb helpers, the masked comb-table scans, the comb digit recoding, the 5-limb reductions, the field and scalar Montgomery arithmetic, both safegcd inversions (divstep kernel and `i64-vec` batch updates) and the whole fixed-base comb scalar multiplication (`comb-mul`, points as 16-lane `i64-vec`s) pass CT-taint on both targets | `P256ExtractedProof` (extracted field add/sub/neg and Montgomery mul/sq, scalar add/reduce, masks) | OpenSSL diff (`ecdsa_p256_*`), RFC 6979 vectors, [`tests/crypto/p256_fast_test.aln`](../tests/crypto/p256_fast_test.aln) (comb vs reference ladder, table provenance, edge cases), Wycheproof corpus (range, DER, key and extreme-scalar classes on both verifiers), linked `dudect` (key derivation, signing) | Verify is variable-time wNAF on public data |
-| RSA PKCS#1 v1.5 / PSS verify | RFC 8017 | [`lib/x509_crypto.aln`](../lib/x509_crypto.aln), [`lib/acr_tls_crypto.aln`](../lib/acr_tls_crypto.aln) | `--caps none` | Public-key only (no RSA private operations). Not applicable | `TlsAndAsn1Proofs` (model, encoding canonicality) | OpenSSL diff (`rsa_pkcs1_verify`, `rsa_pss_verify`), Bleichenbacher hostile suite, Wycheproof corpus (DigestInfo, padding, salt, trailer, range and exponent classes on both verifiers) | `3 <= e < 2^32`, 16,384-bit cap |
-| ML-KEM-768/1024 | FIPS 203 | [`lib/crypto_mlkem.aln`](../lib/crypto_mlkem.aln) (484), [`lib/crypto_mlkem_ntt.aln`](../lib/crypto_mlkem_ntt.aln) (728), `i64-vec-ntt` & `i64-vec-pqmul` builtins | `--caps none` | Barrett/Montgomery/`fqmul`/`compress-d`/`decompress-d` and full NTT/INTT pass CT-taint; the FO implicit-rejection compare and masked select pass CT-taint; the decapsulation core over the `DecapsKey` struct (K-PKE decryption with the secret `s` field, `G(m' \|\| H(ek))`, `J(z \|\| c)` and the FO select) passes field-sensitively, the re-encryption step is not audited | `MlKemProofs` (model, 123), `MlKemNttExtractedProof` (extracted arithmetic and coefficient round trip) | 100 KAT checks, 42,452-check OpenSSL driver, ACVP-style suite (boundary seeds, Section 7.2 modulus checks, `H(ek)` mismatch, FO rejection KATs), linked `dudect` (valid vs FO rejection) | |
-| ML-DSA-44/65/87 | FIPS 204 | [`lib/crypto_mldsa.aln`](../lib/crypto_mldsa.aln) (576), [`lib/crypto_mldsa_ntt.aln`](../lib/crypto_mldsa_ntt.aln) (286) | `--caps none` | Oblivious `ExpandS` / `SampleInBall` compaction, combined reject mask; reductions, hints, NTT, the allocation-free `decompose-ct` signing uses, the combined reject mask, hint generation and both oblivious compactions pass CT-taint; verify vartime | `MlDsaProofs` (model, 17), `MlDsaNttExtractedProof` (extracted arithmetic, masks, and coefficient round trip) | 1,080 checks on x86-64 and AArch64 (945 OpenSSL), ACVP-style suite (contexts 0 / 4 / 255 / 256 bytes, hint and `z` bound encodings) | The signing kernels are audited through probes, also over a field-sensitive `SignState` (secret `s1` / `s2` / `t0`, public `A` and `Params`); the rejection-loop driver itself is not |
-| HPKE + X-Wing | RFC 9180, `0x647A` | [`lib/crypto_hpke.aln`](../lib/crypto_hpke.aln) (1,052) | `--caps none` | Composition of the primitives above | None | 121 checks (all 4 modes + X-Wing KATs), 485-check bidirectional differential against an independent Python + OpenSSL RFC 9180 / X-Wing oracle (4 modes x AES-128-GCM / AES-256-GCM / ChaCha20-Poly1305) | OpenSSL has no HPKE API, so the oracle is a reference implementation over OpenSSL primitives |
-| TLS 1.3 (+ `X25519MLKEM768`, ML-DSA certs, PSK) | RFC 8446, `0x11EC`, `0x0904`-`0x0906` | [`lib/acr_tls.aln`](../lib/acr_tls.aln) (1,981), [`acr_tls_msg.aln`](../lib/acr_tls_msg.aln) (1,048), [`acr_tls_asn1.aln`](../lib/acr_tls_asn1.aln) (1,080), [`acr_tls_psk.aln`](../lib/acr_tls_psk.aln) (366), [`acr_tls_pqc.aln`](../lib/acr_tls_pqc.aln) (118), [`acr_tls_vault.aln`](../lib/acr_tls_vault.aln) (87), [`acr_grpc_tls.aln`](../lib/acr_grpc_tls.aln) (366) | `!io !fs-ro !actors` (`--acr`) | Inherits primitive status; Finished/binder compares use `bytes-ct-eq`. Not audited | `TlsAndAsn1Proofs` (model, 70: single-owner epochs, record limits, DER canonicality), `TlsQuicKeyScheduleExtractedProof` (extracted suite and record guards); `QuicTlsStateProofs` (model: dual-hash key schedule, PSK suite binding, HelloRetryRequest transcript, hybrid share sizes and zero-share rejection) | `t63` (x86-64 `-O1`/`-O2`, AArch64), `t62`, `t_m4_tls_hardening`, `t34` mTLS, live OpenSSL interop | No 0-RTT; no composite certs; opt-in `SecretBuf` vaults ([`acr_tls_vault.aln`](../lib/acr_tls_vault.aln)) hold ticket keys, client tickets and single-use handshake seeds, while the live connection keeps GC-string copies of its traffic secrets (dropped, not wiped) |
-| QUIC v1 (+ hybrid, AES-256-GCM-SHA384, ML-DSA, HW AEAD) | RFC 9000/9001 subset | [`lib/acr_quic.aln`](../lib/acr_quic.aln) (2,000), [`acr_quic_crypto.aln`](../lib/acr_quic_crypto.aln) (868), [`acr_quic_wire.aln`](../lib/acr_quic_wire.aln) (1,172), [`acr_quic_cc.aln`](../lib/acr_quic_cc.aln) (323), [`acr_quic_pqc.aln`](../lib/acr_quic_pqc.aln) (55) | `!io !fs-ro !actors` (`--acr`) | Zero-share checks with `ct-eq`; header protection rows in linked `dudect`. Not audited | `TlsQuicKeyScheduleExtractedProof` (extracted guards and AEAD counters); `QuicTlsStateProofs` (model: RFC 9001 Section 6 Key Update and 6.6 AEAD limits), `QuicH2Safety` (model, in [`bench/verify/acr/`](../bench/verify/acr/)) | `t64` (111 offline vectors incl. pinned SHA-384 schedule, 11 `SecretBuf` vault checks, 13 live handshakes incl. ML-DSA-44/65/87 with key updates, 4 OpenSSL PQ / AES-256-GCM-SHA384 interop, `ALIEN_NO_HW_AEAD=1` child) on x86-64 and AArch64 | Subset implementation; `SecretBuf` vaults ([`acr_quic_pqc.aln`](../lib/acr_quic_pqc.aln)) hold 1-RTT secrets of either hash, but the connection actor's own GC-string copies are dropped, not wiped; the hybrid ML-KEM seed and X25519 scalar are HKDF-derived from one CSPRNG X25519 scalar under distinct labels |
-| ASN.1 / X.509 / PEM | X.690, RFC 5280/6125/7468 | [`lib/asn1.aln`](../lib/asn1.aln) (1,434), [`x509.aln`](../lib/x509.aln) (1,510), [`x509_ext.aln`](../lib/x509_ext.aln) (1,137), [`x509_verify.aln`](../lib/x509_verify.aln) (421), [`pem.aln`](../lib/pem.aln) (416) | `--caps none` | Public-data parsing with byte, depth and node bounds | `TlsAndAsn1Proofs` (model, DER) | Hostile PKI suite (65,000 mutants), Wycheproof corpus DER / key classes, live OpenSSL oracle | Parsers are a primary DoS surface |
-| ML-DSA X.509 | LAMPS ML-DSA certs | [`lib/x509_pqc.aln`](../lib/x509_pqc.aln) (367) | `--caps none` | `both` keys checked with `ct-eq` | None | `pqc_x509_ssh_test` at `-O1`/`-O2` with live OpenSSL | |
-| JWT / JWKS / OTP | RFC 7515-7519, 8037, 8725, 4226, 6238 | [`lib/webauth.aln`](../lib/webauth.aln) (929), [`lib/webauth_jwks.aln`](../lib/webauth_jwks.aln) (515) | `--caps none` | `ct-eq` for HMAC tags; P-256 via `x509_crypto` | None | 96/96 OpenSSL JWKS/JWS on 4 configurations | Algorithm-confusion policy is in scope |
-| Noise, age, Argon2, Bech32 | Noise XX/IK/NK, age v1, RFC 9106, BIP-173/350 | [`noise.aln`](../lib/noise.aln) (568), [`age.aln`](../lib/age.aln) (548), [`argon2.aln`](../lib/argon2.aln) (1,102), [`bech32.aln`](../lib/bech32.aln) (396) | `--caps none` | Argon2d data-dependent by spec; Bech32 uniform scanning. Not audited | None | 244 checks + 8,000 hostile inputs | Lower priority |
-| OS CSPRNG, `SecretBuf`, zeroization | `getrandom(2)`, `arc4random_buf`, `BCryptGenRandom` | [`src/xa_air_rt_w1_sys.aln`](../src/xa_air_rt_w1_sys.aln) (1,780), [`src/xa_air_rt_pal_lib.aln`](../src/xa_air_rt_pal_lib.aln) (1,667), [`src/xa_air_rt_pal_ffi.aln`](../src/xa_air_rt_pal_ffi.aln) (2,670), [`lib/crypto_secret.aln`](../lib/crypto_secret.aln) (374) | `!fs-ro` (entropy), `!ffi` (`SecretBuf`) | No userspace pool or fallback; `secret-ct-eq` full-length scan; zeroization survives `-O2` (checked with `objdump`); best-effort `mlock` for `secret-new-locked` / `secret-lock!` | None | Full CSPRNG/SecretBuf suite incl. AArch64 parity, `mlock` VmLck/`ulimit -l 0` fallback and `--caps none` separation | GC `str` copies cannot be wiped |
-| CT-taint verifier (assurance tool) | n/a | [`tools/ir_verify/xa_irv_ct_air.aln`](../tools/ir_verify/xa_irv_ct_air.aln) (1,922), [`xa_irv_ct.aln`](../tools/ir_verify/xa_irv_ct.aln) (1,275), [`xa_irv_ct_a64.aln`](../tools/ir_verify/xa_irv_ct_a64.aln) (881), leaf auditor [`xa_irv_ct_leaf.aln`](../tools/ir_verify/xa_irv_ct_leaf.aln) and [`xa_irv_ct_leaf_a64.aln`](../tools/ir_verify/xa_irv_ct_leaf_a64.aln) | Tool | A false PASS here undermines every CT-taint and `--ct-leaf` row above | None | 741 CT-taint + 49 user-ergonomics + 53 `crypto_safe` static checks; 129 leaf-audit checks on both targets and 71/71 decoder/taint unit regressions | Soundness review requested |
+- **SHA-256, HMAC-SHA256:**
+  - **Standard:** FIPS 180-4, RFC 2104/4231
+  - **Code (lines):** Builtin in [`src/xa_air_rt_w1_data_str.aln`](../src/xa_air_rt_w1_data_str.aln) (2,032), SHA-NI leaf in [`src/xa_comp_mod_tramp.aln`](../src/xa_comp_mod_tramp.aln) (2,566), [`lib/crypto.aln`](../lib/crypto.aln) (1,467), [`lib/crypto_hash.aln`](../lib/crypto_hash.aln) (189)
+  - **Capability:** Pure builtin / `--caps none`
+  - **Constant-time status / CT-taint:** Data-independent compression; the hand-emitted `rt_sha256_blocks_shani` leaf (x86-64 SHA-NI, AArch64 SHA-2) is audited by `--ct-leaf`; the portable compressor is not CT-taint audited
+  - **Lean 4:** None
+  - **Tests:** OpenSSL diff (`sha256`, `hmac_sha256`), HW/scalar parity at 518 lengths on both targets
+  - **Known boundaries:** Tag compare must use `ct-eq` / `bytes-ct-eq`
+- **SHA-512 / HMAC-SHA512 / HKDF / PBKDF2:**
+  - **Standard:** FIPS 180-4, RFC 4231/5869/8018
+  - **Code (lines):** `bytes-sha512` / `bytes-sha384` builtins in [`src/xa_air_rt_w1_data_aead.aln`](../src/xa_air_rt_w1_data_aead.aln), [`lib/crypto.aln`](../lib/crypto.aln), [`lib/acr_tls_crypto.aln`](../lib/acr_tls_crypto.aln) (559)
+  - **Capability:** `--caps none`
+  - **Constant-time status / CT-taint:** Data-independent; the BMI2 + AVX (x86-64) and SHA512H (AArch64) `rt_sha512_blocks_hw` leaves are audited by `--ct-leaf`; the portable compressor (`ALIEN_NO_HW_SHA=1`) and HMAC / HKDF / PBKDF2 wrappers are not CT-taint audited
+  - **Lean 4:** None
+  - **Tests:** OpenSSL diff (`sha512`, `hmac_sha512`, `hkdf_sha256`, `pbkdf2_sha256`), Wycheproof corpus (block-size keys, HKDF-SHA256/512 `255 * HashLen` limits, `iterations = 0`), SHA-512/384 HW/portable parity over 4,101 lengths on both targets
+  - **Known boundaries:** TLS SHA-384 uses the same hardware-dispatched builtin
+- **SHA-3 / SHAKE:**
+  - **Standard:** FIPS 202
+  - **Code (lines):** Keccak builtins in [`src/xa_air_rt_w1_data_aead.aln`](../src/xa_air_rt_w1_data_aead.aln) (1,861), [`lib/crypto_sha3.aln`](../lib/crypto_sha3.aln) (146)
+  - **Capability:** `--caps none`
+  - **Constant-time status / CT-taint:** Branch-free builtins with a CT summary (public pointer, lengths, rate, domain byte); SHA3-256/512 and SHAKE128 callers pass CT-taint
+  - **Lean 4:** None
+  - **Tests:** 42,452-check PQC OpenSSL driver incl. every rate boundary
+  - **Known boundaries:** Builtin bodies are trusted through the summary
+- **ChaCha20, Poly1305, ChaCha20-Poly1305:**
+  - **Standard:** RFC 8439
+  - **Code (lines):** [`lib/crypto.aln`](../lib/crypto.aln), AVX2 leaf in [`src/xa_comp_aead_x64.aln`](../src/xa_comp_aead_x64.aln) (2,024), portable runtime in [`src/xa_air_rt_w1_data_aead.aln`](../src/xa_air_rt_w1_data_aead.aln), [`lib/acr_quic_crypto.aln`](../lib/acr_quic_crypto.aln) (868)
+  - **Capability:** `--caps none` / pure builtin
+  - **Constant-time status / CT-taint:** ARX and masked Poly1305 final subtraction; fused AVX2 / NEON opens authenticate while decrypting into a private buffer and wipe on mismatch. Portable opens verify before decrypting. Pure Alien: the quarter round, the full ChaCha20 block, the Poly1305 clamp, limb update, full-block loop, freeze and finish pass CT-taint on both targets; hand-emitted AVX2 / NEON leaves audited by `--ct-leaf`
+  - **Lean 4:** `ChaChaGhashAesProofs` (model), `ChaChaGhashExtractedProof` (extracted quarter round), `Poly1305Proofs` (model), `Poly1305ExtractedProof` (extraction)
+  - **Tests:** OpenSSL diff (`chacha20_xor`, `poly1305`, seal/open, runtime AEAD incl. forced portable and AArch64, 7 AVX2 leaf cases), Wycheproof corpus (15/16/17-byte padding, every tag byte), `dudect` rows
+  - **Known boundaries:** Hardware leaves sit outside MIR (machine-code audit by `--ct-leaf`)
+- **AES-128/256 bitsliced:**
+  - **Standard:** FIPS 197, SP 800-38A
+  - **Code (lines):** [`lib/crypto_aes_ct.aln`](../lib/crypto_aes_ct.aln) (335)
+  - **Capability:** `--caps none`
+  - **Constant-time status / CT-taint:** Table-free Boyar-Peralta S-box; S-box circuit and linear layers pass CT-taint; full AES-128 / AES-256 block encryption (rounds, multi-value plane returns) and key schedule pass CT-taint on both targets
+  - **Lean 4:** `AesCtExtractedProof` (extraction, 67) + `ChaChaGhashAesProofs`
+  - **Tests:** 638 checks at `-O1`/`-O2`/GC64K, OpenSSL diff (`aes_ct_ecb`, `aes_ct_ctr`)
+  - **Known boundaries:** Used by HPKE and the portable path
+- **AES-128/256-GCM (runtime):**
+  - **Standard:** FIPS 197, SP 800-38D
+  - **Code (lines):** [`src/xa_air_rt_w1_data_aead.aln`](../src/xa_air_rt_w1_data_aead.aln), [`src/xa_comp_aead_x64.aln`](../src/xa_comp_aead_x64.aln), [`src/xa_comp_aead_a64.aln`](../src/xa_comp_aead_a64.aln)
+  - **Capability:** Pure builtin
+  - **Constant-time status / CT-taint:** VAES + VPCLMULQDQ or AES-NI + PCLMULQDQ (x86-64), 4-block AESE/AESMC + Karatsuba PMULL/PMULL2 with stitched seal rounds (AArch64 Linux, `AT_HWCAP`-gated); arithmetic S-box + masked GHASH fallback (`ALIEN_NO_HW_AEAD=1`). Hand-emitted GCM leaves audited by `--ct-leaf` (1 declared verdict branch per open); the portable runtime fallback is not CT-taint audited
+  - **Lean 4:** `ChaChaGhashAesProofs` (model, GHASH and GCM algebra), `ChaChaGhashExtractedProof` (extracted software GHASH multiplication and reduction)
+  - **Tests:** Runtime AEAD OpenSSL diff (2,217 cases x 6 modes), HW AEAD v2 sweep, NIST SP 800-38D cases 1-4 / 13-16, QEMU op-log evidence, Wycheproof corpus (runtime and pure paths: tag / AAD / ciphertext mutations, inc32 wrap)
+  - **Known boundaries:** Only 96-bit IVs (other Wycheproof-valid IV sizes fail closed); feature-detection and dispatch are in scope
+- **AES-256-GCM-SIV, nonce-unique AEAD streams, typed keys:**
+  - **Standard:** RFC 8452, RFC 8439, SP 800-38D, RFC 5869
+  - **Code (lines):** [`lib/crypto_safe.aln`](../lib/crypto_safe.aln) (529)
+  - **Capability:** `--caps none`
+  - **Constant-time status / CT-taint:** GCM-SIV per-nonce key derivation, POLYVAL (RFC 8452 Appendix A mapping onto the fused GHASH segment loop `ghash-blocks3` of `crypto_hpke`), tag block and little-endian CTR (`aes-ct-ctr32le`) pass CT-taint on both targets, checked by [`tests/crypto/crypto_safe_static_test.aln`](../tests/crypto/crypto_safe_static_test.aln) with a mutation control; the `cat` / `Result` wrappers are not audited. Streams and typed keys compose the primitives above
+  - **Lean 4:** None
+  - **Tests:** RFC 8452 C.2 / C.3 vectors, 840 OpenSSL `AES-256-GCM-SIV` checks, stream wire-format KATs, 12 compile-time misuse rejections (uniqueness and nominal key types)
+  - **Known boundaries:** Uniqueness stops accidental nonce reuse, not deliberate re-wrapping of the opaque state in a fresh record literal; one stream per `(key, alg, role, context)`
+- **X25519:**
+  - **Standard:** RFC 7748
+  - **Code (lines):** [`lib/crypto_field25519.aln`](../lib/crypto_field25519.aln) (511), [`lib/crypto.aln`](../lib/crypto.aln), [`lib/acr_tls.aln`](../lib/acr_tls.aln) (1,981)
+  - **Capability:** `--caps none`
+  - **Constant-time status / CT-taint:** Fixed 255-step ladder with masked swaps; CT low-order rejection; `acr_tls` base uses a masked comb. The native ladder caller passes CT-taint on both targets using the `i64-vec-ecc` summary; Wasm32 keeps the pure Alien field path
+  - **Lean 4:** `Field25519Proofs` (model, 132), `Field25519ExtractedProof` (extraction, 72)
+  - **Tests:** RFC 7748 1,000-iteration, OpenSSL diff (`x25519`, `x25519_base`), Wycheproof corpus (all low-order encodings, twist points, `u >= p`), `dudect`
+- **Ed25519:**
+  - **Standard:** RFC 8032
+  - **Code (lines):** [`lib/crypto.aln`](../lib/crypto.aln), [`lib/crypto_scalar25519.aln`](../lib/crypto_scalar25519.aln) (185), [`lib/acr_tls.aln`](../lib/acr_tls.aln)
+  - **Capability:** `--caps none`
+  - **Constant-time status / CT-taint:** Masked fixed-base comb; scalar `mod L` (`ed-reduce64-ct`, `ed-scalar-muladd-ct`, `ed-scalar-lt-l-ct`) passes CT-taint; verification vartime on public data
+  - **Lean 4:** `Ed25519Proofs` (model, 71), `Scalar25519ExtractedProof` (extraction, 23)
+  - **Tests:** 3,047 scalar checks, OpenSSL diff (sign/verify/pub, TLS variants), Wycheproof corpus (S >= L, small-order and non-canonical A / R, lengths), `dudect`
+  - **Known boundaries:** Native signing uses the ECC VM's masked table scan. The `fp-*` field code and test-only `EdPoint` formulas also pass CT-taint
+- **ECDSA P-256 (sign, keygen, verify):**
+  - **Standard:** FIPS 186-4, RFC 6979
+  - **Code (lines):** [`lib/crypto_p256.aln`](../lib/crypto_p256.aln), re-exported by [`lib/x509_crypto.aln`](../lib/x509_crypto.aln), delegated from [`lib/acr_tls_crypto.aln`](../lib/acr_tls_crypto.aln)
+  - **Capability:** `--caps none`
+  - **Constant-time status / CT-taint:** Precomputed fixed-base comb (masked full-table scans, exception-free mixed additions), complete formulas for the final combination, allocation-free fixed-limb Montgomery mod `p` and `n`, constant-time safegcd inversions; the limb helpers, the masked comb-table scans, the comb digit recoding, the 5-limb reductions, the field and scalar Montgomery arithmetic, both safegcd inversions (divstep kernel and `i64-vec` batch updates) and the whole fixed-base comb scalar multiplication (`comb-mul`, points as 16-lane `i64-vec`s) pass CT-taint on both targets
+  - **Lean 4:** `P256ExtractedProof` (extracted field add/sub/neg and Montgomery mul/sq, scalar add/reduce, masks)
+  - **Tests:** OpenSSL diff (`ecdsa_p256_*`), RFC 6979 vectors, [`tests/crypto/p256_fast_test.aln`](../tests/crypto/p256_fast_test.aln) (comb vs reference ladder, table provenance, edge cases), Wycheproof corpus (range, DER, key and extreme-scalar classes on both verifiers), linked `dudect` (key derivation, signing)
+  - **Known boundaries:** Verify is variable-time wNAF on public data
+- **RSA PKCS#1 v1.5 / PSS verify:**
+  - **Standard:** RFC 8017
+  - **Code (lines):** [`lib/x509_crypto.aln`](../lib/x509_crypto.aln), [`lib/acr_tls_crypto.aln`](../lib/acr_tls_crypto.aln)
+  - **Capability:** `--caps none`
+  - **Constant-time status / CT-taint:** Public-key only (no RSA private operations). Not applicable
+  - **Lean 4:** `TlsAndAsn1Proofs` (model, encoding canonicality)
+  - **Tests:** OpenSSL diff (`rsa_pkcs1_verify`, `rsa_pss_verify`), Bleichenbacher hostile suite, Wycheproof corpus (DigestInfo, padding, salt, trailer, range and exponent classes on both verifiers)
+  - **Known boundaries:** `3 <= e < 2^32`, 16,384-bit cap
+- **ML-KEM-768/1024:**
+  - **Standard:** FIPS 203
+  - **Code (lines):** [`lib/crypto_mlkem.aln`](../lib/crypto_mlkem.aln) (484), [`lib/crypto_mlkem_ntt.aln`](../lib/crypto_mlkem_ntt.aln) (728), `i64-vec-ntt` & `i64-vec-pqmul` builtins
+  - **Capability:** `--caps none`
+  - **Constant-time status / CT-taint:** Barrett/Montgomery/`fqmul`/`compress-d`/`decompress-d` and full NTT/INTT pass CT-taint; the FO implicit-rejection compare and masked select pass CT-taint; the decapsulation core over the `DecapsKey` struct (K-PKE decryption with the secret `s` field, `G(m' || H(ek))`, `J(z || c)` and the FO select) passes field-sensitively, the re-encryption step is not audited
+  - **Lean 4:** `MlKemProofs` (model, 123), `MlKemNttExtractedProof` (extracted arithmetic and coefficient round trip)
+  - **Tests:** 100 KAT checks, 42,452-check OpenSSL driver, ACVP-style suite (boundary seeds, Section 7.2 modulus checks, `H(ek)` mismatch, FO rejection KATs), linked `dudect` (valid vs FO rejection)
+- **ML-DSA-44/65/87:**
+  - **Standard:** FIPS 204
+  - **Code (lines):** [`lib/crypto_mldsa.aln`](../lib/crypto_mldsa.aln) (576), [`lib/crypto_mldsa_ntt.aln`](../lib/crypto_mldsa_ntt.aln) (286)
+  - **Capability:** `--caps none`
+  - **Constant-time status / CT-taint:** Oblivious `ExpandS` / `SampleInBall` compaction, combined reject mask; reductions, hints, NTT, the allocation-free `decompose-ct` signing uses, the combined reject mask, hint generation and both oblivious compactions pass CT-taint; verify vartime
+  - **Lean 4:** `MlDsaProofs` (model, 17), `MlDsaNttExtractedProof` (extracted arithmetic, masks, and coefficient round trip)
+  - **Tests:** 1,080 checks on x86-64 and AArch64 (945 OpenSSL), ACVP-style suite (contexts 0 / 4 / 255 / 256 bytes, hint and `z` bound encodings)
+  - **Known boundaries:** The signing kernels are audited through probes, also over a field-sensitive `SignState` (secret `s1` / `s2` / `t0`, public `A` and `Params`); the rejection-loop driver itself is not
+- **HPKE + X-Wing:**
+  - **Standard:** RFC 9180, `0x647A`
+  - **Code (lines):** [`lib/crypto_hpke.aln`](../lib/crypto_hpke.aln) (1,052)
+  - **Capability:** `--caps none`
+  - **Constant-time status / CT-taint:** Composition of the primitives above
+  - **Lean 4:** None
+  - **Tests:** 121 checks (all 4 modes + X-Wing KATs), 485-check bidirectional differential against an independent Python + OpenSSL RFC 9180 / X-Wing oracle (4 modes x AES-128-GCM / AES-256-GCM / ChaCha20-Poly1305)
+  - **Known boundaries:** OpenSSL has no HPKE API, so the oracle is a reference implementation over OpenSSL primitives
+- **TLS 1.3 (+ `X25519MLKEM768`, ML-DSA certs, PSK):**
+  - **Standard:** RFC 8446, `0x11EC`, `0x0904`-`0x0906`
+  - **Code (lines):** [`lib/acr_tls.aln`](../lib/acr_tls.aln) (1,981), [`acr_tls_msg.aln`](../lib/acr_tls_msg.aln) (1,048), [`acr_tls_asn1.aln`](../lib/acr_tls_asn1.aln) (1,080), [`acr_tls_psk.aln`](../lib/acr_tls_psk.aln) (366), [`acr_tls_pqc.aln`](../lib/acr_tls_pqc.aln) (118), [`acr_tls_vault.aln`](../lib/acr_tls_vault.aln) (87), [`acr_grpc_tls.aln`](../lib/acr_grpc_tls.aln) (366)
+  - **Capability:** `!io !fs-ro !actors` (`--acr`)
+  - **Constant-time status / CT-taint:** Inherits primitive status; Finished/binder compares use `bytes-ct-eq`. Not audited
+  - **Lean 4:** `TlsAndAsn1Proofs` (model, 70: single-owner epochs, record limits, DER canonicality), `TlsQuicKeyScheduleExtractedProof` (extracted suite and record guards); `QuicTlsStateProofs` (model: dual-hash key schedule, PSK suite binding, HelloRetryRequest transcript, hybrid share sizes and zero-share rejection)
+  - **Tests:** `t63` (x86-64 `-O1`/`-O2`, AArch64), `t62`, `t_m4_tls_hardening`, `t34` mTLS, live OpenSSL interop
+  - **Known boundaries:** No 0-RTT; no composite certs; opt-in `SecretBuf` vaults ([`acr_tls_vault.aln`](../lib/acr_tls_vault.aln)) hold ticket keys, client tickets and single-use handshake seeds, while the live connection keeps GC-string copies of its traffic secrets (dropped, not wiped)
+- **QUIC v1 (+ hybrid, AES-256-GCM-SHA384, ML-DSA, HW AEAD):**
+  - **Standard:** RFC 9000/9001 subset
+  - **Code (lines):** [`lib/acr_quic.aln`](../lib/acr_quic.aln) (2,000), [`acr_quic_crypto.aln`](../lib/acr_quic_crypto.aln) (868), [`acr_quic_wire.aln`](../lib/acr_quic_wire.aln) (1,172), [`acr_quic_cc.aln`](../lib/acr_quic_cc.aln) (323), [`acr_quic_pqc.aln`](../lib/acr_quic_pqc.aln) (55)
+  - **Capability:** `!io !fs-ro !actors` (`--acr`)
+  - **Constant-time status / CT-taint:** Zero-share checks with `ct-eq`; header protection rows in linked `dudect`. Not audited
+  - **Lean 4:** `TlsQuicKeyScheduleExtractedProof` (extracted guards and AEAD counters); `QuicTlsStateProofs` (model: RFC 9001 Section 6 Key Update and 6.6 AEAD limits), `QuicH2Safety` (model, in [`bench/verify/acr/`](../bench/verify/acr/))
+  - **Tests:** `t64` (111 offline vectors incl. pinned SHA-384 schedule, 11 `SecretBuf` vault checks, 13 live handshakes incl. ML-DSA-44/65/87 with key updates, 4 OpenSSL PQ / AES-256-GCM-SHA384 interop, `ALIEN_NO_HW_AEAD=1` child) on x86-64 and AArch64
+  - **Known boundaries:** Subset implementation; `SecretBuf` vaults ([`acr_quic_pqc.aln`](../lib/acr_quic_pqc.aln)) hold 1-RTT secrets of either hash, but the connection actor's own GC-string copies are dropped, not wiped; the hybrid ML-KEM seed and X25519 scalar are HKDF-derived from one CSPRNG X25519 scalar under distinct labels
+- **ASN.1 / X.509 / PEM:**
+  - **Standard:** X.690, RFC 5280/6125/7468
+  - **Code (lines):** [`lib/asn1.aln`](../lib/asn1.aln) (1,434), [`x509.aln`](../lib/x509.aln) (1,510), [`x509_ext.aln`](../lib/x509_ext.aln) (1,137), [`x509_verify.aln`](../lib/x509_verify.aln) (421), [`pem.aln`](../lib/pem.aln) (416)
+  - **Capability:** `--caps none`
+  - **Constant-time status / CT-taint:** Public-data parsing with byte, depth and node bounds
+  - **Lean 4:** `TlsAndAsn1Proofs` (model, DER)
+  - **Tests:** Hostile PKI suite (65,000 mutants), Wycheproof corpus DER / key classes, live OpenSSL oracle
+  - **Known boundaries:** Parsers are a primary DoS surface
+- **ML-DSA X.509:**
+  - **Standard:** LAMPS ML-DSA certs
+  - **Code (lines):** [`lib/x509_pqc.aln`](../lib/x509_pqc.aln) (367)
+  - **Capability:** `--caps none`
+  - **Constant-time status / CT-taint:** `both` keys checked with `ct-eq`
+  - **Lean 4:** None
+  - **Tests:** `pqc_x509_ssh_test` at `-O1`/`-O2` with live OpenSSL
+- **JWT / JWKS / OTP:**
+  - **Standard:** RFC 7515-7519, 8037, 8725, 4226, 6238
+  - **Code (lines):** [`lib/webauth.aln`](../lib/webauth.aln) (929), [`lib/webauth_jwks.aln`](../lib/webauth_jwks.aln) (515)
+  - **Capability:** `--caps none`
+  - **Constant-time status / CT-taint:** `ct-eq` for HMAC tags; P-256 via `x509_crypto`
+  - **Lean 4:** None
+  - **Tests:** 96/96 OpenSSL JWKS/JWS on 4 configurations
+  - **Known boundaries:** Algorithm-confusion policy is in scope
+- **Noise, age, Argon2, Bech32:**
+  - **Standard:** Noise XX/IK/NK, age v1, RFC 9106, BIP-173/350
+  - **Code (lines):** [`noise.aln`](../lib/noise.aln) (568), [`age.aln`](../lib/age.aln) (548), [`argon2.aln`](../lib/argon2.aln) (1,102), [`bech32.aln`](../lib/bech32.aln) (396)
+  - **Capability:** `--caps none`
+  - **Constant-time status / CT-taint:** Argon2d data-dependent by spec; Bech32 uniform scanning. Not audited
+  - **Lean 4:** None
+  - **Tests:** 244 checks + 8,000 hostile inputs
+  - **Known boundaries:** Lower priority
+- **OS CSPRNG, `SecretBuf`, zeroization:**
+  - **Standard:** `getrandom(2)`, `arc4random_buf`, `BCryptGenRandom`
+  - **Code (lines):** [`src/xa_air_rt_w1_sys.aln`](../src/xa_air_rt_w1_sys.aln) (1,780), [`src/xa_air_rt_pal_lib.aln`](../src/xa_air_rt_pal_lib.aln) (1,667), [`src/xa_air_rt_pal_ffi.aln`](../src/xa_air_rt_pal_ffi.aln) (2,670), [`lib/crypto_secret.aln`](../lib/crypto_secret.aln) (374)
+  - **Capability:** `!fs-ro` (entropy), `!ffi` (`SecretBuf`)
+  - **Constant-time status / CT-taint:** No userspace pool or fallback; `secret-ct-eq` full-length scan; zeroization survives `-O2` (checked with `objdump`); best-effort `mlock` for `secret-new-locked` / `secret-lock!`
+  - **Lean 4:** None
+  - **Tests:** Full CSPRNG/SecretBuf suite incl. AArch64 parity, `mlock` VmLck/`ulimit -l 0` fallback and `--caps none` separation
+  - **Known boundaries:** GC `str` copies cannot be wiped
+- **CT-taint verifier (assurance tool):**
+  - **Standard:** n/a
+  - **Code (lines):** [`tools/ir_verify/xa_irv_ct_air.aln`](../tools/ir_verify/xa_irv_ct_air.aln) (1,922), [`xa_irv_ct.aln`](../tools/ir_verify/xa_irv_ct.aln) (1,275), [`xa_irv_ct_a64.aln`](../tools/ir_verify/xa_irv_ct_a64.aln) (881), leaf auditor [`xa_irv_ct_leaf.aln`](../tools/ir_verify/xa_irv_ct_leaf.aln) and [`xa_irv_ct_leaf_a64.aln`](../tools/ir_verify/xa_irv_ct_leaf_a64.aln)
+  - **Capability:** Tool
+  - **Constant-time status / CT-taint:** A false PASS here undermines every CT-taint and `--ct-leaf` row above
+  - **Lean 4:** None
+  - **Tests:** 741 CT-taint + 49 user-ergonomics + 53 `crypto_safe` static checks; 129 leaf-audit checks on both targets and 71/71 decoder/taint unit regressions
+  - **Known boundaries:** Soundness review requested
 
 ## 4. Lean 4 Proof Inventory: Extraction vs Reference Model
 
@@ -85,35 +252,139 @@ The proof gate runs `./bench/verify/run_verify.aln --verify-acr-file <file>` on 
 - **Extraction-grounded** files state theorems about Lean definitions that `alien-lean` generated from the shipped `.aln` source. The bridge modules are re-extracted on every gate run and any stale or hand-edited byte fails. They model the source arithmetic (including 61-bit fixnum wrapping) on the stated input ranges, **not** the compiled machine code or its timing.
 - **Reference-model** files state theorems about Lean definitions written by hand to mirror the shipped algorithm. A divergence between model and code would not be caught by Lean; it is covered only by tests and review.
 
-| File | Lines | Public theorems | Kind | What it covers |
-|---|---:|---:|---|---|
-| [`Field25519Extracted.lean`](../bench/verify/crypto/Field25519Extracted.lean) | 2,014 | 101 | Extraction bridge | `alien-lean` output for `lib/crypto_field25519.aln` (101 generic value-model lemmas) |
-| [`Field25519ExtractedProof.lean`](../bench/verify/crypto/Field25519ExtractedProof.lean) | 487 | 72 | **Extraction** | Field limb arithmetic over the extracted definitions |
-| [`Scalar25519Extracted.lean`](../bench/verify/crypto/Scalar25519Extracted.lean) | 1,953 | 101 | Extraction bridge | `cond-add-l`, `sub-l-borrow`, `muladd-inner` from `crypto_scalar25519.aln` |
-| [`Scalar25519ExtractedProof.lean`](../bench/verify/crypto/Scalar25519ExtractedProof.lean) | 453 | 23 | **Extraction** | CT `s < L` borrow chain, canonical `[0, L)` output, overflow-free diagonals |
-| [`MlKemNttExtracted.lean`](../bench/verify/crypto/MlKemNttExtracted.lean) | 2,012 | 101 | Extraction bridge | Montgomery / Barrett / `fqmul` / `compress-d` / `decompress-d` |
-| [`MlKemNttExtractedProof.lean`](../bench/verify/crypto/MlKemNttExtractedProof.lean) | 724 | 57 | **Extraction** | Exact reduction mod 3329 with ranges, FIPS 203 compression, and full seven-layer forward/inverse coefficient round trip with Montgomery normalization |
-| [`MlDsaNttExtracted.lean`](../bench/verify/crypto/MlDsaNttExtracted.lean) | 2,117 | 101 | Extraction bridge | Scalar FIPS 204 source slice; generic value-model lemmas |
-| [`MlDsaNttExtractedProof.lean`](../bench/verify/crypto/MlDsaNttExtractedProof.lean) | 2,038 | 87 | **Extraction** | Full eight-layer forward/inverse coefficient round trip with Montgomery normalization, Power2Round, both Decompose parameter sets, bounded hint round trips, norm and reject masks |
-| [`P256Extracted.lean`](../bench/verify/crypto/P256Extracted.lean) | 2,216 | 101 | Extraction bridge | Macro-expanded field and scalar limbs, including multiplication and squaring |
-| [`P256ExtractedProof.lean`](../bench/verify/crypto/P256ExtractedProof.lean) | 1,093 | 40 | **Extraction** | Field addition, subtraction, negation, canonicalization, and overflow-free Montgomery multiplication and squaring on loose operands below `4p`; scalar addition and reduction; masks |
-| [`AesCtExtracted.lean`](../bench/verify/crypto/AesCtExtracted.lean) | 1,989 | 101 | Extraction bridge | Bitsliced AES core of `crypto_aes_ct.aln` |
-| [`AesCtExtractedProof.lean`](../bench/verify/crypto/AesCtExtractedProof.lean) | 641 | 67 | **Extraction** | 113-gate S-box equals FIPS 197 S-box, MixColumns, ShiftRows, `rcon-next` |
-| [`Poly1305Extracted.lean`](../bench/verify/crypto/Poly1305Extracted.lean) | 1,953 | 101 | Extraction bridge | Poly1305 clamp, multiply-reduce and freeze limbs of `crypto.aln` |
-| [`Poly1305ExtractedProof.lean`](../bench/verify/crypto/Poly1305ExtractedProof.lean) | 299 | 37 | **Extraction** | RFC 8439 clamp, no 61-bit overflow, congruence mod `2^130 - 5`, canonical freeze |
-| [`ChaChaGhashExtracted.lean`](../bench/verify/crypto/ChaChaGhashExtracted.lean) | 2,004 | 101 | Extraction bridge | ChaCha20 quarter-round macro of `crypto.aln`, software GHASH carry-less multiply and GCM reduction of `crypto_hpke.aln` |
-| [`ChaChaGhashExtractedProof.lean`](../bench/verify/crypto/ChaChaGhashExtractedProof.lean) | 1,622 | 55 | **Extraction** | Quarter round for every u32 input (fixnum bounds, both inverse laws, RFC 8439 2.3.2 block via the model schedule); exact Karatsuba GHASH multiplication and reduction mod `x^128 + x^7 + x^2 + x + 1` for every pair of 128-bit operands |
-| [`TlsQuicKeyScheduleExtracted.lean`](../bench/verify/crypto/TlsQuicKeyScheduleExtracted.lean) | 2,361 | 101 | Extraction bridge | Source slices from `lib/acr_tls*.aln` and `lib/acr_quic*.aln` |
-| [`TlsQuicKeyScheduleExtractedProof.lean`](../bench/verify/crypto/TlsQuicKeyScheduleExtractedProof.lean) | 267 | 14 | **Extraction** | TLS suite widths and record sequence/limit guards; QUIC replay-floor and interval logic, reserved-bit guards, nonce boundary, and AEAD counter updates that preserve the remaining key-update state |
-| [`Field25519Proofs.lean`](../bench/verify/crypto/Field25519Proofs.lean) | 1,576 | 132 | Reference model | `GF(2^255 - 19)` arithmetic, inversion, ladder invariants |
-| [`Ed25519Proofs.lean`](../bench/verify/crypto/Ed25519Proofs.lean) | 1,029 | 71 | Reference model | Edwards group laws, scalar reduction, canonical signature checks |
-| [`Poly1305Proofs.lean`](../bench/verify/crypto/Poly1305Proofs.lean) | 1,610 | 75 | Reference model | 5x26-bit limb bounds, carry reduction, final subtraction |
-| [`ChaChaGhashAesProofs.lean`](../bench/verify/crypto/ChaChaGhashAesProofs.lean) | 2,335 | 196 | Reference model | ChaCha20 quarter-round, counters, GHASH `GF(2^128)`, AES-GCM algebra |
-| [`MlKemProofs.lean`](../bench/verify/crypto/MlKemProofs.lean) | 3,496 | 123 | Reference model | NTT / INTT, basemul, `Compress_d`, modulus check, FO rejection |
-| [`MlDsaProofs.lean`](../bench/verify/crypto/MlDsaProofs.lean) | 267 | 17 | Reference model | ML-DSA reductions and rounding |
-| [`TlsAndAsn1Proofs.lean`](../bench/verify/crypto/TlsAndAsn1Proofs.lean) | 2,124 | 70 | Reference model | TLS single-owner epochs, record limits, DER / PKCS#1 / PSS canonicality |
-| [`QuicTlsStateProofs.lean`](../bench/verify/crypto/QuicTlsStateProofs.lean) | 1,151 | 91 | Reference model | QUIC RFC 9001 Section 6 Key Update (commit only after next-phase authentication, `rx_phase = updates mod 2` on reachable states, 6.2 initiation guard) and 6.6 AEAD limits; TLS 1.3 dual-hash widths, PSK suite binding, HelloRetryRequest transcript binding, `X25519MLKEM768` sizes, zero-share rejection, combiner injectivity |
-| **Total (26 files)** | | **2,136** | | 452 in the 9 extraction proof files + 909 bridge lemmas (9 x 101) + 775 in the 8 reference-model files; **2,387** including 251 private helper lemmas |
+- **[`Field25519Extracted.lean`](../bench/verify/crypto/Field25519Extracted.lean):**
+  - **Lines:** 2,014
+  - **Public theorems:** 101
+  - **Kind:** Extraction bridge
+  - **What it covers:** `alien-lean` output for `lib/crypto_field25519.aln` (101 generic value-model lemmas)
+- **[`Field25519ExtractedProof.lean`](../bench/verify/crypto/Field25519ExtractedProof.lean):**
+  - **Lines:** 487
+  - **Public theorems:** 72
+  - **Kind:** **Extraction**
+  - **What it covers:** Field limb arithmetic over the extracted definitions
+- **[`Scalar25519Extracted.lean`](../bench/verify/crypto/Scalar25519Extracted.lean):**
+  - **Lines:** 1,953
+  - **Public theorems:** 101
+  - **Kind:** Extraction bridge
+  - **What it covers:** `cond-add-l`, `sub-l-borrow`, `muladd-inner` from `crypto_scalar25519.aln`
+- **[`Scalar25519ExtractedProof.lean`](../bench/verify/crypto/Scalar25519ExtractedProof.lean):**
+  - **Lines:** 453
+  - **Public theorems:** 23
+  - **Kind:** **Extraction**
+  - **What it covers:** CT `s < L` borrow chain, canonical `[0, L)` output, overflow-free diagonals
+- **[`MlKemNttExtracted.lean`](../bench/verify/crypto/MlKemNttExtracted.lean):**
+  - **Lines:** 2,012
+  - **Public theorems:** 101
+  - **Kind:** Extraction bridge
+  - **What it covers:** Montgomery / Barrett / `fqmul` / `compress-d` / `decompress-d`
+- **[`MlKemNttExtractedProof.lean`](../bench/verify/crypto/MlKemNttExtractedProof.lean):**
+  - **Lines:** 724
+  - **Public theorems:** 57
+  - **Kind:** **Extraction**
+  - **What it covers:** Exact reduction mod 3329 with ranges, FIPS 203 compression, and full seven-layer forward/inverse coefficient round trip with Montgomery normalization
+- **[`MlDsaNttExtracted.lean`](../bench/verify/crypto/MlDsaNttExtracted.lean):**
+  - **Lines:** 2,117
+  - **Public theorems:** 101
+  - **Kind:** Extraction bridge
+  - **What it covers:** Scalar FIPS 204 source slice; generic value-model lemmas
+- **[`MlDsaNttExtractedProof.lean`](../bench/verify/crypto/MlDsaNttExtractedProof.lean):**
+  - **Lines:** 2,038
+  - **Public theorems:** 87
+  - **Kind:** **Extraction**
+  - **What it covers:** Full eight-layer forward/inverse coefficient round trip with Montgomery normalization, Power2Round, both Decompose parameter sets, bounded hint round trips, norm and reject masks
+- **[`P256Extracted.lean`](../bench/verify/crypto/P256Extracted.lean):**
+  - **Lines:** 2,216
+  - **Public theorems:** 101
+  - **Kind:** Extraction bridge
+  - **What it covers:** Macro-expanded field and scalar limbs, including multiplication and squaring
+- **[`P256ExtractedProof.lean`](../bench/verify/crypto/P256ExtractedProof.lean):**
+  - **Lines:** 1,093
+  - **Public theorems:** 40
+  - **Kind:** **Extraction**
+  - **What it covers:** Field addition, subtraction, negation, canonicalization, and overflow-free Montgomery multiplication and squaring on loose operands below `4p`; scalar addition and reduction; masks
+- **[`AesCtExtracted.lean`](../bench/verify/crypto/AesCtExtracted.lean):**
+  - **Lines:** 1,989
+  - **Public theorems:** 101
+  - **Kind:** Extraction bridge
+  - **What it covers:** Bitsliced AES core of `crypto_aes_ct.aln`
+- **[`AesCtExtractedProof.lean`](../bench/verify/crypto/AesCtExtractedProof.lean):**
+  - **Lines:** 641
+  - **Public theorems:** 67
+  - **Kind:** **Extraction**
+  - **What it covers:** 113-gate S-box equals FIPS 197 S-box, MixColumns, ShiftRows, `rcon-next`
+- **[`Poly1305Extracted.lean`](../bench/verify/crypto/Poly1305Extracted.lean):**
+  - **Lines:** 1,953
+  - **Public theorems:** 101
+  - **Kind:** Extraction bridge
+  - **What it covers:** Poly1305 clamp, multiply-reduce and freeze limbs of `crypto.aln`
+- **[`Poly1305ExtractedProof.lean`](../bench/verify/crypto/Poly1305ExtractedProof.lean):**
+  - **Lines:** 299
+  - **Public theorems:** 37
+  - **Kind:** **Extraction**
+  - **What it covers:** RFC 8439 clamp, no 61-bit overflow, congruence mod `2^130 - 5`, canonical freeze
+- **[`ChaChaGhashExtracted.lean`](../bench/verify/crypto/ChaChaGhashExtracted.lean):**
+  - **Lines:** 2,004
+  - **Public theorems:** 101
+  - **Kind:** Extraction bridge
+  - **What it covers:** ChaCha20 quarter-round macro of `crypto.aln`, software GHASH carry-less multiply and GCM reduction of `crypto_hpke.aln`
+- **[`ChaChaGhashExtractedProof.lean`](../bench/verify/crypto/ChaChaGhashExtractedProof.lean):**
+  - **Lines:** 1,622
+  - **Public theorems:** 55
+  - **Kind:** **Extraction**
+  - **What it covers:** Quarter round for every u32 input (fixnum bounds, both inverse laws, RFC 8439 2.3.2 block via the model schedule); exact Karatsuba GHASH multiplication and reduction mod `x^128 + x^7 + x^2 + x + 1` for every pair of 128-bit operands
+- **[`TlsQuicKeyScheduleExtracted.lean`](../bench/verify/crypto/TlsQuicKeyScheduleExtracted.lean):**
+  - **Lines:** 2,361
+  - **Public theorems:** 101
+  - **Kind:** Extraction bridge
+  - **What it covers:** Source slices from `lib/acr_tls*.aln` and `lib/acr_quic*.aln`
+- **[`TlsQuicKeyScheduleExtractedProof.lean`](../bench/verify/crypto/TlsQuicKeyScheduleExtractedProof.lean):**
+  - **Lines:** 267
+  - **Public theorems:** 14
+  - **Kind:** **Extraction**
+  - **What it covers:** TLS suite widths and record sequence/limit guards; QUIC replay-floor and interval logic, reserved-bit guards, nonce boundary, and AEAD counter updates that preserve the remaining key-update state
+- **[`Field25519Proofs.lean`](../bench/verify/crypto/Field25519Proofs.lean):**
+  - **Lines:** 1,576
+  - **Public theorems:** 132
+  - **Kind:** Reference model
+  - **What it covers:** `GF(2^255 - 19)` arithmetic, inversion, ladder invariants
+- **[`Ed25519Proofs.lean`](../bench/verify/crypto/Ed25519Proofs.lean):**
+  - **Lines:** 1,029
+  - **Public theorems:** 71
+  - **Kind:** Reference model
+  - **What it covers:** Edwards group laws, scalar reduction, canonical signature checks
+- **[`Poly1305Proofs.lean`](../bench/verify/crypto/Poly1305Proofs.lean):**
+  - **Lines:** 1,610
+  - **Public theorems:** 75
+  - **Kind:** Reference model
+  - **What it covers:** 5x26-bit limb bounds, carry reduction, final subtraction
+- **[`ChaChaGhashAesProofs.lean`](../bench/verify/crypto/ChaChaGhashAesProofs.lean):**
+  - **Lines:** 2,335
+  - **Public theorems:** 196
+  - **Kind:** Reference model
+  - **What it covers:** ChaCha20 quarter-round, counters, GHASH `GF(2^128)`, AES-GCM algebra
+- **[`MlKemProofs.lean`](../bench/verify/crypto/MlKemProofs.lean):**
+  - **Lines:** 3,496
+  - **Public theorems:** 123
+  - **Kind:** Reference model
+  - **What it covers:** NTT / INTT, basemul, `Compress_d`, modulus check, FO rejection
+- **[`MlDsaProofs.lean`](../bench/verify/crypto/MlDsaProofs.lean):**
+  - **Lines:** 267
+  - **Public theorems:** 17
+  - **Kind:** Reference model
+  - **What it covers:** ML-DSA reductions and rounding
+- **[`TlsAndAsn1Proofs.lean`](../bench/verify/crypto/TlsAndAsn1Proofs.lean):**
+  - **Lines:** 2,124
+  - **Public theorems:** 70
+  - **Kind:** Reference model
+  - **What it covers:** TLS single-owner epochs, record limits, DER / PKCS#1 / PSS canonicality
+- **[`QuicTlsStateProofs.lean`](../bench/verify/crypto/QuicTlsStateProofs.lean):**
+  - **Lines:** 1,151
+  - **Public theorems:** 91
+  - **Kind:** Reference model
+  - **What it covers:** QUIC RFC 9001 Section 6 Key Update (commit only after next-phase authentication, `rx_phase = updates mod 2` on reachable states, 6.2 initiation guard) and 6.6 AEAD limits; TLS 1.3 dual-hash widths, PSK suite binding, HelloRetryRequest transcript binding, `X25519MLKEM768` sizes, zero-share rejection, combiner injectivity
+- **Total (26 files):**
+  - **Public theorems:** **2,136**
+  - **What it covers:** 452 in the 9 extraction proof files + 909 bridge lemmas (9 x 101) + 775 in the 8 reference-model files; **2,387** including 251 private helper lemmas
 
 **Extraction-grounded total**: 1,361 public theorems (909 bridge + 452 proof) are stated over `alien-lean` output of shipped source.
 

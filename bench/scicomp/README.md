@@ -11,14 +11,12 @@ preconditioner, `A @ x`, `solve_ivp(method='Radau')` for the stiff problem, `sol
 
 ## Workloads
 
-| Workload | What is timed |
-|---|---|
-| `pcg_poisson200` | 2D Poisson 200x200 (40,000 unknowns, 199,200 nonzeros), Jacobi PCG to relative residual 1e-10 |
-| `spmv_1c` / `spmv_8c` | 100 CSR SpMVs of the same matrix on 1 core and on 8 cores |
-| `vdp_rodas3` | Van der Pol mu = 1000 on [0, 3000], rtol 1e-6, atol 1e-9, analytic Jacobian (RODAS3; SciPy Radau) |
-| `lorenz_rk45` | 20 Lorenz trajectories on [0, 20], Dormand-Prince RK45 at rtol 1e-9, atol 1e-12 |
-| `spline_100k` | not-a-knot cubic spline build on 100,000 knots plus 500,000 sorted evaluations |
-| `quad_1000` | 1,000 adaptive integrals of 1/(1 + c x^2) + sqrt(x) to 1e-10 (limit 200 subintervals) |
+- **`pcg_poisson200`:** 2D Poisson 200x200 (40,000 unknowns, 199,200 nonzeros), Jacobi PCG to relative residual 1e-10
+- **`spmv_1c` / `spmv_8c`:** 100 CSR SpMVs of the same matrix on 1 core and on 8 cores
+- **`vdp_rodas3`:** Van der Pol mu = 1000 on [0, 3000], rtol 1e-6, atol 1e-9, analytic Jacobian (RODAS3; SciPy Radau)
+- **`lorenz_rk45`:** 20 Lorenz trajectories on [0, 20], Dormand-Prince RK45 at rtol 1e-9, atol 1e-12
+- **`spline_100k`:** not-a-knot cubic spline build on 100,000 knots plus 500,000 sorted evaluations
+- **`quad_1000`:** 1,000 adaptive integrals of 1/(1 + c x^2) + sqrt(x) to 1e-10 (limit 200 subintervals)
 
 ## Results
 
@@ -32,15 +30,55 @@ start: 05:30:39 up 2 days, 22:30, 51 users,  load average: 209.29, 203.35, 211.4
 end:   05:32:42 up 2 days, 22:32, 52 users,  load average: 181.70, 196.94, 208.24
 ```
 
-| Workload | Alien -O2 | C -O3 | Rust -O | Go | Python/SciPy | Alien / C |
-|---|---:|---:|---:|---:|---:|---:|
-| `pcg_poisson200` | 217.89 | 107.94 | 124.37 | 186.01 | 104.86 | 2.02x |
-| `spmv_1c` | 57.25 | 11.59 | 15.96 | 28.13 | 15.30 | 4.94x |
-| `spmv_8c` | 55.99 | 33.74 | 68.49 | 26.87 | -- | 1.66x |
-| `vdp_rodas3` | 5.14 | 1.04 | 1.21 | 1.65 | 199.46 | 4.92x |
-| `lorenz_rk45` | 55.11 | 7.87 | 6.95 | 15.52 | 2328.14 | 7.00x |
-| `spline_100k` | 21.52 | 14.49 | 24.28 | 8.25 | 31.25 | 1.49x |
-| `quad_1000` | 17.43 | 3.21 | 1.64 | 4.97 | 38.43 | 5.42x |
+- **`pcg_poisson200`:**
+  - **Alien -O2:** 217.89
+  - **C -O3:** 107.94
+  - **Rust -O:** 124.37
+  - **Go:** 186.01
+  - **Python/SciPy:** 104.86
+  - **Alien / C:** 2.02x
+- **`spmv_1c`:**
+  - **Alien -O2:** 57.25
+  - **C -O3:** 11.59
+  - **Rust -O:** 15.96
+  - **Go:** 28.13
+  - **Python/SciPy:** 15.30
+  - **Alien / C:** 4.94x
+- **`spmv_8c`:**
+  - **Alien -O2:** 55.99
+  - **C -O3:** 33.74
+  - **Rust -O:** 68.49
+  - **Go:** 26.87
+  - **Python/SciPy:** --
+  - **Alien / C:** 1.66x
+- **`vdp_rodas3`:**
+  - **Alien -O2:** 5.14
+  - **C -O3:** 1.04
+  - **Rust -O:** 1.21
+  - **Go:** 1.65
+  - **Python/SciPy:** 199.46
+  - **Alien / C:** 4.92x
+- **`lorenz_rk45`:**
+  - **Alien -O2:** 55.11
+  - **C -O3:** 7.87
+  - **Rust -O:** 6.95
+  - **Go:** 15.52
+  - **Python/SciPy:** 2328.14
+  - **Alien / C:** 7.00x
+- **`spline_100k`:**
+  - **Alien -O2:** 21.52
+  - **C -O3:** 14.49
+  - **Rust -O:** 24.28
+  - **Go:** 8.25
+  - **Python/SciPy:** 31.25
+  - **Alien / C:** 1.49x
+- **`quad_1000`:**
+  - **Alien -O2:** 17.43
+  - **C -O3:** 3.21
+  - **Rust -O:** 1.64
+  - **Go:** 4.97
+  - **Python/SciPy:** 38.43
+  - **Alien / C:** 5.42x
 
 - Alien beats SciPy on the stiff solve (39x, RODAS3 against Radau with Python callbacks), Lorenz (42x), the spline
   (1.45x) and quadrature (2.2x), and beats Rust on the 8-core SpMV and the spline. It trails C on every workload.

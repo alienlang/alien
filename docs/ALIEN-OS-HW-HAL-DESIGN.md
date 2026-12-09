@@ -1,6 +1,6 @@
 # AlienOS Hardware HAL & Universal Device Brokers: Proven Device Access, Embedded `T0`/`T1` HAL & Real-Metal Ring-3 IOMMU Drivers
 
-- **Status**: approved (v1.19, maintainer-after-escalation per `docs/DESIGN-REVIEW.md`). Track `ahal-1` (the proven device-access core of Section 13: the 28 roots, `H1..H27` in Lean 4, the row-level validator, `AOSH1` and the `DevOutcome` ABI) is implemented and checked by `make verify-alienhal`. Track `ahal-2a` (the core API freeze: `lib/os_hal_types.aln`, `lib/os_hal_core.aln`, the shared `examples/alien_os/hal/build_hal.aln` and `tests/run_os_hal_modularity_test.aln`) is implemented and checked by `make test-os-hal`, except `lib/os_hal_leaf.aln`, which is next now that the `D4a` intrinsics have landed; its frozen type and record field lists are in Appendix A.1. Track `ahal-5` has its pure firmware-table parsers (`lib/os_hal_fdt.aln`, `lib/os_hal_acpi.aln`, `tests/run_alienhal_platform_test.aln`). The other tracks are not yet implemented. Raw flash hosts no AlienFS store in v1: by coordination decision, the writable raw-flash journal (`AOSEJ2`) is a separate companion design, the AlienOS HW-HAL Flash Journal design, with its own model-checked proof gate (track `ahal-2b`) and the AlienFS `D2` ratifications it needs (Sections 6.2, 12).
+- **Status**: approved (v1.19, maintainer-after-escalation per `docs/DESIGN-REVIEW.md`). Track `ahal-1` (the proven device-access core of Section 13: the 28 roots, `H1..H27` in Lean 4, the row-level validator, `AOSH1` and the `DevOutcome` ABI) is implemented and checked by `make verify-alienhal`. Track `ahal-2a` (the core API freeze and layer-1 leaves: `lib/os_hal_types.aln`, `lib/os_hal_leaf.aln`, `lib/os_hal_core.aln`, the shared `examples/alien_os/hal/build_hal.aln`, `tests/run_os_hal_core_test.aln`, `tests/run_os_hal_leaf_test.aln` and `tests/run_os_hal_modularity_test.aln`) is complete and checked by `make test-os-hal`; its frozen type and record field lists are in Appendix A.1. Track `ahal-5` has its pure firmware-table parsers (`lib/os_hal_fdt.aln`, `lib/os_hal_acpi.aln`, `tests/run_alienhal_platform_test.aln`). The other tracks are not yet implemented. Raw flash hosts no AlienFS store in v1: by coordination decision, the writable raw-flash journal (`AOSEJ2`) is a separate companion design, the AlienOS HW-HAL Flash Journal design, with its own model-checked proof gate (track `ahal-2b`) and the AlienFS `D2` ratifications it needs (Sections 6.2, 12).
 - **Scope**: One capability-native hardware layer for AlienOS across all tiers (`T0`/`T1` embedded, `T2` server, `T3-Wasm` browser, `T3-HW` desktop, plus the pre-kernel `BOOT-STAGE1` profile): (1) **Universal Device Brokers** for trusted time, hardware entropy feeding the crypto-owned CSPRNG, watchdog/power, root-of-trust devices and sensors; (2) a bare-metal **embedded HAL** (UART, SPI, I2C, GPIO, DMA) whose raw SPI-NOR/SPI-NAND drivers serve boot-slot and signed-image reads in v1, the writable journaled AlienFS backend being a companion design with its own proof gate (Section 6.2); (3) **real-metal Ring-3 drivers** confined by an IOMMU (NVMe, USB xHCI + HID boot protocol) over ACPI static tables, PCIe, Intel VT-d and Arm SMMUv3, plus the Arm64 platform core (DTB, GICv3, generic timer, PSCI); and (4) **Proven Device Access** (`lib/os_dev_access.aln`, normative source in Appendix D), 28 pure scalar `fx*` roots mechanically extracted by `build/alien-lean` into `OsDevAccessExtracted.lean`, with the theorems of Section 4.5 proved in `OsDevAccessSafety.lean` + `OsDevAccessObligations.lean` + `AlienOsDevCert.lean` (`make verify-alienhal`; Section 1.3).
 - **Builds On**:
   - [`docs/ALIEN-FS-PROVEN-ACCESS-DESIGN.md`](ALIEN-FS-PROVEN-ACCESS-DESIGN.md) (v42.0): `FsBackend` (Section 6.1), the erase-evidence invariant (Section 1.2), `AOSB`/`AOSK` mount tables and rollover (Section 5.1), the NOR dirty-tail rule (Section 5.2), `DomainState` and the DMA rule (Section 3.1), quarantine (Section 3.2).
@@ -123,26 +123,60 @@ POSIX-era hardware access (`/dev` nodes, `ioctl`, `mmap` of device files, in-ker
 
 ### 3.2 Module Inventory, Imports & Wave R0 Caps
 
-| Module | Allowed Imports | Cap |
-| :--- | :--- | :---: |
-| `lib/os_dev_access.aln` (28 roots, Appendix D) | none | `1,300` |
-| `lib/os_dev_profiles.aln`, `lib/os_dev_cert.aln` (policy rows, validator, `AOSH1`, Lean cert emitter) | `result`, `str`, `os_dev_access` (cert also `os_dev_profiles`) | `1,100` / `700` (profiles raised from 900 for the validator rules of the `ahal-1` review) |
-| `lib/os_dev.aln` (Tier-1 typed broker wrappers) | `result`, `os_sys` | `800` |
-| `lib/os_hal_types.aln` (pure: `DevOutcome`, `BusOp`, interface record types) | `result` | `400` |
-| `lib/os_hal_leaf.aln` (freestanding native leaves: `BusOp` executor, MMIO/PIO and watchdog register leaves) | `result`, `os_hal_types` | `700` |
-| `lib/os_hal_stage1.aln` (`BOOT-STAGE1` only: `stage1-scrub-and-enter`, `tpm-retire-buffers`) | `result`, `os_hal_leaf`, `os_hal_tpm` | `500` |
-| `lib/os_hal_core.aln` (registry, interface records, quarantine, installed-authority registry) | `result`, `os_sys`, `os_dev_access`, `os_hal_types` | `1,400` |
-| `lib/os_hal_{uart,gpio}.aln` | `result`, `os_hal_core` | `600` each |
-| `lib/os_hal_{spi,i2c,dma}.aln` | `result`, `os_hal_core` | `800` each |
-| `lib/os_hal_flash.aln` (raw-flash reads and the boot-slot reader in v1; the companion design adds the `AOSEJ2` journal and the raw-flash `FsBackend`) | `result`, `os_sys`, `os_dev_access`, `os_hal_core` | `1,900` |
-| `lib/os_hal_{spinor,spinand}.aln` (command sets, SFDP, supported-part tables) | `result`, `os_hal_core`, `os_hal_spi` | `1,000` each |
-| `lib/os_time.aln`, `lib/os_time_auth.aln` | `result`, `os_dev_access`, `os_hal_core`; auth also `os_time`, `crypto` (read-only) and the networking broker API | `1,100` / `1,000` |
-| `lib/os_rng.aln`, `lib/os_power.aln` (watchdog, reset), `lib/os_power_xn.aln` (consented transitions, quiesce) | `result`, `os_dev_access`, `os_hal_core`; rng also the crypto DRBG (read-only); `os_power_xn` also `os_power` | `1,000` each |
-| `lib/os_hal_{fdt,acpi,pci,iommu,gic,psci}.aln` | `result`, `os_hal_core` (pci and iommu also `os_dev_access`) | `1,000` / `1,300` / `1,400` / `1,900` / `900` / `500` |
-| `lib/os_hal_{nvme,xhci,hid,sensor,inputd}.aln` | `result`, `os_dev_access`, `os_hal_core` | `1,700` / `1,900` / `700` / `500` / `800` |
-| `lib/os_hal_{tpm,otp}.aln` (freestanding transport and fuse leaves) | `result`, `os_hal_leaf` | `900` / `600` |
-| `lib/os_hal_rot_drv.aln` (runtime TPM/OTP adapters for `tpm_drv` and the kernel) | `result`, `os_dev_access`, `os_hal_core`, `os_hal_tpm`, `os_hal_otp` | `600` |
-| `lib/os_hal_sim_{flash,bus,plat,dev}.aln` (test-only models) | `result`, `os_hal_core` | `1,600` / `1,400` / `1,800` / `1,900` |
+- **`lib/os_dev_access.aln` (28 roots, Appendix D):**
+  - **Allowed Imports:** none
+  - **Cap:** `1,300`
+- **`lib/os_dev_profiles.aln`, `lib/os_dev_cert.aln` (policy rows, validator, `AOSH1`, Lean cert emitter):**
+  - **Allowed Imports:** `result`, `str`, `os_dev_access` (cert also `os_dev_profiles`)
+  - **Cap:** `1,100` / `700` (profiles raised from 900 for the validator rules of the `ahal-1` review)
+- **`lib/os_dev.aln` (Tier-1 typed broker wrappers):**
+  - **Allowed Imports:** `result`, `os_sys`
+  - **Cap:** `800`
+- **`lib/os_hal_types.aln` (pure: `DevOutcome`, `BusOp`, interface record types):**
+  - **Allowed Imports:** `result`
+  - **Cap:** `400`
+- **`lib/os_hal_leaf.aln` (freestanding native leaves: `BusOp` executor, MMIO/PIO and watchdog register leaves):**
+  - **Allowed Imports:** `result`, `os_hal_types`
+  - **Cap:** `700`
+- **`lib/os_hal_stage1.aln` (`BOOT-STAGE1` only: `stage1-scrub-and-enter`, `tpm-retire-buffers`):**
+  - **Allowed Imports:** `result`, `os_hal_leaf`, `os_hal_tpm`
+  - **Cap:** `500`
+- **`lib/os_hal_core.aln` (registry, interface records, quarantine, installed-authority registry):**
+  - **Allowed Imports:** `result`, `os_sys`, `os_dev_access`, `os_hal_types`
+  - **Cap:** `1,400`
+- **`lib/os_hal_{uart,gpio}.aln`:**
+  - **Allowed Imports:** `result`, `os_hal_core`
+  - **Cap:** `600` each
+- **`lib/os_hal_{spi,i2c,dma}.aln`:**
+  - **Allowed Imports:** `result`, `os_hal_core`
+  - **Cap:** `800` each
+- **`lib/os_hal_flash.aln` (raw-flash reads and the boot-slot reader in v1; the companion design adds the `AOSEJ2` journal and the raw-flash `FsBackend`):**
+  - **Allowed Imports:** `result`, `os_sys`, `os_dev_access`, `os_hal_core`
+  - **Cap:** `1,900`
+- **`lib/os_hal_{spinor,spinand}.aln` (command sets, SFDP, supported-part tables):**
+  - **Allowed Imports:** `result`, `os_hal_core`, `os_hal_spi`
+  - **Cap:** `1,000` each
+- **`lib/os_time.aln`, `lib/os_time_auth.aln`:**
+  - **Allowed Imports:** `result`, `os_dev_access`, `os_hal_core`; auth also `os_time`, `crypto` (read-only) and the networking broker API
+  - **Cap:** `1,100` / `1,000`
+- **`lib/os_rng.aln`, `lib/os_power.aln` (watchdog, reset), `lib/os_power_xn.aln` (consented transitions, quiesce):**
+  - **Allowed Imports:** `result`, `os_dev_access`, `os_hal_core`; rng also the crypto DRBG (read-only); `os_power_xn` also `os_power`
+  - **Cap:** `1,000` each
+- **`lib/os_hal_{fdt,acpi,pci,iommu,gic,psci}.aln`:**
+  - **Allowed Imports:** `result`, `os_hal_core` (pci and iommu also `os_dev_access`)
+  - **Cap:** `1,000` / `1,300` / `1,400` / `1,900` / `900` / `500`
+- **`lib/os_hal_{nvme,xhci,hid,sensor,inputd}.aln`:**
+  - **Allowed Imports:** `result`, `os_dev_access`, `os_hal_core`
+  - **Cap:** `1,700` / `1,900` / `700` / `500` / `800`
+- **`lib/os_hal_{tpm,otp}.aln` (freestanding transport and fuse leaves):**
+  - **Allowed Imports:** `result`, `os_hal_leaf`
+  - **Cap:** `900` / `600`
+- **`lib/os_hal_rot_drv.aln` (runtime TPM/OTP adapters for `tpm_drv` and the kernel):**
+  - **Allowed Imports:** `result`, `os_dev_access`, `os_hal_core`, `os_hal_tpm`, `os_hal_otp`
+  - **Cap:** `600`
+- **`lib/os_hal_sim_{flash,bus,plat,dev}.aln` (test-only models):**
+  - **Allowed Imports:** `result`, `os_hal_core`
+  - **Cap:** `1,600` / `1,400` / `1,800` / `1,900`
 
 Every module allowed to import `os_hal_core` may also import `os_hal_types` directly: the frozen types moved to `os_hal_types` when the core API was frozen, and Alien modules do not re-export their imports. Driver families never import each other: they compose through interface records in `os_hal_core` (`FlashChip`, `ClockSource`, `WatchdogOps`, `PlatformOps`, `LinkBackend`, `SensorOps`) wired by the boot image. The `os_hal_sim_*` models are excluded from every deployable profile. The `lib/os_hal_core.aln` cap was raised from `1,300` to `1,400` (within the Wave R0 `2,000`-line limit) for the staged teardown, ticket, vector-identity and `PH-ENABLING` rules of the `ahal-2a` review.
 
@@ -205,31 +239,29 @@ Every state-changing device or broker operation returns a `DevOutcome`, aligned 
 
 The roots are pure scalar `fx*` functions with zero imports (`--caps none --strict-types`), at most 32 arguments, and every argument a root uses is range-checked inside it. Root 8 ignores the focus and shell inputs on desktop profiles and the router input elsewhere, and off desktop it needs only the shell id for SAK and only the focus id otherwise. Some facts are wrapper inputs (projections) the roots take on trust: focus, leases and physical origin (Root 8), vector identity (Root 6 narrows only counts), frame ownership, and, for the companion flash-journal design, its journal-derived `cert_from` and physical blocks. Appendix D is their normative source: it compiles under `--caps none --strict-types`, `build/alien-lean --roots` extracts all 28 with `_typed` companions (45 extracted definitions including helpers), and Lean 4.36.0 typechecks the extraction (`0 sorry`).
 
-| Root | Decides |
-| :--- | :--- |
-| 1 `os-dev-chain-alive` | depth-8 ancestor chain, identical to `os-acc-chain-alive` |
-| 2 `os-dev-lifecycle-ok` | live cap: active, ancestors, boot, owner, generation, device and slot epochs, lease, not quarantined |
-| 3 `os-dev-mmio-map-ok` | page-granular BAR mapping inside a window that ends within 52 bits, permission subset, disjoint from the MSI-X table/PBA pages, no finite lease (as for Roots 4-5) |
-| 4 `os-dev-irq-allowed-core` | vector bind/mask/ack; an untrusted or `REQUIRE-IR` MSI needs remapping and blocked compatibility format |
-| 5 `os-dev-dma-map-allowed-core` | IOMMU mapping: page-granular IOVA containment, permission, frame kind `0`/`2`, caller provenance, isolating IOMMU |
-| 6 `os-dev-derive-allowed-core` | monotonic derivation of MMIO, IRQ or DMA caps only; no `ONESHOT` parent or child; no finite lease; no `RESET`/`ADMIN` ops to untrusted targets |
-| 7 `os-dev-blk-range-ok` | one NVMe command of `count = NLB + 1` LBAs inside the store range |
-| 8 `os-dev-input-route-ok` | events only from authorized devices, except non-SAK keyboard events during desktop lock bootstrap; desktop: every event to the input router; otherwise SAK to the shell, other events to focus |
-| 9 `os-time-sample-ok` | sample acceptance: valid current interval at every quality, no downgrade, quorum for `AUTH`, non-empty merged interval |
-| 10-11 `os-time-merge-lo`, `os-time-merge-hi` | merged interval bounds |
-| 12-13 `os-time-lo-at`, `os-time-hi-at` | drift-widened interval at an elapsed time |
-| 14 `os-time-cert-ok` | certificate valid across the whole interval |
-| 15-16 `os-rng-rct-next`, `os-rng-apt-next` | SP 800-90B repetition count and adaptive proportion steps |
-| 17 `os-rng-release-ok` | DRBG release gate |
-| 18-19 `os-wdt-client-alive`, `os-wdt-pet-ok` | client liveness; no-zombie pet with trial-boot progress |
-| 20-21 `os-power-admit-ok`, `os-power-commit-ok` | power request admission (before the burn) and commit (quiesced, or the kernel deadline path) |
-| 22 `os-flash-op-ok` | legality of one flash command (program commands stay inside one program page) |
-| 23 `os-flash-outcome` | whole-operation outcome: OK, NOT-ISSUED, INDETERMINATE, ECC-FAULT |
-| 24 `os-ej-blank-cert` | blank certification of one program unit |
-| 25 `os-ej-cert-next` | one journal replay step: `INTENT`, `DONE`, `PROG(start, end)`, `BAD` |
-| 26 `os-otp-advance-ok` | monotone OTP counter advance within capacity |
-| 27 `os-sensor-on-ok` | sensor power and capture only with a live controlling channel, a guaranteed privacy indicator and a current `AOSCP1` permit for this sensor and session |
-| 28 `os-consent-ok` | consent-bound request burn: live caller-held `ONESHOT` cap, argument binding, live minter instance, display epoch and consumer incarnation, no lock fence, unexpired |
+- **1 `os-dev-chain-alive`:** depth-8 ancestor chain, identical to `os-acc-chain-alive`
+- **2 `os-dev-lifecycle-ok`:** live cap: active, ancestors, boot, owner, generation, device and slot epochs, lease, not quarantined
+- **3 `os-dev-mmio-map-ok`:** page-granular BAR mapping inside a window that ends within 52 bits, permission subset, disjoint from the MSI-X table/PBA pages, no finite lease (as for Roots 4-5)
+- **4 `os-dev-irq-allowed-core`:** vector bind/mask/ack; an untrusted or `REQUIRE-IR` MSI needs remapping and blocked compatibility format
+- **5 `os-dev-dma-map-allowed-core`:** IOMMU mapping: page-granular IOVA containment, permission, frame kind `0`/`2`, caller provenance, isolating IOMMU
+- **6 `os-dev-derive-allowed-core`:** monotonic derivation of MMIO, IRQ or DMA caps only; no `ONESHOT` parent or child; no finite lease; no `RESET`/`ADMIN` ops to untrusted targets
+- **7 `os-dev-blk-range-ok`:** one NVMe command of `count = NLB + 1` LBAs inside the store range
+- **8 `os-dev-input-route-ok`:** events only from authorized devices, except non-SAK keyboard events during desktop lock bootstrap; desktop: every event to the input router; otherwise SAK to the shell, other events to focus
+- **9 `os-time-sample-ok`:** sample acceptance: valid current interval at every quality, no downgrade, quorum for `AUTH`, non-empty merged interval
+- **10-11 `os-time-merge-lo`, `os-time-merge-hi`:** merged interval bounds
+- **12-13 `os-time-lo-at`, `os-time-hi-at`:** drift-widened interval at an elapsed time
+- **14 `os-time-cert-ok`:** certificate valid across the whole interval
+- **15-16 `os-rng-rct-next`, `os-rng-apt-next`:** SP 800-90B repetition count and adaptive proportion steps
+- **17 `os-rng-release-ok`:** DRBG release gate
+- **18-19 `os-wdt-client-alive`, `os-wdt-pet-ok`:** client liveness; no-zombie pet with trial-boot progress
+- **20-21 `os-power-admit-ok`, `os-power-commit-ok`:** power request admission (before the burn) and commit (quiesced, or the kernel deadline path)
+- **22 `os-flash-op-ok`:** legality of one flash command (program commands stay inside one program page)
+- **23 `os-flash-outcome`:** whole-operation outcome: OK, NOT-ISSUED, INDETERMINATE, ECC-FAULT
+- **24 `os-ej-blank-cert`:** blank certification of one program unit
+- **25 `os-ej-cert-next`:** one journal replay step: `INTENT`, `DONE`, `PROG(start, end)`, `BAD`
+- **26 `os-otp-advance-ok`:** monotone OTP counter advance within capacity
+- **27 `os-sensor-on-ok`:** sensor power and capture only with a live controlling channel, a guaranteed privacy indicator and a current `AOSCP1` permit for this sensor and session
+- **28 `os-consent-ok`:** consent-bound request burn: live caller-held `ONESHOT` cap, argument binding, live minter instance, display epoch and consumer incarnation, no lock fence, unexpired
 
 Roots 22 to 25 serve the raw-flash journal of the companion flash-journal design. In v1 only Root 22's `READ` path and Root 23 run on raw flash; all four stay in the proven set so that design builds on them unchanged.
 
@@ -237,35 +269,33 @@ Roots 22 to 25 serve the raw-flash journal of the companion flash-journal design
 
 Every theorem carries `inFix61` hypotheses on every `Int` parameter and is stated over the extracted `_typed` functions; `OsDevAccessObligations.lean` checks statement types; `0 sorry`, `-DwarningAsError=true`, name-matched `#print axioms`.
 
-| Theorem | Statement |
-| :--- | :--- |
-| **`H1_dev_lifecycle_deny`** | If any Root 2 condition fails, Roots 2-6 return `false`. |
-| **`H2_chain_alive_exact`** | Root 1 is `true` iff `0 <= depth <= 8`, hops below `depth` are `31` and hops at or past it are `0`. |
-| **`H3_mmio_map_confinement`** | Root 3 `true` implies `lease_exp = 0`, `win_off + win_len <= ACC_MAX_ID`, `cap_kind = 0`, `req_perm in {1, 3}` within `cap_ops`, page alignment, `win_off <= map_off`, `map_off + map_len <= win_off + win_len`, and disjointness from `[msix_lo, msix_hi)`. |
-| **`H4_irq_remap_required`** | Root 4 `true` implies `lease_exp = 0`, `0 <= vec_idx < irq_count` and (`is_msi = 1` and `cap_flags &&& 20 != 0`) `=> ir_enabled = 1 && cfi_blocked = 1`. |
-| **`H5_dma_frame_confinement`** | Root 5 `true` implies `lease_exp = 0`, `frame_holder = caller_dom`, `frame_kind in {0, 2}`, `len >= 4096`, page alignment, `iova_lo <= iova`, `iova + len <= iova_hi`, `perm` within `cap_ops`, and `cap_flags &&& 4 = 4 => iommu_ok = 1`. |
-| **`H6_dma_provenance`** | Root 5 `true` implies `frame_kind != 1`, (`frame_kind = 0 => frame_owner = caller_dom && owner_hwm <= 1 && owner_sinks = 63 && owner_frozen = 0`) and (`frame_kind = 2 => frame_owner = 1`). |
-| **`H7_dev_derive_monotonic`** | Root 6 `true` implies `p_flags &&& 1 = 0`, `c_flags &&& 1 = 0`, `p_kind in {0, 2, 3}`, `c_kind = p_kind`, `lease_exp = 0`, `c_lease = 0`, op, window and vector-count narrowing, sticky flags, untrusted target `=> c_flags &&& 12 = 12 && c_ops &&& 48 = 0 && (c_kind = 2 => c_flags &&& 16 = 16)`, `c_depth = p_depth + 1 <= 8`, `dom_slots < 128`. |
-| **`H8_blk_range_confinement`** | Root 7 `true` implies `cap_lo <= lba`, `lba + count <= cap_hi <= ns_lbas` and `1 <= count <= 65536`. |
-| **`H9_input_trusted_path`** | Root 8 `true` implies a cap marked active and held by `target_dom` in the live boot (lease and ancestry are wrapper inputs), `dev_quarantined = 0`, `dev_epoch_ok = 1`, (`dev_authorized = 1` or (`desktop = 1`, `lock_bootstrap = 1`, `dev_is_kbd = 1`, `event_sak = 0`)), (`desktop = 1 => target_dom = router_dom`) and (`desktop = 0 => (event_sak = 1 => target_dom = shell_dom) && (event_sak = 0 => target_dom = focus_dom)`). |
-| **`H10_time_no_downgrade`** | Root 9 `true` implies `src_q >= cur_q`, `src_q = 3 => quorum_ok = 1`, `s_hi >= floor`, and for `src_q = cur_q` a non-empty `[max(cur_lo, s_lo, floor), min(cur_hi, s_hi)]`. |
-| **`H11_time_merge_sound`** | Root 9 `true` implies `0 <= Root 10`, `Root 10 <= Root 11`, `Root 10 >= floor`, and for `src_q = cur_q` also `Root 10 >= cur_lo` and `Root 11 <= cur_hi`. |
-| **`H12_time_widen_sound`** | Every non-negative Root 12 result is `>= floor`; for `e1 <= e2` with both Root 12 results non-negative, the first is `<=` the second; when Roots 12 and 13 are both non-negative, `lo <= hi` and `floor <= hi`, then Root 12 `<=` Root 13. |
-| **`H13_cert_conservative`** | Root 14 `true` implies `q >= min_q >= 2`, `not_before <= now_lo` and `now_hi <= not_after`. |
-| **`H14_rct_exact`** | Root 15 equals its specification: `-1` on invalid input or when `same = 1 && count + 1 >= cutoff`, `1` when `same = 0`, else `count + 1`. |
-| **`H15_apt_exact`** | Root 16 equals its specification, with failure (`count + match >= cutoff`) checked before the window reset (`pos + 1 = window`). |
-| **`H16_rng_release_gate`** | Root 17 `true` implies `seed_bits >= 256`, `credited_healthy = 1`, `0 <= reseed_ctr < reseed_max`, `drbg_boot = live_boot`, `gen_match = 1`, `quarantined = 0`. |
-| **`H17_wdt_alive_exact`** | Root 18 is `true` iff its inputs are valid and `now_ms - last_hb_ms <= period_ms + grace_ms`. |
-| **`H18_wdt_no_zombie_pet`** | Root 19 `true` implies `crit_alive = crit_total`, `tick_advanced = 1`, `transition_pending = 0`, `quarantined = 0`, and (`trial_pending = 1 => trial_progress = 1`), (`trial_pending = 0 => powerd_alive = 1`). |
-| **`H19_power_admit`** | Root 20 `true` implies `cap_active = 1`, `cap_owner = caller_dom`, `cap_gen = caller_gen` and `cap_boot = live_boot` (all positive), `kind in {1, 2}` within `kind_mask`, `transition_pending = 0`, and `oneshot_required = 1 => cap_oneshot = 1 && binding_ok = 1`. Ancestry, lease liveness and the manifest's `oneshot_required` are wrapper premises, not Root 20 inputs. |
-| **`H20_power_commit`** | Root 21 `true` implies all three quiesce flags, or `force = 1 && caller_dom = 1 && deadline_passed = 1`. |
-| **`H21_flash_discipline`** | Root 22 `true` implies `prog_unit <= ppage <= erase_blk`, the range lies in the partition and outside `[wp_lo, wp_hi)`; `PROGRAM` and `INVALIDATE-PROGRAM` stay inside one program page (`off mod ppage + len <= ppage`); `PROGRAM => blank_cert = 1 && in_erase = 0`; `INVALIDATE-PROGRAM => in_erase = 1 && reprog_ok = 1 && erase_no_rev = 1`; every mutating op `=> power_fail = 0 && quarantined = 0 && read_only = 0`. |
-| **`H22_outcome_classification`** | Root 23 returns `-1` exactly for invalid inputs (for example the `op = 5` witness); for valid inputs it is exactly `0` if `all_ok = 1`, else `1` if `any_started = 0 && jrec_maybe_durable = 0 && delivered_untrusted = 0`, else `3` if `ecc_uncorr = 1`, else `2` (the partition the harness checks). |
-| **`H23_blank_cert_conservative`** | Root 24 `true` implies `reads_erased = 1`, `ecc_clean = 1`, `blk_state in {0, 1}`, (`blk_state = 0 => cert_from = 0`), (`blk_state = 1 => cert_from >= 1`) and `cert_from <= unit_idx < units_per_blk`. |
-| **`H24_journal_step`** | Root 25: every non-negative result has `1 <= units <= 32768`; a non-negative `PROG(a, b)` result is `OPEN` with `cert_from = b` and requires `blk_state <= 1` and `old cert_from <= a < b <= units`; `DONE` succeeds only from `PENDING` and yields `FRESH` with `0`; `INTENT` (with `a = b = 0`) yields `PENDING` with `cert_from = units` from every valid state; `BAD` (with `a = b = 0`) yields `BAD` with `cert_from = units` except that `PENDING` stays `PENDING`; a non-negative result requires `blk_state = 1 => cert_from >= 1`; any other kind, and any `PROG` with `a < cert_from`, yields `-1`. |
-| **`H25_otp_monotone`** | Root 26 is `true` iff `1 <= capacity <= 65535` and `0 <= cur <= value <= capacity`. |
-| **`H26_sensor_indicator`** | Root 27 `true` implies `channel_alive = 1`, `permit_boot = live_boot`, `permit_sensor = sensor`, `permit_sess = sess`, `permit_power_epoch = live_power_epoch`, `now_ms < permit_expires_ms`, (`led_class = 1 => led_readback = 1`) and (`led_class = 0 => ui_indicator = 1`). |
-| **`H27_consent_bound`** | Root 28 `true` implies `cap_active = 1`, `cap_holder = caller_dom`, `cap_gen = caller_gen`, `cap_boot = live_boot`, `cap_oneshot = 1`, `binding_ok = 1`, `minter_gen = live_minter_gen`, `consent_epoch = live_consent_epoch`, `consumer_gen = live_consumer_gen`, `lock_ok = 1` and `now_ms < expires_ms`. |
+- **`H1_dev_lifecycle_deny`:** If any Root 2 condition fails, Roots 2-6 return `false`.
+- **`H2_chain_alive_exact`:** Root 1 is `true` iff `0 <= depth <= 8`, hops below `depth` are `31` and hops at or past it are `0`.
+- **`H3_mmio_map_confinement`:** Root 3 `true` implies `lease_exp = 0`, `win_off + win_len <= ACC_MAX_ID`, `cap_kind = 0`, `req_perm in {1, 3}` within `cap_ops`, page alignment, `win_off <= map_off`, `map_off + map_len <= win_off + win_len`, and disjointness from `[msix_lo, msix_hi)`.
+- **`H4_irq_remap_required`:** Root 4 `true` implies `lease_exp = 0`, `0 <= vec_idx < irq_count` and (`is_msi = 1` and `cap_flags &&& 20 != 0`) `=> ir_enabled = 1 && cfi_blocked = 1`.
+- **`H5_dma_frame_confinement`:** Root 5 `true` implies `lease_exp = 0`, `frame_holder = caller_dom`, `frame_kind in {0, 2}`, `len >= 4096`, page alignment, `iova_lo <= iova`, `iova + len <= iova_hi`, `perm` within `cap_ops`, and `cap_flags &&& 4 = 4 => iommu_ok = 1`.
+- **`H6_dma_provenance`:** Root 5 `true` implies `frame_kind != 1`, (`frame_kind = 0 => frame_owner = caller_dom && owner_hwm <= 1 && owner_sinks = 63 && owner_frozen = 0`) and (`frame_kind = 2 => frame_owner = 1`).
+- **`H7_dev_derive_monotonic`:** Root 6 `true` implies `p_flags &&& 1 = 0`, `c_flags &&& 1 = 0`, `p_kind in {0, 2, 3}`, `c_kind = p_kind`, `lease_exp = 0`, `c_lease = 0`, op, window and vector-count narrowing, sticky flags, untrusted target `=> c_flags &&& 12 = 12 && c_ops &&& 48 = 0 && (c_kind = 2 => c_flags &&& 16 = 16)`, `c_depth = p_depth + 1 <= 8`, `dom_slots < 128`.
+- **`H8_blk_range_confinement`:** Root 7 `true` implies `cap_lo <= lba`, `lba + count <= cap_hi <= ns_lbas` and `1 <= count <= 65536`.
+- **`H9_input_trusted_path`:** Root 8 `true` implies a cap marked active and held by `target_dom` in the live boot (lease and ancestry are wrapper inputs), `dev_quarantined = 0`, `dev_epoch_ok = 1`, (`dev_authorized = 1` or (`desktop = 1`, `lock_bootstrap = 1`, `dev_is_kbd = 1`, `event_sak = 0`)), (`desktop = 1 => target_dom = router_dom`) and (`desktop = 0 => (event_sak = 1 => target_dom = shell_dom) && (event_sak = 0 => target_dom = focus_dom)`).
+- **`H10_time_no_downgrade`:** Root 9 `true` implies `src_q >= cur_q`, `src_q = 3 => quorum_ok = 1`, `s_hi >= floor`, and for `src_q = cur_q` a non-empty `[max(cur_lo, s_lo, floor), min(cur_hi, s_hi)]`.
+- **`H11_time_merge_sound`:** Root 9 `true` implies `0 <= Root 10`, `Root 10 <= Root 11`, `Root 10 >= floor`, and for `src_q = cur_q` also `Root 10 >= cur_lo` and `Root 11 <= cur_hi`.
+- **`H12_time_widen_sound`:** Every non-negative Root 12 result is `>= floor`; for `e1 <= e2` with both Root 12 results non-negative, the first is `<=` the second; when Roots 12 and 13 are both non-negative, `lo <= hi` and `floor <= hi`, then Root 12 `<=` Root 13.
+- **`H13_cert_conservative`:** Root 14 `true` implies `q >= min_q >= 2`, `not_before <= now_lo` and `now_hi <= not_after`.
+- **`H14_rct_exact`:** Root 15 equals its specification: `-1` on invalid input or when `same = 1 && count + 1 >= cutoff`, `1` when `same = 0`, else `count + 1`.
+- **`H15_apt_exact`:** Root 16 equals its specification, with failure (`count + match >= cutoff`) checked before the window reset (`pos + 1 = window`).
+- **`H16_rng_release_gate`:** Root 17 `true` implies `seed_bits >= 256`, `credited_healthy = 1`, `0 <= reseed_ctr < reseed_max`, `drbg_boot = live_boot`, `gen_match = 1`, `quarantined = 0`.
+- **`H17_wdt_alive_exact`:** Root 18 is `true` iff its inputs are valid and `now_ms - last_hb_ms <= period_ms + grace_ms`.
+- **`H18_wdt_no_zombie_pet`:** Root 19 `true` implies `crit_alive = crit_total`, `tick_advanced = 1`, `transition_pending = 0`, `quarantined = 0`, and (`trial_pending = 1 => trial_progress = 1`), (`trial_pending = 0 => powerd_alive = 1`).
+- **`H19_power_admit`:** Root 20 `true` implies `cap_active = 1`, `cap_owner = caller_dom`, `cap_gen = caller_gen` and `cap_boot = live_boot` (all positive), `kind in {1, 2}` within `kind_mask`, `transition_pending = 0`, and `oneshot_required = 1 => cap_oneshot = 1 && binding_ok = 1`. Ancestry, lease liveness and the manifest's `oneshot_required` are wrapper premises, not Root 20 inputs.
+- **`H20_power_commit`:** Root 21 `true` implies all three quiesce flags, or `force = 1 && caller_dom = 1 && deadline_passed = 1`.
+- **`H21_flash_discipline`:** Root 22 `true` implies `prog_unit <= ppage <= erase_blk`, the range lies in the partition and outside `[wp_lo, wp_hi)`; `PROGRAM` and `INVALIDATE-PROGRAM` stay inside one program page (`off mod ppage + len <= ppage`); `PROGRAM => blank_cert = 1 && in_erase = 0`; `INVALIDATE-PROGRAM => in_erase = 1 && reprog_ok = 1 && erase_no_rev = 1`; every mutating op `=> power_fail = 0 && quarantined = 0 && read_only = 0`.
+- **`H22_outcome_classification`:** Root 23 returns `-1` exactly for invalid inputs (for example the `op = 5` witness); for valid inputs it is exactly `0` if `all_ok = 1`, else `1` if `any_started = 0 && jrec_maybe_durable = 0 && delivered_untrusted = 0`, else `3` if `ecc_uncorr = 1`, else `2` (the partition the harness checks).
+- **`H23_blank_cert_conservative`:** Root 24 `true` implies `reads_erased = 1`, `ecc_clean = 1`, `blk_state in {0, 1}`, (`blk_state = 0 => cert_from = 0`), (`blk_state = 1 => cert_from >= 1`) and `cert_from <= unit_idx < units_per_blk`.
+- **`H24_journal_step`:** Root 25: every non-negative result has `1 <= units <= 32768`; a non-negative `PROG(a, b)` result is `OPEN` with `cert_from = b` and requires `blk_state <= 1` and `old cert_from <= a < b <= units`; `DONE` succeeds only from `PENDING` and yields `FRESH` with `0`; `INTENT` (with `a = b = 0`) yields `PENDING` with `cert_from = units` from every valid state; `BAD` (with `a = b = 0`) yields `BAD` with `cert_from = units` except that `PENDING` stays `PENDING`; a non-negative result requires `blk_state = 1 => cert_from >= 1`; any other kind, and any `PROG` with `a < cert_from`, yields `-1`.
+- **`H25_otp_monotone`:** Root 26 is `true` iff `1 <= capacity <= 65535` and `0 <= cur <= value <= capacity`.
+- **`H26_sensor_indicator`:** Root 27 `true` implies `channel_alive = 1`, `permit_boot = live_boot`, `permit_sensor = sensor`, `permit_sess = sess`, `permit_power_epoch = live_power_epoch`, `now_ms < permit_expires_ms`, (`led_class = 1 => led_readback = 1`) and (`led_class = 0 => ui_indicator = 1`).
+- **`H27_consent_bound`:** Root 28 `true` implies `cap_active = 1`, `cap_holder = caller_dom`, `cap_gen = caller_gen`, `cap_boot = live_boot`, `cap_oneshot = 1`, `binding_ok = 1`, `minter_gen = live_minter_gen`, `consent_epoch = live_consent_epoch`, `consumer_gen = live_consumer_gen`, `lock_ok = 1` and `now_ms < expires_ms`.
 
 `H14` and `H15` equal their specifications on all inputs (invalid inputs give `-1`). "Valid inputs" in `H17` and `H22` means the root's own validity conjuncts hold (the range conjuncts of Root 18, and for Root 23 the positive conjunction that its first `cond` test negates, so an input is invalid exactly when Root 23 returns `-1`); the theorems quantify over exactly those inputs. The quality-0 interval `[floor, ACC_MAX_ID]` is a wrapper invariant, not something Root 9 checks.
 
@@ -599,13 +629,21 @@ Every writable backend in v1 must pass its `FsBackend` legs before it is enabled
 - **`FsBackend` mapping**: `prog-unit` = LBA data size (512 B or 4 KiB); `erase-block-size = max(4096, 8 x LBA size)` so each superblock block keeps 8 slots; `usable-bytes` = partition size; `flush` = Section 6.5 rule 5.
 - **Erase evidence**: `ATOMIC-UNIT-WRITE` only when every admitted erase is one qualified command, issued only after every earlier write to the block is drained in the sense below, and with no new write to the block admitted until the erase completes; otherwise the AlienFS `TWO-PHASE` erase (`0x00`, `FLUSH`, `0xFF`, `FLUSH`) applies. Every command of either `TWO-PHASE` pass satisfies one predicate over its start LBA and length: inside one atomic unit (`AWUPF + 1` LBAs, or `NAWUPF + 1` when `NSFEAT` bit 1 is set), within `MDTS` and one PRP list, and inside one boundary or wholly below `NABO`, with FUA or a following `FLUSH` as its durability mode. A single-LBA command always meets the unit part, since the unit is at least one LBA, and commands are split at every boundary. The whole zero pass is durable (`FLUSH` completion, or FUA) before any erased-pattern write, and a `TWO-PHASE` erase is an exclusive transaction on its block: from the moment the erase is admitted, no new write to the block is admitted and every earlier write to it is first drained, meaning completed, or retired by a queue deletion or controller reset that guarantees it can no longer execute (a write whose completion was lost or timed out is not drained), until its erased-pattern pass is durable, so arbitrary completion order among its own atomic commands cannot interleave with foreign data. The fields used, identical in revisions 1.4 and 2.0 for the NVM command set:
 
-  | Field | Source | Rule |
-  | :--- | :--- | :--- |
-  | `AWUPF` | Identify Controller, zero-based LBAs | atomic unit `AWUPF + 1` |
-  | `NAWUPF` | Identify Namespace, zero-based | replaces the unit (`NAWUPF + 1`) only when `NSFEAT` bit 1 is set |
-  | `NABSPF`, `NABO` | Identify Namespace (defined only when `NSFEAT` bit 1 is set; otherwise no boundary) | `NABSPF = 0`: no boundary. Otherwise the boundary size is `NABSPF + 1` LBAs (zero-based, as `AWUPF`), boundaries start at namespace-relative LBA `NABO` (a partition's offset is added before every check) and repeat every boundary size, and for `ATOMIC-UNIT-WRITE` the erase block must lie inside one boundary. LBAs below `NABO` form a partial first region, and a write there is qualified only if it ends at or before `NABO`; `NABO` at or above the boundary size is a reserved combination |
-  | `MDTS` | Identify Controller | for `ATOMIC-UNIT-WRITE`, the erase block must fit one transfer (`2^MDTS` minimum pages, `0` no limit) and one PRP list; `TWO-PHASE` applies the per-command predicate above instead |
-  | `VWC` | Identify Controller | with a volatile cache, each erase write uses FUA and `flush` sends `FLUSH`; durability counts only from FUA or `FLUSH` completion |
+  - **`AWUPF`:**
+    - **Source:** Identify Controller, zero-based LBAs
+    - **Rule:** atomic unit `AWUPF + 1`
+  - **`NAWUPF`:**
+    - **Source:** Identify Namespace, zero-based
+    - **Rule:** replaces the unit (`NAWUPF + 1`) only when `NSFEAT` bit 1 is set
+  - **`NABSPF`, `NABO`:**
+    - **Source:** Identify Namespace (defined only when `NSFEAT` bit 1 is set; otherwise no boundary)
+    - **Rule:** `NABSPF = 0`: no boundary. Otherwise the boundary size is `NABSPF + 1` LBAs (zero-based, as `AWUPF`), boundaries start at namespace-relative LBA `NABO` (a partition's offset is added before every check) and repeat every boundary size, and for `ATOMIC-UNIT-WRITE` the erase block must lie inside one boundary. LBAs below `NABO` form a partial first region, and a write there is qualified only if it ends at or before `NABO`; `NABO` at or above the boundary size is a reserved combination
+  - **`MDTS`:**
+    - **Source:** Identify Controller
+    - **Rule:** for `ATOMIC-UNIT-WRITE`, the erase block must fit one transfer (`2^MDTS` minimum pages, `0` no limit) and one PRP list; `TWO-PHASE` applies the per-command predicate above instead
+  - **`VWC`:**
+    - **Source:** Identify Controller
+    - **Rule:** with a volatile cache, each erase write uses FUA and `flush` sends `FLUSH`; durability counts only from FUA or `FLUSH` completion
 
   Any other revision, a reserved combination or a value outside these rules refuses writable mode: `TWO-PHASE` is used only when the table affirmatively qualifies each of its commands. Fixtures straddle each candidate boundary, set `MDTS` below one erase block, and exercise controller and namespace values.
 - **Errors**: controller fatal status (`CSTS.CFS`), timeouts and IOMMU faults quarantine the group; recovery is a controller reset and the teardown of Section 7.7, never a silent replay. v1 binds namespace 1.
@@ -848,44 +886,114 @@ Every runner is an executable `#!/usr/bin/env alien-run` script registered in a 
 
 ## 13. Partitioned Tracks (Exclusive Files Plus Shared Hunks)
 
-| Track | Deps | Owned Files |
-| :--- | :--- | :--- |
-| **`ahal-1-proven-dev-lean`** | `D1` | `lib/os_dev_access.aln`, `lib/os_dev_profiles.aln`, `lib/os_dev_cert.aln`, `lib/os_dev.aln`, `bench/verify/os/{OsDevAccessExtracted,OsDevAccessSafety,OsDevAccessObligations,AlienOsDevCert}.lean`, `tests/run_os_dev_access_test.aln` |
-| **`ahal-2a-core-api`** *(API freeze)* | `ahal-1`, `D4a` | `lib/os_hal_types.aln`, `lib/os_hal_leaf.aln`, `lib/os_hal_core.aln`; creates the shared `examples/alien_os/hal/build_hal.aln` and `tests/run_os_hal_modularity_test.aln` |
-| **`ahal-2b-flash`** *(v1: raw-flash reads, the boot-slot reader and the RAM test backend; the writable journal follows the companion flash-journal design and its proof gate)* | `ahal-2a`, `ahal-3`, `D2` | `lib/os_hal_flash.aln`, `lib/os_hal_sim_flash.aln`, `tests/run_alienhal_flash_test.aln` |
-| **`ahal-3-embedded-bus`** *(polled first; interrupt-driven after `ahal-5`)* | `ahal-2a`, `D4a`, `D4b`, `D4c`, `D4d` | `lib/os_hal_{uart,spi,i2c,gpio,dma,spinor,spinand}.aln`, `lib/os_hal_sim_bus.aln`, `examples/alien_os/hal/hal_emit_bus.aln`, `examples/alien_os/hal/README.md`, `tests/run_alienhal_bus_test.aln` |
-| **`ahal-4a-time-power`** | `ahal-1`, `ahal-2a`, `D4a`, `D4b`, `D4f` | `lib/os_time.aln`, `lib/os_power.aln` (watchdog, reset), `tests/run_alienhal_brokers_test.aln` |
-| **`ahal-4b-auth-rng`** | `ahal-4a`, `D2`, `D3`, `D4g`, `D5`, `D6` | `lib/os_time_auth.aln`, `lib/os_rng.aln`, `lib/os_power_xn.aln` (consented transitions and quiesce), `examples/alien_os/web_hal_bridge.mjs`, `tests/run_alienhal_auth_rng_test.aln` |
-| **`ahal-5-platform-iommu`** | `ahal-2a`, `D4a`, `D4d`, `D4i` | `lib/os_hal_{fdt,acpi,pci,iommu,gic,psci}.aln`, `lib/os_hal_sim_plat.aln`, `examples/alien_os/hal/hal_emit_plat.aln`, `tests/run_alienhal_platform_test.aln` |
-| **`ahal-6-ring3-drivers`** *(also the overwritable `FsBackend` legs and the joint NIC fault-join cases)* | `ahal-5`, `D2`, `D3`, `D4b`, `D4c`, `D4e`, `D4h`, `D4i`, `D6` | `lib/os_hal_{nvme,xhci,hid,sensor,inputd}.aln`, `lib/os_hal_sim_dev.aln`, `examples/alien_os/hal/hal_emit_drv.aln`, `tests/run_alienhal_drivers_test.aln`, `tests/run_alienhal_integration_test.aln` |
-| **`ahal-7-bench`** | `ahal-2b`, `ahal-3`, `ahal-4a`, `ahal-4b`, `ahal-5`, `ahal-6`, `ahal-8` | `bench/alien_os/alienhal_bench.aln`, `bench/alien_os/alienhal_results.json`, responsive benchmark SVGs |
-| **`ahal-8-rot`** *(API published before `bpk-3`; `D7` is a release integration gate, not a build edge)* | `ahal-2a`, `D4a`, `D4d` | `lib/os_hal_stage1.aln` (`stage1-scrub-and-enter`, `tpm-retire-buffers`), `lib/os_hal_tpm.aln`, `lib/os_hal_otp.aln` (freestanding), `lib/os_hal_rot_drv.aln` (runtime adapters), `tests/run_alienhal_rot_test.aln` |
+- **`ahal-1-proven-dev-lean`:**
+  - **Deps:** `D1`
+  - **Owned Files:** `lib/os_dev_access.aln`, `lib/os_dev_profiles.aln`, `lib/os_dev_cert.aln`, `lib/os_dev.aln`, `bench/verify/os/{OsDevAccessExtracted,OsDevAccessSafety,OsDevAccessObligations,AlienOsDevCert}.lean`, `tests/run_os_dev_access_test.aln`
+- **`ahal-2a-core-api`** *(API freeze)*:
+  - **Deps:** `ahal-1`, `D4a`
+  - **Owned Files:** `lib/os_hal_types.aln`, `lib/os_hal_leaf.aln`, `lib/os_hal_core.aln`; creates the shared `examples/alien_os/hal/build_hal.aln` and `tests/run_os_hal_modularity_test.aln`
+- **`ahal-2b-flash`** *(v1: raw-flash reads, the boot-slot reader and the RAM test backend; the writable journal follows the companion flash-journal design and its proof gate)*:
+  - **Deps:** `ahal-2a`, `ahal-3`, `D2`
+  - **Owned Files:** `lib/os_hal_flash.aln`, `lib/os_hal_sim_flash.aln`, `tests/run_alienhal_flash_test.aln`
+- **`ahal-3-embedded-bus`** *(polled first; interrupt-driven after `ahal-5`)*:
+  - **Deps:** `ahal-2a`, `D4a`, `D4b`, `D4c`, `D4d`
+  - **Owned Files:** `lib/os_hal_{uart,spi,i2c,gpio,dma,spinor,spinand}.aln`, `lib/os_hal_sim_bus.aln`, `examples/alien_os/hal/hal_emit_bus.aln`, `examples/alien_os/hal/README.md`, `tests/run_alienhal_bus_test.aln`
+- **`ahal-4a-time-power`:**
+  - **Deps:** `ahal-1`, `ahal-2a`, `D4a`, `D4b`, `D4f`
+  - **Owned Files:** `lib/os_time.aln`, `lib/os_power.aln` (watchdog, reset), `tests/run_alienhal_brokers_test.aln`
+- **`ahal-4b-auth-rng`:**
+  - **Deps:** `ahal-4a`, `D2`, `D3`, `D4g`, `D5`, `D6`
+  - **Owned Files:** `lib/os_time_auth.aln`, `lib/os_rng.aln`, `lib/os_power_xn.aln` (consented transitions and quiesce), `examples/alien_os/web_hal_bridge.mjs`, `tests/run_alienhal_auth_rng_test.aln`
+- **`ahal-5-platform-iommu`:**
+  - **Deps:** `ahal-2a`, `D4a`, `D4d`, `D4i`
+  - **Owned Files:** `lib/os_hal_{fdt,acpi,pci,iommu,gic,psci}.aln`, `lib/os_hal_sim_plat.aln`, `examples/alien_os/hal/hal_emit_plat.aln`, `tests/run_alienhal_platform_test.aln`
+- **`ahal-6-ring3-drivers`** *(also the overwritable `FsBackend` legs and the joint NIC fault-join cases)*:
+  - **Deps:** `ahal-5`, `D2`, `D3`, `D4b`, `D4c`, `D4e`, `D4h`, `D4i`, `D6`
+  - **Owned Files:** `lib/os_hal_{nvme,xhci,hid,sensor,inputd}.aln`, `lib/os_hal_sim_dev.aln`, `examples/alien_os/hal/hal_emit_drv.aln`, `tests/run_alienhal_drivers_test.aln`, `tests/run_alienhal_integration_test.aln`
+- **`ahal-7-bench`:**
+  - **Deps:** `ahal-2b`, `ahal-3`, `ahal-4a`, `ahal-4b`, `ahal-5`, `ahal-6`, `ahal-8`
+  - **Owned Files:** `bench/alien_os/alienhal_bench.aln`, `bench/alien_os/alienhal_results.json`, responsive benchmark SVGs
+- **`ahal-8-rot`** *(API published before `bpk-3`; `D7` is a release integration gate, not a build edge)*:
+  - **Deps:** `ahal-2a`, `D4a`, `D4d`
+  - **Owned Files:** `lib/os_hal_stage1.aln` (`stage1-scrub-and-enter`, `tpm-retire-buffers`), `lib/os_hal_tpm.aln`, `lib/os_hal_otp.aln` (freestanding), `lib/os_hal_rot_drv.aln` (runtime adapters), `tests/run_alienhal_rot_test.aln`
 
 
 ### 13.1 Wave Plan: Recorded Deferrals (Maintainer Decision After Escalation)
 
 The design review stopped after Round 18 (19 rounds) under `docs/DESIGN-REVIEW.md`, and the maintainer approved v1.19 after escalation. The findings below are accepted into the wave plan: each states the invariant the design commits to, the test that checks it, and the owning track. Each is to be settled by spike or test in wave 1 of its track.
 
-| Finding (Round 18) | Invariant | Test | Track |
-| :--- | :--- | :--- | :--- |
-| Inherited VT-d takeover (A H3, B M8) | Inherited DMAR structures stay reserved until the switch and its invalidations complete; an inherited enabled invalidation queue is drained (`IQH = IQT`), disabled (`QIES = 0`), re-pointed and re-enabled; `CFI` is cleared with `GSTS.CFIS = 0`; vectors pending at a CPU are retired by the vector rule (Section 7.7) | Platform suite: inherited tables in reclaimable RAM, an inherited queue with pending descriptors | `ahal-5` spike |
-| RMRR exceptions beyond USB (A M16) | Every RMRR identity map is removed before its requester is attached to a driver domain, or that requester is never attached | Platform suite: a non-USB RMRR requester | `ahal-5` |
-| NIC ring backing release (A H4, C M1) | Ring backing pages are released only after both the CPU-alias shootdown (a `DevInstalled` kind `3` entry with its target generation) and the qualified IOMMU barrier complete, in either order | Drivers suite: both retirement orders | `ahal-6` spike |
-| `P7` input wire (B M4-M5, A M3) | A repairing snapshot never stalls the global lane and never takes a baseline from state after its own cut; wheel deltas coalesce only at one position, with a bounded coalescing delay and a reserved control-lane share | Joint `P7` fixture with the desktop owners | `ahal-6` |
-| `LinkBackend` contract (B M6, C M3, A M5) | `LinkBackend` is the networking design's static frame-driver module (`rx-prefix = 0`, `rx-span = 1,514`, pre-DMA oversize drop, completion after emission or a certified drain bound); an unqualified backend leaves the interface down | Joint `LinkBackend` fixture with the networking owners | `ahal-6` |
-| `T0` closure and `BOOT-STAGE1` reads (B M7, C M2) | `T0` links only read-only flash command modules (a split `os_hal_flash_ro`); `BOOT-STAGE1` reads raw flash through the boot design's pre-boot storage service; both zero-byte claims are checked at linked-symbol level | Modularity suite | `ahal-2a`, `ahal-3` |
-| Trap outcome composition (A M1) | A flush reports its own Root 23 class and the aggregate of its covered writes separately, and a broker-only veto after a burn is `DevErrReset` | ABI fixture | `ahal-2a` |
-| Time freshness and holdover (A M4) | An authorization uses an interval no older than its holdover bound at the moment it is applied; holdover expiry relabels an interval only to a quality whose floor does not exceed its upper bound | Auth/RNG suite | `ahal-4b` |
-| `AOSH1` identity (A M6) | `AOSH1` identifies the policy rows; the board map is bound per release by the boot design, and the two together, not `AOSH1` alone, identify the validated physical map | Validator fixture | `ahal-1` |
-| Wipe claims (A M7) | An erase completion certifies only the erase it names; physical destruction also needs non-retention, which FTL media never claim without board qualification | Drivers suite | `ahal-6` |
-| Kernel-resident watchdog liveness (A M8) | On profiles without a `powerd` process, Root 19's `powerd` term is the kernel-resident power broker's own tick, which a stalled kernel cannot report | Brokers suite | `ahal-4a` |
-| `STAGE1-SEED` boundary (A M13) | Exactly 32 bytes on the authenticated secret page, kind `6`, once per boot; wrong kind, origin or length is uncredited | Root-of-trust suite | `ahal-8` |
-| TPM retirement failure (A M14) | A failed buffer retirement halts Stage 1 before any hand-off | Root-of-trust suite | `ahal-8` |
-| Non-core: read-only store assumption in the boot design (B M9, A M10) | HAL v1 has no raw-flash AlienFS store; the boot design's `T1` closure drops it (`D7` sync item) | Joint negative `T1` fixture | `ahal-8` with boot/package |
-| Non-core: failed posted-write retirement (A M9) | The normal class shutdown runs only after a successful qualified readback; otherwise the forced path | Drivers suite | `ahal-6` |
-| Non-core: phase-2 viability (A M11) | The boot design checks phase-2 viability before its destructive cut | Joint fixture | boot/package |
-| Non-core: xHCI slot retirement (A M12) | Rollback retires a slot only with `Disable Slot`; `Reset Device` alone never frees it | Drivers suite | `ahal-6` |
-| Fractional entropy credits (`ahal-1` code review; maintainer-delegated decision) | v1's validator admits raw noise sources only with whole-bit credits (`H = 1..8` bits per sample, Section 5.3); a fractional credit is refused until a conservative fractional cutoff is specified and tested | Validator fixtures (`V6`) | `ahal-4b` |
+- **Inherited VT-d takeover (A H3, B M8):**
+  - **Invariant:** Inherited DMAR structures stay reserved until the switch and its invalidations complete; an inherited enabled invalidation queue is drained (`IQH = IQT`), disabled (`QIES = 0`), re-pointed and re-enabled; `CFI` is cleared with `GSTS.CFIS = 0`; vectors pending at a CPU are retired by the vector rule (Section 7.7)
+  - **Test:** Platform suite: inherited tables in reclaimable RAM, an inherited queue with pending descriptors
+  - **Track:** `ahal-5` spike
+- **RMRR exceptions beyond USB (A M16):**
+  - **Invariant:** Every RMRR identity map is removed before its requester is attached to a driver domain, or that requester is never attached
+  - **Test:** Platform suite: a non-USB RMRR requester
+  - **Track:** `ahal-5`
+- **NIC ring backing release (A H4, C M1):**
+  - **Invariant:** Ring backing pages are released only after both the CPU-alias shootdown (a `DevInstalled` kind `3` entry with its target generation) and the qualified IOMMU barrier complete, in either order
+  - **Test:** Drivers suite: both retirement orders
+  - **Track:** `ahal-6` spike
+- **`P7` input wire (B M4-M5, A M3):**
+  - **Invariant:** A repairing snapshot never stalls the global lane and never takes a baseline from state after its own cut; wheel deltas coalesce only at one position, with a bounded coalescing delay and a reserved control-lane share
+  - **Test:** Joint `P7` fixture with the desktop owners
+  - **Track:** `ahal-6`
+- **`LinkBackend` contract (B M6, C M3, A M5):**
+  - **Invariant:** `LinkBackend` is the networking design's static frame-driver module (`rx-prefix = 0`, `rx-span = 1,514`, pre-DMA oversize drop, completion after emission or a certified drain bound); an unqualified backend leaves the interface down
+  - **Test:** Joint `LinkBackend` fixture with the networking owners
+  - **Track:** `ahal-6`
+- **`T0` closure and `BOOT-STAGE1` reads (B M7, C M2):**
+  - **Invariant:** `T0` links only read-only flash command modules (a split `os_hal_flash_ro`); `BOOT-STAGE1` reads raw flash through the boot design's pre-boot storage service; both zero-byte claims are checked at linked-symbol level
+  - **Test:** Modularity suite
+  - **Track:** `ahal-2a`, `ahal-3`
+- **Trap outcome composition (A M1):**
+  - **Invariant:** A flush reports its own Root 23 class and the aggregate of its covered writes separately, and a broker-only veto after a burn is `DevErrReset`
+  - **Test:** ABI fixture
+  - **Track:** `ahal-2a`
+- **Time freshness and holdover (A M4):**
+  - **Invariant:** An authorization uses an interval no older than its holdover bound at the moment it is applied; holdover expiry relabels an interval only to a quality whose floor does not exceed its upper bound
+  - **Test:** Auth/RNG suite
+  - **Track:** `ahal-4b`
+- **`AOSH1` identity (A M6):**
+  - **Invariant:** `AOSH1` identifies the policy rows; the board map is bound per release by the boot design, and the two together, not `AOSH1` alone, identify the validated physical map
+  - **Test:** Validator fixture
+  - **Track:** `ahal-1`
+- **Wipe claims (A M7):**
+  - **Invariant:** An erase completion certifies only the erase it names; physical destruction also needs non-retention, which FTL media never claim without board qualification
+  - **Test:** Drivers suite
+  - **Track:** `ahal-6`
+- **Kernel-resident watchdog liveness (A M8):**
+  - **Invariant:** On profiles without a `powerd` process, Root 19's `powerd` term is the kernel-resident power broker's own tick, which a stalled kernel cannot report
+  - **Test:** Brokers suite
+  - **Track:** `ahal-4a`
+- **`STAGE1-SEED` boundary (A M13):**
+  - **Invariant:** Exactly 32 bytes on the authenticated secret page, kind `6`, once per boot; wrong kind, origin or length is uncredited
+  - **Test:** Root-of-trust suite
+  - **Track:** `ahal-8`
+- **TPM retirement failure (A M14):**
+  - **Invariant:** A failed buffer retirement halts Stage 1 before any hand-off
+  - **Test:** Root-of-trust suite
+  - **Track:** `ahal-8`
+- **Non-core: read-only store assumption in the boot design (B M9, A M10):**
+  - **Invariant:** HAL v1 has no raw-flash AlienFS store; the boot design's `T1` closure drops it (`D7` sync item)
+  - **Test:** Joint negative `T1` fixture
+  - **Track:** `ahal-8` with boot/package
+- **Non-core: failed posted-write retirement (A M9):**
+  - **Invariant:** The normal class shutdown runs only after a successful qualified readback; otherwise the forced path
+  - **Test:** Drivers suite
+  - **Track:** `ahal-6`
+- **Non-core: phase-2 viability (A M11):**
+  - **Invariant:** The boot design checks phase-2 viability before its destructive cut
+  - **Test:** Joint fixture
+  - **Track:** boot/package
+- **Non-core: xHCI slot retirement (A M12):**
+  - **Invariant:** Rollback retires a slot only with `Disable Slot`; `Reset Device` alone never frees it
+  - **Test:** Drivers suite
+  - **Track:** `ahal-6`
+- **Fractional entropy credits (`ahal-1` code review; maintainer-delegated decision):**
+  - **Invariant:** v1's validator admits raw noise sources only with whole-bit credits (`H = 1..8` bits per sample, Section 5.3); a fractional credit is refused until a conservative fractional cutoff is specified and tested
+  - **Test:** Validator fixtures (`V6`)
+  - **Track:** `ahal-4b`
 
 Round-18 LOW findings stay in the review record.
 ---

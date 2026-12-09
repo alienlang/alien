@@ -17,12 +17,22 @@ AlienWeb (`lib/web/`) and AlienMVC (`lib/mvc/`) already ship an HTTP/1.1, TLS 1.
 
 Wave 6 bridges these production gaps with **four self-contained, opt-in production batteries** wired cleanly on top of existing AlienWeb, AlienMVC, and `crypto` / `webauth` / `acr_tls` public APIs:
 
-| Battery | Target Module(s) | Strict Purity Split | Primary Capabilities Delivered |
-|---|---|---|---|
-| **1. Opt-In Unified Transport, Single-Owner Drain & Trusted-Proxy** | `lib/mvc/transport_core.aln` (new), `lib/mvc/app_unified.aln` (new), `lib/mvc/app.aln` (additive public seams), `lib/web/unified.aln` (additive `UnifiedMvcOpts` + external-`DrainCoord`), `lib/web/tls_split.aln` + `lib/acr_h2.aln` + `lib/web/h3_server.aln` + `lib/acr_h3.aln` + `lib/web/proxy.aln` + `lib/mvc/model.aln` (confirmed H2/H3/repo/DrainCoord deadline stop + H1/H2 `max-body-bytes`) | Pure `--caps none` (`transport_core.aln`) + separate opt-in `--acr` shell (`app_unified.aln`, so plain H1 `app.aln` NEVER pulls in TLS/H2/QUIC!) | Opt-in unified TLS 1.3 H1/H2 (plus opt-in pinned/local H3; public H3 `Alt-Svc` withheld in v1) MVC server with single authoritative `DrainCoord`, single shared monotonic `shutdown-dl`, confirmed H2 `GOAWAY(NO_ERROR)` wire-buffer flush + `H2TrCloseRes` socket close (peer-stalled flow-controlled DATA streams aborted on close), bounded-wait QUIC stop separating `ShutdownGraceful` vs `ShutdownDeadlineExpired`, H3 0-RTT disabled by default, `K = 4` unexported sharded `UnifiedNonceIssuer` actors holding private `UnifiedNonceBlock` ranges across H1/H2/H3 (zero public lease struct), and CIDR-validated `Forwarded`/`X-Forwarded-*` extraction |
-| **2. Bounded Observability & Hardened Dev Inspector** | `lib/mvc/telemetry_core.aln` (new), `lib/mvc/telemetry.aln` (new), `lib/mvc/router.aln` (retain `RouteDoc` vector) | Pure `--caps none` (`telemetry_core.aln`, plain numeric counters + `cidr/Cidr` + plain bools) + `--acr` aggregator (`telemetry.aln`, ZERO import of `mvc.app`) | W3C `traceparent` span propagation (zero `tracestate` reflection), TLS-gated `/metrics` Prometheus exposition with strict `<= 2,311` series across **15** metric families, pre-otel HTTP method/status normalization, per-worker `64 KiB` producer-ring byte caps + credit-bounded drop-on-full ingestion + separate `O(1)` control lane (`max-concurrent-scrapes = 4`, `ALIEN_ACR_MAX_MBOX >= 64` precondition, independent 2-slot stop-control / `acr-exit` stop path), single bounded background stats poller (zero scrape-time RPCs), and token+loopback+no-proxy hardened `/mvc/_dev` |
-| **3. Verified Uploads & Transactional Outbox Mailer** | `lib/mvc/storage_core.aln`, `lib/mvc/storage.aln`, `lib/mvc/mail_core.aln`, `lib/mvc/mail.aln`, `lib/mvc/model.aln` + `lib/mvc/job.aln` (additive DLQ/retry-at + `next-blob-gen` ops) | Pure `--caps none` (`storage_core.aln` with pure `MemStorePure`, `mail_core.aln` emitting plain `MailJobPayload` with `job-name`) + `--acr` I/O shells (`storage.aln`, `mail.aln`) | Bounded buffered `storage-upload-webreq!` (pre-body `413` on H1/TLS H1, pre-buffer `RST_STREAM(CANCEL)` on H2, `4 MiB` accepted-body cap on H3 separately from H3's `2 * max-body-bytes + 64 KiB` per-connection transport buffering budget) + opt-in H1 pre-body upload hook (bearer or pre-body `X-CSRF-Token`, head-buffer handoff, staged-disk quota), magic-byte MIME screening + full-file UTF-8/HTML validation, strict ASCII `filename=` + `filename*=` download headers, per-tenant namespaces + atomic monotonic `MvcRepo` `next-blob-gen` generation keys + `LocalFsStore` `O_CREAT|O_EXCL|O_NOFOLLOW` no-overwrite create (zero replacement-capable rename onto existing keys; 100% race-free deletion + documented root threat model), full AWS S3 SigV4 canonicalization; transactional outbox mailer with immediate permanent-error DLQ, `Retry-After`/jitter, strict header/SMTP/HTTP-auth grammar + `<= 998 B` line cap across all headers, `SafeHtml` deferred-page guard, and fail-closed `STARTTLS` |
-| **4. Standalone Reliable Signed Webhooks** | `lib/web/webhook_core.aln`, `lib/web/webhook.aln`, `lib/mvc/webhook_job.aln` | Pure `--caps none` (`webhook_core.aln`, ZERO `web.proxy` and ZERO `mvc` imports) + standalone `--acr` engine (`webhook.aln`, ZERO `mvc` imports) + optional `mvc.job` adapter | Single stable signed `X-Alien-Webhook-Id` across retries/DLQ replays + `X-Alien-Signature` (`id.t.payload`, plus authz metadata) with dual-key expiry + eager `fxor` `ct-eq` + retry-horizon receiver dedup contract, hardened 5-stage SSRF defense (IPv6 bracket strip, obfuscated-host reject, over-cap DNS reject, mapped-IPv4 `extra-blocked-cidrs`, IP-pinned connect, system-CA helper, same-origin `307`/`308` only), PID-monitored circuit breaker, monotonic attempt deadlines (honest 10 s `acr_tls` write/flush bound across `ClientHello`/`Finished` handshake writes, per-chunk flush batches, and `close_notify` under zero-crypto-edit), accepted-on-`2xx`-headers snippet handling, and effect-polymorphic key lookup |
+- **1. Opt-In Unified Transport, Single-Owner Drain & Trusted-Proxy:**
+  - **Target Module(s):** `lib/mvc/transport_core.aln` (new), `lib/mvc/app_unified.aln` (new), `lib/mvc/app.aln` (additive public seams), `lib/web/unified.aln` (additive `UnifiedMvcOpts` + external-`DrainCoord`), `lib/web/tls_split.aln` + `lib/acr_h2.aln` + `lib/web/h3_server.aln` + `lib/acr_h3.aln` + `lib/web/proxy.aln` + `lib/mvc/model.aln` (confirmed H2/H3/repo/DrainCoord deadline stop + H1/H2 `max-body-bytes`)
+  - **Strict Purity Split:** Pure `--caps none` (`transport_core.aln`) + separate opt-in `--acr` shell (`app_unified.aln`, so plain H1 `app.aln` NEVER pulls in TLS/H2/QUIC!)
+  - **Primary Capabilities Delivered:** Opt-in unified TLS 1.3 H1/H2 (plus opt-in pinned/local H3; public H3 `Alt-Svc` withheld in v1) MVC server with single authoritative `DrainCoord`, single shared monotonic `shutdown-dl`, confirmed H2 `GOAWAY(NO_ERROR)` wire-buffer flush + `H2TrCloseRes` socket close (peer-stalled flow-controlled DATA streams aborted on close), bounded-wait QUIC stop separating `ShutdownGraceful` vs `ShutdownDeadlineExpired`, H3 0-RTT disabled by default, `K = 4` unexported sharded `UnifiedNonceIssuer` actors holding private `UnifiedNonceBlock` ranges across H1/H2/H3 (zero public lease struct), and CIDR-validated `Forwarded`/`X-Forwarded-*` extraction
+- **2. Bounded Observability & Hardened Dev Inspector:**
+  - **Target Module(s):** `lib/mvc/telemetry_core.aln` (new), `lib/mvc/telemetry.aln` (new), `lib/mvc/router.aln` (retain `RouteDoc` vector)
+  - **Strict Purity Split:** Pure `--caps none` (`telemetry_core.aln`, plain numeric counters + `cidr/Cidr` + plain bools) + `--acr` aggregator (`telemetry.aln`, ZERO import of `mvc.app`)
+  - **Primary Capabilities Delivered:** W3C `traceparent` span propagation (zero `tracestate` reflection), TLS-gated `/metrics` Prometheus exposition with strict `<= 2,311` series across **15** metric families, pre-otel HTTP method/status normalization, per-worker `64 KiB` producer-ring byte caps + credit-bounded drop-on-full ingestion + separate `O(1)` control lane (`max-concurrent-scrapes = 4`, `ALIEN_ACR_MAX_MBOX >= 64` precondition, independent 2-slot stop-control / `acr-exit` stop path), single bounded background stats poller (zero scrape-time RPCs), and token+loopback+no-proxy hardened `/mvc/_dev`
+- **3. Verified Uploads & Transactional Outbox Mailer:**
+  - **Target Module(s):** `lib/mvc/storage_core.aln`, `lib/mvc/storage.aln`, `lib/mvc/mail_core.aln`, `lib/mvc/mail.aln`, `lib/mvc/model.aln` + `lib/mvc/job.aln` (additive DLQ/retry-at + `next-blob-gen` ops)
+  - **Strict Purity Split:** Pure `--caps none` (`storage_core.aln` with pure `MemStorePure`, `mail_core.aln` emitting plain `MailJobPayload` with `job-name`) + `--acr` I/O shells (`storage.aln`, `mail.aln`)
+  - **Primary Capabilities Delivered:** Bounded buffered `storage-upload-webreq!` (pre-body `413` on H1/TLS H1, pre-buffer `RST_STREAM(CANCEL)` on H2, `4 MiB` accepted-body cap on H3 separately from H3's `2 * max-body-bytes + 64 KiB` per-connection transport buffering budget) + opt-in H1 pre-body upload hook (bearer or pre-body `X-CSRF-Token`, head-buffer handoff, staged-disk quota), magic-byte MIME screening + full-file UTF-8/HTML validation, strict ASCII `filename=` + `filename*=` download headers, per-tenant namespaces + atomic monotonic `MvcRepo` `next-blob-gen` generation keys + `LocalFsStore` `O_CREAT|O_EXCL|O_NOFOLLOW` no-overwrite create (zero replacement-capable rename onto existing keys; 100% race-free deletion + documented root threat model), full AWS S3 SigV4 canonicalization; transactional outbox mailer with immediate permanent-error DLQ, `Retry-After`/jitter, strict header/SMTP/HTTP-auth grammar + `<= 998 B` line cap across all headers, `SafeHtml` deferred-page guard, and fail-closed `STARTTLS`
+- **4. Standalone Reliable Signed Webhooks:**
+  - **Target Module(s):** `lib/web/webhook_core.aln`, `lib/web/webhook.aln`, `lib/mvc/webhook_job.aln`
+  - **Strict Purity Split:** Pure `--caps none` (`webhook_core.aln`, ZERO `web.proxy` and ZERO `mvc` imports) + standalone `--acr` engine (`webhook.aln`, ZERO `mvc` imports) + optional `mvc.job` adapter
+  - **Primary Capabilities Delivered:** Single stable signed `X-Alien-Webhook-Id` across retries/DLQ replays + `X-Alien-Signature` (`id.t.payload`, plus authz metadata) with dual-key expiry + eager `fxor` `ct-eq` + retry-horizon receiver dedup contract, hardened 5-stage SSRF defense (IPv6 bracket strip, obfuscated-host reject, over-cap DNS reject, mapped-IPv4 `extra-blocked-cidrs`, IP-pinned connect, system-CA helper, same-origin `307`/`308` only), PID-monitored circuit breaker, monotonic attempt deadlines (honest 10 s `acr_tls` write/flush bound across `ClientHello`/`Finished` handshake writes, per-chunk flush batches, and `close_notify` under zero-crypto-edit), accepted-on-`2xx`-headers snippet handling, and effect-polymorphic key lookup
 
 ### 1.2 Explicit Non-Goals & Architectural Boundaries
 
@@ -93,13 +103,21 @@ Opt-In Unified Mode (mvc.app_unified / mvc-serve-unified):
 
 **Honest transport capability matrix (v1 Unified Mode):**
 
-| Feature | Default H1 (`mvc.app`) | Opt-In Unified (`mvc.app_unified`) |
-|---|---|---|
-| Plain HTTP/1.1 keep-alive fast path | Native multi-acceptor `app.aln` loop (zero TLS/H2/QUIC imports) | TLS 1.3 ALPN `h2` + `http/1.1` by default (`unified-mvc-tls-cfg`); existing `unified-cleartext-with-h3-cfg` stays untouched in `unified.aln` for local/test pinned-H3 use only (NOT a public-MVC preset) |
-| TLS 1.3 + ALPN `h2` + `http/1.1` | Via same-origin reverse proxy | Native via `web.tls_split` (pre-body `413` on TLS H1; pre-buffer `RST_STREAM(CANCEL)` via `acr-h2-serve-transport-opts` on H2; single `Set-Cookie` invariant honored; confirmed `GOAWAY` + `H2WCloseResult` flush & TLS-transport `H2TrCloseRes` close on stop) |
-| UDP QUIC + HTTP/3 | No | **Opt-in for pinned/local clients only in v1** (requires explicit `enable-h3 = t` + `require-pinned-h3-key = t` matching `unified-server-h3-pub`; `h3-allow-0rtt = nil`; **public browser `Alt-Svc` is withheld by default** because `lib/acr_quic.aln:598` self-generates its wire cert rather than serving the TCP cert chain -- public H3 `Alt-Svc` is deferred until a TCP-cert-chain QUIC identity API lands! Note `h3-max-conns` sizes `h3-max-conns * h3-max-streams-per-conn`, not an independent QUIC peer cap) |
-| Finite MVC routes, CSRF, Bearer JWT, `StaticBundle`, `/metrics`, `/mvc/_dev` | Yes | Yes (via `app/mvc-runtime-make-unified-handler` drawing single-use nonces from `K = 4` unexported `UnifiedNonceIssuer` shards) |
-| Live `/mvc/stream` SSE | Yes (native TCP socket handoff) | Returns `400 "A live TCP connection is required"` (matching live `app.aln:581`); apps needing both H2/H3 and live SSE run a reverse proxy or await native H2/H3 streaming hooks |
+- **Plain HTTP/1.1 keep-alive fast path:**
+  - **Default H1 (`mvc.app`):** Native multi-acceptor `app.aln` loop (zero TLS/H2/QUIC imports)
+  - **Opt-In Unified (`mvc.app_unified`):** TLS 1.3 ALPN `h2` + `http/1.1` by default (`unified-mvc-tls-cfg`); existing `unified-cleartext-with-h3-cfg` stays untouched in `unified.aln` for local/test pinned-H3 use only (NOT a public-MVC preset)
+- **TLS 1.3 + ALPN `h2` + `http/1.1`:**
+  - **Default H1 (`mvc.app`):** Via same-origin reverse proxy
+  - **Opt-In Unified (`mvc.app_unified`):** Native via `web.tls_split` (pre-body `413` on TLS H1; pre-buffer `RST_STREAM(CANCEL)` via `acr-h2-serve-transport-opts` on H2; single `Set-Cookie` invariant honored; confirmed `GOAWAY` + `H2WCloseResult` flush & TLS-transport `H2TrCloseRes` close on stop)
+- **UDP QUIC + HTTP/3:**
+  - **Default H1 (`mvc.app`):** No
+  - **Opt-In Unified (`mvc.app_unified`):** **Opt-in for pinned/local clients only in v1** (requires explicit `enable-h3 = t` + `require-pinned-h3-key = t` matching `unified-server-h3-pub`; `h3-allow-0rtt = nil`; **public browser `Alt-Svc` is withheld by default** because `lib/acr_quic.aln:598` self-generates its wire cert rather than serving the TCP cert chain -- public H3 `Alt-Svc` is deferred until a TCP-cert-chain QUIC identity API lands! Note `h3-max-conns` sizes `h3-max-conns * h3-max-streams-per-conn`, not an independent QUIC peer cap)
+- **Finite MVC routes, CSRF, Bearer JWT, `StaticBundle`, `/metrics`, `/mvc/_dev`:**
+  - **Default H1 (`mvc.app`):** Yes
+  - **Opt-In Unified (`mvc.app_unified`):** Yes (via `app/mvc-runtime-make-unified-handler` drawing single-use nonces from `K = 4` unexported `UnifiedNonceIssuer` shards)
+- **Live `/mvc/stream` SSE:**
+  - **Default H1 (`mvc.app`):** Yes (native TCP socket handoff)
+  - **Opt-In Unified (`mvc.app_unified`):** Returns `400 "A live TCP connection is required"` (matching live `app.aln:581`); apps needing both H2/H3 and live SSE run a reverse proxy or await native H2/H3 streaming hooks
 
 ### 2.2 Pure Transport Config & Peer-IP Helpers (`lib/mvc/transport_core.aln`, `--caps none --strict-types`)
 
@@ -307,24 +325,99 @@ Eliminating the double `drain-begin-and-wait` call establishes ONE lifecycle own
 2. **Pre-`otel` Method & Status Normalization**: live `web.otel/otel-record-req` only normalizes methods *after* all 2,048 series slots fill up. `telemetry-record-http` therefore normalizes `method` to `{GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, CONNECT, TRACE, "__other__"}` and `status_class` to `{"1xx", "2xx", "3xx", "4xx", "5xx", "__other__"}` **BEFORE** calling `otel-record-req`, preventing random-method floods from evicting real routes into `"__overflow__"`.
 3. `lib/mvc/router.aln` is extended additively to retain `(docs (vec core/RouteDoc))` on `MvcRoutes`, giving `app.aln` O(1) lookup from matched `route-id` to compiled `RouteDoc.pattern` (unmatched routes map strictly to `"__unmatched__"`).
 
-| # | Metric Name | Type | Closed Label Domain | Max Series | Collection Mechanism |
-|---:|---|---|---|---:|---|
-| 1 | `http_requests_total` | `counter` | `method` (10), `route` (`RouteDoc.pattern` / `"__unmatched__"`), `status_class` (6) | **2,108** (`<= 2,048` + `10 x 6` overflow) | Auto-collected in `app.aln` / `app_unified.aln` |
-| 2 | `http_request_duration_seconds` | `histogram` | `le` (14 fixed non-cumulative buckets in `otel.aln` rendered cumulatively + `_sum` + `_count`) | **16** | Auto-collected in `app.aln` / `app_unified.aln` |
-| 3 | `http_active_connections` | `gauge` | *(none)* | **1** | Auto-collected via `web.otel` gauge |
-| 4 | `mvc_security_rejections_total` | `counter` | `reason` ∈ 6 closed variants | **6** | Auto-collected at `app.aln` / `controller.aln` gates |
-| 5 | `mvc_repo_ops_total` | `counter` | `kind` ∈ `{read, write, write_conflict, write_fenced, timeout}` | **5** | Hooked / caller-emitted via `telemetry-emit-repo!` |
-| 6 | `mvc_repo_reader_lease_hits_total` | `counter` | *(none; summed across readers)* | **1** | Refreshed asynchronously by single background stats poller (`mdl/repo-reader-stats`) |
-| 7 | `mvc_repo_reader_lease_refreshes_total` | `counter` | *(none)* | **1** | Refreshed asynchronously by single background stats poller (`mdl/repo-reader-stats`) |
-| 8 | `mvc_repo_reader_deltas_total` | `counter` | *(none)* | **1** | Refreshed asynchronously by single background stats poller (`mdl/repo-reader-stats`) |
-| 9 | `mvc_repo_reader_full_snaps_total` | `counter` | *(none)* | **1** | Refreshed asynchronously by single background stats poller (`mdl/repo-reader-stats`) |
-| 10 | `mvc_repo_revoke_barriers_total` | `counter` | `outcome` ∈ `{ok, degraded}` | **2** | Hooked / caller-emitted via `telemetry-emit-revoke!` + `mdl/repo-revoke-watermark` |
-| 11 | `mvc_job_queue_depth` | `gauge` | `queue` (`<= 32` registered + `"__other__"`) | **33** | Hooked / poller via `telemetry-set-job-depth!` |
-| 12 | `mvc_job_runs_total` | `counter` | `queue` (`<= 33`), `outcome` ∈ `{ok, retry, dlq}` | **99** | Hooked / caller-emitted from `mvc.job` worker |
-| 13 | `mvc_job_dlq_total` | `counter` | `queue` (`<= 33`) | **33** | Hooked / caller-emitted from `mvc.job` worker |
-| 14 | `mvc_stream_active_subscribers` | `gauge` | *(none; unwrapped `stream/stream-broker-info` -> `streaminfo-total-subs`)* | **1** | Refreshed asynchronously by single background stats poller (when enabled) |
-| 15 | `mvc_stream_events_total` | `counter` | `kind` ∈ `{publish, resync, revoke}` | **3** | Hooked / caller-emitted from stream publisher/revoke bridge |
-| | **Global upper bound (15 families)** | | | **`<= 2,311` series** | **Proven in Lean W6-M3** |
+- **1:**
+  - **Metric Name:** `http_requests_total`
+  - **Type:** `counter`
+  - **Closed Label Domain:** `method` (10), `route` (`RouteDoc.pattern` / `"__unmatched__"`), `status_class` (6)
+  - **Max Series:** **2,108** (`<= 2,048` + `10 x 6` overflow)
+  - **Collection Mechanism:** Auto-collected in `app.aln` / `app_unified.aln`
+- **2:**
+  - **Metric Name:** `http_request_duration_seconds`
+  - **Type:** `histogram`
+  - **Closed Label Domain:** `le` (14 fixed non-cumulative buckets in `otel.aln` rendered cumulatively + `_sum` + `_count`)
+  - **Max Series:** **16**
+  - **Collection Mechanism:** Auto-collected in `app.aln` / `app_unified.aln`
+- **3:**
+  - **Metric Name:** `http_active_connections`
+  - **Type:** `gauge`
+  - **Closed Label Domain:** *(none)*
+  - **Max Series:** **1**
+  - **Collection Mechanism:** Auto-collected via `web.otel` gauge
+- **4:**
+  - **Metric Name:** `mvc_security_rejections_total`
+  - **Type:** `counter`
+  - **Closed Label Domain:** `reason` ∈ 6 closed variants
+  - **Max Series:** **6**
+  - **Collection Mechanism:** Auto-collected at `app.aln` / `controller.aln` gates
+- **5:**
+  - **Metric Name:** `mvc_repo_ops_total`
+  - **Type:** `counter`
+  - **Closed Label Domain:** `kind` ∈ `{read, write, write_conflict, write_fenced, timeout}`
+  - **Max Series:** **5**
+  - **Collection Mechanism:** Hooked / caller-emitted via `telemetry-emit-repo!`
+- **6:**
+  - **Metric Name:** `mvc_repo_reader_lease_hits_total`
+  - **Type:** `counter`
+  - **Closed Label Domain:** *(none; summed across readers)*
+  - **Max Series:** **1**
+  - **Collection Mechanism:** Refreshed asynchronously by single background stats poller (`mdl/repo-reader-stats`)
+- **7:**
+  - **Metric Name:** `mvc_repo_reader_lease_refreshes_total`
+  - **Type:** `counter`
+  - **Closed Label Domain:** *(none)*
+  - **Max Series:** **1**
+  - **Collection Mechanism:** Refreshed asynchronously by single background stats poller (`mdl/repo-reader-stats`)
+- **8:**
+  - **Metric Name:** `mvc_repo_reader_deltas_total`
+  - **Type:** `counter`
+  - **Closed Label Domain:** *(none)*
+  - **Max Series:** **1**
+  - **Collection Mechanism:** Refreshed asynchronously by single background stats poller (`mdl/repo-reader-stats`)
+- **9:**
+  - **Metric Name:** `mvc_repo_reader_full_snaps_total`
+  - **Type:** `counter`
+  - **Closed Label Domain:** *(none)*
+  - **Max Series:** **1**
+  - **Collection Mechanism:** Refreshed asynchronously by single background stats poller (`mdl/repo-reader-stats`)
+- **10:**
+  - **Metric Name:** `mvc_repo_revoke_barriers_total`
+  - **Type:** `counter`
+  - **Closed Label Domain:** `outcome` ∈ `{ok, degraded}`
+  - **Max Series:** **2**
+  - **Collection Mechanism:** Hooked / caller-emitted via `telemetry-emit-revoke!` + `mdl/repo-revoke-watermark`
+- **11:**
+  - **Metric Name:** `mvc_job_queue_depth`
+  - **Type:** `gauge`
+  - **Closed Label Domain:** `queue` (`<= 32` registered + `"__other__"`)
+  - **Max Series:** **33**
+  - **Collection Mechanism:** Hooked / poller via `telemetry-set-job-depth!`
+- **12:**
+  - **Metric Name:** `mvc_job_runs_total`
+  - **Type:** `counter`
+  - **Closed Label Domain:** `queue` (`<= 33`), `outcome` ∈ `{ok, retry, dlq}`
+  - **Max Series:** **99**
+  - **Collection Mechanism:** Hooked / caller-emitted from `mvc.job` worker
+- **13:**
+  - **Metric Name:** `mvc_job_dlq_total`
+  - **Type:** `counter`
+  - **Closed Label Domain:** `queue` (`<= 33`)
+  - **Max Series:** **33**
+  - **Collection Mechanism:** Hooked / caller-emitted from `mvc.job` worker
+- **14:**
+  - **Metric Name:** `mvc_stream_active_subscribers`
+  - **Type:** `gauge`
+  - **Closed Label Domain:** *(none; unwrapped `stream/stream-broker-info` -> `streaminfo-total-subs`)*
+  - **Max Series:** **1**
+  - **Collection Mechanism:** Refreshed asynchronously by single background stats poller (when enabled)
+- **15:**
+  - **Metric Name:** `mvc_stream_events_total`
+  - **Type:** `counter`
+  - **Closed Label Domain:** `kind` ∈ `{publish, resync, revoke}`
+  - **Max Series:** **3**
+  - **Collection Mechanism:** Hooked / caller-emitted from stream publisher/revoke bridge
+- **Global upper bound (15 families):**
+  - **Max Series:** **`<= 2,311` series**
+  - **Collection Mechanism:** **Proven in Lean W6-M3**
 
 ### 3.3 Data Structures, Bounded Ingestion, Non-Blocking Scrape & W3C Trace Contract
 
@@ -677,30 +770,71 @@ Removing the user-supplied `upgrade-fn` closure preserves the cryptographic trus
 
 ### 6.1 End-to-End Threat Model
 
-| Threat Class | Attack Vector | Structural Defense in Wave 6 | Fail-Closed Guarantee |
-|---|---|---|---|
-| **IP / Header Spoofing & Local Proxy Bypass** | Forged `X-Forwarded-For: 127.0.0.1` or public traffic proxied through local nginx to `127.0.0.1` | Empty `TrustedProxyCfg` default; exact ingress CIDRs in prod; forwarded headers NEVER establish cookie/CSRF/admin trust; `/mvc/_dev` rejects ANY `x-forwarded-*` prefix + `forwarded`/`x-real-ip`/`via`, requires empty `TrustedProxyCfg`, loopback `http://` origin, and atomic `O_CREAT|O_EXCL` `0600` per-boot dev token + cookie (serving as the cryptographic lock even behind a silent local proxy, or run on a dedicated non-proxied dev listener) | Untrusted peer or empty `peer-addr` ignores forwarded headers; `/mvc/_dev` -> `404`/`403`/`401` |
-| **Graceful Shutdown Drop / H2 Leak / Hang** | In-flight requests dropped, H2 sockets leaked after repo stops, H2 handoff during shutdown, or double-drain stall | Single authoritative `DrainCoord` + single `drain-begin-and-wait` (`<= drain-grace-ms`, HTTP `503` at admission) + Phase B under ONE shared monotonic `shutdown-dl` (`T_teardown <= 28.0 s`, concurrent kills within multi-actor steps, `MvcRepo` stopped BEFORE `revoke` bridge, `DrainCoord` budgeted via `drain-coord-stop-deadline`): `tls_split` rejects late `TlsAccH1Active`/`TlsAccH2Active`, sends `H2SrvStopConn` -> `H2WGoAwayAndClose` -> `H2WCloseResult(flush-ok && H2TrCloseRes)` (`<= 3.5 s`, flushing wire buffer rather than flow-controlled peer-stalled DATA; else direct `transport-close` + `'timeout`), `h3-server-stop-deadline` runs `quic-listener-close` inside a spawned bounded-wait helper clipped to `shutdown-dl` (killing QUIC endpoint cleanly only if owned) | New requests get `503` in Phase A, protocol refusal/close in Phase B; `ShutdownGraceful` (`listenersActive = false`) returned ONLY on confirmed transport/repo/DrainCoord completion before `shutdown-dl`; any unconfirmed H2/QUIC close or timeout falls into `ShutdownDeadlineExpired` (`callerReturned = true` in `<= drain-grace-ms + 28.0 s`, while `listenersActive` may remain `true` until OS process exit reclaims an unwinding QUIC socket) |
-| **H3 0-RTT Replay & Public Identity Mismatch** | Attacker replays cookie-bearing MVC `GET` early data, or public browser hits H3 `Alt-Svc` receiving a self-generated QUIC cert | Additive `UnifiedMvcOpts` sets `h3-allow-0rtt = nil`, `require-pinned-h3-key = t`, `emit-public-alt-svc = nil`, and `allow-ephemeral-port-test = nil` (withholding public browser H3 `Alt-Svc` in v1 until a TCP-cert-chain QUIC identity API lands in `acr_quic.aln`, and forbidding `port == 0` in production!) | Zero 0-RTT early-data replay on MVC routes; zero broken public H3 `Alt-Svc` mismatch |
-| **Prometheus Blinding / Mailbox OOM / Scrape Stall** | 100k random URLs/methods poison 2,048 slots, request flood overflows `TelemetryIngest`, or 2 s/5 s repo/broker RPCs stall scrapes | Pre-`otel` normalization of method (10) & status (6); `RouteDoc.pattern` table (`router.aln`); per-event (`<= 256 B`), per-worker `PRODUCER-RING-MAX-BYTES = 64 KiB` local drop-before-flush cap (`O(W * 64 KiB)` producer RAM), credit-bounded `TelemetryIngest` (`<= 1 MiB` in-flight), separate `O(1)` `TelemetryCtl` lane (`max-concurrent-scrapes = 4`, excess -> `503 Retry-After: 1` before mailbox entry, `ALIEN_ACR_MAX_MBOX >= 64` precondition, and `TelemetryStop` routed via dedicated 2-slot stop-control channel / linked `acr-exit` so `Stop` cannot be blocked by queued scrapes); single bounded background stats poller (zero scrape-time RPCs); `/metrics` bearer auth requires TLS or dedicated management listener | Hard ceiling `<= 2,311` series across 15 families; producer rings drop locally under flood rather than overflowing `TelemetryIngest`; instant cached scrapes; `/metrics` bearer-gated over TLS/mgmt listener |
-| **Upload Spoofing / XSS / Cross-Tenant Oracle / Delete Race / Symlink** | HTML/SVG uploaded as `.png`, PNG/HTML polyglot inline, H2 16 MiB OOM, concurrent re-upload delete race, or leaf symlink escape | Pre-body `413` on H1/TLS H1, pre-buffer `RST_STREAM(CANCEL)` via `acr-h2-serve-transport-opts` on H2, `4 MiB` accepted-body cap on H3 (separate from H3's `2 * max-body-bytes + 64 KiB` per-connection transport buffering budget); pre-body bearer or `X-CSRF-Token` gate + head-prefix handoff + staged-disk quota on H1 hook; magic-byte screening + full-file UTF-8/WHATWG HTML check; strict ASCII `filename=` + `filename*=` + `nosniff` + sandbox CSP; per-tenant namespace + authorized reads + atomic monotonic `MvcRepo` `next-blob-gen` keys + `LocalFsStore` `O_CREAT|O_EXCL|O_NOFOLLOW` no-overwrite create (zero replacement-capable rename onto existing keys; 100% race-free deletion) + deployment-provisioned root requirement | Bad MIME -> `415`; bad key -> `400`; leaf symlink -> `-ELOOP`; existing key -> `-EEXIST`; oversize -> `413` (H1 pre-body, H3 buffered) or `RST_STREAM(CANCEL)` (H2 pre-buffer) |
-| **Email Header Injection & SMTP/HTTP Smuggling** | `\r\nBcc:` in `Subject`/`Date`/`Msg-Id`/`EHLO`, NUL in SASL, `\r\n` in HTTP provider auth header, `> 998 B` line, `\r\n.\r\n` in body, or CVE-2011-0411 STARTTLS | Validated `date-rfc2822`/`msg-id`/`ehlo-domain`/field-name/SASL/HTTP-auth headers; 7-bit ASCII or RFC 2047 folding + universal `<= 998 B` cap on EVERY header line; non-empty idempotency key & `job-name`; `Bcc` envelope-only; full dot-stuffing; `safehtml-part-count > 1` guard; closed `SmtpTlsStartTls` fails closed in v1 | Any CTL/NUL/oversize header rejected at `mail-build`/`mail-render`; zero plaintext STARTTLS downgrade |
-| **Webhook Forgery, Replay & SSRF** | Tampered body, cross-endpoint replay, retry-horizon replay, IPv6 bracket bypass, obfuscated IP, >16 DNS answers, mapped-IPv4 CIDR bypass, cross-origin redirect leak | One stable signed `X-Alien-Webhook-Id` across retries/DLQ replays (`id.t.payload` + authz metadata) + retry-horizon dedup/idempotency contract + `previous-expires-unix` + eager `fxor` `ct-eq` + duplicate-header reject; 5-stage SSRF with bracket strip, obfuscated-host reject, >16 DNS reject, dual raw+unwrapped `extra-blocked-cidrs`, IP-pinned connect, `load-ca-or-system`, default `max-redirects = 0` (optional same-origin `307`/`308` only); `2xx` accepted even on snippet failure | Any non-global IP, weak secret, expired key/timestamp, or bad redirect fails closed; zero second DNS lookup; zero retry of accepted `2xx` |
-| **Crypto Boundary Violation** | Hand-rolled hash/MAC/TLS or `insecure-skip-verify` bypass | Only public `crypto`/`webauth`/`acr_tls` exports (including `acr-tls-load-system-ca`); static ban on `acr-tls-connect-insecure` / `'insecure-skip-verify`; crypto-owner sign-off on SigV4 & webhook MAC | Verified by Phase 0 static import & grep gate |
+- **IP / Header Spoofing & Local Proxy Bypass:**
+  - **Attack Vector:** Forged `X-Forwarded-For: 127.0.0.1` or public traffic proxied through local nginx to `127.0.0.1`
+  - **Structural Defense in Wave 6:** Empty `TrustedProxyCfg` default; exact ingress CIDRs in prod; forwarded headers NEVER establish cookie/CSRF/admin trust; `/mvc/_dev` rejects ANY `x-forwarded-*` prefix + `forwarded`/`x-real-ip`/`via`, requires empty `TrustedProxyCfg`, loopback `http://` origin, and atomic `O_CREAT|O_EXCL` `0600` per-boot dev token + cookie (serving as the cryptographic lock even behind a silent local proxy, or run on a dedicated non-proxied dev listener)
+  - **Fail-Closed Guarantee:** Untrusted peer or empty `peer-addr` ignores forwarded headers; `/mvc/_dev` -> `404`/`403`/`401`
+- **Graceful Shutdown Drop / H2 Leak / Hang:**
+  - **Attack Vector:** In-flight requests dropped, H2 sockets leaked after repo stops, H2 handoff during shutdown, or double-drain stall
+  - **Structural Defense in Wave 6:** Single authoritative `DrainCoord` + single `drain-begin-and-wait` (`<= drain-grace-ms`, HTTP `503` at admission) + Phase B under ONE shared monotonic `shutdown-dl` (`T_teardown <= 28.0 s`, concurrent kills within multi-actor steps, `MvcRepo` stopped BEFORE `revoke` bridge, `DrainCoord` budgeted via `drain-coord-stop-deadline`): `tls_split` rejects late `TlsAccH1Active`/`TlsAccH2Active`, sends `H2SrvStopConn` -> `H2WGoAwayAndClose` -> `H2WCloseResult(flush-ok && H2TrCloseRes)` (`<= 3.5 s`, flushing wire buffer rather than flow-controlled peer-stalled DATA; else direct `transport-close` + `'timeout`), `h3-server-stop-deadline` runs `quic-listener-close` inside a spawned bounded-wait helper clipped to `shutdown-dl` (killing QUIC endpoint cleanly only if owned)
+  - **Fail-Closed Guarantee:** New requests get `503` in Phase A, protocol refusal/close in Phase B; `ShutdownGraceful` (`listenersActive = false`) returned ONLY on confirmed transport/repo/DrainCoord completion before `shutdown-dl`; any unconfirmed H2/QUIC close or timeout falls into `ShutdownDeadlineExpired` (`callerReturned = true` in `<= drain-grace-ms + 28.0 s`, while `listenersActive` may remain `true` until OS process exit reclaims an unwinding QUIC socket)
+- **H3 0-RTT Replay & Public Identity Mismatch:**
+  - **Attack Vector:** Attacker replays cookie-bearing MVC `GET` early data, or public browser hits H3 `Alt-Svc` receiving a self-generated QUIC cert
+  - **Structural Defense in Wave 6:** Additive `UnifiedMvcOpts` sets `h3-allow-0rtt = nil`, `require-pinned-h3-key = t`, `emit-public-alt-svc = nil`, and `allow-ephemeral-port-test = nil` (withholding public browser H3 `Alt-Svc` in v1 until a TCP-cert-chain QUIC identity API lands in `acr_quic.aln`, and forbidding `port == 0` in production!)
+  - **Fail-Closed Guarantee:** Zero 0-RTT early-data replay on MVC routes; zero broken public H3 `Alt-Svc` mismatch
+- **Prometheus Blinding / Mailbox OOM / Scrape Stall:**
+  - **Attack Vector:** 100k random URLs/methods poison 2,048 slots, request flood overflows `TelemetryIngest`, or 2 s/5 s repo/broker RPCs stall scrapes
+  - **Structural Defense in Wave 6:** Pre-`otel` normalization of method (10) & status (6); `RouteDoc.pattern` table (`router.aln`); per-event (`<= 256 B`), per-worker `PRODUCER-RING-MAX-BYTES = 64 KiB` local drop-before-flush cap (`O(W * 64 KiB)` producer RAM), credit-bounded `TelemetryIngest` (`<= 1 MiB` in-flight), separate `O(1)` `TelemetryCtl` lane (`max-concurrent-scrapes = 4`, excess -> `503 Retry-After: 1` before mailbox entry, `ALIEN_ACR_MAX_MBOX >= 64` precondition, and `TelemetryStop` routed via dedicated 2-slot stop-control channel / linked `acr-exit` so `Stop` cannot be blocked by queued scrapes); single bounded background stats poller (zero scrape-time RPCs); `/metrics` bearer auth requires TLS or dedicated management listener
+  - **Fail-Closed Guarantee:** Hard ceiling `<= 2,311` series across 15 families; producer rings drop locally under flood rather than overflowing `TelemetryIngest`; instant cached scrapes; `/metrics` bearer-gated over TLS/mgmt listener
+- **Upload Spoofing / XSS / Cross-Tenant Oracle / Delete Race / Symlink:**
+  - **Attack Vector:** HTML/SVG uploaded as `.png`, PNG/HTML polyglot inline, H2 16 MiB OOM, concurrent re-upload delete race, or leaf symlink escape
+  - **Structural Defense in Wave 6:** Pre-body `413` on H1/TLS H1, pre-buffer `RST_STREAM(CANCEL)` via `acr-h2-serve-transport-opts` on H2, `4 MiB` accepted-body cap on H3 (separate from H3's `2 * max-body-bytes + 64 KiB` per-connection transport buffering budget); pre-body bearer or `X-CSRF-Token` gate + head-prefix handoff + staged-disk quota on H1 hook; magic-byte screening + full-file UTF-8/WHATWG HTML check; strict ASCII `filename=` + `filename*=` + `nosniff` + sandbox CSP; per-tenant namespace + authorized reads + atomic monotonic `MvcRepo` `next-blob-gen` keys + `LocalFsStore` `O_CREAT|O_EXCL|O_NOFOLLOW` no-overwrite create (zero replacement-capable rename onto existing keys; 100% race-free deletion) + deployment-provisioned root requirement
+  - **Fail-Closed Guarantee:** Bad MIME -> `415`; bad key -> `400`; leaf symlink -> `-ELOOP`; existing key -> `-EEXIST`; oversize -> `413` (H1 pre-body, H3 buffered) or `RST_STREAM(CANCEL)` (H2 pre-buffer)
+- **Email Header Injection & SMTP/HTTP Smuggling:**
+  - **Attack Vector:** `\r\nBcc:` in `Subject`/`Date`/`Msg-Id`/`EHLO`, NUL in SASL, `\r\n` in HTTP provider auth header, `> 998 B` line, `\r\n.\r\n` in body, or CVE-2011-0411 STARTTLS
+  - **Structural Defense in Wave 6:** Validated `date-rfc2822`/`msg-id`/`ehlo-domain`/field-name/SASL/HTTP-auth headers; 7-bit ASCII or RFC 2047 folding + universal `<= 998 B` cap on EVERY header line; non-empty idempotency key & `job-name`; `Bcc` envelope-only; full dot-stuffing; `safehtml-part-count > 1` guard; closed `SmtpTlsStartTls` fails closed in v1
+  - **Fail-Closed Guarantee:** Any CTL/NUL/oversize header rejected at `mail-build`/`mail-render`; zero plaintext STARTTLS downgrade
+- **Webhook Forgery, Replay & SSRF:**
+  - **Attack Vector:** Tampered body, cross-endpoint replay, retry-horizon replay, IPv6 bracket bypass, obfuscated IP, >16 DNS answers, mapped-IPv4 CIDR bypass, cross-origin redirect leak
+  - **Structural Defense in Wave 6:** One stable signed `X-Alien-Webhook-Id` across retries/DLQ replays (`id.t.payload` + authz metadata) + retry-horizon dedup/idempotency contract + `previous-expires-unix` + eager `fxor` `ct-eq` + duplicate-header reject; 5-stage SSRF with bracket strip, obfuscated-host reject, >16 DNS reject, dual raw+unwrapped `extra-blocked-cidrs`, IP-pinned connect, `load-ca-or-system`, default `max-redirects = 0` (optional same-origin `307`/`308` only); `2xx` accepted even on snippet failure
+  - **Fail-Closed Guarantee:** Any non-global IP, weak secret, expired key/timestamp, or bad redirect fails closed; zero second DNS lookup; zero retry of accepted `2xx`
+- **Crypto Boundary Violation:**
+  - **Attack Vector:** Hand-rolled hash/MAC/TLS or `insecure-skip-verify` bypass
+  - **Structural Defense in Wave 6:** Only public `crypto`/`webauth`/`acr_tls` exports (including `acr-tls-load-system-ca`); static ban on `acr-tls-connect-insecure` / `'insecure-skip-verify`; crypto-owner sign-off on SigV4 & webhook MAC
+  - **Fail-Closed Guarantee:** Verified by Phase 0 static import & grep gate
 
 ### 6.2 Lean 4 Formal Verification Obligations (`bench/verify/web/AlienWebWave6Safety.lean`)
 
 > **Status**: All seven models below are mechanized in [`bench/verify/web/AlienWebWave6Safety.lean`](../bench/verify/web/AlienWebWave6Safety.lean) (Lean 4.36.0, `Init` core only, `0 sorry`, `0 admit`, `0 custom axioms`, an in-file `#print axioms` audit of every public theorem) and verified by `make verify-wave6` (part of `make verify`) through `./bench/verify/run_verify.aln --verify-acr-file`, which also fails closed when any headline obligation listed in its Wave 6 manifest is missing. They are abstract executable models of the pure decision cores, not extracted Alien code; the implementation-linked conformance vector tests that tie the Alien runtime to these models land with the Wave 6 runtime modules.
 
-| # | Lean 4 Model | Theorem Obligations & Explicit Model Assumptions | Corresponding Runtime Module(s) |
-|---|---|---|---|
-| **W6-M1** | `SsrfIpClassifierSoundness` | 1. Blocks `127.0.0.0/8`, `::1`, RFC1918, ULA, link-local, `169.254.169.254`, `100.64.0.0/10`, `0.0.0.0/8` (`this-network`), `::`, multicast, broadcast, `64:ff9b::/96` (`nat64`), `2002::/16` (`6to4`), `2001:0::/32` (`teredo`), `fec0::/10` (`site-local`).<br>2. `ssrf_ipv4_mapped_equiv` AND `extra_blocked_cidrs_mapped_equiv`: mapped IPv4 inherits both base IPv4 class AND `extraBlockedCidrs` blocks.<br>3. `ssrf_all_or_fail_sound` (over non-empty `<= 16` answer list; `> 16` rejected).<br>4. State-machine refinement linking validated DNS set to pinned dial IP (paired with runtime DNS-rebinding integration test; assumes OS TCP stack connects to the passed IP literal). | `lib/web/webhook_core.aln`, `lib/web/webhook.aln`, `lib/cidr.aln` |
-| **W6-M2** | `WebhookDualKeyReplaySoundness` | 1. `verify_implies_fresh_id_and_mac` over `id.t.payload` (with stable `X-Alien-Webhook-Id` across retries/replays) with `now > 0`, `tsInWindow`, and active or unexpired `previous` (`now <= previous_expires_unix`).<br>2. `expired_always_rejected`, `future_skew_always_rejected`, `rotation_continuity`, and `retirement_after_expiry_soundness`.<br>*Boundary assumption*: proves freshness and MAC authenticity; replay prevention across both the freshness window and the retry/DLQ replay horizon relies on receiver-side durable atomic deduplication/idempotency on `(subscription-scope, X-Alien-Webhook-Id)`. | `lib/web/webhook_core.aln` |
-| **W6-M3** | `TelemetryCardinalityBound` | 1. `raw_method_excluded`, `raw_status_excluded`, and `raw_path_excluded`: every recorded HTTP label lies in the closed normalized domain before `otel-record-req`.<br>2. `http_series_bounded` (`<= 2108`) and `global_series_bounded` (`<= 2311` across 15 families) over arbitrary interleaved event streams.<br>*Boundary assumption*: bounds series count; RAM and mailbox safety additionally rely on per-worker `PRODUCER-RING-MAX-BYTES = 64 KiB` local drop-before-flush caps, credit-bounded `TelemetryIngest`, separate `O(1)` `TelemetryCtl` (`max-concurrent-scrapes = 4`), runtime precondition `ALIEN_ACR_MAX_MBOX >= 64`, the independent 2-slot stop-control / linked `acr-exit` stop path, and the background stats poller. | `lib/mvc/telemetry_core.aln`, `lib/web/otel.aln` |
-| **W6-M4** | `MailHeaderCrlfSafety` | 1. `validated_email_crlf_free` covering ALL headers INCLUDING `date-rfc2822`, `msg-id`, `ehlo-domain`, HTTP-provider auth headers, strict field-name grammar, case-folded reserved-name exclusion, and universal `<= 998 B` line cap across every rendered header line.<br>2. `bcc_never_in_data_headers`.<br>3. `dot_stuff_transparency`: after bare `\r`/`\n` normalization, EVERY line (including line 0) of `dotStuff body` satisfies `line ≠ "."`. | `lib/mvc/mail_core.aln` |
-| **W6-M5** | `UploadKeySymlinkContainment` | 1. `content_key_no_traversal` (strict namespace grammar + 64-hex `sha256` + 16..32-hex `gen-id` + 4-segment shard check, zero `.`/`..`/`/`/`\`/NUL) and `content_key_monotonic_nonreuse`: strictly monotonic per-tenant `next-blob-gen` counter guarantees distinct physical paths across all uploads, closing cross-upload deletion races 100%.<br>2. `local_fs_flags_enforce_nofollow_excl`: every `LocalFsStore` `fd-open` word has bit `64` (`O_NOFOLLOW`), and every destination blob create has BOTH `O_CREAT` and bit `8` (`O_EXCL`) directly on the target key (zero replacement-capable `sys-rename` onto existing keys).<br>*Boundary assumption*: proves leaf open flags and key non-reuse; directory-ancestor containment depends on the deployment-provisioned `0700` root assumption (and notes `fd-fsync-dir` is outside `fd-open`). | `lib/mvc/storage_core.aln`, `lib/mvc/storage.aln`, `lib/mvc/model.aln` |
-| **W6-M6** | `DrainStateMachineTermination` | 1. **Admission vs Transport Cutoff & Subsystem Order**: Phase A (`Draining`) rejects new requests with HTTP `503` and keeps `inflight` monotonically non-increasing up to `drain-grace-ms`; Phase B (`Teardown`) closes listeners (protocol-level refusal), rejects late `TlsAccH1Active`/`TlsAccH2Active` handoffs, triggers H2 `GOAWAY` + `H2WCloseResult(flush-ok && H2TrCloseRes)` wire-buffer flush confirmation (explicitly NOT promising delivery of flow-controlled peer-stalled response DATA streams, which are aborted on close; or direct `transport-close` + `'timeout`), runs `quic-listener-close` inside a bounded-wait helper clipped to `shutdown-dl` (killing the QUIC endpoint cleanly ONLY if owned), stops `MvcRepo` BEFORE `StreamBroker`/`revoke`/`GateCmd`, runs multi-actor step kills concurrently, and budgets `DrainCoord` stop (`drain-coord-stop-deadline`) under ONE shared monotonic `shutdown-dl` (`T_teardown <= 28.0 s`).<br>2. **Split Outcomes & Bounded Caller Return**: cleanly splits terminal outcomes into `ShutdownGraceful` (`listenersActive = false`, `callerReturned = true`, reachable **ONLY** when Phase A drained AND every transport owner -- `tls_split` `'h1`/`'hs`/`'h2` with confirmed `H2WCloseResult` wire-buffer flush + close, and H3 `quic-listener-close` owner ack -- plus `MvcRepo`, `revoke`, and `DrainCoord` acked cleanly within `shutdown-dl`) vs `ShutdownDeadlineExpired` (`callerReturned = true` in `<= drain-grace-ms + 28.0 s`, reachable on ANY Phase A expiry, step timeout, or unconfirmed transport close, where `listenersActive` **may still be `true`** while an unowned QUIC listener unwinds or OS process exit reclaims the socket!).<br>*Boundary assumption*: models discrete clock ticks; assumes OS close/exit syscalls respect runtime timeouts. | `lib/mvc/transport_core.aln`, `lib/mvc/app_unified.aln`, `lib/web/tls_split.aln`, `lib/acr_h2.aln`, `lib/acr_h3.aln`, `lib/web/h3_server.aln`, `lib/web/unified.aln`, `lib/web/proxy.aln`, `lib/mvc/model.aln` |
-| **W6-M7** | `UnifiedNonceAllocatorDisjointness` | 1. **Sharded `UnifiedNonceIssuer` Monotonic Consumption & Epoch Binding**: models `GateCmd` issuing disjoint `(UnifiedNonceGrant slot base-seq count epoch-tag)` blocks to `K = 4` unexported `UnifiedNonceIssuer` shard actors inside `app.aln` (shared across H1 connections, H2 pooled workers, and H3 per-stream actors without requiring a per-connection factory), where each shard owns its private `UnifiedNonceBlock` counter state, atomically dispenses `seq = next-seq` and advances `next-seq := (fx+ next-seq 1)` BEFORE replying (zero public `UnifiedNonceLease` struct to duplicate or pass twice!), proving strict per-shard monotonicity, pairwise disjointness across shards, rejection of any `epoch-tag != (rt-tag, BootKey.epoch)` mismatch, and zero nonce reuse across requests, shards, or protocols.<br>2. **Slot Disjointness, Abandoned Blocks, Exhaustion & No-Restart-Under-Same-Key**: raw `(slot, seq)` dispatch is strictly internal to `app.aln`; H1 acceptors (`slot <= 15999`), unified `UnifiedNonceIssuer` shards (`slot = 65534`), and direct `mvc-dispatch` (`slot = 65535`) are pairwise disjoint; unused tails on shard shutdown are permanently burned (never recycled), exhaustion fails closed at `seq >= 2^40` (inside 48-bit field), and `GateCmd` restart requires a fresh `BootKey.epoch`. Composes with existing Lean M5 (`AlienMvcSafety.lean`) to prove 96-bit AEAD nonce uniqueness across H1, H2, H3, and direct dispatch! | `lib/mvc/transport_core.aln`, `lib/mvc/app.aln`, `lib/mvc/app_unified.aln` |
+- **W6-M1:**
+  - **Lean 4 Model:** `SsrfIpClassifierSoundness`
+  - **Theorem Obligations & Explicit Model Assumptions:** 1. Blocks `127.0.0.0/8`, `::1`, RFC1918, ULA, link-local, `169.254.169.254`, `100.64.0.0/10`, `0.0.0.0/8` (`this-network`), `::`, multicast, broadcast, `64:ff9b::/96` (`nat64`), `2002::/16` (`6to4`), `2001:0::/32` (`teredo`), `fec0::/10` (`site-local`).<br>2. `ssrf_ipv4_mapped_equiv` AND `extra_blocked_cidrs_mapped_equiv`: mapped IPv4 inherits both base IPv4 class AND `extraBlockedCidrs` blocks.<br>3. `ssrf_all_or_fail_sound` (over non-empty `<= 16` answer list; `> 16` rejected).<br>4. State-machine refinement linking validated DNS set to pinned dial IP (paired with runtime DNS-rebinding integration test; assumes OS TCP stack connects to the passed IP literal).
+  - **Corresponding Runtime Module(s):** `lib/web/webhook_core.aln`, `lib/web/webhook.aln`, `lib/cidr.aln`
+- **W6-M2:**
+  - **Lean 4 Model:** `WebhookDualKeyReplaySoundness`
+  - **Theorem Obligations & Explicit Model Assumptions:** 1. `verify_implies_fresh_id_and_mac` over `id.t.payload` (with stable `X-Alien-Webhook-Id` across retries/replays) with `now > 0`, `tsInWindow`, and active or unexpired `previous` (`now <= previous_expires_unix`).<br>2. `expired_always_rejected`, `future_skew_always_rejected`, `rotation_continuity`, and `retirement_after_expiry_soundness`.<br>*Boundary assumption*: proves freshness and MAC authenticity; replay prevention across both the freshness window and the retry/DLQ replay horizon relies on receiver-side durable atomic deduplication/idempotency on `(subscription-scope, X-Alien-Webhook-Id)`.
+  - **Corresponding Runtime Module(s):** `lib/web/webhook_core.aln`
+- **W6-M3:**
+  - **Lean 4 Model:** `TelemetryCardinalityBound`
+  - **Theorem Obligations & Explicit Model Assumptions:** 1. `raw_method_excluded`, `raw_status_excluded`, and `raw_path_excluded`: every recorded HTTP label lies in the closed normalized domain before `otel-record-req`.<br>2. `http_series_bounded` (`<= 2108`) and `global_series_bounded` (`<= 2311` across 15 families) over arbitrary interleaved event streams.<br>*Boundary assumption*: bounds series count; RAM and mailbox safety additionally rely on per-worker `PRODUCER-RING-MAX-BYTES = 64 KiB` local drop-before-flush caps, credit-bounded `TelemetryIngest`, separate `O(1)` `TelemetryCtl` (`max-concurrent-scrapes = 4`), runtime precondition `ALIEN_ACR_MAX_MBOX >= 64`, the independent 2-slot stop-control / linked `acr-exit` stop path, and the background stats poller.
+  - **Corresponding Runtime Module(s):** `lib/mvc/telemetry_core.aln`, `lib/web/otel.aln`
+- **W6-M4:**
+  - **Lean 4 Model:** `MailHeaderCrlfSafety`
+  - **Theorem Obligations & Explicit Model Assumptions:** 1. `validated_email_crlf_free` covering ALL headers INCLUDING `date-rfc2822`, `msg-id`, `ehlo-domain`, HTTP-provider auth headers, strict field-name grammar, case-folded reserved-name exclusion, and universal `<= 998 B` line cap across every rendered header line.<br>2. `bcc_never_in_data_headers`.<br>3. `dot_stuff_transparency`: after bare `\r`/`\n` normalization, EVERY line (including line 0) of `dotStuff body` satisfies `line ≠ "."`.
+  - **Corresponding Runtime Module(s):** `lib/mvc/mail_core.aln`
+- **W6-M5:**
+  - **Lean 4 Model:** `UploadKeySymlinkContainment`
+  - **Theorem Obligations & Explicit Model Assumptions:** 1. `content_key_no_traversal` (strict namespace grammar + 64-hex `sha256` + 16..32-hex `gen-id` + 4-segment shard check, zero `.`/`..`/`/`/`\`/NUL) and `content_key_monotonic_nonreuse`: strictly monotonic per-tenant `next-blob-gen` counter guarantees distinct physical paths across all uploads, closing cross-upload deletion races 100%.<br>2. `local_fs_flags_enforce_nofollow_excl`: every `LocalFsStore` `fd-open` word has bit `64` (`O_NOFOLLOW`), and every destination blob create has BOTH `O_CREAT` and bit `8` (`O_EXCL`) directly on the target key (zero replacement-capable `sys-rename` onto existing keys).<br>*Boundary assumption*: proves leaf open flags and key non-reuse; directory-ancestor containment depends on the deployment-provisioned `0700` root assumption (and notes `fd-fsync-dir` is outside `fd-open`).
+  - **Corresponding Runtime Module(s):** `lib/mvc/storage_core.aln`, `lib/mvc/storage.aln`, `lib/mvc/model.aln`
+- **W6-M6:**
+  - **Lean 4 Model:** `DrainStateMachineTermination`
+  - **Theorem Obligations & Explicit Model Assumptions:** 1. **Admission vs Transport Cutoff & Subsystem Order**: Phase A (`Draining`) rejects new requests with HTTP `503` and keeps `inflight` monotonically non-increasing up to `drain-grace-ms`; Phase B (`Teardown`) closes listeners (protocol-level refusal), rejects late `TlsAccH1Active`/`TlsAccH2Active` handoffs, triggers H2 `GOAWAY` + `H2WCloseResult(flush-ok && H2TrCloseRes)` wire-buffer flush confirmation (explicitly NOT promising delivery of flow-controlled peer-stalled response DATA streams, which are aborted on close; or direct `transport-close` + `'timeout`), runs `quic-listener-close` inside a bounded-wait helper clipped to `shutdown-dl` (killing the QUIC endpoint cleanly ONLY if owned), stops `MvcRepo` BEFORE `StreamBroker`/`revoke`/`GateCmd`, runs multi-actor step kills concurrently, and budgets `DrainCoord` stop (`drain-coord-stop-deadline`) under ONE shared monotonic `shutdown-dl` (`T_teardown <= 28.0 s`).<br>2. **Split Outcomes & Bounded Caller Return**: cleanly splits terminal outcomes into `ShutdownGraceful` (`listenersActive = false`, `callerReturned = true`, reachable **ONLY** when Phase A drained AND every transport owner -- `tls_split` `'h1`/`'hs`/`'h2` with confirmed `H2WCloseResult` wire-buffer flush + close, and H3 `quic-listener-close` owner ack -- plus `MvcRepo`, `revoke`, and `DrainCoord` acked cleanly within `shutdown-dl`) vs `ShutdownDeadlineExpired` (`callerReturned = true` in `<= drain-grace-ms + 28.0 s`, reachable on ANY Phase A expiry, step timeout, or unconfirmed transport close, where `listenersActive` **may still be `true`** while an unowned QUIC listener unwinds or OS process exit reclaims the socket!).<br>*Boundary assumption*: models discrete clock ticks; assumes OS close/exit syscalls respect runtime timeouts.
+  - **Corresponding Runtime Module(s):** `lib/mvc/transport_core.aln`, `lib/mvc/app_unified.aln`, `lib/web/tls_split.aln`, `lib/acr_h2.aln`, `lib/acr_h3.aln`, `lib/web/h3_server.aln`, `lib/web/unified.aln`, `lib/web/proxy.aln`, `lib/mvc/model.aln`
+- **W6-M7:**
+  - **Lean 4 Model:** `UnifiedNonceAllocatorDisjointness`
+  - **Theorem Obligations & Explicit Model Assumptions:** 1. **Sharded `UnifiedNonceIssuer` Monotonic Consumption & Epoch Binding**: models `GateCmd` issuing disjoint `(UnifiedNonceGrant slot base-seq count epoch-tag)` blocks to `K = 4` unexported `UnifiedNonceIssuer` shard actors inside `app.aln` (shared across H1 connections, H2 pooled workers, and H3 per-stream actors without requiring a per-connection factory), where each shard owns its private `UnifiedNonceBlock` counter state, atomically dispenses `seq = next-seq` and advances `next-seq := (fx+ next-seq 1)` BEFORE replying (zero public `UnifiedNonceLease` struct to duplicate or pass twice!), proving strict per-shard monotonicity, pairwise disjointness across shards, rejection of any `epoch-tag != (rt-tag, BootKey.epoch)` mismatch, and zero nonce reuse across requests, shards, or protocols.<br>2. **Slot Disjointness, Abandoned Blocks, Exhaustion & No-Restart-Under-Same-Key**: raw `(slot, seq)` dispatch is strictly internal to `app.aln`; H1 acceptors (`slot <= 15999`), unified `UnifiedNonceIssuer` shards (`slot = 65534`), and direct `mvc-dispatch` (`slot = 65535`) are pairwise disjoint; unused tails on shard shutdown are permanently burned (never recycled), exhaustion fails closed at `seq >= 2^40` (inside 48-bit field), and `GateCmd` restart requires a fresh `BootKey.epoch`. Composes with existing Lean M5 (`AlienMvcSafety.lean`) to prove 96-bit AEAD nonce uniqueness across H1, H2, H3, and direct dispatch!
+  - **Corresponding Runtime Module(s):** `lib/mvc/transport_core.aln`, `lib/mvc/app.aln`, `lib/mvc/app_unified.aln`
 
 ---
 
@@ -710,30 +844,138 @@ Removing the user-supplied `upgrade-fn` closure preserves the cryptographic trus
 
 Every file stays strictly below the permanent `2,000` LOC/file and `150` LOC/function caps (`docs/REFACTORING-PLAN.md`), with **zero `src/` edits** and **zero crypto-module edits**:
 
-| File | Status | Live / Target LOC | Cap | Purity / Caps | Responsibility |
-|---|---|---:|---:|---|---|
-| `lib/mvc/transport_core.aln` | New | new / ~240 | 2,000 | `!pure` (`--caps none`) | Grace/trigger/canonical-authority/single-port validation, `mvc-strip-peer-port`, `mvc-peer-is-loopback-p`, `x-forwarded-*` prefix detector, `ShutdownOutcome`, nonce slot constants (ZERO `unified`/`proxy` imports) |
-| `lib/mvc/app_unified.aln` | New | new / ~370 | 2,000 | `!io !actors !try !fs-ro !fs` | Opt-in unified TLS H1/H2 (+ opt-in pinned H3) MVC server (`MvcTransportCfg`, `mvc-transport-unified`, `mvc-serve-unified`, test-only post-bind `RuntimeCell`/`StartBarrier` canonical origin + session/CSRF/TLS-cookie install via `mvc-runtime-install-bound-origin`, single-owner drain under shared `shutdown-dl`, `ShutdownFlagFile` watcher, wired to `app/mvc-runtime-make-unified-handler`) |
-| `lib/mvc/app.aln` | Additive | 1,270 / ~1,500 | 2,000 | `!io !actors !try !fs-ro !fs` | Preserves 19-arg `make-mvcappcfg` & zero unified imports; adds `MvcWave6Opts`, `mvc-serve-routes-wave6`, `MvcRuntimeHandle` (1-slot `RuntimeCell` + `StartBarrier`), `mvc-runtime-install-bound-origin`, `mvc-runtime-make-unified-handler` (`K = 4` unexported sharded `UnifiedNonceIssuer` actors holding private `UnifiedNonceBlock` ranges from `GateCmd` across H1/H2/H3; zero public lease struct), closed-until-bound admission, `MvcRepo`-before-`revoke` deadline stop, `/metrics` & `/mvc/_dev*` exemptions, opt-in H1 pre-body upload hook |
-| `lib/mvc/router.aln` | Additive | 387 / ~405 | 2,000 | `!pure` (`--caps none`) | Retains `(docs (vec core/RouteDoc))` + accessor `mvcroutes-docs` on `MvcRoutes` |
-| `lib/web/unified.aln` | Additive | 373 / ~465 | 2,000 | `!io !fs-ro !actors !try` | Preserves 15-field `UnifiedServerCfg`, `unified-validate-cfg`, and `build-h3-cfg`; adds `UnifiedMvcOpts`, `unified-mvc-default-opts`, `unified-mvc-tls-cfg`, `unified-mvc-pinned-h3-cfg`, `unified-validate-mvc-cfg` (forbidding `port == 0` in prod), `unified-server-start-handler-dc` (passing `max-body-bytes` to `tls_split`), and `unified-server-stop-after-drain` |
-| `lib/web/proxy.aln` | Additive | 1,595 / ~1,610 | 2,000 | `!io !actors` | Adds `drain-coord-stop-deadline(dc, dl-ns)` clipping `DrainStop` reply wait + kill fallback into Phase B's shared `shutdown-dl` |
-| `lib/web/tls_split.aln` | Additive | 549 / ~640 | 2,000 | `!io !fs-ro !actors !try` | Imports `H2SrvCoordMsg` & `H2SrvStopConn` directly from `lib/acr_h2_conn.aln:14,113`; adds `tls-web-server-start-opts` (H1 pre-body `413` + H2 `RST_STREAM(CANCEL)` `max-body-bytes`), `TlsAccH2Active` shutdown rejection, and `tls-web-server-stop-deadline` requiring confirmed `'stopped` exit on every `'h2` coordinator within `dl-ns` |
-| `lib/acr_h2.aln` | Additive | 1,974 / ~1,994 | 2,000 | `!io !actors !try` | Zero export edits; ~20 LOC at lines 868 & 1213 (`H2WGoAwayAndClose` / `H2SrvStopConn`) returning `H2WCloseResult(flush-ok && H2TrCloseRes)` (`<= 3.5 s`, flushing wire buffer, not peer-stalled flow-controlled DATA), invoking direct `transport-close` + exiting `'timeout` on stall |
-| `lib/acr_h3.aln` | Additive | 1,209 / ~1,245 | 2,000 | `!io !actors !fs-ro` | Adds `H3StopDeadline` & `acr-h3-stop-deadline(s, dl-ns)` bounding `conn-drain`/`await-stops` and wrapping live `acr_quic`'s 60 s `quic-listener-close` inside a spawned bounded-wait helper clipped to `dl-ns` (killing QUIC endpoint cleanly only if owned; returning `nil` -> `ShutdownDeadlineExpired` on timeout) |
-| `lib/web/h3_server.aln` | Additive | 625 / ~655 | 2,000 | `!io !fs-ro !actors !try` | Adds `h3-server-stop-deadline(s, dl-ns)` passing remaining `dl-ns` into `acr-h3-stop-deadline` and `gate-call` |
-| `lib/mvc/telemetry_core.aln` | New | new / ~560 | 2,000 | `!pure` (`--caps none`) | Pre-`otel` method/status normalization, `ReaderTotals`, `cidr/Cidr` metrics auth, plain-bool `telemetry-cfg-validate`, `PRODUCER-RING-MAX-BYTES = 64 KiB` constants, `<= 2,311` series across 15 families, Prometheus 0.0.4 + `SafeHtml` `/mvc/_dev` renderers |
-| `lib/mvc/telemetry.aln` | New | new / ~470 | 2,000 | `!io !actors !try !fs-ro !fs` | Acyclic (`repo` + `broker`, ZERO `app` import), per-worker `64 KiB` local drop-before-flush rings + credit-bounded `TelemetryIngest` + separate `O(1)` `TelemetryCtl` (`max-concurrent-scrapes = 4` -> `503`, `ALIEN_ACR_MAX_MBOX >= 64` precondition, independent 2-slot stop-control / linked `acr-exit` stop path), single bounded background stats poller (zero scrape-time RPCs), atomic `O_CREAT|O_EXCL` `0600` dev-token + cookie auth, W3C trace hooks (zero `tracestate` reflection) |
-| `lib/mvc/model.aln` | Additive | 1,496 / ~1,575 | 2,000 | `!io !actors !try !fs-ro !fs` | Adds lease-fenced `OpJobMoveToDlq` and `OpJobRetryAt`, atomic monotonic per-tenant `next-blob-gen` counter op, plus additive `mvc-repo-stop-deadline(repo, dl-ns)` |
-| `lib/mvc/job.aln` | Additive | 553 / ~615 | 2,000 | `!io !actors !try` | Adds `job-dead-letter!`, `job-retry-at!`, `JobExecOutcome`, `job-pool-start-ex` (reusing live `jobpool-sup` directly!) |
-| `lib/mvc/storage_core.aln` | New | new / ~620 | 2,000 | `!pure` (`--caps none`) | Magic-byte screening + full-file UTF-8/HTML check, tenant-scoped monotonic generation-specific `ObjectKey(ns, sha256, gen-id)`, `StorageUploadPolicy`, `SignedS3Request` full S3 SigV4 canonicalizer, `MemStorePure`, `storage-download-resp` (strict ASCII `filename=` + RFC 5987 `filename*=`) |
-| `lib/mvc/storage.aln` | New | new / ~590 | 2,000 | `!fs !fs-ro !io !actors !try` | `StorageBackend` ADT (`LocalFsStore` + `S_IFDIR`/`O_CREAT`/`O_EXCL`/`O_NOFOLLOW` no-overwrite create + orphan sweeper, `S3SigV4Store` with `load-ca-or-system`, actor-backed `MemoryStore`), `storage-upload-webreq!`, `storage-stream-upload-fd!` (head-prefix handoff + staged-disk quota) |
-| `lib/mvc/mail_core.aln` | New | new / ~540 | 2,000 | `!pure` (`--caps none`) | Opaque `ValidatedEmail`, `date`/`msg-id`/`ehlo-domain`/field-name/SASL/HTTP-auth validation, RFC 2047 folding + universal `<= 998 B` line cap on every header, `safehtml-part-count` guard, full dot-stuffing, 6-field `MailJobPayload` (`job-name` + non-empty `idempotency-key` + `<= 65536 B` JSON cap) |
-| `lib/mvc/mail.aln` | New | new / ~520 | 2,000 | `!io !fs-ro !actors !try` | `MailTransport` (closed `SmtpTlsMode` with fail-closed `SmtpTlsStartTls`, `load-ca-or-system`, `HttpApiTransport` with validated auth headers, `MemoryPreviewTransport`), `mail-outbox-op`, `job-pool-start-ex` worker |
-| `lib/web/webhook_core.aln` | New | new / ~510 | 2,000 | `!pure` (`--caps none`) | Stable `X-Alien-Webhook-Id` + `X-Alien-Signature` (`id.t.payload` + authz metadata), `previous-expires-unix`, eager `fxor` `ct-eq`, unknown-version skip, SSRF URL/IPv6-bracket/obfuscated-host + `cidr` raw+unwrapped check, overflow-safe backoff (ZERO `proxy`/`mvc` imports) |
-| `lib/web/webhook.aln` | New | new / ~610 | 2,000 | `!io !fs-ro !actors !try` | Standalone delivery engine (ZERO `mvc` imports): `load-ca-or-system`, >16 DNS reject, IP-pinned connect (RFC 6066 SNI omit for IP), default no-redirect / same-origin `307`/`308`, PID-monitored `WebhookBreakerPool`, monotonic attempt deadlines (`<= 48 KiB` write chunking + honest 10 s `acr_tls` bound across `ClientHello`/`Finished` handshake writes, flush batches, and `close_notify` under zero-crypto-edit), accepted-on-`2xx`-headers snippet handling |
-| `lib/mvc/webhook_job.aln` | New | new / ~240 | 2,000 | `!io !fs-ro !actors !try` | Optional `mvc.job` adapter using `job-pool-start-ex` + effect-polymorphic `!e` actor-local `key-lookup` + SSRF-rechecking DLQ replay |
-| `bench/verify/web/AlienWebWave6Safety.lean` | New | new / ~850 | n/a | Lean 4.36.0 (`Init` only) | Mechanized `0 sorry` proofs of W6-M1 through W6-M7, wired into `bench/verify/run_verify.aln` & `make verify` |
+- **`lib/mvc/transport_core.aln`:**
+  - **Status:** New
+  - **Live / Target LOC:** new / ~240
+  - **Cap:** 2,000
+  - **Purity / Caps:** `!pure` (`--caps none`)
+  - **Responsibility:** Grace/trigger/canonical-authority/single-port validation, `mvc-strip-peer-port`, `mvc-peer-is-loopback-p`, `x-forwarded-*` prefix detector, `ShutdownOutcome`, nonce slot constants (ZERO `unified`/`proxy` imports)
+- **`lib/mvc/app_unified.aln`:**
+  - **Status:** New
+  - **Live / Target LOC:** new / ~370
+  - **Cap:** 2,000
+  - **Purity / Caps:** `!io !actors !try !fs-ro !fs`
+  - **Responsibility:** Opt-in unified TLS H1/H2 (+ opt-in pinned H3) MVC server (`MvcTransportCfg`, `mvc-transport-unified`, `mvc-serve-unified`, test-only post-bind `RuntimeCell`/`StartBarrier` canonical origin + session/CSRF/TLS-cookie install via `mvc-runtime-install-bound-origin`, single-owner drain under shared `shutdown-dl`, `ShutdownFlagFile` watcher, wired to `app/mvc-runtime-make-unified-handler`)
+- **`lib/mvc/app.aln`:**
+  - **Status:** Additive
+  - **Live / Target LOC:** 1,270 / ~1,500
+  - **Cap:** 2,000
+  - **Purity / Caps:** `!io !actors !try !fs-ro !fs`
+  - **Responsibility:** Preserves 19-arg `make-mvcappcfg` & zero unified imports; adds `MvcWave6Opts`, `mvc-serve-routes-wave6`, `MvcRuntimeHandle` (1-slot `RuntimeCell` + `StartBarrier`), `mvc-runtime-install-bound-origin`, `mvc-runtime-make-unified-handler` (`K = 4` unexported sharded `UnifiedNonceIssuer` actors holding private `UnifiedNonceBlock` ranges from `GateCmd` across H1/H2/H3; zero public lease struct), closed-until-bound admission, `MvcRepo`-before-`revoke` deadline stop, `/metrics` & `/mvc/_dev*` exemptions, opt-in H1 pre-body upload hook
+- **`lib/mvc/router.aln`:**
+  - **Status:** Additive
+  - **Live / Target LOC:** 387 / ~405
+  - **Cap:** 2,000
+  - **Purity / Caps:** `!pure` (`--caps none`)
+  - **Responsibility:** Retains `(docs (vec core/RouteDoc))` + accessor `mvcroutes-docs` on `MvcRoutes`
+- **`lib/web/unified.aln`:**
+  - **Status:** Additive
+  - **Live / Target LOC:** 373 / ~465
+  - **Cap:** 2,000
+  - **Purity / Caps:** `!io !fs-ro !actors !try`
+  - **Responsibility:** Preserves 15-field `UnifiedServerCfg`, `unified-validate-cfg`, and `build-h3-cfg`; adds `UnifiedMvcOpts`, `unified-mvc-default-opts`, `unified-mvc-tls-cfg`, `unified-mvc-pinned-h3-cfg`, `unified-validate-mvc-cfg` (forbidding `port == 0` in prod), `unified-server-start-handler-dc` (passing `max-body-bytes` to `tls_split`), and `unified-server-stop-after-drain`
+- **`lib/web/proxy.aln`:**
+  - **Status:** Additive
+  - **Live / Target LOC:** 1,595 / ~1,610
+  - **Cap:** 2,000
+  - **Purity / Caps:** `!io !actors`
+  - **Responsibility:** Adds `drain-coord-stop-deadline(dc, dl-ns)` clipping `DrainStop` reply wait + kill fallback into Phase B's shared `shutdown-dl`
+- **`lib/web/tls_split.aln`:**
+  - **Status:** Additive
+  - **Live / Target LOC:** 549 / ~640
+  - **Cap:** 2,000
+  - **Purity / Caps:** `!io !fs-ro !actors !try`
+  - **Responsibility:** Imports `H2SrvCoordMsg` & `H2SrvStopConn` directly from `lib/acr_h2_conn.aln:14,113`; adds `tls-web-server-start-opts` (H1 pre-body `413` + H2 `RST_STREAM(CANCEL)` `max-body-bytes`), `TlsAccH2Active` shutdown rejection, and `tls-web-server-stop-deadline` requiring confirmed `'stopped` exit on every `'h2` coordinator within `dl-ns`
+- **`lib/acr_h2.aln`:**
+  - **Status:** Additive
+  - **Live / Target LOC:** 1,974 / ~1,994
+  - **Cap:** 2,000
+  - **Purity / Caps:** `!io !actors !try`
+  - **Responsibility:** Zero export edits; ~20 LOC at lines 868 & 1213 (`H2WGoAwayAndClose` / `H2SrvStopConn`) returning `H2WCloseResult(flush-ok && H2TrCloseRes)` (`<= 3.5 s`, flushing wire buffer, not peer-stalled flow-controlled DATA), invoking direct `transport-close` + exiting `'timeout` on stall
+- **`lib/acr_h3.aln`:**
+  - **Status:** Additive
+  - **Live / Target LOC:** 1,209 / ~1,245
+  - **Cap:** 2,000
+  - **Purity / Caps:** `!io !actors !fs-ro`
+  - **Responsibility:** Adds `H3StopDeadline` & `acr-h3-stop-deadline(s, dl-ns)` bounding `conn-drain`/`await-stops` and wrapping live `acr_quic`'s 60 s `quic-listener-close` inside a spawned bounded-wait helper clipped to `dl-ns` (killing QUIC endpoint cleanly only if owned; returning `nil` -> `ShutdownDeadlineExpired` on timeout)
+- **`lib/web/h3_server.aln`:**
+  - **Status:** Additive
+  - **Live / Target LOC:** 625 / ~655
+  - **Cap:** 2,000
+  - **Purity / Caps:** `!io !fs-ro !actors !try`
+  - **Responsibility:** Adds `h3-server-stop-deadline(s, dl-ns)` passing remaining `dl-ns` into `acr-h3-stop-deadline` and `gate-call`
+- **`lib/mvc/telemetry_core.aln`:**
+  - **Status:** New
+  - **Live / Target LOC:** new / ~560
+  - **Cap:** 2,000
+  - **Purity / Caps:** `!pure` (`--caps none`)
+  - **Responsibility:** Pre-`otel` method/status normalization, `ReaderTotals`, `cidr/Cidr` metrics auth, plain-bool `telemetry-cfg-validate`, `PRODUCER-RING-MAX-BYTES = 64 KiB` constants, `<= 2,311` series across 15 families, Prometheus 0.0.4 + `SafeHtml` `/mvc/_dev` renderers
+- **`lib/mvc/telemetry.aln`:**
+  - **Status:** New
+  - **Live / Target LOC:** new / ~470
+  - **Cap:** 2,000
+  - **Purity / Caps:** `!io !actors !try !fs-ro !fs`
+  - **Responsibility:** Acyclic (`repo` + `broker`, ZERO `app` import), per-worker `64 KiB` local drop-before-flush rings + credit-bounded `TelemetryIngest` + separate `O(1)` `TelemetryCtl` (`max-concurrent-scrapes = 4` -> `503`, `ALIEN_ACR_MAX_MBOX >= 64` precondition, independent 2-slot stop-control / linked `acr-exit` stop path), single bounded background stats poller (zero scrape-time RPCs), atomic `O_CREAT|O_EXCL` `0600` dev-token + cookie auth, W3C trace hooks (zero `tracestate` reflection)
+- **`lib/mvc/model.aln`:**
+  - **Status:** Additive
+  - **Live / Target LOC:** 1,496 / ~1,575
+  - **Cap:** 2,000
+  - **Purity / Caps:** `!io !actors !try !fs-ro !fs`
+  - **Responsibility:** Adds lease-fenced `OpJobMoveToDlq` and `OpJobRetryAt`, atomic monotonic per-tenant `next-blob-gen` counter op, plus additive `mvc-repo-stop-deadline(repo, dl-ns)`
+- **`lib/mvc/job.aln`:**
+  - **Status:** Additive
+  - **Live / Target LOC:** 553 / ~615
+  - **Cap:** 2,000
+  - **Purity / Caps:** `!io !actors !try`
+  - **Responsibility:** Adds `job-dead-letter!`, `job-retry-at!`, `JobExecOutcome`, `job-pool-start-ex` (reusing live `jobpool-sup` directly!)
+- **`lib/mvc/storage_core.aln`:**
+  - **Status:** New
+  - **Live / Target LOC:** new / ~620
+  - **Cap:** 2,000
+  - **Purity / Caps:** `!pure` (`--caps none`)
+  - **Responsibility:** Magic-byte screening + full-file UTF-8/HTML check, tenant-scoped monotonic generation-specific `ObjectKey(ns, sha256, gen-id)`, `StorageUploadPolicy`, `SignedS3Request` full S3 SigV4 canonicalizer, `MemStorePure`, `storage-download-resp` (strict ASCII `filename=` + RFC 5987 `filename*=`)
+- **`lib/mvc/storage.aln`:**
+  - **Status:** New
+  - **Live / Target LOC:** new / ~590
+  - **Cap:** 2,000
+  - **Purity / Caps:** `!fs !fs-ro !io !actors !try`
+  - **Responsibility:** `StorageBackend` ADT (`LocalFsStore` + `S_IFDIR`/`O_CREAT`/`O_EXCL`/`O_NOFOLLOW` no-overwrite create + orphan sweeper, `S3SigV4Store` with `load-ca-or-system`, actor-backed `MemoryStore`), `storage-upload-webreq!`, `storage-stream-upload-fd!` (head-prefix handoff + staged-disk quota)
+- **`lib/mvc/mail_core.aln`:**
+  - **Status:** New
+  - **Live / Target LOC:** new / ~540
+  - **Cap:** 2,000
+  - **Purity / Caps:** `!pure` (`--caps none`)
+  - **Responsibility:** Opaque `ValidatedEmail`, `date`/`msg-id`/`ehlo-domain`/field-name/SASL/HTTP-auth validation, RFC 2047 folding + universal `<= 998 B` line cap on every header, `safehtml-part-count` guard, full dot-stuffing, 6-field `MailJobPayload` (`job-name` + non-empty `idempotency-key` + `<= 65536 B` JSON cap)
+- **`lib/mvc/mail.aln`:**
+  - **Status:** New
+  - **Live / Target LOC:** new / ~520
+  - **Cap:** 2,000
+  - **Purity / Caps:** `!io !fs-ro !actors !try`
+  - **Responsibility:** `MailTransport` (closed `SmtpTlsMode` with fail-closed `SmtpTlsStartTls`, `load-ca-or-system`, `HttpApiTransport` with validated auth headers, `MemoryPreviewTransport`), `mail-outbox-op`, `job-pool-start-ex` worker
+- **`lib/web/webhook_core.aln`:**
+  - **Status:** New
+  - **Live / Target LOC:** new / ~510
+  - **Cap:** 2,000
+  - **Purity / Caps:** `!pure` (`--caps none`)
+  - **Responsibility:** Stable `X-Alien-Webhook-Id` + `X-Alien-Signature` (`id.t.payload` + authz metadata), `previous-expires-unix`, eager `fxor` `ct-eq`, unknown-version skip, SSRF URL/IPv6-bracket/obfuscated-host + `cidr` raw+unwrapped check, overflow-safe backoff (ZERO `proxy`/`mvc` imports)
+- **`lib/web/webhook.aln`:**
+  - **Status:** New
+  - **Live / Target LOC:** new / ~610
+  - **Cap:** 2,000
+  - **Purity / Caps:** `!io !fs-ro !actors !try`
+  - **Responsibility:** Standalone delivery engine (ZERO `mvc` imports): `load-ca-or-system`, >16 DNS reject, IP-pinned connect (RFC 6066 SNI omit for IP), default no-redirect / same-origin `307`/`308`, PID-monitored `WebhookBreakerPool`, monotonic attempt deadlines (`<= 48 KiB` write chunking + honest 10 s `acr_tls` bound across `ClientHello`/`Finished` handshake writes, flush batches, and `close_notify` under zero-crypto-edit), accepted-on-`2xx`-headers snippet handling
+- **`lib/mvc/webhook_job.aln`:**
+  - **Status:** New
+  - **Live / Target LOC:** new / ~240
+  - **Cap:** 2,000
+  - **Purity / Caps:** `!io !fs-ro !actors !try`
+  - **Responsibility:** Optional `mvc.job` adapter using `job-pool-start-ex` + effect-polymorphic `!e` actor-local `key-lookup` + SSRF-rechecking DLQ replay
+- **`bench/verify/web/AlienWebWave6Safety.lean`:**
+  - **Status:** New
+  - **Live / Target LOC:** new / ~850
+  - **Cap:** n/a
+  - **Purity / Caps:** Lean 4.36.0 (`Init` only)
+  - **Responsibility:** Mechanized `0 sorry` proofs of W6-M1 through W6-M7, wired into `bench/verify/run_verify.aln` & `make verify`
 
 ### 7.2 Phased Delivery Plan
 
@@ -761,20 +1003,16 @@ Every file stays strictly below the permanent `2,000` LOC/file and `150` LOC/fun
 
 ### 8.1 Pure Unit Suites (`--caps none --strict-types`, Zero Sockets/Disk)
 
-| Test Suite | Coverage Matrix |
-|---|---|
-| `tests/mvc/mvc_w6_transport_pure_test.aln` | Grace bounds, `ShutdownFlagFile` validation, canonical `https://` authority validation (rejecting userinfo/path/query/bad-host/port-mismatch), single-source port validation & production `port == 0` rejection (`allow-ephemeral-port-test = nil`), `UnifiedMvcOpts` rejecting `emit-public-alt-svc = t` in v1, `mvc-strip-peer-port` (`v4:port`, `[v6]:port`, bare v4/v6), `mvc-peer-is-loopback-p` (including `::ffff:127.0.0.1` and empty fail-closed), `mvc-has-forwarding-headers-p` (`x-forwarded-*` prefix + `forwarded`/`x-real-ip`/`via`), nonce slot disjointness constants |
-| `tests/mvc/mvc_w6_telemetry_pure_test.aln` | Pre-`otel` method (10) & status (6) normalization; 50,000 random-URL + 5,000 random-method flood proving series stay `<= 2,311` across 15 families with zero real-route eviction; p50/p95/p99 quantiles; plain-bool `telemetry-cfg-validate` fail-closed boot checks (`Cidrs`/`Both`/`LoopbackOnly` rejected without transport peer provenance, `Bearer` rejected without TLS/mgmt listener, `Disabled` rejected outside `dev-mode`, `dev-mode` rejected unless loopback HTTP + empty trusted-proxy); duplicate `Authorization` reject; W3C `traceparent` parse/span + zero `tracestate` reflection; `/mvc/_dev` `SafeHtml` escaping & secret allowlist redaction |
-| `tests/mvc/mvc_w6_storage_pure_test.aln` | Magic-byte screening (all 10 types + spoofed `Content-Type: image/png` on `<svg>`/`<html>` rejected `415`); full-file UTF-8 validation (invalid UTF-8 after byte 512 rejected) + UTF-8 BOM + WHATWG HTML prefixes (`<!--`, `<iframe`, `<img`, etc.) rejected; `storage-download-resp` headers (strict ASCII `filename=` fallback + RFC 5987 `filename*=UTF-8''...` for non-ASCII, `attachment`, `nosniff`, sandbox CSP); strict tenant namespace grammar & traversal reject; `sha256-chunks` parity; S3 SigV4 vectors (path-style & virtual-hosted, non-default port, dotted bucket, UTF-8 segment preserving `/`, repeated & empty query keys, `x-amz-security-token`, `date-stamp == amz-date[0..8]`, caller override reject); `MemStorePure` quota |
-| `tests/mvc/mvc_w6_mail_pure_test.aln` | CRLF/CR/LF/NUL/DEL injection across `From`/`To`/`Cc`/`Bcc`/`Reply-To`/`Subject`/`date-rfc2822`/`msg-id`/`ehlo-domain`/SASL/HTTP-provider auth headers/custom headers; strict field-name grammar & case-folded reserved headers; RFC 2047 UTF-8 Subject folding + universal `<= 998 B` line cap across EVERY rendered header line; deferred `TablePage` rejected via `safehtml-part-count > 1`; `Bcc` excluded from `DATA`; full dot-stuffing including line 0 & bare `\r`/`\n`; 6-field `MailJobPayload` (`job-name` + empty `idempotency-key` reject + serialized JSON `<= 65536 B` cap) |
-| `tests/web/webhook_pure_test.aln` | Stable `X-Alien-Webhook-Id` + `X-Alien-Signature` (`id.t.payload` + authz metadata) sign & dual-key verify (`active`, unexpired `previous`, expired `previous-expires-unix`, retired, weak `< 32 B`, duplicate headers, unknown `v2=...` ignored, duplicate `t`, `> 4` `v1`, boundary `300`/`301`, future `30`/`31`, eager `fxor` `ct-eq`); IPv6 bracket strip (`[::ffff:7f00:1]`, `[2001:db8::1]`), obfuscated host reject (`0x7f000001`, `2130706433`, `0177.0.0.1`, `127.1`), exhaustive SSRF IP corpus (including `0.0.0.0/8`, `64:ff9b::/96`, `2002::/16`, `2001:0::/32`, `fec0::/10`), dual raw+unwrapped `extra-blocked-cidrs`, >16 DNS answer rejection, overflow-safe backoff + full jitter |
+- **`tests/mvc/mvc_w6_transport_pure_test.aln`:** Grace bounds, `ShutdownFlagFile` validation, canonical `https://` authority validation (rejecting userinfo/path/query/bad-host/port-mismatch), single-source port validation & production `port == 0` rejection (`allow-ephemeral-port-test = nil`), `UnifiedMvcOpts` rejecting `emit-public-alt-svc = t` in v1, `mvc-strip-peer-port` (`v4:port`, `[v6]:port`, bare v4/v6), `mvc-peer-is-loopback-p` (including `::ffff:127.0.0.1` and empty fail-closed), `mvc-has-forwarding-headers-p` (`x-forwarded-*` prefix + `forwarded`/`x-real-ip`/`via`), nonce slot disjointness constants
+- **`tests/mvc/mvc_w6_telemetry_pure_test.aln`:** Pre-`otel` method (10) & status (6) normalization; 50,000 random-URL + 5,000 random-method flood proving series stay `<= 2,311` across 15 families with zero real-route eviction; p50/p95/p99 quantiles; plain-bool `telemetry-cfg-validate` fail-closed boot checks (`Cidrs`/`Both`/`LoopbackOnly` rejected without transport peer provenance, `Bearer` rejected without TLS/mgmt listener, `Disabled` rejected outside `dev-mode`, `dev-mode` rejected unless loopback HTTP + empty trusted-proxy); duplicate `Authorization` reject; W3C `traceparent` parse/span + zero `tracestate` reflection; `/mvc/_dev` `SafeHtml` escaping & secret allowlist redaction
+- **`tests/mvc/mvc_w6_storage_pure_test.aln`:** Magic-byte screening (all 10 types + spoofed `Content-Type: image/png` on `<svg>`/`<html>` rejected `415`); full-file UTF-8 validation (invalid UTF-8 after byte 512 rejected) + UTF-8 BOM + WHATWG HTML prefixes (`<!--`, `<iframe`, `<img`, etc.) rejected; `storage-download-resp` headers (strict ASCII `filename=` fallback + RFC 5987 `filename*=UTF-8''...` for non-ASCII, `attachment`, `nosniff`, sandbox CSP); strict tenant namespace grammar & traversal reject; `sha256-chunks` parity; S3 SigV4 vectors (path-style & virtual-hosted, non-default port, dotted bucket, UTF-8 segment preserving `/`, repeated & empty query keys, `x-amz-security-token`, `date-stamp == amz-date[0..8]`, caller override reject); `MemStorePure` quota
+- **`tests/mvc/mvc_w6_mail_pure_test.aln`:** CRLF/CR/LF/NUL/DEL injection across `From`/`To`/`Cc`/`Bcc`/`Reply-To`/`Subject`/`date-rfc2822`/`msg-id`/`ehlo-domain`/SASL/HTTP-provider auth headers/custom headers; strict field-name grammar & case-folded reserved headers; RFC 2047 UTF-8 Subject folding + universal `<= 998 B` line cap across EVERY rendered header line; deferred `TablePage` rejected via `safehtml-part-count > 1`; `Bcc` excluded from `DATA`; full dot-stuffing including line 0 & bare `\r`/`\n`; 6-field `MailJobPayload` (`job-name` + empty `idempotency-key` reject + serialized JSON `<= 65536 B` cap)
+- **`tests/web/webhook_pure_test.aln`:** Stable `X-Alien-Webhook-Id` + `X-Alien-Signature` (`id.t.payload` + authz metadata) sign & dual-key verify (`active`, unexpired `previous`, expired `previous-expires-unix`, retired, weak `< 32 B`, duplicate headers, unknown `v2=...` ignored, duplicate `t`, `> 4` `v1`, boundary `300`/`301`, future `30`/`31`, eager `fxor` `ct-eq`); IPv6 bracket strip (`[::ffff:7f00:1]`, `[2001:db8::1]`), obfuscated host reject (`0x7f000001`, `2130706433`, `0177.0.0.1`, `127.1`), exhaustive SSRF IP corpus (including `0.0.0.0/8`, `64:ff9b::/96`, `2002::/16`, `2001:0::/32`, `fec0::/10`), dual raw+unwrapped `extra-blocked-cidrs`, >16 DNS answer rejection, overflow-safe backoff + full jitter
 
 ### 8.2 Full-Stack ACR Integration, Hostile Fuzz & Chaos Suites (`--acr --strict-types`)
 
-| Test Suite | Scenarios Verified |
-|---|---|
-| `tests/mvc/mvc_w6_transport_acr_test.aln` | Live `mvc-serve-unified` over TLS 1.3 ALPN H1/H2 (default, public H3 `Alt-Svc` withheld) + opt-in pinned H3 (`unified-mvc-pinned-h3-cfg`, H3 0-RTT disabled); production `port == 0` rejected while test-only `port == 0` constructs immutable `Runtime` (including session/CSRF/TLS-cookie config) strictly AFTER `actual-port` is bound, publishes into `RuntimeCell`, and releases `StartBarrier` BEFORE opening admission (zero pre-bind snapshot ever serves a request); mid-flight `mvc-unified-drain-stop` verifying delayed writes, pipelined H1, concurrent drain callers, `503` on new arrivals in Phase A, late `TlsAccH1Active`/`TlsAccH2Active` handoff rejection in Phase B, H2 peer observing real `GOAWAY(NO_ERROR)` + confirmed `H2WCloseResult` (`flush-ok` wire-buffer flush + `H2TrCloseRes` socket close; flow-controlled peer-stalled DATA aborted on close), stalled H2/TLS-actor/QUIC-close/repo/DrainCoord returning `ShutdownDeadlineExpired` (`callerReturned = true` within `drain-grace-ms + 28.0 s`, `T_teardown <= 28.0 s`) vs clean `ShutdownGraceful` (`listenersActive = false`), `MvcRepo` stopping before `revoke` bridge, and zero leaked FDs on clean shutdown; `K = 4` unexported `UnifiedNonceIssuer` shard actors dispensing unique monotonic `(slot=65534, seq)` values concurrently across H1 connections, H2 pooled workers, and H3 per-stream actors + cross-`BootKey.epoch` rejection, exhaustion & abandoned-tail burn; stale `ShutdownFlagFile` ignored on boot while post-boot sentinel triggers clean one-shot drain; kernel-probed Linux `io_uring` multishot UDP on/off tests covering **batch & truncation**, **multi-peer address association**, **provided-buffer ring exhaustion & recovery**, and **unauthenticated QUIC Initial saturation** |
-| `tests/mvc/mvc_w6_telemetry_acr_test.aln` | Live `/metrics` scrape over TLS/mgmt listener with valid/invalid/duplicate Bearer token & `preflight` Host allowlist; `ALIEN_ACR_MAX_MBOX >= 64` boot precondition rejection on sub-64 caps; deliberately stalled `TelemetryIngest` proving producer rings cap RAM at `PRODUCER-RING-MAX-BYTES = 64 KiB` per worker and drop locally before flush without overflowing `TelemetryIngest`'s mailbox while `TelemetryCtl` still answers `Scrape` immediately and `TelemetryStop` succeeds via the independent 2-slot stop-control / linked `acr-exit` stop path even under concurrent scrape bursts; >4 concurrent scrapes receiving `503 Retry-After: 1` without entering `TelemetryCtl`'s mailbox; background stats poller refreshing `MvcRepo`/`StreamBroker` asynchronously while scrapes serve cached snapshot immediately with ZERO scrape-time RPCs even when a reader/broker stalls for 2 s/5 s; `/mvc/_dev` 6-layer verification (`404` when `dev-mode = nil`, boot reject behind non-empty `TrustedProxyCfg` or `https://`, `403` on any `X-Forwarded-*`/`Forwarded`/`X-Real-IP`/`Via` header even from loopback, atomic `O_CREAT|O_EXCL` `0600` token replacing a pre-existing `0644` file, `POST /mvc/_dev/auth` with `X-Mvc-Dev-Token` + empty body bypassing `mvc-pre-verify-session` while enforcing `session-origin-ok-p`, `401` without token/cookie, `200` with token/cookie + CSP + `no-store`) |
-| `tests/mvc/mvc_w6_storage_mail_acr_test.aln` | Bounded `storage-upload-webreq!` across H1, TLS H1, H2, and H3 verifying pre-body `413` on H1/TLS H1, pre-buffer `RST_STREAM(CANCEL)` via `acr-h2-serve-transport-opts` on H2, and H3's `4 MiB` accepted-body `413` separately from H3's `2 * max-body-bytes + 64 KiB` per-connection transport buffering budget (`H3_EXCESSIVE_LOAD`); opt-in H1 pre-body upload hook (bearer auth or pre-body `X-CSRF-Token` check before body, exact head-prefix handoff without byte loss/duplication, mid-stream `413`, concurrency cap, aggregate staged-disk quota enforcement & release, partial-part cleanup, exact `content-length` framing); authorized read gate + atomic monotonic `MvcRepo` `next-blob-gen` generation-specific `(tenant-ns, sha256, gen-id)` deletion surviving a concurrent identical-content re-upload with zero cross-upload deletion hazard; `LocalFsStore` `O_CREAT|O_EXCL|O_NOFOLLOW` no-overwrite create (`-EEXIST` on duplicate key; zero replacement-capable rename) + leaf symlink `-ELOOP` + directory-replacement / invalid-root rejection + tamper digest mismatch + orphan sweeper; loopback S3 mock verifying exact SigV4 request target & headers; transactional outbox atomicity, immediate DLQ on SMTP `550` / HTTP `400`, `Retry-After` + jitter scheduling via `OpJobRetryAt`, crash-after-provider-acceptance at-least-once test, loopback SMTP multiline/partial-write/negative-reply tests, fail-closed `SmtpTlsStartTls`, and `/mvc/_dev/mailbox` escaped-source preview |
-| `tests/web/webhook_acr_test.aln` | Standalone delivery with zero `mvc` imports; `load-ca-or-system` fail-closed empty-CA test; stable `X-Alien-Webhook-Id` across retries & DLQ replays + `X-Alien-Signature` + dual-key rotation + concurrent duplicate delivery dedup test; DNS-rebinding test verifying actual TCP/TLS destination IP & RFC 6066 SNI rules; >16 DNS answer rejection; cross-origin `307` redirect rejected while optional same-origin `307` re-validates SSRF; PID-monitored `WebhookBreakerPool` recovering cleanly when a half-open probe crashes; slow-loris / infinite-header receiver verifying that the **response read-loop cutoff** terminates at the monotonic `attempt-dl` via `acr-tls-read` (explicitly distinct from the **outer attempt return time**, which reflects `acr_tls`'s fixed 10 s timeout on `ClientHello`/`Finished` handshake writes, per-chunk flush batches, and `close_notify` when a peer stalls TCP writes); `200 OK` headers followed by oversized body, premature EOF, or body-read timeout ALL returning `WebhookDelivered` with truncated/empty snippet (NEVER retried!); `webhook_job.aln` live key rotation (`!e` lookup), immediate DLQ on `400`/SSRF, and SSRF-rechecking DLQ replay preserving stable `X-Alien-Webhook-Id` |
-| `tests/web/fuzz_w6_hostile_test.aln` | Deterministic seeded fuzzing (1,000+ iterations each): arbitrary multipart chunk splits + hostile boundaries, polyglot file headers + post-512B invalid UTF-8, RFC 5322 / SMTP command / SASL injection corpus, `X-Alien-Signature` + `X-Alien-Webhook-Id` parser corpus, obfuscated IP/IPv6-bracket/URL SSRF corpus, verifying zero crashes, zero bypasses, and bounded memory |
+- **`tests/mvc/mvc_w6_transport_acr_test.aln`:** Live `mvc-serve-unified` over TLS 1.3 ALPN H1/H2 (default, public H3 `Alt-Svc` withheld) + opt-in pinned H3 (`unified-mvc-pinned-h3-cfg`, H3 0-RTT disabled); production `port == 0` rejected while test-only `port == 0` constructs immutable `Runtime` (including session/CSRF/TLS-cookie config) strictly AFTER `actual-port` is bound, publishes into `RuntimeCell`, and releases `StartBarrier` BEFORE opening admission (zero pre-bind snapshot ever serves a request); mid-flight `mvc-unified-drain-stop` verifying delayed writes, pipelined H1, concurrent drain callers, `503` on new arrivals in Phase A, late `TlsAccH1Active`/`TlsAccH2Active` handoff rejection in Phase B, H2 peer observing real `GOAWAY(NO_ERROR)` + confirmed `H2WCloseResult` (`flush-ok` wire-buffer flush + `H2TrCloseRes` socket close; flow-controlled peer-stalled DATA aborted on close), stalled H2/TLS-actor/QUIC-close/repo/DrainCoord returning `ShutdownDeadlineExpired` (`callerReturned = true` within `drain-grace-ms + 28.0 s`, `T_teardown <= 28.0 s`) vs clean `ShutdownGraceful` (`listenersActive = false`), `MvcRepo` stopping before `revoke` bridge, and zero leaked FDs on clean shutdown; `K = 4` unexported `UnifiedNonceIssuer` shard actors dispensing unique monotonic `(slot=65534, seq)` values concurrently across H1 connections, H2 pooled workers, and H3 per-stream actors + cross-`BootKey.epoch` rejection, exhaustion & abandoned-tail burn; stale `ShutdownFlagFile` ignored on boot while post-boot sentinel triggers clean one-shot drain; kernel-probed Linux `io_uring` multishot UDP on/off tests covering **batch & truncation**, **multi-peer address association**, **provided-buffer ring exhaustion & recovery**, and **unauthenticated QUIC Initial saturation**
+- **`tests/mvc/mvc_w6_telemetry_acr_test.aln`:** Live `/metrics` scrape over TLS/mgmt listener with valid/invalid/duplicate Bearer token & `preflight` Host allowlist; `ALIEN_ACR_MAX_MBOX >= 64` boot precondition rejection on sub-64 caps; deliberately stalled `TelemetryIngest` proving producer rings cap RAM at `PRODUCER-RING-MAX-BYTES = 64 KiB` per worker and drop locally before flush without overflowing `TelemetryIngest`'s mailbox while `TelemetryCtl` still answers `Scrape` immediately and `TelemetryStop` succeeds via the independent 2-slot stop-control / linked `acr-exit` stop path even under concurrent scrape bursts; >4 concurrent scrapes receiving `503 Retry-After: 1` without entering `TelemetryCtl`'s mailbox; background stats poller refreshing `MvcRepo`/`StreamBroker` asynchronously while scrapes serve cached snapshot immediately with ZERO scrape-time RPCs even when a reader/broker stalls for 2 s/5 s; `/mvc/_dev` 6-layer verification (`404` when `dev-mode = nil`, boot reject behind non-empty `TrustedProxyCfg` or `https://`, `403` on any `X-Forwarded-*`/`Forwarded`/`X-Real-IP`/`Via` header even from loopback, atomic `O_CREAT|O_EXCL` `0600` token replacing a pre-existing `0644` file, `POST /mvc/_dev/auth` with `X-Mvc-Dev-Token` + empty body bypassing `mvc-pre-verify-session` while enforcing `session-origin-ok-p`, `401` without token/cookie, `200` with token/cookie + CSP + `no-store`)
+- **`tests/mvc/mvc_w6_storage_mail_acr_test.aln`:** Bounded `storage-upload-webreq!` across H1, TLS H1, H2, and H3 verifying pre-body `413` on H1/TLS H1, pre-buffer `RST_STREAM(CANCEL)` via `acr-h2-serve-transport-opts` on H2, and H3's `4 MiB` accepted-body `413` separately from H3's `2 * max-body-bytes + 64 KiB` per-connection transport buffering budget (`H3_EXCESSIVE_LOAD`); opt-in H1 pre-body upload hook (bearer auth or pre-body `X-CSRF-Token` check before body, exact head-prefix handoff without byte loss/duplication, mid-stream `413`, concurrency cap, aggregate staged-disk quota enforcement & release, partial-part cleanup, exact `content-length` framing); authorized read gate + atomic monotonic `MvcRepo` `next-blob-gen` generation-specific `(tenant-ns, sha256, gen-id)` deletion surviving a concurrent identical-content re-upload with zero cross-upload deletion hazard; `LocalFsStore` `O_CREAT|O_EXCL|O_NOFOLLOW` no-overwrite create (`-EEXIST` on duplicate key; zero replacement-capable rename) + leaf symlink `-ELOOP` + directory-replacement / invalid-root rejection + tamper digest mismatch + orphan sweeper; loopback S3 mock verifying exact SigV4 request target & headers; transactional outbox atomicity, immediate DLQ on SMTP `550` / HTTP `400`, `Retry-After` + jitter scheduling via `OpJobRetryAt`, crash-after-provider-acceptance at-least-once test, loopback SMTP multiline/partial-write/negative-reply tests, fail-closed `SmtpTlsStartTls`, and `/mvc/_dev/mailbox` escaped-source preview
+- **`tests/web/webhook_acr_test.aln`:** Standalone delivery with zero `mvc` imports; `load-ca-or-system` fail-closed empty-CA test; stable `X-Alien-Webhook-Id` across retries & DLQ replays + `X-Alien-Signature` + dual-key rotation + concurrent duplicate delivery dedup test; DNS-rebinding test verifying actual TCP/TLS destination IP & RFC 6066 SNI rules; >16 DNS answer rejection; cross-origin `307` redirect rejected while optional same-origin `307` re-validates SSRF; PID-monitored `WebhookBreakerPool` recovering cleanly when a half-open probe crashes; slow-loris / infinite-header receiver verifying that the **response read-loop cutoff** terminates at the monotonic `attempt-dl` via `acr-tls-read` (explicitly distinct from the **outer attempt return time**, which reflects `acr_tls`'s fixed 10 s timeout on `ClientHello`/`Finished` handshake writes, per-chunk flush batches, and `close_notify` when a peer stalls TCP writes); `200 OK` headers followed by oversized body, premature EOF, or body-read timeout ALL returning `WebhookDelivered` with truncated/empty snippet (NEVER retried!); `webhook_job.aln` live key rotation (`!e` lookup), immediate DLQ on `400`/SSRF, and SSRF-rechecking DLQ replay preserving stable `X-Alien-Webhook-Id`
+- **`tests/web/fuzz_w6_hostile_test.aln`:** Deterministic seeded fuzzing (1,000+ iterations each): arbitrary multipart chunk splits + hostile boundaries, polyglot file headers + post-512B invalid UTF-8, RFC 5322 / SMTP command / SASL injection corpus, `X-Alien-Signature` + `X-Alien-Webhook-Id` parser corpus, obfuscated IP/IPv6-bracket/URL SSRF corpus, verifying zero crashes, zero bypasses, and bounded memory
