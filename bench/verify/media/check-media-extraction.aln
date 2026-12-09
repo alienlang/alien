@@ -140,8 +140,23 @@
     ((live-call-in-expr? (car xs) callee) t)
     (t (live-call-short-circuit? (cdr xs) dead-sym callee))))
 
-;; Checks Rule 2 (live non-discarded value): callee is called in a live expression position
-;; (not bound to _ in let/let*, not shadowed, not in a non-final progn statement, and not unreachable after short-circuit).
+;; Checks cond clauses in order, skipping clauses whose test is constant false and stopping after constant true.
+(def- live-call-in-cond? ((clauses (list any)) (callee str)) -> bool
+  (if (null clauses)
+    nil
+    (let* ((cl (car clauses))
+           (test (if (pairp cl) (car cl) nil))
+           (body (if (pairp cl) (cdr cl) nil))
+           (ct (const-truth test)))
+      (cond
+        ((eq ct 'false) (or (live-call-in-expr? test callee) (live-call-in-cond? (cdr clauses) callee)))
+        ((eq ct 'true) (or (live-call-in-expr? test callee) (live-call-in-seq? body callee)))
+        (t (or (live-call-in-expr? test callee)
+               (live-call-in-seq? body callee)
+               (live-call-in-cond? (cdr clauses) callee)))))))
+
+;; Checks Rule 2 (live non-discarded value): callee is called in a live reachable expression position
+;; (prunes dead branches of constant if/cond/and/or, skips _ bindings, shadowed vars, and non-final progn).
 (def- live-call-in-expr? ((e any) (callee str)) -> bool
   (if (not (pairp e))
     nil
@@ -151,6 +166,17 @@
         ((and (stringp hd) (equal hd callee)) t)
         ((and (stringp hd) (equal hd "or")) (and (not (eq (const-truth e) 'true)) (live-call-short-circuit? tl 'true callee)))
         ((and (stringp hd) (equal hd "and")) (and (not (eq (const-truth e) 'false)) (live-call-short-circuit? tl 'false callee)))
+        ((and (stringp hd) (equal hd "if"))
+         (let* ((test (car tl))
+                (ct (const-truth test))
+                (then-br (if (pairp (cdr tl)) (car (cdr tl)) nil))
+                (else-br (if (and (pairp (cdr tl)) (pairp (cdr (cdr tl)))) (car (cdr (cdr tl))) nil)))
+           (cond
+             ((eq ct 'true) (or (live-call-in-expr? test callee) (live-call-in-expr? then-br callee)))
+             ((eq ct 'false) (or (live-call-in-expr? test callee) (live-call-in-expr? else-br callee)))
+             (t (or (live-call-in-expr? test callee) (live-call-in-expr? then-br callee) (live-call-in-expr? else-br callee))))))
+        ((and (stringp hd) (equal hd "cond"))
+         (live-call-in-cond? tl callee))
         ((and (stringp hd) (or (equal hd "let") (equal hd "let*")))
          (let ((binds (car tl))
                (body (cdr tl)))
@@ -228,7 +254,79 @@
 (def- live-var-in-list? ((xs (list any)) (vname str)) -> bool
   (cond ((null xs) nil) ((live-var-in-expr? (car xs) vname) t) (t (live-var-in-list? (cdr xs) vname))))
 
-;; Counts live non-discarded calls to callee inside expression e (respecting dead branches and shadowing).
+;; Sums live calls across reachable cond clauses (skips constant-false clauses, stops after constant-true).
+(def- count-live-calls-in-cond ((clauses (list any)) (callee str) (acc i64)) -> i64
+  (if (null clauses)
+    acc
+    (let* ((cl (car clauses))
+           (test (if (pairp cl) (car cl) nil))
+           (body (if (pairp cl) (cdr cl) nil))
+           (ct (const-truth test))
+           (tc (count-live-calls-in-expr test callee)))
+      (cond
+        ((eq ct 'false) (count-live-calls-in-cond (cdr clauses) callee (fx+ acc tc)))
+        ((eq ct 'true) (fx+ acc (fx+ tc (count-live-calls-in-seq body callee))))
+        (t (count-live-calls-in-cond (cdr clauses) callee (fx+ acc (fx+ tc (count-live-calls-in-seq body callee)))))))))
+
+;; True iff AST e contains atom tok anywhere.
+(def- ast-has-token? ((e any) (tok str)) -> bool
+  (cond
+    ((stringp e) (equal e tok))
+    ((not (pairp e)) nil)
+    (t (or (ast-has-token? (car e) tok) (ast-has-token? (cdr e) tok)))))
+
+;; True iff expression e contains a reachable live call to callee whose args contain tok (verifies per-lane inputs).
+(def- live-call-with-tok? ((e any) (callee str) (tok str)) -> bool
+  (if (not (pairp e))
+    nil
+    (let ((hd (car e)) (tl (cdr e)))
+      (cond
+        ((and (stringp hd) (equal hd callee)) (ast-has-token? tl tok))
+        ((and (stringp hd) (or (equal hd "let") (equal hd "let*")))
+         (or (live-call-tok-in-binds? (car tl) (cdr tl) callee tok) (live-call-tok-in-seq? (cdr tl) callee tok)))
+        ((and (stringp hd) (equal hd "if"))
+         (let* ((test (car tl)) (ct (const-truth test))
+                (then-br (if (pairp (cdr tl)) (car (cdr tl)) nil))
+                (else-br (if (and (pairp (cdr tl)) (pairp (cdr (cdr tl)))) (car (cdr (cdr tl))) nil)))
+           (cond
+             ((eq ct 'true) (or (live-call-with-tok? test callee tok) (live-call-with-tok? then-br callee tok)))
+             ((eq ct 'false) (or (live-call-with-tok? test callee tok) (live-call-with-tok? else-br callee tok)))
+             (t (or (live-call-with-tok? test callee tok) (live-call-with-tok? then-br callee tok) (live-call-with-tok? else-br callee tok))))))
+        ((and (stringp hd) (equal hd "cond")) (live-call-tok-in-cond? tl callee tok))
+        ((and (stringp hd) (equal hd "progn")) (live-call-tok-in-seq? tl callee tok))
+        ((and (stringp hd) (or (equal hd "def") (equal hd "def-"))) (live-call-tok-in-seq? (cdr (cdr tl)) callee tok))
+        (t (live-call-tok-in-list? tl callee tok))))))
+
+;; Helper walking sequence for live-call-with-tok?.
+(def- live-call-tok-in-seq? ((xs (list any)) (callee str) (tok str)) -> bool
+  (cond ((null xs) nil) ((null (cdr xs)) (live-call-with-tok? (car xs) callee tok)) (t (live-call-tok-in-seq? (cdr xs) callee tok))))
+
+;; Helper walking list for live-call-with-tok?.
+(def- live-call-tok-in-list? ((xs (list any)) (callee str) (tok str)) -> bool
+  (cond ((null xs) nil) ((live-call-with-tok? (car xs) callee tok) t) (t (live-call-tok-in-list? (cdr xs) callee tok))))
+
+;; Helper walking reachable cond clauses for live-call-with-tok?.
+(def- live-call-tok-in-cond? ((clauses (list any)) (callee str) (tok str)) -> bool
+  (if (null clauses)
+    nil
+    (let* ((cl (car clauses)) (test (if (pairp cl) (car cl) nil)) (body (if (pairp cl) (cdr cl) nil)) (ct (const-truth test)))
+      (cond
+        ((eq ct 'false) (or (live-call-with-tok? test callee tok) (live-call-tok-in-cond? (cdr clauses) callee tok)))
+        ((eq ct 'true) (or (live-call-with-tok? test callee tok) (live-call-tok-in-seq? body callee tok)))
+        (t (or (live-call-with-tok? test callee tok) (live-call-tok-in-seq? body callee tok) (live-call-tok-in-cond? (cdr clauses) callee tok)))))))
+
+;; Helper walking non-discarded live bindings for live-call-with-tok?.
+(def- live-call-tok-in-binds? ((binds (list any)) (body (list any)) (callee str) (tok str)) -> bool
+  (if (null binds)
+    nil
+    (let* ((b (car binds)) (rest (cdr binds))
+           (vname (if (pairp b) (bind-name (car b)) "_"))
+           (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil)))
+      (if (and (not (equal vname "_")) (live-call-with-tok? rhs callee tok) (var-reaches-live? rest body vname))
+        t
+        (live-call-tok-in-binds? rest body callee tok)))))
+
+;; Counts live non-discarded calls to callee inside expression e (respecting dead branches of if/cond and shadowing).
 (def- count-live-calls-in-expr ((e any) (callee str)) -> i64
   (if (not (pairp e))
     0
@@ -251,6 +349,8 @@
              ((eq ct 'false) (fx+ (count-live-calls-in-expr test callee) (count-live-calls-in-expr else-br callee)))
              (t (fx+ (count-live-calls-in-expr test callee)
                      (fx+ (count-live-calls-in-expr then-br callee) (count-live-calls-in-expr else-br callee)))))))
+        ((and (stringp hd) (equal hd "cond"))
+         (count-live-calls-in-cond tl callee 0))
         ((and (stringp hd) (equal hd "progn"))
          (count-live-calls-in-seq tl callee))
         ((and (stringp hd) (or (equal hd "def") (equal hd "def-")))
@@ -521,9 +621,18 @@
              (list "media_resize:h-pass-rows!:area4" (live-call-in-expr? f-hpr "h-area-row4!"))
              (list "media_resize:h-pass-rows!:area" (live-call-in-expr? f-hpr "h-area-row!"))
              (list "media_resize:h-bilin-ch!" (live-call-in-expr? f-hb "mg/bilinear-h-q8"))
-             (list "media_resize:h-bilin-row4!:lanes4" (fx>= (count-live-calls-in-expr f-hb4 "mg/bilinear-h-q8") 4))
+             (list "media_resize:h-bilin-row4!:lanes4"
+                   (and (fx>= (count-live-calls-in-expr f-hb4 "mg/bilinear-h-q8") 4)
+                        (live-call-with-tok? f-hb4 "mg/bilinear-h-q8" "8")
+                        (live-call-with-tok? f-hb4 "mg/bilinear-h-q8" "16")
+                        (live-call-with-tok? f-hb4 "mg/bilinear-h-q8" "24")))
              (list "media_resize:h-area-ch!" (live-call-in-expr? f-ha "mg/area-h-q8"))
-             (list "media_resize:h-area-row4!:lanes4" (fx>= (count-live-calls-in-expr f-ha4 "mg/area-h-q8") 4))
+             (list "media_resize:h-area-row4!:lanes4"
+                   (and (fx>= (count-live-calls-in-expr f-ha4 "mg/area-h-q8") 4)
+                        (live-call-with-tok? f-ha4 "mg/area-h-q8" "s0")
+                        (live-call-with-tok? f-ha4 "mg/area-h-q8" "s1")
+                        (live-call-with-tok? f-ha4 "mg/area-h-q8" "s2")
+                        (live-call-with-tok? f-ha4 "mg/area-h-q8" "s3")))
              (list "media_resize:v-bilin-row!:lanes5" (fx>= (count-live-calls-in-expr f-vb "mg/bilinear-v-u8") 5))
              (list "media_resize:v-area-row!:lanes5" (fx>= (count-live-calls-in-expr f-va "mg/area-v-u8") 5)))))
     (missing-checks checks nil)))
@@ -621,14 +730,16 @@
                        "(plane-row-stride pl) rspan max-bytes)"
                        "(plane-row-stride pl) rspan max-bytes))) (or t fits?))"))
              (miss12 (check-all-caller-links pf pu pn im mf-sc2 mr my ml mz))
-             ;; 13) Missing alpha-lane mg/bilinear-h-q8 call inside h-bilin-row4! (only 3 lanes live instead of 4)
-             (mz-lane (replace-once mz "(mg/bilinear-h-q8 w0 (fxshr p0 24) w1 (fxshr p1 24))" "0"))
+             ;; 13) Replacing alpha-lane inputs with red inputs inside h-bilin-row4!
+             (mz-lane (replace-once mz "(mg/bilinear-h-q8 w0 (fxshr p0 24) w1 (fxshr p1 24))"
+                                       "(mg/bilinear-h-q8 w0 (fxand p0 255) w1 (fxand p1 255))"))
              (miss13 (check-all-caller-links pf pu pn im mf mr my ml mz-lane))
-             ;; 14) Disabled RGBA h-bilin-row4! dispatch in h-pass-rows!
-             (mz-disp (replace-once mz
-                        "(h-bilin-row4! src srow hbuf hrow (resizeplan-x-idx plan) (resizeplan-x-w plan) 0 dst-w)"
-                        "hbuf"))
+             ;; 14) Disabling RGBA h-bilin-row4! dispatch via constant-false branch (if nil ...)
+             (mz-disp (replace-once mz "(if (fx= ch 4)" "(if nil"))
              (miss14 (check-all-caller-links pf pu pn im mf mr my ml mz-disp))
+             ;; 15) Disabling v-bilin-row! scalar tail cond clause via constant-false test
+             (mz-tail (replace-once mz "((fx< i row-elems)" "(nil"))
+             (miss15 (check-all-caller-links pf pu pn im mf mr my ml mz-tail))
              (_ (sh/rm-rf tmp)))
         (cond
           ((fx= (at r1 0) 0) (progn (print-err "[FAIL] media proof self-test: import Std spoof was accepted") 1))
@@ -643,9 +754,10 @@
           ((null miss10) (progn (print-err "[FAIL] media proof self-test: predicate discarded inside test was accepted") 1))
           ((null miss11) (progn (print-err "[FAIL] media proof self-test: nested short-circuited predicate was accepted") 1))
           ((null miss12) (progn (print-err "[FAIL] media proof self-test: bound var in (or t fits?) was accepted") 1))
-          ((null miss13) (progn (print-err "[FAIL] media proof self-test: dropped alpha lane in h-bilin-row4! was accepted") 1))
-          ((null miss14) (progn (print-err "[FAIL] media proof self-test: disabled h-bilin-row4! dispatch was accepted") 1))
-          (t (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=14") 0)))))))
+          ((null miss13) (progn (print-err "[FAIL] media proof self-test: swapped alpha-lane inputs in h-bilin-row4! was accepted") 1))
+          ((null miss14) (progn (print-err "[FAIL] media proof self-test: unreachable (if nil ...) RGBA dispatch was accepted") 1))
+          ((null miss15) (progn (print-err "[FAIL] media proof self-test: unreachable v-bilin-row! tail cond clause was accepted") 1))
+          (t (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=15") 0)))))))
 
 ;; Verifies extraction parity, run_verify.aln static/contract/import gate, and structural caller drift checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
