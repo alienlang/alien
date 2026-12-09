@@ -15,9 +15,9 @@ void a64_mmu_init_el1(void) {
   __asm__ volatile("isb");
 }
 
-/* Strict ARMv8 Break-Before-Make: invalidate -> DSB ISHST -> TLBI VAE1IS -> DSB ISH -> write new PTE. */
-void a64_bbm_update_pte(volatile uint64_t *pte_ptr, uint64_t va, uint64_t new_pte) {
-  uint64_t vae = (va >> 12) & 0x00000fffffffffffULL;
+/* Strict ARMv8 Break-Before-Make: invalidate -> DSB ISHST -> TLBI VAE1IS (with ASID) -> DSB ISH -> write new PTE. */
+void a64_bbm_update_pte(volatile uint64_t *pte_ptr, uint64_t va, uint16_t asid, uint64_t new_pte) {
+  uint64_t vae = ((uint64_t)asid << 48) | ((va >> 12) & 0x0000000fffffffffULL);
   *pte_ptr = 0ULL;
   __asm__ volatile("dsb ishst\n"
                    "tlbi vae1is, %0\n"
@@ -60,10 +60,9 @@ int cut1_end_locked(uint32_t slot, uint64_t expected_gen) {
 
 /* Monotonic boot-wide 52-bit domain generation allocator (A64-R12-01); fails closed with AOS_ENOMEM. */
 int64_t a64_alloc_dom_gen(void) {
-  uint64_t cur = g_next_dom_gen;
-  if (cur == 0ULL || cur > A64_MAX_DOM_GEN) {
+  uint64_t cur = __atomic_fetch_add(&g_next_dom_gen, 1ULL, __ATOMIC_SEQ_CST);
+  if (cur == 0ULL || cur >= (1ULL << 52)) {
     return AOS_ENOMEM;
   }
-  g_next_dom_gen = cur + 1ULL;
   return (int64_t)cur;
 }

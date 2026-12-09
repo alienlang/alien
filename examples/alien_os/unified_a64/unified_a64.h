@@ -27,11 +27,20 @@
 #define A64_VIRTIO_BASE      0x0a000000ULL
 #define A64_VIRTIO_STRIDE    0x00000200ULL
 #define A64_VIRTIO_SLOTS     3U
-#define A64_INTID_BLK        48U  /* slot 0: SPI 16, AOSC release disk */
-#define A64_INTID_NET        49U  /* slot 1: SPI 17, VirtIO-Net */
-#define A64_INTID_FLOOR      50U  /* slot 2: SPI 18, AOSFLR1 kernel-only floor disk */
+#define A64_VIRTIO_SCAN_MAX  32U
+#define A64_INTID_BLK        48U  /* SPI 16, AOSC release disk */
+#define A64_INTID_NET        49U  /* SPI 17, VirtIO-Net */
+#define A64_INTID_FLOOR      50U  /* SPI 18, AOSFLR1 kernel-only floor disk */
 #define A64_INTID_SPURIOUS   1023U
 #define A64_SGI_TLB_SYNC     0U
+#define A64_OWNER_KERNEL     (-1)
+#define A64_OWNER_NONE       (-2)
+
+/* Signed AOSI1-A64 manifest domain allowlist */
+#define A64_DOM_INIT         2U
+#define A64_DOM_FILES        3U
+#define A64_DOM_BLK          40U
+#define A64_DOM_NIC          46U
 
 /* Exclusive generation-owned DMA apertures (zero overlap with G_A64_POOL) */
 #define A64_DMA_BLK_PA       0x44000000ULL
@@ -126,11 +135,32 @@ typedef struct {
   uint64_t mmio_base;
   uint32_t intid;
   uint32_t device_id;
-  uint32_t owner_slot;
+  int32_t  owner_slot;
   uint32_t dma_quarantined;
   uint64_t dma_pa;
   uint64_t dma_gen;
 } a64_virtio_slot_t;
+
+typedef struct {
+  volatile uint32_t locked;
+} a64_spinlock_t;
+
+static inline void a64_spin_lock(a64_spinlock_t *lk) {
+  while (__atomic_exchange_n(&lk->locked, 1U, __ATOMIC_ACQUIRE) != 0U) {
+    __asm__ volatile("yield" ::: "memory");
+  }
+}
+
+static inline void a64_spin_unlock(a64_spinlock_t *lk) {
+  __atomic_store_n(&lk->locked, 0U, __ATOMIC_RELEASE);
+}
+
+static inline uint32_t a64_cpu_id(void) {
+  uint64_t mpidr = 0ULL;
+  __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+  uint32_t id = (uint32_t)(mpidr & 0xffULL);
+  return (id < A64_MAX_CPUS) ? id : 0U;
+}
 
 typedef struct {
   char     magic[8]; /* "AOSFLR1\0" */
@@ -142,7 +172,7 @@ typedef struct {
 
 /* MMU & Cut A/B quiescence (mmu_a64.c) */
 void a64_mmu_init_el1(void);
-void a64_bbm_update_pte(volatile uint64_t *pte_ptr, uint64_t va, uint64_t new_pte);
+void a64_bbm_update_pte(volatile uint64_t *pte_ptr, uint64_t va, uint16_t asid, uint64_t new_pte);
 void a64_tlbi_asid(uint32_t slot);
 int  cut1_end_locked(uint32_t slot, uint64_t expected_gen);
 int64_t a64_alloc_dom_gen(void);
@@ -159,15 +189,20 @@ int  a64_virtio_probe_all(void);
 void a64_virtio_reset_and_quarantine(uint32_t slot_idx);
 int64_t a64_virtio_sys_blk_io(uint32_t caller_slot, uint64_t op, uint64_t a1, uint64_t a2);
 
-/* Kernel syscall dispatch (kernel_a64.c) */
+/* Kernel syscall & exception dispatch (kernel_a64.c) */
+void a64_handle_el0_sync(a64_trap_frame_t *tf, uint64_t esr);
 void a64_handle_svc(a64_trap_frame_t *tf, uint64_t esr);
 void a64_handle_irq(a64_trap_frame_t *tf);
 void a64_kernel_main(uint64_t dtb_pa);
 
 extern a64_dom_t g_doms[ST_ND];
 extern a64_percpu_t g_percpu[A64_MAX_CPUS];
+extern a64_spinlock_t g_sched_lock;
+extern a64_spinlock_t g_permit_lock;
+extern a64_spinlock_t g_frame_lock;
 extern volatile uint32_t g_health_state;
 extern volatile uint64_t g_next_dom_gen;
 extern volatile uint64_t g_boot_flags;
+extern volatile uint32_t g_kernel_snapshot_valid;
 
 #endif /* ALIEN_OS_UNIFIED_A64_H */
