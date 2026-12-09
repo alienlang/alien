@@ -1160,7 +1160,7 @@ Erlang's `38 KB` `.beam` artifact is bytecode requiring the full BEAM VM rather 
 
 ## 8. AlienBrowser Benchmarks (AML vs Legacy & 5-Engine Scorecard)
 
-Measured across 3 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-card / ~1,000-node interactive page, `1280x720` RGBA; full tables and baselines in [`bench/browser/README.md`](../bench/browser/README.md)):
+Measured across 5 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-card / ~1,000-node interactive page, `1280x720` RGBA; full tables and baselines in [`bench/browser/README.md`](../bench/browser/README.md)):
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/browser/browser-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/browser/browser-1-light.svg"><img src="assets/browser/browser-1-light.svg" alt="AlienBrowser: 720p Full-Fidelity Paint" width="390"></picture>
@@ -1170,32 +1170,33 @@ Measured across 3 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-card
 </p>
 
 - **Full-Fidelity 720p Paint** (200 cards, rounded corners + glyphs):
-  - **AlienBrowser (`-O2`):** **103 us** (`9,709 FPS`)
+  - **AlienBrowser (`-O2`):** **98 us** (`10,204 FPS`; fresh+tiles `226 us`)
   - **C11 (`-O3`):** 222 us | **Rust (`-O3`):** 279 us | **Bun (JSC):** 1,322 us | **Node.js (V8):** 1,623 us
-  - **Result:** **#1** (**2.16x** C11, **2.71x** Rust, **12.8x** Bun, **15.8x** Node)
+  - **Result:** **#1** (**2.27x** C11, **2.85x** Rust, **13.5x** Bun, **16.6x** Node)
 - **Dirty-Tile Repaint** (1/15 tile, full fidelity):
-  - **AlienBrowser (`-O2`):** **8 us** (`125,000 FPS`)
+  - **AlienBrowser (`-O2`):** **9 us** (`111,111 FPS`)
   - **C11 (`-O3`):** 30 us (`11 us` flat) | **Rust (`-O3`):** 35 us (`11 us` flat) | **Bun (JSC):** 106 us | **Node.js (V8):** 213 us
-  - **Result:** **#1** (**3.75x** C11, **4.38x** Rust, **13.3x** Bun, **26.6x** Node; **1.38x** faster than flat `11 us`)
-- **20-Domain Tab Recycle** (`DRAIN_SLOT` vs OS proc/VM ctx):
-  - **AlienBrowser (`-O2`):** **8 us**
+  - **Result:** **#1** (**3.33x** C11, **3.89x** Rust, **11.8x** Bun, **23.7x** Node; **1.22x** faster than flat `11 us`)
+- **20-Domain Tab Recycle** (AlienOS `os_ref` reference-model `DRAIN_SLOT` vs OS proc/VM ctx):
+  - **AlienBrowser (`-O2`):** **86 us**
   - **Bun (JSC):** 124 us | **C11 (`-O3`):** 125 us | **Rust (`-O3`):** 378 us | **Node.js (V8):** 509 us
-  - **Result:** **#1** (**15.5x** Bun, **15.6x** C11, **47.3x** Rust, **63.6x** Node)
+  - **Result:** **#1** (**1.44x** Bun, **1.45x** C11, **4.40x** Rust, **5.92x** Node)
 - **Sandboxed Reactive Update** (`AMLV1` / Legacy JS `JBC`):
-  - **AlienBrowser (`-O2`):** **56 ns** (`AMLV1`) / **70 ns** (`JBC`)
+  - **AlienBrowser (`-O2`):** **56 ns** (`AMLV1`) / **74 ns** (`JBC`, compile+run `2 us`)
   - **C11 (`-O3`):** 42 ns (unsandboxed) | **Rust (`-O3`):** 33 ns (unsandboxed) | **Node.js (V8):** 297 ns | **Bun (JSC):** 480 ns
-  - **Result:** **#1 vs VMs** (`AMLV1` **5.30x** V8 & **8.57x** JSC; `JBC` **4.24x** V8 & **6.86x** JSC)
+  - **Result:** **#1 vs VMs** (`AMLV1` **5.30x** V8 & **8.57x** JSC; `JBC` **4.01x** V8 & **6.49x** JSC; **2,932x** over `217 us` AST)
 - **Cold 720p First Frame** (`.amlb` v2 vs Legacy HTML5+CSS4):
-  - **AlienBrowser (`-O2`):** **202 us** (`35 us` parse, `30 us` layout, `103 us` paint) vs Legacy `1,342 us` (`19 us` layout, `79 us` paint)
-  - **Result:** **6.64x faster** cold frame & **32.8x faster** parse vs Legacy
+  - **AlienBrowser (`-O2`):** **203 us** (`37 us` parse, `30 us` layout, `98 us` paint) vs Legacy `1,323 us` (`1,180 us` parse, `19 us` layout, `81 us` paint)
+  - **Result:** **6.52x faster** cold frame & **31.9x faster** parse vs Legacy
 - **Live Loopback QUIC HTTP/3 -> First Pixel** (`.amlb` v2 5.7 KB):
-  - **AlienBrowser (`-O2`):** **3.29 ms** (`3.08 ms` H3 + `202 us` frame)
+  - **AlienBrowser (`-O2`):** **3.29 ms** (`3.08 ms` H3 + `203 us` frame)
   - **Result:** Full fresh Ed25519 QUIC/TLS 1.3 handshake + pinned key + 720p frame
 - **Live `AMLP1` Patch** (`30 B` CRC-32 diff + dirty tile):
-  - **AlienBrowser (`-O2`):** **1 us** layout / **9 us** E2E (**111,111 live DOM+pixel updates/sec**)
-- **5 Stripped Zero-Import Wasm32 Profiles:**
-  - **Sizes (`python3 zlib` level 9 gzip):** **3.98 MiB** (`1.56 MiB` gz) Lean Web (+**1.01 MiB** / `413 KiB` gz Lazy Media) / **5.13 MiB** (`2.02 MiB` gz) Full / **1.04 MiB** (`421 KiB` gz) Slim / **535 KiB** (`221 KiB` gz) Core
-  - **Runtime:** `0` Wasm imports (`39` Full exports; `51 KiB` gz SIL OFL 1.1 TTFs; `8.5 ms` cold 3-TTF boot; `0.00 MB` soak drift, `48.69 MB` peak)
+  - **AlienBrowser (`-O2`):** **1 us** layout / **10 us** E2E (**100,000 live DOM+pixel updates/sec**)
+- **5 Stripped Zero-Import Wasm32 Profiles & Native Mobile AOT:**
+  - **Wasm32 Sizes (`gzip -9`):** **3.29 MiB** (`1.28 MiB` gz9, `-39.6%` gz vs Full, 0 cold media fetches) Lean Web (+**2.15 MiB** / `876 KiB` gz9 Lazy Media) / **5.40 MiB** (`2.12 MiB` gz9, 43 exports) Full / **1.04 MiB** (`422 KiB` gz9) Slim / **535 KiB** (`221 KiB` gz9, `9.8x` gz smaller than Full) Core
+  - **Native Mobile AOT (`--release --aot-only --a11y-strict`, `lint-a11y = 0`):** Direct iOS `arm64` Mach-O **33,102 B** (`12,944 B` gz9, **-18.0%** smaller than `40,384 B` Apple Clang `-O2`), Android `AArch64` ELF64 **38,320 B** (`13,317 B` gz9), Wasm32 AOT **22,677 B** (`7,350 B` gz9), `app.ambc` **10,380 B** (`5,151 B` gz9)
+  - **Runtime:** `0` Wasm imports (`43` Full exports; `51 KiB` gz SIL OFL 1.1 TTFs; `8.5 ms` cold 3-TTF boot; `0.00 MB` soak drift, `48.69 MB` peak)
 
 
 ## 9. Additional A/B Harnesses
