@@ -2017,10 +2017,8 @@ int main(int argc, char **argv) {
     if (disk_prepare() != 0) return 1;
     if (floor_prepare() != 0) return 1;
     if (opt.tpm_file) {
-        if (vtpm_init(&g_vtpm, opt.tpm_file) != 0) {
-            fprintf(stderr, "kvm_unified: failed to init vTPM %s\n", opt.tpm_file);
-            return 1;
-        }
+        /* M1: Configure seed and inject flags BEFORE vtpm_init spawns the worker thread. */
+        memset(&g_vtpm, 0, sizeof g_vtpm);
         if (opt.tpm_seed) {
             parse_hex32(opt.tpm_seed, g_vtpm.seed);
             g_vtpm.has_seed = 1;
@@ -2029,6 +2027,10 @@ int main(int argc, char **argv) {
         g_vtpm.inject_tamper = opt.inject_tpm_tamper;
         g_vtpm.inject_dirsync_fail = opt.inject_tpm_dirsync_fail;
         g_vtpm.inject_stall_ms = opt.inject_tpm_stall_ms;
+        if (vtpm_init(&g_vtpm, opt.tpm_file) != 0) {
+            fprintf(stderr, "kvm_unified: failed to init vTPM %s\n", opt.tpm_file);
+            return 1;
+        }
     }
     int rc = vm_create(), sv[2];
     if (rc) return rc;

@@ -1492,7 +1492,7 @@ test-os-capstone: build/alien build/alien-compiler build/alien-ir-verify build/a
 test-os-unified-a64: build/alien-compiler build/alien-ir-verify build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	./build/alien-run --lib-dir lib tests/run_os_unified_a64_test.aln --require-a64-user
-# AlienOS Capstone V2.1 Wave W1 live KVM vTPM 2.0 CRB + NEG-10a test suite.
+# AlienOS Capstone V2.1 (W1/W2/W3) live KVM vTPM 2.0 CRB, KeystoreCap, AOSKBLK1 CoW & C-PQ1 test suite.
 test-os-capstone-v21: build/alien build/alien-compiler build/alien-ir-verify build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	./build/alien-run --lib-dir lib tests/run_os_capstone_v21_test.aln --require-kvm
