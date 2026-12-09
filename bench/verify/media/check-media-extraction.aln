@@ -425,7 +425,8 @@
                   (live-lane-in-seq? (cdr tl) dst-pat callee a0-pat a1-pat (extend-outer (car tl) outer)))))
         ((and (stringp hd) (equal hd "bind"))
          (or (live-lane-store? (nth 1 tl) dst-pat callee a0-pat a1-pat outer)
-             (live-lane-in-seq? (cdr (cdr tl)) dst-pat callee a0-pat a1-pat outer)))
+             (and (not (binds-shadow-any? (car tl) outer dst-pat a0-pat a1-pat))
+                  (live-lane-in-seq? (cdr (cdr tl)) dst-pat callee a0-pat a1-pat (extend-outer (car tl) outer)))))
         ((and (stringp hd) (equal hd "if"))
          (let* ((test (car tl)) (ct (const-truth test))
                 (then-br (if (pairp (cdr tl)) (car (cdr tl)) nil))
@@ -975,9 +976,13 @@
              (mz-ho (replace-once mz "(i32-vec-set h0 (fx+ ho 1) (mg/area-h-q8 s1 src-w))"
                                      "(let ((ho (fx- ho 1))) (i32-vec-set h0 (fx+ ho 1) (mg/area-h-q8 s1 src-w)))"))
              (miss21 (check-all-caller-links pf pu pn im mf mr my ml mz-ho))
+             ;; 22) Compound destination shadowing via nested (bind ((ho i64) (junk i64)) (values (fx- ho 1) 0) ...)
+             (mz-bho (replace-once mz "(i32-vec-set h0 (fx+ ho 1) (mg/area-h-q8 s1 src-w))"
+                                      "(bind ((ho i64) (junk i64)) (values (fx- ho 1) 0) (i32-vec-set h0 (fx+ ho 1) (mg/area-h-q8 s1 src-w)))"))
+             (miss22 (check-all-caller-links pf pu pn im mf mr my ml mz-bho))
              (_ (sh/rm-rf tmp)))
         (cond
-          ((not (null base-miss)) (progn (print-err (cat "[FAIL] media proof self-test: dirty baseline: " (s/join base-miss ", "))) 1))
+          ((not (null base-miss)) (progn (print-err (cat "[FAIL] media proof self-test: dirty baseline: " (string-join base-miss ", "))) 1))
           ((fx= (at r1 0) 0) (progn (print-err "[FAIL] media proof self-test: import Std spoof was accepted") 1))
           ((fx= (at r2 0) 0) (progn (print-err "[FAIL] media proof self-test: block-commented theorem was accepted") 1))
           ((fx= (at r3 0) 0) (progn (print-err "[FAIL] media proof self-test: weakened theorem statement was accepted") 1))
@@ -1008,7 +1013,9 @@
            (progn (print-err "[FAIL] media proof self-test: shadowed s0/s1 swap inside store let* was accepted") 1))
           ((not (str-in-list? "media_resize:h-area-row4!:lanes4" miss21))
            (progn (print-err "[FAIL] media proof self-test: compound dst ho shadowing in h-area-row4! was accepted") 1))
-          (t (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=21") 0)))))))
+          ((not (str-in-list? "media_resize:h-area-row4!:lanes4" miss22))
+           (progn (print-err "[FAIL] media proof self-test: nested bind ho shadowing in h-area-row4! was accepted") 1))
+          (t (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=22") 0)))))))
 
 ;; Verifies extraction parity, run_verify.aln static/contract/import gate, and structural caller drift checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
