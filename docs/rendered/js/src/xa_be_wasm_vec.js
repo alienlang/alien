@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 139 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 166 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6,6 +6,7 @@ const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === /
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a, b) { // equal: structural; returns true or null
   if (a === b) return true;
@@ -5150,9 +5151,36 @@ function xaBeWasmTreeableOpP(op) {
       "l.select",
       "l.rotr32",
       "l.alloca",
-      "l.sym.addr"
+      "l.sym.addr",
+      "v.add",
+      "v.sub",
+      "v.mul",
+      "v.div",
+      "v.sqrt",
+      "v.min",
+      "v.max",
+      "v.and",
+      "v.or",
+      "v.xor",
+      "v.cmpeq",
+      "v.cmpgt"
     ))(true),
     else_(null)
+  );
+}
+
+/** Exclude multi-eval SIMD expansions (`v.mul` on `i8`, `v.min`/`v.max` on `i64`) from expression treeing. */
+// local
+function xaBeWasmTreeableInstP(op, dty) {
+  return (
+    al_truthy(xaBeWasmTreeableOpP(op))
+      ? (
+        al_bool((!(al_equal(op, "v.mul") && pairp(dty) && al_equal(al_str(nth(1n, dty)), "i8")))) &&
+        al_bool((!((al_equal(op, "v.min") || al_equal(op, "v.max")) &&
+          pairp(dty) &&
+          al_equal(al_str(nth(1n, dty)), "i64"))))
+      )
+      : null
   );
 }
 
@@ -5231,7 +5259,9 @@ function xaBeWasmTreeScanInsts(insts, i, n, bi, ep, ust, dst) {
     const ep1 = (al_truthy(xaBeWasmTreeBarrierP(op)) ? al_wrap((ep0 + 1n)) : ep0);
     const ds = xaAirInstDsts(ins);
     const dst1 = (
-      (pairp(ds) && (tail(ds) === null) && al_truthy(xaBeWasmTreeableOpP(op)))
+      (pairp(ds) &&
+        (tail(ds) === null) &&
+        al_truthy(xaBeWasmTreeableInstP(op, xaAirVDstType(head(ds)))))
         ? (() => {
           const nm = xaAirVDstName(head(ds));
           return [mapPut(nth(0n, dst), nm, bi), mapPut(nth(1n, dst), nm, ep1), mapPut(nth(2n, dst), nm, ins)];
@@ -5688,6 +5718,18 @@ function xaBeWasmEmitTree(ins, want, fx, mc, acc) {
         return [((fnm === null) ? xaBeWasmAddr64(lbl, 0n, acc) : cons([sym("tslot"), fnm], acc)), mc, 126n];
       })()
     ),
+    ("v.add"("v.sub", "v.mul", "v.div", "v.min", "v.max", "v.and", "v.or", "v.xor", "v.cmpeq", "v.cmpgt"))(
+      (() => {
+        const r = xaBeWasmPushVbin(ins, op, fx, mc, acc);
+        return [head(r), tail(r), 123n];
+      })()
+    ),
+    "v.sqrt"(
+      (() => {
+        const r = xaBeWasmPushVsqrt(ins, fx, mc, acc);
+        return [head(r), tail(r), 123n];
+      })()
+    ),
     else_(xaBeWasmPushUnary(ins, op, fx, mc, acc))
   );
   return cons(xaBeWasmConv(nth(2n, res), want, nth(0n, res)), nth(1n, res));
@@ -5780,7 +5822,9 @@ function xaBeWasmDietStubSpecs() {
     ["__wasm_urem", ["i64", "i64"], ["i64"], [126n, 126n], [126n]],
     ["__wasm_f64_to_i64", ["f64"], ["i64"], [124n], [126n]],
     ["__wasm_memcpy", ["i64", "i64", "i64"], null, [126n, 126n, 126n], null],
-    ["__wasm_memset", ["i64", "i32", "i64"], null, [126n, 127n, 126n], null]
+    ["__wasm_memset", ["i64", "i32", "i64"], null, [126n, 127n, 126n], null],
+    ["__wasm_chk32", ["i64"], ["i32"], [126n], [127n]],
+    ["__wasm_chk32_off", ["i64", "i64"], ["i32"], [126n, 126n], [127n]]
   ];
 }
 
@@ -6069,6 +6113,42 @@ function xaBeWasmDietStubBody(nm, mc) {
         )
       ]
     ),
+    "__wasm_chk32"(
+      [
+        null,
+        xaBeWasmAsm(
+          null,
+          lget(0n),
+          i64(4096n),
+          op(125n),
+          gget(xaBeWasmGLim(16n)),
+          i64(16n),
+          op(125n),
+          op(86n),
+          trapIf("rt_wasm_oob_trap", mc),
+          lget(0n),
+          op(167n)
+        )
+      ]
+    ),
+    "__wasm_chk32_off"(
+      [
+        null,
+        xaBeWasmAsm(
+          null,
+          lget(0n),
+          lget(1n),
+          op(125n),
+          gget(xaBeWasmGLim(16n)),
+          i64(16n),
+          op(125n),
+          op(86n),
+          trapIf("rt_wasm_oob_trap", mc),
+          lget(0n),
+          op(167n)
+        )
+      ]
+    ),
     else_((() => { throw new Error(("xa-be-wasm: no stub body for " + nm)); })())
   );
 }
@@ -6302,5 +6382,543 @@ function xaBeWasmEmitStorexDiet(ins, fx, mc, acc) {
       return cons(xaBeWasmStoreTyO(mty, xaBeWasmMoff(off), head(r1)), tail(r1));
     }
   }
+}
+
+/** True when a wide vector instruction `ins` uses only ops Wasm32 SIMD128 can lower after 2x128-bit splitting. */
+// local
+function xaBeWasmW256InstOkP(ins, valtbl, mc) {
+  const op = al_str(xaAirInstOp(ins));
+  const ds = xaAirInstDsts(ins);
+  const d0 = (pairp(ds) ? head(ds) : null);
+  const dty = ((d0 === null) ? null : xaAirVDstType(d0));
+  const hasW = al_or(xaBeA64VWideTyP(dty), () => xaBeA64VWideOpsP(xaAirInstArgs(ins), valtbl));
+  if ((!al_truthy(hasW))) {
+    return true;
+  } else if ((al_equal(op, "v.div") || al_equal(op, "v.sqrt"))) {
+    return (pairp(dty) ? xaBeWasmVflP(al_str(nth(1n, dty))) : null);
+  } else if (al_equal(op, "v.fma")) {
+    if ((pairp(dty) && al_truthy(xaBeWasmVflP(al_str(nth(1n, dty)))))) {
+      return al_bool((!(xaBeWasmFnInfo(xaBeWasmFmaHelper(al_equal(al_str(nth(1n, dty)), "f32"), null), mc) === null)));
+    } else {
+      return true;
+    }
+  } else {
+    return true;
+  }
+}
+
+/** Check Wasm32 SIMD128 lowering support across instructions `i..n-1` of one block. */
+// local
+function xaBeWasmW256InstsOkP(insts, i, n, valtbl, mc) {
+  if ((i >= n)) {
+    return true;
+  } else if (al_truthy(xaBeWasmW256InstOkP(xaAirVInstAt(insts, i), valtbl, mc))) {
+    return xaBeWasmW256InstsOkP(insts, al_wrap((i + 1n)), n, valtbl, mc);
+  } else {
+    return null;
+  }
+}
+
+/** Check Wasm32 SIMD128 lowering support across all blocks `b..nb-1` before 2x128-bit legalization. */
+// local
+function xaBeWasmW256BlksOkP(blks, b, nb, valtbl, mc) {
+  if ((b >= nb)) {
+    return true;
+  } else {
+    const insts = xaAirBlkInsts(xaAirVBlkAt(blks, b));
+    if (al_truthy(xaBeWasmW256InstsOkP(insts, 0n, xaAirVNinsts(insts), valtbl, mc))) {
+      return xaBeWasmW256BlksOkP(blks, al_wrap((b + 1n)), nb, valtbl, mc);
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Legalize dual-width `lv-avx2` 256-bit arms into 2x128-bit Wasm32 SIMD128 loops via `xa-be-a64-neon-w256-fn`,
+ * failing closed to `xa-air-opt-lv-avx2-strip-fn` on any unsupported op or malformed select.
+ */
+function xaBeWasmW256Fn(fn, mc) {
+  if ((!al_truthy(xaAirOptLvAvx2P(fn)))) {
+    return fn;
+  } else {
+    const blks = xaAirFnBlocks(fn);
+    if (al_truthy(xaBeWasmW256BlksOkP(blks, 0n, xaAirVNblks(blks), xaAirFnValtbl(fn), mc))) {
+      return xaBeA64NeonW256Fn(fn);
+    } else {
+      return xaAirOptLvAvx2StripFn(fn);
+    }
+  }
+}
+
+/** True when operand `op` has an i64-backed Wasm representation suitable for offset+16 matching. */
+// local
+function xaBeWasmVpairI64OpP(op, lvt) {
+  const tg = xaAirVOpTag(op);
+  return (
+    al_eq(tg, sym("imm-i"))
+      ? true
+      : (
+        al_eq(tg, sym("var"))
+          ? (() => {
+            const v = (lvt.get(xaAirVOpArg1(op)) ?? null);
+            return (al_bool((v === null)) || al_bool((v === 126n)));
+          })()
+          : null
+      )
+  );
+}
+
+/** Collect same-block `v = l.add off0 (imm-i 16)` definitions of i64 type into `m` (`v -> off0`). */
+// local
+function xaBeWasmVpairBlkAdd16(insts, i, n, lvt, m) {
+  if ((i >= n)) {
+    return m;
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    const ds = xaAirInstDsts(ins);
+    const args = xaAirInstArgs(ins);
+    const m1 = (
+      (al_equal(op, "l.add") &&
+        pairp(ds) &&
+        (tail(ds) === null) &&
+        al_equal(xaBeWasmTyname(xaAirVDstType(head(ds))), "i64") &&
+        pairp(args) &&
+        pairp(tail(args)))
+        ? (() => {
+          const a0 = nth(0n, args);
+          const a1 = nth(1n, args);
+          const dn = xaAirVDstName(head(ds));
+          if ((al_eq(xaAirVOpTag(a1), sym("imm-i")) &&
+            (xaAirVOpArg1(a1) === 16n) &&
+            al_truthy(xaBeWasmVpairI64OpP(a0, lvt)))) {
+            return mapPut(m, dn, a0);
+          } else if ((al_eq(xaAirVOpTag(a0), sym("imm-i")) &&
+            (xaAirVOpArg1(a0) === 16n) &&
+            al_truthy(xaBeWasmVpairI64OpP(a1, lvt)))) {
+            return mapPut(m, dn, a1);
+          } else {
+            return m;
+          }
+        })()
+        : m
+    );
+    return xaBeWasmVpairBlkAdd16(insts, al_wrap((i + 1n)), n, lvt, m1);
+  }
+}
+
+/** True when offset `off1` equals `off0 + 16` via immediate arithmetic or a same-block `add16` definition. */
+// local
+function xaBeWasmVpairOff16P(off0, off1, add16) {
+  if ((al_eq(xaAirVOpTag(off0), sym("imm-i")) && al_eq(xaAirVOpTag(off1), sym("imm-i")))) {
+    const k0 = xaAirVOpArg1(off0);
+    const k1 = xaAirVOpArg1(off1);
+    return (
+      al_bool((k0 >= -9223372036854775808n)) &&
+      (al_bool((k0 <= 9223372036854775791n)) && al_bool((k1 === (k0 + 16n))))
+    );
+  } else if (al_eq(xaAirVOpTag(off1), sym("var"))) {
+    const src = (add16.get(xaAirVOpArg1(off1)) ?? null);
+    return (al_bool((!(src === null))) && al_equal(src, off0));
+  } else {
+    return null;
+  }
+}
+
+/** True when consecutive instructions `ins0` and `ins1` form a fusible 2x128-bit `v.load` or `v.store` pair. */
+// local
+function xaBeWasmVpairMatchP(ins0, ins1, add16, valtbl) {
+  const op0 = al_str(xaAirInstOp(ins0));
+  const op1 = al_str(xaAirInstOp(ins1));
+  const a0 = xaAirInstArgs(ins0);
+  const a1 = xaAirInstArgs(ins1);
+  if ((al_equal(op0, "v.load") && al_equal(op1, "v.load"))) {
+    const d0 = head(xaAirInstDsts(ins0));
+    const d1 = head(xaAirInstDsts(ins1));
+    return (
+      al_equal(nth(1n, a0), nth(1n, a1))
+        ? (
+          al_truthy(xaBeWasmVpairOff16P(nth(2n, a0), nth(2n, a1), add16))
+            ? (
+              al_truthy(xaBeWasmV128TyP(xaAirVDstType(d0)))
+                ? (
+                  al_truthy(xaBeWasmV128TyP(xaAirVDstType(d1)))
+                    ? al_bool((!(al_equal(xaAirVDstName(d0), xaAirVDstName(d1)))))
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  } else if ((al_equal(op0, "v.store") && al_equal(op1, "v.store"))) {
+    return (
+      al_equal(nth(1n, a0), nth(1n, a1))
+        ? (
+          al_truthy(xaBeWasmVpairOff16P(nth(2n, a0), nth(2n, a1), add16))
+            ? (
+              al_truthy(xaBeWasmV128TyP(xaAirVOpType(nth(3n, a0), valtbl)))
+                ? xaBeWasmV128TyP(xaAirVOpType(nth(3n, a1), valtbl))
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  } else {
+    return null;
+  }
+}
+
+/** Greedily match adjacent 2x128-bit load/store pairs in block `bi`, recording pair positions and fused `add16` uses. */
+// local
+function xaBeWasmVpairScanInsts(insts, i, n, bi, add16, valtbl, ppos, fused) {
+  if ((i >= n)) {
+    return cons(ppos, fused);
+  } else if (((al_wrap((i + 1n)) < n) &&
+    al_truthy(xaBeWasmVpairMatchP(xaAirVInstAt(insts, i), xaAirVInstAt(insts, al_wrap((i + 1n))), add16, valtbl)))) {
+    const off1 = nth(2n, xaAirInstArgs(xaAirVInstAt(insts, al_wrap((i + 1n)))));
+    const v1 = (al_eq(xaAirVOpTag(off1), sym("var")) ? xaAirVOpArg1(off1) : null);
+    const fused1 = (
+      ((!(v1 === null)) && (!((add16.get(v1) ?? null) === null)))
+        ? (() => {
+          const c = (fused.get(v1) ?? null);
+          return mapPut(fused, v1, ((c === null) ? 1n : al_wrap((c + 1n))));
+        })()
+        : fused
+    );
+    return xaBeWasmVpairScanInsts(insts, al_wrap((i + 2n)), n, bi, add16, valtbl, mapPut(ppos, al_wrap((al_wrap((bi * 4294967296n)) + i)), true), fused1);
+  } else {
+    return xaBeWasmVpairScanInsts(insts, al_wrap((i + 1n)), n, bi, add16, valtbl, ppos, fused);
+  }
+}
+
+/** Scan all blocks `bi..nb-1` for paired 2x128-bit accesses, accumulating `(ppos . fused)`. */
+// local
+function xaBeWasmVpairScanBlks(blks, bi, nb, lvt, valtbl, ppos, fused) {
+  if ((bi >= nb)) {
+    return cons(ppos, fused);
+  } else {
+    const insts = xaAirBlkInsts(xaAirVBlkAt(blks, bi));
+    const n = xaAirVNinsts(insts);
+    const add16 = xaBeWasmVpairBlkAdd16(insts, 0n, n, lvt, new Map());
+    const r = xaBeWasmVpairScanInsts(insts, 0n, n, bi, add16, valtbl, ppos, fused);
+    return xaBeWasmVpairScanBlks(blks, al_wrap((bi + 1n)), nb, lvt, valtbl, head(r), tail(r));
+  }
+}
+
+/** Select `add16` variables whose every use across the function was absorbed into paired `offset=16` accesses. */
+// local
+function xaBeWasmVpairDead(ks, fused, uses, srm, slots, dead) {
+  if ((ks === null)) {
+    return dead;
+  } else {
+    const k = head(ks);
+    const ok = (
+      al_equal((fused.get(k) ?? null), (uses.get(k) ?? null)) &&
+      (al_bool(((srm.get(k) ?? null) === null)) && al_bool(((slots.get(k) ?? null) === null)))
+    );
+    return xaBeWasmVpairDead(tail(ks), fused, uses, srm, slots, (al_truthy(ok) ? mapPut(dead, k, true) : dead));
+  }
+}
+
+/** Plan paired 2x128-bit `v.load`/`v.store` fusion for a function: returns `(cons pair-positions dead-add16-set)`. */
+function xaBeWasmVpairPlan(blks, nb, lvt, valtbl, uses, srm, slots) {
+  const r = xaBeWasmVpairScanBlks(blks, 0n, nb, lvt, valtbl, new Map(), new Map());
+  const fused = tail(r);
+  return cons(head(r), xaBeWasmVpairDead(mapKeys(fused), fused, uses, srm, slots, new Map()));
+}
+
+/** Check a 32-byte vector access span `[base + off, base + off + 32)` once, folding `1..4080` into memarg offsets. */
+// local
+function xaBeWasmVmemAddr32(base, off, fx, mc, acc) {
+  const k = (al_eq(xaAirVOpTag(off), sym("imm-i")) ? xaAirVOpArg1(off) : 0n);
+  const ioff = xaBeWasmFnInfo("__wasm_chk32_off", mc);
+  const ichk = xaBeWasmFnInfo("__wasm_chk32", mc);
+  if (((!(ioff === null)) && (1n <= k) && (k <= 4080n))) {
+    const r = xaBeWasmOp(base, 126n, null, fx, mc, acc);
+    return [xaObjWasmCall(nth(0n, ioff), xaObjWasmI64Const((4096n - k), head(r))), tail(r), k];
+  } else {
+    const r0 = xaBeWasmOp(base, 126n, null, fx, mc, acc);
+    const r1 = (
+      (al_eq(xaAirVOpTag(off), sym("imm-i")) && (xaAirVOpArg1(off) === 0n))
+        ? r0
+        : (() => {
+          const r = xaBeWasmOp(off, 126n, null, fx, tail(r0), head(r0));
+          return cons(cons(124n, head(r)), tail(r));
+        })()
+    );
+    const a = (
+      (!(ichk === null))
+        ? xaObjWasmCall(nth(0n, ichk), head(r1))
+        : xaBeWasmChkAddr(32n, fx, tail(r1), head(r1))
+    );
+    return [a, tail(r1), 0n];
+  }
+}
+
+/** Emit a fused 2x128-bit `v.load` or `v.store` pair sharing one checked i32 pointer and `offset=mo` / `offset=mo+16`. */
+function xaBeWasmEmitVpair(ins0, ins1, fx, mc, acc) {
+  const op = al_str(xaAirInstOp(ins0));
+  const a0 = xaAirInstArgs(ins0);
+  const a1 = xaAirInstArgs(ins1);
+  const ti = (fx.get("ti") ?? null);
+  const r0 = xaBeWasmVmemAddr32(nth(1n, a0), nth(2n, a0), fx, mc, acc);
+  const mo = nth(2n, r0);
+  if (al_equal(op, "v.load")) {
+    const d0 = xaAirVDstName(head(xaAirInstDsts(ins0)));
+    const d1 = xaAirVDstName(head(xaAirInstDsts(ins1)));
+    const a = (() => {
+      const __th_1 = nth(0n, r0);
+      const __th_2 = xaObjWasmLocalTee(ti, __th_1);
+      const __th_3 = xaBeWasmLoadTyO("vec", mo, __th_2);
+      const __th_4 = xaBeWasmSet(d0, 123n, fx, __th_3);
+      const __th_5 = xaObjWasmLocalGet(ti, __th_4);
+      const __th_6 = xaBeWasmLoadTyO("vec", al_wrap((mo + 16n)), __th_5);
+      return xaBeWasmSet(d1, 123n, fx, __th_6);
+    })();
+    return cons(a, nth(1n, r0));
+  } else {
+    const r1 = xaBeWasmOp(nth(3n, a0), 123n, null, fx, nth(1n, r0), xaObjWasmLocalTee(ti, nth(0n, r0)));
+    const aSt0 = xaObjWasmLocalGet(ti, xaBeWasmStoreTyO("vec", mo, head(r1)));
+    const r2 = xaBeWasmOp(nth(3n, a1), 123n, null, fx, tail(r1), aSt0);
+    return cons(xaBeWasmStoreTyO("vec", al_wrap((mo + 16n)), head(r2)), tail(r2));
+  }
+}
+
+/** True when every predecessor `p` of loop header `h` is either a forward entry `< h` or the loop body `b`. */
+// local
+function xaBeWasmNloopPredsOkP(ps, h, b) {
+  if ((ps === null)) {
+    return true;
+  } else if (((head(ps) < h) || (head(ps) === b))) {
+    return xaBeWasmNloopPredsOkP(tail(ps), h, b);
+  } else {
+    return null;
+  }
+}
+
+/** Detect consecutive 2-block natural loops `(h, h+1)` eligible for a native reducible Wasm `loop ... br 0 ... end`. */
+// local
+function xaBeWasmNloopsScan(blks, bidx, preds, h, nb, hdrs, bodies) {
+  if ((al_wrap((h + 1n)) >= nb)) {
+    return cons(hdrs, bodies);
+  } else {
+    const b = al_wrap((h + 1n));
+    const bh = xaAirVBlkAt(blks, h);
+    const bb = xaAirVBlkAt(blks, b);
+    const th = xaAirBlkTerm(bh);
+    const tb = xaAirBlkTerm(bb);
+    const okT = (
+      (!(th === null))
+        ? (
+          al_equal(al_str(xaAirTermOp(th)), "br")
+            ? (
+              (xaAirBlkParams(bb) === null)
+                ? (
+                  (!(tb === null))
+                    ? (
+                      al_equal(al_str(xaAirTermOp(tb)), "jump")
+                        ? (
+                          ((bidx.get(xaAirVOpArg1(head(xaAirTermArgs(tb)))) ?? null) === h)
+                            ? (
+                              al_equal((preds.get(b) ?? null), [h])
+                                ? xaBeWasmNloopPredsOkP((preds.get(h) ?? null), h, b)
+                                : null
+                            )
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    if ((!al_truthy(okT))) {
+      return xaBeWasmNloopsScan(blks, bidx, preds, al_wrap((h + 1n)), nb, hdrs, bodies);
+    } else {
+      const targs = xaAirTermArgs(th);
+      const bt = nth(1n, targs);
+      const bf = nth(2n, targs);
+      const ti = (bidx.get(xaAirVOpArg1(bt)) ?? null);
+      const fi = (bidx.get(xaAirVOpArg1(bf)) ?? null);
+      const isT = (
+        al_bool((ti === b)) &&
+        (al_bool((xaAirVOpArg2(bt) === null)) && (al_bool((fi < h)) || al_bool((fi > b))))
+      );
+      const isF = (
+        al_bool((fi === b)) &&
+        (al_bool((xaAirVOpArg2(bf) === null)) && (al_bool((ti < h)) || al_bool((ti > b))))
+      );
+      if ((al_truthy(isT) || al_truthy(isF))) {
+        return xaBeWasmNloopsScan(blks, bidx, preds, al_wrap((h + 2n)), nb, mapPut(hdrs, h, cons(b, isT)), mapPut(bodies, b, h));
+      } else {
+        return xaBeWasmNloopsScan(blks, bidx, preds, al_wrap((h + 1n)), nb, hdrs, bodies);
+      }
+    }
+  }
+}
+
+/** Plan native reducible 2-block Wasm loops for a function: returns `(cons hdr-map body-map)`. */
+function xaBeWasmNloops(blks, infos, bidx, nb) {
+  return xaBeWasmNloopsScan(blks, bidx, xaBeWasmSsyncPreds(infos, 0n, nb, new Map()), 0n, nb, new Map(), new Map());
+}
+
+/** Emit the header branch of a native 2-block loop, exiting out of `loop` (depth +1/+2) and falling through to body `h+1`. */
+function xaBeWasmEmitNloopBr(tm, bi, fx, mc, acc) {
+  const args = xaAirTermArgs(tm);
+  const c0 = nth(0n, args);
+  const bt = nth(1n, args);
+  const bf = nth(2n, args);
+  const bodyIsT = tail(((fx.get("nloop-hdr") ?? null).get(bi) ?? null));
+  const ex = (al_truthy(bodyIsT) ? bf : bt);
+  const j = xaBeWasmEdgeIdx(ex, fx);
+  if (((j > bi) && (xaAirVOpArg2(ex) === null))) {
+    const r0 = xaBeWasmPushBrCond(c0, bodyIsT, fx, mc, acc);
+    return cons(xaBeWasmBrif(ex, bi, 1n, fx, head(r0)), tail(r0));
+  } else {
+    const r0 = xaBeWasmPushBrCond(c0, bodyIsT, fx, mc, acc);
+    const r1 = xaBeWasmEdge(ex, bi, 2n, fx, tail(r0), xaObjWasmIf(64n, head(r0)));
+    return cons(xaObjWasmEnd(head(r1)), tail(r1));
+  }
+}
+
+/** Emit the back-edge jump of a native 2-block loop body directly to its enclosing `loop` (`br 0`). */
+function xaBeWasmEmitNloopBack(tm, h, fx, mc, acc) {
+  const r = xaBeWasmEdgeCopy(head(xaAirTermArgs(tm)), h, fx, mc, acc);
+  return cons(xaObjWasmBr(0n, head(r)), tail(r));
+}
+
+/** True when forward Wasm byte list `bs` contains contiguous 4-byte sequence `(b0 b1 b2 b3)`. */
+// local
+function xaBeWasmBytesHas4P(bs, b0, b1, b2, b3) {
+  if (((bs === null) ||
+    (tail(bs) === null) ||
+    (tail(tail(bs)) === null) ||
+    (tail(tail(tail(bs))) === null))) {
+    return null;
+  } else if ((al_equal(nth(0n, bs), b0) &&
+    al_equal(nth(1n, bs), b1) &&
+    al_equal(nth(2n, bs), b2) &&
+    al_equal(nth(3n, bs), b3))) {
+    return true;
+  } else {
+    return xaBeWasmBytesHas4P(tail(bs), b0, b1, b2, b3);
+  }
+}
+
+/** True when forward Wasm byte list `bs` contains contiguous 3-byte sequence `(b0 b1 b2)`. */
+// local
+function xaBeWasmBytesHas3P(bs, b0, b1, b2) {
+  if (((bs === null) || (tail(bs) === null) || (tail(tail(bs)) === null))) {
+    return null;
+  } else if ((al_equal(nth(0n, bs), b0) && al_equal(nth(1n, bs), b1) && al_equal(nth(2n, bs), b2))) {
+    return true;
+  } else {
+    return xaBeWasmBytesHas3P(tail(bs), b0, b1, b2);
+  }
+}
+
+/** Minimal `f32` `v.div` + `v.sqrt` AIR-L module verifying `f32x4.div` (231) and `f32x4.sqrt` (227) emission. */
+// local
+function xaBeWasmF32DivsqrtSrc() {
+  return ("(air-module wasm_f32_ds\n" + "  (func f32_ds ((d val ((kind f32-vec))) (a val ((kind f32-vec))) (b val ((kind f32-vec)))) -> (val)\n" + "    (attrs (effects read write) loop-opt)\n" + "    (block entry ((d val ((kind f32-vec))) (a val ((kind f32-vec))) (b val ((kind f32-vec))))\n" + "      (= (va (vec f32 4)) (v.load (type (vec f32 4)) a (i 11)))\n" + "      (= (vb (vec f32 4)) (v.load (type (vec f32 4)) b (i 11)))\n" + "      (= (vs (vec f32 4)) (v.sqrt va))\n" + "      (= (vr (vec f32 4)) (v.div vs vb))\n" + "      (v.store (type (vec f32 4)) d (i 11) vr)\n" + "      (ret d))))\n");
+}
+
+/** Minimal dual-width `lv-avx2` f64 add map fixture for `xa-be-wasm-w256-selftest`. */
+// local
+function xaBeWasmW256StSrc() {
+  return ("(air-module wasm_w256\n" + "  (func w256_add ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (b val ((kind f64-vec))) (n i64)) -> (val)\n" + "    (attrs (effects read write div sync) loop-opt)\n" + "    (block entry ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (b val ((kind f64-vec))) (n i64))\n" + "      (= (l4 i64) (l.sub n (i 4))) (= (l2 i64) (l.sub n (i 2))) (jump sel))\n" + "    (block sel () (attrs lv-avx2) (= (hx b1) (l.cpu.has (sym avx2-fma))) (br hx (h4 (i 0)) (h2 (i 0))))\n" + "    (block h4 ((i4 i64)) (attrs loop-header) (= (c4 b1) (l.le i4 l4)) (br c4 b4 vz))\n" + "    (block b4 () (= (s4 i64) (l.shl i4 (i 3))) (= (o4 i64) (l.add s4 (i 11)))\n" + "      (= (va (vec f64 4)) (v.load (type (vec f64 4)) a o4)) (= (vb (vec f64 4)) (v.load (type (vec f64 4)) b o4))\n" + "      (= (vr (vec f64 4)) (v.add va vb)) (v.store (type (vec f64 4)) d o4 vr) (= (n4 i64) (l.add i4 (i 4))) (jump h4 n4))\n" + "    (block vz () (v.zeroupper) (jump done i4))\n" + "    (block h2 ((i2 i64)) (attrs loop-header) (= (c2 b1) (l.le i2 l2)) (br c2 b2 (done i2)))\n" + "    (block b2 () (= (s2 i64) (l.shl i2 (i 3))) (= (o2 i64) (l.add s2 (i 11)))\n" + "      (= (va2 (vec f64 2)) (v.load (type (vec f64 2)) a o2)) (= (vb2 (vec f64 2)) (v.load (type (vec f64 2)) b o2))\n" + "      (= (vr2 (vec f64 2)) (v.add va2 vb2)) (v.store (type (vec f64 2)) d o2 vr2) (= (n2 i64) (l.add i2 (i 2))) (jump h2 n2))\n" + "    (block done ((ix i64)) (ret d))))\n");
+}
+
+/** Mismatched-exit `lv-avx2` fixture (`vz` exits to `done`, `h2` exits to `done2`): must fail closed to 128-bit strip. */
+// local
+function xaBeWasmW256BadSrc() {
+  return ("(air-module wasm_w256_bad\n" + "  (func w256_bad ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (n i64)) -> (val)\n" + "    (attrs (effects read write div sync) loop-opt)\n" + "    (block entry ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (n i64))\n" + "      (= (l4 i64) (l.sub n (i 4))) (= (l2 i64) (l.sub n (i 2))) (jump sel))\n" + "    (block sel () (attrs lv-avx2) (= (hx b1) (l.cpu.has (sym avx2-fma))) (br hx (h4 (i 0)) (h2 (i 0))))\n" + "    (block h4 ((i4 i64)) (attrs loop-header) (= (c4 b1) (l.le i4 l4)) (br c4 b4 vz))\n" + "    (block b4 () (= (s4 i64) (l.shl i4 (i 3))) (= (o4 i64) (l.add s4 (i 11)))\n" + "      (= (va (vec f64 4)) (v.load (type (vec f64 4)) a o4)) (v.store (type (vec f64 4)) d o4 va) (= (n4 i64) (l.add i4 (i 4))) (jump h4 n4))\n" + "    (block vz () (v.zeroupper) (jump done i4))\n" + "    (block h2 ((i2 i64)) (attrs loop-header) (= (c2 b1) (l.le i2 l2)) (br c2 b2 (done2 i2)))\n" + "    (block b2 () (= (s2 i64) (l.shl i2 (i 3))) (= (o2 i64) (l.add s2 (i 11)))\n" + "      (= (va2 (vec f64 2)) (v.load (type (vec f64 2)) a o2)) (v.store (type (vec f64 2)) d o2 va2) (= (n2 i64) (l.add i2 (i 2))) (jump h2 n2))\n" + "    (block done ((ix i64)) (ret d))\n" + "    (block done2 ((iy i64)) (ret a))))\n");
+}
+
+/** Unit self-test for Wasm32 2x128-bit SIMD128 legalization, `offset=16` fusion, fail-closed bad-exit, and f32 div/sqrt. */
+function xaBeWasmW256Selftest() {
+  const infos = mapPut(mapPut(mapPut(mapPut(new Map(), "rt_wasm_oob_trap", [0n]), "__wasm_chk16", [1n]), "__wasm_chk32", [2n]), "__wasm_chk32_off", [3n]);
+  const mc = mapPut(mapPut(new Map(), "nogc", new Map()), "fns", infos);
+  const pr = xaAirParseStr(xaBeWasmW256StSrc());
+  const fn0 = (al_truthy(head(pr)) ? head(xaAirModFuncs(tail(pr))) : null);
+  const fn1 = ((fn0 === null) ? null : xaBeWasmW256Fn(fn0, mc));
+  const rec = ((fn1 === null) ? null : head(xaBeWasmCompileFn(fn0, null, null, null, mc)));
+  const body = ((rec === null) ? null : reverse(nth(4n, rec)));
+  const hasLd16 = xaBeWasmBytesHas4P(body, 253n, 0n, 4n, 16n);
+  const hasSt16 = xaBeWasmBytesHas4P(body, 253n, 11n, 4n, 16n);
+  const hasNloop = xaBeWasmBytesHas3P(body, 12n, 0n, 11n);
+  const bpr = xaAirParseStr(xaBeWasmW256BadSrc());
+  const bfn0 = (al_truthy(head(bpr)) ? head(xaAirModFuncs(tail(bpr))) : null);
+  const bfn1 = ((bfn0 === null) ? null : xaBeWasmW256Fn(bfn0, mc));
+  const badOk = (
+    al_bool((!(bfn1 === null))) &&
+    (
+      al_bool((!al_truthy(xaAirOptLvAvx2P(bfn1)))) &&
+      al_bool(((xaAirFnBlkidx(bfn1).get("h4") ?? null) === null))
+    )
+  );
+  const dpr = xaAirParseStr(xaBeWasmF32DivsqrtSrc());
+  const dfn0 = (al_truthy(head(dpr)) ? head(xaAirModFuncs(tail(dpr))) : null);
+  const drec = ((dfn0 === null) ? null : head(xaBeWasmCompileFn(dfn0, null, null, null, mc)));
+  const dbody = ((drec === null) ? null : reverse(nth(4n, drec)));
+  const hasF32Sqrt = xaBeWasmBytesHas3P(dbody, 253n, 227n, 1n);
+  const hasF32Div = xaBeWasmBytesHas3P(dbody, 253n, 231n, 1n);
+  const ok = (
+    (!(fn1 === null))
+      ? (
+        (!al_truthy(xaAirOptLvAvx2P(fn1)))
+          ? (
+            al_truthy(hasLd16)
+              ? (
+                al_truthy(hasSt16)
+                  ? (
+                    al_truthy(hasNloop)
+                      ? (al_truthy(badOk) ? (al_truthy(hasF32Sqrt) ? hasF32Div : null) : null)
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  if (al_truthy(ok)) {
+    return true;
+  } else {
+    throw new Error(("wasm-w256 selftest: " + formatSexp(
+  [
+    sym("ld16"),
+    hasLd16,
+    sym("st16"),
+    hasSt16,
+    sym("nloop"),
+    hasNloop,
+    sym("bad"),
+    badOk,
+    sym("f32-sqrt"),
+    hasF32Sqrt,
+    sym("f32-div"),
+    hasF32Div
+  ]
+)));
+  }
+}
+
+/** CLI entry point for `xa-be-wasm-w256-selftest` (`--call xa-be-wasm-w256-selftest-cli`). */
+/** @caps !io */
+function xaBeWasmW256SelftestCli() {
+  xaBeWasmW256Selftest();
+  print("[PASS] wasm32 2x128 SIMD128 legalization, offset=16 fusion, native loop, bad-exit & f32 div/sqrt");
+  return 0n;
 }
 
