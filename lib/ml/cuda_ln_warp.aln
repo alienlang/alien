@@ -1248,11 +1248,11 @@
     (cat "{" (lr pfx b) ", " (lr pfx (fx+ b 1)) ", " (lr pfx (fx+ b 2)) ", " (lr pfx (fx+ b 3)) "}"))
 
   ;; Concatenates (gen i) for i in [0, n) in order.
-  (def- lfor ((n i64) (gen (fn (i64) (list str)))) -> (list str)
+  (def- (lfor !e) ((n i64) (gen (fn (i64) (list str) !e))) -> (list str) !e
     (lfor-acc (fx- n 1) gen nil))
 
   ;; Tail loop of lfor (from the last index down, prepending).
-  (def- lfor-acc ((i i64) (gen (fn (i64) (list str))) (acc (list str))) -> (list str)
+  (def- (lfor-acc !e) ((i i64) (gen (fn (i64) (list str) !e)) (acc (list str))) -> (list str) !e
     (if (fx< i 0) acc (lfor-acc (fx- i 1) gen (append (funcall gen i) acc))))
 
   ;; Lanes per row of the PTX LayerNorm.

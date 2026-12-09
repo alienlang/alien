@@ -483,6 +483,70 @@
                       (s/contains w-rev "\"rev\":1"))
                  "multi-target dev fanout delivers byte-identical AMBC to native + Web + Android on 1 save"))))))
 
+;; Verify a11y-lint catches let-bound style/label/bind bypasses and fails cleanly on bad CLI inputs.
+(def- a11y-lint-checks ((cli str) (app str) (out str)) -> i64 (!io !fs !exec)
+  (let* ((bad-src (cat "(struct State (n i64))\n"
+                       "(def init () -> State (make-State 0))\n"
+                       "(def update ((s State) (ev Event)) (cons s nil))\n"
+                       "(def view ((s State))\n"
+                       "  (let ((tiny (make-style 1536 400 0 536870911 0 536870911 0 0 0 0 0 0 0 -1 0 0 255))\n"
+                       "        (blank \"   \")\n"
+                       "        (tapb (vec (make-bind 2 1))))\n"
+                       "    (v-vstack 1 (default-style)\n"
+                       "      (vec (v-button 2 tiny blank 1)\n"
+                       "           (v-node 7 3 (vec (make-prop 100 \"not-a11y\")) tapb nil tiny nil)))))\n"))
+         (bad-path (cat out "/a11y_bad.aln"))
+         (_ (write-file bad-path bad-src))
+         (ok1 (sh/exec-cmd (list cli "a11y-lint" "--strict" app) ""))
+         (ok2 (sh/exec-cmd (list cli "a11y-lint" app "--strict") ""))
+         (miss (sh/exec-cmd (list cli "a11y-lint" (cat out "/missing_a11y.aln")) ""))
+         (dup (sh/exec-cmd (list cli "a11y-lint" "--strict" "--strict" app) ""))
+         (bad (sh/exec-cmd (list cli "a11y-lint" "--strict" bad-path) ""))
+         (pre (cat "(data Lb (NoLb) (Lb1 (lbl str)))\n(struct State (n i64))\n"
+                   "(def init () -> State (make-State 0))\n(def update ((s State) (ev Event)) (cons s nil))\n"))
+         (big "(make-style 1536 704 0 536870911 0 536870911 0 0 0 0 0 0 0 -1 0 0 255)")
+         (shadow-ok-path (cat out "/a11y_shadow_ok.aln"))
+         (_ (write-file shadow-ok-path
+                        (cat pre "(def view ((s State))\n  (let ((lbl \"\") (big " big "))\n"
+                             "    (v-vstack 1 (default-style) (vec (v-text 2 (default-style) lbl)\n"
+                             "      (match (if (= (State-n s) 0) (Lb1 \"Go\") (NoLb))\n"
+                             "        ((Lb1 lbl) (v-button 3 big lbl 1)) ((NoLb) (v-text 4 (default-style) \"-\")))))))\n")))
+         (shadow-bad-path (cat out "/a11y_shadow_bad.aln"))
+         (_ (write-file shadow-bad-path
+                        (cat pre "(def view ((s State))\n"
+                             "  (let* ((a \"   \") (b a) (a \"Visible\") (tiny (make-style 1536 400 0 536870911 0 536870911"
+                             " 0 0 0 0 0 0 0 -1 0 0 255)) (st tiny) (tiny " big "))\n"
+                             "    (v-vstack 1 (default-style) (vec (v-text 2 (default-style) a) (v-button 3 " big " b 1)"
+                             " (v-button 4 st \"Go\" 2) (v-button 5 tiny \"Ok\" 3)))))\n")))
+         (sok (sh/exec-cmd (list cli "a11y-lint" "--strict" shadow-ok-path) ""))
+         (sbad (sh/exec-cmd (list cli "a11y-lint" "--strict" shadow-bad-path) ""))
+         (unr-path (cat out "/a11y_unreadable.aln"))
+         (_ (write-file unr-path bad-src))
+         (uid-r (sh/exec-cmd (list "id" "-u") ""))
+         (is-root (and (= (at uid-r 0) 0) (equal (s/trim (at uid-r 1)) "0")))
+         (_ (if is-root nil (sh/exec-cmd (list "chmod" "000" unr-path) "")))
+         (unr (if is-root nil (sh/exec-cmd (list cli "a11y-lint" unr-path) "")))
+         (_ (if is-root nil (sh/exec-cmd (list "chmod" "644" unr-path) ""))))
+    (+ (result "a11y-lint --strict clean counter (leading flag)" ok1 (= (at ok1 0) 0))
+       (result "a11y-lint --strict clean counter (trailing flag)" ok2 (= (at ok2 0) 0))
+       (result "a11y-lint missing and unreadable files fail cleanly with exit 1" (if is-root miss unr)
+               (and (= (at miss 0) 1) (s/contains (at miss 2) "not a regular file")
+                    (or is-root
+                        (and (= (at unr 0) 1) (s/contains (at unr 2) "cannot read file")
+                             (not (s/contains (at unr 2) "LispError"))))))
+       (result "a11y-lint duplicate --strict exits 2" dup (= (at dup 0) 2))
+       (result "a11y-lint catches let-bound tiny style, blank label & tappable image" bad
+               (and (= (at bad 0) 1)
+                    (s/contains (at bad 1) "4 finding(s)")
+                    (s/contains (at bad 1) "missing non-empty text or a11y label")
+                    (s/contains (at bad 1) "tappable image VNode kind=7 missing non-empty a11y label")
+                    (s/contains (at bad 1) "tap target height 400 q4")))
+       (result "a11y-lint: a match binder shadowing a blank let label is not flagged" sok (= (at sok 0) 0))
+       (result "a11y-lint resolves let* values at their binding site (blank alias, undersized alias)" sbad
+               (and (= (at sbad 0) 1) (s/contains (at sbad 1) "2 finding(s)")
+                    (s/contains (at sbad 1) "missing non-empty text or a11y label")
+                    (s/contains (at sbad 1) "tap target height 400 q4"))))))
+
 ;; Verify the quick subcommand executes the actual smoke and differential replay.
 (def- smoke ((cli str) (out str)) -> i64 (!io !exec)
   (let ((r (sh/exec-cmd (list cli "test" "--quick" "--out" out) "")))
@@ -546,6 +610,7 @@
       (let* ((b (bytecode cli app product)) (c (native-builds cli app product))
              (wa (release-wasm-a11y-check cli app product))
              (dbr (doctor-bench-replay-check cli app product)) (k (apk cli app product))
+             (a (a11y-lint-checks cli app out))
              (j (if (null cc) (android-push-client-check out nil timeout) 0))
              (w (web-diag-hud-check))
              (d (if (null cc) (progn (print "[SKIP] CLI dev and smoke: cc not found") 0)
@@ -553,7 +618,7 @@
                      (if (= b 0) (external-reload cli app out (cat product "/reference.ambc") cc timeout) 1)
                      (multitarget-fanout cli app out timeout)
                      (smoke cli (cat out "/smoke"))))))
-        (if (= (+ b c wa dbr k j w d) 0) 0 1)))))
+        (if (= (+ b c wa dbr k a j w d) 0) 0 1)))))
 
 ;; Accept an optional caller-owned scratch directory and bound live subprocesses.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
