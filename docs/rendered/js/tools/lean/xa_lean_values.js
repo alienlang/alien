@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 186 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 187 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1590,9 +1590,14 @@ function xalBuiltinTernary(op) {
     }
     default:
     {
-      return null;
+      return xalBytesBuiltinTernary(op);
     }
   }
+}
+
+/** Maps 4-argument pure Alien builtins to their corresponding Lean `AVal` prelude function names. */
+function xalBuiltinQuaternary(op) {
+  return xalBytesBuiltinQuaternary(op);
 }
 
 /** Emits deduplicated in-scope bound variable values so distinct closures carry distinct captured environments. */
@@ -1833,6 +1838,8 @@ function xalEmitExprCall(hd, args, nf, intVars, tenv, bvars) {
     return ("(" + xalBuiltinBinary(hd) + " " + xalEmitExpr(nth(0n, args), nf, intVars, tenv, bvars) + " " + xalEmitExpr(nth(1n, args), nf, intVars, tenv, bvars) + ")");
   } else if (((!(xalBuiltinTernary(hd) === null)) && (xalProperListLen(args) === 3n))) {
     return ("(" + xalBuiltinTernary(hd) + " " + xalEmitExpr(nth(0n, args), nf, intVars, tenv, bvars) + " " + xalEmitExpr(nth(1n, args), nf, intVars, tenv, bvars) + " " + xalEmitExpr(nth(2n, args), nf, intVars, tenv, bvars) + ")");
+  } else if (((!(xalBuiltinQuaternary(hd) === null)) && (xalProperListLen(args) === 4n))) {
+    return ("(" + xalBuiltinQuaternary(hd) + " " + xalEmitExpr(nth(0n, args), nf, intVars, tenv, bvars) + " " + xalEmitExpr(nth(1n, args), nf, intVars, tenv, bvars) + " " + xalEmitExpr(nth(2n, args), nf, intVars, tenv, bvars) + " " + xalEmitExpr(nth(3n, args), nf, intVars, tenv, bvars) + ")");
   } else if (al_truthy((() => {
     const vmap = xalTenvVmap(tenv);
     return (

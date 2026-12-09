@@ -1712,10 +1712,16 @@ private func xaAirRtW1dAeadCcBuiltins() -> Any? {
             ],
             ["store", "i64", "ctx", 64, "isdec"],
             ["store", "i64", "ctx", 72, ["ptr->i64", "otk"]],
-            ["store", "i64", "ctx", 80, ["call", "rt_w1d_aead_hw_flags"]],
             [
                 "let",
-                [["rc", "i64", ["call", "rt_aead_chacha20_avx2", ["ptr->i64", "ctx"]]]],
+                [["fl", "i64", ["call", "rt_w1d_aead_hw_flags"]], ["rc", "i64", -1]],
+                ["store", "i64", "ctx", 80, "fl"],
+                [
+                    "if",
+                    ["!=", ["and", "fl", 16], 0],
+                    ["set!", "rc", ["call", "rt_aead_chacha20_avx512", ["ptr->i64", "ctx"]]]
+                ],
+                ["if", ["<", "rc", 0], ["set!", "rc", ["call", "rt_aead_chacha20_avx2", ["ptr->i64", "ctx"]]]],
                 ["store", "i64", "otk", 0, 0],
                 ["store", "i64", "otk", 8, 0],
                 ["store", "i64", "otk", 16, 0],
@@ -4558,10 +4564,27 @@ private func xaAirRtW1dSha512Drivers() -> Any? {
             ["attrs", "noguard"],
             [
                 "let",
-                [["kp", "ptr", ["i64->ptr", ["val->i64", ["data", "rt_d_sha512_k"]]]], ["i", "i64", 0]],
+                [
+                    ["kp", "ptr", ["i64->ptr", ["val->i64", ["data", "rt_d_sha512_k"]]]],
+                    ["fl", "i64", ["call", "rt_w1d_sha512_hw_flags"]],
+                    ["i", "i64", 0]
+                ],
                 [
                     "if",
-                    ["and", [">", "n", 0], ["!=", ["and", ["call", "rt_w1d_sha512_hw_flags"], 2], 0]],
+                    ["and", [">", "n", 0], ["!=", ["and", "fl", 4], 0]],
+                    [
+                        "if",
+                        [
+                            "==",
+                            ["call", "rt_sha512_blocks_avx512", ["ptr->i64", "st"], "blk", "n", ["ptr->i64", "kp"]],
+                            1
+                        ],
+                        ["set!", "i", "n"]
+                    ]
+                ],
+                [
+                    "if",
+                    ["and", ["<", "i", "n"], ["!=", ["and", "fl", 2], 0]],
                     [
                         "if",
                         ["==", ["call", "rt_sha512_blocks_hw", ["ptr->i64", "st"], "blk", "n", ["ptr->i64", "kp"]], 1],
@@ -7448,486 +7471,492 @@ func xaAirRtW1dEccRoutines() -> Any? {
     )
 }
 
-/// Portable stubs for the 21 x86-64 HW leaf labels on targets without hand-written leaves (Apple, WASM, Windows).
+/// Portable stubs for the 24 x86-64 HW leaf labels on targets without hand-written leaves (Apple, WASM, Windows).
 func xaAirRtW1dAeadNonx64Stubs() -> Any? {
-    return [
+    return xaAppendFast(
+        xaAirRtW1dSimdX64Stubs(),
         [
-            "routine",
-            "rt_sha512_hw_probe",
-            [["dummy", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 1]
-        ],
-        [
-            "routine",
-            "rt_sha512_blocks_hw",
-            [["st", "i64"], ["blk", "i64"], ["n", "i64"], ["kp", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_aead_hw_probe",
-            [["dummy", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 1]
-        ],
-        [
-            "routine",
-            "rt_aead_aes128_ecb_hw",
-            [["ctx", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_aead_aes128_gcm_hw",
-            [["ctx", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_aead_aes256_gcm_hw",
-            [["ctx", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_aead_chacha20_avx2",
-            [["ctx", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_pqc_hw_probe",
-            [["dummy", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 1]
-        ],
-        [
-            "routine",
-            "rt_keccak4x_hw",
-            [["stp", "i64"], ["rcp", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_keccak1x_hw",
-            [["stp", "i64"], ["rcp", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_ntt_avx2",
-            [["vp", "i64"], ["mode", "i64"], ["zt", "i64"], ["aux", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_pqmul_avx2",
-            [["dp", "i64"], ["ap", "i64"], ["bp", "i64"], ["ctl", "i64"], ["asb", "i64"], ["zt", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_ecc_hw_probe",
-            [["dummy", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 1]
-        ],
-        [
-            "routine",
-            "rt_fe25519_mul_hw",
-            [["dp", "i64"], ["ap", "i64"], ["bp", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_fe25519_sq_hw",
-            [["dp", "i64"], ["ap", "i64"], ["n", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_p256_mont_mul_hw",
-            [["dp", "i64"], ["ap", "i64"], ["bp", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_p256_mont_sq_hw",
-            [["dp", "i64"], ["ap", "i64"], ["n", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_fe25519_add_hw",
-            [["dp", "i64"], ["ap", "i64"], ["bp", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_fe25519_sub_hw",
-            [["dp", "i64"], ["ap", "i64"], ["bp", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_p256_add_hw",
-            [["dp", "i64"], ["ap", "i64"], ["bp", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_p256_sub_hw",
-            [["dp", "i64"], ["ap", "i64"], ["bp", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_p256_dbl_hw",
-            [["pp", "i64"], ["cnt", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_p256_madd_hw",
-            [["pp", "i64"], ["qp", "i64"], ["neg", "i64"], ["rp", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_fe25519_ed_dbl_hw",
-            [["pp", "i64"], ["cnt", "i64"], ["wt", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_fe25519_ed_add_hw",
-            [["pp", "i64"], ["qp", "i64"], ["neg", "i64"], ["fl", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_ecc_lookup_hw",
-            [["dp", "i64"], ["tp", "i64"], ["c", "i64"], ["e", "i64"], ["k", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
+            [
+                "routine",
+                "rt_sha512_hw_probe",
+                [["dummy", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 1]
+            ],
+            [
+                "routine",
+                "rt_sha512_blocks_hw",
+                [["st", "i64"], ["blk", "i64"], ["n", "i64"], ["kp", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_aead_hw_probe",
+                [["dummy", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 1]
+            ],
+            [
+                "routine",
+                "rt_aead_aes128_ecb_hw",
+                [["ctx", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_aead_aes128_gcm_hw",
+                [["ctx", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_aead_aes256_gcm_hw",
+                [["ctx", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_aead_chacha20_avx2",
+                [["ctx", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_pqc_hw_probe",
+                [["dummy", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 1]
+            ],
+            [
+                "routine",
+                "rt_keccak4x_hw",
+                [["stp", "i64"], ["rcp", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_keccak1x_hw",
+                [["stp", "i64"], ["rcp", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_ntt_avx2",
+                [["vp", "i64"], ["mode", "i64"], ["zt", "i64"], ["aux", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_pqmul_avx2",
+                [["dp", "i64"], ["ap", "i64"], ["bp", "i64"], ["ctl", "i64"], ["asb", "i64"], ["zt", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_ecc_hw_probe",
+                [["dummy", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 1]
+            ],
+            [
+                "routine",
+                "rt_fe25519_mul_hw",
+                [["dp", "i64"], ["ap", "i64"], ["bp", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_fe25519_sq_hw",
+                [["dp", "i64"], ["ap", "i64"], ["n", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_p256_mont_mul_hw",
+                [["dp", "i64"], ["ap", "i64"], ["bp", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_p256_mont_sq_hw",
+                [["dp", "i64"], ["ap", "i64"], ["n", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_fe25519_add_hw",
+                [["dp", "i64"], ["ap", "i64"], ["bp", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_fe25519_sub_hw",
+                [["dp", "i64"], ["ap", "i64"], ["bp", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_p256_add_hw",
+                [["dp", "i64"], ["ap", "i64"], ["bp", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_p256_sub_hw",
+                [["dp", "i64"], ["ap", "i64"], ["bp", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_p256_dbl_hw",
+                [["pp", "i64"], ["cnt", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_p256_madd_hw",
+                [["pp", "i64"], ["qp", "i64"], ["neg", "i64"], ["rp", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_fe25519_ed_dbl_hw",
+                [["pp", "i64"], ["cnt", "i64"], ["wt", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_fe25519_ed_add_hw",
+                [["pp", "i64"], ["qp", "i64"], ["neg", "i64"], ["fl", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_ecc_lookup_hw",
+                [["dp", "i64"], ["tp", "i64"], ["c", "i64"], ["e", "i64"], ["k", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ]
         ]
-    ]
+    )
 }
 
 /// Linux AArch64 HW leaf stubs: the `a64-aead-hw` attribute makes the AArch64 backend replace each body with the
 /// hand-written AESE/AESMC + PMULL/PMULL2, NEON ChaCha20 or SHA512H leaf from `xa_comp_aead_a64.aln` (tree-shaken
 /// with the builtins that call them).
 func xaAirRtW1dAeadA64Stubs() -> Any? {
-    return [
+    return xaAppendFast(
+        xaAirRtW1dSimdX64Stubs(),
         [
-            "routine",
-            "rt_sha512_hw_probe",
-            [["dummy", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard", "noinline", "a64-aead-hw"],
-            ["ret", 1]
-        ],
-        [
-            "routine",
-            "rt_sha512_blocks_hw",
-            [["st", "i64"], ["blk", "i64"], ["n", "i64"], ["kp", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard", "noinline", "a64-aead-hw"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_aead_hw_probe",
-            [["dummy", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard", "noinline", "a64-aead-hw"],
-            ["ret", 1]
-        ],
-        [
-            "routine",
-            "rt_aead_aes128_ecb_hw",
-            [["ctx", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard", "noinline", "a64-aead-hw"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_aead_aes128_gcm_hw",
-            [["ctx", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard", "noinline", "a64-aead-hw"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_aead_aes256_gcm_hw",
-            [["ctx", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard", "noinline", "a64-aead-hw"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_aead_chacha20_avx2",
-            [["ctx", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard", "noinline", "a64-aead-hw"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_pqc_hw_probe",
-            [["dummy", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard", "noinline", "a64-aead-hw"],
-            ["ret", 1]
-        ],
-        [
-            "routine",
-            "rt_keccak4x_hw",
-            [["stp", "i64"], ["rcp", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_keccak1x_hw",
-            [["stp", "i64"], ["rcp", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard", "noinline", "a64-aead-hw"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_ntt_avx2",
-            [["vp", "i64"], ["mode", "i64"], ["zt", "i64"], ["aux", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard", "noinline", "a64-aead-hw"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_pqmul_avx2",
-            [["dp", "i64"], ["ap", "i64"], ["bp", "i64"], ["ctl", "i64"], ["asb", "i64"], ["zt", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard", "noinline", "a64-aead-hw"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_ecc_hw_probe",
-            [["dummy", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 1]
-        ],
-        [
-            "routine",
-            "rt_fe25519_mul_hw",
-            [["dp", "i64"], ["ap", "i64"], ["bp", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_fe25519_sq_hw",
-            [["dp", "i64"], ["ap", "i64"], ["n", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_p256_mont_mul_hw",
-            [["dp", "i64"], ["ap", "i64"], ["bp", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_p256_mont_sq_hw",
-            [["dp", "i64"], ["ap", "i64"], ["n", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_fe25519_add_hw",
-            [["dp", "i64"], ["ap", "i64"], ["bp", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_fe25519_sub_hw",
-            [["dp", "i64"], ["ap", "i64"], ["bp", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_p256_add_hw",
-            [["dp", "i64"], ["ap", "i64"], ["bp", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_p256_sub_hw",
-            [["dp", "i64"], ["ap", "i64"], ["bp", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_p256_dbl_hw",
-            [["pp", "i64"], ["cnt", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_p256_madd_hw",
-            [["pp", "i64"], ["qp", "i64"], ["neg", "i64"], ["rp", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_fe25519_ed_dbl_hw",
-            [["pp", "i64"], ["cnt", "i64"], ["wt", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_fe25519_ed_add_hw",
-            [["pp", "i64"], ["qp", "i64"], ["neg", "i64"], ["fl", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
-        ],
-        [
-            "routine",
-            "rt_ecc_lookup_hw",
-            [["dp", "i64"], ["tp", "i64"], ["c", "i64"], ["e", "i64"], ["k", "i64"]],
-            "->",
-            ["i64"],
-            ["attrs", "noguard"],
-            ["ret", 0]
+            [
+                "routine",
+                "rt_sha512_hw_probe",
+                [["dummy", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard", "noinline", "a64-aead-hw"],
+                ["ret", 1]
+            ],
+            [
+                "routine",
+                "rt_sha512_blocks_hw",
+                [["st", "i64"], ["blk", "i64"], ["n", "i64"], ["kp", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard", "noinline", "a64-aead-hw"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_aead_hw_probe",
+                [["dummy", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard", "noinline", "a64-aead-hw"],
+                ["ret", 1]
+            ],
+            [
+                "routine",
+                "rt_aead_aes128_ecb_hw",
+                [["ctx", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard", "noinline", "a64-aead-hw"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_aead_aes128_gcm_hw",
+                [["ctx", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard", "noinline", "a64-aead-hw"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_aead_aes256_gcm_hw",
+                [["ctx", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard", "noinline", "a64-aead-hw"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_aead_chacha20_avx2",
+                [["ctx", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard", "noinline", "a64-aead-hw"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_pqc_hw_probe",
+                [["dummy", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard", "noinline", "a64-aead-hw"],
+                ["ret", 1]
+            ],
+            [
+                "routine",
+                "rt_keccak4x_hw",
+                [["stp", "i64"], ["rcp", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_keccak1x_hw",
+                [["stp", "i64"], ["rcp", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard", "noinline", "a64-aead-hw"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_ntt_avx2",
+                [["vp", "i64"], ["mode", "i64"], ["zt", "i64"], ["aux", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard", "noinline", "a64-aead-hw"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_pqmul_avx2",
+                [["dp", "i64"], ["ap", "i64"], ["bp", "i64"], ["ctl", "i64"], ["asb", "i64"], ["zt", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard", "noinline", "a64-aead-hw"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_ecc_hw_probe",
+                [["dummy", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 1]
+            ],
+            [
+                "routine",
+                "rt_fe25519_mul_hw",
+                [["dp", "i64"], ["ap", "i64"], ["bp", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_fe25519_sq_hw",
+                [["dp", "i64"], ["ap", "i64"], ["n", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_p256_mont_mul_hw",
+                [["dp", "i64"], ["ap", "i64"], ["bp", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_p256_mont_sq_hw",
+                [["dp", "i64"], ["ap", "i64"], ["n", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_fe25519_add_hw",
+                [["dp", "i64"], ["ap", "i64"], ["bp", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_fe25519_sub_hw",
+                [["dp", "i64"], ["ap", "i64"], ["bp", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_p256_add_hw",
+                [["dp", "i64"], ["ap", "i64"], ["bp", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_p256_sub_hw",
+                [["dp", "i64"], ["ap", "i64"], ["bp", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_p256_dbl_hw",
+                [["pp", "i64"], ["cnt", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_p256_madd_hw",
+                [["pp", "i64"], ["qp", "i64"], ["neg", "i64"], ["rp", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_fe25519_ed_dbl_hw",
+                [["pp", "i64"], ["cnt", "i64"], ["wt", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_fe25519_ed_add_hw",
+                [["pp", "i64"], ["qp", "i64"], ["neg", "i64"], ["fl", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ],
+            [
+                "routine",
+                "rt_ecc_lookup_hw",
+                [["dp", "i64"], ["tp", "i64"], ["c", "i64"], ["e", "i64"], ["k", "i64"]],
+                "->",
+                ["i64"],
+                ["attrs", "noguard"],
+                ["ret", 0]
+            ]
         ]
-    ]
+    )
 }
 
 /// Complete AEAD routine list merged into `xa-air-rt-w1d-routines`.

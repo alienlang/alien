@@ -269,7 +269,12 @@
          ((and security (entropy-name-p n) (clock-p body nil)) (cat n ": clock-rng"))
          (t (scan-forms p n body security jose (make-aliases nil nil))))))
     ((member (car x) '(module import export struct data))
-     (if (eq (car x) 'module) (scan-forms p fnm (cdr (cdr x)) security jose aliases) nil))
+     (cond
+       ((eq (car x) 'module) (scan-forms p fnm (cdr (cdr x)) security jose aliases))
+       ((and (eq (car x) 'import) (s/starts-with p "lib/") (not (equal p "lib/crypto_slhdsa.aln"))
+             (equal (name (arg x 1)) "crypto_slhdsa_internal"))
+        "slhdsa-internal-import")
+       (t nil)))
     ((member (car x) '(let let*))
      (scan-let p fnm (arg x 1) (cdr (cdr x)) security jose aliases aliases (eq (car x) 'let*)))
     (t (let ((r (form-rule p fnm x security aliases)))
@@ -377,6 +382,11 @@
                 "shutdown-route: non-ct-compare (equal)")
          (equal (scan tls "(def acr-tls-connect-opts (opts) (get-or opts 'insecure-skip-verify \"true\"))") "tls-default")
          (equal (scan "lib/crypto_hash.aln" "(def leak () -> str !fs-ro (read-file path))") "pure-module-effect")
+         (equal (scan "lib/crypto_slhdsa_hash.aln" "(def leak () -> str !io (print \"x\"))") "pure-module-effect")
+         (equal (scan "lib/crypto_slhdsa_internal.aln" "(def leak () -> str !ffi (ffi-zeroize! 0 0))") "pure-module-effect")
+         (equal (scan "lib/crypto_slhdsa.aln" "(def leak () -> str !fs-ro (read-file path))") "pure-module-effect")
+         (equal (scan "lib/web/auth.aln" "(import crypto_slhdsa_internal :as bad)") "slhdsa-internal-import")
+         (null (scan "lib/crypto_slhdsa.aln" "(import crypto_slhdsa_internal :as core)"))
          (equal (scan auth "(let* ((a (hmac-sha256 secret msg)) (b (trim-ows a))) (= b got))") "<top>: non-ct-compare (=)")
          (equal (scan auth "(let* ((a (hmac-sha256 secret msg)) (ok (= a got))) ok)") "<top>: non-ct-compare (=)")
          (equal (scan auth "(let (((salt str) (hex (sys-wall-seconds)))) salt)") "<top>: clock-rng (salt)")
@@ -411,6 +421,7 @@
 ;; Discover the pure crypto family automatically; SecretBuf adapters intentionally need capabilities.
 (def- pure-module-p ((p str)) -> bool
   (and (not (equal p "lib/crypto_secret.aln"))
+       (not (equal p "lib/crypto_slhdsa_secret.aln"))
        (or (member p '("lib/ct.aln" "lib/crypto.aln" "lib/asn1.aln" "lib/argon2.aln" "lib/noise.aln" "lib/age.aln"
                        "lib/webauth.aln" "lib/x509.aln" "lib/pem.aln" "lib/bech32.aln"))
            (s/starts-with p "lib/crypto_") (s/starts-with p "lib/x509_")
