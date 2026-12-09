@@ -8,12 +8,18 @@ PATH="$PWD/build:$PATH" ./bench/automata/run.aln --cpu 2 --rounds 3
 
 Choose an allowed, idle logical CPU, preferably with an idle SMT sibling. The runner records compiler/runtime versions, `uptime` before and after, every sample, and each arm's median and range in nanoseconds. It rotates arm order between rounds and pins each sample's entire process tree to the chosen CPU. Use a quiet machine for performance comparisons. `TMPDIR` controls where each run creates its private scratch directory.
 
-| ID | Timed workload | Data |
-| --- | --- | --- |
-| `sa` | SA-IS and Kasai LCP construction | 1 MiB of deterministic text over 16 byte values; hashes every suffix offset and LCP |
-| `fm` | FM backward-search counts | 50,000 eight-byte queries over the same 1 MiB; hashes each count |
-| `ac` | Aho-Corasick overlapping scan | 2,000 eight-byte patterns over a 2 MiB corpus; hashes each `(start, end, id)` |
-| `fst` | Exact Levenshtein radius-two queries | 5,000 eight-byte queries over 50,000 sorted eight-byte keys; hashes hit IDs and exact distances, delimited by query |
+- **`sa`:**
+  - **Timed workload:** SA-IS and Kasai LCP construction
+  - **Data:** 1 MiB of deterministic text over 16 byte values; hashes every suffix offset and LCP
+- **`fm`:**
+  - **Timed workload:** FM backward-search counts
+  - **Data:** 50,000 eight-byte queries over the same 1 MiB; hashes each count
+- **`ac`:**
+  - **Timed workload:** Aho-Corasick overlapping scan
+  - **Data:** 2,000 eight-byte patterns over a 2 MiB corpus; hashes each `(start, end, id)`
+- **`fst`:**
+  - **Timed workload:** Exact Levenshtein radius-two queries
+  - **Data:** 5,000 eight-byte queries over 50,000 sorted eight-byte keys; hashes hit IDs and exact distances, delimited by query
 
 All five arms consume identical fixture files. Input I/O and index builds for `fm`, `ac` and `fst` are outside the timed regions, as are the output digests for `sa` and `ac`. This is an application-level comparison, not a line-for-line port: for example, the reference FM arms use 32-row occurrence masks, and Python's fuzzy search uses a positional three-chunk filter followed by exact distance checks. Alien uses its general-purpose library APIs, which also accept arbitrary bytes and variable-length keys and patterns.
 

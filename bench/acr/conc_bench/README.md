@@ -34,14 +34,30 @@ All six implementations build and run with **zero external packages** (language 
 
 ## Workloads & Verified Checksums
 
-| Workload | Parameters | Verified Checksum | Primary Metric |
-| --- | --- | ---: | --- |
-| `pingpong` | `100,000` rounds (`200,000` hops), 2 actors | `100000` | `ns/hop` (wall `ms`) |
-| `ring` | `N=1,000` actors, `M=100` revolutions (`100,000` hops) | `100000` | `ns/hop` (wall `ms`) |
-| `fanout` | `N=50,000` live at barrier (`N=1,000` C/Rust OS-limit), sum `1..N` | `1250025000` / `500500` | wall `ms` & `VmHWM` (`KB/actor`) |
-| `churn` | `N=10,000` spawn + `(3*id+7)` reply + exit, `batch=64` | `150055000` | `us/actor` (wall `ms`) |
-| `http_ka` | `64` clients x `200` keep-alive reqs = `12,800` reqs | `39129600` | `req/sec`, `p50_us`, `p99_us` |
-| `http_ka_varied` | as `http_ka`, each request with a unique `X-Request-Id` | `39129600` | `req/sec`, `p50_us`, `p99_us` |
+- **`pingpong`:**
+  - **Parameters:** `100,000` rounds (`200,000` hops), 2 actors
+  - **Verified Checksum:** `100000`
+  - **Primary Metric:** `ns/hop` (wall `ms`)
+- **`ring`:**
+  - **Parameters:** `N=1,000` actors, `M=100` revolutions (`100,000` hops)
+  - **Verified Checksum:** `100000`
+  - **Primary Metric:** `ns/hop` (wall `ms`)
+- **`fanout`:**
+  - **Parameters:** `N=50,000` live at barrier (`N=1,000` C/Rust OS-limit), sum `1..N`
+  - **Verified Checksum:** `1250025000` / `500500`
+  - **Primary Metric:** wall `ms` & `VmHWM` (`KB/actor`)
+- **`churn`:**
+  - **Parameters:** `N=10,000` spawn + `(3*id+7)` reply + exit, `batch=64`
+  - **Verified Checksum:** `150055000`
+  - **Primary Metric:** `us/actor` (wall `ms`)
+- **`http_ka`:**
+  - **Parameters:** `64` clients x `200` keep-alive reqs = `12,800` reqs
+  - **Verified Checksum:** `39129600`
+  - **Primary Metric:** `req/sec`, `p50_us`, `p99_us`
+- **`http_ka_varied`:**
+  - **Parameters:** as `http_ka`, each request with a unique `X-Request-Id`
+  - **Verified Checksum:** `39129600`
+  - **Primary Metric:** `req/sec`, `p50_us`, `p99_us`
 
 ## Current results (median of 5, `W=4`, `6c67009c2`)
 
@@ -54,14 +70,54 @@ Linux x86-64, AMD EPYC Genoa, 192 logical CPUs (quiet window). The runner used n
 <details>
 <summary>Six-language medians (`6c67009c2`, 192-CPU Genoa)</summary>
 
-| Workload | Metric | Alien ACR | Go (`go1.27.3`) | Erlang (`OTP-26`) | Node.js (`v24.19.0`) | C (`pthreads`/`epoll`) | Rust (`std`) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pingpong` | ns/hop (wall ms) | **70.70** (14.14) | 161.79 (32.36) | 373.16 (74.63) | 155.55 (31.11) | 5,879.11 (1,175.82) | 6,476.72 (1,295.34) |
-| `ring` | ns/hop (wall ms) | **117.67** (11.76) | 189.88 (18.99) | 583.43 (58.34) | 264.87 (26.49) | 13,873.02 (1,387.30) | 14,110.02 (1,411.00) |
-| `fanout` | wall ms / VmHWM KiB (KiB/actor) | **91.70** / 46,080 (0.92) | 114.08 / 138,336 (2.77) | 246.67 / 197,296 (3.95) | 101.37 / 180,468 (3.61) | 39.04 / 3,072 (3.07), N=1k | 52.65 / 6,172 (6.17), N=1k |
-| `churn` | µs/actor (wall ms) | **0.46** (4.64) | 0.92 (9.22) | 3.43 (34.30) | 0.54 (5.38) | 23.27 (232.68) | 22.80 (227.99) |
-| `http_ka` | req/s (p50 / p99 µs) | **667,584.4** (86.2 / 207.9) | 206,971.3 (232.3 / 1,154.9) | 233,790.2 (255.5 / 480.2) | 139,238.2 (283.0 / 1,613.5) | 665,126.0 (73.6 / 192.3) | 542,062.4 (61.9 / 219.1) |
-| `http_ka_varied` | req/s (p50 / p99 µs) | 597,943.4 (92.1 / 229.3) | 202,712.0 (235.7 / 1,087.9) | 221,333.4 (264.4 / 484.0) | 128,834.0 (316.1 / 2,020.2) | **629,409.0** (74.9 / 208.1) | 594,119.0 (63.4 / 280.3) |
+- **`pingpong`:**
+  - **Metric:** ns/hop (wall ms)
+  - **Alien ACR:** **70.70** (14.14)
+  - **Go (`go1.27.3`):** 161.79 (32.36)
+  - **Erlang (`OTP-26`):** 373.16 (74.63)
+  - **Node.js (`v24.19.0`):** 155.55 (31.11)
+  - **C (`pthreads`/`epoll`):** 5,879.11 (1,175.82)
+  - **Rust (`std`):** 6,476.72 (1,295.34)
+- **`ring`:**
+  - **Metric:** ns/hop (wall ms)
+  - **Alien ACR:** **117.67** (11.76)
+  - **Go (`go1.27.3`):** 189.88 (18.99)
+  - **Erlang (`OTP-26`):** 583.43 (58.34)
+  - **Node.js (`v24.19.0`):** 264.87 (26.49)
+  - **C (`pthreads`/`epoll`):** 13,873.02 (1,387.30)
+  - **Rust (`std`):** 14,110.02 (1,411.00)
+- **`fanout`:**
+  - **Metric:** wall ms / VmHWM KiB (KiB/actor)
+  - **Alien ACR:** **91.70** / 46,080 (0.92)
+  - **Go (`go1.27.3`):** 114.08 / 138,336 (2.77)
+  - **Erlang (`OTP-26`):** 246.67 / 197,296 (3.95)
+  - **Node.js (`v24.19.0`):** 101.37 / 180,468 (3.61)
+  - **C (`pthreads`/`epoll`):** 39.04 / 3,072 (3.07), N=1k
+  - **Rust (`std`):** 52.65 / 6,172 (6.17), N=1k
+- **`churn`:**
+  - **Metric:** µs/actor (wall ms)
+  - **Alien ACR:** **0.46** (4.64)
+  - **Go (`go1.27.3`):** 0.92 (9.22)
+  - **Erlang (`OTP-26`):** 3.43 (34.30)
+  - **Node.js (`v24.19.0`):** 0.54 (5.38)
+  - **C (`pthreads`/`epoll`):** 23.27 (232.68)
+  - **Rust (`std`):** 22.80 (227.99)
+- **`http_ka`:**
+  - **Metric:** req/s (p50 / p99 µs)
+  - **Alien ACR:** **667,584.4** (86.2 / 207.9)
+  - **Go (`go1.27.3`):** 206,971.3 (232.3 / 1,154.9)
+  - **Erlang (`OTP-26`):** 233,790.2 (255.5 / 480.2)
+  - **Node.js (`v24.19.0`):** 139,238.2 (283.0 / 1,613.5)
+  - **C (`pthreads`/`epoll`):** 665,126.0 (73.6 / 192.3)
+  - **Rust (`std`):** 542,062.4 (61.9 / 219.1)
+- **`http_ka_varied`:**
+  - **Metric:** req/s (p50 / p99 µs)
+  - **Alien ACR:** 597,943.4 (92.1 / 229.3)
+  - **Go (`go1.27.3`):** 202,712.0 (235.7 / 1,087.9)
+  - **Erlang (`OTP-26`):** 221,333.4 (264.4 / 484.0)
+  - **Node.js (`v24.19.0`):** 128,834.0 (316.1 / 2,020.2)
+  - **C (`pthreads`/`epoll`):** **629,409.0** (74.9 / 208.1)
+  - **Rust (`std`):** 594,119.0 (63.4 / 280.3)
 
 </details>
 
@@ -72,16 +128,38 @@ The baseline is the [published Wave 11 `b429e9642` scorecard](https://github.com
 <details>
 <summary>Wave 11 and Wave 12F comparison</summary>
 
-| Metric | Wave 11 (`b429e9642`) | Wave 12F (`d8a53c549`) | Change vs Wave 11 |
-| --- | ---: | ---: | ---: |
-| `pingpong` ns/hop | 61.42 | 61.91 | +0.79% |
-| `ring` ns/hop | 130.91 | 126.24 | -3.56% |
-| `ring` VmHWM KiB | 17,264 | 14,608 | -15.38% |
-| `fanout` ms (50k live) | 84.06 | 87.66 | +4.28% |
-| `fanout` KiB/actor | 1.59 | 0.88 | -45.00% |
-| `churn` µs/actor | 0.51 | 0.47 | -7.71% |
-| `http_ka` req/s | 469,619.2 | 499,207.7 | +6.30% |
-| `http_ka_varied` req/s | 427,213.5 | 464,270.3 | +8.67% |
+- **`pingpong` ns/hop:**
+  - **Wave 11 (`b429e9642`):** 61.42
+  - **Wave 12F (`d8a53c549`):** 61.91
+  - **Change vs Wave 11:** +0.79%
+- **`ring` ns/hop:**
+  - **Wave 11 (`b429e9642`):** 130.91
+  - **Wave 12F (`d8a53c549`):** 126.24
+  - **Change vs Wave 11:** -3.56%
+- **`ring` VmHWM KiB:**
+  - **Wave 11 (`b429e9642`):** 17,264
+  - **Wave 12F (`d8a53c549`):** 14,608
+  - **Change vs Wave 11:** -15.38%
+- **`fanout` ms (50k live):**
+  - **Wave 11 (`b429e9642`):** 84.06
+  - **Wave 12F (`d8a53c549`):** 87.66
+  - **Change vs Wave 11:** +4.28%
+- **`fanout` KiB/actor:**
+  - **Wave 11 (`b429e9642`):** 1.59
+  - **Wave 12F (`d8a53c549`):** 0.88
+  - **Change vs Wave 11:** -45.00%
+- **`churn` µs/actor:**
+  - **Wave 11 (`b429e9642`):** 0.51
+  - **Wave 12F (`d8a53c549`):** 0.47
+  - **Change vs Wave 11:** -7.71%
+- **`http_ka` req/s:**
+  - **Wave 11 (`b429e9642`):** 469,619.2
+  - **Wave 12F (`d8a53c549`):** 499,207.7
+  - **Change vs Wave 11:** +6.30%
+- **`http_ka_varied` req/s:**
+  - **Wave 11 (`b429e9642`):** 427,213.5
+  - **Wave 12F (`d8a53c549`):** 464,270.3
+  - **Change vs Wave 11:** +8.67%
 
 </details>
 
