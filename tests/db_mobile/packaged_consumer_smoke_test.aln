@@ -1,0 +1,445 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/packaged_consumer_smoke_test.aln -- Wave 2D packaged consumer smoke test for iOS & Android.
+;;; Verifies:
+;;; (1) Structural and contract integrity of Package.swift, Swift sources, Kotlin source, adm_jni.c, and build scripts.
+;;; (2) Strict C11 compilation (-std=c11 -Wall -Wextra -Werror) and live mock-JNI execution of adm_jni.c against the
+;;;     shared adm_core.h contract (scratch jni.h + adm_core.h created only in a temporary directory).
+;;; (3) Cross-target object compilation of lib/db_mobile/profile_core_native.aln for aarch64-linux-android (ELF64) and
+;;;     aarch64-apple-ios (Mach-O 64-bit) via build/alien.
+;;; (4) Optional host-tool checks (swiftc -parse, kotlinc, xcodebuild, Android NDK), emitting honest [SKIP] lines
+;;;     whenever an optional tool is absent on the host.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Locate the Alien checkout root containing ext/db_mobile/Package.swift.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "ext/db_mobile/Package.swift")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Verify that every required substring appears in text; return count of failures.
+(def- check-must-have ((label str) (text str) (needles (list str)) (fails i64)) -> i64 !io
+  (if (null needles)
+    fails
+    (let ((n (car needles)))
+      (if (s/contains text n)
+        (check-must-have label text (cdr needles) fails)
+        (progn
+          (print-err (cat "[FAIL] " label ": missing required token '" n "'"))
+          (check-must-have label text (cdr needles) (fx+ fails 1)))))))
+
+;; Verify that no forbidden substring appears in text; return count of failures.
+(def- check-must-not-have ((label str) (text str) (needles (list str)) (fails i64)) -> i64 !io
+  (if (null needles)
+    fails
+    (let ((n (car needles)))
+      (if (not (s/contains text n))
+        (check-must-not-have label text (cdr needles) fails)
+        (progn
+          (print-err (cat "[FAIL] " label ": forbidden token present '" n "'"))
+          (check-must-not-have label text (cdr needles) (fx+ fails 1)))))))
+
+;; Drop single-line // and block-comment * lines so forbidden-token checks audit code, not explanatory comments.
+(def- keep-code-lines ((lines (list str)) (acc (list str))) -> str
+  (if (null lines)
+    (s/join-nonempty (reverse acc) "\n")
+    (let* ((ln (car lines))
+           (tr (s/trim ln))
+           (is-cmt (or (s/starts-with tr "//") (s/starts-with tr "/*") (s/starts-with tr "*"))))
+      (keep-code-lines (cdr lines) (if is-cmt acc (cons ln acc))))))
+
+;; Read a relative file under root and check required substrings (full file) and forbidden tokens (code lines).
+(def- audit-file ((root str) (rel str) (req (list str)) (ban (list str))) -> i64 (!io !fs-ro)
+  (let ((path (sh/path-join root rel)))
+    (if (not (sh/file-p path))
+      (progn (print-err (cat "[FAIL] missing file: " rel)) 1)
+      (let* ((txt (read-file path))
+             (code (keep-code-lines (s/split-lines txt) nil))
+             (f1 (check-must-have rel txt req 0)))
+        (check-must-not-have rel code ban f1)))))
+
+;; Validate structural contracts of Package.swift and all iOS Swift sources and build script.
+(def- check-ios-files ((root str)) -> i64 (!io !fs-ro !exec)
+  (let* ((f1 (audit-file root "ext/db_mobile/Package.swift"
+               (list "swift-tools-version: 5.9" ".iOS(.v17)" ".macOS(.v14)"
+                     "AlienDBMobileCore" "AlienDBMobile" "adm_crc32c.c"
+                     "adm_store_posix.c" "adm_core.c" "adm_apple_hooks.m"
+                     "ios/Sources/AlienDBMobile" "cLanguageStandard: .c11")
+               (list "unsafeFlags:" "\"AlienTouchUIKit\"")))
+         (f2 (audit-file root "ext/db_mobile/ios/Sources/AlienDBMobile/AlienDBError.swift"
+               (list "ADM_ERR_BAD_ARG" "ADM_ERR_BAD_RECORD" "ADM_ERR_NOT_FOUND" "ADM_ERR_EXISTS"
+                     "ADM_ERR_LOCKED" "ADM_ERR_CORRUPT" "ADM_ERR_PERSIST_FAILED"
+                     "ADM_ERR_DURABILITY_UNAVAILABLE" "ADM_ERR_DURABILITY_DEGRADED"
+                     "ADM_ERR_QUOTA_FULL" "ADM_ERR_CAPACITY_EXCEEDED"
+                     "ADM_ERR_UNSUPPORTED_PLATFORM" "ADM_ERR_POISONED"
+                     "ADM_ERR_UNKNOWN_OUTCOME" "ADM_ERR_DURABILITY_LOST" "ADM_ERR_IO"
+                     "minSigned61" "maxSigned61" "integerOutOfRange" "invalidBridgeStoreId")
+               nil))
+         (f3 (audit-file root "ext/db_mobile/ios/Sources/AlienDBMobile/AlienDBExecutor.swift"
+               (list "AlienDBSerialExecutor" "SerialExecutor" "pthread_create"
+                     "UnownedSerialExecutor" "enqueue(_ job: consuming ExecutorJob)")
+               (list "unsafeBitCast")))
+         (f4 (audit-file root "ext/db_mobile/ios/Sources/AlienDBMobile/AlienDB.swift"
+               (list "public actor AlienDB" "unownedExecutor" "Library/Application Support/AlienDB-Mobile-v1"
+                     "AsyncStream" "adm_shell_create" "adm_db_create" "adm_db_open"
+                     "adm_db_exec_raw" "adm_db_close" "adm_db_destroy" "adm_shell_detect_class"
+                     "adm_db_profile_level" "AlienDBIntegerLimits.validate")
+               (list "containerURL(forSecurityApplicationGroupIdentifier:")))
+         (f5 (audit-file root "ext/db_mobile/ios/Sources/AlienDBMobile/AlienDBBridge.swift"
+               (list "touch.bridge.db.v1" "maxStoreIdBytes = 64"
+                     "adm_bridge_validate_store_id" "adm_bridge_emit_hint" "AlienDBLiveHint")
+               nil))
+         (f6 (audit-file root "ext/db_mobile/ios/build_xcframework.sh"
+               (list "aarch64-apple-ios" "aarch64-apple-ios-sim"
+                     "xcodebuild -create-xcframework" "[SKIP]")
+               nil))
+         (sh-r (sh/exec-cmd (list "sh" "-n" (sh/path-join root "ext/db_mobile/ios/build_xcframework.sh")) ""))
+         (f7 (if (fx= (at sh-r 0) 0)
+               0
+               (progn (print-err (cat "[FAIL] build_xcframework.sh sh -n: " (at sh-r 2))) 1))))
+    (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ (fx+ f5 f6) f7))))
+
+;; Validate structural contracts of Android JNI C glue, Kotlin wrapper, and .so build script.
+(def- check-android-files ((root str)) -> i64 (!io !fs-ro !exec)
+  (let* ((f1 (audit-file root "ext/db_mobile/android/adm_jni.c"
+               (list "#include <jni.h>" "#include \"adm_core.h\""
+                     "Java_com_alien_dbmobile_AlienDBNative_nativeShellCreate"
+                     "Java_com_alien_dbmobile_AlienDBNative_nativeShellDestroy"
+                     "Java_com_alien_dbmobile_AlienDBNative_nativeDbCreate"
+                     "Java_com_alien_dbmobile_AlienDBNative_nativeDbOpen"
+                     "Java_com_alien_dbmobile_AlienDBNative_nativeDbExecRaw"
+                     "Java_com_alien_dbmobile_AlienDBNative_nativeDbClose"
+                     "Java_com_alien_dbmobile_AlienDBNative_nativeDbDestroy"
+                     "Java_com_alien_dbmobile_AlienDBNative_nativeProfileLevel"
+                     "Java_com_alien_dbmobile_AlienDBNative_nativeValidateBridgeStoreId")
+               (list "GetByteArrayElements" "GetPrimitiveArrayCritical" "GetStringUTFChars")))
+         (f2 (audit-file root "ext/db_mobile/android/src/main/kotlin/com/alien/dbmobile/AlienDB.kt"
+               (list "Executors.newSingleThreadExecutor" "no_backup" "AlienDB-Mobile-v1"
+                     "suspend fun create(" "suspend fun open(" "suspend fun execRaw("
+                     "suspend fun close()" "suspend fun destroy(" "Flow<AlienDBLiveHint>"
+                     "touch.bridge.db.v1" "MIN_SIGNED_61" "MAX_SIGNED_61" "validateSigned61"
+                     "validateBridgeStoreId")
+               (list ".getNoBackupFilesDir(")))
+         (f3 (audit-file root "ext/db_mobile/android/build_android_so.sh"
+               (list "aarch64-linux-android" "-Wl,-z,max-page-size=16384"
+                     "libaliendb_mobile.so" "[SKIP]")
+               nil))
+         (sh-r (sh/exec-cmd (list "sh" "-n" (sh/path-join root "ext/db_mobile/android/build_android_so.sh")) ""))
+         (f4 (if (fx= (at sh-r 0) 0)
+               0
+               (progn (print-err (cat "[FAIL] build_android_so.sh sh -n: " (at sh-r 2))) 1))))
+    (fx+ (fx+ f1 f2) (fx+ f3 f4))))
+
+;; Scratch minimal jni.h matching standard JNI function table slots used by adm_jni.c.
+(def- scratch-jni-header () -> str
+  (cat
+    "#ifndef SCRATCH_JNI_H\n#define SCRATCH_JNI_H\n"
+    "#include <stdint.h>\n"
+    "typedef int8_t jbyte;\n"
+    "typedef int32_t jint;\n"
+    "typedef int64_t jlong;\n"
+    "typedef int32_t jsize;\n"
+    "typedef uint8_t jboolean;\n"
+    "typedef void *jobject;\n"
+    "typedef void *jclass;\n"
+    "typedef void *jstring;\n"
+    "typedef void *jbyteArray;\n"
+    "typedef void *jintArray;\n"
+    "typedef void *jlongArray;\n"
+    "#define JNIEXPORT __attribute__((visibility(\"default\")))\n"
+    "#define JNICALL\n"
+    "#define JNI_TRUE 1\n"
+    "#define JNI_FALSE 0\n"
+    "struct JNINativeInterface_ {\n"
+    "  jboolean (*ExceptionCheck)(const struct JNINativeInterface_ **env);\n"
+    "  void (*DeleteLocalRef)(const struct JNINativeInterface_ **env, jobject ref);\n"
+    "  jsize (*GetStringLength)(const struct JNINativeInterface_ **env, jstring str);\n"
+    "  jsize (*GetStringUTFLength)(const struct JNINativeInterface_ **env, jstring str);\n"
+    "  void (*GetStringUTFRegion)(const struct JNINativeInterface_ **env, jstring str, jsize start, jsize len, char *buf);\n"
+    "  jsize (*GetArrayLength)(const struct JNINativeInterface_ **env, void *arr);\n"
+    "  void (*GetByteArrayRegion)(const struct JNINativeInterface_ **env, jbyteArray arr, jsize start, jsize len, jbyte *buf);\n"
+    "  jbyteArray (*NewByteArray)(const struct JNINativeInterface_ **env, jsize len);\n"
+    "  void (*SetByteArrayRegion)(const struct JNINativeInterface_ **env, jbyteArray arr, jsize start, jsize len, const jbyte *buf);\n"
+    "  void (*SetIntArrayRegion)(const struct JNINativeInterface_ **env, jintArray arr, jsize start, jsize len, const jint *buf);\n"
+    "  void (*SetLongArrayRegion)(const struct JNINativeInterface_ **env, jlongArray arr, jsize start, jsize len, const jlong *buf);\n"
+    "};\n"
+    "typedef const struct JNINativeInterface_ *JNIEnv;\n"
+    "#endif\n"))
+
+;; Scratch adm_core.h matching the exact shared C API contract for off-core JNI verification.
+(def- scratch-adm-core-header () -> str
+  (cat
+    "#ifndef ADM_CORE_H\n#define ADM_CORE_H\n"
+    "#include <stddef.h>\n#include <stdint.h>\n"
+    "typedef enum {\n"
+    "  ADM_OK = 0, ADM_ERR_BAD_ARG = -1, ADM_ERR_BAD_RECORD = -2, ADM_ERR_NOT_FOUND = -3,\n"
+    "  ADM_ERR_EXISTS = -4, ADM_ERR_LOCKED = -5, ADM_ERR_CORRUPT = -6, ADM_ERR_PERSIST_FAILED = -7,\n"
+    "  ADM_ERR_DURABILITY_UNAVAILABLE = -8, ADM_ERR_DURABILITY_DEGRADED = -9, ADM_ERR_QUOTA_FULL = -10,\n"
+    "  ADM_ERR_CAPACITY_EXCEEDED = -11, ADM_ERR_UNSUPPORTED_PLATFORM = -12, ADM_ERR_POISONED = -13,\n"
+    "  ADM_ERR_UNKNOWN_OUTCOME = -14, ADM_ERR_DURABILITY_LOST = -15, ADM_ERR_IO = -16\n"
+    "} AdmStatus;\n"
+    "#define ADM_DUR_MODE_NONE 0\n#define ADM_DUR_MODE_NORMAL 1\n#define ADM_DUR_MODE_FULL 2\n"
+    "#define ADM_DUR_CLASS_NONE 0\n#define ADM_DUR_CLASS_TERM 1\n#define ADM_DUR_CLASS_POWER 2\n"
+    "typedef struct AdmShell AdmShell;\n"
+    "typedef struct AdmDbHandle AdmDbHandle;\n"
+    "typedef struct AdmConfig {\n"
+    "  const char *root_dir; const char *container_dir;\n"
+    "  uint64_t process_budget_bytes; uint32_t max_open_slots; uint32_t reserved;\n"
+    "} AdmConfig;\n"
+    "typedef void (*AdmDurabilityLostFn)(void *user_ctx, uint64_t from_lsn, uint64_t to_lsn);\n"
+    "typedef void (*AdmLiveHintFn)(void *user_ctx, const char *store_id, const char *query_tag, uint64_t generation);\n"
+    "int32_t adm_shell_create(const AdmConfig *cfg, AdmShell **out_shell);\n"
+    "int32_t adm_shell_destroy(AdmShell *shell);\n"
+    "int32_t adm_shell_detect_class(const AdmShell *shell, int32_t *out_class);\n"
+    "int32_t adm_shell_free_space(const AdmShell *shell, uint64_t *out_bytes);\n"
+    "int32_t adm_shell_random_bytes(void *out_buf, size_t len);\n"
+    "int32_t adm_shell_boot_id(const AdmShell *shell, char *out_buf, size_t cap, int32_t *out_known);\n"
+    "int32_t adm_db_create(AdmShell *shell, const char *db_name, int32_t dur_mode, uint64_t heap_budget,\n"
+    "  const uint8_t *create_req, size_t create_req_len, uint8_t *resp_buf, size_t resp_cap, size_t *out_resp_len);\n"
+    "int32_t adm_db_open(AdmShell *shell, const char *db_name, int32_t require_writable,\n"
+    "  AdmDbHandle **out_handle, int32_t *out_writable, int32_t *out_dur_degraded);\n"
+    "int32_t adm_db_exec_raw(AdmDbHandle *h, const uint8_t *req_bytes, size_t req_len,\n"
+    "  uint8_t *resp_buf, size_t resp_cap, size_t *out_resp_len);\n"
+    "int32_t adm_db_set_durability_lost_cb(AdmDbHandle *h, AdmDurabilityLostFn cb, void *user_ctx);\n"
+    "int32_t adm_db_close(AdmDbHandle *h);\n"
+    "int32_t adm_db_destroy(AdmShell *shell, const char *db_name);\n"
+    "int32_t adm_db_profile_level(const AdmShell *shell);\n"
+    "int32_t adm_bridge_validate_store_id(const char *store_id);\n"
+    "int32_t adm_bridge_emit_hint(const char *store_id, const char *query_tag, uint64_t gen, AdmLiveHintFn cb, void *user_ctx);\n"
+    "#endif\n"))
+
+;; Mock JNIEnv + mock adm_core C11 live driver exercising adm_jni.c end-to-end (part 1: stubs).
+(def- jni-driver-stubs () -> str
+  (cat
+    "#define _POSIX_C_SOURCE 200809L\n"
+    "#include <jni.h>\n#include <pthread.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+    "#include \"adm_core.h\"\n"
+    "struct AdmShell { int alive; };\n"
+    "struct AdmDbHandle { int alive; };\n"
+    "typedef struct { jsize len; uint8_t *data; } MockBytes;\n"
+    "typedef struct { jsize len; jint *data; } MockInts;\n"
+    "typedef struct { jsize len; jlong *data; } MockLongs;\n"
+    "static jboolean m_exc(JNIEnv *e) { (void)e; return JNI_FALSE; }\n"
+    "static void m_del(JNIEnv *e, jobject r) { (void)e; MockBytes *b = (MockBytes *)r; if (b) { free(b->data); free(b); } }\n"
+    "static jsize m_slen(JNIEnv *e, jstring s) { (void)e; return (jsize)strlen((const char *)s); }\n"
+    "static void m_sreg(JNIEnv *e, jstring s, jsize st, jsize ln, char *buf) { (void)e; memcpy(buf, (const char *)s + st, (size_t)ln); }\n"
+    "static jsize m_alen(JNIEnv *e, void *a) { (void)e; return ((MockBytes *)a)->len; }\n"
+    "static void m_gbreg(JNIEnv *e, jbyteArray a, jsize st, jsize ln, jbyte *buf) {\n"
+    "  (void)e; memcpy(buf, ((MockBytes *)a)->data + st, (size_t)ln);\n"
+    "}\n"
+    "static jbyteArray m_newba(JNIEnv *e, jsize ln) {\n"
+    "  (void)e; MockBytes *b = (MockBytes *)calloc(1, sizeof(MockBytes));\n"
+    "  b->len = ln; b->data = ln > 0 ? (uint8_t *)calloc(1, (size_t)ln) : NULL; return b;\n"
+    "}\n"
+    "static void m_sbreg(JNIEnv *e, jbyteArray a, jsize st, jsize ln, const jbyte *buf) {\n"
+    "  (void)e; memcpy(((MockBytes *)a)->data + st, buf, (size_t)ln);\n"
+    "}\n"
+    "static void m_sireg(JNIEnv *e, jintArray a, jsize st, jsize ln, const jint *buf) {\n"
+    "  (void)e; memcpy(((MockInts *)a)->data + st, buf, (size_t)ln * sizeof(jint));\n"
+    "}\n"
+    "static void m_slreg(JNIEnv *e, jlongArray a, jsize st, jsize ln, const jlong *buf) {\n"
+    "  (void)e; memcpy(((MockLongs *)a)->data + st, buf, (size_t)ln * sizeof(jlong));\n"
+    "}\n"
+    "int32_t adm_shell_create(const AdmConfig *cfg, AdmShell **out) {\n"
+    "  if (!cfg || !cfg->root_dir || !out) return ADM_ERR_BAD_ARG;\n"
+    "  *out = (AdmShell *)calloc(1, sizeof(AdmShell)); (*out)->alive = 1; return ADM_OK;\n"
+    "}\n"
+    "int32_t adm_shell_destroy(AdmShell *s) { if (!s) return ADM_ERR_BAD_ARG; free(s); return ADM_OK; }\n"
+    "int32_t adm_shell_detect_class(const AdmShell *s, int32_t *c) { if (!s || !c) return ADM_ERR_BAD_ARG; *c = ADM_DUR_CLASS_POWER; return ADM_OK; }\n"
+    "int32_t adm_shell_free_space(const AdmShell *s, uint64_t *b) { if (!s || !b) return ADM_ERR_BAD_ARG; *b = 123456789ULL; return ADM_OK; }\n"
+    "int32_t adm_db_create(AdmShell *s, const char *n, int32_t dm, uint64_t hb, const uint8_t *q, size_t ql, uint8_t *r, size_t rc, size_t *rl) {\n"
+    "  (void)dm; (void)hb; if (!s || !n || !q || ql == 0 || !r || rc < 4 || !rl) return ADM_ERR_BAD_ARG;\n"
+    "  memcpy(r, \"ADMR\", 4); *rl = 4; return ADM_OK;\n"
+    "}\n"
+    "int32_t adm_db_open(AdmShell *s, const char *n, int32_t rw, AdmDbHandle **oh, int32_t *ow, int32_t *od) {\n"
+    "  (void)rw; if (!s || !n || !oh || !ow || !od) return ADM_ERR_BAD_ARG;\n"
+    "  *oh = (AdmDbHandle *)calloc(1, sizeof(AdmDbHandle)); (*oh)->alive = 1; *ow = 1; *od = 0; return ADM_OK;\n"
+    "}\n"
+    "int32_t adm_db_exec_raw(AdmDbHandle *h, const uint8_t *q, size_t ql, uint8_t *r, size_t rc, size_t *rl) {\n"
+    "  if (!h || !q || ql == 0 || !r || rc < ql || !rl) return ADM_ERR_BAD_ARG;\n"
+    "  memcpy(r, q, ql); *rl = ql; return ADM_OK;\n"
+    "}\n"
+    "int32_t adm_db_close(AdmDbHandle *h) { if (!h) return ADM_ERR_BAD_ARG; free(h); return ADM_OK; }\n"
+    "int32_t adm_db_destroy(AdmShell *s, const char *n) { return (s && n && n[0]) ? ADM_OK : ADM_ERR_BAD_ARG; }\n"
+    "int32_t adm_db_profile_level(const AdmShell *s) { return s ? 1 : 0; }\n"
+    "int32_t adm_bridge_validate_store_id(const char *id) {\n"
+    "  if (!id) return ADM_ERR_BAD_ARG;\n"
+    "  size_t n = strlen(id);\n"
+    "  if (n == 0 || n > 64 || strstr(id, \"..\") != NULL) return ADM_ERR_BAD_ARG;\n"
+    "  return ADM_OK;\n"
+    "}\n"))
+
+;; Mock JNIEnv + mock adm_core C11 live driver exercising adm_jni.c end-to-end (part 2: main).
+(def- jni-driver-main () -> str
+  (cat
+    "extern jlong Java_com_alien_dbmobile_AlienDBNative_nativeShellCreate(JNIEnv*, jclass, jstring, jstring, jlong, jint, jintArray);\n"
+    "extern jint Java_com_alien_dbmobile_AlienDBNative_nativeShellDestroy(JNIEnv*, jclass, jlong);\n"
+    "extern jbyteArray Java_com_alien_dbmobile_AlienDBNative_nativeDbCreate(JNIEnv*, jclass, jlong, jstring, jint, jlong, jbyteArray, jintArray);\n"
+    "extern jlong Java_com_alien_dbmobile_AlienDBNative_nativeDbOpen(JNIEnv*, jclass, jlong, jstring, jboolean, jintArray);\n"
+    "extern jbyteArray Java_com_alien_dbmobile_AlienDBNative_nativeDbExecRaw(JNIEnv*, jclass, jlong, jbyteArray, jintArray);\n"
+    "extern jint Java_com_alien_dbmobile_AlienDBNative_nativeDbClose(JNIEnv*, jclass, jlong);\n"
+    "extern jint Java_com_alien_dbmobile_AlienDBNative_nativeDbDestroy(JNIEnv*, jclass, jlong, jstring);\n"
+    "extern jint Java_com_alien_dbmobile_AlienDBNative_nativeProfileLevel(JNIEnv*, jclass, jlong);\n"
+    "extern jint Java_com_alien_dbmobile_AlienDBNative_nativeValidateBridgeStoreId(JNIEnv*, jclass, jstring);\n"
+    "extern jint Java_com_alien_dbmobile_AlienDBNative_nativeDetectDurabilityClass(JNIEnv*, jclass, jlong, jintArray);\n"
+    "extern jint Java_com_alien_dbmobile_AlienDBNative_nativeFreeSpaceBytes(JNIEnv*, jclass, jlong, jlongArray);\n"
+    "typedef struct { JNIEnv *env; jlong dbh; int rc; } ThreadArg;\n"
+    "static void *wrong_thread_fn(void *p) {\n"
+    "  ThreadArg *a = (ThreadArg *)p; a->rc = (int)Java_com_alien_dbmobile_AlienDBNative_nativeDbClose(a->env, NULL, a->dbh); return NULL;\n"
+    "}\n"
+    "int main(void) {\n"
+    "  struct JNINativeInterface_ tbl = { m_exc, m_del, m_slen, m_slen, m_sreg, m_alen, m_gbreg, m_newba, m_sbreg, m_sireg, m_slreg };\n"
+    "  JNIEnv env = &tbl;\n"
+    "  jint st_arr[1] = { -99 }; MockInts st = { 1, st_arr };\n"
+    "  jint fl_arr[3] = { -99, 0, 0 }; MockInts fl = { 3, fl_arr };\n"
+    "  jlong sp_arr[1] = { 0 }; MockLongs sp = { 1, sp_arr };\n"
+    "  jlong sh = Java_com_alien_dbmobile_AlienDBNative_nativeShellCreate(&env, NULL, (jstring)\"/data/no_backup/AlienDB-Mobile-v1\", (jstring)\"/data\", 64*1024*1024, 4, &st);\n"
+    "  if (sh == 0 || st_arr[0] != ADM_OK) return 1;\n"
+    "  if (Java_com_alien_dbmobile_AlienDBNative_nativeProfileLevel(&env, NULL, sh) != 1) return 2;\n"
+    "  if (Java_com_alien_dbmobile_AlienDBNative_nativeDetectDurabilityClass(&env, NULL, sh, &st) != ADM_OK || st_arr[0] != ADM_DUR_CLASS_POWER) return 3;\n"
+    "  if (Java_com_alien_dbmobile_AlienDBNative_nativeFreeSpaceBytes(&env, NULL, sh, &sp) != ADM_OK || sp_arr[0] != 123456789LL) return 4;\n"
+    "  uint8_t req_data[4] = { 'A', 'D', 'M', 'Q' }; MockBytes req = { 4, req_data };\n"
+    "  MockBytes *cr = (MockBytes *)Java_com_alien_dbmobile_AlienDBNative_nativeDbCreate(&env, NULL, sh, (jstring)\"notes\", ADM_DUR_MODE_FULL, 32*1024*1024, &req, &st);\n"
+    "  if (!cr || st_arr[0] != ADM_OK || cr->len != 4 || memcmp(cr->data, \"ADMR\", 4) != 0) return 5;\n"
+    "  m_del(&env, cr);\n"
+    "  jlong dbh = Java_com_alien_dbmobile_AlienDBNative_nativeDbOpen(&env, NULL, sh, (jstring)\"notes\", JNI_TRUE, &fl);\n"
+    "  if (dbh == 0 || fl_arr[0] != ADM_OK || fl_arr[1] != 1 || fl_arr[2] != 0) return 6;\n"
+    "  if (Java_com_alien_dbmobile_AlienDBNative_nativeShellDestroy(&env, NULL, sh) != ADM_ERR_LOCKED) return 7;\n"
+    "  MockBytes *er = (MockBytes *)Java_com_alien_dbmobile_AlienDBNative_nativeDbExecRaw(&env, NULL, dbh, &req, &st);\n"
+    "  if (!er || st_arr[0] != ADM_OK || er->len != 4 || memcmp(er->data, \"ADMQ\", 4) != 0) return 8;\n"
+    "  m_del(&env, er);\n"
+    "  ThreadArg ta = { &env, dbh, 0 }; pthread_t th;\n"
+    "  if (pthread_create(&th, NULL, wrong_thread_fn, &ta) != 0) return 9;\n"
+    "  pthread_join(th, NULL);\n"
+    "  if (ta.rc != ADM_ERR_BAD_ARG) return 10;\n"
+    "  if (Java_com_alien_dbmobile_AlienDBNative_nativeDbClose(&env, NULL, dbh) != ADM_OK) return 11;\n"
+    "  if (Java_com_alien_dbmobile_AlienDBNative_nativeDbClose(&env, NULL, dbh) != ADM_ERR_BAD_ARG) return 12;\n"
+    "  if (Java_com_alien_dbmobile_AlienDBNative_nativeDbDestroy(&env, NULL, sh, (jstring)\"notes\") != ADM_OK) return 13;\n"
+    "  if (Java_com_alien_dbmobile_AlienDBNative_nativeShellDestroy(&env, NULL, sh) != ADM_OK) return 14;\n"
+    "  if (Java_com_alien_dbmobile_AlienDBNative_nativeValidateBridgeStoreId(&env, NULL, (jstring)\"notes.v1\") != ADM_OK) return 15;\n"
+    "  if (Java_com_alien_dbmobile_AlienDBNative_nativeValidateBridgeStoreId(&env, NULL, (jstring)\"a..b\") != ADM_ERR_BAD_ARG) return 16;\n"
+    "  char long65[66]; memset(long65, 'a', 65); long65[65] = '\\0';\n"
+    "  if (Java_com_alien_dbmobile_AlienDBNative_nativeValidateBridgeStoreId(&env, NULL, (jstring)long65) != ADM_ERR_BAD_ARG) return 17;\n"
+    "  printf(\"[PASS] adm_jni strict C11 compile and live mock-JNI harness\\n\"); return 0;\n"
+    "}\n"))
+
+;; Compile adm_jni.c under -std=c11 -Wall -Wextra -Werror and execute the mock-JNI driver.
+(def- check-jni-c11 ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((cc (sh/sys-which "cc")))
+    (if (null cc)
+      (progn (print "[SKIP] packaged_consumer_smoke adm_jni: cc not found") 0)
+      (let* ((inc (sh/path-join wd "inc"))
+             (_ (sh/mkdir-p inc))
+             (_ (sh/write-atomic (sh/path-join inc "jni.h") (scratch-jni-header) nil))
+             (_ (sh/write-atomic (sh/path-join inc "adm_core.h") (scratch-adm-core-header) nil))
+             (jni-c (sh/path-join root "ext/db_mobile/android/adm_jni.c"))
+             (jni-o (sh/path-join wd "adm_jni.o"))
+             (drv-c (sh/path-join wd "jni_driver.c"))
+             (drv-bin (sh/path-join wd "jni_driver"))
+             (c1 (sh/exec-cmd (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
+                                    (cat "-I" inc) "-c" jni-c "-o" jni-o) "")))
+        (if (not (fx= (at c1 0) 0))
+          (progn (print-err (cat "[FAIL] adm_jni.c C11 compile: " (at c1 2))) 1)
+          (progn
+            (sh/write-atomic drv-c (cat (jni-driver-stubs) (jni-driver-main)) nil)
+            (let ((c2 (sh/exec-cmd (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
+                                         (cat "-I" inc) drv-c jni-o "-pthread" "-o" drv-bin) "")))
+              (if (not (fx= (at c2 0) 0))
+                (progn (print-err (cat "[FAIL] adm_jni driver link: " (at c2 2))) 1)
+                (let ((rr (sh/exec-cmd (list drv-bin) "")))
+                  (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] adm_jni"))
+                    (progn (print (s/rstrip-nl (at rr 1))) 0)
+                    (progn (print-err (cat "[FAIL] adm_jni driver run rc=" (str (at rr 0)) " " (at rr 2))) 1)))))))))))
+
+;; Verify object magic bytes (ELF64 or Mach-O 64-bit LE) of a compiled object file.
+(def- check-obj-magic ((path str) (b0 i64) (b1 i64) (b2 i64) (b3 i64)) -> bool !fs-ro
+  (if (not (sh/file-p path))
+    nil
+    (let ((raw (read-file path)))
+      (and (fx>= (len raw) 64)
+           (fx= (byte raw 0) b0)
+           (fx= (byte raw 1) b1)
+           (fx= (byte raw 2) b2)
+           (fx= (byte raw 3) b3)))))
+
+;; Compile lib/db_mobile/profile_core_native.aln for aarch64-linux-android and aarch64-apple-ios.
+(def- check-cross-targets ((root str) (wd str)) -> i64 (!io !fs-ro !exec)
+  (let* ((alien-bin (sh/path-join root "build/alien"))
+         (lib-dir (sh/path-join root "lib"))
+         (entry (sh/path-join root "lib/db_mobile/profile_core_native.aln"))
+         (and-o (sh/path-join wd "core_android.o"))
+         (ios-o (sh/path-join wd "core_ios.o"))
+         (r1 (sh/exec-cmd (list alien-bin "--target" "aarch64-linux-android" "--strict-types" "--strict-c-abi"
+                                "-O1" "--lib" "--lib-dir" lib-dir "--file" entry "--out-obj" and-o) ""))
+         (r2 (sh/exec-cmd (list alien-bin "--target" "aarch64-apple-ios" "--strict-types" "--strict-c-abi"
+                                "-O1" "--lib" "--lib-dir" lib-dir "--file" entry "--out-obj" ios-o) "")))
+    (cond
+      ((not (fx= (at r1 0) 0))
+       (progn (print-err (cat "[FAIL] aarch64-linux-android compile: " (at r1 2))) 1))
+      ((not (check-obj-magic and-o 127 69 76 70))
+       (progn (print-err "[FAIL] aarch64-linux-android object missing ELF magic") 1))
+      ((not (fx= (at r2 0) 0))
+       (progn (print-err (cat "[FAIL] aarch64-apple-ios compile: " (at r2 2))) 1))
+      ((not (check-obj-magic ios-o 207 250 237 254))
+       (progn (print-err "[FAIL] aarch64-apple-ios object missing Mach-O 64-bit magic") 1))
+      (t
+       (progn (print "[PASS] cross-target objects built (aarch64-linux-android ELF64 + aarch64-apple-ios Mach-O)") 0)))))
+
+;; Probe optional host tools (swiftc, kotlinc, xcodebuild, Android NDK) and verify script preflights.
+(def- check-optional-host-tools ((root str)) -> i64 (!io !fs-ro !exec)
+  (let* ((swiftc (sh/sys-which "swiftc"))
+         (kotlinc (sh/sys-which "kotlinc"))
+         (xcodebuild (sh/sys-which "xcodebuild"))
+         (ndk-cc (sh/sys-which "aarch64-linux-android26-clang"))
+         (f-swift (if (null swiftc)
+                    (progn (print "[SKIP] packaged_consumer_smoke swiftc: swiftc not found") 0)
+                    (let ((sr (sh/exec-cmd (list swiftc "-parse"
+                                                 (sh/path-join root "ext/db_mobile/ios/Sources/AlienDBMobile/AlienDBError.swift")
+                                                 (sh/path-join root "ext/db_mobile/ios/Sources/AlienDBMobile/AlienDBExecutor.swift")
+                                                 (sh/path-join root "ext/db_mobile/ios/Sources/AlienDBMobile/AlienDBBridge.swift")
+                                                 (sh/path-join root "ext/db_mobile/ios/Sources/AlienDBMobile/AlienDB.swift")) "")))
+                      (if (fx= (at sr 0) 0)
+                        (progn (print "[PASS] swiftc -parse all iOS Swift sources") 0)
+                        (progn (print-err (cat "[FAIL] swiftc -parse: " (at sr 2))) 1)))))
+         (_ (if (null kotlinc)
+              (print "[SKIP] packaged_consumer_smoke kotlinc: kotlinc not found")
+              (print "[PASS] kotlinc available for Android Kotlin wrapper")))
+         (r-xcf (sh/exec-cmd (list (sh/path-join root "ext/db_mobile/ios/build_xcframework.sh")) ""))
+         (f-xcf (cond
+                  ((not (fx= (at r-xcf 0) 0))
+                   (progn (print-err (cat "[FAIL] build_xcframework.sh preflight: " (at r-xcf 2))) 1))
+                  ((null xcodebuild)
+                   (progn (print (s/rstrip-nl (at r-xcf 1))) 0))
+                  (t 0)))
+         (r-so (sh/exec-cmd (list (sh/path-join root "ext/db_mobile/android/build_android_so.sh")) ""))
+         (f-so (cond
+                 ((not (fx= (at r-so 0) 0))
+                  (progn (print-err (cat "[FAIL] build_android_so.sh preflight: " (at r-so 2))) 1))
+                 ((and (null ndk-cc) (null (sh/getenv "ANDROID_NDK_HOME")))
+                  (progn (print (s/rstrip-nl (at r-so 1))) 0))
+                 (t 0))))
+    (fx+ f-swift (fx+ f-xcf f-so))))
+
+;; CLI entrypoint: run all packaged consumer smoke checks and print 0 on pass.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
+    (if (null root)
+      (progn (print-err "[FAIL] packaged_consumer_smoke: run from Alien checkout") (print 1) 1)
+      (let* ((wd (sh/mktemp-dir "dbm-pkg-smoke"))
+             (f1 (check-ios-files root))
+             (f2 (check-android-files root))
+             (f3 (check-jni-c11 root wd))
+             (f4 (check-cross-targets root wd))
+             (f5 (check-optional-host-tools root))
+             (total (fx+ (fx+ f1 f2) (fx+ (fx+ f3 f4) f5)))
+             (rc (if (fx= total 0) 0 1)))
+        (sh/rm-rf wd)
+        (if (fx= rc 0)
+          (print "[PASS] packaged_consumer_smoke (iOS SwiftPM + Android JNI/Kotlin + cross-target objects)")
+          0)
+        (print rc)
+        rc))))
