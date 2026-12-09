@@ -30,6 +30,8 @@
 
 static void ffi_shampoo_cleanup_session(RtState *st, uint64_t sid, bool cuda_abandoned);
 static void ffi_shampoo_fork_reset(void);
+static void ffi_swish_ln_cleanup_session(RtState *st, uint64_t sid, bool cuda_abandoned);
+static void ffi_swish_ln_fork_reset(void);
 
 _Static_assert(RT_FFI_F32 == DT_F32 && RT_FFI_F64 == DT_F64 && RT_FFI_I32 == DT_I32 && RT_FFI_U32 == DT_U32 &&
                    RT_FFI_I64 == DT_I64 && RT_FFI_U64 == DT_U64 && RT_FFI_BOOL == DT_BOOL &&
@@ -280,6 +282,7 @@ static void ffi_atfork_child(void) {
     g_ffi_pinned_len = 0;
     g_ffi_pinned_cap = 0;
     ffi_shampoo_fork_reset();
+    ffi_swish_ln_fork_reset();
 }
 
 /* Registers the fork handlers once per process (glibc drops them again if the library is unloaded). */
@@ -916,6 +919,7 @@ RT_FFI_API int32_t alien_ml_ffi_destroy(RtFfiState *handle) {
     }
     ffi_pinned_cleanup_session(st, slot->session_id);
     ffi_shampoo_cleanup_session(st, slot->session_id, g_ffi_bind_failed || st->poisoned);
+    ffi_swish_ln_cleanup_session(st, slot->session_id, g_ffi_bind_failed);
     bool was_singleton = slot->is_singleton;
     bool is_last = (g_ffi_live_count <= 1);
     rt_cleanup_all_ex(st, -1, -1, is_last);
@@ -2711,6 +2715,7 @@ __attribute__((destructor)) static void ffi_library_fini(void) {
 #include "rt_ffi_shampoo.h"
 #include "rt_ffi_quant.h"
 #include "rt_ffi_dist.h"
+#include "rt_ffi_swish_ln.h"
 
 #ifdef ALIEN_ML_RT_FFI_SELFTEST
 #if defined(__linux__)
