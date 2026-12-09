@@ -473,10 +473,14 @@ static inline u32 vblk_rd32(u32 off) { return *(volatile u32 *)(uintptr_t)(G_VBL
 static inline void vblk_wr32(u32 off, u32 v) { *(volatile u32 *)(uintptr_t)(G_VBLK_MMIO + off) = v; }
 
 i64 blk_kernel_read_timeout(u64 sector, u64 bytes, u64 timeout_ms) {
-    if (!blk_up || bytes == 0 || bytes > G_DMA_STAGE_LEN || (bytes & 511)) return AOS_EINVAL;
-    u64 rf = spin_lock_irqsave(&dev_lock);
+    if (bytes == 0 || bytes > G_DMA_STAGE_LEN || (bytes & 511)) return AOS_EINVAL;
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    if (!blk_up || blk_owner_gen != 0) {
+        spin_unlock_irqrestore(&frame_lock, rf);
+        return blk_owner_gen != 0 ? AOS_EPERM : AOS_EINVAL;
+    }
     if (blk_busy) {
-        spin_unlock_irqrestore(&dev_lock, rf);
+        spin_unlock_irqrestore(&frame_lock, rf);
         return AOS_EBUSY;
     }
     blk_busy = BUSY_KERNEL;
@@ -485,7 +489,7 @@ i64 blk_kernel_read_timeout(u64 sector, u64 bytes, u64 timeout_ms) {
     pin_kernel(0, 1);
     i64 rc = blk_submit(BLKQ, VQ_LEN, (i64)G_DMA_BLKQ, (i64)sector, (i64)G_DMA_STAGE, (i64)bytes);
     if (rc == 0) vdev_notify(VBLK, VDEV_LEN, 0);
-    spin_unlock_irqrestore(&dev_lock, rf);
+    spin_unlock_irqrestore(&frame_lock, rf);
     u64 t0 = rdtsc(), lim = timeout_ms * tsc_khz;
     int timed_out = 0;
     while (rc == 0 && !__atomic_load_n(&blk_kdone, __ATOMIC_ACQUIRE)) {
@@ -495,22 +499,35 @@ i64 blk_kernel_read_timeout(u64 sector, u64 bytes, u64 timeout_ms) {
         }
         __asm__ volatile("sti; pause; cli" ::: "memory");
     }
-    rf = spin_lock_irqsave(&dev_lock);
+    rf = spin_lock_irqsave(&frame_lock);
     i64 done = (rc == 0 && !timed_out) ? blk_done(BLKQ, VQ_LEN) : -2;
     blk_busy = 0;
     pin_kernel(0, 0);
-    spin_unlock_irqrestore(&dev_lock, rf);
+    spin_unlock_irqrestore(&frame_lock, rf);
     return done == 1 ? 0 : AOS_EIO;
 }
 
 i64 capstone_blk_reset_sync(u64 timeout_ms) {
+    /* Caller must NOT hold frame_lock (vdev_reset may wait up to 500 ms for VMM worker drain). */
     vdev_reset(VBLK, VDEV_LEN);
     u64 t0 = rdtsc(), lim = timeout_ms * tsc_khz;
-    while (vblk_rd32(VM_STATUS) != 0) {
-        if (rdtsc() - t0 > lim) return AOS_EIO;
+    for (;;) {
+        u32 st = vblk_rd32(VM_STATUS);
+        if (st == 0) {
+            u64 rf = spin_lock_irqsave(&frame_lock);
+            blk_up = 0;
+            blk_busy = 0;
+            spin_unlock_irqrestore(&frame_lock, rf);
+            return 0;
+        }
+        if ((st & VD_S_NEEDS_RESET) || rdtsc() - t0 > lim) {
+            u64 rf = spin_lock_irqsave(&frame_lock);
+            capstone_blk_quarantine_latch_locked();
+            spin_unlock_irqrestore(&frame_lock, rf);
+            return AOS_EIO;
+        }
         __asm__ volatile("pause" ::: "memory");
     }
-    return 0;
 }
 
 static i64 blk_submit_flush(void) {
@@ -562,8 +579,8 @@ i64 capstone_blk_init(u64 caller_dom_gen) {
     vblk_wr32(VM_DEV_FEAT_SEL, 1u);
     u32 fhi = vblk_rd32(VM_DEV_FEAT);
     if (!(flo & (1u << 9)) || !(fhi & 1u)) {
-        vdev_reset(VBLK, VDEV_LEN);
         spin_unlock_irqrestore(&frame_lock, rf);
+        vdev_reset(VBLK, VDEV_LEN);
         return AOS_EIO;
     }
     vblk_wr32(VM_DRV_FEAT_SEL, 0u);
@@ -572,8 +589,8 @@ i64 capstone_blk_init(u64 caller_dom_gen) {
     vblk_wr32(VM_DRV_FEAT, 1u);
     vblk_wr32(VM_STATUS, 11u);
     if (!(vblk_rd32(VM_STATUS) & 8u)) {
-        vdev_reset(VBLK, VDEV_LEN);
         spin_unlock_irqrestore(&frame_lock, rf);
+        vdev_reset(VBLK, VDEV_LEN);
         return AOS_EIO;
     }
     vblk_wr32(VM_QUEUE_SEL, 0u);
@@ -587,6 +604,12 @@ i64 capstone_blk_init(u64 caller_dom_gen) {
     vblk_wr32(VM_QUEUE_DEVICE + 4, (u32)(qu >> 32));
     vblk_wr32(VM_QUEUE_READY, 1u);
     vblk_wr32(VM_STATUS, 15u);
+    u32 st = vblk_rd32(VM_STATUS);
+    if (st != 15u || (st & VD_S_NEEDS_RESET)) {
+        capstone_blk_quarantine_latch_locked();
+        spin_unlock_irqrestore(&frame_lock, rf);
+        return AOS_EIO;
+    }
     blk_up = 1;
     blk_busy = 0;
     blk_owner_gen = caller_dom_gen;
@@ -622,7 +645,8 @@ i64 capstone_blk_io(unsigned d, u64 caller_dom_gen, u64 op, u64 sector, u64 phys
         spin_unlock_irqrestore(&frame_lock, rf);
         return AOS_EBUSY;
     }
-    if (op == BLK_OP_WRITE && sector < 8208ull) {
+    if ((op == BLK_OP_READ || op == BLK_OP_WRITE) &&
+        (sector < 8208ull || (sector & 7ull) != 0 || sector > 16384ull - 8ull)) {
         spin_unlock_irqrestore(&frame_lock, rf);
         return AOS_EPERM;
     }
