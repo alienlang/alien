@@ -251,6 +251,7 @@ static float dot_q4_k_strided_scalar(const uint8_t *hdr, size_t h_stride, const 
 }
 
 float ampk_dot_q4_k_a8_256_scalar(const uint8_t *w, const uint8_t *a, size_t nb) {
+    if (nb == 0u) return 0.0f;
     return dot_q4_k_strided_scalar(w, AMPK_Q4_K_BYTES, w + 16, AMPK_Q4_K_BYTES, a, nb);
 }
 
@@ -297,6 +298,7 @@ static float dot_q6_k_strided_scalar(const uint8_t *hdr, size_t h_stride, const 
 }
 
 float ampk_dot_q6_k_a8_256_scalar(const uint8_t *w, const uint8_t *a, size_t nb) {
+    if (nb == 0u) return 0.0f;
     return dot_q6_k_strided_scalar(w + 192, AMPK_Q6_K_BYTES, w, AMPK_Q6_K_BYTES, a, nb);
 }
 
