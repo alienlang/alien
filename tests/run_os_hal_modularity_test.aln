@@ -189,7 +189,7 @@
     ("os_hal_iommu" "ahal-5" 1900 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
     ("os_hal_gic" "ahal-5" 900 ("result" "os_hal_core" "os_hal_types"))
     ("os_hal_psci" "ahal-5" 500 ("result" "os_hal_core" "os_hal_types"))
-    ("os_hal_nvme" "ahal-6" 1700 ("result" "os_dev_access" "os_hal_core"))
+    ("os_hal_nvme" "ahal-6" 1700 ("result" "os_dev_access" "os_hal_core" "os_hal_types"))
     ("os_hal_xhci" "ahal-6" 1900 ("result" "os_dev_access" "os_hal_core"))
     ("os_hal_hid" "ahal-6" 700 ("result" "os_dev_access" "os_hal_core"))
     ("os_hal_sensor" "ahal-6" 500 ("result" "os_dev_access" "os_hal_core"))
@@ -200,7 +200,7 @@
     ("os_hal_sim_flash" "ahal-2b" 1600 ("result" "os_hal_core"))
     ("os_hal_sim_bus" "ahal-3" 1400 ("result" "os_hal_core" "os_hal_types"))
     ("os_hal_sim_plat" "ahal-5" 1800 ("result" "os_hal_core" "os_hal_types"))
-    ("os_hal_sim_dev" "ahal-6" 1900 ("result" "os_hal_core"))))
+    ("os_hal_sim_dev" "ahal-6" 1900 ("result" "os_hal_core" "os_hal_types"))))
 
 
 ;; Implementation status, separate from profile and board selection: every module row or artifact that is not on
@@ -209,9 +209,9 @@
 (def- hal-pending () -> (list any)
   '(("os_hal_flash" "ahal-2b") ("os_hal_flash_ro" "ahal-2b")
     ("os_time_auth" "ahal-4b") ("os_rng" "ahal-4b") ("os_power_xn" "ahal-4b")
-    ("os_hal_nvme" "ahal-6") ("os_hal_xhci" "ahal-6")
+    ("os_hal_xhci" "ahal-6")
     ("os_hal_hid" "ahal-6") ("os_hal_sensor" "ahal-6") ("os_hal_inputd" "ahal-6")
-    ("os_hal_sim_flash" "ahal-2b") ("os_hal_sim_dev" "ahal-6")
+    ("os_hal_sim_flash" "ahal-2b")
     ("examples/alien_os/web_hal_bridge.mjs" "ahal-4b")))
 
 ;; True iff module or artifact x is listed as pending.
