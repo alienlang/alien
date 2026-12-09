@@ -713,8 +713,8 @@
   ;; JNative values that browser.js_compile installs into web realms.
   (def vm-global? ((vl str)) -> bool
     (or (equal vl "console") (equal vl "alert") (equal vl "setTimeout") (equal vl "setInterval")
-        (equal vl "clearTimeout") (equal vl "clearInterval") (equal vl "requestAnimationFrame")
-        (equal vl "addEventListener") (equal vl "window") (equal vl "globalThis")))
+        (equal vl "clearTimeout") (equal vl "clearInterval") (equal vl "queueMicrotask")
+        (equal vl "requestAnimationFrame") (equal vl "addEventListener") (equal vl "window") (equal vl "globalThis")))
 
   ;; End of an if/else body at i: a block, an if/else chain, or a single statement; -1 if a `{` block is unterminated.
   (def body-end ((toks (vec JTok)) (i i64)) -> i64

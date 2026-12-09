@@ -143,6 +143,45 @@
                                 "Dark/Light prefers-color-scheme, LTR/RTL, Reader Mode, and ADML v1 WAL"))))
                c4)))))))))
 
+;; Verify V13 Wave 19E bridge projection: multi-line quick-note textarea + preview,
+;; ADMC v1 sync status pill, distinct ab-v13-* test-ids, and lint-a11y = 0 on Dark/LTR and Light/RTL.
+(def- verify-v13-wave19e () -> i64 !io
+  (let ((sh0 (sh/shell-new 390 844 t (sv/audit-default-policy)))
+        (art "(aml 1 (head (title \"V13 Reader\") (caps none)) (view (page (h1 \"V13 Article\") (p \"Offline V13 reader article.\"))))"))
+    (match (sh/shell-step sh0 (sh/EvNavigateAml "https://touch.alien.dev/v13" art "" 1000))
+      ((res/Err e) (check nil (cat "V13 EvNavigateAml failed: " e)))
+      ((res/Ok sh1)
+       (match (tb/touch-wal-bookmarks-encode (list "https://alienbrowser.dev/v13" "https://example.com"))
+         ((res/Err e) (check nil (cat "V13 ADML v1 WAL encode failed: " e)))
+         ((res/Ok wal)
+          (let* ((pill-ok (tb/touch-admc-sync-pill 2 1420 t))
+                 (pill-st (tb/touch-admc-sync-pill 0 0 nil))
+                 (vn-dark (tb/browser-shell-to-touch-vnode-v13 sh1 t nil nil t "V13" 0 "https://ex"
+                            "Sync note line 1" pill-ok "PDF+WAV" wal))
+                 (vn-light (tb/browser-shell-to-touch-vnode-v13 sh1 nil nil t nil "" 0 ""
+                             "" pill-st "PDF+WAV" wal))
+                 (aud-dark (tb/touch-browser-a11y-audit vn-dark))
+                 (aud-light (tb/touch-browser-a11y-audit vn-light))
+                 (c0 (check (and (tb/toucha11yaudit-ok aud-dark)
+                                 (null (tb/toucha11yaudit-issues aud-dark))
+                                 (>= (len (tb/toucha11yaudit-focus-order aud-dark)) 6))
+                       "Wave 19E lint-a11y=0 and focus-order>=6 on Dark/LTR V13 chrome"))
+                 (c1 (+ c0 (check (and (tb/toucha11yaudit-ok aud-light)
+                                       (null (tb/toucha11yaudit-issues aud-light))
+                                       (>= (len (tb/toucha11yaudit-focus-order aud-light)) 4))
+                             "Wave 19E lint-a11y=0 on Light/RTL V13 chrome")))
+                 (c2 (+ c1 (check (and (vnode-has-text? vn-dark "AlienBrowser V13")
+                                       (vnode-has-text? vn-dark "Quick Note: Sync note line 1")
+                                       (vnode-has-text? vn-light "Quick Note: (empty)")
+                                       (vnode-has-text? vn-dark "ADMC v1 Sync: Converged (2 pass, 1420 B)")
+                                       (vnode-has-text? vn-light "ADMC v1 Sync: Standby (0 B / 256 KiB)"))
+                             "V13 quick-note preview and ADMC v1 sync pill")))
+                 (c3 (+ c2 (check (and (vnode-has-text? vn-dark "ab-v13-note-input")
+                                       (vnode-has-text? vn-dark "ab-v13-note-preview")
+                                       (vnode-has-text? vn-dark "ab-v13-admc-sync"))
+                             "V13 distinct ab-v13-* test-ids"))))
+            c3)))))))
+
 ;; Run full AML <-> AlienTouch V12 bridge verification suite, returning 0 on pass.
 (def main () -> i64 !io
   (let* ((lims (lim/browser-default-limits))
@@ -196,13 +235,14 @@
                               (check (= role (a11y/ROLE-BUTTON)) "Tab+Enter activates button"))
                              (_ (check nil "Enter did not activate focused button"))))
                           (_ (check nil "Tab did not move focus")))))
-              (f4 (+ f3 (verify-v12-wave17e))))
-         (if (= f4 0)
-           (progn (print (cat "[PASS] touch_browser_demo: AML -> AlienTouch V12 Wave 17E ("
+              (f4 (+ f3 (verify-v12-wave17e)))
+              (f5 (+ f4 (verify-v13-wave19e))))
+         (if (= f5 0)
+           (progn (print (cat "[PASS] touch_browser_demo: AML -> AlienTouch V13 Wave 19E ("
                               (str (tb/touchbridgesummary-vnodes sum))
-                              " VNodes, 2x2 Grid, TouchTap 0->1->2, Find 1/2->2/2, Omnibox filter, Dark/Light, lint-a11y=0, ADML v1 WAL verified)!\n"))
+                              " VNodes, 2x2 Grid, TouchTap 0->1->2, Find 1/2->2/2, Omnibox filter, Quick Note, ADMC v1 sync pill, Dark/Light, lint-a11y=0, ADML v1 WAL verified)!\n"))
                   0)
-           f4))))))
+           f5))))))
 
 ;; Entrypoint for `alien-run` script execution.
 (def xa-cli-main () -> i64 !io

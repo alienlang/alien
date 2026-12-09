@@ -174,12 +174,39 @@
                             (ob/browserosstate-next-gesture-id bs) (ob/browserosstate-token-seed bs)
                             (ob/browserosstate-clip-grants bs) (ob/browserosstate-storage-used bs))))
 
-;; Benchmark AlienOS 20-domain DRAIN_SLOT tab recycle loop (aborts on error so timed iterations are guaranteed valid).
+;; Benchmark idle AlienOS 20-domain DRAIN_SLOT tab recycle loop (0 queued frames; aborts on error).
 (def- bench-recycle ((bs ob/BrowserOsState) (iters i64)) -> i64
   (if (<= iters 0) 0
     (match (ob/os-browser-recycle-slot bs "tab-0")
       ((res/Ok bs1) (bench-recycle (drain-os-effects bs1) (- iters 1)))
       ((res/Err e) (error (cat "bench-recycle failed: " e))))))
+
+;; Enqueue real outbound IPC frames on ch-tab-0-svc and ch-tab-0-comp so DRAIN_SLOT exercises full cap-table drain.
+(def- enqueue-tab0-frames ((bs ob/BrowserOsState)) -> ob/BrowserOsState
+  (match (ob/os-browser-alloc-frame bs "tab-0" "svc-frame" "req")
+    ((res/Err e) (error (cat "enqueue-tab0-frames alloc svc failed: " e)))
+    ((res/Ok p1)
+     (match (ob/os-browser-send-frame (car p1) "tab-0" "ch-tab-0-svc" (cdr p1) "chrome")
+       ((res/Err e) (error (cat "enqueue-tab0-frames send svc failed: " e)))
+       ((res/Ok bs2)
+        (match (ob/os-browser-alloc-frame bs2 "tab-0" "comp-frame" "dl")
+          ((res/Err e) (error (cat "enqueue-tab0-frames alloc comp failed: " e)))
+          ((res/Ok p2)
+           (match (ob/os-browser-send-frame (car p2) "tab-0" "ch-tab-0-comp" (cdr p2) "compositor")
+             ((res/Err e) (error (cat "enqueue-tab0-frames send comp failed: " e)))
+             ((res/Ok bs4) (drain-os-effects bs4))))))))))
+
+;; Benchmark loaded AlienOS 20-domain DRAIN_SLOT tab recycle with queued frames on ch-tab-0-svc and ch-tab-0-comp.
+(def- bench-recycle-loaded ((bs ob/BrowserOsState) (iters i64) (ns-acc i64)) -> i64 !io
+  (if (<= iters 0)
+    ns-acc
+    (let* ((bs-loaded (enqueue-tab0-frames bs))
+           (t0 (sys-time-ns))
+           (res1 (ob/os-browser-recycle-slot bs-loaded "tab-0"))
+           (t1 (sys-time-ns)))
+      (match res1
+        ((res/Ok bs1) (bench-recycle-loaded (drain-os-effects bs1) (- iters 1) (+ ns-acc (- t1 t0))))
+        ((res/Err e) (error (cat "bench-recycle-loaded failed: " e)))))))
 
 ;; Benchmark transactional AMLV1 reactive handler execution.
 (def- bench-amlv1 ((actn ast/AmlActn) (st vm/VmState) (lims lim/BrowserLimits) (iters i64)) -> i64
@@ -266,11 +293,13 @@
          (tc1 (sys-time-ns))
          ((_ !u8-vec) (bench-cold-legacy! bb4 html-src vp lims 20))
          (tc2 (sys-time-ns))
-         ;; B4 AlienOS 20-domain tab recycle
+         ;; B4 AlienOS 20-domain tab recycle (idle 0-frame fast path vs loaded 2-channel IPC drain)
          (bs0 (match (ob/browser-os-boot 1 "bench-seed") ((res/Ok b) b) ((res/Err e) (error e))))
          (t8 (sys-time-ns))
          (_ (bench-recycle bs0 200))
          (t9 (sys-time-ns))
+         (bs1 (match (ob/browser-os-boot 1 "bench-seed-loaded") ((res/Ok b) b) ((res/Err e) (error e))))
+         (rec-loaded-ns (bench-recycle-loaded bs1 100 0))
          ;; B5a AMLV1 reactive click vs B5b Legacy JS (JBC compiled vs AST tree-walk)
          (tv0 (sys-time-ns))
          (_ (if (null actn) 0 (bench-amlv1 actn st0 lims 2000)))
@@ -305,12 +334,13 @@
          (cold-amlb-us (/ (- tc1 tc0) 20000))
          (cold-leg-us (/ (- tc2 tc1) 20000))
          (rec-us (/ (- t9 t8) 200000))
+         (rec-loaded-us (/ rec-loaded-ns 100000))
          (vm-ns (/ (- tv1 tv0) 2000))
          (jbc-ns (/ (- tj1 tj0) 5000))
          (jfast-us (/ (- tj2 tj1) 1000000))
          (js-us (/ (- t11 t10) 200000)))
-    (print (cat "=== AlienBrowser V12 Benchmark Results: AML vs Legacy (200-card / ~1,000-node corpus) ===\n"
-                "  Suite          : alien_browser_v12\n"
+    (print (cat "=== AlienBrowser V13 Benchmark Results: AML vs Legacy (200-card / ~1,000-node corpus) ===\n"
+                "  Suite          : alien_browser_v13\n"
                 "  W1 Wire Size   : HTML+CSS=" (str (len html-src)) " B (gz " (str gz-html) " B)"
                 " | .aml=" (str (len aml-src)) " B (gz " (str gz-aml) " B)"
                 " | .amlb-v2=" (str (len amlb)) " B (gz " (str gz-amlb) " B; v1=" (str (len amlb-v1)) " B)\n"
@@ -323,7 +353,7 @@
                 "  W3c Cold E2E   : .amlb first-frame=" (str cold-amlb-us) " us | Legacy HTML5+CSS4 first-frame=" (str cold-leg-us) " us\n"
                 "  W3d AMLP1 Live : " (str (len pbin)) " B binary patch + incremental relayout=" (str amlp1-inc-us)
                 " us (+dirty tile=" (str (+ amlp1-inc-us dirty-us)) " us E2E)\n"
-                "  W4 AlienOS Tab : DRAIN_SLOT + crash/recover/respawn recycle = " (str rec-us) " us/recycle\n"
+                "  W4 AlienOS Tab : idle (0 queued frames)=" (str rec-us) " us/recycle | loaded (2-chan IPC drain)=" (str rec-loaded-us) " us/recycle\n"
                 "  W5 Reactive    : AMLV1=" (str vm-ns) " ns | Legacy JS JBC=" (str jbc-ns)
                 " ns (compile+run " (str jfast-us) " us) | Legacy JS AST=" (str js-us) " us\n"))
     0))

@@ -28,7 +28,9 @@
           sec-wal-budget-ok sec-css-var-depth-ok
           sec-timer-queue-ok sec-fetch-cap-ok
           sec-media-scroll-ok sec-find-budget-ok
-          sec-webstorage-quota-ok sec-sync-replica-ok)
+          sec-webstorage-quota-ok sec-sync-replica-ok
+          sec-zindex-stack-ok sec-admc-wire-ok
+          sec-js-async-fetch-ok sec-css-sel-pseudo-ok)
 
   ;; Canonical URL scheme identifiers used by verified policy checks.
   (def SCHEME-UNKNOWN () -> i64 0)
@@ -902,5 +904,99 @@
              (<= 0 peers) (<= peers 4)
              (<= 0 rows) (<= rows 4096)
              (<= 0 msg-bytes) (<= msg-bytes 262144))
+      1
+      0))
+
+  ;; Position:absolute & z-index stacking guard: z-index in [-100000, 100000], layers <= 4096, abs-depth <= 32.
+  (def sec-zindex-stack-ok ((z-index i64) (layer-count i64) (abs-depth i64)) -> i64
+    (requires (and (<= -100000000 z-index) (<= z-index 100000000)
+                   (<= -1000000 layer-count) (<= layer-count 1000000)
+                   (<= -1000000 abs-depth) (<= abs-depth 1000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (<= -100000 z-index) (<= z-index 100000)
+                           (<= 0 layer-count) (<= layer-count 4096)
+                           (<= 0 abs-depth) (<= abs-depth 32)))
+                  (or (= result 1)
+                      (< z-index -100000) (> z-index 100000)
+                      (< layer-count 0) (> layer-count 4096)
+                      (< abs-depth 0) (> abs-depth 32))))
+    (if (and (<= -100000 z-index) (<= z-index 100000)
+             (<= 0 layer-count) (<= layer-count 4096)
+             (<= 0 abs-depth) (<= abs-depth 32))
+      1
+      0))
+
+  ;; ADMC v1 Merkle sync wire frame guard: magic==1, frame-bytes in [64, 262144], rows <= 4096, fps <= 4096.
+  (def sec-admc-wire-ok ((frame-bytes i64) (row-count i64) (fp-count i64) (has-magic i64)) -> i64
+    (requires (and (<= -100000000 frame-bytes) (<= frame-bytes 100000000)
+                   (<= -1000000 row-count) (<= row-count 1000000)
+                   (<= -1000000 fp-count) (<= fp-count 1000000)
+                   (<= 0 has-magic) (<= has-magic 1)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (not (= has-magic 0)) (= result 0))
+                  (or (= result 0)
+                      (and (= has-magic 1)
+                           (<= 64 frame-bytes) (<= frame-bytes 262144)
+                           (<= 0 row-count) (<= row-count 4096)
+                           (<= 0 fp-count) (<= fp-count 4096)))
+                  (or (= result 1)
+                      (not (= has-magic 1))
+                      (< frame-bytes 64) (> frame-bytes 262144)
+                      (< row-count 0) (> row-count 4096)
+                      (< fp-count 0) (> fp-count 4096))))
+    (if (and (= has-magic 1)
+             (<= 64 frame-bytes) (<= frame-bytes 262144)
+             (<= 0 row-count) (<= row-count 4096)
+             (<= 0 fp-count) (<= fp-count 4096))
+      1
+      0))
+
+  ;; Deterministic JS async & fetch budget guard: csp-ok==1, timers <= 32, microtasks <= 64, pending-fetches <= 8.
+  (def sec-js-async-fetch-ok ((timers i64) (microtasks i64) (pending-fetches i64) (csp-ok i64)) -> i64
+    (requires (and (<= -1000000 timers) (<= timers 1000000)
+                   (<= -1000000 microtasks) (<= microtasks 1000000)
+                   (<= -1000000 pending-fetches) (<= pending-fetches 1000000)
+                   (<= 0 csp-ok) (<= csp-ok 1)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (not (= csp-ok 0)) (= result 0))
+                  (or (= result 0)
+                      (and (= csp-ok 1)
+                           (<= 0 timers) (<= timers 32)
+                           (<= 0 microtasks) (<= microtasks 64)
+                           (<= 0 pending-fetches) (<= pending-fetches 8)))
+                  (or (= result 1)
+                      (not (= csp-ok 1))
+                      (< timers 0) (> timers 32)
+                      (< microtasks 0) (> microtasks 64)
+                      (< pending-fetches 0) (> pending-fetches 8))))
+    (if (and (= csp-ok 1)
+             (<= 0 timers) (<= timers 32)
+             (<= 0 microtasks) (<= microtasks 64)
+             (<= 0 pending-fetches) (<= pending-fetches 8))
+      1
+      0))
+
+  ;; CSS selector & pseudo-element anti-DoS guard: tokens <= 128, compounds <= 64, pseudo-len <= 256, depth <= 1.
+  (def sec-css-sel-pseudo-ok ((sel-tokens i64) (compound-cnt i64) (pseudo-len i64) (pseudo-depth i64)) -> i64
+    (requires (and (<= -1000000 sel-tokens) (<= sel-tokens 1000000)
+                   (<= -1000000 compound-cnt) (<= compound-cnt 1000000)
+                   (<= -1000000 pseudo-len) (<= pseudo-len 1000000)
+                   (<= -1000000 pseudo-depth) (<= pseudo-depth 1000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (<= 0 sel-tokens) (<= sel-tokens 128)
+                           (<= 0 compound-cnt) (<= compound-cnt 64)
+                           (<= 0 pseudo-len) (<= pseudo-len 256)
+                           (<= 0 pseudo-depth) (<= pseudo-depth 1)))
+                  (or (= result 1)
+                      (< sel-tokens 0) (> sel-tokens 128)
+                      (< compound-cnt 0) (> compound-cnt 64)
+                      (< pseudo-len 0) (> pseudo-len 256)
+                      (< pseudo-depth 0) (> pseudo-depth 1))))
+    (if (and (<= 0 sel-tokens) (<= sel-tokens 128)
+             (<= 0 compound-cnt) (<= compound-cnt 64)
+             (<= 0 pseudo-len) (<= pseudo-len 256)
+             (<= 0 pseudo-depth) (<= pseudo-depth 1))
       1
       0)))

@@ -268,22 +268,11 @@
              (parts (keep-some (list p1 p2))))
         (if (null parts) nil (cons nil (cat ".amlb v2: " (string-join parts sep))))))))
 
-;; Builds the gated (positive? . text) badge for browser-3 (Tab Isolation Recycle), or nil when missing data.
-(def- badge-recycle (v-al v-bn v-c v-nd v-rs sep)
-  (if (beats-all-p v-al (list v-bn v-c v-nd v-rs))
-    (let* ((p1 (let ((r (ratio-opt v-bn v-al))) (if (null r) nil (cat (fmt-f1 r) "x Bun"))))
-           (p2 (let ((r (ratio-opt v-rs v-al))) (if (null r) nil (cat (fmt-f1 r) "x Rust"))))
-           (p3 (if (and (null p1) (null p2))
-                 (let ((r (ratio-opt v-c v-al))) (if (null r) nil (cat (fmt-f1 r) "x C11")))
-                 nil))
-           (parts (keep-some (list p1 p2 p3))))
-      (cons t (if (null parts) (cat "#1 (" (fmt-us v-al) ")") (cat "#1: " (string-join parts sep)))))
-    (let* ((p1 (cmp-ratio-text v-al v-bn "Bun"))
-           (p2 (cmp-ratio-text v-al v-rs "Rust"))
-           (p3 (if (and (null p1) (null p2)) (cmp-ratio-text v-al v-c "C11") nil))
-           (p4 (if (and (null p1) (null p2) (null p3)) (cmp-ratio-text v-al v-nd "Node") nil))
-           (parts (keep-some (list p1 p2 p3 p4))))
-      (if (null parts) nil (cons nil (string-join parts sep))))))
+;; Builds the truthful non-ratio badge for browser-3 (Tab Isolation Recycle).
+(def- badge-recycle (v-al v-al-ld sep)
+  (if (and (pos-finite-f64-p v-al) (pos-finite-f64-p v-al-ld))
+    (cons nil (cat "os_ref 20-domain DRAIN_SLOT" sep "idle vs loaded"))
+    nil))
 
 ;; Builds the gated (positive? . text) badge for browser-4 (Sandboxed Reactivity), or nil when missing data.
 (def- badge-reactive (v-amlv1 v-nd v-bn v-jbc v-ast sep)
@@ -309,6 +298,7 @@
          (avl (mget data "aml_vs_legacy"))
          (pf (mget eng "paint_full_720p_us"))
          (tr (mget eng "tab_recycle_us"))
+         (trl (mget eng "tab_recycle_loaded_us"))
          (rx (mget eng "reactive_ns"))
          (pa (mget avl "parse_audit_us"))
          (cf (mget avl "cold_first_frame_us"))
@@ -324,6 +314,7 @@
          (v-amlb-cf (jnum cf "amlb"))
          (v-leg-cf (jnum cf "legacy_html5_css4"))
          (v-al-tr (jnum tr "alien"))
+         (v-al-trl (let ((v (jnum trl "alien"))) (if (null v) (error "gen_browser_svgs: missing engines.tab_recycle_loaded_us.alien") v)))
          (v-bn-tr (jnum tr "bun_jsc"))
          (v-c-tr (jnum tr "c_o3"))
          (v-nd-tr (jnum tr "node_v8"))
@@ -346,14 +337,15 @@
                   (vec ".amlb Cold 720p" v-amlb-cf "#0f766e" "#2dd4bf" nil t "")
                   (vec "Legacy Cold 720p" v-leg-cf "#b45309" "#f59e0b" nil nil "")))
          (rows3 (list
-                  (vec "AlienOS (20-domain)" v-al-tr "#0f766e" "#2dd4bf" nil t "")
-                  (vec "Bun (vm ctx)" v-bn-tr "#0284c7" "#38bdf8" nil nil "")
-                  (vec "C11 (fork/wait)" v-c-tr "#475569" "#94a3b8" nil nil "")
-                  (vec "Node.js (vm ctx)" v-nd-tr "#4f46e5" "#818cf8" nil nil "")
-                  (vec "Rust (process)" v-rs-tr "#b45309" "#f59e0b" nil nil "")))
+                  (vec "AlienOS idle (0q)" v-al-tr "#0f766e" "#2dd4bf" nil t "")
+                  (vec "AlienOS drained (2q)" v-al-trl "#14b8a6" "#5eead4" nil t "")
+                  (vec "Bun (VM ctx baseline)" v-bn-tr "#0284c7" "#38bdf8" nil nil "")
+                  (vec "C11 (OS fork baseline)" v-c-tr "#475569" "#94a3b8" nil nil "")
+                  (vec "Rust (OS proc baseline)" v-rs-tr "#b45309" "#f59e0b" nil nil "")
+                  (vec "Node.js (VM ctx baseline)" v-nd-tr "#4f46e5" "#818cf8" nil nil "")))
          (b1 (badge-paint v-al-p v-c-p v-rs-p v-bn-p v-nd-p (jnum dt "alien") sep))
          (b2 (badge-pipeline v-amlb-pa v-leg-pa v-amlb-cf v-leg-cf sep))
-         (b3 (badge-recycle v-al-tr v-bn-tr v-c-tr v-nd-tr v-rs-tr sep))
+         (b3 (badge-recycle v-al-tr v-al-trl sep))
          (b4 (badge-reactive v-amlv1 v-nd-rx v-bn-rx v-jbc v-ast sep))
          (r-ast (ratio-opt v-ast v-amlv1))
          (ast-note (if (null r-ast)
@@ -374,8 +366,8 @@
         (append
           (pair-entry out-dir "browser-3"
             "AlienBrowser: Tab Isolation Recycle"
-            (cat "Linear scale" sep "Lower is better" sep "Crash/respawn")
-            "20-domain AlienOS DRAIN_SLOT recycle vs Bun/Node VM contexts and C/Rust OS processes."
+            (cat "Linear scale" sep "Lower is better" sep "os_ref vs OS/VM")
+            "20-domain AlienOS DRAIN_SLOT idle (0q) and drained (2q) recycle alongside Bun/Node VM contexts and C/Rust OS process baselines."
             rows3 fmt-us b3)
           (pair-entry out-dir "browser-4"
             "AlienBrowser: Sandboxed Reactivity"

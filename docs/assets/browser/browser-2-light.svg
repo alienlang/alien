@@ -6,25 +6,25 @@
   <text x="16.0" y="29.0" font-size="16.5" font-weight="700" fill="#1f2328">AlienBrowser: AML vs Legacy Pipeline</text>
   <text x="16.0" y="48.0" font-size="13.5" fill="#57606a">Linear scale · Lower is better · 200-card page</text>
   <text x="16.0" y="72.0" font-size="14.5" font-weight="700" fill="#1f2328">.amlb Parse+Audit</text>
-  <text x="370.0" y="72.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">37 us</text>
+  <text x="370.0" y="72.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">35 us</text>
   <rect x="16.0" y="79.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="79.0" width="9.9" height="11.0" rx="4" fill="#0f766e"/>
+  <rect x="16.0" y="79.0" width="21.5" height="11.0" rx="4" fill="#0f766e"/>
   <text x="16.0" y="110.0" font-size="14.5" font-weight="700" fill="#1f2328">.aml Parse+Audit</text>
-  <text x="370.0" y="110.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">374 us</text>
+  <text x="370.0" y="110.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">414 us</text>
   <rect x="16.0" y="117.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="117.0" width="100.1" height="11.0" rx="4" fill="#14b8a6"/>
+  <rect x="16.0" y="117.0" width="254.0" height="11.0" rx="4" fill="#14b8a6"/>
   <text x="16.0" y="148.0" font-size="14.5" font-weight="600" fill="#57606a">HTML5+CSS4 Parse</text>
-  <text x="370.0" y="148.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">1180 us</text>
+  <text x="370.0" y="148.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">449 us</text>
   <rect x="16.0" y="155.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="155.0" width="315.7" height="11.0" rx="4" fill="#4f46e5"/>
+  <rect x="16.0" y="155.0" width="275.5" height="11.0" rx="4" fill="#4f46e5"/>
   <text x="16.0" y="186.0" font-size="14.5" font-weight="700" fill="#1f2328">.amlb Cold 720p</text>
-  <text x="370.0" y="186.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">203 us</text>
+  <text x="370.0" y="186.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">191 us</text>
   <rect x="16.0" y="193.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="193.0" width="54.3" height="11.0" rx="4" fill="#0f766e"/>
+  <rect x="16.0" y="193.0" width="117.2" height="11.0" rx="4" fill="#0f766e"/>
   <text x="16.0" y="224.0" font-size="14.5" font-weight="600" fill="#57606a">Legacy Cold 720p</text>
-  <text x="370.0" y="224.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">1323 us</text>
+  <text x="370.0" y="224.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">577 us</text>
   <rect x="16.0" y="231.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
   <rect x="16.0" y="231.0" width="354.0" height="11.0" rx="4" fill="#b45309"/>
   <rect x="16.0" y="256.0" width="354.0" height="30.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
-  <text x="193.0" y="275.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">.amlb v2: 31.9x parse · 6.5x cold 720p</text>
+  <text x="193.0" y="275.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">.amlb v2: 12.8x parse · 3.0x cold 720p</text>
 </svg>
