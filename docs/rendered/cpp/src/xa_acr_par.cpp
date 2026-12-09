@@ -818,13 +818,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
                         )
                       )
                     ),
-                    sexp(
-                      al_sym("xadd"),
-                      al_sym("i64"),
-                      sexp(al_sym("i64->ptr"), al_sym("w")),
-                      int64_t{56},
-                      int64_t{1}
-                    ),
                     sexp(al_sym("call-void"), "rt_acr_tbl_insert", al_sym("act")),
                     sexp(
                       al_sym("let"),
@@ -833,6 +826,17 @@ template <typename C> inline auto al_reverse(const C& xs) {
                         sexp(al_sym("need_wake"), al_sym("i64"), int64_t{0})
                       ),
                       sexp(al_sym("call-void"), "rt_spin_lock", al_sym("w")),
+                      sexp(
+                        al_sym("store"),
+                        al_sym("i64"),
+                        sexp(al_sym("i64->ptr"), al_sym("w")),
+                        int64_t{56},
+                        sexp(
+                          al_sym("+"),
+                          sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("w")), int64_t{56}),
+                          int64_t{1}
+                        )
+                      ),
                       sexp(al_sym("call-void"), "rt_acr_runq_push_locked", al_sym("w"), al_sym("act")),
                       sexp(
                         al_sym("if"),

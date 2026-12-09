@@ -278,12 +278,12 @@ private func xaAcrParSpawnRoutines() -> Any? {
                                                 ["store", "i64", ["i64->ptr", "act"], 24, "srsp"]
                                             ]
                                         ],
-                                        ["xadd", "i64", ["i64->ptr", "w"], 56, 1],
                                         ["call-void", "rt_acr_tbl_insert", "act"],
                                         [
                                             "let",
                                             [["wake_peer", "i64", 0], ["need_wake", "i64", 0]],
                                             ["call-void", "rt_spin_lock", "w"],
+                                            ["store", "i64", ["i64->ptr", "w"], 56, ["+", ["load", "i64", ["i64->ptr", "w"], 56], 1]],
                                             ["call-void", "rt_acr_runq_push_locked", "w", "act"],
                                             [
                                                 "if",

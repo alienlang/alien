@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 99 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 100 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -129,6 +129,11 @@ def xa_gtyp_eval(expr, env, kstk, state, dyn):
                     return xa_gtyp_cont(None, env, kstk, state, dyn)
                 else:
                     scrut = head(args)
+                    _lchk = (
+                        xa_mty_chk_legacy_case(scrut, tail(args), env, state, dyn)
+                        if (pairp(scrut) and al_equal(head(scrut), sym("if")))
+                        else True
+                    )
                     hasdef = xa_gtyp_case_has_def_p(tail(args), None)
                     return xa_gtyp_eval(scrut, env, cons([8, scrut, tail(args), hasdef, env], kstk), state, dyn)
             elif al_equal(__xar_case_k, sym("and")):
@@ -137,6 +142,13 @@ def xa_gtyp_eval(expr, env, kstk, state, dyn):
                 elif (tail(args) is None):
                     return xa_gtyp_eval(head(args), env, cons([9, env, None], kstk), state, dyn)
                 else:
+                    _lchk = (
+                        xa_mty_chk_legacy_and(expr, env, state, dyn)
+                        if (pairp(head(args)) and
+                            symbolp(head(head(args))) and
+                            al_equal(str(head(head(args))), "__xa_plain_vec_p"))
+                        else True
+                    )
                     items = xa_gtyp_short_circuit_items(args, True, env, state, dyn, None)
                     return xa_gtyp_eval(head(args), env, cons([4, tail(items), True, [9, env, True]], kstk), state, dyn)
             elif al_equal(__xar_case_k, sym("or")):
@@ -411,17 +423,22 @@ def xa_gtyp_cont_at(val, env, kstk, state, dyn):
         elif al_equal(__xar_case_k, 15):
             return xa_gtyp_cont(["g", "future", [xa_gtyp_primary_type(val, head(dyn))]], fr[1], rem, state, dyn)
         else:
-            dval = xa_gtyp_deref(val, head(dyn))
+            dval = xa_gtyp_deref_raw(val, head(dyn))
             multi = fr[2]
             if (al_equal(dval, "bool") or al_equal(dval, "nil")):
                 return xa_gtyp_cont("bool", fr[1], rem, state, dyn)
+            elif (al_truthy(multi) and al_truthy(xa_gtyp_ea_p(dval))):
+                return xa_gtyp_cont(["ea"], fr[1], rem, state, dyn)
+            elif (al_truthy(multi) and al_truthy(xa_gtyp_ja_p(dval))):
+                return xa_gtyp_cont(xa_gtyp_mk_ja([dval, "nil"]), fr[1], rem, state, dyn)
             elif (al_truthy(multi) and (not (dval is None)) and (not al_equal(dval, "__err__"))):
                 return xa_gtyp_cont(xa_gtyp_mk_opt_k(dval, True), fr[1], rem, state, dyn)
             else:
                 return xa_gtyp_cont((None if al_truthy(multi) else val), fr[1], rem, state, dyn)
 
 # `cont-at` kind-1 frame (branch join): widens `or` operands, joins the per-branch value into `nacc` with the current
-# strictness mode, and either finalizes (last branch) or evaluates the next queued branch.
+# strictness mode, and either finalizes (last branch, preserving non-exhaustive obligations/provenance via
+# `xa-gtyp-join-nonexh`) or evaluates the next queued branch.
 # local
 def xa_gtyp_cont_at_1(val, env, fr, rem, state, dyn):
     todo = fr[2]
@@ -429,8 +446,8 @@ def xa_gtyp_cont_at_1(val, env, fr, rem, state, dyn):
     jval = (
         (
             lambda dv:
-                ("__err__" if al_equal(dv, "nil") else (nth(1, dv) if (pairp(dv) and al_equal(head(dv), "?")) else val))
-        )(xa_gtyp_deref(val, head(dyn)))
+                ("__err__" if al_equal(dv, "nil") else (xa_gtyp_ja_strip_nil(dv) if al_truthy(xa_gtyp_ja_p(dv)) else (nth(1, dv) if (pairp(dv) and al_equal(head(dv), "?")) else val)))
+        )(xa_gtyp_deref_raw(val, head(dyn)))
         if (al_eq(keep, sym("or")) and (not (todo is None)))
         else val
     )
@@ -442,7 +459,11 @@ def xa_gtyp_cont_at_1(val, env, fr, rem, state, dyn):
     nacc = head(jr)
     dyn1 = tail(jr)
     if (todo is None):
-        return xa_gtyp_cont(((None if (nacc is None) else nacc) if al_truthy(keep) else None), env, rem, state, dyn1)
+        return xa_gtyp_cont((
+            (None if (nacc is None) else nacc)
+            if al_truthy(keep)
+            else xa_gtyp_join_nonexh(nacc, head(dyn1))
+        ), env, rem, state, dyn1)
     else:
         nx = head(todo)
         return xa_gtyp_eval(head(nx), tail(nx), cons([1, nacc, tail(todo), keep], rem), state, dyn1)
@@ -507,8 +528,9 @@ def xa_gtyp_cont_at_3(val, fr, rem, state, dyn):
         nrhs = nth(1, bn)
         return xa_gtyp_eval(nrhs, nenv, cons([3, nvn, tail(btodo), bprog, nenv, tail(dyn), nrhs], rem), state, dyn)
 
-# `cont-at` kind-7 frame (`cond` arm continuation): joins the just-finished test's result into `tacc`, decides whether
-# the fallthrough is closed, and either runs the next clause or finalizes via `xa-gtyp-join-cond-arms`.
+# `cont-at` kind-7 frame (`cond` arm continuation): joins the just-finished test's result into `tacc` (preserving
+# join-synthesized `"ja"` provenance), decides whether the fallthrough is closed, and either runs the next clause or
+# finalizes via `xa-gtyp-join-cond-arms`.
 # local
 def xa_gtyp_cont_at_7(val, fr, rem, state, dyn):
     cls = fr[1]
@@ -530,8 +552,8 @@ def xa_gtyp_cont_at_7(val, fr, rem, state, dyn):
         else arms
     )
     strict_p = state[10]
-    dt = xa_gtyp_deref(xa_gtyp_primary_type(val, head(dyn)), head(dyn))
-    vt0 = ("bool" if al_truthy(isdef) else (xa_gtyp_deref(nth(1, dt), head(dyn)) if (pairp(dt) and al_equal(head(dt), "?") and pairp(tail(dt))) else dt))
+    dt = xa_gtyp_deref_raw(xa_gtyp_primary_type(val, head(dyn)), head(dyn))
+    vt0 = ("bool" if al_truthy(isdef) else (xa_gtyp_ja_strip_nil(dt) if al_truthy(xa_gtyp_ja_p(dt)) else (xa_gtyp_deref_raw(nth(1, dt), head(dyn)) if (pairp(dt) and al_equal(head(dt), "?") and pairp(tail(dt))) else dt)))
     jr = (
         cons(tacc, dyn)
         if ((tonly is None) or ((not al_truthy(isdef)) and al_equal(vt0, "nil")))
@@ -553,8 +575,12 @@ def xa_gtyp_cont_at_11(val, fr, rem, state, dyn):
     declt = fr[1]
     oenv = fr[2]
     cval = xa_gtyp_primary_type(val, head(dyn))
-    if (declt is None):
-        return xa_gtyp_cont(cval, oenv, rem, state, dyn)
+    if ((declt is None) or al_truthy(xa_gtyp_ea_p(declt))):
+        return xa_gtyp_cont((
+            declt
+            if (al_truthy(xa_gtyp_ea_p(declt)) and (xa_gtyp_deref_raw(cval, head(dyn)) is None))
+            else cval
+        ), oenv, rem, state, dyn)
     elif al_equal(cval, "__err__"):
         return xa_gtyp_cont(declt, oenv, rem, state, dyn)
     else:
@@ -590,7 +616,8 @@ def xa_gtyp_chk_ret(expr, env, exp, state, dyn):
     tr = head(er)
     dyn1 = tail(er)
     _nt = xa_nt_gchk_refined(tr, exp, state, dyn1)
-    if ((exp is None) and (xa_gtyp_eff_claim_neg_p(tr, head(dyn1)) is None)):
+    if (((exp is None) or al_truthy(xa_gtyp_ea_p(exp))) and
+        (xa_gtyp_eff_claim_neg_p(tr, head(dyn1)) is None)):
         return dyn1
     else:
         dtr = xa_gtyp_deref(tr, head(dyn1))
@@ -837,6 +864,14 @@ def xa_gtyp_chk_loop(stk, state, dyn):
                     cr = xa_gtyp_chk_cond_cls(args, env, exp, state, dyn, rem, None)
                     return xa_gtyp_chk_loop(tail(cr), state, head(cr))
                 elif al_equal(__xar_case_k, sym("case")):
+                    _lchk = (
+                        xa_mty_chk_legacy_case(head(args), tail(args), env, state, dyn)
+                        if (pairp(args) and
+                            pairp(tail(args)) and
+                            pairp(head(args)) and
+                            al_equal(head(head(args)), sym("if")))
+                        else True
+                    )
                     sr = (xa_gtyp_eval(head(args), env, None, state, dyn) if pairp(args) else cons(None, dyn))
                     dyn1 = tail(sr)
                     s1 = (xa_gtyp_chk_case_cls(head(args), tail(args), xa_sym_case_chk_gen(head(args), xa_gtyp_deref(head(sr), head(dyn1)), tail(args), None), env, exp, state, dyn1, rem) if pairp(tail(args)) else (rem if (exp is None) else cons([None, env, exp], rem)))
@@ -1130,7 +1165,7 @@ def xa_gtyp_infer_round(names, funs, ft2, st0, has_gen, msets, selfs, grtbl, wli
 def xa_gtyp_infer_one(fn, params, body, ptypes, sktmap, funs, ft2, st0, mset, grtbl, wlim, w):
     env0 = xa_gtyp_env_bind_params(params, ptypes, cons(None, None))
     state = xa_gtyp_make_state(fn, funs, ft2, st0, mset, grtbl, True, sktmap, wlim)
-    er = xa_gtyp_eval(xa_typ_last_expr(body), env0, None, state, xa_vlu_with_facts(xa_gtyp_init_dyn(st0, wlim, w), ptypes, None))
+    er = xa_gtyp_eval(xa_typ_last_expr(body), env0, None, state, xa_vlu_with_facts(xa_gtyp_with_fn(fn, xa_gtyp_init_dyn(st0, wlim, w)), ptypes, None))
     w1 = (w if (wlim is None) else tail(tail(er)))
     inf0 = xa_gtyp_resolve_eval(head(er), head(tail(er)), None)
     inf = ("fn" if (pairp(inf0) and
@@ -1316,14 +1351,24 @@ def xa_gtyp_infer_fix(names, funs, ft2, st0, has_gen, msets, selfs, grtbl, wlim,
         else:
             return xa_gtyp_infer_fix(names, funs, ft2, st0, has_gen, msets, selfs, nth(0, r), wlim, nth(1, r), (left - 1), cgnames, deps, nth(2, r), full, nth(3, r), nth(4, r), nth(5, r))
 
-# True when any element in type list `ts` is a compound pair (`(g ...)`, `(fn ...)`, `(or ...)`, etc.).
+# True when any element in type list `ts` is a compound pair (`(g ...)`, `(fn ...)`, `(or ...)`, etc.), ignoring `("ea")`.
 def xa_gtyp_list_has_pair_p(ts):
     if (ts is None):
         return None
-    elif pairp(head(ts)):
+    elif (pairp(head(ts)) and (not al_truthy(xa_gtyp_ea_p(head(ts))))):
         return True
     else:
         return xa_gtyp_list_has_pair_p(tail(ts))
+
+# Predicate returning `t` when every element in an evaluated parameter type list is `nil` or explicit `("ea")`.
+# local
+def xa_gtyp_all_any_p(xs):
+    if (xs is None):
+        return True
+    elif ((not (head(xs) is None)) and (not al_truthy(xa_gtyp_ea_p(head(xs))))):
+        return None
+    else:
+        return xa_gtyp_all_any_p(tail(xs))
 
 # Runs generic bidirectional typechecking across every function in the module using inferred `grtbl` return types,
 # carrying the sandbox work clock `w` across functions when `wlim` is set; returns the final clock.
@@ -1374,7 +1419,7 @@ def xa_gtyp_chk_defuns_idx(names, funs, ft2, st0, has_gen, gidx, midx, tpidx, ef
             mset = msets.get(fn)
             env0 = xa_gtyp_env_bind_params(params, ptypes, cons(None, None))
             state = xa_gtyp_make_state(fn, funs, ft2, st0, mset, grtbl, None, sktmap, wlim)
-            dyn0 = xa_gtyp_chk_loop(xa_gtyp_chk_push_seq(body, env0, ret, None), state, xa_vlu_with_facts(xa_gtyp_init_dyn(st0, wlim, w), ptypes, ret))
+            dyn0 = xa_gtyp_chk_loop(xa_gtyp_chk_push_seq(body, env0, ret, None), state, xa_vlu_with_facts(xa_gtyp_with_fn(fn, xa_gtyp_init_dyn(st0, wlim, w)), ptypes, ret))
             dyn = xa_gtyp_eff_tp_drain(state, dyn0)
             return xa_gtyp_chk_defuns_idx(tail(names), funs, ft2, st0, has_gen, gidx, midx, tpidx, efidx, fnidx, msets, grtbl, wlim, (w if (wlim is None) else tail(dyn)))
 
@@ -1434,7 +1479,7 @@ def xa_gtyp_build_mono(ks, gidx, tpidx, efidx, alltp, st0, acc):
                 return xa_gtyp_build_mono(tail(ks), gidx, tpidx, efidx, alltp, st0, acc)
             else:
                 hasc = xa_gtyp_list_has_pair_p(iptypes)
-                allnil = xa_gtyp_all_nil_p(iptypes)
+                allnil = xa_gtyp_all_any_p(iptypes)
                 return xa_gtyp_build_mono(tail(ks), gidx, tpidx, efidx, alltp, st0, map_put(acc, fn, [xa_list_len(rawps), iptypes, hasret, iret, hasc, allnil]))
 
 # Pre-normalizes `ft2` signatures not covered by `gidx` into `#(argc ptypes ret has-compound all-nil-p)`.
@@ -1451,7 +1496,7 @@ def xa_gtyp_build_ft2_norm(ks, ft2, gidx, has_gen, st0, acc):
             rbase = xa_gtyp_norm_base(tail(fhit))
             rt = (None if (al_truthy(has_gen) and al_truthy(xa_typ_stypes_generic_p(rbase, st0))) else rbase)
             hasc = xa_gtyp_list_has_pair_p(ptypes)
-            allnil = xa_gtyp_all_nil_p(ptypes)
+            allnil = xa_gtyp_all_any_p(ptypes)
             return xa_gtyp_build_ft2_norm(tail(ks), ft2, gidx, has_gen, st0, map_put(acc, fn, [xa_list_len(ptypes), ptypes, rt, hasc, allnil]))
 
 # Pre-indexes raw signatures once for this checker invocation, including cross-module signatures.
@@ -1524,7 +1569,7 @@ def xa_gtyp_check_mod_lim(names, funs, tops, ft2, st0, msets, wlim):
     else:
         tmset = xa_typ_scan_mset_loop(tops, None)
         tstate = xa_gtyp_make_state("<top>", funs, ft2, st0_2, tmset, gr3, None, None, wlim)
-        tdyn = xa_gtyp_chk_loop(xa_gtyp_chk_push_seq(tops, cons(None, None), None, None), tstate, xa_gtyp_init_dyn(st0_2, wlim, w3))
+        tdyn = xa_gtyp_chk_loop(xa_gtyp_chk_push_seq(tops, cons(None, None), None, None), tstate, xa_gtyp_with_fn("<top>", xa_gtyp_init_dyn(st0_2, wlim, w3)))
         _dr = xa_gtyp_eff_tp_drain(tstate, tdyn)
         return True
 

@@ -115,8 +115,24 @@
        "             (fx= (u8-vec-ref v1 90) (u8-vec-ref v0 90))\n"
        "             (fx= (u8-vec-ref v0 13) (fxand (fx+ (fx* 13 37) 11) 255))\n"
        "             (fx= (u8-vec-ref v2 0) 255) (fx= (u8-vec-ref v3 159) 52)\n"
-       "             (eq v4 v3) (eq v5 v3))\n"
-       "      1 0)))\n"))
+       "             (eq v4 v3) (eq v5 v3)\n"
+       "             ;; Boundary lengths around 64-byte ERMS rep stosq/stosb threshold (63, 64, 65, 71, 72, 73)\n"
+       "             (fx= (chk-fill-lens v0 '(1 7 8 15 63 64 65 71 72 73 128)) 1)\n"
+       "             ;; u8-vec-eq-range across SIMD 16B / 8B / scalar lengths + mismatch at first/last byte\n"
+       "             (u8-vec-eq-range v0 0 v0 0 160) (u8-vec-eq-range v0 17 v0 17 0)\n"
+       "             (u8-vec-eq-range v1 13 (u8-vec-make 77 170) 0 77)\n"
+       "             (not (u8-vec-eq-range v1 12 (u8-vec-make 77 170) 0 77))\n"
+       "             (not (u8-vec-eq-range v1 13 (u8-vec-set (u8-vec-make 77 170) 76 171) 0 77))\n"
+       "             (u8-vec-eq-range v1 13 v1 29 33)\n"
+       "             (not (u8-vec-eq-range v0 0 v0 1 15)))\n"
+       "      1 0)))\n"
+       "(def- chk-fill-lens ((base u8-vec) (lens (list i64))) -> i64\n"
+       "  (if (null lens) 1\n"
+       "    (let* ((n (car lens)) (off 11) (f (u8-vec-fill base off n 165)) (ref (u8-vec-make n 165)))\n"
+       "      (if (and (fx= (u8-vec-ref f (fx- off 1)) (u8-vec-ref base (fx- off 1)))\n"
+       "               (fx= (u8-vec-ref f (fx+ off n)) (u8-vec-ref base (fx+ off n)))\n"
+       "               (u8-vec-eq-range f off ref 0 n))\n"
+       "        (chk-fill-lens base (cdr lens)) 0))))\n"))
 
 ;; Part 3 of cross-target parity suite: affine in-place eq checks, arena fallback, first-class funcall/apply, and main.
 (def- src-parity-part3 () -> str
@@ -146,7 +162,7 @@
        "(def- chk-first-class () -> i64\n"
        "  (let* ((f-r16 u8-vec-u16-at) (f-r32 u8-vec-u32-at) (f-r56 u8-vec-u56-at)\n"
        "         (f-w16 u8-vec-set-u16) (f-w32 u8-vec-set-u32) (f-w56 u8-vec-set-u56)\n"
-       "         (f-cp u8-vec-copy) (f-fl u8-vec-fill)\n"
+       "         (f-cp u8-vec-copy) (f-fl u8-vec-fill) (f-eq u8-vec-eq-range)\n"
        "         (v0 (u8-vec-make 16 1))\n"
        "         (v1 (funcall f-w16 v0 0 43981))\n"
        "         (v2 (apply f-w32 (list v1 2 305419896)))\n"
@@ -158,6 +174,8 @@
        "             (fx= (funcall f-r56 v3 9) 281474976710655)\n"
        "             (fx= (u8-vec-u32-at v4 0) 305419896)\n"
        "             (fx= (u8-vec-ref v5 7) 200)\n"
+       "             (funcall f-eq v5 6 (u8-vec-make 3 200) 0 3)\n"
+       "             (not (apply f-eq (list v5 5 (u8-vec-make 3 200) 0 3)))\n"
        "             (fx= (u8-vec-ref v0 0) 1))\n"
        "      1 0)))\n"
        "(def main () -> i64 !io\n"
@@ -226,6 +244,13 @@
        "      (must-err (lambda () (u8-vec-fill v 1 maxfx 0)) \"Index out of bounds\")\n"
        "      (must-err (lambda () (u8-vec-fill v maxfx 1 0)) \"Index out of bounds\")\n"
        "      (must-err (lambda () (u8-vec-fill v 5 4 0)) \"Index out of bounds\")\n"
+       "      (must-err (lambda () (u8-vec-eq-range \"ab\" 0 v 0 0)) \"expects a u8-vec\")\n"
+       "      (must-err (lambda () (u8-vec-eq-range v 0 \"ab\" 0 0)) \"expects a u8-vec\")\n"
+       "      (must-err (lambda () (u8-vec-eq-range v -1 v 0 0)) \"Index out of bounds\")\n"
+       "      (must-err (lambda () (u8-vec-eq-range v 0 v -1 0)) \"Index out of bounds\")\n"
+       "      (must-err (lambda () (u8-vec-eq-range v 0 v 0 -1)) \"Index out of bounds\")\n"
+       "      (must-err (lambda () (u8-vec-eq-range v 5 v 0 4)) \"Index out of bounds\")\n"
+       "      (must-err (lambda () (u8-vec-eq-range v 1 v 0 maxfx)) \"Index out of bounds\")\n"
        "      (chk-affine-no-mut)))\n"
        "    0))\n"))
 
@@ -354,7 +379,7 @@
          (e2-bin (sh/path-join td "err_o2"))
          (air-out (run-ok (list "./build/alien" "-O2" "--strict-types" "--emit-air-l" "--file" strict-aln) "emit air-l"))
          (want "(1 1 1 1 1 1)")
-         (err-want "(1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1)"))
+         (err-want "(1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1)"))
     ;; Confirm proven u8-vec loads lower inline (no rt_b_u8_vec_u*_at calls in sum-bor) and u56 uses i32+i16+i8.
     (if (or (fx>= (string-find air-out "rt_b_u8_vec_u16_at" 0) 0)
             (fx>= (string-find air-out "rt_b_u8_vec_u32_at" 0) 0)
@@ -382,7 +407,7 @@
         (error (cat "x64 parity mismatch: O1=" oo1 " O2=" oo2 " 64K=" o64)) t)
       (if (not (and (equal eo1 err-want) (equal eo2 err-want) (equal e64 err-want)))
         (error (cat "x64 error matrix mismatch: O1=" eo1 " O2=" eo2 " 64K=" e64)) t)
-      (print "PASS x86-64: -O1==-O2==GC64K, inline AIR-L, --caps none --strict-types --verify-ir, 34/34 errors")
+      (print "PASS x86-64: -O1==-O2==GC64K, inline AIR-L, --caps none --strict-types --verify-ir, 41/41 errors")
       want)))
 
 ;; Verifies XAO cache, ACR+XAO, native --out-obj, --lib --out-obj, and sandbox fuel exhaustion.
@@ -428,12 +453,12 @@
       (let ((o1 (first-line (run-ok (list qemu a64-o1 "--call" "main") "run a64 -O1")))
             (o2 (first-line (run-ok (list qemu a64-o2 "--call" "main") "run a64 -O2")))
             (oe (first-line (run-ok (list qemu a64-err "--call" "main") "run a64 err")))
-            (err-want "(1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1)"))
+            (err-want "(1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1)"))
         (if (not (and (equal o1 want) (equal o2 want)))
           (error (cat "aarch64 parity mismatch: O1=" o1 " O2=" o2)) t)
         (if (not (equal oe err-want))
           (error (cat "aarch64 error matrix mismatch: " oe)) t)
-        (print "PASS aarch64 (qemu-aarch64): -O1==-O2==x86-64, 34/34 errors")
+        (print "PASS aarch64 (qemu-aarch64): -O1==-O2==x86-64, 41/41 errors")
         t))))
 
 ;; Verifies wasm32-wasi, wasm32-web (Node + Bun + --wasm-embedded), 0 B unused tree-shaking, and used size delta.
@@ -492,7 +517,7 @@
          (bench-bin (sh/path-join td "row_bench"))
          (ep (first-line (run-ok (list "./build/alien-eval" "--eval-file" par-aln "--call" "main") "eval par")))
          (ee (first-line (run-ok (list "./build/alien-eval" "--eval-file" err-aln "--call" "main") "eval err")))
-         (err-want "(1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1)"))
+         (err-want "(1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1)"))
     (if (not (and (equal ep want) (equal ee err-want)))
       (error (cat "alien-eval mismatch: par=" ep " err=" ee)) t)
     (write-file opt-aln
@@ -528,7 +553,7 @@
         (error "negative uniqueness checks for u8-vec-copy should have been rejected") t)
       (if (not (s/starts-with ob "(1 "))
         (error (cat "row microbench parity failed: " ob)) t)
-      (print (cat "PASS alien-eval (34/34 errors), alien-opt (non-DCE), affine alloc=0B (shared="
+      (print (cat "PASS alien-eval (41/41 errors), alien-opt (non-DCE), affine alloc=0B (shared="
                   (str ds) "B/500), uniqueness-neg=2/2, row microbench (ok byte_ns word_ns): " ob))
       t)))
 

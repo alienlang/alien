@@ -125,25 +125,38 @@
                       (fxor (fxshl (u8-vec-ref px (fx+ off 2)) 8)
                             (u8-vec-ref px (fx+ off 3)))))))))
 
-  ;; Build a solid RGBA pixel span of npx pixels using strbuf-push-backref! (one exact allocation).
-  (def- solid-span ((npx i64) (rgba i64)) -> str
-    (if (fx<= npx 0)
-      ""
-      (let* ((c (opaque-rgba rgba))
-             ((s0 !strbuf) (strbuf-new (fxshl npx 2)))
-             ((s1 !strbuf) (strbuf-push-byte! s0 (fxand (fxshr c 24) 255)))
-             ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr c 16) 255)))
-             ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr c 8) 255)))
-             ((s4 !strbuf) (strbuf-push-byte! s3 255)))
-        (strbuf-to-str (strbuf-push-backref! s4 4 (fx- (fxshl npx 2) 4))))))
+  ;; Pack opaque RGBA channels (r, g, b, 255) into little-endian u32 word matching memory byte order [r, g, b, 255].
+  (def- rgba-le-u32 ((r i64) (g i64) (b i64)) -> i64
+    (fxor (fxand r 255)
+          (fxor (fxshl (fxand g 255) 8)
+                (fxor (fxshl (fxand b 255) 16) (fxshl 255 24)))))
+
+  ;; Convert packed 0xRRGGBBAA color to little-endian opaque pixel word [r, g, b, 255].
+  (def- rgba-to-le ((rgba i64)) -> i64
+    (rgba-le-u32 (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255) (fxand (fxshr rgba 8) 255)))
+
+  ;; Exponentially double a seeded prefix of `have` bytes at `base` until `want` bytes are filled (zero allocation).
+  (def- fill-double! ((buf !u8-vec) (base i64) (have i64) (want i64)) -> !u8-vec
+    (if (fx>= have want)
+      buf
+      (let* ((rem (fx- want have))
+             (step (if (fx< have rem) have rem))
+             ((b1 !u8-vec) (u8-vec-copy buf (fx+ base have) buf base step)))
+        (fill-double! b1 base (fx+ have step) want))))
+
+  ;; Fill a contiguous span of `nbytes` bytes (multiple of 4) at `base` with opaque RGBA `rgba` in place (zero alloc).
+  (def- fill-span! ((buf !u8-vec) (base i64) (nbytes i64) (rgba i64)) -> !u8-vec
+    (if (fx< nbytes 4)
+      buf
+      (let (((b1 !u8-vec) (u8-vec-set-u32 buf base (rgba-to-le rgba))))
+        (fill-double! b1 base 4 nbytes))))
 
   ;; Allocate a w x h framebuffer (clamped to certified limits) filled with opaque bg-rgba.
   (def os-paint-fb-new ((w i64) (h i64) (bg-rgba i64)) -> UiFramebuffer
     (let* ((ww (min-i (UI-MAX-FB-W) (max-i 0 w))) (hh (min-i (UI-MAX-FB-H) (max-i 0 h)))
-           ((b0 !u8-vec) (u8-vec-make (fxshl (fx* ww hh) 2) 0))
-           ((b1 !u8-vec) (if (and (fx> ww 0) (fx> hh 0))
-                           (u8-vec-copy-str-2d b0 0 (fxshl ww 2) hh (solid-span ww bg-rgba))
-                           b0)))
+           (nbytes (fxshl (fx* ww hh) 2))
+           ((b0 !u8-vec) (u8-vec-make nbytes 0))
+           ((b1 !u8-vec) (if (fx> nbytes 0) (fill-span! b0 0 nbytes bg-rgba) b0)))
       (make-uiframebuffer ww hh b1)))
 
   ;; Intersect two [x0, y0, x1, y1) clip boxes.
@@ -243,8 +256,15 @@
              (y1 (add-clamp-hi y h cy1)))
         (if (or (fx<= x1 x0) (fx<= y1 y0))
           buf
-          (u8-vec-copy-str-2d buf (fxshl (fx+ (fx* y0 bw) x0) 2) (fxshl bw 2) (fx- y1 y0)
-                              (solid-span (fx- x1 x0) rgba))))))
+          (let* ((rw (fx- x1 x0)) (rh (fx- y1 y0))
+                 (stride (fxshl bw 2)) (rbytes (fxshl rw 2))
+                 (off0 (fxshl (fx+ (fx* y0 bw) x0) 2)))
+            (if (fx= rw bw)
+              (fill-span! buf off0 (fx* rbytes rh) rgba)
+              (let (((b1 !u8-vec) (fill-span! buf off0 rbytes rgba)))
+                (if (fx> rh 1)
+                  (u8-vec-blit-2d b1 (fx+ off0 stride) stride b1 off0 0 rbytes (fx- rh 1))
+                  b1))))))))
 
   ;; Stroke rectangle [x, x + w) x [y, y + h) with border width sw clamped within [1, min(w, h)], clipped to clip.
   (def- stroke-rect! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (w i64) (h i64) (sw i64) (rgba i64)
@@ -258,12 +278,6 @@
              ((b2 !u8-vec) (if (fx< ry bh) (fill-rect! b1 bw bh x ry w s rgba clip) b1))
              ((b3 !u8-vec) (fill-rect! b2 bw bh x y s h rgba clip)))
         (if (fx< rx bw) (fill-rect! b3 bw bh rx y s h rgba clip) b3))))
-
-  ;; Pack opaque RGBA channels (r, g, b, 255) into little-endian u32 word matching memory byte order [r, g, b, 255].
-  (def- rgba-le-u32 ((r i64) (g i64) (b i64)) -> i64
-    (fxor (fxand r 255)
-          (fxor (fxshl (fxand g 255) 8)
-                (fxor (fxshl (fxand b 255) 16) (fxshl 255 24)))))
 
   ;; Set one opaque pixel at (x, y) using one 32-bit store u8-vec-set-u32 when inside [cx0, cx1) x [cy0, cy1).
   (def- set-px-le! ((buf !u8-vec) (bw i64) (x i64) (y i64) (le-px i64)
@@ -283,6 +297,17 @@
                buf)))
         (glyph-cols! b1 bw gx py bits (fx+ col 1) le-px cx0 cy0 cx1 cy1))))
 
+  ;; Unrolled fast path for one unclipped 8-pixel glyph row at byte offset `off` (zero clip branches or recursion).
+  (def- glyph-row-fast! ((buf !u8-vec) (off i64) (bits i64) (le-px i64)) -> !u8-vec
+    (let* (((b0 !u8-vec) (if (fx= (fxand bits 128) 0) buf (u8-vec-set-u32 buf off le-px)))
+           ((b1 !u8-vec) (if (fx= (fxand bits 64) 0) b0 (u8-vec-set-u32 b0 (fx+ off 4) le-px)))
+           ((b2 !u8-vec) (if (fx= (fxand bits 32) 0) b1 (u8-vec-set-u32 b1 (fx+ off 8) le-px)))
+           ((b3 !u8-vec) (if (fx= (fxand bits 16) 0) b2 (u8-vec-set-u32 b2 (fx+ off 12) le-px)))
+           ((b4 !u8-vec) (if (fx= (fxand bits 8) 0) b3 (u8-vec-set-u32 b3 (fx+ off 16) le-px)))
+           ((b5 !u8-vec) (if (fx= (fxand bits 4) 0) b4 (u8-vec-set-u32 b4 (fx+ off 20) le-px)))
+           ((b6 !u8-vec) (if (fx= (fxand bits 2) 0) b5 (u8-vec-set-u32 b5 (fx+ off 24) le-px))))
+      (if (fx= (fxand bits 1) 0) b6 (u8-vec-set-u32 b6 (fx+ off 28) le-px))))
+
   ;; Draw one 8x16 glyph from os_ui_font for raw byte ch (os-ui-font-row maps bytes outside 0x20..0x7e to '?').
   (def- glyph-rows! ((buf !u8-vec) (bw i64) (gx i64) (gy i64) (ch i64) (row i64)
                      (le-px i64) (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)) -> !u8-vec
@@ -290,7 +315,12 @@
       buf
       (let* ((py (fx+ gy row))
              (bits (if (and (fx>= py cy0) (fx< py cy1)) (font/os-ui-font-row ch row) 0))
-             ((b1 !u8-vec) (if (fx= bits 0) buf (glyph-cols! buf bw gx py bits 0 le-px cx0 cy0 cx1 cy1))))
+             ((b1 !u8-vec)
+              (cond
+                ((fx= bits 0) buf)
+                ((and (fx>= gx cx0) (fx<= (fx+ gx 8) cx1))
+                 (glyph-row-fast! buf (fxshl (fx+ (fx* py bw) gx) 2) bits le-px))
+                (t (glyph-cols! buf bw gx py bits 0 le-px cx0 cy0 cx1 cy1)))))
         (glyph-rows! b1 bw gx gy ch (fx+ row 1) le-px cx0 cy0 cx1 cy1))))
 
   ;; Draw text string s with os_ui_font starting at (x, y) clipped to clip; every byte outside 0x20..0x7e maps to '?'.
@@ -566,27 +596,10 @@
       (let (((b0 !u8-vec) (u8-vec-make (fxshl (fx* w strip-h) 2) 0)))
         (draw-strip-into! b0 w strip-h strip-h st clock-str))))
 
-  ;; Compare bytes [i, n) of two u8-vecs: 56 bytes/iter (8 x u8-vec-u56-at) fast path + scalar tail.
-  (def- eq-bytes-loop ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
-    (cond
-      ((fx<= (fx+ i 56) n)
-       (if (and (fx= (u8-vec-u56-at a i) (u8-vec-u56-at b i))
-                (fx= (u8-vec-u56-at a (fx+ i 7)) (u8-vec-u56-at b (fx+ i 7)))
-                (fx= (u8-vec-u56-at a (fx+ i 14)) (u8-vec-u56-at b (fx+ i 14)))
-                (fx= (u8-vec-u56-at a (fx+ i 21)) (u8-vec-u56-at b (fx+ i 21)))
-                (fx= (u8-vec-u56-at a (fx+ i 28)) (u8-vec-u56-at b (fx+ i 28)))
-                (fx= (u8-vec-u56-at a (fx+ i 35)) (u8-vec-u56-at b (fx+ i 35)))
-                (fx= (u8-vec-u56-at a (fx+ i 42)) (u8-vec-u56-at b (fx+ i 42)))
-                (fx= (u8-vec-u56-at a (fx+ i 49)) (u8-vec-u56-at b (fx+ i 49))))
-         (eq-bytes-loop a b (fx+ i 56) n)
-         nil))
-      ((fx>= i n) t)
-      ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
-      (t (eq-bytes-loop a b (fx+ i 1) n))))
-
   ;; Mandatory Section 5.2 strip self-check: validates certified framebuffer & strip dimensions (ensuring every
   ;; indicator slot, label and Alien button fits on screen without overlap) AND exact full length 4 * w * h
-  ;; (rejecting truncated buffers), then re-renders the strip into a fresh scratch buffer and compares every byte.
+  ;; (rejecting truncated buffers), then re-renders the strip into a fresh scratch buffer and compares every byte
+  ;; via the SIMD-backed u8-vec-eq-range runtime comparator.
   (def os-paint-strip-verify ((fb UiFramebuffer) (strip-h i64) (st disp/UiStrip) (clock-str str)) -> bool
     (let* ((w (uiframebuffer-w fb)) (h (uiframebuffer-h fb)))
       (if (or (not (strip-dims-ok-p w h strip-h))
@@ -594,7 +607,7 @@
         nil
         (let ((n (fxshl (fx* w strip-h) 2))
               (scratch (os-paint-strip-scratch w strip-h st clock-str)))
-          (and (fx= (u8-vec-len scratch) n) (eq-bytes-loop (uiframebuffer-pixels fb) scratch 0 n))))))
+          (and (fx= (u8-vec-len scratch) n) (u8-vec-eq-range (uiframebuffer-pixels fb) 0 scratch 0 n))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. Scene composition, launcher tile rendering and non-forgeable sealing
@@ -703,7 +716,7 @@
         (res/Err "ERR_ARG: invalid framebuffer dimensions or submission identity")
         (let* ((phs (os-paint-plan-placeholders d sc (uipaintmeta-placeholders meta)))
                ((b0 !u8-vec) (u8-vec-make (fxshl (fx* bw bh) 2) 0))
-               ((b1 !u8-vec) (u8-vec-copy-str-2d b0 0 (fxshl bw 2) bh (solid-span bw bg-rgba)))
+               ((b1 !u8-vec) (fill-span! b0 0 (fxshl (fx* bw bh) 2) bg-rgba))
                ((b2 !u8-vec) (paint-scene-loop! b1 bw bh d sc (disp/uiscene-paints sc) meta phs nil))
                ((b3 !u8-vec) (if (disp/uistrip-secure st)
                                (dim-loop! b2 (fxshl (fx* sh bw) 2) (fxshl (fx* bh bw) 2))

@@ -187,7 +187,7 @@
 (def xa-gtyp-absorb-deep-loop (stk subst n)
   (if (null stk)
     subst
-    (let* ((_c (xa-gtyp-size-chk n (* 4 (xa-gtyp-size-lim))))
+    (let* ((_c (xa-gtyp-size-chk-in n (* 4 (xa-gtyp-size-lim)) subst))
            (fk (xa-gtyp-flex-bot-key (car stk) subst))
            (subst (if (null fk)
                     subst
@@ -637,7 +637,7 @@
          (fntps (xa-sb-get-val (cat " ?gfntp:" fn) st0))
          (sktmap (xa-gtyp-ret-only-tmap fn rawps st0 (if (null fntps) nil (xa-gtyp-skolem-tmap fntps nil))))
          (ptypes (xa-rest-fix-ptypes fn st0 (xa-gtyp-raw-list rawps sktmap st0 nil)))
-         (dyni (xa-gtyp-init-dyn st0 wlim w))
+         (dyni (xa-gtyp-with-fn fn (xa-gtyp-init-dyn st0 wlim w)))
          (gret (if (null (cdr ghit)) (xa-sb-get-val fn grtbl) nil))
          (gfr (if (or (null gret) (xa-gtyp-widened-p gret)) nil (xa-gtyp-fresh-uvs-eval gret nil nil nil (cdr dyni))))
          (ret (cond
@@ -1024,7 +1024,7 @@
     (let* ((pr (car stk))
            (rem (cdr stk))
            (n (+ n0 1))
-           (_c (xa-gtyp-size-chk n (* 4 (xa-gtyp-size-lim))))
+           (_c (xa-gtyp-size-chk-in n (* 4 (xa-gtyp-size-lim)) subst))
            (t1 (xa-gtyp-deref (car pr) subst))
            (t2 (xa-gtyp-deref (cdr pr) subst)))
       (cond
@@ -1071,7 +1071,13 @@
         ;; top-level boundary guard (`xa-gtyp-unify-one`).
         ((and (null t1) (xa-gtrec-top-rec-p t2 subst)) (cons nil subst))
         ;; An unknown actual meeting an expected type with open variables binds them to `any`
-        ;; (`xa-gtyp-absorb-unk-deep`), so none can later be bound to a type making a definite effect claim.
+        ;; (`xa-gtyp-absorb-unk-deep`), so none can later be bound to a type making a definite effect claim;
+        ;; when the actual is join-synthesized `("ja" ...)` meeting a single open variable, bind that variable to it
+        ;; so provenance survives generic identity / container constructors.
+        ((and (null t1) (pairp t2) (equal (car t2) "uv")
+              (or (xa-gtyp-ja-p (xa-gtyp-deref-raw (car pr) subst))
+                  (xa-gtyp-ea-p (xa-gtyp-deref-raw (car pr) subst))))
+         (xa-gtyp-unify-loop-n rem (xa-avl-put (xa-gtyp-uv-key (nth 1 t2)) (xa-gtyp-deref-raw (car pr) subst) subst) n))
         ((and (null t1) (pairp t2) (not (equal (car t2) "eff")))
          (xa-gtyp-unify-loop-n rem (xa-gtyp-absorb-unk-deep (cdr pr) subst) n))
         ((and (equal t2 "__err__") (pairp t1) (equal (car t1) "uv"))
@@ -1417,7 +1423,7 @@
 (def xa-gtyp-unify-or-some-plain (t1 ms subst n)
   (if (null ms)
     (cons nil subst)
-    (let* ((_c (xa-gtyp-size-chk n (* 4 (xa-gtyp-size-lim))))
+    (let* ((_c (xa-gtyp-size-chk-in n (* 4 (xa-gtyp-size-lim)) subst))
            (r (xa-gtyp-unify-loop-n (list (cons t1 (car ms))) subst n)))
       (if (and (car r) (xa-vlu-tx-trial-ok-p (cdr r)))
         r
@@ -1434,7 +1440,7 @@
 (def xa-gtyp-unify-or-every (ss tk subst n)
   (if (null ss)
     (cons t subst)
-    (let* ((_c (xa-gtyp-size-chk n (* 4 (xa-gtyp-size-lim))))
+    (let* ((_c (xa-gtyp-size-chk-in n (* 4 (xa-gtyp-size-lim)) subst))
            (r (xa-gtyp-unify-loop-n (list (cons (car ss) tk)) subst n)))
       (if (car r) (xa-gtyp-unify-or-every (cdr ss) tk (cdr r) (+ n 1)) (cons nil subst)))))
 
@@ -1482,6 +1488,12 @@
              (s6 (if (null fn) s5 (xa-avl-put " ?fnnoms" fn s5)))
              (s7 (if (null nmk) s6 (xa-avl-put " ?effntp" nmk s6))))
         (cons (if (null mk) s7 (xa-avl-put " ?efftp" mk s7)) gid)))))
+
+;; Records the enclosing function name `fn` in `dyn`'s substitution under `" ?fn"` so deep diagnostics name it.
+(def xa-gtyp-with-fn (fn dyn)
+  (if (stringp fn)
+    (cons (xa-avl-put " ?fn" fn (car dyn)) (cdr dyn))
+    dyn))
 
 ;; True when the substitution `subst` of a generic-checker run (`xa-gtyp-init-dyn`) belongs to a `--strict-types`
 ;; compile (`" ?strict_tc"` in the module table it holds under `" ?st0"`).
@@ -2011,17 +2023,23 @@
 ;; Unifies two generic type terms (`t1` actual against `t2` expected) against `(subst . next-uid)` and returns `(ok . updated-dyn)`;
 ;; an unknown actual fails only against a positively claiming expected type, an unknown expected type only against a negatively claiming actual, and an unknown actual binds the open expected variables to `any`.
 (def xa-gtyp-unify-one (t1 t2 dyn)
-  (cond
-    ((and (null t1) (xa-gtyp-eff-cast-bad-p t2 (xa-gtyp-absorb-unk-deep t2 (car dyn)))) (cons nil dyn))
-    ((null t1) (cons t (cons (xa-gtyp-absorb-unk-deep t2 (car dyn)) (cdr dyn))))
-    ((xa-gtrec-map-boundary-p t1 t2 (car dyn)) (cons t (cons (xa-gtyp-absorb-unk-deep t2 (car dyn)) (cdr dyn))))
-    ((and (null t2) (xa-gtyp-eff-claim-neg-p t1 (car dyn))) (cons nil dyn))
-    ((or (null t2) (equal t1 "__err__") (equal t2 "__err__")
-       (and (stringp t1) (equal t1 t2)))
-     (cons t dyn))
-    (t
-     (let ((res (xa-gtyp-unify-loop (list (cons t1 t2)) (car dyn))))
-       (cons (car res) (cons (cdr res) (cdr dyn)))))))
+  (let* ((p1 (or (xa-gtyp-ja-p t1) (xa-gtyp-ea-p t1)))
+         (a1 (or (null t1) p1))
+         (a2 (or (null t2) (xa-gtyp-ja-p t2) (xa-gtyp-ea-p t2)))
+         (d2 (if p1 (xa-gtyp-deref-raw t2 (car dyn)) nil)))
+    (cond
+      ((and p1 (xa-gtyp-open-uv-p d2))
+       (cons t (cons (xa-avl-put (xa-gtyp-uv-key (nth 1 d2)) t1 (car dyn)) (cdr dyn))))
+      ((and a1 (xa-gtyp-eff-cast-bad-p t2 (xa-gtyp-absorb-unk-deep t2 (car dyn)))) (cons nil dyn))
+      (a1 (cons t (cons (xa-gtyp-absorb-unk-deep t2 (car dyn)) (cdr dyn))))
+      ((xa-gtrec-map-boundary-p t1 t2 (car dyn)) (cons t (cons (xa-gtyp-absorb-unk-deep t2 (car dyn)) (cdr dyn))))
+      ((and a2 (xa-gtyp-eff-claim-neg-p t1 (car dyn))) (cons nil dyn))
+      ((or a2 (equal t1 "__err__") (equal t2 "__err__")
+         (and (stringp t1) (equal t1 t2)))
+       (cons t dyn))
+      (t
+       (let ((res (xa-gtyp-unify-loop (list (cons t1 t2)) (car dyn))))
+         (cons (car res) (cons (cdr res) (cdr dyn))))))))
 
 ;; Directionally checks that actual type `ta` satisfies expected type `tk`: scalar/safe-struct refined rigid parameters
 ;; upcast to `rk`, polymorphic container refinements (`pair`/`vec`/`map`/`pvec`/`future`) unify through an opaque
@@ -2472,16 +2490,15 @@
     (car (nth 2 dother))
     'none))
 
-;; Joins a length-indexed vector `dv` with a non-indexed partner. A bare vector kind claims nothing at all,
-;; so the gradual join keeps `dv`'s element and length as an INFERRED index (static index rejection stays
-;; off, the runtime guard stays on), unless that element makes a definite effect claim (`xa-gtyp-eff-claim-p`
-;; under `subst`): the bare branch's unknown elements would then pass for `(Router !pure)`, so the join drops to
-;; the bare kind. A `(vec T)` partner with the same element keeps that element and drops only the length;
-;; anything else falls back to the common kind, which claims nothing about elements.
+;; Joins a length-indexed vector `dv` with a non-indexed partner. A bare polymorphic `"vec"` claims nothing about its
+;; elements, so joining it with `(vec T N)` always drops to bare `"vec"` (never inventing `T` for the unknown elements).
+;; A bare packed kind (`i64-vec`, `f64-vec`, ...) already guarantees its element type, so its gradual join keeps `dv`'s
+;; length as an INFERRED index (static index rejection stays off, runtime guard stays on). A `(vec T)` partner with the
+;; same element keeps that element and drops only the length; anything else falls back to `"vec"` or `nil`.
 (def xa-gtyp-join-vn-one (dv dother subst)
   (let ((oe (xa-gtyp-join-vn-other-elem dother)))
     (cond
-      ((and (equal dother (nth 1 dv)) (equal dother "vec") (xa-gtyp-claim-bot-p (list (list "?" (nth 2 dv))) subst)) "vec")
+      ((and (equal dother (nth 1 dv)) (equal dother "vec")) "vec")
       ((equal dother (nth 1 dv)) (xa-gtyp-mk-vn-k (nth 1 dv) (nth 2 dv) (nth 3 dv) 'inf))
       ((and (equal (nth 1 dv) "vec") (not (eq oe 'none)) (equal oe (nth 2 dv))) dother)
       ((and (equal (nth 1 dv) "vec") (pairp dother) (equal (car dother) "g") (equal (nth 1 dother) "vec")) "vec")

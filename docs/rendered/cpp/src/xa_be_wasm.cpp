@@ -3987,6 +3987,13 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       xa_be_wasm_asm(
         nullptr,
         lget(int64_t{0}),
+        i64(int64_t{65536}),
+        op(int64_t{86}),
+        if_(int64_t{64}),
+        i64(int64_t{-1}),
+        ret(),
+        end(),
+        lget(int64_t{0}),
         op(int64_t{167}),
         mgrow(),
         ltee(int64_t{1}),

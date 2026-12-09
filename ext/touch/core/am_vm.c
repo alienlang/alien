@@ -542,10 +542,73 @@ typedef struct {
     uint8_t  vflags;
 } VnParsedMeta;
 
+_Static_assert(offsetof(AmCodeSlot, loaded) == 0U && offsetof(AmCodeSlot, is_aot) == 1U &&
+               sizeof(bool) == 1U, "AmCodeSlot header layout must match aot_arm64_stubs ldrh");
+
 /* Scalar-hoisted spaces[0] (nursery) provenance fast path for hot VNode loops.
  * Passing scalars by value keeps (base, used, aid) in registers across prop/bind/
  * child loops despite stores into props[]/binds[] inside the new VNode; any miss
  * falls back to am_val_obj() with identical provenance semantics. */
+static inline bool vn_get_vec_fast(const AmExecCtx *ctx, uintptr_t s0_base,
+                                   size_t s0_used, uint16_t vec_hdr16, AmVal v,
+                                   AmVal **out_elems, uint32_t *out_len) {
+#if AM_NATIVE_LE_FAST
+    if (am_val_tag(v) != AM_TAG_VEC) return false;
+    uintptr_t p = (uintptr_t)am_val_raw_ptr(v);
+    if (s0_used >= 8U && p >= s0_base && (size_t)(p - s0_base) <= (s0_used - 8U)) {
+        uint64_t hw = am_hdr_word((const void *)p);
+        uint32_t plen = (uint32_t)(hw >> 32);
+        if ((uint16_t)hw == vec_hdr16 && (plen & 7U) == 0U &&
+            (size_t)plen <= (s0_used - (size_t)(p - s0_base)) - 8U) {
+            *out_elems = (AmVal *)(void *)((uint8_t *)p + 8U);
+            *out_len = plen >> 3;
+            return true;
+        }
+    }
+#else
+    (void)s0_base; (void)s0_used; (void)vec_hdr16;
+#endif
+    return am_val_get_vec(ctx, v, out_elems, out_len);
+}
+
+static inline bool vn_get_str_fast(const AmExecCtx *ctx, uintptr_t s0_base,
+                                   size_t s0_used, uint16_t str_hdr16, AmVal v,
+                                   const uint8_t **out_ptr, uint32_t *out_len) {
+#if AM_NATIVE_LE_FAST
+    if (am_val_tag(v) != AM_TAG_STR) return false;
+    uintptr_t p = (uintptr_t)am_val_raw_ptr(v);
+    if (s0_used >= 8U && p >= s0_base && (size_t)(p - s0_base) <= (s0_used - 8U)) {
+        uint64_t hw = am_hdr_word((const void *)p);
+        uint32_t plen = (uint32_t)(hw >> 32);
+        if ((uint16_t)hw == str_hdr16 &&
+            (size_t)plen <= (s0_used - (size_t)(p - s0_base)) - 8U) {
+            *out_ptr = (const uint8_t *)p + 8U;
+            *out_len = plen;
+            return true;
+        }
+    }
+    /* Fast check for spaces[1] (interned code-arena constant strings). */
+    if (ctx->nspaces > 1U && ctx->spaces[1] != NULL && ctx->spaces[1]->base != NULL) {
+        uintptr_t s1_base = (uintptr_t)ctx->spaces[1]->base;
+        size_t s1_used = ctx->spaces[1]->used;
+        if (s1_used >= 8U && p >= s1_base && (size_t)(p - s1_base) <= (s1_used - 8U)) {
+            uint64_t hw = am_hdr_word((const void *)p);
+            uint32_t plen = (uint32_t)(hw >> 32);
+            uint16_t s1_hdr16 = (uint16_t)AM_TAG_STR | ((uint16_t)ctx->spaces[1]->arena_id << 8);
+            if ((uint16_t)hw == s1_hdr16 &&
+                (size_t)plen <= (s1_used - (size_t)(p - s1_base)) - 8U) {
+                *out_ptr = (const uint8_t *)p + 8U;
+                *out_len = plen;
+                return true;
+            }
+        }
+    }
+#else
+    (void)s0_base; (void)s0_used; (void)str_hdr16;
+#endif
+    return am_val_get_str(ctx, v, out_ptr, out_len);
+}
+
 static inline AmPairObj *vn_get_pair_fast(const AmExecCtx *ctx, uintptr_t s0_base,
                                           size_t s0_used, uint64_t pair_hdr_expect, AmVal v) {
 #if AM_NATIVE_LE_FAST
@@ -602,6 +665,7 @@ vn_fill_body(AmExecCtx *ctx, uintptr_t s0_base, size_t s0_used, uint8_t s0_aid,
                          : (profile == AM_PROFILE_WAVE3_V1) ? (uint16_t)AM_PROP_IMAGE_PLACEHOLDER
                          : (uint16_t)AM_PROP_TEST_ID;
     uint64_t pair_hdr_expect = (uint64_t)AM_TAG_PAIR | ((uint64_t)s0_aid << 8) | (UINT64_C(16) << 32);
+    uint16_t str_hdr16 = (uint16_t)AM_TAG_STR | ((uint16_t)s0_aid << 8);
 
     uint32_t np = 0;
     uint32_t field_id = 0;
@@ -648,7 +712,7 @@ vn_fill_body(AmExecCtx *ctx, uintptr_t s0_base, size_t s0_used, uint8_t s0_aid,
         } else if (pid >= AM_PROP_TEXT && pid <= max_str_pid) {
             const uint8_t *s;
             uint32_t l;
-            if (!am_val_get_str(ctx, pr->cdr, &s, &l) || l > AM_STR_MAX_BYTES) return AM_ERR_INVALID;
+            if (!vn_get_str_fast(ctx, s0_base, s0_used, str_hdr16, pr->cdr, &s, &l) || l > AM_STR_MAX_BYTES) return AM_ERR_INVALID;
             if (pid == AM_PROP_NATIVE_KIND) {
                 if (k != AM_VIEW_NATIVE || !am_ascii_id_valid(s, l, AM_NATIVE_KIND_MAX_BYTES)) {
                     return AM_ERR_INVALID;
@@ -842,22 +906,6 @@ AmVal am_rt_mk_vnode(AmExecCtx *ctx, const AmVal *args, uint32_t argc, int *err)
     if (!am_val_get_i64(args[AM_VN_ARG_KEY], &key)) return rt_err(ctx, err, AM_ERR_INVALID);
     uint8_t k = (uint8_t)kind;
 
-    AmVal *pv = NULL, *bv = NULL, *cv = NULL;
-    uint32_t pn = 0, bn = 0, cn = 0;
-    if (arg_props != AM_NIL && !am_val_get_vec(ctx, arg_props, &pv, &pn)) {
-        return rt_err(ctx, err, AM_ERR_INVALID);
-    }
-    if (arg_binds != AM_NIL && !am_val_get_vec(ctx, arg_binds, &bv, &bn)) {
-        return rt_err(ctx, err, AM_ERR_INVALID);
-    }
-    if (arg_children != AM_NIL) {
-        if (!am_val_get_vec(ctx, arg_children, &cv, &cn)) return rt_err(ctx, err, AM_ERR_INVALID);
-        if (cn != 0U && !vn_is_container(k)) return rt_err(ctx, err, AM_ERR_INVALID);
-    }
-    if (pn > 64U || bn > 16U || cn > AM_MAX_CHILDREN) return rt_err(ctx, err, AM_ERR_INVALID);
-    if (am_ctx_charge_work(ctx, 1 + (int64_t)pn + (int64_t)bn + (int64_t)cn) != AM_OK) {
-        return rt_err(ctx, err, AM_ERR_FUEL);
-    }
     uintptr_t s0_base = 0U;
     size_t s0_used = 0U;
     uint8_t s0_aid = 0U;
@@ -865,6 +913,24 @@ AmVal am_rt_mk_vnode(AmExecCtx *ctx, const AmVal *args, uint32_t argc, int *err)
         s0_base = (uintptr_t)ctx->spaces[0]->base;
         s0_used = ctx->spaces[0]->used;
         s0_aid = ctx->spaces[0]->arena_id;
+    }
+    uint16_t vec_hdr16 = (uint16_t)AM_TAG_VEC | ((uint16_t)s0_aid << 8);
+
+    AmVal *pv = NULL, *bv = NULL, *cv = NULL;
+    uint32_t pn = 0, bn = 0, cn = 0;
+    if (arg_props != AM_NIL && !vn_get_vec_fast(ctx, s0_base, s0_used, vec_hdr16, arg_props, &pv, &pn)) {
+        return rt_err(ctx, err, AM_ERR_INVALID);
+    }
+    if (arg_binds != AM_NIL && !vn_get_vec_fast(ctx, s0_base, s0_used, vec_hdr16, arg_binds, &bv, &bn)) {
+        return rt_err(ctx, err, AM_ERR_INVALID);
+    }
+    if (arg_children != AM_NIL) {
+        if (!vn_get_vec_fast(ctx, s0_base, s0_used, vec_hdr16, arg_children, &cv, &cn)) return rt_err(ctx, err, AM_ERR_INVALID);
+        if (cn != 0U && !vn_is_container(k)) return rt_err(ctx, err, AM_ERR_INVALID);
+    }
+    if (pn > 64U || bn > 16U || cn > AM_MAX_CHILDREN) return rt_err(ctx, err, AM_ERR_INVALID);
+    if (am_ctx_charge_work(ctx, 1 + (int64_t)pn + (int64_t)bn + (int64_t)cn) != AM_OK) {
+        return rt_err(ctx, err, AM_ERR_FUEL);
     }
     uint16_t vn_hdr16 = (uint16_t)AM_TAG_VNODE | ((uint16_t)s0_aid << 8);
     for (uint32_t i = 0; i < cn; ++i) {

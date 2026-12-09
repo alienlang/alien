@@ -155,9 +155,9 @@ private func xaGtypEvalBiPolyCons(_ hn: Any?, _ argc: Any?, _ args_orig: Any?, _
 /// `cons` arm helper: keeps the `(list E)` shape when consing onto a known list (filling `E`'s bottoms from the head,
 /// and strict-joining typed pids when compatible), and otherwise synthesizes `(pair A B)`.
 private func xaGtypEvalBiConsArm(_ args_orig: Any?, _ arg_vals: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
-    let ta0 = xaGtypDeref(nth(0, arg_vals), dyn.0)
+    let ta0 = xaGtypDerefRaw(nth(0, arg_vals), dyn.0)
     let ta = xaGtypStripVecTp(ta0)
-    let tb = xaGtypDeref(nth(1, arg_vals), dyn.0)
+    let tb = xaGtypDerefRaw(nth(1, arg_vals), dyn.0)
     if (xaGtypLitNilP(nth(1, args_orig)) != nil || tb == "nil") {
         if (ta == nil || ta == "__err__") {
             return ("pair", dyn)
@@ -167,7 +167,9 @@ private func xaGtypEvalBiConsArm(_ args_orig: Any?, _ arg_vals: Any?, _ state: A
     } else if (pairp(tb) && tb.0 == "g" && nth(1, tb) == "list" && xaListLen(nth(2, tb)) == 1) {
         let eb = xaGtypDeref((nth(2, tb)).0, dyn.0)
         let sp = state[10]
-        if (sp != nil &&
+        if xaGtypJaWashP(ta, (nth(2, tb)).0, dyn.0) != nil {
+            return (["g", "pair", [ta, tb]], dyn)
+        } else if (sp != nil &&
             (xaGtypTypeHasTypedPidP(ta, dyn.0) != nil || xaGtypTypeHasTypedPidP(eb, dyn.0) != nil) &&
             (xaGtypCompatOne(ta0, xaGtypBotExp(ta, (nth(2, tb)).0, dyn.0), dyn)).0 != nil) {
             let jr = xaGtypJoinList([ta, eb], dyn, true)
@@ -781,6 +783,14 @@ func xaGtypFreshUvsCont(_ val: Any?, _ tmap: Any?, _ uvmap: Any?, _ kstk: Any?, 
                 rem,
                 gid
             )
+        } else if kind == 11 {
+            let ndone = (val, nth(1, fr))
+            let todo = nth(2, fr)
+            if todo == nil {
+                return xaGtypFreshUvsCont(xaGtypMkJa(reverse(ndone)), tmap, uvmap, rem, gid)
+            } else {
+                return xaGtypFreshUvsEval(todo.0, tmap, uvmap, ([11, ndone, todo.1], rem), gid)
+            }
         } else {
             return xaGtypFreshUvsCont(xaGtypMkOpt(val), tmap, uvmap, rem, gid)
         }
@@ -810,6 +820,9 @@ func xaGtypFreshUvsEval(_ tp: Any?, _ tmap: Any?, _ uvmap: Any?, _ kstk: Any?, _
     } else if xaGtypOrP(tp) != nil {
         let ms = nth(1, tp)
         return xaGtypFreshUvsEval(ms.0, tmap, uvmap, ([9, nil, ms.1, xaNthSafe(2, tp)], kstk), gid)
+    } else if (xaGtypJaP(tp) != nil && pairp(nth(1, tp))) {
+        let ms = nth(1, tp)
+        return xaGtypFreshUvsEval(ms.0, tmap, uvmap, ([11, nil, ms.1], kstk), gid)
     } else if (pairp(tp) && tp.0 == "?") {
         return xaGtypFreshUvsEval(nth(1, tp), tmap, uvmap, ([6], kstk), gid)
     } else if (pairp(tp) && tp.0 == "fn") {
@@ -911,6 +924,14 @@ func xaGtypInstPolyCont(_ val: Any?, _ min_gid: Any?, _ uvmap: Any?, _ kstk: Any
                 rem,
                 gid
             )
+        } else if kind == 11 {
+            let ndone = (val, nth(1, fr))
+            let todo = nth(2, fr)
+            if todo == nil {
+                return xaGtypInstPolyCont(xaGtypMkJa(reverse(ndone)), min_gid, uvmap, rem, gid)
+            } else {
+                return xaGtypInstPolyEval(todo.0, min_gid, uvmap, ([11, ndone, todo.1], rem), gid)
+            }
         } else {
             return xaGtypInstPolyCont(xaGtypMkOpt(val), min_gid, uvmap, rem, gid)
         }
@@ -937,6 +958,9 @@ func xaGtypInstPolyEval(_ tp: Any?, _ min_gid: Any?, _ uvmap: Any?, _ kstk: Any?
     } else if xaGtypOrP(tp) != nil {
         let ms = nth(1, tp)
         return xaGtypInstPolyEval(ms.0, min_gid, uvmap, ([9, nil, ms.1, xaNthSafe(2, tp)], kstk), gid)
+    } else if (xaGtypJaP(tp) != nil && pairp(nth(1, tp))) {
+        let ms = nth(1, tp)
+        return xaGtypInstPolyEval(ms.0, min_gid, uvmap, ([11, nil, ms.1], kstk), gid)
     } else if (pairp(tp) && tp.0 == "?") {
         return xaGtypInstPolyEval(nth(1, tp), min_gid, uvmap, ([6], kstk), gid)
     } else if (pairp(tp) && tp.0 == "fn") {
@@ -969,7 +993,7 @@ func xaGtypHasUvGeP(_ stk: Any?, _ min_gid: Any?, _ subst: Any?) -> Any? {
     if stk == nil {
         return nil
     } else {
-        let t0 = xaGtypDeref(stk.0, subst)
+        let t0 = xaGtypDerefRaw(stk.0, subst)
         let rem = stk.1
         if (pairp(t0) && t0.0 == "uv") {
             if nth(1, t0) >= min_gid {
@@ -982,6 +1006,8 @@ func xaGtypHasUvGeP(_ stk: Any?, _ min_gid: Any?, _ subst: Any?) -> Any? {
         } else if (pairp(t0) && t0.0 == "values") {
             return xaGtypHasUvGeP(xaRevPrepend(nth(1, t0), rem), min_gid, subst)
         } else if xaGtypOrP(t0) != nil {
+            return xaGtypHasUvGeP(xaRevPrepend(nth(1, t0), rem), min_gid, subst)
+        } else if (xaGtypJaP(t0) != nil && pairp(nth(1, t0))) {
             return xaGtypHasUvGeP(xaRevPrepend(nth(1, t0), rem), min_gid, subst)
         } else if (pairp(t0) && t0.0 == "?") {
             return xaGtypHasUvGeP((nth(1, t0), rem), min_gid, subst)

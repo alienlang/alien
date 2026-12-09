@@ -2887,6 +2887,13 @@ func xaBeWasmStubBody(nm any, mc any) any {
 				xaBeWasmAsm(
 					nil,
 					lget(0),
+					i64(65536),
+					op(86),
+					if_(64),
+					i64(-1),
+					ret(),
+					end(),
+					lget(0),
 					op(167),
 					mgrow(),
 					ltee(1),

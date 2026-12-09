@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 142 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 147 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_mty_spec_p/1, xa_mty_marker_spec/1, xa_mty_legacy_inner_p/1, xa_mty_members_loop/3, xa_mty_members/2, xa_mty_nom/1, xa_mty_var_classes/2, xa_mty_nom_classes/2, xa_mty_base_classes/2, xa_mty_nt_classes/2, xa_mty_nt_cls_loop/3, xa_mty_nt_base_str/1, xa_mty_nt_may_p/4, xa_mty_nt_test_all_p/1, xa_mty_nt_rt_member/2, xa_mty_rt_nom_p/3, xa_mty_rt_nom_loop/2, xa_mty_nt_member_p/2, xa_mty_classes/2, xa_mty_atoms/4, xa_mty_atoms_of/3, xa_mty_has_any_p/1, xa_mty_pfx_p/2, xa_mty_ty_term/2, xa_mty_sub_p/3, xa_mty_holes_p/3, xa_mty_claim_p/2, xa_mty_exact_loop/2, xa_mty_field_types/2, xa_mty_exact_p/3, xa_mty_vecp_cls_p/1, xa_mty_vec_sym_p/3, xa_mty_hdr_mems_p/3, xa_mty_hdr_cls_p/2, xa_mty_hdr_kind/2, xa_mty_nom_may_p/4, xa_mty_str_may_p/4, xa_mty_recs_disjoint_p/3, xa_mty_lacks_req_p/2, xa_mty_sing_clash_p/3, xa_mty_tm_may_p/4, xa_mty_tm_covers_p/5, xa_mty_tms_may_p/4, xa_mty_tms_covers_p/5, xa_mty_ty_info/2, xa_mty_pat_rec_disjoint_p/4, xa_mty_omits_req_p/2, xa_mty_pat_key_clash_p/3, xa_mty_err/2, xa_mty_raw_disp/1, xa_mty_fmt/2, xa_mty_lit_may_p/2, xa_mty_sums_may_p/4, xa_mty_sum_may_p/4, xa_mty_sums_covers_p/4, xa_mty_sum_covers_p/4, xa_mty_sub_ok_p/3, xa_mty_ty_covers_all_p/3, xa_mty_covers_atoms_p/5, xa_mty_rec_fields_ok_p/3, xa_mty_all_listed_p/2, xa_mty_rec_covers_p/5, xa_mty_uncovered/5, xa_mty_any_may_p/4, xa_mty_atom_disp/3, xa_mty_chk_admissible/5, xa_mty_adm_loop/8, xa_mty_adm_bad_p/6, xa_mty_tms_forge_p/4, xa_mty_tm_forge_p/4, xa_mty_rec_fld_bad_p/3, xa_mty_rec_fld_loop/3, xa_mty_key_type/3, xa_mty_type_adm_bad_p/3, xa_mty_atoms_adm_bad_p/6, xa_mty_adm_hint/3, xa_mty_nt_tms_may_p/4, xa_mty_chk_nom_adm/6, xa_mty_nom_nt_hit/4, xa_mty_rec_nt_atom/4, xa_mty_nom_nt_atom/4, xa_mty_nom_forge_p/4, xa_mty_forge_p/5, xa_mty_payload_p/3, xa_mty_vars_payload_p/2, xa_mty_raw_struct_p/2, xa_mty_rigid_p/1, xa_mty_vec_forge_bad_p/4, xa_mty_vars_bad_p/6, xa_mty_flds_bad_p/4, xa_mty_vec_slots/3, xa_mty_rep_n/3, xa_mty_het_slots/4, xa_mty_slots_ok_p/3, xa_mty_slot_ok_p/3, xa_mty_rec_members/2, xa_mty_chk_rec_single/3, xa_mty_chk_rec_arm/7, xa_mty_chk_rec_opt_only/3, xa_mty_chk_reach/8, xa_mty_info_missing/2, xa_mty_chk_exhaust/6, xa_mty_arm_loop/8, xa_mty_analyze/4, xa_mty_nt_over_nom/3, xa_mty_nt_over_loop/3, xa_mty_chk_nom_member/3, xa_mty_cx/2, xa_mty_res_idx/5, xa_mty_join_all/3, xa_mty_drop_nil/2, xa_mty_join_raw/3, xa_mty_join_fold/3, xa_mty_join_lossy_p/3, xa_mty_any_cand_p/2, xa_mty_all_same_p/3, xa_mty_loose_p/2, xa_mty_open_or_inf_p/3, xa_mty_clip/5, xa_mty_chk_widen/3, xa_mty_same_adt_p/3, xa_mty_residual/3, xa_mty_chk_adm_at/3, xa_mty_chk_var_at/3, xa_mty_binder_type/4, xa_mty_open_adt/2, xa_mty_no_eff_params_p/1, xa_mty_nils/2, xa_mty_member_field/4, xa_mty_open_field/3, xa_mty_may_map_p/2, xa_mty_cls_map_p/1, xa_mty_unk_field/2, xa_mty_tp_field/3, xa_mty_nt_field/2, xa_mty_field_cands/7, xa_mty_field_type/5, xa_mty_nonnil/2, xa_mty_sync/4, xa_mty_msrc/5, xa_mty_eval_dflt/5, xa_mty_eval/6]).
+-export([xa_mty_spec_p/1, xa_mty_marker_spec/1, xa_mty_legacy_inner_p/1, xa_mty_members_loop/3, xa_mty_members/2, xa_mty_nom/1, xa_mty_var_classes/2, xa_mty_nom_classes/2, xa_mty_base_classes/2, xa_mty_nt_classes/2, xa_mty_nt_cls_loop/3, xa_mty_nt_base_str/1, xa_mty_nt_may_p/4, xa_mty_nt_test_all_p/1, xa_mty_nt_rt_member/2, xa_mty_rt_nom_p/3, xa_mty_rt_nom_loop/2, xa_mty_nt_member_p/2, xa_mty_classes/2, xa_mty_atoms/4, xa_mty_atoms_of/3, xa_mty_has_any_p/1, xa_mty_pfx_p/2, xa_mty_ty_term/2, xa_mty_sub_p/3, xa_mty_holes_p/3, xa_mty_claim_p/2, xa_mty_exact_loop/2, xa_mty_field_types/2, xa_mty_exact_p/3, xa_mty_vecp_cls_p/1, xa_mty_vec_sym_p/3, xa_mty_hdr_mems_p/3, xa_mty_hdr_cls_p/2, xa_mty_hdr_kind/2, xa_mty_nom_may_p/4, xa_mty_str_may_p/4, xa_mty_recs_disjoint_p/3, xa_mty_lacks_req_p/2, xa_mty_sing_clash_p/3, xa_mty_tm_may_p/4, xa_mty_tm_covers_p/5, xa_mty_tms_may_p/4, xa_mty_tms_covers_p/5, xa_mty_ty_info/2, xa_mty_pat_rec_disjoint_p/4, xa_mty_omits_req_p/2, xa_mty_pat_key_clash_p/3, xa_mty_err/2, xa_mty_raw_disp/1, xa_mty_fmt/2, xa_mty_lit_may_p/2, xa_mty_sums_may_p/4, xa_mty_sum_may_p/4, xa_mty_sums_covers_p/4, xa_mty_sum_covers_p/4, xa_mty_sub_ok_p/3, xa_mty_ty_covers_all_p/3, xa_mty_covers_atoms_p/5, xa_mty_rec_fields_ok_p/3, xa_mty_all_listed_p/2, xa_mty_rec_covers_p/5, xa_mty_uncovered/5, xa_mty_any_may_p/4, xa_mty_atom_disp/3, xa_mty_chk_admissible/5, xa_mty_adm_loop/8, xa_mty_adm_bad_p/6, xa_mty_tms_forge_p/4, xa_mty_tm_forge_p/4, xa_mty_rec_fld_bad_p/3, xa_mty_rec_fld_loop/3, xa_mty_key_type/3, xa_mty_type_adm_bad_p/3, xa_mty_atoms_adm_bad_p/6, xa_mty_adm_hint/3, xa_mty_nt_tms_may_p/4, xa_mty_chk_nom_adm/6, xa_mty_nom_nt_hit/4, xa_mty_rec_nt_atom/4, xa_mty_nom_nt_atom/4, xa_mty_nom_forge_p/4, xa_mty_forge_p/5, xa_mty_payload_p/3, xa_mty_vars_payload_p/2, xa_mty_raw_struct_p/2, xa_mty_rigid_p/1, xa_mty_vec_forge_bad_p/4, xa_mty_vars_bad_p/6, xa_mty_flds_bad_p/4, xa_mty_vec_slots/3, xa_mty_rep_n/3, xa_mty_het_slots/4, xa_mty_slots_ok_p/3, xa_mty_slot_ok_p/3, xa_mty_rec_members/2, xa_mty_chk_rec_single/3, xa_mty_chk_rec_arm/7, xa_mty_chk_rec_opt_only/3, xa_mty_chk_reach/8, xa_mty_info_missing/2, xa_mty_chk_exhaust/6, xa_mty_arm_loop/8, xa_mty_analyze/4, xa_mty_nt_over_nom/3, xa_mty_nt_over_loop/3, xa_mty_chk_nom_member/3, xa_mty_tag_var_info/2, xa_mty_chk_legacy_unk_nom/6, xa_mty_chk_legacy_and/4, xa_mty_chk_legacy_case_arms/5, xa_mty_chk_legacy_case/5, xa_mty_cx/2, xa_mty_res_idx/5, xa_mty_join_all/3, xa_mty_drop_nil/2, xa_mty_join_raw/3, xa_mty_join_fold/3, xa_mty_join_lossy_p/3, xa_mty_any_cand_p/2, xa_mty_all_same_p/3, xa_mty_loose_p/2, xa_mty_open_or_inf_p/3, xa_mty_clip/5, xa_mty_chk_widen/3, xa_mty_same_adt_p/3, xa_mty_residual/3, xa_mty_chk_adm_at/3, xa_mty_chk_var_at/3, xa_mty_binder_type/4, xa_mty_open_adt/2, xa_mty_no_eff_params_p/1, xa_mty_nils/2, xa_mty_member_field/4, xa_mty_open_field/3, xa_mty_may_map_p/2, xa_mty_cls_map_p/1, xa_mty_unk_field/2, xa_mty_tp_field/3, xa_mty_nt_field/2, xa_mty_field_cands/7, xa_mty_field_type/5, xa_mty_nonnil/2, xa_mty_sync/4, xa_mty_msrc/5, xa_mty_eval_dflt/5, xa_mty_eval/6]).
 
 %% Marker spec heads the checker types itself.
 xa_mty_spec_p(Q) ->
@@ -123,41 +123,44 @@ xa_mty_nom_classes(Nm, St0) ->
         false -> ["S"]
     end.
 
-%% Classes a base-type string occupies.
+%% Classes a base-type string occupies (`"__unk__"` is an opaque unknown value of any runtime class).
 xa_mty_base_classes(M, St0) ->
-    case al_truthy(xa_nt_code_p(M)) of
-        true -> xa_mty_nt_classes(xa_nt_code_name(M), St0);
-        false -> case al_truthy(xa_str_in(M, "i64", "fixnum")) of
-            true -> ["FIX"];
-            false -> case al_truthy(xa_str_in(M, "int", "integer")) of
-                true -> ["FIX", "BIG"];
-                false -> case al_truthy(xa_str_in(M, "num", "number")) of
-                    true -> ["FIX", "BIG", "F64"];
-                    false -> case (M =:= "f64") of
-                        true -> ["F64"];
-                        false -> case (M =:= "str") of
-                            true -> ["STR"];
-                            false -> case (M =:= "sym") of
-                                true -> ["SYM", "T"];
-                                false -> case al_truthy(xa_sym_lit_p(M)) of
-                                    true -> [("SYM:" ++ xa_sym_lit_name(M))];
-                                    false -> case (M =:= "bool") of
-                                        true -> ["T", "NIL"];
-                                        false -> case (M =:= "nil") of
-                                            true -> ["NIL"];
-                                            false -> case (M =:= "list") of
-                                                true -> ["NIL", "PAIR"];
-                                                false -> case (M =:= "pair") of
-                                                    true -> ["PAIR"];
-                                                    false -> case al_truthy(xa_str_in(M, "vec", "tuple")) of
-                                                        true -> ["VEC"];
-                                                        false -> case (M =:= "pvec") of
-                                                            true -> ["PVEC"];
-                                                            false -> case (M =:= "map") of
-                                                                true -> ["MAP"];
-                                                                false -> case al_truthy(xa_typ_is_struct_p(M)) of
-                                                                    true -> xa_mty_nom_classes(al_sub(M, 7, al_len(M)), St0);
-                                                                    false -> [("K:" ++ M)]
+    case (M =:= "__unk__") of
+        true -> ["ANY"];
+        false -> case al_truthy(xa_nt_code_p(M)) of
+            true -> xa_mty_nt_classes(xa_nt_code_name(M), St0);
+            false -> case al_truthy(xa_str_in(M, "i64", "fixnum")) of
+                true -> ["FIX"];
+                false -> case al_truthy(xa_str_in(M, "int", "integer")) of
+                    true -> ["FIX", "BIG"];
+                    false -> case al_truthy(xa_str_in(M, "num", "number")) of
+                        true -> ["FIX", "BIG", "F64"];
+                        false -> case (M =:= "f64") of
+                            true -> ["F64"];
+                            false -> case (M =:= "str") of
+                                true -> ["STR"];
+                                false -> case (M =:= "sym") of
+                                    true -> ["SYM", "T"];
+                                    false -> case al_truthy(xa_sym_lit_p(M)) of
+                                        true -> [("SYM:" ++ xa_sym_lit_name(M))];
+                                        false -> case (M =:= "bool") of
+                                            true -> ["T", "NIL"];
+                                            false -> case (M =:= "nil") of
+                                                true -> ["NIL"];
+                                                false -> case (M =:= "list") of
+                                                    true -> ["NIL", "PAIR"];
+                                                    false -> case (M =:= "pair") of
+                                                        true -> ["PAIR"];
+                                                        false -> case al_truthy(xa_str_in(M, "vec", "tuple")) of
+                                                            true -> ["VEC"];
+                                                            false -> case (M =:= "pvec") of
+                                                                true -> ["PVEC"];
+                                                                false -> case (M =:= "map") of
+                                                                    true -> ["MAP"];
+                                                                    false -> case al_truthy(xa_typ_is_struct_p(M)) of
+                                                                        true -> xa_mty_nom_classes(al_sub(M, 7, al_len(M)), St0);
+                                                                        false -> [("K:" ++ M)]
+                                                                    end
                                                                 end
                                                             end
                                                         end
@@ -372,17 +375,17 @@ xa_mty_pfx_p(S, Pfx) ->
 %% `(__xa_refined T)` because refinement aliases are erased to their base before this point.
 xa_mty_ty_term(Rawt, Cx) ->
     case (xa_mpat_hn(Rawt) =:= "__xa_refined") of
-        true -> al_cons(xa_gtyp_raw_eval(al_nth(1, Rawt), al_nth(2, Cx), al_nth(1, Cx), nil), true);
-        false -> [xa_gtyp_raw_eval(Rawt, al_nth(2, Cx), al_nth(1, Cx), nil)]
+        true -> al_cons(xa_gtyp_deref(xa_gtyp_raw_eval(al_nth(1, Rawt), al_nth(2, Cx), al_nth(1, Cx), nil), nil), true);
+        false -> [xa_gtyp_deref(xa_gtyp_raw_eval(Rawt, al_nth(2, Cx), al_nth(1, Cx), nil), nil)]
     end.
 
 %% True when member `m` is statically a subtype of `tm`. `any` is never a subtype of a narrower type, and neither is a
 %% member with an `any` hole (`(vec any)`, `(fn (any) i64)`) unless it equals `tm`: gradual unification would accept
 %% it, but the runtime test checks no element, so the pattern would launder `any` into the narrower type.
 xa_mty_sub_p(M, Tm, Cx) ->
-    case (Tm =:= nil orelse Tm =:= []) of
+    case ((Tm =:= nil orelse Tm =:= []) orelse al_truthy(xa_gtyp_ea_p(Tm))) of
         true -> true;
-        false -> case (M =:= nil orelse M =:= []) of
+        false -> case ((M =:= nil orelse M =:= []) orelse al_truthy(xa_gtyp_ea_p(M)) orelse (M =:= "__unk__")) of
             true -> nil;
             false -> case (M =:= Tm) of
                 true -> true;
@@ -403,33 +406,36 @@ xa_mty_holes_p(Stk, Subst, N) ->
         false ->
             D = xa_gtyp_deref(al_car(Stk), Subst),
             Rem = al_cdr(Stk),
-            case ((is_list(D) andalso D =/= []) andalso
-                al_truthy(xa_str_in(al_car(D), "g", "h", "m")) andalso
-                al_pairp(al_cdr(D)) andalso
-                al_pairp(al_cdr(al_cdr(D)))) of
-                true -> case (al_truthy(xa_mpat_member_equal_p(nil, al_nth(2, D))) orelse
-                    al_truthy(xa_mpat_member_equal_p("__het__", al_nth(2, D)))) of
-                    true -> true;
-                    false -> xa_mty_holes_p(xa_append_fast(al_nth(2, D), Rem), Subst, (N + 1))
-                end;
-                false -> case ((is_list(D) andalso D =/= []) andalso (al_car(D) =:= "fn")) of
-                    true -> case (al_truthy(xa_mpat_member_equal_p(nil, al_nth(1, D))) orelse al_null(al_nth(2, D))) of
+            case ((N > 0) andalso (D =:= nil orelse D =:= [])) of
+                true -> true;
+                false -> case ((is_list(D) andalso D =/= []) andalso
+                    al_truthy(xa_str_in(al_car(D), "g", "h", "m")) andalso
+                    al_pairp(al_cdr(D)) andalso
+                    al_pairp(al_cdr(al_cdr(D)))) of
+                    true -> case (al_truthy(xa_mpat_member_equal_p(nil, al_nth(2, D))) orelse
+                        al_truthy(xa_mpat_member_equal_p("__het__", al_nth(2, D)))) of
                         true -> true;
-                        false -> xa_mty_holes_p(al_cons(al_nth(2, D), xa_append_fast(al_nth(1, D), Rem)), Subst, (N + 1))
+                        false -> xa_mty_holes_p(xa_append_fast(al_nth(2, D), Rem), Subst, (N + 1))
                     end;
-                    false -> case al_truthy(xa_gtyp_vn_p(D)) of
-                        true -> case (al_null(xa_gtyp_deref(al_nth(2, D), Subst)) orelse (al_nth(2, D) =:= "__het__")) of
+                    false -> case ((is_list(D) andalso D =/= []) andalso (al_car(D) =:= "fn")) of
+                        true -> case (al_truthy(xa_mpat_member_equal_p(nil, al_nth(1, D))) orelse al_null(al_nth(2, D))) of
                             true -> true;
-                            false -> xa_mty_holes_p(al_cons(al_nth(2, D), Rem), Subst, (N + 1))
+                            false -> xa_mty_holes_p(al_cons(al_nth(2, D), xa_append_fast(al_nth(1, D), Rem)), Subst, (N + 1))
                         end;
-                        false -> case ((is_list(D) andalso D =/= []) andalso al_truthy(xa_str_in(al_car(D), "?", "or", "u"))) of
-                            true -> xa_mty_holes_p(xa_append_fast(xa_mty_members(D, Subst), Rem), Subst, (N + 1));
-                            false -> case ((is_list(D) andalso D =/= []) andalso (al_car(D) =:= "uv")) of
+                        false -> case al_truthy(xa_gtyp_vn_p(D)) of
+                            true -> case (al_null(xa_gtyp_deref(al_nth(2, D), Subst)) orelse (al_nth(2, D) =:= "__het__")) of
                                 true -> true;
-                                false -> case (is_list(D) andalso
-                                    al_truthy(xa_str_in(D, "vec", "list", "map", "pvec", "pair", "tuple", "fn", "pid", "future"))) of
+                                false -> xa_mty_holes_p(al_cons(al_nth(2, D), Rem), Subst, (N + 1))
+                            end;
+                            false -> case ((is_list(D) andalso D =/= []) andalso al_truthy(xa_str_in(al_car(D), "?", "or", "u"))) of
+                                true -> xa_mty_holes_p(xa_append_fast(xa_mty_members(D, Subst), Rem), Subst, (N + 1));
+                                false -> case ((is_list(D) andalso D =/= []) andalso (al_car(D) =:= "uv")) of
                                     true -> true;
-                                    false -> xa_mty_holes_p(Rem, Subst, (N + 1))
+                                    false -> case (is_list(D) andalso
+                                        al_truthy(xa_str_in(D, "vec", "list", "map", "pvec", "pair", "tuple", "fn", "pid", "future"))) of
+                                        true -> true;
+                                        false -> xa_mty_holes_p(Rem, Subst, (N + 1))
+                                    end
                                 end
                             end
                         end
@@ -1368,7 +1374,7 @@ xa_mty_adm_hint(M, Nt, Cx) ->
         true -> " (a newtype is erased to its base representation, so no runtime test tells them apart)";
         false -> case al_truthy(xa_mty_rigid_p(M)) of
             true -> " (its values may have any representation, so no runtime test tells them apart)";
-            false -> case (M =:= nil orelse M =:= []) of
+            false -> case ((M =:= nil orelse M =:= []) orelse (M =:= "__unk__")) of
                 true -> " (an any value may be a vector forging its header, so no runtime test decides it; give the value a precise type)";
                 false -> (" (match " ++ (xa_mty_fmt(M, Cx) ++ " first or test the elements)"))
             end
@@ -1479,9 +1485,10 @@ xa_mty_nom_forge_p(S, M, Cls, Cx) ->
 %% plain vector that may hold the header (`xa-mty-vec-sym-p`) when `nm` is inexact (parameterized, or holding a refined
 %% newtype or an effect claim) or its slots do not soundly fill the fields (`xa-mty-vec-forge-bad-p`; the header test
 %% checks the tag and the length, never a field, while no plain vector passes the test of a raw unboxed struct,
-%% `xa-mty-raw-struct-p`), a value of a known type whose classes are unknown (`xa-mty-rigid-p`), or an `any` value
-%% when no unknown value may be cast to `nm` (`xa-gtyp-eff-cast-bad-p`) or, under `--strict-types`, when the pattern
-%% would type a declared field (`xa-mty-payload-p`), the rules type patterns and calls follow.
+%% `xa-mty-raw-struct-p`), a value of a known type whose classes are unknown (`xa-mty-rigid-p`), or an `any` / `"__unk__"`
+%% value when no unknown value may be cast to `nm` (`xa-gtyp-eff-cast-bad-p`), when `m` is `"__unk__"` on a boxed nominal,
+%% or under `--strict-types` when a boxed nominal pattern would type a declared field (`xa-mty-payload-p`). Unboxed raw
+%% structs are exempt for both `any` and `"__unk__"` because their module-qualified raw tag cannot be forged by a vector.
 xa_mty_forge_p(Nm, V, M, Cls, Cx) ->
     Nt = xa_mty_open_adt(("struct:" ++ Nm), Cx),
     case (Cls =:= "VEC") of
@@ -1502,17 +1509,25 @@ xa_mty_forge_p(Nm, V, M, Cls, Cx) ->
             true -> case xa_mty_rigid_p(M) of
                 AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                 _ ->
-                    case xa_gtyp_eff_cast_bad_p(Nt, al_nth(0, Cx)) of
+                    case ((M =:= "__unk__") andalso al_null(xa_mty_raw_struct_p(Nm, Cx))) of
                         AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                         _ ->
-                            case (M =:= nil orelse M =:= []) of
-                                true ->
-                                    case al_truthy(xa_gtyp_subst_strict_p(al_nth(0, Cx))) of
+                            case xa_gtyp_eff_cast_bad_p(Nt, al_nth(0, Cx)) of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    case (M =:= nil orelse M =:= []) of
                                         true ->
-                                            xa_mty_payload_p(Nm, V, Cx);
+                                            case al_null(xa_mty_raw_struct_p(Nm, Cx)) of
+                                                true ->
+                                                    case al_truthy(xa_gtyp_subst_strict_p(al_nth(0, Cx))) of
+                                                        true ->
+                                                            xa_mty_payload_p(Nm, V, Cx);
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
                                         false -> nil
-                                    end;
-                                false -> nil
+                                    end
                             end
                     end
             end;
@@ -1697,7 +1712,8 @@ xa_mty_slot_ok_p(S, F, Cx) ->
         _ ->
             case al_null(xa_gtyp_subst_strict_p(al_nth(0, Cx))) of
                 true ->
-                    case ((S =:= nil orelse S =:= []) orelse al_truthy(xa_mty_holes_p([S], al_nth(0, Cx), 0))) of
+                    case (al_null(xa_gtyp_deref(S, al_nth(0, Cx))) orelse
+                        al_truthy(xa_mty_holes_p([S], al_nth(0, Cx), 0))) of
                         true ->
                             (not al_null(al_car(xa_gtyp_unify_one(S, F, al_nth(3, Cx)))));
                         false -> nil
@@ -1894,6 +1910,156 @@ xa_mty_chk_nom_member(T0, Nm, Cx) ->
             )
     end.
 
+%% Resolves an ADT discriminant integer `tagk` to `(adt-name . variant-name)` via `st0`, or nil when unknown.
+xa_mty_tag_var_info(Tagk, St0) ->
+    Dt = xa_sb_get_val(("datatag:" ++ al_str(Tagk)), St0),
+    case (is_list(Dt) andalso al_truthy(xa_typ_is_struct_p(Dt))) of
+        true ->
+            Adt = al_sub(Dt, 7, al_len(Dt)),
+            Dhit = xa_sb_get_val(("data:" ++ Adt), St0),
+            Tm = xa_sb_get_val((" ?typmeta:" ++ Adt), St0),
+            case ((is_list(Dhit) andalso Dhit =/= []) andalso
+                is_number(al_car(Dhit)) andalso
+                (is_list(Tm) andalso Tm =/= []) andalso
+                al_pairp(al_nth(2, Tm))) of
+                true ->
+                    Idx = (Tagk - al_car(Dhit)),
+                    Rvs = al_nth(2, Tm),
+                    case ((Idx >= 0) andalso (Idx < xa_list_len(Rvs))) of
+                        true ->
+                            V = al_nth(Idx, Rvs),
+                            al_cons(Adt, string:lowercase(al_str(case (is_list(V) andalso V =/= []) of
+    true -> al_car(V);
+    false -> V
+end)));
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Runs `xa-mty-chk-nom-adm` for a legacy struct/variant pattern when local `vnm` contains opaque `"__unk__"`.
+xa_mty_chk_legacy_unk_nom(Vnm, Sum, Pat, Env, State, Dyn) ->
+    Hit = xa_avl_get(Vnm, al_car(Env)),
+    case (Hit =:= nil orelse Hit =:= []) of
+        true -> true;
+        false ->
+            St = xa_gtyp_deref(al_cdr(Hit), al_car(Dyn)),
+            Ms = xa_mty_members(St, al_car(Dyn)),
+            case al_null(xa_mpat_member_equal_p("__unk__", Ms)) of
+                true -> true;
+                false ->
+                    Cx = xa_mty_cx(State, Dyn),
+                    Atoms = xa_mty_atoms(Ms, 0, al_nth(1, Cx), nil),
+                    xa_mty_chk_nom_adm(Sum, Pat, Atoms, Ms, St, Cx)
+            end
+    end.
+
+%% Admissibility check for a legacy `match` boxed-struct or ADT-variant header `and`-test against `"__unk__"`,
+%% emitting the clean typed-match diagnostic before the lowered `vec-len`/`vec-ref` checks run.
+xa_mty_chk_legacy_and(Expr, Env, State, Dyn) ->
+    Spr = xa_struct_match_test_pair(Expr),
+    case (not (Spr =:= nil orelse Spr =:= [])) of
+        true -> xa_mty_chk_legacy_unk_nom(
+            al_car(Spr),
+            ["struct", al_cdr(Spr), true],
+            al_sym(al_cdr(Spr)),
+            Env,
+            State,
+            Dyn
+        );
+        false -> case ((xa_list_len(al_cdr(Expr)) =:= 2) andalso
+            al_pairp(al_nth(1, Expr)) andalso
+            (xa_list_len(al_cdr(al_nth(1, Expr))) =:= 1) andalso
+            is_atom(al_nth(1, al_nth(1, Expr))) andalso
+            al_pairp(al_nth(2, Expr)) andalso
+            is_atom(al_car(al_nth(2, Expr))) andalso
+            (al_str(al_car(al_nth(2, Expr))) =:= "and") andalso
+            (xa_list_len(al_cdr(al_nth(2, Expr))) =:= 2)) of
+            true -> P2b = al_nth(2, al_nth(2, Expr)),
+            case ((is_list(P2b) andalso P2b =/= []) andalso
+                is_atom(al_car(P2b)) andalso
+                (al_str(al_car(P2b)) =:= "__xa_b_eq") andalso
+                (xa_list_len(al_cdr(P2b)) =:= 2) andalso
+                is_number(al_nth(2, P2b))) of
+                true ->
+                    Vi = xa_mty_tag_var_info(al_nth(2, P2b), al_at(State, 3)),
+                    case (Vi =:= nil orelse Vi =:= []) of
+                        true -> true;
+                        false ->
+                            xa_mty_chk_legacy_unk_nom(
+                                al_str(al_nth(1, al_nth(1, Expr))),
+                                ["var", al_car(Vi), al_cdr(Vi), true],
+                                al_sym(al_cdr(Vi)),
+                                Env,
+                                State,
+                                Dyn
+                            )
+                    end;
+                false -> true
+            end;
+            false -> true
+        end
+    end.
+
+%% Tail-recursive arm loop for `xa-mty-chk-legacy-case` checking each numeric ADT tag clause against `"__unk__"`.
+xa_mty_chk_legacy_case_arms(Cls, Atoms, Ms, St, Cx) ->
+    case (Cls =:= nil orelse Cls =:= []) of
+        true -> true;
+        false ->
+            Cl = al_car(Cls),
+            Ks = case (is_list(Cl) andalso Cl =/= []) of
+                true -> al_car(Cl);
+                false -> nil
+            end,
+            case ((is_list(Ks) andalso Ks =/= []) andalso al_null(al_cdr(Ks)) andalso is_number(al_car(Ks))) of
+                true ->
+                    Vi = xa_mty_tag_var_info(al_car(Ks), al_nth(1, Cx)),
+                    _C = case (Vi =:= nil orelse Vi =:= []) of
+                        true -> true;
+                        false -> xa_mty_chk_nom_adm(["var", al_car(Vi), al_cdr(Vi), true], al_sym(al_cdr(Vi)), Atoms, Ms, St, Cx)
+                    end,
+                    xa_mty_chk_legacy_case_arms(al_cdr(Cls), Atoms, Ms, St, Cx);
+                false -> xa_mty_chk_legacy_case_arms(al_cdr(Cls), Atoms, Ms, St, Cx)
+            end
+    end.
+
+%% Admissibility check for a legacy `match` ADT jump-table `case` against `"__unk__"`, emitting the clean typed-match
+%% diagnostic before the lowered `vec-len`/`vec-ref` tag probe runs.
+xa_mty_chk_legacy_case(Scrut, Cls, Env, State, Dyn) ->
+    case ((is_list(Scrut) andalso Scrut =/= []) andalso
+        (al_car(Scrut) =:= 'if') andalso
+        (xa_list_len(al_cdr(Scrut)) =:= 3) andalso
+        (al_nth(3, Scrut) =:= -1)) of
+        true ->
+            Vref = al_nth(2, Scrut),
+            case ((is_list(Vref) andalso Vref =/= []) andalso
+                is_atom(al_car(Vref)) andalso
+                (al_str(al_car(Vref)) =:= "__xa_b_vec-ref") andalso
+                (xa_list_len(al_cdr(Vref)) =:= 2) andalso
+                is_atom(al_nth(1, Vref)) andalso
+                (al_nth(2, Vref) =:= 0)) of
+                true ->
+                    Hit = xa_avl_get(al_str(al_nth(1, Vref)), al_car(Env)),
+                    case (Hit =:= nil orelse Hit =:= []) of
+                        true -> true;
+                        false ->
+                            St = xa_gtyp_deref(al_cdr(Hit), al_car(Dyn)),
+                            Ms = xa_mty_members(St, al_car(Dyn)),
+                            case al_null(xa_mpat_member_equal_p("__unk__", Ms)) of
+                                true -> true;
+                                false ->
+                                    Cx = xa_mty_cx(State, Dyn),
+                                    Atoms = xa_mty_atoms(Ms, 0, al_nth(1, Cx), nil),
+                                    xa_mty_chk_legacy_case_arms(Cls, Atoms, Ms, St, Cx)
+                            end
+                    end;
+                false -> true
+            end;
+        false -> true
+    end.
+
 %% Analysis context from the checker state and the current `dyn`.
 xa_mty_cx(State, Dyn) ->
     [al_car(Dyn), al_at(State, 3), al_at(State, 7), Dyn, al_at(State, 0)].
@@ -1973,7 +2139,8 @@ xa_mty_join_fold(Ts, Dyn, BailP) ->
             R = xa_gtyp_join2(al_car(Ts), al_nth(1, Ts), Dyn),
             case (al_truthy(BailP) andalso
                 al_pairp(al_cdr(al_cdr(Ts))) andalso
-                (al_null(al_car(R)) orelse al_truthy(xa_mty_loose_p(al_car(R), al_car(al_cdr(R)))))) of
+                (al_null(xa_gtyp_deref(al_car(R), al_car(al_cdr(R)))) orelse
+                    al_truthy(xa_mty_loose_p(al_car(R), al_car(al_cdr(R)))))) of
                 true -> al_cons(nil, al_cdr(R));
                 false -> xa_mty_join_fold(al_cons(al_car(R), al_cdr(al_cdr(Ts))), al_cdr(R), BailP)
             end
@@ -1987,7 +2154,7 @@ xa_mty_join_fold(Ts, Dyn, BailP) ->
 xa_mty_join_lossy_p(R, Ts, Subst) ->
     case al_truthy(xa_mty_any_cand_p(Ts, Subst)) of
         true -> nil;
-        false -> case (R =:= nil orelse R =:= []) of
+        false -> case al_null(xa_gtyp_deref(R, Subst)) of
             true -> true;
             false -> case al_null(xa_mty_loose_p(R, Subst)) of
                 true -> nil;
@@ -2086,7 +2253,7 @@ xa_mty_clip(Idxs, Ms, Term, Cx, Acc) ->
 %% `(record (:f any))`, ...) widens `m`, so a function inside `m` expecting a refined newtype would then take any value
 %% (message 18) and a value owing a negative effect obligation would lose it; both are refused.
 xa_mty_chk_widen(M, Term, Cx) ->
-    case (M =:= nil orelse M =:= []) of
+    case ((M =:= nil orelse M =:= []) orelse al_truthy(xa_gtyp_ea_p(M))) of
         true -> Term;
         false ->
             _Nt = xa_nt_gchk_refined_in(M, Term, al_nth(1, Cx), al_nth(0, Cx)),
@@ -2481,6 +2648,9 @@ al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_sym(S) when is_list(S) -> list_to_atom(S);
+al_sym(A) when is_atom(A) -> A.
 
 al_pairp([_ | _]) -> true;
 al_pairp(_) -> false.

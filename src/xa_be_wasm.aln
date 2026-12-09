@@ -1309,6 +1309,7 @@
       ("rt_wasm_memory_grow"
        (list (list 127)
          (xa-be-wasm-asm nil
+           (lget 0) (i64 65536) (op 86) (if 64) (i64 -1) (ret) (end)
            (lget 0) (op 167) (mgrow) (ltee 1) (i32 -1) (op 71)
            (if 64) (msize) (op 173) (xa-be-wasm-sync-memlim) (end)
            (lget 1) (op 172))))

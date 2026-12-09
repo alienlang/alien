@@ -122,6 +122,20 @@
     (check "dcn-fwd-kernel-key _2d for cols=128" (s/ends-with (pdf/dcn-fwd-kernel-key 'f32 'f32 128) "_2d"))
     (check "4096 train specs has 5 kernels (with transpose)" (fx= (length (pdf/dcn-kernel-specs c-4096)) 5))
     (check "4096 train emits UNINIT db allocs" (fx= (count-prefix l-4096 "ALLOC f32 4096 UNINIT" 0) 16))
+    ;; Odd-width 16-bit grad-dt uses put-u32-lo-preserve on the trailing word, so db MUST NOT be UNINIT.
+    (let* ((c-odd-bf (pdf/make-dcncfg 'f32 'f32 'f32 64 131 2 t 'bf16 nil))
+           (c-even-bf (pdf/make-dcncfg 'f32 'f32 'f32 64 132 2 t 'bf16 nil))
+           (c-odd-f32 (pdf/make-dcncfg 'f32 'f32 'f32 64 131 2 t 'f32 nil))
+           (l-odd-bf (pdf/dcnplan-lines (pdf/dcn-fused-plan c-odd-bf (list 1 2 3 4 5))))
+           (l-even-bf (pdf/dcnplan-lines (pdf/dcn-fused-plan c-even-bf (list 1 2 3 4 5))))
+           (l-odd-f32 (pdf/dcnplan-lines (pdf/dcn-fused-plan c-odd-f32 (list 1 2 3 4 5)))))
+      (check "odd-width bf16 grad-dt omits UNINIT on db alloc"
+             (and (fx= (count-prefix l-odd-bf "ALLOC bf16 131 UNINIT" 0) 0)
+                  (fx= (count-prefix l-odd-bf "ALLOC bf16 131" 0) 2)))
+      (check "even-width bf16 grad-dt keeps UNINIT on db alloc"
+             (fx= (count-prefix l-even-bf "ALLOC bf16 132 UNINIT" 0) 2))
+      (check "odd-width f32 grad-dt keeps UNINIT on db alloc"
+             (fx= (count-prefix l-odd-f32 "ALLOC f32 131 UNINIT" 0) 2)))
     (check "wide infer specs has 1 kernel (no transpose)" (fx= (length (pdf/dcn-kernel-specs c-wide-inf)) 1))
     (check "wide train specs has 4 kernels (no transpose)" (fx= (length (pdf/dcn-kernel-specs c-wide-tr)) 4))
     (check "narrow train specs has 5 kernels (with transpose)" (fx= (length (pdf/dcn-kernel-specs c-narrow)) 5))

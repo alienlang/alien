@@ -836,6 +836,8 @@ static bool rt_llama3_buffers(RtLlama3Call c, RtLlama3Model *m) {
     };
     for (size_t i = 0; i < sizeof(arrays) / sizeof(arrays[0]); i++)
         if (!rt_llama3_alloc(c, arrays[i].ptr, arrays[i].bytes)) return false;
+    if (!rt_llama3_cuda(c, c.st->cu.cuMemsetD16Async(m->gathered, 0, (size_t)b * m->shape.vocab, c.st->cu.stream),
+                        "gathered logits zero")) return false;
     if (m->fuse_qkv && !rt_llama3_alloc(c, &m->qkv_out, (size_t)(q_len + 2 * kv_len) * 2)) return false;
     if (m->fuse_gu && !rt_llama3_alloc(c, &m->gu_out, (size_t)b * local_ffn * 4)) return false;
     if (m->fuse_qkv && b == 1) {
