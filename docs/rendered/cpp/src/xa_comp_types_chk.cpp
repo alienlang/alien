@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 99 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 100 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -681,6 +681,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           return xa_gtyp_cont(nullptr, env, kstk, state, dyn);
         } else {
           const auto scrut = al_head(args);
+          [[maybe_unused]] const auto _lchk = al_if((al_is_pair(scrut) && al_equal(al_head(scrut), al_sym("if"))), [&]() { return xa_mty_chk_legacy_case(scrut, al_tail(args), env, state, dyn); }, [&]() { return true; });
           const auto hasdef = xa_gtyp_case_has_def_p(al_tail(args), nullptr);
           return xa_gtyp_eval(
             scrut,
@@ -702,6 +703,15 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             dyn
           );
         } else {
+          [[maybe_unused]] const auto _lchk = [&]() -> AlVal {
+            if (al_is_pair(al_head(args)) &&
+              al_is_sym(al_head(al_head(args))) &&
+              al_equal(al_str(al_head(al_head(args))), "__xa_plain_vec_p")) {
+              return xa_mty_chk_legacy_and(expr, env, state, dyn);
+            } else {
+              return true;
+            }
+          }();
           const auto items = xa_gtyp_short_circuit_items(args, true, env, state, dyn, nullptr);
           return xa_gtyp_eval(
             al_head(args),
@@ -1194,10 +1204,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         default: break;
       }
     }
-    const auto dval = xa_gtyp_deref(val, al_head(dyn));
+    const auto dval = xa_gtyp_deref_raw(val, al_head(dyn));
     const auto multi = al_at_c<2>(fr);
     if (al_equal(dval, "bool") || al_equal(dval, "nil")) {
       return xa_gtyp_cont("bool", al_at_c<1>(fr), rem, state, dyn);
+    } else if (al_truthy(multi) && al_truthy(xa_gtyp_ea_p(dval))) {
+      return xa_gtyp_cont(al_list("ea"), al_at_c<1>(fr), rem, state, dyn);
+    } else if (al_truthy(multi) && al_truthy(xa_gtyp_ja_p(dval))) {
+      return xa_gtyp_cont(xa_gtyp_mk_ja(al_list(dval, "nil")), al_at_c<1>(fr), rem, state, dyn);
     } else if (al_truthy(multi) && (!al_is_null(dval)) && (!(al_equal(dval, "__err__")))) {
       return xa_gtyp_cont(xa_gtyp_mk_opt_k(dval, true), al_at_c<1>(fr), rem, state, dyn);
     } else {
@@ -1213,16 +1227,19 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// `cont-at` kind-1 frame (branch join): widens `or` operands, joins the per-branch value into `nacc` with the current
-/// strictness mode, and either finalizes (last branch) or evaluates the next queued branch.
+/// strictness mode, and either finalizes (last branch, preserving non-exhaustive obligations/provenance via
+/// `xa-gtyp-join-nonexh`) or evaluates the next queued branch.
 // local
 [[nodiscard]] AlVal xa_gtyp_cont_at_1(auto val, auto env, auto fr, auto rem, auto state, auto dyn) {
   const auto todo = al_at_c<2>(fr);
   const auto keep = al_at_c<3>(fr);
   const auto jval = [&]() -> AlVal {
     if (al_eq(keep, al_sym("or")) && (!al_is_null(todo))) {
-      const auto dv = xa_gtyp_deref(val, al_head(dyn));
+      const auto dv = xa_gtyp_deref_raw(val, al_head(dyn));
       if (al_equal(dv, "nil")) {
         return "__err__";
+      } else if (al_truthy(xa_gtyp_ja_p(dv))) {
+        return xa_gtyp_ja_strip_nil(dv);
       } else if (al_is_pair(dv) && al_equal(al_head(dv), "?")) {
         return al_nth(int64_t{1}, dv);
       } else {
@@ -1251,7 +1268,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             return nacc;
           }
         } else {
-          return nullptr;
+          return xa_gtyp_join_nonexh(nacc, al_head(dyn1));
         }
       }(),
       env,
@@ -1356,8 +1373,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// `cont-at` kind-7 frame (`cond` arm continuation): joins the just-finished test's result into `tacc`, decides whether
-/// the fallthrough is closed, and either runs the next clause or finalizes via `xa-gtyp-join-cond-arms`.
+/// `cont-at` kind-7 frame (`cond` arm continuation): joins the just-finished test's result into `tacc` (preserving
+/// join-synthesized `"ja"` provenance), decides whether the fallthrough is closed, and either runs the next clause or
+/// finalizes via `xa-gtyp-join-cond-arms`.
 // local
 [[nodiscard]] AlVal xa_gtyp_cont_at_7(auto val, auto fr, auto rem, auto state, auto dyn) {
   const auto cls = al_at_c<1>(fr);
@@ -1375,12 +1393,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto tonly = al_and(branch, [&]() -> AlVal { return al_is_null(al_tail(cl)); });
   const auto narms = al_if((al_truthy(branch) && (!al_truthy(tonly))), [&]() { return al_cons(al_cons(xa_mac_mk_progn(al_tail(cl)), tenv), arms); }, [&]() { return arms; });
   const auto strict_p = al_at_c<10>(state);
-  const auto dt = xa_gtyp_deref(xa_gtyp_primary_type(val, al_head(dyn)), al_head(dyn));
+  const auto dt = xa_gtyp_deref_raw(xa_gtyp_primary_type(val, al_head(dyn)), al_head(dyn));
   const auto vt0 = [&]() -> AlVal {
     if (al_truthy(isdef)) {
       return "bool";
+    } else if (al_truthy(xa_gtyp_ja_p(dt))) {
+      return xa_gtyp_ja_strip_nil(dt);
     } else if (al_is_pair(dt) && al_equal(al_head(dt), "?") && al_is_pair(al_tail(dt))) {
-      return xa_gtyp_deref(al_nth(int64_t{1}, dt), al_head(dyn));
+      return xa_gtyp_deref_raw(al_nth(int64_t{1}, dt), al_head(dyn));
     } else {
       return dt;
     }
@@ -1417,8 +1437,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto declt = al_at_c<1>(fr);
   const auto oenv = al_at_c<2>(fr);
   const auto cval = xa_gtyp_primary_type(val, al_head(dyn));
-  if (al_is_null(declt)) {
-    return xa_gtyp_cont(cval, oenv, rem, state, dyn);
+  if (al_is_null(declt) || al_truthy(xa_gtyp_ea_p(declt))) {
+    return xa_gtyp_cont(
+      al_if((al_truthy(xa_gtyp_ea_p(declt)) && al_is_null(xa_gtyp_deref_raw(cval, al_head(dyn)))), [&]() { return declt; }, [&]() { return cval; }),
+      oenv,
+      rem,
+      state,
+      dyn
+    );
   } else if (al_equal(cval, "__err__")) {
     return xa_gtyp_cont(declt, oenv, rem, state, dyn);
   } else {
@@ -1460,7 +1486,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto tr = al_head(er);
   const auto dyn1 = al_tail(er);
   [[maybe_unused]] const auto _nt = xa_nt_gchk_refined(tr, exp_, state, dyn1);
-  if (al_is_null(exp_) && al_is_null(xa_gtyp_eff_claim_neg_p(tr, al_head(dyn1)))) {
+  if ((al_is_null(exp_) || al_truthy(xa_gtyp_ea_p(exp_))) &&
+    al_is_null(xa_gtyp_eff_claim_neg_p(tr, al_head(dyn1)))) {
     return dyn1;
   } else {
     const auto dtr = xa_gtyp_deref(tr, al_head(dyn1));
@@ -1804,6 +1831,16 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           const auto cr = xa_gtyp_chk_cond_cls(args, env, exp_, state, dyn, rem, nullptr);
           return xa_gtyp_chk_loop(al_tail(cr), state, al_head(cr));
         } else if (al_equal(xar_case_k, al_sym("case"))) {
+          [[maybe_unused]] const auto _lchk = [&]() -> AlVal {
+            if (al_is_pair(args) &&
+              al_is_pair(al_tail(args)) &&
+              al_is_pair(al_head(args)) &&
+              al_equal(al_head(al_head(args)), al_sym("if"))) {
+              return xa_mty_chk_legacy_case(al_head(args), al_tail(args), env, state, dyn);
+            } else {
+              return true;
+            }
+          }();
           const auto sr = al_if(al_is_pair(args), [&]() { return xa_gtyp_eval(al_head(args), env, nullptr, state, dyn); }, [&]() { return al_cons(nullptr, dyn); });
           const auto dyn1 = al_tail(sr);
           const auto s1 = [&]() -> AlVal {
@@ -2317,7 +2354,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     env0,
     nullptr,
     state,
-    xa_vlu_with_facts(xa_gtyp_init_dyn(st0, wlim, w), ptypes, nullptr)
+    xa_vlu_with_facts(xa_gtyp_with_fn(fn, xa_gtyp_init_dyn(st0, wlim, w)), ptypes, nullptr)
   );
   const auto w1 = al_if(al_is_null(wlim), [&]() { return w; }, [&]() { return al_tail(al_tail(er)); });
   const auto inf0 = xa_gtyp_resolve_eval(al_head(er), al_head(al_tail(er)), nullptr);
@@ -2720,14 +2757,26 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// True when any element in type list `ts` is a compound pair (`(g ...)`, `(fn ...)`, `(or ...)`, etc.).
+/// True when any element in type list `ts` is a compound pair (`(g ...)`, `(fn ...)`, `(or ...)`, etc.), ignoring `("ea")`.
 [[nodiscard]] AlVal xa_gtyp_list_has_pair_p(auto ts) {
   if (al_is_null(ts)) {
     return nullptr;
-  } else if (al_is_pair(al_head(ts))) {
+  } else if (al_is_pair(al_head(ts)) && (!al_truthy(xa_gtyp_ea_p(al_head(ts))))) {
     return true;
   } else {
     return xa_gtyp_list_has_pair_p(al_tail(ts));
+  }
+}
+
+/// Predicate returning `t` when every element in an evaluated parameter type list is `nil` or explicit `("ea")`.
+// local
+[[nodiscard]] AlVal xa_gtyp_all_any_p(auto xs) {
+  if (al_is_null(xs)) {
+    return true;
+  } else if ((!al_is_null(al_head(xs))) && (!al_truthy(xa_gtyp_ea_p(al_head(xs))))) {
+    return nullptr;
+  } else {
+    return xa_gtyp_all_any_p(al_tail(xs));
   }
 }
 
@@ -2836,7 +2885,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       const auto dyn0 = xa_gtyp_chk_loop(
         xa_gtyp_chk_push_seq(body, env0, ret, nullptr),
         state,
-        xa_vlu_with_facts(xa_gtyp_init_dyn(st0, wlim, w), ptypes, ret)
+        xa_vlu_with_facts(xa_gtyp_with_fn(fn, xa_gtyp_init_dyn(st0, wlim, w)), ptypes, ret)
       );
       const auto dyn = xa_gtyp_eff_tp_drain(state, dyn0);
       return xa_gtyp_chk_defuns_idx(
@@ -2951,7 +3000,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         return xa_gtyp_build_mono(al_tail(ks), gidx, tpidx, efidx, alltp, st0, acc);
       } else {
         const auto hasc = xa_gtyp_list_has_pair_p(iptypes);
-        const auto allnil = xa_gtyp_all_nil_p(iptypes);
+        const auto allnil = xa_gtyp_all_any_p(iptypes);
         return xa_gtyp_build_mono(
           al_tail(ks),
           gidx,
@@ -2980,7 +3029,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       const auto rbase = xa_gtyp_norm_base(al_tail(fhit));
       const auto rt = al_if((al_truthy(has_gen) && al_truthy(xa_typ_stypes_generic_p(rbase, st0))), [&]() { return nullptr; }, [&]() { return rbase; });
       const auto hasc = xa_gtyp_list_has_pair_p(ptypes);
-      const auto allnil = xa_gtyp_all_nil_p(ptypes);
+      const auto allnil = xa_gtyp_all_any_p(ptypes);
       return xa_gtyp_build_ft2_norm(
         al_tail(ks),
         ft2,
@@ -3073,7 +3122,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto tdyn = xa_gtyp_chk_loop(
       xa_gtyp_chk_push_seq(tops, al_cons(nullptr, nullptr), nullptr, nullptr),
       tstate,
-      xa_gtyp_init_dyn(st0_2, wlim, w3)
+      xa_gtyp_with_fn("<top>", xa_gtyp_init_dyn(st0_2, wlim, w3))
     );
     [[maybe_unused]] const auto _dr = xa_gtyp_eff_tp_drain(tstate, tdyn);
     return true;

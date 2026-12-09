@@ -409,12 +409,18 @@ def xa_acr_par_spawn_routines():
                                                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("act")], 24, sym("srsp")]
                                             ]
                                         ],
-                                        [sym("xadd"), sym("i64"), [sym("i64->ptr"), sym("w")], 56, 1],
                                         [sym("call-void"), "rt_acr_tbl_insert", sym("act")],
                                         [
                                             sym("let"),
                                             [[sym("wake_peer"), sym("i64"), 0], [sym("need_wake"), sym("i64"), 0]],
                                             [sym("call-void"), "rt_spin_lock", sym("w")],
+                                            [
+                                                sym("store"),
+                                                sym("i64"),
+                                                [sym("i64->ptr"), sym("w")],
+                                                56,
+                                                [sym("+"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("w")], 56], 1]
+                                            ],
                                             [sym("call-void"), "rt_acr_runq_push_locked", sym("w"), sym("act")],
                                             [
                                                 sym("if"),

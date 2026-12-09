@@ -341,6 +341,8 @@ private func xacCheckOnlyConflictErr(_ opts: XacOpts) -> Any {
         return "--check-only cannot be combined with --lib"
     } else if opts["strict-c-abi"] != nil {
         return "--check-only cannot be combined with --strict-c-abi"
+    } else if opts["a64-lse"] != nil {
+        return "--check-only cannot be combined with " + (opts["a64-lse"] == "off" ? "--no-a64-lse" : "--a64-lse")
     } else if opts["assemble"] != nil {
         return "--check-only cannot be combined with --assemble"
     } else {
@@ -1025,6 +1027,8 @@ func xacMtConflictErr(_ opts: XacOpts) -> Any {
         return ("jit", "--jit-aln is not supported on " + tgt)
     } else if (ncFlag != nil && mtFlag != nil) {
         return ("cli", mtFlag + " cannot be combined with " + ncFlag)
+    } else if (opts["assemble"] != nil && !xacHasActionAfterAssemble(opts) && mtFlag != nil) {
+        return ("cli", mtFlag + " cannot be combined with --assemble")
     } else if (!(xacElfExeTargetP(opts) != nil) && opts["bin"] != nil) {
         return ("compile", "--out-elf is not supported on " + tgt + " (" + xacObjOnlyHint(opts) + ")")
     } else if (wasm != nil && xacLinkMode(opts) != nil) {

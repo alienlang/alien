@@ -4894,7 +4894,8 @@ func xaXaoSpecialFormP(nm any) any {
 	)
 }
 
-// Collect top-level (non-module) public def/struct/data/type names defined in a unit into a list of lowercase strings.
+// Collect top-level (non-module) public def/struct/data/type/defmacro names defined in a unit into a list of lowercase
+// strings; macro names let a sibling's macro-time use of this unit's macro force the full prelude.
 func xaXaoCollectPubDefs(forms any, acc any) any {
 	if (pairp(forms) == nil) {
 		if (acc == nil) {
@@ -4936,6 +4937,8 @@ func xaXaoCollectPubDefs(forms any, acc any) any {
 				(symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(alHead(nth(1, f)))))) {
 				tn := nth(0, xaParseTypeHdr(nth(1, f), "Type error"))
 				return xaXaoCollectPubDefs(alTail(forms), xaAvlPut(alCat("@t:", tn), true, xaAvlPut(tn, true, acc)))
+			} else if (alEqual(hn, "defmacro") && symbolp(nth(1, f))) {
+				return xaXaoCollectPubDefs(alTail(forms), xaAvlPut(stringDowncase(alStr(nth(1, f))), true, acc))
 			} else {
 				return xaXaoCollectPubDefs(alTail(forms), acc)
 			}
@@ -5048,47 +5051,46 @@ func xaXaoUnitPreludeSlice(uforms any, uidStr any) any {
 		tmap := nth(2, p2)
 		pubRaw := alTail(nth(3, p2))
 		if (tmacs0 == nil) {
-			return []any{
-				[]any{
-					alSym("xao-unit-pre"),
-					types,
-					mods,
-					nil,
-					nil,
-					nil,
-					pubDefs,
-					func() any { if alTruthy(hasm) { return alHead(xaXaoPrivMacExtRefs(u0, typesAvl)) }; return nil }(),
-				},
-			}
+			pmr := func() any { if alTruthy(hasm) { return xaXaoPrivMacExtRefs(u0, typesAvl) }; return alCons(nil, nil) }()
+			return []any{[]any{alSym("xao-unit-pre"), types, mods, nil, nil, alTail(pmr), pubDefs, alHead(pmr)}}
 		} else if (!(xaXaoMacgenSet(tmacs0, nil) == nil)) {
 			return []any{[]any{alSym("xao-unit-pre"), types, mods, true, nil, true, pubDefs, nil}}
 		} else {
+			pmr := func() any { if alTruthy(hasm) { return xaXaoPrivMacExtRefs(u0, typesAvl) }; return alCons(nil, nil) }()
 			mmap0 := xaXaoIndexMacMap(tmacs0, nil)
 			todo0 := xaXaoSeedMacSyms(tmacs0, hmap, tmap, nil)
-			helpers0 := xaXaoReachAll(todo0, hmap, tmap, mmap0, alCons(nil, nil), alCons(nil, nil), nil, nil)
-			ext0 := xaXaoCollectMacTypeExtRefs(
-				tmacs0,
+			rr0 := xaXaoReachAllExt(
+				todo0,
 				hmap,
 				tmap,
-				xaXaoCollectTodoExtRefs(todo0, hmap, tmap, mmap0, nil),
+				mmap0,
+				alCons(nil, nil),
+				alCons(nil, nil),
+				nil,
+				nil,
+				nil,
+				alHead(p1),
 			)
-			extRefs := xaAppendFast(
-				xaXaoCollectHelpersExtRefs(helpers0, hmap, tmap, mmap0, ext0),
-				func() any { if alTruthy(hasm) { return alHead(xaXaoPrivMacExtRefs(u0, typesAvl)) }; return nil }(),
-			)
+			helpers0 := alHead(rr0)
+			ext0 := xaXaoCollectMacTypeExtRefs(tmacs0, hmap, tmap, alTail(rr0))
+			extRefs := xaAppendFast(xaXaoCollectHelpersExtRefs(helpers0, hmap, tmap, mmap0, ext0), alHead(pmr))
 			pal := xaXaoCollectPubAliases(helpers0, pubRaw, nil, nil)
 			items := xaXaoWrapPreItems(xaAppendFast(helpers0, tmacs0), nil)
-			return []any{
-				[]any{
-					alSym("xao-unit-pre"),
-					types,
-					mods,
-					true,
-					xaAppendFast(items, alTail(pal)),
-					nil,
-					pubDefs,
-					extRefs,
-				},
+			if alTruthy(alTail(pmr)) {
+				return []any{[]any{alSym("xao-unit-pre"), types, mods, true, nil, true, pubDefs, nil}}
+			} else {
+				return []any{
+					[]any{
+						alSym("xao-unit-pre"),
+						types,
+						mods,
+						true,
+						xaAppendFast(items, alTail(pal)),
+						nil,
+						pubDefs,
+						extRefs,
+					},
+				}
 			}
 		}
 	}

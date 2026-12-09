@@ -2097,7 +2097,10 @@ static const char RT_VLM_PTX[] =
 
 /* ----------- D=80 BF16 non-causal flash attention forward (ViT D_h=72) ----------- */
 /* Compiled from the alien flash attention template: nvcc -ptx -arch=compute_80 -O3  */
-/* 0 B stack / 0 B spill on sm_80 and sm_90, 30720 bytes smem (vs 40960 for D=128).  */
+/* Tensor-Core D=80 FlashAttention-2 kernels (BM=64 45,056 B SMEM; BM=128 67,584 B SMEM).
+ * 0 B stack / 0 B spill across sm_80/sm_89/sm_90/sm_90a/sm_100a. */
+#define RT_VLM_D80_SMEM_BM64  45056u
+#define RT_VLM_D80_SMEM_BM128 67584u
 static const char RT_VLM_FLASH_D80_PTX[] =
 #include "rt_cuda_vlm_flash_d80.ptx.h"
 ;
@@ -2175,8 +2178,24 @@ static bool rt_vlm_ensure_module(RtState *st, char *errcode, char *errbuf, size_
             RT_VLM_ERR("ERR_CUDA", "missing vlm_flash_fwd_bf16_d80: %d", (int)r);
             return false;
         }
+        if (st->cu.cuFuncSetAttribute) {
+            (void)st->cu.cuFuncSetAttribute(d80f, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                                            (int)RT_VLM_D80_SMEM_BM64);
+            (void)st->cu.cuFuncSetAttribute(d80f, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100);
+        }
+        CUfunction d80f128 = NULL;
+        if (st->cu.cuFuncSetAttribute &&
+            st->cu.cuModuleGetFunction(&d80f128, d80m, "vlm_flash_fwd_bf16_d80_bm128") == CUDA_SUCCESS) {
+            if (st->cu.cuFuncSetAttribute(d80f128, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                                          (int)RT_VLM_D80_SMEM_BM128) == CUDA_SUCCESS) {
+                (void)st->cu.cuFuncSetAttribute(d80f128, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100);
+            } else {
+                d80f128 = NULL;
+            }
+        }
         st->cu.vlm_flash_d80_mod = d80m;
         st->cu.vlm_flash_d80_fn = d80f;
+        st->cu.vlm_flash_d80_bm128_fn = d80f128;
     }
     memcpy(st->cu.vlm_fn, fn, sizeof(fn));
     st->cu.vlm_mod = mod;
@@ -2577,10 +2596,10 @@ static int rt_vlm_prefill_qknorm_mrope_kv(RtState *st, char **a, char *errcode, 
     return rt_vlm_launch(st, RT_VLM_FN_PREFILL_QKNORM_MROPE_KV, gx, 1u, 128u, params, errcode, errbuf, errsz);
 }
 
-/* VLM_FLASH_FWD_D80 q k v o lse norm B Hq Hkv Sq Sk scale causal
- * D=80 BF16 non-causal flash attention forward for ViT (D_h=72, padded to 80).
- * Layout is BHSD: [B*H, S, 80]. */
-static int rt_vlm_flash_fwd_d80(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
+/* VLM_FLASH_FWD_D80 q k v o lse norm B Hq Hkv Sq Sk scale causal [tok72|bshd]
+ * D=80 BF16 Tensor-Core FlashAttention-2 forward for ViT (D_h=72, padded to 80).
+ * bshd=0: BHSD [B*H, S, 80]; bshd=1: BSHD [B, S, H, 80]; bshd=2 (tok72): BHSD in -> [B*Sq, Hq*72] out. */
+static int rt_vlm_flash_fwd_d80(RtState *st, char **a, int bshd, char *errcode, char *errbuf, size_t errsz) {
     if (!st->cu.vlm_flash_d80_fn) {
         RT_VLM_ERR("ERR_UNSUPPORTED", "VLM_FLASH_FWD_D80: call VLM_PREPARE first");
         if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
@@ -2597,9 +2616,9 @@ static int rt_vlm_flash_fwd_d80(RtState *st, char **a, char *errcode, char *errb
         (scale = strtof(a[11], &scale_end), scale_end == a[11] || *scale_end != '\0' || !isfinite(scale)) ||
         !rt_parse_int(a[12], &causal) ||
         B < 1 || Hq < 1 || Hkv < 1 || Sq < 1 || Sk < 1 ||
-        Sq > INT_MAX - 63 || (causal != 0 && causal != 1) || Hq < Hkv || (Hq % Hkv) != 0 ||
-        (int64_t)B * Hq > 65535) {
-        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_FLASH_FWD_D80 expects q k v o lse norm B Hq Hkv Sq Sk scale causal");
+        Sq > 16777215 || Sk > 16777215 || (causal != 0 && causal != 1) ||
+        Hq < Hkv || (Hq % Hkv) != 0 || (int64_t)B * Hq > 65535) {
+        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_FLASH_FWD_D80 expects q k v o lse norm B Hq Hkv Sq Sk scale causal [tok72|bshd]");
         if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
         return -1;
     }
@@ -2627,20 +2646,23 @@ static int rt_vlm_flash_fwd_d80(RtState *st, char **a, char *errcode, char *errb
             return -1;
         }
     }
-    /* [C2] Overflow-safe bounds, then validate dtypes, shapes, and non-overlap. */
+    /* [C2] Overflow-safe bounds, then validate dtypes, shapes, alignment, and non-overlap. */
     int64_t qn = (int64_t)B * Hq * Sq * 80, kn = (int64_t)B * Hkv * Sk * 80;
+    int64_t on = (bshd == 2) ? ((int64_t)B * Hq * Sq * 72) : qn;
     int64_t lsen = (int64_t)B * Hq * Sq;
     if (sq->dtype != DT_BF16 || sk->dtype != DT_BF16 || sv->dtype != DT_BF16 || so->dtype != DT_BF16 ||
         slse->dtype != DT_F32 || sq->numel < qn || sk->numel < kn || sv->numel < kn ||
-        so->numel < qn || slse->numel < lsen) {
-        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_FLASH_FWD_D80: dtype/shape mismatch (need bf16 q/k/v/o, f32 lse)");
+        so->numel < on || slse->numel < lsen ||
+        ((sq->dev_ptr | sk->dev_ptr | sv->dev_ptr) & 15u) || (so->dev_ptr & 3u)) {
+        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_FLASH_FWD_D80: dtype/shape/alignment mismatch (need bf16 q/k/v/o, f32 lse)");
         if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
         return -1;
     }
-    if (rt_l3_overlap(so, sq) || rt_l3_overlap(so, sk) || rt_l3_overlap(so, sv) ||
+    if (rt_l3_overlap(so, sq) || rt_l3_overlap(so, sk) || rt_l3_overlap(so, sv) || rt_l3_overlap(so, slse) ||
         rt_l3_overlap(slse, sq) || rt_l3_overlap(slse, sk) || rt_l3_overlap(slse, sv) ||
-        (snorm && (rt_l3_overlap(snorm, sq) || rt_l3_overlap(snorm, sk) || rt_l3_overlap(snorm, sv)))) {
-        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_FLASH_FWD_D80: output must not overlap input");
+        (snorm && (rt_l3_overlap(snorm, sq) || rt_l3_overlap(snorm, sk) || rt_l3_overlap(snorm, sv) ||
+                   rt_l3_overlap(snorm, so) || rt_l3_overlap(snorm, slse)))) {
+        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_FLASH_FWD_D80: outputs must not alias inputs or each other");
         if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
         return -1;
     }
@@ -2661,12 +2683,22 @@ static int rt_vlm_flash_fwd_d80(RtState *st, char **a, char *errcode, char *errb
     CUdeviceptr pq = sq->dev_ptr, pk = sk->dev_ptr, pv = sv->dev_ptr, po = so->dev_ptr;
     CUdeviceptr plse = slse->dev_ptr;
     CUdeviceptr pnorm = snorm ? snorm->dev_ptr : (CUdeviceptr)0;
-    int bshd = 0;
-    void *params[] = {&pq, &pk, &pv, &po, &plse, &Sq, &Sk, &Hq, &groups, &scale, &causal, &pnorm, &bshd};
-    unsigned gx = (unsigned)((Sq + 63) / 64);
     unsigned gy = (unsigned)grid_y;
-    CUresult r = st->cu.cuLaunchKernel(st->cu.vlm_flash_d80_fn, gx, gy, 1u, 128u, 1u, 1u,
-                                        0u, st->cu.stream, params, NULL);
+    bool use_bm128 = st->cu.vlm_flash_d80_bm128_fn != NULL && causal == 0 && groups == 1 &&
+                     (bshd == 0 || bshd == 2) && Sq >= 1024;
+    CUresult r;
+    if (use_bm128) {
+        int out_tok72 = (bshd == 2) ? 1 : 0;
+        void *params[] = {&pq, &pk, &pv, &po, &plse, &Sq, &Sk, &Hq, &scale, &pnorm, &out_tok72};
+        unsigned gx = (unsigned)((Sq + 127) / 128);
+        r = st->cu.cuLaunchKernel(st->cu.vlm_flash_d80_bm128_fn, gx, gy, 1u, 256u, 1u, 1u,
+                                  RT_VLM_D80_SMEM_BM128, st->cu.stream, params, NULL);
+    } else {
+        void *params[] = {&pq, &pk, &pv, &po, &plse, &Sq, &Sk, &Hq, &groups, &scale, &causal, &pnorm, &bshd};
+        unsigned gx = (unsigned)((Sq + 63) / 64);
+        r = st->cu.cuLaunchKernel(st->cu.vlm_flash_d80_fn, gx, gy, 1u, 128u, 1u, 1u,
+                                  RT_VLM_D80_SMEM_BM64, st->cu.stream, params, NULL);
+    }
     if (r != CUDA_SUCCESS) {
         if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
         RT_VLM_ERR("ERR_CUDA", "VLM_FLASH_FWD_D80 launch failed: %d", (int)r);
@@ -2704,7 +2736,13 @@ static int rt_cuda_vlm_try_dispatch(RtState *st, const char *verb, char **toks, 
         RT_VLM_ERR("ERR_PARSE", "unknown VLM verb");
         return -1;
     }
-    if (ntoks != 3 + verbs[vi].nargs) {
+    int d80_bshd = 0;
+    bool d80_opt = false;
+    if (vi == 11 && ntoks == 3 + 14) {
+        if (strcmp(toks[3 + 13], "tok72") == 0) { d80_bshd = 2; d80_opt = true; }
+        else if (strcmp(toks[3 + 13], "bshd") == 0) { d80_bshd = 1; d80_opt = true; }
+    }
+    if (ntoks != 3 + verbs[vi].nargs && !d80_opt) {
         RT_VLM_ERR("ERR_PARSE", "%s expects %d arguments", verb, verbs[vi].nargs);
         return -1;
     }
@@ -2729,7 +2767,7 @@ static int rt_cuda_vlm_try_dispatch(RtState *st, const char *verb, char **toks, 
         case 8: return rt_vlm_rope_gather_delta(st, a, errcode, errbuf, errsz);
         case 9: return rt_vlm_add_bf16(st, a, errcode, errbuf, errsz);
         case 10: return rt_vlm_prefill_qknorm_mrope_kv(st, a, errcode, errbuf, errsz);
-        case 11: return rt_vlm_flash_fwd_d80(st, a, errcode, errbuf, errsz);
+        case 11: return rt_vlm_flash_fwd_d80(st, a, d80_bshd, errcode, errbuf, errsz);
         default: return -1;
     }
 }

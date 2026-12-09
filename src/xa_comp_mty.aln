@@ -78,9 +78,10 @@
   (let ((tm (xa-sb-get-val (cat " ?typmeta:" nm) st0)))
     (if (and (pairp tm) (nth 3 tm)) (xa-mty-var-classes (nth 2 tm) nil) (list "S"))))
 
-;; Classes a base-type string occupies.
+;; Classes a base-type string occupies (`"__unk__"` is an opaque unknown value of any runtime class).
 (def xa-mty-base-classes (m st0)
   (cond
+    ((equal m "__unk__") (list "ANY"))
     ((xa-nt-code-p m) (xa-mty-nt-classes (xa-nt-code-name m) st0))
     ((xa-str-in m "i64" "fixnum") (list "FIX"))
     ((xa-str-in m "int" "integer") (list "FIX" "BIG"))
@@ -221,16 +222,16 @@
 ;; `(__xa_refined T)` because refinement aliases are erased to their base before this point.
 (def xa-mty-ty-term (rawt cx)
   (if (equal (xa-mpat-hn rawt) "__xa_refined")
-    (cons (xa-gtyp-raw-eval (nth 1 rawt) (nth 2 cx) (nth 1 cx) nil) t)
-    (cons (xa-gtyp-raw-eval rawt (nth 2 cx) (nth 1 cx) nil) nil)))
+    (cons (xa-gtyp-deref (xa-gtyp-raw-eval (nth 1 rawt) (nth 2 cx) (nth 1 cx) nil) nil) t)
+    (cons (xa-gtyp-deref (xa-gtyp-raw-eval rawt (nth 2 cx) (nth 1 cx) nil) nil) nil)))
 
 ;; True when member `m` is statically a subtype of `tm`. `any` is never a subtype of a narrower type, and neither is a
 ;; member with an `any` hole (`(vec any)`, `(fn (any) i64)`) unless it equals `tm`: gradual unification would accept
 ;; it, but the runtime test checks no element, so the pattern would launder `any` into the narrower type.
 (def xa-mty-sub-p (m tm cx)
   (cond
-    ((null tm) t)
-    ((null m) nil)
+    ((or (null tm) (xa-gtyp-ea-p tm)) t)
+    ((or (null m) (xa-gtyp-ea-p m) (equal m "__unk__")) nil)
     ((equal m tm) t)
     ((xa-mty-holes-p (list m) (nth 0 cx) 0) nil)
     (t (not (null (car (xa-gtyp-unify-one m tm (nth 3 cx))))))))
@@ -244,6 +245,7 @@
     (let ((d (xa-gtyp-deref (car stk) subst))
           (rem (cdr stk)))
       (cond
+        ((and (> n 0) (null d)) t)
         ((and (pairp d) (xa-str-in (car d) "g" "h" "m") (pairp (cdr d)) (pairp (cdr (cdr d))))
          (if (or (xa-mpat-member-equal-p nil (nth 2 d)) (xa-mpat-member-equal-p "__het__" (nth 2 d))) t
            (xa-mty-holes-p (xa-append-fast (nth 2 d) rem) subst (+ n 1))))
@@ -747,7 +749,7 @@
   (cond
     (nt " (a newtype is erased to its base representation, so no runtime test tells them apart)")
     ((xa-mty-rigid-p m) " (its values may have any representation, so no runtime test tells them apart)")
-    ((null m) " (an any value may be a vector forging its header, so no runtime test decides it; give the value a precise type)")
+    ((or (null m) (equal m "__unk__")) " (an any value may be a vector forging its header, so no runtime test decides it; give the value a precise type)")
     (t (cat " (match " (cat (xa-mty-fmt m cx) " first or test the elements)")))))
 
 ;; True when a newtype member of pattern members `tms` may accept atom `(m . cls)`.
@@ -820,9 +822,10 @@
 ;; plain vector that may hold the header (`xa-mty-vec-sym-p`) when `nm` is inexact (parameterized, or holding a refined
 ;; newtype or an effect claim) or its slots do not soundly fill the fields (`xa-mty-vec-forge-bad-p`; the header test
 ;; checks the tag and the length, never a field, while no plain vector passes the test of a raw unboxed struct,
-;; `xa-mty-raw-struct-p`), a value of a known type whose classes are unknown (`xa-mty-rigid-p`), or an `any` value
-;; when no unknown value may be cast to `nm` (`xa-gtyp-eff-cast-bad-p`) or, under `--strict-types`, when the pattern
-;; would type a declared field (`xa-mty-payload-p`), the rules type patterns and calls follow.
+;; `xa-mty-raw-struct-p`), a value of a known type whose classes are unknown (`xa-mty-rigid-p`), or an `any` / `"__unk__"`
+;; value when no unknown value may be cast to `nm` (`xa-gtyp-eff-cast-bad-p`), when `m` is `"__unk__"` on a boxed nominal,
+;; or under `--strict-types` when a boxed nominal pattern would type a declared field (`xa-mty-payload-p`). Unboxed raw
+;; structs are exempt for both `any` and `"__unk__"` because their module-qualified raw tag cannot be forged by a vector.
 (def xa-mty-forge-p (nm v m cls cx)
   (let ((nt (xa-mty-open-adt (cat "struct:" nm) cx)))
     (cond
@@ -831,8 +834,10 @@
             (or (null (xa-mty-exact-p nt nil cx))
                 (and (null (xa-mty-raw-struct-p nm cx)) (xa-mty-vec-forge-bad-p nm v m cx)))))
       ((equal cls "ANY")
-       (or (xa-mty-rigid-p m) (xa-gtyp-eff-cast-bad-p nt (nth 0 cx))
-           (and (null m) (xa-gtyp-subst-strict-p (nth 0 cx)) (xa-mty-payload-p nm v cx))))
+       (or (xa-mty-rigid-p m)
+           (and (equal m "__unk__") (null (xa-mty-raw-struct-p nm cx)))
+           (xa-gtyp-eff-cast-bad-p nt (nth 0 cx))
+           (and (null m) (null (xa-mty-raw-struct-p nm cx)) (xa-gtyp-subst-strict-p (nth 0 cx)) (xa-mty-payload-p nm v cx))))
       (t nil))))
 
 ;; True when a pattern of nominal `nm` types a declared field: its variant `v` has one (an unknown variant fails
@@ -934,7 +939,7 @@
 ;; value cast to the nominal itself is).
 (def xa-mty-slot-ok-p (s f cx)
   (or (xa-mty-sub-p s f cx)
-      (and (null (xa-gtyp-subst-strict-p (nth 0 cx))) (or (null s) (xa-mty-holes-p (list s) (nth 0 cx) 0))
+      (and (null (xa-gtyp-subst-strict-p (nth 0 cx))) (or (null (xa-gtyp-deref s (nth 0 cx))) (xa-mty-holes-p (list s) (nth 0 cx) 0))
            (not (null (car (xa-gtyp-unify-one s f (nth 3 cx))))))))
 
 ;; Record members of `ms`.
@@ -1053,6 +1058,92 @@
         (cat "a " (cat nm (cat " variant pattern cannot be decided against " (cat (xa-mty-fmt t0 cx)
           (cat ": " (cat (xa-mty-fmt m cx) (cat " passes the same runtime test" (xa-mty-adm-hint m t cx))))))))))))
 
+;; Resolves an ADT discriminant integer `tagk` to `(adt-name . variant-name)` via `st0`, or nil when unknown.
+(def xa-mty-tag-var-info (tagk st0)
+  (let ((dt (xa-sb-get-val (cat "datatag:" (str tagk)) st0)))
+    (if (and (stringp dt) (xa-typ-is-struct-p dt))
+      (let* ((adt (sub dt 7 (len dt)))
+             (dhit (xa-sb-get-val (cat "data:" adt) st0))
+             (tm (xa-sb-get-val (cat " ?typmeta:" adt) st0)))
+        (if (and (pairp dhit) (numberp (car dhit)) (pairp tm) (pairp (nth 2 tm)))
+          (let* ((idx (- tagk (car dhit)))
+                 (rvs (nth 2 tm)))
+            (if (and (>= idx 0) (< idx (xa-list-len rvs)))
+              (let ((v (nth idx rvs)))
+                (cons adt (string-downcase (str (if (pairp v) (car v) v)))))
+              nil))
+          nil))
+      nil)))
+
+;; Runs `xa-mty-chk-nom-adm` for a legacy struct/variant pattern when local `vnm` contains opaque `"__unk__"`.
+(def xa-mty-chk-legacy-unk-nom (vnm sum pat env state dyn)
+  (let ((hit (xa-avl-get vnm (car env))))
+    (if (null hit)
+      t
+      (let* ((st (xa-gtyp-deref (cdr hit) (car dyn)))
+             (ms (xa-mty-members st (car dyn))))
+        (if (null (xa-mpat-member-equal-p "__unk__" ms))
+          t
+          (let* ((cx (xa-mty-cx state dyn))
+                 (atoms (xa-mty-atoms ms 0 (nth 1 cx) nil)))
+            (xa-mty-chk-nom-adm sum pat atoms ms st cx)))))))
+
+;; Admissibility check for a legacy `match` boxed-struct or ADT-variant header `and`-test against `"__unk__"`,
+;; emitting the clean typed-match diagnostic before the lowered `vec-len`/`vec-ref` checks run.
+(def xa-mty-chk-legacy-and (expr env state dyn)
+  (let ((spr (xa-struct-match-test-pair expr)))
+    (cond
+      ((not (null spr))
+       (xa-mty-chk-legacy-unk-nom (car spr) (list "struct" (cdr spr) t) (string-to-symbol (cdr spr)) env state dyn))
+      ((and (equal (xa-list-len (cdr expr)) 2)
+            (pairp (nth 1 expr)) (equal (xa-list-len (cdr (nth 1 expr))) 1) (symbolp (nth 1 (nth 1 expr)))
+            (pairp (nth 2 expr)) (symbolp (car (nth 2 expr))) (equal (str (car (nth 2 expr))) "and")
+            (equal (xa-list-len (cdr (nth 2 expr))) 2))
+       (let ((p2b (nth 2 (nth 2 expr))))
+         (if (and (pairp p2b) (symbolp (car p2b)) (equal (str (car p2b)) "__xa_b_eq")
+                  (equal (xa-list-len (cdr p2b)) 2) (numberp (nth 2 p2b)))
+           (let ((vi (xa-mty-tag-var-info (nth 2 p2b) (vec-ref state 3))))
+             (if (null vi)
+               t
+               (xa-mty-chk-legacy-unk-nom (str (nth 1 (nth 1 expr)))
+                 (list "var" (car vi) (cdr vi) t) (string-to-symbol (cdr vi)) env state dyn)))
+           t)))
+      (t t))))
+
+;; Tail-recursive arm loop for `xa-mty-chk-legacy-case` checking each numeric ADT tag clause against `"__unk__"`.
+(def xa-mty-chk-legacy-case-arms (cls atoms ms st cx)
+  (if (null cls)
+    t
+    (let* ((cl (car cls))
+           (ks (if (pairp cl) (car cl) nil)))
+      (if (and (pairp ks) (null (cdr ks)) (numberp (car ks)))
+        (let* ((vi (xa-mty-tag-var-info (car ks) (nth 1 cx)))
+               (_c (if (null vi)
+                     t
+                     (xa-mty-chk-nom-adm (list "var" (car vi) (cdr vi) t) (string-to-symbol (cdr vi)) atoms ms st cx))))
+          (xa-mty-chk-legacy-case-arms (cdr cls) atoms ms st cx))
+        (xa-mty-chk-legacy-case-arms (cdr cls) atoms ms st cx)))))
+
+;; Admissibility check for a legacy `match` ADT jump-table `case` against `"__unk__"`, emitting the clean typed-match
+;; diagnostic before the lowered `vec-len`/`vec-ref` tag probe runs.
+(def xa-mty-chk-legacy-case (scrut cls env state dyn)
+  (if (and (pairp scrut) (equal (car scrut) 'if) (equal (xa-list-len (cdr scrut)) 3) (equal (nth 3 scrut) -1))
+    (let ((vref (nth 2 scrut)))
+      (if (and (pairp vref) (symbolp (car vref)) (equal (str (car vref)) "__xa_b_vec-ref")
+               (equal (xa-list-len (cdr vref)) 2) (symbolp (nth 1 vref)) (equal (nth 2 vref) 0))
+        (let ((hit (xa-avl-get (str (nth 1 vref)) (car env))))
+          (if (null hit)
+            t
+            (let* ((st (xa-gtyp-deref (cdr hit) (car dyn)))
+                   (ms (xa-mty-members st (car dyn))))
+              (if (null (xa-mpat-member-equal-p "__unk__" ms))
+                t
+                (let* ((cx (xa-mty-cx state dyn))
+                       (atoms (xa-mty-atoms ms 0 (nth 1 cx) nil)))
+                  (xa-mty-chk-legacy-case-arms cls atoms ms st cx))))))
+        t))
+    t))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Section 4: binder and field types, marker evaluation
 ;;; ---------------------------------------------------------------------------
@@ -1109,7 +1200,7 @@
     (cons (car ts) dyn)
     (let ((r (xa-gtyp-join2 (car ts) (nth 1 ts) dyn)))
       (if (and bail-p (pairp (cdr (cdr ts)))
-               (or (null (car r)) (xa-mty-loose-p (car r) (car (cdr r)))))
+               (or (null (xa-gtyp-deref (car r) (car (cdr r)))) (xa-mty-loose-p (car r) (car (cdr r)))))
         (cons nil (cdr r))
         (xa-mty-join-fold (cons (car r) (cdr (cdr ts))) (cdr r) bail-p)))))
 
@@ -1121,7 +1212,7 @@
 (def xa-mty-join-lossy-p (r ts subst)
   (cond
     ((xa-mty-any-cand-p ts subst) nil)
-    ((null r) t)
+    ((null (xa-gtyp-deref r subst)) t)
     ((null (xa-mty-loose-p r subst)) nil)
     (t (not (xa-mty-all-same-p ts (xa-gtyp-resolve-eval r subst nil) subst)))))
 
@@ -1178,7 +1269,7 @@
 ;; `(record (:f any))`, ...) widens `m`, so a function inside `m` expecting a refined newtype would then take any value
 ;; (message 18) and a value owing a negative effect obligation would lose it; both are refused.
 (def xa-mty-chk-widen (m term cx)
-  (if (null m)
+  (if (or (null m) (xa-gtyp-ea-p m))
     term
     (let ((_nt (xa-nt-gchk-refined-in m term (nth 1 cx) (nth 0 cx))))
       (if (and (xa-gtyp-eff-claim-neg-p m (nth 0 cx)) (null (xa-gtyp-eff-claim-neg-p term (nth 0 cx))))

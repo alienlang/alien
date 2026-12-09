@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 142 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 147 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -175,9 +175,11 @@ function xaMtyNomClasses(nm, st0) {
   }
 }
 
-/** Classes a base-type string occupies. */
+/** Classes a base-type string occupies (`"__unk__"` is an opaque unknown value of any runtime class). */
 function xaMtyBaseClasses(m, st0) {
-  if (al_truthy(xaNtCodeP(m))) {
+  if (al_equal(m, "__unk__")) {
+    return ["ANY"];
+  } else if (al_truthy(xaNtCodeP(m))) {
     return xaMtyNtClasses(xaNtCodeName(m), st0);
   } else if (al_truthy(xaStrIn(m, "i64", "fixnum"))) {
     return ["FIX"];
@@ -419,9 +421,9 @@ function xaMtyPfxP(s, pfx) {
  */
 function xaMtyTyTerm(rawt, cx) {
   if (al_equal(xaMpatHn(rawt), "__xa_refined")) {
-    return cons(xaGtypRawEval(nth(1n, rawt), nth(2n, cx), nth(1n, cx), null), true);
+    return cons(xaGtypDeref(xaGtypRawEval(nth(1n, rawt), nth(2n, cx), nth(1n, cx), null), null), true);
   } else {
-    return cons(xaGtypRawEval(rawt, nth(2n, cx), nth(1n, cx), null), null);
+    return cons(xaGtypDeref(xaGtypRawEval(rawt, nth(2n, cx), nth(1n, cx), null), null), null);
   }
 }
 
@@ -431,9 +433,9 @@ function xaMtyTyTerm(rawt, cx) {
  * it, but the runtime test checks no element, so the pattern would launder `any` into the narrower type.
  */
 function xaMtySubP(m, tm, cx) {
-  if ((tm === null)) {
+  if (((tm === null) || al_truthy(xaGtypEaP(tm)))) {
     return true;
-  } else if ((m === null)) {
+  } else if (((m === null) || al_truthy(xaGtypEaP(m)) || al_equal(m, "__unk__"))) {
     return null;
   } else if (al_equal(m, tm)) {
     return true;
@@ -455,7 +457,9 @@ function xaMtyHolesP(stk, subst, n) {
   } else {
     const d = xaGtypDeref(head(stk), subst);
     const rem = tail(stk);
-    if ((pairp(d) &&
+    if (((n > 0n) && (d === null))) {
+      return true;
+    } else if ((pairp(d) &&
       al_truthy(xaStrIn(head(d), "g", "h", "m")) &&
       pairp(tail(d)) &&
       pairp(tail(tail(d))))) {
@@ -1326,7 +1330,7 @@ function xaMtyAdmHint(m, nt, cx) {
     return " (a newtype is erased to its base representation, so no runtime test tells them apart)";
   } else if (al_truthy(xaMtyRigidP(m))) {
     return " (its values may have any representation, so no runtime test tells them apart)";
-  } else if ((m === null)) {
+  } else if (((m === null) || al_equal(m, "__unk__"))) {
     return " (an any value may be a vector forging its header, so no runtime test decides it; give the value a precise type)";
   } else {
     return (" (match " + (xaMtyFmt(m, cx) + " first or test the elements)"));
@@ -1442,9 +1446,10 @@ function xaMtyNomForgeP(s, m, cls, cx) {
  * plain vector that may hold the header (`xa-mty-vec-sym-p`) when `nm` is inexact (parameterized, or holding a refined
  * newtype or an effect claim) or its slots do not soundly fill the fields (`xa-mty-vec-forge-bad-p`; the header test
  * checks the tag and the length, never a field, while no plain vector passes the test of a raw unboxed struct,
- * `xa-mty-raw-struct-p`), a value of a known type whose classes are unknown (`xa-mty-rigid-p`), or an `any` value
- * when no unknown value may be cast to `nm` (`xa-gtyp-eff-cast-bad-p`) or, under `--strict-types`, when the pattern
- * would type a declared field (`xa-mty-payload-p`), the rules type patterns and calls follow.
+ * `xa-mty-raw-struct-p`), a value of a known type whose classes are unknown (`xa-mty-rigid-p`), or an `any` / `"__unk__"`
+ * value when no unknown value may be cast to `nm` (`xa-gtyp-eff-cast-bad-p`), when `m` is `"__unk__"` on a boxed nominal,
+ * or under `--strict-types` when a boxed nominal pattern would type a declared field (`xa-mty-payload-p`). Unboxed raw
+ * structs are exempt for both `any` and `"__unk__"` because their module-qualified raw tag cannot be forged by a vector.
  */
 function xaMtyForgeP(nm, v, m, cls, cx) {
   const nt = xaMtyOpenAdt(("struct:" + nm), cx);
@@ -1461,13 +1466,21 @@ function xaMtyForgeP(nm, v, m, cls, cx) {
   } else if (al_equal(cls, "ANY")) {
     return al_or(
       xaMtyRigidP(m),
-      () => al_or(
-        xaGtypEffCastBadP(nt, nth(0n, cx)),
-        () => (
-          (m === null)
-            ? (al_truthy(xaGtypSubstStrictP(nth(0n, cx))) ? xaMtyPayloadP(nm, v, cx) : null)
-            : null
-        )
+      () => (
+        (al_equal(m, "__unk__") && (xaMtyRawStructP(nm, cx) === null))
+          ? true
+          : al_or(
+            xaGtypEffCastBadP(nt, nth(0n, cx)),
+            () => (
+              (m === null)
+                ? (
+                  (xaMtyRawStructP(nm, cx) === null)
+                    ? (al_truthy(xaGtypSubstStrictP(nth(0n, cx))) ? xaMtyPayloadP(nm, v, cx) : null)
+                    : null
+                )
+                : null
+            )
+          )
       )
     );
   } else {
@@ -1662,7 +1675,7 @@ function xaMtySlotOkP(s, f, cx) {
     () => (
       (xaGtypSubstStrictP(nth(0n, cx)) === null)
         ? (
-          al_truthy(((s === null) ? true : xaMtyHolesP([s], nth(0n, cx), 0n)))
+          al_truthy(((xaGtypDeref(s, nth(0n, cx)) === null) ? true : xaMtyHolesP([s], nth(0n, cx), 0n)))
             ? al_bool((!(head(xaGtypUnifyOne(s, f, nth(3n, cx))) === null)))
             : null
         )
@@ -1840,6 +1853,143 @@ function xaMtyChkNomMember(t0, nm, cx) {
   }
 }
 
+/** Resolves an ADT discriminant integer `tagk` to `(adt-name . variant-name)` via `st0`, or nil when unknown. */
+function xaMtyTagVarInfo(tagk, st0) {
+  const dt = xaSbGetVal(("datatag:" + al_str(tagk)), st0);
+  if ((stringp(dt) && al_truthy(xaTypIsStructP(dt)))) {
+    const adt = al_sub(dt, 7n, al_len(dt));
+    const dhit = xaSbGetVal(("data:" + adt), st0);
+    const tm = xaSbGetVal((" ?typmeta:" + adt), st0);
+    if ((pairp(dhit) && numberp(head(dhit)) && pairp(tm) && pairp(nth(2n, tm)))) {
+      const idx = (tagk - head(dhit));
+      const rvs = nth(2n, tm);
+      if (((idx >= 0n) && (idx < xaListLen(rvs)))) {
+        const v = nth(idx, rvs);
+        return cons(adt, stringDowncase(al_str((pairp(v) ? head(v) : v))));
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Runs `xa-mty-chk-nom-adm` for a legacy struct/variant pattern when local `vnm` contains opaque `"__unk__"`. */
+function xaMtyChkLegacyUnkNom(vnm, sum_2, pat, env, state, dyn) {
+  const hit = xaAvlGet(vnm, head(env));
+  if ((hit === null)) {
+    return true;
+  } else {
+    const st = xaGtypDeref(tail(hit), head(dyn));
+    const ms = xaMtyMembers(st, head(dyn));
+    if ((xaMpatMemberEqualP("__unk__", ms) === null)) {
+      return true;
+    } else {
+      const cx = xaMtyCx(state, dyn);
+      const atoms = xaMtyAtoms(ms, 0n, nth(1n, cx), null);
+      return xaMtyChkNomAdm(sum_2, pat, atoms, ms, st, cx);
+    }
+  }
+}
+
+/**
+ * Admissibility check for a legacy `match` boxed-struct or ADT-variant header `and`-test against `"__unk__"`,
+ * emitting the clean typed-match diagnostic before the lowered `vec-len`/`vec-ref` checks run.
+ */
+function xaMtyChkLegacyAnd(expr, env, state, dyn) {
+  const spr = xaStructMatchTestPair(expr);
+  if ((!(spr === null))) {
+    return xaMtyChkLegacyUnkNom(head(spr), ["struct", tail(spr), true], stringToSymbol(tail(spr)), env, state, dyn);
+  } else if ((al_equal(xaListLen(tail(expr)), 2n) &&
+    pairp(nth(1n, expr)) &&
+    al_equal(xaListLen(tail(nth(1n, expr))), 1n) &&
+    symbolp(nth(1n, nth(1n, expr))) &&
+    pairp(nth(2n, expr)) &&
+    symbolp(head(nth(2n, expr))) &&
+    al_equal(al_str(head(nth(2n, expr))), "and") &&
+    al_equal(xaListLen(tail(nth(2n, expr))), 2n))) {
+    const p2b = nth(2n, nth(2n, expr));
+    if ((pairp(p2b) &&
+      symbolp(head(p2b)) &&
+      al_equal(al_str(head(p2b)), "__xa_b_eq") &&
+      al_equal(xaListLen(tail(p2b)), 2n) &&
+      numberp(nth(2n, p2b)))) {
+      const vi = xaMtyTagVarInfo(nth(2n, p2b), al_vec_ref(state, 3n));
+      if ((vi === null)) {
+        return true;
+      } else {
+        return xaMtyChkLegacyUnkNom(al_str(nth(1n, nth(1n, expr))), ["var", head(vi), tail(vi), true], stringToSymbol(tail(vi)), env, state, dyn);
+      }
+    } else {
+      return true;
+    }
+  } else {
+    return true;
+  }
+}
+
+/** Tail-recursive arm loop for `xa-mty-chk-legacy-case` checking each numeric ADT tag clause against `"__unk__"`. */
+function xaMtyChkLegacyCaseArms(cls, atoms, ms, st, cx) {
+  if ((cls === null)) {
+    return true;
+  } else {
+    const cl = head(cls);
+    const ks = (pairp(cl) ? head(cl) : null);
+    if ((pairp(ks) && (tail(ks) === null) && numberp(head(ks)))) {
+      const vi = xaMtyTagVarInfo(head(ks), nth(1n, cx));
+      const _c = (
+        (vi === null)
+          ? true
+          : xaMtyChkNomAdm(["var", head(vi), tail(vi), true], stringToSymbol(tail(vi)), atoms, ms, st, cx)
+      );
+      return xaMtyChkLegacyCaseArms(tail(cls), atoms, ms, st, cx);
+    } else {
+      return xaMtyChkLegacyCaseArms(tail(cls), atoms, ms, st, cx);
+    }
+  }
+}
+
+/**
+ * Admissibility check for a legacy `match` ADT jump-table `case` against `"__unk__"`, emitting the clean typed-match
+ * diagnostic before the lowered `vec-len`/`vec-ref` tag probe runs.
+ */
+function xaMtyChkLegacyCase(scrut, cls, env, state, dyn) {
+  if ((pairp(scrut) &&
+    al_equal(head(scrut), sym("if")) &&
+    al_equal(xaListLen(tail(scrut)), 3n) &&
+    al_equal(nth(3n, scrut), -1n))) {
+    const vref = nth(2n, scrut);
+    if ((pairp(vref) &&
+      symbolp(head(vref)) &&
+      al_equal(al_str(head(vref)), "__xa_b_vec-ref") &&
+      al_equal(xaListLen(tail(vref)), 2n) &&
+      symbolp(nth(1n, vref)) &&
+      al_equal(nth(2n, vref), 0n))) {
+      const hit = xaAvlGet(al_str(nth(1n, vref)), head(env));
+      if ((hit === null)) {
+        return true;
+      } else {
+        const st = xaGtypDeref(tail(hit), head(dyn));
+        const ms = xaMtyMembers(st, head(dyn));
+        if ((xaMpatMemberEqualP("__unk__", ms) === null)) {
+          return true;
+        } else {
+          const cx = xaMtyCx(state, dyn);
+          const atoms = xaMtyAtoms(ms, 0n, nth(1n, cx), null);
+          return xaMtyChkLegacyCaseArms(cls, atoms, ms, st, cx);
+        }
+      }
+    } else {
+      return true;
+    }
+  } else {
+    return true;
+  }
+}
+
 /** Analysis context from the checker state and the current `dyn`. */
 function xaMtyCx(state, dyn) {
   return [head(dyn), al_vec_ref(state, 3n), al_vec_ref(state, 7n), dyn, al_vec_ref(state, 0n)];
@@ -1922,7 +2072,8 @@ function xaMtyJoinFold(ts, dyn, bailP) {
     const r = xaGtypJoin2(head(ts), nth(1n, ts), dyn);
     if ((al_truthy(bailP) &&
       pairp(tail(tail(ts))) &&
-      ((head(r) === null) || al_truthy(xaMtyLooseP(head(r), head(tail(r))))))) {
+      ((xaGtypDeref(head(r), head(tail(r))) === null) ||
+        al_truthy(xaMtyLooseP(head(r), head(tail(r))))))) {
       return cons(null, tail(r));
     } else {
       return xaMtyJoinFold(cons(head(r), tail(tail(ts))), tail(r), bailP);
@@ -1940,7 +2091,7 @@ function xaMtyJoinFold(ts, dyn, bailP) {
 function xaMtyJoinLossyP(r, ts, subst) {
   if (al_truthy(xaMtyAnyCandP(ts, subst))) {
     return null;
-  } else if ((r === null)) {
+  } else if ((xaGtypDeref(r, subst) === null)) {
     return true;
   } else if ((xaMtyLooseP(r, subst) === null)) {
     return null;
@@ -2041,7 +2192,7 @@ function xaMtyClip(idxs, ms, term, cx, acc) {
  * (message 18) and a value owing a negative effect obligation would lose it; both are refused.
  */
 function xaMtyChkWiden(m, term, cx) {
-  if ((m === null)) {
+  if (((m === null) || al_truthy(xaGtypEaP(m)))) {
     return term;
   } else {
     const _nt = xaNtGchkRefinedIn(m, term, nth(1n, cx), nth(0n, cx));

@@ -465,10 +465,18 @@
                (cat (nth 2 e1) " " (nth 2 e2) " " (nth 2 e3) " " (nth 2 e4))))
          (bad1 (sys-exec (list "build/alien" "--target" "x86-64-linux" "--a64-lse" "--file" pure-src "--bin" (cat tmp "/b1.elf")) ""))
          (bad2 (sys-exec (list "build/alien" "--target" "x86-64-windows" "--no-a64-lse" "--file" pure-src "--out-obj" (cat tmp "/b2.obj")) ""))
-         (bad3 (sys-exec (list "build/alien" "--target" "wasm32-web" "--a64-lse" "--file" pure-src "--out-obj" (cat tmp "/b3.wasm")) "")))
-    (ac-check s3 "M3: explicit --a64-lse / --no-a64-lse rejected on x86-64-linux, x86-64-windows, and wasm32-web"
-      (and (not (fx= (nth 0 bad1) 0)) (not (fx= (nth 0 bad2) 0)) (not (fx= (nth 0 bad3) 0)))
-      (cat (str (nth 0 bad1)) "/" (str (nth 0 bad2)) "/" (str (nth 0 bad3))))))
+         (bad3 (sys-exec (list "build/alien" "--target" "wasm32-web" "--a64-lse" "--file" pure-src "--out-obj" (cat tmp "/b3.wasm")) ""))
+         (s4 (ac-check s3 "M3: explicit --a64-lse / --no-a64-lse rejected on x86-64-linux, x86-64-windows, and wasm32-web"
+               (and (not (fx= (nth 0 bad1) 0)) (not (fx= (nth 0 bad2) 0)) (not (fx= (nth 0 bad3) 0)))
+               (cat (str (nth 0 bad1)) "/" (str (nth 0 bad2)) "/" (str (nth 0 bad3)))))
+         (bad4 (sys-exec (list "build/alien" "--check-only" "--target" "aarch64-linux" "--a64-lse" "--file" pure-src) ""))
+         (bad5 (sys-exec (list "build/alien" "--assemble" "src" "--target" "aarch64-linux" "--a64-lse") ""))
+         (lse-val (sys-exec (list "build/alien-compiler" "--call" "xa-be-a64-cli-lse-after-dd-p"
+                                  "--args" "((\"--\" \"--out-obj\" \"--a64-lse\" \"--file\" \"--no-a64-lse\") nil nil)") "")))
+    (ac-check s4 "M3: --check-only/--assemble reject --a64-lse and argv scanner skips value-taking flags"
+      (and (not (fx= (nth 0 bad4) 0)) (not (fx= (nth 0 bad5) 0))
+           (fx= (nth 0 lse-val) 0) (equal (s/trim (nth 1 lse-val)) "nil"))
+      (cat (str (nth 0 bad4)) "/" (str (nth 0 bad5)) "/" (s/trim (nth 1 lse-val))))))
 
 ;; Main test runner entrypoint for MT6-C2 AArch64 LSE + peephole codegen tests.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)

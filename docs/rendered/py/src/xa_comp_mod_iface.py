@@ -3946,7 +3946,8 @@ def xa_xao_special_form_p(nm):
         lambda: xa_str_in(nm, "begin", "and", "or", "not", "lambda", "case", "match", "bind", "values")
     )
 
-# Collect top-level (non-module) public def/struct/data/type names defined in a unit into a list of lowercase strings.
+# Collect top-level (non-module) public def/struct/data/type/defmacro names defined in a unit into a list of lowercase
+# strings; macro names let a sibling's macro-time use of this unit's macro force the full prelude.
 def xa_xao_collect_pub_defs(forms, acc):
     if (pairp(forms) is None):
         if (acc is None):
@@ -3984,6 +3985,8 @@ def xa_xao_collect_pub_defs(forms, acc):
                 (symbolp(nth(1, f)) or (pairp(nth(1, f)) and symbolp(head(nth(1, f)))))):
                 tn = nth(0, xa_parse_type_hdr(nth(1, f), "Type error"))
                 return xa_xao_collect_pub_defs(tail(forms), xa_avl_put(("@t:" + tn), True, xa_avl_put(tn, True, acc)))
+            elif (al_equal(hn, "defmacro") and symbolp(nth(1, f))):
+                return xa_xao_collect_pub_defs(tail(forms), xa_avl_put(string_downcase(str(nth(1, f))), True, acc))
             else:
                 return xa_xao_collect_pub_defs(tail(forms), acc)
         else:
@@ -4093,35 +4096,33 @@ def xa_xao_unit_prelude_slice(uforms, uid_str):
         tmap = nth(2, p2)
         pub_raw = tail(nth(3, p2))
         if (tmacs0 is None):
-            return [
-                [
-                    sym("xao-unit-pre"),
-                    types,
-                    mods,
-                    None,
-                    None,
-                    None,
-                    pub_defs,
-                    (head(xa_xao_priv_mac_ext_refs(u0, types_avl)) if al_truthy(hasm) else None)
-                ]
-            ]
+            pmr = (xa_xao_priv_mac_ext_refs(u0, types_avl) if al_truthy(hasm) else cons(None, None))
+            return [[sym("xao-unit-pre"), types, mods, None, None, tail(pmr), pub_defs, head(pmr)]]
         elif (not (xa_xao_macgen_set(tmacs0, None) is None)):
             return [[sym("xao-unit-pre"), types, mods, True, None, True, pub_defs, None]]
         else:
+            pmr = (xa_xao_priv_mac_ext_refs(u0, types_avl) if al_truthy(hasm) else cons(None, None))
             mmap0 = xa_xao_index_mac_map(tmacs0, None)
             todo0 = xa_xao_seed_mac_syms(tmacs0, hmap, tmap, None)
-            helpers0 = xa_xao_reach_all(todo0, hmap, tmap, mmap0, cons(None, None), cons(None, None), None, None)
-            ext0 = xa_xao_collect_mac_type_ext_refs(
-                tmacs0,
+            rr0 = xa_xao_reach_all_ext(
+                todo0,
                 hmap,
                 tmap,
-                xa_xao_collect_todo_ext_refs(todo0, hmap, tmap, mmap0, None)
+                mmap0,
+                cons(None, None),
+                cons(None, None),
+                None,
+                None,
+                None,
+                head(p1)
             )
-            ext_refs = xa_append_fast(
-                xa_xao_collect_helpers_ext_refs(helpers0, hmap, tmap, mmap0, ext0),
-                (head(xa_xao_priv_mac_ext_refs(u0, types_avl)) if al_truthy(hasm) else None)
-            )
+            helpers0 = head(rr0)
+            ext0 = xa_xao_collect_mac_type_ext_refs(tmacs0, hmap, tmap, tail(rr0))
+            ext_refs = xa_append_fast(xa_xao_collect_helpers_ext_refs(helpers0, hmap, tmap, mmap0, ext0), head(pmr))
             pal = xa_xao_collect_pub_aliases(helpers0, pub_raw, None, None)
             items = xa_xao_wrap_pre_items(xa_append_fast(helpers0, tmacs0), None)
-            return [[sym("xao-unit-pre"), types, mods, True, xa_append_fast(items, tail(pal)), None, pub_defs, ext_refs]]
+            if al_truthy(tail(pmr)):
+                return [[sym("xao-unit-pre"), types, mods, True, None, True, pub_defs, None]]
+            else:
+                return [[sym("xao-unit-pre"), types, mods, True, xa_append_fast(items, tail(pal)), None, pub_defs, ext_refs]]
 
