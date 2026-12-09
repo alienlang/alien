@@ -3,8 +3,8 @@
   Kernel-checked Lean 4 safety proofs for AlienDB (lib/db/).
 
   Proves core database invariants in sections 1-13 and 16-43 (356 sealed public model theorems
-  in this file, plus 63 extracted-code proofs in `AlienDbExtractedProof.lean` across 11 shipped
-  `lib/db/*.aln` modules, plus 10 `--verify` contract proofs = 429 total, 0 `sorry`) using only
+  in this file, plus 68 extracted-code proofs in `AlienDbExtractedProof.lean` across 11 shipped
+  `lib/db/*.aln` modules, plus 10 `--verify` contract proofs = 434 total, 0 `sorry`) using only
   Lean 4 core Init (zero Mathlib, zero sorry, zero native_decide, standard kernel axioms only):
     1. Secondary Index Coherence (index_coherent_empty, index_coherent_put,
        index_coherent_del, index_coherent_apply_ops)
@@ -10542,10 +10542,10 @@ private theorem w14_strict_sorted_getElem (xs : List Int) (hs : w14StrictSorted 
 theorem w14_fill_colseg_pks_length_exact (t : W14OrdTree) (hv : w14OrdSizeValid t)
     (start : Nat) (arr : Nat → Int) :
     (w14InOrder t).length = w14OrdSize t ∧
-    ∀ (i : Nat) (hi : i < w14OrdSize t),
-      w14FillColsegAt t start arr (start + i) =
-        (w14InOrder t)[i]'(by rw [w14_in_order_len_eq_size t hv]; exact hi) :=
-  ⟨w14_in_order_len_eq_size t hv, fun i hi => w14_fill_colseg_at_eq_in_order t hv start i arr hi⟩
+    ∀ (i : Nat) (hi : i < (w14InOrder t).length),
+      w14FillColsegAt t start arr (start + i) = (w14InOrder t)[i]'hi :=
+  ⟨w14_in_order_len_eq_size t hv, fun i hi =>
+    w14_fill_colseg_at_eq_in_order t hv start i arr (by rwa [← w14_in_order_len_eq_size t hv])⟩
 
 /-- 40.10 `fill-colseg-pks` indexed scatter on any size-valid BST produces a strictly ascending
     output array slice `[start, start + ordSize t)`. -/

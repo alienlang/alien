@@ -1189,12 +1189,12 @@
       ((res/Ok s) (if (fx= (len s) n) s nil))
       ((res/Err _) nil)))
 
-  ;; Scan backwards from end down to floor in 64 KiB chunks to find the start offset of a trailing all-zero run.
-  (def- file-zero-run-start ((fd i64) (floor i64) (end i64)) -> i64 (!fs-ro !try)
+  ;; Scan backwards from end down to floor in 64 KiB chunks to find the start offset of a trailing all-zero run (nil on I/O error).
+  (def- file-zero-run-start ((fd i64) (floor i64) (end i64)) -> (? i64) (!fs-ro !try)
     (if (fx<= end floor) floor
       (let* ((chunk (if (fx< (fx- end floor) 65536) (fx- end floor) 65536))
              (lo (fx- end chunk)) (s (wal-pread-exact fd chunk lo)))
-        (if (null s) end
+        (if (null s) nil
           (let ((z (zero-run-start s chunk)))
             (if (fx= z 0) (file-zero-run-start fd floor lo) (fx+ lo z)))))))
 
@@ -1202,8 +1202,10 @@
   (def- file-tail-or-corrupt ((fd i64) (off i64) (fsize i64) (rs ReplayState) (data-end i64) (msg str))
       -> (res/Result WalRecovery dbt/DbErr) (!fs-ro !try)
     (let ((z (file-zero-run-start fd off fsize)))
-      (if (or (fx<= z off) (and (fx< z fsize) (fx<= z data-end)))
-        (torn-recovery rs fsize) (res/Err (dbt/DbErrCorruptWal off msg)))))
+      (cond
+        ((null z) (res/Err (dbt/DbErrIo "WAL tail pread failed")))
+        ((or (fx<= z off) (and (fx< z fsize) (fx<= z data-end))) (torn-recovery rs fsize))
+        (t (res/Err (dbt/DbErrCorruptWal off msg))))))
 
   ;; Verify payload CRC and step one header-validated frame during chunked file replay (4 MiB pread window).
   (def- replay-file-frame ((tbl i64-vec) (fd i64) (fsize i64) (off i64) (buf str) (boff i64)

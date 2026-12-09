@@ -8,7 +8,7 @@
         (runner (sh/abs-path "build/alien-run")))
     (cond
       ((not (or (null args) (equal args (list "--check"))))
-       (progn (print-err "usage: check-db-extraction.aln [--check] (regenerate with make crypto-extract)") 2))
+       (progn (print-err "usage: check-db-extraction.aln [--check] (regenerate with ./bench/verify/run_verify.aln --db-extract)") 2))
       ((not (sh/exec-p runner))
        (progn (print-err "[FAIL] AlienDB extraction: build/alien-run not found") 1))
       (t

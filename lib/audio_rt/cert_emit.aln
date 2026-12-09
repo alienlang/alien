@@ -269,12 +269,13 @@
              (work-terms nm (cdr sts) (fx+ si 1) fr-acc (cat runs-acc " + " re) (cat pcost-acc " + " re " * " sb) da)))
           (_ (work-terms nm (cdr sts) (fx+ si 1) fr-acc runs-acc pcost-acc da))))))
 
-  ;; Emit `  have hs<i> : staticBound <nm>_step_<i>_prog = <cost> := rfl` lines for every step of `sts`.
+  ;; Emit `  have hs<i> : staticBound <nm>_step_<i>_prog = <cost> := by decide +kernel` lines for every step of `sts`
+  ;; (kernel evaluation, so deep step ASTs do not hit the elaborator recursion limit that `rfl` reaches).
   (def- emit-step-cost-haves ((nm str) (sts (list ir/Step)) (si i64) (acc str)) -> str
     (if (null sts) acc
       (emit-step-cost-haves nm (cdr sts) (fx+ si 1)
         (cat acc "  have hs" (str si) " : staticBound " nm "_step_" (str si) "_prog = "
-             (str (wk/step-cost (car sts))) " := rfl\n"))))
+             (str (wk/step-cost (car sts))) " := by decide +kernel\n"))))
 
   ;; Format comma-separated `hs0, hs1, ...` rewrite targets for `n` steps.
   (def- step-have-names ((i i64) (n i64) (acc str)) -> str
