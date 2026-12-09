@@ -1,0 +1,782 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_net_virtio_test.aln -- Standalone verification suite for os_net_virtio and os_net_entropy_hal.
+;;;
+;;; Verifies design Sections 2.3, 2.4, 6.6, 7.1-7.5, 13.1 item 6, Appendix A.3.3, and Appendix A.6:
+;;;   1. os_net_entropy_hal fail-closed DISABLED/unbound HW-HAL modes and explicit test injector.
+;;;   2. Reused-buffer zero-padding fixture (dirty 1,000 B frame -> Appendix A.3.3 50 B frame, ARP,
+;;;      and 1 B short UDP through the same TX buf 0 on both virtio and HAL LinkBackend stub).
+;;;   3. RX initial post & repost len == rx-span (1526 virtio, 1514 HAL), len > rx-span ring fault,
+;;;      runt drop+repost, quarantine PENDING drain-without-repost, zero-len TX completion, stale/replay.
+;;;   4. native-vmm 66-page (0x42000) aperture check (exact fit passes; overlap/OOB fails closed).
+;;;   5. Platform disjoint rows (Ring-3 nic_drv vs kernel-linked T1 vs non-coherent dma-sync).
+;;;   6. Teardown & lent-buffer disposition (unconfirmed TLB shootdown, no HW-HAL, HW-HAL fenced vs lost).
+;;;   7. End-to-end T1 service loop (open -> ARP miss -> ARP reply -> send -> TX complete -> RX deliver
+;;;      -> RX hold busy -> recv -> synchronous supervisor quiesce).
+
+(import result :as res)
+(import os_sys :as sys)
+(import os_net_abi :as abi)
+(import os_net_profiles :as prof)
+(import os_net_l2l3 :as l2)
+(import os_net_core_state :as cs)
+(import os_net_core :as core)
+(import os_net_core_ifc :as ifc)
+(import os_net_core_t1 :as t1)
+(import os_net_entropy_hal :as ent)
+(import os_net_virtio :as vio)
+(import os_access :as acc-fs)
+(import os_fs_log :as fsl)
+(import os_fs_store :as fss)
+
+;; Assert condition ok; print [FAIL] and return nil on failure.
+(def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
+  (if ok
+    passed
+    (progn (print-err (cat "[FAIL] os_net_virtio: " msg)) nil)))
+
+;; Build a string of n copies of byte b.
+(def- repeat-byte-loop ((b i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (repeat-byte-loop b (fx- n 1) (strbuf-push-byte! sb b))))
+
+;; Return a string of n bytes each equal to b.
+(def- repeat-byte ((b i64) (n i64)) -> str
+  (repeat-byte-loop b n (strbuf-new n)))
+
+;; True iff every byte in s[i..end) is zero.
+(def- all-zero-range-p ((s str) (i i64) (end i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (byte s i) 0)) nil)
+    (t (all-zero-range-p s (fx+ i 1) end))))
+
+;; Boot canonical T1 demo NetBrokerState on boot 1 at now-ms = 1000.
+(def- boot-t1-broker () -> cs/NetBrokerState
+  (match (cs/net-broker-boot 1 1000 (prof/os-net-demo-policy-t1) nil nil (cs/net-boot-prereqs-ok))
+    ((res/Ok st) st)
+    ((res/Err e) (error (cat "boot-t1-broker failed: " e)))))
+
+;; Find first slot ID owned by dom-id with given cap-kind.
+(def- find-slot-loop ((ks (list i64)) (slots (map i64 cs/NetCapRecord)) (dom i64) (kind i64)) -> i64
+  (if (null ks)
+    0
+    (let* ((k (car ks)) (s (get slots k)))
+      (if (and (fx= (cs/netcaprecord-owner-dom s) dom) (fx= (cs/netcaprecord-cap-kind s) kind))
+        k
+        (find-slot-loop (cdr ks) slots dom kind)))))
+
+;; Return first slot ID owned by dom-id with cap-kind.
+(def- find-slot ((st cs/NetBrokerState) (dom i64) (kind i64)) -> i64
+  (find-slot-loop (map-keys (cs/netbrokerstate-slots st)) (cs/netbrokerstate-slots st) dom kind))
+
+;; Unwrap a non-null VirtioDesc in tests or return a dummy zero desc on failure.
+(def- unwrap-desc ((d (? vio/VirtioDesc))) -> vio/VirtioDesc
+  (if (null d) (vio/make-virtiodesc 0 0 -1 0 0 0 "") d))
+
+;; True iff NetResult is NetOk.
+(def- net-ok-p ((r abi/NetResult)) -> bool
+  (match r
+    ((abi/NetOk) t)
+    ((abi/NetPending) nil)
+    ((abi/NetErrCall) nil)
+    ((abi/NetErrClean) nil)
+    ((abi/NetErrReset) nil)
+    ((abi/NetErrIndeterminate) nil)))
+
+;; True iff NetResult is NetErrCall.
+(def- net-err-call-p ((r abi/NetResult)) -> bool
+  (match r
+    ((abi/NetErrCall) t)
+    ((abi/NetOk) nil)
+    ((abi/NetPending) nil)
+    ((abi/NetErrClean) nil)
+    ((abi/NetErrReset) nil)
+    ((abi/NetErrIndeterminate) nil)))
+
+;; Test 1: os_net_entropy_hal fail-closed modes and deterministic explicit test injector.
+(def- test-entropy-hal () -> bool !io
+  (let* ((ok t)
+         (d0 (ent/hal-entropy-disabled))
+         (ok (chk (not (ent/hal-entropy-available-p d0)) "disabled entropy not available" ok))
+         (r0 (ent/hal-entropy-draw-bytes d0 16))
+         (ok (chk (and (res/err-p r0) (equal (res/err-err r0) "ERR_STATE"))
+                  "disabled entropy fails closed with ERR_STATE" ok))
+         (hw-unhealthy (ent/hal-entropy-hw-new t nil))
+         (r-unh (ent/hal-entropy-draw-bytes hw-unhealthy 8))
+         (ok (chk (and (res/err-p r-unh) (equal (res/err-err r-unh) "ERR_STATE"))
+                  "unhealthy HW-HAL fails closed with ERR_STATE" ok))
+         (hw-ok (ent/hal-entropy-hw-new t t))
+         (r-unbound (ent/hal-entropy-draw-bytes hw-ok 8))
+         (ok (chk (and (res/err-p r-unbound) (equal (res/err-err r-unbound) "ERR_STATE"))
+                  "HW-HAL without reader fails closed with ERR_STATE" ok))
+         (r-hw-short (ent/hal-entropy-draw-with-hw hw-ok 4 (lambda ((n i64)) -> (res/Result str str) (res/Ok "ab"))))
+         (ok (chk (and (res/err-p r-hw-short) (equal (res/err-err r-hw-short) "ERR_STATE"))
+                  "HW-HAL short read fails closed with ERR_STATE" ok))
+         (r-hw-good (ent/hal-entropy-draw-with-hw hw-ok 4 (lambda ((n i64)) -> (res/Result str str) (res/Ok "ABCD"))))
+         (ok (chk (and (res/ok-p r-hw-good) (equal (cdr (res/ok-val r-hw-good)) "ABCD"))
+                  "HW-HAL exact read succeeds" ok))
+         (seed (cat "0123456789ABCDEF" "fedcba9876543210" "AABBCCDD"))
+         (ts0 (ent/hal-entropy-test-new seed))
+         (ok (chk (ent/hal-entropy-available-p ts0) "test injector available" ok))
+         (r-p16 (ent/hal-entropy-draw-candidate-ports ts0 16))
+         (ok (chk (and (res/ok-p r-p16) (fx= (len (cdr (res/ok-val r-p16))) 16))
+                  "test injector draws 16 candidate ephemeral ports" ok))
+         (p0 (car (cdr (res/ok-val r-p16))))
+         (ok (chk (and (fx>= p0 49152) (fx<= p0 65535)) "drawn port in 49152..65535" ok))
+         (ts1 (car (res/ok-val r-p16)))
+         (r-more (ent/hal-entropy-draw-bytes ts1 8))
+         (ok (chk (and (res/ok-p r-more) (equal (cdr (res/ok-val r-more)) "AABBCCDD"))
+                  "test injector draws remaining 8 bytes" ok))
+         (ts2 (car (res/ok-val r-more)))
+         (r-exh (ent/hal-entropy-draw-bytes ts2 1))
+         (ok (chk (and (res/err-p r-exh) (equal (res/err-err r-exh) "ERR_STATE"))
+                  "exhausted test injector fails closed with ERR_STATE" ok))
+         (ts-flt (ent/hal-entropy-inject-fault ts0))
+         (r-flt (ent/hal-entropy-draw-bytes ts-flt 1))
+         (ok (chk (and (res/err-p r-flt) (equal (res/err-err r-flt) "ERR_STATE"))
+                  "fault-injected entropy fails closed with ERR_STATE" ok)))
+    ok))
+
+;; Test 2: Descriptor-level reused-buffer zero-padding on virtio and HAL LinkBackend (Section 7.1, A.3.3).
+(def- test-reused-buf-zero-pad () -> bool !io
+  (let* ((ok t)
+         (st (boot-t1-broker))
+         (own-hw (l2/l2l3-mac-bytes 82 84 0 101 67 33))
+         (dst-hw (l2/l2l3-mac-bytes 82 84 0 18 52 86))
+         (src-ip (l2/l2l3-ipv4-bytes 10 0 2 15))
+         (dst-ip (l2/l2l3-ipv4-bytes 10 0 2 2))
+         (facts-v (l2/make-linkfacts-virtio 1 1 t own-hw src-ip 24 1500))
+         (facts-h (l2/make-linkfacts-hal 1 1 t own-hw src-ip 24 1500))
+         ;; Build a 1,000 B dirty Ethernet frame filled with 0xAA.
+         (dirty-frame (cat dst-hw own-hw (repeat-byte 170 988)))
+         ;; Appendix A.3.3 50 B logical Ethernet + IPv4 + UDP frame.
+         (a33-logical (res/ok-val (l2/l2l3-udp-build-eth-frame-unpadded
+                                    dst-hw own-hw src-ip dst-ip 40001 7 4660 "ALIENNET" 1500)))
+         (ok (chk (fx= (len a33-logical) 50) "Appendix A.3.3 logical frame is 50 B" ok))
+         ;; Virtio path: post 1,000 B dirty frame on TX buf 0, complete it, then post 50 B frame on TX buf 0.
+         (drv-v0 (vio/virtio-state-new-t1 1 1 4096 nil t))
+         (pv1 (vio/virtio-post-tx st drv-v0 1 0 dirty-frame 0 nil))
+         (desc-v1 (unwrap-desc (vio/virtiopostresult-desc pv1)))
+         (ok (chk (and (vio/virtiopostresult-ok pv1) (not (null (vio/virtiopostresult-desc pv1)))
+                       (fx= (vio/virtiodesc-len desc-v1) 1012))
+                  "virtio dirty 1000 B post yields 1012 B desc" ok))
+         (cv1 (vio/virtio-complete-tx (vio/virtiopostresult-drv pv1) facts-v 1 0 1 0))
+         (ok (chk (equal (vio/virtiotxcompresult-kind cv1) "ok") "virtio zero-len TX completion ok" ok))
+         (pv2 (vio/virtio-post-tx st (vio/virtiotxcompresult-drv cv1) 1 0 a33-logical 0 nil))
+         (desc-v2 (unwrap-desc (vio/virtiopostresult-desc pv2)))
+         (ok (chk (and (vio/virtiopostresult-ok pv2) (not (null (vio/virtiopostresult-desc pv2)))
+                       (fx= (vio/virtiodesc-len desc-v2) 72)
+                       (all-zero-range-p (vio/virtiodesc-bytes desc-v2) 0 12)
+                       (equal (sub (vio/virtiodesc-bytes desc-v2) 12 62) a33-logical)
+                       (all-zero-range-p (vio/virtiodesc-bytes desc-v2) 62 72))
+                  "virtio reused buf 0 A.3.3 desc is 72 B with zero hdr [0..12) and zero pad [62..72)" ok))
+         ;; Virtio ARP (42 B logical) and 1 B short UDP (43 B logical) on same reused TX buf 0.
+         (cv2 (vio/virtio-complete-tx (vio/virtiopostresult-drv pv2) facts-v 1 0 2 72))
+         (arp-pay (res/ok-val (l2/l2l3-arp-build-payload
+                                (l2/ARP-OP-REQUEST) own-hw src-ip (l2/l2l3-zero-mac) dst-ip)))
+         (arp-logical (res/ok-val (l2/l2l3-eth-build-unpadded (l2/l2l3-broadcast-mac) own-hw (l2/ETH-TYPE-ARP) arp-pay)))
+         (pv3 (vio/virtio-post-tx st (vio/virtiotxcompresult-drv cv2) 1 0 arp-logical -1 t))
+         (desc-v3 (unwrap-desc (vio/virtiopostresult-desc pv3)))
+         (ok (chk (and (vio/virtiopostresult-ok pv3) (not (null (vio/virtiopostresult-desc pv3)))
+                       (fx= (vio/virtiodesc-len desc-v3) 72)
+                       (all-zero-range-p (vio/virtiodesc-bytes desc-v3) 0 12)
+                       (all-zero-range-p (vio/virtiodesc-bytes desc-v3) 54 72))
+                  "virtio reused buf 0 ARP desc is 72 B with zero pad [54..72)" ok))
+         ;; HAL LinkBackend stub path: dirty 1,000 B frame -> A.3.3 50 B frame & 1 B UDP on same TX buf 0.
+         (drv-h0 (vio/hal-state-new 1 1 3 3 4096 12288 nil t))
+         (ph1 (vio/virtio-post-tx st drv-h0 1 0 dirty-frame 0 nil))
+         (ch1 (vio/virtio-complete-tx (vio/virtiopostresult-drv ph1) facts-h 1 0 1 1000))
+         (ph2 (vio/virtio-post-tx st (vio/virtiotxcompresult-drv ch1) 1 0 a33-logical 0 nil))
+         (desc-h2 (unwrap-desc (vio/virtiopostresult-desc ph2)))
+         (ok (chk (and (vio/virtiopostresult-ok ph2) (not (null (vio/virtiopostresult-desc ph2)))
+                       (fx= (vio/virtiodesc-len desc-h2) 60)
+                       (equal (sub (vio/virtiodesc-bytes desc-h2) 0 50) a33-logical)
+                       (all-zero-range-p (vio/virtiodesc-bytes desc-h2) 50 60))
+                  "HAL reused buf 0 A.3.3 desc is 60 B with zero pad [50..60)" ok))
+         (ch2 (vio/virtio-complete-tx (vio/virtiopostresult-drv ph2) facts-h 1 0 2 60))
+         (udp1-logical (res/ok-val (l2/l2l3-udp-build-eth-frame-unpadded
+                                     dst-hw own-hw src-ip dst-ip 40001 7 4661 "X" 1500)))
+         (ph3 (vio/virtio-post-tx st (vio/virtiotxcompresult-drv ch2) 1 0 udp1-logical 0 nil))
+         (desc-h3 (unwrap-desc (vio/virtiopostresult-desc ph3)))
+         (ok (chk (and (vio/virtiopostresult-ok ph3) (not (null (vio/virtiopostresult-desc ph3)))
+                       (fx= (vio/virtiodesc-len desc-h3) 60)
+                       (all-zero-range-p (vio/virtiodesc-bytes desc-h3) 43 60))
+                  "HAL reused buf 0 1B UDP desc is 60 B with zero pad [43..60)" ok)))
+    ok))
+
+;; Test 3: RX span enforcement, ring faults, runt repost, quarantine drain, and stale/replayed completions.
+(def- test-rx-tx-k12 () -> bool !io
+  (let* ((ok t)
+         (st (boot-t1-broker))
+         (own-hw (l2/l2l3-mac-bytes 82 84 0 101 67 33))
+         (src-ip (l2/l2l3-ipv4-bytes 192 168 1 20))
+         (facts-v (l2/make-linkfacts-virtio 1 1 t own-hw src-ip 24 1500))
+         (facts-h (l2/make-linkfacts-hal 1 1 t own-hw src-ip 24 1500))
+         ;; Initial RX post length == rx-span (1526 virtio, 1514 HAL).
+         (dv0 (vio/virtio-state-new-t1 1 1 4096 nil t))
+         (pr-v (vio/virtio-post-rx st dv0 1 0))
+         (ok (chk (and (vio/virtiopostresult-ok pr-v)
+                       (fx= (vio/virtiodesc-len (unwrap-desc (vio/virtiopostresult-desc pr-v))) 1526))
+                  "virtio RX post len == 1526" ok))
+         (dh0 (vio/hal-state-new 1 1 3 3 4096 12288 nil t))
+         (pr-h (vio/virtio-post-rx st dh0 1 0))
+         (ok (chk (and (vio/virtiopostresult-ok pr-h)
+                       (fx= (vio/virtiodesc-len (unwrap-desc (vio/virtiopostresult-desc pr-h))) 1514))
+                  "HAL RX post len == 1514" ok))
+         ;; RX runt (< 14 B frame) dropped and recycled via virtio-repost-rx with len == 1526 and gen == 2.
+         (runt-raw (repeat-byte 0 20))
+         (rr-runt (vio/virtio-complete-rx st (vio/virtiopostresult-drv pr-v) facts-v 1 0 1 20 runt-raw))
+         (repost-d (unwrap-desc (vio/virtiorxcompresult-repost-desc rr-runt)))
+         (ok (chk (and (equal (vio/virtiorxcompresult-kind rr-runt) "runt_drop")
+                       (not (vio/virtiorxcompresult-ring-fault rr-runt))
+                       (not (null (vio/virtiorxcompresult-repost-desc rr-runt)))
+                       (fx= (vio/virtiodesc-len repost-d) 1526)
+                       (fx= (vio/virtiodesc-gen repost-d) 2))
+                  "RX runt dropped and reposted with len=1526 and gen=2" ok))
+         ;; Oversize RX completion (len > rx-span) triggers ring-invariant violation on both virtio and HAL!
+         (oversize-v (vio/virtio-complete-rx st (vio/virtiorxcompresult-drv rr-runt) facts-v 1 0 2 1527 (repeat-byte 0 1536)))
+         (ok (chk (and (vio/virtiorxcompresult-ring-fault oversize-v)
+                       (not (vio/virtiodriverstate-queue-live (vio/virtiorxcompresult-drv oversize-v))))
+                  "virtio RX len=1527 (> 1526) triggers ring fault" ok))
+         (oversize-h (vio/virtio-complete-rx st (vio/virtiopostresult-drv pr-h) facts-h 1 0 1 1515 (repeat-byte 0 1536)))
+         (ok (chk (vio/virtiorxcompresult-ring-fault oversize-h)
+                  "HAL RX len=1515 (> 1514) triggers ring fault" ok))
+         ;; Quarantine PENDING: RX completion drains without bytes and WITHOUT repost!
+         (st-q (cs/netquarlatchresult-state (core/net-quarantine-latch st "test_pending")))
+         (dv-q0 (vio/virtio-post-all-rx st dv0))
+         (rr-q (vio/virtio-complete-rx st-q dv-q0 facts-v 1 0 1 72 (repeat-byte 0 72)))
+         (rx0-after (get (vio/virtiodriverstate-rx-bufs (vio/virtiorxcompresult-drv rr-q)) 0))
+         (ok (chk (and (equal (vio/virtiorxcompresult-kind rr-q) "drained")
+                       (null (vio/virtiorxcompresult-repost-desc rr-q))
+                       (equal (vio/virtiodriverstate-private-rx-copy (vio/virtiorxcompresult-drv rr-q)) "")
+                       (fx= (vio/dmabufentry-state rx0-after) (l2/BUF-STATE-FREE)))
+                  "RX completion after quarantine PENDING drains without bytes or repost" ok))
+         ;; Bad TX used_len triggers ring fault; duplicate/replayed TX completion triggers ring fault;
+         ;; stale old-epoch completion after epoch bump is dropped without ring fault.
+         (tx-p (vio/virtio-post-tx st dv0 1 0 (repeat-byte 1 60) 0 nil))
+         (tx-bad (vio/virtio-complete-tx (vio/virtiopostresult-drv tx-p) facts-v 1 0 1 17))
+         (ok (chk (vio/virtiotxcompresult-ring-fault tx-bad) "bad TX used_len=17 triggers ring fault" ok))
+         (tx-ok (vio/virtio-complete-tx (vio/virtiopostresult-drv tx-p) facts-v 1 0 1 0))
+         (tx-dup (vio/virtio-complete-tx (vio/virtiotxcompresult-drv tx-ok) facts-v 1 0 1 0))
+         (ok (chk (vio/virtiotxcompresult-ring-fault tx-dup) "replayed TX completion triggers ring fault" ok))
+         (facts-ep2 (l2/make-linkfacts-virtio 1 2 t own-hw src-ip 24 1500))
+         (tx-stale (vio/virtio-complete-tx (vio/virtiotxcompresult-drv tx-ok) facts-ep2 1 0 1 0))
+         (ok (chk (and (equal (vio/virtiotxcompresult-kind tx-stale) "stale_drop")
+                       (not (vio/virtiotxcompresult-ring-fault tx-stale)))
+                  "old-epoch TX completion after reset is stale_drop" ok)))
+    ok))
+
+;; Test 4: native-vmm 66-page (0x42000) aperture validation (Section 7.3).
+(def- test-vmm-aperture () -> bool !io
+  (let* ((ok t)
+         (base (vio/NATIVE-VMM-APERTURE-BASE))
+         (sz (vio/NATIVE-VMM-APERTURE-SIZE))
+         (regs (vio/virtio-build-vmm-regions base))
+         (ok (chk (fx= (len regs) 130) "canonical VMM regions = 2 queues + 64 RX + 64 TX" ok))
+         (ok (chk (res/ok-p (vio/virtio-check-vmm-aperture base sz regs))
+                  "exact 66-page VMM aperture passes" ok))
+         (ok (chk (res/err-p (vio/virtio-check-vmm-aperture base (fx- sz 4096) regs))
+                  "undersized VMM aperture fails closed" ok))
+         (ok (chk (res/err-p (vio/virtio-check-vmm-aperture (fx+ base 128) sz regs))
+                  "unaligned VMM aperture base fails closed" ok))
+         (oob-reg (vio/make-apertureregion "oob_buf" (fx+ base sz) 1536 nil))
+         (ok (chk (res/err-p (vio/virtio-check-vmm-aperture base sz (cons oob-reg regs)))
+                  "out-of-bounds DMA region fails closed" ok))
+         (ov-reg (vio/make-apertureregion "dup_rx0" (fx+ base 8192) 1536 nil))
+         (ok (chk (res/err-p (vio/virtio-check-vmm-aperture base sz (cons ov-reg regs)))
+                  "overlapping DMA region fails closed" ok))
+         (cross-reg (vio/make-apertureregion "cross_pg" (fx+ base 7680) 1536 nil))
+         (ok (chk (res/err-p (vio/virtio-check-vmm-aperture base sz (list cross-reg)))
+                  "page-crossing DMA region fails closed" ok))
+         (broker-ov (vio/make-apertureregion "broker_priv" (fx+ base 4096) 4096 t))
+         (ok (chk (res/err-p (vio/virtio-check-vmm-aperture base sz (cons broker-ov regs)))
+                  "broker-owned region overlapping aperture fails closed" ok))
+         (broker-safe (vio/make-apertureregion "broker_priv" (fx+ base sz) 4096 t))
+         (ok (chk (res/ok-p (vio/virtio-check-vmm-aperture base sz (cons broker-safe regs)))
+                  "disjoint broker-owned region outside aperture passes" ok)))
+    ok))
+
+;; Test 5: Platform disjoint rows (Ring-3 nic_drv vs kernel-linked T1 vs non-coherent dma-sync, Sections 7.1, 7.4).
+(def- test-platform-rows () -> bool !io
+  (let* ((ok t)
+         ;; Row (a): Ring-3 nic_drv valid configuration.
+         (r3-ok (vio/make-platformconfig (vio/DRIVER-ROW-RING3) (prof/PROFILE-T2) (prof/BACKEND-NATIVE)
+                                         t t t 32 t t t nil nil nil nil t t t nil nil))
+         (ok (chk (res/ok-p (vio/virtio-check-platform-row r3-ok)) "valid Ring-3 nic_drv admitted" ok))
+         ;; Row (a) missing IOMMU, IR, ACCESS_PLATFORM, or bad driver ID -> refused.
+         (r3-no-iommu (vio/make-platformconfig (vio/DRIVER-ROW-RING3) (prof/PROFILE-T2) (prof/BACKEND-NATIVE)
+                                               t nil t 32 t t t nil nil nil nil t t t nil nil))
+         (ok (chk (res/err-p (vio/virtio-check-platform-row r3-no-iommu)) "Ring-3 without IOMMU refused" ok))
+         (r3-no-ir (vio/make-platformconfig (vio/DRIVER-ROW-RING3) (prof/PROFILE-T2) (prof/BACKEND-NATIVE)
+                                            t t nil 32 t t t nil nil nil nil t t t nil nil))
+         (ok (chk (res/err-p (vio/virtio-check-platform-row r3-no-ir)) "Ring-3 without IR refused" ok))
+         (r3-bad-id (vio/make-platformconfig (vio/DRIVER-ROW-RING3) (prof/PROFILE-T2) (prof/BACKEND-NATIVE)
+                                             t t t 31 t t t nil nil nil nil t t t nil nil))
+         (ok (chk (res/err-p (vio/virtio-check-platform-row r3-bad-id)) "Ring-3 driver-id 31 refused" ok))
+         (r3-ats (vio/make-platformconfig (vio/DRIVER-ROW-RING3) (prof/PROFILE-T2) (prof/BACKEND-NATIVE)
+                                          t t t 47 t nil t nil nil nil nil t t t nil nil))
+         (ok (chk (res/err-p (vio/virtio-check-platform-row r3-ats)) "Ring-3 with ATS enabled refused" ok))
+         ;; Row (b): kernel-linked T1 driver waives Ring-3 driver-id, IR, and IOMMU ONLY on T1 + qualified.
+         (t1-ok (vio/make-platformconfig (vio/DRIVER-ROW-T1-KERNEL) (prof/PROFILE-T1) (prof/BACKEND-NATIVE)
+                                         nil nil nil 0 nil nil nil t t t nil t t t nil nil))
+         (ok (chk (res/ok-p (vio/virtio-check-platform-row t1-ok)) "kernel-linked T1 without IOMMU/IR admitted" ok))
+         (t1-on-t2 (vio/make-platformconfig (vio/DRIVER-ROW-T1-KERNEL) (prof/PROFILE-T2) (prof/BACKEND-NATIVE)
+                                            nil nil nil 0 nil nil nil t t t nil t t t nil nil))
+         (ok (chk (res/err-p (vio/virtio-check-platform-row t1-on-t2)) "Row (b) on T2 profile refused" ok))
+         ;; Non-coherent platform requires dma-sync-for-cpu/device on BOTH rows!
+         (nc-no-sync (vio/make-platformconfig (vio/DRIVER-ROW-T1-KERNEL) (prof/PROFILE-T1) (prof/BACKEND-NATIVE)
+                                              nil nil nil 0 nil nil nil t t t t nil t t nil nil))
+         (ok (chk (res/err-p (vio/virtio-check-platform-row nc-no-sync)) "non-coherent without dma-sync refused" ok))
+         (nc-with-sync (vio/make-platformconfig (vio/DRIVER-ROW-T1-KERNEL) (prof/PROFILE-T1) (prof/BACKEND-NATIVE)
+                                                nil nil nil 0 nil nil nil t t t t t t t nil nil))
+         (ok (chk (res/ok-p (vio/virtio-check-platform-row nc-with-sync)) "non-coherent with dma-sync admitted" ok))
+         ;; Verify non-coherent driver increments dma-sync-dev-calls on TX post.
+         (st (boot-t1-broker))
+         (drv-nc (vio/virtio-state-new-t1 1 1 4096 t t))
+         (pnc (vio/virtio-post-tx st drv-nc 1 0 (repeat-byte 1 60) 0 nil))
+         (ok (chk (and (vio/virtiopostresult-ok pnc)
+                       (fx= (vio/virtiodriverstate-dma-sync-dev-calls (vio/virtiopostresult-drv pnc)) 1))
+                  "non-coherent TX post invokes dma-sync-for-device" ok)))
+    ok))
+
+;; Test 6: Teardown & lent-buffer disposition (Section 7.2 & 13.1 item 6).
+(def- test-teardown-disposition () -> bool !io
+  (let* ((ok t)
+         (st (boot-t1-broker))
+         (ifc0 (ifc/net-ifc-lifecycle-new 1 1 nil))
+         (tbl0 (ifc/net-tuple-table-new 1))
+         (drv0 (vio/virtio-state-new-t1 1 1 4096 nil t))
+         ;; Case A: Unconfirmed TLB shootdown -> DEAD, quarantine latched, device-backed NEVER cleared!
+         (ack-notlb (vio/make-teardownack t t nil t nil t t (list 0 1 2) nil (list 0 1 2) nil nil nil))
+         (td-notlb (vio/virtio-fault-teardown st ifc0 tbl0 drv0 ack-notlb nil nil))
+         (rx0-notlb (get (vio/virtiodriverstate-rx-bufs (vio/teardownresult-drv td-notlb)) 0))
+         (ok (chk (and (not (vio/teardownresult-ok td-notlb))
+                       (not (vio/teardownresult-can-reinit td-notlb))
+                       (fx= (ifc/ifclifecycle-fsm-state (vio/teardownresult-ifc td-notlb)) (ifc/IFC-FSM-DEAD))
+                       (core/net-quarantined-p (vio/teardownresult-broker td-notlb))
+                       (vio/dmabufentry-device-backed rx0-notlb)
+                       (not (vio/virtio-buf-reusable-p rx0-notlb))
+                       (res/err-p (vio/virtio-reclaim-fenced-buf (vio/teardownresult-drv td-notlb) (vio/QUEUE-KIND-RX) 0)))
+                  "unconfirmed TLB shootdown keeps device-backed set and blocks reuse" ok))
+         ;; Case B: Without HW-HAL -> DOWN, can-reinit = nil, device-backed stays set.
+         (ack-nohal (vio/make-teardownack t t t t nil t nil (list 0 1 2) nil (list 0 1 2) nil nil nil))
+         (td-nohal (vio/virtio-fault-teardown st ifc0 tbl0 drv0 ack-nohal nil nil))
+         (rx0-nohal (get (vio/virtiodriverstate-rx-bufs (vio/teardownresult-drv td-nohal)) 0))
+         (ok (chk (and (vio/teardownresult-ok td-nohal)
+                       (not (vio/teardownresult-can-reinit td-nohal))
+                       (fx= (ifc/ifclifecycle-fsm-state (vio/teardownresult-ifc td-nohal)) (ifc/IFC-FSM-DOWN))
+                       (vio/dmabufentry-device-backed rx0-nohal)
+                       (not (vio/virtio-buf-reusable-p rx0-nohal)))
+                  "without HW-HAL interface stays DOWN and device-backed stays set" ok))
+         ;; Case C: With HW-HAL stub, all buffers fenced -> can-reinit = t, buffers reusable after scrub!
+         (ifc-hal (ifc/net-ifc-lifecycle-new 1 1 t))
+         (ack-fenced (vio/make-teardownack t t t t nil t t (list 0 1 2) nil (list 0 1 2) nil nil nil))
+         (td-fenced (vio/virtio-fault-teardown st ifc-hal tbl0 drv0 ack-fenced nil nil))
+         (rx0-fen (get (vio/virtiodriverstate-rx-bufs (vio/teardownresult-drv td-fenced)) 0))
+         (rc-fen (vio/virtio-reclaim-fenced-buf (vio/teardownresult-drv td-fenced) (vio/QUEUE-KIND-RX) 0))
+         (ok (chk (and (vio/teardownresult-ok td-fenced)
+                       (vio/teardownresult-can-reinit td-fenced)
+                       (not (vio/dmabufentry-device-backed rx0-fen))
+                       (vio/virtio-buf-reusable-p rx0-fen)
+                       (res/ok-p rc-fen))
+                  "with HW-HAL fenced buffers clear device-backed and reclaim cleanly" ok))
+         ;; Case D: With HW-HAL stub, RX buf 1 is LOST -> can-reinit = nil, lost buffer NEVER reused!
+         (ack-lost (vio/make-teardownack t t t t nil t t (list 0 2) (list 1) (list 0 1 2) nil nil nil))
+         (td-lost (vio/virtio-fault-teardown st ifc-hal tbl0 drv0 ack-lost nil nil))
+         (rx1-lost (get (vio/virtiodriverstate-rx-bufs (vio/teardownresult-drv td-lost)) 1))
+         (ok (chk (and (vio/teardownresult-ok td-lost)
+                       (not (vio/teardownresult-can-reinit td-lost))
+                       (vio/dmabufentry-lost rx1-lost)
+                       (vio/dmabufentry-device-backed rx1-lost)
+                       (not (vio/virtio-buf-reusable-p rx1-lost))
+                       (res/err-p (vio/virtio-reclaim-fenced-buf (vio/teardownresult-drv td-lost) (vio/QUEUE-KIND-RX) 1)))
+                  "lost buffer keeps device-backed set and is NEVER reused" ok)))
+    ok))
+
+;; Test 7: End-to-end T1 service loop (open -> ARP miss -> ARP reply -> send -> TX complete ->
+;; RX deliver -> RX hold busy -> recv -> synchronous supervisor quiesce).
+(def- test-t1-service-loop () -> bool !io
+  (let* ((ok t)
+         (st0 (boot-t1-broker))
+         (own-hw (l2/l2l3-mac-bytes 82 84 0 101 67 33))
+         (peer-hw (l2/l2l3-mac-bytes 82 84 0 18 52 86))
+         (own-ip (l2/l2l3-ipv4-bytes 192 168 1 20))
+         (peer-ip (l2/l2l3-ipv4-bytes 192 168 1 10))
+         (facts (l2/make-linkfacts-virtio 1 1 t own-hw own-ip 24 1500))
+         (svc0 (vio/virtio-t1-new st0 facts 1000 50 4096 (vio/BACKEND-KIND-VIRTIO) nil t))
+         (rx0-init (get (vio/virtiodriverstate-rx-bufs (vio/t1servicestate-drv svc0)) 0))
+         (ok (chk (and (fx= (vio/dmabufentry-state rx0-init) (l2/BUF-STATE-POSTED))
+                       (fx= (vio/dmabufentry-posted-len rx0-init) 1526))
+                  "T1 init posts RX buf 0 with len=1526" ok))
+         (caller9 (cs/make-netcaller 1 9 1))
+         (ep-slot (find-slot st0 9 (cs/NET-CAP-KIND-ENDPOINT)))
+         (sup-caller (cs/make-netcaller 1 1 1))
+         (admin-slot (find-slot st0 1 (cs/NET-CAP-KIND-ADMIN)))
+         ;; 1. Open T1 UDP endpoint to collector.lan:9000.
+         (op-r (vio/virtio-t1-open svc0 caller9 ep-slot "udp://collector.lan:9000"))
+         (svc1 (car op-r))
+         (op-out (cdr op-r))
+         (h (abi/netoutcome-handle op-out))
+         (hgen (abi/netoutcome-handle-gen op-out))
+         (ok (chk (and (net-ok-p (abi/netoutcome-res op-out)) (fx> h 0))
+                  "T1 open udp://collector.lan:9000 succeeds" ok))
+         ;; 2. First send -> cold ARP miss -> NetErrCall(ERR_LIMIT) + 72 B virtio ARP request desc!
+         (s1-r (vio/virtio-t1-send svc1 caller9 h hgen "PING1" t))
+         (svc2 (car s1-r))
+         (s1-out (cdr s1-r))
+         (arp-desc (unwrap-desc (vio/t1servicestate-last-tx-desc svc2)))
+         (ok (chk (and (net-err-call-p (abi/netoutcome-res s1-out))
+                       (equal (abi/netoutcome-code s1-out) "ERR_LIMIT")
+                       (not (null (vio/t1servicestate-last-tx-desc svc2)))
+                       (fx= (vio/virtiodesc-len arp-desc) 72))
+                  "T1 cold ARP miss returns ERR_LIMIT and posts 72 B virtio ARP request" ok))
+         ;; 3. Complete ARP TX (used_len = 0) -> restores TX credit.
+         (tc1 (vio/virtio-t1-on-tx-complete svc2 1 (vio/virtiodesc-buf-id arp-desc)
+                                            (vio/virtiodesc-gen arp-desc) 0))
+         (svc3 (vio/t1servicetxresult-svc tc1))
+         (ok (chk (and (equal (vio/t1servicetxresult-kind tc1) "ok")
+                       (fx= (t1/t1state-tx-free-credits (vio/t1servicestate-t1 svc3)) 3))
+                  "T1 ARP TX completion restores TX credit" ok))
+         ;; 4. Deliver matching ARP reply from collector.lan (192.168.1.10) via RX buf 0.
+         (arp-rep-pay (res/ok-val (l2/l2l3-arp-build-payload (l2/ARP-OP-REPLY) peer-hw peer-ip own-hw own-ip)))
+         (arp-rep-fr (res/ok-val (l2/l2l3-eth-build-padded own-hw peer-hw (l2/ETH-TYPE-ARP) arp-rep-pay)))
+         (arp-rep-dma (cat (repeat-byte 0 12) arp-rep-fr))
+         (rc1 (vio/virtio-t1-on-rx-complete svc3 1 0 1 (len arp-rep-dma) arp-rep-dma))
+         (svc4 (vio/t1servicerxresult-svc rc1))
+         (ok (chk (equal (vio/t1servicerxresult-kind rc1) "arp_reply")
+                  "T1 RX delivers ARP reply into ARP cache" ok))
+         ;; 5. Second send -> ARP hit -> NetOk + 72 B virtio UDP desc with zero header & pad!
+         (s2-r (vio/virtio-t1-send svc4 caller9 h hgen "HELLO-T1" t))
+         (svc5 (car s2-r))
+         (s2-out (cdr s2-r))
+         (udp-desc (unwrap-desc (vio/t1servicestate-last-tx-desc svc5)))
+         (ok (chk (and (net-ok-p (abi/netoutcome-res s2-out))
+                       (not (null (vio/t1servicestate-last-tx-desc svc5)))
+                       (fx= (vio/virtiodesc-len udp-desc) 72)
+                       (all-zero-range-p (vio/virtiodesc-bytes udp-desc) 0 12)
+                       (all-zero-range-p (vio/virtiodesc-bytes udp-desc) 62 72))
+                  "T1 warm ARP send returns NetOk and posts 72 B zero-padded UDP desc" ok))
+         ;; 6. Complete UDP TX.
+         (tc2 (vio/virtio-t1-on-tx-complete svc5 1 (vio/virtiodesc-buf-id udp-desc)
+                                            (vio/virtiodesc-gen udp-desc) 0))
+         (svc6 (vio/t1servicetxresult-svc tc2))
+         (ok (chk (equal (vio/t1servicetxresult-kind tc2) "ok") "T1 UDP TX completion ok" ok))
+         ;; 7. Deliver inbound UDP datagram from collector.lan:9000 -> our local port (49152).
+         (lport (t1/t1endpointslot-local-port (get (t1/t1state-endpoints (vio/t1servicestate-t1 svc6)) 0)))
+         (rx-udp-fr (res/ok-val (l2/l2l3-udp-build-eth-frame
+                                  own-hw peer-hw peer-ip own-ip 9000 lport 777 "REPLY-OK" 1500)))
+         (rx-udp-dma (cat (repeat-byte 0 12) rx-udp-fr))
+         (rc2 (vio/virtio-t1-on-rx-complete svc6 1 1 1 (len rx-udp-dma) rx-udp-dma))
+         (svc7 (vio/t1servicerxresult-svc rc2))
+         (ok (chk (equal (vio/t1servicerxresult-kind rc2) "udp_delivered")
+                  "T1 RX delivers matched UDP datagram to single private RX hold" ok))
+         ;; 8. Second RX while hold is occupied -> rx_hold_busy!
+         (rc-busy (vio/virtio-t1-on-rx-complete svc7 1 2 1 (len rx-udp-dma) rx-udp-dma))
+         (ok (chk (equal (vio/t1servicerxresult-kind rc-busy) "rx_hold_busy")
+                  "T1 occupied RX hold defers further RX completions" ok))
+         ;; 9. Receive payload from T1 endpoint.
+         (rv-r (vio/virtio-t1-recv svc7 caller9 h hgen 64))
+         (svc8 (car rv-r))
+         (rv-out (car (cdr rv-r)))
+         (rv-bytes (cdr (cdr rv-r)))
+         (ok (chk (and (net-ok-p (abi/netoutcome-res rv-out)) (equal rv-bytes "REPLY-OK"))
+                  "T1 recv copies out exact REPLY-OK payload" ok))
+         ;; 10. Synchronous supervisor net-admin(quiesce) on T1 (no admin handle, Section 7.5).
+         (q-ack (vio/make-teardownack t t t t nil nil nil nil nil nil nil t nil))
+         (q-r (vio/virtio-t1-quiesce svc8 sup-caller admin-slot q-ack nil))
+         (svc9 (car q-r))
+         (q-out (cdr q-r))
+         (ok (chk (and (net-ok-p (abi/netoutcome-res q-out))
+                       (not (l2/linkfacts-link-up (t1/t1state-link (vio/t1servicestate-t1 svc9))))
+                       (fx= (ifc/ifclifecycle-fsm-state (vio/t1servicestate-ifc svc9)) (ifc/IFC-FSM-DOWN)))
+                  "T1 synchronous supervisor quiesce returns NetOk and downs interface" ok))
+         ;; 11. Post-quiesce poll finalizes endpoint!
+         (pl-r (vio/virtio-t1-poll svc9 caller9 h hgen))
+         (pl-out (cdr pl-r))
+         (ok (chk (not (net-ok-p (abi/netoutcome-res pl-out)))
+                  "post-quiesce T1 poll finalizes invalidated endpoint" ok)))
+    ok))
+
+;; Build an in-memory AlienFS FsStore with DOM-COUNTER registered for T1 provenance/quarantine tests.
+(def- build-t1-fs-store () -> fss/FsStore
+  (let* ((be (fsl/os-fs-make-nor-backend 4096 16 131072 t))
+         (med (fsl/os-fs-make-sim-media 131072))
+         (fs0 (res/ok-val (fss/os-fs-format be med 1 "0123456789ABCDEF" "t1-virtio-nonce"))))
+    (fss/os-fs-register-domain fs0 9 "counter" nil)))
+
+;; Stub HW-HAL reader returning n deterministic bytes for HW-HAL entropy regression checks.
+(def- stub-hw-read ((n i64)) -> (res/Result str str)
+  (let ((buf "0123456789ABCDEF11223344556677889900AABBCCDDEEFF5566778899AABBCC"))
+    (if (or (fx< n 1) (fx> n (len buf))) (res/Err "ERR_STATE") (res/Ok (sub buf 0 n)))))
+
+;; Test 8: CR1 regressions for virtio RX post-ring-fault drain, DEAD device-backed, HW-HAL entropy,
+;; and bounded posted-descs (Neon CR1-04, Opus H3/M2, Codex H2/H5).
+(def- test-cr1-virtio-regressions () -> bool !io
+  (let* ((ok t)
+         (st0 (boot-t1-broker))
+         (own-hw (l2/l2l3-mac-bytes 82 84 0 101 67 33))
+         (peer-hw (l2/l2l3-mac-bytes 82 84 0 18 52 86))
+         (own-ip (l2/l2l3-ipv4-bytes 192 168 1 20))
+         (peer-ip (l2/l2l3-ipv4-bytes 192 168 1 10))
+         (facts (l2/make-linkfacts-virtio 1 1 t own-hw own-ip 24 1500))
+         ;; 1. Ring fault on RX buf 0 -> subsequent RX on buf 1 drains with zero frame delivery!
+         (drv0 (vio/virtio-post-all-rx st0 (vio/virtio-state-new-t1 1 1 4096 nil t)))
+         (r-flt (vio/virtio-complete-rx st0 drv0 facts 1 0 1 1527 (repeat-byte 0 1536)))
+         (good-fr (res/ok-val (l2/l2l3-udp-build-eth-frame
+                                own-hw peer-hw peer-ip own-ip 9000 49152 1 "AFTER-FAULT" 1500)))
+         (good-dma (cat (repeat-byte 0 12) good-fr))
+         (r-next (vio/virtio-complete-rx st0 (vio/virtiorxcompresult-drv r-flt) facts
+                                         1 1 1 (len good-dma) good-dma))
+         (ok (chk (and (vio/virtiorxcompresult-ring-fault r-flt)
+                       (equal (vio/virtiorxcompresult-kind r-next) "drained")
+                       (null (vio/virtiorxcompresult-event r-next))
+                       (null (vio/virtiorxcompresult-repost-desc r-next)))
+                  "RX buf 1 after buf 0 ring fault drains without delivering or reposting" ok))
+         ;; 2. DEAD teardown (device-status-zero=nil, flr=nil, iotlb=nil) keeps device-backed=t
+         ;;    even when tlb=t, hw-hal=t, and all buffers are listed fenced!
+         (ifc-hal (ifc/net-ifc-lifecycle-new 1 1 t))
+         (tbl0 (ifc/net-tuple-table-new 1))
+         (ack-dead (vio/make-teardownack t t t nil nil nil t (list 0 1 2) nil (list 0 1 2) nil nil nil))
+         (td-dead (vio/virtio-fault-teardown st0 ifc-hal tbl0 drv0 ack-dead nil nil))
+         (rx0-dead (get (vio/virtiodriverstate-rx-bufs (vio/teardownresult-drv td-dead)) 0))
+         (ok (chk (and (not (vio/teardownresult-ok td-dead))
+                       (fx= (ifc/ifclifecycle-fsm-state (vio/teardownresult-ifc td-dead)) (ifc/IFC-FSM-DEAD))
+                       (vio/dmabufentry-device-backed rx0-dead)
+                       (not (vio/virtio-buf-reusable-p rx0-dead)))
+                  "DEAD teardown NEVER clears device-backed even with fenced list" ok))
+         ;; 3. HW-HAL reader path (u16 and candidate ports) works in ENTROPY-MODE-HW-HAL.
+         (ehw0 (ent/hal-entropy-hw-new t t))
+         (u16-r (ent/hal-entropy-draw-u16-with-hw ehw0 stub-hw-read))
+         (cp-r (ent/hal-entropy-draw-candidate-ports-with-hw ehw0 4 stub-hw-read))
+         (ok (chk (and (res/ok-p u16-r) (res/ok-p cp-r) (fx= (len (cdr (res/ok-val cp-r))) 4))
+                  "HW-HAL entropy u16 and candidate ports succeed with explicit hw-read" ok))
+         ;; 4. Bounded posted-descs: TX post + complete removes completed descriptor.
+         (p1 (vio/virtio-post-tx st0 drv0 1 0 (repeat-byte 1 60) 0 nil))
+         (c1 (vio/virtio-complete-tx (vio/virtiopostresult-drv p1) facts 1 0 1 0))
+         (ok (chk (fx<= (len (vio/virtiodriverstate-posted-descs (vio/virtiotxcompresult-drv c1))) 3)
+                  "posted-descs stays strictly bounded by active buffers on T1" ok)))
+    ok))
+
+;; Test 9: CR1 regressions for T1 control-reply TX credit lockstep, spoofed quiesce, T1 ring-fault
+;; DEAD + AlienFS quarantine latch, and T1 AlienFS provenance enforcement (Opus C1/H4/M3, Neon CR1-05).
+(def- test-cr1-t1-regressions () -> bool !io
+  (let* ((ok t)
+         (st0 (boot-t1-broker))
+         (own-hw (l2/l2l3-mac-bytes 82 84 0 101 67 33))
+         (peer-hw (l2/l2l3-mac-bytes 82 84 0 18 52 86))
+         (own-ip (l2/l2l3-ipv4-bytes 192 168 1 20))
+         (peer-ip (l2/l2l3-ipv4-bytes 192 168 1 10))
+         (facts (l2/make-linkfacts-virtio 1 1 t own-hw own-ip 24 1500))
+         (caller9 (cs/make-netcaller 1 9 1))
+         (ep-slot (find-slot st0 9 (cs/NET-CAP-KIND-ENDPOINT)))
+         (sup (cs/make-netcaller 1 1 1))
+         (adm-slot (find-slot st0 1 (cs/NET-CAP-KIND-ADMIN)))
+         ;; 1. T1 pre-restricted AlienFS domain (hwm=3, fhwm=3, sinks=1): open refused & prov preserved!
+         (fs-r0 (build-t1-fs-store))
+         (d-pre (acc-fs/make-domainstate 9 "counter" 1 nil 3 3 1 0))
+         (fs-r1 (fss/os-fs-set-domain fs-r0 d-pre))
+         (svc-p0 (vio/virtio-t1-with-fs
+                   (vio/virtio-t1-new st0 facts 1000 50 4096 (vio/BACKEND-KIND-VIRTIO) nil t) fs-r1))
+         (op-deny (vio/virtio-t1-open svc-p0 caller9 ep-slot "udp://collector.lan:9000"))
+         (fs-after (vio/t1servicestate-fs (car op-deny)))
+         (d-after (if (null fs-after) nil (fss/os-fs-get-domain fs-after 9)))
+         (ok (chk (and (not (net-ok-p (abi/netoutcome-res (cdr op-deny))))
+                       (not (null d-after))
+                       (fx= (acc-fs/domainstate-hwm-cls d-after) 3)
+                       (fx= (acc-fs/domainstate-foreign-hwm d-after) 3)
+                       (fx= (acc-fs/domainstate-sinks-ceil d-after) 1))
+                  "T1 refuses open for AlienFS-restricted domain and preserves (3,3,1)" ok))
+         ;; 2. T1 send when all 3 TX bufs occupied by ARP replies returns ERR_LIMIT (never NetOk)!
+         (svc0 (vio/virtio-t1-with-fs
+                 (vio/virtio-t1-new st0 facts 1000 50 4096 (vio/BACKEND-KIND-VIRTIO) nil t)
+                 (build-t1-fs-store)))
+         (op1 (vio/virtio-t1-open svc0 caller9 ep-slot "udp://collector.lan:9000"))
+         (svc1 (car op1))
+         (h (abi/netoutcome-handle (cdr op1)))
+         (hgen (abi/netoutcome-handle-gen (cdr op1)))
+         ;; Warm ARP cache via ARP reply on RX buf 0.
+         (arp-rep (cat (repeat-byte 0 12)
+                       (res/ok-val (l2/l2l3-eth-build-padded
+                                     own-hw peer-hw (l2/ETH-TYPE-ARP)
+                                     (res/ok-val (l2/l2l3-arp-build-payload
+                                                   (l2/ARP-OP-REPLY) peer-hw peer-ip own-hw own-ip))))))
+         (svc2 (vio/t1servicerxresult-svc (vio/virtio-t1-on-rx-complete svc1 1 0 1 (len arp-rep) arp-rep)))
+         ;; Peer sends 3 ARP requests -> 3 ARP replies consume all 3 TX buffers + T1 TX credits.
+         (arp-req (cat (repeat-byte 0 12)
+                       (res/ok-val (l2/l2l3-eth-build-padded
+                                     own-hw peer-hw (l2/ETH-TYPE-ARP)
+                                     (res/ok-val (l2/l2l3-arp-build-payload
+                                                   (l2/ARP-OP-REQUEST) peer-hw peer-ip own-hw own-ip))))))
+         (svc3 (vio/t1servicerxresult-svc (vio/virtio-t1-on-rx-complete svc2 1 1 1 (len arp-req) arp-req)))
+         (svc4 (vio/t1servicerxresult-svc (vio/virtio-t1-on-rx-complete svc3 1 2 1 (len arp-req) arp-req)))
+         (svc5 (vio/t1servicerxresult-svc (vio/virtio-t1-on-rx-complete svc4 1 0 2 (len arp-req) arp-req)))
+         (s-full (vio/virtio-t1-send svc5 caller9 h hgen "BLOCKED" t))
+         (ok (chk (and (not (net-ok-p (abi/netoutcome-res (cdr s-full))))
+                       (equal (abi/netoutcome-code (cdr s-full)) "ERR_LIMIT")
+                       (null (vio/t1servicestate-last-tx-desc (car s-full))))
+                  "T1 send returns ERR_LIMIT (not NetOk) when ARP replies fill all 3 TX bufs" ok))
+         ;; 3. T1 quiesce ignores spoofed is-t1=nil, hw-hal-present=t (device-backed stays t)!
+         (ack-spoof (vio/make-teardownack t t t t nil t t (list 0 1 2) nil (list 0 1 2) nil nil nil))
+         (q-sp (vio/virtio-t1-quiesce svc1 sup adm-slot ack-spoof nil))
+         (rx0-sp (get (vio/virtiodriverstate-rx-bufs (vio/t1servicestate-drv (car q-sp))) 0))
+         (ok (chk (and (vio/dmabufentry-device-backed rx0-sp) (not (vio/virtio-buf-reusable-p rx0-sp)))
+                  "T1 quiesce ignores spoofed hw-hal-present and keeps device-backed=t" ok))
+         ;; 4. T1 ring fault -> DEAD + network quarantined + AlienFS FsStore quarantined!
+         (rf (vio/virtio-t1-on-rx-complete svc0 1 0 1 1527 (repeat-byte 0 1536)))
+         (svc-rf (vio/t1servicerxresult-svc rf))
+         (fs-rf (vio/t1servicestate-fs svc-rf))
+         (ok (chk (and (equal (vio/t1servicerxresult-kind rf) "ring_fault")
+                       (fx= (ifc/ifclifecycle-fsm-state (vio/t1servicestate-ifc svc-rf)) (ifc/IFC-FSM-DEAD))
+                       (core/net-quarantined-p (vio/t1servicestate-broker svc-rf))
+                       (not (null fs-rf))
+                       (fss/fsstore-quarantined fs-rf))
+                  "T1 ring fault ends DEAD and latches both network and AlienFS quarantine" ok)))
+    ok))
+
+;; Helper: run n cycles of T1 open -> send -> close (TX in-flight) -> TX complete, checking zero leaks.
+(def- t1-tx-leak-cycle-loop ((i i64) (n i64) (svc vio/T1ServiceState)
+                             (caller cs/NetCaller) (ep-slot i64) (now-ms i64))
+  -> (pair bool vio/T1ServiceState)
+  (if (fx>= i n)
+    (cons t svc)
+    (let* ((st0 (cs/net-broker-with-now (vio/t1servicestate-broker svc) now-ms))
+           (svc0 (vio/make-t1servicestate
+                   st0 (vio/t1servicestate-t1 svc) (vio/t1servicestate-ifc svc)
+                   (vio/t1servicestate-tuple-tbl svc) (vio/t1servicestate-drv svc)
+                   (vio/t1servicestate-last-tx-desc svc) (vio/t1servicestate-fs svc)))
+           (op-r (vio/virtio-t1-open svc0 caller ep-slot "udp://collector.lan:9000"))
+           (svc1 (car op-r))
+           (out-o (cdr op-r)))
+      (if (not (net-ok-p (abi/netoutcome-res out-o)))
+        (cons nil svc1)
+        (let* ((h (abi/netoutcome-handle out-o))
+               (hg (abi/netoutcome-handle-gen out-o))
+               (sr (vio/virtio-t1-send svc1 caller h hg "PING" t))
+               (svc2 (car sr))
+               (td-opt (vio/t1servicestate-last-tx-desc svc2)))
+          (if (or (not (net-ok-p (abi/netoutcome-res (cdr sr)))) (null td-opt))
+            (cons nil svc2)
+            (let* ((cl (vio/virtio-t1-close svc2 caller h hg))
+                   (svc3 (car cl))
+                   (tc (vio/virtio-t1-on-tx-complete
+                         svc3 (vio/virtiodesc-ifc-epoch td-opt)
+                         (vio/virtiodesc-buf-id td-opt) (vio/virtiodesc-gen td-opt) 0))
+                   (svc4 (vio/t1servicetxresult-svc tc)))
+              (if (not (equal (vio/t1servicetxresult-kind tc) "ok"))
+                (cons nil svc4)
+                (t1-tx-leak-cycle-loop (fx+ i 1) n svc4 caller ep-slot (fx+ now-ms 2100))))))))))
+
+;; Test 10: CR2 regressions for DEAD->2nd teardown, T1 AlienFS gen mismatch, 20-cycle T1 TX-complete
+;; broker retirement, VMM+HAL platform row rejection, and T1 quiesce FsStore preservation.
+(def- test-cr2-virtio-and-t1-regressions () -> bool !io
+  (let* ((ok t)
+         (st0 (boot-t1-broker))
+         (own-hw (l2/l2l3-mac-bytes 82 84 0 101 67 33))
+         (peer-hw (l2/l2l3-mac-bytes 82 84 0 18 52 86))
+         (own-ip (l2/l2l3-ipv4-bytes 192 168 1 20))
+         (peer-ip (l2/l2l3-ipv4-bytes 192 168 1 10))
+         (facts (l2/make-linkfacts-virtio 1 1 t own-hw own-ip 24 1500))
+         (caller9 (cs/make-netcaller 1 9 1))
+         (ep-slot (find-slot st0 9 (cs/NET-CAP-KIND-ENDPOINT)))
+         (sup (cs/make-netcaller 1 1 1))
+         (adm-slot (find-slot st0 1 (cs/NET-CAP-KIND-ADMIN)))
+         ;; 1. Opus CR2-M2: DEAD -> second confirmed teardown keeps device-backed=t & rejects reclaim!
+         (drv0 (vio/virtio-post-all-rx st0 (vio/virtio-state-new-t1 1 1 4096 nil t)))
+         (ifc-hal (ifc/net-ifc-lifecycle-new 1 1 t))
+         (tbl0 (ifc/net-tuple-table-new 1))
+         (ack-dead (vio/make-teardownack t t t nil nil nil t (list 0 1 2) nil (list 0 1 2) nil nil nil))
+         (td1 (vio/virtio-fault-teardown st0 ifc-hal tbl0 drv0 ack-dead nil nil))
+         (ack-conf (vio/make-teardownack t t t t t t t (list 0 1 2) nil (list 0 1 2) nil nil nil))
+         (td2 (vio/virtio-fault-teardown
+                (vio/teardownresult-broker td1) (vio/teardownresult-ifc td1)
+                (vio/teardownresult-tuple-tbl td1) (vio/teardownresult-drv td1) ack-conf nil nil))
+         (rx0-td2 (get (vio/virtiodriverstate-rx-bufs (vio/teardownresult-drv td2)) 0))
+         (recl-r (vio/virtio-reclaim-fenced-buf (vio/teardownresult-drv td2) (vio/QUEUE-KIND-RX) 0))
+         (ok (chk (and (not (vio/teardownresult-ok td2))
+                       (equal (vio/teardownresult-code td2) "device_dead")
+                       (not (vio/teardownresult-can-reinit td2))
+                       (vio/dmabufentry-device-backed rx0-td2)
+                       (not (vio/virtio-buf-reusable-p rx0-td2))
+                       (res/err-p recl-r))
+                  "DEAD -> 2nd confirmed teardown stays device_dead, device-backed=t, reclaim rejected" ok))
+         ;; 2. Codex H2 / Opus CR2-L1: T1ServiceState AlienFS gen mismatch fails closed with ERR_STALE!
+         (fs-m0 (build-t1-fs-store))
+         (d-gen2 (acc-fs/make-domainstate 9 "counter" 2 nil 3 3 1 0))
+         (fs-m1 (fss/os-fs-set-domain fs-m0 d-gen2))
+         (svc-m0 (vio/virtio-t1-with-fs
+                   (vio/virtio-t1-new st0 facts 1000 50 4096 (vio/BACKEND-KIND-VIRTIO) nil t) fs-m1))
+         (op-m (vio/virtio-t1-open svc-m0 caller9 ep-slot "udp://collector.lan:9000"))
+         (fs-m-after (vio/t1servicestate-fs (car op-m)))
+         (dm-after (if (null fs-m-after) nil (fss/os-fs-get-domain fs-m-after 9)))
+         (ok (chk (and (not (net-ok-p (abi/netoutcome-res (cdr op-m))))
+                       (equal (abi/netoutcome-code (cdr op-m)) "ERR_STALE")
+                       (not (null dm-after))
+                       (fx= (acc-fs/domainstate-gen dm-after) 2)
+                       (fx= (acc-fs/domainstate-hwm-cls dm-after) 3))
+                  "T1 open fails closed with ERR_STALE on AlienFS gen mismatch without writeback" ok))
+         ;; 3. Codex M2: 20 cycles of T1 open -> send -> close -> tx-complete leak ZERO conns/ops!
+         (svc-c0 (vio/virtio-t1-with-fs
+                   (vio/virtio-t1-new st0 facts 1000 50 4096 (vio/BACKEND-KIND-VIRTIO) nil t)
+                   (build-t1-fs-store)))
+         ;; Warm ARP cache via cold-miss ARP request -> TX complete -> solicited ARP reply -> close.
+         (w-op (vio/virtio-t1-open svc-c0 caller9 ep-slot "udp://collector.lan:9000"))
+         (wh (abi/netoutcome-handle (cdr w-op)))
+         (whg (abi/netoutcome-handle-gen (cdr w-op)))
+         (w-s1 (vio/virtio-t1-send (car w-op) caller9 wh whg "WARM" t))
+         (w-td (unwrap-desc (vio/t1servicestate-last-tx-desc (car w-s1))))
+         (w-tc (vio/virtio-t1-on-tx-complete (car w-s1) 1 (vio/virtiodesc-buf-id w-td)
+                                             (vio/virtiodesc-gen w-td) 0))
+         (arp-rep (cat (repeat-byte 0 12)
+                       (res/ok-val (l2/l2l3-eth-build-padded
+                                     own-hw peer-hw (l2/ETH-TYPE-ARP)
+                                     (res/ok-val (l2/l2l3-arp-build-payload
+                                                   (l2/ARP-OP-REPLY) peer-hw peer-ip own-hw own-ip))))))
+         (w-rx (vio/virtio-t1-on-rx-complete (vio/t1servicetxresult-svc w-tc) 1 0 1 (len arp-rep) arp-rep))
+         (w-cl (vio/virtio-t1-close (vio/t1servicerxresult-svc w-rx) caller9 wh whg))
+         (cyc-r (t1-tx-leak-cycle-loop 0 20 (car w-cl) caller9 ep-slot 3200))
+         (st-cyc (vio/t1servicestate-broker (cdr cyc-r)))
+         (ok (chk (and (car cyc-r)
+                       (fx= (len (map-keys (cs/netbrokerstate-conns st-cyc))) 0)
+                       (fx= (len (map-keys (cs/netbrokerstate-ops st-cyc))) 0))
+                  (cat "20-cycle T1 open->send->close->tx-complete leaks 0 conns and 0 ops (ok="
+                       (if (car cyc-r) "t" "nil") " conns="
+                       (str (len (map-keys (cs/netbrokerstate-conns st-cyc)))) " ops="
+                       (str (len (map-keys (cs/netbrokerstate-ops st-cyc)))) ")") ok))
+         ;; 4. Neon CR2-01: virtio-check-platform-row rejects BACKEND-NATIVE-VMM + is-hal-backend=t!
+         (plat-vmm-hal (vio/make-platformconfig
+                         (vio/DRIVER-ROW-RING3) (prof/PROFILE-T2) (prof/BACKEND-NATIVE-VMM)
+                         nil nil nil 32 nil t t nil nil nil nil t t t t t))
+         (ok (chk (res/err-p (vio/virtio-check-platform-row plat-vmm-hal))
+                  "virtio-check-platform-row rejects BACKEND-NATIVE-VMM + is-hal-backend=t" ok))
+         ;; 5. Opus CR2-L2: virtio-t1-quiesce preserves T1ServiceState.fs when non-nil!
+         (fs-rest (fss/os-fs-set-domain (build-t1-fs-store)
+                                        (acc-fs/make-domainstate 9 "counter" 1 nil 3 3 1 0)))
+         (svc-q0 (vio/virtio-t1-with-fs
+                   (vio/virtio-t1-new st0 facts 1000 50 4096 (vio/BACKEND-KIND-VIRTIO) nil t) fs-rest))
+         (fs-stale (build-t1-fs-store))
+         (q-r (vio/virtio-t1-quiesce svc-q0 sup adm-slot ack-conf fs-stale))
+         (fs-q-after (vio/t1servicestate-fs (car q-r)))
+         (dq-after (if (null fs-q-after) nil (fss/os-fs-get-domain fs-q-after 9)))
+         (ok (chk (and (not (null dq-after))
+                       (fx= (acc-fs/domainstate-hwm-cls dq-after) 3)
+                       (fx= (acc-fs/domainstate-sinks-ceil dq-after) 1))
+                  "virtio-t1-quiesce preserves T1ServiceState.fs instead of letting stale fs-opt overwrite it" ok)))
+    ok))
+
+;; Entry point for standalone test runner.
+(def xa-cli-main () -> i64 !io
+  (let* ((ok t)
+         (ok (and (test-entropy-hal) ok))
+         (ok (and (test-reused-buf-zero-pad) ok))
+         (ok (and (test-rx-tx-k12) ok))
+         (ok (and (test-vmm-aperture) ok))
+         (ok (and (test-platform-rows) ok))
+         (ok (and (test-teardown-disposition) ok))
+         (ok (and (test-t1-service-loop) ok))
+         (ok (and (test-cr1-virtio-regressions) ok))
+         (ok (and (test-cr1-t1-regressions) ok))
+         (ok (and (test-cr2-virtio-and-t1-regressions) ok)))
+    (if ok
+      (progn (print "[PASS] run_os_net_virtio_test") 0)
+      (progn (print-err "[FAIL] run_os_net_virtio_test") 1))))
