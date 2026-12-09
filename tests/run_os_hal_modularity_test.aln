@@ -674,11 +674,16 @@
           (ck "build_hal native T3-Wasm sizes" (s/contains out "[SIZE] T3-Wasm native probe"))
           (ck "build_hal wasm or skip" (or (s/contains out "[SIZE] T3-Wasm wasm32-web probe") (s/contains out "[SKIP] T3-Wasm wasm32-web: toolchain")))
           (ck "build_hal wasm audit" (or (s/contains out "[SYMS] T3-Wasm wasm32-web probe") (s/contains out "[SKIP] T3-Wasm wasm32-web: toolchain")))
-          (ck "build_hal wasm T3-Wasm links crypto & non-negative HAL deltas"
+          (ck "build_hal wasm T3-Wasm exact 14/14 native==wasm parity, crypto & non-negative HAL deltas"
               (or (s/contains out "[SKIP] T3-Wasm wasm32-web: toolchain")
-                  (let* ((sy (line-with out "[SYMS] T3-Wasm wasm32-web probe linked modules:"))
-                         (sz (line-with out "[SIZE] T3-Wasm wasm32-web probe hal:")))
-                    (and (s/contains sy " crypto ")
+                  (let* ((ns (line-with out "[SYMS] T3-Wasm native probe linked modules:"))
+                         (sy (line-with out "[SYMS] T3-Wasm wasm32-web probe linked modules:"))
+                         (sz (line-with out "[SIZE] T3-Wasm wasm32-web probe hal:"))
+                         (nm (linked-mod-set ns))
+                         (wm (linked-mod-set sy)))
+                    (and (fx>= (len wm) 14)
+                         (mod-set-eq-p nm wm)
+                         (has wm "crypto")
                          (s/contains sy "violations: 0")
                          (s/contains sz "hal: code=+")
                          (s/contains sz " data=+")))))
@@ -697,6 +702,28 @@
     (if (fx< i 0) ""
       (let ((e (string-find text "\n" i)))
         (sub text i (if (fx< e 0) (len text) e))))))
+
+;; Parse the linked module set from a `[SYMS] ... linked modules: <m1 m2 ...> | ...` report line.
+(def- linked-mod-set ((line str)) -> (map str bool)
+  (let ((s0 (string-find line "linked modules: " 0)))
+    (if (fx< s0 0) (map)
+      (let* ((p0 (fx+ s0 16))
+             (p1 (string-find line " |" p0)))
+        (if (fx< p1 p0) (map)
+          (mods-to-set (s/split (s/trim (sub line p0 p1)) " ") (map)))))))
+
+;; Insert every non-empty module name from xs into map m.
+(def- mods-to-set ((xs (list str)) (m (map str bool))) -> (map str bool)
+  (if (null xs) m
+    (mods-to-set (cdr xs) (if (equal (car xs) "") m (put m (car xs) t)))))
+
+;; True iff every key in ks is present in map b.
+(def- keys-in-p ((ks (list str)) (b (map str bool))) -> bool
+  (cond ((null ks) t) ((not (has b (car ks))) nil) (t (keys-in-p (cdr ks) b))))
+
+;; True iff module sets a and b contain the exact same keys.
+(def- mod-set-eq-p ((a (map str bool)) (b (map str bool))) -> bool
+  (and (fx= (len a) (len b)) (keys-in-p (map-keys a) b)))
 
 ;; Write file path with text, creating its directory.
 (def- put-file ((path str) (text str)) -> bool (!fs !fs-ro !exec)
@@ -779,10 +806,15 @@
               (ck "wasm profile build failure fails" (or (not wasm-ok) (and (not (fx= (at wx 0) 0)) (s/contains (at wx 1) "[FAIL] T0S wasm32-web probe build"))))
               (ck "missing +sys/symbol fails native" (and (not (fx= (at ms 0) 0)) (s/contains (at ms 1) "native probe linked symbols: missing os_hal_types/no-such-symbol")))
               (ck "missing +sys/symbol fails wasm" (or (not wasm-ok) (s/contains (at ms 1) "wasm32-web probe linked symbols: missing os_hal_types/no-such-symbol")))
-              (ck "lifted __air_lam_ caught by -mod/* rule and cannot satisfy +mod/* rule"
-                  (and (not (fx= (at lam 0) 0))
-                       (s/contains (at lam 1) "forbidden __air_lam_os_hal_spinor/flash-read_")
-                       (s/contains (at lam 1) "missing os_hal_spinor/flash-read_*")))
+              (ck "lifted __air_lam_ caught by -mod/* rule and cannot satisfy +mod/* rule on native and wasm32-web"
+                  (let ((nl (line-with (at lam 1) "[FAIL] T0S native probe linked symbols:"))
+                        (wl (line-with (at lam 1) "[FAIL] T0S wasm32-web probe linked symbols:")))
+                    (and (not (fx= (at lam 0) 0))
+                         (s/contains nl "forbidden __air_lam_os_hal_spinor/flash-read_")
+                         (s/contains nl "missing os_hal_spinor/flash-read_*")
+                         (or (not wasm-ok)
+                             (and (s/contains wl "forbidden __air_lam_os_hal_spinor/flash-read_")
+                                  (s/contains wl "missing os_hal_spinor/flash-read_*"))))))
               (ck "T1 flash-program inside an allowed module fails"
                   (and (not (fx= (at t1p 0) 0))
                        (s/contains (at t1p 1) "native probe linked symbols: forbidden os_hal_spinor/flash-program")))
