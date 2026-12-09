@@ -364,6 +364,8 @@ fn xa_be_a64_rt_data_globals_base_core() -> Val {
         vec![sym("u64"), 0],
         vec![sym("lbl"), "rt_nur_rsv_end"],
         vec![sym("u64"), 0],
+        vec![sym("lbl"), "rt_arena_epoch_gen"],
+        vec![sym("u64"), 0],
         vec![sym("lbl"), "rt_const_frozen"],
         vec![sym("u64"), 0],
         vec![sym("lbl"), "rt_perm_lock"],

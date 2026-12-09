@@ -754,7 +754,8 @@ func xaWordRtArity5P(_ rtn: Any?) -> Any? {
         "rt_b_secret_slot_aead_seal",
         "rt_b_secret_slot_aead_open",
         "rt_b_u8_vec_copy",
-        "rt_fbip_u8_vec_copy"
+        "rt_fbip_u8_vec_copy",
+        "rt_b_u8_vec_eq_range"
     )
 }
 
@@ -841,7 +842,8 @@ func xaWordAbiSelftest() -> Any? {
         xaWordAbiArityOkP("rt_b_u8_vec_copy", 5) != nil &&
         xaWordAbiArityOkP("rt_fbip_u8_vec_copy", 5) != nil &&
         xaWordAbiArityOkP("rt_b_u8_vec_fill", 4) != nil &&
-        xaWordAbiArityOkP("rt_fbip_u8_vec_fill", 4) != nil) {
+        xaWordAbiArityOkP("rt_fbip_u8_vec_fill", 4) != nil &&
+        xaWordAbiArityOkP("rt_b_u8_vec_eq_range", 5) != nil) {
         return true
     } else {
         fatalError("x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)")

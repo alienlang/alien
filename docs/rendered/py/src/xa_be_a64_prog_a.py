@@ -326,6 +326,8 @@ def xa_be_a64_rt_data_globals_base_core():
         [sym("u64"), 0],
         [sym("lbl"), "rt_nur_rsv_end"],
         [sym("u64"), 0],
+        [sym("lbl"), "rt_arena_epoch_gen"],
+        [sym("u64"), 0],
         [sym("lbl"), "rt_const_frozen"],
         [sym("u64"), 0],
         [sym("lbl"), "rt_perm_lock"],

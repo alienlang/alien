@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 59 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 60 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4472,6 +4472,160 @@ func xaAirRtW1fFbipU8VecFillRoutine() any {
 	}
 }
 
+// Checked byte-range equality between two u8-vecs: (u8-vec-eq-range a a-off b b-off count) -> bool.
+// Validates both u8-vec receivers and unsigned bounds, charges Tier-1 sandbox fuel, and tailcalls the SIMD comparator.
+func xaAirRtW1fU8VecEqRangeRoutine() any {
+	return []any{
+		alSym("routine"),
+		"rt_b_u8_vec_eq_range",
+		[]any{
+			[]any{alSym("a"), alSym("val")},
+			[]any{alSym("aoff_v"), alSym("val")},
+			[]any{alSym("b"), alSym("val")},
+			[]any{alSym("boff_v"), alSym("val")},
+			[]any{alSym("cnt_v"), alSym("val")},
+		},
+		alSym("->"),
+		[]any{alSym("val")},
+		[]any{
+			alSym("let"),
+			[]any{
+				[]any{alSym("aw"), alSym("i64"), []any{alSym("val->i64"), alSym("a")}},
+				[]any{alSym("bw"), alSym("i64"), []any{alSym("val->i64"), alSym("b")}},
+			},
+			[]any{
+				alSym("if"),
+				[]any{alSym("!="), []any{alSym("and"), alSym("aw"), 7}, 5},
+				[]any{alSym("tailcall"), "rt_w1d_err_not_u8v_val", alSym("aw")},
+			},
+			[]any{
+				alSym("if"),
+				[]any{
+					alSym("!="),
+					[]any{
+						alSym("and"),
+						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("aw")}, -5},
+						248,
+					},
+					248,
+				},
+				[]any{alSym("tailcall"), "rt_w1d_err_not_u8v_val", alSym("aw")},
+			},
+			[]any{
+				alSym("if"),
+				[]any{alSym("!="), []any{alSym("and"), alSym("bw"), 7}, 5},
+				[]any{alSym("tailcall"), "rt_w1d_err_not_u8v_val", alSym("bw")},
+			},
+			[]any{
+				alSym("if"),
+				[]any{
+					alSym("!="),
+					[]any{
+						alSym("and"),
+						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("bw")}, -5},
+						248,
+					},
+					248,
+				},
+				[]any{alSym("tailcall"), "rt_w1d_err_not_u8v_val", alSym("bw")},
+			},
+			[]any{
+				alSym("if"),
+				[]any{
+					alSym("!="),
+					[]any{
+						alSym("and"),
+						[]any{
+							alSym("or"),
+							[]any{alSym("val->i64"), alSym("aoff_v")},
+							[]any{
+								alSym("or"),
+								[]any{alSym("val->i64"), alSym("boff_v")},
+								[]any{alSym("val->i64"), alSym("cnt_v")},
+							},
+						},
+						7,
+					},
+					0,
+				},
+				[]any{alSym("tailcall"), "rt_prim_oob_val"},
+			},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{
+						alSym("aoff"),
+						alSym("i64"),
+						[]any{alSym("sar"), []any{alSym("val->i64"), alSym("aoff_v")}, 3},
+					},
+					[]any{
+						alSym("boff"),
+						alSym("i64"),
+						[]any{alSym("sar"), []any{alSym("val->i64"), alSym("boff_v")}, 3},
+					},
+					[]any{
+						alSym("cnt"),
+						alSym("i64"),
+						[]any{alSym("sar"), []any{alSym("val->i64"), alSym("cnt_v")}, 3},
+					},
+					[]any{
+						alSym("alen"),
+						alSym("i64"),
+						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("aw")}, 3},
+					},
+					[]any{
+						alSym("blen"),
+						alSym("i64"),
+						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("bw")}, 3},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("or"),
+						[]any{alSym("u>"), alSym("aoff"), alSym("alen")},
+						[]any{alSym("u>"), alSym("boff"), alSym("blen")},
+						[]any{alSym("u>"), alSym("cnt"), []any{alSym("-"), alSym("alen"), alSym("aoff")}},
+						[]any{alSym("u>"), alSym("cnt"), []any{alSym("-"), alSym("blen"), alSym("boff")}},
+					},
+					[]any{alSym("tailcall"), "rt_prim_oob_val"},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+					[]any{
+						alSym("call-void"),
+						"rt_w1d_sb_charge",
+						[]any{alSym("+"), 1, []any{alSym("shr"), alSym("cnt"), 6}},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), alSym("cnt"), 0},
+					[]any{alSym("ret"), []any{alSym("true")}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("and"),
+						[]any{alSym("=="), alSym("aw"), alSym("bw")},
+						[]any{alSym("=="), alSym("aoff"), alSym("boff")},
+					},
+					[]any{alSym("ret"), []any{alSym("true")}},
+				},
+				[]any{
+					alSym("tailcall"),
+					"rt_w1d_eq_bytes_val",
+					[]any{alSym("+"), []any{alSym("+"), alSym("aw"), 11}, alSym("aoff")},
+					alSym("cnt"),
+					[]any{alSym("+"), []any{alSym("+"), alSym("bw"), 11}, alSym("boff")},
+					alSym("cnt"),
+				},
+			},
+		},
+	}
+}
+
 // Assembles all fd I/O, CRC32C, IEEE CRC-32, Adler-32, and u8-vec word/copy/fill routines into one flat list.
 func xaAirRtW1fRoutines() any {
 	return []any{
@@ -4523,6 +4677,7 @@ func xaAirRtW1fRoutines() any {
 		xaAirRtW1fU8FillRoutine(),
 		xaAirRtW1fU8VecFillRoutine(),
 		xaAirRtW1fFbipU8VecFillRoutine(),
+		xaAirRtW1fU8VecEqRangeRoutine(),
 	}
 }
 

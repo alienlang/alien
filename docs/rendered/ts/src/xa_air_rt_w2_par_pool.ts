@@ -73,8 +73,9 @@ function xaAirRtW2pPoolPart01(): unknown {
             [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]],
             [sym("cd"), sym("i64"), [sym("if"), [sym("u>"), sym("d"), 64n], 64n, sym("d")]],
             [sym("nb"), sym("i64"), [sym("shl"), sym("cd"), 5n]],
-            [sym("sbuf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 2048n]]],
+            [sym("sbuf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 2560n]]],
             [sym("abase"), sym("i64"), [sym("tc-load"), sym("arena-base")]],
+            [sym("aep"), sym("i64"), [sym("tc-load"), sym("arena-epoch")]],
             [
               sym("ep0"),
               sym("i64"),
@@ -87,8 +88,19 @@ function xaAirRtW2pPoolPart01(): unknown {
             [sym("i64->ptr"), [sym("+"), sym("tc"), 63424n]],
             sym("nb")
           ],
+          [
+            sym("if"),
+            [sym(">"), sym("cd"), 1n],
+            [
+              sym("memcpy"),
+              [sym("i64->ptr"), [sym("+"), sym("sbuf"), 2048n]],
+              [sym("i64->ptr"), [sym("+"), sym("tc"), 72192n]],
+              [sym("shl"), sym("cd"), 3n]
+            ]
+          ],
           [sym("tc-store"), sym("arena-depth"), 0n],
           [sym("tc-store"), sym("arena-base"), 0n],
+          [sym("tc-store"), sym("arena-epoch"), 0n],
           [
             sym("let"),
             [
@@ -109,7 +121,18 @@ function xaAirRtW2pPoolPart01(): unknown {
               [sym("i64->ptr"), sym("sbuf")],
               sym("nb")
             ],
+            [
+              sym("if"),
+              [sym(">"), sym("cd"), 1n],
+              [
+                sym("memcpy"),
+                [sym("i64->ptr"), [sym("+"), sym("tc"), 72192n]],
+                [sym("i64->ptr"), [sym("+"), sym("sbuf"), 2048n]],
+                [sym("shl"), sym("cd"), 3n]
+              ]
+            ],
             [sym("tc-store"), sym("arena-depth"), sym("cd")],
+            [sym("tc-store"), sym("arena-epoch"), sym("aep")],
             [
               sym("if"),
               [
@@ -1964,6 +1987,7 @@ function xaAirRtW2pPoolPart08(): unknown {
             [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69792n]], 0n]
           ],
           [sym("store"), sym("i64"), sym("sb"), 2376n, sym("is_nest")],
+          [sym("store"), sym("i64"), sym("sb"), 2384n, [sym("tc-load"), sym("arena-epoch")]],
           [
             sym("let"),
             [[sym("ad"), sym("i64"), [sym("tc-load"), sym("arena-depth")]]],
@@ -1978,6 +2002,16 @@ function xaAirRtW2pPoolPart08(): unknown {
                   [sym("i64->ptr"), [sym("+"), sym("save_buf"), 256n]],
                   [sym("i64->ptr"), [sym("+"), sym("tc"), 63424n]],
                   [sym("shl"), sym("cad"), 5n]
+                ],
+                [
+                  sym("if"),
+                  [sym(">"), sym("cad"), 1n],
+                  [
+                    sym("memcpy"),
+                    [sym("i64->ptr"), [sym("+"), sym("save_buf"), 2392n]],
+                    [sym("i64->ptr"), [sym("+"), sym("tc"), 72192n]],
+                    [sym("shl"), sym("cad"), 3n]
+                  ]
                 ]
               ]
             ]
@@ -2001,6 +2035,7 @@ function xaAirRtW2pPoolPart08(): unknown {
             [sym("tc-store"), sym("semi-size"), [sym("load"), sym("i64"), sym("scp"), 64n]],
             [sym("tc-store"), sym("arena-base"), 0n],
             [sym("tc-store"), sym("arena-depth"), 0n],
+            [sym("tc-store"), sym("arena-epoch"), 0n],
             [sym("tc-store"), sym("non-main"), 2n],
             [sym("tc-store"), sym("sandbox"), 0n],
             [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69632n]], 0n, sym("save_buf")],
@@ -2112,6 +2147,7 @@ function xaAirRtW2pPoolPart09(): unknown {
         [sym("tc-store"), sym("remset-count"), [sym("load"), sym("i64"), sym("sb"), 96n]],
         [sym("tc-store"), sym("remset-cap"), [sym("load"), sym("i64"), sym("sb"), 104n]],
         [sym("tc-store"), sym("arena-base"), [sym("load"), sym("i64"), sym("sb"), 112n]],
+        [sym("tc-store"), sym("arena-epoch"), [sym("load"), sym("i64"), sym("sb"), 2384n]],
         [
           sym("let"),
           [[sym("ad"), sym("i64"), [sym("load"), sym("i64"), sym("sb"), 120n]]],
@@ -2127,6 +2163,16 @@ function xaAirRtW2pPoolPart09(): unknown {
                 [sym("i64->ptr"), [sym("+"), sym("tc"), 63424n]],
                 [sym("i64->ptr"), [sym("+"), sym("save_buf"), 256n]],
                 [sym("shl"), sym("cad"), 5n]
+              ],
+              [
+                sym("if"),
+                [sym(">"), sym("cad"), 1n],
+                [
+                  sym("memcpy"),
+                  [sym("i64->ptr"), [sym("+"), sym("tc"), 72192n]],
+                  [sym("i64->ptr"), [sym("+"), sym("save_buf"), 2392n]],
+                  [sym("shl"), sym("cad"), 3n]
+                ]
               ]
             ]
           ]
@@ -4387,7 +4433,7 @@ function xaAirRtW2pPoolPart15(): unknown {
       [
         sym("let"),
         [
-          [sym("save_buf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 2560n]]],
+          [sym("save_buf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 3088n]]],
           [sym("jn"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("job")], 8n]]
         ],
         [sym("call-void"), "rt_w2p_pool_enter_steal", sym("save_buf"), 0n],
@@ -6317,7 +6363,7 @@ function xaAirRtW2pParRunPiece2(): unknown {
                   [sym("j1p"), sym("ptr"), [sym("i64->ptr"), sym("j1")]],
                   [sym("in_a"), sym("i64"), [sym("+"), sym("j1"), 64n]],
                   [sym("out_a"), sym("i64"), [sym("+"), sym("j1"), 192n]],
-                  [sym("save_buf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 2560n]]],
+                  [sym("save_buf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 3088n]]],
                   [sym("local_out"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 128n]]],
                   [sym("k"), sym("i64"), 0n]
                 ],
@@ -7643,14 +7689,32 @@ function xaAirRtW2pPoolPart20(): unknown {
               [sym("+"), [sym("tc-load"), sym("gc-minor-cnt")], [sym("tc-load"), sym("gc-major-cnt")]]
             ],
             [
+              sym("store"),
+              sym("i64"),
+              [sym("i64->ptr"), sym("sbuf")],
+              32n,
+              [sym("tc-load"), sym("arena-epoch")]
+            ],
+            [
               sym("memcpy"),
-              [sym("i64->ptr"), [sym("+"), sym("sbuf"), 32n]],
+              [sym("i64->ptr"), [sym("+"), sym("sbuf"), 40n]],
               [sym("i64->ptr"), [sym("+"), sym("tc"), 63424n]],
               [sym("shl"), sym("cd"), 5n]
+            ],
+            [
+              sym("if"),
+              [sym(">"), sym("cd"), 1n],
+              [
+                sym("memcpy"),
+                [sym("i64->ptr"), [sym("+"), sym("sbuf"), 2088n]],
+                [sym("i64->ptr"), [sym("+"), sym("tc"), 72192n]],
+                [sym("shl"), sym("cd"), 3n]
+              ]
             ],
             [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70088n]], 0n, sym("sbuf")],
             [sym("tc-store"), sym("arena-depth"), 0n],
             [sym("tc-store"), sym("arena-base"), 0n],
+            [sym("tc-store"), sym("arena-epoch"), 0n],
             [sym("ret")]
           ]
         ],
@@ -7675,16 +7739,28 @@ function xaAirRtW2pPoolPart20(): unknown {
               [sym("prev"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sbuf")], 0n]],
               [sym("cd"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sbuf")], 8n]],
               [sym("abase"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sbuf")], 16n]],
-              [sym("ep0"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sbuf")], 24n]]
+              [sym("ep0"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sbuf")], 24n]],
+              [sym("aep"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sbuf")], 32n]]
             ],
             [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70088n]], 0n, sym("prev")],
             [
               sym("memcpy"),
               [sym("i64->ptr"), [sym("+"), sym("tc"), 63424n]],
-              [sym("i64->ptr"), [sym("+"), sym("sbuf"), 32n]],
+              [sym("i64->ptr"), [sym("+"), sym("sbuf"), 40n]],
               [sym("shl"), sym("cd"), 5n]
             ],
+            [
+              sym("if"),
+              [sym(">"), sym("cd"), 1n],
+              [
+                sym("memcpy"),
+                [sym("i64->ptr"), [sym("+"), sym("tc"), 72192n]],
+                [sym("i64->ptr"), [sym("+"), sym("sbuf"), 2088n]],
+                [sym("shl"), sym("cd"), 3n]
+              ]
+            ],
             [sym("tc-store"), sym("arena-depth"), sym("cd")],
+            [sym("tc-store"), sym("arena-epoch"), sym("aep")],
             [
               sym("if"),
               [sym("=="), sym("cd"), 0n],
@@ -7788,7 +7864,7 @@ function xaAirRtW2pPoolPart20(): unknown {
           sym("wasm32"),
           [
             sym("let"),
-            [[sym("sbuf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 2080n]]]],
+            [[sym("sbuf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 2600n]]]],
             [sym("call-void"), "rt_w2p_wasm_arena_save", sym("sbuf")],
             [
               sym("let"),
@@ -7813,7 +7889,7 @@ function xaAirRtW2pPoolPart20(): unknown {
           sym("wasm32"),
           [
             sym("let"),
-            [[sym("sbuf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 2080n]]]],
+            [[sym("sbuf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 2600n]]]],
             [sym("call-void"), "rt_w2p_wasm_arena_save", sym("sbuf")],
             [
               sym("let"),
@@ -7838,7 +7914,7 @@ function xaAirRtW2pPoolPart20(): unknown {
           sym("wasm32"),
           [
             sym("let"),
-            [[sym("sbuf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 2080n]]]],
+            [[sym("sbuf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 2600n]]]],
             [sym("call-void"), "rt_w2p_wasm_arena_save", sym("sbuf")],
             [
               sym("let"),

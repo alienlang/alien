@@ -1892,7 +1892,7 @@ xa_typ_builtin_vec3_arg(Hn, Argc, Idx) ->
                                                             false -> 1
                                                         end
                                                     end;
-                                                    false -> case ((Argc =:= 5) andalso (Hn =:= "u8-vec-copy")) of
+                                                    false -> case ((Argc =:= 5) andalso al_truthy(xa_str_in(Hn, "u8-vec-copy", "u8-vec-eq-range"))) of
                                                         true -> case ((Idx =:= 0) orelse (Idx =:= 2)) of
                                                             true -> "u8-vec";
                                                             false -> 1

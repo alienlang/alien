@@ -939,6 +939,24 @@ pub fn xa_o2_vlin_safe_read_push(hn: Val, args: Val, active: Val, shad: Val, fun
                 true,
                 cons(vec![nth(1, args), None, active, shad], cons(vec![nth(2, args), None, active, shad], rem))
             )
+        } else if ((argc == 5) && (hn == "u8-vec-eq-range")) {
+            let a0 = head(args);
+            let a2 = nth(2, args);
+            let o1 = vec![nth(1, args), None, active, shad];
+            let o3 = vec![nth(3, args), None, active, shad];
+            let o4 = vec![nth(4, args), None, active, shad];
+            let base = cons(o1, cons(o3, cons(o4, rem)));
+            if al_truthy(&(xa_o2_is_var_p(a0, active))) {
+                if al_truthy(&(xa_o2_is_var_p(a2, active))) {
+                    cons(true, base)
+                } else {
+                    cons(true, cons(vec![a2, None, active, shad], base))
+                }
+            } else if al_truthy(&(xa_o2_is_var_p(a2, active))) {
+                cons(true, cons(vec![a0, None, active, shad], base))
+            } else {
+                None
+            }
         } else {
             None
         }

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 45 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 46 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3924,6 +3924,8 @@ func xaBeA64PeepAligned8LblP(lbl any) any {
 							return alEqual(lbl, "rt_actor_lock")
 						case 16:
 							return alEqual(lbl, "rt_actor_buckets")
+						case 18:
+							return alEqual(lbl, "rt_arena_epoch_gen")
 						default:
 							return nil
 						}
@@ -4246,7 +4248,8 @@ func xaBeA64PeepRetargetableP(ins any) any {
 
 // Partition `ir` into basic blocks `(bid rev-insns buse bdef succ-lbls exit-live fallthrough-p)`,
 // computing `buse`/`bdef` incrementally in one pass and tracking local `adr-lbl` (catch handlers) without a pre-scan.
-func xaBeA64PeepSplitBlks(xs any, bid any, curRev any, curNonlbl any, seenClr any, buse any, bdef any, blUse any, trapLive any, callUseM any, hasLadr any, lblM any, acc any) any {
+// When `raw-mv-p` is true, `(ret)` always preserves `x0..x7` (`536346879`) even if `(str-x 31 28 224)` ran earlier.
+func xaBeA64PeepSplitBlksEx(xs any, bid any, curRev any, curNonlbl any, seenClr any, buse any, bdef any, blUse any, trapLive any, callUseM any, rawMvP any, hasLadr any, lblM any, acc any) any {
 	if (xs == nil) {
 		acc1 := func() any { if (curRev == nil) { return acc }; return alCons([]any{bid, curRev, buse, bdef, nil, 536870911, nil}, acc) }()
 		return []any{acc1, lblM, hasLadr}
@@ -4260,7 +4263,7 @@ func xaBeA64PeepSplitBlks(xs any, bid any, curRev any, curNonlbl any, seenClr an
 			l := nth(1, ins)
 			if alTruthy(curNonlbl) {
 				nbid := alWrap((bid + 1))
-				return xaBeA64PeepSplitBlks(
+				return xaBeA64PeepSplitBlksEx(
 					r1,
 					nbid,
 					[]any{ins},
@@ -4271,12 +4274,13 @@ func xaBeA64PeepSplitBlks(xs any, bid any, curRev any, curNonlbl any, seenClr an
 					blUse,
 					trapLive,
 					callUseM,
+					rawMvP,
 					hasLadr,
 					alPut(lblM, l, nbid),
 					alCons([]any{bid, curRev, buse, bdef, nil, 0, true}, acc),
 				)
 			} else {
-				return xaBeA64PeepSplitBlks(
+				return xaBeA64PeepSplitBlksEx(
 					r1,
 					bid,
 					alCons(ins, curRev),
@@ -4287,13 +4291,14 @@ func xaBeA64PeepSplitBlks(xs any, bid any, curRev any, curNonlbl any, seenClr an
 					blUse,
 					trapLive,
 					callUseM,
+					rawMvP,
 					hasLadr,
 					alPut(lblM, l, bid),
 					acc,
 				)
 			}
 		case alSym("b"), alSym("b-far"):
-			return xaBeA64PeepSplitBlks(
+			return xaBeA64PeepSplitBlksEx(
 				r1,
 				alWrap((bid + 1)),
 				nil,
@@ -4304,6 +4309,7 @@ func xaBeA64PeepSplitBlks(xs any, bid any, curRev any, curNonlbl any, seenClr an
 				blUse,
 				trapLive,
 				callUseM,
+				rawMvP,
 				hasLadr,
 				lblM,
 				alCons([]any{bid, alCons(ins, curRev), buse, bdef, []any{nth(1, ins)}, 0, nil}, acc),
@@ -4321,7 +4327,7 @@ func xaBeA64PeepSplitBlks(xs any, bid any, curRev any, curNonlbl any, seenClr an
 					return nth(2, ins)
 				}
 			}()
-			return xaBeA64PeepSplitBlks(
+			return xaBeA64PeepSplitBlksEx(
 				r1,
 				alWrap((bid + 1)),
 				nil,
@@ -4332,13 +4338,14 @@ func xaBeA64PeepSplitBlks(xs any, bid any, curRev any, curNonlbl any, seenClr an
 				blUse,
 				trapLive,
 				callUseM,
+				rawMvP,
 				hasLadr,
 				lblM,
 				alCons([]any{bid, alCons(ins, curRev), buse1, bdef, []any{tgt}, 0, true}, acc),
 			)
 		case alSym("ret"):
-			ex := func() any { if alTruthy(seenClr) { return 536346625 }; return 536346879 }()
-			return xaBeA64PeepSplitBlks(
+			ex := func() any { if (alTruthy(seenClr) && (!alTruthy(rawMvP))) { return 536346625 }; return 536346879 }()
+			return xaBeA64PeepSplitBlksEx(
 				r1,
 				alWrap((bid + 1)),
 				nil,
@@ -4349,12 +4356,13 @@ func xaBeA64PeepSplitBlks(xs any, bid any, curRev any, curNonlbl any, seenClr an
 				blUse,
 				trapLive,
 				callUseM,
+				rawMvP,
 				hasLadr,
 				lblM,
 				alCons([]any{bid, alCons(ins, curRev), buse, bdef, nil, ex, nil}, acc),
 			)
 		case alSym("brk"):
-			return xaBeA64PeepSplitBlks(
+			return xaBeA64PeepSplitBlksEx(
 				r1,
 				alWrap((bid + 1)),
 				nil,
@@ -4365,6 +4373,7 @@ func xaBeA64PeepSplitBlks(xs any, bid any, curRev any, curNonlbl any, seenClr an
 				blUse,
 				trapLive,
 				callUseM,
+				rawMvP,
 				hasLadr,
 				lblM,
 				alCons([]any{bid, alCons(ins, curRev), buse, bdef, nil, 0, nil}, acc),
@@ -4372,7 +4381,7 @@ func xaBeA64PeepSplitBlks(xs any, bid any, curRev any, curNonlbl any, seenClr an
 		case alSym("br"):
 			u := xaBeA64PeepGbit(nth(1, ins))
 			buse1 := (buse | (u & (536870911 ^ bdef)))
-			return xaBeA64PeepSplitBlks(
+			return xaBeA64PeepSplitBlksEx(
 				r1,
 				alWrap((bid + 1)),
 				nil,
@@ -4383,6 +4392,7 @@ func xaBeA64PeepSplitBlks(xs any, bid any, curRev any, curNonlbl any, seenClr an
 				blUse,
 				trapLive,
 				callUseM,
+				rawMvP,
 				hasLadr,
 				lblM,
 				alCons([]any{bid, alCons(ins, curRev), buse1, bdef, nil, 536870911, nil}, acc),
@@ -4418,7 +4428,7 @@ func xaBeA64PeepSplitBlks(xs any, bid any, curRev any, curNonlbl any, seenClr an
 					return seenClr
 				}
 			}()
-			return xaBeA64PeepSplitBlks(
+			return xaBeA64PeepSplitBlksEx(
 				r1,
 				bid,
 				alCons(ins, curRev),
@@ -4429,11 +4439,32 @@ func xaBeA64PeepSplitBlks(xs any, bid any, curRev any, curNonlbl any, seenClr an
 				blUse,
 				trapLive,
 				callUseM,
+				rawMvP,
 				ladr1,
 				lblM,
 				acc,
 			)
 		}
 	}
+}
+
+// Legacy single-ABI wrapper for `xa-be-a64-peep-split-blks-ex` (`raw-mv-p = nil`).
+func xaBeA64PeepSplitBlks(xs any, bid any, curRev any, curNonlbl any, seenClr any, buse any, bdef any, blUse any, trapLive any, callUseM any, hasLadr any, lblM any, acc any) any {
+	return xaBeA64PeepSplitBlksEx(
+		xs,
+		bid,
+		curRev,
+		curNonlbl,
+		seenClr,
+		buse,
+		bdef,
+		blUse,
+		trapLive,
+		callUseM,
+		nil,
+		hasLadr,
+		lblM,
+		acc,
+	)
 }
 

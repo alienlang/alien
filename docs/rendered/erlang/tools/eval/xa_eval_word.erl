@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 11 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 13 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xae_b_bytes_xxh/3, xae_b_crc32_ieee_str/2, xae_b_crc32_ieee_u8_vec/2, xae_b_adler32_update/2, xae_b_adler32_combine/2, xae_b_u8_vec_copy/2, xae_b_u8_vec_fill/2, xae_word_reg_builtins/1, xae_dispatch_word/3, al_toplevel/0]).
+-export([xae_b_bytes_xxh/3, xae_b_crc32_ieee_str/2, xae_b_crc32_ieee_u8_vec/2, xae_b_adler32_update/2, xae_b_adler32_combine/2, xae_b_u8_vec_copy/2, xae_b_u8_vec_fill/2, xae_u8_eq_range_loop/6, xae_b_u8_vec_eq_range/2, xae_word_reg_builtins/1, xae_dispatch_word/3, al_toplevel/0]).
 
 %% XXH32, exact XXH64 or XXH64 low word (`mode` h32, h64 or low) of bytes start..end-1 of a string. The native
 %% builtin checks the string, then the three exact integers, then 0 <= start <= end <= (len s), so it raises the
@@ -102,6 +102,37 @@ xae_b_u8_vec_fill(Args, Genv) ->
             u8_vec_fill(D, Off, Cnt, B)
     end.
 
+%% Recursive byte-range comparison helper for xae-b-u8-vec-eq-range.
+xae_u8_eq_range_loop(A, Aoff, B, Boff, I, Cnt) ->
+    case (I >= Cnt) of
+        true -> true;
+        false -> case (not (al_at(A, (Aoff + I)) == al_at(B, (Boff + I)))) of
+            true -> nil;
+            false -> xae_u8_eq_range_loop(A, Aoff, B, Boff, (I + 1), Cnt)
+        end
+    end.
+
+%% Checked byte-range equality between two u8-vecs validating receivers and bounds.
+xae_b_u8_vec_eq_range(Args, Genv) ->
+    xae_arity_exact(Args, 5, "u8-vec-eq-range"),
+    A = xae_expect_u8vec(al_car(Args), "u8-vec-eq-range"),
+    B = xae_expect_u8vec(al_nth(2, Args), "u8-vec-eq-range"),
+    Aoff = xae_expect_cidx(al_nth(1, Args), "u8-vec-eq-range"),
+    Boff = xae_expect_cidx(al_nth(3, Args), "u8-vec-eq-range"),
+    Cnt = xae_expect_cidx(al_nth(4, Args), "u8-vec-eq-range"),
+    Al = al_len(A),
+    Bl = al_len(B),
+    case ((Aoff < 0) orelse
+        (Boff < 0) orelse
+        (Cnt < 0) orelse
+        (Aoff > Al) orelse
+        (Boff > Bl) orelse
+        (Cnt > (Al - Aoff)) orelse
+        (Cnt > (Bl - Boff))) of
+        true -> xae_raise("Index out of bounds");
+        false -> xae_u8_eq_range_loop(A, Aoff, B, Boff, 0, Cnt)
+    end.
+
 %% Registers the word builtins in the global binding map built by xae-make-env-ex.
 % -spec xae_word_reg_builtins(xae_sym_map()) -> xae_sym_map().
 xae_word_reg_builtins(M) ->
@@ -145,7 +176,8 @@ xae_word_reg_builtins(M) ->
             'u8-vec-set-u32',
             'u8-vec-set-u56',
             'u8-vec-copy',
-            'u8-vec-fill'
+            'u8-vec-fill',
+            'u8-vec-eq-range'
         ]
     ).
 
@@ -190,6 +222,7 @@ xae_dispatch_word(Bname, ArgVals, Genv) ->
         'u8-vec-set-u56' -> xae_u8_set_word(ArgVals, "u8-vec-set-u56", 7, 'u8-vec-set-u56');
         'u8-vec-copy' -> xae_b_u8_vec_copy(ArgVals, Genv);
         'u8-vec-fill' -> xae_b_u8_vec_fill(ArgVals, Genv);
+        'u8-vec-eq-range' -> xae_b_u8_vec_eq_range(ArgVals, Genv);
         _ -> xae_raise(("Unknown builtin: " ++ al_str(Bname)))
     end.
 
@@ -219,6 +252,16 @@ al_toplevel() ->
     xae_def_b('xae-b-i64-clz', "i64-clz", 'i64-clz', any).
 
 %% Alien semantics helpers
+
+al_at(nil, _) -> nil;
+al_at({al_vec, L}, I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L);
+al_at(L, I) when is_list(L) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L).
 
 al_len(nil) -> 0;
 al_len({al_vec, L}) -> length(L);

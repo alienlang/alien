@@ -7710,22 +7710,38 @@ export function xaAirRtW1dStrbufFreezeRoutines(): unknown {
                   0n
                 ]
               ],
+              [sym("old"), sym("i64"), 0n]
+            ],
+            [
+              sym("if"),
               [
-                sym("old"),
-                sym("i64"),
+                sym("and"),
+                [sym("=="), sym("young"), 0n],
+                [sym("or"), [sym("=="), sym("mode"), 0n], [sym("=="), sym("mode"), 3n]],
+                [sym("u>="), sym("obj"), [sym("tc-load"), sym("old-start")]],
+                [sym("u<"), sym("obj"), [sym("tc-load"), sym("old-bump")]]
+              ],
+              [
+                sym("if"),
+                [sym("and"), [sym("=="), sym("ab"), 0n], [sym("=="), [sym("tc-load"), sym("arena-depth")], 0n]],
+                [sym("set!"), sym("old"), 1n],
                 [
-                  sym("if"),
+                  sym("let"),
+                  [[sym("ep"), sym("i64"), [sym("tc-load"), sym("arena-epoch")]]],
                   [
-                    sym("and"),
-                    [sym("=="), sym("young"), 0n],
-                    [sym("=="), sym("ab"), 0n],
-                    [sym("=="), [sym("tc-load"), sym("arena-depth")], 0n],
-                    [sym("or"), [sym("=="), sym("mode"), 0n], [sym("=="), sym("mode"), 3n]],
-                    [sym("u>="), sym("obj"), [sym("tc-load"), sym("old-start")]],
-                    [sym("u<"), sym("obj"), [sym("tc-load"), sym("old-bump")]]
-                  ],
-                  1n,
-                  0n
+                    sym("if"),
+                    [
+                      sym("and"),
+                      [sym("!="), sym("ep"), 0n],
+                      [
+                        sym("u>="),
+                        [sym("-"), sym("end"), sym("obj")],
+                        [sym("+"), [sym("load"), sym("i64"), sym("p"), 11n], 33n]
+                      ],
+                      [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("end"), 8n]], 0n], sym("ep")]
+                    ],
+                    [sym("set!"), sym("old"), 1n]
+                  ]
                 ]
               ]
             ],
@@ -7829,6 +7845,159 @@ export function xaAirRtW1dStrbufFreezeRoutines(): unknown {
             ]
           ]
         ]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_w1d_strbuf_alloc_slow",
+      [[sym("cap"), sym("i64")], [sym("n"), sym("i64")], [sym("size"), sym("i64")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let*"),
+        [
+          [sym("p"), sym("i64"), [sym("call"), "rt_alloc", sym("size")]],
+          [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]]
+        ],
+        [sym("store"), sym("i64"), sym("pp"), 0n, [sym("or"), [sym("shl"), sym("size"), 8n], 208n]],
+        [sym("store"), sym("i64"), sym("pp"), 8n, sym("n")],
+        [sym("store"), sym("i64"), sym("pp"), 16n, sym("cap")],
+        [
+          sym("if"),
+          [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+          [
+            sym("memset"),
+            [sym("ptr+"), sym("pp"), 24n],
+            [sym("trunc"), sym("i8"), 0n],
+            [sym("-"), sym("size"), 24n]
+          ]
+        ],
+        [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5n]]]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_w1d_strbuf_alloc_arena",
+      [[sym("cap"), sym("i64")], [sym("n"), sym("i64")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [
+          sym("tailcall"),
+          "rt_w1d_strbuf_alloc_slow",
+          sym("cap"),
+          sym("n"),
+          [sym("and"), [sym("+"), sym("cap"), 32n], -8n]
+        ]
+      ],
+      [
+        sym("let*"),
+        [
+          [sym("size"), sym("i64"), [sym("and"), [sym("+"), sym("cap"), 40n], -8n]],
+          [sym("ep"), sym("i64"), [sym("tc-load"), sym("arena-epoch")]]
+        ],
+        [
+          sym("if"),
+          [sym("=="), sym("ep"), 0n],
+          [
+            sym("let"),
+            [[sym("gen"), sym("i64"), [sym("tc-load"), sym("arena-epoch-gen")]]],
+            [
+              sym("if"),
+              [sym("<="), [sym("sext"), sym("i64"), [sym("trunc"), sym("i32"), sym("gen")]], 0n],
+              [sym("tailcall"), "rt_w1d_strbuf_alloc_arena_slow", sym("cap"), sym("n"), sym("size")]
+            ],
+            [sym("set!"), sym("ep"), [sym("+"), sym("gen"), 1n]],
+            [sym("tc-store"), sym("arena-epoch-gen"), sym("ep")],
+            [sym("tc-store"), sym("arena-epoch"), sym("ep")]
+          ]
+        ],
+        [
+          sym("let*"),
+          [
+            [sym("cur"), sym("i64"), [sym("hp-get")]],
+            [sym("nxt"), sym("i64"), [sym("+"), sym("cur"), sym("size")]]
+          ],
+          [
+            sym("if"),
+            [sym("and"), [sym("u>="), sym("nxt"), sym("cur")], [sym("u<="), sym("nxt"), [sym("hl-get")]]],
+            [
+              sym("let"),
+              [[sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("cur")]]],
+              [sym("hp-set"), sym("nxt")],
+              [sym("store"), sym("i64"), sym("pp"), 0n, [sym("or"), [sym("shl"), sym("size"), 8n], 208n]],
+              [sym("store"), sym("i64"), sym("pp"), 8n, sym("n")],
+              [sym("store"), sym("i64"), sym("pp"), 16n, sym("cap")],
+              [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("nxt"), 8n]], 0n, sym("ep")],
+              [sym("ret"), [sym("i64->val"), [sym("or"), sym("cur"), 5n]]]
+            ]
+          ],
+          [sym("tailcall"), "rt_w1d_strbuf_alloc_arena_slow", sym("cap"), sym("n"), sym("size")]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_w1d_strbuf_alloc_arena_slow",
+      [[sym("cap"), sym("i64")], [sym("n"), sym("i64")], [sym("size"), sym("i64")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let"),
+        [[sym("ep"), sym("i64"), [sym("tc-load"), sym("arena-epoch")]]],
+        [
+          sym("if"),
+          [sym("=="), sym("ep"), 0n],
+          [
+            sym("let"),
+            [[sym("gen"), sym("i64"), [sym("tc-load"), sym("arena-epoch-gen")]]],
+            [
+              sym("if"),
+              [sym("<="), [sym("sext"), sym("i64"), [sym("trunc"), sym("i32"), sym("gen")]], 0n],
+              [
+                sym("set!"),
+                sym("gen"),
+                [
+                  sym("+"),
+                  [
+                    sym("xadd"),
+                    sym("i64"),
+                    [sym("i64->ptr"), [sym("sym-addr"), "rt_arena_epoch_gen"]],
+                    0n,
+                    4294967296n
+                  ],
+                  4294967296n
+                ]
+              ]
+            ],
+            [sym("set!"), sym("ep"), [sym("+"), sym("gen"), 1n]],
+            [sym("tc-store"), sym("arena-epoch-gen"), sym("ep")],
+            [sym("tc-store"), sym("arena-epoch"), sym("ep")]
+          ]
+        ]
+      ],
+      [
+        sym("let*"),
+        [
+          [sym("p"), sym("i64"), [sym("call"), "rt_alloc", sym("size")]],
+          [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]]
+        ],
+        [sym("store"), sym("i64"), sym("pp"), 0n, [sym("or"), [sym("shl"), sym("size"), 8n], 208n]],
+        [sym("store"), sym("i64"), sym("pp"), 8n, sym("n")],
+        [sym("store"), sym("i64"), sym("pp"), 16n, sym("cap")],
+        [
+          sym("store"),
+          sym("i64"),
+          [sym("i64->ptr"), [sym("+"), sym("p"), [sym("-"), sym("size"), 8n]]],
+          0n,
+          [sym("tc-load"), sym("arena-epoch")]
+        ],
+        [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5n]]]
       ]
     ]
   ];

@@ -892,6 +892,8 @@ private func xavAmirStepRegs(_ ins: [Any], _ prevIns: Any?, _ prevVk: Int64, _ p
                 op == 53 ||
                 op == 54 ||
                 op == 55 ||
+                op == 243 ||
+                op == 244 ||
                 op == 71 ||
                 op == 79 ||
                 op == 92 ||
@@ -3142,7 +3144,7 @@ func xavAmirJtblFindMov(_ imap: XaiInstVec, _ startIdx: Int64, _ curIdx: Int64, 
             } else {
                 return nil
             }
-        } else if (op == 9 || op == 59 || op == 53 || op == 54 || op == 55) {
+        } else if (op == 9 || op == 59 || op == 53 || op == 54 || op == 55 || op == 243 || op == 244) {
             return nil
         } else if !((xavGprWriteSuperset(ins) & xavBit(dstReg)) == 0) {
             return nil
@@ -4151,8 +4153,8 @@ private func xavAmirPreInsts(_ insts: Any?, _ idx: Int64, _ fname: String, _ cod
     } else {
         let ins = insts.0
         let alen = (pairp(ins) ? xavListLen(ins) : -1)
-        if !(alen > 0 && numberp(ins.0) && ins.0 >= 0 && ins.0 <= 242) {
-            return (fname + "@" + String(idx) + ": malformed IR instruction (expected a proper list headed by an opcode 0..242): " + String(ins), codeLbls, owners, dupErr, ll)
+        if !(alen > 0 && numberp(ins.0) && ins.0 >= 0 && ins.0 <= 244) {
+            return (fname + "@" + String(idx) + ": malformed IR instruction (expected a proper list headed by an opcode 0..244): " + String(ins), codeLbls, owners, dupErr, ll)
         } else if (!(ins.0 == 0) || alen < 2) {
             return xavAmirPreInsts(insts.1, idx + 1, fname, codeLbls, owners, dupErr, ll)
         } else {

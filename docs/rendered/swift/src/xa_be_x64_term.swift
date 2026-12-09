@@ -3529,8 +3529,8 @@ func xaBeX64ChkOneInst(_ ins: Any?, _ idx: Any?, _ errs: Any?) -> Any? {
         let op = ins.0
         if !numberp(op) {
             return ("non-integer opcode at #" + String(idx), errs)
-        } else if (op < 0 || op > 242 || op == 146 || op == 147 || op == 149 || op == 182) {
-            return ("opcode out of range 0..242 at #" + String(idx), errs)
+        } else if (op < 0 || op > 244 || op == 146 || op == 147 || op == 149 || op == 182) {
+            return ("opcode out of range 0..244 at #" + String(idx), errs)
         } else if op == 191 {
             if (ins.1 == nil ||
                 (ins.1.1 == nil &&
@@ -3751,7 +3751,7 @@ func xaBeX64ChkOneInstExt(_ ins: Any?, _ op: Any?, _ idx: Any?, _ errs: Any?) ->
         } else {
             return ("invalid rdrand/rdseed operand at #" + String(idx), errs)
         }
-    } else if ((op >= 227 && op <= 234) || op == 237) {
+    } else if ((op >= 227 && op <= 234) || op == 237 || op == 243 || op == 244) {
         if (xaProperListP(ins) != nil && xaListLen(ins) == 1) {
             return errs
         } else {

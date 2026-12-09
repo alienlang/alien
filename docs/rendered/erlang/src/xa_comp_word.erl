@@ -884,7 +884,8 @@ xa_word_rt_arity5_p(Rtn) ->
         "rt_b_secret_slot_aead_seal",
         "rt_b_secret_slot_aead_open",
         "rt_b_u8_vec_copy",
-        "rt_fbip_u8_vec_copy"
+        "rt_fbip_u8_vec_copy",
+        "rt_b_u8_vec_eq_range"
     ).
 
 %% Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes, AEAD seal/open, the
@@ -968,7 +969,8 @@ xa_word_abi_selftest() ->
         al_truthy(xa_word_abi_arity_ok_p("rt_b_u8_vec_copy", 5)) andalso
         al_truthy(xa_word_abi_arity_ok_p("rt_fbip_u8_vec_copy", 5)) andalso
         al_truthy(xa_word_abi_arity_ok_p("rt_b_u8_vec_fill", 4)) andalso
-        al_truthy(xa_word_abi_arity_ok_p("rt_fbip_u8_vec_fill", 4))) of
+        al_truthy(xa_word_abi_arity_ok_p("rt_fbip_u8_vec_fill", 4)) andalso
+        al_truthy(xa_word_abi_arity_ok_p("rt_b_u8_vec_eq_range", 5))) of
         true -> true;
         false -> error("x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)")
     end.

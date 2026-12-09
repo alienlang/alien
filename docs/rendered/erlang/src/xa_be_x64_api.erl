@@ -138,7 +138,7 @@ xa_be_x64_sh_slot_touch(Ins, Off, Groot) ->
             true -> use;
             false -> nil
         end;
-        AlCase_7 when AlCase_7 =:= 54; AlCase_7 =:= 55; AlCase_7 =:= 59 -> use;
+        AlCase_7 when AlCase_7 =:= 54; AlCase_7 =:= 55; AlCase_7 =:= 59; AlCase_7 =:= 243; AlCase_7 =:= 244 -> use;
         _ -> nil
     end.
 

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 45 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 46 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4521,6 +4521,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
                         {
                           return al_equal(lbl, "rt_actor_buckets");
                         }
+                        case int64_t{18}:
+                        {
+                          return al_equal(lbl, "rt_arena_epoch_gen");
+                        }
                         default: break;
                       }
                     }
@@ -5000,7 +5004,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Partition `ir` into basic blocks `(bid rev-insns buse bdef succ-lbls exit-live fallthrough-p)`,
 /// computing `buse`/`bdef` incrementally in one pass and tracking local `adr-lbl` (catch handlers) without a pre-scan.
-[[nodiscard]] AlVal xa_be_a64_peep_split_blks(auto xs, auto bid, auto cur_rev, auto cur_nonlbl, auto seen_clr, auto buse, auto bdef, auto bl_use, auto trap_live, auto call_use_m, auto has_ladr, auto lbl_m, auto acc) {
+/// When `raw-mv-p` is true, `(ret)` always preserves `x0..x7` (`536346879`) even if `(str-x 31 28 224)` ran earlier.
+[[nodiscard]] AlVal xa_be_a64_peep_split_blks_ex(auto xs, auto bid, auto cur_rev, auto cur_nonlbl, auto seen_clr, auto buse, auto bdef, auto bl_use, auto trap_live, auto call_use_m, auto raw_mv_p, auto has_ladr, auto lbl_m, auto acc) {
   if (al_is_null(xs)) {
     const auto acc1 = al_if(al_is_null(cur_rev), [&]() { return acc; }, [&]() { return al_cons(al_list(bid, cur_rev, buse, bdef, nullptr, int64_t{536870911}, nullptr), acc); });
     return al_list(acc1, lbl_m, has_ladr);
@@ -5013,7 +5018,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       const auto l = al_nth(int64_t{1}, ins);
       if (al_truthy(cur_nonlbl)) {
         const auto nbid = al_fx_add(bid, int64_t{1});
-        return xa_be_a64_peep_split_blks(
+        return xa_be_a64_peep_split_blks_ex(
           r1,
           nbid,
           al_list(ins),
@@ -5024,12 +5029,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
           bl_use,
           trap_live,
           call_use_m,
+          raw_mv_p,
           has_ladr,
           al_put(lbl_m, l, nbid),
           al_cons(al_list(bid, cur_rev, buse, bdef, nullptr, int64_t{0}, true), acc)
         );
       } else {
-        return xa_be_a64_peep_split_blks(
+        return xa_be_a64_peep_split_blks_ex(
           r1,
           bid,
           al_cons(ins, cur_rev),
@@ -5040,13 +5046,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
           bl_use,
           trap_live,
           call_use_m,
+          raw_mv_p,
           has_ladr,
           al_put(lbl_m, l, bid),
           acc
         );
       }
     } else if (al_equal(xar_case_k, al_sym("b")) || al_equal(xar_case_k, al_sym("b-far"))) {
-      return xa_be_a64_peep_split_blks(
+      return xa_be_a64_peep_split_blks_ex(
         r1,
         al_fx_add(bid, int64_t{1}),
         nullptr,
@@ -5057,6 +5064,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         bl_use,
         trap_live,
         call_use_m,
+        raw_mv_p,
         has_ladr,
         lbl_m,
         al_cons(al_list(
@@ -5082,7 +5090,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           return al_nth(int64_t{2}, ins);
         }
       }();
-      return xa_be_a64_peep_split_blks(
+      return xa_be_a64_peep_split_blks_ex(
         r1,
         al_fx_add(bid, int64_t{1}),
         nullptr,
@@ -5093,13 +5101,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
         bl_use,
         trap_live,
         call_use_m,
+        raw_mv_p,
         has_ladr,
         lbl_m,
         al_cons(al_list(bid, al_cons(ins, cur_rev), buse1, bdef, al_list(tgt), int64_t{0}, true), acc)
       );
     } else if (al_equal(xar_case_k, al_sym("ret"))) {
-      const auto ex = (al_truthy(seen_clr) ? int64_t{536346625} : int64_t{536346879});
-      return xa_be_a64_peep_split_blks(
+      const auto ex = ((al_truthy(seen_clr) && (!al_truthy(raw_mv_p))) ? int64_t{536346625} : int64_t{536346879});
+      return xa_be_a64_peep_split_blks_ex(
         r1,
         al_fx_add(bid, int64_t{1}),
         nullptr,
@@ -5110,12 +5119,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
         bl_use,
         trap_live,
         call_use_m,
+        raw_mv_p,
         has_ladr,
         lbl_m,
         al_cons(al_list(bid, al_cons(ins, cur_rev), buse, bdef, nullptr, ex, nullptr), acc)
       );
     } else if (al_equal(xar_case_k, al_sym("brk"))) {
-      return xa_be_a64_peep_split_blks(
+      return xa_be_a64_peep_split_blks_ex(
         r1,
         al_fx_add(bid, int64_t{1}),
         nullptr,
@@ -5126,6 +5136,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         bl_use,
         trap_live,
         call_use_m,
+        raw_mv_p,
         has_ladr,
         lbl_m,
         al_cons(al_list(bid, al_cons(ins, cur_rev), buse, bdef, nullptr, int64_t{0}, nullptr), acc)
@@ -5133,7 +5144,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     } else if (al_equal(xar_case_k, al_sym("br"))) {
       const auto u = xa_be_a64_peep_gbit(al_nth(int64_t{1}, ins));
       const auto buse1 = (buse | (u & (int64_t{536870911} ^ bdef)));
-      return xa_be_a64_peep_split_blks(
+      return xa_be_a64_peep_split_blks_ex(
         r1,
         al_fx_add(bid, int64_t{1}),
         nullptr,
@@ -5144,6 +5155,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         bl_use,
         trap_live,
         call_use_m,
+        raw_mv_p,
         has_ladr,
         lbl_m,
         al_cons(al_list(bid, al_cons(ins, cur_rev), buse1, bdef, nullptr, int64_t{536870911}, nullptr), acc)
@@ -5186,7 +5198,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           return seen_clr;
         }
       }();
-      return xa_be_a64_peep_split_blks(
+      return xa_be_a64_peep_split_blks_ex(
         r1,
         bid,
         al_cons(ins, cur_rev),
@@ -5197,11 +5209,32 @@ template <typename C> inline auto al_reverse(const C& xs) {
         bl_use,
         trap_live,
         call_use_m,
+        raw_mv_p,
         ladr1,
         lbl_m,
         acc
       );
     }
   }
+}
+
+/// Legacy single-ABI wrapper for `xa-be-a64-peep-split-blks-ex` (`raw-mv-p = nil`).
+[[nodiscard]] AlVal xa_be_a64_peep_split_blks(auto xs, auto bid, auto cur_rev, auto cur_nonlbl, auto seen_clr, auto buse, auto bdef, auto bl_use, auto trap_live, auto call_use_m, auto has_ladr, auto lbl_m, auto acc) {
+  return xa_be_a64_peep_split_blks_ex(
+    xs,
+    bid,
+    cur_rev,
+    cur_nonlbl,
+    seen_clr,
+    buse,
+    bdef,
+    bl_use,
+    trap_live,
+    call_use_m,
+    nullptr,
+    has_ladr,
+    lbl_m,
+    acc
+  );
 }
 

@@ -81,6 +81,9 @@ fun xaO2NoallocBuiltinP(hn: Any?, args: Any?, hasraw: Any?): Any? {
         argc == 2L -> {
             return xaO2NoallocBuiltin2P(hn, args, hasraw)
         }
+        (argc == 5L && hn == "u8-vec-eq-range") -> {
+            return true
+        }
         else -> {
             return (argc == 3L &&
                 xaStrIn(hn, "bytes-find-byte", "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p") != null)

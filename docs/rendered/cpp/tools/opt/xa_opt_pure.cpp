@@ -730,6 +730,8 @@ template <typename A = AlVal, typename B = AlVal>
     return true;
   } else if (al_equal(xar_case_k, al_sym("u8-vec-fill"))) {
     return true;
+  } else if (al_equal(xar_case_k, al_sym("u8-vec-eq-range"))) {
+    return true;
   } else if (al_equal(xar_case_k, al_sym("u8-vec-find"))) {
     return true;
   } else if (al_equal(xar_case_k, al_sym("u8-vec-sum"))) {

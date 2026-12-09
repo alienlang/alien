@@ -870,12 +870,12 @@ def xav_amir_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[
         alen = xav_list_len(ins)
         if ((not numberp(op)) or
             (op < 0) or
-            (op > 242) or
+            (op > 244) or
             al_num_eq(op, 146) or
             al_num_eq(op, 147) or
             al_num_eq(op, 149) or
             al_num_eq(op, 182)):
-            return (fn_name + "@" + str(idx) + ": MIR opcode out of range 0..242: " + str(op))
+            return (fn_name + "@" + str(idx) + ": MIR opcode out of range 0..244: " + str(op))
         else:
             __xar_case_k = op
             if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 47) or al_equal(__xar_case_k, 180):
@@ -2023,7 +2023,7 @@ def xav_amir_nhr_scan_insts(insts: list[Any], idx: int, blk_start: int, imap, l2
         )
         if ((not numberp(op)) or
             (op < 0) or
-            (op > 242) or
+            (op > 244) or
             al_num_eq(op, 146) or
             al_num_eq(op, 147) or
             al_num_eq(op, 149) or
@@ -2034,6 +2034,8 @@ def xav_amir_nhr_scan_insts(insts: list[Any], idx: int, blk_start: int, imap, l2
             d1, tk1 = ((None, 0) if (al_num_eq(op, 53) or
     al_num_eq(op, 54) or
     al_num_eq(op, 55) or
+    al_num_eq(op, 243) or
+    al_num_eq(op, 244) or
     al_num_eq(op, 59) or
     al_num_eq(op, 177) or
     al_num_eq(op, 178)) else ((
@@ -3336,6 +3338,8 @@ def xav_amir_escape_src(ins: list[Any]) -> int:
         return xav_i2(ins)
     elif al_equal(__xar_case_k, 18):
         return xav_i1(ins)
+    elif al_equal(__xar_case_k, 243) or al_equal(__xar_case_k, 244):
+        return 0
     else:
         return -1
 
@@ -3652,6 +3656,17 @@ def xav_amir_implicit_mem_err(ins: list[Any], fpm: XaiFpMap) -> str:
             return "rep movs writes through a rip-relative label address in rdi"
         elif ((al_len(fpm) > 0) and (not al_num_eq((al_map_get_or(fpm, 37, 0) & 64), 0))):
             return "rep movs reads through a rip-relative label address in rsi"
+        else:
+            return ""
+    elif al_equal(__xar_case_k, 243) or al_equal(__xar_case_k, 244):
+        if (not al_num_eq((xav_fp_mask(fpm) & 128), 0)):
+            return "rep stos through a frame-derived rdi"
+        elif al_truthy(xav_tc_any_p(fpm, 128, 0)):
+            return "rep stos through a thread-context rdi"
+        elif ((al_len(fpm) > 0) and (not al_num_eq((al_map_get_or(fpm, 36, 0) & 128), 0))):
+            return "rep stos through a local code label or jump-table rdi"
+        elif ((al_len(fpm) > 0) and (not al_num_eq((al_map_get_or(fpm, 37, 0) & 128), 0))):
+            return "rep stos writes through a rip-relative label address in rdi"
         else:
             return ""
     elif al_equal(__xar_case_k, 53):

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 45 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 46 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_peep_branch_select/3, xa_be_a64_peep_al_isect/3, xa_be_a64_peep_const_isect/3, xa_be_a64_peep_al_has_key_p/2, xa_be_a64_peep_al_del_key_loop/3, xa_be_a64_peep_al_del_key/2, xa_be_a64_peep_kt_kill/2, xa_be_a64_peep_kt_set/4, xa_be_a64_peep_tag_keep_cs/2, xa_be_a64_peep_kt_bl/1, xa_be_a64_peep_regs1617_ue_loop/4, xa_be_a64_peep_reg_ue_p/3, xa_be_a64_peep_x16_ue_p/2, xa_be_a64_peep_x16_dead_tail_p/3, xa_be_a64_peep_eval_cmp_cc/3, xa_be_a64_peep_range_skip_b/2, xa_be_a64_peep_fold_range/6, xa_be_a64_peep_record_edge/10, xa_be_a64_peep_refine_bcond/4, xa_be_a64_peep_run_r6/15, xa_be_a64_peep_run_loop/16, xa_be_a64_peep_run/11, xa_be_a64_peep_gbit/1, xa_be_a64_str_pfx_loop/4, xa_be_a64_str_pfx_p/2, xa_be_a64_peep_aligned8_lbl_p/1, xa_be_a64_peep_noreturn_trap_p/1, xa_be_a64_peep_bl_use/4, xa_be_a64_peep_live_ud/4, xa_be_a64_peep_pure_dce_p/1, xa_be_a64_peep_retargetable_p/1, xa_be_a64_peep_split_blks/13]).
+-export([xa_be_a64_peep_branch_select/3, xa_be_a64_peep_al_isect/3, xa_be_a64_peep_const_isect/3, xa_be_a64_peep_al_has_key_p/2, xa_be_a64_peep_al_del_key_loop/3, xa_be_a64_peep_al_del_key/2, xa_be_a64_peep_kt_kill/2, xa_be_a64_peep_kt_set/4, xa_be_a64_peep_tag_keep_cs/2, xa_be_a64_peep_kt_bl/1, xa_be_a64_peep_regs1617_ue_loop/4, xa_be_a64_peep_reg_ue_p/3, xa_be_a64_peep_x16_ue_p/2, xa_be_a64_peep_x16_dead_tail_p/3, xa_be_a64_peep_eval_cmp_cc/3, xa_be_a64_peep_range_skip_b/2, xa_be_a64_peep_fold_range/6, xa_be_a64_peep_record_edge/10, xa_be_a64_peep_refine_bcond/4, xa_be_a64_peep_run_r6/15, xa_be_a64_peep_run_loop/16, xa_be_a64_peep_run/11, xa_be_a64_peep_gbit/1, xa_be_a64_str_pfx_loop/4, xa_be_a64_str_pfx_p/2, xa_be_a64_peep_aligned8_lbl_p/1, xa_be_a64_peep_noreturn_trap_p/1, xa_be_a64_peep_bl_use/4, xa_be_a64_peep_live_ud/4, xa_be_a64_peep_pure_dce_p/1, xa_be_a64_peep_retargetable_p/1, xa_be_a64_peep_split_blks_ex/14, xa_be_a64_peep_split_blks/13]).
 
 %% Test whether static data label `lbl` names an immutable startup-initialized `.data` constant safe to read speculatively.
 % local
@@ -4201,6 +4201,7 @@ xa_be_a64_peep_aligned8_lbl_p(Lbl) ->
                                     97 -> case N of
                                         13 -> (Lbl =:= "rt_actor_lock");
                                         16 -> (Lbl =:= "rt_actor_buckets");
+                                        18 -> (Lbl =:= "rt_arena_epoch_gen");
                                         _ -> nil
                                     end;
                                     99 -> case N of
@@ -4409,7 +4410,8 @@ xa_be_a64_peep_retargetable_p(Ins) ->
 
 %% Partition `ir` into basic blocks `(bid rev-insns buse bdef succ-lbls exit-live fallthrough-p)`,
 %% computing `buse`/`bdef` incrementally in one pass and tracking local `adr-lbl` (catch handlers) without a pre-scan.
-xa_be_a64_peep_split_blks(Xs, Bid, CurRev, CurNonlbl, SeenClr, Buse, Bdef, BlUse, TrapLive, CallUseM, HasLadr, LblM, Acc) ->
+%% When `raw-mv-p` is true, `(ret)` always preserves `x0..x7` (`536346879`) even if `(str-x 31 28 224)` ran earlier.
+xa_be_a64_peep_split_blks_ex(Xs, Bid, CurRev, CurNonlbl, SeenClr, Buse, Bdef, BlUse, TrapLive, CallUseM, RawMvP, HasLadr, LblM, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true ->
             Acc1 = case (CurRev =:= nil orelse CurRev =:= []) of
@@ -4426,7 +4428,7 @@ xa_be_a64_peep_split_blks(Xs, Bid, CurRev, CurNonlbl, SeenClr, Buse, Bdef, BlUse
                 case al_truthy(CurNonlbl) of
                     true ->
                         Nbid = al_wrap((Bid + 1)),
-                        xa_be_a64_peep_split_blks(
+                        xa_be_a64_peep_split_blks_ex(
                             R1,
                             Nbid,
                             [Ins],
@@ -4437,12 +4439,13 @@ xa_be_a64_peep_split_blks(Xs, Bid, CurRev, CurNonlbl, SeenClr, Buse, Bdef, BlUse
                             BlUse,
                             TrapLive,
                             CallUseM,
+                            RawMvP,
                             HasLadr,
                             al_put(LblM, L, Nbid),
                             al_cons([Bid, CurRev, Buse, Bdef, nil, 0, true], Acc)
                         );
                     false ->
-                        xa_be_a64_peep_split_blks(
+                        xa_be_a64_peep_split_blks_ex(
                             R1,
                             Bid,
                             al_cons(Ins, CurRev),
@@ -4453,12 +4456,13 @@ xa_be_a64_peep_split_blks(Xs, Bid, CurRev, CurNonlbl, SeenClr, Buse, Bdef, BlUse
                             BlUse,
                             TrapLive,
                             CallUseM,
+                            RawMvP,
                             HasLadr,
                             al_put(LblM, L, Bid),
                             Acc
                         )
                 end;
-                AlCase_1 when AlCase_1 =:= b; AlCase_1 =:= 'b-far' -> xa_be_a64_peep_split_blks(
+                AlCase_1 when AlCase_1 =:= b; AlCase_1 =:= 'b-far' -> xa_be_a64_peep_split_blks_ex(
                     R1,
                     al_wrap((Bid + 1)),
                     nil,
@@ -4469,6 +4473,7 @@ xa_be_a64_peep_split_blks(Xs, Bid, CurRev, CurNonlbl, SeenClr, Buse, Bdef, BlUse
                     BlUse,
                     TrapLive,
                     CallUseM,
+                    RawMvP,
                     HasLadr,
                     LblM,
                     al_cons([Bid, al_cons(Ins, CurRev), Buse, Bdef, [al_nth(1, Ins)], 0, nil], Acc)
@@ -4479,7 +4484,7 @@ xa_be_a64_peep_split_blks(Xs, Bid, CurRev, CurNonlbl, SeenClr, Buse, Bdef, BlUse
                     true -> al_nth(3, Ins);
                     false -> al_nth(2, Ins)
                 end,
-                xa_be_a64_peep_split_blks(
+                xa_be_a64_peep_split_blks_ex(
                     R1,
                     al_wrap((Bid + 1)),
                     nil,
@@ -4490,15 +4495,16 @@ xa_be_a64_peep_split_blks(Xs, Bid, CurRev, CurNonlbl, SeenClr, Buse, Bdef, BlUse
                     BlUse,
                     TrapLive,
                     CallUseM,
+                    RawMvP,
                     HasLadr,
                     LblM,
                     al_cons([Bid, al_cons(Ins, CurRev), Buse1, Bdef, [Tgt], 0, true], Acc)
                 );
-                ret -> Ex = case al_truthy(SeenClr) of
+                ret -> Ex = case (al_truthy(SeenClr) andalso (not al_truthy(RawMvP))) of
                     true -> 536346625;
                     false -> 536346879
                 end,
-                xa_be_a64_peep_split_blks(
+                xa_be_a64_peep_split_blks_ex(
                     R1,
                     al_wrap((Bid + 1)),
                     nil,
@@ -4509,11 +4515,12 @@ xa_be_a64_peep_split_blks(Xs, Bid, CurRev, CurNonlbl, SeenClr, Buse, Bdef, BlUse
                     BlUse,
                     TrapLive,
                     CallUseM,
+                    RawMvP,
                     HasLadr,
                     LblM,
                     al_cons([Bid, al_cons(Ins, CurRev), Buse, Bdef, nil, Ex, nil], Acc)
                 );
-                brk -> xa_be_a64_peep_split_blks(
+                brk -> xa_be_a64_peep_split_blks_ex(
                     R1,
                     al_wrap((Bid + 1)),
                     nil,
@@ -4524,13 +4531,14 @@ xa_be_a64_peep_split_blks(Xs, Bid, CurRev, CurNonlbl, SeenClr, Buse, Bdef, BlUse
                     BlUse,
                     TrapLive,
                     CallUseM,
+                    RawMvP,
                     HasLadr,
                     LblM,
                     al_cons([Bid, al_cons(Ins, CurRev), Buse, Bdef, nil, 0, nil], Acc)
                 );
                 br -> U = xa_be_a64_peep_gbit(al_nth(1, Ins)),
                 Buse1_1 = (Buse bor (U band (536870911 bxor Bdef))),
-                xa_be_a64_peep_split_blks(
+                xa_be_a64_peep_split_blks_ex(
                     R1,
                     al_wrap((Bid + 1)),
                     nil,
@@ -4541,6 +4549,7 @@ xa_be_a64_peep_split_blks(Xs, Bid, CurRev, CurNonlbl, SeenClr, Buse, Bdef, BlUse
                     BlUse,
                     TrapLive,
                     CallUseM,
+                    RawMvP,
                     HasLadr,
                     LblM,
                     al_cons([Bid, al_cons(Ins, CurRev), Buse1_1, Bdef, nil, 536870911, nil], Acc)
@@ -4570,7 +4579,7 @@ xa_be_a64_peep_split_blks(Xs, Bid, CurRev, CurNonlbl, SeenClr, Buse, Bdef, BlUse
                         false -> SeenClr
                     end
                 end,
-                xa_be_a64_peep_split_blks(
+                xa_be_a64_peep_split_blks_ex(
                     R1,
                     Bid,
                     al_cons(Ins, CurRev),
@@ -4581,12 +4590,32 @@ xa_be_a64_peep_split_blks(Xs, Bid, CurRev, CurNonlbl, SeenClr, Buse, Bdef, BlUse
                     BlUse,
                     TrapLive,
                     CallUseM,
+                    RawMvP,
                     Ladr1,
                     LblM,
                     Acc
                 )
             end
     end.
+
+%% Legacy single-ABI wrapper for `xa-be-a64-peep-split-blks-ex` (`raw-mv-p = nil`).
+xa_be_a64_peep_split_blks(Xs, Bid, CurRev, CurNonlbl, SeenClr, Buse, Bdef, BlUse, TrapLive, CallUseM, HasLadr, LblM, Acc) ->
+    xa_be_a64_peep_split_blks_ex(
+        Xs,
+        Bid,
+        CurRev,
+        CurNonlbl,
+        SeenClr,
+        Buse,
+        Bdef,
+        BlUse,
+        TrapLive,
+        CallUseM,
+        nil,
+        HasLadr,
+        LblM,
+        Acc
+    ).
 
 %% Alien semantics helpers
 

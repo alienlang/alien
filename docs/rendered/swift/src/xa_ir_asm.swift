@@ -645,6 +645,10 @@ func xaOpId(_ op: Any?) -> Int64 {
                 return 54
             } else if op == "rep-movsq" {
                 return 55
+            } else if op == "rep-stosb" {
+                return 243
+            } else if op == "rep-stosq" {
+                return 244
             } else if op == "rdtsc" {
                 return 68
             } else if op == "ror-ri32" {
@@ -3044,7 +3048,7 @@ func xaGcdMemop(_ ins: Any?) -> Any? {
 /// Register operand positions (excluding memory bases) of a known IR opcode, or 'unk for an opcode the pass does not model.
 func xaGcdRegpos(_ op: Any?) -> Any? {
     switch op {
-    case 0, 5, 6, 7, 8, 9, 20, 21, 46, 47, 48, 49, 50, 51, 191, 52, 53, 54, 55, 68, 75, 103, 104, 105, 142, 150, 186, 227, 228, 229, 230, 231, 232, 233, 234, 237:
+    case 0, 5, 6, 7, 8, 9, 20, 21, 46, 47, 48, 49, 50, 51, 191, 52, 53, 54, 55, 68, 75, 103, 104, 105, 142, 150, 186, 227, 228, 229, 230, 231, 232, 233, 234, 237, 243, 244:
         return nil
     case 1, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 77, 78, 189, 139, 163:
         return [1, 2]
@@ -4413,6 +4417,10 @@ private func xaGasInstHigh(_ op: Any?, _ ins: Any?) -> Any? {
         return xaGasXx("  sha1msg1 ", nth(1, ins), nth(2, ins))
     case 242:
         return xaGasXx("  sha1msg2 ", nth(1, ins), nth(2, ins))
+    case 243:
+        return "  rep stosb\n"
+    case 244:
+        return "  rep stosq\n"
     case 161:
         return xaGasXxx("  vfmadd231sd ", nth(1, ins), nth(2, ins), nth(3, ins))
     case 162:

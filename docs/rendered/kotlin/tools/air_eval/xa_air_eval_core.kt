@@ -3346,6 +3346,15 @@ fun xaireTcSlotInfo(name: String): XaaeAnyList {
         name == "arena-depth" -> {
             return listOf(65496L, null)
         }
+        name == "arena-epoch" -> {
+            return listOf(70112L, null)
+        }
+        name == "arena-epoch-gen" -> {
+            return listOf(70120L, null)
+        }
+        name == "arena-epochs" -> {
+            return listOf(72192L, null)
+        }
         name == "errbuf" -> {
             return listOf(65536L, null)
         }
@@ -3402,6 +3411,9 @@ fun xaireTcSlotQwords(name: String): Long {
         }
         name == "arena-stack" -> {
             return 256L
+        }
+        name == "arena-epochs" -> {
+            return 64L
         }
         name == "errbuf" -> {
             return 128L

@@ -278,6 +278,8 @@ func xaO2NoallocBuiltinP(hn any, args any, hasraw any) any {
 		return xaO2NoallocBuiltin1P(hn)
 	} else if alEqual(argc, 2) {
 		return xaO2NoallocBuiltin2P(hn, args, hasraw)
+	} else if (alEqual(argc, 5) && alEqual(hn, "u8-vec-eq-range")) {
+		return true
 	} else {
 		return alAnd(
 			alEqual(argc, 3),

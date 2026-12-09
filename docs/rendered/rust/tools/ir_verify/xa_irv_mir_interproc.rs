@@ -303,33 +303,41 @@ fn xav_amir_may_write_slot_p(ins: Vec<Val>, off: i64) -> bool {
                     if (op == 55) {
                         true
                     } else {
-                        if (op == 72) {
+                        if (op == 243) {
                             true
                         } else {
-                            if (op == 73) {
+                            if (op == 244) {
                                 true
                             } else {
-                                if (op == 74) {
+                                if (op == 72) {
                                     true
                                 } else {
-                                    if (!((xav_gpr_write_superset(ins) & 32) == 0)) {
+                                    if (op == 73) {
                                         true
                                     } else {
-                                        {
-                                            let (mk, b, d, w) = xav_amir_mem_info(ins);
-                                            (
-                                                (mk == 7) ||
-                                                (
-                                                    ((mk == 3) || ((mk == 4) || (mk == 5))) &&
+                                        if (op == 74) {
+                                            true
+                                        } else {
+                                            if (!((xav_gpr_write_superset(ins) & 32) == 0)) {
+                                                true
+                                            } else {
+                                                {
+                                                    let (mk, b, d, w) = xav_amir_mem_info(ins);
                                                     (
-                                                        (!(b == 5)) ||
+                                                        (mk == 7) ||
                                                         (
-                                                            (!al_truthy(&(fixnump(d)))) ||
-                                                            ((!al_truthy(&(fixnump(w)))) || ((d < al_wrap((off + 8))) && (off < al_wrap((d + w)))))
+                                                            ((mk == 3) || ((mk == 4) || (mk == 5))) &&
+                                                            (
+                                                                (!(b == 5)) ||
+                                                                (
+                                                                    (!al_truthy(&(fixnump(d)))) ||
+                                                                    ((!al_truthy(&(fixnump(w)))) || ((d < al_wrap((off + 8))) && (off < al_wrap((d + w)))))
+                                                                )
+                                                            )
                                                         )
                                                     )
-                                                )
-                                            )
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -423,6 +431,8 @@ fn xav_amir_trap_leaf_blk_p(imap: XaiInstVec, idx: i64, end: i64, saw_trap: bool
             (op == 53) ||
             (op == 54) ||
             (op == 55) ||
+            (op == 243) ||
+            (op == 244) ||
             (op == 148)) {
             None
         } else if ((op == 1) && ((xav_i2(ins) == 4) || (xav_i2(ins) == 5))) {
@@ -669,6 +679,8 @@ fn xav_amir_isr_slot_ok_p(imap: XaiInstVec, i: i64, n: i64, save_idx: i64, slot:
             (op == 53) ||
             (op == 54) ||
             (op == 55) ||
+            (op == 243) ||
+            (op == 244) ||
             (op == 59) ||
             (op == 60) ||
             (op == 103) ||
@@ -762,7 +774,14 @@ fn xav_amir_tsv_ins_ok_p(imap: XaiInstVec, i: i64, si: i64, off: i64, r: i64, lm
     let ins = al_at(imap, i);
     let op = head(ins);
     let n = imap.len();
-    if ((op == 53) || (op == 54) || (op == 55) || (op == 72) || (op == 73) || (op == 74)) {
+    if ((op == 53) ||
+        (op == 54) ||
+        (op == 55) ||
+        (op == 243) ||
+        (op == 244) ||
+        (op == 72) ||
+        (op == 73) ||
+        (op == 74)) {
         None
     } else if (ins == vec![1, 4, 5]) {
         if (al_wrap((i + 2)) < n) {
@@ -2426,6 +2445,8 @@ fn xav_env_x_read(ins: Vec<Val>, op: i64, s: Vec<Val>, ext: i64, rm: i64, wm: i6
             (op == 71) ||
             (op == 54) ||
             (op == 55) ||
+            (op == 243) ||
+            (op == 244) ||
             (!(xw == 0)))) {
         (s, xav_env_unbounded())
     } else if (mk >= 1) {
@@ -3950,6 +3971,8 @@ fn xav_amir_ipra_scan_insts(insts: Vec<Val>, idx: i64, blk_start: i64, imap: Val
         if ((op == 53) ||
             (op == 54) ||
             (op == 55) ||
+            (op == 243) ||
+            (op == 244) ||
             (op == 59) ||
             (op == 70) ||
             (op == 71) ||

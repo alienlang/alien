@@ -1567,7 +1567,7 @@ func xaTypBuiltinVec3Arg(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
         } else {
             return 1
         }
-    } else if (argc == 5 && hn == "u8-vec-copy") {
+    } else if (argc == 5 && xaStrIn(hn, "u8-vec-copy", "u8-vec-eq-range") != nil) {
         if (idx == 0 || idx == 2) {
             return "u8-vec"
         } else {

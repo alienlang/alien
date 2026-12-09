@@ -987,6 +987,24 @@ export function xaO2VlinSafeReadPush(hn: unknown, args: unknown, active: unknown
         true,
         cons([nth(1n, args), null, active, shad], cons([nth(2n, args), null, active, shad], rem))
       );
+    } else if ((al_equal(argc, 5n) && al_equal(hn, "u8-vec-eq-range"))) {
+      const a0 = head(args);
+      const a2 = nth(2n, args);
+      const o1 = [nth(1n, args), null, active, shad];
+      const o3 = [nth(3n, args), null, active, shad];
+      const o4 = [nth(4n, args), null, active, shad];
+      const base = cons(o1, cons(o3, cons(o4, rem)));
+      if (al_truthy(xaO2IsVarP(a0, active))) {
+        if (al_truthy(xaO2IsVarP(a2, active))) {
+          return cons(true, base);
+        } else {
+          return cons(true, cons([a2, null, active, shad], base));
+        }
+      } else if (al_truthy(xaO2IsVarP(a2, active))) {
+        return cons(true, cons([a0, null, active, shad], base));
+      } else {
+        return null;
+      }
     } else {
       return null;
     }
