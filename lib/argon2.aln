@@ -129,133 +129,10 @@
              (b64-dec-loop s (b64-dec128) 0 n (strbuf-new out-len))))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; 2. RFC 7693 BLAKE2b (split 32+32-bit exact u64 arithmetic, affine !i64-vec)
+  ;; 2. RFC 7693 BLAKE2b (native 64-bit constant-time `bytes-blake2b` builtin)
   ;; ---------------------------------------------------------------------------
 
-  ;; Low 32-bit halves of the 8 BLAKE2b / SHA-512 IV words.
-  (def- b2b-iv-lo () -> i64-vec
-    (i64-vec-from-list (list 4089235720 2227873595 4271175723 1595750129 2917565137 725511199 4215389547 327033209)))
-
-  ;; High 32-bit halves of the 8 BLAKE2b / SHA-512 IV words.
-  (def- b2b-iv-hi () -> i64-vec
-    (i64-vec-from-list (list 1779033703 3144134277 1013904242 2773480762 1359893119 2600822924 528734635 1541459225)))
-
-  ;; RFC 7693 10x16 message word schedule permutation table (rounds 10 and 11 repeat rows 0 and 1).
-  (def- b2b-sigma () -> i64-vec
-    (i64-vec-from-list
-      (list 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
-            14 10 4 8 9 15 13 6 1 12 0 2 11 7 5 3
-            11 8 12 0 5 2 15 13 10 14 3 6 7 1 9 4
-            7 9 3 1 13 12 11 14 2 6 5 10 4 0 15 8
-            9 0 5 7 2 4 10 15 14 1 11 12 6 8 3 13
-            2 12 6 10 0 11 8 3 4 13 7 5 15 14 1 9
-            12 5 1 15 14 13 4 10 0 7 6 3 9 2 8 11
-            13 11 7 14 12 1 3 9 5 0 15 4 8 6 2 10
-            6 15 14 9 11 3 0 8 12 2 13 7 1 4 10 5
-            10 2 8 4 7 6 1 5 15 11 9 14 3 12 13 0)))
-
-  ;; Initialize the 80-slot BLAKE2b scratch vector (0..7 h_lo, 8..15 h_hi, 16..31 v_lo, 32..47 v_hi, 48..79 m).
-  (def- b2b-init-loop ((st !i64-vec) (ivl i64-vec) (ivh i64-vec) (i i64)) -> !i64-vec
-    (if (fx= i 8)
-      st
-      (let* (((st !i64-vec) (put st i (at ivl i)))
-             ((st !i64-vec) (put st (fx+ i 8) (at ivh i))))
-        (b2b-init-loop st ivl ivh (fx+ i 1)))))
-
-  ;; Execute one BLAKE2b quarter-round G(a, b, c, d, x, y) in place on st[16..47] with message words at st[48..79].
-  (def- b2b-g ((st !i64-vec) (a i64) (b i64) (d i64) (e i64) (xi i64) (yi i64)) -> !i64-vec
-    (let* ((al (at st (fx+ 16 a))) (ah (at st (fx+ 32 a)))
-           (bl (at st (fx+ 16 b))) (bh (at st (fx+ 32 b)))
-           (cl (at st (fx+ 16 d))) (ch (at st (fx+ 32 d)))
-           (dl (at st (fx+ 16 e))) (dh (at st (fx+ 32 e)))
-           (xl (at st (fx+ 48 xi))) (xh (at st (fx+ 64 xi)))
-           (yl (at st (fx+ 48 yi))) (yh (at st (fx+ 64 yi)))
-           (s1 (fx+ (fx+ al bl) xl))
-           (ah (u32 (fx+ (fx+ ah bh) (fx+ xh (fxshr s1 32)))))
-           (al (u32 s1))
-           (tdl (fxxor dl al)) (tdh (fxxor dh ah))
-           (dl tdh) (dh tdl)
-           (s2 (fx+ cl dl))
-           (ch (u32 (fx+ (fx+ ch dh) (fxshr s2 32))))
-           (cl (u32 s2))
-           (tbl (fxxor bl cl)) (tbh (fxxor bh ch))
-           (bl (u32 (fxor (fxshr tbl 24) (fxshl tbh 8))))
-           (bh (u32 (fxor (fxshr tbh 24) (fxshl tbl 8))))
-           (s3 (fx+ (fx+ al bl) yl))
-           (ah (u32 (fx+ (fx+ ah bh) (fx+ yh (fxshr s3 32)))))
-           (al (u32 s3))
-           (tdl2 (fxxor dl al)) (tdh2 (fxxor dh ah))
-           (dl (u32 (fxor (fxshr tdl2 16) (fxshl tdh2 16))))
-           (dh (u32 (fxor (fxshr tdh2 16) (fxshl tdl2 16))))
-           (s4 (fx+ cl dl))
-           (ch (u32 (fx+ (fx+ ch dh) (fxshr s4 32))))
-           (cl (u32 s4))
-           (tbl2 (fxxor bl cl)) (tbh2 (fxxor bh ch))
-           (bl (u32 (fxor (fxshl tbl2 1) (fxshr tbh2 31))))
-           (bh (u32 (fxor (fxshl tbh2 1) (fxshr tbl2 31))))
-           ((st !i64-vec) (put st (fx+ 16 a) al)) ((st !i64-vec) (put st (fx+ 32 a) ah))
-           ((st !i64-vec) (put st (fx+ 16 b) bl)) ((st !i64-vec) (put st (fx+ 32 b) bh))
-           ((st !i64-vec) (put st (fx+ 16 d) cl)) ((st !i64-vec) (put st (fx+ 32 d) ch))
-           ((st !i64-vec) (put st (fx+ 16 e) dl)))
-      (put st (fx+ 32 e) dh)))
-
-  ;; Load 16 little-endian 64-bit message words from msg[off..off+128) into st[48..79].
-  (def- b2b-load-m ((st !i64-vec) (msg str) (off i64) (i i64)) -> !i64-vec
-    (if (fx= i 16)
-      st
-      (let* ((p (fx+ off (fxshl i 3)))
-             ((st !i64-vec) (put st (fx+ 48 i) (bytes-u32-at msg p)))
-             ((st !i64-vec) (put st (fx+ 64 i) (bytes-u32-at msg (fx+ p 4)))))
-        (b2b-load-m st msg off (fx+ i 1)))))
-
-  ;; Seed working state v[0..7] = h[0..7] and v[8..15] = IV[0..7] in st[16..47].
-  (def- b2b-seed-v ((st !i64-vec) (ivl i64-vec) (ivh i64-vec) (i i64)) -> !i64-vec
-    (if (fx= i 8)
-      st
-      (let* (((st !i64-vec) (put st (fx+ 16 i) (at st i)))
-             ((st !i64-vec) (put st (fx+ 32 i) (at st (fx+ 8 i))))
-             ((st !i64-vec) (put st (fx+ 24 i) (at ivl i)))
-             ((st !i64-vec) (put st (fx+ 40 i) (at ivh i))))
-        (b2b-seed-v st ivl ivh (fx+ i 1)))))
-
-  ;; Run the 12 BLAKE2b compression rounds on st[16..47].
-  (def- b2b-rounds ((st !i64-vec) (sig i64-vec) (r i64)) -> !i64-vec
-    (if (fx= r 12)
-      st
-      (let* ((row (fxshl (if (fx>= r 10) (fx- r 10) r) 4))
-             ((st !i64-vec) (b2b-g st 0 4 8 12 (at sig row) (at sig (fx+ row 1))))
-             ((st !i64-vec) (b2b-g st 1 5 9 13 (at sig (fx+ row 2)) (at sig (fx+ row 3))))
-             ((st !i64-vec) (b2b-g st 2 6 10 14 (at sig (fx+ row 4)) (at sig (fx+ row 5))))
-             ((st !i64-vec) (b2b-g st 3 7 11 15 (at sig (fx+ row 6)) (at sig (fx+ row 7))))
-             ((st !i64-vec) (b2b-g st 0 5 10 15 (at sig (fx+ row 8)) (at sig (fx+ row 9))))
-             ((st !i64-vec) (b2b-g st 1 6 11 12 (at sig (fx+ row 10)) (at sig (fx+ row 11))))
-             ((st !i64-vec) (b2b-g st 2 7 8 13 (at sig (fx+ row 12)) (at sig (fx+ row 13))))
-             ((st !i64-vec) (b2b-g st 3 4 9 14 (at sig (fx+ row 14)) (at sig (fx+ row 15)))))
-        (b2b-rounds st sig (fx+ r 1)))))
-
-  ;; Fold compressed v[0..15] back into chaining state h[0..7] in st[0..15].
-  (def- b2b-fold-h ((st !i64-vec) (i i64)) -> !i64-vec
-    (if (fx= i 8)
-      st
-      (let* ((nl (fxxor (at st i) (fxxor (at st (fx+ 16 i)) (at st (fx+ 24 i)))))
-             (nh (fxxor (at st (fx+ 8 i)) (fxxor (at st (fx+ 32 i)) (at st (fx+ 40 i)))))
-             ((st !i64-vec) (put st i nl))
-             ((st !i64-vec) (put st (fx+ 8 i) nh)))
-        (b2b-fold-h st (fx+ i 1)))))
-
-  ;; Compress one 128-byte block from msg[off..off+128) with cumulative byte counter t-bytes and last-block flag.
-  (def- b2b-compress ((st !i64-vec) (ivl i64-vec) (ivh i64-vec) (sig i64-vec)
-                      (msg str) (off i64) (t-bytes i64) (last bool)) -> !i64-vec
-    (let* (((st !i64-vec) (b2b-load-m st msg off 0))
-           ((st !i64-vec) (b2b-seed-v st ivl ivh 0))
-           ((st !i64-vec) (put st 28 (fxxor (at st 28) (u32 t-bytes))))
-           ((st !i64-vec) (put st 44 (fxxor (at st 44) (u32 (fxshr t-bytes 32)))))
-           ((st !i64-vec) (if last (put st 30 (fxxor (at st 30) 4294967295)) st))
-           ((st !i64-vec) (if last (put st 46 (fxxor (at st 46) 4294967295)) st))
-           ((st !i64-vec) (b2b-rounds st sig 0)))
-      (b2b-fold-h st 0)))
-
-  ;; Build a zero-padded 128-byte block from s[off..end).
+  ;; Build a zero-padded 128-byte block from s[off..end) for RFC 2104 HMAC-BLAKE2b-512 key padding.
   (def- pad-block-128 ((s str) (off i64) (end i64)) -> str
     (let* ((rem (fx- end off))
            ((sb !strbuf) (strbuf-push-slice! (strbuf-new 128) s off end)))
@@ -268,55 +145,12 @@
       ((fx>= rem 8) (pad-zeros-loop (strbuf-push-u64! sb 0) (fx- rem 8)))
       (t (pad-zeros-loop (strbuf-push-byte! sb 0) (fx- rem 1)))))
 
-  ;; Stream all full non-final 128-byte blocks of msg, then compress the final padded block.
-  (def- b2b-stream-loop ((st !i64-vec) (ivl i64-vec) (ivh i64-vec) (sig i64-vec)
-                         (msg str) (off i64) (n i64) (base-t i64)) -> !i64-vec
-    (if (fx> (fx- n off) 128)
-      (let* ((nt (fx+ base-t (fx+ off 128)))
-             ((st !i64-vec) (b2b-compress st ivl ivh sig msg off nt nil)))
-        (b2b-stream-loop st ivl ivh sig msg (fx+ off 128) n base-t))
-      (let ((blk (if (fx= (fx- n off) 128) msg (pad-block-128 msg off n)))
-            (boff (if (fx= (fx- n off) 128) off 0)))
-        (b2b-compress st ivl ivh sig blk boff (fx+ base-t n) t))))
-
-  ;; Serialize h[0..7] from st into a 64-byte little-endian string and truncate to out-len bytes.
-  (def- b2b-emit-out ((st i64-vec) (i i64) (sb !strbuf) (out-len i64)) -> str
-    (if (fx= i 8)
-      (sub (strbuf-to-str sb) 0 out-len)
-      (let* (((sb1 !strbuf) (strbuf-push-u32! sb (at st i)))
-             ((sb2 !strbuf) (strbuf-push-u32! sb1 (at st (fx+ 8 i)))))
-        (b2b-emit-out st (fx+ i 1) sb2 out-len))))
-
-  ;; Core RFC 7693 BLAKE2b implementation over validated key (0..64 B), msg, and out-len (1..64 B).
-  (def- b2b-raw ((key str) (msg str) (out-len i64)) -> str
-    (let* ((ivl (b2b-iv-lo))
-           (ivh (b2b-iv-hi))
-           (sig (b2b-sigma))
-           (kl (len key))
-           (ml (len msg))
-           (p0 (fxor (fxor 16842752 (fxshl kl 8)) out-len))
-           ((st !i64-vec) (b2b-init-loop (i64-vec-make 80 0) ivl ivh 0))
-           ((st !i64-vec) (put st 0 (fxxor (at st 0) p0))))
-      (cond
-        ((and (fx> kl 0) (fx= ml 0))
-         (let* ((kblk (pad-block-128 key 0 kl))
-                ((st !i64-vec) (b2b-compress st ivl ivh sig kblk 0 128 t)))
-           (b2b-emit-out st 0 (strbuf-new 64) out-len)))
-        ((fx> kl 0)
-         (let* ((kblk (pad-block-128 key 0 kl))
-                ((st !i64-vec) (b2b-compress st ivl ivh sig kblk 0 128 nil))
-                ((st !i64-vec) (b2b-stream-loop st ivl ivh sig msg 0 ml 128)))
-           (b2b-emit-out st 0 (strbuf-new 64) out-len)))
-        (t
-         (let (((st !i64-vec) (b2b-stream-loop st ivl ivh sig msg 0 ml 0)))
-           (b2b-emit-out st 0 (strbuf-new 64) out-len))))))
-
   ;; Compute an RFC 7693 keyed BLAKE2b digest of out-len bytes (1..64) with key length 0..64.
   (def blake2b-keyed ((key str) (msg str) (out-len i64)) -> (res/Result str str)
     (cond
       ((or (fx< out-len 1) (fx> out-len 64)) (res/Err "argon2: blake2b out-len must be in 1..64"))
       ((fx> (len key) 64) (res/Err "argon2: blake2b key exceeds 64 bytes"))
-      (t (res/Ok (b2b-raw key msg out-len)))))
+      (t (res/Ok (bytes-blake2b msg out-len key)))))
 
   ;; Compute an RFC 7693 unkeyed BLAKE2b digest of out-len bytes (1..64).
   (def blake2b ((msg str) (out-len i64)) -> (res/Result str str)
@@ -324,7 +158,7 @@
 
   ;; Compute an unkeyed 64-byte BLAKE2b-512 digest directly.
   (def blake2b-512 ((msg str)) -> str
-    (b2b-raw "" msg 64))
+    (bytes-blake2b msg 64 ""))
 
   ;; XOR every byte of a 128-byte key block with pad-byte into sb.
   (def- xor-pad128 ((kblk str) (pad-byte i64) (i i64) (sb !strbuf)) -> str
@@ -441,7 +275,7 @@
   ;; Iteratively generate r 32-byte blocks and a final 33..64 byte block for RFC 9106 H'(T, X).
   (def- h-prime-loop ((v str) (rem-blocks i64) (last-len i64) (sb !strbuf)) -> str
     (if (fx= rem-blocks 0)
-      (strbuf-to-str (strbuf-push-str! sb (b2b-raw "" v last-len)))
+      (strbuf-to-str (strbuf-push-str! sb (bytes-blake2b v last-len "")))
       (let ((nv (blake2b-512 v)))
         (h-prime-loop nv (fx- rem-blocks 1) last-len (strbuf-push-slice! sb nv 0 32)))))
 
@@ -449,7 +283,7 @@
   (def- h-prime ((out-len i64) (msg str)) -> str
     (let ((prefixed (cat (bytes-u32 out-len) msg)))
       (if (fx<= out-len 64)
-        (b2b-raw "" prefixed out-len)
+        (bytes-blake2b prefixed out-len "")
         (let* ((r (fx- (fx/ (fx+ out-len 31) 32) 2))
                (last-len (fx- out-len (fx* 32 r)))
                (v1 (blake2b-512 prefixed))
