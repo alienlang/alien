@@ -2436,6 +2436,7 @@ def xrt_mt_ml_jobs(cfg):
         xrt_cmd_job("p10-mt-apple-android-ml", "", xrt_aln_script(repo, "tests/multi_target/p10_mt_apple_android_ml_test.aln", None), env, wd, 300),
         xrt_cmd_job("p11-mt-gpu-fp16-wasm", "", xrt_aln_script(repo, "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln", None), env, wd, 300),
         xrt_cmd_job("p12-wasm32-opt-w2", "", xrt_aln_script(repo, "tests/multi_target/p12_wasm32_opt_w2_test.aln", None), env, wd, 120),
+        xrt_cmd_job("wasm32-rt-diet", "", xrt_aln_script(repo, "tests/multi_target/wasm32_rt_diet_test.aln", None), env, wd, 180),
         xrt_cmd_job("wasm32-serial-par-r6", "", xrt_aln_script(repo, "tests/multi_target/wasm32_serial_par_r6_test.aln", None), env, wd, 180),
         xrt_cmd_job("r2-r3-crc32-adler32", "", xrt_aln_script(repo, "tests/multi_target/r2_r3_crc32_adler32_test.aln", None), env, wd, 180),
         xrt_cmd_job("w13a-csp-targets", "", xrt_aln_script(repo, "tests/multi_target/w13a_csp_targets_test.aln", None), env, wd, 300),
