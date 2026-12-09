@@ -606,7 +606,7 @@ func xavAmirJtblBoundsErr(ins []any, st XaiAmirSt, tlbl string, span int64, fnNa
 // Non-prefix runtime lowering/ABI helpers explicitly emitted by AIR/x86-64 lowering for unprivileged user MIR.
 // Dispatches on byte 3 after confirming the "rt_" prefix for O(1) lookup with zero list allocation. Excludes the
 // raw-pointer runtime-internal helpers (rt_call_clo_vec, rt_big_cmp_abs, rt_cstr_to_num, rt_crc32c_hw, rt_el_core,
-// rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
+// rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_sha1_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
 // local
 func xavAmirRtCoreAllowP(lbl string) bool {
 	if (alLen(lbl) < 6) {
@@ -1198,6 +1198,10 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			return 2
 		} else if alEqual(nm, "rt_b_at") {
 			return 2
+		} else if alEqual(nm, "rt_b_adler32_combine") {
+			return 3
+		} else if alEqual(nm, "rt_b_adler32_update") {
+			return 4
 		} else {
 			return -1
 		}
@@ -1213,6 +1217,7 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_bytes_sha512") ||
 			alEqual(nm, "rt_b_bytes_sha384") ||
 			alEqual(nm, "rt_b_bytes_sha1") ||
+			alEqual(nm, "rt_b_bytes_hmac_sha256_init") ||
 			alEqual(nm, "rt_b_bytes_keccak_f1600_4x")) {
 			return 1
 		} else if (alEqual(nm, "rt_b_bytes_u32_at") ||
@@ -1230,7 +1235,8 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_bytes_scan_atom") ||
 			alEqual(nm, "rt_b_bytes_find_html_special") ||
 			alEqual(nm, "rt_b_bytes_aes128_ecb_block") ||
-			alEqual(nm, "rt_b_bytes_hmac_sha1")) {
+			alEqual(nm, "rt_b_bytes_hmac_sha1") ||
+			alEqual(nm, "rt_b_bytes_hmac_sha256_mac")) {
 			return 2
 		} else if (alEqual(nm, "rt_b_bytes_patch_u32") ||
 			alEqual(nm, "rt_b_bytes_write_file") ||
@@ -1283,7 +1289,10 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_cdar") ||
 			alEqual(nm, "rt_b_char_code")) {
 			return 1
-		} else if (alEqual(nm, "rt_b_crc32c_str") || alEqual(nm, "rt_b_crc32c_u8_vec")) {
+		} else if (alEqual(nm, "rt_b_crc32c_str") ||
+			alEqual(nm, "rt_b_crc32c_u8_vec") ||
+			alEqual(nm, "rt_b_crc32_ieee_str") ||
+			alEqual(nm, "rt_b_crc32_ieee_u8_vec")) {
 			return 4
 		} else {
 			return -1
@@ -2087,7 +2096,8 @@ func xavAmirRtArity(tgt string) int64 {
 		alEqual(tgt, "rt_str_range_to_str") ||
 		alEqual(tgt, "rt_str_range_to_sym") ||
 		alEqual(tgt, "rt_crc32c_hw") ||
-		alEqual(tgt, "rt_sha256_blocks_shani")) {
+		alEqual(tgt, "rt_sha256_blocks_shani") ||
+		alEqual(tgt, "rt_sha1_blocks_shani")) {
 		return 3
 	} else if (alEqual(tgt, "rt_map_get_str_range") ||
 		alEqual(tgt, "rt_str_range_eq") ||

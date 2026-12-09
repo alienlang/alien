@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 227 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 228 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -541,6 +541,7 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
 [[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_keccak(XaiCfgMap c, std::string name, std::vector<AlVal> args, std::string site, std::string where);
 [[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_hmac(XaiCfgMap c, std::string name, std::vector<AlVal> args, std::string site, std::string where);
 [[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_blake2b(XaiCfgMap c, std::string name, std::vector<AlVal> args, std::string site, std::string where);
+[[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_aead(XaiCfgMap c, std::string kind, std::string name, std::vector<AlVal> args, std::string site, std::string where);
 [[nodiscard]] AlVal xct_hash_ln(std::string name, auto a3);
 [[nodiscard]] int64_t xct_last_colon(std::string s, int64_t i);
 [[nodiscard]] AlVal xct_parse_idx_list(std::string s, int64_t i, int64_t acc, bool have, std::vector<AlVal> out, XctAmap ovr);
@@ -2100,14 +2101,31 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
     al_equal(name, "rt_b_bytes_sha512") ||
     al_equal(name, "rt_b_bytes_sha384") ||
     al_equal(name, "rt_b_bytes_sha1") ||
+    al_equal(name, "rt_b_bytes_hmac_sha256_init") ||
     al_equal(name, "rt_b_sha256") ||
     al_equal(name, "rt_b_bytes_keccak_f1600_4x") ||
     al_equal(name, "rt_b_bytes_keccak_xof4x")) {
     return "keccak";
-  } else if (al_equal(name, "rt_b_hmac_sha256") || al_equal(name, "rt_b_bytes_hmac_sha1")) {
+  } else if (al_equal(name, "rt_b_hmac_sha256") ||
+    al_equal(name, "rt_b_bytes_hmac_sha1") ||
+    al_equal(name, "rt_b_bytes_hmac_sha256_mac")) {
     return "hmac";
   } else if (al_equal(name, "rt_b_bytes_blake2b") || al_equal(name, "rt_b_bytes_blake2b_param")) {
     return "blake2b";
+  } else if (al_equal(name, "rt_b_bytes_aes128_ecb_block")) {
+    return "aead-ecb";
+  } else if (al_equal(name, "rt_b_bytes_aes128_gcm_seal") ||
+    al_equal(name, "rt_b_bytes_aes256_gcm_seal") ||
+    al_equal(name, "rt_b_bytes_aes128_gcm_seal_iv") ||
+    al_equal(name, "rt_b_bytes_aes256_gcm_seal_iv") ||
+    al_equal(name, "rt_b_bytes_chacha20_poly1305_seal")) {
+    return "aead-seal";
+  } else if (al_equal(name, "rt_b_bytes_aes128_gcm_open") ||
+    al_equal(name, "rt_b_bytes_aes256_gcm_open") ||
+    al_equal(name, "rt_b_bytes_aes128_gcm_open_iv") ||
+    al_equal(name, "rt_b_bytes_aes256_gcm_open_iv") ||
+    al_equal(name, "rt_b_bytes_chacha20_poly1305_open")) {
+    return "aead-open";
   } else if (al_equal(name, "rt_b_strbuf_new")) {
     return "sbnew";
   } else if (al_equal(name, "rt_alloc")) {
@@ -2229,6 +2247,8 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
     return xct_rt_hmac(c, name, args, site, where);
   } else if (al_equal(kind, "blake2b")) {
     return xct_rt_blake2b(c, name, args, site, where);
+  } else if (al_equal(kind, "aead-ecb") || al_equal(kind, "aead-seal") || al_equal(kind, "aead-open")) {
+    return xct_rt_aead(c, kind, name, args, site, where);
   } else if (al_equal(kind, "strcopy")) {
     return xct_rt_strcopy(c, name, args, site, where);
   } else if (al_equal(kind, "vmake")) {
@@ -2563,6 +2583,7 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
       al_equal(name, "rt_b_sha256") ||
       al_equal(name, "rt_b_bytes_sha384") ||
       al_equal(name, "rt_b_bytes_sha1") ||
+      al_equal(name, "rt_b_bytes_hmac_sha256_init") ||
       al_equal(name, "rt_b_bytes_keccak_f1600_4x")) {
       return int64_t{1};
     } else if (al_equal(name, "rt_b_bytes_keccak_absorb")) {
@@ -2608,9 +2629,9 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
   ), xct_with_ln(xct_ptr_av(site, "str"), xct_hash_ln(name, xct_arg(args, int64_t{3}))));
 }
 
-/// CT summary of `hmac-sha256` (`rt_b_hmac_sha256`) and `bytes-hmac-sha1` (`rt_b_bytes_hmac_sha1`): both string
-/// pointers and lengths must be public (they select the key-preparation path and fix the block count and padding); the
-/// hash compression is data-independent, so key and message content join into the fixed-size digest (32 or 20 bytes).
+/// CT summary of `hmac-sha256`, `bytes-hmac-sha1` and `bytes-hmac-sha256-mac`: both string pointers and lengths must
+/// be public (they select the key/state path and fix the block count and padding); the hash compression is
+/// data-independent, so key/midstate and message content join into the fixed-size digest (32 or 20 bytes).
 [[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_hmac(XaiCfgMap c, std::string name, std::vector<AlVal> args, std::string site, std::string where) {
   const auto k = xct_base_ids(xct_arg(args, int64_t{0}));
   const auto m = xct_base_ids(xct_arg(args, int64_t{1}));
@@ -2693,10 +2714,90 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
   ), xct_with_ln(xct_ptr_av(site, "str"), ln));
 }
 
+/// CT summary of the AEAD and AES-ECB builtins (`bytes-aes128-ecb-block`, `bytes-aes{128,256}-gcm-{seal,open}{,-iv}`,
+/// `bytes-chacha20-poly1305-{seal,open}`): all input string pointers and lengths must be public (they determine key/IV
+/// length checks, GHASH/CTR/Poly1305 block counts and allocation sizes); all byte processing is constant-time, so input
+/// content taints join into the fresh result string. `open` returns `str | nil` (declassified auth verdict, unknown tag
+/// bits so callers may branch on `(null pt)` while the plaintext bytes remain secret-tainted).
+[[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_aead(XaiCfgMap c, std::string kind, std::string name, std::vector<AlVal> args, std::string site, std::string where) {
+  const auto ecb = al_equal(kind, "aead-ecb");
+  const auto opn = al_equal(kind, "aead-open");
+  const auto a0 = xct_arg(args, int64_t{0});
+  const auto a1 = xct_arg(args, int64_t{1});
+  const auto a2 = al_if(al_truthy(ecb), [&]() { return nullptr; }, [&]() { return xct_arg(args, int64_t{2}); });
+  const auto a3 = al_if(al_truthy(ecb), [&]() { return nullptr; }, [&]() { return xct_arg(args, int64_t{3}); });
+  const auto c1 = xct_need_pub(
+    xct_need_pub(c, a0, al_cat("key pointer passed to ", name), where),
+    a1,
+    al_cat((al_truthy(ecb) ? "block" : "nonce/iv"), " pointer passed to ", name),
+    where
+  );
+  const auto c2 = [&]() -> AlVal {
+    if (al_truthy(ecb)) {
+      return c1;
+    } else {
+      return xct_need_pub(
+        xct_need_pub(c1, a2, al_cat("aad pointer passed to ", name), where),
+        a3,
+        al_cat((al_truthy(opn) ? "ciphertext" : "plaintext"), " pointer passed to ", name),
+        where
+      );
+    }
+  }();
+  const auto ids0 = al_append(xct_base_ids(a0), xct_base_ids(a1));
+  const auto ids = al_if(al_truthy(ecb), [&]() { return ids0; }, [&]() { return al_append(ids0, al_append(xct_base_ids(a2), xct_base_ids(a3))); });
+  const auto ln = [&]() -> AlVal {
+    if (al_truthy(ecb)) {
+      return al_put(AlMap{}, int64_t{16}, true);
+    } else if ((!al_truthy(opn)) && (!al_is_null(xct_ln(a3)))) {
+      return xav_list_fold(
+        [=](auto m, int64_t n) -> AlVal {
+          return al_put(m, al_fx_add(n, int64_t{16}), true);
+        },
+        AlMap{},
+        al_map_keys(xct_ln(a3))
+      );
+    } else {
+      return nullptr;
+    }
+  }();
+  const auto [ms, mfx] = xct_rg_read_meta(c2, ids);
+  const auto [cs, cfx] = xct_rg_read_loop(c2, ids, int64_t{16}, nullptr, true);
+  const auto c3 = xct_rg_put(
+    al_if(al_truthy(ms), [&]() { return xct_viol(c2, al_cat(where, ": secret string length passed to ", name)); }, [&]() { return c2; }),
+    site,
+    nullptr,
+    cs,
+    nullptr,
+    "str"
+  );
+  const auto ret = [&]() -> AlVal {
+    if (al_truthy(opn)) {
+      return xct_with_po(
+        xct_mk(
+          nullptr,
+          int64_t{0},
+          int64_t{0},
+          nullptr,
+          nullptr,
+          al_put(AlMap{}, site, true),
+          nullptr
+        ),
+        int64_t{2}
+      );
+    } else {
+      return xct_with_ln(xct_ptr_av(site, "str"), ln);
+    }
+  }();
+  return std::make_tuple(c3, ret);
+}
+
 /// Length set of a SHA-1, SHA-2 or sponge digest: 64, 48, 32 or 20 bytes, or the sponge's known positive output length (else nil).
 [[nodiscard]] AlVal xct_hash_ln(std::string name, auto a3) {
   if (al_equal(name, "rt_b_bytes_sha1")) {
     return al_put(AlMap{}, int64_t{20}, true);
+  } else if (al_equal(name, "rt_b_bytes_hmac_sha256_init")) {
+    return al_put(AlMap{}, int64_t{64}, true);
   } else if (al_equal(name, "rt_b_sha256")) {
     return al_put(AlMap{}, int64_t{32}, true);
   } else if (al_equal(name, "rt_b_bytes_sha512")) {

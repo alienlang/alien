@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 247 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 248 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -548,6 +548,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_enc_pfx_0f38_xx_raw(auto pfx, auto opc3, auto xdst, auto xsrc, auto acc);
 [[nodiscard]] AlVal xa_enc_pfx_0f3a_xxi_raw(auto pfx, auto opc3, auto xdst, auto xsrc, auto imm8, auto acc);
 [[nodiscard]] AlVal xa_enc_0f38_xx_raw(auto opc3, auto xdst, auto xsrc, auto acc);
+[[nodiscard]] AlVal xa_enc_0f3a_xxi_raw(auto opc3, auto xdst, auto xsrc, auto imm8, auto acc);
 [[nodiscard]] AlVal xa_enc_0f_xx_raw(auto opc2, auto xdst, auto xsrc, auto acc);
 [[nodiscard]] AlVal xa_enc_pmovmskb_raw(auto gpr, auto xsrc, auto acc);
 [[nodiscard]] AlVal xa_enc_cvttsd2si_raw(auto gpr, auto xmm, auto acc);
@@ -1127,6 +1128,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       case int64_t{206}:
       case int64_t{208}:
       case int64_t{209}:
+      case int64_t{240}:
+      case int64_t{241}:
+      case int64_t{242}:
       {
         if ((al_nth(int64_t{1}, ins) >= int64_t{8}) || (al_nth(int64_t{2}, ins) >= int64_t{8})) {
           return int64_t{5};
@@ -1185,6 +1189,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       }
       case int64_t{155}:
       case int64_t{156}:
+      case int64_t{239}:
       {
         if ((al_nth(int64_t{1}, ins) >= int64_t{8}) || (al_nth(int64_t{2}, ins) >= int64_t{8})) {
           return int64_t{6};
@@ -2711,6 +2716,28 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       {
         return xa_enc_0f38_xx_raw(int64_t{205}, al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins), acc);
       }
+      case int64_t{239}:
+      {
+        return xa_enc_0f3a_xxi_raw(
+          int64_t{204},
+          al_nth(int64_t{1}, ins),
+          al_nth(int64_t{2}, ins),
+          al_nth(int64_t{3}, ins),
+          acc
+        );
+      }
+      case int64_t{240}:
+      {
+        return xa_enc_0f38_xx_raw(int64_t{200}, al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins), acc);
+      }
+      case int64_t{241}:
+      {
+        return xa_enc_0f38_xx_raw(int64_t{201}, al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins), acc);
+      }
+      case int64_t{242}:
+      {
+        return xa_enc_0f38_xx_raw(int64_t{202}, al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins), acc);
+      }
       case int64_t{161}:
       {
         return xa_enc_vex_rrr_pp_raw(
@@ -3646,7 +3673,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Encode unprefixed 3-byte 0x0F 0x38 XMM-to-XMM SHA-NI ops ([REX] 0x0F 0x38 opc3 ModRM: sha256rnds2/msg1/msg2).
+/// Encode unprefixed 3-byte 0x0F 0x38 XMM-to-XMM SHA-NI ops ([REX] 0x0F 0x38 opc3 ModRM: sha1nexte/msg1/msg2, sha256rnds2/msg1/msg2).
 [[nodiscard]] AlVal xa_enc_0f38_xx_raw(auto opc3, auto xdst, auto xsrc, auto acc) {
   const auto d = xa_chk_reg16(xdst, "0f38-xx");
   const auto s = xa_chk_reg16(xsrc, "0f38-xx");
@@ -3657,6 +3684,28 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     return al_cons(xa_pk5(xa_rex(int64_t{0}, dhi, int64_t{0}, shi), int64_t{15}, int64_t{56}, opc3, mrm), acc);
   } else {
     return al_cons(xa_pk4(int64_t{15}, int64_t{56}, opc3, mrm), acc);
+  }
+}
+
+/// Encode unprefixed 3-byte 0x0F 0x3A XMM-to-XMM immediate SHA-NI ops ([REX] 0x0F 0x3A opc3 ModRM imm8: sha1rnds4).
+[[nodiscard]] AlVal xa_enc_0f3a_xxi_raw(auto opc3, auto xdst, auto xsrc, auto imm8, auto acc) {
+  const auto d = xa_chk_reg16(xdst, "0f3a-xxi");
+  const auto s = xa_chk_reg16(xsrc, "0f3a-xxi");
+  const auto ib = xa_chk_u8(imm8, "0f3a-xxi");
+  const auto dhi = xa_reg_hi(d);
+  const auto shi = xa_reg_hi(s);
+  const auto mrm = xa_modrm(int64_t{3}, xa_reg_lo(d), xa_reg_lo(s));
+  if ((dhi == int64_t{1}) || (shi == int64_t{1})) {
+    return al_cons(xa_pk6(
+      xa_rex(int64_t{0}, dhi, int64_t{0}, shi),
+      int64_t{15},
+      int64_t{58},
+      opc3,
+      mrm,
+      ib
+    ), acc);
+  } else {
+    return al_cons(xa_pk5(int64_t{15}, int64_t{58}, opc3, mrm, ib), acc);
   }
 }
 

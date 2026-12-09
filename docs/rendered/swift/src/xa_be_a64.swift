@@ -1493,6 +1493,18 @@ private func xaBeA64InstWordG3(_ op: Any?, _ a1: Any?, _ a2: Any?, _ a3: Any?, _
         return xaBeA64Dproc2Word(2596297728, a1, a2, a3)
     case "v-rev32":
         return xaBeA64Dproc2Word(1847592960, a1, a2, 0)
+    case "v-sha1c":
+        return xaBeA64Dproc2Word(1577058304, a1, a2, a3)
+    case "v-sha1p":
+        return xaBeA64Dproc2Word(1577062400, a1, a2, a3)
+    case "v-sha1m":
+        return xaBeA64Dproc2Word(1577066496, a1, a2, a3)
+    case "v-sha1su0":
+        return xaBeA64Dproc2Word(1577070592, a1, a2, a3)
+    case "v-sha1h":
+        return xaBeA64Dproc2Word(1579681792, a1, a2, 0)
+    case "v-sha1su1":
+        return xaBeA64Dproc2Word(1579685888, a1, a2, 0)
     case "v-sha256h":
         return xaBeA64Dproc2Word(1577074688, a1, a2, a3)
     case "v-sha256h2":

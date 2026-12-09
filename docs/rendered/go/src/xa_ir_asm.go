@@ -554,6 +554,14 @@ func xaOpIdS(op string) int64 {
 		return 159
 	} else if alEqual(op, "sha256msg2-xx") {
 		return 160
+	} else if alEqual(op, "sha1rnds4-xxi") {
+		return 239
+	} else if alEqual(op, "sha1nexte-xx") {
+		return 240
+	} else if alEqual(op, "sha1msg1-xx") {
+		return 241
+	} else if alEqual(op, "sha1msg2-xx") {
+		return 242
 	} else if alEqual(op, "shufps-xxi") {
 		return 221
 	} else {
@@ -3413,7 +3421,7 @@ func xaGcdRegpos(op any) any {
 		return []any{2, 3}
 	case 76, 145:
 		return []any{2, 3}
-	case 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 94, 95, 96, 97, 98, 99, 100, 101, 102, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 179, 180, 181, 184, 185, 192, 193, 194, 195, 198, 199, 200, 201, 202, 203, 204, 205, 206, 208, 209, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226:
+	case 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 94, 95, 96, 97, 98, 99, 100, 101, 102, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 179, 180, 181, 184, 185, 192, 193, 194, 195, 198, 199, 200, 201, 202, 203, 204, 205, 206, 208, 209, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 239, 240, 241, 242:
 		return nil
 	default:
 		return alSym("unk")
@@ -4934,6 +4942,20 @@ func xaGasInstHigh(op any, ins any) any {
 		return xaGasXx("  sha256msg1 ", nth(1, ins), nth(2, ins))
 	case 160:
 		return xaGasXx("  sha256msg2 ", nth(1, ins), nth(2, ins))
+	case 239:
+		return xaCat5(
+			"  sha1rnds4 ",
+			xaXmmName(nth(1, ins)),
+			", ",
+			xaXmmName(nth(2, ins)),
+			xaCat3(", ", alStr(nth(3, ins)), "\n"),
+		)
+	case 240:
+		return xaGasXx("  sha1nexte ", nth(1, ins), nth(2, ins))
+	case 241:
+		return xaGasXx("  sha1msg1 ", nth(1, ins), nth(2, ins))
+	case 242:
+		return xaGasXx("  sha1msg2 ", nth(1, ins), nth(2, ins))
 	case 161:
 		return xaGasXxx("  vfmadd231sd ", nth(1, ins), nth(2, ins), nth(3, ins))
 	case 162:

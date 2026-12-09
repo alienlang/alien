@@ -302,8 +302,14 @@ export function xclA64Dpr2(w: bigint, rd: bigint, rn: bigint, rm: bigint): unkno
     const o = xclAb(w, 10n, 6n);
     if (((o === 2n) || (o === 3n))) {
       return xclBad(4n, ((o === 2n) ? "udiv (variable-latency divide)" : "sdiv (variable-latency divide)"));
-    } else if ((((o >= 8n) && (o <= 11n)) || ((o >= 16n) && (o <= 23n)))) {
-      return xclA4(xclAz(rd), xavAppendFast(xclAz(rn), xclAz(rm)), "shiftv/crc32");
+    } else if (((o >= 8n) && (o <= 11n))) {
+      if ((rm === 31n)) {
+        return xclA4(xclAz(rd), xclAz(rn), "shiftv");
+      } else {
+        return vecSet(xclIns(4n, 17n, xclAz(rd), xavAppendFast(xclAz(rn), [rm]), null, -1n, "shiftv"), 9n, rm);
+      }
+    } else if (((o >= 16n) && (o <= 23n))) {
+      return xclA4(xclAz(rd), xavAppendFast(xclAz(rn), xclAz(rm)), "crc32");
     } else {
       return xclBad(4n, "unmodeled 2-source");
     }
@@ -461,10 +467,12 @@ export function xclA64Simd(w: bigint): unknown {
   const rm = xclAvk(xclAb(w, 16n, 5n));
   if ((((w & 4294904832n) === 1311246336n) && (xclAb(w, 12n, 5n) >= 4n) && (xclAb(w, 12n, 5n) <= 7n))) {
     return xclA4([rd], ((xclAb(w, 12n, 5n) < 6n) ? [rd, rn] : [rn]), "aes");
-  } else if (((w & 4280323072n) === 1577058304n)) {
-    return xclA4([rd], [rd, rn, rm], "sha256 3-reg");
-  } else if (((w & 4294839296n) === 1579681792n)) {
-    return xclA4([rd], [rd, rn], "sha256su0");
+  } else if ((((w & 4292905984n) === 1577058304n) && (xclAb(w, 12n, 3n) <= 6n))) {
+    return xclA4([rd], [rd, rn, rm], "sha 3-reg");
+  } else if (((w & 4294966272n) === 1579681792n)) {
+    return xclA4([rd], [rn], "sha1h");
+  } else if ((((w & 4294966272n) === 1579685888n) || ((w & 4294966272n) === 1579689984n))) {
+    return xclA4([rd], [rd, rn], "sha1su1/sha256su0");
   } else if (((w & 4292934656n) === 3462433792n)) {
     return xclA4([rd], [rn, rm], "rax1");
   } else if ((((w & 4292931584n) === 3462430720n) && (xclAb(w, 10n, 2n) <= 2n))) {
@@ -905,7 +913,11 @@ export function xclUnitCases(): unknown {
     ["x86-64", "66eb00 c3", null, "operand-size prefixed"],
     ["x86-64", "66c3", null, "operand-size prefixed"],
     ["x86-64", "f3c3", true, ""],
-    ["x86-64", "31c9 480f8500000000 c3", true, ""]
+    ["x86-64", "31c9 480f8500000000 c3", true, ""],
+    ["x86-64", "488b0f 48d3e0 c3", null, "secret variable shift count"],
+    ["x86-64", "b903000000 488b07 48d3e0 c3", true, ""],
+    ["aarch64", "020040f9 2020c29a c0035fd6", null, "secret variable shift count"],
+    ["aarch64", "010040f9 620080d2 2020c29a c0035fd6", true, ""]
   ];
 }
 

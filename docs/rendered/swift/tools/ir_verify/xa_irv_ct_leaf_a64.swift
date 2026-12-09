@@ -258,8 +258,14 @@ func xclA64Dpr2(_ w: Int64, _ rd: Int64, _ rn: Int64, _ rm: Int64) -> Any? {
         let o = xclAb(w, 10, 6)
         if (o == 2 || o == 3) {
             return xclBad(4, (o == 2 ? "udiv (variable-latency divide)" : "sdiv (variable-latency divide)"))
-        } else if ((o >= 8 && o <= 11) || (o >= 16 && o <= 23)) {
-            return xclA4(xclAz(rd), xavAppendFast(xclAz(rn), xclAz(rm)), "shiftv/crc32")
+        } else if (o >= 8 && o <= 11) {
+            if rm == 31 {
+                return xclA4(xclAz(rd), xclAz(rn), "shiftv")
+            } else {
+                return vecSet(xclIns(4, 17, xclAz(rd), xavAppendFast(xclAz(rn), [rm]), nil, -1, "shiftv"), 9, rm)
+            }
+        } else if (o >= 16 && o <= 23) {
+            return xclA4(xclAz(rd), xavAppendFast(xclAz(rn), xclAz(rm)), "crc32")
         } else {
             return xclBad(4, "unmodeled 2-source")
         }
@@ -420,10 +426,12 @@ func xclA64Simd(_ w: Int64) -> Any? {
     let rm = xclAvk(xclAb(w, 16, 5))
     if ((w & 4294904832) == 1311246336 && xclAb(w, 12, 5) >= 4 && xclAb(w, 12, 5) <= 7) {
         return xclA4([rd], (xclAb(w, 12, 5) < 6 ? [rd, rn] : [rn]), "aes")
-    } else if (w & 4280323072) == 1577058304 {
-        return xclA4([rd], [rd, rn, rm], "sha256 3-reg")
-    } else if (w & 4294839296) == 1579681792 {
-        return xclA4([rd], [rd, rn], "sha256su0")
+    } else if ((w & 4292905984) == 1577058304 && xclAb(w, 12, 3) <= 6) {
+        return xclA4([rd], [rd, rn, rm], "sha 3-reg")
+    } else if (w & 4294966272) == 1579681792 {
+        return xclA4([rd], [rn], "sha1h")
+    } else if ((w & 4294966272) == 1579685888 || (w & 4294966272) == 1579689984) {
+        return xclA4([rd], [rd, rn], "sha1su1/sha256su0")
     } else if (w & 4292934656) == 3462433792 {
         return xclA4([rd], [rn, rm], "rax1")
     } else if ((w & 4292931584) == 3462430720 && xclAb(w, 10, 2) <= 2) {
@@ -845,7 +853,11 @@ func xclUnitCases() -> Any? {
         ["x86-64", "66eb00 c3", nil, "operand-size prefixed"],
         ["x86-64", "66c3", nil, "operand-size prefixed"],
         ["x86-64", "f3c3", true, ""],
-        ["x86-64", "31c9 480f8500000000 c3", true, ""]
+        ["x86-64", "31c9 480f8500000000 c3", true, ""],
+        ["x86-64", "488b0f 48d3e0 c3", nil, "secret variable shift count"],
+        ["x86-64", "b903000000 488b07 48d3e0 c3", true, ""],
+        ["aarch64", "020040f9 2020c29a c0035fd6", nil, "secret variable shift count"],
+        ["aarch64", "010040f9 620080d2 2020c29a c0035fd6", true, ""]
     ]
 }
 

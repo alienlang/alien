@@ -264,7 +264,7 @@
 ;; Non-prefix runtime lowering/ABI helpers explicitly emitted by AIR/x86-64 lowering for unprivileged user MIR.
 ;; Dispatches on byte 3 after confirming the "rt_" prefix for O(1) lookup with zero list allocation. Excludes the
 ;; raw-pointer runtime-internal helpers (rt_call_clo_vec, rt_big_cmp_abs, rt_cstr_to_num, rt_crc32c_hw, rt_el_core,
-;; rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
+;; rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_sha1_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
 (def- xav-amir-rt-core-allow-p ((lbl str)) -> bool
   (if (fx< (len lbl) 6)
     nil
@@ -593,14 +593,16 @@
                (equal nm "rt_b_bytes_concat") (equal nm "rt_b_bits_to_f64")
                (equal nm "rt_b_bytes_ascii_upcase") (equal nm "rt_b_bytes_ascii_downcase")
                (equal nm "rt_b_bytes_keccak_f1600") (equal nm "rt_b_bytes_sha512") (equal nm "rt_b_bytes_sha384")
-               (equal nm "rt_b_bytes_sha1") (equal nm "rt_b_bytes_keccak_f1600_4x")) 1)
+               (equal nm "rt_b_bytes_sha1") (equal nm "rt_b_bytes_hmac_sha256_init")
+               (equal nm "rt_b_bytes_keccak_f1600_4x")) 1)
           ((or (equal nm "rt_b_bytes_u32_at") (equal nm "rt_b_bytes_u64_at") (equal nm "rt_b_bytes_i64_at")
                (equal nm "rt_b_bytes_u16_at") (equal nm "rt_b_bytes_u56_at") (equal nm "rt_b_bytes_u16be_at")
                (equal nm "rt_b_bytes_u32be_at") (equal nm "rt_b_bytes_f64_at") (equal nm "rt_b_bytes_f32_at")
                (equal nm "rt_b_bytes_f64be_at") (equal nm "rt_b_bytes_skip_ws")
                (equal nm "rt_b_bytes_find_non_ascii") (equal nm "rt_b_bytes_scan_atom")
                (equal nm "rt_b_bytes_find_html_special")
-               (equal nm "rt_b_bytes_aes128_ecb_block") (equal nm "rt_b_bytes_hmac_sha1")) 2)
+               (equal nm "rt_b_bytes_aes128_ecb_block") (equal nm "rt_b_bytes_hmac_sha1")
+               (equal nm "rt_b_bytes_hmac_sha256_mac")) 2)
           ((or (equal nm "rt_b_bytes_patch_u32") (equal nm "rt_b_bytes_write_file")
                (equal nm "rt_b_bytes_find_byte") (equal nm "rt_b_bytes_find_json_special")
                (equal nm "rt_b_bytes_skip_json_ws") (equal nm "rt_b_bytes_from_tvec")
@@ -945,7 +947,7 @@
          (equal tgt "rt_fbip_f64_beam_pop"))
      2)
     ((or (equal tgt "rt_slice_chk") (equal tgt "rt_str_range_to_str") (equal tgt "rt_str_range_to_sym")
-         (equal tgt "rt_crc32c_hw") (equal tgt "rt_sha256_blocks_shani"))
+         (equal tgt "rt_crc32c_hw") (equal tgt "rt_sha256_blocks_shani") (equal tgt "rt_sha1_blocks_shani"))
      3)
     ((or (equal tgt "rt_map_get_str_range") (equal tgt "rt_str_range_eq") (equal tgt "rt_clone_thread")) 4)
     (t 6)))

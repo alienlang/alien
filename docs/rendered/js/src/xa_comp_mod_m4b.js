@@ -787,7 +787,13 @@ function xaRtShaniNeededP(rtNames) {
       al_bool((!(xaSbHasP("rt_w1d_sha_update", rtNames) === null))) ||
       (
         al_bool((!(xaSbHasP("rt_sha256_raw", rtNames) === null))) ||
-        al_bool((!(xaSbHasP("rt_hmac_sha256_raw", rtNames) === null)))
+        (
+          al_bool((!(xaSbHasP("rt_hmac_sha256_raw", rtNames) === null))) ||
+          (
+            al_bool((!(xaSbHasP("rt_w1d_hmac_sha256_init_raw", rtNames) === null))) ||
+            al_bool((!(xaSbHasP("rt_w1d_hmac_sha256_mac_raw", rtNames) === null)))
+          )
+        )
       )
     )
   );

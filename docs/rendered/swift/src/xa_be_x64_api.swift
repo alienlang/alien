@@ -3728,138 +3728,155 @@ func xaBeX64CompileFnRaSvTdIpra(_ airLFn0: Any?, _ fnLblMap: Any?, _ dataMap: An
 
 /// Shared post-legalization backend. Runtime callers must apply their trusted whole-module context first.
 func xaBeX64CompileFnLegalized(_ airLFn0: Any?, _ fnLblMap: Any?, _ dataMap: Any?, _ cmod: Any?, _ fastRaP: Any?, _ checkP: Any?, _ target0: Any?, _ svM: Any?, _ td: Any?, _ nogcFns: Any?, _ nhrCtx: Any?, _ ipraM: Any?) -> Any? {
-    let fn0Name = xaAirFnName(airLFn0)
-    let nhrTag = (pairp(nhrCtx) ? nhrCtx.0 : nhrCtx)
-    let nhrTgt = (pairp(nhrCtx) ? nhrCtx.1 : nil)
-    let isNhr = (!(fastRaP != nil) &&
-        !(xaCmodSandboxP(cmod) != nil) &&
-        xaAirRaTgtName(target0) == "x86-64" &&
-        ({
-            if nhrTag == "local" {
-                return xaBeX64FnLocalNhrP(airLFn0)
-            } else if nhrTag == nil {
-                return nil
-            } else {
-                return (nhrTag.index(forKey: fn0Name) != nil)
-            }
-        }()) != nil)
-    let target = (isNhr != nil ? (nhrTgt == nil ? xaAirRaTargetX64ForNhr(target0) : nhrTgt) : target0)
-    let effNogc = ({
-        if !(isNhr != nil) {
-            return nogcFns
-        } else if nogcFns == nil {
-            return [:].merging([fn0Name: true]) { _, new in new }
-        } else if (nogcFns.index(forKey: fn0Name) != nil) {
-            return nogcFns
-        } else {
-            return nogcFns.merging([fn0Name: true]) { _, new in new }
-        }
-    }())
-    let rm = xaBeX64RaRematIpra(airLFn0, fastRaP, checkP, target, effNogc, ipraM)
-    let airLFn = nth(0, rm)
-    let mirRes = nth(1, rm)
-    let mfn = nth(0, mirRes)
-    let vmap = nth(1, mirRes)
-    let vrepM = nth(2, mirRes)
-    let bmap = nth(3, mirRes)
-    let cloSelfVids = nth(4, mirRes)
-    let raRes = nth(2, rm)
-    let raChk = (checkP != nil ? xaAirRaCheckResult(mfn, target, raRes) : [true, nil])
-    if (nth(0, raChk)) == nil {
-        return xaAirErr("Post-RA check failed in " + xaAirFnName(airLFn) + ": " + xaBeX64JoinErrs(nth(1, raChk)))
-    } else {
-        let fname = xaAirFnName(airLFn)
-        let fnLbl = xaBeX64FnLbl(fname, fnLblMap)
-        let fattrs = xaAirFnAttrs(airLFn)
-        let noguardP = xaAirVHasAttrP(fattrs, "noguard")
-        let entryAliases = xaBeX64FnEntryAliases(fattrs, nil)
-        let blks = xaAirFnBlocks(airLFn)
-        let nblks = xaAirVNblks(blks)
-        let blRes = xaBeX64ReserveBlkLbls(nblks, cmod)
-        let blkLblMap = blRes.0
-        let cmod1 = blRes.1
-        let locMap = xaAirRaResLocMap(raRes)
-        let useCntM = xaBeX64CountFnUses(blks, nblks, vmap, Int64(xaAirRaMfnVregs(mfn).count))
-        let bjoinM = xaBeX64MapOrNil(xaBeX64BuildBoolJoins(blks, 0, nblks, useCntM, [:]))
-        let emitOrd = xaBeX64PartitionColdOrderEx(xaAirRaResOrder(raRes), blks, bjoinM, nil, nil)
-        let fr0 = xaBeX64FrWithScratch(xaBeX64BuildFrameOpts(airLFn, mfn, raRes, vrepM, "try-frameless"), target)
-        let res0 = xaBeX64EmitFnBodySvTd(
-            airLFn,
-            raRes,
-            locMap,
-            vmap,
-            fr0,
-            fnLblMap,
-            dataMap,
-            fnLbl,
-            entryAliases,
-            noguardP,
-            blkLblMap,
-            bmap,
-            useCntM,
-            bjoinM,
-            emitOrd,
-            target,
-            cloSelfVids,
-            cmod1,
-            svM,
-            td
+    if (xaAirVHasAttrP(xaAirFnAttrs(airLFn0), "x64-hw-leaf") != nil &&
+        (td == nil || !(xaTgtWindowsP(td) != nil))) {
+        return xaX64CompileMediaLeaf(xaAirFnName(airLFn0), cmod)
+    } else if (xaAirFnName(airLFn0) == "rt_sha1_blocks_shani" &&
+        xaAirVHasAttrP(xaAirFnAttrs(airLFn0), "hw-sha1") != nil &&
+        xaAirVHasAttrP(xaAirFnAttrs(airLFn0), "noguard") != nil &&
+        (td == nil || !(xaTgtWindowsP(td) != nil))) {
+        let bl = xaBeX64ReserveBlkLbls(2, cmod)
+        return xaAirOk(
+            [
+                xaBeX64Sha1HwIr(xaBeX64FnLbl("rt_sha1_blocks_shani", fnLblMap), bl.0, bl.0 + 1),
+                bl.1,
+                [0, 0, 0, "fast", (checkP != nil ? [nil, 0, true, 0] : nil)]
+            ]
         )
-        let needRetry = (xaBeX64FrFramelessP(fr0) != nil && xaBeX64IrUsesNegRbpP(res0.0) != nil)
-        let fr = (needRetry != nil ? xaBeX64FrWithScratch(xaBeX64BuildFrameOpts(airLFn, mfn, raRes, vrepM, "force-frame"), target) : fr0)
-        let res1 = ({
-            if needRetry != nil {
-                return xaBeX64EmitFnBodySvTd(
-                    airLFn,
-                    raRes,
-                    locMap,
-                    vmap,
-                    fr,
-                    fnLblMap,
-                    dataMap,
-                    fnLbl,
-                    entryAliases,
-                    noguardP,
-                    blkLblMap,
-                    bmap,
-                    useCntM,
-                    bjoinM,
-                    emitOrd,
-                    target,
-                    cloSelfVids,
-                    cmod1,
-                    svM,
-                    td
-                )
+    } else {
+        let fn0Name = xaAirFnName(airLFn0)
+        let nhrTag = (pairp(nhrCtx) ? nhrCtx.0 : nhrCtx)
+        let nhrTgt = (pairp(nhrCtx) ? nhrCtx.1 : nil)
+        let isNhr = (!(fastRaP != nil) &&
+            !(xaCmodSandboxP(cmod) != nil) &&
+            xaAirRaTgtName(target0) == "x86-64" &&
+            ({
+                if nhrTag == "local" {
+                    return xaBeX64FnLocalNhrP(airLFn0)
+                } else if nhrTag == nil {
+                    return nil
+                } else {
+                    return (nhrTag.index(forKey: fn0Name) != nil)
+                }
+            }()) != nil)
+        let target = (isNhr != nil ? (nhrTgt == nil ? xaAirRaTargetX64ForNhr(target0) : nhrTgt) : target0)
+        let effNogc = ({
+            if !(isNhr != nil) {
+                return nogcFns
+            } else if nogcFns == nil {
+                return [:].merging([fn0Name: true]) { _, new in new }
+            } else if (nogcFns.index(forKey: fn0Name) != nil) {
+                return nogcFns
             } else {
-                return res0
+                return nogcFns.merging([fn0Name: true]) { _, new in new }
             }
         }())
-        let irList = res1.0
-        let newCmod = res1.1
-        let nVregs = Int64(xaAirRaMfnVregs(mfn).count)
-        let nGcSlots = xaBeX64FrNTot(fr)
-        let totBytes = xaBeX64FrTotBytes(fr)
-        let pushi0 = xaBeX64IrFirstPushi(irList)
-        let nGcMin = ((numberp(pushi0) && pushi0 < nGcSlots && xaCmodO2P(cmod1) != nil) ? xaListLen(xaBeX64FrSavedRoots(fr)) : nGcSlots)
-        let minGuard = (xaBeX64FrFramelessP(fr) != nil ? 0 : totBytes + 16)
-        let chk = (checkP != nil ? xaBeX64CheckIrFull(irList, xaBeX64FrCountedP(fr), nGcMin, noguardP, minGuard) : (true, nil))
-        if chk.0 == nil {
-            return xaAirErr("Post-emission IR check failed in " + fname + ": " + xaBeX64JoinErrs(chk.1))
+        let rm = xaBeX64RaRematIpra(airLFn0, fastRaP, checkP, target, effNogc, ipraM)
+        let airLFn = nth(0, rm)
+        let mirRes = nth(1, rm)
+        let mfn = nth(0, mirRes)
+        let vmap = nth(1, mirRes)
+        let vrepM = nth(2, mirRes)
+        let bmap = nth(3, mirRes)
+        let cloSelfVids = nth(4, mirRes)
+        let raRes = nth(2, rm)
+        let raChk = (checkP != nil ? xaAirRaCheckResult(mfn, target, raRes) : [true, nil])
+        if (nth(0, raChk)) == nil {
+            return xaAirErr("Post-RA check failed in " + xaAirFnName(airLFn) + ": " + xaBeX64JoinErrs(nth(1, raChk)))
         } else {
-            return xaAirOk(
-                [
-                    irList,
-                    newCmod,
-                    [
-                        nVregs,
-                        nGcSlots,
-                        totBytes,
-                        xaAirRaResMode(raRes),
-                        (checkP != nil ? [xaBeX64FrCountedP(fr), nGcMin, noguardP, minGuard] : nil)
-                    ]
-                ]
+            let fname = xaAirFnName(airLFn)
+            let fnLbl = xaBeX64FnLbl(fname, fnLblMap)
+            let fattrs = xaAirFnAttrs(airLFn)
+            let noguardP = xaAirVHasAttrP(fattrs, "noguard")
+            let entryAliases = xaBeX64FnEntryAliases(fattrs, nil)
+            let blks = xaAirFnBlocks(airLFn)
+            let nblks = xaAirVNblks(blks)
+            let blRes = xaBeX64ReserveBlkLbls(nblks, cmod)
+            let blkLblMap = blRes.0
+            let cmod1 = blRes.1
+            let locMap = xaAirRaResLocMap(raRes)
+            let useCntM = xaBeX64CountFnUses(blks, nblks, vmap, Int64(xaAirRaMfnVregs(mfn).count))
+            let bjoinM = xaBeX64MapOrNil(xaBeX64BuildBoolJoins(blks, 0, nblks, useCntM, [:]))
+            let emitOrd = xaBeX64PartitionColdOrderEx(xaAirRaResOrder(raRes), blks, bjoinM, nil, nil)
+            let fr0 = xaBeX64FrWithScratch(xaBeX64BuildFrameOpts(airLFn, mfn, raRes, vrepM, "try-frameless"), target)
+            let res0 = xaBeX64EmitFnBodySvTd(
+                airLFn,
+                raRes,
+                locMap,
+                vmap,
+                fr0,
+                fnLblMap,
+                dataMap,
+                fnLbl,
+                entryAliases,
+                noguardP,
+                blkLblMap,
+                bmap,
+                useCntM,
+                bjoinM,
+                emitOrd,
+                target,
+                cloSelfVids,
+                cmod1,
+                svM,
+                td
             )
+            let needRetry = (xaBeX64FrFramelessP(fr0) != nil && xaBeX64IrUsesNegRbpP(res0.0) != nil)
+            let fr = (needRetry != nil ? xaBeX64FrWithScratch(xaBeX64BuildFrameOpts(airLFn, mfn, raRes, vrepM, "force-frame"), target) : fr0)
+            let res1 = ({
+                if needRetry != nil {
+                    return xaBeX64EmitFnBodySvTd(
+                        airLFn,
+                        raRes,
+                        locMap,
+                        vmap,
+                        fr,
+                        fnLblMap,
+                        dataMap,
+                        fnLbl,
+                        entryAliases,
+                        noguardP,
+                        blkLblMap,
+                        bmap,
+                        useCntM,
+                        bjoinM,
+                        emitOrd,
+                        target,
+                        cloSelfVids,
+                        cmod1,
+                        svM,
+                        td
+                    )
+                } else {
+                    return res0
+                }
+            }())
+            let irList = res1.0
+            let newCmod = res1.1
+            let nVregs = Int64(xaAirRaMfnVregs(mfn).count)
+            let nGcSlots = xaBeX64FrNTot(fr)
+            let totBytes = xaBeX64FrTotBytes(fr)
+            let pushi0 = xaBeX64IrFirstPushi(irList)
+            let nGcMin = ((numberp(pushi0) && pushi0 < nGcSlots && xaCmodO2P(cmod1) != nil) ? xaListLen(xaBeX64FrSavedRoots(fr)) : nGcSlots)
+            let minGuard = (xaBeX64FrFramelessP(fr) != nil ? 0 : totBytes + 16)
+            let chk = (checkP != nil ? xaBeX64CheckIrFull(irList, xaBeX64FrCountedP(fr), nGcMin, noguardP, minGuard) : (true, nil))
+            if chk.0 == nil {
+                return xaAirErr("Post-emission IR check failed in " + fname + ": " + xaBeX64JoinErrs(chk.1))
+            } else {
+                return xaAirOk(
+                    [
+                        irList,
+                        newCmod,
+                        [
+                            nVregs,
+                            nGcSlots,
+                            totBytes,
+                            xaAirRaResMode(raRes),
+                            (checkP != nil ? [xaBeX64FrCountedP(fr), nGcMin, noguardP, minGuard] : nil)
+                        ]
+                    ]
+                )
+            }
         }
     }
 }
