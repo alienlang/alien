@@ -36,10 +36,13 @@
 #define HAVE_GUARDS 1
 #endif
 
+#define WORK_CAP (4u << 20)
+
 static uint8_t g_prefix_static[AMPK_PREFIX_BYTES];
 static uint8_t g_tensors_static[TENSORS_CAP];
 static uint8_t g_plan_static[PLAN_CAP];
 static uint8_t g_memplan_static[MEMPLAN_CAP];
+static void *g_work;
 
 /* The part buffers: prefix, TENSORS, PLAN and MEMPLAN, each against a trailing and a leading guard. */
 typedef struct {
@@ -92,7 +95,17 @@ static int run_parts(const record_parts *r, uint8_t *pbuf, uint8_t *t, uint8_t *
     if (rc != AMPK_OK || r->mode == 0) return rc;
     copy_bytes(pl, r->plan, r->pllen);
     copy_bytes(m, r->mem, r->mlen);
-    return ampk_validate_plan(pl, r->pllen, m, r->mlen, t, r->tlen, &pi, d);
+    /* Pass the exact Section 6.3 Region 1 workspace budget at a deliberately misaligned +1 pointer so every
+     * fixture verifies both the budget bound and alignment safety. */
+    uint64_t np = ampk_le32(pi.meta + AMPK_M_PROGRAM_COUNT);
+    uint64_t nb = ampk_le32(pi.meta + AMPK_M_BUFFER_COUNT);
+    uint64_t nv = ampk_le32(pi.meta + AMPK_M_VIEW_COUNT);
+    size_t r1_ws = (size_t)(8u * np * nb + 256u * nb + 32u * nv);
+    if (g_work == 0) {
+        g_work = hx_alloc_untyped(WORK_CAP);
+        if (g_work == 0) return AMPK_ERR_MEMORY;
+    }
+    return ampk_validate_plan_full(pl, r->pllen, m, r->mlen, t, r->tlen, &pi, ((uint8_t *)g_work) + 1u, r1_ws, d);
 }
 
 /* Validate a record against the trailing guards and, natively, against the leading guards; -1 when the two

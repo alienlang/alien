@@ -1347,7 +1347,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
 
 /// Compute the per-unit prelude slice cache path (`xpu_<sha256>.xpu`), mixing unit index only when `defmacro` may appear.
 [[nodiscard]] std::string xal_upre_path(std::string cache_dir, std::string comp_key, int64_t idx, std::string src_sha, bool may_mac) {
-  const auto parts = al_if(may_mac, [&]() { return al_list(comp_key, "xpu2", al_str(idx), src_sha); }, [&]() { return al_list(comp_key, "xpu2", src_sha); });
+  const auto parts = al_if(may_mac, [&]() { return al_list(comp_key, "xpu3", al_str(idx), src_sha); }, [&]() { return al_list(comp_key, "xpu3", src_sha); });
   return xal_path_join(cache_dir, al_cat("xpu_", xal_sha256_multi_hex(parts), ".xpu"));
 }
 
@@ -1687,12 +1687,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xal_upre_load_merge(auto entries, auto secret, auto tmap, auto mseen, auto mods_rev, auto macseen, auto items_rev, auto pub_set, auto ext_set, auto has_exp, auto need_full) {
   if (al_is_null(entries)) {
     const auto types_list = al_if((al_len(tmap) == int64_t{0}), [&]() { return nullptr; }, [&]() { return xal_upre_types_list(xal_sort_str_list(al_map_keys(tmap)), tmap, nullptr); });
-    const auto hit_pub = al_and(
-      has_exp,
-      [&]() -> AlVal {
-        return xal_upre_refs_hit_pub_p(al_map_keys(ext_set), pub_set);
-      }
-    );
+    const auto hit_pub = xal_upre_refs_hit_pub_p(al_map_keys(ext_set), pub_set);
     if (al_truthy(need_full) || al_truthy(hit_pub)) {
       return std::make_tuple(al_sym("full"), "", nullptr);
     } else if (!al_truthy(has_exp)) {

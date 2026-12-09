@@ -101,11 +101,11 @@ static uint64_t now_ns(void) {
 
 /* Records the first failure, stops every vCPU thread and kicks them out of KVM_RUN. */
 static void vm_finish(int code, const char *why) {
-    if (atomic_exchange(&vm.stop, 1)) return;
-    atomic_store(&vm.exit_code, code);
+    if (atomic_exchange_explicit(&vm.stop, 1, memory_order_acq_rel)) return;
+    atomic_store_explicit(&vm.exit_code, code, memory_order_release);
     snprintf(vm.why, sizeof vm.why, "%s", why);
     for (int i = 0; i < vm.ncpu; ++i)
-        if (vm.run[i]) vm.run[i]->immediate_exit = 1;
+        if (vm.run[i]) __atomic_store_n(&vm.run[i]->immediate_exit, 1, __ATOMIC_RELEASE);
     for (int i = 0; i < vm.ncpu; ++i)
         if (vm.thread[i]) pthread_kill(vm.thread[i], SIGUSR1);
     atomic_store_explicit(&vm.stop_ready, 1, memory_order_release);
@@ -483,21 +483,45 @@ static int handle_io(int i) {
 static void *vcpu_main(void *arg) {
     int i = (int)(intptr_t)arg;
     pin_self(opt.pin[i]);
-    sigset_t kicks;
+    sigset_t kicks, cur;
     sigemptyset(&kicks);
     sigaddset(&kicks, SIGUSR1);
-    int mask_err = pthread_sigmask(SIG_UNBLOCK, &kicks, NULL);
+    int mask_err = pthread_sigmask(SIG_SETMASK, NULL, &cur);
     if (mask_err) {
-        fprintf(stderr, "kvm_smp_net: cannot unblock vCPU kick: %s\n", strerror(mask_err));
+        fprintf(stderr, "kvm_smp_net: cannot query signal mask: %s\n", strerror(mask_err));
         exit(1);
+    }
+    sigdelset(&cur, SIGUSR1);
+    _Static_assert(sizeof(sigset_t) >= 8, "sigset_t >= 8 bytes");
+    union {
+        struct kvm_signal_mask sm;
+        uint8_t raw[sizeof(struct kvm_signal_mask) + 8];
+    } smbuf;
+    memset(&smbuf, 0, sizeof smbuf);
+    smbuf.sm.len = 8;
+    memcpy(smbuf.sm.sigset, &cur, 8);
+    if (ioctl(vm.vcpu[i], KVM_SET_SIGNAL_MASK, &smbuf.sm) != 0) {
+        fprintf(stderr, "kvm_smp_net: vcpu %d KVM_SET_SIGNAL_MASK failed (%s); falling back to SIG_UNBLOCK\n",
+                i, strerror(errno));
+        mask_err = pthread_sigmask(SIG_UNBLOCK, &kicks, NULL);
+        if (mask_err) {
+            fprintf(stderr, "kvm_smp_net: cannot unblock vCPU kick: %s\n", strerror(mask_err));
+            exit(1);
+        }
     }
     /* No vCPU runs (and so none can call vm_finish, which signals thread[]) until main created them all. */
     pthread_barrier_wait(&vm.start);
-    while (!atomic_load(&vm.stop)) {
+    while (!atomic_load_explicit(&vm.stop, memory_order_acquire)) {
         int rc = ioctl(vm.vcpu[i], KVM_RUN, 0);
         if (rc < 0) {
             /* A vCPU still waiting for INIT/SIPI returns EAGAIN when it wakes without a startup IPI. */
-            if (errno == EINTR || errno == EAGAIN) continue;
+            if (errno == EINTR || errno == EAGAIN) {
+                if (errno == EINTR && !atomic_load_explicit(&vm.stop, memory_order_acquire)) {
+                    struct timespec zero = {0, 0};
+                    (void)sigtimedwait(&kicks, NULL, &zero);
+                }
+                continue;
+            }
             fprintf(stderr, "kvm_smp_net: vcpu %d KVM_RUN: %s\n", i, strerror(errno));
             vm_finish(1, "KVM_RUN failed");
             break;
@@ -591,23 +615,34 @@ static int bsp_regs(uint64_t entry) {
 }
 
 static int vm_create(void) {
-    vm.kvm = open(opt.kvm_dev, O_RDWR | O_CLOEXEC);
+    vm.kvm = open(opt.kvm_dev, O_RDWR | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
     if (vm.kvm < 0) {
         int e = errno;
-        if (e == ENOENT || e == ENODEV || e == EACCES || e == EPERM) {
+        if (e == ENOENT || e == ENODEV || e == EACCES || e == EPERM || e == EISDIR || e == ENXIO || e == ENOTDIR) {
             fprintf(stderr, "[SKIP] kvm_smp_net: %s unavailable: %s\n", opt.kvm_dev, strerror(e));
             return EXIT_NO_KVM;
         }
         fprintf(stderr, "kvm_smp_net: open %s: %s\n", opt.kvm_dev, strerror(e));
         return 1;
     }
+    struct stat kst;
+    if (fstat(vm.kvm, &kst) != 0 || !S_ISCHR(kst.st_mode)) {
+        fprintf(stderr, "[SKIP] kvm_smp_net: %s is not a character device\n", opt.kvm_dev);
+        close(vm.kvm);
+        vm.kvm = -1;
+        return EXIT_NO_KVM;
+    }
     int api = ioctl(vm.kvm, KVM_GET_API_VERSION, 0);
     if (api < 0 && (errno == ENOTTY || errno == EINVAL)) {
         fprintf(stderr, "[SKIP] kvm_smp_net: %s is not a KVM device: %s\n", opt.kvm_dev, strerror(errno));
+        close(vm.kvm);
+        vm.kvm = -1;
         return EXIT_NO_KVM;
     }
     if (api != 12 || ioctl(vm.kvm, KVM_CHECK_EXTENSION, KVM_CAP_IRQCHIP) <= 0) {
         fprintf(stderr, "kvm_smp_net: KVM API 12 with KVM_CAP_IRQCHIP required\n");
+        close(vm.kvm);
+        vm.kvm = -1;
         return 1;
     }
     vm.vm = ioctl(vm.kvm, KVM_CREATE_VM, 0);
@@ -833,8 +868,19 @@ int main(int argc, char **argv) {
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = on_kick;
-    sigaction(SIGUSR1, &sa, NULL);
+    if (sigaction(SIGUSR1, &sa, NULL) != 0) {
+        fprintf(stderr, "kvm_smp_net: sigaction SIGUSR1: %s\n", strerror(errno));
+        return 1;
+    }
     signal(SIGPIPE, SIG_IGN);
+    sigset_t kicks;
+    sigemptyset(&kicks);
+    sigaddset(&kicks, SIGUSR1);
+    int mask_err = pthread_sigmask(SIG_BLOCK, &kicks, NULL);
+    if (mask_err) {
+        fprintf(stderr, "kvm_smp_net: pthread_sigmask SIGUSR1: %s\n", strerror(mask_err));
+        return 1;
+    }
     pthread_mutex_init(&com1.lock, NULL);
     com1.quiet = opt.quiet;
     if (opt.script_path) {
