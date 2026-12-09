@@ -47,15 +47,11 @@ static inline void am_arena_reset(AmArena *a) {
     a->used = 0;
 }
 
-/* True iff [p, p + n) lies inside the used region [base, base + used). */
+/* True iff [p, p + n) lies inside the used region [base, base + used).
+ * Single unsigned range subtraction catches p < base via wraparound. */
 static inline bool am_arena_contains(const AmArena *a, const void *p, size_t n) {
-    if (a == NULL || a->base == NULL) return false;
-    uintptr_t b = (uintptr_t)a->base;
-    uintptr_t x = (uintptr_t)p;
-    if (x < b) return false;
-    uintptr_t off = x - b;
-    if (off > a->used) return false;
-    return n <= a->used - off;
+    if (a == NULL || a->base == NULL || a->used < n) return false;
+    return ((uintptr_t)p - (uintptr_t)a->base) <= (a->used - n);
 }
 
 /* True iff p points anywhere inside the arena's full capacity. */
