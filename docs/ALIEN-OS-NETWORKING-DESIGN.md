@@ -2110,7 +2110,7 @@ Every new test file is wired into a new `make test-aliennet` target and passes `
   - **Shared hotspots (append-only, sequenced):** `Makefile` (`verify-aliennet`, `test-aliennet`), `docs/cli-and-tooling.md`
 - **`anet-4-virtio-integration`:**
   - **Depends on:** `anet-2`, `anet-3`, AlienFS `afs-2` (its core runtime, as for `anet-3`; native has no FLOW, being UDP-only)
-  - **Owned files:** `lib/os_net_virtio.aln`, `lib/os_net_native_loop.aln`, `lib/os_net_entropy_hal.aln`, `examples/alien_os/embedded/embedded_net_udp.aln`, `examples/alien_os/net/net_t2_native.aln`, `tests/run_aliennet_integration_test.aln`, and the modularity fixtures of these roots
+  - **Owned files:** `lib/os_net_virtio.aln`, `lib/os_net_native_loop.aln`, `lib/os_net_entropy_hal.aln`, `examples/alien_os/embedded/embedded_net_udp.aln`, `examples/alien_os/net/net_t2_native.aln`, `tests/run_os_net_virtio_test.aln`, `tests/run_aliennet_integration_test.aln`, and the modularity fixtures of these roots
   - **Shared hotspots (append-only, sequenced):** none
 - **`anet-5-wasm-demo-bench`:**
   - **Depends on:** `anet-2`, `anet-4`
