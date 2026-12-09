@@ -23,6 +23,8 @@
         (cons "ext/ml_mobile/ampk_tier_neon.c" "")
         (cons "ext/ml_mobile/ampk_tier_dotprod.c" "dotprod")
         (cons "ext/ml_mobile/ampk_tier_i8mm.c" "dotprod+i8mm")
+        (cons "ext/ml_mobile/ampk_tier_wasm.c" "")
+        (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" "")
         (cons "ext/ml_mobile/ampk_tiers.c" "")
         (cons "ext/ml_mobile/ampk_cpu.c" "")
         (cons "ext/ml_mobile/ampk_ops_text.c" "")
@@ -56,7 +58,9 @@
         (cons "dispatch-main" (list "tests/ml_mobile/dispatch_test.c"))
         (cons "guard-hosted" (list "tests/ml_mobile/guard_test.c" "tests/ml_mobile/harness_hosted.c"))
         (cons "guard-main" (list "tests/ml_mobile/guard_test.c"))
-        (cons "nolibc" (list "tests/ml_mobile/nolibc_start.c"))))
+        (cons "nolibc" (list "tests/ml_mobile/nolibc_start.c"))
+        (cons "wasm-harness" (list "tests/ml_mobile/harness_wasm.c"))
+        (cons "wasm-driver" (list "tests/ml_mobile/wasm_harness.js"))))
 
 ;; The files of one input group; an unknown group is an error.
 (def- inputs-of ((g str)) -> (list str) (tc/inputs-from g (suite-inputs)))
@@ -1035,32 +1039,189 @@
 (def- x64-opts ((cc str) (opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (if (null opts) 0 (fx+ (x64-units cc (units) (car opts) dir) (x64-opts cc (cdr opts) dir))))
 
-;; The wasm32 build check: compile the units freestanding (no -frounding-math, which wasm32 rejects), then
-;; link them with every kernel exported when wasm-ld is present. Returns the failure count.
+;; One wasm32 object path per unit with tag prefix.
+(def- wasm-objs-tag ((us (list (pair str str))) (dir str) (tag str)) -> (list str)
+  (if (null us) nil (cons (cat dir (cat "/w" (cat tag (cat "-" (cat (sh/basename (car (car us))) ".o"))))) (wasm-objs-tag (cdr us) dir tag))))
+
+;; One wasm32 object path per unit (scalar prototype).
+(def- wasm-objs ((us (list (pair str str))) (dir str)) -> (list str) (wasm-objs-tag us dir ""))
+
+;; Compile each unit for wasm32 with per-unit SIMD/relaxed isolation (-mrelaxed-simd ONLY on ampk_tier_wasm_relaxed.c).
+(def- wasm-compile-var ((cl str) (flags (list str)) (extra (list str)) (relaxed bool)
+                        (us (list (pair str str))) (objs (list str))) -> (vec any) (!io !fs-ro !exec)
+  (if (null us)
+    (vec 0 "" "")
+    (let* ((src (car (car us)))
+           (cold (if (cold-unit-p src) (mk-flags "" "MLM_COLD_FLAGS") nil))
+           (uext (cond
+                   ((and relaxed (s/contains src "ampk_tier_wasm_relaxed")) (append extra (list "-mrelaxed-simd")))
+                   ((and relaxed (or (s/contains src "ampk_tiers") (s/contains src "ampk_cpu")))
+                    (append extra (list "-DAMPK_WASM_RELAXED_BUILD")))
+                   (t extra)))
+           (c (sh/exec-cmd (cons cl (append flags (append cold (append uext (list src "-o" (car objs)))))) "")))
+      (if (fx= (at c 0) 0) (wasm-compile-var cl flags extra relaxed (cdr us) (cdr objs)) c))))
+
+;; Extract the hex-byte column between ':' and tab from one llvm-objdump wasm line, or "".
+(def- wasm-dis-hex ((ln str)) -> str
+  (let ((c (s/index-of ln ":")))
+    (if (fx< c 0)
+      ""
+      (let* ((rest (sub ln (fx+ c 1) (len ln)))
+             (tb (s/index-of rest "\t")))
+        (if (fx< tb 0) "" (s/trim (sub rest 0 tb)))))))
+
+;; Parse one hex nibble (0..15) or -1.
+(def- hex-nib ((c i64)) -> i64
+  (cond
+    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+    (t -1)))
+
+;; Parse one 2-digit hex byte string or -1.
+(def- parse-hex-byte ((tok str)) -> i64
+  (if (not (fx= (len tok) 2))
+    -1
+    (let ((hi (hex-nib (byte tok 0))) (lo (hex-nib (byte tok 1))))
+      (if (or (fx< hi 0) (fx< lo 0)) -1 (fxor (fxshl hi 4) lo)))))
+
+;; Decode unsigned LEB128 (up to 5 bytes, including padded encodings) from hex byte token list; -1 on malformed.
+(def- decode-uleb-hex ((bs (list str)) (shift i64) (acc i64) (cnt i64)) -> i64
+  (cond
+    ((null bs) -1)
+    ((equal (car bs) "") (decode-uleb-hex (cdr bs) shift acc cnt))
+    ((fx>= cnt 5) -1)
+    (t (let ((b (parse-hex-byte (car bs))))
+         (if (fx< b 0)
+           -1
+           (let ((v (fxor acc (fxshl (fxand b 127) shift))))
+             (if (fx= (fxand b 128) 0) v (decode-uleb-hex (cdr bs) (fx+ shift 7) v (fx+ cnt 1)))))))))
+
+;; Scan wasm disassembly lines by decoding every 0xfd SIMD subopcode as unsigned LEB128 (including padded
+;; encodings like fd 85 82 00), failing closed on unparseable 0xfd instructions, and matching mnemonics only
+;; on instruction lines. Returns (extmul-count . (relaxed-dot-count . relaxed-other-count)).
+(def- scan-wasm-dis ((ls (list str)) (ext i64) (rdot i64) (roth i64)) -> (pair i64 (pair i64 i64))
+  (if (null ls)
+    (cons ext (cons rdot roth))
+    (let* ((ln (car ls))
+           (hx (wasm-dis-hex ln))
+           (is-insn (fx> (len hx) 0))
+           (toks (if is-insn (s/split-ws hx) nil))
+           (is-fd (and (pairp toks) (equal (car toks) "fd")))
+           (subop (if is-fd (decode-uleb-hex (cdr toks) 0 0 0) -2))
+           (is-ext (and is-insn (or (fx= subop 156) (s/contains ln "extmul_low_i8x16"))))
+           (is-rdot (and is-fd (fx= subop 275)))
+           (is-roth (and is-insn
+                         (or (and is-fd (or (fx< subop 0) (and (fx>= subop 256) (not (fx= subop 275)))))
+                             (and (s/contains ln "relaxed_") (not (s/contains ln "relaxed_dot_i8x16_i7x16_add")))))))
+      (scan-wasm-dis (cdr ls) (fx+ ext (if is-ext 1 0)) (fx+ rdot (if is-rdot 1 0)) (fx+ roth (if is-roth 1 0))))))
+
+;; Audit a wasm binary's SIMD128/relaxed-SIMD opcode isolation using llvm-objdump.
+(def- audit-wasm-opcodes ((od str) (wasm str) (want-ext bool) (want-rdot bool) (label str)) -> i64 (!io !exec)
+  (let ((d (sh/exec-cmd (list od "-d" wasm) "")))
+    (if (not (fx= (at d 0) 0))
+      (progn (print-err (cat "[FAIL] wasm opcode audit " (cat label (cat " disassemble: " (at d 2))))) 1)
+      (let* ((r (scan-wasm-dis (s/split-lines (at d 1)) 0 0 0))
+             (ext (car r)) (rdot (car (cdr r))) (roth (cdr (cdr r)))
+             (ok (and (or (not want-ext) (fx> ext 0))
+                      (if want-rdot (fx> rdot 0) (fx= rdot 0))
+                      (fx= roth 0))))
+        (if ok
+          (progn (print (cat "[PASS] wasm opcode audit " (cat label (cat ": extmul=" (cat (str ext)
+                             (cat ", relaxed_dot=" (cat (str rdot) (cat ", forbidden_relaxed=" (str roth))))))))) 0)
+          (progn (print-err (cat "[FAIL] wasm opcode audit " (cat label (cat ": extmul=" (cat (str ext)
+                                 (cat ", relaxed_dot=" (cat (str rdot) (cat ", forbidden_relaxed=" (str roth))))))))) 1))))))
+
+;; Audit every non-relaxed input object in a relaxed build so 0x113 stays strictly inside ampk_tier_wasm_relaxed.c.
+(def- audit-wasm-nonrelaxed-objs ((od str) (objs (list str))) -> i64 (!io !exec)
+  (if (null objs)
+    0
+    (let* ((o (car objs))
+           (f0 (if (s/contains o "ampk_tier_wasm_relaxed")
+                 0
+                 (let ((d (sh/exec-cmd (list od "-d" o) "")))
+                   (if (not (fx= (at d 0) 0))
+                     (progn (print-err (cat "[FAIL] wasm object audit disassemble " o)) 1)
+                     (let ((r (scan-wasm-dis (s/split-lines (at d 1)) 0 0 0)))
+                       (if (and (fx= (car (cdr r)) 0) (fx= (cdr (cdr r)) 0))
+                         0
+                         (progn (print-err (cat "[FAIL] wasm object isolation: relaxed opcode leaked into " o)) 1))))))))
+      (fx+ f0 (audit-wasm-nonrelaxed-objs od (cdr objs))))))
+
+;; Positive canaries proving the wasm opcode auditor catches f32x4.relaxed_madd AND padded LEB128 (fd 85 82 00).
+(def- wasm-opcode-canary ((cl str) (od str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((src (cat dir "/wasm-relaxed-canary.c"))
+         (obj (cat dir "/wasm-relaxed-canary.o"))
+         (_ (write-file src "#include <wasm_simd128.h>\nv128_t f(v128_t a, v128_t b, v128_t c) { return wasm_f32x4_relaxed_madd(a, b, c); }\n"))
+         (c (sh/exec-cmd (list cl "--target=wasm32-unknown-unknown" "-O2" "-msimd128" "-mrelaxed-simd" "-c" src "-o" obj) ""))
+         (d (if (fx= (at c 0) 0) (sh/exec-cmd (list od "-d" obj) "") c))
+         (r (if (fx= (at d 0) 0) (scan-wasm-dis (s/split-lines (at d 1)) 0 0 0) (cons 0 (cons 0 0))))
+         (rp (scan-wasm-dis (list "  10: fd 85 82 00\t<unknown>") 0 0 0)))
+    (if (and (fx= (at d 0) 0) (fx> (cdr (cdr r)) 0) (fx> (cdr (cdr rp)) 0))
+      (progn (print "[PASS] wasm opcode audit canary: f32x4.relaxed_madd and padded LEB128 fd 85 82 00 caught") 0)
+      (progn (print-err "[FAIL] wasm opcode audit canary did not flag relaxed_madd or padded LEB128") 1))))
+
+;; Run dispatch_test for one wasm engine across SIMD128 and (when the dedicated probe passes) Relaxed-SIMD.
+(def- run-wasm-disp-eng ((eng str) (drv str) (l1 (vec any)) (dw-s str) (l2 (vec any)) (dw-r str)) -> i64 (!io !exec)
+  (let* ((en (sh/basename eng))
+         (f1 (fenv-report (cat "dispatch test wasm32 simd128 " en) l1 (list eng drv dw-s "-" "wasm_simd128")))
+         (has-rel (fx= (at (sh/exec-cmd (list eng drv "--probe-relaxed") "") 0) 0))
+         (f2 (if has-rel
+               (fenv-report (cat "dispatch test wasm32 relaxed " en) l2 (list eng drv dw-r "-" "wasm_relaxed"))
+               (skip (cat "dispatch test wasm32 relaxed " (cat en ": engine lacks WebAssembly relaxed SIMD"))))))
+    (fx+ f1 f2)))
+
+;; Run dispatch_test on wasm32 SIMD128 and Relaxed-SIMD across available JS engines (Wasm has fixed RNE/no fenv register).
+(def- run-wasm-tier-tests ((cl str) (ld str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((nd (sh/which "node")) (bn (sh/which "bun")))
+    (if (and (null nd) (null bn))
+      (skip "wasm32 dispatch tests: neither node nor bun found")
+      (let* ((base (append (base-flags) (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-O2" "-msimd128" "-c")))
+             (cmn (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_wasm.c" "ext/ml_mobile/ampk_fenv.c" (input-of "wasm-harness")))
+             (s-us (append (map-pairs cmn) (list (cons "ext/ml_mobile/ampk_tiers.c" "") (cons "ext/ml_mobile/ampk_cpu.c" ""))))
+             (r-us (append (map-pairs cmn) (list (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" "")
+                                                 (cons "ext/ml_mobile/ampk_tiers.c" "") (cons "ext/ml_mobile/ampk_cpu.c" ""))))
+             (s-ob (wasm-objs-tag s-us dir "ts"))
+             (r-ob (wasm-objs-tag r-us dir "tr"))
+             (c1 (wasm-compile-var cl base nil nil s-us s-ob))
+             (c2 (if (fx= (at c1 0) 0) (wasm-compile-var cl base nil t r-us r-ob) c1))
+             (do-s (cat dir "/wd-simd.o"))
+             (do-r (cat dir "/wd-rel.o"))
+             (c3 (if (fx= (at c2 0) 0) (sh/exec-cmd (cons cl (append base (list (input-of "dispatch-main") "-o" do-s))) "") c2))
+             (c4 (if (fx= (at c3 0) 0) (sh/exec-cmd (cons cl (append base (list "-DAMPK_WASM_RELAXED_BUILD" (input-of "dispatch-main") "-o" do-r))) "") c3))
+             (lexp (list "--no-entry" "--export=hx_wasm_buffer" "--export=hx_wasm_capacity"
+                         "--export=hx_wasm_arg_buffer" "--export=hx_wasm_run_arg" "--export=hx_wasm_run"))
+             (dw-s (cat dir "/dispatch-simd.wasm"))
+             (dw-r (cat dir "/dispatch-rel.wasm"))
+             (l1 (if (fx= (at c4 0) 0) (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-s do-s) s-ob))) "") c4))
+             (l2 (if (fx= (at l1 0) 0) (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-r do-r) r-ob))) "") l1))
+             (drv (input-of "wasm-driver")))
+        (fx+ (if (null nd) 0 (run-wasm-disp-eng nd drv l1 dw-s l2 dw-r))
+             (if (null bn) 0 (run-wasm-disp-eng bn drv l1 dw-s l2 dw-r)))))))
+
+;; Convert a list of paths into (path . "") pairs.
+(def- map-pairs ((ps (list str))) -> (list (pair str str))
+  (if (null ps) nil (cons (cons (car ps) "") (map-pairs (cdr ps)))))
+
+;; The wasm32 build check: compile scalar, SIMD128, and Relaxed-SIMD freestanding modules, audit opcodes,
+;; and run wasm32 dispatch + fenv tests. Returns the failure count.
 (def- run-wasm ((dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((cl (tc/find-wasm-clang dir)))
     (if (null cl)
       (skip "wasm32 build: no clang that targets wasm32 (set WASM_CC)")
-      (let* ((objs (wasm-objs (units) dir))
-             (flags (append (base-flags) (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-O2" "-c")))
-             (c (wasm-compile cl flags (units) objs)))
-        (if (not (fx= (at c 0) 0))
-          (progn (print-err (cat "[FAIL] wasm32 compile: " (at c 2))) 1)
-          (progn (print "[PASS] wasm32 freestanding compile of every unit") (wasm-link-run dir objs)))))))
+      (let* ((flags (append (base-flags) (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-O2" "-c")))
+             (objs (wasm-objs (units) dir))
+             (sobjs (wasm-objs-tag (units) dir "s"))
+             (robjs (wasm-objs-tag (units) dir "r"))
+             (c0 (wasm-compile-var cl flags nil nil (units) objs))
+             (c1 (if (fx= (at c0 0) 0) (wasm-compile-var cl flags (list "-msimd128") nil (units) sobjs) c0))
+             (c2 (if (fx= (at c1 0) 0) (wasm-compile-var cl flags (list "-msimd128") t (units) robjs) c1)))
+        (if (not (fx= (at c2 0) 0))
+          (progn (print-err (cat "[FAIL] wasm32 compile: " (at c2 2))) 1)
+          (progn (print "[PASS] wasm32 freestanding compile of every unit (scalar, SIMD128, Relaxed-SIMD)")
+                 (wasm-link-run cl dir objs sobjs robjs)))))))
 
-;; One wasm32 object path per unit.
-(def- wasm-objs ((us (list (pair str str))) (dir str)) -> (list str)
-  (if (null us) nil (cons (cat dir (cat "/w-" (cat (sh/basename (car (car us))) ".o"))) (wasm-objs (cdr us) dir))))
-
-;; Compile each unit to its object (the cold units with MLM_COLD_FLAGS too, as the Makefile builds them); the first
-;; failing result, or the last success.
-(def- wasm-compile ((cl str) (flags (list str)) (us (list (pair str str))) (objs (list str))) -> (vec any) (!io !fs-ro !exec)
-  (if (null us)
-    (vec 0 "" "")
-    (let ((c (sh/exec-cmd (cons cl (append flags (append (if (cold-unit-p (car (car us))) (mk-flags "" "MLM_COLD_FLAGS") nil) (list (car (car us)) "-o" (car objs))))) "")))
-      (if (fx= (at c 0) 0) (wasm-compile cl flags (cdr us) (cdr objs)) c))))
-
-;; The wasm-ld exports of the text kernels' entry points: the scalar kernels, dispatch and text ops.
+;; The wasm-ld exports of the text kernels' entry points: scalar + dispatch + text ops (+ SIMD/relaxed when present).
 (def- wasm-kernel-exports () -> (list str)
   (list "--export=ampk_quant_a8_32_scalar" "--export=ampk_quant_a8_256_scalar"
         "--export=ampk_dot_q8_0_a8_32_scalar" "--export=ampk_dot_q4_0_a8_32_scalar"
@@ -1070,6 +1231,23 @@
         "--export=ampk_dot_q6_k_a8_256_scalar" "--export=ampk_dot_q6_k_l3_a8_256_scalar"
         "--export=ampk_dot_f32_scalar" "--export=ampk_select_tier" "--export=ampk_tier_supported"
         "--export=ampk_find_tier" "--export=ampk_exec_step"))
+
+;; Extra wasm-ld exports for all 13 SIMD128 kernels.
+(def- wasm-simd-exports () -> (list str)
+  (list "--export=ampk_quant_a8_32_wasm" "--export=ampk_quant_a8_256_wasm"
+        "--export=ampk_dot_q8_0_a8_32_wasm" "--export=ampk_dot_q4_0_a8_32_wasm"
+        "--export=ampk_dot_q8_0_l1_a8_32_wasm" "--export=ampk_dot_q4_0_l1_a8_32_wasm"
+        "--export=ampk_dot_q8_0_l2_a8_32_wasm" "--export=ampk_dot_q4_0_l2_a8_32_wasm"
+        "--export=ampk_dot_q4_k_a8_256_wasm" "--export=ampk_dot_q4_k_l3_a8_256_wasm"
+        "--export=ampk_dot_q6_k_a8_256_wasm" "--export=ampk_dot_q6_k_l3_a8_256_wasm"
+        "--export=ampk_dot_f32_wasm"))
+
+;; Extra wasm-ld exports for Relaxed-SIMD kernels.
+(def- wasm-relaxed-exports () -> (list str)
+  (append (wasm-simd-exports)
+          (list "--export=ampk_dot_q4_0_a8_32_wasm_relaxed" "--export=ampk_dot_q4_0_l1_a8_32_wasm_relaxed"
+                "--export=ampk_dot_q4_0_l2_a8_32_wasm_relaxed" "--export=ampk_dot_q4_k_a8_256_wasm_relaxed"
+                "--export=ampk_dot_q4_k_l3_a8_256_wasm_relaxed")))
 
 ;; The wasm-ld exports of every landed entry point: the text kernels, text ops, structural/plan validators,
 ;; state machine, sampler, token decode and environment wrapper.
@@ -1090,15 +1268,29 @@
                 "--export=ampk_ffi_last_err_len" "--export=ampk_ffi_last_err_byte"
                 "--export=ampk_fenv_call" "--export=ampk_fenv_enter" "--export=ampk_fenv_leave" "--export=ampk_fenv_read")))
 
-;; Link the wasm32 objects with every kernel exported, or a SKIP line when wasm-ld is missing.
-(def- wasm-link-run ((dir str) (objs (list str))) -> i64 (!io !fs !fs-ro !exec)
+;; Link scalar, SIMD128 and Relaxed-SIMD wasm modules, audit opcodes, and run tier dispatch/fenv tests.
+(def- wasm-link-run ((cl str) (dir str) (objs (list str)) (sobjs (list str)) (robjs (list str))) -> i64 (!io !fs !fs-ro !exec)
   (let ((ld (tc/find-wasm-ld)))
     (if (null ld)
       (skip "wasm32 link: wasm-ld not found (set WASM_LD or put wasm-ld on PATH)")
-      (let ((l (sh/exec-cmd (cons ld (cons "--no-entry" (append (wasm-exports) (append (list "-o" (cat dir "/ampk.wasm")) objs)))) "")))
-        (if (fx= (at l 0) 0)
-          (progn (print "[PASS] wasm32 link of every unit, every kernel exported") 0)
-          (progn (print-err (cat "[FAIL] wasm32 link: " (at l 2))) 1))))))
+      (let* ((w0 (cat dir "/ampk.wasm"))
+             (ws (cat dir "/ampk-simd128.wasm"))
+             (wr (cat dir "/ampk-relaxed.wasm"))
+             (l0 (sh/exec-cmd (cons ld (cons "--no-entry" (append (wasm-exports) (append (list "-o" w0) objs)))) ""))
+             (ls (sh/exec-cmd (cons ld (cons "--no-entry" (append (append (wasm-exports) (wasm-simd-exports)) (append (list "-o" ws) sobjs)))) ""))
+             (lr (sh/exec-cmd (cons ld (cons "--no-entry" (append (append (wasm-exports) (wasm-relaxed-exports)) (append (list "-o" wr) robjs)))) "")))
+        (if (or (not (fx= (at l0 0) 0)) (not (fx= (at ls 0) 0)) (not (fx= (at lr 0) 0)))
+          (progn (print-err (cat "[FAIL] wasm32 link: " (cat (at l0 2) (cat (at ls 2) (at lr 2))))) 1)
+          (let* ((_p (print "[PASS] wasm32 link of scalar, SIMD128 and Relaxed-SIMD modules, every kernel exported"))
+                 (od (find-a64-objdump (sh/sys-which "objdump")))
+                 (f-op (if (null od)
+                         (skip "wasm opcode audit: llvm-objdump not found (set LLVM_OBJDUMP)")
+                         (fx+ (fx+ (wasm-opcode-canary cl od dir)
+                                   (audit-wasm-opcodes od ws t nil "SIMD128"))
+                              (fx+ (audit-wasm-opcodes od wr t t "Relaxed-SIMD")
+                                   (audit-wasm-nonrelaxed-objs od robjs)))))
+                 (f-tr (run-wasm-tier-tests cl ld dir)))
+            (fx+ f-op f-tr)))))))
 
 ;; The host's (uname -s . uname -m).
 (def- host-os-arch () -> (pair str str) (!io !exec) (tc/host-os-arch))
@@ -1563,15 +1755,24 @@
                 (t (footprint-a64 cl lld dir))))
          (cond
            ((or (null wcl) (null wld)) (skip "footprint wasm32: no wasm32 clang or wasm-ld"))
-           (t (let* ((stripped (cat dir "/ampk-stripped.wasm"))
-                     (kstripped (cat dir "/ampk-kernels-stripped.wasm"))
-                     (l (sh/exec-cmd (append (cons wld (cons "--no-entry" (cons "--strip-all" (wasm-exports)))) (cons "-o" (cons stripped (wasm-objs (units) dir)))) ""))
-                     (kl (sh/exec-cmd (append (cons wld (cons "--no-entry" (cons "--strip-all" (wasm-kernel-exports))))
-                                              (cons "-o" (cons kstripped (wasm-objs (kernel-units (units)) dir)))) "")))
-                (if (and (fx= (at l 0) 0) (fx= (at kl 0) 0))
-                  (gate-footprint "wasm32 prototype (scalar modules, custom sections stripped; the browser and WASI artifacts and glue land in Wave 3)"
-                                  (file-bytes kstripped) (file-bytes stripped))
-                  (progn (print-err (cat "[FAIL] footprint wasm32 link: " (cat (at l 2) (at kl 2)))) 1))))))))
+           (t (let* ((ws (cat dir "/ampk-simd128-stripped.wasm"))
+                     (kws (cat dir "/ampk-simd128-kernels-stripped.wasm"))
+                     (wr (cat dir "/ampk-relaxed-stripped.wasm"))
+                     (kwr (cat dir "/ampk-relaxed-kernels-stripped.wasm"))
+                     (ls (sh/exec-cmd (append (cons wld (cons "--no-entry" (cons "--strip-all" (append (wasm-exports) (wasm-simd-exports)))))
+                                              (cons "-o" (cons ws (wasm-objs-tag (units) dir "s")))) ""))
+                     (kls (sh/exec-cmd (append (cons wld (cons "--no-entry" (cons "--strip-all" (append (wasm-kernel-exports) (wasm-simd-exports)))))
+                                               (cons "-o" (cons kws (wasm-objs-tag (kernel-units (units)) dir "s")))) ""))
+                     (lr (sh/exec-cmd (append (cons wld (cons "--no-entry" (cons "--strip-all" (append (wasm-exports) (wasm-relaxed-exports)))))
+                                              (cons "-o" (cons wr (wasm-objs-tag (units) dir "r")))) ""))
+                     (klr (sh/exec-cmd (append (cons wld (cons "--no-entry" (cons "--strip-all" (append (wasm-kernel-exports) (wasm-relaxed-exports)))))
+                                               (cons "-o" (cons kwr (wasm-objs-tag (kernel-units (units)) dir "r")))) "")))
+                (fx+ (if (and (fx= (at ls 0) 0) (fx= (at kls 0) 0))
+                       (gate-footprint "wasm32 SIMD128 (custom sections stripped)" (file-bytes kws) (file-bytes ws))
+                       (progn (print-err (cat "[FAIL] footprint wasm32 SIMD128 link: " (cat (at ls 2) (at kls 2)))) 1))
+                     (if (and (fx= (at lr 0) 0) (fx= (at klr 0) 0))
+                       (gate-footprint "wasm32 Relaxed-SIMD (custom sections stripped)" (file-bytes kwr) (file-bytes wr))
+                       (progn (print-err (cat "[FAIL] footprint wasm32 Relaxed-SIMD link: " (cat (at lr 2) (at klr 2)))) 1)))))))))
 
 ;; The .c files of ext/ml_mobile/, sorted.
 (def- ext-c-files () -> (list str) !fs-ro

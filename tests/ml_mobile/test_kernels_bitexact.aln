@@ -980,28 +980,45 @@
   (append (kernel-srcs) (append (list "ext/ml_mobile/ampk_tier_dotprod.c" "ext/ml_mobile/ampk_tier_i8mm.c" "ext/ml_mobile/ampk_fenv.c")
                                 (inputs-of "harness-wasm"))))
 
-;; Compile each source for wasm32 at opt into dir; returns (objects . first failing result or nil).
-(def- wasm-objs ((cl str) (opt str) (srcs (list str)) (dir str) (acc (list str))) -> (pair (list str) (? (vec any))) (!io !fs-ro !exec)
+;; Compile each source for wasm32 at opt with extra ISA flags into dir; returns (objects . first failing result or nil).
+(def- wasm-objs-ext ((cl str) (opt str) (tag str) (extra (list str)) (relaxed bool) (srcs (list str)) (dir str) (acc (list str)))
+  -> (pair (list str) (? (vec any))) (!io !fs-ro !exec)
   (if (null srcs)
     (cons (reverse acc) nil)
-    (let* ((o (cat dir (cat "/w" (cat opt (cat "-" (cat (sh/basename (car srcs)) ".o"))))))
-           (c (sh/exec-cmd (cons cl (append (tc/base-flags) (list "--target=wasm32-unknown-unknown" "-ffreestanding" opt "-c"
-                                                                  (car srcs) "-o" o))) "")))
-      (if (fx= (at c 0) 0) (wasm-objs cl opt (cdr srcs) dir (cons o acc)) (cons nil c)))))
+    (let* ((src (car srcs))
+           (o (cat dir (cat "/w" (cat tag (cat opt (cat "-" (cat (sh/basename src) ".o")))))))
+           (uflags (cond
+                     ((and relaxed (s/contains src "ampk_tier_wasm_relaxed"))
+                      (append extra (list "-mrelaxed-simd")))
+                     ((and relaxed (or (s/contains src "ampk_tiers") (s/contains src "ampk_cpu")))
+                      (append extra (list "-DAMPK_WASM_RELAXED_BUILD")))
+                     (t extra)))
+           (c (sh/exec-cmd (cons cl (append (tc/base-flags)
+                                            (append (list "--target=wasm32-unknown-unknown" "-ffreestanding" opt)
+                                                    (append uflags (list "-c" src "-o" o))))) "")))
+      (if (fx= (at c 0) 0) (wasm-objs-ext cl opt tag extra relaxed (cdr srcs) dir (cons o acc)) (cons nil c)))))
 
-;; Build the wasm32 harness at opt (every kernel exported, so all of them link): the compile result.
-(def- build-wasm ((cl str) (ld str) (opt str) (dir str) (wasm str)) -> (vec any) (!io !fs-ro !exec)
-  (let* ((objs (wasm-objs cl opt (wasm-srcs) dir nil))
+;; Build one wasm32 harness variant (scalar, simd128, or relaxed) at opt.
+(def- build-wasm-var ((cl str) (ld str) (opt str) (tag str) (extra (list str)) (relaxed bool) (dir str) (wasm str))
+  -> (vec any) (!io !fs-ro !exec)
+  (let* ((srcs (append (wasm-srcs) (list "ext/ml_mobile/ampk_tier_wasm.c" "ext/ml_mobile/ampk_tier_wasm_relaxed.c")))
+         (objs (wasm-objs-ext cl opt tag extra relaxed srcs dir nil))
          (err (cdr objs)))
     (if (not (null err))
       err
       (sh/exec-cmd (cons ld (append (list "--no-entry" "--export=hx_wasm_buffer" "--export=hx_wasm_capacity"
+                                          "--export=hx_wasm_arg_buffer" "--export=hx_wasm_run_arg"
                                           "--export=hx_wasm_run" "--export=ampk_quant_a8_32_scalar"
                                           "--export=ampk_dot_q8_0_a8_32_scalar" "--export=ampk_dot_q4_0_a8_32_scalar"
                                           "--export=ampk_dot_f32_scalar" "-o" wasm)
                                     (car objs))) ""))))
 
-;; The scalar tier compiled to wasm32 over every vector record, under node and under bun, at each level.
+;; Probe whether JS engine supports WebAssembly relaxed SIMD using a dedicated known-good 37-byte probe
+;; (never probes the test artifact itself, so a malformed artifact on a relaxed-capable engine always fails).
+(def- engine-supports-relaxed ((eng str)) -> bool (!io !exec)
+  (fx= (at (sh/exec-cmd (list eng (input-of "wasm-driver") "--probe-relaxed") "") 0) 0))
+
+;; Scalar, SIMD128 and Relaxed-SIMD tiers compiled to wasm32 over every vector record, under node and bun.
 (def- run-wasm ((opts (list str)) (dir str) (vec-path (pair str str))) -> i64 (!io !fs !fs-ro !exec)
   (let ((cl (tc/find-wasm-clang dir)) (ld (tc/find-wasm-ld)) (nd (sh/which "node")) (bn (sh/which "bun")))
     (cond
@@ -1011,25 +1028,40 @@
                    (if (null bn) (tc/skip "bit-exact kernels wasm32 under bun: bun not found") 0))
               (run-wasm-opts cl ld (append (if (null nd) nil (list nd)) (if (null bn) nil (list bn))) opts dir vec-path))))))
 
-;; One wasm32 build per level, run under every available engine.
+;; One wasm32 build per level across scalar, wasm_simd128 and wasm_relaxed, run under available engines.
 (def- run-wasm-opts ((cl str) (ld str) (engines (list str)) (opts (list str)) (dir str) (vec-path (pair str str))) -> i64 (!io !fs-ro !exec)
   (if (null opts)
     0
-    (let* ((wasm (cat dir (cat "/harness" (cat (car opts) ".wasm"))))
-           (c (build-wasm cl ld (car opts) dir wasm))
-           (built (if (fx= (at c 0) 0)
-                    0
-                    (progn (print-err (cat "[FAIL] wasm32 harness build clang" (cat (car opts) (cat ": " (at c 2))))) 1))))
-      (fx+ (fx+ built (if (fx= built 0) (run-engines (cat "clang" (car opts)) c engines wasm vec-path) 0))
-           (run-wasm-opts cl ld engines (cdr opts) dir vec-path)))))
+    (let* ((opt (car opts))
+           (ws (cat dir (cat "/harness-scalar" (cat opt ".wasm"))))
+           (wv (cat dir (cat "/harness-simd128" (cat opt ".wasm"))))
+           (wr (cat dir (cat "/harness-relaxed" (cat opt ".wasm"))))
+           (cs (build-wasm-var cl ld opt "sc" nil nil dir ws))
+           (cv (build-wasm-var cl ld opt "sm" (list "-msimd128") nil dir wv))
+           (cr (build-wasm-var cl ld opt "rx" (list "-msimd128") t dir wr))
+           (fs (if (fx= (at cs 0) 0) (run-engines "scalar" (cat "clang" opt) cs engines ws vec-path nil nil)
+                 (progn (print-err (cat "[FAIL] wasm32 scalar build clang" (cat opt (cat ": " (at cs 2))))) 1)))
+           (fv (if (fx= (at cv 0) 0) (run-engines "wasm_simd128" (cat "clang" opt) cv engines wv vec-path (list "wasm_simd128") nil)
+                 (progn (print-err (cat "[FAIL] wasm32 simd128 build clang" (cat opt (cat ": " (at cv 2))))) 1)))
+           (fr (if (fx= (at cr 0) 0) (run-engines "wasm_relaxed" (cat "clang" opt) cr engines wr vec-path (list "wasm_relaxed") t)
+                 (progn (print-err (cat "[FAIL] wasm32 relaxed build clang" (cat opt (cat ": " (at cr 2))))) 1))))
+      (fx+ (fx+ fs (fx+ fv fr)) (run-wasm-opts cl ld engines (cdr opts) dir vec-path)))))
 
-;; Run one wasm32 harness under each engine.
-(def- run-engines ((label str) (c (vec any)) (engines (list str)) (wasm str) (vec-path (pair str str))) -> i64 (!io !exec)
+;; Run one wasm32 harness under each engine (for relaxed modules, skips engines that reject relaxed SIMD cleanly).
+(def- run-engines ((tier str) (label str) (c (vec any)) (engines (list str)) (wasm str)
+                   (vec-path (pair str str)) (tail (list str)) (relaxed bool)) -> i64 (!io !exec)
   (if (null engines)
     0
-    (fx+ (run-built (cat "scalar tier wasm32 " (cat label (cat " under " (sh/basename (car engines))))) c
-                    (list (car engines) (input-of "wasm-driver") wasm) vec-path nil)
-         (run-engines label c (cdr engines) wasm vec-path))))
+    (let* ((eng (car engines))
+           (ename (sh/basename eng))
+           (full-lbl (cat tier (cat " tier wasm32 " (cat label (cat " under " ename)))))
+           (r0 (if (and relaxed (not (engine-supports-relaxed eng)))
+                 (let ((chk (sh/exec-cmd (list eng (input-of "wasm-driver") "--expect-invalid" wasm) "")))
+                   (if (fx= (at chk 0) 0)
+                     (tc/skip (cat full-lbl ": engine lacks WebAssembly relaxed SIMD (probe + artifact cleanly rejected)"))
+                     (progn (print-err (cat "[FAIL] " (cat full-lbl ": expected WebAssembly.validate rejection"))) 1)))
+                 (run-built full-lbl c (list eng (input-of "wasm-driver") wasm) vec-path tail))))
+      (fx+ r0 (run-engines tier label c (cdr engines) wasm vec-path tail relaxed)))))
 
 ;; The native -O2 harness of the first available compiler, rerun with a hostile caller environment for every
 ;; native tier; on an AArch64 host whose CPU lacks DotProd, the native DotProd runs are an explicit skip.
