@@ -772,10 +772,82 @@
          (ok (chk (fx= (at e2e-r 0) 0) (cat "D3: stage1_test.aln E2E passes: " (at e2e-r 2)) ok)))
     ok))
 
+;; Test boundary hardening: ELF64 52-bit span bounds, BootHandoff base+len overflow, TPM nonce match & dead-claim no-ops.
+(def- test-boundary-hardening () -> bool !io
+  (let* ((segs (list (bc/make-ramspan 1048576 4096)))
+         (rx (mk-phdr 1 5 4096 1048576 1048576 4096 4096 4096))
+         (elf1 (build-elf 2 62 1048576 (list rx) nil 4096))
+         (rams1 (list (bc/make-ramspan 1048576 16777216)))
+         ;; Overflowing reserved-span (wraps 61-bit fx+ or exceeds BA-MAX-ID sum) and negative RAM span rejected!
+         (elf-ovf-rsv (bc/bpk-elf64-admit elf1 1 rams1 (list (bc/make-ramspan 1048576 1152921504606846975))))
+         (elf-ovf-sum (bc/bpk-elf64-admit elf1 1 rams1 (list (bc/make-ramspan (fx- (ba/BA-MAX-ID) 100) 4096))))
+         (elf-neg-ram (bc/bpk-elf64-admit elf1 1 (list (bc/make-ramspan -4096 16777216)) nil))
+         ;; BootHandoff init/region RAM & media base+len exceeding BA-MAX-ID rejected!
+         (ho-init-ovf (bc/make-boothandoff "" 0 1 0 0 100 100 1 1 0 "" 1 1 0 0 0 0 0 0 0 1 (bc/bpk-zero32) (sha256 "L")
+                        1 1 0 0 (sha256 "A1") "A1" "" 0 0 0 "" (ctl/BPK-ST-GOOD) 1 0 "" 5000 30000 nil
+                        (sha256 "AM") (sha256 "BM") 1048576 segs (ba/BA-MAX-ID) (ba/BA-MAX-ID) 0 0 0
+                        (bc/bpk-empty-rv 2) (bc/bpk-empty-rv 3) (bc/bpk-empty-rv 1) 1 0 "" 0 0 0 0 0 0 0 0))
+         (ho-reg-ovf (bc/make-boothandoff "" 0 1 0 0 100 100 1 1 0 "" 1 1 0 0 0 0 0 0 0 1 (bc/bpk-zero32) (sha256 "L")
+                       1 1 0 0 (sha256 "A1") "A1" "" 0 0 0 "" (ctl/BPK-ST-GOOD) 1 0 "" 5000 30000 nil
+                       (sha256 "AM") (sha256 "BM") 1048576 segs 0 0 (ba/BA-MAX-ID) 0 (ba/BA-MAX-ID)
+                       (bc/bpk-empty-rv 2) (bc/bpk-empty-rv 3) (bc/bpk-empty-rv 1) 1 0 "" 0 0 0 0 0 0 0 0))
+         (ho-media-ovf (bc/make-boothandoff "" 0 1 0 0 100 100 1 1 0 "" 1 1 0 0 0 0 0 0 0 1 (bc/bpk-zero32) (sha256 "L")
+                         1 1 0 0 (sha256 "A1") "A1" "" 0 0 0 "" (ctl/BPK-ST-GOOD) 1 0 "" 5000 30000 nil
+                         (sha256 "AM") (sha256 "BM") 1048576 segs 0 0 0 (ba/BA-MAX-ID) 1
+                         (bc/bpk-empty-rv 2) (bc/bpk-empty-rv 3) (bc/bpk-empty-rv 1) 1 0 "" 0 0 0 0 0 0 0 0))
+         ;; TPM bpk-health-issue refuses mismatched boot_nonce; C4/C4r/R0 no-op paths refuse dead ClaimPort or stale store!
+         (au (sample-aosu1 5 1 3))
+         (r0 (ctl/make-bootcontrol 0 2 2 0 (ctl/BPK-ST-GOOD) 2 (ctl/BPK-ST-GOOD) 2 (sha256 "RA") (sha256 "RB") 5 1 5 1))
+         (ho-t (sample-handoff (s/repeat "A" 16) segs 0 1 1 (ctl/BPK-ST-GOOD) 1 (ctl/bpk-aosc-encode r0) au 1 1
+                               (bc/bpk-empty-rv 1)))
+         (sw1 (cm/bpk-store-publish-mount (cm/bpk-store-status-init)))
+         (sw-inv (cm/bpk-store-invalidate sw1))
+         (bad-bn (cm/bpk-health-issue ho-t (cm/BPK-PROF-T2-TPM) (s/repeat "B" 16) sw1 nil t t
+                                      3 3 0 2000 1200 500 1000 (sha256 "C") (sha256 "G") t t t t))
+         (svc0 (res/ok-val (cm/bpk-commit-init ho-t (cm/BPK-PROF-T2-TPM) sw1 "" nil nil)))
+         (svc1 (cm/commitres-svc (cm/bpk-commit-issue-token svc0 sw1 t 3 3 0 2000 1200 500 1000 (sha256 "C") (sha256 "G") t t t t)))
+         (cp (cm/bpk-claim-port-from-word (cm/bootcommitsvc-token svc1) t))
+         (fp-at5 (ctl/make-floorport t 100 8
+                   (lambda ((st any) (tgt i64)) -> ctl/PortRes (ctl/make-portres st (ctl/BPK-PORT-OK) 1 ""))
+                   (lambda ((st any)) -> ctl/PortRes (ctl/make-portres st (ctl/BPK-PORT-OK) 5 ""))
+                   (lambda ((st any)) -> ctl/PortRes (ctl/make-portres st (ctl/BPK-PORT-OK) 0 ""))))
+         (c4-dead (cm/bpk-commit-c4 svc1 fp-at5 0 cp (cons sw1 nil)))
+         (c4-badsw (cm/bpk-commit-c4 svc1 fp-at5 0 cp (cons sw-inv t)))
+         (svc-c4 (cm/commitres-svc (cdr (cm/bpk-commit-c4 svc1 fp-at5 0 cp (cons sw1 t)))))
+         (c4r-dead (cm/bpk-commit-c4r svc-c4 fp-at5 0 cp (cons sw1 nil)
+                                      (cm/make-recwitness 2 5 (sha256 "REC-AOSU1") 2 3 (s/repeat "A" 16) 42 1 t)))
+         (c4r-badsw (cm/bpk-commit-c4r svc-c4 fp-at5 0 cp (cons sw-inv t)
+                                       (cm/make-recwitness 2 5 (sha256 "REC-AOSU1") 2 3 (s/repeat "A" 16) 42 1 t)))
+         (svc-c4r (cm/commitres-svc (cdr (cm/bpk-commit-c4r svc-c4 fp-at5 0 cp (cons sw1 t)
+                                                            (cm/make-recwitness 2 5 (sha256 "REC-AOSU1") 2 3 (s/repeat "A" 16) 42 1 t)))))
+         (r0-dead (cm/bpk-commit-r0 svc-c4r (lambda ((s any) (idx i64) (w str)) -> (pair any bool) (cons s t)) 0 cp (cons sw1 nil)))
+         (r0-badsw (cm/bpk-commit-r0 svc-c4r (lambda ((s any) (idx i64) (w str)) -> (pair any bool) (cons s t)) 0 cp (cons sw-inv t)))
+         (ok t)
+         (ok (chk (and (res/err-p elf-ovf-rsv) (res/err-p elf-ovf-sum) (res/err-p elf-neg-ram)
+                       (res/err-p (bc/bpk-handoff-encode ho-init-ovf)) (res/err-p (bc/bpk-handoff-encode ho-reg-ovf))
+                       (res/err-p (bc/bpk-handoff-encode ho-media-ovf)))
+                  "H1: ELF64 rejects out-of-52-bit/negative spans and BootHandoff rejects init/region RAM & media overflow" ok))
+         (ok (chk (and (res/err-p bad-bn)
+                       (not (fx= (cm/commitres-status (cdr c4-dead)) 0))
+                       (not (cm/bootcommitsvc-c4-done (cm/commitres-svc (cdr c4-dead))))
+                       (not (fx= (cm/commitres-status (cdr c4-badsw)) 0))
+                       (not (cm/bootcommitsvc-c4-done (cm/commitres-svc (cdr c4-badsw))))
+                       (not (fx= (cm/commitres-status (cdr c4r-dead)) 0))
+                       (not (cm/bootcommitsvc-c4r-done (cm/commitres-svc (cdr c4r-dead))))
+                       (not (fx= (cm/commitres-status (cdr c4r-badsw)) 0))
+                       (not (cm/bootcommitsvc-c4r-done (cm/commitres-svc (cdr c4r-badsw))))
+                       (not (fx= (cm/commitres-status (cdr r0-dead)) 0))
+                       (not (cm/bootcommitsvc-r0-done (cm/commitres-svc (cdr r0-dead))))
+                       (not (fx= (cm/commitres-status (cdr r0-badsw)) 0))
+                       (not (cm/bootcommitsvc-r0-done (cm/commitres-svc (cdr r0-badsw)))))
+                  "H2: bpk-health-issue rejects TPM nonce mismatch and C4/C4r/R0 no-op paths refuse dead ClaimPort/store" ok)))
+    ok))
+
 ;; Main entrypoint.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
   (let ((ok (and (test-handoff-and-secrets) (test-elf64-admission) (test-ring-and-tokens)
-                 (test-commit-phases) (test-commit-nontpm-and-c3) (test-formatter) (test-stage1-gate-and-e2e))))
+                 (test-commit-phases) (test-commit-nontpm-and-c3) (test-formatter)
+                 (test-boundary-hardening) (test-stage1-gate-and-e2e))))
     (if ok
         (progn (print "[PASS] run_os_stage1_commit_test: all handoff, ELF64, commit, formatter & Stage 1 checks passed") 0)
       (progn (print-err "[FAIL] run_os_stage1_commit_test: one or more checks failed") 1))))
