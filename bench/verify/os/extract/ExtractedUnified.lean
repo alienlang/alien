@@ -136,7 +136,7 @@ def upt_map (pt : Slice) (va : W) (phys : W) (flags : W) : Option (Prod W Slice)
   if ((flags &&& (3 : W)) == (3 : W)) then
   some ((-3 : W), pt)
   else
-  if (((phys &&& (4095 : W)) != (0 : W)) || (!(((BitVec.ule (16777216 : W) phys) && (BitVec.ult phys (33554432 : W))) || ((BitVec.ule (34603008 : W) phys) && (BitVec.ult phys (37748736 : W)))))) then
+  if (((phys &&& (4095 : W)) != (0 : W)) || (!(((BitVec.ule (16777216 : W) phys) && (BitVec.ult phys (33554432 : W))) || ((BitVec.ule (33832960 : W) phys) && (BitVec.ult phys (36978688 : W)))))) then
   some ((-5 : W), pt)
   else
   let off_1 : W := (((va >>> 12) &&& (511 : W)) <<< 3)
@@ -273,17 +273,17 @@ def elf_phdr_check (img : Slice) (i : W) : Option (W) :=
 
 /-- Extracted from Typed Alien-S `(def cap_grant ...)`. -/
 def cap_grant (caps : Slice) (objs : Slice) (route : W) (mask : W) : Option (Prod W Slice) :=
-  if (BitVec.slt caps.len (8192 : W)) then
+  if (BitVec.slt caps.len (16384 : W)) then
   some ((-1 : W), caps)
   else
   let slot_1 : W := (route &&& (255 : W))
   let sd_2 : W := ((route >>> 8) &&& (255 : W))
   let dd_3 : W := ((route >>> 16) &&& (255 : W))
-  if ((BitVec.ult (15 : W) slot_1) || ((BitVec.ult (15 : W) sd_2) || (BitVec.ult (15 : W) dd_3))) then
+  if ((BitVec.ult (31 : W) slot_1) || ((BitVec.ult (15 : W) sd_2) || (BitVec.ult (15 : W) dd_3))) then
   some ((-1 : W), caps)
   else
-  let so_4 : W := ((sd_2 <<< 9) + (slot_1 <<< 5))
-  let doff_5 : W := ((dd_3 <<< 9) + (slot_1 <<< 5))
+  let so_4 : W := ((sd_2 <<< 10) + (slot_1 <<< 5))
+  let doff_5 : W := ((dd_3 <<< 10) + (slot_1 <<< 5))
   Option.bind (caps.load so_4 26 2) (fun ld_6 =>
   if (ld_6 == (0 : W)) then
   some ((-1 : W), caps)
@@ -296,16 +296,18 @@ def cap_grant (caps : Slice) (objs : Slice) (route : W) (mask : W) : Option (Pro
   let cur_12 : W := cl_11
   Option.bind (caps.load so_4 16 4) (fun ld_13 =>
   let r_14 : W := ((ld_13 &&& mask) &&& (-33 : W))
-  if ((BitVec.sle cep_10 (0 : W)) || ((cep_10 != cur_12) || (r_14 == (0 : W)))) then
+  Option.bind (caps.load doff_5 20 4) (fun ld_15 =>
+  let prev_16 : W := ld_15
+  if ((BitVec.sle cep_10 (0 : W)) || ((cep_10 != cur_12) || ((r_14 == (0 : W)) || ((BitVec.slt prev_16 (0 : W)) || (BitVec.sle (2147483646 : W) prev_16))))) then
   some ((-1 : W), caps)
   else
-  Option.bind (caps.store doff_5 0 8 oid_8) (fun caps_15 =>
-  Option.bind (caps_15.store doff_5 8 8 cep_10) (fun caps_16 =>
-  Option.bind (caps_16.store doff_5 16 4 r_14) (fun caps_17 =>
-  Option.bind (caps_17.store doff_5 20 4 (1 : W)) (fun caps_18 =>
-  Option.bind (caps_18.store doff_5 24 2 (1 : W)) (fun caps_19 =>
-  Option.bind (caps_19.store doff_5 26 2 (1 : W)) (fun caps_20 =>
-  some (r_14, caps_20))))))))))))
+  Option.bind (caps.store doff_5 0 8 oid_8) (fun caps_17 =>
+  Option.bind (caps_17.store doff_5 8 8 cep_10) (fun caps_18 =>
+  Option.bind (caps_18.store doff_5 16 4 r_14) (fun caps_19 =>
+  Option.bind (caps_19.store doff_5 20 4 (prev_16 + (1 : W))) (fun caps_20 =>
+  Option.bind (caps_20.store doff_5 24 2 (1 : W)) (fun caps_21 =>
+  Option.bind (caps_21.store doff_5 26 2 (1 : W)) (fun caps_22 =>
+  some (r_14, caps_22)))))))))))))
 
 /-- Extracted from Typed Alien-S `(def ipc_take ...)`. -/
 def ipc_take (ring : Slice) (out : Slice) : Option (Prod W (Prod Slice Slice)) :=

@@ -55,7 +55,7 @@ u8 st[ST_LEN] __attribute__((aligned(64)));
 u8 mbox[MBOX_LEN] __attribute__((aligned(64)));
 volatile u32 sched_lock, print_lock;
 volatile u64 flag_leaks;
-u64 tsc_khz, lapic_khz, ncpu, boot_tsc, xsave_mode, xcr0_val, pcid_on, cr4_prot_bits;
+u64 tsc_khz, lapic_khz, ncpu, boot_tsc, xsave_mode, xcr0_val, pcid_on, cr4_prot_bits, capstone_mode;
 static u64 ncpu_req, fpu_size;
 static _Alignas(4096) u64 kernel_pt[3][512];
 static _Alignas(16) u64 gdt[MAX_CPUS][9];
@@ -124,6 +124,16 @@ void spin_lock(volatile u32 *l) {
         while (*l) pause();
 }
 void spin_unlock(volatile u32 *l) { __atomic_store_n(l, 0, __ATOMIC_RELEASE); }
+u64 spin_lock_irqsave(volatile u32 *l) {
+    u64 rf;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(rf) :: "memory");
+    spin_lock(l);
+    return rf;
+}
+void spin_unlock_irqrestore(volatile u32 *l, u64 rf) {
+    spin_unlock(l);
+    if (rf & 0x200ull) __asm__ volatile("sti" ::: "memory");
+}
 u64 g64(const u8 *p, u64 off) {
     u64 v;
     memcpy(&v, p + off, 8);
@@ -293,6 +303,7 @@ static u64 kernel_pte_want(u64 pa) {
     u64 ro_hi = (u64)(uintptr_t)__kernel_ro_end, lv = (u64)(uintptr_t)__alien_leaves_vma;
     u64 lv_hi = (u64)(uintptr_t)__alien_leaves_end;
     if (pa == 0) return 0;
+    if (capstone_mode && pa == G_PVH_INFO) return pa | g | NX_BIT;
     if (pa == G_AP_TRAMP || (pa >= text_lo && pa < text_hi)) return pa | g;
     if (lv_hi > lv && pa >= (lv & ~4095ull) && pa < lv_hi) return pa | g;
     if (pa >= text_hi && pa < ro_hi) return pa | g | NX_BIT;
@@ -445,6 +456,7 @@ static void parse_boot(void) {
     const char *cmd = (const char *)(uintptr_t)si->cmdline_paddr;
     tsc_khz = cmdline_value(cmd, "tsc_khz");
     ncpu_req = cmdline_value(cmd, "cpus");
+    capstone_mode = cmdline_value(cmd, "capstone");
     if (tsc_khz < 100000 || ncpu_req < 1 || ncpu_req > MAX_CPUS) panic("bad cpus= or tsc_khz= boot parameter");
 }
 static void lapic_calibrate(void) {
@@ -484,15 +496,16 @@ void kick_cpu(unsigned c) {
 
 /* ---- Scheduler glue: the leaves pick and swap contexts; the glue switches FPU state and CR3 under the lock ---- */
 static void switch_cr3(struct percpu *p, u64 cr3) {
-    if (p->cr3 != cr3) {
+    if (__atomic_load_n(&p->cr3, __ATOMIC_RELAXED) != cr3) {
         write_cr3(cr3); /* no PCID no-flush bit: a resumed PCID always starts with a cold TLB */
-        p->cr3 = cr3;
+        __atomic_store_n(&p->cr3, cr3, __ATOMIC_RELEASE);
     }
 }
 static void finish_switch(unsigned c, i64 prev, i64 next) {
     fpu_switch(prev, next);
     if (next >= 0) doms[next].cpu_mask |= 1u << c;
     switch_cr3(&percpu[c], next >= 0 ? doms[next].cr3 : (u64)(uintptr_t)kernel_pml4);
+    __atomic_add_fetch(&percpu[c].cr3_gen, 1, __ATOMIC_RELEASE);
 }
 void resched_locked(u64 *f, unsigned c) {
     i64 prev = (i64)g64(st, ST_CPU(c) + P_CUR);
@@ -522,9 +535,11 @@ static void timer_tick(u64 *f, int eoi) {
     unsigned c = cpu_id();
     struct percpu *p = &percpu[c];
     if ((f[F_CS] & 3) == 0 && (i64)g64(st, ST_CPU(c) + P_CUR) >= 0) {
+        if (capstone_mode && c == 0) capstone_timer_tick();
         if (eoi) lapic_eoi(LAPIC, LAPIC_LEN); /* a syscall waiting for I/O is never preempted */
         return;
     }
+    if (capstone_mode && c == 0) capstone_timer_tick();
     spin_lock(&sched_lock);
     if (c == 0 && sched_deadline && (t0 >= sched_deadline || !live_domains())) {
         run_timed_out = t0 >= sched_deadline && live_domains();
@@ -811,6 +826,7 @@ _Noreturn void kernel_main(void) {
     st_reset();
     dom_boot();
     dev_boot();
+    if (capstone_mode) capstone_boot_stage1();
     print("AlienOS unified x86-64");
     kv("cpus", ncpu);
     kv("tsc_khz", tsc_khz);
