@@ -2226,7 +2226,7 @@
 (def xa-lean-inst-checks (ins va tbl acc)
   (let ((op (car ins)))
     (case op
-      ((0 21 46 48 49 50 51 52 53 54 55 68 75 103 104 105) acc)
+      ((0 21 46 48 49 50 51 52 53 54 55 68 75 103 104 105 243 244) acc)
       (191 (if (or (null (cdr ins))
                    (and (null (cdr (cdr ins))) (numberp (nth 1 ins)) (not (f64p (nth 1 ins))) (>= (nth 1 ins) 0)
                         (<= (nth 1 ins) 31)))
