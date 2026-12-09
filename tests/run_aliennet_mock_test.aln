@@ -759,7 +759,24 @@
          (p-sb (wp/os-net-wasm-port-dispatch (nw/wasmlivestate-port (nw/livestepresult-state r-p0))
                                              (wp/WasmSysClose stale-boot hid-p hgen-p)))
          (p-poll (wp/os-net-wasm-port-dispatch (wp/wasmportresult-port p-sb)
-                                               (wp/WasmSysPoll browser hid-p hgen-p))))
+                                               (wp/WasmSysPoll browser hid-p hgen-p)))
+         ;; 4. Empty non-final BYOB read during 1-byte probe-pending clears probe and re-arms cleanly.
+         (dspec5 (cs/make-netderivespec 1 16 4 1 0 0 "example.com" 443 443 4 0 1024 5 0))
+         (r-d5 (nw/os-net-wasm-live-derive ls0 browser 3 5 dspec5))
+         (slot5 (nw/livestepresult-child-slot r-d5))
+         (r-pe0 (nw/os-net-wasm-live-b1-dispatch (nw/livestepresult-state r-d5) browser slot5 "https://example.com/pe" "GET" nil nil "" 0 (env-for "https://example.com/pe")))
+         (bid-pe (cmd-bid (nw/livestepresult-cmd r-pe0)))
+         (hid-pe (abi/netoutcome-handle (nw/livestepresult-outcome r-pe0)))
+         (hgen-pe (abi/netoutcome-handle-gen (nw/livestepresult-outcome r-pe0)))
+         (r-pe1 (nw/os-net-wasm-live-b9-head-begin (nw/livestepresult-state r-pe0) bid-pe 200))
+         (r-pe2 (nw/os-net-wasm-live-b9-head-commit (nw/livestepresult-state r-pe1) bid-pe -1))
+         (pl-pe1 (nw/os-net-wasm-live-b9-byob-plan (nw/livestepresult-state r-pe2) bid-pe))
+         (r-pe3 (nw/os-net-wasm-live-b9-byob-chunk (car pl-pe1) bid-pe "hello" nil nil))
+         (pl-pe2 (nw/os-net-wasm-live-b9-byob-plan (nw/livestepresult-state r-pe3) bid-pe))
+         (r-pe4 (nw/os-net-wasm-live-b9-byob-chunk (car pl-pe2) bid-pe "" nil nil))
+         (pl-pe3 (nw/os-net-wasm-live-b9-byob-plan (nw/livestepresult-state r-pe4) bid-pe))
+         (r-pe5 (nw/os-net-wasm-live-b9-byob-chunk (car pl-pe3) bid-pe "" t nil))
+         (r-per (nw/os-net-wasm-live-recv (nw/livestepresult-state r-pe5) browser hid-pe hgen-pe 64)))
     (section "CR2 shared 2 MiB BYOB pool, bridge deletion & stale-boot close"
              (list
                (ck "7 settled 4-unit bridges hold 1835008 B in core and 0 bridges in map"
@@ -775,7 +792,15 @@
                (ck "stale-boot WasmSysClose returns ERR_PRINCIPAL and keeps live handle for owner poll"
                    (and (equal (abi/netoutcome-code (wp/wasmportresult-outcome p-sb)) "ERR_PRINCIPAL")
                         (has (wp/wasmportstate-handles (wp/wasmportresult-port p-sb)) hid-p)
-                        (not (equal (abi/netoutcome-code (wp/wasmportresult-outcome p-poll)) "ERR_PERM"))))))))
+                        (not (equal (abi/netoutcome-code (wp/wasmportresult-outcome p-poll)) "ERR_PERM"))))
+               (ck "empty non-final BYOB read during 1-byte probe-pending clears probe, re-arms 1 B & finishes EOF"
+                   (and (fx= (cdr pl-pe1) 5)
+                        (fx= (cdr pl-pe2) 1)
+                        (is-ok-p (nw/livestepresult-outcome r-pe4))
+                        (fx= (cdr pl-pe3) 1)
+                        (is-ok-p (nw/livestepresult-outcome r-pe5))
+                        (equal (abi/netoutcome-code (nw/livestepresult-outcome r-pe5)) "eof")
+                        (equal (nw/livestepresult-bytes r-per) "hello")))))))
 
 ;; Clone demo T2H policy granting browser slot 3 up to 3 redirects for K13 redirect tests.
 (def- make-redir-pol () -> prof/NetPolicy
@@ -1475,7 +1500,77 @@
        "const p300 = inst4.exports.alien_wasm_alloc(300);\n"
        "assert.strictEqual(Number(inst4.exports.net_wasm_quarantine(p300, 300n)), 0, 'raw guest >256 latches');\n"
        "inst4.exports.alien_wasm_free(p300, 300);\n"
-       "assert.strictEqual(host4.stats(5, 1).quarantined, true, 'raw guest quarantine latched');\n"
+       "assert.strictEqual(host4.stats(5, 1).quarantined, true, 'raw guest quarantine latched');\n"))
+
+;; Return part 6 of the Node WebAssembly E2E script (createWasmNetHost empty-read & tighter-cap regressions).
+(def- wasm32-e2e-js-part6 () -> str
+  (cat "// Real net_wasm.wasm + createWasmNetHost BYOB empty-read, probe empty-read & tighter maxRespBytes regressions.\n"
+       "const inst5 = await WebAssembly.instantiate(mod, {});\n"
+       "let bp5 = 0;\n"
+       "const host5 = createWasmNetHost(inst5.exports, {\n"
+       "  onBackpressure() { bp5++; },\n"
+       "  onWaitBackpressure() { return new Promise((r) => setTimeout(r, 20)); },\n"
+       "});\n"
+       "assert.strictEqual(host5.boot(1, 1000, true), 0);\n"
+       "function mkByobScriptBody(script) {\n"
+       "  let k = 0, reads = 0, cancels = 0; const viewLens = [];\n"
+       "  const reader = {\n"
+       "    async read(v) {\n"
+       "      reads++; viewLens.push(v.byteLength);\n"
+       "      const op = k < script.length ? script[k++] : 'F';\n"
+       "      if (op === 'E') return { value: new Uint8Array(v.buffer, 0, 0), done: false };\n"
+       "      if (op === 'F') return { value: new Uint8Array(v.buffer, 0, 0), done: true };\n"
+       "      const t = new TextEncoder().encode(op.slice(2));\n"
+       "      const n = Math.min(t.length, v.byteLength);\n"
+       "      v.set(t.subarray(0, n));\n"
+       "      return { value: new Uint8Array(v.buffer, 0, n), done: op[0] === 'T' };\n"
+       "    },\n"
+       "    async cancel() { cancels++; }, releaseLock() {},\n"
+       "  };\n"
+       "  return { body: { getReader() { return reader; }, async cancel() { cancels++; } }, st: () => ({ reads, cancels, viewLens }) };\n"
+       "}\n"
+       "async function runEmptyCase(name, script, expectRx, maxBytesOpt) {\n"
+       "  bp5 = 0;\n"
+       "  const cmd = host5.b1Dispatch(5, 1, 3, 'https://example.com/' + name, 'GET', null, navClean);\n"
+       "  assert.strictEqual(cmd.ok, true, name + ' dispatch');\n"
+       "  const b = mkByobScriptBody(script);\n"
+       "  const cap = maxBytesOpt === undefined ? cmd.maxRespBytes : maxBytesOpt;\n"
+       "  let timer; const to = new Promise((r) => { timer = setTimeout(() => r({ timeout: true }), 4000); });\n"
+       "  const r = await Promise.race([host5.executeFetchCmd(cmd, cap, async () => ({ status: 200, headers: new Headers(), body: b.body }), navClean), to]);\n"
+       "  clearTimeout(timer);\n"
+       "  assert.strictEqual(Boolean(r.timeout), false, name + ' must not stall');\n"
+       "  assert.strictEqual(r.ok, true, name + ' ok'); assert.strictEqual(r.code, 'eof', name + ' eof');\n"
+       "  const rx = []; let eof = false;\n"
+       "  for (let i = 0; i < 64; i++) { const p = host5.recv(5, 1, cmd.handle, cmd.handleGen, 65536); assert.strictEqual(p.ok, true); if (p.eof) { eof = true; break; } if (!p.bytes.byteLength) break; rx.push(new TextDecoder().decode(p.bytes)); }\n"
+       "  assert.strictEqual(eof, true, name + ' recv eof'); assert.strictEqual(rx.join(''), expectRx, name + ' rx exact');\n"
+       "  assert.strictEqual(host5.close(5, 1, cmd.handle, cmd.handleGen).abortBridgeId, 0, name + ' clean close');\n"
+       "  inst5.exports.net_wasm_settle(BigInt(cmd.bridgeId));\n"
+       "  const st = b.st(); assert.strictEqual(st.cancels, 0, name + ' zero cancels'); assert.strictEqual(bp5, 0, name + ' zero bp');\n"
+       "  const s = host5.stats(5, 1);\n"
+       "  assert.strictEqual(s.bridges, 0); assert.strictEqual(s.inflight, 0); assert.strictEqual(s.bufPool, 0); assert.strictEqual(s.headPool, 0);\n"
+       "}\n"
+       "await runEmptyCase('w1-empty-first', ['E', 'D:hello', 'F'], 'hello');\n"
+       "await runEmptyCase('w2-empty-between', ['D:abc', 'E', 'E', 'D:def', 'F'], 'abcdef');\n"
+       "await runEmptyCase('w3-500-empty', Array(500).fill('E').concat(['D:x', 'F']), 'x');\n"
+       "await runEmptyCase('w4-empty-then-final', ['E', 'T:end'], 'end');\n"
+       "await runEmptyCase('w5-control', ['D:plain', 'F'], 'plain');\n"
+       "await runEmptyCase('w6-probe-empty', ['D:hello', 'E', 'E', 'F'], 'hello', 5);\n"
+       "// Tighter caller maxRespBytes < policy cap: view clamped & zero over-limit bytes published to guest.\n"
+       "for (const tc of [{ name: 'tight-5', cap: 5, script: ['D:hello', 'T:OVER'], maxRx: 5, wantLens: [5, 1] }, { name: 'tight-0', cap: 0, script: ['T:x'], maxRx: 0, wantLens: [1] }]) {\n"
+       "  const cmd = host5.b1Dispatch(5, 1, 3, 'https://example.com/' + tc.name, 'GET', null, navClean);\n"
+       "  const b = mkByobScriptBody(tc.script);\n"
+       "  const r = await host5.executeFetchCmd(cmd, tc.cap, async () => ({ status: 200, headers: new Headers(), body: b.body }), navClean);\n"
+       "  assert.strictEqual(r.ok, false, tc.name + ' rejected'); assert.strictEqual(r.code, 'response_too_large', tc.name + ' code');\n"
+       "  assert.deepStrictEqual(b.st().viewLens, tc.wantLens, tc.name + ' BYOB view clamped');\n"
+       "  const rx = []; let eof = false, recvOk = true;\n"
+       "  for (let i = 0; i < 8; i++) { const p = host5.recv(5, 1, cmd.handle, cmd.handleGen, 65536); if (!p.ok) { recvOk = false; break; } if (p.eof) { eof = true; break; } if (!p.bytes.byteLength) break; rx.push(new TextDecoder().decode(p.bytes)); }\n"
+       "  assert.strictEqual(eof, false, tc.name + ' must not mark eof');\n"
+       "  assert.strictEqual(recvOk, false, tc.name + ' must report terminal error');\n"
+       "  assert.ok(rx.join('').length <= tc.maxRx, tc.name + ' zero over-limit bytes published');\n"
+       "  host5.close(5, 1, cmd.handle, cmd.handleGen); inst5.exports.net_wasm_settle(BigInt(cmd.bridgeId));\n"
+       "  const s = host5.stats(5, 1);\n"
+       "  assert.strictEqual(s.bridges, 0); assert.strictEqual(s.inflight, 0); assert.strictEqual(s.bufPool, 0); assert.strictEqual(s.headPool, 0);\n"
+       "}\n"
        "console.log('WASM32_LIVE_E2E_OK');\n"))
 
 ;; Verify CR1 same-generation provenance join (both mismatch directions) and bidirectional quarantine.
@@ -1579,7 +1674,8 @@
                           (wasm32-e2e-js-part2)
                           (wasm32-e2e-js-part3)
                           (wasm32-e2e-js-part4)
-                          (wasm32-e2e-js-part5)))
+                          (wasm32-e2e-js-part5)
+                          (wasm32-e2e-js-part6)))
              (r-node (sh/exec-cmd (list "node" "--input-type=module" "-e" js-src) ""))
              (node-ok (and (fx= (at r-node 0) 0)
                            (s/contains (at r-node 1) "WASM32_LIVE_E2E_OK"))))
