@@ -432,6 +432,7 @@
          (m (xa-sb-put "rt_aead_chacha20_avx512" (list "i64") m))
          (m (xa-sb-put "rt_aead_aes256_gcm_siv_hw" (list "i64") m))
          (m (xa-sb-put "rt_sha512_hw_probe" (list "i64") m))
+         (m (xa-sb-put "rt_wasm_memory_size" (list "i64") m))
          (m (xa-sb-put "rt_sha512_blocks_hw" (list "i64") m))
          (m (xa-sb-put "rt_sha512_blocks_avx512" (list "i64") m))
          (m (xa-sb-put "rt_pqc_hw_probe" (list "i64") m))

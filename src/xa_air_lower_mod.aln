@@ -2685,7 +2685,7 @@
 
 ;; Closed-world guard elision and dual entries over resolved `(fn-sigs defs)`: off under `--trace` and `--no-typecheck`.
 (def xa-air-l-cw-apply (sd cmod tfn)
-  (let ((fn-sigs (nth 0 sd))
+  (let ((fn-sigs (if (xa-tgt-wasm-p (xa-cmod-target-desc cmod)) (xa-sb-put " ?wasm" t (nth 0 sd)) (nth 0 sd)))
         (defs (nth 1 sd)))
     (if (or (not (null (xa-cmod-trace-fn cmod))) (xa-cmod-no-typecheck-p cmod))
       (list fn-sigs (xa-vlin-sv-strip-defs defs cmod))
