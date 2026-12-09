@@ -160,6 +160,9 @@ public final class BackendReuseTest extends Instrumentation {
             && button.getMaxLines() == lines
             && button.getGravity() == gravity && button.isClickable() == clickable
             && button.getTranslationZ() == translationZ, "restore themed button");
+        int themed = button.getCurrentTextColor();
+        backend.setPropInt(2, AmProtocol.PROP_FG_RGBA, (themed << 8) | (themed >>> 24));
+        check(!button.getTextColors().isStateful(), "explicit color equal to the themed color replaces the state list");
         backend.destroyView(2);
     }
 
@@ -188,11 +191,12 @@ public final class BackendReuseTest extends Instrumentation {
         check(!box.getClipToOutline() && box.getOutlineProvider() == ViewOutlineProvider.BOUNDS,
             "unclipping does not remove the live shadow outline");
         backend.setPropInt(1, AmProtocol.PROP_CLIP, 1);
+        backend.setPropInt(2, AmProtocol.PROP_FG_RGBA, 0x000000ff);
         backend.setPropString(1, AmProtocol.PROP_A11Y_ROLE, "chrome:chip_active");
         TextView child = (TextView) backend.getMountedView(2);
         check(child.getCurrentTextColor() != Color.BLACK, "chrome set a custom tint");
         backend.setPropInt(2, AmProtocol.PROP_FG_RGBA, 0x000000ff);
-        check(child.getCurrentTextColor() == Color.BLACK, "explicit color overrides chrome");
+        check(child.getCurrentTextColor() == Color.BLACK, "explicit color restores pre-tint color after chrome");
         backend.setPropString(1, AmProtocol.PROP_A11Y_ROLE, "chrome:card");
         backend.setPropInt(1, AmProtocol.PROP_Z_INDEX, 8);
         box.setSurfaceBounds(320, 480, 512, 640);
