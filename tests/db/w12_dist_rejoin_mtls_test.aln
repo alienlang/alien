@@ -189,6 +189,24 @@
 ;; HEALTH seq of the replica at port (-1 when unreachable).
 (def- seq-at ((port i64)) -> i64 !io (let ((h (da/dist-alnr-health port))) (if (null h) -1 (da/danhealth-seq h))))
 
+;; Follower replica of gid (non-primary).
+(def- follower-proc ((ps (list da/DanProc)) (gid i64)) -> da/DanProc
+  (cond ((null ps) (error "no follower")) ((and (fx= (da/danproc-gid (car ps)) gid) (not (da/danproc-primary (car ps)))) (car ps))
+        (t (follower-proc (cdr ps) gid))))
+
+;; M7 regression: send a forged stale-epoch (epoch 0) REPL frame to a fenced follower and verify it is rejected (4).
+(def- check-stale-epoch-fenced ((fport i64)) -> bool !io
+  (let* ((fseq (seq-at fport))
+         (row-b (match (dbt/enc-dbrow 1 (dbt/make-dbrow 899999 (vec (dbt/DbInt 899999) (dbt/DbInt 12345) (dbt/DbInt 1))))
+                  ((res/Ok bs) bs) ((res/Err _) (error "enc-dbrow failed"))))
+         (put-body (cat (bytes-u32 1) row-b))
+         (repl-body (cat (dn/dan-i61 0) (dn/dan-i61 (fx+ fseq 1)) (bytes-byte 3) put-body))
+         (fd (net/acr-tcp-connect-opt "127.0.0.1" fport 2000))
+         (r (if (null fd) nil (rpc/alnr-client-call fd 57 1 repl-body)))
+         (_ (if (null fd) t (net/acr-tcp-close fd))))
+    (check "M7 fenced follower rejects stale-epoch (epoch 0) REPL frame with status 4 and keeps seq unchanged"
+      (and (not (null r)) (fx>= (len r) 1) (fx= (byte r 0) 4) (fx= (seq-at fport) fseq)))))
+
 ;; Phase 2: kill the primary under writes, promote, restart the old primary as a rejoining follower until rf = 3
 ;; is restored, kill the new primary and promote the rejoined replica: every acknowledged write must survive.
 (def- rejoin-phase ((exe str) (base str)) -> bool (!io !actors !try !exec)
@@ -199,7 +217,9 @@
          (_k (check "SIGKILL of the group primary under writes (exit 137)" (fx= (cdr k) 137)))
          (p1 (must (da/dist-alnr-promote (car k) 0)))
          (_p (check "follower promoted with the other follower attached (rf 3 -> 2 live replicas)" (fx= (cdr p1) 1)))
-         (a (join-puts)) (_w2 (spawn-writer seeds 1303 820001 7 nil 400))
+         (a (join-puts))
+         (_m7 (check-stale-epoch-fenced (da/danproc-port (follower-proc (da/dancluster-procs (car p1)) 0))))
+         (_w2 (spawn-writer seeds 1303 820001 7 nil 400))
          (cl2 (must (da/dist-alnr-rejoin (car p1) old)))
          (nf (da/dist-alnr-wait-followers cl2 0 2 30000))
          (_r (check (cat "restarted old primary rejoined via paginated snapshot + WAL tail (followers " (str nf) ", rf 3 restored)") (fx= nf 2)))

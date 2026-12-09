@@ -43,7 +43,7 @@ static void sha256_hex(const unsigned char *d, size_t n, char out[65]) {
   for (; i + 64 <= n; i += 64) sha256_block(h, d + i);
   unsigned char t[128] = {0};
   size_t r = n - i;
-  memcpy(t, d + i, r);
+  if (r) memcpy(t, d + i, r);
   t[r] = 0x80;
   size_t tl = r + 1 + 8 <= 64 ? 64 : 128;
   uint64_t bits = (uint64_t)n * 8;

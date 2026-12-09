@@ -2,7 +2,9 @@
 
 [Docs Index](README.md) · [Language Guide](language-guide.md) · [ACR Reference](ACR.md) · [API Reference](api-reference.md) · [CLI & Tooling](cli-and-tooling.md)
 
-This guide is the practical reference for writing concurrent, parallel, fault-tolerant, and networked programs in **Alien** - written for both human engineers and coding agents. It covers Alien's pure deterministic fork-join primitives, stock OS-thread actors, and the opt-in **ACR (Alien Concurrent Runtime)** M:N preemptive green-actor runtime (`build/alien --acr`), along with verified head-to-head benchmarks and an opinionated playbook for choosing the right model.
+This guide is the practical reference for writing concurrent, parallel, fault-tolerant, and networked programs in **Alien**, written for both human engineers and coding agents.
+
+It covers Alien's pure deterministic fork-join primitives, stock OS-thread actors, and the opt-in **ACR (Alien Concurrent Runtime)** M:N preemptive green-actor runtime (`build/alien --acr`), along with verified benchmarks and a playbook for choosing the right model.
 
 ## Table of Contents
 
@@ -41,7 +43,7 @@ Alien gives you four concurrency tiers over one immutable language. Pick the sim
   - **Typical Footprint / Scale:** `256 KB` nursery + `2 MiB` guarded stack per actor; tens to hundreds of actors
   - **Best For:** Small actor scripts (`<= 16` actors), actor programs that need `xa-jit-*` or `mmap-file`
 - **ACR M:N green actors:**
-  - **Entrypoint / Primitives:** Core actor ops + `node-listen`/`node-connect` + Wave-T7 `lib/acr_supervisor.aln` & `lib/acr_net.aln` + `lib/acr_http.aln` + pure-Alien TLS 1.3 `lib/acr_tls.aln` + non-blocking sockets, files and subprocess I/O
+  - **Entrypoint / Primitives:** Core actor ops + `node-listen`/`node-connect` + strictly typed `lib/acr_supervisor.aln` & `lib/acr_net.aln` + `lib/acr_http.aln` + pure-Alien TLS 1.3 `lib/acr_tls.aln` + non-blocking sockets, files and subprocess I/O
   - **Capabilities:** `!actors` (plus `!io`/`!net`/`!fs` as needed)
   - **Execution Backing:** M:N preemptive green actors (`build/alien --acr`, x86-64 & AArch64)
   - **Typical Footprint / Scale:** `16 KiB` initial nursery + `256 KiB` guarded stack (`~0.89 KiB/actor` VmHWM at 50k live in slab mode, `0.65 KiB/actor` at 500k live in the [protocol and scale scorecard](../bench/acr/proto_bench/README.md))
@@ -63,7 +65,9 @@ Alien actors communicate by sending immutable values instead of sharing writable
 ### Share-Nothing Messaging & Zero-Copy Large Binaries
 
 - Messages sent via `(send pid val)` are copied into the recipient's isolated heap, **except** immutable strings/binaries `>= 4 KB`, which are promoted once to off-heap atomic reference-counted `SHARED_BIN` buffers and shared across actors with zero copying.
-- Under `--acr`, sending a uniquely owned `!i64-vec` or `!f64-vec` of at least 64 KiB to a local actor **moves** it: its pages are remapped into the receiver's heap instead of copied (tens of microseconds for 8 MiB on x86-64), the sender's vector becomes empty, and any later use of it is a compile-time uniqueness error. `recv-i64-vec` / `recv-f64-vec` from [`lib/acr_linear.aln`](../lib/acr_linear.aln) receive the next message as a fresh unique vector, so a receiver can update it in place and move it on ([details](ACR.md#isolation-scheduling-work-stealing-pooling-and-fault-tolerance), `tests/acr/t44_acr_linear_send.aln`).
+- **Zero-copy linear vector moves (`--acr`):**
+  - Sending a uniquely owned `!i64-vec` or `!f64-vec` (`>= 64 KiB`) to a local actor remaps its pages into the receiver's heap (tens of microseconds for 8 MiB on x86-64), leaving the sender's vector empty and rejecting later uses at compile time.
+  - Use `recv-i64-vec` / `recv-f64-vec` from [`lib/acr_linear.aln`](../lib/acr_linear.aln) to receive the vector as a fresh unique binding for in-place updates and forwarding ([details](ACR.md#isolation-scheduling-work-stealing-pooling-and-fault-tolerance), `tests/acr/t44_acr_linear_send.aln`).
 - Closures are rejected in actor messages on every backend (both stock and ACR) to preserve strict heap isolation.
 - Local messages and `spawn` arguments obey the same 256-level nesting cap as remote TCP messages: a deeper value fails cleanly in the sender with a catchable `Unserializable message value`, so every receiver, down to a 256 KB ACR green-actor stack, can decode what it is sent.
 
@@ -88,19 +92,28 @@ ACR keeps scheduler workers responsive under blocking I/O through two dedicated 
 
 - **`ST_WAITING_IO` (state 5)**: Parks an actor specifically on an in-flight I/O completion rather than a mailbox receive, preventing incoming messages or exit signals from prematurely waking an actor while a kernel or dirty-worker operation owns its request.
 - **Bounded dirty I/O thread pool (`ALIEN_ACR_DIRTY_WORKERS`, default `2`, range `1..16`)**: Runs filesystem and metadata operations, `read-line`, `sys-exec`, and `proc-*` off the scheduler. Arguments cross the I/O boundary off-heap; the parked actor builds the result on its own heap when it wakes.
-- **Per-worker Linux `epoll` shards (and opt-in `io_uring`)**: Worker-local `epoll` shards (with dedicated fallback reactors, opt-in Linux `io_uring` via `ALIEN_ACR_IO_URING=1`, and Darwin `kqueue` on Apple targets) multiplex TCP/UDP over IPv4 and IPv6 as well as the eight `unix-*` builtins on x86-64 and AArch64. Close retires a socket handle before canceling pending operations and making the slot reusable. Socket I/O does not occupy the dirty pool.
+- **Per-worker Linux `epoll` shards (and opt-in `io_uring`):**
+  - Worker-local `epoll` shards (with fallback reactors, opt-in Linux `io_uring` via `ALIEN_ACR_IO_URING=1`, and Darwin `kqueue` on Apple targets) multiplex IPv4/IPv6 TCP/UDP and all eight `unix-*` builtins on x86-64 and AArch64.
+  - Close retires the socket handle before canceling pending operations and releasing the slot; socket I/O never occupies the dirty pool.
 
 ---
 
 ## 3. Pure Deterministic Parallelism
 
-Use pure fork-join constructs for CPU-bound work with deterministic results and, except for `pmap`, no capability tags. Stock builds use the stock worker pool; `--acr` uses green actors for `pmap`, `pmap-vec`, `pfold`, `par-let`, `par-run`, and `future`/`force`; `wasm32-wasi` and `wasm32-web` lower `pmap-vec`, `pfold`, `par-let`/`par-run`, and `future`/`force` directly to single-threaded, zero-syscall serial routines (tree-shaking out the native OS thread pool) with fresh `with-arena` budgets and bit-identical results and reduction trees (`pmap` still requires `!actors`, which `wasm32` rejects, and `wasm32` futures evaluate lazily on first `force` with memoization thereafter, including inside `with-arena`). Use stock for a standalone batch job unless it also needs the green-actor runtime.
+Use pure fork-join constructs for CPU-bound work with deterministic results and, except for `pmap`, no capability tags. Stock builds run on the OS worker pool; `--acr` runs `pmap`, `pmap-vec`, `pfold`, `par-let`, `par-run`, and `future`/`force` on green actors.
+
+On `wasm32-wasi` and `wasm32-web`, `pmap-vec`, `pfold`, `par-let`/`par-run`, and `future`/`force` lower to single-threaded, zero-syscall serial routines with fresh `with-arena` budgets and identical reduction trees.
+
+`pmap` requires `!actors` (rejected on `wasm32`), and `wasm32` futures evaluate lazily on first `force` with memoization. Use stock for standalone batch jobs that do not need actors.
 
 ### Structured Fork-Join: `par-let`, `pmap-vec`, `pfold`, `par-run`, `future`/`force`
 
-- **`(par-let ((x e1) (y e2) ...) body...)`**: Pure structured fork-join supporting 2-level nested divide-and-conquer, affine `!T` unique bindings, read-only borrows of outer `!T` owners and `&T` parameters across sibling branches (including dynamic L1 nesting through `&T` helpers, keeping outer `!T` values owned for in-place FBIP updates after the join under stock runtime invariants I1 to I7 in [AIR.md](AIR.md#par-let-read-only-borrow-runtime-contract-invariants-i1-to-i7)), and direct Lean 4 extraction (modeled as pure sequential `let`). Returning a borrowed variable from a branch (B1), consuming or updating an outer `!T` (B2), assigning an outer/global variable (B3), or capturing it in a nested `lambda`/`future`/`spawn`/`pmap-vec`/`pfold`/lexical `par-let` is rejected statically. The same rules hold under `--acr`, where spawned branches read private deep copies of the borrowed values and branch 1 reads them in place (invariants A1 to A4 in the same section).
-- **`(pmap-vec f v)`**: Chunked pure parallel map over flat vector `v`.
-- **`(pfold f c e xs)`**: Deterministic parallel map-reduce (**3.14x** measured on 4 vCPUs). Splits `xs` of length `n` into `K = clamp(floor(n / 32), 1, 4096)` deterministic chunks, folds each chunk left from `e`, and folds chunk results left with `c`. Output is **bit-for-bit identical** across 1 core, 4+ cores, and `alien-eval` for any combiner `c`.
+- **`(par-let ((x e1) (y e2) ...) body...)`:**
+  - Pure structured fork-join with 2-level divide-and-conquer, affine `!T` unique bindings, read-only borrows of outer `!T`/`&T` across sibling branches (keeping outer `!T` values owned for post-join FBIP under stock invariants I1..I7 in [AIR.md](AIR.md#par-let-read-only-borrow-runtime-contract-invariants-i1-to-i7)), and direct Lean 4 extraction.
+  - Returning a borrowed binding (B1), mutating/consuming an outer `!T` (B2), assigning outer globals (B3), or capturing borrows in nested `lambda`/`future`/`spawn`/`pmap-vec`/`pfold`/lexical `par-let` is rejected statically.
+  - Under `--acr`, spawned branches read private deep copies while branch 1 reads in place (invariants A1..A4).
+- **`(pmap-vec f v)`:** Chunked pure parallel map over flat vector `v`.
+- **`(pfold f c e xs)`:** Deterministic parallel map-reduce (**3.14x** on 4 vCPUs), splitting `n` items into `clamp(floor(n / 32), 1, 4096)` chunks folded left from `e` and combined left with `c` for bit-identical results across 1 core, 4+ cores, and `alien-eval`.
 - **`(par-run thunks)`**: Evaluates a vector of zero-argument pure thunks in parallel and returns a vector of their results in input order.
 - **`(future expr)` / `(force fut)` / `(futurep v)`**: Starts an asynchronous pure computation; `force` retrieves its result and `futurep` tests the handle. `force` parks a waiting green actor under ACR.
 
@@ -158,7 +171,9 @@ This exact `pmap` + `with-arena` pattern powers the `parallel-batch` workload in
 
 ### `catch-return` Barrier Rule
 
-Every concurrent task body (`par-let`, `pmap`, `pmap-vec`, `pfold`, `future`) establishes a hard `catch-return` barrier: calling `(return-val ...)` inside a task cannot escape an enclosing `catch-return` outside the task and raises `return-val outside catch-return` across all modes. Each task body also starts with a fresh 64-level `with-arena` budget, whether it runs on a pool worker or inline on the caller (see [Fresh `with-arena` Budget per Task](language-guide.md#fresh-with-arena-budget-per-task)).
+Every concurrent task body (`par-let`, `pmap`, `pmap-vec`, `pfold`, `future`) establishes a hard `catch-return` barrier: `(return-val ...)` cannot escape an enclosing `catch-return` outside the task and raises `return-val outside catch-return`.
+
+Each task body also starts with a fresh 64-level `with-arena` budget, whether run on a pool worker or inline on the caller (see [Fresh `with-arena` Budget per Task](language-guide.md#fresh-with-arena-budget-per-task)).
 
 ---
 
@@ -255,7 +270,9 @@ Under `--acr`, the standard library module **`lib/acr_supervisor.aln`** (`(impor
 
 ### Choosing a Supervision Strategy & Sliding Restart Intensity
 
-Pass a strategy symbol, a list of child specs `(list id fn args)`, and restart limits to `start-supervisor-opts`: `(sup/start-supervisor-opts strategy child-specs max-restarts max-seconds)`. The shorter `(sup/start-supervisor strategy child-specs max-restarts)` uses a 60-second window. A child spec must have exactly three fields, with a callable `fn` and a proper argument list `args`. Invalid specs raise in the caller before any child starts. Both require `!io`, `!actors`, and `!dyn` in the caller.
+Call `(sup/start-supervisor-opts strategy child-specs max-restarts max-seconds)` with a strategy symbol, child specs `(list id fn args)`, and restart limits (`sup/start-supervisor` defaults to a 60-second window).
+
+Each child spec must have three fields with a callable `fn` and proper list `args`; invalid specs raise in the caller before any child starts. Both entry points require `!io`, `!actors`, and `!dyn`.
 
 - **`'one-for-one`:**
   - **What Restarts on Child Crash:** Only the crashed child
@@ -340,7 +357,10 @@ build/alien --acr --lib-dir lib -O2 --file sup_demo.aln --run main
 
 ACR parks green actors that are waiting on supported socket or filesystem operations, leaving scheduler workers free to run other actors:
 
-- **TCP/UDP over IPv4 and IPv6** ([`lib/acr_net.aln`](../lib/acr_net.aln)), **Unix domain sockets** (`unix-*`), **distributed actors** (`node-listen`/`node-connect` with `ALIEN_NODE_COOKIE` HMAC-SHA256 mutual auth and non-blocking dirty-pool offload), and **pure-Alien TLS 1.3 / HTTPS** ([`lib/acr_tls.aln`](../lib/acr_tls.aln)) share the non-blocking ACR reactor & dirty-I/O architecture. The DNS resolver uses UDP, [`lib/acr_http.aln`](../lib/acr_http.aln) builds HTTP/1.1 and SSE on top of TCP, and [`lib/acr_tls.aln`](../lib/acr_tls.aln) provides zero-dependency RFC 8446 TLS 1.3 (`TLS_CHACHA20_POLY1305_SHA256`, X25519, Ed25519, structural X.509 SPKI key pinning, verified against OpenSSL 3.x). Both [`lib/acr_supervisor.aln`](../lib/acr_supervisor.aln) and [`lib/acr_net.aln`](../lib/acr_net.aln) carry Wave-T7 types for `--acr --strict-types`.
+- **Sockets, distributed actors & TLS 1.3:**
+  - IPv4/IPv6 TCP and UDP ([`lib/acr_net.aln`](../lib/acr_net.aln)), Unix sockets (`unix-*`), and distributed actors (`node-listen`/`node-connect` with `ALIEN_NODE_COOKIE` HMAC-SHA256 mutual auth) share the non-blocking ACR reactor and dirty-I/O pool.
+  - DNS uses UDP, [`lib/acr_http.aln`](../lib/acr_http.aln) layers HTTP/1.1 and SSE on TCP, and [`lib/acr_tls.aln`](../lib/acr_tls.aln) implements zero-dependency RFC 8446 TLS 1.3 (`TLS_CHACHA20_POLY1305_SHA256`, X25519, Ed25519, X.509 SPKI pinning, verified against OpenSSL 3.x).
+  - Both [`lib/acr_supervisor.aln`](../lib/acr_supervisor.aln) and [`lib/acr_net.aln`](../lib/acr_net.aln) carry strict static types for `--acr --strict-types`.
 - **Filesystem, stdin, and subprocess operations** run on the bounded dirty I/O pool. A calling green actor waits for completion without occupying a scheduler worker.
 
 ### IPv4 TCP Primitives (`lib/acr_net.aln`)
@@ -458,11 +478,15 @@ build/alien --acr --lib-dir lib -O2 --file tcp_echo.aln --run main
   - **Arguments:** `fd`
   - **Result:** `t` if closed, otherwise `nil`.
 
-[`acr-dns-resolve`](../lib/acr_net.aln#L1106) checks address literals and `/etc/hosts` before querying the nameservers in `/etc/resolv.conf` for A and AAAA records. It returns a list of address strings or `nil`; it needs `!io !fs-ro !try`. [`acr-dns-query-server`](../lib/acr_net.aln#L1027) takes `host server-ip server-port qtype timeout-ms`, where `qtype` is `1` (A) or `28` (AAAA). Use it for an explicit UDP nameserver. TCP connect takes an address literal (or `"localhost"`), not an arbitrary DNS hostname. The [IPv6, UDP, and DNS fixture](../tests/acr/t17_acr_net_udp_dns_v6.aln) exercises both address families and resolves A and AAAA records against a local mock nameserver.
+- [`acr-dns-resolve`](../lib/acr_net.aln#L1106) checks address literals and `/etc/hosts` before querying `/etc/resolv.conf` for A and AAAA records (returns a list of address strings or `nil`; requires `!io !fs-ro !try`).
+- [`acr-dns-query-server`](../lib/acr_net.aln#L1027) queries an explicit UDP nameserver (`host server-ip server-port qtype timeout-ms`; `qtype` `1` = A, `28` = AAAA).
+- TCP connect takes an address literal or `"localhost"` (not an arbitrary hostname); see [`t17_acr_net_udp_dns_v6.aln`](../tests/acr/t17_acr_net_udp_dns_v6.aln).
 
 ### HTTP/1.1 and Server-Sent Events (`lib/acr_http.aln`)
 
-Import `acr_http` to serve plain HTTP/1.1 with a supervised accept loop, one monitored green actor per connection, keep-alive, and exact/prefix routes. Use `acr-http-request`, `acr-http-get`, or `acr-http-post` to issue requests. For SSE, start a chunked response with `content-type: text/event-stream`, send framed event text with `acr-http-stream-chunk`, then return the result of `acr-http-stream-end` from the handler. The convenience client buffers the response body; it is not an incremental SSE client. Following RFC 9112 Section 6.1, an HTTP/1.0 request never receives `Transfer-Encoding`: its stream is written as a raw body that the server ends by closing the connection, and the client pool never reuses a connection after an HTTP/1.0 response that carried `Transfer-Encoding`. Following RFC 9112 Section 9.6, a server that ends a connection while unanswered client input is still queued (pipelined requests past `:max-keep-alive-requests`, or an upload it refused with 413) first discards that input until the client closes or pauses for 100 ms (at most 1 s), so its close never resets the connection and destroys the last response.
+- **Server & client:** Import `acr_http` for a supervised HTTP/1.1 accept loop (one monitored green actor per connection, keep-alive, exact/prefix routes) and `acr-http-request` / `acr-http-get` / `acr-http-post` (the convenience client buffers the body).
+- **SSE streaming:** Start a chunked response with `content-type: text/event-stream`, emit events with `acr-http-stream-chunk`, and return `acr-http-stream-end`.
+- **RFC 9112 framing & linger:** HTTP/1.0 responses never send `Transfer-Encoding` (written raw and closed; client pool never reuses HTTP/1.0 connections that carried `Transfer-Encoding`). When closing with queued client input (excess pipelined requests or 413 rejections), the server drains until EOF or a 100 ms idle pause (up to 1 s) so the final response is not reset.
 
 This example serves one SSE event over loopback and decodes the chunked response:
 
@@ -586,7 +610,9 @@ Save as `dirty_demo.aln`. Run it with one scheduler worker and a private temp fi
 
 ### Subprocesses and Standard Input
 
-`sys-exec` (`!exec`) runs a command and returns `(exit-code stdout stderr)`. Interactive subprocesses use `proc-spawn`, `proc-write`, `proc-read-line`, and `proc-wait` (`!exec`); pass `nil` to `proc-write` to close the child's stdin. `read-line` (`!io`) reads the application's stdin and returns `nil` on EOF. These calls can wait for their I/O, but the dirty pool lets other green actors continue on the same scheduler worker. Avoid unbounded waits: a read or child process can still occupy a dirty worker until it completes.
+`sys-exec` (`!exec`) runs a command and returns `(exit-code stdout stderr)`. Interactive subprocesses use `proc-spawn`, `proc-write` (pass `nil` to close child stdin), `proc-read-line`, and `proc-wait` (`!exec`), while `read-line` (`!io`) reads stdin (`nil` on EOF).
+
+All of these run on the dirty I/O pool so peer actors keep running on the same scheduler worker; avoid unbounded waits that occupy a dirty worker indefinitely.
 
 ```lisp
 ;; Feed one line from stdin to a child process and collect its output.
@@ -644,7 +670,7 @@ make bench-acr     # head-to-head ACR vs stock benchmark suite
 
 ### Runtime Environment Variables (`ALIEN_ACR_*`)
 
-Compiled ACR binaries read these core settings when the relevant subsystem starts (see [ACR Reference: `ALIEN_ACR_*` runtime environment variables](ACR.md#alien_acr_-runtime-environment-variables) for all 29 documented knobs, including slab/TC-cache tuning, `io_uring` provided buffers/multishot accept/batching, deterministic simulation seeds, and soft-real-time QoS):
+Compiled ACR binaries read these core settings at subsystem init (see [ACR Reference: `ALIEN_ACR_*` runtime environment variables](ACR.md#alien_acr_-runtime-environment-variables) for all 29 documented knobs, including slab/TC cache, `io_uring`, simulation seeds, and QoS):
 
 - **`ALIEN_ACR_WORKERS`:**
   - **Range:** `1..64`
@@ -699,7 +725,9 @@ Compiled ACR binaries read these core settings when the relevant subsystem start
 
 ## 8. Measured Benchmark Results
 
-These measurements were recorded on Linux x86-64 (`-O2`); the auto-generated 6-language table below carries its source commit from [`bench/acr/conc_bench/results.json`](../bench/acr/conc_bench/results.json). They are not pass thresholds. See [`bench/acr/conc_bench/README.md`](../bench/acr/conc_bench/README.md) and the [full ACR reference](ACR.md#5-verification-results-and-head-to-head-benchmarks) for methodology and raw JSON.
+These Linux x86-64 (`-O2`) measurements are generated from [`bench/acr/conc_bench/results.json`](../bench/acr/conc_bench/results.json) (not pass thresholds).
+
+See [`bench/acr/conc_bench/README.md`](../bench/acr/conc_bench/README.md) and the [full ACR reference](ACR.md#5-verification-results-and-head-to-head-benchmarks) for methodology and raw JSON.
 
 ### 6-Language Concurrency & HTTP/1.1 Head-to-Head (`W=4`, Zero External Deps)
 
@@ -763,18 +791,24 @@ These measurements were recorded on Linux x86-64 (`-O2`); the auto-generated 6-l
 Verified bit-for-bit identical checksums across all 6 languages (`W=4` workers, median of 5 runs, stdlib-only with zero external packages, commit `866d478d6`): `pingpong=100000`, `ring=100000`, `fanout=1250025000` (`N=50,000`) / `500500` (`N=1,000` OS-limit), `churn=150055000`, `http_ka=39129600`.
 <!-- BENCH:CONCURRENCY_TABLE:END -->
 
-> The [six-language harness](../bench/acr/conc_bench/README.md) measures both repeated and unique request IDs. In the run above, Alien leads all four actor workloads at matched counts (`fanout` compares the four 50,000-actor green runtimes; C/Rust run 1,000 OS threads), runs within **0.32% between medians** of C `epoll` on `http_ka` (**612,449.9** vs **614,418.2 req/s**, `0.997x`; ahead of Rust, Erlang, Go, and Node.js), and delivers **576,795.8 req/s** on `http_ka_varied` (near-tie with Rust `0.992x`, ahead of Erlang, Go, and Node.js; **0.90x** C `epoll`).
+Summary of the [six-language harness](../bench/acr/conc_bench/README.md) above:
+
+- **Actor workloads:** Alien leads all four at matched counts (`fanout` compares the four 50,000-actor green runtimes; C/Rust run 1,000 OS threads).
+- **Repeated-request `http_ka`:** **612,449.9 req/s**, within **0.32%** of C `epoll` (**614,418.2 req/s**, `0.997x`) and ahead of Rust, Erlang, Go, and Node.js.
+- **Unique-request-ID `http_ka_varied`:** **576,795.8 req/s**, near-tie with Rust (`0.992x`), ahead of Erlang, Go, and Node.js (**0.90x** C `epoll`).
 
 ### ACR vs. Stock OS Threads & Scale
 
-The separate [protocol and scale scorecard](../bench/acr/proto_bench/README.md) verifies ten default workloads, including full and resumed TLS 1.3 handshakes, gRPC, Raft, up to 500,000 live actors, and an Alien-only HTTP/3 showcase. The [ACR reference](ACR.md#5-verification-results-and-head-to-head-benchmarks) reports separate stock OS-thread and Linux `io_uring` comparisons.
+The [protocol and scale scorecard](../bench/acr/proto_bench/README.md) verifies ten default workloads (fresh and resumed TLS 1.3, gRPC, Raft, up to 500,000 live actors, and an Alien-only HTTP/3 showcase).
+
+See the [ACR reference](ACR.md#5-verification-results-and-head-to-head-benchmarks) for stock OS-thread and Linux `io_uring` comparisons.
 
 ### Multicore Work-Stealing, `epoll` Reactor & Cross-Arch Gates
 
-- **Work stealing (`t09_work_stealing`)**: Exercises CPU-bound workloads on 4 workers on both x86-64 and AArch64 QEMU.
-- **Single-thread `epoll` reactor (`t13_tcp_epoll_reactor`)**: 64 simultaneous IPv4 TCP clients + 16 concurrent Unix domain socket clients + concurrent CPU ticker + 20 dirty file reads + accept/read timeouts **PASS** on both x86-64 (`W=1`/`W=4`, `-O1`/`-O2`) and AArch64 QEMU (`W=2`, `-O1`).
-- **Verification gates**:
-  - x86-64 `tests/acr/run-acr-tests.aln`: **656 configured top-level checks** (including 584 fixture matrix cells across core, library, and `--strict-types` suites, 42 extra reactor and old-gen pool cells, and 30 QoS/parity/rejection/scale checks; see [`docs/ACR.md`](ACR.md#test-gates-make-test-acr-make-test-acr-a64)).
+- **Work stealing (`t09_work_stealing`):** Exercises CPU-bound workloads on 4 workers on both x86-64 and AArch64 QEMU.
+- **Single-thread `epoll` reactor (`t13_tcp_epoll_reactor`):** 64 IPv4 TCP clients, 16 Unix socket clients, a CPU ticker, 20 dirty file reads, and accept/read timeouts **PASS** on x86-64 (`W=1`/`W=4`, `-O1`/`-O2`) and AArch64 QEMU (`W=2`, `-O1`).
+- **Verification gates:**
+  - x86-64 `tests/acr/run-acr-tests.aln`: **656 configured top-level checks** (584 fixture matrix cells, 42 reactor/old-gen pool cells, 30 QoS/parity/rejection/scale checks; see [`docs/ACR.md`](ACR.md#test-gates-make-test-acr-make-test-acr-a64)).
   - AArch64 `tests/acr/run-acr-a64-tests.aln`: **169 configured top-level checks** under QEMU.
 
 ---
