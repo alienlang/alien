@@ -1556,6 +1556,59 @@
          (fx= (ht/dev-outcome-tag (nvme/nvmefsres-out ce-ok)) 0)
          (nvme/nvme-fs-erase-completed-p (nvme/nvmefsres-state ce-ok) et))))
 
+;; Verify NVME-IO-READ to a pinned DMA buffer holding stale 0xFF over a 0x55 block is rejected without
+;; a successful CQE, leaving nvme-fs-complete-erase unable to mint erase evidence.
+(def- test-pinned-dma-read-rejected () -> bool
+  (let* ((c14 (sim/sim-nvme-ctrl-v14)) (reg0 (mk-nvme-halreg))
+         (q14 (nvme/nvme-qualify-partition (decode-ctrl-id c14) 0 64 (nvme/NVME-EVIDENCE-ATOMIC-UNIT)))
+         (fs0 (nvme/nvme-fs-init q14 1 10 1001 2002))
+         (fs-rw (nvme/nvmefsres-state (nvme/nvme-fs-promote-rw (nvme/nvmefsres-state (nvme/nvme-fs-open-ro fs0 55)) 55 10)))
+         ((al1 nvme/NvmeQueueAlloc) (nvme/nvme-fs-create-queue (nvme/nvme-q-alloc-init) fs-rw 1 8))
+         (fs1 (nvme/nvme-q-alloc-state al1)) (q0 (nvme/nvme-q-alloc-queue al1))
+         (pl8 (mk-plan q14 65536 8))
+         (ff4k (sim/sim-fill-bytes 4096 255)) (pat55 (sim/sim-fill-bytes 4096 85))
+         (c-ff (sim/sim-nvme-write-dma c14 65536 ff4k))
+         ;; Write 0x55 bytes to blk 0 during FUA erase segment so media holds 0x55 while fs reaches FF-DURABLE.
+         (bg (nvme/nvme-fs-begin-erase fs1 0)) (et (nvme/nvmefsres-val bg))
+         (sub (nvme/nvme-fs-erase-submit-seg (nvme/nvmefsres-state bg) q0 0 et t 0 pl8 t
+                (sim/simnvmectrl-dma-mem c-ff)))
+         (ewid (at (nvme/nvmefsiores-val sub) 0)) (q1 (nvme/nvmefsiores-q sub))
+         (c-55 (sim/sim-nvme-write-dma c-ff 65536 pat55))
+         (io-w (sim/sim-nvme-submit-sqe c-55 1 (nvme/nvmequeuestate-sq-tail q1) 1 (nvme/nvmefsiores-sqe sub) nil))
+         (mr-w (car (nvme/nvme-q-on-io-result q1 reg0 5 1 (sim/simnvmectrl-csts (sim/simnvmeiores-ctrl io-w))
+                      (sim/simnvmeiores-lost io-w) (sim/simnvmeiores-cqe io-w))))
+         (cw (nvme/nvme-fs-complete-write (nvme/nvmefsiores-state sub) ewid 10 (nvme/nvmematchres-proof mr-w) nil nil))
+         ;; Stage stale all-0xFF at prp1 (65536) and pin it as owned by another in-flight operation.
+         (c-stale (sim/sim-nvme-write-dma (sim/simnvmeiores-ctrl io-w) 65536 ff4k))
+         (c-pin (sim/sim-nvme-pin-dma c-stale 65536))
+         ;; Submit verify READ targeting pinned prp1 -> MUST be rejected (ok=nil, ERR_STATE, empty CQE)!
+         (vr (nvme/nvme-fs-erase-submit-verify-read (nvme/nvmefsres-state cw) (nvme/nvmematchres-q mr-w) 0 pl8))
+         (vq (nvme/nvmefsiores-q vr))
+         (vio-pin (sim/sim-nvme-submit-sqe c-pin 1 (nvme/nvmequeuestate-sq-tail vq)
+                    (nvme/nvmequeuestate-cq-phase vq) (nvme/nvmefsiores-sqe vr) nil))
+         (vmr-pin (car (nvme/nvme-q-on-io-result vq reg0 5 1 (sim/simnvmectrl-csts (sim/simnvmeiores-ctrl vio-pin))
+                         (sim/simnvmeiores-lost vio-pin) (sim/simnvmeiores-cqe vio-pin))))
+         (ce-pin (nvme/nvme-fs-complete-erase (nvme/nvmefsiores-state vr) 0 et t t nil
+                   (nvme/nvmematchres-proof vmr-pin) (sim/simnvmectrl-dma-mem (sim/simnvmeiores-ctrl vio-pin))))
+         ;; After unpinning prp1, READ succeeds and overwrites dma-mem[65536] with real 0x55 media bytes.
+         (c-unpin (sim/sim-nvme-unpin-dma c-pin 65536))
+         (vio-ok (sim/sim-nvme-submit-sqe c-unpin 1 (nvme/nvmequeuestate-sq-tail vq)
+                   (nvme/nvmequeuestate-cq-phase vq) (nvme/nvmefsiores-sqe vr) nil))
+         (vmr-ok (car (nvme/nvme-q-on-io-result vq reg0 5 1 (sim/simnvmectrl-csts (sim/simnvmeiores-ctrl vio-ok))
+                        (sim/simnvmeiores-lost vio-ok) (sim/simnvmeiores-cqe vio-ok))))
+         (ce-unpin (nvme/nvme-fs-complete-erase (nvme/nvmefsiores-state vr) 0 et t t nil
+                     (nvme/nvmematchres-proof vmr-ok) (sim/simnvmectrl-dma-mem (sim/simnvmeiores-ctrl vio-ok)))))
+    (and (not (sim/simnvmeiores-ok vio-pin))
+         (equal (sim/simnvmeiores-code vio-pin) "ERR_STATE")
+         (equal (sim/simnvmeiores-cqe vio-pin) "")
+         (not (nvme/nvmematchres-ok vmr-pin))
+         (equal (ht/dev-outcome-token (nvme/nvmefsres-out ce-pin)) "ERR_DEV_FAULT")
+         (not (nvme/nvme-fs-erase-completed-p (nvme/nvmefsres-state ce-pin) et))
+         (sim/simnvmeiores-ok vio-ok)
+         (fx= (byte (get (sim/simnvmectrl-dma-mem (sim/simnvmeiores-ctrl vio-ok)) 65536) 0) 85)
+         (equal (ht/dev-outcome-token (nvme/nvmefsres-out ce-unpin)) "ERR_DEV_FAULT")
+         (not (nvme/nvme-fs-erase-completed-p (nvme/nvmefsres-state ce-unpin) et)))))
+
 ;; Verify depth-1 SQ cap, CQE matching, SQ-head window, wrapped OOO CQEs, unified fault->HalReg quarantine,
 ;; strict retirement order & delayed DMA.
 (def- test-nvme-cqe-and-dma () -> (list (pair str bool))
@@ -1655,7 +1708,8 @@
       (ck "stale-queue-copy-replay-refused-write-erase-flush" (test-stale-queue-copy-replay))
       (ck "fresh-alloc-cannot-revive-retired-qinst" (test-fresh-alloc-no-revive-qinst))
       (ck "reattach-preserves-queue-retirement-barrier" (test-reattach-preserves-retirement-barrier))
-      (ck "erase-complete-requires-bound-post-ff-read-cqe-proof" (test-erase-verify-read-binding)))))
+      (ck "erase-complete-requires-bound-post-ff-read-cqe-proof" (test-erase-verify-read-binding))
+      (ck "pinned-dma-read-rejected-no-stale-erase-evidence" (test-pinned-dma-read-rejected)))))
 
 ;; ---------------------------------------------------------------------------
 ;; 8. Section 7: Joint NIC LinkBackend & Fault-Join Suite (Sections 7.7, 7.8)
