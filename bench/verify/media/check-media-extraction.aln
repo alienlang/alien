@@ -103,16 +103,45 @@
     ((pairp e) (or (expr-uses-var? (car e) name) (expr-uses-var? (cdr e) name)))
     (t nil)))
 
-;; Checks whether any operand before a short-circuiting literal (dead-lit) contains a live call to callee.
-(def- live-call-short-circuit? ((xs (list any)) (dead-lit str) (callee str)) -> bool
+;; Evaluates constant boolean truth of an S-expression: 'true, 'false, or 'unknown.
+(def- const-truth ((e any)) -> sym
+  (cond
+    ((and (stringp e) (equal e "t")) 'true)
+    ((and (stringp e) (equal e "nil")) 'false)
+    ((not (pairp e)) 'unknown)
+    (t (let ((hd (car e)) (tl (cdr e)))
+         (cond
+           ((and (stringp hd) (equal hd "not") (pairp tl))
+            (let ((v (const-truth (car tl)))) (cond ((eq v 'true) 'false) ((eq v 'false) 'true) (t 'unknown))))
+           ((and (stringp hd) (equal hd "or")) (const-or tl 'false))
+           ((and (stringp hd) (equal hd "and")) (const-and tl 'true))
+           (t 'unknown))))))
+
+;; Constant-folds (or xs...).
+(def- const-or ((xs (list any)) (acc sym)) -> sym
+  (if (null xs)
+    acc
+    (let ((v (const-truth (car xs))))
+      (cond ((eq v 'true) 'true) ((eq v 'false) (const-or (cdr xs) acc)) (t (const-or (cdr xs) 'unknown))))))
+
+;; Constant-folds (and xs...).
+(def- const-and ((xs (list any)) (acc sym)) -> sym
+  (if (null xs)
+    acc
+    (let ((v (const-truth (car xs))))
+      (cond ((eq v 'false) 'false) ((eq v 'true) (const-and (cdr xs) acc)) (t (const-and (cdr xs) 'unknown))))))
+
+;; Checks whether any operand before a constant short-circuiting operand (dead-sym = 'true for or, 'false for and)
+;; contains a live call to callee.
+(def- live-call-short-circuit? ((xs (list any)) (dead-sym sym) (callee str)) -> bool
   (cond
     ((null xs) nil)
-    ((and (stringp (car xs)) (equal (car xs) dead-lit)) nil)
+    ((eq (const-truth (car xs)) dead-sym) nil)
     ((live-call-in-expr? (car xs) callee) t)
-    (t (live-call-short-circuit? (cdr xs) dead-lit callee))))
+    (t (live-call-short-circuit? (cdr xs) dead-sym callee))))
 
 ;; Checks Rule 2 (live non-discarded value): callee is called in a live expression position
-;; (not bound to _ in let/let*, not shadowed, not in a non-final progn statement, and not unreachable after short-circuit t/nil).
+;; (not bound to _ in let/let*, not shadowed, not in a non-final progn statement, and not unreachable after short-circuit).
 (def- live-call-in-expr? ((e any) (callee str)) -> bool
   (if (not (pairp e))
     nil
@@ -120,8 +149,8 @@
           (tl (cdr e)))
       (cond
         ((and (stringp hd) (equal hd callee)) t)
-        ((and (stringp hd) (equal hd "or")) (live-call-short-circuit? tl "t" callee))
-        ((and (stringp hd) (equal hd "and")) (live-call-short-circuit? tl "nil" callee))
+        ((and (stringp hd) (equal hd "or")) (and (not (eq (const-truth e) 'true)) (live-call-short-circuit? tl 'true callee)))
+        ((and (stringp hd) (equal hd "and")) (and (not (eq (const-truth e) 'false)) (live-call-short-circuit? tl 'false callee)))
         ((and (stringp hd) (or (equal hd "let") (equal hd "let*")))
          (let ((binds (car tl))
                (body (cdr tl)))
@@ -169,13 +198,23 @@
         ((equal lhs vname) nil)
         (t (var-reaches-live? rest body vname))))))
 
-;; Returns true iff variable vname appears in a live non-discarded position of expression e.
+;; Checks whether any operand before a constant short-circuiting operand uses vname live.
+(def- live-var-short-circuit? ((xs (list any)) (dead-sym sym) (vname str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((eq (const-truth (car xs)) dead-sym) nil)
+    ((live-var-in-expr? (car xs) vname) t)
+    (t (live-var-short-circuit? (cdr xs) dead-sym vname))))
+
+;; Returns true iff variable vname appears in a live non-discarded controlling position of expression e.
 (def- live-var-in-expr? ((e any) (vname str)) -> bool
   (cond
     ((stringp e) (equal e vname))
     ((not (pairp e)) nil)
     (t (let ((hd (car e)) (tl (cdr e)))
          (cond
+           ((and (stringp hd) (equal hd "or")) (and (not (eq (const-truth e) 'true)) (live-var-short-circuit? tl 'true vname)))
+           ((and (stringp hd) (equal hd "and")) (and (not (eq (const-truth e) 'false)) (live-var-short-circuit? tl 'false vname)))
            ((and (stringp hd) (or (equal hd "let") (equal hd "let*")))
             (var-reaches-live? (car tl) (cdr tl) vname))
            ((and (stringp hd) (equal hd "progn")) (live-var-in-seq? tl vname))
@@ -477,14 +516,22 @@
                       "(plane-row-stride pl) rspan max-bytes)"
                       "(plane-row-stride pl) rspan max-bytes))) t)"))
              (miss10 (check-all-caller-links pf pu pn im mf-dt mr my ml mz))
-             ;; 11) Short-circuited unreachable predicate: (if (or t (mg/plane-in-bounds? ...)) ...)
+             ;; 11) Nested short-circuited unreachable predicate: (if (or (or t nil) (mg/plane-in-bounds? ...)) ...)
              (mf-sc0 (replace-once mf
                        "(if (mg/plane-in-bounds? blen (plane-offset pl) exp-rows"
-                       "(if (or t (mg/plane-in-bounds? blen (plane-offset pl) exp-rows"))
+                       "(if (or (or t nil) (mg/plane-in-bounds? blen (plane-offset pl) exp-rows"))
              (mf-sc (replace-once mf-sc0
                       "(plane-row-stride pl) rspan max-bytes)"
                       "(plane-row-stride pl) rspan max-bytes))"))
              (miss11 (check-all-caller-links pf pu pn im mf-sc mr my ml mz))
+             ;; 12) Bound predicate variable rendered non-controlling via (let ((fits? (mg/...))) (or t fits?))
+             (mf-sc2a (replace-once mf
+                        "(if (mg/plane-in-bounds? blen (plane-offset pl) exp-rows"
+                        "(if (let ((fits? (mg/plane-in-bounds? blen (plane-offset pl) exp-rows"))
+             (mf-sc2 (replace-once mf-sc2a
+                       "(plane-row-stride pl) rspan max-bytes)"
+                       "(plane-row-stride pl) rspan max-bytes))) (or t fits?))"))
+             (miss12 (check-all-caller-links pf pu pn im mf-sc2 mr my ml mz))
              (_ (sh/rm-rf tmp)))
         (cond
           ((fx= (at r1 0) 0) (progn (print-err "[FAIL] media proof self-test: import Std spoof was accepted") 1))
@@ -497,8 +544,9 @@
           ((null miss8) (progn (print-err "[FAIL] media proof self-test: dropped 1 of 3 spans-disjoint? guards was accepted") 1))
           ((null miss9) (progn (print-err "[FAIL] media proof self-test: shadowed mg/premul-u8 binding was accepted") 1))
           ((null miss10) (progn (print-err "[FAIL] media proof self-test: predicate discarded inside test was accepted") 1))
-          ((null miss11) (progn (print-err "[FAIL] media proof self-test: short-circuited (or t ...) predicate was accepted") 1))
-          (t (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=11") 0)))))))
+          ((null miss11) (progn (print-err "[FAIL] media proof self-test: nested short-circuited predicate was accepted") 1))
+          ((null miss12) (progn (print-err "[FAIL] media proof self-test: bound var in (or t fits?) was accepted") 1))
+          (t (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=12") 0)))))))
 
 ;; Verifies extraction parity, run_verify.aln static/contract/import gate, and structural caller drift checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
