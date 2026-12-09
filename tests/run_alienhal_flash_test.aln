@@ -99,9 +99,9 @@
            ((b1 fro/FlashRoBus) (fro/flash-ro-step-checked reg tk bus (sim/simflasheval-ev evr))))
       (run-ro-checked reg tk b1 (sim/simflasheval-model evr) (fx+ iter 1)))))
 
-;; Convenience helper initializing one RamFs from a fresh RamFsClock with a non-zero boot nonce.
+;; Convenience helper initializing one RamFs from a fresh RamFsClock with a non-zero 128-bit boot nonce.
 (def- init-one-fs ((mid str) (pid i64) (g sim/FsGeom) (lo i64) (hi i64)) -> sim/RamFs
-  (let (((clk sim/RamFsClock) (sim/ramfs-init (sim/ramfs-clock-init 101 202) mid pid g lo hi)))
+  (let (((clk sim/RamFsClock) (sim/ramfs-init (sim/ramfs-clock-init 101 202 303 404) mid pid g lo hi)))
     (res/ok-val (sim/ramfs-clock-fs clk))))
 
 ;; Standard valid NOR-3B partition table for os_hal_flash_ro.
@@ -774,7 +774,7 @@
     (cat "(import os_hal_sim_flash :as sim)\n"
          "(def xa-cli-main () -> i64\n"
          "  (let* ((g (sim/make-fsgeom 4096 512 32768 (sim/FS-EV-TWO-PHASE) (sim/FS-CTRL-TWO-PHASE) nil t))\n"
-         "         ((c0 sim/RamFsClock) (sim/ramfs-clock-init 101 202))\n"
+         "         ((c0 sim/RamFsClock) (sim/ramfs-clock-init 101 202 303 404))\n"
          "         ((c1 sim/RamFsClock) (sim/ramfs-init c0 \"RAMFS-MEDIA-0099\" 1 g 1 2))\n"
          "         ((c2 sim/RamFsClock) (sim/ramfs-init c0 \"RAMFS-MEDIA-0099\" 1 g 1 2)))\n"
          "    (if (fx= (sim/ramfs-clock-seq c1) (sim/ramfs-clock-seq c2)) 0 1)))\n")
@@ -996,31 +996,15 @@
 ;; Section 10: Incarnation uniqueness, stale-flush preservation & volatile durability
 ;; ---------------------------------------------------------------------------
 
-;; Verify per-boot nonce rejection of (0,0), cross-boot independent-clock token rejection
-;; (two independent clocks with distinct boot nonces and identical backend inputs), and both-half mixing.
-(def- check-cross-boot-incarnation ((g-tp sim/FsGeom)) -> (list (pair str bool))
-  (let* (((cz0 sim/RamFsClock) (sim/ramfs-clock-init 0 0))
-         (cz-ok (sim/ramfs-clock-ok-p cz0))
-         (cz-err (match (sim/ramfs-clock-fs cz0) ((res/Err e) e) (_ "")))
-         ((cz1 sim/RamFsClock) (sim/ramfs-init cz0 "RAMFS-SAME-00001" 42 g-tp 7777 8888))
-         (cz-init-err (match (sim/ramfs-clock-fs cz1) ((res/Err e) e) (_ "")))
-         ;; Two independent clocks with distinct per-boot nonces & identical backend inputs
-         ((ca0 sim/RamFsClock) (sim/ramfs-init (sim/ramfs-clock-init 11111 22222) "RAMFS-SAME-00001" 42 g-tp 7777 8888))
-         (fs-boot-a (res/ok-val (sim/ramfs-clock-fs ca0)))
-         ((cb0 sim/RamFsClock) (sim/ramfs-init (sim/ramfs-clock-init 33333 44444) "RAMFS-SAME-00001" 42 g-tp 7777 8888))
-         (fs-boot-b (res/ok-val (sim/ramfs-clock-fs cb0)))
-         ;; Changing either boot-lo or boot-hi alone perturbs BOTH incarnation halves
-         ((cl0 sim/RamFsClock) (sim/ramfs-init (sim/ramfs-clock-init 11112 22222) "RAMFS-SAME-00001" 42 g-tp 7777 8888))
-         (fs-dlo (res/ok-val (sim/ramfs-clock-fs cl0)))
-         ((ch0 sim/RamFsClock) (sim/ramfs-init (sim/ramfs-clock-init 11111 22223) "RAMFS-SAME-00001" 42 g-tp 7777 8888))
-         (fs-dhi (res/ok-val (sim/ramfs-clock-fs ch0)))
-         (mix-both (and (not (fx= (sim/ramfs-inc-lo fs-boot-a) (sim/ramfs-inc-lo fs-dlo)))
-                        (not (fx= (sim/ramfs-inc-hi fs-boot-a) (sim/ramfs-inc-hi fs-dlo)))
-                        (not (fx= (sim/ramfs-inc-lo fs-boot-a) (sim/ramfs-inc-lo fs-dhi)))
-                        (not (fx= (sim/ramfs-inc-hi fs-boot-a) (sim/ramfs-inc-hi fs-dhi)))))
-         ;; Boot A erases block 2 (seq 1); Boot B erases block 3 (seq 1) then block 2 (seq 2)
-         (a-rw (sim/ramfsres-fs (sim/ramfs-promote-rw (sim/ramfsres-fs (sim/ramfs-open-ro fs-boot-a 10)) 10 1)))
-         (b-rw (sim/ramfsres-fs (sim/ramfs-promote-rw (sim/ramfsres-fs (sim/ramfs-open-ro fs-boot-b 10)) 10 1)))
+;; Helper verifying that two independent boot nonces reject each other's erase tokens.
+(def- cross-boot-rejects-p ((g-tp sim/FsGeom) (a0 i64) (a1 i64) (a2 i64) (a3 i64)
+                            (b0 i64) (b1 i64) (b2 i64) (b3 i64)) -> bool
+  (let* (((ca sim/RamFsClock) (sim/ramfs-init (sim/ramfs-clock-init a0 a1 a2 a3) "RAMFS-SAME-00001" 42 g-tp 7777 8888))
+         (fs-a (res/ok-val (sim/ramfs-clock-fs ca)))
+         ((cb sim/RamFsClock) (sim/ramfs-init (sim/ramfs-clock-init b0 b1 b2 b3) "RAMFS-SAME-00001" 42 g-tp 7777 8888))
+         (fs-b (res/ok-val (sim/ramfs-clock-fs cb)))
+         (a-rw (sim/ramfsres-fs (sim/ramfs-promote-rw (sim/ramfsres-fs (sim/ramfs-open-ro fs-a 10)) 10 1)))
+         (b-rw (sim/ramfsres-fs (sim/ramfs-promote-rw (sim/ramfsres-fs (sim/ramfs-open-ro fs-b 10)) 10 1)))
          (ea2 (sim/ramfs-erase a-rw 10 2))
          (eb1 (sim/ramfs-erase b-rw 10 3))
          (eb2 (sim/ramfs-erase (sim/ramfsres-fs eb1) 10 2))
@@ -1028,28 +1012,69 @@
          (et-a2 (sim/ramfsres-etok ea2))
          (et-b1 (sim/ramfsres-etok eb1))
          (et-b2 (sim/ramfsres-etok eb2)))
-    (list (ck "ramfs-clock-init (0, 0) fails closed with ERR_ARG on clock and ramfs-init"
+    (and (not (sim/ramfs-erase-completed b-after et-a2))
+         (not (sim/ramfs-wipe-physical-p b-after et-a2 et-b2))
+         (sim/ramfs-wipe-physical-p b-after et-b1 et-b2))))
+
+;; Verify full 128-bit per-boot nonce validation (4x u32 limbs), paired high-bit toggle
+;; collision-freedom, upper-limb acceptance (0xFFFFFFFF), and cross-boot token rejection.
+(def- check-cross-boot-incarnation ((g-tp sim/FsGeom)) -> (list (pair str bool))
+  (let* (((cz0 sim/RamFsClock) (sim/ramfs-clock-init 0 0 0 0))
+         (cz-ok (sim/ramfs-clock-ok-p cz0))
+         (cz-err (match (sim/ramfs-clock-fs cz0) ((res/Err e) e) (_ "")))
+         ((cz1 sim/RamFsClock) (sim/ramfs-init cz0 "RAMFS-SAME-00001" 42 g-tp 7777 8888))
+         (cz-init-err (match (sim/ramfs-clock-fs cz1) ((res/Err e) e) (_ "")))
+         ;; Out-of-range u32 limbs (>= 2^32 or negative) fail closed with ERR_ARG
+         ((co0 sim/RamFsClock) (sim/ramfs-clock-init 4294967296 0 0 0))
+         (co-ok (sim/ramfs-clock-ok-p co0))
+         ((cn0 sim/RamFsClock) (sim/ramfs-clock-init -1 1 0 0))
+         (cn-ok (sim/ramfs-clock-ok-p cn0))
+         ;; Full 128-bit upper limbs (b2 > 0, b3 > 0, 0xFFFFFFFF in all 4 limbs) are accepted
+         ((cf0 sim/RamFsClock) (sim/ramfs-clock-init 4294967295 4294967295 4294967295 4294967295))
+         (cf-ok (sim/ramfs-clock-ok-p cf0))
+         ((cf1 sim/RamFsClock) (sim/ramfs-init cf0 "RAMFS-SAME-00001" 42 g-tp 7777 8888))
+         (fs-max (res/ok-val (sim/ramfs-clock-fs cf1)))
+         (max-limbs-ok (and cf-ok
+                            (fx= (sim/ramfs-boot-b0 fs-max) 4294967295)
+                            (fx= (sim/ramfs-boot-b1 fs-max) 4294967295)
+                            (fx= (sim/ramfs-boot-b2 fs-max) 4294967295)
+                            (fx= (sim/ramfs-boot-b3 fs-max) 4294967295)))
+         ((cu0 sim/RamFsClock) (sim/ramfs-clock-init 0 0 1 2147483648))
+         (cu-ok (sim/ramfs-clock-ok-p cu0))
+         ;; Standard cross-boot rejection
+         (xboot-ok (cross-boot-rejects-p g-tp 11111 22222 33333 44444 55555 66666 77777 88888))
+         ;; Paired bit-31 toggles across halves/limbs MUST NEVER collide
+         (hb 2147483648)
+         (pair-hi-ok (cross-boot-rejects-p g-tp hb hb 0 0 0 0 hb hb))
+         (pair-tog-lo (cross-boot-rejects-p g-tp 11111 22222 33333 44444
+                                            (fxxor 11111 hb) (fxxor 22222 hb) 33333 44444))
+         (pair-tog-hi (cross-boot-rejects-p g-tp 11111 22222 33333 44444
+                                            11111 22222 (fxxor 33333 hb) (fxxor 44444 hb)))
+         (pair-tog-all (cross-boot-rejects-p g-tp 11111 22222 33333 44444
+                                             (fxxor 11111 hb) (fxxor 22222 hb)
+                                             (fxxor 33333 hb) (fxxor 44444 hb))))
+    (list (ck "ramfs-clock-init (0,0,0,0) fails closed with ERR_ARG on clock and ramfs-init"
               (and (not cz-ok) (equal cz-err "ERR_ARG") (equal cz-init-err "ERR_ARG")))
-          (ck "boot-lo and boot-hi each perturb both incarnation halves" mix-both)
-          (ck "cross-boot independent clock: B rejects A's seq-1 block-2 token in erase-completed"
-              (not (sim/ramfs-erase-completed b-after et-a2)))
-          (ck "cross-boot independent clock: B rejects A's token in wipe-physical-p"
-              (not (sim/ramfs-wipe-physical-p b-after et-a2 et-b2)))
-          (ck "cross-boot independent clock: B accepts its own local (etB1, etB2) in wipe-physical-p"
-              (sim/ramfs-wipe-physical-p b-after et-b1 et-b2)))))
+          (ck "ramfs-clock-init rejects out-of-range u32 limbs (>= 2^32 or < 0)"
+              (and (not co-ok) (not cn-ok)))
+          (ck "ramfs-clock-init accepts full 128-bit nonces (0xFFFFFFFF all limbs and upper-only limbs)"
+              (and max-limbs-ok cu-ok))
+          (ck "cross-boot independent clocks reject foreign tokens in erase-completed and wipe-physical-p"
+              xboot-ok)
+          (ck "paired bit-31 limb toggles never collide in erase-completed or wipe-physical-p"
+              (and pair-hi-ok pair-tog-lo pair-tog-hi pair-tog-all)))))
 
 ;; Verify identical-input incarnation uniqueness, stale old-gen flush preserving gen-2 writes,
 ;; and volatile-cache separation of flush-wait completion from FLUSH durability.
 (def- test-section-10 () -> (vec i64) !io
   (let* ((g-tp (sim/make-fsgeom 4096 512 32768 (sim/FS-EV-TWO-PHASE) (sim/FS-CTRL-TWO-PHASE) nil t))
-         ;; 1. Identical-input ramfs-init on one RamFsClock yields distinct incarnations & rejects cross-wipe
-         ((c0 sim/RamFsClock) (sim/ramfs-clock-init 1111 2222))
+         ;; 1. Identical-input ramfs-init on one RamFsClock yields distinct init-seq & rejects cross-wipe
+         ((c0 sim/RamFsClock) (sim/ramfs-clock-init 1111 2222 3333 4444))
          ((c1 sim/RamFsClock) (sim/ramfs-init c0 "RAMFS-SAME-00001" 42 g-tp 7777 8888))
          (fs-a (res/ok-val (sim/ramfs-clock-fs c1)))
          ((c2 sim/RamFsClock) (sim/ramfs-init c1 "RAMFS-SAME-00001" 42 g-tp 7777 8888))
          (fs-b (res/ok-val (sim/ramfs-clock-fs c2)))
-         (inc-distinct (or (not (fx= (sim/ramfs-inc-lo fs-a) (sim/ramfs-inc-lo fs-b)))
-                           (not (fx= (sim/ramfs-inc-hi fs-a) (sim/ramfs-inc-hi fs-b)))))
+         (inc-distinct (not (fx= (sim/ramfs-init-seq fs-a) (sim/ramfs-init-seq fs-b))))
          (a-rw (sim/ramfsres-fs (sim/ramfs-promote-rw (sim/ramfsres-fs (sim/ramfs-open-ro fs-a 10)) 10 1)))
          (b-rw (sim/ramfsres-fs (sim/ramfs-promote-rw (sim/ramfsres-fs (sim/ramfs-open-ro fs-b 10)) 10 1)))
          (ea2 (sim/ramfs-erase a-rw 10 2))
