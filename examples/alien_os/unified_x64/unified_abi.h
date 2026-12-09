@@ -36,7 +36,8 @@
 #define SYS_FLOOR_OP 24        /* (floor_cap, op) -> (RAX: i64, RDX: OutcomeCode) */
 #define SYS_DOMAIN_SPAWN_CERT 25 /* (spawn_cap, dom_id) -> (slot_idx << 52) | dom_gen */
 #define SYS_SVC_READY 26       /* (dep_obs_va, store_gen) -> ready_ver */
-#define SYS_COUNT 27
+#define SYS_KEYSTORE_OP 27     /* (ks_cap, op, arg1, arg2, buf_va, buf_len) -> (RAX: i64, RDX: OutcomeCode) */
+#define SYS_COUNT 28
 
 /* ---- SYS_BLK_IO operations (the capability's object selects the block or net device) ---- */
 #define BLK_OP_READ 0     /* arg = sector: read 4 KiB into the pinned page at va (asynchronous) */
@@ -63,6 +64,11 @@
 #define AOS_ERR_MOVED -116 /* linear page already moved away (tombstone) */
 #define AOS_ESTALE -117    /* dead/respawned dom_gen, stale ticket, or epoch drift */
 #define AOS_EREVOKED -118  /* burned/revoked Cap32 or expired/cancelled ticket */
+#define AOS_ETPM_FAULT -119  /* TPM CRB transport/timeout/dirsync fault */
+#define AOS_ETPM_TAMPER -120 /* TPM HMAC/policy/prefix-lattice tamper */
+#define AOS_EAOSK_STALE -121 /* stale SVN, AOSK anchor, or reservation */
+#define AOS_EPQ_SIG -122     /* post-quantum Stage-1 signature failure */
+#define AOS_EKEY_SEALED -123 /* TPM_H_SEED sealed after PCR 12 closure */
 
 /* ---- Capability rights (CapSlot.rights) ---- */
 #define AOS_R_USE 1
@@ -86,7 +92,8 @@
 #define CAP_CHILD 10 /* last spawned child: SEND | KILL */
 #define CAP_GPU 11   /* VirtIO-GPU 2D capability (display TCB) */
 #define CAP_INP 12   /* VirtIO-Input capability (display TCB) */
-#define CAP_FLOOR 13 /* FloorPort anti-rollback capability (init) */
+#define CAP_FLOOR 13    /* FloorPort anti-rollback capability (init) */
+#define CAP_KEYSTORE 14 /* KeystoreCap broker capability (init / files) */
 #define CAP_SLOTS 32
 
 /* ---- Feature bits passed in R9 at entry ---- */

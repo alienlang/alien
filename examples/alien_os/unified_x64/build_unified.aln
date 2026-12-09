@@ -42,6 +42,8 @@
         "cap_init.elf" "cap_blk.elf" "cap_files.elf" "cap_probe.elf" "cap_display.elf" "cap_alienpic.elf"
         "cap_nic.elf" "cap_alienai.elf"
         "k_kernel.o" "k_kdomain.o" "k_kdev.o" "k_kdev_test.o" "k_kshell.o" "k_kcapstone.o" "k_kcapstone_test.o"
+        "k_knetbroker.o" "k_knetbroker_test.o" "k_ktpm.o" "k_ktpm_test.o"
+        "k_kkeystore.o" "k_kkeystore_test.o"
         "k_knetbroker.o" "k_knetbroker_test.o"
         "entry.o" "user_images.o" "unified.elf" "unified_test.elf" "kvm_unified" "linux_baseline" "disk.img" "disk.map"))
 
@@ -68,6 +70,7 @@
                                  (read-file (src "virtio_gpu_input.aln")) "\n"
                                  (read-file (src "kernel_emit.aln")) "\n"
                                  (read-file (src "capstone_net_leaves.aln")) "\n"
+                                 (read-file (src "capstone_v21_leaves.aln")) "\n"
                                  (read-file (src "capstone_leaves.aln")) "\n")))))
     (and (run-ok (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
                        "--aln-file-arg" emit-src "--out-elf" exe)
@@ -84,7 +87,7 @@
 ;; Expected leaf counts for the unprivileged module, privileged D4a x86-64 ISA module, and Capstone Wave 1-3 module.
 (def- want-leaf-fns () -> i64 60)
 (def- want-isa-fns () -> i64 6)
-(def- want-capstone-fns () -> i64 56)
+(def- want-capstone-fns () -> i64 60)
 
 ;; Exact ordered D4a ISA exports emitted by xa-uk-isa-src in kernel_emit.aln.
 (def- expected-isa-exports () -> (list str)
@@ -103,7 +106,8 @@
         "capstone_consent_mint_admit"
         "os_net_zone_v4" "os_net_zone_ok" "os_net_prov_ok"
         "os_net_dial_allowed_core" "os_net_tx_chunk_ok" "os_net_rx_chunk_ok"
-        "capstone_export_tx_ok" "capstone_export_admit"))
+        "capstone_export_tx_ok" "capstone_export_admit"
+        "cap_ks_op_admit" "cap_aosk_fresh_admit" "cap_hybrid_sig_count" "cap_classical_sig_count"))
 
 ;; Checks a fixed proper-list length without trusting arbitrary parsed S-expressions.
 (def- list-size-p ((value any) (n i64)) -> bool
@@ -434,7 +438,7 @@
 ;; Produces clean release unified.elf (zero Wave-1 test hooks) AND unified_test.elf (-DCAPSTONE_W1_TESTS).
 (def- build-kernel ((work str) (cc str) (as str) (ld str)) -> bool (!fs-ro !io !exec)
   (let ((base-units (list "kernel" "kdomain" "kshell"))
-        (rel-units (list "kernel" "kdomain" "kdev" "kshell" "kcapstone" "knetbroker")))
+        (rel-units (list "kernel" "kdomain" "kdev" "kshell" "kcapstone" "knetbroker" "ktpm" "kkeystore")))
     (and (run-ok (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
                        "--emit-policy-header" (cat work "/capstone_policy_tables.h"))
                  120)
@@ -451,6 +455,14 @@
                          (list "-DCAPSTONE_W1_TESTS" "-I" work "-c" (src "knetbroker.c")
                                "-o" (cat work "/k_knetbroker_test.o")))
                  120)
+         (run-ok (append (list cc) (kernel-flags)
+                         (list "-DCAPSTONE_W1_TESTS" "-I" work "-c" (src "ktpm.c")
+                               "-o" (cat work "/k_ktpm_test.o")))
+                 120)
+         (run-ok (append (list cc) (kernel-flags)
+                         (list "-DCAPSTONE_W1_TESTS" "-I" work "-c" (src "kkeystore.c")
+                               "-o" (cat work "/k_kkeystore_test.o")))
+                 120)
          (run-ok (list cc "-m64" "-c" (src "entry.S") "-o" (cat work "/entry.o")) 120)
          (run-ok (list as "--64" "-I" work "-o" (cat work "/user_images.o") (src "user_images.S")) 120)
          (run-ok (list as "--64" "-I" work "-o" (cat work "/unified-leaves.o") (cat work "/unified-leaves.S")) 120)
@@ -466,7 +478,8 @@
                                (src "kernel.ld") "-o" (cat work "/unified_test.elf") (cat work "/entry.o"))
                          (unit-objs work base-units)
                          (list (cat work "/k_kdev_test.o") (cat work "/k_kcapstone_test.o")
-                               (cat work "/k_knetbroker_test.o")
+                               (cat work "/k_knetbroker_test.o") (cat work "/k_ktpm_test.o")
+                               (cat work "/k_kkeystore_test.o")
                                (cat work "/user_images.o") (cat work "/unified-leaves.o")
                                (cat work "/unified-isa.o") (cat work "/capstone-leaves.o")))
                  120))))

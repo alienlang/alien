@@ -1784,11 +1784,11 @@
       (run-marker-check repo-dir "recsys evaluation, slice NE, weighted AUC, ECE, Platt calibration & bootstrap CI (--caps try)"
         (list "build/alien" "-O1" "--caps" "try" "--lib-dir" "lib" "--file" "tests/ml/m19_eval_recsys_test.aln" "--run" "main") nil
         "M19_EVAL_RECSYS_OK")
-      (run-marker-check repo-dir "recsys convex logit blending, shrunk group Platt, residual correlation & OOF CV (--caps none)"
-        (list "build/alien" "-O1" "--caps" "none" "--lib-dir" "lib" "--file" "tests/ml/m20_ensemble_recsys_test.aln" "--run" "main") nil
+      (run-marker-check repo-dir "recsys convex logit blending, shrunk group Platt, residual correlation & OOF CV (--caps try)"
+        (list "build/alien" "-O1" "--caps" "try" "--lib-dir" "lib" "--file" "tests/ml/m20_ensemble_recsys_test.aln" "--run" "main") nil
         "M20_ENSEMBLE_RECSYS_OK")
-      (run-marker-check repo-dir "tabular & recsys layers: PLE quantile embeddings, NODE oblivious trees & dense bilinear FM (--caps none)"
-        (list "build/alien" "-O1" "--caps" "none" "--lib-dir" "lib" "--file" "tests/ml/m21_tabular_layers_test.aln" "--run" "main") nil
+      (run-marker-check repo-dir "tabular & recsys layers: PLE quantile embeddings, NODE oblivious trees & dense bilinear FM (--caps try)"
+        (list "build/alien" "-O1" "--caps" "try" "--lib-dir" "lib" "--file" "tests/ml/m21_tabular_layers_test.aln" "--run" "main") nil
         "M21_TABULAR_LAYERS_OK")
       (run-marker-check repo-dir "SET_TF32 + plan-level CUDAGraph + fused multi-tensor ADAMW_MULTI_STEP (GPU / CPU-SKIP)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_tf32_plan_adamw_test.aln") nil
@@ -1976,6 +1976,10 @@
         nil "main" "M13_CR17_MOE_V2_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr18_autolower_test" "tests/ml/m13_cr18_autolower_test.aln"
         nil "main" "M13_CR18_AUTOLOWER_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr18_graph_pool_test" "tests/ml/m13_cr18_graph_pool_test.aln"
+        nil "main" "M13_CR18_GRAPH_POOL_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr18_hopper_recsys_test" "tests/ml/m13_cr18_hopper_recsys_test.aln"
+        nil "main" "M13_CR18_HOPPER_RECSYS_PASS" (list 'o1))
       (run-rt-cli-test repo-dir alien tmp-dir "m13_a100_infer_parity_test"
         "tests/ml/m13_a100_infer_parity_test.aln" (env-nonempty-nil "ALIEN_ML_RT_BIN")
         "M13_A100_INFER_PARITY_PASSED")
