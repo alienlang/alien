@@ -3658,8 +3658,7 @@ pub fn xa_stream_resolve_loop(revacc: Val, tbl: Val, out: Val) -> Val {
 
 /// Only standalone runtime buffers may move. Other zero runs can be string padding, parts of
 /// initialized records, or members of a range traversed through start/end labels.
-// local
-fn xa_rt_bss_buffer_p(lbl: Val) -> Val {
+pub fn xa_rt_bss_buffer_p(lbl: Val) -> Val {
     (
         (lbl == "rt_actor_buckets") ||
         (

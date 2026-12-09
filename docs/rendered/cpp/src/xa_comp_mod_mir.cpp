@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 133 fns, 0 structs | 8 effectful]
+// [Alien pure view (cpp) | 144 fns, 0 structs | 8 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2130,6 +2130,16 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   return xa_asm(acc, label(lbl), zero_bytes(n));
 }
 
+/// True when the kept runtime routine set `rt-names` retains any SHA-256 routine that calls `rt_sha256_blocks_shani`.
+[[nodiscard]] AlVal xa_air_m4b_rt_shani_needed_p(auto rt_names) {
+  return ((!(al_is_null(xa_sb_has_p("rt_w1d_sha256_block", rt_names)))) ||
+    (!(al_is_null(xa_sb_has_p("rt_w1d_sha_update", rt_names)))) ||
+    (!(al_is_null(xa_sb_has_p("rt_sha256_raw", rt_names)))) ||
+    (!(al_is_null(xa_sb_has_p("rt_hmac_sha256_raw", rt_names)))) ||
+    (!(al_is_null(xa_sb_has_p("rt_w1d_hmac_sha256_init_raw", rt_names)))) ||
+    (!(al_is_null(xa_sb_has_p("rt_w1d_hmac_sha256_mac_raw", rt_names)))));
+}
+
 /// Emit all mutable runtime global scalars, spinlocks, actor/pool/networking state, and CLI option slots for M4b.
 [[nodiscard]] AlVal xa_air_m4b_rt_data_scalars(auto acc) {
   [[maybe_unused]] const auto _x_th_1 = acc;
@@ -2319,7 +2329,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// AIR x86-64 JIT) then `(name-ptr, addr)` entries for every linkable M4b runtime symbol.
 [[nodiscard]] AlVal xa_air_m4b_rt_symtab_onto(auto jit_syms, auto acc) {
   if (al_is_null(jit_syms)) {
-    return xa_asm(acc, label("rt_jit_symtab"), quad_data(int64_t{0}), quad_data(int64_t{0}));
+    return xa_asm(
+      acc,
+      align8(),
+      label("rt_jit_symtab"),
+      quad_data(int64_t{0}),
+      quad_data(int64_t{0})
+    );
   } else {
     const auto acc1 = xa_asm(
       acc,
@@ -2352,6 +2368,208 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       return xa_air_m4b_collect_data_lbls(al_tail(xs), xa_lbl_put(al_nth(int64_t{1}, f), true, tbl));
     } else {
       return xa_air_m4b_collect_data_lbls(al_tail(xs), tbl);
+    }
+  }
+}
+
+/// Collect target label names from a packed chunk's deferred relocation list `rels` into map `m`.
+// local
+[[nodiscard]] AlVal xa_air_m4b_collect_rels_lbls(auto rels, auto m) {
+  if (al_is_null(rels)) {
+    return m;
+  } else {
+    const auto lbl = al_head(al_tail(al_head(rels)));
+    return xa_air_m4b_collect_rels_lbls(
+      al_tail(rels),
+      al_if(al_is_str(lbl), [&]() { return xa_sb_put(lbl, true, m); }, [&]() { return m; })
+    );
+  }
+}
+
+/// Collect all label names referenced by streaming x86-64 code accumulator `codeacc` into map `m`.
+[[nodiscard]] AlVal xa_air_m4b_collect_codeacc_lbls(auto codeacc, auto m) {
+  if (al_is_null(codeacc)) {
+    return m;
+  } else {
+    const auto el = al_head(codeacc);
+    if (al_is_pair(el)) {
+      const auto lbl = al_head(el);
+      return xa_air_m4b_collect_codeacc_lbls(
+        al_tail(codeacc),
+        al_if(al_is_str(lbl), [&]() { return xa_sb_put(lbl, true, m); }, [&]() { return m; })
+      );
+    } else if (al_is_vec(el)) {
+      return xa_air_m4b_collect_codeacc_lbls(
+        al_tail(codeacc),
+        xa_air_m4b_collect_rels_lbls(al_at_c<2>(el), m)
+      );
+    } else {
+      return xa_air_m4b_collect_codeacc_lbls(al_tail(codeacc), m);
+    }
+  }
+}
+
+/// Collect all label names referenced by user data quad-label entries in `udata` into map `m`.
+[[nodiscard]] AlVal xa_air_m4b_collect_udata_lbls(auto udata, auto m) {
+  if (al_is_null(udata)) {
+    return m;
+  } else {
+    const auto it = al_head(udata);
+    if (al_is_pair(it) &&
+      (al_equal(al_head(it), int64_t{47}) || al_equal(al_head(it), "quad-label")) &&
+      al_is_str(al_nth(int64_t{1}, it))) {
+      return xa_air_m4b_collect_udata_lbls(
+        al_tail(udata),
+        xa_sb_put(al_nth(int64_t{1}, it), true, m)
+      );
+    } else {
+      return xa_air_m4b_collect_udata_lbls(al_tail(udata), m);
+    }
+  }
+}
+
+/// True when runtime `.data` label `nm` must be retained for `live-lbls` (referenced, zero-file-byte BSS buffer,
+/// `rt_clo_*`, or `rt_jit_symtab`).
+// local
+[[nodiscard]] AlVal xa_air_m4b_rt_data_keep_lbl_p(auto nm, auto live_lbls) {
+  return al_or(
+    xa_sb_has_p(nm, live_lbls),
+    [&]() -> AlVal {
+      return al_or(
+        xa_rt_bss_buffer_p(nm),
+        [&]() -> AlVal {
+          return (al_equal(nm, "rt_jit_symtab") ||
+            ((al_len(nm) >= int64_t{7}) && al_equal(al_sub(nm, int64_t{0}, int64_t{7}), "rt_clo_")));
+        }
+      );
+    }
+  );
+}
+
+/// Merge an incoming alignment directive `it` onto `pend-align`, keeping the stricter alignment (`51` > `50`).
+// local
+[[nodiscard]] AlVal xa_air_m4b_merge_align(auto pend_align, auto it) {
+  if ((!al_is_null(pend_align)) && al_equal(al_head(pend_align), int64_t{51})) {
+    return pend_align;
+  } else {
+    return it;
+  }
+}
+
+/// Shake canonical M4b runtime `.data` directives `xs` against referenced label map `live-lbls`, always preserving
+/// the GC root range (`rt_static_roots_start..rt_static_roots_end`), the 416-byte `--gc-size` anchor block
+/// (`rt_cli_argc..rt_peer_lock`), `rt_clo_*` closures, and `rt_jit_symtab`.
+// local
+[[nodiscard]] AlVal xa_air_m4b_shake_rt_data_loop(auto xs, auto live_lbls, auto pin, auto keep, auto pend_align, auto acc) {
+  if (al_is_null(xs)) {
+    return al_reverse(acc);
+  } else {
+    const auto it = al_head(xs);
+    const auto op = al_if(al_is_pair(it), [&]() { return al_head(it); }, [&]() { return nullptr; });
+    if (al_equal(op, int64_t{50}) || al_equal(op, int64_t{51})) {
+      if (!al_is_null(pin)) {
+        return xa_air_m4b_shake_rt_data_loop(
+          al_tail(xs),
+          live_lbls,
+          pin,
+          keep,
+          nullptr,
+          al_cons(it, acc)
+        );
+      } else {
+        return xa_air_m4b_shake_rt_data_loop(
+          al_tail(xs),
+          live_lbls,
+          nullptr,
+          keep,
+          xa_air_m4b_merge_align(pend_align, it),
+          acc
+        );
+      }
+    } else if (al_equal(op, int64_t{0})) {
+      const auto nm = al_nth(int64_t{1}, it);
+      const auto acc_a = al_if(al_is_null(pend_align), [&]() { return acc; }, [&]() { return al_cons(pend_align, acc); });
+      if (al_eq(pin, al_sym("roots"))) {
+        if (al_equal(nm, "rt_static_roots_end")) {
+          return xa_air_m4b_shake_rt_data_loop(
+            al_tail(xs),
+            live_lbls,
+            nullptr,
+            nullptr,
+            nullptr,
+            al_cons(it, acc_a)
+          );
+        } else {
+          return xa_air_m4b_shake_rt_data_loop(
+            al_tail(xs),
+            live_lbls,
+            al_sym("roots"),
+            true,
+            nullptr,
+            al_cons(it, acc_a)
+          );
+        }
+      } else if (al_eq(pin, al_sym("semi"))) {
+        if (al_equal(nm, "rt_peer_lock")) {
+          return xa_air_m4b_shake_rt_data_loop(
+            al_tail(xs),
+            live_lbls,
+            nullptr,
+            true,
+            nullptr,
+            al_cons(it, acc_a)
+          );
+        } else {
+          return xa_air_m4b_shake_rt_data_loop(
+            al_tail(xs),
+            live_lbls,
+            al_sym("semi"),
+            true,
+            nullptr,
+            al_cons(it, acc_a)
+          );
+        }
+      } else if (al_equal(nm, "rt_static_roots_start")) {
+        return xa_air_m4b_shake_rt_data_loop(
+          al_tail(xs),
+          live_lbls,
+          al_sym("roots"),
+          true,
+          nullptr,
+          al_cons(it, acc_a)
+        );
+      } else if (al_equal(nm, "rt_cli_argc")) {
+        return xa_air_m4b_shake_rt_data_loop(
+          al_tail(xs),
+          live_lbls,
+          al_sym("semi"),
+          true,
+          nullptr,
+          al_cons(it, acc_a)
+        );
+      } else if (al_truthy(xa_air_m4b_rt_data_keep_lbl_p(nm, live_lbls))) {
+        return xa_air_m4b_shake_rt_data_loop(
+          al_tail(xs),
+          live_lbls,
+          nullptr,
+          true,
+          nullptr,
+          al_cons(it, acc_a)
+        );
+      } else {
+        return xa_air_m4b_shake_rt_data_loop(al_tail(xs), live_lbls, nullptr, nullptr, nullptr, acc);
+      }
+    } else if (al_truthy(keep)) {
+      return xa_air_m4b_shake_rt_data_loop(
+        al_tail(xs),
+        live_lbls,
+        pin,
+        true,
+        pend_align,
+        al_cons(it, acc)
+      );
+    } else {
+      return xa_air_m4b_shake_rt_data_loop(al_tail(xs), live_lbls, pin, nullptr, pend_align, acc);
     }
   }
 }
@@ -2408,6 +2626,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     align8(),
     label("m4b_shani_shuf"),
     xa_rt_act_emit_u32s_onto(sexp(int64_t{66051}, int64_t{67438087}, int64_t{134810123}, int64_t{202182159})),
+    align8(),
     label("m4b_shani_k32"),
     xa_rt_act_emit_u32s_onto(xa_rt_act_sha_k_list()),
     align8()
@@ -2417,6 +2636,17 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   [[maybe_unused]] const auto _x_th_4 = xa_air_m4b_data_bclos(bclo_refs, xa_air_rt_bclo_table(), _x_th_3);
   [[maybe_unused]] const auto _x_th_5 = xa_air_m4b_rt_symtab_onto(jit_syms, _x_th_4);
   return al_reverse(_x_th_5);
+}
+
+/// Assemble M4b runtime `.data` shaken directly by referenced label map `live-lbls` (full unshaken layout for JIT
+/// hosts or when `live-lbls` is nil). Both the ELF linker and `xa-m4b-verify-grounding` feed identical label sets.
+[[nodiscard]] AlVal xa_air_m4b_rt_data_shaken(auto bclo_refs, auto jit_syms, auto live_lbls) {
+  const auto base = xa_air_m4b_rt_data_opts(bclo_refs, jit_syms);
+  if ((!al_is_null(jit_syms)) || al_is_null(live_lbls)) {
+    return base;
+  } else {
+    return xa_air_m4b_shake_rt_data_loop(base, live_lbls, nullptr, nullptr, nullptr, nullptr);
+  }
 }
 
 /// Emit the PAL-only `.data` globals (tracked perm slabs, --lib lifecycle and library-thread state, pool worker
@@ -3500,11 +3730,27 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   );
 }
 
+/// Add zero-byte label aliases `(orig -> alt-va)` to `tbl` for any compact alternative kept in place of `orig`.
+[[nodiscard]] AlVal xa_m4b_apply_zero_stub_lbls(auto alts, auto tbl) {
+  if (al_is_null(alts)) {
+    return tbl;
+  } else {
+    const auto edge = al_head(alts);
+    const auto orig = al_head(edge);
+    const auto alt = al_tail(edge);
+    const auto va = al_if(al_is_int(xa_lbl_get_val(orig, tbl)), [&]() { return nullptr; }, [&]() { return xa_lbl_get_val(alt, tbl); });
+    return xa_m4b_apply_zero_stub_lbls(
+      al_tail(alts),
+      al_if(al_is_int(va), [&]() { return xa_lbl_put(orig, va, tbl); }, [&]() { return tbl; })
+    );
+  }
+}
+
 /// Populate label table `tbl` from a list of `(name va)` pairs, rejecting duplicate names.
 // local
 [[nodiscard]] AlVal xa_m4b_lbl_pairs_to_tbl(auto ps, auto tbl) {
   if (al_is_null(ps)) {
-    return tbl;
+    return xa_m4b_apply_zero_stub_lbls(xa_air_rt_zero_stub_alts(), tbl);
   } else {
     const auto p = al_head(ps);
     const auto nm = al_nth(int64_t{0}, p);
@@ -3538,12 +3784,29 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Re-encode each `(flbl insts)` user function using the trusted encoder at its VA from `tbl`,
-/// rejecting raw-emission ops and returning `((flbl start-va reenc-len reenc-sha256) ...)`.
+/// Merge local/re-encoded label entries from `src` over `dst` without mutating `dst`.
 // local
-[[nodiscard]] AlVal xa_m4b_reencode_user_loop(auto ufns, auto vbase, auto tbl, auto acc) {
+[[nodiscard]] AlVal xa_m4b_merge_tbl_loop(auto ks, auto src, auto dst) {
+  if (al_is_null(ks)) {
+    return dst;
+  } else {
+    const auto k = al_head(ks);
+    return xa_m4b_merge_tbl_loop(al_tail(ks), src, xa_lbl_put(k, al_get(src, k), dst));
+  }
+}
+
+/// Merge all label bindings in `src` onto `dst`.
+// local
+[[nodiscard]] AlVal xa_m4b_merge_tbl(auto src, auto dst) {
+  return xa_m4b_merge_tbl_loop(al_map_keys(src), src, dst);
+}
+
+/// Re-encode each `(flbl insts)` user function using the trusted encoder at its VA from `tbl`,
+/// rejecting raw-emission ops and returning `((flbl start-va reenc-len reenc-sha256) ... . ref-m)`.
+// local
+[[nodiscard]] AlVal xa_m4b_reencode_user_loop(auto ufns, auto vbase, auto tbl, auto ref_m, auto acc) {
   if (al_is_null(ufns)) {
-    return al_reverse(acc);
+    return al_cons(al_reverse(acc), ref_m);
   } else {
     const auto u = al_head(ufns);
     const auto flbl = al_nth(int64_t{0}, u);
@@ -3555,9 +3818,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       throw std::runtime_error(al_str(al_cat("forbidden raw-byte/align op in USER-MIR: ", flbl)));
     } else {
       const auto pos0 = al_fx_sub(st, vbase);
-      const auto st1 = xa_stream_add_fn_ir(insts, vbase, al_list(pos0, tbl, nullptr));
+      const auto st1 = xa_stream_add_fn_ir(insts, vbase, al_list(pos0, AlMap{}, nullptr));
       const auto end_off = al_nth(int64_t{0}, st1);
-      const auto tbl1 = al_nth(int64_t{1}, st1);
+      const auto tbl1 = xa_m4b_merge_tbl(al_nth(int64_t{1}, st1), tbl);
+      const auto ref_m1 = xa_air_m4b_collect_codeacc_lbls(al_nth(int64_t{2}, st1), ref_m);
       const auto chunks = xa_stream_resolve_loop(al_nth(int64_t{2}, st1), tbl1, nullptr);
       const auto bs = xa_chunks_to_bytes(chunks);
       const auto sh = xa_m4b_sha256_hex(bs);
@@ -3565,6 +3829,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         al_tail(ufns),
         vbase,
         tbl,
+        ref_m1,
         al_cons(al_list(flbl, st, al_fx_sub(end_off, pos0), sh), acc)
       );
     }
@@ -3639,12 +3904,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Re-encode a template record's `CODE` tokens at `st`, resolving local and global `@LBL` rel32s against `ltbl`/`tbl`
-/// and recording open 4-byte offsets (zeroed in the hash) for event-allocated data labels.
+/// Re-encode a template record's `CODE` tokens at `st`, resolving local and global `@LBL` rel32s against `ltbl`/`tbl`,
+/// recording open 4-byte offsets (zeroed in the hash) for event-allocated data labels, and collecting global label refs.
 // local
-[[nodiscard]] AlVal xa_m4b_tmpl_reenc_code(auto lut, auto s, auto i, auto end, auto sub, auto st, auto pos, auto ltbl, auto ev, auto tbl, auto acc, auto opens) {
+[[nodiscard]] AlVal xa_m4b_tmpl_reenc_code(auto lut, auto s, auto i, auto end, auto sub, auto st, auto pos, auto ltbl, auto ev, auto tbl, auto ref_m, auto acc, auto opens) {
   if (i >= end) {
-    return al_list(pos, acc, opens);
+    return al_list(pos, acc, opens, ref_m);
   } else {
     const auto j = xa_air_m4b_tmpl_tok_end(s, i, end);
     const auto c = al_at(s, i);
@@ -3668,6 +3933,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             ltbl,
             ev,
             tbl,
+            ref_m,
             al_cons((int64_t{288230376151711744LL} | (rel & int64_t{4294967295LL})), acc),
             opens
           );
@@ -3688,6 +3954,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
               ltbl,
               ev,
               tbl,
+              xa_sb_put(lbl, true, ref_m),
               al_cons((int64_t{288230376151711744LL} | (rel & int64_t{4294967295LL})), acc),
               opens
             );
@@ -3704,6 +3971,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             ltbl,
             ev,
             tbl,
+            ref_m,
             al_cons(int64_t{288230376151711744LL}, acc),
             al_cons(pos, opens)
           );
@@ -3725,6 +3993,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           ltbl,
           ev,
           tbl,
+          ref_m,
           xa_rev_prepend(al_tail(piece), acc),
           opens
         );
@@ -3741,6 +4010,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         ltbl,
         ev,
         tbl,
+        ref_m,
         xa_air_m4b_tmpl_run(lut, s, i, j, acc),
         opens
       );
@@ -3748,9 +4018,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Re-encode one `rt` item `(nm st)` from the trusted x86-64 template shards, returning `(nm len sha256 open-offs)`.
+/// Re-encode one `rt` item `(nm st)` from the trusted x86-64 template shards, returning `((nm len sha256 open-offs) . ref-m)`.
 // local
-[[nodiscard]] AlVal xa_m4b_reencode_rt_one(auto index, auto o2_p, auto nm, auto st, auto tbl) {
+[[nodiscard]] AlVal xa_m4b_reencode_rt_one(auto index, auto o2_p, auto nm, auto st, auto tbl, auto ref_m) {
   const auto o1 = xa_sb_get_val(nm, al_at_c<3>(index));
   const auto o2 = al_if(al_truthy(o2_p), [&]() { return xa_sb_get_val(nm, al_at_c<5>(index)); }, [&]() { return nullptr; });
   const auto start = al_if(al_is_null(o2), [&]() { return o1; }, [&]() { return o2; });
@@ -3780,32 +4050,42 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       al_tail(dfr),
       al_tail(evr),
       tbl,
+      ref_m,
       nullptr,
       nullptr
     );
     const auto bs = xa_chunks_to_bytes(al_reverse(al_nth(int64_t{1}, cr)));
-    return al_list(
+    return al_cons(al_list(
       nm,
       al_nth(int64_t{0}, cr),
       xa_m4b_sha256_hex(bs),
       al_reverse(al_nth(int64_t{2}, cr))
-    );
+    ), al_nth(int64_t{3}, cr));
   }
 }
 
-/// Re-encode every `rt` item `(nm st)` from the trusted template shards.
+/// Re-encode every `rt` item `(nm st)` from the trusted template shards, returning `(entries . ref-m)`.
 // local
-[[nodiscard]] AlVal xa_m4b_reencode_rt_loop(auto rt_items, auto index, auto o2_p, auto tbl, auto acc) {
+[[nodiscard]] AlVal xa_m4b_reencode_rt_loop(auto rt_items, auto index, auto o2_p, auto tbl, auto ref_m, auto acc) {
   if (al_is_null(rt_items)) {
-    return al_reverse(acc);
+    return al_cons(al_reverse(acc), ref_m);
   } else {
     const auto it = al_head(rt_items);
+    const auto pr = xa_m4b_reencode_rt_one(
+      index,
+      o2_p,
+      al_nth(int64_t{0}, it),
+      al_nth(int64_t{1}, it),
+      tbl,
+      ref_m
+    );
     return xa_m4b_reencode_rt_loop(
       al_tail(rt_items),
       index,
       o2_p,
       tbl,
-      al_cons(xa_m4b_reencode_rt_one(index, o2_p, al_nth(int64_t{0}, it), al_nth(int64_t{1}, it), tbl), acc)
+      al_tail(pr),
+      al_cons(al_head(pr), acc)
     );
   }
 }
@@ -3850,26 +4130,27 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Regenerate the contiguous trampoline + non-JIT stub prefix from `(xa-elf-code-off)` using the trusted generators
-/// and resolve against `tbl`, returning `(tramp-len tramp-sha256 stub-vas)`.
+/// and resolve against `tbl`, returning `((tramp-len tramp-sha256 stub-vas) . ref-m)`.
 // local
-[[nodiscard]] AlVal xa_m4b_pin_stubs(auto cli_main_p, auto rt_items, auto tbl, auto vbase) {
+[[nodiscard]] AlVal xa_m4b_pin_stubs(auto cli_main_p, auto rt_items, auto tbl, auto vbase, auto ref_m) {
   const auto rt_kept = xa_m4b_rt_kept_map(rt_items, AlMap{});
   const auto tramp_ir = xa_air_m4b_trampoline_ir_opts(cli_main_p);
   const auto stub_ir = xa_air_m4b_nonjit_stubs_ir(rt_kept);
   const auto code0 = xa_elf_code_off();
-  const auto sst0 = al_list(code0, tbl, nullptr);
+  const auto sst0 = al_list(code0, AlMap{}, nullptr);
   const auto sst1a = xa_stream_add_ir(tramp_ir, vbase, sst0);
   const auto sst1 = al_if(al_is_null(stub_ir), [&]() { return sst1a; }, [&]() { return xa_stream_add_ir(stub_ir, vbase, sst1a); });
-  const auto tbl1 = al_nth(int64_t{1}, sst1);
+  const auto tbl1 = xa_m4b_merge_tbl(al_nth(int64_t{1}, sst1), tbl);
+  const auto ref_m1 = xa_air_m4b_collect_codeacc_lbls(al_nth(int64_t{2}, sst1), ref_m);
   const auto chunks = xa_stream_resolve_loop(al_nth(int64_t{2}, sst1), tbl1, nullptr);
   const auto bs = xa_chunks_to_bytes(chunks);
   const auto s0 = xa_m4b_collect_stub_vas(tramp_ir, tbl1, AlMap{}, nullptr);
   const auto s1 = xa_m4b_collect_stub_vas(stub_ir, tbl1, AlMap{}, nullptr);
-  return al_list(
+  return al_cons(al_list(
     al_fx_sub(al_nth(int64_t{0}, sst1), code0),
     xa_m4b_sha256_hex(bs),
     xa_append_fast(s0, s1)
-  );
+  ), ref_m1);
 }
 
 /// Convert `(lbl . off)` pairs from `xa-rt-bss-split` into `(lbl off)` lists for S-expression serialization.
@@ -3944,9 +4225,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Regenerate `xa_init_program` bytes from validated `init-args` using the trusted init generator and resolve against `tbl`.
-/// Returns `(init-va init-len init-sha256)`.
+/// Returns `((init-va init-len init-sha256) . ref-m)`.
 // local
-[[nodiscard]] AlVal xa_m4b_pin_init(auto init_args, auto ufns, auto o2_p, auto tbl, auto vbase) {
+[[nodiscard]] AlVal xa_m4b_pin_init(auto init_args, auto ufns, auto o2_p, auto tbl, auto vbase, auto ref_m) {
   if (!(al_is_pair(init_args) && (xa_list_len(init_args) == int64_t{7}))) {
     throw std::runtime_error(al_str("malformed init-args for xa_init_program regeneration"));
   } else {
@@ -4003,11 +4284,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         nullptr
       );
       const auto pos0 = al_fx_sub(init_va, vbase);
-      const auto res = xa_air_m4b_compile_init_program(cmod_init, top_fn, al_list(pos0, tbl, nullptr));
+      const auto res = xa_air_m4b_compile_init_program(cmod_init, top_fn, al_list(pos0, AlMap{}, nullptr));
       const auto sst1 = al_tail(res);
-      const auto chunks = xa_stream_resolve_loop(al_nth(int64_t{2}, sst1), al_nth(int64_t{1}, sst1), nullptr);
+      const auto tbl1 = xa_m4b_merge_tbl(al_nth(int64_t{1}, sst1), tbl);
+      const auto ref_m1 = xa_air_m4b_collect_codeacc_lbls(al_nth(int64_t{2}, sst1), ref_m);
+      const auto chunks = xa_stream_resolve_loop(al_nth(int64_t{2}, sst1), tbl1, nullptr);
       const auto bs = xa_chunks_to_bytes(chunks);
-      return al_list(init_va, al_fx_sub(al_nth(int64_t{0}, sst1), pos0), xa_m4b_sha256_hex(bs));
+      return al_cons(al_list(init_va, al_fx_sub(al_nth(int64_t{0}, sst1), pos0), xa_m4b_sha256_hex(bs)), ref_m1);
     }
   }
 }
@@ -4026,24 +4309,29 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto init_args = al_nth(int64_t{8}, req);
   const auto o2_p = al_nth(int64_t{0}, opts);
   const auto cli_main_p = al_nth(int64_t{1}, opts);
-  const auto rtdata = xa_air_m4b_rt_data_opts(bclo_refs, jit_syms);
+  const auto core_roots = xa_air_rt_shake_core_roots();
+  const auto err_roots = xa_air_m4b_tmpl_err_roots(core_roots, nullptr);
+  const auto fpre_names = al_map_keys(xa_be_x64_fpx_user_table());
+  const auto tbl = xa_m4b_lbl_pairs_to_tbl(lbl_pairs, AlMap{});
+  const auto stub_pr = xa_m4b_pin_stubs(cli_main_p, rt_items, tbl, vbase, AlMap{});
+  const auto stub_pin = al_head(stub_pr);
+  const auto index = xa_comp_tmpl_index(xa_air_m4b_tmpl_texts());
+  const auto rt_pr = xa_m4b_reencode_rt_loop(rt_items, index, o2_p, tbl, al_tail(stub_pr), nullptr);
+  const auto rt_reenc = al_head(rt_pr);
+  const auto u_pr = xa_m4b_reencode_user_loop(ufns, vbase, tbl, al_tail(rt_pr), nullptr);
+  const auto reenc = al_head(u_pr);
+  const auto init_pr = xa_m4b_pin_init(init_args, ufns, o2_p, tbl, vbase, al_tail(u_pr));
+  const auto init_pin = al_head(init_pr);
+  const auto live_lbls = al_tail(init_pr);
+  const auto rtdata = xa_air_m4b_rt_data_shaken(bclo_refs, jit_syms, live_lbls);
   const auto rt_split = xa_rt_bss_split(rtdata, int64_t{0}, int64_t{49});
   const auto prd = xa_pass1_data(al_head(rt_split), int64_t{0}, datavaddr, AlMap{});
   const auto rtdsz = al_head(al_tail(prd));
   const auto rt_fb_objs = al_reverse(xa_m4b_data_objs_walk(al_head(prd), int64_t{0}, datavaddr, nullptr, int64_t{0}, nullptr));
   const auto rt_bss_size = al_head(al_tail(rt_split));
   const auto rt_bss_lbls = xa_m4b_bss_pairs_to_lists(al_tail(al_tail(rt_split)), nullptr);
-  const auto core_roots = xa_air_rt_shake_core_roots();
-  const auto err_roots = xa_air_m4b_tmpl_err_roots(core_roots, nullptr);
-  const auto fpre_names = al_map_keys(xa_be_x64_fpx_user_table());
-  const auto tbl = xa_m4b_lbl_pairs_to_tbl(lbl_pairs, AlMap{});
   const auto rt_fb_bytes = xa_chunks_to_bytes(al_reverse(xa_pass2_raw_loop(al_head(rt_split), int64_t{0}, datavaddr, tbl, nullptr)));
   const auto rt_fb_sha = xa_m4b_sha256_hex(rt_fb_bytes);
-  const auto stub_pin = xa_m4b_pin_stubs(cli_main_p, rt_items, tbl, vbase);
-  const auto index = xa_comp_tmpl_index(xa_air_m4b_tmpl_texts());
-  const auto rt_reenc = xa_m4b_reencode_rt_loop(rt_items, index, o2_p, tbl, nullptr);
-  const auto reenc = xa_m4b_reencode_user_loop(ufns, vbase, tbl, nullptr);
-  const auto init_pin = xa_m4b_pin_init(init_args, ufns, o2_p, tbl, vbase);
   return al_list(
     rt_fb_objs,
     rtdsz,

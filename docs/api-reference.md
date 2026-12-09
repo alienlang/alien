@@ -276,19 +276,19 @@ These **12** 1-token defaults are statically specialized when operand types are 
   - **Signature:** `(cdr p)`
   - **Cap:** `pure`
   - **Description:** Rest of pair (`nil` -> `nil`).
-- **[`caar`](../src/xa_air_rt_w1_sys.aln#L296):**
+- **[`caar`](../src/xa_air_rt_w1_sys.aln#L275):**
   - **Signature:** `(caar p)`
   - **Cap:** `pure`
   - **Description:** `(car (car p))`.
-- **[`cadr`](../src/xa_air_rt_w1_sys.aln#L306):**
+- **[`cadr`](../src/xa_air_rt_w1_sys.aln#L285):**
   - **Signature:** `(cadr p)`
   - **Cap:** `pure`
   - **Description:** `(car (cdr p))`.
-- **[`cdar`](../src/xa_air_rt_w1_sys.aln#L316):**
+- **[`cdar`](../src/xa_air_rt_w1_sys.aln#L295):**
   - **Signature:** `(cdar p)`
   - **Cap:** `pure`
   - **Description:** `(cdr (car p))`.
-- **[`cddr`](../src/xa_air_rt_w1_sys.aln#L331):**
+- **[`cddr`](../src/xa_air_rt_w1_sys.aln#L310):**
   - **Signature:** `(cddr p)`
   - **Cap:** `pure`
   - **Description:** `(cdr (cdr p))`.
@@ -303,7 +303,7 @@ These **12** 1-token defaults are statically specialized when operand types are 
 - **[`reverse`](../src/xa_air_rt_core.aln#L1398):**
   - **Signature:** `(reverse xs)`
   - **Cap:** `pure`
-  - **Description:** Reverse a proper list (statically proven FBIP [`rt_fbip_reverse`](../src/xa_air_rt_w1_sys.aln#L444) in `-O2`).
+  - **Description:** Reverse a proper list (statically proven FBIP [`rt_fbip_reverse`](../src/xa_air_rt_w1_sys.aln#L423) in `-O2`).
 - **[`length`](../src/xa_air_rt_core.aln#L1285):**
   - **Signature:** `(length xs)`
   - **Cap:** `pure`
@@ -316,11 +316,11 @@ These **12** 1-token defaults are statically specialized when operand types are 
   - **Signature:** `(elt xs i)`
   - **Cap:** `pure`
   - **Description:** 0-based `i`-th element of list/sequence `xs` (sequence first).
-- **[`assoc`](../src/xa_air_rt_w1_sys.aln#L381):**
+- **[`assoc`](../src/xa_air_rt_w1_sys.aln#L360):**
   - **Signature:** `(assoc key alist)`
   - **Cap:** `pure`
   - **Description:** First pair `(k . v)` in `alist` where `(equal k key)`, or `nil`.
-- **[`member`](../src/xa_air_rt_w1_sys.aln#L354):**
+- **[`member`](../src/xa_air_rt_w1_sys.aln#L333):**
   - **Signature:** `(member item xs)`
   - **Cap:** `pure`
   - **Description:** First tail of `xs` whose `car` is `equal` to `item`, or `nil`.
@@ -474,11 +474,11 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
 
 ### Higher-Order Call, Parsing, Formatting, Error Trapping & I/O (`15`)
 
-- **[`funcall`](../src/xa_air_rt_w1_sys.aln#L156):**
+- **[`funcall`](../src/xa_air_rt_w1_sys.aln#L135):**
   - **Signature:** `(funcall f arg ...)`
   - **Cap:** `pure` *(or `!dyn`)*
-  - **Description:** Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link.aln#L1334)); see [Tail Calls](language-guide.md#tail-calls).
-- **[`apply`](../src/xa_air_rt_w1_sys.aln#L164):**
+  - **Description:** Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link.aln#L1564)); see [Tail Calls](language-guide.md#tail-calls).
+- **[`apply`](../src/xa_air_rt_w1_sys.aln#L143):**
   - **Signature:** `(apply f a ... xs)`
   - **Cap:** `pure` *(or `!dyn`)*
   - **Description:** Invoke `f` with leading args plus list `xs`. Accepts arbitrarily long lists for variadic `+`, `*`, `list`, `vec`, `append`, `cat`; all other callees capped at **1,030 arguments** with named arity diagnostics.
@@ -1002,23 +1002,23 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(f32-vec-dot-at a ao b bo dim)`
   - **Cap:** `pure`
   - **Description:** Canonical-order dot of `a[ao..ao+dim)` and `b[bo..bo+dim)` as an `f64`.
-- **[`f64-beam-reset`](../src/xa_air_rt_w1_data.aln#L2798):**
+- **[`f64-beam-reset`](../src/xa_air_rt_w1_data_poly.aln#L2631):**
   - **Signature:** `(f64-beam-reset s b k ccap)`
   - **Cap:** `pure`
   - **Description:** Empty beam block at lane `b`: `k` result slots, `ccap` candidate slots.
-- **[`f64-beam-merge`](../src/xa_air_rt_w1_data.aln#L2813):**
+- **[`f64-beam-merge`](../src/xa_air_rt_w1_data_poly.aln#L2646):**
   - **Signature:** `(f64-beam-merge s ko ids io cnt b skip)`
   - **Cap:** `pure`
   - **Description:** Merge keys `s[ko..ko+cnt)` (payloads `ids[io+i]`, or `io+i` for an empty `ids`): a key below the worst result (or any key while results are missing) joins the candidates and, unless `skip[payload]` is set, the results. `ccap = 0` gives a bounded k-smallest selection.
-- **[`f64-beam-pop`](../src/xa_air_rt_w1_data.aln#L2830):**
+- **[`f64-beam-pop`](../src/xa_air_rt_w1_data_poly.aln#L2663):**
   - **Signature:** `(f64-beam-pop s b)`
   - **Cap:** `pure`
   - **Description:** Remove the best candidate.
-- **[`f64-beam-sort`](../src/xa_air_rt_w1_data.aln#L2844):**
+- **[`f64-beam-sort`](../src/xa_air_rt_w1_data_poly.aln#L2677):**
   - **Signature:** `(f64-beam-sort s b m)`
   - **Cap:** `pure`
   - **Description:** Put the `m` best results first in ascending order: key, then payload (`-0.0` before `0.0`, NaN last), then raw bits, so every `m` agrees (all when `m >= k`); ends the search.
-- **[`f32-beam-step`](../src/xa_air_rt_w1_data.aln#L2949):**
+- **[`f32-beam-step`](../src/xa_air_rt_w1_data_poly.aln#L2782):**
   - **Signature:** `(f32-beam-step s b q fl stride ids off cnt skip sl)`
   - **Cap:** `pure`
   - **Description:** One best-first expansion: stamp the listed rows not yet visited (generation in `s[sl-1]`, `i32` stamps from lane `sl`), score them with one gather-dot over `stride` lanes, merge them, then pop the best candidate into `s[b-1]` (`-1` when the search is over).
@@ -2000,19 +2000,19 @@ All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compi
   - **Cap:** `!exec`
   - **Description:** Deadlock-free concurrent subprocess execution (`pipe2(O_CLOEXEC)`) feeding `stdin-str` to `argv-list` (non-empty string list; `argv[0]` with `/` runs verbatim, bare names resolve only in `/usr/bin`, `/bin`, `/usr/local/bin`; failed `execve` exits `127`).
   - **Limits:** `> 1,048,576` argv entries or `> 16 MiB` total strings (incl. NULs) raise before spawning; smaller calls hit kernel `E2BIG` (exit `127`).
-- **[`proc-spawn`](../src/xa_air_rt_w1_sys.aln#L582):**
+- **[`proc-spawn`](../src/xa_air_rt_w1_sys.aln#L621):**
   - **Signature:** `(proc-spawn argv-list)`
   - **Cap:** `!exec`
   - **Description:** Spawn a child process with streaming stdin/stdout pipes (`pipe2(O_CLOEXEC)`, stderr inherited) and return a generation-pinned integer handle (64-slot table). Same bare-name resolution (`/usr/bin`, `/bin`, `/usr/local/bin`), no-embedded-NUL validation and `argv-list` limits as `sys-exec`.
-- **[`proc-write`](../src/xa_air_rt_w1_sys.aln#L710):**
+- **[`proc-write`](../src/xa_air_rt_w1_sys.aln#L749):**
   - **Signature:** `(proc-write handle data)`
   - **Cap:** `!exec`
   - **Description:** Write binary-safe string `data` (all bytes, `EINTR`-safe) to the child's stdin pipe, or pass `nil` to close child stdin (sending EOF; idempotent). Returns `t`, or raises `LispError` on stale handle, closed stdin, or write error (`EPIPE`).
-- **[`proc-read-line`](../src/xa_air_rt_w1_sys.aln#L759):**
+- **[`proc-read-line`](../src/xa_air_rt_w1_sys.aln#L798):**
   - **Signature:** `(proc-read-line handle)`
   - **Cap:** `!exec`
   - **Description:** Read one `\n`-terminated line from the child's stdout pipe (stripping `\r\n`, dynamic buffer growth up to 16 MiB, `EINTR`-safe). Returns a string, `nil` on EOF, or raises `LispError` on stale handle or >16 MiB line.
-- **[`proc-wait`](../src/xa_air_rt_w1_sys.aln#L804):**
+- **[`proc-wait`](../src/xa_air_rt_w1_sys.aln#L843):**
   - **Signature:** `(proc-wait handle)`
   - **Cap:** `!exec`
   - **Description:** Close the child's stdin, drain its unread stdout (with no size cap, so a child that is still writing never gets `SIGPIPE`), reap the child via `wait4(2)`, invalidate the generation-pinned handle, and return normalized exit status (`(status >> 8) & 0xFF` if exited, `128 + (status & 0x7F)` if signaled).

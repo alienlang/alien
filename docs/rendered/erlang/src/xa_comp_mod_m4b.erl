@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 194 fns, 0 structs | 21 effectful]
+% [Alien pure view (erlang) | 201 fns, 0 structs | 21 effectful]
 -module(alien_mod).
--export([xa_qs_min_cells/0, xa_qs_prefault_p/2, xa_qs_marker_p/1, xa_qs_cells_loop/2, xa_qs_static_p/1, xa_qs_new_lbls/4, xa_qs_lbl_desc/2, xa_qs_ins_desc/2, xa_qs_rewrite_ir/3, xa_qs_src_word/5, xa_qs_enc/4, xa_qs_word_bytes/1, xa_qs_img_loop/5, xa_qs_images_loop/3, xa_qs_static_quos/2, xa_qs_qid_in_p/2, xa_qs_eager_quos/3, xa_qs_img_items/3, xa_qs_desc_items/3, xa_qs_src_items/2, xa_qs_data/3, xa_qs_fix_field_ir/3, xa_qs_routines_ir/0, xa_qs_prefault_ir/0, xa_air_m4b_compile_init_program_qs/3, xa_air_m4b_user_data_qs/2, xa_air_m4b_compile_init_program/3, xa_air_m4b_init_program_core/5, xa_air_m4b_bclo_target_fns/3, xa_air_m4b_merge_bclos_loop/3, xa_air_m4b_merge_bclos/2, xa_air_m4b_static_rt_roots/0, xa_air_m4b_generic_cli_roots/0, xa_air_m4b_main_export_p/1, xa_air_m4b_extra_roots_opts/4, xa_air_m4b_nonjit_stubs_ir/1, xa_air_m4b_jit_err_i64_stubs/2, xa_air_m4b_jit_compat_ir/0, xa_air_m4b_dedup_refs_loop/3, xa_air_m4b_par_fused_chunk_loop/15, xa_air_m4b_no_inline_p/2, xa_air_m4b_inline_candidates/5, xa_air_m4b_inline_plan/1, xa_air_m4b_inline_private/4, xa_air_m4b_inline_safe_insts/5, xa_air_m4b_inline_returning_block/6, xa_air_m4b_inline_results/4, xa_air_m4b_inline_result_ops/2, xa_air_m4b_inline_callee_blocks/10, xa_air_m4b_inline_air_candidates/6, xa_air_m4b_inline_call_candidate/3, xa_air_m4b_inline_block/11, xa_air_m4b_inline_clones/4, xa_air_m4b_inline_post_params/3, xa_air_m4b_inline_blocks/6, xa_air_m4b_inline_air_fns/4, xa_air_expr_weight_loop/3, xa_air_def_weight/1, xa_air_hfn_blks_weight/4, xa_air_hfn_weight/1, xa_air_m4b_count_fns_insts/2, xa_air_wmerge_desc/3, xa_air_wmerge_pass_desc/2, xa_air_wruns_desc/3, xa_air_wmsort_runs_desc/1, xa_air_wsort_desc/1, xa_air_weight_defs_loop/2, xa_air_weight_hfns_loop/2, xa_air_lpt_min_idx/5, xa_air_lpt_assign/4, xa_air_lpt_collect/5, xa_air_lpt_strip_loads/2, xa_air_lpt_partition/2, xa_air_choose_nchunks/2, xa_air_m4b_lower_defs_par/4, xa_air_mk_lower_tasks/6, xa_air_m4b_inline_live_name/4, xa_air_m4b_inline_live_insts/5, xa_air_m4b_inline_live_blocks/5, xa_air_m4b_inline_live_fns/3, xa_air_m4b_inline_shake_fns/5, xa_air_m4b_inline_keep_ord/3, xa_air_m4b_worker_cmod/2, xa_air_m4b_par_fused_chunk/1, xa_air_m4b_unpack_fused_loop/10, xa_air_m4b_select_rt_raw/6, xa_air_m4b_select_rt_raw_indexed/7, xa_air_m4b_select_rt_raw_prep/9, xa_air_m4b_select_rt_tmpl/6, xa_air_m4b_stage2_rt_from_refs/7, xa_air_m4b_stage2_rt_prep/8, xa_air_m4b_par_vhl_chunk/1, xa_air_m4b_stage1_user/5, xa_air_m4b_stage1_user_mt/6, xa_air_m4b_stage1_user_mt_opts/7, xa_air_m4b_stage1_user_mt_fpc/8, xa_air_m4b_verify_user/1, xa_air_m4b_require_verified/1, xa_air_m4b_stage2_rt_opts/5, xa_air_m4b_jit_note_p/2, xa_air_m4b_stage3_compile/6, xa_compile_air_m4b_elf_full_prof/8, xa_air_m4b_elf_from_prep/4, xa_air_m4b_verified_cmod_elf/2, xa_air_m4b_overlap_elf/4, xa_air_m4b_jit_bi_name_p/1, xa_air_m4b_sexp_has_jit_bi_p/1, xa_air_m4b_push_elems/2, xa_air_m4b_scan_let_bnds/2, xa_air_m4b_scan_match_arms/2, xa_air_m4b_push_cond_cls/2, xa_air_m4b_push_case_cls/2, xa_air_m4b_expr_jit_scan/2, xa_air_m4b_defuns_jit_call_p/2, xa_air_m4b_pre_jit_p/1, xa_air_m4b_ops_jit_p/1, xa_air_m4b_insts_jit_p/3, xa_air_m4b_blks_jit_p/3, xa_air_m4b_hfuncs_jit_p/1, xa_air_m4b_par_fused_hfunc_chunk/1, xa_comp_rt_par_full_worker/1, xa_air_m4b_unified_worker/1, xa_air_m4b_mk_def_tasks/10, xa_air_m4b_mk_hfn_tasks/11, xa_air_m4b_chk_wave_worker/1, xa_air_m4b_rt_prep/1, xa_air_m4b_rt_prep_index/2, xa_air_m4b_static_pal_labels/1, xa_air_vec_from_loop/4, xa_air_m4b_pmap_fused/4, xa_air_m4b_tag_tasks_loop/4, xa_air_m4b_finish_unified_jit/7, xa_air_m4b_finish_hmod_par/6, xa_air_m4b_o2_inline_single_pass/3, xa_air_m4b_o2_inline_pick/3, xa_compile_air_m4b_cmod_elf/2, xa_compile_air_m4b_cmod_elf_chk/3, xa_compile_air_m4b_cmod_elf_plan/3, xa_air_m4b_wproof_route/4, xa_air_m4b_finish_hmod/6, xa_air_m4b_finish_hmod_ir/7, xa_compile_air_elf_verified/10, xa_compile_air_m4b_elf_full/5, xa_compile_air_m4b_elf_packed/1, xa_compile_air_m4b_elf_o2/1, xa_compile_air_m4b_elf_contracts/1, xa_compile_air_m4b_elf_contracts_o2/1, xa_compile_air_m4b_elf_eval/1, xa_compile_air_m4b_elf/1, xa_daemon_prefix/0, xa_daemon_compile/2, xa_dump_air_m4b_image_to/4]).
+-export([xa_qs_min_cells/0, xa_qs_prefault_p/2, xa_qs_marker_p/1, xa_qs_cells_loop/2, xa_qs_static_p/1, xa_qs_new_lbls/4, xa_qs_lbl_desc/2, xa_qs_ins_desc/2, xa_qs_rewrite_ir/3, xa_qs_src_word/5, xa_qs_enc/4, xa_qs_word_bytes/1, xa_qs_img_loop/5, xa_qs_images_loop/3, xa_qs_static_quos/2, xa_qs_qid_in_p/2, xa_qs_eager_quos/3, xa_qs_img_items/3, xa_qs_desc_items/3, xa_qs_src_items/2, xa_qs_data/3, xa_qs_fix_field_ir/3, xa_qs_routines_ir/0, xa_qs_prefault_ir/0, xa_air_m4b_compile_init_program_qs/3, xa_air_m4b_user_data_qs/2, xa_air_m4b_compile_init_program/3, xa_air_m4b_init_program_core/5, xa_air_m4b_bclo_target_fns/3, xa_air_m4b_merge_bclos_loop/3, xa_air_m4b_merge_bclos/2, xa_air_m4b_static_rt_roots/0, xa_air_m4b_generic_cli_roots/0, xa_air_m4b_export_p/2, xa_air_m4b_main_export_p/1, xa_air_m4b_daemon_export_p/1, xa_air_m4b_extra_roots_opts/4, xa_air_m4b_nonjit_stubs_ir/1, xa_air_m4b_jit_err_i64_stubs/2, xa_air_m4b_jit_compat_ir/0, xa_air_m4b_dedup_refs_loop/3, xa_air_m4b_par_fused_chunk_loop/15, xa_air_m4b_no_inline_p/2, xa_air_m4b_inline_candidates/5, xa_air_m4b_inline_plan/1, xa_air_m4b_inline_private/4, xa_air_m4b_inline_safe_insts/5, xa_air_m4b_inline_returning_block/6, xa_air_m4b_inline_results/4, xa_air_m4b_inline_result_ops/2, xa_air_m4b_inline_callee_blocks/10, xa_air_m4b_inline_air_candidates/6, xa_air_m4b_inline_call_candidate/3, xa_air_m4b_inline_block/11, xa_air_m4b_inline_clones/4, xa_air_m4b_inline_post_params/3, xa_air_m4b_inline_blocks/6, xa_air_m4b_inline_air_fns/4, xa_air_expr_weight_loop/3, xa_air_def_weight/1, xa_air_hfn_blks_weight/4, xa_air_hfn_weight/1, xa_air_m4b_count_fns_insts/2, xa_air_wmerge_desc/3, xa_air_wmerge_pass_desc/2, xa_air_wruns_desc/3, xa_air_wmsort_runs_desc/1, xa_air_wsort_desc/1, xa_air_weight_defs_loop/2, xa_air_weight_hfns_loop/2, xa_air_lpt_min_idx/5, xa_air_lpt_assign/4, xa_air_lpt_collect/5, xa_air_lpt_strip_loads/2, xa_air_lpt_partition/2, xa_air_choose_nchunks/2, xa_air_m4b_lower_defs_par/4, xa_air_mk_lower_tasks/6, xa_air_m4b_inline_live_name/4, xa_air_m4b_inline_live_insts/5, xa_air_m4b_inline_live_blocks/5, xa_air_m4b_inline_live_fns/3, xa_air_m4b_inline_shake_fns/5, xa_air_m4b_inline_keep_ord/3, xa_air_m4b_worker_cmod/2, xa_air_m4b_par_fused_chunk/1, xa_air_m4b_unpack_fused_loop/10, xa_air_m4b_select_rt_raw/6, xa_air_m4b_select_rt_raw_indexed/7, xa_air_m4b_select_rt_raw_prep/9, xa_air_m4b_select_rt_tmpl/6, xa_air_m4b_stage2_rt_from_refs/7, xa_air_m4b_stage2_rt_prep/8, xa_air_m4b_par_vhl_chunk/1, xa_air_m4b_stage1_user/5, xa_air_m4b_stage1_user_mt/6, xa_air_m4b_stage1_user_mt_opts/7, xa_air_m4b_stage1_user_mt_fpc/8, xa_air_m4b_verify_user/1, xa_air_m4b_require_verified/1, xa_air_m4b_stage2_rt_opts/5, xa_air_m4b_jit_note_p/2, xa_air_m4b_stage3_compile/6, xa_compile_air_m4b_elf_full_prof/8, xa_air_m4b_elf_from_prep/4, xa_air_m4b_verified_cmod_elf/2, xa_air_m4b_overlap_elf/4, xa_air_m4b_jit_bi_name_p/1, xa_air_m4b_sexp_has_jit_bi_p/1, xa_air_m4b_push_elems/2, xa_air_m4b_scan_let_bnds/2, xa_air_m4b_scan_match_arms/2, xa_air_m4b_push_cond_cls/2, xa_air_m4b_push_case_cls/2, xa_air_m4b_expr_jit_scan/2, xa_air_m4b_defuns_jit_call_p/2, xa_air_m4b_pre_jit_p/1, xa_air_m4b_ops_jit_p/1, xa_air_m4b_insts_jit_p/3, xa_air_m4b_blks_jit_p/3, xa_air_m4b_hfuncs_jit_p/1, xa_air_m4b_par_fused_hfunc_chunk/1, xa_comp_rt_par_full_worker/1, xa_air_m4b_unified_worker/1, xa_air_m4b_mk_def_tasks/10, xa_air_m4b_mk_hfn_tasks/11, xa_air_m4b_chk_wave_worker/1, xa_air_m4b_rt_prep/1, xa_air_m4b_rt_prep_index/2, xa_air_m4b_static_pal_labels/1, xa_air_vec_from_loop/4, xa_air_m4b_pmap_fused/4, xa_air_m4b_tag_tasks_loop/4, xa_air_m4b_finish_unified_jit/7, xa_air_m4b_finish_hmod_par/6, xa_air_m4b_o2_inline_single_pass/3, xa_air_m4b_o2_inline_pick/3, xa_compile_air_m4b_cmod_elf/2, xa_compile_air_m4b_cmod_elf_chk/3, xa_compile_air_m4b_cmod_elf_plan/3, xa_air_m4b_wproof_route/4, xa_air_m4b_finish_hmod/6, xa_air_m4b_finish_hmod_ir/7, xa_compile_air_elf_verified/10, xa_compile_air_m4b_elf_full/5, xa_compile_air_m4b_elf_packed/1, xa_compile_air_m4b_elf_o2/1, xa_compile_air_m4b_elf_contracts/1, xa_compile_air_m4b_elf_contracts_o2/1, xa_compile_air_m4b_elf_eval/1, xa_compile_air_m4b_elf/1, xa_daemon_prefix/0, xa_daemon_compile/2, xa_dump_air_m4b_image_to/4]).
 
 %% Smallest cons-cell count shipped as a static image, below the 250..1,000-cell AST parts of 150-line functions.
 xa_qs_min_cells() ->
@@ -605,8 +605,7 @@ xa_air_m4b_merge_bclos_loop(Xs, Seen, Acc) ->
 xa_air_m4b_merge_bclos(A, B) ->
     xa_air_m4b_merge_bclos_loop(xa_append_fast(A, B), #{}, nil).
 
-%% Runtime functions the fixed M4b trampolines, startup and CLI paths call in every static ELF, whatever the program
-%% (`rt_w2p_alloc_vec_nil` and `rt_rem_slot` build a quoted vector too wide for init-frame staging in place).
+%% Runtime functions the fixed M4b trampolines, startup and CLI paths call in every static ELF, whatever the program.
 xa_air_m4b_static_rt_roots() ->
     [
         "rt_gc_run",
@@ -631,14 +630,11 @@ xa_air_m4b_static_rt_roots() ->
         "rt_w1s_str_from_cstr",
         "rt_b_cons",
         "rt_b_reverse",
-        "rt_cstr_to_num",
-        "rt_b_f64",
         "rt_prim_oob",
         "rt_sb_stack_err",
         "rt_alloc",
         "rt_alloc_slow",
         "rt_rem_slot",
-        "rt_w2p_alloc_vec_nil",
         "rt_cli_env_telemetry",
         "rt_print_profile"
     ].
@@ -649,6 +645,7 @@ xa_air_m4b_generic_cli_roots() ->
         "rt_b_format_sexp",
         "rt_b_string_to_number",
         "rt_b_number_to_string",
+        "rt_cstr_to_num",
         "rt_b_parse_lisp",
         "rt_cli_args_list",
         "rt_b_car",
@@ -663,9 +660,8 @@ xa_air_m4b_generic_cli_roots() ->
         "rt_cli_emit_result"
     ].
 
-%% Prove the startup lookup succeeds using the same export rules as xa-build-user-data, not mere name presence.
-xa_air_m4b_main_export_p(Cmod) ->
-    Nm = "xa-cli-main",
+%% Prove the startup lookup for export name `nm` succeeds using the exact export rules of `xa-build-user-data`.
+xa_air_m4b_export_p(Cmod, Nm) ->
     case al_truthy(xa_sb_has_p(Nm, xa_cmod_xcmfuns(Cmod))) of
         true ->
             case al_truthy(xa_str_in_list_p(Nm, xa_cmod_xcmfunord(Cmod))) of
@@ -682,6 +678,18 @@ xa_air_m4b_main_export_p(Cmod) ->
         false -> nil
     end.
 
+%% Prove the startup lookup succeeds using the same export rules as xa-build-user-data, not mere name presence.
+xa_air_m4b_main_export_p(Cmod) ->
+    xa_air_m4b_export_p(Cmod, "xa-cli-main").
+
+%% True when `cmod` exports both `--compile-daemon` hooks (`xa-daemon-prefix` and `xa-daemon-compile`).
+xa_air_m4b_daemon_export_p(Cmod) ->
+    case al_truthy(xa_air_m4b_export_p(Cmod, "xa-daemon-prefix")) of
+        true ->
+            xa_air_m4b_export_p(Cmod, "xa-daemon-compile");
+        false -> nil
+    end.
+
 %% Build the set of runtime functions directly called by M4b trampolines, quote/bignum init, and builtin closures for RT tree-shaking.
 xa_air_m4b_extra_roots_opts(Cmod, BcloRefs, BcloTbl, UsesJitP) ->
     Base = xa_air_m4b_static_rt_roots(),
@@ -693,25 +701,17 @@ xa_air_m4b_extra_roots_opts(Cmod, BcloRefs, BcloTbl, UsesJitP) ->
         true -> ["rt_sandbox_worker_main" | ["rt_w2s_jit_cli_exec" | al_cons("rt_w2s_jit_cli_cleanup", R0a)]];
         false -> R0a
     end,
-    R1 = case al_null(xa_cmod_xcmbigord(Cmod)) of
+    _Th1 = case al_null(xa_cmod_xcmbigord(Cmod)) of
         true -> R0;
         false -> al_cons("rt_cstr_to_num", R0)
     end,
-    R2 = case al_null(xa_cmod_xcmquos(Cmod)) of
-        true -> R1;
-        false -> ["rt_b_cons" | ["rt_b_map_from_pairs" | ["rt_b_f64" | al_cons("rt_cstr_to_num", R1)]]]
-    end,
-    xa_air_m4b_bclo_target_fns(BcloRefs, BcloTbl, R2).
+    _Th2 = xa_air_rt_scan_quos_roots(xa_cmod_xcmquos(Cmod), true, _Th1),
+    xa_air_m4b_bclo_target_fns(BcloRefs, BcloTbl, _Th2).
 
 %% True when the shaken runtime retains any SHA-256 routine that calls `rt_sha256_blocks_shani`.
 % local
 xa_rt_shani_needed_p(RtNames) ->
-    ((not al_null(xa_sb_has_p("rt_w1d_sha256_block", RtNames))) orelse
-        (not al_null(xa_sb_has_p("rt_w1d_sha_update", RtNames))) orelse
-        (not al_null(xa_sb_has_p("rt_sha256_raw", RtNames))) orelse
-        (not al_null(xa_sb_has_p("rt_hmac_sha256_raw", RtNames))) orelse
-        (not al_null(xa_sb_has_p("rt_w1d_hmac_sha256_init_raw", RtNames))) orelse
-        (not al_null(xa_sb_has_p("rt_w1d_hmac_sha256_mac_raw", RtNames)))).
+    xa_air_m4b_rt_shani_needed_p(RtNames).
 
 %% Emit minimal fallback stubs for shaken-out JIT/sandbox CLI entrypoints (`rt_sandbox_worker_main`, `rt_w2s_jit_cli_*`) in non-JIT M4b builds.
 %% `rt-names` is the name -> t membership map of the kept runtime routines.
@@ -2674,10 +2674,42 @@ xa_air_m4b_par_fused_chunk(Task) ->
             ]
     end.
 
-%% Unpack parallel fused M4b worker results into chunks while merging JIT flags, quoted-data flags, and deduplicated refs.
-xa_air_m4b_unpack_fused_loop(RawVec, Idx, N, ChunksRev, JitP, Bseen, Bacc, Rseen, Racc, HasQuosP) ->
+%% Sum cons-cell counts of all static quote images (`>= xa-qs-min-cells` cells) in `(qid . qv)` list `quos`.
+% local
+xa_air_m4b_qs_cells_sum(Quos, Acc) ->
+    case (Quos =:= nil orelse Quos =:= []) of
+        true -> Acc;
+        false ->
+            Qv = al_cdr(al_car(Quos)),
+            N = case (is_list(Qv) andalso Qv =/= []) of
+                true -> xa_qs_cells_loop([Qv], 0);
+                false -> -1
+            end,
+            xa_air_m4b_qs_cells_sum(
+                al_cdr(Quos),
+                case (N >= xa_qs_min_cells()) of
+                    true -> al_wrap((Acc + N));
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Convert total static quote image cell count `qs-cells` into exact `xa_qs_*` prefault helper roots.
+% local
+xa_air_m4b_qs_roots(QsCells) ->
+    case (QsCells =< 0) of
+        true -> nil;
+        false -> case (QsCells >= 65536) of
+            true -> ["rt_w2s_qs_prefault", "rt_w2s_qs_pf_kick"];
+            false -> ["rt_w2s_qs_pf_kick"]
+        end
+    end.
+
+%% Unpack parallel fused M4b worker results into chunks while merging JIT flags, static quote cell totals, and
+%% deduplicated runtime refs (including exact bigint/quote initializer roots discovered per chunk).
+xa_air_m4b_unpack_fused_loop(RawVec, Idx, N, ChunksRev, JitP, Bseen, Bacc, Rseen, Racc, QsCells) ->
     case (Idx >= N) of
-        true -> [xa_air_list_to_vec(lists:reverse(ChunksRev)), JitP, lists:reverse(Bacc), Racc, HasQuosP];
+        true -> [xa_air_list_to_vec(lists:reverse(ChunksRev)), JitP, lists:reverse(Bacc), Racc, QsCells];
         false ->
             It = al_at(RawVec, Idx),
             Pch = al_nth(0, It),
@@ -2685,10 +2717,22 @@ xa_air_m4b_unpack_fused_loop(RawVec, Idx, N, ChunksRev, JitP, Bseen, Bacc, Rseen
             Cbclos = al_nth(2, It),
             Crefs = al_nth(3, It),
             Njit = case JitP of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Cjit end,
-            Nhq = case HasQuosP of
-                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                _ ->
-                    (not al_null(al_nth(9, Pch)))
+            Cquos = al_nth(9, Pch),
+            Nqs = case al_truthy(Njit) of
+                true -> QsCells;
+                false -> xa_air_m4b_qs_cells_sum(Cquos, QsCells)
+            end,
+            Qrefs0 = case (al_truthy(Njit) orelse al_null(al_nth(8, Pch))) of
+                true -> nil;
+                false -> ["rt_cstr_to_num"]
+            end,
+            Qrefs = case al_truthy(Njit) of
+                true -> nil;
+                false -> xa_air_rt_scan_quos_roots(Cquos, true, Qrefs0)
+            end,
+            Crefs1 = case (Qrefs =:= nil orelse Qrefs =:= []) of
+                true -> Crefs;
+                false -> xa_rev_prepend(Qrefs, Crefs)
             end,
             Br = case al_truthy(Njit) of
                 true -> al_cons(Bseen, Bacc);
@@ -2696,7 +2740,7 @@ xa_air_m4b_unpack_fused_loop(RawVec, Idx, N, ChunksRev, JitP, Bseen, Bacc, Rseen
             end,
             Rr = case al_truthy(Njit) of
                 true -> al_cons(Rseen, Racc);
-                false -> xa_air_m4b_dedup_refs_loop(Crefs, Rseen, Racc)
+                false -> xa_air_m4b_dedup_refs_loop(Crefs1, Rseen, Racc)
             end,
             xa_air_m4b_unpack_fused_loop(
                 RawVec,
@@ -2708,7 +2752,7 @@ xa_air_m4b_unpack_fused_loop(RawVec, Idx, N, ChunksRev, JitP, Bseen, Bacc, Rseen
                 al_cdr(Br),
                 al_car(Rr),
                 al_cdr(Rr),
-                Nhq
+                Nqs
             )
     end.
 
@@ -2730,7 +2774,7 @@ xa_air_m4b_select_rt_raw_indexed(URefs, Cmod0b, UsesJitP, BcloRefs0, HasQuosP, B
         BcloTbl,
         Index,
         nil,
-        (not al_truthy(xa_cmod_o2_p(Cmod0b)))
+        true
     ).
 
 %% Select the runtime using the fused wave's preparation `prep` when available.
@@ -2742,22 +2786,39 @@ xa_air_m4b_select_rt_raw_prep(URefs, Cmod0b, UsesJitP, BcloRefs0, HasQuosP, Bclo
                 false -> xa_air_rt_full_raw_and_lbl_map()
             end;
         false ->
-            LinkMode = case al_truthy(CompactP) of
-                true -> compact;
-                false -> true
-            end,
             Er0 = xa_air_m4b_extra_roots_opts(Cmod0b, BcloRefs0, BcloTbl, nil),
-            ExtraRoots = case al_truthy(HasQuosP) of
-                true -> ["rt_w2s_qs_prefault" | ["rt_w2s_qs_pf_kick" | ["rt_b_cons" | ["rt_b_map_from_pairs" | ["rt_b_f64" | al_cons("rt_cstr_to_num", Er0)]]]]];
-                false -> Er0
+            Er1 = case al_truthy(CompactP) of
+                true -> Er0;
+                false -> ["rt_cstr_to_num" | ["rt_b_f64" | al_cons("rt_w2p_alloc_vec_nil", Er0)]]
+            end,
+            ExtraRoots = case (is_list(HasQuosP) andalso HasQuosP =/= []) of
+                true -> xa_rev_prepend(HasQuosP, Er1);
+                false -> case (HasQuosP =:= nil orelse HasQuosP =:= []) of
+                    true -> Er1;
+                    false -> ["rt_w2s_qs_prefault" | ["rt_w2s_qs_pf_kick" | ["rt_w2p_alloc_vec_nil" | ["rt_b_cons" | ["rt_b_map_from_pairs" | ["rt_b_f64" | al_cons("rt_cstr_to_num", Er1)]]]]]]
+                end
             end,
             Roots = case al_truthy(xa_air_m4b_main_export_p(Cmod0b)) of
                 true -> ExtraRoots;
                 false -> xa_air_m4b_unbacked_jit_roots(URefs, BcloRefs0, ExtraRoots, CompactP)
             end,
+            DaemonP = xa_air_m4b_daemon_export_p(Cmod0b),
+            Alts = case al_truthy(CompactP) of
+                true -> xa_air_rt_compact_elf_alts(URefs, Roots, DaemonP);
+                false -> nil
+            end,
+            ParP = case xa_air_rt_refs_use_par_p(URefs) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_air_rt_refs_use_par_p(Roots)
+            end,
+            LinkMode = case al_truthy(CompactP) of
+                true -> al_cons(compact, Alts);
+                false -> true
+            end,
             Fast = case ((Index =:= nil orelse Index =:= []) orelse al_truthy(xa_cmod_sandbox_p(Cmod0b))) of
                 true -> nil;
-                false -> xa_air_m4b_select_rt_tmpl(Index, URefs, Roots, BcloTbl, Prep, CompactP)
+                false -> xa_air_m4b_select_rt_tmpl_alts(Index, URefs, Roots, BcloTbl, Prep, CompactP, Alts, ParP)
             end,
             case (not (Fast =:= nil orelse Fast =:= [])) of
                 true -> Fast;
@@ -2780,16 +2841,10 @@ xa_air_m4b_select_rt_raw_prep(URefs, Cmod0b, UsesJitP, BcloRefs0, HasQuosP, Bclo
             end
     end.
 
-%% Template-only runtime selection for a static x86-64 compile: walk the dependency prefixes, order the reached routines
-%% by the shards' link lines and keep only the portable data they reference, never loading the raw routine forms (their
-%% lazily fixed quote images, merge and per-routine maps cost the critical path milliseconds and megabytes). Returns
-%% (data routine-names nil nil visited), the shape of `xa-air-m4b-select-rt-raw-indexed` with names in place of forms
-%% and the visited set (a superset that agrees on every routine name) as the kept-name set, or nil when a shard lacks
-%% its link line, a reached routine lacks a record, or the template workers would not link the whole runtime. With the
-%% wave's preparation `prep` the walk starts from its closed set, the data records come pre-parsed and a sixth element
-%% holds (per-record-closure-lists) for the closure merge.
-xa_air_m4b_select_rt_tmpl(Index, URefs, Roots, BcloTbl, Prep, CompactP) ->
-    Li = xa_air_m4b_tmpl_standalone_link_info(Index, CompactP),
+%% Template-only runtime selection for a static x86-64 compile with explicit compact alias list `alts`.
+% local
+xa_air_m4b_select_rt_tmpl_alts(Index, URefs, Roots, BcloTbl, Prep, CompactP, Alts, ParP) ->
+    Li = xa_air_m4b_tmpl_standalone_link_info_alts(Index, Alts),
     case (Li =:= nil orelse Li =:= []) of
         true -> nil;
         false ->
@@ -2799,19 +2854,14 @@ xa_air_m4b_select_rt_tmpl(Index, URefs, Roots, BcloTbl, Prep, CompactP) ->
                 Rnames,
                 xa_rev_prepend(xa_air_rt_shake_core_roots(), xa_rev_prepend(Roots, URefs))
             ),
-            V0 = xa_air_m4b_tmpl_reach(
-                Wl0,
-                case ((Prep =:= nil orelse Prep =:= []) orelse
-                    al_null(al_at(Prep, 4)) orelse
-                    (not (CompactP =:= al_at(Prep, 7)))) of
-                    true -> #{};
-                    false -> al_at(Prep, 4)
-                end,
-                Recs,
-                al_car(al_cdr(Li)),
-                BcloTbl,
-                Index
-            ),
+            Seed = case ((not (Prep =:= nil orelse Prep =:= [])) andalso
+                (not al_null(al_at(Prep, 4))) andalso
+                (CompactP =:= al_at(Prep, 7)) andalso
+                (not al_truthy(ParP))) of
+                true -> al_at(Prep, 4);
+                false -> #{}
+            end,
+            V0 = xa_air_m4b_tmpl_reach(Wl0, Seed, Recs, al_car(al_cdr(Li)), BcloTbl, Index),
             V1 = case ((not (V0 =:= nil orelse V0 =:= [])) andalso
                 al_truthy(xa_sb_has_p("rt_b_xa_jit_sandbox_isolated", V0)) andalso
                 (not al_truthy(xa_sb_has_p("rt_sandbox_worker_main", V0)))) of
@@ -2844,9 +2894,25 @@ xa_air_m4b_select_rt_tmpl(Index, URefs, Roots, BcloTbl, Prep, CompactP) ->
             end
     end.
 
+%% Template-only runtime selection for a static x86-64 compile using the default standalone JIT alias set.
+xa_air_m4b_select_rt_tmpl(Index, URefs, Roots, BcloTbl, Prep, CompactP) ->
+    xa_air_m4b_select_rt_tmpl_alts(
+        Index,
+        URefs,
+        Roots,
+        BcloTbl,
+        Prep,
+        CompactP,
+        case al_truthy(CompactP) of
+            true -> xa_air_rt_standalone_jit_alts();
+            false -> nil
+        end,
+        true
+    ).
+
 %% M4b Stage 2 from pre-scanned user runtime refs: shake (or keep whole for JIT hosts) and lower-compile the runtime,
 %% stream trampolines + compat/stubs from offset 176 (or 272 when `jit-note-p` reserves the AIR JIT ELF note), and
-%% collect `rt_jit_symtab` entries; returns (cmod sst bclo-refs jit-syms).
+%% collect `rt_jit_symtab` entries; returns (cmod sst bclo-refs jit-syms cli-main-p rt-kept).
 xa_air_m4b_stage2_rt_from_refs(URefs, Cmod0b, UsesJitP, BcloRefs0, HasQuosP, JitNoteP, CompactP) ->
     xa_air_m4b_stage2_rt_prep(URefs, Cmod0b, UsesJitP, BcloRefs0, HasQuosP, JitNoteP, nil, CompactP).
 
@@ -2872,6 +2938,10 @@ xa_air_m4b_stage2_rt_prep(URefs, Cmod0b, UsesJitP, BcloRefs0, HasQuosP, JitNoteP
     RtData = al_nth(0, Raw),
     RtRforms = al_nth(1, Raw),
     RtFnLblMap = al_nth(3, Raw),
+    RtKept = case al_truthy(UsesJitP) of
+        true -> nil;
+        false -> al_nth(4, Raw)
+    end,
     CliMainP = case (not al_truthy(UsesJitP)) of true -> xa_air_m4b_main_export_p(Cmod0b); false -> nil end,
     Sst1a = case ((not (Prep =:= nil orelse Prep =:= [])) andalso
         (not al_truthy(JitNoteP)) andalso
@@ -2893,7 +2963,7 @@ xa_air_m4b_stage2_rt_prep(URefs, Cmod0b, UsesJitP, BcloRefs0, HasQuosP, JitNoteP
     Sst1 = case al_truthy(UsesJitP) of
         true -> xa_stream_add_ir(xa_air_m4b_jit_compat_ir(), 4194304, Sst1a);
         false ->
-            Stubs = xa_air_m4b_nonjit_stubs_ir(al_nth(4, Raw)),
+            Stubs = xa_air_m4b_nonjit_stubs_ir(RtKept),
             case (Stubs =:= nil orelse Stubs =:= []) of
                 true -> Sst1a;
                 false -> xa_stream_add_ir(Stubs, 4194304, Sst1a)
@@ -2915,7 +2985,16 @@ xa_air_m4b_stage2_rt_prep(URefs, Cmod0b, UsesJitP, BcloRefs0, HasQuosP, JitNoteP
         Index
     ),
     Cmod0d = al_nth(0, Rpr),
-    Sst2 = al_nth(1, Rpr),
+    Sst2a = al_nth(1, Rpr),
+    Sst2 = case al_truthy(UsesJitP) of
+        true -> Sst2a;
+        false ->
+            [
+                al_car(Sst2a),
+                xa_m4b_apply_zero_stub_lbls(xa_air_rt_zero_stub_alts(), al_nth(1, Sst2a)),
+                al_nth(2, Sst2a)
+            ]
+    end,
     BcloRefs = case al_truthy(UsesJitP) of
         true -> maps:keys(BcloTbl);
         false -> case al_pairp(al_nth(5, Raw)) of
@@ -2940,7 +3019,7 @@ xa_air_m4b_stage2_rt_prep(URefs, Cmod0b, UsesJitP, BcloRefs0, HasQuosP, JitNoteP
             );
         false -> nil
     end,
-    [Cmod0d, Sst2, BcloRefs, JitSyms].
+    [Cmod0d, Sst2, BcloRefs, JitSyms, CliMainP, RtKept].
 
 %% Parallel worker lowering one slice of user defs to AIR-H and running H-opt -> H2L -> L-opt for M4b Stage 1.
 xa_air_m4b_par_vhl_chunk(Task) ->
@@ -3098,22 +3177,43 @@ xa_air_m4b_require_verified(Res) ->
         false -> error(xa_air_drv_join_errs(al_nth(1, Res), ""))
     end.
 
+%% Collect exact x86-64 initializer runtime roots required by AIR functions `lfuncs` and module data `mod-data`.
+% local
+xa_air_m4b_mod_init_roots(Lfuncs, ModData) ->
+    xa_air_rt_scan_mod_data_roots(
+        ModData,
+        true,
+        case al_truthy(xa_air_rt_scan_fns_immf_p(Lfuncs)) of
+            true -> ["rt_b_f64"];
+            false -> nil
+        end
+    ).
+
+%% Build M4b runtime `.data` shaken directly by all labels referenced by `sst` and `udata` (full layout for JIT hosts).
+% local
+xa_air_m4b_rt_data_for_live(BcloRefs, JitSyms, UsesJitP, Sst, Udata) ->
+    Live = case al_truthy(UsesJitP) of
+        true -> nil;
+        false -> xa_air_m4b_collect_udata_lbls(Udata, xa_air_m4b_collect_codeacc_lbls(al_nth(2, Sst), #{}))
+    end,
+    xa_air_m4b_rt_data_shaken(BcloRefs, JitSyms, Live).
+
 %% M4b Stage 2 (`jit-note-p` reserves the AIR JIT ELF note): select full or shaken AIR runtime, emit trampolines +
 %% compat/stubs, compile RT functions, and collect `rt_jit_symtab`.
 xa_air_m4b_stage2_rt_opts(Lmod, Cmod0b, UsesJitP, BcloRefs0, JitNoteP) ->
-    URefs = case (al_truthy(UsesJitP) orelse (Lmod =:= nil orelse Lmod =:= [])) of
+    Lfuncs = case (al_truthy(UsesJitP) orelse (Lmod =:= nil orelse Lmod =:= [])) of
         true -> nil;
-        false -> xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(Lmod), nil)
+        false -> xa_air_mod_funcs(Lmod)
     end,
-    xa_air_m4b_stage2_rt_from_refs(
-        URefs,
-        Cmod0b,
-        UsesJitP,
-        BcloRefs0,
-        nil,
-        JitNoteP,
-        (not al_truthy(xa_cmod_o2_p(Cmod0b)))
-    ).
+    URefs = case (Lfuncs =:= nil orelse Lfuncs =:= []) of
+        true -> nil;
+        false -> xa_air_rt_shake_scan_mod_fns(Lfuncs, nil)
+    end,
+    QRoots = case (al_truthy(UsesJitP) orelse (Lmod =:= nil orelse Lmod =:= [])) of
+        true -> nil;
+        false -> xa_air_m4b_mod_init_roots(Lfuncs, xa_air_mod_data(Lmod))
+    end,
+    xa_air_m4b_stage2_rt_from_refs(URefs, Cmod0b, UsesJitP, BcloRefs0, QRoots, JitNoteP, true).
 
 %% True iff an M4b x86-64 binary is a JIT-capable compiler host (it links the JIT runtime and exports `xa-jit-compile`),
 %% so it carries the `M4B_X64_JIT_V01` ELF note that `alien --jit-aln` requires.
@@ -3770,8 +3870,9 @@ xa_air_m4b_rt_prep_index(Task, Index) ->
     CliMainP = al_nth(2, Task),
     BcloTbl = xa_air_rt_bclo_table(),
     Pal = xa_air_rt_pal_data(),
-    CompactP = (not al_truthy(al_nth(3, Task))),
-    Li = xa_air_m4b_tmpl_standalone_link_info(Index, CompactP),
+    CompactP = true,
+    PrepAlts = al_cons(al_cons("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"), xa_air_rt_standalone_jit_alts()),
+    Li = xa_air_m4b_tmpl_standalone_link_info_alts(Index, PrepAlts),
     al_vec([
         xa_stream_add_ir(
             xa_air_m4b_trampoline_ir_opts(CliMainP),
@@ -4056,7 +4157,7 @@ xa_air_m4b_finish_hmod_par(Cmod0, TopFn, Prof, Hfuncs, ModData, Chk) ->
                 true -> al_at(RawVec, KUser);
                 false -> nil
             end,
-            Unp0 = xa_air_m4b_unpack_fused_loop(RawVec, 0, KUser, nil, PreJitP, #{}, nil, #{}, nil, nil),
+            Unp0 = xa_air_m4b_unpack_fused_loop(RawVec, 0, KUser, nil, PreJitP, #{}, nil, #{}, nil, 0),
             Unp = case (TopRaw =:= nil orelse TopRaw =:= []) of
                 true -> Unp0;
                 false ->
@@ -4091,7 +4192,7 @@ xa_air_m4b_finish_hmod_par(Cmod0, TopFn, Prof, Hfuncs, ModData, Chk) ->
             JitChunks = al_nth(1, Unp),
             ChunkBclos = al_nth(2, Unp),
             URefs = al_nth(3, Unp),
-            HasQuosP = al_nth(4, Unp),
+            QsRoots = xa_air_m4b_qs_roots(al_nth(4, Unp)),
             MdBclos = case al_truthy(JitChunks) of
                 true -> nil;
                 false -> al_at(Prep, 3)
@@ -4111,16 +4212,7 @@ xa_air_m4b_finish_hmod_par(Cmod0, TopFn, Prof, Hfuncs, ModData, Chk) ->
             end,
             JitNoteP = xa_air_m4b_jit_note_p(UsesJitP, Cmodp),
             CmodRt0 = xa_cmod_upd(Cmodp, ':id', (Id0 + ((KUser + 3) * 10000000))),
-            S2 = xa_air_m4b_stage2_rt_prep(
-                URefs,
-                CmodRt0,
-                UsesJitP,
-                BcloRefs0,
-                HasQuosP,
-                JitNoteP,
-                Prep,
-                (not al_truthy(xa_cmod_o2_p(CmodRt0)))
-            ),
+            S2 = xa_air_m4b_stage2_rt_prep(URefs, CmodRt0, UsesJitP, BcloRefs0, QsRoots, JitNoteP, Prep, true),
             Cmod0d = al_nth(0, S2),
             Sst2 = al_nth(1, S2),
             BcloRefs = al_nth(2, S2),
@@ -4166,8 +4258,8 @@ xa_air_m4b_finish_hmod_par(Cmod0, TopFn, Prof, Hfuncs, ModData, Chk) ->
                 true -> BcloRefs;
                 false -> xa_air_m4b_merge_bclos(BcloRefs, xa_air_rt_collect_bclo_refs(nil, Modf))
             end,
-            Rtdata = xa_air_m4b_rt_data_opts(BcloRefsF, JitSyms),
             Udata = xa_air_m4b_user_data_qs(Modf, al_cdr(Iq)),
+            Rtdata = xa_air_m4b_rt_data_for_live(BcloRefsF, JitSyms, UsesJitP, Sstf, Udata),
             xa_dwarf_finish_elf(
                 Modf,
                 Sstf,
@@ -4520,7 +4612,7 @@ xa_compile_air_m4b_cmod_elf_plan(Cmod0, Prof, Chk) ->
                             true -> al_at(RawVec, KUser);
                             false -> nil
                         end,
-                        Unp0 = xa_air_m4b_unpack_fused_loop(RawVec, 0, KUser, nil, PreJitP, #{}, nil, #{}, nil, nil),
+                        Unp0 = xa_air_m4b_unpack_fused_loop(RawVec, 0, KUser, nil, PreJitP, #{}, nil, #{}, nil, 0),
                         Unp = case (TopRaw =:= nil orelse TopRaw =:= []) of
                             true -> Unp0;
                             false ->
@@ -4555,7 +4647,7 @@ xa_compile_air_m4b_cmod_elf_plan(Cmod0, Prof, Chk) ->
                         JitChunks = al_nth(1, Unp),
                         ChunkBclos = al_nth(2, Unp),
                         URefs = al_nth(3, Unp),
-                        HasQuosP = al_nth(4, Unp),
+                        QsRoots = xa_air_m4b_qs_roots(al_nth(4, Unp)),
                         CmodBclos = case al_truthy(JitChunks) of
                             true -> nil;
                             false -> al_at(Prep, 2)
@@ -4571,16 +4663,7 @@ xa_compile_air_m4b_cmod_elf_plan(Cmod0, Prof, Chk) ->
                         end,
                         JitNoteP = xa_air_m4b_jit_note_p(UsesJitP, Cmodp),
                         CmodRt0 = xa_cmod_upd(Cmodp, ':id', (Id0 + ((KUser + 3) * 10000000))),
-                        S2 = xa_air_m4b_stage2_rt_prep(
-                            URefs,
-                            CmodRt0,
-                            UsesJitP,
-                            BcloRefs0,
-                            HasQuosP,
-                            JitNoteP,
-                            Prep,
-                            (not al_truthy(xa_cmod_o2_p(CmodRt0)))
-                        ),
+                        S2 = xa_air_m4b_stage2_rt_prep(URefs, CmodRt0, UsesJitP, BcloRefs0, QsRoots, JitNoteP, Prep, true),
                         Cmod0d = al_nth(0, S2),
                         Sst2 = al_nth(1, S2),
                         BcloRefs = al_nth(2, S2),
@@ -4626,8 +4709,8 @@ xa_compile_air_m4b_cmod_elf_plan(Cmod0, Prof, Chk) ->
                             true -> BcloRefs;
                             false -> xa_air_m4b_merge_bclos(BcloRefs, xa_air_rt_collect_bclo_refs(nil, Modf))
                         end,
-                        Rtdata = xa_air_m4b_rt_data_opts(BcloRefsF, JitSyms),
                         Udata = xa_air_m4b_user_data_qs(Modf, al_cdr(Iq)),
+                        Rtdata = xa_air_m4b_rt_data_for_live(BcloRefsF, JitSyms, UsesJitP, Sstf, Udata),
                         xa_dwarf_finish_elf(
                             Modf,
                             Sstf,
@@ -4721,8 +4804,8 @@ xa_air_m4b_finish_hmod_ir(Cmod0, TopFn, Prof, InlineP, NoInl, Hmod, VerifyIr) ->
         true -> BcloRefs;
         false -> xa_air_m4b_merge_bclos(BcloRefs, xa_air_rt_collect_bclo_refs(nil, Modf))
     end,
-    Rtdata = xa_air_m4b_rt_data_opts(BcloRefsF, JitSyms),
     Udata = xa_build_user_data_pooled(Modf),
+    Rtdata = xa_air_m4b_rt_data_for_live(BcloRefsF, JitSyms, UsesJitP, Sstf, Udata),
     xa_dwarf_finish_elf(
         Modf,
         Sstf,
@@ -4943,17 +5026,8 @@ xa_dump_air_m4b_image_to(Forms, ElfPath, DumpPath, O2) ->
     BcloTbl = xa_air_rt_bclo_table(),
     Index = xa_comp_tmpl_index(xa_air_m4b_tmpl_texts()),
     URefs = xa_air_rt_shake_scan_mod_fns(Lfuncs, nil),
-    Raw = xa_air_m4b_select_rt_raw_prep(
-        URefs,
-        Cmod0b,
-        nil,
-        BcloRefs0,
-        nil,
-        BcloTbl,
-        Index,
-        nil,
-        (not al_truthy(O2))
-    ),
+    QRoots = xa_air_m4b_mod_init_roots(Lfuncs, ModData),
+    Raw = xa_air_m4b_select_rt_raw_prep(URefs, Cmod0b, nil, BcloRefs0, QRoots, BcloTbl, Index, nil, true),
     CliMainP = xa_air_m4b_main_export_p(Cmod0b),
     TrampIr = xa_air_m4b_trampoline_ir_opts(CliMainP),
     StubIr = xa_air_m4b_nonjit_stubs_ir(al_nth(4, Raw)),
@@ -4974,6 +5048,12 @@ xa_dump_air_m4b_image_to(Forms, ElfPath, DumpPath, O2) ->
         Sst1,
         Index
     ),
+    Sst2a = al_nth(1, Rpr),
+    Sst2 = [
+        al_car(Sst2a),
+        xa_m4b_apply_zero_stub_lbls(xa_air_rt_zero_stub_alts(), al_nth(1, Sst2a)),
+        al_nth(2, Sst2a)
+    ],
     BcloRefs = case al_pairp(al_nth(5, Raw)) of
         true ->
             xa_air_m4b_merge_bclos(
@@ -4986,7 +5066,7 @@ xa_dump_air_m4b_image_to(Forms, ElfPath, DumpPath, O2) ->
                 xa_air_rt_bclo_refs_from_fn_lists(al_nth(2, Rpr), al_nth(0, Raw), nil, BcloTbl)
             )
     end,
-    Ipr3 = xa_air_m4b_stage3_verified_irs(Lfuncs, FnLblMap, DataMap, al_nth(0, Rpr), TopFn, al_nth(1, Rpr)),
+    Ipr3 = xa_air_m4b_stage3_verified_irs(Lfuncs, FnLblMap, DataMap, al_nth(0, Rpr), TopFn, Sst2),
     Modf = al_nth(0, Ipr3),
     Sstf = al_nth(1, Ipr3),
     UserIrs = al_nth(2, Ipr3),
@@ -5006,8 +5086,8 @@ xa_dump_air_m4b_image_to(Forms, ElfPath, DumpPath, O2) ->
     ],
     JtblM = xa_m4b_jtbls_to_map(xa_dump_air_mir_extract_jtbls(xa_cmod_xcmdata(Modf), nil, nil, #{}, nil), #{}),
     BcloRefsF = xa_air_m4b_merge_bclos(BcloRefs, xa_air_rt_collect_bclo_refs(nil, Modf)),
-    Rtdata = xa_air_m4b_rt_data_opts(BcloRefsF, nil),
     Udata = xa_build_user_data_pooled(Modf),
+    Rtdata = xa_air_m4b_rt_data_for_live(BcloRefsF, nil, nil, Sstf, Udata),
     Bsssize = 0,
     Parts = xa_stream_finish_elf_parts(Sstf, Rtdata, Udata, Bsssize, nil),
     ElfBytes = xa_chunks_to_bytes(al_cdr(al_at(Parts, 0))),

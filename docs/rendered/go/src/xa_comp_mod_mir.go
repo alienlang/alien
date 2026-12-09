@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 133 fns, 0 structs | 8 effectful]
+// [Alien pure view (go) | 144 fns, 0 structs | 8 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1565,6 +1565,16 @@ func xaAirM4bDataZ(lbl any, n any, acc any) any {
 	return xaAsm(acc, label(lbl), zeroBytes(n))
 }
 
+// True when the kept runtime routine set `rt-names` retains any SHA-256 routine that calls `rt_sha256_blocks_shani`.
+func xaAirM4bRtShaniNeededP(rtNames any) any {
+	return ((!(xaSbHasP("rt_w1d_sha256_block", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_w1d_sha_update", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_sha256_raw", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_hmac_sha256_raw", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_w1d_hmac_sha256_init_raw", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_w1d_hmac_sha256_mac_raw", rtNames) == nil)))
+}
+
 // Emit all mutable runtime global scalars, spinlocks, actor/pool/networking state, and CLI option slots for M4b.
 func xaAirM4bRtDataScalars(acc any) any {
 	__th_1 := acc
@@ -1745,7 +1755,7 @@ func xaAirM4bRtJsymEnts(syms any, idx any, acc any) any {
 // AIR x86-64 JIT) then `(name-ptr, addr)` entries for every linkable M4b runtime symbol.
 func xaAirM4bRtSymtabOnto(jitSyms any, acc any) any {
 	if (jitSyms == nil) {
-		return xaAsm(acc, label("rt_jit_symtab"), quadData(0), quadData(0))
+		return xaAsm(acc, align8(), label("rt_jit_symtab"), quadData(0), quadData(0))
 	} else {
 		acc1 := xaAsm(acc, label("rt_js_arch"), ascii("__xa_arch_x64_air"), zeroBytes(1), align8())
 		__th_1 := acc1
@@ -1772,6 +1782,131 @@ func xaAirM4bCollectDataLbls(xs any, tbl any) any {
 			return xaAirM4bCollectDataLbls(alTail(xs), xaLblPut(nth(1, f), true, tbl))
 		} else {
 			return xaAirM4bCollectDataLbls(alTail(xs), tbl)
+		}
+	}
+}
+
+// Collect target label names from a packed chunk's deferred relocation list `rels` into map `m`.
+// local
+func xaAirM4bCollectRelsLbls(rels any, m any) any {
+	if (rels == nil) {
+		return m
+	} else {
+		lbl := alHead(alTail(alHead(rels)))
+		return xaAirM4bCollectRelsLbls(
+			alTail(rels),
+			func() any { if stringp(lbl) { return xaSbPut(lbl, true, m) }; return m }(),
+		)
+	}
+}
+
+// Collect all label names referenced by streaming x86-64 code accumulator `codeacc` into map `m`.
+func xaAirM4bCollectCodeaccLbls(codeacc any, m any) any {
+	if (codeacc == nil) {
+		return m
+	} else {
+		el := alHead(codeacc)
+		if pairp(el) {
+			lbl := alHead(el)
+			return xaAirM4bCollectCodeaccLbls(
+				alTail(codeacc),
+				func() any { if stringp(lbl) { return xaSbPut(lbl, true, m) }; return m }(),
+			)
+		} else if vecp(el) {
+			return xaAirM4bCollectCodeaccLbls(alTail(codeacc), xaAirM4bCollectRelsLbls(alAt(el, 2), m))
+		} else {
+			return xaAirM4bCollectCodeaccLbls(alTail(codeacc), m)
+		}
+	}
+}
+
+// Collect all label names referenced by user data quad-label entries in `udata` into map `m`.
+func xaAirM4bCollectUdataLbls(udata any, m any) any {
+	if (udata == nil) {
+		return m
+	} else {
+		it := alHead(udata)
+		if (pairp(it) &&
+			(alEqual(alHead(it), 47) || alEqual(alHead(it), "quad-label")) &&
+			stringp(nth(1, it))) {
+			return xaAirM4bCollectUdataLbls(alTail(udata), xaSbPut(nth(1, it), true, m))
+		} else {
+			return xaAirM4bCollectUdataLbls(alTail(udata), m)
+		}
+	}
+}
+
+// True when runtime `.data` label `nm` must be retained for `live-lbls` (referenced, zero-file-byte BSS buffer,
+// `rt_clo_*`, or `rt_jit_symtab`).
+// local
+func xaAirM4bRtDataKeepLblP(nm any, liveLbls any) any {
+	return alOr(
+		xaSbHasP(nm, liveLbls),
+		func() any {
+			return alOr(
+				xaRtBssBufferP(nm),
+				func() any {
+					return (alEqual(nm, "rt_jit_symtab") || ((alLen(nm) >= 7) && alEqual(alSub(nm, 0, 7), "rt_clo_")))
+				},
+			)
+		},
+	)
+}
+
+// Merge an incoming alignment directive `it` onto `pend-align`, keeping the stricter alignment (`51` > `50`).
+// local
+func xaAirM4bMergeAlign(pendAlign any, it any) any {
+	if ((!(pendAlign == nil)) && alEqual(alHead(pendAlign), 51)) {
+		return pendAlign
+	} else {
+		return it
+	}
+}
+
+// Shake canonical M4b runtime `.data` directives `xs` against referenced label map `live-lbls`, always preserving
+// the GC root range (`rt_static_roots_start..rt_static_roots_end`), the 416-byte `--gc-size` anchor block
+// (`rt_cli_argc..rt_peer_lock`), `rt_clo_*` closures, and `rt_jit_symtab`.
+// local
+func xaAirM4bShakeRtDataLoop(xs any, liveLbls any, pin any, keep any, pendAlign any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		it := alHead(xs)
+		op := func() any { if pairp(it) { return alHead(it) }; return nil }()
+		if (alEqual(op, 50) || alEqual(op, 51)) {
+			if (!(pin == nil)) {
+				return xaAirM4bShakeRtDataLoop(alTail(xs), liveLbls, pin, keep, nil, alCons(it, acc))
+			} else {
+				return xaAirM4bShakeRtDataLoop(alTail(xs), liveLbls, nil, keep, xaAirM4bMergeAlign(pendAlign, it), acc)
+			}
+		} else if alEqual(op, 0) {
+			nm := nth(1, it)
+			accA := func() any { if (pendAlign == nil) { return acc }; return alCons(pendAlign, acc) }()
+			if alEq(pin, alSym("roots")) {
+				if alEqual(nm, "rt_static_roots_end") {
+					return xaAirM4bShakeRtDataLoop(alTail(xs), liveLbls, nil, nil, nil, alCons(it, accA))
+				} else {
+					return xaAirM4bShakeRtDataLoop(alTail(xs), liveLbls, alSym("roots"), true, nil, alCons(it, accA))
+				}
+			} else if alEq(pin, alSym("semi")) {
+				if alEqual(nm, "rt_peer_lock") {
+					return xaAirM4bShakeRtDataLoop(alTail(xs), liveLbls, nil, true, nil, alCons(it, accA))
+				} else {
+					return xaAirM4bShakeRtDataLoop(alTail(xs), liveLbls, alSym("semi"), true, nil, alCons(it, accA))
+				}
+			} else if alEqual(nm, "rt_static_roots_start") {
+				return xaAirM4bShakeRtDataLoop(alTail(xs), liveLbls, alSym("roots"), true, nil, alCons(it, accA))
+			} else if alEqual(nm, "rt_cli_argc") {
+				return xaAirM4bShakeRtDataLoop(alTail(xs), liveLbls, alSym("semi"), true, nil, alCons(it, accA))
+			} else if alTruthy(xaAirM4bRtDataKeepLblP(nm, liveLbls)) {
+				return xaAirM4bShakeRtDataLoop(alTail(xs), liveLbls, nil, true, nil, alCons(it, accA))
+			} else {
+				return xaAirM4bShakeRtDataLoop(alTail(xs), liveLbls, nil, nil, nil, acc)
+			}
+		} else if alTruthy(keep) {
+			return xaAirM4bShakeRtDataLoop(alTail(xs), liveLbls, pin, true, pendAlign, alCons(it, acc))
+		} else {
+			return xaAirM4bShakeRtDataLoop(alTail(xs), liveLbls, pin, nil, pendAlign, acc)
 		}
 	}
 }
@@ -1828,6 +1963,7 @@ func xaAirM4bRtDataOpts(bcloRefs any, jitSyms any) any {
 		align8(),
 		label("m4b_shani_shuf"),
 		xaRtActEmitU32sOnto([]any{66051, 67438087, 134810123, 202182159}),
+		align8(),
 		label("m4b_shani_k32"),
 		xaRtActEmitU32sOnto(xaRtActShaKList()),
 		align8(),
@@ -1837,6 +1973,17 @@ func xaAirM4bRtDataOpts(bcloRefs any, jitSyms any) any {
 	__th_4 := xaAirM4bDataBclos(bcloRefs, xaAirRtBcloTable(), __th_3)
 	__th_5 := xaAirM4bRtSymtabOnto(jitSyms, __th_4)
 	return reverse(__th_5)
+}
+
+// Assemble M4b runtime `.data` shaken directly by referenced label map `live-lbls` (full unshaken layout for JIT
+// hosts or when `live-lbls` is nil). Both the ELF linker and `xa-m4b-verify-grounding` feed identical label sets.
+func xaAirM4bRtDataShaken(bcloRefs any, jitSyms any, liveLbls any) any {
+	base := xaAirM4bRtDataOpts(bcloRefs, jitSyms)
+	if ((!(jitSyms == nil)) || (liveLbls == nil)) {
+		return base
+	} else {
+		return xaAirM4bShakeRtDataLoop(base, liveLbls, nil, nil, nil, nil)
+	}
 }
 
 // Emit the PAL-only `.data` globals (tracked perm slabs, --lib lifecycle and library-thread state, pool worker
@@ -2811,11 +2958,27 @@ func xaM4bBuildRtAirV1(ctx any) any {
 	)
 }
 
+// Add zero-byte label aliases `(orig -> alt-va)` to `tbl` for any compact alternative kept in place of `orig`.
+func xaM4bApplyZeroStubLbls(alts any, tbl any) any {
+	if (alts == nil) {
+		return tbl
+	} else {
+		edge := alHead(alts)
+		orig := alHead(edge)
+		alt := alTail(edge)
+		va := func() any { if numberp(xaLblGetVal(orig, tbl)) { return nil }; return xaLblGetVal(alt, tbl) }()
+		return xaM4bApplyZeroStubLbls(
+			alTail(alts),
+			func() any { if numberp(va) { return xaLblPut(orig, va, tbl) }; return tbl }(),
+		)
+	}
+}
+
 // Populate label table `tbl` from a list of `(name va)` pairs, rejecting duplicate names.
 // local
 func xaM4bLblPairsToTbl(ps any, tbl any) any {
 	if (ps == nil) {
-		return tbl
+		return xaM4bApplyZeroStubLbls(xaAirRtZeroStubAlts(), tbl)
 	} else {
 		p := alHead(ps)
 		nm := nth(0, p)
@@ -2849,12 +3012,29 @@ func xaM4bUserIrSafeP(insts any) any {
 	}
 }
 
-// Re-encode each `(flbl insts)` user function using the trusted encoder at its VA from `tbl`,
-// rejecting raw-emission ops and returning `((flbl start-va reenc-len reenc-sha256) ...)`.
+// Merge local/re-encoded label entries from `src` over `dst` without mutating `dst`.
 // local
-func xaM4bReencodeUserLoop(ufns any, vbase any, tbl any, acc any) any {
+func xaM4bMergeTblLoop(ks any, src any, dst any) any {
+	if (ks == nil) {
+		return dst
+	} else {
+		k := alHead(ks)
+		return xaM4bMergeTblLoop(alTail(ks), src, xaLblPut(k, alGet(src, k), dst))
+	}
+}
+
+// Merge all label bindings in `src` onto `dst`.
+// local
+func xaM4bMergeTbl(src any, dst any) any {
+	return xaM4bMergeTblLoop(mapKeys(src), src, dst)
+}
+
+// Re-encode each `(flbl insts)` user function using the trusted encoder at its VA from `tbl`,
+// rejecting raw-emission ops and returning `((flbl start-va reenc-len reenc-sha256) ... . ref-m)`.
+// local
+func xaM4bReencodeUserLoop(ufns any, vbase any, tbl any, refM any, acc any) any {
 	if (ufns == nil) {
-		return reverse(acc)
+		return alCons(reverse(acc), refM)
 	} else {
 		u := alHead(ufns)
 		flbl := nth(0, u)
@@ -2866,9 +3046,10 @@ func xaM4bReencodeUserLoop(ufns any, vbase any, tbl any, acc any) any {
 			panic(alCat("forbidden raw-byte/align op in USER-MIR: ", flbl))
 		} else {
 			pos0 := alWrap((st - vbase))
-			st1 := xaStreamAddFnIr(insts, vbase, []any{pos0, tbl, nil})
+			st1 := xaStreamAddFnIr(insts, vbase, []any{pos0, map[any]any{}, nil})
 			endOff := nth(0, st1)
-			tbl1 := nth(1, st1)
+			tbl1 := xaM4bMergeTbl(nth(1, st1), tbl)
+			refM1 := xaAirM4bCollectCodeaccLbls(nth(2, st1), refM)
 			chunks := xaStreamResolveLoop(nth(2, st1), tbl1, nil)
 			bs := xaChunksToBytes(chunks)
 			sh := xaM4bSha256Hex(bs)
@@ -2876,6 +3057,7 @@ func xaM4bReencodeUserLoop(ufns any, vbase any, tbl any, acc any) any {
 				alTail(ufns),
 				vbase,
 				tbl,
+				refM1,
 				alCons([]any{flbl, st, alWrap((endOff - pos0)), sh}, acc),
 			)
 		}
@@ -2930,12 +3112,12 @@ func xaM4bTmplScanDefs(lut any, s any, i any, end any, dict any, st any, ltbl an
 	}
 }
 
-// Re-encode a template record's `CODE` tokens at `st`, resolving local and global `@LBL` rel32s against `ltbl`/`tbl`
-// and recording open 4-byte offsets (zeroed in the hash) for event-allocated data labels.
+// Re-encode a template record's `CODE` tokens at `st`, resolving local and global `@LBL` rel32s against `ltbl`/`tbl`,
+// recording open 4-byte offsets (zeroed in the hash) for event-allocated data labels, and collecting global label refs.
 // local
-func xaM4bTmplReencCode(lut any, s any, i any, end any, sub any, st any, pos any, ltbl any, ev any, tbl any, acc any, opens any) any {
+func xaM4bTmplReencCode(lut any, s any, i any, end any, sub any, st any, pos any, ltbl any, ev any, tbl any, refM any, acc any, opens any) any {
 	if (i >= end) {
-		return []any{pos, acc, opens}
+		return []any{pos, acc, opens, refM}
 	} else {
 		j := xaAirM4bTmplTokEnd(s, i, end)
 		c := alAt(s, i)
@@ -2959,6 +3141,7 @@ func xaM4bTmplReencCode(lut any, s any, i any, end any, sub any, st any, pos any
 						ltbl,
 						ev,
 						tbl,
+						refM,
 						alCons((288230376151711744 | (rel & 4294967295)), acc),
 						opens,
 					)
@@ -2979,6 +3162,7 @@ func xaM4bTmplReencCode(lut any, s any, i any, end any, sub any, st any, pos any
 							ltbl,
 							ev,
 							tbl,
+							xaSbPut(lbl, true, refM),
 							alCons((288230376151711744 | (rel & 4294967295)), acc),
 							opens,
 						)
@@ -2995,6 +3179,7 @@ func xaM4bTmplReencCode(lut any, s any, i any, end any, sub any, st any, pos any
 						ltbl,
 						ev,
 						tbl,
+						refM,
 						alCons(288230376151711744, acc),
 						alCons(pos, opens),
 					)
@@ -3016,6 +3201,7 @@ func xaM4bTmplReencCode(lut any, s any, i any, end any, sub any, st any, pos any
 					ltbl,
 					ev,
 					tbl,
+					refM,
 					xaRevPrepend(alTail(piece), acc),
 					opens,
 				)
@@ -3032,6 +3218,7 @@ func xaM4bTmplReencCode(lut any, s any, i any, end any, sub any, st any, pos any
 				ltbl,
 				ev,
 				tbl,
+				refM,
 				xaAirM4bTmplRun(lut, s, i, j, acc),
 				opens,
 			)
@@ -3039,9 +3226,9 @@ func xaM4bTmplReencCode(lut any, s any, i any, end any, sub any, st any, pos any
 	}
 }
 
-// Re-encode one `rt` item `(nm st)` from the trusted x86-64 template shards, returning `(nm len sha256 open-offs)`.
+// Re-encode one `rt` item `(nm st)` from the trusted x86-64 template shards, returning `((nm len sha256 open-offs) . ref-m)`.
 // local
-func xaM4bReencodeRtOne(index any, o2P any, nm any, st any, tbl any) any {
+func xaM4bReencodeRtOne(index any, o2P any, nm any, st any, tbl any, refM any) any {
 	o1 := xaSbGetVal(nm, alAt(index, 3))
 	o2 := func() any { if alTruthy(o2P) { return xaSbGetVal(nm, alAt(index, 5)) }; return nil }()
 	start := func() any { if (o2 == nil) { return o1 }; return o2 }()
@@ -3060,26 +3247,21 @@ func xaM4bReencodeRtOne(index any, o2P any, nm any, st any, tbl any) any {
 		i3 := xaM4bTmplSkipKind(s, alHead(evr), end, 37)
 		dfr := xaM4bTmplScanDefs(lut, s, i3, end, dict, st, map[any]any{})
 		i5 := xaM4bTmplSkipKind(s, alHead(dfr), end, 46)
-		cr := xaM4bTmplReencCode(lut, s, i5, end, sub, st, 0, alTail(dfr), alTail(evr), tbl, nil, nil)
+		cr := xaM4bTmplReencCode(lut, s, i5, end, sub, st, 0, alTail(dfr), alTail(evr), tbl, refM, nil, nil)
 		bs := xaChunksToBytes(reverse(nth(1, cr)))
-		return []any{nm, nth(0, cr), xaM4bSha256Hex(bs), reverse(nth(2, cr))}
+		return alCons([]any{nm, nth(0, cr), xaM4bSha256Hex(bs), reverse(nth(2, cr))}, nth(3, cr))
 	}
 }
 
-// Re-encode every `rt` item `(nm st)` from the trusted template shards.
+// Re-encode every `rt` item `(nm st)` from the trusted template shards, returning `(entries . ref-m)`.
 // local
-func xaM4bReencodeRtLoop(rtItems any, index any, o2P any, tbl any, acc any) any {
+func xaM4bReencodeRtLoop(rtItems any, index any, o2P any, tbl any, refM any, acc any) any {
 	if (rtItems == nil) {
-		return reverse(acc)
+		return alCons(reverse(acc), refM)
 	} else {
 		it := alHead(rtItems)
-		return xaM4bReencodeRtLoop(
-			alTail(rtItems),
-			index,
-			o2P,
-			tbl,
-			alCons(xaM4bReencodeRtOne(index, o2P, nth(0, it), nth(1, it), tbl), acc),
-		)
+		pr := xaM4bReencodeRtOne(index, o2P, nth(0, it), nth(1, it), tbl, refM)
+		return xaM4bReencodeRtLoop(alTail(rtItems), index, o2P, tbl, alTail(pr), alCons(alHead(pr), acc))
 	}
 }
 
@@ -3120,22 +3302,23 @@ func xaM4bCollectStubVas(ir any, tbl1 any, seen any, acc any) any {
 }
 
 // Regenerate the contiguous trampoline + non-JIT stub prefix from `(xa-elf-code-off)` using the trusted generators
-// and resolve against `tbl`, returning `(tramp-len tramp-sha256 stub-vas)`.
+// and resolve against `tbl`, returning `((tramp-len tramp-sha256 stub-vas) . ref-m)`.
 // local
-func xaM4bPinStubs(cliMainP any, rtItems any, tbl any, vbase any) any {
+func xaM4bPinStubs(cliMainP any, rtItems any, tbl any, vbase any, refM any) any {
 	rtKept := xaM4bRtKeptMap(rtItems, map[any]any{})
 	trampIr := xaAirM4bTrampolineIrOpts(cliMainP)
 	stubIr := xaAirM4bNonjitStubsIr(rtKept)
 	code0 := xaElfCodeOff()
-	sst0 := []any{code0, tbl, nil}
+	sst0 := []any{code0, map[any]any{}, nil}
 	sst1a := xaStreamAddIr(trampIr, vbase, sst0)
 	sst1 := func() any { if (stubIr == nil) { return sst1a }; return xaStreamAddIr(stubIr, vbase, sst1a) }()
-	tbl1 := nth(1, sst1)
+	tbl1 := xaM4bMergeTbl(nth(1, sst1), tbl)
+	refM1 := xaAirM4bCollectCodeaccLbls(nth(2, sst1), refM)
 	chunks := xaStreamResolveLoop(nth(2, sst1), tbl1, nil)
 	bs := xaChunksToBytes(chunks)
 	s0 := xaM4bCollectStubVas(trampIr, tbl1, map[any]any{}, nil)
 	s1 := xaM4bCollectStubVas(stubIr, tbl1, map[any]any{}, nil)
-	return []any{alWrap((nth(0, sst1) - code0)), xaM4bSha256Hex(bs), xaAppendFast(s0, s1)}
+	return alCons([]any{alWrap((nth(0, sst1) - code0)), xaM4bSha256Hex(bs), xaAppendFast(s0, s1)}, refM1)
 }
 
 // Convert `(lbl . off)` pairs from `xa-rt-bss-split` into `(lbl off)` lists for S-expression serialization.
@@ -3202,9 +3385,9 @@ func xaM4bUfnHasP(ufns any, flbl any) any {
 }
 
 // Regenerate `xa_init_program` bytes from validated `init-args` using the trusted init generator and resolve against `tbl`.
-// Returns `(init-va init-len init-sha256)`.
+// Returns `((init-va init-len init-sha256) . ref-m)`.
 // local
-func xaM4bPinInit(initArgs any, ufns any, o2P any, tbl any, vbase any) any {
+func xaM4bPinInit(initArgs any, ufns any, o2P any, tbl any, vbase any, refM any) any {
 	if (!(pairp(initArgs) && (xaListLen(initArgs) == 7))) {
 		panic("malformed init-args for xa_init_program regeneration")
 	} else {
@@ -3258,11 +3441,13 @@ func xaM4bPinInit(initArgs any, ufns any, o2P any, tbl any, vbase any) any {
 				nil,
 			)
 			pos0 := alWrap((initVa - vbase))
-			res := xaAirM4bCompileInitProgram(cmodInit, topFn, []any{pos0, tbl, nil})
+			res := xaAirM4bCompileInitProgram(cmodInit, topFn, []any{pos0, map[any]any{}, nil})
 			sst1 := alTail(res)
-			chunks := xaStreamResolveLoop(nth(2, sst1), nth(1, sst1), nil)
+			tbl1 := xaM4bMergeTbl(nth(1, sst1), tbl)
+			refM1 := xaAirM4bCollectCodeaccLbls(nth(2, sst1), refM)
+			chunks := xaStreamResolveLoop(nth(2, sst1), tbl1, nil)
 			bs := xaChunksToBytes(chunks)
-			return []any{initVa, alWrap((nth(0, sst1) - pos0)), xaM4bSha256Hex(bs)}
+			return alCons([]any{initVa, alWrap((nth(0, sst1) - pos0)), xaM4bSha256Hex(bs)}, refM1)
 		}
 	}
 }
@@ -3281,24 +3466,29 @@ func xaM4bVerifyGrounding(req any) any {
 	initArgs := nth(8, req)
 	o2P := nth(0, opts)
 	cliMainP := nth(1, opts)
-	rtdata := xaAirM4bRtDataOpts(bcloRefs, jitSyms)
+	coreRoots := xaAirRtShakeCoreRoots()
+	errRoots := xaAirM4bTmplErrRoots(coreRoots, nil)
+	fpreNames := mapKeys(xaBeX64FpxUserTable())
+	tbl := xaM4bLblPairsToTbl(lblPairs, map[any]any{})
+	stubPr := xaM4bPinStubs(cliMainP, rtItems, tbl, vbase, map[any]any{})
+	stubPin := alHead(stubPr)
+	index := xaCompTmplIndex(xaAirM4bTmplTexts())
+	rtPr := xaM4bReencodeRtLoop(rtItems, index, o2P, tbl, alTail(stubPr), nil)
+	rtReenc := alHead(rtPr)
+	uPr := xaM4bReencodeUserLoop(ufns, vbase, tbl, alTail(rtPr), nil)
+	reenc := alHead(uPr)
+	initPr := xaM4bPinInit(initArgs, ufns, o2P, tbl, vbase, alTail(uPr))
+	initPin := alHead(initPr)
+	liveLbls := alTail(initPr)
+	rtdata := xaAirM4bRtDataShaken(bcloRefs, jitSyms, liveLbls)
 	rtSplit := xaRtBssSplit(rtdata, 0, 49)
 	prd := xaPass1Data(alHead(rtSplit), 0, datavaddr, map[any]any{})
 	rtdsz := alHead(alTail(prd))
 	rtFbObjs := reverse(xaM4bDataObjsWalk(alHead(prd), 0, datavaddr, nil, 0, nil))
 	rtBssSize := alHead(alTail(rtSplit))
 	rtBssLbls := xaM4bBssPairsToLists(alTail(alTail(rtSplit)), nil)
-	coreRoots := xaAirRtShakeCoreRoots()
-	errRoots := xaAirM4bTmplErrRoots(coreRoots, nil)
-	fpreNames := mapKeys(xaBeX64FpxUserTable())
-	tbl := xaM4bLblPairsToTbl(lblPairs, map[any]any{})
 	rtFbBytes := xaChunksToBytes(reverse(xaPass2RawLoop(alHead(rtSplit), 0, datavaddr, tbl, nil)))
 	rtFbSha := xaM4bSha256Hex(rtFbBytes)
-	stubPin := xaM4bPinStubs(cliMainP, rtItems, tbl, vbase)
-	index := xaCompTmplIndex(xaAirM4bTmplTexts())
-	rtReenc := xaM4bReencodeRtLoop(rtItems, index, o2P, tbl, nil)
-	reenc := xaM4bReencodeUserLoop(ufns, vbase, tbl, nil)
-	initPin := xaM4bPinInit(initArgs, ufns, o2P, tbl, vbase)
 	return []any{
 		rtFbObjs,
 		rtdsz,

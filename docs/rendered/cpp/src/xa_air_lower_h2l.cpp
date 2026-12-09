@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 134 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 160 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -340,6 +340,12 @@ template <typename T> inline bool al_is_pair(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_pair(*x);
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_is_sym(const T& x) {
+  if constexpr (requires { x.is_sym(); }) return x.is_sym();
+  else if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_sym(*x);
+  else { (void)x; return false; }
+}
 template <typename T> inline bool al_is_str(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, const char*> || std::is_same_v<D, std::string_view>) { (void)x; return true; }
@@ -437,6 +443,21 @@ template <typename C> inline int64_t al_len(const C& c) {
   else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return c ? static_cast<int64_t>(std::string_view(c).size()) : 0;
   else { (void)c; return 0; }
 }
+template <typename C, typename I1, typename I2> inline auto al_sub(const C& c, const I1& a, const I2& b) {
+  using D = std::decay_t<C>;
+  const int64_t lo0 = al_int(a), hi0 = al_int(b);
+  if constexpr (std::is_same_v<D, std::string>) {
+    const int64_t n = static_cast<int64_t>(c.size());
+    const int64_t lo = lo0 < 0 ? 0 : (lo0 > n ? n : lo0);
+    const int64_t hi = hi0 < lo ? lo : (hi0 > n ? n : hi0);
+    return c.substr(static_cast<std::size_t>(lo), static_cast<std::size_t>(hi - lo));
+  } else if constexpr (requires { c.begin(); c.size(); }) {
+    const int64_t n = static_cast<int64_t>(c.size());
+    const int64_t lo = lo0 < 0 ? 0 : (lo0 > n ? n : lo0);
+    const int64_t hi = hi0 < lo ? lo : (hi0 > n ? n : hi0);
+    return D(c.begin() + lo, c.begin() + hi);
+  } else { (void)c; (void)lo0; (void)hi0; return AlVal{}; }
+}
 template <typename... Args> inline std::string al_cat(const Args&... args) {
   std::string out;
   (out.append(al_str(args)), ...);
@@ -480,6 +501,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
   else return AlVal(xs);
 }
+inline int64_t al_string_find(const std::string& s, const std::string& pat, int64_t start) {
+  if (start < 0 || static_cast<std::size_t>(start) > s.size()) return -1;
+  const auto pos = s.find(pat, static_cast<std::size_t>(start));
+  return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);
+}
 inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string& pat) {
   if (pos < 0 || static_cast<std::size_t>(pos) + pat.size() > s.size()) return false;
   return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;
@@ -493,6 +519,21 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_h2l_mul_untag_p(auto w_op, auto c, auto trusted);
 [[nodiscard]] AlVal xa_air_h2l_b3_sink_term_p(auto tm);
 [[nodiscard]] AlVal xa_air_h2l_b3_box_at_sink_l(auto insts, auto tm, auto f64map, auto st);
+[[nodiscard]] AlVal xa_air_wproof_has_atoms_p(auto nd, auto have);
+[[nodiscard]] AlVal xa_air_wproof_struct_blks_p(auto blocks, auto b);
+[[nodiscard]] AlVal xa_air_wproof_struct_insts_p(auto insts, auto i);
+[[nodiscard]] AlVal xa_air_wproof_shape_needs(auto fn);
+[[nodiscard]] AlVal xa_air_wproof_needs_ps(auto fi, auto ps, auto j, auto acc);
+[[nodiscard]] AlVal xa_air_wproof_atom_sym(auto as);
+[[nodiscard]] AlVal xa_air_wproof_tested_atoms(auto fi, auto r, auto c, auto nb, auto acc);
+[[nodiscard]] AlVal xa_air_wproof_shape_efs(auto efs, auto acc);
+[[nodiscard]] AlVal xa_air_wproof_fold_blks(auto fi, auto ps, auto efs, auto b, auto acc, auto ch);
+[[nodiscard]] AlVal xa_air_wproof_drop_is(auto insts, auto c_op, auto blocks);
+[[nodiscard]] AlVal xa_air_wproof_vec_drop(auto v, auto k, auto i, auto acc);
+[[nodiscard]] AlVal xa_air_wproof_var_uses(auto blocks, auto b, auto c, auto n);
+[[nodiscard]] AlVal xa_air_wproof_tree_uses(auto stk, auto c, auto k, auto n);
+[[nodiscard]] AlVal xa_air_wproof_fold_p(auto fi, auto ps, auto efs, auto c_op);
+[[nodiscard]] AlVal xa_air_wproof_ends_p(auto s, auto sfx);
 
 /// State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 12-slot cold
 /// Hot slots:
@@ -4036,5 +4077,523 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       );
     }
   }
+}
+
+/// True when `l.load` instruction `d` reads root `r` at an immediate offset.
+[[nodiscard]] AlVal xa_air_wproof_load_of_p(auto fi, auto d, auto r) {
+  const auto as = xa_air_inst_args(d);
+  return (al_equal(al_str(xa_air_inst_op(d)), "l.load") &&
+    (xa_list_len(as) == int64_t{3}) &&
+    al_eq(xa_air_v_op_tag(al_nth(int64_t{2}, as)), al_sym("imm-i")) &&
+    al_equal(xa_air_h2l_vs_root(al_nth(int64_t{1}, as), al_at_c<3>(fi)), r));
+}
+
+/// Atoms on root `r` that dominating guard success edges establish at the site before instruction `i` of block `b`:
+/// walking `b`'s dominator chain, every block entered only through the true edge of a guard whose witness origins
+/// reach the site kill-free.
+[[nodiscard]] AlVal xa_air_wproof_guard_atoms(auto fi, auto lvl, auto r, auto c, auto b, auto i, auto steps, auto acc) {
+  if ((!al_is_int(c)) || (c < int64_t{0}) || (steps <= int64_t{0})) {
+    return acc;
+  } else {
+    const auto ps = al_get(al_at_c<5>(fi), c);
+    const auto p = al_if((al_is_pair(ps) && al_is_null(al_tail(ps))), [&]() { return al_head(ps); }, [&]() { return int64_t{-1}; });
+    const auto term = al_if((p < int64_t{0}), [&]() { return nullptr; }, [&]() { return xa_air_blk_term(al_vec_ref(al_at_c<1>(fi), p)); });
+    const auto targs = al_if(al_is_null(term), [&]() { return nullptr; }, [&]() { return xa_air_term_args(term); });
+    const auto tr = al_if(((!al_is_null(term)) && al_equal(al_str(xa_air_term_op(term)), "br")), [&]() { return xa_air_wproof_edge_truth(targs, xa_air_blk_name(al_vec_ref(al_at_c<1>(fi), c))); }, [&]() { return nullptr; });
+    const auto as = al_if(al_eq(tr, true), [&]() { return xa_air_wproof_cond_atoms(fi, al_nth(int64_t{0}, targs), r, true); }, [&]() { return nullptr; });
+    const auto ok = al_and(
+      al_is_pair(as),
+      [&]() -> AlVal {
+        return xa_air_wproof_ops_kf_p(fi, lvl, al_list(al_nth(int64_t{0}, targs)), b, i);
+      }
+    );
+    const auto d = al_get(al_at_c<7>(fi), c);
+    return xa_air_wproof_guard_atoms(
+      fi,
+      lvl,
+      r,
+      al_if(((c == int64_t{0}) || al_is_null(d) || (d == c)), [&]() { return int64_t{-1}; }, [&]() { return d; }),
+      b,
+      i,
+      al_fx_sub(steps, int64_t{1}),
+      al_if(al_truthy(ok), [&]() { return xa_air_wproof_atoms_union(acc, as); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Facts `acc` plus, for each argument root of `roots` (position `j` on), its raw `shape` atom set: the W1 atoms of a
+/// constructor that reaches the site kill-free and the W2 guard atoms, kept when they name a struct symbol.
+[[nodiscard]] AlVal xa_air_wproof_shape_raw(auto fi, auto roots, auto lvl, auto b, auto i, auto j, auto acc) {
+  if (al_is_null(roots)) {
+    return acc;
+  } else {
+    const auto r = al_head(roots);
+    const auto w1 = [&]() -> AlVal {
+      if (al_is_str(r) &&
+        al_truthy(xa_air_wproof_ops_kf_p(fi, lvl, al_list(al_list(al_sym("var"), r)), b, i))) {
+        return xa_air_wproof_obj_atoms(fi, r);
+      } else {
+        return nullptr;
+      }
+    }();
+    const auto as = al_if(al_is_str(r), [&]() { return xa_air_wproof_guard_atoms(fi, lvl, r, b, b, i, int64_t{64}, w1); }, [&]() { return nullptr; });
+    return xa_air_wproof_shape_raw(
+      fi,
+      al_tail(roots),
+      lvl,
+      b,
+      i,
+      al_fx_add(j, int64_t{1}),
+      al_if(al_is_str(xa_air_wproof_atom_tail(as, "w:")), [&]() { return al_cons(al_cons(j, al_cons("shape", al_cons("*", as))), acc); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// `shape` facts of `needs` (`(J . ("shape" S ATOM ...))`) whose atoms one `shape` fact of `have` at the same position
+/// contains, consed onto `acc`.
+[[nodiscard]] AlVal xa_air_wproof_shape_up(auto needs, auto have, auto acc) {
+  if (al_is_null(needs)) {
+    return acc;
+  } else if (al_truthy(xa_air_wproof_shape_p(al_tail(al_head(needs)))) &&
+    al_truthy(xa_air_wproof_has_atoms_p(al_head(needs), have))) {
+    return xa_air_wproof_shape_up(al_tail(needs), have, al_cons(al_head(needs), acc));
+  } else {
+    return xa_air_wproof_shape_up(al_tail(needs), have, acc);
+  }
+}
+
+/// True when a `shape` fact of `have` at the position of `nd` contains every atom of `nd`.
+[[nodiscard]] AlVal xa_air_wproof_has_atoms_p(auto nd, auto have) {
+  if (al_is_null(have)) {
+    return nullptr;
+  } else if (al_is_pair(al_head(have)) &&
+    al_equal(al_head(al_head(have)), al_head(nd)) &&
+    al_truthy(xa_air_wproof_shape_p(al_tail(al_head(have)))) &&
+    al_truthy(xa_air_wproof_atoms_sub_p(
+      al_tail(al_tail(al_tail(nd))),
+      al_tail(al_tail(al_tail(al_head(have))))
+    ))) {
+    return true;
+  } else {
+    return xa_air_wproof_has_atoms_p(nd, al_tail(have));
+  }
+}
+
+/// True when AIR-H function `fn` loads a struct symbol constant (`h.const (sym __struct_...)`), the only functions
+/// whose guards can need a `shape` fact.
+[[nodiscard]] AlVal xa_air_wproof_struct_fn_p(auto fn) {
+  return xa_air_wproof_struct_blks_p(xa_air_fn_blocks(fn), int64_t{0});
+}
+
+/// Scan of blocks `b..` for xa-air-wproof-struct-fn-p.
+[[nodiscard]] AlVal xa_air_wproof_struct_blks_p(auto blocks, auto b) {
+  if (b >= al_len(blocks)) {
+    return nullptr;
+  } else if (al_truthy(xa_air_wproof_struct_insts_p(xa_air_blk_insts(al_vec_ref(blocks, b)), int64_t{0}))) {
+    return true;
+  } else {
+    return xa_air_wproof_struct_blks_p(blocks, al_fx_add(b, int64_t{1}));
+  }
+}
+
+/// Scan of instructions `i..` for a struct symbol constant.
+[[nodiscard]] AlVal xa_air_wproof_struct_insts_p(auto insts, auto i) {
+  if (i >= al_len(insts)) {
+    return nullptr;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto x = al_vec_ref(insts, i);
+    const auto a = al_head(xa_air_inst_args(x));
+    return (al_equal(al_str(xa_air_inst_op(x)), "h.const") &&
+      al_eq(xa_air_v_op_tag(a), al_sym("imm-sym")) &&
+      al_string_eq_at(al_str(xa_air_v_op_arg1(a)), int64_t{0}, "__struct_"));
+  }())) {
+    return true;
+  } else {
+    return xa_air_wproof_struct_insts_p(insts, al_fx_add(i, int64_t{1}));
+  }
+}
+
+/// Map from each function of `fns` whose struct guards test a parameter to its `shape` needs.
+[[nodiscard]] AlVal xa_air_wproof_needs_map(auto fns, auto acc) {
+  if (al_is_null(fns)) {
+    return acc;
+  } else {
+    const auto ns = al_if(al_truthy(xa_air_wproof_struct_fn_p(al_head(fns))), [&]() { return xa_air_wproof_shape_needs(al_head(fns)); }, [&]() { return nullptr; });
+    return xa_air_wproof_needs_map(
+      al_tail(fns),
+      al_if(al_is_null(ns), [&]() { return acc; }, [&]() { return al_put(acc, xa_air_fn_name(al_head(fns)), ns); })
+    );
+  }
+}
+
+/// `shape` facts `(J . ("shape" S ATOM ...))` the struct guards of AIR-H function `fn` test on its parameters: per
+/// parameter, the atoms of every guard branch the entry reaches kill-free, when they include a struct symbol word.
+[[nodiscard]] AlVal xa_air_wproof_shape_needs(auto fn) {
+  return xa_air_wproof_needs_ps(
+    xa_air_wproof_h_info(fn),
+    xa_air_fn_params(fn),
+    int64_t{0},
+    nullptr
+  );
+}
+
+/// Needs of the parameters `ps` (position `j` on).
+[[nodiscard]] AlVal xa_air_wproof_needs_ps(auto fi, auto ps, auto j, auto acc) {
+  if (al_is_null(ps)) {
+    return al_reverse(acc);
+  } else {
+    const auto as = xa_air_wproof_tested_atoms(
+      fi,
+      xa_air_v_param_name(al_head(ps)),
+      int64_t{0},
+      al_len(al_at_c<1>(fi)),
+      nullptr
+    );
+    const auto sy = xa_air_wproof_atom_sym(as);
+    return xa_air_wproof_needs_ps(
+      fi,
+      al_tail(ps),
+      al_fx_add(j, int64_t{1}),
+      al_if(al_is_null(sy), [&]() { return acc; }, [&]() { return al_cons(al_cons(j, al_cons("shape", al_cons(sy, as))), acc); })
+    );
+  }
+}
+
+/// Struct symbol of the first `w:O:s:S` atom of `as` that names a `__struct_` symbol, else nil.
+[[nodiscard]] AlVal xa_air_wproof_atom_sym(auto as) {
+  if (al_is_null(as)) {
+    return nullptr;
+  } else if (al_string_eq_at(al_head(as), int64_t{0}, "w:") &&
+    (al_string_find(al_head(as), ":s:__struct_", int64_t{0}) >= int64_t{0})) {
+    return al_sub(al_head(as), al_fx_add(al_string_find(al_head(as), ":s:", int64_t{0}), int64_t{3}), al_len(al_head(as)));
+  } else {
+    return xa_air_wproof_atom_sym(al_tail(as));
+  }
+}
+
+/// Atoms on root `r` of the `br` guards of blocks `c..nb-1` that the entry reaches kill-free.
+[[nodiscard]] AlVal xa_air_wproof_tested_atoms(auto fi, auto r, auto c, auto nb, auto acc) {
+  if (c >= nb) {
+    return acc;
+  } else {
+    const auto term = xa_air_blk_term(al_vec_ref(al_at_c<1>(fi), c));
+    const auto targs = al_if(al_is_null(term), [&]() { return nullptr; }, [&]() { return xa_air_term_args(term); });
+    const auto as = al_if(((!al_is_null(term)) && al_equal(al_str(xa_air_term_op(term)), "br")), [&]() { return xa_air_wproof_cond_atoms(fi, al_nth(int64_t{0}, targs), r, nullptr); }, [&]() { return nullptr; });
+    return xa_air_wproof_tested_atoms(
+      fi,
+      r,
+      al_fx_add(c, int64_t{1}),
+      nb,
+      [&]() -> AlVal {
+        if (al_is_pair(as) &&
+          al_truthy(xa_air_wproof_kf_p(fi, AlMap{}, int64_t{0}, int64_t{-1}, c, int64_t{-1}))) {
+          return xa_air_wproof_atoms_union(acc, as);
+        } else {
+          return acc;
+        }
+      }()
+    );
+  }
+}
+
+/// Shared guard elision (C3), also called by hook B for `__air_lam_<name>_f64`: in an AIR-H `(wproof-body twin ...)`
+/// twin, every struct guard whose atoms a kill-free certified `shape` entry fact of the tested parameter contains is
+/// folded to its success edge; any other function and a scanned (certificate-free) definition come back unchanged.
+[[nodiscard]] AlVal xa_air_l_worker_drop_guards(auto fn) {
+  const auto efs = al_if((al_is_pair(fn) && al_eq(al_head(fn), al_sym("air-fn"))), [&]() { return xa_air_wproof_shape_efs(xa_air_wproof_twin_facts(fn), nullptr); }, [&]() { return nullptr; });
+  if (al_is_null(efs)) {
+    return fn;
+  } else {
+    const auto fi = xa_air_wproof_h_info(fn);
+    const auto r = xa_air_wproof_fold_blks(fi, xa_air_fn_params(fn), efs, int64_t{0}, nullptr, nullptr);
+    if (al_is_null(al_tail(r))) {
+      return fn;
+    } else {
+      return xa_air_mk_fn(
+        xa_air_fn_name(fn),
+        xa_air_fn_params(fn),
+        xa_air_fn_rets(fn),
+        xa_air_fn_effects(fn),
+        xa_air_fn_caps(fn),
+        xa_air_list_to_vec(al_head(r)),
+        xa_air_fn_valtbl(fn),
+        xa_air_fn_valord(fn),
+        xa_air_fn_blkidx(fn),
+        xa_air_fn_attrs(fn)
+      );
+    }
+  }
+}
+
+/// `shape` facts of the entry list `efs`.
+[[nodiscard]] AlVal xa_air_wproof_shape_efs(auto efs, auto acc) {
+  if (al_is_null(efs)) {
+    return al_reverse(acc);
+  } else if (al_is_pair(al_head(efs)) && al_truthy(xa_air_wproof_shape_p(al_tail(al_head(efs))))) {
+    return xa_air_wproof_shape_efs(al_tail(efs), al_cons(al_head(efs), acc));
+  } else {
+    return xa_air_wproof_shape_efs(al_tail(efs), acc);
+  }
+}
+
+/// `(blocks . changed)` of blocks `b..` with the certified guard branches folded.
+[[nodiscard]] AlVal xa_air_wproof_fold_blks(auto fi, auto ps, auto efs, auto b, auto acc, auto ch) {
+  if (b >= al_len(al_at_c<1>(fi))) {
+    return al_cons(al_reverse(acc), ch);
+  } else {
+    const auto blk = al_vec_ref(al_at_c<1>(fi), b);
+    const auto term = xa_air_blk_term(blk);
+    const auto targs = al_if(al_is_null(term), [&]() { return nullptr; }, [&]() { return xa_air_term_args(term); });
+    const auto fold = al_and(
+      (!al_is_null(term)),
+      [&]() -> AlVal {
+        return al_and(
+          al_equal(al_str(xa_air_term_op(term)), "br"),
+          [&]() -> AlVal {
+            return al_and(
+              (xa_list_len(targs) == int64_t{3}),
+              [&]() -> AlVal {
+                return al_and(
+                  xa_air_wproof_fold_p(fi, ps, efs, al_nth(int64_t{0}, targs)),
+                  [&]() -> AlVal {
+                    return xa_air_wproof_kf_p(fi, AlMap{}, int64_t{0}, int64_t{-1}, b, int64_t{-1});
+                  }
+                );
+              }
+            );
+          }
+        );
+      }
+    );
+    return xa_air_wproof_fold_blks(
+      fi,
+      ps,
+      efs,
+      al_fx_add(b, int64_t{1}),
+      al_cons([&]() -> AlVal {
+        if (al_truthy(fold)) {
+          return xa_air_mk_blk(
+            xa_air_blk_id(blk),
+            xa_air_blk_name(blk),
+            xa_air_blk_params(blk),
+            xa_air_wproof_drop_is(xa_air_blk_insts(blk), al_nth(int64_t{0}, targs), al_at_c<1>(fi)),
+            xa_air_mk_term(
+              "jump",
+              al_list(al_nth(int64_t{1}, targs)),
+              xa_air_term_src(term),
+              xa_air_term_attrs(term)
+            ),
+            xa_air_blk_attrs(blk)
+          );
+        } else {
+          return blk;
+        }
+      }(), acc),
+      al_or(ch, [&]() -> AlVal { return fold; })
+    );
+  }
+}
+
+/// Instructions `insts` without the `h.is` that defines the folded condition `c-op` when nothing else of `blocks` uses
+/// it (H2L lowers an `h.is` value to branches that the AIR-L cleanup would otherwise keep alive).
+[[nodiscard]] AlVal xa_air_wproof_drop_is(auto insts, auto c_op, auto blocks) {
+  const auto c = al_if(al_eq(xa_air_v_op_tag(c_op), al_sym("var")), [&]() { return xa_air_v_op_arg1(c_op); }, [&]() { return nullptr; });
+  const auto k = al_if(al_is_null(c), [&]() { return int64_t{-1}; }, [&]() { return xa_air_wproof_dst_idx(insts, int64_t{0}, c); });
+  if ((k < int64_t{0}) ||
+    (!(al_equal(al_str(xa_air_inst_op(al_vec_ref(insts, k))), "h.is"))) ||
+    (xa_air_wproof_var_uses(blocks, int64_t{0}, c, int64_t{0}) > int64_t{1})) {
+    return insts;
+  } else {
+    return xa_air_list_to_vec(xa_air_wproof_vec_drop(insts, k, int64_t{0}, nullptr));
+  }
+}
+
+/// Elements of `v` from `i` without index `k`, as a list.
+[[nodiscard]] AlVal xa_air_wproof_vec_drop(auto v, auto k, auto i, auto acc) {
+  if (i >= al_len(v)) {
+    return al_reverse(acc);
+  } else if (i == k) {
+    return xa_air_wproof_vec_drop(v, k, al_fx_add(i, int64_t{1}), acc);
+  } else {
+    return xa_air_wproof_vec_drop(v, k, al_fx_add(i, int64_t{1}), al_cons(al_vec_ref(v, i), acc));
+  }
+}
+
+/// Number of operand occurrences of variable `c` in the instructions and terminators of blocks `b..` (from `n`).
+[[nodiscard]] AlVal xa_air_wproof_var_uses(auto blocks, auto b, auto c, auto n) {
+  if (b >= al_len(blocks)) {
+    return n;
+  } else {
+    const auto blk = al_vec_ref(blocks, b);
+    const auto term = xa_air_blk_term(blk);
+    const auto ts = al_if(al_is_null(term), [&]() { return nullptr; }, [&]() { return xa_air_term_args(term); });
+    return xa_air_wproof_var_uses(
+      blocks,
+      al_fx_add(b, int64_t{1}),
+      c,
+      xa_air_wproof_tree_uses(
+        al_list(ts, xa_air_wproof_triples_insts(xa_air_blk_insts(blk), int64_t{0}, nullptr)),
+        c,
+        int64_t{100000},
+        n
+      )
+    );
+  }
+}
+
+/// Occurrences of the operand `(var c)` in the tree worklist `stk` (at most `k` nodes), added to `n`.
+[[nodiscard]] AlVal xa_air_wproof_tree_uses(auto stk, auto c, auto k, auto n) {
+  if (al_is_null(stk) || (k <= int64_t{0})) {
+    return n;
+  } else if (al_is_pair(al_head(stk)) &&
+    al_eq(al_head(al_head(stk)), al_sym("var")) &&
+    al_is_pair(al_tail(al_head(stk))) &&
+    al_equal(al_nth(int64_t{1}, al_head(stk)), c)) {
+    return xa_air_wproof_tree_uses(
+      al_tail(stk),
+      c,
+      al_fx_sub(k, int64_t{1}),
+      al_fx_add(n, int64_t{1})
+    );
+  } else if (al_is_pair(al_head(stk))) {
+    return xa_air_wproof_tree_uses(
+      al_cons(al_head(al_head(stk)), al_cons(al_tail(al_head(stk)), al_tail(stk))),
+      c,
+      al_fx_sub(k, int64_t{1}),
+      n
+    );
+  } else {
+    return xa_air_wproof_tree_uses(al_tail(stk), c, al_fx_sub(k, int64_t{1}), n);
+  }
+}
+
+/// True when condition `c-op` tests atoms of one entry parameter that its `shape` fact of `efs` contains.
+[[nodiscard]] AlVal xa_air_wproof_fold_p(auto fi, auto ps, auto efs, auto c_op) {
+  if (al_is_null(efs)) {
+    return nullptr;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto j = al_head(al_head(efs));
+    const auto as = al_if((j < xa_list_len(ps)), [&]() { return xa_air_wproof_cond_atoms(fi, c_op, xa_air_v_param_name(al_nth(j, ps)), nullptr); }, [&]() { return nullptr; });
+    return al_and(
+      al_is_pair(as),
+      [&]() -> AlVal {
+        return xa_air_wproof_atoms_sub_p(as, al_tail(al_tail(al_tail(al_head(efs)))));
+      }
+    );
+  }())) {
+    return true;
+  } else {
+    return xa_air_wproof_fold_p(fi, ps, al_tail(efs), c_op);
+  }
+}
+
+/// True when the AST worklist `stk` holds both a length read (`len`, `vec-len`, `*-vec-len`) and a W1/W2 source
+/// (`=`, `*-vec-make`), the shape of every site the certifier can accept.
+[[nodiscard]] AlVal xa_air_wproof_ast_scan(auto stk, auto l, auto w, auto steps) {
+  if (al_truthy(l) && al_truthy(w)) {
+    return true;
+  } else if (al_is_null(stk) || (steps <= int64_t{0})) {
+    return nullptr;
+  } else if (al_is_pair(al_head(stk))) {
+    return xa_air_wproof_ast_scan(
+      al_cons(al_head(al_head(stk)), al_cons(al_tail(al_head(stk)), al_tail(stk))),
+      l,
+      w,
+      al_fx_sub(steps, int64_t{1})
+    );
+  } else if (al_is_sym(al_head(stk)) && (!al_is_null(al_head(stk)))) {
+    const auto s = al_str(al_head(stk));
+    return xa_air_wproof_ast_scan(
+      al_tail(stk),
+      al_or(
+        l,
+        [&]() -> AlVal {
+          return al_or(
+            al_equal(s, "len"),
+            [&]() -> AlVal {
+              return al_or(
+                al_equal(s, "vec-len"),
+                [&]() -> AlVal {
+                  return xa_air_wproof_ends_p(s, "-vec-len");
+                }
+              );
+            }
+          );
+        }
+      ),
+      al_or(
+        w,
+        [&]() -> AlVal {
+          return al_or(al_equal(s, "="), [&]() -> AlVal { return xa_air_wproof_ends_p(s, "-vec-make"); });
+        }
+      ),
+      al_fx_sub(steps, int64_t{1})
+    );
+  } else {
+    return xa_air_wproof_ast_scan(al_tail(stk), l, w, al_fx_sub(steps, int64_t{1}));
+  }
+}
+
+/// True when the AST worklist `stk` calls a struct constructor (a `make-*` symbol), the W1 source of a `shape` fact.
+[[nodiscard]] AlVal xa_air_wproof_ast_mk_p(auto stk, auto steps) {
+  if (al_is_null(stk) || (steps <= int64_t{0})) {
+    return nullptr;
+  } else if (al_is_pair(al_head(stk))) {
+    return xa_air_wproof_ast_mk_p(
+      al_cons(al_head(al_head(stk)), al_cons(al_tail(al_head(stk)), al_tail(stk))),
+      al_fx_sub(steps, int64_t{1})
+    );
+  } else if (al_is_sym(al_head(stk)) &&
+    (!al_is_null(al_head(stk))) &&
+    al_string_eq_at(al_str(al_head(stk)), int64_t{0}, "make-")) {
+    return true;
+  } else {
+    return xa_air_wproof_ast_mk_p(al_tail(stk), al_fx_sub(steps, int64_t{1}));
+  }
+}
+
+/// True when string `s` ends with `sfx`.
+[[nodiscard]] AlVal xa_air_wproof_ends_p(auto s, auto sfx) {
+  return ((al_len(s) >= al_len(sfx)) && al_string_eq_at(s, al_fx_sub(al_len(s), al_len(sfx)), sfx));
+}
+
+/// True when some definition named in `names` has a body the scan accepts, or calls a struct constructor (`make-*`,
+/// a `shape` W1 source).
+[[nodiscard]] AlVal xa_air_wproof_ast_defs_p(auto names, auto funs) {
+  if (al_is_null(names)) {
+    return nullptr;
+  } else {
+    const auto h = xa_sb_get(al_head(names), funs);
+    if (al_is_pair(h) &&
+      al_is_pair(al_tail(h)) &&
+      (al_truthy(xa_air_wproof_ast_scan(
+          al_list(al_nth(int64_t{3}, al_tail(h))),
+          nullptr,
+          nullptr,
+          int64_t{200000}
+        )) ||
+        al_truthy(xa_air_wproof_ast_mk_p(al_list(al_nth(int64_t{3}, al_tail(h))), int64_t{200000})))) {
+      return true;
+    } else {
+      return xa_air_wproof_ast_defs_p(al_tail(names), funs);
+    }
+  }
+}
+
+/// Sound over-approximation of "may carry W13-C proposals" that keeps certificate-blind chunk-local workers off: an
+/// `-O2` module (twins are `loop-opt` kernels only) with an inter-procedural `bcetbl`, or a definition that both reads
+/// a length and compares or constructs one. A false answer can only lose the optimization, never fold a guard.
+[[nodiscard]] AlVal xa_air_wproof_module_proposals_p(auto cmod) {
+  return al_and(
+    xa_cmod_o2_p(cmod),
+    [&]() -> AlVal {
+      return al_or(
+        (!al_is_null(xa_lintbl_bce(xa_cmod_lintbl(cmod)))),
+        [&]() -> AlVal {
+          return xa_air_wproof_ast_defs_p(xa_cmod_xcmfunord(cmod), xa_cmod_xcmfuns(cmod));
+        }
+      );
+    }
+  );
 }
 

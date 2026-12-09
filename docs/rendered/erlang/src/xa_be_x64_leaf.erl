@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 172 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 208 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_leaf_int_fty_p/1, xa_be_x64_leaf_sig_ok_p/3, xa_be_x64_leaf_fix_regs/3, xa_be_x64_leaf_in_p/2, xa_be_x64_leaf_air_op_ok_p/1, xa_be_x64_leaf_add_defs/2, xa_be_x64_leaf_names/2, xa_be_x64_leaf_inst_rule/4, xa_be_x64_leaf_air_insts/5, xa_be_x64_leaf_bref_p/1, xa_be_x64_leaf_air_blks/5, xa_be_x64_leaf_zip_srcs/3, xa_be_x64_leaf_edge_srcs/3, xa_be_x64_leaf_bparam_rules/3, xa_be_x64_leaf_param_rules/3, xa_be_x64_leaf_fix_opnd_p/2, xa_be_x64_leaf_all_fix_p/2, xa_be_x64_leaf_fm_init/2, xa_be_x64_leaf_fm_sweep/3, xa_be_x64_leaf_fm_fix/3, xa_be_x64_leaf_all_val_p/1, xa_be_x64_leaf_air_ok_p/3, xa_be_x64_leaf_reg_ok_p/1, xa_be_x64_leaf_mins_ok_p/2, xa_be_x64_leaf_flags_use_p/1, xa_be_x64_leaf_all_flags/0, xa_be_x64_leaf_flags_def/1, xa_be_x64_leaf_minus/3, xa_be_x64_leaf_label_tails/2, xa_be_x64_leaf_flags_dead_p/4, xa_be_x64_leaf_reads_reg_p/2, xa_be_x64_leaf_any_reads_p/2, xa_be_x64_leaf_stack_chk_p/1, xa_be_x64_leaf_tag_chk_p/2, xa_be_x64_leaf_drop_reg/3, xa_be_x64_leaf_strip_head/5, xa_be_x64_leaf_strip_gs224/2, xa_be_x64_leaf_label_map/5, xa_be_x64_leaf_refs_p/2, xa_be_x64_leaf_split/4, xa_be_x64_leaf_blk_map/2, xa_be_x64_leaf_next_map/2, xa_be_x64_leaf_blk_succs/3, xa_be_x64_leaf_reach/5, xa_be_x64_leaf_ret_conv/1, xa_be_x64_leaf_emit_insts/5, xa_be_x64_leaf_emit_blks/5, xa_be_x64_leaf_ends_p/1, xa_be_x64_leaf_clone_ir/6, xa_be_x64_emit_export_c_tramp_leaf_err/6, xa_be_x64_emit_export_c_tramp_leaf/5, xa_be_x64_leaf_target_p/1, xa_be_x64_leaf_index/3, xa_be_x64_leaf_tramp_try/3, xa_be_x64_emit_export_c_tramps_loop/6, xa_be_x64_emit_export_c_tramps_td/7, xa_be_x64_leaf_st_clone/3, xa_be_x64_leaf_st_air/3, xa_be_x64_leaf_st_ir/1, xa_be_x64_leaf_st_loop_src/2, xa_be_x64_leaf_st_redef_fn/0, xa_be_x64_leaf_st_dup_blk_fn/0, xa_be_x64_leaf_st_loop/2, xa_be_x64_leaf_selftest/0, xa_be_x64_leaf_selftest_cases_m/4, xa_be_x64_leaf_selftest_cases_a/6, xa_be_x64_win64_life_wrap0/2, xa_be_x64_emit_tc_r15_lib_helpers/0, xa_be_x64_emit_lib_lifecycle_wrappers_td/2, xa_be_x64_emit_x64_c_main_td/3, xa_be_x64_resolve_cb_lbl/2, xa_be_x64_cb_norm_params/2, xa_be_x64_emit_callback_tramps_loop/4, xa_be_x64_emit_callback_tramps/3, xa_be_x64_v_binop_opc_16/2, xa_be_x64_v_fast_sqrt/7, xa_be_x64_emit_v_sqrt_mem/7, xa_be_x64_v_mem_form/6, xa_be_x64_v_mem_addr/7, xa_be_x64_ra_op_gpr/3, xa_be_x64_ra_op_xmm/3, xa_be_x64_wide_inst_bad_p/4, xa_be_x64_wide_bcast_bad_p/4, xa_be_x64_wide_mem_bad_p/4, xa_be_x64_wide_unlowered_p/3, xa_be_x64_wide_spill_loop/4, xa_be_x64_wide_unlowered_blks/6, xa_be_x64_wide_unlowered_insts/5, xa_be_x64_v_kind/2, xa_be_x64_v_ext_disp/1, xa_be_x64_v_mem_emit/5, xa_be_x64_v_addr/7, xa_be_x64_v_fast_i32_mul/5, xa_be_x64_v_fast_i32_minmax/6, xa_be_x64_v_fast_broadcast_16/7, xa_be_x64_simd_int_minmax/3, xa_be_x64_simd_flt_lane_opc/2, xa_be_x64_simd_flt_lane_binop/7, xa_be_x64_vsib_fold_fn/1, xa_be_x64_vsf_blks/7, xa_be_x64_vsf_cand/2, xa_be_x64_vsf_off_var/1, xa_be_x64_vsf_pick/7, xa_be_x64_vsf_keep/5, xa_be_x64_vsf_insts/5, xa_be_x64_tier2_max_insts/5, xa_be_x64_tier2_max_blks/5, xa_be_x64_tier2_out_bytes_tgt/2, xa_be_x64_tier2_out_bytes/1, xa_be_x64_ir_has_tier2_in_p/1, xa_be_x64_tier2_in_p_tgt/2, xa_be_x64_tier2_in_p/1, xa_be_x64_entry_split_v2/11, xa_be_x64_load_tier2_params/3, xa_be_x64_emit_entry_params_v2/8, xa_be_x64_split_call_args_lay/11, xa_be_x64_store_tier2_args/6, xa_be_x64_emit_abi_args_setup/11, xa_be_x64_emit_recv_raw_mv/5, xa_be_x64_lower_abi_call/10, xa_be_x64_raw_mv_fp_limit/1, xa_be_x64_mir_dump_root/0, xa_be_x64_t2_join/2, xa_be_x64_t2_fmt_layout/4, xa_be_x64_t2_scan_entry/5, xa_be_x64_t2_scan_calls/4, xa_be_t2_in_vid_map/4, xa_be_t2_op_vid/1, xa_be_t2_call_vid_map/4, xa_be_t2_collect_air_calls/5, xa_be_t2_collect_air_calls_i/5, xa_be_x64_t2_fmt_entry_rows/3, xa_be_x64_t2_fmt_call_slots/3, xa_be_x64_t2_fmt_calls/3, xa_be_t2_fmt_section/5, xa_be_t2_str_list/2, xa_be_x64_t2_collect_ro_lbls/2, xa_be_x64_t2_rodata_scan/4, xa_be_x64_t2_fmt_rodata/2, xa_be_x64_tier2_dump_ev_tgt_data/4, xa_be_x64_tier2_dump_ev_tgt/3, xa_be_x64_tier2_dump_ev_data/3, xa_be_x64_tier2_dump_ev/2, xa_be_x64_lower_isa/8, xa_x64_media_leaf_ir/1, xa_x64_compile_media_leaf/2, xa_be_x64_sha1_hw_ir/3]).
+-export([xa_be_x64_leaf_int_fty_p/1, xa_be_x64_leaf_sig_ok_p/3, xa_be_x64_leaf_fix_regs/3, xa_be_x64_leaf_in_p/2, xa_be_x64_leaf_air_op_ok_p/1, xa_be_x64_leaf_add_defs/2, xa_be_x64_leaf_names/2, xa_be_x64_leaf_inst_rule/4, xa_be_x64_leaf_air_insts/5, xa_be_x64_leaf_bref_p/1, xa_be_x64_leaf_air_blks/5, xa_be_x64_leaf_zip_srcs/3, xa_be_x64_leaf_edge_srcs/3, xa_be_x64_leaf_bparam_rules/3, xa_be_x64_leaf_param_rules/3, xa_be_x64_leaf_fix_opnd_p/2, xa_be_x64_leaf_all_fix_p/2, xa_be_x64_leaf_fm_init/2, xa_be_x64_leaf_fm_sweep/3, xa_be_x64_leaf_fm_fix/3, xa_be_x64_leaf_all_val_p/1, xa_be_x64_leaf_air_ok_p/3, xa_be_x64_leaf_reg_ok_p/1, xa_be_x64_leaf_mins_ok_p/2, xa_be_x64_leaf_flags_use_p/1, xa_be_x64_leaf_all_flags/0, xa_be_x64_leaf_flags_def/1, xa_be_x64_leaf_minus/3, xa_be_x64_leaf_label_tails/2, xa_be_x64_leaf_flags_dead_p/4, xa_be_x64_leaf_reads_reg_p/2, xa_be_x64_leaf_any_reads_p/2, xa_be_x64_leaf_stack_chk_p/1, xa_be_x64_leaf_tag_chk_p/2, xa_be_x64_leaf_drop_reg/3, xa_be_x64_leaf_strip_head/5, xa_be_x64_leaf_strip_gs224/2, xa_be_x64_leaf_label_map/5, xa_be_x64_leaf_refs_p/2, xa_be_x64_leaf_split/4, xa_be_x64_leaf_blk_map/2, xa_be_x64_leaf_next_map/2, xa_be_x64_leaf_blk_succs/3, xa_be_x64_leaf_reach/5, xa_be_x64_leaf_ret_conv/1, xa_be_x64_leaf_emit_insts/5, xa_be_x64_leaf_emit_blks/5, xa_be_x64_leaf_ends_p/1, xa_be_x64_leaf_clone_ir/6, xa_be_x64_emit_export_c_tramp_leaf_err/6, xa_be_x64_emit_export_c_tramp_leaf/5, xa_be_x64_leaf_target_p/1, xa_be_x64_leaf_index/3, xa_be_x64_leaf_tramp_try/3, xa_be_x64_emit_export_c_tramps_loop/6, xa_be_x64_emit_export_c_tramps_td/7, xa_be_x64_leaf_st_clone/3, xa_be_x64_leaf_st_air/3, xa_be_x64_leaf_st_ir/1, xa_be_x64_leaf_st_loop_src/2, xa_be_x64_leaf_st_redef_fn/0, xa_be_x64_leaf_st_dup_blk_fn/0, xa_be_x64_leaf_st_loop/2, xa_be_x64_leaf_selftest/0, xa_be_x64_leaf_selftest_cases_m/4, xa_be_x64_leaf_selftest_cases_a/6, xa_be_x64_win64_life_wrap0/2, xa_be_x64_emit_tc_r15_lib_helpers/0, xa_be_x64_emit_lib_lifecycle_wrappers_td/2, xa_be_x64_emit_x64_c_main_td/3, xa_be_x64_resolve_cb_lbl/2, xa_be_x64_cb_norm_params/2, xa_be_x64_emit_callback_tramps_loop/4, xa_be_x64_emit_callback_tramps/3, xa_be_x64_v_binop_opc_16/2, xa_be_x64_v_fast_sqrt/7, xa_be_x64_emit_v_sqrt_mem/7, xa_be_x64_v_mem_form/6, xa_be_x64_v_mem_addr/7, xa_be_x64_ra_op_gpr/3, xa_be_x64_ra_op_xmm/3, xa_be_x64_wide_inst_bad_p/4, xa_be_x64_wide_bcast_bad_p/4, xa_be_x64_wide_mem_bad_p/4, xa_be_x64_wide_unlowered_p/3, xa_be_x64_wide_spill_loop/4, xa_be_x64_wide_unlowered_blks/6, xa_be_x64_wide_unlowered_insts/5, xa_be_x64_v_kind/2, xa_be_x64_v_ext_disp/1, xa_be_x64_v_mem_emit/5, xa_be_x64_v_addr/7, xa_be_x64_v_fast_i32_mul/5, xa_be_x64_v_fast_i32_minmax/6, xa_be_x64_v_fast_broadcast_16/7, xa_be_x64_simd_int_minmax/3, xa_be_x64_simd_flt_lane_opc/2, xa_be_x64_simd_flt_lane_binop/7, xa_be_x64_vsib_fold_fn/1, xa_be_x64_vsf_blks/7, xa_be_x64_vsf_cand/2, xa_be_x64_vsf_off_var/1, xa_be_x64_vsf_pick/7, xa_be_x64_vsf_keep/5, xa_be_x64_vsf_insts/5, xa_be_x64_tier2_max_insts/5, xa_be_x64_tier2_max_blks/5, xa_be_x64_tier2_out_bytes_tgt/2, xa_be_x64_tier2_out_bytes/1, xa_be_x64_ir_has_tier2_in_p/1, xa_be_x64_tier2_in_p_tgt/2, xa_be_x64_tier2_in_p/1, xa_be_x64_entry_split_v2/11, xa_be_x64_load_tier2_params/3, xa_be_x64_emit_entry_params_v2/8, xa_be_x64_split_call_args_lay/11, xa_be_x64_store_tier2_args/6, xa_be_x64_emit_abi_args_setup/11, xa_be_x64_emit_recv_raw_mv/5, xa_be_x64_lower_abi_call/10, xa_be_x64_raw_mv_fp_limit/1, xa_be_x64_mir_dump_root/0, xa_be_x64_t2_join/2, xa_be_x64_t2_fmt_layout/4, xa_be_x64_t2_scan_entry/5, xa_be_x64_t2_scan_calls/4, xa_be_t2_in_vid_map/4, xa_be_t2_op_vid/1, xa_be_t2_call_vid_map/4, xa_be_t2_collect_air_calls/5, xa_be_t2_collect_air_calls_i/5, xa_be_x64_t2_fmt_entry_rows/3, xa_be_x64_t2_fmt_call_slots/3, xa_be_x64_t2_fmt_calls/3, xa_be_t2_fmt_section/5, xa_be_t2_str_list/2, xa_be_x64_t2_collect_ro_lbls/2, xa_be_x64_t2_rodata_scan/4, xa_be_x64_t2_fmt_rodata/2, xa_be_x64_tier2_dump_ev_tgt_data/4, xa_be_x64_tier2_dump_ev_tgt/3, xa_be_x64_tier2_dump_ev_data/3, xa_be_x64_tier2_dump_ev/2, xa_be_x64_lower_isa/8, xa_x64_media_leaf_ir/1, xa_x64_compile_media_leaf/2, xa_be_x64_sha1_hw_ir/3, xa_be_x64_fpx_preconds/1, xa_be_x64_fpx_user_table/0, xa_be_x64_legalize_fpx/3, xa_be_x64_lower_fma_op/4, xa_be_x64_fpx_require/2, xa_be_x64_sdot_temp/1, xa_be_x64_emit_vsdot/8, xa_be_x64_mir_dump_rt_air/1]).
 
 %% Report whether an FFI scalar type is one the leaf entry tags in place: i64/int and u64/c-ptr after a 61-bit range
 %% check, i32/u32 always.
@@ -4753,6 +4753,853 @@ xa_be_x64_sha1_hw_ir(Lbl, LLp, LRet) ->
     ),
     lists:reverse(_Th3).
 
+%% Materialize the exact fallback as a normal ABI call, not an instruction-selection side effect.
+% local
+xa_be_x64_fpx_cold(Ins, Ds, Ptr, Raw, Ret) ->
+    Op = xa_air_inst_op(Ins),
+    Ty = xa_air_v_dst_type(al_car(Ds)),
+    Packed = xa_air_v_vec_type_p(Ty),
+    Nm = xa_air_fpx_soft_helper(
+        Op,
+        case al_truthy(Packed) of
+            true -> al_str(al_nth(1, Ty));
+            false -> al_str(Ty)
+        end,
+        case al_truthy(Packed) of
+            true -> al_nth(2, Ty);
+            false -> 1
+        end
+    ),
+    _Ok = case al_truthy(Nm) of
+        true -> true;
+        false -> error(("no x64 FP software helper for " ++ Op))
+    end,
+    case al_truthy(Packed) of
+        true -> xa_be_x64_fpx_scratch(Ins, Ds, Ptr, Raw, Ret, Nm);
+        false ->
+            [
+                xa_air_mk_inst(
+                    Ds,
+                    "call.rt",
+                    al_cons(['imm-sym', Nm], xa_air_inst_args(Ins)),
+                    nil,
+                    xa_air_inst_src(Ins),
+                    [["nogc", true]]
+                )
+            ]
+    end.
+
+%% Pass a dispatch-arm result to the original SSA destination, now a parameter of the join block.
+% local
+xa_be_x64_fpx_jump(Join, Value) ->
+    xa_air_mk_term("jump", [['blk-ref', Join, [[var, Value]]]], nil, nil).
+
+%% Append the guard and two arms, retaining the original block's entry identity and its handler/cold metadata. The
+%% guard reads `feature`'s cached flag right before its test, so no call separates them (byte-grounded guard dataflow).
+% local
+xa_be_x64_fpx_split(Ins, Marker, Fn, N, Blk, Rev, Out, Feature) ->
+    R = xa_be_x64_fpx_fresh("w13f_", N, Fn),
+    H = xa_be_x64_fpx_fresh("w13h_", al_cdr(R), Fn),
+    C = xa_be_x64_fpx_fresh("w13c_", al_cdr(H), Fn),
+    J = xa_be_x64_fpx_fresh("w13j_", al_cdr(C), Fn),
+    Hv = xa_be_x64_fpx_fresh("w13hv_", al_cdr(J), Fn),
+    Cv = xa_be_x64_fpx_fresh("w13cv_", al_cdr(Hv), Fn),
+    P = xa_be_x64_fpx_fresh("w13p_", al_cdr(Cv), Fn),
+    Raw = xa_be_x64_fpx_fresh("w13raw_", al_cdr(P), Fn),
+    G = xa_be_x64_fpx_fresh("w13g_", al_cdr(Raw), Fn),
+    Q = xa_be_x64_fpx_fresh("w13q_", al_cdr(G), Fn),
+    Qp = xa_be_x64_fpx_fresh("w13qp_", al_cdr(Q), Fn),
+    N1 = al_cdr(Qp),
+    Ds = xa_air_inst_dsts(Ins),
+    Ty = xa_air_v_dst_type(al_car(Ds)),
+    Ha = [[al_car(Hv), Ty]],
+    Ca = [[al_car(Cv), Ty]],
+    Src = xa_air_inst_src(Ins),
+    Attrs = xa_air_blk_attrs(Blk),
+    Test = xa_air_mk_inst([[al_car(R), "b1"]], "l.ne", [[var, al_car(G)], ['imm-i', 0]], nil, nil, nil),
+    Tm = xa_air_mk_term(
+        "br",
+        [[var, al_car(R)], ['blk-ref', al_car(H), nil], ['blk-ref', al_car(C), nil]],
+        Src,
+        nil
+    ),
+    Entry = xa_air_mk_blk(
+        -1,
+        xa_air_blk_name(Blk),
+        xa_air_blk_params(Blk),
+        xa_air_list_to_vec(lists:reverse([Test | al_cons(xa_be_x64_fpx_read(al_car(G), Feature), Rev)])),
+        Tm,
+        Attrs
+    ),
+    Hot = xa_air_mk_blk(
+        -1,
+        al_car(H),
+        nil,
+        al_vec([xa_air_mk_inst(Ha, xa_air_inst_op(Ins), xa_air_inst_args(Ins), nil, Src, [[Marker]])]),
+        xa_be_x64_fpx_jump(al_car(J), al_car(Hv)),
+        nil
+    ),
+    Cold = xa_air_mk_blk(
+        -1,
+        al_car(C),
+        nil,
+        xa_air_list_to_vec(xa_be_x64_fpx_cold(Ins, Ca, al_car(P), al_car(Raw), al_cons(al_car(Q), al_car(Qp)))),
+        xa_be_x64_fpx_jump(al_car(J), al_car(Cv)),
+        ["cold"]
+    ),
+    Join = xa_air_mk_blk(
+        -1,
+        al_car(J),
+        Ds,
+        nil,
+        xa_air_blk_term(Blk),
+        case al_truthy(xa_air_v_has_attr_p(Attrs, "cold")) of
+            true -> ["cold"];
+            false -> nil
+        end
+    ),
+    al_vec([Join, N1, [Cold | [Hot | al_cons(Entry, Out)]]]).
+
+%% Scalarize sub-128-bit FP vectors, exposing each fused lane to legalization: `(vec n lane-insts stores)`, reversed.
+% local
+xa_be_x64_fpx_lanes(Ins, Fn, Lane, Ety, Nb, P, N, Rev, Stores) ->
+    case (al_wrap((Lane * Nb)) >= xa_be_x64_fpx_width(Ins)) of
+        true -> al_vec([N, Rev, Stores]);
+        false ->
+            A = xa_be_x64_fpx_fresh("w13a_", N, Fn),
+            B = xa_be_x64_fpx_fresh("w13b_", al_cdr(A), Fn),
+            C = xa_be_x64_fpx_fresh("w13d_", al_cdr(B), Fn),
+            R = xa_be_x64_fpx_fresh("w13r_", al_cdr(C), Fn),
+            Args = xa_air_inst_args(Ins),
+            Ty = ['imm-type', Ety],
+            Idx = ['imm-i', Lane],
+            Ia = xa_air_mk_inst([[al_car(A), Ety]], "v.extract", [Ty, al_car(Args), Idx], nil, nil, nil),
+            Ib = xa_air_mk_inst([[al_car(B), Ety]], "v.extract", [Ty, al_nth(1, Args), Idx], nil, nil, nil),
+            Ic = xa_air_mk_inst([[al_car(C), Ety]], "v.extract", [Ty, al_nth(2, Args), Idx], nil, nil, nil),
+            Rv = [var, al_car(R)],
+            F = xa_air_mk_inst(
+                [[al_car(R), Ety]],
+                "l.fma",
+                [[var, al_car(A)], [var, al_car(B)], [var, al_car(C)]],
+                nil,
+                xa_air_inst_src(Ins),
+                nil
+            ),
+            S = xa_air_mk_inst(nil, "l.store", [Ty, P, ['imm-i', al_wrap((Lane * Nb))], Rv], nil, nil, nil),
+            xa_be_x64_fpx_lanes(
+                Ins,
+                Fn,
+                al_wrap((Lane + 1)),
+                Ety,
+                Nb,
+                P,
+                al_cdr(R),
+                [F | [Ic | [Ib | al_cons(Ia, Rev)]]],
+                al_cons(S, Stores)
+            )
+    end.
+
+%% Reserve a new stack slot per scalarized vector so the final reload can recover the original vector result. The slot
+%% is taken after every lane is fused, so its address never lives across a lane's software fallback call.
+% local
+xa_be_x64_fpx_scalarize(Ins, Fn, N) ->
+    Ds = xa_air_inst_dsts(Ins),
+    Ty = xa_air_v_dst_type(al_car(Ds)),
+    Ety = al_str(al_nth(1, Ty)),
+    P = xa_be_x64_fpx_fresh("w13p_", N, Fn),
+    V = [var, al_car(P)],
+    Alloc = xa_air_mk_inst([[al_car(P), "ptr"]], "l.alloca", [['imm-i', 16]], nil, nil, nil),
+    R = xa_be_x64_fpx_lanes(
+        Ins,
+        Fn,
+        0,
+        Ety,
+        case (Ety =:= "f32") of
+            true -> 4;
+            false -> 8
+        end,
+        V,
+        al_cdr(P),
+        nil,
+        nil
+    ),
+    Ld = xa_air_mk_inst(Ds, "v.load", [['imm-type', Ty], V, ['imm-i', 0]], nil, nil, nil),
+    al_cons(al_at(R, 0), xa_append_fast(
+    lists:reverse(al_at(R, 1)),
+    al_cons(Alloc, xa_append_fast(lists:reverse(al_at(R, 2)), [Ld]))
+)).
+
+%% Consume one original block's instructions, splicing in cold calls and SSA joins as necessary.
+% local
+xa_be_x64_fpx_rewrite(Is, Fn, Blk, Flags, N, Rev, Out) ->
+    case (Is =:= nil orelse Is =:= []) of
+        true ->
+            al_vec([
+                N,
+                al_cons(xa_air_mk_blk(
+                    -1,
+                    xa_air_blk_name(Blk),
+                    xa_air_blk_params(Blk),
+                    xa_air_list_to_vec(lists:reverse(Rev)),
+                    xa_air_blk_term(Blk),
+                    xa_air_blk_attrs(Blk)
+                ), Out)
+            ]);
+        false ->
+            Ins = al_car(Is),
+            Op = xa_air_inst_op(Ins),
+            W = xa_be_x64_fpx_width(Ins),
+            Marker = xa_be_x64_fpx_marker(Op, W),
+            case al_truthy(Marker) of
+                true -> R = xa_be_x64_fpx_split(
+                    Ins,
+                    Marker,
+                    Fn,
+                    N,
+                    Blk,
+                    Rev,
+                    Out,
+                    al_at(Flags, case (Marker =:= "f16c") of
+                        true -> 1;
+                        false -> 0
+                    end)
+                ),
+                xa_be_x64_fpx_rewrite(al_cdr(Is), Fn, al_at(R, 0), Flags, al_at(R, 1), nil, al_at(R, 2));
+                false -> case ((W > 0) andalso (W < 16)) of
+                    true -> R_1 = xa_be_x64_fpx_scalarize(Ins, Fn, N),
+                    xa_be_x64_fpx_rewrite(
+                        xa_append_fast(al_cdr(R_1), al_cdr(Is)),
+                        Fn,
+                        Blk,
+                        Flags,
+                        al_car(R_1),
+                        Rev,
+                        Out
+                    );
+                    false -> case ((W > 0) andalso (not (W =:= 32))) of
+                        true -> error("x64 FP FMA vector width is not representable");
+                        false -> xa_be_x64_fpx_rewrite(al_cdr(Is), Fn, Blk, Flags, N, al_cons(Ins, Rev), Out)
+                    end
+                end
+            end
+    end.
+
+%% Cache definitions needed to recognize both direct CPU queries and compares with a folded offset-zero load.
+% local
+xa_be_x64_fpx_defs(Bs, B, I, Defs, Mask) ->
+    case (B >= xa_air_v_nblks(Bs)) of
+        true -> al_cons(Defs, Mask);
+        false ->
+            Is = xa_air_blk_insts(xa_air_v_blk_at(Bs, B)),
+            case (I >= xa_air_v_ninsts(Is)) of
+                true -> xa_be_x64_fpx_defs(Bs, al_wrap((B + 1)), 0, Defs, Mask);
+                false ->
+                    In = xa_air_v_inst_at(Is, I),
+                    Op = xa_air_inst_op(In),
+                    W = xa_be_x64_fpx_width(In),
+                    Marker = xa_be_x64_fpx_marker(Op, W),
+                    D = case ((Op =:= "l.ne") orelse (Op =:= "l.eq") orelse (Op =:= "l.cpu.has")) of
+                        true -> xa_sb_put(xa_air_v_dst_name(al_car(xa_air_inst_dsts(In))), In, Defs);
+                        false -> Defs
+                    end,
+                    Bit = case (Marker =:= "f16c") of
+                        true -> 2;
+                        false -> case (al_truthy(Marker) orelse ((W > 0) andalso (W < 16))) of
+                            true -> 1;
+                            false -> case ((Op =:= "l.cpu.has") andalso al_truthy(xa_be_x64_cpu_has_flag_p(xa_air_inst_args(In)))) of
+                                true -> 4;
+                                false -> 0
+                            end
+                        end
+                    end,
+                    xa_be_x64_fpx_defs(Bs, B, al_wrap((I + 1)), D, (Mask bor (Bit band (Mask bor 7))))
+            end
+    end.
+
+%% Is this SSA operand the result of the canonical AVX2/FMA flag read?
+% local
+xa_be_x64_fpx_avx_read_p(A, Defs) ->
+    V = xa_be_x64_fpx_var(A),
+    case (V =:= nil orelse V =:= []) of
+        true -> nil;
+        false ->
+            In = xa_sb_get_val(V, Defs),
+            case al_truthy(In) of
+                true ->
+                    case (xa_air_inst_op(In) =:= "l.cpu.has") of
+                        true ->
+                            begin
+                                F = xa_air_v_op_arg1(al_car(xa_air_inst_args(In))),
+                                (is_list(F) andalso (string:lowercase(F) =:= "avx2-fma"))
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end
+    end.
+
+%% Return the proven edge's position in a branch, allowing either operand order in the zero comparison.
+% local
+xa_be_x64_fpx_guard_edge(Tm, Defs) ->
+    A = xa_air_term_args(Tm),
+    V = xa_be_x64_fpx_var(al_car(A)),
+    case ((V =:= nil orelse V =:= []) orelse (not (xa_air_term_op(Tm) =:= "br"))) of
+        true -> nil;
+        false ->
+            In = xa_sb_get_val(V, Defs),
+            Op = case al_truthy(In) of
+                true -> xa_air_inst_op(In);
+                false -> nil
+            end,
+            As = case al_truthy(In) of
+                true -> xa_air_inst_args(In);
+                false -> nil
+            end,
+            case al_truthy(xa_be_x64_fpx_avx_read_p(al_car(A), Defs)) of
+                true -> 1;
+                false -> case (((Op =:= "l.eq") orelse (Op =:= "l.ne")) andalso
+                    (((al_car(As) =:= ['imm-i', 0]) andalso al_truthy(xa_be_x64_fpx_avx_read_p(al_nth(1, As), Defs))) orelse
+                        ((al_nth(1, As) =:= ['imm-i', 0]) andalso al_truthy(xa_be_x64_fpx_avx_read_p(al_car(As), Defs))))) of
+                    true -> case (Op =:= "l.ne") of
+                        true -> 1;
+                        false -> 2
+                    end;
+                    false -> nil
+                end
+            end
+    end.
+
+%% Compute reachability after removing feature-true edges. Handler entries are independent conservative roots.
+% local
+xa_be_x64_fpx_unproven(Wl, Seen, Bs, Bi, Defs) ->
+    case (Wl =:= nil orelse Wl =:= []) of
+        true -> Seen;
+        false ->
+            B = al_car(Wl),
+            case al_truthy(xa_sb_get_val(B, Seen)) of
+                true -> xa_be_x64_fpx_unproven(al_cdr(Wl), Seen, Bs, Bi, Defs);
+                false ->
+                    Blk = xa_air_v_blk_at(Bs, B),
+                    Tm = xa_air_blk_term(Blk),
+                    Edge = xa_be_x64_fpx_guard_edge(Tm, Defs),
+                    Succ = case al_truthy(Edge) of
+                        true ->
+                            R = al_nth(al_wrap((3 - Edge)), xa_air_term_args(Tm)),
+                            K = xa_sb_get_val(xa_air_v_op_arg1(R), Bi),
+                            Is = xa_air_blk_insts(Blk),
+                            Old = case (K =:= nil orelse K =:= []) of
+                                true -> nil;
+                                false -> [K]
+                            end,
+                            xa_air_opt_blk_succs_insts(
+                                Is,
+                                0,
+                                xa_air_v_ninsts(Is),
+                                Bi,
+                                Old,
+                                nil,
+                                case al_truthy(Old) of
+                                    true -> 1;
+                                    false -> 0
+                                end
+                            );
+                        false -> xa_air_opt_blk_succs(Blk, Bi)
+                    end,
+                    xa_be_x64_fpx_unproven(xa_append_fast(Succ, al_cdr(Wl)), xa_sb_put(B, true, Seen), Bs, Bi, Defs)
+            end
+    end.
+
+%% Seed all exceptional entries, even if their only normal predecessor holds a proof.
+% local
+xa_be_x64_fpx_entries(Bs, B, Rev) ->
+    case (B >= xa_air_v_nblks(Bs)) of
+        true -> Rev;
+        false ->
+            xa_be_x64_fpx_entries(
+                Bs,
+                al_wrap((B + 1)),
+                case al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(Bs, B)), "handler")) of
+                    true -> al_cons(B, Rev);
+                    false -> Rev
+                end
+            )
+    end.
+
+%% Record potential address references, independent of guard dominance.
+% local
+xa_be_x64_fpx_symbol_refs(A, Rev) ->
+    case (A =:= nil orelse A =:= []) of
+        true -> Rev;
+        false ->
+            O = al_car(A),
+            Tag = xa_air_v_op_tag(O),
+            case ((Tag =:= 'imm-sym') orelse (Tag =:= 'imm-data')) of
+                true -> xa_be_x64_fpx_symbol_refs(al_cdr(A), al_cons(xa_air_v_op_arg1(O), Rev));
+                false -> case (Tag =:= 'blk-ref') of
+                    true -> xa_be_x64_fpx_symbol_refs(xa_append_fast(xa_air_v_op_arg2(O), al_cdr(A)), Rev);
+                    false -> case (Tag =:= 'sw-arm') of
+                        true -> xa_be_x64_fpx_symbol_refs(al_cons(xa_air_v_op_arg2(O), al_cdr(A)), Rev);
+                        false -> xa_be_x64_fpx_symbol_refs(al_cdr(A), Rev)
+                    end
+                end
+            end
+    end.
+
+%% Collect seeds, unproven direct calls, and forbidden address references from one program point.
+% local
+xa_be_x64_fpx_summary_op(Op, A, Ins, Unproven, Runtime, R) ->
+    Rt = ((Op =:= "call.rt") orelse (Op =:= "tailcall.rt")),
+    Direct = case Rt of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            ((Op =:= "call") orelse
+                (Op =:= "call.u") orelse
+                (Op =:= "tailcall") orelse
+                (Op =:= "tailcall.u"))
+    end,
+    Target = case al_truthy(Direct) of
+        true -> xa_air_v_callee_name(A);
+        false -> nil
+    end,
+    Seed = case al_truthy(Unproven) of
+        true ->
+            case al_truthy(Ins) of true -> (xa_be_x64_fpx_width(Ins) =:= 32); false -> nil end;
+        false -> nil
+    end,
+    Cl = case al_truthy(Unproven) of
+        true ->
+            case (al_truthy(Rt) orelse al_truthy(Runtime)) of true -> Target; false -> nil end;
+        false -> nil
+    end,
+    Refs = xa_be_x64_fpx_symbol_refs(
+        case al_truthy(Target) of
+            true -> al_cdr(A);
+            false -> A
+        end,
+        al_at(R, 2)
+    ),
+    case (al_truthy(Seed) orelse al_truthy(Cl) orelse (not (Refs =:= al_at(R, 2)))) of
+        true ->
+            al_vec([
+                case al_at(R, 0) of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> Seed end,
+                case al_truthy(Cl) of
+                    true -> al_cons(Target, al_at(R, 1));
+                    false -> al_at(R, 1)
+                end,
+                Refs
+            ]);
+        false -> R
+    end.
+
+%% Build the precondition summary without trusting labels, routine suffixes or already attached fpre attributes.
+% local
+xa_be_x64_fpx_summary_walk(Bs, B, I, Unproven, Reachable, Runtime, R) ->
+    case (B >= xa_air_v_nblks(Bs)) of
+        true -> R;
+        false ->
+            Blk = xa_air_v_blk_at(Bs, B),
+            Is = xa_air_blk_insts(Blk),
+            U = case (Reachable =:= nil orelse Reachable =:= []) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case xa_sb_get_val(B, Unproven) of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            (not al_truthy(xa_sb_get_val(B, Reachable)))
+                    end
+            end,
+            case (I >= xa_air_v_ninsts(Is)) of
+                true ->
+                    Tm = xa_air_blk_term(Blk),
+                    xa_be_x64_fpx_summary_walk(
+                        Bs,
+                        al_wrap((B + 1)),
+                        0,
+                        Unproven,
+                        Reachable,
+                        Runtime,
+                        xa_be_x64_fpx_summary_op(xa_air_term_op(Tm), xa_air_term_args(Tm), nil, U, Runtime, R)
+                    );
+                false ->
+                    In = xa_air_v_inst_at(Is, I),
+                    xa_be_x64_fpx_summary_walk(
+                        Bs,
+                        B,
+                        al_wrap((I + 1)),
+                        Unproven,
+                        Reachable,
+                        Runtime,
+                        xa_be_x64_fpx_summary_op(xa_air_inst_op(In), xa_air_inst_args(In), In, U, Runtime, R)
+                    )
+            end
+    end.
+
+%% Derive a conservative feature requirement even for dead code, which is still selected and may be emitted.
+% local
+xa_be_x64_fpx_summary(Fn, Info, Runtime) ->
+    Bs = xa_air_fn_blocks(Fn),
+    Initial = al_vec([nil, nil, nil]),
+    case ((al_cdr(Info) band 4) =:= 0) of
+        true -> xa_be_x64_fpx_summary_walk(Bs, 0, 0, nil, nil, Runtime, Initial);
+        false ->
+            Bi = xa_air_fn_blkidx(Fn),
+            Entries = xa_be_x64_fpx_entries(Bs, 0, [0]),
+            Reachable = xa_be_x64_fpx_unproven(Entries, #{}, Bs, Bi, nil),
+            U = xa_be_x64_fpx_unproven(Entries, #{}, Bs, Bi, al_car(Info)),
+            xa_be_x64_fpx_summary_walk(Bs, 0, 0, U, Reachable, Runtime, Initial)
+    end.
+
+%% Summarize all internal runtime bodies before computing the backwards closure of unguarded calls.
+% local
+xa_be_x64_fpx_summaries(Fns, Rev) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> Rev;
+        false ->
+            Orig = al_car(Fns),
+            Fn = xa_be_x64_fpx_fold(Orig),
+            Info = xa_be_x64_fpx_defs(xa_air_fn_blocks(Fn), 0, 0, nil, 0),
+            xa_be_x64_fpx_summaries(
+                al_cdr(Fns),
+                al_cons(al_cons(Orig, xa_be_x64_fpx_summary(Fn, Info, true)), Rev)
+            )
+    end.
+
+%% Find a referenced member of the current closure, or nil.
+% local
+xa_be_x64_fpx_member(Xs, Members) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_sb_get_val(al_car(Xs), Members)) of
+            true -> al_car(Xs);
+            false -> xa_be_x64_fpx_member(al_cdr(Xs), Members)
+        end
+    end.
+
+%% One monotone pass adds direct FMA seeds and callers whose unproven paths already reach a seed.
+% local
+xa_be_x64_fpx_grow(Rows, P) ->
+    case (Rows =:= nil orelse Rows =:= []) of
+        true -> P;
+        false ->
+            R = al_cdr(al_car(Rows)),
+            Nm = xa_air_fn_name(al_car(al_car(Rows))),
+            xa_be_x64_fpx_grow(
+                al_cdr(Rows),
+                case (al_truthy(al_at(R, 0)) orelse al_truthy(xa_be_x64_fpx_member(al_at(R, 1), P))) of
+                    true -> xa_sb_put(Nm, true, P);
+                    false -> P
+                end
+            )
+    end.
+
+%% Finish the closure; an address use or alternate/external entry invalidates a computed precondition.
+% local
+xa_be_x64_fpx_close(Rows, P) ->
+    Next = xa_be_x64_fpx_grow(Rows, P),
+    case (al_len(P) =:= al_len(Next)) of
+        true -> Next;
+        false -> xa_be_x64_fpx_close(Rows, Next)
+    end.
+
+%% Refuse any address reference to a restricted entry, including pointers held in runtime data.
+% local
+xa_be_x64_fpx_data_check(Tree, P, Stk) ->
+    case (is_list(Tree) andalso Tree =/= []) of
+        true -> xa_be_x64_fpx_data_check(al_car(Tree), P, al_cons(al_cdr(Tree), Stk));
+        false -> case ((is_list(Tree) orelse is_atom(Tree)) andalso al_truthy(xa_sb_get_val(al_str(Tree), P))) of
+            true -> error(("address taken for restricted x64 runtime entry: " ++ al_str(Tree)));
+            false -> case (Stk =:= nil orelse Stk =:= []) of
+                true -> true;
+                false -> xa_be_x64_fpx_data_check(al_car(Stk), P, al_cdr(Stk))
+            end
+        end
+    end.
+
+%% Public entry families are ineligible for a caller-only proof, even if not currently referenced by a wrapper.
+% local
+xa_be_x64_fpx_private_label_p(Nm) ->
+    case is_list(Nm) of
+        true ->
+            case al_truthy(string_eq_at(Nm, 0, "rt_")) of
+                true ->
+                    (not (al_truthy(string_eq_at(Nm, 0, "rt_b_")) orelse
+    al_truthy(string_eq_at(Nm, 0, "rt_fbip_")) orelse
+    al_truthy(string_eq_at(Nm, 0, "rt_lib_")) orelse
+    al_truthy(string_eq_at(Nm, 0, "rt_clo_"))));
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Delay whole-runtime lookup for user functions that cannot reference any eligible internal label.
+% local
+xa_be_x64_fpx_any_private_p(Xs) ->
+    case (is_list(Xs) andalso Xs =/= []) of
+        true ->
+            case xa_be_x64_fpx_private_label_p(al_car(Xs)) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_be_x64_fpx_any_private_p(al_cdr(Xs))
+            end;
+        false -> nil
+    end.
+
+%% Check alternate entry aliases and all references that could bypass the proven direct-call closure.
+% local
+xa_be_x64_fpx_check_rows(Rows, P) ->
+    case (Rows =:= nil orelse Rows =:= []) of
+        true -> true;
+        false ->
+            Fn = al_car(al_car(Rows)),
+            R = al_cdr(al_car(Rows)),
+            Attrs = xa_air_fn_attrs(Fn),
+            Nm = xa_air_fn_name(Fn),
+            Bad = xa_be_x64_fpx_member(al_at(R, 2), P),
+            case (al_truthy(Bad) orelse
+                (al_truthy(xa_sb_get_val(Nm, P)) andalso
+                    (al_truthy(xa_air_v_has_attr_p(Attrs, "entry")) orelse
+                        al_truthy(xa_air_v_has_attr_p(Attrs, "export")) orelse
+                        al_truthy(xa_air_v_has_attr_p(Attrs, "export-c")) orelse
+                        (not al_truthy(xa_be_x64_fpx_private_label_p(Nm)))))) of
+                true ->
+                    error(("external or address-taken restricted x64 runtime entry: " ++ case al_truthy(Bad) of
+    true -> Bad;
+    false -> Nm
+end));
+                false -> xa_be_x64_fpx_check_rows(al_cdr(Rows), P)
+            end
+    end.
+
+%% Compute allowed internal preconditions once over the complete lowered runtime, never one template at a time.
+xa_be_x64_fpx_preconds(RtMod) ->
+    Rows = xa_be_x64_fpx_summaries(xa_air_mod_funcs(RtMod), nil),
+    P = xa_be_x64_fpx_close(Rows, #{}),
+    Root = xa_be_x64_fpx_member(
+        xa_append_fast(xa_air_rt_shake_core_roots(), xa_air_rt_compact_lib_core_roots()),
+        P
+    ),
+    _R = case al_truthy(Root) of
+        true -> error(("unguarded x64 runtime root: " ++ Root));
+        false -> xa_be_x64_fpx_check_rows(Rows, P)
+    end,
+    _D = xa_be_x64_fpx_data_check(xa_air_mod_data(RtMod), P, nil),
+    P.
+
+%% Rebuild split blocks in original order; `flags` names the feature each dispatch kind reads at its own guard.
+% local
+xa_be_x64_fpx_rewrite_blocks(Bs, B, Fn, Flags, N, Rev) ->
+    case (B >= xa_air_v_nblks(Bs)) of
+        true -> xa_air_list_to_vec(lists:reverse(Rev));
+        false ->
+            Blk = xa_air_v_blk_at(Bs, B),
+            Is = xa_air_blk_insts(Blk),
+            R = xa_be_x64_fpx_rewrite(xa_be_x64_vec_to_list(Is), Fn, Blk, Flags, N, nil, Rev),
+            xa_be_x64_fpx_rewrite_blocks(Bs, al_wrap((B + 1)), Fn, Flags, al_at(R, 0), al_at(R, 1))
+    end.
+
+%% Generate a canonical RIP read, in an internal selector shared with the folded runtime reads.
+% local
+xa_be_x64_fpx_read(Dst, Feature) ->
+    xa_air_mk_inst([[Dst, "i64"]], "l.cpu.has", [['imm-sym', Feature]], nil, nil, nil).
+
+%% Reuse the checked whole-runtime result embedded in generated shards; a template-free build derives it live.
+xa_be_x64_fpx_user_table() ->
+    P = xa_air_m4b_tmpl_fpre_only(xa_air_m4b_tmpl_texts(), #{}),
+    case (al_len(P) =:= 0) of
+        true -> xa_air_rt_fpre_table();
+        false -> P
+    end.
+
+%% Legalize final x86 AIR before MIR. Only trusted runtime compilation can inherit a computed precondition.
+xa_be_x64_legalize_fpx(Orig, P, Runtime) ->
+    Fn = xa_be_x64_fpx_fold(Orig),
+    Bs = xa_air_fn_blocks(Fn),
+    D = xa_be_x64_fpx_defs(Bs, 0, 0, nil, 0),
+    Mask = (al_cdr(D) band 3),
+    R = xa_be_x64_fpx_summary(Fn, D, Runtime),
+    Nm = xa_air_fn_name(Fn),
+    Fp = case (al_truthy(P) orelse al_truthy(Runtime)) of
+        true -> P;
+        false -> case (al_truthy(xa_be_x64_fpx_any_private_p(al_at(R, 1))) orelse
+            al_truthy(xa_be_x64_fpx_any_private_p(al_at(R, 2)))) of
+            true -> xa_be_x64_fpx_user_table();
+            false -> nil
+        end
+    end,
+    Own = case al_truthy(Runtime) of
+        true ->
+            case al_truthy(Fp) of true -> xa_sb_get_val(Nm, Fp); false -> nil end;
+        false -> nil
+    end,
+    Bad = case al_truthy(Fp) of true -> xa_be_x64_fpx_member(al_at(R, 2), Fp); false -> nil end,
+    Need = case al_at(R, 0) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case al_truthy(Fp) of true -> xa_be_x64_fpx_member(al_at(R, 1), Fp); false -> nil end
+    end,
+    _Check = case (al_truthy(Bad) orelse (al_truthy(Need) andalso (not al_truthy(Own)))) of
+        true -> error(("unproven x64 FP feature in " ++ Nm));
+        false -> true
+    end,
+    Marked = case al_truthy(Own) of
+        true ->
+            xa_air_mk_fn(
+                Nm,
+                xa_air_fn_params(Fn),
+                xa_air_fn_rets(Fn),
+                xa_air_fn_effects(Fn),
+                xa_air_fn_caps(Fn),
+                Bs,
+                xa_air_fn_valtbl(Fn),
+                xa_air_fn_valord(Fn),
+                xa_air_fn_blkidx(Fn),
+                al_cons(["fpre", "avx2-fma"], xa_air_fn_attrs(Fn))
+            );
+        false -> Fn
+    end,
+    case (Mask =:= 0) of
+        true -> Marked;
+        false ->
+            xa_air_opt_rebuild_fn(
+                Marked,
+                xa_be_x64_fpx_rewrite_blocks(Bs, 0, Fn, al_vec(["avx2-fma", "f16c"]), 1, nil)
+            )
+    end.
+
+%% Lower a scalar `l.fma` / `l.fmsub` instruction `ins` (the lower-blk-insts fast path), with the block codegen
+%% context `ctx` (data map, loc map, vmap, frame), onto codegen state `st`.
+xa_be_x64_lower_fma_op(Ins, Opstr, Ctx, St) ->
+    Args = xa_air_inst_args(Ins),
+    D0 = al_car(xa_air_inst_dsts(Ins)),
+    D0Xloc = xa_be_x64_vreg_loc(xa_air_v_dst_name(D0), al_at(Ctx, 2), al_at(Ctx, 3), al_at(Ctx, 4)),
+    xa_be_x64_fpx_require(Ins, "fma3"),
+    xa_be_x64_emit_hw_fma_ex(
+        nil,
+        (Opstr =:= "l.fmsub"),
+        al_str(xa_air_v_dst_type(D0)),
+        D0Xloc,
+        al_car(Args),
+        al_nth(1, Args),
+        al_nth(2, Args),
+        al_at(Ctx, 2),
+        al_at(Ctx, 3),
+        al_at(Ctx, 4),
+        al_at(Ctx, 1),
+        St
+    ).
+
+%% Fail closed if a native op reaches isel without the backend's dispatch marker.
+xa_be_x64_fpx_require(Ins, Marker) ->
+    case al_truthy(xa_air_v_has_attr_p(xa_air_inst_attrs(Ins), Marker)) of
+        true -> true;
+        false -> error(("unlegalized x64 FP operation: " ++ xa_air_inst_op(Ins)))
+    end.
+
+%% Widen a half of the signed-byte inputs in SSE2, then sum adjacent pairs as wrapping i32 lanes.
+% local
+xa_be_x64_sdot_i8_half(Unpack, A, B, St) ->
+    _Th1 = St,
+    _Th2 = xa_be_x64_emit([Unpack, A, A], _Th1),
+    _Th3 = xa_be_x64_emit([Unpack, B, B], _Th2),
+    _Th4 = xa_be_x64_emit([220, A, 8], _Th3),
+    _Th5 = xa_be_x64_emit([220, B, 8], _Th4),
+    xa_be_x64_emit([217, A, B], _Th5).
+
+%% Regroup four signed-byte products per output lane using two cross-register shuffles.
+% local
+xa_be_x64_sdot_i8(A, B, HiA, HiB, St) ->
+    _Th1 = St,
+    _Th2 = xa_be_x64_emit([152, HiA, A], _Th1),
+    _Th3 = xa_be_x64_emit([152, HiB, B], _Th2),
+    _Th4 = xa_be_x64_sdot_i8_half(218, A, B, _Th3),
+    _Th5 = xa_be_x64_sdot_i8_half(219, HiA, HiB, _Th4),
+    _Th6 = xa_be_x64_emit([152, B, A], _Th5),
+    _Th7 = xa_be_x64_emit([221, B, HiA, 136], _Th6),
+    _Th8 = xa_be_x64_emit([221, A, HiA, 221], _Th7),
+    xa_be_x64_emit([154, A, B], _Th8).
+
+%% Preserve the low 128 bits of borrowed registers; legacy SSE instructions preserve their high halves.
+% local
+xa_be_x64_sdot_save(Xs, Off, StoreP, St) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> St;
+        false ->
+            xa_be_x64_sdot_save(
+                al_cdr(Xs),
+                al_wrap((Off + 16)),
+                StoreP,
+                xa_be_x64_emit(
+                    case al_truthy(StoreP) of
+                        true -> [98, 4, Off, al_car(Xs)];
+                        false -> [97, al_car(Xs), 4, Off]
+                    end,
+                    St
+                )
+            )
+    end.
+
+%% Four dot temporaries may need to avoid four live XMM locations, so use a wider pool than ordinary isel. Public:
+%% the FP16 narrowing in src/xa_be_x64_isel_b.aln shares it, and a per-module (XAO) build links the two modules.
+xa_be_x64_sdot_temp(Avoid) ->
+    xa_be_x64_pick_temp_loop([15, 14, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], Avoid).
+
+%% Lower a signed dot without clobbering a live input, even when the destination aliases the accumulator.
+xa_be_x64_emit_vsdot(Dst, Args, Valtbl, Lm, Vm, Fr, Dm, St) ->
+    Acc = al_car(Args),
+    A = al_nth(1, Args),
+    B = al_nth(2, Args),
+    I8P = (al_nth(0, xa_be_x64_vec_info(xa_air_v_op_type(A, Valtbl))) =:= "i8"),
+    Avoid = [
+        xa_be_x64_op_xmm_id(Dst),
+        xa_be_x64_v_op_xid(Acc, Lm, Vm, Fr),
+        xa_be_x64_v_op_xid(A, Lm, Vm, Fr),
+        xa_be_x64_v_op_xid(B, Lm, Vm, Fr)
+    ],
+    Ra = xa_be_x64_sdot_temp(Avoid),
+    Rb = xa_be_x64_sdot_temp(al_cons(Ra, Avoid)),
+    Ha = case al_truthy(I8P) of
+        true -> xa_be_x64_sdot_temp([Rb | al_cons(Ra, Avoid)]);
+        false -> nil
+    end,
+    Hb = case al_truthy(I8P) of
+        true -> xa_be_x64_sdot_temp([Ha | [Rb | al_cons(Ra, Avoid)]]);
+        false -> nil
+    end,
+    Temps = case al_truthy(I8P) of
+        true -> [Ra, Rb, Ha, Hb];
+        false -> [Ra, Rb]
+    end,
+    Nb = case al_truthy(I8P) of
+        true -> 64;
+        false -> 32
+    end,
+    S0 = begin
+        _Th1 = St,
+        _Th2 = xa_be_x64_emit([12, 4, Nb], _Th1),
+        _Th3 = xa_be_x64_sdot_save(Temps, 0, true, _Th2),
+        _Th4 = xa_be_x64_load_op_xmm(A, Ra, Lm, Vm, Fr, Dm, _Th3),
+        xa_be_x64_load_op_xmm(B, Rb, Lm, Vm, Fr, Dm, _Th4)
+    end,
+    S1 = case al_truthy(I8P) of
+        true -> xa_be_x64_sdot_i8(Ra, Rb, Ha, Hb, S0);
+        false -> xa_be_x64_emit([217, Ra, Rb], S0)
+    end,
+    _Th1_1 = S1,
+    _Th2_1 = xa_be_x64_load_op_xmm(Acc, Rb, Lm, Vm, Fr, Dm, _Th1_1),
+    _Th3_1 = xa_be_x64_emit([154, Ra, Rb], _Th2_1),
+    _Th4_1 = xa_be_x64_store_xmm(Dst, Ra, Fr, _Th3_1),
+    _Th5 = xa_be_x64_sdot_save(Temps, 0, nil, _Th4_1),
+    xa_be_x64_emit([11, 4, Nb], _Th5).
+
+%% Text of `(rt-air-v1 ...)` appended to an x86-64 MIR dump, or "" for dump-only mode without a linked image.
+xa_be_x64_mir_dump_rt_air(Lmod) ->
+    case ((is_tuple(Lmod) andalso element(1, Lmod) =:= al_vec) andalso
+        (al_len(Lmod) > 0) andalso
+        (al_at(Lmod, 0) =:= 'rt-air-ctx')) of
+        true -> xa_m4b_build_rt_air_v1(Lmod);
+        false -> ""
+    end.
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
@@ -4777,6 +5624,8 @@ al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_vec(Xs) -> {al_vec, Xs}.
 
 al_at(nil, _) -> nil;
 al_at({al_vec, L}, I) ->
