@@ -3,7 +3,9 @@
 ;; 1) private defmacro alongside cross-unit sibling module imports,
 ;; 2) per-unit prelude slicing, builtin-override invalidation, and narrow .xme cache keys on a 52-unit manifest,
 ;; 3) multi-unit alien --file --strict-types/--no-typecheck --xao-cache without _bundle concatenation (plus claiming-generic fallback),
-;; 4) multi-module alien --acr -O2/--acr-coop --strict-types --xao-cache with actor spawn, loopback TCP, and private macro.
+;; 4) multi-module alien --acr -O2/--acr-coop --strict-types --xao-cache with actor spawn, loopback TCP, and private macro,
+;; 5) stdlib crypto_p256 and crypto_field25519 cross-unit private-macro pure helpers under --acr -O2 --strict-types --xao-cache,
+;; 6) mutual tail recursion and switch jump-table arms tail-calling a private sibling under --acr -O1 and --acr -O2 --xao-cache.
 
 ;; True when needle occurs anywhere inside hay.
 (def- xl-has ((hay str) (needle str)) -> bool
@@ -221,6 +223,34 @@
          (r3 (xl-run-expect (list "./build/alien" "--acr" "-O2" "--strict-types" "--xao-cache" c "--lib-dir" "lib" "--file" p2 "--bin" (cat d "/c2.elf") "--run" "main") "99")))
     (and r1 r2 r3)))
 
+;; Exercise mutual tail recursion (including jump-table switch arms tail-calling a private sibling helper)
+;; under both --acr -O1 --xao-cache and --acr -O2 --xao-cache.
+(def- xl-check-acr-mutual-tail ((root str)) -> bool (!io !fs !exec)
+  (let* ((d (cat root "/mut"))
+         (c (cat root "/cmut"))
+         (_m1 (xl-mkpriv d))
+         (_m2 (xl-mkpriv c))
+         (pm (cat d "/m_mut.aln"))
+         (pe (cat d "/main.aln"))
+         (_wm (write-file pm
+                (cat "(module m_mut\n"
+                     "  (export a sw)\n"
+                     "  (def b ((n i64)) -> i64 (if (<= n 0) 0 (a (- n 1))))\n"
+                     "  (def a ((n i64)) -> i64 (if (<= n 0) 1 (b (- n 1))))\n"
+                     "  (def sw ((n i64)) -> i64\n"
+                     "    (case n\n"
+                     "      ((0) 10)\n"
+                     "      ((1) 20)\n"
+                     "      ((2) (b (- n 1)))\n"
+                     "      ((3) 30)\n"
+                     "      ((4) (b (- n 2)))\n"
+                     "      ((5) 50)\n"
+                     "      (else 99))))\n")))
+         (_we (write-file pe "(import m_mut :as m)\n(def main () -> i64 (+ (* (m/a 10) 100) (+ (* (m/sw 4) 10) (m/sw 2))))\n"))
+         (r1 (xl-run-expect (list "./build/alien" "--acr" "-O1" "--strict-types" "--xao-cache" c "--file" pe "--bin" (cat d "/o1.elf") "--run" "main") "101"))
+         (r2 (xl-run-expect (list "./build/alien" "--acr" "-O2" "--strict-types" "--xao-cache" c "--file" pe "--bin" (cat d "/o2.elf") "--run" "main") "101")))
+    (and r1 r2)))
+
 ;; Run all XAO linker and --xao-cache live regression checks in an isolated temp directory.
 (def main () -> (list bool) (!io !fs !exec)
   (let* ((root (cat "/tmp/alien_xao_fast_acr_" (str (sys-time-ns))))
@@ -229,5 +259,6 @@
          (p1 (xl-check-perf1 root))
          (g3 (xl-check-gap3 root))
          (cr (xl-check-crypto-xao root))
+         (mt (xl-check-acr-mutual-tail root))
          (_rm (sys-exec (list "/bin/rm" "-rf" root) "")))
-    (list b12 p1 g3 cr)))
+    (list b12 p1 g3 cr mt)))
