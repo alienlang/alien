@@ -198,12 +198,19 @@ static uint64_t capstone_test_id(const char *name) {
     if (!strcmp(name, "neg1")) return 101;
     if (!strcmp(name, "neg2")) return 102;
     if (!strcmp(name, "neg3")) return 103;
+    if (!strcmp(name, "neg3b_lock")) return 132;
+    if (!strcmp(name, "neg3c")) return 133;
     if (!strcmp(name, "neg4")) return 104;
     if (!strcmp(name, "neg5")) return 105;
     if (!strcmp(name, "neg6")) return 106;
     if (!strcmp(name, "neg7")) return 107;
     if (!strcmp(name, "neg7d")) return 174;
+    if (!strcmp(name, "neg7d_ipc")) return 175;
+    if (!strcmp(name, "neg7d_mc")) return 176;
     if (!strcmp(name, "neg8")) return 108;
+    if (!strcmp(name, "neg8_blk")) return 181;
+    if (!strcmp(name, "neg8_stale")) return 182;
+    if (!strcmp(name, "neg8_stall")) return 183;
     if (!strcmp(name, "neg9")) return 109;
     uint64_t h = 14695981039346656037ull;
     for (const char *p = name; *p; ++p) h = (h ^ (uint8_t)*p) * 1099511628211ull;
@@ -576,9 +583,9 @@ static void *blk_thread(void *arg) {
             pthread_mutex_unlock(&blk.dev.lock);
 
             if (opt.blk_delay_ms > 0) usleep((useconds_t)opt.blk_delay_ms * 1000);
-            if (opt.capstone && opt.inject_blk_stall_ms > 0 && !atomic_exchange(&stall_injected, 1))
+            if (opt.capstone && req.sector >= 8208ull && opt.inject_blk_stall_ms > 0 && !atomic_exchange(&stall_injected, 1))
                 usleep((useconds_t)opt.inject_blk_stall_ms * 1000);
-            if (opt.capstone && opt.inject_stale_blk_worker && !atomic_exchange(&stale_worker_injected, 1)) {
+            if (opt.capstone && req.sector >= 8208ull && opt.inject_stale_blk_worker && !atomic_exchange(&stale_worker_injected, 1)) {
                 uint64_t t0 = now_ns();
                 while (!atomic_load(&vm.stop) && now_ns() - t0 < 500000000ull) {
                     pthread_mutex_lock(&blk.dev.lock);
