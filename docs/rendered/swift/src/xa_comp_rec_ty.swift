@@ -764,14 +764,14 @@ func xaGtrecJoin(_ d1: Any?, _ d2: Any?, _ dyn: Any?, _ strictP: Any?) -> Any? {
     if (xaGtrecTermP(d1) != nil && xaGtrecTermP(d2) != nil) {
         return xaGtrecJoinRr(d1, d2, dyn, strictP)
     } else if xaGtrecNegClaimP(xaGtrecFFields(xaGtrecFlat((xaGtrecTermP(d1) != nil ? d1 : d2), dyn.0)), dyn.0) != nil {
-        return (xaGtypMkOr([d1, d2]), dyn)
+        return (xaGtypMkOrIn([d1, d2], dyn.0), dyn)
     } else if (d1 == "map" || d2 == "map") {
         return ("map", dyn)
     } else if ((pairp(d1) && (d1.0 == "g" || d1.0 == "m") && nth(1, d1) == "map") ||
         (pairp(d2) && (d2.0 == "g" || d2.0 == "m") && nth(1, d2) == "map")) {
         return ("map", dyn)
     } else if (xaGtypOrP(d1) != nil || xaGtypOrP(d2) != nil) {
-        return (xaGtypMkOr([d1, d2]), dyn)
+        return (xaGtypMkOrIn([d1, d2], dyn.0), dyn)
     } else {
         return (nil, dyn)
     }
@@ -994,7 +994,9 @@ func xaGtrecOpGetOr(_ fv: Any?, _ kt: Any?, _ dt: Any?, _ state: Any?, _ dyn: An
         let f = xaGtrecField(fs, k)
         let ft = nth(2, f)
         let fit = (dd == "nil" ? dyn : xaGtrecFits(dt, ft, dyn))
-        if (fit == nil && xaGtrecFRigidP(fv) == nil && (xaGtypEffCastBadP(ft, dyn.0)) == nil) {
+        if ((nth(1, f)) == nil && xaGtypJaWashP(dt, ft, dyn.0) != nil) {
+            return xaGtypJoin2Strict(xaGtrecReadType(f), dt, dyn, nil)
+        } else if (fit == nil && xaGtrecFRigidP(fv) == nil && (xaGtypEffCastBadP(ft, dyn.0)) == nil) {
             return xaGtypJoin2Strict(xaGtrecReadType(f), dt, dyn, nil)
         } else if fit == nil {
             return xaGtrecErr(

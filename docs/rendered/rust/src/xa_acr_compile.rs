@@ -2228,6 +2228,20 @@ fn xa_acr_lib_gate_routines() -> Val {
             vec![
                 sym("store-rel"),
                 sym("i64"),
+                vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tc_eff_cap"]],
+                0,
+                1024
+            ],
+            vec![
+                sym("store-rel"),
+                sym("i64"),
+                vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_glane_any"]],
+                0,
+                0
+            ],
+            vec![
+                sym("store-rel"),
+                sym("i64"),
                 vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_nur_grown"]],
                 0,
                 0

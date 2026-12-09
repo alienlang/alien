@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 145 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 146 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -62,20 +62,24 @@ const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 
  */
 export function xaGtypJoinEval(t1: unknown, t2: unknown, kstk: unknown, dyn: unknown, n: unknown, strictP: unknown): unknown {
   const n1 = (n + 1n);
-  const _c = xaGtypSizeChk(n1, (4n * xaGtypSizeLim()));
+  const _c = xaGtypSizeChkIn(n1, (4n * xaGtypSizeLim()), head(dyn));
   const subst = head(dyn);
-  const d1 = xaGtypDeref(t1, subst);
-  const d2 = xaGtypDeref(t2, subst);
+  const d1 = xaGtypDerefRaw(t1, subst);
+  const d2 = xaGtypDerefRaw(t2, subst);
   if (al_equal(d1, "__err__")) {
     return xaGtypJoinCont(d2, kstk, dyn, n1, strictP);
   } else if (al_equal(d2, "__err__")) {
     return xaGtypJoinCont(d1, kstk, dyn, n1, strictP);
-  } else if (((d1 === null) && pairp(d2) && al_equal(head(d2), "eff"))) {
+  } else if ((((d1 === null) || al_truthy(xaGtypEaP(d1))) && pairp(d2) && al_equal(head(d2), "eff"))) {
     return xaGtypJoinCont(d2, kstk, dyn, n1, strictP);
-  } else if (((d2 === null) && pairp(d1) && al_equal(head(d1), "eff"))) {
+  } else if ((((d2 === null) || al_truthy(xaGtypEaP(d2))) && pairp(d1) && al_equal(head(d1), "eff"))) {
     return xaGtypJoinCont(d1, kstk, dyn, n1, strictP);
+  } else if ((al_truthy(xaGtypEaP(d1)) || al_truthy(xaGtypEaP(d2)))) {
+    return xaGtypJoinCont(xaGtypJoinEa(d1, d2, subst), kstk, dyn, n1, strictP);
   } else if (((d1 === null) || (d2 === null))) {
     return xaGtypJoinCont(xaGtypJoinAnyClaim(d1, d2, subst), kstk, dyn, n1, strictP);
+  } else if ((al_truthy(xaGtypJaP(d1)) || al_truthy(xaGtypJaP(d2)))) {
+    return xaGtypJoinCont(xaGtypJoinJa(d1, d2, subst), kstk, dyn, n1, strictP);
   } else if (al_equal(d1, "nil")) {
     return xaGtypJoinCont(xaGtypJoinKeepNeg(xaGtypJoinNilWith(d2, strictP), d1, d2, subst), kstk, dyn, n1, strictP);
   } else if (al_equal(d2, "nil")) {
@@ -95,16 +99,16 @@ export function xaGtypJoinEval(t1: unknown, t2: unknown, kstk: unknown, dyn: unk
     } else if ((pairp(a1) && al_equal(xaListLen(a1), xaListLen(a2)))) {
       return xaGtypJoinEval(head(a1), head(a2), cons([3n, null, tail(a1), tail(a2), expl], kstk), dyn, n1, strictP);
     } else {
-      return xaGtypJoinCont(null, kstk, dyn, n1, strictP);
+      return xaGtypJoinCont(xaGtypJoinKeepNeg(null, d1, d2, subst), kstk, dyn, n1, strictP);
     }
   } else if (((pairp(d1) && al_equal(head(d1), "values")) || (pairp(d2) && al_equal(head(d2), "values")))) {
-    return xaGtypJoinCont(null, kstk, dyn, n1, strictP);
+    return xaGtypJoinCont(xaGtypJoinKeepNeg(null, d1, d2, subst), kstk, dyn, n1, strictP);
   } else if (((pairp(d1) && al_equal(head(d1), "uv")) || (pairp(d2) && al_equal(head(d2), "uv")))) {
     const ur = xaGtypUnifyOne(d1, d2, dyn);
     if (al_truthy(head(ur))) {
       return xaGtypJoinCont(xaGtypResolveEval(d1, head(tail(ur)), null), kstk, tail(ur), n1, strictP);
     } else {
-      return xaGtypJoinCont(null, kstk, dyn, n1, strictP);
+      return xaGtypJoinCont(xaGtypJoinKeepNeg(null, d1, d2, subst), kstk, dyn, n1, strictP);
     }
   } else if ((al_truthy(xaGtrecTermP(d1)) || al_truthy(xaGtrecTermP(d2)))) {
     const jr = xaGtrecJoin(d1, d2, dyn, strictP);
@@ -124,7 +128,7 @@ export function xaGtypJoinEval(t1: unknown, t2: unknown, kstk: unknown, dyn: unk
   } else if ((stringp(d1) && stringp(d2))) {
     return xaGtypJoinCont(xaGtypJoinKeepNeg(xaGtypJoinStrs(d1, d2), d1, d2, subst), kstk, dyn, n1, strictP);
   } else if ((pairp(d1) && pairp(d2) && al_equal(head(d1), "tp") && al_equal(head(d2), "tp"))) {
-    return xaGtypJoinCont(xaGtypJoinTpTp(d1, d2, subst), kstk, dyn, n1, strictP);
+    return xaGtypJoinCont(xaGtypJoinKeepNeg(xaGtypJoinTpTp(d1, d2, subst), d1, d2, subst), kstk, dyn, n1, strictP);
   } else if (((xaGtypSubstStrictP(subst) === null) &&
     ((al_truthy(xaGtypVecTpP(d1)) && al_truthy(xaGtypVecAnyP(d2, subst))) ||
       (al_truthy(xaGtypVecTpP(d2)) && al_truthy(xaGtypVecAnyP(d1, subst)))))) {
@@ -134,7 +138,7 @@ export function xaGtypJoinEval(t1: unknown, t2: unknown, kstk: unknown, dyn: unk
   } else if ((al_truthy(xaGtypTpScalarRefP(xaGtypTpRefKind(d2))) && al_equal(xaGtypTpRefKind(d2), d1))) {
     return xaGtypJoinCont(d1, kstk, dyn, n1, strictP);
   } else if (al_truthy(xaGtypPidSplitP(d1, d2, subst))) {
-    return xaGtypJoinCont(xaGtypMkOr([d1, d2]), kstk, dyn, n1, strictP);
+    return xaGtypJoinCont(xaGtypMkOrIn([d1, d2], subst), kstk, dyn, n1, strictP);
   } else if ((pairp(d1) &&
     pairp(d2) &&
     (al_equal(head(d1), "g") || al_equal(head(d1), "m")) &&
@@ -194,14 +198,14 @@ export function xaGtypJoinEval(t1: unknown, t2: unknown, kstk: unknown, dyn: unk
     pairp(d1) &&
     (al_equal(head(d1), "g") || al_equal(head(d1), "m")) &&
     al_truthy(xaGtypGradualCompatP(d1, d2)))) {
-    return xaGtypJoinCont((al_truthy(xaGtypEffEraseBadP(d1, subst)) ? xaGtypMkOr([d1, xaGtypNormBase(d2)]) : (((!(strictP === null)) &&
+    return xaGtypJoinCont((al_truthy(xaGtypEffEraseBadP(d1, subst)) ? xaGtypMkOrIn([d1, xaGtypNormBase(d2)], subst) : (((!(strictP === null)) &&
       al_eq(xaGtypInvMode(nth(1n, d1)), sym("strict")) &&
       (xaGtypClaimBotP([d1], subst) === null)) ? d1 : xaGtypJoinKeepNeg(xaGtypNormBase(d2), d1, d2, subst))), kstk, dyn, n1, strictP);
   } else if ((stringp(d1) &&
     pairp(d2) &&
     (al_equal(head(d2), "g") || al_equal(head(d2), "m")) &&
     al_truthy(xaGtypGradualCompatP(d2, d1)))) {
-    return xaGtypJoinCont((al_truthy(xaGtypEffEraseBadP(d2, subst)) ? xaGtypMkOr([xaGtypNormBase(d1), d2]) : (((!(strictP === null)) &&
+    return xaGtypJoinCont((al_truthy(xaGtypEffEraseBadP(d2, subst)) ? xaGtypMkOrIn([xaGtypNormBase(d1), d2], subst) : (((!(strictP === null)) &&
       al_eq(xaGtypInvMode(nth(1n, d2)), sym("strict")) &&
       (xaGtypClaimBotP([d2], subst) === null)) ? d2 : xaGtypJoinKeepNeg(xaGtypNormBase(d1), d1, d2, subst))), kstk, dyn, n1, strictP);
   } else if ((stringp(d2) && pairp(d1) && al_equal(head(d1), "h") && al_truthy(xaGtypHetCompatStrP(d1, d2)))) {
@@ -267,7 +271,7 @@ function xaGtypJoinStrs(d1: unknown, d2: unknown): unknown {
 function xaGtypJoinTpTp(d1: unknown, d2: unknown, subst: unknown): unknown {
   if ((!(al_equal(nth(1n, d1), nth(1n, d2))))) {
     if (al_truthy(xaGtypSubstStrictP(subst))) {
-      return xaGtypMkOr([xaGtypStripVecTp(d1), xaGtypStripVecTp(d2)]);
+      return xaGtypMkOrIn([xaGtypStripVecTp(d1), xaGtypStripVecTp(d2)], subst);
     } else {
       return null;
     }
@@ -284,28 +288,32 @@ function xaGtypJoinTpTp(d1: unknown, d2: unknown, subst: unknown): unknown {
  */
 // local
 function xaGtypJoinEvalFallback(d1: unknown, d2: unknown, subst: unknown, dyn: unknown, strictP: unknown): unknown {
-  const ur = xaGtypUnifyOne(d1, d2, dyn);
-  if (al_truthy(head(ur))) {
-    return cons(xaGtypBotKeep(d1, d2, head(tail(ur))), tail(ur));
+  if (al_truthy(xaGtypJaWashP(d1, d2, subst))) {
+    return cons(null, dyn);
   } else {
-    const ur2 = xaGtypUnifyOne(d2, d1, dyn);
-    if (al_truthy(head(ur2))) {
-      return cons(xaGtypBotKeep(d2, d1, head(tail(ur2))), tail(ur2));
+    const ur = xaGtypUnifyOne(d1, d2, dyn);
+    if (al_truthy(head(ur))) {
+      return cons(xaGtypBotKeep(d1, d2, head(tail(ur))), tail(ur));
     } else {
-      return cons(
-        (
-          ((al_truthy(strictP) &&
-              (al_truthy(xaGtypTypeHasTypedPidP(d1, subst)) || al_truthy(xaGtypTypeHasTypedPidP(d2, subst)))) ||
-            (al_truthy(xaGtypSubstStrictP(subst)) &&
-              (al_truthy(xaGtypTpClosedJoinP(d1)) ||
-                al_truthy(xaGtypTpClosedJoinP(d2)) ||
-                (al_truthy(xaGtypTypeHasTpP(d1, subst)) && al_truthy(xaGtypTypeHasBarePidP(d2, subst))) ||
-                (al_truthy(xaGtypTypeHasTpP(d2, subst)) && al_truthy(xaGtypTypeHasBarePidP(d1, subst))))))
-            ? xaGtypMkOr([xaGtypStripVecTp(d1), xaGtypStripVecTp(d2)])
-            : null
-        ),
-        dyn
-      );
+      const ur2 = xaGtypUnifyOne(d2, d1, dyn);
+      if (al_truthy(head(ur2))) {
+        return cons(xaGtypBotKeep(d2, d1, head(tail(ur2))), tail(ur2));
+      } else {
+        return cons(
+          (
+            ((al_truthy(strictP) &&
+                (al_truthy(xaGtypTypeHasTypedPidP(d1, subst)) || al_truthy(xaGtypTypeHasTypedPidP(d2, subst)))) ||
+              (al_truthy(xaGtypSubstStrictP(subst)) &&
+                (al_truthy(xaGtypTpClosedJoinP(d1)) ||
+                  al_truthy(xaGtypTpClosedJoinP(d2)) ||
+                  (al_truthy(xaGtypTypeHasTpP(d1, subst)) && al_truthy(xaGtypTypeHasBarePidP(d2, subst))) ||
+                  (al_truthy(xaGtypTypeHasTpP(d2, subst)) && al_truthy(xaGtypTypeHasBarePidP(d1, subst))))))
+              ? xaGtypMkOrIn([xaGtypStripVecTp(d1), xaGtypStripVecTp(d2)], subst)
+              : null
+          ),
+          dyn
+        );
+      }
     }
   }
 }
@@ -321,7 +329,7 @@ export function xaGtypJoinHetKeep(h: unknown, r: unknown, subst: unknown): unkno
   } else if (al_equal(nth(1n, h), "list")) {
     return xaGtypMkH("list", null, xaGtypHetOwnObl(h, subst));
   } else {
-    return xaGtypMkOr([h, r]);
+    return xaGtypMkOrIn([h, r], subst);
   }
 }
 
@@ -661,7 +669,9 @@ export function xaGtypBuiltinHeadP(hs: unknown, env: unknown, state: unknown): u
  * `map`), or `nil` when the member's runtime kind is not statically known (rigid type parameters, unification variables).
  */
 export function xaGtypMemberKind(m: unknown): unknown {
-  if (stringp(m)) {
+  if (al_equal(m, "__unk__")) {
+    return null;
+  } else if (stringp(m)) {
     if (al_truthy(xaTypIsStructP(m))) {
       return "struct";
     } else if (al_truthy(xaSymLitP(m))) {
@@ -843,9 +853,8 @@ export function xaGtypSpMemberMustP(base: unknown, m: unknown): unknown {
 /**
  * Tests whether a union member could be the struct/ADT named `base`: an exact match (a newtype over `base`
  * included, read through its erased base), an unknown runtime kind, or (for a BOXED struct only) an anonymous
- * vector-shaped member. A boxed struct is a tagged vector, so a `(vec ...)` / `(tuple ...)` member can carry the same
- * length and tag slot and must survive the true-branch partition; an unboxed raw all-`i64` / all-`f64` struct is told
- * apart precisely at runtime and keeps the sharper narrowing.
+ * vector-shaped member. A boxed struct is a tagged vector, so a `(vec ...)` / `(tuple ...)` or `"__unk__"` member can
+ * carry the same length and tag slot and must survive the true-branch partition.
  */
 export function xaGtypSpMemberMayP(base: unknown, m: unknown, boxed: unknown, st0: unknown): unknown {
   const k = xaGtypMemberKindSt(m, st0);
@@ -874,12 +883,16 @@ export function xaGtypStructBoxedP(base: unknown, st0: unknown): unknown {
   }
 }
 
-/** True-branch partition of a union under a `<Struct>-p` / `<Data>-p` predicate. */
+/**
+ * True-branch partition of a union under a `<Struct>-p` / `<Data>-p` predicate. On an unboxed raw struct, which no
+ * plain vector can spoof, an opaque `"__unk__"` member becomes the struct itself: the test proves its value is one,
+ * but not that it is a value of a newtype member over the struct, so it must not merge into one.
+ */
 export function xaGtypOrFilterSpMay(base: unknown, ms: unknown, boxed: unknown, st0: unknown, acc: unknown): unknown {
   if ((ms === null)) {
     return reverse(acc);
   } else {
-    return xaGtypOrFilterSpMay(base, tail(ms), boxed, st0, (al_truthy(xaGtypSpMemberMayP(base, head(ms), boxed, st0)) ? cons(head(ms), acc) : acc));
+    return xaGtypOrFilterSpMay(base, tail(ms), boxed, st0, (((boxed === null) && al_equal(head(ms), "__unk__")) ? cons(("struct:" + base), acc) : (al_truthy(xaGtypSpMemberMayP(base, head(ms), boxed, st0)) ? cons(head(ms), acc) : acc)));
   }
 }
 
@@ -925,9 +938,17 @@ export function xaGtypNarrowOrSp(base: unknown, ms: unknown, isopt: unknown, tru
  */
 export function xaGtypNarrowStructType(base: unknown, cur: unknown, truth: unknown, strict: unknown, boxed: unknown, subst: unknown, st0: unknown): unknown {
   const isopt = (pairp(cur) && al_equal(head(cur), "?"));
-  const inner = (al_truthy(isopt) ? nth(1n, cur) : cur);
+  const inner0 = (al_truthy(isopt) ? nth(1n, cur) : cur);
+  const inner = (al_truthy(xaGtypEaP(inner0)) ? null : inner0);
   if (al_truthy(xaGtypOrP(inner))) {
     return xaGtypNarrowOrSp(base, nth(1n, inner), isopt, truth, boxed, st0);
+  } else if (al_truthy(xaGtypJaP(inner))) {
+    if ((al_truthy(xaGtypNomClaimP(("struct:" + base), subst)) ||
+      al_truthy(xaGtypNomNegclaimP(("struct:" + base), subst)))) {
+      return null;
+    } else {
+      return xaGtypNarrowStructType(base, null, truth, strict, boxed, subst, st0);
+    }
   } else if ((pairp(inner) && al_equal(head(inner), "u"))) {
     const ms = xaGtypUMembers([inner], null);
     if (al_truthy(xaGtypUUnkMemberP(ms))) {
@@ -1091,11 +1112,14 @@ export function xaGtypNarrowNtPred(bn: unknown, inner: unknown, isopt: unknown, 
  */
 export function xaGtypNarrowPredType(bn: unknown, cur: unknown, truth: unknown, st0: unknown): unknown {
   const isopt = (pairp(cur) && al_equal(head(cur), "?"));
-  const inner = (al_truthy(isopt) ? nth(1n, cur) : cur);
+  const inner0 = (al_truthy(isopt) ? nth(1n, cur) : cur);
+  const inner = (al_truthy(xaGtypEaP(inner0)) ? null : inner0);
   if ((xaGtypNarrowPredBnP(bn) === null)) {
     return null;
   } else if (al_truthy(xaGtypOrP(inner))) {
     return xaGtypNarrowOrPred(bn, nth(1n, inner), isopt, truth, st0);
+  } else if (al_truthy(xaGtypJaP(inner))) {
+    return xaGtypNarrowJaPred(bn, inner, isopt, truth, st0);
   } else if ((pairp(inner) && al_equal(head(inner), "u"))) {
     return xaGtypNarrowUPred(bn, inner, isopt, truth, st0);
   } else if (al_truthy(xaMtyNtMemberP(inner, st0))) {
@@ -1256,6 +1280,8 @@ export function xaGtypNarrowPredType(bn: unknown, cur: unknown, truth: unknown, 
     if ((al_equal(inner, "pvec") ||
       (pairp(inner) && al_equal(head(inner), "g") && al_equal(nth(1n, inner), "pvec")))) {
       return cons(true, inner);
+    } else if ((inner0 === null)) {
+      return null;
     } else {
       return cons(true, "pvec");
     }
@@ -1266,6 +1292,8 @@ export function xaGtypNarrowPredType(bn: unknown, cur: unknown, truth: unknown, 
         (al_equal(head(inner), "g") || al_equal(head(inner), "m")) &&
         al_equal(nth(1n, inner), "map")))) {
       return cons(true, inner);
+    } else if ((inner0 === null)) {
+      return null;
     } else {
       return cons(true, "map");
     }
@@ -1276,12 +1304,16 @@ export function xaGtypNarrowPredType(bn: unknown, cur: unknown, truth: unknown, 
         (al_equal(head(inner), "g") || al_equal(head(inner), "h")) &&
         (al_equal(nth(1n, inner), "pair") || al_equal(nth(1n, inner), "list"))))) {
       return cons(true, inner);
+    } else if ((inner0 === null)) {
+      return null;
     } else {
       return cons(true, "pair");
     }
   } else if (al_equal(bn, "functionp")) {
     if ((al_equal(inner, "fn") || (pairp(inner) && al_equal(head(inner), "fn")))) {
       return cons(true, inner);
+    } else if ((inner0 === null)) {
+      return null;
     } else {
       return cons(true, "fn");
     }
@@ -1289,6 +1321,8 @@ export function xaGtypNarrowPredType(bn: unknown, cur: unknown, truth: unknown, 
     if ((al_equal(inner, "future") ||
       (pairp(inner) && al_equal(head(inner), "g") && al_equal(nth(1n, inner), "future")))) {
       return cons(true, inner);
+    } else if ((inner0 === null)) {
+      return null;
     } else {
       return cons(true, "future");
     }
@@ -1301,6 +1335,8 @@ export function xaGtypNarrowPredType(bn: unknown, cur: unknown, truth: unknown, 
         al_equal(head(inner), "g") &&
         (!(al_truthy(xaStrIn(nth(1n, inner), "list", "pair", "map", "future", "pid"))))))) {
       return cons(true, inner);
+    } else if ((inner0 === null)) {
+      return null;
     } else {
       return cons(true, "vec");
     }
@@ -1615,7 +1651,7 @@ export function xaGtypNarrowEnvLoop(stk: unknown, env: unknown, state: unknown, 
             if ((hit === null)) {
               return xaGtypNarrowEnvLoop(rem, env, state, dyn);
             } else {
-              const cur = xaGtypDeref(tail(hit), head(dyn));
+              const cur = xaGtypDerefRaw(tail(hit), head(dyn));
               const isStdPvecp = (
                 al_equal(rhn, "pvecp") &&
                 (
@@ -1688,7 +1724,7 @@ export function xaGtypNarrowEnvLoop(stk: unknown, env: unknown, state: unknown, 
               if ((hit === null)) {
                 return xaGtypNarrowEnvLoop(rem, env, state, dyn);
               } else {
-                const cur = xaGtypDeref(tail(hit), head(dyn));
+                const cur = xaGtypDerefRaw(tail(hit), head(dyn));
                 const sres = xaGtypNarrowStructType(base, cur, truth, null, null, head(dyn), al_vec_ref(state, 3n));
                 if ((sres === null)) {
                   return xaGtypNarrowEnvLoop(rem, env, state, dyn);
@@ -2180,19 +2216,32 @@ export function xaGtypIsVecLikeP(t0: unknown): unknown {
  */
 export function xaGtypJoinListLoop(xs: unknown, acc: unknown, hasany: unknown, dyn: unknown, strictP: unknown): unknown {
   if ((xs === null)) {
-    return cons((al_truthy(hasany) ? null : acc), dyn);
+    return cons((al_eq(hasany, sym("ea")) ? ["ea"] : (al_truthy(hasany) ? null : acc)), dyn);
   } else {
     const subst = head(dyn);
-    const d1 = xaSymWidenDeep(xaGtypStripVecTp(xaGtypDeref(acc, subst)));
-    const d2 = xaSymWidenDeep(xaGtypStripVecTp(xaGtypDeref(head(xs), subst)));
+    const d1 = xaSymWidenDeep(xaGtypStripVecTp(xaGtypDerefRaw(acc, subst)));
+    const d2 = xaSymWidenDeep(xaGtypStripVecTp(xaGtypDerefRaw(head(xs), subst)));
     if (al_equal(d2, "__err__")) {
       return xaGtypJoinListLoop(tail(xs), d1, hasany, dyn, strictP);
     } else if (al_equal(d1, "__err__")) {
       return xaGtypJoinListLoop(tail(xs), d2, hasany, dyn, strictP);
+    } else if (al_truthy(xaGtypEaP(d2))) {
+      return xaGtypJoinListLoop(tail(xs), d1, sym("ea"), dyn, strictP);
+    } else if (al_truthy(xaGtypEaP(d1))) {
+      return xaGtypJoinListLoop(tail(xs), d2, sym("ea"), dyn, strictP);
     } else if ((d2 === null)) {
-      return xaGtypJoinListLoop(tail(xs), d1, true, dyn, strictP);
+      return xaGtypJoinListLoop(tail(xs), d1, (al_eq(hasany, sym("ea")) ? sym("ea") : true), dyn, strictP);
     } else if ((d1 === null)) {
-      return xaGtypJoinListLoop(tail(xs), d2, true, dyn, strictP);
+      return xaGtypJoinListLoop(tail(xs), d2, (al_eq(hasany, sym("ea")) ? sym("ea") : true), dyn, strictP);
+    } else if (al_truthy(xaGtypJaWashP(d1, d2, subst))) {
+      const jr = xaGtypJoin2Strict(d1, d2, dyn, strictP);
+      if (((head(jr) === null) || al_truthy(xaGtypJaP(head(jr))))) {
+        return cons("__het__", tail(jr));
+      } else {
+        return xaGtypJoinListLoop(tail(xs), head(jr), hasany, tail(jr), strictP);
+      }
+    } else if ((al_truthy(xaGtypJaP(d1)) || al_truthy(xaGtypJaP(d2)))) {
+      return xaGtypJoinListLoop(tail(xs), xaGtypMkJa([d1, d2]), hasany, dyn, strictP);
     } else if ((al_equal(d1, "nil") && al_equal(d2, "nil"))) {
       return xaGtypJoinListLoop(tail(xs), "nil", hasany, dyn, strictP);
     } else if (al_equal(d1, "nil")) {
@@ -2201,7 +2250,7 @@ export function xaGtypJoinListLoop(xs: unknown, acc: unknown, hasany: unknown, d
       return xaGtypJoinListLoop(tail(xs), xaGtypMkOptK(d1, true), hasany, dyn, strictP);
     } else if ((((pairp(d1) && al_equal(head(d1), "uv")) || (pairp(d2) && al_equal(head(d2), "uv"))) &&
       (!(al_equal(d1, d2))))) {
-      return xaGtypJoinListLoop(tail(xs), d1, true, dyn, strictP);
+      return xaGtypJoinListLoop(tail(xs), d1, (al_eq(hasany, sym("ea")) ? sym("ea") : true), dyn, strictP);
     } else if ((al_truthy(strictP) && al_truthy(xaGtypPidGradualPairP(d1, d2)))) {
       return xaGtypJoinListLoop(tail(xs), xaGtypPidStrictJoin(d1, d2), hasany, dyn, strictP);
     } else {
@@ -2218,7 +2267,9 @@ export function xaGtypJoinListLoop(xs: unknown, acc: unknown, hasany: unknown, d
           al_truthy(xaGtypTypeHasTypedPidP(d1, subst)) &&
           al_truthy(xaGtypTypeHasTypedPidP(d2, subst)))) {
           const jr = xaGtypJoinEval(d1, d2, null, dyn, 0n, true);
-          if (((!(head(jr) === null)) && al_truthy(xaGtypTypeHasTypedPidP(head(jr), head(tail(jr)))))) {
+          if (((!(head(jr) === null)) &&
+            (!al_truthy(xaGtypJaP(head(jr)))) &&
+            al_truthy(xaGtypTypeHasTypedPidP(head(jr), head(tail(jr)))))) {
             return xaGtypJoinListLoop(tail(xs), head(jr), hasany, tail(jr), strictP);
           } else if ((al_truthy(xaGtypIsListLikeP(d1)) && al_truthy(xaGtypIsListLikeP(d2)))) {
             return xaGtypJoinListLoop(tail(xs), "list", hasany, dyn, strictP);
@@ -2232,7 +2283,7 @@ export function xaGtypJoinListLoop(xs: unknown, acc: unknown, hasany: unknown, d
         } else if ((al_truthy(xaGtypIsVecLikeP(d1)) && al_truthy(xaGtypIsVecLikeP(d2)))) {
           return xaGtypJoinListLoop(tail(xs), "vec", hasany, dyn, strictP);
         } else if ((al_truthy(xaGtypTypedPidsP(d1)) && al_truthy(xaGtypTypedPidsP(d2)))) {
-          return xaGtypJoinListLoop(tail(xs), xaGtypMkOr([d1, d2]), hasany, dyn, strictP);
+          return xaGtypJoinListLoop(tail(xs), xaGtypMkOrIn([d1, d2], subst), hasany, dyn, strictP);
         } else {
           return cons("__het__", dyn);
         }
@@ -2275,9 +2326,8 @@ export function xaGtypJoinList(xs: unknown, dyn: unknown, strictP: unknown): unk
   if ((xs === null)) {
     return cons(null, dyn);
   } else {
-    const d0 = xaSymWidenDeep(xaGtypStripVecTp(xaGtypDeref(head(xs), head(dyn))));
-    const hasany = al_bool((d0 === null));
-    return xaGtypJoinListKeepNeg(xs, xaGtypJoinListLoop(tail(xs), d0, hasany, dyn, strictP));
+    const d0 = xaSymWidenDeep(xaGtypStripVecTp(xaGtypDerefRaw(head(xs), head(dyn))));
+    return xaGtypJoinListKeepNeg(xs, xaGtypJoinListLoop(tail(xs), d0, (al_truthy(xaGtypEaP(d0)) ? sym("ea") : ((d0 === null) ? true : null)), dyn, strictP));
   }
 }
 
@@ -2559,7 +2609,8 @@ export function xaGtypEvalVec(hn: unknown, args_orig: unknown, arg_vals: unknown
 
 /**
  * Returns the element type (`"i64"` or `"f64"`) for `at`/`vec-ref` on primitive indexable types
- * (`str`, `slice`, and packed typed vectors), or `nil` otherwise.
+ * (`str`, `slice`, and packed typed vectors), `("ja" slots)` for dynamic reads of heterogeneous vector literals,
+ * or `nil` otherwise.
  */
 export function xaGtypEvalVecrefPrim(t0: unknown, dyn: unknown): unknown {
   if ((stringp(t0) &&
@@ -2571,8 +2622,47 @@ export function xaGtypEvalVecrefPrim(t0: unknown, dyn: unknown): unknown {
     return cons("i64", dyn);
   } else if ((al_equal(t0, "f64-vec") || al_equal(t0, "f32-vec"))) {
     return cons("f64", dyn);
+  } else if ((pairp(t0) &&
+    al_equal(head(t0), "h") &&
+    al_equal(nth(1n, t0), "vec") &&
+    pairp(xaNthSafe(2n, t0)))) {
+    return cons(xaGtypMkJa(xaGtypResolveList(nth(2n, t0), head(dyn), null)), dyn);
   } else {
     return cons(null, dyn);
+  }
+}
+
+/**
+ * Merges one key or value slot `t0` into an inferred map builder slot `m0`, preserving join-synthesized `"ja"`
+ * provenance on an empty builder's open variable and closing any `"ja"`-vs-negative-obligation slot via join.
+ */
+// local
+function xaGtypPutInferredSlot(t0: unknown, m0: unknown, dyn: unknown, strictP: unknown): unknown {
+  const subst = head(dyn);
+  const dm = xaGtypDerefRaw(m0, subst);
+  if (al_equal(m0, "__het__")) {
+    return cons("__het__", dyn);
+  } else if ((al_truthy(xaGtypOpenUvP(dm)) && (al_truthy(xaGtypJaP(t0)) || al_truthy(xaGtypEaP(t0))))) {
+    return cons(t0, cons(xaAvlPut(xaGtypUvKey(nth(1n, dm)), t0, subst), tail(dyn)));
+  } else if (al_truthy(xaGtypJaWashP(t0, m0, subst))) {
+    const jr = xaGtypJoin2Strict(t0, m0, dyn, true);
+    if (((head(jr) === null) || al_truthy(xaGtypJaP(head(jr))))) {
+      return cons("__het__", tail(jr));
+    } else {
+      return jr;
+    }
+  } else {
+    const ur = xaGtypUnifyOne(t0, m0, dyn);
+    if (al_truthy(head(ur))) {
+      return xaGtypStrictPidMerge2(t0, m0, m0, tail(ur), strictP);
+    } else {
+      const jr = xaGtypJoin2Strict(t0, m0, dyn, true);
+      if (((head(jr) === null) || al_truthy(xaGtypJaP(head(jr))))) {
+        return cons("__het__", tail(jr));
+      } else {
+        return jr;
+      }
+    }
   }
 }
 
@@ -2582,46 +2672,12 @@ export function xaGtypEvalVecrefPrim(t0: unknown, dyn: unknown): unknown {
  * mismatches as `"__het__"` so heterogeneous option maps remain valid as `map` / `(map K any)`.
  */
 export function xaGtypPutInferredMap(margs: unknown, tk0: unknown, tv0: unknown, dyn: unknown, strictP: unknown): unknown {
-  const tk = xaSymWidenDeep(xaGtypDeref(tk0, head(dyn)));
-  const tv = xaSymWidenDeep(xaGtypDeref(tv0, head(dyn)));
-  const mk = nth(0n, margs);
-  const mv = nth(1n, margs);
-  const rk = (
-    al_equal(mk, "__het__")
-      ? cons("__het__", dyn)
-      : (() => {
-        const ur = xaGtypUnifyOne(tk, mk, dyn);
-        if (al_truthy(head(ur))) {
-          return xaGtypStrictPidMerge2(tk, mk, mk, tail(ur), strictP);
-        } else {
-          const jr = xaGtypJoin2Strict(tk, mk, dyn, true);
-          if ((head(jr) === null)) {
-            return cons("__het__", dyn);
-          } else {
-            return jr;
-          }
-        }
-      })()
-  );
+  const tk = xaSymWidenDeep(xaGtypDerefRaw(tk0, head(dyn)));
+  const tv = xaSymWidenDeep(xaGtypDerefRaw(tv0, head(dyn)));
+  const rk = xaGtypPutInferredSlot(tk, nth(0n, margs), dyn, strictP);
   const nk = head(rk);
   const dyn1 = tail(rk);
-  const rv = (
-    al_equal(mv, "__het__")
-      ? cons("__het__", dyn1)
-      : (() => {
-        const ur = xaGtypUnifyOne(tv, mv, dyn1);
-        if (al_truthy(head(ur))) {
-          return xaGtypStrictPidMerge2(tv, mv, mv, tail(ur), strictP);
-        } else {
-          const jr = xaGtypJoin2Strict(tv, mv, dyn1, true);
-          if ((head(jr) === null)) {
-            return cons("__het__", dyn1);
-          } else {
-            return jr;
-          }
-        }
-      })()
-  );
+  const rv = xaGtypPutInferredSlot(tv, nth(1n, margs), dyn1, strictP);
   const nv = head(rv);
   const dyn2 = tail(rv);
   return cons(xaGtypResolveEval(["m", "map", [nk, nv]], head(dyn2), null), dyn2);
@@ -2856,7 +2912,14 @@ export function xaGtypEvalVecref(hn: unknown, args_orig: unknown, arg_vals: unkn
         (al_truthy(xaGtypTypeHasEffP(ts)) || al_truthy(xaGtypAnyNegP(ts, head(tail(jr))))))) {
         return cons(xaGtypMkOr(xaGtypResolveList(ts, head(tail(jr)), null)), tail(jr));
       } else {
-        return cons((al_equal(head(jr), "__het__") ? null : head(jr)), tail(jr));
+        return cons(
+          (
+            al_equal(head(jr), "__het__")
+              ? xaGtypMkJa(xaGtypResolveList(ts, head(tail(jr)), null))
+              : head(jr)
+          ),
+          tail(jr)
+        );
       }
     }
   } else if ((pairp(t0) &&
@@ -2895,7 +2958,7 @@ export function xaGtypEvalVecref(hn: unknown, args_orig: unknown, arg_vals: unkn
                 return cons(null, dyn1);
               }
             })()
-            : cons(null, dyn1)
+            : cons((pairp(lits) ? xaGtypMkJa(xaGtypResolveList(lits, head(dyn1), null)) : null), dyn1)
         )
       );
     } else {
@@ -3255,10 +3318,10 @@ export function xaGtypPutInferredMapChk(hn: unknown, margs: unknown, tk: unknown
  */
 export function xaGtypMergeInferredMaps(hn: unknown, a0: unknown, a1: unknown, state: unknown, dyn: unknown): unknown {
   const jk = xaGtypJoin2Strict(nth(0n, a0), nth(0n, a1), dyn, true);
-  const nk = ((head(jk) === null) ? "__het__" : head(jk));
+  const nk = (((head(jk) === null) || al_truthy(xaGtypJaP(head(jk)))) ? "__het__" : head(jk));
   const dyn1 = tail(jk);
   const jv = xaGtypJoin2Strict(nth(1n, a0), nth(1n, a1), dyn1, true);
-  const nv = ((head(jv) === null) ? "__het__" : head(jv));
+  const nv = (((head(jv) === null) || al_truthy(xaGtypJaP(head(jv)))) ? "__het__" : head(jv));
   const dyn2 = tail(jv);
   const _k = xaGtypNegKeptChk(hn, [nth(0n, a0), nth(0n, a1)], nk, state, head(dyn2));
   const _v = xaGtypNegKeptChk(hn, [nth(1n, a0), nth(1n, a1)], nv, state, head(dyn2));
@@ -3996,7 +4059,7 @@ export function xaGtypUnwrapOptLoop(t0: unknown, subst: unknown, optp: unknown):
 /** Wraps a `car`/`cdr`/`cadr`/`cddr` element type with `nil` when its pair/list receiver was nullable (`optp`). */
 export function xaGtypOptRes(res: unknown, optp: unknown, subst: unknown): unknown {
   if (al_truthy(optp)) {
-    return xaGtypJoinNilWith(xaGtypDeref(res, subst), true);
+    return xaGtypJoinNilWith(xaGtypDerefRaw(res, subst), true);
   } else {
     return res;
   }
@@ -4178,6 +4241,10 @@ export function xaGtypChkGetorDef(hn: unknown, tdef: unknown, ev: unknown, ownGi
   const dev = ((ev === null) ? null : xaGtypDeref(ev, head(dyn)));
   if ((al_equal(ddef, "nil") && (!(dev === null)) && (!(pairp(dev) && al_equal(head(dev), "uv"))))) {
     return cons(xaGtypJoinNilWith(xaGtypResolveEval(dev, head(dyn), null), true), dyn);
+  } else if (((!(ev === null)) && al_truthy(xaGtypJaWashP(tdef, ev, head(dyn))))) {
+    const jr = xaGtypJoin2Strict(ev, tdef, dyn, true);
+    const rt = head(jr);
+    return cons(((ownGid === null) ? rt : xaGtypOwnUvOrNil(rt, ownGid)), tail(jr));
   } else {
     const dyn2 = xaGtypChkArgPairs(hn, [tdef], [xaGtypBotExp(tdef, ev, head(dyn))], state, dyn);
     const rt0 = ((ev === null) ? null : xaGtypBotKeep(tdef, ev, head(dyn2)));

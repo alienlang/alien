@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 184 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 189 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2882,6 +2882,10 @@ func xaGtypIntLitType(x any) any {
 func xaGtypMkOptK(t0 any, inf any) any {
 	if (t0 == nil) {
 		return nil
+	} else if alTruthy(xaGtypEaP(t0)) {
+		return []any{"ea"}
+	} else if alTruthy(xaGtypJaP(t0)) {
+		return xaGtypMkJa([]any{t0, "nil"})
 	} else if alEqual(t0, "__err__") {
 		return "nil"
 	} else if (alEqual(t0, "bool") || alEqual(t0, "list") || alEqual(t0, "nil")) {
@@ -2922,17 +2926,29 @@ func xaGtypOrMemberP(m any, xs any) any {
 }
 
 // Adds one member to a closed-union accumulator `(reversed-members . nullable-flag)`, flattening nested
-// `("or" ...)`, extracting `"nil"` / `("?" T)` nullability, dropping bottom and duplicates; a gradual `any`
-// member poisons the whole union, recorded as the `'any` accumulator.
+// `("or" ...)` and join-synthesized `("ja" ...)`, extracting `"nil"` / `("?" T)` nullability, dropping bottom
+// and duplicates; explicit `("ea")` yields `'ea`, inferred `nil` yields `'any`, and an overflowing `"ja"` yields `'over`.
 func xaGtypOrAdd(m any, acc any) any {
-	if alEq(acc, alSym("any")) {
+	if alEq(acc, alSym("ea")) {
+		return acc
+	} else if alTruthy(xaGtypEaP(m)) {
+		return alSym("ea")
+	} else if alEq(acc, alSym("any")) {
 		return acc
 	} else if (m == nil) {
 		return alSym("any")
+	} else if alEq(acc, alSym("over")) {
+		return acc
 	} else if alEqual(m, "__err__") {
 		return acc
 	} else if alEqual(m, "nil") {
 		return alCons(alHead(acc), true)
+	} else if alTruthy(xaGtypJaP(m)) {
+		if alEq(nth(1, m), alSym("over")) {
+			return alSym("over")
+		} else {
+			return xaGtypOrAddList(nth(1, m), acc)
+		}
 	} else if (pairp(m) && alEqual(alHead(m), "?")) {
 		return xaGtypOrAdd(nth(1, m), alCons(alHead(acc), true))
 	} else if (pairp(m) && alEqual(alHead(m), "or")) {
@@ -2989,26 +3005,47 @@ func xaGtypOrLim() any {
 	return 32
 }
 
-// Constructs the canonical closed-union type of `ms`, carrying the optional `'inf` provenance marker when
-// `inf` is non-nil (for inferred branch joins and narrowed symbol unions).
-func xaGtypMkOrK(ms any, inf any) any {
+// Raises the closed-union member-budget diagnostic, naming the enclosing function when `subst` records `" ?fn"`.
+func xaGtypOrBudgetErr(subst any) any {
+	fn := func() any { if (subst == nil) { return nil }; return alGet(subst, " ?fn") }()
+	panic(func() any { if stringp(fn) { return alCat("Type error in ", alCat(fn, ": closed union exceeds the member type budget")) }; return "Type error: closed union exceeds the member type budget" }())
+}
+
+// Constructs the canonical closed-union type of `ms` under `subst`, carrying optional `'inf` provenance and naming
+// the enclosing function on member-budget overflow.
+func xaGtypMkOrKIn(ms any, inf any, subst any) any {
 	acc := xaGtypOrAddList(ms, alCons(nil, nil))
-	if alEq(acc, alSym("any")) {
+	if alEq(acc, alSym("ea")) {
+		return []any{"ea"}
+	} else if alEq(acc, alSym("any")) {
 		return nil
+	} else if alEq(acc, alSym("over")) {
+		return xaGtypOrBudgetErr(subst)
 	} else {
 		rs := reverse(alHead(acc))
 		if (xaListLen(rs) > xaGtypOrLim()) {
-			panic("Type error: closed union exceeds the member type budget")
+			return xaGtypOrBudgetErr(subst)
 		} else {
 			return xaGtypMkOrFinK(rs, alTail(acc), inf)
 		}
 	}
 }
 
+// Constructs the canonical closed-union type of `ms` under `subst` (naming the enclosing function on budget overflow).
+func xaGtypMkOrIn(ms any, subst any) any {
+	return xaGtypMkOrKIn(ms, nil, subst)
+}
+
+// Constructs the canonical closed-union type of `ms`, carrying the optional `'inf` provenance marker when
+// `inf` is non-nil (for inferred branch joins and narrowed symbol unions).
+func xaGtypMkOrK(ms any, inf any) any {
+	return xaGtypMkOrKIn(ms, inf, nil)
+}
+
 // Constructs the canonical closed-union type of `ms`: flattened, deduplicated, `any`-absorbing, with
 // `"nil"` members hoisted into a surrounding `("?" ...)`.
 func xaGtypMkOr(ms any) any {
-	return xaGtypMkOrK(ms, nil)
+	return xaGtypMkOrKIn(ms, nil, nil)
 }
 
 // Tests whether `nil` is a value of some member of a closed union (`"nil"`, `"bool"`, a `list` of any
@@ -3423,12 +3460,19 @@ func xaGtypRawEval(rawt any, tmap any, st0 any, kstk any) any {
 			return xaGtypRawCont(xaGtypNormBase(ubase), tmap, st0, kstk)
 		}
 	} else if stringp(rawt) {
-		return xaGtypRawCont(xaGtypNormBase(rawt), tmap, st0, kstk)
+		return xaGtypRawCont(
+			func() any { if alEqual(rawt, "any") { return []any{"ea"} }; return xaGtypNormBase(rawt) }(),
+			tmap,
+			st0,
+			kstk,
+		)
 	} else if symbolp(rawt) {
 		low := stringDowncase(alStr(rawt))
 		thit := xaAvlGet(low, tmap)
 		if (!(thit == nil)) {
 			return xaGtypRawCont(alTail(thit), tmap, st0, kstk)
+		} else if alEqual(low, "any") {
+			return xaGtypRawCont([]any{"ea"}, tmap, st0, kstk)
 		} else {
 			alltp := xaSbGetVal(" ?all_tparams", st0)
 			if (xaSbHasP(low, alltp) == nil) {
@@ -3999,15 +4043,39 @@ func xaGtypUvKey(id any) any {
 	}
 }
 
-// Follows unification-variable chains without a presence pair; a stored nil still means `any`.
-func xaGtypDeref(tp any, subst any) any {
+// Follows unification-variable chains without stripping join-synthesized `("ja" ...)` provenance; stored nil is `any`.
+func xaGtypDerefRaw(tp any, subst any) any {
 	if (alTruthy(subst) && pairp(tp) && alEqual(alHead(tp), "uv")) {
 		key := xaGtypUvKey(nth(1, tp))
 		val := alGet(subst, key)
 		if alTruthy(val) {
-			return xaGtypDeref(val, subst)
+			return xaGtypDerefRaw(val, subst)
 		} else if alHas(subst, key) {
 			return nil
+		} else {
+			return tp
+		}
+	} else {
+		return tp
+	}
+}
+
+// Follows unification-variable chains without a presence pair; stored nil, explicit `("ea")`, and join-synthesized
+// `("ja" ...)` all mean `any`.
+func xaGtypDeref(tp any, subst any) any {
+	if pairp(tp) {
+		if (alEqual(alHead(tp), "ja") || alEqual(alHead(tp), "ea")) {
+			return nil
+		} else if (alTruthy(subst) && alEqual(alHead(tp), "uv")) {
+			key := xaGtypUvKey(nth(1, tp))
+			val := alGet(subst, key)
+			if alTruthy(val) {
+				return xaGtypDeref(val, subst)
+			} else if alHas(subst, key) {
+				return nil
+			} else {
+				return tp
+			}
 		} else {
 			return tp
 		}
@@ -4022,13 +4090,19 @@ func xaGtypSizeLim() any {
 	return 4096
 }
 
-// Rejects a generic type operation whose node count `n` passed the budget with a clean compile-time error.
-func xaGtypSizeChk(n any, lim any) any {
+// Rejects a generic type operation whose node count `n` passed `lim`, naming the enclosing function recorded in `subst`.
+func xaGtypSizeChkIn(n any, lim any, subst any) any {
 	if (n > lim) {
-		panic("Type error: inferred type exceeds the type size budget")
+		fn := func() any { if (subst == nil) { return nil }; return alGet(subst, " ?fn") }()
+		panic(func() any { if stringp(fn) { return alCat("Type error: inferred type exceeds the type size budget (in ", alCat(fn, ")")) }; return "Type error: inferred type exceeds the type size budget" }())
 	} else {
 		return true
 	}
+}
+
+// Rejects a generic type operation whose node count `n` passed the budget with a clean compile-time error.
+func xaGtypSizeChk(n any, lim any) any {
+	return xaGtypSizeChkIn(n, lim, nil)
 }
 
 // Module-wide generic inference work budget: 200000 charged type nodes in Tier-1 sandbox compiles (a typed program
@@ -4046,7 +4120,7 @@ func xaGtypSizeN(stk any, subst any, n any, lim any) any {
 	if ((stk == nil) || (n > lim)) {
 		return n
 	} else {
-		t0 := xaGtypDeref(alHead(stk), subst)
+		t0 := xaGtypDerefRaw(alHead(stk), subst)
 		rem := alTail(stk)
 		if (pairp(t0) && (alEqual(alHead(t0), "g") || alEqual(alHead(t0), "m"))) {
 			s1 := xaRevPrepend(nth(2, t0), rem)
@@ -4104,7 +4178,7 @@ func xaGtypMakeState(fn any, funs any, ft2 any, st0 any, mset any, grtbl any, is
 }
 
 // Charges a sub-expression's type size (capped by `xa-gtyp-size-lim`) to the work clock kept in the fresh-id counter
-// of `dyn` (ids only stay monotone) whenever `state` carries a budget, failing once the clock passes it.
+// of `dyn` whenever `state` carries a budget, failing once the clock passes it.
 func xaGtypCharge(val any, wlim any, dyn any) any {
 	w := (alTail(dyn) + xaGtypSizeN([]any{val}, alHead(dyn), 0, xaGtypSizeLim()))
 	if (w > wlim) {
@@ -4124,10 +4198,11 @@ func xaGtypResolveEval(tp any, subst any, kstk any) any {
 	}
 }
 
-// Worker of `xa-gtyp-resolve-eval` threading the visited-node count `n`.
+// Worker of `xa-gtyp-resolve-eval` threading the visited-node count `n`; `"ja"` leaves resolve their members under an
+// independent local budget so join provenance never inflates an enclosing type's size budget.
 func xaGtypResolveEv(tp any, subst any, kstk any, n any) any {
-	d := xaGtypDeref(tp, subst)
-	_c := xaGtypSizeChk(n, xaGtypSizeLim())
+	d := xaGtypDerefRaw(tp, subst)
+	_c := xaGtypSizeChkIn(n, xaGtypSizeLim(), subst)
 	if (pairp(d) && (alEqual(alHead(d), "g") || alEqual(alHead(d), "m")) && pairp(nth(2, d))) {
 		args := nth(2, d)
 		lits := xaNthSafe(3, d)
@@ -4157,6 +4232,9 @@ func xaGtypResolveEv(tp any, subst any, kstk any, n any) any {
 			alCons([]any{9, nil, alTail(ms), xaNthSafe(2, d)}, kstk),
 			(n + 1),
 		)
+	} else if (alTruthy(xaGtypJaP(d)) && pairp(nth(1, d))) {
+		ms := nth(1, d)
+		return xaGtypResolveEv(alHead(ms), subst, alCons([]any{11, nil, alTail(ms), (n + 1)}, kstk), 0)
 	} else if (pairp(d) && alEqual(alHead(d), "?")) {
 		return xaGtypResolveEv(nth(1, d), subst, alCons([]any{6, xaNthSafe(2, d)}, kstk), (n + 1))
 	} else if (pairp(d) && alEqual(alHead(d), "fn")) {
@@ -4274,7 +4352,7 @@ func xaGtypResolveCont(val any, subst any, kstk any, n any) any {
 			todo := nth(2, fr)
 			inf := nth(3, fr)
 			if (todo == nil) {
-				return xaGtypResolveCont(xaGtypMkOrK(reverse(ndone), inf), subst, rem, n)
+				return xaGtypResolveCont(xaGtypMkOrKIn(reverse(ndone), inf, subst), subst, rem, n)
 			} else {
 				return xaGtypResolveEv(alHead(todo), subst, alCons([]any{9, ndone, alTail(todo), inf}, rem), n)
 			}
@@ -4285,6 +4363,14 @@ func xaGtypResolveCont(val any, subst any, kstk any, n any) any {
 				rem,
 				n,
 			)
+		} else if alEqual(kind, 11) {
+			ndone := alCons(val, nth(1, fr))
+			todo := nth(2, fr)
+			if (todo == nil) {
+				return xaGtypResolveCont(xaGtypMkJa(reverse(ndone)), subst, rem, nth(3, fr))
+			} else {
+				return xaGtypResolveEv(alHead(todo), subst, alCons([]any{11, ndone, alTail(todo), nth(3, fr)}, rem), n)
+			}
 		} else {
 			ndone := alCons(val, nth(2, fr))
 			todo := nth(3, fr)
@@ -4325,6 +4411,8 @@ func xaGtypFmtEvalN(tp any, subst any, kstk any, n any) any {
 		n1 := alWrap((n + 1))
 		if (d == nil) {
 			return xaGtypFmtContN("any", subst, kstk, n1)
+		} else if alEqual(d, "__unk__") {
+			return xaGtypFmtContN("unknown", subst, kstk, n1)
 		} else if alEqual(d, "__het__") {
 			return xaGtypFmtContN("mixed", subst, kstk, n1)
 		} else if alEqual(d, "__err__") {

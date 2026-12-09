@@ -203,9 +203,9 @@ def xa_gtyp_eval_bi_poly_cons(hn, argc, args_orig, arg_vals, state, dyn):
 # and strict-joining typed pids when compatible), and otherwise synthesizes `(pair A B)`.
 # local
 def xa_gtyp_eval_bi_cons_arm(args_orig, arg_vals, state, dyn):
-    ta0 = xa_gtyp_deref(nth(0, arg_vals), head(dyn))
+    ta0 = xa_gtyp_deref_raw(nth(0, arg_vals), head(dyn))
     ta = xa_gtyp_strip_vec_tp(ta0)
-    tb = xa_gtyp_deref(nth(1, arg_vals), head(dyn))
+    tb = xa_gtyp_deref_raw(nth(1, arg_vals), head(dyn))
     if (al_truthy(xa_gtyp_lit_nil_p(nth(1, args_orig))) or al_equal(tb, "nil")):
         if ((ta is None) or al_equal(ta, "__err__")):
             return cons("pair", dyn)
@@ -217,7 +217,9 @@ def xa_gtyp_eval_bi_cons_arm(args_orig, arg_vals, state, dyn):
         al_equal(xa_list_len(nth(2, tb)), 1)):
         eb = xa_gtyp_deref(head(nth(2, tb)), head(dyn))
         sp = state[10]
-        if (al_truthy(sp) and
+        if al_truthy(xa_gtyp_ja_wash_p(ta, head(nth(2, tb)), head(dyn))):
+            return cons(["g", "pair", [ta, tb]], dyn)
+        elif (al_truthy(sp) and
             (al_truthy(xa_gtyp_type_has_typed_pid_p(ta, head(dyn))) or
                 al_truthy(xa_gtyp_type_has_typed_pid_p(eb, head(dyn)))) and
             al_truthy(head(xa_gtyp_compat_one(ta0, xa_gtyp_bot_exp(ta, head(nth(2, tb)), head(dyn)), dyn)))):
@@ -903,6 +905,13 @@ def xa_gtyp_fresh_uvs_cont(val, tmap, uvmap, kstk, gid):
                 if (nth(2, fr) is None)
                 else xa_gtyp_mk_vn_k(nth(1, fr), val, nth(2, fr), nth(3, fr))
             ), tmap, uvmap, rem, gid)
+        elif al_equal(kind, 11):
+            ndone = cons(val, nth(1, fr))
+            todo = nth(2, fr)
+            if (todo is None):
+                return xa_gtyp_fresh_uvs_cont(xa_gtyp_mk_ja(reverse(ndone)), tmap, uvmap, rem, gid)
+            else:
+                return xa_gtyp_fresh_uvs_eval(head(todo), tmap, uvmap, cons([11, ndone, tail(todo)], rem), gid)
         else:
             return xa_gtyp_fresh_uvs_cont(xa_gtyp_mk_opt(val), tmap, uvmap, rem, gid)
 
@@ -928,6 +937,9 @@ def xa_gtyp_fresh_uvs_eval(tp, tmap, uvmap, kstk, gid):
     elif al_truthy(xa_gtyp_or_p(tp)):
         ms = nth(1, tp)
         return xa_gtyp_fresh_uvs_eval(head(ms), tmap, uvmap, cons([9, None, tail(ms), xa_nth_safe(2, tp)], kstk), gid)
+    elif (al_truthy(xa_gtyp_ja_p(tp)) and pairp(nth(1, tp))):
+        ms = nth(1, tp)
+        return xa_gtyp_fresh_uvs_eval(head(ms), tmap, uvmap, cons([11, None, tail(ms)], kstk), gid)
     elif (pairp(tp) and al_equal(head(tp), "?")):
         return xa_gtyp_fresh_uvs_eval(nth(1, tp), tmap, uvmap, cons([6], kstk), gid)
     elif (pairp(tp) and al_equal(head(tp), "fn")):
@@ -996,6 +1008,13 @@ def xa_gtyp_inst_poly_cont(val, min_gid, uvmap, kstk, gid):
                 if (nth(2, fr) is None)
                 else xa_gtyp_mk_vn_k(nth(1, fr), val, nth(2, fr), nth(3, fr))
             ), min_gid, uvmap, rem, gid)
+        elif al_equal(kind, 11):
+            ndone = cons(val, nth(1, fr))
+            todo = nth(2, fr)
+            if (todo is None):
+                return xa_gtyp_inst_poly_cont(xa_gtyp_mk_ja(reverse(ndone)), min_gid, uvmap, rem, gid)
+            else:
+                return xa_gtyp_inst_poly_eval(head(todo), min_gid, uvmap, cons([11, ndone, tail(todo)], rem), gid)
         else:
             return xa_gtyp_inst_poly_cont(xa_gtyp_mk_opt(val), min_gid, uvmap, rem, gid)
 
@@ -1018,6 +1037,9 @@ def xa_gtyp_inst_poly_eval(tp, min_gid, uvmap, kstk, gid):
     elif al_truthy(xa_gtyp_or_p(tp)):
         ms = nth(1, tp)
         return xa_gtyp_inst_poly_eval(head(ms), min_gid, uvmap, cons([9, None, tail(ms), xa_nth_safe(2, tp)], kstk), gid)
+    elif (al_truthy(xa_gtyp_ja_p(tp)) and pairp(nth(1, tp))):
+        ms = nth(1, tp)
+        return xa_gtyp_inst_poly_eval(head(ms), min_gid, uvmap, cons([11, None, tail(ms)], kstk), gid)
     elif (pairp(tp) and al_equal(head(tp), "?")):
         return xa_gtyp_inst_poly_eval(nth(1, tp), min_gid, uvmap, cons([6], kstk), gid)
     elif (pairp(tp) and al_equal(head(tp), "fn")):
@@ -1041,7 +1063,7 @@ def xa_gtyp_has_uv_ge_p(stk, min_gid, subst):
     if (stk is None):
         return None
     else:
-        t0 = xa_gtyp_deref(head(stk), subst)
+        t0 = xa_gtyp_deref_raw(head(stk), subst)
         rem = tail(stk)
         if (pairp(t0) and al_equal(head(t0), "uv")):
             if (nth(1, t0) >= min_gid):
@@ -1053,6 +1075,8 @@ def xa_gtyp_has_uv_ge_p(stk, min_gid, subst):
         elif (pairp(t0) and al_equal(head(t0), "values")):
             return xa_gtyp_has_uv_ge_p(xa_rev_prepend(nth(1, t0), rem), min_gid, subst)
         elif al_truthy(xa_gtyp_or_p(t0)):
+            return xa_gtyp_has_uv_ge_p(xa_rev_prepend(nth(1, t0), rem), min_gid, subst)
+        elif (al_truthy(xa_gtyp_ja_p(t0)) and pairp(nth(1, t0))):
             return xa_gtyp_has_uv_ge_p(xa_rev_prepend(nth(1, t0), rem), min_gid, subst)
         elif (pairp(t0) and al_equal(head(t0), "?")):
             return xa_gtyp_has_uv_ge_p(cons(nth(1, t0), rem), min_gid, subst)

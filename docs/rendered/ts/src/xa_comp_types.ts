@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 184 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 189 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2701,6 +2701,10 @@ export function xaGtypIntLitType(x: unknown): unknown {
 export function xaGtypMkOptK(t0: unknown, inf: unknown): unknown {
   if ((t0 === null)) {
     return null;
+  } else if (al_truthy(xaGtypEaP(t0))) {
+    return ["ea"];
+  } else if (al_truthy(xaGtypJaP(t0))) {
+    return xaGtypMkJa([t0, "nil"]);
   } else if (al_equal(t0, "__err__")) {
     return "nil";
   } else if ((al_equal(t0, "bool") || al_equal(t0, "list") || al_equal(t0, "nil"))) {
@@ -2742,18 +2746,30 @@ export function xaGtypOrMemberP(m: unknown, xs: unknown): unknown {
 
 /**
  * Adds one member to a closed-union accumulator `(reversed-members . nullable-flag)`, flattening nested
- * `("or" ...)`, extracting `"nil"` / `("?" T)` nullability, dropping bottom and duplicates; a gradual `any`
- * member poisons the whole union, recorded as the `'any` accumulator.
+ * `("or" ...)` and join-synthesized `("ja" ...)`, extracting `"nil"` / `("?" T)` nullability, dropping bottom
+ * and duplicates; explicit `("ea")` yields `'ea`, inferred `nil` yields `'any`, and an overflowing `"ja"` yields `'over`.
  */
 export function xaGtypOrAdd(m: unknown, acc: unknown): unknown {
-  if (al_eq(acc, sym("any"))) {
+  if (al_eq(acc, sym("ea"))) {
+    return acc;
+  } else if (al_truthy(xaGtypEaP(m))) {
+    return sym("ea");
+  } else if (al_eq(acc, sym("any"))) {
     return acc;
   } else if ((m === null)) {
     return sym("any");
+  } else if (al_eq(acc, sym("over"))) {
+    return acc;
   } else if (al_equal(m, "__err__")) {
     return acc;
   } else if (al_equal(m, "nil")) {
     return cons(head(acc), true);
+  } else if (al_truthy(xaGtypJaP(m))) {
+    if (al_eq(nth(1n, m), sym("over"))) {
+      return sym("over");
+    } else {
+      return xaGtypOrAddList(nth(1n, m), acc);
+    }
   } else if ((pairp(m) && al_equal(head(m), "?"))) {
     return xaGtypOrAdd(nth(1n, m), cons(head(acc), true));
   } else if ((pairp(m) && al_equal(head(m), "or"))) {
@@ -2814,22 +2830,49 @@ export function xaGtypOrLim(): unknown {
   return 32n;
 }
 
+/** Raises the closed-union member-budget diagnostic, naming the enclosing function when `subst` records `" ?fn"`. */
+export function xaGtypOrBudgetErr(subst: unknown): unknown {
+  const fn = ((subst === null) ? null : (subst.get(" ?fn") ?? null));
+  throw new Error((
+  stringp(fn)
+    ? ("Type error in " + (fn + ": closed union exceeds the member type budget"))
+    : "Type error: closed union exceeds the member type budget"
+));
+}
+
+/**
+ * Constructs the canonical closed-union type of `ms` under `subst`, carrying optional `'inf` provenance and naming
+ * the enclosing function on member-budget overflow.
+ */
+export function xaGtypMkOrKIn(ms: unknown, inf: unknown, subst: unknown): unknown {
+  const acc = xaGtypOrAddList(ms, cons(null, null));
+  if (al_eq(acc, sym("ea"))) {
+    return ["ea"];
+  } else if (al_eq(acc, sym("any"))) {
+    return null;
+  } else if (al_eq(acc, sym("over"))) {
+    return xaGtypOrBudgetErr(subst);
+  } else {
+    const rs = reverse(head(acc));
+    if ((xaListLen(rs) > xaGtypOrLim())) {
+      return xaGtypOrBudgetErr(subst);
+    } else {
+      return xaGtypMkOrFinK(rs, tail(acc), inf);
+    }
+  }
+}
+
+/** Constructs the canonical closed-union type of `ms` under `subst` (naming the enclosing function on budget overflow). */
+export function xaGtypMkOrIn(ms: unknown, subst: unknown): unknown {
+  return xaGtypMkOrKIn(ms, null, subst);
+}
+
 /**
  * Constructs the canonical closed-union type of `ms`, carrying the optional `'inf` provenance marker when
  * `inf` is non-nil (for inferred branch joins and narrowed symbol unions).
  */
 export function xaGtypMkOrK(ms: unknown, inf: unknown): unknown {
-  const acc = xaGtypOrAddList(ms, cons(null, null));
-  if (al_eq(acc, sym("any"))) {
-    return null;
-  } else {
-    const rs = reverse(head(acc));
-    if ((xaListLen(rs) > xaGtypOrLim())) {
-      throw new Error("Type error: closed union exceeds the member type budget");
-    } else {
-      return xaGtypMkOrFinK(rs, tail(acc), inf);
-    }
-  }
+  return xaGtypMkOrKIn(ms, inf, null);
 }
 
 /**
@@ -2837,7 +2880,7 @@ export function xaGtypMkOrK(ms: unknown, inf: unknown): unknown {
  * `"nil"` members hoisted into a surrounding `("?" ...)`.
  */
 export function xaGtypMkOr(ms: unknown): unknown {
-  return xaGtypMkOrK(ms, null);
+  return xaGtypMkOrKIn(ms, null, null);
 }
 
 /**
@@ -3253,12 +3296,14 @@ export function xaGtypRawEval(rawt: unknown, tmap: unknown, st0: unknown, kstk: 
       return xaGtypRawCont(xaGtypNormBase(ubase), tmap, st0, kstk);
     }
   } else if (stringp(rawt)) {
-    return xaGtypRawCont(xaGtypNormBase(rawt), tmap, st0, kstk);
+    return xaGtypRawCont((al_equal(rawt, "any") ? ["ea"] : xaGtypNormBase(rawt)), tmap, st0, kstk);
   } else if (symbolp(rawt)) {
     const low = stringDowncase(al_str(rawt));
     const thit = xaAvlGet(low, tmap);
     if ((!(thit === null))) {
       return xaGtypRawCont(tail(thit), tmap, st0, kstk);
+    } else if (al_equal(low, "any")) {
+      return xaGtypRawCont(["ea"], tmap, st0, kstk);
     } else {
       const alltp = xaSbGetVal(" ?all_tparams", st0);
       if ((xaSbHasP(low, alltp) === null)) {
@@ -3774,15 +3819,41 @@ export function xaGtypUvKey(id: unknown): unknown {
   }
 }
 
-/** Follows unification-variable chains without a presence pair; a stored nil still means `any`. */
-export function xaGtypDeref(tp: unknown, subst: unknown): unknown {
+/** Follows unification-variable chains without stripping join-synthesized `("ja" ...)` provenance; stored nil is `any`. */
+export function xaGtypDerefRaw(tp: unknown, subst: unknown): unknown {
   if ((al_truthy(subst) && pairp(tp) && al_equal(head(tp), "uv"))) {
     const key = xaGtypUvKey(nth(1n, tp));
     const val = (subst.get(key) ?? null);
     if (al_truthy(val)) {
-      return xaGtypDeref(val, subst);
+      return xaGtypDerefRaw(val, subst);
     } else if (subst.has(key)) {
       return null;
+    } else {
+      return tp;
+    }
+  } else {
+    return tp;
+  }
+}
+
+/**
+ * Follows unification-variable chains without a presence pair; stored nil, explicit `("ea")`, and join-synthesized
+ * `("ja" ...)` all mean `any`.
+ */
+export function xaGtypDeref(tp: unknown, subst: unknown): unknown {
+  if (pairp(tp)) {
+    if ((al_equal(head(tp), "ja") || al_equal(head(tp), "ea"))) {
+      return null;
+    } else if ((al_truthy(subst) && al_equal(head(tp), "uv"))) {
+      const key = xaGtypUvKey(nth(1n, tp));
+      const val = (subst.get(key) ?? null);
+      if (al_truthy(val)) {
+        return xaGtypDeref(val, subst);
+      } else if (subst.has(key)) {
+        return null;
+      } else {
+        return tp;
+      }
     } else {
       return tp;
     }
@@ -3799,13 +3870,23 @@ export function xaGtypSizeLim(): unknown {
   return 4096n;
 }
 
-/** Rejects a generic type operation whose node count `n` passed the budget with a clean compile-time error. */
-export function xaGtypSizeChk(n: unknown, lim: unknown): unknown {
+/** Rejects a generic type operation whose node count `n` passed `lim`, naming the enclosing function recorded in `subst`. */
+export function xaGtypSizeChkIn(n: unknown, lim: unknown, subst: unknown): unknown {
   if ((n > lim)) {
-    throw new Error("Type error: inferred type exceeds the type size budget");
+    const fn = ((subst === null) ? null : (subst.get(" ?fn") ?? null));
+    throw new Error((
+  stringp(fn)
+    ? ("Type error: inferred type exceeds the type size budget (in " + (fn + ")"))
+    : "Type error: inferred type exceeds the type size budget"
+));
   } else {
     return true;
   }
+}
+
+/** Rejects a generic type operation whose node count `n` passed the budget with a clean compile-time error. */
+export function xaGtypSizeChk(n: unknown, lim: unknown): unknown {
+  return xaGtypSizeChkIn(n, lim, null);
 }
 
 /**
@@ -3825,7 +3906,7 @@ export function xaGtypSizeN(stk: unknown, subst: unknown, n: unknown, lim: unkno
   if (((stk === null) || (n > lim))) {
     return n;
   } else {
-    const t0 = xaGtypDeref(head(stk), subst);
+    const t0 = xaGtypDerefRaw(head(stk), subst);
     const rem = tail(stk);
     if ((pairp(t0) && (al_equal(head(t0), "g") || al_equal(head(t0), "m")))) {
       const s1 = xaRevPrepend(nth(2n, t0), rem);
@@ -3881,7 +3962,7 @@ export function xaGtypMakeState(fn: unknown, funs: unknown, ft2: unknown, st0: u
 
 /**
  * Charges a sub-expression's type size (capped by `xa-gtyp-size-lim`) to the work clock kept in the fresh-id counter
- * of `dyn` (ids only stay monotone) whenever `state` carries a budget, failing once the clock passes it.
+ * of `dyn` whenever `state` carries a budget, failing once the clock passes it.
  */
 export function xaGtypCharge(val: unknown, wlim: unknown, dyn: unknown): unknown {
   const w = (tail(dyn) + xaGtypSizeN([val], head(dyn), 0n, xaGtypSizeLim()));
@@ -3904,10 +3985,13 @@ export function xaGtypResolveEval(tp: unknown, subst: unknown, kstk: unknown): u
   }
 }
 
-/** Worker of `xa-gtyp-resolve-eval` threading the visited-node count `n`. */
+/**
+ * Worker of `xa-gtyp-resolve-eval` threading the visited-node count `n`; `"ja"` leaves resolve their members under an
+ * independent local budget so join provenance never inflates an enclosing type's size budget.
+ */
 export function xaGtypResolveEv(tp: unknown, subst: unknown, kstk: unknown, n: unknown): unknown {
-  const d = xaGtypDeref(tp, subst);
-  const _c = xaGtypSizeChk(n, xaGtypSizeLim());
+  const d = xaGtypDerefRaw(tp, subst);
+  const _c = xaGtypSizeChkIn(n, xaGtypSizeLim(), subst);
   if ((pairp(d) && (al_equal(head(d), "g") || al_equal(head(d), "m")) && pairp(nth(2n, d)))) {
     const args = nth(2n, d);
     const lits = xaNthSafe(3n, d);
@@ -3922,6 +4006,9 @@ export function xaGtypResolveEv(tp: unknown, subst: unknown, kstk: unknown, n: u
   } else if (al_truthy(xaGtypOrP(d))) {
     const ms = nth(1n, d);
     return xaGtypResolveEv(head(ms), subst, cons([9n, null, tail(ms), xaNthSafe(2n, d)], kstk), (n + 1n));
+  } else if ((al_truthy(xaGtypJaP(d)) && pairp(nth(1n, d)))) {
+    const ms = nth(1n, d);
+    return xaGtypResolveEv(head(ms), subst, cons([11n, null, tail(ms), (n + 1n)], kstk), 0n);
   } else if ((pairp(d) && al_equal(head(d), "?"))) {
     return xaGtypResolveEv(nth(1n, d), subst, cons([6n, xaNthSafe(2n, d)], kstk), (n + 1n));
   } else if ((pairp(d) && al_equal(head(d), "fn"))) {
@@ -4004,7 +4091,7 @@ export function xaGtypResolveCont(val: unknown, subst: unknown, kstk: unknown, n
       const todo = nth(2n, fr);
       const inf = nth(3n, fr);
       if ((todo === null)) {
-        return xaGtypResolveCont(xaGtypMkOrK(reverse(ndone), inf), subst, rem, n);
+        return xaGtypResolveCont(xaGtypMkOrKIn(reverse(ndone), inf, subst), subst, rem, n);
       } else {
         return xaGtypResolveEv(head(todo), subst, cons([9n, ndone, tail(todo), inf], rem), n);
       }
@@ -4014,6 +4101,14 @@ export function xaGtypResolveCont(val: unknown, subst: unknown, kstk: unknown, n
           ? (al_equal(nth(1n, fr), "vec") ? ["g", "vec", [val]] : nth(1n, fr))
           : xaGtypMkVnK(nth(1n, fr), val, nth(2n, fr), nth(3n, fr))
       ), subst, rem, n);
+    } else if (al_equal(kind, 11n)) {
+      const ndone = cons(val, nth(1n, fr));
+      const todo = nth(2n, fr);
+      if ((todo === null)) {
+        return xaGtypResolveCont(xaGtypMkJa(reverse(ndone)), subst, rem, nth(3n, fr));
+      } else {
+        return xaGtypResolveEv(head(todo), subst, cons([11n, ndone, tail(todo), nth(3n, fr)], rem), n);
+      }
     } else {
       const ndone = cons(val, nth(2n, fr));
       const todo = nth(3n, fr);
@@ -4049,6 +4144,8 @@ export function xaGtypFmtEvalN(tp: unknown, subst: unknown, kstk: unknown, n: un
     const n1 = al_wrap((n + 1n));
     if ((d === null)) {
       return xaGtypFmtContN("any", subst, kstk, n1);
+    } else if (al_equal(d, "__unk__")) {
+      return xaGtypFmtContN("unknown", subst, kstk, n1);
     } else if (al_equal(d, "__het__")) {
       return xaGtypFmtContN("mixed", subst, kstk, n1);
     } else if (al_equal(d, "__err__")) {
