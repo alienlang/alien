@@ -11,11 +11,13 @@
   (import str :as s)
   (import ml.cuda_jagged_bmm :as jb)
   (import ml.cuda_split_cat_fused :as scf)
+  (import ml.cuda_jagged_hstu_attn :as ha)
+  (import ml.cuda_jagged_hstu_gate :as hg)
   (import ml.gpu_ir :as ir)
   (import ml.gpu_fe :as fe)
   (import ml.gpu_verify :as gv)
   (export jagged-wired-gir
-          jagged-offsets-error jagged-cu-seqlens-error
+          jagged-offsets-error jagged-cu-seqlens-error jagged-cu-i32-error
           JaggedDenseBmmCfg make-jaggeddensebmmcfg jaggeddensebmmcfg-p
           jaggeddensebmmcfg-dt jaggeddensebmmcfg-off-ty jaggeddensebmmcfg-b-cnt jaggeddensebmmcfg-total-l
           jaggeddensebmmcfg-k-dim jaggeddensebmmcfg-n-dim jaggeddensebmmcfg-has-bias
@@ -30,7 +32,9 @@
           jaggedhstucfg-dt jaggedhstucfg-total-l jaggedhstucfg-num-heads jaggedhstucfg-head-dim
           jaggedhstucfg-num-layers jaggedhstucfg-max-seq-len jaggedhstucfg-causal
           jaggedhstucfg-pos-bias-len jaggedhstucfg-eps jaggedhstucfg-has-qkvu-bias jaggedhstucfg-has-o-bias
-          jagged-hstu-cfg-error jagged-hstu-d-model
+          jagged-hstu-cfg-error jagged-hstu-d-model jagged-hstu-fast-p
+          jagged-hstu-attn-key jagged-hstu-attn-ptx jagged-hstu-attn-grid jagged-hstu-attn-args
+          jagged-hstu-gate-key jagged-hstu-gate-ptx jagged-hstu-gate-grid jagged-hstu-gate-args
           jagged-hstu-split4-key jagged-hstu-split4-ast jagged-hstu-split4-grid jagged-hstu-split4-args
           jagged-hstu-o-res-n-inputs jagged-hstu-o-res-plan-lines
           jagged-hstu-fwd-opts jagged-hstu-bwd-opts)
@@ -115,6 +119,31 @@
           ((fx> l (fx- total-l acc))
            (cat "sequence length sum exceeds total-l=" (str total-l) " at index " (str i)))
           (t (check-lens-loop (cdr lens) (fx+ i 1) (fx+ acc l) total-l max-seq-len))))))
+
+  ;; Tail loop checking i32 cu_seqlens[i..b-cnt] for monotonicity and max-seq-len bound.
+  (def- check-cu-i32-loop ((cu i32-vec) (i i64) (b-cnt i64) (max-seq-len i64)) -> str
+    (if (fx>= i b-cnt)
+      ""
+      (let* ((a (i32-vec-ref cu i))
+             (e (i32-vec-ref cu (fx+ i 1)))
+             (slen (fx- e a)))
+        (cond
+          ((fx< e a) (cat "non-monotonic cu_seqlens at batch " (str i) ": " (str a) " > " (str e)))
+          ((and (fx> max-seq-len 0) (fx> slen max-seq-len))
+           (cat "sequence length " (str slen) " at batch " (str i) " exceeds max-seq-len " (str max-seq-len)))
+          (t (check-cu-i32-loop cu (fx+ i 1) b-cnt max-seq-len))))))
+
+  ;; Pure host-side i32 cu_seqlens validator: checks len >= 2, cu[0]==0, cu[B]==total-l, monotonic, len <= max-seq-len.
+  (def jagged-cu-i32-error ((cu i32-vec) (total-l i64) (max-seq-len i64)) -> str
+    (let ((n (i32-vec-len cu)))
+      (cond
+        ((fx< n 2) "cu_seqlens must have length >= 2")
+        ((fx< total-l 0) "total-l must be >= 0")
+        ((not (fx= (i32-vec-ref cu 0) 0))
+         (cat "cu_seqlens[0] must be 0, got " (str (i32-vec-ref cu 0))))
+        ((not (fx= (i32-vec-ref cu (fx- n 1)) total-l))
+         (cat "cu_seqlens[B] must equal total-l (" (str total-l) "), got " (str (i32-vec-ref cu (fx- n 1)))))
+        (t (check-cu-i32-loop cu 0 (fx- n 1) max-seq-len)))))
 
   ;; Pure host-side sequence-lengths validator: checks non-empty, non-negative, max <= max-seq-len, sum == total-l.
   (def jagged-cu-seqlens-error ((lens (list i64)) (total-l i64) (max-seq-len i64)) -> str
@@ -290,8 +319,11 @@
           (p (jaggedhstucfg-pos-bias-len cfg))
           (eps (jaggedhstucfg-eps cfg)))
       (cond
-        ((not (or (eq dt 'f32) (eq dt 'bf16))) (cat "unsupported HSTU dtype: " (str dt) " (expected f32 or bf16)"))
+        ((not (or (eq dt 'f32) (eq dt 'bf16) (eq dt 'f16)))
+         (cat "unsupported HSTU dtype: " (str dt) " (expected f32, bf16, or f16)"))
         ((not (or (fx= d 64) (fx= d 128))) (cat "unsupported head-dim: " (str d) " (expected 64 or 128)"))
+        ((and (eq dt 'f16) (not (ha/hstu-attn-fast-p dt d p)))
+         "f16 HSTU stack requires head-dim=64 and pos-bias-len=0")
         ((or (fx< h 1) (fx> h 65535)) "num-heads must be in 1..65535")
         ((or (fx< l 1) (fx> l 32)) "num-layers must be in 1..32")
         ((fx< tl 1) "total-l must be >= 1")
@@ -301,6 +333,48 @@
         ((not (safe-mul3-p tl 4 (fx* h d))) "total-l * 4 * D_model overflows i32 element bound")
         ((not (safe-mul3-p 4 (fx* h d) (fx* h d))) "4 * D_model * D_model overflows i32 element bound")
         (t ""))))
+
+  ;; True when cfg qualifies for the fused strided-QKVU Flash-HSTU + warp-per-row Gate-LN fast path.
+  (def jagged-hstu-fast-p ((cfg JaggedHstuCfg)) -> bool
+    (ha/hstu-attn-fast-p (jaggedhstucfg-dt cfg) (jaggedhstucfg-head-dim cfg) (jaggedhstucfg-pos-bias-len cfg)))
+
+  ;; Canonical kernel-cache key for the strided-QKVU Flash-HSTU kernel of cfg.
+  (def jagged-hstu-attn-key ((cfg JaggedHstuCfg)) -> str
+    (ha/hstu-attn-kernel-name (jaggedhstucfg-dt cfg) (jaggedhstucfg-head-dim cfg)))
+
+  ;; PTX module text for the strided-QKVU Flash-HSTU kernel of cfg on target arch.
+  (def jagged-hstu-attn-ptx ((cfg JaggedHstuCfg) (arch sym)) -> str
+    (ha/hstu-attn-ptx-module (jaggedhstucfg-dt cfg) (jaggedhstucfg-head-dim cfg) arch))
+
+  ;; Launch grid for the strided-QKVU Flash-HSTU kernel given batch count b.
+  (def jagged-hstu-attn-grid ((cfg JaggedHstuCfg) (b i64)) -> (list i64)
+    (ha/hstu-attn-grid (jaggedhstucfg-dt cfg) b (jaggedhstucfg-num-heads cfg) (jaggedhstucfg-max-seq-len cfg)))
+
+  ;; rt-kernel-launch arg specs for the strided-QKVU Flash-HSTU kernel.
+  (def jagged-hstu-attn-args ((cfg JaggedHstuCfg) (b i64) (qkvu i64) (cu i64) (out i64)
+                              (alpha f64) (inv-n f64)) -> (list any)
+    (ha/hstu-attn-args (jaggedhstucfg-dt cfg) qkvu cu out b (jaggedhstucfg-total-l cfg)
+                       (jaggedhstucfg-num-heads cfg) (jaggedhstucfg-head-dim cfg)
+                       (jaggedhstucfg-max-seq-len cfg) (jaggedhstucfg-causal cfg) alpha inv-n))
+
+  ;; Canonical kernel-cache key for the fused strided-U LayerNorm * SiLU(U) gate kernel of cfg.
+  (def jagged-hstu-gate-key ((cfg JaggedHstuCfg)) -> str
+    (hg/hstu-gate-kernel-name (jaggedhstucfg-dt cfg) (jagged-hstu-d-model cfg)))
+
+  ;; PTX module text for the fused strided-U LayerNorm * SiLU(U) gate kernel of cfg on target arch.
+  (def jagged-hstu-gate-ptx ((cfg JaggedHstuCfg) (arch sym)) -> str
+    (hg/hstu-gate-ptx-module (jaggedhstucfg-dt cfg) (jagged-hstu-d-model cfg) arch))
+
+  ;; Launch grid for the fused strided-U LayerNorm * SiLU(U) gate kernel.
+  (def jagged-hstu-gate-grid ((cfg JaggedHstuCfg)) -> (list i64)
+    (hg/hstu-gate-grid (jaggedhstucfg-total-l cfg)))
+
+  ;; rt-kernel-launch arg specs for the fused strided-U LayerNorm * SiLU(U) gate kernel reading U from qkvu.
+  (def jagged-hstu-gate-args ((cfg JaggedHstuCfg) (attn i64) (qkvu i64) (gamma i64) (beta i64) (gated i64))
+    -> (list any)
+    (let ((dm (jagged-hstu-d-model cfg)))
+      (hg/hstu-gate-args (jaggedhstucfg-dt cfg) attn qkvu gamma beta gated
+                         (jaggedhstucfg-total-l cfg) dm (fx* 4 dm) (fx* 3 dm) (jaggedhstucfg-eps cfg))))
 
   ;; Canonical kernel-cache key for the 128-bit dual-u64 fused 4-way QKVU split kernel.
   (def jagged-hstu-split4-key ((dt sym)) -> str
