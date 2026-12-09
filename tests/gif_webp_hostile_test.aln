@@ -495,6 +495,100 @@
          (fx= (i32-vec-len e12m) 3) (fx< (i32-vec-ref e12m 0) 0)
          b-rej b-ok a-rej dup-ok nsing-ok ov15-rej ec-ok bm-rej hb-at hb-over hb-aux trunc-ok)))
 
+;; Checks exact error message equality on a Result str str.
+(def- err-str-msg? ((r (res/Result str str)) (want str)) -> bool
+  (match r ((res/Ok _) nil) ((res/Err e) (equal e want))))
+
+;; Builds a chunk vector of n chunks each of length row-b.
+(def- mk-chunk-vec ((n i64) (row-b i64) (i i64) (acc (list u8-vec))) -> (vec u8-vec)
+  (if (fx>= i n) (apply vec (reverse acc))
+    (mk-chunk-vec n row-b (fx+ i 1) (cons (u8-vec-make row-b 0) acc))))
+
+;; Generates a w*h incompressible LCG noise image.
+(def- w9-noise-img ((w i64) (h i64) (i i64) (n i64) (st i64) (out !u8-vec)) -> img/Image
+  (if (fx>= i n) (ok (img/image-make w h 4 8 out))
+    (let ((st1 (lcg st)))
+      (w9-noise-img w h (fx+ i 1) n st1 (u8-vec-set-u32 out (fxshl i 2) st1)))))
+
+;; Generates a colliding-palette attack raster (ARGB_j = (j << 16) | j repeating).
+(def- w9-collide-pal-img ((w i64) (h i64) (i i64) (n i64) (out !u8-vec)) -> img/Image
+  (if (fx>= i n) (ok (img/image-make w h 4 8 out))
+    (let* ((j (fxand i 255))
+           (px (fxor (fxshl j 16) (fxor j (fxshl 255 24)))))
+      (w9-collide-pal-img w h (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) px)))))
+
+;; Generates a periodic input designed to saturate LZ77 rejected probes at Preset 0 (no palette).
+(def- w9-periodic-img ((w i64) (h i64) (i i64) (n i64) (out !u8-vec)) -> img/Image
+  (if (fx>= i n) (ok (img/image-make w h 4 8 out))
+    (let* ((k (fxand i 15))
+           (r (if (fx= k 15) (fxand (fxshr i 4) 255) (fxand (fx* k 17) 255)))
+           (g (fxand (fx* k 31) 255))
+           (b (fxand (fx+ (fx* k 13) (fxshr i 8)) 255))
+           (px (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl 255 24))))))
+      (w9-periodic-img w h (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) px)))))
+
+;; Wave 9 hostile VP8L encoder regressions: caps, canonical Image validation, chunked max-work=1,
+;; colliding palette, periodic probe saturation, extreme aspects, and work exhaustion.
+(def- crafted-vp8l-w9 () -> str
+  (let* ((lim (c/codec-default-limits))
+         (noise32 (w9-noise-img 32 32 0 1024 424242 (u8-vec-make 4096 0)))
+         ;; 1. max-out-bytes caps: 85..512 -> encoded output exceeds limits; 1..84 or <0 -> dimensions or output exceed limits
+         (cap-mid (err-str-msg? (webp/webp-lossless-encode-with-opts noise32 (webp/webp-encode-opts 0 nil t 128 0) lim)
+                                "webp: encoded output exceeds limits"))
+         (cap-lo1 (err-str-msg? (webp/webp-lossless-encode-with-opts noise32 (webp/webp-encode-opts 0 nil t 1 0) lim)
+                                "webp: dimensions or output exceed limits"))
+         (cap-lo84 (err-str-msg? (webp/webp-lossless-encode-with-opts noise32 (webp/webp-encode-opts 0 nil t 84 0) lim)
+                                 "webp: dimensions or output exceed limits"))
+         (cap-neg (err-str-msg? (webp/webp-lossless-encode-with-opts noise32 (webp/webp-encode-opts 0 nil t -5 0) lim)
+                                "webp: dimensions or output exceed limits"))
+         ;; 2. Geometry & raster limits: w > 16384 -> dimensions or output exceed limits; > lim.max-pixels -> raster exceeds limits
+         (im-16385 (ok (img/image-make 16385 1 4 8 (u8-vec-make (fx* 16385 4) 0))))
+         (tight-lim (c/codec-limits 16 16 256 1024 65536 12 2048))
+         (dim-ok (and (err-str-msg? (webp/webp-lossless-encode im-16385) "webp: dimensions or output exceed limits")
+                      (err-str-msg? (webp/webp-lossless-encode-opts noise32 t tight-lim) "image codec: raster exceeds limits")))
+         ;; 3. Memory/limit boundary: at bound (16x16 under 256 px) succeeds, just over (17x16 under 256 px) rejected
+         (im-16x16 (ok (img/image-make 16 16 4 8 (u8-vec-make 1024 33))))
+         (im-17x16 (ok (img/image-make 17 16 4 8 (u8-vec-make 1088 33))))
+         (lim-17 (c/codec-limits 32 32 256 1024 65536 12 2048))
+         (meta-ok (and (not (err? (webp/webp-lossless-encode-opts im-16x16 t lim-17)))
+                       (err-str-msg? (webp/webp-lossless-encode-opts im-17x16 t lim-17) "image codec: raster exceeds limits")))
+         ;; 4. 1x16384 chunked Image (chunk-rows=1, 16384 chunks) with max-work=1 rejected BEFORE chunk traversal!
+         (ch16k (ok (img/image-make-chunked 1 16384 4 8 'rgba (mk-chunk-vec 16384 4 0 nil) 1)))
+         (ch16k-rej (err-str-msg? (webp/webp-lossless-encode-with-opts ch16k (webp/webp-encode-opts 0 t t 0 1) lim)
+                                  "webp: encode work budget exceeded"))
+         ;; 5. Work exhaustion at preflight and mid-encode (transforms / LZ77)
+         (wk-pre (err-str-msg? (webp/webp-lossless-encode-with-opts noise32 (webp/webp-encode-opts 0 nil t 0 100) lim)
+                               "webp: encode work budget exceeded"))
+         (wk-mid (err-str-msg? (webp/webp-lossless-encode-with-opts noise32 (webp/webp-encode-opts 4 nil t 0 25000) lim)
+                               "webp: encode work budget exceeded"))
+         ;; 6. Colliding-palette attack, periodic Preset-0 saturation, tiny 1x17 p6, narrow 2x16384 p4, extreme aspects
+         (col-im (w9-collide-pal-img 32 32 0 1024 (u8-vec-make 4096 0)))
+         (col-ok (img/image-equal? col-im (ok (webp/webp-lossless-decode (ok (webp/webp-lossless-encode col-im))))))
+         (per-im (w9-periodic-img 64 64 0 4096 (u8-vec-make 16384 0)))
+         (per-ok (img/image-equal? per-im (ok (webp/webp-lossless-decode (ok (webp/webp-lossless-encode-opts per-im nil lim))))))
+         (im-1x17 (w9-noise-img 1 17 0 17 111 (u8-vec-make 68 0)))
+         (t1x17-ok (img/image-equal? im-1x17 (ok (webp/webp-lossless-decode (ok (webp/webp-lossless-encode-with-opts im-1x17 (webp/webp-encode-opts 6 nil t 0 0) lim))))))
+         (im-2x16k (ok (img/image-make 2 16384 4 8 (u8-vec-make (fx* 2 (fx* 16384 4)) 42))))
+         (t2x16k-ok (img/image-equal? im-2x16k (ok (webp/webp-lossless-decode (ok (webp/webp-lossless-encode-with-opts im-2x16k (webp/webp-encode-opts 4 nil t 0 0) lim))))))
+         (im-16kx1 (ok (img/image-make 16384 1 4 8 (u8-vec-make (fx* 16384 4) 99))))
+         (t16kx1-ok (img/image-equal? im-16kx1 (ok (webp/webp-lossless-decode (ok (webp/webp-lossless-encode-with-opts im-16kx1 (webp/webp-encode-opts 5 nil t 0 0) lim))))))
+         (im-1x16k (ok (img/image-make 1 16384 4 8 (u8-vec-make (fx* 16384 4) 77))))
+         (t1x16k-ok (img/image-equal? im-1x16k (ok (webp/webp-lossless-decode (ok (webp/webp-lossless-encode-with-opts im-1x16k (webp/webp-encode-opts 5 nil t 0 0) lim))))))
+         (im-16kx2 (ok (img/image-make 16384 2 4 8 (u8-vec-make (fx* 16384 8) 55))))
+         (t16kx2-ok (img/image-equal? im-16kx2 (ok (webp/webp-lossless-decode (ok (webp/webp-lossless-encode-with-opts im-16kx2 (webp/webp-encode-opts 5 nil t 0 0) lim)))))))
+    (cond
+      ((not (and cap-mid cap-lo1 cap-lo84 cap-neg)) "caps")
+      ((not dim-ok) "dims")
+      ((not meta-ok) "meta")
+      ((not ch16k-rej) "ch16k-maxwork1")
+      ((not (and wk-pre wk-mid)) "work-exhaust")
+      ((not col-ok) "collide-pal")
+      ((not per-ok) "periodic-p0")
+      ((not t1x17-ok) "1x17-p6")
+      ((not t2x16k-ok) "2x16384-p4")
+      ((not (and t16kx1-ok t1x16k-ok t16kx2-ok)) "extreme-aspect")
+      (t ""))))
+
 ;; Runs 15,000 inputs per format (60,000 total) after checking all explicit malformed cases.
 (def main () -> str
   (let* ((im (seed-image)) (lim (limits))
@@ -512,6 +606,7 @@
       ((not (crafted-gif gif-a lim)) "FAIL: crafted GIF/LZW hostile cases")
       ((not (crafted-vp8l)) "FAIL: crafted VP8L hostile cases")
       ((not (crafted-vp8l-w7)) "FAIL: crafted Wave 7 VP8L hostile cases")
+      ((not (equal (crafted-vp8l-w9) "")) (cat "FAIL: crafted Wave 9 VP8L hostile: " (crafted-vp8l-w9)))
       ((not (crafted-bmp-pnm bmp24)) "FAIL: crafted BMP/PNM hostile cases")
       (t (let* ((a (fuzz 0 (vec gif-a gif-d) lim 811 0 15000 0))
                 (b (fuzz 1 (vec wp-pal wp-sg) lim 947 0 15000 0))

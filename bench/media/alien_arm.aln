@@ -89,11 +89,15 @@
       (t-dec-webp raw (fx- reps 1) (cons (fx- t1 t0) acc) (fx+ sink (img/image-byte-at im 0))))))
 
 ;; Times reps VP8L encodes from the resident RGBA raster, the input adapter included (like WebPPictureImportRGBA).
-(def- t-enc-webp ((raw str) (w i64) (h i64) (reps i64) (acc (list i64)) (sz i64)) -> (pair (list i64) i64) !io
+(def- t-enc-webp ((raw str) (w i64) (h i64) (preset i64) (reps i64) (acc (list i64)) (sz i64)) -> (pair (list i64) i64) !io
   (if (fx= reps 0)
     (cons acc sz)
-    (let* ((t0 (sys-time-ns)) (o (ok (webp/webp-lossless-encode (adapt raw w h 4)))) (t1 (sys-time-ns)))
-      (t-enc-webp raw w h (fx- reps 1) (cons (fx- t1 t0) acc) (len o)))))
+    (let* ((lim (c/codec-default-limits))
+           (opts (webp/webp-encode-opts preset t t 0 0))
+           (t0 (sys-time-ns))
+           (o (ok (webp/webp-lossless-encode-with-opts (adapt raw w h 4) opts lim)))
+           (t1 (sys-time-ns)))
+      (t-enc-webp raw w h preset (fx- reps 1) (cons (fx- t1 t0) acc) (len o)))))
 
 ;; The encoder input adapter: an 8-bit Image over a fresh u8-vec copy of a packed interleaved raster.
 (def- adapt ((raw str) (w i64) (h i64) (ch i64)) -> img/Image
@@ -498,9 +502,12 @@
        (let* ((raw (read-file file)) (info (warm-up a (webp/webp-lossless-decode raw))))
          (cat (report (t-dec-webp raw reps nil 0) (car info)) " meta=" (cdr info))))
       ((equal mode "enc-webp")
-       (let* ((raw (raw-file file (num a) (num b) 4)) (o (ok (webp/webp-lossless-encode (adapt raw (num a) (num b) 4)))))
+       (let* ((pr (num dd))
+              (raw (raw-file file (num a) (num b) 4))
+              (o (ok (webp/webp-lossless-encode-with-opts (adapt raw (num a) (num b) 4)
+                                                          (webp/webp-encode-opts pr t t 0 0) (c/codec-default-limits)))))
          (if (not (equal cc "0")) (write-file cc o) nil)
-         (let ((r (t-enc-webp raw (num a) (num b) reps nil 0))) (report (car r) (cdr r)))))
+         (let ((r (t-enc-webp raw (num a) (num b) pr reps nil 0))) (report (car r) (cdr r)))))
       ((equal mode "camera") (run-camera file reps a b))
       ((equal mode "png-stages") (stages file reps))
       ((equal mode "telemetry") (telemetry file a b))

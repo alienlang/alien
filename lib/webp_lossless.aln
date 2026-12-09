@@ -2,7 +2,8 @@
 
 (module webp_lossless
   (export webp-lossless-decode webp-lossless-decode-opts webp-16mp-limits
-          webp-lossless-encode webp-lossless-encode-opts)
+          webp-lossless-encode webp-lossless-encode-opts
+          webp-encode-opts webp-encode-default-opts webp-lossless-encode-with-opts)
   (import result :as res)
   (import image :as img)
   (import image_codec :as c)
@@ -106,4 +107,16 @@
 
   ;; Encodes static WebP with the default exact palette/subtract-green selection.
   (def webp-lossless-encode ((image img/Image)) -> (res/Result str str)
-    (webp-lossless-encode-opts image t (c/codec-default-limits))))
+    (webp-lossless-encode-opts image t (c/codec-default-limits)))
+
+  ;; Constructs validated VP8L encoder options (preset 0..6, palette, exact alpha-zero RGB, caps).
+  (def webp-encode-opts ((preset i64) (palette bool) (exact bool) (max-out-bytes i64) (max-work i64)) -> enc/WebpEncodeOpts
+    (enc/webp-encode-opts preset palette exact max-out-bytes max-work))
+
+  ;; Default fast VP8L encoder options (preset 0, palette on, exact on, default caps).
+  (def webp-encode-default-opts () -> enc/WebpEncodeOpts
+    (enc/webp-encode-default-opts))
+
+  ;; Encodes static lossless WebP with explicit WebpEncodeOpts and caller CodecLimits.
+  (def webp-lossless-encode-with-opts ((image img/Image) (opts enc/WebpEncodeOpts) (lim c/CodecLimits)) -> (res/Result str str)
+    (enc/encode-with-opts image opts lim)))
