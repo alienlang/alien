@@ -1005,7 +1005,7 @@ endif
 MLM_CFLAGS := -std=c11 -O2 -ffp-contract=off -fno-fast-math -fno-lto -Wall -Wextra -Werror
 MLM_UNITS := ampk_tier_scalar ampk_tier_neon ampk_tiers ampk_cpu
 # The cold validation units, built for size (Section 7.1).
-MLM_COLD_UNITS := ampk_validate ampk_plan
+MLM_COLD_UNITS := ampk_validate ampk_plan ampk_plan_ops
 MLM_COLD_FLAGS := -Os
 MLM_TEST_JOBS ?= 4
 MLM_TEST_ARGS ?= --full
@@ -1287,22 +1287,26 @@ test-os-desktop: build/alien-compiler build/alien build/alien-lean build/alien-r
 # Verify the AlienNet decision-kernel Lean 4 proofs (bench/verify/os/{OsNetAccessExtracted,OsNetAccessSafety,
 # OsNetAccessObligations,AlienOsNetCert,OsNetAccessBridge}.lean: 0-drift re-extraction from lib/os_net_access.aln,
 # byte-exact certificate freshness, N17 AlienFS provenance bridge, lean -DwarningAsError=true, 100% #print axioms,
-# mutation tests, plus the runtime kernel, URL, AOSN1, ABI, L2/L3/UDP, DNS, and NetBroker core checks). FAILS, exit 1, if lean is missing.
+# mutation tests, plus the runtime kernel, URL, AOSN1, ABI, L2/L3/UDP, DNS, NetBroker core, pipeline, and FLOW checks). FAILS, exit 1, if lean is missing.
 verify-aliennet: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tests/run_os_net_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/run_aliennet_l2l3_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_dns_test.aln; \
-	build/alien-run --lib-dir lib tests/run_aliennet_test.aln
+	build/alien-run --lib-dir lib tests/run_aliennet_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_pipe_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_flow_test.aln
 
-# Run the AlienNet runtime checks only (no Lean): kernel roots, URL grammar, AOSN1, ABI, L2/L3/UDP, DNS, and NetBroker core.
+# Run the AlienNet runtime checks only (no Lean): kernel roots, URL grammar, AOSN1, ABI, L2/L3/UDP, DNS, NetBroker core, pipeline, and FLOW.
 test-aliennet: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib tests/run_os_net_access_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_l2l3_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_dns_test.aln; \
-	build/alien-run --lib-dir lib tests/run_aliennet_test.aln
+	build/alien-run --lib-dir lib tests/run_aliennet_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_pipe_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_flow_test.aln
 
 # Run the HW-HAL core API suites (docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 3 and 11): the strict pure build of
 # lib/os_hal_types.aln, the pure builds of lib/os_hal_leaf.aln and lib/os_hal_core.aln, the os_hal_types/
