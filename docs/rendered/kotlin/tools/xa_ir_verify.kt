@@ -46,6 +46,7 @@ fun xavPrintHelp(): Any? {
     println("  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)")
     println("  --compiler <path>   Compiler binary (default: next to this executable)")
     println("  --legacy-dump       Accept historical -v1 MIR dump roots (reserved; no gate passes it)")
+    println("  --strict-binding    Reject an AArch64 csp-v1 AIR binding the post-emission passes left inconsistent")
     println("  --image <exe>       Verify linked x86-64 ELF against --air-file <dump> (rt-air-v1) or inspect layout with --x64-edge-table")
     println("  --x64-edge-table    Print the x86-64 lowering edge table and check that every row is well formed")
     println("  --verbose, -v       Print per-target verification details")
@@ -301,6 +302,9 @@ fun xavParseArgsLoop(args: XaiStrList, cfg: XaiCfgMap): Pair<Boolean, Any?> {
             }
             a == "--legacy-dump" -> {
                 return xavParseArgsLoop(rem, (cfg + ("legacy-dump" to true)))
+            }
+            a == "--strict-binding" -> {
+                return xavParseArgsLoop(rem, (cfg + ("strict-binding" to true)))
             }
             a == "--image" -> {
                 if (rem == null || cfg["image"] != null) {
@@ -949,7 +953,9 @@ fun xaCliMain(): Any? {
             }
             cfg["air-file"] != null -> {
                 val ap = cfg["air-file"]
-                val rtTbls = xavMakeRtTablesOpts(cfg["strict-unpriv"])
+                val rt0 = xavMakeRtTablesOpts(cfg["strict-unpriv"])
+                val rt1 = if (cfg["legacy-dump"] != null) xavA64CspLegacyTbls(rt0) else rt0
+                val rtTbls = if (cfg["strict-binding"] != null) xavA64CspStrictTbls(rt1) else rt1
                 val (ok, msg, af, mf, mi) = xavA64VerifyAirFileRt(ap, rtTbls)
                 if (ok != null) {
                     return xavFinish(

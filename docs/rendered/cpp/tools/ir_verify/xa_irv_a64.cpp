@@ -5518,6 +5518,9 @@ inline std::string al_read_file(const std::string&) { return {}; }
     al_is_null(al_nth(int64_t{3}, form)) &&
     al_is_null(al_nth(int64_t{4}, form))) {
     return std::make_tuple(false, "empty xa-air-a64-mir-dump (no AIR or AArch64 MIR input)", int64_t{0}, int64_t{0}, int64_t{0});
+  } else if (al_equal(al_nth(int64_t{1}, xav_mir_dump_root_of(form, "a64")), int64_t{1}) &&
+    (!al_truthy(xav_a64_csp_legacy_p(rt_tbls)))) {
+    return std::make_tuple(false, "-v1 xa-air-a64-mir-dump root requires --legacy-dump (use the versioned -v2 dump)", int64_t{0}, int64_t{0}, int64_t{0});
   } else if (!(al_is_null(xav_mir_dump_form_ev_err(form, "a64")))) {
     return std::make_tuple(false, al_cat("[", al_nth(int64_t{1}, form), " A64-MIR] ", al_str(xav_mir_dump_form_ev_err(form, "a64"))), int64_t{0}, int64_t{0}, int64_t{0});
   } else {
@@ -5581,7 +5584,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
             ),
             int64_t{0},
             int64_t{0},
-            lmod
+            xav_a64_csp_prep_form(form, lmod, mir_fns, rt_tbls)
           );
           if (!al_truthy(ok_m)) {
             return std::make_tuple(false, al_cat("[", mode, " A64-MIR] ", msg_m), al_fx_add(nf_h, nf_l), mf, mi);

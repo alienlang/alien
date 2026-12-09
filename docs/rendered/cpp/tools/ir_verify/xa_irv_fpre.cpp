@@ -3161,14 +3161,22 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     al_equal(nm, "rt_w2s_unwind_try_jit") ||
     al_equal(nm, "rt_thr_pthread_start") ||
     al_equal(nm, "rt_sha256_blocks_shani") ||
+    al_equal(nm, "rt_sha1_blocks_shani") ||
     al_equal(nm, "rt_aead_hw_probe") ||
     al_equal(nm, "rt_aead_aes128_ecb_hw") ||
     al_equal(nm, "rt_aead_aes128_gcm_hw") ||
     al_equal(nm, "rt_aead_aes256_gcm_hw") ||
+    al_equal(nm, "rt_adler32_hw") ||
+    al_equal(nm, "rt_aead_aes256_gcm_siv_hw") ||
+    al_equal(nm, "rt_cg3_probe") ||
+    al_equal(nm, "rt_crc32_ieee_hw") ||
+    al_equal(nm, "rt_media_hw_probe") ||
     al_equal(nm, "rt_aead_chacha20_avx2") ||
+    al_equal(nm, "rt_aead_chacha20_avx512") ||
     al_equal(nm, "rt_aead_poly1305_x64") ||
     al_equal(nm, "rt_sha512_hw_probe") ||
     al_equal(nm, "rt_sha512_blocks_hw") ||
+    al_equal(nm, "rt_sha512_blocks_avx512") ||
     al_equal(nm, "rt_pqc_hw_probe") ||
     al_equal(nm, "rt_keccak1x_hw") ||
     al_equal(nm, "rt_keccak4x_hw") ||
@@ -4520,6 +4528,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
 [[nodiscard]] bool xav_fp_rt_icall_ok_p(std::string nm) {
   return (al_equal(nm, "rt_b_sys_time_ns") ||
     al_equal(nm, "rt_b_sys_wall_seconds") ||
+    al_equal(nm, "rt_pal_vdso_gettime_raw") ||
     al_equal(nm, "rt_w2p_pmap_chunk_entry") ||
     al_equal(nm, "rt_w2p_apply1_entry") ||
     al_equal(nm, "rt_w2p_pfold_chunk_entry") ||

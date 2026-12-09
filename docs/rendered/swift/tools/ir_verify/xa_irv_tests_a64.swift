@@ -8340,7 +8340,10 @@ func xavRunA64Selftest(_ comp: String, _ td: String, _ rtA: [Any], _ verbose: An
                                                                                                                                 xavA64NegR159bCases(),
                                                                                                                                 append(
                                                                                                                                     xavA64NegR159bCasesB(),
-                                                                                                                                    append(xavA64NegR159cCases(), append(xavA64NegR159cCasesB(), xavA64NegR181bCases()))
+                                                                                                                                    append(
+                                                                                                                                        xavA64NegR159cCases(),
+                                                                                                                                        append(xavA64NegR159cCasesB(), append(xavA64NegR181bCases(), xavA64NegCspCases()))
+                                                                                                                                    )
                                                                                                                                 )
                                                                                                                             )
                                                                                                                         )
@@ -8399,7 +8402,10 @@ func xavRunA64Selftest(_ comp: String, _ td: String, _ rtA: [Any], _ verbose: An
                                                     xavA64R141cPosCases(),
                                                     append(
                                                         xavA64R159PosCases(),
-                                                        append(xavA64R159bPosCases(), append(xavA64R159cPosCases(), xavA64R181bPosCases()))
+                                                        append(
+                                                            xavA64R159bPosCases(),
+                                                            append(xavA64R159cPosCases(), append(xavA64R181bPosCases(), xavA64CspPosCases()))
+                                                        )
                                                     )
                                                 )
                                             )
@@ -8413,23 +8419,28 @@ func xavRunA64Selftest(_ comp: String, _ td: String, _ rtA: [Any], _ verbose: An
             )
         )
     )
-    let (okp, np, errp) = xavA64RunPosLoop(poss, rtA, rtB, 0)
+    let (okp, np, errp) = xavA64RunPosLoop(poss, xavA64CspLegacyTbls(rtA), xavA64CspLegacyTbls(rtB), 0)
     if okp == nil {
         return [nil, 0, np, nil, errp]
     } else {
-        let (okn, nn, errn) = xavA64RunNegLoop(negs, rtA, rtB, 0)
+        let (okn, nn, errn) = xavA64RunNegLoop(negs, xavA64CspLegacyTbls(rtA), xavA64CspLegacyTbls(rtB), 0)
         if okn == nil {
             return [nil, nn, np, nil, errn]
         } else {
-            let (okct, nct, errct) = xavA64RunCtSimdLoop(xavA64CtSimdCases(), rtA, 0)
-            if okct == nil {
-                return [nil, nn, np, nil, errct]
+            let rc = xavA64CspRunReal(comp, td, rtA)
+            if stringp(rc) {
+                return [nil, nn, np, nil, rc]
             } else {
-                let (okr, rf, ri, logs, errr) = xavA64RunRealDumps(comp, td, rtA, rtB, verbose)
-                if okr == nil {
-                    return [nil, nn, np, logs, errr]
+                let (okct, nct, errct) = xavA64RunCtSimdLoop(xavA64CtSimdCases(), rtA, 0)
+                if okct == nil {
+                    return [nil, nn, np, nil, errct]
                 } else {
-                    return [true, nn + nct, np, logs, "a64_fns=" + String(rf) + " a64_insts=" + String(ri)]
+                    let (okr, rf, ri, logs, errr) = xavA64RunRealDumps(comp, td, rtA, rtB, verbose)
+                    if okr == nil {
+                        return [nil, nn, np, logs, errr]
+                    } else {
+                        return [true, (nn + nct) + rc, np, logs, "a64_fns=" + String(rf) + " a64_insts=" + String(ri)]
+                    }
                 }
             }
         }
