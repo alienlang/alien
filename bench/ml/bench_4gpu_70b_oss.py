@@ -48,6 +48,7 @@ class Shape:
 
 def configure_torch():
     """Disables TF32 and reduced-precision for strict BF16 comparison."""
+    os.environ["NCCL_SHM_DISABLE"] = os.environ.get("ALIEN_BENCH_NCCL_SHM_DISABLE", "0")
     torch.set_num_threads(1)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
@@ -379,6 +380,12 @@ def worker(rank, args):
                 )
 
         if rank == 0 and args.out_json:
+            nccl_ver = torch.cuda.nccl.version()
+            results["_meta"] = {
+                "pytorch_version": torch.__version__,
+                "nccl_version": f"{nccl_ver[0]}.{nccl_ver[1]}.{nccl_ver[2]}",
+                "nccl_shm_disable": int(os.environ.get("NCCL_SHM_DISABLE", "0")),
+            }
             with open(args.out_json, "w") as f:
                 json.dump(results, f, indent=2)
 
@@ -393,6 +400,12 @@ def merge_results(aln_json_path, pt_json_path, out_path):
         aln = json.load(f)
     with open(pt_json_path) as f:
         pt = json.load(f)
+    aln_meta = aln.get("_meta", {})
+    pt_meta = pt.get("_meta", {})
+    aln_shm = int(aln_meta.get("nccl_shm_disable", 0))
+    pt_shm = int(pt_meta.get("nccl_shm_disable", 0))
+    if aln_shm != pt_shm:
+        raise RuntimeError(f"Asymmetric NCCL_SHM_DISABLE: alien={aln_shm} vs pt={pt_shm}")
     # Compute script SHA-256 from disk
     sha = {}
     for name in ["bench_4gpu_70b_oss.aln", "bench_4gpu_70b_oss.py"]:
@@ -423,7 +436,14 @@ def merge_results(aln_json_path, pt_json_path, out_path):
     out = {
         "meta": {
             "benchmark": "4x A100-SXM4-80GB TP4 BF16 Llama-3 70B Inference",
-            "gpu": "NVIDIA A100-SXM4-80GB", "gpu_count": 4,
+            "gpu": "NVIDIA A100-SXM4-80GB",
+            "gpu_count": 4,
+            "interconnect": f"PCIe/SHM (NCCL_SHM_DISABLE={pt_shm} on both PyTorch and Alien-ML)",
+            "nccl_shm_disable": pt_shm,
+            "pytorch_version": pt_meta.get("pytorch_version", "unknown"),
+            "nccl_version": pt_meta.get("nccl_version", "unknown"),
+            "alien_nccl_version": aln_meta.get("alien_nccl_version", "unknown"),
+            "alien_active_handles": int(aln_meta.get("active_handles", -1)),
             "script_sha256": sha,
             "protocol": {"steps": aln.get("steps", 10), "warmup": aln.get("warmup", 3), "trials": 3},
         },
@@ -437,6 +457,7 @@ def merge_results(aln_json_path, pt_json_path, out_path):
     }
     with open(out_path, "w") as f:
         json.dump(out, f, indent=2)
+        f.write("\n")
     print(f"Merged results to {out_path}", file=sys.stderr)
 
 
@@ -457,6 +478,7 @@ def main():
         merge_results(*args.merge)
         return 0
 
+    os.environ["NCCL_SHM_DISABLE"] = os.environ.get("ALIEN_BENCH_NCCL_SHM_DISABLE", "0")
     import tempfile
     with tempfile.TemporaryDirectory(prefix="llama3-70b-pt-") as temp:
         args.rendezvous = os.path.join(temp, "rendezvous")
