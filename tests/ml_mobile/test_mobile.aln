@@ -156,7 +156,7 @@
              (progn (print-err (cat "[FAIL] mobile javac Ampk.java: " (at cr 2))) (cons 1 0))))))))
 
 ;; Build and run ampk_jni_test + recording imageEmbed extent probe across clang, UBSan-trap, and gcc.
-(def- check-jni-suite ((dir str) (liba str) (model-path str)) -> (pair i64 i64) (!io !fs-ro !exec)
+(def- check-jni-suite ((dir str) (liba str) (model-path str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (let ((cl (sh/sys-which "clang")) (gc (sh/sys-which "gcc")))
     (cond
       ((null cl) (print "[SKIP] mobile jni shim: clang not found") (cons 0 1))
@@ -164,14 +164,17 @@
                 (b-ub (cat dir "/jni_ubsan"))
                 (b-img (cat dir "/jni_img_probe"))
                 (b-gc (cat dir "/jni_gcc"))
+                ;; Copy fixture to a supplementary-Unicode (4-byte UTF-8 emoji) filename to verify standard UTF-8 JNI path!
+                (uni-path (cat dir (cat "/model_" (cat (bytes-concat (list (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128))) ".ampk"))))
+                (_ (write-file uni-path (read-file model-path)))
                 (c1 (sh/exec-cmd (list cl "-std=c11" "-Os" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"
                                        "-Itests/ml_mobile/mock_jni" (input-of "jni-shim") (input-of "jni-test")
                                        liba "-pthread" "-lm" "-o" b-cl) ""))
-                (r1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list b-cl model-path) "") (vec 1 "" (at c1 2))))
+                (r1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list b-cl uni-path) "") (vec 1 "" (at c1 2))))
                 (c2 (sh/exec-cmd (list cl "-std=c11" "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined"
                                        "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Itests/ml_mobile/mock_jni"
                                        (input-of "jni-shim") (input-of "jni-test") liba "-pthread" "-lm" "-o" b-ub) ""))
-                (r2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list b-ub model-path) "") (vec 1 "" (at c2 2))))
+                (r2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list b-ub uni-path) "") (vec 1 "" (at c2 2))))
                 ;; Standalone recording test double proving ampk_jni forwards real backing capacity (Section 7.2).
                 (ci (sh/exec-cmd (list cl "-std=c11" "-O1" "-DAMPK_JNI_IMG_PROBE" "-fsanitize=undefined"
                                        "-fsanitize-trap=undefined" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"
@@ -194,9 +197,9 @@
                                     (cat (at r1 2) (cat " / " (cat (at r2 2) (cat " / " (cat (at ri 2) (cat " / " (at r3 2)))))))))
                     (cons 1 sk))))))))
 
-;; Parse timing-adapter JSON output and validate Section 11.2 interval, pass-trace & token invariants.
+;; Parse timing-adapter JSON output and validate Section 11.2 interval, pass-trace, chunks & token invariants.
 (def- check-bench-json ((txt str) (want-mode str) (want-sched str) (want-gen i64) (want-reset i64)
-                        (check-eos bool) (check-diff-fixed bool) (want-app0 i64)) -> bool
+                        (want-chunks i64) (check-eos bool) (check-diff-fixed bool) (want-app0 i64)) -> bool
   (let ((pr (sj/decode (s/trim txt))))
     (if (not (eq (car pr) 'ok))
       nil
@@ -204,6 +207,7 @@
              (md (sj/jget-str o "mode" ""))
              (sc (sj/jget-str o "schedule" ""))
              (cp (sj/jget-int o "consumed_decode_passes" -1))
+             (pc (sj/jget-int o "prefill_chunks" -1))
              (rv (sj/jget-int o "reset_verified" -1))
              (sp (sj/jget-vec o "sampled" nil))
              (dl (sj/jget-vec o "delivered" nil))
@@ -213,7 +217,9 @@
              (cold-pre-null (if (equal want-mode "cold") (s/contains txt "\"prefill_tok_s\":null") t)))
         (and (equal md want-mode) (equal sc want-sched) cold-pre-null
              (fx= cp (fx- want-gen 2))
+             (fx= pc want-chunks)
              (fx= rv want-reset)
+             (s/contains txt "\"prefill\":{")
              (not (null sp)) (not (null dl)) (not (null ap)) (not (null ps))
              (fx= (len sp) want-gen) (fx= (len dl) want-gen)
              (fx= (len ap) (fx- want-gen 1)) (fx= (len ps) want-gen)
@@ -254,8 +260,9 @@
                       (sh/exec-cmd (list gc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"
                                          (input-of "bench-drv") liba "-pthread" "-o" drv-gc) "")))
                 (ra (if (fx= (at c-ao 0) 0) (sh/exec-cmd (list drv-ao) "") (vec 1 "" (at c-ao 2))))
+                ;; 10-token prompt (> P=8) verifies multi-chunk prefill_chunks == 2 + sampled_10ms!
                 (rw (if (fx= (at c1 0) 0)
-                      (sh/exec-cmd (list drv "--model" model-path "--mode" "warm" "--prompt" "1,2,3,4" "--gen" "6" "--disable-pinning") "")
+                      (sh/exec-cmd (list drv "--model" model-path "--mode" "warm" "--prompt" "1,2,3,4,5,6,7,8,9,10" "--gen" "6" "--disable-pinning") "")
                       (vec 1 "" (at c1 2))))
                 (rg (cond ((or (null gc) is-mac) (vec 0 "" ""))
                           ((fx= (at c3 0) 0)
@@ -269,23 +276,24 @@
                 (g0 (if (and (not (null sp-w)) (fx> (len sp-w) 0)) (at sp-w 0) 1))
                 (alt0 (if (fx= g0 1) 2 1))
                 (rc (if (fx= (at rw 0) 0)
-                      (sh/exec-cmd (list drv "--model" model-path "--mode" "cold" "--prompt" "1,2,3,4"
+                      (sh/exec-cmd (list drv "--model" model-path "--mode" "cold" "--prompt" "1,2,3,4,5,6,7,8,9,10"
                                          "--gen" "6" "--eos" (str g0)) "")
                       (vec 1 "" "warm fail")))
                 (fx-csv (cat (str alt0) ",5,6,7,8,9"))
                 (rf (if (and (fx= (at c2 0) 0) (fx= (at rc 0) 0))
-                      (sh/exec-cmd (list drv-ub "--model" model-path "--mode" "warm" "--prompt" "1,2,3,4"
+                      (sh/exec-cmd (list drv-ub "--model" model-path "--mode" "warm" "--prompt" "1,2,3,4,5,6,7,8,9,10"
                                          "--gen" "6" "--fixed" fx-csv) "")
                       (vec 1 "" (at c2 2))))
                 (ok-a (and (fx= (at ra 0) 0) (s/contains (at ra 1) "\"engine_linked\":false")))
-                (ok-w (and (fx= (at rw 0) 0) (check-bench-json (at rw 1) "warm" "free" 6 1 nil nil -1)))
-                (ok-g (or (null gc) is-mac (and (fx= (at rg 0) 0) (check-bench-json (at rg 1) "warm" "free" 6 1 nil nil -1))))
-                (ok-c (and (fx= (at rc 0) 0) (check-bench-json (at rc 1) "cold" "free" 6 0 t nil -1)))
-                (ok-f (and (fx= (at rf 0) 0) (check-bench-json (at rf 1) "warm" "fixed" 6 1 nil t alt0)))
+                (ok-w (and (fx= (at rw 0) 0) (check-bench-json (at rw 1) "warm" "free" 6 1 2 nil nil -1)
+                           (or is-mac (s/contains (at rw 1) "\"sampled_10ms\""))))
+                (ok-g (or (null gc) is-mac (and (fx= (at rg 0) 0) (check-bench-json (at rg 1) "warm" "free" 6 1 1 nil nil -1))))
+                (ok-c (and (fx= (at rc 0) 0) (check-bench-json (at rc 1) "cold" "free" 6 0 2 t nil -1)))
+                (ok-f (and (fx= (at rf 0) 0) (check-bench-json (at rf 1) "warm" "fixed" 6 1 2 nil t alt0)))
                 (ok-bad (not (fx= (at rbad 0) 0)))
                 (sk (if (and (null gc) (not is-mac)) (progn (print "[SKIP] mobile timing adapter gcc: gcc not found") 1) 0)))
            (if (and ok-a ok-w ok-g ok-c ok-f ok-bad)
-             (progn (print (cat "[PASS] mobile timing adapter: engine-free adapter-only, cold (EOS="
+             (progn (print (cat "[PASS] mobile timing adapter: engine-free adapter-only, 2-chunk prefill+10ms sampler, cold (EOS="
                                 (cat (str g0) (cat " non-stop, prefill_tok_s=null), warm reset-parity, UBSan fixed (pinned "
                                      (cat (str alt0) (cat " != greedy " (cat (str g0) "), bad-arg refused")))))))
                     (cons 0 sk))
@@ -313,11 +321,16 @@
                       (sh/exec-cmd (list cl "-arch" "arm64" "-O2" "-Iext/ml_mobile" (input-of "apple-host")
                                          liba ap-o "-framework" "Foundation" "-o" hb) "")
                       (vec 1 "" (at cs 2))))
-                (rh (if (fx= (at ch 0) 0) (sh/exec-cmd (list hb model-path "2") "") (vec 1 "" (at ch 2)))))
-           (if (and (fx= (at ca 0) 0) (fx= (at cs 0) 0) (fx= (at rh 0) 0))
-             (progn (print (cat "[PASS] mobile apple swift/host: module.modulemap Swift typecheck + " (s/trim (at rh 1))))
+                (rh (if (fx= (at ch 0) 0) (sh/exec-cmd (list hb model-path "--threads" "2") "") (vec 1 "" (at ch 2))))
+                ;; Section 7.4 negative baseline-drop fixtures: 40 MiB free & 40 MiB discard must exit 3 (INCONCLUSIVE)!
+                (rf (if (fx= (at rh 0) 0) (sh/exec-cmd (list hb model-path "--threads" "2" "--drop-free-mb" "40") "") (vec 0 "" "")))
+                (rd (if (fx= (at rh 0) 0) (sh/exec-cmd (list hb model-path "--threads" "2" "--drop-discard-mb" "40") "") (vec 0 "" ""))))
+           (if (and (fx= (at ca 0) 0) (fx= (at cs 0) 0) (fx= (at rh 0) 0)
+                    (fx= (at rf 0) 3) (s/contains (at rf 1) "[INCONCLUSIVE]")
+                    (fx= (at rd 0) 3) (s/contains (at rd 1) "[INCONCLUSIVE]"))
+             (progn (print (cat "[PASS] mobile apple swift/host (+ 40MiB free/discard INCONCLUSIVE fixtures): " (s/trim (at rh 1))))
                     (cons 0 0))
-             (progn (print-err (cat "[FAIL] mobile apple swift/host: " (cat (at cs 2) (at rh 2)))) (cons 1 0))))))))
+             (progn (print-err (cat "[FAIL] mobile apple swift/host: " (cat (at cs 2) (cat (at rh 2) (cat (at rf 1) (at rd 1)))))) (cons 1 0))))))))
 
 ;; Entry point.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)

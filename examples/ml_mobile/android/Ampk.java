@@ -2,11 +2,13 @@ package com.alienlang.ampk;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 
 /**
  * Zero-copy Android JNI wrapper for libampk.so (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 7.2).
- * All bulk transfers use caller-owned direct ByteBuffers in native byte order; no raw executor
- * pointers are ever exposed to Java (preventing UAF and writable slab mutation).
+ * All bulk transfers use caller-owned direct ByteBuffers in native byte order; paths cross JNI as
+ * standard UTF-8 direct ByteBuffers (supporting supplementary Unicode characters cleanly); no raw
+ * executor pointers are ever exposed to Java.
  */
 public final class Ampk implements AutoCloseable {
     public static final int WEIGHTS_COPY = 0;
@@ -25,7 +27,19 @@ public final class Ampk implements AutoCloseable {
 
     public static Ampk openPath(String path, int threads, int weightsMode, long memoryCeiling,
                                 int disablePinning, int disableAvailCheck) {
-        long h = nativeOpenPath(path, threads, weightsMode, memoryCeiling, disablePinning, disableAvailCheck);
+        if (path == null || path.isEmpty()) {
+            throw new IllegalArgumentException("Model path must be non-empty");
+        }
+        byte[] utf8 = path.getBytes(StandardCharsets.UTF_8);
+        for (byte b : utf8) {
+            if (b == 0) {
+                throw new IllegalArgumentException("Model path must not contain NUL bytes");
+            }
+        }
+        ByteBuffer pathBuf = ByteBuffer.allocateDirect(utf8.length);
+        pathBuf.put(utf8);
+        long h = nativeOpenPath(pathBuf, utf8.length, threads, weightsMode, memoryCeiling,
+                                disablePinning, disableAvailCheck);
         if (h <= 0L) {
             throw new IllegalStateException("ampk openPath failed: " + nativeLastError());
         }
@@ -84,7 +98,7 @@ public final class Ampk implements AutoCloseable {
         return nativeReset(handle, keepPos);
     }
 
-    /** Copies the current logits into caller-owned direct ByteBuffer (native byte order); returns vocab or -err. */
+    /** Copies current logits into caller-owned direct ByteBuffer (native byte order); returns vocab or -err. */
     public synchronized int copyLogits(ByteBuffer dstF32Direct) {
         requireDirect(dstF32Direct, true, true);
         return nativeCopyLogits(handle, dstF32Direct);
@@ -107,8 +121,9 @@ public final class Ampk implements AutoCloseable {
         return nativeLastError();
     }
 
-    private static native long nativeOpenPath(String path, int threads, int weightsMode,
-                                              long memoryCeiling, int disablePinning, int disableAvailCheck);
+    private static native long nativeOpenPath(ByteBuffer pathUtf8Direct, int pathLen, int threads,
+                                              int weightsMode, long memoryCeiling,
+                                              int disablePinning, int disableAvailCheck);
     private static native int nativeClose(long handle);
     private static native int nativeTokenize(long handle, ByteBuffer utf8Direct, int len, int flags,
                                              ByteBuffer outI32Direct);

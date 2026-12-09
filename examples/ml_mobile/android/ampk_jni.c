@@ -68,17 +68,26 @@ static void jni_release(uint32_t slot) {
     pthread_mutex_unlock(&g_jni_mu);
 }
 
+/* Accepts standard UTF-8 path bytes via direct ByteBuffer (avoids JNI Modified UTF-8 corruption on
+ * supplementary Unicode / emoji filenames and rejects embedded NUL bytes cleanly). */
 JNIEXPORT jlong JNICALL Java_com_alienlang_ampk_Ampk_nativeOpenPath(
-    JNIEnv *env, jclass cls, jstring jpath, jint threads, jint weights_mode,
+    JNIEnv *env, jclass cls, jobject jpath_buf, jint path_len, jint threads, jint weights_mode,
     jlong memory_ceiling, jint disable_pinning, jint disable_avail_check) {
     (void)cls;
     jni_set_err("");
-    if (!jpath || threads < 0 || weights_mode < 0 || memory_ceiling < 0) {
+    if (!jpath_buf || path_len <= 0 || path_len >= 4096 || threads < 0 || weights_mode < 0 || memory_ceiling < 0) {
         jni_set_err("invalid openPath arguments");
         return -AMPK_ERR_ARG;
     }
-    const char *path = (*env)->GetStringUTFChars(env, jpath, NULL);
-    if (!path) { jni_set_err("GetStringUTFChars failed"); return -AMPK_ERR_ARG; }
+    void *pptr = (*env)->GetDirectBufferAddress(env, jpath_buf);
+    jlong pcap = (*env)->GetDirectBufferCapacity(env, jpath_buf);
+    if (!pptr || pcap < (jlong)path_len || memchr(pptr, 0, (size_t)path_len) != NULL) {
+        jni_set_err("openPath requires direct UTF-8 ByteBuffer without embedded NUL");
+        return -AMPK_ERR_ARG;
+    }
+    char path[4096];
+    memcpy(path, pptr, (size_t)path_len);
+    path[(size_t)path_len] = '\0';
     ampk_open_opts opts;
     memset(&opts, 0, sizeof(opts));
     opts.threads = (uint32_t)threads;
@@ -89,7 +98,6 @@ JNIEXPORT jlong JNICALL Java_com_alienlang_ampk_Ampk_nativeOpenPath(
     ampk_model *m = NULL;
     ampk_err err = {0, NULL};
     int rc = ampk_open_path(path, &opts, &m, &err);
-    (*env)->ReleaseStringUTFChars(env, jpath, path);
     if (rc != AMPK_OK) {
         jni_set_err(err.message ? err.message : "ampk_open_path failed");
         return -(jlong)rc;
