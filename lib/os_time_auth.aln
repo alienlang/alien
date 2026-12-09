@@ -303,7 +303,9 @@
   (def rt-merkle-node ((left str) (right str)) -> str
     (sub (cr/sha512 (cat (bytes-byte 1) left right)) 0 (RT-HASH-BYTES)))
 
-  ;; Fold path siblings from level lvl up to depth using INDX parity bits.
+  ;; Fold path siblings from level lvl up to depth using INDX parity bits (LSB-first: bit 0 = 0 places cur
+  ;; on the left H(0x01 || cur || sib), bit 0 = 1 places cur on the right H(0x01 || sib || cur), matching
+  ;; interoperable RFC/Cloudflare left-to-right leaf-order implementations).
   (def- merkle-fold ((cur str) (path str) (indx i64) (lvl i64) (depth i64)) -> str
     (if (fx>= lvl depth)
       cur
@@ -357,13 +359,24 @@
                  (res/Err "ERR_LIMIT")
                  (res/Ok (vec lo-ms (fx+ t-ms add-hi) rtt-ms d-ms)))))))
 
-  ;; True iff a 4-byte-aligned VERS value contains draft-12 version 0x8000000C.
-  (def- vers-has-draft12-p ((vers-b str) (off i64) (vlen i64)) -> bool
-    (cond ((fx>= off vlen) nil)
-          ((fx= (rt-u32-le-dec vers-b off) (RT-VER-DRAFT12)) t)
-          (t (vers-has-draft12-p vers-b (fx+ off 4) vlen))))
+  ;; Validate a 4-byte-aligned u32 version list: strictly ascending (prev < cur, no duplicates) and
+  ;; containing draft-12 version 0x8000000C (draft-12 Section 5.2.4).
+  (def- vers-list-valid-loop ((vers-b str) (off i64) (vlen i64) (prev i64) (has-d12 bool)) -> bool
+    (if (fx>= off vlen)
+      has-d12
+      (let ((cur (rt-u32-le-dec vers-b off)))
+        (if (fx<= cur prev)
+          nil
+          (vers-list-valid-loop vers-b (fx+ off 4) vlen cur (or has-d12 (fx= cur (RT-VER-DRAFT12))))))))
 
-  ;; Decode and validate a framed draft-12 request packet (>= 1024 B inner message, VER has draft-12), returning NONC.
+  ;; True iff vers-b is a non-empty 4-byte-aligned strictly ascending u32 version list containing draft-12.
+  (def- vers-has-draft12-p ((vers-b str)) -> bool
+    (let ((vlen (len vers-b)))
+      (and (fx>= vlen 4) (fx= (fxand vlen 3) 0)
+           (vers-list-valid-loop vers-b 0 vlen -1 nil))))
+
+  ;; Decode and validate a framed draft-12 request packet (>= 1024 B inner message, VER strictly ascending
+  ;; with draft-12), returning NONC.
   (def- extract-req-nonce ((req-packet str)) -> (res/Result str str)
     (match (rt-frame-decode req-packet)
       ((res/Err _) (res/Err "ERR_ARG"))
@@ -378,7 +391,7 @@
               (match o-ver
                 ((res/None) (res/Err "ERR_ARG"))
                 ((res/Some vb)
-                 (if (or (fx< (len vb) 4) (not (vers-has-draft12-p vb 0 (len vb))))
+                 (if (not (vers-has-draft12-p vb))
                    (res/Err "ERR_ARG")
                    (match o-nonc
                      ((res/None) (res/Err "ERR_ARG"))
@@ -439,7 +452,7 @@
               (match o-vers
                 ((res/None) (res/Err "ERR_CORRUPT"))
                 ((res/Some vers-b)
-                 (if (or (fx< (len vers-b) 4) (not (vers-has-draft12-p vers-b 0 (len vers-b))))
+                 (if (not (vers-has-draft12-p vers-b))
                    (res/Err "ERR_ARG")
                    (match o-root
                      ((res/None) (res/Err "ERR_CORRUPT"))

@@ -132,7 +132,7 @@
           (kind (permitreceipt-action-kind rcpt)))
       (cond ((not (and (idp cid) (fx= (permitreceipt-boot-id rcpt) (permitstate-boot-id pm))
                        (or (fx= kind (pwr/PWR-REBOOT)) (fx= kind (pwr/PWR-POWEROFF)))
-                       (fx> (len (permitreceipt-target-digest rcpt)) 0)
+                       (fx= (len (permitreceipt-target-digest rcpt)) 32)
                        (idp (permitreceipt-minter-gen rcpt)) (idp (permitreceipt-consent-epoch rcpt))
                        (idp (permitreceipt-consumer-gen rcpt)) (fx> (permitreceipt-expires-ms rcpt) 0)))
              (res/Err "ERR_ARG"))
@@ -186,10 +186,10 @@
   ;; 3. Transition request, state and Steps 1-2 (Preflight, Reserve/Burn/Latch)
   ;; ---------------------------------------------------------------------------
 
-  ;; Canonical injective encoding of a consented power action's bound arguments (boot-id, kind, reason, plat-dev).
-  ;; Used both when minting PermitReceipt and when recomputing target-digest inside PermitLock at admission/burn.
+  ;; Canonical 32-byte SHA-256 digest over the injective encoding of a consented power action's bound
+  ;; arguments (boot-id, kind, reason, plat-dev); used both at mint and under PermitLock at admission/burn.
   (def power-xn-action-digest ((boot-id i64) (kind i64) (reason str) (plat-dev i64)) -> str
-    (cat "AOS-PWR-XN-V1:" (str boot-id) ":" (str kind) ":" (str plat-dev) ":" (str (len reason)) ":" reason))
+    (sha256 (cat "AOS-PWR-XN-V1:" (str boot-id) ":" (str kind) ":" (str plat-dev) ":" (str (len reason)) ":" reason)))
 
   ;; Incoming consented REBOOT or POWEROFF request carrying actual action arguments (reason, plat-dev);
   ;; target-digest is never caller-supplied and is recomputed under PermitLock from these arguments.
