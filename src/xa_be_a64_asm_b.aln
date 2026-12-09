@@ -1282,7 +1282,11 @@
            (if (or (fx< n 8) (not (fx= (at lbl 1) 116)) (not (fx= (at lbl 2) 95)))
              nil
              (case (at lbl 3)
-               (97 (case n (13 (equal lbl "rt_actor_lock")) (16 (equal lbl "rt_actor_buckets")) (else nil)))
+               (97 (case n
+                     (13 (equal lbl "rt_actor_lock"))
+                     (16 (equal lbl "rt_actor_buckets"))
+                     (18 (equal lbl "rt_arena_epoch_gen"))
+                     (else nil)))
                (99 (case n
                      (11 (or (equal lbl "rt_cli_argc") (equal lbl "rt_cli_argv") (equal lbl "rt_cli_envp")))
                      (12 (equal lbl "rt_conn_pend"))
@@ -1512,7 +1516,8 @@
 
 ;; Partition `ir` into basic blocks `(bid rev-insns buse bdef succ-lbls exit-live fallthrough-p)`,
 ;; computing `buse`/`bdef` incrementally in one pass and tracking local `adr-lbl` (catch handlers) without a pre-scan.
-(def xa-be-a64-peep-split-blks (xs bid cur-rev cur-nonlbl seen-clr buse bdef bl-use trap-live call-use-m has-ladr lbl-m acc)
+;; When `raw-mv-p` is true, `(ret)` always preserves `x0..x7` (`536346879`) even if `(str-x 31 28 224)` ran earlier.
+(def xa-be-a64-peep-split-blks-ex (xs bid cur-rev cur-nonlbl seen-clr buse bdef bl-use trap-live call-use-m raw-mv-p has-ladr lbl-m acc)
   (if (null xs)
     (let ((acc1 (if (null cur-rev)
                   acc
@@ -1526,32 +1531,32 @@
          (let ((l (nth 1 ins)))
            (if cur-nonlbl
              (let ((nbid (fx+ bid 1)))
-               (xa-be-a64-peep-split-blks r1 nbid (list ins) nil nil 0 0 bl-use trap-live call-use-m has-ladr
+               (xa-be-a64-peep-split-blks-ex r1 nbid (list ins) nil nil 0 0 bl-use trap-live call-use-m raw-mv-p has-ladr
                  (put lbl-m l nbid)
                  (cons (list bid cur-rev buse bdef nil 0 t) acc)))
-             (xa-be-a64-peep-split-blks r1 bid (cons ins cur-rev) nil seen-clr buse bdef bl-use trap-live call-use-m has-ladr
+             (xa-be-a64-peep-split-blks-ex r1 bid (cons ins cur-rev) nil seen-clr buse bdef bl-use trap-live call-use-m raw-mv-p has-ladr
                (put lbl-m l bid) acc))))
         ((b b-far)
-         (xa-be-a64-peep-split-blks r1 (fx+ bid 1) nil nil nil 0 0 bl-use trap-live call-use-m has-ladr lbl-m
+         (xa-be-a64-peep-split-blks-ex r1 (fx+ bid 1) nil nil nil 0 0 bl-use trap-live call-use-m raw-mv-p has-ladr lbl-m
            (cons (list bid (cons ins cur-rev) buse bdef (list (nth 1 ins)) 0 nil) acc)))
         ((bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far)
          (let* ((ud (xa-be-a64-peep-live-ud ins bl-use trap-live call-use-m))
                 (buse1 (fxor buse (fxand (fxand ud 536870911) (fxxor 536870911 bdef))))
                 (tgt (if (or (eq op 'tbz) (eq op 'tbz-far) (eq op 'tbnz) (eq op 'tbnz-far))
                        (nth 3 ins) (nth 2 ins))))
-           (xa-be-a64-peep-split-blks r1 (fx+ bid 1) nil nil nil 0 0 bl-use trap-live call-use-m has-ladr lbl-m
+           (xa-be-a64-peep-split-blks-ex r1 (fx+ bid 1) nil nil nil 0 0 bl-use trap-live call-use-m raw-mv-p has-ladr lbl-m
              (cons (list bid (cons ins cur-rev) buse1 bdef (list tgt) 0 t) acc))))
         (ret
-         (let ((ex (if seen-clr 536346625 536346879)))
-           (xa-be-a64-peep-split-blks r1 (fx+ bid 1) nil nil nil 0 0 bl-use trap-live call-use-m has-ladr lbl-m
+         (let ((ex (if (and seen-clr (not raw-mv-p)) 536346625 536346879)))
+           (xa-be-a64-peep-split-blks-ex r1 (fx+ bid 1) nil nil nil 0 0 bl-use trap-live call-use-m raw-mv-p has-ladr lbl-m
              (cons (list bid (cons ins cur-rev) buse bdef nil ex nil) acc))))
         (brk
-         (xa-be-a64-peep-split-blks r1 (fx+ bid 1) nil nil nil 0 0 bl-use trap-live call-use-m has-ladr lbl-m
+         (xa-be-a64-peep-split-blks-ex r1 (fx+ bid 1) nil nil nil 0 0 bl-use trap-live call-use-m raw-mv-p has-ladr lbl-m
            (cons (list bid (cons ins cur-rev) buse bdef nil 0 nil) acc)))
         (br
          (let* ((u (xa-be-a64-peep-gbit (nth 1 ins)))
                 (buse1 (fxor buse (fxand u (fxxor 536870911 bdef)))))
-           (xa-be-a64-peep-split-blks r1 (fx+ bid 1) nil nil nil 0 0 bl-use trap-live call-use-m has-ladr lbl-m
+           (xa-be-a64-peep-split-blks-ex r1 (fx+ bid 1) nil nil nil 0 0 bl-use trap-live call-use-m raw-mv-p has-ladr lbl-m
              (cons (list bid (cons ins cur-rev) buse1 bdef nil 536870911 nil) acc))))
         (else
          (let* ((ud (xa-be-a64-peep-live-ud ins bl-use trap-live call-use-m))
@@ -1568,4 +1573,8 @@
                         (equal (nth 1 ins) 31))
                        ((or (eq op 'bl) (eq op 'blr)) nil)
                        (t seen-clr))))
-           (xa-be-a64-peep-split-blks r1 bid (cons ins cur-rev) t sc1 buse1 bdef1 bl-use trap-live call-use-m ladr1 lbl-m acc)))))))
+           (xa-be-a64-peep-split-blks-ex r1 bid (cons ins cur-rev) t sc1 buse1 bdef1 bl-use trap-live call-use-m raw-mv-p ladr1 lbl-m acc)))))))
+
+;; Legacy single-ABI wrapper for `xa-be-a64-peep-split-blks-ex` (`raw-mv-p = nil`).
+(def xa-be-a64-peep-split-blks (xs bid cur-rev cur-nonlbl seen-clr buse bdef bl-use trap-live call-use-m has-ladr lbl-m acc)
+  (xa-be-a64-peep-split-blks-ex xs bid cur-rev cur-nonlbl seen-clr buse bdef bl-use trap-live call-use-m nil has-ladr lbl-m acc))

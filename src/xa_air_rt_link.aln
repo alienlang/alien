@@ -1700,7 +1700,7 @@
                         "rt_user_cli_list" "rt_cli_call_args" "rt_static_roots_end"
                         "rt_str_empty" "rt_jit_symtab" "rt_opt_sbworker"
                         "rt_dyn_roots_head" "rt_mut_roots_head" "rt_const_roots_head"
-                        "rt_arena_stack" "rt_rem_head"
+                        "rt_arena_stack" "rt_rem_head" "rt_arena_epoch_gen"
                         "rt_cli_argc" "rt_cli_argv" "rt_cli_envp" "rt_main_stk_limit"
                         "rt_const_frozen" "rt_perm_lock" "rt_perm_ptr" "rt_perm_end"
                         "rt_sym_lock" "rt_sym_buckets" "rt_hash_seed" "rt_semi_size" "rt_multicore_active" "rt_weak_swept"

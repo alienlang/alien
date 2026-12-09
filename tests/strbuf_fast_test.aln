@@ -107,9 +107,41 @@
            (with-arena
              (let* ((s1 (strbuf-push-byte! outer 45))
                     (s2 (strbuf-push-str! s1 "inner")))
-               (strbuf-to-str s2)))))
+               (strbuf-to-str s2))))
+         (big-outer (strbuf-push-str! (strbuf-new 65536) "pre"))
+         (big-inner
+           (with-arena
+             (strbuf-to-str (strbuf-push-str! big-outer "-in"))))
+         (sib1 (with-arena (strbuf-push-str! (strbuf-new 65536) "sib1")))
+         (sib2 (with-arena (strbuf-to-str (strbuf-push-str! sib1 "-next"))))
+         (nest-ok
+           (with-arena
+             (let* ((a1 (strbuf-push-str! (strbuf-new 65536) "nest1"))
+                    (a2 (with-arena (strbuf-to-str (strbuf-push-str! a1 "-nest2")))))
+               (and (equal (strbuf-to-str a1) "nest1")
+                    (equal a2 "nest1-nest2")))))
+         (grown-ok
+           (with-arena
+             (let* (((sb0 !strbuf) (push-bytes-loop (strbuf-new 64) 0 4096))
+                    (churn (gc-churn 400 0))
+                    (_nested (with-arena (len (cat "helper-" (str churn)))))
+                    ((sb1 !strbuf) (push-bytes-loop sb0 0 65536))
+                    (s1 (strbuf-to-str sb1))
+                    ((sb2 !strbuf) (strbuf-clear! sb1))
+                    ((sb3 !strbuf) (strbuf-push-str! sb2 "after-clear")))
+               (and (fx> churn 0)
+                    (fx= (len s1) 69632)
+                    (bytes-span-eq s1 0 "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+                    (bytes-span-eq s1 4096 "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+                    (equal (strbuf-to-str sb3) "after-clear"))))))
     (and (equal (strbuf-to-str outer) "outer")
-         (equal inner-res "outer-inner"))))
+         (equal inner-res "outer-inner")
+         (equal (strbuf-to-str big-outer) "pre")
+         (equal big-inner "pre-in")
+         (equal (strbuf-to-str sib1) "sib1")
+         (equal sib2 "sib1-next")
+         nest-ok
+         grown-ok)))
 
 ;; Verify bytes-span-eq at every length 0..20 for exact match, single-byte mismatch, and bounds.
 (def- check-span-eq-lens ((hay str) (k i64)) -> bool

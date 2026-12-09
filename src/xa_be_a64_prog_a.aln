@@ -239,6 +239,7 @@
     (list 'lbl "rt_main_stk_limit") (list 'u64 0)
     (list 'lbl "rt_nur_rsv_base") (list 'u64 0)
     (list 'lbl "rt_nur_rsv_end") (list 'u64 0)
+    (list 'lbl "rt_arena_epoch_gen") (list 'u64 0)
     (list 'lbl "rt_const_frozen") (list 'u64 0)
     (list 'lbl "rt_perm_lock") (list 'u64 0)
     (list 'lbl "rt_perm_ptr") (list 'u64 0)

@@ -957,7 +957,8 @@
 ;; (src/xa_air.aln): (name gc-scanned-p qwords public-p).
 (def xav-air-tc-slot-rows () -> list
   '(
-    ("arena-base" nil 1 nil) ("arena-depth" nil 1 nil) ("arena-stack" nil 256 nil) ("base" nil 1 nil)
+    ("arena-base" nil 1 nil) ("arena-depth" nil 1 nil) ("arena-epoch" nil 1 nil) ("arena-epoch-gen" nil 1 nil)
+    ("arena-epochs" nil 64 nil) ("arena-stack" nil 256 nil) ("base" nil 1 nil)
     ("caps-mask" nil 1 nil) ("catch-records" nil 6836 nil) ("catch-top" nil 1 nil) ("efw" nil 8 nil)
     ("equal-depth" nil 1 nil) ("errbuf" nil 128 nil) ("extra-argc" nil 1 t) ("extra-args" t 1024 t)
     ("ffi-cleanup-top" nil 1 nil) ("ffi-depth" nil 1 nil) ("ffi-host-gs" nil 1 nil) ("ffi-last-err" nil 1 nil)
