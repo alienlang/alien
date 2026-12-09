@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 12 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 18 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2398,6 +2398,1903 @@ def xa_acr_links_remote_watch_exit():
         ]
     ]
 
+# Emit the per-word delta pack and relative-word recheck routines for template-delta parked images.
+def xa_acr_links_dimg_pack():
+    return [
+        [
+            sym("routine"),
+            "rt_acr_dimg_pack",
+            [
+                [sym("p"), sym("i64")],
+                [sym("n"), sym("i64")],
+                [sym("bm"), sym("i64")],
+                [sym("bit0"), sym("i64")],
+                [sym("d"), sym("i64")],
+                [sym("lim"), sym("i64")],
+                [True, sym("i64")],
+                [sym("otop"), sym("i64")],
+                [sym("act"), sym("i64")]
+            ],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [sym("if"), [sym("=="), sym("d"), 0], [sym("ret"), 0]],
+            [
+                sym("let"),
+                [[sym("i"), sym("i64"), 0], [sym("q"), sym("i64"), sym("d")]],
+                [
+                    sym("while"),
+                    [sym("<"), sym("i"), sym("n")],
+                    [
+                        sym("let*"),
+                        [
+                            [sym("idx"), sym("i64"), [sym("+"), sym("bit0"), sym("i")]],
+                            [sym("sh"), sym("i64"), [sym("and"), sym("idx"), 63]],
+                            [sym("room"), sym("i64"), [sym("-"), 64, sym("sh")]],
+                            [
+                                sym("take"),
+                                sym("i64"),
+                                [
+                                    sym("if"),
+                                    [sym("<"), [sym("-"), sym("n"), sym("i")], sym("room")],
+                                    [sym("-"), sym("n"), sym("i")],
+                                    sym("room")
+                                ]
+                            ],
+                            [
+                                sym("msk"),
+                                sym("i64"),
+                                [sym("if"), [sym("<"), sym("take"), 64], [sym("-"), [sym("shl"), 1, sym("take")], 1], -1]
+                            ],
+                            [sym("wo"), sym("i64"), [sym("+"), True, [sym("shl"), [sym("shr"), sym("idx"), 6], 3]]],
+                            [
+                                sym("rtw"),
+                                sym("i64"),
+                                [
+                                    sym("and"),
+                                    [sym("shr"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("wo")], 32], sym("sh")],
+                                    sym("msk")
+                                ]
+                            ],
+                            [
+                                sym("raw"),
+                                sym("i64"),
+                                [
+                                    sym("and"),
+                                    [sym("shr"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("wo")], 80], sym("sh")],
+                                    sym("msk")
+                                ]
+                            ],
+                            [sym("mm"), sym("i64"), 0],
+                            [sym("k"), sym("i64"), 0],
+                            [sym("pp"), sym("i64"), [sym("+"), sym("p"), [sym("shl"), sym("i"), 3]]],
+                            [sym("tp"), sym("i64"), [sym("+"), [sym("+"), True, 176], [sym("shl"), sym("idx"), 3]]],
+                            [sym("bit"), sym("i64"), 1]
+                        ],
+                        [
+                            sym("while"),
+                            [sym("<="), [sym("+"), sym("k"), 4], sym("take")],
+                            [
+                                sym("let"),
+                                [
+                                    [
+                                        sym("d0"),
+                                        sym("i64"),
+                                        [
+                                            sym("xor"),
+                                            [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pp")], 0],
+                                            [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tp")], 0]
+                                        ]
+                                    ],
+                                    [
+                                        sym("d1"),
+                                        sym("i64"),
+                                        [
+                                            sym("xor"),
+                                            [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pp")], 8],
+                                            [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tp")], 8]
+                                        ]
+                                    ],
+                                    [
+                                        sym("d2"),
+                                        sym("i64"),
+                                        [
+                                            sym("xor"),
+                                            [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pp")], 16],
+                                            [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tp")], 16]
+                                        ]
+                                    ],
+                                    [
+                                        sym("d3"),
+                                        sym("i64"),
+                                        [
+                                            sym("xor"),
+                                            [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pp")], 24],
+                                            [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tp")], 24]
+                                        ]
+                                    ]
+                                ],
+                                [
+                                    sym("if"),
+                                    [sym("!="), [sym("or"), [sym("or"), sym("d0"), sym("d1")], [sym("or"), sym("d2"), sym("d3")]], 0],
+                                    [
+                                        sym("progn"),
+                                        [sym("if"), [sym("!="), sym("d0"), 0], [sym("set!"), sym("mm"), [sym("or"), sym("mm"), sym("bit")]]],
+                                        [
+                                            sym("if"),
+                                            [sym("!="), sym("d1"), 0],
+                                            [sym("set!"), sym("mm"), [sym("or"), sym("mm"), [sym("shl"), sym("bit"), 1]]]
+                                        ],
+                                        [
+                                            sym("if"),
+                                            [sym("!="), sym("d2"), 0],
+                                            [sym("set!"), sym("mm"), [sym("or"), sym("mm"), [sym("shl"), sym("bit"), 2]]]
+                                        ],
+                                        [
+                                            sym("if"),
+                                            [sym("!="), sym("d3"), 0],
+                                            [sym("set!"), sym("mm"), [sym("or"), sym("mm"), [sym("shl"), sym("bit"), 3]]]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            [sym("set!"), sym("pp"), [sym("+"), sym("pp"), 32]],
+                            [sym("set!"), sym("tp"), [sym("+"), sym("tp"), 32]],
+                            [sym("set!"), sym("bit"), [sym("shl"), sym("bit"), 4]],
+                            [sym("set!"), sym("k"), [sym("+"), sym("k"), 4]]
+                        ],
+                        [
+                            sym("while"),
+                            [sym("<"), sym("k"), sym("take")],
+                            [
+                                sym("if"),
+                                [
+                                    sym("!="),
+                                    [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pp")], 0],
+                                    [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tp")], 0]
+                                ],
+                                [sym("set!"), sym("mm"), [sym("or"), sym("mm"), sym("bit")]]
+                            ],
+                            [sym("set!"), sym("pp"), [sym("+"), sym("pp"), 8]],
+                            [sym("set!"), sym("tp"), [sym("+"), sym("tp"), 8]],
+                            [sym("set!"), sym("bit"), [sym("shl"), sym("bit"), 1]],
+                            [sym("set!"), sym("k"), [sym("+"), sym("k"), 1]]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("!="), sym("rtw"), 0],
+                            [
+                                sym("set!"),
+                                sym("mm"),
+                                [
+                                    sym("call"),
+                                    "rt_acr_dimg_relchk",
+                                    sym("mm"),
+                                    sym("rtw"),
+                                    sym("p"),
+                                    sym("i"),
+                                    True,
+                                    sym("idx"),
+                                    sym("otop")
+                                ]
+                            ]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("!="), sym("raw"), 0],
+                            [
+                                sym("set!"),
+                                sym("mm"),
+                                [
+                                    sym("call"),
+                                    "rt_acr_dimg_relchk",
+                                    sym("mm"),
+                                    sym("raw"),
+                                    sym("p"),
+                                    sym("i"),
+                                    True,
+                                    sym("idx"),
+                                    sym("act")
+                                ]
+                            ]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("!="), sym("mm"), 0],
+                            [
+                                sym("store"),
+                                sym("i64"),
+                                [sym("i64->ptr"), [sym("+"), sym("bm"), [sym("shl"), [sym("shr"), sym("idx"), 6], 3]]],
+                                0,
+                                [
+                                    sym("or"),
+                                    [
+                                        sym("load"),
+                                        sym("i64"),
+                                        [sym("i64->ptr"), [sym("+"), sym("bm"), [sym("shl"), [sym("shr"), sym("idx"), 6], 3]]],
+                                        0
+                                    ],
+                                    [sym("shl"), sym("mm"), sym("sh")]
+                                ]
+                            ]
+                        ],
+                        [
+                            sym("while"),
+                            [sym("!="), sym("mm"), 0],
+                            [sym("if"), [sym("u>"), [sym("+"), sym("q"), 8], sym("lim")], [sym("ret"), 0]],
+                            [
+                                sym("store"),
+                                sym("i64"),
+                                [sym("i64->ptr"), sym("q")],
+                                0,
+                                [
+                                    sym("loadx"),
+                                    sym("i64"),
+                                    [sym("i64->ptr"), sym("p")],
+                                    [sym("+"), sym("i"), [sym("ctz"), sym("mm")]],
+                                    8,
+                                    0
+                                ]
+                            ],
+                            [sym("set!"), sym("q"), [sym("+"), sym("q"), 8]],
+                            [sym("set!"), sym("mm"), [sym("and"), sym("mm"), [sym("-"), sym("mm"), 1]]]
+                        ],
+                        [sym("set!"), sym("i"), [sym("+"), sym("i"), sym("take")]]
+                    ]
+                ],
+                [sym("ret"), sym("q")]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_acr_dimg_relchk",
+            [
+                [sym("mm"), sym("i64")],
+                [sym("rw"), sym("i64")],
+                [sym("p"), sym("i64")],
+                [sym("i"), sym("i64")],
+                [True, sym("i64")],
+                [sym("idx"), sym("i64")],
+                [sym("base"), sym("i64")]
+            ],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [[sym("m"), sym("i64"), sym("mm")], [sym("r"), sym("i64"), sym("rw")]],
+                [
+                    sym("while"),
+                    [sym("!="), sym("r"), 0],
+                    [
+                        sym("let*"),
+                        [[sym("k"), sym("i64"), [sym("ctz"), sym("r")]], [sym("b"), sym("i64"), [sym("shl"), 1, sym("k")]]],
+                        [
+                            sym("if"),
+                            [
+                                sym("=="),
+                                [sym("loadx"), sym("i64"), [sym("i64->ptr"), sym("p")], [sym("+"), sym("i"), sym("k")], 8, 0],
+                                [
+                                    sym("+"),
+                                    [sym("loadx"), sym("i64"), [sym("i64->ptr"), True], [sym("+"), sym("idx"), sym("k")], 8, 176],
+                                    sym("base")
+                                ]
+                            ],
+                            [sym("set!"), sym("m"), [sym("and"), sym("m"), [sym("xor"), sym("b"), -1]]],
+                            [sym("set!"), sym("m"), [sym("or"), sym("m"), sym("b")]]
+                        ],
+                        [sym("set!"), sym("r"), [sym("and"), sym("r"), [sym("-"), sym("r"), 1]]]
+                    ]
+                ],
+                [sym("ret"), sym("m")]
+            ]
+        ]
+    ]
+
+# Emit the per-word delta unpack and whole-image trial pack for template-delta parked images.
+def xa_acr_links_dimg_unpack():
+    return [
+        [
+            sym("routine"),
+            "rt_acr_dimg_unpack",
+            [
+                [sym("p"), sym("i64")],
+                [sym("n"), sym("i64")],
+                [sym("bm"), sym("i64")],
+                [sym("bit0"), sym("i64")],
+                [sym("q0"), sym("i64")],
+                [True, sym("i64")],
+                [sym("otop"), sym("i64")],
+                [sym("act"), sym("i64")],
+                [sym("skipz"), sym("i64")]
+            ],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [[sym("i"), sym("i64"), 0], [sym("q"), sym("i64"), sym("q0")]],
+                [
+                    sym("if"),
+                    [sym("=="), sym("skipz"), 0],
+                    [
+                        sym("let"),
+                        [
+                            [sym("dst"), sym("i64"), sym("p")],
+                            [sym("src"), sym("i64"), [sym("+"), [sym("+"), True, 176], [sym("shl"), sym("bit0"), 3]]],
+                            [sym("rem"), sym("i64"), sym("n")]
+                        ],
+                        [
+                            sym("while"),
+                            [sym(">="), sym("rem"), 4],
+                            [
+                                sym("store"),
+                                sym("i64"),
+                                [sym("i64->ptr"), sym("dst")],
+                                0,
+                                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("src")], 0]
+                            ],
+                            [
+                                sym("store"),
+                                sym("i64"),
+                                [sym("i64->ptr"), sym("dst")],
+                                8,
+                                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("src")], 8]
+                            ],
+                            [
+                                sym("store"),
+                                sym("i64"),
+                                [sym("i64->ptr"), sym("dst")],
+                                16,
+                                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("src")], 16]
+                            ],
+                            [
+                                sym("store"),
+                                sym("i64"),
+                                [sym("i64->ptr"), sym("dst")],
+                                24,
+                                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("src")], 24]
+                            ],
+                            [sym("set!"), sym("dst"), [sym("+"), sym("dst"), 32]],
+                            [sym("set!"), sym("src"), [sym("+"), sym("src"), 32]],
+                            [sym("set!"), sym("rem"), [sym("-"), sym("rem"), 4]]
+                        ],
+                        [
+                            sym("while"),
+                            [sym(">"), sym("rem"), 0],
+                            [
+                                sym("store"),
+                                sym("i64"),
+                                [sym("i64->ptr"), sym("dst")],
+                                0,
+                                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("src")], 0]
+                            ],
+                            [sym("set!"), sym("dst"), [sym("+"), sym("dst"), 8]],
+                            [sym("set!"), sym("src"), [sym("+"), sym("src"), 8]],
+                            [sym("set!"), sym("rem"), [sym("-"), sym("rem"), 1]]
+                        ]
+                    ]
+                ],
+                [
+                    sym("while"),
+                    [sym("<"), sym("i"), sym("n")],
+                    [
+                        sym("let*"),
+                        [
+                            [sym("idx"), sym("i64"), [sym("+"), sym("bit0"), sym("i")]],
+                            [sym("sh"), sym("i64"), [sym("and"), sym("idx"), 63]],
+                            [sym("room"), sym("i64"), [sym("-"), 64, sym("sh")]],
+                            [
+                                sym("take"),
+                                sym("i64"),
+                                [
+                                    sym("if"),
+                                    [sym("<"), [sym("-"), sym("n"), sym("i")], sym("room")],
+                                    [sym("-"), sym("n"), sym("i")],
+                                    sym("room")
+                                ]
+                            ],
+                            [
+                                sym("msk"),
+                                sym("i64"),
+                                [sym("if"), [sym("<"), sym("take"), 64], [sym("-"), [sym("shl"), 1, sym("take")], 1], -1]
+                            ],
+                            [sym("wo"), sym("i64"), [sym("+"), True, [sym("shl"), [sym("shr"), sym("idx"), 6], 3]]],
+                            [
+                                sym("rtw"),
+                                sym("i64"),
+                                [
+                                    sym("and"),
+                                    [sym("shr"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("wo")], 32], sym("sh")],
+                                    sym("msk")
+                                ]
+                            ],
+                            [
+                                sym("raw"),
+                                sym("i64"),
+                                [
+                                    sym("and"),
+                                    [sym("shr"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("wo")], 80], sym("sh")],
+                                    sym("msk")
+                                ]
+                            ],
+                            [
+                                sym("bw"),
+                                sym("i64"),
+                                [
+                                    sym("and"),
+                                    [
+                                        sym("shr"),
+                                        [
+                                            sym("load"),
+                                            sym("i64"),
+                                            [sym("i64->ptr"), [sym("+"), sym("bm"), [sym("shl"), [sym("shr"), sym("idx"), 6], 3]]],
+                                            0
+                                        ],
+                                        sym("sh")
+                                    ],
+                                    sym("msk")
+                                ]
+                            ]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("!="), sym("skipz"), 0],
+                            [
+                                sym("let"),
+                                [
+                                    [
+                                        sym("nzw"),
+                                        sym("i64"),
+                                        [
+                                            sym("and"),
+                                            [sym("shr"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("wo")], 128], sym("sh")],
+                                            sym("msk")
+                                        ]
+                                    ]
+                                ],
+                                [
+                                    sym("while"),
+                                    [sym("!="), sym("nzw"), 0],
+                                    [
+                                        sym("let"),
+                                        [[sym("k"), sym("i64"), [sym("ctz"), sym("nzw")]]],
+                                        [
+                                            sym("storex"),
+                                            sym("i64"),
+                                            [sym("i64->ptr"), sym("p")],
+                                            [sym("+"), sym("i"), sym("k")],
+                                            8,
+                                            0,
+                                            [sym("loadx"), sym("i64"), [sym("i64->ptr"), True], [sym("+"), sym("idx"), sym("k")], 8, 176]
+                                        ],
+                                        [sym("set!"), sym("nzw"), [sym("and"), sym("nzw"), [sym("-"), sym("nzw"), 1]]]
+                                    ]
+                                ],
+                                [
+                                    sym("let"),
+                                    [[sym("rw"), sym("i64"), [sym("or"), sym("rtw"), sym("raw")]]],
+                                    [
+                                        sym("while"),
+                                        [sym("!="), sym("rw"), 0],
+                                        [
+                                            sym("let"),
+                                            [[sym("k"), sym("i64"), [sym("ctz"), sym("rw")]]],
+                                            [
+                                                sym("storex"),
+                                                sym("i64"),
+                                                [sym("i64->ptr"), sym("p")],
+                                                [sym("+"), sym("i"), sym("k")],
+                                                8,
+                                                0,
+                                                [sym("loadx"), sym("i64"), [sym("i64->ptr"), True], [sym("+"), sym("idx"), sym("k")], 8, 176]
+                                            ],
+                                            [sym("set!"), sym("rw"), [sym("and"), sym("rw"), [sym("-"), sym("rw"), 1]]]
+                                        ]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("!="), [sym("or"), [sym("or"), sym("rtw"), sym("raw")], sym("bw")], 0],
+                            [
+                                sym("let"),
+                                [[sym("pp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("p"), [sym("shl"), sym("i"), 3]]]]],
+                                [
+                                    sym("while"),
+                                    [sym("!="), sym("rtw"), 0],
+                                    [
+                                        sym("let"),
+                                        [[sym("k"), sym("i64"), [sym("ctz"), sym("rtw")]]],
+                                        [
+                                            sym("storex"),
+                                            sym("i64"),
+                                            sym("pp"),
+                                            sym("k"),
+                                            8,
+                                            0,
+                                            [sym("+"), [sym("loadx"), sym("i64"), sym("pp"), sym("k"), 8, 0], sym("otop")]
+                                        ],
+                                        [sym("set!"), sym("rtw"), [sym("and"), sym("rtw"), [sym("-"), sym("rtw"), 1]]]
+                                    ]
+                                ],
+                                [
+                                    sym("while"),
+                                    [sym("!="), sym("raw"), 0],
+                                    [
+                                        sym("let"),
+                                        [[sym("k"), sym("i64"), [sym("ctz"), sym("raw")]]],
+                                        [
+                                            sym("storex"),
+                                            sym("i64"),
+                                            sym("pp"),
+                                            sym("k"),
+                                            8,
+                                            0,
+                                            [sym("+"), [sym("loadx"), sym("i64"), sym("pp"), sym("k"), 8, 0], sym("act")]
+                                        ],
+                                        [sym("set!"), sym("raw"), [sym("and"), sym("raw"), [sym("-"), sym("raw"), 1]]]
+                                    ]
+                                ],
+                                [
+                                    sym("while"),
+                                    [sym("!="), sym("bw"), 0],
+                                    [
+                                        sym("storex"),
+                                        sym("i64"),
+                                        sym("pp"),
+                                        [sym("ctz"), sym("bw")],
+                                        8,
+                                        0,
+                                        [sym("load"), sym("i64"), [sym("i64->ptr"), sym("q")], 0]
+                                    ],
+                                    [sym("set!"), sym("q"), [sym("+"), sym("q"), 8]],
+                                    [sym("set!"), sym("bw"), [sym("and"), sym("bw"), [sym("-"), sym("bw"), 1]]]
+                                ]
+                            ]
+                        ],
+                        [sym("set!"), sym("i"), [sym("+"), sym("i"), sym("take")]]
+                    ]
+                ],
+                [sym("ret"), sym("q")]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_acr_dimg_try",
+            [
+                [True, sym("i64")],
+                [sym("tc"), sym("i64")],
+                [sym("srsp"), sym("i64")],
+                [sym("used"), sym("i64")],
+                [sym("bm"), sym("i64")],
+                [sym("nbw"), sym("i64")],
+                [sym("lim"), sym("i64")],
+                [sym("otop"), sym("i64")],
+                [sym("act"), sym("i64")]
+            ],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("memset"),
+                [sym("i64->ptr"), sym("bm")],
+                [sym("trunc"), sym("i8"), 0],
+                [sym("shl"), sym("nbw"), 3]
+            ],
+            [
+                sym("let*"),
+                [
+                    [
+                        sym("q0"),
+                        sym("i64"),
+                        [
+                            sym("call"),
+                            "rt_acr_dimg_pack",
+                            [sym("+"), sym("tc"), 122880],
+                            14,
+                            sym("bm"),
+                            0,
+                            [sym("+"), sym("bm"), [sym("shl"), sym("nbw"), 3]],
+                            sym("lim"),
+                            True,
+                            sym("otop"),
+                            sym("act")
+                        ]
+                    ],
+                    [
+                        sym("q1"),
+                        sym("i64"),
+                        [
+                            sym("call"),
+                            "rt_acr_dimg_pack",
+                            [sym("+"), sym("tc"), 8],
+                            63,
+                            sym("bm"),
+                            14,
+                            sym("q0"),
+                            sym("lim"),
+                            True,
+                            sym("otop"),
+                            sym("act")
+                        ]
+                    ],
+                    [
+                        sym("q2"),
+                        sym("i64"),
+                        [
+                            sym("call"),
+                            "rt_acr_dimg_pack",
+                            [sym("+"), sym("tc"), 63392],
+                            4,
+                            sym("bm"),
+                            77,
+                            sym("q1"),
+                            sym("lim"),
+                            True,
+                            sym("otop"),
+                            sym("act")
+                        ]
+                    ],
+                    [
+                        sym("q3"),
+                        sym("i64"),
+                        [
+                            sym("call"),
+                            "rt_acr_dimg_pack",
+                            [sym("+"), sym("tc"), 65472],
+                            8,
+                            sym("bm"),
+                            81,
+                            sym("q2"),
+                            sym("lim"),
+                            True,
+                            sym("otop"),
+                            sym("act")
+                        ]
+                    ],
+                    [
+                        sym("q4"),
+                        sym("i64"),
+                        [
+                            sym("call"),
+                            "rt_acr_dimg_pack",
+                            [sym("+"), sym("tc"), 69632],
+                            21,
+                            sym("bm"),
+                            89,
+                            sym("q3"),
+                            sym("lim"),
+                            True,
+                            sym("otop"),
+                            sym("act")
+                        ]
+                    ]
+                ],
+                [
+                    sym("ret"),
+                    [
+                        sym("call"),
+                        "rt_acr_dimg_pack",
+                        sym("srsp"),
+                        [sym("shr"), sym("used"), 3],
+                        sym("bm"),
+                        110,
+                        sym("q4"),
+                        sym("lim"),
+                        True,
+                        sym("otop"),
+                        sym("act")
+                    ]
+                ]
+            ]
+        ]
+    ]
+
+# Emit the lock-free fan-in lane of native main's mailbox: green senders on workers push single immediate words onto
+# a Treiber stack instead of contending for main's mailbox lock. Every locked delivery to main first spills the lane
+# into the queue, and main takes the lane under its lock only once the queue is empty. The head word packs the
+# newest node with the lane depth in bits 48..63; nodes are 16 bytes (+0 next, +8 word) from worker magazines
+# (sched TC+127696) refilled from the worker return batch (slot+8) or the shared free stack acr_mlane_free.
+def xa_acr_links_mlane():
+    return [
+        [
+            sym("routine"),
+            "rt_acr_mlane_node",
+            None,
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [
+                        sym("mw"),
+                        sym("i64"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 122896]], 0]
+                    ],
+                    [
+                        sym("slot"),
+                        sym("i64"),
+                        [
+                            sym("if"),
+                            [sym("!="), sym("mw"), 0],
+                            [sym("+"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("mw")], 48], 127696],
+                            0
+                        ]
+                    ]
+                ],
+                [sym("if"), [sym("=="), sym("slot"), 0], [sym("ret"), 0]],
+                [
+                    sym("let"),
+                    [[sym("h"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("slot")], 0]]],
+                    [
+                        sym("if"),
+                        [sym("=="), sym("h"), 0],
+                        [
+                            sym("progn"),
+                            [sym("set!"), sym("h"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("slot")], 8]],
+                            [
+                                sym("if"),
+                                [sym("!="), sym("h"), 0],
+                                [
+                                    sym("progn"),
+                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("slot")], 8, 0],
+                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("slot")], 16, 0],
+                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("slot")], 24, 0]
+                                ],
+                                [
+                                    sym("set!"),
+                                    sym("h"),
+                                    [sym("xchg"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_mlane_free"]], 0, 0]
+                                ]
+                            ],
+                            [
+                                sym("if"),
+                                [sym("=="), sym("h"), 0],
+                                [
+                                    sym("let"),
+                                    [
+                                        [sym("m"), sym("i64"), [sym("sys"), sym("mmap"), 0, 65536, 3, 34, -1, 0]],
+                                        [sym("i"), sym("i64"), 1]
+                                    ],
+                                    [sym("if"), [sym("or"), [sym("<="), sym("m"), 0], [sym("u>"), sym("m"), -4096]], [sym("ret"), 0]],
+                                    [
+                                        sym("while"),
+                                        [sym("<"), sym("i"), 4096],
+                                        [
+                                            sym("store"),
+                                            sym("i64"),
+                                            [sym("i64->ptr"), [sym("+"), sym("m"), [sym("shl"), sym("i"), 4]]],
+                                            0,
+                                            [
+                                                sym("if"),
+                                                [sym("<"), sym("i"), 4095],
+                                                [sym("+"), sym("m"), [sym("shl"), [sym("+"), sym("i"), 1], 4]],
+                                                0
+                                            ]
+                                        ],
+                                        [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
+                                    ],
+                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("m")], 0, [sym("+"), sym("m"), 16]],
+                                    [sym("set!"), sym("h"), sym("m")]
+                                ]
+                            ]
+                        ]
+                    ],
+                    [
+                        sym("store"),
+                        sym("i64"),
+                        [sym("i64->ptr"), sym("slot")],
+                        0,
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), sym("h")], 0]
+                    ],
+                    [sym("ret"), sym("h")]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_acr_mlane_free_chain",
+            [[sym("first"), sym("i64")], [sym("last"), sym("i64")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [[sym("fp"), sym("i64"), [sym("sym-addr"), "acr_mlane_free"]], [sym("done"), sym("i64"), 0]],
+                [
+                    sym("while"),
+                    [sym("=="), sym("done"), 0],
+                    [
+                        sym("let"),
+                        [[sym("old"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("fp")], 0]]],
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("last")], 0, sym("old")],
+                        [
+                            sym("let-mv"),
+                            [[sym("_seen"), sym("i64")], [sym("ok"), sym("b1")]],
+                            [sym("cas"), sym("i64"), [sym("i64->ptr"), sym("fp")], 0, sym("old"), sym("first")],
+                            [sym("if"), sym("ok"), [sym("set!"), sym("done"), 1]]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_acr_mlane_push",
+            [[sym("act"), sym("i64")], [sym("word"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [sym("impl"), [sym("acr-lib"), [sym("ret"), 0]]],
+            [
+                sym("if"),
+                [
+                    sym("!="),
+                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_sim_seed"]], 0],
+                    0
+                ],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("let*"),
+                [
+                    [
+                        sym("mcap"),
+                        sym("i64"),
+                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_max_mbox"]], 0]
+                    ],
+                    [sym("hp"), sym("i64"), [sym("sym-addr"), "acr_mlane_head"]],
+                    [sym("h"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("hp")], 0]]
+                ],
+                [
+                    sym("if"),
+                    [
+                        sym("or"),
+                        [sym("<"), sym("mcap"), 65536],
+                        [
+                            sym(">="),
+                            [
+                                sym("+"),
+                                [
+                                    sym("+"),
+                                    [
+                                        sym("+"),
+                                        [sym("shr"), sym("h"), 48],
+                                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("act")], 168]
+                                    ],
+                                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("act")], 224]
+                                ],
+                                8192
+                            ],
+                            sym("mcap")
+                        ]
+                    ],
+                    [sym("ret"), 0]
+                ],
+                [
+                    sym("if"),
+                    [sym(">="), [sym("shr"), sym("h"), 48], 64],
+                    [
+                        sym("let"),
+                        [[sym("mlk"), sym("i64"), [sym("+"), sym("act"), 64]]],
+                        [
+                            sym("if"),
+                            [sym("=="), [sym("xchg"), sym("i64"), [sym("i64->ptr"), sym("mlk")], 0, 1], 0],
+                            [
+                                sym("let"),
+                                [[sym("sr"), sym("i64"), [sym("call"), "rt_acr_mlane_spill_locked", sym("act")]]],
+                                [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("mlk")], 0, 0],
+                                [sym("if"), [sym("<"), sym("sr"), 0], [sym("ret"), 0]],
+                                [sym("set!"), sym("h"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("hp")], 0]]
+                            ]
+                        ]
+                    ]
+                ],
+                [sym("if"), [sym(">="), [sym("shr"), sym("h"), 48], 4096], [sym("ret"), 0]],
+                [
+                    sym("let"),
+                    [[sym("n"), sym("i64"), [sym("call"), "rt_acr_mlane_node"]], [sym("done"), sym("i64"), 0]],
+                    [sym("if"), [sym("=="), sym("n"), 0], [sym("ret"), 0]],
+                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("n")], 8, sym("word")],
+                    [
+                        sym("while"),
+                        [sym("=="), sym("done"), 0],
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("n")], 0, [sym("and"), sym("h"), 281474976710655]],
+                        [
+                            sym("let-mv"),
+                            [[sym("seen"), sym("i64")], [sym("ok"), sym("b1")]],
+                            [
+                                sym("cas"),
+                                sym("i64"),
+                                [sym("i64->ptr"), sym("hp")],
+                                0,
+                                sym("h"),
+                                [sym("or"), sym("n"), [sym("shl"), [sym("+"), [sym("shr"), sym("h"), 48], 1], 48]]
+                            ],
+                            [
+                                sym("if"),
+                                sym("ok"),
+                                [sym("set!"), sym("done"), 1],
+                                [
+                                    sym("progn"),
+                                    [sym("set!"), sym("h"), sym("seen")],
+                                    [
+                                        sym("if"),
+                                        [sym(">="), [sym("shr"), sym("h"), 48], 4096],
+                                        [
+                                            sym("let"),
+                                            [[sym("slot"), sym("i64"), [sym("call"), "rt_acr_mag_slot", 127696]]],
+                                            [
+                                                sym("store"),
+                                                sym("i64"),
+                                                [sym("i64->ptr"), sym("n")],
+                                                0,
+                                                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("slot")], 0]
+                                            ],
+                                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("slot")], 0, sym("n")],
+                                            [sym("ret"), 0]
+                                        ]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ],
+                    [
+                        sym("if"),
+                        [
+                            sym("and"),
+                            [sym("=="), sym("h"), 0],
+                            [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("act")], 120], 0]
+                        ],
+                        [
+                            sym("progn"),
+                            [sym("xadd"), sym("i64"), [sym("i64->ptr"), sym("act")], 152, 1],
+                            [sym("sys-void"), sym("futex"), [sym("+"), sym("act"), 152], 129, 1, 0, 0, 0]
+                        ]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_wake_stats"]], 0], 1],
+                        [sym("call-void"), "rt_acr_wake_stat_k", 6]
+                    ],
+                    [sym("ret"), 1]
+                ]
+            ]
+        ]
+    ]
+
+# Emit lock-free per-green-actor immediate fan-in lane (act+152) and worker return-batch helpers.
+# local
+def xa_acr_links_glane_routines():
+    return [
+        [
+            sym("routine"),
+            "rt_acr_mlane_ret_one",
+            [[sym("node"), sym("i64")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [
+                        sym("mw"),
+                        sym("i64"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 122896]], 0]
+                    ],
+                    [
+                        sym("slot"),
+                        sym("i64"),
+                        [
+                            sym("if"),
+                            [sym("!="), sym("mw"), 0],
+                            [sym("+"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("mw")], 48], 127696],
+                            0
+                        ]
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [sym("=="), sym("slot"), 0],
+                    [
+                        sym("progn"),
+                        [sym("call-void"), "rt_acr_mlane_free_chain", sym("node"), sym("node")],
+                        [sym("ret")]
+                    ]
+                ],
+                [
+                    sym("let"),
+                    [
+                        [sym("hd"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("slot")], 8]],
+                        [
+                            sym("cnt"),
+                            sym("i64"),
+                            [sym("+"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("slot")], 24], 1]
+                        ]
+                    ],
+                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("node")], 0, sym("hd")],
+                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("slot")], 8, sym("node")],
+                    [
+                        sym("if"),
+                        [sym("=="), sym("hd"), 0],
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("slot")], 16, sym("node")]
+                    ],
+                    [
+                        sym("if"),
+                        [sym(">="), sym("cnt"), 256],
+                        [
+                            sym("let"),
+                            [[sym("tl"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("slot")], 16]]],
+                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("slot")], 8, 0],
+                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("slot")], 16, 0],
+                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("slot")], 24, 0],
+                            [sym("call-void"), "rt_acr_mlane_free_chain", sym("node"), sym("tl")]
+                        ],
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("slot")], 24, sym("cnt")]
+                    ]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_acr_mlane_free_list",
+            [[sym("first"), sym("i64")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard")],
+            [sym("if"), [sym("=="), sym("first"), 0], [sym("ret")]],
+            [
+                sym("let"),
+                [[sym("p"), sym("i64"), sym("first")], [sym("last"), sym("i64"), sym("first")]],
+                [
+                    sym("while"),
+                    [sym("!="), sym("p"), 0],
+                    [sym("set!"), sym("last"), sym("p")],
+                    [sym("set!"), sym("p"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("p")], 0]]
+                ],
+                [sym("call-void"), "rt_acr_mlane_free_chain", sym("first"), sym("last")]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_acr_glane_wake",
+            [[sym("act"), sym("i64")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [
+                    [sym("mlk"), sym("i64"), [sym("+"), sym("act"), 64]],
+                    [
+                        sym("warr"),
+                        sym("i64"),
+                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_workers_ptr"]], 0]
+                    ],
+                    [
+                        sym("cur_w"),
+                        sym("i64"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 122896]], 0]
+                    ],
+                    [sym("w"), sym("i64"), 0],
+                    [sym("need_wake"), sym("i64"), 0],
+                    [sym("wake_peer"), sym("i64"), 0]
+                ],
+                [
+                    sym("if"),
+                    [sym("!="), [sym("xchg"), sym("i64"), [sym("i64->ptr"), sym("mlk")], 0, 1], 0],
+                    [sym("call-void"), "rt_spin_lock", sym("mlk")]
+                ],
+                [
+                    sym("if"),
+                    [
+                        sym("and"),
+                        [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 88], 0],
+                        [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("act")], 16], 4],
+                        [sym("!="), sym("warr"), 0]
+                    ],
+                    [
+                        sym("let"),
+                        [[sym("widx"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("act")], 8]]],
+                        [
+                            sym("while"),
+                            [sym(">="), sym("widx"), 0],
+                            [sym("set!"), sym("w"), [sym("+"), sym("warr"), [sym("*"), sym("widx"), 192]]],
+                            [
+                                sym("if"),
+                                [sym("!="), [sym("xchg"), sym("i64"), [sym("i64->ptr"), sym("w")], 0, 1], 0],
+                                [sym("call-void"), "rt_spin_lock", sym("w")]
+                            ],
+                            [
+                                sym("let"),
+                                [[sym("widx2"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("act")], 8]]],
+                                [
+                                    sym("if"),
+                                    [sym("=="), sym("widx2"), sym("widx")],
+                                    [
+                                        sym("progn"),
+                                        [
+                                            sym("if"),
+                                            [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 16], 4],
+                                            [
+                                                sym("progn"),
+                                                [
+                                                    sym("if"),
+                                                    [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 144], 0],
+                                                    [sym("call-void"), "rt_acr_timer_remove_locked", sym("w"), sym("act")]
+                                                ],
+                                                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("act")], 16, 0],
+                                                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("act")], 128, 0],
+                                                [sym("call-void"), "rt_acr_runq_push_locked", sym("w"), sym("act")],
+                                                [sym("set!"), sym("wake_peer"), 1],
+                                                [
+                                                    sym("if"),
+                                                    [sym("!="), sym("w"), sym("cur_w")],
+                                                    [sym("set!"), sym("need_wake"), [sym("call"), "rt_acr_claim_worker_wake_ex", sym("w")]]
+                                                ]
+                                            ]
+                                        ],
+                                        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("w")], 0, 0],
+                                        [sym("break")]
+                                    ],
+                                    [
+                                        sym("progn"),
+                                        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("w")], 0, 0],
+                                        [sym("set!"), sym("widx"), sym("widx2")]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ]
+                ],
+                [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("mlk")], 0, 0],
+                [
+                    sym("if"),
+                    [sym("!="), sym("need_wake"), 0],
+                    [sym("call-void"), "rt_acr_signal_worker", sym("w"), sym("need_wake")]
+                ],
+                [
+                    sym("if"),
+                    [sym("and"), [sym("!="), sym("wake_peer"), 0], [sym("=="), sym("need_wake"), 0]],
+                    [sym("call-void"), "rt_acr_wake_sleeping_peer", sym("w")]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_acr_glane_push",
+            [[sym("act"), sym("i64")], [sym("word"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [sym("impl"), [sym("acr-lib"), [sym("ret"), 0]]],
+            [
+                sym("let*"),
+                [
+                    [
+                        sym("mcap"),
+                        sym("i64"),
+                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_max_mbox"]], 0]
+                    ],
+                    [sym("hp"), sym("i64"), [sym("+"), sym("act"), 152]],
+                    [sym("h"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("hp")], 0]]
+                ],
+                [sym("if"), [sym("!="), [sym("and"), sym("h"), 1], 0], [sym("ret"), -3]],
+                [
+                    sym("if"),
+                    [
+                        sym("or"),
+                        [sym("=="), [sym("and"), sym("h"), 2], 0],
+                        [sym("<"), sym("mcap"), 65536],
+                        [sym(">="), [sym("shr"), sym("h"), 48], 4096]
+                    ],
+                    [sym("ret"), 0]
+                ],
+                [
+                    sym("let"),
+                    [
+                        [
+                            sym("dm"),
+                            sym("i64"),
+                            [
+                                sym("+"),
+                                [sym("shr"), sym("h"), 48],
+                                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("act")], 168]
+                            ]
+                        ]
+                    ],
+                    [
+                        sym("if"),
+                        [sym(">="), [sym("+"), sym("dm"), 12288], sym("mcap")],
+                        [
+                            sym("let"),
+                            [
+                                [
+                                    sym("plen"),
+                                    sym("i64"),
+                                    [
+                                        sym("if"),
+                                        [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("act")], 112], 0],
+                                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("act")], 224],
+                                        0
+                                    ]
+                                ]
+                            ],
+                            [
+                                sym("if"),
+                                [sym(">="), [sym("+"), [sym("+"), sym("dm"), sym("plen")], 8192], sym("mcap")],
+                                [sym("ret"), 0]
+                            ]
+                        ]
+                    ]
+                ],
+                [
+                    sym("let*"),
+                    [
+                        [
+                            sym("mw"),
+                            sym("i64"),
+                            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 122896]], 0]
+                        ],
+                        [
+                            sym("slot"),
+                            sym("i64"),
+                            [
+                                sym("if"),
+                                [sym("!="), sym("mw"), 0],
+                                [sym("+"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("mw")], 48], 127696],
+                                0
+                            ]
+                        ],
+                        [
+                            sym("n"),
+                            sym("i64"),
+                            [
+                                sym("if"),
+                                [sym("!="), sym("slot"), 0],
+                                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("slot")], 0],
+                                0
+                            ]
+                        ],
+                        [sym("done"), sym("i64"), 0]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("!="), sym("n"), 0],
+                        [
+                            sym("store"),
+                            sym("i64"),
+                            [sym("i64->ptr"), sym("slot")],
+                            0,
+                            [sym("load"), sym("i64"), [sym("i64->ptr"), sym("n")], 0]
+                        ],
+                        [sym("set!"), sym("n"), [sym("call"), "rt_acr_mlane_node"]]
+                    ],
+                    [sym("if"), [sym("=="), sym("n"), 0], [sym("ret"), 0]],
+                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("n")], 8, sym("word")],
+                    [
+                        sym("while"),
+                        [sym("=="), sym("done"), 0],
+                        [
+                            sym("if"),
+                            [sym("!="), [sym("and"), sym("h"), 3], 2],
+                            [
+                                sym("progn"),
+                                [
+                                    sym("store"),
+                                    sym("i64"),
+                                    [sym("i64->ptr"), sym("n")],
+                                    0,
+                                    [sym("load"), sym("i64"), [sym("i64->ptr"), sym("slot")], 0]
+                                ],
+                                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("slot")], 0, sym("n")],
+                                [sym("ret"), [sym("if"), [sym("!="), [sym("and"), sym("h"), 1], 0], -3, 0]]
+                            ]
+                        ],
+                        [
+                            sym("if"),
+                            [sym(">="), [sym("shr"), sym("h"), 48], 4096],
+                            [
+                                sym("progn"),
+                                [
+                                    sym("store"),
+                                    sym("i64"),
+                                    [sym("i64->ptr"), sym("n")],
+                                    0,
+                                    [sym("load"), sym("i64"), [sym("i64->ptr"), sym("slot")], 0]
+                                ],
+                                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("slot")], 0, sym("n")],
+                                [sym("ret"), 0]
+                            ]
+                        ],
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("n")], 0, [sym("and"), sym("h"), 281474976710652]],
+                        [
+                            sym("let-mv"),
+                            [[sym("seen"), sym("i64")], [sym("ok"), sym("b1")]],
+                            [
+                                sym("cas"),
+                                sym("i64"),
+                                [sym("i64->ptr"), sym("hp")],
+                                0,
+                                sym("h"),
+                                [sym("or"), [sym("or"), sym("n"), 2], [sym("shl"), [sym("+"), [sym("shr"), sym("h"), 48], 1], 48]]
+                            ],
+                            [
+                                sym("if"),
+                                sym("ok"),
+                                [sym("set!"), sym("done"), 1],
+                                [sym("progn"), [sym("spin-hint")], [sym("set!"), sym("h"), sym("seen")]]
+                            ]
+                        ]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("act")], 16], 4],
+                        [sym("call-void"), "rt_acr_glane_wake", sym("act")]
+                    ],
+                    [sym("ret"), 1]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_acr_glane_spill_locked",
+            [[sym("act"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [sym("hp"), sym("i64"), [sym("+"), sym("act"), 152]],
+                    [sym("h0"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("hp")], 0]]
+                ],
+                [
+                    sym("if"),
+                    [sym("or"), [sym("=="), [sym("shr"), sym("h0"), 48], 0], [sym("!="), [sym("and"), sym("h0"), 1], 0]],
+                    [sym("ret"), 0]
+                ],
+                [
+                    sym("let"),
+                    [[sym("c"), sym("i64"), [sym("xchg"), sym("i64"), [sym("i64->ptr"), sym("hp")], 0, 2]]],
+                    [sym("if"), [sym("=="), [sym("shr"), sym("c"), 48], 0], [sym("ret"), 0]],
+                    [
+                        sym("let"),
+                        [
+                            [
+                                sym("rem"),
+                                sym("i64"),
+                                [
+                                    sym("call"),
+                                    "rt_acr_mlane_append_chain",
+                                    sym("act"),
+                                    [sym("call"), "rt_acr_mlane_reverse", [sym("and"), sym("c"), 281474976710652]]
+                                ]
+                            ]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("!="), sym("rem"), 0],
+                            [sym("progn"), [sym("call-void"), "rt_acr_mlane_free_list", sym("rem")], [sym("ret"), -2]]
+                        ],
+                        [sym("ret"), 0]
+                    ]
+                ]
+            ]
+        ]
+    ]
+
+# Emit batched worker local ID allocation and worker send-target cache helpers.
+# local
+def xa_acr_links_fast_helpers():
+    return [
+        [
+            sym("routine"),
+            "rt_acr_alloc_lid",
+            None,
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("if"),
+                [
+                    sym("and"),
+                    [
+                        sym(">"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_live_actors"]], 0],
+                        256
+                    ],
+                    [
+                        sym("=="),
+                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_sim_seed"]], 0],
+                        0
+                    ]
+                ],
+                [
+                    sym("let*"),
+                    [
+                        [
+                            sym("mw"),
+                            sym("i64"),
+                            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 122896]], 0]
+                        ],
+                        [
+                            sym("slot"),
+                            sym("i64"),
+                            [
+                                sym("if"),
+                                [sym("!="), sym("mw"), 0],
+                                [sym("+"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("mw")], 48], 127552],
+                                0
+                            ]
+                        ]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("!="), sym("slot"), 0],
+                        [
+                            sym("let"),
+                            [
+                                [sym("cur"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("slot")], 0]],
+                                [sym("end"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("slot")], 8]]
+                            ],
+                            [
+                                sym("if"),
+                                [sym("<"), sym("cur"), sym("end")],
+                                [
+                                    sym("progn"),
+                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("slot")], 0, [sym("+"), sym("cur"), 1]],
+                                    [sym("ret"), sym("cur")]
+                                ]
+                            ],
+                            [
+                                sym("let"),
+                                [[sym("ap"), sym("ptr"), [sym("i64->ptr"), [sym("sym-addr"), "rt_next_local_id"]]]],
+                                [
+                                    sym("while"),
+                                    [sym("=="), 1, 1],
+                                    [
+                                        sym("let*"),
+                                        [
+                                            [sym("g"), sym("i64"), [sym("load-acq"), sym("i64"), sym("ap"), 0]],
+                                            [sym("base"), sym("i64"), [sym("if"), [sym("<"), sym("g"), 2], 2, sym("g")]]
+                                        ],
+                                        [sym("if"), [sym("u>="), sym("base"), 4294967230], [sym("break")]],
+                                        [
+                                            sym("let-mv"),
+                                            [[sym("_old"), sym("i64")], [sym("ok"), sym("b1")]],
+                                            [sym("cas"), sym("i64"), sym("ap"), 0, sym("g"), [sym("+"), sym("base"), 64]],
+                                            [
+                                                sym("if"),
+                                                sym("ok"),
+                                                [
+                                                    sym("progn"),
+                                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("slot")], 0, [sym("+"), sym("base"), 1]],
+                                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("slot")], 8, [sym("+"), sym("base"), 64]],
+                                                    [sym("ret"), sym("base")]
+                                                ]
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ],
+            [sym("tailcall"), "rt_w2p_alloc_local_id"]
+        ],
+        [
+            sym("routine"),
+            "rt_acr_wsc_set",
+            [[sym("w"), sym("i64")], [sym("act"), sym("i64")], [sym("lid"), sym("i64")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [sym("stc"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("w")], 48]],
+                    [
+                        sym("old"),
+                        sym("i64"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("stc"), 127536]], 0]
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [sym("=="), sym("old"), sym("act")],
+                    [sym("progn"), [sym("call-void"), "rt_acr_desc_release", sym("act")], [sym("ret")]]
+                ],
+                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("stc"), 127536]], 0, sym("act")],
+                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("stc"), 127544]], 0, sym("lid")],
+                [sym("if"), [sym("!="), sym("old"), 0], [sym("call-void"), "rt_acr_desc_release", sym("old")]]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_acr_wsc_clear",
+            [[sym("stc"), sym("i64")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [
+                    [
+                        sym("old"),
+                        sym("i64"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("stc"), 127536]], 0]
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [sym("!="), sym("old"), 0],
+                    [
+                        sym("progn"),
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("stc"), 127536]], 0, 0],
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("stc"), 127544]], 0, 0],
+                        [sym("call-void"), "rt_acr_desc_release", sym("old")]
+                    ]
+                ]
+            ]
+        ]
+    ]
+
+# Emit zero-GC scheduler-side direct park evacuation for small pid/pair-only nurseries (inverse of park_heap_direct).
+# local
+def xa_acr_links_park_direct():
+    return [
+        [
+            sym("routine"),
+            "rt_acr_nursery_direct_p",
+            [[sym("tc"), sym("i64")], [sym("cns"), sym("i64")], [sym("used"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("if"),
+                [
+                    sym("or"),
+                    [sym("<"), sym("used"), 0],
+                    [sym(">"), sym("used"), 128],
+                    [sym("!="), [sym("and"), sym("used"), 7], 0]
+                ],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("let"),
+                [[sym("tp"), sym("ptr"), [sym("i64->ptr"), sym("tc")]]],
+                [
+                    sym("if"),
+                    [
+                        sym("or"),
+                        [sym("!="), [sym("load"), sym("i64"), sym("tp"), 40], 0],
+                        [sym("!="), [sym("load"), sym("i64"), sym("tp"), 64], 0],
+                        [sym("!="), [sym("load"), sym("i64"), sym("tp"), 72], 0],
+                        [sym("!="), [sym("load"), sym("i64"), sym("tp"), 96], 0],
+                        [sym("!="), [sym("load"), sym("i64"), sym("tp"), 104], 0],
+                        [sym("!="), [sym("load"), sym("i64"), sym("tp"), 112], 0],
+                        [sym("!="), [sym("load"), sym("i64"), sym("tp"), 128], 0],
+                        [sym("!="), [sym("load"), sym("i64"), sym("tp"), 200], 0],
+                        [sym("=="), [sym("load"), sym("i64"), sym("tp"), 272], 0],
+                        [sym("!="), [sym("load"), sym("i64"), sym("tp"), 280], 0],
+                        [sym("!="), [sym("load"), sym("i64"), sym("tp"), 320], 0],
+                        [sym("!="), [sym("load"), sym("i64"), sym("tp"), 400], 0],
+                        [sym("!="), [sym("load"), sym("i64"), sym("tp"), 480], 0],
+                        [sym("!="), [sym("load"), sym("i64"), sym("tp"), 65496], 0],
+                        [sym("!="), [sym("load"), sym("i64"), sym("tp"), 69648], 0],
+                        [sym("!="), [sym("load"), sym("i64"), sym("tp"), 69720], 0],
+                        [sym("!="), [sym("load"), sym("i64"), sym("tp"), 70056], 0]
+                    ],
+                    [sym("ret"), 0]
+                ]
+            ],
+            [
+                sym("let"),
+                [[sym("p"), sym("i64"), sym("cns")], [sym("end"), sym("i64"), [sym("+"), sym("cns"), sym("used")]]],
+                [
+                    sym("while"),
+                    [sym("u<"), sym("p"), sym("end")],
+                    [
+                        sym("let"),
+                        [[sym("h"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("p")], 0]]],
+                        [
+                            sym("if"),
+                            [sym("=="), sym("h"), 4168],
+                            [sym("set!"), sym("p"), [sym("+"), sym("p"), 16]],
+                            [
+                                sym("if"),
+                                [sym("=="), sym("h"), 6152],
+                                [sym("set!"), sym("p"), [sym("+"), sym("p"), 24]],
+                                [sym("ret"), 0]
+                            ]
+                        ]
+                    ]
+                ],
+                [sym("ret"), [sym("if"), [sym("=="), sym("p"), sym("end")], 1, 0]]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_acr_park_evac_direct",
+            [[sym("act"), sym("i64")], [sym("atc"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [sym("stk"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 40]],
+                    [sym("ssz"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 48]],
+                    [sym("srsp"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 24]],
+                    [sym("top"), sym("i64"), [sym("+"), [sym("+"), sym("stk"), sym("ssz")], 2560]],
+                    [sym("cns"), sym("i64"), [sym("+"), sym("top"), 896]],
+                    [
+                        sym("nsz"),
+                        sym("i64"),
+                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_nursery_bytes"]], 0]
+                    ],
+                    [sym("x64"), sym("i64"), [sym("if"), [sym("=="), [sym("arch-id")], 0], 1, 0]]
+                ],
+                [
+                    sym("if"),
+                    [
+                        sym("or"),
+                        [sym("=="), sym("stk"), 0],
+                        [sym("=="), sym("srsp"), 0],
+                        [sym("=="), sym("atc"), [sym("+"), sym("stk"), sym("ssz")]]
+                    ],
+                    [sym("ret"), 0]
+                ],
+                [
+                    sym("if"),
+                    [
+                        sym("or"),
+                        [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("atc")], 16], sym("cns")],
+                        [
+                            sym("!="),
+                            [sym("load"), sym("i64"), [sym("i64->ptr"), sym("atc")], 24],
+                            [sym("+"), sym("cns"), sym("nsz")]
+                        ],
+                        [
+                            sym("!="),
+                            [sym("load"), sym("i64"), [sym("i64->ptr"), sym("atc")], 120],
+                            [sym("+"), sym("cns"), sym("nsz")]
+                        ],
+                        [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("atc")], 136], 512]
+                    ],
+                    [sym("ret"), 0]
+                ],
+                [
+                    sym("if"),
+                    [
+                        sym("or"),
+                        [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("atc")], 344], 0],
+                        [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("atc")], 352], 0],
+                        [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("atc")], 360], 0],
+                        [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("atc")], 376], 0],
+                        [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("atc")], 384], 0],
+                        [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("atc")], 392], 0]
+                    ],
+                    [sym("ret"), 0]
+                ],
+                [
+                    sym("let"),
+                    [
+                        [
+                            sym("sv"),
+                            sym("i64"),
+                            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("atc"), 122920]], 0]
+                        ]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("or"), [sym("u<"), sym("sv"), sym("srsp")], [sym("u>"), [sym("+"), sym("sv"), 48], sym("top")]],
+                        [sym("ret"), 0]
+                    ],
+                    [
+                        sym("if"),
+                        [
+                            sym("or"),
+                            [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sv")], 0], 0],
+                            [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sv")], 8], 0],
+                            [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sv")], 16], 0],
+                            [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sv")], 24], 0],
+                            [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sv")], 32], 0],
+                            [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sv")], 40], 0]
+                        ],
+                        [sym("ret"), 0]
+                    ]
+                ],
+                [
+                    sym("let*"),
+                    [
+                        [sym("hp_off"), sym("i64"), [sym("if"), [sym("!="), sym("x64"), 0], 24, 80]],
+                        [
+                            sym("saved_hp"),
+                            sym("i64"),
+                            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("srsp"), sym("hp_off")]], 0]
+                        ],
+                        [sym("hlen"), sym("i64"), [sym("-"), sym("saved_hp"), sym("cns")]],
+                        [sym("stk_u"), sym("i64"), [sym("-"), sym("top"), sym("srsp")]]
+                    ],
+                    [
+                        sym("if"),
+                        [
+                            sym("or"),
+                            [sym("<="), sym("stk_u"), 0],
+                            [sym(">"), [sym("+"), 96, sym("stk_u")], 2048],
+                            [sym("!="), [sym("and"), sym("stk_u"), 7], 0]
+                        ],
+                        [sym("ret"), 0]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("=="), [sym("call"), "rt_acr_nursery_direct_p", sym("atc"), sym("cns"), sym("hlen")], 0],
+                        [sym("ret"), 0]
+                    ],
+                    [
+                        sym("let*"),
+                        [
+                            [sym("soff"), sym("i64"), [sym("+"), 64, [sym("and"), [sym("+"), sym("hlen"), 15], -16]]],
+                            [sym("hkey"), sym("i64"), [sym("+"), [sym("shl"), sym("stk_u"), 16], sym("hlen")]],
+                            [sym("hc"), sym("i64"), [sym("call"), "rt_acr_dimg_hint", sym("hkey"), 32]],
+                            [
+                                sym("cls"),
+                                sym("i64"),
+                                [
+                                    sym("if"),
+                                    [sym("<"), sym("hc"), 32],
+                                    sym("hc"),
+                                    [
+                                        sym("shr"),
+                                        [
+                                            sym("-"),
+                                            [
+                                                sym("+"),
+                                                [sym("+"), sym("soff"), [sym("call"), "rt_acr_park_snap_bytes", sym("atc")]],
+                                                sym("stk_u")
+                                            ],
+                                            1
+                                        ],
+                                        6
+                                    ]
+                                ]
+                            ],
+                            [
+                                sym("blk"),
+                                sym("i64"),
+                                [sym("if"), [sym("<="), sym("cls"), 31], [sym("call"), "rt_acr_cblk_alloc", sym("cls")], 0]
+                            ]
+                        ],
+                        [sym("if"), [sym("=="), sym("blk"), 0], [sym("ret"), 0]],
+                        [
+                            sym("if"),
+                            [sym(">"), sym("hlen"), 0],
+                            [
+                                sym("let*"),
+                                [
+                                    [sym("hb"), sym("i64"), [sym("+"), sym("blk"), 64]],
+                                    [sym("delta"), sym("i64"), [sym("-"), sym("hb"), sym("cns")]],
+                                    [sym("rs"), sym("i64"), [sym("+"), sym("srsp"), [sym("if"), [sym("!="), sym("x64"), 0], 0, 16]]],
+                                    [
+                                        sym("fp"),
+                                        sym("i64"),
+                                        [
+                                            sym("load"),
+                                            sym("i64"),
+                                            [sym("i64->ptr"), [sym("+"), sym("srsp"), [sym("if"), [sym("!="), sym("x64"), 0], 40, 0]]],
+                                            0
+                                        ]
+                                    ]
+                                ],
+                                [sym("memcpy"), [sym("i64->ptr"), sym("hb")], [sym("i64->ptr"), sym("cns")], sym("hlen")],
+                                [
+                                    sym("call-void"),
+                                    "rt_acr_rebase_range",
+                                    sym("rs"),
+                                    [sym("+"), sym("rs"), [sym("if"), [sym("!="), sym("x64"), 0], 16, 32]],
+                                    sym("cns"),
+                                    sym("hlen"),
+                                    sym("delta")
+                                ],
+                                [
+                                    sym("if"),
+                                    [sym("!="), sym("x64"), 0],
+                                    [
+                                        sym("call-void"),
+                                        "rt_acr_rebase_range",
+                                        [sym("+"), sym("srsp"), 32],
+                                        [sym("+"), sym("srsp"), 40],
+                                        sym("cns"),
+                                        sym("hlen"),
+                                        sym("delta")
+                                    ]
+                                ],
+                                [
+                                    sym("while"),
+                                    [sym("and"), [sym("!="), sym("fp"), 0], [sym("=="), [sym("and"), sym("fp"), 7], 0]],
+                                    [
+                                        sym("let"),
+                                        [[sym("n"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("fp"), 8]], 0]]],
+                                        [
+                                            sym("if"),
+                                            [sym("and"), [sym(">"), sym("n"), 0], [sym("<"), sym("n"), 65536]],
+                                            [
+                                                sym("call-void"),
+                                                "rt_acr_rebase_range",
+                                                [sym("-"), sym("fp"), [sym("shl"), [sym("+"), sym("n"), 1], 3]],
+                                                [sym("-"), sym("fp"), 8],
+                                                sym("cns"),
+                                                sym("hlen"),
+                                                sym("delta")
+                                            ]
+                                        ]
+                                    ],
+                                    [sym("set!"), sym("fp"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("fp")], 0]]
+                                ],
+                                [
+                                    sym("call-void"),
+                                    "rt_acr_rebase_range",
+                                    [sym("+"), sym("atc"), 232],
+                                    [sym("+"), sym("atc"), 264],
+                                    sym("cns"),
+                                    sym("hlen"),
+                                    sym("delta")
+                                ],
+                                [
+                                    sym("call-void"),
+                                    "rt_acr_rebase_range",
+                                    [sym("+"), sym("atc"), 65480],
+                                    [sym("+"), sym("atc"), 65488],
+                                    sym("cns"),
+                                    sym("hlen"),
+                                    sym("delta")
+                                ],
+                                [
+                                    sym("call-void"),
+                                    "rt_acr_rebase_range",
+                                    [sym("+"), sym("atc"), 69744],
+                                    [sym("+"), sym("atc"), 69800],
+                                    sym("cns"),
+                                    sym("hlen"),
+                                    sym("delta")
+                                ],
+                                [
+                                    sym("call-void"),
+                                    "rt_acr_rebase_pairs",
+                                    sym("hb"),
+                                    [sym("+"), sym("hb"), sym("hlen")],
+                                    sym("cns"),
+                                    sym("hlen"),
+                                    sym("delta")
+                                ],
+                                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("srsp"), sym("hp_off")]], 0, sym("cns")]
+                            ]
+                        ],
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("blk")], 0, sym("cls")],
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("blk")], 8, 0],
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("blk")], 16, sym("hlen")],
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("blk")], 24, 0],
+                        [
+                            sym("store"),
+                            sym("i64"),
+                            [sym("i64->ptr"), sym("blk")],
+                            56,
+                            [sym("or"), sym("hkey"), [sym("if"), [sym("<"), sym("hc"), 32], [sym("shl"), 1, 40], 0]]
+                        ],
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("act")], 248, sym("blk")],
+                        [sym("ret"), sym("blk")]
+                    ]
+                ]
+            ]
+        ]
+    ]
+
 # Return the ACR supervision and remote-monitor runtime routines in manifest order.
 def xa_acr_links_routines():
     return xa_append_fast(
@@ -2414,7 +4311,16 @@ def xa_acr_links_routines():
                             xa_acr_links_remote_monitor_delivery(),
                             xa_append_fast(
                                 xa_acr_links_remote_monitor_cleanup(),
-                                xa_append_fast(xa_acr_links_remote_watcher_registry(), xa_acr_links_remote_watch_exit())
+                                xa_append_fast(
+                                    xa_acr_links_remote_watcher_registry(),
+                                    xa_append_fast(
+                                        xa_acr_links_remote_watch_exit(),
+                                        xa_append_fast(
+                                            xa_acr_links_glane_routines(),
+                                            xa_append_fast(xa_acr_links_fast_helpers(), xa_acr_links_park_direct())
+                                        )
+                                    )
+                                )
                             )
                         )
                     )
@@ -2456,6 +4362,16 @@ def xa_acr_links_expected_sigs():
         ["rt_acr_rwatch_remove", ["i64", "i64", "i64", "i64", "i64"], None],
         ["rt_acr_rwatch_purge_conn", ["i64"], None],
         ["rt_acr_rwatch_on_exit", ["i64", "i64"], None],
-        ["rt_acr_demonitor", ["val"], ["val"]]
+        ["rt_acr_demonitor", ["val"], ["val"]],
+        ["rt_acr_mlane_ret_one", ["i64"], None],
+        ["rt_acr_mlane_free_list", ["i64"], None],
+        ["rt_acr_glane_wake", ["i64"], None],
+        ["rt_acr_glane_push", ["i64", "i64"], ["i64"]],
+        ["rt_acr_glane_spill_locked", ["i64"], ["i64"]],
+        ["rt_acr_alloc_lid", None, ["i64"]],
+        ["rt_acr_wsc_set", ["i64", "i64", "i64"], None],
+        ["rt_acr_wsc_clear", ["i64"], None],
+        ["rt_acr_nursery_direct_p", ["i64", "i64", "i64"], ["i64"]],
+        ["rt_acr_park_evac_direct", ["i64", "i64"], ["i64"]]
     ]
 

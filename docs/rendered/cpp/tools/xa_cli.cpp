@@ -790,6 +790,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     return "--check-only cannot be combined with --lib";
   } else if (al_truthy(al_get(opts, "strict-c-abi"))) {
     return "--check-only cannot be combined with --strict-c-abi";
+  } else if (!(al_is_null(al_get(opts, "a64-lse")))) {
+    return al_cat("--check-only cannot be combined with ", (al_equal(al_get(opts, "a64-lse"), "off") ? "--no-a64-lse" : "--a64-lse"));
   } else if (!(al_is_null(al_get(opts, "assemble")))) {
     return "--check-only cannot be combined with --assemble";
   } else {
@@ -1586,6 +1588,10 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     return al_cons("jit", al_cat("--jit-aln is not supported on ", tgt));
   } else if ((!al_is_null(nc_flag)) && (!al_is_null(mt_flag))) {
     return al_cons("cli", al_cat(mt_flag, " cannot be combined with ", nc_flag));
+  } else if ((!(al_is_null(al_get(opts, "assemble")))) &&
+    (!xac_has_action_after_assemble(opts)) &&
+    (!al_is_null(mt_flag))) {
+    return al_cons("cli", al_cat(mt_flag, " cannot be combined with --assemble"));
   } else if ((!al_truthy(xac_elf_exe_target_p(opts))) && (!(al_is_null(al_get(opts, "bin"))))) {
     return al_cons("compile", al_cat("--out-elf is not supported on ", tgt, " (", xac_obj_only_hint(opts), ")"));
   } else if (al_truthy(wasm) && (!al_is_null(xac_link_mode(opts)))) {

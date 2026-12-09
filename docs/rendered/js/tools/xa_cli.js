@@ -450,6 +450,8 @@ function xacCheckOnlyConflictErr(opts) {
     return "--check-only cannot be combined with --lib";
   } else if (al_truthy((opts.get("strict-c-abi") ?? null))) {
     return "--check-only cannot be combined with --strict-c-abi";
+  } else if ((!((opts.get("a64-lse") ?? null) === null))) {
+    return ("--check-only cannot be combined with " + (al_equal((opts.get("a64-lse") ?? null), "off") ? "--no-a64-lse" : "--a64-lse"));
   } else if ((!((opts.get("assemble") ?? null) === null))) {
     return "--check-only cannot be combined with --assemble";
   } else {
@@ -1351,6 +1353,10 @@ function xacMtConflictErr(opts) {
     return cons("jit", ("--jit-aln is not supported on " + tgt));
   } else if (((!(ncFlag === null)) && (!(mtFlag === null)))) {
     return cons("cli", (mtFlag + " cannot be combined with " + ncFlag));
+  } else if (((!((opts.get("assemble") ?? null) === null)) &&
+    (!al_truthy(xacHasActionAfterAssemble(opts))) &&
+    (!(mtFlag === null)))) {
+    return cons("cli", (mtFlag + " cannot be combined with --assemble"));
   } else if (((!al_truthy(xacElfExeTargetP(opts))) && (!((opts.get("bin") ?? null) === null)))) {
     return cons("compile", ("--out-elf is not supported on " + tgt + " (" + xacObjOnlyHint(opts) + ")"));
   } else if ((al_truthy(wasm) && (!(xacLinkMode(opts) === null)))) {

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 171 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 172 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -495,7 +495,7 @@ func xaGtypAbsorbDeepLoop(stk any, subst any, n any) any {
 	if (stk == nil) {
 		return subst
 	} else {
-		_c := xaGtypSizeChk(n, (4 * xaGtypSizeLim()))
+		_c := xaGtypSizeChkIn(n, (4 * xaGtypSizeLim()), subst)
 		fk := xaGtypFlexBotKey(alHead(stk), subst)
 		subst_2 := func() any { if (fk == nil) { return subst }; return xaAvlPut(fk, xaGtypResolveEval(xaGtypBotFill(nil, alGet(subst, fk), subst), subst, nil), subst) }()
 		t0 := xaGtypDeref(alHead(stk), subst_2)
@@ -1277,7 +1277,7 @@ func xaGtypEffTpRecheck(fn any, frec any, ghit any, tpavl any, neg any, state an
 		func() any { if (fntps == nil) { return nil }; return xaGtypSkolemTmap(fntps, nil) }(),
 	)
 	ptypes := xaRestFixPtypes(fn, st0, xaGtypRawList(rawps, sktmap, st0, nil))
-	dyni := xaGtypInitDyn(st0, wlim, w)
+	dyni := xaGtypWithFn(fn, xaGtypInitDyn(st0, wlim, w))
 	gret := func() any { if (alTail(ghit) == nil) { return xaSbGetVal(fn, grtbl) }; return nil }()
 	gfr := func() any { if ((gret == nil) || alTruthy(xaGtypWidenedP(gret))) { return nil }; return xaGtypFreshUvsEval(gret, nil, nil, nil, alTail(dyni)) }()
 	ret := func() any {
@@ -1882,7 +1882,7 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 		pr := alHead(stk)
 		rem := alTail(stk)
 		n := (n0 + 1)
-		_c := xaGtypSizeChk(n, (4 * xaGtypSizeLim()))
+		_c := xaGtypSizeChkIn(n, (4 * xaGtypSizeLim()), subst)
 		t1 := xaGtypDeref(alHead(pr), subst)
 		t2 := xaGtypDeref(alTail(pr), subst)
 		if alEq(t1, alSym("xa-gtyp-inv-recheck")) {
@@ -1930,6 +1930,16 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 			return alCons(nil, subst)
 		} else if ((t1 == nil) && alTruthy(xaGtrecTopRecP(t2, subst))) {
 			return alCons(nil, subst)
+		} else if ((t1 == nil) &&
+			pairp(t2) &&
+			alEqual(alHead(t2), "uv") &&
+			(alTruthy(xaGtypJaP(xaGtypDerefRaw(alHead(pr), subst))) ||
+				alTruthy(xaGtypEaP(xaGtypDerefRaw(alHead(pr), subst))))) {
+			return xaGtypUnifyLoopN(
+				rem,
+				xaAvlPut(xaGtypUvKey(nth(1, t2)), xaGtypDerefRaw(alHead(pr), subst), subst),
+				n,
+			)
 		} else if ((t1 == nil) && pairp(t2) && (!(alEqual(alHead(t2), "eff")))) {
 			return xaGtypUnifyLoopN(rem, xaGtypAbsorbUnkDeep(alTail(pr), subst), n)
 		} else if (alEqual(t2, "__err__") && pairp(t1) && alEqual(alHead(t1), "uv")) {
@@ -2514,7 +2524,7 @@ func xaGtypUnifyOrSomePlain(t1 any, ms any, subst any, n any) any {
 	if (ms == nil) {
 		return alCons(nil, subst)
 	} else {
-		_c := xaGtypSizeChk(n, (4 * xaGtypSizeLim()))
+		_c := xaGtypSizeChkIn(n, (4 * xaGtypSizeLim()), subst)
 		r := xaGtypUnifyLoopN([]any{alCons(t1, alHead(ms))}, subst, n)
 		if (alTruthy(alHead(r)) && alTruthy(xaVluTxTrialOkP(alTail(r)))) {
 			return r
@@ -2543,7 +2553,7 @@ func xaGtypUnifyOrEvery(ss any, tk any, subst any, n any) any {
 	if (ss == nil) {
 		return alCons(true, subst)
 	} else {
-		_c := xaGtypSizeChk(n, (4 * xaGtypSizeLim()))
+		_c := xaGtypSizeChkIn(n, (4 * xaGtypSizeLim()), subst)
 		r := xaGtypUnifyLoopN([]any{alCons(alHead(ss), tk)}, subst, n)
 		if alTruthy(alHead(r)) {
 			return xaGtypUnifyOrEvery(alTail(ss), tk, alTail(r), (n + 1))
@@ -2604,6 +2614,15 @@ func xaGtypInitDyn(st0 any, wlim any, w any) any {
 		s6 := func() any { if (fn == nil) { return s5 }; return xaAvlPut(" ?fnnoms", fn, s5) }()
 		s7 := func() any { if (nmk == nil) { return s6 }; return xaAvlPut(" ?effntp", nmk, s6) }()
 		return alCons(func() any { if (mk == nil) { return s7 }; return xaAvlPut(" ?efftp", mk, s7) }(), gid)
+	}
+}
+
+// Records the enclosing function name `fn` in `dyn`'s substitution under `" ?fn"` so deep diagnostics name it.
+func xaGtypWithFn(fn any, dyn any) any {
+	if stringp(fn) {
+		return alCons(xaAvlPut(" ?fn", fn, alHead(dyn)), alTail(dyn))
+	} else {
+		return dyn
 	}
 }
 
@@ -3439,15 +3458,26 @@ func xaGtypPidSplitP(d1 any, d2 any, subst any) any {
 // Unifies two generic type terms (`t1` actual against `t2` expected) against `(subst . next-uid)` and returns `(ok . updated-dyn)`;
 // an unknown actual fails only against a positively claiming expected type, an unknown expected type only against a negatively claiming actual, and an unknown actual binds the open expected variables to `any`.
 func xaGtypUnifyOne(t1 any, t2 any, dyn any) any {
-	if ((t1 == nil) && alTruthy(xaGtypEffCastBadP(t2, xaGtypAbsorbUnkDeep(t2, alHead(dyn))))) {
+	p1 := alOr(xaGtypJaP(t1), func() any { return xaGtypEaP(t1) })
+	a1 := alOr((t1 == nil), func() any { return p1 })
+	a2 := alOr(
+		(t2 == nil),
+		func() any {
+			return alOr(xaGtypJaP(t2), func() any { return xaGtypEaP(t2) })
+		},
+	)
+	d2 := func() any { if alTruthy(p1) { return xaGtypDerefRaw(t2, alHead(dyn)) }; return nil }()
+	if (alTruthy(p1) && alTruthy(xaGtypOpenUvP(d2))) {
+		return alCons(true, alCons(xaAvlPut(xaGtypUvKey(nth(1, d2)), t1, alHead(dyn)), alTail(dyn)))
+	} else if (alTruthy(a1) && alTruthy(xaGtypEffCastBadP(t2, xaGtypAbsorbUnkDeep(t2, alHead(dyn))))) {
 		return alCons(nil, dyn)
-	} else if (t1 == nil) {
+	} else if alTruthy(a1) {
 		return alCons(true, alCons(xaGtypAbsorbUnkDeep(t2, alHead(dyn)), alTail(dyn)))
 	} else if alTruthy(xaGtrecMapBoundaryP(t1, t2, alHead(dyn))) {
 		return alCons(true, alCons(xaGtypAbsorbUnkDeep(t2, alHead(dyn)), alTail(dyn)))
-	} else if ((t2 == nil) && alTruthy(xaGtypEffClaimNegP(t1, alHead(dyn)))) {
+	} else if (alTruthy(a2) && alTruthy(xaGtypEffClaimNegP(t1, alHead(dyn)))) {
 		return alCons(nil, dyn)
-	} else if ((t2 == nil) ||
+	} else if (alTruthy(a2) ||
 		alEqual(t1, "__err__") ||
 		alEqual(t2, "__err__") ||
 		(stringp(t1) && alEqual(t1, t2))) {
@@ -4290,17 +4320,14 @@ func xaGtypJoinVnOtherElem(dother any) any {
 	}
 }
 
-// Joins a length-indexed vector `dv` with a non-indexed partner. A bare vector kind claims nothing at all,
-// so the gradual join keeps `dv`'s element and length as an INFERRED index (static index rejection stays
-// off, the runtime guard stays on), unless that element makes a definite effect claim (`xa-gtyp-eff-claim-p`
-// under `subst`): the bare branch's unknown elements would then pass for `(Router !pure)`, so the join drops to
-// the bare kind. A `(vec T)` partner with the same element keeps that element and drops only the length;
-// anything else falls back to the common kind, which claims nothing about elements.
+// Joins a length-indexed vector `dv` with a non-indexed partner. A bare polymorphic `"vec"` claims nothing about its
+// elements, so joining it with `(vec T N)` always drops to bare `"vec"` (never inventing `T` for the unknown elements).
+// A bare packed kind (`i64-vec`, `f64-vec`, ...) already guarantees its element type, so its gradual join keeps `dv`'s
+// length as an INFERRED index (static index rejection stays off, runtime guard stays on). A `(vec T)` partner with the
+// same element keeps that element and drops only the length; anything else falls back to `"vec"` or `nil`.
 func xaGtypJoinVnOne(dv any, dother any, subst any) any {
 	oe := xaGtypJoinVnOtherElem(dother)
-	if (alEqual(dother, nth(1, dv)) &&
-		alEqual(dother, "vec") &&
-		alTruthy(xaGtypClaimBotP([]any{[]any{"?", nth(2, dv)}}, subst))) {
+	if (alEqual(dother, nth(1, dv)) && alEqual(dother, "vec")) {
 		return "vec"
 	} else if alEqual(dother, nth(1, dv)) {
 		return xaGtypMkVnK(nth(1, dv), nth(2, dv), nth(3, dv), alSym("inf"))

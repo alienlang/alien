@@ -688,7 +688,7 @@
     "symbol-to-string" "symbolp" "sys-argv" "sys-exec" "sys-fd-read-bytes" "sys-fd-read-exact-ptr" "sys-fd-read-ptr"
     "sys-fd-write-bytes" "sys-fd-write-ptr" "sys-getcwd" "sys-lstat" "sys-mkdir" "sys-random-bytes" "sys-readdir"
     "sys-readlink" "sys-rename" "sys-stat" "sys-time-ns" "sys-unlink" "sys-wall-seconds" "u8-vec-adc-rows"
-    "u8-vec-blit-2d" "u8-vec-copy" "u8-vec-copy-str" "u8-vec-copy-str-2d" "u8-vec-fill" "u8-vec-find" "u8-vec-from-list"
+    "u8-vec-blit-2d" "u8-vec-copy" "u8-vec-copy-str" "u8-vec-copy-str-2d" "u8-vec-eq-range" "u8-vec-fill" "u8-vec-find" "u8-vec-from-list"
     "u8-vec-hamming-rows" "u8-vec-len" "u8-vec-make" "u8-vec-ref" "u8-vec-set" "u8-vec-set-u16" "u8-vec-set-u32"
     "u8-vec-set-u56" "u8-vec-sum" "u8-vec-u16-at" "u8-vec-u32-at" "u8-vec-u56-at" "u8-vecp" "unix-accept" "unix-close" "unix-connect" "unix-listen" "unix-read-line"
     "unix-read-line-bounded" "unix-write" "unix-write-bounded" "uring-batch-pread-u8" "uring-batch-pwrite-sync"

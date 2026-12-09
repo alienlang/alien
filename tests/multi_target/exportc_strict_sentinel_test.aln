@@ -76,10 +76,21 @@
                  (s/trim (es-out r-elf))))
          (r-dir (es-run (list "./build/alien-compiler" "--call" "xa-compile-air-obj-cli" "--"
                               "--target" "x86-64-linux" "--lib" "--strict-c-abi"
-                              "--file" (cat dir "/sc1.aln") "--out-obj" (cat dir "/sc_dir.o")))))
-    (es-chk st11 "alien-compiler direct --strict-c-abi rejects narrow i64"
-      (and (not (= (at r-dir 0) 0)) (s/contains (es-out r-dir) "--strict-c-abi"))
-      (s/trim (es-out r-dir)))))
+                              "--file" (cat dir "/sc1.aln") "--out-obj" (cat dir "/sc_dir.o"))))
+         (st12 (es-chk st11 "alien-compiler direct --strict-c-abi rejects narrow i64"
+                 (and (not (= (at r-dir 0) 0)) (s/contains (es-out r-dir) "--strict-c-abi"))
+                 (s/trim (es-out r-dir))))
+         (st13 (es-expect-fail st12 dir "sc13" narrow (list "--lib" "--no-typecheck" "--strict-c-abi") "--strict-c-abi"
+                 "strict-c-abi still rejects narrow i64 under --no-typecheck"))
+         (st14 (es-expect-fail st13 dir "sc14"
+                 "(type MyI64 i64)\n(def f ((x MyI64)) -> i64 x)\n(export-c \"f_c\" f ((x i64)) -> i64)\n"
+                 (list "--lib" "--strict-c-abi") "--strict-c-abi"
+                 "strict-c-abi rejects type alias to narrow i64"))
+         (st15 (es-expect-ok st14 dir "sc15"
+                 "(type MyInt int)\n(def f ((x MyInt)) -> int x)\n(export-c \"f_c\" f ((x i64)) -> i64)\n"
+                 (list "--lib" "--strict-c-abi")
+                 "strict-c-abi accepts type alias to full 64-bit int")))
+    st15))
 
 ;; Verify compile-time validation of invalid :on-error types, values, ranges, and option spelling.
 (def- es-test-on-error-validation ((st0 i64) (dir str)) -> i64 (!io !fs !exec)

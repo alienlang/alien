@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 201 fns, 0 structs | 37 effectful]
+// [Alien pure view (rust) | 205 fns, 0 structs | 37 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1038,7 +1038,7 @@ pub fn xa_xao_pass1b_wave(uinfos: Val, pub_rmap0: Val, hmap: Val, tmap: Val, pub
             let pmacs = xa_xao_collect_unit_priv_macs(um0, uid, mod_exps, rmap, None);
             let mmap = xa_xao_index_mac_map(pmacs, None);
             let todo = xa_xao_seed_mac_syms(pmacs, hmap, tmap, None);
-            let h0 = xa_xao_reach_all(todo, hmap, tmap, mmap, cons(None, None), cons(None, None), None, None);
+            let h0 = head(xa_xao_reach_all_ext(todo, hmap, tmap, mmap, cons(None, None), cons(None, None), None, None, None, rmap));
             let blocked = (if force_2.is_none() { xa_xao_has_pending_sib_p(h0, uid, pending) } else { None });
             if al_truthy(&(blocked)) {
                 xa_xao_pass1b_wave(tail(uinfos), pub_rmap0, hmap, tmap, pub_raw, pending, force_2, xa_avl_put(uid.to_string(), true, pend_acc), chg, cons(ui, acc))
@@ -1110,8 +1110,9 @@ pub fn xa_xao_pass1_units(units: Val, uid: Val, pub_rmap: Val, uinfo_acc: Val, o
     cons(head(fin), xa_append_fast(reverse(uinfo_acc), tail(fin)))
 }
 
-/// Collect deduplicated cross-unit helpers reachable from any unit's module-private `defmacro`s.
-pub fn xa_xao_collect_priv_ext_helpers(uinfos: Val, rmaps: Val, hmap: Val, tmap: Val, seen: Val, acc: Val) -> Val {
+/// Collect deduplicated cross-unit helpers reachable from any unit's module-private `defmacro`s, expanding sibling
+/// exported macros (`emmap`) a private macro's helpers call while being defined.
+pub fn xa_xao_collect_priv_ext_helpers(uinfos: Val, rmaps: Val, hmap: Val, tmap: Val, emmap: Val, seen: Val, acc: Val) -> Val {
     if uinfos.is_none() {
         acc
     } else {
@@ -1123,20 +1124,20 @@ pub fn xa_xao_collect_priv_ext_helpers(uinfos: Val, rmaps: Val, hmap: Val, tmap:
         let rmap = (if rhit.is_none() { None } else { tail(rhit) });
         let pmacs = xa_xao_collect_unit_priv_macs(um, uid, mod_exps, rmap, None);
         if pmacs.is_none() {
-            xa_xao_collect_priv_ext_helpers(tail(uinfos), rmaps, hmap, tmap, seen, acc)
+            xa_xao_collect_priv_ext_helpers(tail(uinfos), rmaps, hmap, tmap, emmap, seen, acc)
         } else {
-            let mmap = xa_xao_index_mac_map(pmacs, None);
+            let mmap = xa_xao_merge_avl(xa_xao_index_mac_map(pmacs, None), emmap);
             let todo = xa_xao_seed_mac_syms(pmacs, hmap, tmap, None);
-            let h0 = xa_xao_reach_all(todo, hmap, tmap, mmap, cons(None, None), cons(None, None), None, None);
+            let h0 = head(xa_xao_reach_all_ext(todo, hmap, tmap, mmap, cons(None, None), cons(None, None), None, None, None, rmap));
             let sib_h = xa_xao_filter_other_uid(h0, uid, None);
             let dd = xa_xao_dedup_tagged_helpers(sib_h, seen, None);
-            xa_xao_collect_priv_ext_helpers(tail(uinfos), rmaps, hmap, tmap, head(dd), xa_append_fast(acc, tail(dd)))
+            xa_xao_collect_priv_ext_helpers(tail(uinfos), rmaps, hmap, tmap, emmap, head(dd), xa_append_fast(acc, tail(dd)))
         }
     }
 }
 
-/// Collect non-local evaluated references of module-private `defmacro`s (and their local pure helpers) in one unit,
-/// plus whether the unit has an unqualified `(import M)` alongside non-empty references; returns `(cons ext-refs need-full)`.
+/// Collect non-local evaluated references of module-private `defmacro`s (and their local pure helpers and reached
+/// local macros) in one unit, plus whether full-prelude extraction is required; returns `(cons ext-refs need-full)`.
 pub fn xa_xao_priv_mac_ext_refs(u0: Val, types_avl: Val) -> Val {
     let um0 = xa_expand_modules_with_mods_opt(u0, types_avl, None, true);
     let mod_exps = xa_xao_unit_mod_exports(u0, None);
@@ -1149,10 +1150,15 @@ pub fn xa_xao_priv_mac_ext_refs(u0: Val, types_avl: Val) -> Val {
     } else {
         let mmap = xa_xao_index_mac_map(pmacs, None);
         let todo = xa_xao_seed_mac_syms(pmacs, hmap, tmap, None);
-        let helpers = xa_xao_reach_all(todo, hmap, tmap, mmap, cons(None, None), cons(None, None), None, None);
-        let ext0 = xa_xao_collect_mac_type_ext_refs(pmacs, hmap, tmap, xa_xao_collect_todo_ext_refs(todo, hmap, tmap, mmap, None));
+        let rr = xa_xao_reach_all_ext(todo, hmap, tmap, mmap, cons(None, None), cons(None, None), None, None, None, None);
+        let helpers = head(rr);
+        let ext0 = xa_xao_collect_mac_type_ext_refs(pmacs, hmap, tmap, tail(rr));
         let ext_refs = xa_xao_collect_helpers_ext_refs(helpers, hmap, tmap, mmap, ext0);
-        let need_full = (if (!ext_refs.is_none()) { xa_xao_unit_has_unqual_import_stk(vec![u0]) } else { None });
+        let need_full = if (!(xa_xao_macgen_set(pmacs, None)).is_none()) {
+            true
+        } else {
+            (if (!ext_refs.is_none()) { xa_xao_unit_has_unqual_import_stk(vec![u0]) } else { None })
+        };
         cons(ext_refs, need_full)
     }
 }
@@ -1298,10 +1304,64 @@ pub fn xa_xao_tagged_extra_syms(hf: Val, hmap: Val) -> Val {
     }
 }
 
-/// Transitive reachability closure across all XAO units collecting every helper and type needed by exported macros.
-pub fn xa_xao_reach_all(todo: Val, hmap: Val, tmap: Val, mmap: Val, vseen: Val, tseen: Val, mseen: Val, facc: Val) -> Val {
+/// Record an unresolved type reference into `ext` unless it is a builtin type name.
+// local
+fn xa_xao_ext_put_type(nm: Val, ext: Val) -> Val {
+    if al_truthy(&(xa_str_in(
+        nm,
+        "i64",
+        "f64",
+        "bool",
+        "str",
+        "sym",
+        "any",
+        "vec",
+        "list",
+        "map",
+        "pair",
+        "pvec",
+        "slice",
+        "fn"
+    ))) {
+        ext
+    } else {
+        xa_avl_put(nm, true, ext)
+    }
+}
+
+/// Record an unresolved value reference into `ext` unless it is a non-overridable special form.
+// local
+fn xa_xao_ext_put_val(nm: Val, ext: Val) -> Val {
+    if al_truthy(&(xa_xao_special_form_p(nm))) {
+        ext
+    } else {
+        xa_avl_put(nm, true, ext)
+    }
+}
+
+/// Tag macro body symbols as value requirements, resolving unmangled quoted names through `rmap` into `hmap` keys.
+// local
+fn xa_xao_tag_mac_syms(syms: Val, mmap: Val, rmap: Val, acc: Val) -> Val {
+    if syms.is_none() {
+        acc
+    } else {
+        let nm = head(syms);
+        let rhit = (if rmap.is_none() { None } else { xa_avl_get(nm, rmap) });
+        if rhit.is_none() {
+            xa_xao_tag_mac_syms(tail(syms), mmap, rmap, cons(cons(None, nm), acc))
+        } else if (xa_avl_get(nm, mmap)).is_none() {
+            xa_xao_tag_mac_syms(tail(syms), mmap, rmap, cons(cons(None, string_downcase(tail(rhit).to_string())), acc))
+        } else {
+            xa_xao_tag_mac_syms(tail(syms), mmap, rmap, cons(cons(None, string_downcase(tail(rhit).to_string())), cons(cons(None, nm), acc)))
+        }
+    }
+}
+
+/// Transitive reachability closure collecting reached helpers/types and all unresolved external refs (including symbols
+/// surfaced when expanding macros in `mmap`, resolved through `rmap`), returning `(cons helpers ext-avl)`.
+pub fn xa_xao_reach_all_ext(todo: Val, hmap: Val, tmap: Val, mmap: Val, vseen: Val, tseen: Val, mseen: Val, facc: Val, ext: Val, rmap: Val) -> Val {
     if todo.is_none() {
-        reverse(facc)
+        cons(reverse(facc), ext)
     } else {
         let it = head(todo);
         let is_treq = head(it);
@@ -1311,11 +1371,11 @@ pub fn xa_xao_reach_all(todo: Val, hmap: Val, tmap: Val, mmap: Val, vseen: Val, 
             let tvis = head(tseen);
             let temit = tail(tseen);
             if (!(xa_avl_get(nm, tvis)).is_none()) {
-                xa_xao_reach_all(rem, hmap, tmap, mmap, vseen, tseen, mseen, facc)
+                xa_xao_reach_all_ext(rem, hmap, tmap, mmap, vseen, tseen, mseen, facc, ext, rmap)
             } else {
                 let hit = xa_avl_get(nm, tmap);
                 if hit.is_none() {
-                    xa_xao_reach_all(rem, hmap, tmap, mmap, vseen, cons(xa_avl_put(nm, true, tvis), temit), mseen, facc)
+                    xa_xao_reach_all_ext(rem, hmap, tmap, mmap, vseen, cons(xa_avl_put(nm, true, tvis), temit), mseen, facc, xa_xao_ext_put_type(nm, ext), rmap)
                 } else {
                     let tagf = tail(hit);
                     let uid = head(tagf);
@@ -1326,19 +1386,19 @@ pub fn xa_xao_reach_all(todo: Val, hmap: Val, tmap: Val, mmap: Val, vseen: Val, 
                     let tseen1 = cons(xa_avl_put(nm, true, tvis), xa_avl_put(tkey, true, temit));
                     let facc1 = (if al_truthy(&(already)) { facc } else { cons(tagf, facc) });
                     let hsyms = (if al_truthy(&(already)) { None } else { xa_xao_tagged_extra_syms(hf, hmap) });
-                    xa_xao_reach_all(xa_rev_prepend(hsyms, rem), hmap, tmap, mmap, vseen, tseen1, mseen, facc1)
+                    xa_xao_reach_all_ext(xa_rev_prepend(hsyms, rem), hmap, tmap, mmap, vseen, tseen1, mseen, facc1, ext, rmap)
                 }
             }
         } else {
             let vvis = head(vseen);
             let vemit = tail(vseen);
             if (!(xa_avl_get(nm, vvis)).is_none()) {
-                xa_xao_reach_all(rem, hmap, tmap, mmap, vseen, tseen, mseen, facc)
+                xa_xao_reach_all_ext(rem, hmap, tmap, mmap, vseen, tseen, mseen, facc, ext, rmap)
             } else {
                 let mhit = xa_avl_get(nm, mmap);
                 if ((!mhit.is_none()) && (xa_avl_get(nm, mseen)).is_none()) {
                     let mf = tail(mhit);
-                    let msyms = xa_umac_tag_val_syms(xa_umac_all_syms_loop(vec![tail(tail(tail(mf)))], None), None);
+                    let msyms = xa_xao_tag_mac_syms(xa_umac_all_syms_loop(vec![tail(tail(tail(mf)))], None), mmap, rmap, None);
                     let dhit = xa_avl_get(nm, hmap);
                     let is_data = (
                         (!dhit.is_none()) &&
@@ -1354,11 +1414,11 @@ pub fn xa_xao_reach_all(todo: Val, hmap: Val, tmap: Val, mmap: Val, vseen: Val, 
                         )
                     );
                     let todo1 = xa_rev_prepend(msyms, rem);
-                    xa_xao_reach_all((if al_truthy(&(is_data)) { cons(it, todo1) } else { todo1 }), hmap, tmap, mmap, (if al_truthy(&(is_data)) { vseen } else { cons(xa_avl_put(nm, true, vvis), vemit) }), tseen, xa_avl_put(nm, true, mseen), facc)
+                    xa_xao_reach_all_ext((if al_truthy(&(is_data)) { cons(it, todo1) } else { todo1 }), hmap, tmap, mmap, (if al_truthy(&(is_data)) { vseen } else { cons(xa_avl_put(nm, true, vvis), vemit) }), tseen, xa_avl_put(nm, true, mseen), facc, ext, rmap)
                 } else {
                     let hit = xa_avl_get(nm, hmap);
                     if hit.is_none() {
-                        xa_xao_reach_all(rem, hmap, tmap, mmap, cons(xa_avl_put(nm, true, vvis), vemit), tseen, mseen, facc)
+                        xa_xao_reach_all_ext(rem, hmap, tmap, mmap, cons(xa_avl_put(nm, true, vvis), vemit), tseen, mseen, facc, xa_xao_ext_put_val(nm, ext), rmap)
                     } else {
                         let tagf = tail(hit);
                         let uid = head(tagf);
@@ -1375,7 +1435,7 @@ pub fn xa_xao_reach_all(todo: Val, hmap: Val, tmap: Val, mmap: Val, vseen: Val, 
                             let tseen1 = cons(tvis, xa_avl_put(fkey, true, temit));
                             let facc1 = (if al_truthy(&(already)) { facc } else { cons(tagf, facc) });
                             let hsyms = (if al_truthy(&(already)) { None } else { xa_xao_tagged_extra_syms(hf, hmap) });
-                            xa_xao_reach_all(xa_rev_prepend(hsyms, rem), hmap, tmap, mmap, vseen1, tseen1, mseen, facc1)
+                            xa_xao_reach_all_ext(xa_rev_prepend(hsyms, rem), hmap, tmap, mmap, vseen1, tseen1, mseen, facc1, ext, rmap)
                         } else {
                             let already = (!(xa_avl_get(fkey, vemit)).is_none());
                             let vseen1 = cons(xa_avl_put(nm, true, vvis), xa_avl_put(fkey, true, vemit));
@@ -1401,13 +1461,18 @@ pub fn xa_xao_reach_all(todo: Val, hmap: Val, tmap: Val, mmap: Val, vseen: Val, 
                             } else {
                                 xa_rev_prepend(xa_xao_tagged_extra_syms(hf, hmap), hsyms0)
                             };
-                            xa_xao_reach_all(xa_rev_prepend(hsyms, rem), hmap, tmap, mmap, vseen1, tseen, mseen, facc1)
+                            xa_xao_reach_all_ext(xa_rev_prepend(hsyms, rem), hmap, tmap, mmap, vseen1, tseen, mseen, facc1, ext, rmap)
                         }
                     }
                 }
             }
         }
     }
+}
+
+/// Transitive reachability closure across all XAO units collecting every helper and type needed by exported macros.
+pub fn xa_xao_reach_all(todo: Val, hmap: Val, tmap: Val, mmap: Val, vseen: Val, tseen: Val, mseen: Val, facc: Val) -> Val {
+    head(xa_xao_reach_all_ext(todo, hmap, tmap, mmap, vseen, tseen, mseen, facc, None, None))
 }
 
 /// Identify macro-generating macros (macros whose bodies mention `defmacro`) requiring pre-harvesting across units.
@@ -1767,13 +1832,13 @@ pub fn xa_xao_macro_prelude_with_types(units: Val, outer_types: Val, outer_mods:
     let priv_raw = head(raw_pair);
     let pub_raw = tail(raw_pair);
     let rmaps = nth(4, p2);
-    let priv_ext_h = xa_xao_collect_priv_ext_helpers(uinfos, rmaps, hmap, tmap, None, None);
+    let mmap0 = xa_xao_index_mac_map(tmacs0, None);
+    let priv_ext_h = xa_xao_collect_priv_ext_helpers(uinfos, rmaps, hmap, tmap, mmap0, None, None);
     if (tmacs0.is_none() && priv_ext_h.is_none()) {
         None
     } else {
-        let mmap0 = xa_xao_index_mac_map(tmacs0, None);
         let todo0 = xa_xao_seed_mac_syms(tmacs0, hmap, tmap, None);
-        let helpers0a = xa_xao_reach_all(todo0, hmap, tmap, mmap0, cons(None, None), cons(None, None), None, None);
+        let helpers0a = head(xa_xao_reach_all_ext(todo0, hmap, tmap, mmap0, cons(None, None), cons(None, None), None, None, None, pub_rmap));
         let helpers0 = if priv_ext_h.is_none() {
             helpers0a
         } else {
@@ -1794,7 +1859,7 @@ pub fn xa_xao_macro_prelude_with_types(units: Val, outer_types: Val, outer_mods:
             let tmacs1 = (if extra_tmacs.is_none() { tmacs0 } else { xa_append_fast(tmacs0, reverse(extra_tmacs)) });
             let mmap1 = xa_xao_index_mac_map(tmacs1, None);
             let todo1 = xa_rev_prepend(al_todo, xa_xao_seed_mac_syms(tmacs1, hmap, tmap, None));
-            let helpers1a = xa_xao_reach_all(todo1, hmap, tmap, mmap1, cons(None, None), cons(None, None), None, None);
+            let helpers1a = head(xa_xao_reach_all_ext(todo1, hmap, tmap, mmap1, cons(None, None), cons(None, None), None, None, None, pub_rmap));
             let helpers1 = if priv_ext_h.is_none() {
                 helpers1a
             } else {

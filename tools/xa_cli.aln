@@ -254,6 +254,8 @@
       ((get opts "acr") "--check-only cannot be combined with --acr")
       ((get opts "lib") "--check-only cannot be combined with --lib")
       ((get opts "strict-c-abi") "--check-only cannot be combined with --strict-c-abi")
+      ((not (null (get opts "a64-lse")))
+       (cat "--check-only cannot be combined with " (if (equal (get opts "a64-lse") "off") "--no-a64-lse" "--a64-lse")))
       ((not (null (get opts "assemble"))) "--check-only cannot be combined with --assemble")
       (t nil))))
 
@@ -761,6 +763,8 @@
        (cons "jit" (cat "--jit-aln is not supported on " tgt)))
       ((and (not (null nc-flag)) (not (null mt-flag)))
        (cons "cli" (cat mt-flag " cannot be combined with " nc-flag)))
+      ((and (not (null (get opts "assemble"))) (not (xac-has-action-after-assemble opts)) (not (null mt-flag)))
+       (cons "cli" (cat mt-flag " cannot be combined with --assemble")))
       ((and (not (xac-elf-exe-target-p opts)) (not (null (get opts "bin"))))
        (cons "compile" (cat "--out-elf is not supported on " tgt " (" (xac-obj-only-hint opts) ")")))
       ((and wasm (not (null (xac-link-mode opts))))

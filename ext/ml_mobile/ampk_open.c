@@ -31,9 +31,9 @@
 #if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE && !(defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR)
 #define AMPK_PHYSICAL_IOS 1
 #include <os/proc.h>
-/* Provided by ampk_apple.m (Wave 2 Apple helper) via NSProcessInfo.isiOSAppOnMac; weak fallback 0. */
-__attribute__((weak)) int ampk_apple_is_ios_on_mac(void);
-static int is_ios_app_on_mac(void) { return ampk_apple_is_ios_on_mac ? ampk_apple_is_ios_on_mac() : 0; }
+/* Strong reference to ext/ml_mobile/ampk_apple.m so ld64 always extracts it from libampk.a (Section 7.3). */
+extern int ampk_apple_is_ios_on_mac(void);
+static int is_ios_app_on_mac(void) { return ampk_apple_is_ios_on_mac(); }
 #endif
 #endif
 

@@ -1041,7 +1041,7 @@
     "fd-mmap-read-f32-vec" "fd-mmap-read-i32-vec" "i32-vec-filter-range" "i32-vec-filter-sel" "i32-vec-hist"
     "i32-vec-mask-range" "i32-vec-pack-cond" "i64-vec-count-distinct-sel" "i64-vec-ecc" "i64-vec-hash-sum" "i64-vec-ntt"
     "i64-vec-pqmul" "i64-vec-radix-part8" "u8-vec-adc-rows" "u8-vec-blit-2d" "u8-vec-copy" "u8-vec-copy-str-2d"
-    "u8-vec-fill" "u8-vec-hamming-rows" "u8-vec-set-u16" "u8-vec-set-u32" "u8-vec-set-u56"
+    "u8-vec-fill" "u8-vec-eq-range" "u8-vec-hamming-rows" "u8-vec-set-u16" "u8-vec-set-u32" "u8-vec-set-u56"
     "u8-vec-u16-at" "u8-vec-u32-at" "u8-vec-u56-at"
     "uring-close" "uring-open"
     "uring-ring-pread-u8" "uring-ring-pwrite-sync" "vec-append" "vec-drop" "vec-push" "vec-sub" "vec-tail" "vec-take")

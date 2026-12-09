@@ -198,7 +198,7 @@ build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln --qemu "$(command 
 
 ### `ALIEN_ACR_*` runtime environment variables
 
-Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime_sched.aln#L1569). The dirty pool reads its own setting when the pool starts.
+Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime_sched.aln#L1673). The dirty pool reads its own setting when the pool starts.
 
 - **`ALIEN_ACR_WORKERS`:**
   - **Range:** `1..64`
@@ -504,16 +504,16 @@ Within-round paired ratios (**median ratio, wins/11**):
 
 The [six-language concurrency results](../bench/acr/conc_bench/results.json) (`W=4`, five rounds, 192 logical CPUs) verify checksum parity across all six workloads. See the [full concurrency table](concurrency-guide.md#8-measured-benchmark-results) for complete language-by-language numbers:
 
-- **Ping-pong:** **71.20 ns/hop** (fastest of all six languages).
-- **1,000-actor ring:** **128.38 ns/hop** (peak RSS **13,824 KiB**, higher than Go and C).
-- **50,000-actor fan-out:** **82.24 ms** wall time at **0.92 KiB/actor**.
-- **Actor churn:** **0.46 µs/actor**.
+- **Ping-pong:** **70.04 ns/hop** (fastest of all six languages).
+- **1,000-actor ring:** **105.11 ns/hop** (peak RSS **12,288 KiB**).
+- **50,000-actor fan-out:** **34.77 ms** wall time at **0.68 KiB/actor**.
+- **Actor churn:** **0.45 µs/actor** (**4.59 ms**).
 - **HTTP/1.1 keep-alive (`http_ka`):**
-  - Alien ACR: **612,449.9 req/s** (within **0.32%** of C `epoll` **614,418.2 req/s**).
-  - Ahead of Rust (**586,334.9**), Erlang (**221,798.6**), Go (**202,011.6**), and Node.js (**130,608.7 req/s**).
+  - Alien ACR: **663,121.0 req/s** (**1.19x** C `epoll` **555,580.6 req/s** and Rust **556,050.0 req/s**).
+  - Ahead of Erlang (**234,118.1**), Go (**200,507.2**), and Node.js (**124,534.6 req/s**).
 - **HTTP/1.1 unique request IDs (`http_ka_varied`):**
-  - Alien ACR: **576,795.8 req/s** (near-tie with Rust **581,327.2**; **0.90x** C `epoll` **642,460.5 req/s**).
-  - Ahead of Erlang (**218,536.2**), Go (**202,861.1**), and Node.js (**115,693.1 req/s**).
+  - Alien ACR: **572,503.0 req/s** (**1.09x** C `epoll` **523,625.2 req/s** and **1.19x** Rust **480,357.1 req/s**).
+  - Ahead of Erlang (**216,863.8**), Go (**196,525.1**), and Node.js (**113,305.9 req/s**).
 
 ### Protocol and actor scale benchmark
 
