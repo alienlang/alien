@@ -103,15 +103,18 @@
   (def- ascii-lo ((b i64)) -> i64
     (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
 
-  ;; Match English contraction at pos ('s|'t|'re|'ve|'m|'ll|'d), case-insensitive when ci is true.
+  ;; Match English contraction at pos ('s|'t|'re|'ve|'m|'ll|'d), case-insensitive (incl. U+017F) when ci is true.
   ;; Returns end position (> pos) on match, or pos on no match.
   (def- match-contraction ((s str) (pos i64) (end i64) (ci bool)) -> i64
     (if (or (fx>= pos end) (not (fx= (byte s pos) 39)))
       pos
       (let* ((rem (fx- end pos))
-             (b1 (if (fx>= rem 2) (let ((x (byte s (fx+ pos 1)))) (if ci (ascii-lo x) x)) 0))
-             (b2 (if (fx>= rem 3) (let ((x (byte s (fx+ pos 2)))) (if ci (ascii-lo x) x)) 0)))
+             (raw1 (if (fx>= rem 2) (byte s (fx+ pos 1)) 0))
+             (raw2 (if (fx>= rem 3) (byte s (fx+ pos 2)) 0))
+             (b1 (if ci (ascii-lo raw1) raw1))
+             (b2 (if ci (ascii-lo raw2) raw2)))
         (cond
+          ((and ci (fx>= rem 3) (fx= raw1 197) (fx= raw2 191)) (fx+ pos 3))
           ((and (fx>= rem 2) (or (fx= b1 115) (fx= b1 116) (fx= b1 109) (fx= b1 100))) (fx+ pos 2))
           ((and (fx>= rem 3)
                 (or (and (fx= b1 114) (fx= b2 101))
@@ -199,12 +202,14 @@
             ((and (fx= cp0 32) (fx< p1 end) (fx= (ucat rt (car (decode-utf8-at s p1 end))) 0))
              (scan-cat rt s p1 end 0 0 0))
             ((fx= cat0 0) (scan-cat rt s p1 end 0 0 1))
-            ;; \s+(?!\S) | \s+
+            ;; \s+(?!\S) | \s+ (SmolLM2 splits digits before GPT-2, so whitespace before a digit stays whole)
             (t (let* ((ws (scan-ws rt s pos end pos pos))
                       (ws-end (car ws))
-                      (prev-s (car (cdr ws))))
+                      (prev-s (car (cdr ws)))
+                      (stop-dig (and (fx< ws-end end)
+                                     (fx= (ucat rt (car (decode-utf8-at s ws-end end))) 2))))
                  (cond
-                   ((fx= ws-end end) ws-end)
+                   ((or (fx= ws-end end) stop-dig) ws-end)
                    ((fx> prev-s pos) prev-s)
                    (t ws-end)))))))))
 
