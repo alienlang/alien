@@ -1098,6 +1098,7 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_bytes_keccak_f1600") or
             al_equal(nm, "rt_b_bytes_sha512") or
             al_equal(nm, "rt_b_bytes_sha384") or
+            al_equal(nm, "rt_b_bytes_sha1") or
             al_equal(nm, "rt_b_bytes_keccak_f1600_4x")):
             return 1
         elif (al_equal(nm, "rt_b_bytes_u32_at") or
@@ -1114,7 +1115,8 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_bytes_find_non_ascii") or
             al_equal(nm, "rt_b_bytes_scan_atom") or
             al_equal(nm, "rt_b_bytes_find_html_special") or
-            al_equal(nm, "rt_b_bytes_aes128_ecb_block")):
+            al_equal(nm, "rt_b_bytes_aes128_ecb_block") or
+            al_equal(nm, "rt_b_bytes_hmac_sha1")):
             return 2
         elif (al_equal(nm, "rt_b_bytes_patch_u32") or
             al_equal(nm, "rt_b_bytes_write_file") or
@@ -1127,7 +1129,8 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_bytes_to_i32_vec") or
             al_equal(nm, "rt_b_bytes_to_f32_vec") or
             al_equal(nm, "rt_b_bytes_crc32c") or
-            al_equal(nm, "rt_b_bytes_keccak_absorb")):
+            al_equal(nm, "rt_b_bytes_keccak_absorb") or
+            al_equal(nm, "rt_b_bytes_blake2b")):
             return 3
         elif (al_equal(nm, "rt_b_bytes_find_byte_in") or
             al_equal(nm, "rt_b_bytes_xxh32") or
@@ -1137,11 +1140,17 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_bytes_aes128_gcm_open") or
             al_equal(nm, "rt_b_bytes_aes256_gcm_seal") or
             al_equal(nm, "rt_b_bytes_aes256_gcm_open") or
+            al_equal(nm, "rt_b_bytes_aes128_gcm_seal_iv") or
+            al_equal(nm, "rt_b_bytes_aes128_gcm_open_iv") or
+            al_equal(nm, "rt_b_bytes_aes256_gcm_seal_iv") or
+            al_equal(nm, "rt_b_bytes_aes256_gcm_open_iv") or
             al_equal(nm, "rt_b_bytes_chacha20_poly1305_seal") or
             al_equal(nm, "rt_b_bytes_chacha20_poly1305_open") or
             al_equal(nm, "rt_b_bytes_keccak_sponge") or
             al_equal(nm, "rt_b_bytes_keccak_xof4x")):
             return 4
+        elif al_equal(nm, "rt_b_bytes_blake2b_param"):
+            return 5
         else:
             return -1
     elif al_equal(__xar_case_k, 99):

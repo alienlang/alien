@@ -5458,7 +5458,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_equal(opstr, "l.gt") ||
       al_equal(opstr, "l.ge") ||
       al_equal(opstr, "l.eq") ||
-      al_equal(opstr, "l.ne"))) {
+      al_equal(opstr, "l.ne")) &&
+    al_truthy([&]() -> AlVal {
+      const auto t0 = al_str(xa_air_v_op_type(al_nth(int64_t{0}, args), valtbl));
+      const auto t1 = al_str(xa_air_v_op_type(al_nth(int64_t{1}, args), valtbl));
+      return ((al_equal(t0, "i64") || al_equal(t0, "val")) &&
+        (al_equal(t1, "i64") || al_equal(t1, "val")));
+    }())) {
     const auto a0 = al_nth(int64_t{0}, args);
     const auto a1 = al_nth(int64_t{1}, args);
     const auto ra = xa_air_opt_kd_opnd(a0, loc_rng);
@@ -6635,8 +6641,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else {
     const auto ins = al_vec_ref(insts, i);
     const auto op = al_str(xa_air_inst_op(ins));
+    const auto dsts = xa_air_inst_dsts(ins);
     const auto args = xa_air_inst_args(ins);
     if (al_truthy(xa_air_opt_lh_op_ok_p(op)) &&
+      al_is_pair(dsts) &&
+      al_equal(al_str(xa_air_v_dst_type(al_head(dsts))), "i64") &&
       al_is_pair(args) &&
       al_is_pair(al_tail(args)) &&
       (!(al_equal(op, "l.add") &&
@@ -6732,11 +6741,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else {
     const auto ins = al_vec_ref(insts, i);
     const auto op = al_str(xa_air_inst_op(ins));
+    const auto dsts = xa_air_inst_dsts(ins);
     const auto args = xa_air_inst_args(ins);
     const auto hit = al_and(
       xa_air_opt_lh_op_ok_p(op),
       [&]() -> AlVal {
-        return (al_is_pair(args) &&
+        return (al_is_pair(dsts) &&
+          al_equal(al_str(xa_air_v_dst_type(al_head(dsts))), "i64") &&
+          al_is_pair(args) &&
           al_is_pair(al_tail(args)) &&
           (!(al_equal(op, "l.add") &&
             al_equal(al_nth(int64_t{1}, args), sexp(al_sym("imm-i"), int64_t{0})))) &&

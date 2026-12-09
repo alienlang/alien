@@ -40,15 +40,15 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
-# Options vec (12 slots):
+# Options vec (14 slots):
 # 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
-# 11:fp-contract ("", "off" or "fast")
+# 11:fp-contract ("", "off" or "fast") 12:o2 (bool) 13:acr-mode ("", "acr" or "acr-coop")
 # Construct the default CLI options vector expected by xal-parse-cli.
 # local
 def xal_default_cli_opts() -> list[Any]:
-    return ["", "", "", "", 4, 180224, None, None, "x86_64-linux", "", None, ""]
+    return ["", "", "", "", 4, 180224, None, None, "x86_64-linux", "", None, "", None, ""]
 
-# Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, and typecheck mode.
+# Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, and typecheck mode.
 def xal_parse_cli(args: XalStrlist, opts: list[Any]):
     if (al_len(opts) < 11):
         return (None, "Internal error: xal-parse-cli requires an 11-slot options vector")
@@ -65,6 +65,25 @@ def xal_parse_cli(args: XalStrlist, opts: list[Any]):
             return xal_parse_cli(rem, map_put(opts, 6, True))
         elif al_equal(flag, "--verify-ir"):
             return xal_parse_cli(rem, map_put(opts, 10, True))
+        elif (al_equal(flag, "-O2") or al_equal(flag, "--O2")):
+            if (al_len(opts) < 14):
+                return (None, "Internal error: -O2 requires a 14-slot options vector")
+            elif al_equal(al_at(opts, 13), "acr-coop"):
+                return (None, "CLI error: --acr-coop cannot be combined with -O2")
+            else:
+                return xal_parse_cli(rem, map_put(opts, 12, True))
+        elif al_equal(flag, "--acr"):
+            if (al_len(opts) < 14):
+                return (None, "Internal error: --acr requires a 14-slot options vector")
+            else:
+                return xal_parse_cli(rem, (opts if al_equal(al_at(opts, 13), "acr-coop") else map_put(opts, 13, "acr")))
+        elif al_equal(flag, "--acr-coop"):
+            if (al_len(opts) < 14):
+                return (None, "Internal error: --acr-coop requires a 14-slot options vector")
+            elif al_truthy(al_at(opts, 12)):
+                return (None, "CLI error: --acr-coop cannot be combined with -O2")
+            else:
+                return xal_parse_cli(rem, map_put(opts, 13, "acr-coop"))
         elif (al_equal(flag, "--fp-contract=fast") or al_equal(flag, "--fp-contract=off")):
             if (al_len(opts) < 12):
                 return (None, "Internal error: --fp-contract requires a 12-slot options vector")
@@ -2206,11 +2225,25 @@ def xal_st_xif_resolution(comp: str):
                                                                                     "(def fwd () (two)) (def spin-b (n) (spin-a n))",
                                                                                     "(def main () (list (bind (x y) (two) (list x y)) (bind (x y) (fwd) (list x y)) (bind (a b c) (three 5) (list a b c))\n           (spin-a 1000000)))"
                                                                                 ], "((1 2) (1 2) (5 6 7) done)", None),
-                                                                                lambda: xal_st_xif_build(comp, "cross-unit &rest packing (bare and typed, direct and apply)", [
-                                                                                    "(def g (a &rest xs) (list a xs))\n         (def u1-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs)))",
-                                                                                    "(def fwd (q) (g q 20 30))",
-                                                                                    "(def main () (list (g 10 20) (u1-sum 10 1 2 3) (fwd 10) (apply g 10 (list 1 2)) (g 10)))"
-                                                                                ], "((10 (20)) 13 (10 (20 30)) (10 (1 2)) (10 nil))", None)
+                                                                                lambda: al_or(
+                                                                                    xal_st_xif_build(comp, "cross-unit &rest packing (bare and typed, direct and apply)", [
+                                                                                        "(def g (a &rest xs) (list a xs))\n         (def u1-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs)))",
+                                                                                        "(def fwd (q) (g q 20 30))",
+                                                                                        "(def main () (list (g 10 20) (u1-sum 10 1 2 3) (fwd 10) (apply g 10 (list 1 2)) (g 10)))"
+                                                                                    ], "((10 (20)) 13 (10 (20 30)) (10 (1 2)) (10 nil))", None),
+                                                                                    lambda: al_or(
+                                                                                        xal_st_xif_build(comp, "private defmacro with cross-unit module import", [
+                                                                                            "(module m1 (export f) (def f () -> i64 42))",
+                                                                                            "(module m2 (export g) (import m1 :as m1) (defmacro id (x) x) (def g () -> i64 (id (m1/f))))",
+                                                                                            "(import m2 :as m2) (def main () -> i64 (m2/g))"
+                                                                                        ], "42", None),
+                                                                                        lambda: xal_st_xif_build(comp, "private defmacro with unqualified cross-unit import", [
+                                                                                            "(module m1 (export f) (def f () -> i64 40))",
+                                                                                            "(module m2 (export g) (import m1) (defmacro add2 (x) `(+ ,x 2)) (def g () -> i64 (add2 (f))))",
+                                                                                            "(import m2 :as m2) (def main () -> i64 (m2/g))"
+                                                                                        ], "42", None)
+                                                                                    )
+                                                                                )
                                                                             )
                                                                         )
                                                                     )

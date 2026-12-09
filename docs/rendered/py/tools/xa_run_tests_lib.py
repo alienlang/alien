@@ -994,6 +994,7 @@ def xa_run_tests_lib__xrt_wave1_lib_jobs_b() -> list[XaRunTestsLib__XrtLibJobSpe
         xa_run_tests_lib__pkg_job("lib-binfmt-test", ["binfmt"]),
         xa_run_tests_lib__pkg_job("lib-bpe-test", ["bpe"]),
         xa_run_tests_lib__pkg_job("lib-audio-test", ["audio"]),
+        xa_run_tests_lib__pkg_job("lib-audio-rt-test", ["audio_rt"]),
         xa_run_tests_lib__pkg_job("lib-ot-test", ["ot"]),
         xa_run_tests_lib__pkg_job("lib-tsdb-test", ["tsdb"]),
         xa_run_tests_lib__pkg_job("lib-cp-test", ["cp"]),

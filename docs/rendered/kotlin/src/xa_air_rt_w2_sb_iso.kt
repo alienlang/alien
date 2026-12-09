@@ -1077,8 +1077,49 @@ private fun xaAirRtW2sGuardPart05(): Any? {
                                 "if",
                                 listOf("!=", listOf("call", "rt_w2s_large_old_p", "sz"), 0L),
                                 listOf(
-                                    "let",
-                                    listOf(listOf("sbm", "i64", listOf("tc-load", "sandbox"))),
+                                    "let*",
+                                    listOf(
+                                        listOf("sbm", "i64", listOf("tc-load", "sandbox")),
+                                        listOf("ac", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 122992L)), 0L)),
+                                        listOf("nsz0", "i64", listOf("tc-load", "nursery-size"))
+                                    ),
+                                    listOf(
+                                        "if",
+                                        listOf(
+                                            "and",
+                                            listOf("!=", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 122888L)), 0L), 0L),
+                                            listOf("!=", "ac", 0L),
+                                            listOf("u<", "nsz0", "ac"),
+                                            listOf("u<=", "sz", 131072L),
+                                            listOf("u<=", listOf("shl", "sz", 1L), "ac"),
+                                            listOf("==", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 122904L)), 0L), 0L),
+                                            listOf("or", listOf("==", "sbm", 0L), listOf("==", "sbm", 3L))
+                                        ),
+                                        listOf(
+                                            "progn",
+                                            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 123000L)), 0L, "sz"),
+                                            listOf("call-void", "rt_gc_entry"),
+                                            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 123000L)), 0L, 0L),
+                                            listOf(
+                                                "let*",
+                                                listOf(
+                                                    listOf("cg", "i64", listOf("hp-get")),
+                                                    listOf("lg", "i64", listOf("hl-get")),
+                                                    listOf("ng", "i64", listOf("+", "cg", "sz"))
+                                                ),
+                                                listOf(
+                                                    "if",
+                                                    listOf(
+                                                        "and",
+                                                        listOf("u>=", "ng", "cg"),
+                                                        listOf("u<=", "ng", "lg"),
+                                                        listOf("u<=", "sz", listOf("shr", listOf("tc-load", "nursery-size"), 1L))
+                                                    ),
+                                                    listOf("progn", listOf("hp-set", "ng"), listOf("ret", "cg"))
+                                                )
+                                            )
+                                        )
+                                    ),
                                     listOf(
                                         "if",
                                         listOf("==", "sbm", 2L),

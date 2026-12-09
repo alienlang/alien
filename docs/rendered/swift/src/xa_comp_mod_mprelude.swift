@@ -3215,18 +3215,18 @@ func xaW13StBeChecks(_ bad: Any?) -> Any? {
             pairp(xaBeX64ChkOneInst([223, 0, 1, 3, 4], 0, nil)) &&
             pairp(xaBeX64ChkOneInst((225, (0, 1)), 0, nil)) &&
             pairp(xaBeX64ChkOneInst([226, 0, 1, 1], 0, nil)) &&
-            pairp(xaBeX64ChkOneInst([227, 0, 1], 0, nil))) {
+            pairp(xaBeX64ChkOneInst([999, 0, 1], 0, nil))) {
             return b2
         } else {
             return ("mir-shapes", b2)
         }
     }())
     let b4 = ({
-        if (xaW13StRaisesP({ xaInstSize([227, 0, 1], 0) }, "Unknown x86-64 MIR opcode: 227") != nil &&
-            xaW13StRaisesP({ xaEncInstRaw([227, 0, 1, 0], 0, [:], nil) }, "Unknown x86-64 MIR opcode") != nil &&
+        if (xaW13StRaisesP({ xaInstSize([999, 0, 1], 0) }, "Unknown x86-64 MIR opcode: 999") != nil &&
+            xaW13StRaisesP({ xaEncInstRaw([999, 0, 1, 0], 0, [:], nil) }, "Unknown x86-64 MIR opcode") != nil &&
             xaW13StRaisesP({ xaEncInstRaw([146, 0, 1], 0, [:], nil) }, "Unknown x86-64 MIR opcode") != nil &&
             xaW13StRaisesP({ xaEncInstRaw([-1, 0], 0, [:], nil) }, "Unknown x86-64 MIR opcode") != nil &&
-            xaW13StRaisesP({ xaGasInst([227, 0, 1, 2]) }, "Unknown x86-64 MIR opcode") != nil &&
+            xaW13StRaisesP({ xaGasInst([999, 0, 1, 2]) }, "Unknown x86-64 MIR opcode") != nil &&
             xaInstSize([66, 1], 0) == 3 &&
             xaEncChunksLen(xaEncInstRaw([66, 1], 0, [:], nil), 0) == 3 &&
             xaGasInst([37, 1, 2]) == "  imul rcx, rdx\n") {

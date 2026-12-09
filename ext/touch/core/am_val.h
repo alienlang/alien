@@ -77,6 +77,7 @@ struct AmExecCtx {
     int64_t        work;                        /* remaining work units */
     uint32_t       cap_mask;                    /* module capability mask */
     int            trap;                        /* first sticky error */
+    void          *code_slot;                   /* cached active AmCodeSlot* (appended: 0 offset shift) */
 };
 
 static inline int am_ctx_fail(AmExecCtx *ctx, int err) {
@@ -97,7 +98,12 @@ static inline int am_ctx_charge_work(AmExecCtx *ctx, int64_t units) {
 }
 
 static inline const AmArena *am_ctx_space_of(const AmExecCtx *ctx, const void *p) {
-    for (uint32_t i = 0; i < ctx->nspaces; ++i) {
+    uint32_t n = ctx->nspaces;
+    if (n == 0U) return NULL;
+    /* spaces[0] is the per-turn frame arena on >95% of all VNode/Vec/Pair/Str lookups. */
+    const AmArena *s0 = ctx->spaces[0];
+    if (am_arena_contains(s0, p, 8U)) return s0;
+    for (uint32_t i = 1U; i < n; ++i) {
         if (am_arena_contains(ctx->spaces[i], p, 8U)) {
             return ctx->spaces[i];
         }
@@ -105,21 +111,26 @@ static inline const AmArena *am_ctx_space_of(const AmExecCtx *ctx, const void *p
     return NULL;
 }
 
-/* Resolves v to its provenance-checked header or NULL. */
+/* Resolves v to its provenance-checked header or NULL.
+ * Fuses space lookup with header/payload bounds using one unsigned offset. */
 static inline AmObjHdr *am_val_obj(const AmExecCtx *ctx, AmVal v, AmValTag tag) {
     if (am_val_tag(v) != tag) return NULL;
-    void *p = am_val_raw_ptr(v);
+    void *p = am_val_raw_ptr(v); /* & ~7U guarantees 8-byte alignment */
     const AmArena *s = am_ctx_space_of(ctx, p);
-    if (s == NULL || !am_ptr_valid(s, p, (uint8_t)tag)) return NULL;
-    if (tag == AM_TAG_VEC && (((AmObjHdr *)p)->payload_len & 7U) != 0U) return NULL;
-    if (tag == AM_TAG_PAIR && ((AmObjHdr *)p)->payload_len != 16U) return NULL;
+    if (s == NULL) return NULL;
+    size_t off = (size_t)((uintptr_t)p - (uintptr_t)s->base);
+    AmObjHdr *h = (AmObjHdr *)p;
+    if (h->kind_tag != (uint8_t)tag || h->arena_id != s->arena_id) return NULL;
+    if ((size_t)h->payload_len > (s->used - off) - 8U) return NULL;
+    if (tag == AM_TAG_VEC && (h->payload_len & 7U) != 0U) return NULL;
+    if (tag == AM_TAG_PAIR && h->payload_len != 16U) return NULL;
     if (tag == AM_TAG_STRUCT) {
         AmStructObj *so = (AmStructObj *)p;
         if (so->hdr.payload_len < 8U) return NULL;
         if ((uint64_t)so->field_count * 8U + 8U != so->hdr.payload_len) return NULL;
     }
-    if (tag == AM_TAG_VNODE && ((AmObjHdr *)p)->payload_len < sizeof(AmVNodeObj) - 8U) return NULL;
-    return (AmObjHdr *)p;
+    if (tag == AM_TAG_VNODE && h->payload_len < sizeof(AmVNodeObj) - 8U) return NULL;
+    return h;
 }
 
 static inline const uint8_t *am_str_bytes(const AmObjHdr *h) {

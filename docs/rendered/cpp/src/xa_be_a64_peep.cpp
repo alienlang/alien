@@ -1816,7 +1816,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       (al_equal(al_str(xa_air_v_dst_type(al_head(dsts))), "i64") ||
         (al_equal(al_str(xa_air_v_dst_type(al_head(dsts))), "b1") &&
           al_is_pair(args) &&
-          al_equal(al_str(xa_air_v_op_type(al_nth(int64_t{0}, args), valtbl)), "i64"))));
+          al_is_pair(al_tail(args)) &&
+          al_equal(al_str(xa_air_v_op_type(al_nth(int64_t{0}, args), valtbl)), "i64") &&
+          al_equal(al_str(xa_air_v_op_type(al_nth(int64_t{1}, args), valtbl)), "i64"))));
     if ((!al_truthy(i64_ok)) ||
       (!al_is_pair(args)) ||
       (!al_is_pair(al_tail(args))) ||
@@ -1937,7 +1939,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       (al_equal(al_str(xa_air_v_dst_type(al_head(dsts))), "i64") ||
         (al_equal(al_str(xa_air_v_dst_type(al_head(dsts))), "b1") &&
           al_is_pair(args) &&
-          al_equal(al_str(xa_air_v_op_type(al_nth(int64_t{0}, args), valtbl)), "i64"))));
+          al_is_pair(al_tail(args)) &&
+          al_equal(al_str(xa_air_v_op_type(al_nth(int64_t{0}, args), valtbl)), "i64") &&
+          al_equal(al_str(xa_air_v_op_type(al_nth(int64_t{1}, args), valtbl)), "i64"))));
     if ((!al_truthy(i64_ok)) ||
       (!al_is_pair(args)) ||
       (!al_is_pair(al_tail(args))) ||

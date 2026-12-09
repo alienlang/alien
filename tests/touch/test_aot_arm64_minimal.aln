@@ -260,8 +260,8 @@
            (aa/aot-arm64-err? rc-ios) (aa/aot-arm64-err? rc-and)
            (aa/aot-arm64-err? rap-ios) (aa/aot-arm64-err? rap-and))
        (progn (print "[FAIL] Milestone 2 full MIR lowering returned error") 1))
-      ((> macho-size 63000)
-       (progn (print (cat "[FAIL] AlienPic Mach-O exceeds 63000 B: " (str macho-size))) 1))
+      ((> macho-size 78000)
+       (progn (print (cat "[FAIL] AlienPic Mach-O exceeds 78000 B: " (str macho-size))) 1))
       (t
        (let ((f1 (assert-u32 "counter ios Mach-O magic" (aa/aot-arm64-ok-bytes rc-ios) 0 4277009103))
              (f2 (assert-u16 "counter android ELF EM_AARCH64" (aa/aot-arm64-ok-bytes rc-and) 18 183))

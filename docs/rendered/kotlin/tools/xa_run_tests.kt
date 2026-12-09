@@ -1601,6 +1601,8 @@ fun xrtCompilerModules(): Any? {
         "src/xa_air_rt_w1_data_bytes.aln",
         "src/xa_air_rt_w1_data_poly.aln",
         "src/xa_air_rt_w1_data_aead.aln",
+        "src/xa_air_rt_w1_data_blake2b.aln",
+        "src/xa_air_rt_w1_data_sha1.aln",
         "src/xa_air_rt_w1_sys.aln",
         "src/xa_air_rt_w1_sys_gc.aln",
         "src/xa_air_rt_w1_sys_gc_b.aln",
@@ -2830,6 +2832,14 @@ fun xrtMtMlJobs(cfg: Any?): Any? {
             env,
             wd,
             120L
+        ),
+        xrtCmdJob(
+            "wasm32-serial-par-r6",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/wasm32_serial_par_r6_test.aln", null),
+            env,
+            wd,
+            180L
         )
     )
 }

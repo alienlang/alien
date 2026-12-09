@@ -6,18 +6,56 @@ Alien emits standalone, static Linux ELF64 executables by default (on a [native 
 
 ## 1. Supported Targets & Default Static Invariant
 
-| Canonical `--target` | Accepted Aliases | Object Format | Symbol Prefix | Default Mode & Target Restrictions |
-|---|---|---|---|---|
-| `x86-64-linux` *(default)* | `x86_64-linux`, `x86-64` | `ELF64` | *(none)* | Static zero-libc ELF64 (`--out-elf`) or relocatable `.o` (`--out-obj`) |
-| `aarch64-linux` | `arm64-linux`, `aarch64` | `ELF64` | *(none)* | Static zero-libc ELF64 (`--out-elf`) or relocatable `.o` (`--out-obj`) |
-| `aarch64-apple-darwin` | `aarch64-darwin`, `arm64-apple-darwin`, `arm64-macos` | `Mach-O 64` | `_` | Relocatable `.o` or host linking, stock or kqueue `--acr`; on a macOS host `--bin` links via `clang`, elsewhere it rejects `--out-elf`; rejects `--safe-jit` |
-| `aarch64-apple-ios` | `arm64-ios` | `Mach-O 64` | `_` | Library `.o` (`--lib` implied), stock or kqueue `--acr`; rejects `--out-elf`, `!jit`, `!exec` |
-| `aarch64-apple-ios-sim` | `arm64-ios-sim` | `Mach-O 64` | `_` | Library `.o` (`--lib` implied), stock or kqueue `--acr`; rejects `--out-elf`, `!jit`, `!exec` |
-| `aarch64-linux-android` | `aarch64-android`, `arm64-android`, `android-arm64` | `ELF64` | *(none)* | Object/NDK linking only (also `--acr --out-obj`); no `!exec` or `!jit` |
-| `x86-64-linux-android` | `x86_64-linux-android`, `android-x64` | `ELF64` | *(none)* | Object/NDK linking only (also `--acr --out-obj`); no `!exec` or `!jit` |
-| `x86-64-pc-windows-msvc` | `x86_64-pc-windows-msvc`, `x86-64-windows`, `win64` | `COFF64` | *(none)* | `.obj` for host linking with the Win64 ABI; no `--out-elf` |
-| `wasm32-unknown-unknown` | `wasm32`, `wasm32-web` | `WebAssembly` | *(none)* | Final `.wasm` via `--out-obj`; no native link step |
-| `wasm32-wasi` | `wasm32-wasip1` | `WebAssembly` | *(none)* | Final `.wasm` via `--out-obj`; WASI Preview 1 for stdio and clocks |
+- **`x86-64-linux` *(default)*:**
+  - **Accepted Aliases:** `x86_64-linux`, `x86-64`
+  - **Object Format:** `ELF64`
+  - **Symbol Prefix:** *(none)*
+  - **Default Mode & Target Restrictions:** Static zero-libc ELF64 (`--out-elf`) or relocatable `.o` (`--out-obj`)
+- **`aarch64-linux`:**
+  - **Accepted Aliases:** `arm64-linux`, `aarch64`
+  - **Object Format:** `ELF64`
+  - **Symbol Prefix:** *(none)*
+  - **Default Mode & Target Restrictions:** Static zero-libc ELF64 (`--out-elf`) or relocatable `.o` (`--out-obj`)
+- **`aarch64-apple-darwin`:**
+  - **Accepted Aliases:** `aarch64-darwin`, `arm64-apple-darwin`, `arm64-macos`
+  - **Object Format:** `Mach-O 64`
+  - **Symbol Prefix:** `_`
+  - **Default Mode & Target Restrictions:** Relocatable `.o` or host linking, stock or kqueue `--acr`; on a macOS host `--bin` links via `clang`, elsewhere it rejects `--out-elf`; rejects `--safe-jit`
+- **`aarch64-apple-ios`:**
+  - **Accepted Aliases:** `arm64-ios`
+  - **Object Format:** `Mach-O 64`
+  - **Symbol Prefix:** `_`
+  - **Default Mode & Target Restrictions:** Library `.o` (`--lib` implied), stock or kqueue `--acr`; rejects `--out-elf`, `!jit`, `!exec`
+- **`aarch64-apple-ios-sim`:**
+  - **Accepted Aliases:** `arm64-ios-sim`
+  - **Object Format:** `Mach-O 64`
+  - **Symbol Prefix:** `_`
+  - **Default Mode & Target Restrictions:** Library `.o` (`--lib` implied), stock or kqueue `--acr`; rejects `--out-elf`, `!jit`, `!exec`
+- **`aarch64-linux-android`:**
+  - **Accepted Aliases:** `aarch64-android`, `arm64-android`, `android-arm64`
+  - **Object Format:** `ELF64`
+  - **Symbol Prefix:** *(none)*
+  - **Default Mode & Target Restrictions:** Object/NDK linking only (also `--acr --out-obj`); no `!exec` or `!jit`
+- **`x86-64-linux-android`:**
+  - **Accepted Aliases:** `x86_64-linux-android`, `android-x64`
+  - **Object Format:** `ELF64`
+  - **Symbol Prefix:** *(none)*
+  - **Default Mode & Target Restrictions:** Object/NDK linking only (also `--acr --out-obj`); no `!exec` or `!jit`
+- **`x86-64-pc-windows-msvc`:**
+  - **Accepted Aliases:** `x86_64-pc-windows-msvc`, `x86-64-windows`, `win64`
+  - **Object Format:** `COFF64`
+  - **Symbol Prefix:** *(none)*
+  - **Default Mode & Target Restrictions:** `.obj` for host linking with the Win64 ABI; no `--out-elf`
+- **`wasm32-unknown-unknown`:**
+  - **Accepted Aliases:** `wasm32`, `wasm32-web`
+  - **Object Format:** `WebAssembly`
+  - **Symbol Prefix:** *(none)*
+  - **Default Mode & Target Restrictions:** Final `.wasm` via `--out-obj`; no native link step
+- **`wasm32-wasi`:**
+  - **Accepted Aliases:** `wasm32-wasip1`
+  - **Object Format:** `WebAssembly`
+  - **Symbol Prefix:** *(none)*
+  - **Default Mode & Target Restrictions:** Final `.wasm` via `--out-obj`; WASI Preview 1 for stdio and clocks
 
 **What stays untouched by default:**
 - `alien --file app.aln --out-elf app` on `x86-64-linux` and `aarch64-linux` remains 100% static, zero-libc, and zero-`as`/`ld`/`cc` with unchanged runtime speed (`src/xa_air_rt_x64_tmpl.aln` serves this fast path).
@@ -51,7 +89,7 @@ The `alien` CLI can emit a temporary `.o` and invoke host `cc` or `ar` directly 
 
 For Android, use the NDK target linker or set `ANDROID_NDK_HOME` (or `ANDROID_NDK_ROOT`) for CLI linking. `--android-api` defaults to 26. For COFF objects, use a Win64-compatible toolchain and link the required Windows import libraries. Neither WebAssembly target takes `--link-*` flags.
 
-**Linux host linking contract:** Linux `--out-obj --lib` objects and `.a` archives call standard POSIX `pthread_*` and `getauxval` symbols for thread-local GC contexts and stack-limit probing. Always link Linux host binaries with `-pthread` (and standard `libc`). On macOS and iOS, all required symbols live in `libSystem` (`-lSystem`, linked automatically by `clang`/`ld64`).
+**Linux host linking contract:** Linux `--out-obj` (`--lib` and C-main objects) and `.a` archives call standard POSIX `pthread_*`, `getauxval`, and `clock_gettime` symbols for thread-local GC contexts, stack-limit probing, and vDSO wall-clock reads. Always link Linux host binaries with `-pthread` (and standard `libc`). On macOS and iOS, all required symbols live in `libSystem` (`-lSystem`, linked automatically by `clang`/`ld64`).
 
 **Android runtime contract:** Android objects make system calls directly through the Linux kernel ABI, but every runtime thread (the `par-let` / `pmap-vec` / `pfold` / `future` worker pool) is a joinable Bionic `pthread_create` thread with an 8 MiB stack, entered through a machine-level start trampoline. `alien_lib_shutdown()` stops and `pthread_join`s every pool worker before it returns `0`, so no worker is left running library code when the host calls `dlclose()`. The trampoline never writes `TPIDR_EL0` on AArch64 and never touches `%gs`, FSGSBASE or `arch_prctl` on x86-64 (`tc-r15`), so app seccomp policy and Bionic TLS stay intact. If `pthread_create` fails for the first worker, the pool falls back to running every task on the calling thread. All imports (`pthread_*`, `malloc`, `free`, `__errno`) resolve against Bionic `libc.so` at API 26, so no `-pthread` flag is needed. Link with NDK clang (for example `aarch64-linux-android26-clang -shared -fPIC ... -llog`). Pass `-Wl,-z,max-page-size=16384` for 16 KiB page-size devices. [`tests/multi_target/android_ndk_test.aln`](../tests/multi_target/android_ndk_test.aln) links and audits real NDK builds and runs static Bionic builds on the host.
 
@@ -102,65 +140,221 @@ A native `extern-c` parameter can declare a callback pointer with `(c-fn ((arg i
 
 Alien's source `i64` type is a **61-bit signed fixnum** (`[-2^60, 2^60 - 1]`), while `int` represents arbitrary-precision integers (61-bit fixnum fast path plus BigInt promotion). The scalar FFI types map them without silent truncation:
 
-| FFI Type | C99 Type (`--emit-header`) | Permitted Alien Type(s) | Positions | Marshaling Contract |
-|---|---|---|---|---|
-| `i64` | `int64_t` | `int` *(full 64-bit)* or `i64` *(61-bit checked)* | param, return | `int`: exact signed 64-bit (fixnum or 2-limb BigInt; outbound traps outside `[-2^63, 2^63-1]`). `i64`: 61-bit fixnum; inbound outside `[-2^60, 2^60-1]` traps cleanly. |
-| `u64` | `uint64_t` | `int` | param, return | Exact unsigned 64-bit (outbound traps if `< 0` or `>= 2^64`). |
-| `i32` | `int32_t` | `i64` or `int` | param, return | Inbound sign-extended; outbound checked in `[-2^31, 2^31-1]`. |
-| `u32` | `uint32_t` | `i64` or `int` | param, return | Inbound zero-extended; outbound checked in `[0, 2^32-1]`. |
-| `f64` | `double` | `f64` | param, return | Direct IEEE-754 double (`xmm0..7` / `d0..7`). |
-| `f32` | `float` | `f64` | param, return | Widened `f32 -> f64` on entry; narrowed `f64 -> f32` on exit. |
-| `bool` | `bool` | `bool` | param, return | On ingress, only the low byte is defined: `0` maps to `nil`, nonzero maps to `t`. Alien returns canonical `0` or `1`. |
-| `c-ptr` | `void *` | `int` *(opaque 64-bit address)* | param, return | Bit-preserving unsigned 64-bit address (preserves ARM64 TBI/PAC top bits; never traced by GC). |
-| `c-str` | `const char *` | `str` | **param only** | `export-c`: rejects `NULL`, bounded `strnlen` up to 16 MiB, copies into immutable Alien `str`. `extern-c`: rejects interior NUL bytes, copies to NUL-terminated temp buffer freed on return or unwind. Not supported as a return type. |
-| `void` | `void` | any | **return only** | Discards Alien return value. |
+- **`i64`:**
+  - **C99 Type (`--emit-header`):** `int64_t`
+  - **Permitted Alien Type(s):** `int` *(full 64-bit)* or `i64` *(61-bit checked)*
+  - **Positions:** param, return
+  - **Marshaling Contract:** `int`: exact signed 64-bit (fixnum or 2-limb BigInt; outbound traps outside `[-2^63, 2^63-1]`). `i64`: 61-bit fixnum; inbound outside `[-2^60, 2^60-1]` traps cleanly.
+- **`u64`:**
+  - **C99 Type (`--emit-header`):** `uint64_t`
+  - **Permitted Alien Type(s):** `int`
+  - **Positions:** param, return
+  - **Marshaling Contract:** Exact unsigned 64-bit (outbound traps if `< 0` or `>= 2^64`).
+- **`i32`:**
+  - **C99 Type (`--emit-header`):** `int32_t`
+  - **Permitted Alien Type(s):** `i64` or `int`
+  - **Positions:** param, return
+  - **Marshaling Contract:** Inbound sign-extended; outbound checked in `[-2^31, 2^31-1]`.
+- **`u32`:**
+  - **C99 Type (`--emit-header`):** `uint32_t`
+  - **Permitted Alien Type(s):** `i64` or `int`
+  - **Positions:** param, return
+  - **Marshaling Contract:** Inbound zero-extended; outbound checked in `[0, 2^32-1]`.
+- **`f64`:**
+  - **C99 Type (`--emit-header`):** `double`
+  - **Permitted Alien Type(s):** `f64`
+  - **Positions:** param, return
+  - **Marshaling Contract:** Direct IEEE-754 double (`xmm0..7` / `d0..7`).
+- **`f32`:**
+  - **C99 Type (`--emit-header`):** `float`
+  - **Permitted Alien Type(s):** `f64`
+  - **Positions:** param, return
+  - **Marshaling Contract:** Widened `f32 -> f64` on entry; narrowed `f64 -> f32` on exit.
+- **`bool`:**
+  - **C99 Type (`--emit-header`):** `bool`
+  - **Permitted Alien Type(s):** `bool`
+  - **Positions:** param, return
+  - **Marshaling Contract:** On ingress, only the low byte is defined: `0` maps to `nil`, nonzero maps to `t`. Alien returns canonical `0` or `1`.
+- **`c-ptr`:**
+  - **C99 Type (`--emit-header`):** `void *`
+  - **Permitted Alien Type(s):** `int` *(opaque 64-bit address)*
+  - **Positions:** param, return
+  - **Marshaling Contract:** Bit-preserving unsigned 64-bit address (preserves ARM64 TBI/PAC top bits; never traced by GC).
+- **`c-str`:**
+  - **C99 Type (`--emit-header`):** `const char *`
+  - **Permitted Alien Type(s):** `str`
+  - **Positions:** **param only**
+  - **Marshaling Contract:** `export-c`: rejects `NULL`, bounded `strnlen` up to 16 MiB, copies into immutable Alien `str`. `extern-c`: rejects interior NUL bytes, copies to NUL-terminated temp buffer freed on return or unwind. Not supported as a return type.
+- **`void`:**
+  - **C99 Type (`--emit-header`):** `void`
+  - **Permitted Alien Type(s):** any
+  - **Positions:** **return only**
+  - **Marshaling Contract:** Discards Alien return value.
 
 ### Foreign Memory Builtins (`ffi-*`)
 
 All `ffi-*` builtins require `!ffi` except the pure null-pointer helpers:
 
-| Builtin | Signature | Cap | Behavior |
-|---|---|---|---|
-| `(ffi-null-ptr)` | `-> int` | *(pure)* | Returns `0`. |
-| `(ffi-ptr-null? p)` | `int -> bool` | *(pure)* | Returns `(= p 0)`. |
-| `(ffi-ptr-add p off)` | `int int -> int` | `!ffi` | Rejects `p == 0` and 64-bit wraparound overflow; returns `p + off`. |
-| `(ffi-read-bytes ptr len)` | `int i64 -> u8-vec` | `!ffi` | Checks `ptr != 0` and `0 <= len <= 256 MiB`; copies into immutable `u8-vec`. |
-| `(ffi-write-bytes ptr cap bytes)` | `int i64 (or u8-vec str) -> i64` | `!ffi` | Checks `ptr != 0` and `(len bytes) <= cap`; accepts `u8-vec` OR `str` (zero intermediate copy), returns bytes written. |
-| `(ffi-read-str ptr len)` | `int i64 -> str` | `!ffi` | Checks `ptr != 0` and `0 <= len <= 256 MiB`; copies into Alien `str`. |
-| `(ffi-read-cstr ptr max-len)` | `int i64 -> (? str)` | `!ffi` | Returns `nil` if `ptr == 0`; else scans up to `min(max-len, 16 MiB)` for NUL (traps if unterminated). |
-| `(ffi-read-i64 ptr off)` | `int int -> int` | `!ffi` | Null-checked and wrap-checked 64-bit signed load at `ptr + off` (traps `ptr + off == 0`). |
-| `(ffi-write-i64 ptr off val)` | `int int int -> nil` | `!ffi` | Null-checked and wrap-checked 64-bit signed store at `ptr + off` (traps `ptr + off == 0`). Returns `nil`. |
-| `(ffi-read-u32-be ptr off)` | `int int -> i64` | `!ffi` | Null-checked and wrap-checked big-endian unsigned 32-bit load at `ptr + off` via native `bswap`/`rev32` (returns `0..2^32-1`; traps `ptr + off == 0`). |
-| `(ffi-write-u32-be ptr off val)` | `int int int -> nil` | `!ffi` | Null-checked and wrap-checked big-endian unsigned 32-bit store at `ptr + off` (`val` in `0..2^32-1`; traps `ptr + off == 0`). Returns `nil`. |
-| `(ffi-read-u64-be ptr off)` | `int int -> int` | `!ffi` | Null-checked and wrap-checked big-endian unsigned 64-bit load at `ptr + off` via native `bswap`/`rev` (returns fixnum `< 2^60` or exact BigInt; traps `ptr + off == 0`). |
-| `(ffi-write-u64-be ptr off val)` | `int int int -> nil` | `!ffi` | Null-checked and wrap-checked big-endian unsigned 64-bit store at `ptr + off` (`val` in `0..2^64-1`; traps `ptr + off == 0`). Returns `nil`. |
-| `(ffi-read-f64 ptr off)` | `int int -> f64` | `!ffi` | Null-checked and wrap-checked IEEE-754 `f64` load at `ptr + off` (traps `ptr + off == 0`); inline zero-alloc unboxed fast path for float consumers. |
-| `(ffi-write-f64 ptr off val)` | `int int f64 -> nil` | `!ffi` | Null-checked and wrap-checked IEEE-754 `f64` store at `ptr + off` (accepts `f64` or integer; traps `ptr + off == 0`); inline unboxed fast path. Returns `nil`. |
-| `(ffi-read-f32 ptr off)` | `int int -> f64` | `!ffi` | Null-checked and wrap-checked IEEE-754 binary32 load at `ptr + off`, widened exactly via `cvtss2sd`/`fcvt` to `f64` (traps `ptr + off == 0`); inline zero-alloc unboxed fast path. |
-| `(ffi-write-f32 ptr off val)` | `int int f64 -> nil` | `!ffi` | Null-checked and wrap-checked IEEE-754 binary32 store at `ptr + off` (`f64` narrowed via `cvtsd2ss`/`fcvt`; exact single-rounding for integers matching `f32-vec-set`; traps `ptr + off == 0`); inline unboxed fast path. Returns `nil`. |
-| `(ffi-read-u8 ptr off)` | `int int -> int` | `!ffi` | Null-checked unsigned 8-bit load at `ptr + off` (returns `0..255`; traps `ptr + off == 0`). |
-| `(ffi-write-u8 ptr off byte)` | `int int int -> nil` | `!ffi` | Null-checked unsigned 8-bit store at `ptr + off` (`byte` must be `0..255`; traps `ptr + off == 0`). Returns `nil`. |
-| `(ffi-memcpy dst src n)` | `int int i64 -> i64` | `!ffi` | Raw NON-OVERLAPPING `memcpy` of `n` bytes (`0 <= n <= 256 MiB`); null-checked. Overlapping `dst`/`src` is undefined (not `memmove`). Returns `n`. |
-| `(ffi-copy-at dst dst-off src src-off n)` | `int i64 int i64 i64 -> i64` | `!ffi` | Frameless non-overlapping copy of `n` bytes from `src + src-off` to `dst + dst-off` (`0 <= n <= 256 MiB`); null- and wrap-checked. Returns `n`. |
-| `(ffi-memset dst byte n)` | `int int i64 -> i64` | `!ffi` | Raw `memset` of `n` bytes to `byte` (`0..255`, `0 <= n <= 256 MiB`); null-checked. Returns `n`. |
-| `(ffi-alloc-buf n)` | `i64 -> int` | `!ffi` | PAL anonymous page-aligned raw buffer allocation outside the GC heap (`0 < n <= 256 MiB`); returns raw pointer `int`. Release with `ffi-free-buf`. |
-| `(ffi-free-buf ptr n)` | `int i64 -> nil` | `!ffi` | PAL `munmap` of a page-aligned raw buffer allocated via `ffi-alloc-buf` or `ffi-secret-alloc`; returns `nil`. |
-| `(ffi-secret-alloc n)` | `i64 -> int` | `!ffi` | Like `ffi-alloc-buf` (anonymous page-rounded mapping outside the GC heap, `0 < n <= 256 MiB`, free with `ffi-free-buf`), plus best-effort `MADV_DONTDUMP` and `MADV_WIPEONFORK` on Linux for key material. A negative `n` maps `-n` bytes and also tries `mlock(2)`, storing its result (`0`, or `-EPERM` / `-ENOMEM` under `RLIMIT_MEMLOCK`; `-ENOSYS` on Apple and Windows) in the first 8 bytes; `ffi-free-buf` drops the lock with the mapping. Backs `SecretBuf` in [`lib/crypto_secret.aln`](../lib/crypto_secret.aln). |
-| `(ffi-zeroize! ptr n)` | `int i64 -> i64` | `!ffi` | Wipe `n` bytes at `ptr` (`0 <= n <= 256 MiB`, null- and wrap-checked) with release-ordered stores and a trailing full fence, which no optimizer pass removes as dead stores. Returns `n`. |
-| `(ffi-find-json-special ptr start end)` | `int i64 i64 -> i64` | `!ffi` | Frameless zero-copy SIMD scan over foreign `ptr[start..end)` for the next control byte, `"`, `\`, or non-ASCII byte; returns its offset or `end`. |
-| `(ffi-skip-json-ws ptr start end)` | `int i64 i64 -> i64` | `!ffi` | Frameless zero-copy skip of ASCII JSON whitespace over foreign `ptr[start..end)`; returns offset of the first non-whitespace byte or `end`. |
-| `(ffi-span-eq ptr off lit-str)` | `int i64 str -> bool` | `!ffi` | Frameless zero-copy byte comparison of foreign `ptr[off..off+len(lit-str))` against Alien string `lit-str`. |
-| `(ffi-scan-copy-json-str dst dst-off dst-cap src src-off src-end)` | `int i64 i64 int i64 i64 -> i64` | `!ffi` | Validate and copy a plain ASCII JSON string from foreign `src[src-off..src-end)` into `dst[dst-off..dst-cap)`, returning the offset after the closing quote (or negative sentinel `-1` escape/control/non-ASCII, `-2` missing quote, `-4` insufficient capacity with zero writes). |
-| `(ffi-parse-i64-to src pos end out out-off)` | `int i64 i64 int i64 -> i64` | `!ffi` | Frameless decimal `i64` parser reading foreign `src[pos..end)` and storing the parsed 64-bit integer at `out + out-off`; returns end offset or negative error sentinel. |
-| `(ffi-write-i64-dec out pos cap val)` | `int i64 i64 int -> i64` | `!ffi` | Frameless zero-division SWAR8 decimal `i64` formatter writing signed 64-bit `val` (fixnum or signed-64-bit BigInt) as ASCII digits into foreign `out[pos..cap)`; atomic on buffer full (returns `-1` with zero bytes written), else returns new offset `pos + len`. Traps on NULL `out`, `pos < 0`, `pos > cap`, `cap > 256 MiB`, non-integer `val`, or `val` outside `[-2^63, 2^63 - 1]`. |
-| `(ffi-parse-f64-to src pos end out out-off)` | `int i64 i64 int i64 -> i64` | `!ffi` | Frameless decimal `f64` parser reading foreign `src[pos..end)` and storing the IEEE-754 double at `out + out-off`; returns end offset or negative error sentinel. |
-| `(ffi-f64-dot-ptr a-ptr b-ptr n)` | `int int i64 -> f64` | `!ffi` | Zero-copy 4-accumulator AVX2+FMA3 (SSE2 fallback) / NEON dot product of two raw `double*` buffers (`0 <= n <= 2^28`; `n == 0` returns `0.0` without dereferencing). |
-| `(ffi-f64-dot-norm-ptr a-ptr b-ptr n)` | `int int i64 -> (values f64 f64)` | `!ffi` | Single-pass 4-accumulator AVX2+FMA3 (SSE2 fallback) / NEON fused `dot(a, b)` and `norm2(b)` over two raw `double*` buffers returning `(values dot norm2)`. |
-| `(ffi-read-f64-vec ptr n)` | `int i64 -> f64-vec` | `!ffi` | Bulk `memcpy` of `n` `f64`s into a fresh immutable `f64-vec` (`0 <= n <= 32 Mi`); null-checked. |
-| `(ffi-read-f64-vec-into! dst ptr n)` | `f64-vec int i64 -> f64-vec` | `!ffi` | Bulk `memcpy` of `n` doubles (`n == (len dst)`). Zero-alloc in-place via FBIP when `dst` is statically proven unique (`!f64-vec`) and passes the runtime ownership guard (not sandboxed and inside owned nursery/arena/old-gen); for shared/aliased `f64-vec` or first-class calls, validates `dst` and `n == (len dst)` and returns a fresh immutable `f64-vec` copy via `ffi-read-f64-vec` without mutating `dst`. |
-| `(ffi-write-f64-vec ptr cap v)` | `int i64 f64-vec -> i64` | `!ffi` | Bulk `memcpy` from `f64-vec` `v` into `ptr[0..cap*8)`; null-checked, `(len v) <= cap`. Returns `(len v)`. |
-| `(ffi-read-i64-vec ptr n)` | `int i64 -> i64-vec` | `!ffi` | Bulk `memcpy` of `n` `i64`s into a fresh immutable `i64-vec` (`0 <= n <= 32 Mi`); null-checked. |
-| `(ffi-write-i64-vec ptr cap v)` | `int i64 i64-vec -> i64` | `!ffi` | Bulk `memcpy` from `i64-vec` `v` into `ptr[0..cap*8)`; null-checked, `(len v) <= cap`. Returns `(len v)`. |
+- **`(ffi-null-ptr)`:**
+  - **Signature:** `-> int`
+  - **Cap:** *(pure)*
+  - **Behavior:** Returns `0`.
+- **`(ffi-ptr-null? p)`:**
+  - **Signature:** `int -> bool`
+  - **Cap:** *(pure)*
+  - **Behavior:** Returns `(= p 0)`.
+- **`(ffi-ptr-add p off)`:**
+  - **Signature:** `int int -> int`
+  - **Cap:** `!ffi`
+  - **Behavior:** Rejects `p == 0` and 64-bit wraparound overflow; returns `p + off`.
+- **`(ffi-read-bytes ptr len)`:**
+  - **Signature:** `int i64 -> u8-vec`
+  - **Cap:** `!ffi`
+  - **Behavior:** Checks `ptr != 0` and `0 <= len <= 256 MiB`; copies into immutable `u8-vec`.
+- **`(ffi-write-bytes ptr cap bytes)`:**
+  - **Signature:** `int i64 (or u8-vec str) -> i64`
+  - **Cap:** `!ffi`
+  - **Behavior:** Checks `ptr != 0` and `(len bytes) <= cap`; accepts `u8-vec` OR `str` (zero intermediate copy), returns bytes written.
+- **`(ffi-read-str ptr len)`:**
+  - **Signature:** `int i64 -> str`
+  - **Cap:** `!ffi`
+  - **Behavior:** Checks `ptr != 0` and `0 <= len <= 256 MiB`; copies into Alien `str`.
+- **`(ffi-read-cstr ptr max-len)`:**
+  - **Signature:** `int i64 -> (? str)`
+  - **Cap:** `!ffi`
+  - **Behavior:** Returns `nil` if `ptr == 0`; else scans up to `min(max-len, 16 MiB)` for NUL (traps if unterminated).
+- **`(ffi-read-i64 ptr off)`:**
+  - **Signature:** `int int -> int`
+  - **Cap:** `!ffi`
+  - **Behavior:** Null-checked and wrap-checked 64-bit signed load at `ptr + off` (traps `ptr + off == 0`).
+- **`(ffi-write-i64 ptr off val)`:**
+  - **Signature:** `int int int -> nil`
+  - **Cap:** `!ffi`
+  - **Behavior:** Null-checked and wrap-checked 64-bit signed store at `ptr + off` (traps `ptr + off == 0`). Returns `nil`.
+- **`(ffi-read-u32-be ptr off)`:**
+  - **Signature:** `int int -> i64`
+  - **Cap:** `!ffi`
+  - **Behavior:** Null-checked and wrap-checked big-endian unsigned 32-bit load at `ptr + off` via native `bswap`/`rev32` (returns `0..2^32-1`; traps `ptr + off == 0`).
+- **`(ffi-write-u32-be ptr off val)`:**
+  - **Signature:** `int int int -> nil`
+  - **Cap:** `!ffi`
+  - **Behavior:** Null-checked and wrap-checked big-endian unsigned 32-bit store at `ptr + off` (`val` in `0..2^32-1`; traps `ptr + off == 0`). Returns `nil`.
+- **`(ffi-read-u64-be ptr off)`:**
+  - **Signature:** `int int -> int`
+  - **Cap:** `!ffi`
+  - **Behavior:** Null-checked and wrap-checked big-endian unsigned 64-bit load at `ptr + off` via native `bswap`/`rev` (returns fixnum `< 2^60` or exact BigInt; traps `ptr + off == 0`).
+- **`(ffi-write-u64-be ptr off val)`:**
+  - **Signature:** `int int int -> nil`
+  - **Cap:** `!ffi`
+  - **Behavior:** Null-checked and wrap-checked big-endian unsigned 64-bit store at `ptr + off` (`val` in `0..2^64-1`; traps `ptr + off == 0`). Returns `nil`.
+- **`(ffi-read-f64 ptr off)`:**
+  - **Signature:** `int int -> f64`
+  - **Cap:** `!ffi`
+  - **Behavior:** Null-checked and wrap-checked IEEE-754 `f64` load at `ptr + off` (traps `ptr + off == 0`); inline zero-alloc unboxed fast path for float consumers.
+- **`(ffi-write-f64 ptr off val)`:**
+  - **Signature:** `int int f64 -> nil`
+  - **Cap:** `!ffi`
+  - **Behavior:** Null-checked and wrap-checked IEEE-754 `f64` store at `ptr + off` (accepts `f64` or integer; traps `ptr + off == 0`); inline unboxed fast path. Returns `nil`.
+- **`(ffi-read-f32 ptr off)`:**
+  - **Signature:** `int int -> f64`
+  - **Cap:** `!ffi`
+  - **Behavior:** Null-checked and wrap-checked IEEE-754 binary32 load at `ptr + off`, widened exactly via `cvtss2sd`/`fcvt` to `f64` (traps `ptr + off == 0`); inline zero-alloc unboxed fast path.
+- **`(ffi-write-f32 ptr off val)`:**
+  - **Signature:** `int int f64 -> nil`
+  - **Cap:** `!ffi`
+  - **Behavior:** Null-checked and wrap-checked IEEE-754 binary32 store at `ptr + off` (`f64` narrowed via `cvtsd2ss`/`fcvt`; exact single-rounding for integers matching `f32-vec-set`; traps `ptr + off == 0`); inline unboxed fast path. Returns `nil`.
+- **`(ffi-read-u8 ptr off)`:**
+  - **Signature:** `int int -> int`
+  - **Cap:** `!ffi`
+  - **Behavior:** Null-checked unsigned 8-bit load at `ptr + off` (returns `0..255`; traps `ptr + off == 0`).
+- **`(ffi-write-u8 ptr off byte)`:**
+  - **Signature:** `int int int -> nil`
+  - **Cap:** `!ffi`
+  - **Behavior:** Null-checked unsigned 8-bit store at `ptr + off` (`byte` must be `0..255`; traps `ptr + off == 0`). Returns `nil`.
+- **`(ffi-memcpy dst src n)`:**
+  - **Signature:** `int int i64 -> i64`
+  - **Cap:** `!ffi`
+  - **Behavior:** Raw NON-OVERLAPPING `memcpy` of `n` bytes (`0 <= n <= 256 MiB`); null-checked. Overlapping `dst`/`src` is undefined (not `memmove`). Returns `n`.
+- **`(ffi-copy-at dst dst-off src src-off n)`:**
+  - **Signature:** `int i64 int i64 i64 -> i64`
+  - **Cap:** `!ffi`
+  - **Behavior:** Frameless non-overlapping copy of `n` bytes from `src + src-off` to `dst + dst-off` (`0 <= n <= 256 MiB`); null- and wrap-checked. Returns `n`.
+- **`(ffi-memset dst byte n)`:**
+  - **Signature:** `int int i64 -> i64`
+  - **Cap:** `!ffi`
+  - **Behavior:** Raw `memset` of `n` bytes to `byte` (`0..255`, `0 <= n <= 256 MiB`); null-checked. Returns `n`.
+- **`(ffi-alloc-buf n)`:**
+  - **Signature:** `i64 -> int`
+  - **Cap:** `!ffi`
+  - **Behavior:** PAL anonymous page-aligned raw buffer allocation outside the GC heap (`0 < n <= 256 MiB`); returns raw pointer `int`. Release with `ffi-free-buf`.
+- **`(ffi-free-buf ptr n)`:**
+  - **Signature:** `int i64 -> nil`
+  - **Cap:** `!ffi`
+  - **Behavior:** PAL `munmap` of a page-aligned raw buffer allocated via `ffi-alloc-buf` or `ffi-secret-alloc`; returns `nil`.
+- **`(ffi-secret-alloc n)`:**
+  - **Signature:** `i64 -> int`
+  - **Cap:** `!ffi`
+  - **Behavior:** Like `ffi-alloc-buf` (anonymous page-rounded mapping outside the GC heap, `0 < n <= 256 MiB`, free with `ffi-free-buf`), plus best-effort `MADV_DONTDUMP` and `MADV_WIPEONFORK` on Linux for key material. A negative `n` maps `-n` bytes and also tries `mlock(2)`, storing its result (`0`, or `-EPERM` / `-ENOMEM` under `RLIMIT_MEMLOCK`; `-ENOSYS` on Apple and Windows) in the first 8 bytes; `ffi-free-buf` drops the lock with the mapping. Backs `SecretBuf` in [`lib/crypto_secret.aln`](../lib/crypto_secret.aln).
+- **`(ffi-zeroize! ptr n)`:**
+  - **Signature:** `int i64 -> i64`
+  - **Cap:** `!ffi`
+  - **Behavior:** Wipe `n` bytes at `ptr` (`0 <= n <= 256 MiB`, null- and wrap-checked) with release-ordered stores and a trailing full fence, which no optimizer pass removes as dead stores. Returns `n`.
+- **`(ffi-find-json-special ptr start end)`:**
+  - **Signature:** `int i64 i64 -> i64`
+  - **Cap:** `!ffi`
+  - **Behavior:** Frameless zero-copy SIMD scan over foreign `ptr[start..end)` for the next control byte, `"`, `\`, or non-ASCII byte; returns its offset or `end`.
+- **`(ffi-skip-json-ws ptr start end)`:**
+  - **Signature:** `int i64 i64 -> i64`
+  - **Cap:** `!ffi`
+  - **Behavior:** Frameless zero-copy skip of ASCII JSON whitespace over foreign `ptr[start..end)`; returns offset of the first non-whitespace byte or `end`.
+- **`(ffi-span-eq ptr off lit-str)`:**
+  - **Signature:** `int i64 str -> bool`
+  - **Cap:** `!ffi`
+  - **Behavior:** Frameless zero-copy byte comparison of foreign `ptr[off..off+len(lit-str))` against Alien string `lit-str`.
+- **`(ffi-scan-copy-json-str dst dst-off dst-cap src src-off src-end)`:**
+  - **Signature:** `int i64 i64 int i64 i64 -> i64`
+  - **Cap:** `!ffi`
+  - **Behavior:** Validate and copy a plain ASCII JSON string from foreign `src[src-off..src-end)` into `dst[dst-off..dst-cap)`, returning the offset after the closing quote (or negative sentinel `-1` escape/control/non-ASCII, `-2` missing quote, `-4` insufficient capacity with zero writes).
+- **`(ffi-parse-i64-to src pos end out out-off)`:**
+  - **Signature:** `int i64 i64 int i64 -> i64`
+  - **Cap:** `!ffi`
+  - **Behavior:** Frameless decimal `i64` parser reading foreign `src[pos..end)` and storing the parsed 64-bit integer at `out + out-off`; returns end offset or negative error sentinel.
+- **`(ffi-write-i64-dec out pos cap val)`:**
+  - **Signature:** `int i64 i64 int -> i64`
+  - **Cap:** `!ffi`
+  - **Behavior:** Frameless zero-division SWAR8 decimal `i64` formatter writing signed 64-bit `val` (fixnum or signed-64-bit BigInt) as ASCII digits into foreign `out[pos..cap)`; atomic on buffer full (returns `-1` with zero bytes written), else returns new offset `pos + len`. Traps on NULL `out`, `pos < 0`, `pos > cap`, `cap > 256 MiB`, non-integer `val`, or `val` outside `[-2^63, 2^63 - 1]`.
+- **`(ffi-parse-f64-to src pos end out out-off)`:**
+  - **Signature:** `int i64 i64 int i64 -> i64`
+  - **Cap:** `!ffi`
+  - **Behavior:** Frameless decimal `f64` parser reading foreign `src[pos..end)` and storing the IEEE-754 double at `out + out-off`; returns end offset or negative error sentinel.
+- **`(ffi-f64-dot-ptr a-ptr b-ptr n)`:**
+  - **Signature:** `int int i64 -> f64`
+  - **Cap:** `!ffi`
+  - **Behavior:** Zero-copy 4-accumulator AVX2+FMA3 (SSE2 fallback) / NEON dot product of two raw `double*` buffers (`0 <= n <= 2^28`; `n == 0` returns `0.0` without dereferencing).
+- **`(ffi-f64-dot-norm-ptr a-ptr b-ptr n)`:**
+  - **Signature:** `int int i64 -> (values f64 f64)`
+  - **Cap:** `!ffi`
+  - **Behavior:** Single-pass 4-accumulator AVX2+FMA3 (SSE2 fallback) / NEON fused `dot(a, b)` and `norm2(b)` over two raw `double*` buffers returning `(values dot norm2)`.
+- **`(ffi-read-f64-vec ptr n)`:**
+  - **Signature:** `int i64 -> f64-vec`
+  - **Cap:** `!ffi`
+  - **Behavior:** Bulk `memcpy` of `n` `f64`s into a fresh immutable `f64-vec` (`0 <= n <= 32 Mi`); null-checked.
+- **`(ffi-read-f64-vec-into! dst ptr n)`:**
+  - **Signature:** `f64-vec int i64 -> f64-vec`
+  - **Cap:** `!ffi`
+  - **Behavior:** Bulk `memcpy` of `n` doubles (`n == (len dst)`). Zero-alloc in-place via FBIP when `dst` is statically proven unique (`!f64-vec`) and passes the runtime ownership guard (not sandboxed and inside owned nursery/arena/old-gen); for shared/aliased `f64-vec` or first-class calls, validates `dst` and `n == (len dst)` and returns a fresh immutable `f64-vec` copy via `ffi-read-f64-vec` without mutating `dst`.
+- **`(ffi-write-f64-vec ptr cap v)`:**
+  - **Signature:** `int i64 f64-vec -> i64`
+  - **Cap:** `!ffi`
+  - **Behavior:** Bulk `memcpy` from `f64-vec` `v` into `ptr[0..cap*8)`; null-checked, `(len v) <= cap`. Returns `(len v)`.
+- **`(ffi-read-i64-vec ptr n)`:**
+  - **Signature:** `int i64 -> i64-vec`
+  - **Cap:** `!ffi`
+  - **Behavior:** Bulk `memcpy` of `n` `i64`s into a fresh immutable `i64-vec` (`0 <= n <= 32 Mi`); null-checked.
+- **`(ffi-write-i64-vec ptr cap v)`:**
+  - **Signature:** `int i64 i64-vec -> i64`
+  - **Cap:** `!ffi`
+  - **Behavior:** Bulk `memcpy` from `i64-vec` `v` into `ptr[0..cap*8)`; null-checked, `(len v) <= cap`. Returns `(len v)`.
 
 ### C-ABI Lifecycle Functions & `dlclose` Quiescence Contract
 
@@ -379,8 +573,8 @@ All nine flags are opt-in and off by default (default `.wasm` output is byte-ide
 - `--wasm-compact`: Shrinks the runtime footprint to a 192 KiB shadow stack, 4 KiB output buffer, 64 KiB FFI arena, and 64 KiB default nursery (explicit `--gc-size` still overrides).
 - `--wasm-strip`: Omits the custom `name` section.
 - `--wasm-min-pages <N>`: Sets the initial linear memory floor to `max(image pages, N)` in 64 KiB pages (`1..65536`, default `min(128, max-pages)`).
-- `--wasm-max-pages <N>`: Sets the certified linear memory maximum in 64 KiB pages (`1..65536`, default `4096` = 256 MiB; e.g. `32768` = 2 GiB, `65536` = 4 GiB). Must satisfy `image-pages < max-pages` (leaving room for the runtime heap) and `min-pages <= max-pages`. When `--wasm-max-pages > 32768`, exported Wasm `i32` linear-memory pointers (`alien_wasm_alloc`, `alien_last_error`, `export-c` `c-ptr` returns) at or above 2 GiB arrive in JavaScript as negative signed 32-bit integers: normalize every returned pointer with `const uptr = ptr >>> 0;` before indexing `memory.buffer` or testing for null (`uptr === 0`, never `ptr <= 0`).
-- `--wasm-import-memory`: `wasm32-web` (`wasm32-unknown-unknown`) only; imports non-shared `env.memory` with certified `(init-pages, max-pages)` limits in section 2 and omits section 5 (no defined memory). Rejected on `wasm32-wasi` and native targets. Host precondition: the imported `WebAssembly.Memory` must be freshly allocated (zero-initialized) and owned exclusively by one module instance (never pre-filled with arbitrary bytes or shared across concurrent instances).
+- `--wasm-max-pages <N>`: Sets the certified linear memory maximum in 64 KiB pages (`1..65536`, default `4096` = 256 MiB; e.g. `32768` = 2 GiB, `65536` = 4 GiB). Must hold the static image plus the runtime startup heap (the `--gc-size` nursery and the 132 KiB symbol table, rounded up to whole pages; a smaller value is rejected with the exact minimum, because such a module could never initialize) and satisfy `min-pages <= max-pages`. When `--wasm-max-pages > 32768`, exported Wasm `i32` linear-memory pointers (`alien_wasm_alloc`, `alien_last_error`, `export-c` `c-ptr` returns) at or above 2 GiB arrive in JavaScript as negative signed 32-bit integers: normalize every returned pointer with `const uptr = ptr >>> 0;` before indexing `memory.buffer` or testing for null (`uptr === 0`, never `ptr <= 0`).
+- `--wasm-import-memory`: `wasm32-web` (`wasm32-unknown-unknown`) only; imports non-shared `env.memory` with certified `(init-pages, max-pages)` limits in section 2 and omits section 5 (no defined memory). Rejected on `wasm32-wasi` and native targets, and alongside an `extern-c` symbol named `memory` (its function import would share the reserved `env.memory` name, so the module could never link). Host precondition: the imported `WebAssembly.Memory` must be freshly allocated (zero-initialized) and owned exclusively by one module instance (never pre-filled with arbitrary bytes or shared across concurrent instances).
 - `--wasm-embedded`: Enables the six embedded flags above with `--wasm-min-pages 1`, targeting baseline Wasm runtimes that do not implement the exception-handling, SIMD128, or tail-call proposals.
 
 [`tests/multi_target/wasm32_embedded_test.aln`](../tests/multi_target/wasm32_embedded_test.aln) decodes emitted modules instruction by instruction and verifies every variant in Node and Bun.

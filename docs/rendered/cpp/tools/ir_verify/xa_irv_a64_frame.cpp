@@ -666,60 +666,65 @@ template <typename M, typename K> inline auto al_del(const M& m, const K& k) {
   }
 }
 
-/// Validate operand shape, bounds, sysreg allowlist, read/write direction, and x28 exclusion for a D4a AArch64 op.
-[[nodiscard]] std::string xav_a64_chk_d4a_op(std::vector<AlVal> ins, std::string fn_name, int64_t idx) {
-  const auto op = al_head(ins);
-  const auto n = xav_list_len(ins);
-  const auto xar_case_k = op;
-  if (al_equal(xar_case_k, al_sym("mrs-sysreg"))) {
-    if (!((n == int64_t{3}) &&
-      al_truthy(xav_a64_gpr30_p(xav_i1(ins))) &&
-      al_truthy(xav_a64_fx_p(xav_i2(ins))) &&
-      (xav_i2(ins) >= int64_t{0}) &&
-      (xav_i2(ins) <= int64_t{65535}))) {
-      return al_cat(fn_name, "@", al_str(idx), ": invalid mrs-sysreg operands");
-    } else if (!xav_a64_sysreg_readable_p(xav_i2(ins))) {
-      return al_cat(fn_name, "@", al_str(idx), ": disallowed mrs-sysreg encoding: ", al_str(xav_i2(ins)));
-    } else {
-      return "";
-    }
-  } else if (al_equal(xar_case_k, al_sym("msr-sysreg"))) {
-    if (!((n == int64_t{3}) &&
-      al_truthy(xav_a64_reg31_p(xav_i1(ins))) &&
-      al_truthy(xav_a64_fx_p(xav_i2(ins))) &&
-      (xav_i2(ins) >= int64_t{0}) &&
-      (xav_i2(ins) <= int64_t{65535}))) {
-      return al_cat(fn_name, "@", al_str(idx), ": invalid msr-sysreg operands");
-    } else if (xav_i1(ins) == int64_t{28}) {
-      return al_cat(fn_name, "@", al_str(idx), ": forbidden msr-sysreg from x28");
-    } else if (!xav_a64_sysreg_writable_p(xav_i2(ins))) {
-      return al_cat(fn_name, "@", al_str(idx), ": disallowed msr-sysreg encoding: ", al_str(xav_i2(ins)));
-    } else {
-      return "";
-    }
-  } else if (al_equal(xar_case_k, al_sym("hvc")) || al_equal(xar_case_k, al_sym("smc"))) {
-    if ((n == int64_t{2}) &&
-      al_truthy(xav_a64_fx_p(xav_i1(ins))) &&
-      (xav_i1(ins) >= int64_t{0}) &&
-      (xav_i1(ins) <= int64_t{65535})) {
-      return "";
-    } else {
-      return al_cat(fn_name, "@", al_str(idx), ": invalid ", al_str(op), " immediate");
-    }
-  } else if (al_equal(xar_case_k, al_sym("wfi"))) {
-    if (n == int64_t{1}) {
-      return "";
-    } else {
-      return al_cat(fn_name, "@", al_str(idx), ": unexpected operand on wfi");
-    }
-  } else if (al_equal(xar_case_k, al_sym("dc-cvac")) || al_equal(xar_case_k, al_sym("dc-civac")) || al_equal(xar_case_k, al_sym("dc-ivac")) || al_equal(xar_case_k, al_sym("ic-ivau"))) {
-    if ((n == int64_t{2}) && al_truthy(xav_a64_gpr30_p(xav_i1(ins)))) {
-      return "";
-    } else {
-      return al_cat(fn_name, "@", al_str(idx), ": invalid ", al_str(op), " register operand");
-    }
+/// Validate operand shape, bounds, sysreg allowlist, read/write direction, and x28 exclusion for a D4a AArch64 op;
+/// reject every D4a privileged/system opcode unconditionally under `--strict-unpriv` (reachable or dead blocks alike).
+[[nodiscard]] std::string xav_a64_chk_d4a_op(std::vector<AlVal> ins, std::string fn_name, int64_t idx, bool strict_p) {
+  if (strict_p) {
+    return al_cat(fn_name, "@", al_str(idx), ": forbidden privileged/system instruction under --strict-unpriv: ", al_str(al_head(ins)));
   } else {
-    return al_cat(fn_name, "@", al_str(idx), ": unknown D4a privileged opcode: ", al_str(op));
+    const auto op = al_head(ins);
+    const auto n = xav_list_len(ins);
+    const auto xar_case_k = op;
+    if (al_equal(xar_case_k, al_sym("mrs-sysreg"))) {
+      if (!((n == int64_t{3}) &&
+        al_truthy(xav_a64_gpr30_p(xav_i1(ins))) &&
+        al_truthy(xav_a64_fx_p(xav_i2(ins))) &&
+        (xav_i2(ins) >= int64_t{0}) &&
+        (xav_i2(ins) <= int64_t{65535}))) {
+        return al_cat(fn_name, "@", al_str(idx), ": invalid mrs-sysreg operands");
+      } else if (!xav_a64_sysreg_readable_p(xav_i2(ins))) {
+        return al_cat(fn_name, "@", al_str(idx), ": disallowed mrs-sysreg encoding: ", al_str(xav_i2(ins)));
+      } else {
+        return "";
+      }
+    } else if (al_equal(xar_case_k, al_sym("msr-sysreg"))) {
+      if (!((n == int64_t{3}) &&
+        al_truthy(xav_a64_reg31_p(xav_i1(ins))) &&
+        al_truthy(xav_a64_fx_p(xav_i2(ins))) &&
+        (xav_i2(ins) >= int64_t{0}) &&
+        (xav_i2(ins) <= int64_t{65535}))) {
+        return al_cat(fn_name, "@", al_str(idx), ": invalid msr-sysreg operands");
+      } else if (xav_i1(ins) == int64_t{28}) {
+        return al_cat(fn_name, "@", al_str(idx), ": forbidden msr-sysreg from x28");
+      } else if (!xav_a64_sysreg_writable_p(xav_i2(ins))) {
+        return al_cat(fn_name, "@", al_str(idx), ": disallowed msr-sysreg encoding: ", al_str(xav_i2(ins)));
+      } else {
+        return "";
+      }
+    } else if (al_equal(xar_case_k, al_sym("hvc")) || al_equal(xar_case_k, al_sym("smc"))) {
+      if ((n == int64_t{2}) &&
+        al_truthy(xav_a64_fx_p(xav_i1(ins))) &&
+        (xav_i1(ins) >= int64_t{0}) &&
+        (xav_i1(ins) <= int64_t{65535})) {
+        return "";
+      } else {
+        return al_cat(fn_name, "@", al_str(idx), ": invalid ", al_str(op), " immediate");
+      }
+    } else if (al_equal(xar_case_k, al_sym("wfi"))) {
+      if (n == int64_t{1}) {
+        return "";
+      } else {
+        return al_cat(fn_name, "@", al_str(idx), ": unexpected operand on wfi");
+      }
+    } else if (al_equal(xar_case_k, al_sym("dc-cvac")) || al_equal(xar_case_k, al_sym("dc-civac")) || al_equal(xar_case_k, al_sym("dc-ivac")) || al_equal(xar_case_k, al_sym("ic-ivau"))) {
+      if ((n == int64_t{2}) && al_truthy(xav_a64_gpr30_p(xav_i1(ins)))) {
+        return "";
+      } else {
+        return al_cat(fn_name, "@", al_str(idx), ": invalid ", al_str(op), " register operand");
+      }
+    } else {
+      return al_cat(fn_name, "@", al_str(idx), ": unknown D4a privileged opcode: ", al_str(op));
+    }
   }
 }
 
