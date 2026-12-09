@@ -1,7 +1,8 @@
 /* Zero-copy Android JNI shim for libampk.so (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 7.2, 7.11).
- * Uses direct ByteBuffers exclusively (GetDirectBufferAddress / GetDirectBufferCapacity) so no
- * Java array is copied per step, and exposes ABA-safe generation-checked integer handles rather
- * than raw C pointers. Compiles cleanly against standard <jni.h> at -Os. */
+ * Uses caller-owned direct ByteBuffers exclusively, checks 4-byte alignment on all int32/float32
+ * buffers, exposes only ABA-safe generation-checked integer handles (never raw executor pointers),
+ * takes jdouble sampling parameters (no float->double widening before ampk_fenv_call), and copies
+ * logits/embeddings into caller-owned direct buffers while holding the slot lock. */
 #include <jni.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -33,6 +34,10 @@ static void jni_set_err(const char *msg) {
 
 static jlong jni_encode_handle(uint32_t slot, uint32_t gen) {
     return (jlong)(((uint64_t)gen << 7) | (uint64_t)(slot + 1u));
+}
+
+static int ptr_aligned4(const void *p) {
+    return (((uintptr_t)p) & 3u) == 0u;
 }
 
 static ampk_model *jni_acquire(jlong h, uint32_t *out_slot) {
@@ -139,8 +144,8 @@ JNIEXPORT jint JNICALL Java_com_alienlang_ampk_Ampk_nativeTokenize(
     jlong in_cap = utf8_buf ? (*env)->GetDirectBufferCapacity(env, utf8_buf) : 0;
     void *out_ptr = (*env)->GetDirectBufferAddress(env, out_buf);
     jlong out_cap = (*env)->GetDirectBufferCapacity(env, out_buf);
-    if ((len > 0 && (!in_ptr || in_cap < (jlong)len)) || !out_ptr || out_cap < 0) {
-        jni_set_err("tokenize requires direct ByteBuffers with sufficient capacity");
+    if ((len > 0 && (!in_ptr || in_cap < (jlong)len)) || !out_ptr || out_cap < 0 || !ptr_aligned4(out_ptr)) {
+        jni_set_err("tokenize requires aligned direct ByteBuffers with sufficient capacity");
         return -AMPK_ERR_ARG;
     }
     jlong max_toks = out_cap / 4;
@@ -164,8 +169,8 @@ JNIEXPORT jint JNICALL Java_com_alienlang_ampk_Ampk_nativePrefill(
     if (!toks_buf || count <= 0) { jni_set_err("invalid prefill args"); return AMPK_ERR_ARG; }
     void *ptr = (*env)->GetDirectBufferAddress(env, toks_buf);
     jlong cap = (*env)->GetDirectBufferCapacity(env, toks_buf);
-    if (!ptr || cap < (jlong)count * 4) {
-        jni_set_err("prefill requires direct ByteBuffer of >= 4*count bytes");
+    if (!ptr || !ptr_aligned4(ptr) || cap < (jlong)count * 4) {
+        jni_set_err("prefill requires 4-byte aligned direct ByteBuffer of >= 4*count bytes");
         return AMPK_ERR_ARG;
     }
     uint32_t slot = 0u;
@@ -178,7 +183,8 @@ JNIEXPORT jint JNICALL Java_com_alienlang_ampk_Ampk_nativePrefill(
     return (jint)rc;
 }
 
-static ampk_sampling make_sampling(jfloat temp, jint top_k, jfloat top_p, jfloat min_p, jfloat rep_pen, jlong seed) {
+static ampk_sampling make_sampling(jdouble temp, jint top_k, jdouble top_p,
+                                   jdouble min_p, jdouble rep_pen, jlong seed) {
     ampk_sampling s;
     s.temperature = (double)temp;
     s.top_k = (int32_t)top_k;
@@ -190,7 +196,8 @@ static ampk_sampling make_sampling(jfloat temp, jint top_k, jfloat top_p, jfloat
 }
 
 JNIEXPORT jint JNICALL Java_com_alienlang_ampk_Ampk_nativeSample(
-    JNIEnv *env, jclass cls, jlong h, jfloat temp, jint top_k, jfloat top_p, jfloat min_p, jfloat rep_pen, jlong seed) {
+    JNIEnv *env, jclass cls, jlong h, jdouble temp, jint top_k, jdouble top_p,
+    jdouble min_p, jdouble rep_pen, jlong seed) {
     (void)env; (void)cls;
     jni_set_err("");
     uint32_t slot = 0u;
@@ -219,7 +226,8 @@ JNIEXPORT jint JNICALL Java_com_alienlang_ampk_Ampk_nativeAppend(JNIEnv *env, jc
 }
 
 JNIEXPORT jint JNICALL Java_com_alienlang_ampk_Ampk_nativeDecode(
-    JNIEnv *env, jclass cls, jlong h, jfloat temp, jint top_k, jfloat top_p, jfloat min_p, jfloat rep_pen, jlong seed) {
+    JNIEnv *env, jclass cls, jlong h, jdouble temp, jint top_k, jdouble top_p,
+    jdouble min_p, jdouble rep_pen, jlong seed) {
     (void)env; (void)cls;
     jni_set_err("");
     uint32_t slot = 0u;
@@ -247,17 +255,35 @@ JNIEXPORT jint JNICALL Java_com_alienlang_ampk_Ampk_nativeReset(JNIEnv *env, jcl
     return (jint)rc;
 }
 
-JNIEXPORT jobject JNICALL Java_com_alienlang_ampk_Ampk_nativeLogitsView(JNIEnv *env, jclass cls, jlong h) {
+/* Copy current logits into caller-owned 4-byte aligned direct ByteBuffer while holding the slot lock. */
+JNIEXPORT jint JNICALL Java_com_alienlang_ampk_Ampk_nativeCopyLogits(
+    JNIEnv *env, jclass cls, jlong h, jobject dst_buf) {
     (void)cls;
     jni_set_err("");
+    if (!dst_buf) { jni_set_err("null dst ByteBuffer"); return -AMPK_ERR_ARG; }
+    void *dst = (*env)->GetDirectBufferAddress(env, dst_buf);
+    jlong cap = (*env)->GetDirectBufferCapacity(env, dst_buf);
+    if (!dst || !ptr_aligned4(dst) || cap < 0) {
+        jni_set_err("copyLogits requires 4-byte aligned direct ByteBuffer");
+        return -AMPK_ERR_ARG;
+    }
     uint32_t slot = 0u;
     ampk_model *m = jni_acquire(h, &slot);
-    if (!m) return NULL;
+    if (!m) return -AMPK_ERR_ARG;
     int32_t vocab = 0;
     const float *lg = ampk_logits(m, &vocab);
+    int rc = AMPK_OK;
+    if (!lg || vocab <= 0) {
+        rc = AMPK_ERR_ARG;
+        jni_set_err("logits unavailable");
+    } else if (cap < (jlong)vocab * 4) {
+        rc = AMPK_ERR_ARG;
+        jni_set_err("copyLogits dst ByteBuffer too small");
+    } else {
+        memcpy(dst, lg, (size_t)vocab * 4u);
+    }
     jni_release(slot);
-    if (!lg || vocab <= 0) { jni_set_err("logits unavailable"); return NULL; }
-    return (*env)->NewDirectByteBuffer(env, (void *)(uintptr_t)lg, (jlong)vocab * 4);
+    return (rc == AMPK_OK) ? (jint)vocab : -(jint)rc;
 }
 
 JNIEXPORT jint JNICALL Java_com_alienlang_ampk_Ampk_nativeTokenBytes(
@@ -283,29 +309,41 @@ JNIEXPORT jint JNICALL Java_com_alienlang_ampk_Ampk_nativeTokenBytes(
     return (jint)len;
 }
 
-/* Passes the real backing direct-ByteBuffer extent as `len` to ampk_image_embed (Section 7.2). */
-JNIEXPORT jobject JNICALL Java_com_alienlang_ampk_Ampk_nativeImageEmbed(
-    JNIEnv *env, jclass cls, jlong h, jobject rgb_buf, jint w, jint h_px, jint stride) {
+/* Passes the real backing direct-ByteBuffer extent as `len` to ampk_image_embed (Section 7.2) and
+ * copies the returned embedding into caller-owned direct ByteBuffer while holding the slot lock. */
+JNIEXPORT jint JNICALL Java_com_alienlang_ampk_Ampk_nativeImageEmbed(
+    JNIEnv *env, jclass cls, jlong h, jobject rgb_buf, jint w, jint h_px, jint stride, jobject dst_buf) {
     (void)cls;
     jni_set_err("");
-    if (!rgb_buf) { jni_set_err("null rgb ByteBuffer"); return NULL; }
+    if (!rgb_buf || !dst_buf) { jni_set_err("null rgb or dst ByteBuffer"); return -AMPK_ERR_ARG; }
     void *ptr = (*env)->GetDirectBufferAddress(env, rgb_buf);
     jlong cap = (*env)->GetDirectBufferCapacity(env, rgb_buf);
-    if (!ptr || cap < 0) { jni_set_err("rgb must be a direct ByteBuffer"); return NULL; }
+    void *dst = (*env)->GetDirectBufferAddress(env, dst_buf);
+    jlong dcap = (*env)->GetDirectBufferCapacity(env, dst_buf);
+    if (!ptr || cap < 0 || !dst || !ptr_aligned4(dst) || dcap < 0) {
+        jni_set_err("imageEmbed requires direct ByteBuffers (4-byte aligned dst)");
+        return -AMPK_ERR_ARG;
+    }
     uint32_t slot = 0u;
     ampk_model *m = jni_acquire(h, &slot);
-    if (!m) return NULL;
+    if (!m) return -AMPK_ERR_ARG;
     const float *emb = NULL;
     int32_t dim = 0;
     ampk_err err = {0, NULL};
     int rc = ampk_image_embed(m, (const uint8_t *)ptr, (size_t)cap, (int32_t)w, (int32_t)h_px,
                               (int32_t)stride, &emb, &dim, &err);
-    jni_release(slot);
-    if (rc != AMPK_OK || !emb || dim <= 0) {
+    if (rc == AMPK_OK) {
+        if (!emb || dim <= 0 || dcap < (jlong)dim * 4) {
+            rc = AMPK_ERR_ARG;
+            jni_set_err("imageEmbed dst ByteBuffer too small");
+        } else {
+            memcpy(dst, emb, (size_t)dim * 4u);
+        }
+    } else {
         jni_set_err(err.message ? err.message : "imageEmbed failed");
-        return NULL;
     }
-    return (*env)->NewDirectByteBuffer(env, (void *)(uintptr_t)emb, (jlong)dim * 4);
+    jni_release(slot);
+    return (rc == AMPK_OK) ? (jint)dim : -(jint)rc;
 }
 
 JNIEXPORT jstring JNICALL Java_com_alienlang_ampk_Ampk_nativeLastError(JNIEnv *env, jclass cls) {

@@ -12,6 +12,7 @@ typedef uint8_t jboolean;
 typedef int32_t jint;
 typedef int64_t jlong;
 typedef float jfloat;
+typedef double jdouble;
 typedef void *jobject;
 typedef void *jclass;
 typedef void *jstring;

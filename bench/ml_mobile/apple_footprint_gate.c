@@ -9,7 +9,7 @@
 #if !defined(AMPK_GATE_EMPTY)
 #include "ampk.h"
 extern int ampk_apple_is_ios_on_mac(void);
-extern uint64_t ampk_apple_phys_footprint(uint64_t *out_peak);
+extern int ampk_apple_phys_footprint(uint64_t *out_cur, uint64_t *out_peak, int *out_peak_valid);
 #endif
 
 static volatile uintptr_t g_keep;

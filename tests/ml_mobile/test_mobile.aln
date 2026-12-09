@@ -31,6 +31,11 @@
 ;; Lookup helper.
 (def- input-of ((k str)) -> str (tc/input-from k (suite-inputs)))
 
+;; True iff host OS is macOS (Darwin).
+(def- host-darwin-p () -> bool (!exec)
+  (let ((u (sh/exec-cmd (list "uname" "-s") "")))
+    (and (fx= (at u 0) 0) (equal (s/trim (at u 1)) "Darwin"))))
+
 ;; Deterministic LCG bytes.
 (def- det-bytes ((n i64) (seed i64) (acc (list str))) -> str
   (if (fx<= n 0)
@@ -121,8 +126,8 @@
          (pr (pio/pack-gguf-file-ex gp ap 2 1 8 2 96)))
     (if (car pr) (cons t ap) (cons nil (cdr pr)))))
 
-;; Check shipping metadata files (module.modulemap, ampk_android.map, ampk_apple.m, AmpkExample.swift, Ampk.java).
-(def- check-mobile-artifacts () -> i64 (!io !fs-ro)
+;; Check shipping metadata files + compile Ampk.java with javac if available; returns (fails . skips).
+(def- check-mobile-artifacts ((dir str)) -> (pair i64 i64) (!io !fs-ro !exec)
   (let* ((mm (read-file (input-of "modulemap")))
          (am (read-file (input-of "android-map")))
          (ap (read-file (input-of "apple-m")))
@@ -133,44 +138,65 @@
                   (s/contains ap "ampk_apple_is_ios_on_mac") (s/contains ap "isiOSAppOnMac")
                   (s/contains sw "import Ampk") (s/contains sw "ampk_image_embed")
                   (s/contains jv "package com.alienlang.ampk;") (s/contains jv "nativeImageEmbed")
+                  (s/contains jv "ByteOrder.nativeOrder()")
                   (sh/file-p (input-of "apple-gate")) (sh/file-p (input-of "apple-host"))
-                  (sh/file-p (input-of "mock-jni")))))
-    (if ok
-      (progn (print "[PASS] mobile artifacts: module.modulemap, ampk_android.map, ampk_apple.m, AmpkExample.swift, Ampk.java, apple_footprint_gate.c and AmpkTimingHost.m verified") 0)
-      (progn (print-err "[FAIL] mobile artifacts check failed") 1))))
+                  (sh/file-p (input-of "mock-jni"))))
+         (jc (sh/sys-which "javac")))
+    (cond
+      ((not ok)
+       (progn (print-err "[FAIL] mobile artifacts check failed") (cons 1 0)))
+      ((null jc)
+       (print "[PASS] mobile artifacts: module.modulemap, ampk_android.map, ampk_apple.m, AmpkExample.swift, Ampk.java, apple_footprint_gate.c and AmpkTimingHost.m verified")
+       (print "[SKIP] mobile javac check: javac not found")
+       (cons 0 1))
+      (t (let ((cr (sh/exec-cmd (list jc "-d" dir (input-of "java-ex")) "")))
+           (if (fx= (at cr 0) 0)
+             (progn (print "[PASS] mobile artifacts: module.modulemap, ampk_android.map, ampk_apple.m, AmpkExample.swift, Ampk.java (javac verified), apple_footprint_gate.c and AmpkTimingHost.m")
+                    (cons 0 0))
+             (progn (print-err (cat "[FAIL] mobile javac Ampk.java: " (at cr 2))) (cons 1 0))))))))
 
-;; Build and run ampk_jni_test across clang/gcc/UBSan-trap; returns failure count.
+;; Build and run ampk_jni_test + recording imageEmbed extent probe across clang, UBSan-trap, and gcc.
 (def- check-jni-suite ((dir str) (liba str) (model-path str)) -> (pair i64 i64) (!io !fs-ro !exec)
   (let ((cl (sh/sys-which "clang")) (gc (sh/sys-which "gcc")))
     (cond
       ((null cl) (print "[SKIP] mobile jni shim: clang not found") (cons 0 1))
       (t (let* ((b-cl (cat dir "/jni_clang"))
                 (b-ub (cat dir "/jni_ubsan"))
+                (b-img (cat dir "/jni_img_probe"))
                 (b-gc (cat dir "/jni_gcc"))
                 (c1 (sh/exec-cmd (list cl "-std=c11" "-Os" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"
                                        "-Itests/ml_mobile/mock_jni" (input-of "jni-shim") (input-of "jni-test")
-                                       liba "-pthread" "-o" b-cl) ""))
+                                       liba "-pthread" "-lm" "-o" b-cl) ""))
                 (r1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list b-cl model-path) "") (vec 1 "" (at c1 2))))
                 (c2 (sh/exec-cmd (list cl "-std=c11" "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined"
                                        "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Itests/ml_mobile/mock_jni"
-                                       (input-of "jni-shim") (input-of "jni-test") liba "-pthread" "-o" b-ub) ""))
+                                       (input-of "jni-shim") (input-of "jni-test") liba "-pthread" "-lm" "-o" b-ub) ""))
                 (r2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list b-ub model-path) "") (vec 1 "" (at c2 2))))
+                ;; Standalone recording test double proving ampk_jni forwards real backing capacity (Section 7.2).
+                (ci (sh/exec-cmd (list cl "-std=c11" "-O1" "-DAMPK_JNI_IMG_PROBE" "-fsanitize=undefined"
+                                       "-fsanitize-trap=undefined" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"
+                                       "-Itests/ml_mobile/mock_jni" (input-of "jni-shim") (input-of "jni-test")
+                                       "-pthread" "-lm" "-o" b-img) ""))
+                (ri (if (fx= (at ci 0) 0) (sh/exec-cmd (list b-img) "") (vec 1 "" (at ci 2))))
                 (c3 (if (null gc) (vec 0 "" "")
                       (sh/exec-cmd (list gc "-std=c11" "-Os" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"
                                          "-Itests/ml_mobile/mock_jni" (input-of "jni-shim") (input-of "jni-test")
-                                         liba "-pthread" "-o" b-gc) "")))
+                                         liba "-pthread" "-lm" "-o" b-gc) "")))
                 (r3 (cond ((null gc) (vec 0 "" ""))
                           ((fx= (at c3 0) 0) (sh/exec-cmd (list b-gc model-path) ""))
-                          (t (vec 1 "" (at c3 2))))))
-           (if (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at r3 0) 0))
+                          (t (vec 1 "" (at c3 2)))))
+                (sk (if (null gc) (progn (print "[SKIP] mobile jni shim gcc: gcc not found") 1) 0)))
+           (if (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at ri 0) 0) (fx= (at r3 0) 0))
              (progn (print (cat "[PASS] mobile jni shim (clang, UBSan-trap" (cat (if (null gc) "): " ", gcc): ") (s/trim (at r1 1)))))
-                    (cons 0 0))
-             (progn (print-err (cat "[FAIL] mobile jni shim: " (cat (at r1 2) (cat " / " (cat (at r2 2) (cat " / " (at r3 2)))))))
-                    (cons 1 0))))))))
+                    (print (s/trim (at ri 1)))
+                    (cons 0 sk))
+             (progn (print-err (cat "[FAIL] mobile jni shim: "
+                                    (cat (at r1 2) (cat " / " (cat (at r2 2) (cat " / " (cat (at ri 2) (cat " / " (at r3 2)))))))))
+                    (cons 1 sk))))))))
 
-;; Parse timing-adapter JSON output and validate Section 11.2 interval & token invariants.
+;; Parse timing-adapter JSON output and validate Section 11.2 interval, pass-trace & token invariants.
 (def- check-bench-json ((txt str) (want-mode str) (want-sched str) (want-gen i64) (want-reset i64)
-                        (check-eos bool) (check-diff-fixed bool)) -> bool
+                        (check-eos bool) (check-diff-fixed bool) (want-app0 i64)) -> bool
   (let ((pr (sj/decode (s/trim txt))))
     (if (not (eq (car pr) 'ok))
       nil
@@ -180,37 +206,64 @@
              (cp (sj/jget-int o "consumed_decode_passes" -1))
              (rv (sj/jget-int o "reset_verified" -1))
              (sp (sj/jget-vec o "sampled" nil))
-             (fd (sj/jget-vec o "fed" nil))
-             (eos-s (sj/jget-bool o "eos_sampled" nil)))
-        (and (equal md want-mode) (equal sc want-sched)
+             (dl (sj/jget-vec o "delivered" nil))
+             (ap (sj/jget-vec o "appended" nil))
+             (ps (sj/jget-vec o "passes" nil))
+             (eos-s (sj/jget-bool o "eos_sampled" nil))
+             (cold-pre-null (if (equal want-mode "cold") (s/contains txt "\"prefill_tok_s\":null") t)))
+        (and (equal md want-mode) (equal sc want-sched) cold-pre-null
              (fx= cp (fx- want-gen 2))
              (fx= rv want-reset)
-             (not (null sp)) (not (null fd))
-             (fx= (len sp) want-gen) (fx= (len fd) want-gen)
+             (not (null sp)) (not (null dl)) (not (null ap)) (not (null ps))
+             (fx= (len sp) want-gen) (fx= (len dl) want-gen)
+             (fx= (len ap) (fx- want-gen 1)) (fx= (len ps) want-gen)
              (if check-eos (eq eos-s t) t)
-             (if check-diff-fixed (not (equal (at sp 0) (at fd 0))) t))))))
+             (if check-diff-fixed (and (not (equal (at sp 0) (at dl 0))) (equal (at ap 0) want-app0)) t))))))
 
-;; Build and run bench/ml_mobile/ampk_bench_driver.c in adapter-only, cold, warm free-running (with EOS),
-;; and warm fixed-continuation (with pinned[0] != greedy[0], Section 11.2 fixture) modes.
+;; Build and run bench/ml_mobile/ampk_bench_driver.c (including true engine-free -DAMPK_ADAPTER_ONLY,
+;; cold, warm free-running with EOS non-stop, UBSan fixed-continuation pinned != greedy, and GCC run).
 (def- check-timing-adapter ((dir str) (liba str) (model-path str)) -> (pair i64 i64) (!io !fs-ro !exec)
-  (let ((cl (sh/sys-which "clang")) (gc (sh/sys-which "gcc")))
+  (let ((cl (sh/sys-which "clang")) (gc (sh/sys-which "gcc")) (is-mac (host-darwin-p)))
     (cond
       ((null cl) (print "[SKIP] mobile timing adapter: clang not found") (cons 0 1))
-      (t (let* ((drv (cat dir "/ampk_bench_driver"))
+      (t (let* ((ap-o (cat dir "/drv_apple.o"))
+                (ca (if is-mac
+                      (sh/exec-cmd (list cl "-arch" "arm64" "-Os" "-fno-objc-arc" "-Wall" "-Wextra" "-Werror"
+                                         "-c" (input-of "apple-m") "-o" ap-o) "")
+                      (vec 0 "" "")))
+                (plat-link (if is-mac (list ap-o "-framework" "Foundation") (list "-pthread")))
+                (drv-ao (cat dir "/ampk_adapter_only"))
+                (drv (cat dir "/ampk_bench_driver"))
                 (drv-ub (cat dir "/ampk_bench_driver_ub"))
-                (c1 (sh/exec-cmd (list cl "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"
-                                       (input-of "bench-drv") liba "-pthread" "-o" drv) ""))
-                (c2 (sh/exec-cmd (list cl "-std=c11" "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined"
-                                       "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"
-                                       (input-of "bench-drv") liba "-pthread" "-o" drv-ub) ""))
-                (c3 (if (null gc) (vec 0 "" "")
+                (drv-gc (cat dir "/ampk_bench_driver_gcc"))
+                (c-ao (if (fx= (at ca 0) 0)
+                        (sh/exec-cmd (cons cl (append (list "-std=c11" "-O2" "-DAMPK_ADAPTER_ONLY"
+                                                            "-Wall" "-Wextra" "-Werror" (input-of "bench-drv") "-o" drv-ao)
+                                                      plat-link)) "")
+                        ca))
+                (c1 (if (fx= (at c-ao 0) 0)
+                      (sh/exec-cmd (cons cl (append (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"
+                                                          (input-of "bench-drv") liba "-o" drv) plat-link)) "")
+                      c-ao))
+                (c2 (if (fx= (at c1 0) 0)
+                      (sh/exec-cmd (cons cl (append (list "-std=c11" "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined"
+                                                          "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"
+                                                          (input-of "bench-drv") liba "-o" drv-ub) plat-link)) "")
+                      c1))
+                (c3 (if (or (null gc) is-mac) (vec 0 "" "")
                       (sh/exec-cmd (list gc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"
-                                         (input-of "bench-drv") liba "-pthread" "-o" (cat dir "/ampk_bench_driver_gcc")) "")))
-                (ra (if (fx= (at c1 0) 0) (sh/exec-cmd (list drv "--adapter-only") "") (vec 1 "" (at c1 2))))
-                (rw (if (fx= (at ra 0) 0)
+                                         (input-of "bench-drv") liba "-pthread" "-o" drv-gc) "")))
+                (ra (if (fx= (at c-ao 0) 0) (sh/exec-cmd (list drv-ao) "") (vec 1 "" (at c-ao 2))))
+                (rw (if (fx= (at c1 0) 0)
                       (sh/exec-cmd (list drv "--model" model-path "--mode" "warm" "--prompt" "1,2,3,4" "--gen" "6" "--disable-pinning") "")
-                      (vec 1 "" "adapter-only fail")))
-                ;; Extract greedy sampled[0] so we can test BOTH EOS non-stop AND pinned[0] != greedy[0]!
+                      (vec 1 "" (at c1 2))))
+                (rg (cond ((or (null gc) is-mac) (vec 0 "" ""))
+                          ((fx= (at c3 0) 0)
+                           (sh/exec-cmd (list drv-gc "--model" model-path "--mode" "warm" "--prompt" "1,2,3,4" "--gen" "6") ""))
+                          (t (vec 1 "" (at c3 2)))))
+                (rbad (if (fx= (at c1 0) 0)
+                        (sh/exec-cmd (list drv "--model" model-path "--mode" "bogus") "")
+                        (vec 0 "" "")))
                 (pr-w (if (fx= (at rw 0) 0) (sj/decode (s/trim (at rw 1))) (cons 'err nil)))
                 (sp-w (if (eq (car pr-w) 'ok) (sj/jget-vec (cdr pr-w) "sampled" nil) nil))
                 (g0 (if (and (not (null sp-w)) (fx> (len sp-w) 0)) (at sp-w 0) 1))
@@ -224,32 +277,34 @@
                       (sh/exec-cmd (list drv-ub "--model" model-path "--mode" "warm" "--prompt" "1,2,3,4"
                                          "--gen" "6" "--fixed" fx-csv) "")
                       (vec 1 "" (at c2 2))))
-                (ok-a (and (fx= (at ra 0) 0) (s/contains (at ra 1) "\"mode\":\"adapter_only\"")))
-                (ok-w (and (fx= (at rw 0) 0) (check-bench-json (at rw 1) "warm" "free" 6 1 nil nil)))
-                (ok-c (and (fx= (at rc 0) 0) (check-bench-json (at rc 1) "cold" "free" 6 0 t nil)))
-                (ok-f (and (fx= (at rf 0) 0) (check-bench-json (at rf 1) "warm" "fixed" 6 1 nil t))))
-           (if (and (fx= (at c3 0) 0) ok-a ok-w ok-c ok-f)
-             (progn (print (cat "[PASS] mobile timing adapter: adapter-only, cold free-running (EOS="
-                                (cat (str g0) (cat " non-stop), warm reset-verified, and UBSan fixed-continuation (pinned "
-                                     (cat (str alt0) (cat " != greedy " (cat (str g0) ") verified")))))))
-                    (cons 0 0))
+                (ok-a (and (fx= (at ra 0) 0) (s/contains (at ra 1) "\"engine_linked\":false")))
+                (ok-w (and (fx= (at rw 0) 0) (check-bench-json (at rw 1) "warm" "free" 6 1 nil nil -1)))
+                (ok-g (or (null gc) is-mac (and (fx= (at rg 0) 0) (check-bench-json (at rg 1) "warm" "free" 6 1 nil nil -1))))
+                (ok-c (and (fx= (at rc 0) 0) (check-bench-json (at rc 1) "cold" "free" 6 0 t nil -1)))
+                (ok-f (and (fx= (at rf 0) 0) (check-bench-json (at rf 1) "warm" "fixed" 6 1 nil t alt0)))
+                (ok-bad (not (fx= (at rbad 0) 0)))
+                (sk (if (and (null gc) (not is-mac)) (progn (print "[SKIP] mobile timing adapter gcc: gcc not found") 1) 0)))
+           (if (and ok-a ok-w ok-g ok-c ok-f ok-bad)
+             (progn (print (cat "[PASS] mobile timing adapter: engine-free adapter-only, cold (EOS="
+                                (cat (str g0) (cat " non-stop, prefill_tok_s=null), warm reset-parity, UBSan fixed (pinned "
+                                     (cat (str alt0) (cat " != greedy " (cat (str g0) "), bad-arg refused")))))))
+                    (cons 0 sk))
              (progn (print-err (cat "[FAIL] mobile timing adapter: a=" (cat (str ok-a)
-                                    (cat " w=" (cat (str ok-w) (cat " c=" (cat (str ok-c) (cat " f=" (cat (str ok-f) (cat " e=" (at rf 2)))))))))))
-                    (cons 1 0))))))))
+                                    (cat " w=" (cat (str ok-w) (cat " g=" (cat (str ok-g)
+                                         (cat " c=" (cat (str ok-c) (cat " f=" (cat (str ok-f) (cat " e=" (at rf 2)))))))))))))
+                    (cons 1 sk))))))))
 
 ;; Optional macOS Swift modulemap compilation & Apple host charged-bound check; [SKIP] off macOS.
 (def- check-apple-swift ((dir str) (liba str) (model-path str)) -> (pair i64 i64) (!io !fs-ro !exec)
-  (let* ((un (sh/exec-cmd (list "uname" "-s") ""))
-         (is-mac (and (fx= (at un 0) 0) (equal (s/trim (at un 1)) "Darwin")))
-         (sw (sh/sys-which "swiftc"))
-         (cl (sh/sys-which "clang")))
+  (let ((is-mac (host-darwin-p))
+        (sw (sh/sys-which "swiftc"))
+        (cl (sh/sys-which "clang")))
     (cond
       ((or (not is-mac) (null sw) (null cl))
        (print "[SKIP] mobile apple swift/host: macOS Apple SDK/swiftc not found") (cons 0 1))
       (t (let* ((ap-o (cat dir "/ampk_apple.o"))
                 (ca (sh/exec-cmd (list cl "-arch" "arm64" "-Os" "-fno-objc-arc" "-Wall" "-Wextra" "-Werror"
                                        "-c" (input-of "apple-m") "-o" ap-o) ""))
-                (sw-o (cat dir "/AmpkExample.o"))
                 (cs (if (fx= (at ca 0) 0)
                       (sh/exec-cmd (list sw "-typecheck" "-I" "ext/ml_mobile" (input-of "swift-ex")) "")
                       (vec 1 "" (at ca 2))))
@@ -266,29 +321,30 @@
 
 ;; Entry point.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
-  (let* ((f-art (check-mobile-artifacts))
-         (dir (sh/mktemp-dir "mlm-mobile"))
-         (mk (sh/sys-which "make")))
+  (let ((dir (sh/mktemp-dir "mlm-mobile"))
+        (mk (sh/sys-which "make")))
     (cond
       ((null dir) (print-err "[FAIL] mobile: mktemp-dir failed") 1)
-      ((null mk)
-       (sh/rm-rf dir)
-       (print "[SKIP] mobile native builds: make not found")
-       (print "[PASS-WITH-SKIPS] mobile: 1 skipped check above is NOT verified") 0)
-      (t (let* ((arch-dir (cat dir "/archive"))
-                (mkr (sh/exec-cmd (list mk (cat "MLM_BUILD=" arch-dir) "ml-mobile-runtime") ""))
-                (liba (cat arch-dir "/libampk.a"))
-                (fx-r (if (fx= (at mkr 0) 0) (build-mobile-fixture dir) (cons nil (at mkr 2)))))
-           (if (not (car fx-r))
-             (progn (sh/rm-rf dir) (print-err (cat "[FAIL] mobile fixture/build: " (cdr fx-r))) 1)
-             (let* ((rj (check-jni-suite dir liba (cdr fx-r)))
-                    (rt (check-timing-adapter dir liba (cdr fx-r)))
-                    (ra (check-apple-swift dir liba (cdr fx-r)))
-                    (fails (fx+ f-art (fx+ (car rj) (fx+ (car rt) (car ra)))))
-                    (skips (fx+ (cdr rj) (fx+ (cdr rt) (cdr ra)))))
-               (sh/rm-rf dir)
-               (cond
-                 ((fx> fails 0) (print-err (cat "[FAIL] mobile: " (cat (str fails) " failure(s)"))) 1)
-                 ((fx> skips 0)
-                  (print (cat "[PASS-WITH-SKIPS] mobile: every executed check passed (" (cat (str skips) " skipped check(s) above are NOT verified)"))) 0)
-                 (t (print "[PASS] mobile: all checks passed") 0)))))))))
+      (t (let ((r-art (check-mobile-artifacts dir)))
+           (if (null mk)
+             (progn (sh/rm-rf dir)
+                    (print "[SKIP] mobile native builds: make not found")
+                    (if (fx> (car r-art) 0) 1
+                      (progn (print "[PASS-WITH-SKIPS] mobile: 1 skipped check above is NOT verified") 0)))
+             (let* ((arch-dir (cat dir "/archive"))
+                    (mkr (sh/exec-cmd (list mk (cat "MLM_BUILD=" arch-dir) "ml-mobile-runtime") ""))
+                    (liba (cat arch-dir "/libampk.a"))
+                    (fx-r (if (fx= (at mkr 0) 0) (build-mobile-fixture dir) (cons nil (at mkr 2)))))
+               (if (not (car fx-r))
+                 (progn (sh/rm-rf dir) (print-err (cat "[FAIL] mobile fixture/build: " (cdr fx-r))) 1)
+                 (let* ((rj (check-jni-suite dir liba (cdr fx-r)))
+                        (rt (check-timing-adapter dir liba (cdr fx-r)))
+                        (ra (check-apple-swift dir liba (cdr fx-r)))
+                        (fails (fx+ (car r-art) (fx+ (car rj) (fx+ (car rt) (car ra)))))
+                        (skips (fx+ (cdr r-art) (fx+ (cdr rj) (fx+ (cdr rt) (cdr ra))))))
+                   (sh/rm-rf dir)
+                   (cond
+                     ((fx> fails 0) (print-err (cat "[FAIL] mobile: " (cat (str fails) " failure(s)"))) 1)
+                     ((fx> skips 0)
+                      (print (cat "[PASS-WITH-SKIPS] mobile: every executed check passed (" (cat (str skips) " skipped check(s) above are NOT verified)"))) 0)
+                     (t (print "[PASS] mobile: all checks passed") 0)))))))))))
