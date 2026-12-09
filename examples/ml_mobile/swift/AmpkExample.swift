@@ -39,9 +39,13 @@ public final class AmpkModel {
         }
     }
 
-    public func tokenize(_ text: String, parseSpecial: Bool = false, capacity: Int32 = 4096) throws -> [Int32] {
+    // Qwen2 and Qwen3 expect NFC-normalized input (Section 7.2); set normalizeNFC = true for Qwen models.
+    public func tokenize(_ text: String, parseSpecial: Bool = false, normalizeNFC: Bool = false,
+                         capacity: Int32 = 4096) throws -> [Int32] {
         guard let h = handle else { throw AmpkSwiftError.runtime(code: Int32(AMPK_ERR_ARG), message: "closed") }
-        let utf8 = Array(text.utf8)
+        guard capacity >= 0 else { throw AmpkSwiftError.runtime(code: Int32(AMPK_ERR_ARG), message: "negative capacity") }
+        let srcText = normalizeNFC ? text.precomposedStringWithCanonicalMapping : text
+        let utf8 = Array(srcText.utf8)
         var out = [Int32](repeating: 0, count: Int(capacity))
         var n: Int32 = 0
         var err = ampk_err()
