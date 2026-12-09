@@ -137,7 +137,7 @@ static int warm_drain_io(Vm *vm) {
     __atomic_store_n(&vm->run->immediate_exit, 1, __ATOMIC_RELEASE);
     int rc = ioctl(vm->vcpu_fd, KVM_RUN, 0);
     int err = errno;
-    __atomic_store_n(&vm->run->immediate_exit, 0, __ATOMIC_RELEASE);
+    if (g_stop_signal == 0) __atomic_store_n(&vm->run->immediate_exit, 0, __ATOMIC_RELEASE);
     vm->run->request_interrupt_window = 0;
     if (rc < 0 && err == EINTR) {
         vm->pending_io = 0;
