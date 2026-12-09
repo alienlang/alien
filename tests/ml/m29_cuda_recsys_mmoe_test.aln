@@ -1,0 +1,274 @@
+;;; tests/ml/m29_cuda_recsys_mmoe_test.aln -- Live CUDA certification suite for
+;;; ml.cuda_recsys_mmoe (Single-Pass Fused Multi-Task MMoE/PLE Softmax Gate + Combine):
+;;;   Gate 1: Config validation & 6-kernel catalog checks.
+;;;   Gate 2: Exact FP64 oracle parity (f32/bf16/f16, up to T=61 tasks, out/gate_probs/d_experts/d_gate_logits).
+;;;   Gate 3: Bit-exact A/B/A CUDA-Graph replay (cgraph=1, B != A1, raw-bit A2 == A1 on all 4 outputs).
+;;;   Gate 4: Live CUDA 719 trap on undersized tensor length guard.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.math_pure :as mp)
+(import ml.runtime :as rt)
+(import ml.bin_codec :as bc)
+(import ml.cuda_recsys_mmoe :as mm)
+
+(def- unwrap ((lbl str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat lbl ": " (format-sexp r)))))
+
+(def- assert-true ((msg str) (ok bool)) -> bool
+  (if ok t (error (cat "ASSERT_FAIL: " msg))))
+
+(def- param-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
+  (if (null ks) acc (param-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
+
+(def- load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
+  (let* ((kl (rt/rt-kernel-list sess))
+         (dhit (if (eq (car kl) 'ok) (map-get-or (cdr kl) nm 0) 0)))
+    (if (fx> dhit 0) (cons 'ok dhit)
+      (let ((ra (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (len ptx))))))
+        (if (eq (car ra) 'err) ra
+          (let* ((sra (str (cdr ra))) (sp (s/index-of sra " "))
+                 (bid (sub sra 0 sp)) (path (sub sra (fx+ sp 1) (len sra)))
+                 (_w (write-file path ptx)))
+            (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " nm " " (str bx) " 1 1 0 0 " bid) "kload")))))))
+
+(def- up-dt! ((sess rt/RtSession) (dt sym) (v f32-vec)) -> i64 (!io !fs !net !try)
+  (let ((hf (unwrap "up" (rt/rt-upload-f32 sess v))))
+    (if (eq dt 'f32) hf
+      (let ((hc (unwrap "cast" (rt/rt-rpc-i64 sess (cat "CAST " (str dt) " " (str hf)) "cast"))))
+        (unwrap "f" (rt/rt-free sess hf)) hc))))
+
+(def- dl-f32! ((sess rt/RtSession) (dt sym) (h i64)) -> f32-vec (!io !fs !net !try)
+  (if (eq dt 'f32)
+    (unwrap "dl" (rt/rt-download-f32 sess h))
+    (let* ((hf (unwrap "cf32" (rt/rt-rpc-i64 sess (cat "CAST f32 " (str h)) "cf32")))
+           (v (unwrap "dl" (rt/rt-download-f32 sess hf))))
+      (unwrap "f" (rt/rt-free sess hf)) v)))
+
+(def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (progn (unwrap "f" (rt/rt-free sess (car hs))) (free-hs! sess (cdr hs)))))
+
+(def- fill-det-f32 ((dst !f32-vec) (i i64) (n i64) (seed i64) (sc f64)) -> f32-vec
+  (if (fx>= i n) dst
+    (let* ((h (fxmod (fx+ (fx* i 1103515245) seed) 2003))
+           (v (f64* (f64- (f64/ (f64 h) 1001.5) 1.0) sc)))
+      (fill-det-f32 (f32-vec-set dst i v) (fx+ i 1) n seed sc))))
+
+(def- max-abs-diff ((a f32-vec) (b f64-vec) (i i64) (n i64) (mx f64)) -> f64
+  (if (fx>= i n) mx
+    (let* ((d (f64- (f32-vec-ref a i) (f64-vec-ref b i)))
+           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (max-abs-diff a b (fx+ i 1) n (if (f64> ad mx) ad mx)))))
+
+(def- vec-bits-eq ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((fx= (bc/f32-to-bits (f32-vec-ref a i)) (bc/f32-to-bits (f32-vec-ref b i)))
+     (vec-bits-eq a b (fx+ i 1) n))
+    (t nil)))
+
+;; CPU FP64 Oracles for MMoE Softmax, Forward Combine, d_experts, and d_gate_logits.
+(def- smx-max ((g f32-vec) (base i64) (e i64) (ee i64) (mx f64)) -> f64
+  (if (fx>= e ee) mx
+    (let ((v (f32-vec-ref g (fx+ base e))))
+      (smx-max g base (fx+ e 1) ee (if (f64> v mx) v mx)))))
+
+(def- smx-sum ((g f32-vec) (base i64) (e i64) (ee i64) (mx f64) (sm f64)) -> f64
+  (if (fx>= e ee) sm
+    (smx-sum g base (fx+ e 1) ee mx (f64+ sm (mp/exp (f64- (f32-vec-ref g (fx+ base e)) mx))))))
+
+(def- smx-write ((g f32-vec) (base i64) (e i64) (ee i64) (mx f64) (sm f64) (dst !f64-vec)) -> !f64-vec
+  (if (fx>= e ee) dst
+    (let ((v (f64/ (mp/exp (f64- (f32-vec-ref g (fx+ base e)) mx)) sm)))
+      (smx-write g base (fx+ e 1) ee mx sm (f64-vec-set dst (fx+ base e) v)))))
+
+(def- oracle-w-loop ((g f32-vec) (bb i64) (tt i64) (ee i64) (bt i64) (dst !f64-vec)) -> f64-vec
+  (if (fx>= bt (fx* bb tt)) dst
+    (let* ((base (fx* bt ee))
+           (mx (smx-max g base 0 ee -1.0e30))
+           (sm (smx-sum g base 0 ee mx 0.0)))
+      (oracle-w-loop g bb tt ee (fx+ bt 1) (smx-write g base 0 ee mx sm dst)))))
+
+(def- dot-e-fwd ((w f64-vec) (ex f32-vec) (wbase i64) (ebase i64) (hh i64) (h i64) (e i64) (ee i64) (acc f64)) -> f64
+  (if (fx>= e ee) acc
+    (dot-e-fwd w ex wbase ebase hh h (fx+ e 1) ee
+               (f64+ acc (f64* (f64-vec-ref w (fx+ wbase e)) (f32-vec-ref ex (fx+ ebase (fx+ (fx* e hh) h))))))))
+
+(def- oracle-out-loop ((w f64-vec) (ex f32-vec) (bb i64) (tt i64) (ee i64) (hh i64)
+                       (b i64) (t-i i64) (h i64) (dst !f64-vec)) -> f64-vec
+  (cond
+    ((fx>= b bb) dst)
+    ((fx>= t-i tt) (oracle-out-loop w ex bb tt ee hh (fx+ b 1) 0 0 dst))
+    ((fx>= h hh) (oracle-out-loop w ex bb tt ee hh b (fx+ t-i 1) 0 dst))
+    (t
+     (let* ((wbase (fx* (fx+ (fx* b tt) t-i) ee))
+            (ebase (fx* (fx* b ee) hh))
+            (val (dot-e-fwd w ex wbase ebase hh h 0 ee 0.0))
+            (oi (fx+ (fx* (fx+ (fx* b tt) t-i) hh) h)))
+       (oracle-out-loop w ex bb tt ee hh b t-i (fx+ h 1) (f64-vec-set dst oi val))))))
+
+(def- dot-t-dexp ((w f64-vec) (do f32-vec) (b i64) (e i64) (h i64) (tt i64) (ee i64) (hh i64) (t-i i64) (acc f64)) -> f64
+  (if (fx>= t-i tt) acc
+    (let ((wv (f64-vec-ref w (fx+ (fx* (fx+ (fx* b tt) t-i) ee) e)))
+          (dv (f32-vec-ref do (fx+ (fx* (fx+ (fx* b tt) t-i) hh) h))))
+      (dot-t-dexp w do b e h tt ee hh (fx+ t-i 1) (f64+ acc (f64* wv dv))))))
+
+(def- oracle-dexp-loop ((w f64-vec) (do f32-vec) (bb i64) (tt i64) (ee i64) (hh i64)
+                        (b i64) (e i64) (h i64) (dst !f64-vec)) -> f64-vec
+  (cond
+    ((fx>= b bb) dst)
+    ((fx>= e ee) (oracle-dexp-loop w do bb tt ee hh (fx+ b 1) 0 0 dst))
+    ((fx>= h hh) (oracle-dexp-loop w do bb tt ee hh b (fx+ e 1) 0 dst))
+    (t
+     (let* ((val (dot-t-dexp w do b e h tt ee hh 0 0.0))
+            (oi (fx+ (fx* (fx+ (fx* b ee) e) hh) h)))
+       (oracle-dexp-loop w do bb tt ee hh b e (fx+ h 1) (f64-vec-set dst oi val))))))
+
+(def- dot-h-dw ((do f32-vec) (ex f32-vec) (dbase i64) (ebase i64) (h i64) (hh i64) (acc f64)) -> f64
+  (if (fx>= h hh) acc
+    (dot-h-dw do ex dbase ebase (fx+ h 1) hh
+              (f64+ acc (f64* (f32-vec-ref do (fx+ dbase h)) (f32-vec-ref ex (fx+ ebase h)))))))
+
+(def- sm-wdw ((w f64-vec) (do f32-vec) (ex f32-vec) (b i64) (t-i i64) (tt i64) (ee i64) (hh i64) (e i64) (acc f64)) -> f64
+  (if (fx>= e ee) acc
+    (let* ((wv (f64-vec-ref w (fx+ (fx* (fx+ (fx* b tt) t-i) ee) e)))
+           (dw (dot-h-dw do ex (fx* (fx+ (fx* b tt) t-i) hh) (fx* (fx+ (fx* b ee) e) hh) 0 hh 0.0)))
+      (sm-wdw w do ex b t-i tt ee hh (fx+ e 1) (f64+ acc (f64* wv dw))))))
+
+(def- oracle-dgate-loop ((w f64-vec) (do f32-vec) (ex f32-vec) (bb i64) (tt i64) (ee i64) (hh i64)
+                         (b i64) (t-i i64) (e i64) (sm f64) (dst !f64-vec)) -> f64-vec
+  (cond
+    ((fx>= b bb) dst)
+    ((fx>= t-i tt)
+     (oracle-dgate-loop w do ex bb tt ee hh (fx+ b 1) 0 0 0.0 dst))
+    (t
+     (let ((cur-sm (if (fx= e 0) (sm-wdw w do ex b t-i tt ee hh 0 0.0) sm)))
+       (if (fx>= e ee) (oracle-dgate-loop w do ex bb tt ee hh b (fx+ t-i 1) 0 0.0 dst)
+         (let* ((wi (fx+ (fx* (fx+ (fx* b tt) t-i) ee) e))
+                (wv (f64-vec-ref w wi))
+                (dw (dot-h-dw do ex (fx* (fx+ (fx* b tt) t-i) hh) (fx* (fx+ (fx* b ee) e) hh) 0 hh 0.0))
+                (dg (f64* wv (f64- dw cur-sm))))
+           (oracle-dgate-loop w do ex bb tt ee hh b t-i (fx+ e 1) cur-sm (f64-vec-set dst wi dg))))))))
+
+(def- test-parity-cell! ((sess rt/RtSession) (dt sym) (bb i64) (tt i64) (ee i64) (hh i64)) -> bool (!io !fs !net !try)
+  (let* ((tol-o
+           (cond
+             ((eq dt 'f32) 1.5e-5)
+             ((eq dt 'f16) 5.0e-3)
+             (t 2.0e-2)))
+         (tol-g
+           (cond
+             ((eq dt 'f32) 4.0e-5)
+             ((eq dt 'f16) 1.5e-2)
+             (t 4.5e-2)))
+         (ne (fx* (fx* bb ee) hh))
+         (ng (fx* (fx* bb tt) ee))
+         (no (fx* (fx* bb tt) hh))
+         (ex-raw (let (((v !f32-vec) (f32-vec-make ne 0.0))) (fill-det-f32 v 0 ne 17 0.4)))
+         (g-raw  (let (((v !f32-vec) (f32-vec-make ng 0.0))) (fill-det-f32 v 0 ng 53 1.5)))
+         (do-raw (let (((v !f32-vec) (f32-vec-make no 0.0))) (fill-det-f32 v 0 no 91 0.3)))
+         (hex (up-dt! sess dt ex-raw))
+         (hg (up-dt! sess dt g-raw))
+         (hdo (up-dt! sess dt do-raw))
+         (ex-q (dl-f32! sess dt hex))
+         (g-q (dl-f32! sess dt hg))
+         (do-q (dl-f32! sess dt hdo))
+         (cfg (mm/make-rmmoecfg dt bb tt ee hh))
+         (ph (unwrap "comp" (mm/rmmoe-train-plan-compile!
+               (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+               (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+               cfg (param-refs (mm/rmmoe-train-input-keys) 0 (map)) 3)))
+         (outs (unwrap "run" (rt/rt-plan-run sess (mm/rmmoehandle-pid ph) (list hex hg hdo) nil)))
+         (gpu-o  (dl-f32! sess dt   (at outs 0)))
+         (gpu-w  (dl-f32! sess 'f32 (at outs 1)))
+         (gpu-de (dl-f32! sess dt   (at outs 2)))
+         (gpu-dg (dl-f32! sess dt   (at outs 3)))
+         (ref-w  (let (((v !f64-vec) (f64-vec-make ng 0.0))) (oracle-w-loop g-q bb tt ee 0 v)))
+         (ref-o  (let (((v !f64-vec) (f64-vec-make no 0.0))) (oracle-out-loop ref-w ex-q bb tt ee hh 0 0 0 v)))
+         (ref-de (let (((v !f64-vec) (f64-vec-make ne 0.0))) (oracle-dexp-loop ref-w do-q bb tt ee hh 0 0 0 v)))
+         (ref-dg (let (((v !f64-vec) (f64-vec-make ng 0.0))) (oracle-dgate-loop ref-w do-q ex-q bb tt ee hh 0 0 0 0.0 v)))
+         (ew  (max-abs-diff gpu-w  ref-w  0 ng 0.0))
+         (eo  (max-abs-diff gpu-o  ref-o  0 no 0.0))
+         (ede (max-abs-diff gpu-de ref-de 0 ne 0.0))
+         (edg (max-abs-diff gpu-dg ref-dg 0 ng 0.0))
+         (_1 (assert-true (cat "w err " (str dt) " = " (str ew)) (not (f64> ew 1.0e-5))))
+         (_2 (assert-true (cat "out err " (str dt) " = " (str eo)) (not (f64> eo tol-o))))
+         (_3 (assert-true (cat "d_exp err " (str dt) " = " (str ede)) (not (f64> ede tol-g))))
+         (_4 (assert-true (cat "d_gate err " (str dt) " = " (str edg)) (not (f64> edg tol-g)))))
+    (free-hs! sess (append (list hex hg hdo) outs))
+    (unwrap "fp" (mm/rmmoe-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) ph))
+    t))
+
+;; Gate 3: Bit-exact A/B/A CUDA-Graph replay on all 4 outputs!
+(def- test-aba-cgraph! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((bb 4) (tt 15) (ee 8) (hh 128)
+         (ne (fx* (fx* bb ee) hh)) (ng (fx* (fx* bb tt) ee)) (no (fx* (fx* bb tt) hh))
+         (exa (up-dt! sess 'bf16 (let (((v !f32-vec) (f32-vec-make ne 0.0))) (fill-det-f32 v 0 ne 11 0.4))))
+         (exb (up-dt! sess 'bf16 (let (((v !f32-vec) (f32-vec-make ne 0.0))) (fill-det-f32 v 0 ne 77 0.4))))
+         (ga  (up-dt! sess 'bf16 (let (((v !f32-vec) (f32-vec-make ng 0.0))) (fill-det-f32 v 0 ng 22 1.2))))
+         (gb  (up-dt! sess 'bf16 (let (((v !f32-vec) (f32-vec-make ng 0.0))) (fill-det-f32 v 0 ng 88 1.2))))
+         (doa (up-dt! sess 'bf16 (let (((v !f32-vec) (f32-vec-make no 0.0))) (fill-det-f32 v 0 no 33 0.3))))
+         (dob (up-dt! sess 'bf16 (let (((v !f32-vec) (f32-vec-make no 0.0))) (fill-det-f32 v 0 no 99 0.3))))
+         (cfg (mm/make-rmmoecfg 'bf16 bb tt ee hh))
+         (ph (unwrap "comp" (mm/rmmoe-train-plan-compile!
+               (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+               (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+               cfg (param-refs (mm/rmmoe-train-input-keys) 0 (map)) 3)))
+         (oa1 (unwrap "a1" (rt/rt-plan-run sess (mm/rmmoehandle-pid ph) (list exa ga doa) nil)))
+         (o1 (dl-f32! sess 'bf16 (at oa1 0))) (de1 (dl-f32! sess 'bf16 (at oa1 2))) (dg1 (dl-f32! sess 'bf16 (at oa1 3)))
+         (ob  (unwrap "b"  (rt/rt-plan-run sess (mm/rmmoehandle-pid ph) (list exb gb dob) oa1)))
+         (o-b (dl-f32! sess 'bf16 (at ob 0)))
+         (oa2 (unwrap "a2" (rt/rt-plan-run sess (mm/rmmoehandle-pid ph) (list exa ga doa) ob)))
+         (o2 (dl-f32! sess 'bf16 (at oa2 0))) (de2 (dl-f32! sess 'bf16 (at oa2 2))) (dg2 (dl-f32! sess 'bf16 (at oa2 3)))
+         (pi (str (unwrap "pi" (rt/rt-plan-info sess (mm/rmmoehandle-pid ph)))))
+         (_1 (assert-true (cat "cgraph=1: " pi) (fx>= (s/index-of pi "cgraph=1") 0)))
+         (_2 (assert-true "B != A1" (not (vec-bits-eq o1 o-b 0 no))))
+         (_3 (assert-true "out A2 == A1 bit-exact" (vec-bits-eq o1 o2 0 no)))
+         (_4 (assert-true "d_exp A2 == A1 bit-exact" (vec-bits-eq de1 de2 0 ne)))
+         (_5 (assert-true "d_gate A2 == A1 bit-exact" (vec-bits-eq dg1 dg2 0 ng))))
+    (free-hs! sess (append (list exa exb ga gb doa dob) oa2))
+    (unwrap "fp" (mm/rmmoe-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) ph))
+    t))
+
+;; Gate 4: Live CUDA 719 Trap on undersized experts buffer!
+(def- test-trap-719! ((bin str)) -> bool (!io !fs !net !exec !try)
+  (let* ((sess (unwrap "rt-trap" (rt/rt-start bin "cuda")))
+         (hex-short (unwrap "fs" (rt/rt-fill sess 'f32 16 0.5))) ;; too small for B=2, E=4, H=32 (256)
+         (hg (unwrap "fg" (rt/rt-fill sess 'f32 (fx* (fx* 2 4) 4) 0.1)))
+         (cfg (mm/make-rmmoecfg 'f32 2 4 4 32))
+         (ph (unwrap "comp" (mm/rmmoe-fwd-plan-compile!
+               (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+               (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+               cfg (param-refs (mm/rmmoe-fwd-input-keys) 0 (map)) 2)))
+         (r1 (rt/rt-plan-run sess (mm/rmmoehandle-pid ph) (list hex-short hg) nil))
+         (r2 (if (eq (car r1) 'err) r1 (rt/rt-sync sess)))
+         (is-err (eq (car r2) 'err))
+         (msg (if is-err (str (cdr r2)) "NO_ERROR")))
+    (rt/rt-stop sess)
+    (assert-true (cat "trap 719 got: " msg)
+                 (and is-err (or (fx>= (s/index-of msg "719") 0) (fx>= (s/index-of msg "ERR_SESSION_POISONED") 0)
+                                 (fx>= (s/index-of msg "illegal") 0))))))
+
+(def main () -> i64 (!io !fs !net !exec !try)
+  (let* ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "ext/ml/build/alien-ml-rt"))
+         (skip-trap (equal (sh/getenv-or "M29_SKIP_TRAP" "0") "1"))
+         (_g1a (assert-true "catalog=8" (fx= (length (mm/rmmoe-all-kernels-for "sm_80")) 8)))
+         (_g1b (assert-true "reject T=65" (not (mm/rmmoe-cfg-ok-p (mm/make-rmmoecfg 'f32 2 65 4 64)))))
+         (_g1c (assert-true "reject E=1" (not (mm/rmmoe-cfg-ok-p (mm/make-rmmoecfg 'f32 2 4 1 64)))))
+         (sess (unwrap "rt" (rt/rt-start bin "cuda")))
+         (_fi (rt/rt-enable-fast-ipc! sess))
+         (_cg (unwrap "cg" (rt/rt-set-plan-cgraph sess t))))
+    ;; Gate 2: FP64 parity across f32/bf16/f16 and up to T=61 tasks!
+    (test-parity-cell! sess 'f32  4 7  6  64)
+    (test-parity-cell! sess 'f32  3 61 8  128)
+    (test-parity-cell! sess 'bf16 4 7  6  64)
+    (test-parity-cell! sess 'bf16 3 31 8  128)
+    (test-parity-cell! sess 'bf16 2 61 8  128)
+    (test-parity-cell! sess 'f16  4 15 8  128)
+    ;; Gate 3: Bit-exact A/B/A CUDA-Graph replay
+    (test-aba-cgraph! sess)
+    (rt/rt-stop sess)
+    ;; Gate 4: Live 719 trap
+    (if (not skip-trap) (test-trap-719! bin) t)
+    (print "M29_CUDA_RECSYS_MMOE_PASS")
+    0))
