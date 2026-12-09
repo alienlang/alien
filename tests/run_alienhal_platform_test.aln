@@ -1699,6 +1699,52 @@
                    ((res/Err _e) nil)))
          "r3: interrupt-map cached-row truncation and non-controller/GICv2/GPIO parents rejected")))
 
+;; Verify FDT aperture validation order (no overflow on unvalidated trailing ranges) and 0-cell/1-cell root bounds.
+(def- test-fdt-bounds-and-zero-cells ((st (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((z16 (strbuf-to-str (pzeros (strbuf-new 16) 16)))
+         (rstr (cat (cstr "#address-cells") (cstr "#size-cells") (cstr "ranges") (cstr "reg")))
+         (aps (vec (fdt/make-fdtrange 4096 65536)))
+         (ap-neg (fdt/fdt-check-apertures (vec (fdt/make-fdtrange 4096 4096) (fdt/make-fdtrange 6144 -1)) aps))
+         (ap-max (fdt/fdt-check-apertures (vec (fdt/make-fdtrange 4096 4096)
+                                               (fdt/make-fdtrange 6144 1152921504606846975)) aps))
+         ;; Bus with #address-cells=0 and non-empty ranges under 2-cell root -> rejected.
+         (zbus-dtb (build-dtb z16 (strbuf-to-str (pu32be (pu32be (pu32be (pu32be
+                     (pfdt-prop (pfdt-name (pu32be (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
+                       (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 256) 1) "") 0 (u32be-str 2)) 15 (u32be-str 1))
+                       1) "bus") 0 (u32be-str 0)) 15 (u32be-str 1)) 27 (u32s-be (vec 0 268435456 4096)))
+                     1) "dev") 34 (u32be-str 256)) 2) 2) 2) 9)) rstr))
+         ;; Root with #address-cells=0 -> rejected.
+         (zroot-dtb (build-dtb z16 (strbuf-to-str (pu32be (pu32be (pu32be
+                      (pfdt-prop (pfdt-name (pu32be
+                        (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 192) 1) "") 0 (u32be-str 0)) 15 (u32be-str 1))
+                        1) "dev") 34 (u32be-str 256)) 2) 2) 9)) rstr))
+         ;; Root with #address-cells=1: direct child fdt-translate-addr above 2^32 -> rejected.
+         (r1-dtb (build-dtb z16 (strbuf-to-str (pu32be (pu32be (pu32be
+                   (pfdt-prop (pfdt-name (pu32be
+                     (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 192) 1) "") 0 (u32be-str 1)) 15 (u32be-str 1))
+                     1) "dev") 34 (u32s-be (vec 4096 4096))) 2) 2) 9)) rstr))
+         (s1 (chk st (and (match ap-neg
+                            ((res/Err e) (equal e "ERR_CORRUPT: fdt: range outside 52-bit physical space"))
+                            (_ nil))
+                          (match ap-max
+                            ((res/Err e) (equal e "ERR_CORRUPT: fdt: range outside 52-bit physical space"))
+                            (_ nil)))
+                  "fdt: check-apertures validates bounds before overlap (no unvalidated overflow)")))
+    (chk s1 (and (match (fdt/fdt-parse zbus-dtb)
+                   ((res/Ok tr) (err-with-token-p (fdt/fdt-node-reg-translated tr
+                                  (res/option-unwrap-or (fdt/fdt-node-by-path tr "/bus/dev") (at (fdt/fdttree-nodes tr) 0)))))
+                   (_ nil))
+                 (match (fdt/fdt-parse zroot-dtb)
+                   ((res/Ok tr) (err-with-token-p (fdt/fdt-node-reg-translated tr
+                                  (res/option-unwrap-or (fdt/fdt-node-by-path tr "/dev") (at (fdt/fdttree-nodes tr) 0)))))
+                   (_ nil))
+                 (match (fdt/fdt-parse r1-dtb)
+                   ((res/Ok tr) (err-with-token-p (fdt/fdt-translate-addr tr
+                                  (res/option-unwrap-or (fdt/fdt-node-by-path tr "/dev") (at (fdt/fdttree-nodes tr) 0))
+                                  (fdt/make-fdtrange 4294967296 4096))))
+                   (_ nil)))
+         "fdt: 0-cell ranges/root and 1-cell root direct >2^32 translation rejected")))
+
 ;; Build a minimal 80-byte MADT GICC (type 11) entry with given phys and gicr bases.
 (def- mk-r3-gicc ((phys i64) (gicr i64)) -> str
   (strbuf-to-str (pzeros (pu64le (pu64le (pu32le (pu64le (pu64le (pu64le (pu64le (pu32le (pu32le (pu32le
@@ -4748,7 +4794,8 @@
          (s7 (test-fdt-r3-regressions s6))
          (s7b (test-fdt-r3-extra s7))
          (s7c (test-fdt-imap-cache s7b))
-         (s8 (test-acpi-c4 s7c))
+         (s7d (test-fdt-bounds-and-zero-cells s7c))
+         (s8 (test-acpi-c4 s7d))
          (s9 (test-acpi-tables s8))
          (s10 (test-acpi-adversarial s9))
          (s11 (test-acpi-regressions s10))
