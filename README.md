@@ -853,7 +853,7 @@ ORDER BY region ASC;
 
 ## 7. Operating System (AlienOS)
 
-**AlienOS (`lib/os*.aln`, 121 modules)** is an early-stage, three-layer capability microkernel and SDK aiming to become the world's fastest, most secure operating system: freestanding **Layer-0** `Alien-S`, **Layer-1** hardware MMU/IOMMU domains, and **Layer-2** MIR-verified SIPs under `--strict-unpriv`.
+**AlienOS (`lib/os*.aln`, 122 modules)** is an early-stage, three-layer capability microkernel and SDK aiming to become the world's fastest, most secure operating system: freestanding **Layer-0** `Alien-S`, **Layer-1** hardware MMU/IOMMU domains, and **Layer-2** MIR-verified SIPs under `--strict-unpriv`.
 
 - **End-to-end KVM density, IPC & Ring-0 kernel speed ([Ring-0 KVM](bench/alien_os/kvm/README.md) · [density](bench/alien_os/density/README.md)):**
   - Launches **1,000** isolated KVM domains in **23.7 ms** (**6.18x** faster than Linux `146.1 ms`)
@@ -866,9 +866,9 @@ ORDER BY region ASC;
   - Apps compile under `--caps none` with explicit typed capabilities (`DirCap`, `FileCap`, linear IPC frames)
   - Runs identically across the reference kernel, scoped POSIX adapter, and a **511 KiB** (**207 KiB** gz, **1 MiB** initial memory) zero-import Wasm32 browser kernel
 - **Formally verified & hardened:**
-  - **2,128 public (2,367 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`)
+  - **2,167 public (2,422 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`)
   - **215** public (**389** total) Layer-0 microkernel proofs ([Formal Proofs](docs/ALIEN-OS-FORMAL.md)) and **227** public (**258** total) extracted S1, unified_x64, and SMP proofs ([Extracted & SMP Proofs](docs/ALIEN-OS-FORMAL-EXTRACT.md))
-  - **1,635** public decision-kernel proofs across AlienFS, Boot, HW-HAL, Desktop, and AlienNet
+  - **1,674** public decision-kernel and wrapper state-machine proofs across AlienFS, Boot, HW-HAL, Desktop, and AlienNet
   - **106** extracted Layer-0 declarations (**0 `sorry`**)
   - **1,668** negative MIR exploit tests (`1,055` x86-64 + `613` AArch64)
   - **200k-step** differential fuzzer
