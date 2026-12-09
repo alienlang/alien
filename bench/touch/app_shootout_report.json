@@ -175,7 +175,7 @@
     },
     "lean4_formal_verification": {
       "module": "lib/touch/verify_touch_theorems.lean",
-      "theorems_verified": 202,
+      "theorems_verified": 227,
       "sorry_count": 0,
       "init_only": true
     },
@@ -225,7 +225,7 @@
     },
     "lean4_formal_verification": {
       "module": "lib/touch/verify_touch_theorems.lean",
-      "theorems_verified": 202,
+      "theorems_verified": 227,
       "sorry_count": 0,
       "init_only": true
     }
@@ -267,7 +267,7 @@
       "wasm32_release_stack_bytes": 12704,
       "live_devtools_and_aot_cli": "devtools-http loopback HUD (--live) + touch_cli build --release --aot-only + O(log N) touch_cli symbolicate",
       "companion_pillar_studio": "examples/alienpic/studio/ (touch.bridges + live ext/ml_mobile AMPK A8_32/Q8_0 kernels, 0 B core bloat)",
-      "lean4_theorems_verified": 202
+      "lean4_theorems_verified": 227
     }
   },
   "wave14_db_varlist_and_live_verification": {
@@ -300,7 +300,7 @@
       "wasm32_release_stack_bytes": 12704,
       "slab_growth_bytes": 0,
       "cli_a11y_lint": "examples/touch/touch_cli.aln a11y-lint [--strict] (0 B release impact)",
-      "lean4_theorems_verified": 202
+      "lean4_theorems_verified": 227
     },
     "wave14d_android15_ndk_r27b_live_check": {
       "device": "Android 15 Emulator (SDK 35, NDK r27b Wave 14C runtime)",
@@ -353,6 +353,63 @@
         "app_aot_wasm_bytes": 60148,
         "vm_reload_tape_symbols": 0
       }
+    }
+  },
+  "wave16_binary_size_redteam_alienpic22_aot_and_lean227": {
+    "wave16a_wasm32_lto_and_db_mobile_consolidation": {
+      "wasm32_release_raw_bytes": 97049,
+      "wasm32_release_gz6_bytes": 44055,
+      "wasm32_gz6_reclaimed_vs_wave14_bytes": 4394,
+      "wasm32_release_stack_witness_bytes": 13536,
+      "wasm32_dev_raw_bytes": 123510,
+      "wasm32_dev_gz6_bytes": 54948,
+      "wasm32_ip_hits": 0,
+      "alienpic_db_wasm_delta_raw_bytes": -23450,
+      "alienpic_db_wasm_delta_gz9_bytes": -8458,
+      "alienpic_db_engine": "pure lib/db_mobile/{log,registers,search_norm} (0 desktop db.store, 0 B core bloat)"
+    },
+    "wave16b_redteam_and_100pct_host_loc_hygiene": {
+      "providers": [
+        "Claude Opus",
+        "GPT Sol",
+        "Gemini 3.1 Pro"
+      ],
+      "verified_fixes_with_regressions": 6,
+      "max_touch_file_loc": 1958,
+      "host_splits_loc": {
+        "AMUIKitHost.m": "2937 -> 1908",
+        "am_ios_reconciler.c": "2530 -> 1958",
+        "AlienViewReconciler.java": "2290 -> 1800",
+        "am_jni_bridge.c": "2186 -> 1678"
+      },
+      "core_web_js_gz9_bytes": 24456,
+      "core_web_js_gz6_bytes": 24537,
+      "slice_w_host_tests_passed": 115
+    },
+    "wave16c_alienpic_2_2": {
+      "live_url": "https://alienlang.github.io/alien/alienpic/",
+      "a11y_lint_strict_findings": 0,
+      "e2e_flows_passed": 25,
+      "cold_ui_shell_gz9_bytes": 79883,
+      "glue_gz9_bytes": 6136,
+      "features": "live fold-v1 BM25 search bar + Top #id jump, Pull-to-Refresh HLC LWW multi-device sync (ADML-OP-SYNC-MERGE)"
+    },
+    "wave16d_direct_arm64_and_wasm32_aot": {
+      "apple_silicon_alienpic22_direct_arm64_pinch_p50_us": 11.58,
+      "apple_silicon_alienpic22_direct_arm64_pinch_p99_us": 14.5,
+      "apple_silicon_alienpic22_clang_o2_pinch_p50_us": 12.29,
+      "apple_silicon_alienpic22_clang_o2_pinch_p99_us": 15.33,
+      "speedup_direct_arm64_vs_rn_v8_p50": 1.94,
+      "speedup_direct_arm64_vs_rn_v8_p99": 9.1,
+      "apple_silicon_tap_like_direct_arm64_p50_us": 0.33,
+      "apple_silicon_tap_like_clang_o2_p50_us": 0.42,
+      "speedup_tap_like_vs_clang_o2": 1.27,
+      "wasm32_aot_adversarial_parity_cases": 33,
+      "wasm32_aot_core_plus_alienpic_gz9_bytes": 39769
+    },
+    "wave16e_lean227": {
+      "lean4_public_theorems_verified": 227,
+      "lean4_total_theorems_verified": 235
     }
   }
 }
