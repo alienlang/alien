@@ -1453,7 +1453,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     }
   );
   const auto vl_p = al_and(
-    al_or(prefix_ok, [&]() -> AlVal { return (!al_truthy(al_at_c<11>(cx))); }),
+    (!al_truthy(al_at_c<11>(cx))),
     [&]() -> AlVal {
       return al_and(
         al_equal(op, "l.load"),

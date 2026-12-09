@@ -4870,139 +4870,146 @@ xa_air_opt_l_dp_srng_shift(Old, Delta) ->
 
 %% Updates `srng` for one `i64`-producing instruction (`l.add`/`l.sub`/`l.and`/`l.zext`/`l.shl`/`l.shr`/`l.ctz`/`l.clz`/`l.popcnt`).
 xa_air_opt_l_dp_srng_inst(D0, Op, Args, Valtbl, Srng) ->
-    case ((Op =:= "l.ctz") orelse (Op =:= "l.clz") orelse (Op =:= "l.popcnt")) of
-        true -> al_put(Srng, D0, al_cons(0, 64));
-        false -> case (not ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args)))) of
-            true -> Srng;
-            false -> case ((Op =:= "l.add") orelse (Op =:= "l.sub")) of
-                true -> A = al_car(Args),
-                B = al_nth(1, Args),
-                SubP = (Op =:= "l.sub"),
-                Ta = xa_air_v_op_tag(A),
-                Tb = xa_air_v_op_tag(B),
-                case ((Ta =:= 'imm-i') andalso
-                    (Tb =:= 'imm-i') andalso
-                    al_truthy(xa_air_opt_kb_word_p(xa_air_v_op_arg1(A))) andalso
-                    al_truthy(xa_air_opt_kb_word_p(xa_air_v_op_arg1(B)))) of
-                    true -> V = xa_air_opt_kb_wrap(
-                        case al_truthy(SubP) of
-                            true -> (xa_air_v_op_arg1(A) - xa_air_v_op_arg1(B));
-                            false -> (xa_air_v_op_arg1(A) + xa_air_v_op_arg1(B))
-                        end
-                    ),
-                    al_put(Srng, D0, al_cons(V, V));
-                    false -> case ((Ta =:= var) andalso
+    C2 = case ((al_len(Op) >= 5) andalso (al_at(Op, 0) =:= 108) andalso (al_at(Op, 1) =:= 46)) of
+        true -> al_at(Op, 2);
+        false -> 0
+    end,
+    case (not ((C2 =:= 97) orelse (C2 =:= 115) orelse (C2 =:= 122) orelse (C2 =:= 99) orelse (C2 =:= 112))) of
+        true -> Srng;
+        false -> case ((Op =:= "l.ctz") orelse (Op =:= "l.clz") orelse (Op =:= "l.popcnt")) of
+            true -> al_put(Srng, D0, al_cons(0, 64));
+            false -> case (not ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args)))) of
+                true -> Srng;
+                false -> case ((Op =:= "l.add") orelse (Op =:= "l.sub")) of
+                    true -> A = al_car(Args),
+                    B = al_nth(1, Args),
+                    SubP = (Op =:= "l.sub"),
+                    Ta = xa_air_v_op_tag(A),
+                    Tb = xa_air_v_op_tag(B),
+                    case ((Ta =:= 'imm-i') andalso
                         (Tb =:= 'imm-i') andalso
+                        al_truthy(xa_air_opt_kb_word_p(xa_air_v_op_arg1(A))) andalso
                         al_truthy(xa_air_opt_kb_word_p(xa_air_v_op_arg1(B)))) of
-                        true -> K = xa_air_v_op_arg1(B),
-                        R = case (al_truthy(SubP) andalso (K == -9223372036854775808)) of
-                            true -> nil;
-                            false ->
-                                xa_air_opt_l_dp_srng_shift(
-                                    maps:get(xa_air_v_op_arg1(A), Srng, nil),
-                                    case al_truthy(SubP) of
-                                        true -> (0 - K);
-                                        false -> K
-                                    end
-                                )
-                        end,
-                        case (R =:= nil orelse R =:= []) of
-                            true -> Srng;
-                            false -> al_put(Srng, D0, R)
-                        end;
-                        false -> case ((not al_truthy(SubP)) andalso
-                            (Tb =:= var) andalso
-                            (Ta =:= 'imm-i') andalso
-                            al_truthy(xa_air_opt_kb_word_p(xa_air_v_op_arg1(A)))) of
-                            true -> R_1 = xa_air_opt_l_dp_srng_shift(maps:get(xa_air_v_op_arg1(B), Srng, nil), xa_air_v_op_arg1(A)),
-                            case (R_1 =:= nil orelse R_1 =:= []) of
+                        true -> V = xa_air_opt_kb_wrap(
+                            case al_truthy(SubP) of
+                                true -> (xa_air_v_op_arg1(A) - xa_air_v_op_arg1(B));
+                                false -> (xa_air_v_op_arg1(A) + xa_air_v_op_arg1(B))
+                            end
+                        ),
+                        al_put(Srng, D0, al_cons(V, V));
+                        false -> case ((Ta =:= var) andalso
+                            (Tb =:= 'imm-i') andalso
+                            al_truthy(xa_air_opt_kb_word_p(xa_air_v_op_arg1(B)))) of
+                            true -> K = xa_air_v_op_arg1(B),
+                            R = case (al_truthy(SubP) andalso (K == -9223372036854775808)) of
+                                true -> nil;
+                                false ->
+                                    xa_air_opt_l_dp_srng_shift(
+                                        maps:get(xa_air_v_op_arg1(A), Srng, nil),
+                                        case al_truthy(SubP) of
+                                            true -> (0 - K);
+                                            false -> K
+                                        end
+                                    )
+                            end,
+                            case (R =:= nil orelse R =:= []) of
                                 true -> Srng;
-                                false -> al_put(Srng, D0, R_1)
+                                false -> al_put(Srng, D0, R)
                             end;
-                            false -> case ((Ta =:= var) andalso (Tb =:= var)) of
-                                true -> R_2 = xa_air_opt_l_dp_srng_binop(
-                                    SubP,
-                                    maps:get(xa_air_v_op_arg1(A), Srng, nil),
-                                    maps:get(xa_air_v_op_arg1(B), Srng, nil)
-                                ),
-                                case (R_2 =:= nil orelse R_2 =:= []) of
+                            false -> case ((not al_truthy(SubP)) andalso
+                                (Tb =:= var) andalso
+                                (Ta =:= 'imm-i') andalso
+                                al_truthy(xa_air_opt_kb_word_p(xa_air_v_op_arg1(A)))) of
+                                true -> R_1 = xa_air_opt_l_dp_srng_shift(maps:get(xa_air_v_op_arg1(B), Srng, nil), xa_air_v_op_arg1(A)),
+                                case (R_1 =:= nil orelse R_1 =:= []) of
                                     true -> Srng;
-                                    false -> al_put(Srng, D0, R_2)
+                                    false -> al_put(Srng, D0, R_1)
                                 end;
-                                false -> Srng
+                                false -> case ((Ta =:= var) andalso (Tb =:= var)) of
+                                    true -> R_2 = xa_air_opt_l_dp_srng_binop(
+                                        SubP,
+                                        maps:get(xa_air_v_op_arg1(A), Srng, nil),
+                                        maps:get(xa_air_v_op_arg1(B), Srng, nil)
+                                    ),
+                                    case (R_2 =:= nil orelse R_2 =:= []) of
+                                        true -> Srng;
+                                        false -> al_put(Srng, D0, R_2)
+                                    end;
+                                    false -> Srng
+                                end
                             end
                         end
-                    end
-                end;
-                false -> case (Op =:= "l.and") of
-                    true -> A_1 = al_car(Args),
-                    B_1 = al_nth(1, Args),
-                    K_1 = case ((xa_air_v_op_tag(B_1) =:= 'imm-i') andalso
-                        al_truthy(xa_air_opt_kb_word_p(xa_air_v_op_arg1(B_1))) andalso
-                        (xa_air_v_op_arg1(B_1) >= 0)) of
-                        true -> xa_air_v_op_arg1(B_1);
-                        false -> case ((xa_air_v_op_tag(A_1) =:= 'imm-i') andalso
-                            al_truthy(xa_air_opt_kb_word_p(xa_air_v_op_arg1(A_1))) andalso
-                            (xa_air_v_op_arg1(A_1) >= 0)) of
-                            true -> xa_air_v_op_arg1(A_1);
-                            false -> nil
-                        end
-                    end,
-                    case (K_1 =:= nil orelse K_1 =:= []) of
-                        true -> Srng;
-                        false -> al_put(Srng, D0, al_cons(0, K_1))
                     end;
-                    false -> case (Op =:= "l.zext") of
-                        true -> W = xa_air_opt_kb_width(xa_air_v_op_type(al_nth(1, Args), Valtbl)),
-                        case (W > 0) of
-                            true -> al_put(Srng, D0, al_cons(0, (xa_air_opt_kb_pow2(W) - 1)));
-                            false -> Srng
+                    false -> case (Op =:= "l.and") of
+                        true -> A_1 = al_car(Args),
+                        B_1 = al_nth(1, Args),
+                        K_1 = case ((xa_air_v_op_tag(B_1) =:= 'imm-i') andalso
+                            al_truthy(xa_air_opt_kb_word_p(xa_air_v_op_arg1(B_1))) andalso
+                            (xa_air_v_op_arg1(B_1) >= 0)) of
+                            true -> xa_air_v_op_arg1(B_1);
+                            false -> case ((xa_air_v_op_tag(A_1) =:= 'imm-i') andalso
+                                al_truthy(xa_air_opt_kb_word_p(xa_air_v_op_arg1(A_1))) andalso
+                                (xa_air_v_op_arg1(A_1) >= 0)) of
+                                true -> xa_air_v_op_arg1(A_1);
+                                false -> nil
+                            end
+                        end,
+                        case (K_1 =:= nil orelse K_1 =:= []) of
+                            true -> Srng;
+                            false -> al_put(Srng, D0, al_cons(0, K_1))
                         end;
-                        false -> case ((Op =:= "l.shl") andalso
-                            (xa_air_v_op_tag(al_car(Args)) =:= var) andalso
-                            (xa_air_v_op_tag(al_nth(1, Args)) =:= 'imm-i') andalso
-                            al_truthy(xa_air_opt_kb_word_p(xa_air_v_op_arg1(al_nth(1, Args))))) of
-                            true -> K_2 = xa_air_opt_kb_shcount(xa_air_v_op_arg1(al_nth(1, Args))),
-                            Old = maps:get(xa_air_v_op_arg1(al_car(Args)), Srng, nil),
-                            case ((not (Old =:= nil orelse Old =:= [])) andalso
-                                (not al_null(al_car(Old))) andalso
-                                (al_car(Old) >= 0) andalso
-                                (not al_null(al_cdr(Old))) andalso
-                                (K_2 =< 62)) of
-                                true ->
-                                    P2 = xa_air_opt_kb_pow2(K_2),
-                                    Hi = (al_cdr(Old) * P2),
-                                    case (Hi =< 9223372036854775807) of
-                                        true -> al_put(Srng, D0, al_cons((al_car(Old) * P2), Hi));
-                                        false -> Srng
-                                    end;
+                        false -> case (Op =:= "l.zext") of
+                            true -> W = xa_air_opt_kb_width(xa_air_v_op_type(al_nth(1, Args), Valtbl)),
+                            case (W > 0) of
+                                true -> al_put(Srng, D0, al_cons(0, (xa_air_opt_kb_pow2(W) - 1)));
                                 false -> Srng
                             end;
-                            false -> case ((Op =:= "l.shr") andalso
+                            false -> case ((Op =:= "l.shl") andalso
+                                (xa_air_v_op_tag(al_car(Args)) =:= var) andalso
                                 (xa_air_v_op_tag(al_nth(1, Args)) =:= 'imm-i') andalso
                                 al_truthy(xa_air_opt_kb_word_p(xa_air_v_op_arg1(al_nth(1, Args))))) of
-                                true -> K_3 = xa_air_opt_kb_shcount(xa_air_v_op_arg1(al_nth(1, Args))),
-                                case (K_3 >= 1) of
+                                true -> K_2 = xa_air_opt_kb_shcount(xa_air_v_op_arg1(al_nth(1, Args))),
+                                Old = maps:get(xa_air_v_op_arg1(al_car(Args)), Srng, nil),
+                                case ((not (Old =:= nil orelse Old =:= [])) andalso
+                                    (not al_null(al_car(Old))) andalso
+                                    (al_car(Old) >= 0) andalso
+                                    (not al_null(al_cdr(Old))) andalso
+                                    (K_2 =< 62)) of
                                     true ->
-                                        Old_1 = xa_air_opt_l_dp_op_srng(al_car(Args), Srng),
-                                        P2_1 = xa_air_opt_kb_pow2(K_3),
-                                        Nlo = case ((not (Old_1 =:= nil orelse Old_1 =:= [])) andalso
-                                            (not al_null(al_car(Old_1))) andalso
-                                            (al_car(Old_1) >= 0)) of
-                                            true -> al_div(al_car(Old_1), P2_1);
-                                            false -> 0
-                                        end,
-                                        Nhi = case ((not (Old_1 =:= nil orelse Old_1 =:= [])) andalso
-                                            (not al_null(al_car(Old_1))) andalso
-                                            (al_car(Old_1) >= 0) andalso
-                                            (not al_null(al_cdr(Old_1)))) of
-                                            true -> al_div(al_cdr(Old_1), P2_1);
-                                            false -> (xa_air_opt_kb_pow2(al_wrap((64 - K_3))) - 1)
-                                        end,
-                                        al_put(Srng, D0, al_cons(Nlo, Nhi));
+                                        P2 = xa_air_opt_kb_pow2(K_2),
+                                        Hi = (al_cdr(Old) * P2),
+                                        case (Hi =< 9223372036854775807) of
+                                            true -> al_put(Srng, D0, al_cons((al_car(Old) * P2), Hi));
+                                            false -> Srng
+                                        end;
                                     false -> Srng
                                 end;
-                                false -> Srng
+                                false -> case ((Op =:= "l.shr") andalso
+                                    (xa_air_v_op_tag(al_nth(1, Args)) =:= 'imm-i') andalso
+                                    al_truthy(xa_air_opt_kb_word_p(xa_air_v_op_arg1(al_nth(1, Args))))) of
+                                    true -> K_3 = xa_air_opt_kb_shcount(xa_air_v_op_arg1(al_nth(1, Args))),
+                                    case (K_3 >= 1) of
+                                        true ->
+                                            Old_1 = xa_air_opt_l_dp_op_srng(al_car(Args), Srng),
+                                            P2_1 = xa_air_opt_kb_pow2(K_3),
+                                            Nlo = case ((not (Old_1 =:= nil orelse Old_1 =:= [])) andalso
+                                                (not al_null(al_car(Old_1))) andalso
+                                                (al_car(Old_1) >= 0)) of
+                                                true -> al_div(al_car(Old_1), P2_1);
+                                                false -> 0
+                                            end,
+                                            Nhi = case ((not (Old_1 =:= nil orelse Old_1 =:= [])) andalso
+                                                (not al_null(al_car(Old_1))) andalso
+                                                (al_car(Old_1) >= 0) andalso
+                                                (not al_null(al_cdr(Old_1)))) of
+                                                true -> al_div(al_cdr(Old_1), P2_1);
+                                                false -> (xa_air_opt_kb_pow2(al_wrap((64 - K_3))) - 1)
+                                            end,
+                                            al_put(Srng, D0, al_cons(Nlo, Nhi));
+                                        false -> Srng
+                                    end;
+                                    false -> Srng
+                                end
                             end
                         end
                     end
@@ -5407,25 +5414,38 @@ xa_air_opt_l_dp_insts(Insts, I, N, St, Gsubst, Valtbl, NoTcP, Acc, Chg) ->
                 true -> xa_air_v_dst_name(al_car(Dsts));
                 false -> nil
             end,
-            Dty = case al_truthy(One) of
-                true -> al_str(xa_air_v_dst_type(al_car(Dsts)));
+            Dty0 = case al_truthy(One) of
+                true -> xa_air_v_dst_type(al_car(Dsts));
                 false -> ""
             end,
-            Op = al_str(xa_air_inst_op(Ins)),
+            Dty = case is_list(Dty0) of
+                true -> Dty0;
+                false -> al_str(Dty0)
+            end,
+            Op0 = xa_air_inst_op(Ins),
+            Op = case is_list(Op0) of
+                true -> Op0;
+                false -> al_str(Op0)
+            end,
             Args = xa_air_inst_args(Ins),
             Attrs = xa_air_inst_attrs(Ins),
             Facts = xa_air_inst_facts(Ins),
-            KeepPtr = xa_air_opt_l_dp_noncall_nogc_p(Op, Attrs),
+            HasPtr = (al_len(PtrM) > 0),
+            HasAdd = (al_len(AddM) > 0),
+            KeepPtr = case (al_truthy(HasPtr) orelse al_truthy(HasAdd)) of
+                true -> xa_air_opt_l_dp_noncall_nogc_p(Op, Attrs);
+                false -> true
+            end,
             KeepAdd = case KeepPtr of
                 AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                 _ ->
                     case al_truthy(NoTcP) of true -> xa_air_opt_l_dp_nogc_call_p(Op, Attrs); false -> nil end
             end,
-            PtrM0 = case al_truthy(KeepPtr) of
+            PtrM0 = case ((not al_truthy(HasPtr)) orelse al_truthy(KeepPtr)) of
                 true -> PtrM;
                 false -> #{}
             end,
-            AddM0 = case al_truthy(KeepAdd) of
+            AddM0 = case ((not al_truthy(HasAdd)) orelse al_truthy(KeepAdd)) of
                 true -> AddM;
                 false -> #{}
             end,
@@ -5602,138 +5622,143 @@ xa_air_opt_l_dp_insts(Insts, I, N, St, Gsubst, Valtbl, NoTcP, Acc, Chg) ->
                                 SubChg
                             );
                             false -> case (al_truthy(One) andalso
-                                ((Op =:= "l.ugt") orelse (Op =:= "l.ule")) andalso
+                                (Dty =:= "b1") andalso
                                 (is_list(Args) andalso Args =/= []) andalso
-                                al_pairp(al_cdr(Args)) andalso
-                                (xa_air_v_op_tag(al_car(Args)) =:= var) andalso
-                                (xa_air_v_op_tag(al_nth(1, Args)) =:= 'imm-i') andalso
-                                al_truthy(begin
-                                    U = maps:get(xa_air_v_op_arg1(al_car(Args)), Ubnd, nil),
-                                    M = xa_air_v_op_arg1(al_nth(1, Args)),
-                                    ((not (U =:= nil orelse U =:= [])) andalso
-                                        is_number(M) andalso
-                                        (not is_float(M)) andalso
-                                        (M >= U))
-                                end)) of
-                                true -> Truth = (Op =:= "l.ule"),
-                                Nins = xa_air_opt_l_b1_fold_inst(Dsts, xa_air_inst_src(Ins), Attrs, Truth),
-                                xa_air_opt_l_dp_insts(
-                                    Insts,
-                                    al_wrap((I + 1)),
-                                    N,
-                                    al_vec([Lsubst, Ubnd, Zext32, Add1, PtrM0, AddM0, al_put(CmpM, D0, al_cons(const, Truth)), Srng]),
-                                    Gsubst,
-                                    Valtbl,
-                                    NoTcP,
-                                    al_cons(Nins, case al_truthy(Chg) of
-                                        true -> Acc;
-                                        false -> xa_air_opt_gvn_prefix(Insts, 0, I, nil)
-                                    end),
-                                    true
-                                );
-                                false -> case (al_truthy(One) andalso
-                                    (Dty =:= "b1") andalso
-                                    (Attrs =:= nil orelse Attrs =:= []) andalso
-                                    al_truthy(xa_air_opt_l_cmp_op_p(Op)) andalso
-                                    (is_list(Args) andalso Args =/= []) andalso
-                                    al_pairp(al_cdr(Args)) andalso
-                                    al_truthy(xa_air_opt_l_dp_i64_op_p(al_car(Args), Valtbl)) andalso
-                                    al_truthy(xa_air_opt_l_dp_i64_op_p(al_nth(1, Args), Valtbl)) andalso
-                                    (not al_null(xa_air_opt_l_dp_eval_srng_cmp(Op, al_car(Args), al_nth(1, Args), Srng)))) of
-                                    true -> Truth_1 = (xa_air_opt_l_dp_eval_srng_cmp(Op, al_car(Args), al_nth(1, Args), Srng) =:= '$alien:sym:true'),
-                                    Nins_1 = xa_air_opt_l_b1_fold_inst(Dsts, xa_air_inst_src(Ins), Attrs, Truth_1),
+                                al_pairp(al_cdr(Args))) of
+                                true -> A0 = al_car(Args),
+                                A1 = al_nth(1, Args),
+                                UbHit = case (al_len(Ubnd) > 0) of
+                                    true ->
+                                        case ((Op =:= "l.ugt") orelse (Op =:= "l.ule")) of
+                                            true ->
+                                                case (xa_air_v_op_tag(A0) =:= var) of
+                                                    true ->
+                                                        case (xa_air_v_op_tag(A1) =:= 'imm-i') of
+                                                            true ->
+                                                                begin
+                                                                    U = maps:get(xa_air_v_op_arg1(A0), Ubnd, nil),
+                                                                    M = xa_air_v_op_arg1(A1),
+                                                                    ((not (U =:= nil orelse U =:= [])) andalso
+                                                                        is_number(M) andalso
+                                                                        (not is_float(M)) andalso
+                                                                        (M >= U))
+                                                                end;
+                                                            false -> nil
+                                                        end;
+                                                    false -> nil
+                                                end;
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end,
+                                I64Cmp = case (not al_truthy(UbHit)) of
+                                    true ->
+                                        case (Attrs =:= nil orelse Attrs =:= []) of
+                                            true ->
+                                                case al_truthy(xa_air_opt_l_cmp_op_p(Op)) of
+                                                    true ->
+                                                        case al_truthy(xa_air_opt_l_dp_i64_op_p(A0, Valtbl)) of
+                                                            true ->
+                                                                xa_air_opt_l_dp_i64_op_p(A1, Valtbl);
+                                                            false -> nil
+                                                        end;
+                                                    false -> nil
+                                                end;
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end,
+                                Sev = case (al_truthy(I64Cmp) andalso
+                                    ((al_len(Srng) > 0) orelse
+                                        ((xa_air_v_op_tag(A0) =:= 'imm-i') andalso (xa_air_v_op_tag(A1) =:= 'imm-i')))) of
+                                    true -> xa_air_opt_l_dp_eval_srng_cmp(Op, A0, A1, Srng);
+                                    false -> nil
+                                end,
+                                case al_truthy(UbHit) of
+                                    true -> Truth = (Op =:= "l.ule"),
+                                    Nins = xa_air_opt_l_b1_fold_inst(Dsts, xa_air_inst_src(Ins), Attrs, Truth),
                                     xa_air_opt_l_dp_insts(
                                         Insts,
                                         al_wrap((I + 1)),
                                         N,
-                                        al_vec([Lsubst, Ubnd, Zext32, Add1, PtrM0, AddM0, al_put(CmpM, D0, al_cons(const, Truth_1)), Srng]),
+                                        al_vec([Lsubst, Ubnd, Zext32, Add1, PtrM0, AddM0, al_put(CmpM, D0, al_cons(const, Truth)), Srng]),
                                         Gsubst,
                                         Valtbl,
                                         NoTcP,
-                                        al_cons(Nins_1, case al_truthy(Chg) of
+                                        al_cons(Nins, case al_truthy(Chg) of
                                             true -> Acc;
                                             false -> xa_air_opt_gvn_prefix(Insts, 0, I, nil)
                                         end),
                                         true
                                     );
-                                    false -> case (al_truthy(One) andalso
-                                        ((Op =:= "l.ge") orelse (Op =:= "l.lt")) andalso
-                                        (Attrs =:= nil orelse Attrs =:= []) andalso
-                                        (is_list(Args) andalso Args =/= []) andalso
-                                        al_pairp(al_cdr(Args)) andalso
-                                        (xa_air_v_op_tag(al_nth(1, Args)) =:= var) andalso
-                                        maps:is_key(xa_air_v_op_arg1(al_nth(1, Args)), Add1)) of
-                                        true -> Yv = maps:get(xa_air_v_op_arg1(al_nth(1, Args)), Add1, nil),
-                                        Nop = case (Op =:= "l.ge") of
-                                            true -> "l.gt";
-                                            false -> "l.le"
-                                        end,
-                                        Nins_2 = xa_air_mk_inst(Dsts, Nop, [al_car(Args), [var, Yv]], Facts, xa_air_inst_src(Ins), Attrs),
+                                    false -> case (not (Sev =:= nil orelse Sev =:= [])) of
+                                        true -> Truth_1 = (Sev =:= '$alien:sym:true'),
+                                        Nins_1 = xa_air_opt_l_b1_fold_inst(Dsts, xa_air_inst_src(Ins), Attrs, Truth_1),
                                         xa_air_opt_l_dp_insts(
                                             Insts,
                                             al_wrap((I + 1)),
                                             N,
-                                            al_vec([
-                                                Lsubst,
-                                                Ubnd,
-                                                Zext32,
-                                                Add1,
-                                                PtrM0,
-                                                AddM0,
-                                                al_put(CmpM, D0, [Nop, al_car(Args), [var, Yv]]),
-                                                Srng
-                                            ]),
+                                            al_vec([Lsubst, Ubnd, Zext32, Add1, PtrM0, AddM0, al_put(CmpM, D0, al_cons(const, Truth_1)), Srng]),
                                             Gsubst,
                                             Valtbl,
                                             NoTcP,
-                                            al_cons(Nins_2, case al_truthy(Chg) of
+                                            al_cons(Nins_1, case al_truthy(Chg) of
                                                 true -> Acc;
                                                 false -> xa_air_opt_gvn_prefix(Insts, 0, I, nil)
                                             end),
                                             true
                                         );
-                                        false -> case (al_truthy(One) andalso
-                                            (Dty =:= "b1") andalso
+                                        false -> case ((al_len(Add1) > 0) andalso
+                                            ((Op =:= "l.ge") orelse (Op =:= "l.lt")) andalso
                                             (Attrs =:= nil orelse Attrs =:= []) andalso
-                                            al_truthy(xa_air_opt_l_cmp_op_p(Op)) andalso
-                                            (is_list(Args) andalso Args =/= []) andalso
-                                            al_pairp(al_cdr(Args)) andalso
-                                            al_truthy(xa_air_opt_l_dp_i64_op_p(al_car(Args), Valtbl)) andalso
-                                            al_truthy(xa_air_opt_l_dp_i64_op_p(al_nth(1, Args), Valtbl))) of
-                                            true -> xa_air_opt_l_dp_insts(
+                                            (xa_air_v_op_tag(A1) =:= var) andalso
+                                            maps:is_key(xa_air_v_op_arg1(A1), Add1)) of
+                                            true -> Yv = maps:get(xa_air_v_op_arg1(A1), Add1, nil),
+                                            Nop = case (Op =:= "l.ge") of
+                                                true -> "l.gt";
+                                                false -> "l.le"
+                                            end,
+                                            Nins_2 = xa_air_mk_inst(Dsts, Nop, [A0, [var, Yv]], Facts, xa_air_inst_src(Ins), Attrs),
+                                            xa_air_opt_l_dp_insts(
                                                 Insts,
                                                 al_wrap((I + 1)),
                                                 N,
-                                                al_vec([
-                                                    Lsubst,
-                                                    Ubnd,
-                                                    Zext32,
-                                                    Add1,
-                                                    PtrM0,
-                                                    AddM0,
-                                                    al_put(CmpM, D0, [Op, al_car(Args), al_nth(1, Args)]),
-                                                    Srng
-                                                ]),
+                                                al_vec([Lsubst, Ubnd, Zext32, Add1, PtrM0, AddM0, al_put(CmpM, D0, [Nop, A0, [var, Yv]]), Srng]),
                                                 Gsubst,
                                                 Valtbl,
                                                 NoTcP,
-                                                KeepAcc,
-                                                SubChg
+                                                al_cons(Nins_2, case al_truthy(Chg) of
+                                                    true -> Acc;
+                                                    false -> xa_air_opt_gvn_prefix(Insts, 0, I, nil)
+                                                end),
+                                                true
                                             );
-                                            false -> xa_air_opt_l_dp_insts(
-                                                Insts,
-                                                al_wrap((I + 1)),
-                                                N,
-                                                al_vec([Lsubst, Ubnd, Zext32, Add1, PtrM0, AddM0, CmpM, Srng1]),
-                                                Gsubst,
-                                                Valtbl,
-                                                NoTcP,
-                                                KeepAcc,
-                                                SubChg
-                                            )
+                                            false -> case al_truthy(I64Cmp) of
+                                                true -> xa_air_opt_l_dp_insts(
+                                                    Insts,
+                                                    al_wrap((I + 1)),
+                                                    N,
+                                                    al_vec([Lsubst, Ubnd, Zext32, Add1, PtrM0, AddM0, al_put(CmpM, D0, [Op, A0, A1]), Srng]),
+                                                    Gsubst,
+                                                    Valtbl,
+                                                    NoTcP,
+                                                    KeepAcc,
+                                                    SubChg
+                                                );
+                                                false -> St1 = case ((PtrM0 =:= PtrM) andalso (AddM0 =:= AddM) andalso (Srng1 =:= Srng)) of
+                                                    true -> St;
+                                                    false -> al_vec([Lsubst, Ubnd, Zext32, Add1, PtrM0, AddM0, CmpM, Srng1])
+                                                end,
+                                                xa_air_opt_l_dp_insts(Insts, al_wrap((I + 1)), N, St1, Gsubst, Valtbl, NoTcP, KeepAcc, SubChg)
+                                            end
                                         end
                                     end
-                                end
+                                end;
+                                false -> St1_1 = case ((PtrM0 =:= PtrM) andalso (AddM0 =:= AddM) andalso (Srng1 =:= Srng)) of
+                                    true -> St;
+                                    false -> al_vec([Lsubst, Ubnd, Zext32, Add1, PtrM0, AddM0, CmpM, Srng1])
+                                end,
+                                xa_air_opt_l_dp_insts(Insts, al_wrap((I + 1)), N, St1_1, Gsubst, Valtbl, NoTcP, KeepAcc, SubChg)
                             end
                         end
                     end
@@ -5997,12 +6022,16 @@ xa_air_opt_l_dp_rpo(Rpo, Cfg, InM, ExitM, Gsubst, Edits, CfgChg) ->
             )
     end.
 
-%% AIR-L dominating predicated value propagation, signed/unsigned interval folding, `ge/lt (add y 1)`
-%% simplification, and pure `l.ptr.add` / `l.add` / `l.sub` CSE. Returns `fn` unchanged when nothing rewrites.
+%% AIR-L dominating predicated value propagation, signed/unsigned interval folding, and pure CSE (`-O2`/`no-tc`/`noguard`).
 xa_air_opt_l_dom_prop_fn(Fn) ->
+    Attrs = xa_air_fn_attrs(Fn),
     Blocks = xa_air_fn_blocks(Fn),
     Nb = al_len(Blocks),
-    case (Nb =:= 0) of
+    case ((Nb =:= 0) orelse
+        ((Nb =:= 1) andalso (al_len(xa_air_blk_insts(al_at(Blocks, 0))) < 2)) orelse
+        (not (al_truthy(xa_air_v_has_attr_p(Attrs, "loop-opt")) orelse
+            al_truthy(xa_air_v_has_attr_p(Attrs, "no-tc")) orelse
+            al_truthy(xa_air_v_has_attr_p(Attrs, "noguard"))))) of
         true -> Fn;
         false ->
             Blkidx = xa_air_fn_blkidx(Fn),
@@ -6020,7 +6049,7 @@ xa_air_opt_l_dom_prop_fn(Fn) ->
             Idom = al_nth(2, Pri),
             RpoPos = xa_air_opt_build_rpo_num(Rpo, 0, #{}),
             PredCnt = xa_air_opt_l_dp_pred_counts(Blocks, 0, Nb, Blkidx, #{}),
-            NoTcP = xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "no-tc"),
+            NoTcP = xa_air_v_has_attr_p(Attrs, "no-tc"),
             NogcNotcP = case al_truthy(NoTcP) of true -> xa_air_opt_l_dp_fn_nogc_p(Blocks, 0, Nb); false -> nil end,
             Cfg = al_vec([Blocks, Blkidx, PredCnt, PredsM, Idom, Valtbl, RpoPos, HasHnd, NoTcP, NogcNotcP]),
             Res = xa_air_opt_l_dp_rpo(Rpo, Cfg, #{}, #{}, #{}, #{}, nil),

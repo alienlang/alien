@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 229 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 232 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_bw_cx/1, xa_air_opt_bw_blk/2, xa_air_opt_bw_rid/2, xa_air_opt_bw_cold_p/2, xa_air_opt_bw_lk/2, xa_air_opt_bw_lin/4, xa_air_opt_bw_tag0_fw_p/2, xa_air_opt_bw_nonptr_p/2, xa_air_opt_bw_vec_p/3, xa_air_opt_bw_unref/3, xa_air_opt_bw_imm_is_p/2, xa_air_opt_bw_subtag_test_p/3, xa_air_opt_bw_kind_dom_p/4, xa_air_opt_bw_lset_p/1, xa_air_opt_bw_lroot/4, xa_air_opt_bw_peel/3, xa_air_opt_bw_plroot/4, xa_air_opt_bw_peel_all/3, xa_air_opt_bw_pidx/3, xa_air_opt_bw_in_args/5, xa_air_opt_bw_edge_args/4, xa_air_opt_bw_any_nil_p/1, xa_air_opt_bw_lroot_all/5, xa_air_opt_bw_count/3, xa_air_opt_bw_bound/3, xa_air_opt_bw_form/3, xa_air_opt_bw_site/2, xa_air_opt_bw_key/1, xa_air_opt_bw_skey/1, xa_air_opt_bw_kpart/1, xa_air_opt_bw_kroot/1, xa_air_opt_bw_cold_preds_p/3, xa_air_opt_bw_jump_to/2, xa_air_opt_bw_bare_p/2, xa_air_opt_bw_join/5, xa_air_opt_bw_next/3, xa_air_opt_bw_spine/6, xa_air_opt_bw_sites/3, xa_air_opt_bw_avail_p/3, xa_air_opt_bw_root_avail_p/3, xa_air_opt_bw_elig_p/3, xa_air_opt_bw_groups/5, xa_air_opt_bw_group_list/3, xa_air_opt_bw_top/2, xa_air_opt_bw_hconds/3, xa_air_opt_bw_smap/3, xa_air_opt_bw_members/2, xa_air_opt_bw_sconds/5, xa_air_opt_bw_conds/3, xa_air_opt_bw_gain/3, xa_air_opt_bw_pick/4, xa_air_opt_bw_foreign_sign_p/2, xa_air_opt_bw_range_fact/1, xa_air_opt_bw_rok/2, xa_air_opt_bw_rng/3, xa_air_opt_bw_bits_rng/2, xa_air_opt_bw_rng2/5, xa_air_opt_bw_nonneg_p/4, xa_air_opt_bw_succs/2, xa_air_opt_bw_walk/7, xa_air_opt_bw_preds_in_p/2, xa_air_opt_bw_absorb/5, xa_air_opt_bw_plain_insts_p/2, xa_air_opt_bw_cold_only_p/1, xa_air_opt_bw_region_ok_p/2, xa_air_opt_bw_idoms_clear_p/4, xa_air_opt_bw_after/7, xa_air_opt_bw_defs/3, xa_air_opt_bw_put_names/2, xa_air_opt_bw_def_insts/3, xa_air_opt_bw_op_uses/3, xa_air_opt_bw_ops_uses/3, xa_air_opt_bw_fact_uses/3, xa_air_opt_bw_insts_uses/4, xa_air_opt_bw_blk_uses/2, xa_air_opt_bw_param_uses/3, xa_air_opt_bw_liveouts/8, xa_air_opt_bw_f64_crowded_p/4, xa_air_opt_bw_doms/3, xa_air_opt_bw_f64_in/4, xa_air_opt_bw_f64_insts/5, xa_air_opt_bw_f64_ops/4, xa_air_opt_bw_f64_op/4, xa_air_opt_bw_nf64/3, xa_air_opt_bw_add_new/4, xa_air_opt_bw_last/3, xa_air_opt_bw_gkey_in_p/2, xa_air_opt_bw_mem_set/3, xa_air_opt_bw_plan/2, xa_air_opt_bw_from/2, xa_air_opt_bw_try_ms/9, xa_air_opt_bw_head_group/2, xa_air_opt_bw_other_groups/3, xa_air_opt_bw_plan_region/7, xa_air_opt_bw_blk_names_of/3, xa_air_opt_bw_zcheck_blks/3, xa_air_opt_bw_zuses_ok/3, xa_air_opt_bw_ninsts/3, xa_air_opt_bw_mems_in_p/3, xa_air_opt_bw_find/4, xa_air_opt_bw_pfx_free_p/2, xa_air_opt_bw_pick_pfx/3, xa_air_opt_bw_ren_op/3, xa_air_opt_bw_ren_ops/4, xa_air_opt_bw_ren_facts/3, xa_air_opt_bw_ren_defs/3, xa_air_opt_bw_ren_insts/5, xa_air_opt_bw_ren_targs/6, xa_air_opt_bw_ren_term/5, xa_air_opt_bw_g_add/4, xa_air_opt_bw_g_bound/5, xa_air_opt_bw_g_insts/4, xa_air_opt_bw_g_blocks/8, xa_air_opt_bw_clone_blk/6, xa_air_opt_bw_cold_blk/3, xa_air_opt_bw_out_blk/2, xa_air_opt_bw_ren_maps/5, xa_air_opt_bw_pfx_vars/3, xa_air_opt_bw_merge_facts/4, xa_air_opt_bw_merge_params/6, xa_air_opt_bw_var_ops/3, xa_air_opt_bw_hot_set/5, xa_air_opt_bw_clones/9, xa_air_opt_bw_rev_onto/2, xa_air_opt_bw_assemble/13, xa_air_opt_bw_blk_names/2, xa_air_opt_bw_apply/5, xa_air_opt_bw_put_strs/2, xa_air_opt_bw_rounds/6, xa_air_opt_bw_tidy/1, xa_air_opt_bw_ult_def_p/3, xa_air_opt_bw_has_checks_p/3, xa_air_opt_bw_fn/1, xa_air_opt_bw_st_rb/3, xa_air_opt_bw_st_rd/7, xa_air_opt_bw_st_hd/1, xa_air_opt_bw_st_src/0, xa_air_opt_bw_st_src2/0, xa_air_opt_bw_st_fhd/2, xa_air_opt_bw_st_src3/0, xa_air_opt_bw_st_lanes/2, xa_air_opt_bw_st_units/0, xa_air_opt_bw_st_hot/3, xa_air_opt_bw_st_hot_blks/4, xa_air_opt_bw_st_mod/1, xa_air_opt_bw_st_fns/2, xa_air_opt_bw_selftest/0, xa_air_opt_l_unroll_scan_fn/1, xa_air_opt_su_selftest/0, xa_air_opt_kd_attr_true_p/2, xa_air_opt_kd_fn_seeded/2, xa_air_opt_kd_fn/1, xa_air_opt_l_mul_k_shape/1, xa_air_opt_l_match_mul_k/7, xa_air_opt_l_sr_mul_k/21, xa_air_opt_lh_loop_safe_p/2, xa_air_opt_l_hoist_imm64_fn/1]).
+-export([xa_air_opt_bw_cx/1, xa_air_opt_bw_blk/2, xa_air_opt_bw_rid/2, xa_air_opt_bw_cold_p/2, xa_air_opt_bw_lk/2, xa_air_opt_bw_lin/4, xa_air_opt_bw_tag0_fw_p/2, xa_air_opt_bw_nonptr_p/2, xa_air_opt_bw_vec_p/3, xa_air_opt_bw_unref/3, xa_air_opt_bw_imm_is_p/2, xa_air_opt_bw_subtag_test_p/3, xa_air_opt_bw_kind_dom_p/4, xa_air_opt_bw_lset_p/1, xa_air_opt_bw_lroot/4, xa_air_opt_bw_peel/3, xa_air_opt_bw_plroot/4, xa_air_opt_bw_peel_all/3, xa_air_opt_bw_pidx/3, xa_air_opt_bw_in_args/5, xa_air_opt_bw_edge_args/4, xa_air_opt_bw_any_nil_p/1, xa_air_opt_bw_lroot_all/5, xa_air_opt_bw_str_p/2, xa_air_opt_bw_str_count/2, xa_air_opt_bw_count/3, xa_air_opt_bw_bound/3, xa_air_opt_bw_form/3, xa_air_opt_bw_site/2, xa_air_opt_bw_key/1, xa_air_opt_bw_skey/1, xa_air_opt_bw_kpart/1, xa_air_opt_bw_kroot/1, xa_air_opt_bw_cold_preds_p/3, xa_air_opt_bw_jump_to/2, xa_air_opt_bw_bare_p/2, xa_air_opt_bw_join/5, xa_air_opt_bw_next/3, xa_air_opt_bw_spine/6, xa_air_opt_bw_sites/3, xa_air_opt_bw_avail_p/3, xa_air_opt_bw_root_avail_p/3, xa_air_opt_bw_elig_p/3, xa_air_opt_bw_groups/5, xa_air_opt_bw_group_list/3, xa_air_opt_bw_top/2, xa_air_opt_bw_hconds/3, xa_air_opt_bw_smap/3, xa_air_opt_bw_members/2, xa_air_opt_bw_sconds/5, xa_air_opt_bw_conds/3, xa_air_opt_bw_gain/3, xa_air_opt_bw_pick/4, xa_air_opt_bw_foreign_sign_p/2, xa_air_opt_bw_range_fact/1, xa_air_opt_bw_rok/2, xa_air_opt_bw_rng/3, xa_air_opt_bw_bits_rng/2, xa_air_opt_bw_rng2/5, xa_air_opt_bw_nonneg_p/4, xa_air_opt_bw_succs/2, xa_air_opt_bw_walk/7, xa_air_opt_bw_preds_in_p/2, xa_air_opt_bw_absorb/5, xa_air_opt_bw_plain_insts_p/2, xa_air_opt_bw_cold_only_p/1, xa_air_opt_bw_region_ok_p/2, xa_air_opt_bw_idoms_clear_p/4, xa_air_opt_bw_after/7, xa_air_opt_bw_defs/3, xa_air_opt_bw_put_names/2, xa_air_opt_bw_def_insts/3, xa_air_opt_bw_op_uses/3, xa_air_opt_bw_ops_uses/3, xa_air_opt_bw_fact_uses/3, xa_air_opt_bw_insts_uses/4, xa_air_opt_bw_blk_uses/2, xa_air_opt_bw_param_uses/3, xa_air_opt_bw_liveouts/8, xa_air_opt_bw_f64_crowded_p/4, xa_air_opt_bw_doms/3, xa_air_opt_bw_f64_in/4, xa_air_opt_bw_f64_insts/5, xa_air_opt_bw_f64_ops/4, xa_air_opt_bw_f64_op/4, xa_air_opt_bw_nf64/3, xa_air_opt_bw_add_new/4, xa_air_opt_bw_last/3, xa_air_opt_bw_gkey_in_p/2, xa_air_opt_bw_mem_set/3, xa_air_opt_bw_plan/2, xa_air_opt_bw_from/2, xa_air_opt_bw_try_ms/9, xa_air_opt_bw_head_group/2, xa_air_opt_bw_other_groups/3, xa_air_opt_bw_plan_region/7, xa_air_opt_bw_blk_names_of/3, xa_air_opt_bw_zcheck_blks/3, xa_air_opt_bw_zuses_ok/3, xa_air_opt_bw_ninsts/3, xa_air_opt_bw_mems_in_p/3, xa_air_opt_bw_find/4, xa_air_opt_bw_pfx_free_p/2, xa_air_opt_bw_pick_pfx/3, xa_air_opt_bw_ren_op/3, xa_air_opt_bw_ren_ops/4, xa_air_opt_bw_ren_facts/3, xa_air_opt_bw_ren_defs/3, xa_air_opt_bw_ren_insts/5, xa_air_opt_bw_ren_targs/6, xa_air_opt_bw_ren_term/5, xa_air_opt_bw_g_add/4, xa_air_opt_bw_g_bound/5, xa_air_opt_bw_g_insts/4, xa_air_opt_bw_g_blocks/8, xa_air_opt_bw_clone_blk/6, xa_air_opt_bw_cold_blk/3, xa_air_opt_bw_out_blk/2, xa_air_opt_bw_ren_maps/5, xa_air_opt_bw_pfx_vars/3, xa_air_opt_bw_merge_facts/4, xa_air_opt_bw_merge_params/6, xa_air_opt_bw_var_ops/3, xa_air_opt_bw_hot_set/5, xa_air_opt_bw_clones/9, xa_air_opt_bw_rev_onto/2, xa_air_opt_bw_assemble/13, xa_air_opt_bw_blk_names/2, xa_air_opt_bw_apply/5, xa_air_opt_bw_put_strs/2, xa_air_opt_bw_rounds/6, xa_air_opt_bw_tidy/1, xa_air_opt_bw_ult_def_p/3, xa_air_opt_bw_has_checks_p/3, xa_air_opt_bw_fn/1, xa_air_opt_bw_st_rb/3, xa_air_opt_bw_st_rd/7, xa_air_opt_bw_st_hd/1, xa_air_opt_bw_st_src/0, xa_air_opt_bw_st_src2/0, xa_air_opt_bw_st_fhd/2, xa_air_opt_bw_st_src3/0, xa_air_opt_bw_st_lanes/2, xa_air_opt_bw_st_units/0, xa_air_opt_bw_st_hot/3, xa_air_opt_bw_st_hot_blks/4, xa_air_opt_bw_st_mod/1, xa_air_opt_bw_st_fns/2, xa_air_opt_bw_selftest/0, xa_air_opt_l_unroll_scan_fn/1, xa_air_opt_su_selftest/0, xa_air_opt_kd_attr_true_p/2, xa_air_opt_kd_fn_seeded/2, xa_air_opt_kd_fn/1, xa_air_opt_l_mul_k_shape/1, xa_air_opt_l_match_mul_k/7, xa_air_opt_l_sr_mul_k/21, xa_air_opt_lh_loop_safe_p/2, xa_air_opt_l_hoist_imm64_fn/1]).
 
 %% Function context #(blocks blkidx valtbl preds rpo idom nil rpo-num) in the layout of xa-air-opt-loop-fcx, so the
 %% loop pass's definition and immediate helpers apply to it.
@@ -430,6 +430,29 @@ xa_air_opt_bw_lroot_all(Ns, Cx, D, Stk, R) ->
             end
     end.
 
+%% True when the facts of SSA value `vn` prove an immutable string, whose byte length at +6 never changes.
+xa_air_opt_bw_str_p(Vn, Cx) ->
+    xa_air_opt_licm_str_kind_p(xa_air_opt_licm_facts_of(Vn, al_at(Cx, 2))).
+
+%% Length root (xa-air-opt-bw-lroot) of S when operand `n` is `(l.load (type i64) S (i 6))` and that root is a string
+%% proven by its facts (xa-air-opt-bw-str-p), so `n` is its byte length; else nil.
+xa_air_opt_bw_str_count(N, Cx) ->
+    As = xa_air_opt_loop_def_args(N, Cx),
+    Vr = case ((xa_air_opt_loop_def_op(N, Cx) =:= "l.load") andalso
+        (xa_list_len(As) =:= 3) andalso
+        al_pairp(al_nth(0, As)) andalso
+        (al_car(al_nth(0, As)) =:= 'imm-type') andalso
+        (al_str(al_nth(1, al_nth(0, As))) =:= "i64") andalso
+        al_truthy(xa_air_opt_licm_var_p(al_nth(1, As))) andalso
+        (xa_air_opt_loop_imm(al_nth(2, As)) =:= 6)) of
+        true -> xa_air_opt_bw_lroot(al_nth(1, al_nth(1, As)), Cx, 0, nil);
+        false -> nil
+    end,
+    case (is_list(Vr) andalso al_truthy(xa_air_opt_bw_str_p(Vr, Cx))) of
+        true -> Vr;
+        false -> nil
+    end.
+
 %% Length root (xa-air-opt-bw-lroot) of V when operand `n` is `(l.load (type i64) V (i 3))` and that root is a vector
 %% proven at block `b` (xa-air-opt-bw-vec-p), so `n` is its element count; else nil.
 % -spec xa_air_opt_bw_count(any(), integer(), any()) -> any().
@@ -450,8 +473,8 @@ xa_air_opt_bw_count(N, B, Cx) ->
         false -> nil
     end.
 
-%% `(V . lk)` of bound operand `n` of a check in block `b`: lk 'r for the element count of V, 't for that count
-%% shifted left by 3 (the bound of an 8-byte lane's tagged index). Nil for any other bound.
+%% `(V . lk)` of bound operand `n` of a check in block `b`: lk 'r/'rs for the raw length of a vector/string, 't/'ts for
+%% that count shifted left by 3 (the bound of a tagged index). Nil for any other bound.
 % -spec xa_air_opt_bw_bound(any(), integer(), any()) -> any().
 xa_air_opt_bw_bound(N, B, Cx) ->
     As = xa_air_opt_loop_def_args(N, Cx),
@@ -460,25 +483,36 @@ xa_air_opt_bw_bound(N, B, Cx) ->
         (xa_air_opt_loop_imm(al_nth(1, As)) =:= 3)) of
         true ->
             V = xa_air_opt_bw_count(al_nth(0, As), B, Cx),
-            case (V =:= nil orelse V =:= []) of
-                true -> nil;
-                false -> al_cons(V, true)
+            case (not (V =:= nil orelse V =:= [])) of
+                true -> al_cons(V, true);
+                false ->
+                    Sv = xa_air_opt_bw_str_count(al_nth(0, As), Cx),
+                    case (Sv =:= nil orelse Sv =:= []) of
+                        true -> nil;
+                        false -> al_cons(Sv, ts)
+                    end
             end;
         false ->
             V_1 = xa_air_opt_bw_count(N, B, Cx),
-            case (V_1 =:= nil orelse V_1 =:= []) of
-                true -> nil;
-                false -> al_cons(V_1, r)
+            case (not (V_1 =:= nil orelse V_1 =:= [])) of
+                true -> al_cons(V_1, r);
+                false ->
+                    Sv_1 = xa_air_opt_bw_str_count(N, Cx),
+                    case (Sv_1 =:= nil orelse Sv_1 =:= []) of
+                        true -> nil;
+                        false -> al_cons(Sv_1, rs)
+                    end
             end
     end.
 
-%% `(form root k)` of the index `a` of a check against a bound of shape `lk`: 't a tagged root + k (for 't bounds), 's
-%% an untagged `(l.sar root+k 3)`, 'p a raw root + k, 'c a constant k in [0, 2^31). Nil otherwise.
+%% `(form root k)` of the index `a` of a check against a bound of shape `lk`: 't a tagged root + k (for 't/'ts bounds),
+%% 's an untagged `(l.sar root+k 3)` (including `(l.add (l.sar W 3) d)` -> `root + (k + 8*d)` for |d| <= 131071),
+%% 'p a raw root + k, 'c a constant k in [0, 2^31). Nil otherwise.
 xa_air_opt_bw_form(A, Lk, Cx) ->
     L = xa_air_opt_bw_lin(A, Cx, 0, 0),
     case (L =:= nil orelse L =:= []) of
         true -> nil;
-        false -> case (Lk =:= true) of
+        false -> case ((Lk =:= true) orelse (Lk =:= ts)) of
             true -> case al_null(al_car(L)) of
                 true -> nil;
                 false -> [true, al_car(L), al_cdr(L)]
@@ -489,15 +523,21 @@ xa_air_opt_bw_form(A, Lk, Cx) ->
                     false -> nil
                 end;
                 false -> R = [var, al_car(L)],
+                D = al_cdr(L),
                 As = xa_air_opt_loop_def_args(R, Cx),
-                W = case ((al_cdr(L) =:= 0) andalso
+                W = case (is_number(D) andalso
+                    (D >= -131071) andalso
+                    (D =< 131071) andalso
                     (xa_air_opt_loop_def_op(R, Cx) =:= "l.sar") andalso
                     (xa_list_len(As) =:= 2) andalso
                     (xa_air_opt_loop_imm(al_nth(1, As)) =:= 3)) of
-                    true -> xa_air_opt_bw_lin(al_nth(0, As), Cx, 0, 0);
+                    true -> xa_air_opt_bw_lin(al_nth(0, As), Cx, al_wrap((D * 8)), 0);
                     false -> nil
                 end,
-                case ((not (W =:= nil orelse W =:= [])) andalso (not al_null(al_car(W)))) of
+                case ((not (W =:= nil orelse W =:= [])) andalso
+                    (not al_null(al_car(W))) andalso
+                    (al_cdr(W) >= -1048576) andalso
+                    (al_cdr(W) =< 1048576)) of
                     true -> [s, al_car(W), al_cdr(W)];
                     false -> [p, al_car(L), al_cdr(L)]
                 end
@@ -781,7 +821,7 @@ xa_air_opt_bw_root_avail_p(R, H, Cx) ->
     ).
 
 %% True when a guard at the end of head block `h` can evaluate member site `s`: its root is available there (or it
-%% has none), and so is its bound, or else its vector, proven a vector there too, whose count the guard then reads.
+%% has none), and so is its bound, or else its vector/string, proven there too, whose count the guard then reads.
 % -spec xa_air_opt_bw_elig_p(any(), integer(), any()) -> any().
 xa_air_opt_bw_elig_p(S, H, Cx) ->
     case (al_null(al_nth(7, S)) orelse al_truthy(xa_air_opt_bw_root_avail_p(al_nth(7, S), H, Cx))) of
@@ -791,7 +831,10 @@ xa_air_opt_bw_elig_p(S, H, Cx) ->
                 _ ->
                     case al_truthy(xa_air_opt_bw_avail_p(al_nth(4, S), H, Cx)) of
                         true ->
-                            xa_air_opt_bw_vec_p(al_nth(4, S), H, Cx);
+                            case ((al_nth(5, S) =:= rs) orelse (al_nth(5, S) =:= ts)) of
+                                true -> xa_air_opt_bw_str_p(al_nth(4, S), Cx);
+                                false -> xa_air_opt_bw_vec_p(al_nth(4, S), H, Cx)
+                            end;
                         false -> nil
                     end
             end;
@@ -2031,21 +2074,26 @@ xa_air_opt_bw_g_add(Root, K, Gname, Acc) ->
     end.
 
 %% `(insts . operand)` of site `s`'s bound at head `h`: its own bound when available there, else the count word of its
-%% vector (shifted left by 3 for a 't bound) emitted as `gname` and `gname`s.
+%% vector (+3) or string (+6) (shifted left by 3 for a 't/'ts bound) emitted as `gname` and `gname`s.
 % -spec xa_air_opt_bw_g_bound(any(), integer(), any(), any(), any()) -> any().
 xa_air_opt_bw_g_bound(S, H, Cx, Gname, Acc) ->
     case al_truthy(xa_air_opt_bw_avail_p(al_nth(9, S), H, Cx)) of
         true -> [Acc | [var, al_nth(9, S)]];
         false ->
+            Lk = al_nth(5, S),
+            Off = case ((Lk =:= rs) orelse (Lk =:= ts)) of
+                true -> 6;
+                false -> 3
+            end,
             Ld = xa_air_mk_inst(
                 [[Gname, "i64"]],
                 "l.load",
-                [['imm-type', "i64"], [var, al_nth(4, S)], ['imm-i', 3]],
+                [['imm-type', "i64"], [var, al_nth(4, S)], ['imm-i', Off]],
                 nil,
                 nil,
                 nil
             ),
-            case (al_nth(5, S) =:= true) of
+            case ((Lk =:= true) orelse (Lk =:= ts)) of
                 true -> [[xa_air_mk_inst([[(Gname ++ "s"), "i64"]], "l.shl", [[var, Gname], ['imm-i', 3]], nil, nil, nil) | al_cons(Ld, Acc)] | [var, (Gname ++ "s")]];
                 false -> [al_cons(Ld, Acc) | [var, Gname]]
             end
@@ -3769,11 +3817,38 @@ xa_air_opt_su_no_abn_insts_p(Insts, I, N) ->
             end
     end.
 
+%% O(nb) zero-alloc precheck: true iff some non-entry block matches the minimal `xa-air-opt-su-match` header shape
+%% (1 plain `i64` param, 1 instruction, `loop-header` attr, `br` terminator). Avoids `blks-pri` on 99% of functions.
+% local
+% -spec xa_air_opt_su_has_cand_p(list(), integer(), integer()) -> any().
+xa_air_opt_su_has_cand_p(Blocks, B, Nb) ->
+    case (B >= Nb) of
+        true -> nil;
+        false ->
+            Blk = al_at(Blocks, B),
+            Ps = xa_air_blk_params(Blk),
+            case ((is_list(Ps) andalso Ps =/= []) andalso
+                al_null(al_cdr(Ps)) andalso
+                (al_len(xa_air_blk_insts(Blk)) =:= 1) andalso
+                al_truthy(xa_air_opt_tags_has_p(xa_air_blk_attrs(Blk), "loop-header")) andalso
+                al_truthy(begin
+                    Ty = xa_air_v_param_type(al_car(Ps)),
+                    (case is_list(Ty) of
+                    true -> Ty;
+                    false -> al_str(Ty)
+                end =:= "i64")
+                end)) of
+                true -> true;
+                false -> xa_air_opt_su_has_cand_p(Blocks, al_wrap((B + 1)), Nb)
+            end
+    end.
+
 %% Unrolls small counted early-exit scan loops (2x or 4x with exact tail) in AIR-L function `fn`.
 xa_air_opt_l_unroll_scan_fn(Fn) ->
     Blocks = xa_air_fn_blocks(Fn),
     Nb = al_len(Blocks),
     case ((Nb < 5) orelse
+        (not al_truthy(xa_air_opt_su_has_cand_p(Blocks, 1, Nb))) orelse
         al_truthy(xa_air_opt_has_handler_p(Blocks, 0, Nb)) orelse
         (not al_truthy(xa_air_opt_su_no_abn_blks_p(Blocks, 0, Nb)))) of
         true -> Fn;

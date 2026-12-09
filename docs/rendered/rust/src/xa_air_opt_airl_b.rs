@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 208 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 205 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3208,141 +3208,6 @@ pub fn xa_air_opt_l_sc_compact_loop(blocks: Val, b: Val, nb: Val, rpo_num: Val, 
     }
 }
 
-/// Recognizes a plain scalar instruction whose only destination is the requested SSA name.
-// local
-fn xa_air_opt_l_guard_def_p(ins: Val, name: Val, op: Val, ty: Val) -> Val {
-    let ds = xa_air_inst_dsts(ins);
-    (
-        pairp(ds) &&
-        (
-            tail(ds).is_none() &&
-            (
-                (xa_air_v_dst_name(head(ds)) == name) &&
-                (
-                    (xa_air_v_dst_type(head(ds)) == ty) &&
-                    (
-                        (xa_air_inst_op(ins) == op) &&
-                        (xa_air_inst_facts(ins).is_none() && xa_air_inst_attrs(ins).is_none())
-                    )
-                )
-            )
-        )
-    )
-}
-
-/// Visits a nil-first list loop as pair-first instead. Only the two pure tag-test instructions move;
-/// an exact nil test still distinguishes the normal loop exit from the original improper-list error.
-// local
-fn xa_air_opt_l_pair_first(blocks: Val, blkidx: Val, in_cnt: Val, valtbl: Val) -> Val {
-    let p = al_at(blocks, 0);
-    let pi = xa_air_blk_insts(p);
-    let pn = pi.len();
-    let pt = xa_air_blk_term(p);
-    if ((pn >= 2) &&
-        (xa_air_term_op(pt) == "br") &&
-        xa_air_term_attrs(pt).is_none() &&
-        al_truthy(&(xa_air_opt_tags_has_p(xa_air_blk_attrs(p), "loop-header")))) {
-        let pa = xa_air_term_args(pt);
-        let nil_test = al_at(pi, al_wrap((pn - 1)));
-        let n = if (al_eq(xa_air_v_op_tag(head(pa)), sym("var")) &&
-                al_truthy(&(xa_air_opt_l_guard_def_p(nil_test, xa_air_v_op_arg1(head(pa)), "l.eq", "b1")))) {
-            xa_air_opt_l_kgf_var_imm(xa_air_inst_args(nil_test))
-        } else {
-            None
-        };
-        let second = nth(2, pa);
-        let sid = if (pairp(n) && (tail(n) == 7) && xa_air_v_op_arg2(second).is_none()) {
-            blkidx.get(xa_air_v_op_arg1(second))
-        } else {
-            None
-        };
-        if ((!sid.is_none()) && (sid > 0) && (in_cnt.get(sid) == 1)) {
-            let s = al_at(blocks, sid);
-            let si = xa_air_blk_insts(s);
-            let st = xa_air_blk_term(s);
-            if (((si.len() == 2) || (si.len() == 3)) &&
-                xa_air_blk_params(s).is_none() &&
-                xa_air_blk_attrs(s).is_none() &&
-                (xa_air_term_op(st) == "br") &&
-                xa_air_term_attrs(st).is_none()) {
-                xa_air_opt_l_pair_first_rewrite(p, pi, pn, pa, n, s, si, st, blocks, blkidx, valtbl, nil_test)
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-}
-
-/// Hoist `word & 7 == 1` past `word == 7`, moving the original nil comparison
-/// only when its old terminator is the sole user.
-// local
-fn xa_air_opt_l_pair_first_rewrite(p: Val, pi: Val, pn: Val, pa: Val, n: Val, s: Val, si: Val, st: Val, blocks: Val, blkidx: Val, valtbl: Val, nil_test: Val) -> Val {
-    let sn = si.len();
-    let ma = al_at(si, al_wrap((sn - 2)));
-    let te = al_at(si, al_wrap((sn - 1)));
-    let sa = xa_air_term_args(st);
-    let m = xa_air_opt_l_kgf_var_imm(xa_air_inst_args(ma));
-    let c = xa_air_opt_l_kgf_var_imm(xa_air_inst_args(te));
-    let err = nth(2, sa);
-    let err_id = blkidx.get(xa_air_v_op_arg1(err));
-    if (pairp(m) &&
-        (tail(m) == 7) &&
-        pairp(c) &&
-        (tail(c) == 1) &&
-        al_truthy(&(if (sn == 2) {
-            (head(m) == head(n))
-        } else {
-            {
-                let v = al_at(si, 0);
-                let pv = al_at(pi, al_wrap((pn - 2)));
-                if al_truthy(&(xa_air_opt_l_guard_def_p(v, head(m), "l.val.bits", "i64"))) {
-                    if al_truthy(&(xa_air_opt_l_guard_def_p(pv, head(n), "l.val.bits", "i64"))) {
-                        (xa_air_inst_args(v) == xa_air_inst_args(pv))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
-        })) &&
-        (xa_air_v_val_type(head(n), valtbl) == "i64") &&
-        al_truthy(&(xa_air_opt_l_guard_def_p(ma, head(c), "l.and", "i64"))) &&
-        al_eq(xa_air_v_op_tag(head(sa)), sym("var")) &&
-        al_truthy(&(xa_air_opt_l_guard_def_p(te, xa_air_v_op_arg1(head(sa)), "l.eq", "b1"))) &&
-        (!err_id.is_none()) &&
-        (err_id > 0) &&
-        al_truthy(&({
-            let b = al_at(blocks, err_id);
-            (
-                (xa_air_blk_insts(b).len() == 0) &&
-                (
-                    (xa_air_term_op(xa_air_blk_term(b)) == "trap") &&
-                    (xa_air_term_args(xa_air_blk_term(b)) == vec![vec![sym("imm-sym"), "pair"]])
-                )
-            )
-        })) &&
-        al_truthy(&({
-            let name = xa_air_v_op_arg1(head(pa));
-            ((xa_air_opt_l_fd_count_want(blocks, 0, blocks.len(), map_put(HashMap::new(), name, true), HashMap::new())).get(name) == 1)
-        }))) {
-        let src = xa_air_term_src(st);
-        let si1 = vec![nil_test];
-        let pi1 = xa_air_list_to_vec(reverse(xa_air_opt_vec_to_rev_list(si, 0, sn, xa_air_opt_vec_to_rev_list(pi, 0, al_wrap((pn - 1)), None))));
-        let pt1 = xa_air_mk_term("br", vec![head(sa), nth(1, sa), nth(2, pa)], src, None);
-        let st1 = xa_air_mk_term("br", vec![head(pa), nth(1, pa), err], src, None);
-        let p1 = xa_air_mk_blk(0, xa_air_blk_name(p), xa_air_blk_params(p), pi1, pt1, xa_air_blk_attrs(p));
-        let s1 = xa_air_mk_blk(xa_air_blk_id(s), xa_air_blk_name(s), None, si1, st1, vec!["cold"]);
-        map_put(map_put(HashMap::new(), 0, p1), xa_air_blk_id(s), s1)
-    } else {
-        None
-    }
-}
-
 /// Runs AIR-L trivial/loop-invariant block-parameter elimination, single-predecessor jump block merging,
 /// and unreachable-block compaction; returns (blocks blkidx changed rpo-pair).
 pub fn xa_air_opt_l_simp_cfg_core(blocks: Val, orig_blocks: Val, blkidx: Val, valtbl: Val, rr_opt: Val, has_hnd: Val, has_hcase: Val) -> Val {
@@ -4343,7 +4208,7 @@ pub fn xa_air_opt_l_kind_guard_fold(fn_: Val) -> Val {
 /// in-place FBIP updates (xa-air-opt-pwf-fn, final CFG); W13-C first drops stale peer facts (xa-air-wproof-peer-drop)
 /// and last revalidates (or demotes) `wproof` sites on the result.
 pub fn xa_air_opt_l_fn(fn0: Val) -> Val {
-    let f0 = xa_air_opt_l_fminmax_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_l_fn_core(xa_air_wproof_peer_drop(fn0)))));
+    let f0 = xa_air_opt_l_fminmax_fn(xa_air_opt_l_str_bypass_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_l_fn_core(xa_air_wproof_peer_drop(fn0))))));
     let f1 = xa_air_opt_licm_fn(f0);
     let caps1 = xa_air_fn_caps(f1);
     let f2 = if ((!(al_eq(f1, f0))) &&

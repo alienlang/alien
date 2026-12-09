@@ -869,7 +869,7 @@ fun xaAirOptLicmCandOp(ins: Any?, dsts: Any?, dty: Any?, op: Any?, cx: Any?, sel
     val cls = xaAirOptLicmOpClass(op)
     val args = xaAirInstArgs(ins)
     val sbP = (!(cx[5] != null) && cls == "tc-load" && xaAirOptLicmSandboxTcP(op, args) != null)
-    val vlP = ((prefixOk != null || !(cx[11] != null)) &&
+    val vlP = (!(cx[11] != null) &&
         op == "l.load" &&
         dty == "i64" &&
         xaAirOptLicmVecLenArgsP(args, cx[3]) != null)

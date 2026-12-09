@@ -748,7 +748,7 @@ def xa_air_opt_licm_cand_op(ins, dsts, dty, op, cx, sel, prefix_ok):
             if al_equal(op, "l.load")
             else None
         )
-        if al_truthy((prefix_ok if al_truthy(prefix_ok) else al_bool((not al_truthy(cx[11])))))
+        if (not al_truthy(cx[11]))
         else None
     )
     if ((cls is None) or
