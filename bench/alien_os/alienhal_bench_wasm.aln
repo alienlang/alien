@@ -1,0 +1,44 @@
+;;; bench/alien_os/alienhal_bench_wasm.aln -- Wasm32 -O2 benchmark harness for AlienOS HW-HAL
+;;; policy roots (Root 5 os-dev-dma-map-allowed-core, Root 14 os-time-cert-ok, Root 24 os-ej-blank-cert).
+;;; Build: build/alien --target wasm32-web --lib -O2 --wasm-compact --wasm-strip --lib-dir lib
+;;;          --file bench/alien_os/alienhal_bench_wasm.aln --out-obj /tmp/alienhal_bench.wasm
+
+(import os_dev_access :as da)
+
+;; Loop helper executing n Root 5 (os-dev-dma-map-allowed-core) checks with varying page-aligned IOVA.
+(def- root5-loop ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((iova (fx+ 65536 (fxshl (fxand i 255) 12)))
+           (ok (da/os-dev-dma-map-allowed-core
+                 1 1 7 7 40 40 1 1 1 1 1 1 1000 0 0 3 7 12
+                 65536 4194304 iova 4096 3 0 40 40 0 63 0 1)))
+      (root5-loop (fx+ i 1) n (if ok (fx+ acc 1) acc)))))
+
+;; Export 1: Root 5 (os-dev-dma-map-allowed-core) Wasm32 microbenchmark (n iterations).
+(def bench-root5 ((n i64)) -> i64
+  (root5-loop 0 n 0))
+
+;; Loop helper executing n Root 14 (os-time-cert-ok) checks with varying timestamp interval.
+(def- root14-loop ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((lo (fx+ 1750000000000 i))
+           (ok (da/os-time-cert-ok 3 lo (fx+ lo 1000) 1700000000000 1800000000000 2)))
+      (root14-loop (fx+ i 1) n (if ok (fx+ acc 1) acc)))))
+
+;; Export 2: Root 14 (os-time-cert-ok) Wasm32 microbenchmark (n iterations).
+(def bench-root14 ((n i64)) -> i64
+  (root14-loop 0 n 0))
+
+;; Loop helper executing n Root 24 (os-ej-blank-cert) checks with varying unit index.
+(def- root24-loop ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((ok (da/os-ej-blank-cert 1 1 0 (fxand i 63) 0 64)))
+      (root24-loop (fx+ i 1) n (if ok (fx+ acc 1) acc)))))
+
+;; Export 3: Root 24 (os-ej-blank-cert) Wasm32 microbenchmark (n iterations).
+(def bench-root24 ((n i64)) -> i64
+  (root24-loop 0 n 0))
+
+(export-c "bench_root5" bench-root5 ((n i64)) -> i64)
+(export-c "bench_root14" bench-root14 ((n i64)) -> i64)
+(export-c "bench_root24" bench-root24 ((n i64)) -> i64)

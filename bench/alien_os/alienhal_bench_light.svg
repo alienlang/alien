@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 496" width="390" font-family="ui-sans-serif,system-ui,-apple-system,sans-serif">
+  <rect width="386" height="496" rx="12" fill="#ffffff" stroke="#d0d7de"/>
+  <rect x="10" y="10" width="366" height="476" rx="8" fill="#f6f8fa"/>
+  <text x="20" y="36" fill="#1f2328" font-size="16.5" font-weight="700">AlienOS HW-HAL (x86-64 p50)</text>
+  <text x="20" y="56" fill="#57606a" font-size="13">Native -O2 &amp; S2 leaf vs C11 -O3 - T3-Wasm 451 KiB gz</text>
+  <text x="20" y="86" fill="#1f2328" font-size="14.5" font-weight="600">Root 5: DMA Map Policy Check</text>
+  <text x="20" y="106" fill="#0969da" font-size="14.5" font-weight="600">Alien: 45.45 ns</text>
+  <text x="366" y="106" text-anchor="end" fill="#57606a" font-size="14.5">C11 -O3: 8.79 ns</text>
+  <rect x="20" y="112" width="346" height="9" rx="4" fill="#eaeef2"/>
+  <rect x="20" y="112" width="346" height="9" rx="4" fill="#0969da"/>
+  <rect x="20" y="125" width="346" height="9" rx="4" fill="#eaeef2"/>
+  <rect x="20" y="125" width="66" height="9" rx="4" fill="#8c959f"/>
+  <text x="20" y="152" fill="#1f2328" font-size="14.5" font-weight="600">Root 14: Time Cert Policy Check</text>
+  <text x="20" y="172" fill="#0969da" font-size="14.5" font-weight="600">Alien: 3.21 ns</text>
+  <text x="366" y="172" text-anchor="end" fill="#57606a" font-size="14.5">C11 -O3: 2.16 ns</text>
+  <rect x="20" y="178" width="346" height="9" rx="4" fill="#eaeef2"/>
+  <rect x="20" y="178" width="346" height="9" rx="4" fill="#0969da"/>
+  <rect x="20" y="191" width="346" height="9" rx="4" fill="#eaeef2"/>
+  <rect x="20" y="191" width="232" height="9" rx="4" fill="#8c959f"/>
+  <text x="20" y="218" fill="#1f2328" font-size="14.5" font-weight="600">TimePage Seqlock (S2 Leaf)</text>
+  <text x="20" y="238" fill="#0969da" font-size="14.5" font-weight="600">Alien: 7.48 ns</text>
+  <text x="366" y="238" text-anchor="end" fill="#57606a" font-size="14.5">C11 -O3: 1.34 ns</text>
+  <rect x="20" y="244" width="346" height="9" rx="4" fill="#eaeef2"/>
+  <rect x="20" y="244" width="346" height="9" rx="4" fill="#0969da"/>
+  <rect x="20" y="257" width="346" height="9" rx="4" fill="#eaeef2"/>
+  <rect x="20" y="257" width="61" height="9" rx="4" fill="#8c959f"/>
+  <text x="20" y="284" fill="#1f2328" font-size="14.5" font-weight="600">NVMe 4 KiB QD1 CPU Path</text>
+  <text x="20" y="304" fill="#0969da" font-size="14.5" font-weight="600">Alien: 351.99 ns</text>
+  <text x="366" y="304" text-anchor="end" fill="#57606a" font-size="14.5">C11 -O3: 10.64 ns</text>
+  <rect x="20" y="310" width="346" height="9" rx="4" fill="#eaeef2"/>
+  <rect x="20" y="310" width="346" height="9" rx="4" fill="#0969da"/>
+  <rect x="20" y="323" width="346" height="9" rx="4" fill="#eaeef2"/>
+  <rect x="20" y="323" width="10" height="9" rx="4" fill="#8c959f"/>
+  <text x="20" y="350" fill="#1f2328" font-size="14.5" font-weight="600">FDT 64 KiB DTB Parse</text>
+  <text x="20" y="370" fill="#0969da" font-size="14.5" font-weight="600">Alien: 400.50 us</text>
+  <text x="366" y="370" text-anchor="end" fill="#57606a" font-size="14.5">C11 -O3: 11.06 us</text>
+  <rect x="20" y="376" width="346" height="9" rx="4" fill="#eaeef2"/>
+  <rect x="20" y="376" width="346" height="9" rx="4" fill="#0969da"/>
+  <rect x="20" y="389" width="346" height="9" rx="4" fill="#eaeef2"/>
+  <rect x="20" y="389" width="9" height="9" rx="4" fill="#8c959f"/>
+  <text x="20" y="416" fill="#1f2328" font-size="14.5" font-weight="600">ACPI Server Table Set Walk</text>
+  <text x="20" y="436" fill="#0969da" font-size="14.5" font-weight="600">Alien: 1.22 us</text>
+  <text x="366" y="436" text-anchor="end" fill="#57606a" font-size="14.5">C11 -O3: 0.03 us</text>
+  <rect x="20" y="442" width="346" height="9" rx="4" fill="#eaeef2"/>
+  <rect x="20" y="442" width="346" height="9" rx="4" fill="#0969da"/>
+  <rect x="20" y="455" width="346" height="9" rx="4" fill="#eaeef2"/>
+  <rect x="20" y="455" width="8" height="9" rx="4" fill="#8c959f"/>
+</svg>
