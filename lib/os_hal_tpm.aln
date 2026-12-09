@@ -2,12 +2,13 @@
 ;;;
 ;;; Pure (--caps none) state machines for TCG PC Client PTP TPM 2.0 transports at locality 0
 ;;; (docs/ALIEN-OS-HW-HAL-DESIGN.md Section 5.5 and 7.1):
-;;;   1. TIS (FIFO) transport transducer with locality request/grant, commandReady, burstCount,
-;;;      Expect checks, tpmGo, stsValid/dataAvail polling, header/body reads, and locality release.
-;;;   2. CRB transport transducer with pinned MMIO/board-map extent validation, locality request/grant,
-;;;      cmdReady, command buffer write, CRB_CTRL_START, response bounds validation, and goIdle.
-;;;   3. TPM2_GetCapability(TPM_PT_STARTUP_CLEAR) phEnable == 0 verifier and frozen register table.
-;;; Imports result, os_hal_leaf, and os_hal_types only; zero anonymous lambdas.
+;;;   1. TIS (FIFO) transport transducer with bounded locality request/grant, commandReady,
+;;;      burstCount, per-burst stsValid/Expect checks, tpmGo, dataAvail polling, and locality release.
+;;;   2. CRB transport transducer with pinned MMIO/board-map extent validation, bounded locality
+;;;      request/grant, cmdReady, CRB_CTRL_START, bounded cancel-and-quiesce on timeout/fault,
+;;;      response bounds validation, and acknowledged goIdle + locality relinquish.
+;;;   3. Strict TPM2_GetCapability(TPM_PT_STARTUP_CLEAR) phEnable == 0 verifier and register table.
+;;; Imports result and os_hal_types only; zero anonymous lambdas.
 
 (module os_hal_tpm
   (export
@@ -28,14 +29,15 @@
     CRB-REQ-CMD-READY CRB-REQ-GO-IDLE CRB-STS-ERROR CRB-STS-IDLE CRB-START-BIT
     ;; TPM 2.0 header/property constants and helpers
     TPM-ST-NO-SESSIONS TPM-ST-SESSIONS TPM-CC-GET-CAPABILITY TPM-CAP-TPM-PROPERTIES TPM-PT-STARTUP-CLEAR
-    tpm-rsp-parse-hdr tpm-cmd-get-startup-clear tpm-startup-clear-phenable-zero-p
-    ;; CRB extent bounds and pinning
+    tpm-rsp-parse-hdr tpm-cmd-get-startup-clear tpm-startup-clear-phenable-zero-p tpm-tis-benign-cmd-p
+    ;; CRB extent bounds and pinning (CrbExtents constructor is private to tpm-crb-pin-extents)
     CrbBoardBounds make-crbboardbounds crbboardbounds-p crbboardbounds-win-base crbboardbounds-win-len
     crbboardbounds-pin-cmd-lo crbboardbounds-pin-cmd-hi crbboardbounds-pin-rsp-lo crbboardbounds-pin-rsp-hi
-    CrbExtents make-crbextents crbextents-p crbextents-win-base crbextents-win-len
+    CrbExtents crbextents-p crbextents-win-base crbextents-win-len
     crbextents-cmd-addr crbextents-cmd-size crbextents-rsp-addr crbextents-rsp-size
     crbextents-cmd-off crbextents-rsp-off
-    tpm-crb-pin-extents tpm-crb-extents-in-window-p tpm-crb-probe-begin tpm-crb-probe-step
+    tpm-crb-pin-extents tpm-crb-extents-in-window-p tpm-crb-extents-match-bounds-p
+    tpm-crb-probe-begin tpm-crb-probe-step
     ;; Separate TIS and CRB transducers and TIS FIFO drain transducer
     tpm-tis-begin tpm-tis-step tpm-tis-drain-begin tpm-tis-drain-step
     tpm-crb-begin tpm-crb-step
@@ -45,7 +47,6 @@
     tpm-reg-table)
 
   (import result :as res)
-  (import os_hal_leaf :as lf)
   (import os_hal_types :as ht)
 
   ;; ---------------------------------------------------------------------------
@@ -185,7 +186,7 @@
   (def TPM-PT-STARTUP-CLEAR () -> i64 261)
 
   ;; ---------------------------------------------------------------------------
-  ;; 2. Byte Helpers and TPM 2.0 Header / Startup-Clear Parsing
+  ;; 2. Byte Helpers, Bounded Poll Helper, and Startup-Clear Verification
   ;; ---------------------------------------------------------------------------
 
   ;; Read unsigned 16-bit big-endian integer from b at off.
@@ -210,6 +211,35 @@
             (bytes-byte (fxand (fxshr v 8) 255))
             (bytes-byte (fxand v 255)))))
 
+  ;; Final transducer step with cleanup ops and outcome out.
+  (def- fin-ops ((st ht/DrvState) (ops (list ht/BusOp)) (out ht/DevOutcome)) -> ht/DrvStep
+    (ht/make-drvstep st ops t out))
+
+  ;; Compute bounded poll delay quantum (1..DELAY-US-MAX) for total budget tot and remaining rem.
+  (def- poll-step-us ((tot i64) (rem i64)) -> i64
+    (let* ((q (fxshr tot 4))
+           (s
+             (cond
+               ((fx< q 1000) 1000)
+               ((fx> q (ht/DELAY-US-MAX)) (ht/DELAY-US-MAX))
+               (t q))))
+      (if (fx< rem s) rem s)))
+
+  ;; Re-poll register (off, width, tg) using cumulative elapsed-us at ws[ei] against budget-us.
+  ;; Issues strictly decreasing WaitEvent budgets and terminates DevErrIndeterminate on expiry.
+  (def- repoll-reg ((st ht/DrvState) (ei i64) (budget i64) (off i64) (width i64) (tg i64)
+                    (rel-ops (list ht/BusOp))) -> ht/DrvStep
+    (let* ((ws (ht/drvstate-words st)) (w (at ws 0)) (el (at ws ei)) (rem (fx- budget el)))
+      (if (fx<= rem 0)
+        (fin-ops st rel-ops (ht/DevErrIndeterminate "ERR_DEV_TIMEOUT" (ht/drvstate-phase st)))
+        (let* ((d (poll-step-us budget rem)) (nel (fx+ el d)) (nrem (fx- budget nel)))
+          (if (fx<= nrem 0)
+            (fin-ops st (cons (ht/DelayUs d) rel-ops)
+                     (ht/DevErrIndeterminate "ERR_DEV_TIMEOUT" (ht/drvstate-phase st)))
+            (ht/drv-continue
+              (ht/make-drvstate (ht/drvstate-phase st) (vec-set ws ei nel) (ht/drvstate-bytes st))
+              (list (ht/DelayUs d) (ht/MmioRd w off width tg) (ht/WaitEvent (ht/WAIT-POLL) nrem))))))))
+
   ;; Parse a 10-byte TPM 2.0 header into (vec hdr-kind param-size rc), or Err ERR_CORRUPT.
   (def tpm-rsp-parse-hdr ((rsp str)) -> (res/Result (vec i64) str)
     (if (fx< (len rsp) (TPM-HDR-BYTES))
@@ -221,6 +251,17 @@
           (res/Err "ERR_CORRUPT")
           (res/Ok (vec hk psz rc))))))
 
+  ;; True iff cmd is an approved non-session benign TPM 2.0 command (GetCapability, GetTestResult, TestParms).
+  (def tpm-tis-benign-cmd-p ((cmd str)) -> bool
+    (match (tpm-rsp-parse-hdr cmd)
+      ((res/Err _) nil)
+      ((res/Ok h)
+       (and (fx= (at h 0) (TPM-ST-NO-SESSIONS))
+            (fx= (at h 1) (len cmd))
+            (or (fx= (at h 2) (TPM-CC-GET-CAPABILITY))
+                (fx= (at h 2) 380)
+                (fx= (at h 2) 394))))))
+
   ;; Build the 22-byte TPM2_GetCapability(TPM_CAP_TPM_PROPERTIES, TPM_PT_STARTUP_CLEAR, 1) command.
   (def tpm-cmd-get-startup-clear () -> str
     (bytes-concat
@@ -231,29 +272,25 @@
             (u32-be (TPM-PT-STARTUP-CLEAR))
             (u32-be 1))))
 
-  ;; Scan count (property, value) 8-byte pairs starting at off for TPM_PT_STARTUP_CLEAR with phEnable == 0.
-  (def- scan-startup-clear ((rsp str) (off i64) (rem i64)) -> bool
-    (cond ((fx<= rem 0) nil)
-          ((fx> (fx+ off 8) (len rsp)) nil)
-          ((fx= (rd-u32-be rsp off) (TPM-PT-STARTUP-CLEAR))
-           (fx= (fxand (rd-u32-be rsp (fx+ off 4)) 1) 0))
-          (t (scan-startup-clear rsp (fx+ off 8) (fx- rem 1)))))
-
-  ;; Verify a TPM2_GetCapability(TPM_CAP_TPM_PROPERTIES, TPM_PT_STARTUP_CLEAR) response reports phEnable == 0.
-  ;; Rejects malformed headers, non-zero TPM return codes, wrong capability, truncated pairs, or phEnable != 0.
+  ;; Strictly verify a 27-byte TPM2_GetCapability(TPM_CAP_TPM_PROPERTIES, TPM_PT_STARTUP_CLEAR)
+  ;; response: tag == 0x8001, paramSize == 27, rc == 0, moreData in {0,1}, cap == 6, count == 1,
+  ;; property == TPM_PT_STARTUP_CLEAR, and phEnable (bit 0) == 0.
   (def tpm-startup-clear-phenable-zero-p ((rsp str)) -> bool
-    (match (tpm-rsp-parse-hdr rsp)
-      ((res/Err _) nil)
-      ((res/Ok h)
-       (let ((hk (at h 0)) (psz (at h 1)) (rc (at h 2)))
-         (if (or (not (fx= hk (TPM-ST-NO-SESSIONS))) (not (fx= rc 0))
-                 (not (fx= (len rsp) psz)) (fx< psz 27))
-           nil
-           (let ((more (byte rsp 10)) (cap (rd-u32-be rsp 11)) (cnt (rd-u32-be rsp 15)))
-             (if (or (fx> more 1) (not (fx= cap (TPM-CAP-TPM-PROPERTIES)))
-                     (fx< cnt 1) (fx> cnt 256) (fx> (fx+ 19 (fx* cnt 8)) psz))
-               nil
-               (scan-startup-clear rsp 19 cnt))))))))
+    (if (not (fx= (len rsp) 27))
+      nil
+      (match (tpm-rsp-parse-hdr rsp)
+        ((res/Err _) nil)
+        ((res/Ok h)
+         (let ((more (byte rsp 10)) (cap (rd-u32-be rsp 11)) (cnt (rd-u32-be rsp 15))
+               (prop (rd-u32-be rsp 19)) (val (rd-u32-be rsp 23)))
+           (and (fx= (at h 0) (TPM-ST-NO-SESSIONS))
+                (fx= (at h 1) 27)
+                (fx= (at h 2) 0)
+                (or (fx= more 0) (fx= more 1))
+                (fx= cap (TPM-CAP-TPM-PROPERTIES))
+                (fx= cnt 1)
+                (fx= prop (TPM-PT-STARTUP-CLEAR))
+                (fx= (fxand val 1) 0)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. CRB Extent Bounds and Pinning (Section 5.5)
@@ -314,8 +351,17 @@
            (fx= (crbextents-cmd-off e) (fx- (crbextents-cmd-addr e) map-base))
            (fx= (crbextents-rsp-off e) (fx- (crbextents-rsp-addr e) map-base)))))
 
+  ;; True iff pinned CRB extents e lie inside both [map-base, map-base + map-len) and board bounds b.
+  (def tpm-crb-extents-match-bounds-p ((e CrbExtents) (b CrbBoardBounds) (map-base i64) (map-len i64)) -> bool
+    (and (tpm-crb-extents-in-window-p e map-base map-len)
+         (fx= (crbboardbounds-win-base b) map-base)
+         (fx<= (crbboardbounds-win-len b) map-len)
+         (range-in-p (crbextents-cmd-addr e) (crbextents-cmd-size e)
+                     (crbboardbounds-pin-cmd-lo b) (crbboardbounds-pin-cmd-hi b))
+         (range-in-p (crbextents-rsp-addr e) (crbextents-rsp-size e)
+                     (crbboardbounds-pin-rsp-lo b) (crbboardbounds-pin-rsp-hi b))))
+
   ;; Begin a CRB extent-discovery transducer that reads CMD_SIZE, CMD_LADDR, CMD_HADDR, RSP_SIZE, RSP_ADDR.
-  ;; State words: (vec win wb wl pin-cmd-lo pin-cmd-hi pin-rsp-lo pin-rsp-hi cmd-sz cmd-lo cmd-hi rsp-sz).
   (def tpm-crb-probe-begin ((win i64) (b CrbBoardBounds)) -> ht/DrvState
     (ht/make-drvstate 1
       (vec win (crbboardbounds-win-base b) (crbboardbounds-win-len b)
@@ -324,17 +370,13 @@
            0 0 0 0)
       ""))
 
-  ;; Encode validated CrbExtents as 32 bytes (four u64 LE: cmd-off, cmd-size, rsp-off, rsp-size).
+  ;; Encode unsigned 64-bit little-endian integer as 8 bytes.
   (def- u64-le ((v i64)) -> str
     (bytes-concat
       (list (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))
             (bytes-byte (fxand (fxshr v 16) 255)) (bytes-byte (fxand (fxshr v 24) 255))
             (bytes-byte (fxand (fxshr v 32) 255)) (bytes-byte (fxand (fxshr v 40) 255))
             (bytes-byte (fxand (fxshr v 48) 255)) (bytes-byte (fxand (fxshr v 56) 255)))))
-
-  ;; Final transducer step with cleanup ops and outcome out.
-  (def- fin-ops ((st ht/DrvState) (ops (list ht/BusOp)) (out ht/DevOutcome)) -> ht/DrvStep
-    (ht/make-drvstep st ops t out))
 
   ;; Step the CRB extent-discovery transducer; completes with DevOk (DvBytes 32B) or DevErrClean/Indeterminate.
   (def tpm-crb-probe-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
@@ -387,13 +429,13 @@
       ((res/Ok h) (fx= (at h 1) (len cmd)))))
 
   ;; Begin a TIS (FIFO) locality 0 command/response exchange.
-  ;; words: (vec win max-rsp dur-ms cmd-len send-idx burst-rem rsp-expected hdr-rc).
+  ;; words: (vec win max-rsp dur-ms cmd-len send-idx burst-rem rsp-expected hdr-rc elapsed-us).
   (def tpm-tis-begin ((win i64) (cmd str) (max-rsp i64) (dur-ms i64)) -> ht/DrvState
     (if (or (fx< win 0) (fx> win 5) (not (cmd-buf-ok-p cmd))
             (fx< max-rsp (TPM-HDR-BYTES)) (fx> max-rsp (TPM-MAX-BUF-BYTES))
             (fx< dur-ms 1) (fx> dur-ms (TPM-DUR-LONG-MS)))
-      (ht/make-drvstate -1 (vec win max-rsp dur-ms 0 0 0 0 0) "")
-      (ht/make-drvstate 1 (vec win max-rsp dur-ms (len cmd) 0 0 0 0) cmd)))
+      (ht/make-drvstate -1 (vec win max-rsp dur-ms 0 0 0 0 0 0) "")
+      (ht/make-drvstate 1 (vec win max-rsp dur-ms (len cmd) 0 0 0 0 0) cmd)))
 
   ;; Release TIS locality 0 ops with readback.
   (def- tis-rel-ops ((w i64)) -> (list ht/BusOp)
@@ -407,52 +449,45 @@
       (tis-write-burst w cmd (fx+ idx 1) (fx- n 1)
                        (cons (ht/MmioWr w (TIS-DATA-FIFO-0) 1 (byte cmd idx) 0) acc))))
 
-  ;; Emit the next TIS send step given current burstCount bc and state words ws.
+  ;; Emit the next TIS body burst given verified burstCount bc; always checks stsValid+Expect after each burst.
   (def- tis-send-next ((st ht/DrvState) (bc i64)) -> ht/DrvStep
     (let* ((ws (ht/drvstate-words st)) (w (at ws 0)) (cmd (ht/drvstate-bytes st))
            (clen (at ws 3)) (idx (at ws 4)) (rem-before-last (fx- (fx- clen 1) idx)))
       (cond
         ((fx<= rem-before-last 0)
-         (ht/drv-continue (ht/make-drvstate 5 ws cmd)
+         (ht/drv-continue (ht/make-drvstate 5 (vec-set ws 8 0) cmd)
                           (list (ht/MmioRd w (TIS-STS-0) 4 5) (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-C-US)))))
         ((fx<= bc 0)
-         (ht/drv-continue (ht/make-drvstate 4 ws cmd)
-                          (list (ht/MmioRd w (TIS-STS-0) 4 4) (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-A-US)))))
+         (repoll-reg (ht/make-drvstate 4 ws cmd) 8 (TPM-TIMEOUT-A-US) (TIS-STS-0) 4 4 (tis-rel-ops w)))
         (t (let* ((n (if (fx< bc rem-before-last) bc rem-before-last))
                   (nidx (fx+ idx n))
                   (wops (tis-write-burst w cmd idx n nil))
                   (next-ph (if (fx>= nidx (fx- clen 1)) 5 4))
-                  (next-tg (if (fx= next-ph 5) 5 4))
-                  (next-to (if (fx= next-ph 5) (TPM-TIMEOUT-C-US) (TPM-TIMEOUT-A-US))))
-             (ht/drv-continue (ht/make-drvstate next-ph (vec-set ws 4 nidx) cmd)
+                  (next-tg (if (fx= next-ph 5) 5 4)))
+             (ht/drv-continue (ht/make-drvstate next-ph (vec-set (vec-set ws 4 nidx) 8 0) cmd)
                               (append wops (list (ht/MmioRd w (TIS-STS-0) 4 next-tg)
-                                                 (ht/WaitEvent (ht/WAIT-POLL) next-to)))))))))
+                                                 (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-C-US))))))))))
 
   ;; Handle TIS read-phase step after receiving one FIFO byte b.
   (def- tis-on-rx-byte ((st ht/DrvState) (b i64)) -> ht/DrvStep
-    (let* ((ws (ht/drvstate-words st))
-           (w (at ws 0))
-           (max-rsp (at ws 1))
-           (brem (fx- (at ws 5) 1))
-           (exp (at ws 6))
-           (buf (cat (ht/drvstate-bytes st) (bytes-byte (fxand b 255))))
-           (blen (len buf)))
+    (let* ((ws (ht/drvstate-words st)) (w (at ws 0)) (max-rsp (at ws 1))
+           (brem (fx- (at ws 5) 1)) (exp (at ws 6))
+           (buf (cat (ht/drvstate-bytes st) (bytes-byte (fxand b 255)))) (blen (len buf)))
       (cond
         ((fx< blen (TPM-HDR-BYTES))
          (if (fx> brem 0)
            (ht/drv-continue (ht/make-drvstate 8 (vec-set ws 5 brem) buf)
                             (list (ht/MmioRd w (TIS-DATA-FIFO-0) 1 8)))
-           (ht/drv-continue (ht/make-drvstate 7 (vec-set ws 5 0) buf)
+           (ht/drv-continue (ht/make-drvstate 7 (vec-set (vec-set ws 5 0) 8 0) buf)
                             (list (ht/MmioRd w (TIS-STS-0) 4 7) (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-A-US))))))
         ((fx= blen (TPM-HDR-BYTES))
          (match (tpm-rsp-parse-hdr buf)
            ((res/Err code) (fin-ops st (tis-rel-ops w) (ht/DevErrIndeterminate code 0)))
            ((res/Ok h)
-             (let ((psz (at h 1))
-                   (rc (at h 2)))
+             (let ((psz (at h 1)) (rc (at h 2)))
                (if (or (fx< psz (TPM-HDR-BYTES)) (fx> psz max-rsp))
                  (fin-ops st (tis-rel-ops w) (ht/DevErrIndeterminate "ERR_CORRUPT" psz))
-                 (let ((ws2 (vec-set (vec-set (vec-set ws 5 brem) 6 psz) 7 rc)))
+                 (let ((ws2 (vec-set (vec-set (vec-set (vec-set ws 5 brem) 6 psz) 7 rc) 8 0)))
                    (cond
                      ((fx= psz (TPM-HDR-BYTES))
                       (ht/drv-continue (ht/make-drvstate 9 ws2 buf)
@@ -461,86 +496,82 @@
                      ((fx> brem 0)
                       (ht/drv-continue (ht/make-drvstate 8 ws2 buf)
                                        (list (ht/MmioRd w (TIS-DATA-FIFO-0) 1 8))))
-                     (t
-                      (ht/drv-continue (ht/make-drvstate 7 ws2 buf)
-                                       (list (ht/MmioRd w (TIS-STS-0) 4 7)
-                                             (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-A-US))))))))))))
+                     (t (ht/drv-continue (ht/make-drvstate 7 ws2 buf)
+                                         (list (ht/MmioRd w (TIS-STS-0) 4 7)
+                                               (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-A-US))))))))))))
         ((fx< blen exp)
          (if (fx> brem 0)
            (ht/drv-continue (ht/make-drvstate 8 (vec-set ws 5 brem) buf)
                             (list (ht/MmioRd w (TIS-DATA-FIFO-0) 1 8)))
-           (ht/drv-continue (ht/make-drvstate 7 (vec-set ws 5 0) buf)
+           (ht/drv-continue (ht/make-drvstate 7 (vec-set (vec-set ws 5 0) 8 0) buf)
                             (list (ht/MmioRd w (TIS-STS-0) 4 7) (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-A-US))))))
-        (t (ht/drv-continue (ht/make-drvstate 9 (vec-set ws 5 brem) buf)
+        (t (ht/drv-continue (ht/make-drvstate 9 (vec-set (vec-set ws 5 brem) 8 0) buf)
                             (list (ht/MmioRd w (TIS-STS-0) 4 9)
                                   (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-C-US))))))))
+
+  ;; Handle TIS phase 4 (inter-burst stsValid + Expect + burstCount) and phase 5 (last-byte Expect + burstCount).
+  (def- tis-on-send-sts ((st ht/DrvState) (ph i64) (lo i64)) -> ht/DrvStep
+    (let* ((ws (ht/drvstate-words st)) (w (at ws 0)) (cmd (ht/drvstate-bytes st))
+           (bc (tis-burst-count lo)) (valid (not (fx= (fxand lo (TIS-STS-VALID)) 0)))
+           (expect (not (fx= (fxand lo (TIS-STS-EXPECT)) 0))))
+      (cond
+        ((not valid)
+         (repoll-reg st 8 (TPM-TIMEOUT-C-US) (TIS-STS-0) 4 ph (tis-rel-ops w)))
+        ((not expect)
+         (fin-ops st (tis-rel-ops w) (ht/DevErrIndeterminate "ERR_DEV_FAULT" ph)))
+        ((fx<= bc 0)
+         (repoll-reg st 8 (TPM-TIMEOUT-A-US) (TIS-STS-0) 4 ph (tis-rel-ops w)))
+        ((fx= ph 4) (tis-send-next st bc))
+        (t (let ((last-b (byte cmd (fx- (at ws 3) 1))))
+             (ht/drv-continue (ht/make-drvstate 6 (vec-set ws 8 0) "")
+                              (list (ht/MmioWr w (TIS-DATA-FIFO-0) 1 last-b 0)
+                                    (ht/MmioRd w (TIS-STS-0) 4 6)
+                                    (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-C-US)))))))))
 
   ;; Handle TIS EvRead event in phase ph with tag tg and value lo.
   (def- tis-on-read ((st ht/DrvState) (tg i64) (lo i64)) -> ht/DrvStep
     (let* ((ph (ht/drvstate-phase st)) (ws (ht/drvstate-words st)) (w (at ws 0))
-           (cmd (ht/drvstate-bytes st)) (dur-us (fx* (at ws 2) 1000)))
+           (dur-us (fx* (at ws 2) 1000)) (rel (tis-rel-ops w)))
       (cond
         ((and (fx= ph 2) (fx= tg 1))
          (if (fx= (fxand lo (fxor (TIS-ACC-VALID) (TIS-ACC-ACTIVE-LOC)))
                   (fxor (TIS-ACC-VALID) (TIS-ACC-ACTIVE-LOC)))
-           (ht/drv-continue (ht/drvstate-with-phase st 3)
+           (ht/drv-continue (ht/make-drvstate 3 (vec-set ws 8 0) (ht/drvstate-bytes st))
                             (list (ht/MmioWr w (TIS-STS-0) 4 (TIS-STS-CMD-READY) 0)
                                   (ht/MmioRd w (TIS-STS-0) 4 2)
                                   (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-B-US))))
-           (ht/drv-continue st (list (ht/MmioRd w (TIS-ACCESS-0) 1 1)
-                                     (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-A-US))))))
+           (repoll-reg st 8 (TPM-TIMEOUT-A-US) (TIS-ACCESS-0) 1 1 rel)))
         ((and (fx= ph 3) (fx= tg 2))
          (if (not (fx= (fxand lo (TIS-STS-CMD-READY)) 0))
-           (tis-send-next st (tis-burst-count lo))
-           (ht/drv-continue st (list (ht/MmioRd w (TIS-STS-0) 4 2)
-                                     (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-B-US))))))
-        ((and (fx= ph 4) (fx= tg 4))
-         (tis-send-next st (tis-burst-count lo)))
-        ((and (fx= ph 5) (fx= tg 5))
-         (cond
-           ((fx= (fxand lo (TIS-STS-VALID)) 0)
-            (ht/drv-continue st (list (ht/MmioRd w (TIS-STS-0) 4 5)
-                                      (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-C-US)))))
-           ((fx= (fxand lo (TIS-STS-EXPECT)) 0)
-            (fin-ops st (tis-rel-ops w) (ht/DevErrIndeterminate "ERR_DEV_FAULT" ph)))
-           (t (let ((last-b (byte cmd (fx- (at ws 3) 1))))
-                (ht/drv-continue (ht/make-drvstate 6 ws "")
-                                 (list (ht/MmioWr w (TIS-DATA-FIFO-0) 1 last-b 0)
-                                       (ht/MmioRd w (TIS-STS-0) 4 6)
-                                       (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-C-US))))))))
+           (tis-send-next (ht/make-drvstate 4 (vec-set ws 8 0) (ht/drvstate-bytes st)) (tis-burst-count lo))
+           (repoll-reg st 8 (TPM-TIMEOUT-B-US) (TIS-STS-0) 4 2 rel)))
+        ((and (or (fx= ph 4) (fx= ph 5)) (fx= tg ph))
+         (tis-on-send-sts st ph lo))
         ((and (fx= ph 6) (fx= tg 6))
          (cond
-           ((fx= (fxand lo (TIS-STS-VALID)) 0)
-            (ht/drv-continue st (list (ht/MmioRd w (TIS-STS-0) 4 6)
-                                      (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-C-US)))))
-           ((not (fx= (fxand lo (TIS-STS-EXPECT)) 0))
-            (fin-ops st (tis-rel-ops w) (ht/DevErrIndeterminate "ERR_DEV_FAULT" ph)))
-           (t (ht/drv-continue (ht/make-drvstate 7 ws "")
+           ((fx= (fxand lo (TIS-STS-VALID)) 0) (repoll-reg st 8 (TPM-TIMEOUT-C-US) (TIS-STS-0) 4 6 rel))
+           ((not (fx= (fxand lo (TIS-STS-EXPECT)) 0)) (fin-ops st rel (ht/DevErrIndeterminate "ERR_DEV_FAULT" ph)))
+           (t (ht/drv-continue (ht/make-drvstate 7 (vec-set ws 8 0) "")
                                (list (ht/MmioWr w (TIS-STS-0) 4 (TIS-STS-GO) 0)
                                      (ht/MmioRd w (TIS-STS-0) 4 7)
                                      (ht/WaitEvent (ht/WAIT-POLL) dur-us))))))
         ((and (fx= ph 7) (fx= tg 7))
-         (if (fx= (fxand lo (fxor (TIS-STS-VALID) (TIS-STS-DATA-AVAIL)))
-                  (fxor (TIS-STS-VALID) (TIS-STS-DATA-AVAIL)))
-           (let ((bc (tis-burst-count lo)))
-             (if (fx> bc 0)
-               (ht/drv-continue (ht/make-drvstate 8 (vec-set ws 5 bc) (ht/drvstate-bytes st))
-                                (list (ht/MmioRd w (TIS-DATA-FIFO-0) 1 8)))
-               (ht/drv-continue st (list (ht/MmioRd w (TIS-STS-0) 4 7)
-                                         (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-A-US))))))
-           (ht/drv-continue st (list (ht/MmioRd w (TIS-STS-0) 4 7)
-                                     (ht/WaitEvent (ht/WAIT-POLL) (if (fx= (len (ht/drvstate-bytes st)) 0) dur-us (TPM-TIMEOUT-A-US)))))))
-        ((and (fx= ph 8) (fx= tg 8))
-         (tis-on-rx-byte st lo))
+         (let ((bgt (if (fx= (len (ht/drvstate-bytes st)) 0) dur-us (TPM-TIMEOUT-A-US))))
+           (if (fx= (fxand lo (fxor (TIS-STS-VALID) (TIS-STS-DATA-AVAIL)))
+                    (fxor (TIS-STS-VALID) (TIS-STS-DATA-AVAIL)))
+             (let ((bc (tis-burst-count lo)))
+               (if (fx> bc 0)
+                 (ht/drv-continue (ht/make-drvstate 8 (vec-set (vec-set ws 5 bc) 8 0) (ht/drvstate-bytes st))
+                                  (list (ht/MmioRd w (TIS-DATA-FIFO-0) 1 8)))
+                 (repoll-reg st 8 (TPM-TIMEOUT-A-US) (TIS-STS-0) 4 7 rel)))
+             (repoll-reg st 8 bgt (TIS-STS-0) 4 7 rel))))
+        ((and (fx= ph 8) (fx= tg 8)) (tis-on-rx-byte st lo))
         ((and (fx= ph 9) (fx= tg 9))
          (cond
-           ((fx= (fxand lo (TIS-STS-VALID)) 0)
-            (ht/drv-continue st (list (ht/MmioRd w (TIS-STS-0) 4 9)
-                                      (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-C-US)))))
-           ((not (fx= (fxand lo (TIS-STS-DATA-AVAIL)) 0))
-            (fin-ops st (tis-rel-ops w) (ht/DevErrIndeterminate "ERR_DEV_FAULT" ph)))
-           (t (fin-ops st (tis-rel-ops w) (ht/DevOk (ht/DvBytes (ht/drvstate-bytes st)) (at ws 7))))))
-        (t (fin-ops st (tis-rel-ops w) (ht/DevErrIndeterminate "ERR_STATE" ph))))))
+           ((fx= (fxand lo (TIS-STS-VALID)) 0) (repoll-reg st 8 (TPM-TIMEOUT-C-US) (TIS-STS-0) 4 9 rel))
+           ((not (fx= (fxand lo (TIS-STS-DATA-AVAIL)) 0)) (fin-ops st rel (ht/DevErrIndeterminate "ERR_DEV_FAULT" ph)))
+           (t (fin-ops st rel (ht/DevOk (ht/DvBytes (ht/drvstate-bytes st)) (at ws 7))))))
+        (t (fin-ops st rel (ht/DevErrIndeterminate "ERR_STATE" ph))))))
 
   ;; Step the TIS (FIFO) locality 0 transport transducer.
   (def tpm-tis-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
@@ -550,7 +581,7 @@
         (match ev
           ((ht/EvStart)
            (if (fx= ph 1)
-             (ht/drv-continue (ht/drvstate-with-phase st 2)
+             (ht/drv-continue (ht/make-drvstate 2 (vec-set ws 8 0) (ht/drvstate-bytes st))
                               (list (ht/MmioWr w (TIS-ACCESS-0) 1 (TIS-ACC-REQ-USE) 0)
                                     (ht/MmioRd w (TIS-ACCESS-0) 1 1)
                                     (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-A-US))))
@@ -560,22 +591,22 @@
           ((ht/EvFault c) (fin-ops st (tis-rel-ops w) (ht/DevErrIndeterminate "ERR_DEV_FAULT" c)))
           (_ (fin-ops st (tis-rel-ops w) (ht/DevErrIndeterminate "ERR_STATE" ph)))))))
 
-  ;; Begin a TIS FIFO drain transducer: drains any residual bytes until stsValid && !dataAvail.
-  ;; words: (vec win max-drain drained).
+  ;; Begin a TIS FIFO drain transducer: drains residual bytes until stsValid && !dataAvail.
+  ;; words: (vec win max-drain drained elapsed-us).
   (def tpm-tis-drain-begin ((win i64) (max-drain i64)) -> ht/DrvState
     (if (or (fx< win 0) (fx> win 5) (fx< max-drain 1) (fx> max-drain (TPM-MAX-BUF-BYTES)))
-      (ht/make-drvstate -1 (vec win 0 0) "")
-      (ht/make-drvstate 1 (vec win max-drain 0) "")))
+      (ht/make-drvstate -1 (vec win 0 0 0) "")
+      (ht/make-drvstate 1 (vec win max-drain 0 0) "")))
 
-  ;; Step the TIS FIFO drain transducer; completes DevOk (DvInt drained) once stsValid && !dataAvail.
+  ;; Step the TIS FIFO drain transducer; checks burstCount > 0 before FIFO reads and releases locality.
   (def tpm-tis-drain-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
-    (let* ((ph (ht/drvstate-phase st)) (ws (ht/drvstate-words st)) (w (at ws 0)))
+    (let* ((ph (ht/drvstate-phase st)) (ws (ht/drvstate-words st)) (w (at ws 0)) (rel (tis-rel-ops w)))
       (if (fx< ph 0)
         (ht/drv-finish st (ht/DevErrClean "ERR_ARG" 0))
         (match ev
           ((ht/EvStart)
            (if (fx= ph 1)
-             (ht/drv-continue (ht/drvstate-with-phase st 2)
+             (ht/drv-continue (ht/make-drvstate 2 (vec-set ws 3 0) "")
                               (list (ht/MmioWr w (TIS-ACCESS-0) 1 (TIS-ACC-REQ-USE) 0)
                                     (ht/MmioRd w (TIS-ACCESS-0) 1 20)
                                     (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-A-US))))
@@ -585,37 +616,33 @@
              ((and (fx= ph 2) (fx= tg 20))
               (if (fx= (fxand lo (fxor (TIS-ACC-VALID) (TIS-ACC-ACTIVE-LOC)))
                        (fxor (TIS-ACC-VALID) (TIS-ACC-ACTIVE-LOC)))
-                (ht/drv-continue (ht/drvstate-with-phase st 3)
+                (ht/drv-continue (ht/make-drvstate 3 (vec-set ws 3 0) "")
                                  (list (ht/MmioRd w (TIS-STS-0) 4 21)
                                        (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-C-US))))
-                (ht/drv-continue st (list (ht/MmioRd w (TIS-ACCESS-0) 1 20)
-                                          (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-A-US))))))
+                (repoll-reg st 3 (TPM-TIMEOUT-A-US) (TIS-ACCESS-0) 1 20 rel)))
              ((and (fx= ph 3) (fx= tg 21))
               (cond
-                ((fx= (fxand lo (TIS-STS-VALID)) 0)
-                 (ht/drv-continue st (list (ht/MmioRd w (TIS-STS-0) 4 21)
-                                           (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-C-US)))))
-                ((fx= (fxand lo (TIS-STS-DATA-AVAIL)) 0)
-                 (ht/drv-finish st (ht/DevOk (ht/DvInt (at ws 2)) 0)))
-                ((fx>= (at ws 2) (at ws 1))
-                 (fin-ops st (tis-rel-ops w) (ht/DevErrIndeterminate "ERR_DEV_FAULT" (at ws 2))))
-                (t (ht/drv-continue (ht/make-drvstate 4 ws "")
+                ((fx= (fxand lo (TIS-STS-VALID)) 0) (repoll-reg st 3 (TPM-TIMEOUT-C-US) (TIS-STS-0) 4 21 rel))
+                ((fx= (fxand lo (TIS-STS-DATA-AVAIL)) 0) (fin-ops st rel (ht/DevOk (ht/DvInt (at ws 2)) 0)))
+                ((fx>= (at ws 2) (at ws 1)) (fin-ops st rel (ht/DevErrIndeterminate "ERR_DEV_FAULT" (at ws 2))))
+                ((fx<= (tis-burst-count lo) 0) (repoll-reg st 3 (TPM-TIMEOUT-A-US) (TIS-STS-0) 4 21 rel))
+                (t (ht/drv-continue (ht/make-drvstate 4 (vec-set ws 3 0) "")
                                     (list (ht/MmioRd w (TIS-DATA-FIFO-0) 1 22))))))
              ((and (fx= ph 4) (fx= tg 22))
-              (ht/drv-continue (ht/make-drvstate 3 (vec-set ws 2 (fx+ (at ws 2) 1)) "")
+              (ht/drv-continue (ht/make-drvstate 3 (vec-set (vec-set ws 2 (fx+ (at ws 2) 1)) 3 0) "")
                                (list (ht/MmioRd w (TIS-STS-0) 4 21)
                                      (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-C-US)))))
-             (t (fin-ops st (tis-rel-ops w) (ht/DevErrIndeterminate "ERR_STATE" ph)))))
-          ((ht/EvTimeout _) (fin-ops st (tis-rel-ops w) (ht/DevErrIndeterminate "ERR_DEV_TIMEOUT" ph)))
-          ((ht/EvFault c) (fin-ops st (tis-rel-ops w) (ht/DevErrIndeterminate "ERR_DEV_FAULT" c)))
-          (_ (fin-ops st (tis-rel-ops w) (ht/DevErrIndeterminate "ERR_STATE" ph)))))))
+             (t (fin-ops st rel (ht/DevErrIndeterminate "ERR_STATE" ph)))))
+          ((ht/EvTimeout _) (fin-ops st rel (ht/DevErrIndeterminate "ERR_DEV_TIMEOUT" ph)))
+          ((ht/EvFault c) (fin-ops st rel (ht/DevErrIndeterminate "ERR_DEV_FAULT" c)))
+          (_ (fin-ops st rel (ht/DevErrIndeterminate "ERR_STATE" ph)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. CRB Transport State Machine (Locality 0)
   ;; ---------------------------------------------------------------------------
 
   ;; Begin a CRB locality 0 command/response exchange over pinned extents ex.
-  ;; words: (vec win cmd-off cmd-size rsp-off rsp-size max-rsp dur-ms rsp-expected read-idx hdr-rc).
+  ;; words: (vec win cmd-off cmd-size rsp-off rsp-size max-rsp dur-ms rsp-expected read-idx hdr-rc elapsed err-kind).
   (def tpm-crb-begin ((win i64) (ex CrbExtents) (cmd str) (max-rsp i64) (dur-ms i64)) -> ht/DrvState
     (if (or (fx< win 0) (fx> win 5)
             (not (tpm-crb-extents-in-window-p ex (crbextents-win-base ex) (crbextents-win-len ex)))
@@ -623,19 +650,44 @@
             (fx> (len cmd) (crbextents-cmd-size ex))
             (fx< max-rsp (TPM-HDR-BYTES)) (fx> max-rsp (crbextents-rsp-size ex))
             (fx< dur-ms 1) (fx> dur-ms (TPM-DUR-LONG-MS)))
-      (ht/make-drvstate -1 (vec win 0 0 0 0 0 0 0 0 0) "")
+      (ht/make-drvstate -1 (vec win 0 0 0 0 0 0 0 0 0 0 0) "")
       (ht/make-drvstate 1
         (vec win (crbextents-cmd-off ex) (crbextents-cmd-size ex)
              (crbextents-rsp-off ex) (crbextents-rsp-size ex)
-             max-rsp dur-ms 0 0 0)
+             max-rsp dur-ms 0 0 0 0 0)
         cmd)))
 
-  ;; CRB goIdle + relinquish locality 0 ops with readback.
+  ;; CRB best-effort goIdle + relinquish locality 0 ops with readback (used only on terminal abort).
   (def- crb-idle-ops ((w i64)) -> (list ht/BusOp)
     (list (ht/MmioWr w (CRB-CTRL-REQ) 4 (CRB-REQ-GO-IDLE) 0)
-          (ht/MmioRd w (CRB-CTRL-REQ) 4 98)
+          (ht/MmioRd w (CRB-CTRL-STS) 4 98)
           (ht/MmioWr w (CRB-LOC-CTRL) 4 (CRB-LOC-RELINQUISH) 0)
           (ht/MmioRd w (CRB-LOC-STATE) 4 99)))
+
+  ;; Transition CRB transducer into phase 9 (acknowledged goIdle) with err-kind ek.
+  (def- crb-enter-idle ((st ht/DrvState) (ek i64) (buf str)) -> ht/DrvStep
+    (let* ((ws (ht/drvstate-words st)) (w (at ws 0))
+           (ws2 (vec-set (vec-set ws 10 0) 11 ek)))
+      (ht/drv-continue (ht/make-drvstate 9 ws2 buf)
+                       (list (ht/MmioWr w (CRB-CTRL-REQ) 4 (CRB-REQ-GO-IDLE) 0)
+                             (ht/MmioRd w (CRB-CTRL-STS) 4 39)
+                             (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-C-US))))))
+
+  ;; Transition CRB transducer into phase 8 (bounded CRB_CTRL_CANCEL) with err-kind ek.
+  (def- crb-enter-cancel ((st ht/DrvState) (ek i64)) -> ht/DrvStep
+    (let* ((ws (ht/drvstate-words st)) (w (at ws 0))
+           (ws2 (vec-set (vec-set ws 10 0) 11 ek)))
+      (ht/drv-continue (ht/make-drvstate 8 ws2 "")
+                       (list (ht/MmioWr w (CRB-CTRL-CANCEL) 4 1 0)
+                             (ht/MmioRd w (CRB-CTRL-START) 4 38)
+                             (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-B-US))))))
+
+  ;; Map CRB err-kind (1..4) to final DevErrIndeterminate outcome.
+  (def- crb-err-outcome ((ek i64) (ph i64)) -> ht/DevOutcome
+    (cond ((fx= ek 1) (ht/DevErrIndeterminate "ERR_DEV_TIMEOUT" ph))
+          ((fx= ek 2) (ht/DevErrIndeterminate "ERR_DEV_FAULT" ph))
+          ((fx= ek 3) (ht/DevErrIndeterminate "ERR_CORRUPT" ph))
+          (t (ht/DevErrIndeterminate "ERR_STATE" ph))))
 
   ;; Emit byte writes for cmd into CRB command buffer starting at base-off.
   (def- crb-write-cmd ((w i64) (base-off i64) (cmd str) (i i64) (acc (list ht/BusOp))) -> (list ht/BusOp)
@@ -654,20 +706,48 @@
                           (list (ht/MmioRd w (fx+ roff ridx) 1 36))))
         ((fx= ridx (TPM-HDR-BYTES))
          (match (tpm-rsp-parse-hdr buf)
-           ((res/Err code) (fin-ops st (crb-idle-ops w) (ht/DevErrIndeterminate code 0)))
+           ((res/Err _) (crb-enter-idle st 3 ""))
            ((res/Ok h)
             (let ((psz (at h 1)) (rc (at h 2)))
               (if (or (fx< psz (TPM-HDR-BYTES)) (fx> psz max-rsp) (fx> psz rsz))
-                (fin-ops st (crb-idle-ops w) (ht/DevErrIndeterminate "ERR_CORRUPT" psz))
+                (crb-enter-idle st 3 "")
                 (let ((ws2 (vec-set (vec-set (vec-set ws 7 psz) 8 ridx) 9 rc)))
                   (if (fx= psz (TPM-HDR-BYTES))
-                    (fin-ops st (crb-idle-ops w) (ht/DevOk (ht/DvBytes buf) rc))
+                    (crb-enter-idle (ht/make-drvstate 7 ws2 buf) 0 buf)
                     (ht/drv-continue (ht/make-drvstate 7 ws2 buf)
                                      (list (ht/MmioRd w (fx+ roff ridx) 1 37))))))))))
         ((fx< ridx exp)
          (ht/drv-continue (ht/make-drvstate 7 (vec-set ws 8 ridx) buf)
                           (list (ht/MmioRd w (fx+ roff ridx) 1 37))))
-        (t (fin-ops st (crb-idle-ops w) (ht/DevOk (ht/DvBytes buf) (at ws 9)))))))
+        (t (crb-enter-idle (ht/make-drvstate 7 ws buf) 0 buf)))))
+
+  ;; Handle CRB phases 8 (cancel), 9 (goIdle ack), and 10 (relinquish ack).
+  (def- crb-on-cleanup-read ((st ht/DrvState) (tg i64) (lo i64)) -> ht/DrvStep
+    (let* ((ph (ht/drvstate-phase st)) (ws (ht/drvstate-words st)) (w (at ws 0)) (ek (at ws 11)))
+      (cond
+        ((and (fx= ph 8) (fx= tg 38))
+         (if (fx= (fxand lo (CRB-START-BIT)) 0)
+           (let ((s2 (crb-enter-idle st ek "")))
+             (ht/drv-continue (ht/drvstep-state s2)
+                              (cons (ht/MmioWr w (CRB-CTRL-CANCEL) 4 0 0) (ht/drvstep-ops s2))))
+           (repoll-reg st 10 (TPM-TIMEOUT-B-US) (CRB-CTRL-START) 4 38
+                       (cons (ht/MmioWr w (CRB-CTRL-CANCEL) 4 0 0) (crb-idle-ops w)))))
+        ((and (fx= ph 9) (fx= tg 39))
+         (if (not (fx= (fxand lo (CRB-STS-IDLE)) 0))
+           (ht/drv-continue (ht/make-drvstate 10 (vec-set ws 10 0) (ht/drvstate-bytes st))
+                            (list (ht/MmioWr w (CRB-LOC-CTRL) 4 (CRB-LOC-RELINQUISH) 0)
+                                  (ht/MmioRd w (CRB-LOC-STATE) 4 40)
+                                  (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-A-US))))
+           (repoll-reg st 10 (TPM-TIMEOUT-C-US) (CRB-CTRL-STS) 4 39
+                       (list (ht/MmioWr w (CRB-LOC-CTRL) 4 (CRB-LOC-RELINQUISH) 0)
+                             (ht/MmioRd w (CRB-LOC-STATE) 4 99)))))
+        ((and (fx= ph 10) (fx= tg 40))
+         (if (fx= (fxand lo (CRB-LOC-ASSIGNED)) 0)
+           (ht/drv-finish st (if (fx= ek 0)
+                               (ht/DevOk (ht/DvBytes (ht/drvstate-bytes st)) (at ws 9))
+                               (crb-err-outcome ek ph)))
+           (repoll-reg st 10 (TPM-TIMEOUT-A-US) (CRB-LOC-STATE) 4 40 nil)))
+        (t (fin-ops st (crb-idle-ops w) (ht/DevErrIndeterminate "ERR_STATE" ph))))))
 
   ;; Handle CRB EvRead event in phase ph with tag tg and value lo.
   (def- crb-on-read ((st ht/DrvState) (tg i64) (lo i64)) -> ht/DrvStep
@@ -678,36 +758,39 @@
          (if (and (fx= (fxand lo (fxor (CRB-LOC-VALID) (CRB-LOC-ASSIGNED)))
                        (fxor (CRB-LOC-VALID) (CRB-LOC-ASSIGNED)))
                   (fx= (fxand lo (CRB-LOC-ACTIVE-MASK)) 0))
-           (ht/drv-continue (ht/drvstate-with-phase st 3)
+           (ht/drv-continue (ht/make-drvstate 3 (vec-set ws 10 0) (ht/drvstate-bytes st))
                             (list (ht/MmioWr w (CRB-CTRL-REQ) 4 (CRB-REQ-CMD-READY) 0)
                                   (ht/MmioRd w (CRB-CTRL-REQ) 4 32)
                                   (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-C-US))))
-           (ht/drv-continue st (list (ht/MmioRd w (CRB-LOC-STATE) 4 31)
-                                     (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-A-US))))))
+           (repoll-reg st 10 (TPM-TIMEOUT-A-US) (CRB-LOC-STATE) 4 31 (crb-idle-ops w))))
         ((and (fx= ph 3) (fx= tg 32))
          (if (fx= (fxand lo (CRB-REQ-CMD-READY)) 0)
            (let ((wops (crb-write-cmd w coff (ht/drvstate-bytes st) 0 nil)))
-             (ht/drv-continue (ht/make-drvstate 4 ws "")
+             (ht/drv-continue (ht/make-drvstate 4 (vec-set ws 10 0) "")
                               (append wops (list (ht/Fence (ht/FENCE-WRITE))
                                                  (ht/MmioWr w (CRB-CTRL-START) 4 (CRB-START-BIT) 0)
                                                  (ht/MmioRd w (CRB-CTRL-START) 4 33)
                                                  (ht/WaitEvent (ht/WAIT-POLL) dur-us)))))
-           (ht/drv-continue st (list (ht/MmioRd w (CRB-CTRL-REQ) 4 32)
-                                     (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-C-US))))))
+           (repoll-reg st 10 (TPM-TIMEOUT-C-US) (CRB-CTRL-REQ) 4 32 (crb-idle-ops w))))
         ((and (fx= ph 4) (fx= tg 33))
          (if (fx= (fxand lo (CRB-START-BIT)) 0)
-           (ht/drv-continue (ht/drvstate-with-phase st 5)
+           (ht/drv-continue (ht/make-drvstate 5 (vec-set ws 10 0) "")
                             (list (ht/MmioRd w (CRB-CTRL-STS) 4 34)
                                   (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-D-US))))
-           (ht/drv-continue st (list (ht/MmioRd w (CRB-CTRL-START) 4 33)
-                                     (ht/WaitEvent (ht/WAIT-POLL) dur-us)))))
+           (let* ((el (at ws 10)) (rem (fx- dur-us el)) (d (poll-step-us dur-us rem)) (nrem (fx- rem d)))
+             (if (fx<= nrem 0)
+               (let ((cs (crb-enter-cancel st 1)))
+                 (ht/drv-continue (ht/drvstep-state cs) (cons (ht/DelayUs d) (ht/drvstep-ops cs))))
+               (ht/drv-continue (ht/make-drvstate 4 (vec-set ws 10 (fx+ el d)) "")
+                                (list (ht/DelayUs d) (ht/MmioRd w (CRB-CTRL-START) 4 33)
+                                      (ht/WaitEvent (ht/WAIT-POLL) nrem)))))))
         ((and (fx= ph 5) (fx= tg 34))
          (if (not (fx= (fxand lo (CRB-STS-ERROR)) 0))
-           (fin-ops st (crb-idle-ops w) (ht/DevErrIndeterminate "ERR_DEV_FAULT" lo))
+           (crb-enter-idle st 2 "")
            (ht/drv-continue (ht/make-drvstate 6 (vec-set ws 8 0) "")
                             (list (ht/MmioRd w roff 1 36)))))
-        ((and (or (fx= ph 6) (fx= ph 7)) (or (fx= tg 36) (fx= tg 37)))
-         (crb-on-rx-byte st lo))
+        ((and (or (fx= ph 6) (fx= ph 7)) (or (fx= tg 36) (fx= tg 37))) (crb-on-rx-byte st lo))
+        ((fx>= ph 8) (crb-on-cleanup-read st tg lo))
         (t (fin-ops st (crb-idle-ops w) (ht/DevErrIndeterminate "ERR_STATE" ph))))))
 
   ;; Step the CRB locality 0 transport transducer.
@@ -718,14 +801,18 @@
         (match ev
           ((ht/EvStart)
            (if (fx= ph 1)
-             (ht/drv-continue (ht/drvstate-with-phase st 2)
+             (ht/drv-continue (ht/make-drvstate 2 (vec-set ws 10 0) (ht/drvstate-bytes st))
                               (list (ht/MmioWr w (CRB-LOC-CTRL) 4 (CRB-LOC-REQ-ACCESS) 0)
                                     (ht/MmioRd w (CRB-LOC-STATE) 4 31)
                                     (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-A-US))))
              (ht/drv-finish st (ht/DevErrIndeterminate "ERR_STATE" ph))))
           ((ht/EvRead tg lo _) (crb-on-read st tg lo))
-          ((ht/EvTimeout _) (fin-ops st (crb-idle-ops w) (ht/DevErrIndeterminate "ERR_DEV_TIMEOUT" ph)))
-          ((ht/EvFault c) (fin-ops st (crb-idle-ops w) (ht/DevErrIndeterminate "ERR_DEV_FAULT" c)))
+          ((ht/EvTimeout _)
+           (if (fx= ph 4) (crb-enter-cancel st 1)
+             (fin-ops st (crb-idle-ops w) (ht/DevErrIndeterminate "ERR_DEV_TIMEOUT" ph))))
+          ((ht/EvFault c)
+           (if (fx= ph 4) (crb-enter-cancel st 2)
+             (fin-ops st (crb-idle-ops w) (ht/DevErrIndeterminate "ERR_DEV_FAULT" c))))
           (_ (fin-ops st (crb-idle-ops w) (ht/DevErrIndeterminate "ERR_STATE" ph)))))))
 
   ;; ---------------------------------------------------------------------------
