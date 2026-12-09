@@ -636,7 +636,9 @@
          ((sb1 rng/RngState) (rng/rng-state-release sb0 5 32 1000 4096))
          (byp-tok (ht/dev-outcome-token (rng/rng-state-outcome sb1)))
          (byp-zeroed (and (not (rng/rng-state-drbg-init-p sb1)) (rng/rng-state-needs-reseed-p sb1)))
+         (byp-wiped (rng/rng-state-last-wipe-verified-p sb1))
          ;; Malicious adapter caching call #1's permit and replaying it on call #2 fails ERR_STATE.
+         (nz-fill (lambda ((tx-h any) (i i64)) (fx+ (fxand i 127) 1)))
          (rep-beg (lambda ((st any) (n i64)) (rng/RngTxReady (rng/LatchUnchanged) st)))
          (rep-fin (lambda ((tx-h any) (po (res/Option rng/RngReleasePermit)))
                     (if (and (pairp tx-h) (equal (car tx-h) "STOLEN"))
@@ -645,13 +647,14 @@
                         ((res/None) (rng/RngTxAborted (test-drbg-zero tx-h)))
                         ((res/Some p) (rng/RngTxCommitted p (cons "STOLEN" p) (mk32 18)))))))
          (replay-drbg (rng/make-rngdrbgops t test-drbg-inst test-drbg-reseed test-drbg-zero
-                                           rep-beg zero-fill rep-fin))
+                                           rep-beg nz-fill rep-fin))
          ((sp0 rng/RngState) (open-seeded-rng g0 all-sp replay-drbg))
          ((sp1 rng/RngState) (rng/rng-state-release sp0 5 32 1000 4096))
          (rep1-ok (fx= (ht/dev-outcome-tag (rng/rng-state-outcome sp1)) 0))
          ((sp2 rng/RngState) (rng/rng-state-release sp1 5 32 1000 4096))
          (rep2-tok (ht/dev-outcome-token (rng/rng-state-outcome sp2)))
          (rep2-zeroed (and (not (rng/rng-state-drbg-init-p sp2)) (rng/rng-state-needs-reseed-p sp2)))
+         (rep2-wiped (rng/rng-state-last-wipe-verified-p sp2))
          ;; Denied quarantine tx: buggy tx-finish ignores None and tries to return cached permit1 ->
          ;; broker MUST reject ERR_STALE, release zero bytes, and invalidate DRBG.
          (den-beg (lambda ((st any) (n i64))
@@ -659,7 +662,7 @@
                       (rng/RngTxReady (rng/LatchSetQuarantined t) st)
                       (rng/RngTxReady (rng/LatchUnchanged) st))))
          (den-drbg (rng/make-rngdrbgops t test-drbg-inst test-drbg-reseed test-drbg-zero
-                                        den-beg zero-fill rep-fin))
+                                        den-beg nz-fill rep-fin))
          ((sd0 rng/RngState) (open-seeded-rng g0 all-sp den-drbg))
          ((sd1 rng/RngState) (rng/rng-state-release sd0 5 32 1000 4096))
          (den1-ok (fx= (ht/dev-outcome-tag (rng/rng-state-outcome sd1)) 0))
@@ -667,6 +670,7 @@
          (den2-tok (ht/dev-outcome-token (rng/rng-state-outcome sd2)))
          (den2-no-bytes (match (ht/dev-outcome-value (rng/rng-state-outcome sd2)) ((ht/DvNone) t) (_ nil)))
          (den2-zeroed (and (not (rng/rng-state-drbg-init-p sd2)) (rng/rng-state-needs-reseed-p sd2)))
+         (den2-wiped (rng/rng-state-last-wipe-verified-p sd2))
          ;; Failing tx-begin (e.g. lock timeout/fault) fails closed and zeroizes DRBG.
          (fail-beg (lambda ((st any) (n i64))
                      (rng/RngTxBeginErr (rng/LatchUnchanged) "ERR_DEV_TIMEOUT" (test-drbg-zero st))))
@@ -675,19 +679,31 @@
          ((sf0 rng/RngState) (open-seeded-rng g0 all-sp fail-drbg))
          ((sf1 rng/RngState) (rng/rng-state-release sf0 5 32 1000 4096))
          (fail-tok (ht/dev-outcome-token (rng/rng-state-outcome sf1)))
-         (fail-zeroed (and (not (rng/rng-state-drbg-init-p sf1)) (rng/rng-state-needs-reseed-p sf1))))
+         (fail-zeroed (and (not (rng/rng-state-drbg-init-p sf1)) (rng/rng-state-needs-reseed-p sf1)))
+         ;; tx-finish returning RngTxAborted wipes pre-gate !u8-vec in place and zeroizes DRBG.
+         (ab-fin (lambda ((tx-h any) (po (res/Option rng/RngReleasePermit)))
+                   (rng/RngTxAborted (test-drbg-zero tx-h))))
+         (ab-drbg (rng/make-rngdrbgops t test-drbg-inst test-drbg-reseed test-drbg-zero
+                                       rep-beg nz-fill ab-fin))
+         ((sfa0 rng/RngState) (open-seeded-rng g0 all-sp ab-drbg))
+         ((sfa1 rng/RngState) (rng/rng-state-release sfa0 5 32 1000 4096))
+         (fin-ab-tok (ht/dev-outcome-token (rng/rng-state-outcome sfa1)))
+         (fin-ab-no-bytes (match (ht/dev-outcome-value (rng/rng-state-outcome sfa1)) ((ht/DvNone) t) (_ nil)))
+         (fin-ab-zeroed (and (not (rng/rng-state-drbg-init-p sfa1)) (rng/rng-state-needs-reseed-p sfa1)))
+         (fin-ab-wiped (rng/rng-state-last-wipe-verified-p sfa1)))
     (list
       (ck "rng-state-str-does-not-leak-drbg-or-samples" (and no-drbg-leak no-smp-leak opaque-repr))
       (ck "rng-malformed-restore-gen-wipes-d5-output-and-zeroizes"
           (and (equal mal-tok "ERR_ARG") mal-no-bytes mal-zeroed mal-pre-wiped mal-zero-ctrl))
       (ck "rng-gate-bypass-without-permit-fails-closed-and-zeroizes"
-          (and (equal byp-tok "ERR_STATE") byp-zeroed))
+          (and (equal byp-tok "ERR_STATE") byp-zeroed byp-wiped))
       (ck "rng-replayed-permit-fails-closed-and-zeroizes"
-          (and rep1-ok (equal rep2-tok "ERR_STATE") rep2-zeroed))
+          (and rep1-ok (equal rep2-tok "ERR_STATE") rep2-zeroed rep2-wiped))
       (ck "rng-denied-tx-ignores-committed-bytes-and-zeroizes"
-          (and den1-ok (equal den2-tok "ERR_STALE") den2-no-bytes den2-zeroed))
+          (and den1-ok (equal den2-tok "ERR_STALE") den2-no-bytes den2-zeroed den2-wiped))
       (ck "rng-aborted-release-tx-fails-closed-and-zeroizes"
-          (and (equal fail-tok "ERR_DEV_TIMEOUT") fail-zeroed)))))
+          (and (equal fail-tok "ERR_DEV_TIMEOUT") fail-zeroed
+               (equal fin-ab-tok "ERR_DEV_FAULT") fin-ab-no-bytes fin-ab-zeroed fin-ab-wiped)))))
 
 ;; Section 3b: Independence classes, D5 DRBG unwired fail-closed, length check, opaque affine release & races.
 (def- test-rng-accounting-and-release () -> (list (pair str bool)) (!io !fs !exec)
@@ -764,7 +780,16 @@
          (rst-pre-tok (ht/dev-outcome-token (rng/rng-state-outcome ss5)))
          ((ss6 rng/RngState) (rng/rng-state-set-restore-gen ss5 g1))
          ((ss7 rng/RngState) (rng/rng-state-ingest-boot-seed ss6 6 (mk32 82)))
-         (bs-post-tag (ht/dev-outcome-tag (rng/rng-state-outcome ss7))))
+         (bs-post-tag (ht/dev-outcome-tag (rng/rng-state-outcome ss7)))
+         ;; Verify release-tx-step materializes immutable str strictly AFTER tx-finish commit & permit check.
+         (rng-src (read-file "lib/os_rng.aln"))
+         (p-step (string-find rng-src "(def- release-tx-step" 0))
+         (p-fin (string-find rng-src "rngdrbgops-tx-finish" p-step))
+         (p-com (string-find rng-src "RngTxCommitted" p-fin))
+         (p-pid (string-find rng-src "rngreleasepermit-call-id" p-com))
+         (p-str (string-find rng-src "u8-buf-to-str" p-step))
+         (str-after-commit (and (fx>= p-step 0) (fx> p-fin p-step) (fx> p-com p-fin)
+                                (fx> p-pid p-com) (fx> p-str p-pid))))
     (append
       (list
         (ck "rng-unwired-d5-drbg-fails-closed" (and (equal u-rs-tok "ERR_NOSYS") (equal u-rel-tok "ERR_NOSYS")))
@@ -780,7 +805,8 @@
             (and (equal stale-tok "ERR_STALE") (fx= nd-tag 1)))
         (ck "rng-seed-apis-require-matching-spec"
             (and (equal s1-bad-tok "ERR_ARG") (fx= s1-ok-tag 0) (fx= s1-dup-tag 1)
-                 (fx= bs-ok-tag 0) (fx= bs-post-tag 1) (equal rst-pre-tok "ERR_STATE"))))
+                 (fx= bs-ok-tag 0) (fx= bs-post-tag 1) (equal rst-pre-tok "ERR_STATE")))
+        (ck "rng-delivered-str-materialized-after-commit-validation" str-after-commit))
       (append (test-rng-opacity-and-commit-regress g0 all-sp)
               (probe-rng-opacity-and-affine)))))
 
