@@ -140,6 +140,10 @@ fun xaAcrReactorDataIr(): Any? {
                 quadData(0L),
                 label("acr_tcp_rbufs"),
                 quadData(0L),
+                label("acr_tcp_fd_pins"),
+                quadData(0L),
+                label("acr_tcp_fd_pins_raw"),
+                quadData(0L),
                 label("acr_udp_batch_cache"),
                 quadData(0L),
                 quadData(0L),
@@ -192,6 +196,8 @@ fun xaAcrReactorDataLabels(): Any? {
         "acr_ctrl_fl_lock",
         "acr_ctrl_fl_head",
         "acr_tcp_rbufs",
+        "acr_tcp_fd_pins",
+        "acr_tcp_fd_pins_raw",
         "acr_udp_batch_cache",
         "acr_shutdown_pending",
         "acr_shutdown_armed",
@@ -354,6 +360,10 @@ fun xaAcrReactorX64AsmIr(): Any? {
             movRr(10L, 1L),
             movRi(0L, 307L),
             syscall(),
+            ret(),
+            label("rt_acr_sys_membarrier"),
+            movRi(0L, 324L),
+            syscall(),
             ret()
         )
     )
@@ -428,17 +438,22 @@ fun xaAcrReactorA64AsmIr(): Any? {
         listOf("lbl", "rt_acr_sys_sendmmsg"),
         listOf("movz", 8L, 269L, 0L),
         listOf("svc", 0L),
+        listOf("ret"),
+        listOf("lbl", "rt_acr_sys_membarrier"),
+        listOf("movz", 8L, 283L, 0L),
+        listOf("svc", 0L),
         listOf("ret")
     )
 }
 
 // True for the raw syscall stubs Android app seccomp policy kills with SIGSYS (io_uring setup/enter/register on every
-// release, epoll_pwait2 before Android 15); Android objects replace their bodies with an -ENOSYS return.
+// release, epoll_pwait2 before Android 15, membarrier on older policies); Android objects return -ENOSYS instead.
 fun xaAcrAndroidBlockedStubP(lbl: Any?): Any? {
     return (lbl == "rt_acr_sys_io_uring_setup" ||
         lbl == "rt_acr_sys_io_uring_enter" ||
         lbl == "rt_acr_sys_io_uring_register" ||
-        lbl == "rt_acr_sys_epoll_pwait2")
+        lbl == "rt_acr_sys_epoll_pwait2" ||
+        lbl == "rt_acr_sys_membarrier")
 }
 
 // Drop normalized x86-64 IR up to and including the next ret (op 21).
@@ -549,7 +564,8 @@ fun xaAcrReactorAsmRoots(x64P: Any?): Any? {
                 listOf("i64")
             ),
             listOf("rt_acr_sys_recvmmsg", listOf("i64", "i64", "i64", "i64", "i64"), listOf("i64")),
-            listOf("rt_acr_sys_sendmmsg", listOf("i64", "i64", "i64", "i64"), listOf("i64"))
+            listOf("rt_acr_sys_sendmmsg", listOf("i64", "i64", "i64", "i64"), listOf("i64")),
+            listOf("rt_acr_sys_membarrier", listOf("i64", "i64"), listOf("i64"))
         )
     )
 }
@@ -1180,6 +1196,15 @@ private fun xaAcrReactorAppleSysRoutines(): Any? {
             listOf("i64"),
             listOf("attrs", "noguard"),
             listOf("ret", -38L)
+        ),
+        listOf(
+            "routine",
+            "rt_acr_sys_membarrier",
+            listOf(listOf("cmd", "i64"), listOf("fl", "i64")),
+            "->",
+            listOf("i64"),
+            listOf("attrs", "noguard"),
+            listOf("ret", -38L)
         )
     )
 }
@@ -1223,7 +1248,8 @@ fun xaAcrReactorAppleExpectedSigs(): Any? {
         ),
         listOf("rt_acr_sys_io_uring_register", listOf("i64", "i64", "i64", "i64"), listOf("i64")),
         listOf("rt_acr_sys_recvmmsg", listOf("i64", "i64", "i64", "i64", "i64"), listOf("i64")),
-        listOf("rt_acr_sys_sendmmsg", listOf("i64", "i64", "i64", "i64"), listOf("i64"))
+        listOf("rt_acr_sys_sendmmsg", listOf("i64", "i64", "i64", "i64"), listOf("i64")),
+        listOf("rt_acr_sys_membarrier", listOf("i64", "i64"), listOf("i64"))
     )
 }
 
@@ -1325,6 +1351,7 @@ private fun xaAcrReactorCoreSigs(): Any? {
         listOf("rt_acr_uring_sqe", listOf("i64", "i64", "i64", "i64", "i64", "i64"), null),
         listOf("rt_acr_uring_find_locked", listOf("i64", "i64"), listOf("i64")),
         listOf("rt_acr_uring_token_locked", listOf("i64", "i64", "i64"), listOf("i64")),
+        listOf("rt_acr_reactor_arm_rel_locked", listOf("i64", "i64", "i64"), listOf("i64")),
         listOf("rt_acr_reactor_expire_locked", listOf("i64", "i64", "i64"), listOf("i64", "i64")),
         listOf(
             "rt_acr_reactor_dispatch_locked",
@@ -1428,8 +1455,10 @@ private fun xaAcrReactorNetSigs(): Any? {
         listOf("rt_acr_tcp_fd_publish", listOf("i64"), listOf("val")),
         listOf("rt_acr_tcp_fd_slot_locked", listOf("i64"), listOf("i64")),
         listOf("rt_acr_tcp_fd_live_p", listOf("i64"), listOf("i64")),
+        listOf("rt_acr_tcp_fd_unpin_cur", null, null),
         listOf("rt_acr_tcp_fd_get", listOf("i64"), listOf("i64")),
         listOf("rt_acr_tcp_fd_take", listOf("i64"), listOf("i64")),
+        listOf("rt_acr_tcp_fd_put_close", listOf("i64"), null),
         listOf("rt_acr_tcp_fd_put", listOf("i64"), null),
         listOf("rt_acr_net_wait_dl", listOf("i64", "i64"), listOf("i64", "i64")),
         listOf("rt_acr_connect_wait", listOf("i64", "i64", "i64"), listOf("i64")),
@@ -1443,10 +1472,12 @@ private fun xaAcrReactorNetSigs(): Any? {
         listOf("rt_acr_tcp_connect", listOf("val", "val", "val"), listOf("val")),
         listOf("rt_acr_tcp_read", listOf("val", "val", "val"), listOf("val")),
         listOf("rt_acr_tcp_read_stk", listOf("val", "val", "val"), listOf("val")),
+        listOf("rt_acr_tcp_read_pinned", listOf("i64", "i64", "i64", "i64"), listOf("val")),
         listOf("rt_acr_tcp_read_core", listOf("val", "val", "val", "i64"), listOf("val")),
         listOf("rt_acr_tcp_rbuf", null, listOf("i64")),
         listOf("rt_acr_tcp_peer_format", listOf("val", "i64", "i64", "i64"), listOf("val")),
         listOf("rt_acr_tcp_peer_addr", listOf("val"), listOf("val")),
+        listOf("rt_acr_tcp_write_slow", listOf("i64", "val", "i64", "i64"), listOf("val")),
         listOf("rt_acr_tcp_write", listOf("val", "val", "val"), listOf("val")),
         listOf("rt_acr_tcp_owner_cas", listOf("val", "val", "val", "val"), listOf("val")),
         listOf("rt_acr_tcp_sendfile", listOf("val", "val", "val"), listOf("val")),

@@ -2261,7 +2261,8 @@ export function xaOpRequiredCap(hname0: unknown): unknown {
           al_equal(nm, "sys-lstat") ||
           al_equal(nm, "sys-readlink") ||
           al_equal(nm, "sys-getcwd") ||
-          al_equal(nm, "sys-random-bytes"))) {
+          al_equal(nm, "sys-random-bytes") ||
+          al_equal(nm, "secret-slot-random"))) {
           return "fs-ro";
         } else if ((al_equal(nm, "sys-mkdir") || al_equal(nm, "sys-rename") || al_equal(nm, "sys-unlink"))) {
           return "fs-rw";
@@ -3038,6 +3039,12 @@ export function xaStaticFixExprP(expr: unknown, pfix: unknown, funs: unknown): u
             "bytes-find-byte",
             "bytes-crc32c",
             "bytes-find-html-special",
+            "crc32c-str",
+            "crc32c-u8-vec",
+            "crc32-ieee-str",
+            "crc32-ieee-u8-vec",
+            "adler32-update",
+            "adler32-combine",
             "slice-len",
             "slice-ref",
             "f64-vec-len",
