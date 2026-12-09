@@ -130,11 +130,11 @@
             (dt (fx- (sys-time-ns) t0)))
        (bench-native-comp100 d3 src strip 0 (fx- k 1) (cons dt acc))))))
 
-;; Sample strip render + full bytewise self-check at 1280x40 in nanoseconds (zero-GC arena on native x86-64).
+;; Sample strip render + full bytewise self-check at 1280x40 in nanoseconds.
 (def- bench-native-strip ((fb paint/UiFramebuffer) (st disp/UiStrip) (k i64) (acc (list i64))) -> (list i64) !io
   (if (fx<= k 0) (sort-i64 acc)
     (let* ((t0 (sys-time-ns))
-           (ok (with-arena (paint/os-paint-strip-verify fb 40 st "12:00")))
+           (ok (paint/os-paint-strip-verify fb 40 st "12:00"))
            (dt (fx- (sys-time-ns) t0)))
       (if (not ok) (error "bench-native-strip: strip verification returned false")
         (bench-native-strip fb st (fx- k 1) (cons dt acc))))))
@@ -210,12 +210,12 @@
          (fb-strip (paint/make-uiframebuffer 1280 800 fb-px1))
          ;; Run native x86-64 -O2 samples
          (_w1 (if (not (fx= (root6-batch 0 10000 0) 5000)) (error "bench-native-root6: warmup mismatch") t))
-         (_ws (bench-native-strip fb-strip st-strip 20 nil))
          (s-r6 (bench-native-root6 40 nil))
          (s-c48 (bench-native-compact48 d2 sid raw48 40 nil))
          (s-rt (bench-native-route sc4 40 nil))
          (s-c10 (bench-native-comp10 (u8-vec-make (fx* (fx* 1280 800) 4) 17) (u8-vec-make (fx* (fx* 400 256) 4) 85) 5 60 nil))
          (s-c100 (bench-native-comp100 (u8-vec-make (fx* (fx* 1280 800) 4) 17) (u8-vec-make (fx* (fx* 1280 756) 4) 102) (u8-vec-make (fx* (fx* 1280 40) 4) 34) 5 60 nil))
+         (_ws (bench-native-strip fb-strip st-strip 10 nil))
          (s-st (bench-native-strip fb-strip st-strip 60 nil))
          (s-png (bench-native-still (u8-vec-make (fx* (fx* 1280 720) 3) 96) 15 nil))
          ;; Adverse workload: 56 surfaces + full scene graph + all tiles dirty
