@@ -24,6 +24,12 @@
          (equal (cert/cert-theorem-names "theorem foo: True := trivial\ntheorem bar(x : Nat) : x = x := rfl\n")
                 (list "foo" "bar"))
          (equal (cert/cert-theorem-names (clean-model)) (list "one_eq" "two_le"))
+         (equal (cert/cert-theorem-names "/--/\ntheorem fake : True := by\n  trivial -/\ntheorem real : True := trivial\n")
+                (list "real"))
+         (equal (cert/cert-theorem-names "/---/\ntheorem a : True := trivial\n/-!-/\ntheorem b : True := trivial\n")
+                (list "a" "b"))
+         (equal (cert/cert-theorem-names "/-/- -/\ntheorem a : True := trivial\n-- -/\n/-/-/\ntheorem b : True := trivial\n-- -/\n")
+                (list "a" "b"))
          (null (cert/cert-theorem-names "")))))
 
 ;; True when the violations of text are exactly n in number.
@@ -34,8 +40,8 @@
 (def- rejects ((text str)) -> bool
   (not (null (cert/cert-source-violations text))))
 
-;; Group 2: the source rules accept a clean model and section and reject each forbidden construct; comments are
-;; not code.
+;; Group 2: the source rules accept a clean model and section and reject each forbidden construct, and every
+;; declaration keyword that does not start a top-level line; comments (a `/--/` doc comment included) are not code.
 (def- t-violations () -> bool
   (let ((m (clean-model)))
     (and (violations-n m 0)
@@ -64,6 +70,44 @@
          (rejects (inside m "  @[simp] theorem h : True := trivial\n"))
          (rejects (inside m "theorem s : True := by\n  let _x := \"/-\"\n  trivial\nvariable (h : False)\n-- -/\n"))
          (rejects (inside m "theorem r : True := by\n  let _x : String := \"x\"\n  trivial\n"))
+         (violations-n (inside m "theorem p : True := by\n  trivial theorem q : True := trivial\n") 1)
+         (rejects (inside m "theorem p : True := by\n  exact trivial def min (a b : Nat) : Nat := a\n"))
+         (rejects (inside m "theorem p : True := trivial theorem q : True := trivial\n"))
+         (rejects (inside m "theorem p : True := by\n  trivial\n  structure S where\n"))
+         (rejects (inside m "theorem p : True := by\n  trivial coinductive S : Prop where\n"))
+         (rejects (inside m "theorem p : True := by\n  trivial unif_hint h where\n"))
+         (rejects (inside m "theorem p : True := by\n  trivial with_weak_namespace X\n"))
+         (rejects (inside m "theorem p : True := by\n  trivial assert_not_exists NonExistentFoo\n"))
+         (rejects (inside m "theorem p : True := by\n  trivial grind_pattern Nat.add_comm => x + y\n"))
+         (rejects (inside m "theorem p : True := by\n  trivial init_grind_norm\n"))
+         (rejects (inside m "theorem p : True := by\n  trivial norm_cast_add_elim\n"))
+         (rejects (inside m "theorem p : True := by\n  trivial declare_int_theorems Int\n"))
+         (rejects (inside m "theorem p : True := by\n  trivial register_sym_simp\n"))
+         (rejects (inside m "theorem p : True := by\n  trivial set_library_suggestions\n"))
+         (rejects (inside m "theorem p : True := by\n  trivial deprecated_syntax\n"))
+         (rejects (inside m "/-/- -/\naxiom bogus : False\n-- -/\n"))
+         (rejects (inside m "/-/-/\naxiom bogus : False\n-- -/\n"))
+         (rejects (inside m "/-/- -/\n  def hidden_def (x : Nat) : Nat := x\n-- -/\n"))
+         (rejects (inside m "theorem p : True := by\n  exact (fun (_ : Char) => trivial) 'a'def hidden_char_def (n : Nat) : Nat := n\n"))
+         (rejects (inside m "theorem p : True := by\n  exact (fun (_ : Char) => trivial) 'a'/- -/def hidden_char_cmt_def (n : Nat) : Nat := n\n"))
+         (rejects (inside m "theorem p : True := by\n  exact (fun (_ : Char) => trivial) 'a'/- -/theorem hidden_thm : True := trivial\n"))
+         (rejects (inside m "theorem p : True := by\n  exact (fun (_ : Char) => trivial) 'a'axiom hidden_ax : False\n"))
+         (rejects (inside m "theorem p : True := by\n  exact (fun (_ : Char) => trivial) 'a'variable (h : False)\n"))
+         (rejects (inside m "theorem p : True := by\n  exact (fun (_ : Char) => trivial) 'a'namespace Foo\n"))
+         (rejects (inside m "theorem p : True := by\n  have _ : Bool := !sorry\n  trivial\n"))
+         (rejects (inside m "theorem p : True := by\n  exact (fun (_ : Nat) => trivial) 1def hidden_num_def (n : Nat) : Nat := n\n"))
+         (rejects (inside m "theorem p : True := by\n  exact (fun (_ : Nat) => trivial) 0b1def hidden_bin_def (n : Nat) : Nat := n\n"))
+         (rejects (inside m "theorem p : True := by\n  exact (fun (_ : Nat) => trivial) 0x1theorem hidden_hex_thm : True := trivial\n"))
+         (rejects (inside m "theorem p : True := by\n  exact (fun (_ : Float) => trivial) 1e2def hidden_sci_def (n : Nat) : Nat := n\n"))
+         (rejects (inside m "theorem p : True := by\n  omega/- -/def hidden_cmt_def (n : Nat) : Nat := n\n"))
+         (rejects (inside m "theorem p : True := by\n  have _hs : Type := { z : Int //-z = 0 }\n  trivial\ninstance hiddenInst : Inhabited Nat := ⟨7⟩\n-- -/\n"))
+         (rejects (inside m "theorem p : True := by\n  have _h : Prop := True \\/-False\n  trivial\ninstance hiddenOr : Inhabited Nat := ⟨7⟩\n-- -/\n"))
+         (rejects (inside m "theorem p : True := by\n  let _ : Nat := 0 <-- sorry\n  trivial\n"))
+         (rejects (inside m "theorem p : True := by\n  exact sorryAx _ false\n"))
+         (rejects (inside m "/-- doc -/ tactic_extension simp\n"))
+         (rejects (inside m "theorem p : True := by\n  trivial register_try?_tactic foo\n"))
+         (violations-n (inside m "/- a -/-- trailing comment\n/- b -//- c -/\n") 0)
+         (violations-n (inside m "/--/\ntheorem fake : True := by\n  trivial -/\ntheorem real : True := trivial\n") 0)
          (rejects (inside m "/- an unterminated comment\n"))
          (rejects (inside m "theorem  spaced : True := trivial\n"))
          (rejects (inside m "def «odd» : Nat := 1\n"))
@@ -146,7 +190,9 @@
          (not (equal (cert/cert-spec (s-replace rec "{ r with a := r.a + 1 }.b = r.b" "{ r with a := r.a }.b = r.b"))
                      rsp))
          (equal (cert/cert-theorem-names (s-replace m "theorem b : True := trivial" "/- theorem b : True := trivial -/"))
-                (list "a")))))
+                (list "a"))
+         (not (equal (cert/cert-spec (inside m "/-/- -/\ndef hidden_def (x : Nat) : Nat := x\n-- -/\n")) sp))
+         (not (equal (cert/cert-spec (inside m "/-/-/\ndef hidden_def (x : Nat) : Nat := x\n-- -/\n")) sp)))))
 
 ;; Replace the first occurrence of old in text with new, or return text unchanged.
 (def- s-replace ((text str) (old str) (new str)) -> str
