@@ -866,6 +866,9 @@ static _Noreturn void w3_test_neg7_txhold(void) {
     u32 dcnt = 0, irefs = 0, gconns = 0;
     nb_test_tx_hold_state(&dcnt, &irefs, &gconns);
     if (dcnt == 0 || irefs == 0 || gconns != 1u) test_fail("neg7h_drain_state", (i64)((dcnt << 8) | gconns));
+    /* 1b. Expired NB_DRAINING deadline MUST wake the deferred loop from the timer tick, unexpired MUST NOT. */
+    int tw = nb_test_draining_timer_wake_check();
+    if (tw != 1) test_fail("neg7h_timer_wake", (i64)tw);
 
     /* 2. While draining, a 2nd request on grant 1 MUST be refused with CAP_ERR_LIMIT! */
     if (w3_send_0300(ap_s, 0x0a2a0001u, 4242u, "txhold2", 7, 9502ull, &err, &outc, &stg, 0) < 0)
@@ -1021,6 +1024,9 @@ static _Noreturn void w3_test_neg8_nic(void) {
     if (capstone_net_irq_gate((unsigned)nic_s, nic_gen, 0) != AOS_ESTALE &&
         capstone_net_irq_gate((unsigned)nic_s, nic_gen, 0) != AOS_EPERM)
         test_fail("neg8_post_irq", -1);
+    /* 4b. A gated VirtIO-Net reset reached after the close MUST NOT reset or re-initialize the closed NIC. */
+    int gc = nb_test_gated_reset_closed_nic_check();
+    if (gc != 1) test_fail("neg8_gated_closed", (i64)gc);
 
     /* 5. VirtIO-Net RX used_len > PG (0x10066) MUST latch DMA quarantine instead of truncating to 16-bit 0x66! */
     if (nb_test_rx_used_len_overflow_check() != 1) test_fail("neg8_rx_used_len_ovf", -1);

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 264 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 265 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3984,8 +3984,11 @@ export function xaBeWasmWasiImports(wasi: unknown): unknown {
   }
 }
 
-/** Verify user AIR before emitting Wasm. Lowering marks modules with validated extern-c imports privileged for FFI. */
-export function xaBeWasmCompileMod(cmod: unknown, lmod: unknown, topFn: unknown, fnLblMap: unknown, dataMap: unknown, libP: unknown, libPfx: unknown, exps: unknown, exts: unknown, tgtDesc: unknown, nurseryBytes: unknown): unknown {
+/**
+ * Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`).
+ * Lowering marks modules with validated extern-c imports privileged for FFI.
+ */
+export function xaBeWasmCompileModOpts(cmod: unknown, lmod: unknown, topFn: unknown, fnLblMap: unknown, dataMap: unknown, libP: unknown, libPfx: unknown, exps: unknown, exts: unknown, tgtDesc: unknown, nurseryBytes: unknown, shakeP: unknown): unknown {
   const ffiPrivP = (pairp(exts) ? xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged") : null);
   const check = xaAirVerifyModOpts(lmod, ffiPrivP);
   const _ = (
@@ -3996,7 +3999,7 @@ export function xaBeWasmCompileMod(cmod: unknown, lmod: unknown, topFn: unknown,
   const td = tgtDesc;
   const wasi = xaTgtWasiP(td);
   const hasFfi = (al_bool((!(exps === null))) || al_bool((!(exts === null))));
-  const lmod1 = xaBeWasmShakeUserLmod(lmod, cmod, topFn, fnLblMap, libP, exps);
+  const lmod1 = (al_truthy(shakeP) ? xaBeWasmShakeUserLmod(lmod, cmod, topFn, fnLblMap, libP, exps) : lmod);
   const bcloTbl = xaAirRtBcloTable();
   const bcloRefs0 = xaAirRtCollectBcloRefs(lmod1, cmod);
   const bcloFlbls = xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, null);
@@ -4105,7 +4108,12 @@ export function xaBeWasmCompileMod(cmod: unknown, lmod: unknown, topFn: unknown,
   const genNames = xaBeWasmRecNames(xaAppendFast(gens, helpers), null);
   const exports0 = cons(["memory", 2n, 0n], xaBeWasmExportsFor(genNames, al_wrap((genBase + 2n)), null));
   const expFidxs = xaBeWasmExportFidxs(exports0, null);
-  const dl = xaBeWasmLayoutDataShaken(preRecs, nimp, expFidxs, bcloRefs1, mc3);
+  const rootFidxs = (
+    al_truthy(shakeP)
+      ? expFidxs
+      : xaAppendFast(expFidxs, xaBeWasmIotaFrom(tail(r0), al_wrap((tail(r1) - tail(r0))), null))
+  );
+  const dl = xaBeWasmLayoutDataShaken(preRecs, nimp, rootFidxs, bcloRefs1, mc3);
   const segs = nth(0n, dl);
   const amap = nth(1n, dl);
   const ffiBase = nth(2n, dl);
@@ -4126,7 +4134,7 @@ export function xaBeWasmCompileMod(cmod: unknown, lmod: unknown, topFn: unknown,
   const impMem = nth(2n, mplan);
   const nthunk = (mc6.get("nthunk") ?? null);
   const tslots = xaBeWasmIotaFrom(thunkBase, nthunk, null);
-  const shk = xaObjWasmPpShake(nth(0n, fin), nimp, xaAppendFast(tslots, expFidxs));
+  const shk = xaObjWasmPpShake(nth(0n, fin), nimp, xaAppendFast(tslots, rootFidxs));
   const remap = tail(shk);
   const exports = xaBeWasmRemapExports(exports0, remap, null);
   const types = xaObjWasmPpTypes(reverse((mc6.get("typelist") ?? null)), head(impR), head(shk));
@@ -4156,6 +4164,11 @@ export function xaBeWasmCompileMod(cmod: unknown, lmod: unknown, topFn: unknown,
     )
   ];
   return xaObjWasmEmit(spec);
+}
+
+/** Default-shaking wrapper over `xa-be-wasm-compile-mod-opts` for existing callers. */
+export function xaBeWasmCompileMod(cmod: unknown, lmod: unknown, topFn: unknown, fnLblMap: unknown, dataMap: unknown, libP: unknown, libPfx: unknown, exps: unknown, exts: unknown, tgtDesc: unknown, nurseryBytes: unknown): unknown {
+  return xaBeWasmCompileModOpts(cmod, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exps, exts, tgtDesc, nurseryBytes, true);
 }
 
 /** Encoder import entries with interned type indices. */
