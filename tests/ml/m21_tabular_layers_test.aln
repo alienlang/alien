@@ -8,6 +8,8 @@
 (import ml.ops :as ops)
 (import ml.autograd :as ag)
 (import ml.tabular_layers :as tab)
+(import ml.cuda_ple :as cple)
+(import ml.cuda_node_tree :as cnode)
 
 (def abs-f64 ((x f64)) -> f64 (if (f64< x 0.0) (f64* -1.0 x) x))
 
@@ -131,9 +133,49 @@
          (_2 (assert-near (t-ref gb 0) 1.0 1e-10 "dense FM bias grad = 1.0")))
     0))
 
+(def- mk-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
+  (if (null ks) acc (mk-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
+
+(def- mk-kids ((ks (list cple/PleKSpec)) (i i64) (acc (map str i64))) -> (map str i64)
+  (if (null ks) acc (mk-kids (cdr ks) (fx+ i 1) (put acc (cple/plekspec-name (car ks)) i))))
+
+(def- mk-nkids ((ks (list cnode/NodeTreeKSpec)) (i i64) (acc (map str i64))) -> (map str i64)
+  (if (null ks) acc (mk-nkids (cdr ks) (fx+ i 1) (put acc (cnode/nodetreekspec-name (car ks)) i))))
+
+;; Test 5: Pure GPU PTX bridge helpers from PleSpec & NodeCfg into ml.cuda_ple & ml.cuda_node_tree.
+(def test-gpu-bridges () -> i64
+  (let* ((xs (f64-vec-from-list (list 0.0 10.0  2.0 10.0  4.0 10.0  8.0 10.0)))
+         (spec (tab/ple-fit-quantiles xs 4 2 4 1e-9))
+         (pcfg (tab/ple-spec->cuda-cfg spec 'bf16 128 t))
+         (co (tab/ple-spec-col-offsets spec))
+         (_1 (assert-true (cple/ple-cfg-ok-p pcfg) "ple-spec->cuda-cfg valid"))
+         (_2 (assert-true (fx= (i32-vec-ref co 0) 0) "ple CSR col_off[0] == 0"))
+         (_3 (assert-true (fx= (i32-vec-ref co 2) (tab/plespec-out-dim spec)) "ple CSR col_off[D] == D_ple"))
+         (pfwd (tab/ple-cuda-fwd-plan-build spec 'bf16 128 t
+                 (mk-refs (cple/ple-fwd-input-keys) 0 (map))
+                 (mk-kids (cple/ple-fwd-kernels pcfg) 1 (map))))
+         (pbwd (tab/ple-cuda-bwd-plan-build spec 'bf16 128 t
+                 (mk-refs (cple/ple-bwd-input-keys) 0 (map))
+                 (mk-kids (cple/ple-bwd-kernels pcfg) 1 (map))))
+         (_4 (assert-true (fx= (length (cple/pleplan-out-regs pfwd)) 1) "ple fwd plan has 1 output"))
+         (_5 (assert-true (fx= (length (cple/pleplan-out-regs pbwd)) 3) "ple bwd plan has 3 outputs"))
+         (ncfg (tab/node-cfg 16 8 6 3 'sparse 1.5))
+         (gcfg (tab/node-cfg->cuda-cfg ncfg 'bf16 256 nil))
+         (_6 (assert-true (cnode/node-cfg-ok-p gcfg) "node-cfg->cuda-cfg valid"))
+         (nfwd (tab/node-cuda-fwd-plan-build ncfg 'bf16 256 nil
+                 (mk-refs (cnode/node-fwd-input-keys gcfg) 0 (map))
+                 (mk-nkids (cnode/node-fwd-kernels gcfg) 1 (map))))
+         (ntrn (tab/node-cuda-train-plan-build ncfg 'bf16 256 nil
+                 (mk-refs (cnode/node-train-input-keys gcfg) 0 (map))
+                 (mk-nkids (cnode/node-train-kernels gcfg) 1 (map))))
+         (_7 (assert-true (fx> (length (cnode/nodetreeplan-lines nfwd)) 0) "node fwd plan built"))
+         (_8 (assert-true (fx> (length (cnode/nodetreeplan-lines ntrn)) 0) "node train plan built")))
+    0))
+
 (def main () -> str
   (let* ((_1 (test-ple))
          (_2 (test-sparse-gate))
          (_3 (test-node-autograd))
-         (_4 (test-dense-fm)))
+         (_4 (test-dense-fm))
+         (_5 (test-gpu-bridges)))
     "M21_TABULAR_LAYERS_OK"))
