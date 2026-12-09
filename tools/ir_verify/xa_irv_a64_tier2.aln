@@ -1482,8 +1482,8 @@
                      (put tmap "sp" (cat "fp:" (str (fx+ so 8)))))
                     (t tmap))))
            (put t1 (cat "g:" (str dst)) (cat "inst:" (str idx)))))
-        ;; rep movs/stos (54/55): arbitrary memory write -> drop m:*/hclean/f64clean and invalidate rcx/rsi/rdi
-        ((or (equal op 54) (equal op 55))
+        ;; rep movs/stos (54/55/243/244): arbitrary memory write -> drop m:*/hclean/f64clean and invalidate regs
+        ((or (equal op 54) (equal op 55) (equal op 243) (equal op 244))
          (xav-t2-step-tok-x64-default ins idx
            (xav-t2-drop-all-mem (map-keys tmap) (del (del tmap "hclean") "f64clean"))))
         ;; mov r, imm64 (4 dst imm)

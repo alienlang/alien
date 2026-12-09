@@ -376,8 +376,8 @@
     (cat fn-name "@" (str idx) ": MIR instruction is not a list")
     (let ((op (car ins))
           (alen (xav-list-len ins)))
-      (if (or (not (numberp op)) (< op 0) (> op 242) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
-        (cat fn-name "@" (str idx) ": MIR opcode out of range 0..242: " (str op))
+      (if (or (not (numberp op)) (< op 0) (> op 244) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+        (cat fn-name "@" (str idx) ": MIR opcode out of range 0..244: " (str op))
         (case op
           ((0 5 6 7 8 9 15 16 17 47 180)
            (xav-amir-check-inst-labels ins fn-name idx local-lbls fn-entries code-lbls strict-p op alen))
@@ -1077,12 +1077,12 @@
                               (or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60)))
                        (fx+ idx 1)
                        blk-start)))
-       (if (or (not (numberp op)) (< op 0) (> op 242) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+       (if (or (not (numberp op)) (< op 0) (> op 244) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
          (values nil 0)
          (bind (rmask wmask _xrm _xwm) (xav-amir-rw-masks ins)
            (bind (d1 tk1)
              (cond
-               ((or (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 59) (fx= op 177) (fx= op 178)) (values nil 0))
+               ((or (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 243) (fx= op 244) (fx= op 59) (fx= op 177) (fx= op 178)) (values nil 0))
                ((fx= op 60)
                 (let ((tlbl (if (and (pairp jtbls) (not (null imap)))
                               (xav-amir-jtbl-find-mov imap blk-start (fx- idx 1) (xav-i1 ins) 3)
@@ -1836,6 +1836,7 @@
     ((3 39 41 43 45 188 190 72 73 74 136 144) (xav-i3 ins))
     ((17 71 79 92) (xav-i2 ins))
     (18 (xav-i1 ins))
+    ((243 244) 0)
     (else -1)))
 
 ;; The only frame addresses a GPR may hand out: the canonical prologue `push rbp` (the caller's frame pointer, checked
@@ -2063,6 +2064,15 @@
           "rep movs writes through a rip-relative label address in rdi")
          ((and (fx> (map-len fpm) 0) (not (fx= (fxand (get-or fpm 37 0) 64) 0)))
           "rep movs reads through a rip-relative label address in rsi")
+         (t "")))
+      ((243 244)
+       (cond
+         ((not (fx= (fxand (xav-fp-mask fpm) 128) 0)) "rep stos through a frame-derived rdi")
+         ((xav-tc-any-p fpm 128 0) "rep stos through a thread-context rdi")
+         ((and (fx> (map-len fpm) 0) (not (fx= (fxand (get-or fpm 36 0) 128) 0)))
+          "rep stos through a local code label or jump-table rdi")
+         ((and (fx> (map-len fpm) 0) (not (fx= (fxand (get-or fpm 37 0) 128) 0)))
+          "rep stos writes through a rip-relative label address in rdi")
          (t "")))
       (53
        (cond
