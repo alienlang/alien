@@ -686,7 +686,8 @@ Together with the 6 `pvec-*` operations above, these **6** embedded public stdli
 - **[`vec-get-or`](../src/xa_stdlib_embed.aln#L1201):**
   - **Signature:** `(vec-get-or v i default)`
   - **Cap:** `pure`
-  - **Polymorphic Type & Semantics:** `(vec a) i64 a -> a` (and on `(tuple T1 ... TN)` with constant `i`: `Ti` when in bounds, or `default`'s type when out of bounds). Safe flat-vector lookup supporting negative indices (`-1` = last) and arbitrary-precision BigInt indices; returns `default` when out of bounds (preserving present `nil` elements). Raises `vec-get-or: expected vec` or `vec-get-or: expected integer index` on invalid types. **Uniqueness**: borrows `!vec` arg 0 without consuming ownership; arg 2 `default` is consumed.
+  - **Polymorphic Type & Semantics:** `(vec a) i64 a -> a` (and on `(tuple T1 ... TN)` with constant `i`: `Ti` when in bounds, or `default`'s type when out of bounds).
+  - **Bounds, Errors & Uniqueness:** Safe flat-vector lookup supporting negative indices (`-1` = last) and arbitrary-precision BigInt indices; returns `default` when out of bounds (preserving present `nil` elements). Raises `vec-get-or: expected vec` or `vec-get-or: expected integer index` on invalid types. Borrows `!vec` arg 0 without consuming ownership; arg 2 `default` is consumed.
 - **[`pvec-get-or`](../src/xa_stdlib_embed.aln#L1211):**
   - **Signature:** `(pvec-get-or pv i default)`
   - **Cap:** `pure`
