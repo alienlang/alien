@@ -817,6 +817,19 @@ static uint16_t udp_v4_csum(const uint8_t src_ip[4], const uint8_t dst_ip[4], co
     uint16_t c = inet_csum_fold(sum);
     return c == 0 ? 0xffffu : c;
 }
+static int udp_v4_csum_valid(const uint8_t src_ip[4], const uint8_t dst_ip[4], const uint8_t *udp, size_t ulen) {
+    uint16_t rx_csum = (uint16_t)(((uint16_t)udp[6] << 8) | udp[7]);
+    if (rx_csum == 0) return 1;
+    uint32_t sum = 0;
+    sum += ((uint32_t)src_ip[0] << 8) | src_ip[1];
+    sum += ((uint32_t)src_ip[2] << 8) | src_ip[3];
+    sum += ((uint32_t)dst_ip[0] << 8) | dst_ip[1];
+    sum += ((uint32_t)dst_ip[2] << 8) | dst_ip[3];
+    sum += 17u + (uint32_t)ulen;
+    for (size_t i = 0; i + 1 < ulen; i += 2) sum += ((uint32_t)udp[i] << 8) | udp[i + 1];
+    if (ulen & 1u) sum += (uint32_t)udp[ulen - 1] << 8;
+    return inet_csum_fold(sum) == 0;
+}
 /* Deterministic static-MAC (02:41:4f:53:00:01) IPv4+UDP responder for CAPSTONE-KVM-V1 Deviation D3. */
 static void handle_udp_peer_frame(int fd, const uint8_t *f, size_t len) {
     static const uint8_t peer_mac[6] = {0x02, 0x41, 0x4f, 0x53, 0x00, 0x01};
@@ -824,6 +837,7 @@ static void handle_udp_peer_frame(int fd, const uint8_t *f, size_t len) {
     if (memcmp(f, peer_mac, 6) != 0 || f[12] != 0x08 || f[13] != 0x00) return;
     const uint8_t *ip = f + 14;
     if (ip[0] != 0x45 || ip[9] != 17) return;
+    if ((ip[6] & 0x3fu) | ip[7]) return;
     size_t ip_len = ((size_t)ip[2] << 8) | ip[3];
     if (ip_len < 20 + 8 + 16 || ip_len > 20 + 8 + 1400 || 14 + ip_len > len) return;
     if (ipv4_hdr_csum(ip) != 0 || memcmp(ip + 16, opt.udp_peer_ip, 4) != 0) return;
@@ -832,6 +846,7 @@ static void handle_udp_peer_frame(int fd, const uint8_t *f, size_t len) {
     uint16_t dst_port = (uint16_t)(((uint16_t)udp[2] << 8) | udp[3]);
     size_t udp_len = ((size_t)udp[4] << 8) | udp[5];
     if (dst_port != opt.udp_peer_port || udp_len < 8 + 16 || udp_len > 8 + 1400 || udp_len != ip_len - 20) return;
+    if (!udp_v4_csum_valid(ip + 12, ip + 16, udp, udp_len)) return;
     const uint8_t *up = udp + 8;
     size_t ulen = udp_len - 8;
     if (memcmp(up, "AOSREQ1\0", 8) != 0) return;

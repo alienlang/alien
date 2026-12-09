@@ -84,13 +84,13 @@
 ;; Expected leaf counts for the unprivileged module, privileged D4a x86-64 ISA module, and Capstone Wave 1-3 module.
 (def- want-leaf-fns () -> i64 60)
 (def- want-isa-fns () -> i64 6)
-(def- want-capstone-fns () -> i64 55)
+(def- want-capstone-fns () -> i64 56)
 
 ;; Exact ordered D4a ISA exports emitted by xa-uk-isa-src in kernel_emit.aln.
 (def- expected-isa-exports () -> (list str)
   (list "uk_in8" "uk_out8" "uk_out16" "uk_rdtsc" "uk_rdmsr" "uk_wrmsr"))
 
-;; Exact 55 Capstone Wave 1-3 exports emitted by xa-capstone-mod-src in capstone_leaves.aln.
+;; Exact 56 Capstone Wave 1-3 exports emitted by xa-capstone-mod-src in capstone_leaves.aln.
 (def- expected-capstone-exports () -> (list str)
   (list "sha256_init_k0" "sha256_init_k1" "sha256_init" "sha256_compress" "sha256_update" "sha256_final"
         "cap_sha256" "cap_aosb1_leaf" "cap_aosb1_node" "cap_crc32c" "aosc_slot_ok" "cap_aosc_valid"
@@ -103,7 +103,7 @@
         "capstone_consent_mint_admit"
         "os_net_zone_v4" "os_net_zone_ok" "os_net_prov_ok"
         "os_net_dial_allowed_core" "os_net_tx_chunk_ok" "os_net_rx_chunk_ok"
-        "capstone_export_admit"))
+        "capstone_export_tx_ok" "capstone_export_admit"))
 
 ;; Checks a fixed proper-list length without trusting arbitrary parsed S-expressions.
 (def- list-size-p ((value any) (n i64)) -> bool
