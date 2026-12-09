@@ -6848,10 +6848,10 @@ private fun xaAirRtW1dEccInv(): Any? {
                 listOf(
                     listOf("st", "ptr", listOf("alloca", 400L)),
                     listOf("fp", "ptr", "st"),
-                    listOf("gp", "ptr", listOf("+", "st", 80L)),
-                    listOf("dv", "ptr", listOf("+", "st", 160L)),
-                    listOf("ev", "ptr", listOf("+", "st", 240L)),
-                    listOf("mp", "ptr", listOf("+", "st", 320L)),
+                    listOf("gp", "ptr", listOf("ptr+", "st", 80L)),
+                    listOf("dv", "ptr", listOf("ptr+", "st", 160L)),
+                    listOf("ev", "ptr", listOf("ptr+", "st", 240L)),
+                    listOf("mp", "ptr", listOf("ptr+", "st", 320L)),
                     listOf("src", "ptr", listOf("i64->ptr", "ap")),
                     listOf("dst", "ptr", listOf("i64->ptr", "dp")),
                     listOf("mask", "i64", 67108863L),
@@ -7394,7 +7394,7 @@ private fun xaAirRtW1dEccInvPub(): Any? {
                 listOf(
                     listOf("xy", "ptr", listOf("alloca", 64L)),
                     listOf("xp", "ptr", "xy"),
-                    listOf("yp", "ptr", listOf("+", "xy", 32L)),
+                    listOf("yp", "ptr", listOf("ptr+", "xy", 32L)),
                     listOf("s", "ptr", listOf("i64->ptr", "ap")),
                     listOf("dst", "ptr", listOf("i64->ptr", "dp")),
                     listOf("a0", "i64", listOf("load", "i64", "s", 0L)),
