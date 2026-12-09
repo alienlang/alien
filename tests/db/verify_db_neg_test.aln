@@ -83,6 +83,7 @@
          (p14 (sub-once (sub-once p-src oob-blk "" "p14-drop") first-pr (cat p14-def first-pr) "p14-ins"))
          (p14b (sub-once p-src first-pr (cat "abbrev move_ranges := @AlienDbExtracted.move_ranges\n" first-pr) "p14b"))
          (p14c (sub-once p-src first-pr (cat "opaque move_ranges : AVal → AVal → AVal → AVal → AVal\n" first-pr) "p14c"))
+         (p15 (sub-once p-src "theorem alnr_route_gid_spec\n" "protected theorem alnr_route_gid_spec\n" "p15"))
          (n3-body (cat "namespace AVal\ndef int (_ : Int) : AlienPrelude.AVal := AlienPrelude.AVal.nil\n"
                        "def nil : AlienPrelude.AVal := AlienPrelude.AVal.err \"i64-range\"\nend AVal\n\n"
                        oob-stmt ":= by simp only [move_ranges, mkDanRoute_is, aGuardTy, AVal.int, AVal.nil, aGuard, aIn61, ite_true, Bool.false_eq_true, ite_false]\n\n"))
@@ -119,6 +120,7 @@
       (expect-reject root tdir "P14_def" "AlienDbExtractedProof.lean" p14 "shadowing extracted symbol 'move_ranges'")
       (expect-reject root tdir "P14_abbrev" "AlienDbExtractedProof.lean" p14b "shadowing extracted symbol 'move_ranges'")
       (expect-reject root tdir "P14_opaque" "AlienDbExtractedProof.lean" p14c "forbidden token")
+      (expect-reject root tdir "P15_protected_thm" "AlienDbExtractedProof.lean" p15 "protected")
       (expect-reject root tdir "N3_prelude_ctor_shadow" "AlienDbExtractedProof.lean" n3 "shadowing prelude symbol 'AVal'")
       (expect-reject root tdir "N3b_prelude_def_shadow" "AlienDbExtractedProof.lean" n3b "shadowing prelude symbol 'aFxHalf'")
       (expect-reject root tdir "N3_qual_ctor_shadow" "AlienDbExtractedProof.lean" n3-qual "shadowing prelude symbol 'AVal'")
@@ -154,7 +156,15 @@
                         "m01"))
          (m02 (sub-once m-src "def areaOverlapSum (d n_src n_dst : Int) : Nat → Int\n  | 0 => 0\n"
                         "def areaOverlapSum (d n_src n_dst : Int) : Nat → Int\n  | 0 => 1\n"
-                        "m02")))
+                        "m02"))
+         (m03 (sub-once
+                (sub-once m-src "def areaOverlapSum " "protected def areaOverlapSum " "m03-prot")
+                "#print axioms p1_plain\n"
+                "def _root_.areaOverlapSum (_d _ns _nd : Int) : Nat → Int := fun _ => 0\n#print axioms p1_plain\n"
+                "m03-root"))
+         (m04 (sub-once m-src "#print axioms p1_plain\n"
+                        "def _root_.clampRange (_x _lo _hi : Int) : Int := 0\n#print axioms p1_plain\n"
+                        "m04")))
     (progn
       (expect-pass root s-path "S00_control")
       (expect-pass root m-path "M00_control")
@@ -166,9 +176,11 @@
       (expect-reject root tdir "N8_literal_retarget_safety" "AlienDbSafety.lean" n8 "statement contract mismatch")
       (expect-reject root tdir "M01" "MediaProofs.lean" m01 "shadowing extracted symbol 'png_geom_png_expected_bytes_typed'")
       (expect-reject root tdir "M02_pattern_def_tamper" "MediaProofs.lean" m02 "statement contract mismatch")
+      (expect-reject root tdir "M03_protected_def_decoy" "MediaProofs.lean" m03 "protected")
+      (expect-reject root tdir "M04_root_decoy_only" "MediaProofs.lean" m04 "_root_.")
       0)))
 
-;; CLI entrypoint: run all positive controls and 24 verify-db / extracted+prelude-shadow / contract mutation rejections.
+;; CLI entrypoint: run all positive controls and 27 verify-db / extracted+prelude-shadow / contract mutation rejections.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((root (find-root)))
     (sh/with-temp-dir "verify_db_neg"
@@ -176,5 +188,5 @@
         (progn
           (run-extracted-proof-cases root tdir)
           (run-safety-and-media-cases root tdir)
-          (print "[OK] verify_db_neg_test: 4 controls passed and all 24 verify-db/contract/shadow mutations rejected")
+          (print "[OK] verify_db_neg_test: 4 controls passed and all 27 verify-db/contract/shadow mutations rejected")
           0)))))
