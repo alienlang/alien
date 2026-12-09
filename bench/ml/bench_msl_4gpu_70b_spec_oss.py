@@ -751,7 +751,7 @@ def _merge_results(args):
     doc = {
         "meta": {
             "benchmark": "MSL-12: 4x A100-SXM4-80GB (PCIe-only) TP4 Real Llama-3.3-70B Lossless Speculative Decoding",
-            "gpu": "NVIDIA A100-SXM4-80GB (PG509-210), PCIe-only, no NVLink",
+            "gpu": "NVIDIA A100-SXM4-80GB (PCIe-only, no NVLink)",
             "world": 4,
             "interconnect": "PCIe/SHM oneshot/twoshot AllReduce",
             "nccl_shm_disable": int(pt.get("nccl_shm_disable", 0)),

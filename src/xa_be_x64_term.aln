@@ -2543,8 +2543,8 @@
       (cond
         ((not (numberp op))
          (cons (cat "non-integer opcode at #" (str idx)) errs))
-        ((or (fx< op 0) (fx> op 242) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
-         (cons (cat "opcode out of range 0..242 at #" (str idx)) errs))
+        ((or (fx< op 0) (fx> op 244) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+         (cons (cat "opcode out of range 0..244 at #" (str idx)) errs))
         ((fx= op 191)
          (if (or (null (cdr ins))
                  (and (null (cdr (cdr ins))) (numberp (nth 1 ins)) (not (f64p (nth 1 ins))) (>= (nth 1 ins) 0)
@@ -2644,7 +2644,7 @@
      (if (and (xa-proper-list-p ins) (fx= (xa-list-len ins) 2) (xa-be-x64-chk-reg-p (nth 1 ins)))
        errs
        (cons (cat "invalid rdrand/rdseed operand at #" (str idx)) errs)))
-    ((or (and (fx>= op 227) (fx<= op 234)) (fx= op 237))
+    ((or (and (fx>= op 227) (fx<= op 234)) (fx= op 237) (fx= op 243) (fx= op 244))
      (if (and (xa-proper-list-p ins) (fx= (xa-list-len ins) 1))
        errs
        (cons (cat "unexpected operand on 0-arg ISA op at #" (str idx)) errs)))
