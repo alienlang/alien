@@ -10,7 +10,23 @@
 </head>
 <body>
   <main id="shell-root" class="shell-root">
-    <canvas id="desktop-canvas" class="desktop-canvas" tabindex="0" aria-label="AlienOS Shell Display"></canvas>
+    <header id="shell-bar" class="shell-bar" role="toolbar" aria-label="AlienOS Shell Controls">
+      <div id="lock-controls" class="control-group">
+        <input id="unlock-passphrase" class="pass-input" type="password" autocomplete="off" placeholder="Passphrase" aria-label="Unlock passphrase" />
+        <button id="btn-unlock" class="ctrl-btn" type="button">Unlock</button>
+      </div>
+      <div id="app-controls" class="control-group">
+        <button id="btn-launch-files" class="ctrl-btn" type="button">AlienFiles</button>
+        <button id="btn-launch-pic" class="ctrl-btn" type="button">AlienPic</button>
+        <button id="btn-launch-inspector" class="ctrl-btn" type="button">Inspector</button>
+        <button id="btn-launch-browser" class="ctrl-btn" type="button">AlienBrowser</button>
+        <button id="btn-lock-sak" class="ctrl-btn ctrl-btn-warn" type="button">Lock / SAK</button>
+      </div>
+      <span id="shell-status" class="shell-status" aria-live="polite">Locked</span>
+    </header>
+    <div id="canvas-stage" class="canvas-stage">
+      <canvas id="desktop-canvas" class="desktop-canvas" tabindex="0" aria-label="AlienOS Shell Display"></canvas>
+    </div>
     <input id="ime-proxy" class="ime-proxy" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-hidden="true" tabindex="-1" />
   </main>
   <script type="module" src="./desktop_host.mjs"></script>
