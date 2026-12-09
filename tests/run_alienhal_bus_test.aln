@@ -6,7 +6,7 @@
 ;;;   2. GPIO (PL061, BCM2835): serialized config, AFSEL mux clear, read, write-readback mismatch, grants.
 ;;;   3. SPI (PL022+GPIO CS, DW native FIFO & GPIO CS, BCM2835): CR0 SPO/SPH, prescaler, CS readback, cleanup.
 ;;;   4. I2C (DW, BCM2835 BSC): FS/SS timing, even BSC div, delayed STOP/NACK+CLR_TX_ABRT, repeated START, deadline.
-;;;   5. DMA (ARM PL080): ID verify, bus-offset translation, 12-bit chunking, Active/Halt retirement & quarantine.
+;;;   5. DMA (ARM PL080): ID verify, bus-offset translation, 12-bit chunking, direct E=0 disable retirement & quarantine.
 ;;;   6. SPI-NOR (read-only v1): pointer SFDP (0x80/0x100), per-part UID, qualified SpinorBound, >16 MiB, overflow.
 ;;;   7. SPI-NAND (read-only v1): per-vendor ECC, exact IDs, BUF+ECC_EN, 13-bit 4K+256B spare, overflow, allowlist.
 ;;;   8. MMIO contract, fault-cut, elapsed-time and readback-latch negative probes.
@@ -107,8 +107,8 @@
                                        (spi/spigpiocs-clr-off g) (spi/spigpiocs-rd-off g)
                                        (spi/spigpiocs-mask g) (spi/spigpiocs-active-high g)
                                        (spi/spigpiocs-is-set-clr g)))))
-         (r (sim/sim-run spi/spi-step (spi/spi-init-begin cfg) bus 64)))
-    (match (spi/spi-port-from-init cfg (sim/simrunres-out r))
+         (r (sim/sim-run spi/spi-step (spi/spi-init-begin cfg 1) bus 64)))
+    (match (spi/spi-port-from-init cfg 1 (sim/simrunres-out r))
       ((res/Ok p) p)
       ((res/Err _) (error "bad test SpiCfg")))))
 
@@ -312,8 +312,8 @@
          (p-pl-m1 (mk-spi-port c-pl-m1)) (p-dw-nat (mk-spi-port c-dw-nat))
          (p-dw-gcs (mk-spi-port c-dw-gcs)) (p-bcm (mk-spi-port c-bcm))
          (p-to (mk-spi-port (spi/make-spicfg 1 0 0 0 200000000 8 50 2 8 (res/Some gcs))))
-         (r-i1 (sim/sim-run spi/spi-step (spi/spi-init-begin c-pl-m1) (with-std-gcs (sim/sim-spi-loopback 1 0 0)) 64))
-         (r-i1-m2 (sim/sim-run spi/spi-step (spi/spi-init-begin c-pl-m2) (with-std-gcs (sim/sim-spi-loopback 1 0 0)) 64))
+         (r-i1 (sim/sim-run spi/spi-step (spi/spi-init-begin c-pl-m1 1) (with-std-gcs (sim/sim-spi-loopback 1 0 0)) 64))
+         (r-i1-m2 (sim/sim-run spi/spi-step (spi/spi-init-begin c-pl-m2 2) (with-std-gcs (sim/sim-spi-loopback 1 0 0)) 64))
          (regs1 (sim/simmmio-regs (sim/simbus-mmio (sim/simrunres-bus r-i1))))
          (regs2 (sim/simmmio-regs (sim/simbus-mmio (sim/simrunres-bus r-i1-m2))))
          (r-x1 (sim/sim-run spi/spi-step (spi/spi-xfer-begin p-pl-m1 "SPI1" nil) (with-std-gcs (sim/sim-spi-loopback 1 0 1)) 128))
@@ -369,7 +369,7 @@
                              (sim/sim-with-fault-at (with-std-gcs (sim/sim-spi-loopback 1 0 0)) 11) 128))
          (r-after (sim/sim-run spi/spi-step (spi/spi-xfer-begin p-pl "NEXT" nil)
                                (sim/sim-with-fault-at (sim/simrunres-bus r-flt) 0) 128))
-         (r-cr1-stk (sim/sim-run spi/spi-step (spi/spi-init-begin c-pl)
+         (r-cr1-stk (sim/sim-run spi/spi-step (spi/spi-init-begin c-pl 1)
                                  (sim/sim-with-stuck-reg (with-std-gcs (sim/sim-spi-loopback 1 0 0)) 4 2) 64))
          (r-dw-ser (sim/sim-run spi/spi-step (spi/spi-xfer-begin p-dw-nat "AB" nil)
                                 (sim/sim-with-stuck-reg (sim/sim-spi-loopback 2 1 0) 16 0) 64))
@@ -416,24 +416,38 @@
                    (err-p (sim/simrunres-out r-gcs-af) 1 "ERR_STATE")
                    (not (sim/simbus-cs-on (sim/simrunres-bus r-gcs-af))))))))
 
-;; SPI R5/R6 regressions: explicit CS dirty latch, epoch-bound recovery (reject stale init replay), GPIO CS init check.
+;; SPI R5-R7 regressions: explicit CS dirty latch, attach-id + epoch-bound recovery, GPIO CS init check.
 (def- test-spi-r5 () -> (list (pair str bool))
   (let* ((gcs (std-gcs))
          (c-bcm (spi/make-spicfg (spi/SPI-KIND-BCM2835) 2 1 0 200000000 32 50 16 16 (res/None)))
          (c-bcm2 (spi/make-spicfg (spi/SPI-KIND-BCM2835) 3 1 0 200000000 32 50 16 16 (res/None)))
          (c-pl (spi/make-spicfg (spi/SPI-KIND-PL022) 0 0 0 200000000 8 50 16 8 (res/Some gcs)))
-         (r-init0 (sim/sim-run spi/spi-step (spi/spi-init-begin c-bcm) (sim/sim-spi-loopback 3 2 0) 64))
-         (p-bcm (match (spi/spi-port-from-init c-bcm (sim/simrunres-out r-init0)) ((res/Ok p) p) ((res/Err e) (error e))))
+         (r-bad-aid (sim/sim-run spi/spi-step (spi/spi-init-begin c-bcm 0) (sim/sim-spi-loopback 3 2 0) 16))
+         (r-init0 (sim/sim-run spi/spi-step (spi/spi-init-begin c-bcm 1) (sim/sim-spi-loopback 3 2 0) 64))
+         (p-bcm (match (spi/spi-port-from-init c-bcm 1 (sim/simrunres-out r-init0)) ((res/Ok p) p) ((res/Err e) (error e))))
          (o0 (sim/simmmio-op-count (sim/simbus-mmio (sim/simrunres-bus r-init0))))
          (r-cs-flt (sim/sim-run spi/spi-step (spi/spi-cs-begin p-bcm t)
                                 (sim/sim-with-fault-at (sim/simrunres-bus r-init0) (fx+ o0 3)) 32))
          (p-dirty (spi/spi-port-record p-bcm (sim/simrunres-out r-cs-flt)))
          (r-blk (sim/sim-run spi/spi-step (spi/spi-xfer-begin p-dirty "X" nil) (sim/simrunres-bus r-cs-flt) 16))
-         (r-init2 (sim/sim-run spi/spi-step (spi/spi-init-begin c-bcm2) (sim/sim-spi-loopback 3 3 0) 64))
-         (forge-none (match (spi/spi-port-from-init c-bcm (core/hal-ok (ht/DvNone) 0)) ((res/Err _) t) (_ nil)))
+         (r-init2 (sim/sim-run spi/spi-step (spi/spi-init-begin c-bcm2 1) (sim/sim-spi-loopback 3 3 0) 64))
+         (forge-none (match (spi/spi-port-from-init c-bcm 1 (core/hal-ok (ht/DvNone) 0)) ((res/Err _) t) (_ nil)))
+         (forge-aid0 (match (spi/spi-port-from-init c-bcm 0 (sim/simrunres-out r-init0)) ((res/Err tok) (equal tok "ERR_STATE")) (_ nil)))
          (forge-other (match (spi/spi-port-recover p-dirty (sim/simrunres-out r-init2)) ((res/Err _) t) (_ nil)))
          (replay-stale0 (match (spi/spi-port-recover p-dirty (sim/simrunres-out r-init0)) ((res/Err tok) (equal tok "ERR_RIGHTS")) (_ nil)))
          (r-rec1 (sim/sim-run spi/spi-step (spi/spi-recover-begin p-dirty) (sim/sim-with-fault-at (sim/simrunres-bus r-cs-flt) 0) 64))
+         (init-reject-rec1 (match (spi/spi-port-from-init c-bcm 1 (sim/simrunres-out r-rec1))
+                             ((res/Err tok) (equal tok "ERR_RIGHTS")) (_ nil)))
+         (init-reject-xaid (match (spi/spi-port-from-init c-bcm 2 (sim/simrunres-out r-init0))
+                             ((res/Err tok) (equal tok "ERR_RIGHTS")) (_ nil)))
+         (r-init-b (sim/sim-run spi/spi-step (spi/spi-init-begin c-bcm 2) (sim/sim-spi-loopback 3 2 0) 64))
+         (p-b (match (spi/spi-port-from-init c-bcm 2 (sim/simrunres-out r-init-b)) ((res/Ok p) p) ((res/Err e) (error e))))
+         (ob0 (sim/simmmio-op-count (sim/simbus-mmio (sim/simrunres-bus r-init-b))))
+         (r-b-flt (sim/sim-run spi/spi-step (spi/spi-cs-begin p-b t)
+                               (sim/sim-with-fault-at (sim/simrunres-bus r-init-b) (fx+ ob0 3)) 32))
+         (p-b-dirty (spi/spi-port-record p-b (sim/simrunres-out r-b-flt)))
+         (xattach-rej (match (spi/spi-port-recover p-b-dirty (sim/simrunres-out r-rec1))
+                        ((res/Err tok) (equal tok "ERR_RIGHTS")) (_ nil)))
          (rec-epoch-ok (match (spi/spi-port-recover p-dirty (sim/simrunres-out r-rec1))
                          ((res/Ok p1)
                           (let* ((o1 (sim/simmmio-op-count (sim/simbus-mmio (sim/simrunres-bus r-rec1))))
@@ -445,20 +459,23 @@
                                  (r-rec2 (sim/sim-run spi/spi-step (spi/spi-recover-begin p-d2)
                                                       (sim/sim-with-fault-at (sim/simrunres-bus r-de-flt) 0) 64))
                                  (rec2-ok (match (spi/spi-port-recover p-d2 (sim/simrunres-out r-rec2))
-                                            ((res/Ok p2) (and (not (spi/spiport-dirty p2)) (fx= (spi/spiport-epoch p2) 2)))
+                                            ((res/Ok p2) (and (not (spi/spiport-dirty p2)) (fx= (spi/spiport-epoch p2) 2)
+                                                              (fx= (spi/spiport-attach-id p2) 1)))
                                             (_ nil))))
-                            (and (fx= (spi/spiport-epoch p1) 1) (spi/spiport-dirty p-d2)
+                            (and (fx= (spi/spiport-epoch p1) 1) (fx= (spi/spiport-attach-id p1) 1) (spi/spiport-dirty p-d2)
                                  (fx= (spi/spiport-epoch p-d2) 2) replay-rec1 rec2-ok)))
                          (_ nil)))
          (b-in (sim/sim-spi-with-gcs-input (with-std-gcs (sim/sim-spi-loopback 1 0 0))))
          (b-af (sim/sim-spi-with-gcs-afsel (with-std-gcs (sim/sim-spi-loopback 1 0 0))))
-         (r-in (sim/sim-run spi/spi-step (spi/spi-init-begin c-pl) b-in 32))
-         (r-af (sim/sim-run spi/spi-step (spi/spi-init-begin c-pl) b-af 32)))
-    (list (ck "BCM explicit CS fault marks dirty & blocks xfer; stale same-cfg init & prior recovery proofs rejected"
-              (and (err-p (sim/simrunres-out r-cs-flt) 3 "ERR_DEV_FAULT")
+         (r-in (sim/sim-run spi/spi-step (spi/spi-init-begin c-pl 3) b-in 32))
+         (r-af (sim/sim-run spi/spi-step (spi/spi-init-begin c-pl 4) b-af 32)))
+    (list (ck "BCM explicit CS fault marks dirty & blocks xfer; stale/cross-attachment proofs rejected"
+              (and (err-p (sim/simrunres-out r-bad-aid) 1 "ERR_ARG")
+                   (err-p (sim/simrunres-out r-cs-flt) 3 "ERR_DEV_FAULT")
                    (spi/spi-outcome-dirty-p (sim/simrunres-out r-cs-flt)) (spi/spiport-dirty p-dirty)
                    (err-p (sim/simrunres-out r-blk) 1 "ERR_STATE") (fx= (sim/simrunres-ops-run r-blk) 0)
-                   forge-none forge-other replay-stale0 rec-epoch-ok))
+                   forge-none forge-aid0 forge-other replay-stale0 init-reject-rec1 init-reject-xaid
+                   (spi/spiport-dirty p-b-dirty) (fx= (spi/spiport-attach-id p-b-dirty) 2) xattach-rej rec-epoch-ok))
           (ck "SPI GPIO init checks PL061 DIR/AFSEL before writing latch (refuses input/AFSEL with ERR_STATE)"
               (and (err-p (sim/simrunres-out r-in) 1 "ERR_STATE")
                    (fx= (sim/simrunres-ops-run r-in) 2)
@@ -685,13 +702,13 @@
                      (fx= (get-or (sim/simmmio-regs (sim/simbus-mmio (sim/simrunres-bus r-chunk))) (dma/pl080-ch-lli 2) 99) 0)
                      (equal (get-or m 1056768 "") (sub nonunif 0 4095))
                      (equal (get-or m 1060863 "") (sub nonunif 4095 5001)))))
-          (ck "PL080 error & timeout halt+drain+disable+clear and report retired (diag=1)"
+          (ck "PL080 error & timeout directly clear E=0, confirm inactive & clear IRQs, reporting retired (diag=1)"
               (and (err-p (sim/simrunres-out r-err) 3 "ERR_DEV_FAULT")
                    (fx= (ht/dev-outcome-diag (sim/simrunres-out r-err)) 1)
                    (fx= (sim/simdmastate-enabled-chns (sim/simbus-dma (sim/simrunres-bus r-err))) 0)
                    (err-p (sim/simrunres-out r-to-ret) 3 "ERR_DEV_TIMEOUT")
                    (fx= (ht/dev-outcome-diag (sim/simrunres-out r-to-ret)) 1)))
-          (ck "PL080 unconfirmed halt timeout reports quarantined (diag=0)"
+          (ck "PL080 unconfirmed direct E=0 disable timeout reports quarantined (diag=0)"
               (and (err-p (sim/simrunres-out r-quar) 3 "ERR_DEV_TIMEOUT")
                    (fx= (ht/dev-outcome-diag (sim/simrunres-out r-quar)) 0)))
           (ck "PL080 refuses already-active channel (diag=0); active P2M abort preserves FlowCntrl & stops ch"
@@ -1208,7 +1225,9 @@
                                       (with-std-gcs (sim/sim-spi-nor 1 0 15679512 sfdp "12345678" "ABCD" 0)) 1))
                                (r (sim/sim-run nor/spinor-step (nor/spinor-read-begin p-n100 b 301 1 0 4) bus 512)))
                           (and (err-p (sim/simrunres-out r) 1 "ERR_DEV_TIMEOUT")
-                               (equal (sim/simbus-tx-buf (sim/simrunres-bus r)) "")
+                               (fx= (sim/simrunres-ops-run r) 1)
+                               (fx= (sim/simmmio-elapsed-us (sim/simbus-mmio (sim/simrunres-bus r))) 0)
+                               (fx= (ht/dev-outcome-diag (sim/simrunres-out r)) 0)
                                (not (sim/simbus-cs-on (sim/simrunres-bus r))))))
                        (_ nil)))
          (c-ndw (spi/make-spicfg (spi/SPI-KIND-DW) 1 0 0 200000000 2000 49900 4 8 (res/Some (std-gcs))))
@@ -1221,7 +1240,9 @@
                                      (with-std-gcs (sim/sim-spi-nor 2 1 15679512 sfdp "12345678" "ABCD" 0)) 1))
                               (r (sim/sim-run nor/spinor-step (nor/spinor-read-begin p-ndw b 302 1 0 4) bus 512)))
                          (and (err-p (sim/simrunres-out r) 1 "ERR_DEV_TIMEOUT")
-                              (equal (sim/simbus-tx-buf (sim/simrunres-bus r)) "")
+                              (fx<= (sim/simrunres-ops-run r) 21)
+                              (fx= (sim/simmmio-elapsed-us (sim/simbus-mmio (sim/simrunres-bus r))) 0)
+                              (fx= (ht/dev-outcome-diag (sim/simrunres-out r)) 0)
                               (not (sim/simbus-cs-on (sim/simrunres-bus r))))))
                       (_ nil)))
          (scfg-n (spi/make-spicfg (spi/SPI-KIND-DW) 1 0 0 200000000 8 50 16 8 (res/Some (std-gcs))))
@@ -1256,7 +1277,9 @@
                                         (with-std-gcs (sim/sim-spi-nand 1 0 15706657 2048 64 pages (map) 24 0)) 1))
                                  (r (sim/sim-run nand/spinand-step (nand/spinand-read-page-begin p-n100 bw 311 1 62 0 8) bus 512)))
                             (and (err-p (sim/simrunres-out r) 1 "ERR_DEV_TIMEOUT")
-                                 (equal (sim/simbus-tx-buf (sim/simrunres-bus r)) "")
+                                 (fx= (sim/simrunres-ops-run r) 1)
+                                 (fx= (sim/simmmio-elapsed-us (sim/simbus-mmio (sim/simrunres-bus r))) 0)
+                                 (fx= (ht/dev-outcome-diag (sim/simrunres-out r)) 0)
                                  (not (sim/simbus-cs-on (sim/simrunres-bus r))))))
                          (_ nil))))
     (list (ck "NOR/NAND reserve current frame wire time on nested SPI waits (pre-CS & active-CS cleanup, 0 bytes clocked)"
