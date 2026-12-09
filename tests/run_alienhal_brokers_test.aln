@@ -921,6 +921,11 @@
   (if (or (fx<= n 0) (ht/drvstep-done step)) step
     (feed-torn-n wdt (feed-pet-triple wdt step n 4294967294 (fx+ n 1)) (fx- n 1))))
 
+;; Arm a PowerBroker on a wired SBSA watchdog in reg with timeout-ms and hardware WCV (wlo, whi).
+(def- arm-sbsa-pb ((pb pw/PowerBroker) (reg hc/HalReg) (sbsa ht/WatchdogOps) (timeout-ms i64) (wlo i64) (whi i64)) -> pw/PowerBroker
+  (let ((a (res/ok-val (pw/power-wdt-arm pb reg timeout-ms))))
+    (car (pw/power-wdt-arm-confirm (car a) reg (finish-sbsa-arm sbsa (cdr a) wlo whi)))))
+
 ;; Test R6 regressions: coherent hi-lo-hi WCV carry/tear (H1), stale counter rejection (H1), unwired-wdt panic commit (H2), 2 Hz WCV=1 rejection (M1).
 (def- test-wdt-coherence-and-unwired () -> (list (pair str bool))
   (let* ((sbsa (res/ok-val (pw/power-wdt-sbsa-ops 1000 30000 1000000)))
@@ -934,7 +939,8 @@
          (g2hz (wire-wdt g-nowdt-q 30 sbsa-2hz))
          ;; H1a: WCV high-word carry between reads (0:4294967294 -> 1:7499998) retries and succeeds on coherent read -> ERR_DEV_TIMEOUT (7399 ms <= 8000 ms fence)!
          (pbm (make-confirmed-pb t))
-         (pb-obs (res/ok-val (pw/power-observe-counter pbm g1m 100000 1)))
+         (pbm-1m (arm-sbsa-pb pbm g1m sbsa 30000 100000 1))
+         (pb-obs (res/ok-val (pw/power-observe-counter pbm-1m g1m 100000 1)))
          (adm1 (pw/power-admit pb-obs g1m (pw/make-poweradmitreq 71 1 1 1 1 1 7 (pw/PWR-POWEROFF) 3 0 0 0)))
          (fp1 (pw/power-final-pet-begin (pw/powerres-broker adm1) (pw/powerres-reg adm1) 71 2000 8000))
          (s-fp1 (let ((x (cdr (cdr fp1)))) (if (null x) (ht/drv-finish (ht/drv-idle-state) (hc/hal-err 1 "ERR_STATE" 0)) x)))
@@ -972,11 +978,12 @@
          (fp-nowdt-nq (pw/power-final-pet-begin (pw/powerres-broker kr-nq) (pw/powerres-reg kr-nq) rid-nq 2000 5000))
          (cm-nowdt-nq (pw/power-commit (car fp-nowdt-nq) (pw/powerres-reg kr-nq) 20 rid-nq 0 0 0 1 1))
          ;; M1: Low-frequency 2 Hz SBSA rejects exact 64-bit WCV=1 with observed now_cnt=0 and 100 ms fence (sets needs-immediate-reset = t)!
-         (pb-obs0 (res/ok-val (pw/power-observe-counter pbm g2hz 0 0)))
+         (pbm-2h (arm-sbsa-pb pbm g2hz sbsa-2hz 30000 2 0))
+         (pb-obs0 (res/ok-val (pw/power-observe-counter pbm-2h g2hz 0 0)))
          (adm-2hz (pw/power-admit pb-obs0 g2hz (pw/make-poweradmitreq 73 1 1 1 1 1 7 (pw/PWR-POWEROFF) 3 0 0 0)))
          (fp-2hz (pw/power-final-pet-begin (pw/powerres-broker adm-2hz) (pw/powerres-reg adm-2hz) 73 2000 100))
          (res-2hz-wcv1 (pw/power-final-pet-complete (car fp-2hz) (pw/powerres-reg adm-2hz) (finish-sbsa-pet sbsa-2hz (cdr (cdr fp-2hz)) 1 0) 0 0))
-         (res-2hz-wcv2 (pw/power-final-pet-complete (car fp-2hz) (pw/powerres-reg adm-2hz) (finish-sbsa-pet sbsa-2hz (cdr (cdr fp-2hz)) 2 0) 0 0)))
+         (res-2hz-wcv2 (pw/power-final-pet-complete (car fp-2hz) (pw/powerres-reg adm-2hz) (finish-sbsa-pet sbsa-2hz (cdr (cdr fp-2hz)) 3 0) 0 0)))
     (list
       (ck "H1 WCV high-word carry retries hi-lo-hi & coherent 1:7499998 rejects short fence (ERR_DEV_TIMEOUT)"
           (and (not (ht/drvstep-done torn1))
@@ -1017,14 +1024,14 @@
                (fx= (ht/dev-outcome-tag (pw/powerres-outcome cm-nowdt-ok)) 0)
                (equal (ht/dev-outcome-value (pw/powerres-outcome cm-nowdt-ok)) (ht/DvInt (pw/PWR-REBOOT)))
                (equal (ht/dev-outcome-token (pw/powerres-outcome cm-nowdt-nq)) "ERR_STATE")))
-      (ck "M1 2 Hz low-frequency SBSA rejects WCV=1 with now_cnt=0 & 100 ms fence; WCV=2 succeeds with 400 ms"
+      (ck "M1 2 Hz low-frequency SBSA rejects WCV=1 with now_cnt=0 & 100 ms fence; WCV=3 succeeds with 900 ms"
           (and (equal (ht/dev-outcome-token (cdr res-2hz-wcv1)) "ERR_DEV_TIMEOUT")
                (pw/powerbroker-needs-immediate-reset (car res-2hz-wcv1))
                (fx= (pw/powerbroker-commit-deadline-ms (car res-2hz-wcv1)) 2000)
                (fx= (ht/dev-outcome-tag (cdr res-2hz-wcv2)) 0)
-               (equal (ht/dev-outcome-value (cdr res-2hz-wcv2)) (ht/DvInt 400)))))))
+               (equal (ht/dev-outcome-value (cdr res-2hz-wcv2)) (ht/DvInt 900)))))))
 
-;; Test anti-re-anchoring & creep (H1), 2 Hz tick-phase uncertainty (H2), and exact 32,768 Hz programmed tick ceiling (M1).
+;; Test anti-re-anchoring, hardware-anchored root (P1), 32,768 Hz fractional progress (M1), 2 Hz phase & exact tick cap.
 (def- test-wdt-freshness-and-phase () -> (list (pair str bool))
   (let* ((sbsa (res/ok-val (pw/power-wdt-sbsa-ops 1000 30000 1000000)))
          (sbsa-2hz (res/ok-val (pw/power-wdt-sbsa-ops 1000 30000 2)))
@@ -1036,8 +1043,9 @@
          (g2hz (wire-wdt (hc/hal-reg-with-now g-base 2499) 30 sbsa-2hz))
          (g32k (wire-wdt g-base 30 sbsa-32k))
          (pbm (make-confirmed-pb t))
+         (pbm-1m (arm-sbsa-pb pbm g1m sbsa 30000 100000 1))
          ;; H1 Case A: re-observing during pending final pet (at 17000 ms & 2001 ms) is refused ERR_STATE; completion fails closed!
-         (pb-obs (res/ok-val (pw/power-observe-counter pbm g1m 100000 1)))
+         (pb-obs (res/ok-val (pw/power-observe-counter pbm-1m g1m 100000 1)))
          (adm-a (pw/power-admit pb-obs g1m (pw/make-poweradmitreq 81 1 1 1 1 1 7 (pw/PWR-POWEROFF) 3 0 0 0)))
          (fp-a (pw/power-final-pet-begin (pw/powerres-broker adm-a) (pw/powerres-reg adm-a) 81 2000 5000))
          (g-17s (hc/hal-reg-with-now (pw/powerres-reg adm-a) 17000))
@@ -1047,29 +1055,48 @@
          (res-a17 (pw/power-final-pet-complete (car fp-a) g-17s (finish-sbsa-pet sbsa (cdr (cdr fp-a)) 20100000 1) 100000 1))
          (res-a1m (pw/power-final-pet-complete (car fp-a) g-2001 (finish-sbsa-pet sbsa (cdr (cdr fp-a)) 5101000 1) 100000 1))
          ;; H1 Case B: late first observation after final-pet-begin refused ERR_STATE; completion fails closed!
-         (adm-b (pw/power-admit pbm g1m (pw/make-poweradmitreq 82 1 1 1 1 1 7 (pw/PWR-POWEROFF) 3 0 0 0)))
+         (adm-b (pw/power-admit pbm-1m g1m (pw/make-poweradmitreq 82 1 1 1 1 1 7 (pw/PWR-POWEROFF) 3 0 0 0)))
          (fp-b (pw/power-final-pet-begin (pw/powerres-broker adm-b) (pw/powerres-reg adm-b) 82 2000 5000))
          (g-b17 (hc/hal-reg-with-now (pw/powerres-reg adm-b) 17000))
          (late-obs (pw/power-observe-counter (car fp-b) g-b17 100000 1))
          (res-b17 (pw/power-final-pet-complete (car fp-b) g-b17 (finish-sbsa-pet sbsa (cdr (cdr fp-b)) 20100000 1) 100000 1))
-         ;; H1 1 ms creep across repeated observations: timestamp stays anchored at k-now - st, so 2nd stall rejects ERR_STALE!
+         ;; H1 Pre-begin stale first observation (P1): unarmed refused ERR_STATE; armed (WCV=1:30100000 @ 2000) rejects stale 1:100000 @ 17000 ERR_STALE!
+         (g1m-17s (hc/hal-reg-with-now g1m 17000))
+         (p1-unarm-obs (pw/power-observe-counter pbm g1m-17s 100000 1))
+         (p1-arm (arm-sbsa-pb pbm g1m sbsa 30000 30100000 1))
+         (p1-arm-stale (pw/power-observe-counter p1-arm g1m-17s 100000 1))
+         (p1-arm-fresh (pw/power-observe-counter p1-arm g1m-17s 15100000 1))
+         (p1-adm (pw/power-admit p1-arm g1m-17s (pw/make-poweradmitreq 85 1 1 1 1 1 7 (pw/PWR-POWEROFF) 3 0 0 0)))
+         (p1-fp (pw/power-final-pet-begin (pw/powerres-broker p1-adm) (pw/powerres-reg p1-adm) 85 17000 5000))
+         (p1-res (pw/power-final-pet-complete (car p1-fp) (pw/powerres-reg p1-adm) (finish-sbsa-pet sbsa (cdr (cdr p1-fp)) 35100000 1) 100000 1))
+         ;; H1 1 ms creep across repeated observations: fixed anchor prevents creep, 2nd stall rejects ERR_STALE!
          (cr1 (pw/power-observe-counter pb-obs (hc/hal-reg-with-now g1m 2001) 100000 1))
          (cr2 (pw/power-observe-counter (res/ok-val cr1) (hc/hal-reg-with-now g1m 2002) 100000 1))
          (hon1 (pw/power-observe-counter pb-obs (hc/hal-reg-with-now g1m 2001) 101000 1))
          (hon2 (pw/power-observe-counter (res/ok-val hon1) (hc/hal-reg-with-now g1m 2002) 102000 1))
          ;; H2 2 Hz phase uncertainty: tick 100 read at 2499 ms, WCV=102, fence=100 ms -> budget 400 ms, deadline 2899 <= 2900!
-         (pb-2h (res/ok-val (pw/power-observe-counter pbm g2hz 100 0)))
+         (pbm-2h (arm-sbsa-pb pbm g2hz sbsa-2hz 30000 100 0))
+         (pb-2h (res/ok-val (pw/power-observe-counter pbm-2h g2hz 100 0)))
          (adm-2h (pw/power-admit pb-2h g2hz (pw/make-poweradmitreq 83 1 1 1 1 1 7 (pw/PWR-POWEROFF) 3 0 0 0)))
          (fp-2h (pw/power-final-pet-begin (pw/powerres-broker adm-2h) (pw/powerres-reg adm-2h) 83 2499 100))
          (res-2h (pw/power-final-pet-complete (car fp-2h) (pw/powerres-reg adm-2h) (finish-sbsa-pet sbsa-2hz (cdr (cdr fp-2h)) 102 0) 100 0))
-         ;; M1 32,768 Hz / 30,001 ms: wor=491,536 -> exact 2-stage ceiling 983,072 ticks accepted; 983,073 rejected!
+         ;; M1 32,768 Hz / 30,001 ms: exact 2-stage ceiling 983,072 accepted, 983,073 rejected; consecutive 1 ms samples preserve fractional ticks!
          (arm-32k (res/ok-val (pw/power-wdt-arm pbm g32k 30001)))
          (pb-32k (car (pw/power-wdt-arm-confirm (car arm-32k) g32k (finish-sbsa-arm sbsa-32k (cdr arm-32k) 500 0))))
          (pb-32ko (res/ok-val (pw/power-observe-counter pb-32k g32k 1000 0)))
          (adm-32k (pw/power-admit pb-32ko g32k (pw/make-poweradmitreq 84 1 1 1 1 1 7 (pw/PWR-POWEROFF) 3 0 0 0)))
          (fp-32k (pw/power-final-pet-begin (pw/powerres-broker adm-32k) (pw/powerres-reg adm-32k) 84 2000 5000))
          (res-32k-ok (pw/power-final-pet-complete (car fp-32k) (pw/powerres-reg adm-32k) (finish-sbsa-pet sbsa-32k (cdr (cdr fp-32k)) 984072 0) 1000 0))
-         (res-32k-ov (pw/power-final-pet-complete (car fp-32k) (pw/powerres-reg adm-32k) (finish-sbsa-pet sbsa-32k (cdr (cdr fp-32k)) 984073 0) 1000 0)))
+         (res-32k-ov (pw/power-final-pet-complete (car fp-32k) (pw/powerres-reg adm-32k) (finish-sbsa-pet sbsa-32k (cdr (cdr fp-32k)) 984073 0) 1000 0))
+         (o1 (res/ok-val (pw/power-observe-counter pb-32ko (hc/hal-reg-with-now g32k 2001) 1032 0)))
+         (o2 (res/ok-val (pw/power-observe-counter o1 (hc/hal-reg-with-now g32k 2002) 1065 0)))
+         (o3 (res/ok-val (pw/power-observe-counter o2 (hc/hal-reg-with-now g32k 2003) 1098 0)))
+         (o4 (res/ok-val (pw/power-observe-counter o3 (hc/hal-reg-with-now g32k 2004) 1131 0)))
+         (o5 (pw/power-observe-counter o4 (hc/hal-reg-with-now g32k 2005) 1163 0))
+         (g32k-5 (hc/hal-reg-with-now g32k 2005))
+         (adm-32k5 (pw/power-admit (res/ok-val o5) g32k-5 (pw/make-poweradmitreq 86 1 1 1 1 1 7 (pw/PWR-POWEROFF) 3 0 0 0)))
+         (fp-32k5 (pw/power-final-pet-begin (pw/powerres-broker adm-32k5) (pw/powerres-reg adm-32k5) 86 2005 5000))
+         (res-32k5 (pw/power-final-pet-complete (car fp-32k5) (pw/powerres-reg adm-32k5) (finish-sbsa-pet sbsa-32k (cdr (cdr fp-32k5)) 984235 0) 1163 0)))
     (list
       (ck "H1 Case A: pending final pet refuses re-observation (ERR_STATE) and fails closed at 17000 & 2001 ms"
           (and (err-code-p reobs-17s "ERR_STATE") (err-code-p reobs-2001 "ERR_STATE")
@@ -1081,7 +1108,13 @@
           (and (err-code-p late-obs "ERR_STATE")
                (equal (ht/dev-outcome-token (cdr res-b17)) "ERR_DEV_TIMEOUT")
                (pw/powerbroker-needs-immediate-reset (car res-b17))))
-      (ck "H1 1 ms creep prevented: baseline anchors at k-now - st, 2nd stall rejects ERR_STALE, honest advance passes"
+      (ck "H1 hardware-anchored root (P1): unarmed obs ERR_STATE; armed rejects pre-begin stale obs ERR_STALE & fails closed"
+          (and (err-code-p p1-unarm-obs "ERR_STATE")
+               (err-code-p p1-arm-stale "ERR_STALE")
+               (res/ok-p p1-arm-fresh)
+               (equal (ht/dev-outcome-token (cdr p1-res)) "ERR_DEV_TIMEOUT")
+               (pw/powerbroker-needs-immediate-reset (car p1-res))))
+      (ck "H1 1 ms creep prevented: fixed anchor keeps last-cnt-ms at k-now - st, 2nd stall rejects ERR_STALE, honest advance passes"
           (and (res/ok-p cr1) (fx= (pw/powerbroker-last-cnt-ms (res/ok-val cr1)) 2000)
                (err-code-p cr2 "ERR_STALE")
                (res/ok-p hon2) (fx= (pw/powerbroker-last-cnt-ms (res/ok-val hon2)) 2002)))
@@ -1098,7 +1131,12 @@
                (equal (ht/dev-outcome-value (cdr res-32k-ok)) (ht/DvInt 25000))
                (not (pw/powerbroker-needs-immediate-reset (car res-32k-ok)))
                (equal (ht/dev-outcome-token (cdr res-32k-ov)) "ERR_DEV_TIMEOUT")
-               (pw/powerbroker-needs-immediate-reset (car res-32k-ov)))))))
+               (pw/powerbroker-needs-immediate-reset (car res-32k-ov))))
+      (ck "M1 32,768 Hz consecutive 1 ms samples (1000..1163 at 2000..2005 ms) keep fractional progress & final pet DevOk(24999)"
+          (and (res/ok-p o5)
+               (fx= (ht/dev-outcome-tag (cdr res-32k5)) 0)
+               (equal (ht/dev-outcome-value (cdr res-32k5)) (ht/DvInt 24999))
+               (not (pw/powerbroker-needs-immediate-reset (car res-32k5))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 6. Power admit/commit, fencing (DEAD/PH-ENABLING), fallback, takeover & x86
@@ -1143,7 +1181,7 @@
          (r-user0 (pw/power-admit pb1 g0 req-user0))
          (r-kos (pw/power-admit pb1 g0 req-kern-os))
          (r-boot (pw/power-admit pb1 (hc/hal-reg-empty 8 1500 1 1 1) req-off))
-         (r-adm (pw/power-admit pb1 g0 req-off))
+         (r-adm (pw/power-admit (arm-sbsa-pb pb1 g0 sbsa 30000 30500000 0) g0 req-off))
          (g2 (hc/hal-reg-with-now (pw/powerres-reg r-adm) 2000))
          (pb2 (res/ok-val (pw/power-observe-counter (pw/powerres-broker r-adm) g2 1000000 0)))
          (r-race (pw/power-admit pb2 g2 (pw/make-poweradmitreq 51 1 1 1 1 1 7 (pw/PWR-REBOOT) 3 0 0 0)))
@@ -1210,7 +1248,7 @@
          (g0 (wire-wdt (hc/hal-reg-with-now (hc/halres-reg (hc/hal-wire-platform (car dr) 20 plat-q)) 2000) 30 sbsa))
          (g0-nq (wire-wdt (hc/hal-reg-with-now (hc/halres-reg (hc/hal-wire-platform (car dr) 20 plat-nq)) 2000) 30 sbsa))
          ;; Stale watchdog completion: periodic pet begins, times out, admit + final-pet begins, old pet completion arrives -> ERR_STALE!
-         (pb0 (make-confirmed-pb t))
+         (pb0 (arm-sbsa-pb (make-confirmed-pb t) g0 sbsa 30000 30999000 0))
          (old-pet (pw/power-periodic-pet-begin pb0 g0 2000 1 t nil))
          (old-pet-done (finish-sbsa-pet sbsa (cdr (cdr old-pet)) 9000000 0))
          (old-pet-to (let ((s (cdr (cdr old-pet))))
@@ -1464,10 +1502,10 @@
                       (vec pb reg-t nil)))
                    (t
                     (if (fx= (pw/powerbroker-transition-state pb) (pw/PWR-ST-ADMITTED))
-                      (let* ((pb-o (res/ok-val (pw/power-observe-counter pb reg-t (fx* ntk 20000) 0)))
+                      (let* ((pb-o (res/ok-val (pw/power-observe-counter pb reg-t (fx* ntk 200000) 0)))
                              (fb (pw/power-final-pet-begin pb-o reg-t (pw/powerbroker-transition-req pb-o) nnow 1000)))
                         (if (fx= (ht/dev-outcome-tag (car (cdr fb))) 0)
-                          (let ((fc (pw/power-final-pet-complete (car fb) reg-t (finish-sbsa-pet sbsa (cdr (cdr fb)) (fx+ (fx* ntk 20000) 30000000) 0) (fx* ntk 20000) 0)))
+                          (let ((fc (pw/power-final-pet-complete (car fb) reg-t (finish-sbsa-pet sbsa (cdr (cdr fb)) (fx+ (fx* ntk 200000) 30000000) 0) (fx* ntk 200000) 0)))
                             (vec (car fc) reg-t (fx= (ht/dev-outcome-tag (cdr fc)) 0)))
                           (vec pb reg-t nil)))
                       (let ((r (pw/power-commit pb reg-t 20 (pw/powerbroker-transition-req pb) 1 1 1 0 1)))
@@ -1489,11 +1527,12 @@
          (sbsa (res/ok-val (pw/power-wdt-sbsa-ops 1000 30000 1000000)))
          (plat (pw/power-plat-a64-psci-ops (ht/FW-HVC) 65536 t 4))
          (g0 (hc/halres-reg (hc/hal-add-device (hc/hal-reg-empty 7 1000 1 1 1) 20 8 1)))
-         (reg0 (wire-wdt (hc/halres-reg (hc/hal-wire-platform g0 20 plat)) 30 sbsa)))
+         (reg0 (wire-wdt (hc/halres-reg (hc/hal-wire-platform g0 20 plat)) 30 sbsa))
+         (pb0-a (arm-sbsa-pb pb0 reg0 sbsa 30000 5000 0)))
     (list
       (ck "200-step TimeBroker deterministic fuzz invariants" (fuzz-time-loop 200 424242 tb0 mc0))
       (ck "200-step PowerBroker+HalReg fuzz visits & succeeds all 6 ops through commit"
-          (fuzz-power-loop 200 987654 pb0 reg0 sbsa 1000 1 0 0)))))
+          (fuzz-power-loop 200 987654 pb0-a reg0 sbsa 1000 1 0 0)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Entry point
