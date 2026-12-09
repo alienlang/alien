@@ -697,7 +697,7 @@ Phase 0 (Contract Freeze: Slice U + Slice M review):
 
 3. **Slice U (ui owner: `docs/ALIEN-UI-DESIGN.md`, `examples/alienpic/`, `gh-pages`):**
    - Integrates unified `examples/alienpic/alienpic.aln` + `build_web.aln` + `examples/alienpic/ios/` (consuming M2 + W).
-   - Verifies identical `alienpic.ambc` on iOS Simulator (UIKit+SwiftUI `alienpic.world_card` + `native.share`), Android, and live GitHub Pages (`https://yariv.github.io/alien/alienpic/`, confirming `.mjs` JS MIME, `.wasm` gzip transfer, `<= 85 KiB` shell budget, PWA offline launch, zero console errors, and 0/0 OSS IP/secret hygiene hits).
+   - Verifies identical `alienpic.ambc` on iOS Simulator (UIKit+SwiftUI `alienpic.world_card` + `native.share`), Android, and live GitHub Pages (`https://alienlang.github.io/alien/alienpic/`, confirming `.mjs` JS MIME, `.wasm` gzip transfer, `<= 85 KiB` shell budget, PWA offline launch, zero console errors, and 0/0 OSS IP/secret hygiene hits).
 
 ---
 

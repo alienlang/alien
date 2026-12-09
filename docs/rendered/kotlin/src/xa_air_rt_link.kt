@@ -718,6 +718,8 @@ private fun xaAirRtBcloTableB(m1: Any?): Any? {
             listOf("bytes_chacha20_poly1305_open", 4L),
             listOf("bytes_sha512", 1L),
             listOf("bytes_sha384", 1L),
+            listOf("bytes_sha1", 1L),
+            listOf("bytes_hmac_sha1", 2L),
             listOf("bytes_blake2b", 3L),
             listOf("bytes_blake2b_param", 5L),
             listOf("bytes_keccak_f1600", 1L),

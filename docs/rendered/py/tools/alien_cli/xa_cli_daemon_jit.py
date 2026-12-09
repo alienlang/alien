@@ -913,18 +913,18 @@ def xac_unsupported_sec_flags_err(opts: XacOpts, mode: str) -> Any:
     else:
         return None
 
-# Reject compiler flags (--caps, --check-contracts, --no-typecheck, -O2, --shake, --profile, --trace) unsupported by
+# Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, or AArch64 -O2/--acr) unsupported by
 # XAO linker mode (AIR XAO7 objects for x86-64 or aarch64-linux).
 def xac_unsupported_xao_flags_err(opts: XacOpts, mode: str) -> Any:
     sec_err = xac_unsupported_sec_flags_err(opts, mode)
     if (not (sec_err is None)):
         return sec_err
-    elif al_truthy(opts.get("no-typecheck")):
-        return (mode + " does not support --no-typecheck")
-    elif al_truthy(opts.get("strict-types")):
-        return (mode + " does not support --strict-types")
-    elif al_truthy(opts.get("o2")):
-        return (mode + " does not support -O2")
+    elif (al_truthy(opts.get("o2")) and al_truthy(xac_a64_target_p(opts))):
+        return (mode + " does not support -O2 for aarch64-linux yet")
+    elif (al_truthy(opts.get("acr")) and al_truthy(xac_a64_target_p(opts))):
+        return (mode + " does not support --acr for aarch64-linux yet")
+    elif (al_truthy(opts.get("acr")) and al_truthy(opts.get("acr-rt-qos"))):
+        return (mode + " does not support --acr-rt-qos")
     elif al_truthy(opts.get("shake")):
         return (mode + " does not support --shake")
     elif al_truthy(opts.get("profile")):
