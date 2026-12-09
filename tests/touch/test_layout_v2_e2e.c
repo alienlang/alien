@@ -224,13 +224,93 @@ static void test_ios_ambs_universal_gate_and_atomicity(void) {
     env.patch_len = bp_old_len;
     need(am_ios_host_apply_patch_gated(h, &env, &reset) == AM_ERR_RELOAD_SEQ, "delayed pre-reset (12,2) blocked");
 
+    /* 8. Stale continuation chunk from superseded (15, 1) must NOT abort active in-flight (17, 1)! */
+    uint8_t bp17[512], stale_c1[256];
+    uint32_t bp17_len = build_simple_patch(bp17, sizeof(bp17), AMBP_FLAG_FULL_RESET, 17U, 1U, 8U, true);
+    uint32_t stale_c1_len = 0U;
+    half = bp17_len / 2U;
+    need(am_ambs_encode_chunk(17U, 1U, 0U, 2U, true, 0U, bp17, half, c0, sizeof(c0), &c0_len) == AM_OK, "enc 17 c0");
+    need(am_ambs_encode_chunk(17U, 1U, 1U, 2U, false, 0U, bp17 + half, bp17_len - half, c1, sizeof(c1), &c1_len) == AM_OK, "enc 17 c1");
+    need(am_ambs_encode_chunk(15U, 1U, 1U, 2U, false, 0U, bp17 + half, bp17_len - half, stale_c1, sizeof(stale_c1), &stale_c1_len) == AM_OK, "enc stale c1");
+    need(am_ios_host_apply_ambs_chunk(h, c0, c0_len, &reset) == AM_STATUS_PATCH_PENDING, "AMBS (17,1) c0 pending");
+    need(am_ios_host_apply_ambs_chunk(h, stale_c1, stale_c1_len, &reset) == AM_ERR_RELOAD_SEQ, "stale continuation rejected");
+    need(am_ios_host_apply_ambs_chunk(h, c1, c1_len, &reset) == AM_OK, "active (17,1) completes after stale continuation");
+    need(am_ios_host_root_id(h) == 8U, "root updated to 8");
+
+    /* 9. Direct AmAmbsHostGate commit monotonicity + post-commit reader reset! */
+    uint8_t gate_dst[512];
+    AmAmbsHostGate g;
+    need(am_ambs_gate_init(&g, gate_dst, sizeof(gate_dst)) == AM_OK, "gate init");
+    need(am_ambs_gate_commit_direct(&g, 7U, 10U) == AM_OK, "commit_direct (7,10)");
+    need(am_ambs_gate_commit_direct(&g, 7U, 10U) == AM_ERR_RELOAD_SEQ, "commit_direct dup rejected");
+    need(am_ambs_gate_commit_direct(&g, 1U, 0U) == AM_ERR_RELOAD_SEQ, "commit_direct rollback rejected");
+    need(g.applied_epoch == 7U && g.applied_seq == 10U, "applied watermark unchanged after rollback attempt");
+    need(am_ambs_gate_commit_ambs(&g, 1U, 0U) == AM_ERR_RELOAD_SEQ, "commit_ambs without inflight rejected");
+    need(am_ambs_gate_commit_ambs(&g, 9U, 1U) == AM_ERR_RELOAD_SEQ, "commit_ambs uncompleted rejected");
+    const uint8_t *out_bp = NULL;
+    uint32_t out_len = 0U, out_e = 0U, out_s = 0U;
+    need(am_ambs_gate_feed_chunk(&g, c0, c0_len, &out_bp, &out_len, &out_e, &out_s) == AM_STATUS_PATCH_PENDING, "gate c0");
+    need(am_ambs_gate_commit_ambs(&g, 17U, 1U) == AM_ERR_RELOAD_SEQ, "commit_ambs while incomplete rejected");
+    need(am_ambs_gate_feed_chunk(&g, c1, c1_len, &out_bp, &out_len, &out_e, &out_s) == AM_OK, "gate c1");
+    need(am_ambs_gate_commit_ambs(&g, 17U, 0U) == AM_ERR_RELOAD_SEQ, "commit_ambs mismatched tuple rejected");
+    need(am_ambs_gate_commit_ambs(&g, 17U, 1U) == AM_OK, "commit_ambs valid");
+    need(!am_ambs_reader_is_complete(&g.reader) && g.reader.dst_used == 0U, "reader cleared after commit_ambs");
+    need(!am_ambs_reader_is_aborted(&g.reader), "reader not left aborted after commit_ambs");
+    need(am_ambs_gate_commit_ambs(&g, 17U, 1U) == AM_ERR_RELOAD_SEQ, "double commit_ambs rejected");
+
+    /* 10. A direct commit at or above the in-flight tuple aborts that stream at once, and the packed
+     * (epoch, seq) order holds at the 2^31 and 2^32 - 1 boundaries of both fields. */
+    need(am_ambs_gate_init(&g, gate_dst, sizeof(gate_dst)) == AM_OK, "gate re-init");
+    need(am_ambs_encode_chunk(20U, 1U, 0U, 3U, true, 0U, bp17, 8U, c0, sizeof(c0), &c0_len) == AM_OK, "enc (20,1) c0");
+    need(am_ambs_encode_chunk(20U, 1U, 1U, 3U, false, 0U, bp17 + 8U, 8U, c1, sizeof(c1), &c1_len) == AM_OK, "enc (20,1) c1");
+    need(am_ambs_gate_feed_chunk(&g, c0, c0_len, &out_bp, &out_len, &out_e, &out_s) == AM_STATUS_PATCH_PENDING,
+         "(20,1) c0 pending");
+    need(am_ambs_gate_commit_direct(&g, 21U, 0U) == AM_OK, "direct (21,0) above in-flight (20,1)");
+    need(g.has_inflight == 0U && am_ambs_reader_is_aborted(&g.reader), "superseded (20,1) aborted at direct commit");
+    need(am_ambs_gate_feed_chunk(&g, c1, c1_len, &out_bp, &out_len, &out_e, &out_s) == AM_ERR_RELOAD_SEQ,
+         "superseded (20,1) c1 rejected");
+    static const struct { uint32_t e, s; int rc; } order[] = {
+        {0x7FFFFFFFU, 0xFFFFFFFFU, AM_OK},      {0x7FFFFFFFU, 0x80000000U, AM_ERR_RELOAD_SEQ},
+        {0x80000000U, 0U, AM_OK},               {0x7FFFFFFFU, 0xFFFFFFFFU, AM_ERR_RELOAD_SEQ},
+        {0x80000001U, 0U, AM_OK},               {0x80000000U, 0xFFFFFFFFU, AM_ERR_RELOAD_SEQ},
+        {0x80000001U, 0x80000000U, AM_OK},      {0x80000001U, 0x7FFFFFFFU, AM_ERR_RELOAD_SEQ},
+        {0xFFFFFFFFU, 0xFFFFFFFEU, AM_OK},      {0xFFFFFFFFU, 0xFFFFFFFFU, AM_OK},
+        {0xFFFFFFFFU, 0xFFFFFFFFU, AM_ERR_RELOAD_SEQ}, {0U, 0U, AM_ERR_RELOAD_SEQ},
+    };
+    for (size_t i = 0U; i < sizeof(order) / sizeof(order[0]); ++i) {
+        need(am_ambs_gate_commit_direct(&g, order[i].e, order[i].s) == order[i].rc,
+             "packed (epoch, seq) order at the 2^31 and 2^32 - 1 boundaries");
+    }
+    need(g.applied_epoch == 0xFFFFFFFFU && g.applied_seq == 0xFFFFFFFFU, "watermark at the maximum tuple");
+
     am_ios_host_destroy(h);
 }
 
 int main(int argc, char **argv) {
-    need(argc == 5, "usage: test_layout_v2_e2e WRAP_AMBC RTL_AMBC VSTACK_AMBC BAD_AMBC");
+    need(argc == 7, "usage: test_layout_v2_e2e WRAP_AMBC RTL_AMBC VSTACK_AMBC BAD_AMBC DYN_OK_AMBC DYN_BAD_AMBC");
     test_wrap_persisted_lines_and_rtl(argv[1], argv[2], argv[3], argv[4]);
+    /* Verify dynamic (non-constant) pack-layout-flags works on valid inputs and fails closed on out-of-range! */
+    {
+        AmMockUIKit m;
+        AmIosHost *h = NULL;
+        run_app_fixture(argv[5], 100, 100, &m, &h);
+        const AmMockView *root = am_mock_uikit_find(&m, m.root_id);
+        need(root != NULL && root->child_count == 1U, "dyn_ok root");
+        const AmMockView *c0 = am_mock_uikit_find(&m, root->children[0]);
+        need(c0 != NULL && c0->x_q4 == 60 && c0->w_q4 == 30, "dyn_ok runtime pack-layout-flags RTL mirror");
+        am_ios_host_destroy(h);
+
+        uint8_t bc[16384];
+        size_t n = read_all(argv[6], bc, sizeof(bc));
+        am_mock_uikit_init(&m);
+        AMUIKitOps o = am_mock_uikit_ops();
+        h = am_ios_host_create_with_config_profile(AM_PROFILE_UI_V1, 0U, &o, &m, &AM_SLAB_WIDGET);
+        need(h != NULL && am_ios_host_load_bytecode(h, bc, n) == AM_OK, "load dyn_bad fixture");
+        need(am_ios_host_send_viewport(h, 100, 100, 0, 0, 16) == AM_ERR_INVALID,
+             "dyn_bad out-of-range runtime pack-layout-flags fails closed");
+        am_ios_host_destroy(h);
+    }
     test_ios_ambs_universal_gate_and_atomicity();
-    puts("[PASS] Wave 13B E2E: Layout v2 (Pass-1 wrap lines, VSTACK wrap, RTL zero double-swap, fail-closed flags) + AMBS v2 universal gate & atomicity");
+    puts("[PASS] Wave 13B E2E: Layout v2 (Pass-1 wrap lines, VSTACK wrap, RTL zero double-swap, dynamic & fail-closed flags) + AMBS v2 universal gate & atomicity");
     return 0;
 }
