@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 161 fns, 0 structs | 9 effectful]
+# [Alien pure view (python) | 162 fns, 0 structs | 13 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2320,7 +2320,10 @@ def xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xa
         if (al_truthy(no_tc) or al_truthy(strict_tc))
         else mod0a
     )
-    mod0 = xa_xao_cmod_fp_contract(xa_cmod_upd(mod0b, _objpfx, objid))
+    mod0 = xa_be_a64_cmod_with_lse(
+        xa_xao_cmod_fp_contract(xa_cmod_upd(mod0b, _objpfx, objid)),
+        xa_be_a64_cli_lse_p()
+    )
     mod0e = xa_xao_seed_externs(extalist, mod0)
     mod1a = xa_xif_scan_unit(mforms, objid, xa_tgx_ext_items(ifitems), ifm, privmap, mod0e)
     _ffi = xa_ffi_validate_mod(mod1a)
@@ -2434,11 +2437,12 @@ def xa_compile_xao7_a64_core(forms0, objid, extalist, forcehooks, ifitems):
     return xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, True, None)
 
 # Compile the AIR-based AArch64 runtime (with trampolines and JIT symtab) into `_runtime` `XAO1` or `XAO7`.
+# !caps: (!io !try)
 def xa_compile_rt_xao_a64_fmt(xao7_p):
     rt_pr = xa_air_rt_full_mod_and_lbl_map("aarch64")
     rt_mod = head(rt_pr)
     rt_fn_lbl_map = tail(rt_pr)
-    cmod0 = xa_cmod_upd(xa_cmod_new(), _objpfx, "_rt_")
+    cmod0 = xa_be_a64_cmod_with_lse(xa_cmod_upd(xa_cmod_new(), _objpfx, "_rt_"), xa_be_a64_cli_lse_p())
     rt_res = xa_be_a64_compile_mod_par_opts(rt_mod, rt_fn_lbl_map, cmod0, None, True, None, None)
     rt_pl = (raise_err(tail(rt_res)) if al_truthy(xa_air_err_p(rt_res)) else tail(rt_res))
     rt_irs = nth(0, rt_pl)
@@ -2474,10 +2478,12 @@ def xa_compile_rt_xao_a64_fmt(xao7_p):
         return xa_xao_format_a64("_runtime", "NONE", tres, gres, mres, cres, None, xa_cmod_new(), 0)
 
 # Compile the AArch64 runtime into `XAO1` text format.
+# !caps: (!io !try)
 def xa_compile_rt_xao_a64():
     return xa_compile_rt_xao_a64_fmt(None)
 
 # Compile the AArch64 runtime into `XAO7` binary format.
+# !caps: (!io !try)
 def xa_compile_rt_xao7_a64():
     return xa_compile_rt_xao_a64_fmt(True)
 
@@ -2533,15 +2539,21 @@ def xa_xao_fp_contract_key(mode):
     else:
         return ""
 
-# XAO unit module `cmod` carrying the `--fp-contract` key as slot 11 of its compiler flags (read back by
-# xa-cmod-fp-contract-key); the default (off) returns `cmod` itself, so every object stays byte-identical.
+# Apply explicit float-contraction mode (`"fast"` or `"off"`, nil falls back to `xa-cli-fp-contract`) to `cmod`.
 # !caps: (!io !try)
-def xa_xao_cmod_fp_contract(cmod):
-    k = xa_xao_fp_contract_key(xa_cli_fp_contract())
+def xa_xao_cmod_fp_contract_mode(cmod, mode):
+    eff = (mode if stringp(mode) else xa_cli_fp_contract())
+    k = xa_xao_fp_contract_key(eff)
     if al_equal(k, ""):
         return cmod
     else:
         return xa_cmod_set_cflags(cmod, xa_xao_cflags_put11(xa_cmod_cflags(cmod), 0, k, None))
+
+# XAO unit module `cmod` carrying the `--fp-contract` key as slot 11 of its compiler flags (read back by
+# xa-cmod-fp-contract-key); the default (off) returns `cmod` itself, so every object stays byte-identical.
+# !caps: (!io !try)
+def xa_xao_cmod_fp_contract(cmod):
+    return xa_xao_cmod_fp_contract_mode(cmod, None)
 
 # Compiler flags `cf` padded with nil to 11 slots, then `k` as slot 11 (any later slots are dropped).
 def xa_xao_cflags_put11(cf, i, k, acc):

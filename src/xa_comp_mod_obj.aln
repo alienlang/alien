@@ -937,9 +937,14 @@
 ;; Frontend, AIR-H lowering, and AIR-L optimization stage for object builds; returns only the minimized payload
 ;; `(cmod0p lmod top-fn fn-lbl-map data-map exps exts)` so `forms` and `hmod` die before target codegen.
 (def xa-obj-prep-lmod (forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash) (!io !try !jit)
+  (xa-obj-prep-lmod-fpc forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash nil))
+
+;; `xa-obj-prep-lmod` with explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for `--` CLI fallback).
+(def xa-obj-prep-lmod-fpc (forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract) (!io !try !jit)
   (let* ((mt-opts (xa-mt-opts-mk-cli td t lib-p pfx minos sdk (xa-be-a64-cli-lse-p)))
-         (cmod0 (xa-xao-cmod-fp-contract
-                  (xa-air-prep-cmod-mt-stash forms caps-str shk o2 contracts tc-mode mt-opts allow-stash)))
+         (cmod0 (xa-xao-cmod-fp-contract-mode
+                  (xa-air-prep-cmod-mt-stash forms caps-str shk o2 contracts tc-mode mt-opts allow-stash)
+                  fp-contract))
          (ffi (xa-cmod-ffi cmod0))
          (exts (if (pairp ffi) (car ffi) nil))
          (exps (if (pairp ffi) (cdr ffi) nil))
@@ -1012,6 +1017,11 @@
 
 ;; Materialize and verify user AIR before dispatching to the checked native object backend.
 (def xa-compile-air-obj-opts-ir (forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash check-p) (!io !fs !try !jit)
+  (xa-compile-air-obj-opts-ir-fpc forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk
+    caps-str shk o2 contracts tc-mode nursery-bytes allow-stash check-p nil))
+
+;; `xa-compile-air-obj-opts-ir` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil`).
+(def xa-compile-air-obj-opts-ir-fpc (forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash check-p fp-contract) (!io !fs !try !jit)
   (let* ((td (if (stringp tgt-desc) (xa-tgt-lookup tgt-desc) tgt-desc))
          (_tchk (if (null td) (error (cat "Target error: unknown target: " (str tgt-desc))) t))
          (_ichk (if (and (xa-tgt-ios-p td) (not lib-p))
@@ -1024,7 +1034,7 @@
                   t))
          (pfx (if (stringp lib-pfx) lib-pfx ""))
          (_vchk (if (and check-p (xa-tgt-wasm-p td)) (error "--verify-ir is not supported for Wasm") t))
-         (prep (xa-obj-prep-lmod forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash))
+         (prep (xa-obj-prep-lmod-fpc forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract))
          (ffi (if has-hdr (cons (nth 5 prep) (nth 6 prep)) nil))
          (_verify (if check-p (xa-air-m4b-verify-user (nth 1 prep)) t))
          (obj-bytes (xa-obj-finish-isa prep td lib-p pfx minos sdk nursery-bytes check-p)))
@@ -1083,42 +1093,48 @@
            (fs (xa-std-parse-lisp src)))
       (xa-obj-read-forms-loop (cdr paths) (xa-rev-prepend fs acc)))))
 
-;; Parse --call xa-compile-air-obj-cli -- ... argv into an options map.
+;; Parse --call xa-compile-air-obj-cli -- ... argv into an options map (accepts nil opts as an empty map).
 (def xa-obj-cli-parse (av opts)
-  (if (null av)
-    opts
-    (let ((a (car av))
-          (rest (cdr av)))
-      (cond
-        ((equal a "--target") (xa-obj-cli-parse (cdr rest) (put opts "target" (car rest))))
-        ((equal a "--out-obj") (xa-obj-cli-parse (cdr rest) (put opts "out-obj" (car rest))))
-        ((equal a "--gc-size")
-         (if (null rest)
-           (error "xa-compile-air-obj-cli: missing --gc-size value")
-           (xa-obj-cli-parse (cdr rest) (put opts "gc-size" (car rest)))))
-        ((equal a "--lib") (xa-obj-cli-parse rest (put opts "lib" t)))
-        ((equal a "--lib-prefix") (xa-obj-cli-parse (cdr rest) (put opts "lib-prefix" (car rest))))
-        ((equal a "--emit-header") (xa-obj-cli-parse (cdr rest) (put opts "emit-header" (car rest))))
-        ((equal a "--emit-modulemap") (xa-obj-cli-parse (cdr rest) (put opts "emit-modulemap" (car rest))))
-        ((equal a "--minos") (xa-obj-cli-parse (cdr rest) (put opts "minos" (car rest))))
-        ((equal a "--sdk-version") (xa-obj-cli-parse (cdr rest) (put opts "sdk-version" (car rest))))
-        ((equal a "-O1") (xa-obj-cli-parse rest (put opts "o2" nil)))
-        ((equal a "-O2") (xa-obj-cli-parse rest (put opts "o2" t)))
-        ((equal a "--caps") (xa-obj-cli-parse (cdr rest) (put opts "caps" (car rest))))
-        ((equal a "--no-typecheck") (xa-obj-cli-parse rest (put opts "tc" t)))
-        ((equal a "--strict-types") (xa-obj-cli-parse rest (put opts "tc" 'strict)))
-        ((equal a "--strict-c-abi") (xa-obj-cli-parse rest (put opts "strict-c-abi" t)))
-        ((equal a "--shake") (xa-obj-cli-parse rest (put opts "shake" t)))
-        ((equal a "--no-shake") (xa-obj-cli-parse rest (put opts "shake" nil)))
-        ((equal a "--check-contracts") (xa-obj-cli-parse rest (put opts "contracts" t)))
-        ((equal a "--verify-ir") (xa-obj-cli-parse rest (put opts "verify-ir" t)))
-        ((or (equal a "--fp-contract=fast") (equal a "--fp-contract=off")) (xa-obj-cli-parse rest opts))
-        ((equal a "--eval-host") (xa-obj-cli-parse rest (put opts "eval-host" t)))
-        ((or (equal a "--a64-lse") (equal a "--no-a64-lse")) (xa-obj-cli-parse rest (put opts "a64-lse" (equal a "--a64-lse"))))
-        ((equal a "--file") (xa-obj-cli-parse (cdr rest) (put opts "file" (car rest))))
-        ((equal a "--aln-manifest") (xa-obj-cli-parse (cdr rest) (put opts "manifest" (car rest))))
-        ((and (fx> (len a) 7) (equal (sub a 0 7) "--wasm-")) (xa-obj-cli-wasm-opt a rest opts))
-        (t (xa-dwarf-obj-cli-opt a rest opts))))))
+  (let ((opts (if (null opts) (map) opts)))
+    (if (null av)
+      opts
+      (let ((a (car av))
+            (rest (cdr av)))
+        (cond
+          ((equal a "--target") (xa-obj-cli-parse (cdr rest) (put opts "target" (car rest))))
+          ((equal a "--out-obj") (xa-obj-cli-parse (cdr rest) (put opts "out-obj" (car rest))))
+          ((equal a "--gc-size")
+           (if (null rest)
+             (error "xa-compile-air-obj-cli: missing --gc-size value")
+             (xa-obj-cli-parse (cdr rest) (put opts "gc-size" (car rest)))))
+          ((equal a "--lib") (xa-obj-cli-parse rest (put opts "lib" t)))
+          ((equal a "--lib-prefix") (xa-obj-cli-parse (cdr rest) (put opts "lib-prefix" (car rest))))
+          ((equal a "--emit-header") (xa-obj-cli-parse (cdr rest) (put opts "emit-header" (car rest))))
+          ((equal a "--emit-modulemap") (xa-obj-cli-parse (cdr rest) (put opts "emit-modulemap" (car rest))))
+          ((equal a "--minos") (xa-obj-cli-parse (cdr rest) (put opts "minos" (car rest))))
+          ((equal a "--sdk-version") (xa-obj-cli-parse (cdr rest) (put opts "sdk-version" (car rest))))
+          ((equal a "-O1") (xa-obj-cli-parse rest (put opts "o2" nil)))
+          ((equal a "-O2") (xa-obj-cli-parse rest (put opts "o2" t)))
+          ((equal a "--caps") (xa-obj-cli-parse (cdr rest) (put opts "caps" (car rest))))
+          ((equal a "--no-typecheck") (xa-obj-cli-parse rest (put opts "tc" t)))
+          ((equal a "--strict-types") (xa-obj-cli-parse rest (put opts "tc" 'strict)))
+          ((equal a "--strict-c-abi") (xa-obj-cli-parse rest (put opts "strict-c-abi" t)))
+          ((equal a "--shake") (xa-obj-cli-parse rest (put opts "shake" t)))
+          ((equal a "--no-shake") (xa-obj-cli-parse rest (put opts "shake" nil)))
+          ((equal a "--check-contracts") (xa-obj-cli-parse rest (put opts "contracts" t)))
+          ((equal a "--verify-ir") (xa-obj-cli-parse rest (put opts "verify-ir" t)))
+          ((or (equal a "--fp-contract=fast") (equal a "--fp-contract=off"))
+           (xa-obj-cli-parse rest (put opts "fp-contract" (sub a 14 (len a)))))
+          ((equal a "--eval-host") (xa-obj-cli-parse rest (put opts "eval-host" t)))
+          ((or (equal a "--a64-lse") (equal a "--no-a64-lse")) (xa-obj-cli-parse rest (put opts "a64-lse" (equal a "--a64-lse"))))
+          ((equal a "--file") (xa-obj-cli-parse (cdr rest) (put opts "file" (car rest))))
+          ((equal a "--aln-manifest") (xa-obj-cli-parse (cdr rest) (put opts "manifest" (car rest))))
+          ((and (fx> (len a) 7) (equal (sub a 0 7) "--wasm-")) (xa-obj-cli-wasm-opt a rest opts))
+          (t (xa-dwarf-obj-cli-opt a rest opts)))))))
+
+;; Return the value of option `k` parsed by `xa-obj-cli-parse` over argv list `av`.
+(def xa-obj-cli-parse-get (av k)
+  (get (xa-obj-cli-parse av nil) k))
 
 ;; Parse a plain decimal wasm32 page count in 1..65536, failing closed on any non-digit or out-of-range value.
 (def xa-obj-cli-wasm-pages (raw flag)
@@ -1214,8 +1230,8 @@
          ;; --wasm-compact defaults to the minimum 64 KiB nursery; an explicit --gc-size still wins.
          (gcsz (if (and (null (get opts "gc-size")) (not (null wo)) (get wo "compact")) "65536" (get opts "gc-size")))
          (nursery-bytes (xa-obj-main-nursery-bytes-td gcsz td)))
-    (xa-compile-air-obj-opts-ir (xa-obj-read-forms-loop paths nil) td out-obj lib-p lib-pfx hdr modmap minos sdk
-      caps shk o2 contracts tc-mode nursery-bytes (get opts "eval-host") (get opts "verify-ir"))
+    (xa-compile-air-obj-opts-ir-fpc (xa-obj-read-forms-loop paths nil) td out-obj lib-p lib-pfx hdr modmap minos sdk
+      caps shk o2 contracts tc-mode nursery-bytes (get opts "eval-host") (get opts "verify-ir") (get opts "fp-contract"))
     (xa-dwarf-obj-cli-post opts out-obj)))
 
 ;;; ============================================================================

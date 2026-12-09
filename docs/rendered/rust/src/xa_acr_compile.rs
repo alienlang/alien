@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 59 fns, 0 structs | 13 effectful]
+// [Alien pure view (rust) | 60 fns, 0 structs | 14 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2866,6 +2866,12 @@ fn xa_acr_x64_shani_tramp_ir(t2: Val, rt_mod: Val, opt_fns: Val, user_lfuncs: Va
 /// xa-obj-finish-x64 (object layout, .bss split); nursery-bytes sizes the main TC nursery of an executable.
 // !caps: (!jit !io !try)
 pub fn xa_acr_compile_x64_obj_td(forms: Val, td: Val, o2_p: Val, preempt_p: Val, lib_p: Val, lib_pfx: Val, nursery_bytes: Val) -> Val {
+    xa_acr_compile_x64_obj_td_fpc(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nursery_bytes, None)
+}
+
+/// `xa-acr-compile-x64-obj-td` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for CLI fallback).
+// !caps: (!jit !io !try)
+pub fn xa_acr_compile_x64_obj_td_fpc(forms: Val, td: Val, o2_p: Val, preempt_p: Val, lib_p: Val, lib_pfx: Val, nursery_bytes: Val, fp_contract: Val) -> Val {
     let td0 = (if stringp(td) { xa_tgt_lookup(td) } else { td });
     let _tchk = if td0.is_none() {
         panic!("{}", concat("acr-compile-x64-obj: unknown target: ", td.to_string()))
@@ -2879,14 +2885,15 @@ pub fn xa_acr_compile_x64_obj_td(forms: Val, td: Val, o2_p: Val, preempt_p: Val,
         panic!("{}", concat("acr-compile-x64-obj: not an x86-64 Android target: ", td.to_string()))
     };
     let pfx = (if stringp(lib_pfx) { lib_pfx } else { "" });
-    let s1 = xa_air_m4b_stage1_user_mt_opts(
+    let s1 = xa_air_m4b_stage1_user_mt_fpc(
         forms,
         "all",
         true,
         true,
         o2_p,
         xa_mt_opts_mk_cli(td1, true, lib_p, pfx, None, None, None),
-        preempt_p
+        preempt_p,
+        fp_contract
     );
     let top_fn = nth(0, s1);
     let fn_lbl_map0 = nth(1, s1);
@@ -3095,9 +3102,7 @@ pub fn xa_acr_compile_x64_obj_cli() -> Val {
         panic!("{}", "xa-acr-compile-x64-obj-cli: missing --file <path.aln>")
     };
     let forms = xa_obj_read_forms_loop(vec![file_path], None);
-    let __th_1 = xa_obj_main_nursery_bytes_td(opts.get("gc-size"), xa_tgt_lookup(tgt));
-    let __th_2 = xa_acr_compile_x64_obj_td(forms, tgt, o2, true, lib_p, lib_pfx, __th_1);
-    xa_acr_obj_write_outputs(opts, out_obj, __th_2)
+    xa_acr_obj_write_outputs(opts, out_obj, xa_acr_compile_x64_obj_td_fpc(forms, tgt, o2, true, lib_p, lib_pfx, xa_obj_main_nursery_bytes_td(opts.get("gc-size"), xa_tgt_lookup(tgt)), opts.get("fp-contract")))
 }
 
 /// Write an ACR object result (bytes . ffi) plus the optional --emit-header / --emit-modulemap outputs; returns out-obj.

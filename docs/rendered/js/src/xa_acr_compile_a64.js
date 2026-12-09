@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 69 fns, 0 structs | 13 effectful]
+// [Alien pure view (js) | 70 fns, 0 structs | 14 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1401,6 +1401,12 @@ function xaAcrA64CheckObjTarget(td) {
  */
 /** @caps (!jit !io !try) */
 function xaAcrCompileA64ObjTd(forms, td, o2P, preemptP, libP, libPfx, nurseryBytes) {
+  return xaAcrCompileA64ObjTdFpc(forms, td, o2P, preemptP, libP, libPfx, nurseryBytes, null);
+}
+
+/** `xa-acr-compile-a64-obj-td` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for CLI fallback). */
+/** @caps (!jit !io !try) */
+function xaAcrCompileA64ObjTdFpc(forms, td, o2P, preemptP, libP, libPfx, nurseryBytes, fpContract) {
   const td0 = xaAcrA64CheckObjTarget(td);
   const td1 = xaAcrLibTd(td0, (al_truthy(libP) ? libP : xaTgtIosP(td0)));
   const appleP = xaTgtAppleP(td1);
@@ -1408,14 +1414,15 @@ function xaAcrCompileA64ObjTd(forms, td, o2P, preemptP, libP, libPfx, nurseryByt
   const pthreadP = (al_truthy(appleP) ? appleP : androidP);
   const libP1 = (al_truthy(libP) ? libP : xaTgtIosP(td1));
   const pfx = (stringp(libPfx) ? libPfx : "");
-  const s1 = xaAirM4bStage1UserMtOpts(
+  const s1 = xaAirM4bStage1UserMtFpc(
     forms,
     "all",
     true,
     true,
     o2P,
     xaMtOptsMkCli(td1, true, libP1, pfx, null, null, xaBeA64CliLseP()),
-    preemptP
+    preemptP,
+    fpContract
   );
   const topFn = nth(0n, s1);
   const fnLblMap0 = nth(1n, s1);
@@ -1593,10 +1600,11 @@ function xaAcrCompileA64ObjCli() {
   );
   const _chk3 = xaAcrA64CheckObjTarget(tgt);
   const forms = xaObjReadFormsLoop([filePath], null);
-  const __th_1 = _chk3;
-  const __th_2 = xaObjMainNurseryBytesTd((opts.get("gc-size") ?? null), __th_1);
-  const __th_3 = xaAcrCompileA64ObjTd(forms, _chk3, o2, true, libP, libPfx, __th_2);
-  return xaAcrObjWriteOutputs(opts, outObj, __th_3);
+  return xaAcrObjWriteOutputs(
+    opts,
+    outObj,
+    xaAcrCompileA64ObjTdFpc(forms, _chk3, o2, true, libP, libPfx, xaObjMainNurseryBytesTd((opts.get("gc-size") ?? null), _chk3), (opts.get("fp-contract") ?? null))
+  );
 }
 
 /** Check that an AArch64 ASM IR list contains zero raw svc instructions. */

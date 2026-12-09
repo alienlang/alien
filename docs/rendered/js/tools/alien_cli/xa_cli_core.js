@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 173 fns, 0 structs | 52 effectful]
+// [Alien pure view (js) | 174 fns, 0 structs | 52 effectful]
 // effects: sys-exec=7
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2862,6 +2862,22 @@ function xacStrFlagKey(a) {
   }
 }
 
+/** Consume and validate --wasm-min-pages / --wasm-max-pages as an integer in 1..65536. */
+/** @param {string} flag @param {XacStrList} rest @param {XacOpts} opts @param {string} key @returns {XacResult<unknown>} */
+function xacTakeWasmPages(flag, rest, opts, key) {
+  if ((rest === null)) {
+    return cons(null, ("missing value for " + flag + " (expected integer 1..65536)"));
+  } else {
+    const raw = head(rest);
+    const n = xacParseUint(raw);
+    if (((!(n === null)) && (n >= 1n) && (n <= 65536n))) {
+      return xacParseArgsLoop(tail(rest), mapPut(opts, key, al_str(n)));
+    } else {
+      return cons(null, (flag + " expects a page count from 1 to 65536, got: " + raw));
+    }
+  }
+}
+
 /** Map unsigned-integer CLI flags to their options map key, or nil when not a simple uint flag. */
 // local
 /** @param {string} a @returns {unknown} */
@@ -2876,10 +2892,6 @@ function xacUintFlagKey(a) {
     return "workers";
   } else if (al_equal(a, "--bench")) {
     return "bench";
-  } else if (al_equal(a, "--wasm-min-pages")) {
-    return "wasm-min-pages";
-  } else if (al_equal(a, "--wasm-max-pages")) {
-    return "wasm-max-pages";
   } else {
     return null;
   }
@@ -2922,6 +2934,10 @@ function xacParseArgsLoop(args, opts) {
       return xacSetAcrWorkers(al_sub(a, 14n, al_len(a)), rest, opts);
     } else if (al_equal(a, "--target")) {
       return xacTakeTarget(rest, opts);
+    } else if (al_equal(a, "--wasm-min-pages")) {
+      return xacTakeWasmPages(a, rest, opts, "wasm-min-pages");
+    } else if (al_equal(a, "--wasm-max-pages")) {
+      return xacTakeWasmPages(a, rest, opts, "wasm-max-pages");
     } else if (al_equal(a, "--a64-lse")) {
       return xacParseArgsLoop(rest, mapPut(opts, "a64-lse", "on"));
     } else if (al_equal(a, "--no-a64-lse")) {

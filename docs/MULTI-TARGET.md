@@ -623,6 +623,7 @@ All nine flags are opt-in and off by default (default `.wasm` output is byte-ide
 - `--wasm-import-memory`:
   - `wasm32-web` only; imports non-shared `env.memory` with certified `(init-pages, max-pages)` limits and omits section 5. Rejected on `wasm32-wasi`, native targets, or alongside an `extern-c` named `memory`.
   - Host precondition: imported `WebAssembly.Memory` must be freshly zero-initialized and owned exclusively by one instance.
+  - Memory ownership: linear memory (including pre-sized imported memory and pages added via host `memory.grow(...)`) is managed by Alien's heap and FFI allocators. Hosts that need persistent buffers alongside running Alien code must allocate them with `alien_wasm_alloc` / `alien_wasm_free` (the non-moving FFI arena).
 - `--wasm-embedded`: Enables the six embedded flags above with `--wasm-min-pages 1`, targeting baseline Wasm runtimes that do not implement the exception-handling, SIMD128, or tail-call proposals.
 
 [`tests/multi_target/wasm32_embedded_test.aln`](../tests/multi_target/wasm32_embedded_test.aln) decodes emitted modules instruction by instruction and verifies every variant in Node and Bun.

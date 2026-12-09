@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 142 fns, 0 structs | 14 effectful]
+// [Alien pure view (js) | 145 fns, 0 structs | 16 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1396,8 +1396,17 @@ function xaCompileAirObjOpts(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, 
  */
 /** @caps (!io !try !jit) */
 function xaObjPrepLmod(forms, td, libP, pfx, minos, sdk, capsStr, shk, o2, contracts, tcMode, allowStash) {
+  return xaObjPrepLmodFpc(forms, td, libP, pfx, minos, sdk, capsStr, shk, o2, contracts, tcMode, allowStash, null);
+}
+
+/** `xa-obj-prep-lmod` with explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for `--` CLI fallback). */
+/** @caps (!io !try !jit) */
+function xaObjPrepLmodFpc(forms, td, libP, pfx, minos, sdk, capsStr, shk, o2, contracts, tcMode, allowStash, fpContract) {
   const mtOpts = xaMtOptsMkCli(td, true, libP, pfx, minos, sdk, xaBeA64CliLseP());
-  const cmod0 = xaXaoCmodFpContract(xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, allowStash));
+  const cmod0 = xaXaoCmodFpContractMode(
+    xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, allowStash),
+    fpContract
+  );
   const ffi = xaCmodFfi(cmod0);
   const exts = (pairp(ffi) ? head(ffi) : null);
   const exps = (pairp(ffi) ? tail(ffi) : null);
@@ -1516,6 +1525,12 @@ function xaCompileAirObjOptsStash(forms, tgtDesc, outObjPath, libP, libPfx, hdrP
 /** Materialize and verify user AIR before dispatching to the checked native object backend. */
 /** @caps (!io !fs !try !jit) */
 function xaCompileAirObjOptsIr(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, modmapPath, minos, sdk, capsStr, shk, o2, contracts, tcMode, nurseryBytes, allowStash, checkP) {
+  return xaCompileAirObjOptsIrFpc(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, modmapPath, minos, sdk, capsStr, shk, o2, contracts, tcMode, nurseryBytes, allowStash, checkP, null);
+}
+
+/** `xa-compile-air-obj-opts-ir` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil`). */
+/** @caps (!io !fs !try !jit) */
+function xaCompileAirObjOptsIrFpc(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, modmapPath, minos, sdk, capsStr, shk, o2, contracts, tcMode, nurseryBytes, allowStash, checkP, fpContract) {
   const td = (stringp(tgtDesc) ? xaTgtLookup(tgtDesc) : tgtDesc);
   const _tchk = (
     (td === null)
@@ -1540,7 +1555,7 @@ function xaCompileAirObjOptsIr(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath
       ? (() => { throw new Error("--verify-ir is not supported for Wasm"); })()
       : true
   );
-  const prep = xaObjPrepLmod(forms, td, libP, pfx, minos, sdk, capsStr, shk, o2, contracts, tcMode, allowStash);
+  const prep = xaObjPrepLmodFpc(forms, td, libP, pfx, minos, sdk, capsStr, shk, o2, contracts, tcMode, allowStash, fpContract);
   const ffi = (al_truthy(hasHdr) ? cons(nth(5n, prep), nth(6n, prep)) : null);
   const _verify = (al_truthy(checkP) ? xaAirM4bVerifyUser(nth(1n, prep)) : true);
   const objBytes = xaObjFinishIsa(prep, td, libP, pfx, minos, sdk, nurseryBytes, checkP);
@@ -1643,71 +1658,77 @@ function xaObjReadFormsLoop(paths, acc) {
   }
 }
 
-/** Parse --call xa-compile-air-obj-cli -- ... argv into an options map. */
+/** Parse --call xa-compile-air-obj-cli -- ... argv into an options map (accepts nil opts as an empty map). */
 function xaObjCliParse(av, opts) {
+  const opts_2 = ((opts === null) ? new Map() : opts);
   if ((av === null)) {
-    return opts;
+    return opts_2;
   } else {
     const a = head(av);
     const rest = tail(av);
     if (al_equal(a, "--target")) {
-      return xaObjCliParse(tail(rest), mapPut(opts, "target", head(rest)));
+      return xaObjCliParse(tail(rest), mapPut(opts_2, "target", head(rest)));
     } else if (al_equal(a, "--out-obj")) {
-      return xaObjCliParse(tail(rest), mapPut(opts, "out-obj", head(rest)));
+      return xaObjCliParse(tail(rest), mapPut(opts_2, "out-obj", head(rest)));
     } else if (al_equal(a, "--gc-size")) {
       if ((rest === null)) {
         throw new Error("xa-compile-air-obj-cli: missing --gc-size value");
       } else {
-        return xaObjCliParse(tail(rest), mapPut(opts, "gc-size", head(rest)));
+        return xaObjCliParse(tail(rest), mapPut(opts_2, "gc-size", head(rest)));
       }
     } else if (al_equal(a, "--lib")) {
-      return xaObjCliParse(rest, mapPut(opts, "lib", true));
+      return xaObjCliParse(rest, mapPut(opts_2, "lib", true));
     } else if (al_equal(a, "--lib-prefix")) {
-      return xaObjCliParse(tail(rest), mapPut(opts, "lib-prefix", head(rest)));
+      return xaObjCliParse(tail(rest), mapPut(opts_2, "lib-prefix", head(rest)));
     } else if (al_equal(a, "--emit-header")) {
-      return xaObjCliParse(tail(rest), mapPut(opts, "emit-header", head(rest)));
+      return xaObjCliParse(tail(rest), mapPut(opts_2, "emit-header", head(rest)));
     } else if (al_equal(a, "--emit-modulemap")) {
-      return xaObjCliParse(tail(rest), mapPut(opts, "emit-modulemap", head(rest)));
+      return xaObjCliParse(tail(rest), mapPut(opts_2, "emit-modulemap", head(rest)));
     } else if (al_equal(a, "--minos")) {
-      return xaObjCliParse(tail(rest), mapPut(opts, "minos", head(rest)));
+      return xaObjCliParse(tail(rest), mapPut(opts_2, "minos", head(rest)));
     } else if (al_equal(a, "--sdk-version")) {
-      return xaObjCliParse(tail(rest), mapPut(opts, "sdk-version", head(rest)));
+      return xaObjCliParse(tail(rest), mapPut(opts_2, "sdk-version", head(rest)));
     } else if (al_equal(a, "-O1")) {
-      return xaObjCliParse(rest, mapPut(opts, "o2", null));
+      return xaObjCliParse(rest, mapPut(opts_2, "o2", null));
     } else if (al_equal(a, "-O2")) {
-      return xaObjCliParse(rest, mapPut(opts, "o2", true));
+      return xaObjCliParse(rest, mapPut(opts_2, "o2", true));
     } else if (al_equal(a, "--caps")) {
-      return xaObjCliParse(tail(rest), mapPut(opts, "caps", head(rest)));
+      return xaObjCliParse(tail(rest), mapPut(opts_2, "caps", head(rest)));
     } else if (al_equal(a, "--no-typecheck")) {
-      return xaObjCliParse(rest, mapPut(opts, "tc", true));
+      return xaObjCliParse(rest, mapPut(opts_2, "tc", true));
     } else if (al_equal(a, "--strict-types")) {
-      return xaObjCliParse(rest, mapPut(opts, "tc", sym("strict")));
+      return xaObjCliParse(rest, mapPut(opts_2, "tc", sym("strict")));
     } else if (al_equal(a, "--strict-c-abi")) {
-      return xaObjCliParse(rest, mapPut(opts, "strict-c-abi", true));
+      return xaObjCliParse(rest, mapPut(opts_2, "strict-c-abi", true));
     } else if (al_equal(a, "--shake")) {
-      return xaObjCliParse(rest, mapPut(opts, "shake", true));
+      return xaObjCliParse(rest, mapPut(opts_2, "shake", true));
     } else if (al_equal(a, "--no-shake")) {
-      return xaObjCliParse(rest, mapPut(opts, "shake", null));
+      return xaObjCliParse(rest, mapPut(opts_2, "shake", null));
     } else if (al_equal(a, "--check-contracts")) {
-      return xaObjCliParse(rest, mapPut(opts, "contracts", true));
+      return xaObjCliParse(rest, mapPut(opts_2, "contracts", true));
     } else if (al_equal(a, "--verify-ir")) {
-      return xaObjCliParse(rest, mapPut(opts, "verify-ir", true));
+      return xaObjCliParse(rest, mapPut(opts_2, "verify-ir", true));
     } else if ((al_equal(a, "--fp-contract=fast") || al_equal(a, "--fp-contract=off"))) {
-      return xaObjCliParse(rest, opts);
+      return xaObjCliParse(rest, mapPut(opts_2, "fp-contract", al_sub(a, 14n, al_len(a))));
     } else if (al_equal(a, "--eval-host")) {
-      return xaObjCliParse(rest, mapPut(opts, "eval-host", true));
+      return xaObjCliParse(rest, mapPut(opts_2, "eval-host", true));
     } else if ((al_equal(a, "--a64-lse") || al_equal(a, "--no-a64-lse"))) {
-      return xaObjCliParse(rest, mapPut(opts, "a64-lse", al_equal(a, "--a64-lse")));
+      return xaObjCliParse(rest, mapPut(opts_2, "a64-lse", al_equal(a, "--a64-lse")));
     } else if (al_equal(a, "--file")) {
-      return xaObjCliParse(tail(rest), mapPut(opts, "file", head(rest)));
+      return xaObjCliParse(tail(rest), mapPut(opts_2, "file", head(rest)));
     } else if (al_equal(a, "--aln-manifest")) {
-      return xaObjCliParse(tail(rest), mapPut(opts, "manifest", head(rest)));
+      return xaObjCliParse(tail(rest), mapPut(opts_2, "manifest", head(rest)));
     } else if (((al_len(a) > 7n) && al_equal(al_sub(a, 0n, 7n), "--wasm-"))) {
-      return xaObjCliWasmOpt(a, rest, opts);
+      return xaObjCliWasmOpt(a, rest, opts_2);
     } else {
-      return xaDwarfObjCliOpt(a, rest, opts);
+      return xaDwarfObjCliOpt(a, rest, opts_2);
     }
   }
+}
+
+/** Return the value of option `k` parsed by `xa-obj-cli-parse` over argv list `av`. */
+function xaObjCliParseGet(av, k) {
+  return ((xaObjCliParse(av, null)).get(k) ?? null);
 }
 
 /** Parse a plain decimal wasm32 page count in 1..65536, failing closed on any non-digit or out-of-range value. */
@@ -1862,7 +1883,7 @@ function xaCompileAirObjCli() {
       : (opts.get("gc-size") ?? null)
   );
   const nurseryBytes = xaObjMainNurseryBytesTd(gcsz, td);
-  xaCompileAirObjOptsIr(xaObjReadFormsLoop(paths, null), td, outObj, libP, libPfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tcMode, nurseryBytes, (opts.get("eval-host") ?? null), (opts.get("verify-ir") ?? null));
+  xaCompileAirObjOptsIrFpc(xaObjReadFormsLoop(paths, null), td, outObj, libP, libPfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tcMode, nurseryBytes, (opts.get("eval-host") ?? null), (opts.get("verify-ir") ?? null), (opts.get("fp-contract") ?? null));
   return xaDwarfObjCliPost(opts, outObj);
 }
 

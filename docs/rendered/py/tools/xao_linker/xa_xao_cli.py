@@ -40,13 +40,13 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
-# Options vec (14 slots):
+# Options vec (15 slots):
 # 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
-# 11:fp-contract ("", "off" or "fast") 12:o2 (bool) 13:acr-mode ("", "acr" or "acr-coop")
+# 11:fp-contract ("", "off" or "fast") 12:o2 (bool) 13:acr-mode ("", "acr" or "acr-coop") 14:a64-lse ("", "on" or "off")
 # Construct the default CLI options vector expected by xal-parse-cli.
 # local
 def xal_default_cli_opts() -> list[Any]:
-    return ["", "", "", "", 4, 180224, None, None, "x86_64-linux", "", None, "", None, ""]
+    return ["", "", "", "", 4, 180224, None, None, "x86_64-linux", "", None, "", None, "", ""]
 
 # Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, and typecheck mode.
 def xal_parse_cli(args: XalStrlist, opts: list[Any]):
@@ -89,6 +89,11 @@ def xal_parse_cli(args: XalStrlist, opts: list[Any]):
                 return (None, "Internal error: --fp-contract requires a 12-slot options vector")
             else:
                 return xal_parse_cli(rem, map_put(opts, 11, al_sub(flag, 14, al_len(flag))))
+        elif (al_equal(flag, "--a64-lse") or al_equal(flag, "--no-a64-lse")):
+            if (al_len(opts) < 15):
+                return (None, "Internal error: --a64-lse requires a 15-slot options vector")
+            else:
+                return xal_parse_cli(rem, map_put(opts, 14, ("on" if al_equal(flag, "--a64-lse") else "off")))
         elif al_equal(flag, "--strict-types"):
             if al_equal(al_at(opts, 9), "notc"):
                 return (None, "CLI error: --strict-types cannot be combined with --no-typecheck")

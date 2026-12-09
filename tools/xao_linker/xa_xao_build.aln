@@ -1603,14 +1603,15 @@
     (bind (pstat pdir kp sec sinfo) (xal-preflight-build cache-dir out-elf)
       (values pstat pdir kp sec sinfo nil))))
 
-;; Encode typechecking, verification, float contraction, `-O2`, and `--acr`/`--acr-coop` into the build-mode cache key.
-(def xal-compiler-build-mode-ex ((tc-mode str) (verify-ir bool) (fpc str) (o2 bool) (acr-mode str)) -> str
+;; Encode typechecking, verification, float contraction, `-O2`, `--acr`/`--acr-coop`, and AArch64 LSE into the cache key.
+(def xal-compiler-build-mode-ex ((tc-mode str) (verify-ir bool) (fpc str) (o2 bool) (acr-mode str) (a64-lse str)) -> str
   (let* ((m0 (xal-compiler-build-mode tc-mode verify-ir fpc))
-         (m1 (if o2 (cat m0 "+O2") m0)))
-    (cond
-      ((equal acr-mode "acr") (cat m1 "+acr"))
-      ((equal acr-mode "acr-coop") (cat m1 "+acr-coop"))
-      (t m1))))
+         (m1 (if o2 (cat m0 "+O2") m0))
+         (m2 (cond
+               ((equal acr-mode "acr") (cat m1 "+acr"))
+               ((equal acr-mode "acr-coop") (cat m1 "+acr-coop"))
+               (t m1))))
+    (xal-compiler-build-mode-lse m2 a64-lse)))
 
 ;; Detect the `+O2` optimization suffix in a compiler build mode.
 (def xal-o2-mode-p ((mode str)) -> bool
@@ -1623,16 +1624,25 @@
     ((fx>= (string-find mode "+acr" 0) 0) "acr")
     (t "")))
 
+;; Recover the AArch64 LSE override flag (`"--no-a64-lse"`, `"--a64-lse"`, or `nil`) from a compiler build mode.
+(def- xal-a64-lse-dd-flag ((mode str)) -> any
+  (cond
+    ((fx>= (string-find mode "+no-a64-lse" 0) 0) "--no-a64-lse")
+    ((fx>= (string-find mode "+a64-lse" 0) 0) "--a64-lse")
+    (t nil)))
+
 ;; Compiler flags after `--` forwarded to user and stdlib compilation jobs (`--verify-ir` first for `xa-cli-verify-ir-p`).
 (def xal-build-dd-flags-ext ((mode str)) -> xal-StrList
-  (let ((acr (xal-acr-mode-of mode)))
+  (let ((acr (xal-acr-mode-of mode))
+        (lse (xal-a64-lse-dd-flag mode)))
     (append (if (xal-verify-ir-mode-p mode) (list "--verify-ir") nil)
             (append (if (fx>= (string-find mode "+fp-contract=fast" 0) 0) (list "--fp-contract=fast") nil)
                     (append (if (xal-o2-mode-p mode) (list "-O2") nil)
-                            (cond
-                              ((equal acr "acr") (list "--acr"))
-                              ((equal acr "acr-coop") (list "--acr-coop"))
-                              (t nil)))))))
+                            (append (cond
+                                      ((equal acr "acr") (list "--acr"))
+                                      ((equal acr "acr-coop") (list "--acr-coop"))
+                                      (t nil))
+                                    (if lse (list lse) nil)))))))
 
 ;; Cache key for `_runtime_acr_<sha>.xao2`: keyed per compiler binary and target so one ACR runtime serves all modes.
 (def xal-rt-acr-key ((target str) (comp-key str) comp-bytes) -> str
@@ -1845,8 +1855,16 @@
                      ((equal target "aarch64-linux") "xa-compile-rt-xao-a64")
                      (acr-p "xa-compile-rt-acr-xao-air-x64")
                      (t "xa-compile-rt-xao-air-x64")))
+         (rt-bmode (if is-a64
+                     (cond
+                       ((fx>= (string-find tc-mode "+no-a64-lse" 0) 0) "+no-a64-lse")
+                       ((fx>= (string-find tc-mode "+a64-lse" 0) 0) "+a64-lse")
+                       (t nil))
+                     nil))
          (rt-job (if (not rt-hit)
-                   (vec 'base compiler-bin rt-entry (if acr-p "_runtime_acr" "_runtime") cache-dir rt-x2 200000 secret)
+                   (if rt-bmode
+                     (vec 'base compiler-bin rt-entry (if acr-p "_runtime_acr" "_runtime") cache-dir rt-x2 200000 secret rt-bmode)
+                     (vec 'base compiler-bin rt-entry (if acr-p "_runtime_acr" "_runtime") cache-dir rt-x2 200000 secret))
                    nil))
          (rt-pid (if (and rt-job (fx> nw 1))
                    (spawn xal-rt-compile-worker (list (self) rt-job))

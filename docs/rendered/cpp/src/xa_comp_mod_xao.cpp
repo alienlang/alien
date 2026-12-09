@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 161 fns, 0 structs | 9 effectful]
+// [Alien pure view (cpp) | 162 fns, 0 structs | 13 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3884,7 +3884,10 @@ template <typename Tk = AlVal, typename Tv = AlVal>
       return mod0a;
     }
   }();
-  const auto mod0 = xa_xao_cmod_fp_contract(xa_cmod_upd(mod0b, al_sym(":objpfx"), objid));
+  const auto mod0 = xa_be_a64_cmod_with_lse(
+    xa_xao_cmod_fp_contract(xa_cmod_upd(mod0b, al_sym(":objpfx"), objid)),
+    xa_be_a64_cli_lse_p()
+  );
   const auto mod0e = xa_xao_seed_externs(extalist, mod0);
   const auto mod1a = xa_xif_scan_unit(mforms, objid, xa_tgx_ext_items(ifitems), ifm, privmap, mod0e);
   [[maybe_unused]] const auto _ffi = xa_ffi_validate_mod(mod1a);
@@ -4067,11 +4070,15 @@ template <typename Tk = AlVal, typename Tv = AlVal>
 }
 
 /// Compile the AIR-based AArch64 runtime (with trampolines and JIT symtab) into `_runtime` `XAO1` or `XAO7`.
+// effects: (!io !try)
 [[nodiscard]] AlVal xa_compile_rt_xao_a64_fmt(auto xao7_p) {
   const auto rt_pr = xa_air_rt_full_mod_and_lbl_map("aarch64");
   const auto rt_mod = al_head(rt_pr);
   const auto rt_fn_lbl_map = al_tail(rt_pr);
-  const auto cmod0 = xa_cmod_upd(xa_cmod_new(), al_sym(":objpfx"), "_rt_");
+  const auto cmod0 = xa_be_a64_cmod_with_lse(
+    xa_cmod_upd(xa_cmod_new(), al_sym(":objpfx"), "_rt_"),
+    xa_be_a64_cli_lse_p()
+  );
   const auto rt_res = xa_be_a64_compile_mod_par_opts(
     rt_mod,
     rt_fn_lbl_map,
@@ -4141,11 +4148,13 @@ template <typename Tk = AlVal, typename Tv = AlVal>
 }
 
 /// Compile the AArch64 runtime into `XAO1` text format.
+// effects: (!io !try)
 [[nodiscard]] AlVal xa_compile_rt_xao_a64() {
   return xa_compile_rt_xao_a64_fmt(nullptr);
 }
 
 /// Compile the AArch64 runtime into `XAO7` binary format.
+// effects: (!io !try)
 [[nodiscard]] AlVal xa_compile_rt_xao7_a64() {
   return xa_compile_rt_xao_a64_fmt(true);
 }
@@ -4214,11 +4223,11 @@ template <typename Tk = AlVal, typename Tv = AlVal>
   }
 }
 
-/// XAO unit module `cmod` carrying the `--fp-contract` key as slot 11 of its compiler flags (read back by
-/// xa-cmod-fp-contract-key); the default (off) returns `cmod` itself, so every object stays byte-identical.
+/// Apply explicit float-contraction mode (`"fast"` or `"off"`, nil falls back to `xa-cli-fp-contract`) to `cmod`.
 // effects: (!io !try)
-[[nodiscard]] AlVal xa_xao_cmod_fp_contract(auto cmod) {
-  const auto k = xa_xao_fp_contract_key(xa_cli_fp_contract());
+[[nodiscard]] AlVal xa_xao_cmod_fp_contract_mode(auto cmod, auto mode) {
+  const auto eff = al_if(al_is_str(mode), [&]() { return mode; }, [&]() { return xa_cli_fp_contract(); });
+  const auto k = xa_xao_fp_contract_key(eff);
   if (al_equal(k, "")) {
     return cmod;
   } else {
@@ -4227,6 +4236,13 @@ template <typename Tk = AlVal, typename Tv = AlVal>
       xa_xao_cflags_put11(xa_cmod_cflags(cmod), int64_t{0}, k, nullptr)
     );
   }
+}
+
+/// XAO unit module `cmod` carrying the `--fp-contract` key as slot 11 of its compiler flags (read back by
+/// xa-cmod-fp-contract-key); the default (off) returns `cmod` itself, so every object stays byte-identical.
+// effects: (!io !try)
+[[nodiscard]] AlVal xa_xao_cmod_fp_contract(auto cmod) {
+  return xa_xao_cmod_fp_contract_mode(cmod, nullptr);
 }
 
 /// Compiler flags `cf` padded with nil to 11 slots, then `k` as slot 11 (any later slots are dropped).

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 173 fns, 0 structs | 52 effectful]
+// [Alien pure view (cpp) | 174 fns, 0 structs | 52 effectful]
 // effects: sys-exec=7
 
 #include <any>
@@ -3233,6 +3233,21 @@ template <typename A = AlVal>
   }
 }
 
+/// Consume and validate --wasm-min-pages / --wasm-max-pages as an integer in 1..65536.
+[[nodiscard]] XacResult<AlVal> xac_take_wasm_pages(std::string flag, XacStrList rest, XacOpts opts, std::string key) {
+  if (al_list_empty(rest)) {
+    return al_cons(nullptr, al_cat("missing value for ", flag, " (expected integer 1..65536)"));
+  } else {
+    const auto raw = al_head(rest);
+    const auto n = xac_parse_uint(raw);
+    if ((!al_is_null(n)) && (n >= int64_t{1}) && (n <= int64_t{65536})) {
+      return xac_parse_args_loop(al_tail(rest), al_put(opts, key, al_str(n)));
+    } else {
+      return al_cons(nullptr, al_cat(flag, " expects a page count from 1 to 65536, got: ", raw));
+    }
+  }
+}
+
 /// Map unsigned-integer CLI flags to their options map key, or nil when not a simple uint flag.
 // local
 [[nodiscard]] AlVal xac_uint_flag_key(std::string a) {
@@ -3246,10 +3261,6 @@ template <typename A = AlVal>
     return "workers";
   } else if (al_equal(a, "--bench")) {
     return "bench";
-  } else if (al_equal(a, "--wasm-min-pages")) {
-    return "wasm-min-pages";
-  } else if (al_equal(a, "--wasm-max-pages")) {
-    return "wasm-max-pages";
   } else {
     return nullptr;
   }
@@ -3291,6 +3302,10 @@ template <typename A = AlVal>
       return xac_set_acr_workers(al_sub(a, int64_t{14}, al_len(a)), rest, opts);
     } else if (al_equal(a, "--target")) {
       return xac_take_target(rest, opts);
+    } else if (al_equal(a, "--wasm-min-pages")) {
+      return xac_take_wasm_pages(a, rest, opts, "wasm-min-pages");
+    } else if (al_equal(a, "--wasm-max-pages")) {
+      return xac_take_wasm_pages(a, rest, opts, "wasm-max-pages");
     } else if (al_equal(a, "--a64-lse")) {
       return xac_parse_args_loop(rest, al_put(opts, "a64-lse", "on"));
     } else if (al_equal(a, "--no-a64-lse")) {

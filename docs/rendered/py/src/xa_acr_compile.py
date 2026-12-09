@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 59 fns, 0 structs | 13 effectful]
+# [Alien pure view (python) | 60 fns, 0 structs | 14 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2195,6 +2195,11 @@ def xa_acr_x64_shani_tramp_ir(t2, rt_mod, opt_fns, user_lfuncs):
 # xa-obj-finish-x64 (object layout, .bss split); nursery-bytes sizes the main TC nursery of an executable.
 # !caps: (!jit !io !try)
 def xa_acr_compile_x64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nursery_bytes):
+    return xa_acr_compile_x64_obj_td_fpc(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nursery_bytes, None)
+
+# `xa-acr-compile-x64-obj-td` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for CLI fallback).
+# !caps: (!jit !io !try)
+def xa_acr_compile_x64_obj_td_fpc(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nursery_bytes, fp_contract):
     td0 = (xa_tgt_lookup(td) if stringp(td) else td)
     _tchk = (raise_err(("acr-compile-x64-obj: unknown target: " + str(td))) if (td0 is None) else True)
     td1 = xa_acr_lib_td(td0, lib_p)
@@ -2204,14 +2209,15 @@ def xa_acr_compile_x64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nurser
         else raise_err(("acr-compile-x64-obj: not an x86-64 Android target: " + str(td)))
     )
     pfx = (lib_pfx if stringp(lib_pfx) else "")
-    s1 = xa_air_m4b_stage1_user_mt_opts(
+    s1 = xa_air_m4b_stage1_user_mt_fpc(
         forms,
         "all",
         True,
         True,
         o2_p,
         xa_mt_opts_mk_cli(td1, True, lib_p, pfx, None, None, None),
-        preempt_p
+        preempt_p,
+        fp_contract
     )
     top_fn = nth(0, s1)
     fn_lbl_map0 = nth(1, s1)
@@ -2421,9 +2427,7 @@ def xa_acr_compile_x64_obj_cli():
         else raise_err("xa-acr-compile-x64-obj-cli: missing --file <path.aln>")
     )
     forms = xa_obj_read_forms_loop([file_path], None)
-    __th_1 = xa_obj_main_nursery_bytes_td(opts.get("gc-size"), xa_tgt_lookup(tgt))
-    __th_2 = xa_acr_compile_x64_obj_td(forms, tgt, o2, True, lib_p, lib_pfx, __th_1)
-    return xa_acr_obj_write_outputs(opts, out_obj, __th_2)
+    return xa_acr_obj_write_outputs(opts, out_obj, xa_acr_compile_x64_obj_td_fpc(forms, tgt, o2, True, lib_p, lib_pfx, xa_obj_main_nursery_bytes_td(opts.get("gc-size"), xa_tgt_lookup(tgt)), opts.get("fp-contract")))
 
 # Write an ACR object result (bytes . ffi) plus the optional --emit-header / --emit-modulemap outputs; returns out-obj.
 # !caps: (!io !fs !try)

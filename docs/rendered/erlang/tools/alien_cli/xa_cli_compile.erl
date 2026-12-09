@@ -226,9 +226,17 @@ xac_build_xao(Opts, Compiler, SelfDir, BinPath, T0, EmitOk) ->
                                         end
                                     end,
                                     Fpc = maps:get("fp-contract", Opts, nil),
-                                    Cmd = lists:reverse(case (Fpc =:= nil orelse Fpc =:= []) of
-                                    true -> R7;
-                                    false -> al_cons(("--fp-contract=" ++ Fpc), R7)
+                                    R8 = case (Fpc =:= nil orelse Fpc =:= []) of
+                                        true -> R7;
+                                        false -> al_cons(("--fp-contract=" ++ Fpc), R7)
+                                    end,
+                                    LseF = case al_truthy(xac_a64_target_p(Opts)) of
+                                        true -> xac_a64_lse_flag(Opts);
+                                        false -> nil
+                                    end,
+                                    Cmd = lists:reverse(case (LseF =:= nil orelse LseF =:= []) of
+                                    true -> R8;
+                                    false -> al_cons(LseF, R8)
                                 end),
                                     Ex = sys_exec(Cmd, ""),
                                     Rc = al_nth(0, Ex),
@@ -1460,10 +1468,15 @@ xac_apple_acr_obj_argv(Opts, Compiler, ObjPath) ->
         true -> al_cons(LseF, R2s);
         false -> R2s
     end,
+    Fpc = maps:get("fp-contract", Opts, nil),
+    R2e = case (Fpc =:= nil orelse Fpc =:= []) of
+        true -> R2d;
+        false -> al_cons(("--fp-contract=" ++ Fpc), R2d)
+    end,
     R3 = al_cons(case al_truthy(maps:get("o2", Opts, nil)) of
     true -> "-O2";
     false -> "-O1"
-end, R2d),
+end, R2e),
     R4 = xac_push_opt_kv(R3, "--file", maps:get("file", Opts, nil)),
     lists:reverse(R4).
 

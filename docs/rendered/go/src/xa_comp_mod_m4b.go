@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 193 fns, 0 structs | 20 effectful]
+// [Alien pure view (go) | 194 fns, 0 structs | 21 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2920,11 +2920,20 @@ func xaAirM4bStage1UserMt(forms any, capsStr any, shk any, pure any, o2 any, mtO
 // Prepare lowered user AIR for multi-target callers, checking it against unprivileged rules under sandboxing or a cap grant.
 // !caps: (!jit !io !try)
 func xaAirM4bStage1UserMtOpts(forms any, capsStr any, shk any, pure any, o2 any, mtOpts any, preemptP any) any {
+	return xaAirM4bStage1UserMtFpc(forms, capsStr, shk, pure, o2, mtOpts, preemptP, nil)
+}
+
+// `xa-air-m4b-stage1-user-mt-opts` threading an explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for CLI fallback).
+// !caps: (!jit !io !try)
+func xaAirM4bStage1UserMtFpc(forms any, capsStr any, shk any, pure any, o2 any, mtOpts any, preemptP any, fpContract any) any {
 	cmod00 := func() any {
 		if (mtOpts == nil) {
-			return xaAirPrepCmodOpts(forms, capsStr, shk, nil, pure, o2, nil, nil, true)
+			return xaXaoCmodFpContractMode(
+				xaAirPrepCmodOpts(forms, capsStr, shk, nil, pure, o2, nil, nil, true),
+				fpContract,
+			)
 		} else {
-			return xaXaoCmodFpContract(
+			return xaXaoCmodFpContractMode(
 				xaAirPrepCmodCore(
 					forms,
 					capsStr,
@@ -2940,6 +2949,7 @@ func xaAirM4bStage1UserMtOpts(forms any, capsStr any, shk any, pure any, o2 any,
 					nil,
 					mtOpts,
 				),
+				fpContract,
 			)
 		}
 	}()
