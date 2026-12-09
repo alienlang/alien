@@ -11,28 +11,14 @@
   (import media_geom :as mg)
   (import media_frame :as mf)
 
-  ;; Scalar zero-allocation copy of n bytes from src[soff..] into affine dst[doff..].
-  (def- copy-scalar! ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (i i64) (n i64)) -> !u8-vec
-    (if (fx>= i n)
-      dst
-      (let (((d1 !u8-vec) (u8-vec-set dst (fx+ doff i) (u8-vec-ref src (fx+ soff i)))))
-        (copy-scalar! d1 doff src soff (fx+ i 1) n))))
-
-  ;; Copies n bytes from src[soff..] into affine dst[doff..] in <= 4 KiB memcpy chunks (zero-alloc for <= 64 B).
-  (def- copy-chunks! ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (rem i64)) -> !u8-vec
-    (cond
-      ((fx<= rem 0) dst)
-      ((fx<= rem 64) (copy-scalar! dst doff src soff 0 rem))
-      (t
-       (let* ((k (if (fx> rem 4096) 4096 rem))
-              ((d1 !u8-vec) (u8-vec-copy-str dst doff (bytes-from-tvec src soff k))))
-         (copy-chunks! d1 (fx+ doff k) src (fx+ soff k) (fx- rem k))))))
-
-  ;; Copies n bytes from src[soff..soff+n) into affine dst[doff..doff+n).
+  ;; Zero-allocation copy of n bytes from src[soff..soff+n) into affine dst[doff..doff+n) via native u8-vec-blit-2d.
   (def copy-span! ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (n i64)) -> !u8-vec
-    (copy-chunks! dst doff src soff n))
+    (if (or (fx<= n 0) (fx< doff 0) (fx< soff 0)
+            (fx> n (fx- (u8-vec-len dst) doff)) (fx> n (fx- (u8-vec-len src) soff)))
+      dst
+      (u8-vec-blit-2d dst doff n src soff n n 1)))
 
-  ;; Copies rows y..h-1 of width row-span from strided src into strided affine dst.
+  ;; Zero-allocation strided row copy of rows y..rows-1 of width row-span from src into affine dst.
   (def copy-strided-rows! ((dst !u8-vec) (doff i64) (dstride i64)
                            (src u8-vec) (soff i64) (sstride i64)
                            (row-span i64) (y i64) (rows i64)) -> !u8-vec
