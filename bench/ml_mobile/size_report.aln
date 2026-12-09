@@ -360,8 +360,20 @@
          (s0 (if (fx= (at l1 0) 0) (sh/exec-cmd (list st-bin "-x" e-empty) "") (vec 1 "" "full link fail")))
          (s1 (if (fx= (at s0 0) 0) (sh/exec-cmd (list st-bin "-x" e-full) "") (vec 1 "" "strip0 fail")))
          (m0 (if (fx= (at s1 0) 0) (measure-apple-exe sz-bin ot-bin e-empty) (cons nil (cons -1 -1))))
-         (m1 (if (car m0) (measure-apple-exe sz-bin ot-bin e-full) (cons nil (cons -1 -1)))))
-    (if (not (and (car m0) (car m1)))
+         (m1 (if (car m0) (measure-apple-exe sz-bin ot-bin e-full) (cons nil (cons -1 -1))))
+         ;; On iOS, also verify a minimal app calling ONLY ampk_open_path pulls in ampk_apple_is_ios_on_mac!
+         (ios-probe-ok
+           (if (not (equal tag "ios"))
+             t
+             (let* ((psrc (cat dir "/ios_min_probe.c"))
+                    (pbin (cat dir "/ios_min_probe"))
+                    (_ (write-file psrc "#include \"ampk.h\"\nint main(void){ampk_model *m=0;ampk_err e={0,0};return ampk_open_path(\"x\",0,&m,&e);}\n"))
+                    (lp (sh/exec-cmd (cons cl (append sdk-flags (list "-Os" "-Iext/ml_mobile" "-Wl,-dead_strip"
+                                                                      psrc liba "-framework" "Foundation" "-o" pbin))) ""))
+                    (nm (sh/sys-which "nm"))
+                    (nr (if (and (fx= (at lp 0) 0) (not (null nm))) (sh/exec-cmd (list nm pbin) "") (vec 1 "" ""))))
+               (and (fx= (at lp 0) 0) (fx= (at nr 0) 0) (s/contains (at nr 1) "ampk_apple_is_ios_on_mac"))))))
+    (if (not (and (car m0) (car m1) ios-probe-ok))
       (progn (print-err (cat "[FAIL] size_report apple-" (cat tag (cat " build/measure: " (cat (at ca 2) (at l1 2)))))) 1)
       (let* ((dsec (fx- (car (cdr m1)) (car (cdr m0))))
              (dle (fx- (cdr (cdr m1)) (cdr (cdr m0))))
