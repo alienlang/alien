@@ -585,7 +585,35 @@ async function runAdversarial() {
     assert.equal(tfConstCalls, 1, "w19d_tail_fuel1: backedge at fuel==1 must trap before reaching n==0 base case");
     assert.equal(tfAot.p2.status, AM_ERR_FUEL, "w19d_tail_fuel1: self-tail backedge at fuel==1 must trap AM_ERR_FUEL");
 
-    return count + 11;
+    // Nested dynamic pack-layout-flags hygiene parity (MED-1) across VM and Direct Wasm32 AOT!
+    const nestPfx = path.join(dir, "layout_v2_nested_plf");
+    fs.writeFileSync(`${nestPfx}.aln`, [
+      "(struct State (w i64) (r i64))",
+      "(def init () -> State (make-State 1 0))",
+      "(def update ((s State) (ev Event)) -> (pair State (list Effect))",
+      "  (case (ev-kind ev) (2 (cons (make-State 2 1) nil)) (t (cons s nil))))",
+      "(def box-item ((k i64) (w i64) (h i64)) -> VNode",
+      "  (v-node 0 k nil nil nil (make-style w h 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255) nil))",
+      "(def view ((s State)) -> VNode",
+      "  (let* ((inner (pack-layout-flags (State-w s) 0 0))",
+      "         (fl (pack-layout-flags (State-w s) (pack-layout-flags (State-w s) 0 0) (State-r s))))",
+      "    (v-node 2 1 nil (vec (make-bind 2 1))",
+      "      (vec (box-item 10 1600 480) (box-item 11 1600 480) (box-item 12 1600 480))",
+      "      (make-style 3200 1600 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 (+ fl (* inner 0)))",
+      "      nil)))",
+    ].join("\n"));
+    for (const [tool, ext] of [["examples/touch/emit_bytecode.aln", "ambc"], ["examples/touch/emit_wasm.aln", "aot.wasm"]]) {
+      const r = spawnSync("build/alien-run", ["--no-cache", "--lib-dir", "lib", tool, `${nestPfx}.aln`, `${nestPfx}.${ext}`], { encoding: "utf8" });
+      assert.equal(r.status, 0, `${tool} layout_v2_nested_plf failed: ${r.stderr}`);
+    }
+    const nestVm = await runVm(nestPfx, AM_PROFILE_UI_V1);
+    const nestAot = await runAot(nestPfx, AM_PROFILE_UI_V1);
+    assert.equal(nestVm.p1.status, AM_STATUS_PATCH_PENDING, "layout_v2_nested_plf: VM LTR must succeed");
+    assert.equal(nestVm.p2.status, AM_STATUS_PATCH_PENDING, "layout_v2_nested_plf: VM RTL tap must succeed");
+    assert.deepEqual(nestAot.p1, nestVm.p1, "layout_v2_nested_plf: Direct Wasm32 AOT LTR patch must match VM");
+    assert.deepEqual(nestAot.p2, nestVm.p2, "layout_v2_nested_plf: Direct Wasm32 AOT RTL patch must match VM");
+
+    return count + 12;
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
