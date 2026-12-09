@@ -1290,6 +1290,19 @@ def aAdler32Combine : AVal -> AVal -> AVal -> AVal
     else AVal.err "not-num"
   | AVal.u8vec _, _, _, _ => AVal.err "oob"
   | _, _, _, _ => AVal.err "type"
+-- Checked byte-range equality between two u8-vecs: validates receivers and fixnum bounds before comparing bytes.
+@[simp] def aU8VecEqRange : AVal -> AVal -> AVal -> AVal -> AVal -> AVal
+  | AVal.u8vec xs, AVal.int aoff, AVal.u8vec ys, AVal.int boff, AVal.int cnt =>
+    if !(aIsFix aoff && aIsFix boff && aIsFix cnt) then AVal.err "oob"
+    else if aoff < 0 ∨ boff < 0 ∨ cnt < 0 ∨ xs.length < aoff.toNat + cnt.toNat ∨ ys.length < boff.toNat + cnt.toNat then
+      AVal.err "oob"
+    else if cnt == 0 then aTrue
+    else
+      let xa := ((xs.drop aoff.toNat).take cnt.toNat).map aU8Wrap
+      let yb := ((ys.drop boff.toNat).take cnt.toNat).map aU8Wrap
+      aBool (decide (xa = yb))
+  | AVal.u8vec _, _, AVal.u8vec _, _, _ => AVal.err "oob"
+  | _, _, _, _, _ => AVal.err "type"
 @[simp] def aLen : AVal -> AVal
   | AVal.str s => AVal.int (Int.ofNat s.length)
   | AVal.vec xs => AVal.int xs.length
