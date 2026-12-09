@@ -504,7 +504,7 @@
        "printf '(import mh_fixture :as dep)\\n(def xa-cli-main () (dep/ret))\\n' > \"$d/import.aln\"; "
        "build/alien --target x86-64-linux --lib-dir \"$d\" --xao-cache \"$d/explicit\" --file \"$d/import.aln\" --bin \"$d/cli\"; "
        "build/alien --target x86-64-linux --lib-dir \"$d\" --auto-xao --file \"$d/import.aln\" --bin \"$d/auto\"; "
-       "cmp -s \"$d/cli\" \"$d/auto\"; set -- \"$d/.alien_xao_cache\"/_bundle_*.aln; [ -f \"$1\" ]; "
+       "cmp -s \"$d/cli\" \"$d/auto\"; for f in \"$d/.alien_xao_cache\"/_bundle_*.aln; do [ ! -e \"$f\" ]; done; set -- \"$d/.alien_xao_cache\"/mh_fixture_*.xao2; [ -f \"$1\" ]; set -- \"$d/.alien_xao_cache\"/import_*.xao2; [ -f \"$1\" ]; "
        "if [ \"${MH_EMULATED_BSD:-0}\" = 1 ]; then "
        "mkdir -m 0770 \"$d/group\"; link \"$d/group/cache\" \"$d/group-ok\" > /dev/null; "
        "for MH_DSCL_CASE in implicit empty stderr; do export MH_DSCL_CASE; link \"$d/group/cache\" \"$d/group-$MH_DSCL_CASE\" > /dev/null; done; "

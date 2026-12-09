@@ -873,8 +873,9 @@
 (def w4-test-win32-pal ((st (list i64)) (dir str)) -> (list i64) (!io !fs !exec)
   (let* ((obj (cat dir "/win_pal.obj"))
          (r (w4-compiler-call "xa-compile-air-obj"
-              (cat "(((def main () (!io !fs !net) (append-file \"x.log\" \"hi\\n\") (print (sys-time-ns)) "
-                   "(print (sys-getcwd)) (print (unix-listen \"x.sock\")) (print (unix-connect \"x.sock\")) 0)) "
+              (cat "(((def main () (!io !fs !net !actors) (append-file \"x.log\" \"hi\\n\") (print (sys-time-ns)) "
+                   "(print (sys-getcwd)) (print (unix-listen \"x.sock\")) (print (unix-connect \"x.sock\")) "
+                   "(print (pmap (lambda (x) x) (list 1 2))) 0)) "
                    "\"x86-64-pc-windows-msvc\" \"" obj "\" nil \"\" \"\" 0 0 \"all\" t t nil \"auto\")")))
          (st1 (w4-check st "win32 PAL: compile Win64 .obj using append-file, sys-time-ns, sys-getcwd, unix sockets"
                 (fx= (nth 0 r) 0)))
