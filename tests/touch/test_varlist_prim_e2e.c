@@ -10,11 +10,26 @@
  */
 #include "am_ios_reconciler.h"
 #include "AMUIKitMockRuntime.h"
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 
 _Static_assert(sizeof(AmLayoutStyle) == 60U, "AmLayoutStyle must stay 60 B (0 B growth)");
 _Static_assert(sizeof(AmTNode) == 144U, "AmTNode must stay 144 B (0 B growth)");
+
+typedef struct {
+    const AmIosHost *host;
+    int rc;
+    AmVarListWindow win;
+} OffThreadWindowArg;
+
+static void *off_thread_window_fn(void *arg) {
+    OffThreadWindowArg *a = (OffThreadWindowArg *)arg;
+    a->win.first_idx = 77U;
+    a->win.end_idx = 88U;
+    a->rc = am_ios_host_varlist_window(a->host, 0, 4800, 1U, &a->win);
+    return NULL;
+}
 
 static void need(bool ok, const char *msg) {
     if (!ok) {
@@ -74,6 +89,14 @@ int main(void) {
     w.first_idx = 99U; w.end_idx = 100U;
     need(am_ios_host_varlist_window(h, 0, 4800, 2U, &w) == AM_ERR_VIEWPORT_ROWS, "300 visible > 256 fails closed");
     need(w.first_idx == 0U && w.end_idx == 0U && w.content_h_q4 == 0, "empty sentinel written on error");
+
+    /* 7b. Off-thread varlist_window fails closed with AM_ERR_THREAD and zeroes out. */
+    OffThreadWindowArg ota = {.host = h, .rc = AM_OK, .win = {0}};
+    pthread_t th;
+    need(pthread_create(&th, NULL, off_thread_window_fn, &ota) == 0, "spawn off-thread window probe");
+    need(pthread_join(th, NULL) == 0, "join off-thread window probe");
+    need(ota.rc == AM_ERR_THREAD && ota.win.first_idx == 0U && ota.win.end_idx == 0U,
+         "off-thread varlist_window rejected with AM_ERR_THREAD");
 
     /* 8. Sticky headers: empty, before-first, active, push-up, duplicate-top tie-break, unsorted guard. */
     AmPrimPinned pin = {0, 0};

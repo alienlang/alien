@@ -644,127 +644,197 @@
                  (not (and (has opts "--host-bin") (has opts "--key"))))
           (dev path opts p) (usage 2))))))
 
-;; Wave 14C: Pure static A11y linter walking MIR MEMkVNode forms (0 B release binary impact).
-(def- prop-has-nonempty-label? ((e fe/MirExpr)) -> bool
-  (match e
+;; Resolve a lexical variable binding in env with a depth cap to avoid cycles.
+(def- resolve-env ((env (map str fe/MirExpr)) (e fe/MirExpr) (depth i64)) -> fe/MirExpr
+  (if (<= depth 0)
+    e
+    (match e
+      ((fe/MEVar nm)
+       (if (has env nm) (resolve-env env (get env nm) (- depth 1)) e))
+      (_ e))))
+
+;; True iff prop value expression is a nonblank string (or a dynamic non-constant expression).
+(def- label-val-nonempty? ((env (map str fe/MirExpr)) (v fe/MirExpr)) -> bool
+  (match (resolve-env env v 8)
+    ((fe/MEStr sv) (> (len (s/trim sv)) 0))
+    ((fe/MENil) nil)
+    (_ t)))
+
+;; True iff props expression (vec or cons-list of make-prop pairs) contains a nonblank label
+;; matching AM_PROP_A11Y_LABEL (103), or AM_PROP_TEXT (100) when allow-text is true.
+(def- prop-has-nonempty-label? ((env (map str fe/MirExpr)) (e fe/MirExpr) (allow-text bool)) -> bool
+  (match (resolve-env env e 8)
     ((fe/MEPrim op args)
      (cond
        ((and (equal op "cons") (= (len args) 2))
-        (match (car args)
+        (match (resolve-env env (car args) 8)
           ((fe/MEInt pid)
-           (if (or (= pid 100) (= pid 103))
-             (match (cadr args)
-               ((fe/MEStr s) (> (len s) 0))
-               (_ t))
+           (if (or (= pid 103) (and allow-text (= pid 100)))
+             (label-val-nonempty? env (cadr args))
              nil))
-          (_ nil)))
-       ((equal op "vec") (props-have-label-list? args))
+          (_ (or (prop-has-nonempty-label? env (car args) allow-text)
+                 (prop-has-nonempty-label? env (cadr args) allow-text)))))
+       ((equal op "vec") (props-have-label-list? env args allow-text))
        (t nil)))
     (_ nil)))
 
-(def- props-have-label-list? ((xs (list fe/MirExpr))) -> bool
+;; Walk a list of prop expressions for a nonblank accessible label.
+(def- props-have-label-list? ((env (map str fe/MirExpr)) (xs (list fe/MirExpr)) (allow-text bool)) -> bool
   (cond
     ((null xs) nil)
-    ((prop-has-nonempty-label? (car xs)) t)
-    (t (props-have-label-list? (cdr xs)))))
+    ((prop-has-nonempty-label? env (car xs) allow-text) t)
+    (t (props-have-label-list? env (cdr xs) allow-text))))
 
-(def- binds-have-tap? ((e fe/MirExpr)) -> bool
-  (match e
+;; True iff binds expression (vec or cons-list of make-bind pairs) registers AM_EV_TAP (2).
+(def- binds-have-tap? ((env (map str fe/MirExpr)) (e fe/MirExpr)) -> bool
+  (match (resolve-env env e 8)
     ((fe/MEPrim op args)
      (cond
        ((and (equal op "cons") (= (len args) 2))
-        (match (car args) ((fe/MEInt ek) (= ek 2)) (_ nil)))
-       ((equal op "vec") (binds-have-tap-list? args))
+        (match (resolve-env env (car args) 8)
+          ((fe/MEInt ek) (= ek 2))
+          (_ (or (binds-have-tap? env (car args)) (binds-have-tap? env (cadr args))))))
+       ((equal op "vec") (binds-have-tap-list? env args))
        (t nil)))
     (_ nil)))
 
-(def- binds-have-tap-list? ((xs (list fe/MirExpr))) -> bool
+;; Walk a list of bind expressions for AM_EV_TAP (2).
+(def- binds-have-tap-list? ((env (map str fe/MirExpr)) (xs (list fe/MirExpr))) -> bool
   (cond
     ((null xs) nil)
-    ((binds-have-tap? (car xs)) t)
-    (t (binds-have-tap-list? (cdr xs)))))
+    ((binds-have-tap? env (car xs)) t)
+    (t (binds-have-tap-list? env (cdr xs)))))
 
-;; Return static explicit height in q4 if make-style supplies a positive integer constant, else -1.
-(def- style-static-height-q4 ((e fe/MirExpr)) -> i64
-  (match e
+;; Return static explicit height in q4 if make-style (direct or let-bound) supplies an integer constant, else -1.
+(def- style-static-height-q4 ((env (map str fe/MirExpr)) (e fe/MirExpr)) -> i64
+  (match (resolve-env env e 8)
     ((fe/MEPrim op args)
      (if (and (equal op "vec") (>= (len args) 2))
-       (match (cadr args) ((fe/MEInt h) h) (_ -1))
+       (match (resolve-env env (cadr args) 8) ((fe/MEInt h) h) (_ -1))
        -1))
     (_ -1)))
 
-(def- lint-vnode ((fn-nm str) (kind i64) (props fe/MirExpr) (binds fe/MirExpr) (style fe/MirExpr)
-                  (acc (list str))) -> (list str)
+;; Check one MEMkVNode for missing accessible labels and undersized (< 44 pt / 704 q4) tap targets.
+(def- lint-vnode ((fn-nm str) (env (map str fe/MirExpr)) (kind i64) (props fe/MirExpr) (binds fe/MirExpr)
+                  (style fe/MirExpr) (acc (list str))) -> (list str)
   (let* ((interactive (or (= kind 5) (= kind 6) (= kind 10)))
-         (tap-img (and (= kind 7) (binds-have-tap? binds)))
-         (h-q4 (style-static-height-q4 style))
-         (a1 (if (and (or interactive tap-img) (not (prop-has-nonempty-label? props)))
-               (cons (cat fn-nm ": interactive VNode kind=" (str kind) " missing non-empty text or a11y label") acc)
-               acc))
-         (a2 (if (and interactive (> h-q4 0) (< h-q4 704))
+         (tap-img (and (= kind 7) (binds-have-tap? env binds)))
+         (h-q4 (style-static-height-q4 env style))
+         (a1 (cond
+               ((and interactive (not (prop-has-nonempty-label? env props t)))
+                (cons (cat fn-nm ": interactive VNode kind=" (str kind) " missing non-empty text or a11y label") acc))
+               ((and tap-img (not (prop-has-nonempty-label? env props nil)))
+                (cons (cat fn-nm ": tappable image VNode kind=7 missing non-empty a11y label") acc))
+               (t acc)))
+         (a2 (if (and (or interactive tap-img) (> h-q4 0) (< h-q4 704))
                (cons (cat fn-nm ": tap target height " (str h-q4) " q4 (< 704 q4 / 44 pt minimum)") a1)
                a1)))
     a2))
 
-(def- lint-expr-list ((fn-nm str) (es (list fe/MirExpr)) (acc (list str))) -> (list str)
-  (if (null es) acc (lint-expr-list fn-nm (cdr es) (lint-expr fn-nm (car es) acc))))
+;; Lint each expression in es under env.
+(def- lint-expr-list ((fn-nm str) (env (map str fe/MirExpr)) (es (list fe/MirExpr)) (acc (list str))) -> (list str)
+  (if (null es) acc (lint-expr-list fn-nm env (cdr es) (lint-expr fn-nm env (car es) acc))))
 
-(def- lint-binds ((fn-nm str) (bs (list fe/MirBind)) (acc (list str))) -> (list str)
-  (if (null bs) acc (lint-binds fn-nm (cdr bs) (lint-expr fn-nm (fe/mirbind-val (car bs)) acc))))
+;; Lint let bindings sequentially, extending env so downstream VNodes resolve let-bound styles, props, and binds.
+(def- lint-binds ((fn-nm str) (env (map str fe/MirExpr)) (bs (list fe/MirBind)) (acc (list str)))
+    -> (pair (map str fe/MirExpr) (list str))
+  (if (null bs)
+    (cons env acc)
+    (let* ((b (car bs))
+           (v (fe/mirbind-val b))
+           (acc1 (lint-expr fn-nm env v acc))
+           (rv (resolve-env env v 8)))
+      ;; Bind the value resolved in the binding-site env (lexical); an unresolved variable becomes opaque.
+      (lint-binds fn-nm (put env (fe/mirbind-name b) (match rv ((fe/MEVar _) (fe/MEPrim "dyn" nil)) (_ rv)))
+                  (cdr bs) acc1))))
 
-(def- lint-case-arms ((fn-nm str) (arms (list fe/MirCaseArm)) (acc (list str))) -> (list str)
-  (if (null arms) acc (lint-case-arms fn-nm (cdr arms) (lint-expr fn-nm (fe/mircasearm-body (car arms)) acc))))
+;; Lint case arm bodies under env.
+(def- lint-case-arms ((fn-nm str) (env (map str fe/MirExpr)) (arms (list fe/MirCaseArm)) (acc (list str))) -> (list str)
+  (if (null arms) acc (lint-case-arms fn-nm env (cdr arms) (lint-expr fn-nm env (fe/mircasearm-body (car arms)) acc))))
 
-(def- lint-match-arms ((fn-nm str) (arms (list fe/MirMatchArm)) (acc (list str))) -> (list str)
-  (if (null arms) acc (lint-match-arms fn-nm (cdr arms) (lint-expr fn-nm (fe/mirmatcharm-body (car arms)) acc))))
+;; Lint match arm bodies under env.
+(def- lint-match-arms ((fn-nm str) (env (map str fe/MirExpr)) (arms (list fe/MirMatchArm)) (acc (list str))) -> (list str)
+  (if (null arms)
+    acc
+    (let ((a (car arms)))
+      (lint-match-arms fn-nm env (cdr arms)
+                       (lint-expr fn-nm (unbind-vars env (fe/mirmatcharm-bind-vars a)) (fe/mirmatcharm-body a) acc)))))
 
-(def- lint-expr ((fn-nm str) (e fe/MirExpr) (acc (list str))) -> (list str)
+;; Drop pattern binders from env: a match arm's binder shadows any outer let binding of the same name.
+(def- unbind-vars ((env (map str fe/MirExpr)) (vs (list str))) -> (map str fe/MirExpr)
+  (if (null vs) env (unbind-vars (del env (car vs)) (cdr vs))))
+
+;; Recursively inspect MIR expressions for A11y findings while tracking lexical let bindings.
+(def- lint-expr ((fn-nm str) (env (map str fe/MirExpr)) (e fe/MirExpr) (acc (list str))) -> (list str)
   (match e
     ((fe/MEMkVNode kind key props binds children style extra)
-     (let ((a0 (lint-vnode fn-nm kind props binds style acc)))
-       (lint-expr-list fn-nm (list key props binds children style extra) a0)))
-    ((fe/MELet bs body) (lint-expr fn-nm body (lint-binds fn-nm bs acc)))
-    ((fe/MEIf c t1 e1) (lint-expr-list fn-nm (list c t1 e1) acc))
-    ((fe/MECase sc arms def-e) (lint-expr fn-nm def-e (lint-case-arms fn-nm arms (lint-expr fn-nm sc acc))))
-    ((fe/MEMatch sc arms) (lint-match-arms fn-nm arms (lint-expr fn-nm sc acc)))
-    ((fe/MEAnd es) (lint-expr-list fn-nm es acc))
-    ((fe/MEOr es) (lint-expr-list fn-nm es acc))
-    ((fe/MENot a) (lint-expr fn-nm a acc))
-    ((fe/MEProgn es) (lint-expr-list fn-nm es acc))
-    ((fe/MEBinOp _ l r) (lint-expr-list fn-nm (list l r) acc))
-    ((fe/MEStrOp _ args) (lint-expr-list fn-nm args acc))
-    ((fe/MEPrim _ args) (lint-expr-list fn-nm args acc))
-    ((fe/MEMkStruct _ _ args) (lint-expr-list fn-nm args acc))
-    ((fe/MEStructGet obj _ _) (lint-expr fn-nm obj acc))
-    ((fe/MEStructPred obj _ _) (lint-expr fn-nm obj acc))
-    ((fe/MECall _ _ args _ _) (lint-expr-list fn-nm args acc))
+     (let ((a0 (lint-vnode fn-nm env kind props binds style acc)))
+       (lint-expr-list fn-nm env (list key props binds children style extra) a0)))
+    ((fe/MELet bs body)
+     (let ((pr (lint-binds fn-nm env bs acc)))
+       (lint-expr fn-nm (car pr) body (cdr pr))))
+    ((fe/MEIf c t1 e1) (lint-expr-list fn-nm env (list c t1 e1) acc))
+    ((fe/MECase sc arms def-e)
+     (lint-expr fn-nm env def-e (lint-case-arms fn-nm env arms (lint-expr fn-nm env sc acc))))
+    ((fe/MEMatch sc arms) (lint-match-arms fn-nm env arms (lint-expr fn-nm env sc acc)))
+    ((fe/MEAnd es) (lint-expr-list fn-nm env es acc))
+    ((fe/MEOr es) (lint-expr-list fn-nm env es acc))
+    ((fe/MENot a) (lint-expr fn-nm env a acc))
+    ((fe/MEProgn es) (lint-expr-list fn-nm env es acc))
+    ((fe/MEBinOp _ l r) (lint-expr-list fn-nm env (list l r) acc))
+    ((fe/MEStrOp _ args) (lint-expr-list fn-nm env args acc))
+    ((fe/MEPrim _ args) (lint-expr-list fn-nm env args acc))
+    ((fe/MEMkStruct _ _ args) (lint-expr-list fn-nm env args acc))
+    ((fe/MEStructGet obj _ _) (lint-expr fn-nm env obj acc))
+    ((fe/MEStructPred obj _ _) (lint-expr fn-nm env obj acc))
+    ((fe/MECall _ _ args _ _) (lint-expr-list fn-nm env args acc))
     (_ acc)))
 
+;; Lint all functions in a compiled MirMod.
 (def- lint-fns ((fns (list fe/MirFn)) (acc (list str))) -> (list str)
   (if (null fns)
     (reverse acc)
     (let ((f (car fns)))
-      (lint-fns (cdr fns) (lint-expr (fe/mirfn-name f) (fe/mirfn-body f) acc)))))
+      (lint-fns (cdr fns) (lint-expr (fe/mirfn-name f) (map) (fe/mirfn-body f) acc)))))
 
+;; Print each A11y finding line.
 (def- print-findings ((xs (list str))) -> i64 !io
   (if (null xs) 0 (progn (print (cat "  [A11Y] " (car xs))) (print-findings (cdr xs)))))
 
-(def- a11y-lint-command ((args (list str))) -> i64 (!io !fs-ro)
-  (let* ((strict (and (not (null args)) (equal (car args) "--strict")))
-         (rest (if strict (cdr args) args)))
-    (if (not (= (len rest) 1))
+;; Parse a11y-lint arguments accepting `--strict` in either position and rejecting duplicate/unknown flags.
+(def- parse-a11y-args ((args (list str)) (strict bool) (path str)) -> (? (pair bool str))
+  (if (null args)
+    (if (equal path "") nil (cons strict path))
+    (let ((a (car args)))
+      (cond
+        ((equal a "--strict")
+         (if strict nil (parse-a11y-args (cdr args) t path)))
+        ((s/starts-with a "--") nil)
+        ((equal path "") (parse-a11y-args (cdr args) strict a))
+        (t nil)))))
+
+;; Run the static A11y linter on APP.aln (validating file readability before compiling).
+(def- a11y-lint-command ((args (list str))) -> i64 (!io !fs-ro !try)
+  (let ((parsed (parse-a11y-args args nil "")))
+    (if (null parsed)
       (usage 2)
-      (let* ((path (car rest))
-             (r (fe/fe-compile (read-file path))))
-        (if (fe/fe-err? r)
-          (fail (cat "a11y-lint: compile failed: " (fe/fe-err-msg r)))
-          (let ((findings (lint-fns (fe/mirmod-fns (fe/fe-ok-mir r)) nil)))
-            (if (null findings)
-              (progn (print (cat "[PASS] a11y-lint " path ": 0 accessibility issues")) 0)
-              (progn
-                (print (cat "[A11Y-LINT] " path ": " (str (len findings)) " finding(s):"))
-                (print-findings findings)
-                (if strict 1 0)))))))))
+      (let ((strict (car parsed))
+            (path (cdr parsed)))
+        (if (not (sh/file-p path))
+          (fail (cat "a11y-lint: not a regular file: " path))
+          (let ((rd (xa-try (lambda () (read-file path)))))
+            (if (not (eq (at rd 0) 'ok))
+              (fail (cat "a11y-lint: cannot read file: " path))
+              (let ((r (fe/fe-compile (at rd 1))))
+                (if (fe/fe-err? r)
+                  (fail (cat "a11y-lint: compile failed: " (fe/fe-err-msg r)))
+                  (let ((findings (lint-fns (fe/mirmod-fns (fe/fe-ok-mir r)) nil)))
+                    (if (null findings)
+                      (progn (print (cat "[PASS] a11y-lint " path ": 0 accessibility issues")) 0)
+                      (progn
+                        (print (cat "[A11Y-LINT] " path ": " (str (len findings)) " finding(s):"))
+                        (print-findings findings)
+                        (if strict 1 0)))))))))))))
 
 ;; Wave 17C: Probe local AlienTouch toolchain & repository health in one command.
 (def- doctor-probe ((label str) (found (? str)) (required bool)) -> i64 !io
