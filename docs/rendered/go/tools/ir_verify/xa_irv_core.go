@@ -2300,7 +2300,7 @@ func xavCheckInstOperands(ins any, fnName string, idx int64, op any, alen int64)
 		} else {
 			return alCat(fnName, "@", alStr(idx), ": invalid mov-ripr operand")
 		}
-	case 18, 19, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 138, 207, 235, 236:
+	case 18, 19, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 138, 207, 235, 236, 238:
 		if ((alen == 2) && alTruthy(xavRegOkP(xavI1(ins)))) {
 			return nil
 		} else {

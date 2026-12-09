@@ -11,15 +11,27 @@ Machine-checked **Init-only Lean 4.36.0** formal verification suite for the Alie
 
 ## Module Map
 
-| Module | Role | Public (total incl. private) |
-|---|---|---:|
-| [`AlienOSModel.lean`](../bench/verify/os/AlienOSModel.lean) | Layer-0 capability, PTE, frame, ring, and 14-action kernel model; separate SDK slot-retirement projection | 0 (0) |
-| [`CapProofs.lean`](../bench/verify/os/CapProofs.lean) | **T1** monotonic attenuation, **T2** object epoch revocation and SDK slot retirement, **T7** bitfield round-trip and PTE hardware checks | 75 (82) |
-| [`FrameProofs.lean`](../bench/verify/os/FrameProofs.lean) | **T5** frame bitmap disjointness, conservation, reclamation, and multi-word bitmap refinement | 33 (45) |
-| [`IpcProofs.lean`](../bench/verify/os/IpcProofs.lean) | **T6** sequential SPSC ring safety, FIFO refinement, and 64-bit unsigned counter wraparound | 26 (31) |
-| [`MovePageProofs.lean`](../bench/verify/os/MovePageProofs.lean) | **T4** zero-copy page ownership, `MOVED` tombstones, voluntary unmap, W^X, and domain isolation | 23 (23) |
-| [`KernelInvariants.lean`](../bench/verify/os/KernelInvariants.lean) | **T3** capability gating, provenance, partition integrity, 15-step full-protocol witness, Wave 9/10 VFS, launcher, and scheduler rollback invariants (**T15..T18**) with the T15->T16 `VfsInv` bridge, and Wave 11 branchless epoch rejection, `obj_init` retirement, 32-bit ring distance, and staged-transfer invariants (**T19..T22**), ELF64 page safety, x86-64 return and entry flags, K3 teardown equivalence, and staged IPC authority transitions (**T23..T26**), borrowed SDK revocation, VirtIO-Net DMA and fault latching, KVM port and memslot policy, and snapshot delegation (**T27..T30**); canonical VFS and host confinement, service reply isolation, ELF64 entry coverage, and K4 I/O and entry flags (**T31..T34**); SDK frame custody, tombstone isolation, reservation headroom, and bounded audit plus Wasm recovery (**T35..T38**) with the T35<->T36 unified-table refinement bridge | 58 (208) |
-| **Total (Init-only suite)** | **6 Lean 4.36.0 files** | **215 (389)** |
+- **[`AlienOSModel.lean`](../bench/verify/os/AlienOSModel.lean):**
+  - **Role:** Layer-0 capability, PTE, frame, ring, and 14-action kernel model; separate SDK slot-retirement projection
+  - **Public (total incl. private):** 0 (0)
+- **[`CapProofs.lean`](../bench/verify/os/CapProofs.lean):**
+  - **Role:** **T1** monotonic attenuation, **T2** object epoch revocation and SDK slot retirement, **T7** bitfield round-trip and PTE hardware checks
+  - **Public (total incl. private):** 75 (82)
+- **[`FrameProofs.lean`](../bench/verify/os/FrameProofs.lean):**
+  - **Role:** **T5** frame bitmap disjointness, conservation, reclamation, and multi-word bitmap refinement
+  - **Public (total incl. private):** 33 (45)
+- **[`IpcProofs.lean`](../bench/verify/os/IpcProofs.lean):**
+  - **Role:** **T6** sequential SPSC ring safety, FIFO refinement, and 64-bit unsigned counter wraparound
+  - **Public (total incl. private):** 26 (31)
+- **[`MovePageProofs.lean`](../bench/verify/os/MovePageProofs.lean):**
+  - **Role:** **T4** zero-copy page ownership, `MOVED` tombstones, voluntary unmap, W^X, and domain isolation
+  - **Public (total incl. private):** 23 (23)
+- **[`KernelInvariants.lean`](../bench/verify/os/KernelInvariants.lean):**
+  - **Role:** **T3** capability gating, provenance, partition integrity, 15-step full-protocol witness, Wave 9/10 VFS, launcher, and scheduler rollback invariants (**T15..T18**) with the T15->T16 `VfsInv` bridge, and Wave 11 branchless epoch rejection, `obj_init` retirement, 32-bit ring distance, and staged-transfer invariants (**T19..T22**), ELF64 page safety, x86-64 return and entry flags, K3 teardown equivalence, and staged IPC authority transitions (**T23..T26**), borrowed SDK revocation, VirtIO-Net DMA and fault latching, KVM port and memslot policy, and snapshot delegation (**T27..T30**); canonical VFS and host confinement, service reply isolation, ELF64 entry coverage, and K4 I/O and entry flags (**T31..T34**); SDK frame custody, tombstone isolation, reservation headroom, and bounded audit plus Wasm recovery (**T35..T38**) with the T35<->T36 unified-table refinement bridge
+  - **Public (total incl. private):** 58 (208)
+- **Total (Init-only suite):**
+  - **Role:** **6 Lean 4.36.0 files**
+  - **Public (total incl. private):** **215 (389)**
 
 ## Core Security & Safety Theorems (T1 through T7)
 
@@ -158,6 +170,29 @@ The formal suite proves security and memory-safety properties of the Layer-0 alg
 - **Host, service, and K4 projections (T31..T34)**: T31 proves the case-fold property for the host load index, not for arbitrary raw VFS manifests or all subsequent VFS writes. Its path probes and resolver are snapshots: it does not close the concurrent rename or symlink race between checks and I/O. The 64 KiB bound is on content and checked existing files, not path length. T32 assumes a booted service, valid decoded retries within the request limit, and broker-supplied endpoint identities. It does not prove JSON parsing, handler encoding, transactional durability, or endpoint authentication. T33 covers the checked projections of parsed `PT_LOAD` spans, not ELF/PVH parsing, density layout metadata, staging allocation, or subsequent PTE updates. T34 models dispatch through the first payload read, not later guest-status processing. It assumes the installed entry gates and architectural `SYSCALL`, `cld`, and `clac` semantics on the supported CPU, and speaks about live CPL0 flags, not the saved user flags or all possible transitions into CPL0.
 - **Reference IPC and Wasm projections (T35..T38)**: T35 and T37 start from a consistent frame and reservation projection after unrelated handle, authority, sequence, and effect gates; they do not verify the derived indexes, FIFO selection, payloads, or counter exhaustion. Quota overrides can reach the backing limit, not just half. T37 proves capacity isolation, not scheduling fairness or a global 64-entry reservation cap. The bridge's unified table has one row per frame with its pending destination and channel, so it shares those abstractions; its `sender` field is ghost data that the invariant proves equal to the unique tombstoned sender. T36 covers return text, not timing, and excludes the current owner branch from foreign non-disclosure. A retained free frame still names its owner, so its successor can take the owner branch. T38 bounds ring entries, not string formatting, and shows neither linear-memory zeroization nor rollback of committed state. It models the reset body's two branches and the export, not the host-return path, the export-c wrapper's own save and restore, or whether a suspended import's caller is still live.
 - **Bitwise vs linear arithmetic split**: exact 64-bit bitwise `&&&` capability attenuation is machine-checked in `CapProofs.lean`; `os_spec_extract.aln` uses linear-arithmetic numeric bounds (`os-rights-clamp-mask`) and ADT contracts supported directly by `alien --verify` and `--verify-native`.
+
+## Companion Verified AlienOS Suites
+
+Alongside the core Layer-0 microkernel suite in `bench/verify/os/*.lean` (`make verify-os`), six companion Init-only Lean 4.36.0 suites verify extracted S1/SMP primitives and the five v2 OS decision kernels (all `0 sorry`, standard axioms only, wired into `make verify`):
+
+- **Extracted S1 & SMP refinement** (`make verify-os-extract`):
+  - Guide: [`docs/ALIEN-OS-FORMAL-EXTRACT.md`](ALIEN-OS-FORMAL-EXTRACT.md)
+  - Modules: `bench/verify/os/extract/`
+- **AlienFS Proven Access (`AOSP1`)** (`make verify-alienfs`):
+  - Design: [`docs/ALIEN-FS-PROVEN-ACCESS-DESIGN.md`](ALIEN-FS-PROVEN-ACCESS-DESIGN.md)
+  - Modules: `bench/verify/os/OsAccess*.lean`, `bench/verify/os/AlienOsAccessCert.lean`
+- **HW-HAL Device Access (`AOSH1`)** (`make verify-alienhal`):
+  - Design: [`docs/ALIEN-OS-HW-HAL-DESIGN.md`](ALIEN-OS-HW-HAL-DESIGN.md)
+  - Modules: `bench/verify/os/OsDevAccess*.lean`, `bench/verify/os/AlienOsDevCert.lean`
+- **Boot, Packages & Keystore** (`make verify-alienboot`):
+  - Design: [`docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md`](ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md)
+  - Modules: `bench/verify/os/OsBootAccess*.lean`, `bench/verify/os/AlienOsBootCert.lean`
+- **Desktop Shell (`AOSD1`)** (`make verify-os-ui`):
+  - Design: [`docs/ALIEN-OS-DESKTOP-SHELL-DESIGN.md`](ALIEN-OS-DESKTOP-SHELL-DESIGN.md)
+  - Modules: `bench/verify/os/OsUiAccess*.lean`, `bench/verify/os/AlienOsDesktopCert.lean`
+- **AlienNet Proven Egress (`AOSN1`)** (`make verify-aliennet`):
+  - Design: [`docs/ALIEN-OS-NETWORKING-DESIGN.md`](ALIEN-OS-NETWORKING-DESIGN.md)
+  - Modules: `bench/verify/os/OsNetAccess*.lean`, `bench/verify/os/AlienOsNetCert.lean`
 
 ## Running the Gate
 

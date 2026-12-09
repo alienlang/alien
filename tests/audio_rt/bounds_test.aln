@@ -146,7 +146,11 @@
          (fx= (nv fr (list p (ir/SOut 0 (ld (ir/TF32) "tab" (ir/IClamp -1 7 (ir/IVar "p")))))) 1)
          (fx= (nv fr (list (ir/SLet "f" (ir/TF32) (ir/XF32 0)) (ir/SOut 0 (ld (ir/TF32) "tab" (ir/IMask 2 (ir/IVar "f")))))) 1)
          (fx= (nv fr (list p (ir/SLet "p" (ir/TI32) (ir/XIdx (ir/IConst 1))))) 1)
-         (fx= (nv fr (list (ir/SOut 0 (ir/XFCmp (ir/FLt) (ir/TF32) (ld (ir/TF32) "tab" (ir/IConst 8)) (ir/XF32 0))))) 1))))
+         (fx= (nv fr (list (ir/SOut 0 (ir/XFCmp (ir/FLt) (ir/TF32) (ld (ir/TF32) "tab" (ir/IConst 8)) (ir/XF32 0))))) 1)
+         ;; Regression: a loop counter named "#0" must never alias the synthetic modular term key.
+         (fx= (nv fr (list (ir/SFor "#0" 2
+                             (list (ir/SOut 0 (ld (ir/TF32) "tab"
+                                                (ir/IAdd (ir/IVar "#0") (ir/IMulc -1 (ir/IMask 1 (ir/IConst 1)))))))))) 1))))
 
 ;; Group 6: element types match the region (an i32 scalar may use an i16 region; masks are never stored).
 (def- t-elem () -> bool

@@ -402,6 +402,9 @@ fun xalXao6EntryName(fn: String): Any? {
         fn == "xa-compile-rt-xao-air-x64" -> {
             return "xa-compile-rt-xao7-air-x64"
         }
+        fn == "xa-compile-rt-acr-xao-air-x64" -> {
+            return "xa-compile-rt-acr-xao7-air-x64"
+        }
         else -> {
             return null
         }
@@ -786,12 +789,9 @@ private fun xalBuildTcMode(mode: String): String {
     }
 }
 
-// Compiler flags after `--` that a user-unit job of build mode `mode` forwards (`--verify-ir`, `--fp-contract=fast`).
+// Compiler flags after `--` that a user-unit or stdlib job of build mode `mode` forwards (`--verify-ir`, `--fp-contract=fast`, `-O2`, `--acr`/`--acr-coop`).
 private fun xalBuildDdFlags(mode: String): XalStrlist {
-    return append(
-        if (xalVerifyIrModeP(mode)) listOf("--verify-ir") else null,
-        if (stringFind(mode, "+fp-contract=fast", 0L) >= 0L) listOf("--fp-contract=fast") else null
-    )
+    return xalBuildDdFlagsExt(mode)
 }
 
 // Execute a base (_runtime/_stdlib) or user-unit XAO compilation job with TOCTOU-checked temp inputs.
@@ -804,6 +804,20 @@ fun xalExecCompileJobXaoNt(job: List<Any?>, ts: String): Any? {
         val callFn = job[2]
         val label = job[3]
         val cdir = job[4]
+        val bmode = vecGetOr(job, 8L, null)
+        val dd = run {
+            when {
+                stringp(bmode) -> {
+                    xalBuildDdFlagsExt(bmode)
+                }
+                bmode != null -> {
+                    listOf("--verify-ir")
+                }
+                else -> {
+                    null
+                }
+            }
+        }
         return xalCompileOneXaoMode(
             listOf(comp, "--call", callFn),
             outXao2,
@@ -812,7 +826,7 @@ fun xalExecCompileJobXaoNt(job: List<Any?>, ts: String): Any? {
             label,
             job[7],
             ts,
-            if (vecGetOr(job, 8L, null) != null) listOf("--verify-ir") else null
+            dd
         )
     } else {
         val srcPath = job[2]
@@ -927,6 +941,9 @@ fun xalCleanupJobTmps(job: List<Any?>, ts: String): Any? {
             sysUnlink(xalPathJoin(cdir, ".tmp_xme_" + suffix))
             return xalCleanupAtomicTmps(out, "xme" + idx.toString(), ts)
         }
+        kind == "upre" -> {
+            return xalCleanupUpreTmps(job, ts)
+        }
         kind == "base" -> {
             val label = job[3]
             val cdir = job[4]
@@ -949,7 +966,7 @@ fun xalCleanupJobTmps(job: List<Any?>, ts: String): Any? {
     }
 }
 
-// Dispatch a tagged compile job ('iface, 'mexp, 'base, or 'user) without !try.
+// Dispatch a tagged compile job ('iface, 'mexp, 'upre, 'base, or 'user) without !try.
 // !caps: (!io !fs !exec)
 fun xalExecCompileJobNt(job: List<Any?>, ts: String): Any? {
     when {
@@ -958,6 +975,9 @@ fun xalExecCompileJobNt(job: List<Any?>, ts: String): Any? {
         }
         job[0] == "mexp" -> {
             return xalExecMexpJobNt(job, ts)
+        }
+        job[0] == "upre" -> {
+            return xalExecUpreJobNt(job, ts)
         }
         else -> {
             return xalExecCompileJobXaoNt(job, ts)

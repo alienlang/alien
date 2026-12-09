@@ -996,6 +996,7 @@ pub mod xa_run_tests_lib {
             pkg_job("lib-binfmt-test", vec!["binfmt"]),
             pkg_job("lib-bpe-test", vec!["bpe"]),
             pkg_job("lib-audio-test", vec!["audio"]),
+            pkg_job("lib-audio-rt-test", vec!["audio_rt"]),
             pkg_job("lib-ot-test", vec!["ot"]),
             pkg_job("lib-tsdb-test", vec!["tsdb"]),
             pkg_job("lib-cp-test", vec!["cp"]),

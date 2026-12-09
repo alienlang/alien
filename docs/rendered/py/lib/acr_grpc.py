@@ -1246,10 +1246,26 @@ def acr_grpc__gs_on_finish(st: AcrGrpc__GsConn, sid: int, status: int, message: 
                 else acr_grpc__gs_push(st2, h2.acr_h2_frame_rst_stream(sid, 0))
             ), sid)
         else:
-            return acr_grpc__gs_drain(acr_grpc__gs_put(st1, sid, acr_grpc__gsstream_with_finished(
-                acr_grpc__gsstream_with_trailers(s1, gc.status_pairs(status1, message1, md)),
-                True
-            )))
+            in1 = acr_grpc__gsstream_in(s1)
+            nbuf = gs.grpc_buf_sub(acr_grpc__gsconn_buf_bytes(st1), acr_grpc__gsstream_recv_bytes(s1))
+            s2 = acr_grpc__gsstream_with_recv_bytes(
+                acr_grpc__gsstream_with_in(
+                    acr_grpc__gsstream_with_finished(
+                        acr_grpc__gsstream_with_trailers(s1, gc.status_pairs(status1, message1, md)),
+                        True
+                    ),
+                    acr_grpc__make_gsinstate(
+                        acr_grpc__gsinstate_active(in1),
+                        gs.grpc_input_empty(),
+                        gs.mq_empty(),
+                        None,
+                        None
+                    )
+                ),
+                0
+            )
+            acr_grpc__gs_ack_pull(acr_grpc__gsinstate_waiter(in1), gs.grpcrecverr(1, "stream closed"))
+            return acr_grpc__gs_drain(acr_grpc__gs_put(acr_grpc__gsconn_with_buf_bytes(st1, nbuf), sid, s2))
 
 # Credit stream receive window based solely on complete unconsumed queued messages (excluding the
 # in-progress frame in buf so large single messages up to max-recv never deadlock), charging
@@ -1878,6 +1894,8 @@ def acr_grpc__gs_finish_headers(st: AcrGrpc__GsConn, sid: int, block: str, es: b
                 return acr_grpc__gs_reset(st1, sid, 1)
             elif (not al_equal(gc.gsreqhdrs_err(gc.gs_parse_hdrs(pairs, True, None, gc.make_gsreqhdrs("", {}, {}), {})), "")):
                 return acr_grpc__gs_reset(st1, sid, 1)
+            elif al_truthy(acr_grpc__gsstream_finished(s)):
+                return acr_grpc__gs_put(st1, sid, acr_grpc__gsstream_with_remote_closed(s, True))
             elif al_truthy(acr_grpc__gsinstate_active(acr_grpc__gsstream_in(s))):
                 return acr_grpc__gs_on_data_stream(st1, sid, s, "", 0, True, at_ns)
             else:
@@ -2065,18 +2083,24 @@ def acr_grpc__gs_on_data(st: AcrGrpc__GsConn, frame: h2.H2frame, at_ns: int) -> 
     else:
         st0 = acr_grpc__gs_credit_conn(acr_grpc__gsconn_with_conn_recv_win(st, cwin), n)
         ss = acr_grpc__gsconn_streams(st0)
-        if ((not (sid in ss)) and al_truthy(acr_grpc__gs_idle_sid_p(st0, sid))):
+        s0 = al_map_get_or(ss, sid, None)
+        if ((s0 is None) and al_truthy(acr_grpc__gs_idle_sid_p(st0, sid))):
             return acr_grpc__gs_fatal(st0, 1, "DATA on idle stream")
-        elif (not (sid in ss)):
+        elif (s0 is None):
             return st0
-        elif al_truthy(acr_grpc__gsstream_remote_closed(ss.get(sid))):
+        elif al_truthy(acr_grpc__gsstream_remote_closed(s0)):
             return acr_grpc__gs_reset(st0, sid, 5)
-        elif (al_wrap((acr_grpc__gsstream_recv_win(ss.get(sid)) - n)) < 0):
+        elif (al_wrap((acr_grpc__gsstream_recv_win(s0) - n)) < 0):
             return acr_grpc__gs_reset(st0, sid, 3)
-        elif al_truthy(acr_grpc__gsinstate_active(acr_grpc__gsstream_in(ss.get(sid)))):
-            return acr_grpc__gs_on_data_stream(st0, sid, ss.get(sid), gc.strip_data(flags, payload), n, es, at_ns)
+        elif al_truthy(acr_grpc__gsstream_finished(s0)):
+            return acr_grpc__gs_put(st0, sid, acr_grpc__gsstream_with_remote_closed(
+                acr_grpc__gsstream_with_recv_win(s0, al_wrap((acr_grpc__gsstream_recv_win(s0) - n))),
+                es
+            ))
+        elif al_truthy(acr_grpc__gsinstate_active(acr_grpc__gsstream_in(s0))):
+            return acr_grpc__gs_on_data_stream(st0, sid, s0, gc.strip_data(flags, payload), n, es, at_ns)
         else:
-            s = ss.get(sid)
+            s = s0
             data = gc.strip_data(flags, payload)
             dlen = al_len(data)
             total = al_wrap((acr_grpc__gsstream_recv_bytes(s) + dlen))
@@ -2357,7 +2381,11 @@ def acr_grpc__gs_expire_due(st: AcrGrpc__GsConn, keys: list[int], now: int) -> A
     else:
         sid = head(keys)
         s = acr_grpc__gsconn_streams(st).get(sid)
-        return acr_grpc__gs_expire_due((acr_grpc__gs_expire(st, sid, s) if al_truthy(acr_grpc__gs_expired_p(s, now)) else (acr_grpc__gs_reject(st, sid, None, 1, "request idle timeout") if al_truthy(acr_grpc__gs_stalled_p(s, now, acr_grpc__gs_idle_ns(st))) else st)), tail(keys), now)
+        return acr_grpc__gs_expire_due((acr_grpc__gs_expire(st, sid, s) if al_truthy(acr_grpc__gs_expired_p(s, now)) else ((
+            acr_grpc__gs_reset(st, sid, 8)
+            if al_truthy(acr_grpc__gsstream_resp_started(s))
+            else acr_grpc__gs_reject(st, sid, None, 1, "request idle timeout")
+        ) if al_truthy(acr_grpc__gs_stalled_p(s, now, acr_grpc__gs_idle_ns(st))) else st)), tail(keys), now)
 
 # Recheck expiry after a blocking receive, before accepting new work for any stream.
 # local

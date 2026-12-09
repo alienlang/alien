@@ -540,7 +540,11 @@
 
   ;; Kernel cache key of the cross forward for (dt, bias dtype, cols).
   (def dcn-fwd-kernel-key ((dt sym) (bdt sym) (cols i64)) -> str
-    (cat "pdf_dcn_fwd_" (str dt) "_" (str bdt) (if (and (half-p dt) (fx= (fxmod cols 4) 0)) "_v8" "_u32")))
+    (cat "pdf_dcn_fwd_" (str dt) "_" (str bdt)
+         (cond
+           ((eq dt 'f32) (if (dcn/dcn-f32-2d-p cols) "_2d" "_flat"))
+           ((and (half-p dt) (fx= (fxmod cols 4) 0)) "_v8")
+           (t "_u32"))))
 
   ;; Cross forward AST out = round(fma(x0, y + b, x)) for (dt, bias dtype, cols), or nil when unsupported
   ;; (a 16-bit f32-bias form needs cols % 4 == 0; otherwise the bias dtype must equal dt).
@@ -565,7 +569,7 @@
                    1))
                (dcn/dcn-cross-fwd-grid dt rows cols)))
            (d (str dt)))
-      (string-join (list "KERNEL_LAUNCH" (str kid) (str (car g)) "1 1 256 1 1 0 7"
+      (string-join (list "KERNEL_LAUNCH" (str kid) (str (car g)) (str (cadr g)) "1 256 1 1 0 7"
                          (cat "r:" d ":" x0) (cat "r:" d ":" y) (cat "r:" (str bdt) ":" b) (cat "r:" d ":" x)
                          (cat "w:" d ":" out) (cat "s:i32:" (str rows)) (cat "s:i32:" (str cols)))
                    " ")))
@@ -617,20 +621,31 @@
              (if (< row rend) ,(dy-word dt 'idx))))
          ,@(db-tail '(< cw qw) '(shl cw 2)))))
 
-  ;; One f32 column strip k of the f32 dy kernel.
-  (def- dy-f32-strip ((k i64)) -> any
+  ;; One f32 column strip k of the f32 dy kernel at row base rb.
+  (def- dy-f32-strip ((k i64) (rb any)) -> any
     (let ((ck (sym (cat "c" (str k)))) (dk (sym (cat "db" (str k)))))
-      `(let* ((ix i64 (+ rbase ,ck)) (v f32 (* (at g ix) (at x0 ix))))
+      `(let* ((ix i64 (+ ,rb ,ck)) (v f32 (* (at g ix) (at x0 ix))))
          (set! ,dk (+ ,dk v))
          (put! dy ix v))))
 
-  ;; f32 dy kernel: 8 warps x 32 lanes, 4 strided columns per lane (any cols), split-row tiles.
+  ;; Four batched f32 column strips (c0..c3) of the f32 dy kernel at row base rb, issuing all 8 loads before stores.
+  (def- dy-f32-row4 ((rb any)) -> any
+    `(let* ((i0 i64 (+ ,rb c0)) (i1 i64 (+ ,rb c1)) (i2 i64 (+ ,rb c2)) (i3 i64 (+ ,rb c3))
+            (g0 f32 (at g i0)) (x0v f32 (at x0 i0))
+            (g1 f32 (at g i1)) (x1v f32 (at x0 i1))
+            (g2 f32 (at g i2)) (x2v f32 (at x0 i2))
+            (g3 f32 (at g i3)) (x3v f32 (at x0 i3))
+            (v0 f32 (* g0 x0v)) (v1 f32 (* g1 x1v)) (v2 f32 (* g2 x2v)) (v3 f32 (* g3 x3v)))
+       (set! db0 (+ db0 v0)) (set! db1 (+ db1 v1)) (set! db2 (+ db2 v2)) (set! db3 (+ db3 v3))
+       (put! dy i0 v0) (put! dy i1 v1) (put! dy i2 v2) (put! dy i3 v3)))
+
+  ;; f32 dy kernel: 8 warps x 32 lanes, 4 strided columns per lane (any cols), hoisted bounds + 2x row unroll.
   (def- dy-f32-ast () -> any
     `(def-kernel pdf_dcn_dy_f32
        ((g (slice f32 global)) (x0 (slice f32 global)) (dy (slice f32 global mut)) (db_part (slice f32 global mut))
         (rows i32) (cols i32) (tile_rows i32))
        (:block (256 1 1) :smem ((sm f32 1024)))
-       (let* ((d i64 (cast i64 cols)) (d8 i64 (shl d 3))
+       (let* ((d i64 (cast i64 cols)) (d8 i64 (shl d 3)) (d16 i64 (shl d 4))
               (tid32 i32 (tid-x)) (lane32 i32 (bit-and tid32 31)) (warp32 i32 (shr tid32 5))
               (c0 i64 (+ (* (cast i64 (bid-x)) 128) (cast i64 lane32)))
               (c1 i64 (+ c0 32)) (c2 i64 (+ c0 64)) (c3 i64 (+ c0 96))
@@ -638,13 +653,22 @@
               (rstart i64 (* s tr)) (rend i64 (min (+ rstart tr) (cast i64 rows)))
               (db0 f32 0.0) (db1 f32 0.0) (db2 f32 0.0) (db3 f32 0.0)
               (row i64 (+ rstart (cast i64 warp32))) (rbase i64 (* row d)))
-         (while (< row rend)
-           (if (< c0 d) ,(dy-f32-strip 0))
-           (if (< c1 d) ,(dy-f32-strip 1))
-           (if (< c2 d) ,(dy-f32-strip 2))
-           (if (< c3 d) ,(dy-f32-strip 3))
-           (set! row (+ row 8))
-           (set! rbase (+ rbase d8)))
+         (if (< c3 d)
+           (progn
+             (while (< (+ row 8) rend)
+               ,(dy-f32-row4 'rbase)
+               (let ((rb1 i64 (+ rbase d8)))
+                 ,(dy-f32-row4 'rb1))
+               (set! row (+ row 16))
+               (set! rbase (+ rbase d16)))
+             (if (< row rend)
+               ,(dy-f32-row4 'rbase)))
+           (while (< row rend)
+             (if (< c0 d) ,(dy-f32-strip 0 'rbase))
+             (if (< c1 d) ,(dy-f32-strip 1 'rbase))
+             (if (< c2 d) ,(dy-f32-strip 2 'rbase))
+             (set! row (+ row 8))
+             (set! rbase (+ rbase d8))))
          (let ((sb i32 (+ (shl warp32 7) (shl lane32 2))))
            (shared-put! sm sb db0) (shared-put! sm (+ sb 1) db1) (shared-put! sm (+ sb 2) db2) (shared-put! sm (+ sb 3) db3))
          (sync-threads)
@@ -1058,9 +1082,11 @@
     (list (cat "ALLOC f32 " (str (fx* n k)) " UNINIT") (dcn-transpose-launch kid n k "p:0" "r:0")))
 
   ;; True when a strict-f32 [out, in] plan transposes each weight in-plan to run the forward GEMM as x W^T in the
-  ;; NN layout (A100 cuBLAS strict-f32 NN is about 5% faster than NT, more than the transpose costs).
+  ;; NN layout. On A100 strict-f32 (16x GEMM, M=2048): at cols=512 NN beats NT by ~23% (1398 vs 1823 us, offsetting
+  ;; the ~104 us transpose), at cols=1024 NN and NT are within 1% (6274 vs 6333 us) so direct NT wins without
+  ;; transposing, and at cols=2048 direct NT beats NN (18856 vs 19308 us) while saving all 16 transposes.
   (def dcn-f32-nn-p ((c DcnCfg)) -> bool
-    (and (eq (dcncfg-dt c) 'f32) (not (dcncfg-w-kn c))))
+    (and (eq (dcncfg-dt c) 'f32) (not (dcncfg-w-kn c)) (fx< (dcncfg-cols c) 1024)))
 
   ;; Plan input count: x, W_0.., b_0.., head.w, head.b and (train) y.
   (def dcn-n-inputs ((c DcnCfg)) -> i64
@@ -1118,6 +1144,14 @@
     (cat "LT_GEMM none " a " " b " none " (str m) " " (str n) " " (str k) (if ta " 1" " 0") (if tb " 1" " 0")
          (if (equal odt "") "" (cat " " odt))))
 
+  ;; GEMM or LT_GEMM none line: strict f32 without an output cast uses GEMM (routing through rt_cublas_gemm:
+  ;; strict-f32 skinny-M kernel for M <= 64, ta=0 -> symbolic GEMM if enabled -> cuBLASLt -> classic cuBLAS fallback
+  ;; with graph-capture workspace); 16-bit and mixed-output GEMMs use LT_GEMM none.
+  (def- gemm-none ((dt sym) (a str) (b str) (m i64) (n i64) (k i64) (ta bool) (tb bool) (odt str)) -> str
+    (if (and (eq dt 'f32) (equal odt ""))
+      (cat "GEMM " a " " b " " (str m) " " (str n) " " (str k) (if ta " 1" " 0") (if tb " 1" " 0"))
+      (lt-none a b m n k ta tb odt)))
+
   ;; Forward cross layers l .. layers - 1 from x; returns (list x-refs-rev accumulator) with x_l refs prepended.
   ;; ktr is the transpose kernel id (-1 unless dcn-f32-nn-p).
   (def- fwd-layers ((c DcnCfg) (kf i64) (ktr i64) (x0 str) (x str) (l i64) (xs (list str)) (a La)) -> (list any)
@@ -1127,7 +1161,7 @@
              (nn (fx> ktr 0))
              (et (if nn (emit a (cat "ALLOC f32 " (str (fx* n n)) " UNINIT")) (cons w a)))
              (ek0 (if nn (emit (cdr et) (dcn-transpose-launch ktr n n w (car et))) et))
-             (ey (emit (cdr ek0) (lt-none x (car et) m n n nil (not (or nn (dcncfg-w-kn c))) "")))
+             (ey (emit (cdr ek0) (gemm-none dt x (car et) m n n nil (not (or nn (dcncfg-w-kn c))) "")))
              (eo (emit (cdr ey) (cat "ALLOC " (str dt) " " (str (fx* m n)) " UNINIT")))
              (ek (emit (cdr eo) (dcn-fwd-launch kf dt (dcncfg-b-dt c) m n x0 (car ey) (pref (dcn-b-input c l)) x (car eo)))))
         (fwd-layers c kf ktr x0 (car eo) (fx+ l 1) (cons x xs) (cdr ek)))))
@@ -1150,7 +1184,8 @@
                                                   (cat "r:f32:" (car ebp)) (cat "w:" (str gdt) ":" (car edb))
                                                   (cat "s:i32:" (str n)) (cat "s:i32:" (str sp))) " ")))
            (kn (dcncfg-w-kn c))
-           (ew (emit (cdr ef) (lt-none (if kn xl (car edy)) (if kn (car edy) xl) n n m t nil (if (eq gdt dt) "" (str gdt)))))
+           (ew (emit (cdr ef) (gemm-none dt (if kn xl (car edy)) (if kn (car edy) xl) n n m t nil
+                                         (if (eq gdt dt) "" (str gdt)))))
            (eg (if (fx> l 0)
                  (emit (cdr ew) (cat "LT_GEMM_ACC none " (car edy) " " (pref (dcn-w-input c l)) " none " g " "
                                      (str m) " " (str n) " " (str n) (if kn " 0 1" " 0 0")))

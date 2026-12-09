@@ -741,8 +741,10 @@
     ((or (equal name "rt_b_i64_vec_ecc") (equal name "rt_fbip_i64_vec_ecc")) "vecc")
     ((or (equal name "rt_b_bytes_keccak_f1600") (equal name "rt_b_bytes_keccak_absorb")
          (equal name "rt_b_bytes_keccak_sponge") (equal name "rt_b_bytes_sha512") (equal name "rt_b_bytes_sha384")
-         (equal name "rt_b_sha256") (equal name "rt_b_bytes_keccak_f1600_4x") (equal name "rt_b_bytes_keccak_xof4x")) "keccak")
-    ((equal name "rt_b_hmac_sha256") "hmac")
+         (equal name "rt_b_bytes_sha1") (equal name "rt_b_sha256") (equal name "rt_b_bytes_keccak_f1600_4x")
+         (equal name "rt_b_bytes_keccak_xof4x")) "keccak")
+    ((or (equal name "rt_b_hmac_sha256") (equal name "rt_b_bytes_hmac_sha1")) "hmac")
+    ((or (equal name "rt_b_bytes_blake2b") (equal name "rt_b_bytes_blake2b_param")) "blake2b")
     ((equal name "rt_b_strbuf_new") "sbnew")
     ((equal name "rt_alloc") "alloc")
     ((or (equal name "rt_fbip_strbuf_push_u56") (equal name "rt_fbip_strbuf_push_u32") (equal name "rt_fbip_strbuf_push_u16")
@@ -802,6 +804,7 @@
       ((equal kind "vecc") (xct-rt-ecc c name args site where))
       ((equal kind "keccak") (xct-rt-keccak c name args site where))
       ((equal kind "hmac") (xct-rt-hmac c name args site where))
+      ((equal kind "blake2b") (xct-rt-blake2b c name args site where))
       ((equal kind "strcopy") (xct-rt-strcopy c name args site where))
       ((equal kind "vmake")
        (let ((c1 (xct-need-fixnum (xct-need-pub c a0 (cat "allocation length passed to " name) where) a1 name where)))
@@ -957,7 +960,7 @@
 (def xct-rt-keccak ((c xai-cfg-map) (name str) (args list) (site str) (where str))
   (let* ((a0 (xct-arg args 0))
          (na (cond ((or (equal name "rt_b_bytes_keccak_f1600") (equal name "rt_b_bytes_sha512") (equal name "rt_b_sha256")
-                        (equal name "rt_b_bytes_sha384") (equal name "rt_b_bytes_keccak_f1600_4x")) 1)
+                        (equal name "rt_b_bytes_sha384") (equal name "rt_b_bytes_sha1") (equal name "rt_b_bytes_keccak_f1600_4x")) 1)
                    ((equal name "rt_b_bytes_keccak_absorb") 3)
                    (t 4)))
          (c1 (xct-need-pub c a0 (cat "string pointer passed to " name) where))
@@ -972,9 +975,9 @@
                             "str")
                 (xct-with-ln (xct-ptr-av site "str") (xct-hash-ln name (xct-arg args 3))))))))
 
-;; CT summary of `hmac-sha256` (`rt_b_hmac_sha256`): both string pointers and lengths must be public (they select the
-;; key-preparation path and fix the block count and padding); the SHA-256 compression (scalar rounds or the
-;; `--ct-leaf`-audited SHA-NI / ARMv8 leaf) is data-independent, so key and message content join into the 32-byte digest.
+;; CT summary of `hmac-sha256` (`rt_b_hmac_sha256`) and `bytes-hmac-sha1` (`rt_b_bytes_hmac_sha1`): both string
+;; pointers and lengths must be public (they select the key-preparation path and fix the block count and padding); the
+;; hash compression is data-independent, so key and message content join into the fixed-size digest (32 or 20 bytes).
 (def xct-rt-hmac ((c xai-cfg-map) (name str) (args list) (site str) (where str))
   (let* ((k (xct-base-ids (xct-arg args 0)))
          (m (xct-base-ids (xct-arg args 1)))
@@ -985,12 +988,41 @@
         (bind (kc kcfx) (xct-rg-read-loop c1 k 16 nil t)
           (bind (mc mcfx) (xct-rg-read-loop c1 m 16 nil t)
             (let* ((c2 (if ks (xct-viol c1 (cat where ": secret key length passed to " name)) c1))
-                   (c3 (if ms (xct-viol c2 (cat where ": secret message length passed to " name)) c2)))
-              (values (xct-rg-put c3 site nil (or kc mc) nil "str") (xct-with-ln (xct-ptr-av site "str") (put (map) 32 t))))))))))
+                   (c3 (if ms (xct-viol c2 (cat where ": secret message length passed to " name)) c2))
+                   (dlen (if (equal name "rt_b_bytes_hmac_sha1") 20 32)))
+              (values (xct-rg-put c3 site nil (or kc mc) nil "str") (xct-with-ln (xct-ptr-av site "str") (put (map) dlen t))))))))))
 
-;; Length set of a SHA-2 or sponge digest: 64, 48 or 32 bytes, or the sponge's known positive output length (else nil).
+;; CT summary of `bytes-blake2b` and `bytes-blake2b-param`: all string pointers/lengths and `out-len` must be public
+;; (they fix the block count, padding and allocation); the 12-round compression is data-independent, so content taints
+;; of data, key (and salt/personal for `-param`) join into the fresh digest string.
+(def xct-rt-blake2b ((c xai-cfg-map) (name str) (args list) (site str) (where str))
+  (let* ((a0 (xct-arg args 0))
+         (a1 (xct-arg args 1))
+         (a2 (xct-arg args 2))
+         (p5 (equal name "rt_b_bytes_blake2b_param"))
+         (a3 (if p5 (xct-arg args 3) nil))
+         (a4 (if p5 (xct-arg args 4) nil))
+         (c1 (xct-need-pub (xct-need-pub (xct-need-pub c a0 (cat "data pointer passed to " name) where)
+                                         a1 (cat "output length passed to " name) where)
+                           a2 (cat "key pointer passed to " name) where))
+         (c2 (if (not p5) c1
+               (xct-need-pub (xct-need-pub c1 a3 (cat "salt pointer passed to " name) where)
+                             a4 (cat "personal pointer passed to " name) where)))
+         (ids0 (xct-base-ids a0))
+         (ids2 (xct-base-ids a2))
+         (ids (if p5 (append ids0 (append ids2 (append (xct-base-ids a3) (xct-base-ids a4)))) (append ids0 ids2)))
+         (ln (if (and (xct-known-p a1) (fx= (fxand (xct-ko a1) 7) 0) (fx>= (fxshr (xct-ko a1) 3) 1) (fx<= (fxshr (xct-ko a1) 3) 64))
+               (put (map) (fxshr (xct-ko a1) 3) t)
+               nil)))
+    (bind (ms mfx) (xct-rg-read-meta c2 ids)
+      (bind (cs cfx) (xct-rg-read-loop c2 ids 16 nil t)
+        (values (xct-rg-put (if ms (xct-viol c2 (cat where ": secret string length passed to " name)) c2) site nil cs nil "str")
+                (xct-with-ln (xct-ptr-av site "str") ln))))))
+
+;; Length set of a SHA-1, SHA-2 or sponge digest: 64, 48, 32 or 20 bytes, or the sponge's known positive output length (else nil).
 (def xct-hash-ln ((name str) a3)
   (cond
+    ((equal name "rt_b_bytes_sha1") (put (map) 20 t))
     ((equal name "rt_b_sha256") (put (map) 32 t))
     ((equal name "rt_b_bytes_sha512") (put (map) 64 t))
     ((equal name "rt_b_bytes_sha384") (put (map) 48 t))

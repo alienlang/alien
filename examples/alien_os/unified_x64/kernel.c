@@ -20,6 +20,8 @@ extern u32 boot_info;
 #define CR0_FPU_TRAP 0xcull    /* EM | TS must stay clear */
 #define CR4_BASE 0x6a0ull      /* PAE | PGE | OSFXSR | OSXMMEXCPT */
 #define CR4_OSXSAVE (1ull << 18)
+#define RFLAGS_DF (1ull << 10)
+#define RFLAGS_AC (1ull << 18)
 #define EFER_WANT 0xd01ull     /* NXE | LMA | LME | SCE */
 #define STAR_VAL ((0x23ull << 48) | (0x18ull << 32)) /* SYSRET base 0x20 with RPL 3: AMD copies the RPL into SS */
 #define FMASK_VAL 0x47700ull   /* TF | IF | DF | IOPL | NT | AC */
@@ -52,6 +54,7 @@ struct percpu percpu[MAX_CPUS];
 u8 st[ST_LEN] __attribute__((aligned(64)));
 u8 mbox[MBOX_LEN] __attribute__((aligned(64)));
 volatile u32 sched_lock, print_lock;
+volatile u64 flag_leaks;
 u64 tsc_khz, lapic_khz, ncpu, boot_tsc, xsave_mode, xcr0_val, pcid_on, cr4_prot_bits;
 static u64 ncpu_req, fpu_size;
 static _Alignas(4096) u64 kernel_pt[3][512];
@@ -74,27 +77,33 @@ void *memcpy(void *dst, const void *src, size_t len) {
     __asm__ volatile("rep movsb" : "+D"(d), "+S"(src), "+c"(len) : : "memory");
     return dst;
 }
-static inline void out8(u16 port, u8 v) { __asm__ volatile("outb %0,%1" : : "a"(v), "Nd"(port)); }
-static inline void out16(u16 port, u16 v) { __asm__ volatile("outw %0,%1" : : "a"(v), "Nd"(port)); }
-static inline u8 in8(u16 port) {
-    u8 v;
-    __asm__ volatile("inb %1,%0" : "=a"(v) : "Nd"(port));
-    return v;
-}
-u64 rdtsc(void) {
-    u32 lo, hi;
-    __asm__ volatile("lfence; rdtsc" : "=a"(lo), "=d"(hi) : : "memory");
-    return ((u64)hi << 32) | lo;
-}
+static inline void out8(u16 port, u8 v) { (void)uk_out8((i64)port, (i64)v); }
+static inline void out16(u16 port, u16 v) { (void)uk_out16((i64)port, (i64)v); }
+static inline u8 in8(u16 port) { return (u8)uk_in8((i64)port); }
+u64 rdtsc(void) { return (u64)uk_rdtsc(); }
 static inline void pause(void) { __asm__ volatile("pause" ::: "memory"); }
-static inline u64 rdmsr(u32 msr) {
-    u32 lo, hi;
-    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
-    return ((u64)hi << 32) | lo;
+static inline u64 rdmsr(u32 msr) { return (u64)uk_rdmsr((i64)msr); }
+static inline void wrmsr(u32 msr, u64 v) { (void)uk_wrmsr((i64)msr, (i64)v); }
+static inline u64 read_rflags(void) {
+    u64 f;
+    __asm__ volatile("pushfq; pop %0" : "=r"(f));
+    return f;
 }
-static inline void wrmsr(u32 msr, u64 v) { __asm__ volatile("wrmsr" : : "c"(msr), "a"((u32)v), "d"((u32)(v >> 32))); }
+void check_entry_flags(void) {
+    if (read_rflags() & (RFLAGS_AC | RFLAGS_DF)) {
+        __atomic_add_fetch(&flag_leaks, 1, __ATOMIC_RELAXED);
+        __asm__ volatile("cld\n\tpushfq\n\tandq $~0x40000, (%%rsp)\n\tpopfq" ::: "cc", "memory");
+    }
+}
 static inline void cpuid(u32 leaf, u32 sub, u32 r[4]) {
     __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(leaf), "c"(sub));
+}
+u64 umip_cpuid_bit(void) {
+    u32 r[4];
+    cpuid(0, 0, r);
+    if (r[0] < 7) return 0;
+    cpuid(7, 0, r);
+    return (r[2] >> 2) & 1;
 }
 static inline u64 read_cr2(void) {
     u64 v;
@@ -310,6 +319,7 @@ static void protect_kernel(void) {
         cpuid(7, 0, r);
         if (r[1] & (1u << 7)) cr4_prot_bits |= (1ull << 20);  /* SMEP */
         if (r[1] & (1u << 20)) cr4_prot_bits |= (1ull << 21); /* SMAP */
+        if (r[2] & (1u << 2)) cr4_prot_bits |= (1ull << 11);  /* UMIP: Ring-3 SGDT/SIDT/SLDT/SMSW/STR fault */
     }
     pcid_on = (cr4_prot_bits >> 17) & 1;
     cpuid(0x80000001u, 0, r);
@@ -575,6 +585,7 @@ static _Noreturn void kernel_trap(const u64 *f) {
     poweroff(1);
 }
 void trap_dispatch(u64 *f) {
+    check_entry_flags();
     u64 vec = f[F_VEC];
     unsigned c = cpu_id();
     if (vec == VEC_TIMER) {
@@ -588,8 +599,10 @@ void trap_dispatch(u64 *f) {
         if (__atomic_load_n(&percpu[c].timer_on, __ATOMIC_ACQUIRE)) timer_tick(f, 0);
     } else if (vec == VEC_BLK || vec == VEC_NET || vec == VEC_GPU || vec == VEC_INP) dev_irq((unsigned)(vec - VEC_BLK));
     else if (vec == VEC_SPURIOUS) {
-    } else if (vec < 32 && (f[F_CS] & 3) == 3) domain_fault(f, vec);
-    else kernel_trap(f);
+    } else if (vec < 32 && (f[F_CS] & 3) == 3) {
+        if (f[F_RFLAGS] & (RFLAGS_AC | RFLAGS_DF)) ++percpu[c].dirty_faults;
+        domain_fault(f, vec);
+    } else kernel_trap(f);
 }
 static void start_timer(struct percpu *p, u64 count) {
     if (!count || count > 0xffffffffull || lapic_timer(LAPIC, LAPIC_LEN, LVT_PERIODIC | VEC_TIMER, (i64)count) != 0)
@@ -620,7 +633,7 @@ void st_reset(void) {
         p64(st, ST_CPU(c) + P_CUR, (u64)-1);
         p64(st, ST_CPU(c) + P_LAST, (u64)-1);
         percpu[c].ticks = percpu[c].tick_cycles = percpu[c].faults = percpu[c].shoot_ipis = 0;
-        percpu[c].syscalls = percpu[c].sysret_fast = percpu[c].sysret_slow = 0;
+        percpu[c].syscalls = percpu[c].sysret_fast = percpu[c].sysret_slow = percpu[c].dirty_faults = 0;
     }
 }
 static void start_aps(u32 mask, u64 count) {
@@ -749,9 +762,12 @@ void cmd_prot(void) {
             pause();
         }
     int all = synced, smep = (cr4_prot_bits >> 20) & 1, smap = (cr4_prot_bits >> 21) & 1;
+    u64 umip_cpuid = umip_cpuid_bit();
+    int umip = (int)((percpu[0].cr4 >> 11) & 1);
+    u64 leaks = __atomic_load_n(&flag_leaks, __ATOMIC_RELAXED);
     for (unsigned c = 0; synced && c < ncpu; ++c) all &= (int)percpu[c].prot_ok;
     int wx = kernel_maps_ok(), ist = ist_ok(), guard = sysret_guard_selftest(), page0 = kernel_pt[0][0] == 0;
-    print(all && wx && ist && guard && page0 ? "prot ok" : "prot fail");
+    print(all && wx && ist && guard && page0 && leaks == 0 && umip == (int)umip_cpuid ? "prot ok" : "prot fail");
     kv("cpus", ncpu);
     kv("cr0_em", (percpu[0].cr0 >> 2) & 1);
     kv("cr0_ts", (percpu[0].cr0 >> 3) & 1);
@@ -764,6 +780,9 @@ void cmd_prot(void) {
     kv("fpu_bytes", fpu_size);
     kv("smep", (u64)smep);
     kv("smap", (u64)smap);
+    kv("umip_cpuid", umip_cpuid);
+    kv("umip", (u64)umip);
+    kv("flag_leaks", leaks);
     kv("pcid", pcid_on);
     kv("sce", percpu[0].efer & 1);
     kv("wx", (u64)wx);
