@@ -503,15 +503,19 @@
 
   ;; Entry name / cache key of the 16-bit LayerNorm PTX kernel.
   (def ln-pk-key ((m LnPkMatch)) -> str
-    (lw/ln-pk-name-for (lnpkmatch-dt m) (lnpkmatch-cols m)))
+    (let ((dt (lnpkmatch-dt m)) (cols (lnpkmatch-cols m)))
+      (if (lw/ln-pk-warp-ok-p dt cols) (lw/ln-pk-warp-name dt cols) (lw/ln-pk-name-for dt cols))))
 
   ;; PTX module text of the 16-bit LayerNorm PTX kernel.
   (def ln-pk-ptx ((m LnPkMatch)) -> str
-    (lw/ln-pk-module (lnpkmatch-dt m) (lnpkmatch-cols m)))
+    (let ((dt (lnpkmatch-dt m)) (cols (lnpkmatch-cols m)))
+      (if (lw/ln-pk-warp-ok-p dt cols) (lw/ln-pk-warp-module dt cols) (lw/ln-pk-module dt cols))))
 
   ;; Launch grid of the 16-bit LayerNorm PTX kernel.
   (def ln-pk-grid ((m LnPkMatch)) -> (list i64)
-    (lw/ln-pk-grid (lnpkmatch-rows m)))
+    (if (lw/ln-pk-warp-ok-p (lnpkmatch-dt m) (lnpkmatch-cols m))
+      (lw/ln-pk-warp-grid (lnpkmatch-rows m))
+      (lw/ln-pk-grid (lnpkmatch-rows m))))
 
   ;; KERNEL_LAUNCH arguments of the 16-bit LayerNorm PTX kernel.
   (def ln-pk-args ((m LnPkMatch) (x-ref str) (w-ref str) (b-ref str) (y-ref str)) -> (list str)
