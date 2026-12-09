@@ -17,6 +17,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "rt_dlpack.h"
 #include "rt_ffi_api.h"
 
 #define CHECK(cond)                                                                                \
@@ -1053,6 +1054,39 @@ static void test_mock_cuda_sm90_hw_paths(const char *mock_cuda_path) {
     CHECK(alien_ml_ffi_cgraph_launch_fast(st, gid) == RT_FFI_OK);
     CHECK(alien_ml_ffi_cuda_sync(st) == RT_FFI_OK);
     CHECK(alien_ml_ffi_cgraph_free(st, gid) == RT_FFI_OK);
+
+    /* 5f. Non-16B-aligned bias_ptr (2B-aligned BF16) and rowwise scale_a_ptr (4B-aligned F32) MUST
+     *     bypass cuBLASLt Direct Path (which requires 16B alignment) and route via Fast Path 3! */
+    {
+        _Alignas(16) uint16_t raw_bias[64] = {0};
+        _Alignas(16) float raw_sca[64] = {0};
+        uint64_t hbias_u2 = 0, hsca_u4 = 0;
+        CHECK(alien_ml_dlpack_wrap_cuda(st, RT_FFI_BF16, (uint64_t)(uintptr_t)(raw_bias + 1), N, &hbias_u2) == RT_FFI_OK);
+        CHECK(alien_ml_dlpack_wrap_cuda(st, RT_FFI_F32, (uint64_t)(uintptr_t)(raw_sca + 1), M, &hsca_u4) == RT_FFI_OK);
+
+        RtFfiFp8LtGemmDesc gd_ubias = gd_direct;
+        gd_ubias.bias_h = hbias_u2;
+        gd_ubias.scale_mode = RT_FFI_FP8_SCALE_NONE;
+        gd_ubias.scale_a_h = 0; gd_ubias.scale_b_h = 0;
+        unlink(g_cu_log_path);
+        setenv("ALIEN_ML_MOCK_CUDA_LOG", g_cu_log_path, 1);
+        CHECK(alien_ml_ffi_fp8_lt_gemm_ex(st, &gd_ubias) == RT_FFI_OK);
+        unsetenv("ALIEN_ML_MOCK_CUDA_LOG");
+        CHECK(file_count_substr(g_cu_log_path, "cuLaunchKernel") == 1);
+
+        RtFfiFp8LtGemmDesc gd_usca = gd_direct;
+        gd_usca.epilogue = RT_FFI_FP8_EPI_NONE;
+        gd_usca.bias_h = 0;
+        gd_usca.scale_a_h = hsca_u4;
+        unlink(g_cu_log_path);
+        setenv("ALIEN_ML_MOCK_CUDA_LOG", g_cu_log_path, 1);
+        CHECK(alien_ml_ffi_fp8_lt_gemm_ex(st, &gd_usca) == RT_FFI_OK);
+        unsetenv("ALIEN_ML_MOCK_CUDA_LOG");
+        CHECK(file_count_substr(g_cu_log_path, "cuLaunchKernel") == 1);
+
+        CHECK(alien_ml_ffi_free(st, hbias_u2) == RT_FFI_OK);
+        CHECK(alien_ml_ffi_free(st, hsca_u4) == RT_FFI_OK);
+    }
 
     uint64_t all_h[] = { ha, hb, hd_bf16, hd_fp16, hd_e4m3, hbias_bf16, hbias_fp16,
                          hsca_m, hscb_n, hsc1, hamax, hramax };
