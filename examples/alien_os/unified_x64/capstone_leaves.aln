@@ -460,6 +460,7 @@
              (tail i64 (load-u32 ring 4))
              (mask i64 (load-u32 ring 8))
              (used i64 (bit-and (- tail head) 4294967295)))
+        (fence-acq)
         (if (or (!= mask 15) (> used 16)) (return -2))
         (while (> used 0)
           (let* ((off i64 (+ 16 (shl (bit-and head 15) 5)))
@@ -479,7 +480,9 @@
                   (fence-rel)
                   (put-u32! ring 0 (bit-and (+ head 1) 4294967295))
                   (return 0))
-                (return -2)))))
+                (progn
+                  (put-u32! ring 0 (bit-and (+ head 1) 4294967295))
+                  (return -2))))))
         (return -1)))
 
     ;; Scans live slots in [head, tail) without mutating cursors, retiring matching LIVE request entries (bit 62 == 0).
