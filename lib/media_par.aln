@@ -8,13 +8,16 @@
   (import media_frame :as mf)
   (import media_pipeline :as mp)
 
-  ;; Computes default parallel band count: min(dst_h, 126, max(16, ceil(dst_w*dst_h*ch / 983040))).
+  ;; Computes default parallel band count honoring ceil(dst_h / B) * row_bytes <= 1048448 (cap-align < 1 MiB).
   (def par-default-bands ((dst-w i64) (dst-h i64) (pipe-ch i64)) -> i64
     (if (fx<= dst-h 1)
       1
-      (let* ((tot (mf/sat-bytes-mul (mf/sat-bytes-mul dst-w dst-h) pipe-ch))
-             (by-sz (fx/ (fx+ tot 983039) 983040))
-             (b0 (if (fx> by-sz 16) by-sz 16))
+      (let* ((row-bytes (mf/sat-bytes-mul dst-w pipe-ch))
+             (max-rows (if (fx> row-bytes 0) (fx/ 1048448 row-bytes) dst-h))
+             (by-cap (if (fx<= max-rows 0)
+                       dst-h
+                       (fx/ (fx+ dst-h (fx- max-rows 1)) max-rows)))
+             (b0 (if (fx> by-cap 16) by-cap 16))
              (b1 (if (fx> b0 dst-h) dst-h b0)))
         (if (fx> b1 126) 126 b1))))
 

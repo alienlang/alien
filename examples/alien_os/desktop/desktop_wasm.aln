@@ -48,26 +48,6 @@
       ((fx< out-cap n) (fx- -1 n))
       (t (progn (ffi-write-bytes out-ptr out-cap s) n)))))
 
-;; Fast O(1)-stack JSON nesting depth pre-scan protecting compact Wasm stacks.
-(def- json-depth-ok-p ((s str) (i i64) (n i64) (d i64) (in-str bool) (lim i64)) -> bool
-  (cond
-    ((fx>= i n) t)
-    (in-str
-     (let ((j (bytes-find-json-special s i n)))
-       (if (fx>= j n) t
-         (let ((b (byte s j)))
-           (cond ((fx= b 34) (json-depth-ok-p s (fx+ j 1) n d nil lim))
-                 ((fx= b 92) (json-depth-ok-p s (fx+ j 2) n d t lim))
-                 (t (json-depth-ok-p s (fx+ j 1) n d t lim)))))))
-    (t
-     (let ((b (byte s i)))
-       (cond ((fx= b 34) (json-depth-ok-p s (fx+ i 1) n d t lim))
-             ((or (fx= b 91) (fx= b 123))
-              (let ((d1 (fx+ d 1))) (and (fx<= d1 lim) (json-depth-ok-p s (fx+ i 1) n d1 nil lim))))
-             ((or (fx= b 93) (fx= b 125))
-              (json-depth-ok-p s (fx+ i 1) n (if (fx> d 0) (fx- d 1) 0) nil lim))
-             (t (json-depth-ok-p s (fx+ i 1) n d nil lim)))))))
-
 ;; Safe integer read from parsed JSON map with default d.
 (def- jm-i64 ((m any) (k str) (d i64)) -> i64
   (if (and (mapp m) (has m k) (fixnump (get m k))) (get m k) d))
@@ -222,58 +202,60 @@
             (prev-ag (if (and (mapp prev) (has prev "auth_gen") (fixnump (get prev "auth_gen"))) (get prev "auth_gen") 0))
             (ag0 (fx+ prev-ag 1))
             (raw-man (if (fx= man-len 0) "{}" (ffi-read-str man-ptr man-len)))
-            (pr (if (json-depth-ok-p raw-man 0 (len raw-man) 0 nil 16) (json/parse raw-man) (cons nil nil)))
-            (mm (if (and (car pr) (mapp (cdr pr))) (cdr pr) (map)))
-            (w (jm-i64 mm "w" 512)) (h (jm-i64 mm "h" 300))
-            (host-nonce (jm-str mm "host_nonce" ""))
-            (now-ms (let ((t0 (jm-i64 mm "now_ms" 1000))) (if (safe-id-p t0 0) t0 1000)))
-            ;; Section 10.1 item 4: framed_ro is sticky across reboots of the instance!
-            (framed (or prev-framed (fx= (fxand flags 1) 1) (jm-bool mm "framed_ro" nil)))
-            (params (prof/os-ui-prof-demo-params)) (rows (prof/os-ui-prof-demo-rows))
-            (aosd1-dg (prof/os-ui-prof-bytes-to-hex (sha256 (res/ok-val (prof/os-ui-aosd1-bytes params rows (prof/os-ui-prof-demo-ceils) (prof/os-ui-prof-demo-platform))))))
-            (host-tok (prof/os-ui-prof-bytes-to-hex (sha256 (cat "host-cap|" (str boot-id) "|" aosd1-dg "|" (str now-ms) "|" host-nonce))))
-            (st0 (seed-demo-catalog (res/ok-val (svc/os-ui-svc-new boot-id params rows nil t t t now-ms))))
-            (lg0 (svc/uikernelstate-ledger st0))
-            (sa0 (con/uiconsentledger-scanout lg0))
-            (sa1 (if framed (con/os-consent-latch-framed-ro sa0)
-                   (res/ok-val (con/os-consent-latch-lock-frame sa0 1 1))))
-            (lg1 (con/make-uiconsentledger (con/uiconsentledger-boot-id lg0) (con/uiconsentledger-display-epoch lg0)
-                   (con/uiconsentledger-cooldown-base-ms lg0) (con/uiconsentledger-next-consent-id lg0)
-                   (con/uiconsentledger-next-ticket-id lg0) (con/uiconsentledger-next-receipt-id lg0)
-                   (con/uiconsentledger-next-owner-handle lg0) (con/uiconsentledger-next-ep-handles lg0)
-                   (con/uiconsentledger-active lg0) (con/uiconsentledger-tiles lg0) (con/uiconsentledger-selected-tile lg0)
-                   (con/uiconsentledger-tickets lg0) (con/uiconsentledger-outcomes lg0) (con/uiconsentledger-receipts lg0)
-                   (con/uiconsentledger-history lg0) (con/uiconsentledger-cooldowns lg0) (con/uiconsentledger-streaks lg0)
-                   (con/uiconsentledger-recent-admits lg0) (con/uiconsentledger-owner-handles lg0)
-                   (con/uiconsentledger-req-handles lg0) sa1))
-            (st1 (kst-with-ledger st0 lg1))
-            (sv0 (res/ok-val (uisvc/os-ui-service-k-boot (uisvc/os-ui-service-new) st1)))
-            (sv1 (res/ok-val (uisvc/os-ui-service-bind-endpoint sv0 "host" 1 999 1 100)))
-            (sv2 (res/ok-val (uisvc/os-ui-service-bind-endpoint sv1 "alien-files" 1 3 1 32)))
-            (sv3 (res/ok-val (uisvc/os-ui-service-bind-endpoint sv2 "alien-pic" 1 6 1 32)))
-            (sv4 (res/ok-val (uisvc/os-ui-service-bind-endpoint sv3 "sec-inspector" 1 11 1 32)))
-            (sv5 (res/ok-val (uisvc/os-ui-service-bind-endpoint sv4 "ui-decode" 1 17 1 16)))
-            (ks0 (res/ok-val (ks/os-ks-fixture-new boot-id)))
-            (fr (compose-viewport st1 w h 1 ag0
-                  (if framed "Read-only embedded view" "AlienOS Locked")
-                  (if framed "Open this desktop in its own tab" "Enter fixture passphrase")
-                  framed t nil nil))
-            (g (map "booted" t "boot_id" boot-id "host_token" host-tok "svc" sv5 "ks" ks0 "framed_ro" framed
-                    "w" (get fr "w") "h" (get fr "h") "sub_id" 1 "auth_gen" ag0
-                    "fb" (get fr "fb_bytes") "fb_sha256" (get fr "fb_sha256")
-                    "cam_live" nil "mic_live" nil "req_inds" (vec) "resps" (map) "next_rid" 1000))
-            (resp (json/stringify (map "ok" t "ui_version" 1 "boot_id" boot-id "host_token" host-tok
-                                       "aosd1_digest" aosd1-dg "framed_ro" framed
-                                       "lock_state" (con/scanoutauthority-lock-state sa1)
-                                       "qstate" (con/scanoutauthority-qstate sa1)
-                                       "submission_id" 1 "authority_gen" ag0
-                                       "fb_w" (get fr "w") "fb_h" (get fr "h")
-                                       "fb_sha256" (get fr "fb_sha256")
-                                       "strip_verified" (get fr "verified")
-                                       "indicators" (get fr "indicators")
-                                       "required_indicators" (vec)))))
-       (ffi-state-set g)
-       (write-out resp out-ptr out-cap)))))
+            (pr (json/parse-capped raw-man 16)))
+       (if (and (fx> man-len 0) (or (not (car pr)) (not (mapp (cdr pr)))))
+         -2
+         (let* ((mm (if (and (car pr) (mapp (cdr pr))) (cdr pr) (map)))
+                (w (jm-i64 mm "w" 512)) (h (jm-i64 mm "h" 300))
+                (host-nonce (jm-str mm "host_nonce" ""))
+                (now-ms (let ((t0 (jm-i64 mm "now_ms" 1000))) (if (safe-id-p t0 0) t0 1000)))
+                ;; Section 10.1 item 4: framed_ro is sticky across reboots of the instance!
+                (framed (or prev-framed (fx= (fxand flags 1) 1) (jm-bool mm "framed_ro" nil)))
+                (params (prof/os-ui-prof-demo-params)) (rows (prof/os-ui-prof-demo-rows))
+                (aosd1-dg (prof/os-ui-prof-bytes-to-hex (sha256 (res/ok-val (prof/os-ui-aosd1-bytes params rows (prof/os-ui-prof-demo-ceils) (prof/os-ui-prof-demo-platform))))))
+                (host-tok (prof/os-ui-prof-bytes-to-hex (sha256 (cat "host-cap|" (str boot-id) "|" aosd1-dg "|" (str now-ms) "|" host-nonce))))
+                (st0 (seed-demo-catalog (res/ok-val (svc/os-ui-svc-new boot-id params rows nil t t t now-ms))))
+                (lg0 (svc/uikernelstate-ledger st0))
+                (sa0 (con/uiconsentledger-scanout lg0))
+                (sa1 (if framed (con/os-consent-latch-framed-ro sa0)
+                       (res/ok-val (con/os-consent-latch-lock-frame sa0 1 1))))
+                (lg1 (con/make-uiconsentledger (con/uiconsentledger-boot-id lg0) (con/uiconsentledger-display-epoch lg0)
+                       (con/uiconsentledger-cooldown-base-ms lg0) (con/uiconsentledger-next-consent-id lg0)
+                       (con/uiconsentledger-next-ticket-id lg0) (con/uiconsentledger-next-receipt-id lg0)
+                       (con/uiconsentledger-next-owner-handle lg0) (con/uiconsentledger-next-ep-handles lg0)
+                       (con/uiconsentledger-active lg0) (con/uiconsentledger-tiles lg0) (con/uiconsentledger-selected-tile lg0)
+                       (con/uiconsentledger-tickets lg0) (con/uiconsentledger-outcomes lg0) (con/uiconsentledger-receipts lg0)
+                       (con/uiconsentledger-history lg0) (con/uiconsentledger-cooldowns lg0) (con/uiconsentledger-streaks lg0)
+                       (con/uiconsentledger-recent-admits lg0) (con/uiconsentledger-owner-handles lg0)
+                       (con/uiconsentledger-req-handles lg0) sa1))
+                (st1 (kst-with-ledger st0 lg1))
+                (sv0 (res/ok-val (uisvc/os-ui-service-k-boot (uisvc/os-ui-service-new) st1)))
+                (sv1 (res/ok-val (uisvc/os-ui-service-bind-endpoint sv0 "host" 1 999 1 100)))
+                (sv2 (res/ok-val (uisvc/os-ui-service-bind-endpoint sv1 "alien-files" 1 3 1 32)))
+                (sv3 (res/ok-val (uisvc/os-ui-service-bind-endpoint sv2 "alien-pic" 1 6 1 32)))
+                (sv4 (res/ok-val (uisvc/os-ui-service-bind-endpoint sv3 "sec-inspector" 1 11 1 32)))
+                (sv5 (res/ok-val (uisvc/os-ui-service-bind-endpoint sv4 "ui-decode" 1 17 1 16)))
+                (ks0 (res/ok-val (ks/os-ks-fixture-new boot-id)))
+                (fr (compose-viewport st1 w h 1 ag0
+                      (if framed "Read-only embedded view" "AlienOS Locked")
+                      (if framed "Open this desktop in its own tab" "Enter fixture passphrase")
+                      framed t nil nil))
+                (g (map "booted" t "boot_id" boot-id "host_token" host-tok "svc" sv5 "ks" ks0 "framed_ro" framed
+                        "w" (get fr "w") "h" (get fr "h") "sub_id" 1 "auth_gen" ag0
+                        "fb" (get fr "fb_bytes") "fb_sha256" (get fr "fb_sha256")
+                        "cam_live" nil "mic_live" nil "req_inds" (vec) "resps" (map) "next_rid" 1000))
+                (resp (json/stringify (map "ok" t "ui_version" 1 "boot_id" boot-id "host_token" host-tok
+                                           "aosd1_digest" aosd1-dg "framed_ro" framed
+                                           "lock_state" (con/scanoutauthority-lock-state sa1)
+                                           "qstate" (con/scanoutauthority-qstate sa1)
+                                           "submission_id" 1 "authority_gen" ag0
+                                           "fb_w" (get fr "w") "fb_h" (get fr "h")
+                                           "fb_sha256" (get fr "fb_sha256")
+                                           "strip_verified" (get fr "verified")
+                                           "indicators" (get fr "indicators")
+                                           "required_indicators" (vec)))))
+           (ffi-state-set g)
+           (write-out resp out-ptr out-cap)))))))
 
 ;; Handle host_unlock safely with checked Result unwrapping (zero unchecked ok-val).
 (def- do-host-unlock ((g (map str any)) (sv uisvc/UiServiceState) (kst svc/UiKernelState) (ks0 ks/KeystoreFixture) (m (map str any)))
@@ -312,18 +294,25 @@
                               (put-host-resp g (json/stringify (map "ok" nil "code" "ERR_STATE" "detail" (res/err-err rm))))
                               (let* ((st-n (svc/os-ui-svc-set-time (res/ok-val rm) now-ms now-ms))
                                      (sv1 (uisvc/os-ui-service-update-kst sv st-n))
+                                     (mb (svc/uikernelstate-media st-n))
+                                     (cam (or (med/os-media-indicator-on-p mb (med/SENSOR-CAMERA) now-ms 3000) (not (null (get g "cam_live")))))
+                                     (mic (or (med/os-media-indicator-on-p mb (med/SENSOR-MIC) now-ms 3000) (not (null (get g "mic_live")))))
+                                     (req-i (indicator-names cam mic))
                                      (sub1 (fx+ (get g "sub_id") 1)) (ag1 (fx+ (get g "auth_gen") 1))
-                                     (fr (compose-viewport st-n (get g "w") (get g "h") sub1 ag1 "" "" nil nil nil nil))
-                                     (g1 (put (put (put (put (put (put g "svc" sv1) "ks" (ks/kscommitout-ks co))
-                                                             "sub_id" sub1) "auth_gen" ag1)
-                                                   "fb" (get fr "fb_bytes")) "fb_sha256" (get fr "fb_sha256"))))
-                                (put-host-resp g1 (json/stringify (map "ok" t "lock_state" 3 "qstate" 0
-                                                                       "submission_id" sub1 "authority_gen" ag1
-                                                                       "strip_verified" (get fr "verified")
-                                                                       "fb_w" (get fr "w") "fb_h" (get fr "h")
-                                                                       "fb_sha256" (get fr "fb_sha256")
-                                                                       "indicators" (get fr "indicators")
-                                                                       "required_indicators" (get g1 "req_inds"))))))))))))))))))))
+                                     (fr (compose-viewport st-n (get g "w") (get g "h") sub1 ag1 "" "" nil nil cam mic)))
+                                (if (not (get fr "ok"))
+                                  (put-host-resp g (json/stringify (map "ok" nil "code" "ERR_STATE" "detail" (get fr "err"))))
+                                  (let ((g1 (put (put (put (put (put (put (put (put (put g "svc" sv1) "ks" (ks/kscommitout-ks co))
+                                                                               "sub_id" sub1) "auth_gen" ag1)
+                                                                         "fb" (get fr "fb_bytes")) "fb_sha256" (get fr "fb_sha256"))
+                                                               "cam_live" cam) "mic_live" mic) "req_inds" req-i)))
+                                    (put-host-resp g1 (json/stringify (map "ok" t "lock_state" 3 "qstate" 0
+                                                                           "submission_id" sub1 "authority_gen" ag1
+                                                                           "strip_verified" (get fr "verified")
+                                                                           "fb_w" (get fr "w") "fb_h" (get fr "h")
+                                                                           "fb_sha256" (get fr "fb_sha256")
+                                                                           "indicators" (get fr "indicators")
+                                                                           "required_indicators" req-i)))))))))))))))))))))
 
 ;; Execute authenticated host-only control commands (requires exact boot host_token; framed_ro refuses authority ops).
 (def- exec-host-ctrl ((g (map str any)) (m (map str any))) -> (pair (map str any) i64)
@@ -355,17 +344,19 @@
                     (if framed "Read-only embedded view" ttl)
                     (if framed "Open this desktop in its own tab" bdy)
                     framed lk cam mic))
-              (req-i (indicator-names cam mic))
-              (g1 (put (put (put (put (put (put (put (put g "w" (get fr "w")) "h" (get fr "h")) "sub_id" sub1)
-                                           "fb" (get fr "fb_bytes")) "fb_sha256" (get fr "fb_sha256"))
-                                 "cam_live" cam) "mic_live" mic) "req_inds" req-i)))
-         (put-host-resp g1 (json/stringify (map "ok" (get fr "ok") "lock_state" (con/scanoutauthority-lock-state sa)
-                                                "qstate" (con/scanoutauthority-qstate sa)
-                                                "submission_id" sub1 "authority_gen" ag1
-                                                "strip_verified" (get fr "verified") "fb_w" (get fr "w")
-                                                "fb_h" (get fr "h") "fb_sha256" (get fr "fb_sha256")
-                                                "indicators" (get fr "indicators")
-                                                "required_indicators" req-i)))))
+              (req-i (indicator-names cam mic)))
+         (if (not (get fr "ok"))
+           (put-host-resp g (json/stringify (map "ok" nil "code" "ERR_STATE" "detail" (get fr "err"))))
+           (let ((g1 (put (put (put (put (put (put (put (put g "w" (get fr "w")) "h" (get fr "h")) "sub_id" sub1)
+                                                "fb" (get fr "fb_bytes")) "fb_sha256" (get fr "fb_sha256"))
+                                      "cam_live" cam) "mic_live" mic) "req_inds" req-i)))
+             (put-host-resp g1 (json/stringify (map "ok" t "lock_state" (con/scanoutauthority-lock-state sa)
+                                                    "qstate" (con/scanoutauthority-qstate sa)
+                                                    "submission_id" sub1 "authority_gen" ag1
+                                                    "strip_verified" (get fr "verified") "fb_w" (get fr "w")
+                                                    "fb_h" (get fr "h") "fb_sha256" (get fr "fb_sha256")
+                                                    "indicators" (get fr "indicators")
+                                                    "required_indicators" req-i)))))))
       ((equal op "host_framed_latch")
        (let* ((lg0 (svc/uikernelstate-ledger kst))
               (sa1 (con/os-consent-latch-framed-ro (con/uiconsentledger-scanout lg0)))
@@ -386,15 +377,17 @@
               (fr (compose-viewport st1 (get g "w") (get g "h") sub1 ag1
                     "Read-only embedded view" "Open this desktop in its own tab" t t cam mic))
               (req-i (indicator-names cam mic))
-              (g1 (put (put (put (put (put (put (put (put (put g "svc" (uisvc/os-ui-service-update-kst sv st1)) "framed_ro" t)
-                                                "sub_id" sub1) "auth_gen" ag1)
-                                      "fb" (get fr "fb_bytes")) "fb_sha256" (get fr "fb_sha256"))
-                            "cam_live" cam) "mic_live" mic) "req_inds" req-i)))
-         (put-host-resp g1 (json/stringify (map "ok" t "framed_ro" t "authority_gen" ag1 "submission_id" sub1
-                                                "fb_w" (get fr "w") "fb_h" (get fr "h")
-                                                "cam_ind" cam "mic_ind" mic "strip_verified" (get fr "verified")
-                                                "indicators" (get fr "indicators") "required_indicators" req-i
-                                                "fb_sha256" (get fr "fb_sha256"))))))
+              (g0 (put (put (put (put (put g "svc" (uisvc/os-ui-service-update-kst sv st1)) "framed_ro" t)
+                                      "cam_live" cam) "mic_live" mic) "req_inds" req-i)))
+         (if (not (get fr "ok"))
+           (put-host-resp g0 (json/stringify (map "ok" nil "code" "ERR_STATE" "framed_ro" t "detail" (get fr "err"))))
+           (let ((g1 (put (put (put (put g0 "sub_id" sub1) "auth_gen" ag1)
+                                    "fb" (get fr "fb_bytes")) "fb_sha256" (get fr "fb_sha256"))))
+             (put-host-resp g1 (json/stringify (map "ok" t "framed_ro" t "authority_gen" ag1 "submission_id" sub1
+                                                    "fb_w" (get fr "w") "fb_h" (get fr "h")
+                                                    "cam_ind" cam "mic_ind" mic "strip_verified" (get fr "verified")
+                                                    "indicators" (get fr "indicators") "required_indicators" req-i
+                                                    "fb_sha256" (get fr "fb_sha256"))))))))
       ((equal op "host_fb_slice")
        (let* ((fb (get g "fb"))
               (fl (len fb))
@@ -408,7 +401,7 @@
                 (let ((x (jm-i64 m "len" (fx- fl off))))
                   (cond
                     ((fx< x 0) 0)
-                    ((fx> (fx+ off x) fl) (fx- fl off))
+                    ((fx> x (fx- fl off)) (fx- fl off))
                     (t x)))))
          (put-host-resp g (sub fb off (fx+ off cnt)))))
       ((equal op "host_status")
@@ -458,7 +451,7 @@
       ((or (fx<= req-len 0) (fx> req-len (max-wire-bytes)) (ffi-ptr-null? req-ptr)) -1)
       (t
        (let* ((raw (ffi-read-str req-ptr req-len))
-              (pr (if (json-depth-ok-p raw 0 req-len 0 nil 24) (json/parse raw) (cons nil nil))))
+              (pr (json/parse-capped raw 16)))
          (if (or (not (car pr)) (not (mapp (cdr pr))))
            -2
            (let* ((m (cdr pr)) (ep (jm-str m "ep" "")))

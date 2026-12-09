@@ -68,7 +68,7 @@
          (_sc (need (and (fx= (at sc 0) 1) (fx= (at sc 1) 0))
                     (cat name " must have section 2 imports and ZERO section 5 memory")))
          (cid (prof/os-ui-prof-bytes-to-hex (sha256 wb)))
-         (gz (sh/exec-cmd (list "sh" "-c" (cat "set -o pipefail 2>/dev/null || true; command -v gzip >/dev/null 2>&1 && gzip -c '" out "' | wc -c")) ""))
+         (gz (sh/exec-cmd (list "sh" "-c" "set -o pipefail 2>/dev/null || true; command -v gzip >/dev/null 2>&1 && gzip -c \"$1\" | wc -c" "--" out) ""))
          (_gzok (need (fx= (at gz 0) 0) (cat "gzip failed for " name)))
          (gzb (int (s/trim (at gz 1)))))
     (map "file" (cat name ".wasm") "cid" cid "bytes" (len wb) "gzip_bytes" gzb "max_pages" max-pages)))
@@ -94,7 +94,7 @@
          (ksc (check-wasm-magic kb))
          (_k1 (need (and (fx= (at ksc 0) 0) (fx= (at ksc 1) 1)) "kernel must have 0 imports and 1 defined memory"))
          (k-cid (prof/os-ui-prof-bytes-to-hex (sha256 kb)))
-         (kgzr (sh/exec-cmd (list "sh" "-c" (cat "set -o pipefail 2>/dev/null || true; command -v gzip >/dev/null 2>&1 && gzip -c '" k-out "' | wc -c")) ""))
+         (kgzr (sh/exec-cmd (list "sh" "-c" "set -o pipefail 2>/dev/null || true; command -v gzip >/dev/null 2>&1 && gzip -c \"$1\" | wc -c" "--" k-out) ""))
          (_kgzo (need (fx= (at kgzr 0) 0) "gzip failed for kernel wasm"))
          (kgz (int (s/trim (at kgzr 1))))
          (w-map
