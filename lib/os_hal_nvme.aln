@@ -29,12 +29,18 @@
     NvmeCap make-nvmecap nvmecap-p nvmecap-mqes nvmecap-to nvmecap-dstrd nvmecap-css nvmecap-mpsmin nvmecap-mpsmax
     nvme-decode-cap nvme-timeout-us nvme-doorbell-sq-off nvme-doorbell-cq-off
     nvme-cc-value nvme-cc-shn-normal nvme-csts-rdy-p nvme-csts-cfs-p nvme-csts-shst
-    ;; 2. Initialization, shutdown and reset transducers
+    ;; 2. Initialization, shutdown, reset transducers & checked Admin ring protocol
     NvmeInitCfg make-nvmeinitcfg nvmeinitcfg-p nvmeinitcfg-win nvmeinitcfg-asq-iova nvmeinitcfg-acq-iova
     nvmeinitcfg-admin-depth nvmeinitcfg-req-io-queues nvmeinitcfg-req-io-depth
     nvmeinitcfg-io-cq-iova nvmeinitcfg-io-sq-iova nvmeinitcfg-id-ctrl-iova nvmeinitcfg-id-ns-iova
     nvme-init-begin nvme-init-step nvme-shutdown-begin nvme-shutdown-step nvme-reset-begin nvme-reset-step
     nvme-build-adm-identify nvme-build-adm-set-features-nq nvme-build-adm-create-cq nvme-build-adm-create-sq
+    NvmeAdminState make-nvmeadminstate nvmeadminstate-p nvmeadminstate-aq nvmeadminstate-max-q-depth
+    nvmeadminstate-neg-io-queues nvmeadminstate-id-ctrl-done nvmeadminstate-id-ns-done
+    nvmeadminstate-nq-done nvmeadminstate-created-cqs nvmeadminstate-created-sqs
+    NvmeAdminRes make-nvmeadminres nvmeadminres-p nvmeadminres-adm nvmeadminres-ok nvmeadminres-code
+    nvmeadminres-sqe nvmeadminres-cid nvmeadminres-sq-tail nvmeadminres-cq-phase
+    nvme-admin-init nvme-admin-submit nvme-admin-match-cqe
     ;; 3. Identify decoding & erase-evidence qualification
     NvmeIdentify make-nvmeidentify nvmeidentify-p nvmeidentify-ver nvmeidentify-mdts nvmeidentify-awupf
     nvmeidentify-vwc nvmeidentify-nsze nvmeidentify-lba-size nvmeidentify-meta-size nvmeidentify-nsfeat
@@ -45,15 +51,15 @@
     nvmequal-has-boundary nvmequal-boundary-lbas nvmequal-nabo nvmequal-has-vwc nvmequal-evidence-class
     nvmequal-part-off-lbas nvmequal-part-lbas nvmequal-ns-lbas
     nvme-ver-supported-p nvme-decode-identify nvme-qualify-partition nvme-cmd-atomic-ok-p nvme-plan-erase-pass
-    ;; 4. PRP builder, Root 7 SQE builders & CQE decoder
-    NvmePrpPlan make-nvmeprpplan nvmeprpplan-p nvmeprpplan-prp1 nvmeprpplan-prp2 nvmeprpplan-list-pages
+    ;; 4. PRP builder, Root 7 plan-gated SQE builders & CQE decoder
+    NvmePrpPlan nvmeprpplan-p nvmeprpplan-prp1 nvmeprpplan-prp2 nvmeprpplan-list-pages
     nvmeprpplan-byte-len nvmeprpplan-dma-lo nvmeprpplan-dma-hi
-    nvme-build-prp nvme-build-sqe-rw nvme-build-sqe-rw-plan nvme-build-sqe-flush
+    nvme-build-prp nvme-build-sqe-rw-plan nvme-build-sqe-flush
     NvmeCqe make-nvmecqe nvmecqe-p nvmecqe-dw0 nvmecqe-sq-head nvmecqe-sq-id nvmecqe-cid nvmecqe-phase
     nvmecqe-status nvmecqe-ok-p nvme-decode-cqe
     ;; 5. Queue state, completion matching & retirement
     NvmeInflight make-nvmeinflight nvmeinflight-p nvmeinflight-cid nvmeinflight-op nvmeinflight-seq
-    nvmeinflight-blk-idx nvmeinflight-issued
+    nvmeinflight-blk-idx nvmeinflight-sq-slot nvmeinflight-issued
     NvmeQueueState make-nvmequeuestate nvmequeuestate-p nvmequeuestate-qid nvmequeuestate-depth
     nvmequeuestate-sq-tail nvmequeuestate-sq-head nvmequeuestate-cq-head nvmequeuestate-cq-phase
     nvmequeuestate-next-cid nvmequeuestate-inflight nvmequeuestate-inflight-count nvmequeuestate-quarantined
@@ -61,30 +67,33 @@
     nvmequeuestate-reset-rdy0 nvmequeuestate-iommu-barrier-done
     NvmeMatchRes make-nvmematchres nvmematchres-p nvmematchres-q nvmematchres-ok nvmematchres-quarantine-cause
     nvmematchres-matched nvmematchres-status
-    nvme-q-init nvme-q-alloc-cid nvme-q-submit nvme-q-match-cqe nvme-q-quarantine-in-reg
+    nvme-q-init nvme-q-alloc-cid nvme-q-submit nvme-q-match-cqe nvme-q-quarantine-in-reg nvme-q-handle-fault
     nvme-q-mark-workers-stopped nvme-q-mark-sq-deleted nvme-q-mark-cq-deleted
     nvme-q-mark-reset-rdy0 nvme-q-mark-iommu-barrier nvme-q-can-reuse-p
     ;; 6. Overwritable FsBackend mount, erase, flush & wipe protocol
     WR-INFLIGHT WR-OK WR-CLEAN-ERR WR-INDETERMINATE WR-LOST WR-RETIRED
-    ERASE-PH-ZERO-ISSUED ERASE-PH-ZERO-DURABLE ERASE-PH-FF-ISSUED ERASE-PH-FF-DURABLE
+    ERASE-PH-ZERO-ISSUED ERASE-PH-ZERO-DURABLE ERASE-PH-FF-ISSUED ERASE-PH-FF-DURABLE ERASE-PH-ABORTED
     NvmePendingWrite make-nvmependingwrite nvmependingwrite-p nvmependingwrite-seq nvmependingwrite-qid
     nvmependingwrite-first-blk nvmependingwrite-last-blk nvmependingwrite-attach-gen nvmependingwrite-status
-    nvmependingwrite-issued
+    nvmependingwrite-issued nvmependingwrite-fua nvmependingwrite-erase-blk nvmependingwrite-erase-seg
+    nvmependingwrite-erase-is-ff
     NvmeEraseTx make-nvmeerasetx nvmeerasetx-p nvmeerasetx-seq nvmeerasetx-blk-idx nvmeerasetx-phase
-    nvmeerasetx-total-segs nvmeerasetx-done-segs nvmeerasetx-durable-segs nvmeerasetx-any-started
+    nvmeerasetx-total-segs nvmeerasetx-sub-mask nvmeerasetx-done-mask nvmeerasetx-dur-mask
+    nvmeerasetx-max-wid nvmeerasetx-any-started
     NvmeFsState make-nvmefsstate nvmefsstate-p nvmefsstate-qual nvmefsstate-media-id nvmefsstate-attach-gen
     nvmefsstate-inc-lo nvmefsstate-inc-hi nvmefsstate-erase-seq nvmefsstate-mounted-ro nvmefsstate-mounted-rw
     nvmefsstate-held-mtok nvmefsstate-rw-gen nvmefsstate-gen-ended nvmefsstate-media-retains-erased
     nvmefsstate-write-seq nvmefsstate-pending nvmefsstate-erasing nvmefsstate-completed-erases
-    nvmefsstate-flush-pending nvmefsstate-flush-frontier nvmefsstate-flush-cid
+    nvmefsstate-ready-blks nvmefsstate-flush-pending nvmefsstate-flush-frontier nvmefsstate-flush-cid
+    nvmefsstate-flush-gen
     NvmeFsRes make-nvmefsres nvmefsres-p nvmefsres-state nvmefsres-out nvmefsres-val nvmefsres-wait
     nvme-fs-init nvme-fs-with-media-retains nvme-fs-attachment-gen nvme-fs-gen-live-p
     nvme-fs-open-ro nvme-fs-promote-rw nvme-fs-end-generation nvme-fs-reattach
-    nvme-fs-admit-write nvme-fs-mark-write-issued nvme-fs-complete-write nvme-fs-retire-queue-writes
-    nvme-fs-block-drained-p nvme-fs-begin-erase nvme-fs-erase-record-seg nvme-fs-erase-flush-done
-    nvme-fs-erase-zero-done nvme-fs-erase-ff-begin nvme-fs-complete-erase nvme-fs-erase-completed-p
+    nvme-fs-mark-blank-verified nvme-fs-admit-write nvme-fs-mark-write-issued nvme-fs-complete-write
+    nvme-fs-retire-queue-writes nvme-fs-block-drained-p nvme-fs-begin-erase nvme-fs-erase-submit-seg
+    nvme-fs-erase-ff-begin nvme-fs-complete-erase nvme-fs-erase-completed-p
     nvme-fs-wipe-physical-p nvme-fs-is-range-blank-p nvme-fs-write-key-block-lba
-    nvme-fs-flush-check nvme-fs-flush-submit nvme-fs-flush-complete)
+    nvme-fs-flush-submit nvme-fs-flush-complete)
 
   (import result :as res)
   (import os_dev_access :as acc)
@@ -180,13 +189,8 @@
 
   ;; Decode CAP from its two 32-bit halves (cap-lo at 0x00, cap-hi at 0x04).
   (def nvme-decode-cap ((cap-lo i64) (cap-hi i64)) -> NvmeCap
-    (make-nvmecap
-      (fxand cap-lo 65535)
-      (fxand (fxshr cap-lo 24) 255)
-      (fxand cap-hi 15)
-      (fxand (fxshr cap-hi 5) 255)
-      (fxand (fxshr cap-hi 16) 15)
-      (fxand (fxshr cap-hi 20) 15)))
+    (make-nvmecap (fxand cap-lo 65535) (fxand (fxshr cap-lo 24) 255) (fxand cap-hi 15)
+      (fxand (fxshr cap-hi 5) 255) (fxand (fxshr cap-hi 16) 15) (fxand (fxshr cap-hi 20) 15)))
 
   ;; Ready/reset timeout in microseconds: max(1, CAP.TO) * 500 ms (capped to WAIT-US-MAX).
   (def nvme-timeout-us ((cap NvmeCap)) -> i64
@@ -247,20 +251,13 @@
 
   ;; True iff cfg fields are well-formed and page-aligned.
   (def- init-cfg-ok-p ((c NvmeInitCfg)) -> bool
-    (and (in-range (nvmeinitcfg-win c) 0 5)
-         (in-range (nvmeinitcfg-admin-depth c) 2 4096)
-         (in-range (nvmeinitcfg-req-io-queues c) 1 64)
-         (in-range (nvmeinitcfg-req-io-depth c) 2 65536)
-         (fx= (fxand (nvmeinitcfg-asq-iova c) 4095) 0)
-         (fx= (fxand (nvmeinitcfg-acq-iova c) 4095) 0)
-         (fx= (fxand (nvmeinitcfg-io-cq-iova c) 4095) 0)
-         (fx= (fxand (nvmeinitcfg-io-sq-iova c) 4095) 0)
-         (fx= (fxand (nvmeinitcfg-id-ctrl-iova c) 4095) 0)
-         (fx= (fxand (nvmeinitcfg-id-ns-iova c) 4095) 0)
-         (fx> (nvmeinitcfg-asq-iova c) 0)
-         (fx> (nvmeinitcfg-acq-iova c) 0)
-         (fx> (nvmeinitcfg-id-ctrl-iova c) 0)
-         (fx> (nvmeinitcfg-id-ns-iova c) 0)))
+    (and (in-range (nvmeinitcfg-win c) 0 5) (in-range (nvmeinitcfg-admin-depth c) 2 4096)
+         (in-range (nvmeinitcfg-req-io-queues c) 1 64) (in-range (nvmeinitcfg-req-io-depth c) 2 65536)
+         (fx= (fxand (nvmeinitcfg-asq-iova c) 4095) 0) (fx= (fxand (nvmeinitcfg-acq-iova c) 4095) 0)
+         (fx= (fxand (nvmeinitcfg-io-cq-iova c) 4095) 0) (fx= (fxand (nvmeinitcfg-io-sq-iova c) 4095) 0)
+         (fx= (fxand (nvmeinitcfg-id-ctrl-iova c) 4095) 0) (fx= (fxand (nvmeinitcfg-id-ns-iova c) 4095) 0)
+         (fx> (nvmeinitcfg-asq-iova c) 0) (fx> (nvmeinitcfg-acq-iova c) 0)
+         (fx> (nvmeinitcfg-id-ctrl-iova c) 0) (fx> (nvmeinitcfg-id-ns-iova c) 0)))
 
   ;; Start state of the NVMe initialization transducer.
   ;; words layout: 0 win, 1 asq-lo, 2 asq-hi, 3 acq-lo, 4 acq-hi, 5 admin-depth, 6 req-io-q, 7 req-io-d,
@@ -326,19 +323,13 @@
            ((nvme-csts-rdy-p lo)
             (ht/drv-continue st (list (ht/MmioRd win (NVME-REG-CSTS) 4 5))))
            (t (let ((w1 (vec-set-copy w 12 0)))
-                (ht/drv-continue
-                  (ht/make-drvstate 3 w1 "")
+                (ht/drv-continue (ht/make-drvstate 3 w1 "")
                   (list (ht/MmioWr win (NVME-REG-AQA) 4 (at w 15) 0)
-                        (ht/MmioWr win (NVME-REG-ASQ) 4 (at w 1) 0)
-                        (ht/MmioWr win (fx+ (NVME-REG-ASQ) 4) 4 (at w 2) 0)
-                        (ht/MmioWr win (NVME-REG-ACQ) 4 (at w 3) 0)
-                        (ht/MmioWr win (fx+ (NVME-REG-ACQ) 4) 4 (at w 4) 0)
-                        (ht/Fence (ht/FENCE-FULL))
-                        (ht/MmioRd win (NVME-REG-AQA) 4 6)
-                        (ht/MmioRd win (NVME-REG-ASQ) 4 7)
-                        (ht/MmioRd win (fx+ (NVME-REG-ASQ) 4) 4 8)
-                        (ht/MmioRd win (NVME-REG-ACQ) 4 9)
-                        (ht/MmioRd win (fx+ (NVME-REG-ACQ) 4) 4 10)))))))
+                        (ht/MmioWr win (NVME-REG-ASQ) 4 (at w 1) 0) (ht/MmioWr win (fx+ (NVME-REG-ASQ) 4) 4 (at w 2) 0)
+                        (ht/MmioWr win (NVME-REG-ACQ) 4 (at w 3) 0) (ht/MmioWr win (fx+ (NVME-REG-ACQ) 4) 4 (at w 4) 0)
+                        (ht/Fence (ht/FENCE-FULL)) (ht/MmioRd win (NVME-REG-AQA) 4 6)
+                        (ht/MmioRd win (NVME-REG-ASQ) 4 7) (ht/MmioRd win (fx+ (NVME-REG-ASQ) 4) 4 8)
+                        (ht/MmioRd win (NVME-REG-ACQ) 4 9) (ht/MmioRd win (fx+ (NVME-REG-ACQ) 4) 4 10)))))))
         ((ht/EvTimeout _) (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_TIMEOUT" tmo)))
         ((ht/EvFault c) (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" c)))
         (_ (ht/drv-finish st (hc/hal-err 3 "ERR_STATE" 2))))))
@@ -393,12 +384,9 @@
          (match ev
            ((ht/EvStart)
             (let ((win (at w 0)))
-              (ht/drv-continue
-                (ht/make-drvstate 1 w "")
-                (list (ht/MmioRd win (NVME-REG-CAP) 4 1)
-                      (ht/MmioRd win (fx+ (NVME-REG-CAP) 4) 4 2)
-                      (ht/MmioRd win (NVME-REG-VS) 4 3)
-                      (ht/MmioRd win (NVME-REG-CSTS) 4 4)))))
+              (ht/drv-continue (ht/make-drvstate 1 w "")
+                (list (ht/MmioRd win (NVME-REG-CAP) 4 1) (ht/MmioRd win (fx+ (NVME-REG-CAP) 4) 4 2)
+                      (ht/MmioRd win (NVME-REG-VS) 4 3) (ht/MmioRd win (NVME-REG-CSTS) 4 4)))))
            (_ (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 0)))))
         ((fx= ph 1) (init-step-cap st ev))
         ((fx= ph 2) (init-step-wait-rdy0 st ev))
@@ -406,70 +394,49 @@
         ((fx= ph 4) (init-step-wait-rdy1 st ev))
         (t (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" ph))))))
 
+  ;; Shared step helper for planned shutdown (is-shn=t, tag 20) and class reset (is-shn=nil, tag 21).
+  (def- cc-csts-step ((st ht/DrvState) (ev ht/DevEvent) (cc-val i64) (rd-tg i64) (is-shn bool)) -> ht/DrvStep
+    (let* ((ph (ht/drvstate-phase st)) (w (ht/drvstate-words st)) (win (at w 0)) (tmo (at w 1)))
+      (cond
+        ((fx= ph 99) (ht/drv-finish st (hc/hal-err 1 "ERR_ARG" 0)))
+        ((fx= ph 0)
+         (match ev
+           ((ht/EvStart)
+            (ht/drv-continue (ht/make-drvstate 1 w "")
+              (list (ht/MmioWr win (NVME-REG-CC) 4 cc-val 0) (ht/Fence (ht/FENCE-WRITE))
+                    (ht/MmioRd win (NVME-REG-CSTS) 4 rd-tg) (ht/WaitEvent (ht/WAIT-POLL) tmo))))
+           (_ (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 0)))))
+        ((fx= ph 1)
+         (match ev
+           ((ht/EvRead tg lo _)
+            (cond
+              ((not (fx= tg rd-tg)) (ht/drv-continue st nil))
+              ((and is-shn (nvme-csts-cfs-p lo))
+               (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" (hc/CAUSE-DEVICE-FATAL))))
+              ((if is-shn (fx= (nvme-csts-shst lo) 2) (not (nvme-csts-rdy-p lo)))
+               (ht/drv-finish (ht/make-drvstate 2 w "") (hc/hal-ok (ht/DvNone) 0)))
+              (t (ht/drv-continue st (list (ht/MmioRd win (NVME-REG-CSTS) 4 rd-tg))))))
+           ((ht/EvTimeout _) (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_TIMEOUT" tmo)))
+           ((ht/EvFault c) (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" c)))
+           (_ (ht/drv-finish st (hc/hal-err 3 "ERR_STATE" 1)))))
+        (t (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" ph))))))
+
   ;; Start state of planned normal shutdown (CC.SHN = 01b, wait CSTS.SHST == 10b).
   (def nvme-shutdown-begin ((win i64) (timeout-us i64)) -> ht/DrvState
-    (let ((tmo (if (in-range timeout-us 1 (ht/WAIT-US-MAX)) timeout-us 500000)))
-      (ht/make-drvstate (if (in-range win 0 5) 0 99) (vec win tmo) "")))
+    (ht/make-drvstate (if (in-range win 0 5) 0 99)
+      (vec win (if (in-range timeout-us 1 (ht/WAIT-US-MAX)) timeout-us 500000)) ""))
 
   ;; Total step function of planned normal shutdown.
   (def nvme-shutdown-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
-    (let* ((ph (ht/drvstate-phase st)) (w (ht/drvstate-words st)) (win (at w 0)) (tmo (at w 1)))
-      (cond
-        ((fx= ph 99) (ht/drv-finish st (hc/hal-err 1 "ERR_ARG" 0)))
-        ((fx= ph 0)
-         (match ev
-           ((ht/EvStart)
-            (ht/drv-continue
-              (ht/make-drvstate 1 w "")
-              (list (ht/MmioWr win (NVME-REG-CC) 4 (nvme-cc-shn-normal) 0)
-                    (ht/Fence (ht/FENCE-WRITE))
-                    (ht/MmioRd win (NVME-REG-CSTS) 4 20)
-                    (ht/WaitEvent (ht/WAIT-POLL) tmo))))
-           (_ (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 0)))))
-        ((fx= ph 1)
-         (match ev
-           ((ht/EvRead tg lo _)
-            (cond
-              ((not (fx= tg 20)) (ht/drv-continue st nil))
-              ((nvme-csts-cfs-p lo) (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" (hc/CAUSE-DEVICE-FATAL))))
-              ((fx= (nvme-csts-shst lo) 2) (ht/drv-finish (ht/make-drvstate 2 w "") (hc/hal-ok (ht/DvNone) 0)))
-              (t (ht/drv-continue st (list (ht/MmioRd win (NVME-REG-CSTS) 4 20))))))
-           ((ht/EvTimeout _) (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_TIMEOUT" tmo)))
-           ((ht/EvFault c) (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" c)))
-           (_ (ht/drv-finish st (hc/hal-err 3 "ERR_STATE" 1)))))
-        (t (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" ph))))))
+    (cc-csts-step st ev (nvme-cc-shn-normal) 20 t))
 
   ;; Start state of controller class reset (CC.EN = 0, wait CSTS.RDY == 0).
   (def nvme-reset-begin ((win i64) (timeout-us i64)) -> ht/DrvState
-    (let ((tmo (if (in-range timeout-us 1 (ht/WAIT-US-MAX)) timeout-us 500000)))
-      (ht/make-drvstate (if (in-range win 0 5) 0 99) (vec win tmo) "")))
+    (nvme-shutdown-begin win timeout-us))
 
   ;; Total step function of controller class reset.
   (def nvme-reset-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
-    (let* ((ph (ht/drvstate-phase st)) (w (ht/drvstate-words st)) (win (at w 0)) (tmo (at w 1)))
-      (cond
-        ((fx= ph 99) (ht/drv-finish st (hc/hal-err 1 "ERR_ARG" 0)))
-        ((fx= ph 0)
-         (match ev
-           ((ht/EvStart)
-            (ht/drv-continue
-              (ht/make-drvstate 1 w "")
-              (list (ht/MmioWr win (NVME-REG-CC) 4 0 0)
-                    (ht/Fence (ht/FENCE-WRITE))
-                    (ht/MmioRd win (NVME-REG-CSTS) 4 21)
-                    (ht/WaitEvent (ht/WAIT-POLL) tmo))))
-           (_ (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 0)))))
-        ((fx= ph 1)
-         (match ev
-           ((ht/EvRead tg lo _)
-            (cond
-              ((not (fx= tg 21)) (ht/drv-continue st nil))
-              ((not (nvme-csts-rdy-p lo)) (ht/drv-finish (ht/make-drvstate 2 w "") (hc/hal-ok (ht/DvNone) 0)))
-              (t (ht/drv-continue st (list (ht/MmioRd win (NVME-REG-CSTS) 4 21))))))
-           ((ht/EvTimeout _) (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_TIMEOUT" tmo)))
-           ((ht/EvFault c) (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" c)))
-           (_ (ht/drv-finish st (hc/hal-err 3 "ERR_STATE" 1)))))
-        (t (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" ph))))))
+    (cc-csts-step st ev 0 21 nil))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Identify Decoding & Erase-Evidence Qualification (Section 7.4)
@@ -518,7 +485,7 @@
              (flbas (byte ns-buf 26))
              (dps (byte ns-buf 29))
              (max-nlbaf (if (fx= ver (NVME-VER-2-0)) 63 15))
-             (flbas-idx (if (fx= ver (NVME-VER-2-0))
+             (flbas-idx (if (and (fx= ver (NVME-VER-2-0)) (fx> nlbaf 15))
                           (fxor (fxand flbas 15) (fxshr (fxand flbas 96) 1))
                           (fxand flbas 15)))
              (flbas-ok (and (fx<= nlbaf max-nlbaf) (fx<= flbas-idx nlbaf)))
@@ -602,7 +569,10 @@
                   (fx= signed-evidence (NVME-EVIDENCE-ATOMIC-UNIT))))
          (qual-refuse "ERR_KIND" id part-off-lbas part-lbas))
         (t
-         (let* ((atomic-lbas (fx+ (if ns-def (nvmeidentify-nawupf id) (nvmeidentify-awupf id)) 1))
+         (let* ((raw-awupf (if (and ns-def (fx> (nvmeidentify-nawupf id) 0))
+                             (nvmeidentify-nawupf id)
+                             (nvmeidentify-awupf id)))
+                (atomic-lbas (fx+ raw-awupf 1))
                 (max-xfer (compute-max-xfer-lbas mdts lba-sz))
                 (atomic-ok (and (fx>= atomic-lbas eb-lbas)
                                 (fx>= max-xfer eb-lbas)
@@ -710,65 +680,51 @@
 
   ;; Encode a 32-bit unsigned integer as a 4-byte little-endian string.
   (def- enc-u32 ((v i64)) -> str
-    (strbuf-to-str
-      (strbuf-push-byte!
-        (strbuf-push-byte!
-          (strbuf-push-byte!
-            (strbuf-push-byte! (strbuf-new 4) (fxand v 255))
-            (fxand (fxshr v 8) 255))
-          (fxand (fxshr v 16) 255))
-        (fxand (fxshr v 24) 255))))
+    (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
+      (strbuf-push-byte! (strbuf-new 4) (fxand v 255)) (fxand (fxshr v 8) 255))
+      (fxand (fxshr v 16) 255)) (fxand (fxshr v 24) 255))))
 
   ;; Encode a 64-bit unsigned integer (52-bit exact) as an 8-byte little-endian string.
   (def- enc-u64 ((v i64)) -> str
     (cat (enc-u32 (u32-lo v)) (enc-u32 (u32-hi v))))
+
+  ;; Encode a 64-byte Admin SQE from op, cid, nsid, prp1, dw10 and dw11.
+  (def- enc-adm-sqe ((op i64) (cid i64) (nsid i64) (prp1 i64) (dw10 i64) (dw11 i64)) -> str
+    (let ((z4 (enc-u32 0)))
+      (cat (enc-u32 (fxor op (fxshl cid 16))) (enc-u32 nsid) z4 z4 z4 z4
+           (enc-u64 prp1) (enc-u64 0) (enc-u32 dw10) (enc-u32 dw11) z4 z4 z4 z4)))
 
   ;; Build a 64-byte Admin Identify (0x06) SQE (cns = 1 Controller, 0 Namespace) with page-aligned prp1.
   (def nvme-build-adm-identify ((cid i64) (cns i64) (nsid i64) (prp1 i64)) -> (res/Result str str)
     (if (or (not (in-range cid 0 65535)) (not (or (fx= cns 0) (fx= cns 1)))
             (fx<= prp1 0) (not (fx= (fxand prp1 4095) 0)))
       (res/Err "ERR_ARG")
-      (let ((dw0 (fxor (NVME-ADM-IDENTIFY) (fxshl cid 16))) (z4 (enc-u32 0)))
-        (res/Ok (cat (enc-u32 dw0) (enc-u32 nsid) z4 z4 z4 z4
-                     (enc-u64 prp1) (enc-u64 0) (enc-u32 cns) z4 z4 z4 z4 z4)))))
+      (res/Ok (enc-adm-sqe (NVME-ADM-IDENTIFY) cid nsid prp1 cns 0))))
 
   ;; Build a 64-byte Admin Set Features (0x09, FID 0x07 Number of Queues) SQE.
   (def nvme-build-adm-set-features-nq ((cid i64) (nsq i64) (ncq i64)) -> (res/Result str str)
     (if (or (not (in-range cid 0 65535)) (not (in-range nsq 1 64)) (not (in-range ncq 1 64)))
       (res/Err "ERR_ARG")
-      (let ((dw0 (fxor (NVME-ADM-SET-FEATURES) (fxshl cid 16)))
-            (dw11 (fxor (fx- nsq 1) (fxshl (fx- ncq 1) 16)))
-            (z4 (enc-u32 0)))
-        (res/Ok (cat (enc-u32 dw0) z4 z4 z4 z4 z4 (enc-u64 0) (enc-u64 0)
-                     (enc-u32 7) (enc-u32 dw11) z4 z4 z4 z4)))))
+      (res/Ok (enc-adm-sqe (NVME-ADM-SET-FEATURES) cid 0 0 7 (fxor (fx- nsq 1) (fxshl (fx- ncq 1) 16))))))
 
   ;; Build a 64-byte Admin Create I/O Completion Queue (0x05, PC=1) SQE.
   (def nvme-build-adm-create-cq ((cid i64) (qid i64) (qsize i64) (prp1 i64)) -> (res/Result str str)
     (if (or (not (in-range cid 0 65535)) (not (in-range qid 1 64)) (not (in-range qsize 2 65536))
             (fx<= prp1 0) (not (fx= (fxand prp1 4095) 0)))
       (res/Err "ERR_ARG")
-      (let ((dw0 (fxor (NVME-ADM-CREATE-CQ) (fxshl cid 16)))
-            (dw10 (fxor qid (fxshl (fx- qsize 1) 16)))
-            (z4 (enc-u32 0)))
-        (res/Ok (cat (enc-u32 dw0) z4 z4 z4 z4 z4 (enc-u64 prp1) (enc-u64 0)
-                     (enc-u32 dw10) (enc-u32 1) z4 z4 z4 z4)))))
+      (res/Ok (enc-adm-sqe (NVME-ADM-CREATE-CQ) cid 0 prp1 (fxor qid (fxshl (fx- qsize 1) 16)) 1))))
 
   ;; Build a 64-byte Admin Create I/O Submission Queue (0x01, PC=1) SQE.
   (def nvme-build-adm-create-sq ((cid i64) (qid i64) (qsize i64) (cqid i64) (prp1 i64)) -> (res/Result str str)
     (if (or (not (in-range cid 0 65535)) (not (in-range qid 1 64)) (not (in-range cqid 1 64))
             (not (in-range qsize 2 65536)) (fx<= prp1 0) (not (fx= (fxand prp1 4095) 0)))
       (res/Err "ERR_ARG")
-      (let ((dw0 (fxor (NVME-ADM-CREATE-SQ) (fxshl cid 16)))
-            (dw10 (fxor qid (fxshl (fx- qsize 1) 16)))
-            (dw11 (fxor 1 (fxshl cqid 16)))
-            (z4 (enc-u32 0)))
-        (res/Ok (cat (enc-u32 dw0) z4 z4 z4 z4 z4 (enc-u64 prp1) (enc-u64 0)
-                     (enc-u32 dw10) (enc-u32 dw11) z4 z4 z4 z4)))))
+      (res/Ok (enc-adm-sqe (NVME-ADM-CREATE-SQ) cid 0 prp1 (fxor qid (fxshl (fx- qsize 1) 16))
+                (fxor 1 (fxshl cqid 16))))))
 
-  ;; Build a 64-byte NVMe READ (0x02) or WRITE (0x01) SQE, ALWAYS gated by Root 7 (os-dev-blk-range-ok)
-  ;; with count = NLB + 1, MDTS (max-xfer-lbas) and PRP alignment. Matches Appendix C.5 byte-for-byte.
-  (def nvme-build-sqe-rw ((opcode i64) (cid i64) (nsid i64) (prp1 i64) (prp2 i64) (slba i64) (count i64)
-                          (fua bool) (cap-lo i64) (cap-hi i64) (ns-lbas i64) (max-xfer-lbas i64))
+  ;; Internal builder for a 64-byte NVMe READ (0x02) or WRITE (0x01) SQE, gated by Root 7 and MDTS.
+  (def- nvme-build-sqe-rw ((opcode i64) (cid i64) (nsid i64) (prp1 i64) (prp2 i64) (slba i64) (count i64)
+                           (fua bool) (cap-lo i64) (cap-hi i64) (ns-lbas i64) (max-xfer-lbas i64))
       -> (res/Result str str)
     (cond
       ((not (or (fx= opcode (NVME-IO-READ)) (fx= opcode (NVME-IO-WRITE)))) (res/Err "ERR_ARG"))
@@ -787,15 +743,43 @@
                       (enc-u64 prp1) (enc-u64 prp2) (enc-u64 slba)
                       (enc-u32 dw12) z4 z4 z4))))))
 
+  ;; Validate every PRP list page entry is 4 KiB aligned, inside [dlo, dhi), distinct from p1-pg/p2 and unique.
+  (def- prp-list-ok-p ((ps (list i64)) (dlo i64) (dhi i64) (p1-pg i64) (p2 i64) (seen (map i64 bool))) -> bool
+    (if (null ps) t
+      (let ((pg (car ps)))
+        (if (or (not (fx= (fxand pg 4095) 0)) (fx< pg dlo) (fx> 4096 (fx- dhi pg))
+                (fx= pg p1-pg) (fx= pg p2) (has seen pg))
+          nil
+          (prp-list-ok-p (cdr ps) dlo dhi p1-pg p2 (put seen pg t))))))
+
+  ;; Defense-in-depth validation of an NvmePrpPlan against its DMA window, page alignment and non-overlap.
+  (def- prp-plan-ok-p ((p NvmePrpPlan)) -> bool
+    (let* ((p1 (nvmeprpplan-prp1 p)) (p2 (nvmeprpplan-prp2 p)) (ps (nvmeprpplan-list-pages p))
+           (bl (nvmeprpplan-byte-len p)) (dlo (nvmeprpplan-dma-lo p)) (dhi (nvmeprpplan-dma-hi p))
+           (pg-off (fxand p1 4095)) (p1-pg (fx- p1 pg-off)) (first-rem (fx- 4096 pg-off)))
+      (and (fx> bl 0) (fx>= dlo 0) (fx< dlo dhi) (fx= (fxand p1 3) 0)
+           (fx>= p1 dlo) (fx<= bl (fx- dhi p1))
+           (cond
+             ((fx<= bl first-rem) (and (fx= p2 0) (null ps)))
+             ((fx<= bl (fx+ first-rem 4096))
+              (and (fx= (fxand p2 4095) 0) (fx>= p2 dlo) (fx<= 4096 (fx- dhi p2))
+                   (not (fx= p2 p1-pg)) (null ps)))
+             (t (let* ((rem-pgs (fx/ (fx+ (fx- bl first-rem) 4095) 4096))
+                       (ovlp (not (or (fx<= (fx+ p2 4096) p1) (fx>= p2 (fx+ p1 bl))))))
+                  (and (fx<= rem-pgs (NVME-MAX-PRP-LIST)) (fx= (fxand p2 4095) 0)
+                       (fx>= p2 dlo) (fx<= 4096 (fx- dhi p2)) (not ovlp)
+                       (fx= (length ps) rem-pgs) (prp-list-ok-p ps dlo dhi p1-pg p2 (map)))))))))
+
   ;; Build a 64-byte READ/WRITE SQE from a validated NvmePrpPlan and NvmeQual, enforcing exact byte-length
-  ;; match against count * lba-size, MDTS (max-xfer-lbas), and Root 7 partition confinement.
+  ;; match against count * lba-size, DMA window/PRP non-overlap, MDTS (max-xfer-lbas), and Root 7 confinement.
   (def nvme-build-sqe-rw-plan ((opcode i64) (cid i64) (nsid i64) (q NvmeQual) (plan NvmePrpPlan)
                                (slba i64) (count i64) (fua bool)) -> (res/Result str str)
     (let* ((cap-lo (nvmequal-part-off-lbas q))
            (cap-hi (fx+ cap-lo (nvmequal-part-lbas q)))
            (need-bytes (fx* count (nvmequal-lba-size q))))
       (cond
-        ((or (fx<= count 0) (not (fx= need-bytes (nvmeprpplan-byte-len plan)))) (res/Err "ERR_ARG"))
+        ((or (fx<= count 0) (not (fx= need-bytes (nvmeprpplan-byte-len plan))) (not (prp-plan-ok-p plan)))
+         (res/Err "ERR_ARG"))
         (t (nvme-build-sqe-rw opcode cid nsid (nvmeprpplan-prp1 plan) (nvmeprpplan-prp2 plan)
              slba count fua cap-lo cap-hi (nvmequal-ns-lbas q) (nvmequal-max-xfer-lbas q))))))
 
@@ -828,8 +812,8 @@
   ;; 5. Queue State, Completion Matching & Retirement (Section 7.4)
   ;; ---------------------------------------------------------------------------
 
-  ;; One in-flight NVMe command tracked by CID.
-  (struct NvmeInflight (cid i64) (op i64) (seq i64) (blk-idx i64) (issued bool))
+  ;; One in-flight NVMe command tracked by CID and its posted SQ slot index.
+  (struct NvmeInflight (cid i64) (op i64) (seq i64) (blk-idx i64) (sq-slot i64) (issued bool))
 
   ;; NVMe I/O or Admin queue state enforcing depth-1 capacity, CID non-reuse, completion matching,
   ;; quarantine latch and strict retirement barrier ordering.
@@ -852,17 +836,30 @@
   (def- circ-dist ((a i64) (b i64) (depth i64)) -> i64
     (fxmod (fx+ (fx- b a) depth) depth))
 
+  ;; Effective SQ occupancy: max of in-flight count and circular ring distance (prevents tail wrapping onto head).
+  (def- q-occupancy ((q NvmeQueueState)) -> i64
+    (let ((c (nvmequeuestate-inflight-count q))
+          (d (circ-dist (nvmequeuestate-sq-head q) (nvmequeuestate-sq-tail q) (nvmequeuestate-depth q))))
+      (if (fx> d c) d c)))
+
   ;; True iff new-h lies in the circular [old-h, tail] window of a ring of size depth.
   (def- sq-head-in-window-p ((old-h i64) (tail i64) (new-h i64) (depth i64)) -> bool
     (and (fx>= new-h 0) (fx< new-h depth)
          (fx<= (circ-dist old-h new-h depth) (circ-dist old-h tail depth))))
 
-  ;; Find the next unused CID in [1, depth] not currently in flight (-1 if quarantined or at depth - 1).
+  ;; True iff new-h establishes that SQ entry slot has been consumed (either already past old-h or new-h > slot).
+  (def- sq-slot-consumed-p ((old-h i64) (tail i64) (new-h i64) (slot i64) (depth i64)) -> bool
+    (let ((d-win (circ-dist old-h tail depth))
+          (d-slot (circ-dist old-h slot depth))
+          (d-new (circ-dist old-h new-h depth)))
+      (if (fx>= d-slot d-win) t (fx> d-new d-slot))))
+
+  ;; Find the next unused CID in [1, depth] not currently in flight (-1 if quarantined or SQ ring full).
   (def nvme-q-alloc-cid ((q NvmeQueueState)) -> i64
     (let ((d (nvmequeuestate-depth q)))
       (if (or (nvmequeuestate-quarantined q)
               (nvmequeuestate-workers-stopped q)
-              (fx>= (nvmequeuestate-inflight-count q) (fx- d 1)))
+              (fx>= (q-occupancy q) (fx- d 1)))
         -1
         (alloc-cid-loop (nvmequeuestate-inflight q) (nvmequeuestate-next-cid q) d 0))))
 
@@ -873,36 +870,41 @@
         (if (not (has inf c)) c
           (alloc-cid-loop inf (if (fx>= c depth) 1 (fx+ c 1)) depth (fx+ tried 1))))))
 
-  ;; Record a submitted command under cid (enforces depth - 1 circular SQ cap, quarantine latch & CID non-reuse).
+  ;; Record a submitted command under cid (enforces depth - 1 circular SQ ring distance, quarantine & CID non-reuse).
   (def nvme-q-submit ((q NvmeQueueState) (cid i64) (op i64) (seq i64) (blk-idx i64))
       -> (res/Result NvmeQueueState str)
     (let ((inf (nvmequeuestate-inflight q)) (depth (nvmequeuestate-depth q))
-          (cnt (nvmequeuestate-inflight-count q)))
+          (cnt (nvmequeuestate-inflight-count q)) (cur-tail (nvmequeuestate-sq-tail q)))
       (cond
         ((or (nvmequeuestate-quarantined q) (nvmequeuestate-workers-stopped q)
              (nvmequeuestate-sq-deleted q) (nvmequeuestate-reset-rdy0 q))
          (res/Err "ERR_STATE"))
-        ((fx>= cnt (fx- depth 1)) (res/Err "ERR_LIMIT"))
+        ((fx>= (q-occupancy q) (fx- depth 1)) (res/Err "ERR_LIMIT"))
         ((or (fx<= cid 0) (fx> cid depth) (has inf cid)) (res/Err "ERR_STATE"))
         (t
-         (let* ((ntail (fxmod (fx+ (nvmequeuestate-sq-tail q) 1) depth))
+         (let* ((ntail (fxmod (fx+ cur-tail 1) depth))
                 (ncid (if (fx>= cid depth) 1 (fx+ cid 1)))
-                (inf2 (put inf cid (make-nvmeinflight cid op seq blk-idx t))))
+                (inf2 (put inf cid (make-nvmeinflight cid op seq blk-idx cur-tail t))))
            (res/Ok (make-nvmequeuestate
                      (nvmequeuestate-qid q) depth ntail (nvmequeuestate-sq-head q)
                      (nvmequeuestate-cq-head q) (nvmequeuestate-cq-phase q) ncid inf2 (fx+ cnt 1)
                      nil nil nil nil nil nil)))))))
 
+  ;; Rebuild q with updated quarantine and retirement flags.
+  (def- q-with-flags ((q NvmeQueueState) (quar bool) (ws bool) (sqd bool) (cqd bool) (rdy0 bool) (ib bool))
+      -> NvmeQueueState
+    (make-nvmequeuestate (nvmequeuestate-qid q) (nvmequeuestate-depth q) (nvmequeuestate-sq-tail q)
+      (nvmequeuestate-sq-head q) (nvmequeuestate-cq-head q) (nvmequeuestate-cq-phase q)
+      (nvmequeuestate-next-cid q) (nvmequeuestate-inflight q) (nvmequeuestate-inflight-count q)
+      quar ws sqd cqd rdy0 ib))
+
   ;; Rebuild q with quarantined flag set to quar.
   (def- q-with-quarantine ((q NvmeQueueState) (quar bool)) -> NvmeQueueState
-    (make-nvmequeuestate (nvmequeuestate-qid q) (nvmequeuestate-depth q) (nvmequeuestate-sq-tail q)
-      (nvmequeuestate-sq-head q) (nvmequeuestate-cq-head q) (nvmequeuestate-cq-phase q) (nvmequeuestate-next-cid q)
-      (nvmequeuestate-inflight q) (nvmequeuestate-inflight-count q) quar
-      (nvmequeuestate-workers-stopped q) (nvmequeuestate-sq-deleted q) (nvmequeuestate-cq-deleted q)
-      (nvmequeuestate-reset-rdy0 q) (nvmequeuestate-iommu-barrier-done q)))
+    (q-with-flags q quar (nvmequeuestate-workers-stopped q) (nvmequeuestate-sq-deleted q)
+      (nvmequeuestate-cq-deleted q) (nvmequeuestate-reset-rdy0 q) (nvmequeuestate-iommu-barrier-done q)))
 
-  ;; Match a decoded CQE against queue q: checks phase tag, SQ ID, SQ head within [sq-head, sq-tail] window
-  ;; and in-flight CID. Any mismatch latches q quarantined and signals CAUSE-UNMATCHED-COMPLETION.
+  ;; Match a decoded CQE against queue q: checks phase tag, SQ ID, SQ head within [sq-head, sq-tail] window,
+  ;; in-flight CID, and that SQHD establishes consumption of the named SQ entry. Mismatches latch quarantine.
   (def nvme-q-match-cqe ((q NvmeQueueState) (cqe NvmeCqe)) -> NvmeMatchRes
     (let ((depth (nvmequeuestate-depth q)) (inf (nvmequeuestate-inflight q)))
       (cond
@@ -911,7 +913,9 @@
         ((or (not (fx= (nvmecqe-sq-id cqe) (nvmequeuestate-qid q)))
              (not (sq-head-in-window-p (nvmequeuestate-sq-head q) (nvmequeuestate-sq-tail q)
                     (nvmecqe-sq-head cqe) depth))
-             (not (has inf (nvmecqe-cid cqe))))
+             (not (has inf (nvmecqe-cid cqe)))
+             (not (sq-slot-consumed-p (nvmequeuestate-sq-head q) (nvmequeuestate-sq-tail q)
+                    (nvmecqe-sq-head cqe) (nvmeinflight-sq-slot (get inf (nvmecqe-cid cqe))) depth)))
          (make-nvmematchres (q-with-quarantine q t) nil (hc/CAUSE-UNMATCHED-COMPLETION)
            (res/None) (nvmecqe-status cqe)))
         (t
@@ -936,39 +940,119 @@
       -> (pair NvmeQueueState hc/HalRes)
     (cons (q-with-quarantine q t) (hc/hal-enter-quarantine reg group-id owner cause)))
 
+  ;; Handle a CSTS.CFS or completion-timeout fault on queue q: automatically latches q quarantined and enters
+  ;; HalReg quarantine with CAUSE-DEVICE-FATAL (CFS) or CAUSE-WATCHDOG-MISS (timeout), closing admission.
+  (def nvme-q-handle-fault ((q NvmeQueueState) (reg hc/HalReg) (group-id i64) (owner i64)
+                            (is-cfs bool) (is-timeout bool)) -> (pair NvmeQueueState hc/HalRes)
+    (cond
+      (is-cfs (nvme-q-quarantine-in-reg q reg group-id owner (hc/CAUSE-DEVICE-FATAL)))
+      (is-timeout (nvme-q-quarantine-in-reg q reg group-id owner (hc/CAUSE-WATCHDOG-MISS)))
+      (t (cons q (hc/make-halres reg t "" nil)))))
+
+  ;; Checked Admin SQ/CQ ring bring-up state enforcing CAP.MQES, negotiated queue limits & CQ-before-SQ order.
+  (struct NvmeAdminState
+    (aq NvmeQueueState) (max-q-depth i64) (neg-io-queues i64)
+    (id-ctrl-done bool) (id-ns-done bool) (nq-done bool)
+    (created-cqs (map i64 i64)) (created-sqs (map i64 i64)))
+
+  ;; Result of submitting or completing one checked Admin command.
+  (struct NvmeAdminRes
+    (adm NvmeAdminState) (ok bool) (code str) (sqe str) (cid i64) (sq-tail i64) (cq-phase i64))
+
+  ;; Create a checked Admin ring bring-up state for admin-depth and decoded CAP.
+  (def nvme-admin-init ((admin-depth i64) (cap NvmeCap)) -> NvmeAdminState
+    (make-nvmeadminstate (nvme-q-init 0 admin-depth) (fx+ (nvmecap-mqes cap) 1) 0 nil nil nil (map) (map)))
+
+  ;; Helper returning a failed NvmeAdminRes.
+  (def- adm-fail ((adm NvmeAdminState) (code str)) -> NvmeAdminRes
+    (make-nvmeadminres adm nil code "" 0 0 0))
+
+  ;; Submit one checked Admin command (Identify 6, Set Features NQ 9, Create CQ 5, Create SQ 1) through the
+  ;; bounded Admin SQ ring. Enforces CAP.MQES, negotiated queue limits, CQ-before-SQ ordering & ring capacity.
+  (def nvme-admin-submit ((adm NvmeAdminState) (op i64) (a i64) (b i64) (c i64) (d i64)) -> NvmeAdminRes
+    (let* ((aq (nvmeadminstate-aq adm)) (cid (nvme-q-alloc-cid aq)) (mq (nvmeadminstate-max-q-depth adm))
+           (nq (nvmeadminstate-neg-io-queues adm)))
+      (if (fx< cid 0) (adm-fail adm (if (nvmequeuestate-quarantined aq) "ERR_STATE" "ERR_LIMIT"))
+        (let ((sqe-res
+                (cond
+                  ((fx= op (NVME-ADM-IDENTIFY)) (nvme-build-adm-identify cid a b c))
+                  ((fx= op (NVME-ADM-SET-FEATURES))
+                   (if (and (nvmeadminstate-id-ctrl-done adm) (nvmeadminstate-id-ns-done adm))
+                     (nvme-build-adm-set-features-nq cid a b) (res/Err "ERR_STATE")))
+                  ((fx= op (NVME-ADM-CREATE-CQ))
+                   (cond ((or (not (nvmeadminstate-nq-done adm)) (not (in-range a 1 nq))
+                              (has (nvmeadminstate-created-cqs adm) a)) (res/Err "ERR_STATE"))
+                         ((not (in-range b 2 mq)) (res/Err "ERR_LIMIT"))
+                         (t (nvme-build-adm-create-cq cid a b c))))
+                  ((fx= op (NVME-ADM-CREATE-SQ))
+                   (cond ((or (not (nvmeadminstate-nq-done adm)) (not (has (nvmeadminstate-created-cqs adm) c))
+                              (not (in-range a 1 nq)) (has (nvmeadminstate-created-sqs adm) a)) (res/Err "ERR_STATE"))
+                         ((not (in-range b 2 mq)) (res/Err "ERR_LIMIT"))
+                         (t (nvme-build-adm-create-sq cid a b c d))))
+                  (t (res/Err "ERR_ARG")))))
+          (match sqe-res
+            ((res/Err e) (adm-fail adm e))
+            ((res/Ok sqe)
+             (match (nvme-q-submit aq cid op a (if (fx= op (NVME-ADM-CREATE-SQ)) c b))
+               ((res/Err e) (adm-fail adm e))
+               ((res/Ok aq2)
+                (make-nvmeadminres
+                  (make-nvmeadminstate aq2 mq nq (nvmeadminstate-id-ctrl-done adm) (nvmeadminstate-id-ns-done adm)
+                    (nvmeadminstate-nq-done adm) (nvmeadminstate-created-cqs adm) (nvmeadminstate-created-sqs adm))
+                  t "" sqe cid (nvmequeuestate-sq-tail aq2) (nvmequeuestate-cq-phase aq2))))))))))
+
+  ;; Match a 16-byte Admin CQE against the Admin ring and advance bring-up milestones on success.
+  (def nvme-admin-match-cqe ((adm NvmeAdminState) (raw-cqe str)) -> NvmeAdminRes
+    (match (nvme-decode-cqe raw-cqe)
+      ((res/Err e) (adm-fail adm e))
+      ((res/Ok cqe)
+       (let* ((mr (nvme-q-match-cqe (nvmeadminstate-aq adm) cqe))
+              (aq2 (nvmematchres-q mr))
+              (mq (nvmeadminstate-max-q-depth adm)) (nq (nvmeadminstate-neg-io-queues adm))
+              (ic (nvmeadminstate-id-ctrl-done adm)) (in (nvmeadminstate-id-ns-done adm))
+              (nd (nvmeadminstate-nq-done adm))
+              (cqs (nvmeadminstate-created-cqs adm)) (sqs (nvmeadminstate-created-sqs adm)))
+         (if (or (not (nvmematchres-ok mr)) (not (nvmecqe-ok-p cqe)))
+           (adm-fail (make-nvmeadminstate aq2 mq nq ic in nd cqs sqs) "ERR_DEV_FAULT")
+           (match (nvmematchres-matched mr)
+             ((res/None) (adm-fail (make-nvmeadminstate aq2 mq nq ic in nd cqs sqs) "ERR_STATE"))
+             ((res/Some ent)
+              (let* ((op (nvmeinflight-op ent)) (a (nvmeinflight-seq ent)) (b (nvmeinflight-blk-idx ent))
+                     (dw0 (nvmecqe-dw0 cqe))
+                     (n-sq (fx+ (fxand dw0 65535) 1)) (n-cq (fx+ (fxand (fxshr dw0 16) 65535) 1))
+                     (neg (if (fx< n-sq n-cq) n-sq n-cq))
+                     (ic2 (or ic (and (fx= op (NVME-ADM-IDENTIFY)) (fx= a 1))))
+                     (in2 (or in (and (fx= op (NVME-ADM-IDENTIFY)) (fx= a 0))))
+                     (nd2 (or nd (fx= op (NVME-ADM-SET-FEATURES))))
+                     (nq2 (if (fx= op (NVME-ADM-SET-FEATURES)) neg nq))
+                     (cqs2 (if (fx= op (NVME-ADM-CREATE-CQ)) (put cqs a b) cqs))
+                     (sqs2 (if (fx= op (NVME-ADM-CREATE-SQ)) (put sqs a b) sqs))
+                     (adm2 (make-nvmeadminstate aq2 mq nq2 ic2 in2 nd2 cqs2 sqs2)))
+                (make-nvmeadminres adm2 t "" "" (nvmecqe-cid cqe)
+                  (nvmequeuestate-sq-tail aq2) (nvmequeuestate-cq-phase aq2))))))))))
+
   ;; Mark all software workers on queue q stopped (step 1 of strict retirement order).
   (def nvme-q-mark-workers-stopped ((q NvmeQueueState)) -> NvmeQueueState
-    (make-nvmequeuestate (nvmequeuestate-qid q) (nvmequeuestate-depth q) (nvmequeuestate-sq-tail q)
-      (nvmequeuestate-sq-head q) (nvmequeuestate-cq-head q) (nvmequeuestate-cq-phase q) (nvmequeuestate-next-cid q)
-      (nvmequeuestate-inflight q) (nvmequeuestate-inflight-count q) (nvmequeuestate-quarantined q)
-      t (nvmequeuestate-sq-deleted q) (nvmequeuestate-cq-deleted q)
-      (nvmequeuestate-reset-rdy0 q) (nvmequeuestate-iommu-barrier-done q)))
+    (q-with-flags q (nvmequeuestate-quarantined q) t (nvmequeuestate-sq-deleted q)
+      (nvmequeuestate-cq-deleted q) (nvmequeuestate-reset-rdy0 q) (nvmequeuestate-iommu-barrier-done q)))
 
   ;; Mark Delete I/O SQ completed on queue q (requires workers-stopped first).
   (def nvme-q-mark-sq-deleted ((q NvmeQueueState)) -> NvmeQueueState
     (if (not (nvmequeuestate-workers-stopped q)) q
-      (make-nvmequeuestate (nvmequeuestate-qid q) (nvmequeuestate-depth q) (nvmequeuestate-sq-tail q)
-        (nvmequeuestate-sq-head q) (nvmequeuestate-cq-head q) (nvmequeuestate-cq-phase q) (nvmequeuestate-next-cid q)
-        (nvmequeuestate-inflight q) (nvmequeuestate-inflight-count q) (nvmequeuestate-quarantined q)
-        t t (nvmequeuestate-cq-deleted q)
+      (q-with-flags q (nvmequeuestate-quarantined q) t t (nvmequeuestate-cq-deleted q)
         (nvmequeuestate-reset-rdy0 q) (nvmequeuestate-iommu-barrier-done q))))
 
   ;; Mark Delete I/O CQ completed on queue q (requires workers-stopped and sq-deleted first).
   (def nvme-q-mark-cq-deleted ((q NvmeQueueState)) -> NvmeQueueState
     (if (or (not (nvmequeuestate-workers-stopped q)) (not (nvmequeuestate-sq-deleted q))) q
-      (make-nvmequeuestate (nvmequeuestate-qid q) (nvmequeuestate-depth q) (nvmequeuestate-sq-tail q)
-        (nvmequeuestate-sq-head q) (nvmequeuestate-cq-head q) (nvmequeuestate-cq-phase q) (nvmequeuestate-next-cid q)
-        (nvmequeuestate-inflight q) (nvmequeuestate-inflight-count q) (nvmequeuestate-quarantined q)
-        t t t (nvmequeuestate-reset-rdy0 q) (nvmequeuestate-iommu-barrier-done q))))
+      (q-with-flags q (nvmequeuestate-quarantined q) t t t (nvmequeuestate-reset-rdy0 q)
+        (nvmequeuestate-iommu-barrier-done q))))
 
   ;; Mark controller reset reached CSTS.RDY == 0 (requires workers-stopped first).
   (def nvme-q-mark-reset-rdy0 ((q NvmeQueueState)) -> NvmeQueueState
     (if (not (nvmequeuestate-workers-stopped q)) q
-      (make-nvmequeuestate (nvmequeuestate-qid q) (nvmequeuestate-depth q) (nvmequeuestate-sq-tail q)
-        (nvmequeuestate-sq-head q) (nvmequeuestate-cq-head q) (nvmequeuestate-cq-phase q) (nvmequeuestate-next-cid q)
-        (nvmequeuestate-inflight q) (nvmequeuestate-inflight-count q) (nvmequeuestate-quarantined q)
-        t (nvmequeuestate-sq-deleted q) (nvmequeuestate-cq-deleted q)
-        t (nvmequeuestate-iommu-barrier-done q))))
+      (q-with-flags q (nvmequeuestate-quarantined q) t (nvmequeuestate-sq-deleted q)
+        (nvmequeuestate-cq-deleted q) t (nvmequeuestate-iommu-barrier-done q))))
 
   ;; Mark IOMMU reuse barrier completed for queue memory (requires workers-stopped AND ((SQ+CQ deleted) OR RDY=0)).
   (def nvme-q-mark-iommu-barrier ((q NvmeQueueState)) -> NvmeQueueState
@@ -976,11 +1060,8 @@
                   (or (and (nvmequeuestate-sq-deleted q) (nvmequeuestate-cq-deleted q))
                       (nvmequeuestate-reset-rdy0 q))))
       q
-      (make-nvmequeuestate (nvmequeuestate-qid q) (nvmequeuestate-depth q) (nvmequeuestate-sq-tail q)
-        (nvmequeuestate-sq-head q) (nvmequeuestate-cq-head q) (nvmequeuestate-cq-phase q) (nvmequeuestate-next-cid q)
-        (nvmequeuestate-inflight q) (nvmequeuestate-inflight-count q) (nvmequeuestate-quarantined q)
-        t (nvmequeuestate-sq-deleted q) (nvmequeuestate-cq-deleted q)
-        (nvmequeuestate-reset-rdy0 q) t)))
+      (q-with-flags q (nvmequeuestate-quarantined q) t (nvmequeuestate-sq-deleted q)
+        (nvmequeuestate-cq-deleted q) (nvmequeuestate-reset-rdy0 q) t)))
 
   ;; True iff queue labels and memory may be safely reused: workers stopped AND ((SQ deleted then CQ deleted)
   ;; OR controller reset RDY=0) AND IOMMU reuse barrier completed.
@@ -1014,49 +1095,66 @@
   (def ERASE-PH-FF-ISSUED () -> i64 3)
   ;; Erase phase: 0xFF pass durable (ready for nvme-fs-complete-erase).
   (def ERASE-PH-FF-DURABLE () -> i64 4)
+  ;; Erase phase: aborted while erase-pass segment writes are still in-flight or lost (quarantined until drained).
+  (def ERASE-PH-ABORTED () -> i64 5)
 
-  ;; One accepted write tracked by per-namespace sequence number, full spanned block range [first-blk, last-blk],
-  ;; and attachment generation for flush frontiers and erase draining.
+  ;; One accepted write tracked by monotonic sequence number, full spanned block range [first-blk, last-blk],
+  ;; attachment generation, FUA flag and optional erase-pass segment binding (erase-blk = -1 for ordinary writes).
   (struct NvmePendingWrite
-    (seq i64) (qid i64) (first-blk i64) (last-blk i64) (attach-gen i64) (status i64) (issued bool))
+    (seq i64) (qid i64) (first-blk i64) (last-blk i64) (attach-gen i64) (status i64)
+    (issued bool) (fua bool) (erase-blk i64) (erase-seg i64) (erase-is-ff bool))
 
-  ;; Active exclusive erase transaction on blk-idx enforcing staged TWO-PHASE / ATOMIC-UNIT-WRITE durability.
+  ;; Active exclusive erase transaction on blk-idx binding every planned segment and pass FLUSH to real I/O.
   (struct NvmeEraseTx
-    (seq i64) (blk-idx i64) (phase i64) (total-segs i64) (done-segs i64) (durable-segs i64) (any-started bool))
+    (seq i64) (blk-idx i64) (phase i64) (total-segs i64) (sub-mask i64)
+    (done-mask i64) (dur-mask i64) (max-wid i64) (any-started bool))
 
   ;; Overwritable FsBackend state for one NVMe partition attachment.
   (struct NvmeFsState
     (qual NvmeQual) (media-id i64) (attach-gen i64) (inc-lo i64) (inc-hi i64) (erase-seq i64)
     (mounted-ro bool) (mounted-rw bool) (held-mtok i64) (rw-gen i64) (gen-ended bool)
     (media-retains-erased bool) (write-seq i64) (pending (list NvmePendingWrite))
-    (erasing (map i64 NvmeEraseTx)) (completed-erases (list (vec i64)))
-    (flush-pending bool) (flush-frontier i64) (flush-cid i64))
+    (erasing (map i64 NvmeEraseTx)) (completed-erases (list (vec i64))) (ready-blks (map i64 bool))
+    (flush-pending bool) (flush-frontier i64) (flush-cid i64) (flush-gen i64))
 
   ;; Result of an FsBackend control transition.
   (struct NvmeFsRes (state NvmeFsState) (out ht/DevOutcome) (val (vec i64)) (wait bool))
 
-  ;; Rebuild st updating pending, erasing, completed-erases and flush tracking fields.
-  (def- fs-with-io ((st NvmeFsState) (ws (list NvmePendingWrite)) (er (map i64 NvmeEraseTx))
-                    (ce (list (vec i64))) (fp bool) (ff i64) (fc i64)) -> NvmeFsState
+  ;; Rebuild st updating mount, retains, erase-seq, write-seq and I/O fields.
+  (def- fs-upd ((st NvmeFsState) (eseq i64) (ro bool) (rw bool) (mtok i64) (rwg i64) (ended bool)
+                (ret bool) (wseq i64) (ws (list NvmePendingWrite)) (er (map i64 NvmeEraseTx))
+                (ce (list (vec i64))) (rb (map i64 bool)) (fp bool) (ff i64) (fc i64) (fg i64)) -> NvmeFsState
     (make-nvmefsstate (nvmefsstate-qual st) (nvmefsstate-media-id st) (nvmefsstate-attach-gen st)
-      (nvmefsstate-inc-lo st) (nvmefsstate-inc-hi st) (nvmefsstate-erase-seq st)
-      (nvmefsstate-mounted-ro st) (nvmefsstate-mounted-rw st) (nvmefsstate-held-mtok st)
-      (nvmefsstate-rw-gen st) (nvmefsstate-gen-ended st) (nvmefsstate-media-retains-erased st)
-      (nvmefsstate-write-seq st) ws er ce fp ff fc))
+      (nvmefsstate-inc-lo st) (nvmefsstate-inc-hi st) eseq ro rw mtok rwg ended ret wseq ws er ce rb fp ff fc fg))
+
+  ;; Rebuild st updating pending, erasing, completed-erases, ready-blks and flush tracking fields.
+  (def- fs-with-io ((st NvmeFsState) (ws (list NvmePendingWrite)) (er (map i64 NvmeEraseTx))
+                    (ce (list (vec i64))) (rb (map i64 bool)) (fp bool) (ff i64) (fc i64) (fg i64)) -> NvmeFsState
+    (fs-upd st (nvmefsstate-erase-seq st) (nvmefsstate-mounted-ro st) (nvmefsstate-mounted-rw st)
+      (nvmefsstate-held-mtok st) (nvmefsstate-rw-gen st) (nvmefsstate-gen-ended st)
+      (nvmefsstate-media-retains-erased st) (nvmefsstate-write-seq st) ws er ce rb fp ff fc fg))
+
+  ;; Rebuild st keeping flush fields unchanged while updating pending, erasing, completed-erases and ready-blks.
+  (def- fs-with-pe ((st NvmeFsState) (ws (list NvmePendingWrite)) (er (map i64 NvmeEraseTx))
+                    (ce (list (vec i64))) (rb (map i64 bool))) -> NvmeFsState
+    (fs-with-io st ws er ce rb (nvmefsstate-flush-pending st) (nvmefsstate-flush-frontier st)
+      (nvmefsstate-flush-cid st) (nvmefsstate-flush-gen st)))
 
   ;; Create a fresh FsBackend state for a qualified NVMe attachment (media-retains-erased defaults true for FTL).
   (def nvme-fs-init ((q NvmeQual) (media-id i64) (attach-gen i64) (inc-lo i64) (inc-hi i64)) -> NvmeFsState
-    (make-nvmefsstate q media-id attach-gen inc-lo inc-hi 0 nil nil 0 0 nil t 0 nil (map) nil nil 0 0))
+    (make-nvmefsstate q media-id attach-gen inc-lo inc-hi 0 nil nil 0 0 nil t 0 nil (map) nil (map) nil 0 0 0))
 
   ;; Set board-qualified media-retains-erased flag (false only when board explicitly qualifies physical wipe).
   (def nvme-fs-with-media-retains ((st NvmeFsState) (retains bool)) -> NvmeFsState
-    (make-nvmefsstate (nvmefsstate-qual st) (nvmefsstate-media-id st) (nvmefsstate-attach-gen st)
-      (nvmefsstate-inc-lo st) (nvmefsstate-inc-hi st) (nvmefsstate-erase-seq st)
-      (nvmefsstate-mounted-ro st) (nvmefsstate-mounted-rw st) (nvmefsstate-held-mtok st)
-      (nvmefsstate-rw-gen st) (nvmefsstate-gen-ended st) retains
+    (fs-upd st (nvmefsstate-erase-seq st) (nvmefsstate-mounted-ro st) (nvmefsstate-mounted-rw st)
+      (nvmefsstate-held-mtok st) (nvmefsstate-rw-gen st) (nvmefsstate-gen-ended st) retains
       (nvmefsstate-write-seq st) (nvmefsstate-pending st) (nvmefsstate-erasing st)
-      (nvmefsstate-completed-erases st) (nvmefsstate-flush-pending st)
-      (nvmefsstate-flush-frontier st) (nvmefsstate-flush-cid st)))
+      (nvmefsstate-completed-erases st) (nvmefsstate-ready-blks st) (nvmefsstate-flush-pending st)
+      (nvmefsstate-flush-frontier st) (nvmefsstate-flush-cid st) (nvmefsstate-flush-gen st)))
+
+  ;; Helper returning an error NvmeFsRes.
+  (def- fs-err ((st NvmeFsState) (tag i64) (code str) (diag i64)) -> NvmeFsRes
+    (make-nvmefsres st (hc/hal-err tag code diag) (vec) nil))
 
   ;; Current attachment generation of st.
   (def nvme-fs-attachment-gen ((st NvmeFsState)) -> i64
@@ -1069,68 +1167,72 @@
   ;; Section 6.5 rule 10: open-ro(mtok) binds or re-verifies the exclusive media token with zero media writes.
   (def nvme-fs-open-ro ((st NvmeFsState) (mtok i64)) -> NvmeFsRes
     (cond
-      ((fx<= mtok 0) (make-nvmefsres st (hc/hal-err 1 "ERR_ARG" 0) (vec) nil))
-      ((nvmefsstate-gen-ended st) (make-nvmefsres st (hc/hal-err 1 "ERR_STALE" 0) (vec) nil))
-      ((and (fx> (nvmefsstate-held-mtok st) 0) (not (fx= (nvmefsstate-held-mtok st) mtok)))
-       (make-nvmefsres st (hc/hal-err 1 "ERR_STATE" 0) (vec) nil))
-      (t
-       (let ((st2 (make-nvmefsstate (nvmefsstate-qual st) (nvmefsstate-media-id st) (nvmefsstate-attach-gen st)
-                    (nvmefsstate-inc-lo st) (nvmefsstate-inc-hi st) (nvmefsstate-erase-seq st)
-                    t nil mtok (nvmefsstate-attach-gen st) nil (nvmefsstate-media-retains-erased st)
-                    (nvmefsstate-write-seq st) (nvmefsstate-pending st) (nvmefsstate-erasing st)
-                    (nvmefsstate-completed-erases st) (nvmefsstate-flush-pending st)
-                    (nvmefsstate-flush-frontier st) (nvmefsstate-flush-cid st))))
-         (make-nvmefsres st2 (hc/hal-ok (ht/DvInt (nvmefsstate-attach-gen st)) 0) (vec) nil)))))
+      ((fx<= mtok 0) (fs-err st 1 "ERR_ARG" 0))
+      ((nvmefsstate-gen-ended st) (fs-err st 1 "ERR_STALE" 0))
+      ((and (fx> (nvmefsstate-held-mtok st) 0) (not (fx= (nvmefsstate-held-mtok st) mtok))) (fs-err st 1 "ERR_STATE" 0))
+      (t (make-nvmefsres (fs-upd st (nvmefsstate-erase-seq st) t nil mtok (nvmefsstate-attach-gen st) nil
+                           (nvmefsstate-media-retains-erased st) (nvmefsstate-write-seq st) (nvmefsstate-pending st)
+                           (nvmefsstate-erasing st) (nvmefsstate-completed-erases st) (nvmefsstate-ready-blks st)
+                           (nvmefsstate-flush-pending st) (nvmefsstate-flush-frontier st)
+                           (nvmefsstate-flush-cid st) (nvmefsstate-flush-gen st))
+           (hc/hal-ok (ht/DvInt (nvmefsstate-attach-gen st)) 0) (vec) nil))))
 
   ;; Section 6.5 rule 10: promote-rw(mtok) re-checks token and live attachment generation; refuses with
   ;; ERR_STALE (or ERR_KIND if unqualified) and zero writes on any mismatch.
   (def nvme-fs-promote-rw ((st NvmeFsState) (mtok i64) (expected-gen i64)) -> NvmeFsRes
     (cond
-      ((not (nvmequal-writable (nvmefsstate-qual st)))
-       (make-nvmefsres st (hc/hal-err 1 "ERR_KIND" 0) (vec) nil))
-      ((or (not (nvmefsstate-mounted-ro st))
-           (not (fx= (nvmefsstate-held-mtok st) mtok))
-           (nvmefsstate-gen-ended st)
-           (not (fx= (nvmefsstate-attach-gen st) expected-gen))
+      ((not (nvmequal-writable (nvmefsstate-qual st))) (fs-err st 1 "ERR_KIND" 0))
+      ((or (not (nvmefsstate-mounted-ro st)) (not (fx= (nvmefsstate-held-mtok st) mtok))
+           (nvmefsstate-gen-ended st) (not (fx= (nvmefsstate-attach-gen st) expected-gen))
            (not (fx= (nvmefsstate-rw-gen st) expected-gen)))
-       (make-nvmefsres st (hc/hal-err 1 "ERR_STALE" 0) (vec) nil))
-      (t
-       (let ((st2 (make-nvmefsstate (nvmefsstate-qual st) (nvmefsstate-media-id st) (nvmefsstate-attach-gen st)
-                    (nvmefsstate-inc-lo st) (nvmefsstate-inc-hi st) (nvmefsstate-erase-seq st)
-                    t t mtok expected-gen nil (nvmefsstate-media-retains-erased st)
-                    (nvmefsstate-write-seq st) (nvmefsstate-pending st) (nvmefsstate-erasing st)
-                    (nvmefsstate-completed-erases st) (nvmefsstate-flush-pending st)
-                    (nvmefsstate-flush-frontier st) (nvmefsstate-flush-cid st))))
-         (make-nvmefsres st2 (hc/hal-ok (ht/DvInt expected-gen) 0) (vec) nil)))))
+       (fs-err st 1 "ERR_STALE" 0))
+      (t (make-nvmefsres (fs-upd st (nvmefsstate-erase-seq st) t t mtok expected-gen nil
+                           (nvmefsstate-media-retains-erased st) (nvmefsstate-write-seq st) (nvmefsstate-pending st)
+                           (nvmefsstate-erasing st) (nvmefsstate-completed-erases st) (nvmefsstate-ready-blks st)
+                           (nvmefsstate-flush-pending st) (nvmefsstate-flush-frontier st)
+                           (nvmefsstate-flush-cid st) (nvmefsstate-flush-gen st))
+           (hc/hal-ok (ht/DvInt expected-gen) 0) (vec) nil))))
 
-  ;; Convert every in-flight pending write to WR-INDETERMINATE when a generation ends.
+  ;; Convert every in-flight pending write to WR-LOST when a generation ends so DMA remains non-drained until
+  ;; queue delete or controller reset RDY=0 retires it via nvme-fs-retire-queue-writes.
   (def- fail-inflight-writes ((ws (list NvmePendingWrite))) -> (list NvmePendingWrite)
     (if (null ws) nil
       (let* ((w (car ws))
              (w2 (if (fx= (nvmependingwrite-status w) (WR-INFLIGHT))
                    (make-nvmependingwrite (nvmependingwrite-seq w) (nvmependingwrite-qid w)
                      (nvmependingwrite-first-blk w) (nvmependingwrite-last-blk w)
-                     (nvmependingwrite-attach-gen w) (WR-INDETERMINATE) t)
+                     (nvmependingwrite-attach-gen w) (WR-LOST) t (nvmependingwrite-fua w)
+                     (nvmependingwrite-erase-blk w) (nvmependingwrite-erase-seg w)
+                     (nvmependingwrite-erase-is-ff w))
                    w)))
         (cons w2 (fail-inflight-writes (cdr ws))))))
 
+  ;; Keep only unretired (WR-INFLIGHT / WR-LOST) writes across reattach so old-generation DMA cannot be overlapped.
+  (def- keep-unretired-writes ((ws (list NvmePendingWrite))) -> (list NvmePendingWrite)
+    (if (null ws) nil
+      (let ((w (car ws)) (rest (keep-unretired-writes (cdr ws))))
+        (if (or (fx= (nvmependingwrite-status w) (WR-INFLIGHT))
+                (fx= (nvmependingwrite-status w) (WR-LOST)))
+          (cons w rest)
+          rest))))
+
   ;; End the active attachment generation (group reset or quarantine): ends writable mount, clears pending
-  ;; erases/flushes and marks in-flight writes DevErrIndeterminate.
+  ;; erases/flushes/ready-blks and marks in-flight writes WR-LOST until queue retirement.
   (def nvme-fs-end-generation ((st NvmeFsState)) -> NvmeFsState
     (make-nvmefsstate (nvmefsstate-qual st) (nvmefsstate-media-id st) (nvmefsstate-attach-gen st)
       (nvmefsstate-inc-lo st) (nvmefsstate-inc-hi st) (nvmefsstate-erase-seq st)
       (nvmefsstate-mounted-ro st) nil (nvmefsstate-held-mtok st) (nvmefsstate-rw-gen st) t
       (nvmefsstate-media-retains-erased st) (nvmefsstate-write-seq st)
-      (fail-inflight-writes (nvmefsstate-pending st)) (map) (nvmefsstate-completed-erases st) nil 0 0))
+      (fail-inflight-writes (nvmefsstate-pending st)) (map) (nvmefsstate-completed-erases st) (map) nil 0 0 0))
 
   ;; Reattach after recovery with a strictly newer attachment generation and fresh 128-bit incarnation,
-  ;; preserving the exclusive media token across recovery. Invalid gen or unchanged incarnation stays ended.
+  ;; preserving held-mtok, monotonic write-seq, and any unretired old-generation writes until retired.
   (def nvme-fs-reattach ((st NvmeFsState) (new-gen i64) (new-inc-lo i64) (new-inc-hi i64)) -> NvmeFsState
     (let ((bad (or (fx<= new-gen (nvmefsstate-attach-gen st))
                    (and (fx= new-inc-lo (nvmefsstate-inc-lo st)) (fx= new-inc-hi (nvmefsstate-inc-hi st))))))
       (make-nvmefsstate (nvmefsstate-qual st) (nvmefsstate-media-id st) new-gen new-inc-lo new-inc-hi 0
         nil nil (nvmefsstate-held-mtok st) 0 bad (nvmefsstate-media-retains-erased st)
-        0 nil (map) nil nil 0 0)))
+        (nvmefsstate-write-seq st) (keep-unretired-writes (nvmefsstate-pending st)) (map) nil (map) nil 0 0 0)))
 
   ;; Compute erase block index of ns-lba within the partition (-1 if out of bounds).
   (def- lba-to-blk-idx ((q NvmeQual) (ns-lba i64)) -> i64
@@ -1138,57 +1240,71 @@
       (if (or (fx<= eb 0) (fx< ns-lba off) (fx>= ns-lba (fx+ off (nvmequal-part-lbas q)))) -1
         (fx/ (fx- ns-lba off) eb))))
 
-  ;; True iff any erase block in [cur, last-blk] currently has an active erase transaction.
+  ;; True iff any erase block in [cur, last-blk] currently has an active or aborted erase transaction.
   (def- any-blk-erasing-p ((er (map i64 NvmeEraseTx)) (cur i64) (last-blk i64)) -> bool
     (cond ((fx> cur last-blk) nil)
           ((has er cur) t)
           (t (any-blk-erasing-p er (fx+ cur 1) last-blk))))
 
-  ;; Admit a write on queue qid for [ns-lba, ns-lba + count): checks writable mount, live generation,
-  ;; Root 7 range, and that NO erase block spanned by [first-blk, last-blk] is in an active erase.
+  ;; True iff every erase block in [cur, last-blk] has completed erase or verified-blank evidence in ready-blks.
+  (def- all-blks-ready-p ((rb (map i64 bool)) (cur i64) (last-blk i64)) -> bool
+    (cond ((fx> cur last-blk) t)
+          ((not (has rb cur)) nil)
+          (t (all-blks-ready-p rb (fx+ cur 1) last-blk))))
+
+  ;; Record blk-idx as write-ready after verifying a full all-0xFF readback on a drained, non-erasing block.
+  (def nvme-fs-mark-blank-verified ((st NvmeFsState) (blk-idx i64) (readback str)) -> NvmeFsRes
+    (if (or (not (nvmefsstate-mounted-rw st)) (not (nvme-fs-is-range-blank-p st blk-idx readback)))
+      (make-nvmefsres st (hc/hal-err 1 "ERR_STATE" blk-idx) (vec) nil)
+      (make-nvmefsres (fs-with-pe st (nvmefsstate-pending st) (nvmefsstate-erasing st)
+                        (nvmefsstate-completed-erases st) (put (nvmefsstate-ready-blks st) blk-idx t))
+        (hc/hal-ok (ht/DvInt blk-idx) 0) (vec blk-idx) nil)))
+
+  ;; Admit an ordinary write on queue qid for [ns-lba, ns-lba + count): requires writable mount, live gen,
+  ;; Root 7 range, NO active/aborted erase on [first-blk, last-blk], and erase/blank evidence for every block.
   (def nvme-fs-admit-write ((st NvmeFsState) (qid i64) (ns-lba i64) (count i64)) -> NvmeFsRes
     (let* ((q (nvmefsstate-qual st))
-           (cap-lo (nvmequal-part-off-lbas q))
-           (cap-hi (fx+ cap-lo (nvmequal-part-lbas q)))
+           (cap-lo (nvmequal-part-off-lbas q)) (cap-hi (fx+ cap-lo (nvmequal-part-lbas q)))
            (fblk (lba-to-blk-idx q ns-lba))
            (lblk (if (fx> count 0) (lba-to-blk-idx q (fx- (fx+ ns-lba count) 1)) -1)))
       (cond
         ((or (nvmefsstate-gen-ended st) (not (nvmefsstate-mounted-rw st))
-             (not (fx= (nvmefsstate-attach-gen st) (nvmefsstate-rw-gen st))))
-         (make-nvmefsres st (hc/hal-err 1 "ERR_STALE" 0) (vec) nil))
-        ((not (acc/os-dev-blk-range-ok cap-lo cap-hi ns-lba count (nvmequal-ns-lbas q)))
-         (make-nvmefsres st (hc/hal-err 1 "ERR_RIGHTS" 0) (vec) nil))
-        ((or (fx< fblk 0) (fx< lblk fblk) (any-blk-erasing-p (nvmefsstate-erasing st) fblk lblk))
-         (make-nvmefsres st (hc/hal-err 1 "ERR_STATE" fblk) (vec) nil))
+             (not (fx= (nvmefsstate-attach-gen st) (nvmefsstate-rw-gen st)))) (fs-err st 1 "ERR_STALE" 0))
+        ((not (acc/os-dev-blk-range-ok cap-lo cap-hi ns-lba count (nvmequal-ns-lbas q))) (fs-err st 1 "ERR_RIGHTS" 0))
+        ((or (fx< fblk 0) (fx< lblk fblk) (any-blk-erasing-p (nvmefsstate-erasing st) fblk lblk)
+             (not (all-blks-ready-p (nvmefsstate-ready-blks st) fblk lblk))) (fs-err st 1 "ERR_STATE" fblk))
         (t
          (let* ((nseq (fx+ (nvmefsstate-write-seq st) 1))
-                (pw (make-nvmependingwrite nseq qid fblk lblk (nvmefsstate-attach-gen st) (WR-INFLIGHT) nil))
-                (st2 (make-nvmefsstate q (nvmefsstate-media-id st) (nvmefsstate-attach-gen st)
-                       (nvmefsstate-inc-lo st) (nvmefsstate-inc-hi st) (nvmefsstate-erase-seq st)
-                       t t (nvmefsstate-held-mtok st) (nvmefsstate-rw-gen st) nil
-                       (nvmefsstate-media-retains-erased st) nseq (cons pw (nvmefsstate-pending st))
-                       (nvmefsstate-erasing st) (nvmefsstate-completed-erases st)
+                (pw (make-nvmependingwrite nseq qid fblk lblk (nvmefsstate-attach-gen st)
+                      (WR-INFLIGHT) nil nil -1 -1 nil))
+                (st2 (fs-upd st (nvmefsstate-erase-seq st) t t (nvmefsstate-held-mtok st)
+                       (nvmefsstate-rw-gen st) nil (nvmefsstate-media-retains-erased st) nseq
+                       (cons pw (nvmefsstate-pending st)) (nvmefsstate-erasing st)
+                       (nvmefsstate-completed-erases st) (nvmefsstate-ready-blks st)
                        (nvmefsstate-flush-pending st) (nvmefsstate-flush-frontier st)
-                       (nvmefsstate-flush-cid st))))
+                       (nvmefsstate-flush-cid st) (nvmefsstate-flush-gen st))))
            (make-nvmefsres st2 (hc/hal-ok (ht/DvInt nseq) 0) (vec nseq fblk lblk) nil))))))
 
-  ;; Update one pending write matching seq (preserving its spanned block range and attach-gen).
-  (def- update-pending ((ws (list NvmePendingWrite)) (seq i64) (new-st i64) (issued bool))
+  ;; Update one pending write matching seq only if currently WR-INFLIGHT on agen (terminal states immutable).
+  (def- update-pending ((ws (list NvmePendingWrite)) (seq i64) (agen i64) (new-st i64) (issued bool))
       -> (list NvmePendingWrite)
     (if (null ws) nil
       (let* ((w (car ws))
-             (w2 (if (fx= (nvmependingwrite-seq w) seq)
+             (w2 (if (and (fx= (nvmependingwrite-seq w) seq)
+                          (fx= (nvmependingwrite-attach-gen w) agen)
+                          (fx= (nvmependingwrite-status w) (WR-INFLIGHT)))
                    (make-nvmependingwrite seq (nvmependingwrite-qid w) (nvmependingwrite-first-blk w)
-                     (nvmependingwrite-last-blk w) (nvmependingwrite-attach-gen w)
-                     new-st (or issued (nvmependingwrite-issued w)))
+                     (nvmependingwrite-last-blk w) agen new-st (or issued (nvmependingwrite-issued w))
+                     (nvmependingwrite-fua w) (nvmependingwrite-erase-blk w)
+                     (nvmependingwrite-erase-seg w) (nvmependingwrite-erase-is-ff w))
                    w)))
-        (cons w2 (update-pending (cdr ws) seq new-st issued)))))
+        (cons w2 (update-pending (cdr ws) seq agen new-st issued)))))
 
-  ;; Mark write seq as having crossed the sticky Root 23 issued milestone (doorbell written / untrusted delivery).
+  ;; Mark an in-flight write seq as having crossed the sticky Root 23 issued milestone (terminal states unchanged).
   (def nvme-fs-mark-write-issued ((st NvmeFsState) (seq i64)) -> NvmeFsState
-    (fs-with-io st (update-pending (nvmefsstate-pending st) seq (WR-INFLIGHT) t)
-      (nvmefsstate-erasing st) (nvmefsstate-completed-erases st)
-      (nvmefsstate-flush-pending st) (nvmefsstate-flush-frontier st) (nvmefsstate-flush-cid st)))
+    (if (nvmefsstate-gen-ended st) st
+      (fs-with-pe st (update-pending (nvmefsstate-pending st) seq (nvmefsstate-attach-gen st) (WR-INFLIGHT) t)
+        (nvmefsstate-erasing st) (nvmefsstate-completed-erases st) (nvmefsstate-ready-blks st))))
 
   ;; Find pending write by seq.
   (def- find-pending ((ws (list NvmePendingWrite)) (seq i64)) -> (res/Option NvmePendingWrite)
@@ -1197,37 +1313,62 @@
       ((fx= (nvmependingwrite-seq (car ws)) seq) (res/Some (car ws)))
       (t (find-pending (cdr ws) seq))))
 
-  ;; Complete write seq using Root 23 (os-flash-outcome) to classify its final DevOutcome.
-  ;; Rejects completing any write that is NOT currently WR-INFLIGHT on the live attachment generation so late
-  ;; completions can NEVER flip an ended, retired, lost or already-completed write to DevOk.
-  (def nvme-fs-complete-write ((st NvmeFsState) (seq i64) (all-ok bool) (lost-or-timeout bool)
-                               (delivered-untrusted bool)) -> NvmeFsRes
+  ;; Bitmask with bits 0..(n-1) set.
+  (def- seg-full-mask ((n i64)) -> i64
+    (fx- (fxshl 1 n) 1))
+
+  ;; Update erase transaction map after write pw completes with status wst, advancing phase on FUA/VWC=0
+  ;; completion or reaping an aborted erase once its block drains.
+  (def- advance-erase-on-write ((er (map i64 NvmeEraseTx)) (ws (list NvmePendingWrite)) (pw NvmePendingWrite)
+                                (wst i64) (has-vwc bool)) -> (map i64 NvmeEraseTx)
+    (let ((eblk (nvmependingwrite-erase-blk pw)))
+      (if (or (fx< eblk 0) (not (has er eblk))) er
+        (let* ((tx (get er eblk)) (ph (nvmeerasetx-phase tx)))
+          (cond
+            ((fx= ph (ERASE-PH-ABORTED))
+             (if (block-drained-loop ws eblk) (del er eblk) er))
+            ((not (fx= wst (WR-OK))) er)
+            (t
+             (let* ((is-ff (nvmependingwrite-erase-is-ff pw))
+                    (exp-ph (if is-ff (ERASE-PH-FF-ISSUED) (ERASE-PH-ZERO-ISSUED))))
+               (if (not (fx= ph exp-ph)) er
+                 (let* ((bit (fxshl 1 (nvmependingwrite-erase-seg pw)))
+                        (dm2 (fxor (nvmeerasetx-done-mask tx) bit))
+                        (is-dur (or (nvmependingwrite-fua pw) (not has-vwc)))
+                        (dur2 (if is-dur (fxor (nvmeerasetx-dur-mask tx) bit) (nvmeerasetx-dur-mask tx)))
+                        (mw2 (if (fx> (nvmependingwrite-seq pw) (nvmeerasetx-max-wid tx))
+                               (nvmependingwrite-seq pw) (nvmeerasetx-max-wid tx)))
+                        (fmask (seg-full-mask (nvmeerasetx-total-segs tx)))
+                        (next-ph (if (and (fx= dm2 fmask) (fx= dur2 fmask))
+                                   (if is-ff (ERASE-PH-FF-DURABLE) (ERASE-PH-ZERO-DURABLE))
+                                   ph)))
+                   (put er eblk (make-nvmeerasetx (nvmeerasetx-seq tx) eblk next-ph
+                                  (nvmeerasetx-total-segs tx) (nvmeerasetx-sub-mask tx)
+                                  dm2 dur2 mw2 t)))))))))))
+
+  ;; Complete write seq bound to expected-gen using Root 23 (os-flash-outcome). Rejects stale generation or
+  ;; non-INFLIGHT writes so late/old-generation completions can NEVER flip state to DevOk.
+  (def nvme-fs-complete-write ((st NvmeFsState) (seq i64) (expected-gen i64) (all-ok bool)
+                               (lost-or-timeout bool) (delivered-untrusted bool)) -> NvmeFsRes
     (match (find-pending (nvmefsstate-pending st) seq)
-      ((res/None) (make-nvmefsres st (hc/hal-err 1 "ERR_ARG" 0) (vec) nil))
+      ((res/None) (fs-err st 1 "ERR_ARG" 0))
       ((res/Some pw)
        (cond
-         ((or (nvmefsstate-gen-ended st)
-              (not (fx= (nvmependingwrite-attach-gen pw) (nvmefsstate-attach-gen st))))
-          (make-nvmefsres st (hc/hal-err 1 "ERR_STALE" seq) (vec) nil))
-         ((not (fx= (nvmependingwrite-status pw) (WR-INFLIGHT)))
-          (make-nvmefsres st (hc/hal-err 1 "ERR_STATE" (nvmependingwrite-status pw)) (vec) nil))
+         ((or (nvmefsstate-gen-ended st) (not (fx= expected-gen (nvmefsstate-attach-gen st)))
+              (not (fx= (nvmependingwrite-attach-gen pw) expected-gen))) (fs-err st 1 "ERR_STALE" seq))
+         ((not (fx= (nvmependingwrite-status pw) (WR-INFLIGHT))) (fs-err st 1 "ERR_STATE" (nvmependingwrite-status pw)))
          (t
           (let* ((started (if (or (nvmependingwrite-issued pw) all-ok) 1 0))
-                 (ok-b (if (and all-ok (not lost-or-timeout)) 1 0))
-                 (untr (if delivered-untrusted 1 0))
-                 (tmo-b (if lost-or-timeout 1 0))
-                 (r23 (acc/os-flash-outcome 2 started ok-b 0 untr 0 tmo-b))
+                 (r23 (acc/os-flash-outcome 2 started (if (and all-ok (not lost-or-timeout)) 1 0)
+                        0 (if delivered-untrusted 1 0) 0 (if lost-or-timeout 1 0)))
                  (out (hc/hal-project-root23 r23 nil nil (if lost-or-timeout "ERR_DEV_TIMEOUT" "ERR_DEV_FAULT")
                         (ht/DvNone) 0))
-                 (wst (cond
-                        ((fx= r23 0) (WR-OK))
-                        ((fx= r23 1) (WR-CLEAN-ERR))
-                        (lost-or-timeout (WR-LOST))
-                        (t (WR-INDETERMINATE))))
-                 (st2 (fs-with-io st (update-pending (nvmefsstate-pending st) seq wst (fx= started 1))
-                        (nvmefsstate-erasing st) (nvmefsstate-completed-erases st)
-                        (nvmefsstate-flush-pending st) (nvmefsstate-flush-frontier st)
-                        (nvmefsstate-flush-cid st))))
+                 (wst (cond ((fx= r23 0) (WR-OK)) ((fx= r23 1) (WR-CLEAN-ERR))
+                            (lost-or-timeout (WR-LOST)) (t (WR-INDETERMINATE))))
+                 (ws2 (update-pending (nvmefsstate-pending st) seq expected-gen wst (fx= started 1)))
+                 (er2 (advance-erase-on-write (nvmefsstate-erasing st) ws2 pw wst
+                        (nvmequal-has-vwc (nvmefsstate-qual st))))
+                 (st2 (fs-with-pe st ws2 er2 (nvmefsstate-completed-erases st) (nvmefsstate-ready-blks st))))
             (make-nvmefsres st2 out (vec seq wst) nil)))))))
 
   ;; Retire all in-flight or lost writes on qid (after Delete SQ+CQ or controller reset RDY=0).
@@ -1239,15 +1380,27 @@
              (w2 (if (and match-q (or (fx= wst (WR-INFLIGHT)) (fx= wst (WR-LOST))))
                    (make-nvmependingwrite (nvmependingwrite-seq w) (nvmependingwrite-qid w)
                      (nvmependingwrite-first-blk w) (nvmependingwrite-last-blk w)
-                     (nvmependingwrite-attach-gen w) (WR-RETIRED) t)
+                     (nvmependingwrite-attach-gen w) (WR-RETIRED) t (nvmependingwrite-fua w)
+                     (nvmependingwrite-erase-blk w) (nvmependingwrite-erase-seg w)
+                     (nvmependingwrite-erase-is-ff w))
                    w)))
         (cons w2 (retire-q-loop (cdr ws) qid)))))
 
-  ;; Retire pending/lost writes on qid (qid = -1 for controller reset RDY=0 across all queues).
+  ;; Reap any ERASE-PH-ABORTED entries whose blocks are now fully drained in ws.
+  (def- reap-aborted-loop ((ks (list i64)) (er (map i64 NvmeEraseTx)) (ws (list NvmePendingWrite)))
+      -> (map i64 NvmeEraseTx)
+    (if (null ks) er
+      (let* ((b (car ks)) (tx (get er b))
+             (er2 (if (and (fx= (nvmeerasetx-phase tx) (ERASE-PH-ABORTED)) (block-drained-loop ws b))
+                    (del er b) er)))
+        (reap-aborted-loop (cdr ks) er2 ws))))
+
+  ;; Retire pending/lost writes on qid (qid = -1 for controller reset RDY=0 across all queues) and reap
+  ;; any aborted erase blocks that are now fully drained.
   (def nvme-fs-retire-queue-writes ((st NvmeFsState) (qid i64)) -> NvmeFsState
-    (fs-with-io st (retire-q-loop (nvmefsstate-pending st) qid)
-      (nvmefsstate-erasing st) (nvmefsstate-completed-erases st)
-      (nvmefsstate-flush-pending st) (nvmefsstate-flush-frontier st) (nvmefsstate-flush-cid st)))
+    (let* ((ws2 (retire-q-loop (nvmefsstate-pending st) qid))
+           (er2 (reap-aborted-loop (map-keys (nvmefsstate-erasing st)) (nvmefsstate-erasing st) ws2)))
+      (fs-with-pe st ws2 er2 (nvmefsstate-completed-erases st) (nvmefsstate-ready-blks st))))
 
   ;; True iff no write overlapping blk-idx is still in-flight (WR-INFLIGHT) or lost/timed-out (WR-LOST).
   (def nvme-fs-block-drained-p ((st NvmeFsState) (blk-idx i64)) -> bool
@@ -1271,160 +1424,120 @@
          (fx= (at etok 1) (nvmefsstate-inc-hi st))
          (fx= (at etok 2) (nvmeerasetx-seq tx))))
 
+  ;; Return the idx-th element of segs (or empty vec if out of range).
+  (def- nth-seg ((segs (list (vec i64))) (idx i64)) -> (vec i64)
+    (cond ((null segs) (vec))
+          ((fx= idx 0) (car segs))
+          (t (nth-seg (cdr segs) (fx- idx 1)))))
+
   ;; Begin an exclusive per-block erase transaction on blk-idx. Refuses if earlier writes overlapping blk-idx
-  ;; are not drained (including lost/timed-out writes) or another erase is active. Starts in ERASE-PH-ZERO-ISSUED
-  ;; for TWO-PHASE or ERASE-PH-FF-ISSUED for ATOMIC-UNIT-WRITE; returns unique (inc-lo inc-hi seq) token.
+  ;; (including unretired old-generation writes) are not drained or another erase is active/aborted.
   (def nvme-fs-begin-erase ((st NvmeFsState) (blk-idx i64)) -> NvmeFsRes
-    (let* ((q (nvmefsstate-qual st))
-           (eb (nvmequal-erase-blk-lbas q))
+    (let* ((q (nvmefsstate-qual st)) (eb (nvmequal-erase-blk-lbas q))
            (num-blks (if (fx> eb 0) (fx/ (nvmequal-part-lbas q) eb) 0)))
       (cond
         ((or (nvmefsstate-gen-ended st) (not (nvmefsstate-mounted-rw st))
-             (not (fx= (nvmefsstate-attach-gen st) (nvmefsstate-rw-gen st))))
-         (make-nvmefsres st (hc/hal-err 1 "ERR_STALE" 0) (vec) nil))
-        ((or (fx< blk-idx 0) (fx>= blk-idx num-blks))
-         (make-nvmefsres st (hc/hal-err 1 "ERR_ARG" 0) (vec) nil))
+             (not (fx= (nvmefsstate-attach-gen st) (nvmefsstate-rw-gen st)))) (fs-err st 1 "ERR_STALE" 0))
+        ((or (fx< blk-idx 0) (fx>= blk-idx num-blks)) (fs-err st 1 "ERR_ARG" 0))
         ((or (has (nvmefsstate-erasing st) blk-idx) (not (nvme-fs-block-drained-p st blk-idx)))
          (make-nvmefsres st (hc/hal-err 1 "ERR_STATE" blk-idx) (vec) t))
         (t
          (match (nvme-plan-erase-pass q blk-idx)
-           ((res/Err e) (make-nvmefsres st (hc/hal-err 1 e 0) (vec) nil))
+           ((res/Err e) (fs-err st 1 e 0))
            ((res/Ok segs)
             (let* ((eseq (fx+ (nvmefsstate-erase-seq st) 1))
                    (etok (vec (nvmefsstate-inc-lo st) (nvmefsstate-inc-hi st) eseq))
                    (init-ph (if (fx= (nvmequal-evidence-class q) (NVME-EVIDENCE-ATOMIC-UNIT))
-                              (ERASE-PH-FF-ISSUED)
-                              (ERASE-PH-ZERO-ISSUED)))
-                   (tx (make-nvmeerasetx eseq blk-idx init-ph (length segs) 0 0 nil))
-                   (er2 (put (nvmefsstate-erasing st) blk-idx tx))
-                   (st2 (make-nvmefsstate q (nvmefsstate-media-id st) (nvmefsstate-attach-gen st)
-                          (nvmefsstate-inc-lo st) (nvmefsstate-inc-hi st) eseq
-                          t t (nvmefsstate-held-mtok st) (nvmefsstate-rw-gen st) nil
+                              (ERASE-PH-FF-ISSUED) (ERASE-PH-ZERO-ISSUED)))
+                   (tx (make-nvmeerasetx eseq blk-idx init-ph (length segs) 0 0 0 0 nil))
+                   (st2 (fs-upd st eseq t t (nvmefsstate-held-mtok st) (nvmefsstate-rw-gen st) nil
                           (nvmefsstate-media-retains-erased st) (nvmefsstate-write-seq st)
-                          (nvmefsstate-pending st) er2 (nvmefsstate-completed-erases st)
+                          (nvmefsstate-pending st) (put (nvmefsstate-erasing st) blk-idx tx)
+                          (nvmefsstate-completed-erases st) (del (nvmefsstate-ready-blks st) blk-idx)
                           (nvmefsstate-flush-pending st) (nvmefsstate-flush-frontier st)
-                          (nvmefsstate-flush-cid st))))
+                          (nvmefsstate-flush-cid st) (nvmefsstate-flush-gen st))))
               (make-nvmefsres st2 (hc/hal-ok (ht/DvInt eseq) 0) etok nil))))))))
 
-  ;; Record one completed erase-pass write segment (is-ff = nil for 0x00 pass, t for 0xFF pass).
-  ;; Enforces phase order (0xFF refused until zero pass is durable and nvme-fs-erase-ff-begin ran).
-  ;; Advances phase to *-DURABLE once every segment in the pass completed with FUA or VWC=0.
-  (def nvme-fs-erase-record-seg ((st NvmeFsState) (blk-idx i64) (etok (vec i64)) (is-ff bool)
-                                 (fua bool) (seg-ok bool)) -> NvmeFsRes
+  ;; Submit one planned erase-pass segment write (seg-idx in 0..total-segs-1) as a real tracked NvmePendingWrite
+  ;; covering the exact planned [seg-lba, seg-lba + seg-cnt). Returns val = (vec wid seg-lba seg-cnt).
+  (def nvme-fs-erase-submit-seg ((st NvmeFsState) (blk-idx i64) (etok (vec i64)) (qid i64)
+                                 (is-ff bool) (seg-idx i64) (fua bool)) -> NvmeFsRes
     (let ((er (nvmefsstate-erasing st)))
       (cond
-        ((nvmefsstate-gen-ended st) (make-nvmefsres st (hc/hal-err 1 "ERR_STALE" 0) (vec) nil))
-        ((not (has er blk-idx)) (make-nvmefsres st (hc/hal-err 1 "ERR_ARG" 0) (vec) nil))
+        ((or (nvmefsstate-gen-ended st) (not (nvmefsstate-mounted-rw st))) (fs-err st 1 "ERR_STALE" 0))
+        ((not (has er blk-idx)) (fs-err st 1 "ERR_ARG" 0))
         (t
-         (let* ((tx (get er blk-idx))
-                (ph (nvmeerasetx-phase tx))
-                (exp-ph (if is-ff (ERASE-PH-FF-ISSUED) (ERASE-PH-ZERO-ISSUED))))
+         (let* ((tx (get er blk-idx)) (ph (nvmeerasetx-phase tx)) (tot (nvmeerasetx-total-segs tx))
+                (exp-ph (if is-ff (ERASE-PH-FF-ISSUED) (ERASE-PH-ZERO-ISSUED)))
+                (bit (if (in-range seg-idx 0 (fx- tot 1)) (fxshl 1 seg-idx) 0)))
            (cond
-             ((not (etok-matches-tx-p st tx etok)) (make-nvmefsres st (hc/hal-err 1 "ERR_ARG" 0) (vec) nil))
-             ((not (fx= ph exp-ph)) (make-nvmefsres st (hc/hal-err 1 "ERR_STATE" ph) (vec) nil))
+             ((not (etok-matches-tx-p st tx etok)) (fs-err st 1 "ERR_ARG" 0))
+             ((not (fx= ph exp-ph)) (fs-err st 1 "ERR_STATE" ph))
+             ((or (fx= bit 0) (not (fx= (fxand (nvmeerasetx-sub-mask tx) bit) 0))) (fs-err st 1 "ERR_STATE" seg-idx))
              (t
-              (let* ((tot (nvmeerasetx-total-segs tx))
-                     (dn (if seg-ok (fx+ (nvmeerasetx-done-segs tx) 1) (nvmeerasetx-done-segs tx)))
-                     (is-dur (and seg-ok (or fua (not (nvmequal-has-vwc (nvmefsstate-qual st))))))
-                     (dur (if is-dur (fx+ (nvmeerasetx-durable-segs tx) 1) (nvmeerasetx-durable-segs tx)))
-                     (next-ph (if (and (fx>= dn tot) (fx>= dur tot))
-                                (if is-ff (ERASE-PH-FF-DURABLE) (ERASE-PH-ZERO-DURABLE))
-                                ph))
-                     (tx2 (make-nvmeerasetx (nvmeerasetx-seq tx) blk-idx next-ph tot dn dur t))
-                     (st2 (fs-with-io st (nvmefsstate-pending st) (put er blk-idx tx2)
-                            (nvmefsstate-completed-erases st) (nvmefsstate-flush-pending st)
-                            (nvmefsstate-flush-frontier st) (nvmefsstate-flush-cid st))))
-                (make-nvmefsres st2 (if seg-ok (hc/hal-ok (ht/DvInt next-ph) 0) (hc/hal-err 3 "ERR_DEV_FAULT" 0))
-                                (vec dn dur next-ph) nil)))))))))
-
-  ;; Record a completed FLUSH for the current erase pass on blk-idx, advancing *-ISSUED to *-DURABLE
-  ;; only when flush-ok is true and all pass segments have completed.
-  (def nvme-fs-erase-flush-done ((st NvmeFsState) (blk-idx i64) (etok (vec i64)) (flush-ok bool)) -> NvmeFsRes
-    (let ((er (nvmefsstate-erasing st)))
-      (cond
-        ((nvmefsstate-gen-ended st) (make-nvmefsres st (hc/hal-err 1 "ERR_STALE" 0) (vec) nil))
-        ((not (has er blk-idx)) (make-nvmefsres st (hc/hal-err 1 "ERR_ARG" 0) (vec) nil))
-        (t
-         (let* ((tx (get er blk-idx))
-                (ph (nvmeerasetx-phase tx))
-                (tot (nvmeerasetx-total-segs tx))
-                (dn (nvmeerasetx-done-segs tx)))
-           (cond
-             ((not (etok-matches-tx-p st tx etok)) (make-nvmefsres st (hc/hal-err 1 "ERR_ARG" 0) (vec) nil))
-             ((not flush-ok) (make-nvmefsres st (hc/hal-err 3 "ERR_DEV_FAULT" ph) (vec) nil))
-             ((or (fx< dn tot) (not (or (fx= ph (ERASE-PH-ZERO-ISSUED)) (fx= ph (ERASE-PH-FF-ISSUED)))))
-              (make-nvmefsres st (hc/hal-err 1 "ERR_STATE" ph) (vec) nil))
-             (t
-              (let* ((next-ph (if (fx= ph (ERASE-PH-ZERO-ISSUED)) (ERASE-PH-ZERO-DURABLE) (ERASE-PH-FF-DURABLE)))
-                     (tx2 (make-nvmeerasetx (nvmeerasetx-seq tx) blk-idx next-ph tot dn dn t))
-                     (st2 (fs-with-io st (nvmefsstate-pending st) (put er blk-idx tx2)
-                            (nvmefsstate-completed-erases st) (nvmefsstate-flush-pending st)
-                            (nvmefsstate-flush-frontier st) (nvmefsstate-flush-cid st))))
-                (make-nvmefsres st2 (hc/hal-ok (ht/DvInt next-ph) 0) (vec next-ph) nil)))))))))
-
-  ;; Verify that the TWO-PHASE zero pass on blk-idx is durable (either via FUA/VWC=0 or completed FLUSH).
-  ;; When flush-ok is true and all zero segments completed, also completes the zero-pass FLUSH milestone.
-  (def nvme-fs-erase-zero-done ((st NvmeFsState) (blk-idx i64) (etok (vec i64)) (flush-ok bool)) -> NvmeFsRes
-    (let ((er (nvmefsstate-erasing st)))
-      (cond
-        ((not (has er blk-idx)) (make-nvmefsres st (hc/hal-err 1 "ERR_ARG" 0) (vec) nil))
-        (t
-         (let ((tx (get er blk-idx)))
-           (cond
-             ((not (etok-matches-tx-p st tx etok)) (make-nvmefsres st (hc/hal-err 1 "ERR_ARG" 0) (vec) nil))
-             ((fx= (nvmeerasetx-phase tx) (ERASE-PH-ZERO-DURABLE))
-              (make-nvmefsres st (hc/hal-ok (ht/DvInt (ERASE-PH-ZERO-DURABLE)) 0) (vec (ERASE-PH-ZERO-DURABLE)) nil))
-             (t (nvme-fs-erase-flush-done st blk-idx etok flush-ok))))))))
+              (match (nvme-plan-erase-pass (nvmefsstate-qual st) blk-idx)
+                ((res/Err e) (fs-err st 1 e 0))
+                ((res/Ok segs)
+                 (let* ((seg (nth-seg segs seg-idx)) (wid (fx+ (nvmefsstate-write-seq st) 1))
+                        (pw (make-nvmependingwrite wid qid blk-idx blk-idx (nvmefsstate-attach-gen st)
+                              (WR-INFLIGHT) t fua blk-idx seg-idx is-ff))
+                        (tx2 (make-nvmeerasetx (nvmeerasetx-seq tx) blk-idx ph tot
+                               (fxor (nvmeerasetx-sub-mask tx) bit) (nvmeerasetx-done-mask tx)
+                               (nvmeerasetx-dur-mask tx) (nvmeerasetx-max-wid tx) t))
+                        (st2 (fs-upd st (nvmefsstate-erase-seq st) t t (nvmefsstate-held-mtok st)
+                               (nvmefsstate-rw-gen st) nil (nvmefsstate-media-retains-erased st) wid
+                               (cons pw (nvmefsstate-pending st)) (put er blk-idx tx2)
+                               (nvmefsstate-completed-erases st) (nvmefsstate-ready-blks st)
+                               (nvmefsstate-flush-pending st) (nvmefsstate-flush-frontier st)
+                               (nvmefsstate-flush-cid st) (nvmefsstate-flush-gen st))))
+                   (make-nvmefsres st2 (hc/hal-ok (ht/DvInt wid) 0) (vec wid (at seg 0) (at seg 1)) nil)))))))))))
 
   ;; Transition a TWO-PHASE erase on blk-idx from ERASE-PH-ZERO-DURABLE to ERASE-PH-FF-ISSUED.
-  ;; Refuses ERR_STATE until every zero-pass write is durable!
+  ;; Refuses ERR_STATE until every zero-pass segment write is durable (FUA/VWC=0 or completed FLUSH).
   (def nvme-fs-erase-ff-begin ((st NvmeFsState) (blk-idx i64) (etok (vec i64))) -> NvmeFsRes
     (let ((er (nvmefsstate-erasing st)))
       (cond
-        ((nvmefsstate-gen-ended st) (make-nvmefsres st (hc/hal-err 1 "ERR_STALE" 0) (vec) nil))
-        ((not (has er blk-idx)) (make-nvmefsres st (hc/hal-err 1 "ERR_ARG" 0) (vec) nil))
+        ((nvmefsstate-gen-ended st) (fs-err st 1 "ERR_STALE" 0))
+        ((not (has er blk-idx)) (fs-err st 1 "ERR_ARG" 0))
         (t
          (let ((tx (get er blk-idx)))
            (cond
-             ((not (etok-matches-tx-p st tx etok)) (make-nvmefsres st (hc/hal-err 1 "ERR_ARG" 0) (vec) nil))
-             ((not (fx= (nvmeerasetx-phase tx) (ERASE-PH-ZERO-DURABLE)))
-              (make-nvmefsres st (hc/hal-err 1 "ERR_STATE" (nvmeerasetx-phase tx)) (vec) nil))
+             ((not (etok-matches-tx-p st tx etok)) (fs-err st 1 "ERR_ARG" 0))
+             ((not (fx= (nvmeerasetx-phase tx) (ERASE-PH-ZERO-DURABLE))) (fs-err st 1 "ERR_STATE" (nvmeerasetx-phase tx)))
              (t
               (let* ((tx2 (make-nvmeerasetx (nvmeerasetx-seq tx) blk-idx (ERASE-PH-FF-ISSUED)
-                            (nvmeerasetx-total-segs tx) 0 0 t))
-                     (st2 (fs-with-io st (nvmefsstate-pending st) (put er blk-idx tx2)
-                            (nvmefsstate-completed-erases st) (nvmefsstate-flush-pending st)
-                            (nvmefsstate-flush-frontier st) (nvmefsstate-flush-cid st))))
+                            (nvmeerasetx-total-segs tx) 0 0 0 0 t))
+                     (st2 (fs-with-pe st (nvmefsstate-pending st) (put er blk-idx tx2)
+                            (nvmefsstate-completed-erases st) (nvmefsstate-ready-blks st))))
                 (make-nvmefsres st2 (hc/hal-ok (ht/DvInt (ERASE-PH-FF-ISSUED)) 0) etok nil)))))))))
 
-  ;; Complete an exclusive erase transaction on blk-idx. Success (all-ok=t) REQUIRES ERASE-PH-FF-DURABLE
-  ;; (all 0xFF-pass segments durable, preceded by durable 0x00 pass for TWO-PHASE) and live generation.
+  ;; Complete or abort an exclusive erase transaction on blk-idx. Success (all-ok=t) REQUIRES ERASE-PH-FF-DURABLE
+  ;; and live generation; abort (all-ok=nil) keeps blk-idx quarantined in ERASE-PH-ABORTED while any erase-pass
+  ;; write is still in-flight or lost so neither is-range-blank, admit-write nor begin-erase can overlap it.
   (def nvme-fs-complete-erase ((st NvmeFsState) (blk-idx i64) (etok (vec i64)) (all-ok bool)
                                (any-started bool) (delivered-untrusted bool)) -> NvmeFsRes
     (let ((er (nvmefsstate-erasing st)))
-      (cond
-        ((not (has er blk-idx)) (make-nvmefsres st (hc/hal-err 1 "ERR_ARG" 0) (vec) nil))
-        (t
-         (let ((tx (get er blk-idx)))
-           (cond
-             ((not (etok-matches-tx-p st tx etok)) (make-nvmefsres st (hc/hal-err 1 "ERR_ARG" 0) (vec) nil))
-             ((and all-ok (not (fx= (nvmeerasetx-phase tx) (ERASE-PH-FF-DURABLE))))
-              (make-nvmefsres st (hc/hal-err 1 "ERR_STATE" (nvmeerasetx-phase tx)) (vec) nil))
-             (t
-              (let* ((started (or any-started (nvmeerasetx-any-started tx) all-ok))
-                     (st-b (if started 1 0))
-                     (ok-b (if (and all-ok (not (nvmefsstate-gen-ended st))) 1 0))
-                     (r23 (acc/os-flash-outcome 3 st-b ok-b 0 (if delivered-untrusted 1 0) 0 0))
-                     (out (hc/hal-project-root23 r23 nil nil "ERR_DEV_FAULT" (ht/DvNone) 0))
-                     (er2 (del er blk-idx))
-                     (ce2 (if (fx= r23 0)
-                            (cons (vec (at etok 0) (at etok 1) (at etok 2) blk-idx)
-                                  (nvmefsstate-completed-erases st))
-                            (nvmefsstate-completed-erases st)))
-                     (st2 (fs-with-io st (nvmefsstate-pending st) er2 ce2
-                            (nvmefsstate-flush-pending st) (nvmefsstate-flush-frontier st)
-                            (nvmefsstate-flush-cid st))))
-                (make-nvmefsres st2 out etok nil)))))))))
+      (if (not (has er blk-idx)) (fs-err st 1 "ERR_ARG" 0)
+        (let ((tx (get er blk-idx)))
+          (cond
+            ((not (etok-matches-tx-p st tx etok)) (fs-err st 1 "ERR_ARG" 0))
+            ((and all-ok (not (fx= (nvmeerasetx-phase tx) (ERASE-PH-FF-DURABLE))))
+             (fs-err st 1 "ERR_STATE" (nvmeerasetx-phase tx)))
+            (t
+             (let* ((started (or any-started (nvmeerasetx-any-started tx) all-ok))
+                    (ok-b (if (and all-ok (not (nvmefsstate-gen-ended st))) 1 0))
+                    (r23 (acc/os-flash-outcome 3 (if started 1 0) ok-b 0 (if delivered-untrusted 1 0) 0 0))
+                    (out (hc/hal-project-root23 r23 nil nil "ERR_DEV_FAULT" (ht/DvNone) 0))
+                    (er2 (cond ((or (fx= r23 0) (nvme-fs-block-drained-p st blk-idx)) (del er blk-idx))
+                               (t (put er blk-idx (make-nvmeerasetx (nvmeerasetx-seq tx) blk-idx (ERASE-PH-ABORTED)
+                                                    (nvmeerasetx-total-segs tx) (nvmeerasetx-sub-mask tx)
+                                                    (nvmeerasetx-done-mask tx) (nvmeerasetx-dur-mask tx)
+                                                    (nvmeerasetx-max-wid tx) t)))))
+                    (ce2 (if (fx= r23 0)
+                           (cons (vec (at etok 0) (at etok 1) (at etok 2) blk-idx) (nvmefsstate-completed-erases st))
+                           (nvmefsstate-completed-erases st)))
+                    (rb2 (if (fx= r23 0) (put (nvmefsstate-ready-blks st) blk-idx t) (nvmefsstate-ready-blks st))))
+               (make-nvmefsres (fs-with-pe st (nvmefsstate-pending st) er2 ce2 rb2) out etok nil))))))))
 
   ;; True iff exact erase token (inc-lo, inc-hi, seq) completed in this backend attachment.
   (def nvme-fs-erase-completed-p ((st NvmeFsState) (etok (vec i64))) -> bool
@@ -1461,7 +1574,7 @@
           (t (all-ff-p s (fx+ i 1)))))
 
   ;; Section 6.5 rule 2: is-range-blank returns true ONLY for exact full-block all-0xFF readback with no
-  ;; active erase and no in-flight or lost write overlapping blk-idx on the current live attachment.
+  ;; active/aborted erase and no in-flight or lost write overlapping blk-idx on the current live attachment.
   (def nvme-fs-is-range-blank-p ((st NvmeFsState) (blk-idx i64) (readback str)) -> bool
     (let* ((q (nvmefsstate-qual st))
            (eb (nvmequal-erase-blk-lbas q))
@@ -1498,33 +1611,41 @@
                 (not (fx= (nvmependingwrite-attach-gen w) agen)))
           rest
           (let ((st (nvmependingwrite-status w)))
-            (cons (cond
-                    ((fx= st (WR-OK)) (hc/hal-ok (ht/DvNone) 0))
-                    ((fx= st (WR-CLEAN-ERR)) (hc/hal-err 1 "ERR_ARG" 0))
-                    (t (hc/hal-err 3 "ERR_DEV_FAULT" 0)))
+            (cons (cond ((fx= st (WR-OK)) (hc/hal-ok (ht/DvNone) 0))
+                        ((fx= st (WR-CLEAN-ERR)) (hc/hal-err 1 "ERR_ARG" 0))
+                        (t (hc/hal-err 3 "ERR_DEV_FAULT" 0)))
                   rest))))))
 
-  ;; Section 6.5 rule 5: check flush frontier before taking any queue barrier. If any covered write on any
-  ;; queue is still in-flight (and generation is live), returns wait=true so the caller waits before taking
-  ;; a barrier. Otherwise composes the flush via hc/hal-flush-compose.
-  (def nvme-fs-flush-check ((st NvmeFsState) (frontier i64) (flush-r23 i64)) -> NvmeFsRes
-    (let ((gen-ended (nvmefsstate-gen-ended st)) (agen (nvmefsstate-attach-gen st)))
-      (if (and (not gen-ended) (any-covered-inflight-p (nvmefsstate-pending st) frontier agen))
-        (make-nvmefsres st (hc/hal-ok (ht/DvNone) 0) (vec 0) t)
-        (let* ((cov (covered-write-outcomes (nvmefsstate-pending st) frontier agen))
-               (cmd-free (or (not (nvmequal-has-vwc (nvmefsstate-qual st))) (null cov)))
-               (rep (hc/hal-flush-compose cov gen-ended cmd-free flush-r23)))
-          (make-nvmefsres st (hc/flushreport-final rep)
-                          (vec (hc/flushreport-covered rep) (if cmd-free 1 0))
-                          nil)))))
+  ;; Advance any active erase tx whose pass segments are all done and covered by durable flush frontier.
+  (def- advance-erases-on-flush ((ks (list i64)) (er (map i64 NvmeEraseTx)) (frontier i64))
+      -> (map i64 NvmeEraseTx)
+    (if (null ks) er
+      (let* ((b (car ks)) (tx (get er b))
+             (ph (nvmeerasetx-phase tx))
+             (fmask (seg-full-mask (nvmeerasetx-total-segs tx)))
+             (cov (and (fx= (nvmeerasetx-done-mask tx) fmask)
+                       (fx> (nvmeerasetx-max-wid tx) 0)
+                       (fx<= (nvmeerasetx-max-wid tx) frontier)))
+             (er2 (cond
+                    ((and cov (fx= ph (ERASE-PH-ZERO-ISSUED)))
+                     (put er b (make-nvmeerasetx (nvmeerasetx-seq tx) b (ERASE-PH-ZERO-DURABLE)
+                                 (nvmeerasetx-total-segs tx) (nvmeerasetx-sub-mask tx) fmask fmask
+                                 (nvmeerasetx-max-wid tx) t)))
+                    ((and cov (fx= ph (ERASE-PH-FF-ISSUED)))
+                     (put er b (make-nvmeerasetx (nvmeerasetx-seq tx) b (ERASE-PH-FF-DURABLE)
+                                 (nvmeerasetx-total-segs tx) (nvmeerasetx-sub-mask tx) fmask fmask
+                                 (nvmeerasetx-max-wid tx) t)))
+                    (t er))))
+        (advance-erases-on-flush (cdr ks) er2 frontier))))
 
-  ;; Step 2 of 3-step flush: submit an NVMe FLUSH command under flush-cid once all writes <= frontier drained.
-  ;; Command-free flushes (VWC=0 or empty frontier) complete immediately without submitting a FLUSH SQE.
+  ;; Step 1 of flush: submit an NVMe FLUSH under flush-cid for frontier <= write-seq once all covered writes
+  ;; drained. Refuses frontier > write-seq (ERR_ARG) so writes admitted after FLUSH are never marked durable.
   (def nvme-fs-flush-submit ((st NvmeFsState) (frontier i64) (flush-cid i64)) -> NvmeFsRes
     (let ((agen (nvmefsstate-attach-gen st)))
       (cond
-        ((nvmefsstate-gen-ended st) (make-nvmefsres st (hc/hal-err 3 "ERR_STALE" 0) (vec) nil))
-        ((nvmefsstate-flush-pending st) (make-nvmefsres st (hc/hal-err 1 "ERR_STATE" 0) (vec) nil))
+        ((nvmefsstate-gen-ended st) (fs-err st 3 "ERR_STALE" 0))
+        ((or (fx< frontier 0) (fx> frontier (nvmefsstate-write-seq st))) (fs-err st 1 "ERR_ARG" frontier))
+        ((nvmefsstate-flush-pending st) (fs-err st 1 "ERR_STATE" 0))
         ((any-covered-inflight-p (nvmefsstate-pending st) frontier agen)
          (make-nvmefsres st (hc/hal-ok (ht/DvNone) 0) (vec 0) t))
         (t
@@ -1532,28 +1653,37 @@
                 (cmd-free (or (not (nvmequal-has-vwc (nvmefsstate-qual st))) (null cov))))
            (cond
              (cmd-free
-              (let ((rep (hc/hal-flush-compose cov nil t 0)))
-                (make-nvmefsres st (hc/flushreport-final rep) (vec (hc/flushreport-covered rep) 1) nil)))
-             ((fx<= flush-cid 0)
-              (make-nvmefsres st (hc/hal-err 1 "ERR_ARG" 0) (vec) nil))
-             (t
-              (let ((st2 (fs-with-io st (nvmefsstate-pending st) (nvmefsstate-erasing st)
-                           (nvmefsstate-completed-erases st) t frontier flush-cid)))
-                (make-nvmefsres st2 (hc/hal-ok (ht/DvInt flush-cid) 0) (vec flush-cid 0) nil)))))))))
+              (let* ((rep (hc/hal-flush-compose cov nil t 0))
+                     (er2 (if (fx= (ht/dev-outcome-tag (hc/flushreport-final rep)) 0)
+                            (advance-erases-on-flush (map-keys (nvmefsstate-erasing st))
+                              (nvmefsstate-erasing st) frontier)
+                            (nvmefsstate-erasing st))))
+                (make-nvmefsres (fs-with-io st (nvmefsstate-pending st) er2 (nvmefsstate-completed-erases st)
+                                  (nvmefsstate-ready-blks st) nil 0 0 0)
+                  (hc/flushreport-final rep) (vec (hc/flushreport-covered rep) 1) nil)))
+             ((fx<= flush-cid 0) (fs-err st 1 "ERR_ARG" 0))
+             (t (make-nvmefsres (fs-with-io st (nvmefsstate-pending st) (nvmefsstate-erasing st)
+                                  (nvmefsstate-completed-erases st) (nvmefsstate-ready-blks st)
+                                  t frontier flush-cid agen)
+                  (hc/hal-ok (ht/DvInt flush-cid) 0) (vec flush-cid 0) nil))))))))
 
-  ;; Step 3 of 3-step flush: complete a pending FLUSH matched by flush-cid using Root 23 and hal-flush-compose.
-  (def nvme-fs-flush-complete ((st NvmeFsState) (flush-cid i64) (flush-ok bool) (lost-or-timeout bool))
-      -> NvmeFsRes
+  ;; Step 2 of flush: complete a pending FLUSH matched by (flush-cid, expected-gen) using Root 23 and
+  ;; hal-flush-compose; advances covered erase passes to *-DURABLE on success.
+  (def nvme-fs-flush-complete ((st NvmeFsState) (flush-cid i64) (expected-gen i64)
+                               (flush-ok bool) (lost-or-timeout bool)) -> NvmeFsRes
     (cond
-      ((nvmefsstate-gen-ended st) (make-nvmefsres st (hc/hal-err 3 "ERR_STALE" 0) (vec) nil))
-      ((or (not (nvmefsstate-flush-pending st)) (not (fx= (nvmefsstate-flush-cid st) flush-cid)))
-       (make-nvmefsres st (hc/hal-err 1 "ERR_STATE" 0) (vec) nil))
+      ((or (nvmefsstate-gen-ended st) (not (fx= expected-gen (nvmefsstate-attach-gen st)))) (fs-err st 3 "ERR_STALE" 0))
+      ((or (not (nvmefsstate-flush-pending st)) (not (fx= (nvmefsstate-flush-cid st) flush-cid))
+           (not (fx= (nvmefsstate-flush-gen st) expected-gen))) (fs-err st 1 "ERR_STATE" 0))
       (t
        (let* ((r23 (acc/os-flash-outcome 4 1 (if (and flush-ok (not lost-or-timeout)) 1 0)
                      0 0 0 (if lost-or-timeout 1 0)))
-              (cov (covered-write-outcomes (nvmefsstate-pending st) (nvmefsstate-flush-frontier st)
-                     (nvmefsstate-attach-gen st)))
+              (fr (nvmefsstate-flush-frontier st))
+              (cov (covered-write-outcomes (nvmefsstate-pending st) fr expected-gen))
               (rep (hc/hal-flush-compose cov nil nil r23))
-              (st2 (fs-with-io st (nvmefsstate-pending st) (nvmefsstate-erasing st)
-                     (nvmefsstate-completed-erases st) nil 0 0)))
-         (make-nvmefsres st2 (hc/flushreport-final rep) (vec (hc/flushreport-covered rep) 0) nil))))))
+              (er2 (if (fx= (ht/dev-outcome-tag (hc/flushreport-final rep)) 0)
+                     (advance-erases-on-flush (map-keys (nvmefsstate-erasing st)) (nvmefsstate-erasing st) fr)
+                     (nvmefsstate-erasing st))))
+         (make-nvmefsres (fs-with-io st (nvmefsstate-pending st) er2 (nvmefsstate-completed-erases st)
+                           (nvmefsstate-ready-blks st) nil 0 0 0)
+           (hc/flushreport-final rep) (vec (hc/flushreport-covered rep) 0) nil))))))

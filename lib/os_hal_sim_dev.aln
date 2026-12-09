@@ -21,12 +21,14 @@
     ;; 1. NVMe Identify fixture builders & controller presets
     sim-fill-bytes sim-patch-bytes sim-set-u8 sim-set-u16 sim-set-u32 sim-set-u64
     sim-nvme-make-id-ctrl sim-nvme-make-id-ns
-    SimNvmeVolatile make-simnvmevolatile simnvmevolatile-p simnvmevolatile-lba simnvmevolatile-data
+    SimNvmeVolatile make-simnvmevolatile simnvmevolatile-p simnvmevolatile-slba simnvmevolatile-count
+    simnvmevolatile-lba-data
     SimNvmeDelayed make-simnvmedelayed simnvmedelayed-p simnvmedelayed-iova simnvmedelayed-frame
     simnvmedelayed-byte-val
     SimNvmeCtrl make-simnvmectrl simnvmectrl-p simnvmectrl-cap-lo simnvmectrl-cap-hi simnvmectrl-ver
     simnvmectrl-cc simnvmectrl-csts simnvmectrl-aqa simnvmectrl-asq-lo simnvmectrl-asq-hi
     simnvmectrl-acq-lo simnvmectrl-acq-hi simnvmectrl-dstrd simnvmectrl-admin-tail simnvmectrl-io-queues
+    simnvmectrl-neg-io-queues simnvmectrl-sim-cqs simnvmectrl-sim-sqs
     simnvmectrl-id-ctrl simnvmectrl-id-ns simnvmectrl-lba-size simnvmectrl-num-lbas simnvmectrl-has-vwc
     simnvmectrl-durable simnvmectrl-volatile simnvmectrl-dma-lo simnvmectrl-dma-hi simnvmectrl-mapped-frames
     simnvmectrl-freed-frames simnvmectrl-delayed simnvmectrl-inject-cfs simnvmectrl-inject-timeout
@@ -158,17 +160,18 @@
   ;; 2. Deterministic NVMe Controller Simulator
   ;; ---------------------------------------------------------------------------
 
-  ;; One un-flushed volatile write buffered when VWC = 1.
-  (struct SimNvmeVolatile (lba i64) (data str))
+  ;; One un-flushed volatile write command (all-or-nothing persistence unit when VWC = 1).
+  (struct SimNvmeVolatile (slba i64) (count i64) (lba-data (map i64 str)))
 
   ;; One queued delayed DMA write (iova, frame-id, byte-val) testing post-unmap/retirement isolation.
   (struct SimNvmeDelayed (iova i64) (frame i64) (byte-val i64))
 
   ;; Deterministic NVMe controller model with registers, Identify fixtures, volatile/durable media,
-  ;; DMA frame tracking and fault-injection hooks.
+  ;; DMA frame tracking, Admin queue state and fault-injection hooks.
   (struct SimNvmeCtrl
     (cap-lo i64) (cap-hi i64) (ver i64) (cc i64) (csts i64) (aqa i64) (asq-lo i64) (asq-hi i64)
     (acq-lo i64) (acq-hi i64) (dstrd i64) (admin-tail i64) (io-queues i64)
+    (neg-io-queues i64) (sim-cqs (map i64 i64)) (sim-sqs (map i64 i64))
     (id-ctrl str) (id-ns str) (lba-size i64) (num-lbas i64) (has-vwc bool)
     (durable (map i64 str)) (volatile (list SimNvmeVolatile))
     (dma-lo i64) (dma-hi i64) (mapped-frames (map i64 i64)) (freed-frames (list i64))
@@ -186,7 +189,7 @@
   (def- make-ctrl-base ((ver i64) (lba-size i64) (num-lbas i64) (mdts i64) (awupf i64) (vwc i64)
                         (meta-size i64) (nsfeat i64) (nawupf i64) (nabo i64) (nabspf i64)) -> SimNvmeCtrl
     (make-simnvmectrl
-      (default-cap-lo) (default-cap-hi) ver 0 0 0 0 0 0 0 0 0 4
+      (default-cap-lo) (default-cap-hi) ver 0 0 0 0 0 0 0 0 0 4 0 (map) (map)
       (sim-nvme-make-id-ctrl mdts awupf vwc)
       (sim-nvme-make-id-ns num-lbas lba-size meta-size nsfeat nawupf nabo nabspf)
       lba-size num-lbas (fx= vwc 1) (map) nil 65536 4194304 (map) nil nil
@@ -225,6 +228,7 @@
       (simnvmectrl-aqa c) (simnvmectrl-asq-lo c) (simnvmectrl-asq-hi c)
       (simnvmectrl-acq-lo c) (simnvmectrl-acq-hi c) (simnvmectrl-dstrd c)
       (simnvmectrl-admin-tail c) (simnvmectrl-io-queues c)
+      (simnvmectrl-neg-io-queues c) (simnvmectrl-sim-cqs c) (simnvmectrl-sim-sqs c)
       (simnvmectrl-id-ctrl c) (simnvmectrl-id-ns c) (simnvmectrl-lba-size c)
       (simnvmectrl-num-lbas c) (simnvmectrl-has-vwc c) (simnvmectrl-durable c) (simnvmectrl-volatile c)
       (simnvmectrl-dma-lo c) (simnvmectrl-dma-hi c) (simnvmectrl-mapped-frames c)
@@ -304,7 +308,8 @@
       (make-simnvmectrl
         (simnvmectrl-cap-lo c) (simnvmectrl-cap-hi c) (simnvmectrl-ver c) new-cc new-csts
         new-aqa new-asq-lo new-asq-hi new-acq-lo new-acq-hi (simnvmectrl-dstrd c) new-tail
-        (simnvmectrl-io-queues c) (simnvmectrl-id-ctrl c) (simnvmectrl-id-ns c)
+        (simnvmectrl-io-queues c) (simnvmectrl-neg-io-queues c) (simnvmectrl-sim-cqs c) (simnvmectrl-sim-sqs c)
+        (simnvmectrl-id-ctrl c) (simnvmectrl-id-ns c)
         (simnvmectrl-lba-size c) (simnvmectrl-num-lbas c) (simnvmectrl-has-vwc c)
         (simnvmectrl-durable c) (simnvmectrl-volatile c) (simnvmectrl-dma-lo c) (simnvmectrl-dma-hi c)
         (simnvmectrl-mapped-frames c) (simnvmectrl-freed-frames c) (simnvmectrl-delayed c)
@@ -363,11 +368,12 @@
            (st-word (fxor (fxand phase 1) (fxshl status 1))))
       (sim-set-u16 b4 14 st-word)))
 
-  ;; Read latest visible LBA content (volatile overrides durable, unwritten reads all-0xFF).
+  ;; Read latest visible LBA content from command-level volatile list (newest command wins).
   (def- find-volatile-lba ((vs (list SimNvmeVolatile)) (lba i64)) -> (res/Option str)
     (cond
       ((null vs) (res/None))
-      ((fx= (simnvmevolatile-lba (car vs)) lba) (res/Some (simnvmevolatile-data (car vs))))
+      ((has (simnvmevolatile-lba-data (car vs)) lba)
+       (res/Some (get (simnvmevolatile-lba-data (car vs)) lba)))
       (t (find-volatile-lba (cdr vs) lba))))
 
   ;; Read current visible bytes of lba from SimNvmeCtrl (newest volatile, else durable, else all-0xFF).
@@ -390,43 +396,74 @@
     (if (fx>= i count) acc
       (read-lbas-loop c slba count (fx+ i 1) (cat acc (sim-nvme-read-lba c (fx+ slba i))))))
 
-  ;; Remove all older volatile entries for lba when a durable (FUA or VWC=0) write supersedes them.
+  ;; Remove lba from every older volatile command when a durable (FUA or VWC=0) write supersedes it.
   (def- drop-volatile-lba ((vs (list SimNvmeVolatile)) (lba i64)) -> (list SimNvmeVolatile)
-    (cond
-      ((null vs) nil)
-      ((fx= (simnvmevolatile-lba (car vs)) lba) (drop-volatile-lba (cdr vs) lba))
-      (t (cons (car vs) (drop-volatile-lba (cdr vs) lba)))))
+    (if (null vs) nil
+      (let* ((e (car vs)) (ld (simnvmevolatile-lba-data e))
+             (ld2 (if (has ld lba) (del ld lba) ld))
+             (rest (drop-volatile-lba (cdr vs) lba)))
+        (if (null (map-keys ld2)) rest
+          (cons (make-simnvmevolatile (simnvmevolatile-slba e) (simnvmevolatile-count e) ld2) rest)))))
 
-  ;; Apply a write of count LBAs to durable or volatile storage depending on fua and has-vwc.
-  ;; A durable write (FUA or VWC=0) immediately drops any older volatile entry for the same LBA.
-  (def- write-lbas-loop ((dur (map i64 str)) (vol (list SimNvmeVolatile)) (slba i64) (count i64)
-                         (lba-sz i64) (data str) (to-dur bool) (i i64))
-      -> (pair (map i64 str) (list SimNvmeVolatile))
+  ;; Apply one durable write of count LBAs to dur and drop superseded volatile entries.
+  (def- write-dur-loop ((dur (map i64 str)) (vol (list SimNvmeVolatile)) (slba i64) (count i64)
+                        (lba-sz i64) (data str) (i i64)) -> (pair (map i64 str) (list SimNvmeVolatile))
     (if (fx>= i count) (cons dur vol)
-      (let* ((chunk (sub data (fx* i lba-sz) (fx* (fx+ i 1) lba-sz)))
-             (lba (fx+ slba i)))
-        (if to-dur
-          (write-lbas-loop (put dur lba chunk) (drop-volatile-lba vol lba)
-            slba count lba-sz data to-dur (fx+ i 1))
-          (write-lbas-loop dur (cons (make-simnvmevolatile lba chunk) vol)
-            slba count lba-sz data to-dur (fx+ i 1))))))
+      (let ((chunk (sub data (fx* i lba-sz) (fx* (fx+ i 1) lba-sz))) (lba (fx+ slba i)))
+        (write-dur-loop (put dur lba chunk) (drop-volatile-lba vol lba) slba count lba-sz data (fx+ i 1)))))
 
-  ;; Commit all volatile entries in chronological order (oldest first) onto durable map.
+  ;; Build a single all-or-nothing lba-data map for one volatile write command [slba, slba + count).
+  (def- build-vol-cmd ((slba i64) (count i64) (lba-sz i64) (data str) (i i64) (m (map i64 str)))
+      -> (map i64 str)
+    (if (fx>= i count) m
+      (let ((chunk (sub data (fx* i lba-sz) (fx* (fx+ i 1) lba-sz))))
+        (build-vol-cmd slba count lba-sz data (fx+ i 1) (put m (fx+ slba i) chunk)))))
+
+  ;; Apply a write of count LBAs to durable or as one atomic volatile command depending on fua and has-vwc.
+  (def- write-lbas-cmd ((dur (map i64 str)) (vol (list SimNvmeVolatile)) (slba i64) (count i64)
+                        (lba-sz i64) (data str) (to-dur bool))
+      -> (pair (map i64 str) (list SimNvmeVolatile))
+    (if to-dur
+      (write-dur-loop dur vol slba count lba-sz data 0)
+      (cons dur (cons (make-simnvmevolatile slba count (build-vol-cmd slba count lba-sz data 0 (map))) vol))))
+
+  ;; Merge all entries of one command's lba-data map into dur.
+  (def- apply-lba-map ((dur (map i64 str)) (ld (map i64 str)) (ks (list i64))) -> (map i64 str)
+    (if (null ks) dur
+      (let ((k (car ks)))
+        (apply-lba-map (put dur k (get ld k)) ld (cdr ks)))))
+
+  ;; Commit all volatile commands in chronological order (oldest first) onto durable map.
   (def- flush-volatile-list ((dur (map i64 str)) (vs (list SimNvmeVolatile))) -> (map i64 str)
     (if (null vs) dur
-      (let ((e (car vs)))
-        (flush-volatile-list (put dur (simnvmevolatile-lba e) (simnvmevolatile-data e)) (cdr vs)))))
+      (let ((ld (simnvmevolatile-lba-data (car vs))))
+        (flush-volatile-list (apply-lba-map dur ld (map-keys ld)) (cdr vs)))))
 
-  ;; Validate PRP1/PRP2 against DMA window [dma-lo, dma-hi) and transfer byte-len.
-  (def- sim-prp-ok-p ((c SimNvmeCtrl) (prp1 i64) (prp2 i64) (byte-len i64)) -> bool
+  ;; Validate every PRP list page entry is 4 KiB aligned, inside [dlo, dhi), distinct from p1-pg/p2 and unique.
+  (def- sim-prp-list-ok-p ((ps (list i64)) (dlo i64) (dhi i64) (p1-pg i64) (p2 i64) (seen (map i64 bool))) -> bool
+    (if (null ps) t
+      (let ((pg (car ps)))
+        (if (or (not (fx= (fxand pg 4095) 0)) (fx< pg dlo) (fx> 4096 (fx- dhi pg))
+                (fx= pg p1-pg) (fx= pg p2) (has seen pg))
+          nil
+          (sim-prp-list-ok-p (cdr ps) dlo dhi p1-pg p2 (put seen pg t))))))
+
+  ;; Validate PRP1/PRP2 and optional PRP list pages against DMA window [dma-lo, dma-hi), byte-len & non-overlap.
+  (def- sim-prp-ok-p ((c SimNvmeCtrl) (prp1 i64) (prp2 i64) (prp-list (list i64)) (byte-len i64)) -> bool
     (let* ((dlo (simnvmectrl-dma-lo c)) (dhi (simnvmectrl-dma-hi c))
-           (pg-off (fxand prp1 4095)) (first-rem (fx- 4096 pg-off)))
-      (and (fx= (fxand prp1 3) 0) (fx>= prp1 dlo) (fx<= byte-len (fx- dhi prp1))
+           (pg-off (fxand prp1 4095)) (p1-pg (fx- prp1 pg-off)) (first-rem (fx- 4096 pg-off)))
+      (and (fx> byte-len 0) (fx= (fxand prp1 3) 0) (fx>= prp1 dlo) (fx<= byte-len (fx- dhi prp1))
            (cond
-             ((fx<= byte-len first-rem) (fx= prp2 0))
+             ((fx<= byte-len first-rem) (and (fx= prp2 0) (null prp-list)))
              ((fx<= byte-len (fx+ first-rem 4096))
-              (and (fx= (fxand prp2 4095) 0) (fx>= prp2 dlo) (fx<= 4096 (fx- dhi prp2))))
-             (t (and (fx= (fxand prp2 4095) 0) (fx>= prp2 dlo) (fx<= 4096 (fx- dhi prp2))))))))
+              (and (fx= (fxand prp2 4095) 0) (fx>= prp2 dlo) (fx<= 4096 (fx- dhi prp2))
+                   (not (fx= prp2 p1-pg)) (null prp-list)))
+             (t (let* ((rem-pgs (fx/ (fx+ (fx- byte-len first-rem) 4095) 4096))
+                       (ovlp (not (or (fx<= (fx+ prp2 4096) prp1) (fx>= prp2 (fx+ prp1 byte-len))))))
+                  (and (fx<= rem-pgs 512) (fx= (fxand prp2 4095) 0)
+                       (fx>= prp2 dlo) (fx<= 4096 (fx- dhi prp2)) (not ovlp)
+                       (fx= (length prp-list) rem-pgs)
+                       (sim-prp-list-ok-p prp-list dlo dhi p1-pg prp2 (map)))))))))
 
   ;; Rebuild ctrl after an I/O command updates durable/volatile maps and counters.
   (def- ctrl-with-io ((c SimNvmeCtrl) (dur (map i64 str)) (vol (list SimNvmeVolatile))
@@ -435,64 +472,88 @@
       (simnvmectrl-cap-lo c) (simnvmectrl-cap-hi c) (simnvmectrl-ver c) (simnvmectrl-cc c)
       (simnvmectrl-csts c) (simnvmectrl-aqa c) (simnvmectrl-asq-lo c) (simnvmectrl-asq-hi c)
       (simnvmectrl-acq-lo c) (simnvmectrl-acq-hi c) (simnvmectrl-dstrd c) (simnvmectrl-admin-tail c)
-      (simnvmectrl-io-queues c) (simnvmectrl-id-ctrl c) (simnvmectrl-id-ns c)
-      (simnvmectrl-lba-size c) (simnvmectrl-num-lbas c) (simnvmectrl-has-vwc c)
+      (simnvmectrl-io-queues c) (simnvmectrl-neg-io-queues c) (simnvmectrl-sim-cqs c) (simnvmectrl-sim-sqs c)
+      (simnvmectrl-id-ctrl c) (simnvmectrl-id-ns c) (simnvmectrl-lba-size c)
+      (simnvmectrl-num-lbas c) (simnvmectrl-has-vwc c)
       dur vol (simnvmectrl-dma-lo c) (simnvmectrl-dma-hi c) (simnvmectrl-mapped-frames c)
       (simnvmectrl-freed-frames c) (simnvmectrl-delayed c)
       (simnvmectrl-inject-cfs c) (simnvmectrl-inject-timeout c) (simnvmectrl-inject-bad-readback c)
       (simnvmectrl-inject-lost-cid c) (simnvmectrl-inject-unmatched c) wc fc (simnvmectrl-admin-count c)))
 
-  ;; Rebuild ctrl after an Admin SQE executes (updates admin-tail and admin-count).
-  (def- ctrl-with-admin ((c SimNvmeCtrl) (tail i64)) -> SimNvmeCtrl
+  ;; Rebuild ctrl after an Admin SQE executes (updates admin-tail, negotiated queues, created CQs/SQs & count).
+  (def- ctrl-with-admin ((c SimNvmeCtrl) (tail i64) (neg-q i64) (cqs (map i64 i64))
+                         (sqs (map i64 i64))) -> SimNvmeCtrl
     (make-simnvmectrl
       (simnvmectrl-cap-lo c) (simnvmectrl-cap-hi c) (simnvmectrl-ver c) (simnvmectrl-cc c)
       (simnvmectrl-csts c) (simnvmectrl-aqa c) (simnvmectrl-asq-lo c) (simnvmectrl-asq-hi c)
       (simnvmectrl-acq-lo c) (simnvmectrl-acq-hi c) (simnvmectrl-dstrd c) tail
-      (simnvmectrl-io-queues c) (simnvmectrl-id-ctrl c) (simnvmectrl-id-ns c)
-      (simnvmectrl-lba-size c) (simnvmectrl-num-lbas c) (simnvmectrl-has-vwc c)
+      (simnvmectrl-io-queues c) neg-q cqs sqs
+      (simnvmectrl-id-ctrl c) (simnvmectrl-id-ns c) (simnvmectrl-lba-size c)
+      (simnvmectrl-num-lbas c) (simnvmectrl-has-vwc c)
       (simnvmectrl-durable c) (simnvmectrl-volatile c) (simnvmectrl-dma-lo c) (simnvmectrl-dma-hi c)
       (simnvmectrl-mapped-frames c) (simnvmectrl-freed-frames c) (simnvmectrl-delayed c)
       (simnvmectrl-inject-cfs c) (simnvmectrl-inject-timeout c) (simnvmectrl-inject-bad-readback c)
       (simnvmectrl-inject-lost-cid c) (simnvmectrl-inject-unmatched c)
       (simnvmectrl-write-count c) (simnvmectrl-flush-count c) (fx+ (simnvmectrl-admin-count c) 1)))
 
-  ;; Execute a real 64-byte Admin SQE (Identify 0x06, Set Features 0x09, Create CQ 0x05, Create SQ 0x01)
-  ;; posted to the Admin SQ ring with wrapped tail < admin-depth, returning a real 16-byte CQE.
+  ;; Execute a real 64-byte Admin SQE (Identify 0x06, Set Features 0x09, Create CQ 0x05, Create SQ 0x01).
+  ;; Enforces programmed AQA depth, strict SQ tail advancement, CAP.MQES queue-depth cap, negotiated queue
+  ;; count and CQ-before-SQ ordering, returning a real 16-byte CQE.
   (def sim-nvme-submit-admin-sqe ((c SimNvmeCtrl) (sq-tail i64) (admin-depth i64) (phase i64) (sqe str))
       -> SimNvmeIoRes
-    (cond
-      ((simnvmectrl-inject-cfs c) (make-simnvmeiores c nil "ERR_DEV_FAULT" "" "" nil))
-      ((not (fx= (fxand (simnvmectrl-csts c) 1) 1)) (make-simnvmeiores c nil "ERR_STATE" "" "" nil))
-      ((or (not (fx= (len sqe) 64)) (fx< admin-depth 2) (fx< sq-tail 0) (fx>= sq-tail admin-depth))
-       (make-simnvmeiores c nil "ERR_ARG" "" "" nil))
-      (t
-       (let* ((dw0 (rd-u32 sqe 0))
-              (op (fxand dw0 255))
-              (cid (fxand (fxshr dw0 16) 65535))
-              (prp1 (rd-u52 sqe 24))
-              (dw10 (rd-u32 sqe 40))
-              (dw11 (rd-u32 sqe 44))
-              (prp-ok (and (fx= (fxand prp1 4095) 0) (fx>= prp1 (simnvmectrl-dma-lo c))
-                           (fx<= 4096 (fx- (simnvmectrl-dma-hi c) prp1))))
-              (c2 (ctrl-with-admin c sq-tail)))
-         (cond
-           ((fx= op 6)
-            (if (not prp-ok)
-              (make-simnvmeiores c nil "ERR_ARG" "" "" nil)
-              (let ((data (if (fx= dw10 1) (simnvmectrl-id-ctrl c) (simnvmectrl-id-ns c))))
-                (make-simnvmeiores c2 t "" (enc-cqe 0 sq-tail 0 cid phase 0) data nil))))
-           ((fx= op 9)
-            (if (not (fx= (fxand dw10 255) 7))
-              (make-simnvmeiores c nil "ERR_ARG" "" "" nil)
-              (let* ((req-q (fx+ (fxand dw11 65535) 1))
-                     (neg-q (if (fx< req-q (simnvmectrl-io-queues c)) req-q (simnvmectrl-io-queues c)))
-                     (r-dw0 (fxor (fx- neg-q 1) (fxshl (fx- neg-q 1) 16))))
-                (make-simnvmeiores c2 t "" (enc-cqe r-dw0 sq-tail 0 cid phase 0) "" nil))))
-           ((or (fx= op 5) (fx= op 1))
-            (if (or (not prp-ok) (fx<= (fxand dw10 65535) 0) (not (fx= (fxand dw11 1) 1)))
-              (make-simnvmeiores c nil "ERR_ARG" "" "" nil)
-              (make-simnvmeiores c2 t "" (enc-cqe 0 sq-tail 0 cid phase 0) "" nil)))
-           (t (make-simnvmeiores c nil "ERR_ARG" "" "" nil)))))))
+    (let* ((aqa-d (fx+ (fxand (simnvmectrl-aqa c) 4095) 1))
+           (exp-tail (fxmod (fx+ (simnvmectrl-admin-tail c) 1) (if (fx< aqa-d 2) 2 aqa-d)))
+           (max-q (fx+ (fxand (simnvmectrl-cap-lo c) 65535) 1))
+           (neg-cur (simnvmectrl-neg-io-queues c))
+           (cqs (simnvmectrl-sim-cqs c))
+           (sqs (simnvmectrl-sim-sqs c)))
+      (cond
+        ((simnvmectrl-inject-cfs c) (make-simnvmeiores c nil "ERR_DEV_FAULT" "" "" nil))
+        ((not (fx= (fxand (simnvmectrl-csts c) 1) 1)) (make-simnvmeiores c nil "ERR_STATE" "" "" nil))
+        ((or (not (fx= (len sqe) 64)) (fx< aqa-d 2) (not (fx= admin-depth aqa-d)) (not (fx= sq-tail exp-tail)))
+         (make-simnvmeiores c nil "ERR_ARG" "" "" nil))
+        (t
+         (let* ((dw0 (rd-u32 sqe 0))
+                (op (fxand dw0 255))
+                (cid (fxand (fxshr dw0 16) 65535))
+                (prp1 (rd-u52 sqe 24))
+                (dw10 (rd-u32 sqe 40))
+                (dw11 (rd-u32 sqe 44))
+                (prp-ok (and (fx= (fxand prp1 4095) 0) (fx>= prp1 (simnvmectrl-dma-lo c))
+                             (fx<= 4096 (fx- (simnvmectrl-dma-hi c) prp1)))))
+           (cond
+             ((fx= op 6)
+              (if (not prp-ok) (make-simnvmeiores c nil "ERR_ARG" "" "" nil)
+                (let ((data (if (fx= dw10 1) (simnvmectrl-id-ctrl c) (simnvmectrl-id-ns c))))
+                  (make-simnvmeiores (ctrl-with-admin c sq-tail neg-cur cqs sqs) t ""
+                    (enc-cqe 0 sq-tail 0 cid phase 0) data nil))))
+             ((fx= op 9)
+              (if (not (fx= (fxand dw10 255) 7)) (make-simnvmeiores c nil "ERR_ARG" "" "" nil)
+                (let* ((req-q (fx+ (fxand dw11 65535) 1))
+                       (neg-q (if (fx< req-q (simnvmectrl-io-queues c)) req-q (simnvmectrl-io-queues c)))
+                       (r-dw0 (fxor (fx- neg-q 1) (fxshl (fx- neg-q 1) 16))))
+                  (make-simnvmeiores (ctrl-with-admin c sq-tail neg-q cqs sqs) t ""
+                    (enc-cqe r-dw0 sq-tail 0 cid phase 0) "" nil))))
+             ((fx= op 5)
+              (let ((qid (fxand dw10 65535)) (qsz (fx+ (fxand (fxshr dw10 16) 65535) 1)))
+                (cond
+                  ((or (not prp-ok) (not (fx= (fxand dw11 1) 1))) (make-simnvmeiores c nil "ERR_ARG" "" "" nil))
+                  ((or (fx<= neg-cur 0) (fx< qid 1) (fx> qid neg-cur) (has cqs qid))
+                   (make-simnvmeiores c nil "ERR_STATE" "" "" nil))
+                  ((or (fx< qsz 2) (fx> qsz max-q)) (make-simnvmeiores c nil "ERR_LIMIT" "" "" nil))
+                  (t (make-simnvmeiores (ctrl-with-admin c sq-tail neg-cur (put cqs qid qsz) sqs) t ""
+                       (enc-cqe 0 sq-tail 0 cid phase 0) "" nil)))))
+             ((fx= op 1)
+              (let ((qid (fxand dw10 65535)) (qsz (fx+ (fxand (fxshr dw10 16) 65535) 1))
+                    (cqid (fxand (fxshr dw11 16) 65535)))
+                (cond
+                  ((or (not prp-ok) (not (fx= (fxand dw11 1) 1))) (make-simnvmeiores c nil "ERR_ARG" "" "" nil))
+                  ((or (fx<= neg-cur 0) (not (has cqs cqid)) (fx< qid 1) (fx> qid neg-cur) (has sqs qid))
+                   (make-simnvmeiores c nil "ERR_STATE" "" "" nil))
+                  ((or (fx< qsz 2) (fx> qsz max-q)) (make-simnvmeiores c nil "ERR_LIMIT" "" "" nil))
+                  (t (make-simnvmeiores (ctrl-with-admin c sq-tail neg-cur cqs (put sqs qid cqid)) t ""
+                       (enc-cqe 0 sq-tail 0 cid phase 0) "" nil)))))
+             (t (make-simnvmeiores c nil "ERR_ARG" "" "" nil))))))))
 
   ;; True iff byte-len fits within the controller's advertised MDTS (0 = PRP cap only).
   (def- sim-mdts-ok-p ((c SimNvmeCtrl) (byte-len i64)) -> bool
@@ -503,9 +564,9 @@
         (t (fx<= byte-len (fxshl 4096 mdts))))))
 
   ;; Execute a 64-byte NVMe I/O SQE (READ 0x02, WRITE 0x01, FLUSH 0x00) on SimNvmeCtrl.
-  ;; Enforces PRP validation, MDTS bounds, FUA/VWC durability, lost-CID/unmatched-CQE injection, and CSTS.CFS.
-  (def sim-nvme-submit-sqe ((c SimNvmeCtrl) (qid i64) (sq-head i64) (phase i64) (sqe str) (wdata str))
-      -> SimNvmeIoRes
+  ;; Enforces PRP1/PRP2 + prp-list non-overlap & window bounds, MDTS, FUA/VWC durability, lost/unmatched & CFS.
+  (def sim-nvme-submit-sqe ((c SimNvmeCtrl) (qid i64) (sq-head i64) (phase i64) (sqe str)
+                            (wdata str) (prp-list (list i64))) -> SimNvmeIoRes
     (cond
       ((simnvmectrl-inject-cfs c) (make-simnvmeiores c nil "ERR_DEV_FAULT" "" "" nil))
       ((not (fx= (len sqe) 64)) (make-simnvmeiores c nil "ERR_CORRUPT" "" "" nil))
@@ -532,40 +593,40 @@
            ((fx= op 2)
             (cond
               ((not (sim-mdts-ok-p c byte-len)) (make-simnvmeiores c nil "ERR_LIMIT" "" "" nil))
-              ((or (not (sim-prp-ok-p c prp1 prp2 byte-len)) (fx> (fx+ slba count) (simnvmectrl-num-lbas c)))
+              ((or (not (sim-prp-ok-p c prp1 prp2 prp-list byte-len)) (fx> (fx+ slba count) (simnvmectrl-num-lbas c)))
                (make-simnvmeiores c nil "ERR_ARG" "" "" nil))
               (t (let ((rdata (read-lbas-loop c slba count 0 "")))
                    (make-simnvmeiores c (not lost) (if lost "ERR_DEV_TIMEOUT" "") cqe rdata lost)))))
            ((fx= op 1)
             (cond
               ((not (sim-mdts-ok-p c byte-len)) (make-simnvmeiores c nil "ERR_LIMIT" "" "" nil))
-              ((or (not (sim-prp-ok-p c prp1 prp2 byte-len))
+              ((or (not (sim-prp-ok-p c prp1 prp2 prp-list byte-len))
                    (fx> (fx+ slba count) (simnvmectrl-num-lbas c))
                    (not (fx= (len wdata) byte-len)))
                (make-simnvmeiores c nil "ERR_ARG" "" "" nil))
               (t (let* ((to-dur (or fua (not (simnvmectrl-has-vwc c))))
-                        (upd (write-lbas-loop (simnvmectrl-durable c) (simnvmectrl-volatile c)
-                               slba count lba-sz wdata to-dur 0))
+                        (upd (write-lbas-cmd (simnvmectrl-durable c) (simnvmectrl-volatile c)
+                               slba count lba-sz wdata to-dur))
                         (c2 (ctrl-with-io c (car upd) (cdr upd)
                               (fx+ (simnvmectrl-write-count c) 1) (simnvmectrl-flush-count c))))
                    (make-simnvmeiores c2 (not lost) (if lost "ERR_DEV_TIMEOUT" "") cqe "" lost)))))
            (t (make-simnvmeiores c nil "ERR_ARG" "" "" nil)))))))
 
-  ;; Apply subset of volatile writes selected by bitmask reorder-mask onto durable map (arbitrary reordering).
+  ;; Apply subset of volatile commands selected by bitmask reorder-mask (all-or-nothing per command).
   (def- apply-cut-subset ((dur (map i64 str)) (vs (list SimNvmeVolatile)) (mask i64) (idx i64)) -> (map i64 str)
     (if (null vs) dur
-      (let* ((e (car vs))
+      (let* ((ld (simnvmevolatile-lba-data (car vs)))
              (keep (fx= (fxand (fxshr mask idx) 1) 1))
-             (dur2 (if keep (put dur (simnvmevolatile-lba e) (simnvmevolatile-data e)) dur)))
+             (dur2 (if keep (apply-lba-map dur ld (map-keys ld)) dur)))
         (apply-cut-subset dur2 (cdr vs) mask (fx+ idx 1)))))
 
-  ;; Simulate a sudden power cut: applies an arbitrary subset of un-flushed volatile writes (selected by
-  ;; reorder-mask), drops remaining volatile data, and resets controller CSTS.RDY = 0 and CC = 0.
+  ;; Simulate a sudden power cut: applies an arbitrary subset of un-flushed volatile commands (all-or-nothing
+  ;; per command, selected by reorder-mask), drops remaining volatile data, and resets CSTS.RDY = 0 and CC = 0.
   (def sim-nvme-power-cut ((c SimNvmeCtrl) (reorder-mask i64)) -> SimNvmeCtrl
     (let ((dur2 (apply-cut-subset (simnvmectrl-durable c) (reverse (simnvmectrl-volatile c)) reorder-mask 0)))
       (make-simnvmectrl
         (simnvmectrl-cap-lo c) (simnvmectrl-cap-hi c) (simnvmectrl-ver c) 0 0
-        0 0 0 0 0 (simnvmectrl-dstrd c) 0 (simnvmectrl-io-queues c)
+        0 0 0 0 0 (simnvmectrl-dstrd c) 0 (simnvmectrl-io-queues c) 0 (map) (map)
         (simnvmectrl-id-ctrl c) (simnvmectrl-id-ns c) (simnvmectrl-lba-size c) (simnvmectrl-num-lbas c)
         (simnvmectrl-has-vwc c) dur2 nil (simnvmectrl-dma-lo c) (simnvmectrl-dma-hi c)
         (simnvmectrl-mapped-frames c) (simnvmectrl-freed-frames c) (simnvmectrl-delayed c)
@@ -577,8 +638,9 @@
       (simnvmectrl-cap-lo c) (simnvmectrl-cap-hi c) (simnvmectrl-ver c) (simnvmectrl-cc c)
       (simnvmectrl-csts c) (simnvmectrl-aqa c) (simnvmectrl-asq-lo c) (simnvmectrl-asq-hi c)
       (simnvmectrl-acq-lo c) (simnvmectrl-acq-hi c) (simnvmectrl-dstrd c) (simnvmectrl-admin-tail c)
-      (simnvmectrl-io-queues c) (simnvmectrl-id-ctrl c) (simnvmectrl-id-ns c)
-      (simnvmectrl-lba-size c) (simnvmectrl-num-lbas c) (simnvmectrl-has-vwc c)
+      (simnvmectrl-io-queues c) (simnvmectrl-neg-io-queues c) (simnvmectrl-sim-cqs c) (simnvmectrl-sim-sqs c)
+      (simnvmectrl-id-ctrl c) (simnvmectrl-id-ns c) (simnvmectrl-lba-size c)
+      (simnvmectrl-num-lbas c) (simnvmectrl-has-vwc c)
       (simnvmectrl-durable c) (simnvmectrl-volatile c) (simnvmectrl-dma-lo c) (simnvmectrl-dma-hi c)
       m fr dl (simnvmectrl-inject-cfs c) (simnvmectrl-inject-timeout c) (simnvmectrl-inject-bad-readback c)
       (simnvmectrl-inject-lost-cid c) (simnvmectrl-inject-unmatched c)
@@ -826,14 +888,15 @@
          (make-simlinkres n2 t "" (hc/hal-ok (ht/DvInt frame-len) 0)
                           (vec (simnic-ifc-epoch n) buf-id gen frame-len))))))
 
-  ;; Kernel NIC buffer loan (frame_kind 2): rejects wrong group or wrong lifecycle ticket; installs the
-  ;; loaned DMA mapping into HalReg under the kernel dom=1 NIC DMA slot so slot revocation sweeps it!
+  ;; Kernel NIC buffer loan (frame_kind 2): rejects wrong group, wrong/retired ticket, quiesced interface,
+  ;; or non-RUNNING HalReg group; installs the loaned DMA mapping under kernel dom=1 NIC DMA slot.
   (def sim-nic-lend-buf ((n SimNic) (group-id i64) (ticket i64) (buf-id i64)) -> SimLinkRes
     (cond
-      ((or (not (fx= group-id (simnic-group-id n))) (not (fx= ticket (simnic-ticket n))) (fx<= buf-id 0))
-       (make-simlinkres n nil "ERR_RIGHTS" (hc/hal-err 1 "ERR_RIGHTS" 0) (vec)))
-      ((not (nic-group-running-p n))
+      ((or (simnic-quiesced n) (not (nic-group-running-p n)))
        (make-simlinkres n nil "ERR_STALE" (hc/hal-err 1 "ERR_STALE" 0) (vec)))
+      ((or (not (fx= group-id (simnic-group-id n))) (fx<= (simnic-ticket n) 0)
+           (not (fx= ticket (simnic-ticket n))) (fx<= buf-id 0))
+       (make-simlinkres n nil "ERR_RIGHTS" (hc/hal-err 1 "ERR_RIGHTS" 0) (vec)))
       (t
        (let* ((iova (fx+ 524288 (fx* buf-id 4096)))
               (req (hc/make-installreq 2 (simnic-dma-slot-id n) (simnic-dma-slot-epoch n)
@@ -985,16 +1048,27 @@
       (make-simlinkres n2 (not rel) "" (hc/hal-ok (ht/DvInt (CREDIT-LOST)) 0)
                        (vec (if rel 1 0) (CREDIT-LOST)))))
 
-  ;; Planned net-quiesce supersedes any in-progress automatic fault restart and disposes provisional resources.
-  ;; Retires active credits/loans to CREDIT-FENCED ONLY if backing is already released, else CREDIT-PENDING.
+  ;; Planned net-quiesce supersedes any in-progress automatic fault restart, closes HalReg admission
+  ;; immediately (RUNNING -> DRAINING via hal-power-latch + hal-begin-drain), retires the lifecycle ticket,
+  ;; and disposes provisional resources. Retires active credits/loans to CREDIT-FENCED ONLY if backing released.
   (def sim-nic-planned-quiesce ((n SimNic)) -> SimLinkRes
     (let* ((had-pending (simnic-fault-restart-pending n))
            (ret-st (if (simnic-backing-released n) (CREDIT-FENCED) (CREDIT-PENDING)))
-           (n2 (nic-update n (simnic-reg n) nil (simnic-next-credit-id n)
+           (r0 (simnic-reg n))
+           (gid (simnic-group-id n))
+           (r1 (if (fx= (hc/halreg-power-latch r0) 0) (hc/halres-reg (hc/hal-power-latch r0 1)) r0))
+           (req (hc/halreg-power-latch r1))
+           (r2 (if (fx= (hc/halgroup-state (hc/hal-group r1 gid)) (hc/GS-RUNNING))
+                 (hc/halres-reg (hc/hal-begin-drain r1 gid req))
+                 r1))
+           (n2 (make-simnic r2 gid (simnic-dev-id n) (simnic-drv-dom n) (simnic-drv-gen n)
+                 (simnic-dma-slot-id n) (simnic-dma-slot-epoch n) (simnic-ring-iova n) (simnic-ring-alias n)
+                 (simnic-ring-len n) (simnic-qual n) nil (simnic-speed-mbps n) (simnic-hw-addr n)
+                 (simnic-ifc-epoch n) 0 (simnic-next-credit-id n)
                  (retire-active-credits (simnic-credits n) ret-st)
                  (retire-active-loans (simnic-loans n) ret-st)
-                 (simnic-tx-emitted n) (simnic-rx-delivered n) (simnic-rx-dropped-oversize n)
-                 nil had-pending t (simnic-backing-released n))))
+                 (simnic-tx-emitted n) (simnic-rx-dropped-oversize n) (simnic-rx-delivered n)
+                 nil had-pending t (simnic-profile n) (simnic-backing-released n))))
       (make-simlinkres n2 t "" (hc/hal-ok (ht/DvInt (if had-pending 1 0)) 0)
                        (vec (if had-pending 1 0) ret-st))))
 
