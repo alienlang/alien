@@ -1835,6 +1835,7 @@
     (("rt_b_u8_vec_set_u56" "rt_fbip_u8_vec_set_u56") (cons 3 u8-vec-set-u56))
     (("rt_b_u8_vec_copy" "rt_fbip_u8_vec_copy") (cons 5 u8-vec-copy))
     (("rt_b_u8_vec_fill" "rt_fbip_u8_vec_fill") (cons 4 u8-vec-fill))
+    ("rt_b_u8_vec_eq_range" (cons 5 u8-vec-eq-range))
     ("rt_b_u8_vec_sum" (cons 1 u8-vec-sum))
     ("rt_b_u8_vec_find" (cons 3 u8-vec-find))
     ("rt_b_slice" (cons 3 slice))

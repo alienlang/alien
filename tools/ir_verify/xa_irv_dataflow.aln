@@ -838,6 +838,7 @@
       (52 (values 1 4 0 0))                 ;; cqo: reads rax, writes rdx
       (53 (values 1 2051 0 0))              ;; syscall: reads rax, writes rax/rcx/r11
       ((54 55) (values 194 194 0 0))        ;; rep movs: rcx(1), rsi(6), rdi(7) = 2+64+128=194
+      ((243 244) (values 131 130 0 0))      ;; rep stos: reads rax(0)/rcx(1)/rdi(7)=131, writes rcx(1)/rdi(7)=130
       ((56 69 189) (values (xav-bitm (xav-i2 ins)) (xav-bitm (xav-i1 ins)) 0 0))
       ;; bsf/bsr leave the destination unchanged for a zero source (ZF=1), so they read it too
       ((78 139) (values (fxor (xav-bitm (xav-i1 ins)) (xav-bitm (xav-i2 ins))) (xav-bitm (xav-i1 ins)) 0 0))

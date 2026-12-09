@@ -962,6 +962,30 @@
   '(routine "rt_fbip_u8_vec_fill" ((dst val) (off val) (cnt val) (b val)) -> (val)
      (attrs noguard) (tailcall "rt_w1f_u8_fill" dst off cnt b 1)))
 
+;; Checked byte-range equality between two u8-vecs: (u8-vec-eq-range a a-off b b-off count) -> bool.
+;; Validates both u8-vec receivers and unsigned bounds, charges Tier-1 sandbox fuel, and tailcalls the SIMD comparator.
+(def xa-air-rt-w1f-u8-vec-eq-range-routine ()
+  '(routine "rt_b_u8_vec_eq_range" ((a val) (aoff_v val) (b val) (boff_v val) (cnt_v val)) -> (val)
+     (let ((aw i64 (val->i64 a))
+           (bw i64 (val->i64 b)))
+       (if (!= (and aw 7) 5) (tailcall "rt_w1d_err_not_u8v_val" aw))
+       (if (!= (and (load i64 (i64->ptr aw) -5) 248) 248) (tailcall "rt_w1d_err_not_u8v_val" aw))
+       (if (!= (and bw 7) 5) (tailcall "rt_w1d_err_not_u8v_val" bw))
+       (if (!= (and (load i64 (i64->ptr bw) -5) 248) 248) (tailcall "rt_w1d_err_not_u8v_val" bw))
+       (if (!= (and (or (val->i64 aoff_v) (or (val->i64 boff_v) (val->i64 cnt_v))) 7) 0)
+         (tailcall "rt_prim_oob_val"))
+       (let ((aoff i64 (sar (val->i64 aoff_v) 3))
+             (boff i64 (sar (val->i64 boff_v) 3))
+             (cnt i64 (sar (val->i64 cnt_v) 3))
+             (alen i64 (load i64 (i64->ptr aw) 3))
+             (blen i64 (load i64 (i64->ptr bw) 3)))
+         (if (or (u> aoff alen) (u> boff blen) (u> cnt (- alen aoff)) (u> cnt (- blen boff)))
+           (tailcall "rt_prim_oob_val"))
+         (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ 1 (shr cnt 6))))
+         (if (== cnt 0) (ret (true)))
+         (if (and (== aw bw) (== aoff boff)) (ret (true)))
+         (tailcall "rt_w1d_eq_bytes_val" (+ (+ aw 11) aoff) cnt (+ (+ bw 11) boff) cnt)))))
+
 ;; Assembles all fd I/O, CRC32C, IEEE CRC-32, Adler-32, and u8-vec word/copy/fill routines into one flat list.
 (def xa-air-rt-w1f-routines ()
   (list (xa-air-rt-w1f-open-flags-routine)
@@ -1011,4 +1035,5 @@
         (xa-air-rt-w1f-fbip-u8-vec-copy-routine)
         (xa-air-rt-w1f-u8-fill-routine)
         (xa-air-rt-w1f-u8-vec-fill-routine)
-        (xa-air-rt-w1f-fbip-u8-vec-fill-routine)))
+        (xa-air-rt-w1f-fbip-u8-vec-fill-routine)
+        (xa-air-rt-w1f-u8-vec-eq-range-routine)))
