@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 43 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 55 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -359,7 +359,15 @@ template <typename C, typename I> inline auto al_at(const C& c, const I& idx) {
     return c[static_cast<std::size_t>(k)];
   } else { (void)c; (void)raw; return AlVal{}; }
 }
+template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
+  using D = std::decay_t<C>;
+  if constexpr (requires { std::tuple_size<D>::value; }) {
+    if constexpr (I < std::tuple_size_v<D>) return std::get<I>(c);
+    else return AlVal{};
+  } else { return al_at(c, static_cast<int64_t>(I)); }
+}
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
+template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }
 template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
   if constexpr (requires { a.insert(a.end(), b.begin(), b.end()); }) a.insert(a.end(), b.begin(), b.end());
   else { (void)b; }
@@ -419,6 +427,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
   else return AlVal(xs);
 }
 inline std::string al_format_sexp(const AlVal&) { return {}; }
+inline int64_t al_string_find(const std::string& s, const std::string& pat, int64_t start) {
+  if (start < 0 || static_cast<std::size_t>(start) > s.size()) return -1;
+  const auto pos = s.find(pat, static_cast<std::size_t>(start));
+  return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);
+}
 
 [[nodiscard]] AlVal xa_be_a64_r6_codegen_selftest_branch_sensitive_const_tag();
 [[nodiscard]] AlVal xa_be_a64_r6_codegen_selftest_tco_esc_out(auto fr_tco);
@@ -433,6 +446,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_be_a64_selftest_adversarial_audit_regressions_bjoin(auto cmod0, auto sb_tr_ir);
 [[nodiscard]] AlVal xa_be_a64_rotate_selftest();
 [[nodiscard]] AlVal xa_be_a64_mmio_selftest();
+[[nodiscard]] AlVal xa_be_a64_w13a_op_flags_insts(auto ms, auto j, auto op);
 
 /// Regression: GPR moves to or from the 16-byte FP parcopy temps (`mem-16tmp`/`mem-simd`) lower to 8-byte `ldur`/`stur`
 /// instead of being dropped, so mixed GPR/FP cycles closed through shared raw slots deliver every value.
@@ -5419,6 +5433,219 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
     return true;
   } else {
     throw std::runtime_error(al_str("a64 selftest: MMIO volatile load/store and hardware I/O fence regression"));
+  }
+}
+
+/// AIR-L fixture of one function `nm` whose cold block holds the call instruction text `call` (defining `r`), with
+/// `x` and `y` live across it; `blk-attr` is the cold block's attribute text (`cold`, or `handler` for the negative).
+[[nodiscard]] AlVal xa_be_a64_w13a_fn_src(auto nm, auto call, auto blk_attr) {
+  return al_cat("(func ", al_cat(nm, al_cat(" ((x val) (y val) (n i64)) -> (val) (attrs (effects read write alloc move hp trap div)) ", al_cat("(block entry ((x val) (y val) (n i64)) (= (c b1) (l.eq n (i 0))) (br c slow fast)) ", al_cat("(block slow () (attrs ", al_cat(blk_attr, al_cat(") ", al_cat(call, al_cat(" (jump j r)) ", al_cat("(block fast () (jump j y)) ", "(block j ((p val)) (= (lp i64) (l.val.bits p)) (= (s i64) (l.add lp n)) (= (q val) (l.fix.word s)) (ret x)))"))))))))));
+}
+
+/// Parsed AIR-L function of xa-be-a64-w13a-fn-src.
+[[nodiscard]] AlVal xa_be_a64_w13a_fn(auto nm, auto call, auto blk_attr) {
+  return al_tail(xa_air_parse_func(al_head(xa_std_parse_lisp(xa_be_a64_w13a_fn_src(nm, call, blk_attr)))));
+}
+
+/// MIR flags of the first instruction named `op` across the MIR blocks `blks` from block `i`, or -1.
+[[nodiscard]] AlVal xa_be_a64_w13a_op_flags(auto blks, auto i, auto op) {
+  if (i >= al_len(blks)) {
+    return int64_t{-1};
+  } else {
+    const auto r = xa_be_a64_w13a_op_flags_insts(al_at_c<4>(al_vec_ref(blks, i)), int64_t{0}, op);
+    if (r >= int64_t{0}) {
+      return r;
+    } else {
+      return xa_be_a64_w13a_op_flags(blks, al_fx_add(i, int64_t{1}), op);
+    }
+  }
+}
+
+/// MIR flags of the first instruction named `op` in minsts from `j`, or -1.
+[[nodiscard]] AlVal xa_be_a64_w13a_op_flags_insts(auto ms, auto j, auto op) {
+  if (j >= al_len(ms)) {
+    return int64_t{-1};
+  } else if (al_equal(al_at_c<0>(al_vec_ref(ms, j)), op)) {
+    return al_at_c<4>(al_vec_ref(ms, j));
+  } else {
+    return xa_be_a64_w13a_op_flags_insts(ms, al_fx_add(j, int64_t{1}), op);
+  }
+}
+
+/// MIR flags of the call `op` of fixture function `f` built with NHR callee map `nhr-m`.
+[[nodiscard]] AlVal xa_be_a64_w13a_call_flags(auto f, auto op, auto nhr_m) {
+  const auto mir = xa_be_a64_build_mir_with_scan_nhr(f, xa_air_ra_target_a64(), AlMap{}, nhr_m);
+  return xa_be_a64_w13a_op_flags(al_at_c<3>(al_nth(int64_t{0}, mir)), int64_t{0}, op);
+}
+
+/// True when the call `op` of `f` is (`want-p`) or is not a MIR cold safepoint (flag 256).
+[[nodiscard]] AlVal xa_be_a64_w13a_csp_is_p(auto f, auto op, auto nhr_m, auto want_p) {
+  const auto fl = xa_be_a64_w13a_call_flags(f, op, nhr_m);
+  return al_and(
+    (fl >= int64_t{0}),
+    [&]() -> AlVal {
+      return (al_truthy(want_p) ? ((fl & int64_t{259}) == int64_t{259}) : ((fl & int64_t{256}) == int64_t{0}));
+    }
+  );
+}
+
+/// MIR conversion checks: a safepoint `call.rt` / `call` in a cold block becomes a cold safepoint; a `nogc` runtime
+/// call, a `call.clo`, an NHR-demoted call, a hot-block call and any call of a function with a handler block stay
+/// ordinary. Returns nil or the first failing label.
+[[nodiscard]] AlVal xa_be_a64_w13a_mir_checks() {
+  const auto rt = xa_be_a64_w13a_fn("f_rt", "(= (r val) (call.rt (sym rt_add2) x y))", "cold");
+  const auto ng = xa_be_a64_w13a_fn("f_ng", "(= (r val) (call.rt (sym rt_b_ge) x y))", "cold");
+  const auto cl = xa_be_a64_w13a_fn("f_cl", "(= (r val) (call.clo y x))", "cold");
+  const auto us = xa_be_a64_w13a_fn("f_us", "(= (r val) (call (sym g) x y))", "cold");
+  const auto hd = xa_be_a64_w13a_fn("f_hd", "(= (r val) (call.rt (sym rt_add2) x y))", "handler");
+  const auto ht = xa_be_a64_w13a_fn("f_ht", "(= (r val) (call.rt (sym rt_add2) x y))", "loop-header");
+  if (!(al_truthy(xa_be_a64_w13a_csp_is_p(rt, "call.rt", nullptr, true)))) {
+    return "cold call.rt is not a cold safepoint";
+  } else if (!(al_truthy(xa_be_a64_w13a_csp_is_p(us, "call", nullptr, true)))) {
+    return "cold call is not a cold safepoint";
+  } else if (!(al_truthy(xa_be_a64_w13a_csp_is_p(ng, "call.rt", nullptr, nullptr)))) {
+    return "nogc call.rt became a cold safepoint";
+  } else if (!(al_truthy(xa_be_a64_w13a_csp_is_p(cl, "call.clo", nullptr, nullptr)))) {
+    return "call.clo became a cold safepoint";
+  } else if (!(al_truthy(xa_be_a64_w13a_csp_is_p(us, "call", al_put(AlMap{}, "g", true), nullptr)))) {
+    return "NHR-demoted call became a cold safepoint";
+  } else if (al_truthy(xa_be_a64_cold_csp_ok_p(hd))) {
+    return "handler function admitted cold safepoints";
+  } else if (!(al_truthy(xa_be_a64_w13a_csp_is_p(ht, "call.rt", nullptr, nullptr)))) {
+    return "hot-block call became a cold safepoint";
+  } else if (!(al_truthy(xa_air_ra_tgt_cold_calls_p(xa_air_ra_target_a64())) &&
+    al_truthy(xa_air_ra_tgt_cold_calls_p(xa_air_ra_target_x64())) &&
+    (!al_truthy(xa_air_ra_tgt_cold_calls_p(xa_air_ra_target_x64_nhr()))))) {
+    return "loop-exit cold-call target predicate";
+  } else {
+    return nullptr;
+  }
+}
+
+/// Instruction list of the compiled fixture function `f` (checked; `fast-p` selects the O(N) allocator), or nil on a
+/// compile error.
+[[nodiscard]] AlVal xa_be_a64_w13a_compile(auto f, auto fast_p) {
+  const auto r = xa_be_a64_compile_fn_with_tgt(
+    f,
+    AlMap{},
+    AlMap{},
+    xa_cmod_new(),
+    fast_p,
+    true,
+    xa_air_ra_target_a64()
+  );
+  if (al_truthy(xa_air_err_p(r))) {
+    return nullptr;
+  } else {
+    return al_nth(int64_t{0}, al_tail(r));
+  }
+}
+
+/// Emission and evidence checks on the compiled `f_rt` fixture: the cold block saves every value live across the call,
+/// reloads it after the result capture and scrubs its GC slot, and the `csp-v1` evidence records the frame, every call
+/// and the site. Returns nil or the first failing label.
+[[nodiscard]] AlVal xa_be_a64_w13a_emit_checks() {
+  const auto f_rt = xa_be_a64_w13a_fn("f_rt", "(= (r val) (call.rt (sym rt_add2) x y))", "cold");
+  const auto ir = xa_be_a64_w13a_compile(f_rt, nullptr);
+  const auto ir_fast = xa_be_a64_w13a_compile(f_rt, true);
+  const auto v = al_if(al_is_null(ir), [&]() { return std::vector<AlVal>{}; }, [&]() { return xa_air_list_to_vec(ir); });
+  const auto ev = al_if(al_is_null(ir), [&]() { return ""; }, [&]() { return xa_be_a64_csp_ev_text(v); });
+  const auto pr = xa_std_parse_lisp(ev);
+  if (al_is_null(ir)) {
+    return "f_rt fixture failed to compile";
+  } else if (al_is_null(ir_fast)) {
+    return "f_rt fixture failed to compile (and pass the post-RA check) with the O(N) allocator";
+  } else if (al_string_find(ev, "(site ", int64_t{0}) < int64_t{0}) {
+    return al_cat("no site record in the evidence: ", ev);
+  } else if (al_string_find(ev, "(call \"rt_add2\") 1)", int64_t{0}) < int64_t{0}) {
+    return al_cat("rt_add2 call record missing: ", ev);
+  } else if (!(al_is_pair(pr) && (xa_list_len(al_head(pr)) >= int64_t{7}))) {
+    return al_cat("evidence does not parse: ", ev);
+  } else if (al_string_find(xa_be_a64_mir_dump_ev(nullptr, ir), " (ev 1 (csp-v1 ", int64_t{0}) < int64_t{0}) {
+    return "dump evidence element shape";
+  } else if (!(al_equal(xa_be_a64_mir_dump_root(), "xa-air-a64-mir-dump-v2"))) {
+    return "dump root is not -v2";
+  } else if (al_string_find(xa_be_a64_mir_dump_head("a64-alien-s", nullptr, nullptr), "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil", int64_t{0}) < int64_t{0}) {
+    return "Typed Alien-S dump head";
+  } else if (al_truthy(xa_be_a64_csp_mode_ok_p(xa_cmod_new(), true, nullptr))) {
+    return "fast-RA / sandbox compile admitted cold safepoints";
+  } else if (al_truthy(xa_be_a64_csp_mode_ok_p(
+    xa_cmod_new(),
+    nullptr,
+    xa_sb_put(
+      "__acr_b_self",
+      al_list("rt_acr_self", "rt_acr_clo_self", int64_t{0}),
+      AlMap{}
+    )
+  ))) {
+    return "ACR compile admitted cold safepoints";
+  } else if (!(al_truthy(xa_be_a64_csp_mode_ok_p(xa_cmod_new(), nullptr, nullptr)))) {
+    return "stock compile refused cold safepoints";
+  } else {
+    return nullptr;
+  }
+}
+
+/// Evidence fixture: a counted frame (N = 3), a saved x1 around `bl rt_add2` with reload and scrub, and a noreturn trap.
+[[nodiscard]] AlVal xa_be_a64_w13a_ev_fixture() {
+  return al_list(
+    sexp(al_sym("lbl"), "f"),
+    sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+    sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+    sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{32}),
+    sexp(al_sym("movz"), int64_t{16}, int64_t{3}, int64_t{0}),
+    sexp(al_sym("stp-off"), int64_t{19}, int64_t{16}, int64_t{29}, int64_t{-2}),
+    sexp(al_sym("movz"), int64_t{16}, int64_t{7}, int64_t{0}),
+    sexp(al_sym("stp-off"), int64_t{16}, int64_t{16}, int64_t{29}, int64_t{-4}),
+    sexp(al_sym("cbz"), int64_t{0}, int64_t{9}),
+    sexp(al_sym("stur-x"), int64_t{1}, int64_t{29}, int64_t{-32}),
+    sexp(al_sym("mov-rr"), int64_t{0}, int64_t{19}),
+    sexp(al_sym("bl"), "rt_add2"),
+    sexp(al_sym("mov-rr"), int64_t{2}, int64_t{0}),
+    sexp(al_sym("ldur-x"), int64_t{1}, int64_t{29}, int64_t{-32}),
+    sexp(al_sym("movz"), int64_t{16}, int64_t{7}, int64_t{0}),
+    sexp(al_sym("stur-x"), int64_t{16}, int64_t{29}, int64_t{-32}),
+    sexp(al_sym("mov-rr"), int64_t{0}, int64_t{1}),
+    sexp(al_sym("ldur-x"), int64_t{19}, int64_t{29}, int64_t{-16}),
+    sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+    sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+    sexp(al_sym("ret")),
+    sexp(al_sym("lbl"), int64_t{9}),
+    sexp(al_sym("bl"), "rt_err_type"),
+    sexp(al_sym("brk"), int64_t{0})
+  );
+}
+
+/// Producer checks on the hand fixture: frame `(N . PEND)`, call origins and the recognized `val` site.
+[[nodiscard]] AlVal xa_be_a64_w13a_ev_checks() {
+  const auto v = xa_air_list_to_vec(xa_be_a64_w13a_ev_fixture());
+  const auto ev = xa_be_a64_csp_ev_text(v);
+  const auto want = al_cat("(csp-v1 3 7 (imap) (def) (use) (calls (11 (call \"rt_add2\") 1) (22 (rt trap) 0))", " (site 11 (plan (\"x1\" val -32))))");
+  if (al_equal(ev, want)) {
+    return nullptr;
+  } else {
+    return al_cat("fixture evidence ", ev, " != ", want);
+  }
+}
+
+/// W13-A selftest: MIR conversion, emission, producer evidence and the AArch64 RA cold-safepoint group; t on success,
+/// else an error naming the first failing check.
+[[nodiscard]] AlVal xa_be_a64_w13a_csp_selftest() {
+  const auto e1 = xa_be_a64_w13a_mir_checks();
+  if (!al_is_null(e1)) {
+    throw std::runtime_error(al_str(al_cat("w13a csp selftest (MIR): ", e1)));
+  } else {
+    const auto e2 = xa_be_a64_w13a_emit_checks();
+    if (!al_is_null(e2)) {
+      throw std::runtime_error(al_str(al_cat("w13a csp selftest (emit): ", e2)));
+    } else {
+      const auto e3 = xa_be_a64_w13a_ev_checks();
+      if (!al_is_null(e3)) {
+        throw std::runtime_error(al_str(al_cat("w13a csp selftest (evidence): ", e3)));
+      } else {
+        return true;
+      }
+    }
   }
 }
 

@@ -94,7 +94,7 @@ LEAN_MODULES := $(T9C_MODULES) tools/verify/xa_verify_t21.aln $(LEAN_MODULES)
 # alien-fmt source shards, in concatenation order: core/parser/analysis/flattening, macro folding, span-reindenting
 # emitter, macro discovery, self-test suite, then the tools/xa_fmt.aln CLI driver.
 FMT_MODULES := $(addprefix tools/fmt/xa_fmt_,core.aln fold.aln emit.aln discover.aln t15.aln t18.aln t18b.aln t21.aln t21a.aln selftest.aln) tools/xa_fmt.aln
-IR_VERIFY_MODULES := tools/ir_verify/xa_irv_core.aln tools/ir_verify/xa_ir_verify_r2_03.aln $(addprefix tools/ir_verify/xa_irv_,dataflow.aln encoder.aln air.aln mir.aln mir_step.aln mir_policy.aln mir_interproc.aln a64.aln a64_csp.aln a64_tier2.aln a64_frame.aln ct_air.aln ct.aln ct_a64.aln ct_leaf.aln ct_leaf_a64.aln tests_neg_a.aln tests_neg_b.aln tests_policy.aln tests_nhr.aln tests_a64.aln elf_bind.aln fpre.aln tests_sip.aln selftest.aln) tools/xa_ir_verify.aln
+IR_VERIFY_MODULES := tools/ir_verify/xa_irv_core.aln tools/ir_verify/xa_ir_verify_r2_03.aln $(addprefix tools/ir_verify/xa_irv_,dataflow.aln encoder.aln air.aln mir.aln mir_step.aln mir_policy.aln mir_interproc.aln a64.aln a64_csp.aln a64_csp_bind.aln a64_tier2.aln a64_frame.aln ct_air.aln ct.aln ct_a64.aln ct_leaf.aln ct_leaf_a64.aln tests_neg_a.aln tests_neg_b.aln tests_policy.aln tests_nhr.aln tests_a64.aln tests_a64_csp.aln elf_bind.aln fpre.aln tests_sip.aln selftest.aln) tools/xa_ir_verify.aln
 # alien CLI source shards, in concatenation order: core/parsing, daemon/JIT, compile/eval-fast, import/macro bundler,
 # verification/pruner/streams, then the tools/xa_cli.aln driver.
 CLI_MODULES := $(addprefix tools/alien_cli/xa_cli_,core.aln daemon_jit.aln compile.aln bundle.aln verify.aln) tools/xa_cli.aln
@@ -1005,7 +1005,7 @@ endif
 MLM_CFLAGS := -std=c11 -O2 -ffp-contract=off -fno-fast-math -fno-lto -Wall -Wextra -Werror
 MLM_UNITS := ampk_tier_scalar ampk_tier_neon ampk_tiers ampk_cpu ampk_ops_text
 # The cold validation, open, pool, state, sampler and tokenizer units, built for size (Section 7.1).
-MLM_COLD_UNITS := ampk_validate ampk_plan ampk_plan_ops ampk_run ampk_sample ampk_tok ampk_pool ampk_open
+MLM_COLD_UNITS := ampk_validate ampk_plan ampk_plan_ops ampk_run ampk_sample ampk_tok ampk_pool ampk_open ampk_ffi
 MLM_COLD_FLAGS := -Os
 MLM_TEST_JOBS ?= 4
 MLM_TEST_ARGS ?= --full
@@ -1301,6 +1301,7 @@ verify-alienhal: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib tests/run_alienhal_rot_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_bus_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_brokers_test.aln; \
+	build/alien-run --lib-dir lib tests/run_alienhal_flash_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_auth_rng_test.aln
 
 # Verify the AlienOS desktop decision kernel (Track osh-1): runtime witnesses, the AOSD1 golden vector and the
@@ -1377,6 +1378,9 @@ test-os-hal: build/alien-compiler build/alien build/alien-run build/alien-ir-ver
 	build/alien --caps none --lib-dir lib --file lib/os_rng.aln --bin "$$tmp/os_rng.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_power.aln --bin "$$tmp/os_power.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_power_xn.aln --bin "$$tmp/os_power_xn.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_flash_ro.aln --bin "$$tmp/os_hal_flash_ro.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_flash.aln --bin "$$tmp/os_hal_flash.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_sim_flash.aln --bin "$$tmp/os_hal_sim_flash.bin"; \
 	build/alien-run --lib-dir lib tests/run_os_hal_core_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_hal_leaf_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_hal_modularity_test.aln; \
@@ -1384,6 +1388,7 @@ test-os-hal: build/alien-compiler build/alien build/alien-run build/alien-ir-ver
 	build/alien-run --lib-dir lib tests/run_alienhal_rot_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_bus_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_brokers_test.aln; \
+	build/alien-run --lib-dir lib tests/run_alienhal_flash_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_auth_rng_test.aln
 
 # Run the AlienOS unified SMP + Ring-3 KVM suite (D4a MMIO/ISA MIR gate, pre-KVM ELF64/CLI/file guards,

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 193 fns, 0 structs | 35 effectful]
+// [Alien pure view (ts) | 196 fns, 0 structs | 37 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3443,8 +3443,41 @@ export function xaDumpAirA64FnsLoop(funcs: unknown, fnLblMap: unknown, dataMap: 
 }
 
 /**
+ * Evidence-bound variant of xa-dump-air-a64-fns-loop for a `-v2` dump with AIR-L: each function is compiled with
+ * xa-be-a64-compile-fn-ev, so its entry carries the `csp-v1` binding to the compiled AIR-L function; returns
+ * `(entry-texts-reversed . compiled-fns)`, the compiled functions in order for the dump's AIR-L section.
+ */
+export function xaDumpAirA64FnsEvLoop(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, target: unknown, svM: unknown, nhr: unknown, acc: unknown, fns: unknown): unknown {
+  if ((funcs === null)) {
+    return cons(acc, reverse(fns));
+  } else {
+    const afn = head(funcs);
+    const oldData = xaCmodXcmdata(cmod);
+    const res = xaBeA64CompileFnEv(afn, fnLblMap, dataMap, cmod, target, svM, nhr);
+    if (al_truthy(xaAirErrP(res))) {
+      throw new Error(tail(res));
+    } else {
+      const payload = tail(res);
+      const irList = nth(0n, payload);
+      const newCmod = nth(1n, payload);
+      const flbl = xaBeA64FnLbl(xaAirFnName(afn), fnLblMap);
+      const jtbls = xaDumpAirMirExtractJtbls(xaCmodXcmdata(newCmod), oldData, null, new Map(), null);
+      const entry = xaCat5(
+        xaCat5("(", xaIrSexpEsc(flbl), " ", al_str(nth(1n, nth(2n, payload))), " "),
+        al_str(nth(2n, nth(2n, payload))),
+        (al_truthy(xaAirVHasAttrP(xaAirFnAttrs(afn), "noguard")) ? " t\n" : " nil\n"),
+        xaDumpAirA64Insts(irList),
+        xaCat4(" ", xaDumpAirMirJtblsSexp(jtbls), nth(3n, payload), ")\n")
+      );
+      return xaDumpAirA64FnsEvLoop(tail(funcs), fnLblMap, dataMap, newCmod, target, svM, nhr, cons(entry, acc), cons(nth(4n, payload), fns));
+    }
+  }
+}
+
+/**
  * Lower and optimize a module through AIR-H, AIR-L, and AArch64 MIR, serializing all three stages into one
- * `(xa-air-a64-mir-dump <mode> <air-h> <air-l> <mir-fns>)` S-expression for `alien-ir-verify`.
+ * `(xa-air-a64-mir-dump-v2 <mode> <air-h> <air-l> <mir-fns>)` S-expression for `alien-ir-verify`, returned as its text
+ * chunks in order (a large module's dump exceeds the single-string limit; xa-dump-air-a64-write writes the chunks).
  */
 /** @caps (!jit !io !try) */
 export function xaDumpAirA64MirSexpCore(forms: unknown, o2: unknown): unknown {
@@ -3461,26 +3494,43 @@ export function xaDumpAirA64MirSexpCore(forms: unknown, o2: unknown): unknown {
   const cmod0b = xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0);
   const svM = xaBeA64ComputeSvLbls(lfuncs, fnLblMap);
   const sh = xaAirPrintMod(hmod);
-  const sl = xaAirPrintMod(lmod);
-  const smir = xaDumpAirA64FnsLoop(lfuncs, fnLblMap, dataMap, cmod0b, xaAirRaTargetA64(), svM, xaBeA64UserNhrFns(lfuncs, cmod0b), cons("(\n", null));
+  const er = xaDumpAirA64FnsEvLoop(lfuncs, fnLblMap, dataMap, cmod0b, xaAirRaTargetA64(), svM, xaBeA64UserNhrFns(lfuncs, cmod0b), null, null);
+  const sl = xaAirPrintMod(xaAirMkMod(xaAirModName(lmod), xaAirModData(lmod), tail(er), xaAirModAttrs(lmod)));
   const modeStr = (al_truthy(o2) ? "\"a64-o2\"" : "\"a64\"");
-  return xaCat5(xaCat5("(", xaBeA64MirDumpRoot(), " ", modeStr, ("\n" + sh)), "\n", sl, "\n", (smir + ")\n"));
+  return cons(
+    xaCat5("(", xaBeA64MirDumpRoot(), " ", modeStr, "\n"),
+    cons(sh, cons("\n", cons(sl, cons("\n(\n", reverse(cons("))\n", head(er)))))))
+  );
+}
+
+/** Write the dump text chunks `chunks` to `out-path` in order. */
+/** @caps (!fs-rw !io !try) */
+export function xaDumpAirA64Write(outPath: unknown, chunks: unknown): unknown {
+  const _w = writeFile(outPath, "");
+  return xaDumpAirA64Append(outPath, chunks);
+}
+
+/** Append each chunk of `chunks` to `out-path`, returning "OK". */
+/** @caps (!fs-rw !io !try) */
+export function xaDumpAirA64Append(outPath: unknown, chunks: unknown): unknown {
+  if ((chunks === null)) {
+    return "OK";
+  } else {
+    const _a = appendFile(outPath, head(chunks));
+    return xaDumpAirA64Append(outPath, tail(chunks));
+  }
 }
 
 /** Dump default `-O1` AIR-H/AIR-L/AArch64-MIR S-expressions to `out-path` (used by `alien-ir-verify --arch aarch64`). */
 /** @caps (!fs-rw !jit !io !try) */
 export function xaDumpAirA64MirTo(forms: unknown, outPath: unknown): unknown {
-  const src = xaDumpAirA64MirSexpCore(forms, null);
-  const _ = writeFile(outPath, src);
-  return "OK";
+  return xaDumpAirA64Write(outPath, xaDumpAirA64MirSexpCore(forms, null));
 }
 
 /** Dump `-O2` AIR-H/AIR-L/AArch64-MIR S-expressions to `out-path` for independent AArch64 `-O2` auditing. */
 /** @caps (!fs-rw !jit !io !try) */
 export function xaDumpAirA64MirO2To(forms: unknown, outPath: unknown): unknown {
-  const src = xaDumpAirA64MirSexpCore(forms, true);
-  const _ = writeFile(outPath, src);
-  return "OK";
+  return xaDumpAirA64Write(outPath, xaDumpAirA64MirSexpCore(forms, true));
 }
 
 /** Build a direct `(name -> (name nil arity))` label map for a Typed Alien-S routine list. */
