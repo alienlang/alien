@@ -648,6 +648,17 @@
            (equal hn "u8-vec-find")
            (xa-o2-is-var-p (car args) active))
          (cons t (cons (list (nth 1 args) nil active shad) (cons (list (nth 2 args) nil active shad) rem))))
+        ((and (equal argc 5) (equal hn "u8-vec-eq-range"))
+         (let* ((a0 (car args)) (a2 (nth 2 args))
+                (o1 (list (nth 1 args) nil active shad))
+                (o3 (list (nth 3 args) nil active shad))
+                (o4 (list (nth 4 args) nil active shad))
+                (base (cons o1 (cons o3 (cons o4 rem)))))
+           (cond
+             ((xa-o2-is-var-p a0 active)
+              (if (xa-o2-is-var-p a2 active) (cons t base) (cons t (cons (list a2 nil active shad) base))))
+             ((xa-o2-is-var-p a2 active) (cons t (cons (list a0 nil active shad) base)))
+             (t nil))))
         (t nil)))))
 
 ;; Recognizes pass-through (`0`) or in-place updatable (`1`: `*-vec-set`, `put`, `f64-vec-axpy`) self-TCO
