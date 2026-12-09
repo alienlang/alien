@@ -801,6 +801,7 @@ typedef struct {
     CUfunction vlm_fn[16];
     CUmodule vlm_flash_d80_mod;
     CUfunction vlm_flash_d80_fn;
+    CUfunction vlm_flash_d80_bm128_fn;
     /* FLUX.1 MMDiT / VAE kernels + cuBLASLt plans (rt_cuda_flux.h) */
     void *flux;
     void (*flux_teardown)(void *st);
