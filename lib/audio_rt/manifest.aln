@@ -25,6 +25,7 @@
   (import audio_rt.cert :as cert)
   (import audio_rt.cert_emit :as ce)
   (import audio_rt.kernels_w1 :as kw1)
+  (import audio_rt.kernels_w2 :as kw2)
 
   ;; Validated artifact bundle ready for atomic emission to disk.
   (struct ArtBundle
@@ -126,22 +127,27 @@
       (cat "[" acc "]")
       (json-ints (cdr xs) nil (cat acc (if first "" ", ") (str (car xs))))))
 
-  ;; Names of the built-in Wave 1 kernels supported by the CLI driver.
+  ;; Names of the built-in Wave 1 and Wave 2 kernels supported by the CLI driver.
   (def kernel-names () -> (list str)
-    (list "gain_mix" "biquad8" "svf16" "delay"
-          "gain_mix_unfused" "biquad8_unfused" "svf16_unfused" "delay_unfused"))
+    (list "gain_mix" "biquad8" "svf16" "delay" "synth64" "comp_lim"
+          "gain_mix_unfused" "biquad8_unfused" "svf16_unfused" "delay_unfused"
+          "synth64_unfused" "comp_lim_unfused"))
 
-  ;; Resolve a built-in Wave 1 kernel name into its lowered Program.
+  ;; Resolve a built-in kernel name into its lowered Program.
   (def kernel-program ((name str)) -> (res/Result sc/Program str)
     (cond
       ((equal name "gain_mix") (res/Ok (kw1/w1-gain-mix t)))
       ((equal name "biquad8") (res/Ok (kw1/w1-biquad8 t)))
       ((equal name "svf16") (res/Ok (kw1/w2-svf16 t)))
       ((equal name "delay") (res/Ok (kw1/w1-delay t)))
+      ((equal name "synth64") (res/Ok (kw2/w3-synth64 t)))
+      ((equal name "comp_lim") (res/Ok (kw2/w6-comp-lim t)))
       ((equal name "gain_mix_unfused") (res/Ok (kw1/w1-gain-mix nil)))
       ((equal name "biquad8_unfused") (res/Ok (kw1/w1-biquad8 nil)))
       ((equal name "svf16_unfused") (res/Ok (kw1/w2-svf16 nil)))
       ((equal name "delay_unfused") (res/Ok (kw1/w1-delay nil)))
+      ((equal name "synth64_unfused") (res/Ok (kw2/w3-synth64 nil)))
+      ((equal name "comp_lim_unfused") (res/Ok (kw2/w6-comp-lim nil)))
       (t (res/Err (cat "unknown kernel: " name)))))
 
   ;; Compute the exact static call work bound of a validated Program (exact integer string).
