@@ -259,57 +259,61 @@
              ((b3 !u8-vec) (fill-rect! b2 bw bh x y s h rgba clip)))
         (if (fx< rx bw) (fill-rect! b3 bw bh rx y s h rgba clip) b3))))
 
-  ;; Set one opaque pixel at (x, y) if inside clip and [0, bw) x [0, bh).
-  (def- set-px! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (r i64) (g i64) (b i64) (clip (vec i64))) -> !u8-vec
-    (if (and (fx>= x (max-i 0 (vec-ref clip 0))) (fx< x (min-i bw (vec-ref clip 2)))
-             (fx>= y (max-i 0 (vec-ref clip 1))) (fx< y (min-i bh (vec-ref clip 3))))
-      (let* ((off (fxshl (fx+ (fx* y bw) x) 2))
-             ((b1 !u8-vec) (u8-vec-set buf off r))
-             ((b2 !u8-vec) (u8-vec-set b1 (fx+ off 1) g))
-             ((b3 !u8-vec) (u8-vec-set b2 (fx+ off 2) b)))
-        (u8-vec-set b3 (fx+ off 3) 255))
+  ;; Pack opaque RGBA channels (r, g, b, 255) into little-endian u32 word matching memory byte order [r, g, b, 255].
+  (def- rgba-le-u32 ((r i64) (g i64) (b i64)) -> i64
+    (fxor (fxand r 255)
+          (fxor (fxshl (fxand g 255) 8)
+                (fxor (fxshl (fxand b 255) 16) (fxshl 255 24)))))
+
+  ;; Set one opaque pixel at (x, y) using one 32-bit store u8-vec-set-u32 when inside [cx0, cx1) x [cy0, cy1).
+  (def- set-px-le! ((buf !u8-vec) (bw i64) (x i64) (y i64) (le-px i64)
+                    (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)) -> !u8-vec
+    (if (and (fx>= x cx0) (fx< x cx1) (fx>= y cy0) (fx< y cy1))
+      (u8-vec-set-u32 buf (fxshl (fx+ (fx* y bw) x) 2) le-px)
       buf))
 
-  ;; Draw one row of glyph bits at (gx, py) across columns col..7.
-  (def- glyph-cols! ((buf !u8-vec) (bw i64) (bh i64) (gx i64) (py i64) (bits i64) (col i64)
-                     (r i64) (g i64) (b i64) (clip (vec i64))) -> !u8-vec
+  ;; Draw one row of glyph bits at (gx, py) across columns col..7 using packed u8-vec-set-u32 stores.
+  (def- glyph-cols! ((buf !u8-vec) (bw i64) (gx i64) (py i64) (bits i64) (col i64)
+                     (le-px i64) (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)) -> !u8-vec
     (if (fx>= col 8)
       buf
       (let (((b1 !u8-vec)
              (if (not (fx= (fxand (fxshr bits (fx- 7 col)) 1) 0))
-               (set-px! buf bw bh (fx+ gx col) py r g b clip)
+               (set-px-le! buf bw (fx+ gx col) py le-px cx0 cy0 cx1 cy1)
                buf)))
-        (glyph-cols! b1 bw bh gx py bits (fx+ col 1) r g b clip))))
+        (glyph-cols! b1 bw gx py bits (fx+ col 1) le-px cx0 cy0 cx1 cy1))))
 
   ;; Draw one 8x16 glyph from os_ui_font for raw byte ch (os-ui-font-row maps bytes outside 0x20..0x7e to '?').
-  (def- glyph-rows! ((buf !u8-vec) (bw i64) (bh i64) (gx i64) (gy i64) (ch i64) (row i64)
-                     (r i64) (g i64) (b i64) (clip (vec i64))) -> !u8-vec
+  (def- glyph-rows! ((buf !u8-vec) (bw i64) (gx i64) (gy i64) (ch i64) (row i64)
+                     (le-px i64) (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)) -> !u8-vec
     (if (fx>= row 16)
       buf
-      (let* ((bits (font/os-ui-font-row ch row))
-             ((b1 !u8-vec) (if (fx= bits 0) buf (glyph-cols! buf bw bh gx (fx+ gy row) bits 0 r g b clip))))
-        (glyph-rows! b1 bw bh gx gy ch (fx+ row 1) r g b clip))))
+      (let* ((py (fx+ gy row))
+             (bits (if (and (fx>= py cy0) (fx< py cy1)) (font/os-ui-font-row ch row) 0))
+             ((b1 !u8-vec) (if (fx= bits 0) buf (glyph-cols! buf bw gx py bits 0 le-px cx0 cy0 cx1 cy1))))
+        (glyph-rows! b1 bw gx gy ch (fx+ row 1) le-px cx0 cy0 cx1 cy1))))
 
   ;; Draw text string s with os_ui_font starting at (x, y) clipped to clip; every byte outside 0x20..0x7e maps to '?'.
   (def- draw-text! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (s str) (rgba i64) (clip (vec i64))) -> !u8-vec
-    (draw-text-loop! buf bw bh x y s 0 (len s)
-                     (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255) (fxand (fxshr rgba 8) 255) clip))
+    (let ((cx0 (max-i 0 (vec-ref clip 0))) (cy0 (max-i 0 (vec-ref clip 1)))
+          (cx1 (min-i bw (vec-ref clip 2))) (cy1 (min-i bh (vec-ref clip 3)))
+          (le-px (rgba-le-u32 (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255) (fxand (fxshr rgba 8) 255))))
+      (draw-text-loop! buf bw x y s 0 (len s) le-px cx0 cy0 cx1 cy1)))
 
   ;; Loop behind draw-text! (passes raw byte directly to glyph-rows! -> font/os-ui-font-row, overflow-safe x).
-  (def- draw-text-loop! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (s str) (i i64) (n i64)
-                         (r i64) (g i64) (b i64) (clip (vec i64))) -> !u8-vec
-    (let ((cx0 (max-i 0 (vec-ref clip 0))) (cx1 (min-i bw (vec-ref clip 2))))
-      (if (or (fx>= i n) (fx>= x cx1))
-        buf
-        (let* ((dx (fx* i 8))
-               (gx (add-clamp-hi x dx cx1)))
-          (if (fx>= gx cx1)
-            buf
-            (let (((b1 !u8-vec)
-                   (if (fx<= (add-clamp-hi gx 8 cx1) cx0)
-                     buf
-                     (glyph-rows! buf bw bh gx y (byte s i) 0 r g b clip))))
-              (draw-text-loop! b1 bw bh x y s (fx+ i 1) n r g b clip)))))))
+  (def- draw-text-loop! ((buf !u8-vec) (bw i64) (x i64) (y i64) (s str) (i i64) (n i64)
+                         (le-px i64) (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)) -> !u8-vec
+    (if (or (fx>= i n) (fx>= x cx1))
+      buf
+      (let* ((dx (fx* i 8))
+             (gx (add-clamp-hi x dx cx1)))
+        (if (fx>= gx cx1)
+          buf
+          (let (((b1 !u8-vec)
+                 (if (fx<= (add-clamp-hi gx 8 cx1) cx0)
+                   buf
+                   (glyph-rows! buf bw gx y (byte s i) 0 le-px cx0 cy0 cx1 cy1))))
+            (draw-text-loop! b1 bw x y s (fx+ i 1) n le-px cx0 cy0 cx1 cy1))))))
 
   ;; Copy one clipped scanline of an RGBA8 source string into buf at row dy, forcing every alpha byte to 255.
   (def- blit-row-opaque! ((buf !u8-vec) (src str) (dst-off i64) (src-off i64) (rem i64)) -> !u8-vec
@@ -562,9 +566,20 @@
       (let (((b0 !u8-vec) (u8-vec-make (fxshl (fx* w strip-h) 2) 0)))
         (draw-strip-into! b0 w strip-h strip-h st clock-str))))
 
-  ;; Compare bytes [i, n) of two u8-vecs.
+  ;; Compare bytes [i, n) of two u8-vecs: 56 bytes/iter (8 x u8-vec-u56-at) fast path + scalar tail.
   (def- eq-bytes-loop ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
     (cond
+      ((fx<= (fx+ i 56) n)
+       (if (and (fx= (u8-vec-u56-at a i) (u8-vec-u56-at b i))
+                (fx= (u8-vec-u56-at a (fx+ i 7)) (u8-vec-u56-at b (fx+ i 7)))
+                (fx= (u8-vec-u56-at a (fx+ i 14)) (u8-vec-u56-at b (fx+ i 14)))
+                (fx= (u8-vec-u56-at a (fx+ i 21)) (u8-vec-u56-at b (fx+ i 21)))
+                (fx= (u8-vec-u56-at a (fx+ i 28)) (u8-vec-u56-at b (fx+ i 28)))
+                (fx= (u8-vec-u56-at a (fx+ i 35)) (u8-vec-u56-at b (fx+ i 35)))
+                (fx= (u8-vec-u56-at a (fx+ i 42)) (u8-vec-u56-at b (fx+ i 42)))
+                (fx= (u8-vec-u56-at a (fx+ i 49)) (u8-vec-u56-at b (fx+ i 49))))
+         (eq-bytes-loop a b (fx+ i 56) n)
+         nil))
       ((fx>= i n) t)
       ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
       (t (eq-bytes-loop a b (fx+ i 1) n))))
