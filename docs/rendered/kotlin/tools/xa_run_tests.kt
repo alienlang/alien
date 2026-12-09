@@ -2876,6 +2876,14 @@ fun xrtMtMlJobs(cfg: Any?): Any? {
             env,
             wd,
             180L
+        ),
+        xrtCmdJob(
+            "gc-los-nonmoving",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/gc_los_nonmoving_test.aln", null),
+            env,
+            wd,
+            180L
         )
     )
 }

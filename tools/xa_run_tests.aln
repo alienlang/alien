@@ -1793,7 +1793,8 @@
       (xrt-cmd-job "r2-r3-crc32-adler32" "" (xrt-aln-script repo "tests/multi_target/r2_r3_crc32_adler32_test.aln" nil) env wd 180)
       (xrt-cmd-job "w13a-csp-targets" "" (xrt-aln-script repo "tests/multi_target/w13a_csp_targets_test.aln" nil) env wd 300)
       (xrt-cmd-job "a64-neon-autovec" "" (xrt-aln-script repo "tests/multi_target/a64_neon_autovec_test.aln" nil) env wd 300)
-      (xrt-cmd-job "r1-u8-vec-word-copy-fill" "" (xrt-aln-script repo "tests/multi_target/r1_u8_vec_word_copy_fill_test.aln" nil) env wd 180))))
+      (xrt-cmd-job "r1-u8-vec-word-copy-fill" "" (xrt-aln-script repo "tests/multi_target/r1_u8_vec_word_copy_fill_test.aln" nil) env wd 180)
+      (xrt-cmd-job "gc-los-nonmoving" "" (xrt-aln-script repo "tests/multi_target/gc_los_nonmoving_test.aln" nil) env wd 180))))
 
 ;; Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order.
 (def- xrt-wave1-core-jobs (repo need-cd wd self-exe script-path env-s env-m5b)
