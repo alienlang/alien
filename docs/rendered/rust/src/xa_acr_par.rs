@@ -472,12 +472,18 @@ fn xa_acr_par_spawn_routines() -> Val {
                                                 vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("act")], 24, sym("srsp")]
                                             ]
                                         ],
-                                        vec![sym("xadd"), sym("i64"), vec![sym("i64->ptr"), sym("w")], 56, 1],
                                         vec![sym("call-void"), "rt_acr_tbl_insert", sym("act")],
                                         vec![
                                             sym("let"),
                                             vec![vec![sym("wake_peer"), sym("i64"), 0], vec![sym("need_wake"), sym("i64"), 0]],
                                             vec![sym("call-void"), "rt_spin_lock", sym("w")],
+                                            vec![
+                                                sym("store"),
+                                                sym("i64"),
+                                                vec![sym("i64->ptr"), sym("w")],
+                                                56,
+                                                vec![sym("+"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("w")], 56], 1]
+                                            ],
                                             vec![sym("call-void"), "rt_acr_runq_push_locked", sym("w"), sym("act")],
                                             vec![
                                                 sym("if"),

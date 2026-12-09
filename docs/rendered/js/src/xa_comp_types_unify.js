@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 171 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 172 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -354,7 +354,7 @@ function xaGtypAbsorbDeepLoop(stk, subst, n) {
   if ((stk === null)) {
     return subst;
   } else {
-    const _c = xaGtypSizeChk(n, (4n * xaGtypSizeLim()));
+    const _c = xaGtypSizeChkIn(n, (4n * xaGtypSizeLim()), subst);
     const fk = xaGtypFlexBotKey(head(stk), subst);
     const subst_2 = (
       (fk === null)
@@ -1058,7 +1058,7 @@ function xaGtypEffTpRecheck(fn, frec, ghit, tpavl, neg, state, w) {
   const fntps = xaSbGetVal((" ?gfntp:" + fn), st0);
   const sktmap = xaGtypRetOnlyTmap(fn, rawps, st0, ((fntps === null) ? null : xaGtypSkolemTmap(fntps, null)));
   const ptypes = xaRestFixPtypes(fn, st0, xaGtypRawList(rawps, sktmap, st0, null));
-  const dyni = xaGtypInitDyn(st0, wlim, w);
+  const dyni = xaGtypWithFn(fn, xaGtypInitDyn(st0, wlim, w));
   const gret = ((tail(ghit) === null) ? xaSbGetVal(fn, grtbl) : null);
   const gfr = (
     ((gret === null) || al_truthy(xaGtypWidenedP(gret)))
@@ -1618,7 +1618,7 @@ function xaGtypUnifyLoopN(stk, subst, n0) {
     const pr = head(stk);
     const rem = tail(stk);
     const n = (n0 + 1n);
-    const _c = xaGtypSizeChk(n, (4n * xaGtypSizeLim()));
+    const _c = xaGtypSizeChkIn(n, (4n * xaGtypSizeLim()), subst);
     const t1 = xaGtypDeref(head(pr), subst);
     const t2 = xaGtypDeref(tail(pr), subst);
     if (al_eq(t1, sym("xa-gtyp-inv-recheck"))) {
@@ -1662,6 +1662,12 @@ function xaGtypUnifyLoopN(stk, subst, n0) {
       return cons(null, subst);
     } else if (((t1 === null) && al_truthy(xaGtrecTopRecP(t2, subst)))) {
       return cons(null, subst);
+    } else if (((t1 === null) &&
+      pairp(t2) &&
+      al_equal(head(t2), "uv") &&
+      (al_truthy(xaGtypJaP(xaGtypDerefRaw(head(pr), subst))) ||
+        al_truthy(xaGtypEaP(xaGtypDerefRaw(head(pr), subst)))))) {
+      return xaGtypUnifyLoopN(rem, xaAvlPut(xaGtypUvKey(nth(1n, t2)), xaGtypDerefRaw(head(pr), subst), subst), n);
     } else if (((t1 === null) && pairp(t2) && (!(al_equal(head(t2), "eff"))))) {
       return xaGtypUnifyLoopN(rem, xaGtypAbsorbUnkDeep(tail(pr), subst), n);
     } else if ((al_equal(t2, "__err__") && pairp(t1) && al_equal(head(t1), "uv"))) {
@@ -2212,7 +2218,7 @@ function xaGtypUnifyOrSomePlain(t1, ms, subst, n) {
   if ((ms === null)) {
     return cons(null, subst);
   } else {
-    const _c = xaGtypSizeChk(n, (4n * xaGtypSizeLim()));
+    const _c = xaGtypSizeChkIn(n, (4n * xaGtypSizeLim()), subst);
     const r = xaGtypUnifyLoopN([cons(t1, head(ms))], subst, n);
     if ((al_truthy(head(r)) && al_truthy(xaVluTxTrialOkP(tail(r))))) {
       return r;
@@ -2241,7 +2247,7 @@ function xaGtypUnifyOrEvery(ss, tk, subst, n) {
   if ((ss === null)) {
     return cons(true, subst);
   } else {
-    const _c = xaGtypSizeChk(n, (4n * xaGtypSizeLim()));
+    const _c = xaGtypSizeChkIn(n, (4n * xaGtypSizeLim()), subst);
     const r = xaGtypUnifyLoopN([cons(head(ss), tk)], subst, n);
     if (al_truthy(head(r))) {
       return xaGtypUnifyOrEvery(tail(ss), tk, tail(r), (n + 1n));
@@ -2308,6 +2314,15 @@ function xaGtypInitDyn(st0, wlim, w) {
     const s6 = ((fn === null) ? s5 : xaAvlPut(" ?fnnoms", fn, s5));
     const s7 = ((nmk === null) ? s6 : xaAvlPut(" ?effntp", nmk, s6));
     return cons(((mk === null) ? s7 : xaAvlPut(" ?efftp", mk, s7)), gid);
+  }
+}
+
+/** Records the enclosing function name `fn` in `dyn`'s substitution under `" ?fn"` so deep diagnostics name it. */
+function xaGtypWithFn(fn, dyn) {
+  if (stringp(fn)) {
+    return cons(xaAvlPut(" ?fn", fn, head(dyn)), tail(dyn));
+  } else {
+    return dyn;
   }
 }
 
@@ -3129,15 +3144,21 @@ function xaGtypPidSplitP(d1, d2, subst) {
  * an unknown actual fails only against a positively claiming expected type, an unknown expected type only against a negatively claiming actual, and an unknown actual binds the open expected variables to `any`.
  */
 function xaGtypUnifyOne(t1, t2, dyn) {
-  if (((t1 === null) && al_truthy(xaGtypEffCastBadP(t2, xaGtypAbsorbUnkDeep(t2, head(dyn)))))) {
+  const p1 = al_or(xaGtypJaP(t1), () => xaGtypEaP(t1));
+  const a1 = ((t1 === null) ? true : p1);
+  const a2 = ((t2 === null) ? true : al_or(xaGtypJaP(t2), () => xaGtypEaP(t2)));
+  const d2 = (al_truthy(p1) ? xaGtypDerefRaw(t2, head(dyn)) : null);
+  if ((al_truthy(p1) && al_truthy(xaGtypOpenUvP(d2)))) {
+    return cons(true, cons(xaAvlPut(xaGtypUvKey(nth(1n, d2)), t1, head(dyn)), tail(dyn)));
+  } else if ((al_truthy(a1) && al_truthy(xaGtypEffCastBadP(t2, xaGtypAbsorbUnkDeep(t2, head(dyn)))))) {
     return cons(null, dyn);
-  } else if ((t1 === null)) {
+  } else if (al_truthy(a1)) {
     return cons(true, cons(xaGtypAbsorbUnkDeep(t2, head(dyn)), tail(dyn)));
   } else if (al_truthy(xaGtrecMapBoundaryP(t1, t2, head(dyn)))) {
     return cons(true, cons(xaGtypAbsorbUnkDeep(t2, head(dyn)), tail(dyn)));
-  } else if (((t2 === null) && al_truthy(xaGtypEffClaimNegP(t1, head(dyn))))) {
+  } else if ((al_truthy(a2) && al_truthy(xaGtypEffClaimNegP(t1, head(dyn))))) {
     return cons(null, dyn);
-  } else if (((t2 === null) ||
+  } else if ((al_truthy(a2) ||
     al_equal(t1, "__err__") ||
     al_equal(t2, "__err__") ||
     (stringp(t1) && al_equal(t1, t2)))) {
@@ -3900,18 +3921,15 @@ function xaGtypJoinVnOtherElem(dother) {
 }
 
 /**
- * Joins a length-indexed vector `dv` with a non-indexed partner. A bare vector kind claims nothing at all,
- * so the gradual join keeps `dv`'s element and length as an INFERRED index (static index rejection stays
- * off, the runtime guard stays on), unless that element makes a definite effect claim (`xa-gtyp-eff-claim-p`
- * under `subst`): the bare branch's unknown elements would then pass for `(Router !pure)`, so the join drops to
- * the bare kind. A `(vec T)` partner with the same element keeps that element and drops only the length;
- * anything else falls back to the common kind, which claims nothing about elements.
+ * Joins a length-indexed vector `dv` with a non-indexed partner. A bare polymorphic `"vec"` claims nothing about its
+ * elements, so joining it with `(vec T N)` always drops to bare `"vec"` (never inventing `T` for the unknown elements).
+ * A bare packed kind (`i64-vec`, `f64-vec`, ...) already guarantees its element type, so its gradual join keeps `dv`'s
+ * length as an INFERRED index (static index rejection stays off, runtime guard stays on). A `(vec T)` partner with the
+ * same element keeps that element and drops only the length; anything else falls back to `"vec"` or `nil`.
  */
 function xaGtypJoinVnOne(dv, dother, subst) {
   const oe = xaGtypJoinVnOtherElem(dother);
-  if ((al_equal(dother, nth(1n, dv)) &&
-    al_equal(dother, "vec") &&
-    al_truthy(xaGtypClaimBotP([["?", nth(2n, dv)]], subst)))) {
+  if ((al_equal(dother, nth(1n, dv)) && al_equal(dother, "vec"))) {
     return "vec";
   } else if (al_equal(dother, nth(1n, dv))) {
     return xaGtypMkVnK(nth(1n, dv), nth(2n, dv), nth(3n, dv), sym("inf"));

@@ -1071,7 +1071,7 @@
                         (and (equal argc 2) (xa-uq-ro-2arg-p bhn))
                         (and (equal argc 3) (xa-str-in bhn "u8-vec-find" "__xa_raw_f64_struct_p" "__xa_raw_i64_struct_p"))
                         (and (equal argc 4) (xa-str-in bhn "crc32c-u8-vec" "crc32-ieee-u8-vec" "adler32-update"))
-                        (and (equal argc 5) (xa-str-in bhn "fd-pwrite-u8" "fd-pwrite-u8-slice" "f32-vec-dot-at")))
+                        (and (equal argc 5) (xa-str-in bhn "fd-pwrite-u8" "fd-pwrite-u8-slice" "f32-vec-dot-at" "u8-vec-eq-range")))
                       (xa-uq-eval-ro-args args env dead uid kstk state))
                      ((>= (xa-uq-ro-upd-idx bhn argc) 0)
                       (xa-uq-eval-ro-upd bhn args (xa-uq-ro-upd-idx bhn argc) env dead uid kstk state))
