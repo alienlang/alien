@@ -2175,3 +2175,264 @@
            (xa-be-x64-store-gpr d3 11))))
       ((equal kind "x64-hlt") (xa-be-x64-emit (list 237) st))
       (t (error (cat "xa_be_x64: unsupported or wrong-arch l.isa kind: " kind))))))
+
+;;; ----------------------------------------------------------------------------
+;;; Media Checksum HW Leaves: PCLMULQDQ IEEE CRC-32 + AVX2/SSSE3 Adler-32
+;;; ----------------------------------------------------------------------------
+;;; Pure instructions only (zero inline data, zero RIP-relative refs, numeric local labels 1..15) so each
+;;; routine compiles directly as a tree-shaken template record and works across ELF, .o, XAO, and ACR.
+
+;; Concatenate a list of raw byte integers into a binary string for `(ascii ...)`.
+(def- xa-md-bytes-loop (bs acc)
+  (if (null bs)
+    (bytes-concat (reverse acc))
+    (xa-md-bytes-loop (cdr bs) (cons (bytes-byte (car bs)) acc))))
+
+;; Emit raw x86-64 instruction bytes onto an xa-asm accumulator.
+(def- xa-md-emit-bytes (acc bs)
+  (xa-asm acc (ascii (xa-md-bytes-loop bs nil))))
+
+;; Store a list of 32-bit little-endian words to `[rsp + off]` using scratch GPR `tmp`.
+(def- xa-md-store-u32s (acc tmp off ws)
+  (if (null ws)
+    acc
+    (xa-md-store-u32s (xa-asm acc (mov-ri tmp (car ws)) (mov-mr32 4 off tmp)) tmp (+ off 4) (cdr ws))))
+
+;; Materialize a 128-bit constant via instructions into `[rsp + off]` and load into `xmm` (clobbers `tmp`).
+(def- xa-md-load-xmm128 (acc xmm tmp off ws)
+  (xa-asm (xa-md-store-u32s acc tmp off ws) (movdqu-xm xmm 4 off)))
+
+;; Materialize a 256-bit constant via instructions into `[rsp + off]` and load into `ymm` (clobbers `tmp`).
+(def- xa-md-load-ymm256 (acc ymm tmp off ws)
+  (xa-asm (xa-md-store-u32s acc tmp off ws) (vmovdqu-ym ymm 4 off)))
+
+;; Compute optional REX prefix (0 when unnecessary) for two register indices (reg, rm).
+(def- xa-md-rex (reg rm)
+  (let ((r (if (>= reg 8) 4 0))
+        (b (if (>= rm 8) 1 0)))
+    (if (and (= r 0) (= b 0)) 0 (+ 64 r b))))
+
+;; Compute register-to-register ModRM byte (`11 reg[2:0] rm[2:0]`).
+(def- xa-md-modrm (reg rm)
+  (+ 192 (* (mod reg 8) 8) (mod rm 8)))
+
+;; Emit `66 [REX] 0F opc2 ModRM` (pand=0xDB, pmaddwd=0xF5, psadbw=0xF6).
+(def- xa-md-sse2 (acc opc2 dst src)
+  (let ((rex (xa-md-rex dst src)) (m (xa-md-modrm dst src)))
+    (xa-md-emit-bytes acc (if (= rex 0) (list 102 15 opc2 m) (list 102 rex 15 opc2 m)))))
+
+;; Emit `66 [REX] 0F 38 opc3 ModRM` (pmaddubsw=0x04).
+(def- xa-md-sse38 (acc opc3 dst src)
+  (let ((rex (xa-md-rex dst src)) (m (xa-md-modrm dst src)))
+    (xa-md-emit-bytes acc (if (= rex 0) (list 102 15 56 opc3 m) (list 102 rex 15 56 opc3 m)))))
+
+;; Emit `pclmulqdq dst, src, imm8` (`66 [REX] 0F 3A 44 ModRM imm8`).
+(def- xa-md-pclmul (acc dst src imm)
+  (let ((rex (xa-md-rex dst src)) (m (xa-md-modrm dst src)))
+    (xa-md-emit-bytes acc (if (= rex 0) (list 102 15 58 68 m imm) (list 102 rex 15 58 68 m imm)))))
+
+;; Emit `66 [REX.B] 0F opc /ext dst, imm8` (pslld=0x72/6, psrldq=0x73/3).
+(def- xa-md-sse-shift (acc opc ext dst imm)
+  (let ((rex (xa-md-rex 0 dst)) (m (xa-md-modrm ext dst)))
+    (xa-md-emit-bytes acc (if (= rex 0) (list 102 15 opc m imm) (list 102 rex 15 opc m imm)))))
+
+;; Emit a 3-byte VEX instruction (pp=66) with explicit W, L, map (1=0F, 2=0F38, 3=0F3A), vvvv, opcode, reg, rm,
+;; and optional trailing imm8 (`imm < 0` omits imm8).
+(def- xa-md-vex (acc mmmmm w l vvvv opc reg rm imm)
+  (let* ((r-inv (if (>= reg 8) 0 128))
+         (b-inv (if (>= rm 8) 0 32))
+         (b1 (+ r-inv 64 b-inv mmmmm))
+         (b2 (+ (* w 128) (* (- 15 vvvv) 8) (* l 4) 1))
+         (m (xa-md-modrm reg rm)))
+    (xa-md-emit-bytes acc (if (< imm 0) (list 196 b1 b2 opc m) (list 196 b1 b2 opc m imm)))))
+
+;; Emit `rt_media_hw_probe(rdi=envp) -> rax`: bit 0 = 1 (probed), bit 1 = PCLMULQDQ, bit 2 = AVX2, bit 3 = SSSE3.
+;; `ALIEN_NO_HW_MEDIA=1` forces 1 (portable fallback only); `=2` clears AVX2 (bit 2) to exercise the SSSE3 leaf.
+(def- xa-rt-media-probe-x64-ir ()
+  (reverse
+    (xa-asm nil
+      (label "rt_media_hw_probe")
+      (mov-ri 6 -1)
+      (cmp-ri 7 0) (jcc "e" 5)
+      (sub-ri 4 24)
+      (mov-ri 0 1162431553) (mov-mr32 4 0 0)
+      (mov-ri 0 1330536270) (mov-mr32 4 4 0)
+      (mov-ri 0 1599555679) (mov-mr32 4 8 0)
+      (mov-ri 0 1229210957) (mov-mr32 4 12 0)
+      (mov-ri 0 65) (mov-mr8 4 16 0)
+      (mov-ri 0 61) (mov-mr8 4 17 0)
+      (mov-rr 8 7)
+      (label 1)
+      (mov-rm 9 8 0) (cmp-ri 9 0) (jcc "e" 4)
+      (add-ri 8 8) (mov-rr 10 4) (mov-ri 11 18)
+      (label 2)
+      (cmp-ri 11 0) (jcc "e" 3)
+      (movzx-rm8 0 9 0) (movzx-rm8 2 10 0) (cmp-rr 0 2) (jcc "ne" 1)
+      (add-ri 9 1) (add-ri 10 1) (sub-ri 11 1) (jmp 2)
+      (label 3)
+      (movzx-rm8 0 9 1) (cmp-ri 0 0) (jcc "ne" 1)
+      (movzx-rm8 0 9 0) (cmp-ri 0 49) (jcc "e" 9)
+      (cmp-ri 0 50) (jcc "ne" 1)
+      (mov-ri 6 -5) (jmp 4)
+      (label 9)
+      (add-ri 4 24) (mov-ri 0 1) (ret)
+      (label 4)
+      (add-ri 4 24)
+      (label 5)
+      (push 3) (mov-ri 8 1)
+      (xor-rr 0 0) (cpuid) (mov-rr 11 0)
+      (cmp-ri 11 1) (jcc "b" 8)
+      (mov-ri 0 1) (xor-rr 1 1) (cpuid) (mov-rr 9 1)
+      (test-ri 9 2) (jcc "e" 6) (or-ri 8 2)
+      (label 6)
+      (test-ri 9 512) (jcc "e" 7) (or-ri 8 8)
+      (label 7)
+      (cmp-ri 11 7) (jcc "b" 8)
+      (mov-rr 10 9) (and-ri 10 402653184) (cmp-ri 10 402653184) (jcc "ne" 8)
+      (xor-rr 1 1) (xgetbv) (and-ri 0 6) (cmp-ri 0 6) (jcc "ne" 8)
+      (mov-ri 0 7) (xor-rr 1 1) (cpuid) (test-ri 3 32) (jcc "e" 8)
+      (or-ri 8 4)
+      (label 8)
+      (and-rr 8 6) (pop 3) (mov-rr 0 8) (ret))))
+
+;; Fold one 128-bit XMM accumulator `reg` by key `keyreg` (`[k_lo, k_hi]`) and XOR with `[rsi + off]`.
+(def- xa-md-crc-fold-mem (acc reg keyreg off)
+  (let* ((a0 (xa-asm acc (movdqa-xx 4 reg)))
+         (a1 (xa-md-pclmul (xa-md-pclmul a0 reg keyreg 0) 4 keyreg 17)))
+    (xa-asm a1 (movdqu-xm 7 6 off) (pxor-xx reg 4) (pxor-xx reg 7))))
+
+;; Fold 128-bit XMM `src` into `dst` using key `keyreg` (`[rk3, rk4]`).
+(def- xa-md-crc-fold-reg (acc src dst keyreg)
+  (let* ((a0 (xa-asm acc (movdqa-xx 4 src)))
+         (a1 (xa-md-pclmul (xa-md-pclmul a0 src keyreg 0) 4 keyreg 17)))
+    (xa-asm a1 (pxor-xx dst src) (pxor-xx dst 4))))
+
+;; Emit `rt_crc32_ieee_hw(rdi=seed_u32, rsi=ptr, rdx=len16) -> rax=crc_u32` (len16 >= 64, multiple of 16).
+;; 4-way 64-byte PCLMULQDQ folding + 16-byte fold + 128->64->32 Barrett reduction for IEEE 0xEDB88320.
+(def- xa-rt-crc32-ieee-x64-ir ()
+  (let* ((a0 (xa-asm nil
+               (label "rt_crc32_ieee_hw")
+               (sub-ri 4 24)
+               (movdqu-xm 0 6 0) (movdqu-xm 1 6 16) (movdqu-xm 2 6 32) (movdqu-xm 3 6 48)
+               (mov-rr32 0 7) (mov-ri 1 4294967295) (xor-rr 0 1)
+               (movq-xr 4 0) (pxor-xx 0 4)
+               (add-ri 6 64) (sub-ri 2 64) (cmp-ri 2 64) (jcc "b" 2)))
+         (a1 (xa-asm (xa-md-load-xmm128 a0 5 0 0 '(1413753812 1 3336836502 1)) (label 1)))
+         (a2 (xa-md-crc-fold-mem (xa-md-crc-fold-mem (xa-md-crc-fold-mem (xa-md-crc-fold-mem a1 0 5 0) 1 5 16) 2 5 32) 3 5 48))
+         (a3 (xa-md-load-xmm128 (xa-asm a2 (add-ri 6 64) (sub-ri 2 64) (cmp-ri 2 64) (jcc "ae" 1) (label 2))
+               6 0 0 '(1964611536 1 3433693342 0)))
+         (a4 (xa-md-crc-fold-reg (xa-md-crc-fold-reg (xa-md-crc-fold-reg a3 0 1 6) 1 2 6) 2 3 6))
+         (a5 (xa-asm (xa-md-crc-fold-mem (xa-asm a4 (label 3) (cmp-ri 2 16) (jcc "b" 4)) 3 6 0)
+               (add-ri 6 16) (sub-ri 2 16) (jmp 3) (label 4)))
+         (a6 (xa-asm (xa-md-pclmul (xa-md-sse-shift (xa-asm a5 (movdqa-xx 4 3)) 115 3 4 8) 3 6 16) (pxor-xx 3 4)))
+         (a7 (xa-md-load-xmm128 a6 5 0 0 '(1674404132 1 0 0)))
+         (a8 (xa-asm (xa-md-pclmul
+                       (xa-md-sse2 (xa-md-sse-shift (xa-asm a7 (mov-ri 0 4294967295) (movq-xr 7 0) (movdqa-xx 4 3)) 115 3 4 4)
+                         219 3 7)
+                       3 5 0)
+               (pxor-xx 3 4)))
+         (a9 (xa-md-load-xmm128 a8 5 0 0 '(4144043585 1 3681617473 1)))
+         (a10 (xa-md-pclmul
+                (xa-md-sse2
+                  (xa-md-pclmul (xa-md-sse2 (xa-asm a9 (movdqa-xx 4 3)) 219 3 7) 3 5 0)
+                  219 3 7)
+                3 5 16)))
+    (reverse
+      (xa-asm a10
+        (pxor-xx 3 4) (movq-rx 0 3) (shr-ri 0 32)
+        (mov-ri 1 4294967295) (xor-rr 0 1) (add-ri 4 24) (ret)))))
+
+;; Horizontally reduce 8x u32 lanes of `ymm` (0 or 1) into zero-extended 32-bit GPR `dst` (8 or 9) via VEX ops.
+(def- xa-md-adler-avx-hsum (acc ymm dst)
+  (let* ((a0 (xa-md-vex acc 3 0 1 0 57 ymm 7 1))
+         (a1 (xa-md-vex a0 1 0 0 ymm 254 ymm 7 -1))
+         (a2 (xa-md-vex a1 1 0 0 0 112 7 ymm 238))
+         (a3 (xa-md-vex a2 1 0 0 ymm 254 ymm 7 -1))
+         (a4 (xa-md-vex a3 1 0 0 0 112 7 ymm 85))
+         (a5 (xa-md-vex a4 1 0 0 ymm 254 ymm 7 -1)))
+    (xa-md-vex a5 1 0 0 0 126 ymm dst -1)))
+
+;; Emit the AVX2 32-byte/iter body of `rt_adler32_hw` (r8=a, r9=b, rsi=ptr, rdx=len32 > 0); jumps to label 9 on exit.
+(def- xa-md-adler-avx-onto (acc)
+  (let* ((a0 (xa-md-load-ymm256 acc 4 0 0 '(488513312 421141276 353769240 286397204 219025168 151653132 84281096 16909060)))
+         (a1 (xa-md-load-ymm256 a0 5 0 0 '(65537 65537 65537 65537 65537 65537 65537 65537)))
+         (a2 (xa-asm a1 (vpxor-yyy 6 6 6) (label 1)
+               (mov-rr 10 2) (shr-ri 10 5) (mov-ri 11 128) (cmp-rr 10 11) (cmovcc "a" 10 11)
+               (mov-rr 11 10) (shl-ri 11 5) (sub-rr 2 11)))
+         (a3 (xa-asm (xa-md-vex (xa-md-vex a2 1 1 0 0 110 0 8 -1) 1 1 0 0 110 1 9 -1)
+               (vpxor-yyy 2 2 2) (label 2)
+               (vmovdqu-ym 3 6 0) (vpaddd-yyy 2 2 0)))
+         (a4 (xa-md-vex a3 1 0 1 3 246 7 6 -1))
+         (a5 (xa-md-vex (xa-md-vex (xa-asm a4 (vpaddd-yyy 0 0 7)) 2 0 1 3 4 3 4 -1) 1 0 1 3 245 3 5 -1))
+         (a6 (xa-asm a5 (vpaddd-yyy 1 1 3) (add-ri 6 32) (sub-ri 10 1) (jcc "ne" 2)))
+         (a7 (xa-asm (xa-md-vex a6 1 0 1 2 114 6 2 5) (vpaddd-yyy 1 1 2)))
+         (a8 (xa-md-adler-avx-hsum (xa-md-adler-avx-hsum a7 0 8) 1 9)))
+    (xa-asm a8
+      (mov-rr 1 2) (mov-ri 11 65521)
+      (mov-rr 0 8) (xor-rr 2 2) (div-r 11) (mov-rr 8 2)
+      (mov-rr 0 9) (xor-rr 2 2) (div-r 11) (mov-rr 9 2)
+      (mov-rr 2 1) (cmp-ri 2 0) (jcc "ne" 1) (vzeroupper) (jmp 9))))
+
+;; Emit the SSSE3 16-byte/iter body of `rt_adler32_hw` (label 5 entry, r8=a, r9=b, rsi=ptr, rdx=len16 > 0).
+(def- xa-md-adler-ssse3-onto (acc)
+  (let* ((a0 (xa-md-load-xmm128 (xa-asm acc (label 5)) 4 0 0 '(219025168 151653132 84281096 16909060)))
+         (a1 (xa-md-load-xmm128 a0 5 0 0 '(65537 65537 65537 65537)))
+         (a2 (xa-asm a1 (pxor-xx 6 6) (label 6)
+               (mov-rr 10 2) (shr-ri 10 4) (mov-ri 11 128) (cmp-rr 10 11) (cmovcc "a" 10 11)
+               (mov-rr 11 10) (shl-ri 11 4) (sub-rr 2 11)
+               (movq-xr 0 8) (movq-xr 1 9) (pxor-xx 2 2) (label 7)
+               (movdqu-xm 3 6 0) (paddd-xx 2 0) (movdqa-xx 7 3)))
+         (a3 (xa-md-sse2 (xa-md-sse38 (xa-asm (xa-md-sse2 a2 246 7 6) (paddd-xx 0 7)) 4 3 4) 245 3 5))
+         (a4 (xa-asm (xa-md-sse-shift (xa-asm a3 (paddd-xx 1 3) (add-ri 6 16) (sub-ri 10 1) (jcc "ne" 7)) 114 6 2 4)
+               (paddd-xx 1 2)
+               (pshufd-xxi 7 0 238) (paddd-xx 0 7) (pshufd-xxi 7 0 85) (paddd-xx 0 7)))
+         (a5 (xa-md-emit-bytes a4 '(102 65 15 126 192)))
+         (a6 (xa-asm a5 (pshufd-xxi 7 1 238) (paddd-xx 1 7) (pshufd-xxi 7 1 85) (paddd-xx 1 7)))
+         (a7 (xa-md-emit-bytes a6 '(102 65 15 126 201))))
+    (xa-asm a7
+      (mov-rr 1 2) (mov-ri 11 65521)
+      (mov-rr 0 8) (xor-rr 2 2) (div-r 11) (mov-rr 8 2)
+      (mov-rr 0 9) (xor-rr 2 2) (div-r 11) (mov-rr 9 2)
+      (mov-rr 2 1) (cmp-ri 2 0) (jcc "ne" 6))))
+
+;; Emit `rt_adler32_hw(rdi=state_u32, rsi=ptr, rdx=len, rcx=mode) -> rax=state_u32`.
+;; mode == 2 runs AVX2 32B/iter (len % 32 == 0, len >= 32); mode == 1 runs SSSE3 16B/iter (len % 16 == 0, len >= 16).
+(def- xa-rt-adler32-x64-ir ()
+  (let* ((a0 (xa-asm nil
+               (label "rt_adler32_hw")
+               (sub-ri 4 40)
+               (mov-rr 8 7) (and-ri 8 65535)
+               (mov-rr 9 7) (shr-ri 9 16) (and-ri 9 65535)
+               (cmp-ri 1 2) (jcc "ne" 5)))
+         (a1 (xa-md-adler-ssse3-onto (xa-md-adler-avx-onto a0))))
+    (reverse (xa-asm a1 (label 9) (shl-ri 9 16) (or-rr 9 8) (mov-rr 0 9) (add-ri 4 40) (ret)))))
+
+;; Dispatch hand-assembled x86-64 SysV `x64-hw-leaf` runtime leaves by routine name.
+(def xa-x64-media-leaf-ir (fname)
+  (cond
+    ((equal fname "rt_media_hw_probe") (xa-rt-media-probe-x64-ir))
+    ((equal fname "rt_crc32_ieee_hw") (xa-rt-crc32-ieee-x64-ir))
+    ((equal fname "rt_adler32_hw") (xa-rt-adler32-x64-ir))
+    (t (error (cat "xa-x64-media-leaf-ir: unknown x64-hw-leaf " fname)))))
+
+;; Shift every numeric local label (0=label, 5=jcc, 7=jmp) in a media leaf IR by `base` so labels stay unique across chunks.
+(def- xa-md-rebase-lbls (ir base acc)
+  (if (null ir)
+    (reverse acc)
+    (let* ((ins (car ir))
+           (op (car ins))
+           (ni (cond
+                 ((and (or (fx= op 0) (fx= op 7)) (numberp (nth 1 ins)))
+                  (list op (fx+ base (nth 1 ins))))
+                 ((and (fx= op 5) (numberp (nth 2 ins)))
+                  (list op (nth 1 ins) (fx+ base (nth 2 ins))))
+                 (t ins))))
+      (xa-md-rebase-lbls (cdr ir) base (cons ni acc)))))
+
+;; Compile one `x64-hw-leaf` media routine, reserving 16 unique numeric labels in `cmod` so XAO and .o bundles never collide.
+(def xa-x64-compile-media-leaf (fname cmod)
+  (let* ((bl (xa-be-x64-reserve-blk-lbls 16 cmod))
+         (base (car bl))
+         (cmod2 (cdr bl))
+         (ir (xa-md-rebase-lbls (xa-x64-media-leaf-ir fname) base nil)))
+    (xa-air-ok (list ir cmod2 (list 0 0 0 'fast (list nil 0 t 0))))))
