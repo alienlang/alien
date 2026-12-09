@@ -2911,7 +2911,8 @@
       ((null (xa-umac-has-defmacro-p u0))
        (list (list 'xao-unit-pre types mods nil nil nil pub-defs nil)))
       ((null (xa-xao-unit-has-exp-mac-p u0))
-       (list (list 'xao-unit-pre types mods nil nil nil pub-defs nil)))
+       (let ((pr (xa-xao-priv-mac-ext-refs u0 types-avl)))
+         (list (list 'xao-unit-pre types mods nil nil (cdr pr) pub-defs (car pr)))))
       ((xa-xao-unit-has-import-p u0)
        (list (list 'xao-unit-pre types mods t nil t pub-defs nil)))
       (t

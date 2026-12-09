@@ -1,4 +1,5 @@
-/* Structural validation harness for tests/ml_mobile/test_format.aln and tests/run_sanitizers_test.aln. A fixture
+/* Structural validation harness for tests/ml_mobile/test_format.aln, tests/ml_mobile/test_plan.aln and
+ * tests/run_sanitizers_test.aln. A fixture
  * file is a sequence of records, each holding exactly the parts the validator reads (Section 7.3: open copies
  * them into the slab before validating them):
  *   u32 mode      0: the prefix (step 2), then the TENSORS bytes (step 6) when the prefix is accepted;
@@ -52,14 +53,6 @@ typedef struct {
     int wasm32;
     uint64_t observed;
 } record_parts;
-
-static int streq(const char *a, const char *b) {
-    while (*a && *a == *b) {
-        a++;
-        b++;
-    }
-    return *a == *b;
-}
 
 /* The verdict text of a record: "status check where". */
 static void put_verdict(int fd, int rc, uint32_t check, uint64_t where) {
@@ -115,8 +108,8 @@ static int run_record(const record_parts *r, const parts_bufs *b, ampk_diag *d) 
 
 /* Read one byte before (lead) or after (trail) a guarded buffer; returning means the guard did not fault. */
 static int canary(const char *which) {
-    int lead = streq(which, "lead");
-    if (!lead && !streq(which, "trail")) {
+    int lead = hx_streq(which, "lead");
+    if (!lead && !hx_streq(which, "trail")) {
         hx_puts(2, "usage: format_harness --canary lead|trail\n");
         return 2;
     }
@@ -150,7 +143,7 @@ static int part_buffers(parts_bufs *b) {
 }
 
 int hx_main(int argc, char **argv) {
-    if (argc == 3 && streq(argv[1], "--canary")) return canary(argv[2]);
+    if (argc == 3 && hx_streq(argv[1], "--canary")) return canary(argv[2]);
     if (argc < 2 || argc > 3) {
         hx_puts(2, "usage: format_harness FIXTURES [EXPECTED] | format_harness --canary lead|trail\n");
         return 2;

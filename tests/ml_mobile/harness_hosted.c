@@ -20,12 +20,6 @@
 #define HX_FILE_MAX (64u << 20)
 static char g_file[HX_FILE_MAX + 1];
 
-static size_t hx_len(const char *s) {
-    size_t n = 0;
-    while (s[n]) n++;
-    return n;
-}
-
 void hx_puts(int fd, const char *s) {
     size_t n = hx_len(s), off = 0;
     while (off < n) {

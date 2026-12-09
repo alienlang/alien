@@ -21,12 +21,18 @@ PATH="$PWD/build:$PATH" STATS_ML_CPU=0 STATS_ML_BEFORE_BIN="$before/alien-before
   STATS_ML_BEFORE_LBFGS_BIN="$before/alien-lbfgs-control" ./bench/stats_ml/run.aln
 ```
 
-| Workload | Input | Timed regions |
-|---|---|---|
-| K-means++ | 50,000 × 32, 16 clusters, 20 Lloyd updates and final assignment | Fit |
-| Exact KD-tree 10-NN | 50,000 × 8, 2,000 queries, original ID tie break | Build, queries |
-| Histogram GBDT | 20,000 × 16, 50 regression trees, 256 bins, depth 6 | Train including quantile binning, inference |
-| Rosenbrock L-BFGS | 500 deterministic starts in 100 dimensions, history 12, gradient tolerance `1e-7` | All 500 solves |
+- **K-means++:**
+  - **Input:** 50,000 × 32, 16 clusters, 20 Lloyd updates and final assignment
+  - **Timed regions:** Fit
+- **Exact KD-tree 10-NN:**
+  - **Input:** 50,000 × 8, 2,000 queries, original ID tie break
+  - **Timed regions:** Build, queries
+- **Histogram GBDT:**
+  - **Input:** 20,000 × 16, 50 regression trees, 256 bins, depth 6
+  - **Timed regions:** Train including quantile binning, inference
+- **Rosenbrock L-BFGS:**
+  - **Input:** 500 deterministic starts in 100 dimensions, history 12, gradient tolerance `1e-7`
+  - **Timed regions:** All 500 solves
 
 All arms generate the same data using Park-Miller and exactly representable dyadic coordinates. The C, Rust, and Go executables use independent native implementations and solve the same objectives. C uses `-O3 -march=native -ffp-contract=off`; Rust uses `-O -C target-cpu=native`; Go uses its standard optimizer with no Cgo. The NumPy arm covers only K-means++, using single-threaded BLAS assignments. The Alien library arm uses `-O2` and serial assignment. Every K-means arm executes all 20 Lloyd updates and the final assignment, even if the labels stabilize early. The normal `kmeans-fit` API still stops when labels stabilize and reports the number of updates actually executed. Input generation and output serialization are excluded from the monotonic clocks.
 
@@ -38,14 +44,54 @@ The runner records `uptime` before and after, rotates the leading arm in each of
 
 One pinned CPU on an AMD EPYC Genoa host, seven interleaved rounds, medians in milliseconds. All Alien arms used the same compiler, built from `db9037444`. The selected CPU was 89.4% idle before the run; host load averages were `26.43, 28.71, 31.30` before and `27.14, 28.47, 31.08` after on 192 CPUs. Small differences between languages are not conclusive.
 
-| Workload | Alien before | Alien after | Speedup | C `-O3` | Rust `-O` | Go | NumPy |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| K-means++ fit | 187.88 | 125.18 | 1.50× | 36.37 | 43.43 | 64.23 | 185.17 |
-| KD-tree build | 35.62 | 24.51 | 1.45× | 14.65 | 13.53 | 12.36 | n/a |
-| KD-tree queries | 475.83 | 109.74 | 4.34× | 174.17 | 175.68 | 256.09 | n/a |
-| GBDT training | 1,512.24 | 520.60 | 2.90× | 219.80 | 143.69 | 250.70 | n/a |
-| GBDT inference | 152.53 | 40.65 | 3.75× | 26.96 | 14.52 | 30.96 | n/a |
-| Rosenbrock L-BFGS | 186.57 | 64.44 | 2.90× | 35.73 | 40.90 | 89.54 | n/a |
+- **K-means++ fit:**
+  - **Alien before:** 187.88
+  - **Alien after:** 125.18
+  - **Speedup:** 1.50×
+  - **C `-O3`:** 36.37
+  - **Rust `-O`:** 43.43
+  - **Go:** 64.23
+  - **NumPy:** 185.17
+- **KD-tree build:**
+  - **Alien before:** 35.62
+  - **Alien after:** 24.51
+  - **Speedup:** 1.45×
+  - **C `-O3`:** 14.65
+  - **Rust `-O`:** 13.53
+  - **Go:** 12.36
+  - **NumPy:** n/a
+- **KD-tree queries:**
+  - **Alien before:** 475.83
+  - **Alien after:** 109.74
+  - **Speedup:** 4.34×
+  - **C `-O3`:** 174.17
+  - **Rust `-O`:** 175.68
+  - **Go:** 256.09
+  - **NumPy:** n/a
+- **GBDT training:**
+  - **Alien before:** 1,512.24
+  - **Alien after:** 520.60
+  - **Speedup:** 2.90×
+  - **C `-O3`:** 219.80
+  - **Rust `-O`:** 143.69
+  - **Go:** 250.70
+  - **NumPy:** n/a
+- **GBDT inference:**
+  - **Alien before:** 152.53
+  - **Alien after:** 40.65
+  - **Speedup:** 3.75×
+  - **C `-O3`:** 26.96
+  - **Rust `-O`:** 14.52
+  - **Go:** 30.96
+  - **NumPy:** n/a
+- **Rosenbrock L-BFGS:**
+  - **Alien before:** 186.57
+  - **Alien after:** 64.44
+  - **Speedup:** 2.90×
+  - **C `-O3`:** 35.73
+  - **Rust `-O`:** 40.90
+  - **Go:** 89.54
+  - **NumPy:** n/a
 
 The equal-work K-means arm beats NumPy, but still trails C, Rust, and Go. KD queries beat all three native baselines; construction still trails them. GBDT remains behind the native baselines in both regions.
 

@@ -1907,85 +1907,213 @@ Budgets are hard ceilings for the landing commit. Phase 0 enforces the 2,000 LOC
 
 **New library modules and assets.**
 
-| File | Status | Budget (seam if split) |
-|---|---|---|
-| `lib/mvc/live_core.aln` | new, pure | `<= 900` |
-| `lib/mvc/live_diff.aln` | new, pure | `<= 700` |
-| `lib/mvc/live.aln` | new, `--acr` | `<= 1,000` |
-| `lib/mvc/live_registry.aln` | new, `--acr` | `<= 1,000` |
-| `lib/mvc/stream_live.aln` | new in W8.0, `--acr` | `<= 800` |
-| `lib/web/alien_live.js` | new asset | `<= 4,096` bytes (S-7; overflow to `alien_live_ev.js`, `<= 2,048`) |
-| `lib/mvc/auth_cbor.aln` | new, pure | `<= 450` |
-| `lib/mvc/auth_core.aln` | new, pure | `<= 1,000` |
-| `lib/mvc/auth_mfa_core.aln` | new, pure | `<= 1,100` |
-| `lib/mvc/auth_flows.aln` | new, `--acr` | `<= 1,500` (state machine to `auth_session.aln`) |
-| `lib/mvc/auth_oidc.aln` | new, `--acr` | `<= 900` |
-| `lib/web/alien_passkey.js` | new asset | `<= 2,048` bytes |
-| `lib/mvc/admin_core.aln` | new, pure | `<= 900` |
-| `lib/mvc/admin.aln` | new, `--acr` | `<= 1,200` |
-| `lib/web/client_core.aln` | new, pure | `<= 1,100` |
-| `lib/web/client.aln` | new, `--acr` | `<= 1,300` |
-| `lib/brotli.aln` | new, pure | `<= 1,300` |
-| `lib/brotli_huff.aln` | new, pure | `<= 900` |
-| `lib/brotli_dict.aln` | new, pure, generated | `<= 1,500` (9 data functions of `<= 120` lines) |
-| `lib/brotli_xform.aln` | new, pure, generated | `<= 450` |
-| `lib/inflate_stream.aln` | new, pure | `<= 800` |
-| `lib/web/compress_stream.aln` | new, pure | `<= 500` |
-| `lib/web/compress_stream_io.aln` | new, `!fs` | `<= 600` |
+- **`lib/mvc/live_core.aln`:**
+  - **Status:** new, pure
+  - **Budget (seam if split):** `<= 900`
+- **`lib/mvc/live_diff.aln`:**
+  - **Status:** new, pure
+  - **Budget (seam if split):** `<= 700`
+- **`lib/mvc/live.aln`:**
+  - **Status:** new, `--acr`
+  - **Budget (seam if split):** `<= 1,000`
+- **`lib/mvc/live_registry.aln`:**
+  - **Status:** new, `--acr`
+  - **Budget (seam if split):** `<= 1,000`
+- **`lib/mvc/stream_live.aln`:**
+  - **Status:** new in W8.0, `--acr`
+  - **Budget (seam if split):** `<= 800`
+- **`lib/web/alien_live.js`:**
+  - **Status:** new asset
+  - **Budget (seam if split):** `<= 4,096` bytes (S-7; overflow to `alien_live_ev.js`, `<= 2,048`)
+- **`lib/mvc/auth_cbor.aln`:**
+  - **Status:** new, pure
+  - **Budget (seam if split):** `<= 450`
+- **`lib/mvc/auth_core.aln`:**
+  - **Status:** new, pure
+  - **Budget (seam if split):** `<= 1,000`
+- **`lib/mvc/auth_mfa_core.aln`:**
+  - **Status:** new, pure
+  - **Budget (seam if split):** `<= 1,100`
+- **`lib/mvc/auth_flows.aln`:**
+  - **Status:** new, `--acr`
+  - **Budget (seam if split):** `<= 1,500` (state machine to `auth_session.aln`)
+- **`lib/mvc/auth_oidc.aln`:**
+  - **Status:** new, `--acr`
+  - **Budget (seam if split):** `<= 900`
+- **`lib/web/alien_passkey.js`:**
+  - **Status:** new asset
+  - **Budget (seam if split):** `<= 2,048` bytes
+- **`lib/mvc/admin_core.aln`:**
+  - **Status:** new, pure
+  - **Budget (seam if split):** `<= 900`
+- **`lib/mvc/admin.aln`:**
+  - **Status:** new, `--acr`
+  - **Budget (seam if split):** `<= 1,200`
+- **`lib/web/client_core.aln`:**
+  - **Status:** new, pure
+  - **Budget (seam if split):** `<= 1,100`
+- **`lib/web/client.aln`:**
+  - **Status:** new, `--acr`
+  - **Budget (seam if split):** `<= 1,300`
+- **`lib/brotli.aln`:**
+  - **Status:** new, pure
+  - **Budget (seam if split):** `<= 1,300`
+- **`lib/brotli_huff.aln`:**
+  - **Status:** new, pure
+  - **Budget (seam if split):** `<= 900`
+- **`lib/brotli_dict.aln`:**
+  - **Status:** new, pure, generated
+  - **Budget (seam if split):** `<= 1,500` (9 data functions of `<= 120` lines)
+- **`lib/brotli_xform.aln`:**
+  - **Status:** new, pure, generated
+  - **Budget (seam if split):** `<= 450`
+- **`lib/inflate_stream.aln`:**
+  - **Status:** new, pure
+  - **Budget (seam if split):** `<= 800`
+- **`lib/web/compress_stream.aln`:**
+  - **Status:** new, pure
+  - **Budget (seam if split):** `<= 500`
+- **`lib/web/compress_stream_io.aln`:**
+  - **Status:** new, `!fs`
+  - **Budget (seam if split):** `<= 600`
 
 **Edited existing files (current LOC, ceiling).**
 
-| File | Current | Ceiling |
-|---|---|---|
-| `lib/mvc/types.aln` | 199 | `<= 215` |
-| `lib/mvc/stream.aln` | 865 | `<= 1,200` (live lane split to `stream_live.aln`) |
-| `lib/mvc/router.aln` | 390 | `<= 435` |
-| `lib/mvc/model.aln` | 1,954 | `<= 1,975` |
-| `lib/mvc/repo_fast.aln` | 1,209 | `<= 1,230` |
-| `lib/mvc/schema.aln` | 833 | `<= 865` |
-| `lib/db/store.aln` | 1,200 | `<= 1,220` |
-| `lib/db/btree.aln` | 859 | `<= 895` |
-| `lib/deflate.aln` | 1,651 | `<= 1,760` |
-| `lib/web/compress_req.aln` | 165 | `<= 230` |
-| `lib/web/compress_static.aln` | 42 | `<= 80` |
-| `lib/web/static_bundle.aln` | 369 | `<= 470` |
-| `lib/acr_http_pool.aln` | 1,422 | `<= 1,720` |
-| `lib/acr_http_client.aln` | 355 | `<= 520` |
-| `lib/acr_http_parse.aln` | 1,399 | `<= 1,560` |
-| `lib/mvc/prod.aln` | 435 | `<= 490` |
+- **`lib/mvc/types.aln`:**
+  - **Current:** 199
+  - **Ceiling:** `<= 215`
+- **`lib/mvc/stream.aln`:**
+  - **Current:** 865
+  - **Ceiling:** `<= 1,200` (live lane split to `stream_live.aln`)
+- **`lib/mvc/router.aln`:**
+  - **Current:** 390
+  - **Ceiling:** `<= 435`
+- **`lib/mvc/model.aln`:**
+  - **Current:** 1,954
+  - **Ceiling:** `<= 1,975`
+- **`lib/mvc/repo_fast.aln`:**
+  - **Current:** 1,209
+  - **Ceiling:** `<= 1,230`
+- **`lib/mvc/schema.aln`:**
+  - **Current:** 833
+  - **Ceiling:** `<= 865`
+- **`lib/db/store.aln`:**
+  - **Current:** 1,200
+  - **Ceiling:** `<= 1,220`
+- **`lib/db/btree.aln`:**
+  - **Current:** 859
+  - **Ceiling:** `<= 895`
+- **`lib/deflate.aln`:**
+  - **Current:** 1,651
+  - **Ceiling:** `<= 1,760`
+- **`lib/web/compress_req.aln`:**
+  - **Current:** 165
+  - **Ceiling:** `<= 230`
+- **`lib/web/compress_static.aln`:**
+  - **Current:** 42
+  - **Ceiling:** `<= 80`
+- **`lib/web/static_bundle.aln`:**
+  - **Current:** 369
+  - **Ceiling:** `<= 470`
+- **`lib/acr_http_pool.aln`:**
+  - **Current:** 1,422
+  - **Ceiling:** `<= 1,720`
+- **`lib/acr_http_client.aln`:**
+  - **Current:** 355
+  - **Ceiling:** `<= 520`
+- **`lib/acr_http_parse.aln`:**
+  - **Current:** 1,399
+  - **Ceiling:** `<= 1,560`
+- **`lib/mvc/prod.aln`:**
+  - **Current:** 435
+  - **Ceiling:** `<= 490`
 
 **Scripts, example, proofs, tests and runners.**
 
-| File | Status | Budget |
-|---|---|---|
-| `tools/scripts/gen-brotli-dict.aln` | new script | `<= 350` |
-| `tools/scripts/gen-w8-vectors.aln` | new script | `<= 150` |
-| `examples/mvc/alienmvc_live.aln` | new example | `<= 450` |
-| `bench/verify/web/AlienWebWave8Safety.lean` | new proof | `<= 7,500` lines (prefix `<= 4,500`) |
-| `bench/verify/web/AlienWebWave8Safety.pins` | new | `<= 12` |
-| `bench/verify/rv_pins.aln` | edit, 195 | `<= 440` |
-| `bench/verify/rv_w8_vectors.aln` | new | `<= 900` |
-| `bench/verify/run_verify.aln` | edit, 8,661 | `<= 8,745` (stated exception, §8.1) |
-| `tests/web/w8_vectors.sexp` | new data | `<= 400` |
-| `tests/mvc/mvc_w8_live_pure_test.aln` | new test | `<= 1,500` |
-| `tests/mvc/mvc_w8_live_acr_test.aln` | new test | `<= 1,500` |
-| `tests/mvc/mvc_w8_auth_pure_test.aln` | new test | `<= 1,800` (CBOR cases to `mvc_w8_cbor_pure_test.aln`) |
-| `tests/mvc/mvc_w8_auth_acr_test.aln` | new test | `<= 1,800` (OIDC cases to `mvc_w8_oidc_acr_test.aln`) |
-| `tests/mvc/mvc_w8_admin_pure_test.aln` | new test | `<= 900` |
-| `tests/mvc/mvc_w8_admin_acr_test.aln` | new test | `<= 1,200` |
-| `tests/web/w8_client_pure_test.aln` | new test | `<= 1,200` |
-| `tests/web/w8_client_acr_test.aln` | new test | `<= 1,500` |
-| `tests/web/w8_brotli_pure_test.aln` | new test | `<= 900` |
-| `tests/web/w8_brotli_vectors.sexp` | new data | `<= 1,800` |
-| `tests/web/w8_compress_stream_pure_test.aln` | new test | `<= 900` |
-| `tests/web/w8_compress_acr_test.aln` | new test | `<= 900` |
-| `tests/web/fuzz_w8_hostile_test.aln` | new test | `<= 600` |
-| `tests/web/w8_browser_test.aln` | new test | `<= 900` |
-| `tests/web/w8_verify_neg_test.aln` | new test | `<= 600` |
-| `tests/web/w8_static_gates_test.aln` | new test | `<= 600` |
-| `tests/web/run_web_tests.aln` | edit, 274 | `<= 330` |
-| `tests/mvc/run_mvc_tests.aln` | edit, 502 | `<= 540` |
-| `Makefile` | edit, 1,274 | `+12` lines (one target, one `verify:` entry) |
+- **`tools/scripts/gen-brotli-dict.aln`:**
+  - **Status:** new script
+  - **Budget:** `<= 350`
+- **`tools/scripts/gen-w8-vectors.aln`:**
+  - **Status:** new script
+  - **Budget:** `<= 150`
+- **`examples/mvc/alienmvc_live.aln`:**
+  - **Status:** new example
+  - **Budget:** `<= 450`
+- **`bench/verify/web/AlienWebWave8Safety.lean`:**
+  - **Status:** new proof
+  - **Budget:** `<= 7,500` lines (prefix `<= 4,500`)
+- **`bench/verify/web/AlienWebWave8Safety.pins`:**
+  - **Status:** new
+  - **Budget:** `<= 12`
+- **`bench/verify/rv_pins.aln`:**
+  - **Status:** edit, 195
+  - **Budget:** `<= 440`
+- **`bench/verify/rv_w8_vectors.aln`:**
+  - **Status:** new
+  - **Budget:** `<= 900`
+- **`bench/verify/run_verify.aln`:**
+  - **Status:** edit, 8,661
+  - **Budget:** `<= 8,745` (stated exception, §8.1)
+- **`tests/web/w8_vectors.sexp`:**
+  - **Status:** new data
+  - **Budget:** `<= 400`
+- **`tests/mvc/mvc_w8_live_pure_test.aln`:**
+  - **Status:** new test
+  - **Budget:** `<= 1,500`
+- **`tests/mvc/mvc_w8_live_acr_test.aln`:**
+  - **Status:** new test
+  - **Budget:** `<= 1,500`
+- **`tests/mvc/mvc_w8_auth_pure_test.aln`:**
+  - **Status:** new test
+  - **Budget:** `<= 1,800` (CBOR cases to `mvc_w8_cbor_pure_test.aln`)
+- **`tests/mvc/mvc_w8_auth_acr_test.aln`:**
+  - **Status:** new test
+  - **Budget:** `<= 1,800` (OIDC cases to `mvc_w8_oidc_acr_test.aln`)
+- **`tests/mvc/mvc_w8_admin_pure_test.aln`:**
+  - **Status:** new test
+  - **Budget:** `<= 900`
+- **`tests/mvc/mvc_w8_admin_acr_test.aln`:**
+  - **Status:** new test
+  - **Budget:** `<= 1,200`
+- **`tests/web/w8_client_pure_test.aln`:**
+  - **Status:** new test
+  - **Budget:** `<= 1,200`
+- **`tests/web/w8_client_acr_test.aln`:**
+  - **Status:** new test
+  - **Budget:** `<= 1,500`
+- **`tests/web/w8_brotli_pure_test.aln`:**
+  - **Status:** new test
+  - **Budget:** `<= 900`
+- **`tests/web/w8_brotli_vectors.sexp`:**
+  - **Status:** new data
+  - **Budget:** `<= 1,800`
+- **`tests/web/w8_compress_stream_pure_test.aln`:**
+  - **Status:** new test
+  - **Budget:** `<= 900`
+- **`tests/web/w8_compress_acr_test.aln`:**
+  - **Status:** new test
+  - **Budget:** `<= 900`
+- **`tests/web/fuzz_w8_hostile_test.aln`:**
+  - **Status:** new test
+  - **Budget:** `<= 600`
+- **`tests/web/w8_browser_test.aln`:**
+  - **Status:** new test
+  - **Budget:** `<= 900`
+- **`tests/web/w8_verify_neg_test.aln`:**
+  - **Status:** new test
+  - **Budget:** `<= 600`
+- **`tests/web/w8_static_gates_test.aln`:**
+  - **Status:** new test
+  - **Budget:** `<= 600`
+- **`tests/web/run_web_tests.aln`:**
+  - **Status:** edit, 274
+  - **Budget:** `<= 330`
+- **`tests/mvc/run_mvc_tests.aln`:**
+  - **Status:** edit, 502
+  - **Budget:** `<= 540`
+- **`Makefile`:**
+  - **Status:** edit, 1,274
+  - **Budget:** `+12` lines (one target, one `verify:` entry)
 
 Files Wave 8 must not touch because they sit at or near their cap or are outside scope: `lib/mvc/app.aln` (1,989), `lib/mvc/controller.aln`, `lib/web/html.aln` (1,996), `lib/web/cache.aln` (1,978), `lib/web/server.aln`, and every crypto-owned file of §2.1 item 2. `lib/mvc/model.aln` may change only by the lines of §2.3 item 4 (the keyset read, the new op and its arm, `WriterClock` with `writer-clock-sample`, and the `!io` effect rows and clock argument of the private staging functions) and `lib/mvc/repo_fast.aln` only by the `txn-assert-not-expired-pub` addition of §2.3 item 4 (the static gate compares both diffs against that allowlist). The static gate test fails if any other of them changes in a Wave 8 commit.
 

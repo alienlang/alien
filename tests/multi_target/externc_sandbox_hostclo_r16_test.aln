@@ -44,10 +44,10 @@
     ((and (stringp (car cands)) (fx> (len (car cands)) 0) (sh/exec-p (car cands))) (car cands))
     (t (es-first-exec (cdr cands)))))
 
-;; ld.lld from $LLD, PATH, then any toolchain bundled under $HOME/.local/opt/*/bin (e.g. the Lean 4 toolchain).
+;; ld.lld from $LLD, PATH, then any toolchain bundled under $HOME/.local/{opt/,}*/bin (e.g. the Lean 4 toolchain).
 (def- es-find-lld () (!fs-ro !exec)
   (let* ((home (es-env "HOME" "/nonexistent"))
-         (r (sh/exec-cmd (list "/bin/sh" "-c" "for f in \"$1\"/.local/opt/*/bin/ld.lld; do [ -x \"$f\" ] && { printf '%s' \"$f\"; exit 0; }; done; exit 1" "_" home) ""))
+         (r (sh/exec-cmd (list "/bin/sh" "-c" "for f in \"$1\"/.local/opt/*/bin/ld.lld \"$1\"/.local/*/bin/ld.lld; do [ -x \"$f\" ] && { printf '%s' \"$f\"; exit 0; }; done; exit 1" "_" home) ""))
          (bundled (if (fx= (at r 0) 0) (at r 1) nil)))
     (es-first-exec (list (sh/getenv "LLD") (sh/which "ld.lld") bundled))))
 
@@ -185,12 +185,15 @@
        "  ldr x0, [sp]\n  add x1, sp, #8\n  add x2, x1, x0, lsl #3\n  add x2, x2, #8\n  bl main\n"
        "  mov x8, #94\n  svc 0\n"))
 
-;; Freestanding AArch64 libc subset the probe imports: single-threaded pthread/TLS stubs, getpid (syscall 172), a bump
-;; malloc, strlen, getenv over the startup envp, and the callback peer.
+;; Freestanding AArch64 libc subset the probe imports: single-threaded pthread/TLS stubs, clock_gettime (syscall 113),
+;; getpid (syscall 172), a bump malloc, strlen, getenv over the startup envp, and the callback peer.
 (def- es-a64-libc () -> str
   (cat "typedef unsigned long u64; typedef long i64;\n"
        "static long sc(long n){register long x8 __asm__(\"x8\")=n;register long x0 __asm__(\"x0\");"
        "__asm__ volatile(\"svc 0\":\"=r\"(x0):\"r\"(x8):\"memory\");return x0;}\n"
+       "static long sc2(long n,long a0,long a1){register long x8 __asm__(\"x8\")=n;register long x0 __asm__(\"x0\")=a0;"
+       "register long x1 __asm__(\"x1\")=a1;__asm__ volatile(\"svc 0\":\"+r\"(x0):\"r\"(x1),\"r\"(x8):\"memory\");return x0;}\n"
+       "int clock_gettime(int clk,void*ts){return sc2(113,clk,(long)ts)==0?0:-1;}\n"
        "u64 g_sp0;\nu64 pthread_self(void){return 1;}\nint pthread_getattr_np(u64 t,void*a){return 0;}\n"
        "int pthread_attr_init(void*a){return 0;}\nint pthread_attr_setstack(void*a,void*s,u64 n){return 0;}\n"
        "int pthread_attr_getstack(void*a,void**addr,u64*sz){*sz=4ul<<20;*addr=(void*)((g_sp0&~4095ul)-(4ul<<20));return 0;}\n"

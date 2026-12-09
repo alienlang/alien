@@ -1,0 +1,123 @@
+;;; tests/audio_rt/voice_alloc_test.aln -- pure tests for audio_rt.voice_alloc
+;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md section 6.4). Pure (--caps none --strict-types).
+
+(import audio_rt.voice_alloc :as va)
+
+;; Fail with a message when ok is false.
+(def- assert-true ((ok bool) (msg str)) -> i64
+  (if ok 0 (error (cat "[FAIL] voice_alloc_test: " msg))))
+
+;; Return the k-th element of xs, or -999 when out of range.
+(def- nth-int ((xs (list int)) (k int)) -> int
+  (cond
+    ((null xs) -999)
+    ((= k 0) (car xs))
+    (t (nth-int (cdr xs) (- k 1)))))
+
+;; Build a list of n copies of v.
+(def- repeat-int ((n i64) (v int) (acc (list int))) -> (list int)
+  (if (fx<= n 0) acc (repeat-int (fx- n 1) v (cons v acc))))
+
+;; Check whether active note `x` (`>= 0`) appears in `xs`.
+(def- contains-int ((xs (list int)) (x int)) -> bool
+  (cond
+    ((null xs) nil)
+    ((= (car xs) x) t)
+    (t (contains-int (cdr xs) x))))
+
+;; True iff no active note (`>= 0`) appears twice in `xs`.
+(def- unique-active-p ((xs (list int))) -> bool
+  (cond
+    ((null xs) t)
+    ((and (>= (car xs) 0) (contains-int (cdr xs) (car xs))) nil)
+    (t (unique-active-p (cdr xs)))))
+
+;; Return the maximum modular elapsed age `va-age-elapsed(clock, a)` across `ages`.
+(def- max-elapsed ((ages (list int)) (clock int) (best int)) -> int
+  (if (null ages)
+    best
+    (let ((el (va/va-age-elapsed clock (car ages))))
+      (max-elapsed (cdr ages) clock (if (> el best) el best)))))
+
+;; Verify 32-bit word wraparound arithmetic and elapsed-age calculation.
+(def- t-word32 () -> i64
+  (let ((u32 4294967296))
+    (progn
+      (assert-true (= (va/va-word32 0) 0) "word32(0)")
+      (assert-true (= (va/va-word32 (- u32 1)) (- u32 1)) "word32(2^32-1)")
+      (assert-true (= (va/va-word32 u32) 0) "word32(2^32)")
+      (assert-true (= (va/va-word32 (+ u32 42)) 42) "word32(2^32+42)")
+      (assert-true (= (va/va-word32 -1) (- u32 1)) "word32(-1) floored mod")
+      (assert-true (= (va/va-age-next (- u32 1)) 0) "age-next wrap")
+      (assert-true (= (va/va-age-next 7) 8) "age-next 7->8")
+      (assert-true (= (va/va-age-elapsed 2 (- u32 2)) 4) "elapsed across wrap")
+      0)))
+
+;; Verify existing-note reuse, free-slot allocation, oldest-voice steal, wraparound steal, and degenerate inputs.
+(def- t-pick-paths () -> i64
+  (let* ((notes (list 60 -1 64 67))
+         (ages (list 10 0 20 5))
+         (s-exist (va/va-pick-voice notes ages 64 30 4))
+         (s-free (va/va-pick-voice notes ages 72 30 4))
+         (full-notes (list 60 62 64 67))
+         (full-ages (list 100 30 50 70))
+         (s-steal (va/va-pick-voice full-notes full-ages 75 120 4))
+         ;; Wraparound steal: stamps [2^32-2, 2^32-1, 0, 1] at clock=2 -> elapsed [4, 3, 2, 1] -> slot 0!
+         (wrap-ages (list 4294967294 4294967295 0 1))
+         (s-wrap (va/va-pick-voice full-notes wrap-ages 80 2 4))
+         ;; Wraparound with oldest in the middle: stamps [1, 4294967295, 0, 4294967290] at clock=3 -> slot 3!
+         (wrap-ages2 (list 1 4294967295 0 4294967290))
+         (s-wrap2 (va/va-pick-voice full-notes wrap-ages2 81 3 4))
+         (s-bad-n (va/va-pick-voice notes ages 60 30 0))
+         (s-empty (va/va-pick-voice nil ages 60 30 4)))
+    (progn
+      (assert-true (= s-exist 2) "reuse existing voice 2")
+      (assert-true (= s-free 1) "claim free voice 1")
+      (assert-true (= s-steal 1) "steal oldest voice 1 (age 30, elapsed 90)")
+      (assert-true (= s-wrap 0) "wraparound steal picks pre-wrap oldest slot 0, not post-wrap slot 2")
+      (assert-true (= s-wrap2 3) "wraparound steal picks slot 3 (stamp 4294967290)")
+      (assert-true (= s-bad-n -1) "n=0 returns -1")
+      (assert-true (= s-empty -1) "empty notes returns -1")
+      (assert-true (<= (va/va-alloc-steps notes ages 64 4) 12) "steps bound existing")
+      (assert-true (<= (va/va-alloc-steps notes ages 72 4) 12) "steps bound free")
+      (assert-true (<= (va/va-alloc-steps full-notes full-ages 75 4) 12) "steps bound steal")
+      (assert-true (= (va/va-alloc-steps full-notes full-ages 75 4) 11) "exact worst-case steps 4+4+3=11")
+      (assert-true (= (va/va-alloc-steps full-notes (list 10) 75 4) 8) "short ages list exact steps 4+4+0=8")
+      0)))
+
+;; Deterministic 256-event polyphonic trace across 2^32 wraparound checking uniqueness, bounds, steps, and
+;; exact oldest-victim selection whenever stealing occurs.
+(def- run-trace ((step i64) (n-voices int) (notes (list int)) (ages (list int)) (clock int)) -> i64
+  (if (fx>= step 256)
+    0
+    (let* ((note (mod (+ (* step 17) 3) 24))
+           (release-p (= (mod step 5) 0))
+           (is-steal (and (not (contains-int notes note)) (not (contains-int notes -1))))
+           (slot (va/va-pick-voice notes ages note clock n-voices))
+           (steps (va/va-alloc-steps notes ages note n-voices))
+           (notes1 (va/va-assign-at notes slot note))
+           (ages1 (va/va-set-age ages slot clock))
+           (clock1 (va/va-age-next clock))
+           (rel-slot (mod (* step 7) n-voices))
+           (notes2 (if release-p (va/va-assign-at notes1 rel-slot -1) notes1)))
+      (progn
+        (assert-true (and (>= slot 0) (< slot n-voices)) "trace slot in [0, n)")
+        (assert-true (and (>= steps 0) (<= steps (* 3 n-voices))) "trace steps <= 3*n")
+        (assert-true (= (nth-int notes1 slot) note) "trace assigned note matches")
+        (if is-steal
+          (assert-true (= (va/va-age-elapsed clock (nth-int ages slot)) (max-elapsed ages clock 0))
+                       "trace steal must select maximal modular elapsed age across wraparound")
+          0)
+        (assert-true (unique-active-p notes1) "trace uniqueness after assign")
+        (assert-true (unique-active-p notes2) "trace uniqueness after release")
+        (run-trace (fx+ step 1) n-voices notes2 ages1 clock1)))))
+
+;; Suite entry point: returns 0 when every voice allocator test passes.
+(def main () -> i64
+  (let ((init-notes (repeat-int 8 -1 nil))
+        (init-ages (repeat-int 8 0 nil)))
+    (progn
+      (t-word32)
+      (t-pick-paths)
+      (run-trace 0 8 init-notes init-ages 4294967200)
+      0)))

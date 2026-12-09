@@ -167,16 +167,14 @@ The self tail call is a `jump` back to the entry block. `--emit-air-l` prints th
 
 Every target uses the same tagged-word model.
 
-| Tag | Meaning |
-|---|---|
-| 0 | fixnum `n<<3` (61-bit) |
-| 1 | pair |
-| 2 | string |
-| 3 | symbol (`t` = interned) |
-| 4 | closure |
-| 5 | boxed other (kind) |
-| 6 | BigInt |
-| 7 | immediate (`nil` = 7) |
+- **0:** fixnum `n<<3` (61-bit)
+- **1:** pair
+- **2:** string
+- **3:** symbol (`t` = interned)
+- **4:** closure
+- **5:** boxed other (kind)
+- **6:** BigInt
+- **7:** immediate (`nil` = 7)
 
 - **Heap pointer** = address + tag. Fields use tag-folded displacements: `car = [p+7]`, `cdr = [p+15]`, `header = [v-5]`, `vec[i] = [v+11+8i]`. AIR exposes these as `(l.load T base OFF)` / `(l.loadx ...)` where `base` is a `val`. Backends lower them to native addressing modes:
   - **x86-64** folds them directly into ModRM/SIB (`[p+7]`, `[v-5]`, `[v+11+8i]`).
@@ -189,14 +187,12 @@ Every target uses the same tagged-word model.
 
 ### 4.1 Representation types
 
-| Type | Meaning |
-|---|---|
-| `val` | tagged word, GC-traced |
-| `i64` `i32` `i16` `i8` | raw integers |
-| `f64` `f32` | raw floats |
-| `ptr` | raw address, untraced |
-| `b1` | condition |
-| `(vec T N)` | SIMD vector of `N` lanes of `T` (`i8`..`i64`, `f32`, `f64`) |
+- **`val`:** tagged word, GC-traced
+- **`i64` `i32` `i16` `i8`:** raw integers
+- **`f64` `f32`:** raw floats
+- **`ptr`:** raw address, untraced
+- **`b1`:** condition
+- **`(vec T N)`:** SIMD vector of `N` lanes of `T` (`i8`..`i64`, `f32`, `f64`)
 
 - `val` is the only traced type and is always GC-safe.
 - `ptr` covers interior or derived pointers, mmap memory, stack addresses and code. **Rule P1:** a `ptr` derived from a `val` (or from `l.alloc`) must not be live across a safepoint (§6.1). The verifier enforces it, also through memory: only privileged modules may load or store a `ptr`-typed word, and there a `ptr` stored before a safepoint and reloaded after it counts as live across it.
@@ -206,19 +202,39 @@ Every target uses the same tagged-word model.
 
 ### 4.2 Facts
 
-| Fact | Dyn-checkable | Used by |
-|---|---|---|
-| `(kind K)` `(tag T)` | yes | guard elision |
-| `fix` | yes | inline fixnum ops |
-| `(range LO HI)` | yes | BCE, overflow |
-| `(len-of V)` | yes | BCE |
-| `(len-is K)` | no | BCE (an exact element count, imported on `def-` parameters) |
-| `(len-class ID)` | no | BCE (block parameters sharing `ID` are equally long, imported on `def-` parameters) |
-| `nonzero` | yes | division check |
-| `immutable` | no | load CSE |
-| `unique` | no | FBIP reuse |
-| `young` | no | barrier skip |
-| `noescape` | no | SRA |
+- **`(kind K)` `(tag T)`:**
+  - **Dyn-checkable:** yes
+  - **Used by:** guard elision
+- **`fix`:**
+  - **Dyn-checkable:** yes
+  - **Used by:** inline fixnum ops
+- **`(range LO HI)`:**
+  - **Dyn-checkable:** yes
+  - **Used by:** BCE, overflow
+- **`(len-of V)`:**
+  - **Dyn-checkable:** yes
+  - **Used by:** BCE
+- **`(len-is K)`:**
+  - **Dyn-checkable:** no
+  - **Used by:** BCE (an exact element count, imported on `def-` parameters)
+- **`(len-class ID)`:**
+  - **Dyn-checkable:** no
+  - **Used by:** BCE (block parameters sharing `ID` are equally long, imported on `def-` parameters)
+- **`nonzero`:**
+  - **Dyn-checkable:** yes
+  - **Used by:** division check
+- **`immutable`:**
+  - **Dyn-checkable:** no
+  - **Used by:** load CSE
+- **`unique`:**
+  - **Dyn-checkable:** no
+  - **Used by:** FBIP reuse
+- **`young`:**
+  - **Dyn-checkable:** no
+  - **Used by:** barrier skip
+- **`noescape`:**
+  - **Dyn-checkable:** no
+  - **Used by:** SRA
 
 Rules:
 
@@ -238,59 +254,51 @@ The authoritative table is `xa-air-op-info` in `src/xa_air.aln` (level, arity, e
 
 Constants, checks and predicates:
 
-| Op | Notes |
-|---|---|
-| `h.const` | literal or quoted data |
-| `h.is K x` | tag/kind test, returns `b1` |
-| `h.null?` | `nil` test |
-| `h.check K x` | returns `x` refined, or traps |
-| `h.refine x F` | pinned fact (§4.2) |
+- **`h.const`:** literal or quoted data
+- **`h.is K x`:** tag/kind test, returns `b1`
+- **`h.null?`:** `nil` test
+- **`h.check K x`:** returns `x` refined, or traps
+- **`h.refine x F`:** pinned fact (§4.2)
 
 Numbers:
 
-| Op | Notes |
-|---|---|
-| `h.add` `h.sub` `h.mul` | generic, BigInt promotion |
-| `h.div` `h.mod` | floored, trap `div0` |
-| `h.fx.add/sub/mul/div/mod` | fixnum, wraps at 61 bits |
-| `h.fx.and/or/xor` | fixnum bitwise |
-| `h.fx.shl/shr` | count mod 64 |
-| `h.fx.eq/lt/le/gt/ge` | fixnum compare |
-| `h.lt` `h.le` `h.gt` `h.ge` `h.num.eq` | numeric compare |
-| `h.eq` `h.ne` | identity |
-| `h.f64.box` `h.f64.unbox` | representation change |
+- **`h.add` `h.sub` `h.mul`:** generic, BigInt promotion
+- **`h.div` `h.mod`:** floored, trap `div0`
+- **`h.fx.add/sub/mul/div/mod`:** fixnum, wraps at 61 bits
+- **`h.fx.and/or/xor`:** fixnum bitwise
+- **`h.fx.shl/shr`:** count mod 64
+- **`h.fx.eq/lt/le/gt/ge`:** fixnum compare
+- **`h.lt` `h.le` `h.gt` `h.ge` `h.num.eq`:** numeric compare
+- **`h.eq` `h.ne`:** identity
+- **`h.f64.box` `h.f64.unbox`:** representation change
 
 Data (each has a defined trap set):
 
-| Op | Notes |
-|---|---|
-| `h.cons` `h.car` `h.cdr` | checked pair access |
-| `h.vec.new/ref/len` | bounds-checked |
-| `h.vec.set` | copy |
-| `h.str.len/byte/cat` | byte strings |
-| `h.map.get` `h.map.put` | HAMT (inline root probe) |
-| `h.struct.new/get` | including raw `f64`/`i64` fields; a `(dyn Trait)` pack is an ordinary plain vector and its method thunks ordinary function entries (no new kind) |
-| `h.clo.new` | closure plus captures |
-| `h.equal` | structural equality |
-| `h.arena.enter` `h.arena.exit` | [`with-arena`](language-guide.md#scoped-pure-bump-arenas-with-arena) region (§6.1) |
+- **`h.cons` `h.car` `h.cdr`:** checked pair access
+- **`h.vec.new/ref/len`:** bounds-checked
+- **`h.vec.set`:** copy
+- **`h.str.len/byte/cat`:** byte strings
+- **`h.map.get` `h.map.put`:** HAMT (inline root probe)
+- **`h.struct.new/get`:** including raw `f64`/`i64` fields; a `(dyn Trait)` pack is an ordinary plain vector and its method thunks ordinary function entries (no new kind)
+- **`h.clo.new`:** closure plus captures
+- **`h.equal`:** structural equality
+- **`h.arena.enter` `h.arena.exit`:** [`with-arena`](language-guide.md#scoped-pure-bump-arenas-with-arena) region (§6.1)
 
 Reuse ops `h.vec.set.reuse`, `h.map.put.reuse` and `h.rev.reuse` (FBIP reverse) **consume** their input: the verifier rejects any use of the input value after the op, and the op has a `write` effect on that object.
 
 Calls and control (H and L share these):
 
-| Op | Notes |
-|---|---|
-| `call F args` | multi-result |
-| `call.u F args` | unchecked entry (§7.2) |
-| `call.clo c args` | closure call |
-| `call.rt R args` | runtime ABI call (§7.4) |
-| `call.ext (sym S) (i N) args` | privileged external C-ABI call (`N` = fixed arg count for variadics, `0` = non-variadic); raw scalar operands/return only (never `val`), `may-safepoint`, flushes `hp`/`hl`, chains FP-segment, clobbers caller-saved + root regs |
-| `call.ext.raw (sym S) (i N) args` | privileged host-ABI raw C call (`nogc`); emits a plain C call without touching TC, `gs:`/`x28`, `hp`/`hl`, or FP-segment (used inside `--lib` lifecycle routines running on host TLS) |
-| `tailcall` `tailcall.u` `tailcall.clo` `tailcall.rt` | guaranteed, terminators |
-| `h.mv.call` | dynamic-arity values |
-| `h.catch.enter` `h.catch.exit` `h.catch-ret` | [`catch-return`](language-guide.md#conditionals-branching--non-local-return-catch-return) region (§5.6) |
-| `h.case` | dense/symbol switch |
-| `h.fuel` | sandbox fuel tick |
+- **`call F args`:** multi-result
+- **`call.u F args`:** unchecked entry (§7.2)
+- **`call.clo c args`:** closure call
+- **`call.rt R args`:** runtime ABI call (§7.4)
+- **`call.ext (sym S) (i N) args`:** privileged external C-ABI call (`N` = fixed arg count for variadics, `0` = non-variadic); raw scalar operands/return only (never `val`), `may-safepoint`, flushes `hp`/`hl`, chains FP-segment, clobbers caller-saved + root regs
+- **`call.ext.raw (sym S) (i N) args`:** privileged host-ABI raw C call (`nogc`); emits a plain C call without touching TC, `gs:`/`x28`, `hp`/`hl`, or FP-segment (used inside `--lib` lifecycle routines running on host TLS)
+- **`tailcall` `tailcall.u` `tailcall.clo` `tailcall.rt`:** guaranteed, terminators
+- **`h.mv.call`:** dynamic-arity values
+- **`h.catch.enter` `h.catch.exit` `h.catch-ret`:** [`catch-return`](language-guide.md#conditionals-branching--non-local-return-catch-return) region (§5.6)
+- **`h.case`:** dense/symbol switch
+- **`h.fuel`:** sandbox fuel tick
 
 Everything else (actors, [`par-let`](api-reference.md#zero-capability-pure-concurrency), [`pmap`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), I/O, [`sha256`](api-reference.md#6-cryptography-13)) is a `call.rt` to a runtime routine with an ABI descriptor (§7.4) and an effect mask.
 
@@ -317,49 +325,43 @@ Under `--acr`, `par-let` lowers to the same `rt_b_par_run` call, which the ACR p
 
 Integer (all on `i64` unless typed):
 
-| Op | Notes |
-|---|---|
-| `l.add` `l.sub` `l.mul` | wrapping |
-| `l.add.ovf` `l.sub.ovf` `l.mul.ovf` | `(res b1)` overflow pair |
-| `l.add.c` `l.sub.c` | unsigned carry |
-| `l.and` `l.or` `l.xor` `l.not` `l.neg` | |
-| `l.shl` `l.shr` `l.sar` | count mod 64 |
-| `l.sdiv` `l.udiv` `l.srem` `l.urem` | §5.3 |
-| `l.mulh` `l.umulh` | high half |
-| `l.eq` `l.ne` `l.lt` `l.le` `l.gt` `l.ge` | signed |
-| `l.ult` `l.ule` `l.ugt` `l.uge` | unsigned |
-| `l.select c a b` | branchless |
-| `l.zext` `l.sext` `l.trunc` | width change |
+- **`l.add` `l.sub` `l.mul`:** wrapping
+- **`l.add.ovf` `l.sub.ovf` `l.mul.ovf`:** `(res b1)` overflow pair
+- **`l.add.c` `l.sub.c`:** unsigned carry
+- **`l.and` `l.or` `l.xor` `l.not` `l.neg`:** n/a
+- **`l.shl` `l.shr` `l.sar`:** count mod 64
+- **`l.sdiv` `l.udiv` `l.srem` `l.urem`:** §5.3
+- **`l.mulh` `l.umulh`:** high half
+- **`l.eq` `l.ne` `l.lt` `l.le` `l.gt` `l.ge`:** signed
+- **`l.ult` `l.ule` `l.ugt` `l.uge`:** unsigned
+- **`l.select c a b`:** branchless
+- **`l.zext` `l.sext` `l.trunc`:** width change
 
 Words, pointers and tags:
 
-| Op | Notes |
-|---|---|
-| `l.val.bits` `l.val.from.i64` | `val` ↔ raw word |
-| `l.fix.word` | raw `i64` → fixnum `val` |
-| `l.tag p T` | `ptr` → `val` |
-| `l.addr v` | `val` → `ptr` (P1) |
-| `l.ptr.add` `l.ptr.to.i64` `l.i64.to.ptr` | raw pointer math (privileged) |
-| `l.sym.addr` | address of a runtime symbol (privileged) |
-| `l.clo.self` | current closure |
+- **`l.val.bits` `l.val.from.i64`:** `val` ↔ raw word
+- **`l.fix.word`:** raw `i64` → fixnum `val`
+- **`l.tag p T`:** `ptr` → `val`
+- **`l.addr v`:** `val` → `ptr` (P1)
+- **`l.ptr.add` `l.ptr.to.i64` `l.i64.to.ptr`:** raw pointer math (privileged)
+- **`l.sym.addr`:** address of a runtime symbol (privileged)
+- **`l.clo.self`:** current closure
 
 Memory:
 
-| Op | Notes |
-|---|---|
-| `l.load T b OFF` | `b` is `val` or `ptr` |
-| `l.load.imm T b OFF` | immutable field |
-| `l.load.vol T b OFF` | volatile read; never merged, discarded, or hoisted |
-| `l.store.vol T b OFF v` | volatile write; never merged, discarded, or hoisted |
-| `l.store T b OFF v` | plain store |
-| `l.loadx` `l.storex` | `b + i*scale` |
-| `l.store.wb o OFF v` | barrier store (§6.4) |
-| `l.alloc N HDR` | bump plus header (§6.3) |
-| `l.alloc.fill N HDR v` | pre-filled allocation |
-| `l.alloca` | raw frame bytes (privileged) |
-| `l.memcpy` `l.memset` | |
-| `l.tc.load` `l.tc.store` | thread-context slot (Appendix B) |
-| `l.hp.get/set` `l.hl.get/set` `l.fp.get` | pinned registers (privileged) |
+- **`l.load T b OFF`:** `b` is `val` or `ptr`
+- **`l.load.imm T b OFF`:** immutable field
+- **`l.load.vol T b OFF`:** volatile read; never merged, discarded, or hoisted
+- **`l.store.vol T b OFF v`:** volatile write; never merged, discarded, or hoisted
+- **`l.store T b OFF v`:** plain store
+- **`l.loadx` `l.storex`:** `b + i*scale`
+- **`l.store.wb o OFF v`:** barrier store (§6.4)
+- **`l.alloc N HDR`:** bump plus header (§6.3)
+- **`l.alloc.fill N HDR v`:** pre-filled allocation
+- **`l.alloca`:** raw frame bytes (privileged)
+- **`l.memcpy` `l.memset`:** n/a
+- **`l.tc.load` `l.tc.store`:** thread-context slot (Appendix B)
+- **`l.hp.get/set` `l.hl.get/set` `l.fp.get`:** pinned registers (privileged)
 
 Atomics (§8): `l.load.acq`, `l.load.sc`, `l.store.rel`, `l.store.sc`, `l.cas`, `l.xchg`, `l.xadd` (each with an ordering: `rlx`, `acq`, `rel`, `acqrel`, `sc`), `l.fence`, `l.spin-hint`. `l.fence` also accepts `io-acq`, `io-rel`, and `io-seq` for the native hardware barriers documented in [Typed Alien-S](ALIEN-S.md#checked-mmio-and-hardware-fences).
 
@@ -375,20 +377,18 @@ Ops marked privileged are accepted only in modules carrying the `privileged` att
 
 ### 5.3 Defined semantics (no target leakage)
 
-| Case | AIR result |
-|---|---|
-| shift count | masked mod 64 |
-| `h.fx.*` ops | wrap at 61 bits |
-| `l.sdiv x 0` | trap `div0` |
-| `l.sdiv MIN -1` | MIN (`l.srem` 0) |
-| f64→i64 NaN/range | MIN |
-| `l.clz`/`l.ctz` of 0 | 64 |
-| `l.fma` | always fused (`a*b + c`) |
-| `l.fmin a b` / `l.fmax a b` (`f64`) | exactly `(a < b) ? a : b` / `(a > b) ? a : b`: `b` when either is NaN or they compare equal (`-0.0` vs `+0.0`) |
-| `v.min a b` / `v.max a b` | lane-wise signed min/max on integer lanes; lane-wise exact `(a < b) ? a : b` / `(a > b) ? a : b` on `f32`/`f64` lanes (`b` when either lane is NaN or they compare equal, matching `l.fmin`/`l.fmax`) |
-| `l.fmsub` | `c - a*b`: hardware-fused on AArch64 and x86-64 FMA3; scalar SSE2 fallback (`mul` then `sub`, matching `l.fma`) on x86-64 hosts without FMA3 |
-| unaligned plain access | allowed |
-| unaligned atomic | forbidden |
+- **shift count:** masked mod 64
+- **`h.fx.*` ops:** wrap at 61 bits
+- **`l.sdiv x 0`:** trap `div0`
+- **`l.sdiv MIN -1`:** MIN (`l.srem` 0)
+- **f64→i64 NaN/range:** MIN
+- **`l.clz`/`l.ctz` of 0:** 64
+- **`l.fma`:** always fused (`a*b + c`)
+- **`l.fmin a b` / `l.fmax a b` (`f64`):** exactly `(a < b) ? a : b` / `(a > b) ? a : b`: `b` when either is NaN or they compare equal (`-0.0` vs `+0.0`)
+- **`v.min a b` / `v.max a b`:** lane-wise signed min/max on integer lanes; lane-wise exact `(a < b) ? a : b` / `(a > b) ? a : b` on `f32`/`f64` lanes (`b` when either lane is NaN or they compare equal, matching `l.fmin`/`l.fmax`)
+- **`l.fmsub`:** `c - a*b`: hardware-fused on AArch64 and x86-64 FMA3; scalar SSE2 fallback (`mul` then `sub`, matching `l.fma`) on x86-64 hosts without FMA3
+- **unaligned plain access:** allowed
+- **unaligned atomic:** forbidden
 
 - `l.add.ovf` is signed overflow (x86-64 `jo`, AArch64 `adds` + `b.vs`). AArch64 has no multiply overflow flag, so `l.mul.ovf` is `mul` + `smulh` + a compare with `asr #63`. Unsigned carry uses `l.add.c`/`l.sub.c` (AArch64's inverted borrow is the backend's job).
 - The generic `h.mul` fast path multiplies the tagged word by an untagged constant `c` only when its other operand passed a tag check in the same function. An operand trusted by a fact alone (a typed call result, a closed-world `def-` parameter) is untagged first and multiplied by the tagged constant, `(w >> 3) * 8c`: the same product and overflow flag for every fixnum, with the low 3 bits zero whatever `w` holds, so `alien-ir-verify` proves the result a fixnum (R1) without the interprocedural fact.
@@ -413,16 +413,14 @@ Ops marked privileged are accepted only in modules carrying the `privileged` att
 
 ### 5.5 Effects and memory ordering
 
-| Effect | Meaning |
-|---|---|
-| `read` / `write` | mutable memory |
-| `alloc` | allocates |
-| `move` | may move or free objects |
-| `hp` | writes hp/hl/floor |
-| `trap` | may raise |
-| `div` | may not terminate |
-| `sync` | atomic or fence |
-| `noreturn` | never returns |
+- **`read` / `write`:** mutable memory
+- **`alloc`:** allocates
+- **`move`:** may move or free objects
+- **`hp`:** writes hp/hl/floor
+- **`trap`:** may raise
+- **`div`:** may not terminate
+- **`sync`:** atomic or fence
+- **`noreturn`:** never returns
 
 Capabilities (§5.6) are tracked as a separate mask.
 
@@ -526,14 +524,12 @@ Instruction selection runs **before** register allocation and produces target MI
 - **Reserved reload/cycle temps:** each target reserves intra-instruction scratch registers that the allocator never assigns, used for spill loads/stores, large-offset materialisation (>32 KiB TC/frame offsets on AArch64) and parallel-copy cycle breaking: AArch64 `x16`, `x17` (also veneer temps; never live across instructions); x86-64 uses memory operands for spills where legal plus one temp register (`r11` outside `call.clo` staging). x86-64 parallel copies break cycles in registers ([`xa-air-ra-resolve-parcopy-fp`](../src/xa_air_ra_alloc.aln#L318)): a GPR cycle through `r11` unless one of its copies is slot-to-slot (which needs `r11` itself; a frame scratch slot then holds the broken value), and, in a function without SIMD values ([`xa-be-x64-parcopy-fpo`](../src/xa_be_x64_peep.aln#L1711)), a scalar FP cycle through the reserved free FP scratch `xmm15` on SysV and Android (`r11` on Win64, where `xmm15` is callee-saved), with FP slot-to-slot moves through `r11`; SIMD cycles keep their 16- and 32-byte frame temps. A GPR value never passes through an XMM register, so a `val` keeps its GC-root provenance (R1).
 - **Register classes** (supplied by the target):
 
-| Class | Holds |
-|---|---|
-| `root` | callee-saved, `val` only |
-| `rawsave` | callee-saved, raw |
-| `scratch` | caller-saved, any |
-| `fp` / `fpsave` | floats |
-| `pinned` | `hp` `hl` `tc` |
-| `reserved` | reload/cycle/veneer temps |
+- **`root`:** callee-saved, `val` only
+- **`rawsave`:** callee-saved, raw
+- **`scratch`:** caller-saved, any
+- **`fp` / `fpsave`:** floats
+- **`pinned`:** `hp` `hl` `tc`
+- **`reserved`:** reload/cycle/veneer temps
 
 - At a safepoint or call, live `val`s are in `root` registers or GC slots, and live raws in `rawsave`/`fpsave` or the raw area (except across a cold safepoint, an `l.alloc` or on x86-64 a call in a `cold` block, whose slow path spills and reloads live caller-saved registers per the RA save plan; §6.3). Spill slots are typed and recycled; 16-byte SIMD raw slots are tracked separately. SIMD values always spill around calls (only the low 64 bits of AArch64 `d8–d15` are callee-saved).
 - Before `h.arena.exit`, the scrub plan zeroes every dead GC slot and root register that may hold an arena pointer (§6.1). The TC `mv-roots` are scanned by every collection but never cleared after a receive, so [`rt_arena_exit`](../src/xa_air_rt_w1_sys_gc.aln#L988) resets them to `nil` before it can rewind the heap over the region.
@@ -561,38 +557,34 @@ A handful of hand-written target stubs use the same descriptors: on x86-64, the 
 
 x86-64:
 
-| Role | Register |
-|---|---|
-| args | rdi rsi rdx rcx r8 r9 |
-| results | rax rdx rcx r8 |
-| closure / code | r10 / r11 |
-| hp / hl | r12 / r13 |
-| tc | `gs:` base |
-| root | rbx r14 r15 |
-| fp link | rbp |
-| scratch | rax rcx rdx rsi rdi r8–r10 |
-| reserved | r11, xmm15 (FP lowering scratch) |
-| fp args | xmm0–7 |
-| fp loop | xmm8–14 (caller-saved) |
+- **args:** rdi rsi rdx rcx r8 r9
+- **results:** rax rdx rcx r8
+- **closure / code:** r10 / r11
+- **hp / hl:** r12 / r13
+- **tc:** `gs:` base
+- **root:** rbx r14 r15
+- **fp link:** rbp
+- **scratch:** rax rcx rdx rsi rdi r8–r10
+- **reserved:** r11, xmm15 (FP lowering scratch)
+- **fp args:** xmm0–7
+- **fp loop:** xmm8–14 (caller-saved)
 
 AArch64:
 
-| Role | Register |
-|---|---|
-| args/results | x0–x7 |
-| syscall nr / scratch | x8 |
-| closure / code | x9 / x10 |
-| scratch | x11–x15 |
-| veneer | x16 x17 (never live) |
-| platform | x18 (unused) |
-| root | x19–x22 |
-| rawsave | x23–x25 |
-| hl / hp | x26 / x27 |
-| tc | x28 |
-| fp link / lr | x29 / x30 |
-| fp args | d0–d7 |
-| fp scratch | d16–d29 (and d0–d7) |
-| fpsave | d8–d15 (low 64) |
+- **args/results:** x0–x7
+- **syscall nr / scratch:** x8
+- **closure / code:** x9 / x10
+- **scratch:** x11–x15
+- **veneer:** x16 x17 (never live)
+- **platform:** x18 (unused)
+- **root:** x19–x22
+- **rawsave:** x23–x25
+- **hl / hp:** x26 / x27
+- **tc:** x28
+- **fp link / lr:** x29 / x30
+- **fp args:** d0–d7
+- **fp scratch:** d16–d29 (and d0–d7)
+- **fpsave:** d8–d15 (low 64)
 
 - AArch64 frames keep `sp` 16-byte aligned. Frame record `[fp]=prev fp, [fp+8]=lr`; `N` at `[fp-8]`; GC slots below (4 of them hold the root registers, per R4).
 - AArch64 has more callee-saved registers, so float loop state survives calls.
@@ -621,17 +613,33 @@ Runtime routines may carry per-target bodies. The runtime lowerer picks the arm 
 
 Plain accesses are unordered between threads (like C11 relaxed, but with no tearing of aligned words).
 
-| AIR | x86-64 | AArch64 |
-|---|---|---|
-| load.acq | mov | ldar |
-| load.sc | mov | ldar |
-| store.rel | mov | stlr |
-| store.sc | xchg | stlr |
-| cas.acqrel | lock cmpxchg | casal / LL-SC |
-| xadd.acqrel | lock xadd | ldaddal / LL-SC |
-| xchg.acqrel | xchg | swpal / LL-SC |
-| fence.sc | mfence | dmb ish |
-| spin-hint | pause | yield |
+- **load.acq:**
+  - **x86-64:** mov
+  - **AArch64:** ldar
+- **load.sc:**
+  - **x86-64:** mov
+  - **AArch64:** ldar
+- **store.rel:**
+  - **x86-64:** mov
+  - **AArch64:** stlr
+- **store.sc:**
+  - **x86-64:** xchg
+  - **AArch64:** stlr
+- **cas.acqrel:**
+  - **x86-64:** lock cmpxchg
+  - **AArch64:** casal / LL-SC
+- **xadd.acqrel:**
+  - **x86-64:** lock xadd
+  - **AArch64:** ldaddal / LL-SC
+- **xchg.acqrel:**
+  - **x86-64:** xchg
+  - **AArch64:** swpal / LL-SC
+- **fence.sc:**
+  - **x86-64:** mfence
+  - **AArch64:** dmb ish
+- **spin-hint:**
+  - **x86-64:** pause
+  - **AArch64:** yield
 
 - `load.sc` is never `ldapr`. An acq_rel RMW is **not** a StoreLoad fence on AArch64: where code relies on a `lock` op as a full fence (Dekker or futex-waiter patterns), the runtime writes RMW + `fence.sc`. On a failed compare-and-swap, `l.cas` follows C11/Linux `cmpxchg` acquire-on-failure semantics (`casal` performs an acquire load without a trailing release/full fence on mismatch); callers requiring a full StoreLoad fence after a CAS emit `fence.sc` explicitly.
 - **AArch64 LSE selection (compile-time)**: Baseline AArch64 (`aarch64-linux`, `aarch64-linux-android`, and `aarch64-apple-ios` with `--minos < 16`) defaults to ARMv8.0 LL/SC loops (`ldaxr`/`stlxr`). ARMv8.1-A LSE atomics (`casal`/`ldaddal`/`swpal`) are auto-enabled on `aarch64-apple-darwin`, `aarch64-apple-ios-sim`, and `aarch64-apple-ios` when `--minos >= 16` (default `17.0`). Pass `--a64-lse` (or `ALIEN_A64_LSE=1`) to force LSE on any AArch64 target, or `--no-a64-lse` (or `ALIEN_A64_LSE=0`) to force ARMv8.0 LL/SC on any target (CLI flags override `ALIEN_A64_LSE`).
@@ -669,16 +677,14 @@ The whole runtime (GC, allocator, numerics, collections, strings, SIMD kernels, 
 
 The runtime uses the asm-generic syscall set, which exists on both targets:
 
-| x86-64-only call | Runtime uses |
-|---|---|
-| open | openat |
-| stat / lstat | newfstatat / statx |
-| poll | ppoll |
-| dup2 | dup3 |
-| fork | clone(SIGCHLD) |
-| mkdir / unlink | mkdirat / unlinkat |
-| chmod | fchmodat |
-| arch_prctl | per-target TLS stub |
+- **open:** openat
+- **stat / lstat:** newfstatat / statx
+- **poll:** ppoll
+- **dup2:** dup3
+- **fork:** clone(SIGCHLD)
+- **mkdir / unlink:** mkdirat / unlinkat
+- **chmod:** fchmodat
+- **arch_prctl:** per-target TLS stub
 
 - `l.sys` abstracts names, **argument order** (`clone` tls/child_tid order differs on arm64) and **struct layouts** (`struct stat`: `st_mode` at 24 on x86-64, 16 in the generic layout). `dup3` fails when old == new.
 - Flag values: CLOEXEC/NONBLOCK/CREAT/TRUNC match; `O_DIRECTORY`/`O_NOFOLLOW` differ, so they come from the target table.
@@ -688,16 +694,30 @@ The runtime uses the asm-generic syscall set, which exists on both targets:
 
 ## 10. Passes
 
-| Stage | Module | Passes |
-|---|---|---|
-| AST (`-O2`) | `src/xa_comp_o2.aln` | constant folding and short-circuit simplification, dominating pure-call/pure-read CSE, copy propagation, trap-free total-function DCE, call-count-guided inlining and 1-level self-recursive peeling, SRA for [`cons`](api-reference.md#pairs--lists-15)/`vec`/structs, slice fusion, `mv-let` of `values` to `let`, interprocedural BCE ranges, `noalloc` and total-function tables, FBIP linear-ownership tables |
-| Lowering | [`src/xa_air_lower.aln`](../src/xa_air_lower.aln) | self-TCO to loop jumps, closed-world `def-` parameter and return guard elision (including proven nullable, tuple and future kinds), the unboxed `f64` internal calling convention and dual entries for exported `f64` functions (§7.2), ADT parameter guards as direct branches, dense/balanced-BST `case` switches and perfect-hash symbol `case`, raw `f64`/`i64` struct fields (unchecked unboxed reads, also behind a struct guard that stays), FBIP reuse ops from `!T` and linear ownership, `rt_tail_guard` classification, interprocedural effect fixpoint, result-count inference |
-| AIR-H | [`src/xa_air_opt.aln`](../src/xa_air_opt.aln), [`src/xa_air_opt_sroa.aln`](../src/xa_air_opt_sroa.aln), [`src/xa_air_opt_ipa.aln`](../src/xa_air_opt_ipa.aln), [`src/xa_air_opt_ipa_ret.aln`](../src/xa_air_opt_ipa_ret.aln) | bounded inlining (known-closure specialization at `-O2`), `-O2` interprocedural HOF specialization and return-value SROA (unboxed `f64` return slots included), `-O2` scalar replacement of non-escaping fresh records (SROA), constant-tag dispatch threading and `f64` box forwarding, passthrough and fact-based jump threading, fact propagation and check elision, availability-based GVN (including proven-fixnum comparisons and immutable string byte reads), read-only PRE, constant folding, unreachable-block pruning, DCE, and further fact rounds while threading, folding or pruning changes the CFG |
-| Legalize | [`src/xa_air_lower.aln`](../src/xa_air_lower.aln), [`src/xa_air_opt_pwf.aln`](../src/xa_air_opt_pwf.aln) | consumed-builder `strbuf-to-str` freeze-site validation, tag/kind checks to word tests, inline fixnum fast paths with cold generic slow paths, unboxed loop-carried and join `f64` block parameters, boxing elision, vector shape facts (dominator-tree CSE of length and constant-index reads; proven plain vectors with known in-bounds indices use unchecked reads) |
-| AIR-L | [`src/xa_air_opt.aln`](../src/xa_air_opt.aln), [`src/xa_air_opt_kb.aln`](../src/xa_air_opt_kb.aln), [`src/xa_air_opt_licm.aln`](../src/xa_air_opt_licm.aln), [`src/xa_air_opt_loop.aln`](../src/xa_air_opt_loop.aln), [`src/xa_air_opt_loop_vec.aln`](../src/xa_air_opt_loop_vec.aln), [`src/xa_air_opt_loop_slp.aln`](../src/xa_air_opt_loop_slp.aln), [`src/xa_air_opt_loop_bw.aln`](../src/xa_air_opt_loop_bw.aln), [`src/xa_air_opt_pwf.aln`](../src/xa_air_opt_pwf.aln) | kind-contradicted guard folding, exact `f64` constant folding and power-of-two division strength reduction, known-bits folding (constant-table bounds checks, decided comparisons, tagged shift/mask chains), strength reduction, jump threading, CFG/parameter simplification, availability-based GVN (arithmetic, shift, width-change, bitcast and float ops included), repeated-condition diamond fusion, pruning, DCE, allocation coalescing, cold-path `f64` box sinking (unboxing-read forwarding, loop memo edges), branchless `f64` min/max fusion, register-pressure-budgeted natural-loop invariant code motion, `-O2` nested fact propagation, affine and writable loop BCE versioning, 128-bit SIMD auto-vectorization, IV strength reduction and counted-loop unrolling, straight-line bounds-check window versioning, packed-put writable flags (carried across loop back edges), effect fixpoint |
-| MIR + RA | [`src/xa_air_ra.aln`](../src/xa_air_ra.aln) | RPO linearization (cold last), backward liveness with packed bitmask fast paths, hole-aware linear scan, small-constant rematerialization, parallel-copy resolution, frame layout and arena scrub plans, post-RA check |
-| x86-64 | `src/xa_be_x64.aln` | streaming peephole (constant and copy propagation across forward edges, redundant compare/test/move/reload/store removal, copy+load folding, `lea`/SIB folding, branch cleanup), cold-safepoint `l.alloc` and cold-block calls, masked jump-table indexing, optimistic frameless emission with framed retry, `-O2` running GC-slot counts |
-| AArch64 | [`src/xa_be_a64.aln`](../src/xa_be_a64.aln) | fused compare-and-branch, branch-to-select conversion, short loop rotation (disabled in the presence of jump tables), scaled-address folding, redundant frame reload removal, four-slot GC root initialization, jump tables, far-branch widening |
+- **AST (`-O2`):**
+  - **Module:** `src/xa_comp_o2.aln`
+  - **Passes:** constant folding and short-circuit simplification, dominating pure-call/pure-read CSE, copy propagation, trap-free total-function DCE, call-count-guided inlining and 1-level self-recursive peeling, SRA for [`cons`](api-reference.md#pairs--lists-15)/`vec`/structs, slice fusion, `mv-let` of `values` to `let`, interprocedural BCE ranges, `noalloc` and total-function tables, FBIP linear-ownership tables
+- **Lowering:**
+  - **Module:** [`src/xa_air_lower.aln`](../src/xa_air_lower.aln)
+  - **Passes:** self-TCO to loop jumps, closed-world `def-` parameter and return guard elision (including proven nullable, tuple and future kinds), the unboxed `f64` internal calling convention and dual entries for exported `f64` functions (§7.2), ADT parameter guards as direct branches, dense/balanced-BST `case` switches and perfect-hash symbol `case`, raw `f64`/`i64` struct fields (unchecked unboxed reads, also behind a struct guard that stays), FBIP reuse ops from `!T` and linear ownership, `rt_tail_guard` classification, interprocedural effect fixpoint, result-count inference
+- **AIR-H:**
+  - **Module:** [`src/xa_air_opt.aln`](../src/xa_air_opt.aln), [`src/xa_air_opt_sroa.aln`](../src/xa_air_opt_sroa.aln), [`src/xa_air_opt_ipa.aln`](../src/xa_air_opt_ipa.aln), [`src/xa_air_opt_ipa_ret.aln`](../src/xa_air_opt_ipa_ret.aln)
+  - **Passes:** bounded inlining (known-closure specialization at `-O2`), `-O2` interprocedural HOF specialization and return-value SROA (unboxed `f64` return slots included), `-O2` scalar replacement of non-escaping fresh records (SROA), constant-tag dispatch threading and `f64` box forwarding, passthrough and fact-based jump threading, fact propagation and check elision, availability-based GVN (including proven-fixnum comparisons and immutable string byte reads), read-only PRE, constant folding, unreachable-block pruning, DCE, and further fact rounds while threading, folding or pruning changes the CFG
+- **Legalize:**
+  - **Module:** [`src/xa_air_lower.aln`](../src/xa_air_lower.aln), [`src/xa_air_opt_pwf.aln`](../src/xa_air_opt_pwf.aln)
+  - **Passes:** consumed-builder `strbuf-to-str` freeze-site validation, tag/kind checks to word tests, inline fixnum fast paths with cold generic slow paths, unboxed loop-carried and join `f64` block parameters, boxing elision, vector shape facts (dominator-tree CSE of length and constant-index reads; proven plain vectors with known in-bounds indices use unchecked reads)
+- **AIR-L:**
+  - **Module:** [`src/xa_air_opt.aln`](../src/xa_air_opt.aln), [`src/xa_air_opt_kb.aln`](../src/xa_air_opt_kb.aln), [`src/xa_air_opt_licm.aln`](../src/xa_air_opt_licm.aln), [`src/xa_air_opt_loop.aln`](../src/xa_air_opt_loop.aln), [`src/xa_air_opt_loop_vec.aln`](../src/xa_air_opt_loop_vec.aln), [`src/xa_air_opt_loop_slp.aln`](../src/xa_air_opt_loop_slp.aln), [`src/xa_air_opt_loop_bw.aln`](../src/xa_air_opt_loop_bw.aln), [`src/xa_air_opt_pwf.aln`](../src/xa_air_opt_pwf.aln)
+  - **Passes:** kind-contradicted guard folding, exact `f64` constant folding and power-of-two division strength reduction, known-bits folding (constant-table bounds checks, decided comparisons, tagged shift/mask chains), strength reduction, jump threading, CFG/parameter simplification, availability-based GVN (arithmetic, shift, width-change, bitcast and float ops included), repeated-condition diamond fusion, pruning, DCE, allocation coalescing, cold-path `f64` box sinking (unboxing-read forwarding, loop memo edges), branchless `f64` min/max fusion, register-pressure-budgeted natural-loop invariant code motion, `-O2` nested fact propagation, affine and writable loop BCE versioning, 128-bit SIMD auto-vectorization, IV strength reduction and counted-loop unrolling, straight-line bounds-check window versioning, packed-put writable flags (carried across loop back edges), effect fixpoint
+- **MIR + RA:**
+  - **Module:** [`src/xa_air_ra.aln`](../src/xa_air_ra.aln)
+  - **Passes:** RPO linearization (cold last), backward liveness with packed bitmask fast paths, hole-aware linear scan, small-constant rematerialization, parallel-copy resolution, frame layout and arena scrub plans, post-RA check
+- **x86-64:**
+  - **Module:** `src/xa_be_x64.aln`
+  - **Passes:** streaming peephole (constant and copy propagation across forward edges, redundant compare/test/move/reload/store removal, copy+load folding, `lea`/SIB folding, branch cleanup), cold-safepoint `l.alloc` and cold-block calls, masked jump-table indexing, optimistic frameless emission with framed retry, `-O2` running GC-slot counts
+- **AArch64:**
+  - **Module:** [`src/xa_be_a64.aln`](../src/xa_be_a64.aln)
+  - **Passes:** fused compare-and-branch, branch-to-select conversion, short loop rotation (disabled in the presence of jump tables), scaled-address folding, redundant frame reload removal, four-slot GC root initialization, jump tables, far-branch widening
 
 - **Scalar replacement of aggregates** ([`xa-air-opt-sroa-fn`](../src/xa_air_opt_sroa.aln), at the start of the per-function AIR-H pipeline, so after module-level inlining, only on `loop-opt` functions): a fresh raw `i64`/`f64` struct (`l.alloc` of subtag 152 or 120 with its in-block `l.store`s and single `l.tag`), boxed struct, tuple or ADT payload (`h.vec.new`) or pair (`h.cons`) is replaced by the SSA values stored into it when its value, its `h.refine` / `h.check` results and every block parameter all of whose incoming arguments are aliases of it are used only by constant-offset field reads (`l.load` of a stored slot with the stored type, `h.car`/`h.cdr`, `h.vec.ref` with a known index), header and length reads, and kind or nil tests, decided exactly as H-to-L lowers them (`vec` holds for a raw struct). Any other use (a return, any call, a store of the record, an identity `h.eq`, a merge at a block parameter with a value that is not a fresh record of the same shape, `h.vec.set`) keeps the allocation. Header, field and length facts of the candidates also decide branches (the accessor slow paths, a `match` on the ADT tag), and uses in blocks only decided edges reach do not count: until a record escapes, no read of it can disagree with its stores, so those blocks never run and are dropped. Candidates whose escaping use survives leave the set until a fixed point, and up to four rounds replace a record that only escaped into another record's fields (a `Point` inside a `Rect`). To feed it, the AIR-H inliner also admits `-O2` user callees that reference boxed `f64` literals or call the scalar boxing/checked-read slow-path runtime routines of typed struct code, and clones their `trap` exits when those are all `cold` (typed-parameter unboxing), when the callee returns a record it allocates (a constructor or wrapper), or when it has at most 40 instructions (`xa-air-opt-sroa-inl-kinds`); generated accessors keep their out-of-line cold error call. Imported module functions are ordinary candidates there, so exported constructors, wrappers and consumers of other modules inline in whole-program `-O2` builds (the defining module still emits them; `--xao-cache` builds reject `-O2`).
 - **Phi-group SROA** (same pass, `loop-opt` functions only): a group of block parameters is scalarized when every incoming edge argument of every member is either a fresh record of one exact shape (kind, pointer tag, header and slot types) or another member of the group, found as a greatest fixed point over the parameter graph. The group may be loop-carried or acyclic (an `if` or `match` whose arms each build the record, such as a `Result` built in both arms); only a loop-carried group may be fed by an unknown entry value (see the loop versioning below). Each member becomes one scalar parameter per varying field (`val`, `i64` or `f64`), slots every feeding record stores the same symbol or fixnum constant into stay constants (so the accessor's struct symbol check folds), every edge passes the field values instead of the pointer, and the feeding allocations and their stores disappear. The escape rules are the ones above, applied to the members and their feeding records together: any escaping use (a return at loop exit, a call, a store, an identity `h.eq`, an `h.case` target argument, an edge into a parameter outside the group) drops the whole group. Loops whose state enters from the function's parameters (every tail-recursive `-O2` loop) are versioned first (functions up to 400 instructions without handlers or instruction-level block targets): a loop through the entry block gets a fresh entry block, and each entry edge feeding an unknown value to a group parameter runs a guard chain (kind test, exact header word, constant slots) that loads the fields into a fresh copy and enters the loop, while a failed guard enters a renamed copy of the original loop, so ill-typed or foreign values keep their exact behavior. The versioned function is kept only when SROA then replaces every copy; nested records (a `rect` of two `pt`s) extend the guard chains of the same invocation for the fields an earlier copy loaded.
@@ -741,18 +761,16 @@ The runtime uses the asm-generic syscall set, which exists on both targets:
 
 A target supplies:
 
-| Piece | Purpose |
-|---|---|
-| MIR opcode set + encoder | machine instructions and their bytes |
-| instruction selection | AIR-L to MIR with operand constraints |
-| register file + ABI | classes, pinned registers, runtime descriptors (§7.4–7.5) |
-| frame / prologue / tail calls | counted frames, R4 saves, guaranteed tail calls |
-| branch range | far-branch forms or relaxation |
-| object formats | ELF64, `XAO7` relocations, W^X JIT |
-| syscall / TLS / atomics map | §8, §9.1 |
-| SIMD lowering | `v.*` ops |
+- **MIR opcode set + encoder:** machine instructions and their bytes
+- **instruction selection:** AIR-L to MIR with operand constraints
+- **register file + ABI:** classes, pinned registers, runtime descriptors (§7.4–7.5)
+- **frame / prologue / tail calls:** counted frames, R4 saves, guaranteed tail calls
+- **branch range:** far-branch forms or relaxation
+- **object formats:** ELF64, `XAO7` relocations, W^X JIT
+- **syscall / TLS / atomics map:** §8, §9.1
+- **SIMD lowering:** `v.*` ops
 
-- **x86-64 (`src/xa_be_x64.aln`)**: MIR builder, instruction selection (including AVX2/SSE2 SIMD), frames, a streaming peephole, and an emitter that lowers MIR to the x86-64 instruction IR (opcodes `0..237`, 208 and 209 being the packed `divpd` and `sqrtpd`, 210 and 211 the SIB vector load and store `movupd` / `movdqu` / `vmovupd` / `vmovdqu` over `[b + i*2^s + d]`, 212 to 214 the 256-bit `vsubpd`, `vdivpd` and `vsqrtpd`, 215 to 226 the W13-D FMA/SDOT/F16C/pack/compare ops, and 227 to 237 the D4a privileged port I/O, MSR, RDRAND/RDSEED and HLT ops) that [`src/xa_ir_asm.aln`](../src/xa_ir_asm.aln) encodes directly into ELF64 segments, `XAO7` objects or W^X JIT buffers, with no external assembler or linker. A post-emission checker (`xa-be-x64-check-ir`) validates emitted code when checking is on, and JIT-capable binaries carry an ELF `PT_NOTE` capability marker. A branch on the inline `rt_w1d_vec_writable` or `rt_w1d_in_nursery` probe result fuses into the probe's own compare-and-jumps (no `setcc`, `test` or materialized flag), with the old-space window kept inline so a frameless function stays frameless. The 64-bit rotate idiom, `l.shl x k` and `l.shr x (64 - k)` (constant `1 <= k <= 63`, either order, both used only by the combine) combined by `l.or`, `l.xor` or `l.add`, selects one `ror r64, 64-k` (IR opcode 183, [`xa-air-rotl-match`](../src/xa_air.aln); opcode 182 is the Win64 page-probe pseudo-op only the COFF emitter inserts, so it never appears in MIR); AArch64 selects `ror xd, xn, #(64-k)` (`EXTR`). A register base plus register offset `i64` load or store selects one scale-1 SIB `mov` (IR opcodes 187 and 188); a plain `i64` load whose only use is an `add`/`sub`/`or`/`and`/`xor` stored straight back to the same base and offset, with only register-only, non-trapping ops in between, becomes one read-modify-write `op qword [b+i], src` (IR opcode 190, [`xa-be-x64-rmw-map`](../src/xa_be_x64_api.aln)); and an `l.ctz` whose operand is nonzero on every path (it sits in the single-entry arm of a dominating `v != k` branch and is v for k = 0, or `v ^ k`, `v - k` or `~v` for k = -1) is a bare `tzcnt` (IR opcode 189, [`xa-be-x64-nz-ctz-map`](../src/xa_be_x64_api.aln)), which pre-BMI1 CPUs execute as an equivalent `bsf`. `l.fmin` / `l.fmax` select `minsd` / `maxsd` (IR opcodes 184 / 185, `F2 0F 5D` / `F2 0F 5F`). An indexed `f64` / `f32` `l.loadx` (or an `l.load` through a single-use `b + i*2^k` pointer) into an XMM register selects one SIB `movsd` / `movss xmm, [b + i*2^s + d]` (IR opcodes 196 / 197, `(op xmm base idx disp s)`, `F2` / `F3 [REX] 0F 10 /r`), so a packed float vector read needs no address `lea` (`f64-vec` dot product, N = 1024, 50k reps: 426M -> 298M instructions, GCC `-O3` scalar 308M). Opcode 186 is the hardware fence. Opcode 191 is `align32`: module leaves that other functions of the module call start on a 32-byte boundary. Pass 1 pads it against the chunk or stream offset, the chunk relaxer records the exact pad as `(191 n)`, the streaming encoder counts it as three alignment directives when bounding short branches, its vaddr-relative fast path needs a 32-byte aligned base, and a relaxed `(191 n)` is n fixed bytes everywhere, so the bytes always match the sizes. ELF objects declare 32-byte `.text` alignment; the XAO linker, COFF and Mach-O objects still place object text on 16-byte boundaries, so a linked leaf may start at 16 mod 32 (padding stays correct, only the extra alignment is lost). Vector ops with no native SSE2 / AVX2 form (i8 / i16 `v.sub` / `v.min` / `v.max`, and every op on a vector narrower than 16 bytes) run lane by lane through the frame's temporary slots with the native semantics (wrapping integer `v.sub`, signed integer `v.min` / `v.max`, float `v.min a b` = `a < b ? a : b`), and an op the lane type has no emulation for fails closed; [`tests/compiler/p13_simd_lane_emul_test.aln`](../tests/compiler/p13_simd_lane_emul_test.aln) checks them against AArch64 and alien-air-eval.
+- **x86-64 (`src/xa_be_x64.aln`)**: MIR builder, instruction selection (including AVX2/SSE2 SIMD), frames, a streaming peephole, and an emitter that lowers MIR to the x86-64 instruction IR (opcodes `0..238`, 208 and 209 being the packed `divpd` and `sqrtpd`, 210 and 211 the SIB vector load and store `movupd` / `movdqu` / `vmovupd` / `vmovdqu` over `[b + i*2^s + d]`, 212 to 214 the 256-bit `vsubpd`, `vdivpd` and `vsqrtpd`, 215 to 226 the W13-D FMA/SDOT/F16C/pack/compare ops, 227 to 237 the D4a privileged port I/O, MSR, RDRAND/RDSEED and HLT ops, and 238 `div-r32`) that [`src/xa_ir_asm.aln`](../src/xa_ir_asm.aln) encodes directly into ELF64 segments, `XAO7` objects or W^X JIT buffers, with no external assembler or linker. A post-emission checker (`xa-be-x64-check-ir`) validates emitted code when checking is on, and JIT-capable binaries carry an ELF `PT_NOTE` capability marker. A branch on the inline `rt_w1d_vec_writable` or `rt_w1d_in_nursery` probe result fuses into the probe's own compare-and-jumps (no `setcc`, `test` or materialized flag), with the old-space window kept inline so a frameless function stays frameless. The 64-bit rotate idiom, `l.shl x k` and `l.shr x (64 - k)` (constant `1 <= k <= 63`, either order, both used only by the combine) combined by `l.or`, `l.xor` or `l.add`, selects one `ror r64, 64-k` (IR opcode 183, [`xa-air-rotl-match`](../src/xa_air.aln); opcode 182 is the Win64 page-probe pseudo-op only the COFF emitter inserts, so it never appears in MIR); AArch64 selects `ror xd, xn, #(64-k)` (`EXTR`). A register base plus register offset `i64` load or store selects one scale-1 SIB `mov` (IR opcodes 187 and 188); a plain `i64` load whose only use is an `add`/`sub`/`or`/`and`/`xor` stored straight back to the same base and offset, with only register-only, non-trapping ops in between, becomes one read-modify-write `op qword [b+i], src` (IR opcode 190, [`xa-be-x64-rmw-map`](../src/xa_be_x64_api.aln)); and an `l.ctz` whose operand is nonzero on every path (it sits in the single-entry arm of a dominating `v != k` branch and is v for k = 0, or `v ^ k`, `v - k` or `~v` for k = -1) is a bare `tzcnt` (IR opcode 189, [`xa-be-x64-nz-ctz-map`](../src/xa_be_x64_api.aln)), which pre-BMI1 CPUs execute as an equivalent `bsf`. `l.fmin` / `l.fmax` select `minsd` / `maxsd` (IR opcodes 184 / 185, `F2 0F 5D` / `F2 0F 5F`). An indexed `f64` / `f32` `l.loadx` (or an `l.load` through a single-use `b + i*2^k` pointer) into an XMM register selects one SIB `movsd` / `movss xmm, [b + i*2^s + d]` (IR opcodes 196 / 197, `(op xmm base idx disp s)`, `F2` / `F3 [REX] 0F 10 /r`), so a packed float vector read needs no address `lea` (`f64-vec` dot product, N = 1024, 50k reps: 426M -> 298M instructions, GCC `-O3` scalar 308M). Opcode 186 is the hardware fence. Opcode 191 is `align32`: module leaves that other functions of the module call start on a 32-byte boundary. Pass 1 pads it against the chunk or stream offset, the chunk relaxer records the exact pad as `(191 n)`, the streaming encoder counts it as three alignment directives when bounding short branches, its vaddr-relative fast path needs a 32-byte aligned base, and a relaxed `(191 n)` is n fixed bytes everywhere, so the bytes always match the sizes. ELF objects declare 32-byte `.text` alignment; the XAO linker, COFF and Mach-O objects still place object text on 16-byte boundaries, so a linked leaf may start at 16 mod 32 (padding stays correct, only the extra alignment is lost). Vector ops with no native SSE2 / AVX2 form (i8 / i16 `v.sub` / `v.min` / `v.max`, and every op on a vector narrower than 16 bytes) run lane by lane through the frame's temporary slots with the native semantics (wrapping integer `v.sub`, signed integer `v.min` / `v.max`, float `v.min a b` = `a < b ? a : b`), and an op the lane type has no emulation for fails closed; [`tests/compiler/p13_simd_lane_emul_test.aln`](../tests/compiler/p13_simd_lane_emul_test.aln) checks them against AArch64 and alien-air-eval.
 - **AArch64 (`src/xa_be_a64.aln`)**: ARMv8-A 32-bit encoder, 2-segment ELF64 writer, MIR builder, instruction selection (including 128-bit NEON SIMD), 16-byte-aligned counted frames, fused branches, jump tables, far-branch widening (`adrp`+`add`, inverted `b.cond`+`b`), the standalone program builder, W^X JIT with instruction-cache maintenance, `XAO7` emission and a post-emission checker (`xa-be-a64-check-ir-opts`). Binaries run natively or under `qemu-aarch64`. [`src/xa_be_a64_peep.aln`](../src/xa_be_a64_peep.aln) adds three pieces. (1) f64 constants: `+0.0` is one `movi vN.2d, #0`, a VFP-encodable value (`±(1 + f/16)·2^e`, `-3 <= e <= 4`, such as `1.0`, `0.5`, `-2.5`) is one `fmov dN, #imm` (MIR `fmov-di`), and a pattern needing three or more `movz`/`movk` (`0.1`, `inf`, NaN) is loaded from an 8-byte data-pool record with `adrp`+`add`+`ldur d` (`R_AARCH64_ADR_PREL_PG_HI21`/`ADD_ABS_LO12_NC` in ELF objects, `PAGE21`/`PAGEOFF12` in Mach-O). (2) No-heap-regs (NHR) call facts: a module function that never allocates, never touches `hp`/`hl`/`fp`/TC slots or arenas and only calls NHR functions or audited runtime leaves (the x86-64 rules, additionally rejecting `l.tc.*`, any `l.arena*` op and `rt_w1d_strbuf_writable`) is proven by a greatest fixpoint over the call graph, and a direct `call` to one is not a safepoint, so callers of NHR leaves (and self-recursive NHR leaves) drop their counted GC frame, nil-filled slots and root staging (§6.1). AArch64 keeps `x26`/`x27` pinned in NHR code: its catch path restores neither register, so unlocking them would need the x86-64 header-tag restore protocol. (3) Post-RA peepholes: before the main peephole, a `cset` is moved past register/flag-neutral moves next to its `cmp #0`, so a boxed `fcmp` result fuses into one `csel` on the original condition. After it, self moves and moves overwritten by the next instruction are dropped, an `x29`/`sp` frame store immediately reloaded becomes nothing or a `mov`, and `cmp xR, #0; b.eq/b.ne` becomes `cbz`/`cbnz` when NZCV is dead on both paths. This runs before LDP/STP pairing. `l.fcmp` branches use one `b.<cc>` per IEEE predicate after `fcmp` (`olt`=`mi`, `ole`=`ls`, `ogt`=`gt`, `oge`=`ge`, `ult`=`lt`, `ule`=`le`, `ugt`=`hi`, `uge`=`pl`, `ord`=`vc`, `uno`=`vs`; `ueq` and `one` take two branches), all false or all true on NaN exactly as IEEE-754 requires.
 - **wasm32 (`src/xa_be_wasm.aln`, `src/xa_be_wasm_isel.aln`)**: a `(vec T N)` of 16 bytes is a `v128` local, and every `v.*` op lowers to WebAssembly SIMD128 (`0xFD` prefix; other vector widths fail closed). `v.add`/`v.sub`/`v.mul`/`v.div`/`v.and`/`v.or`/`v.xor`/`v.cmpeq`/`v.cmpgt` and `v.sqrt` (`f64x2.sqrt`) are one lane instruction each (`i8x16.mul` is two `i16x8.extmul` and an even-byte `i8x16.shuffle`); integer `v.min`/`v.max` are `min_s`/`max_s` (`i64x2` as `gt_s` + `v128.bitselect`); float `v.min a b` / `v.max a b` are `f32x4`/`f64x2.pmin` / `pmax` applied to `(b, a)`, since `pmin(b, a) = (a < b) ? a : b` and `pmax(b, a) = (a > b) ? a : b` are exactly the AIR semantics (Wasm `min`/`max` propagate NaN and order `-0.0`, so they are never used). `v.broadcast` is `v128.const` for an integer immediate and a `splat` otherwise (i64 sources wrapped to i32 for narrow lanes), `v.extract` an `extract_lane` sign-extended into the i64 local, `v.movemask` a `bitmask` zero-extended to i64 (bit i from lane i, as `pmovmskb`), `v.widen` `i64x2.extend_low_i32x4_s` / `f64x2.promote_low_f32x4`, `v.reduce` a lane-order fold (the AArch64 NaN rule for float min/max), float `v.fma` a per-lane `rt_wasm_fma`, and `v.zeroupper` nothing. The body post-pass ([`xa-obj-wasm-pp-copy-simd`](../src/xa_obj_wasm.aln)) decodes every SIMD128 immediate (memargs, lane bytes, the 16 bytes of `v128.const` and `i8x16.shuffle`), and `xa-be-wasm-simd-selftest-cli` writes a fixture running every op on every lane shape that [`tests/compiler/p11_autovec_v4_wasm_simd_test.aln`](../tests/compiler/p11_autovec_v4_wasm_simd_test.aln) checks lane by lane in Node and Bun.
 - **XAO linker ([`tools/xa_xao_linker.aln`](../tools/xa_xao_linker.aln))**: arch-tagged `XAO7` objects (with `BTBL` backtrace tables) plus `XSG8`/`XIF1`/`XPL2` caches, typed relocation records for AArch64 split-instruction `ADRP`+`ADD_LO12` and `CALL26`/`JUMP26`/`ABS64`, and range-extension veneers if `.text` exceeds ±128 MiB.
@@ -784,64 +802,60 @@ A target supplies:
 
 ## Appendix A: Header Kinds
 
-| Kind | Object |
-|---|---|
-| 8 | pair (24 B) |
-| 16 | string (+8 len, +16 bytes) |
-| 24 | symbol (name, hash, chain) |
-| 32 | closure |
-| 40 | cell (runtime only) |
-| 48 | BigInt (sign, nlimbs, u32 limbs) |
-| 56 | f64-vec |
-| 72 | pid |
-| 88 | f32-vec |
-| 104 | vec (structs and ADTs too) |
-| 120 | raw-f64 struct |
-| 136 | i64-vec |
-| 152 | raw-i64 struct |
-| 168 | map (count, HAMT root) |
-| 176 | future |
-| 184 | i32-vec |
-| 200 | slice (base, off, len) |
-| 216 | boxed f64 |
-| 232 | HAMT node |
-| 248 | u8-vec |
+- **8:** pair (24 B)
+- **16:** string (+8 len, +16 bytes)
+- **24:** symbol (name, hash, chain)
+- **32:** closure
+- **40:** cell (runtime only)
+- **48:** BigInt (sign, nlimbs, u32 limbs)
+- **56:** f64-vec
+- **72:** pid
+- **88:** f32-vec
+- **104:** vec (structs and ADTs too)
+- **120:** raw-f64 struct
+- **136:** i64-vec
+- **152:** raw-i64 struct
+- **168:** map (count, HAMT root)
+- **176:** future
+- **184:** i32-vec
+- **200:** slice (base, off, len)
+- **216:** boxed f64
+- **232:** HAMT node
+- **248:** u8-vec
 
 ## Appendix B: Thread Context Slots
 
 Slot names and offsets are defined by `xa-air-tc-slot-info` in `src/xa_air.aln` and are identical on both targets (x86-64 `gs:` base, AArch64 `x28`). Selected:
 
-| Slot | Offset |
-|---|---|
-| `base` / `thread-kind` | 0 / 8 |
-| `nursery-start/end/size` | 16/24/32 |
-| `old-start/end/bump` | 40/48/56 |
-| `old-alt-start/end`, `semi-size` | 64/72, 80 |
-| `weak-sym-head/dirty` | 104/112 |
-| `remset-buf/count/cap` | 120/128/136 |
-| `gc-minor/major-cnt`, `gc-bytes-alloc/live` | 144/152, 160/168 |
-| `extra-argc` | 200 |
-| `catch-top` | 208 |
-| `mv-count/marker` | 216/224 |
-| `mv-roots` * | 232–263 |
-| `jit-roots` * | 280–295 |
-| `sandbox` | 320–399 |
-| `jit-chain` * | 400 |
-| `caps-mask` | 496 |
-| `stack-limit` | 504 |
-| `extra-args` * | 512–8703 |
-| `catch-records` | 8704– |
-| `arena-stack` | 63424 |
-| `sb-stack-limit` | 65472 |
-| `root-stash` * | 65480 |
-| `arena-base/depth` | 65488/65496 |
-| `errbuf` | 65536 |
-| `ffi-saved-hp` / `ffi-saved-hl` | 70016 / 70024 |
-| `ffi-host-gs` | 70032 |
-| `ffi-depth` | 70040 |
-| `ffi-last-err` | 70048 |
-| `ffi-saved-fp` | 70056 |
-| `ffi-cleanup-top` | 70064 |
-| `ffi-tramp-prev` | 70072 |
+- **`base` / `thread-kind`:** 0 / 8
+- **`nursery-start/end/size`:** 16/24/32
+- **`old-start/end/bump`:** 40/48/56
+- **`old-alt-start/end`, `semi-size`:** 64/72, 80
+- **`weak-sym-head/dirty`:** 104/112
+- **`remset-buf/count/cap`:** 120/128/136
+- **`gc-minor/major-cnt`, `gc-bytes-alloc/live`:** 144/152, 160/168
+- **`extra-argc`:** 200
+- **`catch-top`:** 208
+- **`mv-count/marker`:** 216/224
+- **`mv-roots` *:** 232–263
+- **`jit-roots` *:** 280–295
+- **`sandbox`:** 320–399
+- **`jit-chain` *:** 400
+- **`caps-mask`:** 496
+- **`stack-limit`:** 504
+- **`extra-args` *:** 512–8703
+- **`catch-records`:** 8704–
+- **`arena-stack`:** 63424
+- **`sb-stack-limit`:** 65472
+- **`root-stash` *:** 65480
+- **`arena-base/depth`:** 65488/65496
+- **`errbuf`:** 65536
+- **`ffi-saved-hp` / `ffi-saved-hl`:** 70016 / 70024
+- **`ffi-host-gs`:** 70032
+- **`ffi-depth`:** 70040
+- **`ffi-last-err`:** 70048
+- **`ffi-saved-fp`:** 70056
+- **`ffi-cleanup-top`:** 70064
+- **`ffi-tramp-prev`:** 70072
 
 `*` = scanned by the GC (extra arguments only up to `extra-argc`). Raw data must never be stored in scanned slots.
