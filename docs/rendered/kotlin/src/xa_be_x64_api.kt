@@ -4156,113 +4156,134 @@ fun xaBeX64CompileFnRaSvTdIpra(airLFn0: Any?, fnLblMap: Any?, dataMap: Any?, cmo
 
 // Shared post-legalization backend. Runtime callers must apply their trusted whole-module context first.
 fun xaBeX64CompileFnLegalized(airLFn0: Any?, fnLblMap: Any?, dataMap: Any?, cmod: Any?, fastRaP: Any?, checkP: Any?, target0: Any?, svM: Any?, td: Any?, nogcFns: Any?, nhrCtx: Any?, ipraM: Any?): Any? {
-    val fn0Name = xaAirFnName(airLFn0)
-    val nhrTag = if (pairp(nhrCtx)) nhrCtx.first else nhrCtx
-    val nhrTgt = if (pairp(nhrCtx)) nhrCtx.second else null
-    val isNhr = (!(fastRaP != null) &&
-        !(xaCmodSandboxP(cmod) != null) &&
-        xaAirRaTgtName(target0) == "x86-64" &&
-        run {
-            when {
-                nhrTag == "local" -> {
-                    xaBeX64FnLocalNhrP(airLFn0)
-                }
-                nhrTag == null -> {
-                    null
-                }
-                else -> {
-                    nhrTag.containsKey(fn0Name)
-                }
-            }
-        } != null)
-    val target = if (isNhr != null) if (nhrTgt == null) xaAirRaTargetX64ForNhr(target0) else nhrTgt else target0
-    val effNogc = run {
-        when {
-            !(isNhr != null) -> {
-                nogcFns
-            }
-            nogcFns == null -> {
-                (emptyMap() + (fn0Name to true))
-            }
-            nogcFns.containsKey(fn0Name) -> {
-                nogcFns
-            }
-            else -> {
-                (nogcFns + (fn0Name to true))
-            }
+    when {
+        (xaAirVHasAttrP(xaAirFnAttrs(airLFn0), "x64-hw-leaf") != null &&
+            (td == null || !(xaTgtWindowsP(td) != null))) -> {
+            return xaX64CompileMediaLeaf(xaAirFnName(airLFn0), cmod)
         }
-    }
-    val rm = xaBeX64RaRematIpra(airLFn0, fastRaP, checkP, target, effNogc, ipraM)
-    val airLFn = nth(0L, rm)
-    val mirRes = nth(1L, rm)
-    val mfn = nth(0L, mirRes)
-    val vmap = nth(1L, mirRes)
-    val vrepM = nth(2L, mirRes)
-    val bmap = nth(3L, mirRes)
-    val cloSelfVids = nth(4L, mirRes)
-    val raRes = nth(2L, rm)
-    val raChk = if (checkP != null) xaAirRaCheckResult(mfn, target, raRes) else listOf(true, null)
-    if ((nth(0L, raChk)) == null) {
-        return xaAirErr("Post-RA check failed in " + xaAirFnName(airLFn) + ": " + xaBeX64JoinErrs(nth(1L, raChk)))
-    } else {
-        val fname = xaAirFnName(airLFn)
-        val fnLbl = xaBeX64FnLbl(fname, fnLblMap)
-        val fattrs = xaAirFnAttrs(airLFn)
-        val noguardP = xaAirVHasAttrP(fattrs, "noguard")
-        val entryAliases = xaBeX64FnEntryAliases(fattrs, null)
-        val blks = xaAirFnBlocks(airLFn)
-        val nblks = xaAirVNblks(blks)
-        val blRes = xaBeX64ReserveBlkLbls(nblks, cmod)
-        val blkLblMap = blRes.first
-        val cmod1 = blRes.second
-        val locMap = xaAirRaResLocMap(raRes)
-        val useCntM = xaBeX64CountFnUses(blks, nblks, vmap, xaAirRaMfnVregs(mfn).size)
-        val bjoinM = xaBeX64MapOrNil(xaBeX64BuildBoolJoins(blks, 0L, nblks, useCntM, emptyMap()))
-        val emitOrd = xaBeX64PartitionColdOrderEx(xaAirRaResOrder(raRes), blks, bjoinM, null, null)
-        val fr0 = xaBeX64FrWithScratch(xaBeX64BuildFrameOpts(airLFn, mfn, raRes, vrepM, "try-frameless"), target)
-        val res0 = xaBeX64EmitFnBodySvTd(
-            airLFn, raRes, locMap, vmap, fr0, fnLblMap, dataMap, fnLbl, entryAliases,
-            noguardP, blkLblMap, bmap, useCntM, bjoinM, emitOrd, target, cloSelfVids,
-            cmod1, svM, td
-        )
-        val needRetry = (xaBeX64FrFramelessP(fr0) != null && xaBeX64IrUsesNegRbpP(res0.first) != null)
-        val fr = if (needRetry != null) xaBeX64FrWithScratch(xaBeX64BuildFrameOpts(airLFn, mfn, raRes, vrepM, "force-frame"), target) else fr0
-        val res1 = run {
-            if (needRetry != null) {
-                xaBeX64EmitFnBodySvTd(
-                    airLFn, raRes, locMap, vmap, fr, fnLblMap, dataMap, fnLbl, entryAliases,
+        (xaAirFnName(airLFn0) == "rt_sha1_blocks_shani" &&
+            xaAirVHasAttrP(xaAirFnAttrs(airLFn0), "hw-sha1") != null &&
+            xaAirVHasAttrP(xaAirFnAttrs(airLFn0), "noguard") != null &&
+            (td == null || !(xaTgtWindowsP(td) != null))) -> {
+            val bl = xaBeX64ReserveBlkLbls(2L, cmod)
+            return xaAirOk(
+                listOf(
+                    xaBeX64Sha1HwIr(xaBeX64FnLbl("rt_sha1_blocks_shani", fnLblMap), bl.first, bl.first + 1L),
+                    bl.second,
+                    listOf(0L, 0L, 0L, "fast", if (checkP != null) listOf(null, 0L, true, 0L) else null)
+                )
+            )
+        }
+        else -> {
+            val fn0Name = xaAirFnName(airLFn0)
+            val nhrTag = if (pairp(nhrCtx)) nhrCtx.first else nhrCtx
+            val nhrTgt = if (pairp(nhrCtx)) nhrCtx.second else null
+            val isNhr = (!(fastRaP != null) &&
+                !(xaCmodSandboxP(cmod) != null) &&
+                xaAirRaTgtName(target0) == "x86-64" &&
+                run {
+                    when {
+                        nhrTag == "local" -> {
+                            xaBeX64FnLocalNhrP(airLFn0)
+                        }
+                        nhrTag == null -> {
+                            null
+                        }
+                        else -> {
+                            nhrTag.containsKey(fn0Name)
+                        }
+                    }
+                } != null)
+            val target = if (isNhr != null) if (nhrTgt == null) xaAirRaTargetX64ForNhr(target0) else nhrTgt else target0
+            val effNogc = run {
+                when {
+                    !(isNhr != null) -> {
+                        nogcFns
+                    }
+                    nogcFns == null -> {
+                        (emptyMap() + (fn0Name to true))
+                    }
+                    nogcFns.containsKey(fn0Name) -> {
+                        nogcFns
+                    }
+                    else -> {
+                        (nogcFns + (fn0Name to true))
+                    }
+                }
+            }
+            val rm = xaBeX64RaRematIpra(airLFn0, fastRaP, checkP, target, effNogc, ipraM)
+            val airLFn = nth(0L, rm)
+            val mirRes = nth(1L, rm)
+            val mfn = nth(0L, mirRes)
+            val vmap = nth(1L, mirRes)
+            val vrepM = nth(2L, mirRes)
+            val bmap = nth(3L, mirRes)
+            val cloSelfVids = nth(4L, mirRes)
+            val raRes = nth(2L, rm)
+            val raChk = if (checkP != null) xaAirRaCheckResult(mfn, target, raRes) else listOf(true, null)
+            if ((nth(0L, raChk)) == null) {
+                return xaAirErr("Post-RA check failed in " + xaAirFnName(airLFn) + ": " + xaBeX64JoinErrs(nth(1L, raChk)))
+            } else {
+                val fname = xaAirFnName(airLFn)
+                val fnLbl = xaBeX64FnLbl(fname, fnLblMap)
+                val fattrs = xaAirFnAttrs(airLFn)
+                val noguardP = xaAirVHasAttrP(fattrs, "noguard")
+                val entryAliases = xaBeX64FnEntryAliases(fattrs, null)
+                val blks = xaAirFnBlocks(airLFn)
+                val nblks = xaAirVNblks(blks)
+                val blRes = xaBeX64ReserveBlkLbls(nblks, cmod)
+                val blkLblMap = blRes.first
+                val cmod1 = blRes.second
+                val locMap = xaAirRaResLocMap(raRes)
+                val useCntM = xaBeX64CountFnUses(blks, nblks, vmap, xaAirRaMfnVregs(mfn).size)
+                val bjoinM = xaBeX64MapOrNil(xaBeX64BuildBoolJoins(blks, 0L, nblks, useCntM, emptyMap()))
+                val emitOrd = xaBeX64PartitionColdOrderEx(xaAirRaResOrder(raRes), blks, bjoinM, null, null)
+                val fr0 = xaBeX64FrWithScratch(xaBeX64BuildFrameOpts(airLFn, mfn, raRes, vrepM, "try-frameless"), target)
+                val res0 = xaBeX64EmitFnBodySvTd(
+                    airLFn, raRes, locMap, vmap, fr0, fnLblMap, dataMap, fnLbl, entryAliases,
                     noguardP, blkLblMap, bmap, useCntM, bjoinM, emitOrd, target, cloSelfVids,
                     cmod1, svM, td
                 )
-            } else {
-                res0
-            }
-        }
-        val irList = res1.first
-        val newCmod = res1.second
-        val nVregs = xaAirRaMfnVregs(mfn).size
-        val nGcSlots = xaBeX64FrNTot(fr)
-        val totBytes = xaBeX64FrTotBytes(fr)
-        val pushi0 = xaBeX64IrFirstPushi(irList)
-        val nGcMin = if (numberp(pushi0) && pushi0 < nGcSlots && xaCmodO2P(cmod1) != null) xaListLen(xaBeX64FrSavedRoots(fr)) else nGcSlots
-        val minGuard = if (xaBeX64FrFramelessP(fr) != null) 0L else totBytes + 16L
-        val chk = if (checkP != null) xaBeX64CheckIrFull(irList, xaBeX64FrCountedP(fr), nGcMin, noguardP, minGuard) else Pair(true, null)
-        if (chk.first == null) {
-            return xaAirErr("Post-emission IR check failed in " + fname + ": " + xaBeX64JoinErrs(chk.second))
-        } else {
-            return xaAirOk(
-                listOf(
-                    irList,
-                    newCmod,
-                    listOf(
-                        nVregs,
-                        nGcSlots,
-                        totBytes,
-                        xaAirRaResMode(raRes),
-                        if (checkP != null) listOf(xaBeX64FrCountedP(fr), nGcMin, noguardP, minGuard) else null
+                val needRetry = (xaBeX64FrFramelessP(fr0) != null && xaBeX64IrUsesNegRbpP(res0.first) != null)
+                val fr = if (needRetry != null) xaBeX64FrWithScratch(xaBeX64BuildFrameOpts(airLFn, mfn, raRes, vrepM, "force-frame"), target) else fr0
+                val res1 = run {
+                    if (needRetry != null) {
+                        xaBeX64EmitFnBodySvTd(
+                            airLFn, raRes, locMap, vmap, fr, fnLblMap, dataMap, fnLbl, entryAliases,
+                            noguardP, blkLblMap, bmap, useCntM, bjoinM, emitOrd, target, cloSelfVids,
+                            cmod1, svM, td
+                        )
+                    } else {
+                        res0
+                    }
+                }
+                val irList = res1.first
+                val newCmod = res1.second
+                val nVregs = xaAirRaMfnVregs(mfn).size
+                val nGcSlots = xaBeX64FrNTot(fr)
+                val totBytes = xaBeX64FrTotBytes(fr)
+                val pushi0 = xaBeX64IrFirstPushi(irList)
+                val nGcMin = if (numberp(pushi0) && pushi0 < nGcSlots && xaCmodO2P(cmod1) != null) xaListLen(xaBeX64FrSavedRoots(fr)) else nGcSlots
+                val minGuard = if (xaBeX64FrFramelessP(fr) != null) 0L else totBytes + 16L
+                val chk = if (checkP != null) xaBeX64CheckIrFull(irList, xaBeX64FrCountedP(fr), nGcMin, noguardP, minGuard) else Pair(true, null)
+                if (chk.first == null) {
+                    return xaAirErr("Post-emission IR check failed in " + fname + ": " + xaBeX64JoinErrs(chk.second))
+                } else {
+                    return xaAirOk(
+                        listOf(
+                            irList,
+                            newCmod,
+                            listOf(
+                                nVregs,
+                                nGcSlots,
+                                totBytes,
+                                xaAirRaResMode(raRes),
+                                if (checkP != null) listOf(xaBeX64FrCountedP(fr), nGcMin, noguardP, minGuard) else null
+                            )
+                        )
                     )
-                )
-            )
+                }
+            }
         }
     }
 }
