@@ -1077,6 +1077,7 @@ typedef struct {
      * bias-grad reductions, so identical CUDA Graph replays are bitwise identical. */
     bool deterministic;
     bool tf32;                  /* ALIEN_ML_TF32=1 or SET_TF32 1 */
+    int plan_cgraph_mode;       /* 0 = env default, 1 = SET_PLAN_CGRAPH 1, -1 = SET_PLAN_CGRAPH 0 */
     /* CR2-W3: set while handle_plan_run's pre-capture warm-up pass runs. Ops that mutate
      * caller-visible state (in-place TBE backward) then only reserve their buffers, so the
      * capture run applies each update exactly once (in the first graph launch). */

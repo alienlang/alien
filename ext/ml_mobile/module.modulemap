@@ -1,0 +1,4 @@
+module Ampk {
+    header "ampk.h"
+    export *
+}
