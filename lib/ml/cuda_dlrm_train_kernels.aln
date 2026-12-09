@@ -11,7 +11,7 @@
 (module ml.cuda_dlrm_train_kernels
   (import ml.cuda_dlrm_fused :as df)
   (export ptx-ins ptx-cat-lines ptx-rg ptx-decl-params ptx-head ptx-load-params ptx-guard ptx-elem-align-checks
-          ptx-addr ptx-ld-elem ptx-st-elem ptx-ld-elem4 ptx-ld-vec128 ptx-st-vec128
+          ptx-addr ptx-ld-elem ptx-st-elem ptx-ld-elem4 ptx-ld-vec128 ptx-st-vec128 ptx-ld-smem-vec128
           ptx-zero-fregs ptx-st-smem-fregs ptx-shfl-reduce32
           ptx-vec2d-setup ptx-smem-col-reduce ptx-module-for
           dlrm-out-bwd-relu-colsum-name dlrm-out-bwd-relu-colsum-threads dlrm-out-bwd-relu-colsum-grid
@@ -19,7 +19,9 @@
           dlrm-out-bwd-final-name dlrm-out-bwd-final-threads dlrm-out-bwd-final-grid
           dlrm-out-bwd-final-entry dlrm-out-bwd-final-ptx dlrm-out-bwd-final-ptx-for
           dlrm-smallk-bias-relu-name dlrm-smallk-bias-relu-threads dlrm-smallk-bias-relu-grid
-          dlrm-smallk-bias-relu-entry dlrm-smallk-bias-relu-ptx dlrm-smallk-bias-relu-ptx-for)
+          dlrm-smallk-bias-relu-entry dlrm-smallk-bias-relu-ptx dlrm-smallk-bias-relu-ptx-for
+          dlrm-copy-cols-name dlrm-copy-cols-threads dlrm-copy-cols-grid
+          dlrm-copy-cols-entry dlrm-copy-cols-ptx dlrm-copy-cols-ptx-for)
 
   ;; ---------------------------------------------------------------------------
   ;; Shared PTX emission primitives (zero bra.uni, zero stack, zero spill)
@@ -216,6 +218,18 @@
                           (ptx-rg "f" (fx+ fbase 2)) ", " (ptx-rg "f" (fx+ fbase 3)) "}, [" ptr "]")))
       (ptx-cat-lines
         (list (list (ptx-ins (cat "ld.global.nc.v4.u32 {%r90, %r91, %r92, %r93}, [" ptr "]")))
+              (unpack-h2 dt "%r90" (ptx-rg "f" fbase) (ptx-rg "f" (fx+ fbase 1)))
+              (unpack-h2 dt "%r91" (ptx-rg "f" (fx+ fbase 2)) (ptx-rg "f" (fx+ fbase 3)))
+              (unpack-h2 dt "%r92" (ptx-rg "f" (fx+ fbase 4)) (ptx-rg "f" (fx+ fbase 5)))
+              (unpack-h2 dt "%r93" (ptx-rg "f" (fx+ fbase 6)) (ptx-rg "f" (fx+ fbase 7)))))))
+
+  ;; 128-bit shared-memory load from 16B-aligned addr into f[base..base+V-1] (V=4 f32, V=8 bf16/f16).
+  (def ptx-ld-smem-vec128 ((dt sym) (addr str) (fbase i64)) -> (list str)
+    (if (eq dt 'f32)
+      (list (ptx-ins (cat "ld.shared.v4.f32 {" (ptx-rg "f" fbase) ", " (ptx-rg "f" (fx+ fbase 1)) ", "
+                          (ptx-rg "f" (fx+ fbase 2)) ", " (ptx-rg "f" (fx+ fbase 3)) "}, [" addr "]")))
+      (ptx-cat-lines
+        (list (list (ptx-ins (cat "ld.shared.v4.u32 {%r90, %r91, %r92, %r93}, [" addr "]")))
               (unpack-h2 dt "%r90" (ptx-rg "f" fbase) (ptx-rg "f" (fx+ fbase 1)))
               (unpack-h2 dt "%r91" (ptx-rg "f" (fx+ fbase 2)) (ptx-rg "f" (fx+ fbase 3)))
               (unpack-h2 dt "%r92" (ptx-rg "f" (fx+ fbase 4)) (ptx-rg "f" (fx+ fbase 5)))
@@ -742,4 +756,93 @@
   ;; Default sm_80 PTX module for dlrm-smallk-bias-relu.
   (def dlrm-smallk-bias-relu-ptx ((dt sym)) -> str
     (dlrm-smallk-bias-relu-ptx-for "sm_80" dt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 6: dlrm-copy-cols (zero-pad or unpad matrix columns, bit-exact)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Entry name of dlrm-copy-cols for dtype dt.
+  (def dlrm-copy-cols-name ((dt sym)) -> str
+    (let ((_d (check-dt! "dlrm-copy-cols-name" dt)))
+      (cat "dlrm_copy_cols_" (str dt))))
+
+  ;; Block thread count of dlrm-copy-cols.
+  (def dlrm-copy-cols-threads () -> i64 256)
+
+  ;; 1D grid (min(ceil(m * dst_n / 256), 65535), 1, 1) for full-occupancy column copy/pad/unpad.
+  (def dlrm-copy-cols-grid ((m i64) (dst-n i64)) -> (list i64)
+    (let* ((tot (fx* m dst-n))
+           (g0 (ceil-div tot 256))
+           (gx (cond ((fx< g0 1) 1) ((fx> g0 65535) 65535) (t g0))))
+      (list gx 1 1)))
+
+  ;; PTX entry lines for dlrm-copy-cols (dt in {f32, bf16, f16}).
+  ;; Copies dst[r, c] = (c < src_n) ? src[r, c] : 0 using raw bit-exact u16/u32 loads and stores.
+  (def dlrm-copy-cols-entry ((dt sym)) -> (list str)
+    (let* ((_d (check-dt! "dlrm-copy-cols-entry" dt))
+           (esz (if (eq dt 'f32) 4 2))
+           (ps (list (cons 'r "src") (cons 'w "dst")
+                     (cons 'u32 "m") (cons 'u32 "src_n") (cons 'u32 "dst_n")))
+           (nm (dlrm-copy-cols-name dt)))
+      ;; %rd1=src, %rd2=dst, %rd20..21=lens, %r80=m, %r81=src_n, %r82=dst_n
+      (ptx-cat-lines
+        (list
+          (ptx-head nm (ptx-decl-params ps) 256 0)
+          (ptx-load-params ps 1 80)
+          (ptx-guard (list (list "%rd20" "%r80" "%r81") (list "%rd21" "%r80" "%r82"))
+                     (append (list (list "setp.eq.u32 %p29, %r80, 0")
+                                   (list "setp.gt.u32 %p29, %r80, 2147483647")
+                                   (list "setp.eq.u32 %p29, %r81, 0")
+                                   (list "setp.gt.u32 %p29, %r81, 2147483647")
+                                   (list "setp.eq.u32 %p29, %r82, 0")
+                                   (list "setp.gt.u32 %p29, %r82, 2147483647")
+                                   (list "mov.u32 %r93, %nctaid.y" "setp.ne.u32 %p29, %r93, 1")
+                                   (list "mov.u32 %r93, %nctaid.x" "setp.gt.u32 %p29, %r93, 16777216"))
+                             (ptx-elem-align-checks (list (cons "%rd1" dt) (cons "%rd2" dt)))))
+          (list (ptx-ins "mul.wide.u32 %rd3, %r80, %r82")
+                (ptx-ins "mov.u32 %r1, %ctaid.x")
+                (ptx-ins "mul.wide.u32 %rd4, %r1, 256")
+                (ptx-ins "mov.u32 %r2, %tid.x")
+                (ptx-ins "cvt.u64.u32 %rd5, %r2")
+                (ptx-ins "add.u64 %rd4, %rd4, %rd5")
+                (ptx-ins "mov.u32 %r4, %nctaid.x")
+                (ptx-ins "mul.wide.u32 %rd5, %r4, 256")
+                "L_CC_LP:"
+                (ptx-ins "setp.ge.u64 %p0, %rd4, %rd3")
+                (ptx-ins "@%p0 bra L_CC_DONE")
+                (ptx-ins "cvt.u32.u64 %r3, %rd4")
+                (ptx-ins "div.u32 %r5, %r3, %r82")
+                (ptx-ins "rem.u32 %r6, %r3, %r82")
+                (ptx-ins (cat "mul.wide.u32 %rd30, %r3, " (str esz)))
+                (ptx-ins "add.u64 %rd30, %rd2, %rd30")
+                (ptx-ins "setp.ge.u32 %p1, %r6, %r81")
+                (ptx-ins "@%p1 bra L_CC_ZERO")
+                (ptx-ins "mad.lo.u32 %r8, %r5, %r81, %r6")
+                (ptx-ins (cat "mul.wide.u32 %rd31, %r8, " (str esz)))
+                (ptx-ins "add.u64 %rd31, %rd1, %rd31"))
+          (if (eq dt 'f32)
+            (list (ptx-ins "ld.global.u32 %r7, [%rd31]")
+                  (ptx-ins "st.global.u32 [%rd30], %r7")
+                  (ptx-ins "bra L_CC_NEXT")
+                  "L_CC_ZERO:"
+                  (ptx-ins "mov.u32 %r7, 0")
+                  (ptx-ins "st.global.u32 [%rd30], %r7"))
+            (list (ptx-ins "ld.global.u16 %h0, [%rd31]")
+                  (ptx-ins "st.global.u16 [%rd30], %h0")
+                  (ptx-ins "bra L_CC_NEXT")
+                  "L_CC_ZERO:"
+                  (ptx-ins "st.global.u16 [%rd30], %h7")))
+          (list "L_CC_NEXT:"
+                (ptx-ins "add.u64 %rd4, %rd4, %rd5")
+                (ptx-ins "bra L_CC_LP")
+                "L_CC_DONE:"
+                (ptx-ins "ret") "}")))))
+
+  ;; Full PTX module for dlrm-copy-cols targeting arch.
+  (def dlrm-copy-cols-ptx-for ((arch str) (dt sym)) -> str
+    (ptx-module-for arch (list (dlrm-copy-cols-entry dt))))
+
+  ;; Default sm_80 PTX module for dlrm-copy-cols.
+  (def dlrm-copy-cols-ptx ((dt sym)) -> str
+    (dlrm-copy-cols-ptx-for "sm_80" dt))
 )
