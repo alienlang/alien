@@ -33,7 +33,7 @@
     admit-stage-txn stage-published stage-flushed admit-normal-frame admit-table-rows admit-search-delta)
 
   (import result :as res)
-  (import db.types :as dbt)
+  (import db_mobile.scalar :as sc)
 
   ;; Maximum ADML log frame size (3.5 MiB, section 5.5).
   (def ADMIT-MAX-FRAME-BYTES () -> i64 3670016)
@@ -150,7 +150,7 @@
 
   ;; Checked non-negative 61-bit addition; returns -1 on negative operand or overflow.
   (def- add-u60 ((a i64) (b i64)) -> i64
-    (if (or (fx< a 0) (fx< b 0) (fx> b (fx- (dbt/DB-U60-MAX) a))) -1 (fx+ a b)))
+    (if (or (fx< a 0) (fx< b 0) (fx> b (fx- (sc/DBM-U60-MAX) a))) -1 (fx+ a b)))
 
   ;; Checked non-negative 61-bit addition of three values; returns -1 on negative operand or overflow.
   (def- add3-u60 ((a i64) (b i64) (c i64)) -> i64
