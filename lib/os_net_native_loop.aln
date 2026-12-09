@@ -52,6 +52,7 @@
   (import os_net_url :as url)
   (import os_net_l2l3 :as l2)
   (import os_net_virtio :as vio)
+  (import os_net_native_core :as ncore)
   (import os_net_dns :as ndns)
   (import os_net_entropy_hal :as ent)
   (import os_net_core_state :as cs)
@@ -113,49 +114,8 @@
     (can-reinit bool) (fs-quar-latched bool))
 
   ;; ---------------------------------------------------------------------------
-  ;; 2. Internal Helpers: Error Check, Provenance Sync, IP Parsing, Lookups
+  ;; 2. Internal Helpers: Policy Lookups & State Updaters (Shared Helpers in os_net_native_core)
   ;; ---------------------------------------------------------------------------
-
-  ;; Verify every AlienNet error code is registered in os_sys (Section 11).
-  (def- check-sys-errors-loop ((codes (list str))) -> bool
-    (cond
-      ((null codes) t)
-      ((not (sys/os-err-known-p (car codes))) nil)
-      (t (check-sys-errors-loop (cdr codes)))))
-
-  ;; Check whether core/net-close actually accepted and released handle (not ERR_PERM/ERR_PRINCIPAL).
-  (def- close-succeeded-p ((cr cs/NetCallResult) (handle i64)) -> bool
-    (let ((code (abi/netoutcome-code (cs/netcallresult-outcome cr))))
-      (and (not (equal code "ERR_PERM"))
-           (not (equal code "ERR_PRINCIPAL"))
-           (not (has (cs/netbrokerstate-handles (cs/netcallresult-state cr)) handle)))))
-
-  ;; Parse a canonical dotted-quad IPv4 string into 4 raw bytes, or "" if invalid.
-  (def- parse-ipv4-octet-loop ((s str) (i i64) (n i64) (acc i64) (dots i64) (out (list i64)))
-    -> (list i64)
-    (cond
-      ((fx>= i n)
-       (if (fx= dots 3) (reverse (cons acc out)) nil))
-      ((fx= (byte s i) 46)
-       (if (or (fx>= dots 3) (fx> acc 255))
-         nil
-         (parse-ipv4-octet-loop s (fx+ i 1) n 0 (fx+ dots 1) (cons acc out))))
-      (t
-       (let ((c (fx- (byte s i) 48)))
-         (if (or (fx< c 0) (fx> c 9))
-           nil
-           (let ((nxt (fx+ (fx* acc 10) c)))
-             (if (fx> nxt 255) nil (parse-ipv4-octet-loop s (fx+ i 1) n nxt dots out))))))))
-
-  ;; Convert a canonical IPv4 dotted-quad string to 4 raw bytes ("" on failure).
-  (def- ipv4-str-to-bytes ((s str)) -> str
-    (let ((octs (parse-ipv4-octet-loop s 0 (len s) 0 0 nil)))
-      (if (not (fx= (len octs) 4))
-        ""
-        (let* ((a (car octs)) (r1 (cdr octs))
-               (b (car r1)) (r2 (cdr r1))
-               (c (car r2)) (d (car (cdr r2))))
-          (l2/l2l3-ipv4-bytes a b c d)))))
 
   ;; Find a host-map entry by canonical host name in policy hostmap.
   (def- find-hostmap ((hms (list prof/NetHostMapEntry)) (host str)) -> (? prof/NetHostMapEntry)
@@ -185,17 +145,6 @@
       ((null rs) nil)
       ((fx= (prof/netresolverspec-resolver-id (car rs)) rid) (car rs))
       (t (find-resolver (cdr rs) rid))))
-
-  ;; Find the TupleEntry for a given (record-id, is-dns) in a TupleTable, or nil.
-  (def- find-tuple-by-rec-loop ((ks (list i64)) (entries (map i64 ifc/TupleEntry))
-                                (rec-id i64) (is-dns bool)) -> (? ifc/TupleEntry)
-    (if (null ks)
-      nil
-      (let ((e (get entries (car ks))))
-        (if (and (fx= (ifc/tupleentry-record-id e) rec-id)
-                 (equal (ifc/tupleentry-is-dns e) is-dns))
-          e
-          (find-tuple-by-rec-loop (cdr ks) entries rec-id is-dns)))))
 
   ;; Update NetPipeState inside NativeLoopState.
   (def- loop-with-pipe ((lp NativeLoopState) (p pipe/NetPipeState)) -> NativeLoopState
@@ -247,7 +196,7 @@
            (is-vmm (fx= bk (prof/BACKEND-NATIVE-VMM)))
            (is-native (or (fx= bk (prof/BACKEND-NATIVE)) is-vmm)))
       (cond
-        ((not (check-sys-errors-loop (abi/net-err-codes))) (res/Err "ERR_STATE: sys_err_mismatch"))
+        ((not (ncore/native-core-check-sys-errors)) (res/Err "ERR_STATE: sys_err_mismatch"))
         ((not is-native) (res/Err "ERR_ARG: native_backend_required"))
         ((fx= (prof/netpolicy-profile pol) (prof/PROFILE-T1))
          (res/Err "ERR_ARG: native_loop_rejects_t1"))
@@ -350,14 +299,6 @@
                              (cs/net-outcome-clean code (core/net-quarantined-p (pipe/netpipestate-broker p1)))
                              handle handle-gen 0 0 nil)))
 
-  ;; Build a NetCaller from op-id in broker state (for clean failure cleanup in S3/S4).
-  (def- caller-from-op ((st cs/NetBrokerState) (op-id i64)) -> cs/NetCaller
-    (if (has (cs/netbrokerstate-ops st) op-id)
-      (let ((op (get (cs/netbrokerstate-ops st) op-id)))
-        (cs/make-netcaller (cs/netbrokerstate-boot-id st)
-                           (cs/oprecord-owner-dom op) (cs/oprecord-owner-gen op)))
-      (cs/make-netcaller (cs/netbrokerstate-boot-id st) 0 0)))
-
   ;; Update HalEntropyState inside NativeLoopState.
   (def- loop-with-entropy ((lp NativeLoopState) (e ent/HalEntropyState)) -> NativeLoopState
     (make-nativeloopstate
@@ -375,7 +316,7 @@
                              (tkt (? pipe/DnsSourceTicket)) (from-cache bool)
                              (cache-exp-ms i64) (res-id i64)) -> NativeOpenResult
     (let* ((st-pre (pipe/netpipestate-broker (nativeloopstate-pipe lp)))
-           (caller (caller-from-op st-pre op-id)))
+           (caller (ncore/native-core-caller-from-op st-pre op-id)))
       (match (loop-sync-dom-in lp (cs/netcaller-dom-id caller))
         ((res/Err ec) (open-fail-clean lp caller handle handle-gen res-id ec))
         ((res/Ok lp-in)
@@ -406,9 +347,7 @@
                            (iid (pipe/routechoice-ifc-id rt))
                            (ttm (pipe/netpipestate-tuple-tables p1))
                            (te-opt (if (has ttm iid)
-                                     (find-tuple-by-rec-loop
-                                       (map-keys (ifc/tupletable-entries (get ttm iid)))
-                                       (ifc/tupletable-entries (get ttm iid)) cid nil)
+                                     (ncore/native-core-find-tuple-by-rec (get ttm iid) cid nil)
                                      nil))
                            (lport (if (null te-opt) (car cands) (ifc/tupleentry-local-port te-opt)))
                            (st1 (pipe/netpipestate-broker p1))
@@ -637,7 +576,7 @@
                     ((not (pipe/piperesult-ok s1))
                      (open-fail-clean lp2 caller h hgen 0 code))
                     ((equal code "ip_literal")
-                     (let ((ipb (ipv4-str-to-bytes (url/parsedurl-host pu))))
+                     (let ((ipb (ncore/native-core-ipv4-str-to-bytes (url/parsedurl-host pu))))
                        (if (not (fx= (len ipb) 4))
                          (open-fail-clean lp2 caller h hgen 0 "ERR_ARG")
                          (native-finish-s3-s4 lp2 oid h hgen pu (list ipb) nil nil 0 0))))
@@ -669,10 +608,6 @@
   ;; 5. Native UDP Send, Recv, Poll & Close (Sections 4.1, 4.2, 6.6, 7.1)
   ;; ---------------------------------------------------------------------------
 
-  ;; Build a NetErrCall outcome with given code, milestone, and quarantine flag.
-  (def- outcome-err-call ((code str) (ms i64) (q bool)) -> abi/NetOutcome
-    (abi/make-netoutcome (abi/NetErrCall) code ms 0 0 0 "" 0 0 q))
-
   ;; Emit an ARP request on miss if rate limit & free TX buffer permit (Section 6.6).
   (def- native-send-arp-miss ((lp NativeLoopState) (p1 pipe/NetPipeState) (arp1 l2/ArpCache)
                               (fs1 (? fss/FsStore)) (nhop str) (now-ms i64)
@@ -689,8 +624,8 @@
                                  (nativeloopstate-pending-dns lp) (nativeloopstate-tx-tokens lp)
                                  (nativeloopstate-conn-handles lp) (nativeloopstate-conn-local-ports lp)
                                  nil (nativeloopstate-is-vmm lp) (nativeloopstate-hw-hal-present lp))
-                               (outcome-err-call "ERR_LIMIT" (abi/netoutcome-milestone out)
-                                                 (core/net-quarantined-p st1))
+                               (ncore/native-core-outcome-err-call "ERR_LIMIT" (abi/netoutcome-milestone out)
+                                                                   (core/net-quarantined-p st1))
                                nil)
         (match (l2/l2l3-arp-try-request arp1 lk nhop now-ms)
           ((res/Err _)
@@ -701,8 +636,8 @@
                                     (nativeloopstate-pending-dns lp) (nativeloopstate-tx-tokens lp)
                                     (nativeloopstate-conn-handles lp) (nativeloopstate-conn-local-ports lp)
                                     nil (nativeloopstate-is-vmm lp) (nativeloopstate-hw-hal-present lp))
-                                  (outcome-err-call "ERR_LIMIT" (abi/netoutcome-milestone out)
-                                                    (core/net-quarantined-p st1))
+                                  (ncore/native-core-outcome-err-call "ERR_LIMIT" (abi/netoutcome-milestone out)
+                                                                      (core/net-quarantined-p st1))
                                   nil))
           ((res/Ok arp-pair)
            (let* ((arp2 (car arp-pair))
@@ -716,8 +651,8 @@
                          (vio/virtiopostresult-desc pr) (nativeloopstate-is-vmm lp)
                          (nativeloopstate-hw-hal-present lp))))
              (make-nativesendresult nil "ERR_LIMIT" lp2
-                                    (outcome-err-call "ERR_LIMIT" (abi/netoutcome-milestone out)
-                                                      (core/net-quarantined-p st1))
+                                    (ncore/native-core-outcome-err-call "ERR_LIMIT" (abi/netoutcome-milestone out)
+                                                                        (core/net-quarantined-p st1))
                                     (vio/virtiopostresult-desc pr))))))))
 
   ;; Send one UDP datagram: syncs AlienFS provenance in, checks S8 + ARP + free TX buffer BEFORE
@@ -771,8 +706,9 @@
                           (bid (vio/virtio-find-free-tx-buf (nativeloopstate-drv lp-in))))
                       (if (fx< bid 0)
                         (make-nativesendresult nil "ERR_LIMIT" lp-in
-                                               (outcome-err-call "ERR_LIMIT" (cs/connrecord-milestone c)
-                                                                 (core/net-quarantined-p (pipe/netpipestate-broker p0)))
+                                               (ncore/native-core-outcome-err-call
+                                                 "ERR_LIMIT" (cs/connrecord-milestone c)
+                                                 (core/net-quarantined-p (pipe/netpipestate-broker p0)))
                                                nil)
                         (let ((hc (pipe/net-s8-htx-claim p1 cid tid)))
                           (if (not (pipe/piperesult-ok hc))
@@ -796,16 +732,15 @@
                                  (let ((pr (vio/virtio-post-tx st2 drv0 (l2/linkfacts-ifc-epoch lk) bid uframe -1 nil)))
                                    (if (not (vio/virtiopostresult-ok pr))
                                      (make-nativesendresult nil (vio/virtiopostresult-code pr) lp-in
-                                                            (outcome-err-call (vio/virtiopostresult-code pr)
-                                                                              (cs/connrecord-milestone c)
-                                                                              (core/net-quarantined-p st2))
+                                                            (ncore/native-core-outcome-err-call
+                                                              (vio/virtiopostresult-code pr)
+                                                              (cs/connrecord-milestone c)
+                                                              (core/net-quarantined-p st2))
                                                             nil)
                                      (let* ((iid (cs/connrecord-ifc-id c))
                                             (ttm (pipe/netpipestate-tuple-tables p2))
                                             (te-opt (if (has ttm iid)
-                                                      (find-tuple-by-rec-loop
-                                                        (map-keys (ifc/tupletable-entries (get ttm iid)))
-                                                        (ifc/tupletable-entries (get ttm iid)) cid nil)
+                                                      (ncore/native-core-find-tuple-by-rec (get ttm iid) cid nil)
                                                       nil))
                                             (tok-id (if (null te-opt) 0 (ifc/tupleentry-token-id te-opt)))
                                             (ttm2 (if (and (fx> tok-id 0) (has ttm iid))
@@ -894,7 +829,7 @@
               (pdm0 (nativeloopstate-pending-dns lp-in))
               (rid (if (null h-opt) 0 (find-pending-dns-by-op-loop (map-keys pdm0) pdm0 oid)))
               (cr (core/net-close st0 caller handle handle-gen))
-              (ok-close (and (not (null h-opt)) (close-succeeded-p cr handle)))
+              (ok-close (and (not (null h-opt)) (ncore/native-core-close-succeeded-p cr handle)))
               (ret-cid (if (and ok-close (fx> cid 0)) cid 0))
               (ret-rid (if (and ok-close (fx> rid 0)) rid 0))
               (p1 (pipe/net-pipe-with-broker p0 (cs/netcallresult-state cr)))
@@ -972,29 +907,7 @@
              (make-nativerxresult "dns_failed" (nativeopenresult-code fin)
                                   (nativeopenresult-loop fin) nil 0 0)))))))
 
-  ;; Find live connected UDP conn-id matching inbound UDP datagram's 6-tuple, or 0 if none.
-  (def- match-udp-conn-loop ((ks (list i64)) (lp NativeLoopState) (dgram l2/UdpDatagram)) -> i64
-    (if (null ks)
-      0
-      (let* ((cid (car ks))
-             (st (pipe/netpipestate-broker (nativeloopstate-pipe lp)))
-             (lk (nativeloopstate-link lp)))
-        (if (or (not (has (cs/netbrokerstate-conns st) cid))
-                (not (has (nativeloopstate-conn-local-ports lp) cid)))
-          (match-udp-conn-loop (cdr ks) lp dgram)
-          (let* ((c (get (cs/netbrokerstate-conns st) cid))
-                 (lport (get (nativeloopstate-conn-local-ports lp) cid))
-                 (tup (l2/make-udpendpointtuple
-                        (l2/linkfacts-ifc-id lk) (l2/linkfacts-ifc-epoch lk)
-                        (l2/linkfacts-ipv4 lk) lport
-                        (cs/connrecord-peer-literal c) (cs/connrecord-peer-port c)
-                        (fx= (cs/connrecord-state c) (cs/CONN-STATE-READY)))))
-            (if (l2/l2l3-udp-matches-endpoint-p
-                  dgram (l2/linkfacts-ifc-id lk) (l2/linkfacts-ifc-epoch lk) tup)
-              cid
-              (match-udp-conn-loop (cdr ks) lp dgram)))))))
-
-  ;; Deliver a matched inbound UDP datagram via core/net-publish-rx-chunk + monotone AlienFS sync.
+  ;; Deliver a matched inbound UDP datagram via os_net_native_core + monotone AlienFS sync.
   (def- handle-rx-udp-conn ((lp NativeLoopState) (cid i64) (dgram l2/UdpDatagram)) -> NativeRxResult
     (let* ((hh (get (nativeloopstate-conn-handles lp) cid))
            (st-pre (pipe/netpipestate-broker (nativeloopstate-pipe lp)))
@@ -1004,7 +917,7 @@
         ((res/Ok lp-in)
          (let* ((p0 (nativeloopstate-pipe lp-in))
                 (st0 (pipe/netpipestate-broker p0))
-                (cr (core/net-publish-rx-chunk st0 (car hh) (cdr hh) (l2/udpdatagram-payload dgram)))
+                (cr (ncore/native-core-deliver-udp-rx st0 (car hh) (cdr hh) dgram))
                 (st1 (cs/netcallresult-state cr))
                 (p1 (pipe/net-pipe-with-broker p0 st1))
                 (fs1 (vio/virtio-sync-dom-prov-out (nativeloopstate-fs lp-in) st1
@@ -1020,7 +933,7 @@
            (make-nativerxresult "udp_delivered" (abi/netoutcome-code (cs/netcallresult-outcome cr))
                                 lp1 nil cid 0))))))
 
-  ;; Immediately fence the broker interface on a K12 RX/TX ring fault (Section 7.2 step 1).
+  ;; Immediately fence the broker interface on a K12 RX/TX ring fault via os_net_native_core.
   (def- fence-on-ring-fault ((lp NativeLoopState)) -> NativeLoopState
     (let* ((p0 (nativeloopstate-pipe lp))
            (st0 (pipe/netpipestate-broker p0))
@@ -1030,30 +943,25 @@
            (ttm (pipe/netpipestate-tuple-tables p0)))
       (if (not (has ifcs iid))
         lp
-        (let* ((ifc0 (get ifcs iid))
-               (tbl0 (if (has ttm iid) (get ttm iid) (ifc/net-tuple-table-new iid)))
-               (f1 (ifc/net-ifc-on-fault st0 ifc0 tbl0))
-               (st1 (ifc/ifcfsmresult-broker f1))
-               (ifc1 (ifc/ifcfsmresult-ifc f1))
-               (tbl1 (ifc/ifcfsmresult-tuple-tbl f1))
-               (new-ep (ifc/ifclifecycle-ticket-epoch ifc1))
+        (let* ((fo (ncore/native-core-fence-ifc
+                     st0 (get ifcs iid)
+                     (if (has ttm iid) (get ttm iid) (ifc/net-tuple-table-new iid)) lk))
                (p1 (pipe/make-netpipestate
-                     st1 (pipe/netpipestate-dns-cache p0) (pipe/netpipestate-dns-rates p0)
-                     (put ttm iid tbl1) (put ifcs iid ifc1)
+                     (ncore/nativefenceout-broker fo) (pipe/netpipestate-dns-cache p0)
+                     (pipe/netpipestate-dns-rates p0)
+                     (put ttm iid (ncore/nativefenceout-tuple-tbl fo))
+                     (put ifcs iid (ncore/nativefenceout-ifc-fsm fo))
                      (pipe/netpipestate-tx-queues p0) (pipe/netpipestate-read-permits p0)
                      (pipe/netpipestate-redirects p0) (pipe/netpipestate-op-stages p0)
-                     (pipe/netpipestate-next-ticket-id p0)))
-               (lk1 (l2/make-linkfacts
-                      iid new-ep nil (l2/linkfacts-mac lk) (l2/linkfacts-ipv4 lk)
-                      (l2/linkfacts-prefix-len lk) (l2/linkfacts-mtu lk)
-                      (l2/linkfacts-rx-prefix lk) (l2/linkfacts-rx-span lk))))
+                     (pipe/netpipestate-next-ticket-id p0))))
           (make-nativeloopstate
             p1 (nativeloopstate-drv lp) (nativeloopstate-entropy lp)
             (nativeloopstate-arp lp) (nativeloopstate-icmp-rate lp) (nativeloopstate-fs lp)
-            lk1 (nativeloopstate-next-ip-id lp) (nativeloopstate-pending-dns lp)
-            (nativeloopstate-tx-tokens lp) (nativeloopstate-conn-handles lp)
-            (nativeloopstate-conn-local-ports lp) (nativeloopstate-last-tx-desc lp)
-            (nativeloopstate-is-vmm lp) (nativeloopstate-hw-hal-present lp))))))
+            (ncore/nativefenceout-link fo) (nativeloopstate-next-ip-id lp)
+            (nativeloopstate-pending-dns lp) (nativeloopstate-tx-tokens lp)
+            (nativeloopstate-conn-handles lp) (nativeloopstate-conn-local-ports lp)
+            (nativeloopstate-last-tx-desc lp) (nativeloopstate-is-vmm lp)
+            (nativeloopstate-hw-hal-present lp))))))
 
   ;; Post a kernel control reply (ARP reply or ICMP echo reply) if a TX buffer is available.
   (def- post-ctrl-reply ((lp NativeLoopState) (reply-fr str)) -> (pair NativeLoopState (? vio/VirtioDesc))
@@ -1103,45 +1011,38 @@
          (let ((ev (vio/virtiorxcompresult-event rr)))
            (if (null ev)
              (make-nativerxresult "drop" "no_event" lp1 nil 0 0)
-             (match (l2/l2l3-dispatch-rx-event ev lk (nativeloopstate-arp lp1)
-                                               (nativeloopstate-icmp-rate lp1) now-ms
-                                               (nativeloopstate-next-ip-id lp1))
-               ((l2/L2L3ArpReply next-arp)
-                (make-nativerxresult
-                  "arp_reply" ""
-                  (make-nativeloopstate
-                    p0 drv1 (nativeloopstate-entropy lp1) next-arp (nativeloopstate-icmp-rate lp1)
-                    (nativeloopstate-fs lp1) lk (nativeloopstate-next-ip-id lp1)
-                    (nativeloopstate-pending-dns lp1) (nativeloopstate-tx-tokens lp1)
-                    (nativeloopstate-conn-handles lp1) (nativeloopstate-conn-local-ports lp1)
-                    (nativeloopstate-last-tx-desc lp1) (nativeloopstate-is-vmm lp1)
-                    (nativeloopstate-hw-hal-present lp1))
-                  nil 0 0))
-               ((l2/L2L3ArpRequestReply reply-fr)
-                (let ((rp (post-ctrl-reply lp1 reply-fr)))
-                  (make-nativerxresult "arp_req_reply" "" (car rp) (cdr rp) 0 0)))
-               ((l2/L2L3IcmpEchoReply next-rate reply-fr)
-                (let* ((lp2 (make-nativeloopstate
-                              p0 drv1 (nativeloopstate-entropy lp1) (nativeloopstate-arp lp1)
-                              next-rate (nativeloopstate-fs lp1) lk
-                              (fxand (fx+ (nativeloopstate-next-ip-id lp1) 1) 65535)
-                              (nativeloopstate-pending-dns lp1) (nativeloopstate-tx-tokens lp1)
-                              (nativeloopstate-conn-handles lp1) (nativeloopstate-conn-local-ports lp1)
-                              (nativeloopstate-last-tx-desc lp1) (nativeloopstate-is-vmm lp1)
-                              (nativeloopstate-hw-hal-present lp1)))
-                       (rp (post-ctrl-reply lp2 reply-fr)))
-                  (make-nativerxresult "icmp_echo_reply" "" (car rp) (cdr rp) 0 0)))
-               ((l2/L2L3UdpDeliver dgram)
-                (let ((pd (match-pending-dns-loop (map-keys (nativeloopstate-pending-dns lp1))
-                                                  (nativeloopstate-pending-dns lp1) p0 dgram)))
-                  (if (not (null pd))
-                    (handle-rx-dns-reply lp1 pd dgram)
-                    (let ((cid (match-udp-conn-loop (map-keys (nativeloopstate-conn-handles lp1)) lp1 dgram)))
-                      (if (fx> cid 0)
-                        (handle-rx-udp-conn lp1 cid dgram)
-                        (make-nativerxresult "udp_drop" "no_matching_conn" lp1 nil 0 0))))))
-               ((l2/L2L3Drop reason)
-                (make-nativerxresult "drop" reason lp1 nil 0 0)))))))))
+             (let* ((rxo (ncore/native-core-dispatch-rx
+                           ev lk (nativeloopstate-arp lp1) (nativeloopstate-icmp-rate lp1)
+                           now-ms (nativeloopstate-next-ip-id lp1)))
+                    (rk (ncore/nativeframerxout-kind rxo))
+                    (lp2 (make-nativeloopstate
+                           p0 drv1 (nativeloopstate-entropy lp1)
+                           (ncore/nativeframerxout-arp rxo) (ncore/nativeframerxout-icmp-rate rxo)
+                           (nativeloopstate-fs lp1) lk (ncore/nativeframerxout-next-ip-id rxo)
+                           (nativeloopstate-pending-dns lp1) (nativeloopstate-tx-tokens lp1)
+                           (nativeloopstate-conn-handles lp1) (nativeloopstate-conn-local-ports lp1)
+                           (nativeloopstate-last-tx-desc lp1) (nativeloopstate-is-vmm lp1)
+                           (nativeloopstate-hw-hal-present lp1))))
+               (cond
+                 ((equal rk "arp_reply") (make-nativerxresult "arp_reply" "" lp2 nil 0 0))
+                 ((or (equal rk "arp_req_reply") (equal rk "icmp_echo_reply"))
+                  (let ((rp (post-ctrl-reply lp2 (ncore/nativeframerxout-reply-frame rxo))))
+                    (make-nativerxresult rk "" (car rp) (cdr rp) 0 0)))
+                 ((equal rk "udp")
+                  (let ((dgram (ncore/nativeframerxout-udp-dgram rxo)))
+                    (if (null dgram)
+                      (make-nativerxresult "udp_drop" "no_dgram" lp2 nil 0 0)
+                      (let ((pd (match-pending-dns-loop (map-keys (nativeloopstate-pending-dns lp2))
+                                                        (nativeloopstate-pending-dns lp2) p0 dgram)))
+                        (if (not (null pd))
+                          (handle-rx-dns-reply lp2 pd dgram)
+                          (let ((cid (ncore/native-core-match-udp-conn
+                                       st0 lk (nativeloopstate-conn-handles lp2)
+                                       (nativeloopstate-conn-local-ports lp2) dgram)))
+                            (if (fx> cid 0)
+                              (handle-rx-udp-conn lp2 cid dgram)
+                              (make-nativerxresult "udp_drop" "no_matching_conn" lp2 nil 0 0))))))))
+                 (t (make-nativerxresult "drop" (ncore/nativeframerxout-code rxo) lp2 nil 0 0))))))))))
 
   ;; Process one TX completion: complete via virtio-complete-tx and update tuple table via net-tuple-tx-complete.
   (def os-net-native-on-tx-complete ((lp NativeLoopState) (comp-epoch i64) (comp-buf-id i64)
@@ -1172,7 +1073,7 @@
                 (tok-id (if has-tok (get tx-toks comp-buf-id) 0))
                 (ttm (pipe/netpipestate-tuple-tables p0))
                 (ttm2 (if (and has-tok (has ttm iid))
-                        (put ttm iid (ifc/net-tuple-tx-complete (get ttm iid) tok-id now-ms))
+                        (put ttm iid (ncore/native-core-tx-complete-tuple (get ttm iid) tok-id now-ms))
                         ttm))
                 (p1 (pipe/make-netpipestate
                       st0 (pipe/netpipestate-dns-cache p0) (pipe/netpipestate-dns-rates p0) ttm2
@@ -1208,14 +1109,14 @@
              (match (ent/hal-entropy-draw-u16 (nativeloopstate-entropy lp))
                ((res/Err _)
                 (nativeopenresult-loop
-                  (open-fail-clean lp (caller-from-op st0 (nativependingdns-op-id pd))
+                  (open-fail-clean lp (ncore/native-core-caller-from-op st0 (nativependingdns-op-id pd))
                                    (nativependingdns-handle pd) (nativependingdns-handle-gen pd)
                                    res-id "ERR_STATE")))
                ((res/Ok id-pair)
                 (match (ent/hal-entropy-draw-candidate-ports (car id-pair) 16)
                   ((res/Err _)
                    (nativeopenresult-loop
-                     (open-fail-clean lp (caller-from-op st0 (nativependingdns-op-id pd))
+                     (open-fail-clean lp (ncore/native-core-caller-from-op st0 (nativependingdns-op-id pd))
                                       (nativependingdns-handle pd) (nativependingdns-handle-gen pd)
                                       res-id "ERR_STATE")))
                   ((res/Ok ports-pair)
@@ -1226,7 +1127,7 @@
                      (if (not (pipe/piperesult-ok ro))
                        (nativeopenresult-loop
                          (open-fail-clean (loop-with-entropy (loop-with-pipe lp (pipe/piperesult-pipe ro)) ent2)
-                                          (caller-from-op st0 (nativependingdns-op-id pd))
+                                          (ncore/native-core-caller-from-op st0 (nativependingdns-op-id pd))
                                           (nativependingdns-handle pd) (nativependingdns-handle-gen pd)
                                           res-id (pipe/piperesult-code ro)))
                        (let* ((p2 (pipe/piperesult-pipe ro))
@@ -1252,7 +1153,7 @@
             ;; Attempt 2 timed out: retire resolve and fail handle cleanly with ERR_NET_TIMEOUT.
             (t
              (nativeopenresult-loop
-               (open-fail-clean lp (caller-from-op st0 (nativependingdns-op-id pd))
+               (open-fail-clean lp (ncore/native-core-caller-from-op st0 (nativependingdns-op-id pd))
                                 (nativependingdns-handle pd) (nativependingdns-handle-gen pd)
                                 res-id "ERR_NET_TIMEOUT"))))))))
 
@@ -1269,13 +1170,6 @@
   ;; ---------------------------------------------------------------------------
   ;; 7. Interface Fault, Planned Quiesce & HW-HAL Resume (Sections 7.2, 7.5)
   ;; ---------------------------------------------------------------------------
-
-  ;; Mark LinkFacts up or down at new-epoch.
-  (def- link-with-state ((lk l2/LinkFacts) (new-epoch i64) (up bool)) -> l2/LinkFacts
-    (l2/make-linkfacts
-      (l2/linkfacts-ifc-id lk) new-epoch up (l2/linkfacts-mac lk)
-      (l2/linkfacts-ipv4 lk) (l2/linkfacts-prefix-len lk) (l2/linkfacts-mtu lk)
-      (l2/linkfacts-rx-prefix lk) (l2/linkfacts-rx-span lk)))
 
   ;; Reclaim every fenced buffer in a queue's order list during HW-HAL resume (Section 7.2).
   (def- reclaim-queue-loop ((ids (list i64)) (qkind i64) (drv vio/VirtioDriverState))
@@ -1296,7 +1190,7 @@
           (retire-pending-dns-loop (cdr ks) lp)
           (let* ((pd (get pdm rid))
                  (st (pipe/netpipestate-broker (nativeloopstate-pipe lp)))
-                 (caller (caller-from-op st (nativependingdns-op-id pd)))
+                 (caller (ncore/native-core-caller-from-op st (nativependingdns-op-id pd)))
                  (res-clean (open-fail-clean lp caller (nativependingdns-handle pd)
                                              (nativependingdns-handle-gen pd) rid "ifc_reset")))
             (retire-pending-dns-loop (cdr ks) (nativeopenresult-loop res-clean)))))))
@@ -1346,7 +1240,7 @@
                  (pipe/netpipestate-next-ticket-id p-pre)))
            (p2 (pipe/net-dns-cache-drop-ifc p1 iid))
            (arp1 (l2/l2l3-arp-cache-invalidate-epoch (nativeloopstate-arp lp-pre) new-ep))
-           (lk1 (link-with-state lk new-ep nil))
+           (lk1 (ncore/native-core-link-with-state lk new-ep nil))
            (fs1 (vio/teardownresult-fs td))
            (lp1 (make-nativeloopstate
                   p2 (vio/teardownresult-drv td) (nativeloopstate-entropy lp-pre) arp1
@@ -1446,7 +1340,7 @@
                                  (pipe/netpipestate-tx-queues p0) (pipe/netpipestate-read-permits p0)
                                  (pipe/netpipestate-redirects p0) (pipe/netpipestate-op-stages p0)
                                  (pipe/netpipestate-next-ticket-id p0)))
-                           (lk2 (link-with-state lk ep2 t))
+                           (lk2 (ncore/native-core-link-with-state lk ep2 t))
                            (lp2 (make-nativeloopstate
                                   p2 drv4 (nativeloopstate-entropy lp)
                                   (l2/l2l3-arp-cache-invalidate-epoch (nativeloopstate-arp lp) ep2)
