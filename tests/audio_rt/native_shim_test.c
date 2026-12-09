@@ -571,7 +571,7 @@ static void *live_producer_worker(void *arg) {
         uint32_t pos = 0u;
         if (a->vt.position(sl, &pos) == ADSP_OK) {
           ev.when = pos;
-          if (a->vt.ring_push_n(sl, &ev, 1u) == ADSP_OK) a->ok_pushes++;
+          if (a->vt.ring_push_n(sl, &ev, 1u) == ADSP_OK) __atomic_fetch_add(&a->ok_pushes, 1u, __ATOMIC_RELAXED);
         }
       }
       adsp_producer_leave(a->pg);
