@@ -29,6 +29,7 @@ import { fileURLToPath } from 'node:url';
 import {
   WasmDesktopKernel,
   DesktopHostShim,
+  OpfsPhotoStore,
   PresentationGate,
   DecoderPoolController,
   InputNormalizer,
@@ -805,6 +806,662 @@ async function testFramedWorkletInputTrap() {
   console.log('[PASS] Group 6: Late framed_ro, Worklet M-8, 1:1 DPR qualifyView, canvas-local pointer mapping, SAK & trap');
 }
 
+// Group 7: Interactive flagship desktop kernel flows: OPFS fallback, TCB Launcher + Root 6 exposure delay,
+// multi-app launch (incl. AlienBrowser KIND-SUB dom=100 & TCB Inspector dom=11), titlebar drag clamping
+// strictly below 40 px strip, window focus/close/relaunch, Camera/Photo/Revoke consent, SAK menu & Audio chime.
+async function testInteractiveDesktopFlows() {
+  const store = new OpfsPhotoStore();
+  assert.equal(await store.init(), 'memory', 'Node environment must fall back cleanly to memory backend');
+  assert.equal(store.list().length, 4);
+  await store.addItem('field_note.png', 'demo');
+  assert.equal(store.list().length, 5);
+
+  const k = await loadKernel();
+  const shim = new DesktopHostShim(k, { framedRo: false });
+  shim.bootDesktop(1280, 756, 1000);
+  assert.equal(shim.unlockWithFixture('alien-demo-unlock', 1100).lock_state, 1);
+
+  // 1. TCB Launcher + Root 6 400 ms exposure delay enforcement:
+  const openL = shim.openOverlay('launcher', 0);
+  assert.equal(openL.ok, true);
+  assert.equal(openL.overlay_mode, 'launcher');
+  const shownAt = openL.overlay_shown_ms;
+  const earlyLaunch = shim.actOnOverlay('launch', 'alien-files', shownAt + 150);
+  assert.equal(earlyLaunch.ok, null, 'Root 6 must refuse launcher click before 400 ms');
+  assert.equal(earlyLaunch.code, 'ERR_STATE');
+  const okLaunch = shim.actOnOverlay('launch', 'alien-files', shownAt + 450);
+  assert.equal(okLaunch.ok, true);
+  assert.equal(okLaunch.decision, 'launch');
+  assert.equal(shim.getWindows().windows.some((w) => w.dom === 3), true, 'Launcher must open AlienFiles');
+
+  // 2. Launch AlienPic, AlienBrowser (with KIND-SUB dom=100, c_in_mask=0), and TCB Inspector (dom=11):
+  const rPic = shim.launchApp('alien-pic');
+  assert.equal(rPic.ok, true);
+  const rBrw = shim.launchApp('alien-browser');
+  assert.equal(rBrw.ok, true);
+  assert.ok(rBrw.sub_sid > 0, 'AlienBrowser must create a commit-only KIND-SUB child surface');
+  const rInsp = shim.launchApp('sec-inspector');
+  assert.equal(rInsp.ok, true);
+  assert.ok(rInsp.sid > 0, 'TCB must create Inspector dom=11 window');
+
+  const ws0 = shim.getWindows();
+  assert.equal(ws0.windows.some((w) => w.dom === 100 && w.kind === 1), true, 'KIND-SUB dom=100 must be live in display');
+  assert.equal(ws0.windows.some((w) => w.dom === 11 && w.kind === 0), true, 'TCB Inspector dom=11 must be live in display');
+  assert.ok(ws0.grants.length >= 2, 'Inspector must list live grants');
+
+  // 3. Focus switch + titlebar drag clamped strictly below 40 px TCB strip (y >= 68, title_y >= 40):
+  const filesWin = ws0.windows.find((w) => w.dom === 3);
+  assert.ok(filesWin);
+  const focRes = shim.focusWindow(filesWin.sid);
+  assert.equal(focRes.ok, true);
+  assert.equal(focRes.focused_sid, filesWin.sid);
+  const mvRes = shim.moveWindow(filesWin.sid, 120, 4);
+  assert.equal(mvRes.ok, true);
+  assert.equal(mvRes.x, 120);
+  assert.ok(mvRes.y >= 68, `window y (${mvRes.y}) must stay >= 68 so titlebar never overlaps 40 px TCB strip`);
+  const filesAfterMv = shim.getWindows().windows.find((w) => w.sid === filesWin.sid);
+  assert.ok(filesAfterMv.title_y >= 40, `window title_y (${filesAfterMv.title_y}) must stay >= 40`);
+
+  // 4. Close window via ui_surface_destroy & cleanly relaunch with fresh gesture:
+  const clRes = shim.closeWindow(filesWin.sid);
+  assert.equal(clRes.ok, true);
+  assert.equal(clRes.via, 'ui_surface_destroy', 'App window close must execute real ui_surface_destroy');
+  assert.equal(shim.getWindows().windows.some((w) => w.sid === filesWin.sid), false);
+  const relaunch = shim.launchApp('alien-files');
+  assert.equal(relaunch.ok, true, 'Relaunching closed app with minted gesture must succeed');
+
+  // 5. Camera Consent + Root 6 delay + red CAM pill + Stop Camera:
+  const camOpen = shim.openOverlay('consent_cam', 0);
+  assert.equal(camOpen.ok, true);
+  const camEarly = shim.actOnOverlay('allow', '', camOpen.overlay_shown_ms + 200);
+  assert.equal(camEarly.code, 'ERR_STATE', 'Camera consent must enforce 400 ms Root 6 exposure delay');
+  const camAllow = shim.actOnOverlay('allow', '', camOpen.overlay_shown_ms + 450);
+  assert.equal(camAllow.ok, true);
+  assert.equal(camAllow.cam_live, true);
+  assert.deepEqual(camAllow.indicators, ['camera']);
+  assert.equal(shim.getWindows().grants.some((g) => g.ref_id === 900 && g.kind === 'camera_live'), true);
+  const camStop = shim.stopCamera();
+  assert.equal(camStop.ok, true);
+  assert.equal(camStop.cam_live, null);
+  assert.deepEqual(camStop.indicators, []);
+
+  // 6. Photo Picker consent + Inspector single-grant revoke + Audio chime + SAK System Menu:
+  const phOpen = shim.openOverlay('consent_photo', 0);
+  const phAllow = shim.actOnOverlay('allow', 'sunrise.png', phOpen.overlay_shown_ms + 450);
+  assert.equal(phAllow.ok, true);
+  assert.equal(phAllow.photo_granted, 'sunrise.png');
+
+  const gCount0 = shim.getWindows().grants.length;
+  const targetRef = shim.getWindows().grants[0].ref_id;
+  const revOpen = shim.openOverlay('consent_revoke', targetRef);
+  const revOk = shim.actOnOverlay('allow', '', revOpen.overlay_shown_ms + 450);
+  assert.equal(revOk.ok, true);
+  assert.equal(revOk.decision, 'revoked');
+  assert.equal(shim.getWindows().grants.length, gCount0 - 1, 'Revoked grant must disappear from Inspector');
+
+  const chRes = await shim.playSpeakerChime(660, 140);
+  assert.equal(chRes.ok, true);
+  assert.equal(chRes.chimes, 1);
+
+  const sakOpen = shim.openOverlay('sak_menu', 0);
+  const sakExec = shim.actOnOverlay('allow', '', sakOpen.overlay_shown_ms + 450);
+  assert.equal(sakExec.status, 'OK');
+  assert.equal(k.execHostCtrl({ op: 'host_status' }).lock_state, 2, 'SAK System Menu Lock Now must complete lock fence to SESSION-LOCKED (2)');
+  assert.equal((await shim.playSpeakerChime(660, 140)).ok, false, 'Audio chime must be refused while locked');
+
+  console.log('[PASS] Group 7: Flagship interactive desktop (OPFS fallback, Launcher/Root 6, SUB dom=100, Inspector, WM drag/focus/close, Camera/Photo/Revoke consent, Chime & SAK menu)');
+}
+
+// Group 8: Regression tests for EVERY Neon + Sol adversarial audit finding (5 HIGH, 8 MEDIUM, 1 LOW).
+async function testAdversarialAuditRegressions() {
+  const manifest = JSON.parse(fs.readFileSync(path.join(DIST_DIR, 'manifest.json'), 'utf8'));
+  const workletRaw = fs.readFileSync(path.join(DIST_DIR, 'desktop_worklet.mjs'));
+
+  // Fix 10 [MEDIUM]: Single unified 1280x800 profile for kernel boot and AOSD1 attestation (no 1920x1200 mismatch).
+  {
+    const k = await loadKernel();
+    const b = k.boot(7, { w: 1920, h: 1200, now_ms: 1000, framed_ro: false });
+    assert.equal(b.ok, true);
+    assert.equal(b.profile_w, 1280, 'Fix 10: kernel profile_w must match 1280x800 AOSD1 demo profile');
+    assert.equal(b.profile_h, 800, 'Fix 10: kernel profile_h must match 1280x800 AOSD1 demo profile');
+    assert.equal(b.fb_w, 1280, 'Fix 10: framebuffer width must clamp to attested 1280');
+    assert.equal(b.fb_h, 800, 'Fix 10: framebuffer height must clamp to attested 800');
+    assert.equal(b.aosd1_digest, manifest.aosd1_digest);
+    assert.equal(b.aosd1_digest, EXPECTED_AOSD1);
+  }
+
+  // Fix 1 [HIGH]: Quarantine fence on ALL mutating host_* ops + host_windows redaction + do-host-w1-setup overlay clear.
+  {
+    const k = await loadKernel();
+    const shim = new DesktopHostShim(k, { framedRo: false });
+    shim.bootDesktop(1280, 756, 1000);
+    // Locked host_windows redaction:
+    const wLocked = shim.getWindows();
+    assert.equal(wLocked.fenced, true);
+    assert.deepEqual(wLocked.windows, []);
+    assert.deepEqual(wLocked.grants, []);
+    assert.equal(wLocked.photo_granted, false);
+    assert.equal(wLocked.overlay_mode, 'none');
+
+    assert.equal(shim.unlockWithFixture('alien-demo-unlock', 1100).lock_state, 1);
+    const fRes = shim.launchApp('alien-files');
+    assert.equal(fRes.ok, true);
+    const phOpen = shim.openOverlay('consent_photo', 0);
+    assert.equal(shim.actOnOverlay('allow', 'sunrise.png', phOpen.overlay_presented_ms + 450).ok, true);
+    const camOpen = shim.openOverlay('consent_cam', 0);
+    assert.equal(camOpen.overlay_mode, 'consent_cam');
+    assert.ok(camOpen.overlay_presented_ms > 0);
+    const wLive = shim.getWindows();
+    assert.ok(wLive.windows.length >= 1 && wLive.grants.length >= 2 && wLive.photo_granted === 'sunrise.png');
+
+    // Elect quarantine via host_w1_setup -> must clear overlay_mode & pending presentation state!
+    const qSetup = k.execHostCtrl({ op: 'host_w1_setup', draw_id: 77, quarantined: true });
+    assert.equal(qSetup.ok, true);
+    const qStat = k.execHostCtrl({ op: 'host_status' });
+    assert.equal(qStat.quarantined, true);
+    assert.equal(qStat.overlay_mode, 'none', 'Fix 1: quarantine host_w1_setup must clear overlay_mode');
+    assert.equal(qStat.overlay_open_sub_id, 0, 'Fix 1: quarantine host_w1_setup must clear overlay_open_sub_id');
+    assert.equal(qStat.overlay_presented_ms, 0, 'Fix 1: quarantine host_w1_setup must clear overlay_presented_ms');
+
+    // Redacted host_windows under quarantine:
+    const wQuar = k.execHostCtrl({ op: 'host_windows' });
+    assert.equal(wQuar.ok, true);
+    assert.equal(wQuar.fenced, true);
+    assert.deepEqual(wQuar.windows, []);
+    assert.deepEqual(wQuar.grants, []);
+    assert.equal(wQuar.photo_granted, false);
+    assert.equal(wQuar.overlay_mode, 'none');
+
+    // Refuse ALL mutating host_* ops under quarantine:
+    const mutOps = [
+      { op: 'host_wm_focus', sid: fRes.sid },
+      { op: 'host_wm_move', sid: fRes.sid, x: 40, y: 100 },
+      { op: 'host_wm_close', sid: fRes.sid },
+      { op: 'host_mint_gesture', dom: 3, gen: 1, sid: 0 },
+      { op: 'host_create_inspector_window', x: 60, y: 92, w: 400, h: 250 },
+      { op: 'host_create_browser_sub', parent_sid: fRes.sid },
+      { op: 'host_commit_tcb_frame', sid: fRes.sid, seq: 2, compact: '{}' },
+      { op: 'host_overlay_open', mode: 'launcher' },
+      { op: 'host_overlay_action', action: 'cancel' },
+      { op: 'host_stop_camera' },
+      { op: 'host_audio_chime', freq_hz: 660, duration_ms: 100 },
+      { op: 'host_register_oneshot', dom: 6, gen: 1, slot: 77, space_id: 1, obj_id: 7, sink: 16 },
+    ];
+    for (const ctrl of mutOps) {
+      const r = k.execHostCtrl(ctrl);
+      assert.equal(r.code, 'ERR_STATE', `Fix 1: ${ctrl.op} must be refused with ERR_STATE under quarantine`);
+    }
+
+    // Also verify framed_ro host_windows redaction:
+    const kf = await loadKernel();
+    const sf = new DesktopHostShim(kf, { framedRo: true });
+    sf.bootDesktop(640, 400, 1000);
+    const wFr = sf.getWindows();
+    assert.equal(wFr.fenced, true);
+    assert.deepEqual(wFr.windows, []);
+    assert.deepEqual(wFr.grants, []);
+    assert.equal(wFr.photo_granted, false);
+    assert.equal(wFr.overlay_mode, 'none');
+  }
+
+  // Fix 2 [HIGH]: SAK lock barrier gating, authoritative os_media broker indicator across WM recomposes,
+  // permit revocation on sak_menu stop_cam & consent_revoke #900, and in-flight chime cancellation on SAK/framed_ro.
+  {
+    const k = await loadKernel();
+    const shim = new DesktopHostShim(k, { framedRo: false });
+    shim.bootDesktop(1280, 756);
+    assert.equal(shim.unlockWithFixture('alien-demo-unlock').lock_state, 1);
+    const fWin = shim.launchApp('alien-files');
+    assert.equal(fWin.ok, true);
+
+    // Activate demo camera + open overlay, then send malformed ui_host_sak (must NOT transition or wipe indicators/overlay):
+    const camOpen = shim.openOverlay('consent_cam', 0);
+    assert.equal(shim.actOnOverlay('allow', '', camOpen.overlay_presented_ms + 450).cam_live, true);
+    const ovBeforeBadSak = shim.openOverlay('sak_menu', 0);
+    assert.equal(ovBeforeBadSak.overlay_mode, 'sak_menu');
+    const revGen0 = k.execHostCtrl({ op: 'host_status' }).cam_permit_rev_gen;
+    const badSak = k.execHostOp('ui_host_sak', [], ovBeforeBadSak.overlay_presented_ms + 10);
+    assert.notEqual(badSak.status, 'OK', 'malformed ui_host_sak must fail');
+    const stAfterBadSak = k.execHostCtrl({ op: 'host_status' });
+    assert.equal(stAfterBadSak.lock_state, 1, 'failed ui_host_sak must keep SESSION-UNLOCKED');
+    assert.equal(stAfterBadSak.cam_live, true, 'Fix 2: failed ui_host_sak must NOT clear cam_live');
+    assert.equal(stAfterBadSak.overlay_mode, 'sak_menu', 'Fix 2: failed ui_host_sak must NOT clear overlay_mode');
+    assert.equal(stAfterBadSak.cam_permit_rev_gen, revGen0, 'Fix 2: failed ui_host_sak must NOT revoke permits');
+
+    // sak_menu stop_cam must call med/os-media-revoke-all-permits (bumps cam_permit_rev_gen):
+    const stopViaMenu = shim.actOnOverlay('stop_cam', '', ovBeforeBadSak.overlay_presented_ms + 450);
+    assert.equal(stopViaMenu.ok, true);
+    assert.equal(stopViaMenu.permit_revoked, true);
+    const revGen1 = k.execHostCtrl({ op: 'host_status' }).cam_permit_rev_gen;
+    assert.ok(revGen1 > revGen0, 'Fix 2: sak_menu stop_cam must revoke permits in os_media');
+
+    // consent_revoke tref=900 must ALSO call med/os-media-revoke-all-permits:
+    const camOpen2 = shim.openOverlay('consent_cam', 0);
+    assert.equal(shim.actOnOverlay('allow', '', camOpen2.overlay_presented_ms + 450).cam_live, true);
+    const revCamOpen = shim.openOverlay('consent_revoke', 900);
+    const revCamOk = shim.actOnOverlay('allow', '', revCamOpen.overlay_presented_ms + 450);
+    assert.equal(revCamOk.ok, true);
+    assert.equal(revCamOk.permit_revoked, true);
+    const revGen2 = k.execHostCtrl({ op: 'host_status' }).cam_permit_rev_gen;
+    assert.ok(revGen2 > revGen1, 'Fix 2: consent_revoke tref=900 must revoke permits in os_media');
+
+    // Authoritative os_media broker indicator (linger via ui_host_sensor power-off-observed) MUST survive WM recomposes:
+    const tSensor = shim._nextHostNowMs(2500);
+    const sOff = k.execHostOp('ui_host_sensor', ['power-off-observed', 3, 0, 1, 1], tSensor);
+    assert.equal(sOff.status, 'OK');
+    const wmFoc = shim.focusWindow(fWin.sid);
+    assert.equal(wmFoc.ok, true);
+    assert.deepEqual(wmFoc.indicators, ['camera'], 'Fix 2: WM focus recompose must NEVER drop active/lingering broker indicator');
+    assert.deepEqual(wmFoc.required_indicators, ['camera']);
+    const wmMv = shim.moveWindow(fWin.sid, 60, 100);
+    assert.deepEqual(wmMv.indicators, ['camera'], 'Fix 2: WM move recompose must NEVER drop active/lingering broker indicator');
+    const stopDuringLinger = shim.stopCamera();
+    assert.deepEqual(stopDuringLinger.indicators, ['camera'], 'Fix 2: broker linger keeps camera indicator until linger expires');
+    // Advance clock past 3000 ms linger window -> broker indicator cleanly clears!
+    k.execHostCtrl({ op: 'host_tick', now_ms: tSensor + 3500, wall_ms: tSensor + 3500 });
+    const afterLinger = shim.focusWindow(fWin.sid);
+    assert.deepEqual(afterLinger.indicators, [], 'Fix 2: camera indicator clears once broker linger expires');
+
+    // Real SAK transition revokes permits AND stops live tracks/audio sources/AudioContext:
+    let trkStops = 0, srcStops = 0, ctxClosed = 0, wklStops = 0;
+    shim.activeTracks.push({ stop() { trkStops++; } });
+    shim.activeAudioSources.push({ stop() { srcStops++; }, disconnect() {} });
+    shim.audioWorkletNode = { port: { postMessage(m) { if (m.type === 'stop') wklStops++; } }, disconnect() {} };
+    shim.audioCtx = { close() { ctxClosed++; } };
+    const revGenPreSak = k.execHostCtrl({ op: 'host_status' }).cam_permit_rev_gen;
+    assert.equal(shim.triggerSak(1).status, 'OK');
+    assert.ok(k.execHostCtrl({ op: 'host_status' }).cam_permit_rev_gen > revGenPreSak, 'Fix 2: SAK transition must revoke permits');
+    assert.equal(trkStops, 1, 'Fix 2: triggerSak must stop activeTracks');
+    assert.equal(srcStops, 1, 'Fix 2: triggerSak must stop activeAudioSources');
+    assert.equal(ctxClosed, 1, 'Fix 2: triggerSak must close audioCtx');
+    assert.equal(wklStops, 1, 'Fix 2: triggerSak must stop audioWorkletNode');
+  }
+
+  // Fix 3 [HIGH]: Browser KIND-SUB parent ownership (live dom=5 KIND-WINDOW) & explicit (sub_sid -> parent_sid) binding.
+  {
+    const k = await loadKernel();
+    const shim = new DesktopHostShim(k, { framedRo: false });
+    shim.bootDesktop(1280, 756, 1000);
+    assert.equal(shim.unlockWithFixture('alien-demo-unlock', 1100).lock_state, 1);
+    const fRes = shim.launchApp('alien-files');
+    const bRes = shim.launchApp('alien-browser');
+    assert.equal(fRes.ok, true);
+    assert.equal(bRes.ok, true);
+    assert.ok(bRes.sub_sid > 0);
+
+    // Non-dom=5 parent (AlienFiles dom=3) -> ERR_PERM!
+    assert.equal(k.execHostCtrl({ op: 'host_create_browser_sub', parent_sid: fRes.sid, w: 120, h: 80 }).code, 'ERR_PERM');
+    // Non-WINDOW parent (nested under KIND-SUB) -> ERR_PERM!
+    assert.equal(k.execHostCtrl({ op: 'host_create_browser_sub', parent_sid: bRes.sub_sid, w: 100, h: 60 }).code, 'ERR_PERM');
+    // Nonexistent parent -> ERR_PERM!
+    assert.equal(k.execHostCtrl({ op: 'host_create_browser_sub', parent_sid: 99999, w: 100, h: 60 }).code, 'ERR_PERM');
+
+    // Valid host_commit_tcb_frame on bound dom=100 KIND-SUB succeeds while dom=5 parent is live:
+    const subCompact = JSON.stringify({ v: 1, seq: 2, w: 400, h: 180, bg: 0x121826ff, mh: 0, c: [] });
+    const okSubCommit = k.execHostCtrl({ op: 'host_commit_tcb_frame', sid: bRes.sub_sid, seq: 2, compact: subCompact });
+    assert.equal(okSubCommit.ok, true, 'Fix 3: commit on bound dom=100 KIND-SUB of live dom=5 parent must succeed');
+    // Non-TCB dom=3 window refused:
+    assert.equal(k.execHostCtrl({ op: 'host_commit_tcb_frame', sid: fRes.sid, seq: 2, compact: subCompact }).code, 'ERR_PERM');
+    // Closing AlienBrowser parent prunes & invalidates sub_sid:
+    assert.equal(shim.closeWindow(bRes.sid).ok, true);
+    const staleSubCommit = k.execHostCtrl({ op: 'host_commit_tcb_frame', sid: bRes.sub_sid, seq: 3, compact: subCompact });
+    assert.notEqual(staleSubCommit.ok, true, 'Fix 3: commit on destroyed/unbound SUB must fail');
+  }
+
+  // Fix 4 [HIGH]: Overlay Root 6 400 ms timer bound to qualified presentation + resize/gap disarm + matched pointerup.
+  {
+    const k = await loadKernel();
+    const shim = new DesktopHostShim(k, { framedRo: false });
+    shim.bootDesktop(1280, 756, 1000);
+    assert.equal(shim.unlockWithFixture('alien-demo-unlock', 1100).lock_state, 1);
+
+    // Raw host_overlay_open WITHOUT qualified host_report_present must NEVER arm exposure timer:
+    const rawOpen = k.execHostCtrl({ op: 'host_overlay_open', mode: 'consent_cam', target_ref: 0, now_ms: 1200 });
+    assert.equal(rawOpen.ok, true);
+    assert.equal(rawOpen.overlay_presented_ms, 0, 'Fix 4: host_overlay_open must NOT arm exposure timer');
+    assert.equal(k.execHostCtrl({ op: 'host_overlay_action', action: 'allow', now_ms: 1700, view_epoch: 1 }).code, 'ERR_STATE',
+      'Fix 4: allow without qualified host_report_present must fail even after 500 ms');
+
+    // Unqualified report (verified=false) or stale sub_id (< overlay_open_sub_id) must NOT arm:
+    k.execHostCtrl({ op: 'host_report_present', sub_id: rawOpen.submission_id, auth_gen: rawOpen.authority_gen, frame_class: 'ordinary', verified: false, view_epoch: 1, now_ms: 1720 });
+    assert.equal(k.execHostCtrl({ op: 'host_status' }).overlay_presented_ms, 0);
+    k.execHostCtrl({ op: 'host_report_present', sub_id: rawOpen.submission_id - 1, auth_gen: rawOpen.authority_gen, frame_class: 'ordinary', verified: true, view_epoch: 1, now_ms: 1740 });
+    assert.equal(k.execHostCtrl({ op: 'host_status' }).overlay_presented_ms, 0);
+
+    // Qualified presentation arms timer at t=1800, view_epoch=2:
+    const armRep = k.execHostCtrl({ op: 'host_report_present', sub_id: rawOpen.submission_id, auth_gen: rawOpen.authority_gen, frame_class: 'ordinary', verified: true, view_epoch: 2, now_ms: 1800 });
+    assert.equal(armRep.overlay_presented_ms, 1800);
+    // < 400 ms rejected:
+    assert.equal(k.execHostCtrl({ op: 'host_overlay_action', action: 'allow', now_ms: 2150, view_epoch: 2 }).code, 'ERR_STATE');
+    // Wrong view_epoch rejected even after >= 400 ms:
+    assert.equal(k.execHostCtrl({ op: 'host_overlay_action', action: 'allow', now_ms: 2250, view_epoch: 1 }).code, 'ERR_STATE');
+    // Resize disarms overlay_presented_ms:
+    const rsz = k.execHostCtrl({ op: 'host_recompose', w: 1024, h: 700, view_epoch_bumped: true });
+    assert.equal(rsz.ok, true);
+    assert.equal(k.execHostCtrl({ op: 'host_status' }).overlay_presented_ms, 0, 'Fix 4: resize must disarm overlay_presented_ms');
+    assert.equal(k.execHostCtrl({ op: 'host_overlay_action', action: 'allow', now_ms: 2300, view_epoch: 2 }).code, 'ERR_STATE');
+
+    // Re-arm after resize, then trigger scheduling gap (> 1000 ms) -> disarms!
+    const arm2 = k.execHostCtrl({ op: 'host_report_present', sub_id: rsz.submission_id, auth_gen: rsz.authority_gen, frame_class: 'ordinary', verified: true, view_epoch: 3, now_ms: 2400 });
+    assert.equal(arm2.overlay_presented_ms, 2400);
+    assert.equal(k.execHostCtrl({ op: 'host_overlay_action', action: 'allow', now_ms: 3600, view_epoch: 3 }).code, 'ERR_STATE',
+      'Fix 4: scheduling gap (> 1000 ms) must disarm overlay exposure');
+    assert.equal(k.execHostCtrl({ op: 'host_status' }).overlay_presented_ms, 0);
+    // Cancel still works immediately:
+    assert.equal(k.execHostCtrl({ op: 'host_overlay_action', action: 'cancel', now_ms: 3650, view_epoch: 3 }).ok, true);
+
+    // Matched primary pointerup in DesktopHostShim.handleCanvasPointer:
+    shim._lastHostNowMs = 4000;
+    const ov = shim.openOverlay('consent_cam', 0);
+    assert.ok(ov.overlay_presented_ms > 0);
+    shim._lastHostNowMs = ov.overlay_presented_ms + 450;
+    const rect = shim.getWindows().overlay_rect;
+    const okX = rect.ok_x + 20, okY = rect.ok_y + 10;
+    // Raw PTR-DOWN alone must NOT trigger Allow:
+    shim.handleCanvasPointer({ kind: 'PTR-DOWN', pointerId: 1, button: 0, x: okX, y: okY, viewEpoch: 1 });
+    assert.equal(shim.getWindows().overlay_mode, 'consent_cam', 'Fix 4: raw PTR-DOWN must NOT trigger positive overlay action');
+    // Drag off button before PTR-UP must NOT trigger Allow:
+    shim.handleCanvasPointer({ kind: 'PTR-UP', pointerId: 1, button: 0, x: 5, y: 5, viewEpoch: 1 });
+    assert.equal(shim.getWindows().overlay_mode, 'consent_cam', 'Fix 4: PTR-UP off button must NOT trigger Allow');
+    // Right-click (button=2) PTR-DOWN + PTR-UP must NOT trigger Allow:
+    shim.handleCanvasPointer({ kind: 'PTR-DOWN', pointerId: 1, button: 2, x: okX, y: okY, viewEpoch: 1 });
+    shim.handleCanvasPointer({ kind: 'PTR-UP', pointerId: 1, button: 2, x: okX, y: okY, viewEpoch: 1 });
+    assert.equal(shim.getWindows().overlay_mode, 'consent_cam', 'Fix 4: secondary button must NOT trigger Allow');
+    // Matched primary PTR-DOWN + PTR-UP on same button triggers Allow:
+    shim.handleCanvasPointer({ kind: 'PTR-DOWN', pointerId: 1, button: 0, x: okX, y: okY, viewEpoch: 1 });
+    shim.handleCanvasPointer({ kind: 'PTR-UP', pointerId: 1, button: 0, x: okX, y: okY, viewEpoch: 1 });
+    assert.equal(shim.getWindows().overlay_mode, 'none', 'Fix 4: matched primary PTR-DOWN + PTR-UP must trigger Allow');
+    assert.equal(shim.camLive, true);
+  }
+
+  // Fix 5 [HIGH] + Fix 2 in-flight audio cancellation: Fail-closed AudioWorklet digest check & SAK/framed_ro chime fence.
+  {
+    const origCtx = globalThis.AudioContext;
+    const origNode = globalThis.AudioWorkletNode;
+    const origFetch = globalThis.fetch;
+    let addModuleCalls = 0, chimePosts = 0, closedCtxs = 0;
+    let holdAddModule = null;
+    try {
+      globalThis.AudioContext = class MockAudioContext {
+        constructor() {
+          this.state = 'running';
+          this.destination = {};
+          this.audioWorklet = {
+            addModule: async () => {
+              addModuleCalls++;
+              if (holdAddModule) await holdAddModule();
+            },
+          };
+        }
+        close() { closedCtxs++; this.state = 'closed'; return Promise.resolve(); }
+      };
+      globalThis.AudioWorkletNode = class MockAudioWorkletNode {
+        constructor() { this.port = { postMessage: (m) => { if (m.type === 'chime') chimePosts++; } }; }
+        connect() {}
+        disconnect() {}
+      };
+      globalThis.fetch = async () => ({ ok: true, arrayBuffer: async () => workletRaw.buffer.slice(workletRaw.byteOffset, workletRaw.byteOffset + workletRaw.byteLength) });
+
+      const k = await loadKernel();
+      const shim = new DesktopHostShim(k, { framedRo: false });
+      shim.bootDesktop(640, 400, 1000);
+      assert.equal(shim.unlockWithFixture('alien-demo-unlock', 1100).lock_state, 1);
+
+      // Missing manifest / digest -> MUST fail closed BEFORE addModule!
+      shim.manifest = null;
+      const rMissing = await shim.playSpeakerChime(660, 140);
+      assert.equal(rMissing.ok, false);
+      assert.equal(rMissing.code, 'ERR_CORRUPT');
+      assert.equal(shim.audioWorkletVerified, false);
+      assert.equal(addModuleCalls, 0, 'Fix 5: missing digest must NEVER call addModule');
+
+      // Bad digest -> MUST fail closed BEFORE addModule!
+      shim.manifest = { web_digests: { 'desktop_worklet.mjs': '0'.repeat(64) } };
+      const rBad = await shim.playSpeakerChime(660, 140);
+      assert.equal(rBad.ok, false);
+      assert.equal(rBad.code, 'ERR_CORRUPT');
+      assert.equal(shim.audioWorkletVerified, false);
+      assert.equal(addModuleCalls, 0, 'Fix 5: mismatched digest must NEVER call addModule');
+
+      // Valid digest -> verifies and loads worklet:
+      shim.manifest = { web_digests: { 'desktop_worklet.mjs': manifest.web_digests['desktop_worklet.mjs'] } };
+      const rGood = await shim.playSpeakerChime(660, 140);
+      assert.equal(rGood.ok, true);
+      assert.equal(shim.audioWorkletVerified, true);
+      assert.equal(addModuleCalls, 1);
+      assert.equal(chimePosts, 1);
+
+      // In-flight playSpeakerChime suspended during addModule, then interrupted by triggerSak -> cancelled & closed!
+      shim.audioCtx = null;
+      shim.audioWorkletNode = null;
+      let releaseAdd = null;
+      holdAddModule = () => new Promise((res) => { releaseAdd = res; });
+      const inFlight = shim.playSpeakerChime(660, 140);
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(shim.triggerSak(1).status, 'OK');
+      releaseAdd();
+      const rCanc = await inFlight;
+      assert.equal(rCanc.ok, false, 'Fix 2: in-flight chime must be cancelled by triggerSak');
+      assert.equal(rCanc.code, 'ERR_STATE');
+      assert.equal(chimePosts, 1, 'Fix 2: superseded chime must NEVER postMessage chime');
+      assert.ok(closedCtxs >= 1, 'Fix 2: superseded AudioContext must be closed');
+    } finally {
+      globalThis.AudioContext = origCtx;
+      globalThis.AudioWorkletNode = origNode;
+      globalThis.fetch = origFetch;
+    }
+  }
+
+  // Fix 6 [HIGH]: Authoritative Inspector grant revocation in live UiKernelState (inspector-grants + fs-catalog).
+  {
+    const k = await loadKernel();
+    const shim = new DesktopHostShim(k, { framedRo: false });
+    shim.bootDesktop(1280, 756, 1000);
+    assert.equal(shim.unlockWithFixture('alien-demo-unlock', 1100).lock_state, 1);
+    const fRes = shim.launchApp('alien-files');
+    assert.equal(fRes.ok, true);
+    assert.equal(k.execHostCtrl({ op: 'host_register_oneshot', dom: 6, gen: 1, slot: 77, space_id: 1, obj_id: 7, sink: 16 }).ok, true);
+
+    const inspBefore = k.execJson({ ep: 'sec-inspector', inc: 1, dom: 'sec-inspector', gen: 1, req_id: 1, body: JSON.stringify({ op: 'ui_inspect', args: [1, 4, 0] }) });
+    assert.equal(inspBefore.status, 'OK');
+    assert.equal(inspBefore.result.rows.some((r) => r.ref_id === 1), true);
+    assert.equal(inspBefore.result.rows.some((r) => r.ref_id === 2), true);
+
+    // Before revoke: AlienFiles slot 10 works:
+    const tileBefore = k.execJson({ ep: 'alien-files', inc: 1, dom: 'alien-files', gen: 1, req_id: 20, body: JSON.stringify({ op: 'ui_object_tile', args: [fRes.surface_handle, [8, 8, 64, 64], 7, 10] }) });
+    assert.equal(tileBefore.status, 'OK');
+
+    // Revoke grant ref_id=1 (AlienFiles slot 10) via TCB consent_revoke:
+    const revOpen = shim.openOverlay('consent_revoke', 1);
+    const revOk = shim.actOnOverlay('allow', '', revOpen.overlay_presented_ms + 450);
+    assert.equal(revOk.ok, true);
+    assert.equal(revOk.decision, 'revoked');
+
+    // ui_inspect table 4 authoritatively omits ref_id=1 while keeping ref_id=2!
+    const inspAfter = k.execJson({ ep: 'sec-inspector', inc: 1, dom: 'sec-inspector', gen: 1, req_id: 2, body: JSON.stringify({ op: 'ui_inspect', args: [1, 4, 0] }) });
+    assert.equal(inspAfter.status, 'OK');
+    assert.equal(inspAfter.result.rows.some((r) => r.ref_id === 1), false, 'Fix 6: ui_inspect must authoritatively omit revoked grant #1');
+    assert.equal(inspAfter.result.rows.some((r) => r.ref_id === 2), true, 'Fix 6: separate unrevoked grant #2 must remain in ui_inspect');
+
+    // Backing AlienFS slot 10 is now REVOKED in live UiKernelState:
+    const tileAfter = k.execJson({ ep: 'alien-files', inc: 1, dom: 'alien-files', gen: 1, req_id: 21, body: JSON.stringify({ op: 'ui_object_tile', args: [fRes.surface_handle, [8, 8, 64, 64], 7, 10] }) });
+    assert.notEqual(tileAfter.status, 'OK', 'Fix 6: revoked AlienFiles slot 10 must be refused by kernel');
+
+    // Separate unrevoked grant (AlienPic slot 77) remains fully usable!
+    const picFlow = k.execJson({ ep: 'alien-pic', inc: 1, dom: 'alien-pic', gen: 1, req_id: 1, body: JSON.stringify({ op: 'net_flow_export', args: [77, 7] }) });
+    assert.equal(picFlow.status, 'OK', 'Fix 6: separate unrevoked grant #2 (slot 77) must remain usable');
+  }
+
+  // Fix 7 [MEDIUM]: Exact CAM/MIC/Alien strip hit-test geometry matching lib/os_display.aln:1278-1305.
+  {
+    const k = await loadKernel();
+    const shim = new DesktopHostShim(k, { framedRo: false });
+    shim.bootDesktop(1280, 756, 1000);
+    assert.equal(shim.unlockWithFixture('alien-demo-unlock', 1100).lock_state, 1);
+
+    // Alien button: x in [0, 40)
+    shim.handleCanvasPointer({ kind: 'PTR-DOWN', pointerId: 1, button: 0, x: 40, y: 20, viewEpoch: 1 });
+    assert.equal(shim.getWindows().overlay_mode, 'none', 'Fix 7: x=40 is outside [0,40) Alien button');
+    shim.handleCanvasPointer({ kind: 'PTR-DOWN', pointerId: 1, button: 0, x: 39, y: 20, viewEpoch: 1 });
+    assert.equal(shim.getWindows().overlay_mode, 'launcher', 'Fix 7: x=39 hits [0,40) Alien button');
+    shim.openOverlay('none', 0);
+
+    // Camera slot 0: x in [1280 - 472, 1280 - 336) = [808, 944)
+    const camO = shim.openOverlay('consent_cam', 0);
+    assert.equal(shim.actOnOverlay('allow', '', camO.overlay_presented_ms + 450).cam_live, true);
+    shim.handleCanvasPointer({ kind: 'PTR-DOWN', pointerId: 1, button: 0, x: 807, y: 20, viewEpoch: 1 });
+    assert.equal(shim.getWindows().overlay_mode, 'none', 'Fix 7: x=807 is left of Camera slot 0');
+    shim.handleCanvasPointer({ kind: 'PTR-DOWN', pointerId: 1, button: 0, x: 944, y: 20, viewEpoch: 1 });
+    assert.equal(shim.getWindows().overlay_mode, 'none', 'Fix 7: x=944 is right of Camera slot 0');
+    shim.handleCanvasPointer({ kind: 'PTR-DOWN', pointerId: 1, button: 0, x: 808, y: 20, viewEpoch: 1 });
+    assert.equal(shim.getWindows().overlay_mode, 'sak_menu', 'Fix 7: x=808 hits Camera slot 0');
+    shim.openOverlay('none', 0);
+    shim.stopCamera();
+
+    // Mic slot 1: x in [1280 - 336, 1280 - 200) = [944, 1080)
+    shim.recomposeViewport(1280, 756, { micInd: true });
+    shim.handleCanvasPointer({ kind: 'PTR-DOWN', pointerId: 1, button: 0, x: 943, y: 20, viewEpoch: 1 });
+    assert.equal(shim.getWindows().overlay_mode, 'none', 'Fix 7: x=943 is left of Mic slot 1');
+    shim.handleCanvasPointer({ kind: 'PTR-DOWN', pointerId: 1, button: 0, x: 1080, y: 20, viewEpoch: 1 });
+    assert.equal(shim.getWindows().overlay_mode, 'none', 'Fix 7: x=1080 is right of Mic slot 1');
+    shim.handleCanvasPointer({ kind: 'PTR-DOWN', pointerId: 1, button: 0, x: 944, y: 20, viewEpoch: 1 });
+    assert.equal(shim.getWindows().overlay_mode, 'sak_menu', 'Fix 7: x=944 hits Mic slot 1');
+  }
+
+  // Fix 8 [MEDIUM]: W6 DecoderPoolController / Worker timeout & error settlement + terminate() cleanup.
+  {
+    const origWorker = globalThis.Worker;
+    const origFetch = globalThis.fetch;
+    let mode = 'error_decode';
+    let createdWorkers = [];
+    try {
+      globalThis.fetch = async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(16) });
+      globalThis.Worker = class MockWorker {
+        constructor() {
+          this.listeners = new Map();
+          this.terminated = false;
+          createdWorkers.push(this);
+        }
+        addEventListener(t, fn) { if (!this.listeners.has(t)) this.listeners.set(t, new Set()); this.listeners.get(t).add(fn); }
+        removeEventListener(t, fn) { this.listeners.get(t)?.delete(fn); }
+        _emit(t, ev) { for (const fn of [...(this.listeners.get(t) || [])]) fn(ev); }
+        postMessage(m) {
+          if (m.type === 'boot') {
+            if (mode === 'hang_boot') return;
+            queueMicrotask(() => this._emit('message', { data: { type: 'boot_ok', cid: 'a'.repeat(64), memMin: 16, memMax: 512 } }));
+          } else if (m.type === 'step') {
+            queueMicrotask(() => this._emit('message', { data: { type: 'step_ok', reqId: m.reqId, result: 42 } }));
+          } else if (m.type === 'decode_tile') {
+            if (mode === 'error_decode') queueMicrotask(() => this._emit('error', { message: 'synthetic crash' }));
+            // 'hang_decode' intentionally never responds to exercise timeout cleanup!
+          }
+        }
+        terminate() { this.terminated = true; }
+      };
+
+      const k = await loadKernel();
+      const shim = new DesktopHostShim(k, { framedRo: false, workerRpcTimeoutMs: 25 });
+      shim.manifest = manifest;
+      shim.bootDesktop(640, 400, 1000);
+      assert.equal(shim.unlockWithFixture('alien-demo-unlock', 1100).lock_state, 1);
+
+      // 8a. Worker crashes with 'error' during decode_tile -> settles, terminates, activeJobId === 0!
+      mode = 'error_decode';
+      assert.equal(await shim.decodeFilesTiles(), 0);
+      assert.equal(createdWorkers[0].terminated, true, 'Fix 8: errored Worker must be terminated');
+      assert.equal(shim.decoderPool.activeJobId, 0, 'Fix 8: errored Worker must NOT leave activeJobId stuck');
+      assert.equal(shim.decoderPool.retiringSlots, 0);
+      assert.equal(shim.decoderPool.abortedCount, 1);
+
+      // 8b. Worker hangs forever during decode_tile -> times out, terminates, activeJobId === 0!
+      mode = 'hang_decode';
+      assert.equal(await shim.decodeFilesTiles(), 0);
+      assert.equal(createdWorkers[1].terminated, true, 'Fix 8: hung decode Worker must be terminated on timeout');
+      assert.equal(shim.decoderPool.activeJobId, 0, 'Fix 8: hung decode Worker must NOT leave activeJobId stuck');
+      assert.equal(shim.decoderPool.retiringSlots, 0);
+      assert.equal(shim.decoderPool.abortedCount, 2);
+
+      // 8c. Worker hangs forever during boot -> times out, terminates, _pendingBoots cleared!
+      mode = 'hang_boot';
+      assert.equal(await shim.ensureCertifiedWorker('alien-files'), null);
+      assert.equal(createdWorkers[2].terminated, true, 'Fix 8: hung boot Worker must be terminated on timeout');
+      assert.equal(shim._pendingBoots.size, 0);
+    } finally {
+      globalThis.Worker = origWorker;
+      globalThis.fetch = origFetch;
+    }
+  }
+
+  // Fix 9 [MEDIUM]: Bind host_fb_slice handles to (fb_sub_id, auth_gen); stale slice reads return ERR_STALE.
+  {
+    const k = await loadKernel();
+    const nonce = '0123456789abcdef'.repeat(4);
+    const man = new TextEncoder().encode(JSON.stringify({ w: 512, h: 300, now_ms: 1000, framed_ro: false, host_nonce: nonce }));
+    const mp = k._allocBytes(man);
+    let bootRaw;
+    try {
+      bootRaw = JSON.parse(new TextDecoder().decode(k._readBytes((p, c) => k.e.os_k_boot(7n, 0n, mp, BigInt(man.length), p, BigInt(c)))));
+    } finally {
+      k.e.alien_wasm_free(mp);
+    }
+    const tok = bootRaw.host_token;
+    assert.ok(typeof tok === 'string' && tok.length === 64);
+
+    // Fresh slice read succeeds and returns exact requested bytes:
+    const h1 = k.execRawHandle({ ep: 'host', host_token: tok, host_ctrl: { op: 'host_fb_slice', offset: 0, len: 64 } });
+    assert.ok(h1 > 0 && h1 % 2 === 1);
+    const freshBytes = k._readBytes((p, c) => k.e.os_k_read(BigInt(h1), p, BigInt(c)));
+    assert.equal(freshBytes.length, 64, 'Fix 9: fresh fb_slice handle must return 64 RGBA bytes');
+
+    // Recompose bumps sub_id -> reading h1 MUST fail with ERR_STALE!
+    const rc = k.execJson({ ep: 'host', host_token: tok, host_ctrl: { op: 'host_recompose', w: 560, h: 320 } });
+    assert.equal(rc.ok, true);
+    const staleAfterSub = k.readHandleJson(h1);
+    assert.equal(staleAfterSub.code, 'ERR_STALE', 'Fix 9: fb_slice handle superseded by recompose must return ERR_STALE');
+
+    // Take fresh slice h2, then framed_ro takeover bumps auth_gen -> reading h2 MUST fail with ERR_STALE!
+    const h2 = k.execRawHandle({ ep: 'host', host_token: tok, host_ctrl: { op: 'host_fb_slice', offset: 0, len: 64 } });
+    assert.equal(k._readBytes((p, c) => k.e.os_k_read(BigInt(h2), p, BigInt(c))).length, 64);
+    assert.equal(k.execJson({ ep: 'host', host_token: tok, host_ctrl: { op: 'host_framed_latch' } }).ok, true);
+    const staleAfterTakeover = k.readHandleJson(h2);
+    assert.equal(staleAfterTakeover.code, 'ERR_STALE', 'Fix 9: fb_slice handle superseded by takeover must return ERR_STALE');
+  }
+
+  // Fix 11 [MEDIUM]: Fence OPFS in framed_ro mode (zero navigator.storage.getDirectory calls & refuse writes).
+  {
+    const origNav = globalThis.navigator;
+    let getDirCalls = 0;
+    try {
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: { storage: { getDirectory: async () => { getDirCalls++; throw new Error('must not be called when framed_ro'); } } },
+      });
+      const k = await loadKernel();
+      const shim = new DesktopHostShim(k, { framedRo: true });
+      await shim.initBrowserExtras();
+      shim.bootDesktop(512, 300, 1000);
+      assert.equal(getDirCalls, 0, 'Fix 11: framed_ro boot must NEVER call navigator.storage.getDirectory()');
+      assert.equal(shim.opfs.backend, 'fenced-ro');
+      const wr = await shim.opfs.addItem('forbidden.png', 'bad');
+      assert.equal(wr.ok, false, 'Fix 11: OpfsPhotoStore.addItem must be refused when framed_ro');
+      assert.equal(wr.code, 'ERR_STATE');
+      assert.equal(shim.opfs.list().length, 4);
+
+      // Late framed_ro takeover also fences previously initialized OpfsPhotoStore:
+      const k2 = await loadKernel();
+      const s2 = new DesktopHostShim(k2, { framedRo: false });
+      s2.bootDesktop(512, 300, 1000);
+      s2.latchLateFramedRo(false, false);
+      assert.equal(s2.opfs.backend, 'fenced-ro');
+      assert.equal((await s2.opfs.addItem('late.png', 'bad')).code, 'ERR_STATE');
+    } finally {
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: origNav });
+    }
+  }
+
+  console.log('[PASS] Group 8: ALL 12 adversarial audit fixes verified (quarantine/redaction, SAK/broker/audio, SUB binding, Root 6 present+pointerup, worklet digest, real grant revoke, pill geometry, W6 timeout/error, fb_slice stale, 1280x800 profile, framed OPFS fence)');
+}
+
 async function findPlaywright() {
   const candidates = [
     process.env.PLAYWRIGHT_CORE_PATH,
@@ -822,8 +1479,16 @@ async function findPlaywright() {
   return null;
 }
 
-// Run the full interactive 5-step user journey on a Chromium context (used for BOTH desktop 1280x800@1x and mobile 390x844@2x).
-async function runInteractiveJourney(browser, baseUrl, label, viewport, deviceScaleFactor) {
+const SHOT_DIR = process.env.ALIEN_E2E_SCREENSHOT_DIR || '';
+
+async function maybeShot(page, name) {
+  if (!SHOT_DIR) return;
+  fs.mkdirSync(SHOT_DIR, { recursive: true });
+  await page.screenshot({ path: path.join(SHOT_DIR, name), fullPage: false });
+}
+
+// Run the full interactive flagship multi-app user journey on a Chromium context (desktop 1280x800@1x and mobile 390x844@2x).
+async function runInteractiveJourney(browser, baseUrl, label, viewport, deviceScaleFactor, isDesktop) {
   const ctx = await browser.newContext({ viewport, deviceScaleFactor });
   const page = await ctx.newPage();
   const errors = [];
@@ -832,7 +1497,6 @@ async function runInteractiveJourney(browser, baseUrl, label, viewport, deviceSc
 
   await page.goto(`${baseUrl}/index.html`, { waitUntil: 'networkidle' });
   await page.waitForFunction(() => Boolean(window.__ALIEN_DESKTOP_HOST__), { timeout: 15000 });
-  // Wait for boot rAF lock handoff to settle:
   await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getStatus().pending_handoff === 'none', { timeout: 10000 });
 
   // 1. Boot locked (lock_state === 0), exact 1:1 DPR view qualified, no mutating test harness helpers!
@@ -852,6 +1516,7 @@ async function runInteractiveJourney(browser, baseUrl, label, viewport, deviceSc
   assert.equal(step1.locked, true);
   assert.equal(step1.frameClass, 'lock');
   assert.equal(step1.qualified, true, `${label}: canvas MUST qualify exact 1:1 device pixels`);
+  if (isDesktop) await maybeShot(page, 'desktop_locked.png');
 
   // 2. Type passphrase into real DOM input & click Unlock -> honest 2-step neutral handoff -> lock_state === 1!
   await page.fill('#unlock-passphrase', 'alien-demo-unlock');
@@ -868,36 +1533,121 @@ async function runInteractiveJourney(browser, baseUrl, label, viewport, deviceSc
   assert.equal(step2.frameClass, 'ordinary');
   assert.notEqual(step2.canvasData, step1.canvasData, `${label}: unlock must repaint canvas`);
 
-  // 3. Launch AlienFiles via real DOM button -> live window commits & changes canvas pixels!
-  await page.click('#btn-launch-files');
-  await page.waitForTimeout(100);
+  // 3. Open TCB Launcher overlay via trusted #btn-launcher, enforce exposure delay, click AlienFiles tile on canvas!
+  const box = await page.locator('#desktop-canvas').boundingBox();
+  assert.ok(box && box.width > 0 && box.height > 0);
+  const devToCss = (dx, dy) => ({ x: box.x + dx / deviceScaleFactor, y: box.y + dy / deviceScaleFactor });
+
+  await page.click('#btn-launcher');
+  await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getWindows().overlay_mode === 'launcher', { timeout: 5000 });
+  const lInfo = await page.evaluate(() => window.__ALIEN_DESKTOP_HOST__.getWindows());
+  const fTile = lInfo.launcher_tiles.find((t) => t.id === 'alien-files');
+  assert.ok(fTile, `${label}: launcher must expose AlienFiles tile`);
+  await page.waitForTimeout(450); // Root 6 exposure delay
+  const fTilePt = devToCss(fTile.x + 56, fTile.y + 56);
+  await page.mouse.click(fTilePt.x, fTilePt.y);
+  await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getWindows().windows.some((w) => w.dom === 3), { timeout: 10000 });
+  await page.waitForFunction(() => Boolean(window.__ALIEN_DESKTOP_HOST__.getWorkers()['alien-files']?.booted), { timeout: 10000 });
+  await page.waitForTimeout(120);
   const step3Canvas = await page.evaluate(() => document.getElementById('desktop-canvas').toDataURL());
   assert.notEqual(step3Canvas, step2.canvasData, `${label}: launching AlienFiles MUST change live canvas pixels`);
 
-  // 4. Live DOM pointer click on canvas + keyboard event -> kernel receives authenticated ui_host_input!
+  // 4. Launch AlienPic, AlienBrowser (with KIND-SUB dom=100), Inspector (dom=11) + Audio chime!
+  await page.click('#btn-launch-pic');
+  await page.click('#btn-launch-browser');
+  await page.click('#btn-launch-inspector');
+  await page.waitForFunction(() => {
+    const ws = window.__ALIEN_DESKTOP_HOST__.getWindows().windows;
+    return ws.some((w) => w.dom === 6) && ws.some((w) => w.dom === 5) && ws.some((w) => w.dom === 100 && w.kind === 1) && ws.some((w) => w.dom === 11);
+  }, { timeout: 10000 });
+  await page.waitForFunction(() => {
+    const wk = window.__ALIEN_DESKTOP_HOST__.getWorkers();
+    return Boolean(wk['alien-files']?.booted && wk['alien-pic']?.booted && wk['alien-browser']?.booted && wk['sec-inspector']?.booted);
+  }, { timeout: 10000 });
+  await page.click('#btn-audio-chime');
+  await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getAudioState().chimes >= 1, { timeout: 5000 });
+  await page.waitForTimeout(150);
+  if (isDesktop) await maybeShot(page, 'desktop_multiapp.png');
+  else await maybeShot(page, 'mobile_390x844.png');
+
+  // 5. Interactive Canvas Window Management: click AlienFiles to focus, drag titlebar upward -> clamped below 40 px TCB strip!
+  const beforeDrag = await page.evaluate(() => window.__ALIEN_DESKTOP_HOST__.getWindows());
+  const filesW0 = beforeDrag.windows.find((w) => w.dom === 3);
+  assert.ok(filesW0);
+  const dragStart = devToCss(filesW0.x + 80, filesW0.title_y + 14);
+  const dragEnd = devToCss(filesW0.x + 130, 8);
+  await page.mouse.move(dragStart.x, dragStart.y);
+  await page.mouse.down();
+  await page.mouse.move(dragEnd.x, dragEnd.y, { steps: 6 });
+  await page.mouse.up();
+  await page.waitForTimeout(120);
+  const afterDrag = await page.evaluate(() => window.__ALIEN_DESKTOP_HOST__.getWindows());
+  const filesW1 = afterDrag.windows.find((w) => w.sid === filesW0.sid);
+  assert.equal(afterDrag.focused_sid, filesW0.sid, `${label}: clicking/dragging AlienFiles must bring it to focus`);
+  assert.ok(filesW1.x !== filesW0.x || filesW1.y !== filesW0.y, `${label}: titlebar drag must move window`);
+  assert.ok(filesW1.title_y >= 40 && filesW1.y >= 68, `${label}: dragged window must stay strictly below 40 px TCB strip (y=${filesW1.y}, title_y=${filesW1.title_y})`);
+
+  // 6. Camera Consent overlay on canvas + Root 6 delay + real red CAM strip indicator pill!
+  await page.click('#btn-camera');
+  await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getWindows().overlay_mode === 'consent_cam', { timeout: 5000 });
+  const camOv = await page.evaluate(() => window.__ALIEN_DESKTOP_HOST__.getWindows().overlay_rect);
+  const okPt = devToCss(camOv.ok_x + 60, camOv.ok_y + 14);
+  // Early click (< 400 ms) must be rejected by Root 6 exposure delay (checked BEFORE screenshot latency):
+  await page.mouse.click(okPt.x, okPt.y);
+  const stillConsent = await page.evaluate(() => window.__ALIEN_DESKTOP_HOST__.getWindows());
+  assert.equal(stillConsent.overlay_mode, 'consent_cam', `${label}: Root 6 must block early Allow click`);
+  assert.equal(Boolean(stillConsent.cam_live), false);
+  if (isDesktop) await maybeShot(page, 'desktop_camera_consent.png');
+  // Wait past 400 ms exposure delay, then click Allow on canvas:
+  await page.waitForTimeout(450);
+  await page.mouse.click(okPt.x, okPt.y);
+  await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getStatus().cam_live === true, { timeout: 5000 });
+  await page.waitForTimeout(100);
+  const hasRedCamPill = await page.evaluate(() => {
+    const c = document.getElementById('desktop-canvas');
+    const ctx2 = c.getContext('2d');
+    const strip = ctx2.getImageData(0, 0, c.width, 40).data;
+    for (let i = 0; i < strip.length; i += 4) {
+      if (strip[i] >= 170 && strip[i + 1] <= 60 && strip[i + 2] <= 60) return true;
+    }
+    return false;
+  });
+  assert.equal(hasRedCamPill, true, `${label}: allowing Camera MUST paint red CAM indicator pill in top 40 px TCB strip`);
+
+  // 7. Close AlienBrowser window via its titlebar [X] close box on canvas!
+  const brwBefore = await page.evaluate(() => window.__ALIEN_DESKTOP_HOST__.getWindows().windows.find((w) => w.dom === 5));
+  assert.ok(brwBefore);
+  const closePt = devToCss(brwBefore.x + brwBefore.w - 16, brwBefore.title_y + 14);
+  await page.mouse.click(closePt.x, closePt.y);
+  await page.waitForFunction(() => !window.__ALIEN_DESKTOP_HOST__.getWindows().windows.some((w) => w.dom === 5), { timeout: 5000 });
+
+  // 8. Live DOM pointer click on canvas + keyboard event -> kernel receives authenticated ui_host_input!
   const beforeInputCount = await page.evaluate(() => window.__ALIEN_DESKTOP_HOST__.getStatus().input_count);
-  const box = await page.locator('#desktop-canvas').boundingBox();
-  assert.ok(box && box.width > 0 && box.height > 0);
   await page.mouse.click(box.x + Math.min(80, box.width / 2), box.y + Math.min(80, box.height / 2));
   await page.keyboard.press('KeyA');
   await page.waitForTimeout(80);
   const afterInputCount = await page.evaluate(() => window.__ALIEN_DESKTOP_HOST__.getStatus().input_count);
   assert.ok(afterInputCount >= beforeInputCount + 2, `${label}: kernel must receive authenticated ui_host_input (before=${beforeInputCount}, after=${afterInputCount})`);
 
-  // R2 Finding 4 (Neon M2): Synthetic untrusted toolbar click on #btn-lock-sak MUST be rejected & increment droppedUntrusted!
+  // R2 Finding 4 (Neon M2): Synthetic untrusted toolbar clicks MUST be rejected & increment droppedUntrusted!
   const beforeSynthSak = await page.evaluate(() => ({
     dropped: window.__ALIEN_DESKTOP_HOST__.getDroppedUntrusted(),
     locked: window.__ALIEN_DESKTOP_HOST__.getLocked(),
   }));
-  await page.evaluate(() => { document.getElementById('btn-lock-sak').click(); });
+  await page.evaluate(() => {
+    document.getElementById('btn-lock-sak').click();
+    document.getElementById('btn-launcher').click();
+  });
   const afterSynthSak = await page.evaluate(() => ({
     dropped: window.__ALIEN_DESKTOP_HOST__.getDroppedUntrusted(),
     locked: window.__ALIEN_DESKTOP_HOST__.getLocked(),
+    ov: window.__ALIEN_DESKTOP_HOST__.getWindows().overlay_mode,
   }));
-  assert.equal(afterSynthSak.dropped, beforeSynthSak.dropped + 1, `${label}: synthetic toolbar click must increment droppedUntrusted`);
+  assert.equal(afterSynthSak.dropped, beforeSynthSak.dropped + 2, `${label}: synthetic toolbar clicks must increment droppedUntrusted`);
   assert.equal(afterSynthSak.locked, false, `${label}: synthetic #btn-lock-sak click must NOT lock desktop`);
+  assert.equal(afterSynthSak.ov, 'none', `${label}: synthetic #btn-launcher click must NOT open launcher`);
 
-  // 5. Real trusted DOM SAK click (#btn-lock-sak) -> kernel completes SAK lock fence (LOCKING 3 -> LOCKED 2), canvas repaints!
+  // 9. Real trusted DOM SAK click (#btn-lock-sak) -> kernel completes SAK lock fence (3 -> 2), extinguishes CAM pill, repaints!
   await page.click('#btn-lock-sak');
   await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getStatus().lock_state === 2, { timeout: 10000 });
   const step5 = await page.evaluate(() => ({
@@ -907,11 +1657,12 @@ async function runInteractiveJourney(browser, baseUrl, label, viewport, deviceSc
     canvasData: document.getElementById('desktop-canvas').toDataURL(),
   }));
   assert.equal(step5.status.lock_state, 2, `${label}: Sol H1 SAK lock fence must reach SESSION-LOCKED (2)`);
+  assert.equal(Boolean(step5.status.cam_live), false, `${label}: SAK lock MUST extinguish red CAM indicator`);
   assert.equal(step5.locked, true);
   assert.equal(step5.frameClass, 'lock');
   assert.notEqual(step5.canvasData, step3Canvas, `${label}: SAK must repaint lock overlay`);
 
-  // 6. R2 Finding 2 (Sol H1): Re-unlock after SAK lock -> returns cleanly to SESSION-UNLOCKED (1)!
+  // 10. R2 Finding 2 (Sol H1): Re-unlock after SAK lock -> returns cleanly to SESSION-UNLOCKED (1)!
   await page.fill('#unlock-passphrase', 'alien-demo-unlock');
   await page.click('#btn-unlock');
   await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getStatus().lock_state === 1, { timeout: 10000 });
@@ -923,6 +1674,26 @@ async function runInteractiveJourney(browser, baseUrl, label, viewport, deviceSc
   assert.equal(step6.status.lock_state, 1, `${label}: Sol H1 re-unlock after SAK must reach SESSION-UNLOCKED (1)`);
   assert.equal(step6.locked, false);
   assert.equal(step6.frameClass, 'ordinary');
+
+  // 11. Fix 12 [LOW]: Window-level SAK chords while focus is on a non-canvas toolbar button!
+  await page.focus('#btn-launcher');
+  await page.keyboard.press('Control+Alt+KeyS');
+  await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getWindows().overlay_mode === 'sak_menu', { timeout: 5000 });
+  await page.focus('#btn-launcher');
+  await page.keyboard.press('Control+Alt+KeyL');
+  await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getStatus().lock_state === 2, { timeout: 10000 });
+  const step7 = await page.evaluate(() => ({
+    status: window.__ALIEN_DESKTOP_HOST__.getStatus(),
+    locked: window.__ALIEN_DESKTOP_HOST__.getLocked(),
+    wins: window.__ALIEN_DESKTOP_HOST__.getWindows(),
+  }));
+  assert.equal(step7.status.lock_state, 2, `${label}: Fix 12 window-level Ctrl+Alt+L must lock desktop`);
+  assert.equal(step7.locked, true);
+  assert.equal(step7.wins.fenced, true, `${label}: Fix 1 locked host_windows must be redacted`);
+  assert.deepEqual(step7.wins.windows, []);
+  assert.deepEqual(step7.wins.grants, []);
+  assert.equal(step7.wins.photo_granted, false);
+  assert.equal(step7.wins.overlay_mode, 'none');
 
   assert.deepEqual(errors, [], `${label}: unexpected console/CSP errors: ${errors.join('; ')}`);
   await ctx.close();
@@ -975,9 +1746,9 @@ async function testRealBrowserGate() {
       throw e;
     }
 
-    // Run full 5-step interactive user journey on BOTH desktop (1280x800, dpr=1) AND mobile (390x844, dpr=2)!
-    await runInteractiveJourney(browser, baseUrl, 'desktop-1280x800@1x', { width: 1280, height: 800 }, 1);
-    await runInteractiveJourney(browser, baseUrl, 'mobile-390x844@2x', { width: 390, height: 844 }, 2);
+    // Run full interactive flagship multi-app journey on BOTH desktop (1280x800, dpr=1) AND mobile (390x844, dpr=2)!
+    await runInteractiveJourney(browser, baseUrl, 'desktop-1280x800@1x', { width: 1280, height: 800 }, 1, true);
+    await runInteractiveJourney(browser, baseUrl, 'mobile-390x844@2x', { width: 390, height: 844 }, 2, false);
 
     // Additional browser security checks: isTrusted drop, real Web Worker CID/dup-boot/Transferable replay, resize view_epoch, iframe framed_ro.
     const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1 });
@@ -1054,21 +1825,41 @@ async function testRealBrowserGate() {
     assert.equal(afterResize.qualified, true);
     assert.deepEqual(errors, [], `unexpected browser console/CSP errors: ${errors.join('; ')}`);
 
-    // Real iframe framed_ro latch test!
-    const fpage = await ctx.newPage();
+    // Real iframe framed_ro latch + Fix 11 OPFS fence test in a fresh isolated browser context!
+    const fCtx = await browser.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1 });
+    const fpage = await fCtx.newPage();
     await fpage.goto(`${baseUrl}/framed_test.html`, { waitUntil: 'networkidle' });
     const frame = fpage.frame({ url: /index\.html/ });
     assert.ok(frame);
     await frame.waitForFunction(() => Boolean(window.__ALIEN_DESKTOP_HOST__), { timeout: 15000 });
-    const framedRes = await frame.evaluate(() => ({
-      framed: window.__ALIEN_DESKTOP_HOST__.getFramedRo(),
-      bootFramed: window.__ALIEN_DESKTOP_HOST__.getBoot().framed_ro,
-      unlockAttempt: window.__ALIEN_DESKTOP_HOST__.unlockFixture('alien-demo-unlock'),
-    }));
+    const framedRes = await frame.evaluate(async () => {
+      let opfsEntries = 0;
+      try {
+        if (navigator.storage?.getDirectory) {
+          const root = await navigator.storage.getDirectory();
+          for await (const _ of root.keys()) opfsEntries++;
+        }
+      } catch (_) {}
+      return {
+        framed: window.__ALIEN_DESKTOP_HOST__.getFramedRo(),
+        bootFramed: window.__ALIEN_DESKTOP_HOST__.getBoot().framed_ro,
+        opfsBackend: window.__ALIEN_DESKTOP_HOST__.getOpfsBackend(),
+        opfsEntries,
+        wins: window.__ALIEN_DESKTOP_HOST__.getWindows(),
+        unlockAttempt: window.__ALIEN_DESKTOP_HOST__.unlockFixture('alien-demo-unlock'),
+      };
+    });
     assert.equal(framedRes.framed, true);
     assert.equal(framedRes.bootFramed, true);
+    assert.equal(framedRes.opfsBackend, 'fenced-ro', 'Fix 11: framed boot must fence OPFS');
+    assert.equal(framedRes.opfsEntries, 0, 'Fix 11: framed boot must create zero OPFS entries');
+    assert.equal(framedRes.wins.fenced, true);
+    assert.deepEqual(framedRes.wins.windows, []);
+    assert.deepEqual(framedRes.wins.grants, []);
+    assert.equal(framedRes.wins.photo_granted, false);
     assert.equal(framedRes.unlockAttempt.ok, false);
 
+    await fCtx.close();
     await ctx.close();
     console.log('[PASS] REAL-BROWSER GATE (Headless Chromium): desktop 1280x800@1x & mobile 390x844@2x interactive journeys, exact 1:1 DPR, zero CSP errors, isTrusted, Worker CID/Transferable, resize & iframe framed_ro OK');
     return true;
@@ -1085,10 +1876,12 @@ async function main() {
   await testW1SingleSettlement();
   await testW6DecoderRetiringSlots();
   await testFramedWorkletInputTrap();
+  await testInteractiveDesktopFlows();
+  await testAdversarialAuditRegressions();
   const browserRan = await testRealBrowserGate();
   console.log(browserRan
-    ? '[PASS] desktop_e2e_test: ALL 6 Node v24 E2E groups (incl. W1 & W6) + REAL-BROWSER Chromium interactive gate OK'
-    : '[PASS-WITH-SKIPS] desktop_e2e_test: ALL 6 Node v24 E2E groups (incl. W1 & W6) OK; real-browser gate skipped');
+    ? '[PASS] desktop_e2e_test: ALL 8 Node v24 E2E groups (incl. W1, W6, Interactive Desktop & 12 Audit Regressions) + REAL-BROWSER Chromium gate OK'
+    : '[PASS-WITH-SKIPS] desktop_e2e_test: ALL 8 Node v24 E2E groups OK; real-browser gate skipped');
 }
 
 main().catch((err) => {
