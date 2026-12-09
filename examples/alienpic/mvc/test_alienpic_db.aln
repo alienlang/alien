@@ -1,6 +1,6 @@
-;;; tests/touch/test_alienpic_db.aln -- Pure AlienDB (db.store) + ADML v1 WAL (lib/db_mobile/log.aln)
+;;; examples/alienpic/mvc/test_alienpic_db.aln -- Pure AlienDB Mobile (lib/db_mobile/{log,registers,search_norm})
 ;;; end-to-end test suite for standalone AlienPic's touch.bridge.db.v1 backend.
-;;; Verifies catalog seeding, transactional likes/bookmarks/follows/comments across 10K photo IDs,
+;;; Verifies catalog seeding, HLC LWW multi-device conflict-free sync, fold-v1 BM25 search,
 ;;; fail-closed bridge validation, and torn-tail ADML v1 crash recovery.
 
 (import result :as res)
@@ -36,20 +36,26 @@
       ((res/Ok s0)
        (let* ((f2 (fx+ f1 (check "seed-24-photos" (fx= (apdb/apdbsession-photo-count s0) 24))))
               (f3 (fx+ f2 (check "fresh-wal-36b" (fx= (len (apdb/apdbsession-wal s0)) 36))))
+              ;; 6 local writes + 2 remote HLC LWW merges (one newer remote like on photo 5,
+              ;; one stale remote unlike on photo 3 that MUST lose to local newer HLC!).
               (r1 (apply-seq s0 (list "like:3:1" "like:0:0" "save:3:1" "follow:5:1"
-                                      "comment:3:Europa ice ridge!" "like:142:1")))
-              (f4 (fx+ f3 (check "apply-6-tx-ok" (res/ok-p r1)))))
+                                      "comment:3:Europa ice ridge!" "like:142:1"
+                                      "sync_remote:like:5:1:1700000099000:2"
+                                      "sync_remote:like:3:0:1700000000500:2")))
+              (f4 (fx+ f3 (check "apply-8-tx-ok" (res/ok-p r1)))))
          (match r1
-           ((res/Err e) (progn (print (cat "[FAIL] apply-6-tx: " e)) 1))
+           ((res/Err e) (progn (print (cat "[FAIL] apply-8-tx: " e)) 1))
            ((res/Ok s1)
             (let* ((wal-good (apdb/apdbsession-wal s1))
-                   (f5 (fx+ f4 (check "tx-seq-6" (fx= (apdb/apdbsession-tx-seq s1) 6))))
+                   (f5 (fx+ f4 (check "tx-seq-8" (fx= (apdb/apdbsession-tx-seq s1) 8))))
                    (f6 (fx+ f5 (check "photos-upsert-25" (fx= (apdb/apdbsession-photo-count s1) 25))))
-                   ;; Reject bad store id / bad mode / out-of-bounds id fail-closed.
+                   (f6b (fx+ f6 (check "sync-merges-2" (fx= (apdb/apdbsession-sync-count s1) 2))))
+                   ;; Fail-closed guards (bad store, bad mode, OOB id, far-future quarantined HLC).
                    (bad1 (apdb/apdb-apply-bridge-json s1 "{\"store\":\"bad store!\",\"mode\":\"aql\",\"query\":\"sync\"}"))
                    (bad2 (apdb/apdb-apply-bridge-json s1 "{\"store\":\"alienpic_main\",\"mode\":\"sql\",\"query\":\"sync\"}"))
                    (bad3 (apdb/apdb-apply-bridge-json s1 "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":\"follow:99:1\"}"))
-                   (f7 (fx+ f6 (check "fail-closed-guards" (and (res/err-p bad1) (res/err-p bad2) (res/err-p bad3)))))
+                   (bad4 (apdb/apdb-apply-bridge-json s1 "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":\"sync_remote:like:2:1:1700999999000:2\"}"))
+                   (f7 (fx+ f6b (check "fail-closed-guards" (and (res/err-p bad1) (res/err-p bad2) (res/err-p bad3) (res/err-p bad4)))))
                    ;; Torn-tail crash simulation + hex roundtrip recovery via lib/db_mobile/log.aln adml-scan!
                    (hex-ok (apdb/apdb-wal-hex s1))
                    (torn-raw (cat wal-good "TORN_TAIL_BYTES"))
@@ -60,15 +66,26 @@
                 ((res/Ok s2)
                  (let* ((js (apdb/apdb-state-json s2))
                         (phs (apdb/apdb-photos-json s2 0 5))
-                        (f9 (fx+ f8 (check "recover-tx-6" (fx= (apdb/apdbsession-tx-seq s2) 6))))
+                        (srch1 (apdb/apdb-search-json s2 "ice ridg" 5))
+                        (srch2 (apdb/apdb-search-json s2 "EUROPA" 8))
+                        (f9 (fx+ f8 (check "recover-tx-8" (fx= (apdb/apdbsession-tx-seq s2) 8))))
                         (f10 (fx+ f9 (check "recover-wal-trimmed" (equal (apdb/apdb-wal-hex s2) hex-ok))))
-                        (f11 (fx+ f10 (check "recover-likes-unlikes-saved-follows-comment"
-                                        (and (str-contains? js "\"likes\":[3,142]")
+                        ;; Photo 3 stays liked (stale remote 1700000000500 lost to local 1700000001000),
+                        ;; Photo 5 is liked via remote HLC 1700000099000!
+                        (f11 (fx+ f10 (check "recover-hlc-lww-and-comment"
+                                        (and (str-contains? js "\"likes\":[3,5,142]")
                                              (str-contains? js "\"unlikes\":[0]")
                                              (str-contains? js "\"saved\":[3]")
                                              (str-contains? js "\"follows\":[5]")
+                                             (str-contains? js "\"sync_merges\":2")
                                              (str-contains? js "Europa ice ridge!")))))
-                        (f12 (fx+ f11 (check "photos-query-nonempty" (str-contains? phs "Europa Vista #0")))))
-                   (if (fx= f12 0)
-                     (progn (print "[PASS] test_alienpic_db: AlienDB (db.store) + ADML v1 WAL + torn-tail crash recovery PASS") 0)
+                        (f12 (fx+ f11 (check "photos-query-nonempty" (str-contains? phs "Europa Vista #0"))))
+                        (f13 (fx+ f12 (check "bm25-comment-prefix-hit"
+                                        (and (str-contains? srch1 "\"ok\":true")
+                                             (str-contains? srch1 "\"id\":3")))))
+                        (f14 (fx+ f13 (check "bm25-world-casefold-hit"
+                                        (and (str-contains? srch2 "\"ok\":true")
+                                             (str-contains? srch2 "Europa Vista #0"))))))
+                   (if (fx= f14 0)
+                     (progn (print "[PASS] test_alienpic_db: AlienDB Mobile (ADML v1 + HLC LWW + BM25 + torn-tail recovery) PASS") 0)
                      1))))))))))))

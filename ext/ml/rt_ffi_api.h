@@ -527,6 +527,67 @@ RT_FFI_API int32_t alien_ml_ffi_rowwise_adagrad_step(RtFfiState *st, uint64_t we
 
 #endif /* ALIEN_ML_RT_FFI_SHAMPOO_DECLS */
 
+/* -------------------------------------------------------------------------
+ * Generic INT8 Quantized Matmul (W8A16, W8A8 static, W8A8 dynamic)
+ * ------------------------------------------------------------------------- */
+
+#define RT_FFI_QUANT_W8A16        0u
+#define RT_FFI_QUANT_W8A8_STATIC  1u
+#define RT_FFI_QUANT_W8A8_DYNAMIC 2u
+
+/* Executes C[M,N] = dequant(A[M,K] @ W[N,K]^T) + optional bias[N] on CPU or CUDA.
+ *   - mode: RT_FFI_QUANT_W8A16 (0), RT_FFI_QUANT_W8A8_STATIC (1), RT_FFI_QUANT_W8A8_DYNAMIC (2).
+ *   - w_h: signed INT8 weights [N, K] stored in a RT_FFI_U8 tensor.
+ *   - w_scale_h: per-output-channel F32 scales [N].
+ *   - a_scale_h: 0 for W8A16 and W8A8_DYNAMIC; F32 [M] (per-row) or [1] (per-tensor) for W8A8_STATIC.
+ *   - bias_h: 0 for no bias, else F32 [N].
+ *   - out_dtype: RT_FFI_F32 (0), RT_FFI_BF16 (8), or (for W8A16) RT_FFI_F16 (7).
+ * Allocates the output tensor and writes its handle to *out_h. */
+RT_FFI_API int32_t alien_ml_ffi_quant_matmul(RtFfiState *st, uint32_t mode,
+                                             uint64_t a_h, uint64_t w_h,
+                                             uint64_t w_scale_h, uint64_t a_scale_h,
+                                             uint64_t bias_h,
+                                             int64_t m, int64_t n, int64_t k,
+                                             int32_t out_dtype, uint64_t *out_h);
+
+/* -------------------------------------------------------------------------
+ * Generic NCCL AllToAll / AllToAllv on Async Comm Stream (with Local Pass-Through)
+ * ------------------------------------------------------------------------- */
+
+#define RT_FFI_PG_LOCAL (-1)
+#define RT_FFI_ALLTOALL_FLAG_ASYNC     (1u << 0) /* leave op async on comm stream; wait via nccl_comm_wait/sync */
+#define RT_FFI_ALLTOALL_FLAG_WIRE_BF16 (1u << 1) /* cast F32 to/from BF16 on the wire (CUDA NCCL only) */
+#define RT_FFI_ALLTOALL_FLAGS_MASK     (RT_FFI_ALLTOALL_FLAG_ASYNC | RT_FFI_ALLTOALL_FLAG_WIRE_BF16)
+
+/* Uniform AllToAll over process group pg_id (or single-rank pass-through when pg_id == RT_FFI_PG_LOCAL).
+ * On CUDA NCCL process groups, runs on the dedicated async comm stream with compute->comm event handoff
+ * and records comm_done[ev_slot] (ev_slot in 0..7); unless RT_FFI_ALLTOALL_FLAG_ASYNC is set, orders
+ * the compute stream after comm_done[ev_slot] before returning. Fails closed during CUDA Graph capture. */
+RT_FFI_API int32_t alien_ml_ffi_nccl_alltoall(RtFfiState *st, int32_t pg_id,
+                                              uint64_t in_h, uint64_t out_h,
+                                              int32_t ev_slot, uint32_t flags);
+
+/* Variable-size AllToAllv over process group pg_id (or single-rank pass-through when pg_id == RT_FFI_PG_LOCAL).
+ * send_splits[0..world_size-1] and recv_splits[0..world_size-1] specify element counts per peer rank.
+ * Validates exact local split totals, self-split symmetry, non-overlapping buffers, and CUDA Graph capture
+ * safety. Collective contract (as with MPI_Alltoallv / NCCL P2P): callers must guarantee pairwise cross-rank
+ * split and wire-dtype symmetry (rank i's send_splits[j] == rank j's recv_splits[i]) across all ranks in pg_id.
+ * Stream-completion polling is bounded via cuStreamQuery/cuEventQuery; host-side NCCL C ABI calls
+ * (ncclCommInitRank, ncclGroupEnd, ncclCommAbort/ncclCommDestroy) are synchronous upstream library calls
+ * that the runtime cannot bound with a host timer. */
+RT_FFI_API int32_t alien_ml_ffi_nccl_alltoallv(RtFfiState *st, int32_t pg_id,
+                                               uint64_t in_h, uint64_t out_h,
+                                               int32_t world_size,
+                                               const int64_t *send_splits,
+                                               const int64_t *recv_splits,
+                                               int32_t ev_slot, uint32_t flags);
+
+/* Enqueues a GPU stream wait on the session compute stream for comm_done[ev_slot] (no-op on CPU/local). */
+RT_FFI_API int32_t alien_ml_ffi_nccl_comm_wait(RtFfiState *st, int32_t pg_id, int32_t ev_slot);
+
+/* Drains the dedicated NCCL comm stream boundedly on the host (no-op on CPU/local). */
+RT_FFI_API int32_t alien_ml_ffi_nccl_comm_sync(RtFfiState *st, int32_t pg_id);
+
 #ifdef __cplusplus
 }
 #endif

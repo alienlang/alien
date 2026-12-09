@@ -393,7 +393,16 @@
   ;; 3. Atomic crash-safe file persistence (save/load AV1M v1)
   ;; ---------------------------------------------------------------------------
 
-  ;; Atomically save a CompactVecIndex to path via <path>.tmp + pwrite + fdatasync + checked close + sys-rename.
+  ;; Return the last index of '/' in s at or before i, or -1 if none.
+  (def- last-slash ((s str) (i i64)) -> i64
+    (cond ((fx< i 0) -1) ((fx= (at s i) 47) i) (t (last-slash s (fx- i 1)))))
+
+  ;; Return the parent directory of path ("." when path has no slash, "/" when at root).
+  (def- parent-dir ((path str)) -> str
+    (let ((p (last-slash path (fx- (len path) 1))))
+      (cond ((fx< p 0) ".") ((fx= p 0) "/") (t (sub path 0 p)))))
+
+  ;; Atomically save a CompactVecIndex to path via <path>.tmp + pwrite + fdatasync + checked close + sys-rename + dir fsync.
   (def compact-save ((ix v1m/CompactVecIndex) (path str)) -> (res/Result i64 dbt/DbErr) (!fs !try)
     (let* ((blob (v1m/compact-encode ix))
            (tmp (cat path ".tmp"))
@@ -408,7 +417,10 @@
                 (let* ((_u (unlink-quiet tmp))) (res/Err (io-err "fdatasync or close failed")))
                 (match (res/from-try (xa-try (lambda () -> bool (sys-rename tmp path))))
                   ((res/Ok ok)
-                   (if ok (res/Ok (len blob))
+                   (if ok
+                     (if (fx>= (fd-fsync-dir (parent-dir path)) 0)
+                       (res/Ok (len blob))
+                       (res/Err (io-err "directory fsync failed")))
                      (let* ((_u (unlink-quiet tmp))) (res/Err (io-err "atomic rename failed")))))
                   ((res/Err msg)
                    (let* ((_u (unlink-quiet tmp))) (res/Err (io-err (cat "rename trapped: " msg)))))))))))))

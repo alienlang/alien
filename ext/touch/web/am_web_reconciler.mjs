@@ -18,7 +18,7 @@ export function prepare(patch, committed, ledger = EMPTY_LEDGER) {
   const n = o.id ? N.get(o.id) : null, op = o.op;
   if (op > 7 && !n) bad(op);
   switch (op) {
-   case 1: if (n) bad(1); N.set(o.id, { id: o.id, kind: o.kind, parent: 0, children: [], p: {}, s: {}, b: {}, f: null, lw: null }); cr.add(o.id); break;
+   case 1: if (n || (!patch.reset && committed.nodes.has(o.id))) bad(1); N.set(o.id, { id: o.id, kind: o.kind, parent: 0, children: [], p: {}, s: {}, b: {}, f: null, lw: null }); cr.add(o.id); break;
    case 2: if (o.id && (get(o.id).parent || role(o.id))) bad(2); sh.root = o.id; st.add(0); continue;
    case 3: for (const e of o.entries) if (get(e.root).parent || e.root === sh.root) bad(3); sh.stack = o.entries; st.add(0); continue;
    case 4: case 6: case 7: {
@@ -33,7 +33,7 @@ export function prepare(patch, committed, ledger = EMPTY_LEDGER) {
     if (op !== 4) { if (o.index > p.children.length) bad(op); p.children.splice(o.index, 0, o.child); c.parent = o.parent; }
     st.add(o.parent); continue;
    }
-   case 5: if (!n || n.children.length || n.parent || role(o.id)) bad(5); N.delete(o.id); td.delete(o.id); continue;
+   case 5: if (!n || n.children.length || n.parent || role(o.id)) bad(5); N.delete(o.id); td.delete(o.id); cr.delete(o.id); continue;
    case 8: n.p[o.prop] = o.val; break;
    case 9: if (o.prop >= 108 && (n.kind !== 12 || (o.prop === 108 ? !isKindId(o.str) || (n.s[108] ?? o.str) !== o.str
     : utf8Len(o.str) > 8192 || o.str.includes("\0")))) bad(9);
@@ -152,8 +152,8 @@ export class Reconciler {
   const r = this.els.get(n.id), p = n.p, str = n.s, k = n.kind, text = str[100] ?? "", v = visual(p), el = this.mount.amHook?.(n, r) || r.el;
   const fz = p[3] ?? 224, fw = p[4] ?? 400;
   Object.assign(el.style, n.f ? { left: px(n.f[0]), top: px(n.f[1]), width: px(n.f[2]), height: px(n.f[3]) } : {}, {
-   backgroundColor: v.backgroundColor, opacity: v.opacity, color: color(p[2] ?? 255), font: fontCss(fz, fw),
-   borderRadius: px(p[5] | 0), border: p[6] ? `${px(p[6])} solid ${color(p[7] | 0)}` : "", zIndex: String(p[9] | 0),
+   backgroundColor: v.backgroundColor, opacity: v.opacity, color: v.color, font: fontCss(fz, fw),
+   borderRadius: px(p[5] | 0), border: p[6] ? `${px(p[6])} solid ${color(p[7] | 0)}` : "", zIndex: "" + (p[9] | 0),
    textAlign: ["left", "center", "right"][p[15] | 0], transformOrigin: "50% 50%",
    transform: p[23] === undefined && !p[24] && !p[25] && !p[26] ? "" : v.transform });
   if (k !== 8 && k !== 9 && k !== 4) el.style.overflow = p[12] ? "hidden" : "visible";
@@ -193,7 +193,7 @@ export class Reconciler {
    if (f) try {
     nat.inst = f.create(n.s[108], { signal: nat.scope.signal, emitEvent: (c, a1, a2, s, ev) => this.cb.native(n.id, nat, m, c, a1, a2, s, ev) });
     const i = nat.inst; r.el.appendChild(i.el); i.updateConfig(cfg); i.setFrame(w, h);
-   } catch { this.kill(r, false); }
+   } catch { this.kill(r, true); }
    return;
   }
   const nat = r.nat, cfgC = (prev?.s[109] ?? "") !== cfg;

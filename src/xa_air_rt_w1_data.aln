@@ -474,6 +474,7 @@
     (routine "rt_err_vsz" ((mx i64)) -> ()
       (attrs noreturn)
       (call-void "rt_restore_heap_regs")
+      (if (not (or (== mx 33554432) (== mx 134217724) (== mx 268435456))) (tailcall "rt_prim_oob"))
       (let* ((m1 val (call "rt_str_append2" (data "rt_d_ef_vsz1") (call "rt_b_number_to_string" (fix-word (shl mx 3)))))
              (m2 val (call "rt_str_append2" m1 (data "rt_d_ef_vsz2"))))
         (tailcall "rt_fatal_str" m2)))
