@@ -404,14 +404,23 @@
     (and (fx<= n (WAL-MAX-BYTES))
       (cond ((fx= op 1) (fx>= n 22)) ((fx= op 2) (fx= n 16)) ((fx= op 3) (fx>= n 4)) (t nil))))
 
-  ;; Only incomplete final frames recover the preceding exact commit prefix.
+  ;; True when every remaining byte from i to end is zero (preallocated or unwritten torn tail).
+  (def- all-zero-tail? ((raw str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx>= i end) t)
+      ((not (fx= (byte raw i) 0)) nil)
+      (t (all-zero-tail? raw (fx+ i 1) end))))
+
+  ;; Only incomplete final frames or trailing all-zero tails recover the preceding exact commit prefix.
   (def- replay-frames ((snap st/DbSnap) (raw str) (off i64) (last i64))
       -> (res/Result (tuple st/DbSnap i64 i64) str)
     (let ((rem (fx- (len raw) off)))
       (cond
         ((fx< rem 20) (res/Ok (vec (stamp snap last) last off)))
         ((not (fx= (bytes-u32-at raw (fx+ off 16)) (bytes-crc32c raw off 16)))
-         (res/Err "frame header CRC mismatch"))
+         (if (all-zero-tail? raw off (len raw))
+           (res/Ok (vec (stamp snap last) last off))
+           (res/Err "frame header CRC mismatch")))
         (t (let* ((n (bytes-u32-at raw off)) (op (bytes-u32-at raw (fx+ off 4))))
              (cond
                ((not (valid-length? op n)) (res/Err "invalid frame header"))
