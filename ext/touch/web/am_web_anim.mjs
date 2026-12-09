@@ -4,7 +4,7 @@
 export class AlienWebPhysics {
   constructor(wasmExports, { raf } = {}) {
     this.w = wasmExports;
-    this._raf = raf || globalThis.requestAnimationFrame || ((f) => setTimeout(() => f(Date.now()), 8));
+    this._raf = raf || (globalThis.requestAnimationFrame ? (f) => globalThis.requestAnimationFrame(f) : (f) => setTimeout(() => f(Date.now()), 8));
     this._cbs = new Map();
     this._pending = 0;
     this._scheduled = false;
