@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 131 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 137 fns, 0 structs | 1 effectful]
 -module(alien_mod).
 -export([xa_acr_p_starts_with_p/2, xa_acr_p_actor_stock_clo_p/1, xa_acr_pg_min_fns/0, xa_acr_pg_ntasks/0, xa_acr_pg_weigh_fns/3, xa_acr_pg_group_loop/5, xa_acr_pg_cap/2, xa_acr_pg_fn_groups/2, xa_acr_pg_p/1, xa_acr_verify_mod_par/2, xa_acr_audit_and_rewrite_mod/4, xa_acr_fr_fast/5, xa_acr_fr_seq/6, xa_acr_front/4, xa_acr_inline_dec_bytes_gs/0, xa_acr_inline_dec_bytes_r15/0, xa_acr_inline_poll_x64/3, xa_acr_inline_poll_a64/2, xa_acr_extract_jtbls/4, xa_acr_cfg_all_paths/8, xa_acr_verify_post_ra_cfg_norm/4, xa_acr_verify_post_ra_cfg_opts/3, xa_acr_verify_post_ra_cfg/2]).
 
@@ -2333,6 +2333,96 @@ xa_acr_cfg_known_trap_p(Lbl) ->
         false -> nil
     end.
 
+%% Scan forward from `i` while characters of `s` are lowercase hex digits (`0-9`, `a-f`).
+% local
+xa_acr_p_skip_hex(S, I, N) ->
+    case (I >= N) of
+        true -> I;
+        false ->
+            C = al_at(S, I),
+            case (((C >= 48) andalso (C =< 57)) orelse ((C >= 97) andalso (C =< 102))) of
+                true -> xa_acr_p_skip_hex(S, (I + 1), N);
+                false -> I
+            end
+    end.
+
+%% Scan forward from `i` while characters of `s` are ASCII digits (`0-9`).
+% local
+xa_acr_p_skip_digits(S, I, N) ->
+    case (I >= N) of
+        true -> I;
+        false ->
+            C = al_at(S, I),
+            case ((C >= 48) andalso (C =< 57)) of
+                true -> xa_acr_p_skip_digits(S, (I + 1), N);
+                false -> I
+            end
+    end.
+
+%% True iff `s` matches `tag` starting at byte offset `off`.
+% local
+xa_acr_p_match_at_p(S, Off, Tag) ->
+    N = al_len(S),
+    M = al_len(Tag),
+    ((Off >= 0) andalso (N >= (Off + M)) andalso (al_sub(S, Off, (Off + M)) =:= Tag)).
+
+%% True iff label string `s` is `<objpfx><tag><rest>` where `<objpfx>` is empty, `std_`, `_p<digits>_`, or
+%% `o<hex>[_<digits>]_`. Strictly anchored after the object prefix so user `xfn:`/`xclo:` labels never match.
+% local
+xa_acr_p_obj_lbl_p(S, Tag) ->
+    case (not is_list(S)) of
+        true -> nil;
+        false ->
+            N = al_len(S),
+            case al_truthy(xa_acr_p_starts_with_p(S, Tag)) of
+                true -> true;
+                false -> case (al_truthy(xa_acr_p_starts_with_p(S, "std_")) andalso al_truthy(xa_acr_p_match_at_p(S, 4, Tag))) of
+                    true -> true;
+                    false -> case ((N > 3) andalso al_truthy(xa_acr_p_starts_with_p(S, "_p"))) of
+                        true -> E = xa_acr_p_skip_digits(S, 2, N),
+                        case (E > 2) of
+                            true ->
+                                case (E < N) of
+                                    true ->
+                                        case (al_at(S, E) =:= 95) of true -> xa_acr_p_match_at_p(S, (E + 1), Tag); false -> nil end;
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end;
+                        false -> case ((N > 2) andalso (al_at(S, 0) =:= 111)) of
+                            true -> E1 = xa_acr_p_skip_hex(S, 1, N),
+                            case ((E1 > 1) andalso (E1 < N) andalso (al_at(S, E1) =:= 95)) of
+                                true ->
+                                    case xa_acr_p_match_at_p(S, (E1 + 1), Tag) of
+                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                        _ ->
+                                            begin
+                                                E2 = xa_acr_p_skip_digits(S, (E1 + 1), N),
+                                                case (E2 > (E1 + 1)) of
+                                                    true ->
+                                                        case (E2 < N) of
+                                                            true ->
+                                                                case (al_at(S, E2) =:= 95) of true -> xa_acr_p_match_at_p(S, (E2 + 1), Tag); false -> nil end;
+                                                            false -> nil
+                                                        end;
+                                                    false -> nil
+                                                end
+                                            end
+                                    end;
+                                false -> nil
+                            end;
+                            false -> nil
+                        end
+                    end
+                end
+            end
+    end.
+
+%% True iff label string `s` names a switch jump table (`xjtbl_*` or anchored XAO `<objpfx>xjtbl_*`).
+% local
+xa_acr_p_jtbl_lbl_p(S) ->
+    xa_acr_p_obj_lbl_p(S, "xjtbl_").
+
 %% Update jump-table register tracking state across one non-terminating instruction using a strict
 %% whitelist matching xa-be-x64-emit-switch-jtbl so no clobber can spoof a jump-table dispatch.
 % local
@@ -2340,7 +2430,7 @@ xa_acr_cfg_step_jtbl(Op, Ins, Jst) ->
     case (Op =:= 15) of
         true -> R = al_nth(1, Ins),
         Lbl = al_nth(2, Ins),
-        case (is_list(Lbl) andalso al_truthy(xa_acr_p_starts_with_p(Lbl, "xjtbl_"))) of
+        case al_truthy(xa_acr_p_jtbl_lbl_p(Lbl)) of
             true -> [lea, R, Lbl];
             false -> nil
         end;
@@ -2756,6 +2846,17 @@ xa_acr_cfg_lbls_has_pfx_p(Lbls, Pfx) ->
         end
     end.
 
+%% True iff any label in lbls matches `<objpfx><tag>*` (for `xjta_`/`xjtd_` jump-table target labels).
+% local
+xa_acr_cfg_lbls_has_obj_tag_p(Lbls, Tag) ->
+    case (Lbls =:= nil orelse Lbls =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_acr_p_obj_lbl_p(al_car(Lbls), Tag)) of
+            true -> true;
+            false -> xa_acr_cfg_lbls_has_obj_tag_p(al_cdr(Lbls), Tag)
+        end
+    end.
+
 %% Collect local block IDs for one switch jump table starting immediately after its jmp-r block:
 %% contiguous xjta_* trampoline blocks up through the switch's xjtd_* default block.
 % local
@@ -2764,9 +2865,9 @@ xa_acr_cfg_scan_local_jtbl(RawVec, I, Nb, Acc) ->
         true -> lists:reverse(Acc);
         false ->
             Lbls = al_nth(6, al_at(RawVec, I)),
-            case al_truthy(xa_acr_cfg_lbls_has_pfx_p(Lbls, "xjta_")) of
+            case al_truthy(xa_acr_cfg_lbls_has_obj_tag_p(Lbls, "xjta_")) of
                 true -> xa_acr_cfg_scan_local_jtbl(RawVec, al_wrap((I + 1)), Nb, al_cons(I, Acc));
-                false -> case al_truthy(xa_acr_cfg_lbls_has_pfx_p(Lbls, "xjtd_")) of
+                false -> case al_truthy(xa_acr_cfg_lbls_has_obj_tag_p(Lbls, "xjtd_")) of
                     true -> lists:reverse(al_cons(I, Acc));
                     false -> case al_truthy(xa_acr_cfg_lbls_has_pfx_p(Lbls, ".Lswdr_")) of
                         true -> xa_acr_cfg_scan_local_jtbl(RawVec, al_wrap((I + 1)), Nb, Acc);
@@ -2783,8 +2884,8 @@ xa_acr_cfg_all_jtbl_targets(RawVec, I, Nb, Acc) ->
         true -> lists:reverse(Acc);
         false ->
             Lbls = al_nth(6, al_at(RawVec, I)),
-            case (al_truthy(xa_acr_cfg_lbls_has_pfx_p(Lbls, "xjta_")) orelse
-                al_truthy(xa_acr_cfg_lbls_has_pfx_p(Lbls, "xjtd_"))) of
+            case (al_truthy(xa_acr_cfg_lbls_has_obj_tag_p(Lbls, "xjta_")) orelse
+                al_truthy(xa_acr_cfg_lbls_has_obj_tag_p(Lbls, "xjtd_"))) of
                 true -> xa_acr_cfg_all_jtbl_targets(RawVec, al_wrap((I + 1)), Nb, al_cons(I, Acc));
                 false -> xa_acr_cfg_all_jtbl_targets(RawVec, al_wrap((I + 1)), Nb, Acc)
             end
@@ -2811,10 +2912,7 @@ xa_acr_extract_jtbls(Cur, StopTail, Tgts, Acc) ->
             end,
             case ((Op =:= 47) andalso al_pairp(al_cdr(It)) andalso is_list(al_nth(1, It))) of
                 true -> xa_acr_extract_jtbls(al_cdr(Cur), StopTail, al_cons(al_nth(1, It), Tgts), Acc);
-                false -> case ((Op =:= 0) andalso
-                    al_pairp(al_cdr(It)) andalso
-                    is_list(al_nth(1, It)) andalso
-                    al_truthy(xa_acr_p_starts_with_p(al_nth(1, It), "xjtbl_"))) of
+                false -> case ((Op =:= 0) andalso al_pairp(al_cdr(It)) andalso al_truthy(xa_acr_p_jtbl_lbl_p(al_nth(1, It)))) of
                     true -> xa_acr_extract_jtbls(al_cdr(Cur), StopTail, nil, xa_sb_put(al_nth(1, It), Tgts, Acc));
                     false -> xa_acr_extract_jtbls(al_cdr(Cur), StopTail, nil, Acc)
                 end
@@ -2962,8 +3060,8 @@ xa_acr_cfg_lbls_global_p(Lbls) ->
     case (Lbls =:= nil orelse Lbls =:= []) of
         true -> nil;
         false -> case ((not al_truthy(xa_acr_cfg_local_lbl_p(al_car(Lbls)))) andalso
-            (not al_truthy(xa_acr_p_starts_with_p(al_car(Lbls), "xjta_"))) andalso
-            (not al_truthy(xa_acr_p_starts_with_p(al_car(Lbls), "xjtd_")))) of
+            (not al_truthy(xa_acr_p_obj_lbl_p(al_car(Lbls), "xjta_"))) andalso
+            (not al_truthy(xa_acr_p_obj_lbl_p(al_car(Lbls), "xjtd_")))) of
             true -> true;
             false -> xa_acr_cfg_lbls_global_p(al_cdr(Lbls))
         end
@@ -3043,8 +3141,8 @@ xa_acr_cfg_check_jtbl_covered(RawVec, I, Nb, HasIn, FnName) ->
         true -> true;
         false ->
             Lbls = al_nth(6, al_at(RawVec, I)),
-            case ((al_truthy(xa_acr_cfg_lbls_has_pfx_p(Lbls, "xjta_")) orelse
-                    al_truthy(xa_acr_cfg_lbls_has_pfx_p(Lbls, "xjtd_"))) andalso
+            case ((al_truthy(xa_acr_cfg_lbls_has_obj_tag_p(Lbls, "xjta_")) orelse
+                    al_truthy(xa_acr_cfg_lbls_has_obj_tag_p(Lbls, "xjtd_"))) andalso
                 (not al_truthy(xa_sb_has_p(I, HasIn)))) of
                 true -> error(xa_cat4("acr-cfg: unclaimed jump-table target in ", FnName, " at block ", al_str(I)));
                 false -> xa_acr_cfg_check_jtbl_covered(RawVec, al_wrap((I + 1)), Nb, HasIn, FnName)

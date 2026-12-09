@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 131 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 137 fns, 0 structs | 1 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1995,6 +1995,91 @@ def xa_acr_cfg_known_trap_p(lbl):
         else None
     )
 
+# Scan forward from `i` while characters of `s` are lowercase hex digits (`0-9`, `a-f`).
+# local
+def xa_acr_p_skip_hex(s, i, n):
+    if (i >= n):
+        return i
+    else:
+        c = al_at(s, i)
+        if (((c >= 48) and (c <= 57)) or ((c >= 97) and (c <= 102))):
+            return xa_acr_p_skip_hex(s, (i + 1), n)
+        else:
+            return i
+
+# Scan forward from `i` while characters of `s` are ASCII digits (`0-9`).
+# local
+def xa_acr_p_skip_digits(s, i, n):
+    if (i >= n):
+        return i
+    else:
+        c = al_at(s, i)
+        if ((c >= 48) and (c <= 57)):
+            return xa_acr_p_skip_digits(s, (i + 1), n)
+        else:
+            return i
+
+# True iff `s` matches `tag` starting at byte offset `off`.
+# local
+def xa_acr_p_match_at_p(s, off, tag):
+    n = al_len(s)
+    m = al_len(tag)
+    return (
+        al_bool((off >= 0)) and
+        (al_bool((n >= (off + m))) and al_equal(al_sub(s, off, (off + m)), tag))
+    )
+
+# True iff label string `s` is `<objpfx><tag><rest>` where `<objpfx>` is empty, `std_`, `_p<digits>_`, or
+# `o<hex>[_<digits>]_`. Strictly anchored after the object prefix so user `xfn:`/`xclo:` labels never match.
+# local
+def xa_acr_p_obj_lbl_p(s, tag):
+    if (not stringp(s)):
+        return None
+    else:
+        n = al_len(s)
+        if al_truthy(xa_acr_p_starts_with_p(s, tag)):
+            return True
+        elif (al_truthy(xa_acr_p_starts_with_p(s, "std_")) and al_truthy(xa_acr_p_match_at_p(s, 4, tag))):
+            return True
+        elif ((n > 3) and al_truthy(xa_acr_p_starts_with_p(s, "_p"))):
+            e = xa_acr_p_skip_digits(s, 2, n)
+            return (
+                (
+                    (xa_acr_p_match_at_p(s, (e + 1), tag) if al_num_eq(al_at(s, e), 95) else None)
+                    if (e < n)
+                    else None
+                )
+                if (e > 2)
+                else None
+            )
+        elif ((n > 2) and al_num_eq(al_at(s, 0), 111)):
+            e1 = xa_acr_p_skip_hex(s, 1, n)
+            if ((e1 > 1) and (e1 < n) and al_num_eq(al_at(s, e1), 95)):
+                return al_or(
+                    xa_acr_p_match_at_p(s, (e1 + 1), tag),
+                    lambda: (
+                        lambda e2:
+                            (
+                                (
+                                    (xa_acr_p_match_at_p(s, (e2 + 1), tag) if al_num_eq(al_at(s, e2), 95) else None)
+                                    if (e2 < n)
+                                    else None
+                                )
+                                if (e2 > (e1 + 1))
+                                else None
+                            )
+                    )(xa_acr_p_skip_digits(s, (e1 + 1), n))
+                )
+            else:
+                return None
+        else:
+            return None
+
+# True iff label string `s` names a switch jump table (`xjtbl_*` or anchored XAO `<objpfx>xjtbl_*`).
+# local
+def xa_acr_p_jtbl_lbl_p(s):
+    return xa_acr_p_obj_lbl_p(s, "xjtbl_")
+
 # Update jump-table register tracking state across one non-terminating instruction using a strict
 # whitelist matching xa-be-x64-emit-switch-jtbl so no clobber can spoof a jump-table dispatch.
 # local
@@ -2002,7 +2087,7 @@ def xa_acr_cfg_step_jtbl(op, ins, jst):
     if al_num_eq(op, 15):
         r = nth(1, ins)
         lbl = nth(2, ins)
-        if (stringp(lbl) and al_truthy(xa_acr_p_starts_with_p(lbl, "xjtbl_"))):
+        if al_truthy(xa_acr_p_jtbl_lbl_p(lbl)):
             return [sym("lea"), r, lbl]
         else:
             return None
@@ -2263,6 +2348,16 @@ def xa_acr_cfg_lbls_has_pfx_p(lbls, pfx):
     else:
         return xa_acr_cfg_lbls_has_pfx_p(tail(lbls), pfx)
 
+# True iff any label in lbls matches `<objpfx><tag>*` (for `xjta_`/`xjtd_` jump-table target labels).
+# local
+def xa_acr_cfg_lbls_has_obj_tag_p(lbls, tag):
+    if (lbls is None):
+        return None
+    elif al_truthy(xa_acr_p_obj_lbl_p(head(lbls), tag)):
+        return True
+    else:
+        return xa_acr_cfg_lbls_has_obj_tag_p(tail(lbls), tag)
+
 # Collect local block IDs for one switch jump table starting immediately after its jmp-r block:
 # contiguous xjta_* trampoline blocks up through the switch's xjtd_* default block.
 # local
@@ -2271,9 +2366,9 @@ def xa_acr_cfg_scan_local_jtbl(raw_vec, i, nb, acc):
         return reverse(acc)
     else:
         lbls = nth(6, al_at(raw_vec, i))
-        if al_truthy(xa_acr_cfg_lbls_has_pfx_p(lbls, "xjta_")):
+        if al_truthy(xa_acr_cfg_lbls_has_obj_tag_p(lbls, "xjta_")):
             return xa_acr_cfg_scan_local_jtbl(raw_vec, al_wrap((i + 1)), nb, cons(i, acc))
-        elif al_truthy(xa_acr_cfg_lbls_has_pfx_p(lbls, "xjtd_")):
+        elif al_truthy(xa_acr_cfg_lbls_has_obj_tag_p(lbls, "xjtd_")):
             return reverse(cons(i, acc))
         elif al_truthy(xa_acr_cfg_lbls_has_pfx_p(lbls, ".Lswdr_")):
             return xa_acr_cfg_scan_local_jtbl(raw_vec, al_wrap((i + 1)), nb, acc)
@@ -2287,8 +2382,8 @@ def xa_acr_cfg_all_jtbl_targets(raw_vec, i, nb, acc):
         return reverse(acc)
     else:
         lbls = nth(6, al_at(raw_vec, i))
-        if (al_truthy(xa_acr_cfg_lbls_has_pfx_p(lbls, "xjta_")) or
-            al_truthy(xa_acr_cfg_lbls_has_pfx_p(lbls, "xjtd_"))):
+        if (al_truthy(xa_acr_cfg_lbls_has_obj_tag_p(lbls, "xjta_")) or
+            al_truthy(xa_acr_cfg_lbls_has_obj_tag_p(lbls, "xjtd_"))):
             return xa_acr_cfg_all_jtbl_targets(raw_vec, al_wrap((i + 1)), nb, cons(i, acc))
         else:
             return xa_acr_cfg_all_jtbl_targets(raw_vec, al_wrap((i + 1)), nb, acc)
@@ -2311,10 +2406,7 @@ def xa_acr_extract_jtbls(cur, stop_tail, tgts, acc):
         op = (head(it) if (pairp(it) and numberp(head(it))) else -1)
         if (al_num_eq(op, 47) and pairp(tail(it)) and stringp(nth(1, it))):
             return xa_acr_extract_jtbls(tail(cur), stop_tail, cons(nth(1, it), tgts), acc)
-        elif (al_num_eq(op, 0) and
-            pairp(tail(it)) and
-            stringp(nth(1, it)) and
-            al_truthy(xa_acr_p_starts_with_p(nth(1, it), "xjtbl_"))):
+        elif (al_num_eq(op, 0) and pairp(tail(it)) and al_truthy(xa_acr_p_jtbl_lbl_p(nth(1, it)))):
             return xa_acr_extract_jtbls(tail(cur), stop_tail, None, xa_sb_put(nth(1, it), tgts, acc))
         else:
             return xa_acr_extract_jtbls(tail(cur), stop_tail, None, acc)
@@ -2414,8 +2506,8 @@ def xa_acr_cfg_lbls_global_p(lbls):
     if (lbls is None):
         return None
     elif ((not al_truthy(xa_acr_cfg_local_lbl_p(head(lbls)))) and
-        (not al_truthy(xa_acr_p_starts_with_p(head(lbls), "xjta_"))) and
-        (not al_truthy(xa_acr_p_starts_with_p(head(lbls), "xjtd_")))):
+        (not al_truthy(xa_acr_p_obj_lbl_p(head(lbls), "xjta_"))) and
+        (not al_truthy(xa_acr_p_obj_lbl_p(head(lbls), "xjtd_")))):
         return True
     else:
         return xa_acr_cfg_lbls_global_p(tail(lbls))
@@ -2485,8 +2577,8 @@ def xa_acr_cfg_check_jtbl_covered(raw_vec, i, nb, has_in, fn_name):
         return True
     else:
         lbls = nth(6, al_at(raw_vec, i))
-        if ((al_truthy(xa_acr_cfg_lbls_has_pfx_p(lbls, "xjta_")) or
-                al_truthy(xa_acr_cfg_lbls_has_pfx_p(lbls, "xjtd_"))) and
+        if ((al_truthy(xa_acr_cfg_lbls_has_obj_tag_p(lbls, "xjta_")) or
+                al_truthy(xa_acr_cfg_lbls_has_obj_tag_p(lbls, "xjtd_"))) and
             (not al_truthy(xa_sb_has_p(i, has_in)))):
             raise RuntimeError(xa_cat4("acr-cfg: unclaimed jump-table target in ", fn_name, " at block ", str(i)))
         else:
