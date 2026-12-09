@@ -753,20 +753,30 @@ function xaBeA64UseLseP(cmod) {
   }
 }
 
-/** Scan argv tail after `--` for `--a64-lse` (`'on`) / `--no-a64-lse` (`'off`), last flag wins, else `nil`. */
+/**
+ * Scan argv tail after `--` for `--a64-lse` (`'on`) / `--no-a64-lse` (`'off`), skipping value-taking object flags;
+ * last flag wins, else `nil`.
+ */
 function xaBeA64CliLseAfterDdP(argv, seenDd, mode) {
   if ((!pairp(argv))) {
     return mode;
   } else {
     const a = head(argv);
-    if ((al_truthy(seenDd) && al_equal(a, "--a64-lse"))) {
-      return xaBeA64CliLseAfterDdP(tail(argv), true, sym("on"));
-    } else if ((al_truthy(seenDd) && al_equal(a, "--no-a64-lse"))) {
-      return xaBeA64CliLseAfterDdP(tail(argv), true, sym("off"));
-    } else if (al_equal(a, "--")) {
-      return xaBeA64CliLseAfterDdP(tail(argv), true, mode);
+    const rest = tail(argv);
+    if ((!al_truthy(seenDd))) {
+      return xaBeA64CliLseAfterDdP(rest, al_equal(a, "--"), mode);
+    } else if (al_equal(a, "--a64-lse")) {
+      return xaBeA64CliLseAfterDdP(rest, true, sym("on"));
+    } else if (al_equal(a, "--no-a64-lse")) {
+      return xaBeA64CliLseAfterDdP(rest, true, sym("off"));
+    } else if (al_truthy(xaFfiCliObjValFlagP(a))) {
+      if (pairp(rest)) {
+        return xaBeA64CliLseAfterDdP(tail(rest), true, mode);
+      } else {
+        return mode;
+      }
     } else {
-      return xaBeA64CliLseAfterDdP(tail(argv), seenDd, mode);
+      return xaBeA64CliLseAfterDdP(rest, true, mode);
     }
   }
 }

@@ -405,9 +405,15 @@ xac_check_only_conflict_err(Opts) ->
                                 true -> "--check-only cannot be combined with --lib";
                                 false -> case al_truthy(maps:get("strict-c-abi", Opts, nil)) of
                                     true -> "--check-only cannot be combined with --strict-c-abi";
-                                    false -> case (not al_null(maps:get("assemble", Opts, nil))) of
-                                        true -> "--check-only cannot be combined with --assemble";
-                                        false -> nil
+                                    false -> case (not al_null(maps:get("a64-lse", Opts, nil))) of
+                                        true -> ("--check-only cannot be combined with " ++ case (maps:get("a64-lse", Opts, nil) =:= "off") of
+    true -> "--no-a64-lse";
+    false -> "--a64-lse"
+end);
+                                        false -> case (not al_null(maps:get("assemble", Opts, nil))) of
+                                            true -> "--check-only cannot be combined with --assemble";
+                                            false -> nil
+                                        end
                                     end
                                 end
                             end
@@ -1357,77 +1363,82 @@ xac_mt_conflict_err(Opts) ->
                             false -> case ((not (NcFlag =:= nil orelse NcFlag =:= [])) andalso
                                 (not (MtFlag =:= nil orelse MtFlag =:= []))) of
                                 true -> al_cons("cli", (MtFlag ++ " cannot be combined with " ++ NcFlag));
-                                false -> case ((not al_truthy(xac_elf_exe_target_p(Opts))) andalso (not al_null(maps:get("bin", Opts, nil)))) of
-                                    true -> al_cons("compile", ("--out-elf is not supported on " ++ Tgt ++ " (" ++ xac_obj_only_hint(Opts) ++ ")"));
-                                    false -> case (al_truthy(Wasm) andalso (not al_null(xac_link_mode(Opts)))) of
-                                        true -> al_cons("compile", ("--" ++ xac_link_mode(Opts) ++ " is not supported on " ++ Tgt ++ " (wasm32 has no native link step; the --out-obj <path.wasm> module is the final artifact)"));
-                                        false -> case (al_truthy(Xtgt) andalso (not al_truthy(Ios)) andalso (not al_null(maps:get("run", Opts, nil)))) of
-                                            true -> al_cons("run", ("--run is not supported on " ++ Tgt ++ " (cross-compiled artifact; run it on the target host)"));
-                                            false -> case ((not al_null(maps:get("android-api", Opts, nil))) andalso
-                                                (not al_truthy(xac_android_target_p(Opts)))) of
-                                                true -> al_cons("cli", ("--android-api is only supported on Android targets (aarch64-linux-android, x86-64-linux-android); got " ++ Tgt));
-                                                false -> case ((not al_null(maps:get("a64-lse", Opts, nil))) andalso
-                                                    (not al_truthy(xac_any_a64_target_p(Opts)))) of
-                                                    true -> al_cons("cli", (case (maps:get("a64-lse", Opts, nil) =:= "off") of
+                                false -> case ((not al_null(maps:get("assemble", Opts, nil))) andalso
+                                    (not al_truthy(xac_has_action_after_assemble(Opts))) andalso
+                                    (not (MtFlag =:= nil orelse MtFlag =:= []))) of
+                                    true -> al_cons("cli", (MtFlag ++ " cannot be combined with --assemble"));
+                                    false -> case ((not al_truthy(xac_elf_exe_target_p(Opts))) andalso (not al_null(maps:get("bin", Opts, nil)))) of
+                                        true -> al_cons("compile", ("--out-elf is not supported on " ++ Tgt ++ " (" ++ xac_obj_only_hint(Opts) ++ ")"));
+                                        false -> case (al_truthy(Wasm) andalso (not al_null(xac_link_mode(Opts)))) of
+                                            true -> al_cons("compile", ("--" ++ xac_link_mode(Opts) ++ " is not supported on " ++ Tgt ++ " (wasm32 has no native link step; the --out-obj <path.wasm> module is the final artifact)"));
+                                            false -> case (al_truthy(Xtgt) andalso (not al_truthy(Ios)) andalso (not al_null(maps:get("run", Opts, nil)))) of
+                                                true -> al_cons("run", ("--run is not supported on " ++ Tgt ++ " (cross-compiled artifact; run it on the target host)"));
+                                                false -> case ((not al_null(maps:get("android-api", Opts, nil))) andalso
+                                                    (not al_truthy(xac_android_target_p(Opts)))) of
+                                                    true -> al_cons("cli", ("--android-api is only supported on Android targets (aarch64-linux-android, x86-64-linux-android); got " ++ Tgt));
+                                                    false -> case ((not al_null(maps:get("a64-lse", Opts, nil))) andalso
+                                                        (not al_truthy(xac_any_a64_target_p(Opts)))) of
+                                                        true -> al_cons("cli", (case (maps:get("a64-lse", Opts, nil) =:= "off") of
     true -> "--no-a64-lse";
     false -> "--a64-lse"
 end ++ " is only supported on AArch64 targets; got " ++ Tgt));
-                                                    false -> case ((not al_null(maps:get("emit-modulemap", Opts, nil))) andalso
-                                                        al_null(maps:get("emit-header", Opts, nil))) of
-                                                        true -> al_cons("cli", "--emit-modulemap requires --emit-header <path>");
-                                                        false -> case (al_truthy(Ios) andalso (not al_null(maps:get("link-exe", Opts, nil)))) of
-                                                            true -> al_cons("compile", ("--link-exe is not supported on " ++ Tgt ++ " (iOS targets are library-only; use --out-obj or --link-staticlib)"));
-                                                            false -> case (al_truthy(Ios) andalso (not al_null(maps:get("run", Opts, nil)))) of
-                                                                true -> al_cons("run", ("--run is not supported on " ++ Tgt ++ " (iOS targets are library-only)"));
-                                                                false -> case (al_truthy(xac_darwin_target_p(Opts)) andalso
-                                                                    (not al_null(maps:get("run", Opts, nil))) andalso
-                                                                    (not al_truthy(xac_host_darwin_p()))) of
-                                                                    true -> al_cons("run", "--run on aarch64-apple-darwin is not supported on a non-Darwin host");
-                                                                    false -> case ((not al_null(maps:get("minos", Opts, nil))) andalso (not al_truthy(Apple))) of
-                                                                        true -> al_cons("cli", ("--minos is only supported on Apple targets (aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim); got " ++ Tgt));
-                                                                        false -> case ((not al_null(maps:get("sdk-version", Opts, nil))) andalso (not al_truthy(Apple))) of
-                                                                            true -> al_cons("cli", ("--sdk-version is only supported on Apple targets (aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim); got " ++ Tgt));
-                                                                            false -> case ((not al_null(maps:get("out-obj", Opts, nil))) andalso
-                                                                                (not al_null(maps:get("bin", Opts, nil)))) of
-                                                                                true -> al_cons("cli", "--out-obj cannot be combined with --out-elf/--bin");
-                                                                                false -> case (xac_output_mode_count(Opts) > 1) of
-                                                                                    true -> al_cons("cli", "--out-elf/--bin, --out-obj, --link-exe, --link-shared, and --link-staticlib are mutually exclusive");
-                                                                                    false -> case (al_truthy(maps:get("lib", Opts, nil)) andalso (not al_null(maps:get("bin", Opts, nil)))) of
-                                                                                        true -> al_cons("cli", "--lib cannot be combined with --out-elf (use --out-obj <path.o>, --link-shared <path>, or --link-staticlib <path>)");
-                                                                                        false -> case (al_truthy(maps:get("lib", Opts, nil)) andalso (not al_null(maps:get("link-exe", Opts, nil)))) of
-                                                                                            true -> al_cons("cli", "--lib cannot be combined with --link-exe (use --out-obj <path.o>, --link-shared <path>, or --link-staticlib <path>)");
-                                                                                            false -> case (al_truthy(maps:get("lib", Opts, nil)) andalso (not al_truthy(xac_obj_mode_p(Opts)))) of
-                                                                                                true -> al_cons("cli", "--lib requires --out-obj <path.o>, --link-shared <path>, or --link-staticlib <path>");
-                                                                                                false -> case ((not al_null(maps:get("lib-prefix", Opts, nil))) andalso
-                                                                                                    (not al_truthy(xac_effective_lib_p(Opts)))) of
-                                                                                                    true -> al_cons("cli", "--lib-prefix requires --lib (or --link-shared/--link-staticlib, or an iOS target)");
-                                                                                                    false -> case ((not al_null(maps:get("emit-header", Opts, nil))) andalso
-                                                                                                        (not al_truthy(xac_obj_mode_p(Opts)))) of
-                                                                                                        true -> al_cons("cli", "--emit-header requires --out-obj, --link-exe, --link-shared, or --link-staticlib");
-                                                                                                        false -> case (al_truthy(maps:get("strict-c-abi", Opts, nil)) andalso (not al_truthy(xac_obj_mode_p(Opts)))) of
-                                                                                                            true -> al_cons("cli", "--strict-c-abi requires --out-obj, --link-exe, --link-shared, or --link-staticlib");
-                                                                                                            false -> case (((not al_null(maps:get("link-libs-rev", Opts, nil))) orelse
-                                                                                                                    (not al_null(maps:get("link-dirs-rev", Opts, nil)))) andalso
-                                                                                                                al_null(maps:get("link-exe", Opts, nil)) andalso
-                                                                                                                al_null(maps:get("link-shared", Opts, nil))) of
-                                                                                                                true -> al_cons("cli", "--link-lib and --link-dir require --link-exe or --link-shared");
-                                                                                                                false -> case ((not al_null(maps:get("run", Opts, nil))) andalso
-                                                                                                                    ((not al_null(maps:get("out-obj", Opts, nil))) orelse
-                                                                                                                        (not al_null(maps:get("link-shared", Opts, nil))) orelse
-                                                                                                                        (not al_null(maps:get("link-staticlib", Opts, nil))) orelse
-                                                                                                                        al_truthy(maps:get("lib", Opts, nil)))) of
-                                                                                                                    true -> al_cons("cli", "--run cannot be combined with --out-obj, --lib, --link-shared, or --link-staticlib");
-                                                                                                                    false -> case (((not al_null(maps:get("xao-cache", Opts, nil))) orelse
-                                                                                                                            al_truthy(maps:get("auto-xao", Opts, nil))) andalso
-                                                                                                                        (al_truthy(xac_obj_mode_p(Opts)) orelse (not al_truthy(xac_elf_exe_target_p(Opts))))) of
-                                                                                                                        true -> al_cons("compile", "--xao-cache/--auto-xao only supports Linux ELF builds (not --out-obj, --link-*, or Apple/Android/Windows/wasm32 targets)");
-                                                                                                                        false -> case ((not al_truthy(xac_elf_exe_target_p(Opts))) andalso
-                                                                                                                            (NcFlag =:= nil orelse NcFlag =:= []) andalso
-                                                                                                                            (not al_truthy(xac_obj_mode_p(Opts))) andalso
-                                                                                                                            ((not al_null(maps:get("file", Opts, nil))) orelse
-                                                                                                                                (not al_null(maps:get("manifest", Opts, nil))))) of
-                                                                                                                            true -> al_cons("compile", ("--out-elf is not supported on " ++ Tgt ++ " (" ++ xac_obj_only_hint(Opts) ++ ")"));
-                                                                                                                            false -> nil
+                                                        false -> case ((not al_null(maps:get("emit-modulemap", Opts, nil))) andalso
+                                                            al_null(maps:get("emit-header", Opts, nil))) of
+                                                            true -> al_cons("cli", "--emit-modulemap requires --emit-header <path>");
+                                                            false -> case (al_truthy(Ios) andalso (not al_null(maps:get("link-exe", Opts, nil)))) of
+                                                                true -> al_cons("compile", ("--link-exe is not supported on " ++ Tgt ++ " (iOS targets are library-only; use --out-obj or --link-staticlib)"));
+                                                                false -> case (al_truthy(Ios) andalso (not al_null(maps:get("run", Opts, nil)))) of
+                                                                    true -> al_cons("run", ("--run is not supported on " ++ Tgt ++ " (iOS targets are library-only)"));
+                                                                    false -> case (al_truthy(xac_darwin_target_p(Opts)) andalso
+                                                                        (not al_null(maps:get("run", Opts, nil))) andalso
+                                                                        (not al_truthy(xac_host_darwin_p()))) of
+                                                                        true -> al_cons("run", "--run on aarch64-apple-darwin is not supported on a non-Darwin host");
+                                                                        false -> case ((not al_null(maps:get("minos", Opts, nil))) andalso (not al_truthy(Apple))) of
+                                                                            true -> al_cons("cli", ("--minos is only supported on Apple targets (aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim); got " ++ Tgt));
+                                                                            false -> case ((not al_null(maps:get("sdk-version", Opts, nil))) andalso (not al_truthy(Apple))) of
+                                                                                true -> al_cons("cli", ("--sdk-version is only supported on Apple targets (aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim); got " ++ Tgt));
+                                                                                false -> case ((not al_null(maps:get("out-obj", Opts, nil))) andalso
+                                                                                    (not al_null(maps:get("bin", Opts, nil)))) of
+                                                                                    true -> al_cons("cli", "--out-obj cannot be combined with --out-elf/--bin");
+                                                                                    false -> case (xac_output_mode_count(Opts) > 1) of
+                                                                                        true -> al_cons("cli", "--out-elf/--bin, --out-obj, --link-exe, --link-shared, and --link-staticlib are mutually exclusive");
+                                                                                        false -> case (al_truthy(maps:get("lib", Opts, nil)) andalso (not al_null(maps:get("bin", Opts, nil)))) of
+                                                                                            true -> al_cons("cli", "--lib cannot be combined with --out-elf (use --out-obj <path.o>, --link-shared <path>, or --link-staticlib <path>)");
+                                                                                            false -> case (al_truthy(maps:get("lib", Opts, nil)) andalso (not al_null(maps:get("link-exe", Opts, nil)))) of
+                                                                                                true -> al_cons("cli", "--lib cannot be combined with --link-exe (use --out-obj <path.o>, --link-shared <path>, or --link-staticlib <path>)");
+                                                                                                false -> case (al_truthy(maps:get("lib", Opts, nil)) andalso (not al_truthy(xac_obj_mode_p(Opts)))) of
+                                                                                                    true -> al_cons("cli", "--lib requires --out-obj <path.o>, --link-shared <path>, or --link-staticlib <path>");
+                                                                                                    false -> case ((not al_null(maps:get("lib-prefix", Opts, nil))) andalso
+                                                                                                        (not al_truthy(xac_effective_lib_p(Opts)))) of
+                                                                                                        true -> al_cons("cli", "--lib-prefix requires --lib (or --link-shared/--link-staticlib, or an iOS target)");
+                                                                                                        false -> case ((not al_null(maps:get("emit-header", Opts, nil))) andalso
+                                                                                                            (not al_truthy(xac_obj_mode_p(Opts)))) of
+                                                                                                            true -> al_cons("cli", "--emit-header requires --out-obj, --link-exe, --link-shared, or --link-staticlib");
+                                                                                                            false -> case (al_truthy(maps:get("strict-c-abi", Opts, nil)) andalso (not al_truthy(xac_obj_mode_p(Opts)))) of
+                                                                                                                true -> al_cons("cli", "--strict-c-abi requires --out-obj, --link-exe, --link-shared, or --link-staticlib");
+                                                                                                                false -> case (((not al_null(maps:get("link-libs-rev", Opts, nil))) orelse
+                                                                                                                        (not al_null(maps:get("link-dirs-rev", Opts, nil)))) andalso
+                                                                                                                    al_null(maps:get("link-exe", Opts, nil)) andalso
+                                                                                                                    al_null(maps:get("link-shared", Opts, nil))) of
+                                                                                                                    true -> al_cons("cli", "--link-lib and --link-dir require --link-exe or --link-shared");
+                                                                                                                    false -> case ((not al_null(maps:get("run", Opts, nil))) andalso
+                                                                                                                        ((not al_null(maps:get("out-obj", Opts, nil))) orelse
+                                                                                                                            (not al_null(maps:get("link-shared", Opts, nil))) orelse
+                                                                                                                            (not al_null(maps:get("link-staticlib", Opts, nil))) orelse
+                                                                                                                            al_truthy(maps:get("lib", Opts, nil)))) of
+                                                                                                                        true -> al_cons("cli", "--run cannot be combined with --out-obj, --lib, --link-shared, or --link-staticlib");
+                                                                                                                        false -> case (((not al_null(maps:get("xao-cache", Opts, nil))) orelse
+                                                                                                                                al_truthy(maps:get("auto-xao", Opts, nil))) andalso
+                                                                                                                            (al_truthy(xac_obj_mode_p(Opts)) orelse (not al_truthy(xac_elf_exe_target_p(Opts))))) of
+                                                                                                                            true -> al_cons("compile", "--xao-cache/--auto-xao only supports Linux ELF builds (not --out-obj, --link-*, or Apple/Android/Windows/wasm32 targets)");
+                                                                                                                            false -> case ((not al_truthy(xac_elf_exe_target_p(Opts))) andalso
+                                                                                                                                (NcFlag =:= nil orelse NcFlag =:= []) andalso
+                                                                                                                                (not al_truthy(xac_obj_mode_p(Opts))) andalso
+                                                                                                                                ((not al_null(maps:get("file", Opts, nil))) orelse
+                                                                                                                                    (not al_null(maps:get("manifest", Opts, nil))))) of
+                                                                                                                                true -> al_cons("compile", ("--out-elf is not supported on " ++ Tgt ++ " (" ++ xac_obj_only_hint(Opts) ++ ")"));
+                                                                                                                                false -> nil
+                                                                                                                            end
                                                                                                                         end
                                                                                                                     end
                                                                                                                 end
