@@ -1058,6 +1058,44 @@
                        (rf (lp/repair-primal-point pf xf nil)))
                   (and ok-tc (not (null rf)) (lp/primal-feasible? pf rf nil)))))))))))
 
+;; Builds one 6x6 coupled lower block-triangular equality system with full 53-bit mantissas and 2^580 spread.
+(def- fill-wide-spread-row ((a f64-vec) (r i64) (blk i64) (dc i64) (oc i64) (s0 i64) (p2 f64) (c i64))
+                           -> (values f64-vec i64 f64)
+  (let* ((s1 (fxand (fx+ (fx* s0 1103515245) 12345) 2147483647))
+         (s2 (fxand (fx+ (fx* s1 1103515245) 12345) 2147483647))
+         (m (fb64 (fxor (fxshl 1023 20) (fxand s1 1048575)) (fxor (fxshl s2 1) 1))))
+    (cond
+      ((fx>= c 6) (values a s0 (f64-vec-ref a (fx+ (fx* r 6) oc))))
+      ((fx= c dc) (fill-wide-spread-row (f64-vec-set a (fx+ (fx* r 6) c) (f64- 0.0 m)) r blk dc oc s2 p2 (fx+ c 1)))
+      ((fx= c oc) (fill-wide-spread-row (f64-vec-set a (fx+ (fx* r 6) c) (f64* m p2)) r blk dc oc s2 p2 (fx+ c 1)))
+      ((fx< c (fx* 2 blk))
+       (fill-wide-spread-row (f64-vec-set a (fx+ (fx* r 6) c) (f64- 0.0 m)) r blk dc oc s2 p2 (fx+ c 1)))
+      (t (fill-wide-spread-row a r blk dc oc s0 p2 (fx+ c 1))))))
+
+;; Populates all 6 rows of the 6x6 wide-spread (2^580) equality system into (a, b).
+(def- fill-wide-spread-mat ((a f64-vec) (b f64-vec) (r i64) (s i64) (p2 f64)) -> (values f64-vec f64-vec)
+  (if (fx>= r 6) (values a b)
+    (let* ((blk (fxshr r 1)) (p (fxshl blk 1)) (q (fx+ p 1))
+           (dc (if (fx= (fxand r 1) 0) p q)) (oc (if (fx= (fxand r 1) 0) q p)))
+      (bind ((a1 f64-vec) (s1 i64) (bv f64)) (fill-wide-spread-row a r blk dc oc s p2 0)
+        (fill-wide-spread-mat a1 (f64-vec-set b r bv) (fx+ r 1) s1 p2)))))
+
+;; Guards the 16x-scaled solve-rect rational charges: a legitimate 2^580-spread 6x6 LP must certify LpOptimal and feasible.
+(def- eq-witness-wide-spread-lp () -> bool
+  (let ((p2 (fb64 (fxshl (fx+ 1023 580) 20) 0)))
+    (bind ((a f64-vec) (b f64-vec)) (fill-wide-spread-mat (f64-vec-make 36 0.0) (f64-vec-make 6 0.0) 0 11 p2)
+      (let* ((p (require-ok (m/milp-model a b (f64-vec-make 6 1.0) (i32-vec-make 6 0)
+                              (vec-make 6 0.0) (vec-make 6 4.0) (u8-vec-make 6 0))))
+             (pf (lp/primal-feasible? p (f64-vec-make 6 1.0) nil)))
+        (and pf
+          (match (lp/lp-solve p (m/default-milp-limits))
+            ((r/Ok sr)
+             (match sr
+               ((lp/LpOptimal x obj _ _ lb _)
+                (and (lp/primal-feasible? p x nil) (not (f64> lb obj)) (not (f64> (n/abs (f64- obj 6.0)) 1e-6))))
+               (_ nil)))
+            ((r/Err _) nil)))))))
+
 ;; Dedicated entrypoint invoked under an explicit 10 s wall-clock deadline in tests/run_pkg_test.aln to kill budget-dropping mutants.
 (def main-dos-budget () -> str
   (if (and (eq-repair-mate-budget-regress)
@@ -1086,9 +1124,11 @@
         (eqg (eq-witness-composition-and-guards))
         (eqs (eq-witness-disjoint-and-obj-guards))
         (eqm (eq-repair-mate-budget-regress))
-        (n3 (eq-repair-nest3-and-large-ok)))
-    (cat (if (and (all-true? v) bm cr eqb eqc eqg eqs eqm n3)
+        (n3 (eq-repair-nest3-and-large-ok))
+        (ws (eq-witness-wide-spread-lp)))
+    (cat (if (and (all-true? v) bm cr eqb eqc eqg eqs eqm n3 ws)
            "MILP_R103_OK checks=16 ALL_TESTS_PASSED"
            "MILP_R103_FAILED")
       " " (str v) " bigm=" (str bm) " cr=" (str cr) " eqb=" (str eqb)
-      " eqc=" (str eqc) " eqg=" (str eqg) " eqs=" (str eqs) " eqm=" (str eqm) " n3=" (str n3))))
+      " eqc=" (str eqc) " eqg=" (str eqg) " eqs=" (str eqs) " eqm=" (str eqm)
+      " n3=" (str n3) " ws=" (str ws))))
