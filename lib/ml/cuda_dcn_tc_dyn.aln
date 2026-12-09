@@ -21,6 +21,7 @@
 
 (module ml.cuda_dcn_tc_dyn
   (import ml.cuda_dcn_tc_bwd :as tbwd)
+  (import ml.cuda_dcn_tc_wide :as twide)
   (export DcnTcDynCfg make-dcntcdyncfg dcntcdyncfg-p dcntcdyncfg-b dcntcdyncfg-d dcntcdyncfg-layers
           dcntcdyncfg-prec dcntcdyncfg-train dcntcdyncfg-tb dcntcdyncfg-bias-dt
           DcnTcDynKSpec make-dcntcdynkspec dcntcdynkspec-p dcntcdynkspec-name dcntcdynkspec-ptx
@@ -1360,6 +1361,20 @@
   (def- use-prep8w-p ((fast bool) (d i64)) -> bool
     (and fast (fx>= d 512)))
 
+  ;; True when forward should use the 3-stage 36 KiB static-SMEM 64x128x32 4-CTA/SM TC DCN-V2 engine.
+  (def- use-wide-fwd-p ((fast bool) (b i64) (d i64)) -> bool
+    (and fast (twide/dcn-tc-wide-eligible-p b d)))
+
+  ;; Builds a DcnTcDynKSpec for the 3-stage 36 KiB static-SMEM 64x128x32 TC forward kernel.
+  (def- wide-fwd-kspec ((dt sym) (tb bool) (bdt sym) (train bool)) -> DcnTcDynKSpec
+    (if train
+      (make-dcntcdynkspec (twide/dcn-tc-wide-fwd-train-name dt tb bdt)
+                          (twide/dcn-tc-wide-fwd-train-ptx dt tb bdt)
+                          (twide/dcn-tc-wide-block) (twide/dcn-tc-wide-smem-bytes))
+      (make-dcntcdynkspec (twide/dcn-tc-wide-fwd-name dt tb bdt)
+                          (twide/dcn-tc-wide-fwd-ptx dt tb bdt)
+                          (twide/dcn-tc-wide-block) (twide/dcn-tc-wide-smem-bytes))))
+
   ;; Wraps one kernel entry into a DcnTcDynKSpec.
   (def- kspec ((name str) (entry (list str)) (blk i64) (dyn-smem i64)) -> DcnTcDynKSpec
     (make-dcntcdynkspec name (dcn-tc-dyn-ptx-module (list entry) (fx> dyn-smem 0)) blk dyn-smem))
@@ -1369,14 +1384,18 @@
     (let* ((_c (check-cfg! "dcn-tc-dyn-kernels" c))
            (dt (dcntcdyncfg-prec c)) (bdt (dcntcdyncfg-bias-dt c)) (tb (dcntcdyncfg-tb c))
            (b (dcntcdyncfg-b c)) (d (dcntcdyncfg-d c)) (fast (dcn-tc-dyn-fast-p b d d))
+           (wide (use-wide-fwd-p fast b d))
            (train (dcntcdyncfg-train c)) (vw (bwd-prep-vec-width d)) (p8w (use-prep8w-p fast d))
            (sm (dcn-tc-dyn-smem-bytes)) (blk (dcn-tc-dyn-block))
-           (k-fwd (if fast
-                    (if train
-                      (kspec (dcn-tc-dyn-fwd-train-name dt tb bdt) (dcn-tc-dyn-fwd-train-ptx dt tb bdt) blk sm)
-                      (kspec (dcn-tc-dyn-fwd-name dt tb bdt) (dcn-tc-dyn-fwd-ptx dt tb bdt) blk sm))
-                    (kspec (dcn-tc-dyn-general-fwd-name dt tb bdt train)
-                           (dcn-tc-dyn-general-fwd-ptx dt tb bdt train) 256 0))))
+           (k-fwd (cond
+                    (wide (wide-fwd-kspec dt tb bdt train))
+                    (fast
+                     (if train
+                       (kspec (dcn-tc-dyn-fwd-train-name dt tb bdt) (dcn-tc-dyn-fwd-train-ptx dt tb bdt) blk sm)
+                       (kspec (dcn-tc-dyn-fwd-name dt tb bdt) (dcn-tc-dyn-fwd-ptx dt tb bdt) blk sm)))
+                    (t
+                     (kspec (dcn-tc-dyn-general-fwd-name dt tb bdt train)
+                            (dcn-tc-dyn-general-fwd-ptx dt tb bdt train) 256 0)))))
       (if (not train)
         (list k-fwd)
         (let* ((bwd-tb (not tb))
@@ -1410,11 +1429,13 @@
     (let* ((_c (check-cfg! "dcn-tc-dyn-kernels-params-only" c))
            (dt (dcntcdyncfg-prec c)) (bdt (dcntcdyncfg-bias-dt c)) (tb (dcntcdyncfg-tb c))
            (b (dcntcdyncfg-b c)) (d (dcntcdyncfg-d c)) (fast (dcn-tc-dyn-fast-p b d d))
+           (wide (use-wide-fwd-p fast b d))
            (sm (dcn-tc-dyn-smem-bytes)) (blk (dcn-tc-dyn-block))
-           (k-fwd (if fast
-                    (kspec (dcn-tc-dyn-fwd-name dt tb bdt) (dcn-tc-dyn-fwd-ptx dt tb bdt) blk sm)
-                    (kspec (dcn-tc-dyn-general-fwd-name dt tb bdt nil)
-                           (dcn-tc-dyn-general-fwd-ptx dt tb bdt nil) 256 0))))
+           (k-fwd (cond
+                    (wide (wide-fwd-kspec dt tb bdt nil))
+                    (fast (kspec (dcn-tc-dyn-fwd-name dt tb bdt) (dcn-tc-dyn-fwd-ptx dt tb bdt) blk sm))
+                    (t (kspec (dcn-tc-dyn-general-fwd-name dt tb bdt nil)
+                              (dcn-tc-dyn-general-fwd-ptx dt tb bdt nil) 256 0)))))
       (if (not (dcntcdyncfg-train c))
         (list k-fwd)
         (let* ((bwd-tb (not tb))
@@ -1454,18 +1475,26 @@
       (let* ((dt (dcntcdyncfg-prec c)) (dts (str dt)) (bdt (dcntcdyncfg-bias-dt c)) (bdts (str bdt))
              (b (dcntcdyncfg-b c)) (d (dcntcdyncfg-d c)) (bd (fx* b d))
              (tb (dcntcdyncfg-tb c)) (train (dcntcdyncfg-train c)) (fast (dcn-tc-dyn-fast-p b d d))
+             (wide (use-wide-fwd-p fast b d))
              (x0-ref (ref-of refs "x0"))
              (w-ref (ref-of refs (cat "w." (str i))))
              (b-ref (ref-of refs (cat "b." (str i))))
              (p1 (pe-alloc p dt bd nil)) (r-out (last-reg p1))
              (p2 (if train (pe-alloc p1 dt bd nil) p1)) (r-yb (if train (last-reg p2) -1))
-             (kname (if fast
-                      (if train (dcn-tc-dyn-fwd-train-name dt tb bdt) (dcn-tc-dyn-fwd-name dt tb bdt))
-                      (dcn-tc-dyn-general-fwd-name dt tb bdt train)))
-             (gx (if fast (dcn-tc-dyn-grid-x b d) (dcn-tc-dyn-general-grid-x d)))
-             (gy (if fast 1 (dcn-tc-dyn-general-grid-y b)))
-             (bx (if fast (dcn-tc-dyn-block) (dcn-tc-dyn-general-block)))
-             (sm (if fast (dcn-tc-dyn-smem-bytes) 0))
+             (kname (cond
+                      (wide (if train (twide/dcn-tc-wide-fwd-train-name dt tb bdt) (twide/dcn-tc-wide-fwd-name dt tb bdt)))
+                      (fast (if train (dcn-tc-dyn-fwd-train-name dt tb bdt) (dcn-tc-dyn-fwd-name dt tb bdt)))
+                      (t (dcn-tc-dyn-general-fwd-name dt tb bdt train))))
+             (gx (cond (wide (twide/dcn-tc-wide-grid-x b d))
+                       (fast (dcn-tc-dyn-grid-x b d))
+                       (t (dcn-tc-dyn-general-grid-x d))))
+             (gy (if (or wide fast) 1 (dcn-tc-dyn-general-grid-y b)))
+             (bx (cond (wide (twide/dcn-tc-wide-block))
+                       (fast (dcn-tc-dyn-block))
+                       (t (dcn-tc-dyn-general-block))))
+             (sm (cond (wide (twide/dcn-tc-wide-smem-bytes))
+                       (fast (dcn-tc-dyn-smem-bytes))
+                       (t 0)))
              (args (append (list (cat "r:" dts ":" cur-ref) (cat "r:" dts ":" w-ref)
                                  (cat "r:" bdts ":" b-ref) (cat "r:" dts ":" x0-ref)
                                  (cat "r:" dts ":" cur-ref) (cat "w:" dts ":" (rref r-out)))
