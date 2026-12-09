@@ -4408,7 +4408,8 @@ func xaXaoUnitPreludeSlice(_ uforms: Any?, _ uidStr: Any?) -> Any? {
     if xaUmacHasDefmacroP(u0) == nil {
         return [["xao-unit-pre", types, mods, nil, nil, nil, pubDefs, nil]]
     } else if xaXaoUnitHasExpMacP(u0) == nil {
-        return [["xao-unit-pre", types, mods, nil, nil, nil, pubDefs, nil]]
+        let pr = xaXaoPrivMacExtRefs(u0, typesAvl)
+        return [["xao-unit-pre", types, mods, nil, nil, pr.1, pubDefs, pr.0]]
     } else if xaXaoUnitHasImportP(u0) != nil {
         return [["xao-unit-pre", types, mods, true, nil, true, pubDefs, nil]]
     } else {

@@ -179,31 +179,65 @@
 (def- fields ((lines (list str)) (key str)) -> (list str)
   (if (null lines) nil (cons (field (car lines) key) (fields (cdr lines) key))))
 
-;; True when raw verifier stdout starts with the PASS anchor at offset 0 and carries the exact path and 45/45 meta.
-(def- verify-out-ok-p ((r (vec any)) (path str)) -> bool
+;; True when raw verifier stdout starts with the PASS anchor at offset 0 and carries the exact path and mir_fns.
+(def- verify-out-ok-p ((r (vec any)) (path str) (want-n i64)) -> bool
   (and (fx= (at r 0) 0) (s/starts-with (at r 1) "IR-VERIFY PASS (")
-       (s/contains (at r 1) (cat " air-file=" path " air_fns=0 mir_fns=45 mir_insts="))))
+       (s/contains (at r 1) (cat " air-file=" path " air_fns=0 mir_fns=" (str want-n) " mir_insts="))))
 
-;; alien-ir-verify --strict-unpriv: every AArch64 and every x86-64 emitted leaf MIR passes with zero rejections
-;; (anchored on raw stdout, never stderr-merged or trimmed output).
+;; True when raw --strict-unpriv rejection exited normally (non-zero, neither timeout 124 nor signal >= 128),
+;; printed no PASS anchor, and emitted the verifier's privileged-op rejection diagnostic.
+(def- strict-unpriv-reject-p ((r (vec any))) -> bool
+  (let* ((rc (at r 0))
+         (out (at r 1))
+         (both (cat out (at r 2))))
+    (and (fx> rc 0) (not (fx= rc 124)) (fx< rc 128) (not (s/starts-with out "IR-VERIFY PASS ("))
+         (s/contains both "IR-VERIFY FAIL (")
+         (s/contains both "forbidden privileged ISA op under --strict-unpriv:"))))
+
+;; True when every expected ISA leaf name appears as an xfn:<name> entry in `text`.
+(def- dump-has-all-isa-p ((text str) (names (list str))) -> bool
+  (cond
+    ((null names) t)
+    ((s/contains text (cat "(\"xfn:" (car names) "\"")) (dump-has-all-isa-p text (cdr names)))
+    (t nil)))
+
+;; Direct MIR verification: 45/45 unprivileged AArch64 + x86-64 --strict-unpriv, plus dual D4a ISA
+;; (x86-64-only; smp-isa.a64.airdump must not be emitted; non-strict PASS 7/7 + --strict-unpriv REJECT).
 (def- check-verify ((work str)) -> (list sym) (!fs-ro !exec !io)
   (let ((verifier "build/alien-ir-verify"))
     (if (not (sh/exec-p verifier))
       (list (report nil "alien-ir-verify --strict-unpriv" "build/alien-ir-verify not found (build it with make)"))
       (let* ((a-path (cat work "/smp-net-leaves.a64.airdump"))
              (x-path (cat work "/smp-net-leaves.x64.airdump"))
+             (i-path (cat work "/smp-isa.x64.airdump"))
+             (ia-path (cat work "/smp-isa.a64.airdump"))
+             (isa-names (list "smp_in8" "smp_in16" "smp_out8" "smp_out16" "smp_rdtsc" "smp_rdmsr" "smp_wrmsr"))
+             (has-isa (and (sh/file-p i-path) (dump-has-all-isa-p (read-file i-path) isa-names)))
              (a (sh/exec-timeout 120 nil (list verifier "--strict-unpriv" "--air-file" a-path) ""))
-             (x (sh/exec-timeout 120 nil (list verifier "--strict-unpriv" "--air-file" x-path) "")))
+             (x (sh/exec-timeout 120 nil (list verifier "--strict-unpriv" "--air-file" x-path) ""))
+             (ipass (sh/exec-timeout 120 nil (list verifier "--air-file" i-path) ""))
+             (ipass-ok (and has-isa (verify-out-ok-p ipass i-path 7)))
+             (irej (sh/exec-timeout 120 nil (list verifier "--strict-unpriv" "--air-file" i-path) "")))
         (list
-          (report (verify-out-ok-p a a-path) "AArch64 emitted MIR --strict-unpriv (45/45 leaves, anchored stdout)"
+          (report (verify-out-ok-p a a-path 45) "AArch64 emitted MIR --strict-unpriv (45/45 leaves, anchored stdout)"
                   (s/trim (cat (at a 1) (at a 2))))
-          (report (verify-out-ok-p x x-path) "x86-64 emitted MIR --strict-unpriv (45/45 leaves, anchored stdout)"
-                  (s/trim (cat (at x 1) (at x 2)))))))))
+          (report (verify-out-ok-p x x-path 45) "x86-64 emitted MIR --strict-unpriv (45/45 leaves, anchored stdout)"
+                  (s/trim (cat (at x 1) (at x 2))))
+          (report ipass-ok "D4a x86-64 ISA MIR non-strict verify (7/7, all 7 leaf names, anchored stdout)"
+                  (if has-isa (s/trim (cat (at ipass 1) (at ipass 2)))
+                    (cat "missing one or more expected leaf names in " i-path)))
+          (report (and ipass-ok (strict-unpriv-reject-p irej))
+                  "D4a x86-64 ISA MIR --strict-unpriv rejects privileged l.isa ops"
+                  (if ipass-ok (s/trim (cat (at irej 1) (at irej 2)))
+                    "gated on D4a ISA non-strict verify passing first"))
+          (report (null (sys-lstat ia-path))
+                  "D4a smp-isa is x86-64-only (smp-isa.a64.airdump not emitted)"
+                  (if (null (sys-lstat ia-path)) "absent as expected" (cat "unexpected file: " ia-path))))))))
 
-;; Artifact files of a --check-mir fixture, in tamper-case slot order 0..4.
+;; Artifact files of a --check-mir fixture, in tamper-case slot order 0..8.
 (def- gate-files () -> (list str)
   (list "/smp-net-leaves.S" "/smp-net-leaves.elf.map" "/smp-net-leaves.x64.airdump" "/smp-net-leaves.a64.airdump"
-        "/smp-net-leaves.elf"))
+        "/smp-net-leaves.elf" "/smp-isa.S" "/smp-isa.elf.map" "/smp-isa.x64.airdump" "/smp-isa.elf"))
 
 ;; Writes (or, for "", removes) one fixture file.
 (def- put-fixture ((path str) (text str)) -> nil (!fs-ro !fs)
@@ -256,18 +290,48 @@
       (sh/chmod "755" p)
       (cons p (write-fakes dir (cdr bodies) (fx+ idx 1))))))
 
-;; Fake verifiers: an exact-format control the gate must accept, then PASS lines the anchored raw-stdout check must
-;; reject (stderr only, leading space, wrong mir_fns, wrong air-file, exit 1, a preamble line, trailing junk, and
-;; no final newline).
+;; Fake verifiers: index 0 is an exact-format control (accepts 45/45 leaves + 7/7 non-strict ISA, rejects strict ISA
+;; with the verifier's privileged-op diagnostic); 1..8 defeat non-anchored PASS checks; 9 accepts --strict-unpriv on
+;; the privileged ISA dump; 10 exits 1 with generic "crash" (no privileged-op diagnostic) on strict ISA; 11 reports
+;; wrong mir_fns=6 on the non-strict ISA check.
 (def- fake-verifiers ((work str)) -> (list str) (!fs-ro !fs !exec)
   (let* ((dir (cat work "/fake-verifiers"))
          (ln "IR-VERIFY PASS (1 ms): air-file=%s air_fns=0 mir_fns=45 mir_insts=7")
+         (fail-isa "IR-VERIFY FAIL (1 ms): %s: [alien-s-x64-smp-net MIR] xfn:smp_in8@3: forbidden privileged ISA op under --strict-unpriv: 227")
+         (isa-ok (cat "elif [ \"$1\" = \"--air-file\" ]; then\n"
+                      "  case \"$2\" in *smp-isa.x64.airdump) printf 'IR-VERIFY PASS (1 ms): air-file=%s air_fns=0 mir_fns=7 mir_insts=7\\n' \"$2\" ;; *) exit 1 ;; esac\n"
+                      "else exit 1; fi"))
+         (ctl (cat "if [ \"$1\" = \"--strict-unpriv\" ]; then\n"
+                   "  case \"$3\" in *smp-isa.x64.airdump) printf '" fail-isa "\\n' \"$3\" >&2; exit 1 ;; esac\n"
+                   "  printf '" ln "\\n' \"$3\"\n"
+                   isa-ok))
+         (accept-isa-strict (cat "if [ \"$1\" = \"--strict-unpriv\" ]; then\n"
+                                 "  case \"$3\" in *smp-isa.x64.airdump) printf 'IR-VERIFY PASS (1 ms): air-file=%s air_fns=0 mir_fns=7 mir_insts=7\\n' \"$3\" ;;\n"
+                                 "  *) printf '" ln "\\n' \"$3\" ;; esac\n"
+                                 isa-ok))
+         (crash-isa-strict (cat "if [ \"$1\" = \"--strict-unpriv\" ]; then\n"
+                                "  case \"$3\" in *smp-isa.x64.airdump) printf 'crash\\n' >&2; exit 1 ;; esac\n"
+                                "  printf '" ln "\\n' \"$3\"\n"
+                                isa-ok))
+         (bad-isa-count (cat "if [ \"$1\" = \"--strict-unpriv\" ]; then\n"
+                             "  case \"$3\" in *smp-isa.x64.airdump) printf '" fail-isa "\\n' \"$3\" >&2; exit 1 ;; esac\n"
+                             "  printf '" ln "\\n' \"$3\"\n"
+                             "elif [ \"$1\" = \"--air-file\" ]; then\n"
+                             "  case \"$2\" in *smp-isa.x64.airdump) printf 'IR-VERIFY PASS (1 ms): air-file=%s air_fns=0 mir_fns=6 mir_insts=7\\n' \"$2\" ;; *) exit 1 ;; esac\n"
+                             "else exit 1; fi"))
          (arg " \"$3\"")
-         (bodies (list (cat "printf '" ln "\\n'" arg) (cat "printf '" ln "\\n'" arg " >&2")
-                       (cat "printf ' " ln "\\n'" arg) (cat "printf '" (s/replace-all ln "fns=45" "fns=44") "\\n'" arg)
+         (bodies (list ctl
+                       (cat "printf '" ln "\\n'" arg " >&2")
+                       (cat "printf ' " ln "\\n'" arg)
+                       (cat "printf '" (s/replace-all ln "fns=45" "fns=44") "\\n'" arg)
                        (cat "printf '" (s/replace-all ln "file=%s" "file=%s.x") "\\n'" arg)
-                       (cat "printf '" ln "\\n'" arg "; exit 1") (cat "printf 'note\\n" ln "\\n'" arg)
-                       (cat "printf '" ln " extra\\n'" arg) (cat "printf '" ln "'" arg))))
+                       (cat "printf '" ln "\\n'" arg "; exit 1")
+                       (cat "printf 'note\\n" ln "\\n'" arg)
+                       (cat "printf '" ln " extra\\n'" arg)
+                       (cat "printf '" ln "'" arg)
+                       accept-isa-strict
+                       crash-isa-strict
+                       bad-isa-count)))
     (sh/mkdir-p dir)
     (write-fakes dir bodies 0)))
 
@@ -306,16 +370,21 @@
             (tcase b 1 (s/replace-all m (cat epoch init) (cat (sub init 0 (fx- (len init) 1)) epoch "\n")) mp)
             (tcase b 1 (cat m ack "\n") mp) (tcase b 1 (s/replace-all m ack "tlb_ack 99999999") mp)
             (tcase b 1 (s/replace-all m init (cat "\nobj_init " (str (fx+ init-n 4)) "\n")) "wrapper export parity")
-            (vcase b (nth 0 fakes) "PASS"))
-      (fake-cases b (cdr fakes)))))
+            (vcase b (nth 0 fakes) "PASS")
+            (vcase b (nth 9 fakes) "D4a ISA MIR --strict-unpriv did not report privileged-op rejection")
+            (vcase b (nth 10 fakes) "D4a ISA MIR --strict-unpriv did not report privileged-op rejection")
+            (vcase b (nth 11 fakes) "D4a ISA x86-64 MIR did not pass 7/7"))
+      (fake-cases b (list (nth 1 fakes) (nth 2 fakes) (nth 3 fakes) (nth 4 fakes) (nth 5 fakes) (nth 6 fakes)
+                          (nth 7 fakes) (nth 8 fakes))))))
 
 ;; One rejected-verifier case per remaining fake verifier.
 (def- fake-cases ((b (list str)) (fakes (list str))) -> (list (list str))
   (if (null fakes) nil (cons (vcase b (car fakes) "MIR --strict-unpriv did not pass 45/45") (fake-cases b (cdr fakes)))))
 
-;; Wrapper and blob tamper cases over the real gate inputs b = (wrapper map x64 a64 elf).
+;; Wrapper, blob and D4a ISA tamper cases over b = (w m x a elf iw im ix ielf).
 (def- mir-wrapper-cases ((b (list str))) -> (list (list str))
-  (let* ((w (nth 0 b)) (m (nth 1 b)) (elf (nth 4 b)) (wp "wrapper export parity")
+  (let* ((w (nth 0 b)) (m (nth 1 b)) (elf (nth 4 b)) (iw (nth 5 b)) (im (nth 6 b)) (ix (nth 7 b)) (ielf (nth 8 b))
+         (wp "wrapper export parity")
          (st-ack (cat "\n.globl tlb_ack\n.set tlb_ack, smp_net_leaves+" (map-off m "tlb_ack") "\n"))
          (st-crs (cat "\n.globl cap_revoke_slot\n.set cap_revoke_slot, smp_net_leaves+" (map-off m "cap_revoke_slot") "\n"))
          (set-init (cat ".set obj_init, smp_net_leaves+" (map-off m "obj_init") "\n"))
@@ -334,18 +403,31 @@
           (tcase b 0 (s/replace-all w inc (if (equal inc "\",192,") "\",176," "\",192,")) wp)
           (tcase b 0 "" "missing assembler wrapper")
           (tcase b 4 (sub elf 0 1024) "missing blob or bad .incbin span")
-          (tcase b 4 "" "missing blob or bad .incbin span"))))
+          (tcase b 4 "" "missing blob or bad .incbin span")
+          ;; D4a ISA dump, map, wrapper and blob tamper cases
+          (tcase b 7 (s/replace-all ix "(\"xfn:smp_in8\" " "(\"xfn:smp_in9\" ") "D4a ISA MIR dump")
+          (tcase b 7 (drop-entry ix "(\"xfn:smp_out8\" " "(\"xfn:") "D4a ISA MIR dump")
+          (tcase b 7 "" "D4a ISA MIR dump")
+          (tcase b 6 "" "leaf map parity")
+          (tcase b 6 (s/replace-all im "smp_rdtsc " "smp_rdtsc 0") "leaf map parity")
+          (tcase b 5 (s/replace-all iw ".set smp_rdtsc, smp_isa+" ".set smp_rdtsc, smp_isa+9999") wp)
+          (tcase b 5 (cat iw ".globl rogue_isa\n.set rogue_isa, smp_isa+0\n") wp)
+          (tcase b 5 "" "missing assembler wrapper")
+          (tcase b 8 (sub ielf 0 64) "missing blob or bad .incbin span")
+          (tcase b 8 "" "missing blob or bad .incbin span"))))
 
 ;; First case the gate handled wrongly (accepted a tampered set, rejected for another reason, or refused the
 ;; control), or "" when all behave.
 (def- run-mir-neg ((work str) (base (list str)) (cases (list (list str))) (idx i64)) -> str (!fs-ro !fs !exec)
   (if (null cases) ""
     (let* ((c (car cases))
-           (want (nth 6 c))
-           (noop (and (equal (nth 5 c) "") (not (equal want "PASS")) (equal (patch-nth c 5 "" 0) (append base (list "" want)))))
-           (r (if noop (vec 0 "" "tamper case is a no-op (fixture precondition violated)") (run-gate (mir-case work idx c) (nth 5 c))))
+           (ver (nth 9 c))
+           (want (nth 10 c))
+           (noop (and (equal ver "") (not (equal want "PASS")) (equal (patch-nth c 9 "" 0) (append base (list "" want)))))
+           (r (if noop (vec 0 "" "tamper case is a no-op (fixture precondition violated)") (run-gate (mir-case work idx c) ver)))
            (ok (if (equal want "PASS")
-                 (and (fx= (at r 0) 0) (s/contains (at r 1) "MIR-GATE PASS x64=45/45 a64=45/45 exports=21/21 parity=ok"))
+                 (and (fx= (at r 0) 0)
+                      (s/contains (at r 1) "MIR-GATE PASS x64=45/45 a64=45/45 isa=7/7 exports=28/28 parity=ok"))
                  (and (fx= (at r 0) 1) (s/contains (at r 2) "FAIL: MIR gate: ") (s/contains (at r 2) want)
                       (not (s/contains (at r 1) "MIR-GATE PASS"))))))
       (if ok (run-mir-neg work base (cdr cases) (fx+ idx 1))
@@ -355,19 +437,28 @@
 (def- read-all ((work str) (names (list str))) -> (list str) !fs-ro
   (if (null names) nil (cons (read-file (cat work (car names))) (read-all work (cdr names)))))
 
-;; The build's MIR gate passed (45/45 on both targets, 21/21 exports bound to the leaf map) and handles every
-;; tampered dump, map, wrapper, blob and verifier set (including fake verifiers defeating a non-anchored check).
+;; The build's MIR gate passed (45/45 on both targets, 7/7 D4a ISA dual gate, 28/28 exports) and handles every
+;; tampered dump, map, wrapper, blob and verifier set (including fake verifiers and unexpected A64 ISA dump).
 (def- check-mir-gate ((work str) (build-out str)) -> sym (!fs-ro !fs !exec !io)
   (let* ((base (read-all work (gate-files)))
          (pass (line-with build-out "MIR-GATE PASS"))
-         (ctl (run-gate (mir-case work 999 base) ""))
+         (ctl-dir (mir-case work 999 base))
+         (ctl (run-gate ctl-dir ""))
          (cases (append (mir-dump-cases base (fake-verifiers work)) (mir-wrapper-cases base)))
          (n (length cases))
-         (why (if (and (fx= (at ctl 0) 0) (s/contains (at ctl 1) "MIR-GATE PASS")) (run-mir-neg work base cases 0)
-                (cat "unmodified copy rejected: " (at ctl 2)))))
+         (why0 (if (and (fx= (at ctl 0) 0) (s/contains (at ctl 1) "MIR-GATE PASS")) (run-mir-neg work base cases 0)
+                 (cat "unmodified copy rejected: " (at ctl 2))))
+         (bad-a64 (cat ctl-dir "/smp-isa.a64.airdump"))
+         (_ (write-file bad-a64 "(xa-air-a64-mir-dump \"bad\" nil nil ())\n"))
+         (ra (run-gate ctl-dir ""))
+         (_ (sys-unlink bad-a64))
+         (why (cond ((fx> (len why0) 0) why0)
+                    ((and (fx= (at ra 0) 1) (s/contains (at ra 2) "unexpected smp-isa.a64.airdump")) "")
+                    (t (cat "unexpected smp-isa.a64.airdump not rejected: " (str ra))))))
     (report
-      (and (equal pass "MIR-GATE PASS x64=45/45 a64=45/45 exports=21/21 parity=ok") (fx= (len why) 0) (fx>= n 40))
-      (cat "build MIR gate (45/45 x64 + 45/45 A64 --strict-unpriv anchored stdout, map-bound .globl export parity, "
+      (and (equal pass "MIR-GATE PASS x64=45/45 a64=45/45 isa=7/7 exports=28/28 parity=ok")
+           (fx= (len why) 0) (fx>= n 50))
+      (cat "build MIR gate (45/45 x64+A64 --strict-unpriv, 7/7 D4a ISA dual gate, "
            (str n) " tamper/verifier cases)")
       (cond
         ((fx= (len why) 0) (cat pass ", " (str n) "/" (str n) " tampered or fake-verifier sets handled"))
@@ -677,19 +768,32 @@
       (if (and (fx= (at r 0) 77) (s/contains (at r 2) "[SKIP] kvm_smp_net:")) (rc77-loop (cdr cases) (fx+ idx 1))
         (cat "case " (str idx) " " (str (cdr (car cases))) ": rc=" (str (at r 0)) " err=" (s/trim (at r 2)))))))
 
-;; EXIT_NO_KVM (77): a missing KVM device, or one that is not a KVM device, exits 77 in every mode, after the
-;; kernel and script were validated.
-(def- check-no-kvm-77 ((work str)) -> sym (!fs-ro !exec !io)
+;; EXIT_NO_KVM (77): a missing, non-KVM (/dev/null), directory, or FIFO KVM device exits 77 in every mode,
+;; after the kernel and script were validated.
+(def- check-no-kvm-77 ((work str)) -> (list sym) (!fs-ro !fs !exec !io)
   (let* ((v (cat work "/kvm_smp_net")) (k (cat work "/smpnet-aos.elf")) (nk "/nonexistent/w20-no-kvm")
+         (kfifo (cat work "/no-kvm-fifo"))
+         (mk (sh/which "mkfifo"))
+         (_ (if (sys-lstat kfifo) (sys-unlink kfifo)))
+         (made (and mk (fx= (at (sh/exec-timeout 10 nil (list mk kfifo) "") 0) 0)))
          (base (list v "--kernel" k "--script-text" "halt\n"))
-         (cases (list (append base (list "--kvm-dev" nk)) (append base (list "--kvm-dev" "/dev/null"))
-                      (append base (list "--kvm-dev" nk "--cpus" "4" "--nosmap" "--noumip"))
-                      (list v "--kvm-dev" nk "--kernel" k "--net-test" "--script-text" "net\nhalt\n")
-                      (list v "--kvm-dev" nk "--kernel" k "--bench-net" "10" "--script-text" "net\nhalt\n")
-                      (list v "--kvm-dev" "/dev/null" "--kernel" (cat work "/smpnet-c.elf") "--script-text" "smp\n")))
+         (cases (append
+                  (list (append base (list "--kvm-dev" nk))
+                        (append base (list "--kvm-dev" "/dev/null"))
+                        (append base (list "--kvm-dev" work))
+                        (append base (list "--kvm-dev" nk "--cpus" "4" "--nosmap" "--noumip"))
+                        (list v "--kvm-dev" nk "--kernel" k "--net-test" "--script-text" "net\nhalt\n")
+                        (list v "--kvm-dev" nk "--kernel" k "--bench-net" "10" "--script-text" "net\nhalt\n")
+                        (list v "--kvm-dev" "/dev/null" "--kernel" (cat work "/smpnet-c.elf") "--script-text" "smp\n"))
+                  (if made (list (append base (list "--kvm-dev" kfifo))) nil)))
          (why (rc77-loop cases 0)))
-    (report (fx= (len why) 0) "kvm_smp_net EXIT_NO_KVM (77) propagation (missing or non-KVM device)"
-            (if (fx= (len why) 0) (cat (str (length cases)) "/" (str (length cases)) " unavailable-KVM runs exit 77") why))))
+    (if made (sys-unlink kfifo))
+    (append
+      (if made nil (list (skip "kvm_smp_net FIFO --kvm-dev EXIT_NO_KVM(77)" "mkfifo not found")))
+      (list (report (fx= (len why) 0) "kvm_smp_net EXIT_NO_KVM (77) propagation (missing, /dev/null, dir, FIFO)"
+                    (if (fx= (len why) 0)
+                      (cat (str (length cases)) "/" (str (length cases)) " unavailable-KVM runs exit 77")
+                      why))))))
 
 ;; Script inputs are snapshotted regular files: a FIFO (O_NONBLOCK, no hang), a directory and a missing file exit 1
 ;; before any KVM device is opened.
@@ -1169,7 +1273,7 @@
          (va (check-vmm-args work))
          (nk (check-no-kvm-77 work))
          (si (check-script-inputs work)))
-    (append v (list mg sc ts vu lr ls) ve (list va nk) si)))
+    (append v (list mg sc ts vu lr ls) ve (list va) nk si)))
 
 ;; Builds into work and runs every check, returning #(statuses kvm-statuses).
 (def- run-suite ((work str) (require-kvm bool)) -> (vec any) (!fs-ro !fs !exec !io)

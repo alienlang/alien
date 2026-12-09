@@ -538,7 +538,7 @@ def xal_xme_load_fstats(entries: list[Any], secret: str, idx: int, paths_rev: Xa
 
 # Compute the per-unit prelude slice cache path (`xpu_<sha256>.xpu`), mixing unit index only when `defmacro` may appear.
 def xal_upre_path(cache_dir: str, comp_key: str, idx: int, src_sha: str, may_mac: bool) -> str:
-    parts = ([comp_key, "xpu2", str(idx), src_sha] if al_truthy(may_mac) else [comp_key, "xpu2", src_sha])
+    parts = ([comp_key, "xpu3", str(idx), src_sha] if al_truthy(may_mac) else [comp_key, "xpu3", src_sha])
     return xal_path_join(cache_dir, ("xpu_" + xal_sha256_multi_hex(parts) + ".xpu"))
 
 # Validate and parse one cached `(xao-unit-pre types mods has-exp self-items need-full pub-defs ext-refs)` record.
@@ -794,7 +794,7 @@ def xal_upre_load_merge(entries, secret, tmap, mseen, mods_rev, macseen, items_r
             if al_num_eq(al_len(tmap), 0)
             else xal_upre_types_list(xal_sort_str_list(map_keys(tmap)), tmap, None)
         )
-        hit_pub = (xal_upre_refs_hit_pub_p(map_keys(ext_set), pub_set) if al_truthy(has_exp) else None)
+        hit_pub = xal_upre_refs_hit_pub_p(map_keys(ext_set), pub_set)
         if (al_truthy(need_full) or al_truthy(hit_pub)):
             return (sym("full"), "", None)
         elif (not al_truthy(has_exp)):

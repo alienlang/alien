@@ -121,7 +121,10 @@ Compile-time trait declarations, concrete implementations, and bounded generic f
   (if (fx> (cmp x y) 0) x y))
 ```
 
-Numeric type annotations: `i64` (alias `fixnum`) admits only 61-bit fixnums, `int` admits every exact integer including arbitrary-precision BigInts, and `num` (alias `number`) admits any number including `f64`. Every `i64` is an `int`, so widening is free; narrowing is not, and an integer literal outside the signed 64-bit range only ever infers `int`. Use [`fixnump`](#predicates--equality) to narrow an `int` or `num` to `i64`. An explicit user `(type Num i64)`, `(struct Num ...)`, `(data Num ...)` or `(trait (Num a) ...)` shadows the builtin name cleanly, while `num` and `number` stay rejected as trait or generic type parameter names. See [Language Guide: Exact Numeric Types](language-guide.md#exact-numeric-types-int-num).
+Numeric type annotations (see [Language Guide: Exact Numeric Types](language-guide.md#exact-numeric-types-int-num)):
+- `i64` (alias `fixnum`) admits 61-bit fixnums, `int` admits any exact integer (including BigInts), and `num` (alias `number`) admits any number including `f64`.
+- Widening `i64 -> int` is free; narrowing requires [`fixnump`](#predicates--equality), and integer literals outside signed 64-bit infer `int`.
+- User `(type Num i64)`, `(struct Num ...)`, `(data Num ...)`, or `(trait (Num a) ...)` shadow `num`/`number` cleanly, while `num`/`number` remain disallowed as trait or generic type parameter names.
 
 ---
 
@@ -167,7 +170,7 @@ Three type-position forms that carry a value-level obligation rather than only a
 
 ## Declaration Forms: Record and Type Patterns & Optional Binding Forms
 
-Wave-T18 Pillar A pattern heads and binding builtins (see [Language Guide: Record and Type Patterns](language-guide.md#record-and-type-patterns), [Exhaustive Typed `match`](language-guide.md#exhaustive-typed-match) and [`if-some`, `when-some`, `if-match`, `when-match`](language-guide.md#if-some-when-some-if-match-when-match)).
+Record/type pattern heads and optional binding builtins (see [Language Guide: Record and Type Patterns](language-guide.md#record-and-type-patterns), [Exhaustive Typed `match`](language-guide.md#exhaustive-typed-match), and [`if-some`, `when-some`, `if-match`, `when-match`](language-guide.md#if-some-when-some-if-match-when-match)).
 
 - **Record pattern:**
   - **Signature:** `(record (:k p) (:k) (:k :opt p) (:k :opt x dflt) [&open])`
@@ -418,7 +421,9 @@ Integers use tagged 61-bit fixnums on the fast path and automatically promote to
 
 ### Predicates & Equality
 
-Unshadowed predicates (`null`, `not`, `pairp`, `symbolp`, `stringp`, `numberp`, `integerp`, `fixnump`, `functionp`, plus `vecp`, `pvecp`, `mapp`, `slicep`, [`pidp`](#os-thread-actors--distributed-tcp-nodes), `f64p`, `futurep`, `strbufp`, packed vector predicates, and compiler-generated `<struct>-p`/`<data>-p`) drive **flow-sensitive type narrowing** on nullable `(? T)`, closed unions `(or T1 T2 ...)`, and `any` variables across `if`, `cond`, `and`, and `or` branches (see [Language Guide: Nullable Types (`(? T)`) & Flow-Sensitive Narrowing](language-guide.md#nullable-types--t--flow-sensitive-narrowing) and [Closed Unions (`or`)](language-guide.md#closed-unions-or)). `pidp` tests actor handles (`pid` and `(pid M)`).
+Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)`, closed unions `(or T1 T2 ...)`, and `any` variables across `if`, `cond`, `and`, and `or` branches (see [Nullable Types & Flow Narrowing](language-guide.md#nullable-types--t--flow-sensitive-narrowing) and [Closed Unions](language-guide.md#closed-unions-or)):
+- Core predicates: `null`, `not`, `pairp`, `symbolp`, `stringp`, `numberp`, `integerp`, `fixnump`, `functionp`, `f64p`
+- Container & handle predicates: `vecp`, `pvecp`, `mapp`, `slicep`, [`pidp`](#os-thread-actors--distributed-tcp-nodes) (tests `pid` and `(pid M)`), `futurep`, `strbufp`, packed vector predicates, and `<struct>-p`/`<data>-p`
 
 - **[`null`](../src/xa_air_rt_core.aln#L990):**
   - **Signature:** `(null x)`
@@ -528,7 +533,7 @@ Unshadowed predicates (`null`, `not`, `pairp`, `symbolp`, `stringp`, `numberp`, 
 - **[`xa-try`](../src/xa_comp_mod_tramp.aln#L1496):**
   - **Signature:** `(xa-try thunk)`
   - **Cap:** `!try`
-  - **Description:** Invoke 0-arg closure `thunk`, returning `#(ok val)` on success or `#(err msg)` on `LispError`. `val` reads back as `any`, so a thunk whose result owes an obligation (a function taking a refined newtype, or one trusting a pure callback) is a static error, as it is at any `any` parameter. **Nestable** on both compiled targets (x86-64 and AArch64) and in `alien-eval`, isolating `catch-return` barriers, `with-arena` frames, and `xa-jit-call` arenas while preserving actor selective-receive stashes (`recv-match`) across unwinds. Independent of `!jit`; **disallowed** inside `xa-jit-sandbox*` (`"xa-try is not available inside a sandbox"`).
+  - **Description:** Invoke 0-arg closure `thunk`, returning `#(ok val)` on success or `#(err msg)` on `LispError` (`val` types as `any`, so thunks returning values with effect/refinement obligations are rejected). **Nestable** across x86-64, AArch64, and `alien-eval` (isolating `catch-return`, `with-arena`, and `xa-jit-call` arenas while preserving `recv-match` stashes). Independent of `!jit`; disallowed inside `xa-jit-sandbox*` (`"xa-try is not available inside a sandbox"`).
 
 ---
 
@@ -538,7 +543,9 @@ Unshadowed predicates (`null`, `not`, `pairp`, `symbolp`, `stringp`, `numberp`, 
 
 Use `len`, `at`, and `put` from [Section 1](#1-1-token-type-directed-polymorphic-operations) (or the explicit `vec-len`, `vec-ref`, `vec-set`, and `vec-get-or` builtins below) for flat vector and fixed-arity tuple length, indexed reads (including negative indices), and functional/FBIP updates.
 
-- **Length-indexed vectors (`(vec T N)`)**: A flat vector annotation may record an element count, as in `(def dot ((a (vec f64 4)) (b (vec f64 4))) -> f64 ...)`, either as a literal or as a length variable declared by a generic header, as in `(def (dot N) ((a (vec f64 N)) (b (vec f64 N))) -> f64 ...)`. The length is an annotation only (the runtime value is an ordinary flat `vec`), it is checked once in the function's entry block, after which `-O2` uses the proven length to drop bounds checks on constant indices below it and on loop indices proven inside `[0, len)` (also across parameters sharing one length variable, and in `def-` loop helpers whose callers prove the relation), and parameters sharing one length variable are checked for equal length at entry (see [Language Guide: Length-Indexed Vectors](language-guide.md#length-indexed-vectors-vec-t-n) and [Polymorphic Length-Indexed Vectors](language-guide.md#polymorphic-length-parameters-f64-vec-n)).
+- **Length-indexed vectors (`(vec T N)`)**:
+  - Records a literal or generic element count on a flat vector annotation (`(vec f64 4)` or `(def (dot N) ((a (vec f64 N)) (b (vec f64 N))) -> f64 ...)`).
+  - Checked once at function entry (including equal-length checks across parameters sharing `N`); `-O2` elides constant and proven in-range loop bounds checks, including across `def-` helpers (see [Length-Indexed Vectors](language-guide.md#length-indexed-vectors-vec-t-n) and [Polymorphic Length Parameters](language-guide.md#polymorphic-length-parameters-f64-vec-n)).
 - **Fixed-arity heterogeneous tuples (`(tuple T1 T2 ...)`)**: Erased at runtime to a flat `vec` guarded by `tup:N` (`vecp` + `vec-len == N`). `(vec ...)` and `#(...)` check positional element types and exact arity; constant-index reads/writes (`vec-ref`, `at`, `vec-get-or`, `vec-set`, `put`, including negative indices) infer the exact slot type `Tk` and reject out-of-bounds indices at compile time (see [Language Guide: Fixed-Arity Heterogeneous Tuples](language-guide.md#fixed-arity-heterogeneous-tuples-tuple)).
 
 - **[`#(...)`](../src/xa_air_lower_expr.aln#L42):**
@@ -621,7 +628,7 @@ Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-
 - **[`map-fold`](../src/xa_air_rt_w1_data_hamt_b.aln#L2257):**
   - **Signature:** `(map-fold fn init m)`
   - **Cap:** `pure` (or `fn`'s effects)
-  - **Description:** Unordered zero-allocation HAMT traversal: calls `(fn acc k v)` on every entry of `m` starting from `init` without allocating or sorting a key list (1 fuel/slot in sandbox). The result joins `init` with `fn`'s result: an unknown side keeps the other side's effect obligation (a function taking a refined newtype stays one), and disagreeing sides form a two-sided union that a predicate narrows member by member. Traversal order varies per process run (and across native/`alien-eval`/`alien-air-eval`) and must not be relied on (use [`map-keys`](language-guide.md#canonical-map-keys-order) when deterministic order is needed); `alien-lean` and `alien-verify` fail closed on it.
+  - **Description:** Unordered zero-allocation HAMT traversal calling `(fn acc k v)` from `init` (1 fuel/slot in sandbox; joins `init` and `fn` result types while preserving effect/newtype obligations). Traversal order is process-dependent (use [`map-keys`](language-guide.md#canonical-map-keys-order) for deterministic order); `alien-lean` and `alien-verify` fail closed on it.
 - **[`map-from-pairs`](../src/xa_air_rt_w1_data_hamt_b.aln#L2103):**
   - **Signature:** `(map-from-pairs ps)`
   - **Cap:** `pure`
@@ -679,7 +686,8 @@ Together with the 6 `pvec-*` operations above, these **6** embedded public stdli
 - **[`vec-get-or`](../src/xa_stdlib_embed.aln#L1201):**
   - **Signature:** `(vec-get-or v i default)`
   - **Cap:** `pure`
-  - **Polymorphic Type & Semantics:** `(vec a) i64 a -> a` (and on `(tuple T1 ... TN)` with constant `i`: `Ti` when in bounds, or `default`'s type when out of bounds). Safe flat-vector lookup supporting negative indices (`-1` = last) and arbitrary-precision BigInt indices; returns `default` when out of bounds (preserving present `nil` elements). Raises `vec-get-or: expected vec` or `vec-get-or: expected integer index` on invalid types. **Uniqueness**: borrows `!vec` arg 0 without consuming ownership; arg 2 `default` is consumed.
+  - **Polymorphic Type & Semantics:** `(vec a) i64 a -> a` (and on `(tuple T1 ... TN)` with constant `i`: `Ti` when in bounds, or `default`'s type when out of bounds).
+  - **Bounds, Errors & Uniqueness:** Safe flat-vector lookup supporting negative indices (`-1` = last) and arbitrary-precision BigInt indices; returns `default` when out of bounds (preserving present `nil` elements). Raises `vec-get-or: expected vec` or `vec-get-or: expected integer index` on invalid types. Borrows `!vec` arg 0 without consuming ownership; arg 2 `default` is consumed.
 - **[`pvec-get-or`](../src/xa_stdlib_embed.aln#L1211):**
   - **Signature:** `(pvec-get-or pv i default)`
   - **Cap:** `pure`
@@ -902,7 +910,10 @@ Explicit fused arithmetic and half-precision conversions are pure (`--caps none`
 
 ### IEEE-754 Bit Casts (`2`)
 
-`f64->bits` and `bits->f64` convert between an `f64` and its exact 64-bit IEEE-754 bit pattern, read as an unsigned integer in `[0, 2^64 - 1]`: a fixnum below `2^60` and an exact BigInt from `2^60` up, which covers every negative double and every double of magnitude `2^-767` or more (`(f64->bits 1.0)` is the BigInt `4607182418800017408`, static type `int`). The two are inverse bijections over all `2^64` patterns: signed zeros (`(f64->bits -0.0)` is `9223372036854775808`), subnormals, infinities and quiet, signaling and negative NaN payloads round-trip bit for bit. Both are pure (`--caps none`). `f64->bits` raises `expected an f64 value, got <type>` for anything but an `f64`, integers included; `bits->f64` raises `Expected integer` for anything but an exact integer and `bits->f64 expects an integer from 0 to 18446744073709551615` below `0` or from `2^64` up. `-O1` and `-O2` lower both inline (x86-64 `movq`, AArch64 `fmov`, no call): `f64->bits` of an `f64`, boxed or computed unboxed, tags a pattern below `2^60` in place and calls the runtime only to allocate the BigInt of a larger pattern, and `bits->f64` reads a non-negative fixnum or a canonical two-limb BigInt directly and hands an `f64` consumer (`f64+`, `f64-vec-set`, ...) the double unboxed. [`bench/f64_bits_bench.aln`](../bench/f64_bits_bench.aln) times them against the `tsdb_gorilla` decomposition and the `strbuf-push-f64!` and `bytes-u64` round trips they replace. `alien-lean` and `alien-verify` reject both in call and in value position (no Lean model yet).
+`f64->bits` and `bits->f64` are pure (`--caps none`) inverse bijections between an `f64` and its unsigned 64-bit IEEE-754 bit pattern in `[0, 2^64 - 1]`:
+- **Exact representation:** Values below `2^60` are fixnums and values from `2^60` up are BigInts (static type `int`; `(f64->bits 1.0)` is `4607182418800017408`, `(f64->bits -0.0)` is `9223372036854775808`). Signed zeros, subnormals, infinities, and all NaN payloads round-trip bit for bit.
+- **Errors:** `f64->bits` raises `expected an f64 value, got <type>` on non-floats; `bits->f64` raises `Expected integer` on non-integers and `bits->f64 expects an integer from 0 to 18446744073709551615` outside `[0, 2^64 - 1]`.
+- **Inline codegen & proof status:** `-O1`/`-O2` lower both inline (x86-64 `movq`, AArch64 `fmov`), calling runtime only to box BigInts `>= 2^60` and feeding `bits->f64` unboxed to float ops ([`bench/f64_bits_bench.aln`](../bench/f64_bits_bench.aln)). `alien-lean` and `alien-verify` currently reject both.
 
 - **[`f64->bits`](../src/xa_air_rt_w1_num.aln#L1779):**
   - **Signature:** `(f64->bits x)`
@@ -1173,9 +1184,14 @@ Pure (`--caps none`) batch columnar analytics kernels powering selection-vector 
 
 ## 5. Byte Scanners & Immutable Binary Operations
 
-Strings in Alien are arbitrary immutable byte sequences. The `bytes-*` operations provide word-at-a-time and SIMD scanning and little-endian binary encoding and decoding. The integer word loads and appends (`bytes-u16-at` .. `bytes-u64-at`, `bytes-u16be-at`, `bytes-u32be-at`, the `strbuf-push-u*!` appends) and `fxmulhi` are modelled byte-exactly by `alien-lean` (the native `alien-verify` still rejects them); `bytes-find-non-ascii`, `bytes-find-html-special`, `u8-vec-copy-str`, `u8-vec-copy-str-2d`, `u8-vec-blit-2d`, `strbuf-push-backref!`, the float loads and the ASCII case maps (`bytes-f64-at`, `bytes-f32-at`, `bytes-f64be-at`, `bytes-ascii-upcase`, `bytes-ascii-downcase`), and the range hashes and float appends (`bytes-xxh32`, `bytes-xxh64`, `bytes-xxh64-low`, `strbuf-push-f64!`, `strbuf-push-f32!`) are not currently modeled by the proof tools; verified code cannot rely on them (`alien-lean` and `alien-verify` reject them in call and in value position).
+Strings in Alien are arbitrary immutable byte sequences. The `bytes-*` operations provide word-at-a-time and SIMD scanning plus little-endian/big-endian binary encoding and decoding:
+- **Modeled in `alien-lean`:** Integer word loads (`bytes-u16-at`..`bytes-u64-at`, `bytes-u16be-at`, `bytes-u32be-at`), `strbuf-push-u*!` appends, and `fxmulhi` are modeled byte-exactly (`alien-verify` still rejects them).
+- **Unmodeled in proof tools (rejected fail-closed):** `bytes-find-non-ascii`, `bytes-find-html-special`, `u8-vec-copy-str`, `u8-vec-copy-str-2d`, `u8-vec-blit-2d`, `strbuf-push-backref!`, float loads/appends (`bytes-f64-at`, `bytes-f32-at`, `bytes-f64be-at`, `strbuf-push-f64!`, `strbuf-push-f32!`), ASCII case maps (`bytes-ascii-upcase`, `bytes-ascii-downcase`), and xxHash builtins (`bytes-xxh32`, `bytes-xxh64`, `bytes-xxh64-low`).
 
-The fixed-width loads (`bytes-u16-at`, `bytes-u32-at`, `bytes-u56-at`, `bytes-u16be-at`, `bytes-u32be-at`) are unaligned reads that always return a non-negative fixnum. Each requires a string and a fixnum offset with the whole word inside the string: a non-string raises `Expected string`, and a non-fixnum, negative or too-large offset raises `Index out of bounds`. On a string proven by its type (a `str` parameter, for example) `-O1` and `-O2` lower them inline to two bounds compares and one load: x86-64 `movzx`/`mov` (plus `bswap` for big-endian) and AArch64 `ldrh`/`ldr` (plus `rev`). The 64-bit loads `bytes-i64-at` and `bytes-u64-at` take the same checks and errors and lower inline the same way, plus one range compare: a word inside the fixnum range (`[-2^60, 2^60 - 1]` signed, below `2^60` unsigned) is tagged in place with no call or allocation, and any other word takes a cold runtime call that returns the exact BigInt (`INT64_MIN`, `INT64_MAX` and every unsigned word from `2^60` up).
+Fixed-width integer loads (`bytes-u16-at`, `bytes-u32-at`, `bytes-u56-at`, `bytes-u16be-at`, `bytes-u32be-at`, `bytes-i64-at`, `bytes-u64-at`):
+- **Errors & bounds:** Require a string (`Expected string`) and an in-bounds fixnum offset (`Index out of bounds`).
+- **Inline codegen:** On statically typed `str`, `-O1`/`-O2` lower to two bounds compares and one unaligned load (x86-64 `movzx`/`mov` + `bswap`, AArch64 `ldrh`/`ldr` + `rev`).
+- **64-bit tagging:** `bytes-i64-at` and `bytes-u64-at` tag values inside fixnum range (`[-2^60, 2^60 - 1]` signed, `< 2^60` unsigned) inline and allocate an exact BigInt only on the cold out-of-range path.
 
 - **[`bytes-skip-ws`](../src/xa_air_rt_w1_data_bytes.aln#L509):**
   - **Signature:** `(bytes-skip-ws s idx)`
@@ -1305,7 +1321,9 @@ Pure (`--caps none`) Castagnoli CRC32C checksums, bounded JSON/span scanners, an
 
 ### Float Loads (`3`)
 
-Unaligned IEEE-754 reads that return an `f64` with the exact stored bits (signed zeros, subnormals, infinities and NaN payloads; a single is widened exactly). Each requires a string and a fixnum offset with the whole value inside the string, raising `Expected string` or `Index out of bounds` like the integer loads, and never reads past the last string byte. On a string proven by its type, `-O1` and `-O2` lower them inline to two bounds compares and one load whose result stays unboxed in `f64` arithmetic and `f64-vec` stores: x86-64 `movsd`, `movss` plus `cvtss2sd`, or `mov` plus `bswap` and `movq`; AArch64 `ldr d`, `ldr s` plus `fcvt`, or `ldr x` plus `rev` and `fmov`.
+Unaligned IEEE-754 loads returning an `f64` with exact stored bits (signed zeros, subnormals, infinities, NaN payloads; singles widened exactly):
+- Require a string (`Expected string`) and an in-bounds fixnum offset (`Index out of bounds`), never reading past the end.
+- On statically typed `str`, `-O1`/`-O2` lower inline to two bounds compares and an unboxed load (x86-64 `movsd`/`movss`+`cvtss2sd`/`mov`+`bswap`+`movq`; AArch64 `ldr d`/`ldr s`+`fcvt`/`ldr x`+`rev`+`fmov`).
 
 - **[`bytes-f64-at`](../src/xa_air_rt_w1_data_bytes.aln#L2253):**
   - **Signature:** `(bytes-f64-at s idx)`
@@ -1335,7 +1353,9 @@ Word-at-a-time (8 bytes per step) ASCII case conversion. Only the 26 ASCII lette
 
 ### Range Hashes (`3`)
 
-Upstream xxHash (v0.8) XXH32 and XXH64 of bytes `start` to `end - 1` of a string, bit for bit, without copying the range. The runtime hashes four lanes of untagged 32-bit or 64-bit words per stripe (16 or 32 bytes) with wrapping multiplies and rotates, the same portable code on x86-64 and AArch64, with no tagging or allocation inside the loop. `s` must be a string (`Expected string`), `start`, `end` and `seed` exact integers (`Expected integer`; a BigInt seed counts modulo `2^32` or `2^64`, so `-1` is the all-ones seed), and `0 <= start <= end <= (len s)` (`Index out of bounds`), checked in that order. Bytes outside the range are never read, and the sandbox charges fuel for the range length. `compress_xxh` (the LZ4 and Zstandard frame checksums) is a thin wrapper over these builtins. They are checksums, not cryptographic hashes.
+Upstream xxHash (v0.8) XXH32 and XXH64 over `s[start..end)` bit-for-bit without copying (checksums, not cryptographic hashes; wrapped by `compress_xxh` for LZ4/Zstandard):
+- Hashes 4 untagged 32-bit/64-bit lanes per stripe (16 or 32 bytes) with zero tagging or allocation inside the loop (portable across x86-64 and AArch64).
+- Validates `str` (`Expected string`), integer `start`/`end`/`seed` (`Expected integer`; BigInt seeds wrap mod `2^32`/`2^64`), and `0 <= start <= end <= (len s)` (`Index out of bounds`); sandboxes charge fuel for the range length.
 
 - **[`bytes-xxh32`](../src/xa_air_rt_w1_data_bytes.aln#L2820):**
   - **Signature:** `(bytes-xxh32 s start end seed)`
@@ -1393,7 +1413,10 @@ An immutable/affine byte-string builder with a `2^28`-byte cap. On a shared `str
 
 ### String Builder Integer Appends (`4`)
 
-A string builder (`strbuf-new`, `strbuf-to-str`) has value semantics: an append to a shared builder returns a new builder, while an affine `!strbuf` is extended in place. Each append below equals `strbuf-push-str!` of `(bytes-u64 n)` cut to its width: a BigInt contributes its low 64 bits, and a non-integer raises `Expected integer` before the builder is checked. On a writable affine builder (in the nursery or the current arena, or in old space outside arenas), `-O1` and `-O2` lower the append inline to one store and a length bump when the builder has room (8 spare bytes for `strbuf-push-u56!`, which stores a whole word; the stated width for the others). Other cases call the runtime, which still reuses a unique, writable buffer. In a loop the checks run once: a loop-carried flag skips the sandbox and ownership checks of later appends until a growth call or another safepoint ([AIR passes](AIR.md#10-passes)). The `strbuf-to-str` of a uniquely owned builder that is not read again retags the builder's storage as the string in place, with no copy and no allocation; any other builder (shared, read again later, sandboxed, frozen or foreign) is copied, and the result is the same either way.
+String builders (`strbuf-new`, `strbuf-to-str`) have value semantics (shared builders copy on append; affine `!strbuf` extends in place):
+- **Integer appends:** Equal `strbuf-push-str!` of `(bytes-u64 n)` truncated to width (BigInts use low 64 bits; non-integers raise `Expected integer` before checking the builder).
+- **Inline fast path:** On writable affine builders with room (8 spare bytes for `strbuf-push-u56!`), `-O1`/`-O2` emit one store + length bump, hoisting sandbox/ownership checks across loops until a growth call or safepoint ([AIR passes](AIR.md#10-passes)).
+- **Zero-copy `strbuf-to-str`:** Retags a uniquely owned, dead builder's storage in place with zero copy/allocation; shared, live, sandboxed, frozen, or foreign builders copy to an identical result.
 
 - **`strbuf-push-u16!`:**
   - **Signature:** `(strbuf-push-u16! sb n)`
@@ -1414,7 +1437,9 @@ A string builder (`strbuf-new`, `strbuf-to-str`) has value semantics: an append 
 
 ### String Builder Float Appends (`2`)
 
-The IEEE-754 counterparts of the integer appends, with the same value semantics and the same inline `-O1`/`-O2` store (8 or 4 bytes) into a writable affine builder with room. The value is converted first: an `f64` keeps its exact bits (signed zero, subnormals, infinities and NaN payloads), an exact integer (BigInts included) converts like `f64-vec-set` (like `f32-vec-set` for `strbuf-push-f32!`: one rounding, never through `f64`), and any other value raises `expected an f64 value, got <type>` before the builder is checked. An `f64` that is computed unboxed (from `f64` arithmetic or `bytes-f64-at`, for example) is stored without boxing it. `bytes-f64-at` and `bytes-f32-at` read the values back.
+IEEE-754 counterparts of the integer appends with identical value semantics and inline `-O1`/`-O2` stores (8 or 4 bytes) into writable affine builders (`bytes-f64-at` / `bytes-f32-at` read them back):
+- Converts the value first (`f64` keeps exact bits; exact integers convert like `f64-vec-set` / `f32-vec-set` in one rounding; non-numbers raise `expected an f64 value, got <type>`).
+- Unboxed `f64` values (from float arithmetic or `bytes-f64-at`) store directly without boxing.
 
 - **`strbuf-push-f64!`:**
   - **Signature:** `(strbuf-push-f64! sb x)`
@@ -1448,7 +1473,8 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
 - **[`bytes-aes128-gcm-seal`](../src/xa_air_rt_w1_data_aead.aln#L699):**
   - **Signature:** `(bytes-aes128-gcm-seal key nonce aad pt)`
   - **Cap:** `pure`
-  - **Description:** AES-128-GCM (NIST SP 800-38D) with a 16-byte key and 12-byte nonce: returns `ciphertext || tag(16)`. 8-block VAES + VPCLMULQDQ with stitched aggregated GHASH on x86-64 CPUs that have them, else 4-block pipelined AES-NI with aggregated Karatsuba PCLMULQDQ GHASH (`ALIEN_NO_HW_AEAD=2` forces the 4-block loop), 4-block AESE/AESMC with stitched `PMULL`/`PMULL2` Karatsuba GHASH on AArch64 Linux (`AT_HWCAP` AES and PMULL), bit-identical portable path elsewhere or under `ALIEN_NO_HW_AEAD=1`. Bad key/nonce lengths and `pt` over `2^36 - 32` bytes are fatal.
+  - **Description:** AES-128-GCM (NIST SP 800-38D, 16-byte key, 12-byte nonce) returning `ciphertext || tag(16)` (bad lengths or `pt > 2^36 - 32` bytes are fatal).
+  - **Hardware Dispatch:** 8-block VAES+VPCLMULQDQ or 4-block AES-NI+PCLMULQDQ (`ALIEN_NO_HW_AEAD=2`), AArch64 4-block AESE/AESMC+PMULL, or bit-identical portable path (`ALIEN_NO_HW_AEAD=1`).
 - **[`bytes-aes128-gcm-open`](../src/xa_air_rt_w1_data_aead.aln#L703):**
   - **Signature:** `(bytes-aes128-gcm-open key nonce aad ct-tag)`
   - **Cap:** `pure`
@@ -1532,17 +1558,21 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
 - **[`i64-vec-ntt`](../src/xa_air_rt_w1_data_aead.aln#L1540):**
   - **Signature:** `(i64-vec-ntt v mode o n)`
   - **Cap:** `pure`
-  - **Description:** Transform the `n` consecutive 256-coefficient polynomials at offset `o` of i64-vec `v`: mode `0` FIPS 204 NTT, `1` FIPS 204 inverse NTT (scaled by `R`), `2` FIPS 203 NTT, `3` FIPS 203 inverse NTT (with the Montgomery factor). Bit-identical to `ntt-at` / `invntt-at` of [`crypto_mldsa_ntt`](../lib/crypto_mldsa_ntt.aln) and [`crypto_mlkem_ntt`](../lib/crypto_mlkem_ntt.aln) on in-range coefficients, constant time (public loop bounds, indices and twiddles), and every output lane is sign-extended from bit 60 so it reads back as a fixnum. Updates a uniquely owned `!i64-vec` in place and copies a shared one. A mode outside `0..3` or a range past the end is fatal. On x86-64 with AVX2 (unless `ALIEN_NO_HW_PQC=1`) each polynomial whose lanes lie in the exact-arithmetic range (`|x| < 2^30`, `2^29`, `2^15`, `2^13` for modes 0..3; every FIPS 203 / 204 operand does) runs a 4-lane leaf with the same bit-exact results; other polynomials take the scalar path. AArch64 Linux with ASIMD uses full-width two-lane Montgomery arithmetic; `ALIEN_NO_HW_PQC=1` forces portable code.
+  - **Description:** Constant-time NTT transform over `n` consecutive 256-coeff polynomials at offset `o` of `v` (modes `0`/`1`: FIPS 204 NTT/invNTT; `2`/`3`: FIPS 203 NTT/invNTT; updates `!i64-vec` in place, copies shared; bit-identical to [`crypto_mldsa_ntt`](../lib/crypto_mldsa_ntt.aln) / [`crypto_mlkem_ntt`](../lib/crypto_mlkem_ntt.aln); outputs sign-extended from bit 60).
+  - **Hardware Dispatch:** x86-64 AVX2 4-lane leaf for exact-range lanes (`|x| < 2^30, 2^29, 2^15, 2^13`); AArch64 Linux ASIMD 2-lane Montgomery leaf; `ALIEN_NO_HW_PQC=1` forces portable code; invalid mode or out-of-range slice is fatal.
 - **[`i64-vec-pqmul`](../src/xa_air_rt_w1_data_aead.aln#L1681):**
   - **Signature:** `(i64-vec-pqmul d a b spec)`
   - **Cap:** `pure`
-  - **Description:** NTT-domain products of i64-vec polynomials into the polynomial `o` of `d` (copied unless `d` is uniquely owned): spec mode `0` ML-DSA `montgomery-reduce(a b)`, `1` the same added to `d` with `reduce32`, `2` ML-KEM BaseCaseMultiply summed over `k` terms (`a` term `j` at polynomial `ao + j as`, `b` term `j` at `bo + j`). `spec = mode | k << 2 | o << 5 | ao << 13 | as << 21 | bo << 29` with 8-bit polynomial indices (offsets / 256). Bit-identical to the wrapping fixnum arithmetic of [`crypto_mldsa_ntt/product-at`](../lib/crypto_mldsa_ntt.aln) and the deferred `k = 1, 3, 4` paths of [`crypto_mlkem_ntt/basemul-acc-at`](../lib/crypto_mlkem_ntt.aln), which call it; constant time with public spec and lengths. On x86-64 with AVX2 (unless `ALIEN_NO_HW_PQC=1`) operands within `|x| < 2^29` (ML-DSA) or `|x| < 2^15` (ML-KEM) run a 4-lane leaf. AArch64 Linux with ASIMD uses a two-lane full-width Montgomery leaf, unless `ALIEN_NO_HW_PQC=1`. An invalid spec or an index past a vector end is fatal.
+  - **Description:** Constant-time NTT-domain products into polynomial `o` of `d` (in-place on `!i64-vec`; `spec = mode | k << 2 | o << 5 | ao << 13 | as << 21 | bo << 29`): mode `0` ML-DSA `montgomery-reduce(a b)`, `1` add+`reduce32`, `2` ML-KEM `k`-term BaseCaseMultiply (bit-identical to [`crypto_mldsa_ntt/product-at`](../lib/crypto_mldsa_ntt.aln) and [`crypto_mlkem_ntt/basemul-acc-at`](../lib/crypto_mlkem_ntt.aln)).
+  - **Hardware Dispatch:** x86-64 AVX2 4-lane leaf (`|x| < 2^29` ML-DSA, `2^15` ML-KEM) and AArch64 Linux ASIMD 2-lane leaf unless `ALIEN_NO_HW_PQC=1`; invalid spec or OOB index is fatal.
 - **[`i64-vec-ecc`](../src/xa_air_rt_w1_data_aead.aln#L2421):**
   - **Signature:** `(i64-vec-ecc st code lo hi)`
   - **Cap:** `pure`
-  - **Description:** Constant-time 4x64-bit elliptic-curve field VM over `GF(2^255 - 19)` and Montgomery `GF(p256)` (`R = 2^256 mod p`). Runs instruction words `lo..(hi & 4095)-1` of the static program/table string `code` over the 4-lane 256-bit slots of `st` (updating a uniquely owned `!i64-vec` in place unless bit 12 (`4096`) is set on `hi`, which returns a fresh vector with every lane masked to `[0, 2^52)` for fixnum-safe `at` reads). On x86-64 with BMI2+ADX (unless `ALIEN_NO_HW_ECC=1`) field multiply, square, add and subtract dispatch to straight-line `mulx`/`adcx`/`adox` leaves with full GPR/flag scrub (`--ct-leaf` audited); other targets run portable 4x64-bit runtime code. Used by [`lib/crypto_field25519.aln`](../lib/crypto_field25519.aln) and [`lib/crypto_p256.aln`](../lib/crypto_p256.aln).
+  - **Description:** Constant-time 4x64-bit elliptic-curve field VM over `GF(2^255 - 19)` and Montgomery `GF(p256)` (`R = 2^256 mod p`), running words `lo..(hi & 4095)-1` of `code` over 4-lane 256-bit slots of `st` (in-place on `!i64-vec` unless `hi & 4096` returns a fresh `[0, 2^52)`-masked vector; used by [`lib/crypto_field25519.aln`](../lib/crypto_field25519.aln) and [`lib/crypto_p256.aln`](../lib/crypto_p256.aln)).
+  - **Hardware Dispatch:** x86-64 BMI2+ADX (`mulx`/`adcx`/`adox` with GPR/flag scrub, `--ct-leaf` audited) unless `ALIEN_NO_HW_ECC=1`; portable 4x64-bit runtime elsewhere.
 
-The eleven AEAD builtins, the five Keccak builtins, `bytes-blake2b`, `bytes-blake2b-param`, `bytes-sha1`, `bytes-hmac-sha1`, `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc` are not modeled by the proof tools (`alien-verify` and `alien-lean` reject them in verified code) and are not yet implemented by `alien-eval`, which reports them as unbound; both behaviors fail closed. The TLS 1.3 stack in `lib/acr_tls.aln` uses the AEAD builtins for record protection and `lib/acr_tls_psk.aln` for RFC 8446 session tickets.
+- The eleven AEAD builtins, five Keccak builtins, `bytes-blake2b`/`-param`, `bytes-sha1`/`bytes-hmac-sha1`, and `i64-vec-{ntt,pqmul,ecc}` fail closed in `alien-verify`/`alien-lean` and `alien-eval` (not yet modeled/bound there).
+- The TLS 1.3 stack in `lib/acr_tls.aln` uses the AEAD builtins for record protection and `lib/acr_tls_psk.aln` for RFC 8446 session tickets.
 
 ---
 
@@ -1664,7 +1694,8 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](ACR.md#structu
 
 ### OS-Thread Actors & Distributed TCP Nodes
 
-Actor handles may be typed as `(pid M)` (an actor accepting messages of type `M`) or left as bare untyped `pid` (rejected as an annotation under `--strict-types`); see [Language Guide: Typed Actors (`(pid M)`)](language-guide.md#typed-actors-pid-m). A `struct`, `data`, or `type` declaration that stores callbacks can abstract over their capabilities with an effect parameter, `(struct (Router !e) (handle (fn (str) i64 !e)))`, applied as `(Router !io)` or `(Router !pure)`; see [Language Guide: Effect-Parameterized `struct`, `data` & `type`](language-guide.md#effect-parameterized-struct-data--type-e).
+- **Typed actors (`(pid M)`):** Actor handles may be typed as `(pid M)` or left as bare untyped `pid` (rejected under `--strict-types`; see [Language Guide: Typed Actors](language-guide.md#typed-actors-pid-m)).
+- **Effect-parameterized types:** `struct`, `data`, and `type` declarations storing callbacks can abstract over capabilities (`(struct (Router !e) (handle (fn (str) i64 !e)))`, applied as `(Router !io)` or `(Router !pure)`; see [Language Guide: Effect-Parameterized Types](language-guide.md#effect-parameterized-struct-data--type-e)).
 
 - **[`pmap`](../src/xa_air_rt_w2_par_pool.aln#L1580):**
   - **Signature:** `(pmap f xs)`
@@ -1673,7 +1704,8 @@ Actor handles may be typed as `(pid M)` (an actor accepting messages of type `M`
 - **[`spawn`](../src/xa_air_rt_w2_par.aln#L1437):**
   - **Signature:** `(spawn fn args-list)`
   - **Cap:** `!actors`
-  - **Description:** Spawn a new OS-thread (`clone`) actor with a private `2 MiB` nursery running `(apply fn args-list)`; returns its `pid`. `args-list` is checked against `fn`'s parameters as `apply` checks it, in every mode: a refined-newtype or effect-claiming parameter takes only a value of its type (an `any`, bare `list` or raw base value is a static error). Against such a parameter, every element of a mixed-type list held in a variable may fill it (the list's type records its element types, not their positions), so pass mixed-type arguments as a `(list ...)` literal. `args-list` must be a proper list (else `spawn: expected proper list, got <type>`, checked before the actor starts).
+  - **Description:** Spawn a new OS-thread (`clone`) actor with a private `2 MiB` nursery running `(apply fn args-list)` and return its `pid` (`args-list` must be a proper list before the actor starts).
+  - **Type Checking:** Checks `args-list` against `fn`'s parameters like `apply` (refined-newtype and effect-claiming params reject `any`, bare `list`, or raw base values; pass mixed-type args as a `(list ...)` literal).
 - **[`self`](../src/xa_air_rt_w2_par.aln#L1074):**
   - **Signature:** `(self)`
   - **Cap:** `!actors`
@@ -1719,22 +1751,33 @@ Actor handles may be typed as `(pid M)` (an actor accepting messages of type `M`
 
 Compile with `--acr --lib-dir lib`. These are imports, not additional builtins:
 
-- [`acr_net`](../lib/acr_net.aln): `acr-tcp-peer-addr(fd)` returns the remote IP and port of a connected ACR TCP handle as `"127.0.0.1:54321"` or `"[::1]:54321"`, or `nil` if the handle or address is unavailable. `acr-signal-arm()` opts a standalone ACR process into receiving SIGINT and SIGTERM. `acr-signal-wait(timeout-ms)` arms if needed and consumes a pending signal as `2` or `15`; zero polls, negative waits indefinitely, and a timeout or error returns `nil`. All three use `!io`; peer lookup also requires the network capability when `--caps` restricts the program.
-- [`acr_ws`](../lib/acr_ws.aln): `acr-ws-serve(port, handler)` returns an optional `WsServer`; `acr-ws-port` gets the bound port (pass `0` to use an ephemeral port) and `acr-ws-stop` shuts down the server. `acr-ws-connect(host, port, path)` and `acr-ws-upgrade(fd, opts)` return an optional `WsConn`. Use `acr-ws-send-text`, `acr-ws-send-binary`, `acr-ws-send-fragment`, and `acr-ws-ping` to send. `acr-ws-recv` and `acr-ws-recv-timeout` return `nil` on EOF or timeout; otherwise inspect `wsmessage-kind`, `wsmessage-data`, and `wsmessage-code`. Call `acr-ws-close(conn, code, reason)` to close.
-- [`acr_http`](../lib/acr_http.aln): `acr-https-serve` and `acr-https-serve-routes` take an Ed25519 certificate and private seed. Pass `:tls-session-tickets t` in the `acr-https-serve-opts` options to enable TLS 1.3 session tickets for HTTP/1.1. Tickets use a fresh key for each server instance and do not survive a restart. Use `acr-https-fetch-pinned` with the server's public key for one request. For keep-alive, use `acr-https-connect-pinned`, pass the updated session returned by `acr-https-session-request` to the next request, and close it with `acr-https-session-close`.
+- [`acr_net`](../lib/acr_net.aln) (`!io`; peer lookup also requires `!net` under `--caps`):
+  - `acr-tcp-peer-addr(fd)` returns `"127.0.0.1:54321"` / `"[::1]:54321"` or `nil`.
+  - `acr-signal-arm()` opts a standalone ACR process into SIGINT/SIGTERM; `acr-signal-wait(timeout-ms)` returns `2` or `15` (or `nil` on timeout/error; `0` polls, `< 0` waits indefinitely).
+- [`acr_ws`](../lib/acr_ws.aln):
+  - Server/connect: `acr-ws-serve(port, handler)` -> `(? WsServer)`, `acr-ws-port` (`0` = ephemeral), `acr-ws-stop`, `acr-ws-connect(host, port, path)`, `acr-ws-upgrade(fd, opts)`.
+  - Frames: `acr-ws-send-text`, `acr-ws-send-binary`, `acr-ws-send-fragment`, `acr-ws-ping`, `acr-ws-recv`, `acr-ws-recv-timeout` (`nil` on EOF/timeout; inspect `wsmessage-kind`/`-data`/`-code`), `acr-ws-close(conn, code, reason)`.
+- [`acr_http`](../lib/acr_http.aln):
+  - TLS 1.3 servers: `acr-https-serve` / `acr-https-serve-routes` (Ed25519 cert + seed; `:tls-session-tickets t` in `acr-https-serve-opts` enables ephemeral per-instance tickets).
+  - Pinned clients: `acr-https-fetch-pinned` (one-shot) and `acr-https-connect-pinned` / `acr-https-session-request` (pass returned updated session to next call) / `acr-https-session-close`.
 - [`acr_http_pool`](../lib/acr_http_pool.aln): `http-pool-request-pinned-ex(pool, scheme, dial, port, method, path, headers, body, opts)` is the typed variant of `http-pool-request-pinned` for `"http"` and `"https"`. It returns `(res/Result HttpPoolRespEx HttpPoolErr)` with the status, raw headers in wire order, final head byte count and body on success.
   - `HttpPoolReqOpts` sets one absolute monotonic deadline, a cumulative wire head cap (`64 B` to `1 MiB`), and a body cap (`0` means `16 MiB`, at most `1 GiB`, subject to the dial's `max-response-bytes`). Build default options with `http-pool-req-opts-default`.
   - `no-reuse` opens a fresh connection without offering or storing TLS tickets. Reuse also requires an empty HTTP remainder and no buffered TLS read-ahead. An empty local buffer cannot rule out bytes sent later by an upstream, so use `no-reuse` if the upstream cannot be trusted to sequence HTTP/1.1 responses.
   - `PoolErrReset0` reports a transport failure before any response byte. `PoolErrReset` reports a transport failure or premature EOF after the response started and is never retried. Other failures are `PoolErrInvalid`, `PoolErrTrust`, `PoolErrConnect` (plaintext dial), `PoolErrTlsOrConnect` (TLS connector, never retried), `PoolErrTimeout`, `PoolErrHeadTooLarge`, `PoolErrBodyTooLarge`, `PoolErrProtocol` (including `101 Switching Protocols`), `PoolErrBusy`, and `PoolErrClosed`.
   - The pool retains up to 256 origin keys. At capacity it evicts an origin with no in-flight requests or waiters, or returns `PoolErrBusy` if all keys are in use. Maintenance drops expired tickets and origins with no remaining state.
-- [`web.client_core`](../lib/web/client_core.aln) (pure, `--caps none --strict-types` and `wasm32`) and [`web.client`](../lib/web/client.aln) (`--acr --strict-types`): resilient outbound HTTP/1.1+TLS client layered over `acr_http_pool/http-pool-request-pinned-ex`, `web.webhook_core`, `web.tls_trust` and `web.otel`. Pure exports include `CLIENT-MAX-BREAKERS`, `ClientCfg`, `client-cfg-default`, `client-cfg-validate`, `client-plan-with-loopback`, `ClientReq`, `ClientErr` (`ClientErrInvalid`, `ClientErrSsrf`, `ClientErrDns`, `ClientErrRedirect`, `ClientErrTimeout`, `ClientErrNetwork`, `ClientErrTls`, `ClientErrProtocol`, `ClientErrTooLarge`, `ClientErrCircuitOpen`, `ClientErrBusy`, `ClientErrStopped`), `ClientResult` (`ClientOk`, `ClientFail`), `client-req-validate`, `client-redirect-next`, `client-retry-next`, `client-normalize-ip`, `client-validate-ips`, `client-pick-ipv4`, `client-phys-key`, `client-traceparent-header`, `Breaker`/`Probe` (`breaker-new`, `breaker-admit`, `breaker-record`, `breaker-tick`, `breaker-outcome-of`), and the pure gate accounting transitions (`gate-state-new`, `gate-reserve`, `gate-cancel`, `gate-handoff-call`, `gate-release-dead-resv`, `gate-assign-worker`, `gate-hop-admit`, `gate-hop-done`, `gate-free`, `gate-wedge-worker`, `gate-reap-dead-wedged`, `gate-tick`). ACR shell exports: `client-start(cfg, ca)` (`!io !actors !fs-ro !try`), `client-request(c, req)` (`!io !actors !fs-ro !try`), `client-stop(c, deadline-ms)` (relative drain duration in ms, idempotent with cached first-stop outcome, `!io !actors !try`), and `client-stats(c)` (`!io !actors`), plus the env-gated test seam `client-start-with-hooks` (`ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST=1`).
-- [`acr_cluster`](../lib/acr_cluster.aln): `cluster-start(node-id, port)` starts the local registry, `cluster-reg-pid` returns its PID for peers, and `cluster-connect(cluster, peer-node-id, host, peer-port, peer-reg-pid)` connects and synchronizes names. Use `cluster-register`, `cluster-whereis`, `cluster-unregister`, `cluster-nodes`, and `cluster-stop` to manage names and the local registry. Registry traffic uses the authenticated actor transport, not TLS. The separate `cluster-tls-listen` / `cluster-tls-connect-pinned` API uses a 32-byte Ed25519 server-key pin; pass the updated connection returned by `cluster-tls-send` to later calls, and close with `cluster-tls-close`.
+- [`web.client_core`](../lib/web/client_core.aln) (pure, `--caps none --strict-types`, `wasm32`) and [`web.client`](../lib/web/client.aln) (`--acr --strict-types`): resilient outbound HTTP/1.1+TLS client over `acr_http_pool/http-pool-request-pinned-ex`, `web.webhook_core`, `web.tls_trust`, and `web.otel`:
+  - **Config, request & error types:** `CLIENT-MAX-BREAKERS`, `ClientCfg`, `client-cfg-default`, `client-cfg-validate`, `client-plan-with-loopback`, `ClientReq`, `ClientErr` (`Invalid`, `Ssrf`, `Dns`, `Redirect`, `Timeout`, `Network`, `Tls`, `Protocol`, `TooLarge`, `CircuitOpen`, `Busy`, `Stopped`), `ClientResult` (`ClientOk`, `ClientFail`), `client-req-validate`, `client-redirect-next`, `client-retry-next`, `client-normalize-ip`, `client-validate-ips`, `client-pick-ipv4`, `client-phys-key`, `client-traceparent-header`.
+  - **Circuit breaker & gate transitions:** `Breaker`/`Probe` (`breaker-new`, `breaker-admit`, `breaker-record`, `breaker-tick`, `breaker-outcome-of`) and pure gate state (`gate-state-new`, `gate-reserve`, `gate-cancel`, `gate-handoff-call`, `gate-release-dead-resv`, `gate-assign-worker`, `gate-hop-admit`, `gate-hop-done`, `gate-free`, `gate-wedge-worker`, `gate-reap-dead-wedged`, `gate-tick`).
+  - **ACR shell:** `client-start(cfg, ca)` (`!io !actors !fs-ro !try`), `client-request(c, req)` (`!io !actors !fs-ro !try`), `client-stop(c, deadline-ms)` (idempotent drain, `!io !actors !try`), `client-stats(c)` (`!io !actors`), and env-gated `client-start-with-hooks` (`ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST=1`).
+- [`acr_cluster`](../lib/acr_cluster.aln):
+  - `cluster-start(node-id, port)`, `cluster-reg-pid`, `cluster-connect(cluster, peer-node-id, host, peer-port, peer-reg-pid)`, `cluster-register`, `cluster-whereis`, `cluster-unregister`, `cluster-nodes`, and `cluster-stop` (uses authenticated actor transport, not TLS).
+  - Separate pinned TLS API: `cluster-tls-listen`, `cluster-tls-connect-pinned` (32-byte Ed25519 pin), `cluster-tls-send` (pass updated connection to next call), `cluster-tls-close`.
 
 Under ACR, `monitor` of a remote PID returns a reference and delivers `(:DOWN ref pid reason)`; `acr_cluster/demonitor` cancels an active remote monitor by reference. Local monitors retain the `(down pid reason)` format. See the [ACR reference](ACR.md) and the runnable [WebSocket/HTTPS](../tests/acr/t29_acr_ws_https.aln) and [distributed registry](../tests/acr/t30_acr_dist_v2.aln) fixtures.
 
 ### AlienMVC admin console modules
 
-Compile with `--lib-dir lib` (`mvc.admin` also needs `--acr`). These are imports, not additional builtins; the user guide is [AlienMVC §12.7](ALIEN-MVC-GUIDE.md#127-wave-8-auto-generated-admin-console-mvcadmin).
+Compile with `--lib-dir lib` (`mvc.admin` also needs `--acr`). These are imports, not additional builtins; the user guide is [AlienMVC §12.7](ALIEN-MVC-GUIDE.md#127-auto-generated-admin-console-mvcadmin).
 
 - [`mvc.admin_core`](../lib/mvc/admin_core.aln) (pure, `--caps none --strict-types`, `--target wasm32`):
   - Types: `TenantScope` (`TenantOnly id`, `TenantGlobal`, `TenantNone`), `AdminTableSpec`, `AdminTable`, `AdminRegistry`, `AdminAuditEntry`, `AdminPin`, `AdminOp` (`AdmAssert`, `AdmPut`, `AdmDel`), `AdminWritePlan`, `AdminActor`, `AdminStepUp` (`StepUpNone`, `StepUpRefused`, `StepUpPins`), `AdminEdit`, `AdminMutReq`, `AdminCheck`, `AdminPlanOut`, `AdminRead` and `AdminPage`.
@@ -1829,7 +1872,8 @@ All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compi
 - **[`sys-exec`](../src/xa_air_rt_w1_sys_io.aln#L268):**
   - **Signature:** `(sys-exec argv-list stdin-str)`
   - **Cap:** `!exec`
-  - **Description:** Deadlock-free concurrent subprocess execution (`pipe2(O_CLOEXEC)`), where `argv-list` is a non-empty list of strings starting with the executable name/path and `stdin-str` is fed to stdin. **Path resolution**: if `argv[0]` contains `/`, it is executed verbatim; a bare name resolves **only** in `/usr/bin`, `/bin`, and `/usr/local/bin` (never CWD or `$PATH`). Failed `execve` exits `127` with a diagnostic on stderr. An `argv-list` of more than 1,048,576 entries, or whose strings total more than 16 MiB (NUL terminators included), raises before any process starts, identically in every backend; anything smaller reaches `execve`, so the kernel's own limit (`E2BIG`, exit `127`) applies.
+  - **Description:** Deadlock-free concurrent subprocess execution (`pipe2(O_CLOEXEC)`) feeding `stdin-str` to `argv-list` (non-empty string list; `argv[0]` with `/` runs verbatim, bare names resolve only in `/usr/bin`, `/bin`, `/usr/local/bin`; failed `execve` exits `127`).
+  - **Limits:** `> 1,048,576` argv entries or `> 16 MiB` total strings (incl. NULs) raise before spawning; smaller calls hit kernel `E2BIG` (exit `127`).
 - **[`proc-spawn`](../src/xa_air_rt_w1_sys.aln#L582):**
   - **Signature:** `(proc-spawn argv-list)`
   - **Cap:** `!exec`
@@ -2585,7 +2629,9 @@ Pure, strict JSON-RPC 2.0 frame parser, validator, dispatcher, and single-line/b
 
 ### `brotli` ([`lib/brotli.aln`](../lib/brotli.aln))
 
-Pure RFC 7932 Brotli decoder (`--caps none --strict-types`, `wasm32`-clean; depends on `result`, `brotli_huff`, `brotli_dict`, and `brotli_xform`). Enforces output (`<= 64 MiB`), window (`1 KiB..16 MiB`, `WBITS 10..24`), peak auxiliary-table + scratch (`1,048,576` entries / 8 MiB), empty/metadata block (`0..64`), and unified work (`8 * len(s) + 4 * max-out + 65536`) budgets. Large-window streams (`0x11` + reserved bit 0 + 6-bit window `10..30`) return `BrotliUnsupported "large-window"`; malformed headers (including reserved bit 1) return `BrotliCorrupt`.
+Pure RFC 7932 Brotli decoder (`--caps none --strict-types`, `wasm32`-clean; depends on `result`, `brotli_huff`, `brotli_dict`, `brotli_xform`):
+- **Budgets:** Output `<= 64 MiB`, window `1 KiB..16 MiB` (`WBITS 10..24`), auxiliary table + scratch `<= 1,048,576` entries (`8 MiB`), empty/metadata blocks `0..64`, work `8 * len(s) + 4 * max-out + 65536`.
+- **Errors:** Large-window streams (`0x11` + bit 0 + 6-bit `10..30`) return `BrotliUnsupported "large-window"`; malformed headers return `BrotliCorrupt`.
 
 - **[`BrotliDict`](../lib/brotli.aln#L19) / [`BrotliOutcome`](../lib/brotli.aln#L22):**
   - **Signature:** Types
@@ -2660,7 +2706,7 @@ Bounded-chunk streaming gzip/zlib compression (`web.compress_stream`, `--caps no
 - **[`compress-stream-decide`](../lib/web/compress_stream.aln#L158):**
   - **Signature:** `(compress-stream-decide plan policy req env head)`
   - **Cap:** `pure`
-  - **Description:** Admit dynamic streaming compression only for `CompressPublic` routes passing the Wave 7 BREACH Tier-1 floor.
+  - **Description:** Admit dynamic streaming compression only for `CompressPublic` routes passing the BREACH Tier-1 floor.
 - **[`sidecar-digest-new`](../lib/web/compress_stream.aln#L176) / [`sidecar-digest-update`](../lib/web/compress_stream.aln#L199) / [`sidecar-digest-finish`](../lib/web/compress_stream.aln#L203) / [`sidecar-digest-hex`](../lib/web/compress_stream.aln#L224) / [`sidecar-digest-bytes`](../lib/web/compress_stream.aln#L228):**
   - **Signature:** Chained 64 KiB SHA-256
   - **Cap:** `pure`
@@ -2695,9 +2741,12 @@ Server-driven reactive views over `defview` `SafeHtml` and the live-ns `mvc.stre
 - **[`mvc.live_diff`](../lib/mvc/live_diff.aln)** (`pure`, wasm32): `(live-diff-snaps old new)` (bounded keyed patch: per-op, collapsed per region, one top update, or `LivePatchResync`), `(live-diff old tree schema cap)`, `live-patch-ops`, `live-patch-op-count`, `live-html-children`, `live-element-key`.
 - **[`mvc.live_registry`](../lib/mvc/live_registry.aln)** (`!io !actors !try !fs-ro`): `LiveCfg` with `live-cfg-default`, `live-cfg-validate`, `(live-cfg-check-view cfg state-cap render-cap)`; `(live-registry-start cfg broker)`, `live-registry-start-lane`, `live-registry-drain`, `live-registry-stop`, `live-registry-revoke-sid!`, `live-registry-revoke-uid!`, `live-revoke` / `live-revoke-hook` (the on-revoke body), `live-registry-stats`; the data-only protocols `LiveRegCmd`, `LsMsg`, `LiveReply`, `LaneMsg`.
 - **[`mvc.live`](../lib/mvc/live.aln)** (`!io !actors !try !fs-ro !fs`): the `deflive` macro; `(live-serve-routes app-cfg routes live-cfg dispatch)` returning `LiveApp` and `live-app-stop`; `live-stream-cfg`, `live-assets`, `live-client-js`, `live-client-ev-js`; the `BootCell` helpers `boot-cell-start`, `boot-cell-get`, `boot-cell-ready!`, `boot-cell-stop` (`BootMsg`, `BootReply`); the generated-action bodies `live-mount`, `live-event`, `live-render`, `live-grant`, `live-guard-halt`, `live-fence`.
-### `mvc.auth_*` Wave 8 Turnkey Auth Flows ([`lib/mvc/auth_flows.aln`](../lib/mvc/auth_flows.aln))
+### `mvc.auth_*` Turnkey Auth Flows ([`lib/mvc/auth_flows.aln`](../lib/mvc/auth_flows.aln))
 
-Opt-in WebAuthn passkeys, TOTP MFA with recovery codes and OIDC PKCE login for AlienMVC apps ([Wave 8 design](ALIEN-WEB-WAVE8-DESIGN.md), §5; usage in the [AlienMVC guide](ALIEN-MVC-GUIDE.md#126-wave-8-turnkey-saas-auth-flows-mvcauth_)). The four pure cores compile under `--caps none --strict-types` and `--target wasm32`; `mvc.auth_session` and `mvc.auth_flows` need `--acr`. Every cryptographic call goes through the public APIs of the design's §5.8 co-sign table.
+Opt-in WebAuthn passkeys, TOTP MFA with recovery codes, and OIDC PKCE login for AlienMVC apps ([AlienWeb auth design](ALIEN-WEB-WAVE8-DESIGN.md), §5; usage in [AlienMVC Guide](ALIEN-MVC-GUIDE.md#126-turnkey-saas-auth-flows-mvcauth_)).
+
+- The four pure cores compile under `--caps none --strict-types` and `--target wasm32`; `mvc.auth_session` and `mvc.auth_flows` require `--acr`.
+- Every cryptographic call goes through the public APIs of the design's §5.8 co-sign table.
 
 - **[`mvc.auth_cbor`](../lib/mvc/auth_cbor.aln): `cbor-sub-decode`, `cbor-sub-decode-prefix`, `CborV`:**
   - **Cap:** `pure`
@@ -2740,7 +2789,7 @@ Opt-in WebAuthn passkeys, TOTP MFA with recovery codes and OIDC PKCE login for A
   - **Description:** Start or stop the begin-admission actor, the maintenance actor, the OIDC client and the JWKS cache; `AuthSvc` is plain data.
 - **`auth-compress-routes`, `auth-log-redact`:**
   - **Cap:** `pure`
-  - **Description:** The `CompressNever` Wave 7 route for `/auth` and access-log redaction of `/auth` query strings.
+  - **Description:** The `CompressNever` route policy for `/auth` and access-log redaction of `/auth` query strings.
 - **`auth-act-*` (17 actions), `auth-begin-pending`, `auth-stepup-with-password`, `auth-account-created!`, `auth-set-role!`, `auth-revoke-sid!`, `auth-assurance-guard`, `auth-step-up-fresh-p`, `auth-step-up-class`, `auth-step-up-pins-a2`, `passkey-client-js`:**
   - **Cap:** `!io !actors !try !fs-ro`
   - **Description:** The `/auth` routes and the app helpers of §5.7 (`auth-assurance-guard` is `!io !actors !try`, so it fits a `defadmin` `:guard`; the rotated context of `auth-account-created!` and `auth-set-role!` carries an empty CSRF token, refetched through `GET /auth/session`).
@@ -2776,7 +2825,8 @@ See [`lib/SCRIPTING.md`](../lib/SCRIPTING.md) for the complete API, capability t
 - **`suite_runner`:**
   - **File:** [`lib/suite_runner.aln`](../lib/suite_runner.aln)
   - **Capabilities (max):** `pure` + `!io !fs !fs-ro !exec !actors !try` (imports `sh` and `testkit`, so importers need `sh`'s capabilities and cannot use `--strict-types`)
-  - **Key Exports & Role:** Parallel, fail-closed runner for a directory of `*_test.aln` suites (`run-suite-dir`): shebang script suites run with `build/alien-run`, others run `main` with the caller's allowlisted flags (capability-free only under `--caps none`), each in its own temporary directory under a 300 s limit (an explicit skip when no trusted `timeout` exists); allowlisted compiler flags (`suite-flags-ok-p`), result checks (`suite-check-output`, and `wasm-check-output` for `run-wasm-suite-dir`, which wraps and reruns the non-shebang suites as `wasm32-wasi` programs under a sanitized Node >= 20 WASI loader requiring the `__ALIEN_WASM_DONE__:0` marker and exact fixnum 0 from `main`), skip lines with repeats (`suite-skip-lines`) and `PASSED-WITH-SKIPS` summaries (`suite-summary-line`), and the shebang dispatch rule (`suite-script-p`, `dispatch-self-check-p`)
+  - **Key Exports & Role:** Parallel fail-closed runner for `*_test.aln` directories (`run-suite-dir` / `run-wasm-suite-dir`): runs shebang scripts via `build/alien-run` and other suites in isolated temp dirs with allowlisted flags (`suite-flags-ok-p`, 300 s `timeout` cap or explicit `[SKIP]`).
+  - **Checks & Summaries:** `suite-check-output`, `wasm-check-output` (Node `>= 20` WASI runner requiring `__ALIEN_WASM_DONE__:0` and fixnum `0`), `suite-skip-lines`, `suite-summary-line` (`PASSED-WITH-SKIPS`), `suite-script-p`, and `dispatch-self-check-p`.
 - **`san_probe`:**
   - **File:** [`lib/san_probe.aln`](../lib/san_probe.aln)
   - **Capabilities (max):** `pure` + `!io !fs-ro !exec` (imports `sh`)

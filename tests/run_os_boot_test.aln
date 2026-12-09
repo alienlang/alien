@@ -871,7 +871,8 @@
               (out (at res 1))
               (err (at res 2)))
          (cond
-           ((and (fx= rc 0) (s/contains out "MIR-GATE PASS kernel x64=33/33 a64=33/33 user x64=3/3 a64=3/3 export parity=ok"))
+           ((and (fx= rc 0)
+                 (s/contains out "MIR-GATE PASS kernel x64=33/33 a64=33/33 user x64=3/3 a64=3/3 isa=7/7 export parity=ok"))
             (print (s/rstrip-nl out)) "ok")
            ((fx= rc 77)
             (if (fx> (len (s/trim out)) 0)
@@ -922,7 +923,7 @@
   (let ((res (sh/exec-timeout 60 nil argv "")))
     (if (and (fx= (at res 0) 0)
              (s/contains (at res 1)
-               "MIR-GATE PASS kernel x64=33/33 a64=33/33 user x64=3/3 a64=3/3 export parity=ok"))
+               "MIR-GATE PASS kernel x64=33/33 a64=33/33 user x64=3/3 a64=3/3 isa=7/7 export parity=ok"))
       t
       (progn (print-err (cat "FAIL: pristine MIR positive control failed: " (str res))) nil))))
 
@@ -949,27 +950,61 @@
         (sh/rm-rf empty-cwd)
         ok))))
 
-;; Run an independent native alien-ir-verify --strict-unpriv check on one emitted MIR file.
-(def- verify-mir-direct-p ((verifier str) (path str) (want-fns i64)) -> bool (!fs-ro !exec !io)
+;; Run an independent native alien-ir-verify check (strict or non-strict) on one emitted MIR file.
+(def- verify-mir-direct-opts-p ((verifier str) (path str) (strict bool) (want-fns i64)) -> bool (!fs-ro !exec !io)
   (if (not (sh/file-p path))
     (progn (print-err (cat "FAIL: missing emitted MIR file " path)) nil)
-    (let* ((res (sh/exec-timeout 30 nil (list verifier "--strict-unpriv" "--air-file" path) ""))
+    (let* ((argv (if strict (list verifier "--strict-unpriv" "--air-file" path) (list verifier "--air-file" path)))
+           (res (sh/exec-timeout 30 nil argv ""))
            (out (at res 1))
-           (want (cat " mir_fns=" (str want-fns) " mir_insts=")))
-      (if (and (fx= (at res 0) 0) (s/contains out "IR-VERIFY PASS") (s/contains out want))
+           (want (cat " air-file=" path " air_fns=0 mir_fns=" (str want-fns) " mir_insts=")))
+      (if (and (fx= (at res 0) 0) (s/starts-with out "IR-VERIFY PASS (") (s/contains out want))
         t
         (progn (print-err (cat "FAIL: independent MIR verify failed for " path ": " out (at res 2))) nil)))))
 
-;; Independently verify all four emitted MIR dumps without trusting build_boot.aln's own banner.
+;; True when every expected ISA leaf name appears as an xfn_<name> entry in `text`.
+(def- dump-has-all-isa-p ((text str) (names (list str))) -> bool
+  (cond
+    ((null names) t)
+    ((s/contains text (cat "(\"xfn_" (car names) "\"")) (dump-has-all-isa-p text (cdr names)))
+    (t nil)))
+
+;; True when --strict-unpriv rejects a privileged ISA dump with a normal non-zero exit and pinned diagnostic.
+(def- verify-isa-reject-direct-p ((verifier str) (path str)) -> bool (!fs-ro !exec !io)
+  (let* ((res (sh/exec-timeout 30 nil (list verifier "--strict-unpriv" "--air-file" path) ""))
+         (rc (at res 0))
+         (out (at res 1))
+         (both (cat out (at res 2)))
+         (ok (and (fx> rc 0) (not (fx= rc 124)) (fx< rc 128) (not (s/starts-with out "IR-VERIFY PASS ("))
+                  (s/contains both "IR-VERIFY FAIL (")
+                  (s/contains both "forbidden privileged ISA op under --strict-unpriv:"))))
+    (if ok t
+      (progn (print-err (cat "FAIL: independent D4a ISA --strict-unpriv reject failed for " path ": rc="
+                             (str rc) " " both))
+             nil))))
+
+;; Independently verify all four --strict-unpriv MIR dumps plus the dual-gated x86-64-only D4a ISA dump.
 (def- check-mir-independent ((work str)) -> bool (!fs-ro !exec !io)
   (let ((verifier "build/alien-ir-verify"))
     (if (not (sh/exec-p verifier))
       (progn (print-err (cat "FAIL: independent MIR check requires executable " verifier)) nil)
-      (let ((ok (and (verify-mir-direct-p verifier (cat work "/kernel-leaves-x64.mir") 33)
-                     (verify-mir-direct-p verifier (cat work "/kernel-leaves-a64.mir") 33)
-                     (verify-mir-direct-p verifier (cat work "/user-leaves-x64.mir") 3)
-                     (verify-mir-direct-p verifier (cat work "/user-leaves-a64.mir") 3))))
-        (if ok (print "[PASS] independent alien-ir-verify --strict-unpriv (kernel 33/33 + user 3/3 x64 & A64)"))
+      (let* ((ip (cat work "/boot-isa.x64.airdump"))
+             (ia (cat work "/boot-isa.a64.airdump"))
+             (isa-names (list "boot_in8" "boot_out8" "boot_out16" "boot_out32" "boot_rdtsc" "boot_rdmsr" "boot_wrmsr"))
+             (has-isa (and (sh/file-p ip) (dump-has-all-isa-p (read-file ip) isa-names)))
+             (ipass (verify-mir-direct-opts-p verifier ip nil 7))
+             (ok (and (verify-mir-direct-opts-p verifier (cat work "/kernel-leaves-x64.mir") t 33)
+                      (verify-mir-direct-opts-p verifier (cat work "/kernel-leaves-a64.mir") t 33)
+                      (verify-mir-direct-opts-p verifier (cat work "/user-leaves-x64.mir") t 3)
+                      (verify-mir-direct-opts-p verifier (cat work "/user-leaves-a64.mir") t 3)
+                      (if has-isa t
+                        (progn (print-err (cat "FAIL: D4a ISA dump missing one or more expected leaf names: " ip)) nil))
+                      ipass
+                      (verify-isa-reject-direct-p verifier ip)
+                      (if (null (sys-lstat ia)) t
+                        (progn (print-err (cat "FAIL: unexpected boot-isa.a64.airdump: " ia)) nil)))))
+        (if ok
+          (print "[PASS] independent alien-ir-verify (kernel 33/33 + user 3/3 --strict-unpriv x64 & A64; D4a boot-isa 7/7 dual gate)"))
         ok))))
 
 ;; Decimal offset of sym in a `name offset` leaf map text, or "" when absent.
@@ -982,31 +1017,74 @@
     (let ((parts (s/split-ws (car lines))))
       (if (and (fx= (length parts) 2) (equal (car parts) sym)) (cadr parts) (map-off-loop (cdr lines) sym)))))
 
-;; Writes one executable /bin/sh fake verifier per body (each prints for its dump path $3 with count $n).
+;; Writes one executable /bin/sh fake verifier per body.
 (def- write-fake-verifiers ((dir str) (bodies (list str)) (idx i64)) -> (list str) (!fs-ro !fs !exec)
   (if (null bodies) nil
     (let ((p (cat dir "/fake-verify-" (str idx))))
-      (write-file p (cat "#!/bin/sh\ncase \"$3\" in *kernel-leaves*) n=33;; *) n=3;; esac\n" (car bodies) "\n"))
+      (write-file p (cat "#!/bin/sh\n" (car bodies) "\n"))
       (sh/chmod "755" p)
       (cons p (write-fake-verifiers dir (cdr bodies) (fx+ idx 1))))))
 
-;; Fake verifiers: an exact-format control the gate must accept, then PASS lines the anchored raw-stdout check must
-;; reject (stderr only, leading space, wrong mir_fns, wrong air-file, exit 1, a preamble, trailing junk, no newline).
+;; Fake verifiers: index 0 is an exact-format control (accepts 33/33 kernel, 3/3 user, 7/7 non-strict ISA,
+;; rejects strict ISA with the privileged-op diagnostic); 1..8 defeat non-anchored PASS checks; 9 accepts
+;; strict ISA; 10 crashes generically on strict ISA without the privileged-op diagnostic; 11 reports wrong
+;; mir_fns=6 on the non-strict ISA check.
 (def- fake-verifiers ((dir str)) -> (list str) (!fs-ro !fs !exec)
   (let* ((ln "IR-VERIFY PASS (1 ms): air-file=%s air_fns=0 mir_fns=%s mir_insts=7")
+         (fail-isa "IR-VERIFY FAIL (1 ms): %s: [x64-alien-s MIR] xfn_boot_in8@3: forbidden privileged ISA op under --strict-unpriv: 227")
+         (isa-ok (cat "elif [ \"$1\" = \"--air-file\" ]; then\n"
+                      "  case \"$2\" in *boot-isa.x64.airdump) printf '" ln "\\n' \"$2\" \"7\" ;; *) exit 1 ;; esac\n"
+                      "else exit 1; fi"))
+         (ctl (cat "if [ \"$1\" = \"--strict-unpriv\" ]; then\n"
+                   "  case \"$3\" in *boot-isa.x64.airdump) printf '" fail-isa "\\n' \"$3\" >&2; exit 1 ;;\n"
+                   "  *kernel-leaves*) n=33 ;; *) n=3 ;; esac\n"
+                   "  printf '" ln "\\n' \"$3\" \"$n\"\n"
+                   isa-ok))
+         (accept-isa-strict (cat "if [ \"$1\" = \"--strict-unpriv\" ]; then\n"
+                                 "  case \"$3\" in *boot-isa.x64.airdump) n=7 ;; *kernel-leaves*) n=33 ;; *) n=3 ;; esac\n"
+                                 "  printf '" ln "\\n' \"$3\" \"$n\"\n"
+                                 isa-ok))
+         (crash-isa-strict (cat "if [ \"$1\" = \"--strict-unpriv\" ]; then\n"
+                                "  case \"$3\" in *boot-isa.x64.airdump) printf 'crash\\n' >&2; exit 1 ;;\n"
+                                "  *kernel-leaves*) n=33 ;; *) n=3 ;; esac\n"
+                                "  printf '" ln "\\n' \"$3\" \"$n\"\n"
+                                isa-ok))
+         (bad-isa-count (cat "if [ \"$1\" = \"--strict-unpriv\" ]; then\n"
+                             "  case \"$3\" in *boot-isa.x64.airdump) printf '" fail-isa "\\n' \"$3\" >&2; exit 1 ;;\n"
+                             "  *kernel-leaves*) n=33 ;; *) n=3 ;; esac\n"
+                             "  printf '" ln "\\n' \"$3\" \"$n\"\n"
+                             "elif [ \"$1\" = \"--air-file\" ]; then\n"
+                             "  case \"$2\" in *boot-isa.x64.airdump) printf '" ln "\\n' \"$2\" \"6\" ;; *) exit 1 ;; esac\n"
+                             "else exit 1; fi"))
+         (hdr "case \"$3\" in *kernel-leaves*) n=33;; *) n=3;; esac\n")
          (arg " \"$3\" \"$n\""))
     (write-fake-verifiers dir
-      (list (cat "printf '" ln "\\n'" arg) (cat "printf '" ln "\\n'" arg " >&2") (cat "printf ' " ln "\\n'" arg)
-            (cat "printf '" ln "\\n' \"$3\" \"$((n - 1))\"") (cat "printf '" (s/replace-all ln "file=%s" "file=%s.x") "\\n'" arg)
-            (cat "printf '" ln "\\n'" arg "; exit 1") (cat "printf 'note\\n" ln "\\n'" arg)
-            (cat "printf '" ln " extra\\n'" arg) (cat "printf '" ln "'" arg))
+      (list ctl
+            (cat hdr "printf '" ln "\\n'" arg " >&2")
+            (cat hdr "printf ' " ln "\\n'" arg)
+            (cat hdr "printf '" ln "\\n' \"$3\" \"$((n - 1))\"")
+            (cat hdr "printf '" (s/replace-all ln "file=%s" "file=%s.x") "\\n'" arg)
+            (cat hdr "printf '" ln "\\n'" arg "; exit 1")
+            (cat hdr "printf 'note\\n" ln "\\n'" arg)
+            (cat hdr "printf '" ln " extra\\n'" arg)
+            (cat hdr "printf '" ln "'" arg)
+            accept-isa-strict
+            crash-isa-strict
+            bad-isa-count)
       0)))
 
-;; The exact-format fake verifier passes the gate, and every malformed PASS line is rejected.
+;; The exact-format fake verifier passes the gate, and every malformed or ISA-bypassing verifier is rejected.
 (def- fake-verifier-cases-p ((argv (list str)) (fixture str)) -> bool (!fs-ro !fs !exec !io)
   (let ((fakes (fake-verifiers fixture)))
     (and (pristine-mir-control-p (append argv (list (car fakes))))
-         (reject-fakes-p argv (cdr fakes)))))
+         (reject-fakes-p argv (list (nth 1 fakes) (nth 2 fakes) (nth 3 fakes) (nth 4 fakes)
+                                    (nth 5 fakes) (nth 6 fakes) (nth 7 fakes) (nth 8 fakes)))
+         (reject-command-p (append argv (list (nth 9 fakes))) 1
+           "D4a ISA MIR --strict-unpriv did not report privileged-op rejection")
+         (reject-command-p (append argv (list (nth 10 fakes))) 1
+           "D4a ISA MIR --strict-unpriv did not report privileged-op rejection")
+         (reject-command-p (append argv (list (nth 11 fakes))) 1
+           "MIR rejected D4a ISA x86-64"))))
 
 ;; Tail-recursive rejection check over the malformed fake verifiers.
 (def- reject-fakes-p ((argv (list str)) (fakes (list str))) -> bool (!fs-ro !exec !io)
@@ -1033,8 +1111,32 @@
          (reject-mir-edit-p argv km (s/replace-all m ipc (cat "\nboot_ipc " (str (fx+ ipc-n 1)) "\n")) "wrapper export parity")
          (reject-mir-edit-p argv um (s/replace-all (read-file um) "user_key " "user_kex ") mp))))
 
+;; Negative D4a ISA tamper checks: dump, map, wrapper, blob, and unexpected A64 dump rejection.
+(def- isa-negative-cases-p ((argv (list str)) (fixture str)) -> bool (!fs-ro !fs !exec !io)
+  (let* ((ix (cat fixture "/boot-isa.x64.airdump"))
+         (ia (cat fixture "/boot-isa.a64.airdump"))
+         (im (cat fixture "/boot-isa.elf.map"))
+         (iw (cat fixture "/boot-isa.S"))
+         (ielf (cat fixture "/boot-isa.elf"))
+         (ok1 (and (reject-mir-edit-p argv ix (s/replace-all (read-file ix) "xfn_boot_in8" "xfn_boot_in9")
+                     "D4a ISA MIR dump")
+                   (reject-mir-edit-p argv ix "" "D4a ISA MIR dump")
+                   (reject-mir-edit-p argv im "" "leaf map parity")
+                   (reject-mir-edit-p argv im (s/replace-all (read-file im) "boot_rdtsc " "boot_rdtsc 0")
+                     "leaf map parity")
+                   (reject-mir-edit-p argv iw (s/replace-all (read-file iw) ".set boot_rdtsc, boot_isa+"
+                                                ".set boot_rdtsc, boot_isa+9999")
+                     "wrapper export parity")
+                   (reject-mir-edit-p argv iw (cat (read-file iw) ".globl rogue_isa\n.set rogue_isa, boot_isa+0\n")
+                     "wrapper export parity")
+                   (reject-mir-edit-p argv ielf (sub (read-file ielf) 0 64) "wrapper export parity"))))
+    (write-file ia "(xa-air-a64-mir-dump \"bad\" nil nil ())\n")
+    (let ((ok2 (reject-command-p argv 1 "unexpected boot-isa.a64.airdump")))
+      (sys-unlink ia)
+      (and ok1 ok2))))
+
 ;; Reject a missing verifier, divergent architecture names, invalid instructions, alternate export directives,
-;; tampered leaf maps and fake verifiers whose PASS line is not the anchored raw-stdout form.
+;; tampered leaf maps, tampered D4a ISA artifacts and fake verifiers whose PASS line is not anchored.
 (def- mir-negative-cases-p ((work str) (fixture str) (arun str)) -> bool (!fs-ro !fs !exec !io)
   (let ((argv (list arun "--lib-dir" "lib" (boot-build-script) "--check-mir" fixture))
         (ka64 (cat fixture "/kernel-leaves-a64.mir"))
@@ -1046,10 +1148,11 @@
     (and (copy-leaf-files work fixture
            (list "kernel-leaves.elf" "kernel-leaves.elf.map" "kernel-leaves.S" "kernel-leaves-x64.mir"
                  "kernel-leaves-a64.mir" "user-leaves.elf" "user-leaves.elf.map" "user-leaves.S" "user-leaves-x64.mir"
-                 "user-leaves-a64.mir"))
+                 "user-leaves-a64.mir" "boot-isa.elf" "boot-isa.elf.map" "boot-isa.S" "boot-isa.x64.airdump"))
          (pristine-mir-control-p argv)
          (fake-verifier-cases-p argv fixture)
          (map-negative-cases-p argv fixture)
+         (isa-negative-cases-p argv fixture)
          (reject-mir-edit-p argv kwrap (s/replace-all (read-file kwrap) "\n.globl boot_ipc\n" "\n.weak boot_ipc\n.globl boot_ipc\n")
            "wrapper export parity")
          (reject-mir-edit-p argv kwrap
@@ -2085,18 +2188,29 @@
          (progn (print (cat "[PASS] kvm_boot strict CLI parsing: " (str (fx+ 1 (length cases))) " bad vectors exit 2 with Usage:"))
                 t))))
 
-;; EXIT_NO_KVM (77): a missing KVM device, or one that is not a KVM device, exits 77 with a [SKIP] diagnostic in
-;; script, interactive and CPUID-mask modes, after the kernel, script and disk were validated.
-(def- check-no-kvm-77-p ((work str) (elf-path str) (vmm str)) -> bool (!fs-ro !exec !io)
+;; EXIT_NO_KVM (77): a missing, non-KVM (/dev/null), directory, or FIFO KVM device exits 77 with a [SKIP]
+;; diagnostic in script, interactive and CPUID-mask modes, after the kernel, script and disk were validated.
+(def- check-no-kvm-77-p ((work str) (elf-path str) (vmm str)) -> bool (!fs-ro !fs !exec !io)
   (let* ((base (list vmm "--kernel" elf-path "--disk" (cat work "/elf-guard.img")))
          (scr (list "--script" (cat work "/elf-guard.script")))
          (nk (list "--kvm-dev" "/nonexistent/w20-no-kvm"))
-         (cases (list (append base (append scr nk)) (append base (append scr (list "--kvm-dev" "/dev/null")))
-                      (append base nk) (append base (append scr (append nk (list "--nosmap" "--noumip" "--timeout" "5"))))))
+         (kfifo (cat work "/no-kvm-fifo"))
+         (mk (sh/which "mkfifo"))
+         (_ (if (sys-lstat kfifo) (sys-unlink kfifo)))
+         (made (and mk (fx= (at (sh/exec-timeout 10 nil (list mk kfifo) "") 0) 0)))
+         (cases (append
+                  (list (append base (append scr nk))
+                        (append base (append scr (list "--kvm-dev" "/dev/null")))
+                        (append base (append scr (list "--kvm-dev" work)))
+                        (append base nk)
+                        (append base (append scr (append nk (list "--nosmap" "--noumip" "--timeout" "5")))))
+                  (if made (list (append base (append scr (list "--kvm-dev" kfifo)))) nil)))
          (why (rc77-loop cases 0)))
+    (if made (sys-unlink kfifo))
+    (if (not made) (print "[SKIP] kvm_boot FIFO --kvm-dev EXIT_NO_KVM(77): mkfifo not found"))
     (if (fx= (len why) 0)
-      (progn (print (cat "[PASS] kvm_boot EXIT_NO_KVM (77) propagation: " (str (length cases)) "/" (str (length cases))
-                         " missing or non-KVM device runs exit 77"))
+      (progn (print (cat "[PASS] kvm_boot EXIT_NO_KVM (77) propagation (missing, /dev/null, dir, FIFO): "
+                         (str (length cases)) "/" (str (length cases)) " unavailable-KVM runs exit 77"))
              t)
       (progn (print-err (cat "FAIL: kvm_boot EXIT_NO_KVM propagation: " why)) nil))))
 

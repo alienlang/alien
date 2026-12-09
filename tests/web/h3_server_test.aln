@@ -266,6 +266,38 @@
     (check "H3 DATA is still illegal before HEADERS, even if empty" (null (h3/h3-parse-request (cat empty rh))))
     8))
 
+;; Unwrap an Ok H3Response body, or "".
+(def- probe-ok-body ((r (res/Result h3/H3Response sym))) -> str
+  (match r ((res/Ok resp) (h3/h3response-body resp)) ((res/Err _) "")))
+
+;; True when a probe result is Err with the exact expected error tag.
+(def- probe-err-eq ((r (res/Result h3/H3Response sym)) (want sym)) -> bool
+  (match r ((res/Ok _) nil) ((res/Err e) (eq e want))))
+
+;; Dynamic-QPACK field sections share the request deadline: a peer that answers one interim response's field
+;; section after another (as unblocking inserts would) cannot hold the client past it, sub-millisecond remaining
+;; windows round up to 1 ms and report 'timeout (not 'invalid-response), and malformed headers stay 'invalid-response.
+(def- test-qpack-interim-deadline () -> i64 (!io !actors)
+  (let* ((interim (h3/h3-encode-frame (h3/H3Headers (h3/qpack-encode-field-section (list (cons ":status" "103"))))))
+         (trailers (h3/h3-encode-frame (h3/H3Headers (h3/qpack-encode-field-section (list (cons "x-trailer" "v"))))))
+         (wire (cat (bytes-concat (repeat-pieces interim 8 nil)) (message-head t) (h3/h3-encode-frame (h3/H3Data "ok")) trailers))
+         (bad-wire (h3/h3-encode-frame (h3/H3Headers (h3/qpack-encode-field-section (list (cons ":status" "bad"))))))
+         (all (h3/h3-qpack-parse-probe wire 0 0))
+         (t0 (sys-time-ns))
+         (slow (h3/h3-qpack-parse-probe wire 100 400000))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (subms (h3/h3-qpack-parse-probe wire 50 500))
+         (bad (h3/h3-qpack-parse-probe bad-wire 0 400000)))
+    (check "H3 dynamic-QPACK parse decodes 8 interim responses, the final one and trailers"
+      (and (equal (probe-ok-body (car all)) "ok") (fx= (cdr all) 10)))
+    (check "H3 dynamic-QPACK decodes stop at the request deadline with Err 'timeout"
+      (and (probe-err-eq (car slow) 'timeout) (fx> (cdr slow) 0) (fx< (cdr slow) 10) (fx< ms 2500)))
+    (check "H3 dynamic-QPACK sub-millisecond deadline rounds up to 1 ms and reports Err 'timeout"
+      (and (probe-err-eq (car subms) 'timeout) (fx= (cdr subms) 1)))
+    (check "H3 dynamic-QPACK malformed response within deadline still reports Err 'invalid-response"
+      (and (probe-err-eq (car bad) 'invalid-response) (fx= (cdr bad) 1)))
+    4))
+
 ;; Build a bounded wire fixture from repeated frame pairs without repeated string concatenation.
 (def- repeat-pieces ((piece str) (n i64) (acc (list str))) -> (list str)
   (if (fx= n 0) acc (repeat-pieces piece (fx- n 1) (cons piece acc))))
@@ -814,6 +846,8 @@
   (let* ((units (fx+ (test-alt-svc) (fx+ (test-early-data) (fx+ (test-fields) (fx+ (test-status-host-cfg) (fx+ (test-admit-finalize) (test-w4-framing)))))))
          (reqs (fx+ (run-live) (fx+ (run-bound) (fx+ (run-pool-hygiene) (fx+ (run-gate-timeout-leak) (run-qpack-enc-cap0-live)))))))
     (print (cat "PASS h3_server_test: units="
-                (str (fx+ units (fx+ (test-small-data) (fx+ (test-frame-budget) (fx+ (test-interim-ctl-dyn-trailers) (test-qpack-enc-cap-and-trickle))))))
+                (str (fx+ units (fx+ (test-small-data) (fx+ (test-frame-budget) (fx+ (test-interim-ctl-dyn-trailers)
+                                                                                     (fx+ (test-qpack-enc-cap-and-trickle)
+                                                                                          (test-qpack-interim-deadline)))))))
                 " live-requests=" (str reqs)))
     0))
