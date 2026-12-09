@@ -3,6 +3,7 @@
 (import touch.bc_emit :as bc)
 (import touch.aot_c11 :as aot)
 (import touch.aot_arm64 :as arm64)
+(import touch.aot_wasm32 :as wasm32)
 (import touch.ambp_stream :as amb)
 (import touch.dev_server :as ds)
 (import sh :as sh)
@@ -28,7 +29,8 @@
 (def- usage ((rc i64)) -> i64 !io
   (print "Usage (from repository root):")
   (print "  touch_cli.aln dev APP.aln [--port N] [--ws-port N] [--host-bin PATH | --key FILE] [--web-dir DIR] [--android-out adb|PATH] [--once]")
-  (print "  touch_cli.aln build APP.aln --target ambc|aot-c11|ios-arm64|android-arm64|android-apk --out DIR [--release] [--aot-only] [--direct-arm64]")
+  (print "  touch_cli.aln build APP.aln --target ambc|aot-c11|ios-arm64|android-arm64|android-apk|wasm|all --out DIR [--release] [--aot-only] [--direct-arm64] [--a11y-strict]")
+  (print "  touch_cli.aln a11y-lint [--strict] APP.aln")
   (print "  touch_cli.aln symbolicate LINEMAP.tsv FN_ID PC_OFFSET")
   (print "  touch_cli.aln test [--quick] [--out SCRATCH_DIR]")
   rc)
@@ -352,10 +354,34 @@
                  (if (and (apk-native cc pack dir src release) (assemble-apk tools jdk platform dir pack out release))
                    (publish (cat dir "/app.apk") (cat out "/app.apk")) 1))))))))))
 
+;; Emit a Direct Wasm32 AOT module (`app.aot.wasm`), verify Wasm v1 magic & zero VM/reload/tape symbols.
+(def- build-wasm ((source-path str) (src str) (dir str) (out str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (match (wasm32/aot-wasm32-compile-src src)
+    ((wasm32/WasmAotErr code msg) (fail (cat "Wasm32 AOT (" (str code) "): " msg)))
+    ((wasm32/WasmAotOk bytes)
+     (let ((staged (cat dir "/app.aot.wasm")))
+       (if (or (< (len bytes) 8)
+               (not (= (byte bytes 0) 0))
+               (not (equal (sub bytes 1 4) "asm"))
+               (s/contains bytes "am_vm_invoke")
+               (s/contains bytes "am_dev_tape")
+               (s/contains bytes "hot_reload"))
+         (fail "Wasm32 AOT artifact failed magic or release symbol audit")
+         (progn
+           (write-file staged bytes)
+           (let ((pub (publish staged (cat out "/app.aot.wasm"))))
+             (if (= pub 0)
+               (progn
+                 (print (cat "[PASS] Wasm32 AOT release artifact: " (str (len bytes)) " B (0 VM/reload/tape symbols)"))
+                 (write-linemap source-path src out))
+               pub))))))))
+
 ;; Route checked source through the requested builder in a private temporary workspace.
-(def- build-app ((source str) (target str) (out str) (release bool) (aot-only bool) (direct bool)) -> i64 (!io !fs !fs-ro !exec !try)
+(def- build-app ((source str) (target str) (out str) (release bool) (aot-only bool)
+                 (direct bool) (a11y-strict bool)) -> i64 (!io !fs !fs-ro !exec !try)
   (cond
     ((not (sh/file-p source)) (fail (cat "not a regular file: " source)))
+    ((and a11y-strict (not (= (a11y-lint-command (list "--strict" source)) 0))) 1)
     ((not (sh/mkdir-p out)) (fail (cat "cannot create directory: " out)))
     (t
      (let ((src (read-file source)))
@@ -366,6 +392,12 @@
               (if (null data) 1
                 (progn (write-file staged data) (publish staged (cat out "/app.ambc"))))))
            ((equal target "android-apk") (build-apk src release dir out))
+           ((equal target "wasm") (build-wasm source src dir out))
+           ((equal target "all")
+            (let* ((r-ios (build-aot source src "ios-arm64" release aot-only direct dir out))
+                   (r-and (if (= r-ios 0) (build-aot source src "android-arm64" release aot-only direct dir out) r-ios))
+                   (r-wasm (if (= r-and 0) (build-wasm source src dir out) r-and)))
+              r-wasm))
            (t (build-aot source src target release aot-only direct dir out)))))))))
 
 ;; Decode only fixed-size lowercase hex from the private binary adapter pipe.
@@ -588,11 +620,15 @@
 
 ;; Validate target and output before reading the input program.
 (def- build-command ((path str) (args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((opts (options args (list "--target" "--out") (list "--release" "--aot-only" "--direct-arm64") (map))))
+  (let ((opts (options args (list "--target" "--out")
+                       (list "--release" "--aot-only" "--direct-arm64" "--a11y-strict") (map))))
     (if (null opts) (usage 2)
       (let ((target (get-or opts "--target" "")) (out (get-or opts "--out" "")))
-        (if (and (not (equal out "")) (member target (list "ambc" "aot-c11" "ios-arm64" "android-arm64" "android-apk")))
-          (build-app path target out (has opts "--release") (has opts "--aot-only") (has opts "--direct-arm64")) (usage 2))))))
+        (if (and (not (equal out ""))
+                 (member target (list "ambc" "aot-c11" "ios-arm64" "android-arm64" "android-apk" "wasm" "all")))
+          (build-app path target out (has opts "--release") (has opts "--aot-only")
+                     (has opts "--direct-arm64") (has opts "--a11y-strict"))
+          (usage 2))))))
 
 ;; Listen on an explicit local port, or let the kernel reserve one without a race.
 (def- dev-command ((path str) (args (list str))) -> i64 (!io !fs !fs-ro !exec !try)

@@ -1279,7 +1279,17 @@ template <typename C> inline auto al_reverse(const C& xs) {
           al_sym("st"),
           al_sym("olen")
         ),
-        sexp(al_sym("call-void"), "rt_w1d_aead_zero_buf", al_sym("scr"), int64_t{192})
+        sexp(al_sym("call-void"), "rt_w1d_aead_zero_buf", al_sym("scr"), int64_t{192}),
+        sexp(
+          al_sym("call-void"),
+          "rt_w1d_blake2b_compress",
+          al_sym("st"),
+          sexp(al_sym("ptr->i64"), al_sym("blk")),
+          int64_t{0},
+          int64_t{0},
+          int64_t{0}
+        ),
+        sexp(al_sym("call-void"), "rt_w1d_aead_zero_buf", al_sym("st"), int64_t{64})
       )
     ),
     sexp(

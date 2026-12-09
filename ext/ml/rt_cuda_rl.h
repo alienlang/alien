@@ -173,6 +173,7 @@ RL_DEV float rl_row_lse(const void *logits, u64 row_off, int V, int is_bf16, u32
     }
     rl_bar();
     float row_max = smem[0];
+    rl_bar(); /* WAR fence: all threads read smem[0] before any writes smem[warp] */
 
     float se = 0.0f;
     if (is_bf16) {
@@ -1182,6 +1183,7 @@ static const char RT_CUDA_RL_PTX[] =
     "  setp.eq.s32   %p182, %r323, 0;\n"
     "  bar.sync 0;\n"
     "  ld.shared.f32   %f34, [_ZZ14rl_logprob_fwdE4smem];\n"
+    "  bar.sync 0;\n"
     "  @%p182 bra   $L__BB0_54;\n"
     "  and.b32    %r204, %r47, 7;\n"
     "  setp.eq.s32   %p147, %r204, 0;\n"
@@ -2729,6 +2731,7 @@ static const char RT_CUDA_RL_PTX[] =
     "  setp.eq.s32   %p271, %r70, 0;\n"
     "  bar.sync 0;\n"
     "  ld.shared.f32   %f35, [_ZZ20rl_weighted_xent_bwdE4smem];\n"
+    "  bar.sync 0;\n"
     "  @%p271 bra   $L__BB1_54;\n"
     "  and.b32    %r228, %r68, 7;\n"
     "  setp.eq.s32   %p149, %r228, 0;\n"
@@ -5096,6 +5099,7 @@ static const char RT_CUDA_RL_PTX[] =
     "$L__BB2_42:\n"
     "  bar.sync 0;\n"
     "  ld.shared.f32   %f34, [_ZZ15rl_grpo_fwd_bwdE4smem];\n"
+    "  bar.sync 0;\n"
     "  @%p7 bra   $L__BB2_54;\n"
     "  and.b32    %r240, %r79, 7;\n"
     "  setp.eq.s32   %p147, %r240, 0;\n"

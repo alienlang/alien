@@ -473,7 +473,9 @@ function xaAirRtW1dBlake2bDrivers() {
           ]
         ],
         [sym("memcpy"), [sym("i64->ptr"), [sym("+"), sym("oo"), 16n]], sym("st"), sym("olen")],
-        [sym("call-void"), "rt_w1d_aead_zero_buf", sym("scr"), 192n]
+        [sym("call-void"), "rt_w1d_aead_zero_buf", sym("scr"), 192n],
+        [sym("call-void"), "rt_w1d_blake2b_compress", sym("st"), [sym("ptr->i64"), sym("blk")], 0n, 0n, 0n],
+        [sym("call-void"), "rt_w1d_aead_zero_buf", sym("st"), 64n]
       ]
     ],
     [

@@ -4858,7 +4858,8 @@ fun xaXaoUnitPreludeSlice(uforms: Any?, uidStr: Any?): Any? {
             return listOf(listOf("xao-unit-pre", types, mods, null, null, null, pubDefs, null))
         }
         xaXaoUnitHasExpMacP(u0) == null -> {
-            return listOf(listOf("xao-unit-pre", types, mods, null, null, null, pubDefs, null))
+            val pr = xaXaoPrivMacExtRefs(u0, typesAvl)
+            return listOf(listOf("xao-unit-pre", types, mods, null, null, pr.second, pubDefs, pr.first))
         }
         xaXaoUnitHasImportP(u0) != null -> {
             return listOf(listOf("xao-unit-pre", types, mods, true, null, true, pubDefs, null))

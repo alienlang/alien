@@ -1,7 +1,7 @@
 ;;; Offline-first task ledger for browsers: AlienDB WAL frames are produced and replayed inside Wasm, and the
 ;;; host only persists bytes (localStorage, IndexedDB or OPFS). Pure core modules only, zero host imports.
-;;; build/alien --target wasm32 --lib --caps none --strict-types -O2 --wasm-strip --wasm-min-pages 16 \
-;;;   --lib-dir lib --file examples/db/offline_wasm_app.aln --out-obj /tmp/offline.wasm
+;;; build/alien --target wasm32 --lib --caps none --strict-types -O2 --wasm-strip --wasm-compact --wasm-no-eh \
+;;;   --wasm-min-pages 16 --lib-dir lib --file examples/db/offline_wasm_app.aln --out-obj /tmp/offline.wasm
 ;;; node examples/db/offline_wasm_demo.mjs /tmp/offline.wasm   (or bun; no argument builds the module itself)
 ;;;
 ;;; ABI (every argument and result is an i64 or a NUL-terminated c-str; --caps none has no pointer writes):
@@ -18,6 +18,11 @@
 
 ;; The one table: tasks(id, done, cost, title), table id 1.
 (def- TASKS () -> i64 1)
+
+;; Hard upper bounds: hex log matches embed_wasm_wal's 16 MiB binary cap; cost cap prevents i61 sum overflow.
+(def- MAX-TITLE-BYTES () -> i64 200)
+(def- MAX-COST () -> i64 1000000000000)
+(def- MAX-LOG-HEX () -> i64 (fx* 2 (w/WAL-MAX-BYTES)))
 
 ;; Empty schema template: replay rebuilds rows against exactly this table definition.
 (def- template () -> st/DbSnap
@@ -52,16 +57,23 @@
   (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48)) ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
         ((and (fx>= c 65) (fx<= c 70)) (fx- c 55)) (t -1)))
 
-;; Decode hex digits from i into bytes onto acc, or nil on an odd length or a bad digit.
-(def- unhex ((h str) (i i64) (acc (list str))) -> (? str)
-  (if (fx>= (fx+ i 1) (len h)) (if (fx= i (len h)) (bytes-concat (reverse acc)) nil)
+;; Decode hex digits from i into !strbuf out, or nil on a bad digit.
+(def- unhex-loop ((h str) (i i64) (n i64) (out !strbuf)) -> (? str)
+  (if (fx>= i n) (strbuf-to-str out)
     (let ((a (hexv (byte h i))) (b (hexv (byte h (fx+ i 1)))))
-      (if (or (fx< a 0) (fx< b 0)) nil (unhex h (fx+ i 2) (cons (bytes-byte (fx+ (fx* a 16) b)) acc))))))
+      (if (or (fx< a 0) (fx< b 0)) nil
+        (unhex-loop h (fx+ i 2) n (strbuf-push-byte! out (fx+ (fxshl a 4) b)))))))
 
-;; Replay a hex-encoded persisted log expecting generation gen.
+;; Decode an even-length hex string into raw bytes using !strbuf, or nil on odd length or invalid digits.
+(def- unhex ((h str)) -> (? str)
+  (let ((n (len h)))
+    (if (fx= (fxand n 1) 1) nil (unhex-loop h 0 n (strbuf-new (fxshr n 1))))))
+
+;; Replay a bounded hex-encoded persisted log expecting generation gen.
 (def- replay ((gen i64) (log-hex str)) -> (res/Result (tuple st/DbSnap i64 i64) str)
-  (let ((raw (unhex log-hex 0 nil)))
-    (if (null raw) (res/Err "log is not hex") (w/wasm-wal-replay (template) (SCHEMA-ID) gen raw))))
+  (if (fx> (len log-hex) (MAX-LOG-HEX)) (res/Err "log exceeds offline size bound")
+    (let ((raw (unhex log-hex)))
+      (if (null raw) (res/Err "log is not hex") (w/wasm-wal-replay (template) (SCHEMA-ID) gen raw)))))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. Writer: header + base, one frame per offline commit, compaction
@@ -71,9 +83,10 @@
 (def ofl-init ((gen i64) (k i64)) -> i64
   (emit (w/wasm-wal-init (template) (SCHEMA-ID) gen) k))
 
-;; One upsert commit at lsn (lsn must follow the last replayed lsn).
+;; One upsert commit at lsn (lsn must follow the last replayed lsn; rejects out-of-range cost or oversized title).
 (def ofl-put ((lsn i64) (id i64) (done i64) (cost i64) (title str) (k i64)) -> i64
-  (emit (w/wasm-wal-append-put (template) lsn (TASKS) (task-row id (fx= done 1) cost title)) k))
+  (if (or (fx< cost 0) (fx> cost (MAX-COST)) (fx> (len title) (MAX-TITLE-BYTES))) -1
+    (emit (w/wasm-wal-append-put (template) lsn (TASKS) (task-row id (fx= done 1) cost title)) k)))
 
 ;; One delete commit at lsn.
 (def ofl-del ((lsn i64) (id i64) (k i64)) -> i64

@@ -539,7 +539,7 @@
          (fenced-db (stor/make-diskdb (stor/diskdb-dir d1) (stor/diskdb-mode d1) (stor/diskdb-epoch d1)
                       (stor/diskdb-wal-bytes d1) (stor/diskdb-ckpt-thresh d1) fenced-eng
                       (stor/diskdb-crc-tbl d1) (stor/diskdb-wal-fd d1) (stor/diskdb-lock-fd d1)
-                      (stor/diskdb-wal-scratch d1) (stor/diskdb-wal-alloc-end d1)))
+                      (stor/diskdb-wal-scratch d1) (stor/diskdb-wal-alloc-end d1) (stor/diskdb-last-ckpt-err d1)))
          (wres (pitr/pitr-vacuum-wal fenced-db))
          (wal-still-there (not (null (sys-lstat (cat fdb-dir "/wal.1.adbw")))))
          (_cl (stor/disk-db-close d1))
@@ -673,6 +673,67 @@
                                   "already exists"))))
     (and ok-m1a ok-m1b ok-l1-lsn ok-l1-ts ok-l3-idem ok-l3-diff)))
 
+;; Verify H4 (file-byte-size crash on stray ckpt.1.adbc + wal.1.adbw), P3 (prune low-water mark),
+;; M1 (archive-checked WAL vacuum), and M2 (PitrTargetTs inside coarse archive segment fails closed).
+(def- test-pitr-regressions-m2 ((work str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((uuid "77889900aabbccdd")
+         (db-dir (cat work "/m2_db"))
+         (bkp-dir (cat work "/m2_bkp"))
+         (arch-dir (cat work "/m2_arch"))
+         (d0 (match (stor/disk-db-create db-dir uuid (stor/DurableTier2Sync) 10000 1048576)
+               ((res/Ok d) d)
+               ((res/Err e) (error (dbt/db-err-msg e)))))
+         (d1 (exec-ops-ddb d0 (list (st/TxnSchemaReg (accounts-schema)))))
+         (d2 (exec-ops-ddb d1 (list (st/TxnPut 1 1 (mk-acct 1 "alice" 100)))))
+         (base-lsn (st/dbsnap-lsn (stor/diskdb-snap d2)))
+         (_bkp (match (pitr/pitr-backup-online d2 bkp-dir 1000)
+                 ((res/Ok m) m)
+                 ((res/Err e) (error (dbt/db-err-msg e)))))
+         ;; Commit two more txns and archive live WAL with single archive timestamp 2000 (coarse ts).
+         (d3 (exec-ops-ddb d2 (list (st/TxnPut 1 2 (mk-acct 2 "bob" 200)))))
+         (d4 (exec-ops-ddb d3 (list (st/TxnPut 1 3 (mk-acct 3 "carol" 300)))))
+         (_a1 (match (pitr/pitr-archive-disk-wal d4 arch-dir 1 base-lsn 2000)
+                ((res/Ok x) x)
+                ((res/Err e) (error (dbt/db-err-msg e)))))
+         ;; M2: PitrTargetTs 1500 falls strictly between backup-ts (1000) and coarse segment ts (2000) -> fail closed!
+         (ok-m2-mid (chk "M2-coarse-ts-mid-segment-fails-closed"
+                      (err-has-p (pitr/pitr-restore-to-ts bkp-dir arch-dir 1500) "coarse-timestamp")))
+         ;; M2: Exact archive boundary ts=2000 still succeeds!
+         (ok-m2-exact (chk "M2-coarse-ts-exact-boundary-ok"
+                        (match (pitr/pitr-restore-to-ts bkp-dir arch-dir 2000)
+                          ((res/Ok s) (and (fx= (row-bal s 2) 200) (fx= (row-bal s 3) 300)))
+                          ((res/Err _) nil))))
+         ;; M1: Commit unarchived txn -> pitr-vacuum-wal-with-archive must refuse!
+         (d5 (exec-ops-ddb d4 (list (st/TxnPut 1 4 (mk-acct 4 "dave" 400)))))
+         (ok-m1-refuse (chk "M1-vacuum-with-archive-refuses-unarchived"
+                         (err-has-p (pitr/pitr-vacuum-wal-with-archive d5 arch-dir) "unarchived")))
+         ;; Archive remaining txn and checkpoint once so epoch advances to 2.
+         (_a2 (match (pitr/pitr-archive-disk-wal d5 arch-dir 2 (st/dbsnap-lsn (stor/diskdb-snap d4)) 2500)
+                ((res/Ok x) x)
+                ((res/Err e) (error (dbt/db-err-msg e)))))
+         (d6 (match (stor/disk-db-checkpoint d5)
+               ((res/Ok d) d)
+               ((res/Err e) (error (dbt/db-err-msg e)))))
+         ;; H4: Plant stray ckpt.1.adbc (2048B) + wal.1.adbw (1024B) and call pitr-vacuum-wal-with-archive!
+         (stray-ck (cat db-dir "/ckpt.1.adbc"))
+         (stray-wal (cat db-dir "/wal.1.adbw"))
+         (_p1 (bytes-write-file (bytes-from-tvec (u8-vec-make 2048 65) 0 2048) stray-ck 420))
+         (_p2 (bytes-write-file (bytes-from-tvec (u8-vec-make 1024 66) 0 1024) stray-wal 420))
+         (vres (pitr/pitr-vacuum-wal-with-archive d6 arch-dir))
+         (ok-h4-p3 (chk "H4-P3-stray-epoch-reclaimed-no-crash"
+                     (match vres
+                       ((res/Err _) (let ((_c (stor/disk-db-close d6))) nil))
+                       ((res/Ok wout)
+                        (let* ((d7 (pitr/walvacuumout-db wout))
+                               (rep (pitr/walvacuumout-report wout))
+                               (gone1 (null (sys-lstat stray-ck)))
+                               (gone2 (null (sys-lstat stray-wal)))
+                               (has-lwm (not (null (sys-lstat (cat db-dir "/pitr.pruned")))))
+                               (recl (pitr/vacuumreport-bytes-reclaimed rep))
+                               (_c (stor/disk-db-close d7)))
+                          (and gone1 gone2 has-lwm (fx>= recl 3072))))))))
+    (and ok-m2-mid ok-m2-exact ok-m1-refuse ok-h4-p3)))
+
 ;; Run all PITR and unified vacuum torture suites inside fresh scratch directories.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((ok1 (in-storage-scratch "e2e" test-pitr-e2e))
@@ -681,7 +742,8 @@
          (ok4 (in-storage-scratch "regfs" test-pitr-regressions-fs))
          (ok5 (in-storage-scratch "regvac" test-pitr-regressions-vac))
          (ok6 (in-storage-scratch "m10live" test-pitr-live-disk-wal))
-         (ok7 (in-storage-scratch "regr2" test-pitr-regressions-r2)))
-    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7)
+         (ok7 (in-storage-scratch "regr2" test-pitr-regressions-r2))
+         (ok8 (in-storage-scratch "regm2" test-pitr-regressions-m2)))
+    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8)
       (let ((_ (print "ALL PITR TESTS PASSED"))) 0)
       (let ((_ (print "PITR TESTS FAILED"))) 1))))

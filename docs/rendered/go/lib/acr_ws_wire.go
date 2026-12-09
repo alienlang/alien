@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 59 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 50 fns, 0 structs | 2 effectful]
 package acr_ws_wire
 
 // Alien semantics helpers used below
@@ -49,8 +49,6 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
-func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
-func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
 func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
@@ -81,7 +79,6 @@ func alAt(v any, i int64) any {
 		return nil
 	}
 }
-func alVecRef(v any, i int64) any { return alAt(v, i) }
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -114,26 +111,6 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alInt(x any) int64 {
-	switch v := x.(type) {
-	case int64:
-		return v
-	case int:
-		return int64(v)
-	case float64:
-		return int64(v)
-	case string:
-		var n int64
-		neg := false
-		i := 0
-		if i < len(v) && v[i] == '-' { neg = true; i++ }
-		for ; i < len(v) && v[i] >= '0' && v[i] <= '9'; i++ { n = n*10 + int64(v[i]-'0') }
-		if neg { return -n }
-		return n
-	default:
-		return 0
-	}
-}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alPut(m any, k, v any) any {
@@ -150,27 +127,6 @@ func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k
 // module acr_ws_wire
 
 // export: u16-be-at, u32-be-at, acr-ws-sha1, acr-ws-base64-encode, acr-ws-accept-key, ws-valid-client-key-p, bytes-ct-eq, acr-ws-rand-bytes, trim-ows, wire-atom-p, header-has-token-ci, head-framing-ok-p, parse-headers-loop, ws-xor-mask-chunks, ws-unmask, encode-ws-frame, ws-valid-utf8-p, encode-close-payload, ws-valid-opcode-p, ws-valid-close-code-p, ws-fast-plen
-
-// Mask a fixnum to unsigned 32 bits.
-// local
-func u32(x int64) int64 {
-	return (x & 4294967295)
-}
-
-// Add two 32-bit words modulo 2^32.
-// local
-func u32Plus(a int64, b int64) int64 {
-	return (alWrap((a + b)) & 4294967295)
-}
-
-// Overflow-safe 32-bit left rotation by n (1 <= n <= 31) within 61-bit signed fixnums.
-// local
-func u32Rotl(v int64, n int64) int64 {
-	v32 := (v & 4294967295)
-	rshift := alWrap((32 - n))
-	loMask := alWrap((alWrap(alShl(1, rshift)) - 1))
-	return (alWrap(alShl((v32 & loMask), n)) | alShr(v32, rshift))
-}
 
 // Encode an unsigned 32-bit word as 4 big-endian bytes.
 // local
@@ -194,116 +150,9 @@ func u32BeAt(s string, i int64) int64 {
 	return (alWrap(alShl(u16BeAt(s, i), 16)) | u16BeAt(s, alWrap((i + 2))))
 }
 
-// Build n zero bytes tail-recursively.
-// local
-func zeroBytesLoop(n int64, acc []string) string {
-	if (n <= 0) {
-		return bytesConcat(acc)
-	} else if (n >= 8) {
-		return zeroBytesLoop(alWrap((n - 8)), alCons(bytesU64(0), acc))
-	} else {
-		return zeroBytesLoop(0, alCons(alSub(bytesU64(0), 0, n), acc))
-	}
-}
-
-// Return a string of n zero bytes.
-// local
-func zeroBytes(n int64) string {
-	return zeroBytesLoop(n, nil)
-}
-
-// Pad message according to RFC 3174 Section 4 (0x80, zero pad to 56 mod 64, 64-bit BE bit length).
-// local
-func sha1Pad(msg string) string {
-	ml := alLen(msg)
-	mlBits := (ml * 8)
-	rem := alMod(alWrap((ml + 1)), 64)
-	zerosNeeded := func() any { if (rem <= 56) { return alWrap((56 - rem)) }; return alWrap((120 - rem)) }()
-	hiBits := alInt(alDiv(mlBits, 4294967296))
-	loBits := alInt(alMod(mlBits, 4294967296))
-	return alCat(msg, bytesByte(128), zeroBytes(zerosNeeded), bytesU32Be(hiBits), bytesU32Be(loBits))
-}
-
-// Fill the 80-word SHA-1 message schedule in-place on a uniquely owned 80-limb !i64-vec.
-// local
-func sha1Schedule(msg string, off int64, tIdx int64, w []int64 /* len=80 */) []int64 /* len=80 */ {
-	if (tIdx >= 80) {
-		return w
-	} else {
-		word := func() any {
-			if (tIdx < 16) {
-				return u32BeAt(msg, alWrap((off + alWrap((tIdx * 4)))))
-			} else {
-				return u32Rotl(
-					((alVecRef(w, alWrap((tIdx - 3))) ^ alVecRef(w, alWrap((tIdx - 8)))) ^ (alVecRef(w, alWrap((tIdx - 14))) ^ alVecRef(w, alWrap((tIdx - 16))))),
-					1,
-				)
-			}
-		}()
-		var w1 []int64 /* len=80 */ = i64VecSet(w, tIdx, word)
-		return sha1Schedule(msg, off, alWrap((tIdx + 1)), w1)
-	}
-}
-
-// Run the 80 SHA-1 compression rounds on one 64-byte block and return updated (tuple h0..h4).
-// local
-func sha1Rounds(w []int64 /* len=80 */, tIdx int64, a int64, b int64, c int64, d int64, e int64, h0 int64, h1 int64, h2 int64, h3 int64, h4 int64) []any {
-	if (tIdx >= 80) {
-		return []any{u32Plus(h0, a), u32Plus(h1, b), u32Plus(h2, c), u32Plus(h3, d), u32Plus(h4, e)}
-	} else {
-		nb := (b ^ 4294967295)
-		f := func() any {
-			if (tIdx < 20) {
-				return ((b & c) | (nb & d))
-			} else if (tIdx < 40) {
-				return ((b ^ c) ^ d)
-			} else if (tIdx < 60) {
-				return (((b & c) | (b & d)) | (c & d))
-			} else {
-				return ((b ^ c) ^ d)
-			}
-		}()
-		k := func() any {
-			if (tIdx < 20) {
-				return 1518500249
-			} else if (tIdx < 40) {
-				return 1859775393
-			} else if (tIdx < 60) {
-				return 2400959708
-			} else {
-				return 3395469782
-			}
-		}()
-		temp := u32Plus(u32Plus(u32Plus(u32Rotl(a, 5), f), u32Plus(e, k)), alVecRef(w, tIdx))
-		return sha1Rounds(w, alWrap((tIdx + 1)), temp, a, u32Rotl(b, 30), c, d, h0, h1, h2, h3, h4)
-	}
-}
-
-// Process all 64-byte blocks of padded message and emit the 20-byte big-endian digest.
-// local
-func sha1Blocks(padded string, off int64, n int64, h0 int64, h1 int64, h2 int64, h3 int64, h4 int64) string {
-	if (off >= n) {
-		return alCat(bytesU32Be(h0), bytesU32Be(h1), bytesU32Be(h2), bytesU32Be(h3), bytesU32Be(h4))
-	} else {
-		w := sha1Schedule(padded, off, 0, i64VecMake(80, 0))
-		nh := sha1Rounds(w, 0, h0, h1, h2, h3, h4, h0, h1, h2, h3, h4)
-		return sha1Blocks(
-			padded,
-			alWrap((off + 64)),
-			n,
-			alAt(nh, 0),
-			alAt(nh, 1),
-			alAt(nh, 2),
-			alAt(nh, 3),
-			alAt(nh, 4),
-		)
-	}
-}
-
-// Compute the raw 20-byte SHA-1 digest of msg (RFC 3174).
+// Compute the raw 20-byte SHA-1 digest of msg for RFC 6455 Sec-WebSocket-Accept.
 func acrWsSha1(msg string) string {
-	padded := sha1Pad(msg)
-	return sha1Blocks(padded, 0, alLen(padded), 1732584193, 4023233417, 2562383102, 271733878, 3285377520)
+	return bytesSha1(msg)
 }
 
 // Map a 6-bit index 0..63 to its RFC 4648 standard Base64 character byte.

@@ -2770,7 +2770,7 @@ xal_st_xif_resolution(Comp) ->
                                                                                                                                                                     ) of
                                                                                                                                                                         AlOr_21 when AlOr_21 =/= nil, AlOr_21 =/= false -> AlOr_21;
                                                                                                                                                                         _ ->
-                                                                                                                                                                            xal_st_xif_build(
+                                                                                                                                                                            case xal_st_xif_build(
                                                                                                                                                                                 Comp,
                                                                                                                                                                                 "private defmacro with unqualified cross-unit import",
                                                                                                                                                                                 [
@@ -2780,7 +2780,35 @@ xal_st_xif_resolution(Comp) ->
                                                                                                                                                                                 ],
                                                                                                                                                                                 "42",
                                                                                                                                                                                 nil
-                                                                                                                                                                            )
+                                                                                                                                                                            ) of
+                                                                                                                                                                                AlOr_22 when AlOr_22 =/= nil, AlOr_22 =/= false -> AlOr_22;
+                                                                                                                                                                                _ ->
+                                                                                                                                                                                    case xal_st_xif_build(
+                                                                                                                                                                                        Comp,
+                                                                                                                                                                                        "private defmacro calling imported sibling pure helper",
+                                                                                                                                                                                        [
+                                                                                                                                                                                            "(module mh (export mk) (def- bump ((n i64)) -> i64 (+ n 2)) (def mk ((n i64)) -> i64 (bump n)))",
+                                                                                                                                                                                            "(module m2 (export g) (import mh :as h) (def- w ((n i64)) -> i64 (h/mk n)) (defmacro gen () (w 40)) (def g () -> i64 (gen)))",
+                                                                                                                                                                                            "(import m2 :as m2) (def main () -> i64 (m2/g))"
+                                                                                                                                                                                        ],
+                                                                                                                                                                                        "42",
+                                                                                                                                                                                        nil
+                                                                                                                                                                                    ) of
+                                                                                                                                                                                        AlOr_23 when AlOr_23 =/= nil, AlOr_23 =/= false -> AlOr_23;
+                                                                                                                                                                                        _ ->
+                                                                                                                                                                                            xal_st_xif_build(
+                                                                                                                                                                                                Comp,
+                                                                                                                                                                                                "chained private-macro helper called by needed sibling private macro",
+                                                                                                                                                                                                [
+                                                                                                                                                                                                    "(module ma (export mk) (defmacro twice (x) `(* 2 ,x)) (def mk ((n i64)) -> i64 (twice n)))",
+                                                                                                                                                                                                    "(module mb (export g em) (import ma :as a) (defmacro gen () (a/mk 21)) (defmacro em () 0) (def g () -> i64 (gen)))",
+                                                                                                                                                                                                    "(import mb :as b) (def main () -> i64 (+ (b/em) (b/g)))"
+                                                                                                                                                                                                ],
+                                                                                                                                                                                                "42",
+                                                                                                                                                                                                nil
+                                                                                                                                                                                            )
+                                                                                                                                                                                    end
+                                                                                                                                                                            end
                                                                                                                                                                     end
                                                                                                                                                             end
                                                                                                                                                     end

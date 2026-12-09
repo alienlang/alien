@@ -157,6 +157,10 @@ void *hx_guarded_lead(size_t bytes) {
     return (unsigned char *)base + pg;
 }
 
+void *hx_alloc_untyped(size_t bytes) {
+    return hx_guarded(bytes);
+}
+
 unsigned long hx_getauxval(unsigned long type) {
     for (const unsigned long *p = g_auxv; p != 0 && p[0] != 0; p += 2) {
         if (p[0] == type) return p[1];
