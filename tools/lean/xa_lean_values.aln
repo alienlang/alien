@@ -865,7 +865,11 @@
     (i32-vec-set "aI32VecSet")
     (u8-vec-set "aU8VecSet")
     (u8-vec-find "aU8VecFind")
-    (else nil)))
+    (else (xal-bytes-builtin-ternary op))))
+
+;; Maps 4-argument pure Alien builtins to their corresponding Lean `AVal` prelude function names.
+(def xal-builtin-quaternary (op)
+  (xal-bytes-builtin-quaternary op))
 
 ;; Emits deduplicated in-scope bound variable values so distinct closures carry distinct captured environments.
 (def xal-emit-lambda-capture-vals (bvars seen int-vars acc)
@@ -1061,6 +1065,12 @@
                     (xal-emit-expr (nth 0 args) nf int-vars tenv bvars) " "
                     (xal-emit-expr (nth 1 args) nf int-vars tenv bvars) " "
                     (xal-emit-expr (nth 2 args) nf int-vars tenv bvars) ")"))
+    ((and (not (null (xal-builtin-quaternary hd))) (fx= (xal-proper-list-len args) 4))
+     (cat "(" (xal-builtin-quaternary hd) " "
+                    (xal-emit-expr (nth 0 args) nf int-vars tenv bvars) " "
+                    (xal-emit-expr (nth 1 args) nf int-vars tenv bvars) " "
+                    (xal-emit-expr (nth 2 args) nf int-vars tenv bvars) " "
+                    (xal-emit-expr (nth 3 args) nf int-vars tenv bvars) ")"))
     ((let ((vmap (xal-tenv-vmap tenv)))
        (and (not (null vmap)) (has vmap hd)
             (fx= (xal-proper-list-len args) (xal-proper-list-len (at (get vmap hd) 2)))))

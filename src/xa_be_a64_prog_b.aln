@@ -2420,3 +2420,138 @@
                (xa-be-a64-emit-add-off-onto 31 31 frame-sz 17)
                (cons (list 'ret)))))
     (reverse a3)))
+
+;;; ----------------------------------------------------------------------------
+;;; Media Checksum HW Leaves: PMULL IEEE CRC-32 + NEON Adler-32 (`a64-media-hw`)
+;;; ----------------------------------------------------------------------------
+
+;; Load a 128-bit constant `{lo, hi}` into vector register `vd` using scratch `x9`, `x10`, `v23`.
+(def- xa-a64md-load-q (acc vd lo hi)
+  (->> (xa-be-a64-emit-imm64-onto 9 lo acc)
+    (xa-be-a64-emit-imm64-onto 10 hi)
+    (cons (list 'fmov-dx vd 9))
+    (cons (list 'fmov-dx 23 10))
+    (cons (list 'v-zip1-d vd vd 23))))
+
+;; Store little-endian 32-bit words `ws` onto `[sp + off]` using scratch `x12`.
+(def- xa-a64md-stack-u32s (acc ws off)
+  (if (null ws)
+    acc
+    (xa-a64md-stack-u32s
+      (cons (list 'str-w 12 31 off) (xa-be-a64-emit-imm64-onto 12 (car ws) acc))
+      (cdr ws) (+ off 4))))
+
+;; Emit `rt_media_hw_probe(x0=envp) -> x0`: checks `ALIEN_NO_HW_MEDIA=1` and Linux `AT_HWCAP` bits 1 (ASIMD -> 5)
+;; and 4 (PMULL -> 7); returns 1 when envp is null or disabled.
+(def- xa-a64md-probe-ir (lbl)
+  (let ((a0 (xa-a64md-stack-u32s
+              (cons (list 'sub-i 31 31 32) (list (list 'lbl lbl)))
+              '(1162431553 1330536270 1599555679 1229210957 3226945) 0)))
+    (reverse
+      (->> a0
+        (cons '(mov-rr 9 0)) (cons '(movz 0 1 0)) (cons '(cbz 9 ".La_md_ret"))
+        (cons '(lbl ".La_md_env"))
+        (cons '(ldr-x 10 9 0)) (cons '(add-i 9 9 8)) (cons '(cbz 10 ".La_md_aux"))
+        (cons '(movz 11 0 0))
+        (cons '(lbl ".La_md_cmp"))
+        (cons '(ldr-b 12 10 0)) (cons '(ldr-rb 13 31 11 0))
+        (cons '(cmp-r 12 13)) (cons '(bcond "ne" ".La_md_env"))
+        (cons '(cbz 13 ".La_md_ret"))
+        (cons '(add-i 10 10 1)) (cons '(add-i 11 11 1))
+        (cons '(cmp-i 11 20)) (cons '(bcond "lo" ".La_md_cmp"))
+        (cons '(b ".La_md_ret"))
+        (cons '(lbl ".La_md_aux"))
+        (cons '(ldr-x 10 9 0)) (cons '(ldr-x 11 9 8)) (cons '(add-i 9 9 16))
+        (cons '(cbz 10 ".La_md_ret")) (cons '(cmp-i 10 16)) (cons '(bcond "ne" ".La_md_aux"))
+        (cons '(tbz 11 1 ".La_md_ret")) (cons '(movz 0 5 0))
+        (cons '(tbz 11 4 ".La_md_ret")) (cons '(movz 0 7 0))
+        (cons '(lbl ".La_md_ret"))
+        (cons '(add-i 31 31 32)) (cons '(str-x 31 28 224)) (cons '(ret))))))
+
+;; Fold one 128-bit PMULL accumulator `v` by key `kv` (`{k_lo, k_hi}`) and XOR with `[x1 + off]`.
+(def- xa-a64md-crc-fold-mem (acc v kv off)
+  (->> acc
+    (cons (list 'v-pmull 4 v kv))
+    (cons (list 'v-pmull2 6 v kv))
+    (cons (list 'ldr-q 7 1 off))
+    (cons (list 'v-eor v 4 6))
+    (cons (list 'v-eor v v 7))))
+
+;; Fold 128-bit accumulator `src` into `dst` using key `kv` (`{rk3, rk4}`).
+(def- xa-a64md-crc-fold-reg (acc src dst kv)
+  (->> acc
+    (cons (list 'v-pmull 4 src kv))
+    (cons (list 'v-pmull2 7 src kv))
+    (cons (list 'v-eor dst dst 4))
+    (cons (list 'v-eor dst dst 7))))
+
+;; Emit `rt_crc32_ieee_hw(x0=seed_u32, x1=ptr, x2=len16) -> x0=crc_u32` (len16 >= 64, multiple of 16).
+;; 4-way 64-byte PMULL/PMULL2 folding + 16-byte fold + Barrett reduction for IEEE 0xEDB88320 (caller-saved only).
+(def- xa-a64md-crc32-ieee-ir (lbl)
+  (let* ((a0 (->> (list (list 'lbl lbl))
+               (cons '(ldr-q 0 1 0)) (cons '(ldr-q 1 1 16)) (cons '(ldr-q 2 1 32)) (cons '(ldr-q 3 1 48))
+               (cons '(mvn-r 0 0)) (cons '(ubfm 0 0 0 31)) (cons '(fmov-dx 4 0)) (cons '(v-eor 0 0 4))
+               (cons '(add-i 1 1 64)) (cons '(sub-i 2 2 64)) (cons '(cmp-i 2 64)) (cons '(bcond "lo" ".La_crc_f4"))))
+         (a1 (cons '(lbl ".La_crc_lp64") (xa-a64md-load-q a0 5 5708721108 7631803798)))
+         (a2 (xa-a64md-crc-fold-mem (xa-a64md-crc-fold-mem (xa-a64md-crc-fold-mem (xa-a64md-crc-fold-mem a1 0 5 0) 1 5 16) 2 5 32) 3 5 48))
+         (a3 (xa-a64md-load-q
+               (->> a2 (cons '(add-i 1 1 64)) (cons '(sub-i 2 2 64)) (cons '(cmp-i 2 64))
+                 (cons '(bcond "hs" ".La_crc_lp64")) (cons '(lbl ".La_crc_f4")))
+               6 6259578832 3433693342))
+         (a4 (xa-a64md-crc-fold-reg (xa-a64md-crc-fold-reg (xa-a64md-crc-fold-reg a3 0 1 6) 1 2 6) 2 3 6))
+         (a5 (->> (cons '(lbl ".La_crc_lp16") a4)
+               (cons '(cmp-i 2 16)) (cons '(bcond "lo" ".La_crc_red"))
+               (cons '(v-pmull 4 3 6)) (cons '(v-pmull2 7 3 6)) (cons '(ldr-q 16 1 0))
+               (cons '(v-eor 3 4 7)) (cons '(v-eor 3 3 16))
+               (cons '(add-i 1 1 16)) (cons '(sub-i 2 2 16)) (cons '(b ".La_crc_lp16"))
+               (cons '(lbl ".La_crc_red")) (cons '(v-movi0 17))
+               (cons '(v-ext 4 3 17 8)) (cons '(v-ext 18 6 17 8))
+               (cons '(v-pmull 3 3 18)) (cons '(v-eor 3 3 4))))
+         (a6 (xa-a64md-load-q (xa-a64md-load-q a5 5 5969371428 0) 19 4294967295 0))
+         (a7 (->> a6 (cons '(v-ext 4 3 17 4)) (cons '(v-and b16 3 3 19)) (cons '(v-pmull 3 3 5)) (cons '(v-eor 3 3 4))))
+         (a8 (xa-a64md-load-q (xa-a64md-load-q a7 5 8439010881 0) 6 7976584769 0)))
+    (reverse
+      (->> a8
+        (cons '(v-mov 4 3)) (cons '(v-and b16 3 3 19)) (cons '(v-pmull 3 3 5))
+        (cons '(v-and b16 3 3 19)) (cons '(v-pmull 3 3 6)) (cons '(v-eor 3 3 4))
+        (cons '(v-umov-d 0 3 0)) (cons '(ubfm 0 0 32 63)) (cons '(mvn-r 0 0)) (cons '(ubfm 0 0 0 31))
+        (cons '(str-x 31 28 224)) (cons '(ret))))))
+
+;; Emit `rt_adler32_hw(x0=state_u32, x1=ptr, x2=len16, x3=mode) -> x0=state_u32` (len16 >= 16, multiple of 16).
+;; Baseline ARMv8.0 NEON 16B/iter loop (caller-saved v0..v7, v16..v23 only; max chunk 128*16 = 2048 B).
+(def- xa-a64md-adler32-ir (lbl)
+  (let* ((a0 (xa-a64md-load-q (list (list 'lbl lbl)) 4 71777214294589695 71777214294589695))
+         (a1 (xa-a64md-load-q a0 5 2814801307631632 562967133683720))
+         (a2 (xa-a64md-load-q a1 6 2533322035888143 281487861940231)))
+    (reverse
+      (->> a2
+        (cons '(ubfm 4 0 0 15)) (cons '(ubfm 5 0 16 31)) (cons '(movz 8 65521 0))
+        (cons '(lbl ".La_adl_out"))
+        (cons '(ubfm 6 2 4 63)) (cons '(cmp-i 6 128)) (cons '(bcond "ls" ".La_adl_k"))
+        (cons '(movz 6 128 0)) (cons '(lbl ".La_adl_k"))
+        (cons '(movz 7 16 0)) (cons '(mul 7 6 7)) (cons '(sub-r 2 2 7))
+        (cons '(fmov-dx 0 4)) (cons '(fmov-dx 1 5)) (cons '(v-movi0 2))
+        (cons '(lbl ".La_adl_in"))
+        (cons '(ldr-q 3 1 0))
+        (cons '(v-add s4 2 2 0))
+        (cons '(v-and b16 7 3 4)) (cons '(v-ushr h8 16 3 8))
+        (cons '(v-add h8 17 7 16)) (cons '(v-saddlp-s4 17 17)) (cons '(v-add s4 0 0 17))
+        (cons '(v-mul h8 18 7 5)) (cons '(v-mla h8 18 16 6))
+        (cons '(v-saddlp-s4 18 18)) (cons '(v-add s4 1 1 18))
+        (cons '(add-i 1 1 16)) (cons '(sub-i 6 6 1)) (cons '(cbnz 6 ".La_adl_in"))
+        (cons '(v-shl-s4 2 2 4)) (cons '(v-add s4 1 1 2))
+        (cons '(v-addv s4 0 0)) (cons '(v-umov-s 4 0 0))
+        (cons '(v-addv s4 1 1)) (cons '(v-umov-s 5 1 0))
+        (cons '(udiv 9 4 8)) (cons '(msub 4 9 8 4))
+        (cons '(udiv 9 5 8)) (cons '(msub 5 9 8 5))
+        (cons '(cbnz 2 ".La_adl_out"))
+        (cons '(movz 9 1 1)) (cons '(madd 0 5 9 4))
+        (cons '(str-x 31 28 224)) (cons '(ret))))))
+
+;; Dispatch hand-assembled AArch64 `a64-media-hw` checksum leaves by routine name.
+(def xa-a64-media-leaf-ir (fname lbl)
+  (cond
+    ((equal fname "rt_media_hw_probe") (xa-a64md-probe-ir lbl))
+    ((equal fname "rt_crc32_ieee_hw") (xa-a64md-crc32-ieee-ir lbl))
+    ((equal fname "rt_adler32_hw") (xa-a64md-adler32-ir lbl))
+    (t (error (cat "xa-a64-media-leaf-ir: unknown a64-media-hw leaf " fname)))))
