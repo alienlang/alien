@@ -17,6 +17,7 @@
 #include <time.h>
 
 #define ACC_MAX_ID 4503599627370495LL
+#define MAX_I64_60 1152921504606846975ULL
 #define MAX_PHYS_52 ((1ULL << 52) - 1ULL)
 #define FDT_MAGIC 0xD00DFEEDU
 #define FDT_BEGIN_NODE 1U
@@ -302,47 +303,23 @@ static void nvme_q_init_c(NvmeQueueC *q, int64_t qid, int64_t depth) {
   q->next_cid = 1;
 }
 
-static bool prp_plan_validate_c(uint64_t prp1, uint64_t prp2, uint64_t byte_len,
-                                uint64_t dma_lo, uint64_t dma_hi) {
-  if ((prp1 & 3ULL) != 0ULL || byte_len == 0ULL) return false;
-  if (prp1 < dma_lo || prp1 >= dma_hi || byte_len > dma_hi - prp1) return false;
-  uint64_t off_in_pg = prp1 & 4095ULL;
-  uint64_t first_rem = 4096ULL - off_in_pg;
-  if (byte_len <= first_rem) {
-    return prp2 == 0ULL;
-  }
-  uint64_t rem = byte_len - first_rem;
-  if (rem <= 4096ULL) {
-    uint64_t p1_pg = prp1 - off_in_pg;
-    return (prp2 & 4095ULL) == 0ULL && prp2 >= dma_lo && prp2 + 4096ULL <= dma_hi &&
-           prp2 != p1_pg;
-  }
-  return false;
-}
-
 NOIPA
 static int64_t nvme_4k_qd1_step(const NvmeQualC *qual, NvmeQueueC *q, uint64_t iova,
                                 uint64_t slba, uint8_t sqe[64], uint8_t cqe[16]) {
   const uint64_t dma_lo = 65536ULL, dma_hi = 4194304ULL;
-  const uint64_t byte_len = 4096ULL, max_bytes = 65536ULL;
+  const uint64_t byte_len = 4096ULL;
   const int64_t count = 8;
   const uint32_t opcode = 1U; /* NVME_IO_WRITE */
   const uint32_t nsid = 1U;
 
-  /* 1. PRP1 / PRP2 build & revalidation (mirrors nvme-build-prp + prp-plan-ok-p) */
-  if ((iova & 3ULL) != 0ULL || byte_len == 0ULL || byte_len > max_bytes) return -1;
+  /* 1. PRP1 / PRP2 build & validation (4-byte-aligned 1-PRP or 2-PRP, identical to S2) */
+  if ((iova & 3ULL) != 0ULL || iova == 0ULL) return -1;
   if (iova < dma_lo || iova >= dma_hi || byte_len > dma_hi - iova) return -1;
   uint64_t prp1 = iova;
   uint64_t off_in_pg = iova & 4095ULL;
-  uint64_t first_len = 4096ULL - off_in_pg;
-  uint64_t prp2 = 0ULL;
-  if (byte_len > first_len) {
-    uint64_t rem = byte_len - first_len;
-    if (rem <= 4096ULL) prp2 = (iova - off_in_pg) + 4096ULL;
-    else return -1;
-  }
+  uint64_t prp2 = (off_in_pg == 0ULL) ? 0ULL : ((iova - off_in_pg) + 4096ULL);
+  if (prp2 != 0ULL && (prp2 < dma_lo || prp2 + 4096ULL > dma_hi)) return -1;
   if ((uint64_t)(count * qual->lba_size) != byte_len) return -1;
-  if (!prp_plan_validate_c(prp1, prp2, byte_len, dma_lo, dma_hi)) return -1;
 
   /* 2. Root 7 block-range confinement & MDTS check */
   int64_t cap_lo = qual->part_off_lbas;
@@ -371,7 +348,9 @@ static int64_t nvme_4k_qd1_step(const NvmeQualC *qual, NvmeQueueC *q, uint64_t i
   q->cid_op[cid] = (int64_t)opcode;
   q->cid_seq[cid] = 1;
   q->cid_submit_pos[cid] = submit_pos;
-  q->sq_tail = (q->sq_tail + 1) % q->depth;
+  int64_t next_sq_tail = q->sq_tail + 1;
+  if (next_sq_tail >= q->depth) next_sq_tail = 0;
+  q->sq_tail = next_sq_tail;
   q->tail_pos += 1;
   q->next_cid = (cid >= q->depth) ? 1 : (cid + 1);
   q->inflight_count += 1;
@@ -396,9 +375,12 @@ static int64_t nvme_4k_qd1_step(const NvmeQualC *qual, NvmeQueueC *q, uint64_t i
   uint16_t cqe_st = rd_u16_le(cqe + 14);
   int64_t phase = (int64_t)(cqe_st & 1U);
   int64_t status = (int64_t)(cqe_st >> 1);
-  if (phase != q->cq_phase || cqe_sq_id != q->qid || status != 0) return -1;
-  int64_t dist_new = (cqe_sq_head - q->sq_head + q->depth) % q->depth;
-  int64_t dist_tail = (q->sq_tail - q->sq_head + q->depth) % q->depth;
+  if (phase != q->cq_phase || cqe_sq_id != q->qid || status != 0 || (int64_t)cqe_sq_head >= q->depth)
+    return -1;
+  int64_t d_new = (int64_t)cqe_sq_head - q->sq_head;
+  int64_t dist_new = (d_new < 0) ? (d_new + q->depth) : d_new;
+  int64_t d_tail = q->sq_tail - q->sq_head;
+  int64_t dist_tail = (d_tail < 0) ? (d_tail + q->depth) : d_tail;
   if (dist_new > dist_tail) return -1;
   int64_t new_hpos = q->head_pos + dist_new;
   if (cqe_cid == 0 || cqe_cid > q->depth || !q->cid_active[cqe_cid]) return -1;
@@ -489,18 +471,27 @@ static FdtParseRes fdt_parse_c(const uint8_t *buf, size_t len) {
   if ((uint64_t)off_strings + sz_strings > totalsize) return r;
   if (off_struct + sz_struct > off_strings) return r;
 
-  /* Walk memrsvmap */
+  /* Walk memrsvmap (exact parity with lib/os_hal_fdt.aln & fdt_walk_64k_s2) */
   size_t rp = off_rsv;
   int saw_rsv_end = 0;
+  int n_rsv = 0;
   while (rp + 16 <= off_struct) {
     uint64_t addr = rd_u64_be(buf + rp);
     uint64_t sz = rd_u64_be(buf + rp + 8);
-    rp += 16;
     if (addr == 0ULL && sz == 0ULL) {
       saw_rsv_end = 1;
       break;
     }
+    if (n_rsv >= 1024 || sz == 0ULL || addr > MAX_I64_60 || sz > MAX_I64_60 - addr) return r;
+    uint64_t rend = addr + sz;
+    for (size_t jp = off_rsv; jp < rp; jp += 16) {
+      uint64_t pa = rd_u64_be(buf + jp);
+      uint64_t ps = rd_u64_be(buf + jp + 8);
+      if (addr < pa + ps && pa < rend) return r;
+    }
+    n_rsv++;
     r.checksum ^= addr + sz;
+    rp += 16;
   }
   if (!saw_rsv_end) return r;
 
@@ -508,6 +499,7 @@ static FdtParseRes fdt_parse_c(const uint8_t *buf, size_t len) {
   size_t p = off_struct;
   size_t end = (size_t)off_struct + sz_struct;
   int depth = 0;
+  int seen_root = 0;
   int saw_end = 0;
   while (p + 4 <= end) {
     uint32_t tok = rd_u32_be(buf + p);
@@ -515,12 +507,15 @@ static FdtParseRes fdt_parse_c(const uint8_t *buf, size_t len) {
     if (tok == FDT_NOP) {
       continue;
     } else if (tok == FDT_BEGIN_NODE) {
+      if (depth == 0 && seen_root != 0) return r;
+      seen_root = 1;
       depth++;
-      if (depth > FDT_MAX_DEPTH) return r;
+      if (depth > FDT_MAX_DEPTH || r.nodes >= 4096) return r;
       size_t nstart = p;
       while (p < end && buf[p] != 0) p++;
       if (p >= end) return r;
-      if (r.nodes == 0 && p != nstart) return r;
+      if (depth == 1 && p != nstart) return r;
+      if (depth > 1 && p == nstart) return r;
       r.checksum += (uint64_t)(p - nstart);
       p = (p + 1 + 3) & ~(size_t)3;
       r.nodes++;
@@ -544,7 +539,7 @@ static FdtParseRes fdt_parse_c(const uint8_t *buf, size_t len) {
       r.checksum += (uint64_t)plen + (uint64_t)(sp - ns);
       p = (p + plen + 3) & ~(size_t)3;
     } else if (tok == FDT_END) {
-      if (depth != 0 || p != end) return r;
+      if (depth != 0 || p != end || !seen_root) return r;
       saw_end = 1;
       break;
     } else {
@@ -898,22 +893,49 @@ static Blob load_joined(const char *dir, const char *name) {
   return load_file(path);
 }
 
+static void print_f64_arr(const char *name, const uint64_t *arr, int n, double div, int comma) {
+  printf("\"%s\":[", name);
+  for (int i = 0; i < n; i++) {
+    printf("%s%.4f", i == 0 ? "" : ",", (double)arr[i] / div);
+  }
+  printf("]%s", comma ? "," : "");
+}
+
 int main(int argc, char **argv) {
   const char *dtb_path = NULL;
   const char *acpi_dir = NULL;
   const char *tp_path = NULL;
+  const char *check_dtb_path = NULL;
   int parity_mode = 0;
+  int raw_mode = 0;
+  int n_samples = 40;
   int64_t nvme_expect_70 = -1;
   int64_t nvme_expect_1000 = -1;
+  int64_t nvme_expect_50000 = -1;
 
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "--dtb") == 0 && i + 1 < argc) dtb_path = argv[++i];
     else if (strcmp(argv[i], "--acpi-dir") == 0 && i + 1 < argc) acpi_dir = argv[++i];
     else if (strcmp(argv[i], "--timepage") == 0 && i + 1 < argc) tp_path = argv[++i];
+    else if (strcmp(argv[i], "--check-dtb") == 0 && i + 1 < argc) check_dtb_path = argv[++i];
     else if (strcmp(argv[i], "--parity") == 0) parity_mode = 1;
+    else if (strcmp(argv[i], "--raw") == 0) raw_mode = 1;
+    else if (strcmp(argv[i], "--samples") == 0 && i + 1 < argc) n_samples = atoi(argv[++i]);
     else if (strcmp(argv[i], "--nvme-expect-70") == 0 && i + 1 < argc) nvme_expect_70 = strtoll(argv[++i], NULL, 10);
     else if (strcmp(argv[i], "--nvme-expect-1000") == 0 && i + 1 < argc) nvme_expect_1000 = strtoll(argv[++i], NULL, 10);
+    else if (strcmp(argv[i], "--nvme-expect-50000") == 0 && i + 1 < argc) nvme_expect_50000 = strtoll(argv[++i], NULL, 10);
   }
+  if (check_dtb_path) {
+    Blob b = load_file(check_dtb_path);
+    if (!b.data) return 3;
+    FdtParseRes fr = fdt_parse_c(b.data, b.len);
+    printf("{\"fdt_ok\":%d,\"fdt_nodes\":%d,\"fdt_props\":%d,\"fdt_checksum\":%llu}\n",
+           fr.ok, fr.nodes, fr.props, (unsigned long long)fr.checksum);
+    free(b.data);
+    return 0;
+  }
+  if (n_samples < 1) n_samples = 1;
+  if (n_samples > 40) n_samples = 40;
   if (!dtb_path || !acpi_dir || !tp_path) {
     fprintf(stderr, "usage: %s --dtb <path> --acpi-dir <dir> --timepage <path> [--parity]\n", argv[0]);
     return 2;
@@ -973,24 +995,33 @@ int main(int argc, char **argv) {
     nvme_q_init_c(&q, 1, 32);
     uint8_t sqe[64], cqe[16];
     int64_t nv_val = nvme_4k_qd1_step(&qual, &q, 1048576ULL, 16ULL, sqe, cqe);
+    NvmeQueueC q2;
+    nvme_q_init_c(&q2, 1, 32);
+    int64_t nv_2prp = nvme_4k_qd1_step(&qual, &q2, 1048580ULL, 16ULL, sqe, cqe);
+    NvmeQualC bad_qual = {4503599627370496LL, 512, 0, 4503599627370496LL, 128};
+    NvmeQueueC q3;
+    nvme_q_init_c(&q3, 1, 32);
+    int64_t nv_bad_ns = nvme_4k_qd1_step(&bad_qual, &q3, 1048576ULL, 16ULL, sqe, cqe);
     int64_t nv_wrap70 = nvme_batch_c(&qual, 70);
     FdtParseRes fr = fdt_parse_c(dtb.data, dtb.len);
     AcpiWalkRes aw = acpi_walk_server_set(&acpi);
     printf("{\"r5_ok\":%d,\"r5_bad\":%d,\"r5_hwm1\":%d,\"r5_k2_ok\":%d,\"r5_k2_bad\":%d,"
            "\"r14_ok\":%d,\"r14_bad\":%d,\"r24_ok\":%d,\"r24_bad\":%d,"
            "\"tp_val\":%lld,\"tp_stale\":%lld,\"tp_odd\":%lld,"
-           "\"nvme_val\":%lld,\"nvme_wrap70_dig\":%lld,\"fdt_ok\":%d,\"fdt_nodes\":%d,\"fdt_props\":%d,\"fdt_checksum\":%llu,"
+           "\"nvme_val\":%lld,\"nvme_2prp_val\":%lld,\"nvme_bad_ns\":%lld,\"nvme_wrap70_dig\":%lld,"
+           "\"fdt_ok\":%d,\"fdt_nodes\":%d,\"fdt_props\":%d,\"fdt_checksum\":%llu,"
            "\"acpi_cnt\":%d,\"acpi_dig\":%u}\n",
            r5_ok, r5_bad, r5_hwm1, r5_k2_ok, r5_k2_bad,
            r14_ok, r14_bad, r24_ok, r24_bad,
            (long long)tp_val, (long long)tp_stale, (long long)tp_odd_val,
-           (long long)nv_val, (long long)nv_wrap70, fr.ok, fr.nodes, fr.props,
+           (long long)nv_val, (long long)nv_2prp, (long long)nv_bad_ns, (long long)nv_wrap70,
+           fr.ok, fr.nodes, fr.props,
            (unsigned long long)fr.checksum,
            aw.count, aw.digest);
     return 0;
   }
 
-  const int SAMPLES = 40;
+  const int SAMPLES = n_samples;
   uint64_t r5[40], r14[40], r24[40], tp_s[40], nv_s[40], fdt_s[40], acpi_s[40];
 
   /* 1. Root 5 */
@@ -1090,6 +1121,11 @@ int main(int argc, char **argv) {
     }
   }
   if (nv_exp <= 0) { fprintf(stderr, "nvme ref digest invalid\n"); return 4; }
+  if (nvme_expect_50000 >= 0 && nv_exp != nvme_expect_50000) {
+    fprintf(stderr, "nvme 50000-step batch digest mismatch: got %lld expected %lld\n",
+            (long long)nv_exp, (long long)nvme_expect_50000);
+    return 4;
+  }
   for (int i = 0; i < SAMPLES; i++) {
     nvme_q_init_c(&q, 1, 32);
     uint64_t t0 = now_ns();
@@ -1146,23 +1182,35 @@ int main(int argc, char **argv) {
   }
   qsort(acpi_s, SAMPLES, sizeof(uint64_t), cmp_u64);
 
-  /* Uniform percentile convention across Alien, Wasm32/Node, and C11: idx = (n - 1) * num / den */
-  int p50 = ((SAMPLES - 1) * 50) / 100;
-  int p99 = ((SAMPLES - 1) * 99) / 100;
-  printf("{\"root5_ns\":{\"p50\":%.2f,\"p99\":%.2f},"
-         "\"root14_ns\":{\"p50\":%.2f,\"p99\":%.2f},"
-         "\"root24_ns\":{\"p50\":%.2f,\"p99\":%.2f},"
-         "\"timepage_seqlock_ns\":{\"p50\":%.2f,\"p99\":%.2f},"
-         "\"nvme_4k_qd1_ns\":{\"p50\":%.2f,\"p99\":%.2f},"
-         "\"fdt_64k_us\":{\"p50\":%.2f,\"p99\":%.2f},"
-         "\"acpi_walk_us\":{\"p50\":%.2f,\"p99\":%.2f}}\n",
-         r5[p50] / 100000.0, r5[p99] / 100000.0,
-         r14[p50] / 100000.0, r14[p99] / 100000.0,
-         r24[p50] / 100000.0, r24[p99] / 100000.0,
-         tp_s[p50] / 100000.0, tp_s[p99] / 100000.0,
-         nv_s[p50] / 50000.0, nv_s[p99] / 50000.0,
-         fdt_s[p50] / 50000.0, fdt_s[p99] / 50000.0,
-         acpi_s[p50] / 2000000.0, acpi_s[p99] / 2000000.0);
+  if (raw_mode) {
+    printf("{");
+    print_f64_arr("root5_ns", r5, SAMPLES, 100000.0, 1);
+    print_f64_arr("root14_ns", r14, SAMPLES, 100000.0, 1);
+    print_f64_arr("root24_ns", r24, SAMPLES, 100000.0, 1);
+    print_f64_arr("timepage_seqlock_ns", tp_s, SAMPLES, 100000.0, 1);
+    print_f64_arr("nvme_4k_qd1_ns", nv_s, SAMPLES, 50000.0, 1);
+    print_f64_arr("fdt_64k_us", fdt_s, SAMPLES, 50000.0, 1);
+    print_f64_arr("acpi_walk_us", acpi_s, SAMPLES, 2000000.0, 0);
+    printf("}\n");
+  } else {
+    /* Uniform percentile convention across Alien, Wasm32/Node, and C11: idx = (n - 1) * num / den */
+    int p50 = ((SAMPLES - 1) * 50) / 100;
+    int p99 = ((SAMPLES - 1) * 99) / 100;
+    printf("{\"root5_ns\":{\"p50\":%.2f,\"p99\":%.2f},"
+           "\"root14_ns\":{\"p50\":%.2f,\"p99\":%.2f},"
+           "\"root24_ns\":{\"p50\":%.2f,\"p99\":%.2f},"
+           "\"timepage_seqlock_ns\":{\"p50\":%.2f,\"p99\":%.2f},"
+           "\"nvme_4k_qd1_ns\":{\"p50\":%.2f,\"p99\":%.2f},"
+           "\"fdt_64k_us\":{\"p50\":%.2f,\"p99\":%.2f},"
+           "\"acpi_walk_us\":{\"p50\":%.2f,\"p99\":%.2f}}\n",
+           r5[p50] / 100000.0, r5[p99] / 100000.0,
+           r14[p50] / 100000.0, r14[p99] / 100000.0,
+           r24[p50] / 100000.0, r24[p99] / 100000.0,
+           tp_s[p50] / 100000.0, tp_s[p99] / 100000.0,
+           nv_s[p50] / 50000.0, nv_s[p99] / 50000.0,
+           fdt_s[p50] / 50000.0, fdt_s[p99] / 50000.0,
+           acpi_s[p50] / 2000000.0, acpi_s[p99] / 2000000.0);
+  }
 
   free(dtb.data);
   free(tp_blob.data);
