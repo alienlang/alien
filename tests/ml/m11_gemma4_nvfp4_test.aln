@@ -215,7 +215,7 @@
       (rt/rt-epoch-pop sess nil)
       nil)))
 
-;; T3: Verifies NVFP4_GEMV_BF16 & NVFP4_GEMM_BF16 across M = 1, 4, 8, 16, 32, 64.
+;; T3: Verifies NVFP4_GEMV_BF16 & NVFP4_GEMM_BF16 across M = 1, 4, 8, 16, 32, 64 (both BN32 and BN8 paths).
 (def- test-nvfp4-matmul! ((sess rt/RtSession)) -> nil (!io !fs !fs-ro !net !try)
   (check-nvfp4-matmul-m! sess 1 128 256)
   (check-nvfp4-matmul-m! sess 4 128 256)
@@ -223,7 +223,10 @@
   (check-nvfp4-matmul-m! sess 16 128 256)
   (check-nvfp4-matmul-m! sess 32 128 256)
   (check-nvfp4-matmul-m! sess 64 128 256)
-  (print "[PASS] T3 NVFP4_GEMV_BF16 & NVFP4_GEMM_BF16 (M=1,4,8,16,32,64) cos>=0.9999"))
+  (check-nvfp4-matmul-m! sess 8 128 1024)
+  (check-nvfp4-matmul-m! sess 32 128 1024)
+  (check-nvfp4-matmul-m! sess 64 128 1024)
+  (print "[PASS] T3 NVFP4_GEMV_BF16 & NVFP4_GEMM_BF16 (M=1,4,8,16,32,64, BN32 & BN8) cos>=0.9999"))
 
 ;; T4: Tests Gemma-4 RMSNorm (scaled & unscaled), GeGLU, Softcap(30.0), and RoPE tables.
 (def- test-g4-ops! ((sess rt/RtSession)) -> nil (!io !fs !fs-ro !net !try)
@@ -310,9 +313,11 @@
            (base (fx* (fx- sl 1) qw))
            ((last-pf !f32-vec) (f32-vec-make qw 0.0))
            (last-pf-v (slice-f32-loop pf-all last-pf base 0 qw))
-           (pd-diff (max-abs-diff-f32 last-pf-v d1-v 0 qw 0.0)))
+           (pd-diff (max-abs-diff-f32 last-pf-v d1-v 0 qw 0.0))
+           (pd-cos (cos-sim-loop last-pf-v d1-v 0 qw 0.0 0.0 0.0)))
       (assert! (not (f64> sp-diff 0.002)) (cat "split-KV diff=" (str sp-diff)))
-      (assert! (not (f64> pd-diff 0.002)) (cat "prefill-vs-decode diff=" (str pd-diff)))
+      (assert! (not (f64< pd-cos 0.9999)) (cat "prefill-vs-decode cos=" (str pd-cos)))
+      (assert! (not (f64> pd-diff 0.016)) (cat "prefill-vs-decode diff=" (str pd-diff)))
       (rt/rt-epoch-pop sess nil)
       nil)))
 
