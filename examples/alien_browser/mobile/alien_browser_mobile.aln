@@ -1,17 +1,18 @@
-;;; Offline AlienBrowser V12 demo for AlienTouch Wave 17E (--release --aot-only --a11y-strict).
+;;; Offline AlienBrowser V13 demo for AlienTouch Wave 19E (--release --aot-only --a11y-strict).
 ;;; Uses Layout Engine v2 flex-wrap toolbars with LTR/RTL mirroring, 4 tabs (Article, Reader,
 ;;; Media, Shield), canonical Android/iOS a11y roles ("header", "button", "text"), prefers-color-scheme
 ;;; Dark/Light toggle, Find-in-Page bar (toggle + counter + Next/Close), Omnibox instant bookmark
-;;; prefix filter, and ADML v1 WAL bookmark state. Zero ambient capabilities, zero network requests.
+;;; prefix filter, multi-line quick-note textarea preview, ADMC v1 sync status pill, and ADML v1 WAL
+;;; bookmark state. Zero ambient capabilities, zero network requests.
 
 ;; Bit layout in `Ui-flags`: bit0=dark, bit1=rtl, bit2=finding, bit3=section, bit4=wav-playing,
-;; bits5..6=pdf-page-0based (0..2), bits7..8=wav-track (0..2).
-(struct Ui (flags i64) (fidx i64) (query str) (omni str))
+;; bits5..6=pdf-page-0based (0..2), bits7..8=wav-track (0..2), bits9..12=admc-sync-passes (0..15).
+(struct Ui (flags i64) (fidx i64) (query str) (omni str) (note str))
 (struct State (tab i64) (pages (vec i64)) (cur i64) (reloads i64) (stars i64) (lsn i64) (ui Ui))
 
-;; Mount the V12 mobile browser with 1 history entry, Light theme, LTR layout, and empty WAL.
+;; Mount the V13 mobile browser with 1 history entry, Light theme, LTR layout, and empty WAL.
 (def init () -> State
-  (make-State 0 (vec 0) 0 0 0 0 (make-Ui 0 0 "" "")))
+  (make-State 0 (vec 0) 0 0 0 0 (make-Ui 0 0 "" "" "")))
 
 ;; Read a single boolean flag bit from `Ui-flags`.
 (def- flag? ((f i64) (bit i64)) -> bool
@@ -25,7 +26,7 @@
 ;; Replace only `Ui-flags` without resetting Find match index.
 (def- with-flags ((s State) (f i64)) -> State
   (let ((u (State-ui s)))
-    (with-ui s (make-Ui f (Ui-fidx u) (Ui-query u) (Ui-omni u)))))
+    (with-ui s (make-Ui f (Ui-fidx u) (Ui-query u) (Ui-omni u) (Ui-note u)))))
 
 ;; Resolve the active fixture index from the committed history cursor.
 (def- page-idx ((s State)) -> i64
@@ -35,7 +36,7 @@
 (def- show-nav ((s State) (pages (vec i64)) (cur i64)) -> State
   (let* ((u (State-ui s)) (f (Ui-flags u)) (p (vec-get pages cur)))
     (make-State (if (>= p 2) 2 0) pages cur 0 (State-stars s) (State-lsn s)
-      (make-Ui (- f (bit-and f 8)) (Ui-fidx u) (Ui-query u) (Ui-omni u)))))
+      (make-Ui (- f (bit-and f 8)) (Ui-fidx u) (Ui-query u) (Ui-omni u) (Ui-note u)))))
 
 ;; Append a bookmark to history (up to 32 entries), discarding forward entries.
 (def- navigate ((s State) (page i64)) -> State
@@ -64,9 +65,13 @@
       ((and (>= id 10) (<= id 13)) (navigate s (- id 10)))
       ((= id 20) (with-flags s (bit-xor f 1)))
       ((= id 21) (with-flags s (bit-xor f 2)))
-      ((= id 22) (with-ui s (make-Ui (bit-xor f 4) 0 (Ui-query u) (Ui-omni u))))
-      ((and (= id 24) (flag? f 4)) (with-ui s (make-Ui f (+ (Ui-fidx u) 1) (Ui-query u) (Ui-omni u))))
-      ((= id 25) (with-ui s (make-Ui (- f (bit-and f 4)) 0 (Ui-query u) (Ui-omni u))))
+      ((= id 22) (with-ui s (make-Ui (bit-xor f 4) 0 (Ui-query u) (Ui-omni u) (Ui-note u))))
+      ((and (= id 24) (flag? f 4)) (with-ui s (make-Ui f (+ (Ui-fidx u) 1) (Ui-query u) (Ui-omni u) (Ui-note u))))
+      ((= id 25) (with-ui s (make-Ui (- f (bit-and f 4)) 0 (Ui-query u) (Ui-omni u) (Ui-note u))))
+      ((= id 28)
+       (let* ((sp0 (bit-and (/ f 512) 15))
+              (sp1 (mob-min 15 (+ sp0 1))))
+         (with-flags s (+ (- f (* sp0 512)) (* sp1 512)))))
       ((and (= id (+ 60 page)) (= tab 0))
        (make-State 0 (State-pages s) (State-cur s) (State-reloads s)
          (bit-xor (State-stars s) (mob-shl 1 page)) (+ (State-lsn s) 1) u))
@@ -81,23 +86,25 @@
          (with-flags s (+ (- f (* t0 128)) (* (% (+ t0 1) 3) 128)))))
       (t s))))
 
-;; Decode checked Event ABI for taps (kind 2), Find query (handler 23), and Omnibox filter (handler 26).
+;; Decode checked Event ABI for taps (kind 2), Find query (23), Omnibox filter (26), and Quick Note (27).
 (def update ((s State) (ev Event)) -> (pair State (list Effect))
   (let* ((id (ev-handler-id ev)) (kind (ev-kind ev)) (u (State-ui s)) (f (Ui-flags u)))
     (cons
       (cond
         ((= kind 2) (tap s id))
         ((and (= kind 4) (= id 23) (flag? f 4) (<= (str-byte-len (ev-text ev)) 48))
-         (with-ui s (make-Ui f 0 (ev-text ev) (Ui-omni u))))
+         (with-ui s (make-Ui f 0 (ev-text ev) (Ui-omni u) (Ui-note u))))
         ((and (= kind 4) (= id 26) (<= (str-byte-len (ev-text ev)) 48))
-         (with-ui s (make-Ui f (Ui-fidx u) (Ui-query u) (ev-text ev))))
+         (with-ui s (make-Ui f (Ui-fidx u) (Ui-query u) (ev-text ev) (Ui-note u))))
+        ((and (= kind 4) (= id 27) (<= (str-byte-len (ev-text ev)) 128))
+         (with-ui s (make-Ui f (Ui-fidx u) (Ui-query u) (Ui-omni u) (ev-text ev))))
         (t s))
       nil)))
 
 ;; Map fixture index 0..3 to its display-only offline bookmark host.
 (def- bm-host ((i i64)) -> str
   (case i
-    (0 "alienbrowser.dev/v12/article")
+    (0 "alienbrowser.dev/v13/article")
     (1 "example.com")
     (2 "news.ycombinator.com")
     (else "en.wikipedia.org")))
@@ -106,7 +113,7 @@
 (def- active-url ((s State)) -> str
   (case (State-tab s)
     (1 "alien://reader/safe-mode")
-    (2 "file:///builtin/alien-media-v12.pdf")
+    (2 "file:///builtin/alien-media-v13.pdf")
     (3 "alien://shield/aosn1-aosd1")
     (else (str-cat "https://" (bm-host (page-idx s))))))
 
@@ -122,7 +129,7 @@
 ;; Share the visible content heading with Find, excluding browser chrome.
 (def- content-title ((s State)) -> str
   (let ((art (case (page-idx s)
-               (0 "AlienBrowser V12 Article") (1 "Example Domain")
+               (0 "AlienBrowser V13 Article") (1 "Example Domain")
                (2 "Hacker News Reader") (else "Wikipedia Reader"))))
     (case (State-tab s)
       (0 art) (1 (str-cat "Reader: " art)) (2 "Pure-Alien Media (PDF + WAV)")
@@ -135,12 +142,12 @@
       (2 (str-cat "PDF Page " (int->str (+ (bit-and (/ f 32) 3) 1)) "/3 | Audio: "
            (if (flag? f 16) "Playing " "Paused ")
            (case (bit-and (/ f 128) 3) (0 "Alien Synth 440Hz") (1 "Chord Progression") (else "Harmonic Pulse"))))
-      (3 "AOSN1+AOSD1 | TLS 1.3 | 0 WebView | Wave 17E A11y | ADML v1 WAL.")
+      (3 "AOSN1+AOSD1 | TLS 1.3 | 0 WebView | Wave 19E A11y | ADMC v1 + ADML v1.")
       (else
        (if (flag? f 8)
-         "Pure-Alien HTML/CSS layout with Wave 17E a11y, RTL support, and zero WebView."
+         "Pure-Alien HTML/CSS layout with Wave 19E a11y, RTL support, and zero WebView."
          (case (page-idx s)
-           (0 "AlienBrowser V12 isolates each tab in a confined AlienOS sub-surface with ADML v1 WAL bookmarks.")
+           (0 "AlienBrowser V13 isolates each tab in a confined AlienOS sub-surface with ADMC v1 sync and ADML v1 WAL bookmarks.")
            (1 "Example Domain is reserved for illustrative examples in documents.")
            (2 "Curated snapshot on systems, compilers, and formal proofs.")
            (else "Offline introduction to collaborative encyclopedias.")))))))
@@ -185,9 +192,9 @@
   (v-node 5 id (vec (make-prop 100 txt) (make-prop 103 txt) (make-prop 104 "button") (make-prop 105 tid))
     (vec (make-bind 2 hid)) nil (ctrl-style -1 96) nil))
 
-;; Render a 44pt+ accessible text field with canonical role="text", explicit a11y label, and stable test-id.
-(def- a11y-field ((id i64) (fid i64) (val str) (lbl str) (tid str) (hid i64)) -> VNode
-  (v-node 6 id (vec (make-prop 16 fid) (make-prop 100 val) (make-prop 103 lbl)
+;; Render a 44pt+ accessible text field (max-lines > 1 enables multi-line quick-note textarea).
+(def- a11y-field ((id i64) (fid i64) (val str) (lbl str) (tid str) (hid i64) (ml i64)) -> VNode
+  (v-node 6 id (vec (make-prop 16 fid) (make-prop 14 ml) (make-prop 100 val) (make-prop 103 lbl)
                     (make-prop 104 "text") (make-prop 105 tid))
     (vec (make-bind 4 hid)) nil (ctrl-style 2560 0) nil))
 
@@ -195,15 +202,17 @@
 (def- tab-btn ((id i64) (active bool) (name str) (tid str) (hid i64)) -> VNode
   (a11y-btn id (if active (str-cat name " (active)") name) tid hid))
 
-;; Render persistent V12 chrome: tabs, Omnibox filter, nav, theme/RTL toggles, WAL status, and Find bar.
+;; Render persistent V13 chrome: tabs, Omnibox filter, nav, theme/RTL toggles, WAL + ADMC v1 sync,
+;; multi-line quick-note textarea preview, and Find bar.
 (def- chrome ((s State) (f i64)) -> VNode
   (let* ((u (State-ui s)) (tab (State-tab s)) (mask (State-stars s))
          (finding (flag? f 4)) (omni (Ui-omni u)) (qn (str-byte-len omni))
+         (note (Ui-note u)) (sp (bit-and (/ f 512) 15))
          (row (box-style 0 64 1 0 f))
          (stars (+ (+ (bit-and mask 1) (bit-and (/ mask 2) 1))
                    (+ (bit-and (/ mask 4) 1) (bit-and (/ mask 8) 1)))))
     (v-vstack 13 (box-style 0 64 0 0 f)
-      (vec (label 57 f -288 "AlienBrowser V12")
+      (vec (label 57 f -288 "AlienBrowser V13")
            (v-hstack 2 row
              (vec (tab-btn 3 (= tab 0) "Article" "tab-article" 1)
                   (tab-btn 4 (= tab 1) "Reader" "tab-reader" 2)
@@ -211,11 +220,11 @@
                   (tab-btn 6 (= tab 3) "Shield" "tab-shield" 4)))
            (label 7 f 240 (active-url s))
            (v-hstack 34 row
-             (vec (a11y-field 35 2 omni "Search bookmarks and history" "input-omnibox" 26)
+             (vec (a11y-field 35 2 omni "Search bookmarks and history" "input-omnibox" 26 1)
                   (label 36 f 208
                     (if (= qn 0) "Omnibox: Search bookmarks/history" (omni-scan 0 omni qn 0 "")))))
            (v-hstack 8 row
-             (vec (a11y-btn 9 "V12" "bm-v12" 10)
+             (vec (a11y-btn 9 "V13" "bm-v13" 10)
                   (a11y-btn 10 "Example" "bm-example" 11)
                   (a11y-btn 11 "Media" "bm-media" 12)
                   (a11y-btn 15 "Back" "btn-back" 5)
@@ -224,12 +233,21 @@
                   (a11y-btn 18 (if finding "Hide Find" "Find") "btn-find" 22)))
            (v-hstack 19 row
              (vec (a11y-btn 20 (if (flag? f 1) "Theme: Dark" "Theme: Light") "btn-theme" 20)
-                  (a11y-btn 21 (if (flag? f 2) "Dir: RTL" "Dir: LTR") "btn-rtl" 21)))
+                  (a11y-btn 21 (if (flag? f 2) "Dir: RTL" "Dir: LTR") "btn-rtl" 21)
+                  (a11y-btn 59 "Sim Sync ADMC" "btn-admc-sync" 28)))
            (label 26 f 208
              (str-cat "ADML v1 WAL: LSN " (int->str (State-lsn s)) " | Bookmarks: " (int->str stars)))
+           (label 60 f 208
+             (if (= sp 0)
+               "ADMC v1 Sync: Standby (0 B / 256 KiB)"
+               (str-cat "ADMC v1 Sync: Simulated sync OK (" (int->str sp) " pass, 256 KiB cap)")))
+           (v-hstack 61 row
+             (vec (a11y-field 62 3 note "Quick note" "input-note" 27 4)
+                  (label 63 f 208
+                    (if (= (str-byte-len note) 0) "Quick Note: (empty)" (str-cat "Quick Note: " note)))))
            (if finding
              (v-hstack 28 row
-               (vec (a11y-field 29 1 (Ui-query u) "Find in page" "input-find" 23)
+               (vec (a11y-field 29 1 (Ui-query u) "Find in page" "input-find" 23 1)
                     (label 33 f 224 (find-counter s (Ui-query u) (Ui-fidx u)))
                     (a11y-btn 37 "Next" "btn-find-next" 24)
                     (a11y-btn 38 "Close" "btn-find-close" 25)))

@@ -1,4 +1,4 @@
-;;; tests/browser/test_browser_fuzz.aln -- Deterministic 7,000,000-trial hostile & differential fuzz gate:
+;;; tests/browser/test_browser_fuzz.aln -- Deterministic 7,500,000-trial hostile & differential fuzz gate:
 ;;;   - 250,000 hostile crash-freedom trials across 7 surfaces (.aml, .amlb, sec_url, bipc, css, html5, js_vm)
 ;;;   - 50,000 .aml <-> .amlb canonical round-trip & security-audit parity differential trials
 ;;;   - 100,000 AMLV1 static verifier vs runtime interpreter differential trials (zero stack traps, exact rollback)
@@ -32,6 +32,9 @@
 ;;;     Find-in-Page queries (UTF-8 boundaries, null bytes, >256 B, empty), hostile localStorage/URLSearchParams &
 ;;;     broker-header smuggling (Proxy-Authorization, HoSt, Transfer-Encoding), plus differential verification of
 ;;;     sec-media-scroll-ok, sec-find-budget-ok, sec-webstorage-quota-ok, and sec-sync-replica-ok!
+;;;   - 500,000 V13 trials: hostile CSS pseudo-elements/selectors (:nth-child, [attr=...], ::before::before),
+;;;     position:absolute + extreme z-index layering, hostile JS timer/JSON payloads, plus differential verification of
+;;;     sec-zindex-stack-ok, sec-admc-wire-ok, sec-js-async-fetch-ok, and sec-css-sel-pseudo-ok!
 ;;; Compile & run: build/alien --lib-dir lib -O2 --file tests/browser/test_browser_fuzz.aln --bin ...
 
 (import result :as res)
@@ -55,6 +58,8 @@
 (import browser.web_v10 :as w10)
 (import browser.web_media :as wm)
 (import db_mobile.log :as adml)
+(import db_mobile.sync :as dbsync)
+(import browser.storage_sync :as bsync)
 (import browser.csp :as csp)
 (import browser.a11y :as a11y)
 (import browser.reader :as rdr)
@@ -1643,6 +1648,174 @@
         (fuzz-v12-loop (fx+ i 1) n r2 seed-lbox oa ob su-a pol lims)
         (cons (fx+ 6500000 (fx+ i 1)) r2)))))
 
+;; Arm 0 of Phase 18: sec-zindex-stack-ok differential + hostile position:absolute & extreme z-index HTML/CSS fuzzing.
+(def- fuzz-v13-arm0 ((i i64) (r1 i64) (r2 i64) (lims lim/BrowserLimits)) -> bool
+  (let* ((z (fx- (fxmod r1 250000) 125000))
+         (layers (fx- (fxmod (fxshr r1 4) 4500) 100))
+         (depth (fx- (fxmod r2 44) 4))
+         (res (vs/sec-zindex-stack-ok z layers depth))
+         (exp (if (and (fx>= z -100000) (fx<= z 100000)
+                       (fx>= layers 0) (fx<= layers 4096)
+                       (fx>= depth 0) (fx<= depth 32))
+                1 0))
+         (edge-ok (and (fx= (vs/sec-zindex-stack-ok -100000 0 0) 1)
+                       (fx= (vs/sec-zindex-stack-ok 100000 4096 32) 1)
+                       (fx= (vs/sec-zindex-stack-ok -100001 0 0) 0)
+                       (fx= (vs/sec-zindex-stack-ok 100001 0 0) 0)
+                       (fx= (vs/sec-zindex-stack-ok 0 -1 0) 0)
+                       (fx= (vs/sec-zindex-stack-ok 0 4097 0) 0)
+                       (fx= (vs/sec-zindex-stack-ok 0 0 -1) 0)
+                       (fx= (vs/sec-zindex-stack-ok 0 0 33) 0)))
+         (abs-ok (if (fx= (fxmod i 4000) 0)
+                   (let* ((h (cat "<!doctype html><html><head><style>"
+                                  ".wrap{position:relative;width:300px;height:160px}"
+                                  ".ov1{position:absolute;top:4px;left:8px;z-index:2147483647}"
+                                  ".ov2{position:absolute;top:12px;right:4px;z-index:-999999999}"
+                                  "</style></head><body><div class=\"wrap\">"
+                                  "<div class=\"ov1\">Top</div><div class=\"ov2\">Back</div>"
+                                  "</div></body></html>"))
+                          (pg (we/web-load-page "https://v13-zindex.alien.dev/" (mutate-str h r1) 640 360 nil nil nil nil nil nil nil lims)))
+                     (fx>= (len (we/webpage-boxes pg)) 0))
+                   t)))
+    (and (fx= res exp) edge-ok abs-ok)))
+
+;; Arm 1 of Phase 18: sec-admc-wire-ok differential + hostile ADMC v1 wire-frame mutation fuzzing.
+(def- fuzz-v13-arm1 ((i i64) (r1 i64) (r2 i64) (seed-req str) (seed-resp str)) -> bool
+  (let* ((fbytes (fx- (fxmod r1 280000) 200))
+         (rows (fx- (fxmod (fxshr r1 3) 4600) 100))
+         (fps (fx- (fxmod r2 4600) 100))
+         (magic (fxand (fxshr r2 2) 1))
+         (res (vs/sec-admc-wire-ok fbytes rows fps magic))
+         (exp (if (and (fx= magic 1)
+                       (fx>= fbytes 64) (fx<= fbytes 262144)
+                       (fx>= rows 0) (fx<= rows 4096)
+                       (fx>= fps 0) (fx<= fps 4096))
+                1 0))
+         (edge-ok (and (fx= (vs/sec-admc-wire-ok 64 0 0 1) 1)
+                       (fx= (vs/sec-admc-wire-ok 262144 4096 4096 1) 1)
+                       (fx= (vs/sec-admc-wire-ok 63 0 0 1) 0)
+                       (fx= (vs/sec-admc-wire-ok 262145 0 0 1) 0)
+                       (fx= (vs/sec-admc-wire-ok 64 4097 0 1) 0)
+                       (fx= (vs/sec-admc-wire-ok 64 0 4097 1) 0)
+                       (fx= (vs/sec-admc-wire-ok 64 0 0 0) 0)))
+         (wire-ok (if (fx= (fxmod i 4000) 1)
+                    (let* ((mut-req-hdr (cat "ADMC" (mutate-str (sub seed-req 4 (len seed-req)) r2)))
+                           (mut-resp-hdr (cat "ADMC" (mutate-str (sub seed-resp 4 (len seed-resp)) r1)))
+                           (mut-rand (mutate-str seed-req (fxxor r1 r2)))
+                           (seed-ok (and (res/ok-p (bsync/browser-sync-decode-req-admc seed-req))
+                                         (res/ok-p (bsync/browser-sync-decode-resp-admc seed-resp))))
+                           (r1-ok (match (bsync/browser-sync-decode-req-admc mut-req-hdr)
+                                    ((res/Err _) t)
+                                    ((res/Ok req) (let ((c (bsync/sync-req-counts req)))
+                                                    (and (fx<= (car c) 4096) (fx<= (cdr c) 4096))))))
+                           (r2-ok (match (bsync/browser-sync-decode-resp-admc mut-resp-hdr)
+                                    ((res/Err _) t)
+                                    ((res/Ok rsp) (let ((c (bsync/sync-resp-counts rsp)))
+                                                    (and (fx<= (car c) 4096) (fx<= (cdr c) 4096))))))
+                           (r3-ok (match (bsync/browser-sync-decode-req-admc mut-rand)
+                                    ((res/Err _) t)
+                                    ((res/Ok req) (let ((c (bsync/sync-req-counts req)))
+                                                    (and (fx<= (car c) 4096) (fx<= (cdr c) 4096))))))
+                           (r4-ok (match (bsync/browser-sync-decode-resp-admc mut-rand)
+                                    ((res/Err _) t)
+                                    ((res/Ok rsp) (let ((c (bsync/sync-resp-counts rsp)))
+                                                    (and (fx<= (car c) 4096) (fx<= (cdr c) 4096)))))))
+                      (and seed-ok r1-ok r2-ok r3-ok r4-ok))
+                    t)))
+    (and (fx= res exp) edge-ok wire-ok)))
+
+;; Build `n`-deep nested JSON array string for bounded JSON parser rejection tests.
+(def- json-deep-array ((n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (json-deep-array (fx- n 1) (cat "[" acc "]"))))
+
+;; Arm 2 of Phase 18: sec-js-async-fetch-ok differential + hostile JS timer & JSON.parse/stringify fuzzing.
+(def- fuzz-v13-arm2 ((i i64) (r1 i64) (r2 i64) (rw0 js/JsRealm) (lims lim/BrowserLimits)) -> bool
+  (let* ((timers (fx- (fxmod r1 44) 4))
+         (micros (fx- (fxmod (fxshr r1 3) 80) 4))
+         (fetches (fx- (fxmod r2 16) 2))
+         (csp-ok (fxand (fxshr r2 2) 1))
+         (res (vs/sec-js-async-fetch-ok timers micros fetches csp-ok))
+         (exp (if (and (fx= csp-ok 1)
+                       (fx>= timers 0) (fx<= timers 32)
+                       (fx>= micros 0) (fx<= micros 64)
+                       (fx>= fetches 0) (fx<= fetches 8))
+                1 0))
+         (edge-ok (and (fx= (vs/sec-js-async-fetch-ok 0 0 0 1) 1)
+                       (fx= (vs/sec-js-async-fetch-ok 32 64 8 1) 1)
+                       (fx= (vs/sec-js-async-fetch-ok 33 0 0 1) 0)
+                       (fx= (vs/sec-js-async-fetch-ok 0 65 0 1) 0)
+                       (fx= (vs/sec-js-async-fetch-ok 0 0 9 1) 0)
+                       (fx= (vs/sec-js-async-fetch-ok -1 0 0 1) 0)
+                       (fx= (vs/sec-js-async-fetch-ok 1 1 1 0) 0)))
+         (js-ok (if (fx= (fxmod i 4000) 2)
+                  (let* ((src (cond
+                                ((fx= (fxand r1 3) 0) "var o = JSON.parse('{\"a\":[1,2,3],\"b\":true}'); JSON.stringify(o);")
+                                ((fx= (fxand r1 3) 1) "try { JSON.parse('[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]'); } catch (e) {}")
+                                ((fx= (fxand r1 3) 2) "setTimeout(function(){ return 1; }, -5); queueMicrotask(function(){ return 2; });")
+                                (t "var s = JSON.stringify({k: 'v', n: 42}); JSON.parse(s);")))
+                         (jmut (mutate-str src r2))
+                         (jr (js/js-exec-source jmut rw0 lims))
+                         (jvalid (json/parse "{\"k\":[1,2,{\"x\":true}]}"))
+                         (jdeep (json/parse (json-deep-array 130 "1")))
+                         (jtrunc (json/parse "{\"k\":[1,2")))
+                    (and (match jr ((res/Ok _) t) ((res/Err _) t))
+                         (car jvalid)
+                         (not (car jdeep))
+                         (not (car jtrunc))))
+                  t)))
+    (and (fx= res exp) edge-ok js-ok)))
+
+;; Arm 3 of Phase 18: sec-css-sel-pseudo-ok differential + hostile CSS pseudo-element & selector fuzzing.
+(def- fuzz-v13-arm3 ((i i64) (r1 i64) (r2 i64) (lims lim/BrowserLimits)) -> bool
+  (let* ((toks (fx- (fxmod r1 150) 5))
+         (comps (fx- (fxmod (fxshr r1 3) 80) 5))
+         (plen (fx- (fxmod r2 300) 10))
+         (pdepth (fx- (fxmod (fxshr r2 4) 6) 1))
+         (res (vs/sec-css-sel-pseudo-ok toks comps plen pdepth))
+         (exp (if (and (fx>= toks 0) (fx<= toks 128)
+                       (fx>= comps 0) (fx<= comps 64)
+                       (fx>= plen 0) (fx<= plen 256)
+                       (fx>= pdepth 0) (fx<= pdepth 1))
+                1 0))
+         (edge-ok (and (fx= (vs/sec-css-sel-pseudo-ok 0 0 0 0) 1)
+                       (fx= (vs/sec-css-sel-pseudo-ok 128 64 256 1) 1)
+                       (fx= (vs/sec-css-sel-pseudo-ok 129 0 0 0) 0)
+                       (fx= (vs/sec-css-sel-pseudo-ok 0 65 0 0) 0)
+                       (fx= (vs/sec-css-sel-pseudo-ok 0 0 257 0) 0)
+                       (fx= (vs/sec-css-sel-pseudo-ok 0 0 0 2) 0)
+                       (fx= (vs/sec-css-sel-pseudo-ok 0 0 0 -1) 0)))
+         (css-ok (if (fx= (fxmod i 4000) 3)
+                   (let* ((raw-css (cond
+                                     ((fx= (fxand r1 3) 0) "tr:nth-child(0n+999999999), li:nth-child(-2n+1) { color: #f00; }")
+                                     ((fx= (fxand r1 3) 1) "div[data-status=\"ok\"]:first-child:last-child { background: #123456; }")
+                                     ((fx= (fxand r1 3) 2) ".note::before::before { content: url(javascript:alert(1)); }")
+                                     (t "p::before { content: \"NOTE: \"; } p::after { content: \" [end]\"; }")))
+                          (cmut (mutate-str raw-css r2))
+                          (sh (css/css-parse-stylesheet-forgiving cmut 640 nil lims))
+                          (h (cat "<!doctype html><html><head><style>" cmut "</style></head><body><p data-status=\"ok\">x</p></body></html>"))
+                          (pg (we/web-load-page "https://v13-css.alien.dev/" h 640 360 nil nil nil nil nil nil nil lims)))
+                     (and (fx>= (len sh) 0)
+                          (fx>= (len (we/webpage-boxes pg)) 0)))
+                   t)))
+    (and (fx= res exp) edge-ok css-ok)))
+
+;; Phase 18: 500,000 V13 hostile & differential trials covering z-index stacking, ADMC v1 wire frames, JS async/fetch fuel, and CSS pseudo-element selectors.
+(def fuzz-v13-loop ((i i64) (n i64) (rng i64) (seed-req str) (seed-resp str) (rw0 js/JsRealm) (lims lim/BrowserLimits)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (r2 (lcg-next r1))
+           (arm (fxand i 3))
+           (ok
+             (cond
+               ((fx= arm 0) (fuzz-v13-arm0 i r1 r2 lims))
+               ((fx= arm 1) (fuzz-v13-arm1 i r1 r2 seed-req seed-resp))
+               ((fx= arm 2) (fuzz-v13-arm2 i r1 r2 rw0 lims))
+               (t (fuzz-v13-arm3 i r1 r2 lims)))))
+      (if ok
+        (fuzz-v13-loop (fx+ i 1) n r2 seed-req seed-resp rw0 lims)
+        (cons (fx+ 7000000 (fx+ i 1)) r2)))))
+
 (def main () -> i64 !io
   (let* ((seed 20261206)
          (lims (lim/make-browserlimits 65536 65536 50 5 32 2048 256 8 1024 65536
@@ -1692,6 +1865,12 @@
          (seed-wal-fr (match (adml/adml-frame-encode "12345678" (adml/ADML-OP-WRITE) 1 "k=v;origin=https://alien.dev")
                         ((res/Ok b) b) ((res/Err _) "")))
          (seed-wal (cat seed-wal-hdr seed-wal-fr))
+         (seed-rep (res/ok-val (bsync/browser-sync-confirm-group
+                                 (res/ok-val (bsync/browser-sync-create-group
+                                               (res/ok-val (bsync/browser-sync-new 1 nil)) 77)))))
+         (seed-admc-hdr (dbsync/make-syncmsghdr 1 77 (dbsync/syncreplica-schema-fp (bsync/browsersyncreplica-rep seed-rep)) 1 1))
+         (seed-admc-req (res/ok-val (bsync/browser-sync-encode-req-admc (dbsync/make-syncreq seed-admc-hdr (list (dbsync/ReqRoots))))))
+         (seed-admc-resp (res/ok-val (bsync/browser-sync-encode-resp-admc (dbsync/make-syncresp seed-admc-hdr (dbsync/RespOk) nil))))
          (p1 (fuzz-hostile-loop 0 250000 seed seed-aml seed-bin seed-url seed-bipc seed-css seed-html seed-js lims pol r0))
          (p2 (if (= (car p1) 0) (fuzz-diff-amlb-loop 0 50000 (cdr p1) orig apol lims) p1))
          (p3 (if (= (car p2) 0) (fuzz-diff-vm-loop 0 100000 (cdr p2) lims) p2))
@@ -1708,11 +1887,12 @@
          (p14 (if (= (car p13) 0) (fuzz-v9-loop 0 500000 (cdr p13) su-a pol lims) p13))
          (p15 (if (= (car p14) 0) (fuzz-v10-loop 0 500000 (cdr p14) pol lims) p14))
          (p16 (if (= (car p15) 0) (fuzz-v11-loop 0 500000 (cdr p15) seed-wal lims) p15))
-         (p17 (if (= (car p16) 0) (fuzz-v12-loop 0 500000 (cdr p16) seed-lbox orig orig-b su-a pol lims) p16)))
-    (if (= (car p17) 0)
+         (p17 (if (= (car p16) 0) (fuzz-v12-loop 0 500000 (cdr p16) seed-lbox orig orig-b su-a pol lims) p16))
+         (p18 (if (= (car p17) 0) (fuzz-v13-loop 0 500000 (cdr p17) seed-admc-req seed-admc-resp rw0 lims) p17)))
+    (if (= (car p18) 0)
       (progn
-        (print (cat "[PASS] test_browser_fuzz: 7000000/7000000 hostile + differential trials clean "
-                    "(250k hostile + 50k aml<->amlb + 100k amlv1 + 250k url + 250k net/pdf/sse + 100k jbc<->ast + 500k v5 + 500k v6 + 500k v7 + 500k v8 + 500k v8.1 + 1000k v8.1-w2 + 500k v8.1-w3 + 500k v9 + 500k v10 + 500k v11 + 500k v12, seed="
+        (print (cat "[PASS] test_browser_fuzz: 7500000/7500000 hostile + differential trials clean "
+                    "(250k hostile + 50k aml<->amlb + 100k amlv1 + 250k url + 250k net/pdf/sse + 100k jbc<->ast + 500k v5 + 500k v6 + 500k v7 + 500k v8 + 500k v8.1 + 1000k v8.1-w2 + 500k v8.1-w3 + 500k v9 + 500k v10 + 500k v11 + 500k v12 + 500k v13, seed="
                     (str seed) ")\n"))
         0)
-      (error (cat "FAIL: test_browser_fuzz failed at trial " (str (car p17)) " (seed=" (str seed) ")")))))
+      (error (cat "FAIL: test_browser_fuzz failed at trial " (str (car p18)) " (seed=" (str seed) ")")))))
