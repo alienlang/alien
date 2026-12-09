@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 43 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 45 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -814,10 +814,113 @@ func xavA64NegCspCasesC() []any {
 	}
 }
 
-// All machine-only csp-v1 negative fixtures.
+// Build an unprivileged AIR-bound AArch64 MIR dump with one function `fname` and instruction list `insts`.
+// local
+func xavA64L2AirDump(fname string, insts []any) []any {
+	return []any{
+		alSym("xa-air-a64-mir-dump-v2"),
+		"l2-neg",
+		nil,
+		[]any{
+			alSym("air-module"),
+			alSym("m"),
+			[]any{
+				alSym("func"),
+				alSym(fname),
+				[]any{[]any{alSym("a"), alSym("val")}},
+				alSym("->"),
+				[]any{alSym("val")},
+				[]any{alSym("attrs"), alSym("noguard")},
+				[]any{
+					alSym("block"),
+					alSym("b0"),
+					[]any{[]any{alSym("a"), alSym("val")}},
+					[]any{alSym("ret"), alSym("a")},
+				},
+			},
+		},
+		[]any{[]any{fname, 0, 16, true, insts, nil, []any{alSym("ev"), 1}}},
+	}
+}
+
+// L2-Opus (privileged D4a/system opcodes in unprivileged AArch64 AIR-bound MIR) and L1-Opus (large rt_alloc > 32768 B).
+// local
+func xavA64NegL2Cases() []any {
+	return []any{
+		[]any{
+			"l2-neg-a64-unpriv-air-msr",
+			nil,
+			xavA64L2AirDump(
+				"xfn_a64l2_1",
+				[]any{
+					[]any{alSym("lbl"), "xfn_a64l2_1"},
+					[]any{alSym("msr-sysreg"), 0, 24345},
+					[]any{alSym("movz"), 0, 7, 0},
+					[]any{alSym("ret")},
+				},
+			),
+			"xfn_a64l2_1@1: forbidden privileged/system instruction in unprivileged AIR-bound MIR: msr-sysreg",
+		},
+		[]any{
+			"l2-neg-a64-unpriv-air-dc-ivac",
+			nil,
+			xavA64L2AirDump(
+				"xfn_a64l2_2",
+				[]any{
+					[]any{alSym("lbl"), "xfn_a64l2_2"},
+					[]any{alSym("dc-ivac"), 0},
+					[]any{alSym("movz"), 0, 7, 0},
+					[]any{alSym("ret")},
+				},
+			),
+			"xfn_a64l2_2@1: forbidden privileged/system instruction in unprivileged AIR-bound MIR: dc-ivac",
+		},
+		[]any{
+			"l2-neg-a64-unpriv-air-wfi-dead",
+			nil,
+			xavA64L2AirDump(
+				"xfn_a64l2_3",
+				[]any{
+					[]any{alSym("lbl"), "xfn_a64l2_3"},
+					[]any{alSym("movz"), 0, 7, 0},
+					[]any{alSym("ret")},
+					[]any{alSym("wfi")},
+				},
+			),
+			"xfn_a64l2_3@3: forbidden privileged/system instruction in unprivileged AIR-bound MIR: wfi",
+		},
+		[]any{
+			"l1-neg-a64-x27-large-rt-alloc",
+			nil,
+			xavA64CspTDump(
+				"xfn_a64l1_1",
+				0,
+				[]any{
+					[]any{alSym("lbl"), "xfn_a64l1_1"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("sub-i"), 31, 31, 16},
+					[]any{alSym("movz"), 0, 16, 1},
+					[]any{alSym("bl"), "rt_alloc"},
+					[]any{alSym("add-i"), 27, 0, 8},
+					[]any{alSym("movz"), 0, 7, 0},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+			),
+			"xfn_a64l1_1@6: unaligned or unchecked batch bump on x27 after rt_alloc",
+		},
+	}
+}
+
+// All machine-only csp-v1 and L2-Opus AIR-bound negative fixtures.
 // local
 func xavA64NegCspCases() []any {
-	return append(xavA64NegCspCasesA(), append(xavA64NegCspCasesB(), xavA64NegCspCasesC()))
+	return append(
+		xavA64NegCspCasesA(),
+		append(xavA64NegCspCasesB(), append(xavA64NegCspCasesC(), xavA64NegL2Cases())),
+	)
 }
 
 // `xs` without its first `k` elements.
