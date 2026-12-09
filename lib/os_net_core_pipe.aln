@@ -62,8 +62,9 @@
     net-s8-tx-reserve net-s8-htx-claim net-s8-tx-retire net-send
     net-s9-rx-framing-charge net-s9-complete-m3
     net-read-permit-admit net-read-permit-dispatch net-read-permit-abandon
-    ;; Redirect hop stepping (Section 6.4, K13)
+    ;; Redirect hop stepping (Section 6.4, K13) & v2 K13 bounded-drain verdict
     net-redirect-init net-redirect-convert-method net-redirect-evaluate net-redirect-hop-fail-pre-m1
+    net-k13-drain-verdict
     ;; Explicit privileged broker-loop step (Sections 4.2, 4.9)
     net-step)
 
@@ -74,6 +75,7 @@
   (import os_net_core_state :as cs)
   (import os_net_core :as core)
   (import os_net_core_ifc :as ifc)
+  (import os_net_core_route :as route)
   (import result :as res)
 
   ;; ---------------------------------------------------------------------------
@@ -137,23 +139,91 @@
   ;; Pipeline stage DONE (terminal).
   (def STAGE-DONE () -> i64 10)
 
-  ;; Immutable resolver answer source ticket checked at S3 and S4 (Section 5.3).
-  (struct DnsSourceTicket (resolver-id i64) (record-gen i64) (ifc-id i64) (ifc-epoch i64))
+  ;; Type aliases & forwarding wrappers for route/DNS structs moved to os_net_core_route (v2 Section 1.2).
+  (type DnsSourceTicket route/DnsSourceTicket)
+  (type DnsCacheEntry route/DnsCacheEntry)
+  (type RouteChoice route/RouteChoice)
+  (type S3SpecResult route/S3SpecResult)
 
-  ;; Per-domain-generation LRU DNS cache entry (Section 5.3).
-  (struct DnsCacheEntry
-    (key str) (dom-key str) (resolver-id i64) (ifc-id i64) (ifc-epoch i64)
-    (qname str) (qtype i64) (addrs (list str)) (expires-ms i64) (last-used-ms i64)
-    (ticket DnsSourceTicket))
+  ;; Construct DnsSourceTicket (forwards to os_net_core_route).
+  (def make-dnssourceticket ((rid i64) (rgen i64) (iid i64) (iep i64)) -> DnsSourceTicket
+    (route/make-dnssourceticket rid rgen iid iep))
+  ;; Predicate for DnsSourceTicket.
+  (def (dnssourceticket-p a) ((x a)) -> bool (route/dnssourceticket-p x))
+  ;; Accessor resolver-id of DnsSourceTicket.
+  (def dnssourceticket-resolver-id ((x DnsSourceTicket)) -> i64 (route/dnssourceticket-resolver-id x))
+  ;; Accessor record-gen of DnsSourceTicket.
+  (def dnssourceticket-record-gen ((x DnsSourceTicket)) -> i64 (route/dnssourceticket-record-gen x))
+  ;; Accessor ifc-id of DnsSourceTicket.
+  (def dnssourceticket-ifc-id ((x DnsSourceTicket)) -> i64 (route/dnssourceticket-ifc-id x))
+  ;; Accessor ifc-epoch of DnsSourceTicket.
+  (def dnssourceticket-ifc-epoch ((x DnsSourceTicket)) -> i64 (route/dnssourceticket-ifc-epoch x))
 
-  ;; Selected route and effective zone computed at S3 and re-checked at S4 (Section 5.4).
-  (struct RouteChoice
-    (ifc-id i64) (ifc-epoch i64) (next-hop str) (src-addr str) (peer-addr str) (eff-zone i64))
+  ;; Construct DnsCacheEntry (forwards to os_net_core_route).
+  (def make-dnscacheentry ((k str) (dk str) (rid i64) (iid i64) (iep i64) (qn str) (qt i64)
+                           (addrs (list str)) (exp i64) (lu i64) (tkt DnsSourceTicket)) -> DnsCacheEntry
+    (route/make-dnscacheentry k dk rid iid iep qn qt addrs exp lu tkt))
+  ;; Predicate for DnsCacheEntry.
+  (def (dnscacheentry-p a) ((x a)) -> bool (route/dnscacheentry-p x))
+  ;; Accessors of DnsCacheEntry forwarding to os_net_core_route.
+  (def dnscacheentry-key ((x DnsCacheEntry)) -> str (route/dnscacheentry-key x))
+  ;; Accessor dom-key of DnsCacheEntry.
+  (def dnscacheentry-dom-key ((x DnsCacheEntry)) -> str (route/dnscacheentry-dom-key x))
+  ;; Accessor resolver-id of DnsCacheEntry.
+  (def dnscacheentry-resolver-id ((x DnsCacheEntry)) -> i64 (route/dnscacheentry-resolver-id x))
+  ;; Accessor ifc-id of DnsCacheEntry.
+  (def dnscacheentry-ifc-id ((x DnsCacheEntry)) -> i64 (route/dnscacheentry-ifc-id x))
+  ;; Accessor ifc-epoch of DnsCacheEntry.
+  (def dnscacheentry-ifc-epoch ((x DnsCacheEntry)) -> i64 (route/dnscacheentry-ifc-epoch x))
+  ;; Accessor qname of DnsCacheEntry.
+  (def dnscacheentry-qname ((x DnsCacheEntry)) -> str (route/dnscacheentry-qname x))
+  ;; Accessor qtype of DnsCacheEntry.
+  (def dnscacheentry-qtype ((x DnsCacheEntry)) -> i64 (route/dnscacheentry-qtype x))
+  ;; Accessor addrs of DnsCacheEntry.
+  (def dnscacheentry-addrs ((x DnsCacheEntry)) -> (list str) (route/dnscacheentry-addrs x))
+  ;; Accessor expires-ms of DnsCacheEntry.
+  (def dnscacheentry-expires-ms ((x DnsCacheEntry)) -> i64 (route/dnscacheentry-expires-ms x))
+  ;; Accessor last-used-ms of DnsCacheEntry.
+  (def dnscacheentry-last-used-ms ((x DnsCacheEntry)) -> i64 (route/dnscacheentry-last-used-ms x))
+  ;; Accessor ticket of DnsCacheEntry.
+  (def dnscacheentry-ticket ((x DnsCacheEntry)) -> DnsSourceTicket (route/dnscacheentry-ticket x))
 
-  ;; Output of S3 speculative classification and route selection (Sections 4.3, 5.4).
-  (struct S3SpecResult
-    (ok bool) (code str) (route (? RouteChoice)) (ticket (? DnsSourceTicket))
-    (from-cache bool) (cache-expires-ms i64))
+  ;; Construct RouteChoice (forwards to os_net_core_route).
+  (def make-routechoice ((iid i64) (iep i64) (nh str) (src str) (peer str) (ez i64)) -> RouteChoice
+    (route/make-routechoice iid iep nh src peer ez))
+  ;; Predicate for RouteChoice.
+  (def (routechoice-p a) ((x a)) -> bool (route/routechoice-p x))
+  ;; Accessor ifc-id of RouteChoice.
+  (def routechoice-ifc-id ((x RouteChoice)) -> i64 (route/routechoice-ifc-id x))
+  ;; Accessor ifc-epoch of RouteChoice.
+  (def routechoice-ifc-epoch ((x RouteChoice)) -> i64 (route/routechoice-ifc-epoch x))
+  ;; Accessor next-hop of RouteChoice.
+  (def routechoice-next-hop ((x RouteChoice)) -> str (route/routechoice-next-hop x))
+  ;; Accessor src-addr of RouteChoice.
+  (def routechoice-src-addr ((x RouteChoice)) -> str (route/routechoice-src-addr x))
+  ;; Accessor peer-addr of RouteChoice.
+  (def routechoice-peer-addr ((x RouteChoice)) -> str (route/routechoice-peer-addr x))
+  ;; Accessor eff-zone of RouteChoice.
+  (def routechoice-eff-zone ((x RouteChoice)) -> i64 (route/routechoice-eff-zone x))
+
+  ;; Construct S3SpecResult (forwards to os_net_core_route).
+  (def make-s3specresult ((ok bool) (code str) (rt (? RouteChoice)) (tkt (? DnsSourceTicket))
+                          (fc bool) (cexp i64)) -> S3SpecResult
+    (route/make-s3specresult ok code rt tkt fc cexp))
+  ;; Predicate for S3SpecResult.
+  (def (s3specresult-p a) ((x a)) -> bool (route/s3specresult-p x))
+  ;; Accessor ok of S3SpecResult.
+  (def s3specresult-ok ((x S3SpecResult)) -> bool (route/s3specresult-ok x))
+  ;; Accessor code of S3SpecResult.
+  (def s3specresult-code ((x S3SpecResult)) -> str (route/s3specresult-code x))
+  ;; Accessor route of S3SpecResult.
+  (def s3specresult-route ((x S3SpecResult)) -> (? RouteChoice) (route/s3specresult-route x))
+  ;; Accessor ticket of S3SpecResult.
+  (def s3specresult-ticket ((x S3SpecResult)) -> (? DnsSourceTicket) (route/s3specresult-ticket x))
+  ;; Accessor from-cache of S3SpecResult.
+  (def s3specresult-from-cache ((x S3SpecResult)) -> bool (route/s3specresult-from-cache x))
+  ;; Accessor cache-expires-ms of S3SpecResult.
+  (def s3specresult-cache-expires-ms ((x S3SpecResult)) -> i64 (route/s3specresult-cache-expires-ms x))
 
   ;; Single-use TX reservation ticket created at S8 and consumed at H-TX (Section 4.1).
   (struct TxTicket
@@ -241,97 +311,42 @@
   ;; 3. Naming, DNS Cache, Source Tickets, S1, H-DNS, UDP Rollover & S3 (Sections 4.3, 5.3, 5.4)
   ;; ---------------------------------------------------------------------------
 
-  ;; Canonical DNS cache key: (resolver_id, ifc_id, ifc_epoch, dom_id, dom_gen, qname, qtype) (Section 5.3).
+  ;; Canonical DNS cache key: delegates to os_net_core_route (Section 5.3).
   (def net-dns-cache-key ((resolver-id i64) (ifc-id i64) (ifc-epoch i64)
                           (dom-id i64) (dom-gen i64) (qname str) (qtype i64)) -> str
-    (cat (str resolver-id) ":" (str ifc-id) ":" (str ifc-epoch) ":"
-         (str dom-id) ":" (str dom-gen) ":" qname ":" (str qtype)))
+    (route/route-dns-cache-key resolver-id ifc-id ifc-epoch dom-id dom-gen qname qtype))
 
-  ;; Count cache entries owned by dom-key and find the LRU key (minimum last-used-ms).
-  (def- dns-cache-dom-lru-loop ((ks (list str)) (cm (map str DnsCacheEntry)) (dk str)
-                                (cnt i64) (lru-k str) (lru-ts i64)) -> (pair i64 str)
-    (if (null ks)
-      (cons cnt lru-k)
-      (let* ((k (car ks)) (e (get cm k)))
-        (if (not (equal (dnscacheentry-dom-key e) dk))
-          (dns-cache-dom-lru-loop (cdr ks) cm dk cnt lru-k lru-ts)
-          (let ((ts (dnscacheentry-last-used-ms e)))
-            (if (or (equal lru-k "") (fx< ts lru-ts))
-              (dns-cache-dom-lru-loop (cdr ks) cm dk (fx+ cnt 1) k ts)
-              (dns-cache-dom-lru-loop (cdr ks) cm dk (fx+ cnt 1) lru-k lru-ts)))))))
-
-  ;; Insert a validated DNS answer into the per-domain-gen LRU cache (max 64, TTL <= 300 s, TTL 0 never cached).
+  ;; Insert a validated DNS answer into the per-domain-gen LRU cache via os_net_core_route.
   (def net-dns-cache-put ((pipe NetPipeState) (dom-id i64) (dom-gen i64)
                           (resolver-id i64) (ifc-id i64) (ifc-epoch i64)
                           (qname str) (qtype i64) (addrs (list str)) (ttl-sec i64)
                           (ticket DnsSourceTicket)) -> NetPipeState
-    (if (or (fx<= ttl-sec 0) (null addrs))
-      pipe
-      (let* ((now-ms (cs/netbrokerstate-now-ms (netpipestate-broker pipe)))
-             (capped-sec (if (fx> ttl-sec 300) 300 ttl-sec))
-             (ttl-ms (fx* capped-sec 1000))
-             (dk (cs/net-dom-gen-key dom-id dom-gen))
-             (key (net-dns-cache-key resolver-id ifc-id ifc-epoch dom-id dom-gen qname qtype))
-             (cm0 (netpipestate-dns-cache pipe))
-             (cm1 (if (has cm0 key)
-                    cm0
-                    (let ((lru (dns-cache-dom-lru-loop (map-keys cm0) cm0 dk 0 "" 0)))
-                      (if (and (fx>= (car lru) (DNS-CACHE-MAX-PER-DOM)) (not (equal (cdr lru) "")))
-                        (del cm0 (cdr lru))
-                        cm0))))
-             (ent (make-dnscacheentry key dk resolver-id ifc-id ifc-epoch qname qtype addrs
-                                      (fx+ now-ms ttl-ms) now-ms ticket)))
-        (make-netpipestate (netpipestate-broker pipe) (put cm1 key ent)
-                           (netpipestate-dns-rates pipe) (netpipestate-tuple-tables pipe)
-                           (netpipestate-ifcs pipe) (netpipestate-tx-queues pipe)
-                           (netpipestate-read-permits pipe) (netpipestate-redirects pipe)
-                           (netpipestate-op-stages pipe) (netpipestate-next-ticket-id pipe)))))
+    (let ((cm1 (route/route-dns-cache-put
+                 (netpipestate-dns-cache pipe) (cs/netbrokerstate-now-ms (netpipestate-broker pipe))
+                 dom-id dom-gen resolver-id ifc-id ifc-epoch qname qtype addrs ttl-sec ticket)))
+      (make-netpipestate (netpipestate-broker pipe) cm1 (netpipestate-dns-rates pipe)
+                         (netpipestate-tuple-tables pipe) (netpipestate-ifcs pipe)
+                         (netpipestate-tx-queues pipe) (netpipestate-read-permits pipe)
+                         (netpipestate-redirects pipe) (netpipestate-op-stages pipe)
+                         (netpipestate-next-ticket-id pipe))))
 
-  ;; Look up a non-expired DNS cache entry; updates LRU timestamp when found (Section 5.3).
+  ;; Look up a non-expired DNS cache entry via os_net_core_route; updates LRU timestamp.
   (def net-dns-cache-get ((pipe NetPipeState) (resolver-id i64) (ifc-id i64) (ifc-epoch i64)
                           (dom-id i64) (dom-gen i64) (qname str) (qtype i64)) -> (pair NetPipeState (? DnsCacheEntry))
-    (let* ((key (net-dns-cache-key resolver-id ifc-id ifc-epoch dom-id dom-gen qname qtype))
-           (cm (netpipestate-dns-cache pipe))
-           (now-ms (cs/netbrokerstate-now-ms (netpipestate-broker pipe))))
-      (if (not (has cm key))
-        (cons pipe nil)
-        (let ((e (get cm key)))
-          (if (fx>= now-ms (dnscacheentry-expires-ms e))
-            (let ((pipe2 (make-netpipestate
-                           (netpipestate-broker pipe) (del cm key)
-                           (netpipestate-dns-rates pipe) (netpipestate-tuple-tables pipe)
-                           (netpipestate-ifcs pipe) (netpipestate-tx-queues pipe)
-                           (netpipestate-read-permits pipe) (netpipestate-redirects pipe)
-                           (netpipestate-op-stages pipe) (netpipestate-next-ticket-id pipe))))
-              (cons pipe2 nil))
-            (let* ((e2 (make-dnscacheentry
-                         (dnscacheentry-key e) (dnscacheentry-dom-key e)
-                         (dnscacheentry-resolver-id e) (dnscacheentry-ifc-id e)
-                         (dnscacheentry-ifc-epoch e) (dnscacheentry-qname e)
-                         (dnscacheentry-qtype e) (dnscacheentry-addrs e)
-                         (dnscacheentry-expires-ms e) now-ms (dnscacheentry-ticket e)))
-                   (pipe2 (make-netpipestate
-                            (netpipestate-broker pipe) (put cm key e2)
-                            (netpipestate-dns-rates pipe) (netpipestate-tuple-tables pipe)
-                            (netpipestate-ifcs pipe) (netpipestate-tx-queues pipe)
-                            (netpipestate-read-permits pipe) (netpipestate-redirects pipe)
-                            (netpipestate-op-stages pipe) (netpipestate-next-ticket-id pipe))))
-              (cons pipe2 e2)))))))
+    (let* ((r (route/route-dns-cache-get
+                (netpipestate-dns-cache pipe) (cs/netbrokerstate-now-ms (netpipestate-broker pipe))
+                resolver-id ifc-id ifc-epoch dom-id dom-gen qname qtype))
+           (pipe2 (make-netpipestate (netpipestate-broker pipe) (car r) (netpipestate-dns-rates pipe)
+                                     (netpipestate-tuple-tables pipe) (netpipestate-ifcs pipe)
+                                     (netpipestate-tx-queues pipe) (netpipestate-read-permits pipe)
+                                     (netpipestate-redirects pipe) (netpipestate-op-stages pipe)
+                                     (netpipestate-next-ticket-id pipe))))
+      (cons pipe2 (cdr r))))
 
-  ;; Filter out DNS cache entries learned through ifc-id (Section 5.3, 7.2).
-  (def- dns-drop-ifc-loop ((ks (list str)) (cm (map str DnsCacheEntry)) (ifc-id i64)) -> (map str DnsCacheEntry)
-    (if (null ks)
-      cm
-      (let* ((k (car ks)) (e (get cm k)))
-        (if (fx= (dnscacheentry-ifc-id e) ifc-id)
-          (dns-drop-ifc-loop (cdr ks) (del cm k) ifc-id)
-          (dns-drop-ifc-loop (cdr ks) cm ifc-id)))))
-
-  ;; Drop every DNS cache entry learned through ifc-id (on interface reset, Section 5.3).
+  ;; Drop every DNS cache entry learned through ifc-id via os_net_core_route (Section 5.3).
   (def net-dns-cache-drop-ifc ((pipe NetPipeState) (ifc-id i64)) -> NetPipeState
     (make-netpipestate (netpipestate-broker pipe)
-                       (dns-drop-ifc-loop (map-keys (netpipestate-dns-cache pipe))
-                                          (netpipestate-dns-cache pipe) ifc-id)
+                       (route/route-dns-cache-drop-ifc (netpipestate-dns-cache pipe) ifc-id)
                        (netpipestate-dns-rates pipe) (netpipestate-tuple-tables pipe)
                        (netpipestate-ifcs pipe) (netpipestate-tx-queues pipe)
                        (netpipestate-read-permits pipe) (netpipestate-redirects pipe)
@@ -775,78 +790,6 @@
                                                 (cs/net-resolve-with-state r-bumped (cs/RES-STATE-CLOSING))))))
                                 (pipe-fail (net-pipe-with-broker p2 s3) (piperesult-code cl))))))))))))))))))
 
-  ;; Scan certified native interfaces for own-address, network/broadcast deny, and on-link membership (Section 5.4).
-  ;; Fails closed (denied = t) if any interface row has a malformed IP or prefix outside 1..32.
-  (def- scan-ifcs-eff-loop ((ks (list i64)) (imap (map i64 cs/NetInterfaceState))
-                            (addr str) (on-link bool)) -> (pair bool bool)
-    (if (null ks)
-      (cons nil on-link)
-      (let* ((is (get imap (car ks)))
-             (own (cs/netinterfacestate-addr is))
-             (plen (cs/netinterfacestate-prefix-len is)))
-        (if (or (not (fx= (len own) 4)) (fx< plen 1) (fx> plen 32))
-          (cons t on-link)
-          (let* ((same-pfx (ifc/net-ipv4-on-link-p addr own plen))
-                 (is-nb (and same-pfx (ifc/net-ipv4-network-or-bcast-p addr own plen))))
-            (if (or (equal addr own) is-nb)
-              (cons t on-link)
-              (scan-ifcs-eff-loop (cdr ks) imap addr (or on-link same-pfx))))))))
-
-  ;; Compute Section 5.4 effective IPv4 zone for one 4-byte address (native interface-aware or raw host).
-  (def- pipe-effective-zone-v4 ((addr str) (is-native bool) (ks (list i64))
-                                (imap (map i64 cs/NetInterfaceState))) -> i64
-    (if (not (fx= (len addr) 4))
-      0
-      (let ((z (acc/os-net-zone-v4 (byte addr 0) (byte addr 1) (byte addr 2) (byte addr 3))))
-        (if (not is-native)
-          z
-          (let* ((scan (scan-ifcs-eff-loop ks imap addr nil))
-                 (denied (car scan))
-                 (on-link (cdr scan)))
-            (cond
-              (denied 0)
-              ((or (fx= z 0) (fx= z 1)) z)
-              (on-link 2)
-              ((fx= z 2) 0)
-              (t z)))))))
-
-  ;; Enforce Section 5.4 strict all-answers zone and sink-ceiling rule over raw 4-byte IPv4 addresses.
-  (def- check-all-v4-addrs-loop ((addrs (list str)) (is-native bool) (ks (list i64))
-                                 (imap (map i64 cs/NetInterfaceState)) (cap-zones i64)
-                                 (cap-sinks i64) (untrusted i64) (lo-dev i64)) -> bool
-    (if (null addrs)
-      t
-      (let ((ab (car addrs)))
-        (if (not (fx= (len ab) 4))
-          nil
-          (let* ((z (pipe-effective-zone-v4 ab is-native ks imap))
-                 (zs (acc/os-net-zone-sink z)))
-            (if (and (acc/os-net-zone-ok z cap-zones untrusted lo-dev)
-                     (fx> zs 0)
-                     (fx= (fxand cap-sinks zs) zs))
-              (check-all-v4-addrs-loop (cdr addrs) is-native ks imap cap-zones cap-sinks untrusted lo-dev)
-              nil))))))
-
-  ;; Deterministic native longest-prefix route selection (ties: lowest ifc_id, never 127/8 or gateway, Section 5.4).
-  (def- select-native-route-loop ((ks (list i64)) (imap (map i64 cs/NetInterfaceState))
-                                  (addr str) (best-id i64) (best-plen i64)
-                                  (best-ep i64) (best-src str)) -> (? RouteChoice)
-    (if (null ks)
-      (if (fx<= best-id 0)
-        nil
-        (make-routechoice best-id best-ep addr best-src addr 2))
-      (let* ((k (car ks))
-             (is (get imap k))
-             (plen (cs/netinterfacestate-prefix-len is))
-             (ip (cs/netinterfacestate-addr is))
-             (on-link (and (cs/netinterfacestate-ifc-up is)
-                           (ifc/net-ipv4-on-link-p addr ip plen)
-                           (not (ifc/net-ipv4-network-or-bcast-p addr ip plen))
-                           (not (equal addr ip)))))
-        (if (and on-link (or (fx> plen best-plen) (and (fx= plen best-plen) (fx< k best-id))))
-          (select-native-route-loop (cdr ks) imap addr k plen (cs/netinterfacestate-ifc-epoch is) ip)
-          (select-native-route-loop (cdr ks) imap addr best-id best-plen best-ep best-src)))))
-
   ;; S3 speculative classification, strict all-answers rule & deterministic route selection (Sections 4.3, 5.4).
   (def net-s3-speculative ((pipe NetPipeState) (op-id i64) (addrs (list str))
                            (ticket (? DnsSourceTicket)) (from-cache bool)
@@ -872,18 +815,21 @@
                     (untr (b01 (cs/netprincipal-untrusted p)))
                     (lo-dev (cs/netbrokerstate-allow-loopback st)))
                (if (or (not (acc/os-net-sinks-shape-p cap-sinks))
-                       (not (check-all-v4-addrs-loop addrs is-native iks imap cap-zones cap-sinks untr lo-dev)))
+                       (not (route/os-net-check-all-addrs-ok-p addrs is-native iks imap
+                                                               cap-zones cap-sinks untr lo-dev)))
                  (make-s3specresult nil "ERR_RIGHTS: zone" nil ticket from-cache cache-expires-ms)
                  (let* ((first-ip (car addrs))
-                        (eff-z (pipe-effective-zone-v4 first-ip is-native iks imap)))
+                        (eff-z (route/os-net-effective-zone-addr first-ip is-native iks imap)))
                    (cond
                      ((not is-native)
                       (make-s3specresult t "" (make-routechoice 0 1 first-ip "" first-ip eff-z)
                                          ticket from-cache cache-expires-ms))
-                     ((fx= (byte first-ip 0) 127)
+                     ((and (fx= (len first-ip) 4) (fx= (byte first-ip 0) 127))
                       (make-s3specresult nil "ERR_RIGHTS: no_route" nil ticket from-cache cache-expires-ms))
                      (t
-                      (let ((rt-opt (select-native-route-loop iks imap first-ip 0 -1 0 "")))
+                      (let ((rt-opt (if (fx= (len first-ip) 16)
+                                      (route/os-net-select-native-route-v6 iks imap first-ip)
+                                      (route/os-net-select-native-route-v4 iks imap first-ip))))
                         (if (null rt-opt)
                           (make-s3specresult nil "ERR_RIGHTS: no_route" nil ticket from-cache cache-expires-ms)
                           (make-s3specresult
@@ -939,31 +885,9 @@
       (let ((p (fx+ (ifc/TUPLE-PORT-MIN) (fxand (fx+ seed (fx* i 251)) 16383))))
         (s4-candidate-ports-loop (fx+ i 1) seed (cons p acc-rev)))))
 
-  ;; Re-validate routechoice against live interfaces on native backends (Section 5.4).
+  ;; Re-validate routechoice against live interfaces via os_net_core_route (Section 5.4).
   (def- s4-route-valid-p ((st cs/NetBrokerState) (route RouteChoice) (is-native bool)) -> bool
-    (let* ((iid (routechoice-ifc-id route))
-           (iep (routechoice-ifc-epoch route))
-           (ifcs (cs/netbrokerstate-ifcs st))
-           (peer (routechoice-peer-addr route)))
-      (cond
-        ((not is-native)
-         (if (fx<= iid 0)
-           t
-           (and (has ifcs iid)
-                (cs/netinterfacestate-ifc-up (get ifcs iid))
-                (fx= (cs/netinterfacestate-ifc-epoch (get ifcs iid)) iep))))
-        ((or (fx<= iid 0) (not (has ifcs iid))
-             (not (cs/netinterfacestate-ifc-up (get ifcs iid)))
-             (not (fx= (cs/netinterfacestate-ifc-epoch (get ifcs iid)) iep))
-             (not (fx= (len peer) 4)) (fx= (byte peer 0) 127))
-         nil)
-        (t
-         (let ((rt2 (select-native-route-loop (map-keys ifcs) ifcs peer 0 -1 0 "")))
-           (and (not (null rt2))
-                (fx= (routechoice-ifc-id rt2) iid)
-                (fx= (routechoice-ifc-epoch rt2) iep)
-                (equal (routechoice-next-hop rt2) (routechoice-next-hop route))
-                (equal (routechoice-src-addr rt2) (routechoice-src-addr route))))))))
+    (route/os-net-route-valid-p (cs/netbrokerstate-ifcs st) route is-native))
 
   ;; S4 commit with explicit candidate ephemeral ports (Sections 4.1, 4.3, 4.6, 5.3, 5.4, 6.7):
   ;; source ticket, native route re-check, dial root, AlienFS egress, atomic native UDP tuple reservation
@@ -1649,19 +1573,22 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Initialize per-operation redirect chain state at hop 0 (Section 6.4).
+  ;; Explicitly skipped on PROFILE-T1-TLS (max_redirects = 0) so zero replay state is created (v2 Section 7.2).
   (def net-redirect-init ((pipe NetPipeState) (op-id i64) (orig-url str) (method str)
                           (headers (list (pair str str))) (body str)
                           (redirect-limit i64)) -> NetPipeState
-    (let* ((orig (match (url/os-net-url-parse orig-url)
-                   ((res/Ok pu) (url/parsedurl-origin pu))
-                   ((res/Err _) "")))
-           (rs (make-redirectstate 0 redirect-limit orig t orig-url method headers body nil 0)))
-      (make-netpipestate (netpipestate-broker pipe) (netpipestate-dns-cache pipe)
-                         (netpipestate-dns-rates pipe) (netpipestate-tuple-tables pipe)
-                         (netpipestate-ifcs pipe) (netpipestate-tx-queues pipe)
-                         (netpipestate-read-permits pipe)
-                         (put (netpipestate-redirects pipe) op-id rs)
-                         (netpipestate-op-stages pipe) (netpipestate-next-ticket-id pipe))))
+    (if (cs/net-broker-is-t1-tls-p (netpipestate-broker pipe))
+      pipe
+      (let* ((orig (match (url/os-net-url-parse orig-url)
+                     ((res/Ok pu) (url/parsedurl-origin pu))
+                     ((res/Err _) "")))
+             (rs (make-redirectstate 0 redirect-limit orig t orig-url method headers body nil 0)))
+        (make-netpipestate (netpipestate-broker pipe) (netpipestate-dns-cache pipe)
+                           (netpipestate-dns-rates pipe) (netpipestate-tuple-tables pipe)
+                           (netpipestate-ifcs pipe) (netpipestate-tx-queues pipe)
+                           (netpipestate-read-permits pipe)
+                           (put (netpipestate-redirects pipe) op-id rs)
+                           (netpipestate-op-stages pipe) (netpipestate-next-ticket-id pipe)))))
 
   ;; Apply Section 6.4 redirect method conversion: 301/302 POST->GET, 303->GET except HEAD, 307/308 keep.
   (def net-redirect-convert-method ((status i64) (method str) (body str)) -> (pair str str)
@@ -1832,6 +1759,39 @@
                                             (netpipestate-next-ticket-id pipe-ret))))
                               (pipe-ok pipe2 (if (fx= step 1) "follow_same_origin" "follow_cross_origin")
                                        (cs/oprecord-milestone op-d) 0 0 0)))))))))))))))))
+
+  ;; Broker-owned K13 bounded-drain verdict when drain-redirect-head-only = t (redirect-limit = 0):
+  ;; framing-ok = nil -> ERR_NET_PROTO; body-drain-bytes > 64 KiB -> "redirect_body_overflow";
+  ;; <= 64 KiB -> "redirect_candidate_drained" publishing head with K17 provenance merge (v2 Section 6.2).
+  (def net-k13-drain-verdict ((pipe NetPipeState) (op-id i64) (handle i64) (handle-gen i64)
+                              (conn-id i64) (head abi/NetResponseHead)
+                              (body-drain-bytes i64) (framing-ok bool)) -> PipeResult
+    (let ((st (netpipestate-broker pipe)))
+      (cond
+        ((or (not (has (cs/netbrokerstate-ops st) op-id))
+             (not (has (cs/netbrokerstate-conns st) conn-id)))
+         (pipe-fail pipe "ERR_STALE"))
+        ((not framing-ok)
+         (let* ((pub (core/net-publish-sanitized-terminal
+                       st handle handle-gen (abi/NetErrClean) "ERR_NET_PROTO" ""
+                       (core/net-quarantined-p st)))
+                (pipe1 (net-pipe-retire-conn (net-pipe-with-broker pipe (cs/netcallresult-state pub)) conn-id)))
+           (make-piperesult nil "ERR_NET_PROTO" pipe1 (cs/netcallresult-outcome pub) 0 conn-id 0)))
+        (t
+         (let* ((vcode (if (fx> body-drain-bytes (REDIR-MAX-DRAIN-BYTES))
+                         "redirect_body_overflow"
+                         "redirect_candidate_drained"))
+                (op (get (cs/netbrokerstate-ops st) op-id))
+                (st1 (core/net-op-record-progress st op-id 3 (cs/oprecord-payload-claimed op)
+                                                  (cs/oprecord-payload-delivered op)))
+                (op1 (get (cs/netbrokerstate-ops st1) op-id))
+                (out (cs/net-outcome-ok vcode 3 (abi/netresponsehead-status head)
+                                        (cs/oprecord-payload-claimed op1)
+                                        (cs/oprecord-payload-delivered op1) ""
+                                        handle handle-gen nil))
+                (pub (core/net-publish-live st1 handle handle-gen (cs/PUB-CLASS-PEER) t out head t t))
+                (pipe1 (net-pipe-retire-conn (net-pipe-with-broker pipe (cs/netcallresult-state pub)) conn-id)))
+           (make-piperesult t vcode pipe1 (cs/netcallresult-outcome pub) 0 conn-id 0))))))
 
   ;; Retained-head fallback when a redirect's next hop fails before its M1 (Sections 4.1, 4.2, 6.4).
   (def net-redirect-hop-fail-pre-m1 ((pipe NetPipeState) (op-id i64) (handle i64) (handle-gen i64)

@@ -22,11 +22,18 @@
     clientderivespec-max-resp-bytes clientderivespec-lease-exp
     ;; Typed service-call request ADT (Section 4.9; no net-step)
     NetClientReq
-    NetReqRequest NetReqOpen NetReqFlowExport NetReqPoll NetReqRecv NetReqSend NetReqClose
+    NetReqRequest NetReqRequestV2 NetReqSlotInfo NetReqCloseRetire
+    NetReqOpen NetReqFlowExport NetReqPoll NetReqRecv NetReqSend NetReqClose
     NetReqDerive NetReqRevoke NetReqDrop NetReqAdmin NetReqListen NetReqAccept
+    ;; Authenticated V2 request completion (installed handle or NoHandleFinal)
+    NetV2Completion HandleInstalled NoHandleFinal
+    netv2completion-p handleinstalled-p nohandlefinal-p
+    handleinstalled-dispatch-id handleinstalled-handle
+    nohandlefinal-dispatch-id nohandlefinal-err-code
     ;; Constructors and helpers
-    net-handle-from-outcome net-handle-valid-p
-    net-req-request net-req-open net-req-flow-export net-req-poll net-req-recv net-req-send
+    net-handle-from-outcome net-handle-valid-p net-v2-completion-from-outcome
+    net-req-request net-req-request-v2 net-req-slot-info net-req-close-retire
+    net-req-open net-req-flow-export net-req-poll net-req-recv net-req-send
     net-req-close net-req-derive net-req-revoke net-req-drop net-req-admin net-req-listen
     net-req-accept
     net-outcome-ok-p net-outcome-pending-p net-outcome-err-call-p net-outcome-err-clean-p
@@ -63,10 +70,15 @@
     (max-conns i64) (max-redirects i64) (max-req-bytes i64) (max-resp-bytes i64)
     (lease-exp i64))
 
-  ;; Typed application-side service-call requests (Section 4.9); no trap code and no net-step.
+  ;; Typed application-side service-call requests (Section 4.9; v2 additive extensions); no trap code and no net-step.
   (data NetClientReq
     (NetReqRequest (slot i64) (url str) (method str) (headers (list (pair str str)))
                    (body str) (redirect-limit i64))
+    (NetReqRequestV2 (slot-id i64) (expected-slot-epoch i64) (dispatch-id i64) (url str)
+                     (method str) (headers (list (pair str str))) (body str)
+                     (redirect-limit i64) (drain-redirect-head-only bool))
+    (NetReqSlotInfo (slot-id i64))
+    (NetReqCloseRetire (handle NetHandle) (deadline-ms i64))
     (NetReqOpen (slot i64) (url str))
     (NetReqFlowExport (fs-obj-cap i64) (slot i64) (url str) (retry-of str))
     (NetReqPoll (handle NetHandle))
@@ -79,6 +91,12 @@
     (NetReqAdmin (slot i64) (op i64) (arg i64))
     (NetReqListen (slot i64) (url str))
     (NetReqAccept (handle NetHandle)))
+
+  ;; Authenticated V2 request admission completion: either the installed typed handle or NoHandleFinal
+  ;; for every pre-install rejection across staging, admission, and receipt refusal (v2 Section 1.2).
+  (data NetV2Completion
+    (HandleInstalled (dispatch-id i64) (handle NetHandle))
+    (NoHandleFinal (dispatch-id i64) (err-code str)))
 
   ;; True iff h has positive handle ID, positive generation, and a known handle kind.
   (def net-handle-valid-p ((h NetHandle)) -> bool
@@ -93,10 +111,31 @@
         (res/Ok (make-nethandle hid hgen kind))
         (res/Err "ERR_ARG: outcome carries no valid handle"))))
 
+  ;; Convert a V2 request admission NetOutcome into either HandleInstalled or NoHandleFinal (v2 Section 1.2).
+  (def net-v2-completion-from-outcome ((dispatch-id i64) (out abi/NetOutcome) (kind i64)) -> NetV2Completion
+    (match (net-handle-from-outcome out kind)
+      ((res/Ok h) (HandleInstalled dispatch-id h))
+      ((res/Err _) (NoHandleFinal dispatch-id (abi/netoutcome-code out)))))
+
   ;; Construct a typed net-request call value (Section 4.9).
   (def net-req-request ((slot i64) (url str) (method str) (headers (list (pair str str)))
                         (body str) (redirect-limit i64)) -> NetClientReq
     (NetReqRequest slot url method headers body redirect-limit))
+
+  ;; Construct a typed v2 net-request call value with slot-epoch, dispatch-id, and K13 head-only drain flag.
+  (def net-req-request-v2 ((slot-id i64) (expected-slot-epoch i64) (dispatch-id i64) (url str)
+                           (method str) (headers (list (pair str str))) (body str)
+                           (redirect-limit i64) (drain-redirect-head-only bool)) -> NetClientReq
+    (NetReqRequestV2 slot-id expected-slot-epoch dispatch-id url method headers body
+                     redirect-limit drain-redirect-head-only))
+
+  ;; Construct a typed slot-info query requesting live slot-epoch for slot-id (v2 Section 1.2).
+  (def net-req-slot-info ((slot-id i64)) -> NetClientReq
+    (NetReqSlotInfo slot-id))
+
+  ;; Construct a typed synchronous close-and-retire request with retirement deadline (v2 Section 1.2).
+  (def net-req-close-retire ((h NetHandle) (deadline-ms i64)) -> NetClientReq
+    (NetReqCloseRetire h deadline-ms))
 
   ;; Construct a typed net-open call value (Section 4.9).
   (def net-req-open ((slot i64) (url str)) -> NetClientReq

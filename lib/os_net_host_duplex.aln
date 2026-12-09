@@ -1,0 +1,44 @@
+;;; lib/os_net_host_duplex.aln -- Wave 0 disabled host duplex TLS (wss/alnr) & QUIC/H3 dispatch seam.
+;;;
+;;; Wave 0 prerequisite seam (zero Wave-2 imports; serial handoff to Track anet-v2-2 for live
+;;; binding of os_net_ws, os_net_alnr, and os_net_quic_host after Wave 0 lands).
+;;; Exact Wave 0 imports: os_net_abi, os_net_access, os_net_core_state, os_net_core,
+;;; os_net_core_pipe, result.
+;;; Specification: docs/ALIEN-OS-NETWORKING-V2-DESIGN.md Sections 1.1, 5.1, 5.4, 9.4.
+
+(module os_net_host_duplex
+  (export
+    host-duplex-scheme-p host-duplex-enabled-p host-quic-enabled-p
+    host-duplex-open-disabled host-quic-open-disabled host-duplex-dispatch)
+
+  (import os_net_abi :as abi)
+  (import os_net_access :as acc)
+  (import os_net_core_state :as cs)
+  (import os_net_core :as core)
+  (import os_net_core_pipe :as pipe)
+  (import result :as res)
+
+  ;; True iff scheme-bit is a v2 duplex TLS scheme (2 = wss, 4 = alnr).
+  (def host-duplex-scheme-p ((scheme-bit i64)) -> bool
+    (or (fx= scheme-bit 2) (fx= scheme-bit 4)))
+
+  ;; False in Wave 0: live duplex wss/alnr binding is wired in Wave 2 (anet-v2-2).
+  (def host-duplex-enabled-p () -> bool nil)
+
+  ;; False in Wave 0: live QUIC/H3 binding remains fail-closed behind the 4-part crypto prerequisite.
+  (def host-quic-enabled-p () -> bool nil)
+
+  ;; Fail-closed ERR_NOSYS outcome for disabled duplex TLS (wss/alnr) dispatch in Wave 0.
+  (def host-duplex-open-disabled ((st cs/NetBrokerState)) -> abi/NetOutcome
+    (cs/net-outcome-clean "ERR_NOSYS" (core/net-quarantined-p st)))
+
+  ;; Fail-closed ERR_NOSYS outcome for disabled QUIC/H3 dispatch in Wave 0.
+  (def host-quic-open-disabled ((st cs/NetBrokerState)) -> abi/NetOutcome
+    (cs/net-outcome-clean "ERR_NOSYS" (core/net-quarantined-p st)))
+
+  ;; Wave 0 disabled dispatch seam for duplex TLS and QUIC/H3 lanes (always ERR_NOSYS).
+  (def host-duplex-dispatch ((p pipe/NetPipeState) (scheme-bit i64)) -> abi/NetOutcome
+    (let ((st (pipe/netpipestate-broker p)))
+      (if (host-duplex-scheme-p scheme-bit)
+        (host-duplex-open-disabled st)
+        (host-quic-open-disabled st)))))

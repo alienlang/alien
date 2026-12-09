@@ -64,8 +64,9 @@
     os-net-mock-add-vhost os-net-mock-add-dns os-net-mock-add-fs-obj
     os-net-mock-mint-picker os-net-mock-erase-fs-obj os-net-mock-revoke-picker
     os-net-mock-exec-fs-cmd
-    ;; Request (S0..S9 + K13), Flow-Export (F0..F6), handle ops & demo seeder
-    os-net-mock-request os-net-mock-flow-export
+    ;; Request (S0..S9 + K13), V2 additive requests, Flow-Export (F0..F6), handle ops & demo seeder
+    os-net-mock-request os-net-mock-request-v2 os-net-mock-slot-info
+    os-net-mock-close-retire os-net-mock-retire-sweep os-net-mock-flow-export
     os-net-mock-poll os-net-mock-recv os-net-mock-close
     os-net-mock-revoke os-net-mock-quarantine-latch
     os-net-mock-seed-demo-t2h)
@@ -75,6 +76,7 @@
   (import os_net_wasm_port :as wp)
   (import os_net_core_state :as cs)
   (import os_net_core :as core)
+  (import os_net_core_v2 :as corev2)
   (import os_net_core_ifc :as ifc)
   (import os_net_core_pipe :as pipe)
   (import os_net_access :as acc)
@@ -853,12 +855,16 @@
                 (let* ((is-head (equal method "HEAD"))
                        (wire (format-mock-http-wire route is-head))
                        (p0 (mocknetstate-pipe ms1))
+                       (st0 (pipe/netpipestate-broker p0))
+                       (drain-only (corev2/net-v2-drain-redirect-head-only-p st0 hid))
                        (rmap (pipe/netpipestate-redirects p0))
                        (is-os (fx= (fxand (cs/netcaprecord-flags slot) (cs/NET-FLAG-ONESHOT))
                                    (cs/NET-FLAG-ONESHOT)))
-                       (rctx (if (has rmap op-id)
-                               (h1/os-net-http1-redirect-ctx-from-state (get rmap op-id) 1 is-os)
-                               (h1/os-net-http1-redirect-ctx-none)))
+                       (rctx (cond
+                               (drain-only (h1/make-http1redirectctx t 0 1 1 "" t "GET" ""))
+                               ((has rmap op-id)
+                                (h1/os-net-http1-redirect-ctx-from-state (get rmap op-id) 1 is-os))
+                               (t (h1/os-net-http1-redirect-ctx-none))))
                        (step (h1/os-net-http1-parse-response-all
                                is-head nil t (cs/netcaprecord-max-resp-bytes slot) rctx wire t)))
                   (match step
@@ -866,66 +872,78 @@
                      (mock-pub-err (with-pipe ms1 (pipe/net-pipe-retire-conn p0 cid))
                                    dom-id hid hgen (abi/NetErrIndeterminate) code))
                     ((h1/Http1HeadOnlyRedirect hd rxf _code)
-                     (let* ((p1 (pipe/piperesult-pipe (pipe/net-s9-rx-framing-charge p0 cid rxf)))
-                            (m3 (pipe/net-s9-complete-m3 p1 hid hgen cid hd))
-                            (p-ret (pipe/net-pipe-retire-conn (pipe/piperesult-pipe m3) cid))
-                            (ms2 (os-net-mock-sync-fs-prov (with-pipe ms1 p-ret) dom-id)))
-                       (make-mockstepresult ms2 (pipe/piperesult-outcome m3) hd "" nil)))
+                     (if drain-only
+                       (let* ((fc (pipe/net-s9-rx-framing-charge p0 cid rxf))
+                              (vd (pipe/net-k13-drain-verdict (pipe/piperesult-pipe fc) op-id hid hgen
+                                                              cid hd (fx+ (pipe/REDIR-MAX-DRAIN-BYTES) 1) t))
+                              (ms2 (os-net-mock-sync-fs-prov (with-pipe ms1 (pipe/piperesult-pipe vd)) dom-id)))
+                         (make-mockstepresult ms2 (pipe/piperesult-outcome vd) hd "" nil))
+                       (let* ((p1 (pipe/piperesult-pipe (pipe/net-s9-rx-framing-charge p0 cid rxf)))
+                              (m3 (pipe/net-s9-complete-m3 p1 hid hgen cid hd))
+                              (p-ret (pipe/net-pipe-retire-conn (pipe/piperesult-pipe m3) cid))
+                              (ms2 (os-net-mock-sync-fs-prov (with-pipe ms1 p-ret) dom-id)))
+                         (make-mockstepresult ms2 (pipe/piperesult-outcome m3) hd "" nil))))
                     ((h1/Http1Complete hd rbody rxf is-cand dr-bytes _tr)
                      (let* ((fc (pipe/net-s9-rx-framing-charge p0 cid rxf))
                             (p1 (pipe/piperesult-pipe fc)))
-                       (if (and is-cand (fx> hops-left 0))
-                         (let* ((rd (h1/os-net-http1-drive-redirect p1 op-id hid hgen cid hd dr-bytes))
-                                (p2 (pipe/piperesult-pipe rd))
-                                (ms2 (os-net-mock-sync-fs-prov (with-pipe ms1 p2) dom-id)))
-                           (if (and (pipe/piperesult-ok rd) (has (pipe/netpipestate-redirects p2) op-id))
-                             (let ((rs (get (pipe/netpipestate-redirects p2) op-id)))
-                               (mock-run-http-hop ms2 dom-id op-id hid hgen
-                                                  (pipe/redirectstate-cur-url rs)
-                                                  (pipe/redirectstate-cur-method rs)
-                                                  (pipe/redirectstate-cur-headers rs)
-                                                  (pipe/redirectstate-cur-body rs)
-                                                  (fx- hops-left 1)
-                                                  (if (pipe/redirectstate-chain-same-origin rs) nil rs)))
-                             (let* ((p-ret (pipe/net-pipe-retire-conn p2 cid))
-                                    (ms3 (with-pipe ms2 p-ret))
-                                    (out (pipe/piperesult-outcome rd)))
-                               (make-mockstepresult ms3
-                                                    (if (null out) (cs/net-outcome-clean "ERR_RIGHTS" nil) out)
-                                                    hd "" nil))))
-                         (let ((st1 (pipe/netpipestate-broker p1)))
-                           (match (pump-rbody-chunks-loop st1 hid hgen rbody 0 (len rbody))
-                             ((res/Err pub-code)
-                              (mock-pub-err (with-pipe ms1 (pipe/net-pipe-retire-conn p1 cid))
-                                            dom-id hid hgen (abi/NetErrIndeterminate) pub-code))
-                             ((res/Ok pub-pair)
-                              (let ((st-pub (car pub-pair))
-                                    (next-off (cdr pub-pair)))
-                                (if (fx>= next-off (len rbody))
-                                  (let* ((m3 (pipe/net-s9-complete-m3
-                                               (pipe/net-pipe-with-broker p1 st-pub)
-                                               hid hgen cid hd))
-                                         (p-ret (pipe/net-pipe-retire-conn (pipe/piperesult-pipe m3) cid))
-                                         (ms2 (os-net-mock-sync-fs-prov (with-pipe ms1 p-ret) dom-id)))
-                                    (make-mockstepresult ms2 (pipe/piperesult-outcome m3) hd "" nil))
-                                  ;; Backpressure: publish non-terminal head and queue remaining body for recv.
-                                  (let* ((op-now (get (cs/netbrokerstate-ops st-pub) op-id))
-                                         (st-m3 (core/net-op-record-progress
-                                                  st-pub op-id 3 (cs/oprecord-payload-claimed op-now)
-                                                  (cs/oprecord-payload-delivered op-now)))
-                                         (out-h (cs/net-outcome-ok
-                                                  "ok" 3 (abi/netresponsehead-status hd)
-                                                  (cs/oprecord-payload-claimed op-now)
-                                                  (cs/oprecord-payload-delivered op-now) ""
-                                                  hid hgen (core/net-quarantined-p st-m3)))
-                                         (pub-h (core/net-publish-live
-                                                  st-m3 hid hgen (cs/PUB-CLASS-PEER) t out-h hd nil nil))
-                                         (p-h (pipe/net-pipe-with-broker p1 (cs/netcallresult-state pub-h)))
-                                         (pend (make-mockrxpending hgen cid dom-id hd rbody next-off))
-                                         (ms2 (with-rx-pending (with-pipe ms1 p-h)
-                                                               (put (mocknetstate-rx-pending ms1) hid pend)))
-                                         (ms3 (os-net-mock-sync-fs-prov ms2 dom-id)))
-                                    (make-mockstepresult ms3 (cs/netcallresult-outcome pub-h) hd "" nil))))))))))
+                       (cond
+                         ((and drain-only is-cand)
+                          (let* ((vd (pipe/net-k13-drain-verdict p1 op-id hid hgen cid hd dr-bytes t))
+                                 (ms2 (os-net-mock-sync-fs-prov (with-pipe ms1 (pipe/piperesult-pipe vd)) dom-id)))
+                            (make-mockstepresult ms2 (pipe/piperesult-outcome vd) hd "" nil)))
+                         ((and is-cand (fx> hops-left 0))
+                          (let* ((rd (h1/os-net-http1-drive-redirect p1 op-id hid hgen cid hd dr-bytes))
+                                 (p2 (pipe/piperesult-pipe rd))
+                                 (ms2 (os-net-mock-sync-fs-prov (with-pipe ms1 p2) dom-id)))
+                            (if (and (pipe/piperesult-ok rd) (has (pipe/netpipestate-redirects p2) op-id))
+                              (let ((rs (get (pipe/netpipestate-redirects p2) op-id)))
+                                (mock-run-http-hop ms2 dom-id op-id hid hgen
+                                                   (pipe/redirectstate-cur-url rs)
+                                                   (pipe/redirectstate-cur-method rs)
+                                                   (pipe/redirectstate-cur-headers rs)
+                                                   (pipe/redirectstate-cur-body rs)
+                                                   (fx- hops-left 1)
+                                                   (if (pipe/redirectstate-chain-same-origin rs) nil rs)))
+                              (let* ((p-ret (pipe/net-pipe-retire-conn p2 cid))
+                                     (ms3 (with-pipe ms2 p-ret))
+                                     (out (pipe/piperesult-outcome rd)))
+                                (make-mockstepresult ms3
+                                                     (if (null out) (cs/net-outcome-clean "ERR_RIGHTS" nil) out)
+                                                     hd "" nil)))))
+                         (t
+                          (let ((st1 (pipe/netpipestate-broker p1)))
+                            (match (pump-rbody-chunks-loop st1 hid hgen rbody 0 (len rbody))
+                              ((res/Err pub-code)
+                               (mock-pub-err (with-pipe ms1 (pipe/net-pipe-retire-conn p1 cid))
+                                             dom-id hid hgen (abi/NetErrIndeterminate) pub-code))
+                              ((res/Ok pub-pair)
+                               (let ((st-pub (car pub-pair))
+                                     (next-off (cdr pub-pair)))
+                                 (if (fx>= next-off (len rbody))
+                                   (let* ((m3 (pipe/net-s9-complete-m3
+                                                (pipe/net-pipe-with-broker p1 st-pub)
+                                                hid hgen cid hd))
+                                          (p-ret (pipe/net-pipe-retire-conn (pipe/piperesult-pipe m3) cid))
+                                          (ms2 (os-net-mock-sync-fs-prov (with-pipe ms1 p-ret) dom-id)))
+                                     (make-mockstepresult ms2 (pipe/piperesult-outcome m3) hd "" nil))
+                                   ;; Backpressure: publish non-terminal head and queue remaining body for recv.
+                                   (let* ((op-now (get (cs/netbrokerstate-ops st-pub) op-id))
+                                          (st-m3 (core/net-op-record-progress
+                                                   st-pub op-id 3 (cs/oprecord-payload-claimed op-now)
+                                                   (cs/oprecord-payload-delivered op-now)))
+                                          (out-h (cs/net-outcome-ok
+                                                   "ok" 3 (abi/netresponsehead-status hd)
+                                                   (cs/oprecord-payload-claimed op-now)
+                                                   (cs/oprecord-payload-delivered op-now) ""
+                                                   hid hgen (core/net-quarantined-p st-m3)))
+                                          (pub-h (core/net-publish-live
+                                                   st-m3 hid hgen (cs/PUB-CLASS-PEER) t out-h hd nil nil))
+                                          (p-h (pipe/net-pipe-with-broker p1 (cs/netcallresult-state pub-h)))
+                                          (pend (make-mockrxpending hgen cid dom-id hd rbody next-off))
+                                          (ms2 (with-rx-pending (with-pipe ms1 p-h)
+                                                                (put (mocknetstate-rx-pending ms1) hid pend)))
+                                          (ms3 (os-net-mock-sync-fs-prov ms2 dom-id)))
+                                     (make-mockstepresult ms3 (cs/netcallresult-outcome pub-h) hd "" nil)))))))))))
                     (_
                      (mock-pub-err (with-pipe ms1 (pipe/net-pipe-retire-conn p0 cid))
                                    dom-id hid hgen (abi/NetErrIndeterminate) "ERR_NET_PROTO"))))))))))))
@@ -959,6 +977,67 @@
                 (mock-run-http-hop ms2 (cs/netcaller-dom-id caller) op-id hid hgen
                                    raw-url method headers body redirect-limit nil)))
              (_ (step-res ms1 out))))))))
+
+  ;; Execute a V2 net-request on mock via os_net_core_v2/net-request-v2 (v2 Section 1.2).
+  (def os-net-mock-request-v2 ((ms0 MockNetState) (caller cs/NetCaller) (slot-id i64)
+                               (expected-slot-epoch i64) (dispatch-id i64) (raw-url str)
+                               (method str) (headers (list (pair str str))) (body str)
+                               (redirect-limit i64) (drain-redirect-head-only bool)) -> MockStepResult
+    (let* ((ms-q (mock-check-fs-quarantine ms0))
+           (q (core/net-quarantined-p (pipe/netpipestate-broker (mocknetstate-pipe ms-q)))))
+      (match (mock-pull-fs-prov ms-q (cs/netcaller-dom-id caller))
+        ((res/Err e) (step-res ms-q (cs/net-outcome-clean e q)))
+        ((res/Ok ms)
+         (let* ((p0 (mocknetstate-pipe ms))
+                (cr (corev2/net-request-v2 (pipe/netpipestate-broker p0) caller slot-id
+                                           expected-slot-epoch dispatch-id raw-url method headers body
+                                           redirect-limit drain-redirect-head-only))
+                (out (cs/netcallresult-outcome cr))
+                (ms1 (with-pipe ms (pipe/net-pipe-with-broker p0 (cs/netcallresult-state cr)))))
+           (match (abi/netoutcome-res out)
+             ((abi/NetPending)
+              (let* ((hid (abi/netoutcome-handle out))
+                     (hgen (abi/netoutcome-handle-gen out))
+                     (p-reg (wp/os-net-wasm-port-register-handle
+                              (mocknetstate-port ms1) caller hid hgen (wp/WASM-HANDLE-REQUEST)))
+                     (ms1b (with-port ms1 p-reg))
+                     (st (pipe/netpipestate-broker (mocknetstate-pipe ms1b)))
+                     (h (get (cs/netbrokerstate-handles st) hid))
+                     (op-id (cs/nethandleentry-op-id h))
+                     (ms2 (if (and (not drain-redirect-head-only) (fx> redirect-limit 0))
+                            (with-pipe ms1b (pipe/net-redirect-init
+                                              (mocknetstate-pipe ms1b) op-id raw-url method headers body redirect-limit))
+                            ms1b)))
+                (mock-run-http-hop ms2 (cs/netcaller-dom-id caller) op-id hid hgen
+                                   raw-url method headers body redirect-limit nil)))
+             (_ (step-res ms1 out))))))))
+
+  ;; Query live slot-epoch for an owned slot on mock via os_net_core_v2/net-slot-info (v2 Section 1.2).
+  (def os-net-mock-slot-info ((ms0 MockNetState) (caller cs/NetCaller) (slot-id i64)) -> MockStepResult
+    (let* ((ms (mock-check-fs-quarantine ms0))
+           (cr (corev2/net-slot-info (pipe/netpipestate-broker (mocknetstate-pipe ms)) caller slot-id)))
+      (step-res ms (cs/netcallresult-outcome cr))))
+
+  ;; Enter CLOSING-RETIRE for a mock handle via os_net_core_v2/net-close-retire (v2 Section 1.2).
+  (def os-net-mock-close-retire ((ms0 MockNetState) (caller cs/NetCaller) (handle i64)
+                                 (handle-gen i64) (deadline-ms i64)) -> MockStepResult
+    (let* ((ms (mock-check-fs-quarantine ms0))
+           (p0 (mocknetstate-pipe ms))
+           (cr (corev2/net-close-retire (pipe/netpipestate-broker p0) caller handle handle-gen deadline-ms))
+           (ms1 (with-pipe ms (pipe/net-pipe-with-broker p0 (cs/netcallresult-state cr)))))
+      (step-res ms1 (cs/netcallresult-outcome cr))))
+
+  ;; Run non-blocking broker retirement sweep on mock via os_net_core_v2/net-retire-sweep.
+  (def os-net-mock-retire-sweep ((ms0 MockNetState) (handle i64) (physical-done bool)) -> MockNetState
+    (let* ((ms (mock-check-fs-quarantine ms0))
+           (p0 (mocknetstate-pipe ms))
+           (rxp (mocknetstate-rx-pending ms))
+           (p1 (if (and physical-done (has rxp handle))
+                 (pipe/net-pipe-retire-conn p0 (mockrxpending-conn-id (get rxp handle)))
+                 p0))
+           (st2 (corev2/net-retire-sweep (pipe/netpipestate-broker p1) handle physical-done))
+           (ms1 (with-pipe ms (pipe/net-pipe-with-broker p1 st2))))
+      (if (and physical-done (has rxp handle)) (with-rx-pending ms1 (del rxp handle)) ms1)))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Full AlienFS F0..F6 Flow-Export, Handle Ops & Demo Seeder (Sections 8.3, 10.1)
@@ -1254,16 +1333,33 @@
                             (step-res ms6 (if (null out1a) (cs/net-outcome-clean "ERR_RIGHTS" nil) out1a))
                             (mock-flow-run-f1b-to-f6 ms6 ctx2 dom-id tkt)))))))))))))))
 
-  ;; Poll a mock handle via KernelPort.
+  ;; Poll a mock handle via os_net_core_v2/net-poll-v2 (handles CLOSING-RETIRE & CloseRetired receipts)
+  ;; or KernelPort for standard handles.
   (def os-net-mock-poll ((ms0 MockNetState) (caller cs/NetCaller)
                          (handle i64) (handle-gen i64)) -> MockStepResult
     (let* ((ms (mock-check-fs-quarantine ms0))
-           (wr (wp/os-net-wasm-port-dispatch (mocknetstate-port ms)
-                                             (wp/WasmSysPoll caller handle handle-gen)))
-           (ms1 (os-net-mock-sync-fs-prov (with-port ms (wp/wasmportresult-port wr))
-                                          (cs/netcaller-dom-id caller))))
-      (make-mockstepresult ms1 (wp/wasmportresult-outcome wr) (wp/wasmportresult-head wr)
-                           (wp/wasmportresult-bytes wr) nil)))
+           (p0 (mocknetstate-pipe ms))
+           (st0 (pipe/netpipestate-broker p0))
+           (ext (cs/netbrokerstate-v2-ext st0))
+           (rkey (cat (str (cs/netcaller-dom-id caller)) ":" (str (cs/netcaller-domain-gen caller))
+                      ":" (str handle) ":" (str handle-gen)))
+           (is-v2-retire (or (has (cs/netbrokerv2ext-closing-retire ext) handle)
+                             (and (has (cs/netbrokerv2ext-retire-receipts ext) rkey)
+                                  (fx= (cs/closeretirereceipt-status
+                                         (get (cs/netbrokerv2ext-retire-receipts ext) rkey))
+                                       (cs/RECEIPT-RETIRED))))))
+      (if is-v2-retire
+        (let* ((cr (corev2/net-poll-v2 st0 caller handle handle-gen))
+               (ms1 (os-net-mock-sync-fs-prov
+                      (with-pipe ms (pipe/net-pipe-with-broker p0 (cs/netcallresult-state cr)))
+                      (cs/netcaller-dom-id caller))))
+          (make-mockstepresult ms1 (cs/netcallresult-outcome cr) (cs/netcallresult-head cr) "" nil))
+        (let* ((wr (wp/os-net-wasm-port-dispatch (mocknetstate-port ms)
+                                                 (wp/WasmSysPoll caller handle handle-gen)))
+               (ms1 (os-net-mock-sync-fs-prov (with-port ms (wp/wasmportresult-port wr))
+                                              (cs/netcaller-dom-id caller))))
+          (make-mockstepresult ms1 (wp/wasmportresult-outcome wr) (wp/wasmportresult-head wr)
+                               (wp/wasmportresult-bytes wr) nil)))))
 
   ;; Pump any remaining backpressured response body chunks into core after os-net-mock-recv
   ;; frees RX buffer units; completes M3 and retires the connection once all bytes are published.
