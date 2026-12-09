@@ -12,8 +12,8 @@ uint64_t ampk_interpose_total(uint64_t *out_alloc, uint64_t *out_map, uint64_t *
 
 static uint8_t g_meta[AMPK_META_PREFIX_BYTES];
 static uint8_t g_rank_bmp[16384u];
-static uint8_t g_trie[16u * 32768u];
-static uint8_t g_scratch[AMPK_TOKENIZER_SCRATCH_BYTES];
+static ampk_trie_node g_trie[32768u];
+static _Alignas(16) uint8_t g_scratch[AMPK_TOKENIZER_SCRATCH_BYTES];
 static int32_t g_out[AMPK_TOKENIZER_INPUT_CAP];
 static uint8_t g_big[AMPK_TOKENIZER_INPUT_CAP + 2u];
 
@@ -25,7 +25,7 @@ static uint32_t rd32(const uint8_t *p, size_t *off, size_t n, int *ok) {
 }
 
 static int setup_model(ampk_model *m, uint32_t fam, uint32_t vocab, uint32_t merges, uint32_t sp_bytes,
-                       const uint8_t *tok_sec, uint32_t tok_len) {
+                       const uint8_t *tok_sec, uint32_t tok_len, int expect_valid) {
     AMPK_MEMSET(m, 0, sizeof(*m));
     AMPK_MEMSET(g_meta, 0, sizeof(g_meta));
     uint32_t kind = (fam == 4u) ? AMPK_KIND_WHISPER : AMPK_KIND_TEXT;
@@ -38,8 +38,16 @@ static int setup_model(ampk_model *m, uint32_t fam, uint32_t vocab, uint32_t mer
     ampk_store_u32(g_meta + AMPK_M_SPECIAL_BYTES, sp_bytes);
     m->pi.meta = g_meta;
     ampk_err err = {0, NULL};
-    if (ampk_validate_tokenizer(&m->pi, tok_sec, tok_len, g_rank_bmp, sizeof(g_rank_bmp),
-                                g_trie, sizeof(g_trie), &m->tok, &err) != AMPK_OK) {
+    int rc = ampk_validate_tokenizer(&m->pi, tok_sec, tok_len, g_rank_bmp, sizeof(g_rank_bmp),
+                                     (uint8_t *)(void *)g_trie, sizeof(g_trie), &m->tok, &err);
+    if (!expect_valid) {
+        if (rc == AMPK_OK) {
+            hx_puts(2, "[FAIL] tok_harness invalid tokenizer unexpectedly passed validation\n");
+            return 0;
+        }
+        return 1;
+    }
+    if (rc != AMPK_OK) {
         hx_puts(2, "[FAIL] tok_harness validate_tokenizer failed: ");
         hx_puts(2, err.message ? err.message : "");
         hx_puts(2, "\n");
@@ -67,29 +75,50 @@ static int check_roundtrip(const ampk_model *m, const uint8_t *text, size_t tlen
     return pos == tlen;
 }
 
-/* Worst-case 65,536-byte single-piece BPE stress + 65,537-byte rejection + post-error immutability. */
+/* Worst-case 65,536-byte single-piece BPE stress (checking exact merged IDs), 65,537-byte rejection
+ * with unchanged outputs, and exact post-error special-token trie immutability (Sections 7.2 & 7.8). */
 static int run_stress_64k(ampk_model *m) {
     for (size_t i = 0; i < AMPK_TOKENIZER_INPUT_CAP + 1u; i++) g_big[i] = (uint8_t)'a';
-    int32_t n = -1;
+    int32_t n = -777;
+    g_out[0] = 0x12345678;
     ampk_err err = {0, NULL};
     if (ampk_tokenize(m, g_big, AMPK_TOKENIZER_INPUT_CAP + 1u, 0u, g_out, AMPK_TOKENIZER_INPUT_CAP, &n, &err) !=
-            AMPK_ERR_ARG || n != 0) {
-        hx_puts(2, "[FAIL] tok_harness 65537-byte input not rejected\n");
+            AMPK_ERR_ARG || n != -777 || g_out[0] != 0x12345678) {
+        hx_puts(2, "[FAIL] tok_harness 65537-byte rejection or output-unchanged invariant failed\n");
         return 0;
     }
-    if (ampk_tokenize(m, g_big, AMPK_TOKENIZER_INPUT_CAP, 0u, g_out, AMPK_TOKENIZER_INPUT_CAP, &n, &err) != AMPK_OK) {
-        hx_puts(2, "[FAIL] tok_harness 65536-byte input failed\n");
+    /* "a" * 65536 with binary-tree merges a->a2->a4->a8->a16 (id 259) MUST yield exact 4096 x 259. */
+    if (ampk_tokenize(m, g_big, AMPK_TOKENIZER_INPUT_CAP, 0u, g_out, AMPK_TOKENIZER_INPUT_CAP, &n, &err) != AMPK_OK ||
+        n != 4096) {
+        hx_puts(2, "[FAIL] tok_harness 65536-byte a-repeat failed\n");
         return 0;
     }
-    if (n <= 0 || !check_roundtrip(m, g_big, AMPK_TOKENIZER_INPUT_CAP, g_out, n)) {
-        hx_puts(2, "[FAIL] tok_harness 65536-byte roundtrip mismatch\n");
-        return 0;
+    for (int32_t i = 0; i < n; i++) {
+        if (g_out[i] != 259) { hx_puts(2, "[FAIL] tok_harness 65536-byte a-repeat id mismatch\n"); return 0; }
     }
-    /* Alternating "ab" * 32768 = 65,536 bytes single piece. */
+    /* Alternating "ab" * 32768 with a+b->260, ab+ab->261 MUST yield exact 16384 x 261. */
     for (size_t i = 0; i < AMPK_TOKENIZER_INPUT_CAP; i++) g_big[i] = (uint8_t)((i & 1u) ? 'b' : 'a');
     if (ampk_tokenize(m, g_big, AMPK_TOKENIZER_INPUT_CAP, 0u, g_out, AMPK_TOKENIZER_INPUT_CAP, &n, &err) != AMPK_OK ||
-        !check_roundtrip(m, g_big, AMPK_TOKENIZER_INPUT_CAP, g_out, n)) {
-        hx_puts(2, "[FAIL] tok_harness 65536-byte ab-repeat mismatch\n");
+        n != 16384) {
+        hx_puts(2, "[FAIL] tok_harness 65536-byte ab-repeat failed\n");
+        return 0;
+    }
+    for (int32_t i = 0; i < n; i++) {
+        if (g_out[i] != 261) { hx_puts(2, "[FAIL] tok_harness 65536-byte ab-repeat id mismatch\n"); return 0; }
+    }
+    /* Tight-cap overflow on multi-piece "a!b" (cap=2 < 3) must NOT write g_out[0..1] or *out_n! */
+    static const uint8_t tight[] = "a!b";
+    g_out[0] = 0x55AA1122; g_out[1] = 0x33445566; n = -888;
+    if (ampk_tokenize(m, tight, 3u, 0u, g_out, 2, &n, &err) != AMPK_ERR_ARG ||
+        n != -888 || g_out[0] != 0x55AA1122 || g_out[1] != 0x33445566) {
+        hx_puts(2, "[FAIL] tok_harness tight-cap error mutated caller output\n");
+        return 0;
+    }
+    /* Post-error special-token probe MUST return exact [273 (<|begin_of_text|>), 'h', 'i']. */
+    static const uint8_t sp_probe[] = "<|begin_of_text|>hi";
+    if (ampk_tokenize(m, sp_probe, 19u, AMPK_TOK_PARSE_SPECIAL, g_out, 64, &n, &err) != AMPK_OK ||
+        n != 3 || g_out[0] != 273 || g_out[1] != 'h' || g_out[2] != 'i') {
+        hx_puts(2, "[FAIL] tok_harness post-error trie immutability failed\n");
         return 0;
     }
     return 1;
@@ -122,7 +151,10 @@ int harness_run(char *buf, size_t len, const char *tier_name, int hostile) {
         const uint8_t *tok_sec = p + off;
         off += tok_len;
         ampk_model m;
-        if (!setup_model(&m, fam, vocab, merges, sp_bytes, tok_sec, tok_len)) return 1;
+        /* n_cases == 0xFFFFFFFFu marks a negative tokenizer-validation fixture (must fail validate). */
+        int expect_valid = (n_cases != 0xFFFFFFFFu);
+        if (!setup_model(&m, fam, vocab, merges, sp_bytes, tok_sec, tok_len, expect_valid)) return 1;
+        if (!expect_valid) continue;
         for (uint32_t ci = 0u; ci < n_cases; ci++) {
             uint32_t flags = rd32(p, &off, len, &ok);
             uint32_t tlen = rd32(p, &off, len, &ok);
@@ -137,28 +169,27 @@ int harness_run(char *buf, size_t len, const char *tier_name, int hostile) {
             off += tlen;
             const uint8_t *want_p = p + off;
             off += 4ull * want_n;
-            int32_t got_n = -1;
+            int32_t got_n = -999;
+            if (cap > 0u) g_out[0] = 0x41424344;
             ampk_err err = {0, NULL};
             int rc = ampk_tokenize(&m, tlen > 0u ? text : NULL, tlen, flags,
                                    cap > 0u ? g_out : NULL, (int32_t)cap, &got_n, &err);
-            if ((uint32_t)rc != want_rc || (uint32_t)got_n != want_n) {
+            if ((uint32_t)rc != want_rc) {
                 hx_puts(2, "[FAIL] tok_harness model "); hx_put_dec(2, mi);
                 hx_puts(2, " case "); hx_put_dec(2, ci);
-                hx_puts(2, " rc/n mismatch: got "); hx_put_dec(2, (uint64_t)(uint32_t)rc);
-                hx_puts(2, "/"); hx_put_dec(2, (uint64_t)(uint32_t)got_n);
-                hx_puts(2, " want "); hx_put_dec(2, want_rc);
-                hx_puts(2, "/"); hx_put_dec(2, want_n); hx_puts(2, "\n");
+                hx_puts(2, " rc mismatch\n");
                 return 1;
             }
-            if (rc == AMPK_OK) {
+            if (rc != AMPK_OK) {
+                if (got_n != -999 || (cap > 0u && g_out[0] != 0x41424344)) {
+                    hx_puts(2, "[FAIL] tok_harness error case mutated output\n");
+                    return 1;
+                }
+            } else {
+                if ((uint32_t)got_n != want_n) { hx_puts(2, "[FAIL] tok_harness count mismatch\n"); return 1; }
                 for (uint32_t k = 0u; k < want_n; k++) {
                     int32_t w = (int32_t)ampk_le32(want_p + 4ull * k);
-                    if (g_out[k] != w) {
-                        hx_puts(2, "[FAIL] tok_harness model "); hx_put_dec(2, mi);
-                        hx_puts(2, " case "); hx_put_dec(2, ci);
-                        hx_puts(2, " tok "); hx_put_dec(2, k); hx_puts(2, " mismatch\n");
-                        return 1;
-                    }
+                    if (g_out[k] != w) { hx_puts(2, "[FAIL] tok_harness tok mismatch\n"); return 1; }
                 }
                 if (!check_roundtrip(&m, text, tlen, g_out, got_n)) {
                     hx_puts(2, "[FAIL] tok_harness roundtrip failed\n");
@@ -169,15 +200,6 @@ int harness_run(char *buf, size_t len, const char *tier_name, int hostile) {
         }
         if (mi == 0u && !stress_done) {
             if (!run_stress_64k(&m)) return 1;
-            /* Re-run a post-error special-token check to confirm trie immutability (Section 7.8). */
-            static const uint8_t sp_probe[] = "<|begin_of_text|>hi";
-            int32_t pn = 0;
-            ampk_err pe = {0, NULL};
-            if (ampk_tokenize(&m, sp_probe, 19u, AMPK_TOK_PARSE_SPECIAL, g_out, 64, &pn, &pe) != AMPK_OK ||
-                pn < 2 || !check_roundtrip(&m, sp_probe, 19u, g_out, pn)) {
-                hx_puts(2, "[FAIL] tok_harness post-error trie immutability failed\n");
-                return 1;
-            }
             stress_done = 1;
         }
     }
