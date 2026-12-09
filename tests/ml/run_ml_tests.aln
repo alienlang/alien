@@ -1936,6 +1936,8 @@
         nil "main" "M13_CR17_WUKONG_FM_FUSED_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr17_mmoe_ple_fused_test" "tests/ml/m13_cr17_mmoe_ple_fused_test.aln"
         nil "main" "M13_CR17_MMOE_PLE_FUSED_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr17_mmoe_packed_test" "tests/ml/m13_cr17_mmoe_packed_test.aln"
+        nil "main" "M13_CR17_MMOE_PACKED_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr16_sharded_upgrade_test" "tests/ml/m13_cr16_sharded_upgrade_test.aln"
         nil "main" "M13_CR16_SHARDED_UPGRADE_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr15_tbe_i32_lt_nostall_test" "tests/ml/m13_cr15_tbe_i32_lt_nostall_test.aln"
