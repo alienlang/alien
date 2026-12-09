@@ -768,10 +768,29 @@
       (let ((j (string-find readme "</tr>" i)))
         (if (fx< j 0) "" (sub readme i j))))))
 
-;; True when `readme` states a bold `public Lean proofs` total inside the AlienOS icon-table tile
-;; (exact repo-wide AlienOS proof total is enforced by `[LEAN-INVENTORY]` in `sync-doc-links.aln --check`).
-(def- readme-os-tile-ok-p ((readme str) (_npub i64)) -> bool
-  (s/contains (readme-os-tile readme) "</strong> public Lean proofs"))
+;; Parse a positive comma-formatted decimal integer (e.g. "2,127" -> 2127), or -1 on invalid input.
+(def- parse-tile-int-loop ((s str) (i i64) (n i64) (acc i64) (digits i64)) -> i64
+  (if (fx>= i n)
+    (if (fx> digits 0) acc -1)
+    (let ((b (byte s i)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57))
+         (parse-tile-int-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) (fx+ digits 1)))
+        ((fx= b 44) (parse-tile-int-loop s (fx+ i 1) n acc digits))
+        (t -1)))))
+
+;; True when `readme` states a valid integer `>= npub` inside `<strong>N</strong> public Lean proofs` in the AlienOS tile.
+(def- readme-os-tile-ok-p ((readme str) (npub i64)) -> bool
+  (let* ((tile (readme-os-tile readme))
+         (sfx "</strong> public Lean proofs")
+         (e (string-find tile sfx 0)))
+    (if (fx< e 0)
+      nil
+      (let ((k (s/last-index-of (sub tile 0 e) "<strong>")))
+        (if (fx< k 0)
+          nil
+          (let ((v (parse-tile-int-loop (sub tile (fx+ k 8) e) 0 (fx- e (fx+ k 8)) 0 0)))
+            (fx>= v npub)))))))
 
 ;; One failure line per claim whose document text (keyed by path in `texts`) lacks the expected count text.
 (def- doc-count-errs ((claims (list (vec str))) (texts (map str str)) (acc (list str))) -> (list str)
@@ -794,13 +813,18 @@
          (p (str npub))
          (tile-ok (cat "<tr><td>7. Operating System (AlienOS) <strong>" p "</strong> public Lean proofs</td></tr>"))
          (tile-other (cat "<tr><td>6. Data Warehouse <strong>" p "</strong> public Lean proofs</td></tr>"
-                          "<tr><td>7. Operating System (AlienOS) no proof count</td></tr>")))
+                          "<tr><td>7. Operating System (AlienOS) <strong>209</strong> public Lean proofs</td></tr>"))
+         (tile-foo "<tr><td>7. Operating System (AlienOS) <strong>foo</strong> public Lean proofs</td></tr>")
+         (tile-zero "<tr><td>7. Operating System (AlienOS) <strong>0</strong> public Lean proofs</td></tr>"))
     (and (null (doc-count-errs claims (claim-texts claims (map)) nil))
          (fx= (length (doc-count-errs claims (claim-texts (doc-count-claims 209 348 6 34) (map)) nil))
               (length claims))
          (fx= (length (doc-count-errs claims (claim-texts (doc-count-claims npub ntot 6 34) (map)) nil)) 4)
          (readme-os-tile-ok-p tile-ok npub)
-         (not (readme-os-tile-ok-p tile-other npub)))))
+         (readme-os-tile-ok-p "<tr><td>7. Operating System (AlienOS) <strong>2,127</strong> public Lean proofs</td></tr>" npub)
+         (not (readme-os-tile-ok-p tile-other npub))
+         (not (readme-os-tile-ok-p tile-foo npub))
+         (not (readme-os-tile-ok-p tile-zero npub)))))
 
 ;; Read every claimed document once; a missing file reads as "" and so fails its claims.
 (def- read-claim-docs ((claims (list (vec str))) (acc (map str str))) -> (map str str) (!fs-ro !try)
