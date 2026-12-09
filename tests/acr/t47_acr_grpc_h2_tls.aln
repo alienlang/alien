@@ -1229,8 +1229,13 @@
     (check "anonymous TLS server stop" (grpc/grpc-server-stop srv))))
 
 ;; An independent TLS peer sees the actual server application traffic secret (its write epoch).
-(def- server-secret ((conn tls/TLSConnection)) -> str
-  (match conn ((tls/TLSConnection _ _ _ _ _ _ _ _ _ secret _) secret)))
+;; Live SecretSlot handle for the server traffic secret (zero GC heap copy).
+(def- server-sec-slot ((conn tls/TLSConnection)) -> i64
+  (at (tls/acr-tls-dir-slots conn) 4))
+
+;; Build TLS 1.3 HkdfLabel for KeyUpdate ("tls13 traffic upd", 32-byte SHA-256 secret).
+(def- ku-hkdf-info () -> str
+  (cat (bytes-byte 0) (bytes-byte 32) (bytes-byte 17) "tls13 traffic upd" (bytes-byte 0)))
 
 ;; Find the PING ACK after any initial HTTP/2 frames and return the TLS state that authenticated it.
 (def- read-tls-ping ((conn tls/TLSConnection) (buf str) (budget i64)) -> (? tls/TLSConnection) !io
@@ -1248,15 +1253,19 @@
 (def- check-rekey-epochs ((pki Pki) (port i64) (cipher str)) -> bool (!io !fs-ro)
   (let* ((conn (need "raw TLS epoch peer" (tls/acr-tls-connect-opts "127.0.0.1" port "localhost"
                                           (put (cli-opts pki t cipher) 'alpn "h2"))))
-         (once (tls/hkdf-expand-label (server-secret conn) "traffic upd" "" 32))
-         (want (tls/hkdf-expand-label once "traffic upd" "" 32))
+         (ku-info (ku-hkdf-info))
+         (once (secret-slot-hkdf-expand 1 (server-sec-slot conn) ku-info 32))
+         (want (secret-slot-hkdf-expand 1 once ku-info 32))
+         (_w1 (secret-slot-wipe! once))
          (c1 (need "first requested update" (tls/acr-tls-key-update conn t)))
          (c2 (need "second requested update" (tls/acr-tls-key-update c1 t)))
          (c3 (need "unrequested update" (tls/acr-tls-key-update c2 nil)))
          (c4 (need "ping under updated keys" (tls/acr-tls-write c3
                 (cat (h2/acr-h2-preface) (h2/acr-h2-frame-settings nil) (h2/acr-h2-frame-ping "ku-epoch" nil)))))
-         (c5 (need "PING after receiving updates" (read-tls-ping c4 "" 16))))
-    (check "two requested updates, no reply for unrequested update" (equal (server-secret c5) want))
+         (c5 (need "PING after receiving updates" (read-tls-ping c4 "" 16)))
+         (matched (secret-slot-ct-eq (server-sec-slot c5) want))
+         (_w2 (secret-slot-wipe! want)))
+    (check "two requested updates, no reply for unrequested update" matched)
     (tls/acr-tls-close c5)))
 
 ;; TLS + mTLS gRPC suite under one cipher suite.

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 228 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 229 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1420,14 +1420,18 @@ function xctRtKind(name) {
     al_equal(name, "rt_b_bytes_aes256_gcm_seal") ||
     al_equal(name, "rt_b_bytes_aes128_gcm_seal_iv") ||
     al_equal(name, "rt_b_bytes_aes256_gcm_seal_iv") ||
-    al_equal(name, "rt_b_bytes_chacha20_poly1305_seal"))) {
+    al_equal(name, "rt_b_bytes_chacha20_poly1305_seal") ||
+    al_equal(name, "rt_b_bytes_aes256_gcm_siv_seal"))) {
     return "aead-seal";
   } else if ((al_equal(name, "rt_b_bytes_aes128_gcm_open") ||
     al_equal(name, "rt_b_bytes_aes256_gcm_open") ||
     al_equal(name, "rt_b_bytes_aes128_gcm_open_iv") ||
     al_equal(name, "rt_b_bytes_aes256_gcm_open_iv") ||
-    al_equal(name, "rt_b_bytes_chacha20_poly1305_open"))) {
+    al_equal(name, "rt_b_bytes_chacha20_poly1305_open") ||
+    al_equal(name, "rt_b_bytes_aes256_gcm_siv_open"))) {
     return "aead-open";
+  } else if (al_equal(name, "rt_b_bytes_modexp_ct")) {
+    return "modexp";
   } else if (al_equal(name, "rt_b_strbuf_new")) {
     return "sbnew";
   } else if (al_equal(name, "rt_alloc")) {
@@ -1533,6 +1537,8 @@ function xctRtWrite(c, kind, name, args, site, where) {
     return xctRtBlake2b(c, name, args, site, where);
   } else if ((al_equal(kind, "aead-ecb") || al_equal(kind, "aead-seal") || al_equal(kind, "aead-open"))) {
     return xctRtAead(c, kind, name, args, site, where);
+  } else if (al_equal(kind, "modexp")) {
+    return xctRtModexp(c, name, args, site, where);
   } else if (al_equal(kind, "strcopy")) {
     return xctRtStrcopy(c, name, args, site, where);
   } else if (al_equal(kind, "vmake")) {
@@ -1886,6 +1892,23 @@ function xctRtAead(c, kind, name, args, site, where) {
       : xctWithLn(xctPtrAv(site, "str"), ln)
   );
   return [c3, ret];
+}
+
+/**
+ * CT summary of `bytes-modexp-ct`: all three string pointers (`base`, `exp`, `mod`) and their lengths must be public
+ * (lengths fix the limb count, fixed-window iterations, and allocation); Montgomery exponentiation with constant-time
+ * linear table gather is data-independent, so content taints of base, exp, and mod join into the fresh len(mod)-byte result.
+ */
+/** @param {XaiCfgMap} c @param {string} name @param {readonly unknown[]} args @param {string} site @param {string} where */
+function xctRtModexp(c, name, args, site, where) {
+  const a0 = xctArg(args, 0n);
+  const a1 = xctArg(args, 1n);
+  const a2 = xctArg(args, 2n);
+  const c1 = xctNeedPub(xctNeedPub(xctNeedPub(c, a0, ("base pointer passed to " + name), where), a1, ("exponent pointer passed to " + name), where), a2, ("modulus pointer passed to " + name), where);
+  const ids = append(xctBaseIds(a0), append(xctBaseIds(a1), xctBaseIds(a2)));
+  const [ms, mfx] = xctRgReadMeta(c1, ids);
+  const [cs, cfx] = xctRgReadLoop(c1, ids, 16n, null, true);
+  return [xctRgPut((al_truthy(ms) ? xctViol(c1, (where + ": secret string length passed to " + name)) : c1), site, null, cs, null, "str"), xctWithLn(xctPtrAv(site, "str"), xctLn(a2))];
 }
 
 /** Length set of a SHA-1, SHA-2 or sponge digest: 64, 48, 32 or 20 bytes, or the sponge's known positive output length (else nil). */

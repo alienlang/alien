@@ -749,10 +749,11 @@
     ((equal name "rt_b_bytes_aes128_ecb_block") "aead-ecb")
     ((or (equal name "rt_b_bytes_aes128_gcm_seal") (equal name "rt_b_bytes_aes256_gcm_seal")
          (equal name "rt_b_bytes_aes128_gcm_seal_iv") (equal name "rt_b_bytes_aes256_gcm_seal_iv")
-         (equal name "rt_b_bytes_chacha20_poly1305_seal")) "aead-seal")
+         (equal name "rt_b_bytes_chacha20_poly1305_seal") (equal name "rt_b_bytes_aes256_gcm_siv_seal")) "aead-seal")
     ((or (equal name "rt_b_bytes_aes128_gcm_open") (equal name "rt_b_bytes_aes256_gcm_open")
          (equal name "rt_b_bytes_aes128_gcm_open_iv") (equal name "rt_b_bytes_aes256_gcm_open_iv")
-         (equal name "rt_b_bytes_chacha20_poly1305_open")) "aead-open")
+         (equal name "rt_b_bytes_chacha20_poly1305_open") (equal name "rt_b_bytes_aes256_gcm_siv_open")) "aead-open")
+    ((equal name "rt_b_bytes_modexp_ct") "modexp")
     ((equal name "rt_b_strbuf_new") "sbnew")
     ((equal name "rt_alloc") "alloc")
     ((or (equal name "rt_fbip_strbuf_push_u56") (equal name "rt_fbip_strbuf_push_u32") (equal name "rt_fbip_strbuf_push_u16")
@@ -815,6 +816,7 @@
       ((equal kind "blake2b") (xct-rt-blake2b c name args site where))
       ((or (equal kind "aead-ecb") (equal kind "aead-seal") (equal kind "aead-open"))
        (xct-rt-aead c kind name args site where))
+      ((equal kind "modexp") (xct-rt-modexp c name args site where))
       ((equal kind "strcopy") (xct-rt-strcopy c name args site where))
       ((equal kind "vmake")
        (let ((c1 (xct-need-fixnum (xct-need-pub c a0 (cat "allocation length passed to " name) where) a1 name where)))
@@ -1062,6 +1064,22 @@
                      (xct-with-po (xct-mk nil 0 0 nil nil (put (map) site t) nil) 2)
                      (xct-with-ln (xct-ptr-av site "str") ln))))
           (values c3 ret))))))
+
+;; CT summary of `bytes-modexp-ct`: all three string pointers (`base`, `exp`, `mod`) and their lengths must be public
+;; (lengths fix the limb count, fixed-window iterations, and allocation); Montgomery exponentiation with constant-time
+;; linear table gather is data-independent, so content taints of base, exp, and mod join into the fresh len(mod)-byte result.
+(def xct-rt-modexp ((c xai-cfg-map) (name str) (args list) (site str) (where str))
+  (let* ((a0 (xct-arg args 0))
+         (a1 (xct-arg args 1))
+         (a2 (xct-arg args 2))
+         (c1 (xct-need-pub (xct-need-pub (xct-need-pub c a0 (cat "base pointer passed to " name) where)
+                                         a1 (cat "exponent pointer passed to " name) where)
+                           a2 (cat "modulus pointer passed to " name) where))
+         (ids (append (xct-base-ids a0) (append (xct-base-ids a1) (xct-base-ids a2)))))
+    (bind (ms mfx) (xct-rg-read-meta c1 ids)
+      (bind (cs cfx) (xct-rg-read-loop c1 ids 16 nil t)
+        (values (xct-rg-put (if ms (xct-viol c1 (cat where ": secret string length passed to " name)) c1) site nil cs nil "str")
+                (xct-with-ln (xct-ptr-av site "str") (xct-ln a2)))))))
 
 ;; Length set of a SHA-1, SHA-2 or sponge digest: 64, 48, 32 or 20 bytes, or the sponge's known positive output length (else nil).
 (def xct-hash-ln ((name str) a3)

@@ -999,7 +999,7 @@
         (cond
           ((equal name "self") (list 0 "rt_b_self" "rt_clo_self"))
           ((equal name "send") (list 2 "rt_b_send" "rt_clo_send"))
-          (t nil)))
+          (t (xa-word-builtin-info name))))
       (else nil))))
 
 ;; Builtin table partition (`v*`): boxed polymorphic vector primitives and family-polymorphic vector ops.

@@ -959,7 +959,11 @@ def xcl_x64_ecc_leaves():
         "rt_p256_madd_hw",
         "rt_fe25519_ed_dbl_hw",
         "rt_fe25519_ed_add_hw",
-        "rt_ecc_lookup_hw"
+        "rt_ecc_lookup_hw",
+        "rt_mont_mul_hw",
+        "rt_mont_sqr_hw",
+        "rt_mont_gather_hw",
+        "rt_mont_rmodn_hw"
     ]
 
 # Policy of a known leaf: (vec kind max-verdicts [strict-cc or GPR wipe list]), or nil for unknown symbols. Kind 0 is a
@@ -991,7 +995,10 @@ def xcl_policy(arch: str, name: str):
             ["rt_aead_aes128_gcm_hw", 1, 1],
             ["rt_aead_aes256_gcm_hw", 1, 1],
             ["rt_aead_chacha20_avx2", 1, 1],
+            ["rt_aead_chacha20_avx512", 1, 1],
+            ["rt_aead_aes256_gcm_siv_hw", 1, 1],
             ["rt_sha512_blocks_hw", 2, 0],
+            ["rt_sha512_blocks_avx512", 2, 0],
             ["rt_keccak1x_hw", 2, 0],
             ["rt_keccak4x_hw", 2, 0],
             ["rt_ntt_avx2", 2, 4],
@@ -1000,7 +1007,8 @@ def xcl_policy(arch: str, name: str):
             ["rt_sha1_blocks_shani", 2, 0]
         ]
     )
-    if (al_equal(arch, "x86-64") and al_equal(name, "rt_ecc_hw_probe")):
+    if (al_equal(arch, "x86-64") and
+        (al_equal(name, "rt_ecc_hw_probe") or al_equal(name, "rt_modexp_hw_probe"))):
         return [0, 0]
     elif (al_equal(arch, "x86-64") and al_truthy(member(name, xcl_x64_ecc_leaves()))):
         return [3, 0]
@@ -1048,14 +1056,18 @@ def xcl_known_leaves(arch: str):
                 "rt_aead_aes128_gcm_hw",
                 "rt_aead_aes256_gcm_hw",
                 "rt_aead_chacha20_avx2",
+                "rt_aead_chacha20_avx512",
+                "rt_aead_aes256_gcm_siv_hw",
                 "rt_sha512_blocks_hw",
+                "rt_sha512_blocks_avx512",
                 "rt_keccak1x_hw",
                 "rt_keccak4x_hw",
                 "rt_ntt_avx2",
                 "rt_pqmul_avx2",
                 "rt_sha256_blocks_shani",
                 "rt_sha1_blocks_shani",
-                "rt_ecc_hw_probe"
+                "rt_ecc_hw_probe",
+                "rt_modexp_hw_probe"
             ],
             xcl_x64_ecc_leaves()
         )
@@ -1130,7 +1142,9 @@ def xcl_audit(code: str, p: int, size: int, addr: int, arch: str, sym_2: str, po
     av = xcl_av(arch, pk)
     ctxk = (0 if al_equal(arch, "aarch64") else 7)
     init_regs = ([cons(ctxk, 3)] if al_num_eq(pk, 1) else ([cons(2, 2)] if (al_equal(arch, "x86-64") and
-        (al_equal(sym_2, "rt_p256_madd_hw") or al_equal(sym_2, "rt_fe25519_ed_add_hw"))) else ([cons(8, 2)] if (al_equal(arch, "x86-64") and al_equal(sym_2, "rt_ecc_lookup_hw")) else None)))
+        (al_equal(sym_2, "rt_p256_madd_hw") or
+            al_equal(sym_2, "rt_fe25519_ed_add_hw") or
+            al_equal(sym_2, "rt_mont_gather_hw"))) else ([cons(8, 2)] if (al_equal(arch, "x86-64") and al_equal(sym_2, "rt_ecc_lookup_hw")) else None)))
     st0 = xcl_init_st(al_at(av, 0), init_regs)
     extra = (al_at(pol, 2) if (al_len(pol) > 2) else None)
     strict_cc = al_eq(extra, sym("strict-cc"))
