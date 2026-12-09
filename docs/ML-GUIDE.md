@@ -161,7 +161,7 @@ Do not modify input files while a reader is open.
     - Active GPU stack: `f32`/`f64` + `bf16`/`f16` mixed precision (`cublasGemmEx`/`cuBLASLt` + `mma.sync.aligned.m16n8k16`), native-BSHD FlashAttention-2, GPU PagedAttention & W4A16/W8A16 MMA / Turbo GEMV, fused `ROPE_PAGED_KV_WRITE`, CUDA Graphs, 4xA100 P2P IPC / Host-SHM DDIO + NCCL TP/FSDP, and DLPack CPU offload.
     - AVX-512F/BF16/VNNI CPU microkernels (`140/144` Genoa scale CPU wins, `53/7/0` A100-80GB Llama-3 inference), plus full LLM serving and closed-loop online RLVR.
     - Single-GPU A100 `gpt-f32` training is a parity-verified win (`1.007x` PyTorch 2.17, `1.057x` JAX 0.12.1).
-    - Strict 5-step BF16 training parity (7/8 cells currently `parity_failed`; timing-only `1.080x-1.281x` PT / `1.070x-1.184x` JAX), Hopper `wgmma`/`tcgen05`, and multi-node IB RDMA are not yet completed.
+    - Strict 5-step BF16 training parity (7/8 cells currently `parity_failed`; timing-only `1.080x-1.281x` PT / `1.070x-1.184x` JAX), Blackwell `tcgen05`, and multi-node IB RDMA are not yet completed (Hopper `sm_90a` WGMMA+TMA and cuBLASLt FP8 are landed in `lib/ml/cuda_sm90a_wgmma.aln` and `lib/ml/cuda_fp8_lt.aln`).
 
 ---
 
