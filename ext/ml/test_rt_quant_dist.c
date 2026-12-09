@@ -19,11 +19,13 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <math.h>
+#include <netinet/in.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -726,9 +728,190 @@ static void test_mock_cuda_and_nccl(const char *mock_cuda, const char *mock_nccl
     printf("[PASS] Mock CUDA + Mock NCCL quant_matmul (PTX + capture) & 2-rank grouped AllToAllv\n");
 }
 
+static int pick_free_tcp_port(bool prefer_v6_dual) {
+    if (prefer_v6_dual) {
+        int s = socket(AF_INET6, SOCK_STREAM, 0);
+        if (s >= 0) {
+            int zero = 0;
+            (void)setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero));
+            struct sockaddr_in6 a6;
+            memset(&a6, 0, sizeof(a6));
+            a6.sin6_family = AF_INET6;
+            a6.sin6_addr = in6addr_any;
+            a6.sin6_port = 0;
+            if (bind(s, (struct sockaddr *)&a6, sizeof(a6)) == 0) {
+                socklen_t al6 = sizeof(a6);
+                if (getsockname(s, (struct sockaddr *)&a6, &al6) == 0) {
+                    int p = (int)ntohs(a6.sin6_port);
+                    close(s);
+                    return p;
+                }
+            }
+            close(s);
+        }
+    }
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return -1;
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = 0;
+    if (bind(s, (struct sockaddr *)&a, sizeof(a)) != 0) { close(s); return -1; }
+    socklen_t al = sizeof(a);
+    if (getsockname(s, (struct sockaddr *)&a, &al) != 0) { close(s); return -1; }
+    int p = (int)ntohs(a.sin_port);
+    close(s);
+    return p;
+}
+
+static bool host_has_ipv6_loopback(void) {
+    int s = socket(AF_INET6, SOCK_STREAM, 0);
+    if (s < 0) return false;
+    struct sockaddr_in6 a;
+    memset(&a, 0, sizeof(a));
+    a.sin6_family = AF_INET6;
+    a.sin6_addr = in6addr_loopback;
+    a.sin6_port = 0;
+    bool ok = (bind(s, (struct sockaddr *)&a, sizeof(a)) == 0);
+    close(s);
+    return ok;
+}
+
+static void run_tcp_rendezvous_pair(const char *listen_host, const char *connect_host,
+                                    const char *tok, bool prefer_v6_dual) {
+    int port = pick_free_tcp_port(prefer_v6_dual);
+    CHECK(port > 0);
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        RtFfiState *cs = alien_ml_ffi_create("cpu", 1);
+        CHECK(cs != NULL);
+        char cmd[256], resp[256];
+        snprintf(cmd, sizeof(cmd), "V1 1 DIST_INIT 0 1 2 tcp %s %d %s 5000", connect_host, port, tok);
+        rpc_ok(cs, cmd, resp, sizeof(resp));
+        float x[4] = { 2.5f, 3.5f, 4.5f, 5.5f };
+        uint64_t hx = 0;
+        CHECK(alien_ml_ffi_upload(cs, RT_FFI_F32, x, 4, &hx) == RT_FFI_OK);
+        snprintf(cmd, sizeof(cmd), "V1 2 DIST_ALLREDUCE 0 1 sum %llu %llu",
+                 (unsigned long long)hx, (unsigned long long)hx);
+        rpc_ok(cs, cmd, resp, sizeof(resp));
+        float got[4] = { 0 };
+        uint64_t nb = 0;
+        CHECK(alien_ml_ffi_download(cs, hx, got, sizeof(got), &nb) == RT_FFI_OK);
+        CHECK(fabsf(got[0] - 4.0f) < 1e-5f && fabsf(got[3] - 10.0f) < 1e-5f);
+        rpc_ok(cs, "V1 3 DIST_DESTROY 0", resp, sizeof(resp));
+        CHECK(alien_ml_ffi_destroy(cs) == RT_FFI_OK);
+        _exit(0);
+    }
+    RtFfiState *ps = alien_ml_ffi_create("cpu", 1);
+    CHECK(ps != NULL);
+    char cmd[256], resp[256];
+    snprintf(cmd, sizeof(cmd), "V1 1 DIST_INIT 0 0 2 tcp %s %d %s 5000", listen_host, port, tok);
+    rpc_ok(ps, cmd, resp, sizeof(resp));
+    float x[4] = { 1.5f, 2.5f, 3.5f, 4.5f };
+    uint64_t hx = 0;
+    CHECK(alien_ml_ffi_upload(ps, RT_FFI_F32, x, 4, &hx) == RT_FFI_OK);
+    snprintf(cmd, sizeof(cmd), "V1 2 DIST_ALLREDUCE 0 1 sum %llu %llu",
+             (unsigned long long)hx, (unsigned long long)hx);
+    rpc_ok(ps, cmd, resp, sizeof(resp));
+    float got[4] = { 0 };
+    uint64_t nb = 0;
+    CHECK(alien_ml_ffi_download(ps, hx, got, sizeof(got), &nb) == RT_FFI_OK);
+    CHECK(fabsf(got[0] - 4.0f) < 1e-5f && fabsf(got[3] - 10.0f) < 1e-5f);
+    rpc_ok(ps, "V1 3 DIST_DESTROY 0", resp, sizeof(resp));
+    CHECK(alien_ml_ffi_destroy(ps) == RT_FFI_OK);
+    int wstatus = 0;
+    CHECK(waitpid(pid, &wstatus, 0) == pid && WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+}
+
+static void test_cpu_dist_dualstack_tcp(void) {
+    bool has_v6 = host_has_ipv6_loopback();
+    /* Positive 2-rank TCP bootstrap + AllReduce across IPv4, DNS localhost, IPv6, bracketed IPv6, and dual-stack "::" */
+    run_tcp_rendezvous_pair("127.0.0.1", "127.0.0.1", "ds_v4", false);
+    run_tcp_rendezvous_pair("localhost", "localhost", "ds_dns", has_v6);
+    if (has_v6) {
+        run_tcp_rendezvous_pair("::1", "::1", "ds_v6", true);
+        run_tcp_rendezvous_pair("[::1]", "[::1]", "ds_v6b", true);
+        run_tcp_rendezvous_pair("::", "::1", "ds_any6", true);
+        run_tcp_rendezvous_pair("::", "127.0.0.1", "ds_any4", true);
+    }
+
+    /* Security / negative guards: malformed bracketed hosts, wildcard connect, and EADDRINUSE fail closed */
+    RtFfiState *st = alien_ml_ffi_create("cpu", 1);
+    CHECK(st != NULL);
+    char resp[256];
+    uint64_t rlen = 0;
+    const char *bad_cmds[] = {
+        "V1 10 DIST_INIT 0 0 2 tcp [::1 29991 badtok 500",
+        "V1 11 DIST_INIT 0 0 2 tcp [] 29992 badtok 500",
+        "V1 12 DIST_INIT 0 0 2 tcp [127.0.0.1] 29993 badtok 500",
+        "V1 13 DIST_INIT 0 1 2 tcp :: 29994 badtok 500",
+        "V1 14 DIST_INIT 0 1 2 tcp * 29995 badtok 500",
+    };
+    for (size_t i = 0; i < sizeof(bad_cmds) / sizeof(bad_cmds[0]); ++i) {
+        CHECK(alien_ml_ffi_rpc(st, bad_cmds[i], strlen(bad_cmds[i]), resp, sizeof(resp), &rlen) == RT_FFI_OK);
+        CHECK(rlen < sizeof(resp));
+        resp[rlen] = '\0';
+        CHECK(strstr(resp, "ERR_IO") != NULL);
+    }
+
+    /* Hold a bound 127.0.0.1 listening socket: DIST_INIT on 127.0.0.1:<busy_port> MUST return ERR_IO */
+    int busy = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(busy >= 0);
+    struct sockaddr_in ba;
+    memset(&ba, 0, sizeof(ba));
+    ba.sin_family = AF_INET;
+    ba.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ba.sin_port = 0;
+    CHECK(bind(busy, (struct sockaddr *)&ba, sizeof(ba)) == 0 && listen(busy, 1) == 0);
+    socklen_t bal = sizeof(ba);
+    CHECK(getsockname(busy, (struct sockaddr *)&ba, &bal) == 0);
+    int busy_port = (int)ntohs(ba.sin_port);
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "V1 15 DIST_INIT 0 0 2 tcp 127.0.0.1 %d busytok 500", busy_port);
+    CHECK(alien_ml_ffi_rpc(st, cmd, strlen(cmd), resp, sizeof(resp), &rlen) == RT_FFI_OK);
+    CHECK(rlen < sizeof(resp));
+    resp[rlen] = '\0';
+    CHECK(strstr(resp, "ERR_IO") != NULL);
+    close(busy);
+
+    /* Hold an IPv6-only [::]:P socket: BOTH "*" and "::" wildcards MUST fail closed with ERR_IO (no silent IPv4 downgrade) */
+    if (has_v6) {
+        int bv6 = socket(AF_INET6, SOCK_STREAM, 0);
+        CHECK(bv6 >= 0);
+        int one = 1;
+        CHECK(setsockopt(bv6, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one)) == 0);
+        struct sockaddr_in6 ba6;
+        memset(&ba6, 0, sizeof(ba6));
+        ba6.sin6_family = AF_INET6;
+        ba6.sin6_addr = in6addr_any;
+        ba6.sin6_port = 0;
+        CHECK(bind(bv6, (struct sockaddr *)&ba6, sizeof(ba6)) == 0 && listen(bv6, 1) == 0);
+        socklen_t bal6 = sizeof(ba6);
+        CHECK(getsockname(bv6, (struct sockaddr *)&ba6, &bal6) == 0);
+        int bv6_port = (int)ntohs(ba6.sin6_port);
+        const char *wild_hosts[2] = { "*", "::" };
+        for (int i = 0; i < 2; ++i) {
+            snprintf(cmd, sizeof(cmd), "V1 %d DIST_INIT 0 0 2 tcp %s %d busyv6 500", 16 + i, wild_hosts[i], bv6_port);
+            CHECK(alien_ml_ffi_rpc(st, cmd, strlen(cmd), resp, sizeof(resp), &rlen) == RT_FFI_OK);
+            CHECK(rlen < sizeof(resp));
+            resp[rlen] = '\0';
+            CHECK(strstr(resp, "ERR_IO") != NULL);
+        }
+        close(bv6);
+    }
+
+    CHECK(alien_ml_ffi_destroy(st) == RT_FFI_OK);
+    printf("[PASS] Dual-stack IPv6/IPv4/DNS TCP bootstrap (::1, [::1], localhost, 127.0.0.1, :: dual-stack, wildcard EADDRINUSE & negative guards)\n");
+}
+
 int main(int argc, char **argv) {
     test_cpu_quant_matmul();
     test_cpu_nccl_alltoall_local();
+    test_cpu_dist_dualstack_tcp();
     if (argc >= 4) {
         test_mock_cuda_and_nccl(argv[1], argv[2], argv[3]);
     }
