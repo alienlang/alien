@@ -1298,6 +1298,15 @@ CUresult cuDeviceGet(CUdevice *device, int ordinal) {
     return CUDA_SUCCESS;
 }
 
+CUresult cuCtxGetDevice(CUdevice *device) {
+    mock_log_call("cuCtxGetDevice");
+    if (!device) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    *device = g_primary_ctx.dev;
+    return CUDA_SUCCESS;
+}
+
 CUresult cuDeviceGetName(char *name, int len, CUdevice dev) {
     mock_log_call("cuDeviceGetName");
     if (!name || len <= 0 || dev < 0 || dev >= mock_num_gpus()) {
