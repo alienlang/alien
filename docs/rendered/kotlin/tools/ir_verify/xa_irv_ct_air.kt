@@ -1429,12 +1429,13 @@ fun xctRtKind(name: String): Any? {
             name == "rt_b_bytes_keccak_sponge" ||
             name == "rt_b_bytes_sha512" ||
             name == "rt_b_bytes_sha384" ||
+            name == "rt_b_bytes_sha1" ||
             name == "rt_b_sha256" ||
             name == "rt_b_bytes_keccak_f1600_4x" ||
             name == "rt_b_bytes_keccak_xof4x") -> {
             return "keccak"
         }
-        name == "rt_b_hmac_sha256" -> {
+        (name == "rt_b_hmac_sha256" || name == "rt_b_bytes_hmac_sha1") -> {
             return "hmac"
         }
         (name == "rt_b_bytes_blake2b" || name == "rt_b_bytes_blake2b_param") -> {
@@ -1830,6 +1831,7 @@ fun xctRtKeccak(c: XaiCfgMap, name: String, args: List<Any?>, site: String, wher
                 name == "rt_b_bytes_sha512" ||
                 name == "rt_b_sha256" ||
                 name == "rt_b_bytes_sha384" ||
+                name == "rt_b_bytes_sha1" ||
                 name == "rt_b_bytes_keccak_f1600_4x") -> {
                 1L
             }
@@ -1867,9 +1869,9 @@ fun xctRtKeccak(c: XaiCfgMap, name: String, args: List<Any?>, site: String, wher
     ), xctWithLn(xctPtrAv(site, "str"), xctHashLn(name, xctArg(args, 3L))))
 }
 
-// CT summary of `hmac-sha256` (`rt_b_hmac_sha256`): both string pointers and lengths must be public (they select the
-// key-preparation path and fix the block count and padding); the SHA-256 compression (scalar rounds or the
-// `--ct-leaf`-audited SHA-NI / ARMv8 leaf) is data-independent, so key and message content join into the 32-byte digest.
+// CT summary of `hmac-sha256` (`rt_b_hmac_sha256`) and `bytes-hmac-sha1` (`rt_b_bytes_hmac_sha1`): both string
+// pointers and lengths must be public (they select the key-preparation path and fix the block count and padding); the
+// hash compression is data-independent, so key and message content join into the fixed-size digest (32 or 20 bytes).
 fun xctRtHmac(c: XaiCfgMap, name: String, args: List<Any?>, site: String, where: String): Any? {
     val k = xctBaseIds(xctArg(args, 0L))
     val m = xctBaseIds(xctArg(args, 1L))
@@ -1885,7 +1887,8 @@ fun xctRtHmac(c: XaiCfgMap, name: String, args: List<Any?>, site: String, where:
     val (mc, mcfx) = xctRgReadLoop(c1, m, 16L, null, true)
     val c2 = if (ks != null) xctViol(c1, where + ": secret key length passed to " + name) else c1
     val c3 = if (ms != null) xctViol(c2, where + ": secret message length passed to " + name) else c2
-    return Pair(xctRgPut(c3, site, null, (kc != null || mc != null), null, "str"), xctWithLn(xctPtrAv(site, "str"), (emptyMap() + (32L to true))))
+    val dlen = if (name == "rt_b_bytes_hmac_sha1") 20L else 32L
+    return Pair(xctRgPut(c3, site, null, (kc != null || mc != null), null, "str"), xctWithLn(xctPtrAv(site, "str"), (emptyMap() + (dlen to true))))
 }
 
 // CT summary of `bytes-blake2b` and `bytes-blake2b-param`: all string pointers/lengths and `out-len` must be public
@@ -1946,9 +1949,12 @@ fun xctRtBlake2b(c: XaiCfgMap, name: String, args: List<Any?>, site: String, whe
     ), xctWithLn(xctPtrAv(site, "str"), ln))
 }
 
-// Length set of a SHA-2 or sponge digest: 64, 48 or 32 bytes, or the sponge's known positive output length (else nil).
+// Length set of a SHA-1, SHA-2 or sponge digest: 64, 48, 32 or 20 bytes, or the sponge's known positive output length (else nil).
 fun xctHashLn(name: String, a3: Any?): Any? {
     when {
+        name == "rt_b_bytes_sha1" -> {
+            return (emptyMap() + (20L to true))
+        }
         name == "rt_b_sha256" -> {
             return (emptyMap() + (32L to true))
         }

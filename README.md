@@ -1,4 +1,4 @@
-<p align="center">
+<p>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-lockup-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-lockup-light.svg">
@@ -28,7 +28,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
       <a href="#1-language"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-logo-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-logo.svg"><img src="docs/assets/alien-logo.svg" alt="1. Language" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#1-language">1. Language</a></strong> (<a href="docs/language-intro.md">Intro</a> · <a href="docs/language-guide.md">Guide</a> · <a href="https://yariv.github.io/alien/playground/">Live Playground</a>)<br>
+      <strong><a href="#1-language">1. Language</a></strong> (<a href="docs/language-intro.md">Intro</a> · <a href="docs/language-guide.md">Guide</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A pure, zero-libc native language for fast, provably correct code across 10 targets.<br>
       • <strong>9.7x-53.8x</strong> faster compiles (~45 ms), <strong>1.3x-6.3x</strong> faster than C/Rust, <strong>667.6k req/s</strong> HTTP/1.1, <strong>0</strong> static hazards.
     </td>
@@ -38,7 +38,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
       <a href="#2-database-aliendb"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-db-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-db-icon.svg"><img src="docs/assets/alien-db-icon.svg" alt="2. Database (AlienDB)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#2-database-aliendb">2. Database (AlienDB)</a></strong> (<a href="docs/ALIEN-DB-GUIDE.md">Guide</a> · <a href="https://yariv.github.io/alien/playground/">Live Playground</a>)<br>
+      <strong><a href="#2-database-aliendb">2. Database (AlienDB)</a></strong> (<a href="docs/ALIEN-DB-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • An embedded-to-distributed AlienQL database scaling from mobile apps to Raft clusters.<br>
       • <strong>14,323 TPS</strong> durable TPCB (1.6x-1.7x Postgres), <strong>3.72x</strong> RocksDB 10M WAL ingest, <strong>84.25 KiB</strong> Wasm (48x-66x faster lookups than sql.js), <strong>396</strong> public Lean proofs.
     </td>
@@ -48,7 +48,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
       <a href="#3-web-alienweb"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-web-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-web-icon.svg"><img src="docs/assets/alien-web-icon.svg" alt="3. Web (AlienWeb)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#3-web-alienweb">3. Web (AlienWeb)</a></strong> (<a href="docs/ALIEN-WEB-GUIDE.md">Web</a> · <a href="docs/ALIEN-MVC-GUIDE.md">MVC</a> · <a href="https://yariv.github.io/alien/playground/">Live Playground</a>)<br>
+      <strong><a href="#3-web-alienweb">3. Web (AlienWeb)</a></strong> (<a href="docs/ALIEN-WEB-GUIDE.md">Web</a> · <a href="docs/ALIEN-MVC-GUIDE.md">MVC</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A zero-C, green-actor web stack and compile-time full-stack MVC framework.<br>
       • <strong>474.6k req/s</strong> JSON API (2.21x Go), <strong>49.5k req/s</strong> full-stack SSR (10.2x Go, 5.7x less RAM than Bun), <strong>161.1k req/s</strong> MVCC writes (1.15x Go), <strong>925</strong> public Lean proofs.
     </td>
@@ -58,7 +58,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
       <a href="#4-mobile-alientouch"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-touch-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-touch-icon.svg"><img src="docs/assets/alien-touch-icon.svg" alt="4. Mobile (AlienTouch)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#4-mobile-alientouch">4. Mobile (AlienTouch)</a></strong> (<a href="docs/TOUCH.md">Guide</a> · <a href="https://yariv.github.io/alien/alienpic/">AlienPic Demo</a> · <a href="https://yariv.github.io/alien/touch/">Wasm Demo</a> · <a href="docs/assets/touch-iteration-combined.gif">Live GIF</a>)<br>
+      <strong><a href="#4-mobile-alientouch">4. Mobile (AlienTouch)</a></strong> (<a href="docs/TOUCH.md">Guide</a> · <a href="https://alienlang.github.io/alien/alienpic/">AlienPic Demo</a> · <a href="https://alienlang.github.io/alien/touch/">Wasm Demo</a> · <a href="docs/assets/touch-iteration-combined.gif">Live GIF</a>)<br>
       • A cross-platform native UI engine for 120 Hz iOS, Android, and Web apps.<br>
       • <strong>0.15 ms</strong> iOS / <strong>0.28 ms</strong> Android frames (56x/30x under 120 Hz), <strong>333x-4,613x</strong> faster live edits, <strong>177</strong> public Lean proofs.
     </td>
@@ -68,7 +68,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
       <a href="#5-machine-learning-alien-ml"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-ml-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-ml-icon.svg"><img src="docs/assets/alien-ml-icon.svg" alt="5. Machine Learning (Alien-ML)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#5-machine-learning-alien-ml">5. Machine Learning (Alien-ML)</a></strong> (<a href="docs/ML-GUIDE.md">Guide</a> · <a href="https://yariv.github.io/alien/playground/">Live Playground</a>)<br>
+      <strong><a href="#5-machine-learning-alien-ml">5. Machine Learning (Alien-ML)</a></strong> (<a href="docs/ML-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A unified ML stack with pure autodiff, direct PTX GPU kernels, and LLM serving.<br>
       • Up to <strong>4.18x</strong> faster than PyTorch on A100 Llama-3 inference, <strong>1.01x-1.06x</strong> vs PyTorch/JAX GPT pre-training, <strong>352</strong> public Lean proofs (209 extracted + 143 hand-modeled).
     </td>
@@ -78,7 +78,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
       <a href="#6-data-warehouse-aliendw"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-warehouse-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-warehouse-icon.svg"><img src="docs/assets/alien-warehouse-icon.svg" alt="6. Data Warehouse (AlienDW)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#6-data-warehouse-aliendw">6. Data Warehouse (AlienDW)</a></strong> (<a href="docs/ALIEN-DW-GUIDE.md">Guide</a> · <a href="https://yariv.github.io/alien/playground/">Live Playground</a>)<br>
+      <strong><a href="#6-data-warehouse-aliendw">6. Data Warehouse (AlienDW)</a></strong> (<a href="docs/ALIEN-DW-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A columnar lakehouse and GPU OLAP engine with zero-C Parquet and edge Wasm.<br>
       • Faster 22-query TPC-H than DuckDB, up to <strong>60x</strong> ClickBench vs ClickHouse, <strong>10B-row</strong> 8xA100 GPU in 1.98 s, <strong>148</strong> public Lean proofs.
     </td>
@@ -88,7 +88,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
       <a href="#7-operating-system-alienos"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-os-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-os-icon.svg"><img src="docs/assets/alien-os-icon.svg" alt="7. Operating System (AlienOS)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#7-operating-system-alienos">7. Operating System (AlienOS)</a></strong> (<a href="docs/ALIEN-OS-API.md">API</a> · <a href="docs/ALIEN-OS-FORMAL.md">Formal</a> · <a href="https://yariv.github.io/alien/os/">Live Wasm Demo</a>)<br>
+      <strong><a href="#7-operating-system-alienos">7. Operating System (AlienOS)</a></strong> (<a href="docs/ALIEN-OS-API.md">API</a> · <a href="docs/ALIEN-OS-FORMAL.md">Formal</a> · <a href="https://alienlang.github.io/alien/os/">Live Wasm Demo</a>)<br>
       • An early-stage capability microkernel aiming to be the fastest, most secure OS.<br>
       • <strong>1,000</strong> KVM domains in 23.7 ms (6.18x Linux), <strong>10.1x</strong> faster IPC than Linux, up to <strong>8.4%</strong> faster Ring-0 than GCC -O3, <strong>215</strong> public Lean proofs.
     </td>
@@ -98,7 +98,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
       <a href="#8-browser-alienbrowser"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-browser-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-browser-icon.svg"><img src="docs/assets/alien-browser-icon.svg" alt="8. Browser (AlienBrowser)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#8-browser-alienbrowser">8. Browser (AlienBrowser)</a></strong> (<a href="docs/ALIEN-BROWSER-GUIDE.md">Guide</a> · <a href="https://yariv.github.io/alien/browser/">Live Wasm Demo</a>)<br>
+      <strong><a href="#8-browser-alienbrowser">8. Browser (AlienBrowser)</a></strong> (<a href="docs/ALIEN-BROWSER-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/browser/">Live Wasm Demo</a>)<br>
       • An early-stage capability-isolated browser aiming to be the fastest, most secure browser.<br>
       • <strong>104 us</strong> 720p render (2.13x C11, 15.6x V8), <strong>206 us</strong> cold load (6.20x HTML5+CSS4), <strong>8 us</strong> tab recycle, <strong>386</strong> public Lean proofs.
     </td>
@@ -545,7 +545,7 @@ def app_routes() -> res.Result[route.Router, web.Weberr]:
 
 ![AlienPic vs Native iOS & Android: Combined 1:1 Real-Time Capture](docs/assets/touch-iteration-combined.gif)
 
-**Start here:** **[AlienTouch Guide & Architecture](docs/TOUCH.md)** · **[AlienPic Live Demo](https://yariv.github.io/alien/alienpic/)** · **[Wasm Showcase](https://yariv.github.io/alien/touch/)** · **[Examples & CLI](examples/touch/README.md)**
+**Start here:** **[AlienTouch Guide & Architecture](docs/TOUCH.md)** · **[AlienPic Live Demo](https://alienlang.github.io/alien/alienpic/)** · **[Wasm Showcase](https://alienlang.github.io/alien/touch/)** · **[Examples & CLI](examples/touch/README.md)**
 
 **Alien** ([`examples/touch/counter.aln`](examples/touch/counter.aln), verbatim):
 
@@ -844,7 +844,7 @@ ORDER BY region ASC;
   - Compact ACR domains use **1.83x-3.39x** less memory than Go (Go still leads 4-worker full-batch sweeps)
 - **Zero ambient authority & portable Wasm32 kernel:**
   - Apps compile under `--caps none` with explicit typed capabilities (`DirCap`, `FileCap`, linear IPC frames)
-  - Runs identically across the reference kernel, scoped POSIX adapter, and a **538 KiB** zero-import Wasm32 browser kernel
+  - Runs identically across the reference kernel, scoped POSIX adapter, and a **528 KiB** (**212 KiB** gz) zero-import Wasm32 browser kernel
 - **Formally verified & hardened:**
   - **2,026 public (2,208 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`)
   - **215/389** Layer-0 microkernel proofs ([Formal Proofs](docs/ALIEN-OS-FORMAL.md)) and **178** extracted S1/SMP proofs ([Extracted & SMP Proofs](docs/ALIEN-OS-FORMAL-EXTRACT.md))
@@ -860,7 +860,7 @@ ORDER BY region ASC;
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/os-den-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/os-den-3-light.svg"><img src="docs/assets/bench/os-den-3-light.svg" alt="AlienOS: 50k 4-Stage RPC Throughput" width="390"></picture>
 </p>
 
-**Start here:** **[Live Wasm Microkernel](https://yariv.github.io/alien/os/)** · **[AlienOS App API & SDK](docs/ALIEN-OS-API.md)** · **[x86-64 KVM Boot](docs/ALIEN-OS-BOOT.md)** · **[SMP + VirtIO-Net](docs/ALIEN-OS-SMP-NET.md)** · **[Lean 4 Proofs](docs/ALIEN-OS-FORMAL.md)** · **[Design](docs/ALIEN-OS-DESIGN.md)**
+**Start here:** **[Live Wasm Microkernel](https://alienlang.github.io/alien/os/)** · **[AlienOS App API & SDK](docs/ALIEN-OS-API.md)** · **[x86-64 KVM Boot](docs/ALIEN-OS-BOOT.md)** · **[SMP + VirtIO-Net](docs/ALIEN-OS-SMP-NET.md)** · **[Lean 4 Proofs](docs/ALIEN-OS-FORMAL.md)** · **[Design](docs/ALIEN-OS-DESIGN.md)**
 
 **Alien** (pure `--caps none` capability-injected app: attenuates `root` to read-only, prints `etc/motd`, and verifies the kernel rejects writes):
 
@@ -951,7 +951,7 @@ It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI, 
   - **6.0M** fuzz trials
   - **52-page** offline corpus
   - **16** E2E gates
-  - [Live URL-loading Retina Wasm32 browser](https://yariv.github.io/alien/browser/) and **`534 KiB`** (`220 KiB` gz) Ultra-Slim Core (`3` stripped zero-import profiles in [`examples/alien_browser/`](examples/alien_browser/README.md))
+  - [Live URL-loading Retina Wasm32 browser](https://alienlang.github.io/alien/browser/) and **`534 KiB`** (`220 KiB` gz) Ultra-Slim Core (`3` stripped zero-import profiles in [`examples/alien_browser/`](examples/alien_browser/README.md))
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/browser/browser-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/browser/browser-1-light.svg"><img src="docs/assets/browser/browser-1-light.svg" alt="AlienBrowser: 720p Full-Fidelity Paint" width="390"></picture>
@@ -960,7 +960,7 @@ It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI, 
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/browser/browser-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/browser/browser-4-light.svg"><img src="docs/assets/browser/browser-4-light.svg" alt="AlienBrowser: Sandboxed Reactivity" width="390"></picture>
 </p>
 
-**Start here:** **[Live Wasm Browser](https://yariv.github.io/alien/browser/)** · **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md)** · **[Demos & Source](examples/alien_browser/README.md)**
+**Start here:** **[Live Wasm Browser](https://alienlang.github.io/alien/browser/)** · **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md)** · **[Demos & Source](examples/alien_browser/README.md)**
 
 **AML Page** (zero ambient authority, from [`examples/alien_browser/os_shell_browser_demo.aln`](examples/alien_browser/os_shell_browser_demo.aln)):
 

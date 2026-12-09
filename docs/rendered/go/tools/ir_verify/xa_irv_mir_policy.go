@@ -1212,6 +1212,7 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_bytes_keccak_f1600") ||
 			alEqual(nm, "rt_b_bytes_sha512") ||
 			alEqual(nm, "rt_b_bytes_sha384") ||
+			alEqual(nm, "rt_b_bytes_sha1") ||
 			alEqual(nm, "rt_b_bytes_keccak_f1600_4x")) {
 			return 1
 		} else if (alEqual(nm, "rt_b_bytes_u32_at") ||
@@ -1228,7 +1229,8 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_bytes_find_non_ascii") ||
 			alEqual(nm, "rt_b_bytes_scan_atom") ||
 			alEqual(nm, "rt_b_bytes_find_html_special") ||
-			alEqual(nm, "rt_b_bytes_aes128_ecb_block")) {
+			alEqual(nm, "rt_b_bytes_aes128_ecb_block") ||
+			alEqual(nm, "rt_b_bytes_hmac_sha1")) {
 			return 2
 		} else if (alEqual(nm, "rt_b_bytes_patch_u32") ||
 			alEqual(nm, "rt_b_bytes_write_file") ||

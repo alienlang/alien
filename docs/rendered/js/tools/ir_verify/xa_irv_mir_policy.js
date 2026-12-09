@@ -1417,6 +1417,7 @@ function xavAmirRtArityBLo(nm, c5) {
         al_equal(nm, "rt_b_bytes_keccak_f1600") ||
         al_equal(nm, "rt_b_bytes_sha512") ||
         al_equal(nm, "rt_b_bytes_sha384") ||
+        al_equal(nm, "rt_b_bytes_sha1") ||
         al_equal(nm, "rt_b_bytes_keccak_f1600_4x"))) {
         return 1n;
       } else if ((al_equal(nm, "rt_b_bytes_u32_at") ||
@@ -1433,7 +1434,8 @@ function xavAmirRtArityBLo(nm, c5) {
         al_equal(nm, "rt_b_bytes_find_non_ascii") ||
         al_equal(nm, "rt_b_bytes_scan_atom") ||
         al_equal(nm, "rt_b_bytes_find_html_special") ||
-        al_equal(nm, "rt_b_bytes_aes128_ecb_block"))) {
+        al_equal(nm, "rt_b_bytes_aes128_ecb_block") ||
+        al_equal(nm, "rt_b_bytes_hmac_sha1"))) {
         return 2n;
       } else if ((al_equal(nm, "rt_b_bytes_patch_u32") ||
         al_equal(nm, "rt_b_bytes_write_file") ||
