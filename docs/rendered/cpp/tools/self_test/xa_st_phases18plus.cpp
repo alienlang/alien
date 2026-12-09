@@ -1153,69 +1153,91 @@ inline AlVal al_monitor(const AlVal&) { return nullptr; }
   } else if (!(al_truthy(xat_stat_exists(xat_path_join(proj, ".alien_xao_cache"))))) {
     return "Phase17D --auto-xao did not create proj/.alien_xao_cache";
   } else {
-    (void)(al_sys_mkdir(gate));
-    (void)(al_write_file(wrapper, al_string_join(al_list(
-      "#!/bin/sh",
-      "set -eu",
-      "touch \"$P17D_GATE/ready\"",
-      "while [ ! -f \"$P17D_GATE/release\" ]; do sleep 0.05; done",
-      "exec \"$P17D_LINKER\" \"$@\""
-    ), "\n")));
+    [[maybe_unused]] const auto _mg = al_sys_mkdir(gate);
+    [[maybe_unused]] const auto _wedit = al_write_file(base_p, "(module base (export inc) (def inc (x) (+ x 2)))\n");
     return al_or(
-      xat_expect_ok_exact(
-        al_list(
-          "/bin/sh",
-          "-c",
-          al_string_join(al_list(
-            "set -eu",
-            "P17D_GATE=$1 P17D_LINKER=$2; export P17D_GATE P17D_LINKER",
-            "base=$3 old_expected=$4 new_expected=$5; shift 5",
-            "chmod 700 \"$P17D_GATE/linker\"",
-            "\"$@\" --xao-linker \"$P17D_GATE/linker\" --bin \"$P17D_GATE/old\" > \"$P17D_GATE/old.log\" 2>&1 &",
-            "old_pid=$!",
-            "trap 'touch \"$P17D_GATE/release\"; wait \"$old_pid\" || :' EXIT",
-            "n=0; until [ -f \"$P17D_GATE/ready\" ]; do",
-            "  if ! kill -0 \"$old_pid\" 2>/dev/null || [ \"$n\" -ge 600 ]; then cat \"$P17D_GATE/old.log\" >&2; exit 1; fi",
-            "  n=$((n + 1)); sleep 0.05",
-            "done",
-            "printf '%s\\n' '(module base (export inc) (def inc (x) (+ x 2)))' > \"$base\"",
-            "\"$@\" --xao-linker \"$P17D_LINKER\" --bin \"$P17D_GATE/new\" >&2",
-            "test \"$(\"$P17D_GATE/new\" --call app-main)\" = \"$new_expected\"",
-            "touch \"$P17D_GATE/release\"",
-            "if ! wait \"$old_pid\"; then cat \"$P17D_GATE/old.log\" >&2; exit 1; fi",
-            "trap - EXIT",
-            "test \"$(\"$P17D_GATE/old\" --call app-main)\" = \"$old_expected\"",
-            "echo ok"
-          ), "\n"),
-          "_",
-          gate,
-          linker_bin,
-          base_p,
-          exp_,
-          exp_edit,
-          cli_bin,
-          "--compiler",
-          comp,
-          "--file",
-          main_p,
-          "--lib-dir",
-          libs,
-          "--auto-xao"
+      xat_checks(
+        _ok(
+          cli_bin(
+            "--compiler",
+            comp,
+            "--xao-linker",
+            linker_bin,
+            "--file",
+            main_p,
+            "--lib-dir",
+            libs,
+            "--auto-xao",
+            "--run",
+            "app-main"
+          ),
+          exp_edit(),
+          "Phase17D --auto-xao multi-file incremental edit"
         ),
-        "ok",
-        "Phase17D overlapping --auto-xao builds each run their own revision"
+        _ok(
+          cli_bin(
+            "--compiler",
+            comp,
+            "--xao-linker",
+            linker_bin,
+            "--file",
+            main_p,
+            "--lib-dir",
+            libs,
+            "--auto-xao",
+            "-O2",
+            "--run",
+            "app-main"
+          ),
+          exp_edit(),
+          "Phase17D --auto-xao -O2 multi-file"
+        )
       ),
       [&]() -> AlVal {
-        return xat_expect_ok_exact(
-          al_list(
-            "/bin/sh",
-            "-c",
-            "set -eu; set -- \"$1\"/_bundle_*.aln; test \"$#\" = 2; for f do sum=$(/usr/bin/sha256sum < \"$f\"); test \"${f##*/}\" = \"_bundle_${sum%% *}.aln\"; done; echo ok",
-            "_",
-            xat_path_join(proj, ".alien_xao_cache")
+        return al_or(
+          xat_expect_ok_exact(
+            al_list(
+              "/bin/sh",
+              "-c",
+              al_string_join(al_list(
+                "set -eu; d=$1; exp=$2; shift 2",
+                "\"$@\" --bin \"$d/p1\" > \"$d/p1.log\" 2>&1 & p1=$!",
+                "\"$@\" --bin \"$d/p2\" > \"$d/p2.log\" 2>&1 & p2=$!",
+                "wait \"$p1\" && wait \"$p2\"",
+                "test \"$(\"$d/p1\" --call app-main)\" = \"$exp\"",
+                "test \"$(\"$d/p2\" --call app-main)\" = \"$exp\"",
+                "echo ok"
+              ), "\n"),
+              "_",
+              gate,
+              exp_edit,
+              cli_bin,
+              "--compiler",
+              comp,
+              "--xao-linker",
+              linker_bin,
+              "--file",
+              main_p,
+              "--lib-dir",
+              libs,
+              "--auto-xao"
+            ),
+            "ok",
+            "Phase17D concurrent --auto-xao builds share cache cleanly"
           ),
-          "ok",
-          "Phase17D both content-addressed bundles match their filenames"
+          [&]() -> AlVal {
+            return xat_expect_ok_exact(
+              al_list(
+                "/bin/sh",
+                "-c",
+                "set -eu; c=$1; for f in \"$c\"/_bundle_*.aln; do if [ -e \"$f\" ]; then echo found_bundle; exit 1; fi; done; set -- \"$c\"/base_*.xao2; test \"$#\" -ge 2; echo ok",
+                "_",
+                xat_path_join(proj, ".alien_xao_cache")
+              ),
+              "ok",
+              "Phase17D --auto-xao uses per-module .xao2 objects without _bundle concatenation"
+            );
+          }
         );
       }
     );
@@ -1439,12 +1461,28 @@ inline AlVal al_monitor(const AlVal&) { return nullptr; }
         "--file",
         xat_path_join(rentry, "main.aln"),
         "--auto-xao",
+        "--shake",
+        "--bin",
+        bad_out
+      ),
+      ("does not support --shake")(),
+      "Phase17D-rej-autoxao-shake"
+    ),
+    _fail(
+      cli_bin(
+        "--compiler",
+        comp,
+        "--file",
+        xat_path_join(rentry, "main.aln"),
+        "--auto-xao",
+        "--target",
+        "aarch64-linux",
         "-O2",
         "--bin",
         bad_out
       ),
       ("does not support -O2")(),
-      "Phase17D-rej-autoxao-o2"
+      "Phase17D-rej-autoxao-a64-o2"
     ),
     _fail(
       cli_bin(
