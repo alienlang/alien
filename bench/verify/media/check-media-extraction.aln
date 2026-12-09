@@ -857,7 +857,71 @@
   (let ((hit (s/index-of s old)))
     (if (fx< hit 0) s (cat (sub s 0 hit) new (sub s (fx+ hit (len old)) (len s))))))
 
-;; Automated 6-case negative gate self-test without mutating repository files.
+;; Runs lane/dispatch/shadowing negative self-test cases 13..22 against media_resize.aln.
+(def- run-self-test-lanes ((pf str) (pu str) (pn str) (im str) (mf str) (mr str) (my str) (ml str) (mz str)) -> i64 !io
+  (let* (;; 13) Replacing ONLY p0's alpha input with red inside h-bilin-row4! (p1 still uses 24)
+         (mz-lane (replace-once mz "(mg/bilinear-h-q8 w0 (fxshr p0 24) w1 (fxshr p1 24))"
+                                   "(mg/bilinear-h-q8 w0 (fxand p0 255) w1 (fxshr p1 24))"))
+         (miss13 (check-all-caller-links pf pu pn im mf mr my ml mz-lane))
+         ;; 14) Disabling RGBA h-bilin-row4! dispatch via constant-false branch (if nil ...)
+         (mz-disp (replace-once mz "(if (fx= ch 4)" "(if nil"))
+         (miss14 (check-all-caller-links pf pu pn im mf mr my ml mz-disp))
+         ;; 15) Disabling v-bilin-row! scalar tail cond clause via constant-false test
+         (mz-tail (replace-once mz "((fx< i row-elems)" "(nil"))
+         (miss15 (check-all-caller-links pf pu pn im mf mr my ml mz-tail))
+         ;; 16) Disabling RGBA dispatch via wrapped constant (if t nil (fx= ch 4))
+         (mz-wrap (replace-once mz "(if (fx= ch 4)" "(if (if t nil (fx= ch 4))"))
+         (miss16 (check-all-caller-links pf pu pn im mf mr my ml mz-wrap))
+         ;; 17) Swapping s0 and s1 positional bind variables in h-area-row4!
+         (mz-swap (replace-once mz "(bind ((s0 i64) (s1 i64) (s2 i64) (s3 i64))"
+                                   "(bind ((s1 i64) (s0 i64) (s2 i64) (s3 i64))"))
+         (miss17 (check-all-caller-links pf pu pn im mf mr my ml mz-swap))
+         ;; 18) Disabling RGBA dispatch via bodyless (not (cond (t)))
+         (mz-bc (replace-once mz "(if (fx= ch 4)" "(if (not (cond (t)))"))
+         (miss18 (check-all-caller-links pf pu pn im mf mr my ml mz-bc))
+         ;; 19) Dead-cond decoy bind paired with swapped s0/s1 live bind in h-area-row4!
+         (mz-dec (replace-once mz "(bind ((s0 i64) (s1 i64) (s2 i64) (s3 i64))"
+                                  "(progn (cond (nil (bind ((s0 i64) (s1 i64) (s2 i64) (s3 i64)) (area-h-sum4 src srow x-idx x-w ks ke 0 0 0 0) hbuf))) (bind ((s1 i64) (s0 i64) (s2 i64) (s3 i64))"))
+         (mz-dec2 (replace-once mz-dec
+                                "(h-area-row4! src srow h3 hrow x-off x-idx x-w (fx+ x 1) dst-w src-w))))))"
+                                "(h-area-row4! src srow h3 hrow x-off x-idx x-w (fx+ x 1) dst-w src-w)))))))"))
+         (miss19 (check-all-caller-links pf pu pn im mf mr my ml mz-dec2))
+         ;; 20) Shadowing swap (tmp-s0 s0) (s0 s1) (s1 tmp-s0) inside h-area-row4! store let*
+         (mz-shw (replace-once mz "(let* (((h0 !i32-vec) (i32-vec-set hbuf ho (mg/area-h-q8 s0 src-w)))"
+                                  "(let* ((tmp-s0 s0) (s0 s1) (s1 tmp-s0) ((h0 !i32-vec) (i32-vec-set hbuf ho (mg/area-h-q8 s0 src-w)))"))
+         (miss20 (check-all-caller-links pf pu pn im mf mr my ml mz-shw))
+         ;; 21) Compound destination shadowing: wrapping lane-1 store in (let ((ho (fx- ho 1))) ...)
+         (mz-ho (replace-once mz "(i32-vec-set h0 (fx+ ho 1) (mg/area-h-q8 s1 src-w))"
+                                 "(let ((ho (fx- ho 1))) (i32-vec-set h0 (fx+ ho 1) (mg/area-h-q8 s1 src-w)))"))
+         (miss21 (check-all-caller-links pf pu pn im mf mr my ml mz-ho))
+         ;; 22) Compound destination shadowing via nested (bind ((ho i64) (junk i64)) (values (fx- ho 1) 0) ...)
+         (mz-bho (replace-once mz "(i32-vec-set h0 (fx+ ho 1) (mg/area-h-q8 s1 src-w))"
+                                  "(bind ((ho i64) (junk i64)) (values (fx- ho 1) 0) (i32-vec-set h0 (fx+ ho 1) (mg/area-h-q8 s1 src-w)))"))
+         (miss22 (check-all-caller-links pf pu pn im mf mr my ml mz-bho)))
+    (cond
+      ((not (str-in-list? "media_resize:h-bilin-row4!:lanes4" miss13))
+       (progn (print-err "[FAIL] media proof self-test: single-input alpha swap in h-bilin-row4! was accepted") 1))
+      ((not (str-in-list? "media_resize:h-pass-rows!:bilin4" miss14))
+       (progn (print-err "[FAIL] media proof self-test: unreachable (if nil ...) RGBA dispatch was accepted") 1))
+      ((not (str-in-list? "media_resize:v-bilin-row!:lanes5" miss15))
+       (progn (print-err "[FAIL] media proof self-test: unreachable v-bilin-row! tail cond clause was accepted") 1))
+      ((not (str-in-list? "media_resize:h-pass-rows!:bilin4" miss16))
+       (progn (print-err "[FAIL] media proof self-test: wrapped (if t nil ...) RGBA dispatch was accepted") 1))
+      ((not (str-in-list? "media_resize:h-area-row4!:lanes4" miss17))
+       (progn (print-err "[FAIL] media proof self-test: swapped s0/s1 bind in h-area-row4! was accepted") 1))
+      ((not (str-in-list? "media_resize:h-pass-rows!:bilin4" miss18))
+       (progn (print-err "[FAIL] media proof self-test: bodyless (not (cond (t))) RGBA dispatch was accepted") 1))
+      ((not (str-in-list? "media_resize:h-area-row4!:lanes4" miss19))
+       (progn (print-err "[FAIL] media proof self-test: dead-cond decoy bind with swapped s0/s1 was accepted") 1))
+      ((not (str-in-list? "media_resize:h-area-row4!:lanes4" miss20))
+       (progn (print-err "[FAIL] media proof self-test: shadowed s0/s1 swap inside store let* was accepted") 1))
+      ((not (str-in-list? "media_resize:h-area-row4!:lanes4" miss21))
+       (progn (print-err "[FAIL] media proof self-test: compound dst ho shadowing in h-area-row4! was accepted") 1))
+      ((not (str-in-list? "media_resize:h-area-row4!:lanes4" miss22))
+       (progn (print-err "[FAIL] media proof self-test: nested bind ho shadowing in h-area-row4! was accepted") 1))
+      (t (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=22") 0)))))
+
+;; Automated negative gate self-test without mutating repository files.
 (def- run-self-test ((runner str) (rv-path str) (proofs-path str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let ((tmp (sh/mktemp-dir "media_proof_neg")))
     (if (null tmp)
@@ -941,45 +1005,6 @@
                        "(plane-row-stride pl) rspan max-bytes)"
                        "(plane-row-stride pl) rspan max-bytes))) (or t fits?))"))
              (miss12 (check-all-caller-links pf pu pn im mf-sc2 mr my ml mz))
-             ;; 13) Replacing ONLY p0's alpha input with red inside h-bilin-row4! (p1 still uses 24)
-             (mz-lane (replace-once mz "(mg/bilinear-h-q8 w0 (fxshr p0 24) w1 (fxshr p1 24))"
-                                       "(mg/bilinear-h-q8 w0 (fxand p0 255) w1 (fxshr p1 24))"))
-             (miss13 (check-all-caller-links pf pu pn im mf mr my ml mz-lane))
-             ;; 14) Disabling RGBA h-bilin-row4! dispatch via constant-false branch (if nil ...)
-             (mz-disp (replace-once mz "(if (fx= ch 4)" "(if nil"))
-             (miss14 (check-all-caller-links pf pu pn im mf mr my ml mz-disp))
-             ;; 15) Disabling v-bilin-row! scalar tail cond clause via constant-false test
-             (mz-tail (replace-once mz "((fx< i row-elems)" "(nil"))
-             (miss15 (check-all-caller-links pf pu pn im mf mr my ml mz-tail))
-             ;; 16) Disabling RGBA dispatch via wrapped constant (if t nil (fx= ch 4))
-             (mz-wrap (replace-once mz "(if (fx= ch 4)" "(if (if t nil (fx= ch 4))"))
-             (miss16 (check-all-caller-links pf pu pn im mf mr my ml mz-wrap))
-             ;; 17) Swapping s0 and s1 positional bind variables in h-area-row4!
-             (mz-swap (replace-once mz "(bind ((s0 i64) (s1 i64) (s2 i64) (s3 i64))"
-                                       "(bind ((s1 i64) (s0 i64) (s2 i64) (s3 i64))"))
-             (miss17 (check-all-caller-links pf pu pn im mf mr my ml mz-swap))
-             ;; 18) Disabling RGBA dispatch via bodyless (not (cond (t)))
-             (mz-bc (replace-once mz "(if (fx= ch 4)" "(if (not (cond (t)))"))
-             (miss18 (check-all-caller-links pf pu pn im mf mr my ml mz-bc))
-             ;; 19) Dead-cond decoy bind paired with swapped s0/s1 live bind in h-area-row4!
-             (mz-dec (replace-once mz "(bind ((s0 i64) (s1 i64) (s2 i64) (s3 i64))"
-                                      "(progn (cond (nil (bind ((s0 i64) (s1 i64) (s2 i64) (s3 i64)) (area-h-sum4 src srow x-idx x-w ks ke 0 0 0 0) hbuf))) (bind ((s1 i64) (s0 i64) (s2 i64) (s3 i64))"))
-             (mz-dec2 (replace-once mz-dec
-                                    "(h-area-row4! src srow h3 hrow x-off x-idx x-w (fx+ x 1) dst-w src-w))))))"
-                                    "(h-area-row4! src srow h3 hrow x-off x-idx x-w (fx+ x 1) dst-w src-w)))))))"))
-             (miss19 (check-all-caller-links pf pu pn im mf mr my ml mz-dec2))
-             ;; 20) Shadowing swap (tmp-s0 s0) (s0 s1) (s1 tmp-s0) inside h-area-row4! store let*
-             (mz-shw (replace-once mz "(let* (((h0 !i32-vec) (i32-vec-set hbuf ho (mg/area-h-q8 s0 src-w)))"
-                                      "(let* ((tmp-s0 s0) (s0 s1) (s1 tmp-s0) ((h0 !i32-vec) (i32-vec-set hbuf ho (mg/area-h-q8 s0 src-w)))"))
-             (miss20 (check-all-caller-links pf pu pn im mf mr my ml mz-shw))
-             ;; 21) Compound destination shadowing: wrapping lane-1 store in (let ((ho (fx- ho 1))) ...)
-             (mz-ho (replace-once mz "(i32-vec-set h0 (fx+ ho 1) (mg/area-h-q8 s1 src-w))"
-                                     "(let ((ho (fx- ho 1))) (i32-vec-set h0 (fx+ ho 1) (mg/area-h-q8 s1 src-w)))"))
-             (miss21 (check-all-caller-links pf pu pn im mf mr my ml mz-ho))
-             ;; 22) Compound destination shadowing via nested (bind ((ho i64) (junk i64)) (values (fx- ho 1) 0) ...)
-             (mz-bho (replace-once mz "(i32-vec-set h0 (fx+ ho 1) (mg/area-h-q8 s1 src-w))"
-                                      "(bind ((ho i64) (junk i64)) (values (fx- ho 1) 0) (i32-vec-set h0 (fx+ ho 1) (mg/area-h-q8 s1 src-w)))"))
-             (miss22 (check-all-caller-links pf pu pn im mf mr my ml mz-bho))
              (_ (sh/rm-rf tmp)))
         (cond
           ((not (null base-miss)) (progn (print-err (cat "[FAIL] media proof self-test: dirty baseline: " (string-join base-miss ", "))) 1))
@@ -995,27 +1020,7 @@
           ((null miss10) (progn (print-err "[FAIL] media proof self-test: predicate discarded inside test was accepted") 1))
           ((null miss11) (progn (print-err "[FAIL] media proof self-test: nested short-circuited predicate was accepted") 1))
           ((null miss12) (progn (print-err "[FAIL] media proof self-test: bound var in (or t fits?) was accepted") 1))
-          ((not (str-in-list? "media_resize:h-bilin-row4!:lanes4" miss13))
-           (progn (print-err "[FAIL] media proof self-test: single-input alpha swap in h-bilin-row4! was accepted") 1))
-          ((not (str-in-list? "media_resize:h-pass-rows!:bilin4" miss14))
-           (progn (print-err "[FAIL] media proof self-test: unreachable (if nil ...) RGBA dispatch was accepted") 1))
-          ((not (str-in-list? "media_resize:v-bilin-row!:lanes5" miss15))
-           (progn (print-err "[FAIL] media proof self-test: unreachable v-bilin-row! tail cond clause was accepted") 1))
-          ((not (str-in-list? "media_resize:h-pass-rows!:bilin4" miss16))
-           (progn (print-err "[FAIL] media proof self-test: wrapped (if t nil ...) RGBA dispatch was accepted") 1))
-          ((not (str-in-list? "media_resize:h-area-row4!:lanes4" miss17))
-           (progn (print-err "[FAIL] media proof self-test: swapped s0/s1 bind in h-area-row4! was accepted") 1))
-          ((not (str-in-list? "media_resize:h-pass-rows!:bilin4" miss18))
-           (progn (print-err "[FAIL] media proof self-test: bodyless (not (cond (t))) RGBA dispatch was accepted") 1))
-          ((not (str-in-list? "media_resize:h-area-row4!:lanes4" miss19))
-           (progn (print-err "[FAIL] media proof self-test: dead-cond decoy bind with swapped s0/s1 was accepted") 1))
-          ((not (str-in-list? "media_resize:h-area-row4!:lanes4" miss20))
-           (progn (print-err "[FAIL] media proof self-test: shadowed s0/s1 swap inside store let* was accepted") 1))
-          ((not (str-in-list? "media_resize:h-area-row4!:lanes4" miss21))
-           (progn (print-err "[FAIL] media proof self-test: compound dst ho shadowing in h-area-row4! was accepted") 1))
-          ((not (str-in-list? "media_resize:h-area-row4!:lanes4" miss22))
-           (progn (print-err "[FAIL] media proof self-test: nested bind ho shadowing in h-area-row4! was accepted") 1))
-          (t (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=22") 0)))))))
+          (t (run-self-test-lanes pf pu pn im mf mr my ml mz)))))))
 
 ;; Verifies extraction parity, run_verify.aln static/contract/import gate, and structural caller drift checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
