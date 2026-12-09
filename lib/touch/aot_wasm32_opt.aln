@@ -19,10 +19,81 @@
       ((equal op "+") (in-range (+ a b) orig))
       ((equal op "-") (in-range (- a b) orig))
       ((and (equal op "*") (small? a) (small? b)) (in-range (* a b) orig))
+      ((and (equal op "/") (>= a 0) (> b 0)) (in-range (/ a b) orig))
+      ((and (equal op "%") (>= a 0) (> b 0)) (in-range (fxmod a b) orig))
+      ((equal op "mob-min") (fe/MEInt (if (<= a b) a b)))
+      ((equal op "mob-max") (fe/MEInt (if (>= a b) a b)))
       ((equal op "bit-and") (fe/MEInt (fxand a b)))
       ((equal op "bit-or") (fe/MEInt (fxor a b)))
       ((equal op "bit-xor") (fe/MEInt (fxxor a b)))
       (t orig)))
+
+  ;; Fold non-metered total primitives when all operands are checked constants.
+  (def- fold-prim ((op str) (es (list fe/MirExpr))) -> fe/MirExpr
+    (let ((orig (fe/MEPrim op es)))
+      (cond
+        ((and (equal op "pack-layout-flags") (= (len es) 3))
+         (match (car es)
+           ((fe/MEInt w)
+            (match (car (cdr es))
+              ((fe/MEInt ac)
+               (match (car (cdr (cdr es)))
+                 ((fe/MEInt r)
+                  (if (and (>= w 0) (<= w 2) (>= ac 0) (<= ac 5) (or (= r 0) (= r 1)))
+                    (fe/MEInt (fxor w (fxor (fxshl ac 2) (fxshl r 5))))
+                    orig))
+                 (_ orig)))
+              (_ orig)))
+           (_ orig)))
+        ((and (equal op "mob-abs") (= (len es) 1))
+         (match (car es)
+           ((fe/MEInt a) (in-range (if (< a 0) (- 0 a) a) orig))
+           (_ orig)))
+        ((and (equal op "mob-clamp") (= (len es) 3))
+         (match (car es)
+           ((fe/MEInt x)
+            (match (car (cdr es))
+              ((fe/MEInt lo)
+               (match (car (cdr (cdr es)))
+                 ((fe/MEInt hi)
+                  (if (<= lo hi)
+                    (fe/MEInt (cond ((< x lo) lo) ((> x hi) hi) (t x)))
+                    orig))
+                 (_ orig)))
+              (_ orig)))
+           (_ orig)))
+        (t orig))))
+
+  ;; Short-circuit compile-time constant boolean prefixes in non-metered (and ...) / (or ...).
+  (def- fold-and ((es (list fe/MirExpr))) -> fe/MirExpr
+    (cond
+      ((null es) (fe/MEBool t))
+      ((null (cdr es)) (car es))
+      (t (match (car es)
+           ((fe/MENil) (fe/MENil))
+           ((fe/MEBool b) (if b (fold-and (cdr es)) (fe/MEBool nil)))
+           ((fe/MEInt _) (fold-and (cdr es)))
+           (_ (fe/MEAnd es))))))
+
+  (def- fold-or ((es (list fe/MirExpr))) -> fe/MirExpr
+    (cond
+      ((null es) (fe/MENil))
+      ((null (cdr es)) (car es))
+      (t (match (car es)
+           ((fe/MENil) (fold-or (cdr es)))
+           ((fe/MEBool b) (if b (fe/MEBool t) (fold-or (cdr es))))
+           ((fe/MEInt v) (fe/MEInt v))
+           (_ (fe/MEOr es))))))
+
+  ;; Fold (case <const-int> ...) directly to its matching arm body.
+  (def- list-has-int? ((ks (list i64)) (v i64)) -> bool
+    (cond ((null ks) nil) ((= (car ks) v) t) (t (list-has-int? (cdr ks) v))))
+
+  (def- fold-case-const ((v i64) (arms (list fe/MirCaseArm)) (def-e fe/MirExpr)) -> fe/MirExpr
+    (cond
+      ((null arms) (fold-expr def-e))
+      ((list-has-int? (fe/mircasearm-keys (car arms)) v) (fold-expr (fe/mircasearm-body (car arms))))
+      (t (fold-case-const v (cdr arms) def-e))))
 
   ;; Bound operands before multiplying in the host's fixnum representation.
   (def- small? ((v i64)) -> bool (and (>= v -536870912) (<= v 536870912)))
@@ -75,17 +146,21 @@
     (match e
       ((fe/MELet bs body) (fe/MELet (fold-binds bs nil) (fold-expr body)))
       ((fe/MEIf c yes no) (fold-if (fold-expr c) yes no))
-      ((fe/MECase sc arms def-e) (fe/MECase (fold-expr sc) (fold-cases arms nil) (fold-expr def-e)))
+      ((fe/MECase sc arms def-e)
+       (let ((sc1 (fold-expr sc)))
+         (match sc1
+           ((fe/MEInt v) (fold-case-const v arms def-e))
+           (_ (fe/MECase sc1 (fold-cases arms nil) (fold-expr def-e))))))
       ((fe/MEMatch sc arms) (fe/MEMatch (fold-expr sc) (fold-matches arms nil)))
-      ((fe/MEAnd es) (fe/MEAnd (fold-list es nil)))
-      ((fe/MEOr es) (fe/MEOr (fold-list es nil)))
+      ((fe/MEAnd es) (fold-and (fold-list es nil)))
+      ((fe/MEOr es) (fold-or (fold-list es nil)))
       ((fe/MENot a) (match (fold-expr a)
                       ((fe/MENil) (fe/MEBool t)) ((fe/MEInt _) (fe/MEBool nil))
                       ((fe/MEBool b) (fe/MEBool (not b))) (x (fe/MENot x))))
       ((fe/MEProgn es) (fe/MEProgn (fold-list es nil)))
       ((fe/MEBinOp op l r) (fold-bin op (fold-expr l) (fold-expr r)))
       ((fe/MEStrOp op es) (fe/MEStrOp op (fold-list es nil)))
-      ((fe/MEPrim op es) (fe/MEPrim op (fold-list es nil)))
+      ((fe/MEPrim op es) (fold-prim op (fold-list es nil)))
       ((fe/MEMkStruct tid cid es) (fe/MEMkStruct tid cid (fold-list es nil)))
       ((fe/MEStructGet o fi ti) (fe/MEStructGet (fold-expr o) fi ti))
       ((fe/MEStructPred o tid cid) (fe/MEStructPred (fold-expr o) tid cid))

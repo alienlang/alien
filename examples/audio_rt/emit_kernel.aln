@@ -9,7 +9,7 @@
 ;;;
 ;;; Usage:
 ;;;   emit_kernel.aln --list
-;;;   emit_kernel.aln <kernel> <out-dir> [c11]
+;;;   emit_kernel.aln <kernel> <out-dir> [c11|wasm]
 
 (import result :as res)
 (import sh :as sh)
@@ -30,23 +30,42 @@
     0
     (progn (print (car ks)) (print-kernels (cdr ks)))))
 
-;; Safely ensure `out-dir` exists and is not a symlink, catching I/O errors with xa-try.
-(def- ensure-out-dir ((out-dir str)) -> bool (!fs !fs-ro !try)
-  (let ((sym-r (xa-try (lambda () -> bool (sh/symlink-p out-dir)))))
+;; Strip trailing `/` characters from `path` (preserving root `"/"`) so `lstat` never follows a directory symlink.
+(def- strip-trailing-slashes ((path str)) -> str
+  (let ((n (len path)))
+    (if (and (fx> n 1) (fx= (byte path (fx- n 1)) 47))
+      (strip-trailing-slashes (sub path 0 (fx- n 1)))
+      path)))
+
+;; True when `path` and every existing ancestor component of `path` is not a symlink (catching I/O errors).
+(def- path-no-symlinks ((path str)) -> bool (!fs-ro !try)
+  (let* ((clean (strip-trailing-slashes path))
+         (sym-r (xa-try (lambda () -> bool (sh/symlink-p clean)))))
     (if (or (not (eq (at sym-r 0) 'ok)) (at sym-r 1))
       nil
-      (let ((mk-r (xa-try (lambda () -> bool (sh/mkdir-p out-dir)))))
+      (let ((par (sh/dirname clean)))
+        (if (or (equal par clean) (equal par "") (equal par "."))
+          t
+          (path-no-symlinks par))))))
+
+;; Safely ensure `out-dir` (normalized) and its ancestors contain no symlinks, then create directory with xa-try.
+(def- ensure-out-dir ((out-dir str)) -> bool (!fs !fs-ro !try)
+  (let ((clean (strip-trailing-slashes out-dir)))
+    (if (or (equal clean "") (not (path-no-symlinks clean)))
+      nil
+      (let ((mk-r (xa-try (lambda () -> bool (sh/mkdir-p clean)))))
         (and (eq (at mk-r 0) 'ok) (if (at mk-r 1) t nil))))))
 
 ;; Write source, header, standalone certificate, and finally manifest atomically into `out-dir`.
 (def- write-bundle ((out-dir str) (b man/ArtBundle)) -> i64 (!io !fs !fs-ro !try)
-  (let* ((stem (man/bundle-stem b))
-         (src-path (sh/path-join out-dir (cat stem ".c")))
-         (hdr-path (sh/path-join out-dir (cat stem ".h")))
-         (cert-path (sh/path-join out-dir (cat stem ".cert.lean")))
-         (man-path (sh/path-join out-dir (cat stem ".manifest.json"))))
+  (let* ((dir (strip-trailing-slashes out-dir))
+         (stem (man/bundle-stem b))
+         (src-path (sh/path-join dir (cat stem ".c")))
+         (hdr-path (sh/path-join dir (cat stem ".h")))
+         (cert-path (sh/path-join dir (cat stem ".cert.lean")))
+         (man-path (sh/path-join dir (cat stem ".manifest.json"))))
     (cond
-      ((not (ensure-out-dir out-dir))
+      ((not (ensure-out-dir dir))
        (progn (print-err (cat "emit_kernel: cannot prepare non-symlink output directory: " out-dir)) 1))
       ((not (sh/write-atomic src-path (man/bundle-source b) 420))
        (progn (print-err (cat "emit_kernel: atomic write failed: " src-path)) 1))
@@ -65,6 +84,34 @@
          (print (cat "  manifest:    " man-path))
          0)))))
 
+;; Write audited unshared/shared wasm32 binaries, standalone certificate, and finally manifest atomically.
+(def- write-wasm-bundle ((out-dir str) (b man/WasmBundle)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((dir (strip-trailing-slashes out-dir))
+         (stem (man/wbundle-stem b))
+         (u-path (sh/path-join dir (cat stem ".unshared.wasm")))
+         (s-path (sh/path-join dir (cat stem ".shared.wasm")))
+         (c-path (sh/path-join dir (cat stem ".cert.lean")))
+         (m-path (sh/path-join dir (cat stem ".wasm.manifest.json"))))
+    (cond
+      ((not (ensure-out-dir dir))
+       (progn (print-err (cat "emit_kernel: cannot prepare non-symlink output directory: " out-dir)) 1))
+      ((not (sh/write-atomic u-path (man/wbundle-unshared b) 420))
+       (progn (print-err (cat "emit_kernel: atomic write failed: " u-path)) 1))
+      ((not (sh/write-atomic s-path (man/wbundle-shared b) 420))
+       (progn (print-err (cat "emit_kernel: atomic write failed: " s-path)) 1))
+      ((not (sh/write-atomic c-path (man/wbundle-cert b) 420))
+       (progn (print-err (cat "emit_kernel: atomic write failed: " c-path)) 1))
+      ((not (sh/write-atomic m-path (man/wbundle-manifest b) 420))
+       (progn (print-err (cat "emit_kernel: atomic write failed: " m-path)) 1))
+      (t
+       (progn
+         (print (cat "[OK] emitted " stem " (unfused, wasm32) into " out-dir))
+         (print (cat "  unshared:    " u-path " (sha256=" (man/wbundle-unshared-sha b) ")"))
+         (print (cat "  shared:      " s-path " (sha256=" (man/wbundle-shared-sha b) ")"))
+         (print (cat "  certificate: " c-path " (sha256=" (man/wbundle-cert-sha b) ")"))
+         (print (cat "  manifest:    " m-path))
+         0)))))
+
 ;; Validate arguments and shared Lean model, build the validated bundle in memory, and atomically write files.
 (def- emit-main ((args (list str))) -> i64 (!io !fs !fs-ro !try)
   (let* ((kname (car args))
@@ -72,8 +119,8 @@
          (tgt (if (fx= (len args) 3) (nth 2 args) "c11"))
          (root (find-root (sh/cwd))))
     (cond
-      ((not (equal tgt "c11"))
-       (progn (print-err (cat "emit_kernel: unsupported target (Wave 1 supports c11): " tgt)) 2))
+      ((and (not (equal tgt "c11")) (not (equal tgt "wasm")))
+       (progn (print-err (cat "emit_kernel: unsupported target (supported: c11, wasm): " tgt)) 2))
       ((null root)
        (progn (print-err "emit_kernel: run from inside the Alien checkout so AdspModel.lean.in can be read") 1))
       (t
@@ -97,12 +144,19 @@
                  (match (man/kernel-program kname)
                    ((res/Err m) (progn (print-err (cat "emit_kernel: " m)) 2))
                    ((res/Ok prog)
-                    (match (man/build-c11-bundle prog model-text)
-                      ((res/Err m) (progn (print-err (cat "emit_kernel: validation failed: " m)) 1))
-                      ((res/Ok b)
-                       (if (not (man/verify-bundle b))
-                         (progn (print-err "emit_kernel: internal bundle digest check failed") 1)
-                         (write-bundle out-dir b))))))))))))))))
+                    (if (equal tgt "wasm")
+                      (match (man/build-wasm-bundle prog model-text)
+                        ((res/Err m) (progn (print-err (cat "emit_kernel: validation failed: " m)) 1))
+                        ((res/Ok b)
+                         (if (not (man/verify-wasm-bundle b))
+                           (progn (print-err "emit_kernel: internal wasm bundle digest check failed") 1)
+                           (write-wasm-bundle out-dir b))))
+                      (match (man/build-c11-bundle prog model-text)
+                        ((res/Err m) (progn (print-err (cat "emit_kernel: validation failed: " m)) 1))
+                        ((res/Ok b)
+                         (if (not (man/verify-bundle b))
+                           (progn (print-err "emit_kernel: internal bundle digest check failed") 1)
+                           (write-bundle out-dir b)))))))))))))))))
 
 ;; CLI entry point.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
@@ -112,6 +166,6 @@
        (print-kernels (man/kernel-names)))
       ((or (fx< (len args) 2) (fx> (len args) 3))
        (progn
-         (print-err "usage: emit_kernel.aln (--list | <kernel> <out-dir> [c11])")
+         (print-err "usage: emit_kernel.aln (--list | <kernel> <out-dir> [c11|wasm])")
          2))
       (t (emit-main args)))))
