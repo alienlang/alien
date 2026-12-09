@@ -537,12 +537,172 @@ static void test_ios_dev_tape(void) {
 }
 #endif
 
+/* File-scope hooks for Wave 20C deferred_destroy-during-Pass-2 & 3x viewport Pass-1 regressions. */
+typedef struct {
+    AmIosHost *host;
+    int        reset_after_destroy;
+    bool       destroyed;
+} W20cDestroyCtx;
+
+static int w20c_dd_create(void *c, uint32_t id, AmViewKind kind) {
+    (void)id; (void)kind;
+    W20cDestroyCtx *dc = (W20cDestroyCtx *)c;
+    if (!dc->destroyed && dc->host) {
+        dc->destroyed = true;
+        am_ios_host_destroy(dc->host); /* triggers deferred_destroy during Pass 2 */
+    }
+    return AM_ERR_INVALID;
+}
+static int w20c_dd_reset(void *c) {
+    W20cDestroyCtx *dc = (W20cDestroyCtx *)c;
+    if (dc->destroyed) dc->reset_after_destroy++;
+    return AM_OK;
+}
+/* View returning a SCROLL_VIEW with a 3,000,000 pt tall child (fits <= 4.19M px at 1x, exceeds at 3x!). */
+static int vt_scroll3m_view(AmExecCtx *ctx, AmVal st, AmVal *out) {
+    (void)st;
+    int err = 0;
+    AmVal s_vals[17];
+    for (int i = 0; i < 17; ++i) s_vals[i] = am_val_from_i59(0);
+    s_vals[0] = am_val_from_i59(390 * 16);
+    s_vals[1] = am_val_from_i59(3000000 * 16); /* 3M pt child -> 3M px at 1x, 9M px at 3x */
+    s_vals[3] = am_val_from_i59(AM_Q4_COORD_MAX); /* max_w */
+    s_vals[5] = am_val_from_i59(AM_Q4_COORD_MAX); /* max_h */
+    s_vals[12] = am_val_from_i59(1);
+    s_vals[13] = am_val_from_i59(-1);
+    s_vals[14] = am_val_from_i59(3);
+    s_vals[16] = am_val_from_i59(255);
+    AmVal sty = am_rt_mk_vec(ctx, s_vals, 17, &err);
+    if (err) return err;
+    AmVal cargs[6] = { am_val_from_i59(AM_VIEW_BOX), am_val_from_i59(2), AM_NIL, AM_NIL, AM_NIL, sty };
+    AmVal child = am_rt_mk_vnode(ctx, cargs, 6, &err);
+    if (err) return err;
+    AmVal kids = am_rt_mk_vec(ctx, &child, 1, &err);
+    if (err) return err;
+    AmVal rargs[5] = { am_val_from_i59(AM_VIEW_SCROLL_VIEW), am_val_from_i59(1), AM_NIL, AM_NIL, kids };
+    *out = am_rt_mk_vnode(ctx, rargs, 5, &err);
+    return err;
+}
+
+/* Wave 20C iOS regressions:
+ * 1. AM_VIEW_NATIVE missing NATIVE_KIND rejected in Pass 1 (zero reset_all / zero UIKit mutation).
+ * 2. am_ios_host_send_viewport_insets propagates 3x scale into Pass 1 during the viewport turn itself
+ *    (accepting 3M pt scroll at 1x, rejecting in Pass 1 at 3x with zero UIKit mutation & scale rollback).
+ * 3. Callback-triggered deferred_destroy during Pass 2 never calls reset_all on freed ops_ctx. */
+static void test_ios_w20c_regressions(void) {
+    AmMockUIKit *mock = (AmMockUIKit *)calloc(1, sizeof(AmMockUIKit));
+    need(mock != NULL, "w20c mock alloc");
+    am_mock_uikit_init(mock);
+    AMUIKitOps ops = am_mock_uikit_ops();
+    AmIosHost *h = am_ios_host_create_with_config_profile(AM_PROFILE_UI_V1, 0, &ops, mock, &AM_SLAB_COMPACT);
+    need(h != NULL, "w20c host create");
+
+    /* Construct a FULL_RESET AMBP patch with an AM_VIEW_NATIVE root lacking AM_PROP_NATIVE_KIND. */
+    uint8_t bp[128];
+    size_t pos = 0;
+    am_wr_u32(bp + pos, AM_MAGIC_AMBP); pos += 4;
+    am_wr_u16(bp + pos, AM_PROTO_VERSION); pos += 2;
+    am_wr_u16(bp + pos, AMBP_FLAG_FULL_RESET); pos += 2;
+    am_wr_u32(bp + pos, 1U); pos += 4; /* view_epoch */
+    am_wr_u32(bp + pos, 1U); pos += 4; /* frame_seq */
+    am_wr_u32(bp + pos, 3U); pos += 4; /* op_count: CREATE + SET_FRAME + SET_ROOT */
+    bp[pos++] = AM_BP_CREATE; am_wr_u32(bp + pos, 1U); pos += 4; bp[pos++] = AM_VIEW_NATIVE;
+    bp[pos++] = AM_BP_SET_FRAME; am_wr_u32(bp + pos, 1U); pos += 4;
+    am_wr_i32(bp + pos, 0); pos += 4; am_wr_i32(bp + pos, 0); pos += 4;
+    am_wr_i32(bp + pos, 390 * 16); pos += 4; am_wr_i32(bp + pos, 844 * 16); pos += 4;
+    bp[pos++] = AM_BP_SET_ROOT; am_wr_u32(bp + pos, 1U); pos += 4;
+
+    AmPatchEnvelope env;
+    memset(&env, 0, sizeof(env));
+    env.patch_bytes = bp;
+    env.patch_len = (uint32_t)pos;
+    bool need_reset = false;
+    uint32_t resets_before = mock->reset_calls;
+    uint32_t muts_before = mock->mutation_calls;
+    int rc = am_ios_host_apply_patch(h, &env, &need_reset);
+    need(rc == AM_ERR_INVALID, "AM_VIEW_NATIVE missing NATIVE_KIND must fail in Pass 1 with AM_ERR_INVALID");
+    need(mock->reset_calls == resets_before && mock->mutation_calls == muts_before,
+         "Pass 1 rejection must cause zero UIKit mutations and zero reset_all calls");
+
+    /* Verify send_viewport_insets stages candidate scale for Pass 1 during the viewport turn itself:
+     * A 3,000,000 pt tall SCROLL_VIEW succeeds at 1x (scale=16 -> 3M px <= 4.19M px),
+     * then fails in Pass 1 during send_viewport_insets at 3x (scale=48 -> 9M px > 4.19M px)
+     * with ZERO UIKit mutations, and rolls display_scale_q4 back to 1x so a subsequent 1x turn succeeds! */
+    AmAotVTable vt;
+    memset(&vt, 0, sizeof(vt));
+    vt.abi_version = 1; vt.cap_mask = 0;
+    vt.schema_desc = g_schema_i59; vt.schema_desc_len = sizeof(g_schema_i59);
+    vt.schema_hash = am_schema_hash(g_schema_i59, sizeof(g_schema_i59));
+    vt.fn_init = vt_s0_init; vt.fn_update = vt_s0_update; vt.fn_view = vt_scroll3m_view;
+    need(am_ios_host_register_aot(h, &vt) == AM_OK, "w20c register_aot");
+    need(am_ios_host_send_viewport_insets(h, 390 * 16, 844 * 16, 0, 0, 0, 0, 0, 16, false, 1) == AM_OK,
+         "3M pt scroll must succeed at 1x scale=16");
+    uint32_t muts_1x = mock->mutation_calls;
+    need(am_ios_host_send_viewport_insets(h, 390 * 16, 844 * 16, 0, 0, 0, 0, 0, 48, true, 2) == AM_ERR_OVERFLOW,
+         "3M pt scroll must fail Pass 1 with AM_ERR_OVERFLOW during 3x scale=48 send_viewport_insets turn itself");
+    need(mock->mutation_calls == muts_1x,
+         "Pass 1 3x scale rejection must cause zero UIKit mutations");
+    /* Verify display_scale_q4 rolled back to 1x (16) after the failed 3x turn (3M pt scroll patch still passes!). */
+    {
+        /* Scale rolled back to 1x (16), so a valid FULL_RESET 3M pt scroll patch with frame still passes! */
+        uint8_t sbp[128]; size_t sp = 0;
+        am_wr_u32(sbp + sp, AM_MAGIC_AMBP); sp += 4;
+        am_wr_u16(sbp + sp, AM_PROTO_VERSION); sp += 2;
+        am_wr_u16(sbp + sp, AMBP_FLAG_FULL_RESET); sp += 2;
+        am_wr_u32(sbp + sp, am_ios_host_view_epoch(h) + 1U); sp += 4;
+        am_wr_u32(sbp + sp, 1U); sp += 4; am_wr_u32(sbp + sp, 4U); sp += 4;
+        sbp[sp++] = AM_BP_CREATE; am_wr_u32(sbp + sp, 1U); sp += 4; sbp[sp++] = AM_VIEW_SCROLL_VIEW;
+        sbp[sp++] = AM_BP_SET_PROP_I32; am_wr_u32(sbp + sp, 1U); sp += 4;
+        am_wr_u16(sbp + sp, AM_PROP_SCROLL_CONTENT_H); sp += 2; am_wr_i32(sbp + sp, 3000000 * 16); sp += 4;
+        sbp[sp++] = AM_BP_SET_FRAME; am_wr_u32(sbp + sp, 1U); sp += 4;
+        am_wr_i32(sbp + sp, 0); sp += 4; am_wr_i32(sbp + sp, 0); sp += 4;
+        am_wr_i32(sbp + sp, 390 * 16); sp += 4; am_wr_i32(sbp + sp, 844 * 16); sp += 4;
+        sbp[sp++] = AM_BP_SET_ROOT; am_wr_u32(sbp + sp, 1U); sp += 4;
+        AmPatchEnvelope senv; memset(&senv, 0, sizeof(senv));
+        senv.patch_bytes = sbp; senv.patch_len = (uint32_t)sp;
+        bool nr = false;
+        need(am_ios_host_apply_patch(h, &senv, &nr) == AM_OK,
+             "rejected 3x send_viewport_insets must roll back display_scale_q4 to 1x");
+    }
+    am_ios_host_destroy(h);
+    free(mock);
+
+    /* Verify callback-triggered deferred_destroy during Pass 2 never calls reset_all! */
+    {
+        W20cDestroyCtx dc = { NULL, 0, false };
+        AMUIKitOps dops = am_mock_uikit_ops();
+        dops.reset_all = w20c_dd_reset;
+        dops.create_view = w20c_dd_create;
+        AmIosHost *dh = am_ios_host_create_with_config_profile(AM_PROFILE_UI_V1, 0, &dops, &dc, &AM_SLAB_COMPACT);
+        need(dh != NULL, "w20c dh create");
+        dc.host = dh;
+        uint8_t dbp[64]; size_t dp = 0;
+        am_wr_u32(dbp + dp, AM_MAGIC_AMBP); dp += 4;
+        am_wr_u16(dbp + dp, AM_PROTO_VERSION); dp += 2;
+        am_wr_u16(dbp + dp, AMBP_FLAG_FULL_RESET); dp += 2;
+        am_wr_u32(dbp + dp, 1U); dp += 4; am_wr_u32(dbp + dp, 1U); dp += 4; am_wr_u32(dbp + dp, 3U); dp += 4;
+        dbp[dp++] = AM_BP_CREATE; am_wr_u32(dbp + dp, 1U); dp += 4; dbp[dp++] = AM_VIEW_BOX;
+        dbp[dp++] = AM_BP_SET_FRAME; am_wr_u32(dbp + dp, 1U); dp += 4;
+        am_wr_i32(dbp + dp, 0); dp += 4; am_wr_i32(dbp + dp, 0); dp += 4;
+        am_wr_i32(dbp + dp, 390 * 16); dp += 4; am_wr_i32(dbp + dp, 844 * 16); dp += 4;
+        dbp[dp++] = AM_BP_SET_ROOT; am_wr_u32(dbp + dp, 1U); dp += 4;
+        AmPatchEnvelope denv; memset(&denv, 0, sizeof(denv));
+        denv.patch_bytes = dbp; denv.patch_len = (uint32_t)dp;
+        bool nr = false;
+        need(am_ios_host_apply_patch(dh, &denv, &nr) != AM_OK, "deferred destroy fails Pass 2");
+        need(dc.destroyed && dc.reset_after_destroy == 0,
+             "deferred_destroy during Pass 2 must never invoke reset_all on freed ops_ctx");
+    }
+    puts("[PASS] iOS w20c regressions: Pass-1 AM_VIEW_NATIVE, in-turn 3x scale + rollback, & deferred_destroy UAF guard");
+}
+
 int main(void) {
     test_https_url_vectors();
     test_json_service_vectors();
     test_trs_golden_point();
     test_ios_reconciler_ui_v1();
     test_present_screen_id_zero();
+    test_ios_w20c_regressions();
 #ifndef ALIEN_TOUCH_RELEASE
     test_ios_dev_tape();
 #endif

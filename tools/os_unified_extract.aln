@@ -53,9 +53,15 @@
 (def- gpu-section-defs () -> (list str)
   (list "xa-uk-gpu-input-src"))
 
-;; Capstone leaves extracted from capstone_leaves.aln (xa-cap-ui-src) for C6a formal proof.
+;; Quoted leaf section definitions extracted from capstone_leaves.aln, in dependency order.
+(def- capstone-section-defs () -> (list str)
+  (list "xa-cap-crc-boot-src" "xa-cap-access-src" "xa-cap-ipc32-src" "xa-cap-ui-src"))
+
+;; Capstone leaves extracted from capstone_leaves.aln for Boot Stage-1, IPC32, and C6a formal proofs.
 (def- capstone-leaf-names () -> (list str)
-  (list "capstone_consent_mint_admit"))
+  (list "cap_crc32c" "aosc_slot_ok" "cap_aosc_valid" "cap_aosc_check" "cap_aosslot1_frame_check"
+        "cap_ba_release_admit" "cap_egress_allowed" "ipc_ring_push32" "ipc_take32" "ipc_retire32"
+        "capstone_consent_mint_admit"))
 
 ;; Quoted leaf section definitions extracted from capstone_net_leaves.aln, in dependency order.
 (def- capstone-net-section-defs () -> (list str)
@@ -70,6 +76,8 @@
         "blk_submit" "blk_done" "net_post" "net_done" "ioapic_route" "ioapic_mask"
         "vgpu_submit_cmd" "vgpu_poll_resp" "vgpu_rect_safe" "vinp_post_event" "vinp_poll_event"
         "cap32_mint" "cap32_check_consume" "cap32_revoke_slot" "capstone_consent_mint_admit"
+        "cap_aosc_valid" "cap_aosc_check" "cap_aosslot1_frame_check" "cap_ba_release_admit"
+        "cap_egress_allowed" "ipc_ring_push32" "ipc_take32" "ipc_retire32"
         "os_net_zone_v4" "os_net_zone_ok" "os_net_prov_ok" "os_net_dial_allowed_core"
         "os_net_tx_chunk_ok" "os_net_rx_chunk_ok" "capstone_export_tx_ok" "capstone_export_admit"))
 
@@ -1032,7 +1040,7 @@
          (cnforms (parse-lisp cap-net-src))
          (consts (append (quoted-def-list snforms "xa-sn-consts") (quoted-def-list kforms "xa-uk-consts")))
          (s1-base (filter-s1-forms (quoted-def-list s1forms "xa-os-s-kernel-mod-src") (shared-s1-names) nil))
-         (cap-base (filter-s1-forms (quoted-def-list cforms "xa-cap-ui-src") (capstone-leaf-names) nil))
+         (cap-base (filter-s1-forms (collect-sections cforms (capstone-section-defs)) (capstone-leaf-names) nil))
          (cap-net-base (collect-sections cnforms (capstone-net-section-defs)))
          (uk-raw (append (collect-sections kforms (kernel-section-defs))
                          (append (collect-sections gforms (gpu-section-defs))
