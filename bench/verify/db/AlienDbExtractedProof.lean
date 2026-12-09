@@ -904,11 +904,26 @@ private def mkDanRouteVal (gid port lo hi flo fhi : Int) : AVal :=
 private theorem mkDanRoute_is (gid port lo hi flo fhi : Int) :
     (aIsRawStruct 0 "__struct_danroute" 6) (mkDanRouteVal gid port lo hi flo fhi) = true := rfl
 
+private theorem isOpt_mkDanRoute (gid port lo hi flo fhi : Int) :
+    aIsOpt (aIsRawStruct 0 "__struct_danroute" 6) (mkDanRouteVal gid port lo hi flo fhi) = true := rfl
+
+private theorem isOpt_nil :
+    aIsOpt (aIsRawStruct 0 "__struct_danroute" 6) AVal.nil = true := rfl
+
+private theorem danroute_gid_mk (gid port lo hi flo fhi : Int) :
+    danroute_gid (mkDanRouteVal gid port lo hi flo fhi) = AVal.int gid := rfl
+
 private theorem danroute_lo_mk (gid port lo hi flo fhi : Int) :
     danroute_lo (mkDanRouteVal gid port lo hi flo fhi) = AVal.int lo := rfl
 
 private theorem danroute_hi_mk (gid port lo hi flo fhi : Int) :
     danroute_hi (mkDanRouteVal gid port lo hi flo fhi) = AVal.int hi := rfl
+
+private theorem danroute_flo_mk (gid port lo hi flo fhi : Int) :
+    danroute_flo (mkDanRouteVal gid port lo hi flo fhi) = AVal.int flo := rfl
+
+private theorem danroute_fhi_mk (gid port lo hi flo fhi : Int) :
+    danroute_fhi (mkDanRouteVal gid port lo hi flo fhi) = AVal.int fhi := rfl
 
 /-- `acr_dist_alnr.move-ranges` rejects any inverted range (`lo > hi`) with `AVal.nil`. -/
 theorem alnr_move_ranges_rejects_inverted
@@ -918,16 +933,82 @@ theorem alnr_move_ranges_rejects_inverted
     move_ranges (mkDanRouteVal sg sp slo shi sflo sfhi)
                 (mkDanRouteVal dg dp dlo dhi dflo dfhi)
                 (AVal.int lo) (AVal.int hi) = AVal.nil := by
-  have hor_true : ∀ a b : AVal,
-      aTruth (let x := aNull a; if aTruth x then x else (let y := aNull b; if aTruth y then y else aTrue)) = true := by
-    intro a b
-    cases a <;> cases b <;> rfl
+  have hgt : decide (lo > hi) = true := decide_eq_true (by omega)
   simp only [move_ranges, mkDanRoute_is, aGuardTy, in61_of_inFix61 hlo, in61_of_inFix61 hhi,
     aGuard, danroute_lo_mk, danroute_hi_mk,
     aFxGt, isFix_of_inFix61 hlo, isFix_of_inFix61 hhi, Bool.and_self, ite_true,
-    aFxWrap_eq_self hlo, aFxWrap_eq_self hhi]
-  have hgt : decide (lo > hi) = true := decide_eq_true (by omega)
-  simp only [hgt, aBool, ite_true, hor_true, aIsOpt]
+    hgt, aBool, aTruth, aNull, aIsOpt]
+
+/-- `acr_dist_alnr.move-ranges` rejects any `[lo, hi]` extending outside `[slo, shi]` (including moves
+    out of an empty source shard `shi < slo`), preventing split-brain double ownership. -/
+theorem alnr_move_ranges_rejects_out_of_bounds
+    (sg sp slo shi sflo sfhi dg dp dlo dhi dflo dfhi lo hi : Int)
+    (hslo : inFix61 slo) (hshi : inFix61 shi)
+    (hlo : inFix61 lo) (hhi : inFix61 hi)
+    (hoob : lo < slo ∨ shi < hi) :
+    move_ranges (mkDanRouteVal sg sp slo shi sflo sfhi)
+                (mkDanRouteVal dg dp dlo dhi dflo dfhi)
+                (AVal.int lo) (AVal.int hi) = AVal.nil := by
+  by_cases hinv : lo > hi
+  · exact alnr_move_ranges_rejects_inverted sg sp slo shi sflo sfhi dg dp dlo dhi dflo dfhi lo hi hlo hhi (by omega)
+  · rcases hoob with hlt | hgt
+    · have hlt_t : decide (lo < slo) = true := decide_eq_true hlt
+      have hng : decide (lo > hi) = false := decide_eq_false hinv
+      simp only [move_ranges, mkDanRoute_is, aGuardTy, in61_of_inFix61 hlo, in61_of_inFix61 hhi,
+        aGuard, danroute_lo_mk, danroute_hi_mk,
+        aFxGt, aFxLt, isFix_of_inFix61 hlo, isFix_of_inFix61 hhi, isFix_of_inFix61 hslo,
+        Bool.and_self, ite_true, hng, hlt_t, aBool, aTruth, Bool.false_eq_true, ite_false,
+        aNull, aIsOpt]
+    · have hgt_t : decide (hi > shi) = true := decide_eq_true (by omega)
+      have hng : decide (lo > hi) = false := decide_eq_false hinv
+      by_cases hlt : lo < slo
+      · have hlt_t : decide (lo < slo) = true := decide_eq_true hlt
+        simp only [move_ranges, mkDanRoute_is, aGuardTy, in61_of_inFix61 hlo, in61_of_inFix61 hhi,
+          aGuard, danroute_lo_mk, danroute_hi_mk,
+          aFxGt, aFxLt, isFix_of_inFix61 hlo, isFix_of_inFix61 hhi, isFix_of_inFix61 hslo,
+          Bool.and_self, ite_true, hng, hlt_t, aBool, aTruth, Bool.false_eq_true, ite_false,
+          aNull, aIsOpt]
+      · have hlt_f : decide (lo < slo) = false := decide_eq_false hlt
+        simp only [move_ranges, mkDanRoute_is, aGuardTy, in61_of_inFix61 hlo, in61_of_inFix61 hhi,
+          aGuard, danroute_lo_mk, danroute_hi_mk,
+          aFxGt, aFxLt, isFix_of_inFix61 hlo, isFix_of_inFix61 hhi, isFix_of_inFix61 hslo,
+          isFix_of_inFix61 hshi, Bool.and_self, ite_true, hng, hlt_f, hgt_t,
+          aBool, aTruth, Bool.false_eq_true, ite_false, aNull, aIsOpt]
+
+/-- `acr_dist_alnr.move-ranges` rejects 61-bit fixnum wraparound adjacency (`dhi = 2^60 - 1`, `lo = -2^60`),
+    preventing a non-adjacent destination from swallowing or dropping the moved keyspace. -/
+theorem alnr_move_ranges_rejects_wraparound_merge
+    (sg sp sflo sfhi dg dp dlo dflo dfhi hi : Int)
+    (hdlo : inFix61 dlo) (hhi : inFix61 hi)
+    (hdnonempty : dlo ≤ 1152921504606846975) (hhi_lt : hi < dlo - 1) :
+    move_ranges (mkDanRouteVal sg sp (-1152921504606846976) hi sflo sfhi)
+                (mkDanRouteVal dg dp dlo 1152921504606846975 dflo dfhi)
+                (AVal.int (-1152921504606846976)) (AVal.int hi) = AVal.nil := by
+  have hlo : inFix61 (-1152921504606846976) := inFix61_of_bounds (by omega) (by omega)
+  have hdhi : inFix61 1152921504606846975 := inFix61_of_bounds (by omega) (by omega)
+  have h1 : inFix61 1 := inFix61_of_bounds (by omega) (by omega)
+  have hhi1 : inFix61 (hi + 1) := by
+    unfold inFix61 aFxHalf at *
+    omega
+  have hnd : ¬(dlo > 1152921504606846975) := by omega
+  have hnlt_dhi : ¬((1152921504606846975 : Int) < (-1152921504606846976)) := by omega
+  have hlt_hi : hi < dlo := by omega
+  have hne_adj : ¬(hi + 1 = dlo) := by omega
+  have hng : ¬((-1152921504606846976 : Int) > hi) := by
+    unfold inFix61 aFxHalf at hhi
+    omega
+  have hnl : ¬((-1152921504606846976 : Int) < (-1152921504606846976)) := by omega
+  have hnh : ¬(hi > hi) := by omega
+  simp only [move_ranges, mkDanRoute_is, aGuardTy, in61_of_inFix61 hlo, in61_of_inFix61 hhi,
+    aGuard, danroute_lo_mk, danroute_hi_mk,
+    aFxEq, aFxAdd, aFxGt, aFxLt,
+    isFix_of_inFix61 hlo, isFix_of_inFix61 hhi, isFix_of_inFix61 hdlo,
+    isFix_of_inFix61 hdhi, isFix_of_inFix61 h1, isFix_of_inFix61 hhi1,
+    Bool.and_self, ite_true,
+    fxAddInt_eq hhi h1 hhi1,
+    hnd, hnlt_dhi, hlt_hi, hne_adj, hng, hnl, hnh,
+    decide_true, decide_false, aBool, aTruth, Bool.false_eq_true, ite_false,
+    aCons, aNull, aIsOpt]
 
 /-- `acr_dist_alnr.move-ranges` prefix split (`[slo, hi]` with `slo ≤ hi < shi` moved to an empty
     spare `dst` with `dlo > dhi`): produces new intervals `[hi + 1, shi]` and `[slo, hi]`, which
@@ -950,17 +1031,17 @@ theorem alnr_move_ranges_prefix_split_conserves_keyspace
   have hne_hi : ¬(hi = shi) := by omega
   have hgt_d : dlo > dhi := by omega
   have hng : ¬(slo > hi) := by omega
+  have hnl : ¬(slo < slo) := by omega
+  have hnh : ¬(hi > shi) := by omega
   constructor
   · simp only [move_ranges, mkDanRoute_is, aGuardTy, in61_of_inFix61 hslo, in61_of_inFix61 hhi,
       aGuard, danroute_lo_mk, danroute_hi_mk,
-      aFxEq, aFxAdd, aFxGt,
+      aFxEq, aFxAdd, aFxGt, aFxLt,
       isFix_of_inFix61 hslo, isFix_of_inFix61 hshi, isFix_of_inFix61 hdlo,
       isFix_of_inFix61 hdhi, isFix_of_inFix61 hhi, isFix_of_inFix61 h1,
       Bool.and_self, ite_true,
-      aFxWrap_eq_self hslo, aFxWrap_eq_self hshi, aFxWrap_eq_self hdlo,
-      aFxWrap_eq_self hdhi, aFxWrap_eq_self hhi,
       fxAddInt_eq hhi h1 hhi1,
-      hne_hi, hgt_d, hng,
+      hne_hi, hgt_d, hng, hnl, hnh,
       decide_true, decide_false, aBool, aTruth, Bool.false_eq_true, ite_false,
       aCons, aNull, aCar, aCdr, aIsOpt, aIsTuple, List.length_cons, List.length_nil]
   · intro rk hrk
@@ -990,17 +1071,17 @@ theorem alnr_move_ranges_suffix_split_conserves_keyspace
   have hne_lo : ¬(lo = slo) := by omega
   have hgt_d : dlo > dhi := by omega
   have hng : ¬(lo > shi) := by omega
+  have hnl : ¬(lo < slo) := by omega
+  have hnh : ¬(shi > shi) := by omega
   constructor
   · simp only [move_ranges, mkDanRoute_is, aGuardTy, in61_of_inFix61 hlo, in61_of_inFix61 hshi,
       aGuard, danroute_lo_mk, danroute_hi_mk,
-      aFxEq, aFxSub, aFxGt,
+      aFxEq, aFxSub, aFxGt, aFxLt,
       isFix_of_inFix61 hslo, isFix_of_inFix61 hshi, isFix_of_inFix61 hdlo,
       isFix_of_inFix61 hdhi, isFix_of_inFix61 hlo, isFix_of_inFix61 h1,
       Bool.and_self, ite_true,
-      aFxWrap_eq_self hslo, aFxWrap_eq_self hshi, aFxWrap_eq_self hdlo,
-      aFxWrap_eq_self hdhi, aFxWrap_eq_self hlo,
       fxSubInt_eq hlo h1 hlo1,
-      hne_lo, hgt_d, hng,
+      hne_lo, hgt_d, hng, hnl, hnh,
       decide_true, decide_false, aBool, aTruth, Bool.false_eq_true, ite_false,
       aCons, aNull, aCar, aCdr, aIsOpt, aIsTuple, List.length_cons, List.length_nil]
   · intro rk hrk
@@ -1028,16 +1109,17 @@ theorem alnr_move_ranges_full_merge_conserves_keyspace
   have hdhi1 : inFix61 (dhi + 1) := by rw [hadj]; exact hslo
   have hnd : ¬(dlo > dhi) := by omega
   have hns : ¬(slo > shi) := by omega
+  have hnl : ¬(slo < slo) := by omega
+  have hnh : ¬(shi > shi) := by omega
+  have hlt : dhi < slo := by omega
   constructor
   · simp only [move_ranges, mkDanRoute_is, aGuardTy, in61_of_inFix61 hslo, in61_of_inFix61 hshi,
       aGuard, danroute_lo_mk, danroute_hi_mk,
-      aFxEq, aFxAdd, aFxGt,
+      aFxEq, aFxAdd, aFxGt, aFxLt,
       isFix_of_inFix61 hslo, isFix_of_inFix61 hshi, isFix_of_inFix61 hdlo,
       isFix_of_inFix61 hdhi, isFix_of_inFix61 h1,
       Bool.and_self, ite_true,
-      aFxWrap_eq_self hslo, aFxWrap_eq_self hshi, aFxWrap_eq_self hdlo,
-      aFxWrap_eq_self hdhi,
-      fxAddInt_eq hdhi h1 hdhi1, hadj, hnd, hns,
+      fxAddInt_eq hdhi h1 hdhi1, hadj, hnd, hns, hnl, hnh, hlt,
       decide_true, decide_false, aBool, aTruth, Bool.false_eq_true, ite_false,
       aCons, aNull, aCar, aCdr, aIsOpt, aIsTuple, List.length_cons, List.length_nil]
   · intro rk hrk
@@ -1045,6 +1127,137 @@ theorem alnr_move_ranges_full_merge_conserves_keyspace
         alnr_in_p_iff rk dlo dhi hrk hdlo hdhi,
         alnr_in_p_iff rk slo shi hrk hslo hshi]
     omega
+
+/-- `acr_dist_alnr.move-ranges` full right-neighbor merge (`[slo, shi]` merged into adjacent right
+    neighbor `[dlo, dhi]` with `shi + 1 = dlo`): drains `src` to empty `[1, 0]` and extends `dst`
+    to `[slo, dhi]`, conserving every key in `[slo, shi] ∪ [dlo, dhi]`. -/
+theorem alnr_move_ranges_right_merge_conserves_keyspace
+    (sg sp slo shi sflo sfhi dg dp dlo dhi dflo dfhi : Int)
+    (hslo : inFix61 slo) (hshi : inFix61 shi)
+    (hdlo : inFix61 dlo) (hdhi : inFix61 dhi)
+    (hord : slo ≤ shi ∧ dlo ≤ dhi) (hadj : shi + 1 = dlo) :
+    move_ranges (mkDanRouteVal sg sp slo shi sflo sfhi)
+                (mkDanRouteVal dg dp dlo dhi dflo dfhi)
+                (AVal.int slo) (AVal.int shi) =
+      AVal.vec [AVal.int 1, AVal.int 0, AVal.int slo, AVal.int dhi] ∧
+    (∀ rk : Int, inFix61 rk →
+      (in_p_typed rk slo dhi = true ↔
+        in_p_typed rk slo shi = true ∨ in_p_typed rk dlo dhi = true)) := by
+  have h1 : inFix61 1 := inFix61_of_bounds (by omega) (by omega)
+  have hshi1 : inFix61 (shi + 1) := by rw [hadj]; exact hdlo
+  have hnd : ¬(dlo > dhi) := by omega
+  have hns : ¬(slo > shi) := by omega
+  have hnl : ¬(slo < slo) := by omega
+  have hnh : ¬(shi > shi) := by omega
+  have hnlt_dhi : ¬(dhi < slo) := by omega
+  have hlt_shi : shi < dlo := by omega
+  constructor
+  · simp only [move_ranges, mkDanRoute_is, aGuardTy, in61_of_inFix61 hslo, in61_of_inFix61 hshi,
+      aGuard, danroute_lo_mk, danroute_hi_mk,
+      aFxEq, aFxAdd, aFxGt, aFxLt,
+      isFix_of_inFix61 hslo, isFix_of_inFix61 hshi, isFix_of_inFix61 hdlo,
+      isFix_of_inFix61 hdhi, isFix_of_inFix61 h1,
+      Bool.and_self, ite_true,
+      fxAddInt_eq hshi h1 hshi1, hadj, hnd, hns, hnl, hnh, hnlt_dhi, hlt_shi,
+      decide_true, decide_false, aBool, aTruth, Bool.false_eq_true, ite_false,
+      aCons, aNull, aCar, aCdr, aIsOpt, aIsTuple, List.length_cons, List.length_nil]
+  · intro rk hrk
+    rw [alnr_in_p_iff rk slo dhi hrk hslo hdhi,
+        alnr_in_p_iff rk slo shi hrk hslo hshi,
+        alnr_in_p_iff rk dlo dhi hrk hdlo hdhi]
+    omega
+
+/-- Encode a pure list of 6-tuples `(gid, port, lo, hi, flo, fhi)` into an extracted `DanRoute` AVal list. -/
+def encodeDanRoutes : List (Int × Int × Int × Int × Int × Int) → AVal
+  | [] => AVal.nil
+  | (g, p, lo, hi, flo, fhi) :: rest =>
+    AVal.pair (mkDanRouteVal g p lo hi flo fhi) (encodeDanRoutes rest)
+
+/-- Exact specification of `acr_dist_alnr.route-gid`: with sufficient fuel over valid `inFix61` routes,
+    it returns the first route matching `gid`, or `AVal.nil` when no route has `gid`. -/
+theorem alnr_route_gid_spec
+    (rs : List (Int × Int × Int × Int × Int × Int)) (gid : Int) (fuel : Nat)
+    (hgid : inFix61 gid) (hfuel : rs.length + 1 ≤ fuel)
+    (hvalid : ∀ r ∈ rs, inFix61 r.1) :
+    route_gid fuel (encodeDanRoutes rs) (AVal.int gid) =
+      match rs.find? (fun r => decide (r.1 = gid)) with
+      | some (g, p, lo, hi, flo, fhi) => mkDanRouteVal g p lo hi flo fhi
+      | none => AVal.nil := by
+  induction rs generalizing fuel with
+  | nil =>
+    cases fuel with
+    | zero => simp at hfuel
+    | succ f =>
+      simp only [route_gid, encodeDanRoutes, List.find?_nil, aIsList, aGuardTy, aGuard,
+        in61_of_inFix61 hgid, aNull, aTruth, isOpt_nil, ite_true]
+  | cons r rest ih =>
+    cases fuel with
+    | zero => simp at hfuel
+    | succ f =>
+      obtain ⟨g, p, lo, hi, flo, fhi⟩ := r
+      have hg : inFix61 g := hvalid (g, p, lo, hi, flo, fhi) List.mem_cons_self
+      have hfuel' : rest.length + 1 ≤ f := by simp only [List.length_cons] at hfuel; omega
+      have hvalid' : ∀ x ∈ rest, inFix61 x.1 := fun x hx => hvalid x (List.mem_cons_of_mem _ hx)
+      by_cases heq : g = gid
+      · subst heq
+        simp only [route_gid, encodeDanRoutes, List.find?_cons, decide_true,
+          aIsList, aGuardTy, aGuard, in61_of_inFix61 hgid, aNull, aTruth, Bool.false_eq_true,
+          ite_true, ite_false, aCar, danroute_gid_mk, aFxEq, isFix_of_inFix61 hgid, Bool.and_self,
+          aBool, isOpt_mkDanRoute]
+      · simp only [route_gid, encodeDanRoutes, List.find?_cons, decide_eq_false heq,
+          aIsList, aGuardTy, aGuard, in61_of_inFix61 hgid, aNull, aTruth, Bool.false_eq_true,
+          ite_true, ite_false, aCar, aCdr, danroute_gid_mk, aFxEq,
+          isFix_of_inFix61 hg, isFix_of_inFix61 hgid, Bool.and_self, aBool, ih f hfuel' hvalid']
+        cases hfind : rest.find? (fun r => decide (r.1 = gid)) with
+        | none => simp only [isOpt_nil, ite_true]
+        | some t =>
+          obtain ⟨tg, tp, tlo, thi, tflo, tfhi⟩ := t
+          simp only [isOpt_mkDanRoute, ite_true]
+
+private theorem in_p_eval_aval (rk lo hi : Int) (hrk : inFix61 rk) (hlo : inFix61 lo) (hhi : inFix61 hi) :
+    in_p (AVal.int rk) (AVal.int lo) (AVal.int hi) = aBool (decide (lo ≤ rk ∧ rk ≤ hi)) := by
+  have hle1 : aFxLe (AVal.int lo) (AVal.int rk) = aBool (decide (lo ≤ rk)) := by
+    simp only [aFxLe, isFix_of_inFix61 hlo, isFix_of_inFix61 hrk, Bool.and_self, ite_true]
+  have hle2 : aFxLe (AVal.int rk) (AVal.int hi) = aBool (decide (rk ≤ hi)) := by
+    simp only [aFxLe, isFix_of_inFix61 hrk, isFix_of_inFix61 hhi, Bool.and_self, ite_true]
+  simp only [in_p, aGuard, in61_of_inFix61 hrk, in61_of_inFix61 hlo, in61_of_inFix61 hhi,
+    ite_true, hle1, hle2, aTruth_aBool]
+  by_cases h1 : lo ≤ rk <;> by_cases h2 : rk ≤ hi <;> simp [h1, h2, aBool]
+
+/-- `acr_dist_alnr.route-for` prefers an active non-frozen owner of `rk` over an earlier frozen
+    (migrating) owner, and falls back to the frozen owner when no unfrozen owner exists. -/
+theorem alnr_route_for_prefers_unfrozen
+    (g1 p1 lo1 hi1 flo1 fhi1 g2 p2 lo2 hi2 flo2 fhi2 rk : Int)
+    (hlo1 : inFix61 lo1) (hhi1 : inFix61 hi1) (hflo1 : inFix61 flo1) (hfhi1 : inFix61 fhi1)
+    (hlo2 : inFix61 lo2) (hhi2 : inFix61 hi2) (hflo2 : inFix61 flo2) (hfhi2 : inFix61 fhi2)
+    (hrk : inFix61 rk)
+    (hown1 : lo1 ≤ rk ∧ rk ≤ hi1) (hfrz1 : flo1 ≤ rk ∧ rk ≤ fhi1)
+    (hown2 : lo2 ≤ rk ∧ rk ≤ hi2) (hunfrz2 : ¬(flo2 ≤ rk ∧ rk ≤ fhi2)) :
+    route_for 3
+      (encodeDanRoutes [(g1, p1, lo1, hi1, flo1, fhi1), (g2, p2, lo2, hi2, flo2, fhi2)])
+      (AVal.int rk) AVal.nil =
+      mkDanRouteVal g2 p2 lo2 hi2 flo2 fhi2 ∧
+    route_for 2
+      (encodeDanRoutes [(g1, p1, lo1, hi1, flo1, fhi1)])
+      (AVal.int rk) AVal.nil =
+      mkDanRouteVal g1 p1 lo1 hi1 flo1 fhi1 := by
+  have hi1' : in_p (AVal.int rk) (AVal.int lo1) (AVal.int hi1) = aTrue := by
+    rw [in_p_eval_aval rk lo1 hi1 hrk hlo1 hhi1, decide_eq_true hown1]; rfl
+  have hf1' : in_p (AVal.int rk) (AVal.int flo1) (AVal.int fhi1) = aTrue := by
+    rw [in_p_eval_aval rk flo1 fhi1 hrk hflo1 hfhi1, decide_eq_true hfrz1]; rfl
+  have hi2' : in_p (AVal.int rk) (AVal.int lo2) (AVal.int hi2) = aTrue := by
+    rw [in_p_eval_aval rk lo2 hi2 hrk hlo2 hhi2, decide_eq_true hown2]; rfl
+  have hf2' : in_p (AVal.int rk) (AVal.int flo2) (AVal.int fhi2) = AVal.nil := by
+    rw [in_p_eval_aval rk flo2 fhi2 hrk hflo2 hfhi2, decide_eq_false hunfrz2]; rfl
+  constructor
+  · simp only [route_for, encodeDanRoutes, aIsList, aGuardTy, aGuard, in61_of_inFix61 hrk,
+      isOpt_nil, isOpt_mkDanRoute, aNull, aTruth, Bool.not_true, Bool.false_eq_true,
+      ite_true, ite_false, aCar, aCdr, danroute_lo_mk, danroute_hi_mk, danroute_flo_mk,
+      danroute_fhi_mk, hi1', hf1', hi2', hf2', aNot, aBool]
+  · simp only [route_for, encodeDanRoutes, aIsList, aGuardTy, aGuard, in61_of_inFix61 hrk,
+      isOpt_nil, isOpt_mkDanRoute, aNull, aTruth, Bool.not_true, Bool.false_eq_true,
+      ite_true, ite_false, aCar, aCdr, danroute_lo_mk, danroute_hi_mk, danroute_flo_mk,
+      danroute_fhi_mk, hi1', hf1', aNot, aBool]
 
 -- ===========================================================================
 -- 10. `lib/db/sql_render.aln` -- SQL Identifier Character Whitelist Safety
@@ -1359,9 +1572,14 @@ theorem pager_inl_head_pack_roundtrip (d k b : Int)
 #print axioms alnr_reroute_p_iff
 #print axioms alnr_reroute_excludes_lost_and_ok
 #print axioms alnr_move_ranges_rejects_inverted
+#print axioms alnr_move_ranges_rejects_out_of_bounds
+#print axioms alnr_move_ranges_rejects_wraparound_merge
 #print axioms alnr_move_ranges_prefix_split_conserves_keyspace
 #print axioms alnr_move_ranges_suffix_split_conserves_keyspace
 #print axioms alnr_move_ranges_full_merge_conserves_keyspace
+#print axioms alnr_move_ranges_right_merge_conserves_keyspace
+#print axioms alnr_route_gid_spec
+#print axioms alnr_route_for_prefers_unfrozen
 #print axioms sql_ident_start_iff
 #print axioms sql_ident_cont_iff
 #print axioms sql_ident_start_subset_cont
