@@ -373,53 +373,62 @@
   ;;   search-deletion segments require cut-lsn == manifest-cut-lsn (section 6.6 step 1), while immutable search and
   ;;   vector segments allow retained cut-lsn <= manifest-cut-lsn.
   (def- verify-one-seg ((m sg/Manifest) (se sg/SegEntry) (seg-map (map str str))) -> (? RecErr)
-    (let ((nm (sg/segentry-name se)))
-      (if (not (has seg-map nm))
-        (RecMissingFile)
-        (let* ((b (get seg-map nm)) (n (len b)))
-          (cond
-            ((or (fx< n (sg/ADMS-MIN-BYTES)) (not (fx= n (sg/segentry-length se)))) (RecSegmentCorrupt))
-            ((not (fx= (bytes-crc32c b 0 (fx- n (sg/ADMS-TRAILER-BYTES))) (sg/segentry-crc32c se))) (RecSegmentCorrupt))
-            (t (match (sg/adms-decode b)
-                 ((res/Err _) (RecSegmentCorrupt))
-                 ((res/Ok seg)
-                  (let* ((h (sg/segment-header seg))
-                         (k (sg/segentry-kind se))
-                         (is-gen (fx= k (sg/SEG-KIND-GENESIS)))
-                         (is-owned (seg-owned-kind-p k))
-                         (mcut (sg/manifest-cut-lsn m)))
-                    (cond
-                      ((not (fx= (sg/segheader-kind h) k)) (RecSegmentCorrupt))
-                      ((not (fx= (sg/segheader-cut-lsn h) (sg/segentry-cut-lsn se))) (RecSegmentCorrupt))
-                      ((not (fx= (sg/segheader-owner-id h) (sg/segentry-owner-id se))) (RecSegmentCorrupt))
-                      ((not (fx= (sg/segheader-def-version h) (sg/segentry-def-version se))) (RecSegmentCorrupt))
-                      (is-gen
-                       (if (or (not (fx= (sg/segheader-cut-lsn h) 0)) (not (fx= (sg/segheader-checkpoint-id h) 0)))
-                         (RecSegmentCorrupt)
-                         (match (genesis-payload-decode (sg/segment-payload seg))
-                           ((res/Err e) e)
-                           ((res/Ok gp)
-                            (if (and (fx= (genesisparams-dur-mode gp) (sg/manifest-dur-mode m))
-                                     (fx= (genesisparams-dur-class gp) (sg/manifest-dur-class m))
-                                     (fx= (genesisparams-heap-budget gp) (sg/manifest-heap-budget m)))
-                              nil
-                              (RecSegmentCorrupt))))))
-                      ((not (fx= (parse-seg-ckpt-id nm) (sg/segheader-checkpoint-id h))) (RecSegmentCorrupt))
-                      (is-owned
-                       (cond
-                         ((and (fx= k (sg/SEG-KIND-SEARCH-DEL)) (not (fx= (sg/segheader-cut-lsn h) mcut)))
-                          (RecSegmentCorrupt))
-                         ((fx> (sg/segheader-cut-lsn h) mcut) (RecSegmentCorrupt))
-                         ((not (struct-matches-p (sg/manifest-structs m) (sg/segentry-owner-id se)
-                                                 (sg/segentry-def-version se) (expected-struct-kind k)))
-                          (RecSegmentCorrupt))
-                         (t nil)))
-                      (t (cond
-                           ((not (equal (sg/segheader-schema-fp h) (sg/manifest-schema-fp m))) (RecSegmentCorrupt))
-                           ((not (fx= (sg/segheader-schema-version h) (sg/manifest-schema-version m)))
-                            (RecSegmentCorrupt))
-                           ((not (fx= (sg/segheader-cut-lsn h) mcut)) (RecSegmentCorrupt))
-                           (t nil)))))))))))))
+    (let ((nm (sg/segentry-name se))
+          (ek (sg/segentry-kind se)))
+      (cond
+        ;; parse-seg-ckpt-id below already rejects every non-canonical non-genesis name; genesis must be exact.
+        ((or (fx< ek (sg/SEG-KIND-GENESIS)) (fx> ek (sg/SEG-KIND-VECTOR))
+             (and (fx= ek (sg/SEG-KIND-GENESIS)) (not (equal nm "genesis.adms"))))
+         (RecSegmentCorrupt))
+        (t
+         (let ((b (map-get-or seg-map nm nil)))
+           (if (null b)
+             (RecMissingFile)
+             (let ((n (len b)))
+               (cond
+                 ((or (fx< n (sg/ADMS-MIN-BYTES)) (not (fx= n (sg/segentry-length se)))) (RecSegmentCorrupt))
+                 ((not (fx= (bytes-crc32c b 0 (fx- n (sg/ADMS-TRAILER-BYTES))) (sg/segentry-crc32c se)))
+                  (RecSegmentCorrupt))
+                 (t (match (sg/adms-decode b)
+                      ((res/Err _) (RecSegmentCorrupt))
+                      ((res/Ok seg)
+                       (let* ((h (sg/segment-header seg))
+                              (k ek)
+                              (is-gen (fx= k (sg/SEG-KIND-GENESIS)))
+                              (is-owned (seg-owned-kind-p k))
+                              (mcut (sg/manifest-cut-lsn m)))
+                         (cond
+                           ((not (fx= (sg/segheader-kind h) k)) (RecSegmentCorrupt))
+                           ((not (fx= (sg/segheader-cut-lsn h) (sg/segentry-cut-lsn se))) (RecSegmentCorrupt))
+                           ((not (fx= (sg/segheader-owner-id h) (sg/segentry-owner-id se))) (RecSegmentCorrupt))
+                           ((not (fx= (sg/segheader-def-version h) (sg/segentry-def-version se))) (RecSegmentCorrupt))
+                           (is-gen
+                            (if (or (not (fx= (sg/segheader-cut-lsn h) 0)) (not (fx= (sg/segheader-checkpoint-id h) 0)))
+                              (RecSegmentCorrupt)
+                              (match (genesis-payload-decode (sg/segment-payload seg))
+                                ((res/Err e) e)
+                                ((res/Ok gp)
+                                 (if (and (fx= (genesisparams-dur-mode gp) (sg/manifest-dur-mode m))
+                                          (fx= (genesisparams-dur-class gp) (sg/manifest-dur-class m))
+                                          (fx= (genesisparams-heap-budget gp) (sg/manifest-heap-budget m)))
+                                   nil
+                                   (RecSegmentCorrupt))))))
+                           ((not (fx= (parse-seg-ckpt-id nm) (sg/segheader-checkpoint-id h))) (RecSegmentCorrupt))
+                           (is-owned
+                            (cond
+                              ((and (fx= k (sg/SEG-KIND-SEARCH-DEL)) (not (fx= (sg/segheader-cut-lsn h) mcut)))
+                               (RecSegmentCorrupt))
+                              ((fx> (sg/segheader-cut-lsn h) mcut) (RecSegmentCorrupt))
+                              ((not (struct-matches-p (sg/manifest-structs m) (sg/segentry-owner-id se)
+                                                      (sg/segentry-def-version se) (expected-struct-kind k)))
+                               (RecSegmentCorrupt))
+                              (t nil)))
+                           (t (cond
+                                ((not (equal (sg/segheader-schema-fp h) (sg/manifest-schema-fp m))) (RecSegmentCorrupt))
+                                ((not (fx= (sg/segheader-schema-version h) (sg/manifest-schema-version m)))
+                                 (RecSegmentCorrupt))
+                                ((not (fx= (sg/segheader-cut-lsn h) mcut)) (RecSegmentCorrupt))
+                                (t nil))))))))))))))))
 
   ;; Verify every listed segment in manifest (100% tail-recursive).
   (def- verify-segs-loop ((m sg/Manifest) (segs (list sg/SegEntry)) (seg-map (map str str)) (saw-gen bool))
@@ -448,38 +457,65 @@
       ((lg/LogOverBudget) (RecOverBudget))
       (_ (RecLogCorrupt))))
 
-  ;; Tag and append scanned frames onto rev-acc while verifying strict consecutive LSN ordering above cut
+  ;; Match canonical positive decimal digits of q > 0 against s[4..idx] right-to-left (100% tail-recursive).
+  (def- dec-match-rev ((s str) (idx i64) (q i64)) -> bool
+    (cond
+      ((fx< idx 4) (fx= q 0))
+      ((fx<= q 0) nil)
+      ((not (fx= (char-code-at s idx) (fx+ 48 (fxmod q 10)))) nil)
+      (t (dec-match-rev s (fx- idx 1) (fx/ q 10)))))
+
+  ;; Fast single-pass check that nm equals canonical `log-<seq>.adml` for validated u60 seq >= 1.
+  (def- log-name-matches-p ((seq i64) (nm str)) -> bool
+    (let ((n (len nm)))
+      (and (fx>= n 10)
+           (fx<= n 28)
+           (fx= (bytes-u32-at nm 0) 761753452)
+           (fx= (char-code-at nm (fx- n 5)) 46)
+           (fx= (bytes-u32-at nm (fx- n 4)) 1819108449)
+           (cond
+             ((fx= n 10) (and (fx< seq 10) (fx= (char-code-at nm 4) (fx+ 48 seq))))
+             ((fx= n 11)
+              (let ((d0 (fx- (char-code-at nm 4) 48))
+                    (d1 (fx- (char-code-at nm 5) 48)))
+                (and (fx>= d0 1) (fx<= d0 9) (fx>= d1 0) (fx<= d1 9) (fx= (fx+ (fx* d0 10) d1) seq))))
+             (t (dec-match-rev nm (fx- n 6) seq))))))
+
+  ;; Tag and append 2+ scanned frames onto rev-acc while verifying strict consecutive LSN ordering above cut
   ;; without overflowing at DB-U60-MAX (100% tail-recursive).
-  (def- append-frames-loop ((fs (list lg/Frame)) (lseq i64) (lname str) (prev-lsn i64) (acc (list ReplayedFrame)))
-      -> (res/Result (pair (list ReplayedFrame) i64) RecErr)
+  (def- append-frames-loop ((fs (list lg/Frame)) (lseq i64) (lname str) (prev-lsn i64) (cnt i64)
+                            (acc (list ReplayedFrame))) -> (res/Result (pair (list ReplayedFrame) (pair i64 i64)) RecErr)
     (if (null fs)
-      (res/Ok (cons acc prev-lsn))
+      (res/Ok (cons acc (cons prev-lsn cnt)))
       (let* ((f (car fs)) (lsn (lg/frame-lsn f)))
         (if (or (fx< lsn 1) (not (fx= (fx- lsn 1) prev-lsn)))
           (res/Err (RecLogCorrupt))
-          (append-frames-loop (cdr fs) lseq lname lsn (cons (make-replayedframe lseq lname f) acc))))))
+          (append-frames-loop (cdr fs) lseq lname lsn (fx+ cnt 1) (cons (make-replayedframe lseq lname f) acc))))))
 
-  ;; Replay listed logs in sequence order without u60 addition wraparound (100% tail-recursive).
+  ;; Replay listed logs in sequence order without u60 addition wraparound (100% self-tail-recursive).
   (def- replay-logs-loop ((logs (list sg/LogEntry)) (log-map (map str str)) (cut i64) (frontier i64)
-                          (rem-budget i64) (prev-lsn i64) (rev-frames (list ReplayedFrame))
-                          (rev-closed (list ClosedLog)) (tail-ended bool)) -> (res/Result ReplayResult RecErr)
+                          (active-seq i64) (prev-seq i64) (rem-budget i64) (prev-lsn i64)
+                          (rev-frames (list ReplayedFrame)) (rev-closed (list ClosedLog)) (tail-ended bool))
+      -> (res/Result ReplayResult RecErr)
     (if (null logs)
       (if (fx< prev-lsn frontier)
         (res/Err (RecLogTruncated))
         (res/Ok (make-replayresult (reverse rev-frames) prev-lsn (reverse rev-closed) tail-ended)))
       (let* ((cur (car logs))
-             (nxt (if (null (cdr logs)) nil (car (cdr logs))))
+             (rest (cdr logs))
              (nm (sg/logentry-name cur))
              (sq (sg/logentry-seq cur))
              (fl (sg/logentry-first-lsn cur))
              (re (sg/logentry-replay-end-lsn cur)))
-        (if (not (has log-map nm))
-          (res/Err (RecMissingFile))
-          (let ((bytes (get log-map nm)))
-            (if (not (null nxt))
+        (if (or (fx<= sq prev-seq) (fx< fl 1) (fx< re 0) (not (log-name-matches-p sq nm)))
+          (res/Err (RecInconsistentManifest))
+          (let ((bytes (map-get-or log-map nm nil)))
+            (if (not (null rest))
               ;; Non-last log: required = end = next.first-lsn - 1; recorded end (if > 0) must match exactly!
-              (let ((req-end (fx- (sg/logentry-first-lsn nxt) 1)))
+              (let ((req-end (fx- (sg/logentry-first-lsn (car rest)) 1)))
                 (cond
+                  ((fx>= sq active-seq) (res/Err (RecInconsistentManifest)))
+                  ((null bytes) (res/Err (RecMissingFile)))
                   ((fx< req-end (fx- fl 1)) (res/Err (RecInconsistentManifest)))
                   ((and (fx> re 0) (not (fx= re req-end))) (res/Err (RecInconsistentManifest)))
                   ((and (fx> (fx- fl 1) cut) (not (fx= (fx- fl 1) prev-lsn))) (res/Err (RecInconsistentManifest)))
@@ -488,18 +524,33 @@
                        ((res/Ok sc)
                         (let ((sfs (lg/scan-frames sc))
                               (last-l (lg/scan-last-lsn sc)))
-                          (if (not (fx= last-l req-end))
-                            (res/Err (RecLogTruncated))
-                            (match (append-frames-loop sfs sq nm prev-lsn rev-frames)
-                              ((res/Err e) (res/Err e))
-                              ((res/Ok pr)
-                               (replay-logs-loop (cdr logs) log-map cut frontier (fx- rem-budget (len sfs))
-                                                 (if (fx> (cdr pr) prev-lsn) (cdr pr) prev-lsn)
-                                                 (car pr) (cons (make-closedlog cur last-l) rev-closed)
-                                                 (or tail-ended (lg/scan-tail-ended sc))))))))))))
+                          (cond
+                            ((not (fx= last-l req-end)) (res/Err (RecLogTruncated)))
+                            ((null sfs)
+                             (replay-logs-loop rest log-map cut frontier active-seq sq rem-budget prev-lsn rev-frames
+                                               (cons (make-closedlog cur last-l) rev-closed)
+                                               (or tail-ended (lg/scan-tail-ended sc))))
+                            ((null (cdr sfs))
+                             (let* ((f0 (car sfs)) (lsn0 (lg/frame-lsn f0)))
+                               (if (or (fx< lsn0 1) (not (fx= (fx- lsn0 1) prev-lsn)))
+                                 (res/Err (RecLogCorrupt))
+                                 (replay-logs-loop rest log-map cut frontier active-seq sq (fx- rem-budget 1) lsn0
+                                                   (cons (make-replayedframe sq nm f0) rev-frames)
+                                                   (cons (make-closedlog cur last-l) rev-closed)
+                                                   (or tail-ended (lg/scan-tail-ended sc))))))
+                            (t (match (append-frames-loop sfs sq nm prev-lsn 0 rev-frames)
+                                 ((res/Err e) (res/Err e))
+                                 ((res/Ok pr)
+                                  (let ((st (cdr pr)))
+                                    (replay-logs-loop rest log-map cut frontier active-seq sq
+                                                      (fx- rem-budget (cdr st)) (car st) (car pr)
+                                                      (cons (make-closedlog cur last-l) rev-closed)
+                                                      (or tail-ended (lg/scan-tail-ended sc))))))))))))))
               ;; Last (active) log: replay-end-lsn MUST be 0 (segment.aln check-logs); required = frontier if > cut.
               (let ((req-l (if (fx> frontier cut) frontier 0)))
                 (cond
+                  ((not (fx= sq active-seq)) (res/Err (RecInconsistentManifest)))
+                  ((null bytes) (res/Err (RecMissingFile)))
                   ((not (fx= re 0)) (res/Err (RecInconsistentManifest)))
                   ((and (fx> (fx- fl 1) cut) (not (fx= (fx- fl 1) prev-lsn))) (res/Err (RecInconsistentManifest)))
                   (t (match (lg/adml-scan bytes sq (sg/logentry-salt cur) fl cut req-l -1 nil rem-budget)
@@ -507,25 +558,41 @@
                        ((res/Ok sc)
                         (let ((sfs (lg/scan-frames sc))
                               (last-l (lg/scan-last-lsn sc)))
-                          (match (append-frames-loop sfs sq nm prev-lsn rev-frames)
-                            ((res/Err e) (res/Err e))
-                            ((res/Ok pr)
-                             (let ((fin (if (fx> (cdr pr) prev-lsn) (cdr pr) prev-lsn)))
-                               (replay-logs-loop nil log-map cut frontier (fx- rem-budget (len sfs))
-                                                 fin (car pr) (cons (make-closedlog cur last-l) rev-closed)
-                                                 (or tail-ended (lg/scan-tail-ended sc))))))))))))))))))
+                          (cond
+                            ((null sfs)
+                             (replay-logs-loop nil log-map cut frontier active-seq sq rem-budget prev-lsn rev-frames
+                                               (cons (make-closedlog cur last-l) rev-closed)
+                                               (or tail-ended (lg/scan-tail-ended sc))))
+                            ((null (cdr sfs))
+                             (let* ((f0 (car sfs)) (lsn0 (lg/frame-lsn f0)))
+                               (if (or (fx< lsn0 1) (not (fx= (fx- lsn0 1) prev-lsn)))
+                                 (res/Err (RecLogCorrupt))
+                                 (replay-logs-loop nil log-map cut frontier active-seq sq (fx- rem-budget 1) lsn0
+                                                   (cons (make-replayedframe sq nm f0) rev-frames)
+                                                   (cons (make-closedlog cur last-l) rev-closed)
+                                                   (or tail-ended (lg/scan-tail-ended sc))))))
+                            (t (match (append-frames-loop sfs sq nm prev-lsn 0 rev-frames)
+                                 ((res/Err e) (res/Err e))
+                                 ((res/Ok pr)
+                                  (let ((st (cdr pr)))
+                                    (replay-logs-loop nil log-map cut frontier active-seq sq
+                                                      (fx- rem-budget (cdr st)) (car st) (car pr)
+                                                      (cons (make-closedlog cur last-l) rev-closed)
+                                                      (or tail-ended (lg/scan-tail-ended sc))))))))))))))))))))
 
-  ;; Replay all listed logs of manifest in sequence order (section 6.7): enforces first-lsn - 1 <= cut (overflow-
-  ;; safe at DB-U60-MAX), contiguous LSN chains across logs, reaching durable-frontier, and max-frames budget.
+  ;; Replay all listed logs of manifest in sequence order (section 6.7): enforces u60 bounds, strictly ascending
+  ;; sequence numbers, canonical log filenames, first-lsn - 1 <= cut (overflow-safe at DB-U60-MAX), contiguous LSN
+  ;; chains across logs, reaching durable-frontier, and max-frames budget.
   (def replay-log-chain ((m sg/Manifest) (log-map (map str str)) (max-frames i64)) -> (res/Result ReplayResult RecErr)
     (let ((logs (sg/manifest-logs m))
           (cut (sg/manifest-cut-lsn m))
-          (fr (sg/manifest-durable-frontier m)))
+          (fr (sg/manifest-durable-frontier m))
+          (aseq (sg/manifest-active-log-seq m)))
       (cond
         ((or (fx< max-frames 0) (null logs)) (res/Err (RecBadArg)))
         ((fx< fr cut) (res/Err (RecInconsistentManifest)))
         ((fx> (fx- (sg/logentry-first-lsn (car logs)) 1) cut) (res/Err (RecInconsistentManifest)))
-        (t (replay-logs-loop logs log-map cut fr max-frames cut nil nil nil)))))
+        (t (replay-logs-loop logs log-map cut fr aseq 0 max-frames cut nil nil nil)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Open-End Fresh Log & Bumped Manifest Builder (section 6.8 steps 2-4)
