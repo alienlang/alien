@@ -2556,10 +2556,11 @@
 ;; passes only when the runner exits 0 and its last nonempty stdout line is exactly MEDIA_TESTS_OK (its terminal
 ;; success record); anything else, a whole-suite skip included, is a failure.
 (def run-media ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
-  (let* ((res (sh/exec-in-dir repo-dir nil
-                              (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib" "tests/media/run_media_tests.aln" "--fast"
-                                    (sh/path-join tmp-dir "media") alien)
-                              ""))
+  (let* ((wopt (equal (or (sh/getenv "MEDIA_WASM_OPT") "") "1"))
+         (argv (append (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib" "tests/media/run_media_tests.aln" "--fast")
+                       (append (if wopt nil (list "--require-wasm-rt"))
+                               (list (sh/path-join tmp-dir "media") alien))))
+         (res (sh/exec-in-dir repo-dir nil argv ""))
          (out (at res 1))
          (lines (s/split-lines (s/rstrip-nl out)))
          (last (if (null lines) "" (s/trim (nth (fx- (length lines) 1) lines)))))

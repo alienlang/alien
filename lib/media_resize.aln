@@ -71,11 +71,13 @@
   (def- band-y0 ((b i64) (dst-h i64) (bands i64)) -> i64
     (fx/ (fx* b dst-h) bands))
 
-  ;; Walks bands 0..bands-1 debiting 8 work units per band and tracking max/total source height.
-  (def- walk-bands ((mode ResizeMode) (src-h i64) (dst-h i64) (bands i64)
-                    (b i64) (max-sh i64) (tot-sh i64) (rem i64)) -> (res/Result (vec i64) str)
+  ;; Allocation-free band walk debiting 8 work units per band and tail-calling finalize on completion.
+  (def- walk-bands-admit ((src-w i64) (src-h i64) (dst-w i64) (dst-h i64) (ch i64) (nbytes i64)
+                          (mode ResizeMode) (bands i64) (par? bool) (tx i64) (ty i64) (nx-taps i64) (ny-taps i64)
+                          (plim mf/PipelineLimits) (b i64) (max-sh i64) (tot-sh i64) (rem i64)) -> (res/Result ResizeBudget str)
     (cond
-      ((fx>= b bands) (res/Ok (vec max-sh tot-sh rem)))
+      ((fx>= b bands)
+       (finalize-resize-admit dst-w dst-h ch nbytes bands par? tx ty nx-taps ny-taps max-sh tot-sh rem plim))
       ((fx< rem 8) (res/Err "media: work limit exceeded during admission"))
       (t
        (let* ((y0 (band-y0 b dst-h bands))
@@ -84,9 +86,64 @@
               (sy1 (resize-band-sy1 mode src-h dst-h y1))
               (sh (fx- sy1 sy0))
               (nmax (if (fx> sh max-sh) sh max-sh)))
-         (walk-bands mode src-h dst-h bands (fx+ b 1) nmax (fx+ tot-sh sh) (fx- rem 8))))))
+         (walk-bands-admit src-w src-h dst-w dst-h ch nbytes mode bands par? tx ty nx-taps ny-taps
+                           plim (fx+ b 1) nmax (fx+ tot-sh sh) (fx- rem 8))))))
 
-  ;; Computes exact conservative ResizeBudget for serial, banded, or stock-parallel execution.
+  ;; Finalizes ResizeBudget with zero intermediate allocation on rejection.
+  (def- finalize-resize-admit ((dst-w i64) (dst-h i64) (ch i64) (nbytes i64) (bands i64) (par? bool)
+                               (tx i64) (ty i64) (nx-taps i64) (ny-taps i64)
+                               (max-sh i64) (tot-sh i64) (rem-after i64)
+                               (plim mf/PipelineLimits)) -> (res/Result ResizeBudget str)
+    (let* ((h-elems (mf/sat-bytes-mul (mf/sat-bytes-mul max-sh dst-w) ch))
+           (h-bytes (mf/sat-bytes-mul 4 h-elems)))
+      (if (fx> h-bytes 268435456)
+        (res/Err "media: resize intermediate exceeds 256 MiB single-vector limit")
+        (let* ((b-taps (mf/sat-bytes-add
+                         (mf/sat-bytes-add (mf/sat-bytes-mul 2 (mf/cap-align (fx* 8 nx-taps)))
+                                           (mf/sat-bytes-mul 2 (mf/cap-align (fx* 8 ny-taps))))
+                         (mf/sat-bytes-add (mf/sat-bytes-mul 2 (mf/cap-align (fx* 8 (fx+ dst-w 1))))
+                                           (mf/sat-bytes-mul 2 (mf/cap-align (fx* 8 (fx+ dst-h 1)))))))
+               (b-band-h (mf/cap-align h-bytes))
+               (max-dh (fx/ (fx+ dst-h (fx- bands 1)) bands))
+               (band-out-raw (mf/sat-bytes-mul (mf/sat-bytes-mul max-dh dst-w) ch))
+               (b-band-out (mf/cap-align band-out-raw))
+               (b-band-meta (mf/sat-bytes-add (mf/cap-align (fx* 8 bands)) (mf/sat-bytes-mul 224 bands)))
+               (b-final (mf/sat-bytes-add (mf/cap-align nbytes) (mf/media-frame-meta-bytes)))
+               (wb (cond
+                     (par?
+                      (mf/sat-bytes-add b-taps
+                        (mf/sat-bytes-add
+                          (mf/sat-bytes-mul bands
+                            (mf/sat-bytes-add b-band-h
+                              (mf/sat-bytes-add (mf/sat-bytes-mul 2 b-band-out) 4194304)))
+                          (mf/sat-bytes-add b-band-meta b-final))))
+                     ((fx> bands 1)
+                      (mf/sat-bytes-add b-taps
+                        (mf/sat-bytes-add b-band-h
+                          (mf/sat-bytes-add (mf/sat-bytes-mul bands b-band-out)
+                                            (mf/sat-bytes-add b-band-meta b-final)))))
+                     (t (mf/sat-bytes-add b-taps (mf/sat-bytes-add b-band-h b-final)))))
+               (w-taps (mf/sat-work-add nx-taps ny-taps))
+               (w-hpass (mf/sat-work-mul (mf/sat-work-mul tot-sh dst-w) tx))
+               (w-vpass (mf/sat-work-mul (mf/sat-work-mul dst-h dst-w) ty))
+               (w-kern (mf/sat-work-mul ch (mf/sat-work-add w-hpass w-vpass)))
+               (w-asm (if (fx> bands 1) (mf/sat-work-add (fx* 64 bands) nbytes) 0))
+               (w-pxf (if par? (mf/sat-work-add (fx* 64 bands) (mf/sat-work-mul 2 nbytes)) 0))
+               (wk (mf/sat-work-add
+                     (mf/sat-work-add 64 (fx* 8 bands))
+                     (mf/sat-work-add w-taps
+                       (mf/sat-work-add w-kern (mf/sat-work-add w-asm w-pxf))))))
+          (cond
+            ((and par? (fx>= b-band-out 1048576))
+             (res/Err "media: parallel band output exceeds 1 MiB transfer cap; use serial media_pipeline"))
+            ((fx> wb (mf/pipelinelimits-max-working-bytes plim))
+             (res/Err "media: resize working bytes exceed limit"))
+            ((fx> wk (mf/pipelinelimits-max-work plim))
+             (res/Err "media: resize work exceeds limit"))
+            (t (res/Ok (make-ResizeBudget b-taps b-band-h b-band-out b-band-meta b-final
+                                          wb wk max-sh tot-sh rem-after))))))))
+
+  ;; Computes exact conservative ResizeBudget for serial, banded, or stock-parallel execution (zero preflight alloc).
   (def resize-admit ((src-w i64) (src-h i64) (dst-w i64) (dst-h i64) (ch i64)
                      (mode ResizeMode) (bands i64) (par? bool)
                      (flim mf/FrameLimits) (plim mf/PipelineLimits) (rem-work i64)) -> (res/Result ResizeBudget str)
@@ -98,8 +155,12 @@
          (res/Err "media: invalid resize source dimensions"))
         ((fx< nbytes 0) (res/Err "media: resize destination exceeds frame limits"))
         ((fx> nbytes 268435456) (res/Err "media: resize output exceeds 256 MiB single-vector limit"))
+        ((and par? (or (fx< bands 1) (fx> bands 126) (fx> bands dst-h)))
+         (res/Err "media: invalid parallel band count"))
         ((or (fx< bands 1) (fx> bands dst-h)) (res/Err "media: invalid resize band count"))
-        ((and par? (fx> bands 126)) (res/Err "media: invalid parallel band count"))
+        ((fx> (mf/sat-bytes-add (mf/cap-align nbytes) (mf/media-frame-meta-bytes))
+              (mf/pipelinelimits-max-working-bytes plim))
+         (res/Err "media: resize working bytes exceed limit"))
         (t
          (let* ((tx (axis-taps mode src-w dst-w))
                 (ty (axis-taps mode src-h dst-h))
@@ -107,55 +168,8 @@
                 (ny-taps (fx* dst-h ty)))
            (if (or (fx> nx-taps 33554432) (fx> ny-taps 33554432))
              (res/Err "media: resize tap table exceeds representation limit")
-             (match (walk-bands mode src-h dst-h bands 0 0 0 rem-work)
-               ((res/Err e) (res/Err e))
-               ((res/Ok bstats)
-                (let* ((max-sh (at bstats 0))
-                       (tot-sh (at bstats 1))
-                       (rem-after (at bstats 2))
-                       (h-elems (mf/sat-bytes-mul (mf/sat-bytes-mul max-sh dst-w) ch))
-                       (h-bytes (mf/sat-bytes-mul 4 h-elems)))
-                  (if (fx> h-bytes 268435456)
-                    (res/Err "media: resize intermediate exceeds 256 MiB single-vector limit")
-                    (let* ((b-taps (mf/sat-bytes-add
-                                     (mf/sat-bytes-add (mf/sat-bytes-mul 2 (mf/cap-align (fx* 8 nx-taps)))
-                                                       (mf/sat-bytes-mul 2 (mf/cap-align (fx* 8 ny-taps))))
-                                     (mf/sat-bytes-add (mf/sat-bytes-mul 2 (mf/cap-align (fx* 8 (fx+ dst-w 1))))
-                                                       (mf/sat-bytes-mul 2 (mf/cap-align (fx* 8 (fx+ dst-h 1)))))))
-                           (b-band-h (mf/cap-align h-bytes))
-                           (max-dh (fx/ (fx+ dst-h (fx- bands 1)) bands))
-                           (band-out-raw (mf/sat-bytes-mul (mf/sat-bytes-mul max-dh dst-w) ch))
-                           (b-band-out (mf/cap-align band-out-raw))
-                           (b-band-meta (mf/sat-bytes-add (mf/cap-align (fx* 8 bands)) (mf/sat-bytes-mul 224 bands)))
-                           (b-final (mf/sat-bytes-add (mf/cap-align nbytes) (mf/media-frame-meta-bytes)))
-                           (wb (cond
-                                 (par?
-                                  (mf/sat-bytes-add b-taps
-                                    (mf/sat-bytes-add
-                                      (mf/sat-bytes-mul bands
-                                        (mf/sat-bytes-add b-band-h
-                                          (mf/sat-bytes-add (mf/sat-bytes-mul 2 b-band-out) 4194304)))
-                                      (mf/sat-bytes-add b-band-meta b-final))))
-                                 ((fx> bands 1)
-                                  (mf/sat-bytes-add b-taps
-                                    (mf/sat-bytes-add b-band-h
-                                      (mf/sat-bytes-add (mf/sat-bytes-mul bands b-band-out)
-                                                        (mf/sat-bytes-add b-band-meta b-final)))))
-                                 (t (mf/sat-bytes-add b-taps (mf/sat-bytes-add b-band-h b-final)))))
-                           (w-taps (mf/sat-work-add nx-taps ny-taps))
-                           (w-hpass (mf/sat-work-mul (mf/sat-work-mul tot-sh dst-w) tx))
-                           (w-vpass (mf/sat-work-mul (mf/sat-work-mul dst-h dst-w) ty))
-                           (w-kern (mf/sat-work-mul ch (mf/sat-work-add w-hpass w-vpass)))
-                           (w-asm (if (fx> bands 1) (mf/sat-work-add (fx* 64 bands) nbytes) 0))
-                           (w-pxf (if par? (mf/sat-work-add (fx* 64 bands) (mf/sat-work-mul 2 nbytes)) 0))
-                           (wk (mf/sat-work-add
-                                 (mf/sat-work-add 64 (fx* 8 bands))
-                                 (mf/sat-work-add w-taps
-                                   (mf/sat-work-add w-kern (mf/sat-work-add w-asm w-pxf))))))
-                      (if (and par? (fx>= b-band-out 1048576))
-                        (res/Err "media: parallel band output exceeds 1 MiB transfer cap; use serial media_pipeline")
-                        (res/Ok (make-ResizeBudget b-taps b-band-h b-band-out b-band-meta b-final
-                                                   wb wk max-sh tot-sh rem-after))))))))))))))
+             (walk-bands-admit src-w src-h dst-w dst-h ch nbytes mode bands par? tx ty nx-taps ny-taps
+                               plim 0 0 0 rem-work)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Tap table builders (delegating directly to Lean-proved P5 media_geom roots)
@@ -376,17 +390,22 @@
                                 ks ke (resizeplan-src-h plan) dst drow 0))))))
         (v-pass-rows! plan hbuf sy0 y0 (fx+ y 1) y1 d1 dst-off dst-stride))))
 
-  ;; Resizes band source rows [sy0, sy1) (starting at src-off) into output band [y0, y1) at dst-off (totality-guarded).
+  ;; Resizes band source rows [sy0, sy1) (starting at src-off) into output band [y0, y1) at dst-off (totality-guarded,
+  ;; including full vertical tap-span coverage verification so mismatched bands never trap).
   (def resize-band-into! ((plan ResizePlan) (src u8-vec) (src-off i64) (src-stride i64)
                           (sy0 i64) (sy1 i64) (y0 i64) (y1 i64)
                           (dst !u8-vec) (dst-off i64) (dst-stride i64)) -> !u8-vec
     (let* ((nrows (fx- sy1 sy0))
            (orows (fx- y1 y0))
            (ch (resizeplan-ch plan))
+           (src-h (resizeplan-src-h plan))
+           (dst-h (resizeplan-dst-h plan))
            (srow-span (fx* (resizeplan-src-w plan) ch))
            (row-elems (fx* (resizeplan-dst-w plan) ch)))
-      (if (or (fx< sy0 0) (fx<= nrows 0) (fx> sy1 (resizeplan-src-h plan))
-              (fx< y0 0) (fx<= orows 0) (fx> y1 (resizeplan-dst-h plan))
+      (if (or (fx< sy0 0) (fx<= nrows 0) (fx> sy1 src-h)
+              (fx< y0 0) (fx<= orows 0) (fx> y1 dst-h)
+              (fx> sy0 (resize-band-sy0 (resizeplan-mode plan) src-h dst-h y0))
+              (fx< sy1 (resize-band-sy1 (resizeplan-mode plan) src-h dst-h y1))
               (fx> (mf/sat-bytes-mul 4 (mf/sat-bytes-mul nrows row-elems)) 268435456)
               (not (mg/plane-in-bounds? (u8-vec-len src) src-off nrows src-stride srow-span 8589934592))
               (not (mg/plane-in-bounds? (u8-vec-len dst) dst-off orows dst-stride row-elems 8589934592)))

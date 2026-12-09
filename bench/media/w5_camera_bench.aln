@@ -117,6 +117,9 @@
              (ts (or (sh/which "taskset") ""))
              (pin1? (affinity-ok? ts cpu))
              (pin4? (affinity-ok? ts "0-3"))
+             (_ (if (and pin1? pin4?)
+                  nil
+                  (error (cat "w5_camera_bench: verified taskset affinity required for both 1-core (" cpu ") and 4-core (0-3)"))))
              (_ (sh/mkdir-p scratch))
              (nv21-p (sh/path-join scratch "photo_1080p.nv21"))
              (rgba-p (sh/path-join scratch "photo_1080p.rgba"))

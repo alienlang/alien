@@ -135,6 +135,9 @@
             ((and par? (or (fx< bands 1) (fx> bands 126) (fx> bands dst-h)))
              (res/Err "media: invalid parallel band count"))
             ((or (fx< bands 1) (fx> bands dst-h)) (res/Err "media: invalid pipeline band count"))
+            ((fx> (mf/sat-bytes-add (mf/cap-align out-bytes) (mf/media-frame-meta-bytes))
+                  (mf/pipelinelimits-max-working-bytes plim))
+             (res/Err "media: pipeline working bytes exceed limit"))
             (t
              (match (mfilt/filter-preflight (pipespec-stages spec) (mf/pipelinelimits-max-work plim))
                ((res/Err e) (res/Err e))
@@ -250,12 +253,14 @@
             ((fx> wk (mf/pipelinelimits-max-work plim))
              (res/Err "media: pipeline work exceeds limit"))
             (t
-             (let ((rp (match rmode-opt
-                         ((res/None) (res/None))
-                         ((res/Some rmode)
-                          (res/Some (mres/resize-build-plan src-w src-h dst-w dst-h pipe-ch rmode)))))
-                   (fp (mfilt/filter-build-plan (pipespec-stages spec))))
-               (res/Ok (make-PipePlan src spec dst-w dst-h pipe-ch out-fmt bands wb wk rp fp)))))))))
+             (match (mfilt/filter-build-plan (pipespec-stages spec))
+               ((res/Err e) (res/Err e))
+               ((res/Ok fp)
+                (let ((rp (match rmode-opt
+                            ((res/None) (res/None))
+                            ((res/Some rmode)
+                             (res/Some (mres/resize-build-plan src-w src-h dst-w dst-h pipe-ch rmode))))))
+                  (res/Ok (make-PipePlan src spec dst-w dst-h pipe-ch out-fmt bands wb wk rp fp)))))))))))
 
   ;; Applies optional LUT and filter stages in place over rows [gy0, gy0 + rows).
   (def- grade-buf! ((lut-opt (res/Option mlut/Lut3D)) (fplan mfilt/FilterPlan)
