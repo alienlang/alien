@@ -1,0 +1,1432 @@
+#!/usr/bin/env alien-run
+;;; tests/run_alienhal_drivers_test.aln -- HW-HAL Ring-3 Drivers Suite (xHCI, HID, inputd, Sensor)
+;;;
+;;; Model-first pure test suite for track ahal-6 (docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 5.6, 7.3,
+;;; 7.5, 11 item 6, 13.1 and Appendix B.4). Organized into self-contained run-usb-sensor-tests
+;;; sections so the companion NVMe track merges cleanly alongside this suite.
+
+(import result :as res)
+(import os_dev_access :as acc)
+(import os_hal_types :as ht)
+(import os_hal_core :as hc)
+(import os_hal_xhci :as xhci)
+(import os_hal_hid :as hid)
+(import os_hal_inputd :as inpd)
+(import os_hal_sensor :as sens)
+
+;; ---------------------------------------------------------------------------
+;; Harness helpers
+;; ---------------------------------------------------------------------------
+
+;; One named assertion pair.
+(def- ck ((name str) (okp bool)) -> (pair str bool)
+  (cons name okp))
+
+;; Count failing assertions in cs, printing each failure to stderr.
+(def- tally ((sect str) (cs (list (pair str bool))) (fails i64)) -> i64 !io
+  (cond ((null cs) fails)
+        ((cdr (car cs)) (tally sect (cdr cs) fails))
+        (t (progn (print-err (cat "[FAIL] " sect ": " (car (car cs))))
+                  (tally sect (cdr cs) (fx+ fails 1))))))
+
+;; Run one section, print its summary line, and return (checks fails).
+(def- run-section ((name str) (cs (list (pair str bool)))) -> (vec i64) !io
+  (let ((f (tally name cs 0)))
+    (print (cat (if (fx= f 0) "[OK] " "[FAIL] ") name ": " (str (length cs)) " checks, " (str f) " failed"))
+    (vec (length cs) f)))
+
+;; Build a binary string from a list of byte values 0..255.
+(def- bytes-of ((bs (list i64))) -> str
+  (bytes-of-loop bs (strbuf-new (length bs))))
+
+;; Tail-recursive helper for bytes-of.
+(def- bytes-of-loop ((bs (list i64)) (sb !strbuf)) -> str
+  (if (null bs) (strbuf-to-str sb) (bytes-of-loop (cdr bs) (strbuf-push-byte! sb (car bs)))))
+
+;; True iff a write-op trace publishes TRB 0's cycle bit (kind 3) strictly after every write-trb (kind 1)
+;; and immediately after a release fence (kind 2).
+(def- trace-publishes-first-last-p ((ops (list xhci/XhciWriteOp)) (seen-pub bool) (prev-kind i64)) -> bool
+  (cond ((null ops) seen-pub)
+        (t (let ((k (xhci/xhciwriteop-kind (car ops))))
+             (cond ((and seen-pub (fx= k 1)) nil)
+                   ((fx= k 3)
+                    (if (and (not seen-pub) (fx= prev-kind 2))
+                      (trace-publishes-first-last-p (cdr ops) t k)
+                      nil))
+                   (t (trace-publishes-first-last-p (cdr ops) seen-pub k)))))))
+
+;; True iff ops contains a DMA window-1 write to exact offset target-off.
+(def- has-dma-write-at ((ops (list ht/BusOp)) (target-off i64)) -> bool
+  (cond ((null ops) nil)
+        (t (match (car ops)
+             ((ht/MmioWr w off _ _ _) (if (and (fx= w 1) (fx= off target-off)) t (has-dma-write-at (cdr ops) target-off)))
+             (_ (has-dma-write-at (cdr ops) target-off))))))
+
+;; True iff ops contains a WaitEvent(WAIT-POLL, _).
+(def- has-wait-poll ((ops (list ht/BusOp))) -> bool
+  (cond ((null ops) nil)
+        (t (match (car ops)
+             ((ht/WaitEvent k _) (if (fx= k (ht/WAIT-POLL)) t (has-wait-poll (cdr ops))))
+             (_ (has-wait-poll (cdr ops)))))))
+
+;; True iff ops contains an MMIO window-0 write to target-off with low word target-lo.
+(def- has-mmio-write-val ((ops (list ht/BusOp)) (target-off i64) (target-lo i64)) -> bool
+  (cond ((null ops) nil)
+        (t (match (car ops)
+             ((ht/MmioWr w off _ lo _)
+              (if (and (fx= w 0) (fx= off target-off) (fx= lo target-lo)) t (has-mmio-write-val (cdr ops) target-off target-lo)))
+             (_ (has-mmio-write-val (cdr ops) target-off target-lo))))))
+
+;; Return 0-based index of first matching MmioWr(win, off, width, lo, hi) in ops, or -1 if absent.
+(def- find-wr-idx ((ops (list ht/BusOp)) (win i64) (off i64) (wd i64) (lo i64) (hi i64) (idx i64)) -> i64
+  (cond ((null ops) -1)
+        (t (match (car ops)
+             ((ht/MmioWr w o ww l h)
+              (if (and (fx= w win) (fx= o off) (fx= ww wd) (fx= l lo) (fx= h hi)) idx
+                (find-wr-idx (cdr ops) win off wd lo hi (fx+ idx 1))))
+             (_ (find-wr-idx (cdr ops) win off wd lo hi (fx+ idx 1)))))))
+
+;; Return 0-based index of first matching DmaSync(iova, nbytes, dir) in ops, or -1 if absent.
+(def- find-sync-idx ((ops (list ht/BusOp)) (iova i64) (nbytes i64) (dir i64) (idx i64)) -> i64
+  (cond ((null ops) -1)
+        (t (match (car ops)
+             ((ht/DmaSync a l d)
+              (if (and (fx= a iova) (fx= l nbytes) (fx= d dir)) idx
+                (find-sync-idx (cdr ops) iova nbytes dir (fx+ idx 1))))
+             (_ (find-sync-idx (cdr ops) iova nbytes dir (fx+ idx 1)))))))
+
+;; Return 0-based index of first matching Fence(kind) in ops at or after min-idx, or -1 if absent.
+(def- find-fence-idx ((ops (list ht/BusOp)) (kind i64) (idx i64) (min-idx i64)) -> i64
+  (cond ((null ops) -1)
+        (t (match (car ops)
+             ((ht/Fence k)
+              (if (and (fx>= idx min-idx) (fx= k kind)) idx
+                (find-fence-idx (cdr ops) kind (fx+ idx 1) min-idx)))
+             (_ (find-fence-idx (cdr ops) kind (fx+ idx 1) min-idx))))))
+
+;; Poll an event ring n times (n >= 1), stopping early if any poll returns no event.
+(def- poll-evring-n ((er xhci/XhciEventRing) (n i64)) -> xhci/XhciEvPollRes
+  (let ((r (xhci/xhci-evring-poll er)))
+    (if (or (fx<= n 1) (not (xhci/xhcievpollres-has-ev r))) r
+      (poll-evring-n (xhci/xhcievpollres-ring r) (fx- n 1)))))
+
+;; Repeat feeding EvRead(tg, val, 0) up to n times until transducer finishes.
+(def- poll-n ((st ht/DrvState) (tg i64) (val i64) (n i64)) -> ht/DrvStep
+  (let ((step (xhci/xhci-init-step st (ht/EvRead tg val 0))))
+    (if (or (ht/drvstep-done step) (fx<= n 1)) step
+      (poll-n (ht/drvstep-state step) tg val (fx- n 1)))))
+
+;; ---------------------------------------------------------------------------
+;; 1. xHCI bring-up, rings, 2-segment event wrap, enumeration, rollback & recovery
+;; ---------------------------------------------------------------------------
+
+;; Exercise xHCI bring-up transducer: xECP walk, bounded polls, scratchpad DCBAA[0], PAGESIZE, HCH==0 poll.
+(def- test-xhci-bringup () -> (list (pair str bool))
+  (let* ((s0 (xhci/xhci-init-begin 4096 2048 8192 64 12288 64 16384 64 32768 64 160 20480 (list 24576 28672) 4096 65536))
+         (st1 (xhci/xhci-init-step s0 (ht/EvStart)))
+         (st2 (xhci/xhci-init-step (ht/drvstep-state st1) (ht/EvRead 1 32 0)))
+         (st3 (xhci/xhci-init-step (ht/drvstep-state st2) (ht/EvRead 2 16 0)))
+         ;; HCSPARAMS2: Lo=2 (bits 31:27) -> 2 scratchpad buffers, ERSTMax=1 (bits 7:4) -> 2 ERST entries
+         (st3b (xhci/xhci-init-step (ht/drvstep-state st3) (ht/EvRead 12 (fxor (fxshl 2 27) (fxshl 1 4)) 0)))
+         ;; HCCPARAMS1: CSZ=1 (64 B, bit 2) + xECP=0x10 (offset 64)
+         (st4 (xhci/xhci-init-step (ht/drvstep-state st3b) (ht/EvRead 3 (fxor 4 (fxshl 16 16)) 0)))
+         (st5 (xhci/xhci-init-step (ht/drvstep-state st4) (ht/EvRead 4 512 0)))
+         ;; First xECP entry is cap-id=2 (Supported Protocol), next=4 dwords (+16 B) -> walks to USBLEGSUP!
+         (st5b (xhci/xhci-init-step (ht/drvstep-state st5) (ht/EvRead 5 (fxor 2 (fxshl 4 8)) 0)))
+         (st6 (xhci/xhci-init-step (ht/drvstep-state st5b) (ht/EvRead 5 (fxor 1 65536) 0)))
+         ;; Bounded poll timeout when BIOS-owned stays set forever
+         (bios-to (poll-n (ht/drvstep-state st6) 6 (fxor 1 (fxor 65536 16777216)) 12))
+         ;; Cyclic xECP chain (> 64 hops) fails closed with ERR_DEV_FAULT
+         (xecp-loop (poll-n (ht/drvstep-state st5) 5 (fxor 2 (fxshl 1 8)) 70))
+         ;; Poll BIOS-owned once (emits WaitEvent), then clear -> disables SMI + halts
+         (st6b (xhci/xhci-init-step (ht/drvstep-state st6) (ht/EvRead 6 (fxor 1 (fxor 65536 16777216)) 0)))
+         (st7 (xhci/xhci-init-step (ht/drvstep-state st6b) (ht/EvRead 6 (fxor 1 16777216) 0)))
+         ;; Bounded HCH==1 halt timeout when controller never halts
+         (halt-to (poll-n (ht/drvstep-state st7) 7 0 10))
+         (st8 (xhci/xhci-init-step (ht/drvstep-state st7) (ht/EvRead 7 1 0)))
+         ;; Bounded HCRST==0 timeout, then clear -> CNR==0 poll
+         (rst-to (poll-n (ht/drvstep-state st8) 8 2 12))
+         (st9 (xhci/xhci-init-step (ht/drvstep-state st8) (ht/EvRead 8 0 0)))
+         (st10 (xhci/xhci-init-step (ht/drvstep-state st9) (ht/EvRead 11 0 0)))
+         ;; Non-4KiB PAGESIZE rejected cleanly with ERR_NOSYS
+         (bad-pg (xhci/xhci-init-step (ht/drvstep-state st10) (ht/EvRead 9 2 0)))
+         ;; Missing scratchpad array when count > 0 rejected cleanly with ERR_ARG
+         (s-nosp (ht/make-drvstate 5 (vec 4096 8192 12288 16384 160 32 512 80 16 64 2 0 4096 65536 0 0 2048 64 64 64 32768 64 2) ""))
+         (bad-sp (xhci/xhci-init-step s-nosp (ht/EvRead 9 1 0)))
+         ;; Valid 4KiB PAGESIZE + scratchpads -> emits scratchpad DMA writes + DCBAA[0] + RS=1
+         (st11 (xhci/xhci-init-step (ht/drvstep-state st10) (ht/EvRead 9 1 0)))
+         ;; After RS=1, HCH=1 on first USBSTS read polls (not spurious fault), HCH=0 on second succeeds!
+         (st11b (xhci/xhci-init-step (ht/drvstep-state st11) (ht/EvRead 10 1 0)))
+         (st12 (xhci/xhci-init-step (ht/drvstep-state st11b) (ht/EvRead 10 0 0)))
+         (sp-cnt (xhci/xhci-scratchpad-count (fxor (fxshl 1 21) (fxshl 3 27)))))
+    (list
+      (ck "xhci-reg-table-frozen" (fx>= (length (xhci/xhci-reg-table)) 20))
+      (ck "xhci-bringup-ops-valid" (and (ht/bus-ops-valid-p (ht/drvstep-ops st1))
+                                        (ht/bus-ops-valid-p (ht/drvstep-ops st6))
+                                        (ht/bus-ops-valid-p (ht/drvstep-ops st11))))
+      (ck "xhci-xecp-walk-finds-legsup-and-bounds-cycles"
+          (and (not (ht/drvstep-done st5b)) (has-wait-poll (ht/drvstep-ops st6))
+               (ht/drvstep-done xecp-loop) (equal (ht/dev-outcome-token (ht/drvstep-out xecp-loop)) "ERR_DEV_FAULT")))
+      (ck "xhci-bounded-polls-timeout-cleanly"
+          (and (has-wait-poll (ht/drvstep-ops st6b))
+               (ht/drvstep-done bios-to) (equal (ht/dev-outcome-token (ht/drvstep-out bios-to)) "ERR_DEV_TIMEOUT")
+               (ht/drvstep-done halt-to) (equal (ht/dev-outcome-token (ht/drvstep-out halt-to)) "ERR_DEV_TIMEOUT")
+               (ht/drvstep-done rst-to) (equal (ht/dev-outcome-token (ht/drvstep-out rst-to)) "ERR_DEV_TIMEOUT")))
+      (ck "xhci-scratchpad-dma-dcbaa0-and-missing-rejected"
+          (and (ht/drvstep-done bad-sp) (equal (ht/dev-outcome-token (ht/drvstep-out bad-sp)) "ERR_ARG")
+               (has-dma-write-at (ht/drvstep-ops st11) 20480)
+               (has-dma-write-at (ht/drvstep-ops st11) 20488)
+               (has-dma-write-at (ht/drvstep-ops st11) 4096)
+               (fx= sp-cnt 35) (xhci/xhci-scratchpad-ok-p sp-cnt 4096 4096 65536)
+               (not (xhci/xhci-scratchpad-ok-p sp-cnt 4100 4096 65536))))
+      (ck "xhci-bringup-bad-pagesize-nosys-and-hch-poll-after-run"
+          (and (ht/drvstep-done bad-pg) (equal (ht/dev-outcome-token (ht/drvstep-out bad-pg)) "ERR_NOSYS")
+               (not (ht/drvstep-done st11b)) (has-wait-poll (ht/drvstep-ops st11b))
+               (ht/drvstep-done st12) (fx= (ht/dev-outcome-tag (ht/drvstep-out st12)) 0)
+               (match (ht/dev-outcome-value (ht/drvstep-out st12)) ((ht/DvInt v) (fx= v 64)) (_ nil)))))))
+
+;; Exercise producer ring full check, wrapped TD Chain bit (CH=1), Link TRB TC wrap, and 2-seg event ring.
+(def- test-xhci-rings () -> (list (pair str bool))
+  (let* ((pr0 (match (xhci/xhci-prod-ring-init 65536 8)
+                ((res/Ok r) r) ((res/Err _) (xhci/make-xhciprodring 0 0 0 0 0 0 nil 0 (vec)))))
+         (t-setup (xhci/xhci-trb-make (xhci/TRB-SETUP) 0 0 1 1 0 0 8))
+         (t-data (xhci/xhci-trb-make (xhci/TRB-DATA) 0 0 1 1 8192 0 8))
+         (t-status (xhci/xhci-trb-make (xhci/TRB-STATUS) 0 32 1 1 0 0 0))
+         (td-res (xhci/xhci-prod-enqueue-td pr0 (list t-setup t-data t-status)))
+         ;; Fill ring (size 4 -> 3 usable slots + slot 3 Link TRB), 4th enqueue MUST fail with ERR_FULL!
+         (pr-s (match (xhci/xhci-prod-ring-init 131072 4)
+                 ((res/Ok r) r) ((res/Err _) (xhci/make-xhciprodring 0 0 0 0 0 0 nil 0 (vec)))))
+         (w1 (xhci/xhci-prod-enqueue-trb pr-s t-setup))
+         (w2 (xhci/xhci-prod-enqueue-trb (xhci/xhcitdenqres-ring w1) t-data))
+         (w3 (xhci/xhci-prod-enqueue-trb (xhci/xhcitdenqres-ring w2) t-status))
+         (r-full (xhci/xhcitdenqres-ring w3))
+         (w4-full (xhci/xhci-prod-enqueue-trb r-full t-setup))
+         (lnk-single (at (xhci/xhciprodring-entries r-full) 3))
+         ;; Consume 3 slots, then enqueue 2 single TRBs + consume 2 so enq=2 (last usable slot before Link!)
+         (r-c1 (match (xhci/xhci-prod-ring-consume r-full 3) ((res/Ok r) r) ((res/Err _) r-full)))
+         (r-enq2 (xhci/xhcitdenqres-ring (xhci/xhci-prod-enqueue-trb (xhci/xhcitdenqres-ring (xhci/xhci-prod-enqueue-trb r-c1 t-setup)) t-data)))
+         (r-wrap-ready (match (xhci/xhci-prod-ring-consume r-enq2 2) ((res/Ok r) r) ((res/Err _) r-enq2)))
+         ;; Enqueue 3-TRB TD starting at last usable slot (idx 2): wraps across Link TRB at idx 3 with CH=1!
+         (td-wrap (xhci/xhci-prod-enqueue-td r-wrap-ready (list t-setup t-data t-status)))
+         (lnk-td (at (xhci/xhciprodring-entries (xhci/xhcitdenqres-ring td-wrap)) 3))
+         ;; 2-segment event ring: seg0 has 16 TRBs (cycle=1), seg1 has 16 TRBs (cycle=1)
+         (ev-c1 (xhci/xhci-trb-make (xhci/TRB-EV-TRANSFER) 1 0 1 1 0 0 (fxshl (xhci/CC-SUCCESS) 24)))
+         (ev-c0 (xhci/xhci-trb-make (xhci/TRB-EV-TRANSFER) 0 0 1 1 0 0 (fxshl (xhci/CC-SUCCESS) 24)))
+         (seg-c1 (vec-make 16 ev-c1))
+         (er0 (match (xhci/xhci-evring-init 262144 16 266240 16 seg-c1 seg-c1)
+                ((res/Ok e) e) ((res/Err _) (xhci/make-xhcieventring 0 0 0 0 0 0 0 (vec) (vec)))))
+         (p2 (poll-evring-n er0 16))
+         (er-at-seg1 (xhci/xhcievpollres-ring p2))
+         (p4 (poll-evring-n er-at-seg1 16))
+         (er-wrapped (xhci/xhcievpollres-ring p4))
+         (p5-empty (xhci/xhci-evring-poll er-wrapped))
+         (er-c0 (xhci/make-xhcieventring 262144 16 266240 16 0 0 0 (put seg-c1 0 ev-c0) seg-c1))
+         (p6-ok (xhci/xhci-evring-poll er-c0)))
+    (list
+      (ck "xhci-td-and-single-trb-publish-first-last"
+          (and (xhci/xhcitdenqres-ok td-res)
+               (trace-publishes-first-last-p (xhci/xhcitdenqres-trace td-res) nil 0)
+               (trace-publishes-first-last-p (xhci/xhcitdenqres-trace w1) nil 0)
+               (fx= (xhci/xhci-trb-cycle (at (xhci/xhciprodring-entries (xhci/xhcitdenqres-ring td-res)) 0)) 1)))
+      (ck "xhci-prod-ring-full-refuses-overwrite"
+          (and (not (xhci/xhcitdenqres-ok w4-full)) (equal (xhci/xhcitdenqres-code w4-full) "ERR_FULL")
+               (fx= (xhci/xhci-prod-ring-free-slots r-full) 0)
+               (fx= (xhci/xhci-prod-ring-free-slots r-c1) 2)))
+      (ck "xhci-prod-link-tc-and-wrapped-td-chain-bit"
+          (and (fx= (xhci/xhciprodring-enq r-full) 0) (fx= (xhci/xhciprodring-pcs r-full) 0)
+               (fx= (xhci/xhci-trb-type lnk-single) (xhci/TRB-LINK))
+               (fx= (xhci/xhci-trb-tc lnk-single) 1) (fx= (xhci/xhci-trb-ch lnk-single) 0)
+               (xhci/xhcitdenqres-ok td-wrap)
+               (trace-publishes-first-last-p (xhci/xhcitdenqres-trace td-wrap) nil 0)
+               (fx= (xhci/xhci-trb-tc lnk-td) 1) (fx= (xhci/xhci-trb-ch lnk-td) 1)))
+      (ck "xhci-evring-seg0-to-seg1-keeps-ccs"
+          (and (xhci/xhcievpollres-has-ev p2)
+               (fx= (xhci/xhcieventring-seg-idx er-at-seg1) 1)
+               (fx= (xhci/xhcieventring-deq-idx er-at-seg1) 0)
+               (fx= (xhci/xhcieventring-ccs er-at-seg1) 1)
+               (fx= (fxand (xhci/xhcievpollres-erdp p2) (xhci/XHCI-ERDP-EHB)) (xhci/XHCI-ERDP-EHB))))
+      (ck "xhci-evring-seg1-to-seg0-toggles-ccs"
+          (and (xhci/xhcievpollres-has-ev p4)
+               (fx= (xhci/xhcieventring-seg-idx er-wrapped) 0)
+               (fx= (xhci/xhcieventring-deq-idx er-wrapped) 0)
+               (fx= (xhci/xhcieventring-ccs er-wrapped) 0)
+               (not (xhci/xhcievpollres-has-ev p5-empty))
+               (xhci/xhcievpollres-has-ev p6-ok))))))
+
+;; Exercise enumeration order, descriptors, short control TD + status, rollback & output-context recovery.
+(def- test-xhci-enum-and-recovery () -> (list (pair str bool))
+  (let* ((td0 (xhci/xhci-ctrl-td-init 1 1 4096 4112 18))
+         (td1 (xhci/xhci-ctrl-td-on-data td0 1 1 4096 (xhci/CC-SHORT-PACKET) 10))
+         ;; Short Packet on Status Stage MUST NOT authorize parsing!
+         (td1-sp-st (xhci/xhci-ctrl-td-on-status td1 1 1 4112 (xhci/CC-SHORT-PACKET)))
+         (td1-bad (xhci/xhci-ctrl-td-on-status td1 1 1 4112 (xhci/CC-STALL)))
+         (td1-ok (xhci/xhci-ctrl-td-on-status td1 1 1 4112 (xhci/CC-SUCCESS)))
+         ;; Valid 9+9+7 = 25 B HID boot keyboard config descriptor
+         (cfg-buf (bytes-of (list 9 2 25 0 1 1 0 128 50
+                                  9 4 0 0 1 3 1 1 0
+                                  7 5 129 3 8 0 10)))
+         ;; Non-boot HID interface (subclass=0) MUST be rejected with ERR_NOSYS
+         (nonboot-cfg (bytes-of (list 9 2 25 0 1 1 0 128 50
+                                      9 4 0 0 1 3 0 1 0
+                                      7 5 129 3 8 0 10)))
+         ;; Trailing corrupt bLength=1 after valid boot HID interface MUST be rejected with ERR_CORRUPT
+         (trail-bad (bytes-of (list 9 2 27 0 1 1 0 128 50
+                                    9 4 0 0 1 3 1 1 0
+                                    7 5 129 3 8 0 10
+                                    1 0)))
+         (bad-cfg (bytes-of (list 9 2 1 16 1 1 0 128 50)))
+         ;; Strict enumeration order: 2->3 DevDesc8 -> plan-ep0-eval (4 EvalCtx) -> 4->5 -> 5->6 ConfigEp -> 7 -> 8 -> 10
+         (es0 (match (xhci/xhci-enum-init (xhci/SPEED-FS) 1 1)
+                ((res/Ok e) e) ((res/Err _) (xhci/make-xhcienumstate 0 0 0 0 0 0 0 nil nil nil 0 -1 0 0 1 nil nil))))
+         (es-p3 (match (xhci/xhci-enum-step-order es0 3 (xhci/CC-SUCCESS) 0 0 0) ((res/Ok e) e) ((res/Err _) es0)))
+         (es-p4 (match (xhci/xhci-enum-plan-ep0-eval es-p3 16) ((res/Ok e) e) ((res/Err _) es-p3)))
+         (ev-cid (xhci/xhcienumstate-pending-cmd-id es-p4))
+         (es1 (match (xhci/xhci-enum-step-order es-p4 5 (xhci/CC-SUCCESS) ev-cid 0 0) ((res/Ok e) e) ((res/Err _) es-p4)))
+         (bad-ord (xhci/xhci-enum-step-order es1 7 (xhci/CC-SUCCESS) 0 1 1))
+         (es-cfg (match (xhci/xhci-enum-step-order es1 6 (xhci/CC-SUCCESS) 0 1 1) ((res/Ok e) e) ((res/Err _) es1)))
+         (cfg-cid (xhci/xhcienumstate-pending-cmd-id es-cfg))
+         (es-sc (match (xhci/xhci-enum-step-order es-cfg 7 (xhci/CC-SUCCESS) cfg-cid 1 1) ((res/Ok e) e) ((res/Err _) es-cfg)))
+         (es-sp (match (xhci/xhci-enum-step-order es-sc 8 (xhci/CC-SUCCESS) 0 1 1) ((res/Ok e) e) ((res/Err _) es-sc)))
+         (es-rdy (match (xhci/xhci-enum-step-order es-sp 9 (xhci/CC-STALL) 0 1 1) ((res/Ok e) e) ((res/Err _) es-sp)))
+         ;; Rollback plan includes DC=1 + Port Reset + Disable Slot; Reset Device never clears slot-live!
+         (rb-plan (xhci/xhci-enum-rollback-plan es-cfg))
+         (rb-cid0 (xhci/xhcienumstate-next-cmd-id es-cfg))
+         (rb-evs-ok (list (vec (xhci/RB-DECONFIG-EP) 1 rb-cid0 (xhci/CC-SUCCESS))
+                          (vec (xhci/RB-PORT-RESET) 1 (fx+ rb-cid0 1) (xhci/CC-SUCCESS))
+                          (vec (xhci/RB-DISABLE-SLOT) 1 (fx+ rb-cid0 2) (xhci/CC-SUCCESS))))
+         (rb-beg (xhci/xhci-enum-rollback-begin es-cfg 1000000))
+         (after-rstdev (xhci/xhci-enum-rollback-apply-complete rb-beg (xhci/TRB-RESET-DEVICE) 1 rb-cid0 (xhci/CC-SUCCESS)))
+         (rb1 (xhci/xhci-enum-rollback es-cfg rb-evs-ok 1000000))
+         (rb1-cid (xhci/xhcienumstate-next-cmd-id rb1))
+         (rb2 (xhci/xhci-enum-rollback rb1 (list (vec (xhci/RB-PORT-RESET) 1 rb1-cid (xhci/CC-SUCCESS))
+                                                 (vec (xhci/RB-DISABLE-SLOT) 1 (fx+ rb1-cid 1) (xhci/CC-SUCCESS))) 1500000))
+         (rb-fail (xhci/xhci-enum-rollback es-cfg (list (vec (xhci/RB-DECONFIG-EP) 1 rb-cid0 (xhci/CC-STALL))) 1000000))
+         ;; Output-context-gated recovery state machine for stalled non-control endpoint
+         (rc0 (xhci/xhci-rec-begin (xhci/CC-STALL) nil 100))
+         (rc-no-ctx (xhci/xhci-rec-next-cmd rc0))
+         (rc1 (xhci/xhci-rec-on-ctx-read rc0 (xhci/EP-STATE-HALTED)))
+         (rc1-cmd (xhci/xhci-rec-next-cmd rc1))
+         (rc1-s (match rc1-cmd ((res/Ok p) (car p)) (_ rc1)))
+         (rc2 (xhci/xhci-rec-on-cmd-complete rc1-s (xhci/TRB-RESET-EP) (xhci/xhcirecstate-pending-cmd-id rc1-s) (xhci/CC-SUCCESS)))
+         ;; Cannot issue SetDeq before re-reading output context!
+         (rc2-stale (xhci/xhci-rec-next-cmd rc2))
+         (rc3 (xhci/xhci-rec-on-ctx-read rc2 (xhci/EP-STATE-STOPPED)))
+         (rc3-cmd (xhci/xhci-rec-next-cmd rc3))
+         (rc3-s (match rc3-cmd ((res/Ok p) (car p)) (_ rc3)))
+         (rc4 (xhci/xhci-rec-on-cmd-complete rc3-s (xhci/TRB-SET-TR-DEQ) (xhci/xhcirecstate-pending-cmd-id rc3-s) (xhci/CC-SUCCESS)))
+         (rc5 (xhci/xhci-rec-on-ctx-read rc4 (xhci/EP-STATE-STOPPED)))
+         (rc6 (xhci/xhci-rec-on-clear-halt rc5 t)))
+    (list
+      (ck "xhci-speed-ep0-mps"
+          (and (fx= (xhci/xhci-initial-ep0-mps (xhci/SPEED-LS)) 8)
+               (fx= (xhci/xhci-initial-ep0-mps (xhci/SPEED-HS)) 64)
+               (fx= (xhci/xhci-initial-ep0-mps (xhci/SPEED-SS)) 512)
+               (fx= (xhci/xhci-decode-ep0-mps (xhci/SPEED-SS) 9) 512)
+               (fx= (xhci/xhci-decode-ep0-mps (xhci/SPEED-SS) 8) -1)
+               (fx= (xhci/xhci-port-reset-bit (xhci/SPEED-SS) t) 2147483648)))
+      (ck "xhci-short-ctrl-td-requires-status-success"
+          (and (not (xhci/xhci-ctrl-td-can-parse-p td1 8))
+               (not (xhci/xhci-ctrl-td-can-parse-p td1-sp-st 8))
+               (not (xhci/xhci-ctrl-td-can-parse-p td1-bad 8))
+               (xhci/xhci-ctrl-td-can-parse-p td1-ok 8)
+               (not (xhci/xhci-ctrl-td-can-parse-p td1-ok 18))))
+      (ck "xhci-config-desc-full-chain-and-boot-hid-only"
+          (and (match (xhci/xhci-parse-config-desc cfg-buf 25)
+                 ((res/Ok h) (and (fx= (xhci/xhcihidifc-subclass h) 1) (fx= (xhci/xhcihidifc-ep-addr h) 129)))
+                 ((res/Err _) nil))
+               (match (xhci/xhci-parse-config-desc nonboot-cfg 25) ((res/Err e) (equal e "ERR_NOSYS")) (_ nil))
+               (match (xhci/xhci-parse-config-desc trail-bad 27) ((res/Err e) (equal e "ERR_CORRUPT")) (_ nil))
+               (match (xhci/xhci-parse-config-desc bad-cfg 9) ((res/Err _) t) (_ nil))))
+      (ck "xhci-strict-enum-order-and-set-idle-stall-ok"
+          (and (match bad-ord ((res/Err e) (equal e "ERR_STATE")) (_ nil))
+               (fx= (xhci/xhcienumstate-phase es-p4) 4)
+               (fx= (xhci/xhcienumstate-ep0-mps es1) 16)
+               (fx= (xhci/xhcienumstate-phase es-rdy) 10)
+               (xhci/xhci-enum-needs-set-protocol-p 1) (not (xhci/xhci-enum-needs-set-protocol-p 0))))
+      (ck "xhci-rollback-dc1-port-reset-disable-slot-and-quarantine"
+          (and (fx= (length rb-plan) 3) (fx= (car rb-plan) (xhci/RB-DECONFIG-EP))
+               (fx= (car (cdr rb-plan)) (xhci/RB-PORT-RESET))
+               (fx= (car (cdr (cdr rb-plan))) (xhci/RB-DISABLE-SLOT))
+               (xhci/xhcienumstate-slot-live after-rstdev)
+               (not (xhci/xhcienumstate-slot-live rb1))
+               (not (xhci/xhcienumstate-quarantined rb1)) (xhci/xhcienumstate-quarantined rb2)
+               (xhci/xhcienumstate-quarantined rb-fail)))
+      (ck "xhci-output-ctx-gated-recovery-and-rering"
+          (and (match rc-no-ctx ((res/Err _) t) (_ nil))
+               (match rc1-cmd ((res/Ok p) (fx= (cdr p) (xhci/TRB-RESET-EP))) (_ nil))
+               (match rc2-stale ((res/Err _) t) (_ nil))
+               (match rc3-cmd ((res/Ok p) (fx= (cdr p) (xhci/TRB-SET-TR-DEQ))) (_ nil))
+               (not (xhci/xhci-rec-can-rering-p rc5))
+               (xhci/xhci-rec-can-rering-p rc6))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. HID boot keyboard/mouse decoders, post-loss baseline & bounded coalescing
+;; ---------------------------------------------------------------------------
+
+;; Exercise boot kbd/mouse decoders, ErrorRollOver, short reports, post-loss baseline adoption & coalescing.
+(def- test-hid-decoders () -> (list (pair str bool))
+  (let* ((k0 (hid/hid-kbd-state-init))
+         ;; Valid 8 B report (plus 2 ignored extra bytes): Ctrl+Alt+Del -> SAK
+         (r-sak (bytes-of (list 5 0 76 0 0 0 0 0 99 99)))
+         (d-sak (hid/hid-decode-kbd k0 r-sak 10 0 100 120))
+         ;; Short 7 B report (requested 8, residual 1) -> loss marker, state-known = nil
+         (d-short (hid/hid-decode-kbd (hid/hiddecoderes-kbd-state d-sak) r-sak 8 1 200 210))
+         ;; First valid full report after loss with key 76 STILL HELD -> adopts baseline, ZERO phantom edges!
+         (d-rec (hid/hid-decode-kbd (hid/hiddecoderes-kbd-state d-short) r-sak 8 0 250 260))
+         ;; Subsequent release of key 76 emits KEY-UP!
+         (r-rel (bytes-of (list 5 0 0 0 0 0 0 0)))
+         (d-rel (hid/hid-decode-kbd (hid/hiddecoderes-kbd-state d-rec) r-rel 8 0 280 290))
+         ;; ErrorRollOver (0x01) -> explicit loss marker, state-known = nil
+         (r-roll (bytes-of (list 0 0 1 1 1 1 1 1)))
+         (d-roll (hid/hid-decode-kbd (hid/hiddecoderes-kbd-state d-sak) r-roll 8 0 300 310))
+         ;; Mouse: button 0 down + dx=+5, dy=-3, wheel=+2 -> PTR-DOWN BEFORE PTR-MOVE BEFORE PTR-WHEEL
+         (m0 (hid/hid-mouse-state-init))
+         (rm1 (bytes-of (list 1 5 253 2)))
+         (dm1 (hid/hid-decode-mouse m0 rm1 4 0 400 410 t))
+         (mevs (hid/hiddecoderes-events dm1))
+         ;; Mouse short report -> state-known = nil; next full report with btn 0 held -> ZERO phantom PTR-DOWN!
+         (dm-short (hid/hid-decode-mouse (hid/hiddecoderes-mouse-state dm1) rm1 3 1 420 430 nil))
+         (dm-rec (hid/hid-decode-mouse (hid/hiddecoderes-mouse-state dm-short) rm1 3 0 440 450 nil))
+         ;; Coalescing: move(5,-3)[400,410] + move(2,4)[405,450] -> move(7,1)[400,450]
+         (c-in (list (hid/make-hidevent (hid/HID-EV-PTR-DOWN) 0 0 0 0 1 100 110 nil)
+                     (hid/make-hidevent (hid/HID-EV-PTR-MOVE) 0 5 -3 0 1 400 410 nil)
+                     (hid/make-hidevent (hid/HID-EV-PTR-MOVE) 0 2 4 0 1 405 450 nil)
+                     (hid/make-hidevent (hid/HID-EV-PTR-WHEEL) 0 0 0 1 1 460 470 nil)
+                     (hid/make-hidevent (hid/HID-EV-PTR-WHEEL) 0 0 0 2 1 465 480 nil)
+                     (hid/make-hidevent (hid/HID-EV-PTR-MOVE) 0 1 0 0 1 490 500 nil)
+                     (hid/make-hidevent (hid/HID-EV-PTR-WHEEL) 0 0 0 3 1 510 520 nil)))
+         (c-out (hid/hid-coalesce-events c-in (hid/HID-MAX-COALESCE-US)))
+         (mv1 (car (cdr c-out)))
+         (wh1 (car (cdr (cdr c-out)))))
+    (list
+      (ck "hid-touch-pen-refused-nosys"
+          (and (match (hid/hid-class-check (hid/HID-CLASS-TOUCH)) ((res/Err e) (equal e "ERR_NOSYS")) (_ nil))
+               (match (hid/hid-class-check (hid/HID-CLASS-PEN)) ((res/Err e) (equal e "ERR_NOSYS")) (_ nil))))
+      (ck "hid-kbd-sak-and-extra-bytes"
+          (and (not (hid/hiddecoderes-loss d-sak))
+               (fx= (length (hid/hiddecoderes-events d-sak)) 3)
+               (hid/hidevent-sak (car (cdr (cdr (hid/hiddecoderes-events d-sak)))))))
+      (ck "hid-kbd-loss-adopts-baseline-without-phantom-presses"
+          (and (hid/hiddecoderes-loss d-short)
+               (not (hid/hidkbdstate-state-known (hid/hiddecoderes-kbd-state d-short)))
+               (not (hid/hiddecoderes-loss d-rec))
+               (hid/hiddecoderes-baseline-adopted d-rec)
+               (hid/hidkbdstate-state-known (hid/hiddecoderes-kbd-state d-rec))
+               (fx= (length (hid/hiddecoderes-events d-rec)) 0)
+               (fx= (length (hid/hiddecoderes-events d-rel)) 1)
+               (fx= (hid/hidevent-kind (car (hid/hiddecoderes-events d-rel))) (hid/HID-EV-KEY-UP))
+               (hid/hiddecoderes-loss d-roll)))
+      (ck "hid-mouse-btn-order-and-post-loss-no-phantom-down"
+          (and (fx= (length mevs) 3)
+               (fx= (hid/hidevent-kind (car mevs)) (hid/HID-EV-PTR-DOWN))
+               (fx= (hid/hidevent-kind (car (cdr mevs))) (hid/HID-EV-PTR-MOVE))
+               (fx= (hid/hidevent-dy (car (cdr mevs))) -3)
+               (fx= (hid/hidevent-kind (car (cdr (cdr mevs)))) (hid/HID-EV-PTR-WHEEL))
+               (not (hid/hidmousestate-state-known (hid/hiddecoderes-mouse-state dm-short)))
+               (hid/hiddecoderes-baseline-adopted dm-rec)
+               (fx= (length (hid/hiddecoderes-events dm-rec)) 0)))
+      (ck "hid-coalesce-widens-interval-and-isolates-wheel-pos"
+          (and (fx= (length c-out) 5)
+               (fx= (hid/hidevent-dx mv1) 7) (fx= (hid/hidevent-dy mv1) 1)
+               (fx= (hid/hidevent-t-lo-us mv1) 400) (fx= (hid/hidevent-t-hi-us mv1) 450)
+               (fx= (hid/hidevent-wheel wh1) 3)
+               (fx= (hid/hidevent-t-lo-us wh1) 460) (fx= (hid/hidevent-t-hi-us wh1) 480))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. inputd: Root 8 cap-owner, token buckets, persistent RR, snapshots & reset
+;; ---------------------------------------------------------------------------
+
+;; Exercise Root 8 real cap-owner, token bucket remainder, persistent RR queues & watermark drain.
+(def- test-inputd-routing-and-buckets () -> (list (pair str bool))
+  (let* ((st0 (inpd/inputd-init 1 t 14 20 4 nil 1))
+         (a1 (inpd/inputd-attach st0 1 (inpd/INPUT-CLASS-KBD) nil 2 0 1000))
+         (a2 (inpd/inputd-attach (inpd/inputdres-state a1) 2 (inpd/INPUT-CLASS-MOUSE) nil 4 0 1100))
+         (st-bs (inpd/inputdstate-with-bootstrap-epoch
+                  (inpd/inputdstate-with-bootstrap-att
+                    (inpd/inputdstate-with-lock-bootstrap (inpd/inputdres-state a2) t) 1) 1))
+         (ptr-auth-kbd (inpd/inputd-authorize st-bs 1 1 1 t nil nil 1200))
+         (bs-auth-kbd (inpd/inputd-authorize st-bs 1 1 1 nil nil t 1250))
+         (auth-m (inpd/inputd-authorize (inpd/inputdres-state bs-auth-kbd) 1 2 1 nil t nil 1300))
+         (st-ready (inpd/inputdres-state auth-m))
+         (r-k (inpd/make-inputreport 1 1 (hid/HID-EV-KEY-DOWN) 4 0 0 0 nil nil 1400 1410 t 0 (list 4) 0 1410))
+         (r-m (inpd/make-inputreport 2 1 (hid/HID-EV-PTR-DOWN) 0 0 0 0 nil nil 1405 1415 t 0 nil 1 1415))
+         ;; Wrong cap-owner (99 != 14) MUST be refused by Root 8!
+         (bad-owner (inpd/inputd-submit-report st-ready r-k 1 99 1 1 1))
+         ;; Submit 6 reports across 2 attachments with budget=2 -> 4 remain in persistent pending-q!
+         (qmap (put (put (map) 1 (list r-k r-k r-k r-k)) 2 (list r-m r-m)))
+         (rr1 (inpd/inputd-process-rr-batch st-ready qmap 2 1 14 1 1 1))
+         ;; Watermark while pending-q still has queued report at t_lo=1400 MUST NOT pass 1399!
+         (wm-queued (inpd/inputd-emit-watermark (inpd/inputdres-state rr1) 5000))
+         ;; Second RR batch drains the preserved queue tails (no reports lost!)
+         (rr2 (inpd/inputd-process-rr-batch (inpd/inputdres-state rr1) (map) 4 1 14 1 1 1))
+         ;; After draining pending-q and advancing usb-drain, watermark advances cleanly!
+         (st-dr (inpd/inputd-advance-usb-drain (inpd/inputd-advance-usb-drain (inpd/inputdres-state rr2) 1 5000) 2 5000))
+         (wm-drained (inpd/inputd-emit-watermark st-dr 5000))
+         ;; Sub-millisecond token bucket remainder preserved across two 600 us steps (1200 us = 1 ms refill)
+         (tb0 (inpd/inputd-attach (inpd/inputd-init 1 t 14 20 4 t 1) 1 (inpd/INPUT-CLASS-KBD) t 1 1 1000))
+         (t-r1 (inpd/make-inputreport 1 1 (hid/HID-EV-KEY-DOWN) 4 0 0 0 nil nil 1600 1600 nil 0 nil 0 1600))
+         (t-r2 (inpd/make-inputreport 1 1 (hid/HID-EV-KEY-UP) 4 0 0 0 nil nil 2200 2200 nil 0 nil 0 2200))
+         (tb1 (inpd/inputd-submit-report (inpd/inputdres-state tb0) t-r1 1 14 1 1 1))
+         (tb2 (inpd/inputd-submit-report (inpd/inputdres-state tb1) t-r2 1 14 1 1 1))
+         ;; Replug att=1 -> epoch=2, old epoch=1 dropped!
+         (replug (inpd/inputd-attach (inpd/inputdres-state rr2) 1 (inpd/INPUT-CLASS-KBD) nil 2 0 2000))
+         (stale-r (inpd/inputd-submit-report (inpd/inputdres-state replug) r-k 1 14 1 1 1))
+         ;; Non-desktop routing: SAK -> shell dom=4, non-SAK -> focus dom=20
+         (nd0 (inpd/inputd-init 1 nil 14 20 4 t 1))
+         (nda (inpd/inputd-attach nd0 1 (inpd/INPUT-CLASS-KBD) t 4 0 1000))
+         (r-sak (inpd/make-inputreport 1 1 (hid/HID-EV-KEY-DOWN) 76 0 0 0 t nil 1215 1225 nil 0 nil 0 1225))
+         (r-cand (inpd/make-inputreport 1 1 (hid/HID-EV-KEY-DOWN) 4 0 0 0 nil nil 1210 1220 nil 0 nil 0 1220))
+         (nd-sak (inpd/inputd-submit-report (inpd/inputdres-state nda) r-sak 1 4 1 1 1))
+         (nd-foc (inpd/inputd-submit-report (inpd/inputdres-state nd-sak) r-cand 1 20 1 1 1)))
+    (list
+      (ck "inputd-root8-rejects-wrong-cap-owner"
+          (and (not (inpd/inputdres-ok bad-owner)) (equal (inpd/inputdres-code bad-owner) "ERR_RIGHTS")))
+      (ck "inputd-pointer-never-authorizes-kbd-and-bootstrap-works"
+          (and (not (inpd/inputdres-ok ptr-auth-kbd)) (inpd/inputdres-ok bs-auth-kbd)))
+      (ck "inputd-nondesktop-sak-shell-and-focus"
+          (and (inpd/inputdres-ok nd-sak)
+               (fx= (inpd/inputrecord-target-dom (car (inpd/inputdres-records nd-sak))) 4)
+               (inpd/inputdres-ok nd-foc)
+               (fx= (inpd/inputrecord-target-dom (car (inpd/inputdres-records nd-foc))) 20)))
+      (ck "inputd-rr-preserves-tails-and-watermark-waits-for-queue-drain"
+          (and (fx= (length (inpd/inputdres-records rr1)) 4)
+               (fx<= (inpd/inputrecord-through-t-us (car (inpd/inputdres-records wm-queued))) 1399)
+               (fx= (length (inpd/inputdres-records rr2)) 3)
+               (fx= (inpd/inputrecord-through-t-us (car (inpd/inputdres-records wm-drained))) 5000)))
+      (ck "inputd-bucket-preserves-subms-remainder-and-replug-drops-stale"
+          (and (inpd/inputdres-ok tb1) (inpd/inputdres-ok tb2)
+               (fx= (inpd/inputrecord-kind (car (inpd/inputdres-records tb2))) (inpd/REC-EVENT))
+               (not (inpd/inputdres-ok stale-r)) (equal (inpd/inputdres-code stale-r) "ERR_STALE"))))))
+
+;; Exercise InputSnapshot cut/repair (never pre-cut cached state), immutable Inventory & epoch-scoped dedup.
+(def- test-inputd-snapshots-and-reset () -> (list (pair str bool))
+  (let* ((st0 (inpd/inputd-init 1 t 14 20 4 t 7))
+         (a1 (inpd/inputd-attach st0 1 (inpd/INPUT-CLASS-KBD) t 4 0 1000))
+         ;; Populate a pre-cut baseline with key 4 held at t=1050
+         (r-pre (inpd/make-inputreport 1 1 (hid/HID-EV-KEY-DOWN) 4 0 0 0 nil nil 1050 1060 t 1 (list 4) 0 1060))
+         (s-pre (inpd/inputd-submit-report (inpd/inputdres-state a1) r-pre 1 14 1 1 1))
+         ;; Trigger loss via malformed report -> req_gen = 2
+         (bad-r (inpd/make-inputreport 1 1 0 0 0 0 0 nil t 1100 1110 nil 0 nil 0 1100))
+         (l1 (inpd/inputd-submit-report (inpd/inputdres-state s-pre) bad-r 1 14 1 1 1))
+         (loss-rec (car (inpd/inputdres-records l1)))
+         ;; Resync request at t=1200 -> ALWAYS cuts with baseline_valid = nil and zeroed cached baseline!
+         (rs1 (inpd/inputd-resync-request (inpd/inputdres-state l1) 1 1 1 1 42 1 1200))
+         (snap1 (car (inpd/inputdres-records rs1)))
+         ;; Duplicate resync req_id=42 deduplicated -> 0 records; out-of-range after_in_seq rejected!
+         (rs-dup (inpd/inputd-resync-request (inpd/inputdres-state rs1) 1 1 1 1 42 1 1210))
+         (rs-bad-seq (inpd/inputd-resync-request (inpd/inputdres-state rs1) 1 1 1 1 43 999 1210))
+         ;; Pre-cut report (t_lo=1150 < cut=1200) CANNOT complete baseline!
+         (bl-pre (inpd/inputd-complete-snapshot-baseline (inpd/inputdres-state rs1) 1 1 1150 1160 1 (list 4) 0))
+         ;; Fresh post-cut report (t_lo=1250 >= cut=1200) completes baseline -> baseline_valid = t, same req_gen/req_id!
+         (bl-ok (inpd/inputd-complete-snapshot-baseline (inpd/inputdres-state rs1) 1 1 1250 1260 2 (list 9) 0))
+         (snap2 (car (inpd/inputdres-records bl-ok)))
+         ;; Kernel seq_epoch reset to epoch 2 -> SeqReset + Inventory embedding actual cut InvEntry list!
+         (sr (inpd/inputd-handle-seq-reset (inpd/inputdres-state bl-ok) 1 1 99 2 2000))
+         (inv-rec (car (cdr (inpd/inputdres-records sr))))
+         ;; Detach att=1 AFTER the cut -> retransmission via seq-reset-ack MUST still carry cut inventory!
+         (det (inpd/inputd-detach (inpd/inputdres-state sr) 1 2100))
+         (ack1 (inpd/inputd-handle-seq-reset-ack (inpd/inputdres-state det) 1 7 2 99 2 0))
+         (retx-inv (car (inpd/inputdres-records ack1)))
+         ;; Regressing next_in_seq ack rejected; req_id=42 reusable in new seq_epoch!
+         (ack-reg (inpd/inputd-handle-seq-reset-ack (inpd/inputdres-state ack1) 1 7 2 99 1 0))
+         (re-att (inpd/inputd-attach (inpd/inputdres-state ack1) 1 (inpd/INPUT-CLASS-KBD) t 4 0 2200))
+         (rs-newep (inpd/inputd-resync-request (inpd/inputdres-state re-att) 1 2 1 2 42 1 2300))
+         (inter (inpd/inputd-router-intersect-auth (list (cons 1 1) (cons 9 1)) (inpd/inputrecord-inventory inv-rec))))
+    (list
+      (ck "inputd-snapshot-cut-invalidates-and-fresh-post-cut-completes"
+          (and (fx= (inpd/inputrecord-req-gen snap1) (inpd/inputrecord-req-gen loss-rec))
+               (not (inpd/inputrecord-baseline-valid snap1)) (fx= (inpd/inputrecord-baseline-mods snap1) 0)
+               (not (inpd/inputdres-ok rs-bad-seq)) (fx= (length (inpd/inputdres-records rs-dup)) 0)
+               (not (inpd/inputdres-ok bl-pre))
+               (inpd/inputdres-ok bl-ok) (inpd/inputrecord-baseline-valid snap2)
+               (fx= (inpd/inputrecord-req-gen snap2) (inpd/inputrecord-req-gen snap1))
+               (fx= (inpd/inputrecord-request-id snap2) 42)
+               (fx= (inpd/inputrecord-baseline-mods snap2) 2)))
+      (ck "inputd-seq-reset-immutable-inventory-and-epoch-scoped-dedup"
+          (and (inpd/inputdres-ok sr) (fx= (length (inpd/inputrecord-inventory inv-rec)) 1)
+               (fx= (inpd/inventry-attachment (car (inpd/inputrecord-inventory retx-inv))) 1)
+               (fx= (inpd/inventry-mods (car (inpd/inputrecord-inventory retx-inv))) 2)
+               (fx= (length inter) 1) (fx= (car (car inter)) 1)
+               (not (inpd/inputdres-ok ack-reg))
+               (inpd/inputdres-ok rs-newep) (fx= (length (inpd/inputdres-records rs-newep)) 1))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Sensors, AOSCP1 seqlock weak-memory, Root 27, PowerLost, Speaker & SensorOps
+;; ---------------------------------------------------------------------------
+
+;; Exercise permit-gen revocation permanence, dead-man STOPPING->OFF, power-state identity & speaker-flush.
+(def- test-sensor-and-speaker () -> (list (pair str bool))
+  (let* ((st0 (sens/sensor-kernel-init 1 10 1 100 (sens/LED-SOFTWARE) (sens/SENSOR-FLAG-CAPTURE-CUT)))
+         (on-no-perm (sens/sensor-issue-power-cmd st0 t 1 500))
+         (st1 (sens/sensorstepres-state (sens/sensor-update-permit (sens/sensorkernelstate-with-led-readback st0 t) 2000 500)))
+         (on-ok (sens/sensor-issue-power-cmd st1 t 1 500))
+         (ack-ok (sens/sensor-handle-power-ack (sens/sensorstepres-state on-ok) 1 1 100 1 1 1 t))
+         (ack-dup (sens/sensor-handle-power-ack (sens/sensorstepres-state ack-ok) 1 1 100 1 1 1 t))
+         (st-on (sens/sensorstepres-state ack-ok))
+         ;; R H8: admit capture -> revoke -> RENEW permit -> old capture ticket STILL permanently rejected!
+         (cap1 (sens/sensor-admit-capture st-on 600))
+         (tkt1 (match cap1 ((res/Ok tk) tk) ((res/Err _) (sens/make-captureticket 0 0 nil))))
+         (st-rev (sens/sensorstepres-state (sens/sensor-revoke-permit st-on)))
+         (st-ren (sens/sensorstepres-state (sens/sensor-update-permit st-rev 3000 605)))
+         (del-revived (sens/sensor-deliver-frame st-ren (sens/captureticket-power-epoch tkt1)
+                                                 (sens/captureticket-permit-gen tkt1) 610))
+         (cap2 (sens/sensor-admit-capture st-ren 615))
+         (del-new (match cap2
+                    ((res/Ok tk2) (sens/sensor-deliver-frame st-ren (sens/captureticket-power-epoch tk2)
+                                                             (sens/captureticket-permit-gen tk2) 620))
+                    ((res/Err e) (res/Err e))))
+         ;; R H9: dead-man enters PWR-STOPPING with led-lit=t and 0 PowerLost until physical off confirmed!
+         (dm-stop (sens/sensor-channel-died st-on 800000))
+         (st-stop (sens/sensorstepres-state dm-stop))
+         (dm-conf (sens/sensor-handle-power-off-observed st-stop 1 1 100 1 (sens/POWER-OFF-DEADMAN) 805000))
+         (st-dm-off (sens/sensorstepres-state dm-conf))
+         ;; AOSCP1 seqlock weak-memory trace
+         (sl-even (sens/sensorkernelstate-permit-slot st-on))
+         (sl-odd (sens/sensor-permit-begin-write sl-even))
+         (wm-read (sens/sensor-permit-read-with-trace (list (cons sl-odd sl-odd) (cons sl-even sl-odd) (cons sl-even sl-even)) 0))
+         ;; 20 ms lane retransmission advances last-tx-us so immediate re-check returns 0 due!
+         (env1 (sens/make-sensorlaneenv 10 1 1 1 5 (sens/LANE-BODY-ACK) 1 0 100000))
+         (rt1 (sens/sensor-lane-retransmit (list env1) 4 120000))
+         (rt2 (sens/sensor-lane-retransmit (cdr rt1) 4 125000))
+         ;; R M5 + R M3: power-state rejects stale producer-inc, marks UNKNOWN on state=2, never records OFF on state=0
+         (ps-bad-inc (sens/make-powerstatemsg 10 1 1 99 1 5 1 1 0))
+         (ps-unk (sens/make-powerstatemsg 10 1 1 1 1 5 1 1 2))
+         (ps-off (sens/make-powerstatemsg 10 1 1 1 1 5 1 1 0))
+         (r-bad-inc (sens/sensor-check-power-state st-on ps-bad-inc 1 1))
+         (r-unk (sens/sensor-check-power-state st-on ps-unk 1 1))
+         (r-off (sens/sensor-check-power-state st-on ps-off 1 1))
+         ;; R M6 + R M3: speaker-flush requires gen == sp.gen, output-confined, AND flush-confirmed!
+         (sp-q (sens/speaker-init 1 3 5 t t 0 1 t))
+         (sp-noc (sens/speaker-init 1 3 5 t t 0 1 nil))
+         (sp-u (sens/speaker-init 1 3 5 t nil 0 1 t))
+         (fl-ok (sens/speaker-handle-flush sp-q 1 3 5 10))
+         (fl-newer (sens/speaker-handle-flush sp-q 1 3 7 10))
+         (fl-noc (sens/speaker-handle-flush sp-noc 1 3 5 10))
+         (fl-unq (sens/speaker-handle-flush sp-u 1 3 5 10))
+         ;; Synthetic SensorOps wired into os_hal_core
+         (sops (sens/sensor-synthetic-ops 10 (sens/LED-SOFTWARE) (sens/SENSOR-FLAG-CAPTURE-CUT)))
+         (kops (sens/speaker-synthetic-ops 11 (sens/SENSOR-FLAG-OUT-CONFINED))))
+    (list
+      (ck "sensor-root27-power-on-and-single-ack"
+          (and (not (sens/sensorstepres-ok on-no-perm)) (sens/sensorstepres-ok on-ok)
+               (sens/sensorstepres-ok ack-ok) (not (sens/sensorstepres-ok ack-dup))))
+      (ck "sensor-revoked-capture-never-revives-after-permit-renewal"
+          (and (sens/captureticket-qualified tkt1)
+               (match del-revived ((res/Err e) (equal e "ERR_REVOKED")) (_ nil))
+               (match del-new ((res/Ok v) v) (_ nil))))
+      (ck "sensor-deadman-stopping-until-physical-off-confirmed"
+          (and (sens/sensorstepres-ok dm-stop)
+               (fx= (sens/sensorkernelstate-pwr-state st-stop) (sens/PWR-STOPPING))
+               (sens/sensorkernelstate-led-lit st-stop)
+               (fx= (sens/sensorkernelstate-power-epoch st-stop) 1)
+               (fx= (length (sens/sensorkernelstate-power-lost-log st-stop)) 0)
+               (sens/sensorstepres-ok dm-conf)
+               (fx= (sens/sensorkernelstate-pwr-state st-dm-off) (sens/PWR-OFF))
+               (not (sens/sensorkernelstate-led-lit st-dm-off))
+               (fx= (sens/sensorkernelstate-power-epoch st-dm-off) 2)
+               (fx= (length (sens/sensorkernelstate-power-lost-log st-dm-off)) 1)))
+      (ck "sensor-aoscp1-seqlock-and-lane-retx-advances-tx-ts"
+          (and (match wm-read ((res/Ok p) (fx= (sens/sensorpermit-expires-ms p) 2000)) (_ nil))
+               (fx= (length (car rt1)) 1) (fx= (length (car rt2)) 0)))
+      (ck "sensor-power-state-checks-producer-inc-and-unknown"
+          (and (not (sens/sensorstepres-ok r-bad-inc))
+               (sens/sensorstepres-ok r-unk) (sens/sensorstepres-needs-fresh-off r-unk)
+               (fx= (sens/sensorkernelstate-pwr-state (sens/sensorstepres-state r-unk)) (sens/PWR-UNKNOWN))
+               (sens/sensorstepres-ok r-off) (sens/sensorstepres-needs-fresh-off r-off)
+               (sens/sensor-powered-p (sens/sensorstepres-state r-off))))
+      (ck "speaker-flush-exact-gen-confined-and-confirmed"
+          (and (fx= (sens/speakerflushreply-state fl-ok) (sens/SPK-FLUSHED))
+               (fx= (sens/speakerflushreply-state fl-newer) (sens/SPK-FAILED))
+               (fx= (sens/speakerflushreply-state fl-noc) (sens/SPK-FAILED))
+               (fx= (sens/speakerflushreply-state fl-unq) (sens/SPK-UNKNOWN))
+               (hc/hal-sensor-ok-p sops) (hc/hal-sensor-ok-p kops))))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Deterministic fuzz across xHCI rings, HID recovery, inputd & sensors
+;; ---------------------------------------------------------------------------
+
+;; Deterministic LCG step (mod 2^31 - 1).
+(def- lcg ((seed i64)) -> i64
+  (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+
+;; Fuzz xHCI producer ring over n steps: verifies free-slots + used <= size-1 and no Link overwrites.
+(def- fuzz-xhci-ring ((r xhci/XhciProdRing) (seed i64) (n i64)) -> bool
+  (if (fx<= n 0)
+    t
+    (let* ((s1 (lcg seed))
+           (op (fxmod s1 4))
+           (trb (xhci/xhci-trb-make (xhci/TRB-NORMAL) 0 0 1 1 s1 0 8))
+           (usable (fx- (xhci/xhciprodring-size r) 1))
+           (inv-ok (if (xhci/xhciprodring-link-live r)
+                     (fx<= (fx+ (xhci/xhciprodring-used r) (xhci/xhci-prod-ring-free-slots r)) usable)
+                     (fx= (fx+ (xhci/xhciprodring-used r) (xhci/xhci-prod-ring-free-slots r)) usable))))
+      (cond
+        ((not inv-ok) nil)
+        ((fx= op 0)
+         (let ((res (xhci/xhci-prod-enqueue-trb r trb)))
+           (cond
+             ((fx> (xhci/xhci-prod-ring-free-slots r) 0)
+              (if (and (xhci/xhcitdenqres-ok res) (trace-publishes-first-last-p (xhci/xhcitdenqres-trace res) nil 0))
+                (fuzz-xhci-ring (xhci/xhcitdenqres-ring res) s1 (fx- n 1)) nil))
+             ((not (xhci/xhcitdenqres-ok res))
+              (fuzz-xhci-ring r s1 (fx- n 1)))
+             (t nil))))
+        ((fx= op 1)
+         (let ((res (xhci/xhci-prod-enqueue-td r (list trb trb))))
+           (cond
+             ((fx>= (xhci/xhci-prod-ring-free-slots r) 2)
+              (if (and (xhci/xhcitdenqres-ok res) (trace-publishes-first-last-p (xhci/xhcitdenqres-trace res) nil 0))
+                (fuzz-xhci-ring (xhci/xhcitdenqres-ring res) s1 (fx- n 1)) nil))
+             ((not (xhci/xhcitdenqres-ok res))
+              (fuzz-xhci-ring r s1 (fx- n 1)))
+             (t nil))))
+        (t
+         (let ((u (xhci/xhciprodring-used r)))
+           (if (fx> u 0)
+             (match (xhci/xhci-prod-ring-consume r 1)
+               ((res/Ok r2) (fuzz-xhci-ring r2 s1 (fx- n 1))) ((res/Err _) nil))
+             (fuzz-xhci-ring r s1 (fx- n 1)))))))))
+
+;; Fuzz HID keyboard decoder over n steps: verifies zero phantom press/release edges after every loss.
+(def- fuzz-hid-kbd ((ks hid/HidKbdState) (seed i64) (t-us i64) (n i64)) -> bool
+  (if (fx<= n 0) t
+    (let* ((s1 (lcg seed)) (mode (fxmod s1 5)) (key (fx+ 4 (fxmod (fxshr s1 4) 10)))
+           (buf (if (fx= mode 0) (bytes-of (list 0 0 1 1 1 1 1 1))
+                  (bytes-of (list (fxand s1 15) 0 key 0 0 0 0 0))))
+           (res (hid/hid-decode-kbd ks buf 8 (if (fx= mode 1) 2 0) t-us (fx+ t-us 10)))
+           (was-known (hid/hidkbdstate-state-known ks))
+           (ok (cond ((or (fx= mode 0) (fx= mode 1))
+                      (and (hid/hiddecoderes-loss res) (not (hid/hidkbdstate-state-known (hid/hiddecoderes-kbd-state res)))))
+                     ((not was-known)
+                      (and (hid/hiddecoderes-baseline-adopted res) (fx= (length (hid/hiddecoderes-events res)) 0)))
+                     (t (and (not (hid/hiddecoderes-loss res)) (not (hid/hiddecoderes-baseline-adopted res)))))))
+      (if ok (fuzz-hid-kbd (hid/hiddecoderes-kbd-state res) s1 (fx+ t-us 20) (fx- n 1)) nil))))
+
+;; Fuzz sensor permit revoke/renew cycles: verifies revoked capture tickets never revive on renewal.
+(def- fuzz-sensor-permits ((st sens/SensorKernelState) (old-tkts (list sens/CaptureTicket)) (seed i64) (now i64) (n i64)) -> bool
+  (if (fx<= n 0) t
+    (let* ((s1 (lcg seed)) (op (fxmod s1 3)))
+      (cond
+        ((fx= op 0)
+         (match (sens/sensor-admit-capture st now)
+           ((res/Ok tk)
+            (let* ((st-rev (sens/sensorstepres-state (sens/sensor-revoke-permit st)))
+                   (st-ren (sens/sensorstepres-state (sens/sensor-update-permit st-rev (fx+ now 5000) now))))
+              (fuzz-sensor-permits st-ren (cons tk old-tkts) s1 (fx+ now 10) (fx- n 1))))
+           ((res/Err _) nil)))
+        ((fx= op 1)
+         (if (null old-tkts) (fuzz-sensor-permits st old-tkts s1 (fx+ now 10) (fx- n 1))
+           (let ((tk (car old-tkts)))
+             (match (sens/sensor-deliver-frame st (sens/captureticket-power-epoch tk) (sens/captureticket-permit-gen tk) now)
+               ((res/Err e) (if (equal e "ERR_REVOKED") (fuzz-sensor-permits st old-tkts s1 (fx+ now 10) (fx- n 1)) nil))
+               ((res/Ok _) nil)))))
+        (t
+         (let* ((st-ep (sens/sensorstepres-state (sens/sensor-bump-epochs st (fx+ (sens/sensorkernelstate-sess-epoch st) 1) 1)))
+                (st-ren (sens/sensorstepres-state (sens/sensor-update-permit st-ep (fx+ now 5000) now))))
+           (fuzz-sensor-permits st-ren old-tkts s1 (fx+ now 10) (fx- n 1))))))))
+
+;; Fuzz inputd RR batching, watermark drain monotonicity & resync cut over n steps.
+(def- fuzz-inputd ((st inpd/InputdState) (seed i64) (t-us i64) (last-seq i64) (n i64)) -> bool
+  (if (fx<= n 0) t
+    (let* ((s1 (lcg seed)) (op (fxmod s1 3)))
+      (cond
+        ((fx= op 0)
+         (let* ((r1 (inpd/make-inputreport 1 1 (hid/HID-EV-KEY-DOWN) 4 0 0 0 nil nil t-us (fx+ t-us 5) t 0 (list 4) 0 (fx+ t-us 5)))
+                (r2 (inpd/make-inputreport 1 1 (hid/HID-EV-KEY-UP) 4 0 0 0 nil nil (fx+ t-us 10) (fx+ t-us 15) t 0 nil 0 (fx+ t-us 15)))
+                (rr (inpd/inputd-process-rr-batch st (put (map) 1 (list r1 r2)) 1 1 14 1 1 1))
+                (st1 (inpd/inputdres-state rr))
+                (wm (inpd/inputd-emit-watermark st1 (fx+ t-us 20)))
+                (wrec (car (inpd/inputdres-records wm)))
+                (st2 (inpd/inputdres-state wm))
+                (ok (and (fx> (inpd/inputdstate-next-in-seq st2) last-seq)
+                         (fx< (inpd/inputrecord-through-t-us wrec) (fx+ t-us 10)))))
+           (if ok (fuzz-inputd st2 s1 (fx+ t-us 30) (inpd/inputdstate-next-in-seq st2) (fx- n 1)) nil)))
+        ((fx= op 1)
+         (let* ((rr (inpd/inputd-process-rr-batch st (map) 4 1 14 1 1 1))
+                (st1 (inpd/inputdres-state rr)))
+           (fuzz-inputd st1 s1 (fx+ t-us 30) (inpd/inputdstate-next-in-seq st1) (fx- n 1))))
+        (t
+         (let* ((rs (inpd/inputd-resync-request st 1 1 1 1 (fx+ 100 n) (fx- (inpd/inputdstate-next-in-seq st) 1) t-us))
+                (ok (and (inpd/inputdres-ok rs)
+                         (not (inpd/inputrecord-baseline-valid (car (inpd/inputdres-records rs)))))))
+           (if ok (fuzz-inputd (inpd/inputdres-state rs) s1 (fx+ t-us 30)
+                               (inpd/inputdstate-next-in-seq (inpd/inputdres-state rs)) (fx- n 1)) nil)))))))
+
+;; Build a list of n identical InputReports for queue overflow testing.
+(def- repeat-rep ((r inpd/InputReport) (n i64) (acc (list inpd/InputReport))) -> (list inpd/InputReport)
+  (if (fx<= n 0) acc (repeat-rep r (fx- n 1) (cons r acc))))
+
+;; Submit n distinct resync requests to verify per-epoch seen-resyncs bounding.
+(def- spam-resyncs ((st inpd/InputdState) (n i64) (req-id i64) (t-us i64)) -> inpd/InputdState
+  (if (fx<= n 0) st
+    (let ((r (inpd/inputd-resync-request st 1 1 1 1 req-id 1 t-us)))
+      (spam-resyncs (inpd/inputdres-state r) (fx- n 1) (fx+ req-id 1) (fx+ t-us 10)))))
+
+;; Emit n watermarks, returning (final-state . (ok-count . full-count)).
+(def- spam-watermarks ((st inpd/InputdState) (n i64) (t-us i64) (ok-c i64) (full-c i64))
+    -> (pair inpd/InputdState (pair i64 i64))
+  (if (fx<= n 0) (cons st (cons ok-c full-c))
+    (let ((r (inpd/inputd-emit-watermark st t-us)))
+      (spam-watermarks (inpd/inputdres-state r) (fx- n 1) (fx+ t-us 10000)
+                       (if (inpd/inputdres-ok r) (fx+ ok-c 1) ok-c)
+                       (if (and (not (inpd/inputdres-ok r)) (equal (inpd/inputdres-code r) "ERR_FULL"))
+                         (fx+ full-c 1) full-c)))))
+
+;; Regression tests for xHCI scratchpad bounds, Link TRB retirement, strict enum/rollback/recovery & ctrl identity.
+(def- test-xhci-regressions () -> (list (pair str bool))
+  (let* ((sp-over600 (xhci/xhci-scratchpad-ok-p 600 61440 4096 65536))
+         (sp-over513 (xhci/xhci-scratchpad-ok-p 513 61440 4096 65536))
+         (sp-fit600 (xhci/xhci-scratchpad-ok-p 600 57344 4096 65536))
+         (sp-dup-pg (xhci/xhci-scratchpad-pages-ok-p 2 (list 24576 24576) 4096 65536))
+         (s-ovl (ht/make-drvstate 5 (vec 20480 8192 12288 16384 160 32 512 80 16 64 1 20480 4096 65536 0 0 2048 64 64 64 32768 64 2) ""))
+         (ovl-res (xhci/xhci-init-step s-ovl (ht/EvRead 9 1 0)))
+         ;; Link TRB overwrite protection while controller is paused at Link
+         (t1 (xhci/xhci-trb-make (xhci/TRB-NORMAL) 0 0 1 1 0 0 8))
+         (r0 (match (xhci/xhci-prod-ring-init 65536 4)
+               ((res/Ok r) r) ((res/Err _) (xhci/make-xhciprodring 0 0 0 0 0 0 nil 0 (vec)))))
+         (r-f (xhci/xhcitdenqres-ring (xhci/xhci-prod-enqueue-trb
+                (xhci/xhcitdenqres-ring (xhci/xhci-prod-enqueue-trb
+                  (xhci/xhcitdenqres-ring (xhci/xhci-prod-enqueue-trb r0 t1)) t1)) t1)))
+         (r-c3 (match (xhci/xhci-prod-ring-consume r-f 3) ((res/Ok r) r) ((res/Err _) r-f)))
+         (r-l2 (xhci/xhcitdenqres-ring (xhci/xhci-prod-enqueue-trb
+                 (xhci/xhcitdenqres-ring (xhci/xhci-prod-enqueue-trb r-c3 t1)) t1)))
+         (lnk-blocked (xhci/xhci-prod-enqueue-trb r-l2 t1))
+         (r-post (match (xhci/xhci-prod-ring-consume r-l2 1) ((res/Ok r) r) ((res/Err _) r-l2)))
+         (lnk-unblocked (xhci/xhci-prod-enqueue-trb r-post t1))
+         ;; Strict enum gating + rollback order + recovery pending-cmd & deadline
+         (es0 (match (xhci/xhci-enum-init (xhci/SPEED-FS) 1 1)
+                ((res/Ok e) e) ((res/Err _) (xhci/make-xhcienumstate 0 0 0 0 0 0 0 nil nil nil 0 -1 0 0 1 nil nil))))
+         (plan-from-p2 (xhci/xhci-enum-plan-ep0-eval es0 16))
+         (es-p3 (match (xhci/xhci-enum-step-order es0 3 (xhci/CC-SUCCESS) 0 0 0) ((res/Ok e) e) ((res/Err _) es0)))
+         (skip-3-to-5 (xhci/xhci-enum-step-order es-p3 5 (xhci/CC-SUCCESS) 0 0 0))
+         (es-p4 (match (xhci/xhci-enum-plan-ep0-eval es-p3 16) ((res/Ok e) e) ((res/Err _) es-p3)))
+         (skip-4-to-6 (xhci/xhci-enum-step-order es-p4 6 (xhci/CC-SUCCESS) 0 1 1))
+         (rb-beg (xhci/xhci-enum-rollback-begin es-p3 1000))
+         (rb-ooo (xhci/xhci-enum-rollback-apply-complete rb-beg (xhci/RB-DISABLE-SLOT) 1
+                   (xhci/xhcienumstate-pending-cmd-id rb-beg) (xhci/CC-SUCCESS)))
+         (rc0 (xhci/xhci-rec-on-ctx-read (xhci/xhci-rec-begin (xhci/CC-STALL) nil 200) (xhci/EP-STATE-HALTED)))
+         (rc-p (match (xhci/xhci-rec-next-cmd rc0) ((res/Ok p) (car p)) (_ rc0)))
+         (rc-ctx-while-pend (xhci/xhci-rec-on-ctx-read rc-p (xhci/EP-STATE-HALTED)))
+         (rc-second (xhci/xhci-rec-next-cmd rc-ctx-while-pend))
+         (rc-expired (xhci/xhci-rec-tick rc0 1000000))
+         ;; Control TD identity & malformed known descriptors
+         (ctd0 (xhci/xhci-ctrl-td-init 1 1 4096 4112 18))
+         (ctd-wrong-slot (xhci/xhci-ctrl-td-on-data ctd0 2 1 4096 (xhci/CC-SUCCESS) 0))
+         (ctd-d (xhci/xhci-ctrl-td-on-data ctd0 1 1 4096 (xhci/CC-SUCCESS) 0))
+         (ctd-wrong-ptr (xhci/xhci-ctrl-td-on-status ctd-d 1 1 4096 (xhci/CC-SUCCESS)))
+         (bad-ifc (bytes-of (list 9 2 21 0 1 1 0 128 50 5 4 0 0 1 7 5 129 3 8 0 10)))
+         (bad-ep (bytes-of (list 9 2 23 0 1 1 0 128 50 9 4 0 0 1 3 1 1 0 5 5 129 3 8)))
+         (bad-hid (bytes-of (list 9 2 31 0 1 1 0 128 50 9 4 0 0 1 3 1 1 0 6 33 1 1 0 1 7 5 129 3 8 0 10)))
+         (bad-dev-pfx (bytes-of (list 19 1 0 2 0 0 0 8))))
+    (list
+      (ck "xhci-scratchpad-full-span-unique-and-dcbaa-disjoint"
+          (and (not sp-over600) (not sp-over513) sp-fit600 (not sp-dup-pg)
+               (ht/drvstep-done ovl-res) (equal (ht/dev-outcome-token (ht/drvstep-out ovl-res)) "ERR_ARG")))
+      (ck "xhci-prod-link-not-overwritten-before-traversal"
+          (and (xhci/xhciprodring-link-live r-c3)
+               (not (xhci/xhcitdenqres-ok lnk-blocked)) (equal (xhci/xhcitdenqres-code lnk-blocked) "ERR_FULL")
+               (fx= (xhci/xhci-trb-cycle (at (xhci/xhciprodring-entries r-l2) 3)) 1)
+               (not (xhci/xhciprodring-link-live r-post))
+               (xhci/xhcitdenqres-ok lnk-unblocked)))
+      (ck "xhci-strict-enum-eval-gating-and-rollback-order"
+          (and (match plan-from-p2 ((res/Err e) (equal e "ERR_STATE")) (_ nil))
+               (match skip-3-to-5 ((res/Err e) (equal e "ERR_STATE")) (_ nil))
+               (match skip-4-to-6 ((res/Err e) (equal e "ERR_STATE")) (_ nil))
+               (xhci/xhcienumstate-quarantined rb-ooo) (xhci/xhcienumstate-slot-live rb-ooo)))
+      (ck "xhci-rec-preserves-pending-cmd-and-enforces-deadline"
+          (and (not (fx= (xhci/xhcirecstate-pending-cmd rc-ctx-while-pend) 0))
+               (match rc-second ((res/Err e) (equal e "ERR_STATE")) (_ nil))
+               (xhci/xhcirecstate-quarantined rc-expired)
+               (match (xhci/xhci-rec-next-cmd rc-expired) ((res/Err e) (equal e "ERR_STATE")) (_ nil))))
+      (ck "xhci-ctrl-td-identity-and-malformed-known-descriptors"
+          (and (not (xhci/xhcictrltd-data-seen ctd-wrong-slot))
+               (not (xhci/xhcictrltd-status-seen ctd-wrong-ptr))
+               (not (xhci/xhci-ctrl-td-can-parse-p ctd-wrong-ptr 8))
+               (match (xhci/xhci-parse-config-desc bad-ifc 21) ((res/Err e) (equal e "ERR_CORRUPT")) (_ nil))
+               (match (xhci/xhci-parse-config-desc bad-ep 23) ((res/Err e) (equal e "ERR_CORRUPT")) (_ nil))
+               (match (xhci/xhci-parse-config-desc bad-hid 31) ((res/Err e) (equal e "ERR_CORRUPT")) (_ nil))
+               (match (xhci/xhci-parse-dev-desc-prefix bad-dev-pfx 8) ((res/Err e) (equal e "ERR_CORRUPT")) (_ nil)))))))
+
+;; Regression tests for inputd overflow loss marker, cut barrier, Root 8 preservation, bounded retention & sensors.
+(def- test-inputd-sensor-regressions () -> (list (pair str bool))
+  (let* ((st0 (inpd/inputd-init 1 t 14 20 4 t 7))
+         (a1 (inpd/inputd-attach st0 1 (inpd/INPUT-CLASS-KBD) t 80 0 1000))
+         (r-ev (inpd/make-inputreport 1 1 (hid/HID-EV-KEY-DOWN) 4 0 0 0 nil nil 1050 1060 t 0 (list 4) 0 1060))
+         ;; H1/H5: 80 queued reports with budget=0 caps pending-q at 64 AND emits REC-LOSS (reason 3)!
+         (ov-res (inpd/inputd-process-rr-batch (inpd/inputdres-state a1) (put (map) 1 (repeat-rep r-ev 80 nil)) 0 1 14 1 1 1))
+         (ov-q (get-or (inpd/inputdstate-pending-q (inpd/inputdres-state ov-res)) 1 nil))
+         ;; M4/H4: cut barrier purges pre-cut queued report & refuses direct pre-cut submit; Root 8 refusal keeps pending-cut!
+         (enq-pre (inpd/inputd-enqueue-reports (inpd/inputdres-state a1) (put (map) 1 (list r-ev))))
+         (rs-cut (inpd/inputd-resync-request (inpd/inputdres-state enq-pre) 1 1 1 1 55 1 1200))
+         (pre-q-after (get-or (inpd/inputdstate-pending-q (inpd/inputdres-state rs-cut)) 1 nil))
+         (sub-pre (inpd/inputd-submit-report (inpd/inputdres-state rs-cut) r-ev 1 14 1 1 1))
+         (r-post (inpd/make-inputreport 1 1 (hid/HID-EV-KEY-DOWN) 5 0 0 0 nil nil 1250 1260 t 0 (list 5) 0 1260))
+         (r8-refuse (inpd/inputd-submit-report (inpd/inputdres-state rs-cut) r-post 1 99 1 1 1))
+         (r8-ok (inpd/inputd-submit-report (inpd/inputdres-state r8-refuse) r-post 1 14 1 1 1))
+         ;; M1/L2: retention stays frozen <= retain_last, empty-range ack waits for wm-advertised, seen-resyncs <= 64
+         (sr (inpd/inputd-handle-seq-reset (inpd/inputdres-state r8-ok) 1 1 77 2 2000))
+         ;; Freeze empty range (next_seq=3 > cur_last=2) with adv_seen=-1 BEFORE watermark -> MUST stay retaining!
+         (ack-early (inpd/inputd-handle-seq-reset-ack (inpd/inputdres-state sr) 1 7 2 77 3 -1))
+         (wm-adv (inpd/inputd-emit-watermark (inpd/inputdres-state ack-early) 2010))
+         (ack-done (inpd/inputd-handle-seq-reset-ack (inpd/inputdres-state wm-adv) 1 7 2 77 3 -1))
+         ;; Non-empty freeze at retain_last=2: subsequent records do NOT grow retain-buf!
+         (ack-frz (inpd/inputd-handle-seq-reset-ack (inpd/inputdres-state sr) 1 7 2 77 1 0))
+         (after-det (inpd/inputd-detach (inpd/inputdres-state ack-frz) 1 2050))
+         (st-spam (spam-resyncs (inpd/inputdres-state a1) 70 100 1100))
+         (spam-att (get-or (inpd/inputdstate-attachments st-spam) 1
+                     (inpd/make-inputattach 0 0 0 nil nil nil 0 0 0 0 nil 0 nil 0 nil 0 nil 0 0 0 0 0 nil 0 nil 0 0 0)))
+         ;; Sensor M3 + L3: expiry drives PWR-STOPPING + PowerLost(2); dead-man ACK emits PowerLost(1); PWR-UNKNOWN blocks on
+         (s0 (sens/sensor-kernel-init 1 10 1 100 (sens/LED-SOFTWARE) (sens/SENSOR-FLAG-CAPTURE-CUT)))
+         (s1 (sens/sensorstepres-state (sens/sensor-update-permit (sens/sensorkernelstate-with-led-readback s0 t) 2000 500)))
+         (s-on (sens/sensorstepres-state (sens/sensor-handle-power-ack
+                 (sens/sensorstepres-state (sens/sensor-issue-power-cmd s1 t 1 500)) 1 1 100 1 1 1 t)))
+         (tkt (match (sens/sensor-admit-capture s-on 600) ((res/Ok tk) tk) ((res/Err _) (sens/make-captureticket 0 0 nil))))
+         (s-exp (sens/sensor-check-expiry s-on 2000))
+         (s-exp-ren (sens/sensorstepres-state (sens/sensor-update-permit (sens/sensorstepres-state s-exp) 5000 2005)))
+         (old-del (sens/sensor-deliver-frame s-exp-ren (sens/captureticket-power-epoch tkt) (sens/captureticket-permit-gen tkt) 2010))
+         (s-exp-ack (sens/sensor-handle-power-ack (sens/sensorstepres-state s-exp) 1 1 100
+                      (sens/sensorkernelstate-pending-cmd-id (sens/sensorstepres-state s-exp)) 1 2 nil))
+         (s-dm (sens/sensorstepres-state (sens/sensor-channel-died s-on 800000)))
+         (s-dm-ack (sens/sensor-handle-power-ack s-dm 1 1 100 (sens/sensorkernelstate-pending-cmd-id s-dm) 1 2 nil))
+         (s-dm-late-obs (sens/sensor-handle-power-off-observed (sens/sensorstepres-state s-dm-ack) 1 1 100 1 (sens/POWER-OFF-DEADMAN) 805000))
+         (s-unk (sens/sensorstepres-state (sens/sensor-check-power-state s-on (sens/make-powerstatemsg 10 1 1 1 1 0 1 1 2) 1 1)))
+         (on-from-unk (sens/sensor-issue-power-cmd s-unk t 2 600)))
+    (list
+      (ck "inputd-queue-overflow-emits-loss-marker"
+          (and (fx<= (length ov-q) (inpd/INPUTD-MAX-Q-DEPTH)) (null ov-q)
+               (fx= (length (inpd/inputdres-records ov-res)) 1)
+               (fx= (inpd/inputrecord-kind (car (inpd/inputdres-records ov-res))) (inpd/REC-LOSS))
+               (fx= (inpd/inputrecord-reason (car (inpd/inputdres-records ov-res))) 3)))
+      (ck "inputd-cut-barrier-and-root8-preserves-pending-snapshot"
+          (and (null pre-q-after)
+               (not (inpd/inputdres-ok sub-pre)) (equal (inpd/inputdres-code sub-pre) "ERR_STALE")
+               (not (inpd/inputdres-ok r8-refuse)) (equal (inpd/inputdres-code r8-refuse) "ERR_RIGHTS")
+               (inpd/inputdres-ok r8-ok) (fx= (length (inpd/inputdres-records r8-ok)) 2)
+               (fx= (inpd/inputrecord-kind (car (cdr (inpd/inputdres-records r8-ok)))) (inpd/REC-SNAPSHOT))))
+      (ck "inputd-retention-wm-gated-frozen-and-bounded-seen-resyncs"
+          (and (inpd/inputdstate-retaining (inpd/inputdres-state ack-early))
+               (inpd/inputdstate-wm-advertised (inpd/inputdres-state wm-adv))
+               (not (inpd/inputdstate-retaining (inpd/inputdres-state ack-done)))
+               (fx= (length (inpd/inputdstate-retain-buf (inpd/inputdres-state after-det))) 2)
+               (fx<= (length (inpd/inputattach-seen-resyncs spam-att)) (inpd/INPUTD-MAX-SEEN-RESYNCS))))
+      (ck "sensor-expiry-shutdown-and-deadman-ack-powerlost"
+          (and (fx= (sens/sensorkernelstate-pwr-state (sens/sensorstepres-state s-exp)) (sens/PWR-STOPPING))
+               (match old-del ((res/Err e) (equal e "ERR_REVOKED")) (_ nil))
+               (sens/sensorstepres-ok s-exp-ack)
+               (fx= (length (sens/sensorkernelstate-power-lost-log (sens/sensorstepres-state s-exp-ack))) 1)
+               (fx= (sens/powerlostmsg-cause (car (sens/sensorkernelstate-power-lost-log (sens/sensorstepres-state s-exp-ack))))
+                    (sens/POWER-OFF-EXPIRED))
+               (sens/sensorstepres-ok s-dm-ack) (not (sens/sensorstepres-ok s-dm-late-obs))
+               (fx= (length (sens/sensorkernelstate-power-lost-log (sens/sensorstepres-state s-dm-ack))) 1)
+               (fx= (sens/powerlostmsg-cause (car (sens/sensorkernelstate-power-lost-log (sens/sensorstepres-state s-dm-ack))))
+                    (sens/POWER-OFF-DEADMAN))))
+      (ck "sensor-pwr-unknown-blocks-power-on"
+          (and (not (sens/sensorstepres-ok on-from-unk))
+               (equal (sens/sensorstepres-code on-from-unk) "ERR_STATE")
+               (sens/sensorstepres-needs-fresh-off on-from-unk))))))
+
+;; Regression tests for full DCBAA span, overflow-free 52-bit DMA bounds, monotonic cmd-id matching,
+;; overflow cut-us repair barrier, fail-closed retention, resync-floor dedup, late renewal & off-cause preservation.
+(def- test-hardening-regressions () -> (list (pair str bool))
+  (let* (;; xHCI: full (MaxSlotsEn+1)*8 DCBAA overlap (dcbaa=4096, dcbaa-bytes=264 -> [4096,4360), sp-arr=4160 overlaps!)
+         (s-dcbaa-ovl (ht/make-drvstate 5 (vec 4096 8192 12288 16384 160 32 512 80 32 64 1 4160 4096 65536 0 0 264 64 64 64 32768 64 2)
+                        (bytes-of (list 0 96 0 0 0 0 0 0))))
+         (r-dcbaa-ovl (xhci/xhci-init-step s-dcbaa-ovl (ht/EvRead 9 1 0)))
+         ;; xHCI: DCBAA full span extends past iova-hi (dcbaa=65472, dcbaa-bytes=264 -> 65472+264 > 65536)
+         (s-dcbaa-oob (ht/make-drvstate 5 (vec 65472 8192 12288 16384 160 32 512 80 32 64 0 0 4096 65536 0 0 264 64 64 64 32768 64 2) ""))
+         (r-dcbaa-oob (xhci/xhci-init-step s-dcbaa-oob (ht/EvRead 9 1 0)))
+         ;; xHCI: overflow-free subtractive span check & 52-bit IOMMU ceiling (rejects near-fixnum-max wrap)
+         (max-fx (fx- (fxshl 1 60) 1))
+         (wrap-arr (xhci/xhci-scratchpad-ok-p 16 (fx- max-fx 63) 0 max-fx))
+         (wrap-pg (xhci/xhci-scratchpad-pages-ok-p 1 (list (fx- max-fx 4095)) 0 max-fx))
+         (over-52 (xhci/xhci-scratchpad-ok-p 1 4096 0 (fx+ (acc/os-dev-max) 4096)))
+         ;; xHCI: monotonic cmd-id rejects wrong cmd-id on phase-4 EvalCtx, delayed ConfigEp on rollback DC=1, & recovery
+         (es0 (match (xhci/xhci-enum-init (xhci/SPEED-FS) 1 1)
+                ((res/Ok e) e) ((res/Err _) (xhci/make-xhcienumstate 0 0 0 0 0 0 0 nil nil nil 0 -1 0 0 1 nil nil))))
+         (es-p3 (match (xhci/xhci-enum-step-order es0 3 (xhci/CC-SUCCESS) 0 0 0) ((res/Ok e) e) ((res/Err _) es0)))
+         (es-p4 (match (xhci/xhci-enum-plan-ep0-eval es-p3 16) ((res/Ok e) e) ((res/Err _) es-p3)))
+         (p4-cid (xhci/xhcienumstate-pending-cmd-id es-p4))
+         (p4-bad-cid (xhci/xhci-enum-step-order es-p4 5 (xhci/CC-SUCCESS) (fx- p4-cid 1) 0 0))
+         (es-p5 (match (xhci/xhci-enum-step-order es-p4 5 (xhci/CC-SUCCESS) p4-cid 0 0) ((res/Ok e) e) ((res/Err _) es-p4)))
+         (ord-cfg-cid (xhci/xhcienumstate-next-cmd-id es-p5))
+         (es-cfg (match (xhci/xhci-enum-step-order es-p5 6 (xhci/CC-SUCCESS) 0 1 1) ((res/Ok e) e) ((res/Err _) es-p5)))
+         (rb-beg (xhci/xhci-enum-rollback-begin es-cfg 1000))
+         (rb-delayed (xhci/xhci-enum-rollback-apply-complete rb-beg (xhci/TRB-CONFIGURE-EP) 1 ord-cfg-cid (xhci/CC-SUCCESS)))
+         (rc0 (xhci/xhci-rec-on-ctx-read (xhci/xhci-rec-begin (xhci/CC-STALL) nil 300) (xhci/EP-STATE-HALTED)))
+         (rc-p (match (xhci/xhci-rec-next-cmd rc0) ((res/Ok p) (car p)) (_ rc0)))
+         (rc-wrong-cid (xhci/xhci-rec-on-cmd-complete rc-p (xhci/TRB-RESET-EP) 999 (xhci/CC-SUCCESS)))
+         ;; inputd: overflow REC-LOSS advances cut-us & purges pre-loss queued baselines (never repairs newer loss!)
+         (id0 (inpd/inputdres-state (inpd/inputd-attach (inpd/inputd-init 1 t 14 20 4 t 7) 1 (inpd/INPUT-CLASS-KBD) t 80 0 1000)))
+         (rs-c (inpd/inputdres-state (inpd/inputd-resync-request id0 1 1 1 1 10 1 1200)))
+         (r-old (inpd/make-inputreport 1 1 (hid/HID-EV-KEY-DOWN) 4 0 0 0 nil nil 1250 1260 t 0 (list 4) 0 1260))
+         (r-drop (inpd/make-inputreport 1 1 (hid/HID-EV-KEY-DOWN) 5 0 0 0 nil nil 1990 2000 t 0 (list 5) 0 2000))
+         (ov-batch (inpd/inputd-process-rr-batch rs-c (put (map) 1 (append (repeat-rep r-old 64 nil) (list r-drop))) 4 1 14 1 1 1))
+         (ov-st (inpd/inputdres-state ov-batch))
+         (ov-pre-sub (inpd/inputd-submit-report ov-st r-old 1 14 1 1 1))
+         ;; inputd: unfrozen retain-buf fails closed at INPUTD-MAX-RETAIN (256), never evicts SeqReset/Inventory!
+         (sr0 (inpd/inputdres-state (inpd/inputd-handle-seq-reset id0 1 1 88 2 2000)))
+         (wm-sp (spam-watermarks sr0 300 3000 0 0))
+         (sr-full (car wm-sp))
+         (ack-all (inpd/inputd-handle-seq-reset-ack sr-full 1 7 2 88 1 0))
+         (ack-3 (inpd/inputd-handle-seq-reset-ack sr-full 1 7 2 88 3 0))
+         ;; inputd: seen-resyncs high-water floor rejects replayed ID 1 after 64 newer requests (IDs 1..65)
+         (rs65 (spam-resyncs id0 65 1 1100))
+         (cut-before (inpd/inputattach-cut-us (get-or (inpd/inputdstate-attachments rs65) 1
+                       (inpd/make-inputattach 0 0 0 nil nil nil 0 0 0 0 nil 0 nil 0 nil 0 nil 0 0 0 0 0 nil 0 nil 0 0 0))))
+         (rs-replay1 (inpd/inputd-resync-request rs65 1 1 1 1 1 1 9999))
+         (cut-after (inpd/inputattach-cut-us (get-or (inpd/inputdstate-attachments (inpd/inputdres-state rs-replay1)) 1
+                      (inpd/make-inputattach 0 0 0 nil nil nil 0 0 0 0 nil 0 nil 0 nil 0 nil 0 0 0 0 0 nil 0 nil 0 0 0))))
+         ;; sensor: late renewal after expiry (no check-expiry tick) bumps permit-gen and fences old tickets!
+         (s0 (sens/sensor-kernel-init 1 10 1 100 (sens/LED-SOFTWARE) (sens/SENSOR-FLAG-CAPTURE-CUT)))
+         (s1 (sens/sensorstepres-state (sens/sensor-update-permit (sens/sensorkernelstate-with-led-readback s0 t) 2000 500)))
+         (s-on (sens/sensorstepres-state (sens/sensor-handle-power-ack
+                 (sens/sensorstepres-state (sens/sensor-issue-power-cmd s1 t 1 500)) 1 1 100 1 1 1 t)))
+         (tk (match (sens/sensor-admit-capture s-on 600) ((res/Ok x) x) ((res/Err _) (sens/make-captureticket 0 0 nil))))
+         (s-timely (sens/sensorstepres-state (sens/sensor-update-permit s-on 4000 1500)))
+         (del-timely (sens/sensor-deliver-frame s-timely (sens/captureticket-power-epoch tk) (sens/captureticket-permit-gen tk) 1600))
+         (s-late (sens/sensorstepres-state (sens/sensor-update-permit s-on 9000 2010)))
+         (del-late (sens/sensor-deliver-frame s-late (sens/captureticket-power-epoch tk) (sens/captureticket-permit-gen tk) 2500))
+         ;; sensor: replacement off command during dead-man / expiry PWR-STOPPING preserves pending-off-cause!
+         (dm1 (sens/sensorstepres-state (sens/sensor-channel-died s-on 800000)))
+         (dm-rep (sens/sensorstepres-state (sens/sensor-issue-power-cmd dm1 nil 10 810)))
+         (dm-ack (sens/sensorstepres-state (sens/sensor-handle-power-ack dm-rep 1 1 100 10 1 2 nil)))
+         (ex1 (sens/sensorstepres-state (sens/sensor-check-expiry s-on 2000)))
+         (ex-rep (sens/sensorstepres-state (sens/sensor-issue-power-cmd ex1 nil 10 2010)))
+         (ex-ack (sens/sensorstepres-state (sens/sensor-handle-power-ack ex-rep 1 1 100 10 1 2 nil))))
+    (list
+      (ck "xhci-dcbaa-full-span-and-overflow-free-52bit-bounds"
+          (and (ht/drvstep-done r-dcbaa-ovl) (equal (ht/dev-outcome-token (ht/drvstep-out r-dcbaa-ovl)) "ERR_ARG")
+               (ht/drvstep-done r-dcbaa-oob) (equal (ht/dev-outcome-token (ht/drvstep-out r-dcbaa-oob)) "ERR_ARG")
+               (not wrap-arr) (not wrap-pg) (not over-52)))
+      (ck "xhci-monotonic-cmd-id-gates-eval-rollback-and-recovery"
+          (and (match p4-bad-cid ((res/Err e) (equal e "ERR_STATE")) (_ nil))
+               (xhci/xhcienumstate-quarantined rb-delayed)
+               (xhci/xhcienumstate-ep-configured rb-delayed)
+               (xhci/xhcienumstate-slot-live rb-delayed)
+               (fx= (car (xhci/xhcienumstate-rb-plan rb-delayed)) (xhci/RB-DECONFIG-EP))
+               (xhci/xhcirecstate-quarantined rc-wrong-cid)))
+      (ck "inputd-overflow-advances-cut-and-purges-pre-loss-baselines"
+          (and (fx= (length (inpd/inputdres-records ov-batch)) 1)
+               (fx= (inpd/inputrecord-kind (car (inpd/inputdres-records ov-batch))) (inpd/REC-LOSS))
+               (null (get-or (inpd/inputdstate-pending-q ov-st) 1 nil))
+               (not (inpd/inputdres-ok ov-pre-sub)) (equal (inpd/inputdres-code ov-pre-sub) "ERR_STALE")))
+      (ck "inputd-retain-buf-fails-closed-and-preserves-seqreset-inventory"
+          (and (fx= (car (cdr wm-sp)) 254) (fx= (cdr (cdr wm-sp)) 46)
+               (fx= (inpd/inputdstate-next-in-seq sr-full) 257)
+               (fx= (length (inpd/inputdres-records ack-all)) 256)
+               (fx= (inpd/inputrecord-in-seq (car (inpd/inputdres-records ack-all))) 1)
+               (fx= (inpd/inputrecord-kind (car (inpd/inputdres-records ack-all))) (inpd/REC-SEQ-RESET))
+               (fx= (inpd/inputrecord-kind (car (cdr (inpd/inputdres-records ack-all)))) (inpd/REC-INVENTORY))
+               (fx= (length (inpd/inputdres-records ack-3)) 254)
+               (fx= (inpd/inputrecord-in-seq (car (inpd/inputdres-records ack-3))) 3)))
+      (ck "inputd-resync-floor-deduplicates-evicted-replay"
+          (and (inpd/inputdres-ok rs-replay1) (null (inpd/inputdres-records rs-replay1))
+               (fx= cut-before cut-after)))
+      (ck "sensor-late-renewal-fences-expired-tickets-and-off-preserves-cause"
+          (and (match del-timely ((res/Ok v) v) (_ nil))
+               (match del-late ((res/Err e) (equal e "ERR_REVOKED")) (_ nil))
+               (fx= (length (sens/sensorkernelstate-power-lost-log dm-ack)) 1)
+               (fx= (sens/powerlostmsg-cause (car (sens/sensorkernelstate-power-lost-log dm-ack))) (sens/POWER-OFF-DEADMAN))
+               (fx= (length (sens/sensorkernelstate-power-lost-log ex-ack)) 1)
+               (fx= (sens/powerlostmsg-cause (car (sens/sensorkernelstate-power-lost-log ex-ack))) (sens/POWER-OFF-EXPIRED)))))))
+
+;; Regression tests for deferred overflow loss under ERR_FULL, full overflow t_lo interval, stale-epoch
+;; batch filtering, DCBAA vs CRCR/ERSTBA/ERDP disjointness, controller-scoped cmd-seq & expiry shutdown.
+(def- test-final-polish-regressions () -> (list (pair str bool))
+  (let* (;; inputd: overflow when retain-buf is full (256 records) defers REC-LOSS, blocks watermark,
+         ;; and emits REC-LOSS covering [earliest_purged_t_lo, overflow_t_hi] BEFORE later watermark!
+         (id0 (inpd/inputdres-state (inpd/inputd-attach (inpd/inputd-init 1 t 14 20 4 t 7) 1 (inpd/INPUT-CLASS-KBD) t 80 0 1000)))
+         (sr0 (inpd/inputdres-state (inpd/inputd-handle-seq-reset id0 1 1 88 2 1100)))
+         (sr-full (car (spam-watermarks sr0 254 1200 0 0)))
+         (r-kd (inpd/make-inputreport 1 1 (hid/HID-EV-KEY-DOWN) 4 0 0 0 nil nil 3000000 3000010 t 0 (list 4) 0 3000010))
+         (r-ku (inpd/make-inputreport 1 1 (hid/HID-EV-KEY-UP) 4 0 0 0 nil nil 3005990 3006000 t 0 nil 0 3006000))
+         (b1 (inpd/inputd-process-rr-batch sr-full (put (map) 1 (repeat-rep r-kd 64 nil)) 1 1 14 1 1 1))
+         (b2 (inpd/inputd-process-rr-batch (inpd/inputdres-state b1) (put (map) 1 (list r-ku)) 1 1 14 1 1 1))
+         (st-b2 (inpd/inputdres-state b2))
+         (att-b2 (get-or (inpd/inputdstate-attachments st-b2) 1
+                   (inpd/make-inputattach 0 0 0 nil nil nil 0 0 0 0 nil 0 nil 0 nil 0 nil 0 0 0 0 0 nil 0 nil 0 0 0)))
+         (wm-blocked (inpd/inputd-emit-watermark st-b2 3007000))
+         (st-acked (inpd/inputdres-state (inpd/inputd-handle-seq-reset-ack st-b2 1 7 2 88 1 0)))
+         (wm-after (inpd/inputd-emit-watermark st-acked 3007000))
+         (wm-recs (inpd/inputdres-records wm-after))
+         (att-after (get-or (inpd/inputdstate-attachments (inpd/inputdres-state wm-after)) 1
+                      (inpd/make-inputattach 0 0 0 nil nil nil 0 0 0 0 nil 0 nil 0 nil 0 nil 0 0 0 0 0 nil 0 nil 0 0 0)))
+         ;; inputd: overflow REC-LOSS t_lo spans earliest purged report (1250), not only overflow tail (1990)
+         (r-kd0 (inpd/make-inputreport 1 1 (hid/HID-EV-KEY-DOWN) 4 0 0 0 nil nil 1250 1260 t 0 (list 4) 0 1260))
+         (r-ov2 (inpd/make-inputreport 1 1 (hid/HID-EV-KEY-UP) 5 0 0 0 nil nil 1990 2000 t 0 nil 0 2000))
+         (ov-span (inpd/inputd-process-rr-batch id0 (put (map) 1 (append (repeat-rep r-kd0 64 nil) (list r-ov2))) 0 1 14 1 1 1))
+         (ov-loss-rec (car (inpd/inputdres-records ov-span)))
+         ;; inputd: stale pre-replug batch (epoch 1) CANNOT overflow or move live epoch-2 cut-us!
+         (id-ep2 (inpd/inputdres-state (inpd/inputd-attach id0 1 (inpd/INPUT-CLASS-KBD) t 80 0 2000)))
+         (r-live2 (inpd/make-inputreport 1 2 (hid/HID-EV-KEY-DOWN) 6 0 0 0 nil nil 2100 2110 t 0 (list 6) 0 2110))
+         (id-q2 (inpd/inputdres-state (inpd/inputd-enqueue-reports id-ep2 (put (map) 1 (list r-live2)))))
+         (r-stale1 (inpd/make-inputreport 1 1 (hid/HID-EV-KEY-DOWN) 4 0 0 0 nil nil 9000 9010 t 0 (list 4) 0 9010))
+         (stale-ov (inpd/inputd-process-rr-batch id-q2 (put (map) 1 (repeat-rep r-stale1 80 nil)) 0 1 14 1 1 1))
+         (att-ep2 (get-or (inpd/inputdstate-attachments (inpd/inputdres-state stale-ov)) 1
+                    (inpd/make-inputattach 0 0 0 nil nil nil 0 0 0 0 nil 0 nil 0 nil 0 nil 0 0 0 0 0 nil 0 nil 0 0 0)))
+         ;; xHCI: full DCBAA [4096,4360) overlap with CRCR / ERSTBA / ERDP rejected; disjoint accepted
+         (s-ovl-crcr (ht/make-drvstate 5 (vec 4096 4160 12288 16384 160 32 512 80 32 64 0 0 4096 65536 0 0 264 64 64 64 32768 64 2) ""))
+         (s-ovl-erst (ht/make-drvstate 5 (vec 4096 8192 4160 16384 160 32 512 80 32 64 0 0 4096 65536 0 0 264 64 64 64 32768 64 2) ""))
+         (s-ovl-erdp (ht/make-drvstate 5 (vec 4096 8192 12288 4160 160 32 512 80 32 64 0 0 4096 65536 0 0 264 64 64 64 32768 64 2) ""))
+         (s-disj-ok (ht/make-drvstate 5 (vec 4096 8192 12288 16384 160 32 512 80 32 64 0 0 4096 65536 0 0 264 64 64 64 32768 64 2) ""))
+         (r-ovl-crcr (xhci/xhci-init-step s-ovl-crcr (ht/EvRead 9 1 0)))
+         (r-ovl-erst (xhci/xhci-init-step s-ovl-erst (ht/EvRead 9 1 0)))
+         (r-ovl-erdp (xhci/xhci-init-step s-ovl-erdp (ht/EvRead 9 1 0)))
+         (r-disj-ok (xhci/xhci-init-step s-disj-ok (ht/EvRead 9 1 0)))
+         ;; xHCI: controller-scoped cmd-seq across recoveries & ordinary ConfigEp pending-cmd-id gating
+         (bad-seq (xhci/xhci-enum-init (xhci/SPEED-FS) 1 0))
+         (es0 (match (xhci/xhci-enum-init (xhci/SPEED-FS) 1 50)
+                ((res/Ok e) e) ((res/Err _) (xhci/make-xhcienumstate 0 0 0 0 0 0 0 nil nil nil 0 -1 0 0 1 nil nil))))
+         (es-p3 (match (xhci/xhci-enum-step-order es0 3 (xhci/CC-SUCCESS) 0 0 0) ((res/Ok e) e) ((res/Err _) es0)))
+         (es-p5 (match (xhci/xhci-enum-plan-ep0-eval es-p3 8) ((res/Ok e) e) ((res/Err _) es-p3)))
+         (es-cfg (match (xhci/xhci-enum-step-order es-p5 6 (xhci/CC-SUCCESS) 0 1 1) ((res/Ok e) e) ((res/Err _) es-p5)))
+         (cfg-bad-cid (xhci/xhci-enum-step-order es-cfg 7 (xhci/CC-SUCCESS) 0 1 1))
+         (cfg-ok-cid (xhci/xhci-enum-step-order es-cfg 7 (xhci/CC-SUCCESS) (xhci/xhcienumstate-pending-cmd-id es-cfg) 1 1))
+         (rec1-a (xhci/xhci-rec-on-ctx-read (xhci/xhci-rec-begin (xhci/CC-STALL) nil 700) (xhci/EP-STATE-HALTED)))
+         (rec1-p (match (xhci/xhci-rec-next-cmd rec1-a) ((res/Ok p) (car p)) (_ rec1-a)))
+         (rec1-cid (xhci/xhcirecstate-pending-cmd-id rec1-p))
+         (rec2-a (xhci/xhci-rec-on-ctx-read (xhci/xhci-rec-begin (xhci/CC-STALL) nil (xhci/xhcirecstate-next-cmd-id rec1-p))
+                                            (xhci/EP-STATE-HALTED)))
+         (rec2-p (match (xhci/xhci-rec-next-cmd rec2-a) ((res/Ok p) (car p)) (_ rec2-a)))
+         (rec2-delayed-rec1 (xhci/xhci-rec-on-cmd-complete rec2-p (xhci/TRB-RESET-EP) rec1-cid (xhci/CC-SUCCESS)))
+         ;; sensor: late renewal on expired PWR-ON drives expiry shutdown (PWR-STOPPING, cause 2) & blocks capture until off
+         (s0 (sens/sensor-kernel-init 1 10 1 100 (sens/LED-SOFTWARE) (sens/SENSOR-FLAG-CAPTURE-CUT)))
+         (s1 (sens/sensorstepres-state (sens/sensor-update-permit (sens/sensorkernelstate-with-led-readback s0 t) 2000 500)))
+         (s-on (sens/sensorstepres-state (sens/sensor-handle-power-ack
+                 (sens/sensorstepres-state (sens/sensor-issue-power-cmd s1 t 1 500)) 1 1 100 1 1 1 t)))
+         (late-res (sens/sensor-update-permit s-on 9000 2010))
+         (st-late (sens/sensorstepres-state late-res))
+         (cap-blocked (sens/sensor-admit-capture st-late 2020))
+         (ren-while-stopping (sens/sensor-update-permit st-late 9000 2030))
+         (off-ack (sens/sensor-handle-power-ack st-late 1 1 100 (sens/sensorkernelstate-pending-cmd-id st-late) 1 2 nil))
+         (ren-after-off (sens/sensor-update-permit (sens/sensorstepres-state off-ack) 9000 2050)))
+    (list
+      (ck "inputd-overflow-full-retain-defers-loss-and-blocks-watermark"
+          (and (not (inpd/inputdres-ok b2)) (equal (inpd/inputdres-code b2) "ERR_FULL")
+               (null (get-or (inpd/inputdstate-pending-q st-b2) 1 nil))
+               (inpd/inputattach-loss-pending att-b2) (inpd/inputattach-loss-outstanding att-b2)
+               (fx= (inpd/inputattach-cut-us att-b2) 3006000)
+               (not (inpd/inputdres-ok wm-blocked)) (equal (inpd/inputdres-code wm-blocked) "ERR_FULL")
+               (inpd/inputdres-ok wm-after) (fx= (length wm-recs) 2)
+               (fx= (inpd/inputrecord-kind (car wm-recs)) (inpd/REC-LOSS))
+               (fx= (inpd/inputrecord-t-lo-us (car wm-recs)) 3000000)
+               (fx= (inpd/inputrecord-t-hi-us (car wm-recs)) 3006000)
+               (fx= (inpd/inputrecord-kind (car (cdr wm-recs))) (inpd/REC-WATERMARK))
+               (not (inpd/inputattach-loss-pending att-after)) (inpd/inputattach-loss-outstanding att-after)))
+      (ck "inputd-overflow-loss-covers-earliest-purged-and-overflow-t-lo"
+          (and (fx= (inpd/inputrecord-kind ov-loss-rec) (inpd/REC-LOSS))
+               (fx= (inpd/inputrecord-t-lo-us ov-loss-rec) 1250)
+               (fx= (inpd/inputrecord-t-hi-us ov-loss-rec) 2000)))
+      (ck "inputd-stale-epoch-batch-cannot-trigger-overflow-or-move-cut"
+          (and (inpd/inputdres-ok stale-ov) (null (inpd/inputdres-records stale-ov))
+               (not (inpd/inputattach-loss-outstanding att-ep2)) (fx= (inpd/inputattach-cut-us att-ep2) 2000)
+               (fx= (length (get-or (inpd/inputdstate-pending-q (inpd/inputdres-state stale-ov)) 1 nil)) 1)))
+      (ck "xhci-dcbaa-full-span-disjoint-from-crcr-erstba-erdp"
+          (and (ht/drvstep-done r-ovl-crcr) (equal (ht/dev-outcome-token (ht/drvstep-out r-ovl-crcr)) "ERR_ARG")
+               (ht/drvstep-done r-ovl-erst) (equal (ht/dev-outcome-token (ht/drvstep-out r-ovl-erst)) "ERR_ARG")
+               (ht/drvstep-done r-ovl-erdp) (equal (ht/dev-outcome-token (ht/drvstep-out r-ovl-erdp)) "ERR_ARG")
+               (not (ht/drvstep-done r-disj-ok))))
+      (ck "xhci-controller-scoped-cmd-seq-and-config-ep-pending-id"
+          (and (match bad-seq ((res/Err e) (equal e "ERR_ARG")) (_ nil))
+               (fx= (xhci/xhcienumstate-next-cmd-id es0) 52)
+               (fx= (xhci/xhcienumstate-pending-cmd es-cfg) (xhci/TRB-CONFIGURE-EP))
+               (match cfg-bad-cid ((res/Err e) (equal e "ERR_STATE")) (_ nil))
+               (match cfg-ok-cid ((res/Ok e) (fx= (xhci/xhcienumstate-phase e) 7)) (_ nil))
+               (fx> (xhci/xhcirecstate-pending-cmd-id rec2-p) rec1-cid)
+               (xhci/xhcirecstate-quarantined rec2-delayed-rec1)))
+      (ck "sensor-late-renewal-triggers-expiry-shutdown-and-blocks-capture-until-off"
+          (and (not (sens/sensorstepres-ok late-res)) (equal (sens/sensorstepres-code late-res) "ERR_REVOKED")
+               (sens/sensorstepres-needs-fresh-off late-res)
+               (fx= (sens/sensorkernelstate-pwr-state st-late) (sens/PWR-STOPPING))
+               (fx= (sens/sensorkernelstate-pending-off-cause st-late) (sens/POWER-OFF-EXPIRED))
+               (match cap-blocked ((res/Err e) (equal e "ERR_STATE")) (_ nil))
+               (not (sens/sensorstepres-ok ren-while-stopping))
+               (equal (sens/sensorstepres-code ren-while-stopping) "ERR_STATE")
+               (sens/sensorstepres-ok off-ack)
+               (fx= (length (sens/sensorkernelstate-power-lost-log (sens/sensorstepres-state off-ack))) 1)
+               (fx= (sens/powerlostmsg-cause (car (sens/sensorkernelstate-power-lost-log (sens/sensorstepres-state off-ack))))
+                    (sens/POWER-OFF-EXPIRED))
+               (sens/sensorstepres-ok ren-after-off))))))
+
+;; Regression tests for real xHCI ring/DCBAA/ERST-seg1 byte spans, MaxSlotsEn clamping, and
+;; inputd deferred REC-LOSS flushing with captured loss-pend-req-gen across all record-emitting calls.
+(def- test-real-ring-and-flush-regressions () -> (list (pair str bool))
+  (let* (;; xHCI M1: crcr=8192 with 256 TRBs (4096 B -> [8192,12288)), dcbaa=8256 with MaxSlots=32 -> ERR_ARG!
+         (s-m1 (ht/make-drvstate 5 (vec 8256 8192 16384 20480 160 32 512 80 32 64 0 0 4096 65536 0 0 264 256 64 64 24576 64 2) ""))
+         (r-m1 (xhci/xhci-init-step s-m1 (ht/EvRead 9 1 0)))
+         ;; xHCI M1: dcbaa-bytes=72 clamps MaxSlotsEn = min(32, floor(72/8)-1) = 8 in CONFIG and final outcome
+         (s-clamp (ht/make-drvstate 5 (vec 4096 8192 12288 16384 160 32 512 80 32 64 0 0 4096 65536 0 0 72 256 64 64 20480 64 2) ""))
+         (r-clamp (xhci/xhci-init-step s-clamp (ht/EvRead 9 1 0)))
+         (r-clamp-fin (xhci/xhci-init-step (ht/drvstep-state r-clamp) (ht/EvRead 10 0 0)))
+         ;; xHCI M1: ERST seg1 overlap rejected; ERST bytes < 32 rejected; 1-segment ERST (seg1-trbs=0) writes ERSTSZ=1
+         (s-seg1-ovl (ht/make-drvstate 5 (vec 4096 8192 12288 16384 160 32 512 80 16 64 0 0 4096 65536 0 0 264 64 64 64 16448 64 2) ""))
+         (r-seg1-ovl (xhci/xhci-init-step s-seg1-ovl (ht/EvRead 9 1 0)))
+         (s-erst-sm (ht/make-drvstate 5 (vec 4096 8192 12288 16384 160 32 512 80 16 64 0 0 4096 65536 0 0 264 64 16 64 20480 64 2) ""))
+         (r-erst-sm (xhci/xhci-init-step s-erst-sm (ht/EvRead 9 1 0)))
+         (s-1seg (ht/make-drvstate 5 (vec 4096 8192 12288 16384 160 32 512 80 16 64 0 0 4096 65536 0 0 264 64 64 64 0 0 1) ""))
+         (r-1seg (xhci/xhci-init-step s-1seg (ht/EvRead 9 1 0)))
+         ;; inputd L1: setup deferred overflow REC-LOSS when retain-buf is full (256 records), then ACK to free room
+         (id0 (inpd/inputdres-state (inpd/inputd-attach (inpd/inputd-init 1 t 14 20 4 t 7) 1 (inpd/INPUT-CLASS-KBD) t 80 0 1000)))
+         (sr0 (inpd/inputdres-state (inpd/inputd-handle-seq-reset id0 1 1 88 2 1100)))
+         (sr-full (car (spam-watermarks sr0 254 1200 0 0)))
+         (r-kd (inpd/make-inputreport 1 1 (hid/HID-EV-KEY-DOWN) 4 0 0 0 nil nil 3000000 3000010 t 0 (list 4) 0 3000010))
+         (r-ku (inpd/make-inputreport 1 1 (hid/HID-EV-KEY-UP) 4 0 0 0 nil nil 3005990 3006000 t 0 nil 0 3006000))
+         (b1 (inpd/inputd-process-rr-batch sr-full (put (map) 1 (repeat-rep r-kd 64 nil)) 1 1 14 1 1 1))
+         (st-pend (inpd/inputdres-state (inpd/inputd-process-rr-batch (inpd/inputdres-state b1) (put (map) 1 (list r-ku)) 1 1 14 1 1 1)))
+         (replug-blocked (inpd/inputd-attach st-pend 1 (inpd/INPUT-CLASS-KBD) t 80 0 3007000))
+         (st-ack (inpd/inputdres-state (inpd/inputd-handle-seq-reset-ack st-pend 1 7 2 88 1 0)))
+         ;; inputd-authorize flushes REC-LOSS (with captured req-gen=2 < new auth req-gen=3) BEFORE REC-AUTHORIZE + Snapshot!
+         (res-auth (inpd/inputd-authorize st-ack 1 1 1 nil t nil 3007000))
+         (ra-recs (inpd/inputdres-records res-auth))
+         ;; inputd-complete-snapshot-baseline flushes REC-LOSS strictly BEFORE REC-SNAPSHOT!
+         (res-snap (inpd/inputd-complete-snapshot-baseline st-ack 1 1 3006500 3006600 0 nil 0))
+         (rs-recs (inpd/inputdres-records res-snap))
+         ;; inputd-detach, inputd-revoke & inputd-attach (replug) flush old REC-LOSS strictly BEFORE their own records!
+         (res-det (inpd/inputd-detach st-ack 1 3007000))
+         (res-rev (inpd/inputd-revoke st-ack 1 3007000))
+         (res-replug (inpd/inputd-attach st-ack 1 (inpd/INPUT-CLASS-KBD) t 80 0 3007000))
+         (rp-recs (inpd/inputdres-records res-replug)))
+    (list
+      (ck "xhci-real-ring-span-overlap-and-dcbaa-clamp"
+          (and (ht/drvstep-done r-m1) (equal (ht/dev-outcome-token (ht/drvstep-out r-m1)) "ERR_ARG")
+               (not (ht/drvstep-done r-clamp))
+               (has-mmio-write-val (ht/drvstep-ops r-clamp) (fx+ 32 (xhci/XHCI-OP-CONFIG)) 8)
+               (has-mmio-write-val (ht/drvstep-ops r-clamp) (fx+ 544 (xhci/XHCI-RT-ERSTSZ)) 2)
+               (ht/drvstep-done r-clamp-fin) (fx= (ht/dev-outcome-tag (ht/drvstep-out r-clamp-fin)) 0)
+               (fx= (ht/dev-outcome-diag (ht/drvstep-out r-clamp-fin)) 8)))
+      (ck "xhci-erst-seg1-overlap-erst-size-and-1seg-erstsz"
+          (and (ht/drvstep-done r-seg1-ovl) (equal (ht/dev-outcome-token (ht/drvstep-out r-seg1-ovl)) "ERR_ARG")
+               (ht/drvstep-done r-erst-sm) (equal (ht/dev-outcome-token (ht/drvstep-out r-erst-sm)) "ERR_ARG")
+               (not (ht/drvstep-done r-1seg))
+               (has-mmio-write-val (ht/drvstep-ops r-1seg) (fx+ 544 (xhci/XHCI-RT-ERSTSZ)) 1)))
+      (ck "inputd-authorize-and-snapshot-flush-deferred-loss-first"
+          (and (inpd/inputdres-ok res-auth) (fx= (length ra-recs) 3)
+               (fx= (inpd/inputrecord-kind (car ra-recs)) (inpd/REC-LOSS))
+               (fx= (inpd/inputrecord-req-gen (car ra-recs)) 2)
+               (fx= (inpd/inputrecord-kind (car (cdr ra-recs))) (inpd/REC-AUTHORIZE))
+               (fx= (inpd/inputrecord-kind (car (cdr (cdr ra-recs)))) (inpd/REC-SNAPSHOT))
+               (fx= (inpd/inputrecord-req-gen (car (cdr (cdr ra-recs)))) 3)
+               (inpd/inputdres-ok res-snap) (fx= (length rs-recs) 2)
+               (fx= (inpd/inputrecord-kind (car rs-recs)) (inpd/REC-LOSS))
+               (fx= (inpd/inputrecord-kind (car (cdr rs-recs))) (inpd/REC-SNAPSHOT))))
+      (ck "inputd-detach-revoke-and-replug-flush-or-refuse-pending-loss"
+          (and (not (inpd/inputdres-ok replug-blocked)) (equal (inpd/inputdres-code replug-blocked) "ERR_FULL")
+               (inpd/inputdres-ok res-det) (fx= (length (inpd/inputdres-records res-det)) 2)
+               (fx= (inpd/inputrecord-kind (car (inpd/inputdres-records res-det))) (inpd/REC-LOSS))
+               (fx= (inpd/inputrecord-kind (car (cdr (inpd/inputdres-records res-det)))) (inpd/REC-DETACH))
+               (inpd/inputdres-ok res-rev) (fx= (length (inpd/inputdres-records res-rev)) 2)
+               (fx= (inpd/inputrecord-kind (car (inpd/inputdres-records res-rev))) (inpd/REC-LOSS))
+               (fx= (inpd/inputrecord-kind (car (cdr (inpd/inputdres-records res-rev)))) (inpd/REC-REVOKE))
+               (inpd/inputdres-ok res-replug) (fx= (length rp-recs) 3)
+               (fx= (inpd/inputrecord-kind (car rp-recs)) (inpd/REC-LOSS))
+               (fx= (inpd/inputrecord-attach-epoch (car rp-recs)) 1)
+               (fx= (inpd/inputrecord-kind (car (cdr rp-recs))) (inpd/REC-ATTACH))
+               (fx= (inpd/inputrecord-attach-epoch (car (cdr rp-recs))) 2))))))
+
+;; Regression tests for ERST DMA entry writes + DmaSync ordering, HCSPARAMS2.ERSTMax gating,
+;; xHCI segment size 16..4096 limits, replug pending-q clearing, and deferred-loss-first sequencing.
+(def- test-erst-replug-order-regressions () -> (list (pair str bool))
+  (let* (;; xHCI: ERST entries 0 & 1 DMA writes < DmaSync < Fence(FENCE-WRITE) < ERSTSZ & ERSTBA (2-seg and 1-seg)
+         (s-2seg (ht/make-drvstate 5 (vec 4096 8192 12288 16384 160 32 512 80 16 64 0 0 4096 65536 0 0 264 64 64 64 32768 64 2) ""))
+         (ops-2 (ht/drvstep-ops (xhci/xhci-init-step s-2seg (ht/EvRead 9 1 0))))
+         (i-e0a (find-wr-idx ops-2 1 12288 8 16384 0 0))
+         (i-e0s (find-wr-idx ops-2 1 12296 4 64 0 0))
+         (i-e0z (find-wr-idx ops-2 1 12300 4 0 0 0))
+         (i-e1a (find-wr-idx ops-2 1 12304 8 32768 0 0))
+         (i-e1s (find-wr-idx ops-2 1 12312 4 64 0 0))
+         (i-e1z (find-wr-idx ops-2 1 12316 4 0 0 0))
+         (i-sy2 (find-sync-idx ops-2 12288 32 (ht/DMA-TO-DEVICE) 0))
+         (i-fn2 (find-fence-idx ops-2 (ht/FENCE-WRITE) 0 i-sy2))
+         (i-sz2 (find-wr-idx ops-2 0 (fx+ 544 (xhci/XHCI-RT-ERSTSZ)) 4 2 0 0))
+         (i-ba2 (find-wr-idx ops-2 0 (fx+ 544 (xhci/XHCI-RT-ERSTBA)) 8 12288 0 0))
+         (s-1seg (ht/make-drvstate 5 (vec 4096 8192 12288 16384 160 32 512 80 16 64 0 0 4096 65536 0 0 264 64 64 16 0 0 1) ""))
+         (ops-1 (ht/drvstep-ops (xhci/xhci-init-step s-1seg (ht/EvRead 9 1 0))))
+         (i-1e0a (find-wr-idx ops-1 1 12288 8 16384 0 0))
+         (i-1e0s (find-wr-idx ops-1 1 12296 4 16 0 0))
+         (i-1e0z (find-wr-idx ops-1 1 12300 4 0 0 0))
+         (i-sy1 (find-sync-idx ops-1 12288 16 (ht/DMA-TO-DEVICE) 0))
+         (i-fn1 (find-fence-idx ops-1 (ht/FENCE-WRITE) 0 i-sy1))
+         (i-sz1 (find-wr-idx ops-1 0 (fx+ 544 (xhci/XHCI-RT-ERSTSZ)) 4 1 0 0))
+         (i-ba1 (find-wr-idx ops-1 0 (fx+ 544 (xhci/XHCI-RT-ERSTBA)) 8 12288 0 0))
+         ;; xHCI: 1-segment 16-TRB event ring wraps to seg 0 idx 0 and toggles ccs after 16th event
+         (ev1 (xhci/xhci-trb-make (xhci/TRB-EV-TRANSFER) 1 0 1 1 0 0 (fxshl (xhci/CC-SUCCESS) 24)))
+         (ev0 (xhci/xhci-trb-make (xhci/TRB-EV-TRANSFER) 0 0 1 1 0 0 (fxshl (xhci/CC-SUCCESS) 24)))
+         (s16 (vec-make 16 ev1))
+         (er1-res (xhci/xhci-evring-init 262144 16 0 0 s16 (vec)))
+         (er1-bad-s0 (xhci/xhci-evring-init 262144 15 0 0 (vec-make 15 ev1) (vec)))
+         (er1-bad-b1 (xhci/xhci-evring-init 262144 16 64 0 s16 (vec)))
+         (er1-bad-s1 (xhci/xhci-evring-init 262144 16 266240 15 s16 (vec-make 15 ev1)))
+         (er1 (match er1-res ((res/Ok e) e) ((res/Err _) (xhci/make-xhcieventring 0 0 0 0 0 0 0 (vec) (vec)))))
+         (p16 (poll-evring-n er1 16))
+         (er1-w (xhci/xhcievpollres-ring p16))
+         (p17-no (xhci/xhci-evring-poll er1-w))
+         (er1-c0 (xhci/make-xhcieventring 262144 16 0 0 0 0 0 (put s16 0 ev0) (vec)))
+         (p17-ok (xhci/xhci-evring-poll er1-c0))
+         ;; xHCI: HCSPARAMS2.ERSTMax=0 rejects 2-segment bring-up with ERR_NOSYS
+         (b0 (xhci/xhci-init-begin 4096 2048 8192 64 12288 64 16384 64 32768 64 160 0 nil 4096 65536))
+         (b1 (xhci/xhci-init-step (ht/drvstep-state (xhci/xhci-init-step b0 (ht/EvStart))) (ht/EvRead 1 32 0)))
+         (b2 (xhci/xhci-init-step (ht/drvstep-state b1) (ht/EvRead 2 16 0)))
+         (b3 (xhci/xhci-init-step (ht/drvstep-state b2) (ht/EvRead 12 0 0)))
+         (b4 (xhci/xhci-init-step (ht/drvstep-state b3) (ht/EvRead 3 4 0)))
+         (b5 (xhci/xhci-init-step (ht/drvstep-state b4) (ht/EvRead 4 512 0)))
+         (b6 (xhci/xhci-init-step (ht/drvstep-state b5) (ht/EvRead 7 1 0)))
+         (b7 (xhci/xhci-init-step (ht/drvstep-state b6) (ht/EvRead 8 0 0)))
+         (b8 (xhci/xhci-init-step (ht/drvstep-state b7) (ht/EvRead 11 0 0)))
+         (r-erstmax0 (xhci/xhci-init-step (ht/drvstep-state b8) (ht/EvRead 9 1 0)))
+         ;; xHCI: seg0-trbs < 16 (15), seg1-trbs < 16 (15), and > 4096 (4097) rejected with ERR_ARG
+         (s-seg0-15 (ht/make-drvstate 5 (vec 4096 8192 12288 16384 160 32 512 80 16 64 0 0 4096 65536 0 0 264 64 64 15 0 0 2) ""))
+         (s-seg1-15 (ht/make-drvstate 5 (vec 4096 8192 12288 16384 160 32 512 80 16 64 0 0 4096 65536 0 0 264 64 64 64 32768 15 2) ""))
+         (s-seg0-hi (ht/make-drvstate 5 (vec 4096 8192 12288 16384 160 32 512 80 16 64 0 0 4096 65536 0 0 264 64 64 4097 0 0 2) ""))
+         (r-seg0-15 (xhci/xhci-init-step s-seg0-15 (ht/EvRead 9 1 0)))
+         (r-seg1-15 (xhci/xhci-init-step s-seg1-15 (ht/EvRead 9 1 0)))
+         (r-seg0-hi (xhci/xhci-init-step s-seg0-hi (ht/EvRead 9 1 0)))
+         ;; inputd: 64 queued epoch-1 reports -> replug epoch-2 -> 1 epoch-2 report must NOT overflow or move cut
+         (id0 (inpd/inputdres-state (inpd/inputd-attach (inpd/inputd-init 1 t 14 20 4 t 7) 1 (inpd/INPUT-CLASS-KBD) t 80 0 1000)))
+         (r-ep1 (inpd/make-inputreport 1 1 (hid/HID-EV-KEY-DOWN) 4 0 0 0 nil nil 1100 1110 t 0 (list 4) 0 1110))
+         (id-q64 (inpd/inputdres-state (inpd/inputd-enqueue-reports id0 (put (map) 1 (repeat-rep r-ep1 64 nil)))))
+         (id-rp (inpd/inputdres-state (inpd/inputd-attach id-q64 1 (inpd/INPUT-CLASS-KBD) t 80 0 5000)))
+         (r-ep2 (inpd/make-inputreport 1 2 (hid/HID-EV-KEY-DOWN) 5 0 0 0 nil nil 6000 6010 t 0 (list 5) 0 6010))
+         (rp-b (inpd/inputd-process-rr-batch id-rp (put (map) 1 (list r-ep2)) 1 1 14 1 1 1))
+         (att-rp (get-or (inpd/inputdstate-attachments (inpd/inputdres-state rp-b)) 1
+                   (inpd/make-inputattach 0 0 0 nil nil nil 0 0 0 0 nil 0 nil 0 nil 0 nil 0 0 0 0 0 nil 0 nil 0 0 0)))
+         ;; inputd: att-1 deferred loss MUST get strictly lower in_seq than att-2 new overflow loss after reset ACK!
+         (id2 (inpd/inputdres-state (inpd/inputd-attach id0 2 (inpd/INPUT-CLASS-KBD) t 80 0 1000)))
+         (sr0 (inpd/inputdres-state (inpd/inputd-handle-seq-reset id2 1 1 99 2 1100)))
+         (sr-full (car (spam-watermarks sr0 254 1200 0 0)))
+         (r-a1a (inpd/make-inputreport 1 1 (hid/HID-EV-KEY-DOWN) 4 0 0 0 nil nil 3000000 3000010 t 0 (list 4) 0 3000010))
+         (r-a1b (inpd/make-inputreport 1 1 (hid/HID-EV-KEY-UP) 4 0 0 0 nil nil 3001000 3001010 t 0 nil 0 3001010))
+         (p1 (inpd/inputdres-state (inpd/inputd-process-rr-batch sr-full (put (map) 1 (repeat-rep r-a1a 64 nil)) 1 1 14 1 1 1)))
+         (p2 (inpd/inputdres-state (inpd/inputd-process-rr-batch p1 (put (map) 1 (list r-a1b)) 1 1 14 1 1 1)))
+         (p-ack (inpd/inputdres-state (inpd/inputd-handle-seq-reset-ack p2 1 7 2 99 1 0)))
+         (r-a2 (inpd/make-inputreport 2 1 (hid/HID-EV-KEY-DOWN) 6 0 0 0 nil nil 3002000 3002010 t 0 (list 6) 0 3002010))
+         (ord-b (inpd/inputd-process-rr-batch p-ack (put (map) 2 (repeat-rep r-a2 65 nil)) 0 1 14 1 1 1))
+         (ord-recs (inpd/inputdres-records ord-b)))
+    (list
+      (ck "xhci-erst-dma-entries-and-dmasync-before-erstba"
+          (and (ht/bus-ops-valid-p ops-2) (ht/bus-ops-valid-p ops-1)
+               (fx>= i-e0a 0) (fx>= i-e0s 0) (fx>= i-e0z 0)
+               (fx>= i-e1a 0) (fx>= i-e1s 0) (fx>= i-e1z 0)
+               (fx< i-e0a i-sy2) (fx< i-e0s i-sy2) (fx< i-e0z i-sy2)
+               (fx< i-e1a i-sy2) (fx< i-e1s i-sy2) (fx< i-e1z i-sy2)
+               (fx> i-fn2 i-sy2) (fx> i-sz2 i-fn2) (fx> i-ba2 i-fn2)
+               (fx>= i-1e0a 0) (fx>= i-1e0s 0) (fx>= i-1e0z 0)
+               (fx< i-1e0a i-sy1) (fx< i-1e0s i-sy1) (fx< i-1e0z i-sy1)
+               (fx> i-fn1 i-sy1) (fx> i-sz1 i-fn1) (fx> i-ba1 i-fn1)
+               (fx= (find-wr-idx ops-1 1 12304 8 0 0 0) -1)))
+      (ck "xhci-evring-1seg-16trb-wraps-and-toggles-ccs"
+          (and (match er1-res ((res/Ok _) t) ((res/Err _) nil))
+               (match er1-bad-s0 ((res/Err e) (equal e "ERR_ARG")) (_ nil))
+               (match er1-bad-b1 ((res/Err e) (equal e "ERR_ARG")) (_ nil))
+               (match er1-bad-s1 ((res/Err e) (equal e "ERR_ARG")) (_ nil))
+               (xhci/xhcievpollres-has-ev p16)
+               (fx= (xhci/xhcieventring-seg-idx er1-w) 0)
+               (fx= (xhci/xhcieventring-deq-idx er1-w) 0)
+               (fx= (xhci/xhcieventring-ccs er1-w) 0)
+               (fx= (xhci/xhcievpollres-erdp p16) (fxor 262144 (xhci/XHCI-ERDP-EHB)))
+               (not (xhci/xhcievpollres-has-ev p17-no))
+               (xhci/xhcievpollres-has-ev p17-ok)
+               (fx= (xhci/xhcieventring-seg-idx (xhci/xhcievpollres-ring p17-ok)) 0)
+               (fx= (xhci/xhcieventring-deq-idx (xhci/xhcievpollres-ring p17-ok)) 1)
+               (fx= (xhci/xhcieventring-ccs (xhci/xhcievpollres-ring p17-ok)) 0)))
+      (ck "xhci-hcsparams2-erstmax0-rejects-2seg-bringup"
+          (and (fx= (xhci/xhci-erst-max 0) 1) (fx= (xhci/xhci-erst-max 16) 2) (fx= (xhci/xhci-erst-max 48) 8)
+               (ht/drvstep-done r-erstmax0)
+               (equal (ht/dev-outcome-token (ht/drvstep-out r-erstmax0)) "ERR_NOSYS")))
+      (ck "xhci-seg-trbs-spec-bounds-16-to-4096"
+          (and (ht/drvstep-done r-seg0-15) (equal (ht/dev-outcome-token (ht/drvstep-out r-seg0-15)) "ERR_ARG")
+               (ht/drvstep-done r-seg1-15) (equal (ht/dev-outcome-token (ht/drvstep-out r-seg1-15)) "ERR_ARG")
+               (ht/drvstep-done r-seg0-hi) (equal (ht/dev-outcome-token (ht/drvstep-out r-seg0-hi)) "ERR_ARG")))
+      (ck "inputd-replug-clears-old-pending-q-no-spurious-overflow"
+          (and (inpd/inputdres-ok rp-b) (fx= (length (inpd/inputdres-records rp-b)) 2)
+               (fx= (inpd/inputrecord-kind (car (inpd/inputdres-records rp-b))) (inpd/REC-EVENT))
+               (fx= (inpd/inputrecord-attach-epoch (car (inpd/inputdres-records rp-b))) 2)
+               (fx= (inpd/inputrecord-kind (car (cdr (inpd/inputdres-records rp-b)))) (inpd/REC-SNAPSHOT))
+               (fx= (inpd/inputrecord-attach-epoch (car (cdr (inpd/inputdres-records rp-b)))) 2)
+               (not (inpd/inputattach-loss-outstanding att-rp))
+               (fx= (inpd/inputattach-cut-us att-rp) 5000)))
+      (ck "inputd-deferred-loss-sequenced-before-newer-batch-overflow-loss"
+          (and (inpd/inputdres-ok ord-b) (fx= (length ord-recs) 2)
+               (fx= (inpd/inputrecord-kind (car ord-recs)) (inpd/REC-LOSS))
+               (fx= (inpd/inputrecord-attachment (car ord-recs)) 1)
+               (fx= (inpd/inputrecord-kind (car (cdr ord-recs))) (inpd/REC-LOSS))
+               (fx= (inpd/inputrecord-attachment (car (cdr ord-recs))) 2)
+               (fx< (inpd/inputrecord-in-seq (car ord-recs)) (inpd/inputrecord-in-seq (car (cdr ord-recs)))))))))
+
+;; Helper: drive xhci-init-begin through capability/halt/reset reads to PAGESIZE (tag 9) with ERSTMax=1.
+(def- drive-xhci-to-pagesize ((seg1-base i64) (seg1-len i64)) -> ht/DrvStep
+  (let* ((b0 (xhci/xhci-init-begin 4096 2048 8192 64 12288 64 16384 16 seg1-base seg1-len 160 0 nil 4096 65536))
+         (b1 (xhci/xhci-init-step (ht/drvstep-state (xhci/xhci-init-step b0 (ht/EvStart))) (ht/EvRead 1 32 0)))
+         (b2 (xhci/xhci-init-step (ht/drvstep-state b1) (ht/EvRead 2 16 0)))
+         (b3 (xhci/xhci-init-step (ht/drvstep-state b2) (ht/EvRead 12 0 0)))
+         (b4 (xhci/xhci-init-step (ht/drvstep-state b3) (ht/EvRead 3 4 0)))
+         (b5 (xhci/xhci-init-step (ht/drvstep-state b4) (ht/EvRead 4 512 0)))
+         (b6 (xhci/xhci-init-step (ht/drvstep-state b5) (ht/EvRead 7 1 0)))
+         (b7 (xhci/xhci-init-step (ht/drvstep-state b6) (ht/EvRead 8 0 0)))
+         (b8 (xhci/xhci-init-step (ht/drvstep-state b7) (ht/EvRead 11 0 0))))
+    (xhci/xhci-init-step (ht/drvstep-state b8) (ht/EvRead 9 1 0))))
+
+;; Regression test: bring-up and xhci-evring-init enforce identical 1-segment ring contract (seg1-len=0 requires seg1-base=0).
+(def- test-xhci-1seg-contract-regression () -> (list (pair str bool))
+  (let* ((ev1 (xhci/xhci-trb-make (xhci/TRB-EV-TRANSFER) 1 0 1 1 0 0 (fxshl (xhci/CC-SUCCESS) 24)))
+         (s16 (vec-make 16 ev1))
+         (init-bad (drive-xhci-to-pagesize 32768 0))
+         (init-ok (drive-xhci-to-pagesize 0 0))
+         (ev-bad (xhci/xhci-evring-init 16384 16 32768 0 s16 (vec)))
+         (ev-ok (xhci/xhci-evring-init 16384 16 0 0 s16 (vec))))
+    (list
+      (ck "xhci-1seg-contract-parity-bringup-and-evring"
+          (and (ht/drvstep-done init-bad)
+               (equal (ht/dev-outcome-token (ht/drvstep-out init-bad)) "ERR_ARG")
+               (match ev-bad ((res/Err e) (equal e "ERR_ARG")) (_ nil))
+               (not (ht/drvstep-done init-ok))
+               (ht/bus-ops-valid-p (ht/drvstep-ops init-ok))
+               (has-mmio-write-val (ht/drvstep-ops init-ok) (fx+ 544 (xhci/XHCI-RT-ERSTSZ)) 1)
+               (match ev-ok ((res/Ok _) t) ((res/Err _) nil)))))))
+
+;; Run deterministic fuzz checks across xHCI, HID, inputd and sensors.
+(def- test-drivers-fuzz () -> (list (pair str bool))
+  (let* ((r0 (match (xhci/xhci-prod-ring-init 65536 6)
+               ((res/Ok r) r) ((res/Err _) (xhci/make-xhciprodring 0 0 0 0 0 0 nil 0 (vec)))))
+         (id0 (inpd/inputdres-state (inpd/inputd-attach (inpd/inputd-init 1 t 14 20 4 t 1) 1 (inpd/INPUT-CLASS-KBD) t 32 1 100)))
+         (st0 (sens/sensor-kernel-init 1 10 1 100 (sens/LED-SOFTWARE) (sens/SENSOR-FLAG-CAPTURE-CUT)))
+         (st1 (sens/sensorstepres-state (sens/sensor-update-permit (sens/sensorkernelstate-with-led-readback st0 t) 99999 100)))
+         (st2 (sens/sensorstepres-state (sens/sensor-issue-power-cmd st1 t 1 100)))
+         (st-on (sens/sensorstepres-state (sens/sensor-handle-power-ack st2 1 1 100 1 1 1 t))))
+    (list
+      (ck "fuzz-xhci-ring-64-steps" (fuzz-xhci-ring r0 42 64))
+      (ck "fuzz-hid-kbd-64-steps" (fuzz-hid-kbd (hid/hid-kbd-state-init) 1337 1000 64))
+      (ck "fuzz-inputd-rr-wm-resync-48-steps" (fuzz-inputd id0 777 1000 1 48))
+      (ck "fuzz-sensor-revoked-tickets-48-steps" (fuzz-sensor-permits st-on nil 9001 200 48)))))
+
+;; Self-contained USB/HID/inputd/Sensor test entrypoint (unions cleanly with ahal-6-nvme).
+(def run-usb-sensor-tests () -> (vec i64) !io
+  (let* ((s1 (run-section "xhci-bringup" (test-xhci-bringup)))
+         (s2 (run-section "xhci-rings" (test-xhci-rings)))
+         (s3 (run-section "xhci-enum-recovery" (test-xhci-enum-and-recovery)))
+         (s4 (run-section "hid-decoders-coalesce" (test-hid-decoders)))
+         (s5 (run-section "inputd-routing-buckets" (test-inputd-routing-and-buckets)))
+         (s6 (run-section "inputd-snapshots-reset" (test-inputd-snapshots-and-reset)))
+         (s7 (run-section "sensor-aoscp1-speaker" (test-sensor-and-speaker)))
+         (s8 (run-section "xhci-regressions" (test-xhci-regressions)))
+         (s9 (run-section "inputd-sensor-regressions" (test-inputd-sensor-regressions)))
+         (s10 (run-section "hardening-regressions" (test-hardening-regressions)))
+         (s11 (run-section "final-polish-regressions" (test-final-polish-regressions)))
+         (s12 (run-section "real-ring-and-flush-regressions" (test-real-ring-and-flush-regressions)))
+         (s13 (run-section "erst-replug-order-regressions" (test-erst-replug-order-regressions)))
+         (s14 (run-section "xhci-1seg-contract" (test-xhci-1seg-contract-regression)))
+         (s15 (run-section "drivers-fuzz" (test-drivers-fuzz)))
+         (tot (fx+ (fx+ (fx+ (fx+ (at s1 0) (at s2 0)) (fx+ (at s3 0) (at s4 0)))
+                        (fx+ (fx+ (at s5 0) (at s6 0)) (fx+ (at s7 0) (at s8 0))))
+                   (fx+ (fx+ (fx+ (at s9 0) (at s10 0)) (fx+ (at s11 0) (at s12 0)))
+                        (fx+ (fx+ (at s13 0) (at s14 0)) (at s15 0)))))
+         (fls (fx+ (fx+ (fx+ (fx+ (at s1 1) (at s2 1)) (fx+ (at s3 1) (at s4 1)))
+                        (fx+ (fx+ (at s5 1) (at s6 1)) (fx+ (at s7 1) (at s8 1))))
+                   (fx+ (fx+ (fx+ (at s9 1) (at s10 1)) (fx+ (at s11 1) (at s12 1)))
+                        (fx+ (fx+ (at s13 1) (at s14 1)) (at s15 1))))))
+    (vec tot fls)))
+
+;; CLI entrypoint for alien-run.
+(def xa-cli-main () -> i64 !io
+  (let* ((r (run-usb-sensor-tests)) (tot (at r 0)) (fls (at r 1)))
+    (print (cat "alienhal_drivers_test: " (str tot) " checks, " (str fls) " failed"))
+    (if (fx= fls 0) 0 1)))

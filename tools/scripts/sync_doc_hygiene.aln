@@ -16,12 +16,14 @@
           sdh-parse-extra-tokens sdh-ci-contains sdh-has-local-home-leak-p
           sdh-has-local-users-leak-p sdh-step-bench-line sdh-check-verify-targets
           sdh-check-test-targets sdh-check-layout-dirs sdh-check-rendered-langs
-          sdh-check-compiler-mod-counts sdh-check-subsys-mod-counts)
+          sdh-check-compiler-mod-counts sdh-check-subsys-mod-counts
+          sdh-check-lean-inventory)
   (import str :as s)
   (import sh :as sh)
   (import fs_safe :as fs)
   (import path :as path)
   (import sync_doc_tables :as sdt)
+  (import sync_doc_lean :as sdl)
 
   ;; ===========================================================================
   ;; Pure Core: Case-Insensitive & Byte-Level Scanning Helpers
@@ -2965,4 +2967,8 @@
                                   "docs/ALIEN-WEB-GUIDE.md" "docs/ALIEN-MVC-GUIDE.md"
                                   "docs/ALIEN-BROWSER-GUIDE.md" "docs/TOUCH.md")
                             cmap nil)))
-               (append scan-errs doc-errs)))))))))))
+               (append scan-errs doc-errs))))))))))
+
+  ;; Delegates live Lean 4 inventory and library-local proof count checks to sync_doc_lean.
+  (def sdh-check-lean-inventory ((root str)) -> (list str) (!fs-ro !try)
+    (sdl/sdl-check-lean-inventory root)))

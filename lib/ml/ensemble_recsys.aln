@@ -23,7 +23,8 @@
           fit-group-platt-calibration apply-group-platt-calibration
           group-residual-correlation
           assign-group-folds cv-oof-nonneg-blend cv-oof-group-platt
-          fit-greedy-logit-ensemble cv-oof-greedy-ensemble)
+          fit-greedy-logit-ensemble cv-oof-greedy-ensemble
+          project-simplex fit-simplex-logit-blend cv-oof-simplex-blend)
 
   (struct BlendFit
     (weights f64-vec)
@@ -1021,4 +1022,236 @@
            (folds (assign-group-folds req-ids n-folds seed))
            ((oof0 !f64-vec) (f64-vec-make n 0.0)))
       (cv-greedy-fold-loop models labels weights folds oof0 0 n-folds n nm n-steps)))
-)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Exact Euclidean projection onto the probability simplex (Duchi et al. 2008)
+  ;; and Spectral Projected Gradient (BB-SPG) convex simplex logit blender
+  ;; (sum w_k = 1, w_k >= 0, fixed logit scale = 1.0, optional scalar bias b)
+  ;; ---------------------------------------------------------------------------
+
+  (def- copy-f64-vec ((src f64-vec) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n)
+      dst
+      (copy-f64-vec src (f64-vec-set dst i (f64-vec-ref src i)) (fx+ i 1) n)))
+
+  (def- sort-desc-inner ((v !f64-vec) (j i64) (key f64)) -> !f64-vec
+    (if (or (fx< j 0) (not (f64< (f64-vec-ref v j) key)))
+      (f64-vec-set v (fx+ j 1) key)
+      (sort-desc-inner (f64-vec-set v (fx+ j 1) (f64-vec-ref v j)) (fx- j 1) key)))
+
+  (def- sort-desc-loop ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n)
+      v
+      (let ((key (f64-vec-ref v i)))
+        (sort-desc-loop (sort-desc-inner v (fx- i 1) key) (fx+ i 1) n))))
+
+  (def- simplex-tau-loop ((u f64-vec) (i i64) (n i64) (csum f64) (tau f64)) -> f64
+    (if (fx>= i n)
+      tau
+      (let* ((ui (f64-vec-ref u i))
+             (ns (f64+ csum ui))
+             (t (f64/ (f64- ns 1.0) (f64 (fx+ i 1)))))
+        (if (f64> (f64- ui t) 0.0)
+          (simplex-tau-loop u (fx+ i 1) n ns t)
+          (simplex-tau-loop u (fx+ i 1) n ns tau)))))
+
+  (def- simplex-thresh-loop ((v f64-vec) (out !f64-vec) (tau f64) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n)
+      out
+      (let ((d (f64- (f64-vec-ref v i) tau)))
+        (simplex-thresh-loop v (f64-vec-set out i (if (f64> d 0.0) d 0.0)) tau (fx+ i 1) n))))
+
+  ;; Project vector v onto the probability simplex {w >= 0, sum w = 1}.
+  (def project-simplex ((v f64-vec)) -> f64-vec
+    (let ((n (f64-vec-len v)))
+      (if (fx<= n 0)
+        (error "project-simplex: empty vector")
+        (let* (((buf !f64-vec) (f64-vec-make n 0.0))
+               ((cp !f64-vec) (copy-f64-vec v buf 0 n))
+               (u (sort-desc-loop cp 1 n))
+               (tau (simplex-tau-loop u 0 n 0.0 (f64- (f64-vec-ref u 0) 1.0)))
+               ((out !f64-vec) (f64-vec-make n 0.0)))
+          (simplex-thresh-loop v out tau 0 n)))))
+
+  (def- simplex-obj-loss ((models vec) (ws f64-vec) (bias f64) (labels f64-vec)
+                          (weights f64-vec) (inv-wsum f64) (l2 f64) (nm i64) (n i64)) -> f64
+    (let* ((z (apply-logit-blend models ws bias))
+           (data-loss (f64* inv-wsum (bce-sum-loop z labels weights 0 n 0.0)))
+           (reg-loss (f64* (f64* 0.5 l2) (sum-sq-loop ws 0 nm 0.0))))
+      (f64+ data-loss reg-loss)))
+
+  (def- sum-sq-loop ((v f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n)
+      acc
+      (let ((x (f64-vec-ref v i)))
+        (sum-sq-loop v (fx+ i 1) n (f64+ acc (f64* x x))))))
+
+  (def- bce-sum-loop ((z f64-vec) (y f64-vec) (w f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n)
+      acc
+      (bce-sum-loop z y w (fx+ i 1) n
+        (f64+ acc (f64* (f64-vec-ref w i) (ev/bce-logit-term (ev/clamp-logit (f64-vec-ref z i)) (f64-vec-ref y i)))))))
+
+  (def- resid-vec-loop ((z f64-vec) (y f64-vec) (w f64-vec) (inv-wsum f64)
+                        (out !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n)
+      out
+      (let* ((p (ev/sigmoid-clamped (ev/clamp-logit (f64-vec-ref z i))))
+             (r (f64* (f64* inv-wsum (f64-vec-ref w i)) (f64- p (f64-vec-ref y i)))))
+        (resid-vec-loop z y w inv-wsum (f64-vec-set out i r) (fx+ i 1) n))))
+
+  (def- dot-f64 ((a f64-vec) (b f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n)
+      acc
+      (dot-f64 a b (fx+ i 1) n (f64+ acc (f64* (f64-vec-ref a i) (f64-vec-ref b i))))))
+
+  (def- sum-f64 ((a f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n)
+      acc
+      (sum-f64 a (fx+ i 1) n (f64+ acc (f64-vec-ref a i)))))
+
+  (def- simplex-grad-w ((models vec) (ws f64-vec) (resid f64-vec) (l2 f64)
+                        (out !f64-vec) (k i64) (nm i64) (n i64)) -> f64-vec
+    (if (fx>= k nm)
+      out
+      (let ((gk (f64+ (dot-f64 (at models k) resid 0 n 0.0) (f64* l2 (f64-vec-ref ws k)))))
+        (simplex-grad-w models ws resid l2 (f64-vec-set out k gk) (fx+ k 1) nm n))))
+
+  (def- step-sub-loop ((ws f64-vec) (g f64-vec) (alpha f64) (out !f64-vec) (k i64) (nm i64)) -> f64-vec
+    (if (fx>= k nm)
+      out
+      (step-sub-loop ws g alpha
+        (f64-vec-set out k (f64- (f64-vec-ref ws k) (f64* alpha (f64-vec-ref g k))))
+        (fx+ k 1) nm)))
+
+  (def- vec-diff-dot ((a f64-vec) (b f64-vec) (c f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n)
+      acc
+      (vec-diff-dot a b c (fx+ i 1) n
+        (f64+ acc (f64* (f64- (f64-vec-ref a i) (f64-vec-ref b i)) (f64-vec-ref c i))))))
+
+  (def- vec-diff-sq ((a f64-vec) (b f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n)
+      acc
+      (let ((d (f64- (f64-vec-ref a i) (f64-vec-ref b i))))
+        (vec-diff-sq a b (fx+ i 1) n (f64+ acc (f64* d d))))))
+
+  (def- vec-diff-gdiff-dot ((w1 f64-vec) (w0 f64-vec) (g1 f64-vec) (g0 f64-vec)
+                            (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n)
+      acc
+      (vec-diff-gdiff-dot w1 w0 g1 g0 (fx+ i 1) n
+        (f64+ acc (f64* (f64- (f64-vec-ref w1 i) (f64-vec-ref w0 i))
+                        (f64- (f64-vec-ref g1 i) (f64-vec-ref g0 i)))))))
+
+  (def- spg-armijo ((models vec) (ws f64-vec) (bias f64) (gw f64-vec) (gb f64)
+                    (f0 f64) (labels f64-vec) (weights f64-vec) (inv-wsum f64) (l2 f64)
+                    (fit-bias bool) (alpha f64) (nm i64) (n i64) (bt i64)) -> vec
+    (let* (((tmp !f64-vec) (f64-vec-make nm 0.0))
+           (cand-w (project-simplex (step-sub-loop ws gw alpha tmp 0 nm)))
+           (cand-b (if fit-bias (f64- bias (f64* alpha gb)) bias))
+           (f1 (simplex-obj-loss models cand-w cand-b labels weights inv-wsum l2 nm n))
+           (dir-dot (f64+ (vec-diff-dot cand-w ws gw 0 nm 0.0)
+                          (if fit-bias (f64* (f64- cand-b bias) gb) 0.0)))
+           (rhs (f64+ f0 (f64* 1e-4 dir-dot))))
+      (if (or (not (f64> f1 rhs)) (fx>= bt 20) (f64< alpha 1e-10))
+        (vec cand-w cand-b f1)
+        (spg-armijo models ws bias gw gb f0 labels weights inv-wsum l2 fit-bias
+          (f64* alpha 0.5) nm n (fx+ bt 1)))))
+
+  (def- clamp-bb ((a f64)) -> f64
+    (cond
+      ((f64< a 1e-4) 1e-4)
+      ((f64> a 1e4) 1e4)
+      (t a)))
+
+  (def- spg-loop ((models vec) (ws f64-vec) (bias f64) (gw f64-vec) (gb f64) (fval f64)
+                  (labels f64-vec) (weights f64-vec) (inv-wsum f64) (l2 f64)
+                  (fit-bias bool) (alpha f64) (it i64) (max-it i64) (nm i64) (n i64)) -> vec
+    (if (fx>= it max-it)
+      (vec ws bias it)
+      (let* ((step (spg-armijo models ws bias gw gb fval labels weights inv-wsum l2 fit-bias alpha nm n 0))
+             (w1 (at step 0))
+             (b1 (at step 1))
+             (f1 (at step 2))
+             (dsq (f64+ (vec-diff-sq w1 ws 0 nm 0.0)
+                        (if fit-bias (f64* (f64- b1 bias) (f64- b1 bias)) 0.0))))
+        (if (and (f64< dsq 1e-18) (f64< (f64- fval f1) 1e-14))
+          (vec w1 b1 (fx+ it 1))
+          (let* ((z1 (apply-logit-blend models w1 b1))
+                 ((rb !f64-vec) (f64-vec-make n 0.0))
+                 (res1 (resid-vec-loop z1 labels weights inv-wsum rb 0 n))
+                 ((gb-buf !f64-vec) (f64-vec-make nm 0.0))
+                 (gw1 (simplex-grad-w models w1 res1 l2 gb-buf 0 nm n))
+                 (gb1 (if fit-bias (sum-f64 res1 0 n 0.0) 0.0))
+                 (sy (f64+ (vec-diff-gdiff-dot w1 ws gw1 gw 0 nm 0.0)
+                           (if fit-bias (f64* (f64- b1 bias) (f64- gb1 gb)) 0.0)))
+                 (next-a (if (f64> sy 1e-18) (clamp-bb (f64/ dsq sy)) 1.0)))
+            (spg-loop models w1 b1 gw1 gb1 f1 labels weights inv-wsum l2 fit-bias
+              next-a (fx+ it 1) max-it nm n))))))
+
+  ;; Convex probability-simplex logit blending (sum w_k = 1, w_k >= 0, fixed
+  ;; temperature scale = 1.0, optional scalar bias b, zero-centered L2 reg).
+  ;; Ideal for already-calibrated models (e.g. post-cooldown): avoids overfitting
+  ;; an extra temperature slope while driving exact sparse simplex optima via BB-SPG.
+  (def fit-simplex-logit-blend ((models vec) (labels f64-vec) (weights f64-vec)
+                                (l2-reg f64) (fit-bias bool) (max-iters i64)) -> BlendFit
+    (let ((nm (vec-len models)))
+      (if (fx<= nm 0)
+        (error "fit-simplex-logit-blend: models must be non-empty")
+        (let* ((n (f64-vec-len labels))
+               (_1 (if (not (fx= (f64-vec-len weights) n))
+                     (error "fit-simplex-logit-blend: labels/weights length mismatch")
+                     0))
+               (_2 (if (fx<= n 0) (error "fit-simplex-logit-blend: empty input") 0))
+               (_3 (check-models-len "fit-simplex-logit-blend" models 0 nm n))
+               (wsum (check-weight-sum "fit-simplex-logit-blend" weights 0 n 0.0))
+               (inv-wsum (f64/ 1.0 wsum))
+               (l2 (if (f64< l2-reg 0.0) 0.0 l2-reg))
+               (iters (if (fx< max-iters 1) 80 max-iters))
+               (w0 (f64-vec-make nm (f64/ 1.0 (f64 nm))))
+               (z0 (apply-logit-blend models w0 0.0))
+               (pre-ne (ev/weighted-ne-from-logits z0 labels weights))
+               (f0 (simplex-obj-loss models w0 0.0 labels weights inv-wsum l2 nm n))
+               ((rb0 !f64-vec) (f64-vec-make n 0.0))
+               (res0 (resid-vec-loop z0 labels weights inv-wsum rb0 0 n))
+               ((gb0 !f64-vec) (f64-vec-make nm 0.0))
+               (gw0 (simplex-grad-w models w0 res0 l2 gb0 0 nm n))
+               (gbi0 (if fit-bias (sum-f64 res0 0 n 0.0) 0.0))
+               (solved (spg-loop models w0 0.0 gw0 gbi0 f0 labels weights inv-wsum l2
+                         fit-bias 1.0 0 iters nm n))
+               (wf (at solved 0))
+               (bf (at solved 1))
+               (nit (at solved 2))
+               (post-ne (ev/weighted-ne-from-logits (apply-logit-blend models wf bf) labels weights)))
+          (make-blendfit wf bf nit pre-ne post-ne)))))
+
+  (def- cv-simplex-fold-loop ((models vec) (labels f64-vec) (weights f64-vec)
+                              (folds i64-vec) (oof !f64-vec) (f i64) (nf i64)
+                              (n i64) (nm i64) (l2 f64) (fit-bias bool) (iters i64)) -> f64-vec
+    (if (fx>= f nf)
+      oof
+      (let ((ntr (count-not-fold folds f 0 n 0)))
+        (if (or (fx<= ntr 0) (fx>= ntr n))
+          (cv-simplex-fold-loop models labels weights folds oof (fx+ f 1) nf n nm l2 fit-bias iters)
+          (let* ((tr-m (gather-models-not-fold models folds f ntr 0 nm
+                         (vec-make nm (f64-vec-make 0 0.0))))
+                 ((yb !f64-vec) (f64-vec-make ntr 0.0))
+                 ((wb !f64-vec) (f64-vec-make ntr 0.0))
+                 (tr-y (gather-f64-not-fold labels folds f yb 0 n 0))
+                 (tr-w (gather-f64-not-fold weights folds f wb 0 n 0))
+                 (fit (fit-simplex-logit-blend tr-m tr-y tr-w l2 fit-bias iters))
+                 (preds (apply-logit-blend models (blendfit-weights fit) (blendfit-bias fit)))
+                 ((oof2 !f64-vec) (write-fold-preds preds folds f oof 0 n)))
+            (cv-simplex-fold-loop models labels weights folds oof2 (fx+ f 1) nf n nm l2 fit-bias iters))))))
+
+  ;; Strictly group-clustered K-fold CV out-of-fold evaluation of simplex logit blending.
+  (def cv-oof-simplex-blend ((models vec) (labels f64-vec) (weights f64-vec)
+                             (req-ids i64-vec) (n-folds i64) (l2-reg f64)
+                             (fit-bias bool) (max-iters i64) (seed i64)) -> f64-vec
+    (let* ((nm (vec-len models))
+           (n (f64-vec-len labels))
+           (_ (if (fx<= nm 0) (error "cv-oof-simplex-blend: models must be non-empty") 0))
+           (folds (assign-group-folds req-ids n-folds seed))
+           ((oof0 !f64-vec) (f64-vec-make n 0.0)))
+      (cv-simplex-fold-loop models labels weights folds oof0 0 n-folds n nm l2-reg fit-bias max-iters))))

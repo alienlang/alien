@@ -856,7 +856,7 @@ Pure-by-default semantics (no mutable globals, no pointer aliasing, no `unsafe` 
 
 - **Static audit:** **0** counted hazards in Alien vs `2` (Erlang), `106` (Python), `146` (Rust), `342` (Go), `526` (Node.js), and `968` (C11).
 - **Lean 4.36.0 proof effort:**
-  - **103** vs `514` handwritten Lean LOC (**4.99x** less).
+  - **103** vs `524` handwritten Lean LOC (**5.09x** less).
   - **1** vs `53` manual hypotheses (**53.0x** fewer).
   - **512** kernel-checked theorems in `make verify` (`0 sorry`).
 
