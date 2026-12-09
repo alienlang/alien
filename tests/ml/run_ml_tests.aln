@@ -1942,6 +1942,8 @@
         nil "main" "M13_CR17_WUKONG_FM_FUSED_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m22_cuda_node_tree_test" "tests/ml/m22_cuda_node_tree_test.aln"
         nil "main" "M22_CUDA_NODE_TREE_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m25_cuda_listwise_attn_test" "tests/ml/m25_cuda_listwise_attn_test.aln"
+        nil "main" "M25_CUDA_LISTWISE_ATTN_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr17_mmoe_ple_fused_test" "tests/ml/m13_cr17_mmoe_ple_fused_test.aln"
         nil "main" "M13_CR17_MMOE_PLE_FUSED_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr17_mmoe_packed_test" "tests/ml/m13_cr17_mmoe_packed_test.aln"
