@@ -376,14 +376,14 @@
          (hw0 (tis-hw-make 3 rsp-ok))
          (r0 (run-tis-fn tpm/tpm-tis-step hw0 (tpm/tpm-tis-begin 0 cmd 256 750) (ht/EvStart) 400))
          (out0 (at r0 1)) (hw0-end (at r0 0))
-         ;; Real stuck-device polling timeouts with advancing clock (Opus H1, Sol H4)
+         ;; Real stuck-device polling timeouts with advancing clock (R H1, R H4)
          (r-toa (run-tis-fn tpm/tpm-tis-step (tishw-with-deny-loc hw0 t) (tpm/tpm-tis-begin 0 cmd 256 1500) (ht/EvStart) 200))
          (r-tob (run-tis-fn tpm/tpm-tis-step (tishw-with-deny-ready hw0 t) (tpm/tpm-tis-begin 0 cmd 256 1500) (ht/EvStart) 200))
          (r-toc (run-tis-fn tpm/tpm-tis-step (tishw-with-deny-sts-valid hw0 t) (tpm/tpm-tis-begin 0 cmd 256 1500) (ht/EvStart) 200))
          (r-tod (run-tis-fn tpm/tpm-tis-step (tishw-with-deny-avail hw0 t) (tpm/tpm-tis-begin 0 cmd 256 1500) (ht/EvStart) 200))
-         ;; Mid-body Expect drop after 4 bytes stops writing immediately (Opus M3, Sol H5)
+         ;; Mid-body Expect drop after 4 bytes stops writing immediately (R M3, R H5)
          (r-mid (run-tis-fn tpm/tpm-tis-step (tishw-with-drop-expect-after hw0 4) (tpm/tpm-tis-begin 0 cmd 256 750) (ht/EvStart) 200))
-         ;; Zero burstCount transient stall (2 polls) recovers; stuck zero-burst during drain times out (Sol H5)
+         ;; Zero burstCount transient stall (2 polls) recovers; stuck zero-burst during drain times out (R H5)
          (r-zbc-ok (run-tis-fn tpm/tpm-tis-step (tishw-with-zero-burst-polls hw0 2) (tpm/tpm-tis-begin 0 cmd 256 750) (ht/EvStart) 400))
          (hw-dr (tishw-with-zero-burst-polls (tishw-with-rsp-len (tishw-with-fifo-buf hw0 rsp-ok) 27) 999))
          (r-dr-to (run-tis-fn tpm/tpm-tis-drain-step hw-dr (tpm/tpm-tis-drain-begin 0 256) (ht/EvStart) 200))
@@ -402,7 +402,7 @@
          (ret-r (run-tis-fn s1/tpm-retire-buffers-step (tishw-with-next-rsp hw-p1 benign-rsp) (s1/tpm-retire-buffers rcfg) (ht/EvStart) 600))
          (hw-ret (at ret-r 0)) (ret-out (at ret-r 1))
          (retry-bytes (tis-bus-response-retry hw-ret 74 nil))
-         ;; TIS retire negatives (Sol H3): non-benign cmd (NOSYS), non-zero rc, short response
+         ;; TIS retire negatives (R H3): non-benign cmd (NOSYS), non-zero rc, short response
          (bad-cmd (mk-tpm-frame 32770 350 (rep-byte 0 12 nil)))
          (bad-rcfg (s1/make-tpmretirecfg (tpm/TPM-IF-TIS) 0 (res/None) (res/None) bad-cmd 74 64 750))
          (bad-cmd-out (ht/drvstep-out (s1/tpm-retire-buffers-step (s1/tpm-retire-buffers bad-rcfg) (ht/EvStart))))
@@ -462,7 +462,7 @@
          (prb (at (run-crb-fn tpm/tpm-crb-probe-step hw0 (tpm/tpm-crb-probe-begin 0 bounds) (ht/EvStart) 64) 1))
          (r0 (run-crb-fn tpm/tpm-crb-step hw0 (tpm/tpm-crb-begin 0 ex cmd 128 750) (ht/EvStart) 400))
          (out0 (at r0 1)) (hw0-end (at r0 0))
-         ;; Real stuck-device polling timeouts (Opus H1, H2; Sol H2, H4)
+         ;; Real stuck-device polling timeouts (R H1, H2; R H2, H4)
          (r-toa (run-crb-fn tpm/tpm-crb-step (crbhw-with-deny-loc hw0 t) (tpm/tpm-crb-begin 0 ex cmd 128 1500) (ht/EvStart) 200))
          (r-toc (run-crb-fn tpm/tpm-crb-step (crbhw-with-deny-ready hw0 t) (tpm/tpm-crb-begin 0 ex cmd 128 1500) (ht/EvStart) 200))
          (r-tod (run-crb-fn tpm/tpm-crb-step (crbhw-with-start-busy hw0 9999) (tpm/tpm-crb-begin 0 ex cmd 128 1500) (ht/EvStart) 200))
@@ -484,7 +484,7 @@
          ;; Broken zeroization (sticky non-zero byte) halts
          (ret-bad (at (run-crb-fn s1/tpm-retire-buffers-step (crbhw-with-sticky-nz-off hw-dirty 630)
                                   (s1/tpm-retire-buffers rcfg) (ht/EvStart) 600) 1))
-         ;; Strict 27-byte phEnable checks (Sol M1): count=2 duplicate pair & trailing byte refused!
+         ;; Strict 27-byte phEnable checks (R M1): count=2 duplicate pair & trailing byte refused!
          (dup-pair (mk-tpm-frame 32769 0 (bytes-concat (list (bytes-byte 0) (u32-be 6) (u32-be 2)
                                                              (u32-be (tpm/TPM-PT-STARTUP-CLEAR)) (u32-be 0)
                                                              (u32-be (tpm/TPM-PT-STARTUP-CLEAR)) (u32-be 1)))))
@@ -598,14 +598,14 @@
     (let* ((s1 (lcg seed)) (mask (fxand s1 255)) (b (fxand (byte row i) mask)))
       (random-subset-tear row s1 (fx+ i 1) (cons (bytes-byte b) acc)))))
 
-;; Verify 64 deterministic random-subset monotone tears never verify (Opus L2).
+;; Verify 64 deterministic random-subset monotone tears never verify (R L2).
 (def- test-random-subset-tears ((row str) (seed i64) (i i64) (n i64)) -> bool
   (if (fx>= i n) t
     (let* ((s1 (lcg seed)) (torn (random-subset-tear row s1 0 nil))
            (ok (or (equal torn row) (not (otp/otp-slot-verify torn)))))
       (and ok (test-random-subset-tears row s1 (fx+ i 1) n)))))
 
-;; Test OTP anchor slots, fixed row size & strict epochs (Sol M2), random-subset tears, and UDS read-once (Opus L3).
+;; Test OTP anchor slots, fixed row size & strict epochs (R M2), random-subset tears, and UDS read-once (R L3).
 (def- test-otp-slots-and-uds () -> (list (pair str bool))
   (let* ((b0 (otp/otp-bank-make t nil t t (std-ctr-caps) 4 16 3))
          (a0 (bytes-concat (list (u32-be 1) (rep-byte 90 12 nil))))
@@ -615,7 +615,7 @@
          (row1 (match (otp/otp-slot-encode a1) ((res/Ok x) x) (_ "")))
          (all-tears-ok (test-slot-tears-loop b1 a0 a1 row1 0 144))
          (rand-tears-ok (test-random-subset-tears row1 4242 0 64))
-         ;; Equal/lower epoch refused on burn (Sol M2), wrong row size refused, and non-increasing valid rows -> ERR_CORRUPT
+         ;; Equal/lower epoch refused on burn (R M2), wrong row size refused, and non-increasing valid rows -> ERR_CORRUPT
          (eq-burn (cdr (otp/otp-slot-burn b1 1 a-eq)))
          (bad-sz (otp/otp-slot-verify-sized row1 12))
          (row-eq (match (otp/otp-slot-encode a-eq) ((res/Ok x) x) (_ "")))
@@ -631,7 +631,7 @@
          ;; Lockless board refuses anchor slots with ERR_NOSYS
          (b-ll (otp/otp-bank-make nil nil t nil (std-ctr-caps) 4 16 3))
          (ll-burn (cdr (otp/otp-slot-burn b-ll 0 a0))) (ll-rd (otp/otp-slot-read b-ll 0))
-         ;; UDS read-once enforces once even before lock (Opus L3)
+         ;; UDS read-once enforces once even before lock (R L3)
          (uds-val (rep-byte 55 32 nil))
          (ur1 (s1/otp-uds-read-once b2 uds-val)) (b-u1 (car ur1)) (uo1 (cdr ur1))
          (uo2 (cdr (s1/otp-uds-read-once b-u1 uds-val)))
@@ -672,11 +672,11 @@
         (ram (list (s1/make-memrange 0 65536))))
     (s1/make-stage1plan arch t t t vendor reset12 65536 t 16384 wr al ram t t t)))
 
-;; Test live witness verification in stage1-scrub-and-enter, lockless UDS (Opus L1), and page alignment (Opus L4).
+;; Test live witness verification in stage1-scrub-and-enter, lockless UDS (R L1), and page alignment (R L4).
 (def- test-stage1 () -> (list (pair str bool))
   (let* ((b0 (otp/otp-bank-make t nil t t (std-ctr-caps) 4 16 3))
          (b-ul (car (otp/otp-uds-lock b0))) (b-all (car (otp/otp-program-lock b-ul 0)))
-         ;; Board with UDS but no sticky lock: UDS absent -> does NOT block hand-off (Opus L1)
+         ;; Board with UDS but no sticky lock: UDS absent -> does NOT block hand-off (R L1)
          (b-no-ul (car (otp/otp-program-lock (otp/otp-bank-make t nil t nil (std-ctr-caps) 4 16 3) 0)))
          (ph0 (mk-startup-clear-rsp 0 0)) (ph1 (mk-startup-clear-rsp 1 0))
          (rcpt-ok (match (s1/tpm-retire-receipt-from-outcome (ht/DevOk (ht/DvInt 256) 0) (tpm/TPM-IF-CRB) 256)
@@ -689,7 +689,7 @@
          (p-vn (mk-plan (lf/LEAF-ARCH-X64) t nil))
          (p-vr (mk-plan (lf/LEAF-ARCH-X64) t t))
          (p-a64 (mk-plan (lf/LEAF-ARCH-A64) nil nil))
-         ;; Live witness checks inside stage1-scrub-and-enter (Opus M1, Sol H1)
+         ;; Live witness checks inside stage1-scrub-and-enter (R M1, R H1)
          (r-nv (s1/stage1-scrub-and-enter p-nv b-all ph0 t rcpt-ok pg0))
          (r-vn (s1/stage1-scrub-and-enter p-vn b-all ph0 t rcpt-ok pg0))
          (r-vr (s1/stage1-scrub-and-enter p-vr b-all ph0 t rcpt-ok pg0))
@@ -701,7 +701,7 @@
          (bad-empty-wr (s1/stage1-scrub-and-enter (s1/stage1plan-with-writable-ranges p-nv nil) b-all ph0 t rcpt-ok pg0))
          (bad-unaligned (s1/stage1-scrub-and-enter (s1/stage1plan-with-allowlist p-nv (list (s1/make-memrange 16384 20000)))
                                                    b-all ph0 t rcpt-ok pg0))
-         ;; Unsorted + overlapping allowlist handled cleanly (Opus L4)
+         ;; Unsorted + overlapping allowlist handled cleanly (R L4)
          (ov-al (list (s1/make-memrange 32768 40960) (s1/make-memrange 16384 24576) (s1/make-memrange 20480 32768)))
          (r-ov-al (s1/stage1-scrub-and-enter (s1/stage1plan-with-allowlist p-nv ov-al) b-all ph0 t rcpt-ok pg0)))
     (list
@@ -757,7 +757,7 @@
           ((res/Some nev) (run-rot-crb reg tk sess hw2 (ht/drvstep-state step) nev (fx- fuel 1)))
           ((res/None) (ht/DevErrIndeterminate "ERR_STATE" 998)))))))
 
-;; Test runtime tpm_drv bound to live DevInstalled MMIO authority (Opus M2, Sol H6).
+;; Test runtime tpm_drv bound to live DevInstalled MMIO authority (R M2, R H6).
 (def- test-rot-drv () -> (list (pair str bool))
   (let* ((wb 4275044352) (reg0 (mk-tpm-reg wb))
          (bounds (tpm/make-crbboardbounds wb 4096 (fx+ wb 128) (fx+ wb 384) (fx+ wb 512) (fx+ wb 768)))
@@ -769,7 +769,7 @@
          (cfg-dma (rot/make-tpmdrvcfg 10 2 1 (rot/DOM-TPM-DRV) 1 (tpm/TPM-IF-CRB) 0 (res/Some ex) (res/Some bounds) nil "" 0 0))
          (cfg-tis-bad (rot/make-tpmdrvcfg 10 1 1 (rot/DOM-TPM-DRV) 1 (tpm/TPM-IF-TIS) 0 (res/None) (res/None) t (mk-tpm-frame 32770 350 "") 96 64))
          (cfg-tis-ok (rot/make-tpmdrvcfg 10 1 1 (rot/DOM-TPM-DRV) 1 (tpm/TPM-IF-TIS) 0 (res/None) (res/None) t cmd 96 64))
-         ;; Uninstalled session refused (Sol H6)
+         ;; Uninstalled session refused (R H6)
          (uninst-sess (rot/rot-tpm-open-session reg0 cfg-crb))
          ;; Install checks
          (ins-ok (rot/rot-tpm-install reg0 cfg-crb wb 4096 3))
