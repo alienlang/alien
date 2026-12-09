@@ -1701,7 +1701,10 @@
          (rw-fr-no ((be/keystorebackend-record-write bk) sm-reb (be/BE-WRITER-VENDOR) (be/BE-REC-FRESH) (fill 0 72)))
          (rn0 ((be/keystorebackend-random bk) sm-reb 0))
          (rn1 ((be/keystorebackend-random bk) sm-reb 32))
-         (rn2 ((be/keystorebackend-random bk) (be/beres-state rn1) 32)))
+         (rn2 ((be/keystorebackend-random bk) (be/beres-state rn1) 32))
+         ;; Regression: op-root-secret enforces state/mode before fault injection; op-counter-bound does not double-wrap ERR_CORRUPT.
+         (rs-v-flt ((be/keystorebackend-root-secret bk) (sim/os-ks-sim-set-fault sm-v "root-secret" -1 (sim/SIM-FAULT-INDET-NOOP) 0)))
+         (cb-nobase ((be/keystorebackend-counter-bound bk) sm-emp (be/BE-CTR-SVN))))
     (all-p
      (list (chk (and (equal (res/ok-val (be/be-u64-add1 u-carry)) (unhex "0000000001000000")) (res/err-p (be/be-u64-add1 u-max))
                      (fx= (res/ok-val (be/be-u64-sub-logical u-le (be/be-u64-zero) (be/BE-MAX-ID))) 4294967298)
@@ -1742,12 +1745,72 @@
                      (be/be-clean-p rw-fr-no) (fx= (be/befresh-gen (be/befreshres-fresh fr-reb)) 1))
                 "freshness commit requires matching nonzero pend, freezes on indet-applied (visible via rec-frozen-p), reconciles on reboot" t)
            (chk (and (be/be-clean-p rn0) (be/be-ok-p rn1) (be/be-ok-p rn2) (fx= (len (be/beres-bytes rn1)) 32)
-                     (not (equal (be/beres-bytes rn1) (be/beres-bytes rn2))))
-                "be-random rejects 0 bytes and produces distinct 32-byte blocks" t)))))
+                     (not (equal (be/beres-bytes rn1) (be/beres-bytes rn2)))
+                     (be/be-clean-p rs-v-flt) (s/starts-with (be/beres-err rs-v-flt) "ERR_STATE")
+                     (be/be-clean-p cb-nobase) (s/starts-with (be/beres-err cb-nobase) "ERR_CORRUPT:")
+                     (not (s/contains (be/beres-err cb-nobase) "ERR_CORRUPT: ERR_CORRUPT:")))
+                "be-random works, root-secret checks mode/state before faults, and counter-bound preserves single ERR_CORRUPT prefix" t)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Main
 ;; ---------------------------------------------------------------------------
+
+;; Additional BootBackend & anchor-planner regressions: bit-2 BPK-PUB-NOOP refusal, post-commit conflict freeze
+;; (PUB-SINGLE-FROZEN on Row 4), writable full-stride padding-ECC detection, and fail-closed anchor-plan validation.
+(def- test-nor-and-anchor-hardening ((fsb fw/FsBackend) (bbe ctl/BootBackend)) -> bool !io
+  (let* ((sm0 (mk-nor-media fsb 131072)) (g (ctl/bootbackend-geom bbe))
+         (r-bit2 (ctl/make-bootcontrol 4 5 2 0 2 3 0 0 (fill 17 32) (fill 0 32) 1 0 1 0))
+         (w-bit2 (cat (ctl/bpk-aosc-encode r-bit2) (fill 255 896)))
+         (sm-b2 (car ((fw/fsbackend-flush fsb)
+                      (car ((fw/fsbackend-write-slice fsb)
+                            (car ((fw/fsbackend-write-slice fsb) sm0 16384 w-bit2)) 20480 w-bit2)))))
+         (res-b2-noop (ctl/bpk-exec-publish bbe sm-b2 r-bit2 (ctl/make-pub (ctl/BPK-PUB-NOOP) (ctl/bpk-no-record)) nil nil))
+         ;; Post-commit Row 4 RESET-CONFLICT on failed second mirror MUST return PUB-SINGLE-FROZEN (frozen = t)!
+         (r5 (ctl/make-bootcontrol 0 5 2 0 2 3 0 0 (fill 17 32) (fill 0 32) 1 0 1 0))
+         (w5 (cat (ctl/bpk-aosc-encode r5) (fill 255 896)))
+         (sm-r5 (car ((fw/fsbackend-flush fsb)
+                      (car ((fw/fsbackend-write-slice fsb)
+                            (car ((fw/fsbackend-write-slice fsb) sm0 16384 w5)) 20480 w5)))))
+         (p6 (ctl/bpk-publish-step7 r5 0 nil nil t))
+         (r6-alt (ctl/make-bootcontrol 0 6 3 0 2 1 0 0 (fill 17 32) (fill 0 32) 1 0 1 0))
+         (w6-alt (cat (ctl/bpk-aosc-encode r6-alt) (fill 255 896)))
+         (be-conf (ctl/make-bootbackend g 1024 255 t t (fw/fsbackend-read-slice fsb)
+                    (lambda ((st any) (off i64) (bs str)) -> (pair any (res/Result bool str))
+                      (if (fx>= off 20480)
+                          (cons (car ((fw/fsbackend-flush fsb) (car ((fw/fsbackend-write-slice fsb) st off w6-alt))))
+                                (res/Err "ERR_IO: conflicting mirror 1 record"))
+                        ((fw/fsbackend-write-slice fsb) st off bs)))
+                    (ctl/bootbackend-erase-block bbe) (fw/fsbackend-is-range-blank fsb) (fw/fsbackend-flush fsb)))
+         (r-conf (ctl/bpk-exec-publish be-conf sm-r5 r5 p6 t nil))
+         ;; Writable backend with metadata-only is-range-blank MUST catch ECC in [128..stride) via full-stride read!
+         (sm-pecc (fl/os-fs-sim-add-ecc-range sm-r5 16584 32))
+         (be-mbl (ctl/make-bootbackend g 1024 255 t t (fw/fsbackend-read-slice fsb) (fw/fsbackend-write-slice fsb)
+                   (ctl/bootbackend-erase-block bbe)
+                   (lambda ((st any) (off i64) (n i64)) -> (res/Result bool str)
+                     (if (or (fx= off 16384) (fx= off 20480)) (res/Ok nil) (res/Ok t)))
+                   (fw/fsbackend-flush fsb)))
+         (snap-pecc (ctl/bpk-exec-scan be-mbl sm-pecc))
+         ;; Anchor-copy planner fail-closed edge cases: zero hw-aost1, hw-epoch > u32, malformed res/prep, prep == hw.
+         (z32 (fill 0 32)) (hw (fill 17 32)) (r1 (fill 34 32))
+         (p-zhw (ctl/bpk-anchor-plan 2 z32 z32 z32 "" r1))
+         (p-ephi (ctl/bpk-anchor-plan 4294967296 hw hw hw "" r1))
+         (p-badp (ctl/bpk-anchor-plan 2 hw hw hw "" "bad-prep"))
+         (p-zp (ctl/bpk-anchor-plan 2 hw hw hw "" z32))
+         (p-badr (ctl/bpk-anchor-plan 2 hw hw hw "bad-res" r1))
+         (p-same (ctl/bpk-anchor-plan 2 hw hw hw "" hw)))
+    (all-p
+     (list (chk (and (fx= (ctl/execresult-outcome res-b2-noop) (ctl/BPK-EXEC-NONE))
+                     (s/contains (ctl/execresult-err res-b2-noop) "ERR_STATE")
+                     (fx= (ctl/execresult-outcome r-conf) (ctl/BPK-EXEC-SINGLE-FROZEN)) (ctl/execresult-frozen r-conf)
+                     (fx= (ctl/blockscan-class (ctl/scansnap-b0 snap-pecc)) (ctl/BPK-BK-UNKNOWN))
+                     (fx= (ctl/selection-row (ctl/scansnap-sel snap-pecc)) 1))
+                "bit-2 BPK-PUB-NOOP refused ERR_STATE, post-commit conflict latches SINGLE-FROZEN, writable scan catches padding ECC" t)
+           (chk (and (fx= (ctl/anchorplan-st-a p-zhw) (ctl/BPK-ANC-FREE)) (fx= (ctl/anchorplan-w0 p-zhw) (ctl/BPK-ANC-REFUSED))
+                     (fx= (ctl/anchorplan-w0 p-ephi) (ctl/BPK-ANC-REFUSED))
+                     (fx= (ctl/anchorplan-w0 p-badp) (ctl/BPK-ANC-REFUSED)) (fx= (ctl/anchorplan-w0 p-zp) (ctl/BPK-ANC-REFUSED))
+                     (fx= (ctl/anchorplan-w0 p-badr) (ctl/BPK-ANC-REFUSED)) (equal (ctl/anchorplan-r0 p-badr) nil)
+                     (fx= (ctl/anchorplan-w0 p-same) (ctl/BPK-ANC-REFUSED)))
+                "anchor planner fails closed on all-zero hw-aost1, hw-epoch > u32, malformed res/prep, and prep == hw-aost1" t)))))
 
 ;; Run every section; exit 0 when all pass.
 (def xa-cli-main () -> i64 (!io !fs-ro)
@@ -1756,8 +1819,8 @@
          (bbe (boot-over-fs fsb t t))
          (ok (all-p (list (test-vectors bs) (test-predicate) (test-ledgers) (test-classes) (test-select) (test-reset-record) (test-steps)
                           (test-plans) (test-plan-shapes) (test-nor-colocated fsb bbe) (test-nor-faults fsb bbe)
-                          (test-nor-single-frozen fsb bbe) (test-floor-port) (test-anchor-planner) (test-writer-matrix)
-                          (test-sim-invariants) (test-keystore-be-and-sim)))))
+                          (test-nor-single-frozen fsb bbe) (test-nor-and-anchor-hardening fsb bbe) (test-floor-port)
+                          (test-anchor-planner) (test-writer-matrix) (test-sim-invariants) (test-keystore-be-and-sim)))))
     (if ok
         (progn (print "[PASS] run_os_vboot_test: AOSC, crash cuts, shared AlienFS NOR fixture, FloorPort, anchor planner, os_keystore_be/sim") 0)
       (progn (print-err "[FAIL] run_os_vboot_test") 1))))
