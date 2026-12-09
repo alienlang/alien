@@ -175,7 +175,7 @@
         ((not (adml-op-valid-p op)) "invalid opcode")
         ((fx> (fx+ n (ADML-FRAME-OVERHEAD)) (ADML-MAX-FRAME-BYTES)) "frame too large")
         (t (match (dbt/dec-u60 raw (fx+ off 8))
-             ((res/Err e) (dbt/db-err-msg e))
+             ((res/Err _) "invalid frame LSN")
              ((res/Ok lsn) (if (fx= lsn expected) nil "nonconsecutive LSN")))))))
 
   ;; Decode and fully validate the frame at off, which must carry LSN expected. Invalid arguments give

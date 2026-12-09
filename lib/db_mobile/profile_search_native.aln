@@ -1,0 +1,26 @@
+;;; AlienDB Mobile `search` profile entry module for native iOS/Android/Linux (--lib) via serve-loop contingency.
+;;; Links core + instant search + ADMF/ADMD segments (zero vector code) and exports adm_serve_loop + adm_profile_level.
+(import db_mobile.proto :as pr)
+(import db_mobile.step_codec :as sc)
+(import db_mobile.step_search :as sstep)
+(import db_mobile.ffi_serve_native :as srv)
+
+;; Initialize one SearchState handle payload for the native serve loop.
+(def- search-init-cb () -> sstep/SearchState
+  (sstep/search-state-new (sc/PROFILE-SEARCH) (pr/ADMP-MAX-HEAP-BYTES)))
+
+;; Step callback bridging SearchState to search-step-raw.
+(def- search-step-cb ((st sstep/SearchState) (raw str)) -> (pair sstep/SearchState (pair str bool))
+  (let ((out (sstep/search-step-raw st raw)))
+    (cons (sstep/searchstepout-state out)
+          (cons (sstep/searchstepout-resp out) (sstep/searchstepout-poisoned out)))))
+
+;; Return the compiled profile level (2 = search).
+(def adm-profile-level () -> i64 (sc/PROFILE-SEARCH))
+
+;; Run the blocking command serve loop on the dedicated DB thread until ADM-CMD-SHUTDOWN.
+(def adm-serve-loop ((ctx int)) -> i64 !ffi
+  (srv/native-adm-serve-loop ctx search-init-cb search-step-cb))
+
+(export-c "adm_profile_level" adm-profile-level () -> i64)
+(export-c "adm_serve_loop" adm-serve-loop ((ctx c-ptr)) -> i64)

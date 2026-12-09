@@ -1,0 +1,25 @@
+;;; AlienDB Mobile `core` profile entry module for native iOS/Android/Linux (--lib) via serve-loop contingency.
+;;; Links strictly core modules (zero search or vector code) and exports adm_serve_loop + adm_profile_level.
+(import db_mobile.proto :as pr)
+(import db_mobile.step_codec :as sc)
+(import db_mobile.step_core :as core)
+(import db_mobile.ffi_serve_native :as srv)
+
+;; Initialize one CoreState handle payload for the native serve loop.
+(def- core-init-cb () -> core/CoreState
+  (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)))
+
+;; Step callback bridging CoreState to core-step-raw.
+(def- core-step-cb ((st core/CoreState) (raw str)) -> (pair core/CoreState (pair str bool))
+  (let ((out (core/core-step-raw st raw)))
+    (cons (core/stepout-state out) (cons (core/stepout-resp out) (core/stepout-poisoned out)))))
+
+;; Return the compiled profile level (1 = core).
+(def adm-profile-level () -> i64 (sc/PROFILE-CORE))
+
+;; Run the blocking command serve loop on the dedicated DB thread until ADM-CMD-SHUTDOWN.
+(def adm-serve-loop ((ctx int)) -> i64 !ffi
+  (srv/native-adm-serve-loop ctx core-init-cb core-step-cb))
+
+(export-c "adm_profile_level" adm-profile-level () -> i64)
+(export-c "adm_serve_loop" adm-serve-loop ((ctx c-ptr)) -> i64)
