@@ -341,7 +341,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative compiler-refutation fixtures `*_neg_*.lean`), **103** Lean 4 proof files prove **7,752 public / 9,149 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean) rather than being duplicated across extracted modules; totals include private helpers). `make verify` runs the core suites and live compiler gates together with `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`, `make verify-domains` (parallel batch of `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-dw`, `verify-browser`, `verify-touch`, and `verify-contracts`), `make verify-os`, `make verify-os-extract`, `make verify-alienfs`, `make verify-aliennet`, `make verify-alienboot`, `make verify-alienhal`, `make verify-interlock`, `make verify-os-ui`, and `make verify-audio-rt`:
+Across `bench/verify/**/*.lean` (excluding negative compiler-refutation fixtures `*_neg_*.lean`), **105** Lean 4 proof files prove **7,801 public / 9,250 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean) rather than being duplicated across extracted modules; totals include private helpers). `make verify` runs the core suites and live compiler gates together with `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`, `make verify-domains` (parallel batch of `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-media`, `verify-dw`, `verify-browser`, `verify-touch`, and `verify-contracts`), `make verify-os`, `make verify-os-extract`, `make verify-alienfs`, `make verify-aliennet`, `make verify-alienboot`, `verify-alienhal`, `make verify-interlock`, `make verify-os-ui`, and `make verify-audio-rt`:
 
 - **Shared Extracted Prelude:**
   - **Directory / Files:** [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean)
@@ -394,9 +394,15 @@ Across `bench/verify/**/*.lean` (excluding negative compiler-refutation fixtures
 - **AlienDB Safety & Extracted Code:**
   - **Directory / Files:** [`bench/verify/db/`](../bench/verify/db/) (`AlienDbSafety.lean`, `AlienDbExtracted.lean`, `AlienDbExtractedProof.lean`)
   - **Files:** 3
-  - **Public Theorems:** 386
-  - **Total Theorems:** 567
-  - **Make Target / Notes:** `make verify-db` (via `verify-domains`; `AlienDbSafety.lean` 356 public / 510 total + `AlienDbExtractedProof.lean` 30 public / 57 total, imports `AlienPrelude.lean` + `check-db-extraction.aln` 0-drift gate)
+  - **Public Theorems:** 419
+  - **Total Theorems:** 615
+  - **Make Target / Notes:** `make verify-db` (via `verify-domains`; `AlienDbSafety.lean` 356 public / 510 total + `AlienDbExtractedProof.lean` 63 public / 105 total, imports `AlienPrelude.lean` + `check-db-extraction.aln` 0-drift gate)
+- **Mobile Media Geometry & Predictor:**
+  - **Directory / Files:** [`bench/verify/media/`](../bench/verify/media/) (`MediaExtracted.lean`, `MediaProofs.lean`)
+  - **Files:** 2
+  - **Public Theorems:** 16
+  - **Total Theorems:** 53
+  - **Make Target / Notes:** `make verify-media` (via `verify-domains`; P1 scanline bytes, P2 Adam7 partition & scatter bounds, P3 branchless Paeth equivalence directly over `alien-lean`-extracted `lib/png_geom.aln`, imports `AlienPrelude.lean` + frozen `MediaContract.txt` + `check-media-extraction.aln` 0-drift gate; regenerate with `./bench/verify/run_verify.aln --media-extract`)
 - **AlienDW Optimizer & GPU Layout:**
   - **Directory / Files:** [`bench/verify/dw/DwOptProofs.lean`](../bench/verify/dw/DwOptProofs.lean)
   - **Files:** 1
@@ -465,9 +471,9 @@ Across `bench/verify/**/*.lean` (excluding negative compiler-refutation fixtures
   - **Make Target / Notes:** `make verify-mvc` (also run by `make verify`; imports `AlienPrelude.lean`; see [Verified Privacy Guide](ALIEN-PRIVACY-GUIDE.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **103**
-  - **Public Theorems:** **7,752**
-  - **Total Theorems:** **9,149**
+  - **Files:** **105**
+  - **Public Theorems:** **7,801**
+  - **Total Theorems:** **9,250**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Wave 7, 7.5 & 8 web proofs.** [`AlienWebWave7Safety.lean`](../bench/verify/web/AlienWebWave7Safety.lean) covers BREACH-aware compression and conditional responses, GCRA rate limits, bounded S3-FIFO cache eviction and canonical cache keys, and OpenAPI secret exclusion. The cache invariant is proved by induction over get, put and namespace purge, including the states left by a busy put. These are proofs about the logical models, not runtime allocation or actor mailboxes. `make verify-wave7` checks the pinned model prefix, required theorem names, the generated vectors (included in the public count), and every public theorem's axiom report. [`AlienWebWave75Safety.lean`](../bench/verify/web/AlienWebWave75Safety.lean) proves RFC 9110 `HEAD` framing across H1/H2/H3, single byte-range / `If-Range` / bounded pread slicing across LocalFs/Memory/S3, and RFC 8297 `103 Early Hints` injection freedom and protocol suppression (`make verify-wave75`, 49 public / 50 total theorems). [`AlienWebWave8Safety.lean`](../bench/verify/web/AlienWebWave8Safety.lean) proves five Init-only Lean 4.36.0 safety models (`W8-M1 LivePatchSafety`, `W8-M2 AuthReplaySafety`, `W8-M3 AdminDisclosureSafety`, `W8-M4 ClientRedirectSafety`, and `W8-M5 BrotliStreamSafety`, **294 public / 379 total theorems** including 193 headline obligations, 57 joint non-vacuity witnesses, and 44 kernel-checked conformance vectors from [`tests/web/w8_vectors.sexp`](../tests/web/w8_vectors.sexp)). `make verify-wave8` enforces the canonical path and marker line, Init-only imports, explicit `#print axioms` on every public theorem (zero synthetic fallback), witness-map completeness, whole-prefix SHA-256 pinning ([`AlienWebWave8Safety.pins`](../bench/verify/web/AlienWebWave8Safety.pins)), exact vector freshness (`--gen-w8-vectors --check`), and `lean -DwarningAsError=true`; every rejection path is regression-tested by [`tests/web/w8_verify_neg_test.aln`](../tests/web/w8_verify_neg_test.aln).

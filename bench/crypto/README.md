@@ -97,136 +97,136 @@ Like the OpenSSL `EVP_PKEY` and Go key objects, which decode and expand a key on
 
 ## Baseline Measurements
 
-AMD EPYC Genoa x86-64, Linux, one pinned core (`taskset -c 7`), five interleaved rounds, OpenSSL 3.5.9, Go 1.27.3 and Alien `-O2` with BMI2+ADX ECC. `GOFIPS140=off` selects the Go standard library rather than the host's certified module, which lacks ML-DSA. Before timing, all 16 Alien SHA-256 output digests matched OpenSSL and all 15 workloads exported by Go matched Go. The host was shared; P-256 verify had a 15.3% interquartile range. Throughput: MB/s (10^6 bytes, counting each AEAD payload once per seal+open pair) or ops/s.
+AMD EPYC Genoa x86-64, Linux, one pinned core (`taskset -c 7`), five interleaved rounds, OpenSSL 3.5.9, Go 1.27.3 and Alien `-O2` with BMI2+ADX ECC. `GOFIPS140=off` selects the Go standard library rather than the host's certified module, which lacks ML-DSA. Before timing, all 16 Alien SHA-256 output digests matched OpenSSL and all 15 workloads exported by Go matched Go. Throughput: MB/s (10^6 bytes, counting each AEAD payload once per seal+open pair) or ops/s.
 
 - **aes128gcm_16k:**
   - **Iters:** 20000
   - **Unit:** MB/s
-  - **Alien -O2:** 5,621 (+-0.2%)
-  - **OpenSSL:** 7,013 (+-3.3%)
-  - **Go:** 2,278 (+-4.5%)
+  - **Alien -O2:** 5,999 (+-1.5%)
+  - **OpenSSL:** 7,454 (+-0.9%)
+  - **Go:** 2,289 (+-2.5%)
   - **Alien/OpenSSL:** **0.80x**
-  - **Alien/Go:** 2.47x
+  - **Alien/Go:** 2.62x
 - **aes256gcm_16k:**
   - **Iters:** 20000
   - **Unit:** MB/s
-  - **Alien -O2:** 5,082 (+-1.4%)
-  - **OpenSSL:** 6,459 (+-0.3%)
-  - **Go:** 2,076 (+-1.2%)
-  - **Alien/OpenSSL:** **0.79x**
-  - **Alien/Go:** 2.45x
+  - **Alien -O2:** 5,436 (+-0.8%)
+  - **OpenSSL:** 6,525 (+-2.2%)
+  - **Go:** 2,125 (+-0.4%)
+  - **Alien/OpenSSL:** **0.83x**
+  - **Alien/Go:** 2.56x
 - **chacha20poly1305_16k:**
   - **Iters:** 10000
   - **Unit:** MB/s
-  - **Alien -O2:** 1,165 (+-3.9%)
-  - **OpenSSL:** 1,618 (+-1.0%)
+  - **Alien -O2:** 1,195 (+-0.2%)
+  - **OpenSSL:** 1,632 (+-0.4%)
   - **Go:** SKIP
-  - **Alien/OpenSSL:** **0.72x**
+  - **Alien/OpenSSL:** **0.73x**
   - **Alien/Go:** n/a
 - **sha256_64k:**
   - **Iters:** 10000
   - **Unit:** MB/s
-  - **Alien -O2:** 1,435 (+-0.6%)
-  - **OpenSSL:** 1,437 (+-0.5%)
-  - **Go:** 1,428 (+-0.9%)
+  - **Alien -O2:** 1,447 (+-0.2%)
+  - **OpenSSL:** 1,446 (+-0.3%)
+  - **Go:** 1,445 (+-0.1%)
   - **Alien/OpenSSL:** 1.00x
   - **Alien/Go:** 1.00x
 - **sha512_64k:**
   - **Iters:** 10000
   - **Unit:** MB/s
-  - **Alien -O2:** 633 (+-0.5%)
-  - **OpenSSL:** 823 (+-1.6%)
-  - **Go:** 719 (+-2.2%)
+  - **Alien -O2:** 642 (+-0.3%)
+  - **OpenSSL:** 831 (+-1.3%)
+  - **Go:** 717 (+-1.9%)
   - **Alien/OpenSSL:** **0.77x**
-  - **Alien/Go:** **0.88x**
+  - **Alien/Go:** **0.89x**
 - **sha3_256_16k:**
   - **Iters:** 2000
   - **Unit:** MB/s
-  - **Alien -O2:** 374 (+-4.0%)
-  - **OpenSSL:** 421 (+-0.6%)
-  - **Go:** 310 (+-0.6%)
+  - **Alien -O2:** 384 (+-1.9%)
+  - **OpenSSL:** 433 (+-1.8%)
+  - **Go:** 314 (+-0.8%)
   - **Alien/OpenSSL:** **0.89x**
-  - **Alien/Go:** 1.21x
+  - **Alien/Go:** 1.22x
 - **x25519:**
   - **Iters:** 1000
   - **Unit:** ops/s
-  - **Alien -O2:** 16,302 (+-3.0%)
-  - **OpenSSL:** 14,687 (+-1.9%)
-  - **Go:** 11,091 (+-2.6%)
-  - **Alien/OpenSSL:** 1.11x
-  - **Alien/Go:** 1.47x
+  - **Alien -O2:** 16,211 (+-1.2%)
+  - **OpenSSL:** 15,087 (+-0.5%)
+  - **Go:** 11,342 (+-1.2%)
+  - **Alien/OpenSSL:** 1.07x
+  - **Alien/Go:** 1.43x
 - **ed25519_sign:**
   - **Iters:** 1000
   - **Unit:** ops/s
-  - **Alien -O2:** 34,360 (+-2.8%)
-  - **OpenSSL:** 30,409 (+-2.3%)
-  - **Go:** 45,634 (+-1.0%)
-  - **Alien/OpenSSL:** 1.13x
-  - **Alien/Go:** **0.75x**
+  - **Alien -O2:** 36,867 (+-0.7%)
+  - **OpenSSL:** 30,507 (+-0.1%)
+  - **Go:** 46,679 (+-0.3%)
+  - **Alien/OpenSSL:** 1.21x
+  - **Alien/Go:** **0.79x**
 - **ed25519_verify:**
   - **Iters:** 1000
   - **Unit:** ops/s
-  - **Alien -O2:** 15,227 (+-0.7%)
-  - **OpenSSL:** 11,126 (+-6.1%)
-  - **Go:** 18,310 (+-10.0%)
-  - **Alien/OpenSSL:** 1.37x
-  - **Alien/Go:** **0.83x**
+  - **Alien -O2:** 15,281 (+-0.7%)
+  - **OpenSSL:** 11,495 (+-0.2%)
+  - **Go:** 19,684 (+-0.0%)
+  - **Alien/OpenSSL:** 1.33x
+  - **Alien/Go:** **0.78x**
 - **p256_sign:**
   - **Iters:** 1000
   - **Unit:** ops/s
-  - **Alien -O2:** 26,848 (+-4.6%)
-  - **OpenSSL:** 41,003 (+-0.6%)
-  - **Go:** 35,765 (+-2.0%)
-  - **Alien/OpenSSL:** **0.65x**
-  - **Alien/Go:** **0.75x**
+  - **Alien -O2:** 28,868 (+-1.0%)
+  - **OpenSSL:** 42,171 (+-0.7%)
+  - **Go:** 37,319 (+-0.6%)
+  - **Alien/OpenSSL:** **0.68x**
+  - **Alien/Go:** **0.77x**
 - **p256_verify:**
   - **Iters:** 1000
   - **Unit:** ops/s
-  - **Alien -O2:** 9,897 (+-15.3%)
-  - **OpenSSL:** 16,374 (+-3.3%)
-  - **Go:** 14,349 (+-1.4%)
-  - **Alien/OpenSSL:** **0.60x**
-  - **Alien/Go:** **0.69x**
+  - **Alien -O2:** 10,404 (+-2.8%)
+  - **OpenSSL:** 17,049 (+-1.0%)
+  - **Go:** 14,665 (+-0.4%)
+  - **Alien/OpenSSL:** **0.61x**
+  - **Alien/Go:** **0.71x**
 - **mlkem768_keygen:**
   - **Iters:** 1000
   - **Unit:** ops/s
-  - **Alien -O2:** 34,196 (+-1.5%)
-  - **OpenSSL:** 19,358 (+-1.9%)
-  - **Go:** 14,627 (+-1.4%)
-  - **Alien/OpenSSL:** 1.77x
-  - **Alien/Go:** 2.34x
+  - **Alien -O2:** 35,646 (+-1.1%)
+  - **OpenSSL:** 20,073 (+-0.4%)
+  - **Go:** 15,092 (+-0.1%)
+  - **Alien/OpenSSL:** 1.78x
+  - **Alien/Go:** 2.36x
 - **mlkem768_encaps:**
   - **Iters:** 1000
   - **Unit:** ops/s
-  - **Alien -O2:** 64,434 (+-5.6%)
-  - **OpenSSL:** 28,744 (+-1.6%)
-  - **Go:** 14,158 (+-3.4%)
-  - **Alien/OpenSSL:** 2.24x
-  - **Alien/Go:** 4.55x
+  - **Alien -O2:** 67,549 (+-0.4%)
+  - **OpenSSL:** 29,418 (+-0.5%)
+  - **Go:** 14,696 (+-1.3%)
+  - **Alien/OpenSSL:** 2.30x
+  - **Alien/Go:** 4.60x
 - **mlkem768_decaps:**
   - **Iters:** 1000
   - **Unit:** ops/s
-  - **Alien -O2:** 40,393 (+-2.7%)
-  - **OpenSSL:** 18,977 (+-2.1%)
-  - **Go:** 14,672 (+-1.2%)
-  - **Alien/OpenSSL:** 2.13x
-  - **Alien/Go:** 2.75x
+  - **Alien -O2:** 42,317 (+-0.6%)
+  - **OpenSSL:** 19,483 (+-0.3%)
+  - **Go:** 14,901 (+-0.5%)
+  - **Alien/OpenSSL:** 2.17x
+  - **Alien/Go:** 2.84x
 - **mldsa65_sign:**
   - **Iters:** 100
   - **Unit:** ops/s
-  - **Alien -O2:** 1,801 (+-0.9%)
-  - **OpenSSL:** 992 (+-0.5%)
-  - **Go:** 1,353 (+-1.3%)
-  - **Alien/OpenSSL:** 1.82x
-  - **Alien/Go:** 1.33x
+  - **Alien -O2:** 1,823 (+-4.2%)
+  - **OpenSSL:** 1,011 (+-0.1%)
+  - **Go:** 1,385 (+-0.2%)
+  - **Alien/OpenSSL:** 1.80x
+  - **Alien/Go:** 1.32x
 - **mldsa65_verify:**
   - **Iters:** 300
   - **Unit:** ops/s
-  - **Alien -O2:** 17,710 (+-1.0%)
-  - **OpenSSL:** 5,338 (+-0.8%)
-  - **Go:** 4,696 (+-2.7%)
-  - **Alien/OpenSSL:** 3.32x
-  - **Alien/Go:** 3.77x
+  - **Alien -O2:** 16,692 (+-0.7%)
+  - **OpenSSL:** 5,442 (+-0.4%)
+  - **Go:** 4,789 (+-0.5%)
+  - **Alien/OpenSSL:** 3.07x
+  - **Alien/Go:** 3.49x
 
 ### SIMD PQC, scalar Keccak and pre-expanded keys: before vs after
 

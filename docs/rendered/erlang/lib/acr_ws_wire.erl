@@ -1,29 +1,8 @@
-% [Alien pure view (erlang) | 59 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 50 fns, 0 structs | 2 effectful]
 -module(acr_ws_wire).
 -export([u16_be_at/2, u32_be_at/2, acr_ws_sha1/1, acr_ws_base64_encode/1, acr_ws_accept_key/1, ws_valid_client_key_p/1, bytes_ct_eq_loop/5, bytes_ct_eq/2, acr_ws_rand_bytes/1, trim_ows/1, wire_atom_p/1, header_has_token_ci/2, head_framing_ok_p/1, parse_headers_loop/4, ws_xor_mask_chunks/4, ws_unmask/4, encode_ws_frame/5, ws_valid_utf8_p/1, encode_close_payload/2, ws_valid_opcode_p/1, ws_valid_close_code_p/1, ws_fast_plen/4]).
 
 % module acr_ws_wire
-
-%% Mask a fixnum to unsigned 32 bits.
-% local
-% -spec u32(integer()) -> integer().
-u32(X) ->
-    (X band 4294967295).
-
-%% Add two 32-bit words modulo 2^32.
-% local
-% -spec u32_plus_(integer(), integer()) -> integer().
-u32_plus_(A, B) ->
-    (al_wrap((A + B)) band 4294967295).
-
-%% Overflow-safe 32-bit left rotation by n (1 <= n <= 31) within 61-bit signed fixnums.
-% local
-% -spec u32_rotl(integer(), integer()) -> integer().
-u32_rotl(V, N) ->
-    V32 = (V band 4294967295),
-    Rshift = al_wrap((32 - N)),
-    LoMask = al_wrap((al_wrap((1 bsl (Rshift band 63))) - 1)),
-    (al_wrap(((V32 band LoMask) bsl (N band 63))) bor (V32 bsr (Rshift band 63))).
 
 %% Encode an unsigned 32-bit word as 4 big-endian bytes.
 % local
@@ -47,116 +26,10 @@ u16_be_at(S, I) ->
 u32_be_at(S, I) ->
     (al_wrap((u16_be_at(S, I) bsl 16)) bor u16_be_at(S, al_wrap((I + 2)))).
 
-%% Build n zero bytes tail-recursively.
-% local
-% -spec zero_bytes_loop(integer(), list(string())) -> string().
-zero_bytes_loop(N, Acc) ->
-    case (N =< 0) of
-        true -> bytes_concat(Acc);
-        false -> case (N >= 8) of
-            true -> zero_bytes_loop(al_wrap((N - 8)), al_cons(bytes_u64(0), Acc));
-            false -> zero_bytes_loop(0, al_cons(al_sub(bytes_u64(0), 0, N), Acc))
-        end
-    end.
-
-%% Return a string of n zero bytes.
-% local
-% -spec zero_bytes(integer()) -> string().
-zero_bytes(N) ->
-    zero_bytes_loop(N, nil).
-
-%% Pad message according to RFC 3174 Section 4 (0x80, zero pad to 56 mod 64, 64-bit BE bit length).
-% local
-% -spec sha1_pad(string()) -> string().
-sha1_pad(Msg) ->
-    Ml = al_len(Msg),
-    MlBits = (Ml * 8),
-    Rem = al_mod(al_wrap((Ml + 1)), 64),
-    ZerosNeeded = case (Rem =< 56) of
-        true -> al_wrap((56 - Rem));
-        false -> al_wrap((120 - Rem))
-    end,
-    HiBits = al_int(al_div(MlBits, 4294967296)),
-    LoBits = al_int(al_mod(MlBits, 4294967296)),
-    (Msg ++ bytes_byte(128) ++ zero_bytes(ZerosNeeded) ++ bytes_u32_be(HiBits) ++ bytes_u32_be(LoBits)).
-
-%% Fill the 80-word SHA-1 message schedule in-place on a uniquely owned 80-limb !i64-vec.
-% local
-% -spec sha1_schedule(string(), integer(), integer(), list(integer())) -> list(integer()).
-sha1_schedule(Msg, Off, TIdx, W) ->
-    case (TIdx >= 80) of
-        true -> W;
-        false ->
-            Word = case (TIdx < 16) of
-                true -> u32_be_at(Msg, al_wrap((Off + al_wrap((TIdx * 4)))));
-                false ->
-                    u32_rotl(
-                        ((al_at(W, al_wrap((TIdx - 3))) bxor al_at(W, al_wrap((TIdx - 8)))) bxor (al_at(W, al_wrap((TIdx - 14))) bxor al_at(W, al_wrap((TIdx - 16))))),
-                        1
-                    )
-            end,
-            W1 = i64_vec_set(W, TIdx, Word),
-            sha1_schedule(Msg, Off, al_wrap((TIdx + 1)), W1)
-    end.
-
-%% Run the 80 SHA-1 compression rounds on one 64-byte block and return updated (tuple h0..h4).
-% local
-% -spec sha1_rounds(list(integer()), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer()) -> {integer(), integer(), integer(), integer(), integer()}.
-sha1_rounds(W, TIdx, A, B, C, D, E, H0, H1, H2, H3, H4) ->
-    case (TIdx >= 80) of
-        true -> al_vec([u32_plus_(H0, A), u32_plus_(H1, B), u32_plus_(H2, C), u32_plus_(H3, D), u32_plus_(H4, E)]);
-        false ->
-            Nb = (B bxor 4294967295),
-            F = case (TIdx < 20) of
-                true -> ((B band C) bor (Nb band D));
-                false -> case (TIdx < 40) of
-                    true -> ((B bxor C) bxor D);
-                    false -> case (TIdx < 60) of
-                        true -> (((B band C) bor (B band D)) bor (C band D));
-                        false -> ((B bxor C) bxor D)
-                    end
-                end
-            end,
-            K = case (TIdx < 20) of
-                true -> 1518500249;
-                false -> case (TIdx < 40) of
-                    true -> 1859775393;
-                    false -> case (TIdx < 60) of
-                        true -> 2400959708;
-                        false -> 3395469782
-                    end
-                end
-            end,
-            Temp = u32_plus_(u32_plus_(u32_plus_(u32_rotl(A, 5), F), u32_plus_(E, K)), al_at(W, TIdx)),
-            sha1_rounds(W, al_wrap((TIdx + 1)), Temp, A, u32_rotl(B, 30), C, D, H0, H1, H2, H3, H4)
-    end.
-
-%% Process all 64-byte blocks of padded message and emit the 20-byte big-endian digest.
-% local
-% -spec sha1_blocks(string(), integer(), integer(), integer(), integer(), integer(), integer(), integer()) -> string().
-sha1_blocks(Padded, Off, N, H0, H1, H2, H3, H4) ->
-    case (Off >= N) of
-        true -> (bytes_u32_be(H0) ++ bytes_u32_be(H1) ++ bytes_u32_be(H2) ++ bytes_u32_be(H3) ++ bytes_u32_be(H4));
-        false ->
-            W = sha1_schedule(Padded, Off, 0, al_vec(lists:duplicate(80, 0))),
-            Nh = sha1_rounds(W, 0, H0, H1, H2, H3, H4, H0, H1, H2, H3, H4),
-            sha1_blocks(
-                Padded,
-                al_wrap((Off + 64)),
-                N,
-                al_at(Nh, 0),
-                al_at(Nh, 1),
-                al_at(Nh, 2),
-                al_at(Nh, 3),
-                al_at(Nh, 4)
-            )
-    end.
-
-%% Compute the raw 20-byte SHA-1 digest of msg (RFC 3174).
+%% Compute the raw 20-byte SHA-1 digest of msg for RFC 6455 Sec-WebSocket-Accept.
 % -spec acr_ws_sha1(string()) -> string().
 acr_ws_sha1(Msg) ->
-    Padded = sha1_pad(Msg),
-    sha1_blocks(Padded, 0, al_len(Padded), 1732584193, 4023233417, 2562383102, 271733878, 3285377520).
+    bytes_sha1(Msg).
 
 %% Map a 6-bit index 0..63 to its RFC 4648 standard Base64 character byte.
 % local
@@ -800,26 +673,8 @@ al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
 
-al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
-    Q = A div B,
-    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of
-        true -> Q - 1;
-        false -> Q
-    end;
-al_div(A, B) when is_float(A), is_float(B) ->
-    A / B.
-
-al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
-    M = A rem B,
-    case (M =/= 0) andalso ((M < 0) =/= (B < 0)) of
-        true -> M + B;
-        false -> M
-    end.
-
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
-
-al_vec(Xs) -> {al_vec, Xs}.
 
 al_at(nil, _) -> nil;
 al_at({al_vec, L}, I) ->
@@ -849,12 +704,4 @@ al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
 
 al_cons(H, nil) -> [H];
 al_cons(H, T) -> [H | T].
-
-al_int(X) when is_integer(X) -> X;
-al_int(X) when is_float(X) -> trunc(X);
-al_int(S) when is_list(S) ->
-    case string:to_integer(string:trim(S, leading)) of
-        {N, _} when is_integer(N) -> N;
-        _ -> 0
-    end.
 
