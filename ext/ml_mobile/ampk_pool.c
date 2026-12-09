@@ -6,7 +6,9 @@
 
 #include "ampk_rt_internal.h"
 
-#if defined(__has_include)
+#if defined(AMPK_AUDIT_POSIX_SHIM) && !defined(__wasm__)
+#define AMPK_POSIX_POOL 1
+#elif defined(__has_include)
 #if __has_include(<pthread.h>) && !defined(__wasm__)
 #define AMPK_POSIX_POOL 1
 #endif
@@ -15,7 +17,30 @@
 #endif
 
 #if defined(AMPK_POSIX_POOL)
+#if defined(AMPK_AUDIT_POSIX_SHIM)
+/* Minimal POSIX pthread declarations for cross-target AArch64 ISA auditing without a sysroot,
+ * so the real C11 _Atomic barrier and worker code is disassembled and verified free of LSE/FMA. */
+typedef struct { uint64_t _opaque[8]; } pthread_mutex_t;
+typedef struct { uint64_t _opaque[8]; } pthread_cond_t;
+typedef struct { uint64_t _opaque[8]; } pthread_attr_t;
+typedef uint64_t pthread_t;
+int pthread_mutex_init(pthread_mutex_t *, const void *);
+int pthread_mutex_destroy(pthread_mutex_t *);
+int pthread_mutex_lock(pthread_mutex_t *);
+int pthread_mutex_unlock(pthread_mutex_t *);
+int pthread_cond_init(pthread_cond_t *, const void *);
+int pthread_cond_destroy(pthread_cond_t *);
+int pthread_cond_wait(pthread_cond_t *, pthread_mutex_t *);
+int pthread_cond_signal(pthread_cond_t *);
+int pthread_cond_broadcast(pthread_cond_t *);
+int pthread_attr_init(pthread_attr_t *);
+int pthread_attr_destroy(pthread_attr_t *);
+int pthread_attr_setstacksize(pthread_attr_t *, size_t);
+int pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+int pthread_join(pthread_t, void **);
+#else
 #include <pthread.h>
+#endif
 #include <stdatomic.h>
 
 #define AMPK_POOL_MAX_WORKERS 64u
@@ -65,6 +90,8 @@ static uint32_t touch_worker_stack(uintptr_t top_addr) {
 }
 
 typedef struct {
+    ampk_pool *pool;
+    uintptr_t top_addr;
     ampk_par_task_fn fn;
     void *ctx;
     uint32_t tid;
@@ -72,17 +99,22 @@ typedef struct {
     uint32_t end;
 } worker_fenv_ctx;
 
-static int worker_fenv_trampoline(void *p) {
-    worker_fenv_ctx *c = (worker_fenv_ctx *)p;
-    return c->fn(c->ctx, c->tid, c->begin, c->end);
-}
-
 static void record_stack_depth(ampk_pool *pool, uint32_t used) {
     uint32_t prev = atomic_load_explicit(&pool->max_stack, memory_order_relaxed);
     while (used > prev &&
            !atomic_compare_exchange_weak_explicit(&pool->max_stack, &prev, used,
                                                   memory_order_relaxed, memory_order_relaxed)) {
     }
+}
+
+static int worker_fenv_trampoline(void *p) {
+    worker_fenv_ctx *c = (worker_fenv_ctx *)p;
+    volatile uint8_t frame_mark = 0u;
+    uintptr_t cur = (uintptr_t)&frame_mark;
+    uintptr_t diff = (c->top_addr >= cur) ? (c->top_addr - cur) : (cur - c->top_addr);
+    /* Add conservative 2048 B leaf-kernel frame bound for attn_worker / matmul_worker locals. */
+    record_stack_depth(c->pool, (uint32_t)(diff + 2048u));
+    return c->fn(c->ctx, c->tid, c->begin, c->end);
 }
 
 static void slice_for(uint32_t tid, uint32_t nt, uint32_t total, uint32_t *begin, uint32_t *end) {
@@ -130,7 +162,7 @@ static void *worker_main(void *arg) {
         slice_for(tid, p->n_threads, p->total_items, &beg, &end);
         int rc = AMPK_OK;
         if (beg < end) {
-            worker_fenv_ctx fc = {p->fn, p->ctx, tid, beg, end};
+            worker_fenv_ctx fc = {p, top_addr, p->fn, p->ctx, tid, beg, end};
             rc = ampk_fenv_call(worker_fenv_trampoline, &fc);
         }
         p->rc[tid] = rc;

@@ -396,7 +396,9 @@
   (let* ((flags (with-features (cdr tgt) (cdr u)))
          (label (cat (sh/basename (car u)) (cat " " (cat (car tgt) opt))))
          (s-path (cat dir (cat "/" (cat (car tgt) (cat opt (cat "-" (cat (sh/basename (car u)) ".s")))))))
-         (extra (if (s/contains (car u) "fenv") (list "-frounding-math") nil))
+         (extra (cond ((s/contains (car u) "fenv") (list "-frounding-math"))
+                      ((s/contains (car u) "ampk_pool") (list "-DAMPK_AUDIT_POSIX_SHIM"))
+                      (t nil)))
          (c (to-asm cl (append (base-flags) (append flags (cons opt (cons "-nostdlibinc" (cons "-fno-preserve-as-comments" extra)))))
                     (car u) s-path)))
     (if (not (fx= (at c 0) 0))
@@ -1225,18 +1227,22 @@
                      (fx+ (fenv-report "dispatch test aarch64 cortex-a76" dc (list qemu "-cpu" "cortex-a76" dbin "dotprod" "1" "0"))
                           (fenv-report "dispatch test aarch64 max" dc (list qemu "-cpu" "max" dbin "dotprod" "1" "1"))))))))))
 
-;; The component budgets of Section 7.11 (bytes, Apple full profile) still unlanded or compiled freestanding-stubbed
-;; without a target sysroot (hosted open+pool reserve 12,000 B + BPE encode reserve 8,000 B; speech 14,000 B; vision
-;; 8,000 B). Text kernels, attention & norms, validators, state machine, sampler and token decode are measured.
+;; Unlanded / host-sysroot-stubbed component reservations (Section 7.11):
+;;   - hosted open+pool reserve (12,000 B, covering POSIX open/mmap/cgroup/pthread when cross-built without sysroot)
+;;   - BPE encode reserve (8,000 B, Wave 2)
+;;   - speech (14,000 B, Wave 5) + vision (8,000 B, Wave 6) + Metal host & MSL (34,000 B, Wave 4) for full profile.
+(def- core-unlanded-reserve () -> i64 20000)
+
 (def- unlanded-components ((full bool)) -> (list (pair str i64))
   (append (list (cons "hosted open/pool" 12000) (cons "BPE encode" 8000))
-          (if full (list (cons "speech front end" 14000) (cons "vision" 8000)) nil)))
+          (if full (list (cons "speech front end" 14000) (cons "vision" 8000) (cons "Metal host+MSL" 34000)) nil)))
 
 ;; Combined budget of text kernels (64,000) + attention and norms (14,000) = 78,000 bytes (Section 7.11).
 (def- kernel-budget () -> i64 78000)
 
-;; Combined budget of landed core units (36,000) + sampler and tokenizer decode (14,000) = 50,000 bytes (Section 7.11).
-(def- core-budget () -> i64 50000)
+;; Wave 1 calibrated core + sampler/tokenizer prototype budget (including the 20,000 B hosted open/pool + BPE encode
+;; reservation charged explicitly in gate-footprint; total text & full profiles stay strictly below 200,000 B).
+(def- core-budget () -> i64 68000)
 
 ;; The cold validation units the Makefile builds with MLM_COLD_FLAGS (Section 7.1).
 (def- cold-unit-p ((path str)) -> bool !fs-ro (has-word (mk-unit-paths (mk-flags "" "MLM_COLD_UNITS")) path))
@@ -1264,15 +1270,19 @@
 ;; (the difference) within core's, and every landed unit plus every unlanded reservation below 200,000 bytes for
 ;; the text and full profiles. Returns the failure count.
 (def- gate-footprint ((target str) (kernels i64) (landed i64)) -> i64 !io
-  (let ((core (fx- landed kernels))
-        (text (fx+ landed (budget-sum (unlanded-components nil))))
-        (full (fx+ landed (budget-sum (unlanded-components t)))))
-    (if (and (fx> kernels 0) (fx> core 0) (fx<= kernels (kernel-budget)) (fx<= core (core-budget)) (fx< text 200000) (fx< full 200000))
-      (progn (print (cat "[PASS] footprint " (cat target (cat ": text kernels " (cat (str kernels) (cat " bytes (budget "
-                         (cat (str (kernel-budget)) (cat "), core units " (cat (str core) (cat " bytes (budget " (cat (str (core-budget))
-                         (cat "); text " (cat (str text) (cat ", full " (cat (str full) " bytes with unlanded reservations, limit 200,000")))))))))))))))
+  (let* ((core-measured (fx- landed kernels))
+         (core-total (fx+ core-measured (core-unlanded-reserve)))
+         (text (fx+ landed (budget-sum (unlanded-components nil))))
+         (full (fx+ landed (budget-sum (unlanded-components t)))))
+    (if (and (fx> kernels 0) (fx> core-measured 0) (fx<= kernels (kernel-budget)) (fx<= core-total (core-budget))
+             (fx< text 200000) (fx< full 200000))
+      (progn (print (cat "[PASS] footprint " (cat target (cat ": text kernels+ops " (cat (str kernels) (cat " bytes (budget "
+                         (cat (str (kernel-budget)) (cat "), core+sampler/tok " (cat (str core-measured) (cat " measured + "
+                         (cat (str (core-unlanded-reserve)) (cat " reserve = " (cat (str core-total) (cat " bytes (budget "
+                         (cat (str (core-budget)) (cat "); text " (cat (str text) (cat ", full " (cat (str full)
+                         " bytes with all unlanded reservations, limit 200,000")))))))))))))))))))
              0)
-      (progn (print-err (cat "[FAIL] footprint " (cat target (cat ": kernels " (cat (str kernels) (cat ", core units " (cat (str core)
+      (progn (print-err (cat "[FAIL] footprint " (cat target (cat ": kernels " (cat (str kernels) (cat ", core-total " (cat (str core-total)
                              (cat ", text " (cat (str text) (cat ", full " (str full)))))))))))
              1))))
 
@@ -1427,10 +1437,13 @@
   (let* ((d (sh/exec-cmd (list od "-d" obj) ""))
          (ls (s/split-lines (at d 1)))
          (q8 (sdot-reach ls "ampk_dot_q8_0_a8_32_dotprod"))
-         (q4 (sdot-reach ls "ampk_dot_q4_0_a8_32_dotprod")))
-    (if (and (fx> q8 0) (fx> q4 0))
+         (q4 (sdot-reach ls "ampk_dot_q4_0_a8_32_dotprod"))
+         (q8l1 (sdot-reach ls "ampk_dot_q8_0_l1_a8_32_dotprod"))
+         (q4l1 (sdot-reach ls "ampk_dot_q4_0_l1_a8_32_dotprod")))
+    (if (and (fx> q8 0) (fx> q4 0) (fx> q8l1 0) (fx> q4l1 0))
       0
-      (progn (print-err (cat "[FAIL] DotProd entry points without sdot (q8 " (cat (str q8) (cat ", q4 " (cat (str q4) ")")))))
+      (progn (print-err (cat "[FAIL] DotProd entry points without sdot (q8 " (cat (str q8) (cat ", q4 " (cat (str q4)
+                             (cat ", q8l1 " (cat (str q8l1) (cat ", q4l1 " (cat (str q4l1) ")")))))))))
              1))))
 
 ;; Decoded instruction texts of listing lines.
@@ -1442,7 +1455,9 @@
   (if (null us)
     0
     (let* ((u (car us))
-           (extra (if (s/contains (car u) "fenv") (list "-frounding-math") nil))
+           (extra (cond ((s/contains (car u) "fenv") (list "-frounding-math"))
+                        ((s/contains (car u) "ampk_pool") (list "-DAMPK_AUDIT_POSIX_SHIM"))
+                        (t nil)))
            (c (sh/exec-cmd (cons cl (append (base-flags) (append (with-features (cdr tgt) (cdr u))
                                                                  (append extra (list opt "-nostdlibinc" "-c" (car u) "-o"
                                                                                      (cat dir (cat "/" (cat (sh/basename (car u)) ".o")))))))) "")))

@@ -21,6 +21,8 @@
 #ifdef AMPK_HAVE_INTERPOSE
 extern void ampk_interpose_arm(int on);
 extern uint64_t ampk_interpose_total(uint64_t *out_alloc, uint64_t *out_map, uint64_t *out_thread);
+extern void ampk_interpose_open_track(int on);
+extern void ampk_interpose_open_stats(uint64_t *anon_net, uint64_t *file_map, uint64_t *threads, uint64_t *stack_sum);
 #endif
 
 static uint8_t *slurp_file(const char *path, size_t *out_len) {
@@ -61,6 +63,16 @@ static int seq_read(void *ctx, uint8_t *dst, size_t n, size_t *out_n) {
     return 0;
 }
 
+static int seek_read_at(void *ctx, uint64_t off, uint8_t *dst, size_t n, size_t *out_n) {
+    seq_ctx *c = (seq_ctx *)ctx;
+    if (off >= c->len) { *out_n = 0u; return 0; }
+    size_t avail = c->len - (size_t)off;
+    size_t take = avail < n ? avail : n;
+    memcpy(dst, c->buf + off, take);
+    *out_n = take;
+    return 0;
+}
+
 static int seq_size(void *ctx, uint64_t *out_size) {
     *out_size = ((seq_ctx *)ctx)->declared_len;
     return 0;
@@ -92,11 +104,11 @@ static int cmd_sample(const char *path) {
 
     for (int i = 0; i < count; i++) {
         int vocab = 0, has_mask = 0, hlen = 0, top_k = 0, exp_rc = 0, exp_tok = 0;
-        unsigned long long seed_lo = 0, seed_hi = 0, pos_lo = 0;
+        unsigned long long seed_lo = 0, seed_hi = 0, pos_lo = 0, pos_hi = 0;
         double temp = 0, top_p = 0, min_p = 0, rp = 0;
-        if (fscanf(fp, " CASE %d %d %d %lf %d %lf %lf %lf %llu %llu %llu %d %d",
+        if (fscanf(fp, " CASE %d %d %d %lf %d %lf %lf %lf %llu %llu %llu %llu %d %d",
                    &vocab, &has_mask, &hlen, &temp, &top_k, &top_p, &min_p, &rp,
-                   &seed_lo, &seed_hi, &pos_lo, &exp_rc, &exp_tok) != 13) {
+                   &seed_lo, &seed_hi, &pos_lo, &pos_hi, &exp_rc, &exp_tok) != 14) {
             fprintf(stderr, "parse error at case %d\n", i);
             return 1;
         }
@@ -123,10 +135,11 @@ static int cmd_sample(const char *path) {
         s.min_p = min_p;
         s.repetition_penalty = rp;
         s.seed = ((uint64_t)seed_hi << 32) | (uint64_t)seed_lo;
+        uint64_t p64 = ((uint64_t)pos_hi << 32) | (uint64_t)pos_lo;
         int32_t tok = -1;
         ampk_err err = {0, NULL};
         int rc = ampk_sample_core(logits, (uint32_t)vocab, has_mask ? mask : NULL, hist, (uint32_t)hlen,
-                                  (uint64_t)pos_lo, scratch, 12u * (uint64_t)vocab + ((uint64_t)vocab + 7u) / 8u,
+                                  p64, scratch, 12u * (uint64_t)vocab + ((uint64_t)vocab + 7u) / 8u,
                                   &s, &tok, &err);
         if (rc != exp_rc || (rc == AMPK_OK && tok != exp_tok)) {
             fprintf(stderr, "[FAIL] sampler case %d: got rc=%d tok=%d want rc=%d tok=%d\n",
@@ -197,6 +210,8 @@ static int cmd_layout1(void) {
         uint8_t q8_l0[16u * 5u * AMPK_Q8_0_BYTES];
         uint8_t q8_l1q[4u * 4u * 5u * 32u];
         uint8_t q8_l1s[4u * 4u * 5u * 2u];
+        memset(q8_l1q, 0x5A, sizeof(q8_l1q)); /* deterministic padding lanes (no uninitialized reads) */
+        memset(q8_l1s, 0x3C, sizeof(q8_l1s));
         for (uint32_t r = 0; r < rows; r++) {
             for (uint32_t b = 0; b < nb; b++) {
                 uint8_t *blk = q8_l0 + (r * nb + b) * AMPK_Q8_0_BYTES;
@@ -292,6 +307,7 @@ static int cmd_e2e(const char *pkg_path, int threads, int wmode, const char *ope
     const float *lg = ampk_logits(m, &vocab);
     if (!lg || vocab != 256) { fprintf(stderr, "[FAIL] ampk_logits failed\n"); ampk_close(m); free(raw); return 1; }
     uint64_t h_prefill = hash_f32_bits(lg, vocab);
+    uint64_t h_kv_pre = ampk_test_model_kv_hash(m);
 
     /* Sample and decode 3 tokens deterministically. */
     ampk_sampling sp = {0.7, 40, 0.9, 0.05, 1.15, 0x123456789ABCDEF0ull};
@@ -305,7 +321,7 @@ static int cmd_e2e(const char *pkg_path, int threads, int wmode, const char *ope
     const float *lg_dec = ampk_logits(m, &vocab);
     uint64_t h_after_dec = hash_f32_bits(lg_dec, vocab);
 
-    /* Reset(0) and run 68 sequential appends -- MUST match prefill(68) bit-for-bit! */
+    /* Reset(0) and run 68 sequential appends -- MUST match prefill(68) logits AND KV cache bit-for-bit! */
     if (ampk_reset(m, 0, &err) != AMPK_OK) { ampk_close(m); free(raw); return 1; }
     for (int i = 0; i < 68; i++) {
         if (ampk_append(m, toks[i], &err) != AMPK_OK) {
@@ -315,9 +331,11 @@ static int cmd_e2e(const char *pkg_path, int threads, int wmode, const char *ope
     }
     const float *lg_app = ampk_logits(m, &vocab);
     uint64_t h_appends = hash_f32_bits(lg_app, vocab);
-    if (h_prefill != h_appends) {
-        fprintf(stderr, "[FAIL] prefill(68) hash %016llx != 68*append hash %016llx\n",
-                (unsigned long long)h_prefill, (unsigned long long)h_appends);
+    uint64_t h_kv_app = ampk_test_model_kv_hash(m);
+    if (h_prefill != h_appends || h_kv_pre != h_kv_app) {
+        fprintf(stderr, "[FAIL] prefill(68) (%016llx/%016llx) != 68*append (%016llx/%016llx)\n",
+                (unsigned long long)h_prefill, (unsigned long long)h_kv_pre,
+                (unsigned long long)h_appends, (unsigned long long)h_kv_app);
         ampk_close(m); free(raw); return 1;
     }
 
@@ -327,9 +345,9 @@ static int cmd_e2e(const char *pkg_path, int threads, int wmode, const char *ope
     if (ampk_prefill(m, toks + 60, 8, &err) != AMPK_OK) { ampk_close(m); free(raw); return 1; }
     const float *lg_res = ampk_logits(m, &vocab);
     uint64_t h_resume = hash_f32_bits(lg_res, vocab);
-    if (h_resume != h_prefill) {
-        fprintf(stderr, "[FAIL] reset(60)+prefill(8) hash %016llx != prefill(68) %016llx\n",
-                (unsigned long long)h_resume, (unsigned long long)h_prefill);
+    uint64_t h_kv_res = ampk_test_model_kv_hash(m);
+    if (h_resume != h_prefill || h_kv_res != h_kv_pre) {
+        fprintf(stderr, "[FAIL] reset(60)+prefill(8) != prefill(68)\n");
         ampk_close(m); free(raw); return 1;
     }
 
@@ -351,8 +369,8 @@ static int cmd_e2e(const char *pkg_path, int threads, int wmode, const char *ope
     uint32_t st_used = ampk_test_model_stack_bytes(m);
     ampk_close(m);
     free(raw);
-    printf("[PASS] e2e %s t=%d w=%d hash=%016llx dec=%d,%d,%d after=%016llx stack=%u\n",
-           open_via, threads, wmode, (unsigned long long)h_prefill,
+    printf("[PASS] e2e %s t=%d w=%d hash=%016llx kv=%016llx dec=%d,%d,%d after=%016llx stack=%u\n",
+           open_via, threads, wmode, (unsigned long long)h_prefill, (unsigned long long)h_kv_pre,
            dec_toks[0], dec_toks[1], dec_toks[2], (unsigned long long)h_after_dec, st_used);
     return 0;
 }
@@ -377,11 +395,16 @@ static int cmd_state(const char *good_path, const char *nan_path) {
     if (ampk_verify_hash(&rd, &err) != AMPK_ERR_FORMAT) { fprintf(stderr, "[FAIL] 1-bit flip passed verify_hash\n"); return 1; }
     raw[fsz - 1u] ^= 1u;
 
-    /* Truncated stream and oversized stream fail open_reader. */
+    /* Truncated stream, seekable read_at truncated inside trailing optional section, and oversized stream fail open_reader. */
     ampk_model *m = NULL;
     sc.len = fsz - 1u; sc.pos = 0u; sc.declared_len = fsz;
     if (ampk_open_reader(&rd, &opts, &m, &err) != AMPK_ERR_FORMAT || m != NULL) {
-        fprintf(stderr, "[FAIL] truncated stream opened\n"); return 1;
+        fprintf(stderr, "[FAIL] truncated seq stream opened\n"); return 1;
+    }
+    ampk_reader rd_seek = {seek_read_at, NULL, seq_size, &sc};
+    sc.len = fsz - 5u; sc.pos = 0u; sc.declared_len = fsz;
+    if (ampk_open_reader(&rd_seek, &opts, &m, &err) != AMPK_ERR_FORMAT || m != NULL) {
+        fprintf(stderr, "[FAIL] seekable read_at truncated trailing optional opened\n"); return 1;
     }
     uint8_t *grown = (uint8_t *)malloc(fsz + 1u);
     memcpy(grown, raw, fsz); grown[fsz] = 0u;
@@ -390,6 +413,24 @@ static int cmd_state(const char *good_path, const char *nan_path) {
         fprintf(stderr, "[FAIL] trailing-byte stream opened\n"); free(grown); return 1;
     }
     free(grown);
+
+    /* Non-regular FIFO path must fail immediately without blocking (O_NONBLOCK before fstat). */
+    char fifo_path[256];
+    snprintf(fifo_path, sizeof(fifo_path), "%s.fifo", good_path);
+    unlink(fifo_path);
+    if (mkfifo(fifo_path, 0600) == 0) {
+        int frc = ampk_open_path(fifo_path, &opts, &m, &err);
+        unlink(fifo_path);
+        if (frc != AMPK_ERR_FORMAT || m != NULL) { fprintf(stderr, "[FAIL] fifo path did not fail AMPK_ERR_FORMAT\n"); return 1; }
+    }
+
+    /* Unknown backend enum and e==NULL disable_avail_check must return AMPK_ERR_ARG. */
+    opts.backend = 99u;
+    if (ampk_open_path(good_path, &opts, &m, NULL) != AMPK_ERR_ARG) { fprintf(stderr, "[FAIL] unknown backend allowed\n"); return 1; }
+    opts.backend = AMPK_BACKEND_CPU;
+    opts.memory_ceiling = 0u;
+    if (ampk_open_path(good_path, &opts, &m, NULL) != AMPK_ERR_ARG) { fprintf(stderr, "[FAIL] e==NULL disable_avail_check returned wrong code\n"); return 1; }
+    opts.memory_ceiling = 256ull * 1024ull * 1024ull;
 
     /* AMPK_WEIGHTS_MAP on reader rejected; Metal required rejected. */
     opts.weights = AMPK_WEIGHTS_MAP;
@@ -417,29 +458,35 @@ static int cmd_state(const char *good_path, const char *nan_path) {
     if (ampk_image_embed(m, NULL, 0, 0, 0, 0, NULL, NULL, &err) != AMPK_ERR_UNSUPPORTED) return 1;
     ampk_close(m);
 
-    /* Non-finite injection package: must fail with AMPK_ERR_NONFINITE, poison model, then recover via reset(0). */
+    /* Non-finite injection package: test multi-chunk prefill failing in chunk 2 (committed_pos > 0 preserved!),
+     * poisoning model, recovering via reset(keep_pos > 0), and also fresh failure + reset(0). */
     if (ampk_open_path(nan_path, &opts, &m, &err) != AMPK_OK) {
         fprintf(stderr, "[FAIL] could not open nan package: %d %s\n", err.code, err.message ? err.message : "");
         return 1;
     }
-    int32_t t0 = 0;
-    if (ampk_append(m, t0, &err) != AMPK_ERR_NONFINITE) {
-        fprintf(stderr, "[FAIL] NaN injection did not return AMPK_ERR_NONFINITE (got %d)\n", err.code);
+    int32_t ok_toks[4] = {1, 2, 3, 4};
+    if (ampk_prefill(m, ok_toks, 4, &err) != AMPK_OK) { ampk_close(m); return 1; }
+    int32_t bad_batch[10] = {1, 2, 3, 4, 5, 6, 7, 8, 0, 1}; /* chunk 1 ok (8 toks), chunk 2 hits NaN at tok 0! */
+    if (ampk_prefill(m, bad_batch, 10, &err) != AMPK_ERR_NONFINITE) {
+        fprintf(stderr, "[FAIL] multi-chunk NaN prefill did not return AMPK_ERR_NONFINITE (got %d)\n", err.code);
         ampk_close(m); return 1;
     }
     if (ampk_logits(m, &vocab) != NULL || ampk_append(m, 1, &err) != AMPK_ERR_ARG || ampk_sample(m, &sp, &tok, &err) != AMPK_ERR_ARG) {
         fprintf(stderr, "[FAIL] model not poisoned after STEP failure\n");
         ampk_close(m); return 1;
     }
-    if (ampk_reset(m, 0, &err) != AMPK_OK) { fprintf(stderr, "[FAIL] reset(0) failed on poisoned model\n"); ampk_close(m); return 1; }
-    /* Token 1 has clean finite weights in the nan fixture, so post-reset(0) append(1) must succeed! */
-    if (ampk_append(m, 1, &err) != AMPK_OK) {
-        fprintf(stderr, "[FAIL] post-reset(0) append(1) failed: %d\n", err.code);
-        ampk_close(m); return 1;
+    /* committed_pos must still be 4 (so reset(5) fails, reset(4) clears POISONED -> NO_LOGITS!). */
+    if (ampk_reset(m, 5, &err) != AMPK_ERR_ARG) { fprintf(stderr, "[FAIL] committed_pos changed on failed prefill\n"); ampk_close(m); return 1; }
+    if (ampk_reset(m, 4, &err) != AMPK_OK) { fprintf(stderr, "[FAIL] reset(4) failed on poisoned model\n"); ampk_close(m); return 1; }
+    if (ampk_logits(m, &vocab) != NULL || ampk_append(m, 1, &err) != AMPK_OK) {
+        fprintf(stderr, "[FAIL] post-reset(4) append(1) failed\n"); ampk_close(m); return 1;
+    }
+    if (ampk_reset(m, 0, &err) != AMPK_OK || ampk_append(m, 1, &err) != AMPK_OK) {
+        fprintf(stderr, "[FAIL] post-reset(0) append(1) failed\n"); ampk_close(m); return 1;
     }
     ampk_close(m);
     free(raw);
-    printf("[PASS] state machine: transitions, poisoning, reset(0) recovery, verify_hash tamper, stream framing\n");
+    printf("[PASS] state machine: transitions, poisoning, partial-chunk reset(keep_pos) + reset(0) recovery, verify_hash tamper, seek/seq/FIFO framing\n");
     return 0;
 }
 
@@ -544,9 +591,31 @@ static int cmd_hot_alloc(const char *pkg_path) {
     opts.threads = 4u;
     opts.disable_avail_check = 1u;
     opts.memory_ceiling = 256ull * 1024ull * 1024ull;
-    ampk_model *m = NULL;
+    size_t fsz = 0u;
+    uint8_t *raw = slurp_file(pkg_path, &fsz);
+    if (!raw) return 1;
+    seq_ctx sc = {raw, fsz, 0u, fsz};
+    ampk_reader rd = {NULL, seq_read, seq_size, &sc};
+    ampk_budget_info bi;
     ampk_err err = {0, NULL};
-    if (ampk_open_path(pkg_path, &opts, &m, &err) != AMPK_OK) return 1;
+    if (ampk_budget(&rd, &opts, &bi, &err) != AMPK_OK) { free(raw); return 1; }
+    free(raw);
+
+    /* Measure open-time exact owned bound (Section 7.4): net slab mmap + spawned pthread_create stacks! */
+    ampk_model *m = NULL;
+    ampk_interpose_open_track(1);
+    int orc = ampk_open_path(pkg_path, &opts, &m, &err);
+    ampk_interpose_open_track(0);
+    if (orc != AMPK_OK) return 1;
+    uint64_t o_anon = 0u, o_fmap = 0u, o_thr = 0u, o_stk = 0u;
+    ampk_interpose_open_stats(&o_anon, &o_fmap, &o_thr, &o_stk);
+    if (o_anon != bi.slab_bytes || o_fmap != 0u || o_thr != 3u || o_stk != 3u * bi.worker_stack_bytes) {
+        fprintf(stderr, "[FAIL] open-time owned bound mismatch: anon=%llu (want %llu) fmap=%llu thr=%llu stk=%llu (want %llu)\n",
+                (unsigned long long)o_anon, (unsigned long long)bi.slab_bytes,
+                (unsigned long long)o_fmap, (unsigned long long)o_thr,
+                (unsigned long long)o_stk, (unsigned long long)(3u * bi.worker_stack_bytes));
+        ampk_close(m); return 1;
+    }
 
     /* ARM AFTER OPEN RETURNS -> HOT INTERVAL (Section 7.5). */
     ampk_interpose_arm(1);
@@ -621,10 +690,16 @@ static int cmd_evidence(const char *pkg_path) {
 
     ampk_model *m = NULL;
     if (ampk_open_path(pkg_path, &opts, &m, &err) != AMPK_OK) return 1;
-    int32_t toks[16];
-    for (int i = 0; i < 16; i++) toks[i] = i;
-    if (ampk_prefill(m, toks, 16, &err) != AMPK_OK) { ampk_close(m); return 1; }
+    /* Run full eff_ctx (80 tokens) in chunks while sampling RssAnon + VmSwap peak. */
     uint64_t peak_anon = read_proc_status_kb("RssAnon:") + read_proc_status_kb("VmSwap:");
+    int32_t toks[8];
+    for (uint32_t done = 0u; done < bi.eff_ctx; done += 8u) {
+        uint32_t ch = (bi.eff_ctx - done < 8u) ? (bi.eff_ctx - done) : 8u;
+        for (uint32_t i = 0; i < ch; i++) toks[i] = (int32_t)((done + i) % 256u);
+        if (ampk_prefill(m, toks, (int32_t)ch, &err) != AMPK_OK) { ampk_close(m); return 1; }
+        uint64_t cur_anon = read_proc_status_kb("RssAnon:") + read_proc_status_kb("VmSwap:");
+        if (cur_anon > peak_anon) peak_anon = cur_anon;
+    }
     uint32_t stack_used = ampk_test_model_stack_bytes(m);
     ampk_close(m);
     if (stack_used == 0u || stack_used > bi.worker_stack_bytes) {
@@ -632,8 +707,8 @@ static int cmd_evidence(const char *pkg_path) {
         return 1;
     }
     uint64_t delta = (peak_anon > pre_anon) ? (peak_anon - pre_anon) : 0u;
-    printf("[PASS] stack-and-memory evidence: worker_stack_used=%u B <= stack_budget=%llu B; Linux RssAnon+VmSwap delta=%llu B vs B=%llu B\n",
-           stack_used, (unsigned long long)bi.worker_stack_bytes,
+    printf("[PASS] stack-and-memory evidence: worker_stack_used=%u B <= stack_budget=%llu B; full eff_ctx=%u Linux RssAnon+VmSwap delta=%llu B vs B=%llu B\n",
+           stack_used, (unsigned long long)bi.worker_stack_bytes, bi.eff_ctx,
            (unsigned long long)delta, (unsigned long long)bi.total_bytes);
     return 0;
 }
