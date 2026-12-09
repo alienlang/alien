@@ -458,11 +458,15 @@
   (def- mg-lt ((a (list i64)) (b (list i64))) -> bool
     (or (fx< (at a 0) (at b 0)) (and (fx= (at a 0) (at b 0)) (fx< (at a 1) (at b 1)))))
 
+  ;; Prepend reversed merge-record accumulator onto tail (tail-recursive, O(1) stack).
+  (def- rev-app-mg ((rev (list (list i64))) (tail (list (list i64)))) -> (list (list i64))
+    (if (null rev) tail (rev-app-mg (cdr rev) (cons (car rev) tail))))
+
   ;; Merge helper for sort-merges.
   (def- merge-mg ((a (list (list i64))) (b (list (list i64))) (acc (list (list i64)))) -> (list (list i64))
     (cond
-      ((null a) (append (reverse acc) b))
-      ((null b) (append (reverse acc) a))
+      ((null a) (rev-app-mg acc b))
+      ((null b) (rev-app-mg acc a))
       ((mg-lt (car a) (car b)) (merge-mg (cdr a) b (cons (car a) acc)))
       (t (merge-mg a (cdr b) (cons (car b) acc)))))
 
@@ -1098,7 +1102,7 @@
         ((equal arch "smollm2")
          (cond
            ((or (equal pre "smollm") (equal pre "smollm2") (and (equal pre "") (not has-mg)))
-            (let ((pfx (if (not (null (gs/gguf-kv-int kvs "smollm2.block_count"))) "smollm2." "llama.")))
+            (let ((pfx (if (not (null (gs/gguf-find-kv kvs "smollm2.block_count"))) "smollm2." "llama.")))
               (cons t (cons "" (cons 4 (cons 3 (cons 1 pfx)))))))
            (t (cons nil (cons (cat "unsupported tokenizer.ggml.pre for smollm2: '" (cat pre "'"))
                               (cons 0 (cons 0 (cons 0 ""))))))))
@@ -1134,8 +1138,10 @@
   (def- check-unsupported-attn-kvs ((kvs (list gs/GgufKv)) (pfx str) (has-rf bool)) -> (? str)
     (let* ((st-kv (gs/gguf-find-kv kvs (cat pfx "rope.scaling.type")))
            (st (if (and (not (null st-kv)) (fx= (gs/ggufkv-vtype st-kv) 8)) (gs/ggufkv-sval st-kv) ""))
-           (sf-bits (gs/gguf-kv-f32-bits kvs (cat pfx "rope.scaling.factor")))
-           (sw (gs/gguf-kv-int kvs (cat pfx "attention.sliding_window")))
+           (sf-kv (gs/gguf-find-kv kvs (cat pfx "rope.scaling.factor")))
+           (sf-bits (if (and (not (null sf-kv)) (gs/gguf-kv-is-float-p sf-kv)) (gs/ggufkv-fval sf-kv) nil))
+           (sw-kv (gs/gguf-find-kv kvs (cat pfx "attention.sliding_window")))
+           (sw (if (and (not (null sw-kv)) (gs/gguf-kv-is-int-p sw-kv)) (gs/ggufkv-ival sw-kv) nil))
            (cs-kv (gs/gguf-find-kv kvs (cat pfx "attention.causal"))))
       (cond
         ((and (not (null cs-kv)) (not (fx= (gs/ggufkv-vtype cs-kv) 7)))
@@ -1148,10 +1154,39 @@
          (cat "unsupported rope.scaling.type: '" (cat st "'")))
         ((and (equal st "llama3") (not has-rf))
          "rope.scaling.type='llama3' requires rope_freqs.weight tensor")
+        ((and (not (null sf-kv)) (null sf-bits))
+         "rope.scaling.factor must be a GGUF f32")
         ((and (not (null sf-bits)) (not has-rf) (not (fx= sf-bits 1065353216))) ;; != 1.0f
          "unsupported non-unit rope.scaling.factor without rope_freqs.weight")
+        ((and (not (null sw-kv)) (null sw))
+         "attention.sliding_window must be a valid GGUF integer")
+        ((and (not (null sw)) (fx< sw 0))
+         "attention.sliding_window must be non-negative")
         ((and (not (null sw)) (fx> sw 0))
          "sliding-window attention (attention.sliding_window > 0) is unsupported")
+        (t nil))))
+
+  ;; Reject present optional hyperparameter KVs that carry a wrong GGUF type or out-of-range integer.
+  (def- check-opt-hyper-kvs ((kvs (list gs/GgufKv)) (pfx str)) -> (? str)
+    (let* ((bad-int (lambda ((suf str))
+                      (let ((kv (gs/gguf-find-kv kvs (cat pfx suf))))
+                        (and (not (null kv)) (not (gs/gguf-kv-is-int-p kv))))))
+           (bad-f32 (lambda ((suf str))
+                      (let ((kv (gs/gguf-find-kv kvs (cat pfx suf))))
+                        (and (not (null kv)) (not (gs/gguf-kv-is-float-p kv))))))
+           (bad-tok (lambda ((k str))
+                      (let ((kv (gs/gguf-find-kv kvs k)))
+                        (and (not (null kv)) (not (gs/gguf-kv-is-int-p kv)))))))
+      (cond
+        ((funcall bad-int "attention.head_count_kv") "attention.head_count_kv must be a valid GGUF integer")
+        ((funcall bad-int "context_length") "context_length must be a valid GGUF integer")
+        ((funcall bad-int "attention.key_length") "attention.key_length must be a valid GGUF integer")
+        ((funcall bad-int "attention.value_length") "attention.value_length must be a valid GGUF integer")
+        ((funcall bad-int "rope.dimension_count") "rope.dimension_count must be a valid GGUF integer")
+        ((funcall bad-f32 "attention.layer_norm_rms_epsilon") "attention.layer_norm_rms_epsilon must be a GGUF f32")
+        ((funcall bad-f32 "rope.freq_base") "rope.freq_base must be a GGUF f32")
+        ((funcall bad-tok "tokenizer.ggml.bos_token_id") "tokenizer.ggml.bos_token_id must be a valid GGUF integer")
+        ((funcall bad-tok "tokenizer.ggml.eos_token_id") "tokenizer.ggml.eos_token_id must be a valid GGUF integer")
         (t nil))))
 
   ;; Check that every GGUF tensor in `ts` was consumed by `used-names` (no silently dropped extra biases/weights).
@@ -1215,9 +1250,10 @@
                   (rb-opt (gs/gguf-kv-f32-bits kvs (cat pfx "rope.freq_base")))
                   (emb-gt (gs/gguf-find-tensor ts "token_embd.weight"))
                   (has-rf (not (null (gs/gguf-find-tensor ts "rope_freqs.weight"))))
-                  (attn-kv-err (check-unsupported-attn-kvs kvs pfx has-rf)))
+                  (attn-kv-err (check-unsupported-attn-kvs kvs pfx has-rf))
+                  (opt-kv-err (if (null attn-kv-err) (check-opt-hyper-kvs kvs pfx) attn-kv-err)))
              (cond
-               ((not (null attn-kv-err)) (cons nil (cons attn-kv-err nil)))
+               ((not (null opt-kv-err)) (cons nil (cons opt-kv-err nil)))
                ((or (null nl) (null emb) (null ffn) (null heads) (null emb-gt))
                 (cons nil (cons "missing required typed text hyperparameters or token_embd.weight" nil)))
                ((and (or (fx= arch-id 2) (fx= arch-id 3)) (or (null eps-opt) (null rb-opt)))
@@ -1407,9 +1443,12 @@
            (off-mp (ad/align-up (fx+ off-plan (len plan)) 64))
            (off-w (ad/align-up (fx+ off-mp (len mp)) 65536))
            (fsize (fx+ off-w wsize)))
-      (if (fx>= fsize 1099511627776)
-        (cons nil (cons "output AMPK file size reaches 2^40 bytes" (cons "" (cons 0 (cons 0 0)))))
-        (let* ((pkr "alien-gguf-pack-w2")
+      (cond
+        ((fx> off-w 67108864)
+         (cons nil (cons "output AMPK structural prefix exceeds 64 MiB" (cons "" (cons 0 (cons 0 0))))))
+        ((fx>= fsize 1099511627776)
+         (cons nil (cons "output AMPK file size reaches 2^40 bytes" (cons "" (cons 0 (cons 0 0))))))
+        (t (let* ((pkr "alien-gguf-pack-w2")
                (hdr (bytes-concat (list (ad/le32 1263553857) (ad/le16 1) (ad/le16 0)
                                         (ad/le32 128) (ad/le32 6) (ad/le64 fsize)
                                         (ad/le32 0) (ad/le32 0)
@@ -1437,7 +1476,7 @@
             (cons nil (cons (cat "AMPK structural checker rejected package: rule "
                                  (cat (str (ac/verdict-check v3)) (cat " at " (str (ac/verdict-where v3)))))
                             (cons "" (cons 0 (cons 0 0)))))
-            (cons t (cons "" (cons pref (cons off-w (cons wsize fsize))))))))))
+            (cons t (cons "" (cons pref (cons off-w (cons wsize fsize)))))))))))
 
   ;; Stage 1.5: validate full AMPK structure BEFORE reading `rope_freqs.weight` or computing RoPE tables.
   (def llama-validate-structure ((job LlamaJob)) -> (pair bool str)

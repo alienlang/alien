@@ -14,6 +14,31 @@
 (def- is-err? ((r (res/Result str str))) -> bool
   (match r ((res/Err _) t) (_ nil)))
 
+;; Verify pure str-trim (leading/trailing VT & FF) and space-free named import splitting.
+(def- test-pure-str-helpers () -> bool
+  (let* ((vt (bytes-byte 11))
+         (ff (bytes-byte 12))
+         (lead-src (cat " " vt "\t" ff "// lead-vtff-cmt\n" vt ff " const vtLead = 1;\n"))
+         (lead-out (wb/strip-js-comments lead-src))
+         (trail-src (cat "const vtTrail = 2; " vt ff "\nconst ffOnly = 3;" ff vt " \n"))
+         (trail-out (wb/strip-js-comments trail-src))
+         (tight-out (wb/bundle-core-js-sources
+                      "export const a = 1;\nexport const b = 2;\nexport const c = 3;\n"
+                      "import {a,b} from \"./am_web_protocol.mjs\";\nexport const sum = a + b;\n"
+                      "export class TextMeasurer {}\n"
+                      "export class AlienWebNativeRegistry {}\nexport function installStandardServices() {}\nexport function scanFlatJson() {}\n"
+                      "" ""
+                      "import {sum} from \"./am_web_codec.mjs\";\nexport class AlienWebHost {}\nexport async function boot() { return sum; }\n")))
+    (need (equal lead-out "const vtLead = 1;\n")
+          "leading VT/FF whitespace trimmed before comments and statements")
+    (need (equal trail-out "const vtTrail = 2;\nconst ffOnly = 3;\n")
+          "trailing VT/FF whitespace trimmed from statements")
+    (need (and (s/contains tight-out "const{a,b}=_p;")
+               (s/contains tight-out "const{sum}=_c;")
+               (s/contains tight-out "return{sum};"))
+          "space-free import {a,b} parsed and rewritten cleanly")
+    t))
+
 ;; Test rewriting imports, auto-derived multi-decl/const/let/fn/async/class/AM exports,
 ;; multi-line template literal preservation, and fail-closed validation.
 (def xa-cli-main () -> i64 (!io)
@@ -168,5 +193,6 @@
     (need (is-err? bad-exp) "unsupported export default must fail closed")
     (need (is-err? bad-reexp) "missing top-level bundle re-export must fail closed")
     (need (is-err? bad-destruct) "unsupported destructuring export const must fail closed")
+    (test-pure-str-helpers)
     (print "[PASS] test_web_bundle: constant folding, root-preserving tree-shaking, ASI-safe JS/CSS minifier & fail-closed gates PASS")
     0))

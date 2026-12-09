@@ -45,12 +45,12 @@
                     (ranges (vec i64)) (n-ranges i64)) -> RefTok
     (init-reftok-flags fam (bool-vocab->flags vocab nil) merges ranges n-ranges))
 
-  ;; Fill whole ordinary-token lookup map with lowest non-special token id per byte string (for Llama 3 ignore_merges).
+  ;; Fill whole ordinary-token lookup map with lowest non-special non-empty token id per byte string (for Llama 3 ignore_merges).
   (def- build-whole-tok-f ((vs (list (pair str i64))) (id i64) (wt (map str i64))) -> (map str i64)
     (if (null vs)
       wt
       (let ((b (car (car vs))) (fl (cdr (car vs))))
-        (if (and (fx= fl 0) (null (get wt b)))
+        (if (and (fx= fl 0) (fx> (len b) 0) (null (get wt b)))
           (build-whole-tok-f (cdr vs) (fx+ id 1) (put wt b id))
           (build-whole-tok-f (cdr vs) (fx+ id 1) wt)))))
 
@@ -292,14 +292,16 @@
         (bpe-loop mm (apply-merge-at ts 0 (car best) (cdr (cdr best)) nil)))))
 
   ;; Reference leftmost-first BPE encoding of one pre-tokenized piece (Section 7.8).
-  ;; Family 1 (Llama 3, ignore_merges=true) checks for an exact ordinary-vocab match first.
+  ;; Family 1 (Llama 3, ignore_merges=true) checks for an exact non-empty ordinary-vocab match first.
   (def ref-bpe-piece ((rt RefTok) (piece str)) -> (list i64)
-    (let ((hit (if (and (fx= (reftok-family rt) 1) (reftok-has-merges rt) (fx<= (len piece) 256))
-                 (get (reftok-whole-tok rt) piece)
-                 nil)))
-      (if (not (null hit))
-        (list hit)
-        (bpe-loop (reftok-merges rt) (piece->toks (reftok-byte-tok rt) piece 0 (len piece) nil)))))
+    (if (fx= (len piece) 0)
+      nil
+      (let ((hit (if (and (fx= (reftok-family rt) 1) (reftok-has-merges rt) (fx<= (len piece) 256))
+                   (get (reftok-whole-tok rt) piece)
+                   nil)))
+        (if (not (null hit))
+          (list hit)
+          (bpe-loop (reftok-merges rt) (piece->toks (reftok-byte-tok rt) piece 0 (len piece) nil))))))
 
   ;; Longest matching special token at s[pos..end): returns (tok-id . match-len) or (-1 . 0).
   (def- longest-special-at ((sps (list (pair str i64))) (s str) (pos i64) (end i64)
