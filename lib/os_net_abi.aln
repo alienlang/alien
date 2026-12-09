@@ -25,6 +25,8 @@
     FsChunk FsEnd FsFailed FsClosed FsLatched
     FrameCmd FramePostTx FrameRepostRx
     FrameEvent FrameRxDone FrameTxDone
+    NetTimeInterval make-nettimeinterval nettimeinterval-p
+    nettimeinterval-quality nettimeinterval-lo-ms nettimeinterval-hi-ms
     net-err-reset net-err-timeout net-err-proto net-err-codes)
 
   ;; The six results of every net-* call (Section 4.2).
@@ -89,6 +91,9 @@
   (data FrameEvent
     (FrameRxDone (ifc-epoch i64) (buf-id i64) (gen i64) (frame str))
     (FrameTxDone (ifc-epoch i64) (buf-id i64) (gen i64)))
+
+  ;; Pure time-quality interval shared by native TLS and TlsSansIoPort with zero os_sys dependency (v2 Section 7.1).
+  (struct NetTimeInterval (quality i64) (lo-ms i64) (hi-ms i64))
 
   ;; AlienNet connection-reset error code appended to the os_sys registry (Section 11).
   (def net-err-reset () -> str "ERR_NET_RESET")

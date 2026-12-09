@@ -11,10 +11,11 @@
     ParsedUrl make-parsedurl parsedurl-p parsedurl-scheme parsedurl-scheme-bit
     parsedurl-host parsedurl-host-kind parsedurl-host-ip parsedurl-port
     parsedurl-path parsedurl-query parsedurl-target parsedurl-origin parsedurl-canonical
-    os-net-url-parse os-net-scheme-bit os-net-scheme-default-port
+    os-net-url-parse os-net-url-parse-opts os-net-scheme-bit os-net-scheme-default-port
     ;; Host, IP literal, path & special-use validators (section 5.1)
     os-net-parse-ipv4 os-net-format-ipv4 os-net-ipv4-to-bytes os-net-bytes-to-ipv4
     os-net-parse-ipv6-canonical os-net-format-ipv6-canonical
+    os-net-ipv6-to-bytes os-net-bytes-to-ipv6
     os-net-canonical-dns-name-p os-net-special-use-name-p
     os-net-valid-origin-path-p os-net-printable-ascii-p
     ;; Host patterns & matcher (section 5.2)
@@ -446,6 +447,35 @@
                              (res/Ok hs)
                              (res/Err "ERR_ARG: non-canonical ipv6")))))))))))))))
 
+  ;; Push 8 big-endian 16-bit hextets into sb as 16 raw bytes.
+  (def- push-v6-hextets-loop ((hs (list i64)) (sb !strbuf)) -> str
+    (if (null hs)
+      (strbuf-to-str sb)
+      (let* ((h (car hs))
+             ((sb1 !strbuf) (strbuf-push-byte! sb (fxand (fxshr h 8) 255)))
+             ((sb2 !strbuf) (strbuf-push-byte! sb1 (fxand h 255))))
+        (push-v6-hextets-loop (cdr hs) sb2))))
+
+  ;; Convert a canonical RFC 5952 IPv6 string into 16 raw big-endian bytes.
+  (def os-net-ipv6-to-bytes ((s str)) -> (res/Result str str)
+    (match (os-net-parse-ipv6-canonical s)
+      ((res/Err e) (res/Err e))
+      ((res/Ok hs) (res/Ok (push-v6-hextets-loop hs (strbuf-new 16))))))
+
+  ;; Convert 16 raw big-endian IPv6 bytes into RFC 5952 canonical string form.
+  (def os-net-bytes-to-ipv6 ((bs str)) -> (res/Result str str)
+    (if (not (fx= (len bs) 16))
+      (res/Err "ERR_ARG: ipv6 bytes must be 16 B")
+      (let* ((h0 (fxor (fxshl (byte bs 0) 8) (byte bs 1)))
+             (h1 (fxor (fxshl (byte bs 2) 8) (byte bs 3)))
+             (h2 (fxor (fxshl (byte bs 4) 8) (byte bs 5)))
+             (h3 (fxor (fxshl (byte bs 6) 8) (byte bs 7)))
+             (h4 (fxor (fxshl (byte bs 8) 8) (byte bs 9)))
+             (h5 (fxor (fxshl (byte bs 10) 8) (byte bs 11)))
+             (h6 (fxor (fxshl (byte bs 12) 8) (byte bs 13)))
+             (h7 (fxor (fxshl (byte bs 14) 8) (byte bs 15))))
+        (res/Ok (os-net-format-ipv6-canonical (list h0 h1 h2 h3 h4 h5 h6 h7))))))
+
   ;; ---------------------------------------------------------------------------
   ;; 5. Canonical DNS name & special-use name denylist (section 5.1)
   ;; ---------------------------------------------------------------------------
@@ -827,7 +857,8 @@
 
   ;; Validate path/query in raw[aend..nf) and assemble ParsedUrl with minimal allocations.
   (def- finish-url-parse ((raw str) (aend i64) (nf i64) (scheme str) (sbit i64) (dp i64)
-                          (host str) (hkind i64) (port i64)) -> (res/Result ParsedUrl str)
+                          (host str) (hkind i64) (port i64)
+                          (allow-duplex-tls bool)) -> (res/Result ParsedUrl str)
     (let ((pqlen (fx- nf aend)))
       (cond
         ((fx> pqlen 8192) (res/Err "ERR_ARG: path and query exceed 8192 B"))
@@ -858,7 +889,7 @@
                 (cond
                   ((fx> (len canon) 8192)
                    (res/Err "ERR_ARG: canonical url exceeds 8192 B"))
-                  ((or (fx= sbit 2) (fx= sbit 4))
+                  ((and (or (fx= sbit 2) (fx= sbit 4)) (not allow-duplex-tls))
                    (res/Err "ERR_NOSYS: scheme deferred in v1"))
                   (t (res/Ok (make-parsedurl scheme sbit host hkind (fx> hkind 1)
                                              port path query target origin canon))))))))))))
@@ -983,27 +1014,27 @@
                              (astart i64)) -> (res/Result ParsedUrl str)
     (let ((hend (fast-scan-dns-host raw astart n astart astart nil t)))
       (if (fx< hend 0)
-        (url-parse-slow raw n)
+        (url-parse-slow raw n nil)
         (let* ((has-col (and (fx< hend n) (fx= (byte raw hend) 58)))
                (packed (if has-col (fast-scan-port-packed raw (fx+ hend 1) n 0 0) 0))
                (port (if has-col (if (fx< packed 0) -1 (fxshr packed 14)) dp))
                (aend (if has-col (if (fx< packed 0) 0 (fxand packed 16383)) hend)))
           (if (fx< port 0)
-            (url-parse-slow raw n)
+            (url-parse-slow raw n nil)
             (let* ((has-slash (and (fx< aend n) (fx= (byte raw aend) 47)))
                    (dbl-slash (and has-slash (fx< (fx+ aend 1) n) (fx= (byte raw (fx+ aend 1)) 47))))
               (if dbl-slash
-                (url-parse-slow raw n)
+                (url-parse-slow raw n nil)
                 (let ((pend (if has-slash (fast-scan-path raw (fx+ aend 1) n (fx+ aend 1)) aend)))
                   (if (fx< pend 0)
-                    (url-parse-slow raw n)
+                    (url-parse-slow raw n nil)
                     (let* ((has-q (and (fx< pend n) (fx= (byte raw pend) 63)))
                            (nf (if has-q (fast-scan-query raw (fx+ pend 1) n) pend)))
                       (if (or (fx< nf 0)
                               (and (fx< nf n)
                                    (or (not (fx= (byte raw nf) 35))
                                        (not (visible-no-bs-loop raw (fx+ nf 1) n)))))
-                        (url-parse-slow raw n)
+                        (url-parse-slow raw n nil)
                         (let* ((host (sub raw astart hend))
                                (path (if has-slash (sub raw aend pend) "/"))
                                (query (if has-q (sub raw (fx+ pend 1) nf) ""))
@@ -1026,7 +1057,7 @@
 
   ;; General fallback URL parser handling all schemes, IPv4/IPv6 literals, uppercase normalization,
   ;; special-use names, trailing dots, and exact error precedence.
-  (def- url-parse-slow ((raw str) (n i64)) -> (res/Result ParsedUrl str)
+  (def- url-parse-slow ((raw str) (n i64) (allow-duplex-tls bool)) -> (res/Result ParsedUrl str)
     (let ((nf (scan-url-visible-find-hash raw 0 n -1)))
       (if (fx= nf -2)
         (res/Err "ERR_ARG: invalid url bytes")
@@ -1048,11 +1079,12 @@
                     (res/Err (res/err-err ar))
                     (let ((av (res/ok-val ar)))
                       (finish-url-parse raw aend nf scheme sbit dp
-                                        (car av) (car (cdr av)) (cdr (cdr av)))))))))))))
+                                        (car av) (car (cdr av)) (cdr (cdr av))
+                                        allow-duplex-tls)))))))))))
 
-  ;; Parse and canonicalize a Section 5.1 URL.
-  ;; Returns ERR_ARG on syntax errors, ERR_RIGHTS on special-use names, ERR_NOSYS on wss/alnr.
-  (def os-net-url-parse ((raw str)) -> (res/Result ParsedUrl str)
+  ;; Parse and canonicalize a Section 5.1 URL with explicit policy gating for v2 duplex TLS schemes
+  ;; (wss bit 2 default port 443; alnr bit 4 explicit port required; alnr-tls:// rejected as ERR_ARG).
+  (def os-net-url-parse-opts ((raw str) (allow-duplex-tls bool)) -> (res/Result ParsedUrl str)
     (let ((n (len raw)))
       (cond
         ((or (fx= n 0) (fx> n 8192)) (res/Err "ERR_ARG: url length out of bounds"))
@@ -1064,5 +1096,10 @@
             (url-parse-fast-http raw n "https" 1 443 8))
            ((and (fx= (byte raw 4) 58) (fx= (byte raw 5) 47) (fx= (byte raw 6) 47))
             (url-parse-fast-http raw n "http" 8 80 7))
-           (t (url-parse-slow raw n))))
-        (t (url-parse-slow raw n))))))
+           (t (url-parse-slow raw n allow-duplex-tls))))
+        (t (url-parse-slow raw n allow-duplex-tls)))))
+
+  ;; Parse and canonicalize a Section 5.1 URL (v1 default: wss/alnr return ERR_NOSYS).
+  ;; Returns ERR_ARG on syntax errors, ERR_RIGHTS on special-use names, ERR_NOSYS on wss/alnr.
+  (def os-net-url-parse ((raw str)) -> (res/Result ParsedUrl str)
+    (os-net-url-parse-opts raw nil)))

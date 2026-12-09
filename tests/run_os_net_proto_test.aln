@@ -715,7 +715,131 @@
              (_ct (net/acr-tcp-close lfdt)))
         ok))))
 
-;; 6. Live --acr host-loop test: TLS 1.3 A->B redirect (H2), >256 KiB POST/GET (NH1/NH2), and TCP stream (NM1).
+;; Build a K11-valid RFC 1035 DoH A-record reply for "doh-v2.example" -> 93.184.216.34 (TTL 60, no OPT).
+(def- mk-doh-reply-wire () -> str
+  (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 129) (bytes-byte 128)
+       (bytes-byte 0) (bytes-byte 1) (bytes-byte 0) (bytes-byte 1)
+       (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+       (bytes-byte 6) "doh-v2" (bytes-byte 7) "example" (bytes-byte 0)
+       (bytes-byte 0) (bytes-byte 1) (bytes-byte 0) (bytes-byte 1)
+       (bytes-byte 192) (bytes-byte 12) (bytes-byte 0) (bytes-byte 1)
+       (bytes-byte 0) (bytes-byte 1) (bytes-byte 0) (bytes-byte 0)
+       (bytes-byte 0) (bytes-byte 60) (bytes-byte 0) (bytes-byte 4)
+       (bytes-byte 93) (bytes-byte 184) (bytes-byte 216) (bytes-byte 34)))
+
+;; Wave 0 host-split smoke check: HostStepSlotInfo, HostStepRequestV2, HostStepCloseRetire -> Poll
+;; close_retired -> ERR_PERM, and disabled os_net_host_duplex ERR_NOSYS for wss:// and alnr://.
+(def- test-v2-wave0-host-split () -> bool (!io !fs-ro !try)
+  (let* ((ok t)
+         (base (prof/os-net-demo-policy-t2h))
+         (ca-ders (list (car (tls/acr-tls-self-signed-cert))))
+         (ca-dig (res/ok-val (th/os-net-tls-ca-bundle-digest ca-ders)))
+         (g-br (car (prof/netpolicy-grants base)))
+         (g-dup (prof/make-netgrantspec 5 2 0 1 16 4 6 3 0 1 1 0 0 443 8443 4 0 65536 65536 0 63 0 "" "rpc.example"))
+         (pol (prof/make-netpolicy 3 2 16 (prof/netpolicy-aosp1-digest base) ca-dig
+                                   (prof/netpolicy-domains base) nil (prof/netpolicy-resolvers base)
+                                   (prof/netpolicy-pinsets base) nil (list g-br g-dup)))
+         (hst0 (res/ok-val (hloop/os-net-host-loop-boot 1 1000 pol ca-ders (mk-test-fs-store)
+                                                        nil nil (cs/net-boot-prereqs-ok))))
+         (browser (cs/make-netcaller 1 5 1))
+         ;; HostStepSlotInfo returns boot slot-epoch = 1
+         (r-si (hloop/os-net-host-loop-step-no-flow hst0 (hloop/HostStepSlotInfo browser 3)))
+         (ok (chk (and (cs/net-outcome-ok-p (hloop/hostloopresult-outcome r-si))
+                       (fx= (abi/netoutcome-status (hloop/hostloopresult-outcome r-si)) 1))
+                  "Wave 0 HostStepSlotInfo returns boot slot-epoch = 1" ok))
+         ;; HostStepRequestV2 stale epoch -> ERR_STALE, reused dispatch-id -> ERR_ARG
+         (r-st (hloop/os-net-host-loop-step-no-flow
+                 hst0 (hloop/HostStepRequestV2 browser 3 99 1 "https://a.example/" "GET" nil "" 0 nil 50)))
+         (hst1 (hloop/hostloopresult-state r-st))
+         (r-re (hloop/os-net-host-loop-step-no-flow
+                 hst1 (hloop/HostStepRequestV2 browser 3 1 1 "https://a.example/" "GET" nil "" 0 nil 50)))
+         (ok (chk (and (equal (abi/netoutcome-code (hloop/hostloopresult-outcome r-st)) "ERR_STALE")
+                       (equal (abi/netoutcome-code (hloop/hostloopresult-outcome r-re)) "ERR_ARG"))
+                  "Wave 0 HostStepRequestV2 checks expected-slot-epoch & monotonic dispatch-id" ok))
+         ;; HostStepCloseRetire -> HostStepPoll consumes close_retired ONCE -> ERR_PERM
+         (r-v2 (hloop/os-net-host-loop-step-no-flow
+                 hst1 (hloop/HostStepRequestV2 browser 3 1 2 "https://127.0.0.1/" "GET" nil "" 0 nil 20)))
+         (out-v2 (hloop/hostloopresult-outcome r-v2))
+         (hst2 (hloop/hostloopresult-state r-v2))
+         (r-cr (hloop/os-net-host-loop-step-no-flow
+                 hst2 (hloop/HostStepCloseRetire browser (abi/netoutcome-handle out-v2)
+                                                 (abi/netoutcome-handle-gen out-v2) 5000)))
+         (r-p1 (hloop/os-net-host-loop-step-no-flow
+                 (hloop/hostloopresult-state r-cr)
+                 (hloop/HostStepPoll browser (abi/netoutcome-handle out-v2) (abi/netoutcome-handle-gen out-v2))))
+         (r-p2 (hloop/os-net-host-loop-step-no-flow
+                 (hloop/hostloopresult-state r-p1)
+                 (hloop/HostStepPoll browser (abi/netoutcome-handle out-v2) (abi/netoutcome-handle-gen out-v2))))
+         (ok (chk (and (equal (abi/netoutcome-code (hloop/hostloopresult-outcome r-cr)) "closing_retire")
+                       (equal (abi/netoutcome-code (hloop/hostloopresult-outcome r-p1)) "close_retired")
+                       (equal (abi/netoutcome-code (hloop/hostloopresult-outcome r-p2)) "ERR_PERM"))
+                  "Wave 0 HostStepCloseRetire -> Poll close_retired ONCE -> ERR_PERM" ok))
+         ;; Disabled os_net_host_duplex seam: wss:// and alnr:// return ERR_NOSYS
+         (r-wss (hloop/os-net-host-loop-step-no-flow hst0 (hloop/HostStepOpen browser 4 "wss://rpc.example/ws" 50)))
+         (r-alnr (hloop/os-net-host-loop-step-no-flow hst0 (hloop/HostStepOpen browser 4 "alnr://rpc.example:7443/" 50)))
+         (ok (chk (and (equal (abi/netoutcome-code (hloop/hostloopresult-outcome r-wss)) "ERR_NOSYS")
+                       (equal (abi/netoutcome-code (hloop/hostloopresult-outcome r-alnr)) "ERR_NOSYS"))
+                  "Wave 0 disabled os_net_host_duplex returns ERR_NOSYS for wss:// and alnr://" ok)))
+    ok))
+
+;; Live --acr hosted DoH resolution fixture exercising os_net_host_resolve across the 4-way split!
+(def- test-live-acr-doh-resolve ((cert-der str) (priv-key str) (pin str)) -> bool (!io !fs-ro !try !actors)
+  (let ((ldoh (net/acr-tcp-listen-opt 0)))
+    (if (null ldoh)
+      (chk nil "ACR tcp-listen failed for DoH fixture" nil)
+      (let* ((lfd (car ldoh)) (port (cdr ldoh))
+             (base (prof/os-net-demo-policy-t2h))
+             (ps (list (prof/make-netpinset 1 (list pin))))
+             (res-val (list (prof/make-netresolverspec 1 1 3 0 1 "doh.local.test" port "/dns-query"
+                                                       (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 1 1 1 1))))))
+             (res-lo (list (prof/make-netresolverspec 1 1 3 0 1 "doh.local.test" port "/dns-query"
+                                                      (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 127 0 0 1))))))
+             (g-br (prof/make-netgrantspec 5 1 0 1 16 4 1 3 0 1 1 3 0 443 443 8 0 1048576 4194304 0 63 0 "" "doh-v2.example"))
+             (pol-boot (prof/make-netpolicy 3 2 0 (prof/netpolicy-aosp1-digest base) (prof/os-net-zero-digest32)
+                                            (prof/netpolicy-domains base) nil res-val ps nil (list g-br)))
+             (pol-lo (prof/make-netpolicy 3 2 0 (prof/netpolicy-aosp1-digest base) (prof/os-net-zero-digest32)
+                                          (prof/netpolicy-domains base) nil res-lo ps nil (list g-br)))
+             (hst0 (res/ok-val (hloop/os-net-host-loop-boot 1 1000 pol-boot nil (mk-test-fs-store)
+                                                            nil nil (cs/net-boot-prereqs-ok))))
+             (p0 (hloop/hostloopstate-pipe hst0))
+             (st0 (pipe/netpipestate-broker p0))
+             (st1 (cs/make-netbrokerstate
+                    (cs/netbrokerstate-boot-id st0) (cs/netbrokerstate-net-epoch st0) (cs/netbrokerstate-now-ms st0)
+                    pol-lo (cs/netbrokerstate-quar-state st0) (cs/netbrokerstate-quar-reason st0)
+                    (cs/netbrokerstate-fs-quar-latched st0) (cs/netbrokerstate-next-slot-id st0)
+                    (cs/netbrokerstate-next-rec-id st0) (cs/netbrokerstate-next-handle-id st0)
+                    (cs/netbrokerstate-next-gen st0) (cs/netbrokerstate-principals st0) (cs/netbrokerstate-slots st0)
+                    (cs/netbrokerstate-ops st0) (cs/netbrokerstate-handles st0) (cs/netbrokerstate-conns st0)
+                    (cs/netbrokerstate-resolves st0) (cs/netbrokerstate-staged st0) (cs/netbrokerstate-ifcs st0)
+                    (cs/netbrokerstate-dom-counters st0) (cs/netbrokerstate-total-slots st0)
+                    (cs/netbrokerstate-total-ops st0) (cs/netbrokerstate-total-conns st0)
+                    (cs/netbrokerstate-total-resolves st0) 1 (cs/netbrokerstate-t1-mode st0)
+                    (cs/netbrokerstate-k18-interlock st0) (cs/netbrokerstate-quar-token st0)))
+             (browser (cs/make-netcaller 1 5 1))
+             (rq (core/net-request st1 browser 3 "https://doh-v2.example/" "GET" nil "" 0))
+             (st2 (cs/netcallresult-state rq))
+             (hid (abi/netoutcome-handle (cs/netcallresult-outcome rq)))
+             (oid (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles st2) hid)))
+             (hst1 (hloop/os-net-host-loop-with-pipe hst0 (pipe/net-pipe-with-broker p0 st2)))
+             (doh-body (mk-doh-reply-wire))
+             (doh-resp (cat "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: "
+                            (str (len doh-body)) "\r\n\r\n" doh-body))
+             ((me (pid str)) (self))
+             (_sd (spawn (lambda () -> i64 (live-http-tls-server lfd cert-der priv-key doh-resp me)) nil))
+             (rr (hloop/os-net-host-loop-resolve hst1 oid "https://doh-v2.example/"))
+             (_m (recv-timeout 5000))
+             (_cl (net/acr-tcp-close lfd))
+             (rt (hloop/hostresolveout-route rr))
+             (ok (chk (and (hloop/hostresolveout-ok rr)
+                           (hloop/hostresolveout-used-resolver rr)
+                           (not (null rt))
+                           (equal (pipe/routechoice-peer-addr rt) (prof/os-net-ipv4-bytes 93 184 216 34))
+                           (fx= (pipe/routechoice-eff-zone rt) 3))
+                      (cat "Wave 0 live --acr DoH resolve across os_net_host_resolve (code="
+                           (hloop/hostresolveout-code rr) ")") t)))
+        ok))))
+
+;; 6. Live --acr host-loop test: TLS 1.3 A->B redirect (H2), >256 KiB POST/GET (NH1/NH2), TCP stream (NM1) & DoH.
 (def- test-live-acr-host-loop () -> bool (!io !fs-ro !try !actors)
   (let* ((ok t)
          (cert-pair (tls/acr-tls-self-signed-cert))
@@ -766,10 +890,12 @@
                   (ok (and ok (car big-r)))
                   ;; (c) Live NM1 TCP stream send + recv + EOF + close!
                   (ok (and ok (test-live-acr-tcp-stream (cdr big-r) browser)))
+                  ;; (d) Wave 0 live --acr DoH resolution across os_net_host_resolve!
+                  (ok (and ok (test-live-acr-doh-resolve cert-der priv-key pin)))
                   (_ca (net/acr-tcp-close lfda))
                   (_cb (net/acr-tcp-close lfdb)))
              (if ok
-               (progn (print "[PASS] os_net_proto: live --acr TLS 1.3 redirect, >256 KiB TX/RX & TCP stream passed") t)
+               (progn (print "[PASS] os_net_proto: live --acr TLS 1.3 redirect, >256 KiB TX/RX, TCP stream & DoH passed") t)
                nil))))))))
 
 ;; True iff --acr-live appears in argv.
@@ -791,8 +917,9 @@
            (t3 (test-flow-capable-joint-guards-and-latch))
            (t4 (test-request-dns-redirect-orchestration))
            (t5 (test-alienfs-prov-join-and-hop-builder))
+           (t6 (test-v2-wave0-host-split))
            (s4 (run-child-acr-suite "os_net_proto_acr" "tests/run_os_net_proto_test.aln" (list "--acr-live")))
-           (all-ok (and (car s1) (car s2) (car s3) (car s4) t1 t2 t3 t4 t5))
+           (all-ok (and (car s1) (car s2) (car s3) (car s4) t1 t2 t3 t4 t5 t6))
            (any-skip (or (cdr s1) (cdr s2) (cdr s3) (cdr s4))))
       (cond
         ((not all-ok)
