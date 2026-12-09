@@ -518,8 +518,15 @@
                              " 0 0 0 0 0 0 0 -1 0 0 255)) (st tiny) (tiny " big "))\n"
                              "    (v-vstack 1 (default-style) (vec (v-text 2 (default-style) a) (v-button 3 " big " b 1)"
                              " (v-button 4 st \"Go\" 2) (v-button 5 tiny \"Ok\" 3)))))\n")))
+         (shadow-comp-path (cat out "/a11y_shadow_comp.aln"))
+         (_ (write-file shadow-comp-path
+                        (cat pre "(def view ((s State))\n"
+                             "  (let* ((lbl \"\") (props (vec (make-prop 103 lbl))) (lbl \"OK\"))\n"
+                             "    (v-vstack 1 (default-style) (vec (v-text 2 (default-style) lbl)"
+                             " (v-node 5 3 props (vec (make-bind 2 1)) nil " big " nil)))))\n")))
          (sok (sh/exec-cmd (list cli "a11y-lint" "--strict" shadow-ok-path) ""))
          (sbad (sh/exec-cmd (list cli "a11y-lint" "--strict" shadow-bad-path) ""))
+         (scomp (sh/exec-cmd (list cli "a11y-lint" "--strict" shadow-comp-path) ""))
          (unr-path (cat out "/a11y_unreadable.aln"))
          (_ (write-file unr-path bad-src))
          (uid-r (sh/exec-cmd (list "id" "-u") ""))
@@ -529,6 +536,8 @@
          (_ (if is-root nil (sh/exec-cmd (list "chmod" "644" unr-path) ""))))
     (+ (result "a11y-lint --strict clean counter (leading flag)" ok1 (= (at ok1 0) 0))
        (result "a11y-lint --strict clean counter (trailing flag)" ok2 (= (at ok2 0) 0))
+       (result "a11y-lint --strict composite lexical capture rejects later shadow" scomp
+               (and (= (at scomp 0) 1) (s/contains (at scomp 1) "a11y label")))
        (result "a11y-lint missing and unreadable files fail cleanly with exit 1" (if is-root miss unr)
                (and (= (at miss 0) 1) (s/contains (at miss 2) "not a regular file")
                     (or is-root
@@ -596,8 +605,21 @@
                      (and (= (at r-rp2 0) 0) (= (len sig-hex) 16))))
          (r-rp3 (sh/exec-cmd (list cli "replay" app tape "--expect-sig" "0000000000000000") ""))
          (f5 (result "CLI replay --expect-sig fail-closed mismatch" r-rp3
-                     (not (= (at r-rp3 0) 0)))))
-    (+ f1 f2 f3 f4 f5)))
+                     (not (= (at r-rp3 0) 0))))
+         (bad-tape (cat out "/malformed.tape.tsv"))
+         (_ (write-file bad-tape "TAP\n"))
+         (r-rp4 (sh/exec-cmd (list cli "replay" app bad-tape) ""))
+         (f6 (result "CLI replay fail-closed on malformed tape row" r-rp4
+                     (not (= (at r-rp4 0) 0))))
+         (long-tape (cat out "/overlong.tape.tsv"))
+         (_ (write-file long-tape (cat "TAP 1 1 0 0 0 " (s/repeat "x" 600) "\n")))
+         (r-rp5 (sh/exec-cmd (list cli "replay" app long-tape) ""))
+         (f7 (result "CLI replay fail-closed on overlong tape row" r-rp5
+                     (not (= (at r-rp5 0) 0))))
+         (r-aot-bad (sh/exec-cmd (list cli "build" app "--target" "ambc" "--out" (cat out "/aot_bad") "--aot-only") ""))
+         (f8 (result "CLI build rejects --aot-only on --target ambc" r-aot-bad
+                     (not (= (at r-aot-bad 0) 0)))))
+    (+ f1 f2 f3 f4 f5 f6 f7 f8)))
 
 ;; Execute all CLI, push-hub, Android client, Web HUD and smoke gates inside one scratch directory.
 (def- run-all ((out str) (timeout str) (cc (? str))) -> i64 (!io !fs !fs-ro !exec)
