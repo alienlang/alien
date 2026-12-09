@@ -92,14 +92,14 @@
                       ((res/Ok p3)
                        (count-imp-funcs-loop b p3 end (fx- rem 1) (if (fx= k 0) (fx+ acc 1) acc)))))))))))))))
 
-;; Count imported functions in Wasm section 2 payload.
-(def- count-imp-funcs ((sec2 str)) -> i64
+;; Count imported functions in Wasm section 2 payload (propagates parse errors via Result).
+(def- count-imp-funcs ((sec2 str)) -> (res/Result i64 str)
   (let ((n (len sec2)))
     (if (fx= n 0)
-      0
+      (res/Ok 0)
       (match (read-leb sec2 0 n)
-        ((res/Err _) 0)
-        ((res/Ok cr) (match (count-imp-funcs-loop sec2 (cdr cr) n (car cr) 0) ((res/Ok c) c) ((res/Err _) 0)))))))
+        ((res/Err e) (res/Err e))
+        ((res/Ok cr) (count-imp-funcs-loop sec2 (cdr cr) n (car cr) 0))))))
 
 ;; Collect section 2 (imports), section 10 (code), and custom "name" section bounds-checked.
 (def- scan-wasm-sections ((b str) (p i64) (n i64) (imp-s str) (code-s str) (name-s str)) -> (res/Result (pair str (pair str str)) str)
@@ -208,19 +208,21 @@
       (match (scan-wasm-sections raw 8 n "" "" "")
         ((res/Err _) (map))
         ((res/Ok secs)
-         (let* ((imp-cnt (count-imp-funcs (car secs)))
-                (cs (car (cdr secs)))
-                (ns (cdr (cdr secs))))
-           (if (equal cs "")
-             (map)
-             (match (read-leb cs 0 (len cs))
-               ((res/Err _) (map))
-               ((res/Ok cr)
-                (match (parse-code-bodies cs (cdr cr) (len cs) imp-cnt (car cr) (map))
+         (match (count-imp-funcs (car secs))
+           ((res/Err _) (map))
+           ((res/Ok imp-cnt)
+            (let ((cs (car (cdr secs)))
+                  (ns (cdr (cdr secs))))
+              (if (equal cs "")
+                (map)
+                (match (read-leb cs 0 (len cs))
                   ((res/Err _) (map))
-                  ((res/Ok szs)
-                   (let ((nms (if (equal ns "") (map) (parse-name-section ns 0 (len ns)))))
-                     (attr-loop (map-keys szs) szs nms (map))))))))))))))
+                  ((res/Ok cr)
+                   (match (parse-code-bodies cs (cdr cr) (len cs) imp-cnt (car cr) (map))
+                     ((res/Err _) (map))
+                     ((res/Ok szs)
+                      (let ((nms (if (equal ns "") (map) (parse-name-section ns 0 (len ns)))))
+                        (attr-loop (map-keys szs) szs nms (map))))))))))))))))
 
 ;; Measure GNU gzip -9 -n compressed byte size of file path (returns -1 on failure).
 (def- gzip9-size ((path str)) -> i64 (!io !exec)
@@ -229,7 +231,7 @@
 
 ;; Measure one profile across wasm32 (stripped + named attribution) and aarch64-linux-android (.text + .data gzip).
 (def- measure-profile ((root str) (wd str) (prof str) (opt str) (has-gzip bool) (has-objcopy bool))
-    -> (res/Result (map str any) str) (!io !fs !fs-ro !exec)
+    -> (res/Result (map str any) str) (!io !fs !fs-ro !exec !try)
   (let* ((alien-bin (sh/path-join root "build/alien"))
          (lib-dir (sh/path-join root "lib"))
          (wsrc (sh/path-join root (cat "lib/db_mobile/profile_" (cat prof ".aln"))))
@@ -250,7 +252,8 @@
       (res/Err (cat "size_report build failed for profile " prof))
       (let* ((wraw (sh/file-size wout))
              (wgz (if has-gzip (gzip9-size wout) -1))
-             (attr (wasm-attribution (read-file wnamed)))
+             (wnamed-b (sh/read-file-or wnamed ""))
+             (attr (wasm-attribution wnamed-b))
              (rt-b (if (has attr "<runtime>") (get attr "<runtime>") 0))
              (agz (if (and has-gzip has-objcopy)
                     (let ((rx (sh/exec-cmd
@@ -307,6 +310,8 @@
           ((null root) (print-err "[FAIL] size_report: run from Alien checkout") 1)
           ((and (not (equal opt "-O1")) (not (equal opt "-O2")))
            (print-err (cat "[FAIL] size_report: invalid --opt '" (cat opt "' (expected -O1 or -O2)"))) 2)
+          ((not (sh/file-p (sh/path-join root "build/alien")))
+           (print-err "[FAIL] size_report: build/alien not found (run make all first)") 1)
           (t
            (let* ((has-gzip (not (null (sh/sys-which "gzip"))))
                   (has-objcopy (not (null (sh/sys-which "objcopy"))))

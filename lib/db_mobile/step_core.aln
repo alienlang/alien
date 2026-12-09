@@ -12,9 +12,9 @@
     CoreState corestate-profile corestate-handle-id corestate-phase corestate-eng corestate-live
     corestate-sync-rep corestate-sync-mgr corestate-sel-slot corestate-sel-manifest corestate-dur-degraded
     corestate-read-only-req corestate-decode-budget corestate-staged-tids corestate-active-structs
-    corestate-last-staged-lsn corestate-last-published-ops
+    corestate-last-staged-lsn corestate-last-published-ops corestate-last-dropped-pks
     StepOut stepout-state stepout-resp stepout-poisoned
-    core-state-new core-state-with-eng core-state-with-live core-state-with-sync
+    core-state-new core-state-with-eng core-state-with-live core-state-with-sync core-state-clear-step-meta
     core-state-invalidate-struct core-state-quiescent-p core-state-register-struct core-state-drop-struct
     core-profile-allows-struct-p core-profile-allows-seg-p core-structs-supported-p
     core-step-msg core-step-raw core-step-raw-budget)
@@ -88,6 +88,8 @@
   (def corestate-last-staged-lsn ((st CoreState)) -> i64 (ss/corestate-last-staged-lsn st))
   ;; Return WriteOps published by the most recent OP-PERSISTED/OP-FLUSHED step.
   (def corestate-last-published-ops ((st CoreState)) -> (list cd/WriteOp) (ss/corestate-last-published-ops st))
+  ;; Return (tid . pk) pairs whose row incarnation ended on the most recent publish (delete, upsert, sync-merge).
+  (def corestate-last-dropped-pks ((st CoreState)) -> (list (pair i64 i64)) (ss/corestate-last-dropped-pks st))
   ;; Extract updated CoreState from StepOut.
   (def stepout-state ((o StepOut)) -> CoreState (ss/stepout-state o))
   ;; Extract encoded ADMR response bytes from StepOut.
@@ -104,16 +106,18 @@
   ;; Update SyncReplica and SyncManager on CoreState.
   (def core-state-with-sync ((st CoreState) (rep (? sy/SyncReplica)) (mgr sy/SyncManager)) -> CoreState
     (ss/core-state-with-sync st rep rep mgr))
+  ;; Clear ephemeral per-step publication metadata before non-core search/vector ops.
+  (def core-state-clear-step-meta ((st CoreState)) -> CoreState (ss/core-state-clear-step-meta st))
   ;; Invalidate live subscriptions targeting struct-id.
   (def core-state-invalidate-struct ((st CoreState) (struct-id i64)) -> CoreState
     (ss/core-state-invalidate-struct st struct-id))
   ;; True iff handle is READY, writable, and quiescent (section 6.3).
   (def core-state-quiescent-p ((st CoreState)) -> bool (ss/core-state-quiescent-p st))
-  ;; Register a durable StructEntry in CoreState.active-structs.
+  ;; Register a durable StructEntry in CoreState.active-structs (rejects cross-kind ID collision).
   (def core-state-register-struct ((st CoreState) (se sg/StructEntry)) -> (res/Result CoreState i64)
     (ss/core-state-register-struct st se))
-  ;; Drop a StructEntry by id from CoreState.active-structs.
-  (def core-state-drop-struct ((st CoreState) (id i64)) -> CoreState (ss/core-state-drop-struct st id))
+  ;; Drop a StructEntry matching exact (kind, id) from CoreState.active-structs.
+  (def core-state-drop-struct ((st CoreState) (kind i64) (id i64)) -> CoreState (ss/core-state-drop-struct st kind id))
   ;; True iff profile supports StructEntry kind.
   (def core-profile-allows-struct-p ((profile i64) (kind i64)) -> bool (ss/core-profile-allows-struct-p profile kind))
   ;; True iff profile supports segment kind.
@@ -246,12 +250,13 @@
 
   ;; Decode & validate ADMQ write operations [kind, tid, pk-or-row, patches?] against staged head + staged SyncReplica.
   ;; Rejects insert on BOTH visible rows AND retained synced tombstones with STATUS-DUPLICATE-KEY (section 6.1).
+  ;; Tracks drop-pks for row-incarnation-ending ops (upsert/delete; column-only update keeps local vector per section 8.2).
   (def- decode-write-ops ((eng en/Engine) (ov (map i64 (map i64 (? dbt/DbRow)))) (srep (? sy/SyncReplica))
                           (xs (vec pr/Mv)) (i i64) (n i64) (pt i64)
-                          (ops (list cd/WriteOp)) (tids (list i64)))
-      -> (res/Result (pair (pair (list cd/WriteOp) (list i64)) (? sy/SyncReplica)) i64)
+                          (ops (list cd/WriteOp)) (tids (list i64)) (drops (list (pair i64 i64))))
+      -> (res/Result (pair (pair (list cd/WriteOp) (list i64)) (pair (list (pair i64 i64)) (? sy/SyncReplica))) i64)
     (if (fx>= i n)
-      (res/Ok (cons (cons (reverse ops) (reverse tids)) srep))
+      (res/Ok (cons (cons (reverse ops) (reverse tids)) (cons (reverse drops) srep)))
       (match (vec-ref xs i)
         ((pr/MvList item)
          (let ((k (if (fx>= (vec-len item) 3) (sc/mv-as-int (vec-ref item 0)) nil))
@@ -273,12 +278,12 @@
                             ((res/Err e) (res/Err e))
                             ((res/Ok srep1)
                              (decode-write-ops eng (put-overlay ov tid pk row) srep1 xs (fx+ i 1) n pt
-                                               (cons op1 ops) (cons tid tids)))))))
+                                               (cons op1 ops) (cons tid tids) drops))))))
                      (match (apply-one-sync-op srep op1 pt)
                        ((res/Err e) (res/Err e))
                        ((res/Ok srep1)
                         (decode-write-ops eng (put-overlay ov tid pk row) srep1 xs (fx+ i 1) n pt
-                                          (cons op1 ops) (cons tid tids)))))))))
+                                          (cons op1 ops) (cons tid tids) (cons (cons tid pk) drops)))))))))
              ((and (fx= k 3) (fx= (vec-len item) 4))
               (let ((pk (sc/mv-as-int (vec-ref item 2))) (ps (sc/mv-as-list (vec-ref item 3))))
                 (if (or (null pk) (null ps))
@@ -296,7 +301,7 @@
                               ((res/Err e) (res/Err e))
                               ((res/Ok srep1)
                                (decode-write-ops eng (put-overlay ov tid pk nr) srep1 xs (fx+ i 1) n pt
-                                                 (cons op1 ops) (cons tid tids)))))))))))))
+                                                 (cons op1 ops) (cons tid tids) drops))))))))))))
              ((fx= k 4)
               (let ((pk (sc/mv-as-int (vec-ref item 2))))
                 (if (null pk)
@@ -311,7 +316,7 @@
                            ((res/Err e) (res/Err e))
                            ((res/Ok srep1)
                             (decode-write-ops eng (put-overlay ov tid pk nil) srep1 xs (fx+ i 1) n pt
-                                              (cons op1 ops) (cons tid tids)))))))))))
+                                              (cons op1 ops) (cons tid tids) (cons (cons tid pk) drops)))))))))))
              (t (res/Err (sc/STATUS-BAD-REQUEST))))))
         (_ (res/Err (sc/STATUS-BAD-REQUEST))))))
 
@@ -325,9 +330,28 @@
                        (ss/corestate-read-only-req st) (ss/corestate-dur-degraded st)
                        (ss/corestate-open-free-bytes st) (ss/corestate-gc-headroom st)
                        (ss/corestate-max-seen-log-seq st) (ss/corestate-max-seen-ckpt-id st)
-                       (ss/corestate-has-more-obsolete st) (ss/corestate-obsolete-files st) nil (map) (map) 0 nil 0
-                       (ss/corestate-active-structs st) (put (ss/corestate-staged-tids st) lsn swi)
-                       (ss/corestate-sub-specs st) (ss/corestate-decode-budget st) lsn nil))
+                       (ss/corestate-has-more-obsolete st) (ss/corestate-obsolete-files st) nil (map) (map) 0 nil
+                       (map) 0 (ss/corestate-active-structs st) (put (ss/corestate-staged-tids st) lsn swi)
+                       (ss/corestate-sub-specs st) (ss/corestate-decode-budget st) lsn nil nil))
+
+  ;; Stage local WriteOps: uses ADSM (ADML-OP-SYNC-MERGE) when synced registers changed so original HLC timestamps
+  ;; survive crash & replay bit-for-bit, and plain ADMW (ADML-OP-WRITE) for local-only writes!
+  (def- stage-local-write ((eng en/Engine) (wops (list cd/WriteOp)) (old-rep (? sy/SyncReplica))
+                           (new-rep (? sy/SyncReplica)) (pt i64) (free-b i64)) -> (res/Result en/StageResult i64)
+    (let ((crows (if (or (null old-rep) (null new-rep)) nil (sp/sync-extract-changed-rows old-rep new-rep))))
+      (if (or (null crows) (null new-rep))
+        (match (en/eng-stage-write eng wops free-b)
+          ((res/Err ee) (res/Err (sc/status-from-eng ee)))
+          ((res/Ok sr) (res/Ok sr)))
+        (match (cd/admw-encode wops)
+          ((res/Err _) (res/Err (sc/status-from-eng (en/EngBadPayload))))
+          ((res/Ok admw-b)
+           (match (sp/adsm-encode pt admw-b crows (sy/syncreplica-schema-fp new-rep))
+             ((res/Err _) (res/Err (sc/status-from-eng (en/EngBadPayload))))
+             ((res/Ok pay)
+              (match (en/eng-stage-custom-frame eng (lg/ADML-OP-SYNC-MERGE) wops pay nil free-b)
+                ((res/Err ee) (res/Err (sc/status-from-eng ee)))
+                ((res/Ok sr) (res/Ok sr))))))))))
 
   ;; OP-WRITE body: [ops-list, free-bytes] or [ops-list, free-bytes, pt-ms].
   (def- handle-write ((st CoreState) (body pr/Mv)) -> StepOut
@@ -338,19 +362,21 @@
           (if (or (null xs) (fx< (vec-len xs) 2) (fx> (vec-len xs) 3))
             (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid write request")
             (let ((ops-v (sc/mv-as-list (vec-ref xs 0))) (free-b (sc/mv-as-int (vec-ref xs 1)))
-                  (pt (if (fx= (vec-len xs) 3) (sc/mv-as-int (vec-ref xs 2)) 0)))
+                  (pt (if (fx= (vec-len xs) 3) (sc/mv-as-int (vec-ref xs 2)) 0))
+                  (srep0 (ss/corestate-staged-sync-rep st)))
               (if (or (null ops-v) (null free-b) (null pt) (fx< pt 0)
                       (fx< (vec-len ops-v) 1) (fx> (vec-len ops-v) (val/MAX-WRITE-BATCH-ROWS)))
                 (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid write batch")
-                (match (decode-write-ops eng (map) (ss/corestate-staged-sync-rep st) ops-v 0 (vec-len ops-v) pt nil nil)
+                (match (decode-write-ops eng (map) srep0 ops-v 0 (vec-len ops-v) pt nil nil nil)
                   ((res/Err code) (ss/core-fail-out st code "adms: write validation failed"))
                   ((res/Ok dr)
-                   (let ((wops (car (car dr))) (tids (cdr (car dr))) (srep1 (cdr dr)))
-                     (match (en/eng-stage-write eng wops free-b)
-                       ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
+                   (let ((wops (car (car dr))) (tids (cdr (car dr)))
+                         (drops (car (cdr dr))) (srep1 (cdr (cdr dr))))
+                     (match (stage-local-write eng wops srep0 srep1 pt free-b)
+                       ((res/Err code) (ss/core-fail-out st code "adms: write stage failed"))
                        ((res/Ok sr)
                         (let* ((lsn (en/stageresult-lsn sr))
-                               (swi (ss/make-stagedwriteinfo tids wops srep1 0 nil))
+                               (swi (ss/make-stagedwriteinfo tids wops drops srep1 0 nil))
                                (st1 (commit-staged-state st (en/stageresult-engine sr) srep1 lsn swi
                                                          (ss/corestate-pending-group-lsn st)))
                                (resp (sc/mv-list-4 (pr/MvInt lsn)
@@ -548,8 +574,15 @@
         ((cd/OpPut tid _) (ops-tids (cdr ops) (cons tid acc)))
         ((cd/OpDel tid _) (ops-tids (cdr ops) (cons tid acc))))))
 
+  ;; Extract (tid . pk) pairs touched by a list of WriteOps (all sync-merged rows drop stale local vectors).
+  (def- ops-pks ((ops (list cd/WriteOp)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null ops)
+      (reverse acc)
+      (match (car ops)
+        ((cd/OpPut tid row) (ops-pks (cdr ops) (cons (cons tid (dbt/dbrow-pk row)) acc)))
+        ((cd/OpDel tid pk) (ops-pks (cdr ops) (cons (cons tid pk) acc))))))
+
   ;; Stage one atomic ADML-OP-SYNC-MERGE transaction reflecting register/row changes between old-rep and new-rep.
-  ;; Returns (res/Ok (cons updated-CoreState (cons lsn (cons frame-bytes flush-before-publish)))).
   (def- stage-sync-merge ((st CoreState) (eng en/Engine) (old-rep sy/SyncReplica) (new-rep sy/SyncReplica)
                           (pt i64) (free-b i64))
       -> (res/Result (pair CoreState (pair i64 (pair str bool))) i64)
@@ -568,7 +601,7 @@
                   ((res/Err ee) (res/Err (sc/status-from-eng ee)))
                   ((res/Ok sr)
                    (let* ((lsn (en/stageresult-lsn sr))
-                          (swi (ss/make-stagedwriteinfo (ops-tids wops nil) wops new-rep 0 nil))
+                          (swi (ss/make-stagedwriteinfo (ops-tids wops nil) wops (ops-pks wops nil) new-rep 0 nil))
                           (st1 (commit-staged-state st (en/stageresult-engine sr) new-rep lsn swi
                                                     (ss/corestate-pending-group-lsn st))))
                      (res/Ok (cons st1 (cons lsn (cons (en/stageresult-frame-bytes sr)
@@ -637,7 +670,7 @@
                            ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
                            ((res/Ok sr)
                             (let* ((lsn (en/stageresult-lsn sr))
-                                   (swi (ss/make-stagedwriteinfo nil nil rep1 gid t))
+                                   (swi (ss/make-stagedwriteinfo nil nil nil rep1 gid t))
                                    (st1 (commit-staged-state st (en/stageresult-engine sr) rep1 lsn swi lsn)))
                               (ss/core-ok-out st1 (sc/mv-list-4 (pr/MvInt gid) (pr/MvInt lsn)
                                                                 (pr/MvBytes (en/stageresult-frame-bytes sr))
@@ -645,7 +678,7 @@
 
   ;; OP-SYNC-PASS body: [peer-id, pass-id, budget-rts].
   (def- handle-sync-pass ((st CoreState) (body pr/Mv)) -> StepOut
-    (let ((eng (ss/corestate-eng st)) (rep (ss/corestate-sync-rep st)))
+    (let ((eng (ss/corestate-eng st)) (rep (ss/corestate-staged-sync-rep st)))
       (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))) (null eng) (null rep))
         (ss/core-fail-out st (sc/STATUS-NOT-OPEN) "adms: sync replica unavailable")
         (let ((xs (sc/mv-as-list body)))
@@ -657,13 +690,12 @@
                 (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid sync-pass parameters")
                 (match (sy/sync-mgr-start-or-resume (ss/corestate-sync-mgr st) rep peer pid bud)
                   ((res/Err se) (ss/core-fail-out st (sc/status-from-sync se) (sy/sync-err-msg se)))
-                  ((res/Ok pr0) (pass-step-out st eng rep (car pr0) (cdr pr0) 0 0))))))))))
+                  ((res/Ok pr0) (pass-step-out st eng rep (car pr0) (cdr pr0) 0 67108864))))))))))
 
   ;; OP-SYNC-STEP body: [role (0=responder-req, 1=requester-resp), peer-id, wire-bytes, pt-ms, max-resp-rows, free-b?].
-  ;; Stages an atomic ADML-OP-SYNC-MERGE frame whenever remote rows change registers, returning [wire, changed, skew,
-  ;; stage-lsn, frame-bytes, flush-before-publish] (or requester 6-tuple).
+  ;; Uses staged-sync-rep as base so concurrent staged writes & pipelined merges compose monotonically (Opus H1)!
   (def- handle-sync-step ((st CoreState) (body pr/Mv)) -> StepOut
-    (let ((eng (ss/corestate-eng st)) (rep (ss/corestate-sync-rep st)))
+    (let ((eng (ss/corestate-eng st)) (rep (ss/corestate-staged-sync-rep st)))
       (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))) (null eng) (null rep))
         (ss/core-fail-out st (sc/STATUS-NOT-OPEN) "adms: sync replica unavailable")
         (let ((xs (sc/mv-as-list body)))
@@ -711,7 +743,7 @@
                     (let* ((pr0 (sy/sync-mgr-on-resp (ss/corestate-sync-mgr st) rep peer resp pt))
                            (ps (cdr pr0)))
                       (if (null ps)
-                        (ss/core-ok-out (ss/core-state-with-sync st rep (ss/corestate-staged-sync-rep st) (car pr0))
+                        (ss/core-ok-out (ss/core-state-with-sync st (ss/corestate-sync-rep st) rep (car pr0))
                                         (sc/mv-list-6 (pr/MvInt 0) (pr/MvNull) (pr/MvBool nil)
                                                       (pr/MvInt 0) (pr/MvBytes "") (pr/MvBool nil)))
                         (pass-step-out st eng rep (car pr0) ps pt free-b))))))
@@ -734,30 +766,34 @@
   ;; Persistence Reports & Maintenance: OP-PERSISTED .. OP-MAINTAIN
   ;; ---------------------------------------------------------------------------
 
-  ;; Drain all staged write entries with LSN <= up-to in ascending LSN order, collecting tids, WriteOps, and latest SyncReplica.
+  ;; Drain all staged write entries with LSN <= up-to in ascending LSN order, collecting tids, ops, drop-pks, and SyncReplica.
   (def- drain-staged ((m (map i64 ss/StagedWriteInfo)) (ks (list i64)) (up-to i64)
-                      (tids (list i64)) (ops (list cd/WriteOp)) (rep (? sy/SyncReplica)))
-      -> (pair (map i64 ss/StagedWriteInfo) (pair (list i64) (pair (list cd/WriteOp) (? sy/SyncReplica))))
+                      (tids (list i64)) (ops (list cd/WriteOp)) (drops (list (pair i64 i64)))
+                      (rep (? sy/SyncReplica)))
+      -> (pair (map i64 ss/StagedWriteInfo)
+               (pair (list i64) (pair (list cd/WriteOp) (pair (list (pair i64 i64)) (? sy/SyncReplica)))))
     (if (null ks)
-      (cons m (cons tids (cons ops rep)))
+      (cons m (cons tids (cons ops (cons drops rep))))
       (let ((k (car ks)))
         (if (fx<= k up-to)
           (let* ((swi (get m k))
                  (nr (if (null (ss/stagedwriteinfo-sync-rep swi)) rep (ss/stagedwriteinfo-sync-rep swi))))
             (drain-staged (del m k) (cdr ks) up-to (append tids (ss/stagedwriteinfo-tids swi))
-                          (append ops (ss/stagedwriteinfo-ops swi)) nr))
-          (drain-staged m (cdr ks) up-to tids ops rep)))))
+                          (append ops (ss/stagedwriteinfo-ops swi))
+                          (append drops (ss/stagedwriteinfo-drop-pks swi)) nr))
+          (drain-staged m (cdr ks) up-to tids ops drops rep)))))
 
   ;; Finalize publication side effects (live invalidation, atomic SyncReplica advance, durable group confirmation).
   (def- finish-publish ((st CoreState) (eng1 en/Engine) (pend-fl i64)) -> StepOut
     (let* ((pub (en/engine-published-lsn eng1))
            (df (en/engine-durable-frontier eng1))
            (stm (ss/corestate-staged-tids st))
-           (dr (drain-staged stm (cd/sort-i64 (map-keys stm) nil) pub nil nil (ss/corestate-sync-rep st)))
+           (dr (drain-staged stm (cd/sort-i64 (map-keys stm) nil) pub nil nil nil (ss/corestate-sync-rep st)))
            (rem-m (car dr))
            (tids (car (cdr dr)))
            (pub-ops (car (cdr (cdr dr))))
-           (rep0 (cdr (cdr (cdr dr))))
+           (pub-drops (car (cdr (cdr (cdr dr)))))
+           (rep0 (cdr (cdr (cdr (cdr dr)))))
            (pglsn (ss/corestate-pending-group-lsn st))
            (grp-conf (and (fx> pglsn 0) (fx>= df pglsn)))
            (rep1 (if (and grp-conf (not (null rep0)))
@@ -779,9 +815,9 @@
                                    (ss/corestate-dur-degraded st) (ss/corestate-open-free-bytes st)
                                    (ss/corestate-gc-headroom st) (ss/corestate-max-seen-log-seq st)
                                    (ss/corestate-max-seen-ckpt-id st) (ss/corestate-has-more-obsolete st)
-                                   (ss/corestate-obsolete-files st) nil (map) (map) 0 nil 0
+                                   (ss/corestate-obsolete-files st) nil (map) (map) 0 nil (map) 0
                                    (ss/corestate-active-structs st) rem-m (ss/corestate-sub-specs st)
-                                   (ss/corestate-decode-budget st) 0 pub-ops)))
+                                   (ss/corestate-decode-budget st) 0 pub-ops pub-drops)))
       (ss/core-ok-out st1 (sc/mv-list-3 (pr/MvInt pub) (pr/MvInt df) (sc/i64-list-to-mv (lv/live-dirty-ids reg1))))))
 
   ;; OP-PERSISTED body: [up-to-lsn]. Also drains any held out-of-order pending-flush-lsn <= lsn (section 6.4).
@@ -838,9 +874,10 @@
                                                     (ss/corestate-gc-headroom st) (ss/corestate-max-seen-log-seq st)
                                                     (ss/corestate-max-seen-ckpt-id st)
                                                     (ss/corestate-has-more-obsolete st)
-                                                    (ss/corestate-obsolete-files st) nil (map) (map) 0 nil 0
+                                                    (ss/corestate-obsolete-files st) nil (map) (map) 0 nil (map) 0
                                                     (ss/corestate-active-structs st) (ss/corestate-staged-tids st)
-                                                    (ss/corestate-sub-specs st) (ss/corestate-decode-budget st) 0 nil)))
+                                                    (ss/corestate-sub-specs st) (ss/corestate-decode-budget st) 0 nil
+                                                    nil)))
                        (ss/core-ok-out st1 (sc/mv-list-3 (pr/MvInt (en/engine-published-lsn eng))
                                                          (pr/MvInt (en/engine-durable-frontier eng))
                                                          (sc/i64-list-to-mv (lv/live-dirty-ids (ss/corestate-live st))))))
@@ -892,9 +929,10 @@
                                                   (ss/corestate-max-seen-log-seq st)
                                                   (ss/corestate-max-seen-ckpt-id st)
                                                   (ss/corestate-has-more-obsolete st)
-                                                  (ss/corestate-obsolete-files st) nil (map) (map) 0 nil 0
+                                                  (ss/corestate-obsolete-files st) nil (map) (map) 0 nil (map) 0
                                                   (ss/corestate-active-structs st) (map)
-                                                  (ss/corestate-sub-specs st) (ss/corestate-decode-budget st) 0 nil)))
+                                                  (ss/corestate-sub-specs st) (ss/corestate-decode-budget st) 0 nil
+                                                  nil)))
                       (ss/core-ok-out st1 (sc/mv-list-1 (sc/str-list-to-mv (ss/corestate-obsolete-files st))))))
                    (t
                     (let ((pr0 (en/eng-on-io-fail eng)))
@@ -932,16 +970,41 @@
                  (match (en/eng-ckpt-start eng cid fb)
                    ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
                    ((res/Ok cr)
-                    (match (ss/patch-manifest-structs (en/ckptstartresult-manifest-bytes cr)
-                                                      (ss/corestate-active-structs st))
-                      ((res/Err e) (ss/core-fail-out st e "adms: checkpoint manifest struct patch failed"))
-                      ((res/Ok mb)
-                       (ss/core-ok-out (ss/core-state-with-eng st (en/ckptstartresult-engine cr))
-                                       (sc/mv-list-5 (pr/MvStr (en/ckptstartresult-seg-name cr))
-                                                     (pr/MvBytes (en/ckptstartresult-seg-bytes cr))
-                                                     (pr/MvInt (en/ckptstartresult-target-slot cr))
-                                                     (pr/MvInt (en/ckptstartresult-manifest-gen cr))
-                                                     (pr/MvBytes mb))))))))))
+                    (let* ((rep (ss/corestate-sync-rep st))
+                           (reg-r
+                             (if (or (null rep) (null (sy/syncreplica-table-ids rep)))
+                               (res/Ok (cons nil (cons "" "")))
+                               (match (sp/adrg-encode rep)
+                                 ((res/Err _) (res/Err (sc/STATUS-BAD-REQUEST)))
+                                 ((res/Ok rpay)
+                                  (let* ((dsnap (en/engine-dur-snap eng))
+                                         (rname (cat "seg-" (cat (cd/u60-to-dec cid) "-2.adms")))
+                                         (rhdr (sg/make-segheader (sg/SEG-KIND-REGISTERS)
+                                                                  (en/dbsnap-schema-fp dsnap)
+                                                                  (en/dbsnap-schema-version dsnap)
+                                                                  0 0 (en/engine-durable-frontier eng) (len rpay) cid)))
+                                    (match (sg/adms-encode rhdr rpay)
+                                      ((res/Err _) (res/Err (sc/STATUS-BAD-REQUEST)))
+                                      ((res/Ok rbytes)
+                                       (let* ((rcrc (bytes-crc32c rbytes 0 (fx- (len rbytes) (sg/ADMS-TRAILER-BYTES))))
+                                              (rse (sg/make-segentry (sg/SEG-KIND-REGISTERS) rname (len rbytes)
+                                                                     rcrc (en/engine-durable-frontier eng) 0 0)))
+                                         (res/Ok (cons rse (cons rname rbytes))))))))))))
+                      (match reg-r
+                        ((res/Err e) (ss/core-fail-out st e "adms: checkpoint register segment encode failed"))
+                        ((res/Ok rpr)
+                         (match (ss/patch-manifest-ckpt (en/ckptstartresult-manifest-bytes cr)
+                                                        (ss/corestate-active-structs st) (car rpr))
+                           ((res/Err e) (ss/core-fail-out st e "adms: checkpoint manifest patch failed"))
+                           ((res/Ok mb)
+                            (ss/core-ok-out (ss/core-state-with-eng st (en/ckptstartresult-engine cr))
+                                            (sc/mv-list-7 (pr/MvStr (en/ckptstartresult-seg-name cr))
+                                                          (pr/MvBytes (en/ckptstartresult-seg-bytes cr))
+                                                          (pr/MvInt (en/ckptstartresult-target-slot cr))
+                                                          (pr/MvInt (en/ckptstartresult-manifest-gen cr))
+                                                          (pr/MvBytes mb)
+                                                          (pr/MvStr (car (cdr rpr)))
+                                                          (pr/MvBytes (cdr (cdr rpr)))))))))))))))
             ((and (fx= act 2) (fx= (vec-len xs) 3))
              (let ((nseq (sc/mv-as-int (vec-ref xs 1))) (nsalt (sc/mv-as-bytes (vec-ref xs 2))))
                (if (or (null nseq) (null nsalt))
@@ -997,29 +1060,9 @@
   ;; Top-Level Pure Step Dispatcher
   ;; ---------------------------------------------------------------------------
 
-  ;; Clear per-step ephemeral last-staged-lsn / last-published-ops before dispatching a new command.
-  (def- clear-step-meta ((st CoreState)) -> CoreState
-    (if (and (fx= (ss/corestate-last-staged-lsn st) 0) (null (ss/corestate-last-published-ops st)))
-      st
-      (ss/make-corestate (ss/corestate-profile st) (ss/corestate-handle-id st) (ss/corestate-phase st)
-                         (ss/corestate-eng st) (ss/corestate-live st) (ss/corestate-sync-rep st)
-                         (ss/corestate-staged-sync-rep st) (ss/corestate-sync-mgr st)
-                         (ss/corestate-pending-group-lsn st) (ss/corestate-pending-flush-lsn st)
-                         (ss/corestate-sel-slot st) (ss/corestate-sel-manifest st)
-                         (ss/corestate-require-writable st) (ss/corestate-read-only-req st)
-                         (ss/corestate-dur-degraded st) (ss/corestate-open-free-bytes st)
-                         (ss/corestate-gc-headroom st) (ss/corestate-max-seen-log-seq st)
-                         (ss/corestate-max-seen-ckpt-id st) (ss/corestate-has-more-obsolete st)
-                         (ss/corestate-obsolete-files st) (ss/corestate-pending-suspects st)
-                         (ss/corestate-loaded-segs st) (ss/corestate-loaded-logs st)
-                         (ss/corestate-loaded-bytes st) (ss/corestate-load-verified st)
-                         (ss/corestate-open-end-gen st) (ss/corestate-active-structs st)
-                         (ss/corestate-staged-tids st) (ss/corestate-sub-specs st)
-                         (ss/corestate-decode-budget st) 0 nil)))
-
   ;; Execute one decoded ADMQ Msg against CoreState; poisoned handles reject all ops except stats/poll.
   (def core-step-msg ((st0 CoreState) (msg pr/Msg)) -> StepOut
-    (let ((st (clear-step-meta st0)) (op (pr/msg-code msg)) (body (pr/msg-body msg)))
+    (let ((st (ss/core-state-clear-step-meta st0)) (op (pr/msg-code msg)) (body (pr/msg-body msg)))
       (cond
         ((and (fx= (ss/corestate-phase st) (ss/PHASE-POISONED))
               (not (fx= op (pr/OP-STATS))) (not (fx= op (pr/OP-POLL))))
