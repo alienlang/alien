@@ -471,7 +471,7 @@
          (segs (match (nvme/nvme-plan-erase-pass q-s1 0) ((res/Ok s) s) ((res/Err _) nil)))
          (c-prefill (car (run-pass-segs c-s1 q-s1 segs 90 8 0 t)))
          (cuts-ok (test-two-phase-cuts-loop c-prefill q-s1 segs 0 8))
-         ;; Simulator FUA write supersedes older volatile write for same LBA (Opus M8)!
+         ;; Simulator FUA write supersedes older volatile write for same LBA (R M8)!
          (sqe-nf (match (nvme/nvme-build-sqe-rw (nvme/NVME-IO-WRITE) 1 1 65536 0 0 1 nil 0 64 64 2)
                    ((res/Ok s) s) ((res/Err _) "")))
          (sqe-fu (match (nvme/nvme-build-sqe-rw (nvme/NVME-IO-WRITE) 2 1 65536 0 0 1 t 0 64 64 2)
@@ -508,7 +508,7 @@
          (early-done-noflush (nvme/nvme-fs-complete-erase fs-ff8 0 et0 t t nil))
          (ffd0 (nvme/nvme-fs-erase-flush-done fs-ff8 0 et0 t))
          (done0 (nvme/nvme-fs-complete-erase (nvme/nvmefsres-state ffd0) 0 et0 t t nil))
-         ;; Multi-block cross-boundary exclusion (Opus H1 + Sol H5):
+         ;; Multi-block cross-boundary exclusion (R H1 + R H5):
          ;; Order A: begin-erase blk 1, then admit-write lba=4 count=8 (spans blk 0..1) -> REFUSED!
          (er-b1 (nvme/nvme-fs-begin-erase fs2 1))
          (wr-cross-a (nvme/nvme-fs-admit-write (nvme/nvmefsres-state er-b1) 1 4 8))
