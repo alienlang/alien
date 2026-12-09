@@ -166,6 +166,10 @@ static void print_stat(const char *w, const char *arm, const char *cohort, const
          s.us_median, s.batch_us_p99, s.batch_us_max, s.rtf);
 }
 
+#ifndef ADSP_ALIEN_ARM_NAME
+#define ADSP_ALIEN_ARM_NAME "alien_c11"
+#endif
+
 #define CHECK_OK(expr, msg) do { if ((expr) != ADSP_OK) { fprintf(stderr, "[FAIL] %s\n", msg); return 1; } } while (0)
 
 int main(int argc, char **argv) {
@@ -327,7 +331,7 @@ int main(int argc, char **argv) {
       buf_f[idx] = (now_ns() - t0) / (1000.0 * (double)batch);
     }
   }
-  print_stat("W1_biquad8", "alien_c11", "matched_full_abi", "full_abi_with_xfade_hist", std_calls, warmup, batch, summarize(buf_a, total_samples), first); first = 0;
+  print_stat("W1_biquad8", ADSP_ALIEN_ARM_NAME, "matched_full_abi", "full_abi_with_xfade_hist", std_calls, warmup, batch, summarize(buf_a, total_samples), first); first = 0;
   print_stat("W1_biquad8", "cpp_scalar", "matched_dsp_bare", "dsp_kernel_only", std_calls, warmup, batch, summarize(buf_s, total_samples), first);
   print_stat("W1_biquad8", "cpp_fastmath", "fast_math_dsp_bare", "dsp_kernel_only", std_calls, warmup, batch, summarize(buf_f, total_samples), first);
 
@@ -357,7 +361,7 @@ int main(int argc, char **argv) {
       buf_f[idx] = (now_ns() - t0) / (1000.0 * (double)batch);
     }
   }
-  print_stat("W2_svf16", "alien_c11", "matched_full_abi", "full_abi", std_calls, warmup, batch, summarize(buf_a, total_samples), first);
+  print_stat("W2_svf16", ADSP_ALIEN_ARM_NAME, "matched_full_abi", "full_abi", std_calls, warmup, batch, summarize(buf_a, total_samples), first);
   print_stat("W2_svf16", "cpp_scalar", "matched_dsp_bare", "dsp_kernel_only", std_calls, warmup, batch, summarize(buf_s, total_samples), first);
   print_stat("W2_svf16", "cpp_simd", "matched_dsp_bare", "dsp_kernel_only", std_calls, warmup, batch, summarize(buf_v, total_samples), first);
   print_stat("W2_svf16", "cpp_fastmath", "fast_math_dsp_bare", "dsp_kernel_only", std_calls, warmup, batch, summarize(buf_f, total_samples), first);
@@ -392,7 +396,7 @@ int main(int argc, char **argv) {
       buf_f[idx] = (now_ns() - t0) / (1000.0 * (double)w3_batch);
     }
   }
-  print_stat("W3_synth64", "alien_c11", "matched_full_abi", "full_abi", w3_calls, w3_warm, w3_batch, summarize(buf_a, total_samples), first);
+  print_stat("W3_synth64", ADSP_ALIEN_ARM_NAME, "matched_full_abi", "full_abi", w3_calls, w3_warm, w3_batch, summarize(buf_a, total_samples), first);
   print_stat("W3_synth64", "cpp_scalar", "matched_dsp_bare", "dsp_kernel_only", w3_calls, w3_warm, w3_batch, summarize(buf_s, total_samples), first);
   print_stat("W3_synth64", "cpp_simd", "matched_dsp_bare", "dsp_kernel_only", w3_calls, w3_warm, w3_batch, summarize(buf_v, total_samples), first);
   print_stat("W3_synth64", "cpp_fastmath", "fast_math_dsp_bare", "dsp_kernel_only", w3_calls, w3_warm, w3_batch, summarize(buf_f, total_samples), first);
@@ -419,7 +423,7 @@ int main(int argc, char **argv) {
       buf_f[idx] = (now_ns() - t0) / (1000.0 * (double)batch);
     }
   }
-  print_stat("W6_comp_lim", "alien_c11", "matched_full_abi", "full_abi", std_calls, warmup, batch, summarize(buf_a, total_samples), first);
+  print_stat("W6_comp_lim", ADSP_ALIEN_ARM_NAME, "matched_full_abi", "full_abi", std_calls, warmup, batch, summarize(buf_a, total_samples), first);
   print_stat("W6_comp_lim", "cpp_scalar", "matched_dsp_bare", "dsp_kernel_only", std_calls, warmup, batch, summarize(buf_s, total_samples), first);
   print_stat("W6_comp_lim", "cpp_fastmath", "fast_math_dsp_bare", "dsp_kernel_only", std_calls, warmup, batch, summarize(buf_f, total_samples), first);
 
