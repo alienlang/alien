@@ -671,4 +671,12 @@ printf '[PASS] model server startup validation\n'
 timeout 60 "$compiler" -O1 --caps none --lib-dir lib --file tests/ml/m14_recsys_layers_test.aln --run main > "$tmp/recsys_layers.out"
 grep -Fq 'M14_RECSYS_LAYERS_OK' "$tmp/recsys_layers.out" || fail 'pure recsys_layers (--caps none) test failed'
 printf '[PASS] pure recsys_layers (--caps none)\n'
+[ -f tests/ml/m15_quant_ptq_test.aln ] || fail 'missing tests/ml/m15_quant_ptq_test.aln'
+timeout 60 "$compiler" -O1 --caps none --lib-dir lib --file tests/ml/m15_quant_ptq_test.aln --run main > "$tmp/quant_ptq.out"
+grep -Fq 'M15_QUANT_PTQ_OK' "$tmp/quant_ptq.out" || fail 'pure quant_ptq (--caps none) test failed'
+printf '[PASS] pure quant_ptq (--caps none)\n'
+[ -f tests/ml/m15_dmp_shard_test.aln ] || fail 'missing tests/ml/m15_dmp_shard_test.aln'
+timeout 60 "$compiler" -O1 --caps none --lib-dir lib --file tests/ml/m15_dmp_shard_test.aln --run main > "$tmp/dmp_shard.out"
+grep -Fq 'M15_DMP_SHARD_OK' "$tmp/dmp_shard.out" || fail 'pure dmp_shard (--caps none) test failed'
+printf '[PASS] pure dmp_shard (--caps none)\n'
 printf '[PASS] all native Alien ML tools\n'

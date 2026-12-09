@@ -848,7 +848,7 @@ ORDER BY region ASC;
   - Compact ACR domains use **1.83x-3.39x** less memory than Go (Go still leads 4-worker full-batch sweeps)
 - **Zero ambient authority & portable Wasm32 kernel:**
   - Apps compile under `--caps none` with explicit typed capabilities (`DirCap`, `FileCap`, linear IPC frames)
-  - Runs identically across the reference kernel, scoped POSIX adapter, and a **528 KiB** (**212 KiB** gz) zero-import Wasm32 browser kernel
+  - Runs identically across the reference kernel, scoped POSIX adapter, and a **511 KiB** (**207 KiB** gz, **1 MiB** initial memory) zero-import Wasm32 browser kernel
 - **Formally verified & hardened:**
   - **2,027 public (2,223 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`)
   - **215** public (**389** total) Layer-0 microkernel proofs ([Formal Proofs](docs/ALIEN-OS-FORMAL.md)) and **178** public extracted S1/SMP proofs ([Extracted & SMP Proofs](docs/ALIEN-OS-FORMAL-EXTRACT.md))

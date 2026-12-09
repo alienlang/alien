@@ -1,0 +1,536 @@
+;;; tests/ml/m15_quant_ptq_test.aln -- Pure (--caps none) unit tests for lib/ml/quant_ptq.aln
+;;;
+;;; Run under --caps none:
+;;;   build/alien -O1 --caps none --lib-dir lib --file tests/ml/m15_quant_ptq_test.aln --run main
+;;;   build/alien -O2 --caps none --lib-dir lib --file tests/ml/m15_quant_ptq_test.aln --run main
+
+(import ml.num :as num)
+(import ml.quant_ptq :as q)
+
+;; ---------------------------------------------------------------------------
+;; Assertion and fixture helpers
+;; ---------------------------------------------------------------------------
+
+;; Aborts with a labelled error when ok is false.
+(def- chk! ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "m15_quant_ptq_test FAIL: " label))))
+
+;; Unwraps an (ok . value) result pair or aborts with a descriptive error.
+(def- must-ok! ((label str) (res (pair sym any))) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "m15_quant_ptq_test FAIL [" label "]: expected ok, got " (format-sexp res)))))
+
+;; Asserts that res is an (err . msg) result pair.
+(def- chk-err! ((label str) (res (pair sym any))) -> bool
+  (chk! (cat label " expected err, got " (format-sexp res))
+        (and (pairp res) (eq (car res) 'err) (stringp (cdr res)))))
+
+;; Verifies |got - want| <= atol for finite f64 scalars.
+(def- chk-close! ((label str) (got f64) (want f64) (atol f64)) -> bool
+  (chk! (cat label " got=" (str got) " want=" (str want))
+        (and (num/f64-finite-p got)
+             (num/f64-le (num/f64-abs (f64- got want)) atol))))
+
+;; Verifies two i64-vecs are elementwise identical.
+(def- chk-i64-vec-eq! ((label str) (a i64-vec) (b i64-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((va (i64-vec-ref a i))
+          (vb (i64-vec-ref b i)))
+      (chk! (cat label " idx=" (str i) " got=" (str va) " want=" (str vb)) (fx= va vb))
+      (chk-i64-vec-eq! label a b (fx+ i 1) n))))
+
+;; Verifies two f64-vecs agree elementwise within atol.
+(def- chk-f64-vec-close! ((label str) (a f64-vec) (b f64-vec) (i i64) (n i64) (atol f64)) -> bool
+  (if (fx>= i n)
+    t
+    (progn
+      (chk-close! (cat label "[" (str i) "]") (f64-vec-ref a i) (f64-vec-ref b i) atol)
+      (chk-f64-vec-close! label a b (fx+ i 1) n atol))))
+
+;; Extracts slice v[off..off+len) into a fresh f64-vec.
+(def- slice-f64-loop ((v f64-vec) (off i64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+  (if (fx>= i n)
+    out
+    (slice-f64-loop v off (fx+ i 1) n (f64-vec-set out i (f64-vec-ref v (fx+ off i))))))
+
+;; Returns a fresh f64-vec containing elements v[off..off+n).
+(def- slice-f64 ((v f64-vec) (off i64) (n i64)) -> f64-vec
+  (let (((out !f64-vec) (f64-vec-make n 0.0)))
+    (slice-f64-loop v off 0 n out)))
+
+;; Negates every element of v into a fresh f64-vec.
+(def- neg-f64-loop ((v f64-vec) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+  (if (fx>= i n)
+    out
+    (neg-f64-loop v (fx+ i 1) n (f64-vec-set out i (f64- 0.0 (f64-vec-ref v i))))))
+
+;; Returns elementwise -v as an f64-vec.
+(def- neg-f64-vec ((v f64-vec)) -> f64-vec
+  (let* ((n (f64-vec-len v))
+         ((out !f64-vec) (f64-vec-make n 0.0)))
+    (neg-f64-loop v 0 n out)))
+
+;; Negates every element of an i64-vec into a fresh i64-vec.
+(def- neg-i64-loop ((v i64-vec) (i i64) (n i64) (out !i64-vec)) -> !i64-vec
+  (if (fx>= i n)
+    out
+    (neg-i64-loop v (fx+ i 1) n (i64-vec-set out i (fx- 0 (i64-vec-ref v i))))))
+
+;; Returns elementwise -v as an i64-vec.
+(def- neg-i64-vec ((v i64-vec)) -> i64-vec
+  (let* ((n (i64-vec-len v))
+         ((out !i64-vec) (i64-vec-make n 0)))
+    (neg-i64-loop v 0 n out)))
+
+;; Fills an f64-vec with deterministic pseudo-uniform values in [-amp, amp].
+(def- fill-det-f64 ((i i64) (n i64) (seed i64) (amp f64) (out !f64-vec)) -> !f64-vec
+  (if (fx>= i n)
+    out
+    (let* ((h (fxmod (fx+ (fx* i 1103515245) (fx* seed 12345)) 2048))
+           (u (f64- (f64/ (f64 h) 1024.0) 1.0)))
+      (fill-det-f64 (fx+ i 1) n seed amp (f64-vec-set out i (f64* u amp))))))
+
+;; Builds a deterministic f64-vec of length n with values in [-amp, amp].
+(def- make-det-f64 ((n i64) (seed i64) (amp f64)) -> f64-vec
+  (let (((out !f64-vec) (f64-vec-make n 0.0)))
+    (fill-det-f64 0 n seed amp out)))
+
+;; ---------------------------------------------------------------------------
+;; 1. Rounding, clamping, absmax per-channel quantization, and sign symmetry
+;; ---------------------------------------------------------------------------
+
+;; Verifies tie-to-even rounding both directly and through static quantization.
+(def- test-round-even-and-clamp! () -> bool
+  (let* ((_ (chk! "round 0.5 -> 0" (fx= (q/round-even-i64 0.5) 0)))
+         (_ (chk! "round 1.5 -> 2" (fx= (q/round-even-i64 1.5) 2)))
+         (_ (chk! "round 2.5 -> 2" (fx= (q/round-even-i64 2.5) 2)))
+         (_ (chk! "round 3.5 -> 4" (fx= (q/round-even-i64 3.5) 4)))
+         (_ (chk! "round -0.5 -> 0" (fx= (q/round-even-i64 -0.5) 0)))
+         (_ (chk! "round -1.5 -> -2" (fx= (q/round-even-i64 -1.5) -2)))
+         (_ (chk! "round -2.5 -> -2" (fx= (q/round-even-i64 -2.5) -2)))
+         (_ (chk! "round -3.5 -> -4" (fx= (q/round-even-i64 -3.5) -4)))
+         (_ (chk! "round 0.49 -> 0" (fx= (q/round-even-i64 0.49) 0)))
+         (_ (chk! "round 0.51 -> 1" (fx= (q/round-even-i64 0.51) 1)))
+         (_ (chk! "round -0.51 -> -1" (fx= (q/round-even-i64 -0.51) -1)))
+         (ties (f64-vec-from-list '(-200.0 -2.5 -1.5 -0.5 0.5 1.5 2.5 200.0)))
+         (qa (must-ok! "static ties" (q/quantize-act-static ties 1 8 1.0)))
+         (want (i64-vec-from-list '(-127 -2 -2 0 0 2 2 127))))
+    (chk-i64-vec-eq! "static ties+clamp" (q/quantact-qdata qa) want 0 8)))
+
+;; Verifies per-channel absmax exact reconstruction, all-zero channel, and sign symmetry.
+(def- test-weight-absmax! () -> bool
+  (let* (;; Row 0: exact multiples of scale = 0.01 (max = 1.27)
+         ;; Row 1: all zeros (scale = 1.0, q = 0)
+         ;; Row 2: mixed non-grid values in [-3.175, 3.175]
+         (w (f64-vec-from-list '(1.27 -1.27 0.50 -0.25 0.0 0.01
+                                 0.0 0.0 0.0 0.0 0.0 0.0
+                                 -3.175 1.5 -0.75 2.25 0.0 3.175)))
+         (qw (must-ok! "absmax w" (q/quantize-weight-absmax w 3 6)))
+         (sc (q/quantweightpc-scales qw))
+         (qd (q/quantweightpc-qdata qw))
+         (dq (q/dequantize-weight-pc qw))
+         (_ (chk! "absmax method" (eq (q/quantweightpc-method qw) 'absmax)))
+         (_ (chk! "absmax dims" (and (fx= (q/quantweightpc-rows qw) 3) (fx= (q/quantweightpc-cols qw) 6))))
+         (_ (chk-close! "row0 scale" (f64-vec-ref sc 0) 0.01 1e-12))
+         (_ (chk-close! "row1 zero scale" (f64-vec-ref sc 1) 1.0 1e-12))
+         (_ (chk-close! "row2 scale" (f64-vec-ref sc 2) 0.025 1e-12))
+         (want-r0 (i64-vec-from-list '(127 -127 50 -25 0 1)))
+         (want-r1 (i64-vec-from-list '(0 0 0 0 0 0)))
+         (_ (chk-i64-vec-eq! "row0 q" (i64-vec-from-list
+                                       (list (i64-vec-ref qd 0) (i64-vec-ref qd 1) (i64-vec-ref qd 2)
+                                             (i64-vec-ref qd 3) (i64-vec-ref qd 4) (i64-vec-ref qd 5)))
+                             want-r0 0 6))
+         (_ (chk-i64-vec-eq! "row1 q" (i64-vec-from-list
+                                       (list (i64-vec-ref qd 6) (i64-vec-ref qd 7) (i64-vec-ref qd 8)
+                                             (i64-vec-ref qd 9) (i64-vec-ref qd 10) (i64-vec-ref qd 11)))
+                             want-r1 0 6))
+         ;; Row 0 exact reconstruction metrics
+         (m0 (must-ok! "m0" (q/eval-quant-metrics (slice-f64 w 0 6) (slice-f64 dq 0 6))))
+         (_ (chk-close! "row0 sqnr" (q/quantmetrics-sqnr-db m0) 120.0 1e-9))
+         (_ (chk-close! "row0 cos" (q/quantmetrics-cosine-sim m0) 1.0 1e-12))
+         (_ (chk-close! "row0 max-err" (q/quantmetrics-max-abs-err m0) 0.0 1e-12))
+         ;; Sign symmetry: quant(-w) == -quant(w) and scales(-w) == scales(w)
+         (nw (neg-f64-vec w))
+         (qnw (must-ok! "absmax -w" (q/quantize-weight-absmax nw 3 6)))
+         (_ (chk-f64-vec-close! "sym scales" (q/quantweightpc-scales qnw) sc 0 3 1e-12))
+         (_ (chk-i64-vec-eq! "sym qdata" (q/quantweightpc-qdata qnw) (neg-i64-vec qd) 0 18)))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 2. MSE clip-threshold calibration vs absmax
+;; ---------------------------------------------------------------------------
+
+;; Fills an outlier-heavy row: body entries at +-1.0 plus 1 outlier at 1.02.
+(def- fill-outlier-row ((i i64) (k i64) (out !f64-vec)) -> !f64-vec
+  (if (fx>= i k)
+    out
+    (let ((v (cond
+               ((fx= i 0) 1.02)
+               ((fx= (fxand i 1) 0) 1.0)
+               (t -1.0))))
+      (fill-outlier-row (fx+ i 1) k (f64-vec-set out i v)))))
+
+;; Copies rows [0, n) of two rows into one [2, k] matrix: row 0 outlier-heavy, row 1 uniform.
+(def- copy-row-into ((src f64-vec) (dst !f64-vec) (dst-off i64) (i i64) (k i64)) -> !f64-vec
+  (if (fx>= i k)
+    dst
+    (copy-row-into src (f64-vec-set dst (fx+ dst-off i) (f64-vec-ref src i)) dst-off (fx+ i 1) k)))
+
+;; Verifies MSE calibration strictly beats absmax on outlier channels and matches/exceeds on uniform channels.
+(def- test-weight-mse! () -> bool
+  (let* ((k 512)
+         ((r0-mut !f64-vec) (f64-vec-make k 0.0))
+         (r0 (fill-outlier-row 0 k r0-mut))
+         (r1 (make-det-f64 k 17 2.5))
+         ((w0 !f64-vec) (f64-vec-make (fx* 3 k) 0.0))
+         ((w1 !f64-vec) (copy-row-into r0 w0 0 0 k))
+         (w (copy-row-into r1 w1 k 0 k))
+         ;; Row 2 stays all zeros.
+         (qw-abs (must-ok! "mse-test absmax" (q/quantize-weight-absmax w 3 k)))
+         (cfg-grid (q/make-msecalibcfg 0.5 26 0))
+         (cfg-ref (q/make-msecalibcfg 0.5 26 10))
+         (qw-grid (must-ok! "mse grid" (q/quantize-weight-mse w 3 k cfg-grid)))
+         (qw-ref (must-ok! "mse refined" (q/quantize-weight-mse w 3 k cfg-ref)))
+         (_ (chk! "mse method tag" (eq (q/quantweightpc-method qw-ref) 'mse)))
+         (_ (chk-close! "mse zero-row scale" (f64-vec-ref (q/quantweightpc-scales qw-ref) 2) 1.0 1e-12))
+         (dq-abs (q/dequantize-weight-pc qw-abs))
+         (dq-grid (q/dequantize-weight-pc qw-grid))
+         (dq-ref (q/dequantize-weight-pc qw-ref))
+         ;; Row 0 (outlier-heavy): MSE clipping strictly beats absmax in SQNR and RMSE.
+         (m0-abs (must-ok! "r0 abs metrics" (q/eval-quant-metrics r0 (slice-f64 dq-abs 0 k))))
+         (m0-grid (must-ok! "r0 grid metrics" (q/eval-quant-metrics r0 (slice-f64 dq-grid 0 k))))
+         (m0-ref (must-ok! "r0 ref metrics" (q/eval-quant-metrics r0 (slice-f64 dq-ref 0 k))))
+         (_ (chk! (cat "mse grid beats absmax sqnr: " (str (q/quantmetrics-sqnr-db m0-grid))
+                       " vs " (str (q/quantmetrics-sqnr-db m0-abs)))
+                  (f64> (q/quantmetrics-sqnr-db m0-grid) (q/quantmetrics-sqnr-db m0-abs))))
+         (_ (chk! (cat "mse grid beats absmax rmse: " (str (q/quantmetrics-rmse m0-grid))
+                       " vs " (str (q/quantmetrics-rmse m0-abs)))
+                  (f64< (q/quantmetrics-rmse m0-grid) (q/quantmetrics-rmse m0-abs))))
+         (_ (chk! (cat "mse refined beats absmax sqnr: " (str (q/quantmetrics-sqnr-db m0-ref))
+                       " vs " (str (q/quantmetrics-sqnr-db m0-abs)))
+                  (f64> (q/quantmetrics-sqnr-db m0-ref) (q/quantmetrics-sqnr-db m0-abs))))
+         (_ (chk! "mse refined rmse <= grid rmse"
+                  (num/f64-le (q/quantmetrics-rmse m0-ref) (f64+ (q/quantmetrics-rmse m0-grid) 1e-12))))
+         ;; Row 1 (clean uniform): both absmax and MSE achieve high SQNR (> 35 dB).
+         (m1-abs (must-ok! "r1 abs metrics" (q/eval-quant-metrics r1 (slice-f64 dq-abs k k))))
+         (m1-ref (must-ok! "r1 ref metrics" (q/eval-quant-metrics r1 (slice-f64 dq-ref k k))))
+         (_ (chk! "r1 abs sqnr > 35 dB" (f64> (q/quantmetrics-sqnr-db m1-abs) 35.0)))
+         (_ (chk! "r1 mse sqnr > 35 dB" (f64> (q/quantmetrics-sqnr-db m1-ref) 35.0)))
+         ;; Deterministic tie-breaking: exact multiples of amax/127 tie at SSE=0 -> prefers alpha=1.0.
+         (w-tie (f64-vec-from-list '(1.27 -1.27 0.0 0.0)))
+         (qw-tie (must-ok! "mse tie" (q/quantize-weight-mse w-tie 1 4 (q/make-msecalibcfg 0.5 11 4))))
+         (_ (chk-close! "tie prefers alpha=1.0" (f64-vec-ref (q/quantweightpc-scales qw-tie) 0) 0.01 1e-12)))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 3. Dynamic per-token vs static per-tensor activation quantization
+;; ---------------------------------------------------------------------------
+
+;; Verifies dynamic per-token quantization handles multi-order-of-magnitude row scales.
+(def- test-act-dynamic-vs-static! () -> bool
+  (let* ((k 32)
+         (row0 (make-det-f64 k 3 0.01))
+         (row1 (make-det-f64 k 11 100.0))
+         ((a0 !f64-vec) (f64-vec-make (fx* 3 k) 0.0))
+         ((a1 !f64-vec) (copy-row-into row0 a0 0 0 k))
+         (a (copy-row-into row1 a1 k 0 k))
+         ;; Dynamic per-token quantization
+         (qa-dyn (must-ok! "act dyn" (q/quantize-act-dynamic a 3 k)))
+         (_ (chk! "dyn flag" (q/quantact-dynamic-p qa-dyn)))
+         (_ (chk! "dyn scales len 3" (fx= (f64-vec-len (q/quantact-scales qa-dyn)) 3)))
+         (_ (chk-close! "dyn zero-row scale 1.0" (f64-vec-ref (q/quantact-scales qa-dyn) 2) 1.0 1e-12))
+         (dq-dyn (q/dequantize-act qa-dyn))
+         ;; Static per-tensor calibration + quantization
+         (st-scale (must-ok! "act cal static" (q/calibrate-act-static-absmax a)))
+         (qa-st (must-ok! "act static" (q/quantize-act-static a 3 k st-scale)))
+         (_ (chk! "static flag nil" (not (q/quantact-dynamic-p qa-st))))
+         (_ (chk! "static scales len 1" (fx= (f64-vec-len (q/quantact-scales qa-st)) 1)))
+         (dq-st (q/dequantize-act qa-st))
+         ;; Compare row 0 (tiny scale 0.01): dynamic achieves > 35 dB; static collapses to 0 dB.
+         (m0-dyn (must-ok! "r0 dyn" (q/eval-quant-metrics row0 (slice-f64 dq-dyn 0 k))))
+         (m0-st (must-ok! "r0 st" (q/eval-quant-metrics row0 (slice-f64 dq-st 0 k))))
+         (m1-dyn (must-ok! "r1 dyn" (q/eval-quant-metrics row1 (slice-f64 dq-dyn k k))))
+         (m1-st (must-ok! "r1 st" (q/eval-quant-metrics row1 (slice-f64 dq-st k k))))
+         (m2-dyn (must-ok! "r2 dyn" (q/eval-quant-metrics (f64-vec-make k 0.0) (slice-f64 dq-dyn (fx* 2 k) k))))
+         (_ (chk! "dyn row0 sqnr > 35 dB" (f64> (q/quantmetrics-sqnr-db m0-dyn) 35.0)))
+         (_ (chk! "static row0 collapses (< 5 dB)" (f64< (q/quantmetrics-sqnr-db m0-st) 5.0)))
+         (_ (chk! "dyn row1 sqnr > 35 dB" (f64> (q/quantmetrics-sqnr-db m1-dyn) 35.0)))
+         (_ (chk! "static row1 sqnr > 35 dB" (f64> (q/quantmetrics-sqnr-db m1-st) 35.0)))
+         (_ (chk-close! "dyn row2 exact zero" (q/quantmetrics-max-abs-err m2-dyn) 0.0 1e-12))
+         ;; Static calibration on all-zero tensor returns scale 1.0
+         (zero-sc (must-ok! "static zero cal" (q/calibrate-act-static-absmax (f64-vec-make 8 0.0))))
+         (_ (chk-close! "static zero scale" zero-sc 1.0 1e-12))
+         ;; Static round-trip on uniform activations has max error <= 0.5 * scale
+         (uni (make-det-f64 64 29 5.0))
+         (uni-sc (must-ok! "uni cal" (q/calibrate-act-static-absmax uni)))
+         (uni-q (must-ok! "uni q" (q/quantize-act-static uni 4 16 uni-sc)))
+         (uni-m (must-ok! "uni metrics" (q/eval-quant-metrics uni (q/dequantize-act uni-q))))
+         (_ (chk! "uni static sqnr > 35 dB" (f64> (q/quantmetrics-sqnr-db uni-m) 35.0)))
+         (_ (chk! "uni static max err <= 0.5*scale"
+                  (num/f64-le (q/quantmetrics-max-abs-err uni-m) (f64+ (f64* 0.5 uni-sc) 1e-12)))))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 4. End-to-end W8A16 and W8A8 reference matmuls vs f64 reference
+;; ---------------------------------------------------------------------------
+
+;; Verifies W8A16 and W8A8 (dynamic + static, biased + unbiased) against matmul-f64-ref.
+(def- test-matmuls-e2e! () -> bool
+  (let* ((m 6)
+         (n 8)
+         (k 32)
+         (a (make-det-f64 (fx* m k) 41 1.5))
+         (w (make-det-f64 (fx* n k) 73 0.8))
+         (bias (make-det-f64 n 97 0.25))
+         (ref-nb (must-ok! "ref nb" (q/matmul-f64-ref a w nil m n k)))
+         (ref-b (must-ok! "ref b" (q/matmul-f64-ref a w bias m n k)))
+         (qw-abs (must-ok! "mm qw abs" (q/quantize-weight-absmax w n k)))
+         (qw-mse (must-ok! "mm qw mse" (q/quantize-weight-mse w n k (q/make-msecalibcfg 0.7 15 4))))
+         (qa-dyn (must-ok! "mm qa dyn" (q/quantize-act-dynamic a m k)))
+         (st-sc (must-ok! "mm st sc" (q/calibrate-act-static-absmax a)))
+         (qa-st (must-ok! "mm qa st" (q/quantize-act-static a m k st-sc)))
+         ;; W8A16 without and with bias
+         (y-w8a16-nb (must-ok! "w8a16 nb" (q/matmul-w8a16-ref a qw-abs nil m)))
+         (y-w8a16-b (must-ok! "w8a16 b" (q/matmul-w8a16-ref a qw-mse bias m)))
+         (m-w8a16-nb (must-ok! "m w8a16 nb" (q/eval-quant-metrics ref-nb y-w8a16-nb)))
+         (m-w8a16-b (must-ok! "m w8a16 b" (q/eval-quant-metrics ref-b y-w8a16-b)))
+         (_ (chk! "w8a16 nb sqnr > 35" (f64> (q/quantmetrics-sqnr-db m-w8a16-nb) 35.0)))
+         (_ (chk! "w8a16 nb cos > 0.999" (f64> (q/quantmetrics-cosine-sim m-w8a16-nb) 0.999)))
+         (_ (chk! "w8a16 b sqnr > 35" (f64> (q/quantmetrics-sqnr-db m-w8a16-b) 35.0)))
+         (_ (chk! "w8a16 b cos > 0.999" (f64> (q/quantmetrics-cosine-sim m-w8a16-b) 0.999)))
+         ;; W8A8 dynamic (unbiased and biased)
+         (y-dyn-nb (must-ok! "w8a8 dyn nb" (q/matmul-w8a8-ref qa-dyn qw-abs nil)))
+         (y-dyn-b (must-ok! "w8a8 dyn b" (q/matmul-w8a8-ref qa-dyn qw-mse bias)))
+         (m-dyn-nb (must-ok! "m dyn nb" (q/eval-quant-metrics ref-nb y-dyn-nb)))
+         (m-dyn-b (must-ok! "m dyn b" (q/eval-quant-metrics ref-b y-dyn-b)))
+         (_ (chk! "w8a8 dyn nb sqnr > 30" (f64> (q/quantmetrics-sqnr-db m-dyn-nb) 30.0)))
+         (_ (chk! "w8a8 dyn nb cos > 0.999" (f64> (q/quantmetrics-cosine-sim m-dyn-nb) 0.999)))
+         (_ (chk! "w8a8 dyn b sqnr > 30" (f64> (q/quantmetrics-sqnr-db m-dyn-b) 30.0)))
+         (_ (chk! "w8a8 dyn b cos > 0.999" (f64> (q/quantmetrics-cosine-sim m-dyn-b) 0.999)))
+         ;; W8A8 static (unbiased and biased)
+         (y-st-nb (must-ok! "w8a8 st nb" (q/matmul-w8a8-ref qa-st qw-abs nil)))
+         (y-st-b (must-ok! "w8a8 st b" (q/matmul-w8a8-ref qa-st qw-abs bias)))
+         (m-st-nb (must-ok! "m st nb" (q/eval-quant-metrics ref-nb y-st-nb)))
+         (m-st-b (must-ok! "m st b" (q/eval-quant-metrics ref-b y-st-b)))
+         (_ (chk! "w8a8 st nb sqnr > 30" (f64> (q/quantmetrics-sqnr-db m-st-nb) 30.0)))
+         (_ (chk! "w8a8 st nb cos > 0.999" (f64> (q/quantmetrics-cosine-sim m-st-nb) 0.999)))
+         (_ (chk! "w8a8 st b sqnr > 30" (f64> (q/quantmetrics-sqnr-db m-st-b) 30.0)))
+         (_ (chk! "w8a8 st b cos > 0.999" (f64> (q/quantmetrics-cosine-sim m-st-b) 0.999)))
+         ;; Exact integer-grid matmul agreement across f64, W8A16, and W8A8
+         (ea (f64-vec-from-list '(1.0 -2.0 3.0 0.0 4.0 -1.0)))
+         (ew (f64-vec-from-list '(2.0 1.0 -1.0 -3.0 2.0 5.0)))
+         (eb (f64-vec-from-list '(0.5 -0.25)))
+         (eqa (must-ok! "exact qa" (q/quantize-act-static ea 2 3 1.0)))
+         (eqw (q/make-quantweightpc 2 3 (i64-vec-from-list '(2 1 -1 -3 2 5)) (f64-vec-from-list '(1.0 1.0)) 'absmax))
+         (er (must-ok! "exact f64" (q/matmul-f64-ref ea ew eb 2 2 3)))
+         (e16 (must-ok! "exact w8a16" (q/matmul-w8a16-ref ea eqw eb 2)))
+         (e8 (must-ok! "exact w8a8" (q/matmul-w8a8-ref eqa eqw eb)))
+         (_ (chk-f64-vec-close! "exact w8a16==f64" e16 er 0 4 1e-12))
+         (_ (chk-f64-vec-close! "exact w8a8==f64" e8 er 0 4 1e-12)))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 5. Metrics edge cases and signed int8 byte packing
+;; ---------------------------------------------------------------------------
+
+;; Verifies eval-quant-metrics edge cases and pack-i8-to-u8-vec round-trip.
+(def- test-metrics-and-packing! () -> bool
+  (let* (;; Identical non-zero vectors -> sqnr=120, cos=1, max-err=0
+         (v (f64-vec-from-list '(1.5 -2.5 3.0 -0.25)))
+         (m-eq (must-ok! "m eq" (q/eval-quant-metrics v v)))
+         (_ (chk-close! "eq sqnr" (q/quantmetrics-sqnr-db m-eq) 120.0 1e-12))
+         (_ (chk-close! "eq cos" (q/quantmetrics-cosine-sim m-eq) 1.0 1e-12))
+         (_ (chk-close! "eq max" (q/quantmetrics-max-abs-err m-eq) 0.0 1e-12))
+         (_ (chk-close! "eq mae" (q/quantmetrics-mean-abs-err m-eq) 0.0 1e-12))
+         (_ (chk-close! "eq rmse" (q/quantmetrics-rmse m-eq) 0.0 1e-12))
+         ;; Both all-zero -> sqnr=120, cos=1, errors=0
+         (z (f64-vec-from-list '(0.0 0.0 0.0 0.0)))
+         (m-zz (must-ok! "m zz" (q/eval-quant-metrics z z)))
+         (_ (chk-close! "zz sqnr" (q/quantmetrics-sqnr-db m-zz) 120.0 1e-12))
+         (_ (chk-close! "zz cos" (q/quantmetrics-cosine-sim m-zz) 1.0 1e-12))
+         (_ (chk-close! "zz max" (q/quantmetrics-max-abs-err m-zz) 0.0 1e-12))
+         ;; Zero signal & nonzero approx -> sqnr=0, cos=0
+         (m-za (must-ok! "m za" (q/eval-quant-metrics z v)))
+         (_ (chk-close! "za sqnr" (q/quantmetrics-sqnr-db m-za) 0.0 1e-12))
+         (_ (chk-close! "za cos" (q/quantmetrics-cosine-sim m-za) 0.0 1e-12))
+         (_ (chk-close! "za max" (q/quantmetrics-max-abs-err m-za) 3.0 1e-12))
+         ;; Nonzero signal & zero approx -> sqnr=0, cos=0
+         (m-az (must-ok! "m az" (q/eval-quant-metrics v z)))
+         (_ (chk-close! "az sqnr" (q/quantmetrics-sqnr-db m-az) 0.0 1e-12))
+         (_ (chk-close! "az cos" (q/quantmetrics-cosine-sim m-az) 0.0 1e-12))
+         ;; Overflow-safe metrics on large magnitudes (1e200)
+         (big1 (f64-vec-from-list '(1e200 -2e200)))
+         (big2 (f64-vec-from-list '(1.01e200 -1.99e200)))
+         (m-big (must-ok! "m big" (q/eval-quant-metrics big1 big2)))
+         (_ (chk! "big sqnr finite > 30" (and (num/f64-finite-p (q/quantmetrics-sqnr-db m-big))
+                                             (f64> (q/quantmetrics-sqnr-db m-big) 30.0))))
+         (_ (chk! "big cos > 0.999" (f64> (q/quantmetrics-cosine-sim m-big) 0.999)))
+         ;; Two's-complement int8 packing round-trip
+         (qi (i64-vec-from-list '(-128 -127 -1 0 1 127)))
+         (ub (must-ok! "pack i8" (q/pack-i8-to-u8-vec qi)))
+         (_ (chk! "pack -128 -> 128" (fx= (u8-vec-ref ub 0) 128)))
+         (_ (chk! "pack -127 -> 129" (fx= (u8-vec-ref ub 1) 129)))
+         (_ (chk! "pack -1 -> 255" (fx= (u8-vec-ref ub 2) 255)))
+         (_ (chk! "pack 0 -> 0" (fx= (u8-vec-ref ub 3) 0)))
+         (_ (chk! "pack 1 -> 1" (fx= (u8-vec-ref ub 4) 1)))
+         (_ (chk! "pack 127 -> 127" (fx= (u8-vec-ref ub 5) 127)))
+         (_ (chk-i64-vec-eq! "unpack roundtrip" (q/unpack-u8-vec-to-i8 ub) qi 0 6)))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 6. Negative and error-path coverage
+;; ---------------------------------------------------------------------------
+
+;; Verifies fail-closed rejection of bad shapes, non-positive dims, NaN/Inf, bad cfg, and bad scales.
+(def- test-error-paths! () -> bool
+  (let* ((nanv (num/f64-nan))
+         (infv (num/f64-inf))
+         (ninfv (num/f64-ninf))
+         (ok4 (f64-vec-from-list '(1.0 -1.0 0.5 -0.5)))
+         (nan4 (f64-vec-from-list (list 1.0 nanv 0.5 -0.5)))
+         (inf4 (f64-vec-from-list (list 1.0 infv 0.5 -0.5)))
+         (ninf4 (f64-vec-from-list (list 1.0 ninfv 0.5 -0.5)))
+         (cfg-ok (q/make-msecalibcfg 0.5 10 0))
+         ;; Weight absmax errors
+         (_ (chk-err! "absmax n<=0" (q/quantize-weight-absmax ok4 0 4)))
+         (_ (chk-err! "absmax k<=0" (q/quantize-weight-absmax ok4 2 -1)))
+         (_ (chk-err! "absmax shape mismatch" (q/quantize-weight-absmax ok4 2 3)))
+         (_ (chk-err! "absmax NaN" (q/quantize-weight-absmax nan4 2 2)))
+         (_ (chk-err! "absmax +Inf" (q/quantize-weight-absmax inf4 2 2)))
+         (_ (chk-err! "absmax -Inf" (q/quantize-weight-absmax ninf4 2 2)))
+         ;; Weight MSE errors
+         (_ (chk-err! "mse alpha-min=0" (q/quantize-weight-mse ok4 2 2 (q/make-msecalibcfg 0.0 10 0))))
+         (_ (chk-err! "mse alpha-min<0" (q/quantize-weight-mse ok4 2 2 (q/make-msecalibcfg -0.2 10 0))))
+         (_ (chk-err! "mse alpha-min>1" (q/quantize-weight-mse ok4 2 2 (q/make-msecalibcfg 1.1 10 0))))
+         (_ (chk-err! "mse alpha-min=NaN" (q/quantize-weight-mse ok4 2 2 (q/make-msecalibcfg nanv 10 0))))
+         (_ (chk-err! "mse num-steps=0" (q/quantize-weight-mse ok4 2 2 (q/make-msecalibcfg 0.5 0 0))))
+         (_ (chk-err! "mse refine<0" (q/quantize-weight-mse ok4 2 2 (q/make-msecalibcfg 0.5 10 -1))))
+         (_ (chk-err! "mse NaN weight" (q/quantize-weight-mse nan4 2 2 cfg-ok)))
+         (_ (chk-err! "mse shape" (q/quantize-weight-mse ok4 3 2 cfg-ok)))
+         ;; Activation errors
+         (_ (chk-err! "act dyn m<=0" (q/quantize-act-dynamic ok4 0 4)))
+         (_ (chk-err! "act dyn shape" (q/quantize-act-dynamic ok4 2 3)))
+         (_ (chk-err! "act dyn NaN" (q/quantize-act-dynamic nan4 2 2)))
+         (_ (chk-err! "act cal empty" (q/calibrate-act-static-absmax (f64-vec-make 0 0.0))))
+         (_ (chk-err! "act cal Inf" (q/calibrate-act-static-absmax inf4)))
+         (_ (chk-err! "act static scale=0" (q/quantize-act-static ok4 2 2 0.0)))
+         (_ (chk-err! "act static scale<0" (q/quantize-act-static ok4 2 2 -0.5)))
+         (_ (chk-err! "act static scale=NaN" (q/quantize-act-static ok4 2 2 nanv)))
+         (_ (chk-err! "act static scale=Inf" (q/quantize-act-static ok4 2 2 infv)))
+         (_ (chk-err! "act static NaN" (q/quantize-act-static nan4 2 2 1.0)))
+         ;; Matmul and metrics errors
+         (qw2x2 (must-ok! "qw2x2" (q/quantize-weight-absmax ok4 2 2)))
+         (qa2x2 (must-ok! "qa2x2" (q/quantize-act-dynamic ok4 2 2)))
+         (qw2x3 (must-ok! "qw2x3" (q/quantize-weight-absmax (f64-vec-make 6 1.0) 2 3)))
+         (_ (chk-err! "mm f64 bad bias len" (q/matmul-f64-ref ok4 ok4 (f64-vec-make 3 0.0) 2 2 2)))
+         (_ (chk-err! "mm f64 bad bias type" (q/matmul-f64-ref ok4 ok4 42 2 2 2)))
+         (_ (chk-err! "mm f64 NaN bias" (q/matmul-f64-ref ok4 ok4 (f64-vec-from-list (list 0.0 nanv)) 2 2 2)))
+         (_ (chk-err! "mm w8a16 m<=0" (q/matmul-w8a16-ref ok4 qw2x2 nil 0)))
+         (_ (chk-err! "mm w8a16 bad a len" (q/matmul-w8a16-ref ok4 qw2x3 nil 2)))
+         (_ (chk-err! "mm w8a8 k mismatch" (q/matmul-w8a8-ref qa2x2 qw2x3 nil)))
+         (_ (chk-err! "mm w8a8 bad qdata"
+                      (q/matmul-w8a8-ref qa2x2
+                                         (q/make-quantweightpc 2 2 (i64-vec-from-list '(128 0 0 0))
+                                                               (f64-vec-from-list '(1.0 1.0)) 'absmax)
+                                         nil)))
+         (_ (chk-err! "metrics empty" (q/eval-quant-metrics (f64-vec-make 0 0.0) (f64-vec-make 0 0.0))))
+         (_ (chk-err! "metrics len mismatch" (q/eval-quant-metrics ok4 (f64-vec-make 3 0.0))))
+         (_ (chk-err! "metrics NaN" (q/eval-quant-metrics ok4 nan4)))
+         (_ (chk-err! "pack out of range hi" (q/pack-i8-to-u8-vec (i64-vec-from-list '(0 128)))))
+         (_ (chk-err! "pack out of range lo" (q/pack-i8-to-u8-vec (i64-vec-from-list '(-129 0))))))
+    t))
+
+;; Regression tests for extreme dynamic-range metrics and DBL_MAX dequant overflow rejection.
+(def- test-extreme-range-regressions! () -> bool
+  (let* ((tiny-ref (f64-vec-from-list (list 1.0 1.0e-200)))
+         (tiny-app (f64-vec-from-list (list 1.0 0.0)))
+         (mt (must-ok! "tiny-err metrics" (q/eval-quant-metrics tiny-ref tiny-app)))
+         (_ (chk! "tiny rmse > 0" (f64> (q/quantmetrics-rmse mt) 0.0)))
+         (_ (chk! "tiny sqnr finite > 3500 dB"
+                  (and (num/f64-finite-p (q/quantmetrics-sqnr-db mt))
+                       (f64> (q/quantmetrics-sqnr-db mt) 3500.0))))
+         (m155 (must-ok! "1e-155 metrics"
+                         (q/eval-quant-metrics (f64-vec-from-list (list 1.0 1.0e-155)) tiny-app)))
+         (_ (chk! "1e-155 sqnr finite ~3100 dB"
+                  (and (num/f64-finite-p (q/quantmetrics-sqnr-db m155))
+                       (f64> (q/quantmetrics-sqnr-db m155) 3000.0)
+                       (f64< (q/quantmetrics-sqnr-db m155) 3200.0))))
+         (mc (must-ok! "wide-scale cos"
+                       (q/eval-quant-metrics (f64-vec-from-list (list 1.0e-170))
+                                             (f64-vec-from-list (list 1.0e150)))))
+         (_ (chk-close! "wide-scale cosine == 1.0" (q/quantmetrics-cosine-sim mc) 1.0 1.0e-12))
+         (dmax (f64-vec-from-list (list 1.7976931348623157e308)))
+         (_ (chk-err! "DBL_MAX weight absmax rejected" (q/quantize-weight-absmax dmax 1 1)))
+         (_ (chk-err! "DBL_MAX weight mse rejected"
+                      (q/quantize-weight-mse dmax 1 1 (q/make-msecalibcfg 1.0 1 0))))
+         (_ (chk-err! "DBL_MAX act dynamic rejected" (q/quantize-act-dynamic dmax 1 1)))
+         (_ (chk-err! "DBL_MAX act cal rejected" (q/calibrate-act-static-absmax dmax)))
+         (_ (chk-err! "overflowing static scale rejected"
+                      (q/quantize-act-static (f64-vec-from-list (list 1.0)) 1 1 1.0e307)))
+         ;; R2-M11: W8A16 pre-scale prevents huge-activation overflow; W8A8 avoids premature scale-product underflow.
+         (qw-hi (q/make-quantweightpc 1 1 (i64-vec-from-list '(127))
+                                      (f64-vec-from-list (list (f64/ 1.0 128.0))) 'absmax))
+         (o-hi (must-ok! "w8a16 huge finite"
+                         (q/matmul-w8a16-ref (f64-vec-from-list (list 1.0e308)) qw-hi nil 1)))
+         (_ (chk! "w8a16 huge finite result"
+                  (and (num/f64-finite-p (f64-vec-ref o-hi 0))
+                       (f64> (f64-vec-ref o-hi 0) 9.0e307))))
+         (qa-tiny (q/make-quantact 1 1 (i64-vec-from-list '(127))
+                                   (f64-vec-from-list (list 1.0e-160)) t))
+         (qw-tiny (q/make-quantweightpc 1 1 (i64-vec-from-list '(127))
+                                        (f64-vec-from-list (list 1.0e-160)) 'absmax))
+         (o-tiny (must-ok! "w8a8 tiny scales" (q/matmul-w8a8-ref qa-tiny qw-tiny nil)))
+         (_ (chk! "w8a8 tiny scales > 0" (f64> (f64-vec-ref o-tiny 0) 0.0)))
+         ;; R3-M4: W8A16 small A=2^-1022, q=127, w_scale=2^-55 stays > 0 (not underflowed).
+         (qw-sub (q/make-quantweightpc 1 1 (i64-vec-from-list '(127))
+                                       (f64-vec-from-list (list 2.7755575615628914e-17)) 'absmax))
+         (o-sub (must-ok! "w8a16 subnormal"
+                          (q/matmul-w8a16-ref (f64-vec-from-list (list 2.2250738585072014e-308)) qw-sub nil 1)))
+         (_ (chk! "w8a16 subnormal > 0" (f64> (f64-vec-ref o-sub 0) 0.0)))
+         ;; R4-M4: mixed-range row A=[1e308, 2^-1022], q=[0, 127], w_scale=2^-55 stays > 0.
+         (qw-mix (q/make-quantweightpc 1 2 (i64-vec-from-list '(0 127))
+                                       (f64-vec-from-list (list 2.7755575615628914e-17)) 'absmax))
+         (o-mix (must-ok! "w8a16 mixed-range"
+                          (q/matmul-w8a16-ref (f64-vec-from-list (list 1.0e308 2.2250738585072014e-308)) qw-mix nil 1)))
+         (_ (chk! "w8a16 mixed-range > 0" (f64> (f64-vec-ref o-mix 0) 0.0)))
+         ;; R5-M2: cancelling huge activations stay exact 0.0 (never Inf-Inf NaN!).
+         (qw-c2 (q/make-quantweightpc 1 2 (i64-vec-from-list '(2 2))
+                                      (f64-vec-from-list (list 1.0)) 'absmax))
+         (o-c2 (must-ok! "w8a16 huge cancel 2"
+                         (q/matmul-w8a16-ref (f64-vec-from-list (list 1.0e308 -1.0e308)) qw-c2 nil 1)))
+         (_ (chk! "w8a16 huge cancel 2 == 0.0" (f64= (f64-vec-ref o-c2 0) 0.0)))
+         (qw-c4 (q/make-quantweightpc 1 4 (i64-vec-from-list '(2 2 2 2))
+                                      (f64-vec-from-list (list 0.5)) 'absmax))
+         (o-c4 (must-ok! "w8a16 huge cancel 4"
+                         (q/matmul-w8a16-ref (f64-vec-from-list (list 1.0e308 1.0e308 -1.0e308 -1.0e308)) qw-c4 nil 1)))
+         (_ (chk! "w8a16 huge cancel 4 == 0.0" (f64= (f64-vec-ref o-c4 0) 0.0)))
+         ;; R6-M1: huge cancellation beside small residual preserves 2^-100 exactly.
+         (qw-res (q/make-quantweightpc 1 3 (i64-vec-from-list '(1 1 1))
+                                       (f64-vec-from-list (list 1.0)) 'absmax))
+         (o-res (must-ok! "w8a16 huge cancel + residual"
+                          (q/matmul-w8a16-ref (f64-vec-from-list (list 8.98846567431158e307 -8.98846567431158e307 7.888609052210118e-31))
+                                              qw-res nil 1)))
+         (_ (chk-close! "w8a16 huge cancel + residual == 2^-100"
+                        (f64-vec-ref o-res 0) 7.888609052210118e-31 1.0e-42))
+         ;; R3-M5: W8A8 cancelling scales 2^1022 * 2^-1022 with dot=4 stays exact 4.0.
+         (qa-big (q/make-quantact 1 1 (i64-vec-from-list '(2))
+                                  (f64-vec-from-list (list 4.4942328371557898e307)) t))
+         (qw-inv (q/make-quantweightpc 1 1 (i64-vec-from-list '(2))
+                                       (f64-vec-from-list (list 2.2250738585072014e-308)) 'absmax))
+         (o-can (must-ok! "w8a8 cancelling scales" (q/matmul-w8a8-ref qa-big qw-inv nil)))
+         (_ (chk-close! "w8a8 cancelling scales == 4.0" (f64-vec-ref o-can 0) 4.0 1.0e-12)))
+    t))
+
+;; Pure --caps none entrypoint returning M15_QUANT_PTQ_OK when all tests pass.
+(def main () -> str
+  (test-round-even-and-clamp!)
+  (test-weight-absmax!)
+  (test-weight-mse!)
+  (test-act-dynamic-vs-static!)
+  (test-matmuls-e2e!)
+  (test-metrics-and-packing!)
+  (test-error-paths!)
+  (test-extreme-range-regressions!)
+  "M15_QUANT_PTQ_OK")
