@@ -486,7 +486,10 @@
 
   ;; Replay fixtures through the shipped archive libampk.a built by make ml-mobile-runtime.
   (def run-archive ((suite str) (hosted (list str)) (fix str) (want (list str)) (dir str)) -> i64 (!io !fs-ro !exec)
-    (let ((mk (sh/which "make")) (cc (sh/which (car (s/split-ws (or (sh/getenv "CC") "cc"))))) (cl (or (sh/sys-which "clang") (sh/sys-which "gcc"))))
+    (let* ((mk (sh/which "make"))
+           (cc-env (s/trim (or (sh/getenv "CC") "")))
+           (cc (sh/which (car (s/split-ws (if (fx> (len cc-env) 0) cc-env "cc")))))
+           (cl (or (sh/sys-which "clang") (sh/sys-which "gcc"))))
       (if (or (null mk) (null cc) (null cl))
         (tc/skip (cat suite " checkers through libampk.a: make or a C compiler not found"))
         (let* ((lib-dir (cat dir "/archive")) (b (sh/exec-cmd (list mk "-s" (cat "MLM_BUILD=" lib-dir) "ml-mobile-runtime") ""))
@@ -517,18 +520,23 @@
                         (tc/mutant-outcome what (sh/exec-cmd (list bin fix expected) "")))))))
         (c-mut-loop suite cc file other hosted src (cdr ms) (fx+ i 1) fix expected dir (fx+ acc bad)))))
 
-  ;; Run header mutations of hdr (e.g. ext/ml_mobile/ampk_internal.h) by staging both validator units alongside
-  ;; the mutated header in a scratch directory so quoted #include resolves to the mutated copy first on every compiler.
-  (def run-hdr-mutations ((suite str) (cc str) (hdr str) (hosted (list str)) (ms (list (pair str str)))
-                          (fix str) (expected str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+  ;; Run header mutations of hdr against target-c alone: companion other-c is compiled once from ext/ml_mobile/
+  ;; with the unmutated header, while target-c is staged alongside the mutated header in a scratch directory so
+  ;; only target-c sees the mutation (preventing another validator from catching the mutant first).
+  (def run-hdr-mutations ((suite str) (cc str) (hdr str) (target-c str) (other-c str) (hosted (list str))
+                          (ms (list (pair str str))) (fix str) (expected str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((mdir (cat dir "/hdr-mut")) (_ (sh/mkdir-p mdir))
-           (vcopy (cat mdir "/ampk_validate.c")) (pcopy (cat mdir "/ampk_plan.c")))
-      (write-file vcopy (read-file "ext/ml_mobile/ampk_validate.c"))
-      (write-file pcopy (read-file "ext/ml_mobile/ampk_plan.c"))
-      (hdr-mut-loop suite cc hdr mdir vcopy pcopy hosted (read-file hdr) ms 0 fix expected 0)))
+           (tcopy (cat mdir (cat "/" (sh/basename target-c))))
+           (other-obj (cat mdir "/other.o"))
+           (oc (sh/exec-cmd (list cc "-std=c11" "-O0" "-w" "-Iext/ml_mobile" "-c" other-c "-o" other-obj) "")))
+      (if (not (fx= (at oc 0) 0))
+        (progn (print-err (cat "[FAIL] " (cat suite (cat " header-mutation companion build: " (at oc 2))))) 1)
+        (progn
+          (write-file tcopy (read-file target-c))
+          (hdr-mut-loop suite cc hdr mdir tcopy other-obj hosted (read-file hdr) ms 0 fix expected 0)))))
 
   ;; Loop over header mutations.
-  (def- hdr-mut-loop ((suite str) (cc str) (hdr str) (mdir str) (vcopy str) (pcopy str) (hosted (list str)) (src str)
+  (def- hdr-mut-loop ((suite str) (cc str) (hdr str) (mdir str) (tcopy str) (other-obj str) (hosted (list str)) (src str)
                       (ms (list (pair str str))) (i i64) (fix str) (expected str) (acc i64)) -> i64 (!io !fs !exec)
     (if (null ms)
       acc
@@ -537,8 +545,8 @@
              (bad (if (null m)
                     (progn (print-err (cat "[FAIL] " (cat what " does not apply: the text must occur exactly once"))) 1)
                     (let* ((mhdr (cat mdir (cat "/" (sh/basename hdr)))) (bin (cat mdir "/mutant")) (_ (write-file mhdr m))
-                           (c (sh/exec-cmd (cons cc (append (list "-std=c11" "-O0" "-w" (cat "-I" mdir) "-Iext/ml_mobile" vcopy pcopy) (append hosted (list "-o" bin)))) "")))
+                           (c (sh/exec-cmd (cons cc (append (list "-std=c11" "-O0" "-w" (cat "-I" mdir) "-Iext/ml_mobile" tcopy other-obj) (append hosted (list "-o" bin)))) "")))
                       (if (not (fx= (at c 0) 0))
                         (progn (print-err (cat "[FAIL] " (cat what (cat " does not build: " (at c 2))))) 1)
                         (tc/mutant-outcome what (sh/exec-cmd (list bin fix expected) "")))))))
-        (hdr-mut-loop suite cc hdr mdir vcopy pcopy hosted src (cdr ms) (fx+ i 1) fix expected (fx+ acc bad))))))
+        (hdr-mut-loop suite cc hdr mdir tcopy other-obj hosted src (cdr ms) (fx+ i 1) fix expected (fx+ acc bad))))))

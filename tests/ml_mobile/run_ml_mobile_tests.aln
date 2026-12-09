@@ -39,7 +39,7 @@
            (list "plan packer:") (list "plan packer encoders")
            (list "plan checkers clang" "plan checkers agree clang-o2") (list "plan checkers gcc" "plan checkers agree gcc-o2") (list "trapping ubsan")
            (list "asan+ubsan") (list "aarch64") (list "wasm32 build") (list "wasm32 under node") (list "wasm32 under bun")
-           (list "through libampk.a") (list "plan mutants") (list "mutation self-check") (list "plan:")))
+           (list "through libampk.a") (list "plan mutants:" "plan mutants replay:") (list "mutation self-check") (list "plan:")))
     (t (list (list "no such suite")))))
 
 ;; The lowercased [PASS...] and [SKIP] lines of a suite's output.
