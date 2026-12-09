@@ -19,6 +19,7 @@
 (import compress_xxh :as xx)
 (import ml_mobile.ampk_defs :as ad)
 (import ml_mobile.ampk_format :as af)
+(import ml_mobile.ampk_check :as ac)
 (import mlm_test_common :as tc)
 (import mlm_fixture_lib :as fx)
 
@@ -52,9 +53,14 @@
         (cons "AMPK_DIM_MAX" 2147483647) (cons "AMPK_ROLE_COUNT_MAX" 32) (cons "AMPK_BUFFER_COUNT_MAX" 1024)
         (cons "AMPK_PROGRAM_COUNT_MAX" 8) (cons "AMPK_OP_COUNT_MAX" 65536) (cons "AMPK_VIEW_COUNT_MAX" 65536)))
 
-;; Every shared container constant and rule id must match ext/ml_mobile/ampk_format.h; returns failures.
+;; Every shared container constant and rule id must match ext/ml_mobile/ampk_format.h, and the public
+;; ml_mobile.ampk_check/Verdict struct must support nominal pattern matching and u64-at; returns failures.
 (def- check-constants () -> i64 (!io !fs-ro)
-  (tc/check-header-constants "format" (read-file "ext/ml_mobile/ampk_format.h") (shared-constants) (fx/format-rule-ids)))
+  (let* ((v (ac/make-verdict 2 5 16))
+         (pat-ok (match v ((ac/Verdict st ck w) (and (fx= st 2) (fx= ck 5) (fx= w 16))) (_ nil)))
+         (u-ok (fx= (ac/u64-at (af/le64 123456789) 0) 123456789))
+         (api-bad (if (and pat-ok u-ok) 0 (progn (print-err "[FAIL] format constants: ml_mobile.ampk_check Verdict pattern or u64-at broke") 1))))
+    (fx+ api-bad (tc/check-header-constants "format" (read-file "ext/ml_mobile/ampk_format.h") (shared-constants) (fx/format-rule-ids)))))
 
 ;;; ---- Targeted container fixtures ----
 

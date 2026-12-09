@@ -282,45 +282,40 @@
      (cons (car xs) (mlm-tree-paths (cdr xs))))
     (t (mlm-tree-paths (cdr xs)))))
 
-;; True when byte c is ASCII whitespace (space, tab, LF, CR).
-(def- mlm-ws-p ((c i64)) -> bool (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
-
-;; First non-whitespace byte index at or after i.
-(def- mlm-skip-ws ((text str) (i i64) (n i64)) -> i64
-  (if (and (fx< i n) (mlm-ws-p (byte text i))) (mlm-skip-ws text (fx+ i 1) n) i))
-
-;; Index of the first whitespace or closing paren at or after i.
-(def- mlm-mod-end ((text str) (i i64) (n i64)) -> i64
-  (if (fx>= i n)
-    n
-    (let ((c (byte text i)))
-      (if (or (mlm-ws-p c) (fx= c 41)) i (mlm-mod-end text (fx+ i 1) n)))))
+;; Strip a leading #! shebang line before passing an Alien script to try-parse-lisp.
+(def- mlm-strip-shebang ((raw str)) -> str
+  (if (s/starts-with raw "#!")
+    (let ((nl (string-find raw "\n" 0))) (if (fx< nl 0) "" (sub raw (fx+ nl 1) (len raw))))
+    raw))
 
 ;; Replace every "." in a dotted module name with "/" for its file path.
 (def- mlm-dots-to-slashes ((name str)) -> str
   (string-join (s/split-char name ".") "/"))
 
-;; Scan comment-stripped code outside strings, |...| symbols and bare atoms for `(import <name> ...)` module names.
-(def- mlm-import-names-scan ((code str) (i i64) (n i64) (acc (list str))) -> (list str)
-  (cond
-    ((fx>= i n) acc)
-    ((fx= (byte code i) 34)
-     (let ((e (mlm-str-end code (fx+ i 1) n))) (if (fx< e 0) acc (mlm-import-names-scan code (fx+ e 1) n acc))))
-    ((fx= (byte code i) 124)
-     (let ((e (mlm-bar-end code (fx+ i 1) n))) (if (fx< e 0) acc (mlm-import-names-scan code (fx+ e 1) n acc))))
-    ((mlm-atom-start-p code i) (mlm-import-names-scan code (mlm-atom-end code (fx+ i 1) n) n acc))
-    ((and (fx<= (fx+ i 8) n) (equal (sub code i (fx+ i 7)) "(import") (mlm-ws-p (byte code (fx+ i 7))))
-     (let* ((start (mlm-skip-ws code (fx+ i 7) n))
-            (end (mlm-mod-end code start n)))
-       (if (fx> end start)
-         (mlm-import-names-scan code end n (cons (sub code start end) acc))
-         (mlm-import-names-scan code (fx+ i 1) n acc))))
-    (t (mlm-import-names-scan code (fx+ i 1) n acc))))
+;; Collect module names from `(import <sym> ...)` forms at top level and as direct children of `(module ...)`,
+;; matching the compiler's own import positions (never matching quoted data or expressions inside functions).
+(def- mlm-collect-import-names ((forms (list any)) (acc (list str))) -> (list str)
+  (if (null forms)
+    acc
+    (let ((f (car forms)))
+      (cond
+        ((and (pairp f) (eq (car f) 'import) (pairp (cdr f)) (symbolp (car (cdr f))))
+         (mlm-collect-import-names (cdr forms) (cons (str (car (cdr f))) acc)))
+        ((and (pairp f) (eq (car f) 'module) (pairp (cdr f)))
+         (mlm-collect-import-names (cdr forms) (mlm-collect-import-names (cdr (cdr f)) acc)))
+        (t (mlm-collect-import-names (cdr forms) acc))))))
 
-;; The lib/ml_mobile paths of `(import ml_mobile.X ...)` forms in comment-stripped code, skipping string literals,
-;; |...| symbols and bare atoms (tested directly by mlm-self-check).
-(def- mlm-imports ((code str) (pos i64) (acc (list str))) -> (list str)
-  (mlm-lib-import-paths (mlm-import-names-scan code pos (len code) nil) acc))
+;; Parse raw Alien source with try-parse-lisp and return every module name imported at declaration positions.
+(def- mlm-parsed-import-names ((raw str)) -> (list str)
+  (let ((r (try-parse-lisp (mlm-strip-shebang raw))))
+    (if (and (eq (at r 0) 'ok) (pairp (at r 1)))
+      (mlm-collect-import-names (at r 1) nil)
+      nil)))
+
+;; The lib/ml_mobile paths of `(import ml_mobile.X ...)` declaration forms in raw Alien source (tested directly by
+;; mlm-self-check).
+(def- mlm-imports ((raw str) (pos i64) (acc (list str))) -> (list str)
+  (mlm-lib-import-paths (mlm-parsed-import-names (if (fx> pos 0) (sub raw pos (len raw)) raw)) acc))
 
 ;; Keep ml_mobile.* module names as lib/ml_mobile/ paths.
 (def- mlm-lib-import-paths ((names (list str)) (acc (list str))) -> (list str)
@@ -359,15 +354,13 @@
             (full (sh/path-join root p))
             (in-tests (s/starts-with p "tests/ml_mobile/"))
             (more (if (sh/file-p full)
-                    (let* ((raw (read-file full))
-                           (code (mlm-strip raw 0 (len raw) nil nil 0)))
-                      (mlm-resolve-imports root (mlm-import-names-scan code 0 (len code) nil) in-tests nil))
+                    (mlm-resolve-imports root (mlm-parsed-import-names (read-file full)) in-tests nil)
                     nil)))
        (mlm-imports-walk root (append more (cdr queue)) (cons p seen))))))
 
-;; Every lib/ml_mobile/ and sibling tests/ml_mobile/ module transitively imported by comment-stripped script code.
-(def- mlm-transitive-imports ((root str) (code str)) -> (list str) !fs-ro
-  (mlm-imports-walk root (mlm-resolve-imports root (mlm-import-names-scan code 0 (len code) nil) t nil) nil))
+;; Every lib/ml_mobile/ and sibling tests/ml_mobile/ module transitively imported by raw script text.
+(def- mlm-transitive-imports ((root str) (raw str)) -> (list str) !fs-ro
+  (mlm-imports-walk root (mlm-resolve-imports root (mlm-parsed-import-names raw) t nil) nil))
 
 ;; C text with // and /* */ comments removed (string and character literals kept), so a commented-out include
 ;; never counts as wiring.
@@ -441,9 +434,8 @@
 ;; suite may name them), the modules it imports and the headers its tabled C files include.
 (def- mlm-suite-inputs ((root str) (script str)) -> (list str) !fs-ro
   (let* ((text (read-file (sh/path-join root script)))
-         (code (mlm-strip text 0 (len text) nil nil 0))
          (tabled (mlm-tree-paths (mlm-def-strings text "(def- suite-inputs"))))
-    (cons script (append tabled (append (mlm-transitive-imports root code) (mlm-headers root tabled nil))))))
+    (cons script (append tabled (append (mlm-transitive-imports root text) (mlm-headers root tabled nil))))))
 
 ;; The group keys of a suite-inputs table (its quoted strings that are not paths).
 (def- mlm-group-keys ((xs (list str))) -> (list str)
@@ -507,7 +499,7 @@
          (outside (mlm-without text "(def- suite-inputs"))
          (code (mlm-strip outside 0 (len outside) nil nil 0))
          (stray (mlm-tree-paths (mlm-quoted code 0 nil)))
-         (mods (mlm-transitive-imports root code)))
+         (mods (mlm-transitive-imports root text)))
     (fx+ (if (null table) (mlm-fail (cat script ": no suite-inputs table")) 0)
          (fx+ (mlm-unused-groups script code table (mlm-group-keys table))
               (fx+ (mlm-missing-list stray nil (cat script ": quotes a test path outside suite-inputs: "))
@@ -622,18 +614,18 @@
          (mid-raw "'a|b \"tests/ml_mobile/x.c\" 'b| '(#\\\"tests/ml_mobile/y.c\")")
          (mid-ok (equal (mlm-tree-paths (mlm-quoted (mlm-strip mid-raw 0 (len mid-raw) nil nil 0) 0 nil))
                         (list "tests/ml_mobile/x.c" "tests/ml_mobile/y.c")))
-         (mid-imp-raw "(list 'a|b 'c| \"x|\" \"(import ml_mobile.orphan)\" (import ml_mobile.real))")
-         (mid-imp-ok (equal (mlm-imports (mlm-strip mid-imp-raw 0 (len mid-imp-raw) nil nil 0) 0 nil)
+         (mid-imp-raw "(def- f () (list 'a|b 'c| \"x|\" \"(import ml_mobile.orphan)\" '(import ml_mobile.quoted))) (import ml_mobile.real)")
+         (mid-imp-ok (equal (mlm-imports mid-imp-raw 0 nil)
                             (list "lib/ml_mobile/real.aln")))
          (span-src ";; (def- suite-ids decoy)\n(def- suite-ids ()\n\n  (list \"a\" \"b\"))\n(def- next () \"c\")\n")
          (span-ok (equal (mlm-def-strings span-src "(def- suite-ids") (list "a" "b")))
-         (imp-src "(let ((s \"(import ml_mobile.decoy )\")) (import ml_mobile.sub.mod))")
+         (imp-src "(module m (|import| ml_mobile.sub.mod :as s) (def f () (let ((x \"(import ml_mobile.decoy )\")) '(import ml_mobile.quoted))))")
          (imp-ok (equal (mlm-imports imp-src 0 nil) (list "lib/ml_mobile/sub/mod.aln")))
-         (bar-imp-raw "'|(import ml_mobile.orphan)| '|\"| \"(import ml_mobile.decoy)\" (import ml_mobile.real)")
-         (bar-imp-ok (equal (mlm-imports (mlm-strip bar-imp-raw 0 (len bar-imp-raw) nil nil 0) 0 nil)
+         (bar-imp-raw "(def- g () (list '|(import ml_mobile.orphan)| '|\"| \"(import ml_mobile.decoy)\")) ( import ml_mobile.real)")
+         (bar-imp-ok (equal (mlm-imports bar-imp-raw 0 nil)
                             (list "lib/ml_mobile/real.aln")))
-         (sib-imp-raw "(let ((s \"(import mlm_orphan)\")) (import   mlm_helper :as h))")
-         (sib-imp-ok (equal (mlm-import-names-scan (mlm-strip sib-imp-raw 0 (len sib-imp-raw) nil nil 0) 0 (len sib-imp-raw) nil)
+         (sib-imp-raw "( IMPORT   |mlm_helper| :as h) (def f () (list \"(import mlm_orphan)\" '(import mlm_quoted :as q)))")
+         (sib-imp-ok (equal (mlm-parsed-import-names sib-imp-raw)
                             (list "mlm_helper")))
          (inc-src "const char *s = \"#include \\\"fake.h\\\"\";\n#  include   \"real.h\"\n")
          (inc-ok (equal (mlm-includes-lines (s/split-lines (mlm-strip-c inc-src 0 (len inc-src) 0 nil 0)) nil)
