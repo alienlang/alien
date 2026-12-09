@@ -18,7 +18,6 @@
   (import dw.schema :as s)
   (import dw.column :as c)
   (import dw.aql :as aql)
-  (import dw.aql_exec_vec :as av)
   (import dw.exec_window :as ew)
   (import dw.sql_render :as sr)
 
