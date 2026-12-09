@@ -451,18 +451,26 @@
       (if (fx= (at r 0) 77) (check-rc77-loop exe (cdr cases) (fx+ idx 1))
         (cat "case " (str idx) " " (str (car cases)) ": rc=" (str (at r 0)) " err=" (s/trim (at r 2)))))))
 
-;; Verify EXIT_NO_KVM (77) propagation when /dev/kvm is missing, and rc=1 under KMD_REQUIRE_KVM=1 in bench mode.
-(def- check-no-kvm-77 ((work str)) -> sym (!fs-ro !exec !io)
+;; Verify EXIT_NO_KVM (77) propagation for missing, /dev/null, directory, and FIFO KVM devices, plus rc=1 under KMD_REQUIRE_KVM=1.
+(def- check-no-kvm-77 ((work str)) -> (list sym) (!fs-ro !fs !exec !io)
   (let* ((exe (cat work "/kvm_md_bench"))
-         (cases (list
-                  (list "--kvm-dev" "/nonexistent/w18-no-kvm" "witness")
-                  (list "--kvm-dev" "/nonexistent/w18-no-kvm" "probe")
-                  (list "--kvm-dev" "/nonexistent/w18-no-kvm" "verify")
-                  (list "--kvm-dev" "/nonexistent/w18-no-kvm" "--io-case" "0" "io_test")
-                  (list "--kvm-dev" "/dev/null" "witness")
-                  (list "--kvm-dev" "/nonexistent/w18-no-kvm" (cat work "/aos.elf")
-                        (cat work "/offsets.txt") "1" "1000" "0" "1")))
+         (kfifo (cat work "/no-kvm-fifo"))
+         (mk (sh/which "mkfifo"))
+         (_ (if (sys-lstat kfifo) (sys-unlink kfifo)))
+         (made (and mk (fx= (at (sh/exec-timeout 10 nil (list mk kfifo) "") 0) 0)))
+         (cases (append
+                  (list
+                    (list "--kvm-dev" "/nonexistent/w18-no-kvm" "witness")
+                    (list "--kvm-dev" "/nonexistent/w18-no-kvm" "probe")
+                    (list "--kvm-dev" "/nonexistent/w18-no-kvm" "verify")
+                    (list "--kvm-dev" "/nonexistent/w18-no-kvm" "--io-case" "0" "io_test")
+                    (list "--kvm-dev" "/dev/null" "witness")
+                    (list "--kvm-dev" work "witness")
+                    (list "--kvm-dev" "/nonexistent/w18-no-kvm" (cat work "/aos.elf")
+                          (cat work "/offsets.txt") "1" "1000" "0" "1"))
+                  (if made (list (list "--kvm-dev" kfifo "witness")) nil)))
          (why (check-rc77-loop exe cases 0))
+         (_ (if made (sys-unlink kfifo)))
          (req-r (if (fx= (len why) 0)
                   (sh/exec-in-dir work (list (cons "KMD_REQUIRE_KVM" "1"))
                     (list exe "--kvm-dev" "/nonexistent/w18-no-kvm" (cat work "/aos.elf")
@@ -472,13 +480,16 @@
                     (cat "KMD_REQUIRE_KVM=1 expected rc=1, got rc=" (str (at req-r 0)) " " (s/trim (at req-r 2)))
                     ""))
          (ok (and (fx= (len why) 0) (fx= (len req-why) 0))))
-    (report ok
-      "kvm_md_bench EXIT_NO_KVM (77) + KMD_REQUIRE_KVM=1 (rc=1) propagation"
-      (cond
-        (ok
-         (cat (str (length cases)) "/" (str (length cases)) " unavailable-KVM calls exit 77 + KMD_REQUIRE_KVM=1 exits 1"))
-        ((fx> (len why) 0) why)
-        (t req-why)))))
+    (append
+      (if made nil (list (skip "kvm_md_bench FIFO --kvm-dev EXIT_NO_KVM(77)" "mkfifo not found")))
+      (list (report ok
+              "kvm_md_bench EXIT_NO_KVM (77) + KMD_REQUIRE_KVM=1 (rc=1) propagation (missing, /dev/null, dir, FIFO)"
+              (cond
+                (ok
+                 (cat (str (length cases)) "/" (str (length cases))
+                      " unavailable-KVM calls exit 77 + KMD_REQUIRE_KVM=1 exits 1"))
+                ((fx> (len why) 0) why)
+                (t req-why)))))))
 
 ;; Tail-recursive runner for live io_test cases 0..3.
 (def- run-io-cases ((exe str) (cases (list pair))) -> str (!fs-ro !exec)
@@ -566,8 +577,8 @@
                            (check-stale-cleanup work)
                            (check-policy-unit work))
                      (check-malformed-elfs work)
-                     (list (check-cli-args work)
-                           (check-no-kvm-77 work))))
+                     (list (check-cli-args work))
+                     (check-no-kvm-77 work)))
              (kvm (if (kvm-available-p)
                     (append (list (check-live-io-policy work))
                             (check-live-witnesses work)

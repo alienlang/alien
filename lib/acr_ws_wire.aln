@@ -13,24 +13,8 @@
     ws-valid-opcode-p ws-valid-close-code-p ws-fast-plen)
 
   ;; ---------------------------------------------------------------------------
-  ;; 1. Pure-Alien SHA-1 (RFC 3174)
+  ;; 1. Big-Endian Wire Helpers & RFC 6455 Handshake SHA-1 (Legacy Compatibility)
   ;; ---------------------------------------------------------------------------
-
-  ;; Mask a fixnum to unsigned 32 bits.
-  (def- u32 ((x i64)) -> i64
-    (fxand x 4294967295))
-
-  ;; Add two 32-bit words modulo 2^32.
-  (def- u32+ ((a i64) (b i64)) -> i64
-    (fxand (fx+ a b) 4294967295))
-
-  ;; Overflow-safe 32-bit left rotation by n (1 <= n <= 31) within 61-bit signed fixnums.
-  (def- u32-rotl ((v i64) (n i64)) -> i64
-    (let* ((v32 (fxand v 4294967295))
-           (rshift (fx- 32 n))
-           (lo-mask (fx- (fxshl 1 rshift) 1)))
-      (fxor (fxshl (fxand v32 lo-mask) n)
-            (fxshr v32 rshift))))
 
   ;; Encode an unsigned 32-bit word as 4 big-endian bytes.
   (def- bytes-u32-be ((v i64)) -> str
@@ -54,78 +38,9 @@
     (fxor (fxshl (u16-be-at s i) 16)
           (u16-be-at s (fx+ i 2))))
 
-  ;; Build n zero bytes tail-recursively.
-  (def- zero-bytes-loop ((n i64) (acc (list str))) -> str
-    (cond
-      ((fx<= n 0) (bytes-concat acc))
-      ((fx>= n 8) (zero-bytes-loop (fx- n 8) (cons (bytes-u64 0) acc)))
-      (t (zero-bytes-loop 0 (cons (sub (bytes-u64 0) 0 n) acc)))))
-
-  ;; Return a string of n zero bytes.
-  (def- zero-bytes ((n i64)) -> str
-    (zero-bytes-loop n nil))
-
-  ;; Pad message according to RFC 3174 Section 4 (0x80, zero pad to 56 mod 64, 64-bit BE bit length).
-  (def- sha1-pad ((msg str)) -> str
-    (let* ((ml (len msg))
-           (ml-bits (* ml 8))
-           (rem (fxmod (fx+ ml 1) 64))
-           (zeros-needed (if (fx<= rem 56) (fx- 56 rem) (fx- 120 rem)))
-           (hi-bits (int (/ ml-bits 4294967296)))
-           (lo-bits (int (mod ml-bits 4294967296))))
-      (cat msg (bytes-byte 128) (zero-bytes zeros-needed)
-           (bytes-u32-be hi-bits) (bytes-u32-be lo-bits))))
-
-  ;; Fill the 80-word SHA-1 message schedule in-place on a uniquely owned 80-limb !i64-vec.
-  (def- sha1-schedule ((msg str) (off i64) (t-idx i64) (w (!i64-vec 80))) -> (i64-vec 80)
-    (if (fx>= t-idx 80)
-      w
-      (let* ((word (if (fx< t-idx 16)
-                     (u32-be-at msg (fx+ off (fx* t-idx 4)))
-                     (u32-rotl
-                       (fxxor (fxxor (i64-vec-ref w (fx- t-idx 3))
-                                     (i64-vec-ref w (fx- t-idx 8)))
-                              (fxxor (i64-vec-ref w (fx- t-idx 14))
-                                     (i64-vec-ref w (fx- t-idx 16))))
-                       1)))
-             ((w1 (!i64-vec 80)) (i64-vec-set w t-idx word)))
-        (sha1-schedule msg off (fx+ t-idx 1) w1))))
-
-  ;; Run the 80 SHA-1 compression rounds on one 64-byte block and return updated (tuple h0..h4).
-  (def- sha1-rounds ((w (i64-vec 80)) (t-idx i64)
-                     (a i64) (b i64) (c i64) (d i64) (e i64)
-                     (h0 i64) (h1 i64) (h2 i64) (h3 i64) (h4 i64)) -> (tuple i64 i64 i64 i64 i64)
-    (if (fx>= t-idx 80)
-      (vec (u32+ h0 a) (u32+ h1 b) (u32+ h2 c) (u32+ h3 d) (u32+ h4 e))
-      (let* ((nb (fxxor b 4294967295))
-             (f (cond
-                  ((fx< t-idx 20) (fxor (fxand b c) (fxand nb d)))
-                  ((fx< t-idx 40) (fxxor (fxxor b c) d))
-                  ((fx< t-idx 60) (fxor (fxor (fxand b c) (fxand b d)) (fxand c d)))
-                  (t (fxxor (fxxor b c) d))))
-             (k (cond
-                  ((fx< t-idx 20) 1518500249)
-                  ((fx< t-idx 40) 1859775393)
-                  ((fx< t-idx 60) 2400959708)
-                  (t 3395469782)))
-             (temp (u32+ (u32+ (u32+ (u32-rotl a 5) f) (u32+ e k)) (i64-vec-ref w t-idx))))
-        (sha1-rounds w (fx+ t-idx 1) temp a (u32-rotl b 30) c d h0 h1 h2 h3 h4))))
-
-  ;; Process all 64-byte blocks of padded message and emit the 20-byte big-endian digest.
-  (def- sha1-blocks ((padded str) (off i64) (n i64)
-                     (h0 i64) (h1 i64) (h2 i64) (h3 i64) (h4 i64)) -> str
-    (if (fx>= off n)
-      (cat (bytes-u32-be h0) (bytes-u32-be h1) (bytes-u32-be h2) (bytes-u32-be h3) (bytes-u32-be h4))
-      (let* ((w (sha1-schedule padded off 0 (i64-vec-make 80 0)))
-             (nh (sha1-rounds w 0 h0 h1 h2 h3 h4 h0 h1 h2 h3 h4)))
-        (sha1-blocks padded (fx+ off 64) n
-          (at nh 0) (at nh 1) (at nh 2) (at nh 3) (at nh 4)))))
-
-  ;; Compute the raw 20-byte SHA-1 digest of msg (RFC 3174).
+  ;; Compute the raw 20-byte SHA-1 digest of msg for RFC 6455 Sec-WebSocket-Accept.
   (def acr-ws-sha1 ((msg str)) -> str
-    (let ((padded (sha1-pad msg)))
-      (sha1-blocks padded 0 (len padded)
-        1732584193 4023233417 2562383102 271733878 3285377520)))
+    (bytes-sha1 msg))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Pure-Alien Base64 (RFC 4648) & RFC 6455 Accept Key

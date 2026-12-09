@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 158 fns, 16 structs | 57 effectful]
-# effects: spawn=8
+# [Alien pure view (python) | 161 fns, 16 structs | 59 effectful]
+# effects: spawn=9
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -46,7 +46,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_h3
 
-# export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-parse-response-with, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, h3-scan-data-bytes, h3-qpack-enc-check, acr-h3-start, acr-h3-start-opts, acr-h3-start-qpack, acr-h3-port, acr-h3-stop, acr-h3-stop-deadline, acr-h3-connect, acr-h3-connect-qpack, acr-h3-qpack-stats, acr-h3-client-with-authority, acr-h3-request, acr-h3-request-cap, acr-h3-request-cap-result, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
+# export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-parse-response-with, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, h3-scan-data-bytes, h3-qpack-enc-check, h3-qpack-parse-probe, acr-h3-start, acr-h3-start-opts, acr-h3-start-qpack, acr-h3-port, acr-h3-stop, acr-h3-stop-deadline, acr-h3-connect, acr-h3-connect-qpack, acr-h3-qpack-stats, acr-h3-client-with-authority, acr-h3-request, acr-h3-request-cap, acr-h3-request-cap-result, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
 
 import acr_net as net
 
@@ -973,14 +973,24 @@ def acr_h3__message_status(fs: list[tuple[str, str]], response: bool) -> int:
         else:
             return 1
 
+# Static QPACK field-section decoder adapter returning (fields . timed-out).
+# local
+def acr_h3__decode_static(blk: str) -> tuple[list[tuple[str, str]] | None, bool]:
+    return cons(acr_h3__qpack_decode_field_section(blk), None)
+
 # Assemble DATA in an affine, growing buffer, with no per-frame slices or retained list cells.
-# Status -1 still checks frame envelopes, but stops collecting payloads after a message error.
+# Negative status (-1 malformed, -2 QPACK timeout) still checks frame envelopes but stops collecting payloads.
 # local
 # !caps: !e
 # !unique: body: !strbuf
-def acr_h3__message_loop(wire: str, off: int, left: int, interim: int, response: bool, decode: Callable[[str], list[tuple[str, str]] | None], fs: list[tuple[str, str]], st: int, body: Strbuf, trailers: bool) -> AcrH3__H3Parsed:
+def acr_h3__message_loop(wire: str, off: int, left: int, interim: int, response: bool, decode: Callable[[str], tuple[list[tuple[str, str]] | None, bool]], fs: list[tuple[str, str]], st: int, body: Strbuf, trailers: bool) -> AcrH3__H3Parsed:
     if al_num_eq(off, al_len(wire)):
-        return acr_h3__make_h3parsed(0, fs, st, ("" if (st < 0) else strbuf_to_str(body)))
+        return acr_h3__make_h3parsed(
+            (-1 if al_num_eq(st, -2) else 0),
+            fs,
+            st,
+            ("" if (st < 0) else strbuf_to_str(body))
+        )
     else:
         size = al_len(wire)
         type_ok = qw.vlq_ok(wire, off, size)
@@ -997,7 +1007,7 @@ def acr_h3__message_loop(wire: str, off: int, left: int, interim: int, response:
         elif (rem < 0):
             return acr_h3__make_h3parsed(0, None, -1, "")
         elif (st < 0):
-            return acr_h3__message_loop(wire, end, rem, interim, response, decode, None, -1, body, None)
+            return acr_h3__message_loop(wire, end, rem, interim, response, decode, None, st, body, None)
         elif al_num_eq(ft, 0):
             if ((fs is None) or al_truthy(trailers)):
                 return acr_h3__message_loop(wire, end, rem, interim, response, decode, None, -1, body, None)
@@ -1007,15 +1017,21 @@ def acr_h3__message_loop(wire: str, off: int, left: int, interim: int, response:
                 return acr_h3__message_loop(wire, end, rem, interim, response, decode, fs, st, strbuf_push_slice_bang(body, wire, p, end), None)
         elif al_num_eq(ft, 1):
             if (fs is None):
-                fields = decode(al_sub(wire, p, end))
-                status = acr_h3__message_status(fields, response)
+                dec = decode(al_sub(wire, p, end))
+                fields = head(dec)
+                status = (-2 if al_truthy(tail(dec)) else acr_h3__message_status(fields, response))
                 if (al_num_eq(status, 1) and (interim >= acr_h3__interim_limit())):
                     return acr_h3__make_h3parsed(0, None, -1, "")
                 else:
                     return acr_h3__message_loop(wire, end, rem, (al_wrap((interim + 1)) if al_num_eq(status, 1) else interim), response, decode, (None if ((status < 0) or al_num_eq(status, 1)) else fields), status, body, None)
-            elif ((not al_truthy(trailers)) and
-                al_truthy(acr_h3__trailers_fields_ok(decode(al_sub(wire, p, end))))):
-                return acr_h3__message_loop(wire, end, rem, interim, response, decode, fs, st, body, True)
+            elif (not al_truthy(trailers)):
+                dec = decode(al_sub(wire, p, end))
+                if al_truthy(tail(dec)):
+                    return acr_h3__message_loop(wire, end, rem, interim, response, decode, None, -2, body, None)
+                elif al_truthy(acr_h3__trailers_fields_ok(head(dec))):
+                    return acr_h3__message_loop(wire, end, rem, interim, response, decode, fs, st, body, True)
+                else:
+                    return acr_h3__message_loop(wire, end, rem, interim, response, decode, None, -1, body, None)
             else:
                 return acr_h3__message_loop(wire, end, rem, interim, response, decode, None, -1, body, None)
         else:
@@ -1053,16 +1069,16 @@ def acr_h3__parsed_response(p: AcrH3__H3Parsed, head_2: bool) -> AcrH3__H3Respon
 
 # Parse a complete request with static QPACK, or nil on malformed or excessive framing.
 def acr_h3__h3_parse_request(wire: str) -> AcrH3__H3Request | None:
-    return acr_h3__parsed_request(acr_h3__message_loop(wire, 0, acr_h3__ignorable_frame_limit(), 0, None, acr_h3__qpack_decode_field_section, None, 0, strbuf_new(0), None))
+    return acr_h3__parsed_request(acr_h3__message_loop(wire, 0, acr_h3__ignorable_frame_limit(), 0, None, acr_h3__decode_static, None, 0, strbuf_new(0), None))
 
 # Parse a complete response with static QPACK, skipping valid interim responses.
 def acr_h3__h3_parse_response(wire: str, head_2: bool) -> AcrH3__H3Response | None:
-    return acr_h3__parsed_response(acr_h3__message_loop(wire, 0, acr_h3__ignorable_frame_limit(), 0, True, acr_h3__qpack_decode_field_section, None, 0, strbuf_new(0), None), head_2)
+    return acr_h3__parsed_response(acr_h3__message_loop(wire, 0, acr_h3__ignorable_frame_limit(), 0, True, acr_h3__decode_static, None, 0, strbuf_new(0), None), head_2)
 
 # Parse a complete response with a caller-provided QPACK decoder for both headers and trailers.
 # !caps: !e
 def acr_h3__h3_parse_response_with(wire: str, head_2: bool, decode: Callable[[str], list[tuple[str, str]] | None]) -> AcrH3__H3Response | None:
-    return acr_h3__parsed_response(acr_h3__message_loop(wire, 0, acr_h3__ignorable_frame_limit(), 0, True, decode, None, 0, strbuf_new(0), None), head_2)
+    return acr_h3__parsed_response(acr_h3__message_loop(wire, 0, acr_h3__ignorable_frame_limit(), 0, True, (lambda blk: cons(decode(blk), None)), None, 0, strbuf_new(0), None), head_2)
 
 # Drop pseudo-headers, content-length and connection-specific fields from application headers so
 # the library-generated message stays well formed.
@@ -1861,21 +1877,28 @@ def acr_h3__qpack_rpc_enc(owner: Pid[AcrH3__H3Ctl], sid: int, fields: list[tuple
     else:
         return blk
 
-# RPC helper: decode HEADERS block via owner's QPACK decoder table, canceling blocked slot on timeout.
+# RPC helper: decode HEADERS block via owner's QPACK decoder table, canceling blocked slot on timeout. Returns
+# (fields . timed-out); waits at most 5 s and uses ceiling ms up to dl (absolute sys-time-ns, 0 for none) so a
+# sub-millisecond remaining window never truncates to 0 and deadline aborts are always classified as 'timeout.
 # local
 # !caps: (!io !actors)
-def acr_h3__qpack_rpc_dec(owner: Pid[AcrH3__H3Ctl], sid: int, blk: str) -> list[tuple[str, str]] | None:
+def acr_h3__qpack_rpc_dec(owner: Pid[AcrH3__H3Ctl], sid: int, blk: str, dl: int) -> tuple[list[tuple[str, str]] | None, bool]:
     tag = sys_time_ns()
-    send(owner, AcrH3__H3QpackDecReq(self(), tag, sid, blk))
-    __xar_msg = recv_timeout(5000)  # recv-match
-    if __xar_msg is None:
-        send(owner, AcrH3__H3QpackCancel(sid))
-        return None
+    rem_ns = (5000000000 if (dl <= 0) else al_wrap((dl - tag)))
+    wait = (0 if (rem_ns <= 0) else (5000 if (rem_ns >= 5000000000) else al_wrap((al_wrap((rem_ns + 999999)) // 1000000))))
+    if (wait <= 0):
+        return cons(None, True)
     else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case AcrH3__H3DecReply(tg, fs, _) if al_num_eq(tg, tag):
-                return fs
+        send(owner, AcrH3__H3QpackDecReq(self(), tag, sid, blk))
+        __xar_msg = recv_timeout(wait)  # recv-match
+        if __xar_msg is None:
+            send(owner, AcrH3__H3QpackCancel(sid))
+            return cons(None, True)
+        else:
+            __xar_m = __xar_msg[1]
+            match __xar_m:
+                case AcrH3__H3DecReply(tg, fs, _) if al_num_eq(tg, tag):
+                    return cons(fs, None)
 
 # Largest request (frames as received) one stream may buffer before it is refused (16 MiB).
 # local
@@ -1967,15 +1990,72 @@ def acr_h3__drain_until(c: q.Quicconn, sid: int, deadline: int) -> str:
         else:
             return acr_h3__drain_until(c, sid, deadline)
 
-# Parse a stream with optional dynamic QPACK, using the same bounded frame walk in both modes.
+# Parse a stream with optional dynamic QPACK, using the same bounded frame walk in both modes. Dynamic decodes
+# (each interim response, the final response and its trailers) share the deadline dl (absolute sys-time-ns, 0 for none).
 # local
 # !caps: (!io !actors)
-def acr_h3__parse_message_opt(wire: str, sid: int, owner: Pid[AcrH3__H3Ctl], response: bool, qpack_on: bool) -> AcrH3__H3Parsed:
-    return acr_h3__message_loop(wire, 0, acr_h3__ignorable_frame_limit(), 0, response, (lambda blk: (
-        acr_h3__qpack_rpc_dec(owner, sid, blk)
-        if al_truthy(qpack_on)
-        else acr_h3__qpack_decode_field_section(blk)
-    )), None, 0, strbuf_new(0), None)
+def acr_h3__parse_message_opt(wire: str, sid: int, owner: Pid[AcrH3__H3Ctl], response: bool, qpack_on: bool, dl: int) -> AcrH3__H3Parsed:
+    if al_truthy(qpack_on):
+        return acr_h3__message_loop(wire, 0, acr_h3__ignorable_frame_limit(), 0, response, (lambda blk: acr_h3__qpack_rpc_dec(owner, sid, blk, dl)), None, 0, strbuf_new(0), None)
+    else:
+        return acr_h3__message_loop(wire, 0, acr_h3__ignorable_frame_limit(), 0, response, acr_h3__decode_static, None, 0, strbuf_new(0), None)
+
+# Stand-in QPACK owner for h3-qpack-parse-probe: answers each decode request with the static decoding after
+# delay-ms, and answers H3QpackStats with the number of decode requests it answered, then exits.
+# local
+# !caps: (!actors)
+def acr_h3__probe_owner_loop(delay_ms: int, n: int) -> bool:
+    __xar_msg = recv_timeout(30000)  # recv-match
+    if __xar_msg is None:
+        return True
+    else:
+        __xar_m = __xar_msg[1]
+        match __xar_m:
+            case AcrH3__H3QpackDecReq(r, tag, _, blk):
+                __xar_msg_2 = recv_timeout(delay_ms)  # recv-match
+                if __xar_msg_2 is None:
+                    None
+                else:
+                    pass
+                send(r, AcrH3__H3DecReply(tag, acr_h3__qpack_decode_field_section(blk), 0))
+                return acr_h3__probe_owner_loop(delay_ms, al_wrap((n + 1)))
+            case AcrH3__H3QpackStats(r, tag):
+                send(r, AcrH3__H3Pair(tag, n, 0))
+                return True
+            case AcrH3__H3QpackCancel(_):
+                return acr_h3__probe_owner_loop(delay_ms, n)
+
+# Test hook: parse a response stream through the dynamic-QPACK decode path against a stand-in owner that answers
+# every field section after delay-ms, under a deadline dl-us microseconds from now (0 for none); returns
+# (Result H3Response sym . decodes answered), matching finish-response's 'timeout vs 'invalid-response classification.
+# !caps: (!io !actors)
+def acr_h3__h3_qpack_parse_probe(wire: str, delay_ms: int, dl_us: int) -> tuple[res.Result[AcrH3__H3Response, str], int]:
+    owner: Pid[AcrH3__H3Ctl] = spawn((lambda : acr_h3__probe_owner_loop(delay_ms, 0)), None)
+    dl = (0 if (dl_us <= 0) else al_wrap((sys_time_ns() + al_wrap((dl_us * 1000)))))
+    parsed = acr_h3__parse_message_opt(wire, 0, owner, True, True, dl)
+    code = acr_h3__h3parsed_code(parsed)
+    pr = acr_h3__parsed_response(parsed, None)
+    res_2 = (res.err(sym("invalid-response")) if (code > 0) else (res.ok(pr) if (not (pr is None)) else (res.err(sym("timeout")) if (code < 0) else res.err(sym("invalid-response")))))
+    tag = sys_time_ns()
+    send(owner, AcrH3__H3QpackStats(self(), tag))
+    return cons(
+        res_2,
+        (
+            lambda __xar_msg:
+                (
+                    -1
+                    if (__xar_msg is None)
+                    else (
+                        lambda __xar_m:
+                            (
+                                (lambda tg, n: n)(__xar_m.tag, __xar_m.a)
+                                if (isinstance(__xar_m, AcrH3__H3Pair) and (lambda tg, n: al_num_eq(tg, tag))(__xar_m.tag, __xar_m.a))
+                                else None
+                            )
+                    )(__xar_msg[1])
+                )
+        )(recv_timeout(30000))
+    )
 
 # Serve one HTTP/3 request stream: consume pre-delivered bytes (or read within the connection budget),
 # release any reservation, run the handler and write the response with FIN asynchronously.
@@ -2001,7 +2081,7 @@ def acr_h3__request_actor(c: q.Quicconn, sid: int, owner: Pid[AcrH3__H3Ctl], han
     parsed = (
         acr_h3__make_h3parsed(0, None, -1, "")
         if (wire is None)
-        else acr_h3__parse_message_opt(wire, sid, owner, None, qpack_on)
+        else acr_h3__parse_message_opt(wire, sid, owner, None, qpack_on, deadline)
     )
     code = acr_h3__h3parsed_code(parsed)
     req = acr_h3__parsed_request(parsed)
@@ -2829,7 +2909,7 @@ def acr_h3__acr_h3_request_cap_result(cl: AcrH3__H3Client, method: str, path: st
         else:
             sid = head(r0)
             first = head(tail(r0))
-            return acr_h3__finish_response(cl, sid, acr_h3__read_response(c, sid, [first], al_len(first), acr_h3__scan_chunk(sc0, first, 0), tail(tail(r0)), max_bytes, deadline), al_equal(method, "HEAD"))
+            return acr_h3__finish_response(cl, sid, acr_h3__read_response(c, sid, [first], al_len(first), acr_h3__scan_chunk(sc0, first, 0), tail(tail(r0)), max_bytes, deadline), al_equal(method, "HEAD"), deadline)
     elif (acr_h3__acr_h3_goaway(cl) >= 0):
         return res.err(sym("transport"))
     else:
@@ -2840,17 +2920,18 @@ def acr_h3__acr_h3_request_cap_result(cl: AcrH3__H3Client, method: str, path: st
             hblk = acr_h3__qpack_rpc_enc(acr_h3__h3client_ctl(cl), sid, fields)
             wire = acr_h3__h3_encode_frames(cons(AcrH3__H3Headers(hblk), acr_h3__data_frames(body, 0, None)))
             _s = q.quic_stream_send_async(c, sid, wire, True)
-            return acr_h3__finish_response(cl, sid, acr_h3__read_response(c, sid, [""], 0, sc0, None, max_bytes, deadline), al_equal(method, "HEAD"))
+            return acr_h3__finish_response(cl, sid, acr_h3__read_response(c, sid, [""], 0, sc0, None, max_bytes, deadline), al_equal(method, "HEAD"), deadline)
 
-# Parse the response or return a stream-local error. Only framing violations close the connection.
+# Parse the response or return a stream-local error. Only framing violations close the connection. Dynamic-QPACK
+# decodes share the request deadline, and a parse cut short by it reports 'timeout.
 # local
 # !caps: (!io !actors)
-def acr_h3__finish_response(cl: AcrH3__H3Client, sid: int, rr: tuple[str, str], head_2: bool) -> res.Result[AcrH3__H3Response, str]:
+def acr_h3__finish_response(cl: AcrH3__H3Client, sid: int, rr: tuple[str, str], head_2: bool, deadline: int) -> res.Result[AcrH3__H3Response, str]:
     c = acr_h3__h3client_conn(cl)
     qon = acr_h3__h3client_qpack(cl)
     tag = rr[0]
     parsed = (
-        acr_h3__parse_message_opt(rr[1], sid, acr_h3__h3client_ctl(cl), True, qon)
+        acr_h3__parse_message_opt(rr[1], sid, acr_h3__h3client_ctl(cl), True, qon, deadline)
         if al_eq(tag, sym("ok"))
         else acr_h3__make_h3parsed(0, None, -1, "")
     )
@@ -2870,7 +2951,7 @@ def acr_h3__finish_response(cl: AcrH3__H3Client, sid: int, rr: tuple[str, str], 
             acr_h3__cancel_stream(c, sid, 268)
         else:
             None
-        return res.err((sym("invalid-response") if al_eq(tag, sym("ok")) else tag))
+        return res.err((tag if (not al_eq(tag, sym("ok"))) else (sym("timeout") if (code < 0) else sym("invalid-response"))))
 
 # Close the client: GOAWAY on the control stream, then CONNECTION_CLOSE with H3_NO_ERROR.
 # !caps: (!io !actors)

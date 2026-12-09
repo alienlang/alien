@@ -83,16 +83,13 @@ void os_note_dirty_trap(uint64_t saved_rflags) {
     }
 }
 
+extern int64_t boot_rdmsr(int64_t msr);
+extern int64_t boot_wrmsr(int64_t msr, int64_t val);
+
 static inline void cr3(uint64_t value) { __asm__ volatile("mov %0,%%cr3" :: "r"(value) : "memory"); }
 static inline void invlpg(uint64_t va) { __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory"); }
-static void wrmsr(uint32_t n, uint64_t value) {
-    __asm__ volatile("wrmsr" :: "c"(n), "a"((uint32_t)value), "d"((uint32_t)(value >> 32)) : "memory");
-}
-static uint64_t rdmsr(uint32_t n) {
-    uint32_t lo, hi;
-    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(n));
-    return ((uint64_t)hi << 32) | lo;
-}
+static void wrmsr(uint32_t n, uint64_t value) { (void)boot_wrmsr((int64_t)n, (int64_t)value); }
+static uint64_t rdmsr(uint32_t n) { return (uint64_t)boot_rdmsr((int64_t)n); }
 static unsigned id(const struct process *p) { return (unsigned)(p - proc); }
 static int alive(const struct process *p) { return p->state == READY || p->state == WAITING; }
 static size_t page_ix(uint64_t va) { return (va - USER_BASE) / PAGE; }
