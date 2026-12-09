@@ -131,8 +131,8 @@
 (def- compile-wasm ((root str) (alien-bin str)) -> str (!fs-ro !fs !exec !try)
   (let ((tmp (sh/mktemp-dir "alien-os-wasm-build")))
     (need (not (null tmp)) "mktemp-dir failed")
-    (let* ((r (sh/exec-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O2" "--lib" "--wasm-strip"
-                                 "--wasm-compact" "--wasm-min-pages" "16" "--lib-dir" (cat root "/lib")
+    (let* ((r (sh/exec-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O1" "--lib" "--wasm-strip"
+                                 "--wasm-compact" "--wasm-no-eh" "--wasm-min-pages" "16" "--lib-dir" (cat root "/lib")
                                  "--file" (cat root "/examples/alien_os/os_wasm.aln") "--out-obj" (cat tmp "/alien_os.wasm"))
                            ""))
            (bytes (if (fx= (at r 0) 0) (read-file (cat tmp "/alien_os.wasm")) "")))
