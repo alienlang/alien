@@ -2,54 +2,54 @@
 <rect x="0.5" y="0.5" width="389" height="649" rx="12" fill="#ffffff" stroke="#d1d5db"/>
 <text x="18" y="30" font-size="18" font-weight="700" fill="#111827">AlienOS Capstone (4-vCPU KVM)</text>
 <text x="18" y="50" font-size="13.5" fill="#4b5563">Median of 15 runs, pinned CPUs 72,73,74,75.</text>
-<text x="18" y="68" font-size="13.5" fill="#4b5563">Load 39.87 (--allow-noisy), no PPM I/O.</text>
+<text x="18" y="68" font-size="13.5" fill="#4b5563">Load 25.15 (--allow-noisy), no PPM I/O.</text>
 <line x1="18" y1="82" x2="372" y2="82" stroke="#e5e7eb" stroke-width="1"/>
 <text x="18" y="104" font-size="16.5" font-weight="700" fill="#111827">CAP-B1: Cold Boot to First Frame</text>
 <text x="18" y="122" font-size="13.5" fill="#4b5563">Host CLOCK_MONOTONIC + guest clock_ns()</text>
 <text x="18" y="142" font-size="14.5" fill="#1f2937">Wall-clock cold boot</text>
-<text x="372" y="142" font-size="14.5" font-weight="700" fill="#111827" text-anchor="end">75.25 ms</text>
+<text x="372" y="142" font-size="14.5" font-weight="700" fill="#111827" text-anchor="end">66.82 ms</text>
 <rect x="18" y="147" width="354" height="10" rx="4" fill="#f1f5f9"/>
 <rect x="18" y="147" width="354" height="10" rx="4" fill="#7c3aed"/>
-<text x="18" y="172" font-size="13.5" fill="#4b5563">IQR 72.71 ms..77.07 ms, p95 81.45 ms</text>
+<text x="18" y="172" font-size="13.5" fill="#4b5563">IQR 66.06 ms..67.78 ms, p95 69.13 ms</text>
 <text x="18" y="188" font-size="14.5" fill="#1f2937">Guest: first dual flush</text>
-<text x="372" y="188" font-size="14.5" font-weight="700" fill="#111827" text-anchor="end">34.67 ms</text>
+<text x="372" y="188" font-size="14.5" font-weight="700" fill="#111827" text-anchor="end">27.18 ms</text>
 <rect x="18" y="193" width="354" height="10" rx="4" fill="#f1f5f9"/>
-<rect x="18" y="193" width="163" height="10" rx="4" fill="#0284c7"/>
-<text x="18" y="218" font-size="13.5" fill="#4b5563">IQR 32.27 ms..35.67 ms, p95 38.32 ms</text>
+<rect x="18" y="193" width="144" height="10" rx="4" fill="#0284c7"/>
+<text x="18" y="218" font-size="13.5" fill="#4b5563">IQR 26.44 ms..27.78 ms, p95 28.92 ms</text>
 <text x="18" y="234" font-size="14.5" fill="#1f2937">Guest: Stage-1 verify</text>
-<text x="372" y="234" font-size="14.5" font-weight="700" fill="#111827" text-anchor="end">20.96 ms</text>
+<text x="372" y="234" font-size="14.5" font-weight="700" fill="#111827" text-anchor="end">16.43 ms</text>
 <rect x="18" y="239" width="354" height="10" rx="4" fill="#f1f5f9"/>
-<rect x="18" y="239" width="99" height="10" rx="4" fill="#059669"/>
-<text x="18" y="264" font-size="13.5" fill="#4b5563">IQR 19.75 ms..21.65 ms (Ed25519 + AOSB1)</text>
+<rect x="18" y="239" width="87" height="10" rx="4" fill="#059669"/>
+<text x="18" y="264" font-size="13.5" fill="#4b5563">IQR 16.01 ms..16.67 ms (Ed25519 + AOSB1)</text>
 <text x="18" y="280" font-size="14.5" fill="#1f2937">Guest: domain spawn</text>
-<text x="372" y="280" font-size="14.5" font-weight="700" fill="#111827" text-anchor="end">12.14 ms</text>
+<text x="372" y="280" font-size="14.5" font-weight="700" fill="#111827" text-anchor="end">9.41 ms</text>
 <rect x="18" y="285" width="354" height="10" rx="4" fill="#f1f5f9"/>
-<rect x="18" y="285" width="57" height="10" rx="4" fill="#d97706"/>
-<text x="18" y="310" font-size="13.5" fill="#4b5563">IQR 10.93 ms..13.11 ms (6 Ring-3 domains)</text>
+<rect x="18" y="285" width="50" height="10" rx="4" fill="#d97706"/>
+<text x="18" y="310" font-size="13.5" fill="#4b5563">IQR 9.19 ms..10.20 ms (6 Ring-3 domains)</text>
 <line x1="18" y1="328" x2="372" y2="328" stroke="#e5e7eb" stroke-width="1"/>
 <text x="18" y="350" font-size="16.5" font-weight="700" fill="#111827">CAP-B2: Signed App Vertical Slice</text>
 <text x="18" y="368" font-size="13.5" fill="#4b5563">Single-clock guest clock_ns() (GPU+UDP+FS)</text>
 <text x="18" y="388" font-size="14.5" fill="#1f2937">Total vertical slice</text>
-<text x="372" y="388" font-size="14.5" font-weight="700" fill="#111827" text-anchor="end">920.9 ms</text>
+<text x="372" y="388" font-size="14.5" font-weight="700" fill="#111827" text-anchor="end">466.8 ms</text>
 <rect x="18" y="393" width="354" height="10" rx="4" fill="#f1f5f9"/>
 <rect x="18" y="393" width="354" height="10" rx="4" fill="#7c3aed"/>
-<text x="18" y="418" font-size="13.5" fill="#4b5563">IQR 920.42 ms..923.16 ms, p95 924.1 ms</text>
+<text x="18" y="418" font-size="13.5" fill="#4b5563">IQR 466.43 ms..468.07 ms, p95 470.2 ms</text>
 <text x="18" y="434" font-size="14.5" fill="#1f2937">Protected exposure</text>
-<text x="372" y="434" font-size="14.5" font-weight="700" fill="#111827" text-anchor="end">451.0 ms</text>
+<text x="372" y="434" font-size="14.5" font-weight="700" fill="#111827" text-anchor="end">450.2 ms</text>
 <rect x="18" y="439" width="354" height="10" rx="4" fill="#f1f5f9"/>
-<rect x="18" y="439" width="173" height="10" rx="4" fill="#d97706"/>
-<text x="18" y="464" font-size="13.5" fill="#4b5563">IQR 450.86 ms..451.60 ms (Root 11 >=400 ms)</text>
+<rect x="18" y="439" width="341" height="10" rx="4" fill="#d97706"/>
+<text x="18" y="464" font-size="13.5" fill="#4b5563">IQR 450.19 ms..450.22 ms (Root 11 >=400 ms)</text>
 <text x="18" y="480" font-size="14.5" fill="#1f2937">Elapsed excl. exposure</text>
-<text x="372" y="480" font-size="14.5" font-weight="700" fill="#111827" text-anchor="end">469.6 ms</text>
+<text x="372" y="480" font-size="14.5" font-weight="700" fill="#111827" text-anchor="end">16.6 ms</text>
 <rect x="18" y="485" width="354" height="10" rx="4" fill="#f1f5f9"/>
-<rect x="18" y="485" width="180" height="10" rx="4" fill="#059669"/>
-<text x="18" y="510" font-size="13.5" fill="#4b5563">IQR 469.34 ms..472.21 ms, p95 473.0 ms</text>
+<rect x="18" y="485" width="13" height="10" rx="4" fill="#059669"/>
+<text x="18" y="510" font-size="13.5" fill="#4b5563">IQR 16.25 ms..17.87 ms, p95 20.0 ms</text>
 <line x1="18" y1="528" x2="372" y2="528" stroke="#e5e7eb" stroke-width="1"/>
 <text x="18" y="550" font-size="16.5" font-weight="700" fill="#111827">CAP-B3: Crash-Reclaim-Respawn</text>
 <text x="18" y="568" font-size="13.5" fill="#4b5563">4-vCPU #PF, TLB shootdown, fpu_scrub, IPC</text>
 <text x="18" y="588" font-size="14.5" fill="#1f2937">Fault -> reclaim -> reply</text>
-<text x="372" y="588" font-size="14.5" font-weight="700" fill="#111827" text-anchor="end">4.78 ms</text>
+<text x="372" y="588" font-size="14.5" font-weight="700" fill="#111827" text-anchor="end">4.74 ms</text>
 <rect x="18" y="593" width="354" height="10" rx="4" fill="#f1f5f9"/>
 <rect x="18" y="593" width="354" height="10" rx="4" fill="#0284c7"/>
-<text x="18" y="618" font-size="13.5" fill="#4b5563">IQR 4.72 ms..5.07 ms, p95 5.37 ms</text>
+<text x="18" y="618" font-size="13.5" fill="#4b5563">IQR 4.68 ms..5.05 ms, p95 5.22 ms</text>
 </svg>
