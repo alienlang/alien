@@ -136,7 +136,7 @@ static Gpu gpu;
 static Inp inp;
 static FloorDev floor_dev;
 static atomic_ullong echoed, udp_peer_rx;
-static atomic_int stall_injected, stale_worker_injected, gpu_stall_injected, net_tx_hold_injected;
+static atomic_int stall_injected, stale_worker_injected, gpu_stall_injected, net_tx_hold_injected, net_gpa_checked;
 static uint64_t kimg_size;
 static uint8_t kimg_sha256[32];
 
@@ -228,16 +228,24 @@ static uint64_t capstone_test_id(const char *name) {
     if (!strcmp(name, "neg5_cap32")) return 151;
     if (!strcmp(name, "neg5_consent")) return 152;
     if (!strcmp(name, "neg5_nogesture")) return 153;
+    if (!strcmp(name, "neg5c_net")) return 154;
     if (!strcmp(name, "neg6")) return 106;
+    if (!strcmp(name, "neg6_ssrf")) return 161;
+    if (!strcmp(name, "neg6_cls2")) return 162;
     if (!strcmp(name, "neg7")) return 107;
     if (!strcmp(name, "neg7d")) return 174;
     if (!strcmp(name, "neg7d_ipc")) return 175;
     if (!strcmp(name, "neg7d_mc")) return 176;
+    if (!strcmp(name, "neg7_net")) return 177;
+    if (!strcmp(name, "neg7_silent")) return 178;
+    if (!strcmp(name, "neg7_txhold")) return 179;
     if (!strcmp(name, "neg8")) return 108;
     if (!strcmp(name, "neg8_blk")) return 181;
     if (!strcmp(name, "neg8_stale")) return 182;
     if (!strcmp(name, "neg8_stall")) return 183;
+    if (!strcmp(name, "neg8_nic")) return 184;
     if (!strcmp(name, "neg9")) return 109;
+    if (!strcmp(name, "neg9_smp")) return 191;
     return 0;
 }
 
@@ -743,6 +751,16 @@ static void net_tx(Net *n) {
     if (sent) vd_interrupt(&n->dev);
 }
 static void net_notify(Vdev *v, unsigned q) {
+    if (opt.capstone && !atomic_load(&net_gpa_checked)) {
+        int gpa_ok = (v->q[0].desc == G_DMA_NETQ + 0x000ull && v->q[0].avail == G_DMA_NETQ + 0x080ull &&
+                      v->q[0].used == G_DMA_NETQ + 0x100ull && v->q[1].desc == G_DMA_NETQ + 0x400ull &&
+                      v->q[1].avail == G_DMA_NETQ + 0x480ull && v->q[1].used == G_DMA_NETQ + 0x500ull);
+        if (!gpa_ok) {
+            vd_fault(v, "capstone virtio-net 6-GPA layout mismatch");
+            return;
+        }
+        atomic_store(&net_gpa_checked, 1);
+    }
     Net *n = (Net *)v;
     if (q == 1) net_tx(n);
     else net_deliver(n);
@@ -1913,9 +1931,10 @@ int main(int argc, char **argv) {
     if (opt.net_udp_peer)
         fprintf(stderr,
                 "kvm_unified: %s (exit %d; blk_reqs=%" PRIu64 " blk_irqs=%" PRIu64 " net_tx=%" PRIu64
-                " net_rx=%" PRIu64 " net_irqs=%" PRIu64 " echoed=%llu udp_rx=%llu)\n",
+                " net_rx=%" PRIu64 " net_irqs=%" PRIu64 " echoed=%llu udp_rx=%llu vnet_gpa_ok=%d)\n",
                 vm.why, code, blk.dev.requests, blk.dev.irqs, net.tx, net.rx, net.dev.irqs,
-                (unsigned long long)atomic_load(&echoed), (unsigned long long)atomic_load(&udp_peer_rx));
+                (unsigned long long)atomic_load(&echoed), (unsigned long long)atomic_load(&udp_peer_rx),
+                atomic_load(&net_gpa_checked));
     else
         fprintf(stderr,
                 "kvm_unified: %s (exit %d; blk_reqs=%" PRIu64 " blk_irqs=%" PRIu64 " net_tx=%" PRIu64

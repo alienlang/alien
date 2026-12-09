@@ -592,6 +592,67 @@ static void encode_aosb_vals(u64 sb_seq, u64 durable_seq, u64 ring_tail, u8 out[
     u_p32(out, 96, fs_crc32c(out, 96));
 }
 
+static void obj_meta_cid(const struct fs_obj *o, u8 out[32]) {
+    u8 om_buf[256], om_hash_in[262];
+    size_t om_len = encode_obj_meta(o, om_buf);
+    om_hash_in[0] = 'A';
+    om_hash_in[1] = 'O';
+    om_hash_in[2] = 'S';
+    om_hash_in[3] = 'M';
+    om_hash_in[4] = '1';
+    om_hash_in[5] = 4u;
+    u_memcpy(om_hash_in + 6, om_buf, om_len);
+    fs_sha256(om_hash_in, 6 + om_len, out);
+}
+
+/* Compute exact AlienFS Radix-16 entries trie root CID over Space 3 (all live Space-3 objects + cand). */
+static void sp3_entries_root_with(const struct fs_obj *cand, u8 out[32]) {
+    const struct fs_obj *list[MAX_OBJS + 1];
+    u32 cnt = 0;
+    for (u32 i = 0; i < MAX_OBJS; ++i) {
+        if (g_objs[i].used && g_objs[i].space_id == 3ull && g_objs[i].obj_id != cand->obj_id)
+            list[cnt++] = &g_objs[i];
+    }
+    list[cnt++] = cand;
+    /* Insertion sort ascending by obj_id. */
+    for (u32 i = 1; i < cnt; ++i) {
+        const struct fs_obj *k = list[i];
+        u32 j = i;
+        while (j > 0 && list[j - 1]->obj_id > k->obj_id) {
+            list[j] = list[j - 1];
+            --j;
+        }
+        list[j] = k;
+    }
+    if (cnt == 1u) {
+        obj_meta_cid(list[0], out);
+        return;
+    }
+    /* Depth 15 branch over low nibble (obj_id in 1..15) + 15 single-child nibble-0 branches (depths 14..0). */
+    u8 buf[8 + 16 * 32];
+    buf[0] = 'A';
+    buf[1] = 'O';
+    buf[2] = 'S';
+    buf[3] = 'N';
+    buf[4] = '1';
+    buf[5] = 6u;
+    u16 bmap = 0;
+    for (u32 i = 0; i < cnt; ++i) {
+        u32 nib = (u32)(list[i]->obj_id & 0xfu);
+        bmap |= (u16)(1u << nib);
+        obj_meta_cid(list[i], buf + 8 + i * 32);
+    }
+    u_p16(buf, 6, bmap);
+    u8 cur[32];
+    fs_sha256(buf, 8 + (size_t)cnt * 32, cur);
+    for (int d = 14; d >= 0; --d) {
+        u_p16(buf, 6, 1u); /* nibble 0 */
+        u_memcpy(buf + 8, cur, 32);
+        fs_sha256(buf, 40, cur);
+    }
+    u_memcpy(out, cur, 32);
+}
+
 /* Returns CAP_ERR_OK on atomic commit, CAP_ERR_LIMIT if log ring is full, or CAP_ERR_DEV_FAULT (setting g_store_halted=1). */
 static u16 persist_sp3_create(struct fs_obj *dst_slot, const struct fs_obj *cand) {
     /* 1. Build 1:BLOB payload. */
@@ -601,20 +662,13 @@ static u16 persist_sp3_create(struct fs_obj *dst_slot, const struct fs_obj *cand
     u_p32(blob_pl, 33, cand->data_len);
     u_memcpy(blob_pl + 37, cand->data, cand->data_len);
 
-    /* 2. Build canon_ObjectMeta + AOSM1 hash + SpaceRoot CID + 2:COMMIT payload. */
-    static u8 om_buf[256], om_hash_in[262], om_cid[32], ec[32], cand_root[32], com_pl[512];
+    /* 2. Build canon_ObjectMeta + Radix-16 entries root + SpaceRoot CID + 2:COMMIT payload. */
+    static u8 om_buf[256], ents_cid[32], ec[32], cand_root[32], com_pl[512];
     size_t om_len = encode_obj_meta(cand, om_buf);
-    om_hash_in[0] = 'A';
-    om_hash_in[1] = 'O';
-    om_hash_in[2] = 'S';
-    om_hash_in[3] = 'M';
-    om_hash_in[4] = '1';
-    om_hash_in[5] = 4u;
-    u_memcpy(om_hash_in + 6, om_buf, om_len);
-    fs_sha256(om_hash_in, 6 + om_len, om_cid);
+    sp3_entries_root_with(cand, ents_cid);
     empty_trie_cid(ec);
     u64 cand_sgen = g_sp3_gen + 1ull;
-    space_root_cid(3ull, cand_sgen, g_sp3_root, om_cid, ec, cand_root);
+    space_root_cid(3ull, cand_sgen, g_sp3_root, ents_cid, ec, cand_root);
 
     size_t cp = 0;
     u_p64(com_pl, cp, cand_sgen);
