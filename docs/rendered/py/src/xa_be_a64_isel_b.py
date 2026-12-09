@@ -748,20 +748,27 @@ def xa_be_a64_use_lse_p(cmod):
                 else:
                     return None
 
-# Scan argv tail after `--` for `--a64-lse` (`'on`) / `--no-a64-lse` (`'off`), last flag wins, else `nil`.
+# Scan argv tail after `--` for `--a64-lse` (`'on`) / `--no-a64-lse` (`'off`), skipping value-taking object flags;
+# last flag wins, else `nil`.
 def xa_be_a64_cli_lse_after_dd_p(argv, seen_dd, mode):
     if (not pairp(argv)):
         return mode
     else:
         a = head(argv)
-        if (al_truthy(seen_dd) and al_equal(a, "--a64-lse")):
-            return xa_be_a64_cli_lse_after_dd_p(tail(argv), True, sym("on"))
-        elif (al_truthy(seen_dd) and al_equal(a, "--no-a64-lse")):
-            return xa_be_a64_cli_lse_after_dd_p(tail(argv), True, sym("off"))
-        elif al_equal(a, "--"):
-            return xa_be_a64_cli_lse_after_dd_p(tail(argv), True, mode)
+        rest = tail(argv)
+        if (not al_truthy(seen_dd)):
+            return xa_be_a64_cli_lse_after_dd_p(rest, al_equal(a, "--"), mode)
+        elif al_equal(a, "--a64-lse"):
+            return xa_be_a64_cli_lse_after_dd_p(rest, True, sym("on"))
+        elif al_equal(a, "--no-a64-lse"):
+            return xa_be_a64_cli_lse_after_dd_p(rest, True, sym("off"))
+        elif al_truthy(xa_ffi_cli_obj_val_flag_p(a)):
+            if pairp(rest):
+                return xa_be_a64_cli_lse_after_dd_p(tail(rest), True, mode)
+            else:
+                return mode
         else:
-            return xa_be_a64_cli_lse_after_dd_p(tail(argv), seen_dd, mode)
+            return xa_be_a64_cli_lse_after_dd_p(rest, True, mode)
 
 # Return `'on`, `'off`, or `nil` based on `--a64-lse` / `--no-a64-lse` after `--` in compiler process argv.
 # !caps: (!io !try)

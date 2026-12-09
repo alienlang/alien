@@ -375,6 +375,9 @@ private fun xacCheckOnlyConflictErr(opts: XacOpts): Any? {
         opts["strict-c-abi"] != null -> {
             return "--check-only cannot be combined with --strict-c-abi"
         }
+        opts["a64-lse"] != null -> {
+            return "--check-only cannot be combined with " + (if (opts["a64-lse"] == "off") "--no-a64-lse" else "--a64-lse")
+        }
         opts["assemble"] != null -> {
             return "--check-only cannot be combined with --assemble"
         }
@@ -1237,6 +1240,9 @@ fun xacMtConflictErr(opts: XacOpts): Any? {
         }
         (ncFlag != null && mtFlag != null) -> {
             return Pair("cli", mtFlag + " cannot be combined with " + ncFlag)
+        }
+        (opts["assemble"] != null && !xacHasActionAfterAssemble(opts) && mtFlag != null) -> {
+            return Pair("cli", mtFlag + " cannot be combined with --assemble")
         }
         (!(xacElfExeTargetP(opts) != null) && opts["bin"] != null) -> {
             return Pair("compile", "--out-elf is not supported on " + tgt + " (" + xacObjOnlyHint(opts) + ")")

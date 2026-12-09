@@ -180,8 +180,15 @@
                        (_ nil)))
          (rej-win (match (z/decompress-stream-budget (cat (hex "28b52ffd00ff010000")) 64 1024 10 8 8)
                     ((res/Err (z/ZstdUnsupported _)) t)
-                    (_ nil))))
-    (and ok-flush ok-cat rej-seq rej-empty rej-frames rej-win)))
+                    (_ nil)))
+         ;; Single-segment frame with FCS=2048 (> 64 B cap and > 1024 B window) must report ZstdOutputLimit, not Unsupported.
+         (rej-ss-out (match (z/decompress-stream-budget (cat (hex "28b52ffda000080000010000")) 64 1024 10 8 8)
+                       ((res/Err (z/ZstdOutputLimit)) t)
+                       (_ nil)))
+         (rej-ss-win (match (z/decompress-stream-budget (cat (hex "28b52ffda000080000010000")) 4096 1024 10 8 8)
+                       ((res/Err (z/ZstdUnsupported _)) t)
+                       (_ nil))))
+    (and ok-flush ok-cat rej-seq rej-empty rej-frames rej-win rej-ss-out rej-ss-win)))
 
 ;; Tests unsigned XXH64 values as well as parsing and history semantics.
 (def main () -> str

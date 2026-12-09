@@ -1439,7 +1439,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     ),
     al_head(dyn)
   ))) {
-    return al_cons(xa_gtyp_mk_or(al_list(d1, d2)), dyn);
+    return al_cons(xa_gtyp_mk_or_in(al_list(d1, d2), al_head(dyn)), dyn);
   } else if (al_equal(d1, "map") || al_equal(d2, "map")) {
     return al_cons("map", dyn);
   } else if ((al_is_pair(d1) &&
@@ -1450,7 +1450,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_equal(al_nth(int64_t{1}, d2), "map"))) {
     return al_cons("map", dyn);
   } else if (al_truthy(xa_gtyp_or_p(d1)) || al_truthy(xa_gtyp_or_p(d2))) {
-    return al_cons(xa_gtyp_mk_or(al_list(d1, d2)), dyn);
+    return al_cons(xa_gtyp_mk_or_in(al_list(d1, d2), al_head(dyn)), dyn);
   } else {
     return al_cons(nullptr, dyn);
   }
@@ -1731,7 +1731,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto f = xa_gtrec_field(fs, k);
     const auto ft = al_nth(int64_t{2}, f);
     const auto fit = al_if(al_equal(dd, "nil"), [&]() { return dyn; }, [&]() { return xa_gtrec_fits(dt, ft, dyn); });
-    if (al_is_null(fit) &&
+    if (al_is_null(al_nth(int64_t{1}, f)) && al_truthy(xa_gtyp_ja_wash_p(dt, ft, al_head(dyn)))) {
+      return xa_gtyp_join2_strict(xa_gtrec_read_type(f), dt, dyn, nullptr);
+    } else if (al_is_null(fit) &&
       al_is_null(xa_gtrec_f_rigid_p(fv)) &&
       al_is_null(xa_gtyp_eff_cast_bad_p(ft, al_head(dyn)))) {
       return xa_gtyp_join2_strict(xa_gtrec_read_type(f), dt, dyn, nullptr);

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 38 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 39 fns, 0 structs | 2 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -413,6 +413,21 @@ fn xa_be_wasm_finalize_blk(al_rev: Val, body_rev: Val) -> Val {
     }
 }
 
+/// True when reversed block body `body` contains any data payload op (anything other than label/align8/align16).
+// local
+fn xa_be_wasm_body_has_payload_p(body: Val) -> Val {
+    if body.is_none() {
+        None
+    } else {
+        let op = head(head(body));
+        if ((op == 0) || (op == 50) || (op == 51)) {
+            xa_be_wasm_body_has_payload_p(tail(body))
+        } else {
+            true
+        }
+    }
+}
+
 /// Split normalized data IR into atomic `(list labels insts)` blocks, keeping `rt_static_roots_start..end` contiguous.
 /// Fails closed if any data payload appears without a preceding label.
 pub fn xa_be_wasm_split_data_blocks(ins: Val, al: Val, lbls: Val, body: Val, in_roots: Val, acc: Val) -> Val {
@@ -434,12 +449,14 @@ pub fn xa_be_wasm_split_data_blocks(ins: Val, al: Val, lbls: Val, body: Val, in_
                 xa_be_wasm_split_data_blocks(tail(ins), al, lbls1, body1, true, acc)
             }
         } else if ((op == 50) || (op == 51)) {
-            if pairp(body) {
+            if al_truthy(&(xa_be_wasm_body_has_payload_p(body))) {
                 if lbls.is_none() {
                     panic!("{}", "xa-be-wasm-split-data-blocks: unlabeled data item");
                 } else {
                     xa_be_wasm_split_data_blocks(tail(ins), vec![x], None, None, None, cons(vec![lbls, xa_be_wasm_finalize_blk(al, body)], acc))
                 }
+            } else if pairp(body) {
+                xa_be_wasm_split_data_blocks(tail(ins), al, lbls, cons(x, body), None, acc)
             } else {
                 xa_be_wasm_split_data_blocks(tail(ins), cons(x, al), lbls, body, None, acc)
             }
@@ -452,7 +469,7 @@ pub fn xa_be_wasm_split_data_blocks(ins: Val, al: Val, lbls: Val, body: Val, in_
                     let acc1 = (if pairp(lbls) { cons(vec![lbls, xa_be_wasm_finalize_blk(al, body)], acc) } else { acc });
                     xa_be_wasm_split_data_blocks(tail(ins), (if pairp(body) { None } else { al }), vec![nm], vec![x], true, acc1)
                 }
-            } else if (pairp(body) && (!(head(head(body)) == 0))) {
+            } else if al_truthy(&(xa_be_wasm_body_has_payload_p(body))) {
                 if lbls.is_none() {
                     panic!("{}", "xa-be-wasm-split-data-blocks: unlabeled data item");
                 } else {

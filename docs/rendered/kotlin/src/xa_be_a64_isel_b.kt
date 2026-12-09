@@ -856,24 +856,33 @@ fun xaBeA64UseLseP(cmod: Any?): Any? {
     }
 }
 
-// Scan argv tail after `--` for `--a64-lse` (`'on`) / `--no-a64-lse` (`'off`), last flag wins, else `nil`.
+// Scan argv tail after `--` for `--a64-lse` (`'on`) / `--no-a64-lse` (`'off`), skipping value-taking object flags;
+// last flag wins, else `nil`.
 fun xaBeA64CliLseAfterDdP(argv: Any?, seenDd: Any?, mode: Any?): Any? {
     if (!pairp(argv)) {
         return mode
     } else {
         val a = argv.first
+        val rest = argv.second
         when {
-            (seenDd != null && a == "--a64-lse") -> {
-                return xaBeA64CliLseAfterDdP(argv.second, true, "on")
+            !(seenDd != null) -> {
+                return xaBeA64CliLseAfterDdP(rest, a == "--", mode)
             }
-            (seenDd != null && a == "--no-a64-lse") -> {
-                return xaBeA64CliLseAfterDdP(argv.second, true, "off")
+            a == "--a64-lse" -> {
+                return xaBeA64CliLseAfterDdP(rest, true, "on")
             }
-            a == "--" -> {
-                return xaBeA64CliLseAfterDdP(argv.second, true, mode)
+            a == "--no-a64-lse" -> {
+                return xaBeA64CliLseAfterDdP(rest, true, "off")
+            }
+            xaFfiCliObjValFlagP(a) != null -> {
+                if (pairp(rest)) {
+                    return xaBeA64CliLseAfterDdP(rest.second, true, mode)
+                } else {
+                    return mode
+                }
             }
             else -> {
-                return xaBeA64CliLseAfterDdP(argv.second, seenDd, mode)
+                return xaBeA64CliLseAfterDdP(rest, true, mode)
             }
         }
     }

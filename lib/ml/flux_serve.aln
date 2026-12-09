@@ -409,7 +409,6 @@
            (hsd (fx* (fx* (fxconfig-heads c) S) 128)) (n (fx-steps)))
       (list (list "X" "bf16" (fx* S dm)) (list "N" "bf16" (fx* S dm)) (list "Y" "bf16" (fx* S dm))
             (list "QKV" "bf16" (fx* S (fx* 3 dm))) (list "Q" "bf16" hsd) (list "K" "bf16" hsd) (list "V" "bf16" hsd)
-            (list "O" "bf16" hsd) (list "LSE" "f32" (fx* (fxconfig-heads c) S))
             (list "CAT" "bf16" (fx* S (fx+ dm (fxconfig-mlp c)))) (list "LAT" "bf16" (fx* ni 64))
             (list "VEL" "bf16" (fx* ni 64)) (list "Z0" "bf16" (fx* ni 64)) (list "CTX" "bf16" (fx* nt dm))
             (list "PE" "bf16" (fx* nt (fxconfig-joint c))) (list "POOL" "bf16" (fxconfig-pooled c))
@@ -562,12 +561,11 @@
                         (fxengine-seq e) s0 0.000001))
       t))
 
-  ;; Joint FlashAttention-2 over the full sequence, written token-major into CAT with row stride ldo.
+  ;; Joint FlashAttention-2 over the full sequence, fused directly to token-major CAT with row stride ldo.
   (def- attn! ((sess rt/RtSession) (e FxEngine) (ldo i64)) -> bool (!io !net !try)
-    (let ((H (fxconfig-heads (fxengine-cfg e))) (S (fxengine-seq e)) (o (fxengine-buf e "O")))
-      (call! sess (list "FLASH_ATTN_FWD" (fxengine-buf e "Q") (fxengine-buf e "K") (fxengine-buf e "V") o
-                        (fxengine-buf e "LSE") 0 1 H H S S 128 "0.08838834764831845" 0))
-      (call! sess (list "FX_BHSD_TO_TOK" o (fxengine-buf e "CAT") ldo H S))
+    (let ((H (fxconfig-heads (fxengine-cfg e))) (S (fxengine-seq e)))
+      (call! sess (list "FX_ATTN_TOK" (fxengine-buf e "Q") (fxengine-buf e "K") (fxengine-buf e "V")
+                        (fxengine-buf e "CAT") ldo H S "0.08838834764831845"))
       t))
 
   ;; ---------------------------------------------------------------------------

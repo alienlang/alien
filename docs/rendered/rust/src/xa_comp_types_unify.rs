@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 171 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 172 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -301,7 +301,7 @@ pub fn xa_gtyp_absorb_deep_loop(stk: Val, subst: Val, n: Val) -> Val {
     if stk.is_none() {
         subst
     } else {
-        let _c = xa_gtyp_size_chk(n, (4 * xa_gtyp_size_lim()));
+        let _c = xa_gtyp_size_chk_in(n, (4 * xa_gtyp_size_lim()), subst);
         let fk = xa_gtyp_flex_bot_key(head(stk), subst);
         let subst_2 = if fk.is_none() {
             subst
@@ -1019,7 +1019,7 @@ pub fn xa_gtyp_eff_tp_recheck(fn_: Val, frec: Val, ghit: Val, tpavl: Val, neg: V
         (if fntps.is_none() { None } else { xa_gtyp_skolem_tmap(fntps, None) })
     );
     let ptypes = xa_rest_fix_ptypes(fn_, st0, xa_gtyp_raw_list(rawps, sktmap, st0, None));
-    let dyni = xa_gtyp_init_dyn(st0, wlim, w);
+    let dyni = xa_gtyp_with_fn(fn_, xa_gtyp_init_dyn(st0, wlim, w));
     let gret = (if tail(ghit).is_none() { xa_sb_get_val(fn_, grtbl) } else { None });
     let gfr = if (gret.is_none() || al_truthy(&(xa_gtyp_widened_p(gret)))) {
         None
@@ -1552,7 +1552,7 @@ pub fn xa_gtyp_unify_loop_n(stk: Val, subst: Val, n0: Val) -> Val {
         let pr = head(stk);
         let rem = tail(stk);
         let n = (n0 + 1);
-        let _c = xa_gtyp_size_chk(n, (4 * xa_gtyp_size_lim()));
+        let _c = xa_gtyp_size_chk_in(n, (4 * xa_gtyp_size_lim()), subst);
         let t1 = xa_gtyp_deref(head(pr), subst);
         let t2 = xa_gtyp_deref(tail(pr), subst);
         if al_eq(t1, sym("xa-gtyp-inv-recheck")) {
@@ -1596,6 +1596,12 @@ pub fn xa_gtyp_unify_loop_n(stk: Val, subst: Val, n0: Val) -> Val {
             cons(None, subst)
         } else if (t1.is_none() && al_truthy(&(xa_gtrec_top_rec_p(t2, subst)))) {
             cons(None, subst)
+        } else if (t1.is_none() &&
+            pairp(t2) &&
+            (head(t2) == "uv") &&
+            (al_truthy(&(xa_gtyp_ja_p(xa_gtyp_deref_raw(head(pr), subst)))) ||
+                al_truthy(&(xa_gtyp_ea_p(xa_gtyp_deref_raw(head(pr), subst)))))) {
+            xa_gtyp_unify_loop_n(rem, xa_avl_put(xa_gtyp_uv_key(nth(1, t2)), xa_gtyp_deref_raw(head(pr), subst), subst), n)
         } else if (t1.is_none() && pairp(t2) && (!(head(t2) == "eff"))) {
             xa_gtyp_unify_loop_n(rem, xa_gtyp_absorb_unk_deep(tail(pr), subst), n)
         } else if ((t2 == "__err__") && pairp(t1) && (head(t1) == "uv")) {
@@ -2126,7 +2132,7 @@ pub fn xa_gtyp_unify_or_some_plain(t1: Val, ms: Val, subst: Val, n: Val) -> Val 
     if ms.is_none() {
         cons(None, subst)
     } else {
-        let _c = xa_gtyp_size_chk(n, (4 * xa_gtyp_size_lim()));
+        let _c = xa_gtyp_size_chk_in(n, (4 * xa_gtyp_size_lim()), subst);
         let r = xa_gtyp_unify_loop_n(vec![cons(t1, head(ms))], subst, n);
         if (al_truthy(&(head(r))) && al_truthy(&(xa_vlu_tx_trial_ok_p(tail(r))))) {
             r
@@ -2155,7 +2161,7 @@ pub fn xa_gtyp_unify_or_every(ss: Val, tk: Val, subst: Val, n: Val) -> Val {
     if ss.is_none() {
         cons(true, subst)
     } else {
-        let _c = xa_gtyp_size_chk(n, (4 * xa_gtyp_size_lim()));
+        let _c = xa_gtyp_size_chk_in(n, (4 * xa_gtyp_size_lim()), subst);
         let r = xa_gtyp_unify_loop_n(vec![cons(head(ss), tk)], subst, n);
         if al_truthy(&(head(r))) {
             xa_gtyp_unify_or_every(tail(ss), tk, tail(r), (n + 1))
@@ -2216,6 +2222,15 @@ pub fn xa_gtyp_init_dyn(st0: Val, wlim: Val, w: Val) -> Val {
         let s6 = (if fn_.is_none() { s5 } else { xa_avl_put(" ?fnnoms", fn_, s5) });
         let s7 = (if nmk.is_none() { s6 } else { xa_avl_put(" ?effntp", nmk, s6) });
         cons((if mk.is_none() { s7 } else { xa_avl_put(" ?efftp", mk, s7) }), gid)
+    }
+}
+
+/// Records the enclosing function name `fn` in `dyn`'s substitution under `" ?fn"` so deep diagnostics name it.
+pub fn xa_gtyp_with_fn(fn_: Val, dyn_: Val) -> Val {
+    if stringp(fn_) {
+        cons(xa_avl_put(" ?fn", fn_, head(dyn_)), tail(dyn_))
+    } else {
+        dyn_
     }
 }
 
@@ -2993,16 +3008,22 @@ pub fn xa_gtyp_pid_split_p(d1: Val, d2: Val, subst: Val) -> Val {
 /// Unifies two generic type terms (`t1` actual against `t2` expected) against `(subst . next-uid)` and returns `(ok . updated-dyn)`;
 /// an unknown actual fails only against a positively claiming expected type, an unknown expected type only against a negatively claiming actual, and an unknown actual binds the open expected variables to `any`.
 pub fn xa_gtyp_unify_one(t1: Val, t2: Val, dyn_: Val) -> Val {
-    if (t1.is_none() &&
+    let p1 = al_or(xa_gtyp_ja_p(t1), || xa_gtyp_ea_p(t1));
+    let a1 = (if t1.is_none() { true } else { p1 });
+    let a2 = (if t2.is_none() { true } else { al_or(xa_gtyp_ja_p(t2), || xa_gtyp_ea_p(t2)) });
+    let d2 = (if al_truthy(&(p1)) { xa_gtyp_deref_raw(t2, head(dyn_)) } else { None });
+    if (al_truthy(&(p1)) && al_truthy(&(xa_gtyp_open_uv_p(d2)))) {
+        cons(true, cons(xa_avl_put(xa_gtyp_uv_key(nth(1, d2)), t1, head(dyn_)), tail(dyn_)))
+    } else if (al_truthy(&(a1)) &&
         al_truthy(&(xa_gtyp_eff_cast_bad_p(t2, xa_gtyp_absorb_unk_deep(t2, head(dyn_)))))) {
         cons(None, dyn_)
-    } else if t1.is_none() {
+    } else if al_truthy(&(a1)) {
         cons(true, cons(xa_gtyp_absorb_unk_deep(t2, head(dyn_)), tail(dyn_)))
     } else if al_truthy(&(xa_gtrec_map_boundary_p(t1, t2, head(dyn_)))) {
         cons(true, cons(xa_gtyp_absorb_unk_deep(t2, head(dyn_)), tail(dyn_)))
-    } else if (t2.is_none() && al_truthy(&(xa_gtyp_eff_claim_neg_p(t1, head(dyn_))))) {
+    } else if (al_truthy(&(a2)) && al_truthy(&(xa_gtyp_eff_claim_neg_p(t1, head(dyn_))))) {
         cons(None, dyn_)
-    } else if (t2.is_none() || (t1 == "__err__") || (t2 == "__err__") || (stringp(t1) && (t1 == t2))) {
+    } else if (al_truthy(&(a2)) || (t1 == "__err__") || (t2 == "__err__") || (stringp(t1) && (t1 == t2))) {
         cons(true, dyn_)
     } else {
         let res = xa_gtyp_unify_loop(vec![cons(t1, t2)], head(dyn_));
@@ -3700,17 +3721,14 @@ pub fn xa_gtyp_join_vn_other_elem(dother: Val) -> Val {
     }
 }
 
-/// Joins a length-indexed vector `dv` with a non-indexed partner. A bare vector kind claims nothing at all,
-/// so the gradual join keeps `dv`'s element and length as an INFERRED index (static index rejection stays
-/// off, the runtime guard stays on), unless that element makes a definite effect claim (`xa-gtyp-eff-claim-p`
-/// under `subst`): the bare branch's unknown elements would then pass for `(Router !pure)`, so the join drops to
-/// the bare kind. A `(vec T)` partner with the same element keeps that element and drops only the length;
-/// anything else falls back to the common kind, which claims nothing about elements.
+/// Joins a length-indexed vector `dv` with a non-indexed partner. A bare polymorphic `"vec"` claims nothing about its
+/// elements, so joining it with `(vec T N)` always drops to bare `"vec"` (never inventing `T` for the unknown elements).
+/// A bare packed kind (`i64-vec`, `f64-vec`, ...) already guarantees its element type, so its gradual join keeps `dv`'s
+/// length as an INFERRED index (static index rejection stays off, runtime guard stays on). A `(vec T)` partner with the
+/// same element keeps that element and drops only the length; anything else falls back to `"vec"` or `nil`.
 pub fn xa_gtyp_join_vn_one(dv: Val, dother: Val, subst: Val) -> Val {
     let oe = xa_gtyp_join_vn_other_elem(dother);
-    if ((dother == nth(1, dv)) &&
-        (dother == "vec") &&
-        al_truthy(&(xa_gtyp_claim_bot_p(vec![vec!["?", nth(2, dv)]], subst)))) {
+    if ((dother == nth(1, dv)) && (dother == "vec")) {
         "vec"
     } else if (dother == nth(1, dv)) {
         xa_gtyp_mk_vn_k(nth(1, dv), nth(2, dv), nth(3, dv), sym("inf"))

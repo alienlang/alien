@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 99 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 100 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -186,6 +186,11 @@ function xaGtypEval(expr, env, kstk, state, dyn) {
             return xaGtypCont(null, env, kstk, state, dyn);
           } else {
             const scrut = head(args);
+            const _lchk = (
+              (pairp(scrut) && al_equal(head(scrut), sym("if")))
+                ? xaMtyChkLegacyCase(scrut, tail(args), env, state, dyn)
+                : true
+            );
             const hasdef = xaGtypCaseHasDefP(tail(args), null);
             return xaGtypEval(scrut, env, cons([8n, scrut, tail(args), hasdef, env], kstk), state, dyn);
           }
@@ -197,6 +202,13 @@ function xaGtypEval(expr, env, kstk, state, dyn) {
           } else if ((tail(args) === null)) {
             return xaGtypEval(head(args), env, cons([9n, env, null], kstk), state, dyn);
           } else {
+            const _lchk = (
+              (pairp(head(args)) &&
+                symbolp(head(head(args))) &&
+                al_equal(al_str(head(head(args))), "__xa_plain_vec_p"))
+                ? xaMtyChkLegacyAnd(expr, env, state, dyn)
+                : true
+            );
             const items = xaGtypShortCircuitItems(args, true, env, state, dyn, null);
             return xaGtypEval(head(args), env, cons([4n, tail(items), true, [9n, env, true]], kstk), state, dyn);
           }
@@ -553,10 +565,14 @@ function xaGtypContAt(val, env, kstk, state, dyn) {
       }
       default:
       {
-        const dval = xaGtypDeref(val, head(dyn));
+        const dval = xaGtypDerefRaw(val, head(dyn));
         const multi = al_vec_ref(fr, 2n);
         if ((al_equal(dval, "bool") || al_equal(dval, "nil"))) {
           return xaGtypCont("bool", al_vec_ref(fr, 1n), rem, state, dyn);
+        } else if ((al_truthy(multi) && al_truthy(xaGtypEaP(dval)))) {
+          return xaGtypCont(["ea"], al_vec_ref(fr, 1n), rem, state, dyn);
+        } else if ((al_truthy(multi) && al_truthy(xaGtypJaP(dval)))) {
+          return xaGtypCont(xaGtypMkJa([dval, "nil"]), al_vec_ref(fr, 1n), rem, state, dyn);
         } else if ((al_truthy(multi) && (!(dval === null)) && (!(al_equal(dval, "__err__"))))) {
           return xaGtypCont(xaGtypMkOptK(dval, true), al_vec_ref(fr, 1n), rem, state, dyn);
         } else {
@@ -569,7 +585,8 @@ function xaGtypContAt(val, env, kstk, state, dyn) {
 
 /**
  * `cont-at` kind-1 frame (branch join): widens `or` operands, joins the per-branch value into `nacc` with the current
- * strictness mode, and either finalizes (last branch) or evaluates the next queued branch.
+ * strictness mode, and either finalizes (last branch, preserving non-exhaustive obligations/provenance via
+ * `xa-gtyp-join-nonexh`) or evaluates the next queued branch.
  */
 // local
 function xaGtypContAt1(val, env, fr, rem, state, dyn) {
@@ -578,9 +595,11 @@ function xaGtypContAt1(val, env, fr, rem, state, dyn) {
   const jval = (
     (al_eq(keep, sym("or")) && (!(todo === null)))
       ? (() => {
-        const dv = xaGtypDeref(val, head(dyn));
+        const dv = xaGtypDerefRaw(val, head(dyn));
         if (al_equal(dv, "nil")) {
           return "__err__";
+        } else if (al_truthy(xaGtypJaP(dv))) {
+          return xaGtypJaStripNil(dv);
         } else if ((pairp(dv) && al_equal(head(dv), "?"))) {
           return nth(1n, dv);
         } else {
@@ -597,7 +616,7 @@ function xaGtypContAt1(val, env, fr, rem, state, dyn) {
   const nacc = head(jr);
   const dyn1 = tail(jr);
   if ((todo === null)) {
-    return xaGtypCont((al_truthy(keep) ? ((nacc === null) ? null : nacc) : null), env, rem, state, dyn1);
+    return xaGtypCont((al_truthy(keep) ? ((nacc === null) ? null : nacc) : xaGtypJoinNonexh(nacc, head(dyn1))), env, rem, state, dyn1);
   } else {
     const nx = head(todo);
     return xaGtypEval(head(nx), tail(nx), cons([1n, nacc, tail(todo), keep], rem), state, dyn1);
@@ -671,8 +690,9 @@ function xaGtypContAt3(val, fr, rem, state, dyn) {
 }
 
 /**
- * `cont-at` kind-7 frame (`cond` arm continuation): joins the just-finished test's result into `tacc`, decides whether
- * the fallthrough is closed, and either runs the next clause or finalizes via `xa-gtyp-join-cond-arms`.
+ * `cont-at` kind-7 frame (`cond` arm continuation): joins the just-finished test's result into `tacc` (preserving
+ * join-synthesized `"ja"` provenance), decides whether the fallthrough is closed, and either runs the next clause or
+ * finalizes via `xa-gtyp-join-cond-arms`.
  */
 // local
 function xaGtypContAt7(val, fr, rem, state, dyn) {
@@ -695,8 +715,8 @@ function xaGtypContAt7(val, fr, rem, state, dyn) {
       : arms
   );
   const strictP = al_vec_ref(state, 10n);
-  const dt = xaGtypDeref(xaGtypPrimaryType(val, head(dyn)), head(dyn));
-  const vt0 = (al_truthy(isdef) ? "bool" : ((pairp(dt) && al_equal(head(dt), "?") && pairp(tail(dt))) ? xaGtypDeref(nth(1n, dt), head(dyn)) : dt));
+  const dt = xaGtypDerefRaw(xaGtypPrimaryType(val, head(dyn)), head(dyn));
+  const vt0 = (al_truthy(isdef) ? "bool" : (al_truthy(xaGtypJaP(dt)) ? xaGtypJaStripNil(dt) : ((pairp(dt) && al_equal(head(dt), "?") && pairp(tail(dt))) ? xaGtypDerefRaw(nth(1n, dt), head(dyn)) : dt)));
   const jr = (
     ((tonly === null) || ((!al_truthy(isdef)) && al_equal(vt0, "nil")))
       ? cons(tacc, dyn)
@@ -722,8 +742,8 @@ function xaGtypContAt11(val, fr, rem, state, dyn) {
   const declt = al_vec_ref(fr, 1n);
   const oenv = al_vec_ref(fr, 2n);
   const cval = xaGtypPrimaryType(val, head(dyn));
-  if ((declt === null)) {
-    return xaGtypCont(cval, oenv, rem, state, dyn);
+  if (((declt === null) || al_truthy(xaGtypEaP(declt)))) {
+    return xaGtypCont(((al_truthy(xaGtypEaP(declt)) && (xaGtypDerefRaw(cval, head(dyn)) === null)) ? declt : cval), oenv, rem, state, dyn);
   } else if (al_equal(cval, "__err__")) {
     return xaGtypCont(declt, oenv, rem, state, dyn);
   } else {
@@ -765,7 +785,7 @@ function xaGtypChkRet(expr, env, exp, state, dyn) {
   const tr = head(er);
   const dyn1 = tail(er);
   const _nt = xaNtGchkRefined(tr, exp, state, dyn1);
-  if (((exp === null) && (xaGtypEffClaimNegP(tr, head(dyn1)) === null))) {
+  if ((((exp === null) || al_truthy(xaGtypEaP(exp))) && (xaGtypEffClaimNegP(tr, head(dyn1)) === null))) {
     return dyn1;
   } else {
     const dtr = xaGtypDeref(tr, head(dyn1));
@@ -1070,6 +1090,11 @@ function xaGtypChkLoop(stk, state, dyn) {
           }
           case sym("case"):
           {
+            const _lchk = (
+              (pairp(args) && pairp(tail(args)) && pairp(head(args)) && al_equal(head(head(args)), sym("if")))
+                ? xaMtyChkLegacyCase(head(args), tail(args), env, state, dyn)
+                : true
+            );
             const sr = (pairp(args) ? xaGtypEval(head(args), env, null, state, dyn) : cons(null, dyn));
             const dyn1 = tail(sr);
             const s1 = (pairp(tail(args)) ? xaGtypChkCaseCls(head(args), tail(args), xaSymCaseChkGen(head(args), xaGtypDeref(head(sr), head(dyn1)), tail(args), null), env, exp, state, dyn1, rem) : ((exp === null) ? rem : cons([null, env, exp], rem)));
@@ -1413,7 +1438,7 @@ function xaGtypInferRound(names, funs, ft2, st0, hasGen, msets, selfs, grtbl, wl
 function xaGtypInferOne(fn, params, body, ptypes, sktmap, funs, ft2, st0, mset, grtbl, wlim, w) {
   const env0 = xaGtypEnvBindParams(params, ptypes, cons(null, null));
   const state = xaGtypMakeState(fn, funs, ft2, st0, mset, grtbl, true, sktmap, wlim);
-  const er = xaGtypEval(xaTypLastExpr(body), env0, null, state, xaVluWithFacts(xaGtypInitDyn(st0, wlim, w), ptypes, null));
+  const er = xaGtypEval(xaTypLastExpr(body), env0, null, state, xaVluWithFacts(xaGtypWithFn(fn, xaGtypInitDyn(st0, wlim, w)), ptypes, null));
   const w1 = ((wlim === null) ? w : tail(tail(er)));
   const inf0 = xaGtypResolveEval(head(er), head(tail(er)), null);
   const inf = ((pairp(inf0) &&
@@ -1641,14 +1666,26 @@ function xaGtypInferFix(names, funs, ft2, st0, hasGen, msets, selfs, grtbl, wlim
   }
 }
 
-/** True when any element in type list `ts` is a compound pair (`(g ...)`, `(fn ...)`, `(or ...)`, etc.). */
+/** True when any element in type list `ts` is a compound pair (`(g ...)`, `(fn ...)`, `(or ...)`, etc.), ignoring `("ea")`. */
 function xaGtypListHasPairP(ts) {
   if ((ts === null)) {
     return null;
-  } else if (pairp(head(ts))) {
+  } else if ((pairp(head(ts)) && (!al_truthy(xaGtypEaP(head(ts)))))) {
     return true;
   } else {
     return xaGtypListHasPairP(tail(ts));
+  }
+}
+
+/** Predicate returning `t` when every element in an evaluated parameter type list is `nil` or explicit `("ea")`. */
+// local
+function xaGtypAllAnyP(xs) {
+  if ((xs === null)) {
+    return true;
+  } else if (((!(head(xs) === null)) && (!al_truthy(xaGtypEaP(head(xs)))))) {
+    return null;
+  } else {
+    return xaGtypAllAnyP(tail(xs));
   }
 }
 
@@ -1710,7 +1747,7 @@ function xaGtypChkDefunsIdx(names, funs, ft2, st0, hasGen, gidx, midx, tpidx, ef
       const mset = (msets.get(fn) ?? null);
       const env0 = xaGtypEnvBindParams(params, ptypes, cons(null, null));
       const state = xaGtypMakeState(fn, funs, ft2, st0, mset, grtbl, null, sktmap, wlim);
-      const dyn0 = xaGtypChkLoop(xaGtypChkPushSeq(body, env0, ret, null), state, xaVluWithFacts(xaGtypInitDyn(st0, wlim, w), ptypes, ret));
+      const dyn0 = xaGtypChkLoop(xaGtypChkPushSeq(body, env0, ret, null), state, xaVluWithFacts(xaGtypWithFn(fn, xaGtypInitDyn(st0, wlim, w)), ptypes, ret));
       const dyn = xaGtypEffTpDrain(state, dyn0);
       return xaGtypChkDefunsIdx(tail(names), funs, ft2, st0, hasGen, gidx, midx, tpidx, efidx, fnidx, msets, grtbl, wlim, ((wlim === null) ? w : tail(dyn)));
     }
@@ -1777,7 +1814,7 @@ function xaGtypBuildMono(ks, gidx, tpidx, efidx, alltp, st0, acc) {
         return xaGtypBuildMono(tail(ks), gidx, tpidx, efidx, alltp, st0, acc);
       } else {
         const hasc = xaGtypListHasPairP(iptypes);
-        const allnil = xaGtypAllNilP(iptypes);
+        const allnil = xaGtypAllAnyP(iptypes);
         return xaGtypBuildMono(tail(ks), gidx, tpidx, efidx, alltp, st0, mapPut(acc, fn, [xaListLen(rawps), iptypes, hasret, iret, hasc, allnil]));
       }
     }
@@ -1798,7 +1835,7 @@ function xaGtypBuildFt2Norm(ks, ft2, gidx, hasGen, st0, acc) {
       const rbase = xaGtypNormBase(tail(fhit));
       const rt = ((al_truthy(hasGen) && al_truthy(xaTypStypesGenericP(rbase, st0))) ? null : rbase);
       const hasc = xaGtypListHasPairP(ptypes);
-      const allnil = xaGtypAllNilP(ptypes);
+      const allnil = xaGtypAllAnyP(ptypes);
       return xaGtypBuildFt2Norm(tail(ks), ft2, gidx, hasGen, st0, mapPut(acc, fn, [xaListLen(ptypes), ptypes, rt, hasc, allnil]));
     }
   }
@@ -1878,7 +1915,7 @@ function xaGtypCheckModLim(names, funs, tops, ft2, st0, msets, wlim) {
   } else {
     const tmset = xaTypScanMsetLoop(tops, null);
     const tstate = xaGtypMakeState("<top>", funs, ft2, st0_2, tmset, gr3, null, null, wlim);
-    const tdyn = xaGtypChkLoop(xaGtypChkPushSeq(tops, cons(null, null), null, null), tstate, xaGtypInitDyn(st0_2, wlim, w3));
+    const tdyn = xaGtypChkLoop(xaGtypChkPushSeq(tops, cons(null, null), null, null), tstate, xaGtypWithFn("<top>", xaGtypInitDyn(st0_2, wlim, w3)));
     const _dr = xaGtypEffTpDrain(tstate, tdyn);
     return true;
   }

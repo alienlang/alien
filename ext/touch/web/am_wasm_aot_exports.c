@@ -16,6 +16,9 @@
 #define AM_WASM_PAGE_BYTES 65536U
 #define AM_AOT_RODATA_BYTES 65536U
 #define AM_AOT_ARGSTACK_SLOTS 4096U
+/* Leaf operand-stack helpers (VNode2..7, Vec1..6, Struct1..4) write up to 7 slots
+ * at aot_sp without recursing; max recursion depth (64) * max frame slots (48) = 3072. */
+_Static_assert(AM_AOT_ARGSTACK_SLOTS >= 64U * 48U + 8U, "AOT argstack headroom for leaf operand-stack wrappers");
 
 /* Pin wasm32 AmExecCtx & AmArena field offsets used by lib/touch/aot_wasm32.aln. */
 _Static_assert(sizeof(void *) == 4U, "wasm32 pointer size");

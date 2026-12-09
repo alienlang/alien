@@ -916,7 +916,7 @@ xa_gtrec_join(D1, D2, Dyn, StrictP) ->
             ),
             al_car(Dyn)
         )) of
-            true -> al_cons(xa_gtyp_mk_or([D1, D2]), Dyn);
+            true -> al_cons(xa_gtyp_mk_or_in([D1, D2], al_car(Dyn)), Dyn);
             false -> case ((D1 =:= "map") orelse (D2 =:= "map")) of
                 true -> al_cons("map", Dyn);
                 false -> case (((is_list(D1) andalso D1 =/= []) andalso
@@ -927,7 +927,7 @@ xa_gtrec_join(D1, D2, Dyn, StrictP) ->
                         (al_nth(1, D2) =:= "map"))) of
                     true -> al_cons("map", Dyn);
                     false -> case (al_truthy(xa_gtyp_or_p(D1)) orelse al_truthy(xa_gtyp_or_p(D2))) of
-                        true -> al_cons(xa_gtyp_mk_or([D1, D2]), Dyn);
+                        true -> al_cons(xa_gtyp_mk_or_in([D1, D2], al_car(Dyn)), Dyn);
                         false -> al_cons(nil, Dyn)
                     end
                 end
@@ -1194,18 +1194,21 @@ xa_gtrec_op_get_or(Fv, Kt, Dt, State, Dyn) ->
                     true -> Dyn;
                     false -> xa_gtrec_fits(Dt, Ft, Dyn)
                 end,
-                case ((Fit =:= nil orelse Fit =:= []) andalso
-                    al_null(xa_gtrec_f_rigid_p(Fv)) andalso
-                    al_null(xa_gtyp_eff_cast_bad_p(Ft, al_car(Dyn)))) of
+                case (al_null(al_nth(1, F)) andalso al_truthy(xa_gtyp_ja_wash_p(Dt, Ft, al_car(Dyn)))) of
                     true -> xa_gtyp_join2_strict(xa_gtrec_read_type(F), Dt, Dyn, nil);
-                    false -> case (Fit =:= nil orelse Fit =:= []) of
-                        true -> xa_gtrec_err(
-                            State,
-                            ("default for record key " ++ (K ++ (" expects " ++ (xa_gtyp_fmt_eval(Ft, al_car(Dyn), nil) ++ (", got " ++ xa_gtyp_fmt_eval(Dt, al_car(Dyn), nil))))))
-                        );
-                        false -> case ((Dd =:= "nil") andalso al_null(al_nth(1, F))) of
-                            true -> al_cons(xa_gtyp_mk_opt(Ft), Fit);
-                            false -> al_cons(Ft, Fit)
+                    false -> case ((Fit =:= nil orelse Fit =:= []) andalso
+                        al_null(xa_gtrec_f_rigid_p(Fv)) andalso
+                        al_null(xa_gtyp_eff_cast_bad_p(Ft, al_car(Dyn)))) of
+                        true -> xa_gtyp_join2_strict(xa_gtrec_read_type(F), Dt, Dyn, nil);
+                        false -> case (Fit =:= nil orelse Fit =:= []) of
+                            true -> xa_gtrec_err(
+                                State,
+                                ("default for record key " ++ (K ++ (" expects " ++ (xa_gtyp_fmt_eval(Ft, al_car(Dyn), nil) ++ (", got " ++ xa_gtyp_fmt_eval(Dt, al_car(Dyn), nil))))))
+                            );
+                            false -> case ((Dd =:= "nil") andalso al_null(al_nth(1, F))) of
+                                true -> al_cons(xa_gtyp_mk_opt(Ft), Fit);
+                                false -> al_cons(Ft, Fit)
+                            end
                         end
                     end
                 end

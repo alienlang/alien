@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 27 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 40 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_gtyp_eff_claim_neg_p/2, xa_gtyp_any_claim_push/3, xa_gtyp_any_claim_pair_bad_p/3, xa_gtyp_eff_cast_bad_at_p/3, xa_gtyp_claim_any_args_bad_p/6, xa_gtyp_inv_args_claim_ok_p/5, xa_gtyp_tvar_push_map/3, xa_gtyp_eff_claim_either_p/2, xa_gtyp_arg_skip_p/3, xa_gtyp_erase_neg_p/2, xa_gtyp_erase_neg_args_p/5, xa_gtyp_any_neg_p/2, xa_gtyp_join_keep_neg/4, xa_gtyp_join_top_keep_neg/3, xa_gtyp_vecref_neg_chk/5, xa_gtyp_nom_at_type/5, xa_gtyp_adt_held_slots/5, xa_gtyp_chk_apply_unk_callee/6, xa_gtyp_any_params/2, xa_gtyp_join_any_claim/3, xa_gtyp_join_any_keep/2, xa_gtyp_fold_unk_join/2, xa_gtyp_tp_fn_neg_chk/4, xa_gtyp_or_refine_mem/3, xa_gtyp_gen_pred_call_p/3, xa_gtyp_chk_any_args/4, xa_gtyp_chk_any_args_loop/4]).
+-export([xa_gtyp_eff_claim_neg_p/2, xa_gtyp_any_claim_push/3, xa_gtyp_any_claim_pair_bad_p/3, xa_gtyp_eff_cast_bad_at_p/3, xa_gtyp_claim_any_args_bad_p/6, xa_gtyp_inv_args_claim_ok_p/5, xa_gtyp_tvar_push_map/3, xa_gtyp_eff_claim_either_p/2, xa_gtyp_arg_skip_p/3, xa_gtyp_erase_neg_p/2, xa_gtyp_erase_neg_args_p/5, xa_gtyp_any_neg_p/2, xa_gtyp_join_keep_neg/4, xa_gtyp_join_top_keep_neg/3, xa_gtyp_vecref_neg_chk/5, xa_gtyp_nom_at_type/5, xa_gtyp_adt_held_slots/5, xa_gtyp_chk_apply_unk_callee/6, xa_gtyp_any_params/2, xa_gtyp_join_ea/3, xa_gtyp_join_any_claim/3, xa_gtyp_join_any_keep/2, xa_gtyp_fold_unk_join/3, xa_gtyp_tp_fn_neg_chk/4, xa_gtyp_or_refine_mem/3, xa_gtyp_gen_pred_call_p/3, xa_gtyp_chk_any_args/4, xa_gtyp_chk_any_args_loop/4, xa_gtyp_ea_p/1, xa_gtyp_ja_p/1, xa_gtyp_ja_add/2, xa_gtyp_ja_add_list/2, xa_gtyp_mk_ja/1, xa_gtyp_ja_deep_lim/0, xa_gtyp_sexp_n/3, xa_gtyp_ja_strip_nil/1, xa_gtyp_join_ja/3, xa_gtyp_narrow_ja_pred/5]).
 
 %% True when `t0` claims in the NEGATIVE reading: its holder must SUPPLY a value carrying a definite effect contract, so letting it flow into `any` or a bare `fn` hands that obligation to code nothing checks. A bare
 %% nominal name claims through the negative table (`xa-gtyp-nom-negclaim-p`).
@@ -145,9 +145,18 @@ xa_gtyp_eff_claim_either_p(A, Subst) ->
 
 %% True when one call argument needs no unification: an expected `any` takes any actual that owes no effect obligation, and an unknown actual meets any expected type that claims nothing.
 xa_gtyp_arg_skip_p(Ta, Tk, Dyn) ->
-    (((Tk =:= nil orelse Tk =:= []) andalso al_null(xa_gtyp_eff_claim_neg_p(Ta, al_car(Dyn)))) orelse
-        ((Ta =:= nil orelse Ta =:= []) andalso
-            al_null(xa_gtyp_eff_cast_bad_p(Tk, xa_gtyp_absorb_unk_deep(Tk, al_car(Dyn)))))).
+    case case ((Tk =:= nil orelse Tk =:= []) orelse
+        al_truthy(xa_gtyp_ja_p(Tk)) orelse
+        al_truthy(xa_gtyp_ea_p(Tk))) of
+        true ->
+            al_null(xa_gtyp_eff_claim_neg_p(Ta, al_car(Dyn)));
+        false -> nil
+    end of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            ((Ta =:= nil orelse Ta =:= []) andalso
+                al_null(xa_gtyp_eff_cast_bad_p(Tk, xa_gtyp_absorb_unk_deep(Tk, al_car(Dyn)))))
+    end.
 
 %% True when collapsing `t1` (`("g"/"m" name args)`) to a bare container or nominal name drops a negative effect
 %% obligation that its readers would then see as `any`: one owed through a covariant argument or a literal slot
@@ -200,14 +209,20 @@ xa_gtyp_any_neg_p(Ts, Subst) ->
 %% `r` no longer owes (the gradual join widened it to `any`, a bare `fn` or a bare container): `(if c 1 pure-g)` is no
 %% `any` for `funcall` to feed, and `(if c (vec 1 2) (make-Box pure-g))` no bare `vec` for `at` to read. A result
 %% demanding bottom where a side owed the obligation (a function meet taking `(Opt __err__)`) accepts nothing there,
-%% so it stands.
+%% so it stands. When two non-`any` sides widen to `nil`, preserves join-synthesized provenance `("ja" (d1 d2))` so
+%% no enclosing join can later treat that widened `any` as an explicit `any` and wash it into a claiming member.
 xa_gtyp_join_keep_neg(R, D1, D2, Subst) ->
     case ((al_truthy(xa_gtyp_eff_claim_neg_p(D1, Subst)) orelse
             al_truthy(xa_gtyp_eff_claim_neg_p(D2, Subst))) andalso
         al_null(xa_gtyp_eff_claim_neg_p(R, Subst)) andalso
         al_null(xa_gtyp_bot_pos_loop([[R]], Subst, 0, nil))) of
-        true -> xa_gtyp_mk_or([D1, D2]);
-        false -> R
+        true -> xa_gtyp_mk_or_in([D1, D2], Subst);
+        false -> case ((R =:= nil orelse R =:= []) andalso
+            (not (D1 =:= nil orelse D1 =:= [])) andalso
+            (not (D2 =:= nil orelse D2 =:= []))) of
+            true -> xa_gtyp_mk_ja([D1, D2]);
+            false -> R
+        end
     end.
 
 %% `xa-gtyp-join-keep-neg` over a whole branch join of `t1` and `t2`, whose `(type . dyn)` answer is `res`, so every
@@ -231,7 +246,7 @@ xa_gtyp_join_top_keep_neg(T1, T2, Res) ->
 %% i64)))`, or an index into a union holding one, would read `f` as `any` for `funcall` to feed an impure callback.
 %% Slot 0 of a struct or ADT is its tag, which every generated predicate and accessor reads.
 xa_gtyp_vecref_neg_chk(Hn, T0, Idx, State, Res) ->
-    case (al_null(al_car(Res)) andalso
+    case (al_null(xa_gtyp_deref(al_car(Res), al_car(al_cdr(Res)))) andalso
         (not ((Idx =:= 0) andalso is_list(T0) andalso al_truthy(xa_typ_is_struct_p(T0)))) andalso
         al_truthy(xa_gtyp_eff_claim_neg_p(T0, al_car(al_cdr(Res))))) of
         true -> error(("Type error in " ++ (al_at(State, 0) ++ (": " ++ (Hn ++ (" cannot type an element of " ++ (xa_gtyp_fmt_eval(T0, al_car(al_cdr(Res)), nil) ++ (", which holds a value owing an effect obligation (give it a precise type, or read a struct field" ++ " with a literal index or its accessor)"))))))));
@@ -315,12 +330,27 @@ xa_gtyp_any_params(N, Acc) ->
         false -> xa_gtyp_any_params((N - 1), al_cons(nil, Acc))
     end.
 
-%% Join of a gradual `any` with the other branch's type: the claiming side when that side owes an effect obligation (widening it away would drop it), else `any` as before.
+%% Join of an explicit user-written `any` (`("ea")`) with the other branch's type: keeps the claiming side when it owes
+%% a negative effect obligation (after message 18 and positive-claim checks in `xa-gtyp-join-any-keep`), else stays `("ea")`.
+xa_gtyp_join_ea(D1, D2, Subst) ->
+    case (al_truthy(xa_gtyp_ea_p(D1)) andalso al_truthy(xa_gtyp_eff_claim_neg_p(D2, Subst))) of
+        true -> xa_gtyp_join_any_keep(D2, Subst);
+        false -> case (al_truthy(xa_gtyp_ea_p(D2)) andalso al_truthy(xa_gtyp_eff_claim_neg_p(D1, Subst))) of
+            true -> xa_gtyp_join_any_keep(D1, Subst);
+            false -> ["ea"]
+        end
+    end.
+
+%% Join of an inferred/eliminated gradual `any` (`nil`, not user-written `("ea")`) with the other branch's type: when
+%% the other side owes a negative effect obligation, runs `xa-gtyp-join-any-keep`'s guards and materializes the closed
+%% union with opaque `"__unk__"` instead of collapsing to the claiming member; otherwise stays `nil`.
 xa_gtyp_join_any_claim(D1, D2, Subst) ->
     case ((D1 =:= nil orelse D1 =:= []) andalso al_truthy(xa_gtyp_eff_claim_neg_p(D2, Subst))) of
-        true -> xa_gtyp_join_any_keep(D2, Subst);
+        true -> _K = xa_gtyp_join_any_keep(D2, Subst),
+        xa_gtyp_mk_or_in(["__unk__", D2], Subst);
         false -> case ((D2 =:= nil orelse D2 =:= []) andalso al_truthy(xa_gtyp_eff_claim_neg_p(D1, Subst))) of
-            true -> xa_gtyp_join_any_keep(D1, Subst);
+            true -> _K_1 = xa_gtyp_join_any_keep(D1, Subst),
+            xa_gtyp_mk_or_in([D1, "__unk__"], Subst);
             false -> nil
         end
     end.
@@ -337,14 +367,23 @@ xa_gtyp_join_any_keep(D, Subst) ->
         false -> D
     end.
 
-%% Result of a fold (`map-fold`, `pfold`) whose initial value or step result `d` meets an unknown other side: `d` when
-%% it owes a negative effect obligation (the join with `any` keeps it, `xa-gtyp-join-any-claim`), `any` when it makes a
-%% positive claim or holds bottom (the unknown side may be returned), else `d`.
-xa_gtyp_fold_unk_join(D, Subst) ->
+%% Result of a fold (`map-fold`, `pfold`) whose unknown side `u` (`("ea")`, `("ja" ...)`, or `nil`) meets concrete `d`:
+%% an explicit `("ea")` keeps a negative-obligation `d` (`xa-gtyp-join-any-keep`), while `"ja"` or inferred `nil` closes
+%% to an honest union instead of collapsing to `d`; a positive claim or bottom widens to `u`'s kind, else `d`.
+xa_gtyp_fold_unk_join(U, D, Subst) ->
     case al_truthy(xa_gtyp_eff_claim_neg_p(D, Subst)) of
-        true -> xa_gtyp_join_any_claim(nil, D, Subst);
+        true -> case al_truthy(xa_gtyp_ea_p(U)) of
+            true -> xa_gtyp_join_any_keep(D, Subst);
+            false -> case al_truthy(xa_gtyp_ja_p(U)) of
+                true -> xa_gtyp_mk_or_in([U, D], Subst);
+                false -> xa_gtyp_join_any_claim(nil, D, Subst)
+            end
+        end;
         false -> case al_truthy(xa_gtyp_claim_bot_p([D], Subst)) of
-            true -> nil;
+            true -> case al_truthy(xa_gtyp_ea_p(U)) of
+                true -> ["ea"];
+                false -> nil
+            end;
             false -> D
         end
     end.
@@ -358,25 +397,44 @@ xa_gtyp_tp_fn_neg_chk(Hn, Ft, State, Subst) ->
         false -> true
     end.
 
-%% Refines a surviving closed-union member under a numeric predicate outcome, matching scalar narrowing: a held
-%% `fixnump` makes an `int` or `num` member `i64`, a held `integerp` / `numberp` makes a `num` member `int` and a held
-%% `f64p` makes it `f64`, while a failed `f64p` leaves a `num` member `int` and a failed `integerp` / `numberp` `f64`.
+%% Refines a surviving closed-union member under a predicate outcome, matching scalar narrowing: a held `fixnump` makes
+%% `int`, `num`, or `"__unk__"` into `i64`; a held `integerp` / `numberp` makes `num` or `"__unk__"` into `int`; a held
+%% `f64p` / `stringp` / `symbolp` refines `"__unk__"` (and `f64p` refines `num`) to its scalar type; and a failed `f64p`
+%% or `integerp` / `numberp` narrows `num` to the remaining half.
 xa_gtyp_or_refine_mem(Bn, M, Truth) ->
-    case (al_truthy(Truth) andalso (Bn =:= "fixnump") andalso ((M =:= "int") orelse (M =:= "num"))) of
-        true -> "i64";
-        false -> case (not (M =:= "num")) of
-            true -> M;
-            false -> case (Bn =:= "f64p") of
-                true -> case al_truthy(Truth) of
+    case (al_truthy(Truth) andalso (M =:= "__unk__")) of
+        true -> case (Bn =:= "fixnump") of
+            true -> "i64";
+            false -> case ((Bn =:= "integerp") orelse (Bn =:= "numberp")) of
+                true -> "int";
+                false -> case (Bn =:= "f64p") of
                     true -> "f64";
-                    false -> "int"
-                end;
-                false -> case ((Bn =:= "integerp") orelse (Bn =:= "numberp")) of
+                    false -> case (Bn =:= "stringp") of
+                        true -> "str";
+                        false -> case (Bn =:= "symbolp") of
+                            true -> "sym";
+                            false -> M
+                        end
+                    end
+                end
+            end
+        end;
+        false -> case (al_truthy(Truth) andalso (Bn =:= "fixnump") andalso ((M =:= "int") orelse (M =:= "num"))) of
+            true -> "i64";
+            false -> case (not (M =:= "num")) of
+                true -> M;
+                false -> case (Bn =:= "f64p") of
                     true -> case al_truthy(Truth) of
-                        true -> "int";
-                        false -> "f64"
+                        true -> "f64";
+                        false -> "int"
                     end;
-                    false -> M
+                    false -> case ((Bn =:= "integerp") orelse (Bn =:= "numberp")) of
+                        true -> case al_truthy(Truth) of
+                            true -> "int";
+                            false -> "f64"
+                        end;
+                        false -> M
+                    end
                 end
             end
         end
@@ -436,6 +494,195 @@ xa_gtyp_chk_any_args_loop(Hn, Args, State, Dyn) ->
                 true -> error(("Type error in " ++ (al_at(State, 0) ++ (": argument to " ++ (Hn ++ (" expected any, got " ++ xa_gtyp_fmt_eval(Ta, al_car(Dyn), nil)))))));
                 false -> xa_gtyp_chk_any_args_loop(Hn, al_cdr(Args), State, Dyn)
             end
+    end.
+
+%% True when `tp` is an explicit user-written gradual `any` term `("ea")`.
+xa_gtyp_ea_p(Tp) ->
+    ((is_list(Tp) andalso Tp =/= []) andalso (al_car(Tp) =:= "ea")).
+
+%% True when `tp` is a join-synthesized gradual `any` term `("ja" ms)` carrying concrete source members (or `'over`).
+xa_gtyp_ja_p(Tp) ->
+    ((is_list(Tp) andalso Tp =/= []) andalso (al_car(Tp) =:= "ja")).
+
+%% Records `"nil"` in a join-synthesized `any` accumulator without charging the non-nil member budget.
+% local
+xa_gtyp_ja_add_nil(Acc) ->
+    case ((Acc =:= ea) orelse (Acc =:= any) orelse (Acc =:= over)) of
+        true -> Acc;
+        false -> case al_truthy(xa_gtyp_or_member_p("nil", al_car(Acc))) of
+            true -> Acc;
+            false -> al_cons(al_cons("nil", al_car(Acc)), al_cdr(Acc))
+        end
+    end.
+
+%% Adds one member to a join-synthesized `any` accumulator `(rev-members . non-nil-count)` capped at `xa-gtyp-or-lim`;
+%% explicit `("ea")` promotes to `'ea`, inferred `nil` poisons to `'any`, and exceeding the budget marks `'over`.
+xa_gtyp_ja_add(M, Acc) ->
+    case (Acc =:= ea) of
+        true -> ea;
+        false -> case al_truthy(xa_gtyp_ea_p(M)) of
+            true -> ea;
+            false -> case (Acc =:= any) of
+                true -> any;
+                false -> case (M =:= nil orelse M =:= []) of
+                    true -> any;
+                    false -> case (Acc =:= over) of
+                        true -> over;
+                        false -> case (M =:= "__err__") of
+                            true -> Acc;
+                            false -> case al_truthy(xa_gtyp_ja_p(M)) of
+                                true -> case (al_nth(1, M) =:= over) of
+                                    true -> over;
+                                    false -> xa_gtyp_ja_add_list(al_nth(1, M), Acc)
+                                end;
+                                false -> case ((is_list(M) andalso M =/= []) andalso (al_car(M) =:= "?")) of
+                                    true -> xa_gtyp_ja_add(al_nth(1, M), xa_gtyp_ja_add_nil(Acc));
+                                    false -> case ((is_list(M) andalso M =/= []) andalso (al_car(M) =:= "or")) of
+                                        true -> xa_gtyp_ja_add_list(al_nth(1, M), Acc);
+                                        false -> case al_truthy(xa_gtyp_or_member_p(M, al_car(Acc))) of
+                                            true -> Acc;
+                                            false -> case (M =:= "nil") of
+                                                true -> al_cons(al_cons("nil", al_car(Acc)), al_cdr(Acc));
+                                                false -> case (al_cdr(Acc) >= xa_gtyp_or_lim()) of
+                                                    true -> over;
+                                                    false -> al_cons(al_cons(M, al_car(Acc)), (al_cdr(Acc) + 1))
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Folds a member list into a join-synthesized `any` accumulator.
+xa_gtyp_ja_add_list(Ms, Acc) ->
+    case (Ms =:= nil orelse Ms =:= []) of
+        true -> Acc;
+        false -> xa_gtyp_ja_add_list(al_cdr(Ms), xa_gtyp_ja_add(al_car(Ms), Acc))
+    end.
+
+%% Builds a join-synthesized gradual `any` term `("ja" ms)` (or `("ja" 'over)` past the union or deep-size budget,
+%% `("ea")` when poisoned by explicit `any`, or `nil` when poisoned by inferred `nil` or empty).
+xa_gtyp_mk_ja(Ms) ->
+    Acc = xa_gtyp_ja_add_list(Ms, al_cons(nil, 0)),
+    case (Acc =:= ea) of
+        true -> ["ea"];
+        false -> case (Acc =:= any) of
+            true -> nil;
+            false -> case (Acc =:= over) of
+                true -> ["ja", over];
+                false -> case al_null(al_car(Acc)) of
+                    true -> nil;
+                    false -> Rs = lists:reverse(al_car(Acc)),
+                    case (xa_gtyp_sexp_n([Rs], 0, xa_gtyp_ja_deep_lim()) > xa_gtyp_ja_deep_lim()) of
+                        true -> ["ja", over];
+                        false -> ["ja", Rs]
+                    end
+                end
+            end
+        end
+    end.
+
+%% Deep-size cap (cons cells, nested join provenance included) of the member list one `("ja" ms)` may carry; a larger
+%% list collapses to the fail-closed `("ja" 'over)`, so `"ja"` (one node in the size budget) never hides growth.
+xa_gtyp_ja_deep_lim() ->
+    256.
+
+%% Counts the cons cells of the trees on worklist `stk`, stopping once the count passes `lim`.
+xa_gtyp_sexp_n(Stk, N, Lim) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> N;
+        false -> case (N > Lim) of
+            true -> N;
+            false -> case al_pairp(al_car(Stk)) of
+                true -> xa_gtyp_sexp_n([al_car(al_car(Stk)) | al_cons(al_cdr(al_car(Stk)), al_cdr(Stk))], (N + 1), Lim);
+                false -> xa_gtyp_sexp_n(al_cdr(Stk), N, Lim)
+            end
+        end
+    end.
+
+%% Drops `"nil"` entries from a member list tail-recursively.
+% local
+xa_gtyp_drop_nil_loop(Ms, Acc) ->
+    case (Ms =:= nil orelse Ms =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (al_car(Ms) =:= "nil") of
+            true -> xa_gtyp_drop_nil_loop(al_cdr(Ms), Acc);
+            false -> xa_gtyp_drop_nil_loop(al_cdr(Ms), al_cons(al_car(Ms), Acc))
+        end
+    end.
+
+%% Removes `"nil"` from a join-synthesized `("ja" ms)` term for truthy short-circuit positions (`or` non-last operands
+%% and non-default test-only `cond` clauses), collapsing a lone survivor to itself and an all-`nil` set to `"__err__"`.
+xa_gtyp_ja_strip_nil(Tp) ->
+    case (not al_truthy(xa_gtyp_ja_p(Tp))) of
+        true -> Tp;
+        false ->
+            Ms = al_nth(1, Tp),
+            case (Ms =:= over) of
+                true -> Tp;
+                false ->
+                    Rs = xa_gtyp_drop_nil_loop(Ms, nil),
+                    case (Rs =:= nil orelse Rs =:= []) of
+                        true -> "__err__";
+                        false -> case al_null(al_cdr(Rs)) of
+                            true -> al_car(Rs);
+                            false -> ["ja", Rs]
+                        end
+                    end
+            end
+    end.
+
+%% Joins two dereferenced branch/slot types when at least one is join-synthesized `("ja" ...)` and neither is explicit
+%% `any` (`("ea")`) or inferred `nil`: materializes the honest closed union when the other side owes a negative effect
+%% obligation, otherwise extends the join-synthesized provenance.
+xa_gtyp_join_ja(D1, D2, Subst) ->
+    case (al_truthy(xa_gtyp_ja_p(D1)) andalso al_truthy(xa_gtyp_ja_p(D2))) of
+        true -> xa_gtyp_mk_ja([D1, D2]);
+        false -> case (al_truthy(xa_gtyp_eff_claim_neg_p(D1, Subst)) orelse
+            al_truthy(xa_gtyp_eff_claim_neg_p(D2, Subst))) of
+            true -> xa_gtyp_mk_or_in([D1, D2], Subst);
+            false -> xa_gtyp_mk_ja([D1, D2])
+        end
+    end.
+
+%% Narrows a join-synthesized `("ja" ms)` local through 1-arg builtin predicate `bn`: container/callable/`pidp` tests
+%% filter `ms` member by member (keeping `"ja"` provenance instead of widening to bare `"pair"`/`"vec"`/`"fn"`, and
+%% leaving `'over` un-widened), while scalar tests narrow like `nil`.
+xa_gtyp_narrow_ja_pred(Bn, Inner, Isopt, Truth, St0) ->
+    case al_truthy(xa_str_in(Bn, "pairp", "vecp", "__xa_plain_vec_p", "mapp", "pvecp", "functionp", "futurep", "pidp")) of
+        true ->
+            Ms = al_nth(1, Inner),
+            case al_null((is_list(Ms) andalso Ms =/= [])) of
+                true -> nil;
+                false -> case al_truthy(Truth) of
+                    true -> Sel = xa_gtyp_or_filter_may(Bn, Ms, St0, nil),
+                    case (Sel =:= nil orelse Sel =:= []) of
+                        true -> nil;
+                        false -> [true | ["ja", Sel]]
+                    end;
+                    false -> Sel_1 = xa_gtyp_or_filter_keep(Bn, Ms, St0, nil),
+                    case (Sel_1 =:= Ms) of
+                        true -> nil;
+                        false -> case ((Sel_1 =:= nil orelse Sel_1 =:= []) andalso (Isopt =:= nil orelse Isopt =:= [])) of
+                            true -> nil;
+                            false -> [true | [
+    "ja",
+    case al_truthy(Isopt) of
+        true -> al_cons("nil", Sel_1);
+        false -> Sel_1
+    end
+]]
+                        end
+                    end
+                end
+            end;
+        false -> xa_gtyp_narrow_pred_type(Bn, nil, Truth, St0)
     end.
 
 %% Alien semantics helpers
