@@ -411,10 +411,15 @@ export function createNetBridge(callbacks = {}, options = {}) {
 
       const chunks = hasOnChunk ? null : [];
       const waitCb = callbacks.onWaitBackpressure || callbacks.waitForCredit;
+      const guestMaxRespBytes =
+        typeof cmd.guestMaxRespBytes === "number" && cmd.guestMaxRespBytes >= 0
+          ? cmd.guestMaxRespBytes
+          : maxRespBytes;
       while (rec.state === BRIDGE_ACTIVE) {
         const remaining = rec.maxRespBytes - rec.delivered;
         const probe = remaining <= 0;
-        let viewLen = probe ? 1 : Math.min(LIVE_BYOB_VIEW_MAX, remaining);
+        const maxView = probe ? 1 : Math.min(LIVE_BYOB_VIEW_MAX, remaining);
+        let viewLen = maxView;
         if (hasByobPlan) {
           viewLen = callbacks.onByobPlan(cmd.bridgeId);
           if (viewLen < 0) {
@@ -450,6 +455,9 @@ export function createNetBridge(callbacks = {}, options = {}) {
           if (viewLen < 0 || rec.state !== BRIDGE_ACTIVE || controller.signal.aborted) {
             break;
           }
+          if (viewLen > maxView) {
+            viewLen = maxView;
+          }
         }
         const buf = new ArrayBuffer(viewLen);
         const view = new Uint8Array(buf);
@@ -460,22 +468,33 @@ export function createNetBridge(callbacks = {}, options = {}) {
           return { ok: false, result: "NetErrIndeterminate", code: "cancelled" };
         }
         if (probe) {
-          if (done && (!value || value.byteLength === 0)) {
+          if (!value || value.byteLength === 0) {
+            if (done) {
+              if (hasOnChunk) {
+                const cr = callbacks.onChunk(cmd.bridgeId, new Uint8Array(0), true);
+                if (cr && cr.ok === false) {
+                  abortBridge(cmd.bridgeId);
+                  return { ok: false, result: "NetErrIndeterminate", code: cr.code || "read_failed" };
+                }
+              }
+              return { ok: true, result: "NetOk", code: "eof", head, chunks: chunks || [] };
+            }
+            // Empty non-final BYOB read during 1-byte end-of-body probe: notify broker to clear
+            // the planned view and yield one macrotask before re-probing.
             if (hasOnChunk) {
-              const cr = callbacks.onChunk(cmd.bridgeId, new Uint8Array(0), true);
+              const cr = callbacks.onChunk(cmd.bridgeId, new Uint8Array(0), false);
               if (cr && cr.ok === false) {
                 abortBridge(cmd.bridgeId);
+                await cancelBodyQuiet(reader);
                 return { ok: false, result: "NetErrIndeterminate", code: cr.code || "read_failed" };
               }
             }
-            return { ok: true, result: "NetOk", code: "eof", head, chunks: chunks || [] };
+            await yieldMacrotaskWithAbort(controller.signal);
+            continue;
           }
           let errCode = "response_too_large";
-          if (hasOnChunk) {
-            const probeBytes =
-              value && value.byteLength > 0
-                ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
-                : new Uint8Array(0);
+          if (hasOnChunk && rec.maxRespBytes >= guestMaxRespBytes) {
+            const probeBytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
             const cr = callbacks.onChunk(cmd.bridgeId, probeBytes, Boolean(done));
             if (cr && cr.ok === false && cr.code) {
               errCode = cr.code;
@@ -847,6 +866,7 @@ export function createWasmNetHost(wasmExports, options = {}) {
       method: pending.method,
       hasBody: pending.hasBody,
       body: pending.hasBody ? pending.body.slice() : undefined,
+      guestMaxRespBytes: pending.maxRespBytes,
       redirect: pending.redirect,
       credentials: pending.credentials,
       mode: pending.mode,

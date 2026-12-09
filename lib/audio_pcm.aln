@@ -155,17 +155,21 @@
 
   ;; Integer sample of channel ch at frame i (0 when out of range or float).
   (def pcm-sample ((p Pcm) (i i64) (ch i64)) -> i64
-    (let ((k (fx+ (fx* i (pcm-channels p)) ch)))
-      (if (and (not (pcm-float p)) (fx>= i 0) (fx>= ch 0) (fx< ch (pcm-channels p)) (fx< k (len (pcm-samples p))))
-        (i64-vec-ref (pcm-samples p) k)
-        0)))
+    (let ((chans (pcm-channels p)) (v (pcm-samples p)))
+      (let ((n (len v)))
+        (if (and (not (pcm-float p)) (fx>= i 0) (fx< i n) (fx>= ch 0) (fx< ch chans) (fx<= chans n))
+          (let ((k (fx+ (fx* i chans) ch)))
+            (if (fx< k n) (i64-vec-ref v k) 0))
+          0))))
 
   ;; Float sample of channel ch at frame i (0.0 when out of range or integer).
   (def pcm-fsample ((p Pcm) (i i64) (ch i64)) -> f64
-    (let ((k (fx+ (fx* i (pcm-channels p)) ch)))
-      (if (and (pcm-float p) (fx>= i 0) (fx>= ch 0) (fx< ch (pcm-channels p)) (fx< k (len (pcm-fsamples p))))
-        (f64-vec-ref (pcm-fsamples p) k)
-        0.0)))
+    (let ((chans (pcm-channels p)) (v (pcm-fsamples p)))
+      (let ((n (len v)))
+        (if (and (pcm-float p) (fx>= i 0) (fx< i n) (fx>= ch 0) (fx< ch chans) (fx<= chans n))
+          (let ((k (fx+ (fx* i chans) ch)))
+            (if (fx< k n) (f64-vec-ref v k) 0.0))
+          0.0))))
 
   ;; True when both integer lanes match over [i, n).
   (def- i64-range-eq1 ((a i64-vec) (b i64-vec) (i i64) (n i64)) -> bool
@@ -272,17 +276,24 @@
   ;; Absorbs samples v[from .. to) of nb bytes each into a running MD5: a pending tail is first completed from packed
   ;; samples, then 1, 2 and 4-byte samples feed whole blocks straight from the vector and the rest is packed.
   (def md5-lanes ((m fc/Md5) (v i64-vec) (from i64) (to i64) (nb i64)) -> fc/Md5
-    (let* ((tl (fxand (fc/md5-total m) 63))
-           (fill (if (or (fx= tl 0) (fx= nb 3)) 0 (fx/ (fx- 64 tl) nb)))
-           (a (if (fx> (fx+ from fill) to) to (fx+ from fill)))
-           (m1 (if (fx> a from) (fc/md5-update m (pack-signed-le v from a nb)) m)))
-      (if (fx= nb 3) (md5-chunks m1 v a to nb)
-        (let ((r (fc/md5-update-samples m1 v a to nb))) (md5-chunks (car r) v (cdr r) to nb)))))
+    (let* ((a0 (if (fx< from 0) 0 from))
+           (b0 (if (fx> to (len v)) (len v) to))
+           (w (if (or (fx< nb 1) (fx> nb 4)) 4 nb)))
+      (if (fx>= a0 b0)
+        m
+        (let* ((tl (fxand (fc/md5-total m) 63))
+               (fill (if (or (fx= tl 0) (fx= w 3)) 0 (fx/ (fx- 64 tl) w)))
+               (a (if (fx> (fx+ a0 fill) b0) b0 (fx+ a0 fill)))
+               (m1 (if (fx> a a0) (fc/md5-update m (pack-signed-le v a0 a w)) m)))
+          (if (fx= w 3) (md5-chunks m1 v a b0 w)
+            (let ((r (fc/md5-update-samples m1 v a b0 w))) (md5-chunks (car r) v (cdr r) b0 w)))))))
 
   ;; Raw MD5 of v[0 .. n) packed as ceil(bits / 8)-byte signed little-endian samples: 1, 2 and 4-byte samples feed
   ;; the block function straight from the vector, 3-byte samples (and the last partial block) are packed first.
   (def md5-samples ((v i64-vec) (n i64) (bits i64)) -> str
-    (let* ((nb (fxshr (fx+ bits 7) 3)) (stop (if (fx> n (len v)) (len v) n))
+    (let* ((b (if (or (fx< bits 1) (fx> bits 32)) 32 bits))
+           (nb (fxshr (fx+ b 7) 3))
+           (stop (cond ((fx< n 0) 0) ((fx> n (len v)) (len v)) (t n)))
            (r (fc/md5-update-samples (fc/md5-new) v 0 stop nb)))
       (fc/md5-final (md5-chunks (car r) v (cdr r) stop nb))))
 
