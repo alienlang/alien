@@ -731,6 +731,7 @@ static void guest_close(VM *g) {
         alarm(0);
         sigemptyset(&alrm);
         sigaddset(&alrm, SIGALRM);
+        sigaddset(&alrm, SIGUSR1);
         if (pthread_sigmask(SIG_BLOCK, &alrm, &prev_alrm) == 0) alrm_blocked = 1;
     }
     for (int c = 0; c < 2; ++c) {
@@ -2820,6 +2821,14 @@ int main(int argc, char **argv) {
     if (mask_err) {
         errno = mask_err;
         die("pthread_sigmask SIGUSR1");
+    }
+    sigset_t alrm_unblock;
+    sigemptyset(&alrm_unblock);
+    sigaddset(&alrm_unblock, SIGALRM);
+    int alrm_err = pthread_sigmask(SIG_UNBLOCK, &alrm_unblock, NULL);
+    if (alrm_err) {
+        errno = alrm_err;
+        die("pthread_sigmask SIGALRM");
     }
     if (opts.timeout_sec > 0u) {
         global_deadline_ns = now_ns() + (int64_t)opts.timeout_sec * 1000000000LL;

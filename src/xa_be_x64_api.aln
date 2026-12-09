@@ -2207,7 +2207,10 @@
 
 ;; Shared post-legalization backend. Runtime callers must apply their trusted whole-module context first.
 (def xa-be-x64-compile-fn-legalized (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx ipra-m)
-  (let* ((fn0-name (xa-air-fn-name air-l-fn0))
+  (cond
+    ((and (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn0) "x64-hw-leaf") (or (null td) (not (xa-tgt-windows-p td)))) (xa-x64-compile-media-leaf (xa-air-fn-name air-l-fn0) cmod))
+    ((and (equal (xa-air-fn-name air-l-fn0) "rt_sha1_blocks_shani") (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn0) "hw-sha1") (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn0) "noguard") (or (null td) (not (xa-tgt-windows-p td)))) (let ((bl (xa-be-x64-reserve-blk-lbls 2 cmod))) (xa-air-ok (list (xa-be-x64-sha1-hw-ir (xa-be-x64-fn-lbl "rt_sha1_blocks_shani" fn-lbl-map) (car bl) (fx+ (car bl) 1)) (cdr bl) (list 0 0 0 'fast (if check-p (list nil 0 t 0) nil))))))
+    (t (let* ((fn0-name (xa-air-fn-name air-l-fn0))
          (nhr-tag (if (pairp nhr-ctx) (car nhr-ctx) nhr-ctx))
          (nhr-tgt (if (pairp nhr-ctx) (cdr nhr-ctx) nil))
          (is-nhr (and (not fast-ra-p)
@@ -2286,7 +2289,7 @@
                   new-cmod
                   (list n-vregs n-gc-slots tot-bytes (xa-air-ra-res-mode ra-res)
                         ;; The post-emission check's frame facts, so a checked caller can re-check its peepholed IR.
-                        (if check-p (list (xa-be-x64-fr-counted-p fr) n-gc-min noguard-p min-guard) nil)))))))))
+                        (if check-p (list (xa-be-x64-fr-counted-p fr) n-gc-min noguard-p min-guard) nil)))))))))))
 
 ;; Re-run the post-emission check on a checked function's peepholed IR, the instructions the assembler encodes, with
 ;; the frame facts its compile meta carries; nil when it passes, else the diagnostic (also when the facts are absent).

@@ -5317,7 +5317,20 @@ export function xaAirVVerifyFnOpts(fn: unknown, modAttrs: unknown, fnMap: unknow
       ? xaAirVPushErr(e0a, fnName, null, null, "Function attr entry requires privileged module")
       : e0a
   );
-  const e1a = xaAirVCheckFnRets(frets, 0n, fnName, e0b);
+  const e0c = (
+    ((privP === null) &&
+      (al_truthy(xaAirVHasAttrP(fattrs, "hw-sha1")) ||
+        al_truthy(xaAirVHasAttrP(fattrs, "a64-aead-hw"))))
+      ? xaAirVPushErr(
+        e0b,
+        fnName,
+        null,
+        null,
+        "Function attr hw-sha1/a64-aead-hw requires privileged module"
+      )
+      : e0b
+  );
+  const e1a = xaAirVCheckFnRets(frets, 0n, fnName, e0c);
   const rmvc = xaAirVCountMvTypes(frets, 0n, 0n);
   const e1b = (
     (al_truthy(xaAirVHasAttrP(fattrs, "var-results")) &&

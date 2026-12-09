@@ -1,0 +1,102 @@
+;;; lib/ml_mobile/ref_layout.aln -- Pure Alien reference for AMPK weight layout 1 interleaving
+;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 4.3 and Appendix A.4).
+;;; Compiles cleanly with `--lib-dir lib --strict-types --caps none`.
+
+(module ml_mobile.ref_layout
+  (export pack-layout1-q4-0 unpack-layout1-q4-0 pack-layout1-q8-0 unpack-layout1-q8-0)
+
+  ;; Pack `rows` rows of layout-0 GGUF Q4_0 blocks (`nb` blocks/row, 18 B/block) into layout 1 `(R=4, C=16)`:
+  ;; returns `(quant-bytes . scale-bytes)` where padded rows = ceil(rows / 4) * 4, quant bytes are XORed with 0x88,
+  ;; and scales are stored separately as 2-byte FP16 elements.
+  (def pack-layout1-q4-0 ((raw str) (rows i64) (nb i64)) -> (pair str str)
+    (pack-l1-impl raw rows nb 18 16 136))
+
+  ;; Unpack layout-1 Q4_0 `(quant . scales)` back into `rows` rows of layout-0 GGUF Q4_0 blocks.
+  (def unpack-layout1-q4-0 ((wq str) (ws str) (rows i64) (nb i64)) -> str
+    (unpack-l1-impl wq ws rows nb 16 136))
+
+  ;; Pack `rows` rows of layout-0 GGUF Q8_0 blocks (`nb` blocks/row, 34 B/block) into layout 1 `(R=4, C=32)`:
+  ;; returns `(quant-bytes . scale-bytes)`.
+  (def pack-layout1-q8-0 ((raw str) (rows i64) (nb i64)) -> (pair str str)
+    (pack-l1-impl raw rows nb 34 32 0))
+
+  ;; Unpack layout-1 Q8_0 `(quant . scales)` back into `rows` rows of layout-0 GGUF Q8_0 blocks.
+  (def unpack-layout1-q8-0 ((wq str) (ws str) (rows i64) (nb i64)) -> str
+    (unpack-l1-impl wq ws rows nb 32 0))
+
+  ;; Emit `n` zero bytes in O(log n) concatenations.
+  (def- zeros ((n i64)) -> str
+    (cond
+      ((fx<= n 0) "")
+      ((fx= n 1) (bytes-byte 0))
+      (t (let* ((h (zeros (fxshr n 1))) (d (cat h h)))
+           (if (fx= (fxand n 1) 1) (cat d (bytes-byte 0)) d)))))
+
+  ;; XOR every byte of slice `s[off .. off + n)` with `mask`.
+  (def- xor-bytes ((s str) (off i64) (n i64) (mask i64)) -> str
+    (if (fx= mask 0)
+      (sub s off (fx+ off n))
+      (xor-loop s off (fx+ off n) mask nil)))
+
+  ;; Loop for xor-bytes.
+  (def- xor-loop ((s str) (i i64) (e i64) (mask i64) (acc (list str))) -> str
+    (if (fx>= i e)
+      (bytes-concat (reverse acc))
+      (xor-loop s (fx+ i 1) e mask (cons (bytes-byte (fxxor (byte s i) mask)) acc))))
+
+  ;; Generic layout-1 packer for `(R=4, C=bq)`: block order `(rg, b, lane)`.
+  (def- pack-l1-impl ((raw str) (rows i64) (nb i64) (blk-bytes i64) (bq i64) (xmask i64)) -> (pair str str)
+    (let ((nrg (fx/ (fx+ rows 3) 4)))
+      (pack-rg-loop raw rows nb blk-bytes bq xmask 0 nrg nil nil)))
+
+  ;; Row-group loop for pack-l1-impl.
+  (def- pack-rg-loop ((raw str) (rows i64) (nb i64) (blk-bytes i64) (bq i64) (xmask i64)
+                      (rg i64) (nrg i64) (q-acc (list str)) (s-acc (list str))) -> (pair str str)
+    (if (fx>= rg nrg)
+      (cons (bytes-concat (reverse q-acc)) (bytes-concat (reverse s-acc)))
+      (let ((p (pack-blk-loop raw rows nb blk-bytes bq xmask rg 0 q-acc s-acc)))
+        (pack-rg-loop raw rows nb blk-bytes bq xmask (fx+ rg 1) nrg (car p) (cdr p)))))
+
+  ;; Block loop inside row group rg.
+  (def- pack-blk-loop ((raw str) (rows i64) (nb i64) (blk-bytes i64) (bq i64) (xmask i64)
+                       (rg i64) (b i64) (q-acc (list str)) (s-acc (list str))) -> (pair (list str) (list str))
+    (if (fx>= b nb)
+      (cons q-acc s-acc)
+      (let ((p (pack-lane-loop raw rows nb blk-bytes bq xmask rg b 0 q-acc s-acc)))
+        (pack-blk-loop raw rows nb blk-bytes bq xmask rg (fx+ b 1) (car p) (cdr p)))))
+
+  ;; Lane loop (0..3) inside (rg, b).
+  (def- pack-lane-loop ((raw str) (rows i64) (nb i64) (blk-bytes i64) (bq i64) (xmask i64)
+                        (rg i64) (b i64) (lane i64) (q-acc (list str)) (s-acc (list str)))
+    -> (pair (list str) (list str))
+    (if (fx>= lane 4)
+      (cons q-acc s-acc)
+      (let ((r (fx+ (fx* rg 4) lane)))
+        (if (fx>= r rows)
+          (pack-lane-loop raw rows nb blk-bytes bq xmask rg b (fx+ lane 1)
+                          (cons (zeros bq) q-acc) (cons (zeros 2) s-acc))
+          (let ((off (fx* (fx+ (fx* r nb) b) blk-bytes)))
+            (pack-lane-loop raw rows nb blk-bytes bq xmask rg b (fx+ lane 1)
+                            (cons (xor-bytes raw (fx+ off 2) bq xmask) q-acc)
+                            (cons (sub raw off (fx+ off 2)) s-acc)))))))
+
+  ;; Generic layout-1 unpacker recovering `rows` layout-0 rows.
+  (def- unpack-l1-impl ((wq str) (ws str) (rows i64) (nb i64) (bq i64) (xmask i64)) -> str
+    (unpack-row-loop wq ws rows nb bq xmask 0 nil))
+
+  ;; Row loop for unpack-l1-impl.
+  (def- unpack-row-loop ((wq str) (ws str) (rows i64) (nb i64) (bq i64) (xmask i64) (r i64) (acc (list str))) -> str
+    (if (fx>= r rows)
+      (bytes-concat (reverse acc))
+      (unpack-row-loop wq ws rows nb bq xmask (fx+ r 1) (unpack-blk-loop wq ws nb bq xmask r 0 acc))))
+
+  ;; Block loop inside row r for unpack-l1-impl.
+  (def- unpack-blk-loop ((wq str) (ws str) (nb i64) (bq i64) (xmask i64) (r i64) (b i64) (acc (list str))) -> (list str)
+    (if (fx>= b nb)
+      acc
+      (let* ((rg (fxshr r 2))
+             (lane (fxand r 3))
+             (idx (fx+ (fx* (fx+ (fx* rg nb) b) 4) lane))
+             (sc (sub ws (fx* idx 2) (fx+ (fx* idx 2) 2)))
+             (qs (xor-bytes wq (fx* idx bq) bq xmask)))
+        (unpack-blk-loop wq ws nb bq xmask r (fx+ b 1) (cons qs (cons sc acc)))))))

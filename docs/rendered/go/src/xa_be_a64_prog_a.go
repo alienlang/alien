@@ -3399,6 +3399,8 @@ func xaBeA64TrampCpuDetectIr() any {
 		[]any{alSym("cbnz"), 9, ".La_cpu_sha_off"},
 		[]any{alSym("cbz"), 6, ".La_cpu_sha_st"},
 		[]any{alSym("tbz"), 8, 6, ".La_cpu_sha_off"},
+		[]any{alSym("movz"), 6, 2, 0},
+		[]any{alSym("tbz"), 8, 5, ".La_cpu_sha_st"},
 		[]any{alSym("movz"), 6, 1, 0},
 		[]any{alSym("b"), ".La_cpu_sha_st"},
 		[]any{alSym("lbl"), ".La_cpu_sha_off"},

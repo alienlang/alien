@@ -4,8 +4,10 @@
 ;;; Prints 0 on pass and preserves [SKIP] lines if node or bun is absent on the host.
 ;;; Compares bit-for-bit every output sample and every persistent slab region word (including `_adsp_sched`,
 ;;; `_adsp_stats`, header words, and `position()`) between `audio_rt.sched` and direct-emitted wasm32 binaries
-;;; (both unshared and shared variants) under V8 (Node) and JavaScriptCore (Bun) across all four Wave 1 unfused
-;;; kernels, a multi-node core-chain graph, a whole-bank-only kernel, and a full opcode/type torture kernel.
+;;; (both unshared and shared variants) under V8 (Node) and JavaScriptCore (Bun) across 24 audited modules:
+;;; all four Wave 1 kernels (including W1 dual-instance crossfade retirement & pending coalescing), multi-node
+;;; core chain, whole/partial banks, ops torture, W3 64-voice synth, W6 lookahead comp+lim, crossfaded biquad
+;;; inside a feedback delay loop, and cross-coupled stereo fractional ping-pong delay.
 
 (import result :as res)
 (import sh :as sh)
@@ -18,6 +20,7 @@
 (import audio_rt.graph :as gr)
 (import audio_rt.lower :as lw)
 (import audio_rt.kernels_w1 :as kw1)
+(import audio_rt.kernels_w2 :as kw2)
 (import audio_rt.wasm_layout :as wl)
 (import audio_rt.emit_wasm :as ew)
 
@@ -668,8 +671,83 @@
                         (cat "{\"op\":\"bank_commit\",\"bid\":0,\"n\":40,\"vals_hex\":" (json-f64-arr good-bank) ",\"want_rc\":0}")
                         (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events bg-good nil) ",\"want_rc\":0}")
                         (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events bg-unstab nil) ",\"want_rc\":0}"))
-                  (cdr sp)))))
-    (list sc1 sc2)))
+                  (cdr sp))))
+         ;; Full 140-frame crossfade warm-up + 2-group pending coalescing + BOTH retirements + exact-boundary split
+         ;; `[68, 60, 12]` + group stamped AT exact retirement frame 68 + mid-fade `bank_commit` cancellation!
+         (ins128 (list (clean-signal 128 0 0 nil) (clean-signal 128 3 0 nil)))
+         (ins12 (list (clean-signal 12 2 0 nil) (clean-signal 12 7 0 nil)))
+         (bg-pnd1 (list (sc/make-event (sc/EV-BANK) (sc/EV-FLAG-HEAD) 0 12 6 0.0)
+                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 5 12 0 0.4)
+                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 6 12 0 0.0)
+                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 7 12 0 0.0)
+                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 8 12 0 -0.3)
+                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 9 12 0 0.1)))
+         (bg-pnd2 (list (sc/make-event (sc/EV-BANK) (sc/EV-FLAG-HEAD) 0 20 6 0.0)
+                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 10 20 0 0.6)
+                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 11 20 0 0.0)
+                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 12 20 0 0.0)
+                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 13 20 0 -0.2)
+                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 14 20 0 0.05)))
+         (bg-at68 (list (sc/make-event (sc/EV-BANK) (sc/EV-FLAG-HEAD) 0 68 6 0.0)
+                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 0 68 0 0.5)
+                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 1 68 0 0.0)
+                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 2 68 0 0.0)
+                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 3 68 0 -0.1)
+                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 4 68 0 0.0)))
+         ;; Push bg-good (f4 -> retires at 68), bg-pnd1 (f12) & bg-pnd2 (f20) (coalesce -> fade #2 68..131, retires at 132!).
+         (st-xf0 (ok-st (sc/sched-ring-push-n p
+                          (ok-st (sc/sched-ring-push-n p (ok-st (sc/sched-ring-push-n p st1 bg-good) "xf p1") bg-pnd1) "xf p2")
+                          bg-pnd2) "xf p3"))
+         (pr-xf1 (run-proc-step p st-xf0 ins128 128))
+         ;; Run 12 more frames so fade #2 retires cleanly at frame 132.
+         (pr-xf2 (run-proc-step p (car pr-xf1) ins12 12))
+         ;; Exact-retirement-boundary split `[68, 60]` + `[12]` (ending first call right at frame 68 retirement!)
+         (sp-xf1 (run-split-chunks p wml st-xf0 ins128 (list 68 60) 0 nil))
+         (sp-xf2 (run-proc-step p (car sp-xf1) ins12 12))
+         ;; Also verify mid-fade `bank_commit` cancels active fade + pending and resets all state & BankRt!
+         (st-mid0 (ok-st (sc/sched-ring-push-n p (ok-st (sc/sched-ring-push-n p st1 bg-good) "mid p1") bg-pnd1) "mid p2"))
+         (pr-mid (run-proc-step p st-mid0 (list (clean-signal 32 0 0 nil) (clean-signal 32 3 0 nil)) 32))
+         (st-can (ok-st (sc/sched-bank-set p (car pr-mid) 0 good-bank) "bq cancel"))
+         (pr-can (run-proc-step p st-can (list (clean-signal 8 0 0 nil) (clean-signal 8 3 0 nil)) 8))
+         (sc3 (mk-scenario "xfade_coalesce_retire_140"
+                (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
+                      (cat "{\"op\":\"bank_commit\",\"bid\":0,\"n\":40,\"vals_hex\":" (json-f64-arr good-bank) ",\"want_rc\":0}")
+                      (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events bg-good nil) ",\"want_rc\":0}")
+                      (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events bg-pnd1 nil) ",\"want_rc\":0}")
+                      (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events bg-pnd2 nil) ",\"want_rc\":0}")
+                      (cdr pr-xf1)
+                      (cdr pr-xf2)
+                      (step-check-hdr (car pr-xf2))
+                      (step-check-regions p wml (car pr-xf2)))))
+         (sc4 (mk-scenario "xfade_exact_retire_split_68_60_12"
+                (append
+                  (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
+                        (cat "{\"op\":\"bank_commit\",\"bid\":0,\"n\":40,\"vals_hex\":" (json-f64-arr good-bank) ",\"want_rc\":0}")
+                        (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events bg-good nil) ",\"want_rc\":0}")
+                        (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events bg-pnd1 nil) ",\"want_rc\":0}")
+                        (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events bg-pnd2 nil) ",\"want_rc\":0}"))
+                  (append (cdr sp-xf1) (list (cdr sp-xf2) (step-check-hdr (car sp-xf2)) (step-check-regions p wml (car sp-xf2)))))))
+         (sc5 (mk-scenario "xfade_mid_fade_bank_commit_cancel"
+                (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
+                      (cat "{\"op\":\"bank_commit\",\"bid\":0,\"n\":40,\"vals_hex\":" (json-f64-arr good-bank) ",\"want_rc\":0}")
+                      (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events bg-good nil) ",\"want_rc\":0}")
+                      (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events bg-pnd1 nil) ",\"want_rc\":0}")
+                      (cdr pr-mid)
+                      (cat "{\"op\":\"bank_commit\",\"bid\":0,\"n\":40,\"vals_hex\":" (json-f64-arr good-bank) ",\"want_rc\":0}")
+                      (cdr pr-can)
+                      (step-check-hdr (car pr-can))
+                      (step-check-regions p wml (car pr-can)))))
+         ;; Stamp bg-at68 AT exact retirement boundary frame 68 and split `[68, 60]`!
+         (st-b68 (ok-st (sc/sched-ring-push-n p (ok-st (sc/sched-ring-push-n p st1 bg-good) "b68 p1") bg-at68) "b68 p2"))
+         (sp-b68 (run-split-chunks p wml st-b68 ins128 (list 68 60) 0 nil))
+         (sc6 (mk-scenario "xfade_event_at_exact_retire_68"
+                (append
+                  (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
+                        (cat "{\"op\":\"bank_commit\",\"bid\":0,\"n\":40,\"vals_hex\":" (json-f64-arr good-bank) ",\"want_rc\":0}")
+                        (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events bg-good nil) ",\"want_rc\":0}")
+                        (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events bg-at68 nil) ",\"want_rc\":0}"))
+                  (cdr sp-b68)))))
+    (list sc1 sc2 sc3 sc4 sc5 sc6)))
 
 ;; Scenario 3 (`svf16` W2, 4 x f32x4 SIMD128): adversarial inputs + param events + split vs unsplit.
 (def- svf16-scenarios ((p sc/Program)) -> (list str)
@@ -912,6 +990,134 @@
               (step-check-hdr (car pr))
               (step-check-regions p wml (car pr)))))))
 
+;; Scenario 9 (`synth64` W3, 64-voice independently addressable SIMD128 synth): per-voice gate & pitch automation + split vs unsplit.
+(def- synth64-scenarios ((p sc/Program)) -> (list str)
+  (let* ((wml (wl/wasm-layout-of p))
+         (ev (list (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 128 4 0 0.4)
+                   (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 64 7 0 0.0)
+                   (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 1 10 0 0.02)))
+         (st0 (ref-init p 48000))
+         (st1 (ok-st (sc/sched-ring-push-n p st0 ev) "w3 push"))
+         (pr (run-proc-step p st1 nil 16))
+         (sp (run-split-chunks p wml st1 nil (list 3 5 8) 0 nil)))
+    (list
+      (mk-scenario "unsplit_w3_synth64"
+        (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
+              (cat "{\"op\":\"ring_push_n\",\"n\":3,\"events\":" (json-events ev nil) ",\"want_rc\":0}")
+              (cdr pr)
+              (step-check-hdr (car pr))
+              (step-check-regions p wml (car pr))))
+      (mk-scenario "split_3_5_8_w3_synth64"
+        (append (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
+                      (cat "{\"op\":\"ring_push_n\",\"n\":3,\"events\":" (json-events ev nil) ",\"want_rc\":0}"))
+                (cdr sp))))))
+
+;; Scenario 10 (`comp_lim` W6, stereo lookahead compressor + limiter, latency=32): adversarial NaN/Inf + split vs unsplit.
+(def- comp-lim-scenarios ((p sc/Program)) -> (list str)
+  (let* ((wml (wl/wasm-layout-of p))
+         (ins (list (adv-signal 48 0 0 nil) (adv-signal 48 6 0 nil)))
+         (ev (list (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 0 8 0 0.2)
+                   (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 5 20 0 0.85)))
+         (st0 (ref-init p 48000))
+         (st1 (ok-st (sc/sched-ring-push-n p st0 ev) "w6 push"))
+         (pr (run-proc-step p st1 ins 48))
+         (sp (run-split-chunks p wml st1 ins (list 7 17 24) 0 nil)))
+    (list
+      (mk-scenario "unsplit_w6_comp_lim"
+        (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
+              (cat "{\"op\":\"ring_push_n\",\"n\":2,\"events\":" (json-events ev nil) ",\"want_rc\":0}")
+              (cdr pr)
+              (step-check-hdr (car pr))
+              (step-check-regions p wml (car pr))))
+      (mk-scenario "split_7_17_24_w6_comp_lim"
+        (append (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
+                      (cat "{\"op\":\"ring_push_n\",\"n\":2,\"events\":" (json-events ev nil) ",\"want_rc\":0}"))
+                (cdr sp))))))
+
+;; Scenario 11 (`xf_fb_loop`): crossfaded biquad inside a graph-level `NDelayInt` feedback delay loop.
+(def- xf-fb-loop-program () -> sc/Program
+  (let* ((ps (list (gr/make-gparam 0 "d" 1.0 16.0 4.0 0.0)
+                   (gr/make-gparam 1 "fb" -0.9 0.9 0.0 1.0)))
+         (bk (gr/make-gbank 0 "fbq" 1 t 100.0 0.001 (list 0.5 0.0 0.0 0.0 0.0) 8 8))
+         (n0 (gr/make-gnode 0 "dl" (gr/NDelayInt 1 16 0 1) (list (gr/GNodePort 2 0))))
+         (n1 (gr/make-gnode 1 "bq" (gr/NBiquad 1 1 0) (list (gr/GNodePort 0 0))))
+         (n2 (gr/make-gnode 2 "mx" (gr/NMix 2 1) (list (gr/GIn 0) (gr/GNodePort 1 0))))
+         (g (gr/make-graph "adsp_xf_fb" 64 1 1 (list 48000) 6 32 8 nil 131072 ps (list bk)
+                           (list n0 n1 n2) (list (gr/GNodePort 2 0)))))
+    (must-lower g)))
+
+;; Scenarios for `xf_fb_loop`: live crossfade + pending coalescing inside a delayed feedback cycle, split vs unsplit.
+(def- xf-fb-scenarios ((p sc/Program)) -> (list str)
+  (let* ((wml (wl/wasm-layout-of p))
+         (ins (list (clean-signal 32 1 0 nil)))
+         (ev1 (list (sc/make-event (sc/EV-BANK) (sc/EV-FLAG-HEAD) 0 4 6 0.0)
+                    (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 0 4 0 0.7)
+                    (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 1 4 0 0.05)
+                    (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 2 4 0 0.0)
+                    (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 3 4 0 -0.2)
+                    (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 4 4 0 0.05)))
+         (ev2 (list (sc/make-event (sc/EV-BANK) (sc/EV-FLAG-HEAD) 0 7 6 0.0)
+                    (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 0 7 0 0.35)
+                    (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 1 7 0 0.0)
+                    (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 2 7 0 0.0)
+                    (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 3 7 0 -0.1)
+                    (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 4 7 0 0.0)))
+         (st0 (ref-init p 48000))
+         (st1 (ok-st (sc/sched-ring-push-n p (ok-st (sc/sched-ring-push-n p st0 ev1) "xfb1") ev2) "xfb2"))
+         (pr (run-proc-step p st1 ins 32))
+         (sp (run-split-chunks p wml st1 ins (list 6 9 7 10) 0 nil)))
+    (list
+      (mk-scenario "unsplit_xf_fb_loop"
+        (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
+              (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events ev1 nil) ",\"want_rc\":0}")
+              (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events ev2 nil) ",\"want_rc\":0}")
+              (cdr pr)
+              (step-check-hdr (car pr))
+              (step-check-regions p wml (car pr))))
+      (mk-scenario "split_6_9_7_10_xf_fb_loop"
+        (append (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
+                      (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events ev1 nil) ",\"want_rc\":0}")
+                      (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events ev2 nil) ",\"want_rc\":0}"))
+                (cdr sp))))))
+
+;; Scenario 12 (`ping_pong`): cross-coupled stereo fractional feedback delay loop.
+(def- ping-pong-program () -> sc/Program
+  (let* ((ps (list (gr/make-gparam 0 "dl" 1.0 16.0 2.5 0.0)
+                   (gr/make-gparam 1 "dr" 1.0 16.0 3.25 0.0)
+                   (gr/make-gparam 2 "fb0" -0.9 0.9 0.0 1.0)
+                   (gr/make-gparam 3 "g" 0.0 2.0 0.6 0.0)))
+         (n0 (gr/make-gnode 0 "dl_l" (gr/NDelayFrac 1 16 0 2) (list (gr/GNodePort 4 0))))
+         (n1 (gr/make-gnode 1 "dl_r" (gr/NDelayFrac 1 16 1 2) (list (gr/GNodePort 5 0))))
+         (n2 (gr/make-gnode 2 "gl" (gr/NGain 1 3) (list (gr/GNodePort 0 0))))
+         (n3 (gr/make-gnode 3 "gr" (gr/NGain 1 3) (list (gr/GNodePort 1 0))))
+         (n4 (gr/make-gnode 4 "ml" (gr/NMix 2 1) (list (gr/GIn 0) (gr/GNodePort 3 0))))
+         (n5 (gr/make-gnode 5 "mr" (gr/NMix 2 1) (list (gr/GIn 1) (gr/GNodePort 2 0))))
+         (g (gr/make-graph "adsp_pingpong" 64 2 2 (list 48000) 5 16 8 nil 65536 ps nil
+                           (list n0 n1 n2 n3 n4 n5) (list (gr/GNodePort 4 0) (gr/GNodePort 5 0)))))
+    (must-lower g)))
+
+;; Scenarios for `ping_pong`: live delay-time modulation inside a cross-coupled fractional feedback loop.
+(def- ping-pong-scenarios ((p sc/Program)) -> (list str)
+  (let* ((wml (wl/wasm-layout-of p))
+         (ins (list (clean-signal 24 0 0 nil) (clean-signal 24 5 0 nil)))
+         (ev (list (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 0 7 0 4.25)
+                   (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 3 13 0 0.4)))
+         (st0 (ref-init p 48000))
+         (st1 (ok-st (sc/sched-ring-push-n p st0 ev) "pp push"))
+         (pr (run-proc-step p st1 ins 24))
+         (sp (run-split-chunks p wml st1 ins (list 5 8 11) 0 nil)))
+    (list
+      (mk-scenario "unsplit_ping_pong"
+        (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
+              (cat "{\"op\":\"ring_push_n\",\"n\":2,\"events\":" (json-events ev nil) ",\"want_rc\":0}")
+              (cdr pr)
+              (step-check-hdr (car pr))
+              (step-check-regions p wml (car pr))))
+      (mk-scenario "split_5_8_11_ping_pong"
+        (append (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
+                      (cat "{\"op\":\"ring_push_n\",\"n\":2,\"events\":" (json-events ev nil) ",\"want_rc\":0}"))
+                (cdr sp))))))
+
 ;; Run `wasm_oracle.mjs` under engine `eng-name` (looked up via `sh/which`), printing `[SKIP]` when absent
 ;; and requiring a structured `[OK] wasm_oracle (<eng>-...): <want-mods> modules bit-exact` completion marker.
 (def- run-engine ((root str) (spec-path str) (eng-name str) (want-mods i64)) -> i64 (!io !fs-ro !exec)
@@ -949,6 +1155,10 @@
          (op (ops-unfused-program))
          (wb (whole-bank-program))
          (pm (partial-multi-program))
+         (w3 (kw2/w3-synth64 nil))
+         (w6 (kw2/w6-comp-lim nil))
+         (xfb (xf-fb-loop-program))
+         (pp (ping-pong-program))
          (chunk8 (fill-ring-evs 8 0 nil))
          (sc-full
            (mk-scenario "ring_full_rejection"
@@ -965,13 +1175,17 @@
          (c6 (build-case-json tdir "ops_u" op (ops-u-scenarios op)))
          (c7 (build-case-json tdir "whole_bank_u" wb (whole-bank-scenarios wb)))
          (c8 (build-case-json tdir "partial_multi_u" pm (partial-multi-scenarios pm)))
+         (c9 (build-case-json tdir "synth64" w3 (synth64-scenarios w3)))
+         (c10 (build-case-json tdir "comp_lim" w6 (comp-lim-scenarios w6)))
+         (c11 (build-case-json tdir "xf_fb_loop" xfb (xf-fb-scenarios xfb)))
+         (c12 (build-case-json tdir "ping_pong" pp (ping-pong-scenarios pp)))
          (spec-path (sh/path-join tdir "oracle_spec.json"))
-         (_w (write-file spec-path (cat "{\"cases\":[" (join-sep (list c1 c2 c3 c4 c5 c6 c7 c8) "," t "") "]}\n")))
-         (_n (run-engine root spec-path "node" 16))
-         (_b (run-engine root spec-path "bun" 16)))
+         (_w (write-file spec-path (cat "{\"cases\":[" (join-sep (list c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12) "," t "") "]}\n")))
+         (_n (run-engine root spec-path "node" 24))
+         (_b (run-engine root spec-path "bun" 24)))
     0))
 
-;; Main test entry: generate all 16 wasm32 modules + golden JSON oracle vectors and verify in V8 (Node) and JSC (Bun).
+;; Main test entry: generate all 24 wasm32 modules + golden JSON oracle vectors and verify in V8 (Node) and JSC (Bun).
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((root (repo-root)))
     (sh/with-temp-dir "audio_rt_wasm"

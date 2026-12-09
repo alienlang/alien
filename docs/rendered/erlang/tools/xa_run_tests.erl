@@ -1638,6 +1638,9 @@ xrt_compiler_modules() ->
         "src/xa_air_rt_w1_data_aead.aln",
         "src/xa_air_rt_w1_data_blake2b.aln",
         "src/xa_air_rt_w1_data_sha1.aln",
+        "src/xa_air_rt_w1_data_hmac.aln",
+        "src/xa_air_rt_w1_data_modexp.aln",
+        "src/xa_air_rt_w1_data_siv.aln",
         "src/xa_air_rt_w1_sys.aln",
         "src/xa_air_rt_w1_sys_gc.aln",
         "src/xa_air_rt_w1_sys_gc_b.aln",
@@ -1759,6 +1762,7 @@ xrt_compiler_modules() ->
         "src/xa_comp_modscope.aln",
         "src/xa_comp_word.aln",
         "src/xa_comp_aead_x64.aln",
+        "src/xa_comp_aead_simd_x64.aln",
         "src/xa_comp_aead_a64.aln",
         "src/xa_dwarf_cfi.aln",
         "src/xa_dwarf.aln",
@@ -2882,6 +2886,22 @@ xrt_mt_ml_jobs(Cfg) ->
             Env,
             Wd,
             180
+        ),
+        xrt_cmd_job(
+            "r2-r3-crc32-adler32",
+            "",
+            xrt_aln_script(Repo, "tests/multi_target/r2_r3_crc32_adler32_test.aln", nil),
+            Env,
+            Wd,
+            180
+        ),
+        xrt_cmd_job(
+            "w13a-csp-targets",
+            "",
+            xrt_aln_script(Repo, "tests/multi_target/w13a_csp_targets_test.aln", nil),
+            Env,
+            Wd,
+            300
         )
     ].
 
@@ -3227,6 +3247,18 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
                 NeedCd,
                 "avx2wide",
                 xrt_aln_script(Repo, "tests/compiler/avx2_wide_map_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "w13a-a64-cold-call",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "w13acsp",
+                xrt_aln_script(Repo, "tests/compiler/w13a_a64_cold_call_test.aln", nil),
                 EnvS
             ])
         ),

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 198 fns, 0 structs | 15 effectful]
+// [Alien pure view (go) | 200 fns, 0 structs | 15 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2150,6 +2150,35 @@ func xaParAddEventDefs(evts any, tbl any, acc any) any {
 	}
 }
 
+// Pack bytes `[lo, hi)` (`1 <= hi - lo <= 6`) of `s` little-endian into a fixnum code chunk (`len` in bits 56..63).
+// local
+func xaParPackStrWord(s any, lo any, hi any, shift any, acc any) any {
+	if (lo >= hi) {
+		return acc
+	} else {
+		return xaParPackStrWord(
+			s,
+			alWrap((lo + 1)),
+			hi,
+			alWrap((shift + 8)),
+			(acc | alWrap(alShl(alAt(s, lo), shift))),
+		)
+	}
+}
+
+// Split a raw byte-string chunk in reverse code accumulator `cacc` into 1..6 byte packed fixnum chunks for `i64-vec`.
+// local
+func xaParPackStr(s any, pos any, cacc any, revIdx any, pkFwd any, relsFwd any) any {
+	if (pos <= 0) {
+		return xaParPackCacc(cacc, revIdx, pkFwd, relsFwd)
+	} else {
+		k := func() any { if (pos >= 6) { return 6 }; return pos }()
+		lo := alWrap((pos - k))
+		w := xaParPackStrWord(s, lo, pos, 0, alWrap(alShl(k, 56)))
+		return xaParPackStr(s, lo, cacc, alWrap((revIdx + 1)), alCons(w, pkFwd), relsFwd)
+	}
+}
+
 // Pack a chunk's mixed byte-word/relocation accumulator into a compact `i64-vec` plus an indexed relocation list for fast worker transfer.
 func xaParPackCacc(cacc any, revIdx any, pkFwd any, relsFwd any) any {
 	if (cacc == nil) {
@@ -2163,6 +2192,8 @@ func xaParPackCacc(cacc any, revIdx any, pkFwd any, relsFwd any) any {
 				alCons(0, pkFwd),
 				alCons(alCons(revIdx, el), relsFwd),
 			)
+		} else if stringp(el) {
+			return xaParPackStr(el, alLen(el), alTail(cacc), revIdx, pkFwd, relsFwd)
 		} else {
 			return xaParPackCacc(alTail(cacc), alWrap((revIdx + 1)), alCons(el, pkFwd), relsFwd)
 		}
