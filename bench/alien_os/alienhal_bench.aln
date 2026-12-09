@@ -392,6 +392,33 @@
     (let ((r (nvme-qd1-step qual q (fx* (fxand i 255) 8))))
       (if (fx< (cdr r) 0) -1 (nvme-batch qual (car r) (fx+ i 1) n (fx+ acc (cdr r)))))))
 
+;; Run a 70-command NVMe QD1 batch crossing ring wraps and CQ phase flips.
+(def- nvme-qd1-batch-70 ((qual nvme/NvmeQual)) -> i64
+  (nvme-batch qual (nvme/nvme-q-init 1 32) 0 70 0))
+
+;; Execute one NVMe QD1 step with high-PRP1 byte 28 flipped for post-wrap negative regression testing.
+(def- nvme-qd1-step-flip28 ((qual nvme/NvmeQual) (q nvme/NvmeQueueState) (slba i64)) -> (pair nvme/NvmeQueueState i64)
+  (let* ((cid (nvme/nvme-q-alloc-cid q))
+         (pl (res/ok-val (nvme/nvme-build-prp 1048576 4096 65536 4194304 131072 65536)))
+         (sqe (set-byte (res/ok-val (nvme/nvme-build-sqe-rw-plan (nvme/NVME-IO-WRITE) cid 1 qual pl slba 8 t)) 28 1))
+         (q1 (res/ok-val (nvme/nvme-q-submit q cid (nvme/NVME-IO-WRITE) 1 0)))
+         (cqe-raw (make-cqe-bytes (nvme/nvmequeuestate-sq-tail q1) 1 cid (nvme/nvmequeuestate-cq-phase q1)))
+         (cqe (res/ok-val (nvme/nvme-decode-cqe cqe-raw)))
+         (mr (nvme/nvme-q-match-cqe q1 cqe))
+         (q2 (nvme/nvmematchres-q mr))
+         (sub-pos (match (nvme/nvmematchres-proof mr)
+                    ((res/Some pf) (nvme/nvmecqematch-submit-pos pf))
+                    ((res/None) -1)))
+         (dig (nvme-sqe-state-digest sqe q2 sub-pos (nvme/nvmecqe-cid cqe) (nvme/nvmecqe-status cqe))))
+    (cons q2 (if (and (nvme/nvmematchres-ok mr) (fx>= sub-pos 0)) dig -1))))
+
+;; Run n NVMe QD1 steps, corrupting high PRP1 (byte 28) only when i >= flip-from.
+(def- nvme-batch-flip-from ((qual nvme/NvmeQual) (q nvme/NvmeQueueState) (i i64) (n i64) (flip-from i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((slba (fx* (fxand i 255) 8))
+           (r (if (fx>= i flip-from) (nvme-qd1-step-flip28 qual q slba) (nvme-qd1-step qual q slba))))
+      (if (fx< (cdr r) 0) -1 (nvme-batch-flip-from qual (car r) (fx+ i 1) n flip-from (fx+ acc (cdr r)))))))
+
 ;; Mix one ACPI GAS struct into digest h (matches C11 mix_gas).
 (def- mix-acpi-gas ((h i64) (g acpi/AcpiGas)) -> i64
   (mix64 (mix32 (mix32 (mix32 (mix32 h (acpi/acpigas-space-id g))
@@ -904,74 +931,11 @@
         (ascii-ok-p s (fx+ i 1))
         nil))))
 
-;; Skip ASCII whitespace in s starting at index i.
-(def- skip-ws ((s str) (i i64)) -> i64
-  (if (fx>= i (len s)) i
-    (let ((b (byte s i)))
-      (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) (skip-ws s (fx+ i 1)) i))))
-
-;; Scan from just after opening quote of a JSON string to index just after closing quote, or -1.
-(def- scan-json-str-end ((s str) (i i64)) -> i64
-  (if (fx>= i (len s)) -1
-    (let ((b (byte s i)))
-      (cond ((fx= b 34) (fx+ i 1))
-            ((fx= b 92) (scan-json-str-end s (fx+ i 2)))
-            (t (scan-json-str-end s (fx+ i 1)))))))
-
-;; Scan from opening '{' of a JSON object to index just after its matching '}', or -1.
-(def- scan-json-obj-end ((s str) (i i64) (depth i64)) -> i64
-  (if (fx>= i (len s)) -1
-    (let ((b (byte s i)))
-      (cond ((fx= b 34) (let ((j (scan-json-str-end s (fx+ i 1))))
-                          (if (fx< j 0) -1 (scan-json-obj-end s j depth))))
-            ((fx= b 123) (scan-json-obj-end s (fx+ i 1) (fx+ depth 1)))
-            ((fx= b 125) (if (fx= depth 1) (fx+ i 1) (scan-json-obj-end s (fx+ i 1) (fx- depth 1))))
-            (t (scan-json-obj-end s (fx+ i 1) depth))))))
-
-;; Find the value start index for top-level key inside JSON object string obj (depth 1 only), or -1.
-(def- find-top-val-pos ((obj str) (key str) (i i64) (depth i64)) -> i64
-  (if (fx>= i (len obj)) -1
-    (let ((b (byte obj i)))
-      (cond
-        ((fx= b 123) (find-top-val-pos obj key (fx+ i 1) (fx+ depth 1)))
-        ((fx= b 125) (if (fx<= depth 1) -1 (find-top-val-pos obj key (fx+ i 1) (fx- depth 1))))
-        ((fx= b 34)
-         (let ((j (scan-json-str-end obj (fx+ i 1))))
-           (if (fx< j 0) -1
-             (let ((k-end (skip-ws obj j)))
-               (if (and (fx= depth 1) (fx< k-end (len obj)) (fx= (byte obj k-end) 58)
-                        (equal (sub obj (fx+ i 1) (fx- j 1)) key))
-                 (skip-ws obj (fx+ k-end 1))
-                 (find-top-val-pos obj key j depth))))))
-        (t (find-top-val-pos obj key (fx+ i 1) depth))))))
-
-;; Extract the exact top-level {...} object slice bound to key inside JSON object obj, or "".
-(def- json-top-obj-slice ((obj str) (key str)) -> str
-  (let ((vp (find-top-val-pos obj key 0 0)))
-    (if (or (fx< vp 0) (fx>= vp (len obj)) (not (fx= (byte obj vp) 123))) ""
-      (let ((en (scan-json-obj-end obj vp 0)))
-        (if (fx< en 0) "" (sub obj vp en))))))
-
-;; True iff byte at pos in s is a JSON value delimiter (',' '}' whitespace or EOF).
-(def- json-delim-p ((s str) (pos i64)) -> bool
-  (if (fx>= pos (len s)) t
-    (let ((b (byte s pos)))
-      (or (fx= b 44) (fx= b 125) (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))))
-
-;; True iff key at top level (depth 1) of JSON object obj is bound to literal true or false (never null).
-(def- json-top-bool-p ((obj str) (key str)) -> bool
-  (let ((vp (find-top-val-pos obj key 0 0)))
-    (if (fx< vp 0) nil
-      (or (and (fx<= (fx+ vp 4) (len obj)) (equal (sub obj vp (fx+ vp 4)) "true")
-               (json-delim-p obj (fx+ vp 4)))
-          (and (fx<= (fx+ vp 5) (len obj)) (equal (sub obj vp (fx+ vp 5)) "false")
-               (json-delim-p obj (fx+ vp 5)))))))
-
-;; Verify all required keys exist both in parsed map ts and as explicit booleans in raw object slice ts-raw.
-(def- check-target-bools ((ts (map str any)) (ts-raw str) (keys (list str))) -> bool
+;; Verify all required keys exist in parsed map ts as explicit JSON booleans (never null).
+(def- check-target-bools ((ts (map str any)) (keys (list str))) -> bool
   (cond ((null keys) t)
-        ((not (and (has ts (car keys)) (json-top-bool-p ts-raw (car keys)))) nil)
-        (t (check-target-bools ts ts-raw (cdr keys)))))
+        ((not (and (has ts (car keys)) (json/json-bool-p (get ts (car keys))))) nil)
+        (t (check-target-bools ts (cdr keys)))))
 
 ;; True iff s starting at '&' (index i) is a standard XML character entity.
 (def- xml-entity-ok-p ((s str) (i i64)) -> bool
@@ -1000,14 +964,17 @@
             ((and (fx= b 38) (not (xml-entity-ok-p s i))) -1)
             (t (xml-scan-tag-end s (fx+ i 1) in-q))))))
 
-;; Pure-Alien XML tag-balance and entity well-formedness loop over s.
-(def- xml-wf-loop ((s str) (i i64) (stk (list str)) (seen-root bool)) -> bool
-  (if (fx>= i (len s)) (and seen-root (null stk))
+;; Pure-Alien XML single-root tag-balance and entity well-formedness loop over s.
+(def- xml-wf-loop ((s str) (i i64) (stk (list str)) (roots i64)) -> bool
+  (if (fx>= i (len s)) (and (fx= roots 1) (null stk))
     (let ((b (byte s i)))
       (cond
-        ((fx= b 38) (if (xml-entity-ok-p s i) (xml-wf-loop s (fx+ i 1) stk seen-root) nil))
+        ((fx= b 38) (if (and (not (null stk)) (xml-entity-ok-p s i)) (xml-wf-loop s (fx+ i 1) stk roots) nil))
         ((fx= b 62) nil)
-        ((not (fx= b 60)) (xml-wf-loop s (fx+ i 1) stk seen-root))
+        ((not (fx= b 60))
+         (if (and (null stk) (not (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))))
+           nil
+           (xml-wf-loop s (fx+ i 1) stk roots)))
         ((fx>= (fx+ i 1) (len s)) nil)
         ((fx= (byte s (fx+ i 1)) 47)
          (let* ((ne (xml-scan-name s (fx+ i 2)))
@@ -1015,84 +982,61 @@
            (if (or (fx= ne (fx+ i 2)) (fx>= ne (len s)) (not (fx= (byte s ne) 62))
                    (null stk) (not (equal (car stk) ename)))
              nil
-             (xml-wf-loop s (fx+ ne 1) (cdr stk) seen-root))))
+             (xml-wf-loop s (fx+ ne 1) (cdr stk) roots))))
         (t
          (let* ((ne (xml-scan-name s (fx+ i 1)))
                 (ename (sub s (fx+ i 1) ne))
-                (gt (xml-scan-tag-end s ne nil)))
-           (if (or (fx= ne (fx+ i 1)) (fx< gt 0)) nil
+                (gt (xml-scan-tag-end s ne nil))
+                (nroots (if (null stk) (fx+ roots 1) roots)))
+           (if (or (fx= ne (fx+ i 1)) (fx< gt 0) (fx> nroots 1)) nil
              (let ((self-close (fx= (byte s (fx- gt 1)) 47)))
                (if self-close
-                 (xml-wf-loop s (fx+ gt 1) stk t)
-                 (xml-wf-loop s (fx+ gt 1) (cons ename stk) t))))))))))
+                 (xml-wf-loop s (fx+ gt 1) stk nroots)
+                 (xml-wf-loop s (fx+ gt 1) (cons ename stk) nroots))))))))))
 
-;; Return true iff raw is well-formed XML with root <svg ...>...</svg> and balanced tags.
+;; Return true iff raw is well-formed XML with a single root <svg ...>...</svg> and balanced tags.
 (def- xml-well-formed-p ((raw str)) -> bool
-  (and (s/starts-with raw "<svg ") (s/ends-with raw "</svg>") (xml-wf-loop raw 0 nil nil)))
+  (and (s/starts-with raw "<svg ") (s/ends-with raw "</svg>") (xml-wf-loop raw 0 nil 0)))
 
-;; Verify row label appears on line k, followed immediately by Alien value (k+1) and C11 value (k+2).
-(def- check-svg-row-loop ((lines (list str)) (lbl-m str) (a-m str) (c-m str)) -> bool
-  (cond ((null lines) nil)
-        ((fx>= (string-find (car lines) lbl-m 0) 0)
-         (let ((r1 (cdr lines)))
-           (if (or (null r1) (null (cdr r1))) nil
-             (and (fx>= (string-find (car r1) a-m 0) 0)
-                  (fx>= (string-find (car (cdr r1)) c-m 0) 0)))))
-        (t (check-svg-row-loop (cdr lines) lbl-m a-m c-m))))
-
-;; Bind one SVG row label to its exact Alien and C11 plotted value lines.
-(def- check-svg-row ((lines (list str)) (lbl str) (a-txt str) (c-txt str)) -> bool
-  (check-svg-row-loop lines (cat ">" lbl "</text>") (cat ">" a-txt "</text>") (cat ">" c-txt "</text>")))
-
-;; Validate SVG text for ASCII, pure-Alien XML well-formedness, viewBox, and row-bound values from m.
-(def- validate-svg-str ((raw str) (m (map str any))) -> bool
-  (let* ((trimmed (s/trim raw))
-         (lines (s/split-lines trimmed))
-         (nat (get m "alien_native_x64"))
+;; Re-render the canonical Light or Dark SVG directly from parsed alienhal_results.json map m.
+(def- canonical-svg-from-json ((dark bool) (m (map str any))) -> str
+  (let* ((nat (get m "alien_native_x64"))
          (c11 (get m "c11_o3_native"))
          (s2 (get (get m "alien_s_s2_leaf") "timepage_seqlock_ns"))
          (t3-gz (get (get (get m "footprint") "T3-Wasm") "stripped_gzip_bytes")))
-    (and (ascii-ok-p trimmed 0)
-         (fx>= (string-find trimmed "viewBox=\"0 0 386 " 0) 0)
-         (xml-well-formed-p trimmed)
-         (fx>= (string-find trimmed (cat ">T3-Wasm stripped: " (str (fx/ t3-gz 1024)) " KiB gzip</text>") 0) 0)
-         (check-svg-row lines "Root 5: DMA Map Policy Check"
-           (cat "Alien: " (fmt2 (f64 (get (get nat "root5_ns") "p50"))) " ns")
-           (cat "C11 -O3: " (fmt2 (f64 (get (get c11 "root5_ns") "p50"))) " ns"))
-         (check-svg-row lines "Root 14: Time Cert Policy Check"
-           (cat "Alien: " (fmt2 (f64 (get (get nat "root14_ns") "p50"))) " ns")
-           (cat "C11 -O3: " (fmt2 (f64 (get (get c11 "root14_ns") "p50"))) " ns"))
-         (check-svg-row lines "TimePage Seqlock (S2 Leaf)"
-           (cat "Alien: " (fmt2 (f64 (get s2 "p50"))) " ns")
-           (cat "C11 -O3: " (fmt2 (f64 (get (get c11 "timepage_seqlock_ns") "p50"))) " ns"))
-         (check-svg-row lines "NVMe 4 KiB QD1 (Mutable C Base)"
-           (cat "Alien: " (fmt2 (f64 (get (get nat "nvme_4k_qd1_ns") "p50"))) " ns")
-           (cat "C11 -O3: " (fmt2 (f64 (get (get c11 "nvme_4k_qd1_ns") "p50"))) " ns"))
-         (check-svg-row lines "FDT 64 KiB (Tree vs C Scan)"
-           (cat "Alien: " (fmt2 (f64 (get (get nat "fdt_64k_us") "p50"))) " us")
-           (cat "C11 -O3: " (fmt2 (f64 (get (get c11 "fdt_64k_us") "p50"))) " us"))
-         (check-svg-row lines "ACPI walk (C 1-pass)"
-           (cat "Alien: " (fmt2 (f64 (get (get nat "acpi_walk_us") "p50"))) " us")
-           (cat "C11 -O3: " (fmt2 (f64 (get (get c11 "acpi_walk_us") "p50"))) " us")))))
+    (render-svg dark
+      (f64 (get (get nat "root5_ns") "p50")) (f64 (get (get c11 "root5_ns") "p50"))
+      (f64 (get (get nat "root14_ns") "p50")) (f64 (get (get c11 "root14_ns") "p50"))
+      (f64 (get s2 "p50")) (f64 (get (get c11 "timepage_seqlock_ns") "p50"))
+      (f64 (get (get nat "nvme_4k_qd1_ns") "p50")) (f64 (get (get c11 "nvme_4k_qd1_ns") "p50"))
+      (f64 (get (get nat "fdt_64k_us") "p50")) (f64 (get (get c11 "fdt_64k_us") "p50"))
+      (f64 (get (get nat "acpi_walk_us") "p50")) (f64 (get (get c11 "acpi_walk_us") "p50"))
+      t3-gz)))
 
-;; Verify one SVG file using pure-Alien XML + row-bound checks, plus xmllint when present.
-(def- check-svg-file ((path str) (m (map str any))) -> bool (!fs-ro !io !exec)
+;; Validate SVG text for ASCII, pure-Alien single-root XML well-formedness, and byte-exact canonical rendering.
+(def- validate-svg-str ((raw str) (dark bool) (m (map str any))) -> bool
+  (and (ascii-ok-p raw 0)
+       (xml-well-formed-p (s/trim raw))
+       (equal raw (canonical-svg-from-json dark m))))
+
+;; Verify one SVG file using pure-Alien single-root XML + byte-exact canonical checks, plus xmllint when present.
+(def- check-svg-file ((path str) (dark bool) (m (map str any))) -> bool (!fs-ro !io !exec)
   (if (not (sh/file-p path))
     (progn (print-err (cat "[FAIL] missing SVG: " path)) nil)
     (let* ((raw (read-file path))
-           (pure-ok (validate-svg-str raw m))
+           (pure-ok (validate-svg-str raw dark m))
            (has-xml (fx= (at (sh/exec-cmd (list "sh" "-c" "command -v xmllint >/dev/null 2>&1") "") 0) 0))
            (xml-ok (if has-xml (fx= (at (sh/exec-cmd (list "xmllint" "--noout" path) "") 0) 0)
                      (progn (print (cat "[SKIP] xmllint (" path "): xmllint not found (pure-Alien XML check ran)")) t))))
       (if (and pure-ok xml-ok) t (progn (print-err (cat "[FAIL] invalid or stale SVG: " path)) nil)))))
 
-;; Validate raw alienhal_results.json string via parsed-path checks and exact object-slice boolean checks.
+;; Validate raw alienhal_results.json string via duplicate-rejecting json/parse-unique and parsed boolean checks.
 (def- validate-results-json-str ((raw str)) -> (res/Option (map str any))
   (let ((tkeys (list "root5_native_lt_60ns" "root14_native_lt_15ns" "root24_native_lt_15ns"
                      "roots_wasm_lt_2us" "timepage_s2_lt_25ns" "acpi_lt_50us"
                      "nvme_le_1x_c" "fdt_le_1x_c" "t0_t1_zero_forbidden_bytes"
                      "t0_hal_text_le_24kib" "t0_hal_data_le_8kib"))
-        (pr (json/parse raw)))
+        (pr (json/parse-unique raw)))
     (if (not (and (ascii-ok-p raw 0) (car pr)))
       (res/None)
       (let* ((m (cdr pr))
@@ -1100,18 +1044,20 @@
              (c11 (get m "c11_o3_native"))
              (fp (get m "footprint"))
              (bn (get m "baseline_notes"))
-             (ts-raw (json-top-obj-slice raw "targets_status"))
-             (s2-outer (json-top-obj-slice raw "alien_s_s2_leaf"))
-             (s2-raw (json-top-obj-slice s2-outer "timepage_seqlock_ns"))
-             (wm-raw (json-top-obj-slice raw "alien_wasm32"))
+             (s2-ok (and (has m "alien_s_s2_leaf")
+                         (let ((s2-o (get m "alien_s_s2_leaf")))
+                           (and (has s2-o "timepage_seqlock_ns")
+                                (let ((s2-t (get s2-o "timepage_seqlock_ns")))
+                                  (and (has s2-t "skipped") (json/json-bool-p (get s2-t "skipped"))))))))
+             (wm-ok (and (has m "alien_wasm32")
+                         (let ((wm (get m "alien_wasm32")))
+                           (and (has wm "skipped") (json/json-bool-p (get wm "skipped"))))))
              (ok (and (equal (get m "schema") "alien-os-hw-hal-bench-v1")
                       (has m "baseline_notes") (has bn "nvme_4k_qd1") (has bn "fdt_64k") (has bn "acpi_walk")
                       (fx> (len (get bn "nvme_4k_qd1")) 0) (fx> (len (get bn "fdt_64k")) 0)
                       (fx> (len (get bn "acpi_walk")) 0)
-                      (has m "alien_s_s2_leaf") (has m "alien_wasm32") (has m "targets_status")
-                      (check-target-bools (get m "targets_status") ts-raw tkeys)
-                      (json-top-bool-p s2-raw "skipped")
-                      (json-top-bool-p wm-raw "skipped")
+                      s2-ok wm-ok (has m "targets_status")
+                      (check-target-bools (get m "targets_status") tkeys)
                       (f64> (f64 (get (get nat "root5_ns") "p50")) 0.0)
                       (f64> (f64 (get (get nat "root14_ns") "p50")) 0.0)
                       (f64> (f64 (get (get nat "root24_ns") "p50")) 0.0)
@@ -1152,12 +1098,18 @@
          (sqe-corrupt (set-byte sqe0 28 1))
          (nv-prp-ok (not (fx= (nvme-sqe-state-digest sqe0 q0 0 1 0)
                               (nvme-sqe-state-digest sqe-corrupt q0 0 1 0))))
-         ;; 3a. JSON null target + unrelated decoy object must be rejected
+         ;; 2b. Flipping high PRP1 ONLY after CQ phase flip / wrap (step >= 64) must change 70-command digest
+         (nv-wrap-prp-ok (not (fx= (nvme-qd1-batch-70 qual)
+                                   (nvme-batch-flip-from qual (nvme/nvme-q-init 1 32) 0 70 64 0))))
+         ;; 3a. JSON null target + unrelated decoy object AND duplicate-key null bypass must be rejected
          (jraw (read-file "bench/alien_os/alienhal_results.json"))
          (jmut (str-replace-first
                  (str-replace-first jraw "\"t0_hal_text_le_24kib\":false" "\"t0_hal_text_le_24kib\":null")
                  "\"schema\":" "\"decoy\":{\"t0_hal_text_le_24kib\":false},\"schema\":"))
          (json-neg-ok (match (validate-results-json-str jmut) ((res/None) t) ((res/Some _) nil)))
+         (jdup (str-replace-first jraw "\"root5_native_lt_60ns\":true"
+                 "\"root5_native_lt_60ns\":true,\"root5_native_lt_60ns\":null"))
+         (json-dup-ok (match (validate-results-json-str jdup) ((res/None) t) ((res/Some _) nil)))
          ;; 3b. Swapping Root 5 and Root 14 SVG values must be rejected
          (sraw (read-file "bench/alien_os/alienhal_bench_light.svg"))
          (nat (get m "alien_native_x64"))
@@ -1165,9 +1117,15 @@
          (r14-a (cat "Alien: " (fmt2 (f64 (get (get nat "root14_ns") "p50"))) " ns"))
          (smut (str-replace-first (str-replace-first (str-replace-first sraw r5-a "__TMP_R5__") r14-a r5-a)
                                   "__TMP_R5__" r14-a))
-         (svg-swap-ok (not (validate-svg-str smut m)))
-         ;; 3c. Unbalanced XML tag must be rejected by pure-Alien XML checker
+         (svg-swap-ok (not (validate-svg-str smut nil m)))
+         ;; 3c. Tampering Root 5 Alien bar width (346 -> 6) must be rejected by canonical SVG check
+         (sbar (str-replace-first sraw "y=\"128\" width=\"346\" height=\"9\" rx=\"4\" fill=\"#0969da\""
+                 "y=\"128\" width=\"6\" height=\"9\" rx=\"4\" fill=\"#0969da\""))
+         (svg-bar-ok (not (validate-svg-str sbar nil m)))
+         ;; 3d. Unbalanced XML tag AND trailing second <svg></svg> root must be rejected
          (xml-neg-ok (not (xml-well-formed-p (str-replace-first (s/trim sraw) "</svg>" "</g></svg>"))))
+         (smulti (cat (s/trim sraw) "<svg></svg>"))
+         (svg-multi-ok (and (not (xml-well-formed-p smulti)) (not (validate-svg-str smulti nil m))))
          ;; 4. Unaligned HPET System Memory GAS (addr+1, access_size=4) must fail both Alien and C11
          (bad-gas (build-gas 0 64 0 4 4275044353))
          (bad-hpet (build-sdt "HPET" 1
@@ -1188,12 +1146,15 @@
                                                    "--timepage" tp-path "--parity") "")))
                         (and (fx= (at cr 0) 0)
                              (fx= (get (cdr (json/parse (s/trim (at cr 1)))) "acpi_cnt") -1))))))
-    (if (and tp-ok nv-prp-ok json-neg-ok svg-swap-ok xml-neg-ok alien-gas-neg c-gas-neg)
+    (if (and tp-ok nv-prp-ok nv-wrap-prp-ok json-neg-ok json-dup-ok
+             svg-swap-ok svg-bar-ok xml-neg-ok svg-multi-ok alien-gas-neg c-gas-neg)
       t
       (progn
         (print-err (cat "[FAIL] regression self-check failed: tp=" (str tp-ok)
-                        " nv_prp=" (str nv-prp-ok) " json_neg=" (str json-neg-ok)
-                        " svg_swap=" (str svg-swap-ok) " xml_neg=" (str xml-neg-ok)
+                        " nv_prp=" (str nv-prp-ok) " nv_wrap=" (str nv-wrap-prp-ok)
+                        " json_neg=" (str json-neg-ok) " json_dup=" (str json-dup-ok)
+                        " svg_swap=" (str svg-swap-ok) " svg_bar=" (str svg-bar-ok)
+                        " xml_neg=" (str xml-neg-ok) " svg_multi=" (str svg-multi-ok)
                         " gas_alien=" (str alien-gas-neg) " gas_c=" (str c-gas-neg)))
         nil))))
 
@@ -1231,6 +1192,7 @@
              (tp-pg (res/ok-val (tm/time-page-read-once slot 5000000)))
              (a-tp (tm/timepage-utc-lo-ms tp-pg))
              (a-nv (cdr (nvme-qd1-step qual (nvme/nvme-q-init 1 32) 16)))
+             (a-nv-wrap70 (nvme-qd1-batch-70 qual))
              (a-fdt (res/ok-val (fdt/fdt-parse dtb)))
              (a-nodes (len (fdt/fdttree-nodes a-fdt)))
              (a-acpi-res (acpi-walk-once tbls))
@@ -1244,7 +1206,7 @@
              (alien-ok (and (fx= (len dtb) 65536) (fx= a-r5-ok 1) (fx= a-r5-bad 0)
                             (fx= a-r5-hwm1 1) (fx= a-r5-k2-ok 1) (fx= a-r5-k2-bad 0)
                             (fx= a-r14-ok 1) (fx= a-r14-bad 0) (fx= a-r24-ok 1) (fx= a-r24-bad 0)
-                            (fx= a-tp 1750000000000) (fx> a-nv 0) s2-ok))
+                            (fx= a-tp 1750000000000) (fx> a-nv 0) (fx> a-nv-wrap70 0) s2-ok))
              (cc (detect-cc)))
         (cond
           ((not s2-ok) (progn (print-err (cat "[FAIL] S2 seqlock leaf check failed: " (at s2-r 2))) 1))
@@ -1270,6 +1232,7 @@
                                (fx= a-r24-ok (get cm "r24_ok")) (fx= a-r24-bad (get cm "r24_bad"))
                                (fx= a-tp (get cm "tp_val")) (fx= (get cm "tp_stale") -1) (fx= (get cm "tp_odd") -1)
                                (fx= a-nv (get cm "nvme_val"))
+                               (fx= a-nv-wrap70 (get cm "nvme_wrap70_dig"))
                                (fx= (get cm "fdt_ok") 1) (fx= a-nodes (get cm "fdt_nodes"))
                                (fx= a-acpi-cnt (get cm "acpi_cnt")) (fx= a-acpi-dig (get cm "acpi_dig")))))
                  (if ok 0
@@ -1277,7 +1240,8 @@
                      (print-err (cat "[FAIL] Alien vs C11 parity mismatch: alien=(r5="
                                      (str a-r5-ok) "," (str a-r5-bad) "," (str a-r5-hwm1) ","
                                      (str a-r5-k2-ok) "," (str a-r5-k2-bad) ",tp=" (str a-tp)
-                                     ",nv=" (str a-nv) ",nodes=" (str a-nodes) ",acpi=" (str a-acpi-cnt)
+                                     ",nv=" (str a-nv) ",nv70=" (str a-nv-wrap70)
+                                     ",nodes=" (str a-nodes) ",acpi=" (str a-acpi-cnt)
                                      ",acpi_dig=" (str a-acpi-dig)
                                      ") vs c11=" (s/trim (at cr 1))))
                      1)))))))))))
@@ -1287,8 +1251,8 @@
   (match (check-results-json)
     ((res/None) 1)
     ((res/Some m)
-     (let* ((l-ok (check-svg-file "bench/alien_os/alienhal_bench_light.svg" m))
-            (d-ok (check-svg-file "bench/alien_os/alienhal_bench_dark.svg" m))
+     (let* ((l-ok (check-svg-file "bench/alien_os/alienhal_bench_light.svg" nil m))
+            (d-ok (check-svg-file "bench/alien_os/alienhal_bench_dark.svg" t m))
             (p-rc (check-parity m)))
        (cond
          ((not (and l-ok d-ok (not (fx= p-rc 1)))) 1)
@@ -1350,8 +1314,9 @@
              (qual (nvme/nvme-qualify-partition
                      (nvme/make-nvmeidentify (nvme/NVME-VER-1-4) 4 7 1 4096 512 0 0 0 0 0 0 0 0)
                      0 4096 (nvme/NVME-EVIDENCE-TWO-PHASE)))
+             (nv-70 (nvme-qd1-batch-70 qual))
              (nv-exp (nvme-batch qual (nvme/nvme-q-init 1 32) 0 1000 0))
-             (_nvc (if (fx<= nv-exp 0) (error "unexpected NVMe reference digest") 0))
+             (_nvc (if (or (fx<= nv-70 0) (fx<= nv-exp 0)) (error "unexpected NVMe reference digest") 0))
              (_w1 (root5-batch 0 10000 0)) (_w2 (root14-batch 0 10000 0)) (_w3 (root24-batch 0 10000 0))
              (_w4 (tp-pure-batch slot 0 2000 0)) (_w5 (nvme-batch qual (nvme/nvme-q-init 1 32) 0 500 0))
              (_w6 (fdt-batch dtb 0 3 0)) (_w7 (acpi-batch tbls 0 50 0))
@@ -1367,7 +1332,8 @@
              (cc (detect-cc))
              (cbin (sh/path-join tdir "alienhal_c_ref"))
              (cok (compile-c-ref cc cbin))
-             (cr (if cok (sh/exec-cmd (list cbin "--dtb" dtb-path "--acpi-dir" acpi-dir "--timepage" tp-path) "") (vec 1 "" "no cc")))
+             (cr (if cok (sh/exec-cmd (list cbin "--dtb" dtb-path "--acpi-dir" acpi-dir "--timepage" tp-path
+                                            "--nvme-expect-70" (str nv-70) "--nvme-expect-1000" (str nv-exp)) "") (vec 1 "" "no cc")))
              (c-m (if (fx= (at cr 0) 0) (cdr (json/parse (s/trim (at cr 1)))) (error (cat "C11 baseline failed: " (at cr 2)))))
              (fp-m (measure-footprints tdir))
              (m-r5 (stat-map s-r5)) (m-r14 (stat-map s-r14)) (m-r24 (stat-map s-r24))
