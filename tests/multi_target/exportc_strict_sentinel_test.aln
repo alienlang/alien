@@ -305,9 +305,25 @@
 ;; Probe an AArch64-capable objdump binary (GNU binutils or LLVM), returning its path or nil.
 (def- es-find-a64-objdump () -> any (!exec)
   (let* ((r (es-run (list "/bin/sh" "-c"
-                      "for b in /usr/local/bin/objdump /opt/llvm/bin/llvm-objdump llvm-objdump aarch64-linux-gnu-objdump /usr/bin/objdump; do if command -v \"$b\" >/dev/null 2>&1; then if \"$b\" --info 2>&1 | grep -qi aarch64 || \"$b\" --version 2>&1 | grep -qi llvm; then echo \"$b\"; exit 0; fi; fi; done")))
+                      "if [ -n \"${ES_OBJDUMP:-}\" ] && [ -x \"$ES_OBJDUMP\" ]; then echo \"$ES_OBJDUMP\"; exit 0; fi; for b in /usr/local/bin/objdump /opt/llvm/bin/llvm-objdump llvm-objdump aarch64-linux-gnu-objdump /usr/bin/objdump; do if command -v \"$b\" >/dev/null 2>&1; then if \"$b\" --info 2>&1 | grep -qi aarch64 || \"$b\" --version 2>&1 | grep -qi llvm; then echo \"$b\"; exit 0; fi; fi; done")))
          (p (s/trim (str (at r 1)))))
     (if (and (= (at r 0) 0) (> (len p) 0)) p nil)))
+
+;; Extract the disassembly block for `<sym>:` from `objdump -d` output (works on GNU objdump and every LLVM version).
+(def- es-disasm-sym ((txt str) (sym str)) -> str
+  (let* ((hdr (cat "<" sym ">:"))
+         (pos (string-find txt hdr 0)))
+    (if (< pos 0)
+      ""
+      (let* ((start (+ pos (len hdr)))
+             (end (string-find txt "\n\n" start)))
+        (if (< end 0) (sub txt start (len txt)) (sub txt start end))))))
+
+;; Find next x86-64 `movabs $INT64_MIN, %rax` in GNU (`0x8000000000000000,%rax`) or LLVM (`0x8000000000000000, %rax`) output.
+(def- es-find-movabs-i64min ((txt str) (pos i64)) -> i64
+  (let ((g (string-find txt "0x8000000000000000,%rax" pos))
+        (l (string-find txt "0x8000000000000000, %rax" pos)))
+    (cond ((< g 0) l) ((< l 0) g) ((< g l) g) (t l))))
 
 ;; Cross-compile sentinel library to AArch64/Darwin/Android/Win64 objects, check A64 disasm, and run QEMU if cross-cc exists.
 (def- es-test-cross-and-a64 ((st0 i64) (dir str) (src str)) -> i64 (!io !fs !exec)
@@ -323,30 +339,29 @@
          (od (es-find-a64-objdump))
          (st5 (if (null od)
                 (progn (print "[SKIP] aarch64 sentinel disassembly check: aarch64-capable objdump not found") st4)
-                (let* ((d1 (es-run (list od "-d" "--disassemble=fn_i64min" a64-o)))
-                       (t1 (str (at d1 1)))
+                (let* ((da64 (es-run (list od "-d" a64-o)))
+                       (t1 (es-disasm-sym (str (at da64 1)) "fn_i64min"))
                        (p1 (string-find t1 "d2f00000" 0))
                        (p2 (if (>= p1 0) (string-find t1 "d2f00000" (+ p1 8)) -1))
                        (s4a (es-chk st4 "aarch64 fn_i64min emits INT64_MIN (d2f00000) on both catch and fail exits"
-                              (and (= (at d1 0) 0) (>= p1 0) (>= p2 0)) (s/trim t1)))
-                       (d2 (es-run (list od "-d" "--disassemble=fn_m99" a64-o)))
-                       (t2 (str (at d2 1)))
+                              (and (= (at da64 0) 0) (>= p1 0) (>= p2 0)) (s/trim (es-out da64))))
+                       (t2 (es-disasm-sym (str (at da64 1)) "fn_m99"))
                        (q1 (string-find t2 "92800c40" 0))
                        (q2 (if (>= q1 0) (string-find t2 "92800c40" (+ q1 8)) -1))
                        (s4b (es-chk s4a "aarch64 leaf fn_m99 emits -99 (92800c40) on both slow catch and fail exits"
-                              (and (= (at d2 0) 0) (>= q1 0) (>= q2 0)) (s/trim t2)))
-                       (d3 (es-run (list od "-d" "--disassemble=fn_i64min" (cat dir "/lib_and_x64.o"))))
-                       (t3 (str (at d3 1)))
-                       (r1 (string-find t3 "0x8000000000000000,%rax" 0))
-                       (r2 (if (>= r1 0) (string-find t3 "0x8000000000000000,%rax" (+ r1 16)) -1))
+                              (and (= (at da64 0) 0) (>= q1 0) (>= q2 0)) (s/trim (es-out da64))))
+                       (d3 (es-run (list od "-d" (cat dir "/lib_and_x64.o"))))
+                       (t3 (es-disasm-sym (str (at d3 1)) "fn_i64min"))
+                       (r1 (es-find-movabs-i64min t3 0))
+                       (r2 (if (>= r1 0) (es-find-movabs-i64min t3 (+ r1 16)) -1))
                        (s4c (es-chk s4b "x86-64 android tc-r15 fn_i64min emits movabs INT64_MIN on both catch and fail exits"
-                              (and (= (at d3 0) 0) (>= r1 0) (>= r2 0)) (s/trim t3)))
-                       (d4 (es-run (list od "-d" "--disassemble=fn_i64min" (cat dir "/lib_win64.obj"))))
-                       (t4 (str (at d4 1)))
-                       (w1 (string-find t4 "0x8000000000000000,%rax" 0))
-                       (w2 (if (>= w1 0) (string-find t4 "0x8000000000000000,%rax" (+ w1 16)) -1)))
+                              (and (= (at d3 0) 0) (>= r1 0) (>= r2 0)) (s/trim (es-out d3))))
+                       (d4 (es-run (list od "-d" (cat dir "/lib_win64.obj"))))
+                       (t4 (es-disasm-sym (str (at d4 1)) "fn_i64min"))
+                       (w1 (es-find-movabs-i64min t4 0))
+                       (w2 (if (>= w1 0) (es-find-movabs-i64min t4 (+ w1 16)) -1)))
                   (es-chk s4c "x86-64 Win64 fn_i64min emits movabs INT64_MIN on both catch and fail exits"
-                    (and (= (at d4 0) 0) (>= w1 0) (>= w2 0)) (s/trim t4)))))
+                    (and (= (at d4 0) 0) (>= w1 0) (>= w2 0)) (s/trim (es-out d4))))))
          (cross-cc (or (let ((ov (sh/getenv "AARCH64_CC"))) (if (and (stringp ov) (sh/exec-p ov)) ov nil))
                        (sh/which "aarch64-linux-gnu-gcc")))
          (qemu (sh/find-qemu-aarch64)))
