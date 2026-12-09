@@ -2702,22 +2702,26 @@ fun xaAirFmtFnExtraAttrs(xs: Any?, acc: Any?): Any? {
         return reverse(acc)
     } else {
         val x = xs.first
-        return xaAirFmtFnExtraAttrs(
-            xs.second,
-            Pair(run {
-                when {
-                    stringp(x) -> {
-                        xaAirSymRepr(x)
+        if (x == "mod-local") {
+            return xaAirFmtFnExtraAttrs(xs.second, acc)
+        } else {
+            return xaAirFmtFnExtraAttrs(
+                xs.second,
+                Pair(run {
+                    when {
+                        stringp(x) -> {
+                            xaAirSymRepr(x)
+                        }
+                        (pairp(x) && x.first == "wproof-body") -> {
+                            xaAirWproofFmtBody(x)
+                        }
+                        else -> {
+                            xaStdFormatSexp(x)
+                        }
                     }
-                    (pairp(x) && x.first == "wproof-body") -> {
-                        xaAirWproofFmtBody(x)
-                    }
-                    else -> {
-                        xaStdFormatSexp(x)
-                    }
-                }
-            }, acc)
-        )
+                }, acc)
+            )
+        }
     }
 }
 
