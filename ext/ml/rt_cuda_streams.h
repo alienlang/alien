@@ -102,6 +102,13 @@ typedef struct {
     uint64_t event_dep[RT_MAX_EVENTS][1];
     CUevent range_pre_ev;
     CUevent range_post_ev;
+
+    /* Per-capture side-stream fork/join DAG tracker (prevents CUDA error 904 at CGRAPH_END) */
+    uint64_t cap_dag_seq;
+    uint64_t cap_work_seq[RT_MAX_STREAMS + 1];
+    uint64_t cap_joined_seq[RT_MAX_STREAMS + 1];
+    int ev_cap_src_idx[RT_MAX_EVENTS];
+    uint64_t ev_cap_rec_seq[RT_MAX_EVENTS];
 } RtCudaStreamsState;
 
 static RtDistGroup *g_rt_comm_abort_owner;
@@ -545,6 +552,136 @@ static void rt_streams_free_parked(RtState *st) {
         ss->parked[i] = 0;
     }
     ss->n_parked = 0;
+}
+
+static int rt_streams_get_active_sid(const RtState *st) {
+    const RtCudaStreamsState *ss = st ? (const RtCudaStreamsState *)st->streams_state : NULL;
+    return ss ? ss->active_sid : 0;
+}
+
+static int rt_streams_cap_slot(const RtCudaStreamsState *ss, CUstream s) {
+    if (!ss || !s) return -1;
+    if (s == ss->default_stream) return 0;
+    for (int i = 1; i < RT_MAX_STREAMS; ++i) {
+        if (ss->stream_used[i] && ss->streams[i] == s) return i;
+    }
+    if (ss->has_comm_stream && ss->comm_stream == s) return RT_MAX_STREAMS;
+    return -1;
+}
+
+static void rt_streams_cap_reset(RtState *st) {
+    RtCudaStreamsState *ss = st ? (RtCudaStreamsState *)st->streams_state : NULL;
+    if (!ss) return;
+    ss->cap_dag_seq = 0;
+    memset(ss->cap_work_seq, 0, sizeof(ss->cap_work_seq));
+    memset(ss->cap_joined_seq, 0, sizeof(ss->cap_joined_seq));
+    for (int i = 0; i < RT_MAX_EVENTS; ++i) {
+        ss->ev_cap_src_idx[i] = -1;
+        ss->ev_cap_rec_seq[i] = 0;
+    }
+}
+
+static bool rt_streams_has_unjoined(const RtState *st) {
+    const RtCudaStreamsState *ss = st ? (const RtCudaStreamsState *)st->streams_state : NULL;
+    if (!ss || !st->cu.cap_origin_stream) return false;
+    int orig = rt_streams_cap_slot(ss, st->cu.cap_origin_stream);
+    for (int i = 0; i <= RT_MAX_STREAMS; ++i) {
+        if (i != orig && ss->cap_work_seq[i] > ss->cap_joined_seq[i]) return true;
+    }
+    return false;
+}
+
+static void rt_streams_rejoin_one(RtState *st, CUstream s, CUstream origin,
+                                  CUresult (*wait_fn)(CUstream, CUevent, unsigned int)) {
+    if (!s || s == origin || !st->cu.cap_rejoin_ev || !st->cu.cuEventRecord || !wait_fn) return;
+    if (!st->cu.is_mock && st->cu.cuStreamGetCaptureInfo_v2) {
+        int cap_st = 0;
+        uint64_t cap_id = 0;
+        if (st->cu.cuStreamGetCaptureInfo_v2(s, &cap_st, &cap_id, NULL, NULL, NULL) != CUDA_SUCCESS ||
+            cap_st != 1 || (st->cu.cap_origin_id != 0 && cap_id != st->cu.cap_origin_id)) {
+            return;
+        }
+    }
+    (void)st->cu.cuEventRecord(st->cu.cap_rejoin_ev, s);
+    (void)wait_fn(origin, st->cu.cap_rejoin_ev, 0u);
+}
+
+/* Rejoins every forked side stream back to cap_origin_stream and restores active_sid,
+ * st->cu.stream, cuBLAS stream, and ts_cap so abort/forced-end never triggers CUDA error 904
+ * (UNJOINED) or poisons the session. */
+static void rt_streams_rejoin_captured(RtState *st) {
+    if (!st || !st->cu.cap_origin_stream) return;
+    CUstream origin = st->cu.cap_origin_stream;
+    RtCudaStreamsState *ss = (RtCudaStreamsState *)st->streams_state;
+    CUresult (*wait_fn)(CUstream, CUevent, unsigned int) =
+        st->cu.cuStreamWaitEvent ? st->cu.cuStreamWaitEvent : (ss ? ss->cuStreamWaitEvent : NULL);
+    if (st->cu.stream && st->cu.stream != origin) {
+        rt_streams_rejoin_one(st, st->cu.stream, origin, wait_fn);
+    }
+    if (ss) {
+        for (int i = 1; i < RT_MAX_STREAMS; ++i) {
+            if (ss->stream_used[i] && ss->streams[i] && ss->streams[i] != origin &&
+                ss->streams[i] != st->cu.stream) {
+                rt_streams_rejoin_one(st, ss->streams[i], origin, wait_fn);
+            }
+        }
+        if (ss->has_comm_stream && ss->comm_stream && ss->comm_stream != origin &&
+            ss->comm_stream != st->cu.stream) {
+            rt_streams_rejoin_one(st, ss->comm_stream, origin, wait_fn);
+        }
+        ss->active_sid = st->cu.cap_origin_sid;
+    }
+    st->cu.stream = origin;
+    st->cu.ts_cap = 0u;
+    if (st->cublas.loaded && st->cublas.handle && st->cublas.cublasSetStream_v2) {
+        (void)st->cublas.cublasSetStream_v2(st->cublas.handle, origin);
+    }
+}
+
+/* Ends any stray active/invalidated capture left on a side stream after an unjoined CGRAPH_END
+ * and returns true iff any stream still reports non-NONE capture status (forcing fail-closed poison). */
+static bool rt_streams_cleanup_unjoined(RtState *st, CUstream origin) {
+    if (!st || st->cu.is_mock || !st->cu.cuStreamGetCaptureInfo_v2) return false;
+    RtCudaStreamsState *ss = (RtCudaStreamsState *)st->streams_state;
+    CUstream check[RT_MAX_STREAMS + 2];
+    int n = 0;
+    if (origin) check[n++] = origin;
+    if (ss) {
+        for (int i = 1; i < RT_MAX_STREAMS; ++i) {
+            if (ss->stream_used[i] && ss->streams[i] && ss->streams[i] != origin) {
+                check[n++] = ss->streams[i];
+            }
+        }
+        if (ss->has_comm_stream && ss->comm_stream && ss->comm_stream != origin) {
+            check[n++] = ss->comm_stream;
+        }
+        ss->active_sid = st->cu.cap_origin_sid;
+    }
+    if (origin) {
+        st->cu.stream = origin;
+        if (st->cublas.loaded && st->cublas.handle && st->cublas.cublasSetStream_v2) {
+            (void)st->cublas.cublasSetStream_v2(st->cublas.handle, origin);
+        }
+    }
+    st->cu.ts_cap = 0u;
+    bool any_stuck = false;
+    for (int i = 0; i < n; ++i) {
+        int cap_st = 0;
+        if (st->cu.cuStreamGetCaptureInfo_v2(check[i], &cap_st, NULL, NULL, NULL, NULL) == CUDA_SUCCESS &&
+            cap_st != 0) {
+            CUgraph dummy = NULL;
+            if (st->cu.cuStreamEndCapture) {
+                (void)st->cu.cuStreamEndCapture(check[i], &dummy);
+                if (dummy && st->cu.cuGraphDestroy) (void)st->cu.cuGraphDestroy(dummy);
+            }
+            int cap_after = 0;
+            if (st->cu.cuStreamGetCaptureInfo_v2(check[i], &cap_after, NULL, NULL, NULL, NULL) != CUDA_SUCCESS ||
+                cap_after != 0) {
+                any_stuck = true;
+            }
+        }
+    }
+    return any_stuck;
 }
 
 static bool rt_streams_drain_all(RtState *st, bool teardown) {
@@ -1703,6 +1840,55 @@ static int rt_cuda_streams_try_dispatch(RtState *st, const char *verb, char **to
         return 1;
     }
 
+    if (strcmp(verb, "STREAM_CAP_SET") == 0) {
+        int sid = 0;
+        if (ntoks != 4 || !rt_parse_int(toks[3], &sid) || sid < 0) {
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "STREAM_CAP_SET expects sid >= 0");
+            return -1;
+        }
+        if (!st->cu.is_capturing) {
+            strcpy(errcode, "ERR_INVALID_ARG");
+            snprintf(errbuf, errsz, "STREAM_CAP_SET requires an active CUDA Graph capture");
+            return -1;
+        }
+        RtCudaStreamsState *ss = rt_streams_pool(st, errcode, errbuf, errsz);
+        if (!ss) return -1;
+        CUstream target = NULL;
+        if (!rt_streams_resolve(st, ss, sid, &target, errcode, errbuf, errsz)) return -1;
+        if (target != st->cu.cap_origin_stream && !st->cu.is_mock) {
+            if (!st->cu.cuStreamGetCaptureInfo_v2) {
+                strcpy(errcode, "ERR_UNSUPPORTED");
+                snprintf(errbuf, errsz, "STREAM_CAP_SET requires cuStreamGetCaptureInfo_v2");
+                return -1;
+            }
+            int cap_st = 0;
+            uint64_t cap_id = 0;
+            CUresult ci = st->cu.cuStreamGetCaptureInfo_v2(target, &cap_st, &cap_id, NULL, NULL, NULL);
+            if (ci != CUDA_SUCCESS || cap_st != 1 ||
+                (st->cu.cap_origin_id != 0 && cap_id != st->cu.cap_origin_id)) {
+                strcpy(errcode, "ERR_INVALID_ARG");
+                snprintf(errbuf, errsz,
+                         "STREAM_CAP_SET: stream %d is not joined to active CUDA Graph capture", sid);
+                return -1;
+            }
+        }
+        if (st->cublas.loaded && st->cublas.handle && st->cublas.cublasSetStream_v2) {
+            if (rt_cublas_set_stream(st, target) != CUBLAS_STATUS_SUCCESS) {
+                strcpy(errcode, "ERR_CUDA");
+                snprintf(errbuf, errsz, "cublasSetStream_v2 failed during capture stream switch");
+                return -1;
+            }
+        }
+        st->cu.stream = target;
+        ss->active_sid = sid;
+        if (target != st->cu.cap_origin_stream) {
+            int idx = rt_streams_cap_slot(ss, target);
+            if (idx >= 0) ss->cap_work_seq[idx] = ++ss->cap_dag_seq;
+        }
+        return 1;
+    }
+
     if (strcmp(verb, "STREAM_GET") == 0) {
         if (ntoks != 3) {
             strcpy(errcode, "ERR_PARSE");
@@ -1829,7 +2015,13 @@ static int rt_cuda_streams_try_dispatch(RtState *st, const char *verb, char **to
         }
         CUstream s = NULL;
         if (!rt_streams_resolve(st, ss, sid, &s, errcode, errbuf, errsz)) return -1;
-        return rt_streams_record_event_on(st, ss, s, eid, errcode, errbuf, errsz) ? 1 : -1;
+        if (!rt_streams_record_event_on(st, ss, s, eid, errcode, errbuf, errsz)) return -1;
+        if (st->cu.is_capturing) {
+            int idx = rt_streams_cap_slot(ss, s);
+            ss->ev_cap_src_idx[eid] = idx;
+            ss->ev_cap_rec_seq[eid] = (idx >= 0) ? ss->cap_work_seq[idx] : 0;
+        }
+        return 1;
     }
 
     if (strcmp(verb, "STREAM_WAIT_EVENT") == 0) {
@@ -1848,7 +2040,18 @@ static int rt_cuda_streams_try_dispatch(RtState *st, const char *verb, char **to
         }
         CUstream s = NULL;
         if (!rt_streams_resolve(st, ss, sid, &s, errcode, errbuf, errsz)) return -1;
-        return rt_streams_wait_event_on(st, ss, s, eid, errcode, errbuf, errsz) ? 1 : -1;
+        if (!rt_streams_wait_event_on(st, ss, s, eid, errcode, errbuf, errsz)) return -1;
+        if (st->cu.is_capturing) {
+            int dst_idx = rt_streams_cap_slot(ss, s);
+            int src_idx = ss->ev_cap_src_idx[eid];
+            if (s != st->cu.cap_origin_stream && dst_idx >= 0) {
+                ss->cap_work_seq[dst_idx] = ++ss->cap_dag_seq;
+            }
+            if (src_idx >= 0 && src_idx != dst_idx && ss->ev_cap_rec_seq[eid] > ss->cap_joined_seq[src_idx]) {
+                ss->cap_joined_seq[src_idx] = ss->ev_cap_rec_seq[eid];
+            }
+        }
+        return 1;
     }
 
     if (strcmp(verb, "EVENT_SYNC") == 0) {
