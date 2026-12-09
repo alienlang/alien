@@ -436,22 +436,33 @@
       (let ((b (byte s i)))
         (cond
           ((= b 34) (skip-json-str s (+ i 1) n))
-          ((or (= b 123) (= b 91)) (skip-json-nested s (+ i 1) n (+ depth 1)))
+          ((= b 123) (skip-json-nested s (+ i 1) n 0 (+ depth 1)))
+          ((= b 91) (skip-json-nested s (+ i 1) n 1 (+ depth 1)))
           (t (skip-json-atom s i n))))))
 
-  (def- skip-json-nested ((s str) (i i64) (n i64) (depth i64)) -> i64
-    (cond
-      ((= depth 0) i)
-      ((or (>= i n) (> depth 32)) -1)
-      (t
-       (let ((b (byte s i)))
-         (cond
-           ((= b 34)
-            (let ((nx (skip-json-str s (+ i 1) n)))
-              (if (< nx 0) -1 (skip-json-nested s nx n depth))))
-           ((or (= b 123) (= b 91)) (skip-json-nested s (+ i 1) n (+ depth 1)))
-           ((or (= b 125) (= b 93)) (skip-json-nested s (+ i 1) n (- depth 1)))
-           (t (skip-json-nested s (+ i 1) n depth)))))))
+  ;; Skip balanced nested JSON containers enforcing exact `{}` / `[]` delimiter matching (bit 0 = `}`, bit 1 = `]`,
+  ;; zero-allocation bitmask stack up to depth <= 32; invariant: 1 <= depth <= 32 on entry).
+  (def- skip-json-nested ((s str) (i i64) (n i64) (stk i64) (depth i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 34)
+           (let ((nx (skip-json-str s (fx+ i 1) n)))
+             (if (fx< nx 0) -1 (skip-json-nested s nx n stk depth))))
+          ((fx= b 123)
+           (if (fx>= depth 32) -1 (skip-json-nested s (fx+ i 1) n (fxshl stk 1) (fx+ depth 1))))
+          ((fx= b 91)
+           (if (fx>= depth 32) -1 (skip-json-nested s (fx+ i 1) n (fxor (fxshl stk 1) 1) (fx+ depth 1))))
+          ((fx= b 125)
+           (if (fx= (fxand stk 1) 0)
+             (if (fx= depth 1) (fx+ i 1) (skip-json-nested s (fx+ i 1) n (fxshr stk 1) (fx- depth 1)))
+             -1))
+          ((fx= b 93)
+           (if (fx= (fxand stk 1) 1)
+             (if (fx= depth 1) (fx+ i 1) (skip-json-nested s (fx+ i 1) n (fxshr stk 1) (fx- depth 1)))
+             -1))
+          (t (skip-json-nested s (fx+ i 1) n stk depth))))))
 
   (def- skip-json-atom ((s str) (i i64) (n i64)) -> i64
     (if (>= i n)
