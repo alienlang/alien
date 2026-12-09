@@ -78,11 +78,9 @@
   (if (null keys) acc
     (input-refs-map (cdr keys) (fx+ idx 1) (put acc (car keys) (cat "p:" (str idx))))))
 
-;; Verifies every individual fail-closed guard, trap ordering, and zero bra.uni in one prep8w entry.
-(def- check-prep8w-ptx ((dt sym) (acc bool)) -> bool
-  (let* ((name (b/dcn-tc-bwd-prep8w-name dt acc))
-         (ptx (d/dcn-tc-dyn-ptx-module (list (b/dcn-tc-bwd-prep8w-ptx dt acc)) nil))
-         (tpos (string-find ptx "trap;" 0)))
+;; Verifies every individual fail-closed guard, trap ordering, and zero bra.uni in one prep8w or prep8w_nodx0 entry.
+(def- check-prep8w-entry ((name str) (ptx str) (has-dx0 bool) (pfx str)) -> bool
+  (let ((tpos (string-find ptx "trap;" 0)))
     (check (cat name ": 0 bra.uni") (not (s/contains ptx "bra.uni")))
     (check (cat name ": has trap;") (fx>= tpos 0))
     (check (cat name ": trap before ld.global") (fx< tpos (idx-or-end ptx "ld.global")))
@@ -98,47 +96,65 @@
     (check (cat name ": guards %nctaid.x") (fx< (idx-or-end ptx "%nctaid.x") tpos))
     (check (cat name ": guards p_dout_len") (fx< (idx-or-end ptx "[p_dout_len]") tpos))
     (check (cat name ": guards p_x0_len") (fx< (idx-or-end ptx "[p_x0_len]") tpos))
-    (check (cat name ": guards p_yb_len") (fx< (idx-or-end ptx "[p_yb_len]") tpos))
+    (if has-dx0 (check (cat name ": guards p_yb_len") (fx< (idx-or-end ptx "[p_yb_len]") tpos)) t)
     (check (cat name ": guards p_dy_len") (fx< (idx-or-end ptx "[p_dy_len]") tpos))
-    (check (cat name ": guards p_dx0_len") (fx< (idx-or-end ptx "[p_dx0_len]") tpos))
+    (if has-dx0 (check (cat name ": guards p_dx0_len") (fx< (idx-or-end ptx "[p_dx0_len]") tpos)) t)
     (check (cat name ": guards p_db_len") (fx< (idx-or-end ptx "[p_db_len]") tpos))
     (check (cat name ": guards &1 alignment") (fx< (idx-or-end ptx ", 1;") tpos))
     (check (cat name ": guards &3 alignment") (fx< (idx-or-end ptx ", 3;") tpos))
     (check (cat name ": checks &15 alignment") (s/contains ptx ", 15;"))
     (check (cat name ": checks N%8 alignment") (s/contains ptx "and.b32 %r3, %r2, 7;"))
     (check (cat name ": uses .cs streaming load") (s/contains ptx "ld.global.cs.v4.b32"))
-    (check (cat name ": uses .cs streaming store") (s/contains ptx "st.global.cs.v4.b32"))
+    (check (cat name ": uses 128-bit store") (s/contains ptx "st.global.v4.b32"))
     (check (cat name ": has 8 KiB sm_db") (s/contains ptx "sm_db[2048]"))
+    (check (cat name ": 2x-unrolled loop") (s/contains ptx (cat pfx "loop2:")))
+    (check (cat name ": odd-stripe tail") (s/contains ptx (cat pfx "tail:")))
     (check (cat name ": scalar fallback pragma") (s/contains ptx ".pragma \"nounroll\""))))
 
-;; Phase 1: Pure CPU validation of 1-pass epilogue, prep8w PTX guards, LT_GEMM_ACC, and det-dx plan wiring.
+;; Verifies full per-guard audit for one prep8w entry.
+(def- check-prep8w-ptx ((dt sym) (acc bool)) -> bool
+  (check-prep8w-entry (b/dcn-tc-bwd-prep8w-name dt acc)
+                      (d/dcn-tc-dyn-ptx-module (list (b/dcn-tc-bwd-prep8w-ptx dt acc)) nil)
+                      t "L_p8w_"))
+
+;; Verifies full per-guard audit for one params-only prep8w_nodx0 entry.
+(def- check-prep8w-nodx0-ptx ((dt sym)) -> bool
+  (check-prep8w-entry (b/dcn-tc-bwd-prep8w-nodx0-name dt)
+                      (d/dcn-tc-dyn-ptx-module (list (b/dcn-tc-bwd-prep8w-nodx0-ptx dt)) nil)
+                      nil "L_p8n_"))
+
+;; Phase 1: Pure CPU validation of 1-pass epilogue, prep8w + prep8w_nodx0 PTX guards, LT_GEMM_ACC, params-only, and det-dx plan wiring.
 (def- test-pure-cr16 () -> bool (!io !try)
   (check "prep8w bad dt fails closed" (raises-p (lambda () (b/dcn-tc-bwd-prep8w-name 'f32 nil))))
+  (check "prep8w_nodx0 bad dt fails closed" (raises-p (lambda () (b/dcn-tc-bwd-prep8w-nodx0-name 'f32))))
   (check "prep8w grid-x 4096 == 16" (fx= (b/dcn-tc-bwd-prep8w-grid-x 4096) 16))
-  (check "prep8w grid-y 2048 4096 == 27" (fx= (b/dcn-tc-bwd-prep8w-grid-y 2048 4096) 27))
+  (check "prep8w grid-y 2048 4096 == 16" (fx= (b/dcn-tc-bwd-prep8w-grid-y 2048 4096) 16))
   (check "prep8w grid-y 2048 1024 == 14" (fx= (b/dcn-tc-bwd-prep8w-grid-y 2048 1024) 14))
   (check "prep8w block == 256" (fx= (b/dcn-tc-bwd-prep8w-block) 256))
   (check-prep8w-ptx 'bf16 nil) (check-prep8w-ptx 'bf16 t)
   (check-prep8w-ptx 'f16 nil)  (check-prep8w-ptx 'f16 t)
+  (check-prep8w-nodx0-ptx 'bf16) (check-prep8w-nodx0-ptx 'f16)
   (let* ((fwd-ptx (d/dcn-tc-dyn-ptx-module (list (d/dcn-tc-dyn-fwd-ptx 'bf16 t 'f32)) t))
          (c-tr (d/make-dcntcdyncfg 2048 4096 16 'bf16 t t 'f32))
          (in-refs (input-refs-map (d/dcn-tc-dyn-input-keys c-tr) 0 (map)))
          (ks-tr (d/dcn-tc-dyn-kernels c-tr))
          (p-tr (d/dcn-tc-dyn-plan-compile! c-tr (dummy-kids ks-tr 1 (map)) in-refs))
          (ks-det (d/dcn-tc-dyn-kernels-ex c-tr t))
-         (p-det (d/dcn-tc-dyn-plan-compile-ex! c-tr (dummy-kids ks-det 1 (map)) in-refs t)))
+         (p-det (d/dcn-tc-dyn-plan-compile-ex! c-tr (dummy-kids ks-det 1 (map)) in-refs t))
+         (ks-po (d/dcn-tc-dyn-kernels-params-only c-tr))
+         (p-po (d/dcn-tc-dyn-plan-compile-params-only! c-tr (dummy-kids ks-po 1 (map)) in-refs)))
     (check "1-pass epilogue marker L_ep1:" (s/contains fwd-ptx "L_ep1:"))
     (check "2x-pipelined interior fast epilogue L_ep_fast:" (s/contains fwd-ptx "L_ep_fast:"))
     (check "res streaming load ld.global.cs.v4.b32" (s/contains fwd-ptx "ld.global.cs.v4.b32"))
     (check "no 2-pass L_ep_p1:" (not (s/contains fwd-ptx "L_ep_p1:")))
-    (let ((p8w-ptx (d/dcn-tc-dyn-ptx-module (list (b/dcn-tc-bwd-prep8w-ptx 'bf16 t)) nil)))
-      (check "prep8w 2x-unrolled loop L_p8w_loop2:" (s/contains p8w-ptx "L_p8w_loop2:"))
-      (check "prep8w odd-stripe tail L_p8w_tail:" (s/contains p8w-ptx "L_p8w_tail:")))
     (check "wide train plan uses LT_GEMM_ACC" (any-line-contains-p (d/dcntcdynplan-lines p-tr) "LT_GEMM_ACC"))
     (check "wide train plan uses 4 kernels" (fx= (length ks-tr) 4))
+    (check "params-only train plan uses 2 kernels" (fx= (length ks-po) 2))
+    (check "params-only train plan outputs 33 regs (out + 16x dw/db)" (fx= (length (d/dcntcdynplan-out-regs p-po)) 33))
+    (check "params-only train plan uses LT_GEMM_ACC" (any-line-contains-p (d/dcntcdynplan-lines p-po) "LT_GEMM_ACC"))
     (check "det-dx train plan omits LT_GEMM_ACC" (not (any-line-contains-p (d/dcntcdynplan-lines p-det) "LT_GEMM_ACC")))
     (check "det-dx train plan uses 5 kernels" (fx= (length ks-det) 5))
-    (print "[OK] cr16_pure_contracts (1-pass epilogue, 4x prep8w full guards, LT_GEMM_ACC + det-dx plan)")
+    (print "[OK] cr16_pure_contracts (1-pass epilogue, 4x prep8w + 2x prep8w_nodx0 full guard audit, LT_GEMM_ACC + params-only + det-dx)")
     t))
 
 ;; Verifies ptxas -v compiles ptx for arch with 0 stack, 0 spills, and 0 warnings.
@@ -163,7 +179,8 @@
              (cub (cat tmp "/out.cubin"))
              (prep-mod (d/dcn-tc-dyn-ptx-module
                         (list (b/dcn-tc-bwd-prep8w-ptx 'bf16 nil) (b/dcn-tc-bwd-prep8w-ptx 'bf16 t)
-                              (b/dcn-tc-bwd-prep8w-ptx 'f16 nil)  (b/dcn-tc-bwd-prep8w-ptx 'f16 t))
+                              (b/dcn-tc-bwd-prep8w-ptx 'f16 nil)  (b/dcn-tc-bwd-prep8w-ptx 'f16 t)
+                              (b/dcn-tc-bwd-prep8w-nodx0-ptx 'bf16) (b/dcn-tc-bwd-prep8w-nodx0-ptx 'f16))
                         nil))
              (fwd-mod (d/dcn-tc-dyn-ptx-module
                        (list (d/dcn-tc-dyn-fwd-ptx 'bf16 t 'f32) (d/dcn-tc-dyn-fwd-train-ptx 'f16 t 'f32))
@@ -179,7 +196,7 @@
         (ptxas-check-one ptxas "sm_120" p80 cub)
         (ptxas-check-one ptxas "sm_90" f90 cub)
         (ptxas-check-one ptxas "sm_100" f90 cub)
-        (print "[OK] cr16_ptxas (4x prep8w x 6 arches + native sm_90 emit on sm_90/100: 0 stack, 0 spills, 0 warnings)")
+        (print "[OK] cr16_ptxas (4x prep8w + 2x prep8w_nodx0 x 6 arches + native sm_90 emit on sm_90/100: 0 stack, 0 spills, 0 warnings)")
         t))))
 
 ;; Writes a list of DcnTcDynKSpec PTX files into dir.
@@ -200,12 +217,17 @@
       (format-kmap (cdr ks) (fx+ idx 1)
                    (cons (cat (str idx) " " (d/dcntcdynkspec-name k) " " (str (d/dcntcdynkspec-block k))) acc)))))
 
-;; Serializes a compiled DcnTcDynPlan manifest (with optional det-dx) to path and writes its PTX kernels to pdir.
-(def- write-compiled-plan-ex ((pdir str) (path str) (c d/DcnTcDynCfg) (det-dx bool)) -> bool !fs
-  (let* ((ks (d/dcn-tc-dyn-kernels-ex c det-dx))
+;; Serializes a compiled DcnTcDynPlan manifest (mode: 'full, 'det-dx, or 'params-only) to path and writes its PTX kernels to pdir.
+(def- write-compiled-plan-mode ((pdir str) (path str) (c d/DcnTcDynCfg) (mode sym)) -> bool !fs
+  (let* ((ks (cond ((eq mode 'params-only) (d/dcn-tc-dyn-kernels-params-only c))
+                   ((eq mode 'det-dx) (d/dcn-tc-dyn-kernels-ex c t))
+                   (t (d/dcn-tc-dyn-kernels-ex c nil))))
          (kids (dummy-kids ks 1001 (map)))
          (in-keys (d/dcn-tc-dyn-input-keys c))
-         (plan (d/dcn-tc-dyn-plan-compile-ex! c kids (input-refs-map in-keys 0 (map)) det-dx))
+         (refs (input-refs-map in-keys 0 (map)))
+         (plan (cond ((eq mode 'params-only) (d/dcn-tc-dyn-plan-compile-params-only! c kids refs))
+                     ((eq mode 'det-dx) (d/dcn-tc-dyn-plan-compile-ex! c kids refs t))
+                     (t (d/dcn-tc-dyn-plan-compile-ex! c kids refs nil))))
          (kmap-lines (format-kmap ks 1001 nil))
          (out-str (string-join (ints-to-strs (d/dcntcdynplan-out-regs plan) nil) " "))
          (hdr (list (cat "INPUTS " (str (length in-keys)))
@@ -415,7 +437,110 @@
       "}")
     "\n"))
 
-;; Embedded C GPU driver part 3: live 719 trap tests (length, grid.x, misaligned p_dout/p_db) + main.
+;; Embedded C GPU driver part 2b: params-only vs full plan & independent FP64 CPU reference parity.
+(def- c-driver-p2b () -> str
+  (string-join
+    (list
+      "static void run_params_only_parity(RtFfiState *st, const char *pdir, const char *mp_po, const char *mp_full,"
+      "                                   const char *tag, int is_f16, int tb, int b16, int B, int D, int L) {"
+      "  size_t nBD=(size_t)B*D, nDD=(size_t)D*D; int32_t dt=is_f16?RT_FFI_F16:RT_FFI_BF16, bdt=b16?dt:RT_FFI_F32;"
+      "  double sc = 1.0/sqrt((double)D); int32_t pid_po = create_plan(st, pdir, mp_po), pid_fl = create_plan(st, pdir, mp_full);"
+      "  uint64_t rng = (uint64_t)(B*53 + D*29 + L*11 + is_f16*71 + tb*13 + b16*37 + 17);"
+      "  uint16_t *x0=malloc(nBD*2), *g0=malloc(nBD*2), *W[4], *b16v[4]; float *bf32[4];"
+      "  uint64_t hx0, hg0, hW[4], hB[4], dl=0;"
+      "  for (size_t i=0;i<nBD;++i) { x0[i]=to_h16(is_f16, rand_f(&rng, 0.35)); g0[i]=to_h16(is_f16, rand_f(&rng, 0.25)); }"
+      "  chk(alien_ml_ffi_upload(st,dt,x0,nBD,&hx0)==RT_FFI_OK,\"po upx0\"); chk(alien_ml_ffi_upload(st,dt,g0,nBD,&hg0)==RT_FFI_OK,\"po upg0\");"
+      "  int64_t ih[16], oh_po[16], oh_fl[16]; int32_t nout_po=0, nout_fl=0;"
+      "  ih[0]=(int64_t)hx0; ih[1]=(int64_t)hg0;"
+      "  for (int l=0;l<L;++l) {"
+      "    W[l]=malloc(nDD*2); b16v[l]=b16?malloc((size_t)D*2):NULL; bf32[l]=b16?NULL:malloc((size_t)D*4);"
+      "    for (size_t i=0;i<nDD;++i) W[l][i]=to_h16(is_f16, rand_f(&rng, sc));"
+      "    for (int j=0;j<D;++j) { float v=rand_f(&rng, 0.05); if (b16) b16v[l][j]=to_h16(is_f16,v); else bf32[l][j]=v; }"
+      "    chk(alien_ml_ffi_upload(st,dt,W[l],nDD,&hW[l])==RT_FFI_OK,\"po upW\");"
+      "    chk(alien_ml_ffi_upload(st,bdt,b16?(void*)b16v[l]:(void*)bf32[l],D,&hB[l])==RT_FFI_OK,\"po upB\");"
+      "    ih[2+l*2]=(int64_t)hW[l]; ih[3+l*2]=(int64_t)hB[l];"
+      "  }"
+      "  chk(alien_ml_ffi_plan_run_handles(st, pid_po, ih, 2+L*2, oh_po, 1+L*2, &nout_po, 0)==RT_FFI_OK && nout_po==1+L*2, \"po run\");"
+      "  chk(alien_ml_ffi_plan_run_handles(st, pid_fl, ih, 2+L*2, oh_fl, 2+L*2, &nout_fl, 0)==RT_FFI_OK && nout_fl==2+L*2, \"fl run\");"
+      "  uint16_t *o_po=malloc(nBD*2), *o_fl=malloc(nBD*2), *dw_po[4], *dw_fl[4]; float *db_po[4], *db_fl[4];"
+      "  chk(alien_ml_ffi_download(st,(uint64_t)oh_po[0],o_po,nBD*2,&dl)==RT_FFI_OK,\"po dlo\");"
+      "  chk(alien_ml_ffi_download(st,(uint64_t)oh_fl[0],o_fl,nBD*2,&dl)==RT_FFI_OK,\"fl dlo\");"
+      "  for (int l=0;l<L;++l) {"
+      "    dw_po[l]=malloc(nDD*2); dw_fl[l]=malloc(nDD*2); db_po[l]=malloc((size_t)D*4); db_fl[l]=malloc((size_t)D*4);"
+      "    chk(alien_ml_ffi_download(st,(uint64_t)oh_po[1+l*2],dw_po[l],nDD*2,&dl)==RT_FFI_OK,\"po dldw\");"
+      "    chk(alien_ml_ffi_download(st,(uint64_t)oh_po[2+l*2],db_po[l],(size_t)D*4,&dl)==RT_FFI_OK,\"po dldb\");"
+      "    chk(alien_ml_ffi_download(st,(uint64_t)oh_fl[2+l*2],dw_fl[l],nDD*2,&dl)==RT_FFI_OK,\"fl dldw\");"
+      "    chk(alien_ml_ffi_download(st,(uint64_t)oh_fl[3+l*2],db_fl[l],(size_t)D*4,&dl)==RT_FFI_OK,\"fl dldb\");"
+      "  }"
+      "  for (int i=0;i<nout_po;++i) alien_ml_ffi_free(st,(uint64_t)oh_po[i]);"
+      "  for (int i=0;i<nout_fl;++i) alien_ml_ffi_free(st,(uint64_t)oh_fl[i]);"
+      "  double *xs[5], *Wf[4], *dWr[4], *dbr[4];"
+      "  for (int l=0;l<=L;++l) xs[l]=calloc(nBD,8);"
+      "  for (size_t i=0;i<nBD;++i) xs[0][i]=from_h16(is_f16, x0[i]);"
+      "  for (int l=0;l<L;++l) {"
+      "    Wf[l]=malloc(nDD*8); for (size_t i=0;i<nDD;++i) Wf[l][i]=from_h16(is_f16, W[l][i]);"
+      "    dWr[l]=calloc(nDD,8); dbr[l]=calloc((size_t)D,8);"
+      "    for (int m=0;m<B;++m) {"
+      "      double *xm=xs[l]+(size_t)m*D, *x0m=xs[0]+(size_t)m*D, *xnm=xs[l+1]+(size_t)m*D;"
+      "      for (int n=0;n<D;++n) xnm[n]=b16?from_h16(is_f16,b16v[l][n]):(double)bf32[l][n];"
+      "      if (tb) { for (int n=0;n<D;++n) { double a=xnm[n]; const double *wn=Wf[l]+(size_t)n*D; for (int k=0;k<D;++k) a+=xm[k]*wn[k]; xnm[n]=x0m[n]*a+xm[n]; } }"
+      "      else { for (int k=0;k<D;++k) { double xk=xm[k]; const double *wk=Wf[l]+(size_t)k*D; for (int n=0;n<D;++n) xnm[n]+=xk*wk[n]; }"
+      "             for (int n=0;n<D;++n) xnm[n]=x0m[n]*xnm[n]+xm[n]; }"
+      "    }"
+      "  }"
+      "  double *g=calloc(nBD,8), *dy=calloc(nBD,8); for (size_t i=0;i<nBD;++i) g[i]=from_h16(is_f16, g0[i]);"
+      "  for (int l=L-1;l>=0;--l) {"
+      "    for (int m=0;m<B;++m) for (int n=0;n<D;++n) { size_t idx=(size_t)m*D+n; dy[idx]=g[idx]*xs[0][idx]; dbr[l][n]+=dy[idx]; }"
+      "    for (int m=0;m<B;++m) {"
+      "      const double *dym=dy+(size_t)m*D, *xm=xs[l]+(size_t)m*D;"
+      "      if (tb) { for (int n=0;n<D;++n) { double dn=dym[n]; double *dwn=dWr[l]+(size_t)n*D; for (int k=0;k<D;++k) dwn[k]+=dn*xm[k]; } }"
+      "      else { for (int k=0;k<D;++k) { double xk=xm[k]; double *dwk=dWr[l]+(size_t)k*D; for (int n=0;n<D;++n) dwk[n]+=xk*dym[n]; } }"
+      "    }"
+      "    if (l > 0) {"
+      "      double *gn=calloc(nBD,8);"
+      "      for (int m=0;m<B;++m) {"
+      "        const double *dym=dy+(size_t)m*D, *gm=g+(size_t)m*D; double *gnm=gn+(size_t)m*D;"
+      "        for (int n=0;n<D;++n) gnm[n]=gm[n];"
+      "        if (tb) { for (int k=0;k<D;++k) { double dk=dym[k]; const double *wk=Wf[l]+(size_t)k*D; for (int n=0;n<D;++n) gnm[n]+=dk*wk[n]; } }"
+      "        else { for (int n=0;n<D;++n) { double a=gnm[n]; const double *wn=Wf[l]+(size_t)n*D; for (int k=0;k<D;++k) a+=dym[k]*wn[k]; gnm[n]=a; } }"
+      "      }"
+      "      free(g); g=gn;"
+      "    }"
+      "  }"
+      "  double eo=0, edw_ref=0, edw_fl=0, edb_ref=0, edb_fl=0, max_dw_ref=0, max_db_ref=0;"
+      "  for (size_t i=0;i<nBD;++i) { double e=fabs(from_h16(is_f16,o_po[i])-xs[L][i]); if (e>eo) eo=e; }"
+      "  for (int l=0;l<L;++l) {"
+      "    for (size_t i=0;i<nDD;++i) {"
+      "      double vp=from_h16(is_f16,dw_po[l][i]), vf=from_h16(is_f16,dw_fl[l][i]), ar=fabs(dWr[l][i]);"
+      "      double er=fabs(vp-dWr[l][i]), ef=fabs(vp-vf);"
+      "      if (ar>max_dw_ref) max_dw_ref=ar; if (er>edw_ref) edw_ref=er; if (ef>edw_fl) edw_fl=ef;"
+      "    }"
+      "    for (int j=0;j<D;++j) {"
+      "      double ar=fabs(dbr[l][j]);"
+      "      double er=fabs((double)db_po[l][j]-dbr[l][j]), ef=fabs((double)db_po[l][j]-(double)db_fl[l][j]);"
+      "      if (ar>max_db_ref) max_db_ref=ar; if (er>edb_ref) edb_ref=er; if (ef>edb_fl) edb_fl=ef;"
+      "    }"
+      "  }"
+      "  int o_exact = (memcmp(o_po, o_fl, nBD*2) == 0);"
+      "  double tol=is_f16?0.08:0.25, dw_ref_tol=0.02*max_dw_ref+1e-3, db_ref_tol=0.02*max_db_ref+1e-3;"
+      "  double dw_fl_tol=(dw_ref_tol<1e-2)?dw_ref_tol:1e-2;"
+      "  chk(o_exact, \"params-only out bit-exact vs full\");"
+      "  chk(max_dw_ref > 1e-2 && max_db_ref > 1e-2, \"params-only non-trivial ref signal\");"
+      "  chk(eo<tol && edw_ref<=dw_ref_tol && edw_fl<=dw_fl_tol && edb_ref<=db_ref_tol && edb_fl<=1e-3, tag);"
+      "  printf(\"[OK] cr16_params_only (%s): eo=%.4f edw_ref=%.4f(<=%.4f,max=%.3f) edw_full=%.4f(<=%.4f) edb_ref=%.4f(<=%.4f,max=%.3f) edb_full=%.2e (out bit-exact)\\n\","
+      "         tag, eo, edw_ref, dw_ref_tol, max_dw_ref, edw_fl, dw_fl_tol, edb_ref, db_ref_tol, max_db_ref, edb_fl);"
+      "  char fc[64], resp[256];"
+      "  snprintf(fc,sizeof(fc),\"PLAN_FREE %d\",pid_po); exec_ok(st,fc,resp,sizeof(resp));"
+      "  snprintf(fc,sizeof(fc),\"PLAN_FREE %d\",pid_fl); exec_ok(st,fc,resp,sizeof(resp));"
+      "  free(o_po); free(o_fl); free(x0); free(g0); free(g); free(dy);"
+      "  alien_ml_ffi_free(st,hx0); alien_ml_ffi_free(st,hg0);"
+      "  for (int l=0;l<=L;++l) free(xs[l]);"
+      "  for (int l=0;l<L;++l) { free(W[l]); free(b16v[l]); free(bf32[l]); free(Wf[l]); free(dWr[l]); free(dbr[l]);"
+      "    free(dw_po[l]); free(dw_fl[l]); free(db_po[l]); free(db_fl[l]); alien_ml_ffi_free(st,hW[l]); alien_ml_ffi_free(st,hB[l]); }"
+      "}")
+    "\n"))
+
+;; Embedded C GPU driver part 3: live 719 trap tests (prep8w & prep8w_nodx0) + sanitizer helpers.
 (def- c-driver-p3 () -> str
   (string-join
     (list
@@ -448,24 +573,29 @@
       "typedef int (*cu_load_fn)(void**, const void*); typedef int (*cu_getfn_fn)(void**, void*, const char*);"
       "typedef int (*cu_alloc_fn)(uint64_t*, size_t); typedef int (*cu_sync_fn)(void);"
       "typedef int (*cu_launch_fn)(void*, unsigned,unsigned,unsigned, unsigned,unsigned,unsigned, unsigned, void*, void**, void**);"
-      "static int run_align_trap(const char *pdir, int bad_db) {"
+      "static int cu_load_entry(const char *pdir, const char *kname, void **out_fn, cu_alloc_fn *o_alloc, cu_launch_fn *o_launch, cu_sync_fn *o_sync) {"
       "  void *lib = dlopen(\"libcuda.so.1\", RTLD_LAZY); if (!lib) { fprintf(stderr, \"dlopen libcuda failed\\n\"); return 1; }"
       "  cu_init_fn cuInit = (cu_init_fn)dlsym(lib, \"cuInit\");"
       "  cu_pctx_fn cuRetain = (cu_pctx_fn)dlsym(lib, \"cuDevicePrimaryCtxRetain\");"
       "  cu_setctx_fn cuSet = (cu_setctx_fn)dlsym(lib, \"cuCtxSetCurrent\");"
       "  cu_load_fn cuLoad = (cu_load_fn)dlsym(lib, \"cuModuleLoadData\");"
       "  cu_getfn_fn cuFn = (cu_getfn_fn)dlsym(lib, \"cuModuleGetFunction\");"
-      "  cu_alloc_fn cuAlloc = (cu_alloc_fn)dlsym(lib, \"cuMemAlloc_v2\");"
-      "  cu_launch_fn cuLaunch = (cu_launch_fn)dlsym(lib, \"cuLaunchKernel\");"
-      "  cu_sync_fn cuSync = (cu_sync_fn)dlsym(lib, \"cuCtxSynchronize\");"
+      "  *o_alloc = (cu_alloc_fn)dlsym(lib, \"cuMemAlloc_v2\");"
+      "  *o_launch = (cu_launch_fn)dlsym(lib, \"cuLaunchKernel\");"
+      "  *o_sync = (cu_sync_fn)dlsym(lib, \"cuCtxSynchronize\");"
       "  void *ctx=NULL; if (cuInit(0)!=0 || cuRetain(&ctx,0)!=0 || cuSet(ctx)!=0) { fprintf(stderr, \"cuCtx init failed\\n\"); return 1; }"
-      "  char path[512]; snprintf(path, sizeof(path), \"%s/alien_dcn_tc_dyn_bwd_prep8w_bf16_set.ptx\", pdir);"
+      "  char path[512]; snprintf(path, sizeof(path), \"%s/%s.ptx\", pdir, kname);"
       "  FILE *f = fopen(path, \"rb\"); if (!f) { fprintf(stderr, \"open %s failed\\n\", path); return 1; }"
       "  fseek(f,0,SEEK_END); long sz=ftell(f); fseek(f,0,SEEK_SET);"
       "  char *ptx = malloc((size_t)sz+1); size_t rd = fread(ptx,1,(size_t)sz,f); ptx[rd]=0; fclose(f);"
-      "  void *mod=NULL, *fn=NULL; uint64_t p0=0,p1=0,p2=0,p3=0,p4=0,pdb=0;"
-      "  int rload = cuLoad(&mod, ptx); free(ptx);"
-      "  if (rload!=0 || cuFn(&fn, mod, \"alien_dcn_tc_dyn_bwd_prep8w_bf16_set\")!=0) { fprintf(stderr, \"cuLoad=%d\\n\", rload); return 1; }"
+      "  void *mod=NULL; int rload = cuLoad(&mod, ptx); free(ptx);"
+      "  if (rload!=0 || cuFn(out_fn, mod, kname)!=0) { fprintf(stderr, \"cuLoad=%d (%s)\\n\", rload, kname); return 1; }"
+      "  return 0;"
+      "}"
+      "static int run_align_trap(const char *pdir, int bad_db) {"
+      "  void *fn=NULL; cu_alloc_fn cuAlloc; cu_launch_fn cuLaunch; cu_sync_fn cuSync;"
+      "  if (cu_load_entry(pdir, \"alien_dcn_tc_dyn_bwd_prep8w_bf16_set\", &fn, &cuAlloc, &cuLaunch, &cuSync)!=0) return 1;"
+      "  uint64_t p0=0,p1=0,p2=0,p3=0,p4=0,pdb=0;"
       "  if (cuAlloc(&p0,1024)||cuAlloc(&p1,1024)||cuAlloc(&p2,1024)||cuAlloc(&p3,1024)||cuAlloc(&p4,1024)||cuAlloc(&pdb,256)) { fprintf(stderr, \"cuAlloc failed\\n\"); return 1; }"
       "  uint64_t len=256, dlen=16; uint32_t M=16, N=16;"
       "  void *ok_args[14] = {&p0,&len,&p1,&len,&p2,&len,&p3,&len,&p4,&len,&pdb,&dlen,&M,&N};"
@@ -473,10 +603,36 @@
       "  uint64_t bp0 = bad_db ? p0 : (p0 + 1), bpdb = bad_db ? (pdb + 2) : pdb;"
       "  void *bad_args[14] = {&bp0,&len,&p1,&len,&p2,&len,&p3,&len,&p4,&len,&bpdb,&dlen,&M,&N};"
       "  int rc = cuLaunch(fn, 1,1,1, 256,1,1, 0, NULL, bad_args, NULL); int src = cuSync();"
-      "  if (rc==0 && src!=719) { fprintf(stderr, \"[FAIL] align trap (%s) expected 719, got %d\\n\", bad_db?\"p_db+2B\":\"p_dout+1B\", src); return 1; }"
-      "  printf(\"[OK] fail_closed_trap (prep8w misaligned %s): control OK, invalid launch trapped (719)\\n\", bad_db?\"p_db+2B\":\"p_dout+1B\");"
+      "  if (rc!=0 || src!=719) { fprintf(stderr, \"[FAIL] align trap (%s) expected rc=0 src=719, got rc=%d src=%d\\n\", bad_db?\"p_db+2B\":\"p_dout+1B\", rc, src); return 1; }"
+      "  printf(\"[OK] fail_closed_trap (prep8w misaligned %s): control OK, invalid launch trapped (rc=0, src=719)\\n\", bad_db?\"p_db+2B\":\"p_dout+1B\");"
       "  return 0;"
       "}"
+      "static int run_nodx0_trap(const char *pdir, int is_f16, int mode) {"
+      "  const char *labels[7] = {\"short_len\",\"short_db\",\"odd_ptr\",\"align_db\",\"grid_x\",\"ntid_x_128\",\"m_zero\"};"
+      "  const char *dts = is_f16 ? \"f16\" : \"bf16\";"
+      "  const char *kname = is_f16 ? \"alien_dcn_tc_dyn_bwd_prep8w_f16_nodx0\" : \"alien_dcn_tc_dyn_bwd_prep8w_bf16_nodx0\";"
+      "  void *fn=NULL; cu_alloc_fn cuAlloc; cu_launch_fn cuLaunch; cu_sync_fn cuSync;"
+      "  if (cu_load_entry(pdir, kname, &fn, &cuAlloc, &cuLaunch, &cuSync)!=0) return 1;"
+      "  uint64_t p0=0,p1=0,p3=0,pdb=0;"
+      "  if (cuAlloc(&p0,2048)||cuAlloc(&p1,2048)||cuAlloc(&p3,2048)||cuAlloc(&pdb,2048)) { fprintf(stderr, \"cuAlloc failed\\n\"); return 1; }"
+      "  uint32_t M=(mode==4)?1:16, N=(mode==4)?512:16; uint64_t len=(uint64_t)M*N, dlen=(uint64_t)N;"
+      "  unsigned gx=(mode==4)?2u:1u;"
+      "  void *ok_args[10] = {&p0,&len,&p1,&len,&p3,&len,&pdb,&dlen,&M,&N};"
+      "  if (cuLaunch(fn, gx,1,1, 256,1,1, 0, NULL, ok_args, NULL)!=0 || cuSync()!=0) { fprintf(stderr, \"nodx0 control failed (%s %s)\\n\", dts, labels[mode]); return 1; }"
+      "  uint64_t bp0=(mode==2)?(p0+1):p0, blen=(mode==0)?(len-1):len, bpdb=(mode==3)?(pdb+2):pdb, bdlen=(mode==1)?(dlen-1):dlen;"
+      "  uint32_t bM=(mode==6)?0u:M; unsigned bgx=(mode==4)?1u:gx, bbx=(mode==5)?128u:256u;"
+      "  void *bad_args[10] = {&bp0,&blen,&p1,&len,&p3,&len,&bpdb,&bdlen,&bM,&N};"
+      "  int rc = cuLaunch(fn, bgx,1,1, bbx,1,1, 0, NULL, bad_args, NULL); int src = cuSync();"
+      "  if (rc!=0 || src!=719) { fprintf(stderr, \"[FAIL] nodx0 trap (%s %s) expected rc=0 src=719, got rc=%d src=%d\\n\", dts, labels[mode], rc, src); return 1; }"
+      "  printf(\"[OK] fail_closed_trap (prep8w_nodx0 %s %s): control OK, invalid launch trapped (rc=0, src=719)\\n\", dts, labels[mode]);"
+      "  return 0;"
+      "}")
+    "\n"))
+
+;; Embedded C GPU driver part 3b: sanitizer helpers and main entrypoint.
+(def- c-driver-p3b () -> str
+  (string-join
+    (list
       "static void run_san_train(RtFfiState *st, const char *pdir, const char *mp, const char *tag, int is_f16, int B, int D, int L) {"
       "  size_t nBD=(size_t)B*D, nDD=(size_t)D*D; int32_t dt=is_f16?RT_FFI_F16:RT_FFI_BF16;"
       "  int32_t pid = create_plan(st, pdir, mp);"
@@ -503,7 +659,7 @@
       "  chk(alien_ml_ffi_upload(st,RT_FFI_BF16,z,nMN,&h2)==RT_FFI_OK,\"sp2\"); chk(alien_ml_ffi_upload(st,RT_FFI_BF16,z,nMN,&h3)==RT_FFI_OK,\"sp3\");"
       "  chk(alien_ml_ffi_upload(st,RT_FFI_BF16,z,nMN,&h4)==RT_FFI_OK,\"sp4\"); chk(alien_ml_ffi_upload(st,RT_FFI_F32,zf,(size_t)N,&hdb)==RT_FFI_OK,\"spdb\");"
       "  int kid = load_ptx(st, pdir, \"alien_dcn_tc_dyn_bwd_prep8w_bf16_acc\", 256);"
-      "  int gx = (N+255)/256, gy = (N>=2048) ? ((M+63)/64 > 27 ? 27 : (M+63)/64) : 14;"
+      "  int gx = (N+255)/256, gy = (N>=2048) ? ((M+63)/64 > 16 ? 16 : (M+63)/64) : 14;"
       "  char cmd[512], resp[256];"
       "  snprintf(cmd,sizeof(cmd),\"KERNEL_LAUNCH %d %d %d 1 256 1 1 0 8 r:bf16:%llu r:bf16:%llu r:bf16:%llu w:bf16:%llu w:bf16:%llu w:f32:%llu s:u32:%d s:u32:%d\","
       "    kid,gx,gy,(unsigned long long)h0,(unsigned long long)h1,(unsigned long long)h2,(unsigned long long)h3,(unsigned long long)h4,(unsigned long long)hdb,M,N);"
@@ -512,16 +668,39 @@
       "  alien_ml_ffi_free(st,h0); alien_ml_ffi_free(st,h1); alien_ml_ffi_free(st,h2); alien_ml_ffi_free(st,h3); alien_ml_ffi_free(st,h4); alien_ml_ffi_free(st,hdb);"
       "  free(z); free(zf); printf(\"[OK] cr16_san (prep8w_bf16_acc M=%d N=%d gx=%d gy=%d)\\n\", M, N, gx, gy);"
       "}"
+      "static void run_san_prep8w_nodx0(RtFfiState *st, const char *pdir, int M, int N) {"
+      "  size_t nMN=(size_t)M*N; uint16_t *z=calloc(nMN,2); float *zf=calloc((size_t)N,4);"
+      "  uint64_t h0,h1,h3,hdb,dl=0;"
+      "  chk(alien_ml_ffi_upload(st,RT_FFI_BF16,z,nMN,&h0)==RT_FFI_OK,\"sn0\"); chk(alien_ml_ffi_upload(st,RT_FFI_BF16,z,nMN,&h1)==RT_FFI_OK,\"sn1\");"
+      "  chk(alien_ml_ffi_upload(st,RT_FFI_BF16,z,nMN,&h3)==RT_FFI_OK,\"sn3\"); chk(alien_ml_ffi_upload(st,RT_FFI_F32,zf,(size_t)N,&hdb)==RT_FFI_OK,\"sndb\");"
+      "  int kid = load_ptx(st, pdir, \"alien_dcn_tc_dyn_bwd_prep8w_bf16_nodx0\", 256);"
+      "  int gx = (N+255)/256, gy = (N>=2048) ? ((M+63)/64 > 16 ? 16 : (M+63)/64) : ((N>=1024)?14:16);"
+      "  if (gy < 1) gy = 1;"
+      "  char cmd[512], resp[256];"
+      "  snprintf(cmd,sizeof(cmd),\"KERNEL_LAUNCH %d %d %d 1 256 1 1 0 6 r:bf16:%llu r:bf16:%llu w:bf16:%llu w:f32:%llu s:u32:%d s:u32:%d\","
+      "    kid,gx,gy,(unsigned long long)h0,(unsigned long long)h1,(unsigned long long)h3,(unsigned long long)hdb,M,N);"
+      "  chk(exec_ok(st, cmd, resp, sizeof(resp)), \"san prep8w_nodx0\");"
+      "  chk(alien_ml_ffi_download(st, hdb, zf, (size_t)N*4, &dl)==RT_FFI_OK, \"san prep8w_nodx0 dl\");"
+      "  alien_ml_ffi_free(st,h0); alien_ml_ffi_free(st,h1); alien_ml_ffi_free(st,h3); alien_ml_ffi_free(st,hdb);"
+      "  free(z); free(zf); printf(\"[OK] cr16_san (prep8w_bf16_nodx0 M=%d N=%d gx=%d gy=%d)\\n\", M, N, gx, gy);"
+      "}"
       "int main(int argc, char **argv) {"
       "  if (argc < 3) return 2;"
       "  const char *pdir = argv[1], *mdir = argv[2], *mode = (argc >= 4) ? argv[3] : \"full\";"
       "  if (strcmp(mode, \"--trap-prep8w-align\") == 0) return run_align_trap(pdir, 0);"
       "  if (strcmp(mode, \"--trap-prep8w-align-db\") == 0) return run_align_trap(pdir, 1);"
+      "  if (strncmp(mode, \"--trap-nodx0-\", 13) == 0) {"
+      "    int is_f16 = (strncmp(mode + 13, \"f16-\", 4) == 0);"
+      "    const char *sub = is_f16 ? (mode + 17) : (mode + 13);"
+      "    const char *ms[7] = {\"len\",\"db\",\"align\",\"align-db\",\"grid\",\"ntid\",\"m0\"};"
+      "    for (int i = 0; i < 7; ++i) if (strcmp(sub, ms[i]) == 0) return run_nodx0_trap(pdir, is_f16, i);"
+      "    fprintf(stderr, \"unknown nodx0 trap mode: %s\\n\", mode); return 2;"
+      "  }"
       "  RtFfiState *st = alien_ml_ffi_create(\"cuda\", 0);"
       "  if (!st) { printf(\"[SKIP] gpu_cr16_dcn: no CUDA GPU available\\n\"); return 0; }"
       "  if (strcmp(mode, \"--trap-prep8w-len\") == 0) { int rc = run_ffi_trap(st, pdir, 0); alien_ml_ffi_destroy(st); return rc; }"
       "  if (strcmp(mode, \"--trap-prep8w-grid\") == 0) { int rc = run_ffi_trap(st, pdir, 1); alien_ml_ffi_destroy(st); return rc; }"
-      "  char mp[512];"
+      "  char mp[512], mp2[512];"
       "  if (strcmp(mode, \"--sanitize\") == 0) {"
       "    int kbf = load_ptx(st, pdir, \"alien_dcn_tc_dyn_fwd_bf16_nk_bf32\", 128);"
       "    check_fwd_k(st, kbf, 0, 129, 136, 64);"
@@ -529,7 +708,12 @@
       "    snprintf(mp, sizeof(mp), \"%s/tr_bf16_520.plan\", mdir); run_aba_train(st, pdir, mp, \"san_bf16_520\", 0, 1, 0, 19, 520, 2, 0);"
       "    snprintf(mp, sizeof(mp), \"%s/tr_f16_520.plan\", mdir);  run_aba_train(st, pdir, mp, \"san_f16_520\", 1, 1, 0, 19, 520, 2, 0);"
       "    snprintf(mp, sizeof(mp), \"%s/tr_bf16_256_520.plan\", mdir); run_san_train(st, pdir, mp, \"san_bf16_256_520_epfast\", 0, 256, 520, 1);"
+      "    snprintf(mp, sizeof(mp), \"%s/po_bf16_19_520_L2.plan\", mdir); run_san_train(st, pdir, mp, \"san_po_bf16_19_520_L2\", 0, 19, 520, 2);"
+      "    snprintf(mp, sizeof(mp), \"%s/po_f16_256_520_L1.plan\", mdir); run_san_train(st, pdir, mp, \"san_po_f16_256_520_L1\", 1, 256, 520, 1);"
+      "    snprintf(mp, sizeof(mp), \"%s/po_bf16_37_100_L2.plan\", mdir); run_san_train(st, pdir, mp, \"san_po_bf16_37_100_L2\", 0, 37, 100, 2);"
       "    run_san_prep8w(st, pdir, 1665, 2048);"
+      "    run_san_prep8w_nodx0(st, pdir, 1665, 2048);"
+      "    run_san_prep8w_nodx0(st, pdir, 37, 100);"
       "  } else {"
       "    int kbf = load_ptx(st, pdir, \"alien_dcn_tc_dyn_fwd_bf16_nk_bf32\", 128);"
       "    int kf16 = load_ptx(st, pdir, \"alien_dcn_tc_dyn_fwd_f16_nk_bf32\", 128);"
@@ -542,6 +726,18 @@
       "    snprintf(mp, sizeof(mp), \"%s/tr_bf16_129_1032.plan\", mdir); run_aba_train(st, pdir, mp, \"bf16 tb=0 B=129 D=1032 L=2\", 0, 0, 0, 129, 1032, 2, 0);"
       "    snprintf(mp, sizeof(mp), \"%s/tr_f16_600_512.plan\", mdir);   run_aba_train(st, pdir, mp, \"f16 tb=1 B=600 D=512 L=3\", 1, 1, 0, 600, 512, 3, 0);"
       "    snprintf(mp, sizeof(mp), \"%s/tr_bf16_5_2048.plan\", mdir);   run_aba_train(st, pdir, mp, \"bf16 tb=1 B=5 D=2048 L=2\", 0, 1, 0, 5, 2048, 2, 0);"
+      "    snprintf(mp, sizeof(mp), \"%s/po_bf16_37_100_L1.plan\", mdir); snprintf(mp2, sizeof(mp2), \"%s/fl_bf16_37_100_L1.plan\", mdir);"
+      "    run_params_only_parity(st, pdir, mp, mp2, \"bf16 odd B=37 D=100 L=1\", 0, 1, 0, 37, 100, 1);"
+      "    snprintf(mp, sizeof(mp), \"%s/po_f16_37_100_L2.plan\", mdir); snprintf(mp2, sizeof(mp2), \"%s/fl_f16_37_100_L2.plan\", mdir);"
+      "    run_params_only_parity(st, pdir, mp, mp2, \"f16 odd B=37 D=100 L=2\", 1, 0, 1, 37, 100, 2);"
+      "    snprintf(mp, sizeof(mp), \"%s/po_bf16_250_1030_L2.plan\", mdir); snprintf(mp2, sizeof(mp2), \"%s/fl_bf16_250_1030_L2.plan\", mdir);"
+      "    run_params_only_parity(st, pdir, mp, mp2, \"bf16 odd B=250 D=1030 L=2\", 0, 1, 0, 250, 1030, 2);"
+      "    snprintf(mp, sizeof(mp), \"%s/po_f16_250_1030_L1.plan\", mdir); snprintf(mp2, sizeof(mp2), \"%s/fl_f16_250_1030_L1.plan\", mdir);"
+      "    run_params_only_parity(st, pdir, mp, mp2, \"f16 odd B=250 D=1030 L=1\", 1, 0, 0, 250, 1030, 1);"
+      "    snprintf(mp, sizeof(mp), \"%s/po_f16_129_520_L4.plan\", mdir); snprintf(mp2, sizeof(mp2), \"%s/fl_f16_129_520_L4.plan\", mdir);"
+      "    run_params_only_parity(st, pdir, mp, mp2, \"f16 aligned B=129 D=520 L=4\", 1, 1, 0, 129, 520, 4);"
+      "    snprintf(mp, sizeof(mp), \"%s/po_bf16_257_512_L4.plan\", mdir); snprintf(mp2, sizeof(mp2), \"%s/fl_bf16_257_512_L4.plan\", mdir);"
+      "    run_params_only_parity(st, pdir, mp, mp2, \"bf16 aligned B=257 D=512 L=4\", 0, 0, 1, 257, 512, 4);"
       "  }"
       "  alien_ml_ffi_destroy(st);"
       "  if (g_fail > 0) return 1;"
@@ -601,16 +797,31 @@
             (sh/mkdir-p pdir) (sh/mkdir-p mdir)
             (write-kspecs pdir (d/dcn-tc-dyn-kernels (d/make-dcntcdyncfg 33 136 1 'bf16 nil t 'f32)))
             (write-kspecs pdir (d/dcn-tc-dyn-kernels (d/make-dcntcdyncfg 33 136 1 'f16 nil t 'f32)))
-            (write-compiled-plan-ex pdir (cat mdir "/tr_bf16_520.plan") (d/make-dcntcdyncfg 19 520 2 'bf16 t t 'f32) nil)
-            (write-compiled-plan-ex pdir (cat mdir "/tr_f16_520.plan") (d/make-dcntcdyncfg 19 520 2 'f16 t t 'f32) nil)
-            (write-compiled-plan-ex pdir (cat mdir "/tr_bf16_256_520.plan") (d/make-dcntcdyncfg 256 520 1 'bf16 t t 'f32) nil)
-            (write-compiled-plan-ex pdir (cat mdir "/tr_bf16_300_520.plan") (d/make-dcntcdyncfg 300 520 3 'bf16 t t 'f32) nil)
-            (write-compiled-plan-ex pdir (cat mdir "/tr_f16_257_1024.plan") (d/make-dcntcdyncfg 257 1024 3 'f16 t nil 'f16) nil)
-            (write-compiled-plan-ex pdir (cat mdir "/tr_f16_257_1024_det.plan") (d/make-dcntcdyncfg 257 1024 3 'f16 t nil 'f16) t)
-            (write-compiled-plan-ex pdir (cat mdir "/tr_bf16_129_1032.plan") (d/make-dcntcdyncfg 129 1032 2 'bf16 t nil 'f32) nil)
-            (write-compiled-plan-ex pdir (cat mdir "/tr_f16_600_512.plan") (d/make-dcntcdyncfg 600 512 3 'f16 t t 'f32) nil)
-            (write-compiled-plan-ex pdir (cat mdir "/tr_bf16_5_2048.plan") (d/make-dcntcdyncfg 5 2048 2 'bf16 t t 'f32) nil)
-            (write-file src (string-join (list (c-driver-p1) (c-driver-p2) (c-driver-p3)) "\n"))
+            (write-compiled-plan-mode pdir (cat mdir "/tr_bf16_520.plan") (d/make-dcntcdyncfg 19 520 2 'bf16 t t 'f32) 'full)
+            (write-compiled-plan-mode pdir (cat mdir "/tr_f16_520.plan") (d/make-dcntcdyncfg 19 520 2 'f16 t t 'f32) 'full)
+            (write-compiled-plan-mode pdir (cat mdir "/tr_bf16_256_520.plan") (d/make-dcntcdyncfg 256 520 1 'bf16 t t 'f32) 'full)
+            (write-compiled-plan-mode pdir (cat mdir "/tr_bf16_300_520.plan") (d/make-dcntcdyncfg 300 520 3 'bf16 t t 'f32) 'full)
+            (write-compiled-plan-mode pdir (cat mdir "/tr_f16_257_1024.plan") (d/make-dcntcdyncfg 257 1024 3 'f16 t nil 'f16) 'full)
+            (write-compiled-plan-mode pdir (cat mdir "/tr_f16_257_1024_det.plan") (d/make-dcntcdyncfg 257 1024 3 'f16 t nil 'f16) 'det-dx)
+            (write-compiled-plan-mode pdir (cat mdir "/tr_bf16_129_1032.plan") (d/make-dcntcdyncfg 129 1032 2 'bf16 t nil 'f32) 'full)
+            (write-compiled-plan-mode pdir (cat mdir "/tr_f16_600_512.plan") (d/make-dcntcdyncfg 600 512 3 'f16 t t 'f32) 'full)
+            (write-compiled-plan-mode pdir (cat mdir "/tr_bf16_5_2048.plan") (d/make-dcntcdyncfg 5 2048 2 'bf16 t t 'f32) 'full)
+            (write-compiled-plan-mode pdir (cat mdir "/po_bf16_19_520_L2.plan") (d/make-dcntcdyncfg 19 520 2 'bf16 t t 'f32) 'params-only)
+            (write-compiled-plan-mode pdir (cat mdir "/po_f16_256_520_L1.plan") (d/make-dcntcdyncfg 256 520 1 'f16 t t 'f32) 'params-only)
+            (write-compiled-plan-mode pdir (cat mdir "/po_bf16_37_100_L2.plan") (d/make-dcntcdyncfg 37 100 2 'bf16 t t 'f32) 'params-only)
+            (write-compiled-plan-mode pdir (cat mdir "/po_bf16_37_100_L1.plan") (d/make-dcntcdyncfg 37 100 1 'bf16 t t 'f32) 'params-only)
+            (write-compiled-plan-mode pdir (cat mdir "/fl_bf16_37_100_L1.plan") (d/make-dcntcdyncfg 37 100 1 'bf16 t t 'f32) 'full)
+            (write-compiled-plan-mode pdir (cat mdir "/po_f16_37_100_L2.plan") (d/make-dcntcdyncfg 37 100 2 'f16 t nil 'f16) 'params-only)
+            (write-compiled-plan-mode pdir (cat mdir "/fl_f16_37_100_L2.plan") (d/make-dcntcdyncfg 37 100 2 'f16 t nil 'f16) 'full)
+            (write-compiled-plan-mode pdir (cat mdir "/po_bf16_250_1030_L2.plan") (d/make-dcntcdyncfg 250 1030 2 'bf16 t t 'f32) 'params-only)
+            (write-compiled-plan-mode pdir (cat mdir "/fl_bf16_250_1030_L2.plan") (d/make-dcntcdyncfg 250 1030 2 'bf16 t t 'f32) 'full)
+            (write-compiled-plan-mode pdir (cat mdir "/po_f16_250_1030_L1.plan") (d/make-dcntcdyncfg 250 1030 1 'f16 t nil 'f32) 'params-only)
+            (write-compiled-plan-mode pdir (cat mdir "/fl_f16_250_1030_L1.plan") (d/make-dcntcdyncfg 250 1030 1 'f16 t nil 'f32) 'full)
+            (write-compiled-plan-mode pdir (cat mdir "/po_f16_129_520_L4.plan") (d/make-dcntcdyncfg 129 520 4 'f16 t t 'f32) 'params-only)
+            (write-compiled-plan-mode pdir (cat mdir "/fl_f16_129_520_L4.plan") (d/make-dcntcdyncfg 129 520 4 'f16 t t 'f32) 'full)
+            (write-compiled-plan-mode pdir (cat mdir "/po_bf16_257_512_L4.plan") (d/make-dcntcdyncfg 257 512 4 'bf16 t nil 'bf16) 'params-only)
+            (write-compiled-plan-mode pdir (cat mdir "/fl_bf16_257_512_L4.plan") (d/make-dcntcdyncfg 257 512 4 'bf16 t nil 'bf16) 'full)
+            (write-file src (string-join (list (c-driver-p1) (c-driver-p2) (c-driver-p2b) (c-driver-p3) (c-driver-p3b)) "\n"))
             (let ((bl (sh/exec-cmd (list cc "-O2" "-I." src (cat "-L" abs-so) "-lalien_ml_rt"
                                          (cat "-Wl,-rpath," abs-so) "-lm" "-ldl" "-lpthread" "-o" bin) "")))
               (check (cat "compile drv failed: " (at bl 2)) (fx= (at bl 0) 0)))
@@ -625,6 +836,20 @@
                   (run-one-trap bin pdir mdir "--trap-prep8w-grid")
                   (run-one-trap bin pdir mdir "--trap-prep8w-align")
                   (run-one-trap bin pdir mdir "--trap-prep8w-align-db")
+                  (run-one-trap bin pdir mdir "--trap-nodx0-len")
+                  (run-one-trap bin pdir mdir "--trap-nodx0-db")
+                  (run-one-trap bin pdir mdir "--trap-nodx0-align")
+                  (run-one-trap bin pdir mdir "--trap-nodx0-align-db")
+                  (run-one-trap bin pdir mdir "--trap-nodx0-grid")
+                  (run-one-trap bin pdir mdir "--trap-nodx0-ntid")
+                  (run-one-trap bin pdir mdir "--trap-nodx0-m0")
+                  (run-one-trap bin pdir mdir "--trap-nodx0-f16-len")
+                  (run-one-trap bin pdir mdir "--trap-nodx0-f16-db")
+                  (run-one-trap bin pdir mdir "--trap-nodx0-f16-align")
+                  (run-one-trap bin pdir mdir "--trap-nodx0-f16-align-db")
+                  (run-one-trap bin pdir mdir "--trap-nodx0-f16-grid")
+                  (run-one-trap bin pdir mdir "--trap-nodx0-f16-ntid")
+                  (run-one-trap bin pdir mdir "--trap-nodx0-f16-m0")
                   (run-sanitizer-cr16 bin pdir mdir)
                   t))))))))))
 
