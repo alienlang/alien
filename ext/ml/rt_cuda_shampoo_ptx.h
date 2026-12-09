@@ -211,8 +211,9 @@ static const char rt_shampoo_ptx[] =
     " setp.eq.u64 %p1,%q13,0; @%p1 bra TW_DIR;\n"
     " add.u64 %q5,%q13,%q1; ld.global.f32 %f4,[%q5]; max.NaN.f32 %f3,%f3,%f4;\n"
     "TW_DIR:\n" RT_SH_PTX_STEP_F64
-    " add.u64 %q6,%q14,%q1; ld.global.f32 %f15,[%q6];\n"
-    " abs.f32 %f15,%f15; fma.rn.f32 %f15,%f20,%f15,%f21; abs.f64 %d2,%d2; cvt.f64.f32 %d3,%f15;\n"
+    " add.u64 %q6,%q14,%q1; ld.global.f32 %f15,[%q6]; abs.f32 %f15,%f15;\n"
+    " cvt.f64.f32 %d3,%f15; cvt.f64.f32 %d7,%f20; cvt.f64.f32 %d1,%f21;\n"
+    " fma.rn.f64 %d3,%d7,%d3,%d1; abs.f64 %d2,%d2;\n"
     " setp.eq.f64 %p2,%d3,%d5; @%p2 bra TW_ZLIM; div.rn.f64 %d2,%d2,%d3; bra TW_ACC;\n"
     "TW_ZLIM: setp.gt.f64 %p3,%d2,%d5; @%p3 mov.f64 %d2,%d6;\n"
     "TW_ACC:\n" RT_SH_PTX_FMAX64_NAN("%d4", "%d4", "%d2")
