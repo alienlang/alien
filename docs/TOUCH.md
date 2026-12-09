@@ -952,6 +952,12 @@ AlienTouch is organized into four contract-first layers verified end-to-end by `
 - **Formal Verification (`lib/touch/verify_touch_theorems.lean`)**:
   - **177 public / 185 total** zero-sorry Init-only axiom-audited Lean 4 v4.36.0 theorems (`min-touch-theorems = 177`), covering core protocol/layout/AOT, `AMDP v1`, `State` auto-migration, `AmDevTape` rollback, Layout v2, `AMBS v2`/line-maps, and `AmVarList`/primitives invariants.
 
+- **All-Pillar `AlienPic Studio` v3 (`examples/alienpic/studio/`):**
+  - Exercises all 4 companion mobile pillars end-to-end with `0 B` bloat in `lib/touch/` or `ext/touch/core/`: `ml_mobile` (`131 KiB` vision AMPK v1), `db_mobile` (`ADML v1` WAL recovery + `ADMS`/`ADMN`/`ADMK` reboot open), `audio_rt` (`40.4 KiB` freestanding 48 kHz stereo DSP), and `mobile_media` (pure-Alien JPEG `640x480` -> `64x64` RGBA -> lossless WebP `12,286 B`).
+- **Expanded Verification & Multi-Target `--release --aot-only --a11y-strict` Packager (`lib/touch/verify_touch_theorems.lean`, `examples/touch/touch_cli.aln`):**
+  - **202 public / 210 total** Init-only zero-sorry Lean 4 theorems (`min-touch-theorems = 202`, `#print axioms` clean).
+  - `touch_cli.aln build --target wasm|all --a11y-strict` emits audited `ios-arm64.o` (`74 KiB`), `android-arm64.o` (`86 KiB`), `app.aot.wasm` (`59 KiB`), and `app.linemap.tsv` (`0` VM/reload/tape symbols).
+
 ### Remaining Roadmap
 
 - Physical iPhone / Pixel 120 Hz head-to-head device measurements against matched release SwiftUI, Jetpack Compose, Flutter, and React Native Fabric/Hermes builds.

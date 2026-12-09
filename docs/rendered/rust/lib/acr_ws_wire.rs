@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 59 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 50 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -16,34 +16,10 @@ macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t {
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
-fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
-fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
-fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_ws_wire {
     // export: u16-be-at, u32-be-at, acr-ws-sha1, acr-ws-base64-encode, acr-ws-accept-key, ws-valid-client-key-p, bytes-ct-eq, acr-ws-rand-bytes, trim-ows, wire-atom-p, header-has-token-ci, head-framing-ok-p, parse-headers-loop, ws-xor-mask-chunks, ws-unmask, encode-ws-frame, ws-valid-utf8-p, encode-close-payload, ws-valid-opcode-p, ws-valid-close-code-p, ws-fast-plen
-
-    /// Mask a fixnum to unsigned 32 bits.
-    // local
-    fn u32(x: i64) -> i64 {
-        (x & 4294967295)
-    }
-
-    /// Add two 32-bit words modulo 2^32.
-    // local
-    fn u32_plus_(a: i64, b: i64) -> i64 {
-        (al_wrap((a + b)) & 4294967295)
-    }
-
-    /// Overflow-safe 32-bit left rotation by n (1 <= n <= 31) within 61-bit signed fixnums.
-    // local
-    fn u32_rotl(v: i64, n: i64) -> i64 {
-        let v32 = (v & 4294967295);
-        let rshift = al_wrap((32 - n));
-        let lo_mask = al_wrap((al_wrap((1 << (rshift & 63))) - 1));
-        (al_wrap(((v32 & lo_mask) << (n & 63))) | (v32 >> (rshift & 63)))
-    }
 
     /// Encode an unsigned 32-bit word as 4 big-endian bytes.
     // local
@@ -67,82 +43,9 @@ pub mod acr_ws_wire {
         (al_wrap((u16_be_at(s, i) << 16)) | u16_be_at(s, al_wrap((i + 2))))
     }
 
-    /// Build n zero bytes tail-recursively.
-    // local
-    fn zero_bytes_loop(n: i64, acc: Vec<String>) -> String {
-        if (n <= 0) {
-            bytes_concat(acc)
-        } else if (n >= 8) {
-            zero_bytes_loop(al_wrap((n - 8)), cons(bytes_u64(0), acc))
-        } else {
-            zero_bytes_loop(0, cons((&bytes_u64(0)[0..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc))
-        }
-    }
-
-    /// Return a string of n zero bytes.
-    // local
-    fn zero_bytes(n: i64) -> String {
-        zero_bytes_loop(n, None)
-    }
-
-    /// Pad message according to RFC 3174 Section 4 (0x80, zero pad to 56 mod 64, 64-bit BE bit length).
-    // local
-    fn sha1_pad(msg: String) -> String {
-        let ml = msg.len();
-        let ml_bits = (ml * 8);
-        let rem = al_mod(al_wrap((ml + 1)), 64);
-        let zeros_needed = (if (rem <= 56) { al_wrap((56 - rem)) } else { al_wrap((120 - rem)) });
-        let hi_bits = ((al_div(ml_bits, 4294967296)) as i64);
-        let lo_bits = ((al_mod(ml_bits, 4294967296)) as i64);
-        concat(msg, bytes_byte(128), zero_bytes(zeros_needed), bytes_u32_be(hi_bits), bytes_u32_be(lo_bits))
-    }
-
-    /// Fill the 80-word SHA-1 message schedule in-place on a uniquely owned 80-limb !i64-vec.
-    // local
-    fn sha1_schedule(msg: String, off: i64, t_idx: i64, w: [i64; 80]) -> [i64; 80] {
-        if (t_idx >= 80) {
-            w
-        } else {
-            let word = if (t_idx < 16) {
-                u32_be_at(msg, al_wrap((off + al_wrap((t_idx * 4)))))
-            } else {
-                u32_rotl(((al_vec_ref(w, al_wrap((t_idx - 3))) ^ al_vec_ref(w, al_wrap((t_idx - 8)))) ^ (al_vec_ref(w, al_wrap((t_idx - 14))) ^ al_vec_ref(w, al_wrap((t_idx - 16))))), 1)
-            };
-            let w1: [i64; 80] = i64_vec_set(w, t_idx, word);
-            sha1_schedule(msg, off, al_wrap((t_idx + 1)), w1)
-        }
-    }
-
-    /// Run the 80 SHA-1 compression rounds on one 64-byte block and return updated (tuple h0..h4).
-    // local
-    fn sha1_rounds(w: [i64; 80], t_idx: i64, a: i64, b: i64, c: i64, d: i64, e: i64, h0: i64, h1: i64, h2: i64, h3: i64, h4: i64) -> (i64, i64, i64, i64, i64) {
-        if (t_idx >= 80) {
-            vec![u32_plus_(h0, a), u32_plus_(h1, b), u32_plus_(h2, c), u32_plus_(h3, d), u32_plus_(h4, e)]
-        } else {
-            let nb = (b ^ 4294967295);
-            let f = (if (t_idx < 20) { ((b & c) | (nb & d)) } else { (if (t_idx < 40) { ((b ^ c) ^ d) } else { (if (t_idx < 60) { (((b & c) | (b & d)) | (c & d)) } else { ((b ^ c) ^ d) }) }) });
-            let k = (if (t_idx < 20) { 1518500249 } else { (if (t_idx < 40) { 1859775393 } else { (if (t_idx < 60) { 2400959708 } else { 3395469782 }) }) });
-            let temp = u32_plus_(u32_plus_(u32_plus_(u32_rotl(a, 5), f), u32_plus_(e, k)), al_vec_ref(w, t_idx));
-            sha1_rounds(w, al_wrap((t_idx + 1)), temp, a, u32_rotl(b, 30), c, d, h0, h1, h2, h3, h4)
-        }
-    }
-
-    /// Process all 64-byte blocks of padded message and emit the 20-byte big-endian digest.
-    // local
-    fn sha1_blocks(padded: String, off: i64, n: i64, h0: i64, h1: i64, h2: i64, h3: i64, h4: i64) -> String {
-        if (off >= n) {
-            concat(bytes_u32_be(h0), bytes_u32_be(h1), bytes_u32_be(h2), bytes_u32_be(h3), bytes_u32_be(h4))
-        } else {
-            let w = sha1_schedule(padded, off, 0, vec![0; (80) as usize]);
-            let nh = sha1_rounds(w, 0, h0, h1, h2, h3, h4, h0, h1, h2, h3, h4);
-            sha1_blocks(padded, al_wrap((off + 64)), n, al_at(nh, 0), al_at(nh, 1), al_at(nh, 2), al_at(nh, 3), al_at(nh, 4))
-        }
-    }
-
-    /// Compute the raw 20-byte SHA-1 digest of msg (RFC 3174).
+    /// Compute the raw 20-byte SHA-1 digest of msg for RFC 6455 Sec-WebSocket-Accept.
     pub fn acr_ws_sha1(msg: String) -> String {
-        let padded = sha1_pad(msg);
-        sha1_blocks(padded, 0, padded.len(), 1732584193, 4023233417, 2562383102, 271733878, 3285377520)
+        bytes_sha1(msg)
     }
 
     /// Map a 6-bit index 0..63 to its RFC 4648 standard Base64 character byte.

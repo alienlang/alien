@@ -358,14 +358,22 @@
       ((and (port-free-p base) (port-free-p (fx+ base 1)) (port-free-p (fx+ base 2))) base)
       (t (probe-port-triple win seed (fx+ k 1))))))
 
+;; Create a unique temporary directory via mktemp -d, falling back to a PID-tagged path.
+(def- make-temp-dir ((tpl str)) -> str (!io !fs-ro !exec !try)
+  (let ((mk (xa-try (lambda () (sys-exec (list "mktemp" "-d" "-t" tpl) "")))))
+    (if (and (vecp mk) (eq (vec-ref mk 0) 'ok) (fx= (at (vec-ref mk 1) 0) 0) (fx> (len (at (vec-ref mk 1) 1)) 1))
+      (let ((out (at (vec-ref mk 1) 1))) (sub out 0 (fx- (len out) 1)))
+      (let ((pid (xa-try (lambda () (sys-readlink "/proc/self")))))
+        (cat "/tmp/alndb_raft_tcp_" (if (and (vecp pid) (eq (vec-ref pid 0) 'ok)) (vec-ref pid 1) "0") "_" (str (fx/ (sys-time-ns) 1000)))))))
+
 ;; Spawn the 3 node processes on a probed port triple with a fresh data dir, retrying on new ports when a
 ;; node still fails to bind (another process took a port between the probe and the child's listen).
-(def- launch-cluster ((exe str) (win (pair i64 i64)) (seed i64) (attempt i64)) -> (? Launch) (!io !exec !try)
+(def- launch-cluster ((exe str) (win (pair i64 i64)) (seed i64) (attempt i64)) -> (? Launch) (!io !fs-ro !exec !try)
   (let ((p0 (if (fx>= attempt 6) -1 (probe-port-triple win (fx+ seed (fx* attempt 104729)) 0))))
     (if (fx< p0 0)
       nil
       (let* ((pstr (cat (str p0) "," (str (fx+ p0 1)) "," (str (fx+ p0 2))))
-             (dir (cat "/tmp/alndb_raft_tcp_" (str seed) "_" (str attempt)))
+             (dir (make-temp-dir "alndb-raft-tcp.XXXXXXXX"))
              (c0 (spawn-node-proc exe 0 pstr dir))
              (c1 (if (null c0) nil (spawn-node-proc exe 1 pstr dir)))
              (c2 (if (null c1) nil (spawn-node-proc exe 2 pstr dir)))

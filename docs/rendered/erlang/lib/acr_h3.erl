@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 158 fns, 16 structs | 57 effectful]
-% effects: spawn=8
+% [Alien pure view (erlang) | 161 fns, 16 structs | 59 effectful]
+% effects: spawn=9
 -module(acr_h3).
--export([qpack_encode_int/3, qpack_decode_int/3, qpack_static_count/0, qpack_static_entry/1, qpack_encode_field_section/1, qpack_decode_field_section/1, h3_header_get/2, h3_encode_frame/1, h3_encode_frames/1, h3_decode_frames/1, h3_parse_request/1, h3_parse_response/2, h3_parse_response_with/3, h3_request_frame_check/2, h3_scan_data_bytes/1, h3_control_check/1, h3_control_check_client/1, h3_uni_check/2, h3_qpack_enc_check/2, acr_h3_start_qpack/7, acr_h3_start_opts/5, acr_h3_start/4, acr_h3_port/1, acr_h3_stop/1, acr_h3_stop_deadline/2, acr_h3_connect_qpack/6, acr_h3_connect/4, acr_h3_client_with_authority/2, acr_h3_qpack_stats/1, acr_h3_goaway/1, acr_h3_client_polling/1, acr_h3_request/6, acr_h3_request_cap/7, acr_h3_request_cap_result/7, acr_h3_close/1]).
+-export([qpack_encode_int/3, qpack_decode_int/3, qpack_static_count/0, qpack_static_entry/1, qpack_encode_field_section/1, qpack_decode_field_section/1, h3_header_get/2, h3_encode_frame/1, h3_encode_frames/1, h3_decode_frames/1, h3_parse_request/1, h3_parse_response/2, h3_parse_response_with/3, h3_request_frame_check/2, h3_scan_data_bytes/1, h3_control_check/1, h3_control_check_client/1, h3_uni_check/2, h3_qpack_enc_check/2, h3_qpack_parse_probe/3, acr_h3_start_qpack/7, acr_h3_start_opts/5, acr_h3_start/4, acr_h3_port/1, acr_h3_stop/1, acr_h3_stop_deadline/2, acr_h3_connect_qpack/6, acr_h3_connect/4, acr_h3_client_with_authority/2, acr_h3_qpack_stats/1, acr_h3_goaway/1, acr_h3_client_polling/1, acr_h3_request/6, acr_h3_request_cap/7, acr_h3_request_cap_result/7, acr_h3_close/1]).
 
 %% An HTTP/3 request as seen by handlers (headers exclude pseudo-header fields).
 -record(h3request, {method, path, authority, headers, body}).
@@ -912,16 +912,25 @@ message_status(Fs, Response) ->
         end
     end.
 
+%% Static QPACK field-section decoder adapter returning (fields . timed-out).
+% local
+% -spec decode_static(string()) -> {list({string(), string()}) | nil, boolean()}.
+decode_static(Blk) ->
+    [qpack_decode_field_section(Blk)].
+
 %% Assemble DATA in an affine, growing buffer, with no per-frame slices or retained list cells.
-%% Status -1 still checks frame envelopes, but stops collecting payloads after a message error.
+%% Negative status (-1 malformed, -2 QPACK timeout) still checks frame envelopes but stops collecting payloads.
 % local
 % !caps: !e
 % !unique: Body: !strbuf
-% -spec message_loop(string(), integer(), integer(), integer(), boolean(), fun((string()) -> list({string(), string()}) | nil), list({string(), string()}), integer(), strbuf(), boolean()) -> h3parsed().
+% -spec message_loop(string(), integer(), integer(), integer(), boolean(), fun((string()) -> {list({string(), string()}) | nil, boolean()}), list({string(), string()}), integer(), strbuf(), boolean()) -> h3parsed().
 message_loop(Wire, Off, Left, Interim, Response, Decode, Fs, St, Body, Trailers) ->
     case (Off =:= al_len(Wire)) of
         true -> make_h3parsed(
-            0,
+            case (St =:= -2) of
+                true -> -1;
+                false -> 0
+            end,
             Fs,
             St,
             case (St < 0) of
@@ -966,7 +975,7 @@ message_loop(Wire, Off, Left, Interim, Response, Decode, Fs, St, Body, Trailers)
             false -> case (Rem < 0) of
                 true -> make_h3parsed(0, nil, -1, "");
                 false -> case (St < 0) of
-                    true -> message_loop(Wire, End, Rem, Interim, Response, Decode, nil, -1, Body, nil);
+                    true -> message_loop(Wire, End, Rem, Interim, Response, Decode, nil, St, Body, nil);
                     false -> case (Ft =:= 0) of
                         true -> case ((Fs =:= nil orelse Fs =:= []) orelse al_truthy(Trailers)) of
                             true -> message_loop(Wire, End, Rem, Interim, Response, Decode, nil, -1, Body, nil);
@@ -988,8 +997,12 @@ message_loop(Wire, Off, Left, Interim, Response, Decode, Fs, St, Body, Trailers)
                         end;
                         false -> case (Ft =:= 1) of
                             true -> case (Fs =:= nil orelse Fs =:= []) of
-                                true -> Fields = Decode(al_sub(Wire, P, End)),
-                                Status = message_status(Fields, Response),
+                                true -> Dec = Decode(al_sub(Wire, P, End)),
+                                Fields = al_car(Dec),
+                                Status = case al_truthy(al_cdr(Dec)) of
+                                    true -> -2;
+                                    false -> message_status(Fields, Response)
+                                end,
                                 case ((Status =:= 1) andalso (Interim >= interim_limit())) of
                                     true -> make_h3parsed(0, nil, -1, "");
                                     false ->
@@ -1012,8 +1025,15 @@ message_loop(Wire, Off, Left, Interim, Response, Decode, Fs, St, Body, Trailers)
                                             nil
                                         )
                                 end;
-                                false -> case ((not al_truthy(Trailers)) andalso al_truthy(trailers_fields_ok(Decode(al_sub(Wire, P, End))))) of
-                                    true -> message_loop(Wire, End, Rem, Interim, Response, Decode, Fs, St, Body, true);
+                                false -> case (not al_truthy(Trailers)) of
+                                    true -> Dec_1 = Decode(al_sub(Wire, P, End)),
+                                    case al_truthy(al_cdr(Dec_1)) of
+                                        true -> message_loop(Wire, End, Rem, Interim, Response, Decode, nil, -2, Body, nil);
+                                        false -> case al_truthy(trailers_fields_ok(al_car(Dec_1))) of
+                                            true -> message_loop(Wire, End, Rem, Interim, Response, Decode, Fs, St, Body, true);
+                                            false -> message_loop(Wire, End, Rem, Interim, Response, Decode, nil, -1, Body, nil)
+                                        end
+                                    end;
                                     false -> message_loop(Wire, End, Rem, Interim, Response, Decode, nil, -1, Body, nil)
                                 end
                             end;
@@ -1072,7 +1092,7 @@ h3_parse_request(Wire) ->
             ignorable_frame_limit(),
             0,
             nil,
-            fun qpack_decode_field_section/1,
+            fun decode_static/1,
             nil,
             0,
             strbuf_new(0),
@@ -1090,7 +1110,7 @@ h3_parse_response(Wire, Head) ->
             ignorable_frame_limit(),
             0,
             true,
-            fun qpack_decode_field_section/1,
+            fun decode_static/1,
             nil,
             0,
             strbuf_new(0),
@@ -1104,7 +1124,18 @@ h3_parse_response(Wire, Head) ->
 % -spec h3_parse_response_with(string(), boolean(), fun((string()) -> list({string(), string()}) | nil)) -> h3response() | nil.
 h3_parse_response_with(Wire, Head, Decode) ->
     parsed_response(
-        message_loop(Wire, 0, ignorable_frame_limit(), 0, true, Decode, nil, 0, strbuf_new(0), nil),
+        message_loop(
+            Wire,
+            0,
+            ignorable_frame_limit(),
+            0,
+            true,
+            fun(Blk) -> [Decode(Blk)] end,
+            nil,
+            0,
+            strbuf_new(0),
+            nil
+        ),
         Head
     ).
 
@@ -2221,18 +2252,35 @@ qpack_rpc_enc(Owner, Sid, Fields) ->
         false -> Blk
     end.
 
-%% RPC helper: decode HEADERS block via owner's QPACK decoder table, canceling blocked slot on timeout.
+%% RPC helper: decode HEADERS block via owner's QPACK decoder table, canceling blocked slot on timeout. Returns
+%% (fields . timed-out); waits at most 5 s and uses ceiling ms up to dl (absolute sys-time-ns, 0 for none) so a
+%% sub-millisecond remaining window never truncates to 0 and deadline aborts are always classified as 'timeout.
 % local
 % !caps: (!io !actors)
-% -spec qpack_rpc_dec(pid(), integer(), string()) -> list({string(), string()}) | nil.
-qpack_rpc_dec(Owner, Sid, Blk) ->
+% -spec qpack_rpc_dec(pid(), integer(), string(), integer()) -> {list({string(), string()}) | nil, boolean()}.
+qpack_rpc_dec(Owner, Sid, Blk, Dl) ->
     Tag = sys_time_ns(),
-    (Owner ! {h3qpackdecreq, self(), Tag, Sid, Blk}),
-    receive
-        {h3decreply, Tg, Fs, _} when (Tg =:= Tag) -> Fs
-    after 5000 ->
-        (Owner ! {h3qpackcancel, Sid}),
-        nil
+    RemNs = case (Dl =< 0) of
+        true -> 5000000000;
+        false -> al_wrap((Dl - Tag))
+    end,
+    Wait = case (RemNs =< 0) of
+        true -> 0;
+        false -> case (RemNs >= 5000000000) of
+            true -> 5000;
+            false -> al_wrap(al_div(al_wrap((RemNs + 999999)), 1000000))
+        end
+    end,
+    case (Wait =< 0) of
+        true -> al_cons(nil, true);
+        false ->
+            (Owner ! {h3qpackdecreq, self(), Tag, Sid, Blk}),
+            receive
+                {h3decreply, Tg, Fs, _} when (Tg =:= Tag) -> [Fs]
+            after Wait ->
+                (Owner ! {h3qpackcancel, Sid}),
+                al_cons(nil, true)
+            end
     end.
 
 %% Largest request (frames as received) one stream may buffer before it is refused (16 MiB).
@@ -2350,26 +2398,92 @@ drain_until(C, Sid, Deadline) ->
             end
     end.
 
-%% Parse a stream with optional dynamic QPACK, using the same bounded frame walk in both modes.
+%% Parse a stream with optional dynamic QPACK, using the same bounded frame walk in both modes. Dynamic decodes
+%% (each interim response, the final response and its trailers) share the deadline dl (absolute sys-time-ns, 0 for none).
 % local
 % !caps: (!io !actors)
-% -spec parse_message_opt(string(), integer(), pid(), boolean(), boolean()) -> h3parsed().
-parse_message_opt(Wire, Sid, Owner, Response, QpackOn) ->
-    message_loop(
-        Wire,
-        0,
-        ignorable_frame_limit(),
-        0,
-        Response,
-        fun(Blk) -> case al_truthy(QpackOn) of
-                true -> qpack_rpc_dec(Owner, Sid, Blk);
-                false -> qpack_decode_field_section(Blk)
-            end end,
-        nil,
-        0,
-        strbuf_new(0),
-        nil
-    ).
+% -spec parse_message_opt(string(), integer(), pid(), boolean(), boolean(), integer()) -> h3parsed().
+parse_message_opt(Wire, Sid, Owner, Response, QpackOn, Dl) ->
+    case al_truthy(QpackOn) of
+        true ->
+            message_loop(
+                Wire,
+                0,
+                ignorable_frame_limit(),
+                0,
+                Response,
+                fun(Blk) -> qpack_rpc_dec(Owner, Sid, Blk, Dl) end,
+                nil,
+                0,
+                strbuf_new(0),
+                nil
+            );
+        false ->
+            message_loop(
+                Wire,
+                0,
+                ignorable_frame_limit(),
+                0,
+                Response,
+                fun decode_static/1,
+                nil,
+                0,
+                strbuf_new(0),
+                nil
+            )
+    end.
+
+%% Stand-in QPACK owner for h3-qpack-parse-probe: answers each decode request with the static decoding after
+%% delay-ms, and answers H3QpackStats with the number of decode requests it answered, then exits.
+% local
+% !caps: (!actors)
+% -spec probe_owner_loop(integer(), integer()) -> boolean().
+probe_owner_loop(DelayMs, N) ->
+    receive
+        {h3qpackdecreq, R, Tag, _, Blk} -> receive
+        after DelayMs ->
+            nil
+        end,
+        (R ! {h3decreply, Tag, qpack_decode_field_section(Blk), 0}),
+        probe_owner_loop(DelayMs, al_wrap((N + 1)));
+        {h3qpackstats, R_1, Tag_1} -> (R_1 ! {h3pair, Tag_1, N, 0}),
+        true;
+        {h3qpackcancel, _} -> probe_owner_loop(DelayMs, N)
+    after 30000 ->
+        true
+    end.
+
+%% Test hook: parse a response stream through the dynamic-QPACK decode path against a stand-in owner that answers
+%% every field section after delay-ms, under a deadline dl-us microseconds from now (0 for none); returns
+%% (Result H3Response sym . decodes answered), matching finish-response's 'timeout vs 'invalid-response classification.
+% !caps: (!io !actors)
+% -spec h3_qpack_parse_probe(string(), integer(), integer()) -> {result:result(h3response(), atom()), integer()}.
+h3_qpack_parse_probe(Wire, DelayMs, DlUs) ->
+    Owner = spawn(fun() -> al_apply(fun() -> probe_owner_loop(DelayMs, 0) end, nil) end),
+    Dl = case (DlUs =< 0) of
+        true -> 0;
+        false -> al_wrap((sys_time_ns() + al_wrap((DlUs * 1000))))
+    end,
+    Parsed = parse_message_opt(Wire, 0, Owner, true, true, Dl),
+    Code = h3parsed_code(Parsed),
+    Pr = parsed_response(Parsed, nil),
+    Res = case (Code > 0) of
+        true -> result:err('invalid-response');
+        false -> case (not (Pr =:= nil orelse Pr =:= [])) of
+            true -> result:ok(Pr);
+            false -> case (Code < 0) of
+                true -> result:err(timeout);
+                false -> result:err('invalid-response')
+            end
+        end
+    end,
+    Tag = sys_time_ns(),
+    (Owner ! {h3qpackstats, self(), Tag}),
+    al_cons(Res, receive
+    {h3pair, Tg, N, _} when (Tg =:= Tag) -> N
+after 30000 ->
+    -1
+end).
 
 %% Serve one HTTP/3 request stream: consume pre-delivered bytes (or read within the connection budget),
 %% release any reservation, run the handler and write the response with FIN asynchronously.
@@ -2408,7 +2522,7 @@ request_actor(C, Sid, Owner, Handler, QpackOn, Init, InitFin) ->
     Wire = h3body_wire(Rd),
     Parsed = case (Wire =:= nil orelse Wire =:= []) of
         true -> make_h3parsed(0, nil, -1, "");
-        false -> parse_message_opt(Wire, Sid, Owner, nil, QpackOn)
+        false -> parse_message_opt(Wire, Sid, Owner, nil, QpackOn, Deadline)
     end,
     Code = h3parsed_code(Parsed),
     Req = parsed_request(Parsed),
@@ -3406,7 +3520,8 @@ acr_h3_request_cap_result(Cl, Method, Path, Headers, Body, Tmo, MaxBytes) ->
                         MaxBytes,
                         Deadline
                     ),
-                    (Method =:= "HEAD")
+                    (Method =:= "HEAD"),
+                    Deadline
                 )
         end;
         false -> case (acr_h3_goaway(Cl) >= 0) of
@@ -3422,22 +3537,24 @@ acr_h3_request_cap_result(Cl, Method, Path, Headers, Body, Tmo, MaxBytes) ->
                         Cl,
                         Sid_1,
                         read_response(C, Sid_1, [""], 0, Sc0, nil, MaxBytes, Deadline),
-                        (Method =:= "HEAD")
+                        (Method =:= "HEAD"),
+                        Deadline
                     )
             end
         end
     end.
 
-%% Parse the response or return a stream-local error. Only framing violations close the connection.
+%% Parse the response or return a stream-local error. Only framing violations close the connection. Dynamic-QPACK
+%% decodes share the request deadline, and a parse cut short by it reports 'timeout.
 % local
 % !caps: (!io !actors)
-% -spec finish_response(h3client(), integer(), {atom(), string()}, boolean()) -> result:result(h3response(), atom()).
-finish_response(Cl, Sid, Rr, Head) ->
+% -spec finish_response(h3client(), integer(), {atom(), string()}, boolean(), integer()) -> result:result(h3response(), atom()).
+finish_response(Cl, Sid, Rr, Head, Deadline) ->
     C = h3client_conn(Cl),
     Qon = h3client_qpack(Cl),
     Tag = al_car(Rr),
     Parsed = case (Tag =:= ok) of
-        true -> parse_message_opt(al_cdr(Rr), Sid, h3client_ctl(Cl), true, Qon);
+        true -> parse_message_opt(al_cdr(Rr), Sid, h3client_ctl(Cl), true, Qon, Deadline);
         false -> make_h3parsed(0, nil, -1, "")
     end,
     Code = h3parsed_code(Parsed),
@@ -3459,9 +3576,12 @@ finish_response(Cl, Sid, Rr, Head) ->
                 end
             end,
             result:err(
-                case (Tag =:= ok) of
-                    true -> 'invalid-response';
-                    false -> Tag
+                case (not (Tag =:= ok)) of
+                    true -> Tag;
+                    false -> case (Code < 0) of
+                        true -> timeout;
+                        false -> 'invalid-response'
+                    end
                 end
             )
         end
