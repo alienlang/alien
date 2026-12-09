@@ -1182,7 +1182,7 @@
                        "wasm_total_probe_bytes" wt)))
               m)))))))
 
-;; Compile a stripped T3-Wasm probe and measure raw and gzip -9 byte sizes (fails on error).
+;; Compile an unshaken stripped T3-Wasm full-closure probe and measure raw and gzip -9 byte sizes.
 (def- measure-t3-wasm-stripped ((tdir str)) -> (map str any) (!fs !exec)
   (let* ((src (sh/path-join tdir "t3_wasm_probe.aln"))
          (wb (sh/path-join tdir "t3_wasm_probe.wasm"))
@@ -1191,7 +1191,7 @@
               (cat "(import os_dev_access :as m0)\n(import os_hal_types :as m1)\n"
                    "(import os_hal_core :as m2)\n(import os_time :as m3)\n"
                    "(import os_power :as m4)\n(import os_rng :as m5)\n(def main () -> i64 0)\n")))
-         (r (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "-O2" "--wasm-compact" "--wasm-strip"
+         (r (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "-O2" "--no-shake" "--wasm-compact" "--wasm-strip"
                                "--lib-dir" "lib" "--file" src "--out-obj" wb) ""))
          (raw-sz (if (and (fx= (at r 0) 0) (sh/file-p wb)) (len (read-file wb)) -1))
          (gr (if (fx> raw-sz 0) (sh/exec-cmd (list "sh" "-c" (cat "gzip -9 -c '" wb "' > '" gz "'")) "") (vec 1 "" "")))
