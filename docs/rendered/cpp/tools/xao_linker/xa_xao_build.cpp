@@ -1,5 +1,5 @@
-// [Alien pure view (cpp) | 141 fns, 0 structs | 54 effectful]
-// effects: sys-exec=8, spawn=2
+// [Alien pure view (cpp) | 169 fns, 0 structs | 62 effectful]
+// effects: sys-exec=9, spawn=2
 
 #include <any>
 #include <cstddef>
@@ -498,6 +498,16 @@ template <typename M, typename K> inline auto al_get(const M& m, const K& k) {
     return AlVal{};
   } else { (void)m; (void)k; return AlVal{}; }
 }
+template <typename M, typename K, typename D> inline auto al_map_get_or(const M& m, const K& k, const D& d) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    auto it = m.find(static_cast<typename DM::key_type>(k));
+    return it != m.end() ? it->second : static_cast<typename DM::mapped_type>(d);
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_map_get_or(*mp, k, d);
+    return AlVal(d);
+  } else { (void)m; (void)k; return AlVal(d); }
+}
 template <typename M, typename K, typename V> inline auto al_put(const M& m, const K& k, const V& v) {
   using DM = std::decay_t<M>;
   if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
@@ -559,6 +569,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   if (pos < 0 || static_cast<std::size_t>(pos) + pat.size() > s.size()) return false;
   return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;
 }
+inline std::string al_sha256(const std::string&) { return std::string(32, '\0'); }
 template <typename C> inline std::string al_bytes_concat(const C& xs) {
   if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {
     std::string out; for (const auto& s : xs) out += al_str(s); return out;
@@ -587,12 +598,15 @@ inline AlPid<> al_self() { return 0; }
 template <typename... Args> inline AlPid<> al_spawn(Args&&...) { return 0; }
 inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
 
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal, AlVal, AlVal> xal_prepare_macro_fstats(XalStrlist user_paths, XalVeclist fstats, std::string comp_key, std::string cache_dir, std::string compiler_bin, std::string secret, int64_t nw);
+[[nodiscard]] XalStrlist xal_ref_mod_entries_loop(XalStrlist ks, std::unordered_map<std::string, std::string> mod_map, XalStrlist acc);
+[[nodiscard]] AlVal xal_upre_put_mod_exps(std::string mnm, auto exps, auto pub_set);
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal, AlVal, AlVal> xal_macro_fstats_from_prelude(std::string pre_txt, XalStrlist user_paths, XalVeclist fstats, XalStrlist src_shas, XalStrlist srcs, std::string comp_key, std::string cache_dir, std::string compiler_bin, std::string secret, int64_t nw, std::string ts);
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal, AlVal, AlVal> xal_prepare_macro_fstats_full(XalStrlist user_paths, XalVeclist fstats, XalStrlist src_shas, XalStrlist srcs, std::string comp_key, std::string cache_dir, std::string compiler_bin, std::string secret, int64_t nw, std::string ts);
 [[nodiscard]] AlVal xal_strip_trail_slashes(auto p);
 [[nodiscard]] AlVal xal_split_segs(auto s);
 [[nodiscard]] AlVal xal_abs_parent(auto cur);
 [[nodiscard]] std::vector<AlVal> xal_pipe_fail(auto err);
-[[nodiscard]] AlVal xal_run_miss_build_checked(auto user_paths, auto fstats, auto src_map, auto mkey, auto plan_path, auto manifest_path, auto out_elf, auto compiler_bin, auto comp_key, auto compiler_label, auto secret, auto target, auto is_a64, auto cache_dir, auto nw, auto bss_size, auto t_tot0, auto t_scan0, auto stage_info, auto tc_mode);
+[[nodiscard]] AlVal xal_run_miss_build_checked(auto user_paths, auto fstats, auto src_map, auto mkey, auto plan_path, auto manifest_path, auto out_elf, auto compiler_bin, auto comp_bytes, auto comp_key, auto compiler_label, auto secret, auto target, auto is_a64, auto cache_dir, auto nw, auto bss_size, auto t_tot0, auto t_scan0, auto stage_info, auto tc_mode);
 [[nodiscard]] AlVal xal_build_manifest_private(std::string manifest_path, std::string out_elf, std::vector<AlVal> compiler, std::string cache_dir, XalIntpair wb_pair);
 [[nodiscard]] bool xal_tgen_cap_spec_p(auto x);
 [[nodiscard]] bool xal_tgen_bang_p(auto x);
@@ -825,26 +839,35 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   return xal_any_has_defmacro_loop_with(fstats, nullptr);
 }
 
-/// Read every manifest unit source (verified against its scan-time SHA-256), returning the digests and sources in order.
+/// Read every manifest unit source (reusing in-memory src-map when present, verified against scan-time SHA-256), returning digests and sources in order.
 // effects: (!fs-ro !try)
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xal_package_unit_srcs_loop(XalVeclist fstats, XalStrlist shas_rev, XalStrlist srcs_rev) {
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xal_package_unit_srcs_loop_with(XalVeclist fstats, auto src_map, XalStrlist shas_rev, XalStrlist srcs_rev) {
   if (al_is_null(fstats)) {
     return std::make_tuple(al_reverse(shas_rev), al_reverse(srcs_rev), nullptr);
   } else {
     const auto fs = al_head(fstats);
+    const auto idx = al_at_c<0>(fs);
     const auto p = al_at_c<1>(fs);
     const auto h16 = al_at_c<4>(fs);
-    const auto src = xal_read_matching_source(p, h16);
+    const auto cached = al_if(al_truthy(src_map), [&]() { return al_get(src_map, idx); }, [&]() { return nullptr; });
+    const auto src = al_or(cached, [&]() -> AlVal { return xal_read_matching_source(p, h16); });
     if (al_is_null(src)) {
       return std::make_tuple(nullptr, nullptr, al_cat("Source changed during XAO build: ", p));
     } else {
-      return xal_package_unit_srcs_loop(
+      return xal_package_unit_srcs_loop_with(
         al_tail(fstats),
+        src_map,
         al_cons(h16, shas_rev),
         al_cons(src, srcs_rev)
       );
     }
   }
+}
+
+/// Read every manifest unit source (verified against its scan-time SHA-256), returning the digests and sources in order.
+// effects: (!fs-ro !try)
+[[nodiscard]] AlVal xal_package_unit_srcs_loop(XalVeclist fstats, XalStrlist shas_rev, XalStrlist srcs_rev) {
+  return xal_package_unit_srcs_loop_with(fstats, nullptr, shas_rev, srcs_rev);
 }
 
 /// Extract all lowercase macro names defined inside parsed XAO macro prelude items, returning nil on non-standard items.
@@ -874,6 +897,9 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
         }
       } else if (al_equal(tag, "xao-pre-alias") ||
         (al_equal(tag, "xao-pre-types") &&
+          al_is_pair(al_tail(it)) &&
+          al_is_null(al_tail(al_tail(it)))) ||
+        (al_equal(tag, "xao-pre-mods") &&
           al_is_pair(al_tail(it)) &&
           al_is_null(al_tail(al_tail(it))))) {
         return xal_prelude_macro_names_loop(al_tail(items), acc);
@@ -970,17 +996,235 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   }
 }
 
-/// Compute the content-addressed cache path ('xme_<sha256>.xme') for one macro-expanded unit.
-[[nodiscard]] std::string xal_xme_path(std::string cache_dir, std::string comp_key, int64_t idx, std::string src_sha, std::string pre_sha) {
+/// Compute the content-addressed cache path ('xme_<sha256>.xme') for one macro-expanded unit using narrow keys.
+[[nodiscard]] std::string xal_xme_path_narrow(std::string cache_dir, std::string comp_key, int64_t idx, std::string src_sha, std::string types_sha, std::string mac_sha, std::string mods_sha) {
   return xal_path_join(
     cache_dir,
-    al_cat("xme_", xal_sha256_multi_hex(al_list(comp_key, "xme4", al_str(idx), src_sha, pre_sha)), ".xme")
+    al_cat("xme_", xal_sha256_multi_hex(al_list(comp_key, "xme5", al_str(idx), src_sha, types_sha, mac_sha, mods_sha)), ".xme")
   );
 }
 
-/// Probe HMAC-authenticated .xme expanded units (skipping provably no-op units) and enqueue parallel 'mexp' jobs for misses.
+/// Index `(mname exps typs nullaries macs)` entries of `(xao-pre-mods (...))` into `lowercase-mname -> formatted-entry`.
+[[nodiscard]] AlVal xal_index_pre_mod_entries(auto ents, auto acc) {
+  if (!al_is_pair(ents)) {
+    return acc;
+  } else {
+    const auto e = al_head(ents);
+    return xal_index_pre_mod_entries(
+      al_tail(ents),
+      al_if((al_is_pair(e) && al_is_str(al_head(e))), [&]() { return al_put(acc, al_string_downcase(al_head(e)), al_format_sexp(e)); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Partition parsed macro prelude forms into `(types-sha mod-map all-mods-sha mac-items-sha)` for narrow `.xme` keys.
+[[nodiscard]] AlVal xal_split_prelude_parts(auto items, auto types_sha, auto mod_map, auto all_mods_sha, auto mac_acc) {
+  if (!al_is_pair(items)) {
+    return std::vector<AlVal>{
+      types_sha,
+      mod_map,
+      all_mods_sha,
+      xal_sha256_multi_hex(al_reverse(mac_acc)),
+    };
+  } else {
+    const auto it = al_head(items);
+    if (al_is_pair(it) && al_is_sym(al_head(it))) {
+      const auto tag = al_string_downcase(al_str(al_head(it)));
+      if (al_equal(tag, "xao-pre-types") &&
+        al_is_pair(al_tail(it)) &&
+        al_is_null(al_tail(al_tail(it)))) {
+        return xal_split_prelude_parts(
+          al_tail(items),
+          xal_sha256_hex(al_format_sexp(it)),
+          mod_map,
+          all_mods_sha,
+          mac_acc
+        );
+      } else if (al_equal(tag, "xao-pre-mods") &&
+        al_is_pair(al_tail(it)) &&
+        al_is_null(al_tail(al_tail(it)))) {
+        return xal_split_prelude_parts(
+          al_tail(items),
+          types_sha,
+          xal_index_pre_mod_entries(al_head(al_tail(it)), mod_map),
+          xal_sha256_hex(al_format_sexp(it)),
+          mac_acc
+        );
+      } else {
+        return xal_split_prelude_parts(
+          al_tail(items),
+          types_sha,
+          mod_map,
+          all_mods_sha,
+          al_cons(al_format_sexp(it), mac_acc)
+        );
+      }
+    } else {
+      return xal_split_prelude_parts(
+        al_tail(items),
+        types_sha,
+        mod_map,
+        all_mods_sha,
+        al_cons(al_format_sexp(it), mac_acc)
+      );
+    }
+  }
+}
+
+/// Parse `pre-txt` into its narrow-key prelude components; falls back cleanly to hashing full `pre-txt` if unparsable.
+// effects: !try
+[[nodiscard]] std::vector<AlVal> xal_split_prelude(std::string pre_txt, std::string pre_sha) {
+  const auto pr = xal_dup_parse(pre_txt);
+  if (al_truthy(al_head(pr))) {
+    return xal_split_prelude_parts(al_tail(pr), "", AlMap{}, "", nullptr);
+  } else {
+    return std::vector<AlVal>{pre_sha, AlMap{}, pre_sha, pre_sha};
+  }
+}
+
+/// Scan a unit's source for `(module ...)`, `(import M ...)`, and `M/...` references to modules in `mod-map`.
+/// Returns `(values has-mod-imp ref-set conservative-p)`.
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xal_unit_mod_refs_loop(std::string s, int64_t i, int64_t n, std::unordered_map<std::string, std::string> mod_map, bool after_lp, bool want_imp, bool has_mi, XalStrset refs) {
+  if (i >= n) {
+    return std::make_tuple(has_mi, refs, nullptr);
+  } else {
+    const auto c = al_at(s, i);
+    if ((c == int64_t{32}) || (c == int64_t{10}) || (c == int64_t{9}) || (c == int64_t{13})) {
+      return xal_unit_mod_refs_loop(
+        s,
+        al_bytes_skip_ws(s, al_fx_add(i, int64_t{1})),
+        n,
+        mod_map,
+        after_lp,
+        want_imp,
+        has_mi,
+        refs
+      );
+    } else if (c < int64_t{32}) {
+      return std::make_tuple(true, refs, true);
+    } else if (c == int64_t{59}) {
+      return xal_unit_mod_refs_loop(
+        s,
+        xal_mac_skip_cmt(s, al_fx_add(i, int64_t{1}), n),
+        n,
+        mod_map,
+        after_lp,
+        want_imp,
+        has_mi,
+        refs
+      );
+    } else if (c == int64_t{34}) {
+      return xal_unit_mod_refs_loop(
+        s,
+        xal_mac_skip_str(s, al_fx_add(i, int64_t{1}), n),
+        n,
+        mod_map,
+        false,
+        false,
+        has_mi,
+        refs
+      );
+    } else if ((c == int64_t{124}) || (c == int64_t{92})) {
+      return std::make_tuple(true, refs, true);
+    } else if (c == int64_t{40}) {
+      return xal_unit_mod_refs_loop(
+        s,
+        al_fx_add(i, int64_t{1}),
+        n,
+        mod_map,
+        true,
+        false,
+        has_mi,
+        refs
+      );
+    } else if (al_truthy(xal_prescan_delim_p(c))) {
+      return xal_unit_mod_refs_loop(
+        s,
+        al_fx_add(i, int64_t{1}),
+        n,
+        mod_map,
+        false,
+        false,
+        has_mi,
+        refs
+      );
+    } else {
+      const auto e = xal_prescan_atom_end(s, i, n);
+      if ((e < n) &&
+        ((al_at(s, e) == int64_t{124}) ||
+          (al_at(s, e) == int64_t{92}) ||
+          ((al_at(s, e) < int64_t{32}) &&
+            (!((al_at(s, e) == int64_t{9}) ||
+              (al_at(s, e) == int64_t{10}) ||
+              (al_at(s, e) == int64_t{13})))))) {
+        return std::make_tuple(true, refs, true);
+      } else {
+        const auto tok = al_string_downcase(al_sub(s, i, e));
+        const auto sl = al_string_find(tok, "/", int64_t{0});
+        const auto pfx = al_if((sl > int64_t{0}), [&]() { return al_sub(tok, int64_t{0}, sl); }, [&]() { return ""; });
+        const auto refs1 = al_if(want_imp, [&]() { return al_put(refs, tok, true); }, [&]() { return refs; });
+        const auto refs2 = al_if(((sl > int64_t{0}) && al_has(mod_map, pfx)), [&]() { return al_put(refs1, pfx, true); }, [&]() { return refs1; });
+        const auto is_imp = al_and(after_lp, [&]() -> AlVal { return al_equal(tok, "import"); });
+        const auto is_mod = al_and(after_lp, [&]() -> AlVal { return al_equal(tok, "module"); });
+        return xal_unit_mod_refs_loop(
+          s,
+          e,
+          n,
+          mod_map,
+          false,
+          al_truthy(is_imp),
+          (has_mi || al_truthy(is_imp) || al_truthy(is_mod)),
+          refs2
+        );
+      }
+    }
+  }
+}
+
+/// Compute narrow `(values unit-types-sha unit-mods-sha)` for one unit against `pre-parts`.
+[[nodiscard]] std::tuple<AlVal, AlVal> xal_unit_narrow_pre_shas(std::string src, std::vector<AlVal> pre_parts) {
+  const auto types_sha = al_at_c<0>(pre_parts);
+  const auto mod_map = al_at_c<1>(pre_parts);
+  const auto all_mods_sha = al_at_c<2>(pre_parts);
+  const auto n = al_len(src);
+  const auto [has_mi, refs, cons_p] = xal_unit_mod_refs_loop(
+    src,
+    xal_skip_shebang(src, n),
+    n,
+    mod_map,
+    false,
+    false,
+    false,
+    AlMap{}
+  );
+  if (!al_truthy(has_mi)) {
+    return std::make_tuple("", "");
+  } else if (al_truthy(cons_p)) {
+    return std::make_tuple(types_sha, all_mods_sha);
+  } else {
+    const auto ks = xal_sort_str_list(al_map_keys(refs));
+    const auto ms = xal_ref_mod_entries_loop(ks, mod_map, nullptr);
+    return std::make_tuple(types_sha, al_if(al_is_null(ms), [&]() { return ""; }, [&]() { return xal_sha256_multi_hex(ms); }));
+  }
+}
+
+/// Collect deterministic `"mname:entry"` strings for sorted referenced module names `ks`.
+[[nodiscard]] XalStrlist xal_ref_mod_entries_loop(XalStrlist ks, std::unordered_map<std::string, std::string> mod_map, XalStrlist acc) {
+  if (al_is_null(ks)) {
+    return al_reverse(acc);
+  } else {
+    const auto k = al_head(ks);
+    return xal_ref_mod_entries_loop(
+      al_tail(ks),
+      mod_map,
+      al_cons(al_cat(k, ":", al_map_get_or(mod_map, k, "")), acc)
+    );
+  }
+}
+
+/// Probe HMAC-authenticated .xme expanded units (keyed narrowly on imported module sigs + macro items, skipping provably no-op units) and enqueue parallel 'mexp' jobs for misses.
 // effects: (!fs-ro !try)
-[[nodiscard]] std::tuple<AlVal, AlVal> xal_xme_collect_loop(XalVeclist fstats, XalStrlist src_shas, XalStrlist srcs, auto pmset, std::string pre_path, std::string pre_sha, std::string comp_key, std::string cache_dir, std::string compiler_bin, std::string secret, XalStrset queued, XalVeclist jobs_rev, std::vector<AlVal> entries_rev) {
+[[nodiscard]] std::tuple<AlVal, AlVal> xal_xme_collect_loop(XalVeclist fstats, XalStrlist src_shas, XalStrlist srcs, auto pmset, std::string pre_path, std::string pre_sha, std::vector<AlVal> pre_parts, std::string comp_key, std::string cache_dir, std::string compiler_bin, std::string secret, XalStrset queued, XalVeclist jobs_rev, std::vector<AlVal> entries_rev) {
   if (al_is_null(fstats)) {
     return std::make_tuple(al_reverse(jobs_rev), al_reverse(entries_rev));
   } else {
@@ -999,6 +1243,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
         pmset,
         pre_path,
         pre_sha,
+        pre_parts,
         comp_key,
         cache_dir,
         compiler_bin,
@@ -1008,7 +1253,16 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
         al_cons(al_cons(nullptr, fs), entries_rev)
       );
     } else {
-      const auto xp = xal_xme_path(cache_dir, comp_key, idx, src_sha, pre_sha);
+      const auto [u_types_sha, u_mods_sha] = xal_unit_narrow_pre_shas(src, pre_parts);
+      const auto xp = xal_xme_path_narrow(
+        cache_dir,
+        comp_key,
+        idx,
+        src_sha,
+        u_types_sha,
+        al_at_c<3>(pre_parts),
+        u_mods_sha
+      );
       const auto need = ((!(al_has(queued, xp))) && (!(al_truthy(xal_authentic_p(secret, xp)))));
       const auto queued2 = al_if(al_truthy(need), [&]() { return al_put(queued, xp, true); }, [&]() { return queued; });
       const auto jobs2 = [&]() -> AlVal {
@@ -1034,6 +1288,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
         pmset,
         pre_path,
         pre_sha,
+        pre_parts,
         comp_key,
         cache_dir,
         compiler_bin,
@@ -1090,7 +1345,418 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   }
 }
 
-/// When any manifest file has a defmacro, extract and cache the shared macro prelude (.xmp) and expand only affected units in parallel (.xme), reusing src-map when no macros exist; returns (values eff-paths eff-fstats eff-src-map pre-txt xme-mowners xme-iowners err).
+/// Compute the per-unit prelude slice cache path (`xpu_<sha256>.xpu`), mixing unit index only when `defmacro` may appear.
+[[nodiscard]] std::string xal_upre_path(std::string cache_dir, std::string comp_key, int64_t idx, std::string src_sha, bool may_mac) {
+  const auto parts = al_if(may_mac, [&]() { return al_list(comp_key, "xpu2", al_str(idx), src_sha); }, [&]() { return al_list(comp_key, "xpu2", src_sha); });
+  return xal_path_join(cache_dir, al_cat("xpu_", xal_sha256_multi_hex(parts), ".xpu"));
+}
+
+/// Validate and parse one cached `(xao-unit-pre types mods has-exp self-items need-full pub-defs ext-refs)` record.
+// effects: !try
+[[nodiscard]] AlVal xal_parse_upre(std::string txt) {
+  const auto r = al_try_parse_lisp(txt);
+  if (al_eq(al_at_c<0>(r), al_sym("ok")) &&
+    al_is_pair(al_at_c<1>(r)) &&
+    al_is_null(al_tail(al_at_c<1>(r)))) {
+    const auto f = al_head(al_at_c<1>(r));
+    if (al_is_pair(f) &&
+      al_truthy(xal_xif_proper_list_p(f)) &&
+      (xal_list_len(f) == int64_t{8}) &&
+      al_is_sym(al_head(f)) &&
+      al_equal(al_string_downcase(al_str(al_head(f))), "xao-unit-pre")) {
+      return f;
+    } else {
+      return nullptr;
+    }
+  } else {
+    return nullptr;
+  }
+}
+
+/// Clean up temporary files created by a failed or aborted `'upre` job.
+// effects: !fs
+[[nodiscard]] AlVal xal_cleanup_upre_tmps(std::vector<AlVal> job, std::string ts) {
+  const auto meta = al_at_c<4>(job);
+  const auto cdir = al_at_c<0>(meta);
+  const auto idx = al_at_c<1>(meta);
+  const auto suffix = al_cat("p", al_str(idx), "_", ts, ".aln");
+  (void)(al_sys_unlink(xal_path_join(cdir, al_cat(".tmp_upresrc_", suffix))));
+  (void)(al_sys_unlink(xal_path_join(cdir, al_cat(".tmp_upreout_", suffix))));
+  return xal_cleanup_atomic_tmps(al_at_c<5>(job), al_cat("upre", al_str(idx)), ts);
+}
+
+/// Execute a `'upre` job: verify source, run `xa-xao-unit-prelude-slice`, validate, and HMAC-cache `.xpu`.
+// effects: (!io !fs !exec)
+[[nodiscard]] AlVal xal_exec_upre_job_nt(std::vector<AlVal> job, std::string ts) {
+  const auto comp = al_at_c<1>(job);
+  const auto src_path = al_at_c<2>(job);
+  const auto meta = al_at_c<4>(job);
+  const auto out = al_at_c<5>(job);
+  const auto secret = al_at_c<7>(job);
+  const auto cdir = al_at_c<0>(meta);
+  const auto idx = al_at_c<1>(meta);
+  const auto src_h16 = al_at_c<2>(meta);
+  const auto src_sha = al_at_c<3>(meta);
+  const auto source = xal_read_matching_source_notry(src_path, src_h16);
+  const auto suffix = al_cat("p", al_str(idx), "_", ts, ".aln");
+  const auto src_tmp = xal_path_join(cdir, al_cat(".tmp_upresrc_", suffix));
+  const auto out_tmp = xal_path_join(cdir, al_cat(".tmp_upreout_", suffix));
+  if (al_is_null(source) || (!(al_equal(xal_sha256_hex(source), src_sha)))) {
+    return al_cat("Source changed during XAO build: ", src_path);
+  } else {
+    (void)(bytes_write_file(source, src_tmp, int64_t{420}));
+    const auto res = al_sys_exec(al_list(
+      comp,
+      "--call",
+      "xa-xao-unit-prelude-slice",
+      "--aln-file-arg",
+      src_tmp,
+      "--arg",
+      al_str(idx),
+      "--format-program",
+      "--out",
+      out_tmp
+    ), "");
+    const auto rc = al_head(res);
+    (void)(al_sys_unlink(src_tmp));
+    if (!(rc == int64_t{0})) {
+      (void)(al_sys_unlink(out_tmp));
+      if (al_truthy(xal_xao6_missing_err_p(al_head(al_tail(res)), al_nth(int64_t{2}, res)))) {
+        return "__xal_upre_unsupported__";
+      } else {
+        return al_bytes_concat(al_list(
+          "Compiler failed for ",
+          src_path,
+          " (prelude slice, rc=",
+          al_str(rc),
+          "):\nstdout: ",
+          xal_tail_str(al_head(al_tail(res)), int64_t{800}),
+          "\nstderr: ",
+          xal_tail_str(al_nth(int64_t{2}, res), int64_t{800})
+        ));
+      }
+    } else {
+      const auto st = al_sys_stat(out_tmp);
+      if (al_is_null(st) || (al_head(st) <= int64_t{0})) {
+        (void)(al_sys_unlink(out_tmp));
+        return al_cat("Compiler produced empty prelude slice for ", src_path);
+      } else {
+        const auto txt = al_read_file(out_tmp);
+        (void)(al_sys_unlink(out_tmp));
+        if (al_is_null(xal_parse_upre(txt))) {
+          return al_cat("Compiler produced malformed prelude slice for ", src_path);
+        } else if (al_truthy(xal_atomic_write_auth_ts(
+          secret,
+          txt,
+          out,
+          int64_t{420},
+          al_cat("upre", al_str(idx)),
+          ts
+        ))) {
+          return nullptr;
+        } else {
+          return al_cat("Failed writing prelude slice for ", src_path);
+        }
+      }
+    }
+  }
+}
+
+/// Probe cached per-unit `.xpu` slices and queue parallel `'upre` jobs for misses.
+// effects: (!fs-ro !try)
+[[nodiscard]] std::tuple<AlVal, AlVal> xal_upre_collect_loop(XalVeclist fstats, XalStrlist src_shas, XalStrlist srcs, std::string comp_key, std::string cache_dir, std::string compiler_bin, std::string secret, XalStrset queued, XalVeclist jobs_rev, std::vector<AlVal> entries_rev) {
+  if (al_is_null(fstats)) {
+    return std::make_tuple(al_reverse(jobs_rev), al_reverse(entries_rev));
+  } else {
+    const auto fs = al_head(fstats);
+    const auto idx = al_at_c<0>(fs);
+    const auto p = al_at_c<1>(fs);
+    const auto sz = al_at_c<2>(fs);
+    const auto h16 = al_at_c<4>(fs);
+    const auto src_sha = al_head(src_shas);
+    const auto src = al_head(srcs);
+    const auto xp = xal_upre_path(cache_dir, comp_key, idx, src_sha, xal_may_have_defmacro_p(src));
+    const auto hit = xal_read_authentic(secret, xp);
+    if (al_truthy(hit)) {
+      return xal_upre_collect_loop(
+        al_tail(fstats),
+        al_tail(src_shas),
+        al_tail(srcs),
+        comp_key,
+        cache_dir,
+        compiler_bin,
+        secret,
+        queued,
+        jobs_rev,
+        al_cons(al_cons(al_sym("hit"), hit), entries_rev)
+      );
+    } else {
+      const auto need = (!(al_has(queued, xp)));
+      const auto queued2 = al_if(al_truthy(need), [&]() { return al_put(queued, xp, true); }, [&]() { return queued; });
+      const auto jobs2 = [&]() -> AlVal {
+        if (al_truthy(need)) {
+          return al_cons(std::vector<AlVal>{
+            al_sym("upre"),
+            compiler_bin,
+            p,
+            nullptr,
+            std::vector<AlVal>{cache_dir, idx, h16, src_sha},
+            xp,
+            sz,
+            secret,
+          }, jobs_rev);
+        } else {
+          return jobs_rev;
+        }
+      }();
+      return xal_upre_collect_loop(
+        al_tail(fstats),
+        al_tail(src_shas),
+        al_tail(srcs),
+        comp_key,
+        cache_dir,
+        compiler_bin,
+        secret,
+        queued2,
+        jobs2,
+        al_cons(al_cons(al_sym("miss"), xp), entries_rev)
+      );
+    }
+  }
+}
+
+/// Merge `(name arity)` type pairs into `tmap` (last definition wins, matching `xa-xao-prescan-types`).
+[[nodiscard]] AlVal xal_upre_merge_types(auto ts, auto tmap) {
+  if (!al_is_pair(ts)) {
+    return tmap;
+  } else {
+    const auto e = al_head(ts);
+    const auto nm = al_if((al_is_pair(e) && al_is_str(al_head(e))), [&]() { return al_string_downcase(al_head(e)); }, [&]() { return ""; });
+    return xal_upre_merge_types(
+      al_tail(ts),
+      al_if((al_len(nm) == int64_t{0}), [&]() { return tmap; }, [&]() { return al_put(tmap, nm, e); })
+    );
+  }
+}
+
+/// Convert a merged type-entry map into a deterministically sorted list of `(name arity)` pairs.
+[[nodiscard]] AlVal xal_upre_types_list(XalStrlist ks, auto tmap, auto acc) {
+  if (al_is_null(ks)) {
+    return al_reverse(acc);
+  } else {
+    return xal_upre_types_list(al_tail(ks), tmap, al_cons(al_get(tmap, al_head(ks)), acc));
+  }
+}
+
+/// Insert a list of lowercase symbol names into a set map.
+[[nodiscard]] AlVal xal_upre_put_strs(auto xs, auto acc) {
+  if (!al_is_pair(xs)) {
+    return acc;
+  } else {
+    return xal_upre_put_strs(
+      al_tail(xs),
+      al_if(al_is_str(al_head(xs)), [&]() { return al_put(acc, al_string_downcase(al_head(xs)), true); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Insert qualified `mname/exp` names for each module's export list into `pub-set`.
+[[nodiscard]] AlVal xal_upre_put_mod_pubs(auto ms, auto pub_set) {
+  if (!al_is_pair(ms)) {
+    return pub_set;
+  } else {
+    const auto e = al_head(ms);
+    const auto mnm = al_if((al_is_pair(e) && al_is_str(al_head(e))), [&]() { return al_string_downcase(al_head(e)); }, [&]() { return ""; });
+    const auto exps = al_if((al_is_pair(e) && al_is_pair(al_tail(e))), [&]() { return al_head(al_tail(e)); }, [&]() { return nullptr; });
+    return xal_upre_put_mod_pubs(
+      al_tail(ms),
+      al_if((al_len(mnm) == int64_t{0}), [&]() { return pub_set; }, [&]() { return xal_upre_put_mod_exps(mnm, exps, pub_set); })
+    );
+  }
+}
+
+/// Insert `mnm/exp` entries for one module's export list into `pub-set`.
+[[nodiscard]] AlVal xal_upre_put_mod_exps(std::string mnm, auto exps, auto pub_set) {
+  if (!al_is_pair(exps)) {
+    return pub_set;
+  } else {
+    return xal_upre_put_mod_exps(
+      mnm,
+      al_tail(exps),
+      al_if(al_is_str(al_head(exps)), [&]() { return al_put(pub_set, al_cat(mnm, "/", al_string_downcase(al_head(exps))), true); }, [&]() { return pub_set; })
+    );
+  }
+}
+
+/// Return true if any external macro reference in `refs` matches a public definition in `pub-set`.
+[[nodiscard]] bool xal_upre_refs_hit_pub_p(XalStrlist refs, auto pub_set) {
+  if (al_is_null(refs)) {
+    return false;
+  } else if (al_has(pub_set, al_head(refs))) {
+    return true;
+  } else {
+    return xal_upre_refs_hit_pub_p(al_tail(refs), pub_set);
+  }
+}
+
+/// Merge `(mname exps typs nullaries macs)` entries from one unit slice, rejecting duplicate module names.
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xal_upre_merge_mods(auto ms, auto seen, auto acc_rev) {
+  if (!al_is_pair(ms)) {
+    return std::make_tuple(seen, acc_rev, nullptr);
+  } else {
+    const auto e = al_head(ms);
+    const auto nm = al_if((al_is_pair(e) && al_is_str(al_head(e))), [&]() { return al_string_downcase(al_head(e)); }, [&]() { return ""; });
+    if (al_len(nm) == int64_t{0}) {
+      return xal_upre_merge_mods(al_tail(ms), seen, acc_rev);
+    } else if (al_has(seen, nm)) {
+      return std::make_tuple(seen, acc_rev, al_cat("Module error: duplicate module ", nm));
+    } else {
+      return xal_upre_merge_mods(al_tail(ms), al_put(seen, nm, true), al_cons(e, acc_rev));
+    }
+  }
+}
+
+/// Merge self-contained `xao-pre-item`/`xao-pre-alias` items, flagging duplicate exported macro names as `dup-p`.
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xal_upre_merge_items(auto items, auto mseen, auto acc_rev, auto dup_p) {
+  if (!al_is_pair(items)) {
+    return std::make_tuple(mseen, acc_rev, dup_p);
+  } else {
+    const auto it = al_head(items);
+    const auto is_mac = al_and(
+      al_is_pair(it),
+      [&]() -> AlVal {
+        return al_and(
+          al_is_sym(al_head(it)),
+          [&]() -> AlVal {
+            return al_and(
+              al_equal(al_string_downcase(al_str(al_head(it))), "xao-pre-item"),
+              [&]() -> AlVal {
+                return al_and(
+                  al_is_pair(al_tail(it)),
+                  [&]() -> AlVal {
+                    return al_and(
+                      al_is_pair(al_tail(al_tail(it))),
+                      [&]() -> AlVal {
+                        return [&]() -> AlVal {
+                          const auto fm = al_nth(int64_t{2}, it);
+                          return (al_is_pair(fm) &&
+                            al_is_sym(al_head(fm)) &&
+                            al_equal(al_string_downcase(al_str(al_head(fm))), "defmacro") &&
+                            al_is_pair(al_tail(fm)) &&
+                            al_is_sym(al_nth(int64_t{1}, fm)));
+                        }();
+                      }
+                    );
+                  }
+                );
+              }
+            );
+          }
+        );
+      }
+    );
+    const auto mnm = al_if(al_truthy(is_mac), [&]() { return al_string_downcase(al_str(al_nth(int64_t{1}, al_nth(int64_t{2}, it)))); }, [&]() { return ""; });
+    if (al_truthy(is_mac) && al_has(mseen, mnm)) {
+      return xal_upre_merge_items(al_tail(items), mseen, al_cons(it, acc_rev), true);
+    } else {
+      return xal_upre_merge_items(
+        al_tail(items),
+        al_if(al_truthy(is_mac), [&]() { return al_put(mseen, mnm, true); }, [&]() { return mseen; }),
+        al_cons(it, acc_rev),
+        dup_p
+      );
+    }
+  }
+}
+
+/// Format a list of S-expressions separated by newlines.
+[[nodiscard]] std::string xal_format_sexp_lines(auto xs, auto acc) {
+  if (al_is_null(xs)) {
+    return al_bytes_concat(al_reverse(acc));
+  } else {
+    return xal_format_sexp_lines(
+      al_tail(xs),
+      al_cons("\n", al_cons(al_format_sexp(al_head(xs)), acc))
+    );
+  }
+}
+
+/// Load and merge all cached `.xpu` slices; returns `(values status pre-txt err)` where status is `'priv-only`, `'empty`, `'ok`, or `'full`.
+/// Falls back to `'full` whenever any unit's exported macro references a symbol publicly defined by any manifest unit.
+// effects: (!fs-ro !try)
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xal_upre_load_merge(auto entries, auto secret, auto tmap, auto mseen, auto mods_rev, auto macseen, auto items_rev, auto pub_set, auto ext_set, auto has_exp, auto need_full) {
+  if (al_is_null(entries)) {
+    const auto types_list = al_if((al_len(tmap) == int64_t{0}), [&]() { return nullptr; }, [&]() { return xal_upre_types_list(xal_sort_str_list(al_map_keys(tmap)), tmap, nullptr); });
+    const auto hit_pub = al_and(
+      has_exp,
+      [&]() -> AlVal {
+        return xal_upre_refs_hit_pub_p(al_map_keys(ext_set), pub_set);
+      }
+    );
+    if (al_truthy(need_full) || al_truthy(hit_pub)) {
+      return std::make_tuple(al_sym("full"), "", nullptr);
+    } else if (!al_truthy(has_exp)) {
+      const auto i1 = al_if(al_is_null(mods_rev), [&]() { return nullptr; }, [&]() { return al_list(al_list(al_sym("xao-pre-mods"), al_reverse(mods_rev))); });
+      const auto i2 = al_if(al_is_null(types_list), [&]() { return i1; }, [&]() { return al_cons(al_list(al_sym("xao-pre-types"), types_list), i1); });
+      if (al_list_empty(i2)) {
+        return std::make_tuple(al_sym("empty"), "", nullptr);
+      } else {
+        return std::make_tuple(al_sym("priv-only"), xal_format_sexp_lines(i2, nullptr), nullptr);
+      }
+    } else {
+      const auto i0 = al_reverse(items_rev);
+      const auto i1 = al_if(al_is_null(mods_rev), [&]() { return i0; }, [&]() { return al_cons(al_list(al_sym("xao-pre-mods"), al_reverse(mods_rev)), i0); });
+      const auto i2 = al_if(al_is_null(types_list), [&]() { return i1; }, [&]() { return al_cons(al_list(al_sym("xao-pre-types"), types_list), i1); });
+      return std::make_tuple(al_sym("ok"), xal_format_sexp_lines(i2, nullptr), nullptr);
+    }
+  } else {
+    const auto ent = al_head(entries);
+    const auto txt = al_if(al_eq(al_head(ent), al_sym("hit")), [&]() { return al_tail(ent); }, [&]() { return xal_read_authentic(secret, al_tail(ent)); });
+    if (al_is_null(txt)) {
+      return std::make_tuple(al_sym("full"), "", al_cat("Cannot read cached prelude slice: ", al_if(al_eq(al_head(ent), al_sym("hit")), [&]() { return "<hit>"; }, [&]() { return al_tail(ent); })));
+    } else {
+      const auto f = xal_parse_upre(txt);
+      if (al_is_null(f)) {
+        return std::make_tuple(al_sym("full"), "", "Malformed cached prelude slice");
+      } else {
+        const auto tmap2 = xal_upre_merge_types(al_nth(int64_t{1}, f), tmap);
+        const auto [mseen2, mods2, merr] = xal_upre_merge_mods(al_nth(int64_t{2}, f), mseen, mods_rev);
+        if (al_truthy(merr)) {
+          return std::make_tuple(al_sym("full"), "", merr);
+        } else {
+          const auto [macseen2, items2, dup_p] = xal_upre_merge_items(al_nth(int64_t{4}, f), macseen, items_rev, nullptr);
+          const auto pub2 = xal_upre_put_mod_pubs(
+            al_nth(int64_t{2}, f),
+            xal_upre_put_strs(al_nth(int64_t{6}, f), pub_set)
+          );
+          const auto ext2 = xal_upre_put_strs(al_nth(int64_t{7}, f), ext_set);
+          return xal_upre_load_merge(
+            al_tail(entries),
+            secret,
+            tmap2,
+            mseen2,
+            mods2,
+            macseen2,
+            items2,
+            pub2,
+            ext2,
+            al_or(has_exp, [&]() -> AlVal { return (!(al_is_null(al_nth(int64_t{3}, f)))); }),
+            al_or(
+              need_full,
+              [&]() -> AlVal {
+                return al_or((!(al_is_null(al_nth(int64_t{5}, f)))), [&]() -> AlVal { return dup_p; });
+              }
+            )
+          );
+        }
+      }
+    }
+  }
+}
+
+/// When any manifest file has a defmacro, build or assemble the prelude from cached per-unit slices (falling back to
+/// whole-manifest extraction only when exported macros reference manifest-defined helpers/overrides or macro generators)
+/// and expand affected units in parallel (.xme).
 // effects: (!io !fs !exec !actors !try)
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal, AlVal, AlVal, AlVal> xal_prepare_macro_fstats_with(auto user_paths, auto fstats, auto src_map, auto comp_key, auto cache_dir, auto compiler_bin, auto secret, auto nw) {
   const auto [has_mac, herr] = xal_any_has_defmacro_loop_with(fstats, src_map);
@@ -1099,16 +1765,95 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   } else if (al_is_null(has_mac)) {
     return std::make_tuple(user_paths, fstats, src_map, "", AlMap{}, AlMap{}, nullptr);
   } else {
-    const auto [eff_p, eff_f, pre_txt, xme_m, xme_i, err] = xal_prepare_macro_fstats(
-      al_narrow<XalStrlist>(user_paths),
+    const auto [src_shas, srcs, cerr] = xal_package_unit_srcs_loop_with(
       al_narrow<XalVeclist>(fstats),
-      al_narrow<std::string>(comp_key),
-      al_narrow<std::string>(cache_dir),
-      al_narrow<std::string>(compiler_bin),
-      al_narrow<std::string>(secret),
-      al_narrow<int64_t>(nw)
+      src_map,
+      nullptr,
+      nullptr
     );
-    return std::make_tuple(eff_p, eff_f, nullptr, pre_txt, xme_m, xme_i, err);
+    if (al_truthy(cerr)) {
+      return std::make_tuple(nullptr, nullptr, nullptr, "", AlMap{}, AlMap{}, cerr);
+    } else {
+      const auto ts = al_str(al_sys_time_ns());
+      const auto [ujobs, uentries] = xal_upre_collect_loop(
+        al_narrow<XalVeclist>(fstats),
+        src_shas,
+        srcs,
+        al_narrow<std::string>(comp_key),
+        al_narrow<std::string>(cache_dir),
+        al_narrow<std::string>(compiler_bin),
+        al_narrow<std::string>(secret),
+        AlMap{},
+        nullptr,
+        {}
+      );
+      const auto uerr = xal_run_compile_jobs(ujobs, nw);
+      if (al_truthy(uerr) && al_equal(uerr, "__xal_upre_unsupported__")) {
+        const auto [eff_p, eff_f, pre_txt, xme_m, xme_i, err] = xal_prepare_macro_fstats_full(
+          al_narrow<XalStrlist>(user_paths),
+          al_narrow<XalVeclist>(fstats),
+          src_shas,
+          srcs,
+          al_narrow<std::string>(comp_key),
+          al_narrow<std::string>(cache_dir),
+          al_narrow<std::string>(compiler_bin),
+          al_narrow<std::string>(secret),
+          al_narrow<int64_t>(nw),
+          ts
+        );
+        return std::make_tuple(eff_p, eff_f, al_if((al_len(pre_txt) == int64_t{0}), [&]() { return src_map; }, [&]() { return nullptr; }), pre_txt, xme_m, xme_i, err);
+      } else if (al_truthy(uerr)) {
+        return std::make_tuple(nullptr, nullptr, nullptr, "", AlMap{}, AlMap{}, uerr);
+      } else {
+        const auto [ust, pre_txt, merr] = xal_upre_load_merge(
+          uentries,
+          secret,
+          AlMap{},
+          AlMap{},
+          nullptr,
+          AlMap{},
+          nullptr,
+          AlMap{},
+          AlMap{},
+          nullptr,
+          nullptr
+        );
+        if (al_truthy(merr)) {
+          return std::make_tuple(nullptr, nullptr, nullptr, "", AlMap{}, AlMap{}, merr);
+        } else if (al_eq(ust, al_sym("empty"))) {
+          return std::make_tuple(user_paths, fstats, src_map, "", AlMap{}, AlMap{}, nullptr);
+        } else if (al_eq(ust, al_sym("ok")) || al_eq(ust, al_sym("priv-only"))) {
+          const auto [eff_p, eff_f, pt, xme_m, xme_i, err] = xal_macro_fstats_from_prelude(
+            pre_txt,
+            al_narrow<XalStrlist>(user_paths),
+            al_narrow<XalVeclist>(fstats),
+            src_shas,
+            srcs,
+            al_narrow<std::string>(comp_key),
+            al_narrow<std::string>(cache_dir),
+            al_narrow<std::string>(compiler_bin),
+            al_narrow<std::string>(secret),
+            al_narrow<int64_t>(nw),
+            ts
+          );
+          return std::make_tuple(eff_p, eff_f, nullptr, pt, xme_m, xme_i, err);
+        } else {
+          const auto [eff_p, eff_f, pt, xme_m, xme_i, err] = xal_prepare_macro_fstats_full(
+            al_narrow<XalStrlist>(user_paths),
+            al_narrow<XalVeclist>(fstats),
+            src_shas,
+            srcs,
+            al_narrow<std::string>(comp_key),
+            al_narrow<std::string>(cache_dir),
+            al_narrow<std::string>(compiler_bin),
+            al_narrow<std::string>(secret),
+            al_narrow<int64_t>(nw),
+            ts
+          );
+          return std::make_tuple(eff_p, eff_f, al_if((al_len(pt) == int64_t{0}), [&]() { return src_map; }, [&]() { return nullptr; }), pt, xme_m, xme_i, err);
+        }
+      }
+    }
   }
 }
 
@@ -1197,7 +1942,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   }
 }
 
-/// Cache the extracted prelude (.xmp) and expand only the units that use its macros (.xme), in parallel.
+/// Cache the extracted prelude (.xmp) and expand only the units that use its macros (.xme), in parallel, using narrow per-unit keys.
 // effects: (!io !fs !exec !actors !try)
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal, AlVal, AlVal> xal_macro_fstats_from_prelude(std::string pre_txt, XalStrlist user_paths, XalVeclist fstats, XalStrlist src_shas, XalStrlist srcs, std::string comp_key, std::string cache_dir, std::string compiler_bin, std::string secret, int64_t nw, std::string ts) {
   if (al_len(pre_txt) == int64_t{0}) {
@@ -1222,6 +1967,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
       return std::make_tuple(nullptr, nullptr, "", AlMap{}, AlMap{}, al_cat("Failed writing macro prelude cache: ", pre_path));
     } else {
       const auto pmset = xal_prelude_macro_names(pre_txt);
+      const auto pre_parts = xal_split_prelude(pre_txt, pre_sha);
       const auto [jobs, entries] = xal_xme_collect_loop(
         fstats,
         src_shas,
@@ -1229,6 +1975,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
         pmset,
         pre_path,
         pre_sha,
+        pre_parts,
         comp_key,
         cache_dir,
         compiler_bin,
@@ -1252,67 +1999,70 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   }
 }
 
-/// When any manifest file has a defmacro, extract (or reuse the memoized) shared macro prelude (.xmp) and expand only
+/// Fallback whole-manifest prelude extraction (used only when a unit has cross-unit macro helpers/generators).
+// effects: (!io !fs !exec !actors !try)
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal, AlVal, AlVal> xal_prepare_macro_fstats_full(XalStrlist user_paths, XalVeclist fstats, XalStrlist src_shas, XalStrlist srcs, std::string comp_key, std::string cache_dir, std::string compiler_bin, std::string secret, int64_t nw, std::string ts) {
+  const auto memo_path = xal_prelude_memo_path(cache_dir, comp_key, src_shas);
+  const auto memo = xal_read_authentic(secret, memo_path);
+  if (!al_is_null(memo)) {
+    return xal_macro_fstats_from_prelude(
+      memo,
+      user_paths,
+      fstats,
+      src_shas,
+      srcs,
+      comp_key,
+      cache_dir,
+      compiler_bin,
+      secret,
+      nw,
+      ts
+    );
+  } else {
+    const auto [pre_txt, perr] = xal_extract_macro_prelude(srcs, compiler_bin, cache_dir, ts);
+    if (al_truthy(perr)) {
+      return std::make_tuple(nullptr, nullptr, "", AlMap{}, AlMap{}, perr);
+    } else {
+      const auto mw = al_try([=]() -> AlVal {
+        return xal_atomic_write_auth_ts(secret, pre_txt, memo_path, int64_t{420}, "xmq", ts);
+      });
+      if (al_eq(al_at_c<0>(mw), al_sym("ok")) && al_truthy(al_at_c<1>(mw))) {
+        (void)(nullptr);
+      } else {
+        (void)(xal_cleanup_atomic_tmps(memo_path, "xmq", ts));
+      }
+      return xal_macro_fstats_from_prelude(
+        pre_txt,
+        user_paths,
+        fstats,
+        src_shas,
+        srcs,
+        comp_key,
+        cache_dir,
+        compiler_bin,
+        secret,
+        nw,
+        ts
+      );
+    }
+  }
+}
+
+/// When any manifest file has a defmacro, extract (or reuse per-unit slices) shared macro prelude (.xmp) and expand only
 /// affected units in parallel (.xme).
 // effects: (!io !fs !exec !actors !try)
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal, AlVal, AlVal> xal_prepare_macro_fstats(XalStrlist user_paths, XalVeclist fstats, std::string comp_key, std::string cache_dir, std::string compiler_bin, std::string secret, int64_t nw) {
-  const auto [has_mac, herr] = xal_any_has_defmacro_loop(fstats);
-  if (al_truthy(herr)) {
-    return std::make_tuple(nullptr, nullptr, "", AlMap{}, AlMap{}, herr);
-  } else if (al_is_null(has_mac)) {
-    return std::make_tuple(user_paths, fstats, "", AlMap{}, AlMap{}, nullptr);
-  } else {
-    const auto [src_shas, srcs, cerr] = xal_package_unit_srcs_loop(fstats, nullptr, nullptr);
-    if (al_truthy(cerr)) {
-      return std::make_tuple(nullptr, nullptr, "", AlMap{}, AlMap{}, cerr);
-    } else {
-      const auto ts = al_str(al_sys_time_ns());
-      const auto memo_path = xal_prelude_memo_path(cache_dir, comp_key, src_shas);
-      const auto memo = xal_read_authentic(secret, memo_path);
-      if (!al_is_null(memo)) {
-        return xal_macro_fstats_from_prelude(
-          memo,
-          user_paths,
-          fstats,
-          src_shas,
-          srcs,
-          comp_key,
-          cache_dir,
-          compiler_bin,
-          secret,
-          nw,
-          ts
-        );
-      } else {
-        const auto [pre_txt, perr] = xal_extract_macro_prelude(srcs, compiler_bin, cache_dir, ts);
-        if (al_truthy(perr)) {
-          return std::make_tuple(nullptr, nullptr, "", AlMap{}, AlMap{}, perr);
-        } else {
-          const auto mw = al_try([=]() -> AlVal {
-            return xal_atomic_write_auth_ts(secret, pre_txt, memo_path, int64_t{420}, "xmq", ts);
-          });
-          if (al_eq(al_at_c<0>(mw), al_sym("ok")) && al_truthy(al_at_c<1>(mw))) {
-            (void)(nullptr);
-          } else {
-            (void)(xal_cleanup_atomic_tmps(memo_path, "xmq", ts));
-          }
-          return xal_macro_fstats_from_prelude(
-            pre_txt,
-            user_paths,
-            fstats,
-            src_shas,
-            srcs,
-            comp_key,
-            cache_dir,
-            compiler_bin,
-            secret,
-            nw,
-            ts
-          );
-        }
-      }
-    }
-  }
+  const auto [eff_p, eff_f, _sm, pre_txt, xme_m, xme_i, err] = xal_prepare_macro_fstats_with(
+    user_paths,
+    fstats,
+    nullptr,
+    comp_key,
+    cache_dir,
+    compiler_bin,
+    secret,
+    nw
+  );
+  return std::make_tuple(eff_p, eff_f, pre_txt, xme_m, xme_i, err);
 }
 
 /// Compute each unit's obj-id, externs + XIF1 slice, and content cache key, keeping authenticated hit .xao2 bytes in raws-map and queuing parallel 'user' compile jobs for misses.
@@ -2660,6 +3410,58 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   }
 }
 
+/// Encode typechecking, verification, float contraction, `-O2`, and `--acr`/`--acr-coop` into the build-mode cache key.
+[[nodiscard]] std::string xal_compiler_build_mode_ex(std::string tc_mode, bool verify_ir, std::string fpc, bool o2, std::string acr_mode) {
+  const auto m0 = xal_compiler_build_mode(tc_mode, verify_ir, fpc);
+  const auto m1 = al_if(o2, [&]() { return al_cat(m0, "+O2"); }, [&]() { return m0; });
+  if (al_equal(acr_mode, "acr")) {
+    return al_cat(m1, "+acr");
+  } else if (al_equal(acr_mode, "acr-coop")) {
+    return al_cat(m1, "+acr-coop");
+  } else {
+    return m1;
+  }
+}
+
+/// Detect the `+O2` optimization suffix in a compiler build mode.
+[[nodiscard]] bool xal_o2_mode_p(std::string mode) {
+  return (al_string_find(mode, "+O2", int64_t{0}) >= int64_t{0});
+}
+
+/// Recover the ACR runtime mode (`"acr-coop"`, `"acr"`, or `""`) from a compiler build mode.
+[[nodiscard]] std::string xal_acr_mode_of(std::string mode) {
+  if (al_string_find(mode, "+acr-coop", int64_t{0}) >= int64_t{0}) {
+    return "acr-coop";
+  } else if (al_string_find(mode, "+acr", int64_t{0}) >= int64_t{0}) {
+    return "acr";
+  } else {
+    return "";
+  }
+}
+
+/// Compiler flags after `--` forwarded to user and stdlib compilation jobs (`--verify-ir` first for `xa-cli-verify-ir-p`).
+[[nodiscard]] XalStrlist xal_build_dd_flags_ext(std::string mode) {
+  const auto acr = xal_acr_mode_of(mode);
+  return al_append(al_if(al_truthy(xal_verify_ir_mode_p(mode)), [&]() { return al_list("--verify-ir"); }, [&]() { return nullptr; }), al_append(al_if((al_string_find(mode, "+fp-contract=fast", int64_t{0}) >= int64_t{0}), [&]() { return al_list("--fp-contract=fast"); }, [&]() { return nullptr; }), al_append(al_if(xal_o2_mode_p(mode), [&]() { return al_list("-O2"); }, [&]() { return nullptr; }), [&]() -> AlVal {
+    if (al_equal(acr, "acr")) {
+      return al_list("--acr");
+    } else if (al_equal(acr, "acr-coop")) {
+      return al_list("--acr-coop");
+    } else {
+      return nullptr;
+    }
+  }())));
+}
+
+/// Cache key for `_runtime_acr_<sha>.xao2`: keyed per compiler binary and target so one ACR runtime serves all modes.
+[[nodiscard]] std::string xal_rt_acr_key(std::string target, std::string comp_key, auto comp_bytes) {
+  if (al_is_str(comp_bytes)) {
+    return xal_hash16_multi(al_list(xal_cache_format_ver(), target, "acr-rt1", al_sha256(comp_bytes)));
+  } else {
+    return comp_key;
+  }
+}
+
 /// Probe before using the post-delimiter flag that older compilers would silently ignore.
 // local
 // effects: !exec
@@ -2862,7 +3664,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
               std_x2,
               int64_t{500000},
               secret,
-              xal_verify_ir_mode_p(tc_mode),
+              tc_mode,
             }
           );
         } else {
@@ -3044,8 +3846,18 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
 
 /// Probe the exact compiler snapshot used for the cache key before enabling verified jobs.
 // effects: (!io !fs !exec !actors !try)
-[[nodiscard]] AlVal xal_run_miss_build(auto user_paths, auto fstats, auto src_map, auto mkey, auto plan_path, auto manifest_path, auto out_elf, auto compiler_bin, auto comp_key, auto compiler_label, auto secret, auto target, auto is_a64, auto cache_dir, auto nw, auto bss_size, auto t_tot0, auto t_scan0, auto stage_info, auto tc_mode) {
-  if (al_truthy(xal_verify_ir_mode_p(tc_mode)) &&
+[[nodiscard]] AlVal xal_run_miss_build(auto user_paths, auto fstats, auto src_map, auto mkey, auto plan_path, auto manifest_path, auto out_elf, auto compiler_bin, auto comp_bytes, auto comp_key, auto compiler_label, auto secret, auto target, auto is_a64, auto cache_dir, auto nw, auto bss_size, auto t_tot0, auto t_scan0, auto stage_info, auto tc_mode) {
+  if (al_truthy(is_a64) && (!(al_equal(xal_acr_mode_of(al_narrow<std::string>(tc_mode)), "")))) {
+    return xal_fail_staged(
+      stage_info,
+      "--acr / --acr-coop in alien-link is currently supported for x86_64-linux only"
+    );
+  } else if (al_truthy(is_a64) && xal_o2_mode_p(al_narrow<std::string>(tc_mode))) {
+    return xal_fail_staged(
+      stage_info,
+      "-O2 in alien-link is currently supported for x86_64-linux only"
+    );
+  } else if (al_truthy(xal_verify_ir_mode_p(tc_mode)) &&
     (!xal_compiler_verify_ir_p(al_narrow<std::string>(compiler_bin)))) {
     return xal_fail_staged(stage_info, "Compiler does not support --verify-ir");
   } else {
@@ -3058,6 +3870,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
       manifest_path,
       out_elf,
       compiler_bin,
+      comp_bytes,
       comp_key,
       compiler_label,
       secret,
@@ -3077,13 +3890,29 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
 /// Execute the object pipeline with the accepted compiler and save the authenticated plan.
 // local
 // effects: (!io !fs !exec !actors !try)
-[[nodiscard]] AlVal xal_run_miss_build_checked(auto user_paths, auto fstats, auto src_map, auto mkey, auto plan_path, auto manifest_path, auto out_elf, auto compiler_bin, auto comp_key, auto compiler_label, auto secret, auto target, auto is_a64, auto cache_dir, auto nw, auto bss_size, auto t_tot0, auto t_scan0, auto stage_info, auto tc_mode) {
-  const auto rt_x2 = xal_path_join(cache_dir, al_cat("_runtime_", comp_key, ".xao2"));
+[[nodiscard]] AlVal xal_run_miss_build_checked(auto user_paths, auto fstats, auto src_map, auto mkey, auto plan_path, auto manifest_path, auto out_elf, auto compiler_bin, auto comp_bytes, auto comp_key, auto compiler_label, auto secret, auto target, auto is_a64, auto cache_dir, auto nw, auto bss_size, auto t_tot0, auto t_scan0, auto stage_info, auto tc_mode) {
+  const auto acr_p = (!(al_equal(xal_acr_mode_of(al_narrow<std::string>(tc_mode)), "")));
+  const auto rt_x2 = [&]() -> AlVal {
+    if (al_truthy(acr_p)) {
+      return xal_path_join(
+        cache_dir,
+        al_cat("_runtime_acr_", xal_rt_acr_key(
+          al_narrow<std::string>(target),
+          al_narrow<std::string>(comp_key),
+          comp_bytes
+        ), ".xao2")
+      );
+    } else {
+      return xal_path_join(cache_dir, al_cat("_runtime_", comp_key, ".xao2"));
+    }
+  }();
   const auto rt_raw = xal_read_authentic(secret, rt_x2);
   const auto rt_hit = (!al_is_null(rt_raw));
   const auto rt_entry = [&]() -> AlVal {
     if (al_equal(target, "aarch64-linux")) {
       return "xa-compile-rt-xao-a64";
+    } else if (al_truthy(acr_p)) {
+      return "xa-compile-rt-acr-xao-air-x64";
     } else {
       return "xa-compile-rt-xao-air-x64";
     }
@@ -3094,7 +3923,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
         al_sym("base"),
         compiler_bin,
         rt_entry,
-        "_runtime",
+        (al_truthy(acr_p) ? "_runtime_acr" : "_runtime"),
         cache_dir,
         rt_x2,
         int64_t{200000},
@@ -3197,6 +4026,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
       manifest_path,
       out_elf,
       compiler_bin,
+      comp_bytes,
       comp_key,
       compiler_label,
       secret,
@@ -3224,6 +4054,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
         manifest_path,
         out_elf,
         cached_snap,
+        comp_bytes,
         comp_key,
         compiler_label,
         secret,
@@ -3256,6 +4087,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
             manifest_path,
             out_elf,
             snapshot,
+            comp_bytes,
             comp_key,
             compiler_label,
             secret,
