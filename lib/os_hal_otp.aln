@@ -4,12 +4,12 @@
 ;;; and Appendix B.5):
 ;;;   1. Thermometer-coded OTP counters (1 SVN, 2 RECOVERY-SVN, 3 TRUST-EPOCH, 4 WIPE-EPOCH, 5 OWNER-SVN)
 ;;;      with monotone bit-setting burns, bounded verify retries, and cut/weak-bit fault simulation.
-;;;   2. Canonical OTP anchor-slot rows (payload || u16 LE zeros(payload), payload <= 8,191 B), offered
-;;;      exclusively on boards with a hardware program lock, burned in increasing index order on fresh
-;;;      all-zero rows only, skipping partly burned rows on both selection and subsequent burns.
+;;;   2. Canonical OTP anchor-slot rows (payload || u16 LE zeros(payload), 4 <= payload <= 8,191 B),
+;;;      offered exclusively on boards with a hardware program lock, enforcing fixed board row size
+;;;      and strictly increasing embedded u32 anchor epochs across valid rows.
 ;;;   3. Sticky OTP program lock (per-bank or global) and sticky UDS read lock (disabling hardware UDS KDF).
 ;;; Security invariant: otp-uds-read-once is NEVER defined here (it lives exclusively in os_hal_stage1.aln).
-;;; Imports result, os_hal_leaf, and os_hal_types only; zero anonymous lambdas.
+;;; Imports result and os_hal_types only; zero anonymous lambdas.
 
 (module os_hal_otp
   (export
@@ -20,19 +20,19 @@
     ;; OTP bank state and accessors
     OtpBank make-otpbank otpbank-p otpbank-has-prog-lock otpbank-per-bank-lock otpbank-global-locked
     otpbank-locked-banks otpbank-has-uds otpbank-has-uds-lock otpbank-uds-locked otpbank-uds-kdf-disabled
+    otpbank-uds-consumed otpbank-with-uds-consumed
     otpbank-ctr-caps otpbank-ctr-vals otpbank-slot-payload-bytes otpbank-slots otpbank-max-verify-retries
     otp-bank-make
     ;; Counter operations
     otp-counter-capacity otp-counter-read otp-counter-advance otp-counter-advance-sim
     ;; Anchor-slot operations (Appendix B.5)
-    otp-zero-bits otp-all-zero-p otp-slot-encode otp-slot-verify
+    otp-zero-bits otp-all-zero-p otp-slot-epoch otp-slot-encode otp-slot-verify otp-slot-verify-sized
     otp-slot-count otp-slot-read otp-slot-select-active otp-slot-next-fresh
     otp-slot-burn otp-slot-burn-sim
     ;; Program lock and UDS sticky read lock
     otp-program-lock otp-uds-lock otp-bank-locked-p otp-all-locked-p otp-owner-counter-available-p)
 
   (import result :as res)
-  (import os_hal_leaf :as lf)
   (import os_hal_types :as ht)
 
   ;; ---------------------------------------------------------------------------
@@ -68,6 +68,7 @@
     (has-uds-lock bool)
     (uds-locked bool)
     (uds-kdf-disabled bool)
+    (uds-consumed bool)
     (ctr-caps (map i64 i64))
     (ctr-vals (map i64 i64))
     (slot-payload-bytes i64)
@@ -93,13 +94,13 @@
   (def otp-bank-make ((has-prog-lock bool) (per-bank-lock bool) (has-uds bool) (has-uds-lock bool)
                       (ctr-caps (map i64 i64)) (slot-cnt i64) (slot-payload-bytes i64)
                       (max-verify-retries i64)) -> OtpBank
-    (let* ((pbytes (if (and has-prog-lock (fx>= slot-payload-bytes 1) (fx<= slot-payload-bytes (OTP-SLOT-MAX-PAYLOAD)))
+    (let* ((pbytes (if (and has-prog-lock (fx>= slot-payload-bytes 4) (fx<= slot-payload-bytes (OTP-SLOT-MAX-PAYLOAD)))
                      slot-payload-bytes
                      0))
            (scnt (if (and (fx> pbytes 0) (fx> slot-cnt 0)) slot-cnt 0))
            (row (if (fx> scnt 0) (zero-bytes (fx+ pbytes 2) nil) ""))
            (retries (cond ((fx< max-verify-retries 1) 1) ((fx> max-verify-retries 16) 16) (t max-verify-retries))))
-      (make-otpbank has-prog-lock per-bank-lock nil nil has-uds has-uds-lock nil nil
+      (make-otpbank has-prog-lock per-bank-lock nil nil has-uds has-uds-lock nil nil nil
                     ctr-caps (init-ctr-vals (map-keys ctr-caps) (map)) pbytes (fresh-slots scnt row (vec)) retries)))
 
   ;; ---------------------------------------------------------------------------
@@ -236,10 +237,18 @@
   (def otp-all-zero-p ((b str)) -> bool
     (all-zero-loop b 0))
 
+  ;; Read the embedded 32-bit big-endian anchor epoch at payload offset 0, or -1 if payload < 4 bytes.
+  (def otp-slot-epoch ((payload str)) -> i64
+    (if (fx< (len payload) 4)
+      -1
+      (fxor (fxshl (byte payload 0) 24)
+            (fxor (fxshl (byte payload 1) 16)
+                  (fxor (fxshl (byte payload 2) 8) (byte payload 3))))))
+
   ;; Encode an anchor-slot payload as canonical Appendix B.5 row: payload || u16 LE zeros(payload).
   (def otp-slot-encode ((payload str)) -> (res/Result str str)
     (let ((plen (len payload)))
-      (if (or (fx< plen 1) (fx> plen (OTP-SLOT-MAX-PAYLOAD)))
+      (if (or (fx< plen 4) (fx> plen (OTP-SLOT-MAX-PAYLOAD)) (fx< (otp-slot-epoch payload) 1))
         (res/Err "ERR_ARG")
         (let ((z (otp-zero-bits payload)))
           (res/Ok (bytes-concat (list payload
@@ -249,12 +258,18 @@
   ;; Verify a canonical Appendix B.5 anchor-slot row: non-all-zero and stored u16 LE == zeros(payload).
   (def otp-slot-verify ((row str)) -> bool
     (let ((rlen (len row)))
-      (if (or (fx< rlen 3) (fx> rlen (fx+ (OTP-SLOT-MAX-PAYLOAD) 2)) (otp-all-zero-p row))
+      (if (or (fx< rlen 6) (fx> rlen (fx+ (OTP-SLOT-MAX-PAYLOAD) 2)) (otp-all-zero-p row))
         nil
         (let* ((plen (fx- rlen 2))
                (stored (fxor (byte row plen) (fxshl (byte row (fx+ plen 1)) 8)))
                (calc (otp-zero-bits (sub row 0 plen))))
           (fx= stored calc)))))
+
+  ;; Verify an anchor-slot row against fixed board payload geometry expected-payload-bytes.
+  (def otp-slot-verify-sized ((row str) (expected-payload-bytes i64)) -> bool
+    (and (fx>= expected-payload-bytes 4)
+         (fx= (len row) (fx+ expected-payload-bytes 2))
+         (otp-slot-verify row)))
 
   ;; Number of anchor slots offered by b (always 0 on boards without a hardware program lock).
   (def otp-slot-count ((b OtpBank)) -> i64
@@ -267,20 +282,29 @@
       ((or (fx< idx 0) (fx>= idx (len (otpbank-slots b)))) (ht/DevErrClean "ERR_ARG" idx))
       (t (ht/DevOk (ht/DvBytes (at (otpbank-slots b) idx)) 0))))
 
-  ;; Scan anchor slots downward from idx for the highest-index verifying non-all-zero row.
-  (def- select-active-loop ((slots (vec str)) (idx i64)) -> (res/Result (pair i64 str) str)
-    (if (fx< idx 0)
-      (res/Err "ERR_NOT_FOUND")
-      (let ((row (at slots idx)))
-        (if (otp-slot-verify row)
-          (res/Ok (cons idx (sub row 0 (fx- (len row) 2))))
-          (select-active-loop slots (fx- idx 1))))))
+  ;; Scan slots upward from i verifying fixed board row size and strictly increasing anchor epoch.
+  ;; Skips all-zero and torn rows; returns Err ERR_CORRUPT if a valid row breaks strict epoch order.
+  (def- select-active-scan ((slots (vec str)) (pbytes i64) (i i64) (prev-ep i64)
+                            (best-idx i64) (best-pay str)) -> (res/Result (pair i64 str) str)
+    (if (fx>= i (len slots))
+      (if (fx< best-idx 0) (res/Err "ERR_NOT_FOUND") (res/Ok (cons best-idx best-pay)))
+      (let ((row (at slots i)))
+        (cond
+          ((otp-all-zero-p row)
+           (select-active-scan slots pbytes (fx+ i 1) prev-ep best-idx best-pay))
+          ((not (otp-slot-verify-sized row pbytes))
+           (select-active-scan slots pbytes (fx+ i 1) prev-ep best-idx best-pay))
+          (t (let* ((pay (sub row 0 pbytes)) (ep (otp-slot-epoch pay)))
+               (if (or (fx< ep 1) (fx<= ep prev-ep))
+                 (res/Err "ERR_CORRUPT")
+                 (select-active-scan slots pbytes (fx+ i 1) ep i pay))))))))
 
-  ;; Select the active anchor (highest-index valid row), skipping partly burned rows and falling back.
+  ;; Select the active anchor (highest-index valid row), enforcing fixed board row size and strictly
+  ;; increasing embedded anchor epoch across all valid rows while skipping partly burned rows.
   (def otp-slot-select-active ((b OtpBank)) -> (res/Result (pair i64 str) str)
     (if (not (otpbank-has-prog-lock b))
       (res/Err "ERR_NOSYS")
-      (select-active-loop (otpbank-slots b) (fx- (len (otpbank-slots b)) 1))))
+      (select-active-scan (otpbank-slots b) (otpbank-slot-payload-bytes b) 0 0 -1 "")))
 
   ;; Find the highest index in slots that is non-all-zero, or -1 if all slots are fresh.
   (def- highest-nonzero-slot ((slots (vec str)) (idx i64)) -> i64
@@ -307,16 +331,23 @@
                           (t (fxand b (fx- (fxshl 1 rem) 1))))))
         (partial-burn-bytes row n-bits (fx+ i 1) (cons (bytes-byte out-b) acc)))))
 
+  ;; Return the current active anchor epoch in b (0 if none), or -1 if existing rows are corrupt.
+  (def- active-epoch-or-zero ((b OtpBank)) -> i64
+    (match (otp-slot-select-active b)
+      ((res/Ok p) (otp-slot-epoch (cdr p)))
+      ((res/Err code) (if (equal code "ERR_NOT_FOUND") 0 -1))))
+
   ;; Burn anchor slot idx with payload, optionally stopping after cut-bit (-1 for full burn).
-  ;; Refuses lockless boards (ERR_NOSYS), locked banks (ERR_RO), non-fresh or out-of-order rows (ERR_STATE).
+  ;; Enforces program lock, fixed board row size, strictly increasing anchor epoch, and fresh ordering.
   (def otp-slot-burn-sim ((b OtpBank) (idx i64) (payload str) (cut-bit i64)) -> (pair OtpBank ht/DevOutcome)
-    (let ((slots (otpbank-slots b)))
+    (let* ((slots (otpbank-slots b)) (ep (otp-slot-epoch payload)) (prev-ep (active-epoch-or-zero b)))
       (cond
         ((not (otpbank-has-prog-lock b)) (cons b (ht/DevErrClean "ERR_NOSYS" 0)))
         ((otp-bank-locked-p b 0) (cons b (ht/DevErrClean "ERR_RO" 0)))
         ((or (fx< idx 0) (fx>= idx (len slots))
-             (not (fx= (len payload) (otpbank-slot-payload-bytes b))))
-         (cons b (ht/DevErrClean "ERR_ARG" idx)))
+             (not (fx= (len payload) (otpbank-slot-payload-bytes b)))
+             (fx< ep 1) (fx< prev-ep 0) (fx<= ep prev-ep))
+         (cons b (ht/DevErrClean "ERR_ARG" ep)))
         ((or (not (otp-all-zero-p (at slots idx)))
              (fx> (highest-nonzero-slot slots (fx- (len slots) 1)) idx))
          (cons b (ht/DevErrClean "ERR_STATE" idx)))
