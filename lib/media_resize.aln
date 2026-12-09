@@ -318,6 +318,55 @@
                                         x-idx x-w ks ke src-w 0 ch)))
         (h-area-row! src srow h1 hrow x-off x-idx x-w (fx+ x 1) dst-w src-w ch))))
 
+  ;; Specialized 4-channel (RGBA/BGRA) bilinear horizontal pass via 2x u8-vec-u32-at loads (no inner channel loop).
+  (def- h-bilin-row4! ((src u8-vec) (srow i64) (hbuf !i32-vec) (hrow i64)
+                       (x-idx i64-vec) (x-w i64-vec) (x i64) (dst-w i64)) -> !i32-vec
+    (if (fx>= x dst-w)
+      hbuf
+      (let* ((k (fxshl x 1))
+             (i0 (i64-vec-ref x-idx k))
+             (i1 (i64-vec-ref x-idx (fx+ k 1)))
+             (w0 (i64-vec-ref x-w k))
+             (w1 (i64-vec-ref x-w (fx+ k 1)))
+             (p0 (u8-vec-u32-at src (fx+ srow (fxshl i0 2))))
+             (p1 (u8-vec-u32-at src (fx+ srow (fxshl i1 2))))
+             (ho (fx+ hrow (fxshl x 2)))
+             ((h0 !i32-vec) (i32-vec-set hbuf ho (mg/bilinear-h-q8 w0 (fxand p0 255) w1 (fxand p1 255))))
+             ((h1 !i32-vec) (i32-vec-set h0 (fx+ ho 1) (mg/bilinear-h-q8 w0 (fxand (fxshr p0 8) 255) w1 (fxand (fxshr p1 8) 255))))
+             ((h2 !i32-vec) (i32-vec-set h1 (fx+ ho 2) (mg/bilinear-h-q8 w0 (fxand (fxshr p0 16) 255) w1 (fxand (fxshr p1 16) 255))))
+             ((h3 !i32-vec) (i32-vec-set h2 (fx+ ho 3) (mg/bilinear-h-q8 w0 (fxshr p0 24) w1 (fxshr p1 24)))))
+        (h-bilin-row4! src srow h3 hrow x-idx x-w (fx+ x 1) dst-w))))
+
+  ;; Accumulates weighted 4-channel source samples across area taps k..ke-1 in a single walk via u8-vec-u32-at.
+  (def- area-h-sum4 ((src u8-vec) (srow i64) (x-idx i64-vec) (x-w i64-vec)
+                     (k i64) (ke i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64)) -> (values i64 i64 i64 i64)
+    (if (fx>= k ke)
+      (values a0 a1 a2 a3)
+      (let* ((ix (i64-vec-ref x-idx k))
+             (wt (i64-vec-ref x-w k))
+             (px (u8-vec-u32-at src (fx+ srow (fxshl ix 2)))))
+        (area-h-sum4 src srow x-idx x-w (fx+ k 1) ke
+                     (fx+ a0 (fx* wt (fxand px 255)))
+                     (fx+ a1 (fx* wt (fxand (fxshr px 8) 255)))
+                     (fx+ a2 (fx* wt (fxand (fxshr px 16) 255)))
+                     (fx+ a3 (fx* wt (fxshr px 24)))))))
+
+  ;; Specialized 4-channel (RGBA/BGRA) area horizontal pass (1 tap walk per pixel instead of 4).
+  (def- h-area-row4! ((src u8-vec) (srow i64) (hbuf !i32-vec) (hrow i64)
+                      (x-off i64-vec) (x-idx i64-vec) (x-w i64-vec)
+                      (x i64) (dst-w i64) (src-w i64)) -> !i32-vec
+    (if (fx>= x dst-w)
+      hbuf
+      (let* ((ks (i64-vec-ref x-off x))
+             (ke (i64-vec-ref x-off (fx+ x 1)))
+             (ho (fx+ hrow (fxshl x 2))))
+        (bind ((s0 i64) (s1 i64) (s2 i64) (s3 i64)) (area-h-sum4 src srow x-idx x-w ks ke 0 0 0 0)
+          (let* (((h0 !i32-vec) (i32-vec-set hbuf ho (mg/area-h-q8 s0 src-w)))
+                 ((h1 !i32-vec) (i32-vec-set h0 (fx+ ho 1) (mg/area-h-q8 s1 src-w)))
+                 ((h2 !i32-vec) (i32-vec-set h1 (fx+ ho 2) (mg/area-h-q8 s2 src-w)))
+                 ((h3 !i32-vec) (i32-vec-set h2 (fx+ ho 3) (mg/area-h-q8 s3 src-w))))
+            (h-area-row4! src srow h3 hrow x-off x-idx x-w (fx+ x 1) dst-w src-w))))))
+
   ;; Runs horizontal pass over band source rows r = 0..nrows-1 into affine hbuf.
   (def- h-pass-rows! ((plan ResizePlan) (src u8-vec) (src-off i64) (src-stride i64)
                       (hbuf !i32-vec) (r i64) (nrows i64)) -> !i32-vec
@@ -330,21 +379,52 @@
              ((h1 !i32-vec)
               (match (resizeplan-mode plan)
                 ((ResizeBilinear)
-                 (h-bilin-row! src srow hbuf hrow (resizeplan-x-idx plan) (resizeplan-x-w plan) 0 dst-w ch))
+                 (if (fx= ch 4)
+                   (h-bilin-row4! src srow hbuf hrow (resizeplan-x-idx plan) (resizeplan-x-w plan) 0 dst-w)
+                   (h-bilin-row! src srow hbuf hrow (resizeplan-x-idx plan) (resizeplan-x-w plan) 0 dst-w ch)))
                 ((ResizeArea)
-                 (h-area-row! src srow hbuf hrow (resizeplan-x-off plan) (resizeplan-x-idx plan)
-                              (resizeplan-x-w plan) 0 dst-w (resizeplan-src-w plan) ch)))))
+                 (if (fx= ch 4)
+                   (h-area-row4! src srow hbuf hrow (resizeplan-x-off plan) (resizeplan-x-idx plan)
+                                 (resizeplan-x-w plan) 0 dst-w (resizeplan-src-w plan))
+                   (h-area-row! src srow hbuf hrow (resizeplan-x-off plan) (resizeplan-x-idx plan)
+                                (resizeplan-x-w plan) 0 dst-w (resizeplan-src-w plan) ch))))))
         (h-pass-rows! plan src src-off src-stride h1 (fx+ r 1) nrows))))
 
-  ;; Bilinear vertical pass across all elements i in 0..row-elems-1 for one output row.
+  ;; Bilinear vertical pass across all elements i in 0..row-elems-1 (4-element u8-vec-set-u32 fast path + tail).
   (def- v-bilin-row! ((hbuf i32-vec) (hr0 i64) (hr1 i64) (w0 i64) (w1 i64)
                       (dst !u8-vec) (drow i64) (i i64) (row-elems i64)) -> !u8-vec
-    (if (fx>= i row-elems)
-      dst
-      (let* ((v0 (i32-vec-ref hbuf (fx+ hr0 i)))
-             (v1 (i32-vec-ref hbuf (fx+ hr1 i)))
-             ((d1 !u8-vec) (u8-vec-set dst (fx+ drow i) (mg/bilinear-v-u8 w0 v0 w1 v1))))
-        (v-bilin-row! hbuf hr0 hr1 w0 w1 d1 drow (fx+ i 1) row-elems))))
+    (cond
+      ((fx<= (fx+ i 4) row-elems)
+       (let* ((p0 (fx+ hr0 i))
+              (p1 (fx+ hr1 i))
+              (o0 (mg/bilinear-v-u8 w0 (i32-vec-ref hbuf p0) w1 (i32-vec-ref hbuf p1)))
+              (o1 (mg/bilinear-v-u8 w0 (i32-vec-ref hbuf (fx+ p0 1)) w1 (i32-vec-ref hbuf (fx+ p1 1))))
+              (o2 (mg/bilinear-v-u8 w0 (i32-vec-ref hbuf (fx+ p0 2)) w1 (i32-vec-ref hbuf (fx+ p1 2))))
+              (o3 (mg/bilinear-v-u8 w0 (i32-vec-ref hbuf (fx+ p0 3)) w1 (i32-vec-ref hbuf (fx+ p1 3))))
+              (w32 (fxor (fxor o0 (fxshl o1 8)) (fxor (fxshl o2 16) (fxshl o3 24))))
+              ((d1 !u8-vec) (u8-vec-set-u32 dst (fx+ drow i) w32)))
+         (v-bilin-row! hbuf hr0 hr1 w0 w1 d1 drow (fx+ i 4) row-elems)))
+      ((fx< i row-elems)
+       (let* ((v0 (i32-vec-ref hbuf (fx+ hr0 i)))
+              (v1 (i32-vec-ref hbuf (fx+ hr1 i)))
+              ((d1 !u8-vec) (u8-vec-set dst (fx+ drow i) (mg/bilinear-v-u8 w0 v0 w1 v1))))
+         (v-bilin-row! hbuf hr0 hr1 w0 w1 d1 drow (fx+ i 1) row-elems)))
+      (t dst)))
+
+  ;; Accumulates weighted Q8 horizontal samples across vertical area taps k..ke-1 for 4 consecutive columns i..i+3.
+  (def- area-v-sum4 ((hbuf i32-vec) (y-idx i64-vec) (y-w i64-vec) (sy0 i64) (row-elems i64)
+                     (k i64) (ke i64) (i i64)
+                     (a0 i64) (a1 i64) (a2 i64) (a3 i64)) -> (values i64 i64 i64 i64)
+    (if (fx>= k ke)
+      (values a0 a1 a2 a3)
+      (let* ((iy (fx- (i64-vec-ref y-idx k) sy0))
+             (wt (i64-vec-ref y-w k))
+             (hb (fx+ (fx* iy row-elems) i)))
+        (area-v-sum4 hbuf y-idx y-w sy0 row-elems (fx+ k 1) ke i
+                     (fx+ a0 (fx* wt (i32-vec-ref hbuf hb)))
+                     (fx+ a1 (fx* wt (i32-vec-ref hbuf (fx+ hb 1))))
+                     (fx+ a2 (fx* wt (i32-vec-ref hbuf (fx+ hb 2))))
+                     (fx+ a3 (fx* wt (i32-vec-ref hbuf (fx+ hb 3))))))))
 
   ;; Accumulates weighted Q8 horizontal samples across vertical area taps k..ke-1 for column i.
   (def- area-v-sum ((hbuf i32-vec) (y-idx i64-vec) (y-w i64-vec) (sy0 i64) (row-elems i64)
@@ -356,15 +436,25 @@
         (area-v-sum hbuf y-idx y-w sy0 row-elems (fx+ k 1) ke i
                     (fx+ acc (fx* wt (i32-vec-ref hbuf (fx+ (fx* iy row-elems) i))))))))
 
-  ;; Area vertical pass across all elements i in 0..row-elems-1 for one output row.
+  ;; Area vertical pass across all elements i in 0..row-elems-1 (4-column u8-vec-set-u32 fast path + tail).
   (def- v-area-row! ((hbuf i32-vec) (y-idx i64-vec) (y-w i64-vec) (sy0 i64) (row-elems i64)
                      (ks i64) (ke i64) (src-h i64)
                      (dst !u8-vec) (drow i64) (i i64)) -> !u8-vec
-    (if (fx>= i row-elems)
-      dst
-      (let* ((s (area-v-sum hbuf y-idx y-w sy0 row-elems ks ke i 0))
-             ((d1 !u8-vec) (u8-vec-set dst (fx+ drow i) (mg/area-v-u8 s src-h))))
-        (v-area-row! hbuf y-idx y-w sy0 row-elems ks ke src-h d1 drow (fx+ i 1)))))
+    (cond
+      ((fx<= (fx+ i 4) row-elems)
+       (bind ((s0 i64) (s1 i64) (s2 i64) (s3 i64)) (area-v-sum4 hbuf y-idx y-w sy0 row-elems ks ke i 0 0 0 0)
+         (let* ((o0 (mg/area-v-u8 s0 src-h))
+                (o1 (mg/area-v-u8 s1 src-h))
+                (o2 (mg/area-v-u8 s2 src-h))
+                (o3 (mg/area-v-u8 s3 src-h))
+                (w32 (fxor (fxor o0 (fxshl o1 8)) (fxor (fxshl o2 16) (fxshl o3 24))))
+                ((d1 !u8-vec) (u8-vec-set-u32 dst (fx+ drow i) w32)))
+           (v-area-row! hbuf y-idx y-w sy0 row-elems ks ke src-h d1 drow (fx+ i 4)))))
+      ((fx< i row-elems)
+       (let* ((s (area-v-sum hbuf y-idx y-w sy0 row-elems ks ke i 0))
+              ((d1 !u8-vec) (u8-vec-set dst (fx+ drow i) (mg/area-v-u8 s src-h))))
+         (v-area-row! hbuf y-idx y-w sy0 row-elems ks ke src-h d1 drow (fx+ i 1))))
+      (t dst)))
 
   ;; Runs vertical pass over output rows y in [y0, y1) into affine dst[dst-off..].
   (def- v-pass-rows! ((plan ResizePlan) (hbuf i32-vec) (sy0 i64)
