@@ -134,7 +134,7 @@ enum dom_end { END_NONE, END_EXIT, END_FAULT, END_KILLED, END_GUARD };
 struct dom {
     u64 pml4, pdpt, pd, pt, cr3, entry, arg[3];
     int used, parent, end, exit_code, irq_wait, ipc_wait, moved;
-    u32 cpu_mask, move_slots, move_pending, caps_granted;
+    u32 cpu_mask, loaded_cpu_mask, move_slots, move_pending, caps_granted;
     u64 fvec, ferr, fcr2, frip, pages;
     u8 ring[IPC_RING_LEN];
     /* Capstone certified-mode metadata (untouched in legacy !capstone_mode). */

@@ -50,7 +50,7 @@ typedef struct {
 typedef struct {
     int cpus, pin[MAX_CPUS], net_echo, timeout, quiet, blk_delay_ms, mask_smap, mask_umip;
     int capstone, inject_blk_stall_ms, inject_stale_blk_worker;
-    int input_delay_ms, inject_gpu_stall_ms, inject_inp_overflow;
+    int input_delay_ms, tab_delay_ms, inject_gpu_stall_ms, inject_inp_overflow;
     int net_udp_peer, net_peer_silent, inject_net_tx_hold;
     uint8_t udp_peer_ip[4];
     uint16_t udp_peer_port;
@@ -1214,13 +1214,14 @@ static void inp_on_overlay_flush(void) {
         inp_deliver(&inp);
     }
     if (inp.next_group < inp.ngroups) {
-        if (opt.input_delay_ms <= 0) {
+        int delay_ms = (inp.next_group == 1 && opt.tab_delay_ms >= 0) ? opt.tab_delay_ms : opt.input_delay_ms;
+        if (delay_ms <= 0) {
             inp.timer_active = 0;
             inp.armed_end = inp.group_end[inp.next_group++];
             inp_deliver(&inp);
         } else {
             inp.timer_active = 1;
-            inp.timer_deadline_ns = now_ns() + (uint64_t)opt.input_delay_ms * 1000000ull;
+            inp.timer_deadline_ns = now_ns() + (uint64_t)delay_ms * 1000000ull;
         }
     }
     pthread_mutex_unlock(&inp.dev.lock);
@@ -1230,39 +1231,62 @@ static void *capstone_timer_thread(void *arg) {
     (void)arg;
     while (!atomic_load(&vm.stop)) {
         uint64_t now = now_ns();
+        uint64_t next_dl = UINT64_MAX;
         pthread_mutex_lock(&gpu.dev.lock);
-        if (!atomic_load(&vm.stop) && gpu.stall_pending && now >= gpu.stall_deadline_ns) {
-            gpu.stall_pending = 0;
-            if (gpu.dev.reset_gen == gpu.stall_gen && vd_live(&gpu.dev, 0)) {
-                uint8_t *resp = vd_gpa(&gpu.dev, gpu.stall_resp_gpa, 4);
-                if (resp) memcpy(resp, &gpu.stall_rtype, 4);
-                vd_push_used(&gpu.dev, &gpu.dev.q[0], gpu.stall_head, gpu.stall_used);
-                vd_interrupt(&gpu.dev);
+        if (!atomic_load(&vm.stop) && gpu.stall_pending) {
+            if (now >= gpu.stall_deadline_ns) {
+                gpu.stall_pending = 0;
+                if (gpu.dev.reset_gen == gpu.stall_gen && vd_live(&gpu.dev, 0)) {
+                    uint8_t *resp = vd_gpa(&gpu.dev, gpu.stall_resp_gpa, 4);
+                    if (resp) memcpy(resp, &gpu.stall_rtype, 4);
+                    vd_push_used(&gpu.dev, &gpu.dev.q[0], gpu.stall_head, gpu.stall_used);
+                    vd_interrupt(&gpu.dev);
+                }
+            } else if (gpu.stall_deadline_ns < next_dl) {
+                next_dl = gpu.stall_deadline_ns;
             }
         }
         pthread_mutex_unlock(&gpu.dev.lock);
 
         pthread_mutex_lock(&net.dev.lock);
-        if (!atomic_load(&vm.stop) && net.tx_hold_pending && now >= net.tx_hold_deadline_ns) {
-            net.tx_hold_pending = 0;
-            if (net.dev.reset_gen == net.tx_hold_gen && vd_live(&net.dev, 1)) {
-                vd_push_used(&net.dev, &net.dev.q[1], net.tx_hold_head, 0);
-                ++net.tx;
-                vd_interrupt(&net.dev);
+        if (!atomic_load(&vm.stop) && net.tx_hold_pending) {
+            if (now >= net.tx_hold_deadline_ns) {
+                net.tx_hold_pending = 0;
+                if (net.dev.reset_gen == net.tx_hold_gen && vd_live(&net.dev, 1)) {
+                    vd_push_used(&net.dev, &net.dev.q[1], net.tx_hold_head, 0);
+                    ++net.tx;
+                    vd_interrupt(&net.dev);
+                }
+            } else if (net.tx_hold_deadline_ns < next_dl) {
+                next_dl = net.tx_hold_deadline_ns;
             }
         }
         pthread_mutex_unlock(&net.dev.lock);
 
         pthread_mutex_lock(&inp.dev.lock);
-        if (!atomic_load(&vm.stop) && inp.timer_active && now >= inp.timer_deadline_ns) {
-            inp.timer_active = 0;
-            if (inp.next_group < inp.ngroups) {
-                inp.armed_end = inp.group_end[inp.next_group++];
-                inp_deliver(&inp);
+        if (!atomic_load(&vm.stop) && inp.timer_active) {
+            if (now >= inp.timer_deadline_ns) {
+                inp.timer_active = 0;
+                if (inp.next_group < inp.ngroups) {
+                    inp.armed_end = inp.group_end[inp.next_group++];
+                    inp_deliver(&inp);
+                }
+            } else if (inp.timer_deadline_ns < next_dl) {
+                next_dl = inp.timer_deadline_ns;
             }
         }
         pthread_mutex_unlock(&inp.dev.lock);
-        usleep(2000);
+
+        uint64_t sleep_ns = 2000000ull;
+        if (next_dl != UINT64_MAX) {
+            uint64_t cur = now_ns();
+            if (next_dl <= cur) sleep_ns = 0;
+            else if (next_dl - cur < sleep_ns) sleep_ns = next_dl - cur;
+        }
+        if (sleep_ns > 0) {
+            struct timespec ts = {0, (long)sleep_ns};
+            nanosleep(&ts, NULL);
+        }
     }
     return NULL;
 }
@@ -1556,31 +1580,37 @@ static void *vcpu_main(void *arg) {
     }
     return NULL;
 }
+static struct kvm_cpuid2 *cached_cpuid = NULL;
 static int set_cpuid(int vcpu, int id) {
-    uint32_t nent = 256;
-    for (int attempt = 0; attempt < 4; ++attempt, nent *= 2) {
-        struct kvm_cpuid2 *c = calloc(1, sizeof *c + nent * sizeof(struct kvm_cpuid_entry2));
-        if (!c) return -1;
-        c->nent = nent;
-        if (ioctl(vm.kvm, KVM_GET_SUPPORTED_CPUID, c) == 0) {
-            for (uint32_t k = 0; k < c->nent; ++k) {
-                struct kvm_cpuid_entry2 *e = &c->entries[k];
-                if (e->function == 1) e->ebx = (e->ebx & 0x00ffffffu) | ((uint32_t)id << 24);
-                if (e->function == 0xb || e->function == 0x1f) e->edx = (uint32_t)id;
-                if (e->function == 7 && e->index == 0) {
-                    if (opt.mask_smap) e->ebx &= ~(1u << 20); /* CPUID.7.0:EBX.SMAP */
-                    if (opt.mask_umip) e->ecx &= ~(1u << 2);  /* CPUID.7.0:ECX.UMIP */
+    if (!cached_cpuid) {
+        uint32_t nent = 256;
+        for (int attempt = 0; attempt < 4; ++attempt, nent *= 2) {
+            struct kvm_cpuid2 *c = calloc(1, sizeof *c + nent * sizeof(struct kvm_cpuid_entry2));
+            if (!c) return -1;
+            c->nent = nent;
+            if (ioctl(vm.kvm, KVM_GET_SUPPORTED_CPUID, c) == 0) {
+                for (uint32_t k = 0; k < c->nent; ++k) {
+                    struct kvm_cpuid_entry2 *e = &c->entries[k];
+                    if (e->function == 7 && e->index == 0) {
+                        if (opt.mask_smap) e->ebx &= ~(1u << 20); /* CPUID.7.0:EBX.SMAP */
+                        if (opt.mask_umip) e->ecx &= ~(1u << 2);  /* CPUID.7.0:ECX.UMIP */
+                    }
                 }
+                cached_cpuid = c;
+                break;
             }
-            int rc = ioctl(vcpu, KVM_SET_CPUID2, c);
+            int err = errno;
             free(c);
-            return rc;
+            if (err != E2BIG) return -1;
         }
-        int err = errno;
-        free(c);
-        if (err != E2BIG) return -1;
+        if (!cached_cpuid) return -1;
     }
-    return -1;
+    for (uint32_t k = 0; k < cached_cpuid->nent; ++k) {
+        struct kvm_cpuid_entry2 *e = &cached_cpuid->entries[k];
+        if (e->function == 1) e->ebx = (e->ebx & 0x00ffffffu) | ((uint32_t)id << 24);
+        if (e->function == 0xb || e->function == 0x1f) e->edx = (uint32_t)id;
+    }
+    return ioctl(vcpu, KVM_SET_CPUID2, cached_cpuid);
 }
 static void flat32(struct kvm_segment *s, uint16_t sel, uint8_t type) {
     memset(s, 0, sizeof *s);
@@ -1774,7 +1804,7 @@ static void usage(void) {
     fprintf(stderr,
             "Usage: kvm_unified --kernel ELF [--cpus 1..4] [--disk FILE] [--net-echo] [--pin C0,C1,..]\n"
             "       [--script FILE | --script-text TEXT] [--timeout SEC] [--blk-delay-ms MS]\n"
-            "       [--scanout-ppm FILE] [--input-event T:C:V] [--input-delay-ms MS] [--quiet] [--kvm-dev PATH]\n"
+            "       [--scanout-ppm FILE] [--input-event T:C:V] [--input-delay-ms MS] [--tab-delay-ms MS] [--quiet] [--kvm-dev PATH]\n"
             "       [--nosmap] [--noumip] [--capstone] [--floor-file PATH] [--capstone-test NAME]\n"
             "       [--net-udp-peer IP:PORT] [--net-peer-silent] [--inject-net-tx-hold]\n"
             "       [--inject-blk-stall-ms MS] [--inject-stale-blk-worker]\n"
@@ -1783,12 +1813,13 @@ static void usage(void) {
 }
 static void parse_args(int argc, char **argv) {
     enum {
-        S_KERNEL, S_CPUS, S_DISK, S_SCRIPT, S_TEXT, S_TIMEOUT, S_DELAY, S_PPM, S_INP, S_INPDELAY, S_PIN, S_KVM,
+        S_KERNEL, S_CPUS, S_DISK, S_SCRIPT, S_TEXT, S_TIMEOUT, S_DELAY, S_PPM, S_INP, S_INPDELAY, S_TABDELAY, S_PIN, S_KVM,
         S_FLOOR, S_CAPTEST, S_STALL, S_GPUSTALL, S_UDPPEER, S_N
     };
     int seen[S_N] = {0};
     opt.cpus = 1;
     opt.timeout = 120;
+    opt.tab_delay_ms = -1;
     opt.kvm_dev = "/dev/kvm";
     for (int i = 0; i < MAX_CPUS; ++i) opt.pin[i] = -1;
     for (int i = 1; i < argc; ++i) {
@@ -1798,6 +1829,7 @@ static void parse_args(int argc, char **argv) {
                    : !strcmp(a, "--timeout") ? S_TIMEOUT : !strcmp(a, "--blk-delay-ms") ? S_DELAY
                    : !strcmp(a, "--scanout-ppm") ? S_PPM : !strcmp(a, "--input-event") ? S_INP
                    : !strcmp(a, "--input-delay-ms") ? S_INPDELAY
+                   : !strcmp(a, "--tab-delay-ms") ? S_TABDELAY
                    : !strcmp(a, "--pin") ? S_PIN : !strcmp(a, "--kvm-dev") ? S_KVM
                    : !strcmp(a, "--floor-file") ? S_FLOOR : !strcmp(a, "--capstone-test") ? S_CAPTEST
                    : !strcmp(a, "--inject-blk-stall-ms") ? S_STALL
@@ -1826,6 +1858,7 @@ static void parse_args(int argc, char **argv) {
             case S_PPM: opt.scanout_ppm = opt_path(v); break;
             case S_INP: parse_input_event(v); break;
             case S_INPDELAY: opt.input_delay_ms = opt_int(v, 0, 5000); break;
+            case S_TABDELAY: opt.tab_delay_ms = opt_int(v, 0, 5000); break;
             case S_PIN: parse_pins(v); break;
             case S_FLOOR: opt.floor_file = opt_path(v); break;
             case S_CAPTEST: opt.capstone_test = opt_path(v); break;
@@ -1840,7 +1873,7 @@ static void parse_args(int argc, char **argv) {
         (opt.net_echo && opt.net_udp_peer))
         usage();
     if (!opt.capstone &&
-        (seen[S_STALL] || opt.inject_stale_blk_worker || opt.capstone_test || seen[S_INPDELAY] ||
+        (seen[S_STALL] || opt.inject_stale_blk_worker || opt.capstone_test || seen[S_INPDELAY] || seen[S_TABDELAY] ||
          seen[S_GPUSTALL] || opt.inject_inp_overflow || opt.inp_ev_cnt > 1 ||
          seen[S_UDPPEER] || opt.net_peer_silent || opt.inject_net_tx_hold))
         usage();

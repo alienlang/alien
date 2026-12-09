@@ -31,7 +31,7 @@
         "run_cmd" "run_meta" "initialize" "builtin_initialize"
         "dbg_trace" "Macro.trace" "unreachable" "panic" "implemented_by" "extern" "attribute" "set_option"))
 
-;; All 34 required C1..C7 headline theorems in `OsCapstoneBridge.lean`.
+;; All 44 required C1..C7 + Boot Stage-1 + IPC32 headline theorems in `OsCapstoneBridge.lean`.
 (def- required-headline-theorems () -> (list str)
   (list "AlienOSCapstoneBridge.capstone_c1_overlay_non_spoofing"
         "AlienOSCapstoneBridge.capstone_c2_cap32_live_slot_refused"
@@ -66,7 +66,17 @@
         "AlienOSCapstoneBridge.capstone_c6b_export_rejects_consumed"
         "AlienOSCapstoneBridge.capstone_c7_untrusted_ssrf_impossible"
         "AlienOSCapstoneBridge.capstone_c7_dial_untrusted_rejects"
-        "AlienOSCapstoneBridge.capstone_c7_export_untrusted_rejects"))
+        "AlienOSCapstoneBridge.capstone_c7_export_untrusted_rejects"
+        "AlienOSCapstoneBridge.cap_aosc_valid_bad_magic_fails"
+        "AlienOSCapstoneBridge.cap_aosc_check_short_fails"
+        "AlienOSCapstoneBridge.cap_aosc_check_requires_bootable"
+        "AlienOSCapstoneBridge.cap_aosslot1_frame_check_bounds"
+        "AlienOSCapstoneBridge.cap_ba_release_admit_rollback_reject"
+        "AlienOSCapstoneBridge.cap_ba_release_admit_sound"
+        "AlienOSCapstoneBridge.cap_egress_allowed_sound"
+        "AlienOSCapstoneBridge.ipc_ring_push32_short_fails"
+        "AlienOSCapstoneBridge.ipc_take32_empty_returns_neg1"
+        "AlienOSCapstoneBridge.ipc_retire32_short_fails"))
 
 ;; Return the first required qualified theorem missing from `pubs`, or "".
 (def- missing-required-theorem ((req (list str)) (pubs (list str))) -> str
@@ -324,7 +334,8 @@
                       (vec "OBJ_KIND_NETBROKER" "objKindNetbroker" 0)
                       (vec "OBJ_CONSENT" "objConsent" 1)
                       (vec "OBJ_GPU" "objGpu" 1)
-                      (vec "OBJ_INP" "objInp" 1)))
+                      (vec "OBJ_INP" "objInp" 1)
+                      (vec "OBJ_FLOOR" "objFloor" 1)))
          (err (check-obj-id-loop pairs kh kch lean)))
     (cond
       ((not (equal err "")) err)
@@ -369,8 +380,17 @@
               (c-untr (parse-uint (s/trim (nth 2 parts)) 0 0 nil))
               (c-mask (nth 5 parts))
               (c-dma (fx>= (s/index-of c-mask "(1u << 6)") 0))
-              (c-mmio (or (fx>= (s/index-of c-mask "(1u << 2)") 0) (fx>= (s/index-of c-mask "(1u << 3)") 0)))
-              (c-irq (or (fx>= (s/index-of c-mask "(1u << 4)") 0) (fx>= (s/index-of c-mask "(1u << 5)") 0)))
+              (c-mmio-blk (fx>= (s/index-of c-mask "(1u << 2)") 0))
+              (c-mmio-nic (fx>= (s/index-of c-mask "(1u << 3)") 0))
+              (c-irq-blk (fx>= (s/index-of c-mask "(1u << 4)") 0))
+              (c-irq-nic (fx>= (s/index-of c-mask "(1u << 5)") 0))
+              (c-mmio (or c-mmio-blk c-mmio-nic))
+              (c-irq (or c-irq-blk c-irq-nic))
+              (drv-bits-ok
+                (cond
+                  ((fx= dom 40) (and c-mmio-blk c-irq-blk (not c-mmio-nic) (not c-irq-nic)))
+                  ((fx= dom 46) (and c-mmio-nic c-irq-nic (not c-mmio-blk) (not c-irq-blk)))
+                  (t (and (not c-mmio) (not c-irq)))))
               (c-mask-gpu (fx>= (s/index-of c-mask "(1u << 11)") 0))
               (c-mask-inp (fx>= (s/index-of c-mask "(1u << 12)") 0))
               (c5p (s/split-char c5-ln ","))
@@ -393,6 +413,7 @@
               (l-ng-ok (fx>= (s/index-of lean-ln (cat "netGrantCount := " (str c-ng))) 0)))
          (cond
            ((not du-ok) (cat "CAP_DOMAIN_UNTRUSTED mismatch for dom " (str dom)))
+           ((not drv-bits-ok) (cat "driver MMIO/IRQ bit assignment mismatch for dom " (str dom)))
            ((not l-untr-ok) (cat "Lean untrusted mismatch for dom " (str dom)))
            ((not l-dma-ok) (cat "Lean hasDma mismatch for dom " (str dom)))
            ((not l-mmio-ok) (cat "Lean hasMmio mismatch for dom " (str dom)))
@@ -411,6 +432,31 @@
     (let ((err (check-one-dom-policy (car doms) pl pr ll)))
       (if (equal err "") (check-all-dom-policies (cdr doms) pl pr ll) err))))
 
+;; Count `{ ... },` rows inside a C array table terminated by `};`.
+(def- count-c-table-rows ((lines (list str)) (hdr str) (in-tbl bool) (acc i64)) -> i64
+  (if (null lines)
+    acc
+    (let ((ln (s/trim (car lines))))
+      (cond
+        ((not in-tbl)
+         (count-c-table-rows (cdr lines) hdr (fx>= (s/index-of ln hdr) 0) acc))
+        ((s/starts-with ln "};") acc)
+        ((s/starts-with ln "{") (count-c-table-rows (cdr lines) hdr t (fx+ acc 1)))
+        (t (count-c-table-rows (cdr lines) hdr t acc))))))
+
+;; Count `domId :=` rows inside a Lean list definition terminated by `]`.
+(def- count-lean-dom-rows ((lines (list str)) (hdr str) (in-tbl bool) (acc i64)) -> i64
+  (if (null lines)
+    acc
+    (let ((ln (s/trim (car lines))))
+      (cond
+        ((not in-tbl)
+         (count-lean-dom-rows (cdr lines) hdr (fx>= (s/index-of ln hdr) 0) acc))
+        ((s/ends-with ln "]")
+         (if (fx>= (s/index-of ln "domId :=") 0) (fx+ acc 1) acc))
+        ((fx>= (s/index-of ln "domId :=") 0) (count-lean-dom-rows (cdr lines) hdr t (fx+ acc 1)))
+        (t (count-lean-dom-rows (cdr lines) hdr t acc))))))
+
 ;; Emit policy header via `tools/os_capstone_pack.aln` and check 1-to-1 parity with `OsCapstoneBridge.lean`.
 (def- check-manifest-and-obj-parity ((runner str) (src-dir str)) -> bool (!io !fs !exec !try)
   (sh/with-temp-dir "os-cap-pol"
@@ -422,21 +468,38 @@
         (if (not (fx= rc 0))
           (progn (print-err (cat "[FAIL] os_capstone_pack --emit-policy-header: " (at res 1) (at res 2))) nil)
           (let* ((pol (sh/read-file-or hdr ""))
+                 (pol-lines (s/split-lines pol))
                  (kh (sh/read-file-or "examples/alien_os/unified_x64/kernel.h" ""))
                  (kch (sh/read-file-or "examples/alien_os/unified_x64/kcapstone.h" ""))
                  (kc (sh/read-file-or "examples/alien_os/unified_x64/kcapstone.c" ""))
+                 (knb (sh/read-file-or "examples/alien_os/unified_x64/knetbroker.c" ""))
                  (lean (sh/read-file-or (sh/path-join src-dir "OsCapstoneBridge.lean") ""))
+                 (lean-lines (s/split-lines lean))
                  (kc-ok (and (fx>= (s/index-of kc "if (capmask & (1u << CAP_GPU))") 0)
                              (fx>= (s/index-of kc "if (capmask & (1u << CAP_INP))") 0)
                              (fx>= (s/index-of kc "CAP_POLICY_C5_SUMMARY[ci].has_netbroker_neg") 0)))
+                 (knb-ok (and (fx>= (s/index-of knb "CAP_NET_GRANTS[i]") 0)
+                              (fx< (s/index-of knb "g_net_grants") 0)))
+                 (svc-n (count-c-table-rows pol-lines "CAP_SVC_TABLE[]" nil 0))
+                 (c5-n (count-c-table-rows pol-lines "CAP_POLICY_C5_SUMMARY[]" nil 0))
+                 (ng-n (count-c-table-rows pol-lines "CAP_NET_GRANTS[]" nil 0))
+                 (ng-ln (find-line-after pol-lines "CAP_NET_GRANTS[]" "{ 1u, 6u, 170524673u, 4242u, 1u, 2u, 16u, 32u, 1u," nil))
+                 (lean-pri-n (count-lean-dom-rows lean-lines "def capstonePrimaryPolicy" nil 0))
+                 (lean-neg-n (count-lean-dom-rows lean-lines "def capstoneNegProbePolicy" nil 0))
+                 (lean-n (fx+ lean-pri-n lean-neg-n))
                  (obj-err (check-obj-id-parity kh kch lean))
-                 (dom-err (check-all-dom-policies (list 3 6 14 40 46 13)
-                                                  (s/split-lines pol) pol (s/split-lines lean))))
+                 (dom-err (check-all-dom-policies (list 3 6 14 40 46 13) pol-lines pol lean-lines)))
             (cond
               ((not kc-ok) (progn (print-err "[FAIL] C5 kcapstone.c does not drive GPU/INP/NetBroker from policy tables") nil))
+              ((not knb-ok) (progn (print-err "[FAIL] C5 knetbroker.c must consume CAP_NET_GRANTS (no hand-coded g_net_grants)") nil))
+              ((not (fx= svc-n 7)) (progn (print-err (cat "[FAIL] C5 CAP_SVC_TABLE row count != 7: " (str svc-n))) nil))
+              ((not (fx= c5-n 6)) (progn (print-err (cat "[FAIL] C5 CAP_POLICY_C5_SUMMARY row count != 6: " (str c5-n))) nil))
+              ((not (fx= ng-n 1)) (progn (print-err (cat "[FAIL] C5 CAP_NET_GRANTS row count != 1: " (str ng-n))) nil))
+              ((equal ng-ln "") (progn (print-err "[FAIL] C5 CAP_NET_GRANTS[0] row mismatch (dom=6, 10.42.0.1:4242, max_conns=1, sinks=16)") nil))
+              ((not (fx= lean-n 6)) (progn (print-err (cat "[FAIL] C5 Lean capstoneNegProbePolicy row count != 6: " (str lean-n))) nil))
               ((not (equal obj-err "")) (progn (print-err (cat "[FAIL] C5 OBJ parity: " obj-err)) nil))
               ((not (equal dom-err "")) (progn (print-err (cat "[FAIL] C5 policy parity: " dom-err)) nil))
-              (t (progn (print "[PASS] C5 manifest, kcapstone.c & kernel.h/kcapstone.h OBJ_* 1-to-1 parity (6 domains incl. GPU/INP/NetBroker/grants + 13 OBJ_* constants + OBJ_DOM)") t)))))))))
+              (t (progn (print "[PASS] C5 manifest, kcapstone.c, knetbroker.c & kernel.h/kcapstone.h OBJ_* 1-to-1 parity (6 domains + 1 net grant + 14 OBJ_* constants + OBJ_DOM)") t)))))))))
 
 ;; Run `bench/verify/run_verify.aln --scan-lean-file` on `OsCapstoneBridge.lean`.
 (def- run-canonical-scan ((runner str) (src-dir str)) -> bool (!io !fs !exec !try)
@@ -559,17 +622,17 @@
        (let ((st (audit-capstone-static src-dir)))
          (cond
            ((not (at st 0)) (progn (print-err (cat "[FAIL] static-audit: " (at st 3))) 1))
-           ((not (fx= (len (at st 1)) 34))
-            (progn (print-err (cat "[FAIL] expected 34 public theorems, got " (str (len (at st 1))))) 1))
-           ((not (fx= (fx+ (len (at st 1)) (at st 2)) 44))
-            (progn (print-err (cat "[FAIL] expected 44 total theorems, got "
+           ((not (fx= (len (at st 1)) 44))
+            (progn (print-err (cat "[FAIL] expected 44 public theorems, got " (str (len (at st 1))))) 1))
+           ((not (fx= (fx+ (len (at st 1)) (at st 2)) 54))
+            (progn (print-err (cat "[FAIL] expected 54 total theorems, got "
                                    (str (fx+ (len (at st 1)) (at st 2))))) 1))
            ((not (equal (missing-required-theorem (required-headline-theorems) (at st 1)) ""))
             (progn (print-err (cat "[FAIL] missing required theorem: "
                                    (missing-required-theorem (required-headline-theorems) (at st 1)))) 1))
            (t
             (let ((lean (sh/which "lean")))
-              (print (cat "[PASS] static-audit OsCapstoneBridge.lean (34 public, 10 private, 44 total, 0 forbidden)"))
+              (print (cat "[PASS] static-audit OsCapstoneBridge.lean (44 public, 10 private, 54 total, 0 forbidden)"))
               (if (null lean)
                 (if require-lean
                   (progn (print-err "[FAIL] lean not found (--require-lean)") 1)
