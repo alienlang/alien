@@ -216,71 +216,76 @@ private fun xavA64SysregWritableP(enc: Long): Boolean {
     }
 }
 
-// Validate operand shape, bounds, sysreg allowlist, read/write direction, and x28 exclusion for a D4a AArch64 op.
-fun xavA64ChkD4aOp(ins: List<Any?>, fnName: String, idx: Long): String {
-    val op = ins.first
-    val n = xavListLen(ins)
-    when (op) {
-        "mrs-sysreg" -> {
-            when {
-                !(n == 3L &&
-                    xavA64Gpr30P(xavI1(ins)) != null &&
-                    xavA64FxP(xavI2(ins)) != null &&
-                    xavI2(ins) >= 0L &&
-                    xavI2(ins) <= 65535L) -> {
-                    return fnName + "@" + idx.toString() + ": invalid mrs-sysreg operands"
+// Validate operand shape, bounds, sysreg allowlist, read/write direction, and x28 exclusion for a D4a AArch64 op;
+// reject every D4a privileged/system opcode unconditionally under `--strict-unpriv` (reachable or dead blocks alike).
+fun xavA64ChkD4aOp(ins: List<Any?>, fnName: String, idx: Long, strictP: Boolean): String {
+    if (strictP) {
+        return fnName + "@" + idx.toString() + ": forbidden privileged/system instruction under --strict-unpriv: " + ins.first.toString()
+    } else {
+        val op = ins.first
+        val n = xavListLen(ins)
+        when (op) {
+            "mrs-sysreg" -> {
+                when {
+                    !(n == 3L &&
+                        xavA64Gpr30P(xavI1(ins)) != null &&
+                        xavA64FxP(xavI2(ins)) != null &&
+                        xavI2(ins) >= 0L &&
+                        xavI2(ins) <= 65535L) -> {
+                        return fnName + "@" + idx.toString() + ": invalid mrs-sysreg operands"
+                    }
+                    !xavA64SysregReadableP(xavI2(ins)) -> {
+                        return fnName + "@" + idx.toString() + ": disallowed mrs-sysreg encoding: " + xavI2(ins).toString()
+                    }
+                    else -> {
+                        return ""
+                    }
                 }
-                !xavA64SysregReadableP(xavI2(ins)) -> {
-                    return fnName + "@" + idx.toString() + ": disallowed mrs-sysreg encoding: " + xavI2(ins).toString()
+            }
+            "msr-sysreg" -> {
+                when {
+                    !(n == 3L &&
+                        xavA64Reg31P(xavI1(ins)) != null &&
+                        xavA64FxP(xavI2(ins)) != null &&
+                        xavI2(ins) >= 0L &&
+                        xavI2(ins) <= 65535L) -> {
+                        return fnName + "@" + idx.toString() + ": invalid msr-sysreg operands"
+                    }
+                    xavI1(ins) == 28L -> {
+                        return fnName + "@" + idx.toString() + ": forbidden msr-sysreg from x28"
+                    }
+                    !xavA64SysregWritableP(xavI2(ins)) -> {
+                        return fnName + "@" + idx.toString() + ": disallowed msr-sysreg encoding: " + xavI2(ins).toString()
+                    }
+                    else -> {
+                        return ""
+                    }
                 }
-                else -> {
+            }
+            "hvc", "smc" -> {
+                if (n == 2L && xavA64FxP(xavI1(ins)) != null && xavI1(ins) >= 0L && xavI1(ins) <= 65535L) {
                     return ""
+                } else {
+                    return fnName + "@" + idx.toString() + ": invalid " + op.toString() + " immediate"
                 }
             }
-        }
-        "msr-sysreg" -> {
-            when {
-                !(n == 3L &&
-                    xavA64Reg31P(xavI1(ins)) != null &&
-                    xavA64FxP(xavI2(ins)) != null &&
-                    xavI2(ins) >= 0L &&
-                    xavI2(ins) <= 65535L) -> {
-                    return fnName + "@" + idx.toString() + ": invalid msr-sysreg operands"
-                }
-                xavI1(ins) == 28L -> {
-                    return fnName + "@" + idx.toString() + ": forbidden msr-sysreg from x28"
-                }
-                !xavA64SysregWritableP(xavI2(ins)) -> {
-                    return fnName + "@" + idx.toString() + ": disallowed msr-sysreg encoding: " + xavI2(ins).toString()
-                }
-                else -> {
+            "wfi" -> {
+                if (n == 1L) {
                     return ""
+                } else {
+                    return fnName + "@" + idx.toString() + ": unexpected operand on wfi"
                 }
             }
-        }
-        "hvc", "smc" -> {
-            if (n == 2L && xavA64FxP(xavI1(ins)) != null && xavI1(ins) >= 0L && xavI1(ins) <= 65535L) {
-                return ""
-            } else {
-                return fnName + "@" + idx.toString() + ": invalid " + op.toString() + " immediate"
+            "dc-cvac", "dc-civac", "dc-ivac", "ic-ivau" -> {
+                if (n == 2L && xavA64Gpr30P(xavI1(ins)) != null) {
+                    return ""
+                } else {
+                    return fnName + "@" + idx.toString() + ": invalid " + op.toString() + " register operand"
+                }
             }
-        }
-        "wfi" -> {
-            if (n == 1L) {
-                return ""
-            } else {
-                return fnName + "@" + idx.toString() + ": unexpected operand on wfi"
+            else -> {
+                return fnName + "@" + idx.toString() + ": unknown D4a privileged opcode: " + op.toString()
             }
-        }
-        "dc-cvac", "dc-civac", "dc-ivac", "ic-ivau" -> {
-            if (n == 2L && xavA64Gpr30P(xavI1(ins)) != null) {
-                return ""
-            } else {
-                return fnName + "@" + idx.toString() + ": invalid " + op.toString() + " register operand"
-            }
-        }
-        else -> {
-            return fnName + "@" + idx.toString() + ": unknown D4a privileged opcode: " + op.toString()
         }
     }
 }

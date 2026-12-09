@@ -3671,7 +3671,12 @@ private func xaAirOptKdStepInst(_ ins: Any?, _ valtbl: Any?, _ st: Any?) -> Any?
             opstr == "l.gt" ||
             opstr == "l.ge" ||
             opstr == "l.eq" ||
-            opstr == "l.ne")) {
+            opstr == "l.ne") &&
+        ({
+            let t0 = String(xaAirVOpType(nth(0, args), valtbl))
+            let t1 = String(xaAirVOpType(nth(1, args), valtbl))
+            return ((t0 == "i64" || t0 == "val") && (t1 == "i64" || t1 == "val"))
+        }())) {
         let a0 = nth(0, args)
         let a1 = nth(1, args)
         let ra = xaAirOptKdOpnd(a0, locRng)
@@ -4619,8 +4624,11 @@ private func xaAirOptLhCountInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ cntM
     } else {
         let ins = insts[i]
         let op = String(xaAirInstOp(ins))
+        let dsts = xaAirInstDsts(ins)
         let args = xaAirInstArgs(ins)
         if (xaAirOptLhOpOkP(op) != nil &&
+            pairp(dsts) &&
+            String(xaAirVDstType(dsts.0)) == "i64" &&
             pairp(args) &&
             pairp(args.1) &&
             !(op == "l.add" && nth(1, args) == ["imm-i", 0]) &&
@@ -4698,8 +4706,11 @@ private func xaAirOptLhRwInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ km: Any
     } else {
         let ins = insts[i]
         let op = String(xaAirInstOp(ins))
+        let dsts = xaAirInstDsts(ins)
         let args = xaAirInstArgs(ins)
         let hit = (xaAirOptLhOpOkP(op) != nil &&
+            pairp(dsts) &&
+            String(xaAirVDstType(dsts.0)) == "i64" &&
             pairp(args) &&
             pairp(args.1) &&
             !(op == "l.add" && nth(1, args) == ["imm-i", 0]) &&

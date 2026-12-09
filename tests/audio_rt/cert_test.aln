@@ -99,18 +99,26 @@
          (not (equal (cert/cert-render (cat m "\n") nil) r0))
          (equal (cert/cert-theorem-names r1) (list "one_eq" "two_le" "k_layout_ok")))))
 
-;; Group 5: the fixed paths, the checked-in kernel list (no certified kernel yet) and the required theorems.
+;; True when every section in `secs` has zero source-rule violations.
+(def- sections-clean-p ((secs (list str))) -> bool
+  (or (null secs) (and (null (cert/cert-source-violations (car secs))) (sections-clean-p (cdr secs)))))
+
+;; Group 5: the fixed paths, the four checked-in Wave 1 kernel sections, and the required theorems.
 (def- t-paths () -> bool
-  (and (equal (cert/cert-model-path) "bench/verify/audio_rt/AdspModel.lean.in")
-       (equal (cert/cert-file-path) "bench/verify/audio_rt/AdspCertificates.lean")
-       (equal (cert/cert-contract-path) "bench/verify/audio_rt/AdspContract.txt")
-       (null (cert/cert-kernel-sections))
-       (equal (cert/cert-namespace) "AdspCertificates")
-       (not (null (member "split_invariant" (cert/cert-required-theorems))))
-       (not (null (member "runSeg_eq_runCall" (cert/cert-required-theorems))))
-       (equal (len (cert/cert-missing-required (clean-model))) (len (cert/cert-required-theorems)))
-       (equal (cert/cert-missing-required (cat "theorem exact_eval_eq_word_eval : True := trivial\n" (clean-model)))
-              (cdr (cert/cert-required-theorems)))))
+  (let* ((secs (cert/cert-kernel-sections))
+         (rall (cert/cert-render (clean-model) secs)))
+    (and (equal (cert/cert-model-path) "bench/verify/audio_rt/AdspModel.lean.in")
+         (equal (cert/cert-file-path) "bench/verify/audio_rt/AdspCertificates.lean")
+         (equal (cert/cert-contract-path) "bench/verify/audio_rt/AdspContract.txt")
+         (fx= (len secs) 4)
+         (sections-clean-p secs)
+         (null (cert/cert-missing-kernel-required rall))
+         (equal (cert/cert-namespace) "AdspCertificates")
+         (not (null (member "split_invariant" (cert/cert-required-theorems))))
+         (not (null (member "runSeg_eq_runCall" (cert/cert-required-theorems))))
+         (equal (len (cert/cert-missing-required (clean-model))) (len (cert/cert-required-theorems)))
+         (equal (cert/cert-missing-required (cat "theorem exact_eval_eq_word_eval : True := trivial\n" (clean-model)))
+                (cdr (cert/cert-required-theorems))))))
 
 ;; A model with a definition and theorems whose statements span lines.
 (def- spec-model () -> str

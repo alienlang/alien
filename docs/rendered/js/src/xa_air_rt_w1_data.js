@@ -960,7 +960,16 @@ function xaAirRtW1dData() {
                             hmacConsts,
                             cons(
                               crc32cS8,
-                              cons(mask8Idx, xaAppendFast(strs, xaAppendFast(xaAirRtW1dHtmlData(), xaAirRtW1dAeadData())))
+                              cons(
+                                mask8Idx,
+                                xaAppendFast(
+                                  strs,
+                                  xaAppendFast(
+                                    xaAirRtW1dHtmlData(),
+                                    xaAppendFast(xaAirRtW1dAeadData(), xaAppendFast(xaAirRtW1dBlake2bData(), xaAirRtW1dSha1Data()))
+                                  )
+                                )
+                              )
                             )
                           )
                         )
@@ -9937,6 +9946,8 @@ function xaAirRtW1dRoutines() {
   const __th_12 = xaAppendFast(xaAirRtW1dRng(), __th_11);
   const __th_13 = xaAppendFast(xaAirRtW1dCryptoRoutines(), __th_12);
   const __th_14 = xaAppendFast(xaAirRtW1dPolyRoutines(), __th_13);
-  return xaAppendFast(xaAirRtW1dAeadRoutines(), __th_14);
+  const __th_15 = xaAppendFast(xaAirRtW1dAeadRoutines(), __th_14);
+  const __th_16 = xaAppendFast(xaAirRtW1dBlake2bRoutines(), __th_15);
+  return xaAppendFast(xaAirRtW1dSha1Routines(), __th_16);
 }
 

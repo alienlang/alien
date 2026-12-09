@@ -16,10 +16,7 @@
   (import os_fs_wire)
 
   (def- push-u8 ((sb !strbuf) (v i64)) -> !strbuf (strbuf-push-byte! sb (fxand v 255)))
-
-
-  (def- fill-bytes ((b i64) (n i64)) -> str
-    (s/repeat (strbuf-to-str (push-u8 (strbuf-new 1) b)) n))
+  (def- fill-bytes ((b i64) (n i64)) -> str (s/repeat (strbuf-to-str (push-u8 (strbuf-new 1) b)) n))
 
   (def- ranges-overlap-p ((a0 i64) (a1 i64) (b0 i64) (b1 i64)) -> bool
     (and (fx< a0 b1) (fx< b0 a1)))
@@ -264,16 +261,18 @@
             (res/Err "ERR_IO: range-pending-erase out of range")
             (let* ((b0 (fx/ off eb)) (b1 (if (fx= nbytes 0) b0 (fx/ (fx- (fx+ off nbytes) 1) eb))))
               (res/Ok (any-blk-pending-erase (simmedia-pending-erase sm) b0 b1))))))
-      ;; open-ro (HAL D2(j): acquire exclusive read-only media (token . epoch))
+      ;; open-ro (HAL D2(j): acquire exclusive RO media (token . epoch), freezing any unconfirmed writes as torn)
       (lambda ((st any)) -> (pair any (res/Result (pair i64 i64) str))
-        (let* ((sm st)
-               (tok (fx+ (simmedia-ro-token sm) 1))
-               (ep1 (fx+ (simmedia-epoch sm) 1))
-               (rdig (sim-evidence-sig sm))
-               (sm1 (make-simmedia (simmedia-bytes sm) (simmedia-programmed sm) (simmedia-maybe-torn sm)
-                                   (simmedia-torn-faults sm) (simmedia-pending-erase sm) (simmedia-ecc-ranges sm)
-                                   (simmedia-fault-op sm) (simmedia-fault-after sm) (simmedia-op-count sm)
-                                   (simmedia-erase-count sm) (simmedia-prog-bytes sm) tok nil ep1 rdig)))
+        (let* ((sm st) (tok (fx+ (simmedia-ro-token sm) 1)) (ep1 (fx+ (simmedia-epoch sm) 1))
+               (tf1 (append (simmedia-maybe-torn sm) (simmedia-torn-faults sm)))
+               (sm0 (make-simmedia (simmedia-bytes sm) (simmedia-programmed sm) nil tf1 (simmedia-pending-erase sm)
+                                   (simmedia-ecc-ranges sm) (simmedia-fault-op sm) (simmedia-fault-after sm)
+                                   (simmedia-op-count sm) (simmedia-erase-count sm) (simmedia-prog-bytes sm)
+                                   tok nil ep1 ""))
+               (sm1 (make-simmedia (simmedia-bytes sm0) (simmedia-programmed sm0) nil tf1 (simmedia-pending-erase sm0)
+                                   (simmedia-ecc-ranges sm0) (simmedia-fault-op sm0) (simmedia-fault-after sm0)
+                                   (simmedia-op-count sm0) (simmedia-erase-count sm0) (simmedia-prog-bytes sm0)
+                                   tok nil ep1 (sim-evidence-sig sm0))))
           (cons sm1 (res/Ok (cons tok ep1)))))
       ;; promote-rw (HAL D2(j): verify erase-evidence, token, epoch, unchanged scan+media evidence & exact block 0..3 witness!)
       (lambda ((st any) (tok i64) (epoch i64) (witness str)) -> (pair any (res/Result bool str))
@@ -337,7 +336,6 @@
 
   (def os-fs-make-nor-backend ((eb i64) (pu i64) (usable i64) (ev-ok bool)) -> FsBackend
     (make-sim-backend "sim-nor" eb pu usable t ev-ok))
-
 
   (def- sb-geometry-valid-p ((sb Superblock) (be FsBackend)) -> bool
     (let* ((eb (fsbackend-erase-block-size be))
@@ -630,22 +628,17 @@
             (t (any-nonactive-ram-torn be st sb (fx+ blk 1) eb le)))))))
 
   (def- check-nor-dirty-tail ((be FsBackend) (st any) (sb Superblock)) -> bool
-    (let* ((eb (fsbackend-erase-block-size be))
-           (ls (superblock-log-start sb))
-           (le (fx+ ls (superblock-ring-cap sb)))
-           (rh (superblock-ring-head sb))
-           (rt (superblock-ring-tail sb))
-           (full-ring (and (fx> (superblock-durable-seq sb) 0) (fx= rh rt)))
-           (rem-blk (fx- eb (fxmod rt eb))))
+    (let* ((eb (fsbackend-erase-block-size be)) (ls (superblock-log-start sb)) (le (fx+ ls (superblock-ring-cap sb)))
+           (rh (superblock-ring-head sb)) (rt (superblock-ring-tail sb)) (dseq (superblock-durable-seq sb))
+           (full-ring (and (fx> dseq 0) (fx= rh rt)))
+           (rem0 (fx- eb (fxmod rt eb)))
+           (rem-blk (if (and (fx> dseq 0) (fx> rh rt) (fx< (fx- rh rt) rem0)) (fx- rh rt) rem0)))
       (cond
         (full-ring nil)
         ((fsbackend-nor-mode be)
          (let ((rb ((fsbackend-is-range-blank be) st rt rem-blk)))
-           (or (res/err-p rb) (not (res/ok-val rb))
-               (any-nonactive-nor-dirty be st sb (fx/ ls eb) eb le))))
-        (t
-         (or (range-torn-or-pending-p be st rt rem-blk)
-             (any-nonactive-ram-torn be st sb (fx/ ls eb) eb le))))))
+           (or (res/err-p rb) (not (res/ok-val rb)) (any-nonactive-nor-dirty be st sb (fx/ ls eb) eb le))))
+        (t (or (range-torn-or-pending-p be st rt rem-blk) (any-nonactive-ram-torn be st sb (fx/ ls eb) eb le))))))
 
   (def- tighten-floor ((flrs (map i64 PolicyFloor)) (om ObjectMeta)) -> (map i64 PolicyFloor)
     (let ((oid (objectmeta-obj-id om)))
@@ -960,20 +953,25 @@
 
   (def- check-commit-ops-local ((ops (list CommitOp)) (fcs (map str FenceEntry)) (noid i64)
                                 (tier i64) (dels (map i64 bool))) -> (res/Result (map i64 bool) str)
-    (if (null ops) (res/Ok dels)
+    (if (null ops)
+      (res/Ok dels)
       (let ((op (car ops)))
-        (if (fx= (commitop-op-tag op) 1)
-          (let ((om (commitop-meta op)))
-            (cond
-              ((null om) (res/Err "ERR_CORRUPT: PUT op missing ObjectMeta"))
-              ((not (os-fs-obj-meta-t1-ok om tier))
-               (res/Err "ERR_CORRUPT: 2:COMMIT PUT ObjectMeta exceeds tier limits"))
-              ((has fcs (os-fs-fence-key 1 (objectmeta-obj-id om)))
-               (res/Err "ERR_CORRUPT: 2:COMMIT PUT targets ERASE_OBJ-fenced object"))
-              ((fx>= (objectmeta-obj-id om) noid)
-               (res/Err "ERR_CORRUPT: 2:COMMIT next_obj_id does not exceed allocated object IDs"))
-              (t (check-commit-ops-local (cdr ops) fcs noid tier dels))))
-          (check-commit-ops-local (cdr ops) fcs noid tier (put dels (commitop-del-obj-id op) t))))))
+        (cond
+          ((fx= (commitop-op-tag op) 1)
+           (let ((om (commitop-meta op)))
+             (cond
+               ((null om) (res/Err "ERR_CORRUPT: PUT op missing ObjectMeta"))
+               ((not (os-fs-obj-meta-t1-ok om tier))
+                (res/Err "ERR_CORRUPT: 2:COMMIT PUT ObjectMeta exceeds tier limits"))
+               ((has fcs (os-fs-fence-key 1 (objectmeta-obj-id om)))
+                (res/Err "ERR_CORRUPT: 2:COMMIT PUT targets ERASE_OBJ-fenced object"))
+               ((fx>= (objectmeta-obj-id om) noid)
+                (res/Err "ERR_CORRUPT: 2:COMMIT next_obj_id does not exceed allocated object IDs"))
+               (t (check-commit-ops-local (cdr ops) fcs noid tier dels)))))
+          ((fx>= (commitop-del-obj-id op) noid)
+           (res/Err "ERR_CORRUPT: 2:COMMIT DEL target_id >= next_obj_id"))
+          (t
+           (check-commit-ops-local (cdr ops) fcs noid tier (put dels (commitop-del-obj-id op) t)))))))
 
   (def- fences-in-del-set-p ((fs (list FenceEntry)) (dels (map i64 bool))) -> bool
     (cond ((null fs) t)
@@ -1017,6 +1015,7 @@
           (let* ((cp (res/ok-val rc))
                  (vlc (validate-commit-local sid cp tier)))
             (cond
+              ((spacestate-op-revoked sp) (res/Err "ERR_CORRUPT: 2:COMMIT on revoked Space"))
               ((res/err-p vlc) (res/Err (res/err-err vlc)))
               ((not (fx= (commitpayload-space-gen cp) (fx+ (spacestate-space-gen sp) 1)))
                (res/Err "ERR_CORRUPT: 2:COMMIT space_gen non-contiguous"))
@@ -1153,7 +1152,7 @@
                     (fcs1 (put (spacestate-fences sp) (os-fs-fence-key fk (fenceentry-target-id fe)) fe))
                     (exp-root (os-fs-space-root-cid sid sg pr (os-fs-entries-root (spacestate-entries sp))
                                                     (os-fs-fences-root fcs1))))
-               (if (or (not (fx= fk 2)) (not (fx= sg (fx+ (spacestate-space-gen sp) 1)))
+               (if (or (spacestate-op-revoked sp) (not (fx= fk 2)) (not (fx= sg (fx+ (spacestate-space-gen sp) 1)))
                        (not (equal pr (spacestate-root-cid sp))) (not (equal rc exp-root))
                        (not (fx= (fenceentry-space-id fe) sid)) (not (fx= (fenceentry-target-id fe) sid))
                        (fx< (fenceentry-new-epoch fe) 2)
@@ -1210,6 +1209,7 @@
                  (sn-id (snapoppayload-snap-id sop))
                  (vsl (validate-snap-op-local sop)))
             (cond
+              ((spacestate-op-revoked sp) (res/Err "ERR_CORRUPT: 6:SNAP_OP on revoked Space"))
               ((res/err-p vsl) (res/Err (res/err-err vsl)))
               ((not (fx= soq (fx+ (spacestate-snap-op-seq sp) 1)))
                (res/Err "ERR_CORRUPT: non-contiguous 6:SNAP_OP snap_op_seq"))
@@ -1515,8 +1515,8 @@
                         (let* ((rec (car (res/ok-val rr))) (rt (logrecord-rec-type rec)) (sq (logrecord-seq rec)))
                           (cond
                             ((fx= rt 0) (stream-replay-seg be st (fx+ off rec-len) end max-pl ckpt-seq tier enc-mode prev-seq acc))
-                            ((and (fx> prev-seq 0) (not (fx= sq (fx+ prev-seq 1))))
-                             (res/Err "ERR_CORRUPT: non-contiguous AOSLOG1 seq"))
+                            ((and (fx= ckpt-seq 0) (fx= prev-seq 0) (not (fx= sq 1))) (res/Err "ERR_CORRUPT: uncompacted log must start at seq 1"))
+                            ((and (fx> prev-seq 0) (not (fx= sq (fx+ prev-seq 1)))) (res/Err "ERR_CORRUPT: non-contiguous AOSLOG1 seq"))
                             ((fx<= sq 0) (res/Err "ERR_CORRUPT: non-positive AOSLOG1 seq"))
                             (t
                              (let ((rn (replay-step-rec rec off be st ckpt-seq tier enc-mode acc)))

@@ -394,6 +394,8 @@ pub fn xa_be_a64_rt_fixed_arity_1(rt_name: Val) -> Val {
         4
     } else if al_truthy(&(xa_word_rt_arity3_p(rt_name))) {
         3
+    } else if al_truthy(&(xa_word_rt_arity5_p(rt_name))) {
+        5
     } else {
         match rt_name.len() {
             6 => {
@@ -3888,8 +3890,9 @@ pub fn xa_be_a64_mir_dump_ev_data(afn: Val, ir_list: Val, xcmdata: Val) -> Val {
     }
 }
 
-/// Text appended to one AArch64 dump entry for AIR function `afn` and its MIR `ir-list`: in a `-v2` dump the
-/// ` (ev 1 (csp-v1 ...) (tier2-v1 ...))` element combining W13-A's `csp-v1` with xa-be-a64-tier2-dump-ev; "" for `-v1`.
+/// Text appended to one AArch64 dump entry for AIR function `afn` and its MIR `ir-list`: the evidence element
+/// ` (ev 1 (air-fn ...) (tier2-v1 ...))` of xa-be-a64-mir-dump-ev-data, carried under today's `-v1` root too (W13-A adds
+/// `csp-v1` with the `-v2` root).
 pub fn xa_be_a64_mir_dump_ev(afn: Val, ir_list: Val) -> Val {
     xa_be_a64_mir_dump_ev_data(afn, ir_list, None)
 }

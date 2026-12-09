@@ -1142,6 +1142,7 @@ fun xaBeX64RcsCanStripFrameP(xs: Any?, seenPro: Any?): Any? {
                         op == 64L ||
                         op == 65L ||
                         op == 66L ||
+                        op == 238L ||
                         op == 67L ||
                         op == 80L ||
                         op == 84L ||

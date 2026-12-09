@@ -995,6 +995,7 @@ func xrtWave1LibJobsB() []XrtLibJobSpec {
 		pkgJob("lib-binfmt-test", []any{"binfmt"}),
 		pkgJob("lib-bpe-test", []any{"bpe"}),
 		pkgJob("lib-audio-test", []any{"audio"}),
+		pkgJob("lib-audio-rt-test", []any{"audio_rt"}),
 		pkgJob("lib-ot-test", []any{"ot"}),
 		pkgJob("lib-tsdb-test", []any{"tsdb"}),
 		pkgJob("lib-cp-test", []any{"cp"}),

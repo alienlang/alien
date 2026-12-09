@@ -19,8 +19,8 @@
 ;;;      OpenSSL interop, `crypto_safe_static_test.aln` (compile-time misuse rejection + GCM-SIV CT-taint audit),
 ;;;      plus any newly added tests/crypto/*_test.aln).
 ;;;   4. The dudect timing harness positive control (DUDECT_SANITY_OK); CT rows are printed, not gated.
-;;;   5. All 6 OpenSSL 3.5+ differential drivers (`diff_openssl_fuzz.py`, `diff_pqc_openssl.py`,
-;;;      `diff_mldsa_openssl.py`, `diff_webauth_jwks_openssl.py`, the RFC 8452
+;;;   5. All 7 OpenSSL 3.5+ differential drivers (`diff_aes_gcm_any_iv_openssl.py`, `diff_openssl_fuzz.py`,
+;;;      `diff_pqc_openssl.py`, `diff_mldsa_openssl.py`, `diff_webauth_jwks_openssl.py`, the RFC 8452
 ;;;      AES-256-GCM-SIV oracle `diff_gcm_siv_openssl.py`, and the RFC 9180 HPKE / X-Wing reference oracle
 ;;;      `diff_hpke_xwing.py`) under python3; fails
 ;;;      closed if any required driver is missing, [SKIP] without python3.
@@ -77,16 +77,16 @@
         "bench/verify/crypto/TlsQuicKeyScheduleExtracted.lean"
         "bench/verify/crypto/TlsQuicKeyScheduleExtractedProof.lean"))
 
-;; All 6 required OpenSSL differential drivers under tests/crypto/.
+;; All 7 required OpenSSL differential drivers under tests/crypto/.
 (def- required-fuzzers () -> (list str)
-  (list "diff_gcm_siv_openssl.py" "diff_hpke_xwing.py" "diff_mldsa_openssl.py" "diff_openssl_fuzz.py"
-        "diff_pqc_openssl.py" "diff_webauth_jwks_openssl.py"))
+  (list "diff_aes_gcm_any_iv_openssl.py" "diff_gcm_siv_openssl.py" "diff_hpke_xwing.py" "diff_mldsa_openssl.py"
+        "diff_openssl_fuzz.py" "diff_pqc_openssl.py" "diff_webauth_jwks_openssl.py"))
 
 ;; Suites already run by `tests/run_pkg_test.aln crypto` or step 6, excluded from the step 3 sweep.
 (def- covered-suites () -> (list str)
   (list "scalar25519_test.aln" "pqc_mlkem_test.aln" "pqc_mldsa_test.aln" "pqc_slhdsa_hpke_test.aln"
         "webauth_jwks_test.aln" "wycheproof_acvp_test.aln" "wycheproof_corpus_test.aln" "acvp_pqc_kat_test.aln"
-        "sha256_hw_parity_test.aln" "sha512_hw_parity_test.aln" "pqc_simd_parity_test.aln" "ct_taint_test.aln"
+        "sha256_hw_parity_test.aln" "sha512_hw_parity_test.aln" "blake2b_test.aln" "sha1_test.aln" "pqc_simd_parity_test.aln" "ct_taint_test.aln"
         "ct_leaf_audit_test.aln" "p256_fast_test.aln" "crypto_safe_test.aln"))
 
 ;; Adds a skip line to the gate unless already recorded.
@@ -357,6 +357,7 @@
     ((equal name "diff_mldsa_openssl.py") "ML-DSA-87: 63 OpenSSL")
     ((equal name "diff_webauth_jwks_openssl.py") "ALL_WEBAUTH_JWKS_OPENSSL_DIFF_OK")
     ((equal name "diff_hpke_xwing.py") "ALL_HPKE_XWING_DIFF_OK")
+    ((equal name "diff_aes_gcm_any_iv_openssl.py") "ALL_AES_GCM_ANY_IV_OPENSSL_DIFF_OK")
     ((equal name "diff_gcm_siv_openssl.py") "ALL_GCM_SIV_OPENSSL_DIFF_OK")
     (t "")))
 

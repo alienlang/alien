@@ -683,6 +683,7 @@ func xavGenFpxOps(acc []any) []any {
 	__th_13 := xavGenCross(226, []any{r, r, []any{0}}, __th_12)
 	__th_14 := xavGenCross(235, []any{[]any{0, 3, 7, 8, 11, 15}}, __th_13)
 	__th_15 := xavGenCross(236, []any{[]any{0, 3, 7, 8, 11, 15}}, __th_14)
+	__th_16 := xavGenCross(238, []any{[]any{0, 3, 6, 7, 8, 11, 15}}, __th_15)
 	return append(
 		[]any{
 			[]any{227},
@@ -695,7 +696,7 @@ func xavGenFpxOps(acc []any) []any {
 			[]any{234},
 			[]any{237},
 		},
-		__th_15,
+		__th_16,
 	)
 }
 
@@ -778,6 +779,8 @@ func xavBuildEncCodeIr() []any {
 		65(11),
 		66(7),
 		66(15),
+		238(6),
+		238(11),
 	)
 	a_35 := xavPushInsts(a_34, 68(), 75())
 	a_36 := xavGenRrOps([]any{69, 78, 139, 189}, rrPairs, a_35)

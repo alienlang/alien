@@ -248,6 +248,25 @@
   (def- list->vec ((xs (list any))) -> (vec any)
     (fill-vec-from-list xs (vec-make (len xs) nil) 0))
 
+  (def- str-map-keys-ok-p ((ks (list any)) (m any)) -> bool
+    (cond
+      ((null ks) t)
+      ((or (not (stringp (car ks))) (not (stringp (get m (car ks))))) nil)
+      (t (str-map-keys-ok-p (cdr ks) m))))
+
+  (def- str-map-p ((x any)) -> bool
+    (and (mapp x) (str-map-keys-ok-p (map-keys x) x)))
+
+  (def- obj-meta-fields-ok-p ((xs (list any))) -> bool
+    (and (fixnump (nth 0 xs)) (stringp (nth 1 xs)) (fixnump (nth 2 xs)) (fixnump (nth 3 xs))
+         (fixnump (nth 4 xs)) (fixnump (nth 5 xs)) (fixnump (nth 6 xs)) (fixnump (nth 7 xs))
+         (fixnump (nth 8 xs)) (fixnump (nth 9 xs)) (fixnump (nth 10 xs)) (fixnump (nth 11 xs))
+         (fixnump (nth 12 xs)) (stringp (nth 13 xs)) (str-list-p (nth 14 xs)) (str-map-p (nth 15 xs))))
+
+  (def- dom-state-fields-ok-p ((xs (list any))) -> bool
+    (and (fixnump (nth 0 xs)) (stringp (nth 1 xs)) (fixnump (nth 2 xs)) (boolp (nth 3 xs))
+         (fixnump (nth 4 xs)) (fixnump (nth 5 xs)) (fixnump (nth 6 xs)) (fixnump (nth 7 xs))))
+
   (def- dec-ok ((v any) (p i64)) -> (res/Result (pair any i64) str) (res/Ok (cons v p)))
 
   (def- dec-val-at ((s str) (pos i64) (n i64) (depth i64)) -> (res/Result (pair any i64) str)
@@ -282,24 +301,30 @@
             (let ((rs (dec-n-seq s p1 n 3 depth nil)))
               (if (res/err-p rs) (res/Err (res/err-err rs))
                 (let ((xs (car (res/ok-val rs))))
-                  (dec-ok (make-fssvcoutcome (nth 0 xs) (nth 1 xs) (nth 2 xs)) (cdr (res/ok-val rs)))))))
+                  (if (and (fixnump (nth 0 xs)) (stringp (nth 2 xs)))
+                    (dec-ok (make-fssvcoutcome (nth 0 xs) (nth 1 xs) (nth 2 xs)) (cdr (res/ok-val rs)))
+                    (res/Err "ERR_CORRUPT: invalid FsSvcOutcome field types"))))))
            ;; 'M' (77) -> ObjectMeta (16 fields)
            ((fx= tag 77)
             (let ((rs (dec-n-seq s p1 n 16 depth nil)))
               (if (res/err-p rs) (res/Err (res/err-err rs))
                 (let ((xs (car (res/ok-val rs))))
-                  (dec-ok (make-objectmeta (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs) (nth 5 xs)
-                                  (nth 6 xs) (nth 7 xs) (nth 8 xs) (nth 9 xs) (nth 10 xs) (nth 11 xs)
-                                  (nth 12 xs) (nth 13 xs) (nth 14 xs) (nth 15 xs))
-                                (cdr (res/ok-val rs)))))))
+                  (if (obj-meta-fields-ok-p xs)
+                    (dec-ok (make-objectmeta (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs) (nth 5 xs)
+                                    (nth 6 xs) (nth 7 xs) (nth 8 xs) (nth 9 xs) (nth 10 xs) (nth 11 xs)
+                                    (nth 12 xs) (nth 13 xs) (nth 14 xs) (nth 15 xs))
+                                  (cdr (res/ok-val rs)))
+                    (res/Err "ERR_CORRUPT: invalid ObjectMeta field types"))))))
            ;; 'D' (68) -> DomainState (8 fields)
            ((fx= tag 68)
             (let ((rs (dec-n-seq s p1 n 8 depth nil)))
               (if (res/err-p rs) (res/Err (res/err-err rs))
                 (let ((xs (car (res/ok-val rs))))
-                  (dec-ok (acc/make-domainstate (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs)
-                                  (nth 4 xs) (nth 5 xs) (nth 6 xs) (nth 7 xs))
-                                (cdr (res/ok-val rs)))))))
+                  (if (dom-state-fields-ok-p xs)
+                    (dec-ok (acc/make-domainstate (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs)
+                                    (nth 4 xs) (nth 5 xs) (nth 6 xs) (nth 7 xs))
+                                  (cdr (res/ok-val rs)))
+                    (res/Err "ERR_CORRUPT: invalid DomainState field types"))))))
            ;; 'L' (76) -> proper list, 'V' (86) -> vec, 'H' (72) -> map str str, 'P' (80) -> pair
            ((fx= tag 76)
             (let ((rc (dec-i64-until s p1 n 59)))
@@ -762,7 +787,7 @@
       (cond
         ((and (equal op "create") (fx= nargs 10) (fixnump (nth 0 args)) (fixnump (nth 1 args))
               (fixnump (nth 2 args)) (fixnump (nth 3 args)) (fixnump (nth 4 args)) (fixnump (nth 5 args))
-              (stringp (nth 6 args)) (str-list-p (nth 7 args)) (mapp (nth 8 args)) (stringp (nth 9 args)))
+              (stringp (nth 6 args)) (str-list-p (nth 7 args)) (str-map-p (nth 8 args)) (stringp (nth 9 args)))
          (let ((cslot (nth 0 args)) (sid (nth 1 args)))
            (cond
              ((not (os-fs-can-create-p st cslot did now-ms sid (nth 2 args) (nth 3 args) (nth 4 args)))
@@ -853,7 +878,7 @@
                    (cons (with-st ss (car (res/ok-val r))) (res/Ok (cdr (res/ok-val r)))))))))))
         ((and (equal op "update") (fx= nargs 9) (fixnump (nth 0 args)) (fixnump (nth 1 args)) (fixnump (nth 2 args))
               (fixnump (nth 3 args)) (fixnump (nth 4 args)) (fixnump (nth 5 args))
-              (str-list-p (nth 6 args)) (mapp (nth 7 args)) (or (null (nth 8 args)) (stringp (nth 8 args))))
+              (str-list-p (nth 6 args)) (str-map-p (nth 7 args)) (or (null (nth 8 args)) (stringp (nth 8 args))))
          (let ((cslot (nth 0 args)) (sid (nth 1 args)) (oid (nth 2 args)))
            (cond
              ((not (os-fs-can-update-p st cslot did now-ms sid oid (nth 3 args) (nth 4 args) (nth 5 args)))
@@ -1045,7 +1070,7 @@
               (not (stringp (vec-ref msg 0))) (not (stringp (vec-ref msg 1)))
               (not (stringp (vec-ref msg 2))) (not (pidp (vec-ref msg 3)))
               (not (stringp (vec-ref msg 4)))
-              (and (not (null (vec-ref msg 5))) (not (pairp (vec-ref msg 5)))))
+              (not (proper-list-p (vec-ref msg 5))))
         (svc-loop ss)
         (let* ((role (vec-ref msg 0)) (tok (vec-ref msg 1)) (op (vec-ref msg 2))
                (reply (vec-ref msg 3)) (req-id (vec-ref msg 4)) (args (vec-ref msg 5)))

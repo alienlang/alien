@@ -2165,8 +2165,100 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
                 al_sym("if"),
                 sexp(al_sym("!="), sexp(al_sym("call"), "rt_w2s_large_old_p", al_sym("sz")), int64_t{0}),
                 sexp(
-                  al_sym("let"),
-                  sexp(sexp(al_sym("sbm"), al_sym("i64"), sexp(al_sym("tc-load"), al_sym("sandbox")))),
+                  al_sym("let*"),
+                  sexp(
+                    sexp(al_sym("sbm"), al_sym("i64"), sexp(al_sym("tc-load"), al_sym("sandbox"))),
+                    sexp(
+                      al_sym("ac"),
+                      al_sym("i64"),
+                      sexp(
+                        al_sym("load"),
+                        al_sym("i64"),
+                        sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{122992})),
+                        int64_t{0}
+                      )
+                    ),
+                    sexp(al_sym("nsz0"), al_sym("i64"), sexp(al_sym("tc-load"), al_sym("nursery-size")))
+                  ),
+                  sexp(
+                    al_sym("if"),
+                    sexp(
+                      al_sym("and"),
+                      sexp(
+                        al_sym("!="),
+                        sexp(
+                          al_sym("load"),
+                          al_sym("i64"),
+                          sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{122888})),
+                          int64_t{0}
+                        ),
+                        int64_t{0}
+                      ),
+                      sexp(al_sym("!="), al_sym("ac"), int64_t{0}),
+                      sexp(al_sym("u<"), al_sym("nsz0"), al_sym("ac")),
+                      sexp(al_sym("u<="), al_sym("sz"), int64_t{131072}),
+                      sexp(al_sym("u<="), sexp(al_sym("shl"), al_sym("sz"), int64_t{1}), al_sym("ac")),
+                      sexp(
+                        al_sym("=="),
+                        sexp(
+                          al_sym("load"),
+                          al_sym("i64"),
+                          sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{122904})),
+                          int64_t{0}
+                        ),
+                        int64_t{0}
+                      ),
+                      sexp(
+                        al_sym("or"),
+                        sexp(al_sym("=="), al_sym("sbm"), int64_t{0}),
+                        sexp(al_sym("=="), al_sym("sbm"), int64_t{3})
+                      )
+                    ),
+                    sexp(
+                      al_sym("progn"),
+                      sexp(
+                        al_sym("store"),
+                        al_sym("i64"),
+                        sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{123000})),
+                        int64_t{0},
+                        al_sym("sz")
+                      ),
+                      sexp(al_sym("call-void"), "rt_gc_entry"),
+                      sexp(
+                        al_sym("store"),
+                        al_sym("i64"),
+                        sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{123000})),
+                        int64_t{0},
+                        int64_t{0}
+                      ),
+                      sexp(
+                        al_sym("let*"),
+                        sexp(
+                          sexp(al_sym("cg"), al_sym("i64"), sexp(al_sym("hp-get"))),
+                          sexp(al_sym("lg"), al_sym("i64"), sexp(al_sym("hl-get"))),
+                          sexp(al_sym("ng"), al_sym("i64"), sexp(al_sym("+"), al_sym("cg"), al_sym("sz")))
+                        ),
+                        sexp(
+                          al_sym("if"),
+                          sexp(
+                            al_sym("and"),
+                            sexp(al_sym("u>="), al_sym("ng"), al_sym("cg")),
+                            sexp(al_sym("u<="), al_sym("ng"), al_sym("lg")),
+                            sexp(
+                              al_sym("u<="),
+                              al_sym("sz"),
+                              sexp(al_sym("shr"), sexp(al_sym("tc-load"), al_sym("nursery-size")), int64_t{1})
+                            )
+                          ),
+                          sexp(
+                            al_sym("progn"),
+                            sexp(al_sym("hp-set"), al_sym("ng")),
+                            sexp(al_sym("ret"), al_sym("cg"))
+                          )
+                        )
+                      )
+                    )
+                  ),
                   sexp(
                     al_sym("if"),
                     sexp(al_sym("=="), al_sym("sbm"), int64_t{2}),

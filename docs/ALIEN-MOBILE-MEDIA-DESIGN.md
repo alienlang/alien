@@ -115,32 +115,60 @@ Non-goals: JPEG and GIF codec changes, lossy WebP encoding, AVIF and HEIC, GPU s
 
 ### 2.2 PNG decode
 
-| Workload | Alien (ms) | libpng (ms) |
-|---|---:|---:|
-| photo 1920x1080 RGB8 | 83.8 (82.5 to 88.3) | 42.0 (41.9 to 42.0) |
-| photo 1920x1080 RGB8 Adam7 | 114.8 (114.8 to 115.7) | 53.2 (52.7 to 57.3) |
-| photo 4032x3024 RGB8 | 556.7 (539.2 to 576.2) | 255.5 (255.2 to 256.2) |
-| gray 1920x1080 G8 | 40.0 (39.8 to 40.1) | 22.3 (22.3 to 22.3) |
-| sticker 1024x1024 RGBA8 | 39.7 (39.4 to 40.3) | 24.2 (24.1 to 24.3) |
-| ui 840x630 RGBA8 | 10.0 (10.0 to 11.0) | 7.12 (7.10 to 7.21) |
-| ui 840x630 RGB8 | 9.68 (9.42 to 12.4) | 6.10 (6.06 to 6.56) |
-| ui 840x630 palette8 | 7.25 (6.65 to 9.26) | 2.14 (2.14 to 2.17) |
+- **photo 1920x1080 RGB8:**
+  - **Alien (ms):** 83.8 (82.5 to 88.3)
+  - **libpng (ms):** 42.0 (41.9 to 42.0)
+- **photo 1920x1080 RGB8 Adam7:**
+  - **Alien (ms):** 114.8 (114.8 to 115.7)
+  - **libpng (ms):** 53.2 (52.7 to 57.3)
+- **photo 4032x3024 RGB8:**
+  - **Alien (ms):** 556.7 (539.2 to 576.2)
+  - **libpng (ms):** 255.5 (255.2 to 256.2)
+- **gray 1920x1080 G8:**
+  - **Alien (ms):** 40.0 (39.8 to 40.1)
+  - **libpng (ms):** 22.3 (22.3 to 22.3)
+- **sticker 1024x1024 RGBA8:**
+  - **Alien (ms):** 39.7 (39.4 to 40.3)
+  - **libpng (ms):** 24.2 (24.1 to 24.3)
+- **ui 840x630 RGBA8:**
+  - **Alien (ms):** 10.0 (10.0 to 11.0)
+  - **libpng (ms):** 7.12 (7.10 to 7.21)
+- **ui 840x630 RGB8:**
+  - **Alien (ms):** 9.68 (9.42 to 12.4)
+  - **libpng (ms):** 6.10 (6.06 to 6.56)
+- **ui 840x630 palette8:**
+  - **Alien (ms):** 7.25 (6.65 to 9.26)
+  - **libpng (ms):** 2.14 (2.14 to 2.17)
 
 - Alien is slower than libpng on every workload.
   - Smallest gap: `1.41x` (ui RGBA8).
   - Photos: `2.00x` to `2.18x`.
   - Largest gap: `3.38x` (palette8).
 
-| Workload | Wuffs (ms) | Wuffs vs libpng |
-|---|---:|---:|
-| photo 1920x1080 RGB8 | 37.6 | 1.12x faster |
-| photo 1920x1080 RGB8 Adam7 | 46.9 | 1.13x faster |
-| photo 4032x3024 RGB8 | 228.5 | 1.12x faster |
-| gray 1920x1080 G8 | 23.1 | 1.04x slower |
-| sticker 1024x1024 RGBA8 | 21.0 | 1.15x faster |
-| ui 840x630 RGBA8 | 4.94 | 1.44x faster |
-| ui 840x630 RGB8 | 4.66 | 1.31x faster |
-| ui 840x630 palette8 | 0.92 | 2.34x faster |
+- **photo 1920x1080 RGB8:**
+  - **Wuffs (ms):** 37.6
+  - **Wuffs vs libpng:** 1.12x faster
+- **photo 1920x1080 RGB8 Adam7:**
+  - **Wuffs (ms):** 46.9
+  - **Wuffs vs libpng:** 1.13x faster
+- **photo 4032x3024 RGB8:**
+  - **Wuffs (ms):** 228.5
+  - **Wuffs vs libpng:** 1.12x faster
+- **gray 1920x1080 G8:**
+  - **Wuffs (ms):** 23.1
+  - **Wuffs vs libpng:** 1.04x slower
+- **sticker 1024x1024 RGBA8:**
+  - **Wuffs (ms):** 21.0
+  - **Wuffs vs libpng:** 1.15x faster
+- **ui 840x630 RGBA8:**
+  - **Wuffs (ms):** 4.94
+  - **Wuffs vs libpng:** 1.44x faster
+- **ui 840x630 RGB8:**
+  - **Wuffs (ms):** 4.66
+  - **Wuffs vs libpng:** 1.31x faster
+- **ui 840x630 palette8:**
+  - **Wuffs (ms):** 0.92
+  - **Wuffs vs libpng:** 2.34x faster
 
 Ratios are computed from unrounded medians.
 
@@ -148,26 +176,44 @@ Ratios are computed from unrounded medians.
 
 Each phase was timed in its own loop inside one Alien process (one round, medians of 7, 12 MP: 3): the whole decode, the IDAT join, one CRC-32 pass over the whole file, and the inflate. The remainder is the whole decode minus the other three, so it is directional: it also contains parsing, unfiltering, row assembly, allocation, and collection, and per-chunk CRC work inside the decoder differs slightly from one pass over the file. W1 replaces it with harness-timed stages of the pure decoder (Sections 10.1 and 10.2).
 
-| Workload | Alien inflate (ms) | zlib inflate (ms) |
-|---|---:|---:|
-| photo 1080p | 30.5 | 26.0 |
-| photo 12 MP | 194.1 | 165.3 |
-| sticker | 18.7 | 16.1 |
-| ui RGBA8 | 3.80 | 4.64 |
+- **photo 1080p:**
+  - **Alien inflate (ms):** 30.5
+  - **zlib inflate (ms):** 26.0
+- **photo 12 MP:**
+  - **Alien inflate (ms):** 194.1
+  - **zlib inflate (ms):** 165.3
+- **sticker:**
+  - **Alien inflate (ms):** 18.7
+  - **zlib inflate (ms):** 16.1
+- **ui RGBA8:**
+  - **Alien inflate (ms):** 3.80
+  - **zlib inflate (ms):** 4.64
 
-| Workload | Alien CRC-32 (ms) | zlib CRC-32 (ms) |
-|---|---:|---:|
-| photo 1080p | 2.83 | 0.61 |
-| photo 12 MP | 17.6 | 3.77 |
-| sticker | 1.72 | 0.36 |
-| ui RGBA8 | 0.24 | 0.05 |
+- **photo 1080p:**
+  - **Alien CRC-32 (ms):** 2.83
+  - **zlib CRC-32 (ms):** 0.61
+- **photo 12 MP:**
+  - **Alien CRC-32 (ms):** 17.6
+  - **zlib CRC-32 (ms):** 3.77
+- **sticker:**
+  - **Alien CRC-32 (ms):** 1.72
+  - **zlib CRC-32 (ms):** 0.36
+- **ui RGBA8:**
+  - **Alien CRC-32 (ms):** 0.24
+  - **zlib CRC-32 (ms):** 0.05
 
-| Workload | Alien remainder (ms) | Share of Alien total |
-|---|---:|---:|
-| photo 1080p | 50.0 | 60% |
-| photo 12 MP | 328.8 | 61% |
-| sticker | 16.5 | 45% |
-| ui RGBA8 | 5.07 | 56% |
+- **photo 1080p:**
+  - **Alien remainder (ms):** 50.0
+  - **Share of Alien total:** 60%
+- **photo 12 MP:**
+  - **Alien remainder (ms):** 328.8
+  - **Share of Alien total:** 61%
+- **sticker:**
+  - **Alien remainder (ms):** 16.5
+  - **Share of Alien total:** 45%
+- **ui RGBA8:**
+  - **Alien remainder (ms):** 5.07
+  - **Share of Alien total:** 56%
 
 - IDAT join cost:
   - 1080p: `0.13 ms`.
@@ -189,38 +235,52 @@ Code-level causes found by reading [`lib/png_filter.aln`](../lib/png_filter.aln)
 
 Timing boundaries differ slightly: the Alien arm builds its `Image` and copies the raster before timing, while the libpng arm builds its row-pointer table inside the timer. W1 times both arms from a resident packed raster to a resident compressed result, including each arm's input adapter and excluding file I/O.
 
-| Workload | Alien (ms) | libpng (ms) |
-|---|---:|---:|
-| photo 1080p RGB8 | 1266 | 686 |
-| sticker RGBA8 | 370 | 387 |
-| ui RGB8 | 73.0 | 32.1 |
-| gray 1080p | 478 | 256 |
+- **photo 1080p RGB8:**
+  - **Alien (ms):** 1266
+  - **libpng (ms):** 686
+- **sticker RGBA8:**
+  - **Alien (ms):** 370
+  - **libpng (ms):** 387
+- **ui RGB8:**
+  - **Alien (ms):** 73.0
+  - **libpng (ms):** 32.1
+- **gray 1080p:**
+  - **Alien (ms):** 478
+  - **libpng (ms):** 256
 
-| Workload | Alien size vs libpng |
-|---|---:|
-| photo 1080p RGB8 | 1.47% larger |
-| sticker RGBA8 | 1.28% smaller |
-| ui RGB8 | 3.46% smaller |
-| gray 1080p | 4.86% larger |
+- **photo 1080p RGB8:** 1.47% larger
+- **sticker RGBA8:** 1.28% smaller
+- **ui RGB8:** 3.46% smaller
+- **gray 1080p:** 4.86% larger
 
 ### 2.5 WebP
 
-| Workload | Alien (ms) | libwebp (ms) |
-|---|---:|---:|
-| VP8L decode, photo 1080p | 145.4 | 41.3 |
-| VP8L decode, sticker | 77.4 | 23.3 |
-| VP8L decode, ui | 10.4 | 2.94 |
-| VP8 lossy decode, photo 1080p q75 | unsupported | 17.9 |
+- **VP8L decode, photo 1080p:**
+  - **Alien (ms):** 145.4
+  - **libwebp (ms):** 41.3
+- **VP8L decode, sticker:**
+  - **Alien (ms):** 77.4
+  - **libwebp (ms):** 23.3
+- **VP8L decode, ui:**
+  - **Alien (ms):** 10.4
+  - **libwebp (ms):** 2.94
+- **VP8 lossy decode, photo 1080p q75:**
+  - **Alien (ms):** unsupported
+  - **libwebp (ms):** 17.9
 
 - Lossy and animated WebP are rejected today ([`find-chunk`](../lib/webp_lossless.aln#L14)).
 - The VP8L fast loop runs only when the image has no color cache and one Huffman group ([`dispatch-loop`](../lib/webp_pixels.aln#L183)). Every fixture misses it because it uses multiple Huffman groups, a color cache, or both (the photo has 23 Huffman groups and no color cache); W1 records the flags per fixture.
 - `CodecLimits` caps a WebP raster at 8 MP ([`codec-limits`](../lib/image_codec.aln#L26)), and the VP8L reader repeats that cap ([`decode-pixels`](../lib/webp_pixels.aln#L253)), so a 12 MP WebP is rejected.
 
-| Encoder | photo 1080p (ms) | photo 1080p size |
-|---|---:|---:|
-| Alien VP8L | 42.0 | 5.33 MB |
-| libwebp preset 0 | 98.3 | 2.13 MB |
-| libwebp preset 6 | 990.9 | 1.88 MB |
+- **Alien VP8L:**
+  - **photo 1080p (ms):** 42.0
+  - **photo 1080p size:** 5.33 MB
+- **libwebp preset 0:**
+  - **photo 1080p (ms):** 98.3
+  - **photo 1080p size:** 2.13 MB
+- **libwebp preset 6:**
+  - **photo 1080p (ms):** 990.9
+  - **photo 1080p size:** 1.88 MB
 
 - Timing boundaries differ slightly: the libwebp timer includes `WebPPictureImportRGBA`, while the Alien arm builds its `Image` before timing. W1 times both arms from resident raw RGBA, including each arm's input adapter.
 - Alien VP8L encode speed against libwebp preset 0:
@@ -234,19 +294,23 @@ Timing boundaries differ slightly: the Alien arm builds its `Image` and copies t
 
 These are throughput references, not equal-output comparisons: no pixels were compared, and the destination-allocation contracts differ. The resampling rows also use different sampling positions and rounding. The gray row's portable formulas match (Alien and libyuv's `ABGRToJ400` C path both compute `(77 * R + 150 * G + 29 * B + 128) >> 8` and ignore alpha), but the timed libyuv build dispatches SIMD code whose parity was not checked. Both arms ran 15 repetitions per round over 3 rounds with rotated order. The Alien arm allocates zeroed outputs and runs its `pmap-vec` strips on the single pinned core. libyuv is shown with reused output buffers (the camera ring-buffer contract) and with a fresh zeroed allocation per call.
 
-| Stage | Alien (ms) | libyuv reused (ms) |
-|---|---:|---:|
-| bilinear 1080p to 720p | 46.1 | 0.70 |
-| box 1080p to 480x270 | 34.4 | 0.30 |
-| RGBA to gray | 12.2 | 0.16 |
-| NV21 to RGBA | missing | 0.34 |
+- **bilinear 1080p to 720p:**
+  - **Alien (ms):** 46.1
+  - **libyuv reused (ms):** 0.70
+- **box 1080p to 480x270:**
+  - **Alien (ms):** 34.4
+  - **libyuv reused (ms):** 0.30
+- **RGBA to gray:**
+  - **Alien (ms):** 12.2
+  - **libyuv reused (ms):** 0.16
+- **NV21 to RGBA:**
+  - **Alien (ms):** missing
+  - **libyuv reused (ms):** 0.34
 
-| Stage | libyuv fresh allocation (ms) |
-|---|---:|
-| bilinear 1080p to 720p | 1.64 |
-| box 1080p to 480x270 | 0.50 |
-| RGBA to gray | 0.65 |
-| NV21 to RGBA | 1.99 |
+- **bilinear 1080p to 720p:** 1.64
+- **box 1080p to 480x270:** 0.50
+- **RGBA to gray:** 0.65
+- **NV21 to RGBA:** 1.99
 
 - The box row uses a 1/4 scale because libyuv replaces its box filter with bilinear at scales of 0.5 or larger and with point sampling at odd integer steps. At 1/4 it runs `ScaleARGBDown4Box`, two cascaded rounded 2x2 box passes, which is close to but not exactly a single rounded 4x4 mean.
 - A scalar C `-O3` tetrahedral 33-point 3D LUT reference (validated: an identity table is exact and a constant-white table returns 255) takes `28.5 ms` per frame with reused buffers. libyuv has no 3D LUT. The scratch reference precomputes floor positions, not the rounded positions of Section 4.6, so for non-affine tables its bytes can differ by one (input `(0, 13, 7)` on the timed grade table gives `(1, 3, 0)` instead of `(2, 3, 0)`); the timing is directional, and an equal-output comparison needs the rounded rule and a non-affine check first.

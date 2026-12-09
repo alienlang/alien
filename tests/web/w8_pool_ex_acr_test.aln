@@ -83,6 +83,9 @@
     ((equal path "/partial-head") "HTTP/1.1 200 OK\r\nContent-Len")
     ((equal path "/partial-body") "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nok")
     ((equal path "/only-interim") "HTTP/1.1 100 Continue\r\n\r\n")
+    ((equal path "/connect-open") "HTTP/1.1 200 Connection Established\r\n\r\n")
+    ((equal path "/connect-cl0") "HTTP/1.1 200 Connection Established\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+    ((equal path "/connect-407") "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nnope")
     (t nil)))
 
 ;; Serve scripted requests on fd (keep-alive) until EOF; /slow never answers and /trickle trickles a head.
@@ -581,6 +584,46 @@
           (recv-match (_ t) ((:after 4000) nil)))
         (net/acr-tcp-close lfd)))))
 
+;; Verify read-http-response-ex treats 2xx CONNECT responses as bodyless (no EOF hang) and never keep-alive.
+(def- test-connect-ex ((port i64)) -> bool (!io !actors)
+  (let* ((dl (fx+ (net/acr-monotonic-ns) 1500000000))
+         (fd1 (net/acr-tcp-connect-opt "127.0.0.1" port 2000))
+         (r1 (if (null fd1) nil
+               (progn
+                 (net/acr-tcp-write-opt fd1 "CONNECT /connect-open HTTP/1.1\r\nHost: app.test\r\n\r\n" 2000)
+                 (let ((res (hc/read-http-response-ex (hp/DlFd fd1) "" "CONNECT" dl 65536 16777216)))
+                   (net/acr-tcp-close fd1)
+                   res))))
+         (fd2 (net/acr-tcp-connect-opt "127.0.0.1" port 2000))
+         (r2 (if (null fd2) nil
+               (progn
+                 (net/acr-tcp-write-opt fd2 "CONNECT /connect-cl0 HTTP/1.1\r\nHost: app.test\r\n\r\n" 2000)
+                 (let ((res (hc/read-http-response-ex (hp/DlFd fd2) "" "CONNECT" dl 65536 16777216)))
+                   (net/acr-tcp-close fd2)
+                   res))))
+         (fd3 (net/acr-tcp-connect-opt "127.0.0.1" port 2000))
+         (r3 (if (null fd3) nil
+               (progn
+                 (net/acr-tcp-write-opt fd3 "CONNECT /connect-407 HTTP/1.1\r\nHost: app.test\r\n\r\n" 2000)
+                 (let ((res (hc/read-http-response-ex (hp/DlFd fd3) "" "CONNECT" dl 65536 16777216)))
+                   (net/acr-tcp-close fd3)
+                   res)))))
+    (chk "CONNECT 200 without Content-Length returns bodyless and non-keep-alive"
+      (and (not (null r1)) (eq (hc/httpreadex-tag r1) 'ok)
+           (let ((rp (hc/httpreadex-resp r1)))
+             (and (not (null rp)) (fx= (hc/httprespex-status rp) 200)
+                  (equal (hc/httprespex-body rp) "") (not (hc/httprespex-keep-alive rp))))))
+    (chk "CONNECT 200 with Content-Length: 0 and keep-alive is never pooled"
+      (and (not (null r2)) (eq (hc/httpreadex-tag r2) 'ok)
+           (let ((rp (hc/httpreadex-resp r2)))
+             (and (not (null rp)) (fx= (hc/httprespex-status rp) 200)
+                  (equal (hc/httprespex-body rp) "") (not (hc/httprespex-keep-alive rp))))))
+    (chk "CONNECT 407 with a body and keep-alive is read normally but never pooled"
+      (and (not (null r3)) (eq (hc/httpreadex-tag r3) 'ok)
+           (let ((rp (hc/httpreadex-resp r3)))
+             (and (not (null rp)) (fx= (hc/httprespex-status rp) 407)
+                  (equal (hc/httprespex-body rp) "nope") (not (hc/httprespex-keep-alive rp))))))))
+
 ;; Every suite; prints the PASS marker.
 (def main () -> i64 (!io !fs-ro !actors !try)
   (let* ((lp (net/acr-tcp-listen-opt 0)) (_ (chk "listen" (not (null lp)))) (lfd (if (null lp) -1 (car lp))) (port (if (null lp) 0 (cdr lp)))
@@ -589,6 +632,7 @@
     (spawn (lambda () -> bool (accept-loop lfd cnt)) nil)
     (test-plain p port cnt)
     (test-legacy-slow-drip p port)
+    (test-connect-ex port)
     (test-errors p port)
     (test-tls p)
     (test-noreuse-psk)
