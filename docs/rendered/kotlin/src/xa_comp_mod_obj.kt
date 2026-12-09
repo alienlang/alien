@@ -1587,7 +1587,7 @@ fun xaObjWasmNosimdCheckCli(): Any? {
 }
 
 // Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.
-fun xaObjFinishIsa(prep: Any?, td: Any?, libP: Any?, pfx: Any?, minos: Any?, sdk: Any?, nurseryBytes: Any?, checkP: Any?): Any? {
+fun xaObjFinishIsa(prep: Any?, td: Any?, libP: Any?, pfx: Any?, minos: Any?, sdk: Any?, nurseryBytes: Any?, checkP: Any?, shk: Any?): Any? {
     val isa = xaTgtIsa(td)
     when {
         isa == "x86-64" -> {
@@ -1625,7 +1625,7 @@ fun xaObjFinishIsa(prep: Any?, td: Any?, libP: Any?, pfx: Any?, minos: Any?, sdk
             )
         }
         isa == "wasm32" -> {
-            return xaBeWasmCompileMod(
+            return xaBeWasmCompileModOpts(
                 nth(0L, prep),
                 nth(1L, prep),
                 nth(2L, prep),
@@ -1636,7 +1636,8 @@ fun xaObjFinishIsa(prep: Any?, td: Any?, libP: Any?, pfx: Any?, minos: Any?, sdk
                 nth(5L, prep),
                 nth(6L, prep),
                 td,
-                nurseryBytes
+                nurseryBytes,
+                shk
             )
         }
         else -> {
@@ -1681,7 +1682,7 @@ fun xaCompileAirObjOptsIrFpc(forms: Any?, tgtDesc: Any?, outObjPath: Any?, libP:
     )
     val ffi = if (hasHdr != null) Pair(nth(5L, prep), nth(6L, prep)) else null
     val _verify = if (checkP != null) xaAirM4bVerifyUser(nth(1L, prep)) else true
-    val objBytes = xaObjFinishIsa(prep, td, libP, pfx, minos, sdk, nurseryBytes, checkP)
+    val objBytes = xaObjFinishIsa(prep, td, libP, pfx, minos, sdk, nurseryBytes, checkP, shk)
     if (hasHdr != null) {
         writeFile(hdrPath, xaFfiEmitHeaderExt(ffi.first, ffi.second, pfx))
     }
