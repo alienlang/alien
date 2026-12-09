@@ -233,14 +233,16 @@ int am_ios_host_send_viewport_insets(AmIosHost *h, int32_t w, int32_t hh,
   int m0 = (n > 0) ? am_amev_write_record(b + n, z - (size_t)n, &r0) : -1;
   int m1 = (m0 > 0) ? am_amev_write_record(b + n + m0, z - (size_t)(n + m0), &r1) : -1;
   if (n <= 0 || m0 <= 0 || m1 <= 0) return AM_ERR_INVALID;
-  int rc = am_ios_host_step_raw(h, b, (size_t)(n + m0 + m1));
-  if (rc == AM_OK) {
-    h->display_scale_q4 = scale;
-    h->w3_vp_w = w; h->w3_vp_h = hh; h->w3_safe_top = st; h->w3_safe_bot = sb;
-    h->w3_safe_left = sl; h->w3_safe_right = sr; h->w3_kb_bot = kb;
-    h->w3_has_env = true;
-  }
-  return rc;
+  if (!h->app) return AM_ERR_INVALID;
+  if (h->apply_in_progress) return AM_ERR_BUSY;
+  /* Stage candidate scale for Pass 1; finish_turn commits w3_vp_* on AM_OK or rolls
+   * display_scale_q4 back on error BEFORE any deferred_destroy frees h. */
+  h->prev_scale_q4 = h->display_scale_q4;
+  h->display_scale_q4 = scale;
+  h->pend_w3_w = w; h->pend_w3_h = hh; h->pend_w3_st = st; h->pend_w3_sb = sb;
+  h->pend_w3_sl = sl; h->pend_w3_sr = sr; h->pend_w3_kb = kb;
+  h->pending_w3_env = true;
+  return am_ios_host_step_raw(h, b, (size_t)(n + m0 + m1));
 }
 
 int am_ios_host_send_long_press(AmIosHost *h, uint32_t id, uint32_t hd,

@@ -25,6 +25,14 @@ static void layout_vectors(void) {
     AmPrimColumn heap[3];
     AmPrimMasonry m;
     AmPrimGrid g = am_prim_grid(10000, 3, 96, 160, 16, 24);
+    /* Wave 20C regression: zero-initialized & invalid AmPrimGrid must not divide by zero. */
+    AmPrimGrid zgrid;
+    memset(&zgrid, 0, sizeof(zgrid));
+    AmPrimRange zr = am_prim_grid_window(zgrid, 0, 320, 0);
+    need(zr.first == 0 && zr.end == 0, "zero-initialized grid window must return {0,0}");
+    AmPrimGrid badg = {10, 0, 10, 0, 0, -1};
+    AmPrimRange br = am_prim_grid_window(badg, 0, 320, 0);
+    need(br.first == 0 && br.end == 0, "invalid grid fields must return {0,0}");
     for (size_t i = 0; i < LEN(heights); ++i) heights[i] = i ? 23 + (int64_t)(i * 149 % 231) : 600000;
     am_prim_masonry(&m, heights, LEN(heights), 3, 112, 16, 16, tiles, starts, indices, heap);
     row((int64_t[]){am_prim_grid_height(g), m.height}, 2, stdout);

@@ -826,16 +826,25 @@ public final class AlienTouchHost implements AutoCloseable {
         int status = runTurnAtScaleSlice(scratchAmev, amevLen, committedScaleQ4, hostMeasureEnvGen);
         if (closed) return status;
         if (status == AmProtocol.AM_OK) {
-            track.lastSampleSeq = nextSeq;
-            if (node.kind == AmProtocol.VIEW_SCROLL_VIEW && track.hasPendingScroll) {
-                track.hasPendingScroll = false;
-                track.committedLogicalScrollYQ4 = scrollYQ4;
-                backend.ackScroll(nodeId, originScrollGen, nextSeq, scrollYQ4);
+            AlienViewReconciler.ShadowNode committed = reconciler.getCommittedNode(nodeId);
+            if (reconciler.getCommittedViewEpoch() == originViewEpoch
+                    && committed != null && committed.kind == node.kind
+                    && committed.scrollGen == originScrollGen
+                    && scrollTracks.get(nodeId) == track) {
+                track.lastSampleSeq = nextSeq;
+                if (node.kind == AmProtocol.VIEW_SCROLL_VIEW && track.hasPendingScroll) {
+                    track.hasPendingScroll = false;
+                    track.committedLogicalScrollYQ4 = scrollYQ4;
+                    backend.ackScroll(nodeId, originScrollGen, nextSeq, scrollYQ4);
+                }
             }
         } else if (status < 0) {
             /* Retain pendingLogicalScroll across aborts (H-6) while restoring widget to last
              * committed scroll offset on deterministic core rejection (H-8). */
-            backend.restoreCommittedScroll(nodeId, track.committedLogicalScrollYQ4);
+            if (reconciler.getCommittedViewEpoch() == originViewEpoch
+                    && scrollTracks.get(nodeId) == track) {
+                backend.restoreCommittedScroll(nodeId, track.committedLogicalScrollYQ4);
+            }
         }
         return status;
     }
@@ -904,6 +913,9 @@ public final class AlienTouchHost implements AutoCloseable {
         if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
         if (originViewEpoch != reconciler.getCommittedViewEpoch()) return AmProtocol.AM_ERR_STALE_EVENT;
         String text = (payload != null) ? payload : "";
+        if (AmProtocol.utf8Exceeds(text, 0, text.length(), AmProtocol.AM_STR_MAX_BYTES)) {
+            return AmProtocol.AM_ERR_INVALID;
+        }
         int amevLen = encodeSingleEventScratch(
             reconciler.getCommittedViewEpoch(), reconciler.getCommittedFrameSeq(), 0,
             AmProtocol.EV_NATIVE_EVENT, nodeId, handlerId, 0L,
@@ -916,6 +928,9 @@ public final class AlienTouchHost implements AutoCloseable {
         checkOwnerAndOpen();
         if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
         String text = (detail != null) ? detail : "";
+        if (AmProtocol.utf8Exceeds(text, 0, text.length(), AmProtocol.AM_STR_MAX_BYTES)) {
+            return AmProtocol.AM_ERR_INVALID;
+        }
         int amevLen = encodeSingleEventScratch(
             reconciler.getCommittedViewEpoch(), reconciler.getCommittedFrameSeq(), 0,
             AmProtocol.EV_EFFECT_RESULT, 0L, 0L, 0L,
@@ -950,6 +965,10 @@ public final class AlienTouchHost implements AutoCloseable {
             return AmProtocol.AM_ERR_STALE_EVENT;
         }
         String textStr = (newText != null) ? newText : "";
+        if (AmProtocol.utf8Exceeds(textStr, 0, textStr.length(), AmProtocol.AM_STR_MAX_BYTES)) {
+            restoreWidgetText(nodeId);
+            return AmProtocol.AM_ERR_INVALID;
+        }
         int amevLen = encodeSingleEventScratch(
             reconciler.getCommittedViewEpoch(),
             reconciler.getCommittedFrameSeq(),
@@ -1257,7 +1276,13 @@ public final class AlienTouchHost implements AutoCloseable {
         }
 
         if (commitRes < 0) {
-            backend.onCandidateAborted();
+            cleanupFailedDirectApply(null);
+            if (!closeRequested && autoRecoverOnApplyFailure) {
+                int recRc = recoverFromSnapshotInternal();
+                if (recRc == AmProtocol.AM_OK) {
+                    recoveryCount++;
+                }
+            }
             return commitRes;
         }
 
@@ -1735,6 +1760,41 @@ public final class AlienTouchHost implements AutoCloseable {
         return AlienJniBridge.nativeSheetAnchor(detent, viewport, keyboard, peek, top);
     }
 
+    /** Fail-closed cleanup for direct AMBP / AMBS apply or commit failures (mirrors discardFailedApply).
+     * Precedence: original apply Error > cleanup Error > cleanup RuntimeException. */
+    private void cleanupFailedDirectApply(Throwable cause) {
+        Throwable e1 = null;
+        Throwable e2 = null;
+        try {
+            try {
+                backend.onCandidateAborted();
+            } catch (RuntimeException | Error t1) {
+                e1 = t1;
+            }
+            try {
+                backend.clearAll();
+            } catch (RuntimeException | Error t2) {
+                e2 = t2;
+            }
+            Throwable primary = null;
+            if (cause instanceof Error) primary = cause;
+            else if (e1 instanceof Error) primary = e1;
+            else if (e2 instanceof Error) primary = e2;
+            else if (e1 != null) primary = e1;
+            else if (e2 != null) primary = e2;
+            if (primary != null) {
+                if (cause != null && cause != primary) primary.addSuppressed(cause);
+                if (e1 != null && e1 != primary) primary.addSuppressed(e1);
+                if (e2 != null && e2 != primary) primary.addSuppressed(e2);
+                if (primary instanceof Error) throw (Error) primary;
+                throw (RuntimeException) primary;
+            }
+        } finally {
+            reconciler.resetShadow();
+            clearTrackingTables();
+        }
+    }
+
     /** Wave 13B: Gated direct single-buffer AMBP apply enforcing universal (epoch, seq) > wm. */
     public int applyDirectAmbpGated(byte[] ambp) {
         checkOwnerAndOpen();
@@ -1749,16 +1809,29 @@ public final class AlienTouchHost implements AutoCloseable {
         } catch (RuntimeException e) {
             return AmProtocol.AM_ERR_INVALID;
         }
+        turnInProgress = true;
         applyInProgress = true;
         try {
-            reconciler.applyValidated(validated, backend);
-        } catch (RuntimeException e) {
-            lastApplyError = e;
-            return AmProtocol.AM_ERR_INVALID;
+            try {
+                reconciler.applyValidated(validated, backend);
+            } catch (RuntimeException | Error e) {
+                if (e instanceof RuntimeException) lastApplyError = (RuntimeException) e;
+                applyInProgress = false;
+                cleanupFailedDirectApply(e);
+                return AmProtocol.AM_ERR_INVALID;
+            }
+            applyInProgress = false;
+            if (closeRequested) return AmProtocol.AM_OK;
+            int commitRc = AlienJniBridge.nativeAmbsCommitDirect(handle, epochSeq[0], epochSeq[1]);
+            if (commitRc < 0) {
+                cleanupFailedDirectApply(null);
+            }
+            return commitRc;
         } finally {
             applyInProgress = false;
+            turnInProgress = false;
+            if (closeRequested && !closed) closeNow();
         }
-        return AlienJniBridge.nativeAmbsCommitDirect(handle, epochSeq[0], epochSeq[1]);
     }
 
     /** Wave 13B: Multi-chunk AMBS v2 transport with envelope-vs-AMBP binding & atomic apply. */
@@ -1781,17 +1854,31 @@ public final class AlienTouchHost implements AutoCloseable {
             AlienJniBridge.nativeAmbsAbortInflight(handle);
             return AmProtocol.AM_ERR_INVALID;
         }
+        turnInProgress = true;
         applyInProgress = true;
         try {
-            reconciler.applyValidated(validated, backend);
-        } catch (RuntimeException e) {
-            lastApplyError = e;
-            AlienJniBridge.nativeAmbsAbortInflight(handle);
-            return AmProtocol.AM_ERR_INVALID;
+            try {
+                reconciler.applyValidated(validated, backend);
+            } catch (RuntimeException | Error e) {
+                if (e instanceof RuntimeException) lastApplyError = (RuntimeException) e;
+                applyInProgress = false;
+                AlienJniBridge.nativeAmbsAbortInflight(handle);
+                cleanupFailedDirectApply(e);
+                return AmProtocol.AM_ERR_INVALID;
+            }
+            applyInProgress = false;
+            if (closeRequested) return AmProtocol.AM_OK;
+            int commitRc = AlienJniBridge.nativeAmbsCommitCompleted(handle, epochSeq[0], epochSeq[1]);
+            if (commitRc < 0) {
+                AlienJniBridge.nativeAmbsAbortInflight(handle);
+                cleanupFailedDirectApply(null);
+            }
+            return commitRc;
         } finally {
             applyInProgress = false;
+            turnInProgress = false;
+            if (closeRequested && !closed) closeNow();
         }
-        return AlienJniBridge.nativeAmbsCommitCompleted(handle, epochSeq[0], epochSeq[1]);
     }
 
     /** Wave 14C: Initialize lazy variable-height LazyList (zero AM_SLAB_WIDGET growth). */
