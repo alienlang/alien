@@ -215,7 +215,7 @@ void a64_handle_svc(a64_trap_frame_t *tf, uint64_t esr) {
 void a64_handle_irq(a64_trap_frame_t *tf) {
   (void)tf;
   uint32_t intid = a64_gicv3_ack();
-  if (intid == A64_INTID_SPURIOUS) {
+  if (intid >= 1020U && intid <= 1023U) {
     return;
   }
   a64_gicv3_eoi(intid);
@@ -233,7 +233,9 @@ void a64_kernel_main(uint64_t dtb_pa) {
   }
   __asm__ volatile("msr tpidr_el1, %0\nisb\n" :: "r"(cpu_id) : "memory");
   a64_mmu_init_el1();
-  a64_gicv3_init();
+  if (a64_gicv3_init() != 0) {
+    g_health_state = HEALTH_DEGRADED;
+  }
   if (a64_virtio_probe_all() != 0) {
     g_health_state = HEALTH_DEGRADED;
   }
