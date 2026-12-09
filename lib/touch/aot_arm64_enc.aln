@@ -12,7 +12,7 @@
           ins-and-reg ins-orr-reg ins-orr-lsl ins-eor-reg
           ins-and-7 ins-and-1 ins-and-not7 ins-and-lowbits ins-tst-7 ins-tst-w-7 ins-tst-6
           ins-lsl3 ins-asr3 ins-lsr3 ins-lsr4 ins-lsl5 ins-asr5 ins-lsl-imm ins-asr61
-          ins-asr-imm ins-sub-asr63
+          ins-asr-imm ins-sub-asr63 ins-lsrv-w
           ins-mul ins-smulh ins-sdiv ins-udiv ins-msub ins-negs
           ins-cmp-reg ins-cmp-imm ins-cmp-asr63 ins-ccmp-imm ins-cset ins-csel ins-cneg
           ins-ldr-x ins-str-x ins-ldr-w ins-str-w ins-ldrsw ins-ldrb ins-strb
@@ -187,6 +187,10 @@
   ;; ASR Xd, Xn, #61 (SBFM Xd, Xn, #61, #63) for exact 59-bit overflow check.
   (def ins-asr61 ((rd i64) (rn i64)) -> i64
     (fxor 2474507264 (fxor (fxshl rn 5) rd)))
+
+  ;; LSRV Wd, Wn, Wm (32-bit logical right shift by register: 0x1AC02400).
+  (def ins-lsrv-w ((rd i64) (rn i64) (rm i64)) -> i64
+    (fxor 448799744 (fxor (fxshl rm 16) (fxor (fxshl rn 5) rd))))
 
   ;; MUL Xd, Xn, Xm (MADD Xd, Xn, Xm, XZR: 0x9B007C00) & SMULH (0x9B407C00).
   (def ins-mul ((rd i64) (rn i64) (rm i64)) -> i64
