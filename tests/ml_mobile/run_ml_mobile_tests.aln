@@ -11,7 +11,7 @@
 
 ;; The suites this runner implements, in report order; the manifest's suites: line must list exactly these.
 (def- suite-ids () -> (list str)
-  (list "manifest" "pure" "fmt" "size" "kernels" "builds" "format" "plan"))
+  (list "manifest" "pure" "fmt" "size" "kernels" "builds" "format" "plan" "runtime"))
 
 ;; The results each suite must report: every entry is a family of checks, satisfied by a [PASS...] or [SKIP] line
 ;; containing one of its alternatives (case-insensitive), so a child that exits 0 without doing its work, or that
@@ -40,6 +40,10 @@
            (list "plan checkers clang" "plan checkers agree clang-o2") (list "plan checkers gcc" "plan checkers agree gcc-o2") (list "trapping ubsan")
            (list "asan+ubsan") (list "aarch64") (list "wasm32 build") (list "wasm32 under node") (list "wasm32 under bun")
            (list "through libampk.a") (list "plan mutants:" "plan mutants replay:") (list "mutation self-check") (list "plan:")))
+    ((equal id "runtime")
+     (list (list "sampler oracle") (list "layout1 parity") (list "state machine") (list "admission")
+           (list "hot-interval zero-alloc") (list "stack-and-memory evidence") (list "runtime e2e bit-exact parity")
+           (list "runtime aarch64 e2e parity") (list "linux cgroup v2 constrained scope") (list "runtime:")))
     (t (list (list "no such suite")))))
 
 ;; The lowercased [PASS...] and [SKIP] lines of a suite's output.
@@ -78,6 +82,7 @@
     ((equal id "builds") "tests/ml_mobile/test_kernel_builds.aln")
     ((equal id "format") "tests/ml_mobile/test_format.aln")
     ((equal id "plan") "tests/ml_mobile/test_plan.aln")
+    ((equal id "runtime") "tests/ml_mobile/test_runtime.aln")
     (t nil)))
 
 ;; The directories this program owns (Section 13); the fmt and size suites walk them.

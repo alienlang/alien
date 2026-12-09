@@ -697,7 +697,13 @@ def xa_rt_shani_needed_p(rt_names):
             al_bool((not (xa_sb_has_p("rt_w1d_sha_update", rt_names) is None))) or
             (
                 al_bool((not (xa_sb_has_p("rt_sha256_raw", rt_names) is None))) or
-                al_bool((not (xa_sb_has_p("rt_hmac_sha256_raw", rt_names) is None)))
+                (
+                    al_bool((not (xa_sb_has_p("rt_hmac_sha256_raw", rt_names) is None))) or
+                    (
+                        al_bool((not (xa_sb_has_p("rt_w1d_hmac_sha256_init_raw", rt_names) is None))) or
+                        al_bool((not (xa_sb_has_p("rt_w1d_hmac_sha256_mac_raw", rt_names) is None)))
+                    )
+                )
             )
         )
     )

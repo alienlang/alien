@@ -3796,13 +3796,32 @@ fun xaBeA64RematSelftest(): Any? {
 
 // `xa-be-a64-compile-fn-with-tgt-sv` with no-heap-regs facts `nhr` and optional module IPRA state `ipra`.
 fun xaBeA64CompileFnWithTgtSvNhrIpra(airLFn0: Any?, fnLblMap: Any?, dataMap: Any?, cmod: Any?, fastRaP: Any?, checkP: Any?, target: Any?, svM: Any?, nhr: Any?, ipra: Any?): Any? {
-    if (xaAirVHasAttrP(xaAirFnAttrs(airLFn0), "a64-aead-hw") != null) {
-        val fname = xaAirFnName(airLFn0)
-        return xaAirOk(listOf(xaA64AeadLeafIr(fname, xaBeA64FnLbl(fname, fnLblMap)), cmod, listOf(0L, 0L, 0L, "fast")))
-    } else {
-        return xaBeA64CompileAirFnSvIpra(
-            airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nhr, ipra
-        )
+    val fattrs = xaAirFnAttrs(airLFn0)
+    when {
+        xaAirVHasAttrP(fattrs, "a64-aead-hw") != null -> {
+            val fname = xaAirFnName(airLFn0)
+            return xaAirOk(listOf(xaA64AeadLeafIr(fname, xaBeA64FnLbl(fname, fnLblMap)), cmod, listOf(0L, 0L, 0L, "fast")))
+        }
+        xaAirVHasAttrP(fattrs, "a64-media-hw") != null -> {
+            val fname = xaAirFnName(airLFn0)
+            return xaAirOk(listOf(xaA64MediaLeafIr(fname, xaBeA64FnLbl(fname, fnLblMap)), cmod, listOf(0L, 0L, 0L, "fast")))
+        }
+        (xaAirVHasAttrP(fattrs, "hw-sha1") != null &&
+            xaAirVHasAttrP(fattrs, "noguard") != null &&
+            xaAirFnName(airLFn0) == "rt_sha1_blocks_shani") -> {
+            return xaAirOk(
+                listOf(
+                    xaA64Sha1HwIr(xaBeA64FnLbl("rt_sha1_blocks_shani", fnLblMap)),
+                    cmod,
+                    listOf(0L, 0L, 0L, "fast")
+                )
+            )
+        }
+        else -> {
+            return xaBeA64CompileAirFnSvIpra(
+                airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nhr, ipra
+            )
+        }
     }
 }
 

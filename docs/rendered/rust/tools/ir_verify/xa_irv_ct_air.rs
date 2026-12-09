@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 227 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 228 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1259,14 +1259,31 @@ pub fn xct_rt_kind(name: String) -> Val {
         (name == "rt_b_bytes_sha512") ||
         (name == "rt_b_bytes_sha384") ||
         (name == "rt_b_bytes_sha1") ||
+        (name == "rt_b_bytes_hmac_sha256_init") ||
         (name == "rt_b_sha256") ||
         (name == "rt_b_bytes_keccak_f1600_4x") ||
         (name == "rt_b_bytes_keccak_xof4x")) {
         "keccak"
-    } else if ((name == "rt_b_hmac_sha256") || (name == "rt_b_bytes_hmac_sha1")) {
+    } else if ((name == "rt_b_hmac_sha256") ||
+        (name == "rt_b_bytes_hmac_sha1") ||
+        (name == "rt_b_bytes_hmac_sha256_mac")) {
         "hmac"
     } else if ((name == "rt_b_bytes_blake2b") || (name == "rt_b_bytes_blake2b_param")) {
         "blake2b"
+    } else if (name == "rt_b_bytes_aes128_ecb_block") {
+        "aead-ecb"
+    } else if ((name == "rt_b_bytes_aes128_gcm_seal") ||
+        (name == "rt_b_bytes_aes256_gcm_seal") ||
+        (name == "rt_b_bytes_aes128_gcm_seal_iv") ||
+        (name == "rt_b_bytes_aes256_gcm_seal_iv") ||
+        (name == "rt_b_bytes_chacha20_poly1305_seal")) {
+        "aead-seal"
+    } else if ((name == "rt_b_bytes_aes128_gcm_open") ||
+        (name == "rt_b_bytes_aes256_gcm_open") ||
+        (name == "rt_b_bytes_aes128_gcm_open_iv") ||
+        (name == "rt_b_bytes_aes256_gcm_open_iv") ||
+        (name == "rt_b_bytes_chacha20_poly1305_open")) {
+        "aead-open"
     } else if (name == "rt_b_strbuf_new") {
         "sbnew"
     } else if (name == "rt_alloc") {
@@ -1377,6 +1394,8 @@ pub fn xct_rt_write(c: XaiCfgMap, kind: String, name: String, args: Vec<Val>, si
         xct_rt_hmac(c, name, args, site, where_)
     } else if (kind == "blake2b") {
         xct_rt_blake2b(c, name, args, site, where_)
+    } else if ((kind == "aead-ecb") || (kind == "aead-seal") || (kind == "aead-open")) {
+        xct_rt_aead(c, kind, name, args, site, where_)
     } else if (kind == "strcopy") {
         xct_rt_strcopy(c, name, args, site, where_)
     } else if (kind == "vmake") {
@@ -1626,6 +1645,7 @@ pub fn xct_rt_keccak(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, w
         (name == "rt_b_sha256") ||
         (name == "rt_b_bytes_sha384") ||
         (name == "rt_b_bytes_sha1") ||
+        (name == "rt_b_bytes_hmac_sha256_init") ||
         (name == "rt_b_bytes_keccak_f1600_4x")) { 1 } else { (if (name == "rt_b_bytes_keccak_absorb") { 3 } else { 4 }) });
     let c1 = xct_need_pub(c, a0, concat("string pointer passed to ", name), where_);
     let c2 = if (na < 3) {
@@ -1647,9 +1667,9 @@ pub fn xct_rt_keccak(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, w
     }, site, None, cs, None, "str"), xct_with_ln(xct_ptr_av(site, "str"), xct_hash_ln(name, xct_arg(args, 3))))
 }
 
-/// CT summary of `hmac-sha256` (`rt_b_hmac_sha256`) and `bytes-hmac-sha1` (`rt_b_bytes_hmac_sha1`): both string
-/// pointers and lengths must be public (they select the key-preparation path and fix the block count and padding); the
-/// hash compression is data-independent, so key and message content join into the fixed-size digest (32 or 20 bytes).
+/// CT summary of `hmac-sha256`, `bytes-hmac-sha1` and `bytes-hmac-sha256-mac`: both string pointers and lengths must
+/// be public (they select the key/state path and fix the block count and padding); the hash compression is
+/// data-independent, so key/midstate and message content join into the fixed-size digest (32 or 20 bytes).
 pub fn xct_rt_hmac(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, where_: String) -> Val {
     let k = xct_base_ids(xct_arg(args, 0));
     let m = xct_base_ids(xct_arg(args, 1));
@@ -1712,10 +1732,58 @@ pub fn xct_rt_blake2b(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, 
     }, site, None, cs, None, "str"), xct_with_ln(xct_ptr_av(site, "str"), ln))
 }
 
+/// CT summary of the AEAD and AES-ECB builtins (`bytes-aes128-ecb-block`, `bytes-aes{128,256}-gcm-{seal,open}{,-iv}`,
+/// `bytes-chacha20-poly1305-{seal,open}`): all input string pointers and lengths must be public (they determine key/IV
+/// length checks, GHASH/CTR/Poly1305 block counts and allocation sizes); all byte processing is constant-time, so input
+/// content taints join into the fresh result string. `open` returns `str | nil` (declassified auth verdict, unknown tag
+/// bits so callers may branch on `(null pt)` while the plaintext bytes remain secret-tainted).
+pub fn xct_rt_aead(c: XaiCfgMap, kind: String, name: String, args: Vec<Val>, site: String, where_: String) -> Val {
+    let ecb = (kind == "aead-ecb");
+    let opn = (kind == "aead-open");
+    let a0 = xct_arg(args, 0);
+    let a1 = xct_arg(args, 1);
+    let a2 = (if al_truthy(&(ecb)) { None } else { xct_arg(args, 2) });
+    let a3 = (if al_truthy(&(ecb)) { None } else { xct_arg(args, 3) });
+    let c1 = xct_need_pub(xct_need_pub(c, a0, concat("key pointer passed to ", name), where_), a1, concat((if al_truthy(&(ecb)) { "block" } else { "nonce/iv" }), " pointer passed to ", name), where_);
+    let c2 = if al_truthy(&(ecb)) {
+        c1
+    } else {
+        xct_need_pub(xct_need_pub(c1, a2, concat("aad pointer passed to ", name), where_), a3, concat((if al_truthy(&(opn)) { "ciphertext" } else { "plaintext" }), " pointer passed to ", name), where_)
+    };
+    let ids0 = append(xct_base_ids(a0), xct_base_ids(a1));
+    let ids = if al_truthy(&(ecb)) {
+        ids0
+    } else {
+        append(ids0, append(xct_base_ids(a2), xct_base_ids(a3)))
+    };
+    let ln = (if al_truthy(&(ecb)) { map_put(HashMap::new(), 16, true) } else { (if ((!al_truthy(&(opn))) && (!xct_ln(a3).is_none())) { xav_list_fold(
+        (|m, n: i64| {
+            map_put(m, al_wrap((n + 16)), true)
+        }),
+        HashMap::new(),
+        map_keys(xct_ln(a3))
+    ) } else { None }) });
+    let (ms, mfx) = xct_rg_read_meta(c2, ids);
+    let (cs, cfx) = xct_rg_read_loop(c2, ids, 16, None, true);
+    let c3 = xct_rg_put(if al_truthy(&(ms)) {
+        xct_viol(c2, concat(where_, ": secret string length passed to ", name))
+    } else {
+        c2
+    }, site, None, cs, None, "str");
+    let ret = if al_truthy(&(opn)) {
+        xct_with_po(xct_mk(None, 0, 0, None, None, map_put(HashMap::new(), site, true), None), 2)
+    } else {
+        xct_with_ln(xct_ptr_av(site, "str"), ln)
+    };
+    (c3, ret)
+}
+
 /// Length set of a SHA-1, SHA-2 or sponge digest: 64, 48, 32 or 20 bytes, or the sponge's known positive output length (else nil).
 pub fn xct_hash_ln(name: String, a3: Val) -> Val {
     if (name == "rt_b_bytes_sha1") {
         map_put(HashMap::new(), 20, true)
+    } else if (name == "rt_b_bytes_hmac_sha256_init") {
+        map_put(HashMap::new(), 64, true)
     } else if (name == "rt_b_sha256") {
         map_put(HashMap::new(), 32, true)
     } else if (name == "rt_b_bytes_sha512") {
