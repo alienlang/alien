@@ -513,7 +513,57 @@ async function runAdversarial() {
     assert.deepEqual(w17Aot.p1, w17Vm.p1, "w17a_cfold: Direct Wasm32 AOT boot matches VM byte-for-byte");
     assert.deepEqual(w17Aot.p2, w17Vm.p2, "w17a_cfold: Direct Wasm32 AOT tap matches VM byte-for-byte");
 
-    return count + 5;
+    // Wave 19A: inline __w_mk_effect (cap-granted & cap-denied), __w_freeze (scalar/vnode/str), and ADT type-wide pred parity.
+    const w19Cases = [
+      ["w19a_eff_ok", [
+        "(caps log haptic)",
+        "(struct State (n i64))",
+        "(def init () -> State (make-State 1))",
+        "(def update ((s State) (ev Event)) (cons (make-State (+ (State-n s) 1)) (vec (make-effect 2 \"hello\") (make-effect 3 \"light\"))))",
+        "(def view ((s State)) (v-node 5 1 (vec (make-prop 100 (int->str (State-n s)))) (vec (make-bind 2 1)) nil (default-style) nil))",
+      ]],
+      ["w19a_eff_deny", [
+        "(struct State (n i64))",
+        "(def init () -> State (make-State 1))",
+        "(def update ((s State) (ev Event)) (cons (make-State (+ (State-n s) 1)) (vec (make-effect 2 \"denied\"))))",
+        "(def view ((s State)) (v-node 5 1 (vec (make-prop 100 (int->str (State-n s)))) (vec (make-bind 2 1)) nil (default-style) nil))",
+      ]],
+      ["w19a_eff_cross_deny", [
+        "(caps haptic)",
+        "(struct State (n i64))",
+        "(def init () -> State (make-State 1))",
+        "(def update ((s State) (ev Event)) (cons (make-State (+ (State-n s) 1)) (vec (make-effect 2 \"wrong-cap\"))))",
+        "(def view ((s State)) (v-node 5 1 (vec (make-prop 100 (int->str (State-n s)))) (vec (make-bind 2 1)) nil (default-style) nil))",
+      ]],
+      ["w19a_freeze", [
+        "(struct State (n i64) (s str))",
+        "(def init () -> State (make-State (freeze 42) (freeze \"abc\")))",
+        "(def update ((s State) (ev Event)) (let ((b (freeze t)) (z (freeze nil))) (cons (make-State (+ (State-n s) (if b (if z 0 1) 0)) (freeze (str-cat (State-s s) \"x\"))) nil)))",
+        "(def view ((s State)) (freeze (v-node 5 1 (vec (make-prop 100 (str-cat (State-s s) (int->str (State-n s))))) (vec (make-bind 2 1)) nil (default-style) nil)))",
+      ]],
+      ["w19a_adt_pred", [
+        "(data Act (Inc (d i64)) (Reset))",
+        "(struct State (n i64))",
+        "(def init () -> State (make-State 0))",
+        "(def update ((s State) (ev Event)) (let ((a (Inc 7)) (r (Reset))) (cons (make-State (+ (State-n s) (+ (if (act-p a) 10 0) (+ (if (Inc-p a) 5 0) (if (Inc-p r) 99 (if (act-p 123) 99 1)))))) nil)))",
+        "(def view ((s State)) (v-node 5 1 (vec (make-prop 100 (int->str (State-n s)))) (vec (make-bind 2 1)) nil (default-style) nil))",
+      ]],
+    ];
+    for (const [nm, lines] of w19Cases) {
+      const pfx = path.join(dir, nm);
+      fs.writeFileSync(`${pfx}.aln`, lines.join("\n"));
+      for (const [tool, ext] of [["examples/touch/emit_bytecode.aln", "ambc"], ["examples/touch/emit_wasm.aln", "aot.wasm"]]) {
+        const r = spawnSync(alienRun, ["--no-cache", "--lib-dir", "lib", tool, `${pfx}.aln`, `${pfx}.${ext}`],
+          { cwd: repo, encoding: "utf8", timeout: 30000 });
+        assert.equal(r.status, 0, `${tool} ${nm} failed: ${r.stdout || ""}${r.stderr || ""}${r.error || ""}`);
+      }
+      const vm = await runVm(pfx, AM_PROFILE_UI_V1);
+      const aot = await runAot(pfx, AM_PROFILE_UI_V1);
+      assert.deepEqual(aot.p1, vm.p1, `${nm}: Direct Wasm32 AOT boot matches VM byte-for-byte`);
+      assert.deepEqual(aot.p2, vm.p2, `${nm}: Direct Wasm32 AOT tap matches VM byte-for-byte`);
+    }
+
+    return count + 10;
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
