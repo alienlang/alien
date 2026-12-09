@@ -14,10 +14,11 @@
     corestate-gc-headroom corestate-max-seen-log-seq corestate-max-seen-ckpt-id
     corestate-has-more-obsolete corestate-obsolete-files corestate-pending-suspects
     corestate-loaded-segs corestate-loaded-logs corestate-loaded-bytes corestate-load-verified
-    corestate-cut-tbls corestate-open-end-gen corestate-active-structs corestate-staged-tids corestate-sub-specs
+    corestate-cut-tbls corestate-open-end-gen corestate-active-structs corestate-active-reg-seg
+    corestate-pending-reg-seg corestate-staged-tids corestate-sub-specs
     corestate-decode-budget corestate-last-staged-lsn corestate-last-published-ops corestate-last-dropped-pks
     StepOut make-stepout stepout-state stepout-resp stepout-poisoned
-    core-state-new core-state-with-eng core-state-with-live core-state-with-sync
+    core-state-new core-state-with-eng core-state-with-live core-state-with-sync core-state-with-reg-segs
     core-state-with-structs core-state-invalidate-struct core-state-poison core-state-clear-step-meta
     core-state-quiescent-p core-state-register-struct core-state-drop-struct
     core-profile-allows-struct-p core-profile-allows-seg-p core-structs-supported-p core-segs-supported-p
@@ -91,6 +92,8 @@
     (cut-tbls (map i64 en/TableSnap))
     (open-end-gen i64)
     (active-structs (list sg/StructEntry))
+    (active-reg-seg (? sg/SegEntry))
+    (pending-reg-seg (? sg/SegEntry))
     (staged-tids (map i64 StagedWriteInfo))
     (sub-specs (map i64 pr/Mv))
     (decode-budget i64)
@@ -109,7 +112,7 @@
     (let* ((lv0 (match (lv/live-empty (lv/LIVE-DEFAULT-SUBS)) ((res/Ok r) r) ((res/Err _) (error "live-empty"))))
            (bud (if (fx< decode-budget (pr/ADMP-VALUE-CHARGE)) (pr/ADMP-MAX-HEAP-BYTES) decode-budget)))
       (make-corestate profile 0 (PHASE-UNINIT) nil lv0 nil nil (sy/sync-mgr-empty) 0 0 -1 nil nil nil nil 0 0 0 0
-                      nil nil nil (map) (map) 0 nil (map) 0 nil (map) (map) bud 0 nil nil)))
+                      nil nil nil (map) (map) 0 nil (map) 0 nil nil nil (map) (map) bud 0 nil nil)))
 
   ;; Return a copy of st with updated Engine.
   (def core-state-with-eng ((st CoreState) (eng (? en/Engine))) -> CoreState
@@ -122,7 +125,8 @@
                     (corestate-has-more-obsolete st) (corestate-obsolete-files st) (corestate-pending-suspects st)
                     (corestate-loaded-segs st) (corestate-loaded-logs st) (corestate-loaded-bytes st)
                     (corestate-load-verified st) (corestate-cut-tbls st) (corestate-open-end-gen st)
-                    (corestate-active-structs st) (corestate-staged-tids st) (corestate-sub-specs st)
+                    (corestate-active-structs st) (corestate-active-reg-seg st) (corestate-pending-reg-seg st)
+                    (corestate-staged-tids st) (corestate-sub-specs st)
                     (corestate-decode-budget st) (corestate-last-staged-lsn st) (corestate-last-published-ops st)
                     (corestate-last-dropped-pks st)))
 
@@ -137,6 +141,7 @@
                     (corestate-obsolete-files st) (corestate-pending-suspects st) (corestate-loaded-segs st)
                     (corestate-loaded-logs st) (corestate-loaded-bytes st) (corestate-load-verified st)
                     (corestate-cut-tbls st) (corestate-open-end-gen st) (corestate-active-structs st)
+                    (corestate-active-reg-seg st) (corestate-pending-reg-seg st)
                     (corestate-staged-tids st) specs (corestate-decode-budget st) (corestate-last-staged-lsn st)
                     (corestate-last-published-ops st) (corestate-last-dropped-pks st)))
 
@@ -151,9 +156,26 @@
                     (corestate-max-seen-ckpt-id st) (corestate-has-more-obsolete st) (corestate-obsolete-files st)
                     (corestate-pending-suspects st) (corestate-loaded-segs st) (corestate-loaded-logs st)
                     (corestate-loaded-bytes st) (corestate-load-verified st) (corestate-cut-tbls st)
-                    (corestate-open-end-gen st) (corestate-active-structs st) (corestate-staged-tids st)
+                    (corestate-open-end-gen st) (corestate-active-structs st) (corestate-active-reg-seg st)
+                    (corestate-pending-reg-seg st) (corestate-staged-tids st)
                     (corestate-sub-specs st) (corestate-decode-budget st) (corestate-last-staged-lsn st)
                     (corestate-last-published-ops st) (corestate-last-dropped-pks st)))
+
+  ;; Return a copy of st with updated Engine, active-reg-seg, and pending-reg-seg (tracks ADRG across checkpoints/rotations).
+  (def core-state-with-reg-segs ((st CoreState) (eng (? en/Engine)) (act (? sg/SegEntry)) (pend (? sg/SegEntry)))
+      -> CoreState
+    (make-corestate (corestate-profile st) (corestate-handle-id st) (corestate-phase st) eng
+                    (corestate-live st) (corestate-sync-rep st) (corestate-staged-sync-rep st)
+                    (corestate-sync-mgr st) (corestate-pending-group-lsn st) (corestate-pending-flush-lsn st)
+                    (corestate-sel-slot st) (corestate-sel-manifest st) (corestate-require-writable st)
+                    (corestate-read-only-req st) (corestate-dur-degraded st) (corestate-open-free-bytes st)
+                    (corestate-gc-headroom st) (corestate-max-seen-log-seq st) (corestate-max-seen-ckpt-id st)
+                    (corestate-has-more-obsolete st) (corestate-obsolete-files st) (corestate-pending-suspects st)
+                    (corestate-loaded-segs st) (corestate-loaded-logs st) (corestate-loaded-bytes st)
+                    (corestate-load-verified st) (corestate-cut-tbls st) (corestate-open-end-gen st)
+                    (corestate-active-structs st) act pend (corestate-staged-tids st) (corestate-sub-specs st)
+                    (corestate-decode-budget st) (corestate-last-staged-lsn st) (corestate-last-published-ops st)
+                    (corestate-last-dropped-pks st)))
 
   ;; Return a copy of st with updated active-structs list.
   (def core-state-with-structs ((st CoreState) (structs (list sg/StructEntry))) -> CoreState
@@ -166,6 +188,7 @@
                     (corestate-has-more-obsolete st) (corestate-obsolete-files st) (corestate-pending-suspects st)
                     (corestate-loaded-segs st) (corestate-loaded-logs st) (corestate-loaded-bytes st)
                     (corestate-load-verified st) (corestate-cut-tbls st) (corestate-open-end-gen st) structs
+                    (corestate-active-reg-seg st) (corestate-pending-reg-seg st)
                     (corestate-staged-tids st) (corestate-sub-specs st) (corestate-decode-budget st)
                     (corestate-last-staged-lsn st) (corestate-last-published-ops st)
                     (corestate-last-dropped-pks st)))
@@ -185,7 +208,8 @@
                       (corestate-has-more-obsolete st) (corestate-obsolete-files st) (corestate-pending-suspects st)
                       (corestate-loaded-segs st) (corestate-loaded-logs st) (corestate-loaded-bytes st)
                       (corestate-load-verified st) (corestate-cut-tbls st) (corestate-open-end-gen st)
-                      (corestate-active-structs st) (corestate-staged-tids st) (corestate-sub-specs st)
+                      (corestate-active-structs st) (corestate-active-reg-seg st) (corestate-pending-reg-seg st)
+                      (corestate-staged-tids st) (corestate-sub-specs st)
                       (corestate-decode-budget st) 0 nil nil)))
 
   ;; Return a copy of st with live subscriptions referencing struct-id invalidated at pub-lsn.
@@ -203,6 +227,7 @@
                     (corestate-require-writable st) t t (corestate-open-free-bytes st) (corestate-gc-headroom st)
                     (corestate-max-seen-log-seq st) (corestate-max-seen-ckpt-id st) nil
                     (corestate-obsolete-files st) nil (map) (map) 0 nil (map) 0 (corestate-active-structs st)
+                    (corestate-active-reg-seg st) nil
                     (map) (corestate-sub-specs st) (corestate-decode-budget st) 0 nil nil))
 
   ;; True iff handle is READY, writable, has no staged transactions, and durable frontier equals published LSN.
@@ -282,7 +307,14 @@
       ((not (core-profile-allows-seg-p profile (sg/segentry-kind (car xs)))) nil)
       (t (core-segs-supported-p profile (cdr xs)))))
 
-  ;; Rewrite an encoded ADMN v1 manifest slot to carry structs (and optional extra SegEntry) with valid CRC32C.
+  ;; Drop any existing SEG-KIND-REGISTERS entry from segs (so patch-manifest-ckpt never duplicates register segs).
+  (def- drop-reg-segs ((segs (list sg/SegEntry)) (acc (list sg/SegEntry))) -> (list sg/SegEntry)
+    (cond
+      ((null segs) (reverse acc))
+      ((fx= (sg/segentry-kind (car segs)) (sg/SEG-KIND-REGISTERS)) (drop-reg-segs (cdr segs) acc))
+      (t (drop-reg-segs (cdr segs) (cons (car segs) acc)))))
+
+  ;; Rewrite an encoded ADMN v1 manifest slot to carry structs (and optional register SegEntry) with valid CRC32C.
   (def patch-manifest-ckpt ((mb str) (structs (list sg/StructEntry)) (extra-seg (? sg/SegEntry)))
       -> (res/Result str i64)
     (if (and (null structs) (null extra-seg))
@@ -290,7 +322,9 @@
       (match (sg/admn-decode mb)
         ((res/Err _) (res/Err (sc/STATUS-BAD-REQUEST)))
         ((res/Ok m)
-         (let* ((segs (if (null extra-seg) (sg/manifest-segs m) (append (sg/manifest-segs m) (list extra-seg))))
+         (let* ((segs (if (null extra-seg)
+                        (sg/manifest-segs m)
+                        (append (drop-reg-segs (sg/manifest-segs m) nil) (list extra-seg))))
                 (m2 (sg/make-manifest (sg/manifest-generation m) (sg/manifest-dur-mode m) (sg/manifest-dur-class m)
                                       (sg/manifest-heap-budget m) (sg/manifest-schema-fp m)
                                       (sg/manifest-schema-version m) (sg/manifest-cut-lsn m)
