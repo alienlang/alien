@@ -4822,26 +4822,31 @@ func xaAirOptSroaInlRtP(rtName any, dataKinds any) any {
 					return alOr(
 						xaWordRtBitopP(rtName),
 						func() any {
-							return (alEqual(rtName, "rt_val_to_raw_i64") ||
-								alEqual(rtName, "rt_i64_to_val") ||
-								alEqual(rtName, "rt_b_vec_ref") ||
-								alEqual(rtName, "rt_b_f64") ||
-								alEqual(rtName, "rt_b_f64_add") ||
-								alEqual(rtName, "rt_b_f64_sub") ||
-								alEqual(rtName, "rt_b_f64_mul") ||
-								alEqual(rtName, "rt_b_f64_div") ||
-								alEqual(rtName, "rt_b_f64_lt") ||
-								alEqual(rtName, "rt_b_f64_gt") ||
-								alEqual(rtName, "rt_b_f64_eq") ||
-								alEqual(rtName, "rt_b_f64_sqrt") ||
-								alEqual(rtName, "rt_b_f64_to_int") ||
-								alEqual(rtName, "rt_b_f64_to_bits") ||
-								alEqual(rtName, "rt_b_bits_to_f64") ||
-								alEqual(rtName, "rt_b_f64_vec_ref") ||
-								alEqual(rtName, "rt_b_f32_vec_ref") ||
-								alEqual(rtName, "rt_b_i64_vec_ref") ||
-								alEqual(rtName, "rt_b_i32_vec_ref") ||
-								alEqual(rtName, "rt_b_u8_vec_ref"))
+							return alOr(
+								xaWordRtFixP(rtName),
+								func() any {
+									return (alEqual(rtName, "rt_val_to_raw_i64") ||
+										alEqual(rtName, "rt_i64_to_val") ||
+										alEqual(rtName, "rt_b_vec_ref") ||
+										alEqual(rtName, "rt_b_f64") ||
+										alEqual(rtName, "rt_b_f64_add") ||
+										alEqual(rtName, "rt_b_f64_sub") ||
+										alEqual(rtName, "rt_b_f64_mul") ||
+										alEqual(rtName, "rt_b_f64_div") ||
+										alEqual(rtName, "rt_b_f64_lt") ||
+										alEqual(rtName, "rt_b_f64_gt") ||
+										alEqual(rtName, "rt_b_f64_eq") ||
+										alEqual(rtName, "rt_b_f64_sqrt") ||
+										alEqual(rtName, "rt_b_f64_to_int") ||
+										alEqual(rtName, "rt_b_f64_to_bits") ||
+										alEqual(rtName, "rt_b_bits_to_f64") ||
+										alEqual(rtName, "rt_b_f64_vec_ref") ||
+										alEqual(rtName, "rt_b_f32_vec_ref") ||
+										alEqual(rtName, "rt_b_i64_vec_ref") ||
+										alEqual(rtName, "rt_b_i32_vec_ref") ||
+										alEqual(rtName, "rt_b_u8_vec_ref"))
+								},
+							)
 						},
 					)
 				},

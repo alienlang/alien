@@ -2416,16 +2416,33 @@ inline AlVal al_monitor(const AlVal&) { return nullptr; }
   const auto call_rej = xal_st_all_rejected_with_p(calls, needle);
   const auto val_rej = xal_st_all_rejected_with_p(al_append(values, alias), needle);
   const auto sh = "(trait (Sh a) (shw ((x a)) -> str)) (impl (Sh i64) (def shw ((x i64)) -> str \"i\")) (def (bad (a Sh)) ((x a) (s str)) -> a ";
-  const auto t9c_rej = xal_st_all_rejected_with_p(
-    al_list(
-      al_cat(sh, "(bytes-find-byte s 0 60))"),
-      al_cat(sh, "(bytes-find-html-special s 0))"),
-      al_cat(sh, "(crc32-ieee-str 0 s 0 0))"),
-      al_cat(sh, "(crc32-ieee-u8-vec 0 (u8-vec-make 0 0) 0 0))"),
-      al_cat(sh, "(adler32-update 1 s 0 0))"),
-      al_cat(sh, "(adler32-combine 1 1 0))")
+  const auto t9c_rej = al_and(
+    xal_st_all_rejected_with_p(
+      al_list(
+        al_cat(sh, "(bytes-find-byte s 0 60))"),
+        al_cat(sh, "(bytes-find-html-special s 0))"),
+        al_cat(sh, "(crc32-ieee-str 0 s 0 0))"),
+        al_cat(sh, "(crc32-ieee-u8-vec 0 (u8-vec-make 0 0) 0 0))"),
+        al_cat(sh, "(adler32-update 1 s 0 0))"),
+        al_cat(sh, "(adler32-combine 1 1 0))"),
+        al_cat(sh, "(u8-vec-u16-at (u8-vec-make 8 0) 0))"),
+        al_cat(sh, "(u8-vec-u32-at (u8-vec-make 8 0) 0))"),
+        al_cat(sh, "(u8-vec-u56-at (u8-vec-make 8 0) 0))")
+      ),
+      "Trait error: return in constrained generic bad expected a, got i64"
     ),
-    "Trait error: return in constrained generic bad expected a, got i64"
+    [&]() -> AlVal {
+      return xal_st_all_rejected_with_p(
+        al_list(
+          al_cat(sh, "(u8-vec-set-u16 (u8-vec-make 8 0) 0 1))"),
+          al_cat(sh, "(u8-vec-set-u32 (u8-vec-make 8 0) 0 1))"),
+          al_cat(sh, "(u8-vec-set-u56 (u8-vec-make 8 0) 0 1))"),
+          al_cat(sh, "(u8-vec-copy (u8-vec-make 8 0) 0 (u8-vec-make 8 0) 0 0))"),
+          al_cat(sh, "(u8-vec-fill (u8-vec-make 8 0) 0 0 0))")
+        ),
+        "Trait error: return in constrained generic bad expected a, got u8-vec"
+      );
+    }
   );
   const auto pass = al_and(
     call_rej,

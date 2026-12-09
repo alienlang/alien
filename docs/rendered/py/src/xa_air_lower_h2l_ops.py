@@ -3800,6 +3800,23 @@ def xa_air_h2l_lower_rt_access(ins, dsts, orig_args, args, facts, src, attrs, va
             else xa_air_h2l_arg_fix_p(3, None, orig_args, args, kmap, valtbl, blocks)
         )
         return xa_air_h2l_emit_packed_set(ek, args, kv, ki, kx, dst, st0)
+    elif ((not (dst is None)) and
+        (xa_word_u8set_width(cname) > 0) and
+        al_num_eq(xa_list_len(args), 4) and
+        al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) and
+        al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val") and
+        al_equal(xa_air_v_op_type(nth(2, args), valtbl), "val") and
+        al_equal(xa_air_v_op_type(nth(3, args), valtbl), "val")):
+        w = xa_word_u8set_width(cname)
+        kv = xa_air_h2l_arg_kind_p(1, ak1, orig_args, args, kmap, "u8-vec")
+        ck = xa_air_h2l_const_nonneg_idx(nth(2, args), None, xa_air_h2l_const_fixnum(nth(2, args), valtbl, blocks), 268435450)
+        ki = (
+            True
+            if (not (ck is None))
+            else xa_air_h2l_arg_fix_p(2, ak2, orig_args, args, kmap, valtbl, blocks)
+        )
+        kx = xa_air_h2l_arg_fix_p(3, None, orig_args, args, kmap, valtbl, blocks)
+        return xa_air_h2l_word_emit_u8set(w, args, kv, ki, kx, ck, dst, st0)
     elif (al_equal(cname, "rt_fbip_strbuf_push_byte") and
         (not (dst is None)) and
         al_num_eq(xa_list_len(args), 3) and

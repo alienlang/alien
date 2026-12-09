@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 43 fns, 0 structs | 3 effectful]
+// [Alien pure view (cpp) | 45 fns, 0 structs | 3 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1129,10 +1129,120 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   };
 }
 
-/// All machine-only csp-v1 negative fixtures.
+/// Build an unprivileged AIR-bound AArch64 MIR dump with one function `fname` and instruction list `insts`.
+// local
+[[nodiscard]] std::vector<AlVal> xav_a64_l2_air_dump(std::string fname, std::vector<AlVal> insts) {
+  return std::vector<AlVal>{
+    al_sym("xa-air-a64-mir-dump-v2"),
+    "l2-neg",
+    nullptr,
+    al_list(
+      al_sym("air-module"),
+      al_sym("m"),
+      al_list(
+        al_sym("func"),
+        al_sym(fname),
+        sexp(sexp(al_sym("a"), al_sym("val"))),
+        al_sym("->"),
+        sexp(al_sym("val")),
+        sexp(al_sym("attrs"), al_sym("noguard")),
+        sexp(
+          al_sym("block"),
+          al_sym("b0"),
+          sexp(sexp(al_sym("a"), al_sym("val"))),
+          sexp(al_sym("ret"), al_sym("a"))
+        )
+      )
+    ),
+    al_list(
+      al_list(
+        fname,
+        int64_t{0},
+        int64_t{16},
+        true,
+        insts,
+        nullptr,
+        sexp(al_sym("ev"), int64_t{1})
+      )
+    ),
+  };
+}
+
+/// L2-Opus (privileged D4a/system opcodes in unprivileged AArch64 AIR-bound MIR) and L1-Opus (large rt_alloc > 32768 B).
+// local
+[[nodiscard]] std::vector<AlVal> xav_a64_neg_l2_cases() {
+  return std::vector<AlVal>{
+    al_list(
+      "l2-neg-a64-unpriv-air-msr",
+      nullptr,
+      xav_a64_l2_air_dump(
+        "xfn_a64l2_1",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_a64l2_1"),
+          sexp(al_sym("msr-sysreg"), int64_t{0}, int64_t{24345}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "xfn_a64l2_1@1: forbidden privileged/system instruction in unprivileged AIR-bound MIR: msr-sysreg"
+    ),
+    al_list(
+      "l2-neg-a64-unpriv-air-dc-ivac",
+      nullptr,
+      xav_a64_l2_air_dump(
+        "xfn_a64l2_2",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_a64l2_2"),
+          sexp(al_sym("dc-ivac"), int64_t{0}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "xfn_a64l2_2@1: forbidden privileged/system instruction in unprivileged AIR-bound MIR: dc-ivac"
+    ),
+    al_list(
+      "l2-neg-a64-unpriv-air-wfi-dead",
+      nullptr,
+      xav_a64_l2_air_dump(
+        "xfn_a64l2_3",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_a64l2_3"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("ret")),
+          sexp(al_sym("wfi"))
+        )
+      ),
+      "xfn_a64l2_3@3: forbidden privileged/system instruction in unprivileged AIR-bound MIR: wfi"
+    ),
+    al_list(
+      "l1-neg-a64-x27-large-rt-alloc",
+      nullptr,
+      xav_a64_csp_t_dump(
+        "xfn_a64l1_1",
+        int64_t{0},
+        sexp(
+          sexp(al_sym("lbl"), "xfn_a64l1_1"),
+          sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+          sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+          sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{16}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{16}, int64_t{1}),
+          sexp(al_sym("bl"), "rt_alloc"),
+          sexp(al_sym("add-i"), int64_t{27}, int64_t{0}, int64_t{8}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+          sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+          sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "xfn_a64l1_1@6: unaligned or unchecked batch bump on x27 after rt_alloc"
+    ),
+  };
+}
+
+/// All machine-only csp-v1 and L2-Opus AIR-bound negative fixtures.
 // local
 [[nodiscard]] std::vector<AlVal> xav_a64_neg_csp_cases() {
-  return al_append(xav_a64_neg_csp_cases_a(), al_append(xav_a64_neg_csp_cases_b(), xav_a64_neg_csp_cases_c()));
+  return al_append(xav_a64_neg_csp_cases_a(), al_append(xav_a64_neg_csp_cases_b(), al_append(xav_a64_neg_csp_cases_c(), xav_a64_neg_l2_cases())));
 }
 
 /// `xs` without its first `k` elements.

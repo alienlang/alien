@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 151 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 149 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -3917,117 +3917,6 @@ function xavA64StepCsFp(ins: readonly unknown[], st: readonly unknown[], dirty: 
   }
 }
 
-/** Resolve a base register to its exact `x28` TC offset if it is `x28` or in `tc-ptrs`, else `(values nil 0)`. */
-// local
-function xavA64TcBaseOff(base: bigint, tcPtrs: XaiIntIntMap): [boolean, bigint] {
-  if ((base === 28n)) {
-    return [true, 0n];
-  } else if (tcPtrs.has(base)) {
-    return [true, (tcPtrs.get(base) ?? null)];
-  } else {
-    return [null, 0n];
-  }
-}
-
-/**
- * Verify heap/TC register (`x26`, `x27`, `x28`) and platform register (`x18`) write legality, returning
- * `(values err new-hp-rem)` where every bump of `x27` must prove `x27' <= x26` via `hp-cand` or `hp-rem`.
- */
-// local
-function xavA64CheckReservedWrites(ins: readonly unknown[], st: readonly unknown[], wmask: bigint, strictP: boolean, fnName: string, idx: bigint): [string, bigint] {
-  const op = head(ins);
-  const hpRem = al_at(st, 10n);
-  const consts = al_at(st, 13n);
-  const tcPtrs = al_at(st, 14n);
-  const flags = al_at(st, 20n);
-  if ((!((wmask & xavBit(18n)) === 0n))) {
-    return [(fnName + "@" + al_str(idx) + ": forbidden write to platform register x18"), 0n];
-  } else if ((!((wmask & xavBit(28n)) === 0n))) {
-    return [(fnName + "@" + al_str(idx) + ": forbidden modification of TC register x28"), 0n];
-  } else if ((!((wmask & xavBit(26n)) === 0n))) {
-    if (((!al_truthy(strictP)) &&
-      (al_eq(op, sym("ldr-x")) || al_eq(op, sym("ldur-x"))) &&
-      (xavI1(ins) === 26n))) {
-      const [isTc, toff] = xavA64TcBaseOff(xavI2(ins), tcPtrs);
-      if ((al_truthy(isTc) && (al_wrap((toff + xavI3(ins))) === 70024n))) {
-        return ["", 0n];
-      } else {
-        return [(fnName + "@" + al_str(idx) + ": forbidden modification of heap-limit register x26"), 0n];
-      }
-    } else {
-      return [(fnName + "@" + al_str(idx) + ": forbidden modification of heap-limit register x26"), 0n];
-    }
-  } else if ((!((wmask & xavBit(27n)) === 0n))) {
-    if (((al_eq(op, sym("add-i")) || al_eq(op, sym("add-i12"))) &&
-      (xavI1(ins) === 27n) &&
-      (xavI2(ins) === 27n))) {
-      const step = (al_eq(op, sym("add-i12")) ? al_wrap((xavI3(ins) * 4096n)) : xavI3(ins));
-      if (((step <= 0n) || (!((step & 7n) === 0n)))) {
-        return [(fnName + "@" + al_str(idx) + ": unaligned or non-positive heap pointer bump on x27"), 0n];
-      } else if ((step > hpRem)) {
-        return [(fnName + "@" + al_str(idx) + ": unchecked heap pointer bump on x27 without x26 limit proof"), 0n];
-      } else {
-        return ["", al_wrap((hpRem - step))];
-      }
-    } else if (((al_eq(op, sym("add-r")) || al_eq(op, sym("add-ext"))) &&
-      (xavI1(ins) === 27n) &&
-      (xavI2(ins) === 27n) &&
-      consts.has(xavI3(ins)))) {
-      const step = (consts.get(xavI3(ins)) ?? null);
-      if (((step > 0n) && ((step & 7n) === 0n) && (step <= hpRem))) {
-        return ["", al_wrap((hpRem - step))];
-      } else {
-        return [(fnName + "@" + al_str(idx) + ": unchecked heap pointer bump on x27 without x26 limit proof"), 0n];
-      }
-    } else if ((al_eq(op, sym("mov-rr")) &&
-      (xavI1(ins) === 27n) &&
-      (xavI2(ins) < 31n) &&
-      (!((al_at(st, 9n) & xavBit(xavI2(ins))) === 0n)))) {
-      return ["", 0n];
-    } else if (((al_eq(op, sym("add-i")) || al_eq(op, sym("add-i12"))) &&
-      (xavI1(ins) === 27n) &&
-      (xavI2(ins) === 0n) &&
-      (!((flags & 1n) === 0n)))) {
-      const step = (al_eq(op, sym("add-i12")) ? al_wrap((xavI3(ins) * 4096n)) : xavI3(ins));
-      if (((step > 0n) && ((step & 7n) === 0n) && (step <= hpRem))) {
-        return ["", al_wrap((hpRem - step))];
-      } else {
-        return [(fnName + "@" + al_str(idx) + ": unaligned or unchecked batch bump on x27 after rt_alloc"), 0n];
-      }
-    } else if ((al_eq(op, sym("add-r")) &&
-      (xavI1(ins) === 27n) &&
-      (xavI2(ins) === 0n) &&
-      (!((flags & 1n) === 0n)) &&
-      consts.has(xavI3(ins)))) {
-      const step = (consts.get(xavI3(ins)) ?? null);
-      if (((step > 0n) && ((step & 7n) === 0n) && (step <= hpRem))) {
-        return ["", al_wrap((hpRem - step))];
-      } else {
-        return [(fnName + "@" + al_str(idx) + ": unaligned or unchecked batch bump on x27 after rt_alloc"), 0n];
-      }
-    } else if (((!al_truthy(strictP)) &&
-      (al_eq(op, sym("ldr-x")) || al_eq(op, sym("ldur-x"))) &&
-      (xavI1(ins) === 27n))) {
-      const [isTc, toff] = xavA64TcBaseOff(xavI2(ins), tcPtrs);
-      if ((al_truthy(isTc) && (al_wrap((toff + xavI3(ins))) === 70016n))) {
-        return ["", 0n];
-      } else {
-        return [(fnName + "@" + al_str(idx) + ": corrupted heap pointer x27"), 0n];
-      }
-    } else {
-      return [(fnName + "@" + al_str(idx) + ": corrupted heap pointer x27"), 0n];
-    }
-  } else {
-    if ((al_eq(op, sym("bl")) && al_equal(xavI1(ins), "rt_alloc"))) {
-      return ["", ((consts.has(0n) && ((consts.get(0n) ?? null) > 0n)) ? (consts.get(0n) ?? null) : 0n)];
-    } else if ((al_eq(op, sym("bl")) || al_eq(op, sym("blr")))) {
-      return ["", 0n];
-    } else {
-      return ["", hpRem];
-    }
-  }
-}
-
 /** Advance per-GPR unsigned upper bounds `(ubnds, um)` across one AArch64 instruction. */
 // local
 function xavA64StepUbnds(ins: readonly unknown[], ubnds: XaiIntIntMap, um: bigint, wmask: bigint): [XaiIntIntMap, bigint] {
@@ -6612,7 +6501,14 @@ export function xavA64VerifyFormRt(form: unknown, rtTbls: readonly unknown[]): [
       } else if ((mirFns === null)) {
         return [true, "OK", al_wrap((nfH + nfL)), 0n, 0n];
       } else {
-        const dup = xavA64DupEntryErr(mirFns, new Map(), al_equal(mode, "a64-alien-s"));
+        const dup = al_or(
+          xavA64DupEntryErr(mirFns, new Map(), al_equal(mode, "a64-alien-s")),
+          () => (
+            ((!al_truthy(strictP)) && ((!(hmod === null)) || (!(lmod === null))))
+              ? xavA64CheckUnprivD4aFns(mirFns)
+              : null
+          )
+        );
         if ((!(dup === null))) {
           return [null, ("[" + mode + " A64-MIR] " + dup), al_wrap((nfH + nfL)), 0n, 0n];
         } else {

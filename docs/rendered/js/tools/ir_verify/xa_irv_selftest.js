@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 91 fns, 0 structs | 26 effectful]
+// [Alien pure view (js) | 92 fns, 0 structs | 26 effectful]
 // effects: sys-exec=1, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -517,6 +517,48 @@ function xavAirMirPosGroup02() {
   ];
 }
 
+/** Builtin closure-name fixture covering strbuf, bytes scanners, fd reads/writes, FFI, and u8-vec word/copy/fill. */
+// local
+/** @returns {[unknown, unknown]} */
+function xavAirPosBuiltinCloFixture() {
+  return cons(
+    "air-pos-r28-builtin-clo-strbuf-fd",
+    [
+      sym("air-module"),
+      sym("m"),
+      [
+        sym("func"),
+        sym("f"),
+        null,
+        sym("->"),
+        [sym("val")],
+        [
+          sym("block"),
+          sym("entry"),
+          null,
+          [sym("="), [sym("a"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("strbuf-new")]]],
+          [sym("="), [sym("b"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("bytes-find-non-ascii")]]],
+          [sym("="), [sym("c"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("sys-fd-read-ptr")]]],
+          [sym("="), [sym("d"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("u8-vec-copy-str")]]],
+          [sym("="), [sym("e"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("ffi-memcpy")]]],
+          [sym("="), [sym("f"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("u8-vec-copy-str-2d")]]],
+          [sym("="), [sym("g"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("u8-vec-blit-2d")]]],
+          [sym("="), [sym("h"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("bytes-find-html-special")]]],
+          [sym("="), [sym("i"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("u8-vec-u16-at")]]],
+          [sym("="), [sym("j"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("u8-vec-u32-at")]]],
+          [sym("="), [sym("k"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("u8-vec-u56-at")]]],
+          [sym("="), [sym("l"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("u8-vec-set-u16")]]],
+          [sym("="), [sym("m"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("u8-vec-set-u32")]]],
+          [sym("="), [sym("n"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("u8-vec-set-u56")]]],
+          [sym("="), [sym("o"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("u8-vec-copy")]]],
+          [sym("="), [sym("p"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("u8-vec-fill")]]],
+          [sym("ret"), sym("a")]
+        ]
+      ]
+    ]
+  );
+}
+
 /** Positive MIR fixtures 03, entries 32-51 of xav-air-mir-positive-tests, in original suite order. */
 // local
 /** @returns {readonly unknown[]} */
@@ -655,34 +697,7 @@ function xavAirMirPosGroup03() {
     xavAmirPos("air-mir-pos-sibvec", "xfn_sibvec_pos_1", 0n, true, [0n, "xfn_sibvec_pos_1"], [210n, 0n, 7n, 6n, 0n, 0n, 0n], [210n, 15n, 12n, 13n, 8n, 3n, 1n], [210n, 8n, 13n, 12n, -129n, 0n, 2n], [210n, 9n, 7n, 1n, 4096n, 3n, 3n], [211n, 7n, 6n, 15n, 0n, 0n, 0n], [211n, 7n, 6n, 8n, 127n, 3n, 1n], [211n, 6n, 7n, 0n, -128n, 0n, 2n], [211n, 6n, 7n, 9n, 128n, 3n, 3n], [1n, 0n, 7n], [21n]),
     xavAmirPos("air-mir-pos-s2-io-fence-op186", "xfn_s2_pos_1", 0n, true, [0n, "xfn_s2_pos_1"], [1n, 0n, 7n], [186n, 0n], [186n, 1n], [186n, 2n], [21n]),
     xavAmirPos("air-mir-pos-o2r37-quad-label-lrip-classes", "xfn_o2r37_pos_5", 0n, true, [0n, "xfn_o2r37_pos_5"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [7n, 30n], [0n, ".Ldat_o2r37_pos_5"], [47n, "xstr_0"], [47n, "xfn_o2r37_pos_5"], [47n, "std_xclo:foo_xfn_1"], [0n, 30n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    cons(
-      "air-pos-r28-builtin-clo-strbuf-fd",
-      [
-        sym("air-module"),
-        sym("m"),
-        [
-          sym("func"),
-          sym("f"),
-          null,
-          sym("->"),
-          [sym("val")],
-          [
-            sym("block"),
-            sym("entry"),
-            null,
-            [sym("="), [sym("a"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("strbuf-new")]]],
-            [sym("="), [sym("b"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("bytes-find-non-ascii")]]],
-            [sym("="), [sym("c"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("sys-fd-read-ptr")]]],
-            [sym("="), [sym("d"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("u8-vec-copy-str")]]],
-            [sym("="), [sym("e"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("ffi-memcpy")]]],
-            [sym("="), [sym("f"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("u8-vec-copy-str-2d")]]],
-            [sym("="), [sym("g"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("u8-vec-blit-2d")]]],
-            [sym("="), [sym("h"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("bytes-find-html-special")]]],
-            [sym("ret"), sym("a")]
-          ]
-        ]
-      ]
-    ),
+    xavAirPosBuiltinCloFixture(),
     xavAmirPos("air-mir-pos-r61-leasib-scale3-fx", "xfn_n3r61_pos_1", 2n, true, [0n, "xfn_n3r61_pos_1"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [24n, 0n, 0n], [24n, 1n, 1n], [148n, 3n, 1n, 0n, 3n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirPos("air-mir-pos-r61-shl3-fx", "xfn_n3r61_pos_2", 2n, true, [0n, "xfn_n3r61_pos_2"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [24n, 0n, 0n], [34n, 0n, 3n], [1n, 3n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirPos("air-mir-pos-r63-handler-clears-adr-rax", "xfn_n3r63_pos_1", 4n, true, [0n, "xfn_n3r63_pos_1"], [18n, 5n], [1n, 5n, 4n], [20n, 4n], [18n, 3n], [18n, 14n], [18n, 15n], [20n, 7n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [14n, 2n, 1n, 32n], [70n, 0n, 0n], [11n, 0n, 63392n], [22n, 2n, 0n], [5n, "ae", "rt_err_catch_depth"], [7n, 11n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [0n, 11n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [15n, 0n, 12n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [2n, 0n, 5n, 8n], [4n, 7n, 7n], [9n, "rt_b_cons"], [70n, 11n, 208n], [2n, 11n, 11n, 0n], [71n, 208n, 11n], [2n, 3n, 5n, -16n], [2n, 14n, 5n, -24n], [2n, 15n, 5n, -32n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [2n, 3n, 5n, -16n], [2n, 14n, 5n, -24n], [2n, 15n, 5n, -32n], [3n, 5n, -40n, 0n], [4n, 7n, 7n], [4n, 6n, 7n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [2n, 14n, 5n, -24n], [2n, 15n, 5n, -32n], [1n, 4n, 5n], [19n, 5n], [21n])
@@ -4014,7 +4029,7 @@ function xavAirNegExpectedGroup07() {
       "air-mir-neg-w7-funcall-argv0-alu",
       "xfn_w7c_8@9: closure dispatcher rt_b_funcall called with a forged closure in argv[0]"
     ),
-    cons("air-mir-neg-w7-inline-fake-closure", "xfn_w7c_9@10: unverified jmp-r target r11"),
+    cons("air-mir-neg-w7-inline-fake-closure", "xfn_w7c_9@13: unverified jmp-r target r11"),
     cons("air-mir-neg-w7-param-offset-closure", "xfn_w7c_10@7: unverified jmp-r target r11"),
     cons(
       "air-mir-neg-w7-env-not-guarded",

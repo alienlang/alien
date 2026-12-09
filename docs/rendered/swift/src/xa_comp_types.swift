@@ -1539,8 +1539,11 @@ func xaTypBuiltinVec3Arg(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
         return 1
     } else if (argc == 1 && xaStrIn(hn, "u8-vec-len", "u8-vec-sum") != nil) {
         return "u8-vec"
-    } else if ((argc == 2 && hn == "u8-vec-ref") ||
-        (argc == 3 && xaStrIn(hn, "u8-vec-set", "u8-vec-find") != nil)) {
+    } else if ((argc == 2 &&
+            xaStrIn(hn, "u8-vec-ref", "u8-vec-u16-at", "u8-vec-u32-at", "u8-vec-u56-at") != nil) ||
+        (argc == 3 &&
+            xaStrIn(hn, "u8-vec-set", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56", "u8-vec-find") != nil) ||
+        (argc == 4 && hn == "u8-vec-fill")) {
         if idx == 0 {
             return "u8-vec"
         } else {
@@ -1561,6 +1564,12 @@ func xaTypBuiltinVec3Arg(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
             return "u8-vec"
         } else if idx == 4 {
             return "str"
+        } else {
+            return 1
+        }
+    } else if (argc == 5 && hn == "u8-vec-copy") {
+        if (idx == 0 || idx == 2) {
+            return "u8-vec"
         } else {
             return 1
         }
