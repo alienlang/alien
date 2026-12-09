@@ -183,9 +183,35 @@
         (xav-a64-csp-v2 "xfn_cspt" 5 ab (funcall cs (xav-a64-csp-t-ev ab) '((calls (24 (call "rt_b_error") 1) (24 (call "rt_b_error") 1)))))
         "duplicate call record"))))
 
-;; All machine-only csp-v1 negative fixtures.
+;; Build an unprivileged AIR-bound AArch64 MIR dump with one function `fname` and instruction list `insts`.
+(def- xav-a64-l2-air-dump ((fname str) (insts list)) -> list
+  (list 'xa-air-a64-mir-dump-v2 "l2-neg" nil
+    (list 'air-module 'm (list 'func (string-to-symbol fname) '((a val)) '-> '(val) '(attrs noguard)
+                               '(block b0 ((a val)) (ret a))))
+    (list (list fname 0 16 t insts nil '(ev 1)))))
+
+;; L2-Opus (privileged D4a/system opcodes in unprivileged AArch64 AIR-bound MIR) and L1-Opus (large rt_alloc > 32768 B).
+(def- xav-a64-neg-l2-cases () -> list
+  (list
+    (list "l2-neg-a64-unpriv-air-msr" nil
+      (xav-a64-l2-air-dump "xfn_a64l2_1" '((lbl "xfn_a64l2_1") (msr-sysreg 0 24345) (movz 0 7 0) (ret)))
+      "xfn_a64l2_1@1: forbidden privileged/system instruction in unprivileged AIR-bound MIR: msr-sysreg")
+    (list "l2-neg-a64-unpriv-air-dc-ivac" nil
+      (xav-a64-l2-air-dump "xfn_a64l2_2" '((lbl "xfn_a64l2_2") (dc-ivac 0) (movz 0 7 0) (ret)))
+      "xfn_a64l2_2@1: forbidden privileged/system instruction in unprivileged AIR-bound MIR: dc-ivac")
+    (list "l2-neg-a64-unpriv-air-wfi-dead" nil
+      (xav-a64-l2-air-dump "xfn_a64l2_3" '((lbl "xfn_a64l2_3") (movz 0 7 0) (ret) (wfi)))
+      "xfn_a64l2_3@3: forbidden privileged/system instruction in unprivileged AIR-bound MIR: wfi")
+    (list "l1-neg-a64-x27-large-rt-alloc" nil
+      (xav-a64-csp-t-dump "xfn_a64l1_1" 0
+        '((lbl "xfn_a64l1_1") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+          (movz 0 16 1) (bl "rt_alloc") (add-i 27 0 8)
+          (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "xfn_a64l1_1@6: unaligned or unchecked batch bump on x27 after rt_alloc")))
+
+;; All machine-only csp-v1 and L2-Opus AIR-bound negative fixtures.
 (def- xav-a64-neg-csp-cases () -> list
-  (append (xav-a64-neg-csp-cases-a) (append (xav-a64-neg-csp-cases-b) (xav-a64-neg-csp-cases-c))))
+  (append (xav-a64-neg-csp-cases-a) (append (xav-a64-neg-csp-cases-b) (append (xav-a64-neg-csp-cases-c) (xav-a64-neg-l2-cases)))))
 
 ;; `xs` without its first `k` elements.
 (def- xav-a64-csp-drop-n ((xs list) (k i64)) -> list

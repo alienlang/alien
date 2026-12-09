@@ -4711,6 +4711,7 @@ fun xaAirOptSroaInlRtP(rtName: Any?, dataKinds: Any?): Any? {
     return (xaAirOptHInlineLeafRtP(rtName) != null ||
         (dataKinds["rt-ok"] != null &&
             (xaWordRtBitopP(rtName) != null ||
+                xaWordRtFixP(rtName) != null ||
                 rtName == "rt_val_to_raw_i64" ||
                 rtName == "rt_i64_to_val" ||
                 rtName == "rt_b_vec_ref" ||

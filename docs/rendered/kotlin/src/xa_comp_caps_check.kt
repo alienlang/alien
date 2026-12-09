@@ -953,8 +953,9 @@ fun xaUqRo1argP(hn: Any?): Any? {
 fun xaUqRo2argP(hn: Any?): Any? {
     return xaStrIn(
         hn, "vec-ref", "__xa_par_ref", "i64-vec-ref", "f64-vec-ref", "f32-vec-ref",
-        "i32-vec-ref", "u8-vec-ref", "at", "get", "has", "map-get", "map-has", "eq",
-        "equal", "f64-vec-dot", "f32-vec-dot", "i32-vec-dot", "__xa_raw_f64_ref",
+        "i32-vec-ref", "u8-vec-ref", "u8-vec-u16-at", "u8-vec-u32-at",
+        "u8-vec-u56-at", "at", "get", "has", "map-get", "map-has", "eq", "equal",
+        "f64-vec-dot", "f32-vec-dot", "i32-vec-dot", "__xa_raw_f64_ref",
         "__xa_raw_i64_ref"
     )
 }
@@ -1029,6 +1030,9 @@ fun xaUqRoUpdIdx(hn: Any?, argc: Any?): Any? {
         (argc == 8L && hn == "u8-vec-blit-2d") -> {
             return 0L
         }
+        (argc == 5L && hn == "u8-vec-copy") -> {
+            return 0L
+        }
         (argc == 7L && hn == "f32-vec-dot-rows") -> {
             return 6L
         }
@@ -1081,12 +1085,12 @@ fun xaUqDropBorrowNm(bs: Any?, nm: Any?, acc: Any?): Any? {
     }
 }
 
-// Borrows the sibling arguments `ro` of an xa-uq-ro-upd-idx updater must keep alive. `u8-vec-blit-2d` may also read
-// its own bare-symbol destination as the source (an in-place scroll): the runtime reads every source byte before the
-// call's writes reach it, so that borrow is exempt from the consumed-in-sibling check.
+// Borrows the sibling arguments `ro` of an xa-uq-ro-upd-idx updater must keep alive. `u8-vec-blit-2d` and
+// `u8-vec-copy` may also read their own bare-symbol destination as the source (an in-place move/scroll): the runtime
+// reads every source byte before the call's writes reach it, so that borrow is exempt from the consumed-in-sibling check.
 fun xaUqRoUpdBorrows(hn: Any?, ro: Any?, targ: Any?, env: Any?): Any? {
     val bs = xaUqCollectRoBorrows(ro, env, null)
-    if (hn == "u8-vec-blit-2d" && symbolp(targ) && targ != null) {
+    if (xaStrIn(hn, "u8-vec-blit-2d", "u8-vec-copy") != null && symbolp(targ) && targ != null) {
         return xaUqDropBorrowNm(bs, targ.toString(), null)
     } else {
         return bs
@@ -1120,7 +1124,10 @@ fun xaUqUpdResultBase(hn: Any?, vbase: Any?): Any? {
         hn == "i32-vec-set" -> {
             return "i32-vec"
         }
-        xaStrIn(hn, "u8-vec-set", "u8-vec-copy-str", "u8-vec-copy-str-2d") != null -> {
+        xaStrIn(
+            hn, "u8-vec-set", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56",
+            "u8-vec-copy-str", "u8-vec-copy-str-2d", "u8-vec-fill"
+        ) != null -> {
             return "u8-vec"
         }
         hn == "vec-set" -> {
@@ -1153,9 +1160,13 @@ fun xaUqUpdTargetIdx(hn: Any?, argc: Any?): Any? {
                     hn == "f32-vec-set" ||
                     hn == "i32-vec-set" ||
                     hn == "u8-vec-set" ||
+                    hn == "u8-vec-set-u16" ||
+                    hn == "u8-vec-set-u32" ||
+                    hn == "u8-vec-set-u56" ||
                     hn == "u8-vec-copy-str" ||
                     hn == "map-put" ||
                     hn == "ffi-read-f64-vec-into!")) ||
+            (argc == 4L && hn == "u8-vec-fill") ||
             (argc == 5L && hn == "u8-vec-copy-str-2d") ||
             (argc == 2L && (hn == "map-del" || hn == "del"))) -> {
             return 0L

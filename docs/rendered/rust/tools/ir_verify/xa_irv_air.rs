@@ -2058,8 +2058,16 @@ pub fn xav_air_builtin_clo_names() -> XaiStrList {
         "i64-vec-radix-part8",
         "u8-vec-adc-rows",
         "u8-vec-blit-2d",
+        "u8-vec-copy",
         "u8-vec-copy-str-2d",
+        "u8-vec-fill",
         "u8-vec-hamming-rows",
+        "u8-vec-set-u16",
+        "u8-vec-set-u32",
+        "u8-vec-set-u56",
+        "u8-vec-u16-at",
+        "u8-vec-u32-at",
+        "u8-vec-u56-at",
         "uring-close",
         "uring-open",
         "uring-ring-pread-u8",
@@ -4416,11 +4424,21 @@ pub fn xav_air_verify_mod_opts(mod_form: Val, allow_empty: bool) -> Val {
                 if ok_g.is_none() {
                     (None, err_g, 0)
                 } else {
-                    xav_air_verify_fns_loop(fns, fn_eff_map, 0, vec![
-                        xav_air_build_op_map(xav_air_op_rows(), HashMap::new()),
-                        sigm,
-                        xav_air_build_str_set(xav_air_builtin_clo_names(), HashMap::new())
-                    ])
+                    let (ok_f, msg_f, nf) = xav_air_verify_fns_loop(fns, fn_eff_map, 0, vec![
+    xav_air_build_op_map(xav_air_op_rows(), HashMap::new()),
+    sigm,
+    xav_air_build_str_set(xav_air_builtin_clo_names(), HashMap::new())
+]);
+                    if ok_f.is_none() {
+                        (None, msg_f, nf)
+                    } else {
+                        let (ok_a, msg_a) = xav_t2_check_air_abi_mod(mod_form);
+                        if ok_a.is_none() {
+                            (None, msg_a, nf)
+                        } else {
+                            (true, "OK", nf)
+                        }
+                    }
                 }
             }
         }

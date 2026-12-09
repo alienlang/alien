@@ -546,8 +546,8 @@ function xaAirReservedClauseP(hd) {
 }
 
 /**
- * Wave-13 internal function attributes (`wproof-body`, `wproof-calls`, `fpre`, `h-final`, `mod-local`), rejected in parsed input
- * as atoms and as list heads since `xa-air-v-has-tag-p` matches both shapes.
+ * Wave-13 internal function attributes (`wproof-body`, `wproof-calls`, `fpre`, `h-final`, `mod-local`, `raw-mv`,
+ * `raw-f64-v2`, `closed-world`), rejected in parsed input as atoms and as list heads since `xa-air-v-has-tag-p` matches both shapes.
  */
 /** @returns {boolean} */
 function xaAirReservedFnAttrP(x) {
@@ -556,7 +556,16 @@ function xaAirReservedFnAttrP(x) {
     al_equal(k, "h-final") ||
     (
       al_equal(k, "wproof-body") ||
-      (al_equal(k, "wproof-calls") || (al_equal(k, "fpre") || al_equal(k, "mod-local")))
+      (
+        al_equal(k, "wproof-calls") ||
+        (
+          al_equal(k, "fpre") ||
+          (
+            al_equal(k, "mod-local") ||
+            (al_equal(k, "raw-mv") || (al_equal(k, "raw-f64-v2") || al_equal(k, "closed-world")))
+          )
+        )
+      )
     )
   );
 }

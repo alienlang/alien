@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 151 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 149 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2177,102 +2177,6 @@ def xav_a64_step_cs_fp(ins: list[Any], st: list[Any], dirty: int, saves: XaiIntI
     else:
         return ((dirty | xav_a64_fp_cs_wmask(ins)), saves)
 
-# Resolve a base register to its exact `x28` TC offset if it is `x28` or in `tc-ptrs`, else `(values nil 0)`.
-# local
-def xav_a64_tc_base_off(base: int, tc_ptrs: XaiIntIntMap) -> tuple[bool, int]:
-    if al_num_eq(base, 28):
-        return (True, 0)
-    elif (base in tc_ptrs):
-        return (True, tc_ptrs.get(base))
-    else:
-        return (None, 0)
-
-# Verify heap/TC register (`x26`, `x27`, `x28`) and platform register (`x18`) write legality, returning
-# `(values err new-hp-rem)` where every bump of `x27` must prove `x27' <= x26` via `hp-cand` or `hp-rem`.
-# local
-def xav_a64_check_reserved_writes(ins: list[Any], st: list[Any], wmask: int, strict_p: bool, fn_name: str, idx: int) -> tuple[str, int]:
-    op = head(ins)
-    hp_rem = al_at(st, 10)
-    consts = al_at(st, 13)
-    tc_ptrs = al_at(st, 14)
-    flags = al_at(st, 20)
-    if (not al_num_eq((wmask & xav_bit(18)), 0)):
-        return ((fn_name + "@" + str(idx) + ": forbidden write to platform register x18"), 0)
-    elif (not al_num_eq((wmask & xav_bit(28)), 0)):
-        return ((fn_name + "@" + str(idx) + ": forbidden modification of TC register x28"), 0)
-    elif (not al_num_eq((wmask & xav_bit(26)), 0)):
-        if ((not al_truthy(strict_p)) and
-            (al_eq(op, sym("ldr-x")) or al_eq(op, sym("ldur-x"))) and
-            al_num_eq(xav_i1(ins), 26)):
-            is_tc, toff = xav_a64_tc_base_off(xav_i2(ins), tc_ptrs)
-            if (al_truthy(is_tc) and al_num_eq(al_wrap((toff + xav_i3(ins))), 70024)):
-                return ("", 0)
-            else:
-                return ((fn_name + "@" + str(idx) + ": forbidden modification of heap-limit register x26"), 0)
-        else:
-            return ((fn_name + "@" + str(idx) + ": forbidden modification of heap-limit register x26"), 0)
-    elif (not al_num_eq((wmask & xav_bit(27)), 0)):
-        if ((al_eq(op, sym("add-i")) or al_eq(op, sym("add-i12"))) and
-            al_num_eq(xav_i1(ins), 27) and
-            al_num_eq(xav_i2(ins), 27)):
-            step = (al_wrap((xav_i3(ins) * 4096)) if al_eq(op, sym("add-i12")) else xav_i3(ins))
-            if ((step <= 0) or (not al_num_eq((step & 7), 0))):
-                return ((fn_name + "@" + str(idx) + ": unaligned or non-positive heap pointer bump on x27"), 0)
-            elif (step > hp_rem):
-                return ((fn_name + "@" + str(idx) + ": unchecked heap pointer bump on x27 without x26 limit proof"), 0)
-            else:
-                return ("", al_wrap((hp_rem - step)))
-        elif ((al_eq(op, sym("add-r")) or al_eq(op, sym("add-ext"))) and
-            al_num_eq(xav_i1(ins), 27) and
-            al_num_eq(xav_i2(ins), 27) and
-            (xav_i3(ins) in consts)):
-            step = consts.get(xav_i3(ins))
-            if ((step > 0) and al_num_eq((step & 7), 0) and (step <= hp_rem)):
-                return ("", al_wrap((hp_rem - step)))
-            else:
-                return ((fn_name + "@" + str(idx) + ": unchecked heap pointer bump on x27 without x26 limit proof"), 0)
-        elif (al_eq(op, sym("mov-rr")) and
-            al_num_eq(xav_i1(ins), 27) and
-            (xav_i2(ins) < 31) and
-            (not al_num_eq((al_at(st, 9) & xav_bit(xav_i2(ins))), 0))):
-            return ("", 0)
-        elif ((al_eq(op, sym("add-i")) or al_eq(op, sym("add-i12"))) and
-            al_num_eq(xav_i1(ins), 27) and
-            al_num_eq(xav_i2(ins), 0) and
-            (not al_num_eq((flags & 1), 0))):
-            step = (al_wrap((xav_i3(ins) * 4096)) if al_eq(op, sym("add-i12")) else xav_i3(ins))
-            if ((step > 0) and al_num_eq((step & 7), 0) and (step <= hp_rem)):
-                return ("", al_wrap((hp_rem - step)))
-            else:
-                return ((fn_name + "@" + str(idx) + ": unaligned or unchecked batch bump on x27 after rt_alloc"), 0)
-        elif (al_eq(op, sym("add-r")) and
-            al_num_eq(xav_i1(ins), 27) and
-            al_num_eq(xav_i2(ins), 0) and
-            (not al_num_eq((flags & 1), 0)) and
-            (xav_i3(ins) in consts)):
-            step = consts.get(xav_i3(ins))
-            if ((step > 0) and al_num_eq((step & 7), 0) and (step <= hp_rem)):
-                return ("", al_wrap((hp_rem - step)))
-            else:
-                return ((fn_name + "@" + str(idx) + ": unaligned or unchecked batch bump on x27 after rt_alloc"), 0)
-        elif ((not al_truthy(strict_p)) and
-            (al_eq(op, sym("ldr-x")) or al_eq(op, sym("ldur-x"))) and
-            al_num_eq(xav_i1(ins), 27)):
-            is_tc, toff = xav_a64_tc_base_off(xav_i2(ins), tc_ptrs)
-            if (al_truthy(is_tc) and al_num_eq(al_wrap((toff + xav_i3(ins))), 70016)):
-                return ("", 0)
-            else:
-                return ((fn_name + "@" + str(idx) + ": corrupted heap pointer x27"), 0)
-        else:
-            return ((fn_name + "@" + str(idx) + ": corrupted heap pointer x27"), 0)
-    else:
-        if (al_eq(op, sym("bl")) and al_equal(xav_i1(ins), "rt_alloc")):
-            return ("", (consts.get(0) if ((0 in consts) and (consts.get(0) > 0)) else 0))
-        elif (al_eq(op, sym("bl")) or al_eq(op, sym("blr"))):
-            return ("", 0)
-        else:
-            return ("", hp_rem)
-
 # Advance per-GPR unsigned upper bounds `(ubnds, um)` across one AArch64 instruction.
 # local
 def xav_a64_step_ubnds(ins: list[Any], ubnds: XaiIntIntMap, um: int, wmask: int) -> tuple[XaiIntIntMap, int]:
@@ -4369,7 +4273,14 @@ def xav_a64_verify_form_rt(form, rt_tbls: list[Any]) -> tuple[bool, str, int, in
             elif (mir_fns is None):
                 return (True, "OK", al_wrap((nf_h + nf_l)), 0, 0)
             else:
-                dup = xav_a64_dup_entry_err(mir_fns, {}, al_equal(mode, "a64-alien-s"))
+                dup = al_or(
+                    xav_a64_dup_entry_err(mir_fns, {}, al_equal(mode, "a64-alien-s")),
+                    lambda: (
+                        xav_a64_check_unpriv_d4a_fns(mir_fns)
+                        if ((not al_truthy(strict_p)) and ((not (hmod is None)) or (not (lmod is None))))
+                        else None
+                    )
+                )
                 if (not (dup is None)):
                     return (None, ("[" + mode + " A64-MIR] " + dup), al_wrap((nf_h + nf_l)), 0, 0)
                 else:

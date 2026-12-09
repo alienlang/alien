@@ -1760,14 +1760,27 @@ pub fn xal_st_native_prim_reject() -> Val {
     let call_rej = xal_st_all_rejected_with_p(calls, needle);
     let val_rej = xal_st_all_rejected_with_p(append(values, alias), needle);
     let sh = "(trait (Sh a) (shw ((x a)) -> str)) (impl (Sh i64) (def shw ((x i64)) -> str \"i\")) (def (bad (a Sh)) ((x a) (s str)) -> a ";
-    let t9c_rej = xal_st_all_rejected_with_p(vec![
-        concat(sh, "(bytes-find-byte s 0 60))"),
-        concat(sh, "(bytes-find-html-special s 0))"),
-        concat(sh, "(crc32-ieee-str 0 s 0 0))"),
-        concat(sh, "(crc32-ieee-u8-vec 0 (u8-vec-make 0 0) 0 0))"),
-        concat(sh, "(adler32-update 1 s 0 0))"),
-        concat(sh, "(adler32-combine 1 1 0))")
-    ], "Trait error: return in constrained generic bad expected a, got i64");
+    let t9c_rej = if al_truthy(&(xal_st_all_rejected_with_p(vec![
+            concat(sh, "(bytes-find-byte s 0 60))"),
+            concat(sh, "(bytes-find-html-special s 0))"),
+            concat(sh, "(crc32-ieee-str 0 s 0 0))"),
+            concat(sh, "(crc32-ieee-u8-vec 0 (u8-vec-make 0 0) 0 0))"),
+            concat(sh, "(adler32-update 1 s 0 0))"),
+            concat(sh, "(adler32-combine 1 1 0))"),
+            concat(sh, "(u8-vec-u16-at (u8-vec-make 8 0) 0))"),
+            concat(sh, "(u8-vec-u32-at (u8-vec-make 8 0) 0))"),
+            concat(sh, "(u8-vec-u56-at (u8-vec-make 8 0) 0))")
+        ], "Trait error: return in constrained generic bad expected a, got i64"))) {
+        xal_st_all_rejected_with_p(vec![
+            concat(sh, "(u8-vec-set-u16 (u8-vec-make 8 0) 0 1))"),
+            concat(sh, "(u8-vec-set-u32 (u8-vec-make 8 0) 0 1))"),
+            concat(sh, "(u8-vec-set-u56 (u8-vec-make 8 0) 0 1))"),
+            concat(sh, "(u8-vec-copy (u8-vec-make 8 0) 0 (u8-vec-make 8 0) 0 0))"),
+            concat(sh, "(u8-vec-fill (u8-vec-make 8 0) 0 0 0))")
+        ], "Trait error: return in constrained generic bad expected a, got u8-vec")
+    } else {
+        None
+    };
     let pass = if al_truthy(&(call_rej)) {
         if al_truthy(&(val_rej)) {
             (if al_truthy(&(good_ok)) { t9c_rej } else { None })

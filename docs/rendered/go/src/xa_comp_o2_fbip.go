@@ -660,6 +660,9 @@ func xaO2FbipBodyMaskLoop(stk any, fname any, mask any) any {
 						alEqual(hn, "f32-vec-set") ||
 						alEqual(hn, "i32-vec-set") ||
 						alEqual(hn, "u8-vec-set") ||
+						alEqual(hn, "u8-vec-set-u16") ||
+						alEqual(hn, "u8-vec-set-u32") ||
+						alEqual(hn, "u8-vec-set-u56") ||
 						alEqual(hn, "f64-vec-axpy")) {
 						return (m1 | 4)
 					} else {
@@ -942,6 +945,9 @@ func xaO2FreshVecP(expr any, shad any, mod any) any {
 					"f32-vec-set",
 					"i32-vec-set",
 					"u8-vec-set",
+					"u8-vec-set-u16",
+					"u8-vec-set-u32",
+					"u8-vec-set-u56",
 				)
 			} else {
 				return nil
@@ -1116,6 +1122,9 @@ func xaO2VlinSafeReadPush(hn any, args any, active any, shad any, funs any, rem 
 				"f32-vec-ref",
 				"i32-vec-ref",
 				"u8-vec-ref",
+				"u8-vec-u16-at",
+				"u8-vec-u32-at",
+				"u8-vec-u56-at",
 				"at",
 			)) {
 				if alTruthy(xaO2IsVarP(alHead(args), active)) {
@@ -1168,7 +1177,10 @@ func xaO2VlinSelfArgK(ak any, active any, shad any, funs any) any {
 			alEqual(op, "put") ||
 			alEqual(op, "f32-vec-set") ||
 			alEqual(op, "i32-vec-set") ||
-			alEqual(op, "u8-vec-set")) {
+			alEqual(op, "u8-vec-set") ||
+			alEqual(op, "u8-vec-set-u16") ||
+			alEqual(op, "u8-vec-set-u32") ||
+			alEqual(op, "u8-vec-set-u56")) {
 			if alTruthy(xaO2IsVarP(alHead(args), active)) {
 				return alCons(1, []any{nth(1, args), nth(2, args)})
 			} else {

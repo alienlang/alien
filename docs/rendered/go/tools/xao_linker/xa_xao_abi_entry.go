@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 50 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 53 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -782,10 +782,18 @@ func xaXaoAeProviderDesc(prov []any, sym string) any {
 	return nil
 }
 
-// Diagnostic (or nil) for the relocations against worker alias `sym` in object `obj` (index `oi`) of the link
-// `(vec iobjs is-a64 owners)`: a defining owner other than the importer, no data reference, the direct-call shape on
-// the importer's verified text, the provider's alias on a decoded boundary, and a provider descriptor.
-func xaXaoAeRelDiag(sym string, oi int64, obj []any, ctx []any) any {
+// Cached x86-64 layout lookup for object `obj` (index `oi`), decoding `.text` at most once per object index.
+func xaXaoAeX64LayoutCached(oi int64, obj []any, lcache map[int64][]any) ([]any, map[int64][]any) {
+	if alHas(lcache, oi) {
+		return lcache[oi], lcache
+	} else {
+		lay := xaXaoAeX64Layout(obj)
+		return lay, alPut(lcache, oi, lay)
+	}
+}
+
+// Memoized diagnostic (or nil) plus updated layout cache for relocations against worker alias `sym` in `obj` (`oi`).
+func xaXaoAeRelDiagCached(sym string, oi int64, obj []any, ctx []any, lcache map[int64][]any) (any, map[int64][]any) {
 	k := xaXaoAeSymIdx(alAt(obj, 13), 0, alLen(alAt(obj, 13)), 0, sym)
 	trels := func() any { if (k < 0) { return nil }; return xaXaoAeRelsTo(alAt(obj, 11), 0, k, nil) }()
 	crels := func() any { if (k < 0) { return nil }; return xaXaoAeRelsTo(alAt(obj, 12), 0, k, nil) }()
@@ -793,48 +801,64 @@ func xaXaoAeRelDiag(sym string, oi int64, obj []any, ctx []any) any {
 	oid := alStr(alAt(obj, 0))
 	isA64 := alAt(ctx, 1)
 	if pairp(crels) {
-		return alCat("Link error: data relocation against guard-eliding worker alias ", alCat(sym, alCat(" in ", oid)))
+		return alCat("Link error: data relocation against guard-eliding worker alias ", alCat(sym, alCat(" in ", oid))), lcache
 	} else if (owner == nil) {
-		return alCat("Link error: guard-eliding worker alias ", alCat(sym, " has no defining object"))
+		return alCat("Link error: guard-eliding worker alias ", alCat(sym, " has no defining object")), lcache
 	} else if (owner == oi) {
-		return alCat("Link error: object ", alCat(oid, alCat(" references its own worker alias ", sym)))
+		return alCat("Link error: object ", alCat(oid, alCat(" references its own worker alias ", sym))), lcache
 	} else if alTruthy(isA64) {
-		return alOr(
-			xaXaoAeA64Direct(alAt(obj, 3), trels, oid, sym),
-			func() any {
-				return xaXaoAeProviderDiag(sym, owner, ctx)
-			},
-		)
+		derr := xaXaoAeA64Direct(alAt(obj, 3), trels, oid, sym)
+		if alTruthy(derr) {
+			return derr, lcache
+		} else {
+			return xaXaoAeProviderDiagCached(sym, owner, ctx, lcache)
+		}
 	} else {
-		lay := xaXaoAeX64Layout(obj)
-		return alOr(
-			alAt(lay, 0),
-			func() any {
-				return alOr(
-					xaXaoAeX64Direct(alAt(lay, 1), trels, oid, sym),
-					func() any {
-						return xaXaoAeProviderDiag(sym, owner, ctx)
-					},
-				)
-			},
-		)
+		lay, lc1 := xaXaoAeX64LayoutCached(oi, obj, lcache)
+		derr := alOr(alAt(lay, 0), func() any { return xaXaoAeX64Direct(alAt(lay, 1), trels, oid, sym) })
+		if alTruthy(derr) {
+			return derr, lc1
+		} else {
+			return xaXaoAeProviderDiagCached(sym, owner, ctx, lc1)
+		}
 	}
+}
+
+// Memoized diagnostic (or nil) plus updated layout cache for the provider object `owner` of worker alias `sym`.
+func xaXaoAeProviderDiagCached(sym string, owner int64, ctx []any, lcache map[int64][]any) (any, map[int64][]any) {
+	prov := xaXaoAeObjAt(alAt(ctx, 0), owner)
+	if (prov == nil) {
+		return alCat("Link error: provider of guard-eliding worker alias ", alCat(sym, " is not linked")), lcache
+	} else if (!(alTruthy(alAt(ctx, 1)))) {
+		lay, lc1 := xaXaoAeX64LayoutCached(owner, prov, lcache)
+		if stringp(alAt(lay, 0)) {
+			return alAt(lay, 0), lc1
+		} else if (xaXaoAeProviderDesc(prov, sym) == nil) {
+			return alCat("Link error: stale abi-entry for ", alCat(sym, alCat("; rebuild ", alCat(alStr(alAt(prov, 0)), " importers (provider has no abi-desc)")))), lc1
+		} else {
+			return nil, lc1
+		}
+	} else if (xaXaoAeProviderDesc(prov, sym) == nil) {
+		return alCat("Link error: stale abi-entry for ", alCat(sym, alCat("; rebuild ", alCat(alStr(alAt(prov, 0)), " importers (provider has no abi-desc)")))), lcache
+	} else {
+		return nil, lcache
+	}
+}
+
+// Diagnostic (or nil) for the relocations against worker alias `sym` in object `obj` (index `oi`) of the link
+// `(vec iobjs is-a64 owners)`: a defining owner other than the importer, no data reference, the direct-call shape on
+// the importer's verified text, the provider's alias on a decoded boundary, and a provider descriptor.
+func xaXaoAeRelDiag(sym string, oi int64, obj []any, ctx []any) any {
+	err, _ := xaXaoAeRelDiagCached(sym, oi, obj, ctx, map[any]any{})
+	return err
 }
 
 // Diagnostic (or nil) for the provider object of worker alias `sym` (index `owner` of the link's objects): on x86-64
 // its own text must decode with the alias on a boundary (xa-xao-ae-x64-layout covers every global definition), and
 // it must carry the emitter descriptor of the alias.
 func xaXaoAeProviderDiag(sym string, owner int64, ctx []any) any {
-	prov := xaXaoAeObjAt(alAt(ctx, 0), owner)
-	if (prov == nil) {
-		return alCat("Link error: provider of guard-eliding worker alias ", alCat(sym, " is not linked"))
-	} else if ((!(alTruthy(alAt(ctx, 1)))) && stringp(alAt(xaXaoAeX64Layout(prov), 0))) {
-		return alAt(xaXaoAeX64Layout(prov), 0)
-	} else if (xaXaoAeProviderDesc(prov, sym) == nil) {
-		return alCat("Link error: stale abi-entry for ", alCat(sym, alCat("; rebuild ", alCat(alStr(alAt(prov, 0)), " importers (provider has no abi-desc)"))))
-	} else {
-		return nil
-	}
+	err, _ := xaXaoAeProviderDiagCached(sym, owner, ctx, map[any]any{})
+	return err
 }
 
 // Linked object with index `oi` among `iobjs`, else nil.
@@ -1174,38 +1198,37 @@ func xaXaoAbiEntryOwners(iobjs []XalIdxobjpair, owners XalIntmap) []any {
 	}
 }
 
-// First diagnostic for a relocation of object `obj` (index `oi`, packed relocation symbol table `rbin`) against a
-// worker alias that xa-xao-abi-entry-rel-ok-p rejects, or nil; `ctx` is `(vec iobjs is-a64 owners)`.
-func xaXaoAbiEntryObjRels(rbin string, pos int64, n int64, oi int64, obj []any, ctx []any) any {
+// First diagnostic (plus updated layout cache) for a relocation of object `obj` (`oi`) against a worker alias.
+func xaXaoAbiEntryObjRels(rbin string, pos int64, n int64, oi int64, obj []any, ctx []any, lcache map[int64][]any) (any, map[int64][]any) {
 	if (pos >= n) {
-		return nil
+		return nil, lcache
 	} else {
 		sym, npos := xalReadStrAt(rbin, pos)
-		if (alTruthy(stringEqAt(sym, 0, "__air_w_")) &&
-			(!(alTruthy(xaXaoAbiEntryRelOkP(sym, oi, obj, alAt(ctx, 0), alAt(ctx, 1), alAt(ctx, 2)))))) {
-			return alOr(
-				xaXaoAeRelDiag(sym, oi, obj, ctx),
-				func() any {
-					return alCat("Link error: relocation against guard-eliding worker alias ", sym, " in ", alStr(alAt(obj, 0)), " is not a checked direct call")
-				},
-			)
+		if alTruthy(stringEqAt(sym, 0, "__air_w_")) {
+			err, lc1 := xaXaoAeRelDiagCached(sym, oi, obj, ctx, lcache)
+			if alTruthy(err) {
+				return err, lc1
+			} else {
+				return xaXaoAbiEntryObjRels(rbin, npos, n, oi, obj, ctx, lc1)
+			}
 		} else {
-			return xaXaoAbiEntryObjRels(rbin, npos, n, oi, obj, ctx)
+			return xaXaoAbiEntryObjRels(rbin, npos, n, oi, obj, ctx, lcache)
 		}
 	}
 }
 
 // First relocation diagnostic over the final packed relocation tables of the objects `xs` (fresh or decoded), or nil.
-func xaXaoAbiEntryRelsLoop(xs []XalIdxobjpair, ctx []any) any {
+func xaXaoAbiEntryRelsLoop(xs []XalIdxobjpair, ctx []any, lcache map[int64][]any) any {
 	if (xs == nil) {
 		return nil
 	} else {
+		oi := alHead(alHead(xs))
 		obj := alTail(alHead(xs))
-		err := xaXaoAbiEntryObjRels(alAt(obj, 13), 0, alLen(alAt(obj, 13)), alHead(alHead(xs)), obj, ctx)
+		err, lc1 := xaXaoAbiEntryObjRels(alAt(obj, 13), 0, alLen(alAt(obj, 13)), oi, obj, ctx, lcache)
 		if alTruthy(err) {
 			return err
 		} else {
-			return xaXaoAbiEntryRelsLoop(alTail(xs), ctx)
+			return xaXaoAbiEntryRelsLoop(alTail(xs), ctx, lc1)
 		}
 	}
 }
@@ -1217,7 +1240,7 @@ func xaXaoAbiEntryVerifyLinks(iobjs []XalIdxobjpair, isA64 bool) any {
 	if alTruthy(alAt(ow, 1)) {
 		return alAt(ow, 1)
 	} else {
-		return xaXaoAbiEntryRelsLoop(iobjs, []any{iobjs, isA64, alAt(ow, 0)})
+		return xaXaoAbiEntryRelsLoop(iobjs, []any{iobjs, isA64, alAt(ow, 0)}, map[any]any{})
 	}
 }
 

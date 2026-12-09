@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 20 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 22 fns, 0 structs | 0 effectful]
 
 /// Negative security regressions attacking NHR r12/r13 dominance, fake mid-stream headers, trap/unwind calls while
 /// r12/r13 borrowed, offset-0 saves, indirect rsp-aliased slot overwrites, and symbol shadowing.
@@ -2998,7 +2998,234 @@ fn xav_pol_neg_s1_nhr_cmp_cases() -> Vec<Val> {
             ),
             concat("xfn_s1n141@1:", r13)
         ]
-    ], None)
+    ], xav_pol_neg_l1_l2_cases())
+}
+
+/// Build an unprivileged AIR-bound x86-64 MIR dump with one function `fname` and instruction list `insts`.
+// local
+fn xav_pol_air_bound_dump(fname: String, insts: Vec<Val>) -> Vec<Val> {
+    vec![
+        sym("xa-air-mir-dump-v2"),
+        "l2-neg",
+        None,
+        vec![
+            sym("air-module"),
+            sym("m"),
+            vec![
+                sym("func"),
+                string_to_symbol(fname),
+                vec![vec![sym("a"), sym("val")]],
+                sym("->"),
+                vec![sym("val")],
+                vec![sym("attrs"), sym("noguard")],
+                vec![sym("block"), sym("b0"), vec![vec![sym("a"), sym("val")]], vec![sym("ret"), sym("a")]]
+            ]
+        ],
+        vec![vec![fname, 0, 16, true, insts, None, vec![sym("ev"), 1]]]
+    ]
+}
+
+/// L1-Opus (x86-64 r12 nursery headroom) and L2-Opus (D4a privileged ops in unprivileged AIR-bound MIR in default mode).
+// local
+fn xav_pol_neg_l1_l2_cases() -> Vec<Val> {
+    append(
+        xav_pol_both_tiers(vec![
+            vec![
+                "l1-neg-x64-r12-del-limit-check",
+                None,
+                xav_pol_dump(
+                    "xfn_l1n1",
+                    0,
+                    vec![
+                        vec![0, "xfn_l1n1"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![12, 4, 8],
+                        vec![1, 0, 12],
+                        vec![11, 12, 16],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ),
+                "xfn_l1n1@6: unauthorized write to nursery pointer r12"
+            ],
+            vec![
+                "l1-neg-x64-r12-over-bump",
+                None,
+                xav_pol_dump(
+                    "xfn_l1n2",
+                    0,
+                    vec![
+                        vec![0, "xfn_l1n2"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![12, 4, 8],
+                        vec![14, 11, 12, 16],
+                        vec![22, 11, 13],
+                        vec![5, "a", 9510],
+                        vec![1, 0, 12],
+                        vec![11, 12, 24],
+                        vec![0, 9510],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ),
+                "xfn_l1n2@9: unauthorized write to nursery pointer r12"
+            ],
+            vec![
+                "l1-neg-x64-r12-under-rt-alloc",
+                None,
+                xav_pol_dump(
+                    "xfn_l1n3",
+                    0,
+                    vec![
+                        vec![0, "xfn_l1n3"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![12, 4, 8],
+                        vec![14, 11, 12, 48],
+                        vec![22, 11, 13],
+                        vec![5, "a", 9520],
+                        vec![1, 0, 12],
+                        vec![11, 12, 16],
+                        vec![0, 9521],
+                        vec![1, 0, 12],
+                        vec![11, 12, 32],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21],
+                        vec![0, 9520],
+                        vec![4, 7, 24],
+                        vec![9, "rt_alloc"],
+                        vec![14, 12, 0, 16],
+                        vec![7, 9521]
+                    ]
+                ),
+                "xfn_l1n3@12: unauthorized write to nursery pointer r12"
+            ],
+            vec![
+                "l1-neg-x64-r12-under-rt-alloc-rewind",
+                None,
+                xav_pol_dump(
+                    "xfn_l1n4",
+                    0,
+                    vec![
+                        vec![0, "xfn_l1n4"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![12, 4, 8],
+                        vec![4, 7, 16],
+                        vec![9, "rt_alloc"],
+                        vec![14, 12, 0, 24],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ),
+                "xfn_l1n4@7: unauthorized write to nursery pointer r12"
+            ],
+            vec![
+                "l1-neg-x64-r12-mov-unchecked",
+                None,
+                xav_pol_dump(
+                    "xfn_l1n5",
+                    0,
+                    vec![
+                        vec![0, "xfn_l1n5"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![12, 4, 8],
+                        vec![14, 11, 12, 16],
+                        vec![1, 0, 12],
+                        vec![1, 12, 11],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ),
+                "xfn_l1n5@7: unauthorized write to nursery pointer r12"
+            ],
+            vec![
+                "l1-neg-x64-r12-large-rt-alloc-g2",
+                None,
+                xav_pol_dump(
+                    "xfn_l1n6",
+                    0,
+                    vec![
+                        vec![0, "xfn_l1n6"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![12, 4, 8],
+                        vec![4, 7, 1048576],
+                        vec![9, "rt_alloc"],
+                        vec![14, 12, 0, 8],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ),
+                "xfn_l1n6@7: unauthorized write to nursery pointer r12"
+            ],
+            vec![
+                "l1-neg-x64-r12-large-rt-alloc-g3",
+                None,
+                xav_pol_dump(
+                    "xfn_l1n7",
+                    0,
+                    vec![
+                        vec![0, "xfn_l1n7"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![12, 4, 8],
+                        vec![4, 7, 1048576],
+                        vec![9, "rt_alloc"],
+                        vec![14, 12, 0, 8],
+                        vec![11, 12, 1048568],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ),
+                "xfn_l1n7@7: unauthorized write to nursery pointer r12"
+            ]
+        ], None),
+        vec![
+            vec![
+                "l2-neg-x64-unpriv-air-in",
+                None,
+                xav_pol_air_bound_dump("xfn_l2n1", vec![vec![0, "xfn_l2n1"], vec![227], vec![4, 0, 7], vec![21]]),
+                "xfn_l2n1@1: forbidden privileged ISA op in unprivileged AIR-bound MIR: 227"
+            ],
+            vec![
+                "l2-neg-x64-unpriv-air-wrmsr",
+                None,
+                xav_pol_air_bound_dump("xfn_l2n2", vec![vec![0, "xfn_l2n2"], vec![234], vec![4, 0, 7], vec![21]]),
+                "xfn_l2n2@1: forbidden privileged ISA op in unprivileged AIR-bound MIR: 234"
+            ],
+            vec![
+                "l2-neg-x64-unpriv-air-hlt-dead",
+                None,
+                xav_pol_air_bound_dump("xfn_l2n3", vec![vec![0, "xfn_l2n3"], vec![4, 0, 7], vec![21], vec![237]]),
+                "xfn_l2n3@3: forbidden privileged ISA op in unprivileged AIR-bound MIR: 237"
+            ]
+        ]
+    )
 }
 
 /// Positive twins: a mir-nhr function compares its saved, fully written r12 in every cmp/test form, a GC function's
@@ -3153,6 +3380,38 @@ fn xav_pol_pos_s1_nhr_fphdr_cases() -> Vec<Val> {
                     vec![19, 5],
                     vec![4, 0, 7],
                     vec![21]
+                ]
+            )
+        ],
+        vec![
+            "l1-pos-x64-r12-batch-headroom",
+            true,
+            xav_pol_dump(
+                "xfn_l1p1",
+                0,
+                vec![
+                    vec![0, "xfn_l1p1"],
+                    vec![18, 5],
+                    vec![1, 5, 4],
+                    vec![20, 0],
+                    vec![12, 4, 8],
+                    vec![14, 11, 12, 48],
+                    vec![22, 11, 13],
+                    vec![5, "a", 9530],
+                    vec![1, 0, 12],
+                    vec![11, 12, 16],
+                    vec![0, 9531],
+                    vec![1, 0, 12],
+                    vec![11, 12, 32],
+                    vec![4, 0, 7],
+                    vec![1, 4, 5],
+                    vec![19, 5],
+                    vec![21],
+                    vec![0, 9530],
+                    vec![4, 7, 48],
+                    vec![9, "rt_alloc"],
+                    vec![14, 12, 0, 16],
+                    vec![7, 9531]
                 ]
             )
         ]

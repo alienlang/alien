@@ -2167,6 +2167,30 @@ fun xaBuiltinInfoU8(name: Any?): Any? {
         name == "u8-vec-blit-2d" -> {
             return listOf(8L, "rt_b_u8_vec_blit_2d", "rt_clo_u8_vec_blit_2d")
         }
+        name == "u8-vec-u16-at" -> {
+            return listOf(2L, "rt_b_u8_vec_u16_at", "rt_clo_u8_vec_u16_at")
+        }
+        name == "u8-vec-u32-at" -> {
+            return listOf(2L, "rt_b_u8_vec_u32_at", "rt_clo_u8_vec_u32_at")
+        }
+        name == "u8-vec-u56-at" -> {
+            return listOf(2L, "rt_b_u8_vec_u56_at", "rt_clo_u8_vec_u56_at")
+        }
+        name == "u8-vec-set-u16" -> {
+            return listOf(3L, "rt_b_u8_vec_set_u16", "rt_clo_u8_vec_set_u16")
+        }
+        name == "u8-vec-set-u32" -> {
+            return listOf(3L, "rt_b_u8_vec_set_u32", "rt_clo_u8_vec_set_u32")
+        }
+        name == "u8-vec-set-u56" -> {
+            return listOf(3L, "rt_b_u8_vec_set_u56", "rt_clo_u8_vec_set_u56")
+        }
+        name == "u8-vec-copy" -> {
+            return listOf(5L, "rt_b_u8_vec_copy", "rt_clo_u8_vec_copy")
+        }
+        name == "u8-vec-fill" -> {
+            return listOf(4L, "rt_b_u8_vec_fill", "rt_clo_u8_vec_fill")
+        }
         name == "u8-vec-find" -> {
             return listOf(3L, "rt_b_u8_vec_find", "rt_clo_u8_vec_find")
         }
@@ -5083,8 +5107,14 @@ fun xaTypBuiltinRet(hname: Any?, argc: Any?): Any? {
                 }
                 ((argc == 1L && hname == "u8-vec-from-list") ||
                     (argc == 2L && xaStrIn(hname, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes") != null) ||
-                    (argc == 3L && xaStrIn(hname, "u8-vec-set", "fd-mmap-read-u8") != null) ||
-                    (argc == 5L && xaStrIn(hname, "i32-vec-mask-range", "u8-vec-copy-str-2d") != null) ||
+                    (argc == 3L &&
+                        xaStrIn(
+                            hname, "u8-vec-set", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56",
+                            "fd-mmap-read-u8"
+                        ) != null) ||
+                    (argc == 4L && hname == "u8-vec-fill") ||
+                    (argc == 5L &&
+                        xaStrIn(hname, "i32-vec-mask-range", "u8-vec-copy-str-2d", "u8-vec-copy") != null) ||
                     (argc == 8L && hname == "u8-vec-blit-2d") ||
                     (argc == 6L && hname == "f64-vec-mask-filter")) -> {
                     return "u8-vec"

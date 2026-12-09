@@ -1737,7 +1737,12 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
       return al_sym("i32vec");
     } else if (al_eq(h, al_sym("u8-vec-make")) ||
       al_eq(h, al_sym("u8-vec-from-list")) ||
-      al_eq(h, al_sym("u8-vec-set"))) {
+      al_eq(h, al_sym("u8-vec-set")) ||
+      al_eq(h, al_sym("u8-vec-set-u16")) ||
+      al_eq(h, al_sym("u8-vec-set-u32")) ||
+      al_eq(h, al_sym("u8-vec-set-u56")) ||
+      al_eq(h, al_sym("u8-vec-copy")) ||
+      al_eq(h, al_sym("u8-vec-fill"))) {
       return al_sym("u8vec");
     } else if (al_eq(h, al_sym("f32-vec-make")) ||
       al_eq(h, al_sym("f32-vec-from-list")) ||

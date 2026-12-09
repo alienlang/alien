@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 154 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 157 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -805,6 +805,42 @@ func xavAmirRtDataLblP(lbl any) bool {
 				}
 			}()) ||
 			alTruthy(xavAmirRtDataGlobalP(lbl, c3)))
+	}
+}
+
+// True when x86-64 MIR opcode `op` is a D4a privileged ISA instruction (`in`/`out` 227..232, `rdmsr`/`wrmsr` 233..234, `hlt` 237).
+// local
+func xavAmirD4aPrivOpP(op int64) bool {
+	return (((op >= 227) && (op <= 234)) || (op == 237))
+}
+
+// Scan one MIR instruction list `insts` for D4a privileged ISA opcodes in an unprivileged AIR-bound dump.
+// local
+func xavAmirUnprivD4aInsts(insts any, fnName string, idx int64) *string {
+	if (insts == nil) {
+		return nil
+	} else {
+		ins := alHead(insts)
+		if (pairp(ins) && alTruthy(fixnump(alHead(ins))) && alTruthy(xavAmirD4aPrivOpP(alHead(ins)))) {
+			return alCat(fnName, "@", alStr(idx), ": forbidden privileged ISA op in unprivileged AIR-bound MIR: ", alStr(alHead(ins)))
+		} else {
+			return xavAmirUnprivD4aInsts(alTail(insts), fnName, alWrap((idx + 1)))
+		}
+	}
+}
+
+// Reject any D4a privileged ISA opcode (`227..234`, `237`) across all MIR entries of an unprivileged AIR-bound dump.
+func xavAmirCheckUnprivD4aFns(mirFns any) *string {
+	if (mirFns == nil) {
+		return nil
+	} else {
+		fe := alHead(mirFns)
+		e := func() any { if (pairp(fe) && (xavListLen(fe) >= 5) && pairp(nth(4, fe))) { return xavAmirUnprivD4aInsts(nth(4, fe), alStr(nth(0, fe)), 0) }; return nil }()
+		if (!(e == nil)) {
+			return e
+		} else {
+			return xavAmirCheckUnprivD4aFns(alTail(mirFns))
+		}
 	}
 }
 

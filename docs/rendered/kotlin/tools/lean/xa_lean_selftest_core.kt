@@ -1507,17 +1507,30 @@ fun xalStNativePrimReject(): Any? {
     val callRej = xalStAllRejectedWithP(calls, needle)
     val valRej = xalStAllRejectedWithP(append(values, alias), needle)
     val sh = "(trait (Sh a) (shw ((x a)) -> str)) (impl (Sh i64) (def shw ((x i64)) -> str \"i\")) (def (bad (a Sh)) ((x a) (s str)) -> a "
-    val t9cRej = xalStAllRejectedWithP(
-        listOf(
-            sh + "(bytes-find-byte s 0 60))",
-            sh + "(bytes-find-html-special s 0))",
-            sh + "(crc32-ieee-str 0 s 0 0))",
-            sh + "(crc32-ieee-u8-vec 0 (u8-vec-make 0 0) 0 0))",
-            sh + "(adler32-update 1 s 0 0))",
-            sh + "(adler32-combine 1 1 0))"
-        ),
-        "Trait error: return in constrained generic bad expected a, got i64"
-    )
+    val t9cRej = (xalStAllRejectedWithP(
+            listOf(
+                sh + "(bytes-find-byte s 0 60))",
+                sh + "(bytes-find-html-special s 0))",
+                sh + "(crc32-ieee-str 0 s 0 0))",
+                sh + "(crc32-ieee-u8-vec 0 (u8-vec-make 0 0) 0 0))",
+                sh + "(adler32-update 1 s 0 0))",
+                sh + "(adler32-combine 1 1 0))",
+                sh + "(u8-vec-u16-at (u8-vec-make 8 0) 0))",
+                sh + "(u8-vec-u32-at (u8-vec-make 8 0) 0))",
+                sh + "(u8-vec-u56-at (u8-vec-make 8 0) 0))"
+            ),
+            "Trait error: return in constrained generic bad expected a, got i64"
+        ) != null &&
+        xalStAllRejectedWithP(
+            listOf(
+                sh + "(u8-vec-set-u16 (u8-vec-make 8 0) 0 1))",
+                sh + "(u8-vec-set-u32 (u8-vec-make 8 0) 0 1))",
+                sh + "(u8-vec-set-u56 (u8-vec-make 8 0) 0 1))",
+                sh + "(u8-vec-copy (u8-vec-make 8 0) 0 (u8-vec-make 8 0) 0 0))",
+                sh + "(u8-vec-fill (u8-vec-make 8 0) 0 0 0))"
+            ),
+            "Trait error: return in constrained generic bad expected a, got u8-vec"
+        ) != null)
     val pass = (callRej != null && valRej != null && goodOk != null && t9cRej != null)
     return xalStReport(
         "native-primitive-fail-closed",

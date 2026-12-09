@@ -715,92 +715,144 @@ inline AlVal al_print(const AlVal&) { return nullptr; }
                                                                         xae_check_error_msg("r3-adler32-neg-len2", "(adler32-combine 1 1 -1)", "non-negative"),
                                                                         [&]() -> AlVal {
                                                                           return al_and(
-                                                                            xae_check_error("par-df10-string-join-nonlist", "(string-join 5 \",\")"),
+                                                                            xae_check_eval(
+                                                                              "r1-u8-word-roundtrip",
+                                                                              "(let* ((v0 (u8-vec-make 16 0)) (v1 (u8-vec-set-u16 v0 0 -1)) (v2 (u8-vec-set-u32 v1 2 305419896)) (v3 (u8-vec-set-u56 v2 9 -1)) (v4 (u8-vec-fill v3 6 3 -86)) (v5 (u8-vec-copy v4 1 v4 0 5))) (list (u8-vec-u16-at v3 0) (u8-vec-u32-at v3 2) (u8-vec-u56-at v3 9) (u8-vec-ref v4 6) (u8-vec-ref v5 2) (u8-vec-ref v0 0)))",
+                                                                              al_list(
+                                                                                int64_t{65535},
+                                                                                int64_t{305419896},
+                                                                                int64_t{72057594037927935LL},
+                                                                                int64_t{170},
+                                                                                int64_t{255},
+                                                                                int64_t{0}
+                                                                              )
+                                                                            ),
                                                                             [&]() -> AlVal {
                                                                               return al_and(
-                                                                                xae_check_error("par-df10-string-join-improper", "(string-join (cons \"a\" 5) \",\")"),
+                                                                                xae_check_error_msg(
+                                                                                  "r1-u8-u56-oob",
+                                                                                  "(u8-vec-u56-at (u8-vec-make 7 0) 1)",
+                                                                                  "Index out of bounds"
+                                                                                ),
                                                                                 [&]() -> AlVal {
                                                                                   return al_and(
-                                                                                    xae_check_error("par-df10-slice-eq-nonstring-a", "(slice-eq 1 \"a\")"),
+                                                                                    xae_check_error_msg(
+                                                                                      "r1-u8-set-bad-val",
+                                                                                      "(u8-vec-set-u32 (u8-vec-make 8 0) 0 \"bad\")",
+                                                                                      "Expected integer"
+                                                                                    ),
                                                                                     [&]() -> AlVal {
                                                                                       return al_and(
-                                                                                        xae_check_error("par-df10-slice-eq-nonstring-b", "(slice-eq \"a\" 1)"),
+                                                                                        xae_check_error_msg(
+                                                                                          "r1-u8-copy-neg",
+                                                                                          "(u8-vec-copy (u8-vec-make 4 0) 0 (u8-vec-make 4 0) 0 -1)",
+                                                                                          "Index out of bounds"
+                                                                                        ),
                                                                                         [&]() -> AlVal {
                                                                                           return al_and(
-                                                                                            xae_check_error("par-bigidx-nth", "(nth 100000000000000000000 (list 1 2))"),
+                                                                                            xae_check_error_msg(
+                                                                                              "r1-u8-fill-bad-byte",
+                                                                                              "(u8-vec-fill (u8-vec-make 4 0) 0 0 \"x\")",
+                                                                                              "Expected integer"
+                                                                                            ),
                                                                                             [&]() -> AlVal {
                                                                                               return al_and(
-                                                                                                xae_check_error("par-bigidx-sub", "(sub \"hello\" 0 100000000000000000000)"),
+                                                                                                xae_check_error("par-df10-string-join-nonlist", "(string-join 5 \",\")"),
                                                                                                 [&]() -> AlVal {
                                                                                                   return al_and(
-                                                                                                    xae_check_error("par-bigidx-substring", "(substring \"hello\" 100000000000000000000 2)"),
+                                                                                                    xae_check_error("par-df10-string-join-improper", "(string-join (cons \"a\" 5) \",\")"),
                                                                                                     [&]() -> AlVal {
                                                                                                       return al_and(
-                                                                                                        xae_check_error(
-                                                                                                          "par-bigidx-string-find",
-                                                                                                          "(string-find \"hello\" \"l\" 100000000000000000000)"
-                                                                                                        ),
+                                                                                                        xae_check_error("par-df10-slice-eq-nonstring-a", "(slice-eq 1 \"a\")"),
                                                                                                         [&]() -> AlVal {
                                                                                                           return al_and(
-                                                                                                            xae_check_error("par-bigidx-elt", "(elt (list 1) 100000000000000000000)"),
+                                                                                                            xae_check_error("par-df10-slice-eq-nonstring-b", "(slice-eq \"a\" 1)"),
                                                                                                             [&]() -> AlVal {
                                                                                                               return al_and(
-                                                                                                                xae_check_error("par-bigidx-at", "(at (list 1) 100000000000000000000)"),
+                                                                                                                xae_check_error("par-bigidx-nth", "(nth 100000000000000000000 (list 1 2))"),
                                                                                                                 [&]() -> AlVal {
                                                                                                                   return al_and(
-                                                                                                                    xae_check_error("par-bigidx-fx+", "(fx+ 1 100000000000000000000)"),
+                                                                                                                    xae_check_error("par-bigidx-sub", "(sub \"hello\" 0 100000000000000000000)"),
                                                                                                                     [&]() -> AlVal {
                                                                                                                       return al_and(
-                                                                                                                        xae_check_error(
-                                                                                                                          "par-bigidx-fxshl-dynamic",
-                                                                                                                          "(let ((n 100000000000000000000)) (fxshl 1 n))"
-                                                                                                                        ),
+                                                                                                                        xae_check_error("par-bigidx-substring", "(substring \"hello\" 100000000000000000000 2)"),
                                                                                                                         [&]() -> AlVal {
                                                                                                                           return al_and(
-                                                                                                                            xae_check_eval(
-                                                                                                                              "par-bigidx-fxshl-literal-masked",
-                                                                                                                              "(fxshl 1 100000000000000000003)",
-                                                                                                                              int64_t{8}
+                                                                                                                            xae_check_error(
+                                                                                                                              "par-bigidx-string-find",
+                                                                                                                              "(string-find \"hello\" \"l\" 100000000000000000000)"
                                                                                                                             ),
                                                                                                                             [&]() -> AlVal {
                                                                                                                               return al_and(
-                                                                                                                                xae_check_eval(
-                                                                                                                                  "par-bigidx-fxshr-literal-neg-masked",
-                                                                                                                                  "(fxshr -1024 -100000000000000000001)",
-                                                                                                                                  int64_t{-1}
-                                                                                                                                ),
+                                                                                                                                xae_check_error("par-bigidx-elt", "(elt (list 1) 100000000000000000000)"),
                                                                                                                                 [&]() -> AlVal {
                                                                                                                                   return al_and(
-                                                                                                                                    xae_check_error("par-bigidx-fx<", "(fx< 0 100000000000000000000)"),
+                                                                                                                                    xae_check_error("par-bigidx-at", "(at (list 1) 100000000000000000000)"),
                                                                                                                                     [&]() -> AlVal {
                                                                                                                                       return al_and(
-                                                                                                                                        xae_check_error(
-                                                                                                                                          "par-bigidx-bytes-find-byte",
-                                                                                                                                          "(bytes-find-byte \"hello\" 100000000000000000000 1)"
-                                                                                                                                        ),
+                                                                                                                                        xae_check_error("par-bigidx-fx+", "(fx+ 1 100000000000000000000)"),
                                                                                                                                         [&]() -> AlVal {
                                                                                                                                           return al_and(
                                                                                                                                             xae_check_error(
-                                                                                                                                              "par-bigidx-bytes-skip-ws",
-                                                                                                                                              "(bytes-skip-ws \"hello\" 100000000000000000000)"
+                                                                                                                                              "par-bigidx-fxshl-dynamic",
+                                                                                                                                              "(let ((n 100000000000000000000)) (fxshl 1 n))"
                                                                                                                                             ),
                                                                                                                                             [&]() -> AlVal {
                                                                                                                                               return al_and(
-                                                                                                                                                xae_check_error(
-                                                                                                                                                  "par-f64-vec-scale-int",
-                                                                                                                                                  "(f64-vec-scale (f64-vec-from-list (list (f64 1))) 5)"
+                                                                                                                                                xae_check_eval(
+                                                                                                                                                  "par-bigidx-fxshl-literal-masked",
+                                                                                                                                                  "(fxshl 1 100000000000000000003)",
+                                                                                                                                                  int64_t{8}
                                                                                                                                                 ),
                                                                                                                                                 [&]() -> AlVal {
                                                                                                                                                   return al_and(
-                                                                                                                                                    xae_check_error(
-                                                                                                                                                      "par-f64-vec-axpy-int",
-                                                                                                                                                      "(f64-vec-axpy 1 (f64-vec-from-list (list (f64 1))) (f64-vec-from-list (list (f64 1))))"
+                                                                                                                                                    xae_check_eval(
+                                                                                                                                                      "par-bigidx-fxshr-literal-neg-masked",
+                                                                                                                                                      "(fxshr -1024 -100000000000000000001)",
+                                                                                                                                                      int64_t{-1}
                                                                                                                                                     ),
                                                                                                                                                     [&]() -> AlVal {
-                                                                                                                                                      return xae_check_eval(
-                                                                                                                                                        "par-i32-dot-exact",
-                                                                                                                                                        "(list (i32-vec-dot (i32-vec-from-list (list 2147483647 2147483647 2147483647)) (i32-vec-from-list (list 2147483647 2147483647 2147483647))) (i32-vec-dot (i32-vec-from-list (list -2147483648 -2147483648)) (i32-vec-from-list (list -2147483648 -2147483648))))",
-                                                                                                                                                        al_list(al_big_int("13835058042397261827"), al_big_int("9223372036854775808"))
+                                                                                                                                                      return al_and(
+                                                                                                                                                        xae_check_error("par-bigidx-fx<", "(fx< 0 100000000000000000000)"),
+                                                                                                                                                        [&]() -> AlVal {
+                                                                                                                                                          return al_and(
+                                                                                                                                                            xae_check_error(
+                                                                                                                                                              "par-bigidx-bytes-find-byte",
+                                                                                                                                                              "(bytes-find-byte \"hello\" 100000000000000000000 1)"
+                                                                                                                                                            ),
+                                                                                                                                                            [&]() -> AlVal {
+                                                                                                                                                              return al_and(
+                                                                                                                                                                xae_check_error(
+                                                                                                                                                                  "par-bigidx-bytes-skip-ws",
+                                                                                                                                                                  "(bytes-skip-ws \"hello\" 100000000000000000000)"
+                                                                                                                                                                ),
+                                                                                                                                                                [&]() -> AlVal {
+                                                                                                                                                                  return al_and(
+                                                                                                                                                                    xae_check_error(
+                                                                                                                                                                      "par-f64-vec-scale-int",
+                                                                                                                                                                      "(f64-vec-scale (f64-vec-from-list (list (f64 1))) 5)"
+                                                                                                                                                                    ),
+                                                                                                                                                                    [&]() -> AlVal {
+                                                                                                                                                                      return al_and(
+                                                                                                                                                                        xae_check_error(
+                                                                                                                                                                          "par-f64-vec-axpy-int",
+                                                                                                                                                                          "(f64-vec-axpy 1 (f64-vec-from-list (list (f64 1))) (f64-vec-from-list (list (f64 1))))"
+                                                                                                                                                                        ),
+                                                                                                                                                                        [&]() -> AlVal {
+                                                                                                                                                                          return xae_check_eval(
+                                                                                                                                                                            "par-i32-dot-exact",
+                                                                                                                                                                            "(list (i32-vec-dot (i32-vec-from-list (list 2147483647 2147483647 2147483647)) (i32-vec-from-list (list 2147483647 2147483647 2147483647))) (i32-vec-dot (i32-vec-from-list (list -2147483648 -2147483648)) (i32-vec-from-list (list -2147483648 -2147483648))))",
+                                                                                                                                                                            al_list(al_big_int("13835058042397261827"), al_big_int("9223372036854775808"))
+                                                                                                                                                                          );
+                                                                                                                                                                        }
+                                                                                                                                                                      );
+                                                                                                                                                                    }
+                                                                                                                                                                  );
+                                                                                                                                                                }
+                                                                                                                                                              );
+                                                                                                                                                            }
+                                                                                                                                                          );
+                                                                                                                                                        }
                                                                                                                                                       );
                                                                                                                                                     }
                                                                                                                                                   );

@@ -712,6 +712,7 @@ fun xaAirLEvalCallPlanned(hd: Any?, hn: Any?, argc: Any?, args: Any?, env: Any?,
                         (argc == 3L ||
                             stringEqAt(xaBiName(hn), 0L, "strbuf-") != null ||
                             xaAirLRoUpdIdx(xaBiName(hn), argc) >= 0L ||
+                            (argc == 4L && xaBiName(hn) == "u8-vec-fill") ||
                             (argc == 5L && xaBiName(hn) == "u8-vec-copy-str-2d")) &&
                         (xaAirLFbipUpdLbl(hn, args, env, st)) != null) -> {
                         return xaAirLEvalArgs(
@@ -949,6 +950,9 @@ fun xaAirLRoUpdIdx(bn: Any?, argc: Any?): Any? {
         (argc == 8L && bn == "u8-vec-blit-2d") -> {
             return 0L
         }
+        (argc == 5L && bn == "u8-vec-copy") -> {
+            return 0L
+        }
         (argc == 7L && bn == "f32-vec-dot-rows") -> {
             return 6L
         }
@@ -972,13 +976,13 @@ fun xaAirLRoUpdIdx(bn: Any?, argc: Any?): Any? {
 }
 
 // Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
-// `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d`, else f64-vec.
+// `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d` and `u8-vec-copy`, else f64-vec.
 fun xaAirLRoUpdBase(bn: Any?): Any? {
     when {
         bn == "f32-vec-rng-select" -> {
             return "i32-vec"
         }
-        bn == "u8-vec-blit-2d" -> {
+        (bn == "u8-vec-blit-2d" || bn == "u8-vec-copy") -> {
             return "u8-vec"
         }
         (bn == "i64-vec-ntt" || bn == "i64-vec-pqmul" || bn == "i64-vec-ecc") -> {
@@ -1010,9 +1014,15 @@ fun xaAirLUniqUpdIdx(bn: Any?, argc: Any?): Any? {
                 bn == "f32-vec-set" ||
                 bn == "i32-vec-set" ||
                 bn == "u8-vec-set" ||
+                bn == "u8-vec-set-u16" ||
+                bn == "u8-vec-set-u32" ||
+                bn == "u8-vec-set-u56" ||
                 bn == "u8-vec-copy-str" ||
                 bn == "map-put" ||
                 bn == "ffi-read-f64-vec-into!")) -> {
+            return 0L
+        }
+        (argc == 4L && bn == "u8-vec-fill") -> {
             return 0L
         }
         (argc == 5L && bn == "u8-vec-copy-str-2d") -> {
@@ -1144,6 +1154,20 @@ fun xaAirLFbipUpdLbl(hn: Any?, args: Any?, env: Any?, st: Any?): Any? {
         bn == "u8-vec-copy-str-2d" -> {
             if (xaAirLUniqExprBase(args.first, env, st) == "u8-vec") {
                 return "rt_fbip_u8_vec_copy_str_2d"
+            } else {
+                return null
+            }
+        }
+        bn == "u8-vec-fill" -> {
+            if (xaAirLUniqExprBase(args.first, env, st) == "u8-vec") {
+                return "rt_fbip_u8_vec_fill"
+            } else {
+                return null
+            }
+        }
+        (bn == "u8-vec-set-u16" || bn == "u8-vec-set-u32" || bn == "u8-vec-set-u56") -> {
+            if (xaAirLUniqExprBase(args.first, env, st) == "u8-vec") {
+                return "rt_fbip_" + sub(nth(1L, xaBuiltinInfo(bn)), 5L, (nth(1L, xaBuiltinInfo(bn))).size)
             } else {
                 return null
             }

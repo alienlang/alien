@@ -5588,7 +5588,13 @@ function xaAirVerifyModExtOpts(mod, allowPrivP, extSigs) {
   const e1 = tail(fmRes);
   const e1b = xaAirVCheckAllEntryAliases(funcs, fnMap, new Map(), e1);
   const e2 = xaAirWproofVerifyMod(funcs, xaAirVVerifyFuncsLoop(funcs, modAttrs, fnMap, dataMap, allowPrivP, e1b));
-  const errs = reverse(e2);
+  const abiErr = xaAirW13bVerifyAbiMod(mod);
+  const e3 = (
+    (abiErr === null)
+      ? e2
+      : cons(("[AIR verify] " + (al_str(xaAirModName(mod)) + (": " + abiErr))), e2)
+  );
+  const errs = reverse(e3);
   return [al_bool((errs === null)), errs];
 }
 

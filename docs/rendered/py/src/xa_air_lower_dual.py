@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 183 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 184 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2350,7 +2350,8 @@ def xa_air_w13b_verify_abi_fns(fns, fm):
         return None
     else:
         fn = head(fns)
-        blks = xa_air_fn_blocks(fn)
+        blks0 = xa_air_fn_blocks(fn)
+        blks = (blks0 if vecp(blks0) else (xa_air_list_to_vec(blks0) if pairp(blks0) else []))
         err = xa_air_w13b_verify_abi_blks(blks, 0, al_len(blks), fm)
         if (not (err is None)):
             return err
@@ -2363,13 +2364,14 @@ def xa_air_w13b_verify_abi_blks(blks, b, nb, fm):
         return None
     else:
         blk = al_vec_ref(blks, b)
-        insts = xa_air_blk_insts(blk)
+        insts0 = xa_air_blk_insts(blk)
+        insts = (insts0 if vecp(insts0) else (xa_air_list_to_vec(insts0) if pairp(insts0) else []))
         e1 = xa_air_w13b_verify_abi_insts(insts, 0, al_len(insts), fm)
         if (not (e1 is None)):
             return e1
         else:
             tm = xa_air_blk_term(blk)
-            top = str(xa_air_term_op(tm))
+            top = (str(xa_air_term_op(tm)) if pairp(tm) else "")
             e2 = (
                 xa_air_w13b_verify_abi_site(tm, xa_air_term_args(tm), None, fm)
                 if (al_equal(top, "tailcall") or al_equal(top, "tailcall.u"))
@@ -2397,6 +2399,17 @@ def xa_air_w13b_verify_abi_insts(insts, i, n, fm):
         else:
             return xa_air_w13b_verify_abi_insts(insts, al_wrap((i + 1)), n, fm)
 
+# True when string/symbol rep lists `a` and `b` have identical lengths and element names.
+def xa_air_w13b_reps_eq_p(a, b):
+    if ((a is None) and (b is None)):
+        return True
+    elif ((a is None) or (b is None)):
+        return None
+    elif al_equal(str(head(a)), str(head(b))):
+        return xa_air_w13b_reps_eq_p(tail(a), tail(b))
+    else:
+        return None
+
 # Verify one call or tailcall site `site` against its in-module callee's header in `fm`.
 def xa_air_w13b_verify_abi_site(site, args, dsts, fm):
     if (not (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")))):
@@ -2416,16 +2429,31 @@ def xa_air_w13b_verify_abi_site(site, args, dsts, fm):
                 return ("unexpected (abi ...) clause on call to legacy callee " + cname)
             elif (abi is None):
                 return None
+            elif (not (pairp(abi) and
+                pairp(tail(abi)) and
+                pairp(tail(tail(abi))) and
+                (tail(tail(tail(abi))) is None) and
+                pairp(nth(1, abi)) and
+                al_eq(head(nth(1, abi)), sym("params")) and
+                pairp(nth(2, abi)) and
+                al_eq(head(nth(2, abi)), sym("rets")))):
+                return ("malformed (abi ...) clause on call to " + cname)
             else:
                 c_v2 = xa_air_int_conv_has_p(nth(0, abi), "raw-f64-v2")
                 c_rmv = xa_air_int_conv_has_p(nth(0, abi), "raw-mv")
                 f_v2 = xa_air_int_conv_has_p(fconv, "raw-f64-v2")
                 f_rmv = xa_air_int_conv_has_p(fconv, "raw-mv")
+                cpreps = reverse(xa_air_int_param_types(xa_air_fn_params(callee), None))
+                crreps = xa_air_fn_rets(callee)
                 if ((not al_eq(c_v2, f_v2)) or (not al_eq(c_rmv, f_rmv))):
                     return ("CONVS mismatch on call to " + cname)
+                elif (not al_truthy(xa_air_w13b_reps_eq_p(tail(nth(1, abi)), cpreps))):
+                    return ("(abi ...) param reps mismatch on call to " + cname)
+                elif (not al_truthy(xa_air_w13b_reps_eq_p(tail(nth(2, abi)), crreps))):
+                    return ("(abi ...) ret reps mismatch on call to " + cname)
                 elif (al_truthy(f_rmv) and
                     (not (dsts is None)) and
-                    (not al_truthy(xa_air_w13b_dsts_match_p(dsts, xa_air_fn_rets(callee))))):
+                    (not al_truthy(xa_air_w13b_dsts_match_p(dsts, crreps)))):
                     return ("raw-mv destination reps mismatch on call to " + cname)
                 else:
                     return None
