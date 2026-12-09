@@ -64,6 +64,15 @@
            (_ orig)))
         (t orig))))
 
+  ;; Fold zero-work total string ops on constant string literals.
+  (def- fold-strop ((op str) (es (list fe/MirExpr))) -> fe/MirExpr
+    (let ((orig (fe/MEStrOp op es)))
+      (if (and (equal op "byte-len") (= (len es) 1))
+        (match (car es)
+          ((fe/MEStr s) (in-range (len s) orig))
+          (_ orig))
+        orig)))
+
   ;; Short-circuit compile-time constant boolean prefixes in non-metered (and ...) / (or ...).
   (def- fold-and ((es (list fe/MirExpr))) -> fe/MirExpr
     (cond
@@ -159,7 +168,7 @@
                       ((fe/MEBool b) (fe/MEBool (not b))) (x (fe/MENot x))))
       ((fe/MEProgn es) (fe/MEProgn (fold-list es nil)))
       ((fe/MEBinOp op l r) (fold-bin op (fold-expr l) (fold-expr r)))
-      ((fe/MEStrOp op es) (fe/MEStrOp op (fold-list es nil)))
+      ((fe/MEStrOp op es) (fold-strop op (fold-list es nil)))
       ((fe/MEPrim op es) (fold-prim op (fold-list es nil)))
       ((fe/MEMkStruct tid cid es) (fe/MEMkStruct tid cid (fold-list es nil)))
       ((fe/MEStructGet o fi ti) (fe/MEStructGet (fold-expr o) fi ti))
