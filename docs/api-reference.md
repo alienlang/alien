@@ -30,7 +30,7 @@ Complete reference for Alien's canonical builtins, **12 embedded public stdlib f
   - [Packed 32-Wide AVX2 `u8-vec` (`11`)](#packed-32-wide-avx2-u8-vec-11)
   - [Vectorized Analytics, Filter, Scatter & Radix Kernels (`15`)](#vectorized-analytics-filter-scatter--radix-kernels-15)
 - [5. Byte Scanners & Immutable Binary Operations](#5-byte-scanners--immutable-binary-operations)
-  - [CRC32C, JSON/Span Scanners & Packed-Vector Byte Casts (`12`)](#crc32c-jsonspan-scanners--packed-vector-byte-casts-12)
+  - [Checksums, JSON/Span Scanners & Packed-Vector Byte Casts (`16`)](#checksums-jsonspan-scanners--packed-vector-byte-casts-16)
   - [Float Loads (`3`)](#float-loads-3)
   - [ASCII Case Maps (`2`)](#ascii-case-maps-2)
   - [Range Hashes (`3`)](#range-hashes-3)
@@ -477,7 +477,7 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
 - **[`funcall`](../src/xa_air_rt_w1_sys.aln#L156):**
   - **Signature:** `(funcall f arg ...)`
   - **Cap:** `pure` *(or `!dyn`)*
-  - **Description:** Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link.aln#L1320)); see [Tail Calls](language-guide.md#tail-calls).
+  - **Description:** Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link.aln#L1321)); see [Tail Calls](language-guide.md#tail-calls).
 - **[`apply`](../src/xa_air_rt_w1_sys.aln#L164):**
   - **Signature:** `(apply f a ... xs)`
   - **Cap:** `pure` *(or `!dyn`)*
@@ -1266,9 +1266,9 @@ Fixed-width integer loads (`bytes-u16-at`, `bytes-u32-at`, `bytes-u56-at`, `byte
   - **Cap:** `!fs`
   - **Description:** Write raw binary string `data` to `path` with POSIX permission bits `mode` (e.g., `493` for octal `0755`).
 
-### CRC32C, JSON/Span Scanners & Packed-Vector Byte Casts (`12`)
+### Checksums, JSON/Span Scanners & Packed-Vector Byte Casts (`16`)
 
-Pure (`--caps none`) Castagnoli CRC32C checksums, bounded JSON/span scanners, and zero-element-loop packed typed-vector byte conversions:
+Pure (`--caps none`) Castagnoli CRC32C, IEEE 802.3 CRC-32, and RFC 1950 Adler-32 checksums, bounded JSON/span scanners, and zero-element-loop packed typed-vector byte conversions:
 
 - **`bytes-crc32c`:**
   - **Signature:** `(bytes-crc32c src start len)`
@@ -1282,6 +1282,24 @@ Pure (`--caps none`) Castagnoli CRC32C checksums, bounded JSON/span scanners, an
   - **Signature:** `(crc32c-u8-vec seed buf off len)`
   - **Cap:** `pure`
   - **Description:** Seeded Castagnoli CRC32C over `u8-vec` slice `[off..off+len)` returning `i64`.
+- **`crc32-ieee-str`:**
+  - **Signature:** `(crc32-ieee-str seed s off len)`
+  - **Cap:** `pure`
+  - **Description:** Seeded IEEE 802.3 CRC-32 (`0xEDB88320`, pre- and post-inverted, `seed = 0` starts a stream) over `str` slice `[off..off+len)` returning `i64` (x86-64 `PCLMULQDQ`, AArch64 `PMULL`, native slicing-by-8 fallback, compact 1 KiB `wasm32` table).
+- **`crc32-ieee-u8-vec`:**
+  - **Signature:** `(crc32-ieee-u8-vec seed buf off len)`
+  - **Cap:** `pure`
+  - **Description:** Seeded IEEE 802.3 CRC-32 (`0xEDB88320`) over `u8-vec` slice `[off..off+len)` returning `i64`; borrows `!u8-vec` read-only without consuming ownership.
+- **`adler32-update`:**
+  - **Signature:** `(adler32-update adler s off len)`
+  - **Cap:** `pure`
+  - **Description:** RFC 1950 Adler-32 checksum update over `str` or `u8-vec` slice `[off..off+len)` returning `i64` (initial state `1`; rejects non-canonical seeds outside `a, b in 0..65520` even on empty spans; x86-64 AVX2/SSSE3, AArch64 NEON, portable `NMAX = 5552` fallback).
+- **`adler32-combine`:**
+  - **Signature:** `(adler32-combine adler1 adler2 len2)`
+  - **Cap:** `pure`
+  - **Description:** Combine two canonical RFC 1950 Adler-32 checksums where `adler2` is the suffix checksum of `len2 >= 0` bytes computed from seed `1`, returning `i64` (rejects non-canonical states and negative `len2`).
+- **Hardware acceleration control (`ALIEN_NO_HW_MEDIA`):**
+  - On Linux and Android x86-64/AArch64 targets, setting `ALIEN_NO_HW_MEDIA=1` disables the SIMD/PMULL/PCLMULQDQ checksum leaves and forces the portable fallbacks; setting `ALIEN_NO_HW_MEDIA=2` on x86-64 disables only the AVX2 Adler-32 leaf to exercise SSSE3. Windows uses the portable path and Apple targets ignore this variable.
 - **`bytes-find-byte-in`:**
   - **Signature:** `(bytes-find-byte-in s start end ch)`
   - **Cap:** `pure`
