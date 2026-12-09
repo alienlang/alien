@@ -54,6 +54,7 @@
   (import os_shell :as sh)
   (import os_consent :as con)
   (import os_media :as med)
+  (import audio_pcm :as pcm)
   ;; Profile bits and outcome tags.
   (def OS-PROFILE-DESKTOP () -> i64 128)
   ;; Composite driver profile: reference (127) | desktop (128) = 255.
@@ -963,7 +964,7 @@
   ;; Handle ui_host_present strict variant table (write-cut, report, cancelled; W1 settle-once).
   (def- host-present-op ((st UiKernelState) (args (vec any))) -> (pair UiKernelState UiOutcome)
     (let* ((variant (if (fx> (vec-len args) 0) (vec-ref args 0) ""))
-           (draw-id (if (fx> (vec-len args) 1) (vec-ref args 1) 0))
+           (draw-id (if (and (fx> (vec-len args) 1) (fixnump (vec-ref args 1))) (vec-ref args 1) 0))
            (pending (uikernelstate-pending-draw-id st)))
       (cond
         ((not (or (equal variant "write-cut") (equal variant "report") (equal variant "cancelled")))
@@ -983,7 +984,9 @@
   (def- host-sensor-op ((st UiKernelState) (args (vec any))) -> (pair UiKernelState UiOutcome)
     (let ((kind (if (fx> (vec-len args) 0) (vec-ref args 0) "")))
       (cond
-        ((and (equal kind "power-ack") (fx>= (vec-len args) 9))
+        ((and (equal kind "power-ack") (fx>= (vec-len args) 9) (fixnump (vec-ref args 1)) (fixnump (vec-ref args 2))
+              (fixnump (vec-ref args 3)) (fixnump (vec-ref args 4)) (fixnump (vec-ref args 5)) (fixnump (vec-ref args 6))
+              (fixnump (vec-ref args 7)) (fixnump (vec-ref args 8)))
          (let* ((ao (med/os-media-on-power-ack (uikernelstate-media st) (vec-ref args 1) (vec-ref args 2)
                                                (vec-ref args 3) (vec-ref args 4) (vec-ref args 5)
                                                (vec-ref args 6) (vec-ref args 7) (vec-ref args 8) (uikernelstate-now-ms st)))
@@ -992,7 +995,8 @@
              (cons st1 (make-uioutcome (UI-OUT-OK) "OK" "OK" (map "sensor_ack" t)))
              (cons st1 (make-uioutcome (UI-OUT-COMMITTED) (med/uimediaopout-code ao)
                                        (med/uimediaopout-code ao) (med/uimediaopout-detail ao))))))
-        ((and (equal kind "power-off-observed") (fx>= (vec-len args) 5))
+        ((and (equal kind "power-off-observed") (fx>= (vec-len args) 5) (fixnump (vec-ref args 1))
+              (fixnump (vec-ref args 2)) (fixnump (vec-ref args 3)) (fixnump (vec-ref args 4)))
          (let ((r (med/os-media-on-power-off-observed (uikernelstate-media st) (vec-ref args 1)
                                                       (vec-ref args 2) (vec-ref args 3) (vec-ref args 4) (uikernelstate-now-ms st))))
            (if (res/err-p r) (comm-err st (res/err-err r))
@@ -1001,7 +1005,9 @@
                      (make-uioutcome (UI-OUT-OK) "OK" "OK"
                                      (map "new_power_epoch" (med/uipowerlostnotice-new-epoch pl)
                                           "terminal" (med/uipowerlostnotice-terminal pl))))))))
-        ((and (equal kind "power-state") (fx>= (vec-len args) 8))
+        ((and (equal kind "power-state") (fx>= (vec-len args) 8) (fixnump (vec-ref args 1)) (fixnump (vec-ref args 2))
+              (fixnump (vec-ref args 3)) (fixnump (vec-ref args 4)) (fixnump (vec-ref args 5)) (fixnump (vec-ref args 6))
+              (fixnump (vec-ref args 7)))
          (let ((r (med/os-media-on-power-state-resync (uikernelstate-media st) (vec-ref args 1) (vec-ref args 2)
                                                       (vec-ref args 3) (vec-ref args 4) (vec-ref args 5)
                                                       (vec-ref args 6) (vec-ref args 7) (uikernelstate-now-ms st))))
@@ -1017,7 +1023,8 @@
       ((equal op "ui_host_present") (host-present-op st args))
       ((equal op "ui_host_sensor") (host-sensor-op st args))
       ((equal op "ui_host_sync_draw")
-       (if (fx< (vec-len args) 2) (comm-err st "ERR_ARG: ui_host_sync_draw arity")
+       (if (or (fx< (vec-len args) 2) (not (fixnump (vec-ref args 0))) (not (fixnump (vec-ref args 1))))
+         (comm-err st "ERR_ARG: ui_host_sync_draw requires 2 integers")
          (let ((rl (con/os-consent-latch-lock-frame (con/uiconsentledger-scanout (uikernelstate-ledger st))
                                                     (vec-ref args 0) (vec-ref args 1))))
            (if (res/err-p rl) (comm-err st (res/err-err rl))
@@ -1026,18 +1033,22 @@
       ((equal op "ui_host_speaker")
        (let ((kind (if (fx> (vec-len args) 0) (vec-ref args 0) "")))
          (cond
-           ((and (equal kind "period-retired") (fx>= (vec-len args) 3))
+           ((and (equal kind "period-retired") (fx>= (vec-len args) 3)
+                 (fixnump (vec-ref args 1)) (fixnump (vec-ref args 2)))
             (let ((r (med/os-media-speaker-period-retired (uikernelstate-media st) (vec-ref args 1) (vec-ref args 2))))
               (if (res/err-p r) (comm-err st (res/err-err r))
                 (cons (st-set-media st (res/ok-val r)) (make-uioutcome (UI-OUT-OK) "OK" "OK" (map "speaker_ok" t))))))
-           ((and (equal kind "flush-ack") (fx>= (vec-len args) 5))
+           ((and (equal kind "flush-ack") (fx>= (vec-len args) 5) (fixnump (vec-ref args 1))
+                 (fixnump (vec-ref args 2)) (fixnump (vec-ref args 3)) (fixnump (vec-ref args 4)))
             (let ((r (med/os-media-speaker-flush-ack (uikernelstate-media st) (vec-ref args 1) (vec-ref args 2)
                                                      (vec-ref args 3) (vec-ref args 4))))
               (if (res/err-p r) (comm-err st (res/err-err r))
                 (cons (st-set-media st (res/ok-val r)) (make-uioutcome (UI-OUT-OK) "OK" "OK" (map "speaker_ok" t))))))
            (t (comm-err st "ERR_ARG: invalid ui_host_speaker variant")))))
       ((equal op "ui_host_sak")
-       (if (or (fx< (vec-len args) 2) (not (fx= (vec-ref args 0) 1))) (comm-err st "ERR_ARG: ui_host_sak requires auth_at_obs=1")
+       (if (or (fx< (vec-len args) 2) (not (fixnump (vec-ref args 0))) (not (fixnump (vec-ref args 1)))
+               (not (fx= (vec-ref args 0) 1)))
+         (comm-err st "ERR_ARG: ui_host_sak requires auth_at_obs=1")
          (let* ((was-lk (fx= (con/scanoutauthority-lock-state (con/uiconsentledger-scanout (uikernelstate-ledger st)))
                              (inp/SESSION-LOCKING)))
                 (lg1 (con/os-consent-ledger-enter-locking (uikernelstate-ledger st) (uikernelstate-now-ms st)))
@@ -1091,7 +1102,8 @@
                                                                                     (uipresfacts-ms pf0) nil nil) (cdr mp))
                                      (uikernelstate-pending-draw-id st0) (uikernelstate-pending-draw-written st0) (uikernelstate-pending-draw-settled st0) t)))
               (cons st2 (make-uioutcome (UI-OUT-OK) "OK" "OK" (map "takeover_invalidated" t)))))
-           ((and (equal kind "blank-complete") (fx>= (vec-len args) 3))
+           ((and (equal kind "blank-complete") (fx>= (vec-len args) 3)
+                 (fixnump (vec-ref args 1)) (fixnump (vec-ref args 2)))
             (let ((rl (con/os-consent-latch-lock-frame (con/uiconsentledger-scanout (uikernelstate-ledger st))
                                                        (vec-ref args 1) (vec-ref args 2))))
               (if (res/err-p rl) (comm-err st (res/err-err rl))
@@ -1109,6 +1121,12 @@
   ;; Helper: true when v is a 4-element vector of fixnums.
   (def- vec4-i64-p ((v any)) -> bool
     (and (vecp v) (fx= (vec-len v) 4) (fixnump (vec-ref v 0)) (fixnump (vec-ref v 1)) (fixnump (vec-ref v 2)) (fixnump (vec-ref v 3))))
+  ;; Helper: true when v is a Pcm struct with fixnum header fields and packed sample vectors.
+  (def- pcm-typed-p ((v any)) -> bool
+    (and (pcm/pcm-p v) (fx= (vec-len v) 10)
+         (fixnump (vec-ref v 1)) (fixnump (vec-ref v 2)) (fixnump (vec-ref v 3))
+         (fixnump (vec-ref v 4)) (fixnump (vec-ref v 5)) (fixnump (vec-ref v 9))
+         (i64-vecp (vec-ref v 7)) (f64-vecp (vec-ref v 8))))
   ;; Helper: replace gestures ring on UiKernelState.
   (def- st-set-gestures ((st UiKernelState) (gs inp/UiGestures)) -> UiKernelState
     (st-upd st (uikernelstate-domains st) (uikernelstate-caps st) (uikernelstate-display st) (uikernelstate-ledger st) (uikernelstate-media st) (uikernelstate-focus st) (uikernelstate-queues st) gs (uikernelstate-next-id st)))
@@ -1204,7 +1222,8 @@
            (let ((rr (caps/os-ui-caps-revoke (uikernelstate-caps st) did gen (vec-ref args 0))))
              (if (res/err-p rr) (comm-err st (res/err-err rr)) (ok-out (st-upd st (uikernelstate-domains st) (res/ok-val rr) (uikernelstate-display st) (uikernelstate-ledger st) (uikernelstate-media st) (uikernelstate-focus st) (uikernelstate-queues st) (uikernelstate-gestures st) (uikernelstate-next-id st)) (map "revoked" t))))))
         ((equal op "ui_surface_reserve_rects")
-         (if (or (fx< (vec-len args) 2) (not (fixnump (vec-ref args 0)))) (comm-err st "ERR_ARG: ui_surface_reserve_rects arity")
+         (if (or (fx< (vec-len args) 2) (not (fixnump (vec-ref args 0))) (not (vecp (vec-ref args 1))))
+           (comm-err st "ERR_ARG: ui_surface_reserve_rects requires integer slot and rect vec")
            (let ((rc (check-live-cap st did gen (vec-ref args 0) (ui/CAP-SURFACE) 0)))
              (cond
                ((res/err-p rc) (comm-err st (res/err-err rc)))
@@ -1334,13 +1353,13 @@
                    (cons st0 (make-uioutcome (UI-OUT-COMMITTED) (med/uimediadeliverout-code dout)
                                              (med/uimediadeliverout-code dout) (med/uimediadeliverout-detail dout)))))))))
         (t
-         (if (or (fx< (vec-len args) 2) (not (fixnump (vec-ref args 0)))) (comm-err st "ERR_ARG: ui_audio_play arity")
+         (if (or (fx< (vec-len args) 2) (not (fixnump (vec-ref args 0))) (not (pcm-typed-p (vec-ref args 1))))
+           (comm-err st "ERR_ARG: ui_audio_play requires integer slot and Pcm payload")
            (let ((rc (check-live-cap st did gen (vec-ref args 0) (ui/CAP-SPEAKER) 1)))
              (cond
                ((res/err-p rc) (comm-err st (res/err-err rc)))
                ((not (check-live-egress st (res/ok-val rc) ds (acc/SINK-UI-RENDER)))
                 (comm-err st "ERR_RIGHTS: UI egress gate denied ui_audio_play"))
-               ((null (vec-ref args 1)) (comm-err st "ERR_ARG: expected Pcm payload"))
                (t
                 (let ((rq (med/os-media-speaker-enqueue (uikernelstate-media st) did (vec-ref args 1) (uikernelstate-is-hw st) nil nil nil (uikernelstate-now-ms st))))
                   (if (res/err-p rq) (comm-err st (res/err-err rq))
@@ -1350,9 +1369,10 @@
     (if (null ks) 0
       (let* ((d (car ks)) (r (get rm d)))
         (if (fx= (fxand (prof/uidomrow-owner-mask r) kind) kind) d (find-consent-owner (cdr ks) rm kind)))))
-  ;; Verify all present values in consent params map are fixnums.
-  (def- params-all-i64-p ((ks (list str)) (m (map str any))) -> bool
-    (cond ((null ks) t) ((not (fixnump (get m (car ks)))) nil) (t (params-all-i64-p (cdr ks) m))))
+  ;; Verify all present keys in consent params map are strings and all values are fixnums.
+  (def- params-all-i64-p ((ks (list any)) (m any)) -> bool
+    (cond ((null ks) t) ((or (not (stringp (car ks))) (not (fixnump (get m (car ks))))) nil)
+          (t (params-all-i64-p (cdr ks) m))))
   ;; Handle ui_consent_request with AOSD1 owner lookup, live shown focus, secure-mode entry & NOT-ADMITTED status.
   (def- handle-consent-request-op ((st UiKernelState) (did i64) (gen i64) (ds acc/DomainState) (args (vec any))) -> (pair UiKernelState UiOutcome)
     (if (or (not (fx= (vec-len args) 4)) (not (fixnump (vec-ref args 0))) (not (fixnump (vec-ref args 1)))
