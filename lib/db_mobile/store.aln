@@ -176,9 +176,13 @@
           (boot-id-loop s (fx+ i 1) n)
           nil))))
 
-  ;; True iff s is a valid boot identifier (1..128 bytes of [A-Za-z0-9._:-]).
+  ;; True iff s is a valid boot identifier (1..128 bytes of [A-Za-z0-9._:-], excluding "."/".." and reserved "unknown"
+  ;; in any ASCII case, which a case-insensitive filesystem would alias with the `.intent-failed-unknown` sentinel).
   (def boot-id-valid-p ((s str)) -> bool
-    (let ((n (len s))) (and (fx>= n 1) (fx<= n (STORE-MAX-BOOT-BYTES)) (boot-id-loop s 0 n))))
+    (let ((n (len s)))
+      (and (fx>= n 1) (fx<= n (STORE-MAX-BOOT-BYTES))
+           (not (equal s ".")) (not (equal s "..")) (not (equal (string-downcase s) "unknown"))
+           (boot-id-loop s 0 n))))
 
   ;; Compare 19-digit decimal string s[off..off+19) against DB-U60-MAX ("1152921504606846975").
   (def- dec19-le-u60-p ((s str) (off i64) (idx i64)) -> bool
@@ -1469,8 +1473,19 @@
                        ((res/Err pr) (res/Err pr))
                        ((res/Ok f3) (plans-write-intents f3 nm (cdr ps)))))))))))))))
 
+  ;; Crash-steppable unlink of `.created` first (when present), followed by all other entries except `.destroying`
+  ;; (storage design section 5: `.created` is deleted first while `.destroying` stands).
+  (def- unlink-dest-files-step ((fs SimFs) (nm str) (ed str) (files (list str)))
+      -> (res/Result SimFs (pair SimFs StoreErr))
+    (if (list-mem-p files ".created")
+      (match (sim-unlink-step fs nm ed ".created")
+        ((res/Err pr) (res/Err pr))
+        ((res/Ok f1) (sim-unlink-except-step f1 nm ed (list-rm-loop files ".created" nil) ".destroying")))
+      (sim-unlink-except-step fs nm ed files ".destroying")))
+
   ;; Step 4: finish destruction of every planned edition (inherited destruction barrier -> crash-steppable unlink of
-  ;; files except `.destroying` -> flush edition dir BEFORE unlinking `.destroying` -> unlink `.destroying` -> flush).
+  ;; `.created` then remaining files except `.destroying` -> flush edition dir BEFORE unlinking `.destroying` ->
+  ;; unlink `.destroying` -> flush).
   (def- plans-finish-dest ((fs SimFs) (nm str) (ps (list DestPlan))) -> (res/Result SimFs (pair SimFs StoreErr))
     (if (null ps)
       (res/Ok fs)
@@ -1486,7 +1501,7 @@
            (match (sim-list f3 nm ed)
              ((ListUnreadable) (res/Err (cons f3 (StorePersistFailed))))
              ((ListOk fls)
-              (match (sim-unlink-except-step f3 nm ed fls ".destroying")
+              (match (unlink-dest-files-step f3 nm ed fls)
                 ((res/Err pr) (res/Err pr))
                 ((res/Ok f4)
                  (match (sim-flush-intent f4 nm ed gm)

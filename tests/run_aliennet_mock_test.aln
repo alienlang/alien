@@ -18,13 +18,12 @@
 (import result :as res)
 (import str :as s)
 (import sh :as sh)
-(import os_fs_log :as fsl)
-(import os_fs_store :as fss)
 (import os_access :as acc-fs)
 (import os_net_abi :as abi)
 (import os_net_profiles :as prof)
 (import os_net_core_state :as cs)
 (import os_net_core :as core)
+(import os_net_core_pipe :as pipe)
 (import os_net_flow :as flow)
 (import os_net_client :as client)
 (import os_net_wasm_port :as wp)
@@ -76,14 +75,13 @@
     ((abi/NetErrIndeterminate) (equal (abi/netoutcome-code out) want))
     (_ nil)))
 
-;; Format a RAM-backed AlienFS store with kernel, files, alien-browser, and alien-pic domains.
-(def- make-test-fs () -> fss/FsStore
-  (let* ((be (fsl/os-fs-make-ram-backend 4096 1 131072))
-         (st0 (res/ok-val (fss/os-fs-format be (fsl/os-fs-make-sim-media 131072) 1 "0123456789abcdef" "mock-t")))
-         (st1 (fss/os-fs-register-domain st0 1 "kernel" nil))
-         (st2 (fss/os-fs-register-domain st1 3 "files" nil))
-         (st3 (fss/os-fs-register-domain st2 5 "alien-browser" nil)))
-    (fss/os-fs-register-domain st3 6 "alien-pic" nil)))
+;; Build a minimal WasmFsState with kernel, files, alien-browser, and alien-pic domains.
+(def- make-test-fs () -> wp/WasmFsState
+  (let* ((st0 (wp/os-net-wasm-fs-new))
+         (st1 (wp/os-net-wasm-fs-register-domain st0 1 "kernel" nil))
+         (st2 (wp/os-net-wasm-fs-register-domain st1 3 "files" nil))
+         (st3 (wp/os-net-wasm-fs-register-domain st2 5 "alien-browser" nil)))
+    (wp/os-net-wasm-fs-register-domain st3 6 "alien-pic" nil)))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. Section 1: AlienPic photo_7 End-to-End Upload & Denials on mock
@@ -118,7 +116,7 @@
          ;; Verify FLOW label (1, 0, 27) on both NetPrincipal and AlienFS DomainState.
          (st1 (wp/wasmportstate-broker (nm/mocknetstate-port ms1)))
          (np-pic (get (cs/netbrokerstate-principals st1) 6))
-         (fs-pic (fss/os-fs-get-domain (wp/wasmportstate-fs (nm/mocknetstate-port ms1)) 6))
+         (fs-pic (wp/os-net-wasm-fs-get-domain (wp/wasmportstate-fs (nm/mocknetstate-port ms1)) 6))
          ;; Verify upload recorded on virtual host with exact body and Idempotency-Key.
          (ups (nm/mocknetstate-uploads ms1))
          (up0 (car ups))
@@ -217,12 +215,12 @@
   (if (fx<= n 0) acc (repeat-a (fx- n 1) (cat acc "aaaaaaaaaa"))))
 
 ;; Restrict domain dom-id in FsStore to (hwm, fhwm, sinks) for AlienFS provenance tests.
-(def- restrict-fs-dom ((fs-st fss/FsStore) (dom-id i64) (hwm i64)
-                       (fhwm i64) (sinks i64)) -> fss/FsStore
-  (let ((d (fss/os-fs-get-domain fs-st dom-id)))
+(def- restrict-fs-dom ((fs-st wp/WasmFsState) (dom-id i64) (hwm i64)
+                       (fhwm i64) (sinks i64)) -> wp/WasmFsState
+  (let ((d (wp/os-net-wasm-fs-get-domain fs-st dom-id)))
     (if (null d)
       fs-st
-      (fss/os-fs-set-domain
+      (wp/os-net-wasm-fs-set-domain
         fs-st
         (acc-fs/make-domainstate
           (acc-fs/domainstate-dom-id d) (acc-fs/domainstate-name d)
@@ -443,7 +441,7 @@
          (ls-prov (nw/os-net-wasm-live-new (res/ok-val (wp/os-net-wasm-port-new br-boot fs-res t)) t))
          (r-prov (nw/os-net-wasm-live-b1-dispatch ls-prov browser 3 "https://example.com/" "POST" nil t "secret" 0 (env-for "https://example.com/")))
          (ls-prov2 (nw/os-net-wasm-live-sync-fs-prov (nw/livestepresult-state r-prov) 5))
-         (fs5-after (fss/os-fs-get-domain (wp/wasmportstate-fs (nw/wasmlivestate-port ls-prov2)) 5))
+         (fs5-after (wp/os-net-wasm-fs-get-domain (wp/wasmportstate-fs (nw/wasmlivestate-port ls-prov2)) 5))
          ;; 2. No double K7 ledger charge: 20 sequential settled requests AND 16 concurrent + 17th ERR_LIMIT.
          (ls0 (nw/os-net-wasm-live-new (res/ok-val (wp/os-net-wasm-port-new br-boot (make-test-fs) t)) t))
          (seq-res (run-seq-live-cycles ls0 browser 0 20))
@@ -483,7 +481,7 @@
          ;; 7. FS quarantine propagation aborts existing active bridges.
          (p-v0 (nw/wasmlivestate-port ls-v0))
          (ls-fsq0 (nw/make-wasmlivestate
-                    (wp/os-net-wasm-port-with-fs p-v0 (fss/os-fs-quarantine-latch (wp/wasmportstate-fs p-v0)))
+                    (wp/os-net-wasm-port-with-fs p-v0 (wp/os-net-wasm-fs-quarantine-latch (wp/wasmportstate-fs p-v0)))
                     t (nw/wasmlivestate-next-bridge-id ls-v0)
                     (nw/wasmlivestate-bridges ls-v0) (nw/wasmlivestate-dom-credits ls-v0)))
          (r-fsq (nw/os-net-wasm-live-b1-dispatch ls-fsq0 browser 3 "https://example.com/q" "GET" nil nil "" 0 (env-for "https://example.com/q")))
@@ -561,10 +559,10 @@
          (rm-flw (nm/os-net-mock-flow-export (nm/mockstepresult-state rm-req) pic 4 101 1
                                              "https://upload.alienos.example/v1/photos" ""))
          (fs-p-after (wp/wasmportstate-fs (nm/mocknetstate-port (nm/mockstepresult-state rm-flw))))
-         (fs5-p (fss/os-fs-get-domain fs-p-after 5))
-         (fs6-p (fss/os-fs-get-domain fs-p-after 6))
-         ;; 2. FsStore quarantine blocks mock FLOW export.
-         (fs-q (fss/os-fs-quarantine-latch (make-test-fs)))
+         (fs5-p (wp/os-net-wasm-fs-get-domain fs-p-after 5))
+         (fs6-p (wp/os-net-wasm-fs-get-domain fs-p-after 6))
+         ;; 2. WasmFsState quarantine blocks mock FLOW export.
+         (fs-q (wp/os-net-wasm-fs-quarantine-latch (make-test-fs)))
          (ms-q0 (nm/os-net-mock-seed-demo-t2h
                   (res/ok-val (nm/os-net-mock-boot 1 1000 pol fs-q nil nil (cs/net-boot-prereqs-ok)))
                   ca-dig "PHOTO7" cid7))
@@ -671,7 +669,7 @@
 (def- latch-raw-fs-quarantine ((ls nw/WasmLiveState)) -> nw/WasmLiveState
   (let ((p0 (nw/wasmlivestate-port ls)))
     (nw/make-wasmlivestate
-      (wp/os-net-wasm-port-with-fs p0 (fss/os-fs-quarantine-latch (wp/wasmportstate-fs p0)))
+      (wp/os-net-wasm-port-with-fs p0 (wp/os-net-wasm-fs-quarantine-latch (wp/wasmportstate-fs p0)))
       (nw/wasmlivestate-byob-enabled ls) (nw/wasmlivestate-next-bridge-id ls)
       (nw/wasmlivestate-bridges ls) (nw/wasmlivestate-dom-credits ls))))
 
@@ -1102,9 +1100,10 @@
                      ""))
          (forb-wasm (list "os_net_mock" "os_net_dns" "dns" "os_net_flow" "os_net_http1" "http1"
                           "os_net_l2l3" "os_net_core_t1" "os_net_virtio" "os_net_tls_host"
-                          "os_net_entropy_*" "acr_*"))
-         (forb-mock (list "os_net_wasm" "os_net_l2l3" "os_net_core_t1" "os_net_virtio"
-                          "os_net_tls_host" "os_net_entropy_*" "acr_*"))
+                          "os_net_entropy_*" "acr_*" "os_fs_store" "os_fs_core" "os_fs_log" "os_fs_wire"))
+         (forb-mock (list "os_net_wasm" "os_net_dns" "dns" "os_net_l2l3" "os_net_core_t1" "os_net_virtio"
+                          "os_net_tls_host" "os_net_entropy_*" "acr_*"
+                          "os_fs_store" "os_fs_core" "os_fs_log" "os_fs_wire"))
          (chrome-exact (and (fx= (length c-chrome) 3)
                             (mem-str "os_net_client" c-chrome)
                             (mem-str "os_net_abi" c-chrome)
@@ -1120,6 +1119,374 @@
                (ck "net_wasm_mock demo closure excludes os_net_wasm/l2l3/t1/virtio/tls_host/entropy/acr"
                    (and (mem-str "os_net_mock" c-mock) (none-in-closure c-mock forb-mock)))))))
 
+;; Return part 1 of the Node WebAssembly E2E script (validation, allowed GET, URL-policy deny).
+(def- wasm32-e2e-js-part1 ((wasm-path str) (mock-path str)) -> str
+  (cat "import assert from 'node:assert/strict';\n"
+       "import fs from 'node:fs';\n"
+       "import { createWasmNetHost, createNetBridge } from './examples/alien_os/web_net_bridge.mjs';\n"
+       "const wb = fs.readFileSync('" wasm-path "');\n"
+       "const mb = fs.readFileSync('" mock-path "');\n"
+       "assert.strictEqual(WebAssembly.validate(wb), true, 'net_wasm.wasm valid');\n"
+       "assert.strictEqual(WebAssembly.validate(mb), true, 'net_wasm_mock.wasm valid');\n"
+       "assert.ok(wb.length <= 750000, 'net_wasm.wasm slim size <= 750 KB, got ' + wb.length);\n"
+       "const mod = await WebAssembly.compile(wb);\n"
+       "assert.deepStrictEqual(WebAssembly.Module.imports(mod), [], 'zero imports');\n"
+       "assert.strictEqual(WebAssembly.Module.customSections(mod, 'name').length, 0, 'stripped');\n"
+       "const inst = await WebAssembly.instantiate(mod, {});\n"
+       "let bpEvents = 0, wakeBp = null;\n"
+       "const host = createWasmNetHost(inst.exports, {\n"
+       "  onBackpressure() { bpEvents++; },\n"
+       "  onWaitBackpressure() { return new Promise((r) => { wakeBp = r; }); },\n"
+       "});\n"
+       "const navClean = { serviceWorker: { controller: null } };\n"
+       "assert.strictEqual(host.boot(1, 1000, true), 0);\n"
+       "let fetchCalls = 0;\n"
+       "const cmd1 = host.b1Dispatch(5, 1, 3, 'https://example.com/', 'GET', null, navClean);\n"
+       "assert.strictEqual(cmd1.ok, true);\n"
+       "const body1 = new TextEncoder().encode('chunk-one|chunk-two|chunk-three');\n"
+       "const mockFetch1 = async (req) => {\n"
+       "  fetchCalls++;\n"
+       "  assert.strictEqual(req.redirect, 'error');\n"
+       "  assert.strictEqual(req.credentials, 'omit');\n"
+       "  const cs = [body1.slice(0, 10), body1.slice(10, 20), body1.slice(20)];\n"
+       "  let idx = 0;\n"
+       "  const rs = new ReadableStream({ type: 'bytes', pull(c) {\n"
+       "    if (idx >= cs.length) { c.close(); if (c.byobRequest) c.byobRequest.respond(0); return; }\n"
+       "    const s = cs[idx++];\n"
+       "    const d = new Uint8Array(c.byobRequest.view.buffer, c.byobRequest.view.byteOffset, c.byobRequest.view.byteLength);\n"
+       "    const n = Math.min(d.byteLength, s.byteLength); d.set(s.subarray(0, n)); c.byobRequest.respond(n);\n"
+       "  }});\n"
+       "  return new Response(rs, { status: 200, headers: { 'content-type': 'text/plain' } });\n"
+       "};\n"
+       "const r1 = await host.executeFetchCmd(cmd1, cmd1.maxRespBytes, mockFetch1, navClean);\n"
+       "assert.strictEqual(r1.ok, true);\n"
+       "const rx1 = [];\n"
+       "while (true) { const p = host.recv(5, 1, cmd1.handle, cmd1.handleGen, 65536); assert.strictEqual(p.ok, true); if (p.eof) break; if (!p.bytes.byteLength) break; rx1.push(new TextDecoder().decode(p.bytes)); }\n"
+       "assert.strictEqual(rx1.join(''), 'chunk-one|chunk-two|chunk-three');\n"
+       "assert.strictEqual(host.close(5, 1, cmd1.handle, cmd1.handleGen).ok, true);\n"
+       "const s1 = host.stats(5, 1);\n"
+       "assert.strictEqual(s1.bridges, 0); assert.strictEqual(s1.inflight, 0); assert.strictEqual(s1.bufPool, 0); assert.strictEqual(s1.headPool, 0);\n"
+       "for (const u of ['https://localhost/', 'https://127.0.0.1/', 'https://192.168.1.1/', 'https://metadata.internal/', 'http://example.com/']) {\n"
+       "  const bad = host.b1Dispatch(5, 1, 3, u, 'GET', null, navClean);\n"
+       "  assert.strictEqual(bad.ok, false); assert.strictEqual(bad.bridgeId, 0);\n"
+       "}\n"
+       "assert.strictEqual(fetchCalls, 1, 'fetch must not fire on URL-policy denied URLs');\n"))
+
+;; Return part 2 of the Node WebAssembly E2E script (2 MiB BYOB pool/backpressure & guest abort).
+(def- wasm32-e2e-js-part2 () -> str
+  (cat "const cmdBp = host.b1Dispatch(5, 1, 3, 'https://example.com/big', 'GET', null, navClean);\n"
+       "assert.strictEqual(cmdBp.ok, true);\n"
+       "let sent = 0;\n"
+       "const mockFetchBp = async () => new Response(new ReadableStream({ type: 'bytes', pull(c) {\n"
+       "  if (sent >= 8) { c.close(); if (c.byobRequest) c.byobRequest.respond(0); return; }\n"
+       "  const d = new Uint8Array(c.byobRequest.view.buffer, c.byobRequest.view.byteOffset, c.byobRequest.view.byteLength);\n"
+       "  d.fill((sent++) & 0xff); c.byobRequest.respond(d.byteLength);\n"
+       "}}), { status: 200 });\n"
+       "bpEvents = 0;\n"
+       "const bpP = host.executeFetchCmd(cmdBp, cmdBp.maxRespBytes, mockFetchBp, navClean);\n"
+       "for (let i = 0; i < 200 && bpEvents === 0; i++) await new Promise((r) => setTimeout(r, 2));\n"
+       "assert.ok(bpEvents >= 1 && sent === 4, 'per-handle backpressure at 4*64K');\n"
+       "let totRx = 0, bpDone = false; bpP.then(() => { bpDone = true; });\n"
+       "for (let i = 0; i < 200 && (!bpDone || totRx < 8 * 65536); i++) {\n"
+       "  while (true) { const p = host.recv(5, 1, cmdBp.handle, cmdBp.handleGen, 65536); if (!p.ok || !p.bytes.byteLength) break; totRx += p.bytes.byteLength; }\n"
+       "  if (wakeBp) { const w = wakeBp; wakeBp = null; w(); }\n"
+       "  await new Promise((r) => setTimeout(r, 2));\n"
+       "}\n"
+       "assert.strictEqual((await bpP).ok, true); assert.strictEqual(totRx, 8 * 65536);\n"
+       "host.close(5, 1, cmdBp.handle, cmdBp.handleGen);\n"
+       "const pCmds = []; const c64 = new Uint8Array(65536).fill(0x41);\n"
+       "const alloc = inst.exports.alien_wasm_alloc, free = inst.exports.alien_wasm_free;\n"
+       "for (let i = 0; i < 8; i++) {\n"
+       "  const c = host.b1Dispatch(5, 1, 3, 'https://example.com/p' + i, 'GET', null, navClean);\n"
+       "  assert.strictEqual(c.ok, true); pCmds.push(c);\n"
+       "  const op = alloc(256), dp = alloc(65536);\n"
+       "  new Uint8Array(inst.exports.memory.buffer, dp, 65536).set(c64);\n"
+       "  inst.exports.net_wasm_b9_head_begin(BigInt(c.bridgeId), 200n, op, 256n);\n"
+       "  inst.exports.net_wasm_b9_head_commit(BigInt(c.bridgeId), -1n, op, 256n);\n"
+       "  for (let u = 0; u < 4; u++) { assert.strictEqual(Number(inst.exports.net_wasm_b9_byob_plan(BigInt(c.bridgeId))), 65536); inst.exports.net_wasm_b9_byob_chunk(BigInt(c.bridgeId), dp, 65536n, 0n, 0n, op, 256n); }\n"
+       "  free(dp, 65536); free(op, 256);\n"
+       "}\n"
+       "const c9 = host.b1Dispatch(5, 1, 3, 'https://example.com/p8', 'GET', null, navClean);\n"
+       "const op9 = alloc(256);\n"
+       "inst.exports.net_wasm_b9_head_begin(BigInt(c9.bridgeId), 200n, op9, 256n);\n"
+       "inst.exports.net_wasm_b9_head_commit(BigInt(c9.bridgeId), -1n, op9, 256n);\n"
+       "free(op9, 256);\n"
+       "assert.strictEqual(Number(inst.exports.net_wasm_b9_byob_plan(BigInt(c9.bridgeId))), 0, '2 MiB shared pool full');\n"
+       "assert.strictEqual(host.recv(5, 1, pCmds[0].handle, pCmds[0].handleGen, 65536).bytes.byteLength, 65536);\n"
+       "assert.strictEqual(Number(inst.exports.net_wasm_b9_byob_plan(BigInt(c9.bridgeId))), 65536, 'unblocked after drain');\n"
+       "for (const c of [...pCmds, c9]) { host.close(5, 1, c.handle, c.handleGen); inst.exports.net_wasm_settle(BigInt(c.bridgeId)); }\n"
+       "const cmdAb = host.b1Dispatch(5, 1, 3, 'https://example.com/slow', 'GET', null, navClean);\n"
+       "let sigAborted = false, resAb = null; const abSeen = new Promise((r) => { resAb = r; });\n"
+       "const mockFetchAb = (req) => new Promise((_res, rej) => { req.signal.addEventListener('abort', () => { sigAborted = true; resAb(); rej(new DOMException('Aborted', 'AbortError')); }); });\n"
+       "const abP = host.executeFetchCmd(cmdAb, cmdAb.maxRespBytes, mockFetchAb, navClean);\n"
+       "await new Promise((r) => setTimeout(r, 5));\n"
+       "assert.strictEqual(host.close(5, 1, cmdAb.handle, cmdAb.handleGen).abortBridgeId, cmdAb.bridgeId);\n"
+       "await abSeen; assert.strictEqual(sigAborted, true);\n"
+       "const rAb = await abP; assert.strictEqual(rAb.ok, false); assert.strictEqual(rAb.code, 'cancelled');\n"
+       "const sEnd = host.stats(5, 1);\n"
+       "assert.strictEqual(sEnd.bridges, 0); assert.strictEqual(sEnd.inflight, 0); assert.strictEqual(sEnd.bufPool, 0); assert.strictEqual(sEnd.headPool, 0);\n"))
+
+;; Return part 3 of the Node WebAssembly E2E script (CR1: long URL resize, bad buf, ArrayBuffer, cmd binding, recv, plan < 0).
+(def- wasm32-e2e-js-part3 () -> str
+  (cat "// CR1 H1/H4/L2: long 4.5 KB URL resize retry commits exactly 1 bridge, bad out-cap=-1 commits 0.\n"
+       "const longUrl = 'https://example.com/' + 'a'.repeat(4500);\n"
+       "const cmdLong = host.b1Dispatch(5, 1, 3, longUrl, 'GET', null, navClean);\n"
+       "assert.strictEqual(cmdLong.ok, true); assert.strictEqual(cmdLong.url.length, longUrl.length);\n"
+       "const sLong = host.stats(5, 1);\n"
+       "assert.strictEqual(sLong.bridges, 1); assert.strictEqual(sLong.inflight, 1); assert.strictEqual(sLong.opRecords, 1);\n"
+       "host.close(5, 1, cmdLong.handle, cmdLong.handleGen); inst.exports.net_wasm_settle(BigInt(cmdLong.bridgeId));\n"
+       "const te = new TextEncoder(); const u8u = te.encode('https://example.com/badcap'); const u8m = te.encode('GET');\n"
+       "const pu = alloc(u8u.byteLength), pm = alloc(u8m.byteLength);\n"
+       "new Uint8Array(inst.exports.memory.buffer, pu, u8u.byteLength).set(u8u);\n"
+       "new Uint8Array(inst.exports.memory.buffer, pm, u8m.byteLength).set(u8m);\n"
+       "const rcBad = Number(inst.exports.net_wasm_b1_dispatch(5n, 1n, 3n, pu, BigInt(u8u.byteLength), pm, BigInt(u8m.byteLength), 0, 0n, 0n, 1n, pu, BigInt(u8u.byteLength), 0, -1n));\n"
+       "free(pu, u8u.byteLength); free(pm, u8m.byteLength);\n"
+       "assert.strictEqual(rcBad, -1); assert.strictEqual(host.stats(5, 1).bridges, 0);\n"
+       "const pHuge = alloc(512); assert.ok(Number(inst.exports.net_wasm_stats(5n, 1n, pHuge, 1000000000000n)) > 0, 'L2 huge out-cap safe'); free(pHuge, 512);\n"
+       "// CR1 M2: monotonic setNow rejects backwards clock.\n"
+       "assert.strictEqual(host.setNow(2000), 0); assert.strictEqual(host.setNow(1500), -1);\n"
+       "// CR1 M3/H1: ArrayBuffer & DataView POST body preserved byte-exact, cmd mutation ignored, replay blocked.\n"
+       "const abBody = new Uint8Array([0x00, 0x01, 0x02, 0xff]).buffer;\n"
+       "const cmdPost = host.b1Dispatch(5, 1, 3, 'https://example.com/post', 'POST', abBody, navClean);\n"
+       "assert.strictEqual(cmdPost.ok, true); assert.deepStrictEqual(Array.from(cmdPost.body), [0, 1, 2, 255]);\n"
+       "const dvBody = new DataView(new Uint8Array([0x10, 0x20, 0x30, 0x40]).buffer, 1, 2);\n"
+       "const cmdDv = host.b1Dispatch(5, 1, 3, 'https://example.com/dv', 'POST', dvBody, navClean);\n"
+       "assert.strictEqual(cmdDv.ok, true); assert.deepStrictEqual(Array.from(cmdDv.body), [0x20, 0x30]);\n"
+       "host.close(5, 1, cmdDv.handle, cmdDv.handleGen); inst.exports.net_wasm_settle(BigInt(cmdDv.bridgeId));\n"
+       "cmdPost.url = 'https://evil.test/'; cmdPost.body[0] = 0x99;\n"
+       "let postCalls = 0, gotPostBytes = null;\n"
+       "const mockPost = async (req) => { postCalls++; assert.strictEqual(req.url, 'https://example.com/post'); gotPostBytes = Array.from(new Uint8Array(await req.arrayBuffer())); return new Response(new ReadableStream({ type: 'bytes', pull(c) { c.close(); if (c.byobRequest) c.byobRequest.respond(0); } }), { status: 200 }); };\n"
+       "const rPost = await host.executeFetchCmd(cmdPost, cmdPost.maxRespBytes, mockPost, navClean);\n"
+       "assert.strictEqual(rPost.ok, true); assert.strictEqual(postCalls, 1); assert.deepStrictEqual(gotPostBytes, [0, 1, 2, 255]);\n"
+       "const rReplay = await host.executeFetchCmd(cmdPost, cmdPost.maxRespBytes, mockPost, navClean);\n"
+       "assert.strictEqual(rReplay.ok, false); assert.strictEqual(postCalls, 1, 'replay blocked');\n"
+       "// CR1 M4/CR1-M1: recv distinguishes EOF, pending, and ERR_PERM/ERR_ARG/forged handle.\n"
+       "const rvEof = host.recv(5, 1, cmdPost.handle, cmdPost.handleGen, 4096);\n"
+       "assert.strictEqual(rvEof.ok, true); assert.strictEqual(rvEof.eof, true); assert.strictEqual(rvEof.code, 'eof');\n"
+       "assert.strictEqual(host.recv(3, 1, cmdPost.handle, cmdPost.handleGen, 4096).ok, false);\n"
+       "assert.strictEqual(host.recv(5, 1, 9999, 1, 4096).ok, false);\n"
+       "assert.strictEqual(host.recv(5, 1, cmdPost.handle, cmdPost.handleGen, -100).ok, false);\n"
+       "host.close(5, 1, cmdPost.handle, cmdPost.handleGen);\n"
+       "// CR1 M1: fetch blocked after close before executeFetchCmd.\n"
+       "const cmdClosed = host.b1Dispatch(5, 1, 3, 'https://example.com/closed', 'POST', new Uint8Array([1, 2]), navClean);\n"
+       "const rvPend = host.recv(5, 1, cmdClosed.handle, cmdClosed.handleGen, 4096);\n"
+       "assert.strictEqual(rvPend.ok, true); assert.strictEqual(rvPend.eof, false); assert.strictEqual(rvPend.code, 'pending');\n"
+       "host.close(5, 1, cmdClosed.handle, cmdClosed.handleGen);\n"
+       "assert.strictEqual(Number(inst.exports.net_wasm_b9_byob_plan(BigInt(cmdClosed.bridgeId))), -2, 'aborted plan returns -2');\n"
+       "let closedFetch = 0;\n"
+       "const rClosed = await host.executeFetchCmd(cmdClosed, cmdClosed.maxRespBytes, async () => { closedFetch++; return new Response(); }, navClean);\n"
+       "assert.strictEqual(rClosed.ok, false); assert.strictEqual(closedFetch, 0, 'fetch blocked after close');\n"
+       "// CR1 L4: unauthorized close on aborting bridge reports abortBridgeId=0.\n"
+       "assert.strictEqual(host.close(3, 1, cmdClosed.handle, cmdClosed.handleGen).abortBridgeId, 0, 'unauth close abortBridgeId=0');\n"
+       "inst.exports.net_wasm_settle(BigInt(cmdClosed.bridgeId));\n"))
+
+;; Return part 4 of the Node WebAssembly E2E script (CR1: plan < 0 abort, alloc leak-free, single-use boot, quarantine).
+(def- wasm32-e2e-js-part4 () -> str
+  (cat "// CR1 M2: createNetBridge aborts immediately when onByobPlan returns < 0.\n"
+       "let planNegCalls = 0;\n"
+       "const bNeg = createNetBridge({ onByobPlan: () => { planNegCalls++; return -2; }, onChunk: () => ({ ok: true }) });\n"
+       "const rNeg = await bNeg.executeFetchCmd({ bridgeId: 77, url: 'https://example.com/neg', method: 'GET', hasBody: false }, 1024, async () => new Response(new ReadableStream({ type: 'bytes', pull(c) { c.close(); } }), { status: 200 }), navClean);\n"
+       "assert.strictEqual(rNeg.ok, false); assert.strictEqual(rNeg.code, 'cancelled'); assert.strictEqual(planNegCalls, 1);\n"
+       "// CR1 M5: partial allocation failure frees all prior marshalling allocations.\n"
+       "let liveAllocs = 0, failAt = 3, allocN = 0;\n"
+       "const wrappedExp = Object.assign({}, inst.exports, {\n"
+       "  alien_wasm_alloc(n) { allocN++; if (allocN === failAt) return 0; const p = inst.exports.alien_wasm_alloc(n); if (p) liveAllocs++; return p; },\n"
+       "  alien_wasm_free(p, n) { liveAllocs--; return inst.exports.alien_wasm_free(p, n); },\n"
+       "});\n"
+       "const hAlloc = createWasmNetHost(wrappedExp);\n"
+       "assert.throws(() => hAlloc.b1Dispatch(5, 1, 3, 'https://example.com/alloc', 'POST', 'payload', navClean), /alien_wasm_alloc failed/);\n"
+       "assert.strictEqual(liveAllocs, 0, 'partial alloc failure leaked zero buffers');\n"
+       "// CR1 L1: unbooted -5 does NOT trigger resize retry.\n"
+       "const inst2 = await WebAssembly.instantiate(mod, {});\n"
+       "let statsCalls = 0;\n"
+       "const exp2 = Object.assign({}, inst2.exports, { net_wasm_stats(...a) { statsCalls++; return inst2.exports.net_wasm_stats(...a); } });\n"
+       "const host2 = createWasmNetHost(exp2);\n"
+       "assert.throws(() => host2.stats(5, 1), /rc=-5/); assert.strictEqual(statsCalls, 1, 'no retry on -5');\n"
+       "// CR1 H2/H3/M1: single-use boot (active -> -4, quarantined -> -6), fetch & recv blocked on quarantine.\n"
+       "assert.strictEqual(host2.boot(1, 1000, true), 0);\n"
+       "assert.strictEqual(host2.boot(2, 2000, true), -4, 'second boot refused while active');\n"
+       "const cmdQ = host2.b1Dispatch(5, 1, 3, 'https://example.com/q', 'POST', 'secret', navClean);\n"
+       "assert.strictEqual(cmdQ.ok, true);\n"
+       "assert.strictEqual(host2.quarantine('breach'), 0);\n"
+       "assert.strictEqual(host2.recv(5, 1, cmdQ.handle, cmdQ.handleGen, 4096).ok, false, 'recv blocked on quarantine');\n"
+       "let qFetch = 0;\n"
+       "const rQ = await host2.executeFetchCmd(cmdQ, cmdQ.maxRespBytes, async () => { qFetch++; return new Response(); }, navClean);\n"
+       "assert.strictEqual(rQ.ok, false); assert.strictEqual(qFetch, 0, 'fetch blocked after quarantine');\n"
+       "assert.strictEqual(host2.boot(3, 3000, true), -6, 'boot after quarantine returns -6');\n"
+       "assert.strictEqual(host2.stats(5, 1).quarantined, true, 'quarantine latch preserved');\n"))
+
+;; Return part 5 of the Node WebAssembly E2E script (CR2: H1 settle unstarted close/quarantine, M1 sync sw close).
+(def- wasm32-e2e-js-part5 () -> str
+  (cat "// CR2 L2/M1: createWasmNetHost hides raw bridge and fails closed without net_wasm_bridge_active.\n"
+       "assert.strictEqual(host.bridge, undefined, 'raw bridge not exposed');\n"
+       "assert.strictEqual(typeof host.activeBridgeCount, 'function', 'activeBridgeCount exposed');\n"
+       "const expNoAct = Object.assign({}, inst.exports, { net_wasm_bridge_active: undefined });\n"
+       "assert.throws(() => createWasmNetHost(expNoAct), TypeError, 'missing net_wasm_bridge_active throws');\n"
+       "// CR2 H1: 20x b1Dispatch -> close -> executeFetchCmd without manual net_wasm_settle leaks 0 credits.\n"
+       "let h1Fetches = 0;\n"
+       "for (let i = 0; i < 20; i++) {\n"
+       "  const c = host.b1Dispatch(5, 1, 3, 'https://example.com/h1-' + i, 'POST', new Uint8Array([1, 2, 3]), navClean);\n"
+       "  assert.strictEqual(c.ok, true, 'H1 dispatch ' + i + ' admitted');\n"
+       "  const cl = host.close(5, 1, c.handle, c.handleGen);\n"
+       "  assert.strictEqual(cl.abortBridgeId, c.bridgeId);\n"
+       "  const rx = await host.executeFetchCmd(c, c.maxRespBytes, async () => { h1Fetches++; return new Response(); }, navClean);\n"
+       "  assert.strictEqual(rx.ok, false); assert.strictEqual(rx.code, 'cancelled');\n"
+       "}\n"
+       "assert.strictEqual(h1Fetches, 0, 'H1 zero fetches fired');\n"
+       "const sH1 = host.stats(5, 1);\n"
+       "assert.strictEqual(sH1.bridges, 0); assert.strictEqual(sH1.inflight, 0);\n"
+       "assert.strictEqual(sH1.headPool, 0); assert.strictEqual(sH1.opRecords, 0);\n"
+       "// CR2 M1 (Codex): serviceWorker getter synchronously calling host.close() blocks fetchImpl.\n"
+       "const cmdSw = host.b1Dispatch(5, 1, 3, 'https://example.com/sw-close', 'GET', null, navClean);\n"
+       "assert.strictEqual(cmdSw.ok, true);\n"
+       "let swFetchCount = 0;\n"
+       "const navSyncClose = {\n"
+       "  get serviceWorker() {\n"
+       "    host.close(5, 1, cmdSw.handle, cmdSw.handleGen);\n"
+       "    return { controller: null };\n"
+       "  },\n"
+       "};\n"
+       "const rSwClose = await host.executeFetchCmd(cmdSw, cmdSw.maxRespBytes, async () => { swFetchCount++; return new Response(); }, navSyncClose);\n"
+       "assert.strictEqual(rSwClose.ok, false); assert.strictEqual(rSwClose.code, 'cancelled');\n"
+       "assert.strictEqual(swFetchCount, 0, 'sync close in sw getter prevented fetchImpl');\n"
+       "assert.strictEqual(host.stats(5, 1).bridges, 0, 'sync close settled bridge');\n"
+       "assert.strictEqual(host.activeBridgeCount(), 0, 'sync close cleared active JS bridge');\n"
+       "// CR2 H1 + M1 (Opus): 2 unstarted cmds + quarantine('x'.repeat(300)) latches and settles all bridges.\n"
+       "const inst3 = await WebAssembly.instantiate(mod, {});\n"
+       "const host3 = createWasmNetHost(inst3.exports);\n"
+       "assert.strictEqual(host3.boot(1, 1000, true), 0);\n"
+       "const u1 = host3.b1Dispatch(5, 1, 3, 'https://example.com/u1', 'GET', null, navClean);\n"
+       "const u2 = host3.b1Dispatch(5, 1, 3, 'https://example.com/u2', 'GET', null, navClean);\n"
+       "assert.strictEqual(u1.ok, true); assert.strictEqual(u2.ok, true);\n"
+       "assert.strictEqual(host3.quarantine('x'.repeat(300)), 0, 'long reason quarantine returns 0');\n"
+       "const sQ3 = host3.stats(5, 1);\n"
+       "assert.strictEqual(sQ3.quarantined, true, 'quarantined latched');\n"
+       "assert.strictEqual(sQ3.bridges, 0, 'unstarted bridges settled on quarantine');\n"
+       "// Also verify direct raw Wasm net_wasm_quarantine with >256 len never fails open.\n"
+       "const inst4 = await WebAssembly.instantiate(mod, {});\n"
+       "const host4 = createWasmNetHost(inst4.exports);\n"
+       "assert.strictEqual(host4.boot(1, 1000, true), 0);\n"
+       "const p300 = inst4.exports.alien_wasm_alloc(300);\n"
+       "assert.strictEqual(Number(inst4.exports.net_wasm_quarantine(p300, 300n)), 0, 'raw guest >256 latches');\n"
+       "inst4.exports.alien_wasm_free(p300, 300);\n"
+       "assert.strictEqual(host4.stats(5, 1).quarantined, true, 'raw guest quarantine latched');\n"
+       "console.log('WASM32_LIVE_E2E_OK');\n"))
+
+;; Verify CR1 same-generation provenance join (both mismatch directions) and bidirectional quarantine.
+(def- run-m1-cr1-port-regress-suite () -> (vec i64) !io
+  (let* ((pol (prof/os-net-demo-policy-t3w))
+         (br (res/ok-val (cs/net-broker-boot 1 1000 pol nil nil (cs/net-boot-prereqs-ok))))
+         (fs0 (wp/os-net-wasm-fs-register-domain
+                (wp/os-net-wasm-fs-register-domain (wp/os-net-wasm-fs-new) 1 "kernel" nil)
+                5 "alien-browser" nil))
+         ;; Direction A: broker dom 5 tainted at gen=1, WasmFsState respawned at gen=2 clean.
+         (pm0 (cs/netbrokerstate-principals br))
+         (np5 (get pm0 5))
+         (br-t1 (cs/net-broker-with-principals
+                  br (put pm0 5 (cs/net-principal-with-prov np5 3 2 0 t)) (cs/netbrokerstate-next-gen br)))
+         (fs-g2 (wp/os-net-wasm-fs-set-domain fs0 (acc-fs/make-domainstate 5 "alien-browser" 2 nil 0 0 63 0)))
+         (p-a (res/ok-val (wp/os-net-wasm-port-new br-t1 fs-g2 t)))
+         (ja (wp/os-net-wasm-port-join-fs-prov p-a 5))
+         (pa-sync (wp/os-net-wasm-port-sync-fs-prov p-a 5))
+         (d5-a (wp/os-net-wasm-fs-get-domain (wp/wasmportstate-fs pa-sync) 5))
+         (pa-with (wp/os-net-wasm-port-sync-fs-prov-with
+                    p-a 5 (lambda (fs-s did h fh sk)
+                            (wp/os-net-wasm-fs-set-domain fs-s (acc-fs/make-domainstate did "alien-browser" 2 nil h fh sk 0)))))
+         (d5-aw (wp/os-net-wasm-fs-get-domain (wp/wasmportstate-fs pa-with) 5))
+         ;; Direction B: WasmFsState dom 5 tainted at gen=1, broker respawned at gen=2 clean.
+         (fs-t1 (wp/os-net-wasm-fs-set-domain fs0 (acc-fs/make-domainstate 5 "alien-browser" 1 nil 3 2 0 0)))
+         (br-g2 (cs/net-broker-with-principals
+                  br (put pm0 5 (cs/make-netprincipal 1 5 2 t nil t nil nil 0 0 63 nil nil)) (cs/netbrokerstate-next-gen br)))
+         (p-b (res/ok-val (wp/os-net-wasm-port-new br-g2 fs-t1 t)))
+         (jb (wp/os-net-wasm-port-join-fs-prov p-b 5))
+         (pb-sync (wp/os-net-wasm-port-sync-fs-prov p-b 5))
+         (np5-b (get (cs/netbrokerstate-principals (wp/wasmportstate-broker pb-sync)) 5))
+         ;; Bidirectional quarantine preservation: installing clean WasmFsState onto quarantined port stays latched.
+         (p-q (wp/os-net-wasm-port-quarantine-latch (res/ok-val (wp/os-net-wasm-port-new br fs0 t)) "q_test"))
+         (p-q-rep (wp/os-net-wasm-port-with-fs p-q fs0))
+         ;; Broker-only quarantined port reconciled by check-fs-quarantine latches WasmFsState too.
+         (p-br-only (wp/make-wasmportstate (wp/wasmportstate-broker p-q) fs0 t (map) 0))
+         (p-reconciled (wp/os-net-wasm-port-check-fs-quarantine p-br-only))
+         ;; CR2 M2 (Codex): mock boot with pre-quarantined WasmFsState reconciles port, pipe broker, and MockFsState.
+         (fs-pre-q (wp/os-net-wasm-fs-quarantine-latch fs0))
+         (ms-pre-q (res/ok-val (nm/os-net-mock-boot 1 1000 pol fs-pre-q nil nil (cs/net-boot-prereqs-ok))))
+         (port-q (core/net-quarantined-p (wp/wasmportstate-broker (nm/mocknetstate-port ms-pre-q))))
+         (pipe-br (pipe/netpipestate-broker (nm/mocknetstate-pipe ms-pre-q)))
+         (pipe-br-q (core/net-quarantined-p pipe-br))
+         (mock-fs-q (nm/mockfsstate-quarantined (nm/mocknetstate-mock-fs ms-pre-q)))
+         (pipe-req (core/net-request pipe-br (cs/make-netcaller 1 5 1) 3 "https://example.com/" "GET" nil "" 0))
+         (pipe-req-code (abi/netoutcome-code (cs/netcallresult-outcome pipe-req))))
+    (section "CR1/CR2 provenance join, bidirectional quarantine & mock boot reconciliation"
+             (list
+               (ck "gen mismatch A (broker gen=1 tainted, fs gen=2 clean): join fails closed with ERR_RIGHTS"
+                   (match ja ((res/Err e) (equal e "ERR_RIGHTS")) (_ nil)))
+               (ck "gen mismatch A: sync-fs-prov & sync-fs-prov-with leave fs gen=2 clean"
+                   (and (not (null d5-a))
+                        (not (null d5-aw))
+                        (fx= (acc-fs/domainstate-hwm-cls d5-a) 0)
+                        (fx= (acc-fs/domainstate-sinks-ceil d5-a) 63)
+                        (fx= (acc-fs/domainstate-hwm-cls d5-aw) 0)
+                        (fx= (acc-fs/domainstate-sinks-ceil d5-aw) 63)))
+               (ck "gen mismatch B (fs gen=1 tainted, broker gen=2 clean): join fails closed with ERR_RIGHTS"
+                   (match jb ((res/Err e) (equal e "ERR_RIGHTS")) (_ nil)))
+               (ck "gen mismatch B: sync-fs-prov leaves broker gen=2 clean"
+                   (and (fx= (cs/netprincipal-hwm-cls np5-b) 0)
+                        (fx= (cs/netprincipal-sinks-ceil np5-b) 63)))
+               (ck "with-fs onto quarantined port preserves quarantine latch on both broker and fs"
+                   (and (core/net-quarantined-p (wp/wasmportstate-broker p-q-rep))
+                        (wp/os-net-wasm-fs-quarantined-p (wp/wasmportstate-fs p-q-rep))))
+               (ck "check-fs-quarantine reconciles broker->fs quarantine monotonically"
+                   (and (core/net-quarantined-p (wp/wasmportstate-broker p-reconciled))
+                        (wp/os-net-wasm-fs-quarantined-p (wp/wasmportstate-fs p-reconciled))))
+               (ck "mock boot with pre-quarantined WasmFsState reconciles port, pipe broker & MockFsState and rejects pipe request with ERR_STATE"
+                   (and port-q pipe-br-q mock-fs-q (equal pipe-req-code "ERR_STATE")))))))
+
+;; Compile both net_wasm.aln and net_wasm_mock.aln to wasm32-web and run live Node WebAssembly E2E.
+(def- run-wasm32-live-e2e-suite () -> (vec i64) (!io !fs-ro !fs !exec)
+  (let* ((tmp-dir (sh/mktemp-dir "wasm32-live-e2e"))
+         (wasm-out (cat tmp-dir "/net_wasm.wasm"))
+         (mock-out (cat tmp-dir "/net_wasm_mock.wasm"))
+         (r-bw (sh/exec-cmd
+                 (list "./build/alien" "--target" "wasm32-web" "-O2" "--lib"
+                       "--wasm-strip" "--wasm-compact" "--wasm-no-eh" "--wasm-min-pages" "16"
+                       "--lib-dir" "lib" "--file" "examples/alien_os/net_wasm.aln"
+                       "--out-obj" wasm-out)
+                 ""))
+         (r-bm (sh/exec-cmd
+                 (list "./build/alien" "--target" "wasm32-web" "-O2"
+                       "--wasm-strip" "--wasm-compact" "--wasm-no-eh"
+                       "--lib-dir" "lib" "--file" "examples/alien_os/net_wasm_mock.aln"
+                       "--out-obj" mock-out)
+                 ""))
+         (has-node (fx= (at (sh/exec-cmd (list "sh" "-c" "command -v node >/dev/null 2>&1") "") 0) 0)))
+    (if (not has-node)
+      (progn
+        (print "[SKIP] Wasm32 live Node WebAssembly E2E: node not found")
+        (sh/rm-rf tmp-dir)
+        (section "Wasm32 wasm32-web compilation (node skipped)"
+                 (list
+                   (ck "net_wasm.aln compiles to wasm32-web -O2 --lib --wasm-strip --wasm-compact"
+                       (fx= (at r-bw 0) 0))
+                   (ck "net_wasm_mock.aln compiles to wasm32-web -O2 --wasm-strip --wasm-compact"
+                       (fx= (at r-bm 0) 0)))))
+      (let* ((js-src (cat (wasm32-e2e-js-part1 wasm-out mock-out)
+                          (wasm32-e2e-js-part2)
+                          (wasm32-e2e-js-part3)
+                          (wasm32-e2e-js-part4)
+                          (wasm32-e2e-js-part5)))
+             (r-node (sh/exec-cmd (list "node" "--input-type=module" "-e" js-src) ""))
+             (node-ok (and (fx= (at r-node 0) 0)
+                           (s/contains (at r-node 1) "WASM32_LIVE_E2E_OK"))))
+        (sh/rm-rf tmp-dir)
+        (section "Live Wasm32 <-> JS web_net_bridge.mjs Node WebAssembly E2E"
+                 (list
+                   (ck "net_wasm.aln compiles to wasm32-web -O2 --lib --wasm-strip --wasm-compact"
+                       (fx= (at r-bw 0) 0))
+                   (ck "net_wasm_mock.aln compiles to wasm32-web -O2 --wasm-strip --wasm-compact"
+                       (fx= (at r-bm 0) 0))
+                   (ck "Live Node WebAssembly E2E (GET/BYOB/recv/settle, URL-policy deny, 2 MiB pool, close->AbortController, CR1 fixes)"
+                       node-ok)))))))
+
 ;; Standalone test runner entry point (Section 13.1 item 6).
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let* ((rs (list (run-alienpic-mock-suite)
@@ -1132,7 +1499,9 @@
                    (run-cr2-mock-regress-suite)
                    (run-cr3-live-regress-suite)
                    (run-cr2-js-and-chrome-suite)
-                   (run-closure-suite)))
+                   (run-closure-suite)
+                   (run-m1-cr1-port-regress-suite)
+                   (run-wasm32-live-e2e-suite)))
          (tot (sum-at rs 0 0))
          (fails (sum-at rs 1 0)))
     (print (cat "=== run_aliennet_mock_test: " (str tot) " checks, " (str fails) " failed ==="))
