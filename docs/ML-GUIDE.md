@@ -2023,6 +2023,9 @@ On `4x NVIDIA A100-SXM4-40GB` PCIe Gen4 x16 (`PHB`, `BF16`, 3 runs, PyTorch `2.1
   - Beats both vLLM and SGLang on throughput across all 3 concurrency tiers (`C=1` **50.94 tok/s** [`1.10x`/`1.05x`], `C=8` prefix cache **256.57 tok/s** [`1.16x`/`1.07x`] with **2.01x / 1.54x** faster TTFT, `C=32` **231.27 tok/s** [`1.03x`/`1.02x`] with **16.95x / 22.42x** lower worst-request max ITL stall at `125.8 ms`; `C=8` ITL p99 `64.51 ms` vs `31.25`/`29.59 ms`).
 - **4xA100-SXM4-80GB TP4 `BF16` Llama-3 70B Inference ([`results_4gpu_70b_oss.json`](../bench/ml/results_4gpu_70b_oss.json)):**
   - **1.29x** average speedup (**1.13x-1.48x**, **0** PyTorch wins across all 5 `B=1/8/32` decode and `S=128/512` prefill configs vs PyTorch `2.8.0+cu128`).
+- **Single-GPU A100-80GB Native FP4 Frontier Models (`Gemma-4-31B` NVFP4 & `GPT-OSS-120B` MXFP4):**
+  - `Gemma-4-31B-IT` NVFP4 ([`results_msl_gemma4_31b_nvfp4_oss.json`](../bench/ml/results_msl_gemma4_31b_nvfp4_oss.json)): **1.68x** geomean faster (**1.12x-2.00x**, **0** PyTorch wins) than PyTorch `CUDAGraph` at **1.95x** less VRAM (`29.32` vs `57.25 GiB`, exact greedy text parity).
+  - `GPT-OSS-120B` MXFP4 `128E top-4` ([`results_msl_gpt_oss_120b_mxfp4_oss.json`](../bench/ml/results_msl_gpt_oss_120b_mxfp4_oss.json)): **1.90x** geomean faster (**1.72x-2.23x**, **0** PyTorch+Triton wins; `136.1 tok/s` `B=1` / `829.2 tok/s` `B=32` / `3,911.8 tok/s` prefill in `61.67 GiB` VRAM).
 - **8xA100-40GB EP=8 & 4xA100-40GB EP=4 Sparse MoE training (`Qwen3-30B-A3B`, 128E Top-8):**
   - 8xA100 EP=8 ([`results_msl_8gpu_ep8_moe_train_oss.json`](../bench/ml/results_msl_8gpu_ep8_moe_train_oss.json)): **1.65x-1.67x** faster than PyTorch `2.8.0+cu128` across all 6 configs (`291.4` to `3,093.7 ms` vs `482.2` to `5,166.7 ms`, **0** PyTorch wins).
   - 4xA100 EP=4 ([`results_msl_4gpu_ep_moe_train_oss.json`](../bench/ml/results_msl_4gpu_ep_moe_train_oss.json)): **1.46x-1.68x** faster than PyTorch across all 6 configs (**0** PyTorch wins).
@@ -2037,6 +2040,9 @@ On `4x NVIDIA A100-SXM4-40GB` PCIe Gen4 x16 (`PHB`, `BF16`, 3 runs, PyTorch `2.1
 - **Single-GPU A100-40GB Tabular `PLE` & `Flash-NODE` Oblivious Trees (CUDA Graph vs PyTorch `2.8.0+cu128` Eager; [`results_a100_tabular.json`](../bench/ml/results_a100_tabular.json)):**
   - Fused `PLE` (`B=4096, D_in=128, K=8`): **3.36x** (`FP32`, `153.7 us`), **7.44x** (`BF16`, `115.6 us`), and **6.99x** (`BF16` + atoms, `125.3 us`).
   - `Flash-NODE` & `NODE` oblivious trees (`d=6`, full step in 1 CUDA Graph): **3.77x** (`FP32`+AdamW `1,150.9 us`), **5.72x** (`TF32`+AdamW `764.8 us`), **6.36x** (`BF16` `622.9 us`), and **5.11x** (`B=4096` `NODE BF16` `899.0 us`, **0** PyTorch wins across all 7 cells).
+- **Single-GPU A100-40GB Fused GPU Oblivious GBDT (14 pure `--caps none` PTX kernels vs PyTorch `2.8.0+cu128`; [`results_a100_gbdt_oblivious.json`](../bench/ml/results_a100_gbdt_oblivious.json)):**
+  - Depth-6 tree training (`2.79-61.39 ms`): **3.05x-34.44x** faster than PyTorch Manual CUDAGraph (**3.87x-34.45x** vs eager) across `100k-5M` rows (`61.39 ms/tree` at `5M x 128`).
+  - Branchless 100-tree depth-6 inference (`155.6 us` at `100k`, `1.15 ms` at `1M`): **20.13x-57.60x** faster than PyTorch Manual CUDAGraph (**55.72x-417.04x** vs eager; **0** PyTorch wins across all 7 cells).
 - **Single-GPU A100-40GB Low-Rank `DCN-V2` Cross & Dense `Bilinear-FM` (CUDA Graph vs PyTorch `2.8.0+cu128` Eager & Manual CUDAGraph; [`results_a100_recsys_cross.json`](../bench/ml/results_a100_recsys_cross.json)):**
   - Low-rank `DCN-V2` (`B=4096, L=2`, `BF16`): **1.37x** vs CG on `D=1024` fwd (`114.6 us`, **1.50x** eager), **1.04x** vs CG on `D=1024` train (`436.7 us`, **2.28x** eager), ties CG on SiLU (`0.98x`) and `D=2048` (`1.00x`).
   - Dense `Bilinear-FM` (`B=4096, D=1024, R=128`): **1.10x** vs CG on `FP32` train (`324.9 us`, **2.00x** eager), **2.10x-3.98x** vs eager on `BF16` (`0.78x` fwd / `0.95x` train vs CG).
@@ -2219,19 +2225,19 @@ Run `./tests/ml/run_ml_tests.aln m14` (also included in `./tests/ml/run_ml_tests
   - [`examples/ml/train_minigpt.aln`](../examples/ml/train_minigpt.aln), [`examples/ml/train_ddp_minigpt.aln`](../examples/ml/train_ddp_minigpt.aln), [`examples/ml/gpt2_lora_demo.aln`](../examples/ml/gpt2_lora_demo.aln), [`examples/ml/train_dlrm.aln`](../examples/ml/train_dlrm.aln).
   - [`serve_llm.aln` HTTP/SSE self-test](../examples/ml/serve_llm.aln): runs via `./build/alien --acr -O1 --lib-dir lib --file examples/ml/serve_llm.aln --run xa-cli-main`.
 - **Standalone Test, Benchmark & Utility Runners**: [`tests/ml/run_ml_tests.aln`](../tests/ml/run_ml_tests.aln), [`bench/ml/run_bench.aln`](../bench/ml/run_bench.aln), and the opt-in native checkpoint/scorecard/recommender CLIs and batching model server in [`tools/aln/`](../tools/aln/README.md) (`make build-aln-tools`).
-- **Library Modules (`lib/ml/`, 273 `.aln` modules total; 158 primary domain modules highlighted below)**:
+- **Library Modules (`lib/ml/`, 273 `.aln` modules total; 159 primary domain modules highlighted below)**:
   - **Numeric substrate & formal proofs (14)**:
     - Core: `num.aln`, `math_pure.aln`, `bin_codec.aln`, `philox.aln`, `shape.aln`.
     - Extracted proofs: `verify_num.aln`, `verify_pytree.aln`, `verify_gpu.aln`, `verify_fusion_laws.aln`, `verify_paged_kv.aln`, `verify_infer.aln`, `verify_mem_plan.aln`, `verify_checkpoint.aln`, `verify_tbe_hstu.aln` (209 extracted + 143 hand-modeled in `bench/verify/ml/*.lean` = 352 total, `0 sorry`).
   - **Alien-S-GPU, certifying tile DSL & codegen backends (19)**:
     - IR & DSL: `gpu_ir.aln`, `gpu_fe.aln`, `gpu_verify.aln`, `gpu_bank_check.aln`, `defkernel.aln`, `air_ptx.aln`, `flash_attn.aln`, `triton.aln`, `triton_autotune.aln`, `triton_emit.aln`, `triton_pat.aln`.
     - Simulators & codegen: `simt_sim.aln`, `ptx_emit.aln`, `ptx_parse.aln`, `ptx_interp.aln`, `cpu_emit.aln`, `cpu_lower.aln`, `kernels.aln`, `tensor_kernels.aln`.
-  - **CUDA, Apple Metal & Vulkan accelerators (35)**:
+  - **CUDA, Apple Metal & Vulkan accelerators (36)**:
     - CUDA ops & quant: `cuda_ops.aln`, `cuda_cublaslt.aln`, `cuda_flash_attn.aln`, `cuda_xform_ops.aln`, `cuda_paged_attn.aln`, `cuda_quant.aln`, `cuda_quant_w4_turbo.aln`, `cuda_kv_quant.aln` (FP8/INT8 KV-quant), `cuda_lora.aln` (LoRA/QLoRA).
     - CUDA runtime & planning: `cuda_sampling.aln`, `cuda_optim.aln`, `cuda_optim_ffi.aln`, `cuda_graph.aln`, `cuda_streams.aln`, `cuda_mem_plan.aln`, `cuda_mem_slots.aln`, `cuda_checkpoint.aln`, `cuda_fuse_lower.aln`.
     - CUDA fused RecSys core: `cuda_fuse_recsys.aln`, `cuda_dcn_tc_gemm.aln`, `cuda_dcn_tc_dyn.aln`, `cuda_dlrm_fused.aln`, `cuda_mmoe_fused.aln`, `cuda_optim_guard_fused.aln`, `cuda_recsys_v2.aln`.
     - CUDA specialized RecSys & attention: `cuda_recsys_cross.aln` (Low-Rank DCN-V2 & Bilinear-FM), `cuda_recsys_loss.aln` (multi-task BCE/Focal loss+grad), `cuda_recsys_mmoe.aln` (multi-task MMoE/PLE gate & combine), `cuda_recsys_sparse_emb.aln` (jagged EmbeddingBag + sparse Adagrad), `cuda_listwise_attn.aln` and `cuda_listwise_attn_tc.aln` (Short-List Self-Attn & PMA Cross-Attn).
-    - CUDA tabular & Metal/Vulkan: `cuda_ple.aln`, `cuda_node_tree.aln`, `cuda_node_flash.aln`, `metal_rt.aln` (Apple Silicon Metal & Vulkan `MTL_*` compute sessions).
+    - CUDA tabular, GBDT & Metal/Vulkan: `cuda_ple.aln`, `cuda_node_tree.aln`, `cuda_node_flash.aln`, `cuda_gbdt_oblivious.aln` (14-kernel oblivious GBDT train & branchless infer), `metal_rt.aln` (Apple Silicon Metal & Vulkan `MTL_*` compute sessions).
   - **Runtime bridge, execution & static planning (17)**:
     - Daemon & exec: `runtime.aln`, `runtime_build.aln`, `runtime_bulk.aln`, `runtime_ffi.aln`, `exec_rt.aln`, `exec_rt_cuda.aln`, `exec_rt_lower.aln`, `exec_wire.aln`, plus C11 daemon [`ext/ml/alien_ml_rt.c`](../ext/ml/alien_ml_rt.c).
     - Fusion & planning: `fuse_rt.aln`, `fuse_rt_cpu.aln`, `fuse_rt_preload.aln`, `fuse_rt_util.aln`, `fuse_rt_wire.aln`, `static_gen.aln`, `static_plan.aln`, `plan_opt_rt.aln`, `plan_dcn_fuse.aln`.
