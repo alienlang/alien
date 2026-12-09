@@ -1,6 +1,7 @@
 /-
-  MlMobileLayoutProofs.lean -- Wave 1 interleaved weight layout bijection proofs
-  (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 4.3, Section 10.1 and Appendix B14 to B16).
+  MlMobileLayoutProofs.lean -- Wave 1 + Wave 2 weight layout bijections, size formulas and static
+  row-group thread partition proofs
+  (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 4.3, 7.6, 10.1 and Appendix B14..B16, B18..B19).
 
   Self-contained Init-only Lean 4 (no imports, 0 sorry, 0 axiom, standard axioms only).
 -/
@@ -239,12 +240,17 @@ private theorem dt_split_sum (dt : DType) :
     dtQuantBytes dt + dtScaleBytes dt = dtBlockBytes dt := by
   cases dt <;> rfl
 
-/-- B18 [M] W2: Layout size formula: layouts 0 and 3 occupy exactly the GGUF byte size; layouts 1
-    and 2 add whole padding rows (`rows <= paddedRows < rows + R`); and every validated layout
-    stays strictly below `2^48` for dimensions within validated limits (`rows < 2^26`, `cols <= 2^20`). -/
-theorem layout_size_formula (dt : DType) (lay rows cols : Nat)
-    (hlay : validLayout dt lay)
-    (hrows : rows < 67108864) (hcols : cols <= 1048576) :
+/-- B18 [M] W2: Layout size formula over the complete validator-accepted domain:
+    (1) Unconditionally for all `rows, cols : Nat`: layouts 0 and 3 occupy exactly the GGUF byte
+    size, and layouts 1 and 2 add whole padding rows (`rows <= paddedRows < rows + R`).
+    (2) Under the tensor validator's actual span-fit check (`ampk_validate.c`: every span has size
+    `<= 1 GiB = 2^30` bytes and both arrays lie inside the tensor's span, so `layoutQuantSize <= spanSize`
+    and `layoutScaleSize <= spanSize`), both arrays and their sum stay strictly below `2^48`. -/
+theorem layout_size_formula (dt : DType) (lay rows cols spanSize : Nat)
+    (_hlay : validLayout dt lay)
+    (hspan : spanSize <= 1073741824)
+    (hqfit : layoutQuantSize dt lay rows cols <= spanSize)
+    (hsfit : layoutScaleSize dt lay rows cols <= spanSize) :
     (lay = 0 -> layoutQuantSize dt lay rows cols = ggufSize dt rows cols /\
                 layoutScaleSize dt lay rows cols = 0) /\
     (lay = 3 -> layoutQuantSize dt lay rows cols + layoutScaleSize dt lay rows cols =
@@ -255,89 +261,27 @@ theorem layout_size_formula (dt : DType) (lay rows cols : Nat)
     (lay = 2 -> layoutQuantSize dt lay rows cols + layoutScaleSize dt lay rows cols =
                 paddedRows rows 8 * (cols / dtBlockElems dt) * dtBlockBytes dt /\
                 rows <= paddedRows rows 8 /\ paddedRows rows 8 < rows + 8) /\
+    layoutQuantSize dt lay rows cols < 2^48 /\
+    layoutScaleSize dt lay rows cols < 2^48 /\
     layoutQuantSize dt lay rows cols + layoutScaleSize dt lay rows cols < 2^48 := by
   have hsplit : forall a : Nat, a * dtQuantBytes dt + a * dtScaleBytes dt = a * dtBlockBytes dt := by
     intro a
     rw [<- Nat.mul_add, dt_split_sum dt]
   have hpad4 := paddedRows_bounds rows 4 (by omega)
   have hpad8 := paddedRows_bounds rows 8 (by omega)
-  have h0 : lay = 0 -> layoutQuantSize dt lay rows cols = ggufSize dt rows cols /\
-                       layoutScaleSize dt lay rows cols = 0 := by
-    intro hl; subst hl; simp [layoutQuantSize, layoutScaleSize, ggufSize]
-  have h3 : lay = 3 -> layoutQuantSize dt lay rows cols + layoutScaleSize dt lay rows cols =
-                       ggufSize dt rows cols := by
-    intro hl; subst hl
+  refine ⟨?_, ?_, ?_, ?_, by omega, by omega, by omega⟩
+  · intro hl; subst hl; simp [layoutQuantSize, layoutScaleSize, ggufSize]
+  · intro hl; subst hl
     simp only [layoutQuantSize, layoutScaleSize, ggufSize]
     exact hsplit (rows * (cols / dtBlockElems dt))
-  have h1 : lay = 1 -> layoutQuantSize dt lay rows cols + layoutScaleSize dt lay rows cols =
-                       paddedRows rows 4 * (cols / dtBlockElems dt) * dtBlockBytes dt /\
-                       rows <= paddedRows rows 4 /\ paddedRows rows 4 < rows + 4 := by
-    intro hl; subst hl
+  · intro hl; subst hl
     refine ⟨?_, hpad4.1, hpad4.2⟩
     simp only [layoutQuantSize, layoutScaleSize]
     exact hsplit (paddedRows rows 4 * (cols / dtBlockElems dt))
-  have h2 : lay = 2 -> layoutQuantSize dt lay rows cols + layoutScaleSize dt lay rows cols =
-                       paddedRows rows 8 * (cols / dtBlockElems dt) * dtBlockBytes dt /\
-                       rows <= paddedRows rows 8 /\ paddedRows rows 8 < rows + 8 := by
-    intro hl; subst hl
+  · intro hl; subst hl
     refine ⟨?_, hpad8.1, hpad8.2⟩
     simp only [layoutQuantSize, layoutScaleSize]
     exact hsplit (paddedRows rows 8 * (cols / dtBlockElems dt))
-  refine ⟨h0, h3, h1, h2, ?_⟩
-  rcases hlay with rfl | ⟨hl12, hdt⟩ | ⟨rfl, hdt⟩
-  · -- lay = 0
-    simp only [layoutQuantSize, layoutScaleSize, Nat.add_zero]
-    cases dt <;> simp only [dtBlockElems, dtBlockBytes]
-    · have hc : cols / 1 <= 1048576 := by omega
-      have h1m := Nat.mul_le_mul (Nat.le_of_lt_succ (Nat.lt_succ_of_lt hrows)) hc
-      have h2m : rows * (cols / 1) <= 67108863 * 1048576 := Nat.mul_le_mul (by omega) hc
-      omega
-    · have hc : cols / 1 <= 1048576 := by omega
-      have h2m : rows * (cols / 1) <= 67108863 * 1048576 := Nat.mul_le_mul (by omega) hc
-      omega
-    · have hc : cols / 32 <= 32768 := by omega
-      have h2m : rows * (cols / 32) <= 67108863 * 32768 := Nat.mul_le_mul (by omega) hc
-      omega
-    · have hc : cols / 32 <= 32768 := by omega
-      have h2m : rows * (cols / 32) <= 67108863 * 32768 := Nat.mul_le_mul (by omega) hc
-      omega
-    · have hc : cols / 256 <= 4096 := by omega
-      have h2m : rows * (cols / 256) <= 67108863 * 4096 := Nat.mul_le_mul (by omega) hc
-      omega
-    · have hc : cols / 256 <= 4096 := by omega
-      have h2m : rows * (cols / 256) <= 67108863 * 4096 := Nat.mul_le_mul (by omega) hc
-      omega
-  · -- lay = 1 or 2, dt in {q4_0, q8_0}
-    rcases hl12 with rfl | rfl
-    · rw [(h1 rfl).1]
-      rcases hdt with rfl | rfl <;> simp only [dtBlockElems, dtBlockBytes]
-      · have hp : paddedRows rows 4 <= 67108868 := by omega
-        have hc : cols / 32 <= 32768 := by omega
-        have h2m := Nat.mul_le_mul hp hc
-        omega
-      · have hp : paddedRows rows 4 <= 67108868 := by omega
-        have hc : cols / 32 <= 32768 := by omega
-        have h2m := Nat.mul_le_mul hp hc
-        omega
-    · rw [(h2 rfl).1]
-      rcases hdt with rfl | rfl <;> simp only [dtBlockElems, dtBlockBytes]
-      · have hp : paddedRows rows 8 <= 67108872 := by omega
-        have hc : cols / 32 <= 32768 := by omega
-        have h2m := Nat.mul_le_mul hp hc
-        omega
-      · have hp : paddedRows rows 8 <= 67108872 := by omega
-        have hc : cols / 32 <= 32768 := by omega
-        have h2m := Nat.mul_le_mul hp hc
-        omega
-  · -- lay = 3, dt in {q4_k, q6_k}
-    rw [h3 rfl]; unfold ggufSize
-    rcases hdt with rfl | rfl <;> simp only [dtBlockElems, dtBlockBytes]
-    · have hc : cols / 256 <= 4096 := by omega
-      have h2m : rows * (cols / 256) <= 67108863 * 4096 := Nat.mul_le_mul (by omega) hc
-      omega
-    · have hc : cols / 256 <= 4096 := by omega
-      have h2m : rows * (cols / 256) <= 67108863 * 4096 := Nat.mul_le_mul (by omega) hc
-      omega
 
 /-- Number of row groups of size `R` covering `rows` rows: `ceil(rows / R)`. -/
 def numGroups (rows R : Nat) : Nat :=

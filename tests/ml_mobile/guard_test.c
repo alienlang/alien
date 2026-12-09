@@ -1,7 +1,7 @@
-/* Guard-page test (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 4.3 and 10.2): every kernel input, and
- * every quantized/matmul output, ends right where an inaccessible page begins, so any vector tail
- * over-read or over-write faults immediately. Every result must also match the scalar tier.
- * Usage: guard_test [TIER | --canary] */
+/* Guard-page test (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 4.3 and 10.2): every kernel input, the
+ * activation pointer array for Layout 2, and every quantized/matmul output ends right where an
+ * inaccessible page begins, so any vector tail over-read or over-write faults immediately. Every
+ * result must also match the scalar tier. Usage: guard_test [TIER | --canary] */
 #include "harness_io.h"
 
 #include "ampk_kernels.h"
@@ -31,7 +31,7 @@ static void check_dots(const ampk_tier *t) {
     }
 }
 
-/* A8_32 + Q8_0/Q4_0 L0, L1, L2 (m=1,2,3,5,8) at trailing guard pages. */
+/* A8_32 + Q8_0/Q4_0 L0, L1 and L2 (distinct tokens m=1,2,3,5,8,9 with guarded a_ptrs) at guard pages. */
 static void check_blocks(const ampk_tier *t) {
     static uint8_t ref[3 * AMPK_A8_32_BYTES];
     for (size_t nb = 1; nb <= 3; nb++) {
@@ -39,8 +39,9 @@ static void check_blocks(const ampk_tier *t) {
         float *x = hx_guarded(4 * k);
         uint8_t *out = hx_guarded(AMPK_A8_32_BYTES * nb);
         uint8_t *w8 = hx_guarded(AMPK_Q8_0_BYTES * nb), *w4 = hx_guarded(AMPK_Q4_0_BYTES * nb);
+        uint8_t *l1q8 = hx_guarded(nb * 128u), *l1q4 = hx_guarded(nb * 64u), *l1s = hx_guarded(nb * 8u);
         uint8_t *l2q8 = hx_guarded(nb * 256u), *l2q4 = hx_guarded(nb * 128u), *l2s = hx_guarded(nb * 16u);
-        if (x == 0 || out == 0 || w8 == 0 || w4 == 0 || l2q8 == 0 || l2q4 == 0 || l2s == 0) {
+        if (!x || !out || !w8 || !w4 || !l1q8 || !l1q4 || !l1s || !l2q8 || !l2q4 || !l2s) {
             fail("allocation", nb); return;
         }
         for (size_t i = 0; i < k; i++) x[i] = val(i, nb);
@@ -50,26 +51,42 @@ static void check_blocks(const ampk_tier *t) {
             w8[b * AMPK_Q8_0_BYTES] = 0x00; w8[b * AMPK_Q8_0_BYTES + 1] = 0x3C;
             w4[b * AMPK_Q4_0_BYTES] = 0x00; w4[b * AMPK_Q4_0_BYTES + 1] = 0x38;
         }
+        for (size_t i = 0; i < nb * 128u; i++) l1q8[i] = (uint8_t)(i * 13 + 1);
+        for (size_t i = 0; i < nb * 64u; i++) l1q4[i] = (uint8_t)(i * 23 + 3);
+        for (size_t i = 0; i < nb * 4u; i++) ampk_store_u16(l1s + 2 * i, ampk_f32_to_f16((float)((int)(i % 7) - 3) * 0.125f));
         for (size_t i = 0; i < nb * 256u; i++) l2q8[i] = (uint8_t)(i * 19 + 7);
         for (size_t i = 0; i < nb * 128u; i++) l2q4[i] = (uint8_t)(i * 31 + 11);
-        for (size_t i = 0; i < nb * 8u; i++) { l2s[2 * i] = 0x00; l2s[2 * i + 1] = 0x38; }
+        for (size_t i = 0; i < nb * 8u; i++) ampk_store_u16(l2s + 2 * i, ampk_f32_to_f16((float)((int)(i % 9) - 4) * 0.125f));
         int rc = t->quant_a8_32(x, k, out), rr = ampk_tier_scalar.quant_a8_32(x, k, ref);
         if (rc != rr) fail("quant status", nb);
         for (size_t i = 0; i < AMPK_A8_32_BYTES * nb; i++) if (out[i] != ref[i]) { fail("quant bytes", nb); break; }
         if (ampk_f32_bits(t->dot_q8_0(w8, out, nb)) != ampk_f32_bits(ampk_tier_scalar.dot_q8_0(w8, ref, nb))) fail("dot_q8_0", nb);
         if (ampk_f32_bits(t->dot_q4_0(w4, out, nb)) != ampk_f32_bits(ampk_tier_scalar.dot_q4_0(w4, ref, nb))) fail("dot_q4_0", nb);
-        static const size_t ms[5] = {1, 2, 3, 5, 8};
-        for (size_t mi = 0; mi < 5; mi++) {
+        float *l1o8 = hx_guarded(16u), *l1o4 = hx_guarded(16u), l1r8[4], l1r4[4];
+        if (!l1o8 || !l1o4) { fail("l1 alloc", nb); return; }
+        t->dot_q8_0_l1(l1q8, l1s, out, nb, l1o8); ampk_tier_scalar.dot_q8_0_l1(l1q8, l1s, ref, nb, l1r8);
+        t->dot_q4_0_l1(l1q4, l1s, out, nb, l1o4); ampk_tier_scalar.dot_q4_0_l1(l1q4, l1s, ref, nb, l1r4);
+        for (size_t j = 0; j < 4; j++) {
+            if (ampk_f32_bits(l1o8[j]) != ampk_f32_bits(l1r8[j])) fail("dot_q8_0_l1", nb);
+            if (ampk_f32_bits(l1o4[j]) != ampk_f32_bits(l1r4[j])) fail("dot_q4_0_l1", nb);
+        }
+        uint8_t *toks[9];
+        for (size_t tk = 0; tk < 9; tk++) {
+            toks[tk] = hx_guarded(AMPK_A8_32_BYTES * nb);
+            if (!toks[tk]) { fail("l2 tok alloc", tk); return; }
+            for (size_t i = 0; i < k; i++) x[i] = val(i, nb * 17 + tk + 1);
+            ampk_tier_scalar.quant_a8_32(x, k, toks[tk]);
+        }
+        static const size_t ms[6] = {1, 2, 3, 5, 8, 9};
+        for (size_t mi = 0; mi < 6; mi++) {
             size_t m = ms[mi];
-            const uint8_t *ap[8];
-            for (size_t j = 0; j < m; j++) ap[j] = out;
+            const uint8_t **ap = (const uint8_t **)hx_guarded(m * sizeof(const uint8_t *));
             float *go8 = hx_guarded(4u * 8u * m), *go4 = hx_guarded(4u * 8u * m);
-            float ro8[64], ro4[64];
-            if (go8 == 0 || go4 == 0) { fail("l2 alloc", m); return; }
-            t->dot_q8_0_l2(l2q8, l2s, ap, m, nb, go8);
-            ampk_tier_scalar.dot_q8_0_l2(l2q8, l2s, ap, m, nb, ro8);
-            t->dot_q4_0_l2(l2q4, l2s, ap, m, nb, go4);
-            ampk_tier_scalar.dot_q4_0_l2(l2q4, l2s, ap, m, nb, ro4);
+            float ro8[72], ro4[72];
+            if (!ap || !go8 || !go4) { fail("l2 alloc", m); return; }
+            for (size_t j = 0; j < m; j++) ap[j] = toks[j];
+            t->dot_q8_0_l2(l2q8, l2s, ap, m, nb, go8); ampk_tier_scalar.dot_q8_0_l2(l2q8, l2s, ap, m, nb, ro8);
+            t->dot_q4_0_l2(l2q4, l2s, ap, m, nb, go4); ampk_tier_scalar.dot_q4_0_l2(l2q4, l2s, ap, m, nb, ro4);
             for (size_t j = 0; j < 8u * m; j++) {
                 if (ampk_f32_bits(go8[j]) != ampk_f32_bits(ro8[j])) { fail("dot_q8_0_l2", m); break; }
                 if (ampk_f32_bits(go4[j]) != ampk_f32_bits(ro4[j])) { fail("dot_q4_0_l2", m); break; }
@@ -118,7 +135,8 @@ static void check_zero_len(const ampk_tier *t) {
     void *guard = hx_guarded(0);
     if (guard == 0) { fail("allocation", 0); return; }
     const uint8_t *ap[2] = {(const uint8_t *)guard, (const uint8_t *)guard};
-    float out16[16];
+    float o8[16], o4[16];
+    for (int i = 0; i < 16; i++) { o8[i] = 1.0f; o4[i] = 1.0f; }
     if (t->quant_a8_32((const float *)guard, 0, (uint8_t *)guard) != AMPK_OK) fail("quant k=0", 0);
     if (t->quant_a8_256((const float *)guard, 0, (uint8_t *)guard) != AMPK_OK) fail("quant256 k=0", 0);
     if (ampk_f32_bits(t->dot_q8_0((const uint8_t *)guard, (const uint8_t *)guard, 0)) != 0u) fail("dot_q8_0 nb=0", 0);
@@ -129,9 +147,12 @@ static void check_zero_len(const ampk_tier *t) {
     if (ampk_f32_bits(t->dot_q6_k_l3((const uint8_t *)guard, (const uint8_t *)guard, (const uint8_t *)guard, 0)) != 0u) fail("dot_q6_k_l3 nb=0", 0);
     t->dot_q8_0_l2((const uint8_t *)guard, (const uint8_t *)guard, ap, 0, 2, (float *)guard);
     t->dot_q4_0_l2((const uint8_t *)guard, (const uint8_t *)guard, ap, 0, 2, (float *)guard);
-    t->dot_q8_0_l2((const uint8_t *)guard, (const uint8_t *)guard, ap, 2, 0, out16);
-    t->dot_q4_0_l2((const uint8_t *)guard, (const uint8_t *)guard, ap, 2, 0, out16);
-    for (int i = 0; i < 16; i++) if (ampk_f32_bits(out16[i]) != 0u) fail("l2 nb=0", (size_t)i);
+    t->dot_q8_0_l2((const uint8_t *)guard, (const uint8_t *)guard, ap, 2, 0, o8);
+    t->dot_q4_0_l2((const uint8_t *)guard, (const uint8_t *)guard, ap, 2, 0, o4);
+    for (int i = 0; i < 16; i++) {
+        if (ampk_f32_bits(o8[i]) != 0u) fail("l2 q8 nb=0", (size_t)i);
+        if (ampk_f32_bits(o4[i]) != 0u) fail("l2 q4 nb=0", (size_t)i);
+    }
     if (ampk_f32_bits(t->dot_f32((const float *)guard, (const float *)guard, 0)) != 0u) fail("dot_f32 n=0", 0);
     if (hx_guarded(~(size_t)0) != 0) fail("wrap", 0);
     if (hx_guarded_lead(~(size_t)0) != 0) fail("wrap_lead", 0);
