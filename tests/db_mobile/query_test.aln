@@ -132,6 +132,13 @@
 (def- nest-not ((d i64) (p qr/QPred)) -> qr/QPred
   (if (fx<= d 0) p (nest-not (fx- d 1) (qr/QPredNot p))))
 
+;; Build a full binary QPredAnd tree of depth d (2^(d+1) - 1 nodes; depth <= 8).
+(def- full-and-tree ((d i64)) -> qr/QPred
+  (if (fx<= d 0)
+    (qr/QPredIsNull 0)
+    (let ((sub (full-and-tree (fx- d 1))))
+      (qr/QPredAnd sub sub))))
+
 ;; Build n Put ops for pk in [1..n] into table 2 with short strings (100% tail-recursive).
 (def- mk-many-puts ((i i64) (n i64) (acc (list cd/WriteOp))) -> (list cd/WriteOp)
   (if (fx> i n) (reverse acc) (mk-many-puts (fx+ i 1) n (cons (cd/OpPut 2 (mk-row2 i (dbt/DbText "x"))) acc))))
@@ -255,6 +262,9 @@
                                      (qr/PageAll 0) big)) 1)
                    (fx= (err-code (qr/qry-exec snap-empty sid 1 (qr/AccScan) (qr/QPredEq 1 lit200) nil (list 0)
                                      (qr/PageAll 0) (qr/make-qrybudget 50 10000 10))) 5)
+                   ;; Depth-8 511-node QPredAnd tree on empty table MUST charge combinator work (> 10 -> QryWorkLimit 5)!
+                   (fx= (err-code (qr/qry-exec snap-empty sid 1 (qr/AccScan) (full-and-tree 8) nil nil
+                                     (qr/PageAll 0) (qr/make-qrybudget 10 10000 10))) 5)
                    ;; Empty-table qry-exec precharges 128 B (QryResult 64 + res/Ok 32 + tmp 32; fails 64, passes 128)!
                    (fx= (err-code (qr/qry-exec snap-empty sid 1 (qr/AccScan) (qr/QPredTrue) nil (list 0)
                                      (qr/PageAll 0) (qr/make-qrybudget 100 64 1))) 5)

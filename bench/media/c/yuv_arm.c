@@ -145,9 +145,36 @@ static int golden_mode(const char *dir) {
   return 0;
 }
 
+static int dump_nv21_mode(const char *rgb_path, const char *nv21_out, const char *rgba_out) {
+  MaskCpuFlags(1);  // deterministic portable C path per W5 Addendum Section 2
+  Frame fr = load_frame(rgb_path);
+  size_t y_n = (size_t)W * H, vu_n = (size_t)W * H / 2, rgba_n = (size_t)W * H * 4;
+  uint8_t *nv = xcalloc(y_n + vu_n);
+  memcpy(nv, fr.y, y_n);
+  memcpy(nv + y_n, fr.vu, vu_n);
+  FILE *f1 = fopen(nv21_out, "wb");
+  if (!f1 || fwrite(nv, 1, y_n + vu_n, f1) != y_n + vu_n || fclose(f1)) die("cannot write nv21 output");
+  FILE *f2 = fopen(rgba_out, "wb");
+  if (!f2 || fwrite(fr.rgba, 1, rgba_n, f2) != rgba_n || fclose(f2)) die("cannot write rgba output");
+  uint8_t *conv = xcalloc(rgba_n);
+  if (NV21ToABGR(fr.y, W, fr.vu, W, conv, W * 4, W, H)) die("NV21ToABGR failed");
+  char h_nv[65], h_rg[65], h_cv[65];
+  sha256_hex(nv, y_n + vu_n, h_nv);
+  sha256_hex(fr.rgba, rgba_n, h_rg);
+  sha256_hex(conv, rgba_n, h_cv);
+  printf("nv21_sha256=%s rgba_sha256=%s nv21_rgba_c_sha256=%s\n", h_nv, h_rg, h_cv);
+  free(nv);
+  free(conv);
+  free(fr.rgba);
+  free(fr.y);
+  free(fr.vu);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   if (argc == 6 && !strcmp(argv[1], "time")) return time_mode(argv[2], argv[3], atoi(argv[4]), !strcmp(argv[5], "fresh"));
   if (argc == 3 && !strcmp(argv[1], "golden")) return golden_mode(argv[2]);
-  die("usage: yuv_arm time <stage> <rgb-file> <reps> <reused|fresh> | yuv_arm golden <out-dir>");
+  if (argc == 5 && !strcmp(argv[1], "dump-nv21")) return dump_nv21_mode(argv[2], argv[3], argv[4]);
+  die("usage: yuv_arm time <stage> <rgb-file> <reps> <reused|fresh> | yuv_arm golden <out-dir> | yuv_arm dump-nv21 <rgb> <nv21> <rgba>");
   return 2;
 }
