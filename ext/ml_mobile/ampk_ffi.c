@@ -383,3 +383,47 @@ int32_t ampk_ffi_token_byte(int32_t handle, int32_t token, int32_t idx) {
     ffi_clear_err();
     return out;
 }
+
+/* Tokenize a NUL-free UTF-8 string into m->r0_bounce (up to 16,384 tokens); returns count >= 0 or -err. */
+int32_t ampk_ffi_tokenize_utf8(int32_t handle, const char *text, int32_t len, uint32_t flags) {
+    ampk_model *m = NULL;
+    int32_t slot = 0;
+    int32_t acq = acquire_handle(handle, &m, &slot);
+    if (acq != AMPK_OK) return acq;
+    if (len < 0 || (len > 0 && !text)) {
+        m->ffi_tok_count = 0;
+        release_handle(slot);
+        return ffi_record_msg(AMPK_ERR_ARG, "invalid tokenize text length");
+    }
+    if (!m->r0_bounce) {
+        m->ffi_tok_count = 0;
+        release_handle(slot);
+        return ffi_record_msg(AMPK_ERR_BACKEND, "bounce buffer unavailable");
+    }
+    int32_t n = 0;
+    ampk_err e = {0, NULL};
+    int32_t cap = (int32_t)(AMPK_BOUNCE_BYTES / sizeof(int32_t));
+    int rc = ampk_tokenize(m, (const uint8_t *)text, (size_t)len, flags,
+                           (int32_t *)(void *)m->r0_bounce, cap, &n, &e);
+    m->ffi_tok_count = (rc == AMPK_OK) ? n : 0;
+    release_handle(slot);
+    if (rc != AMPK_OK) return ffi_record_err(rc, &e);
+    ffi_clear_err();
+    return n;
+}
+
+/* Read token id idx (0 <= idx < ffi_tok_count) from the last ampk_ffi_tokenize_utf8 call. */
+int32_t ampk_ffi_tok_out(int32_t handle, int32_t idx) {
+    ampk_model *m = NULL;
+    int32_t slot = 0;
+    int32_t acq = acquire_handle(handle, &m, &slot);
+    if (acq != AMPK_OK) return acq;
+    if (!m->r0_bounce || idx < 0 || idx >= m->ffi_tok_count) {
+        release_handle(slot);
+        return ffi_record_msg(AMPK_ERR_ARG, "tokenize output index out of range");
+    }
+    int32_t tok = ((const int32_t *)(const void *)m->r0_bounce)[idx];
+    release_handle(slot);
+    ffi_clear_err();
+    return tok;
+}

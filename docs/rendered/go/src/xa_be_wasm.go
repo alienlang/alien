@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 266 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 267 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4433,21 +4433,27 @@ func xaBeWasmFfiOut(ty any, mc any, acc any) any {
 	)
 }
 
-// Zero/sentinel value of an FFI result valtype for error returns.
-func xaBeWasmFfiZero(ty any, acc any) any {
+// Error sentinel value of an FFI result valtype for export-c error returns.
+func xaBeWasmFfiErrVal(ty any, onErr any, acc any) any {
 	vt := xaBeWasmFfiVt(ty)
 	s := alStr(ty)
+	v := func() any { if (onErr == nil) { return 0 }; return onErr }()
 	if alEqual(s, "void") {
 		return acc
 	} else if (vt == 126) {
-		return xaObjWasmI64Const(0, acc)
+		return xaObjWasmI64Const(v, acc)
 	} else if (vt == 124) {
 		return xaObjWasmF64ConstBits(0, acc)
 	} else if (vt == 125) {
 		return xaObjWasmF32ConstBits(0, acc)
 	} else {
-		return xaObjWasmI32Const(0, acc)
+		return xaObjWasmI32Const(v, acc)
 	}
+}
+
+// Zero/sentinel value of an FFI result valtype for error returns.
+func xaBeWasmFfiZero(ty any, acc any) any {
+	return xaBeWasmFfiErrVal(ty, 0, acc)
 }
 
 // Convert each export parameter into a val stored in frame slot i.
@@ -4512,7 +4518,7 @@ func xaBeWasmGenExport(d any, mc any) any {
 		xaBeWasmAccAppend(call),
 		xaBeWasmFfiOut(ret, mc),
 	)
-	a0 := xaBeWasmHelperGuard(sv, bt, body, xaBeWasmFfiZero(ret, nil), mc)
+	a0 := xaBeWasmHelperGuard(sv, bt, body, xaBeWasmFfiErrVal(ret, xaFfiExpOnError(d), nil), mc)
 	return []any{
 		csym,
 		pvts,

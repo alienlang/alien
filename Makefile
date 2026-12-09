@@ -804,6 +804,7 @@ test-mt: build/alien-compiler build/alien build/alien-run build/alien-eval build
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/mt_fuzz_oracle.aln --seed 42 --iters 2
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib tests/multi_target/win64_simd_spill_r16_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/ffi_polish_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/exportc_strict_sentinel_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/obj_quoted_bignum_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/mobile_wasm_audit_pins_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/p8_a64_parity_test.aln
@@ -996,9 +997,9 @@ MLM_ISA :=
 MLM_ISA_DOTPROD :=
 MLM_ISA_I8MM :=
 ifeq ($(HOST_ARCH),aarch64)
-MLM_ISA := -march=armv8-a
-MLM_ISA_DOTPROD := -march=armv8.2-a+dotprod
-MLM_ISA_I8MM := -march=armv8.2-a+dotprod+i8mm
+MLM_ISA := -march=armv8-a -mno-outline-atomics
+MLM_ISA_DOTPROD := -march=armv8.2-a+dotprod -mno-outline-atomics
+MLM_ISA_I8MM := -march=armv8.2-a+dotprod+i8mm -mno-outline-atomics
 endif
 ifeq ($(HOST_ARCH),arm64)
 MLM_ISA := -mcpu=generic -march=armv8-a
@@ -1291,14 +1292,19 @@ verify-alienfs: build/alien-compiler build/alien build/alien-lean build/alien-ru
 # planner, and lib/os_keystore_be.aln + lib/os_keystore_sim.aln), then tests/run_os_keystore_tpm_s1_test.aln
 # (lib/os_keystore_tpm_wire.aln and lib/os_keystore_tpm_s1.aln Appendix B.12 conformance vectors, CS-7 ct-eq,
 # creation checks, Section 6.2 (i)-(v) verification, 10-step PROVISION and crash cuts over an in-process TCG TPM 2.0
-# emulator; external reference TPM simulator hostile-transport validation remains pending). FAILS, exit 1, if lean is missing.
+# emulator; external reference TPM simulator hostile-transport validation remains pending), then
+# tests/run_os_stage1_commit_test.aln (Appendix B.13 BootHandoff and secret-page wire codecs, Section 6.5 static
+# ET_EXEC ELF64 admission across 13 negative classes, lib/os_boot_commit.aln StoreStatusWord/HealthToken/C2..C6/R0/
+# phase-2 formatter, and examples/alien_os/boot_stage1/{stage1.aln,stage1_test.aln} Steps 0..10 end to end).
+# FAILS, exit 1, if lean is missing.
 verify-alienboot: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tests/run_os_boot_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/run_os_bpk_codec_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_vboot_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_keystore_tpm_s1_test.aln
+	build/alien-run --lib-dir lib tests/run_os_keystore_tpm_s1_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_stage1_commit_test.aln
 
 # Verify the HW-HAL Proven Device Access Lean 4 proofs (bench/verify/os/{OsDevAccessExtracted,OsDevAccessSafety}.lean:
 # 0-drift re-extraction from lib/os_dev_access.aln, H1..H27 inventory, static gate, lean -DwarningAsError=true,
