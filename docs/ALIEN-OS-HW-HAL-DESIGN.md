@@ -1,6 +1,6 @@
 # AlienOS Hardware HAL & Universal Device Brokers: Proven Device Access, Embedded `T0`/`T1` HAL & Real-Metal Ring-3 IOMMU Drivers
 
-- **Status**: approved (v1.19, maintainer-after-escalation per `docs/DESIGN-REVIEW.md`; Appendix A.1 purely additive amendment in `ahal-5`: companion record `PlatformOpsBound` leaving the frozen 13-field `PlatformOps` constructor untouched). Track `ahal-1` (the proven device-access core of Section 13: the 28 roots, `H1..H27` in Lean 4, the row-level validator, `AOSH1` and the `DevOutcome` ABI) is implemented and checked by `make verify-alienhal`. Track `ahal-2a` (the core API freeze and layer-1 leaves: `lib/os_hal_types.aln`, `lib/os_hal_leaf.aln`, `lib/os_hal_core.aln`, the shared `examples/alien_os/hal/build_hal.aln`, `tests/run_os_hal_core_test.aln`, `tests/run_os_hal_leaf_test.aln` and `tests/run_os_hal_modularity_test.aln`) is complete and checked by `make test-os-hal`; its frozen type and record field lists are in Appendix A.1. Track `ahal-5` has its pure firmware-table parsers (`lib/os_hal_fdt.aln`, `lib/os_hal_acpi.aln`, `tests/run_alienhal_platform_test.aln`). The other tracks are not yet implemented. Raw flash hosts no AlienFS store in v1: by coordination decision, the writable raw-flash journal (`AOSEJ2`) is a separate companion design, the AlienOS HW-HAL Flash Journal design, with its own model-checked proof gate (track `ahal-2b`) and the AlienFS `D2` ratifications it needs (Sections 6.2, 12).
+- **Status**: approved (v1.19, maintainer-after-escalation per `docs/DESIGN-REVIEW.md`; Appendix A.1 purely additive amendment in `ahal-5`: companion record `PlatformOpsBound` leaving the frozen 13-field `PlatformOps` constructor untouched). All HW-HAL tracks `ahal-1` through `ahal-8` are implemented and verified (`20/20` profiles `pending=0` in `examples/alien_os/hal/build_hal.aln`, checked by `make verify-alienhal` and `make test-os-hal`, with Section 10 measurements committed in `bench/alien_os/alienhal_results.json`). Bare-metal freestanding hardware enablement waits for compiler/OS dependencies `D4d`/`D4f`/`D4g`/`D4i`, and `T0` linked-delta `.text` footprint optimization (vs. the 24 KiB target) is tracked in Section 13.1. Raw flash hosts no AlienFS store in v1: by coordination decision, the writable raw-flash journal (`AOSEJ2`) is a separate companion design, the AlienOS HW-HAL Flash Journal design, with its own model-checked proof gate and the AlienFS `D2` ratifications it needs (Sections 6.2, 12).
 - **Scope**: One capability-native hardware layer for AlienOS across all tiers (`T0`/`T1` embedded, `T2` server, `T3-Wasm` browser, `T3-HW` desktop, plus the pre-kernel `BOOT-STAGE1` profile): (1) **Universal Device Brokers** for trusted time, hardware entropy feeding the crypto-owned CSPRNG, watchdog/power, root-of-trust devices and sensors; (2) a bare-metal **embedded HAL** (UART, SPI, I2C, GPIO, DMA) whose raw SPI-NOR/SPI-NAND drivers serve boot-slot and signed-image reads in v1, the writable journaled AlienFS backend being a companion design with its own proof gate (Section 6.2); (3) **real-metal Ring-3 drivers** confined by an IOMMU (NVMe, USB xHCI + HID boot protocol) over ACPI static tables, PCIe, Intel VT-d and Arm SMMUv3, plus the Arm64 platform core (DTB, GICv3, generic timer, PSCI); and (4) **Proven Device Access** (`lib/os_dev_access.aln`, normative source in Appendix D), 28 pure scalar `fx*` roots mechanically extracted by `build/alien-lean` into `OsDevAccessExtracted.lean`, with the theorems of Section 4.5 proved in `OsDevAccessSafety.lean` + `OsDevAccessObligations.lean` + `AlienOsDevCert.lean` (`make verify-alienhal`; Section 1.3).
 - **Builds On**:
   - [`docs/ALIEN-FS-PROVEN-ACCESS-DESIGN.md`](ALIEN-FS-PROVEN-ACCESS-DESIGN.md) (v42.0): `FsBackend` (Section 6.1), the erase-evidence invariant (Section 1.2), `AOSB`/`AOSK` mount tables and rollover (Section 5.1), the NOR dirty-tail rule (Section 5.2), `DomainState` and the DMA rule (Section 3.1), quarantine (Section 3.2).
@@ -790,16 +790,37 @@ Each flow describes a profile that has passed its enablement gates (Section 11);
 
 ---
 
-## 10. Design Targets (Provisional Until Measured)
+## 10. Design Targets and Measured Results
 
-All targets are design targets until measured and committed in `bench/alien_os/alienhal_results.json` (with mobile-friendly Light/Dark SVGs) by Track `ahal-7`. Comparisons use C `-O3` twins of the same leaves and transducers, as the existing Layer-0 benchmarks do; unavailable hardware legs are `[SKIP]`.
+Measurements are captured by [`bench/alien_os/alienhal_bench.aln`](../bench/alien_os/alienhal_bench.aln) (`make bench-alienhal`; fast `--check` parity gate in `make test-os-hal`) and committed in [`bench/alien_os/alienhal_results.json`](../bench/alien_os/alienhal_results.json) against the C11 `-O3` (`gcc`, `noipa`) twin [`bench/alien_os/alienhal_c_ref.c`](../bench/alien_os/alienhal_c_ref.c). Unavailable hardware legs print `[SKIP]`.
 
-- **Policy roots** (native x86-64 `-O2`): Root 5 `< 60 ns` p50; Roots 14 and 24 `< 15 ns`; Wasm32 `< 2 us`.
-- **`TimePage` read** (seqlock, no IPC): `< 25 ns` native p50.
-- **NVMe 4 KiB QD1 through `blk_drv`** (hardware leg): driver CPU cost per command `<= 1.0x` the C twin; end-to-end latency overhead over the device's raw latency reported, not targeted.
-- **FDT parse of a 64 KiB DTB**: at least as fast as the C twin; ACPI table walk `< 50 us` for a typical server table set.
-- **Raw flash**: no AlienFS store in v1, so a `T1` boot reads only its boot slots and signed images; journal figures (write amplification, rotation and recovery cost, replay memory) are the companion flash-journal design's.
-- **Footprint** (native): `T0` HAL `<= 24 KiB` of `.text` and `<= 8 KiB` of `.rodata` + `.data` + `.bss`, worst-case stack `<= 4 KiB`; `T1` adds `<= 48 KiB` of `.text` and `<= 16 KiB` of data; `0 B` PCI/ACPI/IOMMU/USB/NVMe/crypto/UI in `T0`/`T1`, enforced by the linked-delta gate.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../bench/alien_os/alienhal_bench_dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="../bench/alien_os/alienhal_bench_light.svg">
+    <img src="../bench/alien_os/alienhal_bench_light.svg" alt="AlienOS HW-HAL x86-64 p50 Benchmark" width="390">
+  </picture>
+</p>
+
+- **Policy roots** (targets: Root 5 `< 60 ns` native p50; Roots 14 and 24 `< 15 ns` native p50; Wasm32 `< 2 us`):
+  - **Root 5 (`os-dev-dma-map-allowed-core`):** **45.45 ns** p50 / 46.09 ns p99 native `-O2` (C11 `-O3`: 8.79 ns); **52.66 ns** p50 / 55.73 ns p99 Wasm32 `-O2` under Node.js (**MET**).
+  - **Root 14 (`os-time-cert-ok`):** **3.21 ns** p50 / 3.81 ns p99 native `-O2` (C11 `-O3`: 2.16 ns); **9.84 ns** p50 / 10.39 ns p99 Wasm32 `-O2` (**MET**).
+  - **Root 24 (`os-ej-blank-cert`):** **2.04 ns** p50 / 2.34 ns p99 native `-O2` (C11 `-O3`: 2.00 ns); **7.25 ns** p50 / 14.19 ns p99 Wasm32 `-O2` (**MET**).
+- **`TimePage` (`AOSTP1`) 120-byte seqlock read** (target: `< 25 ns` native p50, no IPC):
+  - **Typed Alien-S S2 seqlock reader leaf (`atomic-load-acq-u64`):** **7.48 ns** p50 / 8.17 ns p99 native x86-64 (C11 `-O3`: 1.34 ns) (**MET**).
+  - **Pure Alien `os_time/time-page-read-once`:** 70.43 ns p50 / 73.16 ns p99 (reference control-plane model).
+- **NVMe 4 KiB QD1 through `blk_drv`** (target: driver CPU cost `<= 1.0x` C twin; hardware leg reported when present):
+  - **Pure Alien `os_hal_nvme` control-plane path** (PRP + Root 7 + 64-byte SQE + submit + CQE decode/match): 351.99 ns p50 / 403.14 ns p99 vs. C11 `-O3` mutable struct twin 10.64 ns p50 (**OPEN**: hot-path data plane requires the layer-1 Typed Alien-S ring leaf over pre-validated rings, Section 3.3).
+  - **Real NVMe PCIe hardware latency leg:** `[SKIP]` (no real NVMe PCIe controller exposed in this environment).
+- **Firmware table parsing** (targets: 64 KiB FDT parse at least as fast as C twin; ACPI server table walk `< 50 us`):
+  - **ACPI static server table set (`RSDP` + `XSDT` + `MADT` + `MCFG` + `DMAR` + `FADT` + `HPET` + `SPCR`):** **1.22 us** p50 / 1.49 us p99 native `-O2` (C11 `-O3`: 0.03 us) (**MET** by 41x).
+  - **FDT 64 KiB (65,536 B, 385 nodes, 1,152 props) version-17 DTB parse:** 400.50 us p50 / 539.04 us p99 native `-O2` vs. C11 `-O3` single-pass scanner 11.06 us p50 (**OPEN**: `os_hal_fdt/fdt-parse` materializes a full immutable `FdtTree` with node/property maps; zero-alloc streaming scan is future work).
+- **Raw flash:** no AlienFS store in v1, so a `T1` boot reads only its boot slots and signed images; journal figures belong to the companion flash-journal design.
+- **Footprint** (linked-delta probes from `examples/alien_os/hal/build_hal.aln`, `20/20` profiles `pending=0`):
+  - **`T0`/`T1` forbidden-module isolation:** **0 B** PCI/ACPI/IOMMU/USB/NVMe/crypto/UI (`denied_linked = 0`, `outside_allowlist = 0`, `symbol_violations = 0`) (**MET**).
+  - **`T0` HAL linked delta:** `.text = 771,442 B` (~753.4 KiB), `.data = 167,928 B`, `.rodata = 0 B`, `.bss = 0 B` (**OPEN** vs. `<= 24 KiB` `.text` / `<= 8 KiB` data target; current probes link full hosted ELF64 objects before freestanding `D4d` dead-code elimination and stack analysis, tracked in Section 13.1).
+  - **Other profile HAL linked deltas (`.text` / `.data`):** `BOOT-STAGE1` 356,695 B / 69,992 B; `T1` 997,314 B / 217,784 B; `T2` 1,592,425 B / 390,936 B; `T3-HW` 1,940,593 B / 494,744 B.
+  - **`T3-Wasm` (`--wasm-compact --wasm-strip`):** 1,256,260 B raw / **461,871 B gzip** (~451 KiB); unstripped `build_hal.aln` HAL probe `code = 470,385 B`, `data = 82,773 B`.
 
 ---
 
@@ -942,10 +963,10 @@ The design review stopped after Round 18 (19 rounds) under `docs/DESIGN-REVIEW.m
   - **Invariant:** `LinkBackend` is the networking design's static frame-driver module (`rx-prefix = 0`, `rx-span = 1,514`, pre-DMA oversize drop, completion after emission or a certified drain bound); an unqualified backend leaves the interface down
   - **Test:** Joint `LinkBackend` fixture with the networking owners
   - **Track:** `ahal-6`
-- **`T0` closure and `BOOT-STAGE1` reads (B M7, C M2):**
-  - **Invariant:** `T0` links only read-only flash command modules (a split `os_hal_flash_ro`); `BOOT-STAGE1` reads raw flash through the boot design's pre-boot storage service; both zero-byte claims are checked at linked-symbol level
-  - **Test:** Modularity suite
-  - **Track:** `ahal-2a`, `ahal-3`
+- **`T0` closure, footprint and `BOOT-STAGE1` reads (B M7, C M2):**
+  - **Invariant:** `T0` links only read-only flash command modules (`os_hal_flash_ro`) with `0 B` forbidden modules; `BOOT-STAGE1` reads raw flash through the boot design's pre-boot storage service; shrinking `T0` HAL linked `.text` from 771,442 B toward the `<= 24 KiB` freestanding target waits for `D4d` (`x86_64-none`/`aarch64-none`) and link-time dead-code pruning
+  - **Test:** Modularity suite (`tests/run_os_hal_modularity_test.aln`) and `bench/alien_os/alienhal_bench.aln`
+  - **Track:** `ahal-2a`, `ahal-3`, `D4d`
 - **Trap outcome composition (A M1):**
   - **Invariant:** A flush reports its own Root 23 class and the aggregate of its covered writes separately, and a broker-only veto after a burn is `DevErrReset`
   - **Test:** ABI fixture
