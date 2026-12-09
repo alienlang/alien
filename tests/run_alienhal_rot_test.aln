@@ -216,8 +216,8 @@
          (vec hw2 (res/Some (ht/EvRead tg 0 0))))))
     (t (vec (tishw-with-proto-errs hw (fx+ (tishw-proto-errs hw) 1)) (res/Some (ht/EvRead tg 0 0))))))
 
-;; Apply one BusOp to TisHw, advancing virtual clock by DelayUs and mmio-cost-us and enforcing
-;; monotonic absolute WaitEvent expiry (delivering EvTimeout when clock-us > wait-exp-us).
+;; Apply one BusOp to TisHw, advancing virtual clock by DelayUs and mmio-cost-us.
+;; Test-harness model: enforces a monotonic tag-latched wall-clock expiry alongside the transducer's DelayUs budget.
 (def- tis-hw-op ((hw TisHw) (op ht/BusOp) (ev (res/Option ht/DevEvent))) -> (vec any)
   (let ((mc (tishw-mmio-cost-us hw)))
     (match op
@@ -411,7 +411,8 @@
          (vec hw (res/Some (ht/EvRead tg (crb-mem-rd (crbhw-mem hw) off) 0)))))
       (t (vec (crbhw-with-proto-errs hw (fx+ (crbhw-proto-errs hw) 1)) (res/Some (ht/EvRead tg 0 0)))))))
 
-;; Apply one BusOp to CrbHw with virtual clock + monotonic WaitEvent expiry enforcement.
+;; Apply one BusOp to CrbHw with virtual clock and test-harness tag-latched wall-clock deadline
+;; alongside the transducer's DelayUs budget accounting.
 (def- crb-hw-op ((hw CrbHw) (op ht/BusOp) (ev (res/Option ht/DevEvent))) -> (vec any)
   (let ((mc (crbhw-mmio-cost-us hw)))
     (match op
@@ -484,7 +485,7 @@
          (r-sep (run-tis-fn tpm/tpm-tis-step hw-sep (tpm/tpm-tis-begin 0 cmd 256 1500) (ht/EvStart) 400))
          ;; Last-slice readiness: locality becomes ready right at 750ms -> succeeds!
          (r-last (run-tis-fn tpm/tpm-tis-step (tishw-with-loc-ready-at-us hw0 750000) (tpm/tpm-tis-begin 0 cmd 256 750) (ht/EvStart) 400))
-         ;; R M3: slow MMIO (100ms/read) triggers monotonic WaitEvent expiry; burst-wait latches against status flap!
+         ;; Slow MMIO (100ms/read) hits the test-harness wall-clock deadline; burst-wait latches against status flap.
          (r-slow (run-tis-fn tpm/tpm-tis-step (tishw-with-mmio-cost-us (tishw-with-deny-loc hw0 t) 100000)
                              (tpm/tpm-tis-begin 0 cmd 256 750) (ht/EvStart) 200))
          (hw-flap (tishw-with-flap-after-zbc (tishw-with-zero-burst-on-rx hw0 1) t))
@@ -523,7 +524,7 @@
           (and (fx= (ht/dev-outcome-tag (ht/drvstep-out (at r-sep 1))) 0) (fx= (tishw-proto-errs (at r-sep 0)) 0)))
       (ck "tis-last-slice-readiness-succeeds"
           (and (fx= (ht/dev-outcome-tag (ht/drvstep-out (at r-last 1))) 0) (fx= (tishw-proto-errs (at r-last 0)) 0)))
-      (ck "tis-slow-mmio-hits-absolute-expiry"
+      (ck "tis-slow-mmio-hits-model-wall-clock-expiry"
           (and (fx= (ht/dev-outcome-tag (ht/drvstep-out (at r-slow 1))) 3)
                (equal (ht/dev-outcome-token (ht/drvstep-out (at r-slow 1))) "ERR_DEV_TIMEOUT")
                (fx< (tishw-clock-us (at r-slow 0)) 1600000)))
@@ -552,19 +553,25 @@
          (hw-p1 (at (run-tis-fn tpm/tpm-tis-step (tis-hw-make 8 p-rsp) (tpm/tpm-tis-begin 0 cmd 256 750) (ht/EvStart) 400) 0))
          (hw-short (at (run-tis-fn tpm/tpm-tis-step (tishw-with-next-rsp hw-p1 rsp-ok) (tpm/tpm-tis-begin 0 cmd 256 750) (ht/EvStart) 400) 0))
          (leak-bytes (tis-bus-response-retry hw-short 64 nil))
-         (rcfg (s1/make-tpmretirecfg (tpm/TPM-IF-TIS) 0 (res/None) (res/None) 0 0 repl-cmd 75 64 750))
+         (rcfg (s1/make-tpmretirecfg (tpm/TPM-IF-TIS) 0 (res/None) (res/None) 0 0 repl-cmd 75 64 750 1))
          (ret-r (run-tis-retire (tishw-with-next-rsp hw-p1 benign-rsp) (s1/tpm-retire-buffers rcfg) (ht/EvStart) 600))
          (hw-ret (at ret-r 0)) (ret-op (at ret-r 1)) (ret-step (at ret-r 2)) (ret-out (ht/drvstep-out ret-step))
          (retry-bytes (tis-bus-response-retry hw-ret 75 nil))
          (rcpt-tis (s1/tpmretireop-receipt ret-op))
-         ;; Negatives: infeasible 1-prop cmd for 75B, unsupported cap, cnt > qcnt, 0x42 body, non-benign cmd, rc!=0, short, timeout
-         (infeas-cfg (s1/make-tpmretirecfg (tpm/TPM-IF-TIS) 0 (res/None) (res/None) 0 0 cmd 75 64 750))
+         ;; Negatives: infeasible 1-prop, GetTestResult, count=509, PT_FIXED/PT_VAR group bounds, bad body/cmd, rc!=0, short, timeout
+         (infeas-cfg (s1/make-tpmretirecfg (tpm/TPM-IF-TIS) 0 (res/None) (res/None) 0 0 cmd 75 64 750 1))
          (infeas-out (ht/drvstep-out (cdr (s1/tpm-retire-step (s1/tpm-retire-buffers infeas-cfg) (ht/EvStart)))))
+         (gtr-cmd (mk-tpm-frame 32769 380 ""))
+         (gtr-cfg (s1/make-tpmretirecfg (tpm/TPM-IF-TIS) 0 (res/None) (res/None) 0 0 gtr-cmd 2000 64 750 1))
+         (gtr-out (ht/drvstep-out (cdr (s1/tpm-retire-step (s1/tpm-retire-buffers gtr-cfg) (ht/EvStart)))))
+         (c509-cmd (mk-getcap-props-cmd 256 509))
+         (c509-cfg (s1/make-tpmretirecfg (tpm/TPM-IF-TIS) 0 (res/None) (res/None) 0 0 c509-cmd 2000 64 750 1))
+         (c509-out (ht/drvstep-out (cdr (s1/tpm-retire-step (s1/tpm-retire-buffers c509-cfg) (ht/EvStart)))))
          (unsup-cap-cmd (mk-tpm-frame 32769 378 (bytes-concat (list (u32-be 9) (u32-be 0) (u32-be 10)))))
          (bad-body-r (run-tis-retire (tishw-with-next-rsp hw-p1 bad-body-rsp) (s1/tpm-retire-buffers rcfg) (ht/EvStart) 600))
          (bad-body-out (ht/drvstep-out (at bad-body-r 2)))
          (bad-cmd (mk-tpm-frame 32770 350 (rep-byte 0 12 nil)))
-         (bad-rcfg (s1/make-tpmretirecfg (tpm/TPM-IF-TIS) 0 (res/None) (res/None) 0 0 bad-cmd 75 64 750))
+         (bad-rcfg (s1/make-tpmretirecfg (tpm/TPM-IF-TIS) 0 (res/None) (res/None) 0 0 bad-cmd 75 64 750 1))
          (bad-cmd-out (ht/drvstep-out (cdr (s1/tpm-retire-step (s1/tpm-retire-buffers bad-rcfg) (ht/EvStart)))))
          (rc-err-out (ht/drvstep-out (at (run-tis-retire (tishw-with-next-rsp hw-p1 (mk-getcap-props-rsp 7 256)) (s1/tpm-retire-buffers rcfg) (ht/EvStart) 600) 2)))
          (short-ret (ht/drvstep-out (at (run-tis-retire (tishw-with-next-rsp hw-p1 rsp-ok) (s1/tpm-retire-buffers rcfg) (ht/EvStart) 600) 2)))
@@ -580,6 +587,13 @@
                                                   (fx= (s1/tpmretirereceipt-verified-bytes r) 75))) (_ nil))))
       (ck "tis-retire-infeasible-1prop-cmd-nosys"
           (and (fx= (ht/dev-outcome-tag infeas-out) 1) (equal (ht/dev-outcome-token infeas-out) "ERR_NOSYS")))
+      (ck "tis-retire-gettestresult-and-count509-rejected-for-2000b"
+          (and (fx= (tpm/tpm-tis-benign-max-rsp gtr-cmd) 0) (fx= (tpm/tpm-tis-benign-max-rsp c509-cmd) 0)
+               (fx= (ht/dev-outcome-tag gtr-out) 1) (equal (ht/dev-outcome-token gtr-out) "ERR_NOSYS")
+               (fx= (ht/dev-outcome-tag c509-out) 1) (equal (ht/dev-outcome-token c509-out) "ERR_NOSYS")
+               (fx= (tpm/tpm-tis-benign-max-rsp (mk-getcap-props-cmd 256 127)) 403)
+               (fx= (tpm/tpm-tis-benign-max-rsp (mk-getcap-props-cmd 302 10)) 35)
+               (fx= (tpm/tpm-tis-benign-max-rsp (mk-getcap-props-cmd 512 20)) 91)))
       (ck "tis-retire-unsupported-cap-and-excess-prop-count-rejected"
           (and (not (tpm/tpm-tis-benign-cmd-p unsup-cap-cmd))
                (not (tpm/tpm-tis-benign-rsp-ok-p cmd benign-rsp))
@@ -689,17 +703,17 @@
                                             512 (rep-byte 221 128 nil) 0)
                          768 (rep-byte 238 64 nil) 0)) 2))
          ;; Retire cmd + rsp + 64B firmware-reserved CRB extent at offset 768 (with delayed release ack!)
-         (rcfg (s1/make-tpmretirecfg (tpm/TPM-IF-CRB) 0 (res/Some ex) (res/Some bounds) 768 64 "" 0 0 750))
+         (rcfg (s1/make-tpmretirecfg (tpm/TPM-IF-CRB) 0 (res/Some ex) (res/Some bounds) 768 64 "" 0 0 750 1))
          (ret-r (run-crb-retire hw-dirty (s1/tpm-retire-buffers rcfg) (ht/EvStart) 800))
          (hw-clean (at ret-r 0)) (ret-op (at ret-r 1)) (ret-step (at ret-r 2)) (ret-out (ht/drvstep-out ret-step))
          (rcpt-crb (s1/tpmretireop-receipt ret-op))
          ;; Hardware size mismatch (256B vs 128B) -> ERR_DEV_FAULT, zero buffer writes
          (ret-prefix-r (run-crb-retire (crb-hw-make wb 128 256 512 256 rsp-ok) (s1/tpm-retire-buffers rcfg) (ht/EvStart) 400))
          (ret-prefix (ht/drvstep-out (at ret-prefix-r 2)))
-         ;; R M2 + R H3: same-size shifted cmd-addr OR shifted rsp-addr -> ERR_DEV_FAULT, zero buffer writes!
-         (cfg-scmd (s1/make-tpmretirecfg (tpm/TPM-IF-CRB) 0 (res/Some ex-scmd) (res/Some bounds) 0 0 "" 0 0 750))
+         ;; Same-size shifted cmd-addr OR shifted rsp-addr -> ERR_DEV_FAULT, zero buffer writes!
+         (cfg-scmd (s1/make-tpmretirecfg (tpm/TPM-IF-CRB) 0 (res/Some ex-scmd) (res/Some bounds) 0 0 "" 0 0 750 1))
          (ret-scmd (run-crb-retire hw-dirty (s1/tpm-retire-buffers cfg-scmd) (ht/EvStart) 400))
-         (cfg-srsp (s1/make-tpmretirecfg (tpm/TPM-IF-CRB) 0 (res/Some ex-srsp) (res/Some bounds) 0 0 "" 0 0 750))
+         (cfg-srsp (s1/make-tpmretirecfg (tpm/TPM-IF-CRB) 0 (res/Some ex-srsp) (res/Some bounds) 0 0 "" 0 0 750 1))
          (ret-srsp (run-crb-retire hw-dirty (s1/tpm-retire-buffers cfg-srsp) (ht/EvStart) 400))
          ;; R M6: CRB_CTRL_STS still idle or error after cmdReady -> ERR_DEV_FAULT, zero buffer writes!
          (ret-idle-r (run-crb-retire (crbhw-with-idle-after-ready hw-dirty t) (s1/tpm-retire-buffers rcfg) (ht/EvStart) 400))
@@ -914,7 +928,7 @@
 (def- mint-real-crb-receipt () -> (vec any)
   (let* ((wb 4275044352) (bounds (tpm/make-crbboardbounds wb 4096 (fx+ wb 128) (fx+ wb 384) (fx+ wb 512) (fx+ wb 768)))
          (ex (match (tpm/tpm-crb-pin-extents bounds (fx+ wb 128) 0 128 (fx+ wb 512) 0 128) ((res/Ok x) x) (_ (error "pin"))))
-         (rcfg (s1/make-tpmretirecfg (tpm/TPM-IF-CRB) 0 (res/Some ex) (res/Some bounds) 0 0 "" 0 0 750))
+         (rcfg (s1/make-tpmretirecfg (tpm/TPM-IF-CRB) 0 (res/Some ex) (res/Some bounds) 0 0 "" 0 0 750 1))
          (op0 (s1/tpm-retire-buffers rcfg))
          (rr (run-crb-retire (crb-hw-make wb 128 128 512 128 "") op0 (ht/EvStart) 800))
          (op-done (at rr 1))
@@ -930,32 +944,44 @@
          (real-r (mint-real-crb-receipt)) (rcfg (at real-r 0)) (op0 (at real-r 1))
          (op-done (at real-r 2)) (rcpt-ok (at real-r 3)) (wb (at real-r 4)) (bounds (at real-r 5))
          (rcpt-no (s1/tpm-retire-receipt-no-tpm))
-         ;; R M1 + R H2: op0 has None receipt before completion; double-step refused; same-size shifted cfg refused!
+         ;; Opaque op0 has None receipt before completion; double-step refused; shifted/fw/stale-epoch/weak cfg refused!
          (ex-shift (match (tpm/tpm-crb-pin-extents bounds (fx+ wb 256) 0 128 (fx+ wb 512) 0 128) ((res/Ok x) x) (_ (error "pin"))))
-         (cfg-shift (s1/make-tpmretirecfg (tpm/TPM-IF-CRB) 0 (res/Some ex-shift) (res/Some bounds) 0 0 "" 0 0 750))
-         (cfg-fw (s1/make-tpmretirecfg (tpm/TPM-IF-CRB) 0 (s1/tpmretirecfg-crb-extents rcfg) (res/Some bounds) 768 64 "" 0 0 750))
+         (cfg-shift (s1/make-tpmretirecfg (tpm/TPM-IF-CRB) 0 (res/Some ex-shift) (res/Some bounds) 0 0 "" 0 0 750 1))
+         (cfg-fw (s1/make-tpmretirecfg (tpm/TPM-IF-CRB) 0 (s1/tpmretirecfg-crb-extents rcfg) (res/Some bounds) 768 64 "" 0 0 750 1))
+         (cfg-ep2 (s1/make-tpmretirecfg (tpm/TPM-IF-CRB) 0 (s1/tpmretirecfg-crb-extents rcfg) (res/Some bounds) 0 0 "" 0 0 750 2))
+         (cfg-neg-ep (s1/make-tpmretirecfg (tpm/TPM-IF-CRB) 0 (s1/tpmretirecfg-crb-extents rcfg) (res/Some bounds) 0 0 "" 0 0 750 -1))
+         (neg-ep-out (ht/drvstep-out (cdr (s1/tpm-retire-step (s1/tpm-retire-buffers cfg-neg-ep) (ht/EvStart)))))
+         ;; Mint genuine weak TIS receipt (smax=10, rmin=27, 1-prop) vs board-qualified 64B TIS config (rmin=75, 10-prop)
+         (weak-tis-cfg (s1/make-tpmretirecfg (tpm/TPM-IF-TIS) 0 (res/None) (res/None) 0 0 (tpm/tpm-cmd-get-startup-clear) 27 10 750 1))
+         (board-tis-cfg (s1/make-tpmretirecfg (tpm/TPM-IF-TIS) 0 (res/None) (res/None) 0 0 (mk-getcap-props-cmd 256 10) 75 64 750 1))
+         (weak-tis-rr (run-tis-retire (tis-hw-make 8 ph0) (s1/tpm-retire-buffers weak-tis-cfg) (ht/EvStart) 600))
+         (rcpt-weak-tis (match (s1/tpmretireop-receipt (at weak-tis-rr 1)) ((res/Some r) r) (_ rcpt-no)))
          (re-step (cdr (s1/tpm-retire-step op-done (ht/EvStart))))
+         (req-crb (res/Some rcfg))
          ;; Full 64 KiB page map covering [0, 65536) with 0xAA in writable/ram and 0x55 in allowlist
          (pg0 (put (mk-pages-range 0 65536 170 (map)) 16384 (rep-byte 85 4096 nil)))
          (p-nv (mk-plan (lf/LEAF-ARCH-X64) nil nil)) (p-vn (mk-plan (lf/LEAF-ARCH-X64) t nil))
          (p-vr (mk-plan (lf/LEAF-ARCH-X64) t t)) (p-a64 (mk-plan (lf/LEAF-ARCH-A64) nil nil))
-         (r-nv (s1/stage1-scrub-and-enter p-nv b-all ph0 t rcpt-ok pg0))
-         (r-vn (s1/stage1-scrub-and-enter p-vn b-all ph0 t rcpt-ok pg0))
-         (r-vr (s1/stage1-scrub-and-enter p-vr b-all ph0 t rcpt-ok pg0))
-         (r-a64 (s1/stage1-scrub-and-enter p-a64 b-all ph0 t rcpt-ok pg0))
-         (bad-unlocked (s1/stage1-scrub-and-enter p-nv b0 ph0 t rcpt-ok pg0))
-         (bad-ph1 (s1/stage1-scrub-and-enter p-nv b-all ph1 t rcpt-ok pg0))
-         (bad-unretired (s1/stage1-scrub-and-enter p-nv b-all ph0 t rcpt-no pg0))
-         (bad-dma (s1/stage1-scrub-and-enter (s1/stage1plan-with-dma-quiesced p-nv nil) b-all ph0 t rcpt-ok pg0))
-         (bad-empty-wr (s1/stage1-scrub-and-enter (s1/stage1plan-with-writable-ranges p-nv nil) b-all ph0 t rcpt-ok pg0))
-         (bad-unaligned (s1/stage1-scrub-and-enter (s1/stage1plan-with-allowlist p-nv (list (s1/make-memrange 16384 20000))) b-all ph0 t rcpt-ok pg0))
+         (r-nv (s1/stage1-scrub-and-enter p-nv b-all ph0 t req-crb rcpt-ok pg0))
+         (r-vn (s1/stage1-scrub-and-enter p-vn b-all ph0 t req-crb rcpt-ok pg0))
+         (r-vr (s1/stage1-scrub-and-enter p-vr b-all ph0 t req-crb rcpt-ok pg0))
+         (r-a64 (s1/stage1-scrub-and-enter p-a64 b-all ph0 t req-crb rcpt-ok pg0))
+         (bad-unlocked (s1/stage1-scrub-and-enter p-nv b0 ph0 t req-crb rcpt-ok pg0))
+         (bad-ph1 (s1/stage1-scrub-and-enter p-nv b-all ph1 t req-crb rcpt-ok pg0))
+         (bad-unretired (s1/stage1-scrub-and-enter p-nv b-all ph0 t req-crb rcpt-no pg0))
+         (bad-no-cfg (s1/stage1-scrub-and-enter p-nv b-all ph0 t (res/None) rcpt-ok pg0))
+         (bad-weak-tis (s1/stage1-scrub-and-enter p-nv b-all ph0 t (res/Some board-tis-cfg) rcpt-weak-tis pg0))
+         (bad-stale-ep (s1/stage1-scrub-and-enter p-nv b-all ph0 t (res/Some cfg-ep2) rcpt-ok pg0))
+         (bad-dma (s1/stage1-scrub-and-enter (s1/stage1plan-with-dma-quiesced p-nv nil) b-all ph0 t req-crb rcpt-ok pg0))
+         (bad-empty-wr (s1/stage1-scrub-and-enter (s1/stage1plan-with-writable-ranges p-nv nil) b-all ph0 t req-crb rcpt-ok pg0))
+         (bad-unaligned (s1/stage1-scrub-and-enter (s1/stage1plan-with-allowlist p-nv (list (s1/make-memrange 16384 20000))) b-all ph0 t req-crb rcpt-ok pg0))
          ;; Page-map validation negatives: empty map, missing writable page, misaligned key, oversized straddling entry
-         (bad-empty-pg (s1/stage1-scrub-and-enter p-nv b-all ph0 t rcpt-ok (map)))
-         (bad-partial-pg (s1/stage1-scrub-and-enter p-nv b-all ph0 t rcpt-ok (del pg0 8192)))
-         (bad-misalign-pg (s1/stage1-scrub-and-enter p-nv b-all ph0 t rcpt-ok (put pg0 4097 (rep-byte 1 4096 nil))))
-         (bad-straddle-pg (s1/stage1-scrub-and-enter p-nv b-all ph0 t rcpt-ok (put pg0 12288 (rep-byte 1 8192 nil))))
+         (bad-empty-pg (s1/stage1-scrub-and-enter p-nv b-all ph0 t req-crb rcpt-ok (map)))
+         (bad-partial-pg (s1/stage1-scrub-and-enter p-nv b-all ph0 t req-crb rcpt-ok (del pg0 8192)))
+         (bad-misalign-pg (s1/stage1-scrub-and-enter p-nv b-all ph0 t req-crb rcpt-ok (put pg0 4097 (rep-byte 1 4096 nil))))
+         (bad-straddle-pg (s1/stage1-scrub-and-enter p-nv b-all ph0 t req-crb rcpt-ok (put pg0 12288 (rep-byte 1 8192 nil))))
          (ov-al (list (s1/make-memrange 32768 40960) (s1/make-memrange 16384 24576) (s1/make-memrange 20480 32768)))
-         (r-ov-al (s1/stage1-scrub-and-enter (s1/stage1plan-with-allowlist p-nv ov-al) b-all ph0 t rcpt-ok pg0)))
+         (r-ov-al (s1/stage1-scrub-and-enter (s1/stage1plan-with-allowlist p-nv ov-al) b-all ph0 t req-crb rcpt-ok pg0)))
     (list
       (ck "stage1-lockless-uds-does-not-block-handoff" (match (s1/stage1-verify-locks b-no-ul ph0 t) ((res/Ok _) t) (_ nil)))
       (ck "stage1-seed-boundary-am13"
@@ -982,7 +1008,14 @@
       (ck "stage1-a64-reg-clear-mask-sve-sme" (match r-a64 ((res/Ok x) (fx= (s1/scrubresult-reg-clear-mask x) 27)) (_ nil)))
       (ck "stage1-unlocked-bank-refused-directly" (match bad-unlocked ((res/Err _) t) (_ nil)))
       (ck "stage1-phenable-1-refused-directly" (match bad-ph1 ((res/Err _) t) (_ nil)))
-      (ck "stage1-unretired-receipt-refused" (match bad-unretired ((res/Err _) t) (_ nil)))
+      (ck "stage1-unretired-receipt-refused" (match bad-unretired ((res/Err c) (equal c "ERR_STATE")) (_ nil)))
+      (ck "stage1-weak-27b-tis-receipt-refused-for-64b-board-cfg"
+          (and (s1/tpmretirereceipt-retired rcpt-weak-tis)
+               (match bad-weak-tis ((res/Err c) (equal c "ERR_STATE")) (_ nil))))
+      (ck "stage1-stale-epoch-and-missing-cfg-refused"
+          (and (match bad-stale-ep ((res/Err c) (equal c "ERR_STATE")) (_ nil))
+               (match bad-no-cfg ((res/Err c) (equal c "ERR_STATE")) (_ nil))
+               (fx= (ht/dev-outcome-tag neg-ep-out) 1) (equal (ht/dev-outcome-token neg-ep-out) "ERR_ARG")))
       (ck "stage1-unquiesced-dma-refused" (match bad-dma ((res/Err _) t) (_ nil)))
       (ck "stage1-empty-writable-refused" (match bad-empty-wr ((res/Err _) t) (_ nil)))
       (ck "stage1-unaligned-allowlist-refused" (match bad-unaligned ((res/Err _) t) (_ nil)))
@@ -1032,6 +1065,9 @@
          (cfg-bad-dom (rot/make-tpmdrvcfg 10 1 1 40 1 (tpm/TPM-IF-CRB) 0 (res/Some ex) (res/Some bounds) "" 0 0))
          (cfg-tis-bad (rot/make-tpmdrvcfg 10 1 1 (rot/DOM-TPM-DRV) 1 (tpm/TPM-IF-TIS) 0 (res/None) (res/None) (mk-tpm-frame 32770 350 "") 96 64))
          (cfg-tis-infeas (rot/make-tpmdrvcfg 10 1 1 (rot/DOM-TPM-DRV) 1 (tpm/TPM-IF-TIS) 0 (res/None) (res/None) cmd 96 64))
+         (cfg-tis-gtr (rot/make-tpmdrvcfg 10 1 1 (rot/DOM-TPM-DRV) 1 (tpm/TPM-IF-TIS) 0 (res/None) (res/None) (mk-tpm-frame 32769 380 "") 2000 64))
+         (cfg-tis-c509 (rot/make-tpmdrvcfg 10 1 1 (rot/DOM-TPM-DRV) 1 (tpm/TPM-IF-TIS) 0 (res/None) (res/None) (mk-getcap-props-cmd 256 509) 2000 64))
+         (cfg-tis-c127 (rot/make-tpmdrvcfg 10 1 1 (rot/DOM-TPM-DRV) 1 (tpm/TPM-IF-TIS) 0 (res/None) (res/None) (mk-getcap-props-cmd 256 127) 2000 64))
          (cfg-tis-ok (rot/make-tpmdrvcfg 10 1 1 (rot/DOM-TPM-DRV) 1 (tpm/TPM-IF-TIS) 0 (res/None) (res/None) repl-cmd 96 64))
          (uninst-sess (rot/rot-tpm-open-session reg0 cfg-crb))
          (ins-ok (rot/rot-tpm-install reg0 cfg-crb wb 4096 3))
@@ -1049,6 +1085,9 @@
          (sess-ro (rot/rot-tpm-open-session reg-ro cfg-crb))
          (ins-tis-bad (rot/rot-tpm-install reg0 cfg-tis-bad wb 4096 3))
          (ins-tis-infeas (rot/rot-tpm-install reg0 cfg-tis-infeas wb 4096 3))
+         (qual-tis-gtr (rot/rot-tpm-qual-ok-p cfg-tis-gtr wb 4096))
+         (qual-tis-c509 (rot/rot-tpm-qual-ok-p cfg-tis-c509 wb 4096))
+         (qual-tis-c127 (rot/rot-tpm-qual-ok-p cfg-tis-c127 wb 4096))
          (ins-tis-ok (rot/rot-tpm-install reg0 cfg-tis-ok wb 4096 3))
          ;; Install both MMIO windows 0 and 1, open two sessions, verify foreign TpmOp AND ticket swap rejected!
          (reg1a (hc/halres-reg (hc/hal-install-finish (hc/halres-reg ins-ok) 1 nil 1 0)))
@@ -1086,6 +1125,10 @@
       (ck "rot-tpm-refuse-non-benign-and-infeasible-1prop-tis"
           (and (not (hc/halres-ok ins-tis-bad)) (equal (hc/halres-code ins-tis-bad) "ERR_NOSYS")
                (not (hc/halres-ok ins-tis-infeas)) (equal (hc/halres-code ins-tis-infeas) "ERR_NOSYS")))
+      (ck "rot-tpm-qual-refuses-gettestresult-count509-and-count127-for-2000b"
+          (and (match qual-tis-gtr ((res/Err c) (equal c "ERR_NOSYS")) (_ nil))
+               (match qual-tis-c509 ((res/Err c) (equal c "ERR_NOSYS")) (_ nil))
+               (match qual-tis-c127 ((res/Err c) (equal c "ERR_NOSYS")) (_ nil))))
       (ck "rot-tpm-admit-qualified-10prop-tis" (hc/halres-ok ins-tis-ok))
       (ck "rot-tpm-foreign-op-refused-zero-ops"
           (and (ht/drvstep-done for-step) (null (ht/drvstep-ops for-step))
@@ -1122,7 +1165,7 @@
            (vend (fx= (fxand s1 1) 1)) (rst12 (fx= (fxand s2 1) 1))
            (b-lk (car (otp/otp-program-lock b0 0)))
            (rcpt (s1/tpm-retire-receipt-no-tpm))
-           (sr (s1/stage1-scrub-and-enter (mk-plan (lf/LEAF-ARCH-X64) vend rst12) b-lk "" nil rcpt pg))
+           (sr (s1/stage1-scrub-and-enter (mk-plan (lf/LEAF-ARCH-X64) vend rst12) b-lk "" nil (res/None) rcpt pg))
            (s1-ok (match sr ((res/Ok x) (eq (s1/scrubresult-scrub-conv-ram x) (or (not vend) rst12))) (_ nil))))
       (and otp-ok sl-ok tis-ok s1-ok (fuzz-loop s4 (fx+ i 1) n pg)))))
 

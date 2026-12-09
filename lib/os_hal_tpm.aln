@@ -243,8 +243,8 @@
           (res/Err "ERR_CORRUPT")
           (res/Ok (vec hk psz rc))))))
 
-  ;; True iff cmd is an approved non-session benign TPM 2.0 command (GetCapability(TPM_PROPERTIES),
-  ;; GetTestResult, or TestParms) with valid capability selector and positive bounded property count.
+  ;; True iff cmd is an approved non-session benign TPM 2.0 command (GetCapability(TPM_PROPERTIES)
+  ;; with valid capability selector and count in [1, 127] MAX_TPM_PROPERTIES, or TestParms).
   (def tpm-tis-benign-cmd-p ((cmd str)) -> bool
     (match (tpm-rsp-parse-hdr cmd)
       ((res/Err _) nil)
@@ -253,19 +253,23 @@
             (fx= (at h 1) (len cmd))
             (or (and (fx= (at h 2) (TPM-CC-GET-CAPABILITY)) (fx= (len cmd) 22)
                      (fx= (rd-u32-be cmd 10) (TPM-CAP-TPM-PROPERTIES))
-                     (fx>= (rd-u32-be cmd 18) 1) (fx<= (rd-u32-be cmd 18) 509))
-                (and (fx= (at h 2) 380) (fx= (len cmd) 10))
+                     (fx>= (rd-u32-be cmd 18) 1) (fx<= (rd-u32-be cmd 18) 127))
                 (and (fx= (at h 2) 394) (fx>= (len cmd) 12)))))))
 
-  ;; Maximum conforming response byte length producible by benign command cmd (0 if not benign).
+  ;; Maximum conforming response byte length producible by benign command cmd under TCG TPM 2.0
+  ;; bounds (0 if not benign): GetCapability(TPM_PROPERTIES) is bounded by MAX_TPM_PROPERTIES (127)
+  ;; and remaining slots in PT_FIXED (0x100..0x12F, 48) or PT_VAR (0x200..0x208, 9).
   (def tpm-tis-benign-max-rsp ((cmd str)) -> i64
     (if (not (tpm-tis-benign-cmd-p cmd)) 0
       (let ((cc (rd-u32-be cmd 6)))
         (cond
           ((fx= cc (TPM-CC-GET-CAPABILITY))
-           (let ((m (fx+ 19 (fx* (rd-u32-be cmd 18) 8))))
-             (if (fx> m (TPM-MAX-BUF-BYTES)) (TPM-MAX-BUF-BYTES) m)))
-          ((fx= cc 380) (TPM-MAX-BUF-BYTES))
+           (let* ((prop (rd-u32-be cmd 14)) (cnt (rd-u32-be cmd 18))
+                  (avail (cond ((and (fx>= prop 256) (fx<= prop 303)) (fx- 304 prop))
+                               ((and (fx>= prop 512) (fx<= prop 520)) (fx- 521 prop))
+                               (t 0)))
+                  (eff (if (fx< cnt avail) cnt avail)))
+             (if (fx<= eff 0) 0 (fx+ 19 (fx* eff 8)))))
           ((fx= cc 394) (TPM-HDR-BYTES))
           (t 0)))))
 
@@ -282,10 +286,6 @@
                       (let ((more (byte rsp 10)) (rcap (rd-u32-be rsp 11)) (cnt (rd-u32-be rsp 15)))
                         (and (or (fx= more 0) (fx= more 1)) (fx= rcap qcap)
                              (fx>= cnt 1) (fx<= cnt qcnt) (fx= rlen (fx+ 19 (fx* cnt 8)))))))
-                ((fx= cc 380)
-                 (and (fx>= rlen 16)
-                      (let ((dsz (rd-u16-be rsp 10)))
-                        (and (fx= rlen (fx+ 16 dsz)) (fx= (rd-u32-be rsp (fx+ 12 dsz)) 0)))))
                 ((fx= cc 394) (fx= rlen 10))
                 (t nil)))))))
 
