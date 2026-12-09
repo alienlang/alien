@@ -47,7 +47,7 @@
   (def DMA-KIND-PL080 () -> i64 1)
   ;; Maximum DMA transfer length in bytes (16 MiB).
   (def DMA-MAX-XFER () -> i64 16777216)
-  ;; Maximum poll iterations per completion or halt-drain wait.
+  ;; Maximum poll iterations per completion or disable/inactive wait.
   (def DMA-POLL-MAX () -> i64 4096)
   ;; Number of PL080 hardware channels (0..7).
   (def PL080-MAX-CH () -> i64 8)
@@ -55,7 +55,7 @@
   (def PL080-MAX-CHUNK-XFERS () -> i64 4095)
   ;; Diagnostic 0: channel retirement unproven; caller must keep bounce buffer pinned/quarantined.
   (def DMA-DIAG-QUARANTINED () -> i64 0)
-  ;; Diagnostic 1: channel halted, Active=0 confirmed, disabled, cleared and post-synced; buffer retired.
+  ;; Diagnostic 1: channel disabled (E=0), Active=0 confirmed, IRQs cleared and post-synced; buffer retired.
   (def DMA-DIAG-RETIRED () -> i64 1)
   ;; Upper bound on 52-bit CPU physical addresses (2^52 - 1).
   (def- MAX-PHYS () -> i64 4503599627370495)
