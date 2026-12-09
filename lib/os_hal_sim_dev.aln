@@ -31,12 +31,13 @@
     simnvmectrl-neg-sqs simnvmectrl-neg-cqs simnvmectrl-sim-cqs simnvmectrl-sim-sqs
     simnvmectrl-id-ctrl simnvmectrl-id-ns simnvmectrl-lba-size simnvmectrl-num-lbas simnvmectrl-has-vwc
     simnvmectrl-durable simnvmectrl-volatile simnvmectrl-dma-lo simnvmectrl-dma-hi simnvmectrl-dma-mem
-    simnvmectrl-mapped-frames simnvmectrl-freed-frames simnvmectrl-delayed simnvmectrl-inject-cfs
-    simnvmectrl-inject-timeout simnvmectrl-inject-bad-readback simnvmectrl-inject-lost-cid
+    simnvmectrl-dma-locks simnvmectrl-mapped-frames simnvmectrl-freed-frames simnvmectrl-delayed
+    simnvmectrl-inject-cfs simnvmectrl-inject-timeout simnvmectrl-inject-bad-readback simnvmectrl-inject-lost-cid
     simnvmectrl-inject-unmatched simnvmectrl-read-count simnvmectrl-write-count simnvmectrl-flush-count
     simnvmectrl-admin-count
     sim-nvme-ctrl-v14 sim-nvme-ctrl-v14-lbas sim-nvme-ctrl-v20 sim-nvme-ctrl-bad-rev sim-nvme-ctrl-single-lba
-    sim-nvme-ctrl-boundary sim-nvme-ctrl-reserved-nabo sim-nvme-reset-counters sim-nvme-write-dma
+    sim-nvme-ctrl-boundary sim-nvme-ctrl-reserved-nabo sim-nvme-reset-counters
+    sim-nvme-buf-digest sim-nvme-pin-dma sim-nvme-unpin-dma sim-nvme-dma-pinned-p sim-nvme-write-dma
     sim-nvme-with-cfs sim-nvme-with-timeout sim-nvme-with-bad-readback sim-nvme-with-lost-cid
     sim-nvme-with-unmatched sim-nvme-with-cap
     ;; 2. NVMe BusOp/transducer runner, SQE execution, power-cut & delayed DMA
@@ -176,7 +177,8 @@
     (neg-sqs i64) (neg-cqs i64) (sim-cqs (map i64 i64)) (sim-sqs (map i64 i64))
     (id-ctrl str) (id-ns str) (lba-size i64) (num-lbas i64) (has-vwc bool)
     (durable (map i64 str)) (volatile (list SimNvmeVolatile))
-    (dma-lo i64) (dma-hi i64) (dma-mem (map i64 str)) (mapped-frames (map i64 i64)) (freed-frames (list i64))
+    (dma-lo i64) (dma-hi i64) (dma-mem (map i64 str)) (dma-locks (map i64 i64))
+    (mapped-frames (map i64 i64)) (freed-frames (list i64))
     (delayed (list SimNvmeDelayed))
     (inject-cfs bool) (inject-timeout bool) (inject-bad-readback bool)
     (inject-lost-cid i64) (inject-unmatched bool)
@@ -194,7 +196,7 @@
       (default-cap-lo) (default-cap-hi) ver 0 0 0 0 0 0 0 0 0 4 0 0 (map) (map)
       (sim-nvme-make-id-ctrl mdts awupf vwc)
       (sim-nvme-make-id-ns num-lbas lba-size meta-size nsfeat nawupf nabo nabspf)
-      lba-size num-lbas (fx= vwc 1) (map) nil 65536 4194304 (map) (map) nil nil
+      lba-size num-lbas (fx= vwc 1) (map) nil 65536 4194304 (map) (map) (map) nil nil
       nil nil nil -1 nil 0 0 0 0))
 
   ;; Preset: NVMe 1.4, 512B LBA, configurable num-lbas, MDTS=4, AWUPF=7 (8-LBA atomic), VWC=1.
@@ -236,8 +238,8 @@
       (simnvmectrl-neg-sqs c) (simnvmectrl-neg-cqs c) (simnvmectrl-sim-cqs c) (simnvmectrl-sim-sqs c)
       (simnvmectrl-id-ctrl c) (simnvmectrl-id-ns c) (simnvmectrl-lba-size c)
       (simnvmectrl-num-lbas c) (simnvmectrl-has-vwc c) (simnvmectrl-durable c) (simnvmectrl-volatile c)
-      (simnvmectrl-dma-lo c) (simnvmectrl-dma-hi c) (simnvmectrl-dma-mem c) (simnvmectrl-mapped-frames c)
-      (simnvmectrl-freed-frames c) (simnvmectrl-delayed c)
+      (simnvmectrl-dma-lo c) (simnvmectrl-dma-hi c) (simnvmectrl-dma-mem c) (simnvmectrl-dma-locks c)
+      (simnvmectrl-mapped-frames c) (simnvmectrl-freed-frames c) (simnvmectrl-delayed c)
       cfs tmo bad-rb lost-cid unmatched
       (simnvmectrl-read-count c) (simnvmectrl-write-count c) (simnvmectrl-flush-count c) (simnvmectrl-admin-count c)))
 
@@ -318,7 +320,8 @@
         (simnvmectrl-id-ctrl c) (simnvmectrl-id-ns c)
         (simnvmectrl-lba-size c) (simnvmectrl-num-lbas c) (simnvmectrl-has-vwc c)
         (simnvmectrl-durable c) (simnvmectrl-volatile c) (simnvmectrl-dma-lo c) (simnvmectrl-dma-hi c)
-        (simnvmectrl-dma-mem c) (simnvmectrl-mapped-frames c) (simnvmectrl-freed-frames c) (simnvmectrl-delayed c)
+        (simnvmectrl-dma-mem c) (simnvmectrl-dma-locks c) (simnvmectrl-mapped-frames c)
+        (simnvmectrl-freed-frames c) (simnvmectrl-delayed c)
         (simnvmectrl-inject-cfs c) (simnvmectrl-inject-timeout c) (simnvmectrl-inject-bad-readback c)
         (simnvmectrl-inject-lost-cid c) (simnvmectrl-inject-unmatched c)
         (simnvmectrl-read-count c) (simnvmectrl-write-count c) (simnvmectrl-flush-count c) new-adm)))
@@ -483,8 +486,8 @@
       (simnvmectrl-sim-cqs c) (simnvmectrl-sim-sqs c)
       (simnvmectrl-id-ctrl c) (simnvmectrl-id-ns c) (simnvmectrl-lba-size c)
       (simnvmectrl-num-lbas c) (simnvmectrl-has-vwc c)
-      dur vol (simnvmectrl-dma-lo c) (simnvmectrl-dma-hi c) (simnvmectrl-dma-mem c) (simnvmectrl-mapped-frames c)
-      (simnvmectrl-freed-frames c) (simnvmectrl-delayed c)
+      dur vol (simnvmectrl-dma-lo c) (simnvmectrl-dma-hi c) (simnvmectrl-dma-mem c) (simnvmectrl-dma-locks c)
+      (simnvmectrl-mapped-frames c) (simnvmectrl-freed-frames c) (simnvmectrl-delayed c)
       (simnvmectrl-inject-cfs c) (simnvmectrl-inject-timeout c) (simnvmectrl-inject-bad-readback c)
       (simnvmectrl-inject-lost-cid c) (simnvmectrl-inject-unmatched c)
       rc wc fc (simnvmectrl-admin-count c)))
@@ -504,7 +507,8 @@
       (simnvmectrl-id-ctrl c) (simnvmectrl-id-ns c) (simnvmectrl-lba-size c)
       (simnvmectrl-num-lbas c) (simnvmectrl-has-vwc c)
       (simnvmectrl-durable c) (simnvmectrl-volatile c) (simnvmectrl-dma-lo c) (simnvmectrl-dma-hi c)
-      (simnvmectrl-dma-mem c) (simnvmectrl-mapped-frames c) (simnvmectrl-freed-frames c) (simnvmectrl-delayed c)
+      (simnvmectrl-dma-mem c) (simnvmectrl-dma-locks c) (simnvmectrl-mapped-frames c)
+      (simnvmectrl-freed-frames c) (simnvmectrl-delayed c)
       (simnvmectrl-inject-cfs c) (simnvmectrl-inject-timeout c) (simnvmectrl-inject-bad-readback c)
       (simnvmectrl-inject-lost-cid c) (simnvmectrl-inject-unmatched c)
       (simnvmectrl-read-count c) (simnvmectrl-write-count c) (simnvmectrl-flush-count c)
@@ -621,19 +625,22 @@
                         (c2 (sim-nvme-write-dma c1 prp1 rdata)))
                    (make-simnvmeiores c2 (not lost) (if lost "ERR_DEV_TIMEOUT" "") cqe rdata lost)))))
            ((fx= op 1)
-            (let ((dmem (simnvmectrl-dma-mem c)))
+            (let ((dmem (simnvmectrl-dma-mem c)) (locks (simnvmectrl-dma-locks c)))
               (cond
                 ((not (sim-mdts-ok-p c byte-len)) (make-simnvmeiores c nil "ERR_LIMIT" "" "" nil))
                 ((or (fx< slba 0) (not (sim-prp-ok-p c prp1 prp2 prp-list byte-len))
                      (fx> (fx+ slba count) (simnvmectrl-num-lbas c))
                      (not (has dmem prp1)) (not (fx= (len (get dmem prp1)) byte-len)))
                  (make-simnvmeiores c nil "ERR_ARG" "" "" nil))
+                ((and (has locks prp1) (not (fx= (get locks prp1) (sim-nvme-buf-digest (get dmem prp1)))))
+                 (make-simnvmeiores c nil "ERR_CORRUPT" "" "" nil))
                 (t (let* ((wdata (get dmem prp1))
                           (to-dur (or fua (not (simnvmectrl-has-vwc c))))
                           (upd (write-lbas-cmd (simnvmectrl-durable c) (simnvmectrl-volatile c)
                                  slba count lba-sz wdata to-dur))
-                          (c2 (ctrl-with-io c (car upd) (cdr upd) (simnvmectrl-read-count c)
-                                (fx+ (simnvmectrl-write-count c) 1) (simnvmectrl-flush-count c))))
+                          (c1 (ctrl-with-io c (car upd) (cdr upd) (simnvmectrl-read-count c)
+                                (fx+ (simnvmectrl-write-count c) 1) (simnvmectrl-flush-count c)))
+                          (c2 (if lost c1 (sim-nvme-unpin-dma c1 prp1))))
                      (make-simnvmeiores c2 (not lost) (if lost "ERR_DEV_TIMEOUT" "") cqe "" lost))))))
            (t (make-simnvmeiores c nil "ERR_ARG" "" "" nil)))))))
 
@@ -653,14 +660,22 @@
         (simnvmectrl-cap-lo c) (simnvmectrl-cap-hi c) (simnvmectrl-ver c) 0 0
         0 0 0 0 0 (simnvmectrl-dstrd c) 0 (simnvmectrl-io-queues c) 0 0 (map) (map)
         (simnvmectrl-id-ctrl c) (simnvmectrl-id-ns c) (simnvmectrl-lba-size c) (simnvmectrl-num-lbas c)
-        (simnvmectrl-has-vwc c) dur2 nil (simnvmectrl-dma-lo c) (simnvmectrl-dma-hi c) (map)
+        (simnvmectrl-has-vwc c) dur2 nil (simnvmectrl-dma-lo c) (simnvmectrl-dma-hi c) (map) (map)
         (simnvmectrl-mapped-frames c) (simnvmectrl-freed-frames c) (simnvmectrl-delayed c)
         nil nil nil -1 nil (simnvmectrl-read-count c) (simnvmectrl-write-count c)
         (simnvmectrl-flush-count c) 0)))
 
-  ;; Rebuild ctrl with updated DMA memory, frame maps and delayed DMA list.
-  (def- ctrl-with-dma-all ((c SimNvmeCtrl) (dmem (map i64 str)) (m (map i64 i64)) (fr (list i64))
-                          (dl (list SimNvmeDelayed))) -> SimNvmeCtrl
+  ;; Deterministic 48-bit observed-byte digest over s for DMA buffer integrity verification.
+  (def- digest-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (digest-loop s (fx+ i 1) n (fxand (fx* (fxxor acc (byte s i)) 1099511628211) 281474976710655))))
+
+  ;; Compute deterministic 48-bit digest of DMA buffer bytes s.
+  (def sim-nvme-buf-digest ((s str)) -> i64 (digest-loop s 0 (len s) 146959810393466))
+
+  ;; Rebuild ctrl with updated DMA memory, pin locks, frame maps and delayed DMA list.
+  (def- ctrl-with-dma-all ((c SimNvmeCtrl) (dmem (map i64 str)) (locks (map i64 i64))
+                          (m (map i64 i64)) (fr (list i64)) (dl (list SimNvmeDelayed))) -> SimNvmeCtrl
     (make-simnvmectrl
       (simnvmectrl-cap-lo c) (simnvmectrl-cap-hi c) (simnvmectrl-ver c) (simnvmectrl-cc c)
       (simnvmectrl-csts c) (simnvmectrl-aqa c) (simnvmectrl-asq-lo c) (simnvmectrl-asq-hi c)
@@ -670,19 +685,35 @@
       (simnvmectrl-id-ctrl c) (simnvmectrl-id-ns c) (simnvmectrl-lba-size c)
       (simnvmectrl-num-lbas c) (simnvmectrl-has-vwc c)
       (simnvmectrl-durable c) (simnvmectrl-volatile c) (simnvmectrl-dma-lo c) (simnvmectrl-dma-hi c)
-      dmem m fr dl (simnvmectrl-inject-cfs c) (simnvmectrl-inject-timeout c) (simnvmectrl-inject-bad-readback c)
-      (simnvmectrl-inject-lost-cid c) (simnvmectrl-inject-unmatched c)
+      dmem locks m fr dl (simnvmectrl-inject-cfs c) (simnvmectrl-inject-timeout c)
+      (simnvmectrl-inject-bad-readback c) (simnvmectrl-inject-lost-cid c) (simnvmectrl-inject-unmatched c)
       (simnvmectrl-read-count c) (simnvmectrl-write-count c) (simnvmectrl-flush-count c)
       (simnvmectrl-admin-count c)))
 
-  ;; Rebuild ctrl with updated DMA frame maps and delayed DMA list (preserving dma-mem).
+  ;; Rebuild ctrl with updated DMA frame maps and delayed DMA list (preserving dma-mem & dma-locks).
   (def- ctrl-with-dma ((c SimNvmeCtrl) (m (map i64 i64)) (fr (list i64)) (dl (list SimNvmeDelayed))) -> SimNvmeCtrl
-    (ctrl-with-dma-all c (simnvmectrl-dma-mem c) m fr dl))
+    (ctrl-with-dma-all c (simnvmectrl-dma-mem c) (simnvmectrl-dma-locks c) m fr dl))
 
-  ;; Stage bytes in simulated DMA memory at IOVA iova (consumed directly by WRITE SQEs at PRP1).
+  ;; Pin DMA buffer at iova with its observed-byte digest while an SQE referencing iova is in flight.
+  (def sim-nvme-pin-dma ((c SimNvmeCtrl) (iova i64)) -> SimNvmeCtrl
+    (let ((dmem (simnvmectrl-dma-mem c)))
+      (if (not (has dmem iova)) c
+        (ctrl-with-dma-all c dmem (put (simnvmectrl-dma-locks c) iova (sim-nvme-buf-digest (get dmem iova)))
+          (simnvmectrl-mapped-frames c) (simnvmectrl-freed-frames c) (simnvmectrl-delayed c)))))
+
+  ;; Release DMA buffer pin at iova after in-flight I/O completes or retires.
+  (def sim-nvme-unpin-dma ((c SimNvmeCtrl) (iova i64)) -> SimNvmeCtrl
+    (ctrl-with-dma-all c (simnvmectrl-dma-mem c) (del (simnvmectrl-dma-locks c) iova)
+      (simnvmectrl-mapped-frames c) (simnvmectrl-freed-frames c) (simnvmectrl-delayed c)))
+
+  ;; True iff DMA buffer at iova is currently pinned by an in-flight SQE.
+  (def sim-nvme-dma-pinned-p ((c SimNvmeCtrl) (iova i64)) -> bool (has (simnvmectrl-dma-locks c) iova))
+
+  ;; Stage bytes in simulated DMA memory at IOVA iova; refuses overwriting while iova is pinned in-flight.
   (def sim-nvme-write-dma ((c SimNvmeCtrl) (iova i64) (data str)) -> SimNvmeCtrl
-    (ctrl-with-dma-all c (put (simnvmectrl-dma-mem c) iova data) (simnvmectrl-mapped-frames c)
-      (simnvmectrl-freed-frames c) (simnvmectrl-delayed c)))
+    (if (has (simnvmectrl-dma-locks c) iova) c
+      (ctrl-with-dma-all c (put (simnvmectrl-dma-mem c) iova data) (simnvmectrl-dma-locks c)
+        (simnvmectrl-mapped-frames c) (simnvmectrl-freed-frames c) (simnvmectrl-delayed c))))
 
   ;; Map IOVA -> frame-id in the simulated NVMe group's IOMMU domain.
   (def sim-nvme-map-frame ((c SimNvmeCtrl) (iova i64) (frame-id i64)) -> SimNvmeCtrl
