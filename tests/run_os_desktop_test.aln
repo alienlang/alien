@@ -1730,12 +1730,9 @@
 ;; Named skips for the cases whose modules land in later tracks (Section 11.3)
 ;; ---------------------------------------------------------------------------
 
-;; Cases belonging to osh-3, osh-5 or osh-6 (named explicitly, never silently omitted).
-(def- print-skips () -> bool !io
-  (progn
-    (print "[SKIP] INPUT EV-L sequencer, watermark, resync and HAL loss cases: osh-6 behind P3 and P7")
-    (print "[SKIP] LOCK multi-core HW PermitLock/ConsentLedgerLock/quarantine-finisher races: osh-6")
-    t))
+;; Hardware EV-L sequencer/watermark/resync/loss and Section 4.2 hardware lock-order/CAS cases
+;; now run live in tests/run_os_desktop_hw_test.aln (Track osh-6-hw-wiring, wired into make test-os-desktop).
+(def- print-skips () -> bool !io t)
 
 ;; CLI entry point.
 (def xa-cli-main () -> i64 (!io !fs-ro)

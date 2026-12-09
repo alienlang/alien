@@ -1371,6 +1371,7 @@ test-os-desktop: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib tests/run_os_ui_access_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_desktop_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_desktop_svc_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_desktop_hw_test.aln; \
 	build/alien-run --lib-dir lib examples/alien_os/desktop/apps/test_desktop_apps.aln; \
 	d=$$(mktemp -d); trap 'rm -rf "$$d"' EXIT; \
 	ALIEN_DESKTOP_DIST="$$d" build/alien-run --lib-dir lib examples/alien_os/desktop/build_desktop.aln; \

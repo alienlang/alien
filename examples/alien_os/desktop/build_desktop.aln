@@ -102,6 +102,7 @@
              (lambda ((tdir str)) -> (map str any)
                (map
                  "alien_files" (build-worker tdir out-dir "alien_files" "examples/alien_os/desktop/apps" "app_ui" 3 512)
+                 "alien_browser" (build-worker tdir out-dir "alien_browser" "examples/alien_os/desktop/apps" "app_ui" 5 512)
                  "alien_pic" (build-worker tdir out-dir "alien_pic" "examples/alien_os/desktop/apps" "app_ui" 6 512)
                  "sec_inspector" (build-worker tdir out-dir "sec_inspector" "examples/alien_os/desktop/apps" "app_ui" 11 512)
                  "ui_decode" (build-worker tdir out-dir "ui_decode" "lib" "os_ui_decode" 17 512)))))
