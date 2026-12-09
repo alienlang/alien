@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 24 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 25 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w1s_delim_code/1, xa_air_rt_w1s_delim_bytes_rev/2, xa_air_rt_w1s_data/0, xa_air_rt_w1s_hof_routines/0, xa_air_rt_w1s_proc_routines/0, xa_air_rt_w1s_cli_routines/0, xa_air_rt_w1s_entropy_routines/0, xa_air_rt_w1s_routines/0]).
 
@@ -133,31 +133,20 @@ xa_air_rt_w1s_data() ->
     [data, "rt_d_w1s_fl_s", "string", "-s"],
     [data, "rt_d_w1s_fl_bench", "string", "--bench"],
     [data, "rt_d_w1s_fl_intarg", "string", "--int-arg"],
-    [data, "rt_d_w1s_fl_call", "string", "--call"],
-    [data, "rt_d_w1s_fl_arg", "string", "--arg"],
-    [data, "rt_d_w1s_fl_args", "string", "--args"],
-    [data, "rt_d_w1s_fl_filearg", "string", "--file-arg"],
-    [data, "rt_d_w1s_fl_filearg2", "string", "--file-arg2"],
-    [data, "rt_d_w1s_fl_alnfile", "string", "--aln-file-arg"],
-    [data, "rt_d_w1s_fl_alnman", "string", "--aln-manifest"],
-    [data, "rt_d_w1s_fl_out", "string", "--out"],
     [data, "rt_d_w1s_fl_outelf", "string", "--out-elf"],
     [data, "rt_d_w1s_fl_outhex", "string", "--out-elf-hex"],
-    [data, "rt_d_w1s_fl_jitaln", "string", "--jit-aln"],
-    [data, "rt_d_w1s_fl_rinit", "string", "--repl-init"],
-    [data, "rt_d_w1s_fl_rstep", "string", "--repl-step"],
-    [data, "rt_d_w1s_fl_rreply", "string", "--repl-reply"],
-    [data, "rt_d_w1s_fl_tsep", "string", "--turn-sep"],
-    [data, "rt_d_w1s_fl_sfile", "string", "--script-file"],
-    [data, "rt_d_w1s_fl_raw", "string", "--raw"],
-    [data, "rt_d_w1s_fl_fmtp", "string", "--format-program"],
-    [data, "rt_d_w1s_fl_gcst", "string", "--gc-stats"],
-    [data, "rt_d_w1s_fl_prof", "string", "--profile"],
-    [data, "rt_d_w1s_fl_profj", "string", "--profile-json"],
-    [data, "rt_d_w1s_fl_sbw", "string", "--sandbox-worker"],
-    [data, "rt_d_w1s_fl_compd", "string", "--compile-daemon"],
-    [data, "rt_d_w1s_fl_notc", "string", "--no-typecheck"],
-    [data, "rt_d_w1s_fl_strict", "string", "--strict-types"],
+    [
+        data,
+        "rt_d_w1s_val_flags",
+        "string",
+        "--call --arg --args --file-arg --file-arg2 --aln-file-arg --aln-manifest --out --out-elf --out-elf-hex --jit-aln --repl-init --repl-step --repl-reply --turn-sep --script-file"
+    ],
+    [
+        data,
+        "rt_d_w1s_bool_flags",
+        "string",
+        "--raw --format-program --gc-stats --profile --profile-json --sandbox-worker --compile-daemon --no-typecheck --strict-types"
+    ],
     [data, "rt_d_w1s_env_syncexit", "string", "ALIEN_SYNC_EXIT="],
     [data, "rt_d_w1s_env_noprefault", "string", "ALIEN_NO_PREFAULT="]
 ]).
@@ -971,13 +960,131 @@ xa_air_rt_w1s_hof_routines_part_04() ->
         ]
     ].
 
-%% Assembles the hof-routines Alien-S v2 routine bundle by appending its 4 decomposed parts.
+%% Part 5 of the xa-air-rt-w1s-hof-routines Alien-S routine bundle: compact `rt_apply_list_plain`.
+% local
+xa_air_rt_w1s_hof_routines_part_05() ->
+    [
+        [
+            routine,
+            "rt_apply_list_plain",
+            [[clo, val], [args, val]],
+            '->',
+            [val],
+            [
+                'let',
+                [[cw, i64, ['val->i64', clo]]],
+                ['if', ['!=', ['and', cw, 7], 4], [progn, ['call-void', "rt_err_notfn"], [ret, [nil]]]],
+                [
+                    'let',
+                    [[cnt, i64, 0], [cur, val, args]],
+                    [
+                        while,
+                        ['==', ['and', ['val->i64', cur], 7], 1],
+                        ['set!', cnt, ['+', cnt, 1]],
+                        [
+                            'if',
+                            ['==', cnt, 1031],
+                            [
+                                'let*',
+                                [
+                                    [nm, val, [call, "rt_clo_name", clo]],
+                                    [m1, val, [call, "rt_str_append2", [data, "rt_d_w1s_ap_pre"], nm]]
+                                ],
+                                ['call-void', "rt_fatal_str", [call, "rt_str_append2", m1, [data, "rt_d_w1s_ap_post"]]],
+                                [ret, [nil]]
+                            ]
+                        ],
+                        ['set!', cur, [load, val, ['i64->ptr', ['-', ['val->i64', cur], 1]], 16]]
+                    ],
+                    [
+                        'if',
+                        ['!=', ['val->i64', cur], 7],
+                        [progn, ['call-void', "rt_err_expects", [data, "rt_d_ef_aplist"], ['val->i64', cur]], [ret, [nil]]]
+                    ],
+                    [
+                        'if',
+                        ['<=', cnt, 16],
+                        [
+                            'let',
+                            [[arity, i64, [load, i64, ['i64->ptr', ['-', cw, 4]], 16]]],
+                            [
+                                'if',
+                                ['and', ['>=', arity, 0], ['==', arity, cnt]],
+                                [
+                                    'let*',
+                                    [[buf_i, i64, ['+', ['tc-load', base], 69800]], [buf, ptr, ['i64->ptr', buf_i]], [i, i64, 0]],
+                                    ['set!', cur, args],
+                                    [
+                                        while,
+                                        ['<', i, cnt],
+                                        [storex, val, buf, i, 8, 0, [load, val, ['i64->ptr', ['-', ['val->i64', cur], 1]], 8]],
+                                        ['set!', cur, [load, val, ['i64->ptr', ['-', ['val->i64', cur], 1]], 16]],
+                                        ['set!', i, ['+', i, 1]]
+                                    ],
+                                    [tailcall, "rt_call_clo", clo, cnt, buf_i]
+                                ]
+                            ]
+                        ]
+                    ],
+                    [
+                        'let*',
+                        [
+                            [totb, i64, ['+', 16, ['*', cnt, 8]]],
+                            [p, i64, [call, "rt_alloc", totb]],
+                            [pp, ptr, ['i64->ptr', p]],
+                            [vec, val, ['i64->val', ['or', p, 5]]],
+                            [ns, i64, ['tc-load', 'nursery-start']],
+                            [ne, i64, ['tc-load', 'nursery-end']],
+                            [i, i64, 0]
+                        ],
+                        [store, i64, pp, 0, ['or', [shl, totb, 8], 104]],
+                        [store, i64, pp, 8, cnt],
+                        [
+                            'if',
+                            ['and', ['==', ['tc-load', 'arena-depth'], 0], ['u<', ['-', p, ns], ['-', ne, ns]]],
+                            [
+                                'let',
+                                [[dst, ptr, ['i64->ptr', ['+', p, 16]]], [c, i64, ['val->i64', args]]],
+                                [
+                                    while,
+                                    ['<', i, cnt],
+                                    [storex, i64, dst, i, 8, 0, [load, i64, ['i64->ptr', c], 7]],
+                                    ['set!', c, [load, i64, ['i64->ptr', c], 15]],
+                                    ['set!', i, ['+', i, 1]]
+                                ]
+                            ],
+                            [
+                                progn,
+                                ['set!', cur, args],
+                                [
+                                    while,
+                                    ['<', i, cnt],
+                                    [
+                                        'call-void',
+                                        "rt_rem_slot",
+                                        ['+', ['+', p, 16], ['*', i, 8]],
+                                        ['val->i64', [load, val, ['i64->ptr', ['-', ['val->i64', cur], 1]], 8]]
+                                    ],
+                                    ['set!', cur, [load, val, ['i64->ptr', ['-', ['val->i64', cur], 1]], 16]],
+                                    ['set!', i, ['+', i, 1]]
+                                ]
+                            ]
+                        ],
+                        [tailcall, "rt_call_clo_vec", clo, vec]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% Assembles the hof-routines Alien-S v2 routine bundle by appending its 5 decomposed parts.
 xa_air_rt_w1s_hof_routines() ->
     append(
         xa_air_rt_w1s_hof_routines_part_01(),
         xa_air_rt_w1s_hof_routines_part_02(),
         xa_air_rt_w1s_hof_routines_part_03(),
-        xa_air_rt_w1s_hof_routines_part_04()
+        xa_air_rt_w1s_hof_routines_part_04(),
+        xa_air_rt_w1s_hof_routines_part_05()
     ).
 
 %% Part 1 of the xa-air-rt-w1s-proc-routines Alien-S routine bundle: 2 routines.
@@ -1839,10 +1946,66 @@ xa_air_rt_w1s_cli_routines_part_01() ->
         ]
     ].
 
-%% Part 2 of the xa-air-rt-w1s-cli-routines Alien-S routine bundle: 4 routines.
+%% Part 2 of the xa-air-rt-w1s-cli-routines Alien-S routine bundle: 5 routines.
 % local
 xa_air_rt_w1s_cli_routines_part_02() ->
     [
+        [
+            routine,
+            "rt_cli_cstr_in_words",
+            [[cstr, i64], [s, val]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            ['if', ['==', cstr, 0], [ret, 0]],
+            [
+                'let*',
+                [
+                    [sobj, i64, ['-', ['val->i64', s], 2]],
+                    [slen, i64, [load, i64, ['i64->ptr', sobj], 8]],
+                    [sp, ptr, ['i64->ptr', ['+', sobj, 16]]],
+                    [cp, ptr, ['i64->ptr', cstr]],
+                    [pos, i64, 0]
+                ],
+                [
+                    while,
+                    ['<', pos, slen],
+                    [
+                        'let',
+                        [[start, i64, pos]],
+                        [
+                            while,
+                            ['and', ['<', pos, slen], ['!=', [zext, i64, [load, i8, sp, pos]], 32]],
+                            ['set!', pos, ['+', pos, 1]]
+                        ],
+                        [
+                            'let',
+                            [[tlen, i64, ['-', pos, start]], [j, i64, 0], [ok, i64, 1]],
+                            [
+                                'if',
+                                ['>', tlen, 0],
+                                [
+                                    progn,
+                                    [
+                                        while,
+                                        ['<', j, tlen],
+                                        [
+                                            'if',
+                                            ['!=', [zext, i64, [load, i8, cp, j]], [zext, i64, [load, i8, sp, ['+', start, j]]]],
+                                            [progn, ['set!', ok, 0], [break]]
+                                        ],
+                                        ['set!', j, ['+', j, 1]]
+                                    ],
+                                    ['if', ['and', ['!=', ok, 0], ['==', [zext, i64, [load, i8, cp, tlen]], 0]], [ret, 1]]
+                                ]
+                            ]
+                        ],
+                        ['if', ['<', pos, slen], ['set!', pos, ['+', pos, 1]]]
+                    ]
+                ],
+                [ret, 0]
+            ]
+        ],
         [
             routine,
             "rt_cli_is_val_flag",
@@ -1850,23 +2013,7 @@ xa_air_rt_w1s_cli_routines_part_02() ->
             '->',
             [i64],
             [attrs, noguard],
-            ['if', ['!=', [call, "rt_cli_cstr_eq_str", arg, [data, "rt_d_w1s_fl_call"]], 0], [ret, 1]],
-            ['if', ['!=', [call, "rt_cli_cstr_eq_str", arg, [data, "rt_d_w1s_fl_arg"]], 0], [ret, 1]],
-            ['if', ['!=', [call, "rt_cli_cstr_eq_str", arg, [data, "rt_d_w1s_fl_args"]], 0], [ret, 1]],
-            ['if', ['!=', [call, "rt_cli_cstr_eq_str", arg, [data, "rt_d_w1s_fl_filearg"]], 0], [ret, 1]],
-            ['if', ['!=', [call, "rt_cli_cstr_eq_str", arg, [data, "rt_d_w1s_fl_filearg2"]], 0], [ret, 1]],
-            ['if', ['!=', [call, "rt_cli_cstr_eq_str", arg, [data, "rt_d_w1s_fl_alnfile"]], 0], [ret, 1]],
-            ['if', ['!=', [call, "rt_cli_cstr_eq_str", arg, [data, "rt_d_w1s_fl_alnman"]], 0], [ret, 1]],
-            ['if', ['!=', [call, "rt_cli_cstr_eq_str", arg, [data, "rt_d_w1s_fl_out"]], 0], [ret, 1]],
-            ['if', ['!=', [call, "rt_cli_cstr_eq_str", arg, [data, "rt_d_w1s_fl_outelf"]], 0], [ret, 1]],
-            ['if', ['!=', [call, "rt_cli_cstr_eq_str", arg, [data, "rt_d_w1s_fl_outhex"]], 0], [ret, 1]],
-            ['if', ['!=', [call, "rt_cli_cstr_eq_str", arg, [data, "rt_d_w1s_fl_jitaln"]], 0], [ret, 1]],
-            ['if', ['!=', [call, "rt_cli_cstr_eq_str", arg, [data, "rt_d_w1s_fl_rinit"]], 0], [ret, 1]],
-            ['if', ['!=', [call, "rt_cli_cstr_eq_str", arg, [data, "rt_d_w1s_fl_rstep"]], 0], [ret, 1]],
-            ['if', ['!=', [call, "rt_cli_cstr_eq_str", arg, [data, "rt_d_w1s_fl_rreply"]], 0], [ret, 1]],
-            ['if', ['!=', [call, "rt_cli_cstr_eq_str", arg, [data, "rt_d_w1s_fl_tsep"]], 0], [ret, 1]],
-            ['if', ['!=', [call, "rt_cli_cstr_eq_str", arg, [data, "rt_d_w1s_fl_sfile"]], 0], [ret, 1]],
-            [ret, 0]
+            [tailcall, "rt_cli_cstr_in_words", arg, [data, "rt_d_w1s_val_flags"]]
         ],
         [
             routine,
@@ -1875,16 +2022,7 @@ xa_air_rt_w1s_cli_routines_part_02() ->
             '->',
             [i64],
             [attrs, noguard],
-            ['if', ['!=', [call, "rt_cli_cstr_eq_str", arg, [data, "rt_d_w1s_fl_raw"]], 0], [ret, 1]],
-            ['if', ['!=', [call, "rt_cli_cstr_eq_str", arg, [data, "rt_d_w1s_fl_fmtp"]], 0], [ret, 1]],
-            ['if', ['!=', [call, "rt_cli_cstr_eq_str", arg, [data, "rt_d_w1s_fl_gcst"]], 0], [ret, 1]],
-            ['if', ['!=', [call, "rt_cli_cstr_eq_str", arg, [data, "rt_d_w1s_fl_prof"]], 0], [ret, 1]],
-            ['if', ['!=', [call, "rt_cli_cstr_eq_str", arg, [data, "rt_d_w1s_fl_profj"]], 0], [ret, 1]],
-            ['if', ['!=', [call, "rt_cli_cstr_eq_str", arg, [data, "rt_d_w1s_fl_sbw"]], 0], [ret, 1]],
-            ['if', ['!=', [call, "rt_cli_cstr_eq_str", arg, [data, "rt_d_w1s_fl_compd"]], 0], [ret, 1]],
-            ['if', ['!=', [call, "rt_cli_cstr_eq_str", arg, [data, "rt_d_w1s_fl_notc"]], 0], [ret, 1]],
-            ['if', ['!=', [call, "rt_cli_cstr_eq_str", arg, [data, "rt_d_w1s_fl_strict"]], 0], [ret, 1]],
-            [ret, 0]
+            [tailcall, "rt_cli_cstr_in_words", arg, [data, "rt_d_w1s_bool_flags"]]
         ],
         [
             routine,
@@ -2346,10 +2484,19 @@ xa_air_rt_w1s_cli_routines_part_04() ->
         ]
     ].
 
-%% Part 5 of the xa-air-rt-w1s-cli-routines Alien-S routine bundle: 3 routines.
+%% Part 5 of the xa-air-rt-w1s-cli-routines Alien-S routine bundle: 4 routines.
 % local
 xa_air_rt_w1s_cli_routines_part_05() ->
     [
+        [
+            routine,
+            "rt_cli_no_comp_daemon",
+            nil,
+            '->',
+            nil,
+            ['call-void', "rt_fatal_str", [data, "rt_d_w1s_bad_call"]],
+            [ret]
+        ],
         [
             routine,
             "rt_cli_run_comp_daemon",

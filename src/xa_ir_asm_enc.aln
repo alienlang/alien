@@ -2132,7 +2132,7 @@
 
 ;; Only standalone runtime buffers may move. Other zero runs can be string padding, parts of
 ;; initialized records, or members of a range traversed through start/end labels.
-(def- xa-rt-bss-buffer-p (lbl)
+(def xa-rt-bss-buffer-p (lbl)
   (or (equal lbl "rt_actor_buckets") (equal lbl "rt_pool_l0_inline_job")
       (equal lbl "rt_pool_l1_inline_job") (equal lbl "rt_peer_buckets")
       (equal lbl "rt_conn_pend") (equal lbl "rt_hs_slots")

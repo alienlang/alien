@@ -3287,9 +3287,9 @@ def adsp_w1_gain_mix_step_2_prog : Prog :=
 step's Prog AST and proves the total call cost stays within the ceiling for all frames ≤ max_frames. -/
 theorem adsp_w1_gain_mix_work_bound (frames : Nat) (hf : frames ≤ 128) :
     frames * (28 + staticBound adsp_w1_gain_mix_step_0_prog + staticBound adsp_w1_gain_mix_step_1_prog + staticBound adsp_w1_gain_mix_step_2_prog) + 32 * (16 + 1) + 16 * 80 + 152 ≤ 16384 := by
-  have hs0 : staticBound adsp_w1_gain_mix_step_0_prog = 7 := rfl
-  have hs1 : staticBound adsp_w1_gain_mix_step_1_prog = 7 := rfl
-  have hs2 : staticBound adsp_w1_gain_mix_step_2_prog = 8 := rfl
+  have hs0 : staticBound adsp_w1_gain_mix_step_0_prog = 7 := by decide +kernel
+  have hs1 : staticBound adsp_w1_gain_mix_step_1_prog = 7 := by decide +kernel
+  have hs2 : staticBound adsp_w1_gain_mix_step_2_prog = 8 := by decide +kernel
   rw [hs0, hs1, hs2]
   omega
 
@@ -3470,7 +3470,7 @@ def adsp_w1_biquad8_step_0_prog : Prog :=
 step's Prog AST and proves the total call cost stays within the ceiling for all frames ≤ max_frames. -/
 theorem adsp_w1_biquad8_work_bound (frames : Nat) (hf : frames ≤ 128) :
     frames * (670 + staticBound adsp_w1_biquad8_step_0_prog) + 40 * (16 + 1 + ((frames + 63) / 64 + 1)) + 16 * 1008 + 124336 ≤ 393216 := by
-  have hs0 : staticBound adsp_w1_biquad8_step_0_prog = 614 := rfl
+  have hs0 : staticBound adsp_w1_biquad8_step_0_prog = 614 := by decide +kernel
   rw [hs0]
   omega
 
@@ -3559,7 +3559,7 @@ def adsp_w2_svf16_step_0_prog : Prog :=
 step's Prog AST and proves the total call cost stays within the ceiling for all frames ≤ max_frames. -/
 theorem adsp_w2_svf16_work_bound (frames : Nat) (hf : frames ≤ 128) :
     frames * (20 + staticBound adsp_w2_svf16_step_0_prog) + 32 * (16 + 1) + 16 * 80 + 136 ≤ 65536 := by
-  have hs0 : staticBound adsp_w2_svf16_step_0_prog = 190 := rfl
+  have hs0 : staticBound adsp_w2_svf16_step_0_prog = 190 := by decide +kernel
   rw [hs0]
   omega
 
@@ -3662,7 +3662,7 @@ def adsp_w1_delay_step_0_prog : Prog :=
 step's Prog AST and proves the total call cost stays within the ceiling for all frames ≤ max_frames. -/
 theorem adsp_w1_delay_work_bound (frames : Nat) (hf : frames ≤ 128) :
     frames * (28 + staticBound adsp_w1_delay_step_0_prog) + 32 * (16 + 1) + 16 * 80 + 144 ≤ 32768 := by
-  have hs0 : staticBound adsp_w1_delay_step_0_prog = 34 := rfl
+  have hs0 : staticBound adsp_w1_delay_step_0_prog = 34 := by decide +kernel
   rw [hs0]
   omega
 
@@ -4013,7 +4013,7 @@ def adsp_w3_synth64_step_0_prog : Prog :=
 step's Prog AST and proves the total call cost stays within the ceiling for all frames ≤ max_frames. -/
 theorem adsp_w3_synth64_work_bound (frames : Nat) (hf : frames ≤ 128) :
     frames * (20 + staticBound adsp_w3_synth64_step_0_prog) + 32 * (16 + 1) + 16 * 80 + 136 ≤ 524288 := by
-  have hs0 : staticBound adsp_w3_synth64_step_0_prog = 3644 := rfl
+  have hs0 : staticBound adsp_w3_synth64_step_0_prog = 3644 := by decide +kernel
   rw [hs0]
   omega
 
@@ -4389,8 +4389,8 @@ def adsp_w6_comp_lim_step_1_prog : Prog :=
 step's Prog AST and proves the total call cost stays within the ceiling for all frames ≤ max_frames. -/
 theorem adsp_w6_comp_lim_work_bound (frames : Nat) (hf : frames ≤ 128) :
     frames * (32 + staticBound adsp_w6_comp_lim_step_0_prog + staticBound adsp_w6_comp_lim_step_1_prog) + 32 * (16 + 1) + 16 * 80 + 144 ≤ 131072 := by
-  have hs0 : staticBound adsp_w6_comp_lim_step_0_prog = 156 := rfl
-  have hs1 : staticBound adsp_w6_comp_lim_step_1_prog = 79 := rfl
+  have hs0 : staticBound adsp_w6_comp_lim_step_0_prog = 156 := by decide +kernel
+  have hs1 : staticBound adsp_w6_comp_lim_step_1_prog = 79 := by decide +kernel
   rw [hs0, hs1]
   omega
 

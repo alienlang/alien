@@ -46,11 +46,11 @@
   (let ((i (fx+ (fx* k 7) j)))
     (if (or (fx= j 7) (fx>= i (len b))) acc (word-at b k (fx+ j 1) (fx+ acc (fxshl (byte b i) (fx* 8 j)))))))
 
-;; The length (k = -1) or word k of an encoder result, -1 on Err, -2 past the end.
+;; The length (k = -1) or word k of an encoder result, -1 on Err, -2 past the end (division check avoids k*7 overflow).
 (def- emit ((r (res/Result str str)) (k i64)) -> i64
   (match r
     ((res/Err _) -1)
-    ((res/Ok b) (cond ((fx< k 0) (len b)) ((fx>= (fx* k 7) (len b)) -2) (t (word-at b k 0 0))))))
+    ((res/Ok b) (cond ((fx< k 0) (len b)) ((fx>= k (fx/ (fx+ (len b) 6) 7)) -2) (t (word-at b k 0 0))))))
 
 ;; Value 0..15 of one hex digit byte, or -1.
 (def- hexv ((c i64)) -> i64
