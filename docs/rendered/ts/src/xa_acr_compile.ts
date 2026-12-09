@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 58 fns, 0 structs | 13 effectful]
+// [Alien pure view (ts) | 59 fns, 0 structs | 13 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1382,9 +1382,9 @@ function xaAcrLibStopRoutines(): unknown {
   ];
 }
 
-/** Return the --acr --lib memory teardown routines: reactor shards and fd tables, then scheduler and allocator state. */
+/** Return the --acr --lib reactor teardown routines: shards, fd tables, scratch regions, hazard pins and staging slabs. */
 // local
-function xaAcrLibFreeRoutines(): unknown {
+function xaAcrLibFreeReactorRoutines(): unknown {
   return [
     [
       sym("routine"),
@@ -1462,6 +1462,11 @@ function xaAcrLibFreeRoutines(): unknown {
             sym("i64"),
             [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_rbufs"]], 0n]
           ],
+          [
+            sym("pins"),
+            sym("i64"),
+            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_pins_raw"]], 0n]
+          ],
           [sym("i"), sym("i64"), 0n]
         ],
         [
@@ -1495,6 +1500,11 @@ function xaAcrLibFreeRoutines(): unknown {
           sym("if"),
           [sym("!="), sym("rbufs"), 0n],
           [sym("call-void"), "rt_pal_munmap_raw", sym("rbufs"), 12451840n]
+        ],
+        [
+          sym("if"),
+          [sym("!="), sym("pins"), 0n],
+          [sym("call-void"), "rt_pal_munmap_raw", sym("pins"), 4096n]
         ],
         [
           sym("let"),
@@ -1564,6 +1574,8 @@ function xaAcrLibFreeRoutines(): unknown {
         [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_fdst"]], 0n, 0n],
         [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0n, 0n],
         [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_rbufs"]], 0n, 0n],
+        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_pins"]], 0n, 0n],
+        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_pins_raw"]], 0n, 0n],
         [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_inited"]], 0n, 0n],
         [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_ctrl_inited"]], 0n, 0n],
         [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_dio_inited"]], 0n, 0n],
@@ -1578,7 +1590,14 @@ function xaAcrLibFreeRoutines(): unknown {
         ],
         [sym("ret")]
       ]
-    ],
+    ]
+  ];
+}
+
+/** Return the --acr --lib scheduler and allocator teardown routines: word zeroer, magazine drains and sched free. */
+// local
+function xaAcrLibFreeSchedRoutines(): unknown {
+  return [
     [
       sym("routine"),
       "rt_acr_lib_zero_words",
@@ -2191,8 +2210,11 @@ export function xaAcrLibForms(): unknown {
     xaAppendFast(
       xaAcrLibStopRoutines(),
       xaAppendFast(
-        xaAcrLibFreeRoutines(),
-        xaAppendFast(xaAcrLibGateRoutines(), xaAcrLibShutdownRoutines())
+        xaAcrLibFreeReactorRoutines(),
+        xaAppendFast(
+          xaAcrLibFreeSchedRoutines(),
+          xaAppendFast(xaAcrLibGateRoutines(), xaAcrLibShutdownRoutines())
+        )
       )
     )
   );

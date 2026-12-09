@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 3 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 7 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -88,6 +88,26 @@ def xae_b_bytes_xxh(args, name, mode):
     else:
         return bytes_xxh64_low(s, a, b, k)
 
+# Seeded IEEE 802.3 CRC-32 over a string slice, delegating all checks to the native builtin.
+def xae_b_crc32_ieee_str(args, genv):
+    xae_arity4(args, "crc32-ieee-str")
+    return crc32_ieee_str(head(args), head(tail(args)), nth(2, args), nth(3, args))
+
+# Seeded IEEE 802.3 CRC-32 over a u8-vec slice, delegating all checks to the native builtin.
+def xae_b_crc32_ieee_u8_vec(args, genv):
+    xae_arity4(args, "crc32-ieee-u8-vec")
+    return crc32_ieee_u8_vec(head(args), head(tail(args)), nth(2, args), nth(3, args))
+
+# RFC 1950 Adler-32 update over a string or u8-vec slice, delegating all checks to the native builtin.
+def xae_b_adler32_update(args, genv):
+    xae_arity4(args, "adler32-update")
+    return adler32_update(head(args), head(tail(args)), nth(2, args), nth(3, args))
+
+# RFC 1950 Adler-32 combine over two canonical checksums and non-negative suffix length.
+def xae_b_adler32_combine(args, genv):
+    xae_arity3(args, "adler32-combine")
+    return adler32_combine(head(args), head(tail(args)), nth(2, args))
+
 # Registers the word builtins in the global binding map built by xae-make-env-ex.
 def xae_word_reg_builtins(m: XaeSymMap) -> XaeSymMap:
     return xae_reg_builtins(
@@ -118,7 +138,11 @@ def xae_word_reg_builtins(m: XaeSymMap) -> XaeSymMap:
             sym("bits->f64"),
             sym("i64-popcnt"),
             sym("i64-ctz"),
-            sym("i64-clz")
+            sym("i64-clz"),
+            sym("crc32-ieee-str"),
+            sym("crc32-ieee-u8-vec"),
+            sym("adler32-update"),
+            sym("adler32-combine")
         ]
     )
 
@@ -177,6 +201,14 @@ def xae_dispatch_word(bname, arg_vals, genv):
         return xae_b_i64_ctz(arg_vals, genv)
     elif al_equal(__xar_case_k, sym("i64-clz")):
         return xae_b_i64_clz(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("crc32-ieee-str")):
+        return xae_b_crc32_ieee_str(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("crc32-ieee-u8-vec")):
+        return xae_b_crc32_ieee_u8_vec(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("adler32-update")):
+        return xae_b_adler32_update(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("adler32-combine")):
+        return xae_b_adler32_combine(arg_vals, genv)
     else:
         return xae_raise(("Unknown builtin: " + str(bname)))
 

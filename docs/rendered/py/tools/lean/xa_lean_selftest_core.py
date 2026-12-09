@@ -1635,7 +1635,14 @@ def xal_st_native_prim_reject():
     call_rej = xal_st_all_rejected_with_p(calls, needle)
     val_rej = xal_st_all_rejected_with_p(append(values, alias), needle)
     sh = "(trait (Sh a) (shw ((x a)) -> str)) (impl (Sh i64) (def shw ((x i64)) -> str \"i\")) (def (bad (a Sh)) ((x a) (s str)) -> a "
-    t9c_rej = xal_st_all_rejected_with_p([(sh + "(bytes-find-byte s 0 60))"), (sh + "(bytes-find-html-special s 0))")], "Trait error: return in constrained generic bad expected a, got i64")
+    t9c_rej = xal_st_all_rejected_with_p([
+        (sh + "(bytes-find-byte s 0 60))"),
+        (sh + "(bytes-find-html-special s 0))"),
+        (sh + "(crc32-ieee-str 0 s 0 0))"),
+        (sh + "(crc32-ieee-u8-vec 0 (u8-vec-make 0 0) 0 0))"),
+        (sh + "(adler32-update 1 s 0 0))"),
+        (sh + "(adler32-combine 1 1 0))")
+    ], "Trait error: return in constrained generic bad expected a, got i64")
     pass_ = (
         ((t9c_rej if al_truthy(good_ok) else None) if al_truthy(val_rej) else None)
         if al_truthy(call_rej)
