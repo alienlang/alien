@@ -57,7 +57,7 @@ void frame_free(u64 pa) {
 static int frame_owned(u64 pa, unsigned d) {
     return pa >= G_POOL && pa < G_POOL + G_POOL_FRAMES * PG && frame_owner[(pa - G_POOL) / PG] == d + 1;
 }
-static u64 dma_alloc(unsigned d) {
+u64 dma_alloc(unsigned d) {
     u64 rf = spin_lock_irqsave(&frame_lock);
     i64 f = phys_alloc_frame(dma_bm, sizeof dma_bm);
     if (f >= 0) dma_owner[f] = (u8)(d + 1);
@@ -75,7 +75,7 @@ void dma_free_locked(u64 pa) {
     dma_owner[f] = 0;
     phys_free_frame(dma_bm, sizeof dma_bm, (i64)f);
 }
-static void dma_free(u64 pa) {
+void dma_free(u64 pa) {
     memset(pa_ptr(pa), 0, PG);
     u64 rf = spin_lock_irqsave(&frame_lock);
     dma_free_locked(pa);

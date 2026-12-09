@@ -296,16 +296,18 @@ def cap_grant (caps : Slice) (objs : Slice) (route : W) (mask : W) : Option (Pro
   let cur_12 : W := cl_11
   Option.bind (caps.load so_4 16 4) (fun ld_13 =>
   let r_14 : W := ((ld_13 &&& mask) &&& (-33 : W))
-  if ((BitVec.sle cep_10 (0 : W)) || ((cep_10 != cur_12) || (r_14 == (0 : W)))) then
+  Option.bind (caps.load doff_5 20 4) (fun ld_15 =>
+  let prev_16 : W := ld_15
+  if ((BitVec.sle cep_10 (0 : W)) || ((cep_10 != cur_12) || ((r_14 == (0 : W)) || ((BitVec.slt prev_16 (0 : W)) || (BitVec.sle (2147483646 : W) prev_16))))) then
   some ((-1 : W), caps)
   else
-  Option.bind (caps.store doff_5 0 8 oid_8) (fun caps_15 =>
-  Option.bind (caps_15.store doff_5 8 8 cep_10) (fun caps_16 =>
-  Option.bind (caps_16.store doff_5 16 4 r_14) (fun caps_17 =>
-  Option.bind (caps_17.store doff_5 20 4 (1 : W)) (fun caps_18 =>
-  Option.bind (caps_18.store doff_5 24 2 (1 : W)) (fun caps_19 =>
-  Option.bind (caps_19.store doff_5 26 2 (1 : W)) (fun caps_20 =>
-  some (r_14, caps_20))))))))))))
+  Option.bind (caps.store doff_5 0 8 oid_8) (fun caps_17 =>
+  Option.bind (caps_17.store doff_5 8 8 cep_10) (fun caps_18 =>
+  Option.bind (caps_18.store doff_5 16 4 r_14) (fun caps_19 =>
+  Option.bind (caps_19.store doff_5 20 4 (prev_16 + (1 : W))) (fun caps_20 =>
+  Option.bind (caps_20.store doff_5 24 2 (1 : W)) (fun caps_21 =>
+  Option.bind (caps_21.store doff_5 26 2 (1 : W)) (fun caps_22 =>
+  some (r_14, caps_22)))))))))))))
 
 /-- Extracted from Typed Alien-S `(def ipc_take ...)`. -/
 def ipc_take (ring : Slice) (out : Slice) : Option (Prod W (Prod Slice Slice)) :=
