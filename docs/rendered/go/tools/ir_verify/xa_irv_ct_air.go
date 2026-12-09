@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 228 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 229 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1588,6 +1588,8 @@ func xctRtKind(name string) any {
 		alEqual(name, "rt_b_bytes_aes256_gcm_open_iv") ||
 		alEqual(name, "rt_b_bytes_chacha20_poly1305_open")) {
 		return "aead-open"
+	} else if alEqual(name, "rt_b_bytes_modexp_ct") {
+		return "modexp"
 	} else if alEqual(name, "rt_b_strbuf_new") {
 		return "sbnew"
 	} else if alEqual(name, "rt_alloc") {
@@ -1699,6 +1701,8 @@ func xctRtWrite(c XaiCfgMap, kind string, name string, args []any, site string, 
 		return xctRtBlake2b(c, name, args, site, where)
 	} else if (alEqual(kind, "aead-ecb") || alEqual(kind, "aead-seal") || alEqual(kind, "aead-open")) {
 		return xctRtAead(c, kind, name, args, site, where)
+	} else if alEqual(kind, "modexp") {
+		return xctRtModexp(c, name, args, site, where)
 	} else if alEqual(kind, "strcopy") {
 		return xctRtStrcopy(c, name, args, site, where)
 	} else if alEqual(kind, "vmake") {
@@ -2161,6 +2165,37 @@ func xctRtAead(c XaiCfgMap, kind string, name string, args []any, site string, w
 	)
 	ret := func() any { if alTruthy(opn) { return xctWithPo(xctMk(nil, 0, 0, nil, nil, alPut(map[any]any{}, site, true), nil), 2) }; return xctWithLn(xctPtrAv(site, "str"), ln) }()
 	return c3, ret
+}
+
+// CT summary of `bytes-modexp-ct`: all three string pointers (`base`, `exp`, `mod`) and their lengths must be public
+// (lengths fix the limb count, fixed-window iterations, and allocation); Montgomery exponentiation with constant-time
+// linear table gather is data-independent, so content taints of base, exp, and mod join into the fresh len(mod)-byte result.
+func xctRtModexp(c XaiCfgMap, name string, args []any, site string, where string) (any, any) {
+	a0 := xctArg(args, 0)
+	a1 := xctArg(args, 1)
+	a2 := xctArg(args, 2)
+	c1 := xctNeedPub(
+		xctNeedPub(
+			xctNeedPub(c, a0, alCat("base pointer passed to ", name), where),
+			a1,
+			alCat("exponent pointer passed to ", name),
+			where,
+		),
+		a2,
+		alCat("modulus pointer passed to ", name),
+		where,
+	)
+	ids := append(xctBaseIds(a0), append(xctBaseIds(a1), xctBaseIds(a2)))
+	ms, _ := xctRgReadMeta(c1, ids)
+	cs, _ := xctRgReadLoop(c1, ids, 16, nil, true)
+	return xctRgPut(
+		func() any { if alTruthy(ms) { return xctViol(c1, alCat(where, ": secret string length passed to ", name)) }; return c1 }(),
+		site,
+		nil,
+		cs,
+		nil,
+		"str",
+	), xctWithLn(xctPtrAv(site, "str"), xctLn(a2))
 }
 
 // Length set of a SHA-1, SHA-2 or sponge digest: 64, 48, 32 or 20 bytes, or the sponge's known positive output length (else nil).

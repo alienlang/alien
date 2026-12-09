@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 662" width="390" height="662" role="img" aria-label="AlienNet Native -O2 Benchmarks">
+  <title>AlienNet Native -O2 Benchmarks</title>
+  <desc>Measured native -O2 p50 and p99 latency for AlienNet scalar roots, URL parser, policy validator, L2/L3 A.3.3 Ethernet codec, and T0/T1 footprint.</desc>
+  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
+  <rect x="2" y="2" width="382" height="658" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="16" y="30" font-size="18.0" font-weight="700" fill="#f0f6fc">AlienNet Native -O2 Benchmarks</text>
+  <text x="16" y="50" font-size="13.5" fill="#94a3b8">x86-64 p50 / p99 ns | &gt;= 50k iters/root</text>
+  <text x="16" y="80" font-size="16.5" font-weight="700" fill="#f0f6fc">Scalar Roots (Sec. 12 Targets)</text>
+  <text x="16" y="99" font-size="13.5" fill="#94a3b8">Bars show p50 vs target | lower is better</text>
+  <text x="16" y="124" font-size="14.5" font-weight="700" fill="#f0f6fc">zone-v4 (&lt;10 ns)</text>
+  <text x="370" y="124" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">8.12 / 13.94 ns</text>
+  <rect x="16" y="131" width="354" height="10" rx="4" fill="#21262d"/>
+  <rect x="16" y="131" width="287" height="10" rx="4" fill="#2dd4bf"/>
+  <text x="16" y="164" font-size="14.5" font-weight="700" fill="#f0f6fc">zone-v6 (&lt;20 ns)</text>
+  <text x="370" y="164" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">8.05 / 14.57 ns</text>
+  <rect x="16" y="171" width="354" height="10" rx="4" fill="#21262d"/>
+  <rect x="16" y="171" width="142" height="10" rx="4" fill="#2dd4bf"/>
+  <text x="16" y="204" font-size="14.5" font-weight="700" fill="#f0f6fc">tx-chunk-ok (&lt;30 ns)</text>
+  <text x="370" y="204" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">20.10 / 28.70 ns</text>
+  <rect x="16" y="211" width="354" height="10" rx="4" fill="#21262d"/>
+  <rect x="16" y="211" width="237" height="10" rx="4" fill="#2dd4bf"/>
+  <text x="16" y="244" font-size="14.5" font-weight="700" fill="#f0f6fc">dial-allowed (&lt;60 ns)</text>
+  <text x="370" y="244" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">40.94 / 66.60 ns</text>
+  <rect x="16" y="251" width="354" height="10" rx="4" fill="#21262d"/>
+  <rect x="16" y="251" width="241" height="10" rx="4" fill="#2dd4bf"/>
+  <text x="16" y="292" font-size="16.5" font-weight="700" fill="#f0f6fc">Parser, Policy &amp; L2/L3 Codec</text>
+  <text x="16" y="311" font-size="13.5" fill="#94a3b8">p50 / p99 latency | sqrt-scaled bars</text>
+  <text x="16" y="336" font-size="14.5" font-weight="700" fill="#f0f6fc">url-parse</text>
+  <text x="370" y="336" text-anchor="end" font-size="14.5" font-weight="700" fill="#38bdf8">547.83 / 617.71 ns</text>
+  <rect x="16" y="343" width="354" height="10" rx="4" fill="#21262d"/>
+  <rect x="16" y="343" width="166" height="10" rx="4" fill="#38bdf8"/>
+  <text x="16" y="376" font-size="14.5" font-weight="700" fill="#f0f6fc">policy-validate (t2h)</text>
+  <text x="370" y="376" text-anchor="end" font-size="14.5" font-weight="700" fill="#38bdf8">2.46 / 2.66 us</text>
+  <rect x="16" y="383" width="354" height="10" rx="4" fill="#21262d"/>
+  <rect x="16" y="383" width="354" height="10" rx="4" fill="#38bdf8"/>
+  <text x="16" y="416" font-size="14.5" font-weight="700" fill="#f0f6fc">l2l3-eth-build+pad</text>
+  <text x="370" y="416" text-anchor="end" font-size="14.5" font-weight="700" fill="#38bdf8">47.85 / 63.50 ns</text>
+  <rect x="16" y="423" width="354" height="10" rx="4" fill="#21262d"/>
+  <rect x="16" y="423" width="49" height="10" rx="4" fill="#38bdf8"/>
+  <text x="16" y="464" font-size="16.5" font-weight="700" fill="#f0f6fc">Static Footprint (T0 &amp; T1)</text>
+  <text x="16" y="483" font-size="13.5" fill="#94a3b8">16 KiB A.6 static data design budget vs .o</text>
+  <text x="16" y="508" font-size="14.5" font-weight="600" fill="#94a3b8">T0 net code / data</text>
+  <text x="370" y="508" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">0 B / 0 B</text>
+  <text x="16" y="532" font-size="14.5" font-weight="600" fill="#94a3b8">T1 A.6 design budget</text>
+  <text x="370" y="532" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">16,384 B | 0 B crypto</text>
+  <text x="16" y="556" font-size="14.5" font-weight="600" fill="#94a3b8">T1 demo .o (.text)</text>
+  <text x="370" y="556" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">3030.4 KiB</text>
+  <text x="16" y="580" font-size="14.5" font-weight="600" fill="#94a3b8">T1 demo .o (.data+.bss)</text>
+  <text x="370" y="580" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">525.0 KiB</text>
+  <rect x="16" y="598" width="354" height="48" rx="6" fill="#0f3d3b" stroke="#14b8a6" stroke-width="1"/>
+  <text x="193" y="618" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">Sec. 12 scalar roots: 4/4 under target</text>
+  <text x="193" y="636" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">Data: bench/alien_os/aliennet_results.json</text>
+</svg>

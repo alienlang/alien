@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 145 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 171 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3624,5 +3624,550 @@ export function xaBeX64LowerIsa(ins: unknown, dsts: unknown, args: unknown, locM
   } else {
     throw new Error(("xa_be_x64: unsupported or wrong-arch l.isa kind: " + kind));
   }
+}
+
+/** Concatenate a list of raw byte integers into a binary string for `(ascii ...)`. */
+// local
+function xaMdBytesLoop(bs: unknown, acc: unknown): unknown {
+  if ((bs === null)) {
+    return bytesConcat(reverse(acc));
+  } else {
+    return xaMdBytesLoop(tail(bs), cons(bytesByte(head(bs)), acc));
+  }
+}
+
+/** Emit raw x86-64 instruction bytes onto an xa-asm accumulator. */
+// local
+function xaMdEmitBytes(acc: unknown, bs: unknown): unknown {
+  return xaAsm(acc, ascii(xaMdBytesLoop(bs, null)));
+}
+
+/** Store a list of 32-bit little-endian words to `[rsp + off]` using scratch GPR `tmp`. */
+// local
+function xaMdStoreU32s(acc: unknown, tmp: unknown, off: unknown, ws: unknown): unknown {
+  if ((ws === null)) {
+    return acc;
+  } else {
+    return xaMdStoreU32s(xaAsm(acc, movRi(tmp, head(ws)), movMr32(4n, off, tmp)), tmp, (off + 4n), tail(ws));
+  }
+}
+
+/** Materialize a 128-bit constant via instructions into `[rsp + off]` and load into `xmm` (clobbers `tmp`). */
+// local
+function xaMdLoadXmm128(acc: unknown, xmm: unknown, tmp: unknown, off: unknown, ws: unknown): unknown {
+  return xaAsm(xaMdStoreU32s(acc, tmp, off, ws), movdquXm(xmm, 4n, off));
+}
+
+/** Materialize a 256-bit constant via instructions into `[rsp + off]` and load into `ymm` (clobbers `tmp`). */
+// local
+function xaMdLoadYmm256(acc: unknown, ymm: unknown, tmp: unknown, off: unknown, ws: unknown): unknown {
+  return xaAsm(xaMdStoreU32s(acc, tmp, off, ws), vmovdquYm(ymm, 4n, off));
+}
+
+/** Compute optional REX prefix (0 when unnecessary) for two register indices (reg, rm). */
+// local
+function xaMdRex(reg: unknown, rm: unknown): unknown {
+  const r = ((reg >= 8n) ? 4n : 0n);
+  const b = ((rm >= 8n) ? 1n : 0n);
+  if (((r === 0n) && (b === 0n))) {
+    return 0n;
+  } else {
+    return (64n + r + b);
+  }
+}
+
+/** Compute register-to-register ModRM byte (`11 reg[2:0] rm[2:0]`). */
+// local
+function xaMdModrm(reg: unknown, rm: unknown): unknown {
+  return (192n + (al_mod(reg, 8n) * 8n) + al_mod(rm, 8n));
+}
+
+/** Emit `66 [REX] 0F opc2 ModRM` (pand=0xDB, pmaddwd=0xF5, psadbw=0xF6). */
+// local
+function xaMdSse2(acc: unknown, opc2: unknown, dst: unknown, src: unknown): unknown {
+  const rex = xaMdRex(dst, src);
+  const m = xaMdModrm(dst, src);
+  return xaMdEmitBytes(acc, ((rex === 0n) ? [102n, 15n, opc2, m] : [102n, rex, 15n, opc2, m]));
+}
+
+/** Emit `66 [REX] 0F 38 opc3 ModRM` (pmaddubsw=0x04). */
+// local
+function xaMdSse38(acc: unknown, opc3: unknown, dst: unknown, src: unknown): unknown {
+  const rex = xaMdRex(dst, src);
+  const m = xaMdModrm(dst, src);
+  return xaMdEmitBytes(acc, ((rex === 0n) ? [102n, 15n, 56n, opc3, m] : [102n, rex, 15n, 56n, opc3, m]));
+}
+
+/** Emit `pclmulqdq dst, src, imm8` (`66 [REX] 0F 3A 44 ModRM imm8`). */
+// local
+function xaMdPclmul(acc: unknown, dst: unknown, src: unknown, imm: unknown): unknown {
+  const rex = xaMdRex(dst, src);
+  const m = xaMdModrm(dst, src);
+  return xaMdEmitBytes(acc, ((rex === 0n) ? [102n, 15n, 58n, 68n, m, imm] : [102n, rex, 15n, 58n, 68n, m, imm]));
+}
+
+/** Emit `66 [REX.B] 0F opc /ext dst, imm8` (pslld=0x72/6, psrldq=0x73/3). */
+// local
+function xaMdSseShift(acc: unknown, opc: unknown, ext: unknown, dst: unknown, imm: unknown): unknown {
+  const rex = xaMdRex(0n, dst);
+  const m = xaMdModrm(ext, dst);
+  return xaMdEmitBytes(acc, ((rex === 0n) ? [102n, 15n, opc, m, imm] : [102n, rex, 15n, opc, m, imm]));
+}
+
+/**
+ * Emit a 3-byte VEX instruction (pp=66) with explicit W, L, map (1=0F, 2=0F38, 3=0F3A), vvvv, opcode, reg, rm,
+ * and optional trailing imm8 (`imm < 0` omits imm8).
+ */
+// local
+function xaMdVex(acc: unknown, mmmmm: unknown, w: unknown, l: unknown, vvvv: unknown, opc: unknown, reg: unknown, rm: unknown, imm: unknown): unknown {
+  const rInv = ((reg >= 8n) ? 0n : 128n);
+  const bInv = ((rm >= 8n) ? 0n : 32n);
+  const b1 = (rInv + 64n + bInv + mmmmm);
+  const b2 = ((w * 128n) + ((15n - vvvv) * 8n) + (l * 4n) + 1n);
+  const m = xaMdModrm(reg, rm);
+  return xaMdEmitBytes(acc, ((imm < 0n) ? [196n, b1, b2, opc, m] : [196n, b1, b2, opc, m, imm]));
+}
+
+/**
+ * Emit `rt_media_hw_probe(rdi=envp) -> rax`: bit 0 = 1 (probed), bit 1 = PCLMULQDQ, bit 2 = AVX2, bit 3 = SSSE3.
+ * `ALIEN_NO_HW_MEDIA=1` forces 1 (portable fallback only); `=2` clears AVX2 (bit 2) to exercise the SSSE3 leaf.
+ */
+// local
+function xaRtMediaProbeX64Ir(): unknown {
+  return reverse(
+    xaAsm(
+      null,
+      label("rt_media_hw_probe"),
+      movRi(6n, -1n),
+      cmpRi(7n, 0n),
+      jcc("e", 5n),
+      subRi(4n, 24n),
+      movRi(0n, 1162431553n),
+      movMr32(4n, 0n, 0n),
+      movRi(0n, 1330536270n),
+      movMr32(4n, 4n, 0n),
+      movRi(0n, 1599555679n),
+      movMr32(4n, 8n, 0n),
+      movRi(0n, 1229210957n),
+      movMr32(4n, 12n, 0n),
+      movRi(0n, 65n),
+      movMr8(4n, 16n, 0n),
+      movRi(0n, 61n),
+      movMr8(4n, 17n, 0n),
+      movRr(8n, 7n),
+      label(1n),
+      movRm(9n, 8n, 0n),
+      cmpRi(9n, 0n),
+      jcc("e", 4n),
+      addRi(8n, 8n),
+      movRr(10n, 4n),
+      movRi(11n, 18n),
+      label(2n),
+      cmpRi(11n, 0n),
+      jcc("e", 3n),
+      movzxRm8(0n, 9n, 0n),
+      movzxRm8(2n, 10n, 0n),
+      cmpRr(0n, 2n),
+      jcc("ne", 1n),
+      addRi(9n, 1n),
+      addRi(10n, 1n),
+      subRi(11n, 1n),
+      jmp(2n),
+      label(3n),
+      movzxRm8(0n, 9n, 1n),
+      cmpRi(0n, 0n),
+      jcc("ne", 1n),
+      movzxRm8(0n, 9n, 0n),
+      cmpRi(0n, 49n),
+      jcc("e", 9n),
+      cmpRi(0n, 50n),
+      jcc("ne", 1n),
+      movRi(6n, -5n),
+      jmp(4n),
+      label(9n),
+      addRi(4n, 24n),
+      movRi(0n, 1n),
+      ret(),
+      label(4n),
+      addRi(4n, 24n),
+      label(5n),
+      push(3n),
+      movRi(8n, 1n),
+      xorRr(0n, 0n),
+      cpuid(),
+      movRr(11n, 0n),
+      cmpRi(11n, 1n),
+      jcc("b", 8n),
+      movRi(0n, 1n),
+      xorRr(1n, 1n),
+      cpuid(),
+      movRr(9n, 1n),
+      testRi(9n, 2n),
+      jcc("e", 6n),
+      orRi(8n, 2n),
+      label(6n),
+      testRi(9n, 512n),
+      jcc("e", 7n),
+      orRi(8n, 8n),
+      label(7n),
+      cmpRi(11n, 7n),
+      jcc("b", 8n),
+      movRr(10n, 9n),
+      andRi(10n, 402653184n),
+      cmpRi(10n, 402653184n),
+      jcc("ne", 8n),
+      xorRr(1n, 1n),
+      xgetbv(),
+      andRi(0n, 6n),
+      cmpRi(0n, 6n),
+      jcc("ne", 8n),
+      movRi(0n, 7n),
+      xorRr(1n, 1n),
+      cpuid(),
+      testRi(3n, 32n),
+      jcc("e", 8n),
+      orRi(8n, 4n),
+      label(8n),
+      andRr(8n, 6n),
+      pop(3n),
+      movRr(0n, 8n),
+      ret()
+    )
+  );
+}
+
+/** Fold one 128-bit XMM accumulator `reg` by key `keyreg` (`[k_lo, k_hi]`) and XOR with `[rsi + off]`. */
+// local
+function xaMdCrcFoldMem(acc: unknown, reg: unknown, keyreg: unknown, off: unknown): unknown {
+  const a0 = xaAsm(acc, movdqaXx(4n, reg));
+  const a1 = xaMdPclmul(xaMdPclmul(a0, reg, keyreg, 0n), 4n, keyreg, 17n);
+  return xaAsm(a1, movdquXm(7n, 6n, off), pxorXx(reg, 4n), pxorXx(reg, 7n));
+}
+
+/** Fold 128-bit XMM `src` into `dst` using key `keyreg` (`[rk3, rk4]`). */
+// local
+function xaMdCrcFoldReg(acc: unknown, src: unknown, dst: unknown, keyreg: unknown): unknown {
+  const a0 = xaAsm(acc, movdqaXx(4n, src));
+  const a1 = xaMdPclmul(xaMdPclmul(a0, src, keyreg, 0n), 4n, keyreg, 17n);
+  return xaAsm(a1, pxorXx(dst, src), pxorXx(dst, 4n));
+}
+
+/**
+ * Emit `rt_crc32_ieee_hw(rdi=seed_u32, rsi=ptr, rdx=len16) -> rax=crc_u32` (len16 >= 64, multiple of 16).
+ * 4-way 64-byte PCLMULQDQ folding + 16-byte fold + 128->64->32 Barrett reduction for IEEE 0xEDB88320.
+ */
+// local
+function xaRtCrc32IeeeX64Ir(): unknown {
+  const a0 = xaAsm(
+    null,
+    label("rt_crc32_ieee_hw"),
+    subRi(4n, 24n),
+    movdquXm(0n, 6n, 0n),
+    movdquXm(1n, 6n, 16n),
+    movdquXm(2n, 6n, 32n),
+    movdquXm(3n, 6n, 48n),
+    movRr32(0n, 7n),
+    movRi(1n, 4294967295n),
+    xorRr(0n, 1n),
+    movqXr(4n, 0n),
+    pxorXx(0n, 4n),
+    addRi(6n, 64n),
+    subRi(2n, 64n),
+    cmpRi(2n, 64n),
+    jcc("b", 2n)
+  );
+  const a1 = xaAsm(xaMdLoadXmm128(a0, 5n, 0n, 0n, [1413753812n, 1n, 3336836502n, 1n]), label(1n));
+  const a2 = xaMdCrcFoldMem(xaMdCrcFoldMem(xaMdCrcFoldMem(xaMdCrcFoldMem(a1, 0n, 5n, 0n), 1n, 5n, 16n), 2n, 5n, 32n), 3n, 5n, 48n);
+  const a3 = xaMdLoadXmm128(xaAsm(a2, addRi(6n, 64n), subRi(2n, 64n), cmpRi(2n, 64n), jcc("ae", 1n), label(2n)), 6n, 0n, 0n, [1964611536n, 1n, 3433693342n, 0n]);
+  const a4 = xaMdCrcFoldReg(xaMdCrcFoldReg(xaMdCrcFoldReg(a3, 0n, 1n, 6n), 1n, 2n, 6n), 2n, 3n, 6n);
+  const a5 = xaAsm(
+    xaMdCrcFoldMem(xaAsm(a4, label(3n), cmpRi(2n, 16n), jcc("b", 4n)), 3n, 6n, 0n),
+    addRi(6n, 16n),
+    subRi(2n, 16n),
+    jmp(3n),
+    label(4n)
+  );
+  const a6 = xaAsm(
+    xaMdPclmul(xaMdSseShift(xaAsm(a5, movdqaXx(4n, 3n)), 115n, 3n, 4n, 8n), 3n, 6n, 16n),
+    pxorXx(3n, 4n)
+  );
+  const a7 = xaMdLoadXmm128(a6, 5n, 0n, 0n, [1674404132n, 1n, 0n, 0n]);
+  const a8 = xaAsm(
+    xaMdPclmul(xaMdSse2(xaMdSseShift(xaAsm(a7, movRi(0n, 4294967295n), movqXr(7n, 0n), movdqaXx(4n, 3n)), 115n, 3n, 4n, 4n), 219n, 3n, 7n), 3n, 5n, 0n),
+    pxorXx(3n, 4n)
+  );
+  const a9 = xaMdLoadXmm128(a8, 5n, 0n, 0n, [4144043585n, 1n, 3681617473n, 1n]);
+  const a10 = xaMdPclmul(xaMdSse2(xaMdPclmul(xaMdSse2(xaAsm(a9, movdqaXx(4n, 3n)), 219n, 3n, 7n), 3n, 5n, 0n), 219n, 3n, 7n), 3n, 5n, 16n);
+  return reverse(
+    xaAsm(
+      a10,
+      pxorXx(3n, 4n),
+      movqRx(0n, 3n),
+      shrRi(0n, 32n),
+      movRi(1n, 4294967295n),
+      xorRr(0n, 1n),
+      addRi(4n, 24n),
+      ret()
+    )
+  );
+}
+
+/** Horizontally reduce 8x u32 lanes of `ymm` (0 or 1) into zero-extended 32-bit GPR `dst` (8 or 9) via VEX ops. */
+// local
+function xaMdAdlerAvxHsum(acc: unknown, ymm: unknown, dst: unknown): unknown {
+  const a0 = xaMdVex(acc, 3n, 0n, 1n, 0n, 57n, ymm, 7n, 1n);
+  const a1 = xaMdVex(a0, 1n, 0n, 0n, ymm, 254n, ymm, 7n, -1n);
+  const a2 = xaMdVex(a1, 1n, 0n, 0n, 0n, 112n, 7n, ymm, 238n);
+  const a3 = xaMdVex(a2, 1n, 0n, 0n, ymm, 254n, ymm, 7n, -1n);
+  const a4 = xaMdVex(a3, 1n, 0n, 0n, 0n, 112n, 7n, ymm, 85n);
+  const a5 = xaMdVex(a4, 1n, 0n, 0n, ymm, 254n, ymm, 7n, -1n);
+  return xaMdVex(a5, 1n, 0n, 0n, 0n, 126n, ymm, dst, -1n);
+}
+
+/** Emit the AVX2 32-byte/iter body of `rt_adler32_hw` (r8=a, r9=b, rsi=ptr, rdx=len32 > 0); jumps to label 9 on exit. */
+// local
+function xaMdAdlerAvxOnto(acc: unknown): unknown {
+  const a0 = xaMdLoadYmm256(acc, 4n, 0n, 0n, [488513312n, 421141276n, 353769240n, 286397204n, 219025168n, 151653132n, 84281096n, 16909060n]);
+  const a1 = xaMdLoadYmm256(a0, 5n, 0n, 0n, [65537n, 65537n, 65537n, 65537n, 65537n, 65537n, 65537n, 65537n]);
+  const a2 = xaAsm(
+    a1,
+    vpxorYyy(6n, 6n, 6n),
+    label(1n),
+    movRr(10n, 2n),
+    shrRi(10n, 5n),
+    movRi(11n, 128n),
+    cmpRr(10n, 11n),
+    cmovcc("a", 10n, 11n),
+    movRr(11n, 10n),
+    shlRi(11n, 5n),
+    subRr(2n, 11n)
+  );
+  const a3 = xaAsm(
+    xaMdVex(xaMdVex(a2, 1n, 1n, 0n, 0n, 110n, 0n, 8n, -1n), 1n, 1n, 0n, 0n, 110n, 1n, 9n, -1n),
+    vpxorYyy(2n, 2n, 2n),
+    label(2n),
+    vmovdquYm(3n, 6n, 0n),
+    vpadddYyy(2n, 2n, 0n)
+  );
+  const a4 = xaMdVex(a3, 1n, 0n, 1n, 3n, 246n, 7n, 6n, -1n);
+  const a5 = xaMdVex(xaMdVex(xaAsm(a4, vpadddYyy(0n, 0n, 7n)), 2n, 0n, 1n, 3n, 4n, 3n, 4n, -1n), 1n, 0n, 1n, 3n, 245n, 3n, 5n, -1n);
+  const a6 = xaAsm(a5, vpadddYyy(1n, 1n, 3n), addRi(6n, 32n), subRi(10n, 1n), jcc("ne", 2n));
+  const a7 = xaAsm(xaMdVex(a6, 1n, 0n, 1n, 2n, 114n, 6n, 2n, 5n), vpadddYyy(1n, 1n, 2n));
+  const a8 = xaMdAdlerAvxHsum(xaMdAdlerAvxHsum(a7, 0n, 8n), 1n, 9n);
+  return xaAsm(
+    a8,
+    movRr(1n, 2n),
+    movRi(11n, 65521n),
+    movRr(0n, 8n),
+    xorRr(2n, 2n),
+    divR(11n),
+    movRr(8n, 2n),
+    movRr(0n, 9n),
+    xorRr(2n, 2n),
+    divR(11n),
+    movRr(9n, 2n),
+    movRr(2n, 1n),
+    cmpRi(2n, 0n),
+    jcc("ne", 1n),
+    vzeroupper(),
+    jmp(9n)
+  );
+}
+
+/** Emit the SSSE3 16-byte/iter body of `rt_adler32_hw` (label 5 entry, r8=a, r9=b, rsi=ptr, rdx=len16 > 0). */
+// local
+function xaMdAdlerSsse3Onto(acc: unknown): unknown {
+  const a0 = xaMdLoadXmm128(xaAsm(acc, label(5n)), 4n, 0n, 0n, [219025168n, 151653132n, 84281096n, 16909060n]);
+  const a1 = xaMdLoadXmm128(a0, 5n, 0n, 0n, [65537n, 65537n, 65537n, 65537n]);
+  const a2 = xaAsm(
+    a1,
+    pxorXx(6n, 6n),
+    label(6n),
+    movRr(10n, 2n),
+    shrRi(10n, 4n),
+    movRi(11n, 128n),
+    cmpRr(10n, 11n),
+    cmovcc("a", 10n, 11n),
+    movRr(11n, 10n),
+    shlRi(11n, 4n),
+    subRr(2n, 11n),
+    movqXr(0n, 8n),
+    movqXr(1n, 9n),
+    pxorXx(2n, 2n),
+    label(7n),
+    movdquXm(3n, 6n, 0n),
+    padddXx(2n, 0n),
+    movdqaXx(7n, 3n)
+  );
+  const a3 = xaMdSse2(xaMdSse38(xaAsm(xaMdSse2(a2, 246n, 7n, 6n), padddXx(0n, 7n)), 4n, 3n, 4n), 245n, 3n, 5n);
+  const a4 = xaAsm(
+    xaMdSseShift(xaAsm(a3, padddXx(1n, 3n), addRi(6n, 16n), subRi(10n, 1n), jcc("ne", 7n)), 114n, 6n, 2n, 4n),
+    padddXx(1n, 2n),
+    pshufdXxi(7n, 0n, 238n),
+    padddXx(0n, 7n),
+    pshufdXxi(7n, 0n, 85n),
+    padddXx(0n, 7n)
+  );
+  const a5 = xaMdEmitBytes(a4, [102n, 65n, 15n, 126n, 192n]);
+  const a6 = xaAsm(a5, pshufdXxi(7n, 1n, 238n), padddXx(1n, 7n), pshufdXxi(7n, 1n, 85n), padddXx(1n, 7n));
+  const a7 = xaMdEmitBytes(a6, [102n, 65n, 15n, 126n, 201n]);
+  return xaAsm(
+    a7,
+    movRr(1n, 2n),
+    movRi(11n, 65521n),
+    movRr(0n, 8n),
+    xorRr(2n, 2n),
+    divR(11n),
+    movRr(8n, 2n),
+    movRr(0n, 9n),
+    xorRr(2n, 2n),
+    divR(11n),
+    movRr(9n, 2n),
+    movRr(2n, 1n),
+    cmpRi(2n, 0n),
+    jcc("ne", 6n)
+  );
+}
+
+/**
+ * Emit `rt_adler32_hw(rdi=state_u32, rsi=ptr, rdx=len, rcx=mode) -> rax=state_u32`.
+ * mode == 2 runs AVX2 32B/iter (len % 32 == 0, len >= 32); mode == 1 runs SSSE3 16B/iter (len % 16 == 0, len >= 16).
+ */
+// local
+function xaRtAdler32X64Ir(): unknown {
+  const a0 = xaAsm(
+    null,
+    label("rt_adler32_hw"),
+    subRi(4n, 40n),
+    movRr(8n, 7n),
+    andRi(8n, 65535n),
+    movRr(9n, 7n),
+    shrRi(9n, 16n),
+    andRi(9n, 65535n),
+    cmpRi(1n, 2n),
+    jcc("ne", 5n)
+  );
+  const a1 = xaMdAdlerSsse3Onto(xaMdAdlerAvxOnto(a0));
+  return reverse(xaAsm(a1, label(9n), shlRi(9n, 16n), orRr(9n, 8n), movRr(0n, 9n), addRi(4n, 40n), ret()));
+}
+
+/** Dispatch hand-assembled x86-64 SysV `x64-hw-leaf` runtime leaves by routine name. */
+export function xaX64MediaLeafIr(fname: unknown): unknown {
+  if (al_equal(fname, "rt_media_hw_probe")) {
+    return xaRtMediaProbeX64Ir();
+  } else if (al_equal(fname, "rt_crc32_ieee_hw")) {
+    return xaRtCrc32IeeeX64Ir();
+  } else if (al_equal(fname, "rt_adler32_hw")) {
+    return xaRtAdler32X64Ir();
+  } else {
+    throw new Error(("xa-x64-media-leaf-ir: unknown x64-hw-leaf " + fname));
+  }
+}
+
+/** Shift every numeric local label (0=label, 5=jcc, 7=jmp) in a media leaf IR by `base` so labels stay unique across chunks. */
+// local
+function xaMdRebaseLbls(ir: unknown, base: unknown, acc: unknown): unknown {
+  if ((ir === null)) {
+    return reverse(acc);
+  } else {
+    const ins = head(ir);
+    const op = head(ins);
+    const ni = ((((op === 0n) || (op === 7n)) && numberp(nth(1n, ins))) ? [op, al_wrap((base + nth(1n, ins)))] : (((op === 5n) && numberp(nth(2n, ins))) ? [op, nth(1n, ins), al_wrap((base + nth(2n, ins)))] : ins));
+    return xaMdRebaseLbls(tail(ir), base, cons(ni, acc));
+  }
+}
+
+/** Compile one `x64-hw-leaf` media routine, reserving 16 unique numeric labels in `cmod` so XAO and .o bundles never collide. */
+export function xaX64CompileMediaLeaf(fname: unknown, cmod: unknown): unknown {
+  const bl = xaBeX64ReserveBlkLbls(16n, cmod);
+  const base = head(bl);
+  const cmod2 = tail(bl);
+  const ir = xaMdRebaseLbls(xaX64MediaLeafIr(fname), base, null);
+  return xaAirOk([ir, cmod2, [0n, 0n, 0n, sym("fast"), [null, 0n, true, 0n]]]);
+}
+
+/** Emit one 4-round Intel SHA-NI SHA-1 group g (0..19) with interleaved message-schedule expansion onto reversed acc. */
+// local
+function xaBeX64Sha1Group(g: unknown, acc: unknown): unknown {
+  const m0 = (3n + (g & 3n));
+  const m1 = (3n + ((g + 1n) & 3n));
+  const m2 = (3n + ((g + 2n) & 3n));
+  const m3 = (3n + ((g + 3n) & 3n));
+  const eCur = (((g & 1n) === 0n) ? 1n : 2n);
+  const eNxt = (((g & 1n) === 0n) ? 2n : 1n);
+  const imm = al_div(g, 5n);
+  const a1 = ((g < 4n) ? cons([156n, m0, 9n], cons([81n, m0, 6n, (g * 16n)], acc)) : acc);
+  const a2 = ((g === 0n) ? cons([154n, 1n, 3n], a1) : cons([240n, eCur, m0], a1));
+  const a3 = cons([152n, eNxt, 0n], a2);
+  const a4 = (((g >= 3n) && (g <= 18n)) ? cons([242n, m1, m0], a3) : a3);
+  const a5 = cons([239n, 0n, eCur, imm], a4);
+  const a6 = (((g >= 1n) && (g <= 16n)) ? cons([241n, m3, m0], a5) : a5);
+  if (((g >= 2n) && (g <= 17n))) {
+    return cons([168n, m2, m0], a6);
+  } else {
+    return a6;
+  }
+}
+
+/** Tail-recursively emit all 20 4-round SHA-NI SHA-1 groups (rounds 0..79). */
+// local
+function xaBeX64Sha1Groups(g: unknown, acc: unknown): unknown {
+  if ((g >= 20n)) {
+    return acc;
+  } else {
+    return xaBeX64Sha1Groups((g + 1n), xaBeX64Sha1Group(g, acc));
+  }
+}
+
+/**
+ * Emit the frameless x86-64 SHA-NI multi-block SHA-1 leaf `rt_sha1_blocks_shani(rdi=st_u32x5, rsi=msg, rdx=nblks)`;
+ * preserves all callee-saved registers and zeroes rax and xmm0..xmm9 before returning.
+ */
+export function xaBeX64Sha1HwIr(lbl: unknown, lLp: unknown, lRet: unknown): unknown {
+  const __th_1 = [
+    [152n, 8n, 1n],
+    [152n, 7n, 0n],
+    [0n, lLp],
+    [155n, 9n, 9n, 27n],
+    [180n, 9n, "m4b_shani_shuf"],
+    [155n, 1n, 1n, 21n],
+    [79n, 1n, 0n],
+    [135n, 0n, 7n, 16n],
+    [155n, 0n, 0n, 27n],
+    [81n, 0n, 7n, 0n],
+    [5n, "le", lRet],
+    [10n, 2n, 0n],
+    [0n, lbl]
+  ];
+  const __th_2 = xaBeX64Sha1Groups(0n, __th_1);
+  const __th_3 = xaRevPrepend(
+    [
+      [240n, 1n, 8n],
+      [154n, 0n, 7n],
+      [11n, 6n, 64n],
+      [12n, 2n, 1n],
+      [5n, "ne", lLp],
+      [155n, 0n, 0n, 27n],
+      [151n, 7n, 0n, 0n],
+      [155n, 1n, 1n, 27n],
+      [80n, 0n, 1n],
+      [136n, 7n, 16n, 0n],
+      [163n, 0n, 0n],
+      [168n, 0n, 0n],
+      [168n, 1n, 1n],
+      [168n, 2n, 2n],
+      [168n, 3n, 3n],
+      [168n, 4n, 4n],
+      [168n, 5n, 5n],
+      [168n, 6n, 6n],
+      [168n, 7n, 7n],
+      [168n, 8n, 8n],
+      [168n, 9n, 9n],
+      [0n, lRet],
+      [21n]
+    ],
+    __th_2
+  );
+  return reverse(__th_3);
 }
 

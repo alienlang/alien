@@ -651,7 +651,10 @@ pub fn xa_be_x64_rt_nogc_p(rt_name: String) -> bool {
             115 => {
                 (
                     (rt_name == "rt_slice_chk") ||
-                    ((rt_name == "rt_str_range_eq") || (rt_name == "rt_sha256_blocks_shani"))
+                    (
+                        (rt_name == "rt_str_range_eq") ||
+                        ((rt_name == "rt_sha256_blocks_shani") || (rt_name == "rt_sha1_blocks_shani"))
+                    )
                 )
             }
             118 => {
@@ -1198,7 +1201,8 @@ pub fn xa_be_x64_rt_fixed_arity_2(rt_name: Val) -> Val {
             } else if ((rt_name == "rt_slice_chk") ||
                 (rt_name == "rt_str_range_to_str") ||
                 (rt_name == "rt_str_range_to_sym") ||
-                (rt_name == "rt_sha256_blocks_shani")) {
+                (rt_name == "rt_sha256_blocks_shani") ||
+                (rt_name == "rt_sha1_blocks_shani")) {
                 3
             } else if (rt_name == "rt_str_range_eq") {
                 4
