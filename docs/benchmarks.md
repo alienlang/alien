@@ -731,12 +731,12 @@ Measured on a single pinned AMD EPYC Genoa x86-64 core (`taskset -c 7`, 5 interl
 </p>
 
 - **Post-quantum ML-KEM-768 & ML-DSA-65 (ops/s, expanded keys matching OpenSSL `EVP_PKEY` and Go key objects):**
-  - ML-KEM-768: **34,196 ops/s** keygen, **64,434 ops/s** encapsulation, **40,393 ops/s** decapsulation (**1.77x-2.24x** OpenSSL, **2.34x-4.55x** Go).
-  - ML-DSA-65: **1,801 ops/s** signing and **17,710 ops/s** verification (**1.82x** and **3.32x** OpenSSL; **1.33x** and **3.77x** Go).
+  - ML-KEM-768: **35,646 ops/s** keygen, **67,549 ops/s** encapsulation, **42,317 ops/s** decapsulation (**1.78x-2.30x** OpenSSL, **2.36x-4.60x** Go).
+  - ML-DSA-65: **1,823 ops/s** signing and **16,692 ops/s** verification (**1.80x** and **3.07x** OpenSSL; **1.32x** and **3.49x** Go).
 - **Classical hashes, AEAD & ECC (MB/s or ops/s; AEAD rows time 16 KiB seal + open pairs):**
-  - SHA-256 **1,435 MB/s**, SHA3-256 **374 MB/s**, SHA-512 **633 MB/s**.
-  - AES-128-GCM **5,621 MB/s**, AES-256-GCM **5,082 MB/s**, ChaCha20-Poly1305 **1,165 MB/s**.
-  - X25519 **16,302 ops/s** (**1.11x** OpenSSL, **1.47x** Go). Ed25519 signs at **34,360 ops/s** and verifies at **15,227 ops/s**, ahead of OpenSSL but behind Go. P-256 signs at **26,848 ops/s** and verifies at **9,897 ops/s**, behind both baselines.
+  - SHA-256 **1,447 MB/s**, SHA3-256 **384 MB/s**, SHA-512 **642 MB/s**.
+  - AES-128-GCM **5,999 MB/s**, AES-256-GCM **5,436 MB/s**, ChaCha20-Poly1305 **1,195 MB/s**.
+  - X25519 **16,211 ops/s** (**1.07x** OpenSSL, **1.43x** Go). Ed25519 signs at **36,867 ops/s** and verifies at **15,281 ops/s**, ahead of OpenSSL but behind Go. P-256 signs at **28,868 ops/s** and verifies at **10,404 ops/s**, behind both baselines.
 - **Security disclaimer (new & still hardening):** Alien's built-in cryptography stack is new and still hardening. It is internally verified with **1,328** deduplicated public (**1,579** total across `AlienPrelude.lean` + 26 crypto files) Lean 4 `0 sorry` proofs, **86,437** differential and reference-oracle checks in the OpenSSL 3.5.9 audit baseline, and two-level constant-time taint analysis (`make verify-crypto`), but it has **not yet undergone an independent external cryptographic audit** and is **not FIPS 140-3 validated** ([`docs/CRYPTOGRAPHY.md`](CRYPTOGRAPHY.md), [`docs/CRYPTO-AUDIT-SCOPE.md`](CRYPTO-AUDIT-SCOPE.md)).
 
 #### Mobile Media Codecs (`png`, `webp_lossless` vs libpng 1.6.59, Wuffs & libwebp 1.6.0)
