@@ -128,7 +128,8 @@ pub fn xae_t12_len_sym_p(x: Val) -> bool {
 
 /// Rejects a symbolic length index that no enclosing generic header declares, so a typo never erases silently.
 pub fn xae_t12_chk_lenvar_scope(x: Val, tpset: Val, texpr: Val) -> Val {
-    if (al_truthy(&(xae_t12_len_sym_p(x))) && (!tpset.contains_key(string_downcase(x.to_string())))) {
+    if (al_truthy(&(xae_t12_len_sym_p(x))) &&
+        (!(al_truthy(&(xae_lr_tp_p(tpset, string_downcase(x.to_string()))))))) {
         xae_raise(concat("Type error: undeclared length variable ", string_downcase(x.to_string()), " in ", xae_format_sexp(texpr)))
     } else {
         true

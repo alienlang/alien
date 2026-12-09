@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 172 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 180 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -834,9 +834,9 @@ export function xaireBits32ToF64(u32: unknown): number {
   const rem1 = al_mod(u, p31);
   const exp = al_div(rem1, p23);
   const frac = al_mod(rem1, p23);
-  const mag = ((exp === 255n) ? ((frac === 0n) ? xaireF64Inf() : xaireF64Nan()) : ((exp === 0n) ? ((frac === 0n) ? f64(0n) : xaireF64Ldexp(f64(frac), -149n)) : xaireF64Ldexp(f64((p23 + frac)), (exp - 150n))));
-  if (al_truthy(xaireF64NanP(mag))) {
-    return mag;
+  const mag = ((exp === 255n) ? xaireF64Inf() : ((exp === 0n) ? ((frac === 0n) ? f64(0n) : xaireF64Ldexp(f64(frac), -149n)) : xaireF64Ldexp(f64((p23 + frac)), (exp - 150n))));
+  if ((exp === 255n)) {
+    return xaireBitsToF64(((sign * 9223372036854775808n) + 9218868437227405312n + (frac * 536870912n)));
   } else if ((sign === 1n)) {
     return (mag * f64(-1n));
   } else {
@@ -847,7 +847,10 @@ export function xaireBits32ToF64(u32: unknown): number {
 /** Rounds an f64 to IEEE-754 binary32 bits using exact round-to-nearest-even across normal and subnormal ranges. */
 export function xaireF64ToBits32(x: number): bigint {
   if (al_truthy(xaireF64NanP(x))) {
-    return 2143289344n;
+    const u = xaireF64ToBits(x);
+    const sign = al_div(u, 9223372036854775808n);
+    const payload = al_div(al_mod(u, 4503599627370496n), 536870912n);
+    return ((sign * 2147483648n) + 2139095040n + ((payload === 0n) ? 4194304n : payload));
   } else if ((x === xaireF64Inf())) {
     return 2139095040n;
   } else if ((x === xaireF64Ninf())) {
@@ -895,6 +898,51 @@ export function xaireF64ToBits32(x: number): bigint {
         }
       }
     }
+  }
+}
+
+/** Normalize the nonzero binary16 subnormal significand before rebiasing it to binary32. */
+// local
+function xaireF16Subnormal(frac: bigint, exp: bigint): bigint {
+  if ((frac < 1024n)) {
+    return xaireF16Subnormal(al_wrap((frac << 1n)), al_wrap((exp - 1n)));
+  } else {
+    return (al_wrap((exp << 23n)) | al_wrap(((frac & 1023n) << 13n)));
+  }
+}
+
+/** Widen raw binary16 bits to binary32, preserving NaN sign/payload and setting the quiet bit. */
+export function xaireF16WidenBits(bits: bigint): bigint {
+  const sign = al_wrap(((bits & 32768n) << 16n));
+  const exp = ((bits >> 10n) & 31n);
+  const frac = (bits & 1023n);
+  const mant = al_wrap((frac << 13n));
+  return (sign | ((exp === 0n) ? ((frac === 0n) ? 0n : xaireF16Subnormal(frac, 113n)) : ((exp === 31n) ? (2139095040n | ((frac === 0n) ? 0n : (mant | 4194304n))) : (al_wrap((al_wrap((exp + 112n)) << 23n)) | mant))));
+}
+
+/** Drop low significand bits without using the host floating-point rounding mode. */
+// local
+function xaireF16Rne(mant: bigint, shift: bigint): bigint {
+  const q = (mant >> (shift & 63n));
+  const den = al_wrap((1n << (shift & 63n)));
+  const r = (mant & al_wrap((den - 1n)));
+  const half = (den >> 1n);
+  if (((r > half) || ((r === half) && ((q & 1n) === 1n)))) {
+    return al_wrap((q + 1n));
+  } else {
+    return q;
+  }
+}
+
+/** Narrow raw binary32 to binary16 with one RNE step and a positive canonical NaN. */
+export function xaireF16NarrowBits(bits: bigint): bigint {
+  const sign = ((bits >> 16n) & 32768n);
+  const exp = ((bits >> 23n) & 255n);
+  const frac = (bits & 8388607n);
+  if (((exp === 255n) && (!(frac === 0n)))) {
+    return 32256n;
+  } else {
+    return (sign | ((exp >= 143n) ? 31744n : ((exp >= 113n) ? al_wrap((al_wrap((al_wrap((exp - 112n)) << 10n)) + xaireF16Rne(frac, 13n))) : ((exp >= 102n) ? xaireF16Rne((frac | 8388608n), al_wrap((126n - exp))) : 0n))));
   }
 }
 
@@ -1076,23 +1124,29 @@ export function xaireF64UnpackFin(x: number): XaaeIntList {
   }
 }
 
+/** Use the portable FMA NaN rather than relying on the host's invalid-operation sign and payload. */
+// local
+function xaireFmaNan(): number {
+  return xaireBitsToF64(9221120237041090560n);
+}
+
 /** Computes single-rounding IEEE-754 fused multiply-add (a*b + c) for f64/f32 using exact BigInt arithmetic and sticky bits. */
 export function xaireFmaCore(a: number, b: number, c: number, isF32: boolean): number {
   if ((al_truthy(xaireF64NanP(a)) || al_truthy(xaireF64NanP(b)) || al_truthy(xaireF64NanP(c)))) {
-    return xaireF64Nan();
+    return xaireFmaNan();
   } else if (((a === xaireF64Inf()) ||
     (a === xaireF64Ninf()) ||
     (b === xaireF64Inf()) ||
     (b === xaireF64Ninf()))) {
     if (((a === f64(0n)) || (b === f64(0n)))) {
-      return xaireF64Nan();
+      return xaireFmaNan();
     } else {
       const p = (a * b);
       const pneg = al_bool((p < f64(0n)));
       if (((c === xaireF64Inf()) && al_truthy(pneg))) {
-        return xaireF64Nan();
+        return xaireFmaNan();
       } else if (((c === xaireF64Ninf()) && (!al_truthy(pneg)))) {
-        return xaireF64Nan();
+        return xaireFmaNan();
       } else {
         return p;
       }
@@ -3017,7 +3071,7 @@ export function xaireValLen(v: unknown, deadGens: XaaeGenSet, mem: XaaeMemMap): 
   }
 }
 
-/** Dynamically verifies a single AIR §4.2 fact (fix, nonzero, kind, tag, range, len-of) under --check-facts. */
+/** Dynamically verifies a single AIR §4.2 fact (fix, nonzero, kind, tag, range, len-of, len-lin, shape) under --check-facts. */
 export function xaireCheckFact(v: unknown, fact: unknown, env: XaaeEnvMap, deadGens: XaaeGenSet, mem: XaaeMemMap, ctx: string): unknown {
   const [ok0, dv] = xaireDeref(v, deadGens);
   if ((ok0 === null)) {
@@ -3103,11 +3157,66 @@ export function xaireCheckFact(v: unknown, fact: unknown, env: XaaeEnvMap, deadG
           ]];
         }
       }
+    } else if (al_equal(hd, "len-lin")) {
+      return xaireCheckLenLin(v, fact, env, deadGens, mem, ctx);
+    } else if (al_equal(hd, "shape")) {
+      return xaireCheckShape(dv, al_str(nth(1n, fact)), ctx);
     } else {
       return [true, null];
     }
   } else {
     return [true, null];
+  }
+}
+
+/** Exact `K + sum C*len(P)` of the `(C P)` peer terms `ts` of a `len-lin` fact in `env`, or `(values nil err)`. */
+export function xaireLenLinRhs(ts: unknown, acc: unknown, env: XaaeEnvMap, deadGens: XaaeGenSet, mem: XaaeMemMap, ctx: string): unknown {
+  if ((ts === null)) {
+    return [true, acc];
+  } else {
+    const pn = al_str(nth(1n, head(ts)));
+    if ((!env.has(pn))) {
+      return [null, [sym("fact-fail"), (ctx + ": len-lin peer not in scope: " + pn)]];
+    } else {
+      const [ok, l] = xaireValLen((env.get(pn) ?? null), deadGens, mem);
+      if ((ok === null)) {
+        return [null, l];
+      } else if ((!numberp(l))) {
+        return [null, [sym("fact-fail"), (ctx + ": len-lin peer " + (pn + " has no length"))]];
+      } else {
+        return xaireLenLinRhs(tail(ts), (acc + (nth(0n, head(ts)) * l)), env, deadGens, mem, ctx);
+      }
+    }
+  }
+}
+
+/** Dynamically verifies a W13-C `(len-lin K (C P) ...)` claim under --check-facts with exact arithmetic. */
+export function xaireCheckLenLin(v: unknown, fact: unknown, env: XaaeEnvMap, deadGens: XaaeGenSet, mem: XaaeMemMap, ctx: string): unknown {
+  const [ok, l] = xaireValLen(v, deadGens, mem);
+  if ((ok === null)) {
+    return [null, l];
+  } else {
+    const [okr, rhs] = xaireLenLinRhs(tail(tail(fact)), nth(1n, fact), env, deadGens, mem, ctx);
+    if ((okr === null)) {
+      return [null, rhs];
+    } else if ((numberp(l) && (l === rhs))) {
+      return [true, null];
+    } else {
+      return [null, [sym("fact-fail"), (ctx + ": expected len-lin length " + (al_str(rhs) + (", got " + al_str(l))))]];
+    }
+  }
+}
+
+/** Dynamically verifies a W13-C `(shape NAME)` claim: the value is a struct whose name (or slot-0 symbol) is `NAME`. */
+export function xaireCheckShape(dv: unknown, nm: string, ctx: string): unknown {
+  const ok = (al_truthy(xaireTagHeadP(dv, sym("xaire-struct"))) ? al_equal(al_str(nth(1n, dv)), nm) : ((vecp(dv) && (al_len(dv) > 0n)) ? (() => {
+    const s0 = al_str(al_vec_ref(dv, 0n));
+    return (al_equal(s0, nm) || al_equal(s0, ("__struct_" + nm)));
+  })() : null));
+  if (al_truthy(ok)) {
+    return [true, null];
+  } else {
+    return [null, [sym("fact-fail"), (ctx + ": expected (shape " + (nm + ("), got " + xaireFormatVal(dv))))]];
   }
 }
 

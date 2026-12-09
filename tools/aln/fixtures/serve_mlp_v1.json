@@ -1,0 +1,1 @@
+{"format":"aln-mlp-v1","description":"Two-layer example MLP: 3 inputs, 2 outputs","input_dim":3,"layers":[{"weight":[[1,0],[0,1],[1,-1]],"bias":[0.5,-10],"activation":"relu"},{"weight":[[2,1],[0,1]],"bias":[0,1]}]}

@@ -47,16 +47,16 @@ static inline void am_arena_reset(AmArena *a) {
     a->used = 0;
 }
 
-/* True iff [p, p + n) lies inside the used region [base, base + used). */
-static inline bool am_arena_contains(const AmArena *a, const void *p, size_t n) {
-    if (a == NULL || a->base == NULL) return false;
-    uintptr_t b = (uintptr_t)a->base;
-    uintptr_t x = (uintptr_t)p;
-    if (x < b) return false;
-    uintptr_t off = x - b;
-    if (off > a->used) return false;
-    return n <= a->used - off;
+/* True iff [p, p + n) lies inside the used region [base, base + used).
+ * Single unsigned range subtraction catches p < base via wraparound. */
+#if defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)
+bool am_arena_contains(const AmArena *a, const void *p, size_t n);
+#else
+AM_OUT_LINK bool am_arena_contains(const AmArena *a, const void *p, size_t n) {
+    if (a == NULL || a->base == NULL || a->used < n) return false;
+    return ((uintptr_t)p - (uintptr_t)a->base) <= (a->used - n);
 }
+#endif
 
 /* True iff p points anywhere inside the arena's full capacity. */
 static inline bool am_arena_owns(const AmArena *a, const void *p) {
@@ -67,7 +67,10 @@ static inline bool am_arena_owns(const AmArena *a, const void *p) {
 }
 
 /* Allocates an 8-byte aligned raw block (no header). Returns NULL on OOM. */
-static inline void *am_arena_alloc_raw(AmArena *a, size_t bytes) {
+#if defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)
+void *am_arena_alloc_raw(AmArena *a, size_t bytes);
+#else
+AM_OUT_LINK void *am_arena_alloc_raw(AmArena *a, size_t bytes) {
     size_t need = am_align8(bytes);
     if (need < bytes || need > a->cap - a->used) {
         return NULL;
@@ -76,6 +79,7 @@ static inline void *am_arena_alloc_raw(AmArena *a, size_t bytes) {
     a->used += need;
     return p;
 }
+#endif
 
 /* Allocates a headered object with payload_len payload bytes (zero-filled). */
 static inline AmObjHdr *am_arena_alloc_obj(AmArena *a, uint8_t kind_tag, uint32_t payload_len) {

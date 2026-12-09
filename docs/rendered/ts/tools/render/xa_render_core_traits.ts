@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 160 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 162 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -523,8 +523,13 @@ export function xarInferArgTy(arg: unknown, stbl: unknown): unknown {
       al_equal(hn, "f64*") ||
       al_equal(hn, "f64/") ||
       al_equal(hn, "f64-sqrt") ||
-      al_equal(hn, "f64"))) {
+      al_equal(hn, "f64") ||
+      al_equal(hn, "f64-fma") ||
+      al_equal(hn, "f32-fma") ||
+      al_equal(hn, "f16-bits->f32"))) {
       return sym("f64");
+    } else if (al_equal(hn, "f32->f16-bits")) {
+      return sym("i64");
     } else if ((al_equal(hn, "cat") ||
       al_equal(hn, "str") ||
       al_equal(hn, "sub") ||
@@ -555,6 +560,60 @@ export function xarInferArgTy(arg: unknown, stbl: unknown): unknown {
   } else {
     return null;
   }
+}
+
+/** Select the exact scalar float helper in the target's naming convention, rejecting invalid arity. */
+export function xarFpxHelper(hn: string, n: bigint, lang: string): string {
+  const fma = xarStrEq2(hn, "f64-fma", "f32-fma");
+  if ((!(n === (al_truthy(fma) ? 3n : 1n)))) {
+    throw new Error((hn + ": expected " + (al_truthy(fma) ? "three operands" : "one operand")));
+  } else if (al_equal(lang, "go")) {
+    switch (hn) {
+      case "f64-fma":
+      {
+        return "alF64Fma";
+      }
+      case "f32-fma":
+      {
+        return "alF32Fma";
+      }
+      case "f16-bits->f32":
+      {
+        return "alF16Widen";
+      }
+      default:
+      {
+        return "alF16Narrow";
+      }
+    }
+  } else {
+    switch (hn) {
+      case "f64-fma":
+      {
+        return "al_f64_fma";
+      }
+      case "f32-fma":
+      {
+        return "al_f32_fma";
+      }
+      case "f16-bits->f32":
+      {
+        return "al_f16_widen";
+      }
+      default:
+      {
+        return "al_f16_narrow";
+      }
+    }
+  }
+}
+
+/** Keep the exact builtin dispatch separate from ordinary target name mangling. */
+export function xarFpxBuiltinP(hn: string): boolean {
+  return al_or(
+    xarStrEq2(hn, "f64-fma", "f32-fma"),
+    () => xarStrEq2(hn, "f16-bits->f32", "f32->f16-bits")
+  );
 }
 
 /**

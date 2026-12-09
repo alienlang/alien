@@ -136,13 +136,63 @@
        "(def- leak-sub1 ((k str)) -> i64 (if (eq (sub k 0 1) (sub \"A\" 0 1)) 1 0))\n"
        "(def- leak-sub-clamp ((k str)) -> i64 (if (eq (sub k 0 32) (sub \"A\" 0 1)) 1 0))\n"
        "(def- leak-sub-digest ((k str)) -> str (sub (sub (bytes-sha512 k) 0 32) 31 40))\n"
+       "(def- leak-mixed-f64 ((x f64) (k i64)) -> i64 (if (fx< k 5) (fx+ k 1) (fx- k 7)))\n"
        "(def- ok-sub-digest ((k str)) -> str (sub (sub (bytes-keccak-sponge k 72 6 64) 0 32) 4 8))\n"
+       "(def- ok-b2b-key ((k str)) -> str (bytes-blake2b \"msg\" 32 k))\n"
+       "(def- ok-b2b-param ((k str)) -> str (bytes-blake2b-param \"m\" 32 k k k))\n"
+       "(def- ok-b2b-sub ((k str)) -> str (sub (bytes-blake2b \"m\" 32 k) 4 8))\n"
+       "(def- leak-b2b-olen ((n i64)) -> str (bytes-blake2b \"m\" (fx+ 1 (fxand n 63)) \"\"))\n"
+       "(def- leak-b2b-param-olen ((n i64)) -> str (bytes-blake2b-param \"m\" (fx+ 1 (fxand n 63)) \"\" \"\" \"\"))\n"
+       "(def- leak-b2b-dig-data ((d str)) -> i64 (if (fx= (byte (bytes-blake2b d 32 \"\") 0) 0) 1 2))\n"
+       "(def- leak-b2b-dig-key ((k str)) -> i64 (if (fx= (byte (bytes-blake2b \"m\" 32 k) 0) 0) 1 2))\n"
+       "(def- leak-b2b-dig-salt ((s str)) -> i64 (if (fx= (byte (bytes-blake2b-param \"m\" 32 \"\" s \"\") 0) 0) 1 2))\n"
+       "(def- leak-b2b-dig-pers ((k str)) -> i64 (if (fx= (byte (bytes-blake2b-param \"m\" 32 \"\" \"\" k) 0) 0) 1 2))\n"
+       "(def- leak-b2b-sub ((k str)) -> str (sub (bytes-blake2b \"m\" 32 k) 31 40))\n"
+       "(def- ok-sha1-key ((k str)) -> str (bytes-sha1 k))\n"
+       "(def- ok-hmac-sha1 ((k str)) -> str (bytes-hmac-sha1 k \"msg\"))\n"
+       "(def- ok-sha1-sub ((k str)) -> str (sub (bytes-sha1 k) 4 8))\n"
+       "(def- ok-hmac-sha1-sub ((k str)) -> str (sub (bytes-hmac-sha1 k \"m\") 4 8))\n"
+       "(def- leak-sha1-dig ((k str)) -> i64 (if (fx= (byte (bytes-sha1 k) 0) 0) 1 2))\n"
+       "(def- leak-hmac-sha1-key ((k str)) -> i64 (if (fx= (byte (bytes-hmac-sha1 k \"m\") 0) 0) 1 2))\n"
+       "(def- leak-hmac-sha1-msg ((m str)) -> i64 (if (fx= (byte (bytes-hmac-sha1 \"k\" m) 0) 0) 1 2))\n"
+       "(def- leak-sha1-sub ((k str)) -> str (sub (bytes-sha1 k) 19 25))\n"
+       "(def- leak-hmac-sha1-sub ((k str)) -> str (sub (bytes-hmac-sha1 k \"m\") 19 25))\n"
+       "(def- ok-hmac256-init ((k str)) -> str (bytes-hmac-sha256-init k))\n"
+       "(def- ok-hmac256-keyed ((k str)) -> str (bytes-hmac-sha256-mac (bytes-hmac-sha256-init k) \"msg\"))\n"
+       "(def- ok-hmac256-init-sub ((k str)) -> str (sub (bytes-hmac-sha256-init k) 0 32))\n"
+       "(def- ok-hmac256-mac-sub ((k str)) -> str (sub (bytes-hmac-sha256-mac (bytes-hmac-sha256-init k) \"m\") 4 8))\n"
+       "(def- leak-hmac256-init ((k str)) -> i64 (if (fx= (byte (bytes-hmac-sha256-init k) 0) 0) 1 2))\n"
+       "(def- leak-hmac256-mac-key ((k str)) -> i64 (if (fx= (byte (bytes-hmac-sha256-mac (bytes-hmac-sha256-init k) \"m\") 0) 0) 1 2))\n"
+       "(def- leak-hmac256-mac-msg ((m str)) -> i64 (if (fx= (byte (bytes-hmac-sha256-mac (bytes-hmac-sha256-init \"k\") m) 0) 0) 1 2))\n"
+       "(def- leak-hmac256-init-sub ((k str)) -> str (sub (bytes-hmac-sha256-init k) 63 70))\n"
+       "(def- leak-hmac256-mac-sub ((k str)) -> str (sub (bytes-hmac-sha256-mac (bytes-hmac-sha256-init k) \"m\") 31 40))\n"
+       "(def- ok-modexp-base ((b str)) -> str (bytes-modexp-ct b \"e\" \"m\"))\n"
+       "(def- ok-modexp-exp ((e str)) -> str (bytes-modexp-ct \"b\" e \"m\"))\n"
+       "(def- ok-modexp-mod ((m str)) -> str (bytes-modexp-ct \"b\" \"e\" m))\n"
+       "(def- ok-modexp-all ((b str) (e str) (m str)) -> str (bytes-modexp-ct b e m))\n"
+       "(def- leak-modexp-base ((b str)) -> i64 (if (fx= (byte (bytes-modexp-ct b \"e\" \"m\") 0) 0) 1 2))\n"
+       "(def- leak-modexp-exp ((e str)) -> i64 (if (fx= (byte (bytes-modexp-ct \"b\" e \"m\") 0) 0) 1 2))\n"
+       "(def- leak-modexp-mod ((m str)) -> i64 (if (fx= (byte (bytes-modexp-ct \"b\" \"e\" m) 0) 0) 1 2))\n"
+       "(def- leak-modexp-sub ((e str)) -> str (sub (bytes-modexp-ct \"b\" e \"mmm\") 2 4))\n"
        "(def xa-cli-main () !io\n"
        "  (progn (print (leak-branch 3 4)) (print (leak-table \"abcdefgh\" 3)) (print (leak-div 3))\n"
        "         (print (leak-shift 3)) (print (leak-len 3)) (print (leak-alias 3 \"abcdefgh\"))\n"
        "         (print (leak-early-eq \"ab\" \"ab\" 0 2)) (print (leak-arg7 1 2 3 4 5 6 7 8))\n"
        "         (print (leak-arg9 1 2 3 4 5 6 7 8 9 10)) (print (leak-vlist 3)) (print (leak-sub1 \"A\"))\n"
-       "         (print (leak-sub-clamp \"A\")) (print (leak-sub-digest \"A\")) (print (ok-sub-digest \"A\")) 0))\n"))
+       "         (print (leak-sub-clamp \"A\")) (print (leak-sub-digest \"A\")) (print (leak-mixed-f64 1.0 3)) (print (ok-sub-digest \"A\"))\n"
+       "         (print (ok-b2b-key \"A\")) (print (ok-b2b-param \"A\")) (print (ok-b2b-sub \"A\"))\n"
+       "         (print (leak-b2b-olen 1)) (print (leak-b2b-param-olen 1)) (print (leak-b2b-dig-data \"A\"))\n"
+       "         (print (leak-b2b-dig-key \"A\")) (print (leak-b2b-dig-salt \"A\")) (print (leak-b2b-dig-pers \"A\")) (print (leak-b2b-sub \"A\"))\n"
+       "         (print (ok-sha1-key \"A\")) (print (ok-hmac-sha1 \"A\")) (print (ok-sha1-sub \"A\")) (print (ok-hmac-sha1-sub \"A\"))\n"
+       "         (print (leak-sha1-dig \"A\")) (print (leak-hmac-sha1-key \"A\")) (print (leak-hmac-sha1-msg \"A\"))\n"
+       "         (print (leak-sha1-sub \"A\")) (print (leak-hmac-sha1-sub \"A\"))\n"
+       "         (print (ok-hmac256-init \"A\")) (print (ok-hmac256-keyed \"A\"))\n"
+       "         (print (ok-hmac256-init-sub \"A\")) (print (ok-hmac256-mac-sub \"A\"))\n"
+       "         (print (leak-hmac256-init \"A\")) (print (leak-hmac256-mac-key \"A\")) (print (leak-hmac256-mac-msg \"A\"))\n"
+       "         (print (leak-hmac256-init-sub \"A\")) (print (leak-hmac256-mac-sub \"A\"))\n"
+       "         (print (ok-modexp-base \"A\")) (print (ok-modexp-exp \"A\")) (print (ok-modexp-mod \"A\"))\n"
+       "         (print (ok-modexp-all \"A\" \"A\" \"A\")) (print (leak-modexp-base \"A\")) (print (leak-modexp-exp \"A\"))\n"
+       "         (print (leak-modexp-mod \"A\")) (print (leak-modexp-sub \"A\")) 0))\n"))
 
 ;; x86-64 coalesced bounds window: r14 <u len << 3 and r14 - 96 >= 0 (test/js), then past a label a store of the
 ;; secret at lane r14 + off and a branch on the reloaded length word (PASS only for offsets inside the window).
@@ -168,6 +218,11 @@
     (list "store-alias-reload" "(1 3 7) (4 7 8) (4 6 0) (9 \"rt_b_i64_vec_make\") (1 1 0) (3 0 11 3) (2 2 1 11) (28 2 2) (5 \"e\" 1) (0 1) (21)"
           "jcc e on secret RFLAGS")
     (list "secret-idiv" "(1 0 7) (52) (4 1 7) (66 1) (21)" "variable-latency idiv")
+    (list "secret-div32-divisor" "(4 0 100) (4 2 0) (238 7) (21)" "variable-latency div-r32")
+    (list "secret-div32-dividend" "(1 0 7) (4 2 0) (4 1 7) (238 1) (21)" "variable-latency div-r32")
+    (list "secret-div32-rdx" "(4 0 100) (1 2 7) (4 1 7) (238 1) (21)" "variable-latency div-r32")
+    (list "public-div32" "(4 0 100) (4 2 0) (4 1 7) (238 1) (10 0 0) (5 \"e\" 1) (0 1) (21)" "")
+    (list "public-div32-keeps-flags" "(10 7 0) (4 0 100) (4 2 0) (4 1 7) (238 1) (5 \"e\" 1) (0 1) (21)" "jcc e on secret RFLAGS")
     (list "secret-cl-shift" "(1 1 7) (4 0 1) (57 0) (21)" "secret variable shift count in cl")
     (list "secret-table-lookup" "(15 1 \"tbl\") (40 0 1 7 0) (21)" "secret index register in memory operand")
     (list "unaudited-rt-call" "(9 \"rt_b_str\") (21)" "unaudited runtime helper rt_b_str")
@@ -180,6 +235,8 @@
     (list "unaligned-store-reload" "(18 5) (1 5 4) (12 4 32) (4 0 0) (3 5 -16 0) (3 5 -8 0) (3 5 -4 7) (2 1 5 0) (10 1 0) (5 \"e\" 1) (0 1) (1 4 5) (19 5) (21)" "jcc e on secret RFLAGS")
     (list "caller-frame-straddle" "(18 5) (1 5 4) (12 4 32) (4 0 0) (3 5 -16 0) (3 5 -8 0) (3 5 4 7) (1 4 5) (19 5) (21)" "store into the caller frame")
     (list "stack-public-reload" "(18 5) (1 5 4) (12 4 32) (4 0 0) (3 5 -16 0) (3 5 -8 0) (3 5 -8 6) (2 1 5 -8) (10 1 0) (5 \"e\" 1) (0 1) (1 4 5) (19 5) (21)" "")
+    (list "x64-tcb-launder" "(70 0 0) (3 0 216 7) (70 1 216) (28 1 1) (5 \"e\" 1) (0 1) (4 0 0) (21)" "secret store into the thread control block")
+    (list "x64-glob-launder" "(15 0 \"my_glob\") (61 0) (61 0) (3 0 0 7) (16 1 \"my_glob\") (28 1 1) (5 \"e\" 1) (0 1) (4 0 0) (21)" "jcc e on secret RFLAGS")
     (list "fma-reads-dst" "(79 0 7) (79 1 6) (79 2 6) (175 0 1 2) (21)" "floating-point MIR opcode 175")
     (list "bswap-keeps-flags" "(10 7 0) (138 6) (5 \"e\" 1) (0 1) (21)" "jcc e on secret RFLAGS")
     (list "ror-keeps-flags" "(10 7 0) (137 6 1) (5 \"e\" 1) (0 1) (21)" "jcc e on secret RFLAGS")
@@ -368,7 +425,19 @@
           "non-CT-summarized function rt_b_str")
     (list "sub-neg-keeps-rs"
           "(air-module m (func f ((s val ((kind string)))) -> (val) (block entry ((s val ((kind string)))) (= (p1 i64) (l.sub (i 0) s)) (= (p2 i64) (l.sub (i 0) p1)) (= (r val) (call.rt (sym rt_b_str) p2)) (ret r))))"
-          "non-CT-summarized function rt_b_str")))
+          "non-CT-summarized function rt_b_str")
+    (list "neg-objrel-not-pub-meta"
+          "(air-module m (func f ((s val ((kind string)))) -> (i64) (block entry ((s val ((kind string)))) (= (v i64) (l.load (type i64) s (i -18))) (= (c b1) (l.ne v (i 0))) (br c (b1) (b2))) (block b1 () (ret (i 1))) (block b2 () (ret (i 0)))))"
+          "secret branch condition")
+    (list "aead-seal-iv-secret-len"
+          "(air-module m (func f ((s val ((kind string)))) -> (val) (block entry ((s val ((kind string)))) (= (b i64) (l.load (type i64) s (i 14))) (= (p ptr) (l.alloc (i 32) (i 0))) (l.store (type i64) p (i 8) b) (= (pt val) (l.tag p (i 2))) (= (r val) (call.rt (sym rt_b_bytes_aes128_gcm_seal_iv) s s s pt)) (ret r))))"
+          "secret string length passed to rt_b_bytes_aes128_gcm_seal_iv")
+    (list "blake2b-secret-len"
+          "(air-module m (func f ((s val ((kind string)))) -> (val) (block entry ((s val ((kind string)))) (= (b i64) (l.load (type i64) s (i 14))) (= (p ptr) (l.alloc (i 32) (i 0))) (l.store (type i64) p (i 8) b) (= (pt val) (l.tag p (i 2))) (= (r val) (call.rt (sym rt_b_bytes_blake2b) pt (i 256) s)) (ret r))))"
+          "secret string length passed to rt_b_bytes_blake2b")
+    (list "sha1-secret-len"
+          "(air-module m (func f ((s val ((kind string)))) -> (val) (block entry ((s val ((kind string)))) (= (b i64) (l.load (type i64) s (i 14))) (= (p ptr) (l.alloc (i 32) (i 0))) (l.store (type i64) p (i 8) b) (= (pt val) (l.tag p (i 2))) (= (r val) (call.rt (sym rt_b_bytes_sha1) pt)) (ret r))))"
+          "secret message length passed to rt_b_bytes_sha1")))
 
 ;; Synthetic post-RA AArch64 MIR dump of one function xfn_t with the given instruction text and jump-table manifest.
 (def- a64-dump-jt ((insts str) (jtbls str)) -> str
@@ -391,7 +460,14 @@
     (list "a64-window-store" (a64-win "88") "")
     (list "a64-window-below" (a64-win "104") "cbz on secret register x1")
     (list "a64-secret-bcond" "(cmp-i 0 5) (bcond \"gt\" 1) (lbl 1) (ret)" "b.gt on secret NZCV flags (secret branch)")
+    (list "a64-subs-i-rd-eq-rn-no-launder"
+          "(subs-i 1 1 1) (bcond \"lo\" 1) (ret) (lbl 1) (cmp-i 1 10) (bcond \"lt\" 2) (ret) (lbl 2) (and-r 2 0 1) (ubfm 3 2 16 63) (cbnz 3 3) (lbl 3) (ret)"
+          "cbnz on secret register x3")
+    (list "a64-subs-r-rd-eq-rn-no-launder"
+          "(movz 4 1 0) (subs-r 1 1 4) (bcond \"lo\" 1) (ret) (lbl 1) (cmp-i 1 10) (bcond \"lt\" 2) (ret) (lbl 2) (and-r 2 0 1) (ubfm 3 2 16 63) (cbnz 3 3) (lbl 3) (ret)"
+          "cbnz on secret register x3")
     (list "a64-secret-cbz" "(cbz 0 1) (lbl 1) (ret)" "cbz on secret register x0 (secret branch)")
+    (list "a64-secret-ret-lr" "(mov-rr 30 0) (ret)" "ret on secret link register x30")
     (list "a64-secret-tbnz" "(tbnz 0 3 1) (lbl 1) (ret)" "tbnz on secret register x0 (secret branch)")
     (list "a64-public-cbz" "(cbz 1 1) (lbl 1) (ret)" "")
     (list "a64-cset-cbnz" "(cmp-i 0 0) (cset 1 \"eq\") (cbnz 1 1) (lbl 1) (ret)" "cbnz on secret register x1")
@@ -401,6 +477,9 @@
           "secret store into the thread control block")
     (list "a64-secret-sdiv" "(movz 1 7 0) (sdiv 2 1 0) (ret)" "secret operand to variable-latency sdiv")
     (list "a64-secret-udiv" "(movz 1 7 0) (udiv 2 0 1) (ret)" "secret operand to variable-latency udiv")
+    (list "a64-secret-udiv32-dividend" "(movz 1 7 0) (udiv32 2 0 1) (ret)" "secret operand to variable-latency udiv32")
+    (list "a64-secret-udiv32-divisor" "(movz 1 7 0) (udiv32 2 1 0) (ret)" "secret operand to variable-latency udiv32")
+    (list "a64-public-udiv32" "(movz 1 100 0) (movz 2 7 0) (udiv32 3 1 2) (cbz 3 1) (lbl 1) (ret)" "")
     (list "a64-secret-lslv" "(movz 1 1 0) (lslv 2 1 0) (ret)" "secret variable shift count in lslv")
     (list "a64-public-lslv" "(movz 1 3 0) (lslv 2 0 1) (ret)" "")
     (list "a64-csel-select" "(movz 1 1 0) (movz 2 2 0) (cmp-i 0 0) (csel 3 1 2 \"eq\") (csinc 4 1 2 \"ne\") (ret)" "")
@@ -539,9 +618,9 @@
 ;; P-256 audit fixture: x509_crypto with its import closure (including crypto_p256) and a driver reaching
 ;; the CT field/scalar code.
 (def- x509-fixture ((repo str)) -> str (!fs-ro)
-  (cat (bundle repo (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_field25519.aln"
-                          "lib/crypto_scalar25519.aln" "lib/crypto.aln" "lib/crypto_p256.aln"
-                          "lib/x509_crypto.aln"))
+  (cat (bundle repo (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_ecc_vm.aln"
+                          "lib/crypto_field25519.aln" "lib/crypto_scalar25519.aln" "lib/crypto.aln"
+                          "lib/crypto_p256.aln" "lib/x509_crypto.aln"))
        "(import x509_crypto :as xc)\n"
        "(def xa-cli-main () !io (progn (print (xc/p256-public-key \"01234567890123456789012345678901\")) 0))\n"))
 
@@ -574,21 +653,21 @@
 ;; their i64-vec state) and the whole fixed-base comb scalar multiplication.
 (def- x509-pass-specs () -> (list str)
   (list "crypto_p256/ct-sel:0x,1x,2x" "crypto_p256/borrow52:0x" "crypto_p256/ct-eq-mask:0x,1x"
-        "crypto_p256/ct-zero-mask:0x,1x,2x,3x,4x" "crypto_p256/comb-sel1:2x" "crypto_p256/limb-at:1x,2x,3x,4x,5x"
-        "crypto_p256/odd-digit:0x,1x,2x,3x,4x" "crypto_p256/even-mask:0s"
+        "crypto_p256/ct-zero-mask:0x,1x,2x,3x,4x" "crypto_p256/vm-load-digits:2x,3x,4x,5x,6x"
+        "crypto_p256/limb-at:1x,2x,3x,4x,5x" "crypto_p256/odd-digit:0x,1x,2x,3x,4x" "crypto_p256/even-mask:0s"
         "crypto_p256/fe-sub-p-if-ge:0x,1x,2x,3x,4x,5x" "crypto_p256/sn-sub-n-if-ge:0x,1x,2x,3x,4x,5x"
-        "crypto_p256/fe-wide:0x,1x,2x,3x,4x" "crypto_p256/comb-sel5:2x" "crypto_p256/divsteps:1x,2x,3x,4x,5x,6x,7x"
+        "crypto_p256/fe-wide:0x,1x,2x,3x,4x" "crypto_p256/divsteps:1x,2x,3x,4x,5x,6x,7x"
         "crypto_p256/be32-limbs:0s" "crypto_p256/sn-neg:0x,1x,2x,3x,4x" "crypto_p256/comb-odd:0s"
         "crypto_p256/fe-mul:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x" "crypto_p256/fe-sqr:0x,1x,2x,3x,4x"
         "crypto_p256/fe-add:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x" "crypto_p256/fe-sub:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x"
         "crypto_p256/fe-inv:0x,1x,2x,3x,4x" "crypto_p256/sn-mul:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x"
-        "crypto_p256/sn-inv-std:0x,1x,2x,3x,4x" "crypto_p256/comb-mul:0s"))
+        "crypto_p256/sn-inv-std:0x,1x,2x,3x,4x" "crypto_p256/comb-mul-vm:0s"))
 
 ;; Classical and post-quantum audit fixture: the crypto / crypto_hpke / crypto_mldsa stacks with test-only probes
 ;; injected into module scope (so private kernels stay compiled and reachable on every target) and a driver.
 (def- cov-fixture ((repo str)) -> str (!fs-ro)
-  (cat (bundle repo (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_field25519.aln"
-                          "lib/crypto_scalar25519.aln"))
+  (cat (bundle repo (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_ecc_vm.aln"
+                          "lib/crypto_field25519.aln" "lib/crypto_scalar25519.aln"))
        (inject (read-file (cat repo "/lib/crypto.aln")) "chacha-qr-probe" (cov-crypto-probe)) "\n"
        (bundle repo (list "lib/crypto_sha3.aln" "lib/crypto_mlkem_ntt.aln" "lib/crypto_mlkem.aln"
                           "lib/crypto_aes_ct.aln"))
@@ -602,8 +681,8 @@
        "  (kem/ct-select-bytes (kem/ct-diff-mask ct ct2) kbar kprime))\n"
        "(def xa-cli-main () !io\n"
        "  (let ((k \"0123456789abcdef0123456789abcdef\") (n \"0123456789ab\"))\n"
-       "    (progn (print (f/ed-comb-entry 3 5)) (print (f/x25519-base-raw k)) (print (f/ed-base-encode5 (f/x25519-clamp-scalar k)))
-           (print (c/x25519 k k)) (print (c/chacha20-poly1305-seal k n k k))\n"
+       "    (progn (print (f/x25519-base-raw k)) (print (f/ed-base-encode5 (f/x25519-clamp-scalar k)))\n"
+       "           (print (c/x25519 k k)) (print (c/chacha20-poly1305-seal-span k n k k 0 (len k)))\n"
        "           (print (c/poly1305-mac k k)) (print (c/chacha-qr-probe 1 2 3 4)) (print (hp/ghash-mul-probe 1 2 3 4 5 6 7 8))\n"
        "           (print (kem-fo-probe k k k k)) (print (dn/make-hint 1 2 95232)) (print (dsa/dsa-reject-probe k))\n"
        "           (print (dsa/dsa-fused-probe k)) (print (dsa/dsa-w-high-probe k))\n"
@@ -657,12 +736,10 @@
 ;; limb update, full-block loop, freeze and finish, the GHASH GF(2^128) multiply, ML-KEM FO implicit rejection,
 ;; and the ML-DSA signing kernels.
 (def- cov-pass-specs () -> (list str)
-  (list "crypto_field25519/ed-comb-entry:1x" "crypto_field25519/scalar-bit:0s"
+  (list "crypto_field25519/ed-comb-mul:0s" "crypto_field25519/scalar-bit:0s"
         "crypto_field25519/x25519-clamp-scalar:0s" "crypto_field25519/x25519-raw:0s"
         "crypto_field25519/x25519-raw:0s,1s" "crypto_field25519/x25519-base-raw:0s"
         "crypto_field25519/ed-base-encode5:0s"
-        "crypto_field25519/fp5-mul:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x"
-        "crypto_field25519/fp5-sqr:0x,1x,2x,3x,4x" "crypto_field25519/fp5-inv:0x,1x,2x,3x,4x"
         "crypto/chacha20-qr-word:1x,2x,3x,4x" "chacha-qr-probe:0x,1x,2x,3x" "crypto/chacha20-block-raw:0s"
         "crypto/poly1305-clamp-limb:0x" "crypto/poly1305-mulred-limb:1x,2x,3x,4x,5x,6x,7x,8x,9x,10x,11x,12x,13x,14x"
         "crypto/poly1305-freeze-limb:1x,2x,3x,4x,5x" "crypto/poly1305-finish:0s,1x,2x,3x,4x,5x"
@@ -677,13 +754,15 @@
   (let ((p256 (read-file (cat repo "/lib/crypto_p256.aln")))
         (aes (read-file (cat repo "/lib/crypto_aes_ct.aln")))
         (dsa (read-file (cat repo "/lib/crypto_mldsa_ntt.aln"))))
-    (cat (bundle repo (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_field25519.aln"
-                            "lib/crypto_scalar25519.aln" "lib/crypto.aln"))
+    (cat (bundle repo (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_ecc_vm.aln"
+                            "lib/crypto_field25519.aln" "lib/crypto_scalar25519.aln" "lib/crypto.aln"))
          (mutate (mutate p256 "(module crypto_p256" "(module mut1_p256")
-                 "(ct-sel (ct-eq-mask m a) l (at tbl (fx+ base (fx* m 10))))" "(if (fx= m a) (at tbl (fx+ base (fx* m 10))) l)")
+                 "(put (put st (fx+ 220 jj) a) (fx+ 284 jj) (fxand s 1))"
+                 "(if (fx< d 0) (put (put st (fx+ 220 jj) a) (fx+ 284 jj) 1) (put (put st (fx+ 220 jj) a) (fx+ 284 jj) 0))")
          "\n"
          (mutate (mutate p256 "(module crypto_p256" "(module mut2_p256")
-                 "(at tbl (fx+ base (fx* m 10)))" "(at tbl (fx+ base (fx* a 10)))")
+                 "(put (put st (fx+ 220 jj) a) (fx+ 284 jj) (fxand s 1))"
+                 "(put (put st (fx+ 220 a) a) (fx+ 284 jj) (fxand s 1))")
          "\n"
          (mutate (mutate aes "(module crypto_aes_ct" "(module mut_aes_ct")
                  "(fxxor (fxxor xt v) (fxxor (rot-r2 tt) rk))" "(if (fx= rk 0) xt (fxxor (fxxor xt v) (fxxor (rot-r2 tt) rk)))")
@@ -709,7 +788,8 @@
 ;; Mutants that must FAIL: a secret branch and a secret index in the P-256 comb scan, a secret branch in the AES
 ;; MixColumns output plane and a secret-length allocation in ML-DSA decompose-ct.
 (def- mut-findings () -> (list (list str))
-  (list (list "mut1_p256/comb-sel1:2x" "secret branch") (list "mut2_p256/comb-sel1:2x" "secret index")
+  (list (list "mut1_p256/vm-load-digits:2x,3x,4x,5x,6x" "secret branch")
+        (list "mut2_p256/vm-load-digits:2x,3x,4x,5x,6x" "secret index")
         (list "mut_aes_ct/mix-out:0x,1x,2x,3x" "secret branch")
         (list "mut_mldsa_ntt/decompose-ct:0x" "secret allocation length")))
 
@@ -717,7 +797,7 @@
 ;; DecapsKey and ML-DSA over SignState, with test-only probes (decapsulation core, signing-kernel paths, one secret
 ;; branch, one secret index and one public-field branch per struct) injected into module scope.
 (def- st-fixture ((repo str)) -> str (!fs-ro)
-  (cat (bundle repo (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_field25519.aln"
+  (cat (bundle repo (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_ecc_vm.aln" "lib/crypto_field25519.aln"
                           "lib/crypto_scalar25519.aln"))
        (inject (read-file (cat repo "/lib/crypto.aln")) "ed-add-probe ed-double-probe ed-branch-probe ed-index-probe ed-pub-probe" (st-ed-probe)) "\n"
        (bundle repo (list "lib/crypto_sha3.aln" "lib/crypto_mlkem_ntt.aln"))
@@ -834,6 +914,78 @@
 (def- no-ct-lines ((out str)) -> str
   (let ((k (string-find out "CT-CHECK " 0))) (if (fx< k 0) out (sub out 0 k))))
 
+;; Live audit of the newly landed crypto builtins (AES-GCM-IV seal/open, BLAKE2b / -param, SHA-1, HMAC-SHA1,
+;; AES-ECB, ChaCha20-Poly1305) plus real pure-Alien helpers from lib/argon2.aln and lib/crypto_safe.aln.
+(def- newb-fixture ((repo str)) -> str (!fs-ro)
+  (let ((a2 (read-file (cat repo "/lib/argon2.aln")))
+        (cs (read-file (cat repo "/lib/crypto_safe.aln"))))
+    (cat
+      (extract-defs a2 (list "blake2b-512" "xor-pad128"))
+      (extract-defs cs (list "rev-into" "padded" "rev-blocks" "mulx-ghash" "mulx-loop"))
+      "(def ct-aes128-iv-seal ((k str) (iv str) (aad str) (pt str)) -> str (bytes-aes128-gcm-seal-iv k iv aad pt))\n"
+      "(def ct-aes128-iv-open ((k str) (iv str) (aad str) (ct str)) -> i64\n"
+      "  (let ((pt (bytes-aes128-gcm-open-iv k iv aad ct))) (if (null pt) -1 (byte pt 0))))\n"
+      "(def ct-aes256-iv-seal ((k str) (iv str) (aad str) (pt str)) -> str (bytes-aes256-gcm-seal-iv k iv aad pt))\n"
+      "(def ct-aes256-iv-open ((k str) (iv str) (aad str) (ct str)) -> i64\n"
+      "  (let ((pt (bytes-aes256-gcm-open-iv k iv aad ct))) (if (null pt) -1 (byte pt 0))))\n"
+      "(def ct-aes128-ecb ((k str) (blk str)) -> str (bytes-aes128-ecb-block k blk))\n"
+      "(def ct-chacha-seal ((k str) (n str) (aad str) (pt str)) -> str (bytes-chacha20-poly1305-seal k n aad pt))\n"
+      "(def ct-chacha-open ((k str) (n str) (aad str) (ct str)) -> i64\n"
+      "  (let ((pt (bytes-chacha20-poly1305-open k n aad ct))) (if (null pt) -1 (byte pt 0))))\n"
+      "(def ct-blake2b ((d str) (k str)) -> str (bytes-blake2b d 32 k))\n"
+      "(def ct-blake2b-p ((d str) (k str) (sa str) (pe str)) -> str (bytes-blake2b-param d 32 k sa pe))\n"
+      "(def ct-sha1 ((d str)) -> str (bytes-sha1 d))\n"
+      "(def ct-hmac-sha1 ((k str) (m str)) -> str (bytes-hmac-sha1 k m))\n"
+      "(def ct-b2b-512 ((m str)) -> str (blake2b-512 m))\n"
+      "(def ct-mulx ((r str)) -> str (mulx-ghash r))\n"
+      "(def ct-rev-blks ((s str)) -> str (rev-blocks s))\n"
+      "(def neg-aes128-iv-seal-br ((k str) (iv str) (aad str) (pt str)) -> i64\n"
+      "  (if (fx= (at (bytes-aes128-gcm-seal-iv k iv aad pt) 0) 0) 1 2))\n"
+      "(def neg-aes256-iv-open-br ((k str) (iv str) (aad str) (ct str)) -> i64\n"
+      "  (let ((pt (bytes-aes256-gcm-open-iv k iv aad ct))) (if (null pt) 0 (if (fx= (byte pt 0) 0) 1 2))))\n"
+      "(def neg-blake2b-br ((d str) (k str)) -> i64 (if (fx= (at (bytes-blake2b d 32 k) 0) 0) 1 2))\n"
+      "(def neg-blake2b-olen ((d str) (n i64) (k str)) -> str (bytes-blake2b d n k))\n"
+      "(def neg-blake2b-p-br ((d str) (k str) (sa str) (pe str)) -> i64\n"
+      "  (if (fx= (at (bytes-blake2b-param d 32 k sa pe) 0) 0) 1 2))\n"
+      "(def neg-blake2b-p-olen ((d str) (n i64) (k str) (sa str) (pe str)) -> str (bytes-blake2b-param d n k sa pe))\n"
+      "(def neg-sha1-br ((d str)) -> i64 (if (fx= (at (bytes-sha1 d) 0) 0) 1 2))\n"
+      "(def neg-hmac-sha1-br ((k str) (m str)) -> i64 (if (fx= (at (bytes-hmac-sha1 k m) 0) 0) 1 2))\n"
+      "(def neg-mulx-br ((r str)) -> i64 (if (fx= (at (mulx-ghash r) 0) 0) 1 2))\n"
+      "(def xa-cli-main () !io\n"
+      "  (let ((k16 \"0123456789abcdef\") (k32 \"0123456789abcdef0123456789abcdef\") (iv \"0123456789ab\"))\n"
+      "    (progn (print (len (ct-aes128-iv-seal k16 iv \"\" k16))) (print (ct-aes128-iv-open k16 iv \"\" k32))\n"
+      "           (print (len (ct-aes256-iv-seal k32 iv \"\" k16))) (print (ct-aes256-iv-open k32 iv \"\" k32))\n"
+      "           (print (len (ct-aes128-ecb k16 k16))) (print (len (ct-chacha-seal k32 iv \"\" k16)))\n"
+      "           (print (ct-chacha-open k32 iv \"\" k32)) (print (len (ct-blake2b k16 k16)))\n"
+      "           (print (len (ct-blake2b-p k16 k16 k16 k16))) (print (len (ct-sha1 k16)))\n"
+      "           (print (len (ct-hmac-sha1 k16 k16))) (print (len (ct-b2b-512 k16)))\n"
+      "           (print (len (ct-mulx k16))) (print (len (ct-rev-blks k16)))\n"
+      "           (print (neg-aes128-iv-seal-br k16 iv \"\" k16)) (print (neg-aes256-iv-open-br k32 iv \"\" k32))\n"
+      "           (print (neg-blake2b-br k16 k16)) (print (len (neg-blake2b-olen k16 32 k16)))\n"
+      "           (print (neg-blake2b-p-br k16 k16 k16 k16)) (print (len (neg-blake2b-p-olen k16 32 k16 k16 k16)))\n"
+      "           (print (neg-sha1-br k16)) (print (neg-hmac-sha1-br k16 k16)) (print (neg-mulx-br k16)) 0)))\n")))
+
+;; Positive CT specs for the newly landed builtins and pure-Alien library helpers (PASS on both targets).
+(def- newb-pass-specs () -> (list str)
+  (list "ct-aes128-iv-seal:0s,1s,3s" "ct-aes128-iv-open:0s,1s,3s"
+        "ct-aes256-iv-seal:0s,1s,3s" "ct-aes256-iv-open:0s,1s,3s"
+        "ct-aes128-ecb:0s,1s" "ct-chacha-seal:0s,1s,3s" "ct-chacha-open:0s,1s,3s"
+        "ct-blake2b:0s,1s" "ct-blake2b-p:0s,1s,2s,3s"
+        "ct-sha1:0s" "ct-hmac-sha1:0s,1s"
+        "ct-b2b-512:0s" "ct-mulx:0s" "ct-rev-blks:0s"))
+
+;; Negative controls for the newly landed builtins and pure-Alien helpers (MUST FAIL on both targets).
+(def- newb-findings () -> (list (list str))
+  (list (list "neg-aes128-iv-seal-br:0s,1s,3s" "secret branch")
+        (list "neg-aes256-iv-open-br:0s,1s,3s" "secret branch")
+        (list "neg-blake2b-br:0s,1s" "secret branch")
+        (list "neg-blake2b-olen:1x" "secret output length passed to rt_b_bytes_blake2b")
+        (list "neg-blake2b-p-br:2s" "secret branch")
+        (list "neg-blake2b-p-olen:1x" "secret output length passed to rt_b_bytes_blake2b_param")
+        (list "neg-sha1-br:0s" "secret branch")
+        (list "neg-hmac-sha1-br:0s" "secret branch")
+        (list "neg-mulx-br:0s" "secret branch")))
+
 ;; All live crypto audits on one target: (pair fails count).
 (def- check-audits ((ivf str) (comp str) (dir str) (repo str) (a64-p bool)) -> (pair (list str) i64) (!fs-ro !fs !exec)
   (sum-groups
@@ -841,7 +993,8 @@
           (check-audit ivf comp (cat dir "/ct_x509.aln") (x509-fixture repo) (x509-pass-specs) nil a64-p)
           (check-audit ivf comp (cat dir "/ct_cov.aln") (cov-fixture repo) (cov-pass-specs) nil a64-p)
           (check-audit ivf comp (cat dir "/ct_mut.aln") (mut-fixture repo) nil (mut-findings) a64-p)
-          (check-audit ivf comp (cat dir "/ct_struct.aln") (st-fixture repo) (st-pass-specs) (st-findings) a64-p))
+          (check-audit ivf comp (cat dir "/ct_struct.aln") (st-fixture repo) (st-pass-specs) (st-findings) a64-p)
+          (check-audit ivf comp (cat dir "/ct_newb.aln") (newb-fixture repo) (newb-pass-specs) (newb-findings) a64-p))
     nil 0))
 
 ;; Report block of spec at optimization tag ("O1", "O2" or "dump") in the verifier output: the header line and
@@ -923,8 +1076,33 @@
                       (list "leak-arg9:9" "secret branch")
                       (list "leak-vlist:0x" "secret list content passed to rt_b_i64_vec_from_list")
                       (list "leak-sub1:0s" "possible 1-byte result") (list "leak-sub-clamp:0s" "possible 1-byte result")
-                      (list "leak-sub-digest:0s" "possible 1-byte result")))
-         (pass (list "ok-sub-digest:0s"))
+                      (list "leak-sub-digest:0s" "possible 1-byte result")
+                      (list "leak-mixed-f64:1x" "secret branch")
+                      (list "leak-b2b-olen:0" "secret output length passed to rt_b_bytes_blake2b")
+                      (list "leak-b2b-param-olen:0" "secret output length passed to rt_b_bytes_blake2b_param")
+                      (list "leak-b2b-dig-data:0s" "secret branch")
+                      (list "leak-b2b-dig-key:0s" "secret branch")
+                      (list "leak-b2b-dig-salt:0s" "secret branch")
+                      (list "leak-b2b-dig-pers:0s" "secret branch")
+                      (list "leak-b2b-sub:0s" "possible 1-byte result")
+                      (list "leak-sha1-dig:0s" "secret branch")
+                      (list "leak-hmac-sha1-key:0s" "secret branch")
+                      (list "leak-hmac-sha1-msg:0s" "secret branch")
+                      (list "leak-sha1-sub:0s" "possible 1-byte result")
+                      (list "leak-hmac-sha1-sub:0s" "possible 1-byte result")
+                      (list "leak-hmac256-init:0s" "secret branch")
+                      (list "leak-hmac256-mac-key:0s" "secret branch")
+                      (list "leak-hmac256-mac-msg:0s" "secret branch")
+                      (list "leak-hmac256-init-sub:0s" "possible 1-byte result")
+                      (list "leak-hmac256-mac-sub:0s" "possible 1-byte result")
+                      (list "leak-modexp-base:0s" "secret branch")
+                      (list "leak-modexp-exp:0s" "secret branch")
+                      (list "leak-modexp-mod:0s" "secret branch")
+                      (list "leak-modexp-sub:0s" "possible 1-byte result")))
+         (pass (list "ok-sub-digest:0s" "ok-b2b-key:0s" "ok-b2b-param:0s" "ok-b2b-sub:0s"
+                     "ok-sha1-key:0s" "ok-hmac-sha1:0s" "ok-sha1-sub:0s" "ok-hmac-sha1-sub:0s"
+                     "ok-hmac256-init:0s" "ok-hmac256-keyed:0s" "ok-hmac256-init-sub:0s" "ok-hmac256-mac-sub:0s"
+                     "ok-modexp-base:0s" "ok-modexp-exp:0s" "ok-modexp-mod:0s" "ok-modexp-all:0s,1s,2s"))
          (r (run-verify ivf (ct-args (append pass (map-firsts cases))
                                      (arch-args a64-p (list "--compiler" comp "--file" path "--ct-declassify" "leak-early-eq")))))
          (out (car r))

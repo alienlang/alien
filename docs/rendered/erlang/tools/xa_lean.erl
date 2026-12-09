@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 14 fns, 0 structs | 6 effectful]
+% [Alien pure view (erlang) | 15 fns, 0 structs | 7 effectful]
 % effects: sys-exec=3
 -module(alien_mod).
 -export([xal_run_self_test_in/2, xal_run_self_test/1, xal_print_help/0, xal_default_opts/0, xal_take_str/4, xal_parse_jobs_str/1, xal_take_jobs/2, xal_parse_args_loop/2, xal_format_stats/4, xal_run_extract_file/1, xa_cli_main/0]).
@@ -39,40 +39,31 @@ xal_run_self_test_in(Opts, TmpDir) ->
         false -> xal_st_cpus()
     end,
     Cap = case (Cpus >= 48) of
-        true -> 12;
+        true -> 16;
         false -> 8
     end,
     Njobs = xal_min2(Cpus, xal_min2(Cap, al_map_get_or(Opts, "jobs", 12))),
     Threads = xal_min2(3, al_wrap(al_div(xal_min2(24, Cpus), Njobs))),
-    AllOk = case al_truthy(xal_st_prelude_opaque()) of
+    PreOk = case al_truthy(xal_st_prelude_opaque()) of
         true ->
-            case al_truthy(xal_st_t18c_lean_erasure()) of
-                true ->
-                    case al_truthy(xal_st_mv_boxing()) of
-                        true ->
-                            case ((LeanBin =:= nil orelse LeanBin =:= []) orelse (Njobs =< 1)) of
-                                true -> xal_run_self_test_serial(LeanBin, TmpDir);
-                                false -> xal_run_self_test_parallel(LeanBin, TmpDir, Njobs, Threads)
-                            end;
-                        false -> nil
-                    end;
-                false -> nil
-            end;
+            case al_truthy(xal_st_t18c_lean_erasure()) of true -> xal_st_mv_boxing(); false -> nil end;
         false -> nil
     end,
+    Res = case al_truthy(PreOk) of
+        true -> xal_run_self_test_suites(LeanBin, TmpDir, Njobs, Threads);
+        false -> al_cons(nil, 0)
+    end,
+    AllOk = al_car(Res),
+    Skips = al_cdr(Res),
     Ms = xal_format_ms((sys_time_ns() - T0)),
     print(
-        ("SELF-TEST " ++ case al_truthy(AllOk) of
-            true ->
-                case (LeanBin =:= nil orelse LeanBin =:= []) of
-                    true -> "PASSED WITH 22 SKIPPED CHECKS (lean not found)";
-                    false -> "ALL PASSED"
-                end;
-            false -> "FAILED"
-        end ++ " in " ++ Ms ++ " ms" ++ case (LeanBin =:= nil orelse LeanBin =:= []) of
-            true -> " (22 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)";
-            false -> ""
-        end)
+        ("SELF-TEST " ++ case (not al_truthy(AllOk)) of
+            true -> "FAILED";
+            false -> case (Skips > 0) of
+                true -> ("PASSED WITH " ++ al_str(Skips) ++ " SKIPPED CHECKS (suite-level; lean not found; not counted as PASS)");
+                false -> "ALL PASSED"
+            end
+        end ++ " in " ++ Ms ++ " ms")
     ),
     case al_truthy(AllOk) of
         true -> 0;
@@ -117,8 +108,10 @@ xal_print_help() ->
     print("  --out <out.lean>     Output Lean 4 file path (default: stdout)"),
     print("  --module <Name>      Lean 4 namespace name (default: AlienExtracted)"),
     print("  --roots <a,b,...>    Extract only these definitions and their callees (module-qualified names optional)"),
+    print("  --emit-prelude       Emit standalone shared AlienPrelude.lean module"),
+    print("  --import-prelude     Import shared AlienPrelude instead of inlining the prelude"),
     print("  --lean <path>        Explicit lean4 binary path for --self-test"),
-    print("  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 or 12 by CPU affinity)"),
+    print("  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 on narrower hosts)"),
     print("  --stats              Print LEAN stats line"),
     print("  --self-test          Extract suite & verify live with Lean 4 kernel (0 sorry)"),
     print("  --help, -h           Show this help message"),
@@ -182,17 +175,23 @@ xal_parse_args_loop(Args, Opts) ->
                             true -> xal_take_str(A, Rest, Opts, "module");
                             false -> case (A =:= "--roots") of
                                 true -> xal_take_str(A, Rest, Opts, "roots");
-                                false -> case (A =:= "--lean") of
-                                    true -> xal_take_str(A, Rest, Opts, "lean");
-                                    false -> case (A =:= "--jobs") of
-                                        true -> xal_take_jobs(Rest, Opts);
-                                        false -> case (A =:= "--stats") of
-                                            true -> xal_parse_args_loop(Rest, al_put(Opts, "stats", true));
-                                            false -> case (A =:= "--self-test") of
-                                                true -> xal_parse_args_loop(Rest, al_put(Opts, "self-test", true));
-                                                false -> case (A =:= "--") of
-                                                    true -> al_cons(true, Opts);
-                                                    false -> al_cons(nil, ("unknown argument: " ++ A))
+                                false -> case (A =:= "--emit-prelude") of
+                                    true -> xal_parse_args_loop(Rest, al_put(Opts, "emit-prelude", true));
+                                    false -> case (A =:= "--import-prelude") of
+                                        true -> xal_parse_args_loop(Rest, al_put(Opts, "import-prelude", true));
+                                        false -> case (A =:= "--lean") of
+                                            true -> xal_take_str(A, Rest, Opts, "lean");
+                                            false -> case (A =:= "--jobs") of
+                                                true -> xal_take_jobs(Rest, Opts);
+                                                false -> case (A =:= "--stats") of
+                                                    true -> xal_parse_args_loop(Rest, al_put(Opts, "stats", true));
+                                                    false -> case (A =:= "--self-test") of
+                                                        true -> xal_parse_args_loop(Rest, al_put(Opts, "self-test", true));
+                                                        false -> case (A =:= "--") of
+                                                            true -> al_cons(true, Opts);
+                                                            false -> al_cons(nil, ("unknown argument: " ++ A))
+                                                        end
+                                                    end
                                                 end
                                             end
                                         end
@@ -277,7 +276,15 @@ xal_run_extract_file(Opts) ->
                     ModName = al_map_get_or(Opts, "module", "AlienExtracted"),
                     OutPath = al_map_get_or(Opts, "out", nil),
                     WantStats = al_map_get_or(Opts, "stats", nil),
-                    {values, Ok, Res, Dcnt, Lcnt} = xal_translate_program_roots(xal_t18c_lean_erase_forms(al_cdr(Pres), nil), ModName, nil, Roots),
+                    {values, Ok, Res, Dcnt, Lcnt} = xal_translate_program_roots(
+                        xal_t18c_lean_erase_forms(al_cdr(Pres), nil),
+                        ModName,
+                        case al_truthy(maps:get("import-prelude", Opts, nil)) of
+                            true -> open;
+                            false -> nil
+                        end,
+                        Roots
+                    ),
                     case (Ok =:= nil orelse Ok =:= []) of
                         true -> xal_err(Res);
                         false ->
@@ -303,7 +310,20 @@ xal_run_extract_file(Opts) ->
         end
     end.
 
-%% Exported `alien-lean` CLI entrypoint dispatching `--help`, `--self-test`, and single-file Lean 4 extraction.
+%% Emits the standalone shared AlienPrelude.lean module to `--out` or stdout.
+% local
+% !caps: (!io !fs)
+% -spec xal_run_emit_prelude(#{string() => any()}) -> integer().
+xal_run_emit_prelude(Opts) ->
+    OutPath = al_map_get_or(Opts, "out", nil),
+    Res = xal_emit_prelude_standalone(),
+    case (not (OutPath =:= nil orelse OutPath =:= [])) of
+        true -> write_file(OutPath, Res);
+        false -> xal_write_stdout(Res)
+    end,
+    0.
+
+%% Exported `alien-lean` CLI entrypoint dispatching `--help`, `--self-test`, `--emit-prelude`, and single-file Lean 4 extraction.
 % !caps: (!io !fs !exec !actors !try)
 xa_cli_main() ->
     Argv = sys_argv(),
@@ -327,7 +347,10 @@ xa_cli_main() ->
                         true -> xal_print_help();
                         false -> case al_truthy(maps:get("self-test", Opts, nil)) of
                             true -> xal_run_self_test(Opts);
-                            false -> xal_run_extract_file(Opts)
+                            false -> case al_truthy(maps:get("emit-prelude", Opts, nil)) of
+                                true -> xal_run_emit_prelude(Opts);
+                                false -> xal_run_extract_file(Opts)
+                            end
                         end
                     end
             end

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 7 fns, 0 structs | 5 effectful]
+// [Alien pure view (go) | 8 fns, 0 structs | 6 effectful]
 package acr_http_tls_buf
 
 // Alien semantics helpers used below
@@ -25,6 +25,33 @@ func alEq(a, b any) (eq bool) {
 }
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alAt(v any, i int64) any {
+	switch x := v.(type) {
+	case string:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []any:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	default:
+		return nil
+	}
+}
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -65,7 +92,7 @@ func alAssert(ok bool, kind string) { if !ok { panic(kind + " contract failed") 
 
 // module acr_http_tls_buf
 
-// export: tls-read-chunk, tls-tail, tls-gather-delim
+// export: tls-read-chunk, tls-read-chunk-dl, tls-tail, tls-gather-delim
 
 // import acr_tls as tls
 
@@ -96,40 +123,54 @@ func tlsChunkMsLeft(deadlineNs int64) int64 {
 	}
 }
 
-// Reads decrypted TLS application data, skipping up to rem-empty zero-length application-data records
-// inside one deadline. RFC 8446 5.1 permits an empty fragment: it carries no data and is NOT end of
-// stream, so it must keep the reader going rather than close the request like an authenticated
-// close_notify would.
+// Skip legal empty application records under one deadline. TLS reports every terminal failure as nil,
+// so classify expiry by the clock and never read again from a state whose read returned nil.
 // local
 // !caps: !io
-func tlsReadChunkLoop(conn tls.Tlsconnection, deadlineNs int64, remEmpty int64) P {
-	result := func() P {
-		rd := tls.acrTlsRead(conn, tlsChunkMsLeft(deadlineNs))
-		if (rd == nil) {
-			return nil
-		} else if alEq(alTail(rd), alSym("eof")) {
-			return alCons(alHead(rd), "")
-		} else if (!stringp(alTail(rd))) {
-			return nil
-		} else if (alLen(alTail(rd)) == 0) {
-			if (remEmpty <= 0) {
-				return nil
-			} else {
-				return tlsReadChunkLoop(alHead(rd), deadlineNs, alWrap((remEmpty - 1)))
-			}
-		} else {
-			return alCons(alHead(rd), alTail(rd))
+func tlsReadChunkLoop(conn tls.Tlsconnection, deadlineNs int64, remEmpty int64, poll bool) []any {
+	ms := tlsChunkMsLeft(deadlineNs)
+	rd := func() any { if ((ms == 0) && (!alTruthy(poll))) { return nil }; return tls.acrTlsRead(conn, ms) }()
+	if (rd == nil) {
+		return []any{
+			func() any { if (tlsChunkMsLeft(deadlineNs) == 0) { return alSym("timeout") }; return alSym("err") }(),
+			conn,
+			"",
 		}
-	}()
-	alAssert(alTruthy(pair(tls.tlsconnection, str)), "ensures")
-	return result
+	} else if alEq(alTail(rd), alSym("eof")) {
+		return []any{alSym("ok"), alHead(rd), ""}
+	} else if (!stringp(alTail(rd))) {
+		return []any{alSym("err"), alHead(rd), ""}
+	} else if (alLen(alTail(rd)) > 0) {
+		return []any{alSym("ok"), alHead(rd), alTail(rd)}
+	} else if (remEmpty > 0) {
+		return tlsReadChunkLoop(alHead(rd), deadlineNs, alWrap((remEmpty - 1)), poll)
+	} else {
+		_ = tls.acrTlsClose(alHead(rd))
+		return []any{alSym("err"), alHead(rd), ""}
+	}
 }
 
-// Reads one decrypted TLS application data chunk, returning (? (pair TLSConnection str)) where ""
-// means authenticated close_notify EOF (never an empty record).
+// Read one TLS chunk under an absolute deadline; negative deadlines are already expired, not infinite.
+// !caps: !io
+func tlsReadChunkDl(conn tls.Tlsconnection, deadlineNs int64) []any {
+	if (deadlineNs < 0) {
+		return []any{alSym("timeout"), conn, ""}
+	} else {
+		return tlsReadChunkLoop(conn, deadlineNs, 16, nil)
+	}
+}
+
+// Legacy chunk result collapsing timeout and error to nil; zero timeout permits a nonblocking read.
 // !caps: !io
 func tlsReadChunk(conn tls.Tlsconnection, timeoutMs int64) P {
-	result := tlsReadChunkLoop(conn, tlsChunkDeadline(timeoutMs), 16)
+	result := func() P {
+		r := tlsReadChunkLoop(conn, tlsChunkDeadline(timeoutMs), 16, (timeoutMs == 0))
+		if alEq(alAt(r, 0), alSym("ok")) {
+			return alCons(alAt(r, 1), alAt(r, 2))
+		} else {
+			panic("non-exhaustive")
+		}
+	}()
 	alAssert(alTruthy(pair(tls.tlsconnection, str)), "ensures")
 	return result
 }

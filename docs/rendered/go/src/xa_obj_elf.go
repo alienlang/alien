@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 105 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 116 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1322,9 +1322,218 @@ func xaObjElfSizeFuncs(defs any, nxt any, acc any) any {
 	}
 }
 
+// True when a symbol/reloc section tag denotes `.bss`.
+// local
+func xaObjBssSecP(sec any) any {
+	return (alEq(sec, alSym("bss")) || alEqual(sec, "bss"))
+}
+
+// True when `nm` is one of the standalone 16-byte-aligned runtime `.bss` buffers moved by `xa-rt-bss-split`.
+// local
+func xaObjRtBssPrunableP(nm any) any {
+	return (stringp(nm) &&
+		(alEqual(nm, "rt_actor_buckets") ||
+			alEqual(nm, "rt_pool_l0_inline_job") ||
+			alEqual(nm, "rt_pool_l1_inline_job") ||
+			alEqual(nm, "rt_peer_buckets") ||
+			alEqual(nm, "rt_conn_pend") ||
+			alEqual(nm, "rt_hs_slots") ||
+			alEqual(nm, "rt_unix_fd_tab") ||
+			alEqual(nm, "rt_shm_tab") ||
+			alEqual(nm, "rt_proc_tab") ||
+			alEqual(nm, "rt_mmap_tab") ||
+			alEqual(nm, "rt_uring_tab") ||
+			alEqual(nm, "rt_pal_futex_table") ||
+			alEqual(nm, "rt_lib_init_errbuf") ||
+			alEqual(nm, "rt_lib_pool_thr")))
+}
+
+// Mark every target symbol referenced by `.text` relocations regardless of `skind` so no backend tagging quirk drops a `.bss` target.
+// local
+func xaObjBssTrelocRefs(trelocs any, m any) any {
+	if (trelocs == nil) {
+		return m
+	} else {
+		nm := xaObjTrSname(alHead(trelocs))
+		return xaObjBssTrelocRefs(
+			alTail(trelocs),
+			func() any { if stringp(nm) { return alPut(m, nm, true) }; return m }(),
+		)
+	}
+}
+
+// Mark every target symbol referenced by `.data` relocations regardless of `skind` so no backend tagging quirk drops a `.bss` target.
+// local
+func xaObjBssDrelocRefs(drelocs any, m any) any {
+	if (drelocs == nil) {
+		return m
+	} else {
+		nm := xaObjDrSname(alHead(drelocs))
+		return xaObjBssDrelocRefs(
+			alTail(drelocs),
+			func() any { if stringp(nm) { return alPut(m, nm, true) }; return m }(),
+		)
+	}
+}
+
+// True when any global symbol definition resides in `.bss`.
+// local
+func xaObjHasBssGlobalP(gdefs any) any {
+	if (gdefs == nil) {
+		return nil
+	} else if alTruthy(xaObjBssSecP(xaObjSymSec(alHead(gdefs)))) {
+		return true
+	} else {
+		return xaObjHasBssGlobalP(alTail(gdefs))
+	}
+}
+
+// Drop the first `n` elements of list `xs`.
+// local
+func xaObjBssDrop(xs any, n any) any {
+	if ((n <= 0) || (xs == nil)) {
+		return xs
+	} else {
+		return xaObjBssDrop(alTail(xs), alWrap((n - 1)))
+	}
+}
+
+// Partition local-defs into `(non-bss base-sym bss-syms)`, or `nil` if any non-base `.bss` symbol is not prunable.
+// local
+func xaObjSplitBssLocals(locals any, nonBss any, baseSym any, bssSyms any) any {
+	if (locals == nil) {
+		return []any{reverse(nonBss), baseSym, bssSyms}
+	} else {
+		s := alHead(locals)
+		if (!alTruthy(xaObjBssSecP(xaObjSymSec(s)))) {
+			return xaObjSplitBssLocals(alTail(locals), alCons(s, nonBss), baseSym, bssSyms)
+		} else {
+			nm := xaObjSymName(s)
+			if (alEqual(nm, "xa_bss_base") && (xaObjSymOff(s) == 0) && (xaObjSymSize(s) == 0)) {
+				return xaObjSplitBssLocals(alTail(locals), nonBss, s, bssSyms)
+			} else if alTruthy(xaObjRtBssPrunableP(nm)) {
+				return xaObjSplitBssLocals(alTail(locals), nonBss, baseSym, alCons(s, bssSyms))
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// Tail-recursively insert `.bss` symbol `sym` into offset-ascending list `sorted`.
+// local
+func xaObjBssInsert(sym any, sorted any, revPfx any) any {
+	if ((sorted == nil) || (xaObjSymOff(sym) <= xaObjSymOff(alHead(sorted)))) {
+		return xaRevPrepend(revPfx, alCons(sym, sorted))
+	} else {
+		return xaObjBssInsert(sym, alTail(sorted), alCons(alHead(sorted), revPfx))
+	}
+}
+
+// Sort prunable `.bss` symbols in ascending section-offset order.
+// local
+func xaObjBssSort(syms any, acc any) any {
+	if (syms == nil) {
+		return acc
+	} else {
+		return xaObjBssSort(alTail(syms), xaObjBssInsert(alHead(syms), acc, nil))
+	}
+}
+
+// Compact contiguous 16-byte-aligned runtime `.bss` symbols, dropping unreferenced tables; returns `(new-bss-sz . kept)` or `nil`.
+// local
+func xaObjCompactBssSyms(sorted any, bssSz any, refM any, prevEnd any, newOff any, acc any) any {
+	if (sorted == nil) {
+		if (prevEnd == bssSz) {
+			return alCons(newOff, reverse(acc))
+		} else {
+			return nil
+		}
+	} else {
+		s := alHead(sorted)
+		off := xaObjSymOff(s)
+		nextOff := func() any { if pairp(alTail(sorted)) { return xaObjSymOff(alHead(alTail(sorted))) }; return bssSz }()
+		span := alWrap((nextOff - off))
+		origSz := xaObjSymSize(s)
+		if ((!(off == prevEnd)) || (span <= 0) || (!((span & 15) == 0)) || (origSz < 0) || (origSz > span)) {
+			return nil
+		} else if alHas(refM, xaObjSymName(s)) {
+			s1 := xaAppendFast([]any{nth(0, s), nth(1, s), newOff, origSz, nth(4, s)}, xaObjBssDrop(s, 5))
+			return xaObjCompactBssSyms(
+				alTail(sorted),
+				bssSz,
+				refM,
+				nextOff,
+				alWrap((newOff + span)),
+				alCons(s1, acc),
+			)
+		} else {
+			return xaObjCompactBssSyms(alTail(sorted), bssSz, refM, nextOff, newOff, acc)
+		}
+	}
+}
+
+// Prune unreferenced standalone runtime `.bss` buffers from a `--lib` ObjBundle before ELF64, Mach-O, or PE/COFF
+// emission (other objects keep the full runtime `.bss`). Fails closed (returning `bundle` unchanged) if `xa_bss_base`
+// is referenced, any global lies in `.bss`, or any non-runtime `.bss` layout is present.
+func xaObjPruneBssBundle(bundle any) any {
+	bssSz := xaObjBBss(bundle)
+	trelocs := xaObjBTrelocs(bundle)
+	drelocs := xaObjBDrelocs(bundle)
+	localDefs := xaObjBLocals(bundle)
+	globalDefs := xaObjBGlobals(bundle)
+	if ((!alTruthy(xaObjBLibP(bundle))) ||
+		(!numberp(bssSz)) ||
+		(bssSz <= 0) ||
+		alTruthy(xaObjHasBssGlobalP(globalDefs))) {
+		return bundle
+	} else {
+		refM := xaObjBssDrelocRefs(drelocs, xaObjBssTrelocRefs(trelocs, map[any]any{}))
+		if alHas(refM, "xa_bss_base") {
+			return bundle
+		} else {
+			sp := xaObjSplitBssLocals(localDefs, nil, nil, nil)
+			if ((sp == nil) || (nth(2, sp) == nil)) {
+				return bundle
+			} else {
+				res := xaObjCompactBssSyms(xaObjBssSort(nth(2, sp), nil), bssSz, refM, 0, 0, nil)
+				if ((res == nil) || (alHead(res) == bssSz)) {
+					return bundle
+				} else {
+					baseSym := nth(1, sp)
+					bssDefs := func() any { if (baseSym == nil) { return alTail(res) }; return alCons(baseSym, alTail(res)) }()
+					newLocals := xaAppendFast(nth(0, sp), bssDefs)
+					tail := xaObjBssDrop(bundle, 15)
+					return xaAppendFast(
+						xaObjMkBundle(
+							xaObjBArch(bundle),
+							xaObjBOs(bundle),
+							xaObjBFmt(bundle),
+							xaObjBLibP(bundle),
+							xaObjBLibPfx(bundle),
+							xaObjBMinos(bundle),
+							xaObjBSdk(bundle),
+							xaObjBText(bundle),
+							xaObjBData(bundle),
+							alHead(res),
+							trelocs,
+							drelocs,
+							newLocals,
+							globalDefs,
+							xaObjBExts(bundle),
+						),
+						tail,
+					)
+				}
+			}
+		}
+	}
+}
+
 // Emit a standard ELF64 relocatable object (ET_REL) as one flat byte string from an ObjBundle (x86-64 or AArch64).
 // Sections, relocations, symbols, and strings stream into bounded string blocks to avoid per-byte cons OOM on large objects.
-func xaObjElfEmit(bundle any) any {
+func xaObjElfEmit(bundle0 any) any {
+	bundle := xaObjPruneBssBundle(bundle0)
 	arch := xaObjBArch(bundle)
 	textP := xaObjBText(bundle)
 	dataP := xaObjBData(bundle)

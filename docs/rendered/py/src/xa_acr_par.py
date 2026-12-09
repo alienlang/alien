@@ -365,7 +365,7 @@ def xa_acr_par_spawn_routines():
                                             ],
                                             [sym("call-void"), "rt_acr_desc_release", sym("act")],
                                             [sym("xadd"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_live_actors"]], 0, -1],
-                                            [sym("ret"), -2]
+                                            [sym("ret"), [sym("if"), [sym("=="), sym("cap_b"), -3], 0, -2]]
                                         ]
                                     ],
                                     [

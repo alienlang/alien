@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 54 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 66 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -247,15 +247,15 @@ fn xav_a64_neg_priv_cases() -> Vec<Val> {
         ],
         vec![
             "a64-neg-priv-hvc",
-            None,
+            true,
             xav_a64_dump("xfn_a64n2", vec![vec![sym("lbl"), "xfn_a64n2"], vec![sym("hvc"), 0], vec![sym("ret")]]),
-            "forbidden privileged/system instruction: hvc"
+            "forbidden privileged/system instruction under --strict-unpriv: hvc"
         ],
         vec![
             "a64-neg-priv-smc",
-            None,
+            true,
             xav_a64_dump("xfn_a64n3", vec![vec![sym("lbl"), "xfn_a64n3"], vec![sym("smc"), 0], vec![sym("ret")]]),
-            "forbidden privileged/system instruction: smc"
+            "forbidden privileged/system instruction under --strict-unpriv: smc"
         ],
         vec![
             "a64-neg-priv-msr-tpidr",
@@ -306,6 +306,24 @@ fn xav_a64_neg_priv_cases() -> Vec<Val> {
                 vec![sym("ret")]
             ]),
             "unvalidated indirect call blr x0"
+        ],
+        vec![
+            "a64-neg-d4a-mrs-disallowed-sysreg",
+            None,
+            xav_a64_dump("xfn_a64n11", vec![vec![sym("lbl"), "xfn_a64n11"], vec![sym("mrs-sysreg"), 0, 16512], vec![sym("ret")]]),
+            "disallowed mrs-sysreg encoding: 16512"
+        ],
+        vec![
+            "a64-neg-d4a-msr-readonly-sysreg",
+            None,
+            xav_a64_dump("xfn_a64n12", vec![vec![sym("lbl"), "xfn_a64n12"], vec![sym("msr-sysreg"), 0, 22816], vec![sym("ret")]]),
+            "disallowed msr-sysreg encoding: 22816"
+        ],
+        vec![
+            "a64-neg-d4a-msr-from-x28",
+            None,
+            xav_a64_dump("xfn_a64n13", vec![vec![sym("lbl"), "xfn_a64n13"], vec![sym("msr-sysreg"), 28, 24345], vec![sym("ret")]]),
+            "forbidden msr-sysreg from x28"
         ]
     ]
 }
@@ -875,9 +893,9 @@ fn xav_a64_neg_hardening_cases() -> Vec<Val> {
         ],
         vec![
             "a64-neg-m3-dc-civac",
-            None,
+            true,
             xav_a64_dump("xfn_a64m3g", vec![vec![sym("lbl"), "xfn_a64m3g"], vec![sym("dc-civac"), 0], vec![sym("ret")]]),
-            "forbidden privileged/system instruction: dc-civac"
+            "forbidden privileged/system instruction under --strict-unpriv: dc-civac"
         ],
         vec![
             "a64-neg-m3-mrs-cntvct",
@@ -1695,7 +1713,8 @@ fn xav_a64_neg_b4_cases_b() -> Vec<Val> {
 }
 
 /// B4 positive fixtures: the real h.catch.enter record head written as one {previous top, x29} pair (rejected as a
-/// pointer escape before B4-3) and the verified catch-top spill `stp-pre 9 30` / `ldp-post 9 30` around a call.
+/// pointer escape before B4-3; it returns nil, as a TC address left in x0 is a refused result) and the verified
+/// catch-top spill `stp-pre 9 30` / `ldp-post 9 30` around a call.
 // local
 fn xav_a64_b4_pos_cases() -> Vec<Val> {
     vec![
@@ -1730,6 +1749,7 @@ fn xav_a64_b4_pos_cases() -> Vec<Val> {
                 vec![sym("str-x"), 16, 28, 208],
                 vec![sym("lbl"), ".Lb4p1h"],
                 vec![sym("lbl"), ".Lb4p1f"],
+                vec![sym("movz"), 0, 7, 0],
                 vec![sym("mov-rr"), 31, 29],
                 vec![sym("ldp-post"), 29, 30, 31, 2],
                 vec![sym("ret")]
@@ -3629,10 +3649,10 @@ fn xav_a64_neg_w7_fuel_cases() -> Vec<Val> {
                 vec![sym("stp-pre"), 29, 30, 31, -2],
                 vec![sym("mov-rr"), 29, 31],
                 vec![sym("sub-i"), 31, 31, 32],
-                vec![sym("ldr-x"), 16, 28, 328],
-                vec![sym("subs-i"), 16, 16, 1],
+                vec![sym("ldr-x"), 12, 28, 328],
+                vec![sym("subs-i"), 12, 12, 1],
                 vec![sym("bl"), "rt_b_cons"],
-                vec![sym("str-x"), 16, 28, 328],
+                vec![sym("str-x"), 12, 28, 328],
                 vec![sym("mov-rr"), 31, 29],
                 vec![sym("ldp-post"), 29, 30, 31, 2],
                 vec![sym("ret")]
@@ -6291,6 +6311,1166 @@ fn xav_a64_w93_pos_cases() -> Vec<Val> {
     ]
 }
 
+/// Positive AArch64 ISR x9 save/reload regression: entry-block save of x9 restored only in epilogue tail is not an
+/// x9 closure-environment read.
+// local
+fn xav_a64_isr_x9_pos_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-pos-isr-x9-save-reload",
+            true,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_isr_a64p1a",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_isr_a64p1a"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("movz"), 9, 4096, 0],
+                            vec![sym("bl"), "xfn_isr_a64p1b"],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    vec![
+                        "xfn_isr_a64p1b",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_isr_a64p1b"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("sub-i"), 31, 31, 16],
+                            vec![sym("stur-x"), 9, 29, -16],
+                            vec![sym("movz"), 9, 0, 0],
+                            vec![sym("movz"), 0, 7, 0],
+                            vec![sym("ldur-x"), 9, 29, -16],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ]
+}
+
+/// Negative AArch64 ISR x9 save/reload regressions: mid-body reload, sp-based ldp-off/ldr-w/ldp-post laundering,
+/// and add-ext sp aliasing must still mark the callee as an x9 closure-environment reader.
+// local
+fn xav_a64_isr_x9_neg_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-neg-isr-x9-mid-reload",
+            true,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_isr_a64n1a",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_isr_a64n1a"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("movz"), 9, 4096, 0],
+                            vec![sym("bl"), "xfn_isr_a64n1b"],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    vec![
+                        "xfn_isr_a64n1b",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_isr_a64n1b"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("sub-i"), 31, 31, 16],
+                            vec![sym("stur-x"), 9, 29, -16],
+                            vec![sym("ldur-x"), 0, 29, -16],
+                            vec![sym("ldur-x"), 9, 29, -16],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ],
+        vec![
+            "a64-neg-isr-x9-sp-ldpoff",
+            true,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_isr_a64n2a",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_isr_a64n2a"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("movz"), 9, 4096, 0],
+                            vec![sym("bl"), "xfn_isr_a64n2b"],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    vec![
+                        "xfn_isr_a64n2b",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_isr_a64n2b"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("sub-i"), 31, 31, 16],
+                            vec![sym("stur-x"), 9, 29, -16],
+                            vec![sym("ldp-off"), 0, 1, 31, 0],
+                            vec![sym("ldur-x"), 2, 0, 36],
+                            vec![sym("ldur-x"), 9, 29, -16],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ],
+        vec![
+            "a64-neg-isr-x9-sp-ldrw",
+            true,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_isr_a64n3a",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_isr_a64n3a"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("movz"), 9, 4096, 0],
+                            vec![sym("bl"), "xfn_isr_a64n3b"],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    vec![
+                        "xfn_isr_a64n3b",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_isr_a64n3b"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("sub-i"), 31, 31, 16],
+                            vec![sym("stur-x"), 9, 29, -16],
+                            vec![sym("ldr-w"), 0, 31, 0],
+                            vec![sym("ldur-x"), 9, 29, -16],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ],
+        vec![
+            "a64-neg-isr-x9-add-ext-sp",
+            true,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_isr_a64n4a",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_isr_a64n4a"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("movz"), 9, 4096, 0],
+                            vec![sym("bl"), "xfn_isr_a64n4b"],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    vec![
+                        "xfn_isr_a64n4b",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_isr_a64n4b"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("sub-i"), 31, 31, 16],
+                            vec![sym("stur-x"), 9, 29, -16],
+                            vec![sym("movz"), 1, 0, 0],
+                            vec![sym("add-ext"), 0, 31, 1],
+                            vec![sym("ldur-x"), 2, 0, 0],
+                            vec![sym("ldur-x"), 9, 29, -16],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ],
+        vec![
+            "a64-neg-isr-x9-ldp-post-sp",
+            true,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_isr_a64n5a",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_isr_a64n5a"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("movz"), 9, 4096, 0],
+                            vec![sym("bl"), "xfn_isr_a64n5b"],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    vec![
+                        "xfn_isr_a64n5b",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_isr_a64n5b"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("sub-i"), 31, 31, 16],
+                            vec![sym("stur-x"), 9, 29, -16],
+                            vec![sym("ldp-post"), 0, 1, 31, 2],
+                            vec![sym("ldur-x"), 9, 29, -16],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "reads x9 as its closure environment"
+        ]
+    ]
+}
+
+/// Frame-link negatives (R141): a load that may read a saved frame link (the own saved x29 through x29, its sp alias, a
+/// pair, a partial or misaligned word, a caller-frame word, a stale word below sp, the caller's frame record through x29
+/// of an unframed function or a catch record, a register-offset frame load) is an unknown-offset frame pointer, so the
+/// store through it into the caller's frame record (its saved x30 included), its escape and its return are refused, an
+/// FP/SIMD load of it is refused outright, and `ret` may not return a frame, stack or TC pointer in x0.
+// local
+fn xav_a64_neg_frame_link_cases() -> Vec<Val> {
+    let un = "store through unknown-offset frame/TC pointer x";
+    let rx = "ret returns a frame/stack/TC pointer in x0";
+    let fp = "saved frame link escapes into an FP/SIMD register";
+    vec![
+        vec![
+            "a64-neg-link-saved-x29-store-x30",
+            true,
+            xav_a64_w6_framed("xfn_lnka01", vec![vec![sym("ldr-x"), 9, 29, 0], vec![sym("movz"), 0, 4096, 0], vec![sym("str-x"), 0, 9, 8]]),
+            concat("xfn_lnka01@6: ", un, "9")
+        ],
+        vec![
+            "a64-neg-link-saved-x29-sp-alias",
+            true,
+            xav_a64_w6_framed("xfn_lnka02", vec![vec![sym("ldr-x"), 9, 31, 32], vec![sym("movz"), 0, 4096, 0], vec![sym("str-x"), 0, 9, 8]]),
+            concat("xfn_lnka02@6: ", un, "9")
+        ],
+        vec![
+            "a64-neg-link-below-sp-return",
+            true,
+            xav_a64_w6_framed("xfn_lnka03", vec![vec![sym("ldur-x"), 0, 31, -16]]),
+            concat("xfn_lnka03@7: ", rx)
+        ],
+        vec![
+            "a64-neg-link-caller-frame-word",
+            true,
+            xav_a64_w6_framed("xfn_lnka04", vec![vec![sym("ldr-x"), 9, 29, 16], vec![sym("movz"), 0, 4096, 0], vec![sym("str-x"), 0, 9, 8]]),
+            concat("xfn_lnka04@6: ", un, "9")
+        ],
+        vec![
+            "a64-neg-link-unframed-caller-record",
+            true,
+            xav_a64_dump("xfn_lnka05", vec![
+                vec![sym("lbl"), "xfn_lnka05"],
+                vec![sym("ldr-x"), 9, 29, 0],
+                vec![sym("movz"), 0, 4096, 0],
+                vec![sym("str-x"), 0, 9, 8],
+                vec![sym("ret")]
+            ]),
+            concat("xfn_lnka05@3: ", un, "9")
+        ],
+        vec![
+            "a64-neg-link-ldp-pair",
+            true,
+            xav_a64_w6_framed("xfn_lnka06", vec![vec![sym("ldp-off"), 9, 10, 29, 0], vec![sym("movz"), 0, 4096, 0], vec![sym("str-x"), 0, 9, 8]]),
+            concat("xfn_lnka06@6: ", un, "9")
+        ],
+        vec![
+            "a64-neg-link-fp-load-d",
+            true,
+            xav_a64_w6_framed("xfn_lnka07", vec![
+                vec![sym("ldr-d"), 0, 29, 0],
+                vec![sym("fmov-xd"), 9, 0],
+                vec![sym("movz"), 0, 4096, 0],
+                vec![sym("str-x"), 0, 9, 8]
+            ]),
+            concat("xfn_lnka07@4: ", fp)
+        ],
+        vec![
+            "a64-neg-link-fp-load-q",
+            true,
+            xav_a64_w6_framed("xfn_lnka08", vec![
+                vec![sym("ldr-q"), 0, 29, 0],
+                vec![sym("fmov-xd"), 9, 0],
+                vec![sym("movz"), 0, 4096, 0],
+                vec![sym("str-x"), 0, 9, 8]
+            ]),
+            concat("xfn_lnka08@4: ", fp)
+        ],
+        vec![
+            "a64-neg-link-partial-w",
+            true,
+            xav_a64_w6_framed("xfn_lnka09", vec![vec![sym("ldr-w"), 9, 29, 0], vec![sym("movz"), 0, 4096, 0], vec![sym("str-x"), 0, 9, 8]]),
+            concat("xfn_lnka09@6: ", un, "9")
+        ],
+        vec![
+            "a64-neg-link-two-hop",
+            true,
+            xav_a64_w6_framed("xfn_lnka10", vec![
+                vec![sym("ldr-x"), 9, 29, 0],
+                vec![sym("ldr-x"), 10, 9, 0],
+                vec![sym("movz"), 0, 4096, 0],
+                vec![sym("str-x"), 0, 10, 8]
+            ]),
+            concat("xfn_lnka10@7: ", un, "10")
+        ],
+        vec![
+            "a64-neg-link-copy",
+            true,
+            xav_a64_w6_framed("xfn_lnka11", vec![
+                vec![sym("ldr-x"), 9, 29, 0],
+                vec![sym("mov-rr"), 10, 9],
+                vec![sym("movz"), 0, 4096, 0],
+                vec![sym("str-x"), 0, 10, 8]
+            ]),
+            concat("xfn_lnka11@7: ", un, "10")
+        ],
+        vec![
+            "a64-neg-link-add",
+            true,
+            xav_a64_w6_framed("xfn_lnka12", vec![
+                vec![sym("ldr-x"), 9, 29, 0],
+                vec![sym("add-i"), 10, 9, 8],
+                vec![sym("movz"), 0, 4096, 0],
+                vec![sym("str-x"), 0, 10, 0]
+            ]),
+            concat("xfn_lnka12@7: ", un, "10")
+        ],
+        vec![
+            "a64-neg-link-escape-store",
+            true,
+            xav_a64_w6_framed("xfn_lnka13", vec![vec![sym("ldr-x"), 9, 29, 0], vec![sym("str-x"), 9, 31, 0]]),
+            "xfn_lnka13@5: forbidden store escaping TC/frame/stack pointer to memory"
+        ],
+        vec![
+            "a64-neg-link-misaligned",
+            true,
+            xav_a64_w6_framed("xfn_lnka14", vec![vec![sym("ldur-x"), 9, 29, 4], vec![sym("movz"), 0, 4096, 0], vec![sym("str-x"), 0, 9, 8]]),
+            concat("xfn_lnka14@6: ", un, "9")
+        ],
+        vec![
+            "a64-neg-link-unframed-sp-caller-word",
+            true,
+            xav_a64_dump("xfn_lnka15", vec![
+                vec![sym("lbl"), "xfn_lnka15"],
+                vec![sym("ldr-x"), 9, 31, 0],
+                vec![sym("movz"), 0, 4096, 0],
+                vec![sym("str-x"), 0, 9, 8],
+                vec![sym("ret")]
+            ]),
+            concat("xfn_lnka15@3: ", un, "9")
+        ],
+        vec![
+            "a64-neg-link-catch-record-x29",
+            true,
+            xav_a64_w6_framed("xfn_lnka16", vec![
+                vec![sym("ldr-x"), 9, 28, 208],
+                vec![sym("ldr-x"), 10, 9, 8],
+                vec![sym("movz"), 0, 4096, 0],
+                vec![sym("str-x"), 0, 10, 8]
+            ]),
+            concat("xfn_lnka16@7: ", un, "10")
+        ],
+        vec![
+            "a64-neg-link-reg-offset-return",
+            true,
+            xav_a64_w6_framed("xfn_lnka17", vec![vec![sym("movz"), 10, 0, 0], vec![sym("ldr-rx"), 0, 29, 10, 0]]),
+            concat("xfn_lnka17@8: ", rx)
+        ],
+        vec![
+            "a64-neg-ret-saved-x29",
+            true,
+            xav_a64_dump("xfn_lnka18", vec![
+                vec![sym("lbl"), "xfn_lnka18"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("ldr-x"), 0, 29, 0],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            concat("xfn_lnka18@6: ", rx)
+        ],
+        vec![
+            "a64-neg-ret-x29",
+            true,
+            xav_a64_dump("xfn_lnka19", vec![vec![sym("lbl"), "xfn_lnka19"], vec![sym("mov-rr"), 0, 29], vec![sym("ret")]]),
+            concat("xfn_lnka19@2: ", rx)
+        ],
+        vec![
+            "a64-neg-ret-sp",
+            true,
+            xav_a64_dump("xfn_lnka20", vec![vec![sym("lbl"), "xfn_lnka20"], vec![sym("mov-rr"), 0, 31], vec![sym("ret")]]),
+            concat("xfn_lnka20@2: ", rx)
+        ],
+        vec![
+            "a64-neg-ret-tc",
+            true,
+            xav_a64_dump("xfn_lnka21", vec![vec![sym("lbl"), "xfn_lnka21"], vec![sym("mov-rr"), 0, 28], vec![sym("ret")]]),
+            concat("xfn_lnka21@2: ", rx)
+        ]
+    ]
+}
+
+/// Frame-link positives (R141): the saved x30 and own stack words still load, a heap word still spills, a saved x29 only
+/// compared with x29 stays harmless, and the compiled multi-value publication of the caller's frame pointer (a load of
+/// the saved x29 stored as the multi-value marker [x28 + 224]) still verifies.
+// local
+fn xav_a64_frame_link_pos_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-pos-link-saved-x30-compare",
+            true,
+            xav_a64_w6_framed("xfn_lnkb01", vec![vec![sym("ldr-x"), 9, 29, 8], vec![sym("cmp-i"), 9, 0]])
+        ],
+        vec![
+            "a64-pos-link-own-slot-reload",
+            true,
+            xav_a64_w6_framed("xfn_lnkb02", vec![
+                vec![sym("movz"), 9, 7, 0],
+                vec![sym("str-x"), 9, 31, 0],
+                vec![sym("ldr-x"), 10, 31, 0],
+                vec![sym("mov-rr"), 0, 10]
+            ])
+        ],
+        vec![
+            "a64-pos-link-heap-load-spill",
+            true,
+            xav_a64_w6_framed("xfn_lnkb03", vec![vec![sym("ldr-x"), 9, 0, 0], vec![sym("str-x"), 9, 31, 0]])
+        ],
+        vec![
+            "a64-pos-link-saved-x29-compare",
+            true,
+            xav_a64_w6_framed("xfn_lnkb04", vec![vec![sym("ldr-x"), 9, 29, 0], vec![sym("cmp-r"), 9, 29]])
+        ],
+        vec![
+            "a64-pos-link-mv-marker-caller-fp",
+            true,
+            xav_a64_w6_framed("xfn_lnkb05", vec![
+                vec![sym("movz"), 16, 2, 0],
+                vec![sym("str-x"), 16, 28, 216],
+                vec![sym("ldr-x"), 16, 29, 0],
+                vec![sym("str-x"), 16, 28, 224]
+            ])
+        ]
+    ]
+}
+
+/// TC-link negatives (R141b): the multi-value marker [x28 + 224] holds the caller's frame pointer (any function may
+/// publish its saved x29 there), so every reload of it, and of any other private TC word, is an unknown-offset pointer
+/// or refused: an FP/SIMD load whose span leaves the plain-data TC ranges (single, pair, partial, through x28, a TC
+/// pointer or a register offset, own x29, the TC base, the unwind record), an acquire or exclusive load through a TC
+/// pointer, a register-offset load with x28, a TC pointer or an unknown-offset pointer as base or index, and GPR loads of
+/// the xa-try / sandbox unwind record [344, 400) or of spans crossing a plain range's end.
+// local
+fn xav_a64_neg_tc_link_cases() -> Vec<Val> {
+    let un = "store through unknown-offset frame/TC pointer x";
+    let rx = "ret returns a frame/stack/TC pointer in x0";
+    let es = "forbidden store escaping TC/frame/stack pointer to memory";
+    let fp = "private thread-context word escapes into an FP/SIMD register";
+    let pub_ = vec![vec![sym("ldr-x"), 16, 29, 0], vec![sym("str-x"), 16, 28, 224]];
+    vec![
+        vec![
+            "a64-neg-tcl-fp-ldr-d-marker",
+            true,
+            xav_a64_w6_framed("xfn_tcla01", append(
+                pub_,
+                vec![
+                    vec![sym("ldr-d"), 0, 28, 224],
+                    vec![sym("fmov-xd"), 9, 0],
+                    vec![sym("movz"), 0, 4096, 0],
+                    vec![sym("str-x"), 0, 9, 8]
+                ]
+            )),
+            concat("xfn_tcla01@6: ", fp)
+        ],
+        vec![
+            "a64-neg-tcl-fp-ldr-d-marker-ret",
+            true,
+            xav_a64_w6_framed("xfn_tcla02", append(pub_, vec![vec![sym("ldr-d"), 0, 28, 224], vec![sym("fmov-xd"), 0, 0]])),
+            concat("xfn_tcla02@6: ", fp)
+        ],
+        vec![
+            "a64-neg-tcl-fp-ldp-d-span",
+            true,
+            xav_a64_w6_framed("xfn_tcla03", append(
+                pub_,
+                vec![
+                    vec![sym("ldp-d-off"), 0, 1, 28, 27],
+                    vec![sym("fmov-xd"), 9, 1],
+                    vec![sym("movz"), 0, 4096, 0],
+                    vec![sym("str-x"), 0, 9, 8]
+                ]
+            )),
+            concat("xfn_tcla03@6: ", fp)
+        ],
+        vec![
+            "a64-neg-tcl-fp-ldur-q-span",
+            true,
+            xav_a64_w6_framed("xfn_tcla04", append(
+                pub_,
+                vec![
+                    vec![sym("ldur-q"), 0, 28, 216],
+                    vec![sym("v-umov-d"), 9, 0, 1],
+                    vec![sym("movz"), 0, 4096, 0],
+                    vec![sym("str-x"), 0, 9, 8]
+                ]
+            )),
+            concat("xfn_tcla04@6: ", fp)
+        ],
+        vec![
+            "a64-neg-tcl-fp-ldur-s-halves",
+            true,
+            xav_a64_w6_framed("xfn_tcla05", append(
+                pub_,
+                vec![
+                    vec![sym("ldur-s"), 0, 28, 224],
+                    vec![sym("ldur-s"), 1, 28, 228],
+                    vec![sym("fmov-xs"), 9, 0],
+                    vec![sym("fmov-xs"), 10, 1],
+                    vec![sym("orr-r-lsl"), 0, 9, 10, 32]
+                ]
+            )),
+            concat("xfn_tcla05@6: ", fp)
+        ],
+        vec![
+            "a64-neg-tcl-fp-tc-alias",
+            true,
+            xav_a64_w6_framed("xfn_tcla06", vec![
+                vec![sym("ldr-x"), 16, 29, 0],
+                vec![sym("add-i"), 11, 28, 224],
+                vec![sym("str-x"), 16, 11, 0],
+                vec![sym("ldr-d"), 0, 11, 0],
+                vec![sym("fmov-xd"), 9, 0],
+                vec![sym("movz"), 0, 4096, 0],
+                vec![sym("str-x"), 0, 9, 8]
+            ]),
+            concat("xfn_tcla06@7: ", fp)
+        ],
+        vec![
+            "a64-neg-tcl-fp-own-x29",
+            true,
+            xav_a64_w6_framed("xfn_tcla07", vec![
+                vec![sym("str-x"), 29, 28, 224],
+                vec![sym("ldr-d"), 0, 28, 224],
+                vec![sym("fmov-xd"), 9, 0],
+                vec![sym("movz"), 0, 4096, 0],
+                vec![sym("str-x"), 0, 9, 8]
+            ]),
+            concat("xfn_tcla07@5: ", fp)
+        ],
+        vec![
+            "a64-neg-tcl-fp-tc-base",
+            true,
+            xav_a64_w6_framed("xfn_tcla08", vec![
+                vec![sym("ldr-d"), 0, 28, 0],
+                vec![sym("fmov-xd"), 9, 0],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("str-x"), 0, 9, 208]
+            ]),
+            concat("xfn_tcla08@4: ", fp)
+        ],
+        vec![
+            "a64-neg-tcl-fp-ldp-q-span",
+            true,
+            xav_a64_w6_framed("xfn_tcla09", append(
+                pub_,
+                vec![
+                    vec![sym("ldp-q-off"), 0, 1, 28, 13],
+                    vec![sym("fmov-xd"), 9, 1],
+                    vec![sym("movz"), 0, 4096, 0],
+                    vec![sym("str-x"), 0, 9, 8]
+                ]
+            )),
+            concat("xfn_tcla09@6: ", fp)
+        ],
+        vec![
+            "a64-neg-tcl-fp-unwind-record",
+            true,
+            xav_a64_w6_framed("xfn_tcla10", vec![
+                vec![sym("ldr-d"), 0, 28, 344],
+                vec![sym("fmov-xd"), 9, 0],
+                vec![sym("movz"), 0, 4096, 0],
+                vec![sym("str-x"), 0, 9, 8]
+            ]),
+            concat("xfn_tcla10@4: ", fp)
+        ],
+        vec![
+            "a64-neg-tcl-ldar-marker",
+            true,
+            xav_a64_w6_framed("xfn_tclb01", append(
+                pub_,
+                vec![
+                    vec![sym("add-i"), 10, 28, 224],
+                    vec![sym("ldar-x"), 9, 10],
+                    vec![sym("movz"), 0, 4096, 0],
+                    vec![sym("str-x"), 0, 9, 8]
+                ]
+            )),
+            concat("xfn_tclb01@9: ", un, "9")
+        ],
+        vec![
+            "a64-neg-tcl-ldaxr-marker",
+            true,
+            xav_a64_w6_framed("xfn_tclb02", append(
+                pub_,
+                vec![
+                    vec![sym("add-i"), 10, 28, 224],
+                    vec![sym("ldaxr-x"), 9, 10],
+                    vec![sym("movz"), 0, 4096, 0],
+                    vec![sym("str-x"), 0, 9, 8]
+                ]
+            )),
+            concat("xfn_tclb02@9: ", un, "9")
+        ],
+        vec![
+            "a64-neg-tcl-ldar-w-halves",
+            true,
+            xav_a64_w6_framed("xfn_tclb03", append(
+                pub_,
+                vec![
+                    vec![sym("add-i"), 10, 28, 224],
+                    vec![sym("ldar-w"), 9, 10],
+                    vec![sym("add-i"), 11, 28, 228],
+                    vec![sym("ldar-w"), 12, 11],
+                    vec![sym("orr-r-lsl"), 9, 9, 12, 32],
+                    vec![sym("movz"), 0, 4096, 0],
+                    vec![sym("str-x"), 0, 9, 8]
+                ]
+            )),
+            concat("xfn_tclb03@12: ", un, "9")
+        ],
+        vec![
+            "a64-neg-tcl-ldar-ret",
+            true,
+            xav_a64_w6_framed("xfn_tclb04", append(pub_, vec![vec![sym("add-i"), 10, 28, 224], vec![sym("ldar-x"), 0, 10]])),
+            concat("xfn_tclb04@10: ", rx)
+        ],
+        vec![
+            "a64-neg-tcl-ldar-tc-base",
+            true,
+            xav_a64_w6_framed("xfn_tclb05", vec![vec![sym("ldar-x"), 9, 28], vec![sym("movz"), 0, 0, 0], vec![sym("str-x"), 0, 9, 208]]),
+            concat("xfn_tclb05@6: ", un, "9")
+        ],
+        vec![
+            "a64-neg-tcl-ldr-rx-base-ret",
+            true,
+            xav_a64_w6_framed("xfn_tclc01", append(pub_, vec![vec![sym("movz"), 10, 224, 0], vec![sym("ldr-rx"), 0, 28, 10, 0]])),
+            concat("xfn_tclc01@10: ", rx)
+        ],
+        vec![
+            "a64-neg-tcl-ldr-rx-index-ret",
+            true,
+            xav_a64_w6_framed("xfn_tclc02", append(pub_, vec![vec![sym("movz"), 10, 224, 0], vec![sym("ldr-rx"), 0, 10, 28, 0]])),
+            concat("xfn_tclc02@10: ", rx)
+        ],
+        vec![
+            "a64-neg-tcl-ldr-rx-heap-launder",
+            true,
+            xav_a64_w6_framed("xfn_tclc03", append(
+                pub_,
+                vec![
+                    vec![sym("movz"), 10, 224, 0],
+                    vec![sym("ldr-rx"), 9, 28, 10, 0],
+                    vec![sym("str-x"), 9, 0, 0],
+                    vec![sym("ldr-x"), 11, 0, 0],
+                    vec![sym("movz"), 0, 4096, 0],
+                    vec![sym("str-x"), 0, 11, 8]
+                ]
+            )),
+            concat("xfn_tclc03@8: ", es)
+        ],
+        vec![
+            "a64-neg-tcl-ldr-rd-heap-launder",
+            true,
+            xav_a64_w6_framed("xfn_tclc04", append(
+                pub_,
+                vec![
+                    vec![sym("movz"), 10, 224, 0],
+                    vec![sym("ldr-rd"), 0, 28, 10, 0],
+                    vec![sym("fmov-xd"), 9, 0],
+                    vec![sym("str-x"), 9, 0, 0],
+                    vec![sym("ldr-x"), 11, 0, 0],
+                    vec![sym("movz"), 0, 4096, 0],
+                    vec![sym("str-x"), 0, 11, 8]
+                ]
+            )),
+            concat("xfn_tclc04@7: ", fp)
+        ],
+        vec![
+            "a64-neg-tcl-ldr-rx-tc-alias-ret",
+            true,
+            xav_a64_w6_framed("xfn_tclc05", append(
+                pub_,
+                vec![
+                    vec![sym("add-i"), 11, 28, 200],
+                    vec![sym("movz"), 10, 24, 0],
+                    vec![sym("ldr-rx"), 0, 11, 10, 0]
+                ]
+            )),
+            concat("xfn_tclc05@11: ", rx)
+        ],
+        vec![
+            "a64-neg-tcl-ldr-rx-unk-index-ret",
+            true,
+            xav_a64_w6_framed("xfn_tclc06", append(
+                pub_,
+                vec![
+                    vec![sym("ldr-x"), 12, 28, 224],
+                    vec![sym("movz"), 10, 0, 0],
+                    vec![sym("ldr-rx"), 0, 10, 12, 0]
+                ]
+            )),
+            concat("xfn_tclc06@11: ", rx)
+        ],
+        vec![
+            "a64-neg-tcl-unwind-host-x29",
+            true,
+            xav_a64_w6_framed("xfn_tcld01", vec![vec![sym("ldr-x"), 9, 28, 344], vec![sym("movz"), 0, 4096, 0], vec![sym("str-x"), 0, 9, 8]]),
+            concat("xfn_tcld01@6: ", un, "9")
+        ],
+        vec![
+            "a64-neg-tcl-unwind-host-sp-ret",
+            true,
+            xav_a64_w6_framed("xfn_tcld02", vec![vec![sym("ldr-x"), 0, 28, 352]]),
+            concat("xfn_tcld02@7: ", rx)
+        ],
+        vec![
+            "a64-neg-tcl-span-crosses-344",
+            true,
+            xav_a64_w6_framed("xfn_tcld03", vec![vec![sym("add-i"), 11, 28, 320], vec![sym("ldur-x"), 9, 11, 20], vec![sym("str-x"), 9, 0, 0]]),
+            concat("xfn_tcld03@6: ", es)
+        ],
+        vec![
+            "a64-neg-tcl-span-crosses-8704",
+            true,
+            xav_a64_w6_framed("xfn_tcld04", vec![
+                vec![sym("add-i"), 11, 28, 4095],
+                vec![sym("add-i"), 11, 11, 4095],
+                vec![sym("add-i"), 11, 11, 510],
+                vec![sym("ldur-x"), 9, 11, 0],
+                vec![sym("str-x"), 9, 0, 0]
+            ]),
+            concat("xfn_tcld04@8: ", es)
+        ]
+    ]
+}
+
+/// TC-link positives (R141b): plain-data TC words still load into GPR and FP/SIMD registers (single, pair, partial and
+/// acquire loads, spans ending exactly at a range's end) and spill to the heap, and a GPR reload of the multi-value
+/// marker may still be compared.
+// local
+fn xav_a64_tc_link_pos_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-pos-tcl-fp-plain",
+            true,
+            xav_a64_w6_framed("xfn_tclp01", vec![
+                vec![sym("ldr-d"), 0, 28, 232],
+                vec![sym("ldr-q"), 1, 28, 512],
+                vec![sym("ldp-d-off"), 2, 3, 28, 29],
+                vec![sym("ldur-s"), 4, 28, 216],
+                vec![sym("ldr-d"), 5, 28, 328],
+                vec![sym("ldp-q-off"), 6, 7, 28, 33]
+            ])
+        ],
+        vec![
+            "a64-pos-tcl-acquire-plain",
+            true,
+            xav_a64_w6_framed("xfn_tclp02", vec![
+                vec![sym("add-i"), 10, 28, 232],
+                vec![sym("ldar-x"), 9, 10],
+                vec![sym("str-x"), 9, 0, 0],
+                vec![sym("add-i"), 11, 28, 512],
+                vec![sym("ldaxr-w"), 12, 11],
+                vec![sym("str-x"), 12, 0, 8]
+            ])
+        ],
+        vec![
+            "a64-pos-tcl-gpr-plain",
+            true,
+            xav_a64_w6_framed("xfn_tclp03", vec![
+                vec![sym("ldr-x"), 9, 28, 216],
+                vec![sym("str-x"), 9, 0, 0],
+                vec![sym("ldr-x"), 10, 28, 336],
+                vec![sym("str-x"), 10, 0, 8],
+                vec![sym("ldr-x"), 11, 28, 320],
+                vec![sym("str-x"), 11, 0, 16],
+                vec![sym("add-i12"), 13, 28, 15],
+                vec![sym("ldr-x"), 12, 13, 4056],
+                vec![sym("str-x"), 12, 0, 24]
+            ])
+        ],
+        vec![
+            "a64-pos-tcl-span-edges",
+            true,
+            xav_a64_w6_framed("xfn_tclp04", vec![
+                vec![sym("ldr-x"), 9, 28, 256],
+                vec![sym("str-x"), 9, 0, 0],
+                vec![sym("ldr-x"), 10, 28, 8696],
+                vec![sym("str-x"), 10, 0, 8],
+                vec![sym("ldr-x"), 11, 28, 496],
+                vec![sym("str-x"), 11, 0, 16],
+                vec![sym("ldr-x"), 12, 28, 168],
+                vec![sym("str-x"), 12, 0, 24]
+            ])
+        ],
+        vec![
+            "a64-pos-tcl-marker-compare",
+            true,
+            xav_a64_w6_framed("xfn_tclp05", vec![vec![sym("ldr-x"), 16, 28, 224], vec![sym("cmp-r"), 16, 29]])
+        ]
+    ]
+}
+
+/// Negatives (R141c): an `adr-lbl` result holds a symbolic code-address marker, never a byte offset, so adding one
+/// label address to x28, x29, sp or an exact stack pointer and subtracting another (both markers cancel in the verifier,
+/// not at run time) yields an unknown-offset pointer; and a catch handler starts with x9 (the popped record), x19..x25
+/// and every x8..x27 that held a frame, TC or catch pointer before the throw as unknown-offset pointers, and x16 (the
+/// handler address) static-address tainted.
+// local
+fn xav_a64_neg_r141c_cases() -> Vec<Val> {
+    let un = "store through unknown-offset frame/TC pointer x";
+    let rx = "ret returns a frame/stack/TC pointer in x0";
+    let es = "forbidden store escaping TC/frame/stack pointer to memory";
+    let pub_ = vec![vec![sym("ldr-x"), 16, 29, 0], vec![sym("str-x"), 16, 28, 224]];
+    let lb = vec![
+        vec![sym("lbl"), ".L1"],
+        vec![sym("nop")],
+        vec![sym("nop")],
+        vec![sym("lbl"), ".L2"],
+        vec![sym("adr-lbl"), 11, ".L1"],
+        vec![sym("adr-lbl"), 12, ".L2"]
+    ];
+    let ld = vec![
+        vec![sym("str-x"), 9, 0, 0],
+        vec![sym("ldr-x"), 11, 0, 0],
+        vec![sym("movz"), 0, 4096, 0],
+        vec![sym("str-x"), 0, 11, 8]
+    ];
+    vec![
+        vec![
+            "a64-neg-r141c-lbl-tc-marker-ret",
+            true,
+            xav_a64_w6_framed("xfn_r141c01", append(
+                pub_,
+                append(
+                    lb,
+                    vec![vec![sym("add-r"), 10, 28, 11], vec![sym("sub-r"), 10, 10, 12], vec![sym("ldr-x"), 0, 10, 232]]
+                )
+            )),
+            concat("xfn_r141c01@17: ", rx)
+        ],
+        vec![
+            "a64-neg-r141c-lbl-tc-marker-launder",
+            true,
+            xav_a64_w6_framed("xfn_r141c02", append(
+                pub_,
+                append(
+                    lb,
+                    append(
+                        vec![vec![sym("add-r"), 10, 28, 11], vec![sym("sub-r"), 10, 10, 12], vec![sym("ldr-x"), 9, 10, 232]],
+                        ld
+                    )
+                )
+            )),
+            concat("xfn_r141c02@15: ", es)
+        ],
+        vec![
+            "a64-neg-r141c-lbl-tc-marker-fp",
+            true,
+            xav_a64_w6_framed("xfn_r141c03", append(
+                pub_,
+                append(
+                    lb,
+                    vec![
+                        vec![sym("add-r"), 10, 28, 11],
+                        vec![sym("sub-r"), 10, 10, 12],
+                        vec![sym("ldr-d"), 0, 10, 232],
+                        vec![sym("fmov-xd"), 0, 0]
+                    ]
+                )
+            )),
+            "xfn_r141c03@14: saved frame link escapes into an FP/SIMD register"
+        ],
+        vec![
+            "a64-neg-r141c-lbl-x29-link",
+            true,
+            xav_a64_w6_framed("xfn_r141c04", append(
+                lb,
+                append(
+                    vec![vec![sym("add-r"), 10, 29, 12], vec![sym("sub-r"), 10, 10, 11], vec![sym("ldur-x"), 9, 10, -8]],
+                    ld
+                )
+            )),
+            concat("xfn_r141c04@13: ", es)
+        ],
+        vec![
+            "a64-neg-r141c-lbl-unwind-record",
+            true,
+            xav_a64_w6_framed("xfn_r141c05", append(
+                lb,
+                append(
+                    vec![vec![sym("add-r"), 10, 28, 12], vec![sym("sub-r"), 10, 10, 11], vec![sym("ldr-x"), 9, 10, 336]],
+                    ld
+                )
+            )),
+            concat("xfn_r141c05@13: ", es)
+        ],
+        vec![
+            "a64-neg-r141c-lbl-fn-entry",
+            true,
+            xav_a64_dump2("xfn_r141c06", vec![
+                vec![sym("lbl"), "xfn_r141c06"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("ldr-x"), 16, 29, 0],
+                vec![sym("str-x"), 16, 28, 224],
+                vec![sym("adr-lbl"), 11, "xfn_w6sib"],
+                vec![sym("adr-lbl"), 12, "xfn_r141c06"],
+                vec![sym("add-r"), 10, 28, 11],
+                vec![sym("sub-r"), 10, 10, 12],
+                vec![sym("ldr-x"), 0, 10, 232],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            concat("xfn_r141c06@11: ", rx)
+        ],
+        vec![
+            "a64-neg-r141c-lbl-sp-ext",
+            true,
+            xav_a64_dump("xfn_r141c07", cons(
+                vec![sym("lbl"), "xfn_r141c07"],
+                cons(
+                    vec![sym("sub-i"), 31, 31, 16],
+                    append(
+                        lb,
+                        vec![
+                            vec![sym("add-ext"), 10, 31, 12],
+                            vec![sym("sub-ext"), 10, 10, 11],
+                            vec![sym("ldr-x"), 0, 10, 8],
+                            vec![sym("add-i"), 31, 31, 16],
+                            vec![sym("ret")]
+                        ]
+                    )
+                )
+            )),
+            concat("xfn_r141c07@12: ", rx)
+        ],
+        vec![
+            "a64-neg-r141c-catch-x19-link",
+            true,
+            xav_a64_w6_catch_fn("xfn_r141c08", vec![vec![sym("ldr-x"), 19, 29, 0], vec![sym("b"), "rt_prim_oob"]], vec![vec![sym("movz"), 0, 4096, 0], vec![sym("str-x"), 0, 19, 8]]),
+            concat("xfn_r141c08@38: ", un, "19")
+        ],
+        vec![
+            "a64-neg-r141c-catch-x20-tc",
+            true,
+            xav_a64_w6_catch_fn("xfn_r141c09", vec![vec![sym("mov-rr"), 20, 28], vec![sym("b"), "rt_prim_oob"]], vec![vec![sym("movz"), 0, 0, 0], vec![sym("str-x"), 0, 20, 496]]),
+            concat("xfn_r141c09@38: ", un, "20")
+        ],
+        vec![
+            "a64-neg-r141c-catch-x19-ret",
+            true,
+            xav_a64_w6_catch_fn("xfn_r141c10", vec![vec![sym("ldr-x"), 19, 29, 0], vec![sym("bl"), "rt_b_car"], vec![sym("ldur-x"), 19, 29, -16]], vec![vec![sym("mov-rr"), 0, 19]]),
+            concat("xfn_r141c10@50: ", rx)
+        ],
+        vec![
+            "a64-neg-r141c-catch-x9-record",
+            true,
+            xav_a64_r141c_x9_catch("xfn_r141c11", vec![vec![sym("movz"), 0, 0, 0], vec![sym("str-x"), 0, 9, 24]]),
+            concat("xfn_r141c11@38: ", un, "9")
+        ],
+        vec![
+            "a64-neg-r141c-catch-x22-thrower",
+            true,
+            xav_a64_w6_catch_fn("xfn_r141c16", vec![vec![sym("bl"), "rt_b_car"]], vec![vec![sym("movz"), 0, 0, 0], vec![sym("str-x"), 0, 22, 0]]),
+            concat("xfn_r141c16@37: ", un, "22")
+        ],
+        vec![
+            "a64-neg-r141c-catch-x10-scratch",
+            true,
+            xav_a64_w6_catch_fn("xfn_r141c12", vec![vec![sym("ldr-x"), 10, 29, 0], vec![sym("bl"), "rt_b_car"]], vec![vec![sym("movz"), 0, 4096, 0], vec![sym("str-x"), 0, 10, 8]]),
+            concat("xfn_r141c12@38: ", un, "10")
+        ],
+        vec![
+            "a64-neg-r141c-catch-x11-trap",
+            true,
+            xav_a64_w6_catch_fn("xfn_r141c13", vec![vec![sym("add-i"), 11, 29, 0], vec![sym("cbz"), 4, "rt_prim_oob"]], vec![vec![sym("movz"), 0, 0, 0], vec![sym("str-x"), 0, 11, 8]]),
+            concat("xfn_r141c13@38: ", un, "11")
+        ],
+        vec![
+            "a64-neg-r141c-catch-x21-stack",
+            true,
+            xav_a64_w6_catch_fn("xfn_r141c14", vec![vec![sym("add-i"), 21, 31, 0], vec![sym("bl"), "rt_b_car"], vec![sym("ldur-x"), 21, 29, -32]], vec![vec![sym("movz"), 0, 0, 0], vec![sym("str-x"), 0, 21, 0]]),
+            concat("xfn_r141c14@39: ", un, "21")
+        ],
+        vec![
+            "a64-neg-r141c-catch-x16-label",
+            true,
+            xav_a64_w6_catch_fn("xfn_r141c15", vec![vec![sym("bl"), "rt_b_car"]], vec![vec![sym("movz"), 0, 0, 0], vec![sym("str-x"), 0, 16, 0]]),
+            "xfn_r141c15@37: forbidden store through static code/data label address x16"
+        ]
+    ]
+}
+
+/// Build `xav-a64-w6-catch-fn` around the protected call `bl rt_b_car` with an x9 write ahead of the prologue, so a
+/// handler that reads x9 does not make the function an entry reader of a closure environment.
+// local
+fn xav_a64_r141c_x9_catch(fname: String, hnd: Vec<Val>) -> Vec<Val> {
+    let is = nth(4, head(nth(4, xav_a64_w6_catch_fn(fname, vec![vec![sym("bl"), "rt_b_car"]], hnd))));
+    xav_a64_dump(fname, cons(head(is), cons(vec![sym("movz"), 9, 0, 0], tail(is))))
+}
+
+/// Positives (R141c): non-negative constants still give exact TC and frame offsets, and a handler may use the delivered
+/// x0 and rewrite x9 and the callee-saved registers while pre-throw pointers it never reads stay unused.
+// local
+fn xav_a64_r141c_pos_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-pos-r141c-const-offsets",
+            true,
+            xav_a64_w6_framed("xfn_r141cp1", vec![
+                vec![sym("movz"), 11, 232, 0],
+                vec![sym("add-r"), 10, 28, 11],
+                vec![sym("ldr-x"), 0, 10, 0],
+                vec![sym("movz"), 11, 16, 0],
+                vec![sym("add-r"), 10, 31, 11],
+                vec![sym("str-x"), 0, 10, 0],
+                vec![sym("movz"), 11, 8, 0],
+                vec![sym("sub-r"), 10, 29, 11],
+                vec![sym("str-x"), 0, 10, 0]
+            ])
+        ],
+        vec![
+            "a64-pos-r141c-catch-handler",
+            true,
+            xav_a64_r141c_x9_catch("xfn_r141cp2", vec![
+                vec![sym("mov-rr"), 3, 0],
+                vec![sym("movz"), 9, 1, 0],
+                vec![sym("movz"), 19, 0, 0],
+                vec![sym("orr-r"), 0, 19, 9],
+                vec![sym("str-x"), 3, 31, 0]
+            ])
+        ],
+        vec![
+            "a64-pos-r141c-catch-unused-ptrs",
+            true,
+            xav_a64_w6_catch_fn("xfn_r141cp3", vec![
+                vec![sym("ldr-x"), 1, 29, 0],
+                vec![sym("add-i"), 11, 29, 0],
+                vec![sym("mov-rr"), 12, 28],
+                vec![sym("bl"), "rt_b_car"]
+            ], vec![vec![sym("mov-rr"), 3, 0]])
+        ],
+        vec![
+            "a64-pos-r141c-catch-mv-receive",
+            true,
+            xav_a64_w6_catch_fn("xfn_r141cp4", vec![vec![sym("bl"), "rt_b_car"]], vec![
+                vec![sym("ldp-off"), 17, 16, 28, 27],
+                vec![sym("cmp-r"), 16, 29],
+                vec![sym("movz"), 16, 7, 0],
+                vec![sym("ccmp-i"), 17, 1, 4, "eq"],
+                vec![sym("csel"), 1, 1, 16, "gt"],
+                vec![sym("ccmp-i"), 17, 2, 4, "gt"],
+                vec![sym("csel"), 2, 2, 16, "gt"],
+                vec![sym("str-x"), 31, 28, 224],
+                vec![sym("stp-off"), 1, 2, 0, 0]
+            ])
+        ]
+    ]
+}
+
 /// Run all synthetic positive AArch64 fixtures under Tier A (and Tier B where marked).
 // local
 fn xav_a64_run_pos_loop(cases: Vec<Val>, rt_a: Vec<Val>, rt_b: Vec<Val>, cnt: i64) -> (bool, i64, Option<String>) {
@@ -6454,6 +7634,48 @@ fn xav_a64_run_real_dumps(comp: String, td: String, rt_a: Vec<Val>, rt_b: Vec<Va
             }
         }
     }
+}
+
+/// AArch64 negative cases refusing the x86-64-only raw-pointer vector scratch helpers (direct `bl` and `adr-lbl`).
+// local
+fn xav_a64_neg_vscr_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-neg-vscr-fma-v2f64",
+            true,
+            xav_a64_w6_framed("xfn_a64vscr1", vec![vec![sym("add-i"), 0, 29, 0], vec![sym("bl"), "rt_fma_soft_v2f64"], vec![sym("movz"), 0, 7, 0]]),
+            "x86-64-only scratch helper on AArch64: rt_fma_soft_v2f64"
+        ],
+        vec![
+            "a64-neg-vscr-fma-v4f32",
+            true,
+            xav_a64_w6_framed("xfn_a64vscr2", vec![vec![sym("add-i"), 0, 29, 0], vec![sym("bl"), "rt_fma_soft_v4f32"], vec![sym("movz"), 0, 7, 0]]),
+            "x86-64-only scratch helper on AArch64: rt_fma_soft_v4f32"
+        ],
+        vec![
+            "a64-neg-vscr-f16-narrow",
+            true,
+            xav_a64_w6_framed("xfn_a64vscr3", vec![vec![sym("mov-rr"), 0, 28], vec![sym("bl"), "rt_f16_narrow_v"], vec![sym("movz"), 0, 7, 0]]),
+            "x86-64-only scratch helper on AArch64: rt_f16_narrow_v"
+        ],
+        vec![
+            "a64-neg-vscr-f16-widen",
+            true,
+            xav_a64_w6_framed("xfn_a64vscr4", vec![
+                vec![sym("add-i"), 0, 29, 0],
+                vec![sym("movz"), 1, 999, 0],
+                vec![sym("bl"), "rt_f16_widen_v"],
+                vec![sym("movz"), 0, 7, 0]
+            ]),
+            "x86-64-only scratch helper on AArch64: rt_f16_widen_v"
+        ],
+        vec![
+            "a64-neg-vscr-adr-lbl",
+            true,
+            xav_a64_w6_framed("xfn_a64vscr5", vec![vec![sym("adr-lbl"), 10, "rt_fma_soft_v2f64"], vec![sym("movz"), 0, 7, 0]]),
+            "forbidden adr-lbl of runtime data or internal label: rt_fma_soft_v2f64"
+        ]
+    ]
 }
 
 /// Synthetic AArch64 CT-verifier SIMD taint cases: secret in vn (pos 3) or vm (pos 4) must taint public vd (pos 2)
@@ -6637,6 +7859,218 @@ fn xav_a64_run_ct_simd_loop(cases: Vec<Val>, rt_a: Vec<Val>, cnt: i64) -> (bool,
     }
 }
 
+/// Positive R181b fixtures: valid 32-bit unsigned division `udiv32` accepted under both Tier A and `--strict-unpriv`.
+// local
+fn xav_a64_r181b_pos_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-pos-r181b-udiv32",
+            true,
+            xav_a64_dump("xfn_r181bp1", vec![
+                vec![sym("lbl"), "xfn_r181bp1"],
+                vec![sym("movz"), 1, 7, 0],
+                vec![sym("udiv32"), 0, 0, 1],
+                vec![sym("ret")]
+            ])
+        ]
+    ]
+}
+
+/// Negative R181b fixtures: unreachable dead-block D4a privileged ops rejected under `--strict-unpriv` (single and
+/// multi-function dumps) and `udiv32` operand, reserved-reg, pointer-taint, static-label-taint, and closure-eligibility checks.
+// local
+fn xav_a64_neg_r181b_cases() -> Vec<Val> {
+    let sp = "forbidden privileged/system instruction under --strict-unpriv: ";
+    vec![
+        vec![
+            "a64-neg-r181b-dead-hvc",
+            true,
+            xav_a64_dump("xfn_r181b01", vec![
+                vec![sym("lbl"), "xfn_r181b01"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")],
+                vec![sym("hvc"), 0]
+            ]),
+            concat("xfn_r181b01@3: ", sp, "hvc")
+        ],
+        vec![
+            "a64-neg-r181b-dead-smc",
+            true,
+            xav_a64_dump("xfn_r181b02", vec![
+                vec![sym("lbl"), "xfn_r181b02"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")],
+                vec![sym("smc"), 0]
+            ]),
+            concat("xfn_r181b02@3: ", sp, "smc")
+        ],
+        vec![
+            "a64-neg-r181b-dead-wfi",
+            true,
+            xav_a64_dump("xfn_r181b03", vec![
+                vec![sym("lbl"), "xfn_r181b03"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")],
+                vec![sym("wfi")]
+            ]),
+            concat("xfn_r181b03@3: ", sp, "wfi")
+        ],
+        vec![
+            "a64-neg-r181b-dead-mrs",
+            true,
+            xav_a64_dump("xfn_r181b04", vec![
+                vec![sym("lbl"), "xfn_r181b04"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")],
+                vec![sym("mrs-sysreg"), 0, 24322]
+            ]),
+            concat("xfn_r181b04@3: ", sp, "mrs-sysreg")
+        ],
+        vec![
+            "a64-neg-r181b-dead-msr",
+            true,
+            xav_a64_dump("xfn_r181b05", vec![
+                vec![sym("lbl"), "xfn_r181b05"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")],
+                vec![sym("msr-sysreg"), 0, 24345]
+            ]),
+            concat("xfn_r181b05@3: ", sp, "msr-sysreg")
+        ],
+        vec![
+            "a64-neg-r181b-dead-dc-cvac",
+            true,
+            xav_a64_dump("xfn_r181b06", vec![
+                vec![sym("lbl"), "xfn_r181b06"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")],
+                vec![sym("dc-cvac"), 0]
+            ]),
+            concat("xfn_r181b06@3: ", sp, "dc-cvac")
+        ],
+        vec![
+            "a64-neg-r181b-dead-dc-civac",
+            true,
+            xav_a64_dump("xfn_r181b07", vec![
+                vec![sym("lbl"), "xfn_r181b07"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")],
+                vec![sym("dc-civac"), 0]
+            ]),
+            concat("xfn_r181b07@3: ", sp, "dc-civac")
+        ],
+        vec![
+            "a64-neg-r181b-dead-dc-ivac",
+            true,
+            xav_a64_dump("xfn_r181b08", vec![
+                vec![sym("lbl"), "xfn_r181b08"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")],
+                vec![sym("dc-ivac"), 0]
+            ]),
+            concat("xfn_r181b08@3: ", sp, "dc-ivac")
+        ],
+        vec![
+            "a64-neg-r181b-dead-ic-ivau",
+            true,
+            xav_a64_dump("xfn_r181b09", vec![
+                vec![sym("lbl"), "xfn_r181b09"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")],
+                vec![sym("ic-ivau"), 0]
+            ]),
+            concat("xfn_r181b09@3: ", sp, "ic-ivau")
+        ],
+        vec![
+            "a64-neg-r181b-dead-multifn-hvc",
+            true,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_r181b10a",
+                        0,
+                        32,
+                        true,
+                        vec![vec![sym("lbl"), "xfn_r181b10a"], vec![sym("movz"), 0, 7, 0], vec![sym("ret")]]
+                    ],
+                    vec![
+                        "xfn_r181b10b",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_r181b10b"],
+                            vec![sym("movz"), 0, 7, 0],
+                            vec![sym("ret")],
+                            vec![sym("hvc"), 0],
+                            vec![sym("smc"), 0],
+                            vec![sym("wfi")]
+                        ]
+                    ]
+                ]
+            ],
+            concat("xfn_r181b10b@3: ", sp, "hvc")
+        ],
+        vec![
+            "a64-neg-r181b-udiv32-ptr-taint",
+            true,
+            xav_a64_dump("xfn_r181b11", vec![
+                vec![sym("lbl"), "xfn_r181b11"],
+                vec![sym("movz"), 1, 2, 0],
+                vec![sym("udiv32"), 0, 28, 1],
+                vec![sym("ret")]
+            ]),
+            "xfn_r181b11@3: ret returns a frame/stack/TC pointer in x0"
+        ],
+        vec![
+            "a64-neg-r181b-udiv32-rm-ptr-taint",
+            true,
+            xav_a64_dump("xfn_r181b16", vec![
+                vec![sym("lbl"), "xfn_r181b16"],
+                vec![sym("movz"), 1, 2, 0],
+                vec![sym("udiv32"), 0, 1, 28],
+                vec![sym("ret")]
+            ]),
+            "xfn_r181b16@3: ret returns a frame/stack/TC pointer in x0"
+        ],
+        vec![
+            "a64-neg-r181b-udiv32-sa-taint",
+            true,
+            xav_a64_dump("xfn_r181b12", vec![
+                vec![sym("lbl"), "xfn_r181b12"],
+                vec![sym("adr-lbl"), 2, "xglb_u32"],
+                vec![sym("movz"), 1, 2, 0],
+                vec![sym("udiv32"), 2, 2, 1],
+                vec![sym("str-x"), 0, 2, 0],
+                vec![sym("ret")]
+            ]),
+            "xfn_r181b12@4: forbidden store through static code/data label address x2"
+        ],
+        vec![
+            "a64-neg-r181b-udiv32-forged-clo",
+            true,
+            xav_a64_w6_clo_call("xfn_r181b13", vec![vec![sym("movz"), 1, 2, 0], vec![sym("udiv32"), 0, 0, 1]]),
+            "unvalidated indirect call blr x16"
+        ],
+        vec![
+            "a64-neg-r181b-udiv32-bad-reg",
+            true,
+            xav_a64_dump("xfn_r181b14", vec![vec![sym("lbl"), "xfn_r181b14"], vec![sym("udiv32"), 0, 32, 1], vec![sym("ret")]]),
+            "xfn_r181b14@1: invalid 3-reg operand"
+        ],
+        vec![
+            "a64-neg-r181b-udiv32-x18",
+            true,
+            xav_a64_dump("xfn_r181b15", vec![vec![sym("lbl"), "xfn_r181b15"], vec![sym("udiv32"), 18, 0, 1], vec![sym("ret")]]),
+            "xfn_r181b15@1: forbidden write to platform register x18"
+        ]
+    ]
+}
+
 /// Run the complete AArch64 MIR verifier self-test suite (positives + negatives + CT SIMD taint + real compiled dumps).
 /// Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 // !caps: (!fs !exec !try)
@@ -6682,7 +8116,43 @@ pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: V
                                                                                 xav_a64_neg_w87_cases(),
                                                                                 append(
                                                                                     xav_a64_neg_r85b_cases(),
-                                                                                    append(xav_a64_neg_w93_entry_cases(), xav_a64_neg_w93_alloc_cases())
+                                                                                    append(
+                                                                                        xav_a64_neg_w93_entry_cases(),
+                                                                                        append(
+                                                                                            xav_a64_neg_w93_alloc_cases(),
+                                                                                            append(
+                                                                                                xav_a64_isr_x9_neg_cases(),
+                                                                                                append(
+                                                                                                    xav_a64_neg_frame_link_cases(),
+                                                                                                    append(
+                                                                                                        xav_a64_neg_tc_link_cases(),
+                                                                                                        append(
+                                                                                                            xav_a64_neg_r141c_cases(),
+                                                                                                            append(
+                                                                                                                xav_a64_neg_vscr_cases(),
+                                                                                                                append(
+                                                                                                                    xav_a64_neg_r159_cases(),
+                                                                                                                    append(
+                                                                                                                        xav_a64_neg_r159_cases_b(),
+                                                                                                                        append(
+                                                                                                                            xav_a64_neg_r159b_cases(),
+                                                                                                                            append(
+                                                                                                                                xav_a64_neg_r159b_cases_b(),
+                                                                                                                                append(
+                                                                                                                                    xav_a64_neg_r159c_cases(),
+                                                                                                                                    append(xav_a64_neg_r159c_cases_b(), append(xav_a64_neg_r181b_cases(), xav_a64_neg_csp_cases()))
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
                                                                                 )
                                                                             )
                                                                         )
@@ -6711,34 +8181,66 @@ pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: V
                 xav_a64_w6_pos_cases(),
                 append(
                     xav_a64_w7_fuel_pos_cases(),
-                    append(xav_a64_w8_pos_cases(), append(xav_a64_w87_pos_cases(), xav_a64_w93_pos_cases()))
+                    append(
+                        xav_a64_w8_pos_cases(),
+                        append(
+                            xav_a64_w87_pos_cases(),
+                            append(
+                                xav_a64_w93_pos_cases(),
+                                append(
+                                    xav_a64_isr_x9_pos_cases(),
+                                    append(
+                                        xav_a64_frame_link_pos_cases(),
+                                        append(
+                                            xav_a64_tc_link_pos_cases(),
+                                            append(
+                                                xav_a64_r141c_pos_cases(),
+                                                append(
+                                                    xav_a64_r159_pos_cases(),
+                                                    append(
+                                                        xav_a64_r159b_pos_cases(),
+                                                        append(xav_a64_r159c_pos_cases(), append(xav_a64_r181b_pos_cases(), xav_a64_csp_pos_cases()))
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
                 )
             )
         )
     ));
-    let (okp, np, errp) = xav_a64_run_pos_loop(poss, rt_a, rt_b, 0);
+    let (okp, np, errp) = xav_a64_run_pos_loop(poss, xav_a64_csp_legacy_tbls(rt_a), xav_a64_csp_legacy_tbls(rt_b), 0);
     if okp.is_none() {
         vec![None, 0, np, None, errp]
     } else {
-        let (okn, nn, errn) = xav_a64_run_neg_loop(negs, rt_a, rt_b, 0);
+        let (okn, nn, errn) = xav_a64_run_neg_loop(negs, xav_a64_csp_legacy_tbls(rt_a), xav_a64_csp_legacy_tbls(rt_b), 0);
         if okn.is_none() {
             vec![None, nn, np, None, errn]
         } else {
-            let (okct, nct, errct) = xav_a64_run_ct_simd_loop(xav_a64_ct_simd_cases(), rt_a, 0);
-            if okct.is_none() {
-                vec![None, nn, np, None, errct]
+            let rc = xav_a64_csp_run_real(comp, td, rt_a);
+            if stringp(rc) {
+                vec![None, nn, np, None, rc]
             } else {
-                let (okr, rf, ri, logs, errr) = xav_a64_run_real_dumps(comp, td, rt_a, rt_b, verbose);
-                if okr.is_none() {
-                    vec![None, nn, np, logs, errr]
+                let (okct, nct, errct) = xav_a64_run_ct_simd_loop(xav_a64_ct_simd_cases(), rt_a, 0);
+                if okct.is_none() {
+                    vec![None, nn, np, None, errct]
                 } else {
-                    vec![
-                        true,
-                        al_wrap((nn + nct)),
-                        np,
-                        logs,
-                        concat("a64_fns=", rf.to_string(), " a64_insts=", ri.to_string())
-                    ]
+                    let (okr, rf, ri, logs, errr) = xav_a64_run_real_dumps(comp, td, rt_a, rt_b, verbose);
+                    if okr.is_none() {
+                        vec![None, nn, np, logs, errr]
+                    } else {
+                        vec![
+                            true,
+                            al_wrap((al_wrap((nn + nct)) + rc)),
+                            np,
+                            logs,
+                            concat("a64_fns=", rf.to_string(), " a64_insts=", ri.to_string())
+                        ]
+                    }
                 }
             }
         }

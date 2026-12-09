@@ -206,7 +206,7 @@
                (cat (nth 1 r-fake) (nth 2 r-fake)))))
     t))
 
-;; Stage a clean synthetic repository exercising expanded doc discovery, table em dashes, migration table exemptions, and skipped dirs.
+;; Stage a clean synthetic repository exercising expanded doc discovery, No-Table Policy compliance, migration bullet exemptions, and skipped dirs.
 (def- r13-make-clean-hygiene-repo ((repo str) (em str)) -> bool !fs
   (progn
     (sys-mkdir repo)
@@ -229,7 +229,7 @@
     (sys-mkdir (cat repo "/node_modules/pkg"))
     (write-file (cat repo "/README.md")
       (cat "# Clean Repo\n\n"
-           "See [Docs](docs/README.md).\n\n"
+           "See [Docs](docs/README.md) and `ext/sub/`.\n\n"
            "```text\n"
            "| Col | Fenced |\n"
            "|---|---|\n"
@@ -237,20 +237,18 @@
            "```\n"))
     (write-file (cat repo "/AGENTS.md")
       (cat "# Agent Rules\n\n"
-           "| Old Path | New Path |\n"
-           "|---|---|\n"
-           "| `scripts/` | `tools/scripts/` |\n"
-           "| `bootstrap/` | `tools/bootstrap/` |\n"
-           "| `src_rendered/` | `docs/rendered/` |\n"
-           "| `verify/acr/` | `bench/verify/acr/` |\n\n"
+           "- `scripts/` -> `tools/scripts/`\n"
+           "- `bootstrap/` -> `tools/bootstrap/`\n"
+           "- `src_rendered/` -> `docs/rendered/`\n"
+           "- `verify/acr/` -> `bench/verify/acr/`\n\n"
            "Valid path: `bench/verify/acr/A.lean`.\n"))
-    (write-file (cat repo "/docs/README.md") "# Docs Index\n\n- [Indexed](indexed.md#intro)\n")
+    (write-file (cat repo "/docs/README.md") "# Docs Index\n\n- [Indexed](indexed.md#intro)\n- [Rendered](rendered/): `py/`\n")
     (write-file (cat repo "/docs/indexed.md")
       (cat "# Intro\n\nClean indexed doc.\n\n"
-           "| Col | Empty | Trail |\n"
-           "|---|---|---|\n"
-           "| a | " em " | " em "\n"))
-    (write-file (cat repo "/docs/rendered/README.md") "# Rendered\n\nOverview.\n")
+           "- **Col:** a\n"
+           "  - **Empty:** n/a\n"
+           "  - **Trail:** n/a\n"))
+    (write-file (cat repo "/docs/rendered/README.md") "# Rendered\n\nOverview: `py/`.\n")
     (write-file (cat repo "/docs/rendered/py/ignored.md") (cat "# Skip\n\nBad " em " host.corp.example\n"))
     (write-file (cat repo "/bench/sub/README.md") "# Bench Sub\n\nClean.\n")
     (write-file (cat repo "/examples/demo/README.md") "# Example Demo\n\nClean.\n")
@@ -291,7 +289,7 @@
                "sync-doc-hygiene flags unindexed docs/*.md"
                (cat (nth 1 r-orp) (nth 2 r-orp))))
          (_wi (write-file (cat repo "/docs/README.md")
-                "# Docs Index\n\n- [Indexed](indexed.md#intro)\n- [Orphan](orphan.md)\n"))
+                "# Docs Index\n\n- [Indexed](indexed.md#intro)\n- [Orphan](orphan.md)\n- [Rendered](rendered/): `py/`\n"))
          (r-idx (r13-exec (list runner script "--root" repo "--check")))
          (_4 (r13-assert (fx= (nth 0 r-idx) 0)
                "sync-doc-hygiene passes after linking docs/orphan.md"
@@ -343,7 +341,8 @@
                      "Flat: `lib/exp/db/store.aln` and `./lib/exp/dw/a.aln`.\n"
                      "Both: `lib/exp/mobile/a.aln` and `lib/exp/ml/b.aln`.\n"
                      "lib/exp/web/c.aln\n"
-                     "Safe: `mylib/exp/ok.aln`, `my-lib/exp/ok.aln`, `vendor/lib/exp/ok.aln`, `https://example.com/lib/exp/ok`.\n")))
+                     "Safe: `mylib/exp/ok.aln`, `my-lib/exp/ok.aln`, `vendor/lib/exp/ok.aln`, `https://example.com/lib/exp/ok`.\n"
+                     "Retired: `docs/ALIEN-CRYPTO-DESIGN.md`, `audit-all-ptx-sass.py`, `verify-ptx-repro.py`.\n")))
          (r-sp (r13-exec (list runner script "--root" repo "--check")))
          (sp-err (nth 2 r-sp))
          (_7 (r13-assert (and (fx= (nth 0 r-sp) 1)
@@ -362,8 +361,11 @@
                               (r13-contains sp-err "[STALE-PATH] docs/orphan.md:8: pre-rename path 'lib/exp/mobile/'")
                               (r13-contains sp-err "[STALE-PATH] docs/orphan.md:8: pre-flattening path 'lib/exp/'")
                               (r13-contains sp-err "[STALE-PATH] docs/orphan.md:9: pre-flattening path 'lib/exp/'")
-                              (not (r13-contains sp-err "[STALE-PATH] docs/orphan.md:10:")))
-               "sync-doc-hygiene catches all 11 stale pre-migration, pre-rename and pre-flattening paths"
+                              (not (r13-contains sp-err "[STALE-PATH] docs/orphan.md:10:"))
+                              (r13-contains sp-err "[STALE-PATH] docs/orphan.md:11: retired doc 'ALIEN-CRYPTO-DESIGN.md'")
+                              (r13-contains sp-err "[STALE-PATH] docs/orphan.md:11: retired script 'audit-all-ptx-sass.py'")
+                              (r13-contains sp-err "[STALE-PATH] docs/orphan.md:11: retired script 'verify-ptx-repro.py'"))
+               "sync-doc-hygiene catches all 14 stale pre-migration, pre-rename, pre-flattening and retired paths"
                (cat (nth 1 r-sp) sp-err)))
          (_wc (write-file (cat repo "/docs/orphan.md")
                 "# Orphan\n\nClean: `next/mobile/app.ts` and `context/mobile/view.ts` stay allowed.\n"))
@@ -381,7 +383,7 @@
                 "sync-doc-hygiene rejects Markdown, blockquote, and HTML tables in README.md"
                 (cat (nth 1 r-tbl) tbl-err)))
          (_wr (write-file (cat repo "/README.md")
-                "# Clean Repo\n\nSee [Docs](docs/README.md).\n\n```markdown\n| A | B |\n| --- | --- |\n<table></table>\n```\n"))
+                "# Clean Repo\n\nSee [Docs](docs/README.md) and `ext/sub/`.\n\n```markdown\n| A | B |\n| --- | --- |\n<table></table>\n```\n"))
          (r-end (r13-exec (list runner script "--root" repo "--check")))
          (_8 (r13-assert (fx= (nth 0 r-end) 0)
                "sync-doc-hygiene returns exit 0 once violations are removed"
@@ -395,15 +397,13 @@
          (em (bytes-concat (list (bytes-byte 226) (bytes-byte 128) (bytes-byte 148))))
          (repo (cat work "/hyg_edges"))
          (_mk (r13-make-clean-hygiene-repo repo em))
-         ;; H1 PASS + H2 PASS + M5 PASS (padded AGENTS.md rows, indented fence, inline code em dash, multi-pipe trailing cell).
+         ;; H1 PASS + H2 PASS + M5 PASS (indented AGENTS.md migration bullets, indented fence, inline code em dash).
          (_wa (write-file (cat repo "/AGENTS.md")
                 (cat "# Agent Rules\n\n"
-                     "| Old Path | New Path |\n"
-                     "|---|---|\n"
-                     "  |   `scripts/`   |   `tools/scripts/`   |\n"
-                     "|  `bootstrap/`  |  `tools/bootstrap/`  |\n"
-                     "|  `src_rendered/`  |  `docs/rendered/`  |\n"
-                     "|   `verify/acr/`   |   `bench/verify/acr/`   |\n")))
+                     "  - `scripts/` -> `tools/scripts/`\n"
+                     "- `bootstrap/` -> `tools/bootstrap/`\n"
+                     "  - `src_rendered/` -> `docs/rendered/`\n"
+                     "- `verify/acr/` -> `bench/verify/acr/`\n")))
          (_wb (write-file (cat repo "/bench/sub/README.md")
                 "# Bench Sub\n\nSee `verify/acr/A.lean` and `../verify/acr/B.lean`.\n"))
          (_we (write-file (cat repo "/examples/demo/README.md")
@@ -414,7 +414,6 @@
                 (cat "# Intro\n\n"
                      "Routes: `(route \"/home/feed\" h)`, `GET /home/feed`, `/api/users/42/posts`, `/Users/Shared/cache`, `/Users/user/repo`, https://example.com/home/docs, `/home/user/repo`.\n"
                      "Inline code em dash: `" em "`, `&mdash;`, `&#8212;`.\n"
-                     "a | b | " em "\n"
                      "- List item with indented fence:\n"
                      "    ```text\n"
                      "    indented " em " ok\n"
@@ -441,13 +440,15 @@
                               (r13-contains h1-err "docs/indexed.md:7: forbidden internal token '/Users/'"))
                "sync-doc-hygiene H1 flags leaked local /home/ and /Users/ paths"
                (cat (nth 1 r-h1) h1-err)))
-         ;; M3 (HTML entity em dashes) + M5 (prose with single pipe | em) + L2 (make/makefile fence).
+         ;; M3 (HTML entity em dashes) + M5 (pipe-bounded em dashes disallowed under No-Table Policy) + L2 (make/makefile fence).
          (_wm3 (write-file (cat repo "/docs/indexed.md")
                  (cat "# Intro\n\n"
                       "E1 &mdash; text\n"
                       "E2 &#08212; text\n"
                       "E3 &#X02014; text\n"
                       "Prose with a pipe | " em "\n"
+                      "a | b | " em "\n"
+                      "- Item | " em " | Value\n"
                       "```makefile\n"
                       "./scripts/old.sh\n"
                       "```\n")))
@@ -458,8 +459,10 @@
                               (r13-contains m3-err "[EM-DASH] docs/indexed.md:4:")
                               (r13-contains m3-err "[EM-DASH] docs/indexed.md:5:")
                               (r13-contains m3-err "[EM-DASH] docs/indexed.md:6:")
-                              (r13-contains m3-err "[STALE-PATH] docs/indexed.md:8: pre-migration path './scripts/'"))
-               "sync-doc-hygiene catches M3 entities, M5 single-pipe prose em dash, and L2 makefile fence"
+                              (r13-contains m3-err "[EM-DASH] docs/indexed.md:7:")
+                              (r13-contains m3-err "[EM-DASH] docs/indexed.md:8:")
+                              (r13-contains m3-err "[STALE-PATH] docs/indexed.md:10: pre-migration path './scripts/'"))
+               "sync-doc-hygiene catches M3 entities, pipe-bounded em dashes, and L2 makefile fence"
                (cat (nth 1 r-m3) m3-err)))
          (_wclean (write-file (cat repo "/docs/indexed.md") "# Intro\n\nClean.\n"))
          ;; M4 (non-results bench JSON scanned) + M2 (symlinked bench JSON fails closed).
@@ -481,6 +484,7 @@
                          "Mention `<!-- BENCH:FOO:START -->` in inline code.\n"
                          "Escaped backslash before inline code: \\\\`<!-- BENCH:ESC:START -->` and \\\\`" em "`.\n"
                          "<!-- Regular comment mentioning bench: nothing -->\n"
+                         "<!-- Regular multiline comment\n<!-- BENCH:SPOOF:START -->\n"
                          "<!-- BENCH:DEMO:START -->\n- ok\n<!-- BENCH:DEMO:END -->\n"
                          "<!-- BENCH:INLINE:START -->ok<!-- BENCH:INLINE:END -->\n"
                          "```markdown\n<!-- BENCH:FENCED:START -->\n```\n")))
@@ -520,13 +524,13 @@
                           "<!-- BENCH:B:START -->\n"
                           "<!-- BENCH:WRONG:END -->\n"
                           "<!-- BENCH:BAD NAME:START -->\n"
-                          "<!-- BENCH:NO_CLOSE:START\n"
                           "<!-- BENCH:DUP:START -->\n<!-- BENCH:DUP:END -->\n"
                           "<!-- BENCH:DUP:START -->\n<!-- BENCH:DUP:END -->\n"
                           "<!--BENCH:NOSPACE:START -->\n"
                           "<!--  BENCH:TWOSPACE:START -->\n"
                           "<!-- bench:LOWER:START -->\n"
-                          "unclosed ` backtick <!-- BENCH:UNCLOSED:START -->\n")))
+                          "unclosed ` backtick <!-- BENCH:UNCLOSED:START -->\n"
+                          "<!-- BENCH:NO_CLOSE:START\n")))
          (r-bm-bad (r13-exec (list runner script "--root" repo "--check")))
          (bm-err (nth 2 r-bm-bad))
          (_6 (r13-assert (and (fx= (nth 0 r-bm-bad) 1)
@@ -534,25 +538,27 @@
                               (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:5: nested BENCH:START 'B'")
                               (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:6: mismatched BENCH:END 'WRONG'")
                               (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:7: malformed BENCH marker 'BAD NAME:START'")
-                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:8: malformed BENCH marker (missing closing '-->')")
-                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:11: duplicate BENCH block 'DUP' (first seen at line 9)")
-                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:13: malformed BENCH marker 'BENCH:NOSPACE:START'")
-                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:14: malformed BENCH marker 'BENCH:TWOSPACE:START'")
-                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:15: malformed BENCH marker 'bench:LOWER:START'")
-                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:16: unclosed BENCH:START 'UNCLOSED'"))
+                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:10: duplicate BENCH block 'DUP' (first seen at line 8)")
+                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:12: malformed BENCH marker 'BENCH:NOSPACE:START'")
+                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:13: malformed BENCH marker 'BENCH:TWOSPACE:START'")
+                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:14: malformed BENCH marker 'bench:LOWER:START'")
+                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:15: unclosed BENCH:START 'UNCLOSED'")
+                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:16: malformed BENCH marker (missing closing '-->')"))
                "sync-doc-hygiene rejects unmatched, nested, mismatched, malformed, duplicate, bad-prefix, unclosed-comment, and unclosed BENCH markers"
                (cat (nth 1 r-bm-bad) bm-err)))
          ;; [README-TIMELESS] guard: code spans, link URLs, HTML comments/tags, fenced blocks, 2-phase compounds, and non-README docs pass; prose Wave/Phase/Cycle labels in README.md fail.
          (_w12 (write-file (cat repo "/docs/indexed.md") "# Indexed\n\n## Intro\n\n## Wave 3\n\nWave 13 and Phase 6B are allowed in docs/.\n"))
          (_w13 (write-file (cat repo "/README.md")
-                 (cat "# Top\n\n"
+                 (cat "# Top\n\nUses `ext/sub/`.\n"
                       "See [spec](docs/indexed.md#wave-3), [ref][Wave-3], https://example.com/Phase-2/, `Wave 13`, 2-phase commit, and GC mark phase 1.\n"
                       "[Wave-3]: docs/indexed.md#wave-3\n"
                       "<!-- Wave 1 comment -->\n"
+                      "<!--\nWave 12 inside multiline HTML comment\n-->\n"
+                      "   <!--\nWave 12 inside 3-space HTML comment\n-->\n"
                       "```text\nWave 99 / Phase 2 / Cycle 4 inside fence\n```\n")))
          (r-tl-ok (r13-exec (list runner script "--root" repo "--check")))
          (_7 (r13-assert (fx= (nth 0 r-tl-ok) 0)
-               "sync-doc-hygiene allows sprint labels in code spans, link targets, ref links, bare URLs, lowercase prose, HTML comments, fences, hyphenated compounds, and docs/"
+               "sync-doc-hygiene allows sprint labels in code spans, link targets, ref links, bare URLs, lowercase prose, single/multiline HTML comments, fences, hyphenated compounds, and docs/"
                (cat (nth 1 r-tl-ok) (nth 2 r-tl-ok))))
          (_w14 (write-file (cat repo "/README.md")
                  (cat "# Top\n\n"
@@ -560,7 +566,16 @@
                       "- Shipped Wave-T21 borrows.\n"
                       "- Benchmark Phase 6B results.\n"
                       "- Passed Cycle 8 chaos.\n"
-                      "- Compact Wave13 and Wave  14 and a<b Wave 4 c>d.\n")))
+                      "- Compact Wave13 and Wave  14 and a<b Wave 4 c>d.\n"
+                      "- Enforced Wave R0 size caps.\n"
+                      "- Enforced Wave-R0 policy.\n"
+                      "<!-->\n- After empty comment Wave 21.\n"
+                      "<!--->\n- After short comment Wave 22.\n"
+                      "Use <!-- to open.\n- After inline unclosed opener Wave 23.\n"
+                      "    <!--\n- After 4-space indented opener Wave 24.\n"
+                      "\t<!--\n- After tab indented opener Wave 25.\n"
+                      "\\<!--\n- After escaped opener Wave 26.\n"
+                      "<!--\n``` -->\n- After fence-looking closer Wave 27.\n")))
          (r-tl-bad (r13-exec (list runner script "--root" repo "--check")))
          (tl-err (nth 2 r-tl-bad))
          (_8 (r13-assert (and (fx= (nth 0 r-tl-bad) 1)
@@ -568,9 +583,51 @@
                               (r13-contains tl-err "[README-TIMELESS] README.md:4: sprint/wave label 'Wave-T21'")
                               (r13-contains tl-err "[README-TIMELESS] README.md:5: sprint/wave label 'Phase 6B'")
                               (r13-contains tl-err "[README-TIMELESS] README.md:6: sprint/wave label 'Cycle 8'")
-                              (r13-contains tl-err "[README-TIMELESS] README.md:7: sprint/wave label 'Wave13'"))
-               "sync-doc-hygiene rejects prose Wave/Phase/Cycle sprint labels in README.md"
-               (cat (nth 1 r-tl-bad) tl-err))))
+                              (r13-contains tl-err "[README-TIMELESS] README.md:7: sprint/wave label 'Wave13'")
+                              (r13-contains tl-err "[README-TIMELESS] README.md:8: sprint/wave label 'Wave R0'")
+                              (r13-contains tl-err "[README-TIMELESS] README.md:9: sprint/wave label 'Wave-R0'")
+                              (r13-contains tl-err "[README-TIMELESS] README.md:11: sprint/wave label 'Wave 21'")
+                              (r13-contains tl-err "[README-TIMELESS] README.md:13: sprint/wave label 'Wave 22'")
+                              (r13-contains tl-err "[README-TIMELESS] README.md:15: sprint/wave label 'Wave 23'")
+                              (r13-contains tl-err "[README-TIMELESS] README.md:17: sprint/wave label 'Wave 24'")
+                              (r13-contains tl-err "[README-TIMELESS] README.md:19: sprint/wave label 'Wave 25'")
+                              (r13-contains tl-err "[README-TIMELESS] README.md:21: sprint/wave label 'Wave 26'")
+                              (r13-contains tl-err "[README-TIMELESS] README.md:24: sprint/wave label 'Wave 27'"))
+               "sync-doc-hygiene rejects prose Wave/Phase/Cycle sprint labels in README.md including after empty, unclosed, indented, escaped, or fence-closed HTML comments"
+               (cat (nth 1 r-tl-bad) tl-err)))
+         ;; [GARBLED-LINK] guard: valid links (incl. multiline, nested badges, multiline/double backticks, HTML attrs, indented code, escaped brackets, comments, fences) pass; unmatched ](target) tails (incl. escaped backslash, titled, angle-bracket, balanced parens, multi-per-line) fail.
+         (_wr-clean (write-file (cat repo "/README.md") "# Demo\n\nClean (`ext/sub/`).\n"))
+         (_wgl-ok (write-file (cat repo "/docs/indexed.md")
+                    (cat "# Intro\n\n"
+                         "Valid [link](indexed.md) and [![img](indexed.md)](indexed.md).\n"
+                         "Titled [t](indexed.md \"see ](other.md) here\") and [u](https://example.org/q](z.md)) stay valid.\n"
+                         "[Multiline\nlink text](indexed.md) is valid.\n\n"
+                         "Inline `11](api-reference.md#sec)`, ``22](a.md)``, and escaped \\](foo.md) ok.\n"
+                         "`Multiline\n11](docs/foo.md)` code span is valid.\n\n"
+                         "    11](docs/indented.md)\n\n"
+                         "<span title=\"](foo.md) example\">ok</span>\n"
+                         "<!-- hidden 11](api-reference.md#sec) -->\n"
+                         "```markdown\n11](api-reference.md#sec)\n```\n")))
+         (r-gl-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_9 (r13-assert (fx= (nth 0 r-gl-ok) 0)
+               "sync-doc-hygiene accepts valid single/multiline links, '](' inside a real link's title or URL, nested badges, inline/multiline/double backticks, indented code, HTML attrs, escaped brackets, comments, and fences"
+               (cat (nth 1 r-gl-ok) (nth 2 r-gl-ok))))
+         (_wgl-bad (write-file (cat repo "/docs/indexed.md")
+                     (cat "# Intro\n\n"
+                          "Broken 11](indexed.md#intro) and 12](docs/two.md \"T\") splice.\n"
+                          "Second [ok](indexed.md) then stray](<docs/angle.md>) and \\\\](docs/esc.md).\n"
+                          "Wiki tail](https://example.org/wiki/Foo_(bar)) and sq](docs/sq.md 'S').\n")))
+         (r-gl-bad (r13-exec (list runner script "--root" repo "--check")))
+         (gl-err (nth 2 r-gl-bad))
+         (_10 (r13-assert (and (fx= (nth 0 r-gl-bad) 1)
+                               (r13-contains gl-err "[GARBLED-LINK] docs/indexed.md:3: unmatched '](' link tail 'indexed.md#intro'")
+                               (r13-contains gl-err "[GARBLED-LINK] docs/indexed.md:3: unmatched '](' link tail 'docs/two.md'")
+                               (r13-contains gl-err "[GARBLED-LINK] docs/indexed.md:4: unmatched '](' link tail 'docs/angle.md'")
+                               (r13-contains gl-err "[GARBLED-LINK] docs/indexed.md:4: unmatched '](' link tail 'docs/esc.md'")
+                               (r13-contains gl-err "[GARBLED-LINK] docs/indexed.md:5: unmatched '](' link tail 'https://example.org/wiki/Foo_(bar)'")
+                               (r13-contains gl-err "[GARBLED-LINK] docs/indexed.md:5: unmatched '](' link tail 'docs/sq.md'"))
+                "sync-doc-hygiene rejects unmatched ](target) garbled Markdown link tails including multi-per-line, titled, angle-bracket, escaped-backslash, and balanced-paren URLs"
+                (cat (nth 1 r-gl-bad) gl-err))))
     t))
 
 ;; Verify bench_docs_xml/validate-svg enforces H1 (/home/ precision), generic internal domains, and M3 (entity-decoded non-text nodes).
@@ -635,7 +692,7 @@
          (script (cat root "/tools/scripts/update-bench-docs.aln"))
          (r-chk (r13-exec (list runner script "--root" root "--check")))
          (_1 (r13-assert (and (fx= (nth 0 r-chk) 0)
-                              (r13-contains (nth 1 r-chk) "134 benchmark output files"))
+                              (r13-contains (nth 1 r-chk) "136 benchmark output files"))
                "update-bench-docs live --check"
                (cat (nth 1 r-chk) (nth 2 r-chk))))
          (copy-root (cat work "/bench_repo"))
@@ -647,6 +704,7 @@
                   "cp \"$root/bench/acr/conc_bench/results.json\" \"$dst/bench/acr/conc_bench/results.json\"; "
                   "cp \"$root/bench/ml/results.json\" \"$dst/bench/ml/results.json\"; "
                   "cp \"$root/bench/ml/results_a100_infer.json\" \"$dst/bench/ml/results_a100_infer.json\"; "
+                  "cp \"$root/bench/ml/results_a100_multigpu.json\" \"$dst/bench/ml/results_a100_multigpu.json\"; "
                   "cp \"$root/bench/db/results.json\" \"$dst/bench/db/results.json\"; "
                   "cp \"$root/bench/web/results.json\" \"$dst/bench/web/results.json\"; "
                   "cp \"$root/bench/web/techempower/results.json\" \"$dst/bench/web/techempower/results.json\"; "
@@ -662,7 +720,7 @@
                   "cp \"$root/docs/concurrency-guide.md\" \"$dst/docs/concurrency-guide.md\"")
              (list root copy-root)))
          (_2 (r13-assert (fx= (nth 0 r-setup) 0) "update-bench-docs stage copy" (nth 2 r-setup)))
-         ;; Generate all 12 combined SVGs, 118 responsive Light/Dark SVGs, and 4 Markdown files from scratch and verify byte-for-byte equality with committed files.
+         ;; Generate all 12 combined SVGs, 120 responsive Light/Dark SVGs, and 4 Markdown files from scratch and verify byte-for-byte equality with committed files.
          (r-gen (r13-exec (list runner script "--root" copy-root)))
          (_3 (r13-assert (fx= (nth 0 r-gen) 0) "update-bench-docs regenerate" (cat (nth 1 r-gen) (nth 2 r-gen))))
          (r-cmp
@@ -679,9 +737,9 @@
                   "  bn=$(basename \"$p\"); "
                   "  cmp -s \"$root/docs/assets/bench/$bn\" \"$p\" || { echo \"MISMATCH:docs/assets/bench/$bn\" >&2; exit 1; }; "
                   "  cnt=$((cnt+1)); "
-                  "done; [ \"$cnt\" -eq 118 ] || { echo \"COUNT:$cnt\" >&2; exit 1; }")
+                  "done; [ \"$cnt\" -eq 120 ] || { echo \"COUNT:$cnt\" >&2; exit 1; }")
              (list root copy-root)))
-         (_4 (r13-assert (fx= (nth 0 r-cmp) 0) "update-bench-docs 134-file byte parity" (nth 2 r-cmp)))
+         (_4 (r13-assert (fx= (nth 0 r-cmp) 0) "update-bench-docs 136-file byte parity" (nth 2 r-cmp)))
          (r-chk2 (r13-exec (list runner script "--root" copy-root "--check")))
          (_5 (r13-assert (fx= (nth 0 r-chk2) 0) "update-bench-docs --check on regenerated copy" (nth 2 r-chk2)))
          ;; Tamper one SVG and confirm --check reports stale.
@@ -690,7 +748,39 @@
          (_6 (r13-assert (and (fx= (nth 0 r-stale) 1)
                               (r13-contains (nth 2 r-stale) "[STALE]"))
                "update-bench-docs --check catches tampered SVG"
-               (cat (nth 1 r-stale) (nth 2 r-stale)))))
+               (cat (nth 1 r-stale) (nth 2 r-stale))))
+         ;; Optional HIGHLIGHTS_SPEED block: when present, updates cleanly; half-marker or missing required HEADLINE_TABLE fails closed.
+         (_r0 (r13-exec (list runner script "--root" copy-root)))
+         (rm-orig (read-file (cat copy-root "/README.md")))
+         (_wh1 (write-file (cat copy-root "/README.md")
+                 (cat rm-orig "\n<!-- BENCH:HIGHLIGHTS_SPEED:START -->\nstale\n<!-- BENCH:HIGHLIGHTS_SPEED:END -->\n")))
+         (r-opt-upd (r13-exec (list runner script "--root" copy-root)))
+         (rm-opt (read-file (cat copy-root "/README.md")))
+         (_7 (r13-assert (and (fx= (nth 0 r-opt-upd) 0)
+                              (not (r13-contains rm-opt "\nstale\n"))
+                              (r13-contains rm-opt "Fast Compilation & Native Speed"))
+               "update-bench-docs updates optional HIGHLIGHTS_SPEED when present"
+               (cat (nth 1 r-opt-upd) (nth 2 r-opt-upd))))
+         (_wh2 (write-file (cat copy-root "/README.md")
+                 (cat rm-orig "\n<!-- BENCH:HIGHLIGHTS_CONC:END -->\n")))
+         (r-opt-stray (r13-exec (list runner script "--root" copy-root "--check")))
+         (_8 (r13-assert (and (fx= (nth 0 r-opt-stray) 1)
+                              (r13-contains (nth 2 r-opt-stray) "stray <!-- BENCH:HIGHLIGHTS_CONC:END -->"))
+               "update-bench-docs rejects stray END for optional HIGHLIGHTS_CONC"
+               (cat (nth 1 r-opt-stray) (nth 2 r-opt-stray))))
+         (_wh3 (write-file (cat copy-root "/README.md")
+                 (cat rm-orig "\n<!-- BENCH:HIGHLIGHTS_TOKENS:START -->\n")))
+         (r-opt-open (r13-exec (list runner script "--root" copy-root "--check")))
+         (_9 (r13-assert (and (fx= (nth 0 r-opt-open) 1)
+                              (r13-contains (nth 2 r-opt-open) "missing marker block <!-- BENCH:HIGHLIGHTS_TOKENS:START -->"))
+               "update-bench-docs rejects unclosed START for optional HIGHLIGHTS_TOKENS"
+               (cat (nth 1 r-opt-open) (nth 2 r-opt-open))))
+         (_wh4 (write-file (cat copy-root "/README.md") "# README without HEADLINE_TABLE\n"))
+         (r-req-miss (r13-exec (list runner script "--root" copy-root "--check")))
+         (_10 (r13-assert (and (fx= (nth 0 r-req-miss) 1)
+                               (r13-contains (nth 2 r-req-miss) "missing marker block <!-- BENCH:HEADLINE_TABLE:START -->"))
+                "update-bench-docs still fails closed when required HEADLINE_TABLE is missing"
+                (cat (nth 1 r-req-miss) (nth 2 r-req-miss)))))
     t))
 
 ;; Run render-src over a one-source tree whose render wrapper rewrites the source (same size, mtime reset) mid-render.
@@ -832,6 +922,754 @@
                (cat (nth 1 r-sp-no) (nth 2 r-sp-no)))))
     t))
 
+;; Verify render-src defaults to all 9 human target languages when --langs is omitted and honors $RENDER_LANGS overrides.
+(def- test-render-src-default-langs ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/render-src.aln"))
+         (rbin (cat root "/build/alien-render"))
+         (mini (cat work "/mini_render9"))
+         (out9 (cat mini "/out9"))
+         (st9 (cat mini "/stamps9"))
+         (out-env (cat mini "/out_env"))
+         (st-env (cat mini "/stamps_env"))
+         (_d0 (sys-mkdir mini))
+         (_d1 (sys-mkdir (cat mini "/src")))
+         (_w1 (write-file (cat mini "/src/xa_mini.aln") "(def xa-mini (x) (+ x 1))\n"))
+         ;; Default run with no --langs and unset RENDER_LANGS must emit all 9 language targets.
+         (r-all
+           (r13-sh "cd \"$1\" && unset RENDER_LANGS && \"$2\" \"$3\" --render-bin \"$4\" --out-dir \"$5\" --stamp-dir \"$6\" -j 4"
+             (list mini runner script rbin out9 st9)))
+         (_1 (r13-assert (and (fx= (nth 0 r-all) 0)
+                              (r13-contains (nth 1 r-all) "updated=1 skipped=0 total=1 (9 langs)")
+                              (not (null (sys-lstat (cat out9 "/py/src/xa_mini.py"))))
+                              (not (null (sys-lstat (cat out9 "/js/src/xa_mini.js"))))
+                              (not (null (sys-lstat (cat out9 "/ts/src/xa_mini.ts"))))
+                              (not (null (sys-lstat (cat out9 "/rust/src/xa_mini.rs"))))
+                              (not (null (sys-lstat (cat out9 "/go/src/xa_mini.go"))))
+                              (not (null (sys-lstat (cat out9 "/erlang/src/xa_mini.erl"))))
+                              (not (null (sys-lstat (cat out9 "/cpp/src/xa_mini.cpp"))))
+                              (not (null (sys-lstat (cat out9 "/swift/src/xa_mini.swift"))))
+                              (not (null (sys-lstat (cat out9 "/kotlin/src/xa_mini.kt")))))
+               "render-src default renders all 9 target languages"
+               (cat (nth 1 r-all) (nth 2 r-all))))
+         ;; $RENDER_LANGS="cpp swift" overrides the 9-language default cleanly.
+         (r-env
+           (r13-sh "cd \"$1\" && RENDER_LANGS='cpp swift' \"$2\" \"$3\" --render-bin \"$4\" --out-dir \"$5\" --stamp-dir \"$6\" -j 2"
+             (list mini runner script rbin out-env st-env)))
+         (_2 (r13-assert (and (fx= (nth 0 r-env) 0)
+                              (r13-contains (nth 1 r-env) "updated=1 skipped=0 total=1 (2 langs)")
+                              (not (null (sys-lstat (cat out-env "/cpp/src/xa_mini.cpp"))))
+                              (not (null (sys-lstat (cat out-env "/swift/src/xa_mini.swift"))))
+                              (null (sys-lstat (cat out-env "/py/src/xa_mini.py")))
+                              (null (sys-lstat (cat out-env "/kotlin/src/xa_mini.kt"))))
+               "render-src honors RENDER_LANGS override"
+               (cat (nth 1 r-env) (nth 2 r-env)))))
+    t))
+
+
+;; Verify [VERIFY-TARGET-DOC] enforces Makefile verify: prerequisites in cli-and-tooling and verification-and-security.
+(def- test-sync-verify-target-doc ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (repo (cat work "/hyg_verify_targets"))
+         (_d0 (sys-mkdir repo))
+         (_d1 (sys-mkdir (cat repo "/docs")))
+         (_wrm (write-file (cat repo "/README.md") "# Repo\n\nSee [Docs](docs/README.md).\n"))
+         (_wdr (write-file (cat repo "/docs/README.md")
+                 "# Docs\n\n- [CLI](cli-and-tooling.md)\n- [Verify](verification-and-security.md)\n"))
+         (_wmk (write-file (cat repo "/Makefile")
+                 (cat "# comment continuation \\\r\n"
+                      "verify: verify-in-comment\r\n"
+                      "verify: VAR = verify-from-var\r\n"
+                      "verify : all verify-os \\\r\n"
+                      "\tverify-os-extract; @echo verify-from-recipe\r\n"
+                      "\t@echo ok\r\n"
+                      "verify:: verify-interlock # trailing comment verify-ignored\r\n")))
+         ;; Prefix collision + missing verify-os-extract + missing verify-interlock; ignored/comment/var/recipe tokens must NOT fire.
+         (_wc1 (write-file (cat repo "/docs/cli-and-tooling.md")
+                 "# CLI\n\nRuns `make verify-os-extract`.\n"))
+         (_wv1 (write-file (cat repo "/docs/verification-and-security.md")
+                 "# Verify\n\nRuns `make verify-os`.\n"))
+         (r-bad (r13-exec (list runner script "--root" repo "--check")))
+         (err-bad (nth 2 r-bad))
+         (_1 (r13-assert (and (fx= (nth 0 r-bad) 1)
+                              (r13-contains err-bad "[VERIFY-TARGET-DOC] docs/cli-and-tooling.md: Makefile verify prerequisite 'verify-os' is not documented")
+                              (r13-contains err-bad "[VERIFY-TARGET-DOC] docs/cli-and-tooling.md: Makefile verify prerequisite 'verify-interlock' is not documented")
+                              (r13-contains err-bad "[VERIFY-TARGET-DOC] docs/verification-and-security.md: Makefile verify prerequisite 'verify-os-extract' is not documented")
+                              (r13-contains err-bad "[VERIFY-TARGET-DOC] docs/verification-and-security.md: Makefile verify prerequisite 'verify-interlock' is not documented")
+                              (not (r13-contains err-bad "verify-in-comment"))
+                              (not (r13-contains err-bad "verify-from-var"))
+                              (not (r13-contains err-bad "verify-from-recipe"))
+                              (not (r13-contains err-bad "verify-ignored")))
+               "sync-doc-hygiene flags missing verify:* targets across CRLF, spaces before colon, verify::, comments, vars, and inline recipes"
+               (cat (nth 1 r-bad) err-bad)))
+         ;; Missing required guide fails closed instead of silently skipping.
+         (_delv (sys-unlink (cat repo "/docs/verification-and-security.md")))
+         (_wdr2 (write-file (cat repo "/docs/README.md") "# Docs\n\n- [CLI](cli-and-tooling.md)\n"))
+         (_wc2 (write-file (cat repo "/docs/cli-and-tooling.md")
+                 "# CLI\n\nRuns `make verify-os`, `make verify-os-extract`, and `make verify-interlock`.\n"))
+         (r-miss (r13-exec (list runner script "--root" repo "--check")))
+         (_2 (r13-assert (and (fx= (nth 0 r-miss) 1)
+                              (r13-contains (nth 2 r-miss) "[VERIFY-TARGET-DOC] docs/verification-and-security.md: required documentation file is missing"))
+               "sync-doc-hygiene fails closed when a required verify doc is missing"
+               (cat (nth 1 r-miss) (nth 2 r-miss))))
+         ;; Once both guides document all three verify-* prerequisites, check passes.
+         (_wdr3 (write-file (cat repo "/docs/README.md")
+                 "# Docs\n\n- [CLI](cli-and-tooling.md)\n- [Verify](verification-and-security.md)\n"))
+         (_wv2 (write-file (cat repo "/docs/verification-and-security.md")
+                 "# Verify\n\nRuns `make verify-os`, `make verify-os-extract`, and `make verify-interlock`.\n"))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_3 (r13-assert (fx= (nth 0 r-ok) 0)
+               "sync-doc-hygiene passes once all Makefile verify:* prerequisites are documented"
+               (cat (nth 1 r-ok) (nth 2 r-ok))))
+         ;; Symlinked Makefile fails closed.
+         (_mv (r13-exec (list "mv" (cat repo "/Makefile") (cat repo "/Makefile.real"))))
+         (_ln (r13-exec (list "ln" "-s" (cat repo "/Makefile.real") (cat repo "/Makefile"))))
+         (r-sym (r13-exec (list runner script "--root" repo "--check")))
+         (_4 (r13-assert (and (fx= (nth 0 r-sym) 1)
+                              (r13-contains (nth 2 r-sym) "[SYMLINK] Makefile: refusing symlinked Makefile"))
+               "sync-doc-hygiene refuses symlinked Makefile"
+               (cat (nth 1 r-sym) (nth 2 r-sym)))))
+    t))
+
+;; Verify [VERIFY-TARGET-DOC] closes HTML-comment, multi-target LHS, order-only '|', and define/endef edge cases.
+(def- test-sync-verify-target-doc-edges ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (repo (cat work "/hyg_verify_edges"))
+         (_d0 (sys-mkdir repo))
+         (_d1 (sys-mkdir (cat repo "/docs")))
+         (_wrm (write-file (cat repo "/README.md") "# Repo\n\nSee [Docs](docs/README.md).\n"))
+         (_wdr (write-file (cat repo "/docs/README.md")
+                 "# Docs\n\n- [CLI](cli-and-tooling.md)\n- [Verify](verification-and-security.md)\n"))
+         (_wmk (write-file (cat repo "/Makefile")
+                 (cat "define HELP_DOC\n"
+                      "verify: verify-in-define\n"
+                      "endef\n"
+                      "FOO = verify: verify-in-assign\n"
+                      "verify: verify-html-only\n"
+                      "all verify: verify-multi-lhs\n"
+                      "verify check: all|verify-order-only |verify-pipe-lead\n")))
+         ;; HTML comment mentions MUST NOT satisfy [VERIFY-TARGET-DOC], while fenced code mentions MUST count.
+         (_wc1 (write-file (cat repo "/docs/cli-and-tooling.md")
+                 (cat "# CLI\n\n<!-- verify-html-only verify-multi-lhs -->\n<!--\nverify-order-only\n-->\n"
+                      "```bash\nmake verify-pipe-lead\n```\n")))
+         (_wv1 (write-file (cat repo "/docs/verification-and-security.md")
+                 "# Verify\n\nRuns `make verify-html-only`, `make verify-multi-lhs`, `make verify-order-only`, and `make verify-pipe-lead`.\n"))
+         (r-bad (r13-exec (list runner script "--root" repo "--check")))
+         (err-bad (nth 2 r-bad))
+         (_1 (r13-assert (and (fx= (nth 0 r-bad) 1)
+                              (r13-contains err-bad "[VERIFY-TARGET-DOC] docs/cli-and-tooling.md: Makefile verify prerequisite 'verify-html-only' is not documented")
+                              (r13-contains err-bad "[VERIFY-TARGET-DOC] docs/cli-and-tooling.md: Makefile verify prerequisite 'verify-multi-lhs' is not documented")
+                              (r13-contains err-bad "[VERIFY-TARGET-DOC] docs/cli-and-tooling.md: Makefile verify prerequisite 'verify-order-only' is not documented")
+                              (not (r13-contains err-bad "verify-pipe-lead"))
+                              (not (r13-contains err-bad "verify-in-define"))
+                              (not (r13-contains err-bad "verify-in-assign")))
+               "sync-doc-hygiene rejects HTML-comment bypasses, parses multi-target LHS and '|'-joined order-only prereqs, and ignores define/assign"
+               (cat (nth 1 r-bad) err-bad)))
+         (_wc2 (write-file (cat repo "/docs/cli-and-tooling.md")
+                 "# CLI\n\nRuns `make verify-html-only`, `make verify-multi-lhs`, `make verify-order-only`, and `make verify-pipe-lead`.\n"))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_2 (r13-assert (fx= (nth 0 r-ok) 0)
+               "sync-doc-hygiene passes once all visible targets from multi-target and order-only rules are documented"
+               (cat (nth 1 r-ok) (nth 2 r-ok)))))
+    t))
+
+
+;; Verify [TEST-TARGET-DOC] enforces Makefile test-* targets in docs/cli-and-tooling.md across edge cases.
+(def- test-sync-test-target-doc ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (repo (cat work "/hyg_test_targets"))
+         (_d0 (sys-mkdir repo))
+         (_d1 (sys-mkdir (cat repo "/docs")))
+         (_wrm (write-file (cat repo "/README.md") "# Repo\n\nSee [Docs](docs/README.md).\n"))
+         (_wdr (write-file (cat repo "/docs/README.md") "# Docs\n\n- [CLI](cli-and-tooling.md)\n"))
+         (_wmk (write-file (cat repo "/Makefile")
+                 (cat "define HELP_DOC\n"
+                      "test-in-define:\n"
+                      "endef\n"
+                      "test-assign := 1\n"
+                      "test-tsvar: FLAG = 1\n"
+                      ".PHONY: test-phony-only\n"
+                      "test-alpha: dep\n"
+                      "\t@echo test-in-recipe:\n"
+                      "all test-beta: dep ; @echo ok # test-in-comment:\n"
+                      "test-subref: $(SRCS:.aln=.out)\n"
+                      "test-dc:: dep\n"
+                      "test-grp&: dep\n"
+                      "test-cont \\\n"
+                      "  test-cont2: dep\n"
+                      "test-ml: dep\n"
+                      "test-ml-cpu: dep\n")))
+         ;; HTML comments (--> and --!>) and prefix superstring (test-ml-cpu for test-ml) MUST NOT satisfy [TEST-TARGET-DOC].
+         (_wc1 (write-file (cat repo "/docs/cli-and-tooling.md")
+                 (cat "# CLI\n\n<!-- test-alpha -->\n<!-- test-subref --!>\n"
+                      "Runs `make test-ml-cpu` only.\n")))
+         (r-bad (r13-exec (list runner script "--root" repo "--check")))
+         (err-bad (nth 2 r-bad))
+         (_1 (r13-assert (and (fx= (nth 0 r-bad) 1)
+                              (r13-contains err-bad "[TEST-TARGET-DOC] docs/cli-and-tooling.md: Makefile target 'test-alpha' is not documented")
+                              (r13-contains err-bad "[TEST-TARGET-DOC] docs/cli-and-tooling.md: Makefile target 'test-beta' is not documented")
+                              (r13-contains err-bad "[TEST-TARGET-DOC] docs/cli-and-tooling.md: Makefile target 'test-subref' is not documented")
+                              (r13-contains err-bad "[TEST-TARGET-DOC] docs/cli-and-tooling.md: Makefile target 'test-dc' is not documented")
+                              (r13-contains err-bad "[TEST-TARGET-DOC] docs/cli-and-tooling.md: Makefile target 'test-grp' is not documented")
+                              (r13-contains err-bad "[TEST-TARGET-DOC] docs/cli-and-tooling.md: Makefile target 'test-cont' is not documented")
+                              (r13-contains err-bad "[TEST-TARGET-DOC] docs/cli-and-tooling.md: Makefile target 'test-cont2' is not documented")
+                              (r13-contains err-bad "[TEST-TARGET-DOC] docs/cli-and-tooling.md: Makefile target 'test-ml' is not documented")
+                              (not (r13-contains err-bad "test-ml-cpu"))
+                              (not (r13-contains err-bad "test-in-define"))
+                              (not (r13-contains err-bad "test-assign"))
+                              (not (r13-contains err-bad "test-tsvar"))
+                              (not (r13-contains err-bad "test-phony-only"))
+                              (not (r13-contains err-bad "test-in-recipe"))
+                              (not (r13-contains err-bad "test-in-comment")))
+               "sync-doc-hygiene catches undocumented test-* targets (incl. subref, double-colon, grouped, continued) and ignores define/assign/recipe/phony/comments"
+               (cat (nth 1 r-bad) err-bad)))
+         (_wc2 (write-file (cat repo "/docs/cli-and-tooling.md")
+                 (cat "# CLI\n\nRuns `make test-alpha`, `make test-beta`, `make test-subref`, "
+                      "`make test-dc`, `make test-grp`, `make test-cont`, `make test-cont2`, `make test-ml`, and `make test-ml-cpu`.\n")))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_2 (r13-assert (fx= (nth 0 r-ok) 0)
+               "sync-doc-hygiene passes once all Makefile test-* targets are visibly documented"
+               (cat (nth 1 r-ok) (nth 2 r-ok)))))
+    t))
+
+;; Verify [LAYOUT-DIR-DOC] enforces lib/* and ext/* subdirectories in README.md and rejects symlinks/comments.
+(def- test-sync-layout-dir-doc ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (repo (cat work "/hyg_layout_dirs"))
+         (_d0 (sys-mkdir repo))
+         (_d1 (sys-mkdir (cat repo "/docs")))
+         (_d2 (sys-mkdir (cat repo "/lib")))
+         (_d3 (sys-mkdir (cat repo "/lib/core")))
+         (_d4 (sys-mkdir (cat repo "/lib/core_extra")))
+         (_d5 (sys-mkdir (cat repo "/lib/.hidden")))
+         (_d6 (sys-mkdir (cat repo "/ext")))
+         (_d7 (sys-mkdir (cat repo "/ext/native")))
+         (_wdr (write-file (cat repo "/docs/README.md") "# Docs\n"))
+         ;; HTML comments (--> and --!>), wrong prefix (foo/lib/core/), and superstring (lib/core_extra/) must not satisfy lib/core/.
+         (_wrm1 (write-file (cat repo "/README.md")
+                  (cat "# Repo\n\nSee [Docs](docs/README.md).\n"
+                       "<!-- lib/core/ -->\n<!-- ext/native/ --!>\n"
+                       "Mentions `foo/lib/core/`, `a./lib/core/`, and `lib/core_extra/`.\n")))
+         (r-bad (r13-exec (list runner script "--root" repo "--check")))
+         (err-bad (nth 2 r-bad))
+         (_1 (r13-assert (and (fx= (nth 0 r-bad) 1)
+                              (r13-contains err-bad "[LAYOUT-DIR-DOC] README.md: directory 'lib/core/' is not documented")
+                              (r13-contains err-bad "[LAYOUT-DIR-DOC] README.md: directory 'ext/native/' is not documented")
+                              (not (r13-contains err-bad "lib/core_extra/"))
+                              (not (r13-contains err-bad ".hidden")))
+               "sync-doc-hygiene catches undocumented lib/* and ext/* subdirs and rejects comment/prefix bypasses"
+               (cat (nth 1 r-bad) err-bad)))
+         ;; Explicit ./lib/core/ relative prefix is accepted alongside lib/core_extra/ and ext/native/.
+         (_wrm2 (write-file (cat repo "/README.md")
+                  "# Repo\n\nSee [Docs](docs/README.md), `./lib/core/`, [`core_extra/`](lib/core_extra/), and `ext/native/`.\n"))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_2 (r13-assert (fx= (nth 0 r-ok) 0)
+               "sync-doc-hygiene passes once all lib/* and ext/* subdirectories (incl. ./lib/...) are documented in README.md"
+               (cat (nth 1 r-ok) (nth 2 r-ok))))
+         (_sym (r13-exec (list "ln" "-s" (cat repo "/lib/core") (cat repo "/lib/symdir"))))
+         (_sym-ok (r13-assert (fx= (nth 0 _sym) 0) "ln -s setup for lib/symdir" (nth 2 _sym)))
+         (r-sym (r13-exec (list runner script "--root" repo "--check")))
+         (_3 (r13-assert (and (fx= (nth 0 r-sym) 1)
+                              (r13-contains (nth 2 r-sym) "[SYMLINK] lib/symdir:"))
+               "sync-doc-hygiene fails closed on symlinked entries under lib/"
+               (cat (nth 1 r-sym) (nth 2 r-sym))))
+         (_un (sys-unlink (cat repo "/lib/symdir")))
+         (_rm-rm (sys-unlink (cat repo "/README.md")))
+         (r-mrm (r13-exec (list runner script "--root" repo "--check")))
+         (_4 (r13-assert (and (fx= (nth 0 r-mrm) 1)
+                              (r13-contains (nth 2 r-mrm) "[LAYOUT-DIR-DOC] README.md: required documentation file is missing"))
+               "sync-doc-hygiene fails closed when README.md is missing while lib/* or ext/* subdirs exist"
+               (cat (nth 1 r-mrm) (nth 2 r-mrm)))))
+    t))
+
+;; Verify [RENDERED-LANG-DOC] checks docs/rendered/* subdirs in docs/rendered/README.md and docs/README.md and rejects hidden/boundary bypasses.
+(def- test-sync-rendered-lang-doc ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (repo (cat work "/hyg_rendered_langs"))
+         (_d0 (sys-mkdir repo))
+         (_d1 (sys-mkdir (cat repo "/docs")))
+         (_d2 (sys-mkdir (cat repo "/docs/rendered")))
+         (_d3 (sys-mkdir (cat repo "/docs/rendered/py")))
+         (_d4 (sys-mkdir (cat repo "/docs/rendered/cpp")))
+         (_d5 (sys-mkdir (cat repo "/docs/rendered/swift")))
+         (_d6 (sys-mkdir (cat repo "/docs/rendered/.hidden")))
+         (_wrm (write-file (cat repo "/README.md") "# Repo\n\nSee [Docs](docs/README.md).\n"))
+         ;; HTML comments (inline/list/blockquote/EOF/--!>), raw HTML attrs, link titles, ref defs, non-ASCII, and path continuations must fail.
+         (_wrr1 (write-file (cat repo "/docs/rendered/README.md")
+                  (cat "# Rendered\n\n"
+                       "<a title=\"py/\">Rendered</a>\n"
+                       "[Rendered](rendered/ \"cpp/\")\n"
+                       "[ref]: rendered/ \"swift/\"\n"
+                       "x=py/ épy/ py/@alice py/%2e%2e py/é py/\\priv\n"
+                       "Text <!-- py/\n-->\n"
+                       "- <!--\n  cpp/\n  -->\n"
+                       "> <!--\n> swift/\n> -->\n"
+                       "Trailing <!-- py/\n")))
+         (_wdr1 (write-file (cat repo "/docs/README.md")
+                  (cat "# Docs\n\n"
+                       "See [Rendered](rendered/).\n"
+                       "<!-- swift/ --!>\nMentions `docs/rendered/cpp/foo.cpp` and `x/rendered/py/`.\n")))
+         (r-bad (r13-exec (list runner script "--root" repo "--check")))
+         (e-bad (nth 2 r-bad))
+         (_1 (r13-assert (and (fx= (nth 0 r-bad) 1)
+                              (r13-contains e-bad "[RENDERED-LANG-DOC] docs/rendered/README.md: rendered language directory 'docs/rendered/py/' is not documented")
+                              (r13-contains e-bad "[RENDERED-LANG-DOC] docs/rendered/README.md: rendered language directory 'docs/rendered/cpp/' is not documented")
+                              (r13-contains e-bad "[RENDERED-LANG-DOC] docs/rendered/README.md: rendered language directory 'docs/rendered/swift/' is not documented")
+                              (r13-contains e-bad "[RENDERED-LANG-DOC] docs/README.md: rendered language directory 'docs/rendered/py/' is not documented")
+                              (r13-contains e-bad "[RENDERED-LANG-DOC] docs/README.md: rendered language directory 'docs/rendered/cpp/' is not documented")
+                              (r13-contains e-bad "[RENDERED-LANG-DOC] docs/README.md: rendered language directory 'docs/rendered/swift/' is not documented")
+                              (not (r13-contains e-bad ".hidden")))
+               "sync-doc-hygiene catches undocumented docs/rendered/* subdirs and rejects comment, attribute, title, ref-def, non-ASCII, and continuation bypasses"
+               (cat (nth 1 r-bad) e-bad)))
+         ;; Positive: bare <lang>/, ./<lang>/, rendered/<lang>/, and docs/rendered/<lang>/ all satisfy the check.
+         (_wrr2 (write-file (cat repo "/docs/rendered/README.md")
+                  "# Rendered\n\n- `py/`\n- `./cpp/`\n- `swift/`\n"))
+         (_wdr2 (write-file (cat repo "/docs/README.md")
+                  "# Docs\n\n- [Rendered](rendered/): `py/`, `rendered/cpp/`, `docs/rendered/swift/`.\n"))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_2 (r13-assert (fx= (nth 0 r-ok) 0)
+               "sync-doc-hygiene passes once all docs/rendered/* subdirs are documented in docs/rendered/README.md and docs/README.md"
+               (cat (nth 1 r-ok) (nth 2 r-ok))))
+         ;; Symlinked entry inside docs/rendered/ fails closed.
+         (_sym (r13-exec (list "ln" "-s" (cat repo "/docs/rendered/py") (cat repo "/docs/rendered/sym"))))
+         (_sym-ok (r13-assert (fx= (nth 0 _sym) 0) "ln -s setup for docs/rendered/sym" (nth 2 _sym)))
+         (r-sym (r13-exec (list runner script "--root" repo "--check")))
+         (_3 (r13-assert (and (fx= (nth 0 r-sym) 1)
+                              (r13-contains (nth 2 r-sym) "[SYMLINK] docs/rendered/sym:"))
+               "sync-doc-hygiene fails closed on symlinked entries under docs/rendered/"
+               (cat (nth 1 r-sym) (nth 2 r-sym))))
+         (_un (sys-unlink (cat repo "/docs/rendered/sym")))
+         ;; Missing docs/rendered/README.md fails closed when language subdirs exist.
+         (_rm-rr (sys-unlink (cat repo "/docs/rendered/README.md")))
+         (r-mrr (r13-exec (list runner script "--root" repo "--check")))
+         (_4 (r13-assert (and (fx= (nth 0 r-mrr) 1)
+                              (r13-contains (nth 2 r-mrr) "[RENDERED-LANG-DOC] docs/rendered/README.md: required documentation file is missing"))
+               "sync-doc-hygiene fails closed when docs/rendered/README.md is missing while docs/rendered/* subdirs exist"
+               (cat (nth 1 r-mrr) (nth 2 r-mrr)))))
+    t))
+
+;; Verify [RENDERED-LANG-DOC] filesystem edge cases: empty dir passes, regular file fails, and chmod 0444 unstatable entries fail closed.
+(def- test-sync-rendered-lang-doc-edges ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (repo (cat work "/hyg_rendered_edges"))
+         (_d0 (sys-mkdir repo))
+         (_d1 (sys-mkdir (cat repo "/docs")))
+         (_wrm (write-file (cat repo "/README.md") "# Repo\n\nSee [Docs](docs/README.md).\n"))
+         (_wdr (write-file (cat repo "/docs/README.md") "# Docs\n"))
+         ;; 1. Regular file at docs/rendered fails closed instead of silently skipping.
+         (_wf (write-file (cat repo "/docs/rendered") "not a dir\n"))
+         (r-file (r13-exec (list runner script "--root" repo "--check")))
+         (_1 (r13-assert (and (fx= (nth 0 r-file) 1)
+                              (r13-contains (nth 2 r-file) "[ERROR] docs/rendered: expected a directory"))
+               "sync-doc-hygiene rejects a regular file at docs/rendered"
+               (cat (nth 1 r-file) (nth 2 r-file))))
+         (_uf (sys-unlink (cat repo "/docs/rendered")))
+         ;; 2. Genuinely empty docs/rendered/ directory passes without false readdir errors.
+         (_dr (sys-mkdir (cat repo "/docs/rendered")))
+         (r-empty (r13-exec (list runner script "--root" repo "--check")))
+         (_2 (r13-assert (fx= (nth 0 r-empty) 0)
+               "sync-doc-hygiene allows a genuinely empty docs/rendered/ directory"
+               (cat (nth 1 r-empty) (nth 2 r-empty))))
+         ;; 3. Unstatable entries under chmod 0444 docs/rendered fail closed rather than silently yielding zero languages.
+         (_dp (sys-mkdir (cat repo "/docs/rendered/py")))
+         (_ch0 (r13-exec (list "chmod" "0444" (cat repo "/docs/rendered"))))
+         (r-unstat (r13-exec (list runner script "--root" repo "--check")))
+         (_ch1 (r13-exec (list "chmod" "0755" (cat repo "/docs/rendered"))))
+         (_3 (r13-assert (and (fx= (nth 0 r-unstat) 1)
+                              (r13-contains (nth 2 r-unstat) "[ERROR] docs/rendered/py: failed to lstat entry"))
+               "sync-doc-hygiene fails closed when docs/rendered/ entries cannot be lstat'd"
+               (cat (nth 1 r-unstat) (nth 2 r-unstat)))))
+    t))
+
+;; Verify narrow 2-column README-ICON-TABLE blocks pass and every structural/marker violation fails with [README-TABLE].
+(def- test-readme-icon-table ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (repo (cat work "/hyg_icon_table"))
+         (_d0 (sys-mkdir repo))
+         (_d1 (sys-mkdir (cat repo "/docs")))
+         (_d2 (sys-mkdir (cat repo "/docs/assets")))
+         (_wdr (write-file (cat repo "/docs/README.md") "# Docs\n\n- [Indexed](indexed.md)\n"))
+         (_wdi (write-file (cat repo "/docs/indexed.md")
+                 "# Indexed\n\nMentions `<!-- README-ICON-TABLE:START -->` safely outside README.md.\n"))
+         (_wsvg (write-file (cat repo "/docs/assets/i.svg")
+                  "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\"></svg>\n"))
+         ;; Positive: valid 2-col HTML icon table with multi-line <tr>, <picture>/<a>, single-line rows, and fenced marker.
+         (_wok (write-file (cat repo "/README.md")
+                 (cat "# Repo\n\nSee [Docs](docs/README.md).\n\n"
+                      "```markdown\n<!-- README-ICON-TABLE:START -->\n```\n\n"
+                      "<!-- README-ICON-TABLE:START -->\n"
+                      "<table>\n"
+                      "  <tr>\n"
+                      "    <td width=\"50%\" valign=\"top\">\n"
+                      "      <a href=\"docs/indexed.md\"><picture>"
+                      "<source media=\"(prefers-color-scheme: dark)\" srcset=\"docs/assets/i.svg\">"
+                      "<img src=\"docs/assets/i.svg\" alt=\"A\"></picture></a>\n"
+                      "      <strong>Pillar A</strong>\n"
+                      "    </td>\n"
+                      "    <td width=\"50%\" valign=\"top\">\n"
+                      "      <a href=\"docs/indexed.md\">Pillar B</a>\n"
+                      "    </td>\n"
+                      "  </tr>\n"
+                      "  <tr><td>c</td><td>d</td></tr><tr><td>e</td></tr>\n"
+                      "</table>\n"
+                      "<!-- README-ICON-TABLE:END -->\n")))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_1 (r13-assert (fx= (nth 0 r-ok) 0)
+               "sync-doc-hygiene accepts valid 2-column README-ICON-TABLE with multiline <tr>, <picture>/<a>, and fenced markers"
+               (cat (nth 1 r-ok) (nth 2 r-ok))))
+         ;; Negative 1: duplicate START, 3-col single/multi-line rows, <th>, colspan, rowspan, nested <table>, pipe table, stray <td>, stray END.
+         (_wbad1 (write-file (cat repo "/README.md")
+                   (cat "# Repo\n\n"
+                        "<!-- README-ICON-TABLE:START -->\n"
+                        "<!-- README-ICON-TABLE:START -->\n"
+                        "<table>\n"
+                        "<tr><td>a</td><td>b</td><td>c</td></tr>\n"
+                        "<tr>\n"
+                        "<td>1</td>\n"
+                        "<TD>2</TD>\n"
+                        "<td width=\"33%\">3</td>\n"
+                        "</tr>\n"
+                        "<tr><TH>Head</TH><td>x</td></tr>\n"
+                        "<tr><td COLSPAN=\"2\">span</td></tr>\n"
+                        "<tr><td RowSpan=2>rspan</td><td>y</td></tr>\n"
+                        "<tr><td><table><tr><td>n</td></tr></table></td></tr>\n"
+                        "| A | B |\n"
+                        "|---|---|\n"
+                        "<td>stray-td</td>\n"
+                        "</table>\n"
+                        "<!-- README-ICON-TABLE:END -->\n"
+                        "<!-- README-ICON-TABLE:END -->\n")))
+         (r-bad1 (r13-exec (list runner script "--root" repo "--check")))
+         (err1 (nth 2 r-bad1))
+         (_2 (r13-assert (and (fx= (nth 0 r-bad1) 1)
+                              (r13-contains err1 "[README-TABLE] README.md:4: nested/duplicate README-ICON-TABLE:START")
+                              (r13-contains err1 "[README-TABLE] README.md:6: row exceeds 2 <td> cells")
+                              (r13-contains err1 "[README-TABLE] README.md:10: row exceeds 2 <td> cells")
+                              (r13-contains err1 "[README-TABLE] README.md:12: forbidden <th> tag")
+                              (r13-contains err1 "[README-TABLE] README.md:13: forbidden 'colspan' attribute")
+                              (r13-contains err1 "[README-TABLE] README.md:14: forbidden 'rowspan' attribute")
+                              (r13-contains err1 "[README-TABLE] README.md:15: nested <table>")
+                              (r13-contains err1 "[README-TABLE] README.md:17: Markdown pipe table inside README-ICON-TABLE")
+                              (r13-contains err1 "[README-TABLE] README.md:18: <td> outside open <tr>")
+                              (r13-contains err1 "[README-TABLE] README.md:21: stray README-ICON-TABLE:END"))
+               "sync-doc-hygiene rejects duplicate START, 3-col rows, <th>, colspan, rowspan, nested <table>, pipe tables, stray <td>, and stray END"
+               (cat (nth 1 r-bad1) err1)))
+         ;; Negative 2: unclosed <table> before END and unclosed START at EOF.
+         (_wbad2 (write-file (cat repo "/README.md")
+                   (cat "# Repo\n\n"
+                        "<!-- README-ICON-TABLE:START -->\n"
+                        "<table><tr><td>a</td><td>b</td></tr>\n"
+                        "<!-- README-ICON-TABLE:END -->\n"
+                        "<!-- README-ICON-TABLE:START -->\n"
+                        "<table><tr><td>c</td></tr></table>\n")))
+         (r-bad2 (r13-exec (list runner script "--root" repo "--check")))
+         (err2 (nth 2 r-bad2))
+         (_3 (r13-assert (and (fx= (nth 0 r-bad2) 1)
+                              (r13-contains err2 "[README-TABLE] README.md:5: unclosed <table> before README-ICON-TABLE:END")
+                              (r13-contains err2 "[README-TABLE] README.md:6: duplicate README-ICON-TABLE block")
+                              (r13-contains err2 "[README-TABLE] README.md:6: unclosed README-ICON-TABLE:START"))
+               "sync-doc-hygiene rejects unclosed <table> before END, duplicate block, and unclosed README-ICON-TABLE:START at EOF"
+               (cat (nth 1 r-bad2) err2))))
+    t))
+
+;; Verify README-ICON-TABLE HTML tokenizer hardening: quoted tags/attrs, code fences, single-table/single-block limits, form-feed, thead/stray tr, and 0..3 space markers.
+(def- test-readme-icon-table-hardening ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (ff (bytes-byte 12))
+         (repo (cat work "/hyg_icon_table_hard"))
+         (_d0 (sys-mkdir repo))
+         (_d1 (sys-mkdir (cat repo "/docs")))
+         (_wdr (write-file (cat repo "/docs/README.md") "# Docs\n"))
+         ;; Positive: quoted <th>/</table>, class="colspan", data-colspan="1", prose colspan/rowspan, multiline quoted attr, 3-space markers, and 4-space indented non-marker.
+         (_wok (write-file (cat repo "/README.md")
+                 (cat "# Repo\n\nSee [Docs](docs/README.md).\n\n"
+                      "    <!-- README-ICON-TABLE:START -->\n\n"
+                      "   <!-- README-ICON-TABLE:START -->\n"
+                      "<table>\n"
+                      "  <tr>\n"
+                      "    <td title=\"<th>\" class=\"colspan\" data-colspan=\"1\">Supports colspan and rowspan</td>\n"
+                      "    <td title=\"</table>\" class=colspan><img alt=\"line1\n<tr>\" src=\"x.svg\"></td>\n"
+                      "  </tr>\n"
+                      "</table>\n"
+                      "   <!-- README-ICON-TABLE:END -->\n\n"
+                      "```text\n| Allowed | After END |\n|---|---|\n```\n")))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_1 (r13-assert (fx= (nth 0 r-ok) 0)
+               "sync-doc-hygiene allows quoted <th>/</table>, non-span attrs, prose colspan/rowspan, multiline attrs, 3-space markers, and 4-space code markers"
+               (cat (nth 1 r-ok) (nth 2 r-ok))))
+         ;; Negative 1: title="<tr>" 4-col bypass, code fence bypass, form-feed <td\x0c>, <thead>, stray </tr>, multiline colspan, and unclosed tag at END.
+         (_wb1 (write-file (cat repo "/README.md")
+                 (cat "# Repo\n\n"
+                      "<!-- README-ICON-TABLE:START -->\n"
+                      "<table>\n"
+                      "<tr><td title=\"<tr>\">a</td><td>b</td><td>c</td><td>d</td></tr>\n"
+                      "```\n"
+                      "<tr><td>1</td><td>2</td><td>3</td><td>4</td></tr>\n"
+                      "```\n"
+                      "<tr><td>a</td><td>b</td><td" ff ">c</td></tr>\n"
+                      "<thead><tr><td>h</td></tr></thead>\n"
+                      "</tr>\n"
+                      "<tr><td\ncolspan=\"2\">m</td></tr>\n"
+                      "<tr><td><img alt=\"unclosed\n"
+                      "</table>\n"
+                      "<!-- README-ICON-TABLE:END -->\n")))
+         (r-b1 (r13-exec (list runner script "--root" repo "--check")))
+         (e1 (nth 2 r-b1))
+         (_2 (r13-assert (and (fx= (nth 0 r-b1) 1)
+                              (r13-contains e1 "[README-TABLE] README.md:5: row exceeds 2 <td> cells")
+                              (r13-contains e1 "[README-TABLE] README.md:6: Markdown code fence not allowed inside README-ICON-TABLE")
+                              (r13-contains e1 "[README-TABLE] README.md:7: row exceeds 2 <td> cells")
+                              (r13-contains e1 "[README-TABLE] README.md:8: Markdown code fence not allowed inside README-ICON-TABLE")
+                              (r13-contains e1 "[README-TABLE] README.md:9: row exceeds 2 <td> cells")
+                              (r13-contains e1 "[README-TABLE] README.md:10: forbidden <thead> tag")
+                              (r13-contains e1 "[README-TABLE] README.md:11: unmatched </tr>")
+                              (r13-contains e1 "[README-TABLE] README.md:13: forbidden 'colspan' attribute")
+                              (r13-contains e1 "[README-TABLE] README.md:16: unclosed HTML tag before README-ICON-TABLE:END"))
+               "sync-doc-hygiene rejects title=\"<tr>\" bypass, fences inside block, form-feed <td\\x0c>, <thead>, stray </tr>, multiline colspan, and unclosed tag"
+               (cat (nth 1 r-b1) e1)))
+         ;; Negative 2: 2 sequential <table>s in 1 block + 2nd README-ICON-TABLE block + form-feed <table\x0c> outside block.
+         (_wb2 (write-file (cat repo "/README.md")
+                 (cat "# Repo\n\n"
+                      "<!-- README-ICON-TABLE:START -->\n"
+                      "<table><tr><td>a</td><td>b</td></tr></table>\n"
+                      "<table><tr><td>c</td><td>d</td></tr></table>\n"
+                      "<!-- README-ICON-TABLE:END -->\n"
+                      "<!-- README-ICON-TABLE:START -->\n"
+                      "<table><tr><td>e</td><td>f</td></tr></table>\n"
+                      "<!-- README-ICON-TABLE:END -->\n"
+                      "<table" ff "><tr><td>g</td></tr></table>\n")))
+         (r-b2 (r13-exec (list runner script "--root" repo "--check")))
+         (e2 (nth 2 r-b2))
+         (_3 (r13-assert (and (fx= (nth 0 r-b2) 1)
+                              (r13-contains e2 "[README-TABLE] README.md:5: multiple <table> elements inside README-ICON-TABLE")
+                              (r13-contains e2 "[README-TABLE] README.md:7: duplicate README-ICON-TABLE block")
+                              (r13-contains e2 "[README-TABLE] README.md:10: Markdown table separator in README.md"))
+               "sync-doc-hygiene rejects sequential <table> elements, a second README-ICON-TABLE block, and outside <table\\x0c>"
+               (cat (nth 1 r-b2) e2)))
+         ;; Negative 3: empty README-ICON-TABLE block with zero <table> elements.
+         (_wb3 (write-file (cat repo "/README.md")
+                 (cat "# Repo\n\n"
+                      "<!-- README-ICON-TABLE:START -->\n"
+                      "Just prose, no table.\n"
+                      "<!-- README-ICON-TABLE:END -->\n")))
+         (r-b3 (r13-exec (list runner script "--root" repo "--check")))
+         (e3 (nth 2 r-b3))
+         (_4 (r13-assert (and (fx= (nth 0 r-b3) 1)
+                              (r13-contains e3 "[README-TABLE] README.md:5: empty README-ICON-TABLE block (missing <table>)"))
+               "sync-doc-hygiene rejects empty README-ICON-TABLE block with zero <table> elements"
+               (cat (nth 1 r-b3) e3))))
+    t))
+
+;; Verify [NO-TABLE] rejects Markdown pipe tables, blockquote tables, and HTML <table> tags in non-README docs while allowing fenced tables, inline code, HTML comments, and selectable HTML boxes.
+(def- test-sync-no-table-policy ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (em (bytes-concat (list (bytes-byte 226) (bytes-byte 128) (bytes-byte 148))))
+         (repo (cat work "/hyg_no_table"))
+         (_mk (r13-make-clean-hygiene-repo repo em))
+         (_wdr (write-file (cat repo "/docs/README.md")
+                 "# Docs Index\n\n- [Indexed](indexed.md#intro)\n- [Orphan](orphan.md)\n- [Rendered](rendered/): `py/`\n"))
+         ;; Negative: pipe table, blockquote table, HTML <table>, M3 attribute-backtick/Type-6 bypasses, and M1 non-canonical AGENTS.md migration bullet.
+         (_wo-bad (write-file (cat repo "/docs/orphan.md")
+                    (cat "# Orphan\n\n"
+                         "| A | B |\n"
+                         "| --- | ---: |\n"
+                         "| 1 | 2 |\n\n"
+                         "> | C | D |\n"
+                         "> |---|---|\n\n"
+                         "<table><tr><td>x</td></tr></table>\n\n"
+                         "<div title=\"`\"><table><tr><td>b1</td></tr></table><!-- ` -->\n\n"
+                         "<div title=\"`\"><table><tr><td>b2</td></tr></table>`\n\n"
+                         "Note <span title=\"`\"><table><tr><td>b3</td></tr></table><!-- ` -->\n"
+                         "Note <span title=\"`\"><table><tr><td>b4</td></tr></table>`\n\n"
+                         "<div>\n"
+                         "`<table><tr><td>BYPASS</td></tr></table>`\n"
+                         "</div>\n")))
+         (_wa-bad (write-file (cat repo "/AGENTS.md")
+                    (cat "# Agent Rules\n\n"
+                         "| Old Path | New Path |\n"
+                         "|---|---|\n"
+                         "- `scripts/` -> `tools/scripts/`\n"
+                         "- `scripts/` -> `lib/exp/foo.aln` and `./scripts/bad.sh`\n\n"
+                         "<TABLE border=\"1\"><tr><td>y</td></tr></TABLE>\n")))
+         (r-bad (r13-exec (list runner script "--root" repo "--check")))
+         (err-bad (nth 2 r-bad))
+         (_1 (r13-assert (and (fx= (nth 0 r-bad) 1)
+                              (r13-contains err-bad "[NO-TABLE] docs/orphan.md:4: table disallowed under No-Table Policy")
+                              (r13-contains err-bad "[NO-TABLE] docs/orphan.md:8: table disallowed under No-Table Policy")
+                              (r13-contains err-bad "[NO-TABLE] docs/orphan.md:10: table disallowed under No-Table Policy")
+                              (r13-contains err-bad "[NO-TABLE] docs/orphan.md:12: table disallowed under No-Table Policy")
+                              (r13-contains err-bad "[NO-TABLE] docs/orphan.md:14: table disallowed under No-Table Policy")
+                              (r13-contains err-bad "[NO-TABLE] docs/orphan.md:16: table disallowed under No-Table Policy")
+                              (r13-contains err-bad "[NO-TABLE] docs/orphan.md:17: table disallowed under No-Table Policy")
+                              (r13-contains err-bad "[NO-TABLE] docs/orphan.md:20: table disallowed under No-Table Policy")
+                              (r13-contains err-bad "[NO-TABLE] AGENTS.md:4: table disallowed under No-Table Policy")
+                              (r13-contains err-bad "[STALE-PATH] AGENTS.md:6: pre-migration path './scripts/'")
+                              (r13-contains err-bad "[STALE-PATH] AGENTS.md:6: pre-flattening path 'lib/exp/'")
+                              (r13-contains err-bad "[NO-TABLE] AGENTS.md:8: table disallowed under No-Table Policy"))
+               "sync-doc-hygiene [NO-TABLE] and [STALE-PATH] catch pipe/blockquote/HTML tables, attribute-backtick and Type-6 HTML-block bypasses, and non-canonical AGENTS.md migration bullets"
+               (cat (nth 1 r-bad) err-bad)))
+         ;; Positive: fenced tables, inline code <table> (incl. after Type-6 block blank line), quoted title="<table>", HTML comments, nested bullets, and <blockquote>/<details> boxes pass.
+         (_wo-ok (write-file (cat repo "/docs/orphan.md")
+                   (cat "# Orphan\n\n"
+                        "- **Key:** Value mentioning `<table><tr>` and `SELECT * FROM <table>`.\n"
+                        "<!-- <table><tr><td>commented</td></tr></table> -->\n\n"
+                        "<div title=\"<table>\">ok</div>\n\n"
+                        "Inline code after blank-terminated div: `<table>`.\n\n"
+                        "<blockquote>\n\n- **Layer 0:** Core runtime\n\n</blockquote>\n\n"
+                        "<details>\n<summary>Details</summary>\n\n- **Item:** ok\n\n</details>\n\n"
+                        "```markdown\n"
+                        "| A | B |\n"
+                        "|---|---|\n"
+                        "<table><tr><td>fenced</td></tr></table>\n"
+                        "```\n")))
+         (_wa-ok (write-file (cat repo "/AGENTS.md")
+                   (cat "# Agent Rules\n\n"
+                        "- `scripts/` -> `tools/scripts/`\n"
+                        "- `bootstrap/` -> `tools/bootstrap/`\n"
+                        "- `src_rendered/` -> `docs/rendered/`\n"
+                        "- `verify/acr/` -> `bench/verify/acr/`\n\n"
+                        "```text\n| Fenced | OK |\n|---|---|\n<table></table>\n```\n")))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_2 (r13-assert (fx= (nth 0 r-ok) 0)
+               "sync-doc-hygiene allows fenced tables, inline code <table>, HTML comments, nested bullets, and <blockquote>/<details> boxes"
+               (cat (nth 1 r-ok) (nth 2 r-ok)))))
+    t))
+
+;; Verify [COMPILER-MOD-COUNT] catches stale totals/splits, unsupported Makefile forms, and respects code/comment blocks.
+(def- test-sync-compiler-mod-count-doc ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (repo (cat work "/hyg_comp_mods"))
+         (_d0 (sys-mkdir repo))
+         (_d1 (sys-mkdir (cat repo "/docs")))
+         (_wmk (write-file (cat repo "/Makefile")
+                 "COMPILER_MODULES := $(addprefix src/xa_,a.aln b.aln c.aln acr_one.aln acr_two.aln)\n"))
+         ;; Stale totals and independent valid-total split corruptions across all 6 core docs must fail.
+         (_wrm1 (write-file (cat repo "/README.md")
+                  (cat "# Repo\n\n"
+                       "- **4-module** compiler (**3** core + **2** ACR)\n"
+                       "- 5 Stage-0 compiler sources (`4` core + `2` ACR `xa_acr_*.aln`)\n"
+                       "- See [Docs](docs/README.md).\n")))
+         (_wdr1 (write-file (cat repo "/docs/README.md")
+                  "# Docs\n\n- [ACR](ACR.md)\n- [CLI](cli-and-tooling.md)\n- [Internals](internals.md)\n- [Intro](language-intro.md)\n- 5-module compiler layout (4 core modules plus 1 opt-in ACR modules).\n"))
+         (_wac1 (write-file (cat repo "/docs/ACR.md")
+                  "# ACR\n\n- Modules (`src/`, 1 of 5 `COMPILER_MODULES`).\n"))
+         (_wcl1 (write-file (cat repo "/docs/cli-and-tooling.md")
+                  "# CLI\n\n- Re-assembles from the 4 modules in `COMPILER_MODULES` (`3` core + `2` ACR).\n"))
+         (_win1 (write-file (cat repo "/docs/internals.md")
+                  "# Internals\n\nOrganized into **4 modular `.aln` files** (3 core modules plus 2 opt-in ACR modules).\nRather than listing all 4 modules; `COMPILER_MODULES` is authoritative.\n"))
+         (_wli1 (write-file (cat repo "/docs/language-intro.md")
+                  "# Intro\n\n- The entire 5-module compiler (`3` core + `1` opt-in ACR).\nOne compiler (4 Stage-0 Alien modules: 3 core + 2 opt-in ACR).\n"))
+         (r-bad (r13-exec (list runner script "--root" repo "--check")))
+         (e-bad (nth 2 r-bad))
+         (_1 (r13-assert (and (fx= (nth 0 r-bad) 1)
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] README.md:3: stale compiler module count '4'")
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] README.md:4: stale core compiler module count '4'")
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] docs/README.md:7: stale core compiler module count '4'")
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] docs/README.md:7: stale ACR compiler module count '1'")
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] docs/ACR.md:3: stale ACR compiler module count '1'")
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] docs/cli-and-tooling.md:3: stale compiler module count '4'")
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] docs/internals.md:3: stale compiler module count '4'")
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] docs/internals.md:4: stale compiler module count '4'")
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] docs/language-intro.md:3: stale ACR compiler module count '1'")
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] docs/language-intro.md:4: stale compiler module count '4'"))
+               "sync-doc-hygiene catches stale compiler totals and independent core/ACR splits across all 6 core docs"
+               (cat (nth 1 r-bad) e-bad)))
+         ;; Positive: exact counts pass; indented/blockquoted fences, HTML comments, and unrelated ACR mentions do not trigger.
+         (_wrm2 (write-file (cat repo "/README.md")
+                  (cat "# Repo\n\n"
+                       "- **5-module** compiler (**3** core + **2** ACR) with 4 ACR workers\n"
+                       "- 5 Stage-0 compiler sources (`3` core + `2` ACR `xa_acr_*.aln`)\n"
+                       "<!-- 4-module compiler (2 core + 2 ACR) -->\n\n"
+                       "    ```\n    4-module compiler (2 core + 2 ACR)\n\n"
+                       "> ```txt\n> 4-module compiler (2 core + 2 ACR)\n> ```\n"
+                       "- See [Docs](docs/README.md).\n")))
+         (_wdr2 (write-file (cat repo "/docs/README.md")
+                  "# Docs\n\n- [ACR](ACR.md)\n- [CLI](cli-and-tooling.md)\n- [Internals](internals.md)\n- [Intro](language-intro.md)\n- 5-module compiler layout (3 core modules plus 2 opt-in ACR modules).\n"))
+         (_wac2 (write-file (cat repo "/docs/ACR.md")
+                  "# ACR\n\n- Modules (`src/`, 2 of 5 `COMPILER_MODULES`).\n"))
+         (_wcl2 (write-file (cat repo "/docs/cli-and-tooling.md")
+                  "# CLI\n\n- Re-assembles from the 5 modules in `COMPILER_MODULES` (`3` core + `2` ACR).\n"))
+         (_win2 (write-file (cat repo "/docs/internals.md")
+                  "# Internals\n\nOrganized into **5 modular `.aln` files** (3 core modules plus 2 opt-in ACR modules).\nRather than listing all 5 modules; `COMPILER_MODULES` is authoritative.\n"))
+         (_wli2 (write-file (cat repo "/docs/language-intro.md")
+                  "# Intro\n\n- The entire 5-module compiler (`3` core + `2` opt-in ACR).\nOne compiler (5 Stage-0 Alien modules: 3 core + 2 opt-in ACR).\n"))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_2 (r13-assert (fx= (nth 0 r-ok) 0)
+               "sync-doc-hygiene passes with exact counts, indented/blockquoted fences, and unrelated ACR worker counts"
+               (cat (nth 1 r-ok) (nth 2 r-ok))))
+         ;; Partial RHS with trailing token fails closed.
+         (_wmk-part (write-file (cat repo "/Makefile")
+                      "COMPILER_MODULES := $(addprefix src/xa_,a.aln) src/xa_b.aln\n"))
+         (r-part (r13-exec (list runner script "--root" repo "--check")))
+         (_3 (r13-assert (and (fx= (nth 0 r-part) 1)
+                              (r13-contains (nth 2 r-part) "[COMPILER-MOD-COUNT] Makefile: failed to parse COMPILER_MODULES"))
+               "sync-doc-hygiene fails closed on partial COMPILER_MODULES RHS"
+               (cat (nth 1 r-part) (nth 2 r-part))))
+         ;; Unsupported += or duplicate assignment fails closed.
+         (_wmk-dup (write-file (cat repo "/Makefile")
+                     "COMPILER_MODULES := $(addprefix src/xa_,a.aln)\nCOMPILER_MODULES += src/xa_b.aln\n"))
+         (r-dup (r13-exec (list runner script "--root" repo "--check")))
+         (_4 (r13-assert (and (fx= (nth 0 r-dup) 1)
+                              (r13-contains (nth 2 r-dup) "[COMPILER-MOD-COUNT] Makefile: unsupported or duplicate COMPILER_MODULES assignment"))
+               "sync-doc-hygiene fails closed on unsupported or duplicate COMPILER_MODULES assignment"
+               (cat (nth 1 r-dup) (nth 2 r-dup)))))
+    t))
+
+;; Verify [GUIDE-TIMELESS] catches sprint/wave prose labels (including inside BENCH blocks and after '<a') while allowing fences, inline code, HTML comments, and design docs.
+(def- test-sync-guide-timeless ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (repo (cat work "/hyg_guide_timeless"))
+         (_d0 (sys-mkdir repo))
+         (_d1 (sys-mkdir (cat repo "/docs")))
+         (_wdr (write-file (cat repo "/docs/README.md")
+                 "# Docs\n\n- [DB Guide](ALIEN-DB-GUIDE.md)\n- [DB Design](ALIEN-DB-DESIGN.md)\n"))
+         (_wrm (write-file (cat repo "/README.md")
+                 "# Demo\n\nSee [Docs](docs/README.md).\n"))
+         (_wdes (write-file (cat repo "/docs/ALIEN-DB-DESIGN.md")
+                  "# AlienDB Design\n\nWave 14, Phase 6, and Cycle 10 design history stay allowed here.\n"))
+         (_wbad (write-file (cat repo "/docs/ALIEN-DB-GUIDE.md")
+                  (cat "# AlienDB Guide\n\n"
+                       "Added in Wave 14 for WAL tuning.\n"
+                       "Hardened in Phase 6 benchmarks.\n"
+                       "Shipped in Cycle 10 release.\n"
+                       "<!-- BENCH:FAKE:START -->\n"
+                       "Generated Wave 14 bench summary.\n"
+                       "<!-- BENCH:FAKE:END -->\n"
+                       "Check x <a and Wave 14 > 0 boundary.\n")))
+         (r-bad (r13-exec (list runner script "--root" repo "--check")))
+         (e-bad (nth 2 r-bad))
+         (_1 (r13-assert (and (fx= (nth 0 r-bad) 1)
+                              (r13-contains e-bad "[GUIDE-TIMELESS] docs/ALIEN-DB-GUIDE.md:3: sprint/wave label 'Wave 14' in user guide prose (describe only the latest state per AGENTS.md)")
+                              (r13-contains e-bad "[GUIDE-TIMELESS] docs/ALIEN-DB-GUIDE.md:4: sprint/wave label 'Phase 6' in user guide prose (describe only the latest state per AGENTS.md)")
+                              (r13-contains e-bad "[GUIDE-TIMELESS] docs/ALIEN-DB-GUIDE.md:5: sprint/wave label 'Cycle 10' in user guide prose (describe only the latest state per AGENTS.md)")
+                              (r13-contains e-bad "[GUIDE-TIMELESS] docs/ALIEN-DB-GUIDE.md:7: sprint/wave label 'Wave 14' in user guide prose (describe only the latest state per AGENTS.md)")
+                              (r13-contains e-bad "[GUIDE-TIMELESS] docs/ALIEN-DB-GUIDE.md:9: sprint/wave label 'Wave 14' in user guide prose (describe only the latest state per AGENTS.md)")
+                              (not (r13-contains e-bad "docs/ALIEN-DB-DESIGN.md")))
+               "sync-doc-hygiene [GUIDE-TIMELESS] catches Wave/Phase/Cycle prose including inside BENCH blocks and '<a ... Wave 14 >' while skipping design docs"
+               (cat (nth 1 r-bad) e-bad)))
+         (_wok (write-file (cat repo "/docs/ALIEN-DB-GUIDE.md")
+                 (cat "# AlienDB Guide\n\n"
+                      "Artifact `results_wasm_wal_w14.json` and inline `Wave 14` / `Phase 6` / `Cycle 10` stay allowed.\n\n"
+                      "<img src=\"a.svg\" alt=\"Wave 14 > 0\" width=\"440\">\n\n"
+                      "<!--\n<!-- BENCH:SPOOF:START\n-->\n\n"
+                      "```text\nWave 14\nPhase 6\nCycle 10\n```\n")))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_2 (r13-assert (fx= (nth 0 r-ok) 0)
+               "sync-doc-hygiene [GUIDE-TIMELESS] allows fenced code, inline backticks, quoted HTML attrs, multiline comment BENCH spoofs, and design docs"
+               (cat (nth 1 r-ok) (nth 2 r-ok)))))
+    t))
+
 ;; Verify tests/ml/run_ml_tests.aln CLI help, fail-closed invalid ALIEN_BIN, and xa-cli-main wiring for m8_llama.
 (def- test-ml-runner ((root str)) -> bool (!fs-ro !exec)
   (let* ((runner (cat root "/build/alien-run"))
@@ -853,6 +1691,266 @@
                "missing xa-cli-main entry")))
     t))
 
+
+;; Verify [SUBSYS-MOD-COUNT] catches stale lib/<subsys>/ and lib/os*.aln counts (and [COMPILER-MOD-COUNT] checks AGENTS.md),
+;; while allowing exact counts, fences, HTML comments, and subset phrases, and failing closed on lib/ symlinks.
+(def- test-sync-subsys-mod-count-doc ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (repo (cat work "/smc-repo"))
+         (_d0 (r13-exec (list "mkdir" "-p" (cat repo "/docs") (cat repo "/lib/ml/sub") (cat repo "/lib/db_mobile"))))
+         (_m1 (write-file (cat repo "/lib/ml/a.aln") "(module a)\n"))
+         (_m2 (write-file (cat repo "/lib/ml/b.aln") "(module b)\n"))
+         (_m3 (write-file (cat repo "/lib/ml/sub/c.aln") "(module c)\n"))
+         (_d1 (write-file (cat repo "/lib/db_mobile/x.aln") "(module x)\n"))
+         (_d2 (write-file (cat repo "/lib/db_mobile/y.aln") "(module y)\n"))
+         (_o1 (write-file (cat repo "/lib/os.aln") "(module os)\n"))
+         (_o2 (write-file (cat repo "/lib/os_vfs.aln") "(module os_vfs)\n"))
+         (_mk (write-file (cat repo "/Makefile")
+                "COMPILER_MODULES := $(addprefix src/xa_,a.aln b.aln acr_c.aln)\n"))
+         (_dr (write-file (cat repo "/docs/README.md")
+                (cat "# Docs\n\n"
+                     "- [ML Guide](ML-GUIDE.md)\n"
+                     "- Landed across 5 modules in `lib/db_mobile/`.\n")))
+         (_rm (write-file (cat repo "/README.md")
+                (cat "# Repo\n\n"
+                     "- Directories: `lib/ml/`, `lib/db_mobile/`\n"
+                     "- **ML (`lib/ml/`, 2 modules)**\n"
+                     "- **OS (`lib/os*.aln`, **1** modules)**\n"
+                     "- Overflow (`lib/ml/`, 999999999999999999999999 modules)\n")))
+         (_mg (write-file (cat repo "/docs/ML-GUIDE.md")
+                "# ML\n\n- Library (`lib/ml/`, 2 `.aln` modules total)\n"))
+         (_ag (write-file (cat repo "/AGENTS.md")
+                "# Agents\n\n- All 4 compiler modules (the 3 core modules and the 1 opt-in ACR modules)\n"))
+         (r-bad (r13-exec (list runner script "--root" repo "--check")))
+         (e-bad (nth 2 r-bad))
+         (_1 (r13-assert (and (fx= (nth 0 r-bad) 1)
+                              (r13-contains e-bad "[SUBSYS-MOD-COUNT] README.md:4: stale `lib/ml/` module count '2' (live lib/ has 3)")
+                              (r13-contains e-bad "[SUBSYS-MOD-COUNT] README.md:5: stale `lib/os*.aln` module count '1' (live lib/ has 2)")
+                              (r13-contains e-bad "[SUBSYS-MOD-COUNT] README.md:6: stale `lib/ml/` module count '1000000000' (live lib/ has 3)")
+                              (r13-contains e-bad "[SUBSYS-MOD-COUNT] docs/README.md:4: stale `lib/db_mobile/` module count '5' (live lib/ has 2)")
+                              (r13-contains e-bad "[SUBSYS-MOD-COUNT] docs/ML-GUIDE.md:3: stale `lib/ml/` module count '2' (live lib/ has 3)")
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] AGENTS.md:3: stale compiler module count '4'")
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] AGENTS.md:3: stale core compiler module count '3'"))
+               "sync-doc-hygiene catches stale subsystem module counts and AGENTS.md compiler module counts"
+               (cat (nth 1 r-bad) e-bad)))
+         ;; Positive: exact counts pass; fences, indented code, HTML comments, and subset phrases do not trigger.
+         (_dr2 (write-file (cat repo "/docs/README.md")
+                 (cat "# Docs\n\n"
+                      "- [ML Guide](ML-GUIDE.md)\n"
+                      "- Landed across **2** modules in `lib/db_mobile/`.\n")))
+         (_rm2 (write-file (cat repo "/README.md")
+                 (cat "# Repo\n\n"
+                      "- Directories: `lib/ml/`, `lib/db_mobile/`\n"
+                      "- **ML (`lib/ml/`, 3 modules)**\n"
+                      "- **OS (`lib/os*.aln`, 2 modules)**\n"
+                      "- All 2 pure ml modules in `lib/ml/` (3 modules total)\n"
+                      "- Example: ``lib/ml/`` 99 modules\n"
+                      "<!-- (`lib/ml/`, 99 modules) -->\n\n"
+                      "    (`lib/ml/`, 88 modules)\n\n"
+                      "```md\n(`lib/ml/`, 77 modules)\n```\n")))
+         (_mg2 (write-file (cat repo "/docs/ML-GUIDE.md")
+                 "# ML\n\n- Library (`lib/ml/`, 3 `.aln` modules total)\n"))
+         (_ag2 (write-file (cat repo "/AGENTS.md")
+                 "# Agents\n\n- All 3 compiler modules (the 2 core modules and the 1 opt-in ACR modules)\n"))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_2 (r13-assert (fx= (nth 0 r-ok) 0)
+               "sync-doc-hygiene passes with exact subsystem module counts, fences, comments, and subset phrases"
+               (cat (nth 1 r-ok) (nth 2 r-ok))))
+         ;; Fail-closed on symlink inside lib/<subsys>/.
+         (_sl (r13-exec (list "ln" "-s" (cat repo "/lib/ml/a.aln") (cat repo "/lib/ml/link.aln"))))
+         (r-sl (r13-exec (list runner script "--root" repo "--check")))
+         (_3 (r13-assert (and (fx= (nth 0 r-sl) 1)
+                              (r13-contains (nth 2 r-sl) "[SYMLINK] lib/ml/link.aln"))
+               "sync-doc-hygiene fails closed on symlink inside lib/<subsys>/"
+               (cat (nth 1 r-sl) (nth 2 r-sl)))))
+    t))
+
+;; Populate synthetic bench/verify/** and lib/{browser,touch}/ fixtures for [LEAN-INVENTORY] tests.
+(def- test-sync-lean-inventory-seed ((repo str)) -> bool (!fs !exec)
+  (let* ((_d0 (r13-exec (list "mkdir" "-p" (cat repo "/docs")
+                              (cat repo "/bench/verify/acr")
+                              (cat repo "/bench/verify/os/extract")
+                              (cat repo "/bench/verify/ml_mobile")
+                              (cat repo "/bench/verify/db")
+                              (cat repo "/bench/verify/audio_rt")
+                              (cat repo "/lib/browser")
+                              (cat repo "/lib/touch"))))
+         ;; Root AlienPrelude.lean: 2 public theorems (plus block/line comments & string literals).
+         (_p0 (write-file (cat repo "/bench/verify/AlienPrelude.lean")
+                (cat "-- note: /- not a block comment\n"
+                     "def aFxWrap := 0\n"
+                     "/- theorem ignored_block : True := trivial\n"
+                     "   /- nested block -/ theorem still_ignored : True := trivial -/\n"
+                     "def s := \"/-\"\n"
+                     "@[simp] theorem pre_one : True := trivial\n"
+                     "protected noncomputable lemma pre_two : True := trivial\n")))
+         (_pn (write-file (cat repo "/bench/verify/sample_neg_case.lean")
+                "theorem neg_ignored : True := trivial\n"))
+         (_pa (write-file (cat repo "/bench/verify/acr/Acr.lean")
+                (cat "theorem acr_ok : True := trivial\n"
+                     "private noncomputable lemma acr_priv : True := trivial\n")))
+         (_po1 (write-file (cat repo "/bench/verify/os/Base.lean")
+                 "theorem os_base : True := trivial\n"))
+         (_po2 (write-file (cat repo "/bench/verify/os/extract/UnifiedRefinementProofs.lean")
+                 (cat "theorem os_ext : True := trivial\n"
+                      "private theorem os_ext_p : True := trivial\n")))
+         (_pd (write-file (cat repo "/bench/verify/db/AlienDbExtractedProof.lean")
+                "theorem db_ex : True := trivial\n"))
+         (_pau (write-file (cat repo "/bench/verify/audio_rt/Adsp.lean")
+                 "theorem adsp_ok : True := trivial\n"))
+         (_pm (write-file (cat repo "/bench/verify/ml_mobile/Contracts.lean")
+                (cat "def aFxWrap := 0\n"
+                     "theorem pre_one : True := trivial\n"
+                     "theorem pre_two : True := trivial\n"
+                     "theorem own_contract : True := trivial\n")))
+         (_lb (write-file (cat repo "/lib/browser/verify_sec_theorems.lean")
+                (cat "theorem b1 : True := trivial\n"
+                     "theorem b2 : True := trivial\n"
+                     "private theorem bp1 : True := trivial\n")))
+         (_lt (write-file (cat repo "/lib/touch/verify_touch_theorems.lean")
+                (cat "theorem t1 : True := trivial\n"
+                     "theorem t2 : True := trivial\n"
+                     "theorem t3 : True := trivial\n"
+                     "private lemma tp1 : True := trivial\n")))
+         (_dr (write-file (cat repo "/docs/README.md")
+                (cat "# Docs\n\n"
+                     "- [Verification](verification-and-security.md)\n"
+                     "- [CLI](cli-and-tooling.md)\n"
+                     "- [OS Extract](ALIEN-OS-FORMAL-EXTRACT.md)\n")))
+         (_rm (write-file (cat repo "/README.md")
+                "# Repo\n\n- Directories: `lib/browser/`, `lib/touch/`\n")))
+    t))
+
+;; Verify [LEAN-INVENTORY] catches stale counts, missing prose summary, and symlinks while allowing exact counts.
+(def- test-sync-lean-inventory-doc ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (repo (cat work "/lean-inv-repo"))
+         (_seed (test-sync-lean-inventory-seed repo))
+         ;; Negative: missing prose summary, stale Total/acr/os, stale lib/touch & lib/browser.
+         (_vs-bad (write-file (cat repo "/docs/verification-and-security.md")
+                    (cat "# Verification\n\n"
+                         "### Complete Lean 4 Verification Inventory\n\n"
+                         "- **Shared Prelude:**\n"
+                         "  - **Directory / Files:** [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean)\n"
+                         "  - **Files:** 1\n  - **Public Theorems:** 2\n  - **Total Theorems:** 2\n"
+                         "- **ACR:**\n"
+                         "  - **Directory / Files:** [`bench/verify/acr/`](../bench/verify/acr/)\n"
+                         "  - **Files:** 1\n  - **Public Theorems:** 9\n  - **Total Theorems:** 9\n"
+                         "- **OS Base:**\n"
+                         "  - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/)\n"
+                         "  - **Files:** 1\n  - **Public Theorems:** 1\n  - **Total Theorems:** 1\n"
+                         "- **ML Mobile:**\n"
+                         "  - **Directory / Files:** [`bench/verify/ml_mobile/`](../bench/verify/ml_mobile/)\n"
+                         "  - **Files:** 1\n  - **Public Theorems:** 1\n  - **Total Theorems:** 1\n"
+                         "- **Total:**\n"
+                         "  - **Directory / Files:** `bench/verify/**/*.lean`\n"
+                         "  - **Files:** **4**\n  - **Public Theorems:** **5**\n  - **Total Theorems:** **7**\n\n"
+                         "**Library-local Lean 4 proofs:**\n"
+                         "- **[`lib/browser/`](../lib/browser/):** `verify_sec_theorems.lean` (**2 public / 9 total**).\n"
+                         "- **[`lib/touch/`](../lib/touch/):** `verify_touch_theorems.lean` (**1 public / 2 total**).\n")))
+         (_cli-bad (write-file (cat repo "/docs/cli-and-tooling.md")
+                     (cat "# CLI\n\n"
+                          "- Browser & Touch: `lib/browser/verify_sec_theorems.lean` (2 public / 3 total), "
+                          "`lib/touch/verify_touch_theorems.lean` (1 public / 4 total).\n"
+                          "- ACR: `bench/verify/acr/Acr.lean` (9 public / 9 total).\n"
+                          "- **`make verify-ml-mobile`:**\n"
+                          "  - Runs (**9 public / 9 total** deduplicated theorems).\n"
+                          "- **`make verify-audio-rt`:**\n"
+                          "  - Runs `run_verify.aln --verify-acr-file` (**9 public** theorems).\n")))
+         (_rm-bad (write-file (cat repo "/README.md")
+                    (cat "# Repo\n\n- Directories: `lib/browser/`, `lib/touch/`\n"
+                         "- **9** theorems ([`AlienDbExtractedProof.lean`](bench/verify/db/AlienDbExtractedProof.lean))\n"
+                         "- **9 public (9 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`)\n"
+                         "- **1** public (**1** total) Layer-0 and **9** public (**9** total) extracted S1, unified_x64, and SMP proofs\n")))
+         (_ox-bad (write-file (cat repo "/docs/ALIEN-OS-FORMAL-EXTRACT.md")
+                    "# OS Extract\n\n- (0 across S1, plus 9 in `UnifiedRefinementProofs.lean`: 9 public total).\n"))
+         (r-bad (r13-exec (list runner script "--root" repo "--check")))
+         (e-bad (nth 2 r-bad))
+         (_1 (r13-assert (and (fx= (nth 0 r-bad) 1)
+                              (r13-contains e-bad "missing Complete Lean 4 Verification Inventory prose summary line")
+                              (r13-contains e-bad "does not equal sum of inventory rows")
+                              (r13-contains e-bad "bench/verify/acr/ documented 1 files / 9 public / 9 total, live tree has 1 files / 1 public / 2 total")
+                              (r13-contains e-bad "bench/verify/os/ documented 1 files / 1 public / 1 total, live tree has 2 files / 2 public / 3 total")
+                              (r13-contains e-bad "stale verify_sec_theorems.lean total theorem count '9' (live file has 3)")
+                              (r13-contains e-bad "stale verify_touch_theorems.lean public theorem count '1' (live file has 3)")
+                              (r13-contains e-bad "stale lib/touch/verify_touch_theorems.lean public theorem count '1' (live file has 3)")
+                              (r13-contains e-bad "stale bench/verify/acr/Acr.lean public theorem count '9' (live has 1)")
+                              (r13-contains e-bad "stale bench/verify/ml_mobile/ public theorem count '9' (live has 1)")
+                              (r13-contains e-bad "stale bench/verify/audio_rt/ public theorem count '9' (live has 1)")
+                              (r13-contains e-bad "stale AlienDbExtractedProof.lean public theorem count '9' (live has 1)")
+                              (r13-contains e-bad "stale AlienOS (bench/verify/os/) public theorem count '9' (live has 2)")
+                              (r13-contains e-bad "stale bench/verify/os/extract/ total theorem count '9' (live has 2)")
+                              (r13-contains e-bad "stale UnifiedRefinementProofs.lean public theorem count '9' (live has 1)")
+                              (r13-contains e-bad "stale bench/verify/os/extract/ public total '9' (live has 1)"))
+               "sync-doc-lean catches stale inventory, library-local, and cross-doc counts"
+               (cat (nth 1 r-bad) e-bad)))
+         ;; Positive: exact counts pass; fences, indented code, and HTML comments are ignored.
+         (_vs-ok (write-file (cat repo "/docs/verification-and-security.md")
+                   (cat "# Verification\n\n"
+                        "### Complete Lean 4 Verification Inventory\n\n"
+                        "In Lean 4, across `bench/verify/**/*.lean`, **7** Lean 4 proof files prove **8 public / 10 total**.\n\n"
+                        "- **Shared Prelude:**\n"
+                        "  - **Directory / Files:** [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean)\n"
+                        "  - **Files:** 1\n  - **Public Theorems:** 2\n  - **Total Theorems:** 2\n"
+                        "- **ACR:**\n"
+                        "  - **Directory / Files:** [`bench/verify/acr/`](../bench/verify/acr/)\n"
+                        "  - **Files:** 1\n  - **Public Theorems:** 1\n  - **Total Theorems:** 2\n"
+                        "- **OS Base:**\n"
+                        "  - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/)\n"
+                        "  - **Files:** 1\n  - **Public Theorems:** 1\n  - **Total Theorems:** 1\n"
+                        "- **OS Extract:**\n"
+                        "  - **Directory / Files:** [`bench/verify/os/extract/`](../bench/verify/os/extract/)\n"
+                        "  - **Files:** 1\n  - **Public Theorems:** 1\n  - **Total Theorems:** 2\n"
+                        "- **ML Mobile:**\n"
+                        "  - **Directory / Files:** [`bench/verify/ml_mobile/`](../bench/verify/ml_mobile/)\n"
+                        "  - **Files:** 1\n  - **Public Theorems:** 1\n  - **Total Theorems:** 1\n"
+                        "- **DB:**\n"
+                        "  - **Directory / Files:** [`bench/verify/db/`](../bench/verify/db/)\n"
+                        "  - **Files:** 1\n  - **Public Theorems:** 1\n  - **Total Theorems:** 1\n"
+                        "- **Audio:**\n"
+                        "  - **Directory / Files:** [`bench/verify/audio_rt/`](../bench/verify/audio_rt/)\n"
+                        "  - **Files:** 1\n  - **Public Theorems:** 1\n  - **Total Theorems:** 1\n"
+                        "- **Total:**\n"
+                        "  - **Directory / Files:** `bench/verify/**/*.lean`\n"
+                        "  - **Files:** **7**\n  - **Public Theorems:** **8**\n  - **Total Theorems:** **10**\n\n"
+                        "<!-- `verify_touch_theorems.lean` (**99 public / 99 total**) -->\n\n"
+                        "    `verify_touch_theorems.lean` (**88 public / 88 total**)\n\n"
+                        "```md\n`verify_touch_theorems.lean` (**77 public / 77 total**)\n```\n\n"
+                        "**Library-local Lean 4 proofs:**\n"
+                        "- **[`lib/browser/`](../lib/browser/):** `verify_sec_theorems.lean` (**2 public / 3 total**).\n"
+                        "- **[`lib/touch/`](../lib/touch/):** `verify_touch_theorems.lean` (**3 public / 4 total**).\n")))
+         (_cli-ok (write-file (cat repo "/docs/cli-and-tooling.md")
+                    (cat "# CLI\n\n"
+                         "- Browser & Touch: `lib/browser/verify_sec_theorems.lean` (2 public / 3 total), "
+                         "`lib/touch/verify_touch_theorems.lean` (3 public / 4 total).\n"
+                         "- ACR: `*Acr.lean` (99 public) and `bench/verify/acr/Acr.lean` checks SHA-256 pin for every public theorem (1 public / 2 total).\n"
+                         "- **`make verify-ml-mobile`:**\n"
+                         "  - Runs (**1 public / 1 total** deduplicated theorems).\n"
+                         "- **`make verify-audio-rt`:**\n"
+                         "  - Runs `run_verify.aln --verify-acr-file` (**1 public** theorems).\n")))
+         (_rm-ok (write-file (cat repo "/README.md")
+                   (cat "# Repo\n\n- Directories: `lib/browser/`, `lib/touch/`\n"
+                        "- **1** theorems ([`AlienDbExtractedProof.lean`](bench/verify/db/AlienDbExtractedProof.lean))\n"
+                        "- **2 public (3 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`)\n"
+                        "- **1** public (**1** total) Layer-0 and **1** public (**2** total) extracted S1, unified_x64, and SMP proofs\n"
+                        "<!-- **99 public (99 total)** Init-only Lean 4.36.0 AlienOS proofs -->\n")))
+         (_ox-ok (write-file (cat repo "/docs/ALIEN-OS-FORMAL-EXTRACT.md")
+                   "# OS Extract\n\n- (0 across S1, plus 1 in `UnifiedRefinementProofs.lean`: 1 public total).\n"))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_2 (r13-assert (fx= (nth 0 r-ok) 0)
+               "sync-doc-lean passes with exact inventory, inline prelude dedup, comments, and fences"
+               (cat (nth 1 r-ok) (nth 2 r-ok))))
+         (_sl (r13-exec (list "ln" "-s" (cat repo "/bench/verify/acr/Acr.lean")
+                              (cat repo "/bench/verify/acr/Link.lean"))))
+         (r-sl (r13-exec (list runner script "--root" repo "--check")))
+         (_3 (r13-assert (and (fx= (nth 0 r-sl) 1)
+                              (r13-contains (nth 2 r-sl) "[SYMLINK] bench/verify/acr/Link.lean"))
+               "sync-doc-lean fails closed on symlink inside bench/verify/"
+               (cat (nth 1 r-sl) (nth 2 r-sl)))))
+    t))
+
 ;; Run all R13 script, setup-deps, and ML-runner regression checks inside a private scratch dir and return marker.
 (def main () -> str (!io !fs !exec !try)
   (let* ((root (sys-getcwd))
@@ -865,9 +1963,23 @@
                  (test-sync-doc-links root work)
                  (test-sync-doc-hygiene root work)
                  (test-sync-doc-hygiene-edges root work)
+                 (test-sync-verify-target-doc root work)
+                 (test-sync-verify-target-doc-edges root work)
+                 (test-sync-test-target-doc root work)
+                 (test-sync-layout-dir-doc root work)
+                 (test-sync-rendered-lang-doc root work)
+                 (test-sync-rendered-lang-doc-edges root work)
+                 (test-sync-compiler-mod-count-doc root work)
+                 (test-sync-subsys-mod-count-doc root work)
+                 (test-sync-lean-inventory-doc root work)
+                 (test-readme-icon-table root work)
+                 (test-readme-icon-table-hardening root work)
+                 (test-sync-no-table-policy root work)
+                 (test-sync-guide-timeless root work)
                  (test-svg-hygiene root work)
                  (test-update-bench-docs root work)
                  (test-render-src root work)
+                 (test-render-src-default-langs root work)
                  (test-ml-runner root)
                  "NEON_R13_SCRIPTS_OK")))
          (_rm (r13-exec (list "rm" "-rf" "--" work))))

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 163 fns, 3 structs | 70 effectful]
+// [Alien pure view (js) | 170 fns, 3 structs | 72 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -63,7 +63,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_tls
 
-// export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-ecb-block, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-connect-insecure, acr-tls-handoff, acr-tls-handoff-duplex, acr-tls-read-duplex, acr-tls-read-ahead, acr-tls-record-limit, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, acr-tls-close-notify, acr-tls-scrub, acr-tls-close-scrub, acr-tls-session-secrets, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-tls-resumed, acr-tls-take-ticket, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
+// export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-ecb-block, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-connect-insecure, acr-tls-handoff, acr-tls-handoff-duplex, acr-tls-read-duplex, acr-tls-read-ahead, acr-tls-record-limit, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-write-deadline, acr-tls-close, acr-tls-close-notify, acr-tls-scrub, acr-tls-close-scrub, acr-tls-session-secrets, acr-tls-dir-slots, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-tls-resumed, acr-tls-take-ticket, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
 
 // import acr_net
 
@@ -704,7 +704,7 @@ function acr_tls__acrTlsSelfSignedCert() {
  * scope, and anchored wall-clock second + monotonic nanosecond base).
  */
 class AcrTls__TLSConnMeta {
-  constructor(updateOwed, cipher, alpn, peerCert, rbuf, roff, epoch, lane, resumed, resSecret, ticket, ticketScope, ticketEpoch, ticketBaseNs) {
+  constructor(updateOwed, cipher, alpn, peerCert, rbuf, roff, epoch, lane, resumed, resSecret, ticket, ticketScope, ticketEpoch, ticketBaseNs, cKeySlot, sKeySlot, cSecSlot, sSecSlot) {
     this.updateOwed = updateOwed;
     this.cipher = cipher;
     this.alpn = alpn;
@@ -719,6 +719,10 @@ class AcrTls__TLSConnMeta {
     this.ticketScope = ticketScope;
     this.ticketEpoch = ticketEpoch;
     this.ticketBaseNs = ticketBaseNs;
+    this.cKeySlot = cKeySlot;
+    this.sKeySlot = sKeySlot;
+    this.cSecSlot = cSecSlot;
+    this.sSecSlot = sSecSlot;
     Object.freeze(this);
   }
 }
@@ -771,6 +775,35 @@ class AcrTls__TLSServerCfg {
     this.certRequestMsg = certRequestMsg;
     this.eeCache = eeCache;
     Object.freeze(this);
+  }
+}
+
+/** Seal one bounded TLSInnerPlaintext using a non-moving SecretSlot (zero GC-heap key copy). */
+// local
+/** @param {bigint} cipher @param {bigint} slot @param {string} iv @param {Word64} seq @param {bigint} ct @param {string} body @returns {(string | null)} */
+function acr_tls__tlsSealSlot(cipher, slot, iv, seq, ct, body) {
+  if (((!al_truthy(tlsSeqOk(seq))) || (al_len(body) > 16384n))) {
+    return null;
+  } else {
+    const inner = (body + bytesByte(ct));
+    const aad = tlsHeader(23n, al_wrap((al_len(inner) + 16n)));
+    return (aad + tlsSlotSeal(cipher, slot, tlsNonce(iv, seq), aad, inner));
+  }
+}
+
+/** Authenticate and decode one encrypted record using a non-moving SecretSlot (zero GC-heap key copy). */
+// local
+/** @param {Tlsrecord} rec @param {bigint} cipher @param {bigint} slot @param {string} iv @param {Word64} seq @returns {([bigint, string] | null)} */
+function acr_tls__tlsDecryptRecordSlot(rec, cipher, slot, iv, seq) {
+  if (((!(al_at(rec, 0n) === 23n)) || (!al_truthy(tlsSeqOk(seq))))) {
+    return null;
+  } else {
+    const inner = tlsSlotOpen(cipher, slot, tlsNonce(iv, seq), al_at(rec, 1n), al_at(rec, 2n));
+    if (((inner === null) || (al_len(inner) > 16624n))) {
+      return null;
+    } else {
+      return tlsStripInner(inner, al_wrap((al_len(inner) - 1n)));
+    }
   }
 }
 
@@ -1856,16 +1889,23 @@ function acr_tls__tlsClientProcessHs(fd, hk, tr, cfg, deadline, cipher, resumed,
   return acr_tls__tlsClientFlight(fd, hk, tr, cfg, deadline, 8n, tlsSeqZero(), "", makeX509publickey(sym("none"), "", 0n), cipher, ticketAlpn, "", peer, resumed);
 }
 
-/** Install application traffic keys and secrets only after the expected Finished is verified. */
+/**
+ * Install application traffic keys and secrets in non-moving SecretSlots only after expected Finished is verified.
+ * Live traffic keys (c-key, s-key) are cleared to "" on TLSConnection so zero GC copies of active AEAD keys persist.
+ */
 // local
 /** @param {bigint} fd @param {ReadonlyMap<string, string>} ak @param {boolean} client @param {bigint} cipher @param {string} alpn @param {string} peer @param {boolean} resumed @param {string} resSecret @returns {AcrTls__TLSConnection} */
 function acr_tls__tlsAppConnection(fd, ak, client, cipher, alpn, peer, resumed, resSecret) {
+  const cks = tlsSlotFromKey((ak.get(sym("c-key")) ?? null));
+  const sks = tlsSlotFromKey((ak.get(sym("s-key")) ?? null));
+  const css = secretSlotFromBytes((ak.get(sym("c-ap")) ?? null));
+  const sss = secretSlotFromBytes((ak.get(sym("s-ap")) ?? null));
   return acr_tls__makeTlsconnection(
     fd,
     client,
-    (ak.get(sym("c-key")) ?? null),
+    "",
     (ak.get(sym("c-iv")) ?? null),
-    (ak.get(sym("s-key")) ?? null),
+    "",
     (ak.get(sym("s-iv")) ?? null),
     tlsSeqZero(),
     tlsSeqZero(),
@@ -1885,7 +1925,11 @@ function acr_tls__tlsAppConnection(fd, ak, client, cipher, alpn, peer, resumed, 
       "",
       "",
       0n,
-      0n
+      0n,
+      cks,
+      sks,
+      css,
+      sss
     )
   );
 }
@@ -2032,7 +2076,7 @@ function acr_tls__acrTlsServerCfgOpts(certDer, key, opts) {
     (al_truthy(tkOn) && ((tlife <= 0n) || (tlife > 604800n))))) {
     return null;
   } else {
-    const tkey = ((!al_truthy(tkOn)) ? "" : ((!(al_equal(tkRaw, ""))) ? hmacSha256(tlsPskTicketKey32(tkRaw), ("alien-tls13-server-scope-v1" + bytesU32Be(tlife) + certDer)) : sysRandomBytes(32n)));
+    const tkey = (((!al_truthy(tkOn)) || (!(roots === null))) ? "" : ((!(al_equal(tkRaw, ""))) ? hmacSha256(tlsPskTicketKey32(tkRaw), ("alien-tls13-server-scope-v2" + bytesU32Be(tlife) + certDer)) : sysRandomBytes(32n)));
     const alpnList = tlsAlpnCsv(alpnS, 0n, null);
     return acr_tls__makeTlsservercfg(
       tlsBuildCert([certDer]),
@@ -2364,11 +2408,12 @@ function acr_tls__tlsServerEmitTicket(conn, cfg, rms, cipher, alpn, peer) {
     const stkt = makeTlsserverticket(cipher, x509NowSeconds(), life, ageAdd, psk, alpn, peer);
     const blob = tlsPskSealServerTicket(tkey, nonce12, stkt);
     const nst = tlsPskBuildNst(life, ageAdd, tnonce, blob);
-    const seq = acr_tls__tlsWriteHs(acr_tls__tlsconnectionFd(conn), acr_tls__tlsconnectionSKey(conn), acr_tls__tlsconnectionSIv(conn), acr_tls__tlsconnectionSSeq(conn), nst, 0n);
-    if ((seq === null)) {
-      return tlsAbort(acr_tls__tlsconnectionFd(conn));
+    const rec = acr_tls__tlsSealTx(conn, 22n, nst);
+    const ok = ((rec === null) ? null : acrTcpWrite(acr_tls__tlsconnectionFd(conn), rec, 10000n));
+    if ((ok === null)) {
+      return acr_tls__tlsAbortConnBang(conn);
     } else {
-      return acr_tls__tlsUpdateSeq(conn, null, seq);
+      return acr_tls__tlsUpdateSeq(conn, null, tlsSeqNext(acr_tls__tlsconnectionSSeq(conn)));
     }
   }
 }
@@ -2434,15 +2479,42 @@ function acr_tls__tlsUpdateSeq(c, clientDir, seq) {
 /**
  * RFC 8446 7.2: replace one direction's traffic secret with its "traffic upd" successor under the suite hash,
  * restart its sequence at zero, and record whether this side now owes the peer a KeyUpdate.
+ * When live SecretSlots are installed, derives next secret/key/IV SecretSlot -> SecretSlot and wipes old slots.
  */
 // local
 /** @param {AcrTls__TLSConnection} c @param {boolean} clientDir @param {boolean} owed @returns {AcrTls__TLSConnection} */
 function acr_tls__tlsRotate(c, clientDir, owed) {
-  const nx = tlsNextTraffic(
-    (al_truthy(clientDir) ? acr_tls__tlsconnectionCSecret(c) : acr_tls__tlsconnectionSSecret(c)),
-    (al_truthy(clientDir) ? acr_tls__tlsconnectionCKey(c) : acr_tls__tlsconnectionSKey(c))
-  );
-  return acr_tls__tlsSetDir(c, clientDir, al_at(nx, 0n), al_at(nx, 1n), al_at(nx, 2n), tlsSeqZero(), owed);
+  const m = acr_tls__tlsconnectionMeta(c);
+  const ks = (al_truthy(clientDir) ? acr_tls__tlsconnmetaCKeySlot(m) : acr_tls__tlsconnmetaSKeySlot(m));
+  const ss = (al_truthy(clientDir) ? acr_tls__tlsconnmetaCSecSlot(m) : acr_tls__tlsconnmetaSSecSlot(m));
+  if ((ss > 0n)) {
+    const nx = tlsSlotNextTraffic(acr_tls__tlsconnmetaCipher(m), ss, ks);
+    const m1 = acr_tls__tlsconnmetaWithUpdateOwed(m, owed);
+    const m2 = (
+      al_truthy(clientDir)
+        ? acr_tls__tlsconnmetaWithCSecSlot(acr_tls__tlsconnmetaWithCKeySlot(m1, al_at(nx, 1n)), al_at(nx, 0n))
+        : acr_tls__tlsconnmetaWithSSecSlot(acr_tls__tlsconnmetaWithSKeySlot(m1, al_at(nx, 1n)), al_at(nx, 0n))
+    );
+    return acr_tls__makeTlsconnection(
+      acr_tls__tlsconnectionFd(c),
+      acr_tls__tlsconnectionClient(c),
+      (al_truthy(clientDir) ? "" : acr_tls__tlsconnectionCKey(c)),
+      (al_truthy(clientDir) ? al_at(nx, 2n) : acr_tls__tlsconnectionCIv(c)),
+      (al_truthy(clientDir) ? acr_tls__tlsconnectionSKey(c) : ""),
+      (al_truthy(clientDir) ? acr_tls__tlsconnectionSIv(c) : al_at(nx, 2n)),
+      (al_truthy(clientDir) ? tlsSeqZero() : acr_tls__tlsconnectionCSeq(c)),
+      (al_truthy(clientDir) ? acr_tls__tlsconnectionSSeq(c) : tlsSeqZero()),
+      (al_truthy(clientDir) ? "" : acr_tls__tlsconnectionCSecret(c)),
+      (al_truthy(clientDir) ? acr_tls__tlsconnectionSSecret(c) : ""),
+      m2
+    );
+  } else {
+    const nx = tlsNextTraffic(
+      (al_truthy(clientDir) ? acr_tls__tlsconnectionCSecret(c) : acr_tls__tlsconnectionSSecret(c)),
+      (al_truthy(clientDir) ? acr_tls__tlsconnectionCKey(c) : acr_tls__tlsconnectionSKey(c))
+    );
+    return acr_tls__tlsSetDir(c, clientDir, al_at(nx, 0n), al_at(nx, 1n), al_at(nx, 2n), tlsSeqZero(), owed);
+  }
 }
 
 /** This endpoint's write sequence (the client direction for a client). */
@@ -2471,9 +2543,22 @@ function acr_tls__tlsClaim(c, dir, retire) {
     (!(al_truthy(acrTcpOwnerCas(acr_tls__tlsconnectionFd(c), lane, e, next)))))) {
     return null;
   } else if (((!al_truthy(retire)) && (next === -1n))) {
-    return tlsAbort(acr_tls__tlsconnectionFd(c));
+    return acr_tls__tlsAbortConnBang(c);
   } else {
     return acr_tls__tlsconnectionWithMeta(c, acr_tls__tlsconnmetaWithEpoch(m, next));
+  }
+}
+
+/** Effective key-length tag for record budget checks (16 AES-128, 33 AES-256, 32 ChaCha20). */
+// local
+/** @param {AcrTls__TLSConnection} c @param {boolean} clientDir @returns {bigint} */
+function acr_tls__tlsDirKlen(c, clientDir) {
+  const m = acr_tls__tlsconnectionMeta(c);
+  const sl = (al_truthy(clientDir) ? acr_tls__tlsconnmetaCKeySlot(m) : acr_tls__tlsconnmetaSKeySlot(m));
+  if ((sl > 0n)) {
+    return tlsSlotKlenTag(acr_tls__tlsconnmetaCipher(m));
+  } else {
+    return al_len((al_truthy(clientDir) ? acr_tls__tlsconnectionCKey(c) : acr_tls__tlsconnectionSKey(c)));
   }
 }
 
@@ -2482,12 +2567,16 @@ function acr_tls__tlsClaim(c, dir, retire) {
 /** @param {AcrTls__TLSConnection} c @param {bigint} ct @param {string} body @returns {(string | null)} */
 function acr_tls__tlsSealTx(c, ct, body) {
   const client = acr_tls__tlsconnectionClient(c);
-  const key = (al_truthy(client) ? acr_tls__tlsconnectionCKey(c) : acr_tls__tlsconnectionSKey(c));
+  const m = acr_tls__tlsconnectionMeta(c);
+  const sl = (al_truthy(client) ? acr_tls__tlsconnmetaCKeySlot(m) : acr_tls__tlsconnmetaSKeySlot(m));
   const seq = acr_tls__tlsWriteSeq(c);
-  if ((tlsSeqCount(seq) >= tlsRecordLimit(al_len(key), null))) {
+  const iv = (al_truthy(client) ? acr_tls__tlsconnectionCIv(c) : acr_tls__tlsconnectionSIv(c));
+  if ((tlsSeqCount(seq) >= tlsRecordLimit(acr_tls__tlsDirKlen(c, client), null))) {
     return null;
+  } else if ((sl > 0n)) {
+    return acr_tls__tlsSealSlot(acr_tls__tlsconnmetaCipher(m), sl, iv, seq, ct, body);
   } else {
-    return acr_tls__tlsSeal(key, (al_truthy(client) ? acr_tls__tlsconnectionCIv(c) : acr_tls__tlsconnectionSIv(c)), seq, ct, body);
+    return acr_tls__tlsSeal((al_truthy(client) ? acr_tls__tlsconnectionCKey(c) : acr_tls__tlsconnectionSKey(c)), iv, seq, ct, body);
   }
 }
 
@@ -2495,12 +2584,7 @@ function acr_tls__tlsSealTx(c, ct, body) {
 // local
 /** @param {AcrTls__TLSConnection} c @returns {boolean} */
 function acr_tls__tlsTxAtLimit(c) {
-  const key = (
-    al_truthy(acr_tls__tlsconnectionClient(c))
-      ? acr_tls__tlsconnectionCKey(c)
-      : acr_tls__tlsconnectionSKey(c)
-  );
-  return al_bool((tlsSeqCount(acr_tls__tlsWriteSeq(c)) >= al_wrap((tlsRecordLimit(al_len(key), null) - 1n))));
+  return al_bool((tlsSeqCount(acr_tls__tlsWriteSeq(c)) >= al_wrap((tlsRecordLimit(acr_tls__tlsDirKlen(c, acr_tls__tlsconnectionClient(c)), null) - 1n))));
 }
 
 /**
@@ -2519,18 +2603,26 @@ function acr_tls__tlsSealKu(c, request) {
 }
 
 /**
- * Flush the already sealed pending batch. ACR resumes short sends from the exact offset in this string;
- * nil means the offset is no longer available to TLS and this batch must never be retried.
+ * Flush the already sealed pending batch before deadline (absolute monotonic ns, or < 0 for the default
+ * 10 s per-batch budget). ACR resumes short sends from the exact offset in this string; nil means the
+ * offset is no longer available to TLS and this batch must never be retried.
  */
 // local
-/** @param {AcrTls__TLSConnection} c @param {readonly string[]} acc @caps !io @returns {boolean} */
-function acr_tls__tlsFlush(c, acc) {
+/** @param {AcrTls__TLSConnection} c @param {readonly string[]} acc @param {bigint} deadline @caps !io @returns {boolean} */
+function acr_tls__tlsFlush(c, acc, deadline) {
   return (
     (acc === null)
       ? true
       : (() => {
-        const pending = bytesConcat(reverse(acc));
-        return al_equal(acrTcpWriteOpt(acr_tls__tlsconnectionFd(c), pending, 10000n), al_len(pending));
+        const left = tlsMsLeft(deadline);
+        return (
+          (!(left === 0n))
+            ? (() => {
+              const pending = bytesConcat(reverse(acc));
+              return al_equal(acrTcpWriteOpt(acr_tls__tlsconnectionFd(c), pending, ((left < 0n) ? 10000n : left)), al_len(pending));
+            })()
+            : null
+        );
       })()
   );
 }
@@ -2568,18 +2660,21 @@ function acr_tls__tlsSealBatch(c, data, off, acc, n) {
 
 /**
  * Seal and write batches until data is sent. The transmit lane is already claimed, so only this call can seal
- * these sequence numbers; a failed write is terminal (the socket closes), so a sealed sequence is never resealed.
+ * these sequence numbers; a failed write is terminal (wiping all slots on c and any rotated successor before closing).
  */
 // local
-/** @param {AcrTls__TLSConnection} c @param {string} data @param {bigint} off @caps !io @returns {(AcrTls__TLSConnection | null)} */
-function acr_tls__tlsWriteLoop(c, data, off) {
+/** @param {AcrTls__TLSConnection} c @param {string} data @param {bigint} off @param {bigint} deadline @caps !io @returns {(AcrTls__TLSConnection | null)} */
+function acr_tls__tlsWriteLoop(c, data, off, deadline) {
   const b = acr_tls__tlsSealBatch(c, data, off, null, 0n);
-  if (((b === null) || (!(al_truthy(acr_tls__tlsFlush(c, al_at(b, 2n))))))) {
-    return tlsAbort(acr_tls__tlsconnectionFd(c));
+  if ((b === null)) {
+    return acr_tls__tlsAbortConnBang(c);
+  } else if ((!(al_truthy(acr_tls__tlsFlush(c, al_at(b, 2n), deadline))))) {
+    acr_tls__tlsWipeConnSlotsBang(al_at(b, 0n));
+    return acr_tls__tlsAbortConnBang(c);
   } else if ((al_at(b, 1n) >= al_len(data))) {
     return al_at(b, 0n);
   } else {
-    return acr_tls__tlsWriteLoop(al_at(b, 0n), data, al_at(b, 1n));
+    return acr_tls__tlsWriteLoop(al_at(b, 0n), data, al_at(b, 1n), deadline);
   }
 }
 
@@ -2594,7 +2689,24 @@ function acr_tls__acrTlsWrite(conn, data) {
   if ((c === null)) {
     return null;
   } else {
-    return acr_tls__tlsWriteLoop(c, data, 0n);
+    return acr_tls__tlsWriteLoop(c, data, 0n, -1n);
+  }
+}
+
+/**
+ * Write application data bounded by one absolute monotonic deadline (sys-time-ns / acr-monotonic-ns); a
+ * deadline <= 0 or already reached fails closed instead of waiting indefinitely. Use only the returned state:
+ * nil for a stale or handed-off state leaves the socket alone, otherwise nil is terminal and closes the socket.
+ */
+/** @param {AcrTls__TLSConnection} conn @param {string} data @param {bigint} deadlineNs @caps !io @returns {(AcrTls__TLSConnection | null)} */
+function acr_tls__acrTlsWriteDeadline(conn, data, deadlineNs) {
+  const c = acr_tls__tlsClaim(conn, 1n, null);
+  if ((c === null)) {
+    return null;
+  } else if (((deadlineNs <= 0n) || (tlsMsLeft(deadlineNs) === 0n))) {
+    return acr_tls__tlsAbortConnBang(c);
+  } else {
+    return acr_tls__tlsWriteLoop(c, data, 0n, deadlineNs);
   }
 }
 
@@ -2609,10 +2721,13 @@ function acr_tls__acrTlsKeyUpdate(conn, requestPeer) {
     return null;
   } else {
     const ku = acr_tls__tlsSealKu(c, requestPeer);
-    if (((!(ku === null)) && al_truthy(acr_tls__tlsFlush(c, [tail(ku)])))) {
+    if ((ku === null)) {
+      return acr_tls__tlsAbortConnBang(c);
+    } else if (al_truthy(acr_tls__tlsFlush(c, [tail(ku)], -1n))) {
       return head(ku);
     } else {
-      return tlsAbort(acr_tls__tlsconnectionFd(conn));
+      acr_tls__tlsWipeConnSlotsBang(head(ku));
+      return acr_tls__tlsAbortConnBang(c);
     }
   }
 }
@@ -2626,21 +2741,33 @@ function acr_tls__acrTlsHandoff(conn) {
 /**
  * Consume the original state and create write-only and read-only owners for the WSS actor pair.
  * One CAS retires the original epoch and enables both lanes without losing buffered input or sequences.
+ * Each lane receives strictly its own direction's SecretSlots (zeroing the peer lane's slots) so wipes never race.
  */
 /** @param {AcrTls__TLSConnection} conn @caps !io @returns {([AcrTls__TLSConnection, AcrTls__TLSConnection] | null)} */
 function acr_tls__acrTlsHandoffDuplex(conn) {
   const m = acr_tls__tlsconnectionMeta(conn);
   if (((acr_tls__tlsconnmetaLane(m) === 0n) &&
     al_truthy(acrTcpOwnerCas(acr_tls__tlsconnectionFd(conn), 0n, acr_tls__tlsconnmetaEpoch(m), -2n)))) {
+    const cli = acr_tls__tlsconnectionClient(conn);
+    const mTx0 = (
+      al_truthy(cli)
+        ? acr_tls__tlsconnmetaWithSSecSlot(acr_tls__tlsconnmetaWithSKeySlot(m, 0n), 0n)
+        : acr_tls__tlsconnmetaWithCSecSlot(acr_tls__tlsconnmetaWithCKeySlot(m, 0n), 0n)
+    );
+    const mRx0 = (
+      al_truthy(cli)
+        ? acr_tls__tlsconnmetaWithCSecSlot(acr_tls__tlsconnmetaWithCKeySlot(m, 0n), 0n)
+        : acr_tls__tlsconnmetaWithSSecSlot(acr_tls__tlsconnmetaWithSKeySlot(m, 0n), 0n)
+    );
     return cons(
       acr_tls__tlsconnectionWithMeta(
         conn,
-        acr_tls__tlsconnmetaWithEpoch(acr_tls__tlsconnmetaWithLane(m, 1n), -2n)
+        acr_tls__tlsconnmetaWithEpoch(acr_tls__tlsconnmetaWithLane(mTx0, 1n), -2n)
       ),
       acr_tls__tlsconnectionWithMeta(
         conn,
         acr_tls__tlsconnmetaWithUpdateOwed(
-          acr_tls__tlsconnmetaWithEpoch(acr_tls__tlsconnmetaWithLane(m, 2n), 0n),
+          acr_tls__tlsconnmetaWithEpoch(acr_tls__tlsconnmetaWithLane(mRx0, 2n), 0n),
           null
         )
       )
@@ -2685,7 +2812,26 @@ function acr_tls__tlsLimitSelfCheck() {
     tlsSeqZero(),
     sec,
     sec,
-    acr_tls__makeTlsconnmeta(null, 4865n, "", "", "", 0n, 0n, 0n, null, "", "", "", 0n, 0n)
+    acr_tls__makeTlsconnmeta(
+      null,
+      4865n,
+      "",
+      "",
+      "",
+      0n,
+      0n,
+      0n,
+      null,
+      "",
+      "",
+      "",
+      0n,
+      0n,
+      0n,
+      0n,
+      0n,
+      0n
+    )
   );
   const b = acr_tls__tlsSealBatch(conn, "hi", 0n, null, 0n);
   const recs = ((b === null) ? null : reverse(al_at(b, 2n)));
@@ -2707,7 +2853,26 @@ function acr_tls__tlsLimitSelfCheck() {
     tlsSeqZero(),
     sec,
     sec,
-    acr_tls__makeTlsconnmeta(null, 4867n, "", "", "", 0n, 0n, 0n, null, "", "", "", 0n, 0n)
+    acr_tls__makeTlsconnmeta(
+      null,
+      4867n,
+      "",
+      "",
+      "",
+      0n,
+      0n,
+      0n,
+      null,
+      "",
+      "",
+      "",
+      0n,
+      0n,
+      0n,
+      0n,
+      0n,
+      0n
+    )
   );
   return (
     (!(b === null))
@@ -2852,18 +3017,26 @@ function acr_tls__tlsPhApply(c, msgs, aligned, nowNs) {
 /** @template R @param {AcrTls__TLSConnection} conn @param {bigint} deadline @param {readonly string[]} pend @param {bigint} have @param {bigint} want @param {bigint} budget @param {(() => boolean)} notify @caps (!io !e) @returns {([AcrTls__TLSConnection, R] | null)} */
 function acr_tls__tlsReadLoop(conn, deadline, pend, have, want, budget, notify) {
   const client = acr_tls__tlsconnectionClient(conn);
+  const m = acr_tls__tlsconnectionMeta(conn);
   const seq = (al_truthy(client) ? acr_tls__tlsconnectionSSeq(conn) : acr_tls__tlsconnectionCSeq(conn));
+  const rslot = (al_truthy(client) ? acr_tls__tlsconnmetaSKeySlot(m) : acr_tls__tlsconnmetaCKeySlot(m));
   const rkey = (al_truthy(client) ? acr_tls__tlsconnectionSKey(conn) : acr_tls__tlsconnectionCKey(conn));
-  if (((budget <= 0n) || (!(al_truthy(acr_tls__tlsRxBudgetOk(seq, rkey)))))) {
+  const rklen = acr_tls__tlsDirKlen(conn, al_bool((!al_truthy(client))));
+  if (((budget <= 0n) ||
+    (!(al_truthy(tlsSeqOk(seq)) && (tlsSeqCount(seq) < tlsRecordLimit(rklen, true)))))) {
     return null;
   } else {
-    const m = acr_tls__tlsconnectionMeta(conn);
     const rr = acr_tls__tlsBufRecord(acr_tls__tlsconnectionFd(conn), acr_tls__tlsconnmetaRbuf(m), acr_tls__tlsconnmetaRoff(m), deadline);
     const rec = ((rr === null) ? null : al_at(rr, 0n));
+    const riv = (al_truthy(client) ? acr_tls__tlsconnectionSIv(conn) : acr_tls__tlsconnectionCIv(conn));
     const dec = (
       (rec === null)
         ? null
-        : acr_tls__tlsDecryptRecord(rec, rkey, (al_truthy(client) ? acr_tls__tlsconnectionSIv(conn) : acr_tls__tlsconnectionCIv(conn)), seq)
+        : (
+          (rslot > 0n)
+            ? acr_tls__tlsDecryptRecordSlot(rec, acr_tls__tlsconnmetaCipher(m), rslot, riv, seq)
+            : acr_tls__tlsDecryptRecord(rec, rkey, riv, seq)
+        )
     );
     if ((dec === null)) {
       return null;
@@ -2893,9 +3066,16 @@ function acr_tls__tlsReadLoop(conn, deadline, pend, have, want, budget, notify) 
                 : c2
             );
             if ((al_truthy(signal) && (!al_truthy(notify())))) {
+              acr_tls__tlsWipeConnSlotsBang(ready);
               return null;
             } else {
-              return acr_tls__tlsReadLoop(ready, deadline, al_at(sp, 1n), al_at(sp, 2n), al_at(sp, 3n), al_wrap((budget - 1n)), notify);
+              const res = acr_tls__tlsReadLoop(ready, deadline, al_at(sp, 1n), al_at(sp, 2n), al_at(sp, 3n), al_wrap((budget - 1n)), notify);
+              if ((res === null)) {
+                acr_tls__tlsWipeConnSlotsBang(ready);
+                return null;
+              } else {
+                return res;
+              }
             }
           }
         }
@@ -2903,6 +3083,9 @@ function acr_tls__tlsReadLoop(conn, deadline, pend, have, want, budget, notify) 
         return null;
       } else if (((ct === 23n) ||
         ((ct === 21n) && (al_len(body) === 2n) && (al_at(body, 0n) === 1n) && (al_at(body, 1n) === 0n)))) {
+        if (((!(ct === 23n)) && (acr_tls__tlsconnmetaLane(acr_tls__tlsconnectionMeta(next)) === 2n))) {
+          acr_tls__tlsWipeConnSlotsBang(next);
+        }
         return cons(next, ((ct === 23n) ? body : sym("eof")));
       } else {
         return null;
@@ -3007,7 +3190,26 @@ function acr_tls__tlsPostHsSelfCheck() {
     makeWord64(0n, 7n),
     sec,
     sec,
-    acr_tls__makeTlsconnmeta(null, 4867n, "", "", "", 0n, 0n, 0n, null, "", "", "", 0n, 0n)
+    acr_tls__makeTlsconnmeta(
+      null,
+      4867n,
+      "",
+      "",
+      "",
+      0n,
+      0n,
+      0n,
+      null,
+      "",
+      "",
+      "",
+      0n,
+      0n,
+      0n,
+      0n,
+      0n,
+      0n
+    )
   );
   const ku = (bytesByte(24n) + bytesU24Be(1n) + bytesByte(1n));
   const nst = (bytesByte(4n) + bytesU24Be(15n) + bytesU32Be(3600n) + bytesU32Be(0n) + bytesByte(1n) + "a" + bytesU16Be(1n) + "b" + bytesU16Be(0n));
@@ -3035,7 +3237,26 @@ function acr_tls__tlsPostHsSelfCheck() {
     tlsSeqZero(),
     sec,
     sec,
-    acr_tls__makeTlsconnmeta(null, 4867n, "", "", "", 0n, 0n, 0n, null, sec, "", "", 0n, 0n)
+    acr_tls__makeTlsconnmeta(
+      null,
+      4867n,
+      "",
+      "",
+      "",
+      0n,
+      0n,
+      0n,
+      null,
+      sec,
+      "",
+      "",
+      0n,
+      0n,
+      0n,
+      0n,
+      0n,
+      0n
+    )
   ), sec, 1796577727n, 27842997000000n);
   const cap0 = acr_tls__tlsPhApply(anc, [nst], true, 27843017000000n);
   const tkt0 = ((cap0 === null) ? "" : acr_tls__acrTlsTakeTicket(cap0));
@@ -3109,7 +3330,7 @@ function acr_tls__tlsPostHsSelfCheck() {
   );
 }
 
-/** Spend the RX state before opening records. Failed claimed reads close; rejected claims leave the socket alone. */
+/** Spend the RX state before opening records. Failed claimed reads wipe slots & close; rejected claims leave socket alone. */
 // local
 /** @template R @param {AcrTls__TLSConnection} conn @param {bigint} timeoutMs @param {(() => boolean)} notify @caps (!io !e) @returns {([AcrTls__TLSConnection, R] | null)} */
 function acr_tls__tlsReadOwned(conn, timeoutMs, notify) {
@@ -3119,7 +3340,7 @@ function acr_tls__tlsReadOwned(conn, timeoutMs, notify) {
   } else {
     const result = acr_tls__tlsReadLoop(c, tlsDeadline(timeoutMs), null, 0n, -1n, 32n, notify);
     if ((result === null)) {
-      return tlsAbort(acr_tls__tlsconnectionFd(c));
+      return acr_tls__tlsAbortConnBang(c);
     } else {
       return result;
     }
@@ -3156,25 +3377,62 @@ function acr_tls__acrTlsReadDuplex(conn, timeoutMs, notify) {
 /** @param {AcrTls__TLSConnection} c @caps !io @returns {boolean} */
 function acr_tls__tlsSendClose(c) {
   const rec = acr_tls__tlsSealTx(c, 21n, bytesU16Be(256n));
-  return ((!(rec === null)) ? acr_tls__tlsFlush(c, [rec]) : null);
+  return ((!(rec === null)) ? acr_tls__tlsFlush(c, [rec], -1n) : null);
 }
 
-/**
- * Consume TLS state and send close_notify. On success the socket owner must drain/close the raw fd;
- * on failure close immediately because the last write's offset may be unknown.
- */
+/** Wipe all live SecretSlots on conn (idempotent no-op for already-wiped or 0 slots). */
+// local
+/** @param {AcrTls__TLSConnection} c @returns {boolean} */
+function acr_tls__tlsWipeConnSlotsBang(c) {
+  const m = acr_tls__tlsconnectionMeta(c);
+  return tlsSlotWipeAllBang(
+    acr_tls__tlsconnmetaCKeySlot(m),
+    acr_tls__tlsconnmetaSKeySlot(m),
+    acr_tls__tlsconnmetaCSecSlot(m),
+    acr_tls__tlsconnmetaSSecSlot(m)
+  );
+}
+
+/** Wipe all live SecretSlots on conn and abort the underlying socket, returning nil. */
+// local
+/** @template A @param {AcrTls__TLSConnection} c @caps !io @returns {(A | null)} */
+function acr_tls__tlsAbortConnBang(c) {
+  acr_tls__tlsWipeConnSlotsBang(c);
+  return tlsAbort(acr_tls__tlsconnectionFd(c));
+}
+
+/** Export cipher and live SecretSlot handles #(cipher c-key-slot s-key-slot c-sec-slot s-sec-slot) for acr_grpc_tls. */
+/** @param {AcrTls__TLSConnection} conn @returns {[bigint, bigint, bigint, bigint, bigint]} */
+function acr_tls__acrTlsDirSlots(conn) {
+  const m = acr_tls__tlsconnectionMeta(conn);
+  return [
+    acr_tls__tlsconnmetaCipher(m),
+    acr_tls__tlsconnmetaCKeySlot(m),
+    acr_tls__tlsconnmetaSKeySlot(m),
+    acr_tls__tlsconnmetaCSecSlot(m),
+    acr_tls__tlsconnmetaSSecSlot(m)
+  ];
+}
+
+/** Consume TLS state, send close_notify, and deterministically wipe all live SecretSlots. */
 /** @param {AcrTls__TLSConnection} conn @caps !io @returns {boolean} */
 function acr_tls__acrTlsCloseNotify(conn) {
   const c = acr_tls__tlsClaim(conn, 1n, true);
-  if (((c === null) || al_truthy(acr_tls__tlsSendClose(c)))) {
-    return al_bool((!(c === null)));
-  } else {
-    tlsAbort(acr_tls__tlsconnectionFd(c));
+  if ((c === null)) {
     return null;
+  } else {
+    const ok = acr_tls__tlsSendClose(c);
+    acr_tls__tlsWipeConnSlotsBang(c);
+    if (al_truthy(ok)) {
+      return true;
+    } else {
+      tlsAbort(acr_tls__tlsconnectionFd(c));
+      return null;
+    }
   }
 }
 
-/** Consume the live state, send close_notify when possible and release the socket once. */
+/** Consume the live state, send close_notify when possible, wipe all live SecretSlots, and release the socket once. */
 /** @param {AcrTls__TLSConnection} conn @caps !io @returns {boolean} */
 function acr_tls__acrTlsClose(conn) {
   const c = acr_tls__tlsClaim(conn, 1n, true);
@@ -3182,16 +3440,15 @@ function acr_tls__acrTlsClose(conn) {
     return null;
   } else {
     acr_tls__tlsSendClose(c);
+    acr_tls__tlsWipeConnSlotsBang(c);
     return acrTcpClose(acr_tls__tlsconnectionFd(c));
   }
 }
 
-/**
- * Copy of conn with every traffic key, IV, traffic and resumption secret, ticket and read-ahead dropped and the
- * fd and epoch retired, so rebinding the caller's handle releases the last references to the session secrets.
- */
+/** Deterministically wipe all SecretSlots and return a scrubbed handle with empty strings and retired fd/epoch. */
 /** @param {AcrTls__TLSConnection} conn @returns {AcrTls__TLSConnection} */
 function acr_tls__acrTlsScrub(conn) {
+  const _w = acr_tls__tlsWipeConnSlotsBang(conn);
   const m = acr_tls__tlsconnectionMeta(conn);
   return acr_tls__makeTlsconnection(
     -1n,
@@ -3217,6 +3474,10 @@ function acr_tls__acrTlsScrub(conn) {
       "",
       "",
       "",
+      0n,
+      0n,
+      0n,
+      0n,
       0n,
       0n
     )

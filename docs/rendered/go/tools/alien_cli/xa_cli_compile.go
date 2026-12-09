@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 139 fns, 0 structs | 62 effectful]
+// [Alien pure view (go) | 155 fns, 0 structs | 66 effectful]
 // effects: sys-exec=14
 package alien
 
@@ -56,6 +56,8 @@ func alEqual(a, b any) bool { // structural equality
 	}
 }
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -353,7 +355,23 @@ func xacBuildXao(opts XacOpts, compiler string, selfDir string, binPath string, 
 							)
 							r1 := func() any { if alTruthy(xacPosUintStr(workersS)) { return xacPushOptKv(r0, "--workers", workersS) }; return r0 }()
 							r2 := func() any { if alTruthy(xacA64TargetP(opts)) { return xacPushOptKv(r1, "--target", "aarch64-linux") }; return r1 }()
-							cmd := reverse(r2)
+							r3 := xacPushOptFlag(r2, "--verify-ir", alGet(opts, "verify-ir"))
+							r4 := xacPushOptFlag(r3, "--strict-types", alGet(opts, "strict-types"))
+							r5 := xacPushOptFlag(r4, "--no-typecheck", alGet(opts, "no-typecheck"))
+							r6 := xacPushOptFlag(r5, "-O2", alGet(opts, "o2"))
+							r7 := func() any {
+								if alTruthy(alGet(opts, "acr-coop")) {
+									return alCons("--acr-coop", r6)
+								} else if alTruthy(alGet(opts, "acr")) {
+									return alCons("--acr", r6)
+								} else {
+									return r6
+								}
+							}()
+							fpc := alGet(opts, "fp-contract")
+							r8 := func() any { if (fpc == nil) { return r7 }; return alCons(alCat("--fp-contract=", fpc), r7) }()
+							lseF := func() any { if alTruthy(xacA64TargetP(opts)) { return xacA64LseFlag(opts) }; return nil }()
+							cmd := reverse(func() any { if (lseF == nil) { return r8 }; return alCons(lseF, r8) }())
 							ex := sysExec(cmd, "")
 							rc := nth(0, ex)
 							out := nth(1, ex)
@@ -362,7 +380,11 @@ func xacBuildXao(opts XacOpts, compiler string, selfDir string, binPath string, 
 							if ((!(rc == 0)) &&
 								alTruthy(alGet(opts, "xao-nan-fallback")) &&
 								(manOpt == nil) &&
-								(stringFind(alCat(out, err), "Cannot serialize f64 NaN as Alien source", 0) >= 0)) {
+								alTruthy(func() any {
+									comb := alCat(out, err)
+									return ((stringFind(comb, "Cannot serialize f64 NaN as Alien source", 0) >= 0) ||
+										(stringFind(comb, "defined in a separately compiled unit", 0) >= 0))
+								}())) {
 								return -2
 							} else if (!(rc == 0)) {
 								return xacEmitBuildFail(opts, out, err, rc, "xao linker failed", t0)
@@ -379,10 +401,16 @@ func xacBuildXao(opts XacOpts, compiler string, selfDir string, binPath string, 
 									return xacErr(alCat("xao linker produced no output: ", binPath))
 								}
 							} else {
-								if alTruthy(emitOk) {
-									xacEmitBuildOk(opts, binPath, "xao", err, t0)
+								gcszS := alGet(opts, "gc-size")
+								pr := func() any { if alTruthy(xacPosUintStr(gcszS)) { return xacPatchElfGcSize(binPath, gcszS) }; return alCons(true, "") }()
+								if (alHead(pr) == nil) {
+									return xacErrOpts(opts, "compile", alTail(pr), 1, t0)
+								} else {
+									if alTruthy(emitOk) {
+										xacEmitBuildOk(opts, binPath, "xao", err, t0)
+									}
+									return 0
 								}
-								return 0
 							}
 						}(),
 					)
@@ -694,8 +722,14 @@ func xacAcrOptsArgs(opts XacOpts) string {
 	return alCat("(", func() any { if alTruthy(alGet(opts, "o2")) { return "t " }; return "nil " }(), func() any { if alTruthy(alGet(opts, "acr-coop")) { return "nil " }; return "t " }(), func() any { if alTruthy(alGet(opts, "acr-rt-qos")) { return "t " }; return "nil " }(), xacLispStr(alMapGetOr(opts, "caps", "all")), " ", func() any { if alTruthy(alGet(opts, "check-contracts")) { return "t " }; return "nil " }(), func() any { if (spec == nil) { return "nil" }; return spec }(), ")")
 }
 
-// Dispatch ELF compilation to the AIR x86-64 or AArch64 compiler entrypoint: the packed entry for default flags, else
-// the `*-full-prof` entry with the flag argument list.
+// Add the ISA and optional DWARF spec to the arguments of the verified-only ELF entry.
+// local
+func xacAirVerifiedArgs(opts XacOpts, isA64 bool) string {
+	full := xacAirFullProfArgs(opts)
+	return alCat(alSub(full, 0, alWrap((alLen(full) - 1))), func() any { if alTruthy(isA64) { return " t " }; return " nil " }(), alOr(alGet(opts, "debug-spec"), func() any { return "nil" }), ")")
+}
+
+// Dispatch ELF compilation to the native backend, requiring a verified-only entry for --verify-ir.
 // !caps: !exec
 func xacRunElfCompile(opts XacOpts, compiler string, binPath string) []any {
 	if (alTruthy(xacHasBadCtrlP(alGet(opts, "caps"))) ||
@@ -720,8 +754,7 @@ func xacRunElfCompile(opts XacOpts, compiler string, binPath string) []any {
 			},
 		)
 		inFlags := xacInputFlags(opts)
-		gcszS := alGet(opts, "gc-size")
-		tail0 := func() any { if alTruthy(xacPosUintStr(gcszS)) { return []any{"--out-elf", binPath, "--gc-size", gcszS} }; return []any{"--out-elf", binPath} }()
+		tail0 := []any{"--out-elf", binPath}
 		tail1 := func() any {
 			if alTruthy(alGet(opts, "no-typecheck")) {
 				return append(tail0, []any{"--no-typecheck"})
@@ -732,7 +765,14 @@ func xacRunElfCompile(opts XacOpts, compiler string, binPath string) []any {
 			}
 		}()
 		lseF := func() any { if alTruthy(isA64) { return xacA64LseFlag(opts) }; return nil }()
-		tail := func() any { if (!(lseF == nil)) { return append(tail1, []any{"--", lseF}) }; return tail1 }()
+		verifyIr := alGet(opts, "verify-ir")
+		fpc := alGet(opts, "fp-contract")
+		extra := append(
+			func() any { if alTruthy(verifyIr) { return []any{"--verify-ir"} }; return nil }(),
+			func() any { if alTruthy(lseF) { return []any{lseF} }; return nil }(),
+			func() any { if (fpc == nil) { return nil }; return []any{alCat("--fp-contract=", fpc)} }(),
+		)
+		tail := func() any { if alTruthy(extra) { return append(tail1, alCons("--", extra)) }; return tail1 }()
 		cmd := func() any {
 			if (alTruthy(alGet(opts, "acr")) && (alGet(opts, "acr-fastpath") == nil)) {
 				coop := alGet(opts, "acr-coop")
@@ -767,6 +807,13 @@ func xacRunElfCompile(opts XacOpts, compiler string, binPath string) []any {
 				} else {
 					return append([]any{compiler, "--call", entry}, inFlags, tail)
 				}
+			} else if alTruthy(verifyIr) {
+				return append(
+					[]any{compiler, "--call", "xa-compile-air-elf-verified"},
+					inFlags,
+					[]any{"--args", xacAirVerifiedArgs(opts, isA64)},
+					tail,
+				)
 			} else if alTruthy(alGet(opts, "debug-spec")) {
 				return append(
 					[]any{
@@ -815,6 +862,236 @@ func xacRunElfCompile(opts XacOpts, compiler string, binPath string) []any {
 	}
 }
 
+// Read a little-endian unsigned 16-bit integer from byte string `s` at `off`.
+// local
+func xacElfU16(s string, off int64) int64 {
+	return (alAt(s, off) | alWrap(alShl(alAt(s, alWrap((off + 1))), 8)))
+}
+
+// Read a little-endian unsigned 32-bit integer from byte string `s` at `off`.
+// local
+func xacElfU32(s string, off int64) int64 {
+	return ((alAt(s, off) | alWrap(alShl(alAt(s, alWrap((off + 1))), 8))) | (alWrap(alShl(alAt(s, alWrap((off + 2))), 16)) | alWrap(alShl(alAt(s, alWrap((off + 3))), 24))))
+}
+
+// Read a little-endian 64-bit integer from byte string `s` at `off` (valid for file offsets, sizes, and user vaddrs).
+// local
+func xacElfU64Lo(s string, off int64) int64 {
+	return (xacElfU32(s, off) + (xacElfU32(s, alWrap((off + 4))) * 4294967296))
+}
+
+// Return true when `rem` consecutive bytes of `s` starting at `off` are all zero.
+// local
+func xacElfZerosP(s string, off int64, rem int64) bool {
+	if (rem <= 0) {
+		return true
+	} else if (!(alAt(s, off) == 0)) {
+		return nil
+	} else {
+		return xacElfZerosP(s, alWrap((off + 1)), alWrap((rem - 1)))
+	}
+}
+
+// Match the 416-byte runtime global scalar layout around `rt_semi_size` (`33554432`) in RW PT_LOAD: 80 zero bytes, the
+// slot, zero `rt_multicore_active`/`rt_weak_swept`/`rt_node_id`, `rt_next_local_id` = 2, then 296 zero bytes (the
+// split-`.bss` scalars of a direct link, or the inline `rt_actor_buckets` zeros of an XAO link).
+// local
+func xacElfSemiMatchP(seg string, pos int64) bool {
+	return ((pos >= 80) &&
+		(alWrap((pos + 336)) <= alLen(seg)) &&
+		(xacElfU32(seg, pos) == 33554432) &&
+		(xacElfU32(seg, alWrap((pos + 4))) == 0) &&
+		(xacElfU32(seg, alWrap((pos + 32))) == 2) &&
+		(xacElfU32(seg, alWrap((pos + 36))) == 0) &&
+		alTruthy(xacElfZerosP(seg, alWrap((pos - 80)), 80)) &&
+		alTruthy(xacElfZerosP(seg, alWrap((pos + 8)), 24)) &&
+		alTruthy(xacElfZerosP(seg, alWrap((pos + 40)), 296)))
+}
+
+// Scan 8-byte aligned offsets in RW PT_LOAD for a unique `rt_semi_size` structural match; returns offset or -1.
+// local
+func xacElfFindSemiLoop(seg string, pos int64, lim int64, found int64) int64 {
+	if (pos > lim) {
+		return found
+	} else if alTruthy(xacElfSemiMatchP(seg, pos)) {
+		if (found >= 0) {
+			return -1
+		} else {
+			return xacElfFindSemiLoop(seg, alWrap((pos + 8)), lim, pos)
+		}
+	} else {
+		return xacElfFindSemiLoop(seg, alWrap((pos + 8)), lim, found)
+	}
+}
+
+// Locate `rt_semi_size` in RW PT_LOAD bytes `seg` (fast path at the canonical direct-link offset, else unique scan).
+// local
+func xacElfFindSemi(seg string, isA64 bool) int64 {
+	fast := func() any { if alTruthy(isA64) { return 1040 }; return 456 }()
+	if alTruthy(xacElfSemiMatchP(seg, fast)) {
+		return fast
+	} else {
+		return xacElfFindSemiLoop(seg, 80, alWrap((alLen(seg) - 336)), -1)
+	}
+}
+
+// Read the RW PT_LOAD bytes to search: the first page when the canonical slot matches there, else the whole
+// file-backed segment (XAO links place about 68 KiB of unit data ahead of the x86-64 runtime globals), up to 256 MiB.
+// local
+// !caps: !fs
+func xacElfSemiSeg(fd int64, rwOff int64, rwSz int64, isA64 bool) string {
+	head := fdPread(fd, func() any { if (rwSz > 4096) { return 4096 }; return rwSz }(), rwOff)
+	if ((rwSz <= 4096) ||
+		alTruthy(xacElfSemiMatchP(head, func() any { if alTruthy(isA64) { return 1040 }; return 456 }()))) {
+		return head
+	} else {
+		return fdPread(fd, func() any { if (rwSz > 268435456) { return 268435456 }; return rwSz }(), rwOff)
+	}
+}
+
+// Locate AArch64 `_start`'s default `movz x21, #64, lsl #16` (0xd2a00815) followed by x23=0, x22=1, cmp x22, x19.
+// local
+func xacElfFindA64Movz(chunk string, pos int64) int64 {
+	if (alWrap((pos + 16)) > alLen(chunk)) {
+		return -1
+	} else if ((xacElfU32(chunk, pos) == 3533703189) &&
+		(xacElfU32(chunk, alWrap((pos + 4))) == 3531603991) &&
+		(xacElfU32(chunk, alWrap((pos + 8))) == 3531604022) &&
+		(xacElfU32(chunk, alWrap((pos + 12))) == 3943891679)) {
+		return pos
+	} else {
+		return xacElfFindA64Movz(chunk, alWrap((pos + 4)))
+	}
+}
+
+// Scan ELF64 program headers to find the RX PT_LOAD `(p_offset . p_vaddr)` and RW PT_LOAD `(p_offset . p_filesz)`.
+// local
+func xacElfScanPhdrs(ph string, idx int64, phnum int64, phent int64, rx any, rw any) struct{ Head any; Tail any } {
+	if (idx >= phnum) {
+		return struct{ Head any; Tail any }{Head: rx, Tail: rw}
+	} else {
+		off := alWrap((idx * phent))
+		ptype := xacElfU32(ph, off)
+		pflags := xacElfU32(ph, alWrap((off + 4)))
+		poff := xacElfU64Lo(ph, alWrap((off + 8)))
+		pvaddr := xacElfU64Lo(ph, alWrap((off + 16)))
+		pfsz := xacElfU64Lo(ph, alWrap((off + 32)))
+		rx1 := func() any { if ((rx == nil) && (ptype == 1) && (!((pflags & 1) == 0))) { return alCons(poff, pvaddr) }; return rx }()
+		rw1 := func() any { if ((rw == nil) && (ptype == 1) && (!((pflags & 2) == 0))) { return alCons(poff, pfsz) }; return rw }()
+		return xacElfScanPhdrs(ph, alWrap((idx + 1)), phnum, phent, rx1, rw1)
+	}
+}
+
+// Clamp and align compile-time `--gc-size` into `[65536, 1073741824]` (4 KiB on x86-64, 64 KiB on AArch64).
+// local
+func xacClampElfGcSize(raw string, isA64 bool) int64 {
+	v0 := xacParseUint(raw)
+	v1 := func() any {
+		if (v0 == nil) {
+			return 65536
+		} else if (v0 < 65536) {
+			return 65536
+		} else if (v0 > 1073741824) {
+			return 1073741824
+		} else {
+			return v0
+		}
+	}()
+	v2 := func() any { if alTruthy(isA64) { return (alWrap((v1 + 65535)) & -65536) }; return (alWrap((v1 + 4095)) & -4096) }()
+	if (v2 > 1073741824) {
+		return 1073741824
+	} else {
+		return v2
+	}
+}
+
+// Patch an open ELF64 executable fd in place with compile-time `--gc-size` (x86-64 `rt_semi_size`, AArch64 `rt_semi_size` + `_start` x21).
+// local
+// !caps: !fs
+func xacPatchElfGcSizeFd(fd int64, gcszS string) XacResult[string] {
+	hdr := fdPread(fd, 64, 0)
+	if ((alLen(hdr) < 64) ||
+		(!(alAt(hdr, 0) == 127)) ||
+		(!(alAt(hdr, 1) == 69)) ||
+		(!(alAt(hdr, 2) == 76)) ||
+		(!(alAt(hdr, 3) == 70)) ||
+		(!(alAt(hdr, 4) == 2))) {
+		return alCons(nil, "cannot apply --gc-size: output is not an ELF64 executable")
+	} else {
+		mach := xacElfU16(hdr, 18)
+		isA64 := (mach == 183)
+		eEntry := xacElfU64Lo(hdr, 24)
+		phoff := xacElfU64Lo(hdr, 32)
+		phent := xacElfU16(hdr, 54)
+		phnum := xacElfU16(hdr, 56)
+		if (((!(mach == 62)) && (!alTruthy(isA64))) || (phent < 56) || (phnum <= 0) || (phnum > 64)) {
+			return alCons(nil, "cannot apply --gc-size: unsupported ELF64 header layout")
+		} else {
+			ph := fdPread(fd, alWrap((phent * phnum)), phoff)
+			segs := func() any { if (alLen(ph) < alWrap((phent * phnum))) { return alCons(nil, nil) }; return xacElfScanPhdrs(ph, 0, phnum, phent, nil, nil) }()
+			rx := alHead(segs)
+			rw := alTail(segs)
+			if ((rx == nil) || (rw == nil)) {
+				return alCons(nil, "cannot apply --gc-size: missing ELF64 PT_LOAD segments")
+			} else {
+				rwOff := alHead(rw)
+				rwSz := alTail(rw)
+				semiRel := xacElfFindSemi(xacElfSemiSeg(fd, rwOff, rwSz, isA64), isA64)
+				if (semiRel < 0) {
+					return alCons(nil, "cannot apply --gc-size: rt_semi_size slot not found in ELF64 image")
+				} else {
+					sz := xacClampElfGcSize(gcszS, isA64)
+					szBytes := bytesConcat([]any{bytesU32((sz & 4294967295)), bytesU32(0)})
+					w1 := fdPwrite(fd, szBytes, alWrap((rwOff + semiRel)))
+					if (!(w1 == 8)) {
+						return alCons(nil, "cannot apply --gc-size: failed writing rt_semi_size")
+					} else if (!alTruthy(isA64)) {
+						return alCons(true, "")
+					} else {
+						entryOff := alWrap((alHead(rx) + alWrap((eEntry - alTail(rx)))))
+						chunk := fdPread(fd, 256, entryOff)
+						mrel := func() any { if (xacElfFindA64Movz(chunk, 56) == 56) { return 56 }; return xacElfFindA64Movz(chunk, 0) }()
+						if (mrel < 0) {
+							return alCons(nil, "cannot apply --gc-size: AArch64 _start nursery immediate not found")
+						} else {
+							k := alShr(sz, 16)
+							insn := (3533701141 | alWrap(alShl((k & 65535), 5)))
+							w2 := fdPwrite(fd, bytesU32(insn), alWrap((entryOff + mrel)))
+							if (w2 == 4) {
+								return alCons(true, "")
+							} else {
+								return alCons(nil, "cannot apply --gc-size: failed writing AArch64 _start nursery immediate")
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// Propagate compile-time `--gc-size` into a staged ELF64 executable without altering file permissions.
+// Uses portable `fd-open` flags 66 = O_RDWR (2) | O_NOFOLLOW (64) (`O_CREAT` is bit 4 in `rt_w1f_flags`).
+// !caps: (!fs !try)
+func xacPatchElfGcSize(binPath string, gcszS string) XacResult[string] {
+	fd := fdOpen(binPath, 66, 0)
+	if (fd < 0) {
+		return alCons(nil, alCat("cannot open staged ELF for --gc-size propagation: ", binPath))
+	} else {
+		tr := xaTry(
+			func() XacResult[string] {
+				return xacPatchElfGcSizeFd(fd, gcszS)
+			},
+		)
+		_cl := fdClose(fd)
+		if alEq(alAt(tr, 0), alSym("ok")) {
+			return alAt(tr, 1)
+		} else {
+			return alCons(nil, alCat("failed applying --gc-size to ELF64 output: ", alStr(alAt(tr, 1))))
+		}
+	}
+}
+
 // Invoke ELF compilation, verify the non-empty staged regular output file via lstat, and publish it with known byte size.
 // !caps: (!io !fs !exec !try)
 func xacBuildElfAs(opts XacOpts, compiler string, binPath string, bname string, t0 int64, emitOk bool) int64 {
@@ -838,7 +1115,13 @@ func xacBuildElfAs(opts XacOpts, compiler string, binPath string, bname string, 
 				return xacErr("compiler produced no output")
 			}
 		} else {
-			return xacFinishBuildSized(opts, binPath, bname, err, t0, emitOk, nth(0, st))
+			gcszS := alGet(opts, "gc-size")
+			pr := func() any { if alTruthy(xacPosUintStr(gcszS)) { return xacPatchElfGcSize(binPath, gcszS) }; return alCons(true, "") }()
+			if (alHead(pr) == nil) {
+				return xacErrOpts(opts, "compile", alTail(pr), 1, t0)
+			} else {
+				return xacFinishBuildSized(opts, binPath, bname, err, t0, emitOk, nth(0, st))
+			}
 		}
 	}
 }
@@ -859,6 +1142,8 @@ func xacFastEligibleP(opts XacOpts) bool {
 		(alGet(opts, "emit-air-l") == nil) &&
 		(alGet(opts, "xao-cache") == nil) &&
 		(alGet(opts, "gc-size") == nil) &&
+		(alGet(opts, "verify-ir") == nil) &&
+		(!(alEqual(alGet(opts, "fp-contract"), "fast"))) &&
 		(alGet(opts, "profile") == nil) &&
 		(alGet(opts, "debug-info") == nil))
 }
@@ -1090,9 +1375,12 @@ func xacAppleAcrObjArgv(opts XacOpts, compiler string, objPath string) XacStrlis
 	r2a := xacPushOptKv(r2, "--gc-size", alGet(opts, "gc-size"))
 	r2b := xacPushOptKv(r2a, "--emit-header", alGet(opts, "emit-header"))
 	r2c := xacPushOptKv(r2b, "--emit-modulemap", alGet(opts, "emit-modulemap"))
+	r2s := xacPushOptFlag(r2c, "--strict-c-abi", alGet(opts, "strict-c-abi"))
 	lseF := func() any { if alTruthy(xacAnyA64TargetP(opts)) { return xacA64LseFlag(opts) }; return nil }()
-	r2d := func() any { if (!(lseF == nil)) { return alCons(lseF, r2c) }; return r2c }()
-	r3 := alCons(func() any { if alTruthy(alGet(opts, "o2")) { return "-O2" }; return "-O1" }(), r2d)
+	r2d := func() any { if (!(lseF == nil)) { return alCons(lseF, r2s) }; return r2s }()
+	fpc := alGet(opts, "fp-contract")
+	r2e := func() any { if (fpc == nil) { return r2d }; return alCons(alCat("--fp-contract=", fpc), r2d) }()
+	r3 := alCons(func() any { if alTruthy(alGet(opts, "o2")) { return "-O2" }; return "-O1" }(), r2e)
 	r4 := xacPushOptKv(r3, "--file", alGet(opts, "file"))
 	return reverse(r4)
 }
@@ -1139,11 +1427,24 @@ func xacStockObjCompileArgv(opts XacOpts, compiler string, objPath string) XacSt
 		}
 	}()
 	r9 := alCons(func() any { if alTruthy(alGet(opts, "no-shake")) { return "--no-shake" }; return "--shake" }(), r8)
-	r10 := xacPushOptFlag(r9, "--check-contracts", alGet(opts, "check-contracts"))
+	r10 := xacPushOptFlag(
+		xacPushOptFlag(
+			xacPushOptFlag(r9, "--strict-c-abi", alGet(opts, "strict-c-abi")),
+			"--check-contracts",
+			alGet(opts, "check-contracts"),
+		),
+		"--verify-ir",
+		alGet(opts, "verify-ir"),
+	)
 	lseF := xacA64LseFlag(opts)
-	r10a := func() any { if (!(lseF == nil)) { return alCons(lseF, r10) }; return r10 }()
+	r10a := xacPushWasmFlags(
+		opts,
+		func() any { if (!(lseF == nil)) { return alCons(lseF, r10) }; return r10 }(),
+	)
+	fpc := alGet(opts, "fp-contract")
+	r10b := func() any { if (fpc == nil) { return r10a }; return alCons(alCat("--fp-contract=", fpc), r10a) }()
 	man := alGet(opts, "manifest")
-	r11 := func() any { if (!(man == nil)) { return xacPushOptKv(r10a, "--aln-manifest", man) }; return xacPushOptKv(r10a, "--file", alGet(opts, "file")) }()
+	r11 := func() any { if (!(man == nil)) { return xacPushOptKv(r10b, "--aln-manifest", man) }; return xacPushOptKv(r10b, "--file", alGet(opts, "file")) }()
 	return reverse(xacDebugObjFlags(alGet(opts, "debug-parts"), r11))
 }
 
@@ -1752,11 +2053,11 @@ func xacDoCompileWith(opts XacOpts, compiler string, selfDir string, t0 int64) i
 					}
 				}()
 				res := func() any {
-					if (alTruthy(alGet(opts, "acr")) && (alGet(opts, "acr-fastpath") == nil)) {
+					if alTruthy(alGet(opts, "xao-cache")) {
+						return alCons(xacBuildXao(opts, compiler, selfDir, staged, t0, emitOk), "xao")
+					} else if (alTruthy(alGet(opts, "acr")) && (alGet(opts, "acr-fastpath") == nil)) {
 						bname := func() any { if alTruthy(xacA64TargetP(opts)) { return "acr-a64" }; return "acr" }()
 						return alCons(xacBuildElfAs(opts, compiler, staged, bname, t0, emitOk), bname)
-					} else if alTruthy(alGet(opts, "xao-cache")) {
-						return alCons(xacBuildXao(opts, compiler, selfDir, staged, t0, emitOk), "xao")
 					} else if alTruthy(xacA64TargetP(opts)) {
 						return alCons(xacBuildElfAs(opts, compiler, staged, "aarch64", t0, emitOk), "aarch64")
 					} else if (alTruthy(xacFastEligibleP(opts)) && alTruthy(xacTryBuildFast(opts, compiler, fastStaged))) {
@@ -1769,7 +2070,8 @@ func xacDoCompileWith(opts XacOpts, compiler string, selfDir string, t0 int64) i
 				usedBackend := alTail(res)
 				if (brc == -2) {
 					xfiles := alGet(opts, "xao-files")
-					fbFile := func() any { if pairp(xfiles) { return alHead(xfiles) }; return alGet(opts, "file") }()
+					multiX := (pairp(xfiles) && pairp(alTail(xfiles)))
+					fbFile := func() any { if (pairp(xfiles) && (!alTruthy(multiX))) { return alHead(xfiles) }; return alGet(opts, "file") }()
 					fbOpts := alPut(alDel(alDel(alDel(alDel(opts, "xao-cache"), "auto-xao"), "xao-files"), "xao-nan-fallback"), "file", fbFile)
 					if (!(tmpDir == nil)) {
 						xacRmTempDir(tmpDir)
@@ -1783,7 +2085,11 @@ func xacDoCompileWith(opts XacOpts, compiler string, selfDir string, t0 int64) i
 					} else {
 						_ = nil
 					}
-					return xacDoCompileWith(fbOpts, compiler, selfDir, t0)
+					if alTruthy(multiX) {
+						return xacDoCompileFile(fbOpts, fbFile, compiler, selfDir, t0)
+					} else {
+						return xacDoCompileWith(fbOpts, compiler, selfDir, t0)
+					}
 				} else {
 					runPath := alOr(
 						destination,
@@ -2327,29 +2633,52 @@ func xacAcrSourceActorFreeP(path string) bool {
 	}
 }
 
+// Extract canonical manifest-safe file paths from resolved `(path . src)` pairs, returning nil if any path has CR/LF.
+// local
+// !caps: (!fs-ro !exec !try)
+func xacXaoPairPathsLoop(pairs []XacStrpair, acc XacStrlist) any {
+	if (pairs == nil) {
+		return reverse(acc)
+	} else {
+		raw := alHead(alHead(pairs))
+		p := alOr(xacRealpath(raw), func() any { return raw })
+		if ((stringFind(p, "\n", 0) >= 0) || (stringFind(p, "\r", 0) >= 0)) {
+			return nil
+		} else {
+			return xacXaoPairPathsLoop(alTail(pairs), alCons(p, acc))
+		}
+	}
+}
+
 // Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.
 // local
 // !caps: (!io !fs !net !exec !try)
 func xacDoCompileFileEx(opts XacOpts, fileP string, compiler string, selfDir string, t0 int64, libOk bool) int64 {
+	wantXao := ((!(alGet(opts, "xao-cache") == nil)) || (!(alGet(opts, "auto-xao") == nil)))
 	acrFp := alAnd(
 		alGet(opts, "acr"),
 		func() any {
 			return alAnd(
-				(alGet(opts, "acr-coop") == nil),
+				(!alTruthy(wantXao)),
 				func() any {
 					return alAnd(
-						(alGet(opts, "acr-rt-qos") == nil),
+						(alGet(opts, "acr-coop") == nil),
 						func() any {
 							return alAnd(
-								(alGet(opts, "acr-workers") == nil),
+								(alGet(opts, "acr-rt-qos") == nil),
 								func() any {
 									return alAnd(
-										(alGet(opts, "no-actor-fastpath") == nil),
+										(alGet(opts, "acr-workers") == nil),
 										func() any {
 											return alAnd(
-												(!alTruthy(xacA64TargetP(opts))),
+												(alGet(opts, "no-actor-fastpath") == nil),
 												func() any {
-													return alAnd((!alTruthy(xacAppleTargetP(opts))), func() any { return xacAcrSourceActorFreeP(fileP) })
+													return alAnd(
+														(!alTruthy(xacA64TargetP(opts))),
+														func() any {
+															return alAnd((!alTruthy(xacAppleTargetP(opts))), func() any { return xacAcrSourceActorFreeP(fileP) })
+														},
+													)
 												},
 											)
 										},
@@ -2378,24 +2707,35 @@ func xacDoCompileFileEx(opts XacOpts, fileP string, compiler string, selfDir str
 			if alEq(alHead(dres), alSym("err")) {
 				return xacErrOpts(effOpts, "compile", alTail(dres), 1, t0)
 			} else if alEq(alHead(dres), alSym("direct")) {
+				absF := alOr(xacRealpath(fileP), func() any { return fileP })
 				return xacDoCompileWith(
-					alPut(alPut(effOpts, "xao-files", []any{fileP}), "xao-nan-fallback", true),
+					alPut(alPut(effOpts, "xao-files", []any{absF}), "xao-nan-fallback", true),
 					compiler,
 					selfDir,
 					t0,
 				)
 			} else {
-				bsrc := xacConcatPairContentsLoop(alTail(dres), nil)
-				return xacLetOkWith(
-					e(xacErrOpts(effOpts, "compile", e, 1, t0)),
-					(cached(xacEnsureBundleCached(xaoDir, bsrc)))(),
-					xacDoCompileWith(
-						alPut(alPut(alPut(effOpts, "orig-file", xacOrigLabel(effOpts, "file")), "xao-files", []any{cached}), "xao-nan-fallback", true),
+				xpaths := xacXaoPairPathsLoop(alTail(dres), nil)
+				if (!(xpaths == nil)) {
+					return xacDoCompileWith(
+						alPut(alPut(alPut(effOpts, "orig-file", xacOrigLabel(effOpts, "file")), "xao-files", xpaths), "xao-nan-fallback", true),
 						compiler,
 						selfDir,
 						t0,
-					),
-				)
+					)
+				} else {
+					bsrc := xacConcatPairContentsLoop(alTail(dres), nil)
+					return xacLetOkWith(
+						e(xacErrOpts(effOpts, "compile", e, 1, t0)),
+						(cached(xacEnsureBundleCached(xaoDir, bsrc)))(),
+						xacDoCompileWith(
+							alPut(alPut(alPut(effOpts, "orig-file", xacOrigLabel(effOpts, "file")), "xao-files", []any{cached}), "xao-nan-fallback", true),
+							compiler,
+							selfDir,
+							t0,
+						),
+					)
+				}
 			}
 		}
 	} else {
@@ -2814,6 +3154,11 @@ func xacValidateObjOutputs(opts XacOpts, compiler string) any {
 	e6 := func() any { if alTruthy(e5) { return e5 }; return xacValidateOutPath(opts, "--emit-modulemap", mm, compiler) }()
 	if (!(e6 == nil)) {
 		return e6
+	} else if (alTruthy(xacWasmFlagsP(opts)) && (!(alTruthy(xacWasmTargetP(opts)) && (!(outObj == nil))))) {
+		return "--wasm-* flags require --target wasm32-unknown-unknown or wasm32-wasi with --out-obj <path.wasm>"
+	} else if (alTruthy(alGet(opts, "wasm-import-memory")) &&
+		(!(alEqual(alGet(opts, "target"), "wasm32-unknown-unknown")))) {
+		return "--wasm-import-memory requires --target wasm32-web (wasm32-unknown-unknown)"
 	} else if (!(xacSonameErr(opts) == nil)) {
 		return xacSonameErr(opts)
 	} else if ((!(hdr == nil)) &&
@@ -3373,5 +3718,19 @@ func xacSkipStrBytes(s string, idx int64, n int64) int64 {
 			return xacSkipStrBytes(s, alWrap((idx + 1)), n)
 		}
 	}
+}
+
+// Forward the opt-in wasm32 flags onto a reversed compiler argv; the preset goes first so an explicit
+// --wasm-min-pages after it still overrides its page floor.
+func xacPushWasmFlags(opts XacOpts, rev XacStrlist) XacStrlist {
+	r0 := xacPushOptFlag(rev, "--wasm-embedded", alGet(opts, "wasm-embedded"))
+	r1 := xacPushOptFlag(r0, "--wasm-no-eh", alGet(opts, "wasm-no-eh"))
+	r2 := xacPushOptFlag(r1, "--wasm-no-simd", alGet(opts, "wasm-no-simd"))
+	r3 := xacPushOptFlag(r2, "--wasm-no-tail-call", alGet(opts, "wasm-no-tail-call"))
+	r4 := xacPushOptFlag(r3, "--wasm-compact", alGet(opts, "wasm-compact"))
+	r5 := xacPushOptFlag(r4, "--wasm-strip", alGet(opts, "wasm-strip"))
+	r6 := xacPushOptFlag(r5, "--wasm-import-memory", alGet(opts, "wasm-import-memory"))
+	r7 := xacPushOptKv(r6, "--wasm-min-pages", alGet(opts, "wasm-min-pages"))
+	return xacPushOptKv(r7, "--wasm-max-pages", alGet(opts, "wasm-max-pages"))
 }
 

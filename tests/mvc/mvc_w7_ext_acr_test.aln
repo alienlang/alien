@@ -38,6 +38,7 @@
 (import mvc.model :as mdl)
 (import mvc.model_pin :as mpin)
 (import mvc.router :as router)
+(import mvc.session :as sess)
 (import mvc.controller :as ctrl)
 (import mvc.ext_core :as ext)
 (import mvc.stream :as stream)
@@ -1257,6 +1258,258 @@
           (_ nil))))
     t))
 
+;; Send `n` back-to-back calls to a single-slot MVC rate gate and count spurious denials/503s.
+(def- mvc-rl-single-slot-burst ((gate (pid app/MvcRateMsg)) (i i64) (n i64) (denied i64)) -> i64 (!io !actors !try)
+  (if (fx>= i n)
+    denied
+    (let ((res (app/mvc-rate-gate-call gate "t1" "127.0.0.1" "127.0.0.1" t "" 1 'none "/x")))
+      (mvc-rl-single-slot-burst gate (fx+ i 1) n (if (null res) denied (fx+ denied 1))))))
+
+;; Verify single-slot back-to-back burst never hits a reply-before-slot-return race (0 spurious denials in 300 calls).
+(def- test-rate-gate-single-slot-back-to-back () -> bool (!io !actors !fs-ro !try)
+  (let* ((salt "0123456789abcdef0123456789abcdef")
+         (tcfg (rlc/make-ratetablecfg 50 16 8 16 salt))
+         (cfg (mrl/make-mvcratecfg
+                (list (rlc/make-ratepolicy "p1" 500 60000 500 1 32))
+                tcfg
+                (rlc/rate-key-cfg-default)
+                (list (wrl/make-rateroute "/x" "p1" "p1"))
+                1 1 50 salt))
+         (h (match (mrl/mvc-rate-gate-start-handle cfg) ((res/Ok x) x) ((res/Err e) (error e))))
+         (denied (mvc-rl-single-slot-burst (mrl/mvc-rate-gate-pid h) 0 300 0))
+         (stopped (mrl/mvc-rate-gate-stop (mrl/mvc-rate-gate-pid h) (fx+ (net/acr-monotonic-ns) 2000000000))))
+    (chk "single-slot MVC rate-gate back-to-back burst has 0 spurious denials" (fx= denied 0))
+    (chk "single-slot MVC rate-gate stopped cleanly" stopped)
+    t))
+
+;; B-M2 regression: failed safe-send of MvcRateBind to ctl-p denies caller and requeues/retires slot without leaking active permit.
+(def- test-bm2-bind-fail-no-leak () -> bool (!io !actors !fs-ro !try)
+  (chk "b-m2 deterministic bind-fail denies caller, does not arm call-p, leaks 0 active permits"
+    (mrl/mvc-rate-test-bind-fail-no-leak))
+  (let* ((salt "0123456789abcdef0123456789abcdef")
+         (tcfg (rlc/make-ratetablecfg 50 16 8 16 salt))
+         (cfg (mrl/make-mvcratecfg
+                (list (rlc/make-ratepolicy "p1" 500 60000 500 1 32))
+                tcfg
+                (rlc/rate-key-cfg-default)
+                (list (wrl/make-rateroute "/x" "p1" "p1"))
+                1 2 50 salt))
+         (h (match (mrl/mvc-rate-gate-start-handle cfg) ((res/Ok x) x) ((res/Err e) (error e))))
+         (_kill (mrl/mvc-rate-test-kill-slot-ctl! h 0))
+         (_burst (mvc-rl-single-slot-burst (mrl/mvc-rate-gate-pid h) 0 40 0))
+         (_settle (recv-match ((:after 80) t)))
+         (stats (mrl/mvc-rate-test-gate-active-stats h))
+         (stopped (mrl/mvc-rate-gate-stop (mrl/mvc-rate-gate-pid h) (fx+ (net/acr-monotonic-ns) 2000000000))))
+    (chk "b-m2 live gate after slot-ctl kill has 0 leaked active permits" (fx= (car stats) 0))
+    (chk "b-m2 live gate stopped cleanly" stopped)
+    t))
+
+;; B2-M8 test controller: mints real framework-sealed cookies for (uid, ep, sid) and reports authenticated uid.
+(ctrl/defcontroller B2M8Ctrl ((_svc app/MvcServices))
+  (:action mint ((ctx mvc/MvcCtx)) -> mvc/MvcResp
+    (let* ((q (mvc/mvcctx-query-params ctx))
+           (uid (match (core/rawparams-get-scalar q "uid") ((res/Ok v) (if (null v) 0 (int v))) (_ 0)))
+           (ep (match (core/rawparams-get-scalar q "ep") ((res/Ok v) (if (null v) 0 (int v))) (_ 0)))
+           (sid (match (core/rawparams-get-scalar q "sid") ((res/Ok v) (if (null v) "" v)) (_ "")))
+           (now (wt/reqenv-now-unix (mvc/mvcctx-env ctx))))
+      (mvc/make-mvcresp (wt/resp-text 200 sid)
+        (mvc/make-sessiondata sid uid ep (fx+ now 3600) (mvc/FlashNone) t) (mvc/FlashNone))))
+  (:action pub ((ctx mvc/MvcCtx)) -> mvc/MvcResp
+    (ctrl/render-status 200 (str (or (mvc/ctx-user-id ctx) 0))))
+  (:action echo ((ctx mvc/MvcCtx)) -> mvc/MvcResp
+    (ctrl/render-status 200 (str (or (mvc/ctx-user-id ctx) 0)))))
+
+;; B2-M8 test routes separating /mint (unmatched by rate route) from rate-limited /pub and /echo.
+(router/defroutes b2m8-routes ((svc app/MvcServices))
+  (:get "/mint" (B2M8Ctrl mint) :as b2m8-mint)
+  (:get "/pub" (B2M8Ctrl pub) :as b2m8-pub)
+  (:post "/echo" (B2M8Ctrl echo) :as b2m8-echo))
+
+;; Extract the raw "name=value" cookie pair from the first Set-Cookie header on resp.
+(def- b2m8-cookie-pair ((w wt/WebResp)) -> str
+  (let ((vs (hc/header-values (wt/webresp-headers w) "set-cookie")))
+    (if (null vs) ""
+      (let* ((h (car vs)) (semi (bytes-find-byte h 0 59)))
+        (if (fx< semi 0) h (sub h 0 semi))))))
+
+;; Extract response body bytes as a plain string.
+(def- b2m8-body ((w wt/WebResp)) -> str
+  (match (wt/webresp-body w) ((wt/RespBytes s) s) (_ "")))
+
+;; Mint a real framework-sealed cookie on app handle lh for (uid, ep, sid), returning (sid . "sid=<sealed>").
+(def- b2m8-mint ((lh app/MvcAppHandle) (uid i64) (ep i64) (sid str)) -> (pair str str) (!io !actors !try !fs-ro !fs)
+  (let ((r (app/mvc-dispatch lh
+             (mk-req "GET" "/mint" (cat "uid=" (str uid) "&ep=" (str ep) "&sid=" sid) "127.0.0.1" nil (wt/ReqEmpty))
+             b2m8-routes-dispatch)))
+    (cons (b2m8-body r) (b2m8-cookie-pair r))))
+
+;; Dispatch GET /pub carrying cookie ck against local handle lh.
+(def- b2m8-get-pub ((lh app/MvcAppHandle) (ck str)) -> wt/WebResp (!io !actors !try !fs-ro !fs)
+  (app/mvc-dispatch lh (mk-req "GET" "/pub" "" "127.0.0.1" (list (cons "cookie" ck)) (wt/ReqEmpty))
+    b2m8-routes-dispatch))
+
+;; B2-M8 regression (Wave 7 rate gate): revoked SID & stale auth-epoch cookies hit anon-pol and never burn uid quota.
+(def- test-b2-m8-wave7-rate-gate () -> bool (!io !actors !fs !fs-ro !try)
+  (let* ((rt (match (b2m8-routes) ((res/Ok r) r) ((res/Err e) (error (wt/web-err-msg e)))))
+         (pol-auth (rlc/make-ratepolicy "auth-pol" 2 60000 2 1 64))
+         (pol-anon (rlc/make-ratepolicy "anon-pol" 1 60000 1 1 64))
+         (tcfg (rlc/make-ratetablecfg 50 16 16 16 (secret32)))
+         (kcfg (rlc/make-ratekeycfg (rlc/KeyPrincipalFirst) 32 64))
+         (rcfg (mrl/make-mvcratecfg (list pol-auth pol-anon) tcfg kcfg
+                 (list (wrl/make-rateroute "/pub" "auth-pol" "anon-pol")
+                       (wrl/make-rateroute "/echo" "auth-pol" "anon-pol")) 1 2 50 (secret32)))
+         (rg (match (mrl/mvc-rate-gate-start-handle rcfg) ((res/Ok h) h) ((res/Err e) (error e))))
+         (rg-pid (mrl/mvc-rate-gate-pid rg)))
+    (match (app/mvc-boot-local-ex (mk-app-cfg 0 "" nil nil) (app/make-mvcextopts rg-pid nil nil nil) rt b2m8-routes-dispatch)
+      ((res/Err e) (error (cat "FAIL: b2m8 boot: " e)))
+      ((res/Ok lh)
+       (let* ((repo (app/mvc-app-repo lh))
+              ;; Seed uid 7 (epoch 1), uid 8 (epoch 1 -> bumped to 2), uid 9 (epoch 1) in _mvc_user_epochs:
+              (_u7 (mdl/repo-bump-user-epoch! repo 7 "member"))
+              (_u8a (mdl/repo-bump-user-epoch! repo 8 "member"))
+              (_u9 (mdl/repo-bump-user-epoch! repo 9 "member"))
+              (c7-rev (b2m8-mint lh 7 1 "AAAAAAAAAAAAAAAAAAAAAA"))
+              (c7-live (b2m8-mint lh 7 1 "BBBBBBBBBBBBBBBBBBBBBA"))
+              (c8-stale (b2m8-mint lh 8 1 "CCCCCCCCCCCCCCCCCCCCCA"))
+              (_u8b (mdl/repo-bump-user-epoch! repo 8 "member"))
+              (c8-live (b2m8-mint lh 8 2 "DDDDDDDDDDDDDDDDDDDDDA"))
+              (c9-rev (b2m8-mint lh 9 1 "EEEEEEEEEEEEEEEEEEEEEA"))
+              (c9-live (b2m8-mint lh 9 1 "FFFFFFFFFFFFFFFFFFFFFA"))
+              (far-exp (fx+ (sys-wall-seconds) 7200))
+              (_r7 (mdl/repo-revoke-sid! repo 7 (car c7-rev) far-exp))
+              (_r9 (mdl/repo-revoke-sid! repo 9 (car c9-rev) far-exp))
+              ;; 1. Revoked SID cookie for uid 7 hits anon-pol (burst=1): 1st -> 200 anon (uid=0), 2nd -> 429!
+              (r7-rev-1 (b2m8-get-pub lh (cdr c7-rev)))
+              (r7-rev-2 (b2m8-get-pub lh (cdr c7-rev)))
+              ;; 2. Legitimate uid 7 still has its FULL auth-pol burst=2 untouched!
+              (r7-live-1 (b2m8-get-pub lh (cdr c7-live)))
+              (r7-live-2 (b2m8-get-pub lh (cdr c7-live)))
+              (r7-live-3 (b2m8-get-pub lh (cdr c7-live)))
+              ;; 3. Stale-epoch cookie for uid 8 hits exhausted anon-pol -> immediate 429, never burns uid 8's auth-pol!
+              (r8-stale (b2m8-get-pub lh (cdr c8-stale)))
+              (r8-live-1 (b2m8-get-pub lh (cdr c8-live)))
+              (r8-live-2 (b2m8-get-pub lh (cdr c8-live)))
+              (r8-live-3 (b2m8-get-pub lh (cdr c8-live)))
+              ;; 4. Mutating POST with revoked SID cookie for uid 9 hits anon-pol (429) & leaves uid 9's auth-pol intact!
+              (r9-post-rev (app/mvc-dispatch lh
+                             (mk-req "POST" "/echo" "" "127.0.0.1"
+                               (list (cons "origin" "http://127.0.0.1")
+                                     (cons "content-type" "application/x-www-form-urlencoded")
+                                     (cons "cookie" (cdr c9-rev)))
+                               (wt/ReqBytes "a=1"))
+                             b2m8-routes-dispatch))
+              (r9-live-1 (b2m8-get-pub lh (cdr c9-live)))
+              (r9-live-2 (b2m8-get-pub lh (cdr c9-live))))
+         (app/mvc-drain-stop lh 1000)
+         (mrl/mvc-rate-gate-stop rg-pid (fx+ (net/acr-monotonic-ns) 1000000000))
+         (and (chk "b2m8: revoked SID 1st GET hits anon-pol (200, uid=0, replaces cookie)"
+                (and (fx= (wt/webresp-status r7-rev-1) 200)
+                     (equal (b2m8-body r7-rev-1) "0")
+                     (not (equal (b2m8-cookie-pair r7-rev-1) ""))))
+              (chk "b2m8: revoked SID 2nd GET exhausts anon-pol (429, cannot evade anon policy)"
+                (fx= (wt/webresp-status r7-rev-2) 429))
+              (chk "b2m8: live uid 7 retains full auth-pol burst=2 (1st=200 uid 7)"
+                (and (fx= (wt/webresp-status r7-live-1) 200) (equal (b2m8-body r7-live-1) "7")))
+              (chk "b2m8: live uid 7 retains full auth-pol burst=2 (2nd=200 uid 7)"
+                (and (fx= (wt/webresp-status r7-live-2) 200) (equal (b2m8-body r7-live-2) "7")))
+              (chk "b2m8: live uid 7 3rd GET hits auth-pol 429" (fx= (wt/webresp-status r7-live-3) 429))
+              (chk "b2m8: stale-epoch cookie hits exhausted anon-pol (429)" (fx= (wt/webresp-status r8-stale) 429))
+              (chk "b2m8: live uid 8 (epoch 2) retains full auth-pol burst=2 (1st=200)"
+                (and (fx= (wt/webresp-status r8-live-1) 200) (equal (b2m8-body r8-live-1) "8")))
+              (chk "b2m8: live uid 8 (epoch 2) retains full auth-pol burst=2 (2nd=200)"
+                (and (fx= (wt/webresp-status r8-live-2) 200) (equal (b2m8-body r8-live-2) "8")))
+              (chk "b2m8: live uid 8 3rd GET hits auth-pol 429" (fx= (wt/webresp-status r8-live-3) 429))
+              (chk "b2m8: revoked SID POST hits anon-pol 429" (fx= (wt/webresp-status r9-post-rev) 429))
+              (chk "b2m8: live uid 9 retains full auth-pol burst=2 after revoked POST"
+                (and (fx= (wt/webresp-status r9-live-1) 200) (equal (b2m8-body r9-live-1) "9")
+                     (fx= (wt/webresp-status r9-live-2) 200) (equal (b2m8-body r9-live-2) "9")))))))))
+
+;; B2-M8 regression (legacy GateCmd rate limiter): revoked cookie hits anonymous bucket, leaving uid:7 quota intact.
+(def- test-b2-m8-legacy-rate-limiter () -> bool (!io !actors !fs !fs-ro !try)
+  (let ((rt (match (b2m8-routes) ((res/Ok r) r) ((res/Err e) (error (wt/web-err-msg e))))))
+    (match (app/mvc-boot-local-ex (mk-app-cfg 0 "" nil (auth/make-ratelimitcfg 3 1 64))
+             (app/mvc-ext-none) rt b2m8-routes-dispatch)
+      ((res/Err e) (error (cat "FAIL: b2m8 legacy boot: " e)))
+      ((res/Ok lh)
+       (let* ((repo (app/mvc-app-repo lh))
+              (_u7 (mdl/repo-bump-user-epoch! repo 7 "member"))
+              ;; Two unauthenticated /mint calls consume 2 of 3 anonymous tokens (1 anonymous token remains).
+              (c7-rev (b2m8-mint lh 7 1 "GGGGGGGGGGGGGGGGGGGGGA"))
+              (c7-live (b2m8-mint lh 7 1 "HHHHHHHHHHHHHHHHHHHHHA"))
+              (_r7 (mdl/repo-revoke-sid! repo 7 (car c7-rev) (fx+ (sys-wall-seconds) 7200)))
+              (rev1 (b2m8-get-pub lh (cdr c7-rev)))
+              (rev2 (b2m8-get-pub lh (cdr c7-rev)))
+              (l1 (b2m8-get-pub lh (cdr c7-live)))
+              (l2 (b2m8-get-pub lh (cdr c7-live)))
+              (l3 (b2m8-get-pub lh (cdr c7-live)))
+              (l4 (b2m8-get-pub lh (cdr c7-live))))
+         (app/mvc-drain-stop lh 1000)
+         (and (chk "b2m8 legacy: revoked cookie uses last anonymous token (200, uid=0)"
+                (and (fx= (wt/webresp-status rev1) 200) (equal (b2m8-body rev1) "0")))
+              (chk "b2m8 legacy: 2nd revoked cookie hits anonymous 429" (fx= (wt/webresp-status rev2) 429))
+              (chk "b2m8 legacy: live uid 7 keeps full 3-token principal quota"
+                (and (fx= (wt/webresp-status l1) 200) (equal (b2m8-body l1) "7")
+                     (fx= (wt/webresp-status l2) 200) (equal (b2m8-body l2) "7")
+                     (fx= (wt/webresp-status l3) 200) (equal (b2m8-body l3) "7")
+                     (fx= (wt/webresp-status l4) 429)))))))))
+
+;; B2-M8 pure controller proof: mvc-pre-verify-rate-session reuses validated auth in dispatch with zero 2nd lookup,
+;; mvc-pre-verified-drop-auth forces re-lookup, and cross-config PreVerified replay is rejected.
+(def- test-b2-m8-pre-verify-reuse () -> bool
+  (let* ((rt (match (b2m8-routes) ((res/Ok r) r) ((res/Err e) (error (wt/web-err-msg e)))))
+         (k1 "0123456789abcdef0123456789abcdef")
+         (k2 "fedcba9876543210fedcba9876543210")
+         (ck1 (mw/make-cookiecfg "sid" "k1" (put (map) "k1" k1) "127.0.0.1" nil 3600 "Lax"))
+         (ck2 (mw/make-cookiecfg "sid" "k2" (put (map) "k2" k2) "127.0.0.1" nil 3600 "Lax"))
+         (dcfg1 (ctrl/make-mvcdispatchcfg (sess/make-sessioncfg ck1 k1 "http://127.0.0.1" 86400) 'epoch-checked-all nil))
+         (dcfg2 (ctrl/make-mvcdispatchcfg (sess/make-sessioncfg ck2 k2 "http://127.0.0.1" 86400) 'epoch-checked-all nil))
+         (now 1700000000)
+         (sid "AAAAAAAAAAAAAAAAAAAAAA")
+         (sd (mvc/make-sessiondata sid 7 1 (fx+ now 3600) (mvc/FlashNone) nil))
+         (hdr-sc (match (sess/session-cookie-seal ck1 "0123456789ab" sd now) ((res/Ok s) s) ((res/Err e) (error e))))
+         (semi (bytes-find-byte hdr-sc 0 59))
+         (ck-val (if (fx< semi 0) hdr-sc (sub hdr-sc 0 semi)))
+         (ent (match (mvc/mvc-entropy-make "nonce12345678901" "BBBBBBBBBBBBBBBBBBBBBA" k1) ((res/Ok e) e) ((res/Err e) (error e))))
+         (env (wt/make-reqenv now (fx* now 1000) "nonce12345678901" nil "" ""))
+         (req-get (mk-req "GET" "/pub" "" "127.0.0.1" (list (cons "cookie" ck-val)) (wt/ReqEmpty)))
+         (req-post (mk-req "POST" "/echo" "" "127.0.0.1"
+                     (list (cons "origin" "http://127.0.0.1") (cons "cookie" ck-val)) (wt/ReqEmpty)))
+         (ok-look (lambda ((_s mvc/SessionData)) -> (res/Result mvc/AuthUser wt/WebErr)
+                    (res/Ok (mvc/make-authuser 7 'member 1))))
+         (rev-look (lambda ((_s mvc/SessionData)) -> (res/Result mvc/AuthUser wt/WebErr)
+                     (res/Err (wt/WebErrForbidden "Session revoked"))))
+         (panic-look (lambda ((_s mvc/SessionData)) -> (res/Result mvc/AuthUser wt/WebErr)
+                       (error "FAIL: duplicate repository lookup")))
+         (act (lambda ((_id i64) (ctx mvc/MvcCtx)) -> mvc/MvcResp
+                (ctrl/render-status 200 (str (or (mvc/ctx-user-id ctx) 0)))))
+         ;; 1. Valid cookie: rate pre-verify returns uid 7, dispatch reuses PreAuthOk without calling lookup again!
+         (vp-ok (ctrl/mvc-pre-verify-rate-session dcfg1 req-get now nil ok-look))
+         (r-ok (ctrl/mvc-dispatch-pure-pre dcfg1 rt req-get env ent "0123456789ac" (cdr vp-ok) panic-look act))
+         ;; 2. Revoked cookie on GET: rate pre-verify returns uid 0, dispatch recovers anonymously with 0 duplicate lookup!
+         (vp-rev-g (ctrl/mvc-pre-verify-rate-session dcfg1 req-get now nil rev-look))
+         (r-rev-g (ctrl/mvc-dispatch-pure-pre dcfg1 rt req-get env ent "0123456789ad" (cdr vp-rev-g) panic-look act))
+         ;; 3. Revoked cookie on POST: rate pre-verify returns uid 0, dispatch rejects 403 with 0 duplicate lookup!
+         (vp-rev-p (ctrl/mvc-pre-verify-rate-session dcfg1 req-post now nil rev-look))
+         (r-rev-p (ctrl/mvc-dispatch-pure-pre dcfg1 rt req-post env ent "0123456789ae" (cdr vp-rev-p) panic-look act))
+         ;; 4. mvc-pre-verified-drop-auth clears cached auth so dispatch re-runs lookup (revoked -> recovers uid 0)!
+         (pv-dropped (ctrl/mvc-pre-verified-drop-auth (cdr vp-ok)))
+         (r-drop (ctrl/mvc-dispatch-pure-pre dcfg1 rt req-get env ent "0123456789af" pv-dropped rev-look act))
+         ;; 5. Cross-config replay of PreVerified carrying PreAuthOk under dcfg2 ignores pv and treats cookie as invalid!
+         (r-xconf (ctrl/mvc-dispatch-pure-pre dcfg2 rt req-get env ent "0123456789ag" (cdr vp-ok) panic-look act)))
+    (and (chk "b2m8 pure: valid pre-verify returns uid 7" (fx= (car vp-ok) 7))
+         (chk "b2m8 pure: dispatch reuses PreAuthOk with ZERO 2nd lookup (200 uid 7)"
+           (and (fx= (wt/webresp-status r-ok) 200) (equal (b2m8-body r-ok) "7")))
+         (chk "b2m8 pure: revoked GET pre-verify returns uid 0" (fx= (car vp-rev-g) 0))
+         (chk "b2m8 pure: revoked GET dispatch recovers anon (200 uid 0) with ZERO 2nd lookup"
+           (and (fx= (wt/webresp-status r-rev-g) 200) (equal (b2m8-body r-rev-g) "0")))
+         (chk "b2m8 pure: revoked POST pre-verify returns uid 0" (fx= (car vp-rev-p) 0))
+         (chk "b2m8 pure: revoked POST dispatch rejects 403 with ZERO 2nd lookup"
+           (fx= (wt/webresp-status r-rev-p) 403))
+         (chk "b2m8 pure: drop-auth forces re-lookup (revoked -> 200 uid 0)"
+           (and (fx= (wt/webresp-status r-drop) 200) (equal (b2m8-body r-drop) "0")))
+         (chk "b2m8 pure: cross-config PreVerified with PreAuthOk is rejected (anon uid 0)"
+           (and (fx= (wt/webresp-status r-xconf) 200) (equal (b2m8-body r-xconf) "0"))))))
+
 ;; Run all Wave 7 Lane C2 extension seam, pinned-write, allocator, and HTTP cache tests.
 (def main () -> i64 (!io !actors !fs !fs-ro !try)
   (test-ext-core-guards)
@@ -1270,4 +1523,9 @@
   (test-mvc-ext-and-rate-gate)
   (test-killed-caller-live-bind)
   (test-m2-m3-rate-gate-and-bind-info)
+  (test-rate-gate-single-slot-back-to-back)
+  (test-bm2-bind-fail-no-leak)
+  (test-b2-m8-wave7-rate-gate)
+  (test-b2-m8-legacy-rate-limiter)
+  (test-b2-m8-pre-verify-reuse)
   42)

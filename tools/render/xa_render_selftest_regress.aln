@@ -53,16 +53,10 @@
                           (xar-st-m-with-val td ((go-fmt-ok go-fmt-err "w2_typing.go" go-out "go") (erlc-ok erlc-err "alien_mod.erl" erl-out "erl")) (let* ((pyb (xar-which-cached "python3" td))
                                        (nodeb (xar-which-cached "node" td))
                                        (py-want "[42, 7, 99, 5, 20]")
-                                       (js-want "42,7,99,5,20")
-                                       (pr (if (equal pyb "")
-                                             (progn (xar-skip "python3" "wave2-typing python" (cat td "/x")) (list 0 py-want ""))
-                                             (sys-exec (list pyb "-") (cat py "\nprint(use_mod())\n"))))
-                                       (jr (if (equal nodeb "")
-                                             (progn (xar-skip "node" "wave2-typing node" (cat td "/x")) (list 0 js-want ""))
-                                             (sys-exec (list nodeb "-") (cat js "\nconsole.log(useMod().map(String).join(','));\n"))))
-                                       (py-run (and (fx= (car pr) 0) (equal (xar-trim (cadr pr)) py-want)))
-                                       (js-run (and (fx= (car jr) 0) (equal (xar-trim (cadr jr)) js-want)))
-                                       (py-chk (xar-has-all py
+                                       (js-want "42,7,99,5,20"))
+                                  (bind (py-run py-det) (xar-exec-expect "python3" pyb (list pyb "-") (cat py "\nprint(use_mod())\n") py-want "wave2-typing python" (cat td "/x"))
+                                    (bind (js-run js-det) (xar-exec-expect "node" nodeb (list nodeb "-") (cat js "\nconsole.log(useMod().map(String).join(','));\n") js-want "wave2-typing node" (cat td "/x"))
+                                      (let* ((py-chk (xar-has-all py
                                                  "# Integer score alias.\ntype Score = int"
                                                  "# String-to-i64 environment map.\ntype Env = dict[str, int]"
                                                  "type Table[V] = dict[str, V]"
@@ -139,11 +133,12 @@
                                     (let ((all-ok (and ok edge-ok)))
                                       (xar-st-report "wave2-typing-all-langs" all-ok
                                         (if all-ok
-                                          "fn type params, type aliases (concrete/generic/module/phantom/nested/edge), (fn () R)/(fn (A B) R) across py/js/ts/rust/go/erl/compact + python3/node/gofmt/erlc ok"
+                                          (cat "fn type params, type aliases (concrete/generic/module/phantom/nested/edge), (fn () R)/(fn (A B) R) across py/js/ts/rust/go/erl/compact + python3/node/gofmt/erlc ok"
+                                               (xar-live-skip-note py-det js-det))
                                           (cat (xar-st-m-okstrs ("py_syn" py-syn-ok py-syn-err) ("js_syn" js-syn-ok js-syn-err) ("gofmt" go-fmt-ok go-fmt-err) ("erlc" erlc-ok erlc-err))
-                                               " py_run=" (if py-run "t" (cat "nil:" (xar-trim (cadr pr)) "|" (xar-trim (nth 2 pr))))
-                                               " js_run=" (if js-run "t" (cat "nil:" (xar-trim (cadr jr)) "|" (xar-trim (nth 2 jr))))
-                                               (xar-st-m-flags ("py" py-chk) ("js" js-chk) ("ts" ts-chk) ("rs" rs-chk) ("go" go-chk) ("erl" erl-chk) ("cmp_src" cmp-src-ok) ("cmp_ast" cmp-ast-ok)) " " edge-err)))))))))))))
+                                               " py_run=" (if py-run "t" (cat "nil:" py-det))
+                                               " js_run=" (if js-run "t" (cat "nil:" js-det))
+                                               (xar-st-m-flags ("py" py-chk) ("js" js-chk) ("ts" ts-chk) ("rs" rs-chk) ("go" go-chk) ("erl" erl-chk) ("cmp_src" cmp-src-ok) ("cmp_ast" cmp-ast-ok)) " " edge-err))))))))))))))))
 
 ;; Sol-1 + Rev-H1: CLI compact stdout must preserve EOF-only `#!` (exact bytes 23 21) on pipe, file, compound redirect, unlinked fd (0 files created), and socketpair.
 (def xar-st-sol-1-shebang-eof (td) (!io !fs !exec !try)
@@ -372,14 +367,10 @@
               (let* ((pyb (xar-which-cached "python3" td))
                      (nodeb (xar-which-cached "node" td))
                      (py-want "47")
-                     (js-want "47")
-                     (pr (if (equal pyb "")
-                           (progn (xar-skip "python3" "t7-types python" (cat td "/x")) (list 0 py-want ""))
-                           (sys-exec (list pyb "-") (cat py "\nprint(t7_demo())\n"))))
-                     (jr (if (equal nodeb "")
-                           (progn (xar-skip "node" "t7-types node" (cat td "/x")) (list 0 js-want ""))
-                           (sys-exec (list nodeb "-") (cat js "\nconsole.log(String(t7Demo()));\n"))))
-                     (py-any-src "(def any-tup ((x tuple) (y (? any))) -> (? any) (if (null y) nil x))\n")
+                     (js-want "47"))
+                (bind (py-run0 py-det) (xar-exec-expect "python3" pyb (list pyb "-") (cat py "\nprint(t7_demo())\n") py-want "t7-types python" (cat td "/x"))
+                  (bind (js-run js-det) (xar-exec-expect "node" nodeb (list nodeb "-") (cat js "\nconsole.log(String(t7Demo()));\n") js-want "t7-types node" (cat td "/x"))
+                    (let* ((py-any-src "(def any-tup ((x tuple) (y (? any))) -> (? any) (if (null y) nil x))\n")
                      (py-any-p (xar-parse-lisp py-any-src))
                      (py-any-ok
                        (if (or (null (car py-any-p)) (equal pyb ""))
@@ -387,8 +378,7 @@
                          (let* ((pya (xar-st-m-rs py-any-src (cdr py-any-p) "py" nil))
                                 (rr (sys-exec (list pyb "-") (cat pya "\nprint(any_tup((1,), 2))\n"))))
                            (and (fx= (car rr) 0) (equal (xar-trim (cadr rr)) "(1,)")))))
-                     (py-run (and py-any-ok (fx= (car pr) 0) (equal (xar-trim (cadr pr)) py-want)))
-                     (js-run (and (fx= (car jr) 0) (equal (xar-trim (cadr jr)) js-want)))
+                     (py-run (and py-any-ok py-run0))
                      (py-chk
                        (xar-st-m-chk py (:has "| 2 effectful]" "_bangreset(_bangbuf)" "type MaybeInt = int | None" "type Triple = tuple[int, str, bool]" "type Single = tuple[int]" "type IntFut = Future[int]" "type AnyFut = Future[Any]" "type PureThunk = Callable[[], int]" "type IoCb = Callable[[int], str]" "type RetOne = int" "type RetTwo = tuple[int, str]" "def maybe_inc(x: int | None, xs: list[int | None]) -> int | None:" "a, b = pair_vals(n)" "c, d = (a, al_len(b))" "add = (lambda x, y: (x + y))" "inc = (lambda z: (z + 1))" "# !caps: !e\ndef option_map[A, B](o: Option[A], f: Callable[[A], B]) -> Option[B]:" "# !caps: (!io !e)\ndef with_io_eff[A](f: Callable[[A], A], x: A) -> A:" "def fut_pass(ft: Future[int], raw: Future[Any]) -> Future[int]:") (:no "def option_map[A, B," "# !caps: (!reset !buf)")))
                      (js-chk
@@ -416,11 +406,11 @@
                               go-chk erl-chk cmp-ok)))
                 (xar-st-report "t7-types-all-langs" ok
                   (if ok
-                    "all 7 targets + py/js run=47 + TS/gofmt/erlc + compact ok"
+                    (cat "all 7 targets + py/js run=47 + TS/gofmt/erlc + compact ok" (xar-live-skip-note py-det js-det))
                     (cat (xar-st-m-okstrs ("py-syn" py-syn-ok py-syn-err) ("js-syn" js-syn-ok js-syn-err) ("ts" ts-ok ts-err) ("go" go-ok go-err) ("erl" erl-ok erl-err))
-                         " py-run=" (if py-run "t" (cat "nil(" (cadr pr) "|" (nth 2 pr) ")"))
-                         " js-run=" (if js-run "t" (cat "nil(" (cadr jr) "|" (nth 2 jr) ")"))
-                         (xar-st-m-flags ("py" py-chk) ("js" js-chk) ("ts-c" ts-chk) ("rs" rs-chk) ("go-c" go-chk) ("erl-c" erl-chk) ("cmp" cmp-ok)) )))))))))))
+                         " py-run=" (if py-run "t" (cat "nil(" py-det ")"))
+                         " js-run=" (if js-run "t" (cat "nil(" js-det ")"))
+                         (xar-st-m-flags ("py" py-chk) ("js" js-chk) ("ts-c" ts-chk) ("rs" rs-chk) ("go-c" go-chk) ("erl-c" erl-chk) ("cmp" cmp-ok)) ))))))))))))))
 
 ;; Compute the longest single line length in a rendered output string for readability checks.
 (def xar-st-max-line-len-loop ((s str) (i i64) (n i64) (mx i64)) -> i64
@@ -559,10 +549,7 @@
 (let* ((ok7 (xar-st-run-py td "r7 wildcard" r7-py "print(main())" "2"))
 (ok8p (xar-st-run-py td "r8 f64-vec py" r8-py "print(main())" "[2, 2.5]"))
 (nodeb (xar-which-cached "node" td))
-(jr8 (if (equal nodeb "")
-(progn (xar-skip "node" "r8 f64-vec js" (cat td "/x")) (list 0 "2,2.5" ""))
-(sys-exec (list nodeb "-") (cat r8-js "\nconsole.log(main().map(String).join(','));\n"))))
-(ok8j (and (fx= (car jr8) 0) (equal (xar-trim (cadr jr8)) "2,2.5")))
+(ok8j (xar-exec-expect-ok "node" nodeb (list nodeb "-") (cat r8-js "\nconsole.log(main().map(String).join(','));\n") "2,2.5" "r8 f64-vec js" (cat td "/x")))
 (txt-ok (and (xar-st-m-chk r2-rs (:has "#[repr(transparent)]" "pub struct Score(pub i64);") (:no "newtype(" "al_toplevel")) (xar-str-contains-p r2-erl "[quasiquote, ['+', [unquote, X], 1]]") (xar-str-contains-p r2-go "alList(alSym(\"unquote\"), alUnquote(x))") (xar-st-m-chk r3-ts (:has "adt.core.unwrapOr(adt.core.Some(7n), 0n)") (:no "import adt = adt.core;")) (xar-st-m-chk r456-erl (:has "make_pair2(A1, A1_1)") (:no "ri22b_p(X)")) (xar-str-contains-p r8-go "alVecFromList(") (xar-has-all r9-py
 "def sum_all(a, *xs):"
 "def m_var(*xs):") (xar-has-all r9-go
@@ -671,10 +658,7 @@
                 (ok13p (xar-st-run-py td "r13 py gbox" r13-py "print(main())" "9"))
                 (ok14p (xar-st-run-py td "r14 py f64div" r14-py "print(main())" "[inf, 7]"))
                 (nodeb (xar-which-cached "node" td))
-                (jr15 (if (equal nodeb "")
-                (progn (xar-skip "node" "r15 js quote match" (cat td "/x")) (list 0 "list,vec,miss" ""))
-                (sys-exec (list nodeb "-") (cat r15-js "\nconsole.log(main().join(','));\n"))))
-                (ok15j (and (fx= (car jr15) 0) (equal (xar-trim (cadr jr15)) "list,vec,miss")))
+                (ok15j (xar-exec-expect-ok "node" nodeb (list nodeb "-") (cat r15-js "\nconsole.log(main().join(','));\n") "list,vec,miss" "r15 js quote match" (cat td "/x")))
                 (ok17b (xar-st-r17-improper-case-ok (cdr p17b) (list "py" "js" "ts" "rust" "go" "erl")))
                 (txt-ok (and (xar-has-all r10-erl "al_f64(" "error:badarg ->" "_h") (xar-has-all r11-go
                                                                                       "if __xar_v, ok := __xar_m.(Va); ok"
@@ -1346,12 +1330,9 @@
                  (cpp-out (xar-st-m-rs src forms "cpp" nil))
                  (cpp-x (xar-st-m-rs cx-src cx-forms "cpp" nil)))
             (xar-with-py-js-check td "t9aty" py js py-syn-ok py-syn-err js-syn-ok js-syn-err
-                              (xar-st-m-with-val td ((ts-ok ts-err "t9a_typing.ts" ts "ts") (go-ok go-err "t9a_typing.go" go-out "go") (rs-ok rs-err "t9a_typing.rs" (cat (xar-st-t9a-rs-shim) rs-live) "rust") (erl-ok erl-err "alien_mod.erl" erl-out "erl") (cpp-ok cpp-err "t9a_cpp.cpp" cpp-out "cpp") (cppx-ok cppx-err "t9a_cpp_x.cpp" cpp-x "cpp")) (let* ((nodeb (xar-which-cached "node" td))
-                                               (jr (if (equal nodeb "")
-                                                     (progn (xar-skip "node" "t9a-types node" (cat td "/x")) (list 0 "19" ""))
-                                                     (sys-exec (list nodeb "-") (cat js "\n" (xar-st-t9a-js-tail)))))
-                                               (py-run (xar-st-run-py td "t9a-types python" py (xar-st-t9a-py-tail) "19"))
-                                               (js-run (and (fx= (car jr) 0) (equal (xar-trim (cadr jr)) "19")))
+                              (xar-st-m-with-val td ((ts-ok ts-err "t9a_typing.ts" ts "ts") (go-ok go-err "t9a_typing.go" go-out "go") (rs-ok rs-err "t9a_typing.rs" (cat (xar-st-t9a-rs-shim) rs-live) "rust") (erl-ok erl-err "alien_mod.erl" erl-out "erl") (cpp-ok cpp-err "t9a_cpp.cpp" cpp-out "cpp") (cppx-ok cppx-err "t9a_cpp_x.cpp" cpp-x "cpp")) (let ((nodeb (xar-which-cached "node" td)))
+                                             (bind (js-run js-det) (xar-exec-expect "node" nodeb (list nodeb "-") (cat js "\n" (xar-st-t9a-js-tail)) "19" "t9a-types node" (cat td "/x"))
+                                               (let* ((py-run (xar-st-run-py td "t9a-types python" py (xar-st-t9a-py-tail) "19"))
                                                (py-chk (xar-st-t9a-py-ok py))
                                                (js-chk (xar-st-t9a-js-ok js))
                                                (ts-chk (xar-st-t9a-ts-ok ts))
@@ -1372,11 +1353,11 @@
                                                         go-chk erl-chk cpp-chk cmp-ok)))
                                           (xar-st-report "t9a-types-all-langs" ok
                                             (if ok
-                                              "closed unions, typed (pid M) actors and typed &rest across all 8 targets + py/js run=19 + TS/rustc/gofmt/erlc/g++ -std=c++20 + compact ok"
+                                              (cat "closed unions, typed (pid M) actors and typed &rest across all 8 targets + py/js run=19 + TS/rustc/gofmt/erlc/g++ -std=c++20 + compact ok" (xar-live-skip-note js-det ""))
                                               (cat (xar-st-m-okstrs ("py-syn" py-syn-ok py-syn-err) ("js-syn" js-syn-ok js-syn-err) ("ts" ts-ok ts-err) ("go" go-ok go-err) ("rs" rs-ok rs-err) ("erl" erl-ok erl-err) ("cpp" cpp-ok cpp-err) ("cppx" cppx-ok cppx-err))
                                                    " py-run=" (xar-st-m-tf py-run)
-                                                   " js-run=" (if js-run "t" (cat "nil(" (cadr jr) "|" (nth 2 jr) ")"))
-                                                   (xar-st-m-flags ("py" py-chk) ("js" js-chk) ("ts-c" ts-chk) ("rs-c" rs-chk) ("go-c" go-chk) ("erl-c" erl-chk) ("cpp-c" cpp-chk) ("cmp" cmp-ok)) ))))))))))))
+                                                   " js-run=" (if js-run "t" (cat "nil(" js-det ")"))
+                                                   (xar-st-m-flags ("py" py-chk) ("js" js-chk) ("ts-c" ts-chk) ("rs-c" rs-chk) ("go-c" go-chk) ("erl-c" erl-chk) ("cpp-c" cpp-chk) ("cmp" cmp-ok)) ))))))))))))))
 
 ;; Write one rendered C++20 test program to a temporary `.cpp` file, syntax-check via `g++ -std=c++20 -fsyntax-only`, and unlink it.
 (def xar-st-cpp-check-one (td stem src-cpp) (!io !fs !exec)
@@ -1620,12 +1601,9 @@
                  (or-cpp (xar-st-m-rs or-src or-forms "cpp" nil))
                  (cmp-src (xar-st-m-rcmp-src src forms (map))))
             (xar-with-py-js-check td "t9afix" py js py-syn-ok py-syn-err js-syn-ok js-syn-err
-                                (xar-st-m-with-val td ((ts-ok ts-err "t9a_fix.ts" ts "ts") (go-ok go-err "t9a_fix.go" go-out "go") (rs-ok rs-err "t9a_fix.rs" rs-live "rust") (erl-ok erl-err "alien_mod.erl" erl-out "erl") (cpp-ok cpp-err "t9a_fix_cpp.cpp" cpp-out "cpp") (orc-ok orc-err "t9a_fix_or.cpp" or-cpp "cpp")) (let* ((nodeb (xar-which-cached "node" td))
-                                                     (jr (if (equal nodeb "")
-                                                           (progn (xar-skip "node" "t9a-fixes node" (cat td "/x")) (list 0 "44" ""))
-                                                           (sys-exec (list nodeb "-") (cat js "\n" (xar-st-t9a-fix-js-tail)))))
-                                                     (py-run (xar-st-run-py td "t9a-fixes python" py (xar-st-t9a-fix-py-tail) "44"))
-                                                     (js-run (and (fx= (car jr) 0) (equal (xar-trim (cadr jr)) "44")))
+                                (xar-st-m-with-val td ((ts-ok ts-err "t9a_fix.ts" ts "ts") (go-ok go-err "t9a_fix.go" go-out "go") (rs-ok rs-err "t9a_fix.rs" rs-live "rust") (erl-ok erl-err "alien_mod.erl" erl-out "erl") (cpp-ok cpp-err "t9a_fix_cpp.cpp" cpp-out "cpp") (orc-ok orc-err "t9a_fix_or.cpp" or-cpp "cpp")) (let ((nodeb (xar-which-cached "node" td)))
+                                                   (bind (js-run js-det) (xar-exec-expect "node" nodeb (list nodeb "-") (cat js "\n" (xar-st-t9a-fix-js-tail)) "44" "t9a-fixes node" (cat td "/x"))
+                                                     (let* ((py-run (xar-st-run-py td "t9a-fixes python" py (xar-st-t9a-fix-py-tail) "44"))
                                                      (py-chk (xar-st-t9a-fix-py-ok py))
                                                      (js-chk (xar-st-t9a-fix-js-ok js))
                                                      (ts-chk (xar-st-t9a-fix-ts-ok ts))
@@ -1641,11 +1619,11 @@
                                                               cpp-chk cmp-chk)))
                                                 (xar-st-report "t9a-fixes" ok
                                                   (if ok
-                                                    "H14 aliased &rest elements, H15 narrowed union/nullable returns, H16 packed &rest lambdas, H17 (or T nil) nullables across all 8 targets + py/js run=44 + TS/gofmt/rustc/erlc/g++ -std=c++20 (t9a_or_basic_ok too)"
+                                                    (cat "H14 aliased &rest elements, H15 narrowed union/nullable returns, H16 packed &rest lambdas, H17 (or T nil) nullables across all 8 targets + py/js run=44 + TS/gofmt/rustc/erlc/g++ -std=c++20 (t9a_or_basic_ok too)" (xar-live-skip-note js-det ""))
                                                     (cat (xar-st-m-okstrs ("py-syn" py-syn-ok py-syn-err) ("js-syn" js-syn-ok js-syn-err) ("ts" ts-ok ts-err) ("go" go-ok go-err) ("rs" rs-ok rs-err) ("erl" erl-ok erl-err) ("cpp" cpp-ok cpp-err) ("or-cpp" orc-ok orc-err))
                                                          " py-run=" (xar-st-m-tf py-run)
-                                                         " js-run=" (if js-run "t" (cat "nil(" (cadr jr) "|" (nth 2 jr) ")"))
-                                                         (xar-st-m-flags ("py" py-chk) ("js" js-chk) ("ts-c" ts-chk) ("rs-c" rs-chk) ("go-c" go-chk) ("erl-c" erl-chk) ("cpp-c" cpp-chk) ("cmp" cmp-chk)) ))))))))))))
+                                                         " js-run=" (if js-run "t" (cat "nil(" js-det ")"))
+                                                         (xar-st-m-flags ("py" py-chk) ("js" js-chk) ("ts-c" ts-chk) ("rs-c" rs-chk) ("go-c" go-chk) ("erl-c" erl-chk) ("cpp-c" cpp-chk) ("cmp" cmp-chk)) ))))))))))))))
 
 ;; Build a `depth`-deep nested `(pt-x (pt-x ... p))` Alien expression to verify O(N) rendering (C-C7 regression guard).
 (def xar-st-cpp-nest-acc (depth inner)

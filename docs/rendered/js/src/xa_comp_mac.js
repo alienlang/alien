@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 193 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 196 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -894,8 +894,12 @@ function xaBuiltinInfoA(name) {
     return [2n, "rt_b_assoc", "rt_clo_assoc"];
   } else if (al_equal(name, "apply")) {
     return [-1n, "rt_b_apply", "rt_clo_apply"];
+  } else if (al_equal(name, "adler32-update")) {
+    return [4n, "rt_b_adler32_update", "rt_clo_adler32_update"];
+  } else if (al_equal(name, "adler32-combine")) {
+    return [3n, "rt_b_adler32_combine", "rt_clo_adler32_combine"];
   } else {
-    return null;
+    return xaWordBuiltinInfo(name);
   }
 }
 
@@ -927,6 +931,8 @@ function xaBuiltinInfoB(name) {
     return [3n, "rt_b_bytes_find_byte", "rt_clo_bytes_find_byte"];
   } else if (al_equal(name, "bytes-find-non-ascii")) {
     return [2n, "rt_b_bytes_find_non_ascii", "rt_clo_bytes_find_non_ascii"];
+  } else if (al_equal(name, "bytes-find-html-special")) {
+    return [2n, "rt_b_bytes_find_html_special", "rt_clo_bytes_find_html_special"];
   } else if (al_equal(name, "bytes-find-byte-in")) {
     return [4n, "rt_b_bytes_find_byte_in", "rt_clo_bytes_find_byte_in"];
   } else if (al_equal(name, "bytes-find-json-special")) {
@@ -982,8 +988,12 @@ function xaBuiltinInfoC(name) {
     return [4n, "rt_b_crc32c_u8_vec", "rt_clo_crc32c_u8_vec"];
   } else if (al_equal(name, "crc32c-str")) {
     return [4n, "rt_b_crc32c_str", "rt_clo_crc32c_str"];
+  } else if (al_equal(name, "crc32-ieee-u8-vec")) {
+    return [4n, "rt_b_crc32_ieee_u8_vec", "rt_clo_crc32_ieee_u8_vec"];
+  } else if (al_equal(name, "crc32-ieee-str")) {
+    return [4n, "rt_b_crc32_ieee_str", "rt_clo_crc32_ieee_str"];
   } else {
-    return null;
+    return xaWordBuiltinInfo(name);
   }
 }
 
@@ -1075,6 +1085,8 @@ function xaBuiltinInfoF64(name) {
     return [2n, "rt_b_f64_div", "rt_clo_f64_div"];
   } else if (al_equal(name, "f64sqrt")) {
     return [1n, "rt_b_f64_sqrt", "rt_clo_f64_sqrt"];
+  } else if (al_equal(name, "f64-fma")) {
+    return [3n, "rt_b_f64_fma", "rt_clo_f64_fma"];
   } else if (al_equal(name, "f64<")) {
     return [2n, "rt_b_f64_lt", "rt_clo_f64_lt"];
   } else if (al_equal(name, "f64>")) {
@@ -1114,9 +1126,11 @@ function xaBuiltinInfoF64(name) {
   }
 }
 
-/** Builtin table partition (`f32*`): unboxed f32-vec constructors, element ops, and reductions. */
+/** Builtin table partition (`f32*`): binary32 arithmetic and unboxed vector operations. */
 function xaBuiltinInfoF32(name) {
-  if (al_equal(name, "f32-vec-make")) {
+  if (al_equal(name, "f32-fma")) {
+    return [3n, "rt_b_f32_fma", "rt_clo_f32_fma"];
+  } else if (al_equal(name, "f32-vec-make")) {
     return [2n, "rt_b_f32_vec_make", "rt_clo_f32_vec_make"];
   } else if (al_equal(name, "f32-vec-from-list")) {
     return [1n, "rt_b_f32_vec_from_list", "rt_clo_f32_vec_from_list"];
@@ -1149,7 +1163,7 @@ function xaBuiltinInfoF32(name) {
   } else if (al_equal(name, "f32-vec-rng-select")) {
     return [10n, "rt_b_f32_vec_rng_select", "rt_clo_f32_vec_rng_select"];
   } else {
-    return null;
+    return xaWordBuiltinInfo(name);
   }
 }
 
@@ -1289,6 +1303,10 @@ function xaBuiltinInfoF(name) {
       case 51n:
       {
         return xaBuiltinInfoF32(name);
+      }
+      case 49n:
+      {
+        return xaWordBuiltinInfo(name);
       }
       case 117n:
       {
@@ -1675,7 +1693,7 @@ function xaBuiltinInfoS(name) {
         } else if (al_equal(name, "send")) {
           return [2n, "rt_b_send", "rt_clo_send"];
         } else {
-          return null;
+          return xaWordBuiltinInfo(name);
         }
       }
       default:
@@ -1780,6 +1798,8 @@ function xaBuiltinInfoI(name) {
     return [4n, "rt_b_i64_vec_ntt", "rt_clo_i64_vec_ntt"];
   } else if (al_equal(name, "i64-vec-pqmul")) {
     return [4n, "rt_b_i64_vec_pqmul", "rt_clo_i64_vec_pqmul"];
+  } else if (al_equal(name, "i64-vec-ecc")) {
+    return [4n, "rt_b_i64_vec_ecc", "rt_clo_i64_vec_ecc"];
   } else if (al_equal(name, "i64-popcnt")) {
     return [1n, "rt_b_i64_popcnt", "rt_clo_i64_popcnt"];
   } else if (al_equal(name, "i64-ctz")) {
@@ -1791,7 +1811,10 @@ function xaBuiltinInfoI(name) {
   }
 }
 
-/** Builtin table partition (`u8*`): unboxed byte-vector (`u8-vec`) constructors, indexing, find, and sum. */
+/**
+ * Builtin table partition (`u8*`): unboxed byte-vector (`u8-vec`) constructors, indexing, byte and 2D rectangle
+ * copies, find, sum, and the compact-code row scans.
+ */
 function xaBuiltinInfoU8(name) {
   if (al_equal(name, "u8-vec-make")) {
     return [2n, "rt_b_u8_vec_make", "rt_clo_u8_vec_make"];
@@ -1807,6 +1830,26 @@ function xaBuiltinInfoU8(name) {
     return [3n, "rt_b_u8_vec_set", "rt_clo_u8_vec_set"];
   } else if (al_equal(name, "u8-vec-copy-str")) {
     return [3n, "rt_b_u8_vec_copy_str", "rt_clo_u8_vec_copy_str"];
+  } else if (al_equal(name, "u8-vec-copy-str-2d")) {
+    return [5n, "rt_b_u8_vec_copy_str_2d", "rt_clo_u8_vec_copy_str_2d"];
+  } else if (al_equal(name, "u8-vec-blit-2d")) {
+    return [8n, "rt_b_u8_vec_blit_2d", "rt_clo_u8_vec_blit_2d"];
+  } else if (al_equal(name, "u8-vec-u16-at")) {
+    return [2n, "rt_b_u8_vec_u16_at", "rt_clo_u8_vec_u16_at"];
+  } else if (al_equal(name, "u8-vec-u32-at")) {
+    return [2n, "rt_b_u8_vec_u32_at", "rt_clo_u8_vec_u32_at"];
+  } else if (al_equal(name, "u8-vec-u56-at")) {
+    return [2n, "rt_b_u8_vec_u56_at", "rt_clo_u8_vec_u56_at"];
+  } else if (al_equal(name, "u8-vec-set-u16")) {
+    return [3n, "rt_b_u8_vec_set_u16", "rt_clo_u8_vec_set_u16"];
+  } else if (al_equal(name, "u8-vec-set-u32")) {
+    return [3n, "rt_b_u8_vec_set_u32", "rt_clo_u8_vec_set_u32"];
+  } else if (al_equal(name, "u8-vec-set-u56")) {
+    return [3n, "rt_b_u8_vec_set_u56", "rt_clo_u8_vec_set_u56"];
+  } else if (al_equal(name, "u8-vec-copy")) {
+    return [5n, "rt_b_u8_vec_copy", "rt_clo_u8_vec_copy"];
+  } else if (al_equal(name, "u8-vec-fill")) {
+    return [4n, "rt_b_u8_vec_fill", "rt_clo_u8_vec_fill"];
   } else if (al_equal(name, "u8-vec-find")) {
     return [3n, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"];
   } else if (al_equal(name, "u8-vec-sum")) {
@@ -2831,6 +2874,28 @@ function xaAllTparamsHasP(low, stbl, isstypes) {
   }
 }
 
+/**
+ * Tests whether a lowercase name is a struct, ADT or newtype the unit declares with no type parameters, so a bare
+ * mention of it in a type position is that declared type.
+ */
+function xaTparamShadowedP(low, stbl, isstypes) {
+  const td = xaLookupTdeclInfo(low, stbl, isstypes);
+  return (al_bool((!(td === null))) && al_equal(nth(1n, td), 0n));
+}
+
+/**
+ * `xa-all-tparams-has-p` for a type-name position: a generic declaration's header parameter is implicitly in scope
+ * outside its own header, but never over a declared nullary type of the same name (`(struct Foo ...)` next to
+ * `(struct (Box foo) ...)` keeps `Foo` meaning the struct); callers consult the enclosing header's own scope first.
+ */
+function xaAllTparamsTypeP(low, stbl, isstypes) {
+  return (
+    al_truthy(xaAllTparamsHasP(low, stbl, isstypes))
+      ? al_bool((xaTparamShadowedP(low, stbl, isstypes) === null))
+      : null
+  );
+}
+
 /** Pushes type arguments onto an explicit validation worklist tagged with `intarg` context. */
 function xaPushTargsTag(xs, tag, stk) {
   if ((xs === null)) {
@@ -2930,7 +2995,7 @@ function xaIsTypeExprLoop(stk, stbl, isstypes, tpset, allow_alltp, strict) {
         }
       } else if (((!(tpset === null)) && (!(xaSbHasP(s, tpset) === null)))) {
         return xaIsTypeExprLoop(rem, stbl, isstypes, tpset, allow_alltp, strict);
-      } else if ((al_truthy(allow_alltp) && al_truthy(xaAllTparamsHasP(s, stbl, isstypes)))) {
+      } else if ((al_truthy(allow_alltp) && al_truthy(xaAllTparamsTypeP(s, stbl, isstypes)))) {
         return xaIsTypeExprLoop(rem, stbl, isstypes, tpset, allow_alltp, strict);
       } else {
         const td = xaLookupTdeclInfo(s, stbl, isstypes);
@@ -3116,7 +3181,7 @@ function xaNormTypeValidateCore(stk, stbl, isstypes, tpset, allow_alltp, partial
           return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
         }
       } else if ((((!(tpset === null)) && (!(xaSbHasP(s, tpset) === null))) ||
-        (al_truthy(allow_alltp) && al_truthy(xaAllTparamsHasP(s, stbl, isstypes))))) {
+        (al_truthy(allow_alltp) && al_truthy(xaAllTparamsTypeP(s, stbl, isstypes))))) {
         return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
       } else {
         const td = xaLookupTdeclInfo(s, stbl, isstypes);
@@ -3440,6 +3505,23 @@ function xaNormOrTypeIn(ms, stbl, isstypes, tpset, allow_alltp) {
   return xaNormOrMembers(ms, stbl, isstypes, tpset, allow_alltp, cons(null, null));
 }
 
+/**
+ * Tests whether a raw type is a bare symbol naming one of the enclosing header's own type parameters, which a
+ * same-named newtype must not capture inside that header's scope.
+ */
+function xaNormOwnTparamP(typ, tpset) {
+  return (
+    symbolp(typ) &&
+    (
+      al_bool((!(typ === null))) &&
+      (
+        al_bool((!(tpset === null))) &&
+        al_bool((!(xaSbHasP(stringDowncase(al_str(typ)), tpset) === null)))
+      )
+    )
+  );
+}
+
 /** Normalizes a type annotation to internal representation (`0`=any, `1`=i64, or canonical string), erasing type vars. */
 function xaNormTypeIn(typ, stbl, isstypes, tpset, allow_alltp) {
   const resolved = (
@@ -3455,7 +3537,7 @@ function xaNormTypeIn(typ, stbl, isstypes, tpset, allow_alltp) {
     return xaNormTypeIn(nth(1n, typ), stbl, isstypes, tpset, allow_alltp);
   } else if ((al_truthy(xaNtNtuP(typ)) || al_truthy(xaNtNtbP(typ)))) {
     return xaNormTypeIn(nth(1n, typ), stbl, isstypes, tpset, allow_alltp);
-  } else if ((!(xaNtCodeOfRaw(typ, stbl) === null))) {
+  } else if (((!(xaNtCodeOfRaw(typ, stbl) === null)) && (xaNormOwnTparamP(typ, tpset) === null))) {
     return xaNtNormCode(typ, stbl);
   } else if (al_truthy(xaBorTypeP(typ))) {
     return xaNormTypeIn(xaBorErase(typ), stbl, isstypes, tpset, allow_alltp);
@@ -3482,7 +3564,7 @@ function xaNormTypeIn(typ, stbl, isstypes, tpset, allow_alltp) {
   } else if (symbolp(typ)) {
     const s = stringDowncase(al_str(typ));
     if ((((!(tpset === null)) && (!(xaSbHasP(s, tpset) === null))) ||
-      (al_truthy(allow_alltp) && al_truthy(xaAllTparamsHasP(s, stbl, isstypes))))) {
+      (al_truthy(allow_alltp) && al_truthy(xaAllTparamsTypeP(s, stbl, isstypes))))) {
       return 0n;
     } else if ((al_truthy(xaNumPrimNameP(s)) &&
       ((!(xaLookupTdeclInfo(s, stbl, isstypes) === null)) || al_truthy(xaTdeclAnyP(s, stbl))))) {
@@ -3891,19 +3973,19 @@ function xaTypBuiltinRetFix(hname, argc) {
     }
   } else if (al_equal(argc, 2n)) {
     if ((al_truthy(xaWordPure2P(hname)) ||
-      al_truthy(xaStrIn(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u32-be", "ffi-read-u8", "ffi-zeroize!")))) {
+      al_truthy(xaStrIn(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "bytes-find-html-special", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u32-be", "ffi-read-u8", "ffi-zeroize!")))) {
       return 1n;
     } else {
       return 0n;
     }
   } else if (al_equal(argc, 3n)) {
-    if (al_truthy(xaStrIn(hname, "string-find", "bytes-find-byte", "bytes-crc32c", "u8-vec-find", "ffi-write-bytes", "bytes-find-json-special", "bytes-skip-json-ws", "ffi-find-json-special", "ffi-skip-json-ws", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec"))) {
+    if (al_truthy(xaStrIn(hname, "string-find", "bytes-find-byte", "bytes-crc32c", "u8-vec-find", "ffi-write-bytes", "adler32-combine", "bytes-find-json-special", "bytes-skip-json-ws", "ffi-find-json-special", "ffi-skip-json-ws", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec"))) {
       return 1n;
     } else {
       return 0n;
     }
   } else if (al_equal(argc, 4n)) {
-    if (al_truthy(xaStrIn(hname, "bytes-find-byte-in", "sys-fd-write-bytes", "crc32c-u8-vec", "crc32c-str", "ffi-write-leb128", "ffi-write-zigzag", "ffi-write-i64-dec"))) {
+    if (al_truthy(xaStrIn(hname, "bytes-find-byte-in", "sys-fd-write-bytes", "crc32c-u8-vec", "crc32c-str", "crc32-ieee-u8-vec", "crc32-ieee-str", "adler32-update", "ffi-write-leb128", "ffi-write-zigzag", "ffi-write-i64-dec"))) {
       return 1n;
     } else {
       return 0n;
@@ -4020,7 +4102,7 @@ function xaTypBuiltinRet(hname, argc) {
         (al_equal(argc, 3n) &&
           al_truthy(xaStrIn(hname, "i64-vec-set", "fd-mmap-read-i64-vec", "bytes-to-i64-vec"))) ||
         (al_equal(argc, 4n) &&
-          al_truthy(xaStrIn(hname, "i32-vec-hist", "i64-vec-ntt", "i64-vec-pqmul"))))) {
+          al_truthy(xaStrIn(hname, "i32-vec-hist", "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc"))))) {
         return "i64-vec";
       } else if (((al_equal(argc, 1n) && al_equal(hname, "i32-vec-from-list")) ||
         (al_equal(argc, 2n) && al_truthy(xaStrIn(hname, "i32-vec-make", "i32-vec-add"))) ||
@@ -4034,8 +4116,12 @@ function xaTypBuiltinRet(hname, argc) {
       } else if (((al_equal(argc, 1n) && al_equal(hname, "u8-vec-from-list")) ||
         (al_equal(argc, 2n) &&
           al_truthy(xaStrIn(hname, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes"))) ||
-        (al_equal(argc, 3n) && al_truthy(xaStrIn(hname, "u8-vec-set", "fd-mmap-read-u8"))) ||
-        (al_equal(argc, 5n) && al_equal(hname, "i32-vec-mask-range")) ||
+        (al_equal(argc, 3n) &&
+          al_truthy(xaStrIn(hname, "u8-vec-set", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56", "fd-mmap-read-u8"))) ||
+        (al_equal(argc, 4n) && al_equal(hname, "u8-vec-fill")) ||
+        (al_equal(argc, 5n) &&
+          al_truthy(xaStrIn(hname, "i32-vec-mask-range", "u8-vec-copy-str-2d", "u8-vec-copy"))) ||
+        (al_equal(argc, 8n) && al_equal(hname, "u8-vec-blit-2d")) ||
         (al_equal(argc, 6n) && al_equal(hname, "f64-vec-mask-filter")))) {
         return "u8-vec";
       } else if ((al_equal(argc, 2n) && al_equal(hname, "ffi-read-cstr"))) {

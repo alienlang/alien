@@ -508,21 +508,25 @@
          (frac (mod rem1 p23))
          (mag
            (cond
-             ((= exp 255)
-              (if (= frac 0) (xaire-f64-inf) (xaire-f64-nan)))
+             ((= exp 255) (xaire-f64-inf))
              ((= exp 0)
               (if (= frac 0) (f64 0) (xaire-f64-ldexp (f64 frac) -149)))
              (t
               (xaire-f64-ldexp (f64 (+ p23 frac)) (- exp 150))))))
     (cond
-      ((xaire-f64-nan-p mag) mag)
+      ((= exp 255)
+       (xaire-bits-to-f64 (+ (* sign 9223372036854775808) 9218868437227405312 (* frac 536870912))))
       ((= sign 1) (f64* mag (f64 -1)))
       (t mag))))
 
 ;; Rounds an f64 to IEEE-754 binary32 bits using exact round-to-nearest-even across normal and subnormal ranges.
 (def xaire-f64-to-bits32 ((x f64)) -> i64
   (cond
-    ((xaire-f64-nan-p x) 2143289344)
+    ((xaire-f64-nan-p x)
+     (let* ((u (xaire-f64-to-bits x))
+            (sign (/ u 9223372036854775808))
+            (payload (/ (mod u 4503599627370496) 536870912)))
+       (+ (* sign 2147483648) 2139095040 (if (= payload 0) 4194304 payload))))
     ((f64= x (xaire-f64-inf)) 2139095040)
     ((f64= x (xaire-f64-ninf)) 4286578688)
     ((f64= x (f64 0)) (if (xaire-f64-neg-zero-p x) 2147483648 0))
@@ -553,6 +557,44 @@
                (if (>= exp32 255)
                  (+ sb32 2139095040)
                  (+ sb32 (+ (* exp32 8388608) (- q2 8388608))))))))))))
+
+;; Normalize the nonzero binary16 subnormal significand before rebiasing it to binary32.
+(def- xaire-f16-subnormal ((frac i64) (exp i64)) -> i64
+  (if (fx< frac 1024)
+    (xaire-f16-subnormal (fxshl frac 1) (fx- exp 1))
+    (fxor (fxshl exp 23) (fxshl (fxand frac 1023) 13))))
+
+;; Widen raw binary16 bits to binary32, preserving NaN sign/payload and setting the quiet bit.
+(def xaire-f16-widen-bits ((bits i64)) -> i64
+  (let* ((sign (fxshl (fxand bits 32768) 16))
+         (exp (fxand (fxshr bits 10) 31))
+         (frac (fxand bits 1023))
+         (mant (fxshl frac 13)))
+    (fxor sign
+      (cond
+        ((fx= exp 0) (if (fx= frac 0) 0 (xaire-f16-subnormal frac 113)))
+        ((fx= exp 31) (fxor 2139095040 (if (fx= frac 0) 0 (fxor mant 4194304))))
+        (t (fxor (fxshl (fx+ exp 112) 23) mant))))))
+
+;; Drop low significand bits without using the host floating-point rounding mode.
+(def- xaire-f16-rne ((mant i64) (shift i64)) -> i64
+  (let* ((q (fxshr mant shift)) (den (fxshl 1 shift))
+         (r (fxand mant (fx- den 1))) (half (fxshr den 1)))
+    (if (or (fx> r half) (and (fx= r half) (fx= (fxand q 1) 1))) (fx+ q 1) q)))
+
+;; Narrow raw binary32 to binary16 with one RNE step and a positive canonical NaN.
+(def xaire-f16-narrow-bits ((bits i64)) -> i64
+  (let* ((sign (fxand (fxshr bits 16) 32768))
+         (exp (fxand (fxshr bits 23) 255))
+         (frac (fxand bits 8388607)))
+    (if (and (fx= exp 255) (not (fx= frac 0)))
+      32256
+      (fxor sign
+        (cond
+          ((fx>= exp 143) 31744)
+          ((fx>= exp 113) (fx+ (fxshl (fx- exp 112) 10) (xaire-f16-rne frac 13)))
+          ((fx>= exp 102) (xaire-f16-rne (fxor frac 8388608) (fx- 126 exp)))
+          (t 0))))))
 
 ;; Rounds an f64 value to single-precision binary32 semantics via binary32 bit round-trip.
 (def xaire-round-f32 ((x f64)) -> f64
@@ -671,20 +713,23 @@
       ((= exp 0) (list sign frac -1074))
       (t (list sign (+ p52 frac) (- exp 1075))))))
 
+;; Use the portable FMA NaN rather than relying on the host's invalid-operation sign and payload.
+(def- xaire-fma-nan () -> f64 (xaire-bits-to-f64 9221120237041090560))
+
 ;; Computes single-rounding IEEE-754 fused multiply-add (a*b + c) for f64/f32 using exact BigInt arithmetic and sticky bits.
 (def xaire-fma-core ((a f64) (b f64) (c f64) (is-f32 bool)) -> f64
   (cond
     ((or (xaire-f64-nan-p a) (xaire-f64-nan-p b) (xaire-f64-nan-p c))
-     (xaire-f64-nan))
+     (xaire-fma-nan))
     ((or (f64= a (xaire-f64-inf)) (f64= a (xaire-f64-ninf))
          (f64= b (xaire-f64-inf)) (f64= b (xaire-f64-ninf)))
      (if (or (f64= a (f64 0)) (f64= b (f64 0)))
-       (xaire-f64-nan)
+       (xaire-fma-nan)
        (let* ((p (f64* a b))
               (pneg (f64< p (f64 0))))
          (cond
-           ((and (f64= c (xaire-f64-inf)) pneg) (xaire-f64-nan))
-           ((and (f64= c (xaire-f64-ninf)) (not pneg)) (xaire-f64-nan))
+           ((and (f64= c (xaire-f64-inf)) pneg) (xaire-fma-nan))
+           ((and (f64= c (xaire-f64-ninf)) (not pneg)) (xaire-fma-nan))
            (t p)))))
     ((or (f64= c (xaire-f64-inf)) (f64= c (xaire-f64-ninf))) c)
     (t
@@ -2053,7 +2098,7 @@
       ((null dv) (values t 0))
       (t (values t nil)))))
 
-;; Dynamically verifies a single AIR §4.2 fact (fix, nonzero, kind, tag, range, len-of) under --check-facts.
+;; Dynamically verifies a single AIR §4.2 fact (fix, nonzero, kind, tag, range, len-of, len-lin, shape) under --check-facts.
 (def xaire-check-fact ((v any) (fact any) (env xaae-env-map) (dead-gens xaae-gen-set) (mem xaae-mem-map) (ctx str))
   (bind (ok0 dv) (xaire-deref v dead-gens)
     (cond
@@ -2117,8 +2162,43 @@
                      (values t nil))
                     (t
                      (values nil (list 'fact-fail (cat ctx ": expected (len-of " (cat tname (cat ")=" (cat (str tlen) (cat ", got " (xaire-format-val v))))))))))))))
+           ((equal hd "len-lin") (xaire-check-len-lin v fact env dead-gens mem ctx))
+           ((equal hd "shape") (xaire-check-shape dv (str (nth 1 fact)) ctx))
            (t (values t nil)))))
       (t (values t nil)))))
+
+;; Exact `K + sum C*len(P)` of the `(C P)` peer terms `ts` of a `len-lin` fact in `env`, or `(values nil err)`.
+(def xaire-len-lin-rhs ((ts any) (acc any) (env xaae-env-map) (dead-gens xaae-gen-set) (mem xaae-mem-map) (ctx str))
+  (if (null ts)
+    (values t acc)
+    (let ((pn (str (nth 1 (car ts)))))
+      (if (not (has env pn))
+        (values nil (list 'fact-fail (cat ctx ": len-lin peer not in scope: " pn)))
+        (bind (ok l) (xaire-val-len (get env pn) dead-gens mem)
+          (cond
+            ((null ok) (values nil l))
+            ((not (numberp l)) (values nil (list 'fact-fail (cat ctx ": len-lin peer " (cat pn " has no length")))))
+            (t (xaire-len-lin-rhs (cdr ts) (+ acc (* (nth 0 (car ts)) l)) env dead-gens mem ctx))))))))
+
+;; Dynamically verifies a W13-C `(len-lin K (C P) ...)` claim under --check-facts with exact arithmetic.
+(def xaire-check-len-lin ((v any) (fact any) (env xaae-env-map) (dead-gens xaae-gen-set) (mem xaae-mem-map) (ctx str))
+  (bind (ok l) (xaire-val-len v dead-gens mem)
+    (if (null ok)
+      (values nil l)
+      (bind (okr rhs) (xaire-len-lin-rhs (cdr (cdr fact)) (nth 1 fact) env dead-gens mem ctx)
+        (cond
+          ((null okr) (values nil rhs))
+          ((and (numberp l) (= l rhs)) (values t nil))
+          (t (values nil (list 'fact-fail (cat ctx ": expected len-lin length " (cat (str rhs) (cat ", got " (str l))))))))))))
+
+;; Dynamically verifies a W13-C `(shape NAME)` claim: the value is a struct whose name (or slot-0 symbol) is `NAME`.
+(def xaire-check-shape ((dv any) (nm str) (ctx str))
+  (let ((ok (cond
+              ((xaire-tag-head-p dv 'xaire-struct) (equal (str (nth 1 dv)) nm))
+              ((and (vecp dv) (fx> (vec-len dv) 0))
+               (let ((s0 (str (vec-ref dv 0)))) (or (equal s0 nm) (equal s0 (cat "__struct_" nm)))))
+              (t nil))))
+    (if ok (values t nil) (values nil (list 'fact-fail (cat ctx ": expected (shape " (cat nm (cat "), got " (xaire-format-val dv)))))))))
 
 ;; Checks a list of AIR facts against a value, halting on the first fact-fail or dead-arena trap.
 (def xaire-check-facts-list ((v any) (facts xaae-any-list) (env xaae-env-map) (dead-gens xaae-gen-set) (mem xaae-mem-map) (ctx str))

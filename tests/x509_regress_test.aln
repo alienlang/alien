@@ -14,7 +14,6 @@
 (import x509_ext :as xext)
 (import x509_verify :as xverify)
 (import x509 :as x509)
-(import ssh_key :as ssh)
 
 ;; Record a failed check message onto fails when ok is false.
 (def- chk ((ok bool) (msg str) (fails (list str))) -> (list str)
@@ -82,11 +81,7 @@
          (ms-parse (ms-since t0))
          (t1 (sys-time-ns))
          (direct (xc/rsa-verify-pkcs1v15 n (xc/bytes->uint huge-e) 'sha256 "msg" (cat (bytes-byte 1) (rep-byte 0 2047)) 1024))
-         (ms-direct (ms-since t1))
-         (blob (cat (wire "ssh-rsa") (wire huge-e) (wire (cat (bytes-byte 0) nb))))
-         (t2 (sys-time-ns))
-         (ssh-huge (ssh/ssh-parse-public-key-blob blob))
-         (ms-ssh (ms-since t2)))
+         (ms-direct (ms-since t1)))
     (->> fails
       (chk (xc/rsa-public-exponent-ok? 3) "h1: e = 3 accepted")
       (chk (xc/rsa-public-exponent-ok? 65537) "h1: e = 65537 accepted")
@@ -103,9 +98,7 @@
       (chk (match big-n ((r/Err _) t) ((r/Ok _) nil)) "h1: SPKI with modulus above 16384 bits rejected")
       (chk (f64< ms-parse (f64* slack 5.0)) (cat "h1: hostile SPKI rejection took " (str ms-parse) " ms"))
       (chk (match direct ((r/Err _) t) ((r/Ok _) nil)) "h1: rsa-verify-pkcs1v15 rejects huge e")
-      (chk (f64< ms-direct (f64* slack 5.0)) (cat "h1: rsa-check-key rejection took " (str ms-direct) " ms"))
-      (chk (match ssh-huge ((r/Err _) t) ((r/Ok _) nil)) "h1: ssh-rsa blob with huge e rejected")
-      (chk (f64< ms-ssh (f64* slack 5.0)) (cat "h1: ssh-rsa rejection took " (str ms-ssh) " ms")))))
+      (chk (f64< ms-direct (f64* slack 5.0)) (cat "h1: rsa-check-key rejection took " (str ms-direct) " ms")))))
 
 ;; Build an Ed25519 X509PrivateKey from a 32-byte seed.
 (def- mk-ed-key ((seed str)) -> x509/X509PrivateKey
@@ -222,12 +215,14 @@
       (chk (err-has? excl "unsupported subtree") "h2: excluded directoryName NameConstraints fails closed")
       (chk (match plain ((r/Ok v) v) ((r/Err _) nil)) "h2: supported DNS NameConstraints still verify"))))
 
-;; M3: rfc822 constraints bind to the domain after the LAST '@' ("a@b"@evil.com is in evil.com).
+;; M3: rfc822 constraints bind to the domain after the LAST '@', and quoted/escaped local parts fail closed.
 (def- test-m3-email-last-at ((fails (list str))) -> (list str)
   (let ((quoted (nc-retag-chain nil "evil.com" 129 nil (list "\"a@b\"@evil.com") "user"))
+        (multi-at (nc-retag-chain nil "evil.com" 129 nil (list "a@b@evil.com") "user"))
         (good (nc-retag-chain nil "evil.com" 129 nil (list "ops@good.example") "user")))
     (->> fails
-      (chk (err-has? quoted "excluded") "m3: quoted local part \"a@b\"@evil.com excluded by evil.com")
+      (chk (err-has? quoted "quoted or escaped") "m3: quoted local part \"a@b\"@evil.com fails closed")
+      (chk (err-has? multi-at "excluded") "m3: multi-@ local part a@b@evil.com excluded by evil.com")
       (chk (match good ((r/Ok v) v) ((r/Err _) nil)) "m3: unrelated mailbox still accepted"))))
 
 ;; M4: a single-label CN usable by the hostname CN fallback is subject to DNS NameConstraints.

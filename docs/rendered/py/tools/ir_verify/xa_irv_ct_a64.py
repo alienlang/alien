@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 74 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 75 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -227,7 +227,7 @@ def xca_wrap64(u):
 # Carry the pointer provenance of source a onto a partial rewrite r (movk, sbfm): a stack pointer whose offset is
 # lost becomes unattributed, and the exact offset positions are dropped (a TCB pointer then fails closed).
 def xca_keep_rs(r, a):
-    rs = (xct_rs(a) if (xct_so(a) is None) else xct_rs_add_unk(xct_rs(a)))
+    rs = xct_mem_rs(a)
     if (rs is None):
         return r
     else:
@@ -244,14 +244,15 @@ def xca_step_movw(c: XaiCfgMap, st, ins, idx: int):
     r = (xca_wide_av(u, (imm if al_num_eq(hw, 0) else 0)) if al_eq(op, sym("movz")) else (xca_wide_av((-1 - u), ((imm ^ 65535) if al_num_eq(hw, 0) else 65535)) if al_eq(op, sym("movn")) else (xca_keep_rs(xct_const(imm), old) if (al_num_eq(hw, 0) and al_truthy(xct_hz(old))) else (xca_keep_rs(xct_mk(xct_s(old), (imm ^ 65535), imm, None, None, None, None), old) if al_num_eq(hw, 0) else (xca_keep_rs(xca_wide_av((xct_ko(old) + u), xct_ko(old)), old) if al_truthy(xct_known_p(old)) else (xca_keep_rs(xca_movk_top(old, imm), old) if al_num_eq(hw, 3) else xca_keep_rs(xct_mk(xct_s(old), xct_kz(old), xct_ko(old), None, None, None, None), old)))))))
     return (c, xca_wz(st, d, r, xcb_fresh(idx)), 0, None)
 
-# Apply a constant shift kind ("lsl" / "lsr" / "asr") by k to av; a known small constant stays an exact constant.
+# Apply a constant shift kind ("lsl" / "lsr" / "asr") by k to av; a known small constant stays an exact constant. A
+# shifted stack address loses its offset, so its region set becomes unattributed (xct-mem-rs).
 def xca_shift_av(av, kind: str, k: int):
     if al_num_eq(k, 0):
         return av
     elif (al_truthy(xct_known_p(av)) and al_equal(kind, "lsl") and (al_wrap((k + 16)) < 60)):
-        return xct_with_rs(xct_const(al_wrap((xct_ko(av) << (k & 63)))), xct_rs(av), None)
+        return xct_with_rs(xct_const(al_wrap((xct_ko(av) << (k & 63)))), xct_mem_rs(av), None)
     elif (al_truthy(xct_known_p(av)) and (not al_equal(kind, "lsl"))):
-        return xct_with_rs(xct_const((xct_ko(av) >> (k & 63))), xct_rs(av), None)
+        return xct_with_rs(xct_const((xct_ko(av) >> (k & 63))), xct_mem_rs(av), None)
     elif al_equal(kind, "lsl"):
         return xct_shl_k(av, k)
     elif al_equal(kind, "lsr"):
@@ -343,7 +344,7 @@ def xca_step_alu(c: XaiCfgMap, st, ins, idx: int):
         else xca_wz(st, d, r, xcb_fresh(idx))
     )
     if al_eq(op, sym("subs-r")):
-        va0 = (None if al_num_eq(n, 31) else xcb_vn(st1, n))
+        va0 = (None if (al_num_eq(n, 31) or al_num_eq(d, n)) else xcb_vn(st, n))
         need_vn = (
             al_bool((not al_num_eq(n, 31))) and
             (al_bool((not al_num_eq(d, n))) and al_bool((va0 is None)))
@@ -385,7 +386,7 @@ def xca_step_addi(c: XaiCfgMap, st, ins, idx: int):
     )))
     if al_truthy(fl):
         rn = nth(2, ins)
-        va0 = xcb_vn(st1, rn)
+        va0 = (None if (al_num_eq(rn, 31) or al_num_eq(d, rn)) else xcb_vn(st, rn))
         need_vn = (
             (
                 al_bool((not al_num_eq(rn, 31))) and
@@ -449,9 +450,10 @@ def xca_step_bfm(c: XaiCfgMap, st, ins, idx: int):
         else st1
     ), 0, None)
 
-# Keep the low w bits of a (ubfx / uxtb / uxth / uxtw): non-negative, and a fixnum when w <= 60.
+# Keep the low w bits of a (ubfx / uxtb / uxth / uxtw): non-negative, and a fixnum when w <= 60; a stack address
+# loses its offset (xct-mem-rs).
 def xca_ubfx(a, w: int):
-    r = (xct_and(a, xct_const(al_wrap((al_wrap((1 << (w & 63))) - 1)))) if (w <= 16) else xct_mk(xct_s(a), xct_kz(a), xct_ko(a), None, al_bool((w <= 60)), xct_rs(a), None))
+    r = (xct_and(a, xct_const(al_wrap((al_wrap((1 << (w & 63))) - 1)))) if (w <= 16) else xct_mk(xct_s(a), xct_kz(a), xct_ko(a), None, al_bool((w <= 60)), xct_mem_rs(a), None))
     return xct_with_nn(r)
 
 # Signed bitfield extract: sxtb/sxth/sxtw (immr = 0) keep the low imms+1 known bits; the result of a field no wider
@@ -493,7 +495,7 @@ def xca_step_mul(c: XaiCfgMap, st, ins, idx: int):
     a = xca_rz(st, rn)
     b = xca_rz(st, rm)
     acc = (xca_rz(st, nth(4, ins)) if (al_eq(op, sym("madd")) or al_eq(op, sym("msub"))) else None)
-    div = (al_eq(op, sym("sdiv")) or al_eq(op, sym("udiv")))
+    div = (al_eq(op, sym("sdiv")) or (al_eq(op, sym("udiv")) or al_eq(op, sym("udiv32"))))
     vsh = (
         al_eq(op, sym("lslv")) or
         (
@@ -507,7 +509,9 @@ def xca_step_mul(c: XaiCfgMap, st, ins, idx: int):
         if (al_eq(op, sym("mul")) or al_eq(op, sym("smulh")))
         else None
     )
-    r = ((xct_shl_k(a, 3) if (al_truthy(xct_known_p(b)) and al_num_eq(xct_ko(b), 8)) else (xct_shl_k(b, 3) if (al_truthy(xct_known_p(a)) and al_num_eq(xct_ko(a), 8)) else xct_mul(a, b))) if al_eq(op, sym("mul")) else (xct_addsub(acc, xct_mul(a, b), None) if al_eq(op, sym("madd")) else (xct_addsub(acc, xct_mul(a, b), True) if al_eq(op, sym("msub")) else (xca_vshift_k(op, a, (xct_ko(b) & (31 if al_eq(op, sym("rorv32")) else 63))) if (al_truthy(vsh) and al_truthy(xct_known_p(b))) else (xct_zext(xct_data([a, b]), 32) if (al_eq(op, sym("rorv32")) or al_truthy(xav_str_starts_with_p(str(op), "crc32c"))) else xct_data([a, b]))))))
+    r = ((xct_shl_k(a, 3) if (al_truthy(xct_known_p(b)) and al_num_eq(xct_ko(b), 8)) else (xct_shl_k(b, 3) if (al_truthy(xct_known_p(a)) and al_num_eq(xct_ko(a), 8)) else xct_mul(a, b))) if al_eq(op, sym("mul")) else (xct_addsub(acc, xct_mul(a, b), None) if al_eq(op, sym("madd")) else (xct_addsub(acc, xct_mul(a, b), True) if al_eq(op, sym("msub")) else (xca_vshift_k(op, a, (xct_ko(b) & (31 if al_eq(op, sym("rorv32")) else 63))) if (al_truthy(vsh) and al_truthy(xct_known_p(b))) else (xct_zext(xct_data([a, b]), 32) if (al_eq(op, sym("udiv32")) or
+        al_eq(op, sym("rorv32")) or
+        al_truthy(xav_str_starts_with_p(str(op), "crc32c"))) else xct_data([a, b]))))))
     nvn = xcb_fresh(idx)
     st1 = xca_wz(st, d, r, nvn)
     st2 = (
@@ -542,8 +546,8 @@ def xca_step_mov(c: XaiCfgMap, st, ins, idx: int):
     if al_num_eq(d, 31):
         return (c, xcb_set(st, 31, xcb_reg(st, s)), 0, None)
     elif (al_num_eq(s, 27) and al_truthy(xct_hp_reg_p(xcb_reg(st, 27)))):
-        c2, av = xct_hp_copy(c, idx)
-        return (c2, xcb_set_vn(st, d, av, xcb_fresh(idx)), 0, None)
+        c2, st2 = xcb_hp_copy(c, st, d, 27, idx)
+        return (c2, st2, 0, None)
     else:
         return (c, xcb_set_vn(st, d, xcb_reg(st, s), xcb_vn(st, s)), 0, None)
 
@@ -723,15 +727,15 @@ def xca_st_val(st, rt: int, vec_p: bool):
 def xca_ld(c: XaiCfgMap, st, idx: int, dst: int, b: int, ix: int, disp: int, w: int, signed_p: bool, vn: str):
     tco = (xca_tc_off(xcb_reg(st, b), disp) if (ix < 0) else None)
     if (not (tco is None)):
-        c1, v0 = xcb_tc_path_load(c, st, tco, xcb_where(c, idx))
-        v = xca_tc_region_join(c1, v0)
+        c1, v = xcb_tc_load_w(c, st, tco, w, signed_p, xcb_where(c, idx))
         return (xcb_addr_check(c1, st, b, ix, idx), (st if al_num_eq(dst, 31) else xcb_set_vn(st, dst, v, vn)), 0, None)
     else:
         c2, av = xcb_load(c, st, b, ix, disp, w, signed_p, idx)
         return (c2, (st if al_num_eq(dst, 31) else xcb_set_vn(st, dst, av, vn)), 0, None)
 
-# An exact TCB slot value joined with the taint of the "tcb" region (and sticky "unkst" for unattributed secret
-# stores), so the "gs" map and region store never disagree or launder an unattributed secret store through TCB.
+# An exact TCB slot value joined with the taint the "tcb" region record collected from stores through TCB pointers
+# (read raw here: xct-rg-get reads the region as fully secret) and with sticky "unkst" for unattributed secret
+# stores, so the "gs" map and region store never disagree or launder an unattributed secret store through TCB.
 def xca_tc_region_join(c: XaiCfgMap, v):
     r = c.get("store").get("tcb")
     if (al_truthy(c.get("unkst")) or
@@ -745,36 +749,20 @@ def xca_tc_p(b) -> bool:
     rs = xct_rs(b)
     return (al_bool((not (rs is None))) and al_bool(("tcb" in rs)))
 
-# Store w bytes of v to [b + ix + disp]. A secret store through any pointer that may reach the thread control
-# block is a sink (exact, indexed via either base or index reg, computed or joined) unless it is an exact 8-byte write
-# of a GC-scanned value slot of a tagged fixnum (xct-tc-fix-slot-p) or of a public pointer (whose region taint the
-# slot carries back to its reader, as a GC frame slot would); exact offsets update "gs" and the path-tracked slots.
+# Store w bytes of v to [b + ix + disp]. Any store through a pointer that may reach the thread control block
+# (exact, indexed via either base or index reg, computed or joined) passes the TCB sink check (xcb-tc-store-check: a
+# secret value is a sink unless it is an exact 8-byte write of a tagged fixnum or of a public pointer into a GC-scanned
+# value slot, whose region taint the slot carries back to its reader as a GC frame slot would; a stack address only
+# as the multi-value marker; never over the self-pointer word); exact offsets update "gs" and the path-tracked slots,
+# and any other offset may land anywhere, so xcb-store treats it as an unattributed store.
 def xca_st(c: XaiCfgMap, st, idx: int, b: int, ix: int, disp: int, w: int, v):
     base = xcb_reg(st, b)
     tco = (xca_tc_off(base, disp) if (ix < 0) else None)
     tc_p = al_or(xca_tc_p(base), lambda: (xca_tc_p(xcb_reg(st, ix)) if (ix >= 0) else None))
-    fix_ok = (
-        (
-            al_or(
-                xct_tc_fix_slot_p(tco, v),
-                lambda: (al_bool((not al_truthy(xct_s(v)))) if al_truthy(xct_tc_val_slot_p(tco)) else None)
-            )
-            if al_num_eq(w, 8)
-            else None
-        )
-        if (not (tco is None))
-        else None
-    )
-    c1 = (
-        xct_viol(c, (xcb_where(c, idx) + ": secret store into the thread control block"))
-        if (al_truthy(tc_p) and
-            (al_truthy(xct_s(v)) or al_truthy(xct_store_taint(c, v))) and
-            (not al_truthy(fix_ok)))
-        else c
-    )
+    c1 = (xcb_tc_store_check(c, tco, w, v, xcb_where(c, idx)) if al_truthy(tc_p) else c)
     if (not (tco is None)):
         c2 = xcb_addr_check(c1, st, b, ix, idx)
-        return (map_put(c2, "gs", map_put(c2.get("gs"), tco, xct_join(c2.get("gs").get(tco), v))), (xcb_tc_path_store(st, tco, v) if al_num_eq(w, 8) else xcb_drop_tc(st)), 0, None)
+        return (xcb_tc_gs_store(c2, tco, w, v), xcb_tc_store_path(st, tco, w, v), 0, None)
     else:
         c2, st2 = xcb_store(c1, st, b, ix, disp, w, v, idx)
         return (c2, (xcb_drop_tc(st2) if al_truthy(tc_p) else st2), 0, None)
@@ -849,13 +837,13 @@ def xca_step_adr(c: XaiCfgMap, st, ins, idx: int):
 # Floating-point scalar/vector mnemonics (variable latency on subnormals and division: a sink on secrets).
 def xca_float_op_p(op) -> bool:
     __xar_case_k = op
-    if al_equal(__xar_case_k, sym("fadd-d")) or al_equal(__xar_case_k, sym("fsub-d")) or al_equal(__xar_case_k, sym("fmul-d")) or al_equal(__xar_case_k, sym("fdiv-d")) or al_equal(__xar_case_k, sym("fsqrt-d")) or al_equal(__xar_case_k, sym("fmadd-d")) or al_equal(__xar_case_k, sym("fmsub-d")) or al_equal(__xar_case_k, sym("fcmp-d")) or al_equal(__xar_case_k, sym("scvtf-dx")) or al_equal(__xar_case_k, sym("fcvtzs-xd")) or al_equal(__xar_case_k, sym("fadd-s")) or al_equal(__xar_case_k, sym("fsub-s")) or al_equal(__xar_case_k, sym("fmul-s")) or al_equal(__xar_case_k, sym("fdiv-s")) or al_equal(__xar_case_k, sym("fsqrt-s")) or al_equal(__xar_case_k, sym("fmadd-s")) or al_equal(__xar_case_k, sym("fmsub-s")) or al_equal(__xar_case_k, sym("fcmp-s")) or al_equal(__xar_case_k, sym("fcvt-ds")) or al_equal(__xar_case_k, sym("fcvt-sd")) or al_equal(__xar_case_k, sym("v-fadd")) or al_equal(__xar_case_k, sym("v-fsub")) or al_equal(__xar_case_k, sym("v-fmul")) or al_equal(__xar_case_k, sym("v-fdiv")) or al_equal(__xar_case_k, sym("v-fsqrt")) or al_equal(__xar_case_k, sym("v-fmla")) or al_equal(__xar_case_k, sym("v-fcmeq")) or al_equal(__xar_case_k, sym("v-fcmgt")) or al_equal(__xar_case_k, sym("v-fcvtl")) or al_equal(__xar_case_k, sym("v-fcvtl2")) or al_equal(__xar_case_k, sym("v-faddp-d")):
+    if al_equal(__xar_case_k, sym("fadd-d")) or al_equal(__xar_case_k, sym("fsub-d")) or al_equal(__xar_case_k, sym("fmul-d")) or al_equal(__xar_case_k, sym("fdiv-d")) or al_equal(__xar_case_k, sym("fsqrt-d")) or al_equal(__xar_case_k, sym("fmadd-d")) or al_equal(__xar_case_k, sym("fmsub-d")) or al_equal(__xar_case_k, sym("fcmp-d")) or al_equal(__xar_case_k, sym("scvtf-dx")) or al_equal(__xar_case_k, sym("fcvtzs-xd")) or al_equal(__xar_case_k, sym("fadd-s")) or al_equal(__xar_case_k, sym("fsub-s")) or al_equal(__xar_case_k, sym("fmul-s")) or al_equal(__xar_case_k, sym("fdiv-s")) or al_equal(__xar_case_k, sym("fsqrt-s")) or al_equal(__xar_case_k, sym("fmadd-s")) or al_equal(__xar_case_k, sym("fmsub-s")) or al_equal(__xar_case_k, sym("fcmp-s")) or al_equal(__xar_case_k, sym("fcvt-ds")) or al_equal(__xar_case_k, sym("fcvt-sd")) or al_equal(__xar_case_k, sym("fcvt-sh")) or al_equal(__xar_case_k, sym("fcvt-hs")) or al_equal(__xar_case_k, sym("v-fadd")) or al_equal(__xar_case_k, sym("v-fsub")) or al_equal(__xar_case_k, sym("v-fmul")) or al_equal(__xar_case_k, sym("v-fdiv")) or al_equal(__xar_case_k, sym("v-fsqrt")) or al_equal(__xar_case_k, sym("v-fmla")) or al_equal(__xar_case_k, sym("v-fmls")) or al_equal(__xar_case_k, sym("v-fcmeq")) or al_equal(__xar_case_k, sym("v-fcmgt")) or al_equal(__xar_case_k, sym("v-fcvtl")) or al_equal(__xar_case_k, sym("v-fcvtl2")) or al_equal(__xar_case_k, sym("v-fcvtl-h")) or al_equal(__xar_case_k, sym("v-fcvtl2-h")) or al_equal(__xar_case_k, sym("v-fcvtn-h")) or al_equal(__xar_case_k, sym("v-fcvtn2-h")) or al_equal(__xar_case_k, sym("v-faddp-d")):
         return True
     else:
         return None
 
-# Source register keys read by an FP/SIMD instruction (destination included when it accumulates). v-eor has a
-# 5-operand (arr vd vn vm) and a 4-operand 16B (vd vn vm) form; either reads exactly vn and vm.
+# Source register keys read by an FP/SIMD instruction (destination included when it accumulates or `v-fcvtn2-h`
+# inserts into it). v-eor has 5-operand (arr vd vn vm) and 4-operand 16B forms; either reads exactly vn and vm.
 def xca_simd_srcs(ins: list[Any]) -> list[Any]:
     op = head(ins)
     __xar_case_k = op
@@ -866,7 +854,7 @@ def xca_simd_srcs(ins: list[Any]) -> list[Any]:
             return [xca_v(nth(3, ins)), xca_v(nth(4, ins))]
     elif al_equal(__xar_case_k, sym("v-add")) or al_equal(__xar_case_k, sym("v-sub")) or al_equal(__xar_case_k, sym("v-mul")) or al_equal(__xar_case_k, sym("v-smin")) or al_equal(__xar_case_k, sym("v-smax")) or al_equal(__xar_case_k, sym("v-cmeq")) or al_equal(__xar_case_k, sym("v-cmgt")) or al_equal(__xar_case_k, sym("v-orr")) or al_equal(__xar_case_k, sym("v-and")) or al_equal(__xar_case_k, sym("v-fadd")) or al_equal(__xar_case_k, sym("v-fsub")) or al_equal(__xar_case_k, sym("v-fmul")) or al_equal(__xar_case_k, sym("v-fdiv")) or al_equal(__xar_case_k, sym("v-fcmeq")) or al_equal(__xar_case_k, sym("v-fcmgt")):
         return [xca_v(nth(3, ins)), xca_v(nth(4, ins))]
-    elif al_equal(__xar_case_k, sym("v-mla")) or al_equal(__xar_case_k, sym("v-fmla")) or al_equal(__xar_case_k, sym("v-bsl")):
+    elif al_equal(__xar_case_k, sym("v-mla")) or al_equal(__xar_case_k, sym("v-fmla")) or al_equal(__xar_case_k, sym("v-fmls")) or al_equal(__xar_case_k, sym("v-bsl")):
         return [xca_v(nth(2, ins)), xca_v(nth(3, ins)), xca_v(nth(4, ins))]
     elif al_equal(__xar_case_k, sym("v-ushr")) or al_equal(__xar_case_k, sym("v-addv")) or al_equal(__xar_case_k, sym("v-sminv")) or al_equal(__xar_case_k, sym("v-smaxv")) or al_equal(__xar_case_k, sym("v-dup-elt")) or al_equal(__xar_case_k, sym("v-fsqrt")):
         return [xca_v(nth(3, ins))]
@@ -874,9 +862,9 @@ def xca_simd_srcs(ins: list[Any]) -> list[Any]:
         return [xca_v(nth(2, ins)), xca_v(nth(3, ins))]
     elif al_equal(__xar_case_k, sym("v-dup-gpr")):
         return [nth(3, ins)]
-    elif al_equal(__xar_case_k, sym("v-sha256h")) or al_equal(__xar_case_k, sym("v-sha256h2")) or al_equal(__xar_case_k, sym("v-sha256su1")):
+    elif al_equal(__xar_case_k, sym("v-sha1c")) or al_equal(__xar_case_k, sym("v-sha1p")) or al_equal(__xar_case_k, sym("v-sha1m")) or al_equal(__xar_case_k, sym("v-sha1su0")) or al_equal(__xar_case_k, sym("v-sha256h")) or al_equal(__xar_case_k, sym("v-sha256h2")) or al_equal(__xar_case_k, sym("v-sha256su1")):
         return [xca_v(nth(1, ins)), xca_v(nth(2, ins)), xca_v(nth(3, ins))]
-    elif al_equal(__xar_case_k, sym("v-sha256su0")):
+    elif al_equal(__xar_case_k, sym("v-sha1su1")) or al_equal(__xar_case_k, sym("v-sha256su0")) or al_equal(__xar_case_k, sym("v-fcvtn2-h")):
         return [xca_v(nth(1, ins)), xca_v(nth(2, ins))]
     elif al_equal(__xar_case_k, sym("fadd-d")) or al_equal(__xar_case_k, sym("fsub-d")) or al_equal(__xar_case_k, sym("fmul-d")) or al_equal(__xar_case_k, sym("fdiv-d")) or al_equal(__xar_case_k, sym("fadd-s")) or al_equal(__xar_case_k, sym("fsub-s")) or al_equal(__xar_case_k, sym("fmul-s")) or al_equal(__xar_case_k, sym("fdiv-s")):
         return [xca_v(nth(2, ins)), xca_v(nth(3, ins))]
@@ -901,7 +889,7 @@ def xca_simd_dst(ins: list[Any]) -> int:
         return -1
     elif al_equal(__xar_case_k, sym("fmov-xd")) or al_equal(__xar_case_k, sym("fmov-xs")) or al_equal(__xar_case_k, sym("fcvtzs-xd")) or al_equal(__xar_case_k, sym("v-umov-b")) or al_equal(__xar_case_k, sym("v-umov-h")) or al_equal(__xar_case_k, sym("v-umov-s")) or al_equal(__xar_case_k, sym("v-umov-d")) or al_equal(__xar_case_k, sym("v-smov-b")) or al_equal(__xar_case_k, sym("v-smov-h")) or al_equal(__xar_case_k, sym("v-smov-s")):
         return nth(1, ins)
-    elif al_equal(__xar_case_k, sym("v-add")) or al_equal(__xar_case_k, sym("v-sub")) or al_equal(__xar_case_k, sym("v-mul")) or al_equal(__xar_case_k, sym("v-mla")) or al_equal(__xar_case_k, sym("v-smin")) or al_equal(__xar_case_k, sym("v-smax")) or al_equal(__xar_case_k, sym("v-cmeq")) or al_equal(__xar_case_k, sym("v-cmgt")) or al_equal(__xar_case_k, sym("v-orr")) or al_equal(__xar_case_k, sym("v-and")) or al_equal(__xar_case_k, sym("v-bsl")) or al_equal(__xar_case_k, sym("v-fadd")) or al_equal(__xar_case_k, sym("v-fsub")) or al_equal(__xar_case_k, sym("v-fmul")) or al_equal(__xar_case_k, sym("v-fmla")) or al_equal(__xar_case_k, sym("v-fcmeq")) or al_equal(__xar_case_k, sym("v-fcmgt")) or al_equal(__xar_case_k, sym("v-ushr")) or al_equal(__xar_case_k, sym("v-usra")) or al_equal(__xar_case_k, sym("v-addv")) or al_equal(__xar_case_k, sym("v-sminv")) or al_equal(__xar_case_k, sym("v-smaxv")) or al_equal(__xar_case_k, sym("v-dup-gpr")) or al_equal(__xar_case_k, sym("v-dup-elt")) or al_equal(__xar_case_k, sym("v-fdiv")) or al_equal(__xar_case_k, sym("v-fsqrt")):
+    elif al_equal(__xar_case_k, sym("v-add")) or al_equal(__xar_case_k, sym("v-sub")) or al_equal(__xar_case_k, sym("v-mul")) or al_equal(__xar_case_k, sym("v-mla")) or al_equal(__xar_case_k, sym("v-smin")) or al_equal(__xar_case_k, sym("v-smax")) or al_equal(__xar_case_k, sym("v-cmeq")) or al_equal(__xar_case_k, sym("v-cmgt")) or al_equal(__xar_case_k, sym("v-orr")) or al_equal(__xar_case_k, sym("v-and")) or al_equal(__xar_case_k, sym("v-bsl")) or al_equal(__xar_case_k, sym("v-fadd")) or al_equal(__xar_case_k, sym("v-fsub")) or al_equal(__xar_case_k, sym("v-fmul")) or al_equal(__xar_case_k, sym("v-fmla")) or al_equal(__xar_case_k, sym("v-fmls")) or al_equal(__xar_case_k, sym("v-fcmeq")) or al_equal(__xar_case_k, sym("v-fcmgt")) or al_equal(__xar_case_k, sym("v-ushr")) or al_equal(__xar_case_k, sym("v-usra")) or al_equal(__xar_case_k, sym("v-addv")) or al_equal(__xar_case_k, sym("v-sminv")) or al_equal(__xar_case_k, sym("v-smaxv")) or al_equal(__xar_case_k, sym("v-dup-gpr")) or al_equal(__xar_case_k, sym("v-dup-elt")) or al_equal(__xar_case_k, sym("v-fdiv")) or al_equal(__xar_case_k, sym("v-fsqrt")):
         return xca_v(nth(2, ins))
     else:
         return xca_v(nth(1, ins))
@@ -958,13 +946,18 @@ def xca_clobber(st, k: int):
 
 # Audited runtime helper call: (values c st-after-or-nil). Unaudited helpers fail closed (no blind whitelist).
 def xca_rt_call(c: XaiCfgMap, st, name: str, idx: int):
-    c2, r, handled = xct_rt_apply(c, name, xca_arg_avs(st), (c.get("fn") + "@" + str(idx)), xcb_where(c, idx))
+    where = xcb_where(c, idx)
+    args = xca_arg_avs(st)
+    site = (c.get("fn") + "@" + str(idx))
+    c2, r, handled = xct_rt_apply(c, name, args, site, where)
     if (not al_truthy(handled)):
-        return (xct_viol(c2, (xcb_where(c, idx) + ": call to unaudited runtime helper " + name + " (fail closed)")), None)
+        return (xct_viol(c2, (where + ": call to unaudited runtime helper " + name + " (fail closed)")), None)
     elif (r is None):
         return (c2, None)
     else:
-        return (c2, xcb_drop_tc(xcb_set_flags(xcb_set(xca_clobber(st, 0), 0, r), True, None)))
+        c3, st3 = xcb_rt_unk_write(c2, xca_clobber(st, 0), name, args, where)
+        c4, st4, r4 = xcb_rt_consume(c3, st3, name, args, r, site, where)
+        return (c4, xcb_drop_tc_words(xcb_set_flags(xcb_set(xcb_set(st4, 0, r4), 30, xct_pub()), True, None)))
 
 # bl: module function (callee entry sp = caller sp, x30 = public return address), audited helper, or fail closed.
 def xca_step_call(c: XaiCfgMap, st, ins, idx: int):
@@ -1098,7 +1091,9 @@ def xca_step_cond(c: XaiCfgMap, st, ins, idx: int):
 def xca_step_jmp(c: XaiCfgMap, st, ins, idx: int):
     op = head(ins)
     if al_eq(op, sym("ret")):
-        if ((not (xca_sp(st) is None)) and al_num_eq(xca_sp(st), 0)):
+        if al_truthy(xct_s(xca_rz(st, 30))):
+            return (xct_viol(c, (xcb_where(c, idx) + ": ret on secret link register x30")), st, 3, None)
+        elif ((not (xca_sp(st) is None)) and al_num_eq(xca_sp(st), 0)):
             return (xcb_add_exit(c, st), st, 3, None)
         else:
             return (xct_viol(c, (xcb_where(c, idx) + ": ret with unbalanced or untracked stack (fail closed)")), st, 3, None)
@@ -1121,8 +1116,18 @@ def xca_step_jmp(c: XaiCfgMap, st, ins, idx: int):
     else:
         return (xct_viol(c, (xcb_where(c, idx) + ": malformed branch")), st, 3, None)
 
-# Dispatch one AArch64 MIR instruction: (values c st ctl tgt) as in xcb-step. Unmodeled opcodes fail closed.
+# Dispatch one AArch64 MIR instruction: (values c st ctl tgt) as in xcb-step. Unmodeled opcodes fail closed, and so
+# does any write that changes x28: the runtime reaches its thread control block through x28 (compiled code never
+# writes it), so a helper called after a rewrite would read and write thread state the model never sees.
 def xca_step(c: XaiCfgMap, st, ins, idx: int):
+    c2, st2, ctl, tgt = xca_step_op(c, st, ins, idx)
+    if ((st2 is None) or al_truthy(xct_same_p(xcb_reg(st, 28), xcb_reg(st2, 28)))):
+        return (c2, st2, ctl, tgt)
+    else:
+        return (xct_viol(c2, (xcb_where(c, idx) + ": write to the TCB register x28 (fail closed)")), st2, ctl, tgt)
+
+# Per-opcode dispatch of xca-step.
+def xca_step_op(c: XaiCfgMap, st, ins, idx: int):
     op = (head(ins) if pairp(ins) else None)
     if (not symbolp(op)):
         return (xct_viol(c, (xcb_where(c, idx) + ": malformed AArch64 MIR instruction")), st, 3, None)
@@ -1192,7 +1197,7 @@ def xca_addi_op_p(op) -> bool:
 # Multiply/divide/variable-shift/CRC mnemonics handled by xca-step-mul.
 def xca_mul_op_p(op) -> bool:
     __xar_case_k = op
-    if al_equal(__xar_case_k, sym("mul")) or al_equal(__xar_case_k, sym("madd")) or al_equal(__xar_case_k, sym("msub")) or al_equal(__xar_case_k, sym("smulh")) or al_equal(__xar_case_k, sym("umulh")) or al_equal(__xar_case_k, sym("sdiv")) or al_equal(__xar_case_k, sym("udiv")) or al_equal(__xar_case_k, sym("lslv")) or al_equal(__xar_case_k, sym("lsrv")) or al_equal(__xar_case_k, sym("asrv")) or al_equal(__xar_case_k, sym("rorv")) or al_equal(__xar_case_k, sym("rorv32")) or al_equal(__xar_case_k, sym("crc32cb")) or al_equal(__xar_case_k, sym("crc32ch")) or al_equal(__xar_case_k, sym("crc32cw")) or al_equal(__xar_case_k, sym("crc32cx")):
+    if al_equal(__xar_case_k, sym("mul")) or al_equal(__xar_case_k, sym("madd")) or al_equal(__xar_case_k, sym("msub")) or al_equal(__xar_case_k, sym("smulh")) or al_equal(__xar_case_k, sym("umulh")) or al_equal(__xar_case_k, sym("sdiv")) or al_equal(__xar_case_k, sym("udiv")) or al_equal(__xar_case_k, sym("udiv32")) or al_equal(__xar_case_k, sym("lslv")) or al_equal(__xar_case_k, sym("lsrv")) or al_equal(__xar_case_k, sym("asrv")) or al_equal(__xar_case_k, sym("rorv")) or al_equal(__xar_case_k, sym("rorv32")) or al_equal(__xar_case_k, sym("crc32cb")) or al_equal(__xar_case_k, sym("crc32ch")) or al_equal(__xar_case_k, sym("crc32cw")) or al_equal(__xar_case_k, sym("crc32cx")):
         return True
     else:
         return None
@@ -1217,17 +1222,17 @@ def xca_mem_op_p(op) -> bool:
 def xca_simd_op_p(op) -> bool:
     return al_or(
         xca_float_op_p(op),
-        lambda: (lambda __xar_k: (True if al_equal(__xar_k, sym("fmov-dd")) or al_equal(__xar_k, sym("fmov-dx")) or al_equal(__xar_k, sym("fmov-xd")) or al_equal(__xar_k, sym("fmov-ss")) or al_equal(__xar_k, sym("fmov-sx")) or al_equal(__xar_k, sym("fmov-xs")) or al_equal(__xar_k, sym("cnt-8b")) or al_equal(__xar_k, sym("addv-8b")) or al_equal(__xar_k, sym("v-add")) or al_equal(__xar_k, sym("v-sub")) or al_equal(__xar_k, sym("v-mul")) or al_equal(__xar_k, sym("v-mla")) or al_equal(__xar_k, sym("v-smin")) or al_equal(__xar_k, sym("v-smax")) or al_equal(__xar_k, sym("v-cmeq")) or al_equal(__xar_k, sym("v-cmgt")) or al_equal(__xar_k, sym("v-orr")) or al_equal(__xar_k, sym("v-and")) or al_equal(__xar_k, sym("v-eor")) or al_equal(__xar_k, sym("v-bsl")) or al_equal(__xar_k, sym("v-mov")) or al_equal(__xar_k, sym("v-sxtl")) or al_equal(__xar_k, sym("v-ushr")) or al_equal(__xar_k, sym("v-usra")) or al_equal(__xar_k, sym("v-addv")) or al_equal(__xar_k, sym("v-sminv")) or al_equal(__xar_k, sym("v-smaxv")) or al_equal(__xar_k, sym("v-addp-d")) or al_equal(__xar_k, sym("v-dup-gpr")) or al_equal(__xar_k, sym("v-dup-elt")) or al_equal(__xar_k, sym("v-dup-s")) or al_equal(__xar_k, sym("v-dup-d")) or al_equal(__xar_k, sym("v-movi0")) or al_equal(__xar_k, sym("v-umov-b")) or al_equal(__xar_k, sym("v-umov-h")) or al_equal(__xar_k, sym("v-umov-s")) or al_equal(__xar_k, sym("v-umov-d")) or al_equal(__xar_k, sym("v-smov-b")) or al_equal(__xar_k, sym("v-smov-h")) or al_equal(__xar_k, sym("v-smov-s")) or al_equal(__xar_k, sym("v-rev32")) or al_equal(__xar_k, sym("v-sha256h")) or al_equal(__xar_k, sym("v-sha256h2")) or al_equal(__xar_k, sym("v-sha256su0")) or al_equal(__xar_k, sym("v-sha256su1")) else None))(op)
+        lambda: (lambda __xar_k: (True if al_equal(__xar_k, sym("fmov-dd")) or al_equal(__xar_k, sym("fmov-dx")) or al_equal(__xar_k, sym("fmov-xd")) or al_equal(__xar_k, sym("fmov-ss")) or al_equal(__xar_k, sym("fmov-sx")) or al_equal(__xar_k, sym("fmov-xs")) or al_equal(__xar_k, sym("cnt-8b")) or al_equal(__xar_k, sym("addv-8b")) or al_equal(__xar_k, sym("v-add")) or al_equal(__xar_k, sym("v-sub")) or al_equal(__xar_k, sym("v-mul")) or al_equal(__xar_k, sym("v-mla")) or al_equal(__xar_k, sym("v-smin")) or al_equal(__xar_k, sym("v-smax")) or al_equal(__xar_k, sym("v-cmeq")) or al_equal(__xar_k, sym("v-cmgt")) or al_equal(__xar_k, sym("v-orr")) or al_equal(__xar_k, sym("v-and")) or al_equal(__xar_k, sym("v-eor")) or al_equal(__xar_k, sym("v-bsl")) or al_equal(__xar_k, sym("v-mov")) or al_equal(__xar_k, sym("v-sxtl")) or al_equal(__xar_k, sym("v-ushr")) or al_equal(__xar_k, sym("v-usra")) or al_equal(__xar_k, sym("v-addv")) or al_equal(__xar_k, sym("v-sminv")) or al_equal(__xar_k, sym("v-smaxv")) or al_equal(__xar_k, sym("v-addp-d")) or al_equal(__xar_k, sym("v-dup-gpr")) or al_equal(__xar_k, sym("v-dup-elt")) or al_equal(__xar_k, sym("v-dup-s")) or al_equal(__xar_k, sym("v-dup-d")) or al_equal(__xar_k, sym("v-movi0")) or al_equal(__xar_k, sym("v-umov-b")) or al_equal(__xar_k, sym("v-umov-h")) or al_equal(__xar_k, sym("v-umov-s")) or al_equal(__xar_k, sym("v-umov-d")) or al_equal(__xar_k, sym("v-smov-b")) or al_equal(__xar_k, sym("v-smov-h")) or al_equal(__xar_k, sym("v-smov-s")) or al_equal(__xar_k, sym("v-rev32")) or al_equal(__xar_k, sym("v-sha1c")) or al_equal(__xar_k, sym("v-sha1p")) or al_equal(__xar_k, sym("v-sha1m")) or al_equal(__xar_k, sym("v-sha1su0")) or al_equal(__xar_k, sym("v-sha1h")) or al_equal(__xar_k, sym("v-sha1su1")) or al_equal(__xar_k, sym("v-sha256h")) or al_equal(__xar_k, sym("v-sha256h2")) or al_equal(__xar_k, sym("v-sha256su0")) or al_equal(__xar_k, sym("v-sha256su1")) else None))(op)
     )
 
-# Entry register file: secret arguments in x0..x7, every other register public, x28 the thread control block,
-# x27 the pinned heap pointer (a public pointer into the "hp" region of inline-allocated objects), sp at offset 0
-# and flags public.
-def xca_entry_state(avs: list[Any]):
+# Entry register file: integer arguments in x0..x7 and FP arguments in v0..v7 (keys 32..39) according to AIR-L
+# parameter types (positional GPRs when ps is nil); x28 is TC, x27 is pinned heap, sp at offset 0, flags public,
+# "tcself" ([x28, #0] holds the TCB address, xcb-tc-self-av) and an empty "sbfree" set (xcb-rt-consume).
+def xca_entry_state(avs: list[Any], ps):
     regs = xca_entry_pub_loop(0, {})
-    regs2 = xcb_bind_arg_regs(regs, [0, 1, 2, 3, 4, 5, 6, 7], avs)
+    regs2 = xcb_bind_typed_args(regs, [0, 1, 2, 3, 4, 5, 6, 7], [32, 33, 34, 35, 36, 37, 38, 39], ps, avs)
     return [
-        map_put(map_put(map_put(regs2, 27, xct_hp_av()), 28, xca_tc_av()), 31, xct_mk(None, 0, 0, None, None, None, 0)),
+        map_put(map_put(map_put(map_put(map_put(regs2, 27, xct_hp_entry_av()), 28, xca_tc_av()), 31, xct_mk(None, 0, 0, None, None, None, 0)), "tcself", xca_tc_av()), "sbfree", xcb_sbfree0()),
         [None, None, None],
         {},
         {}

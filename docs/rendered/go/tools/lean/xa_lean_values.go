@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 186 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 188 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1583,8 +1583,18 @@ func xalBuiltinTernary(op any) any {
 	case alSym("u8-vec-find"):
 		return "aU8VecFind"
 	default:
-		return nil
+		return xalBytesBuiltinTernary(op)
 	}
+}
+
+// Maps 4-argument pure Alien builtins to their corresponding Lean `AVal` prelude function names.
+func xalBuiltinQuaternary(op any) any {
+	return xalBytesBuiltinQuaternary(op)
+}
+
+// Maps 5-argument pure Alien builtins to their corresponding Lean `AVal` prelude function names.
+func xalBuiltinQuinary(op any) any {
+	return xalBytesBuiltinQuinary(op)
 }
 
 // Emits deduplicated in-scope bound variable values so distinct closures carry distinct captured environments.
@@ -1817,6 +1827,10 @@ func xalEmitExprCall(hd any, args any, nf any, intVars any, tenv any, bvars any)
 		return alCat("(", xalBuiltinBinary(hd), " ", xalEmitExpr(nth(0, args), nf, intVars, tenv, bvars), " ", xalEmitExpr(nth(1, args), nf, intVars, tenv, bvars), ")")
 	} else if ((!(xalBuiltinTernary(hd) == nil)) && (xalProperListLen(args) == 3)) {
 		return alCat("(", xalBuiltinTernary(hd), " ", xalEmitExpr(nth(0, args), nf, intVars, tenv, bvars), " ", xalEmitExpr(nth(1, args), nf, intVars, tenv, bvars), " ", xalEmitExpr(nth(2, args), nf, intVars, tenv, bvars), ")")
+	} else if ((!(xalBuiltinQuaternary(hd) == nil)) && (xalProperListLen(args) == 4)) {
+		return alCat("(", xalBuiltinQuaternary(hd), " ", xalEmitExpr(nth(0, args), nf, intVars, tenv, bvars), " ", xalEmitExpr(nth(1, args), nf, intVars, tenv, bvars), " ", xalEmitExpr(nth(2, args), nf, intVars, tenv, bvars), " ", xalEmitExpr(nth(3, args), nf, intVars, tenv, bvars), ")")
+	} else if ((!(xalBuiltinQuinary(hd) == nil)) && (xalProperListLen(args) == 5)) {
+		return alCat("(", xalBuiltinQuinary(hd), " ", xalEmitExpr(nth(0, args), nf, intVars, tenv, bvars), " ", xalEmitExpr(nth(1, args), nf, intVars, tenv, bvars), " ", xalEmitExpr(nth(2, args), nf, intVars, tenv, bvars), " ", xalEmitExpr(nth(3, args), nf, intVars, tenv, bvars), " ", xalEmitExpr(nth(4, args), nf, intVars, tenv, bvars), ")")
 	} else if alTruthy(func() any {
 		vmap := xalTenvVmap(tenv)
 		return ((!(vmap == nil)) &&
@@ -2317,7 +2331,8 @@ func xalTypeKindIn(ty any, tpEnv any, smap any, dmap any, allowAval any) any {
 					alEq(ik, alSym("str")) ||
 					alEq(ik, alSym("float")) ||
 					alEq(ik, alSym("sym")) ||
-					alTruthy(xalT12SymsetKindP(ik)))) {
+					alTruthy(xalT12SymsetKindP(ik)) ||
+					alTruthy(xalT21aNtOptInnerP(ik, smap)))) {
 				return []any{alSym("opt"), ik}
 			} else {
 				return nil

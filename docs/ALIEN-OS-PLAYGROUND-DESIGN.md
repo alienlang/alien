@@ -1,7 +1,7 @@
 # AlienOS Playground: Rebuilding AlienPic Full-Stack Playground on Top of AlienOS
 
 - **Status**: v2.3 (Implemented & verified 15/15 E2E against [`docs/ALIEN-OS-API.md`](ALIEN-OS-API.md) v4.2, `lib/os*.aln`, and `examples/alien_os/os_wasm_live.aln`)
-- **Target Live URL**: `https://yariv.github.io/alien/playground/` (zero-server static GitHub Pages; existing root `index.html` and `/alienpic/` untouched)
+- **Target Live URL**: `https://alienlang.github.io/alien/playground/` (zero-server static GitHub Pages; existing root `index.html` and `/alienpic/` untouched)
 - **Builds On**:
   - [`docs/ALIEN-OS-DESIGN.md`](ALIEN-OS-DESIGN.md) & [`docs/ALIEN-OS-API.md`](ALIEN-OS-API.md) (official AlienOS App SDK `lib/os*.aln` + canonical stateful `examples/alien_os/os_wasm_live.aln`)
   - [`docs/ALIENPIC-PLAYGROUND-DESIGN.md`](ALIENPIC-PLAYGROUND-DESIGN.md) (Playground v2 4-tab IDE, AlienDB, AlienDW, Alien-ML, and AlienAI Mini-GPT)
@@ -46,18 +46,66 @@ Rebuilding the Playground **as a multi-domain application suite on top of AlienO
 
 When booted with `boot_profile("playground", framed_ro, init_files)`, `alien_os.wasm` assigns a monotonic `boot_id` and creates 10 domains:
 
-| ID | Domain | Role | Supervisor | Crashable? | Execution Boundary |
-|---:|---|---|---|---|---|
-| 0 | `kernel` | `microkernel` | `none` | No | `alien_os.wasm` |
-| 1 | `init` | `supervisor` | `kernel` | No | `AlienOsHost` supervisor |
-| 2 | `vfs` | `service` | `init` | No | In-kernel VFS (`/etc`, `/apps/alienpic`, `/data/packs`) |
-| 3 | `aliendb` | `service` | `init` | Yes (cooperative) | Main-thread `alienpic_backend.wasm` + atomic IDB WAL/media |
-| 4 | `aliendw` | `service` | `init` | Yes (preemptive) | Web Worker `playground_wh_worker.mjs` + `alienpic_warehouse.wasm` (lazy) |
-| 5 | `alienml` | `service` | `init` | Yes (preemptive) | Web Worker `playground_ml_worker.mjs` + `alienpic_ml.wasm` (lazy) |
-| 6 | `alienai` | `untrusted` | `init` | Yes (preemptive) | Web Worker `playground_llm_worker.mjs` + `alienpic_llm.wasm` (on-demand) |
-| 7 | `alienpic-ui` | `app` | `init` | Yes (cooperative) | Main-thread `alien_touch_vm_dev.wasm` + `alien_touch_compiler.wasm` |
-| 8 | `workbench` | `app` | `init` | No | Main-thread 4-tab IDE (`Web | DB | Warehouse | ML`) |
-| 9 | `shell` | `service` | `init` | No | Main-thread AlienOS Terminal & Kernel Inspector |
+- **0:**
+  - **Domain:** `kernel`
+  - **Role:** `microkernel`
+  - **Supervisor:** `none`
+  - **Crashable?:** No
+  - **Execution Boundary:** `alien_os.wasm`
+- **1:**
+  - **Domain:** `init`
+  - **Role:** `supervisor`
+  - **Supervisor:** `kernel`
+  - **Crashable?:** No
+  - **Execution Boundary:** `AlienOsHost` supervisor
+- **2:**
+  - **Domain:** `vfs`
+  - **Role:** `service`
+  - **Supervisor:** `init`
+  - **Crashable?:** No
+  - **Execution Boundary:** In-kernel VFS (`/etc`, `/apps/alienpic`, `/data/packs`)
+- **3:**
+  - **Domain:** `aliendb`
+  - **Role:** `service`
+  - **Supervisor:** `init`
+  - **Crashable?:** Yes (cooperative)
+  - **Execution Boundary:** Main-thread `alienpic_backend.wasm` + atomic IDB WAL/media
+- **4:**
+  - **Domain:** `aliendw`
+  - **Role:** `service`
+  - **Supervisor:** `init`
+  - **Crashable?:** Yes (preemptive)
+  - **Execution Boundary:** Web Worker `playground_wh_worker.mjs` + `alienpic_warehouse.wasm` (lazy)
+- **5:**
+  - **Domain:** `alienml`
+  - **Role:** `service`
+  - **Supervisor:** `init`
+  - **Crashable?:** Yes (preemptive)
+  - **Execution Boundary:** Web Worker `playground_ml_worker.mjs` + `alienpic_ml.wasm` (lazy)
+- **6:**
+  - **Domain:** `alienai`
+  - **Role:** `untrusted`
+  - **Supervisor:** `init`
+  - **Crashable?:** Yes (preemptive)
+  - **Execution Boundary:** Web Worker `playground_llm_worker.mjs` + `alienpic_llm.wasm` (on-demand)
+- **7:**
+  - **Domain:** `alienpic-ui`
+  - **Role:** `app`
+  - **Supervisor:** `init`
+  - **Crashable?:** Yes (cooperative)
+  - **Execution Boundary:** Main-thread `alien_touch_vm_dev.wasm` + `alien_touch_compiler.wasm`
+- **8:**
+  - **Domain:** `workbench`
+  - **Role:** `app`
+  - **Supervisor:** `init`
+  - **Crashable?:** No
+  - **Execution Boundary:** Main-thread 4-tab IDE (`Web | DB | Warehouse | ML`)
+- **9:**
+  - **Domain:** `shell`
+  - **Role:** `service`
+  - **Supervisor:** `init`
+  - **Crashable?:** No
+  - **Execution Boundary:** Main-thread AlienOS Terminal & Kernel Inspector
 
 Only the 5 domains with defined recovery pipelines (`aliendb`, `aliendw`, `alienml`, `alienai`, `alienpic-ui`) are crashable; attempting to crash `kernel`, `init`, `vfs`, `workbench`, or `shell` fails closed with `ERR_NOT_CRASHABLE`.
 
@@ -72,17 +120,60 @@ Each domain entry stores `{id, name, role, supervisor, status, restarts, domain_
 
 Every object in `buildPlaygroundOsManifest` uses strictly the 7 canonical object kinds accepted by `lib/os_ref.aln` (`vfs`, `ipc-chan`, `uart`, `irq`, `sysinfo`, `dma`, `clock`), assigning each subsystem an independent `vfs` object with its own monotonic `epoch` and `op_revoked` flag plus strict path prefix isolation:
 
-| Object ID | SDK Kind | Name | Owner | Prefix / Channel Scope | Purpose |
-|---|---|---|---|---|---|
-| `o_vfs` | `vfs` | `root` | `vfs` | `/` (`/etc`, `/data/packs` immutable) | Capability-gated virtual filesystem (`/apps/alienpic/*`) |
-| `o_db` | `vfs` | `aliendb` | `aliendb` | `/dev/db` (`/dev/db/status`, `/dev/db/tx`) | Independent-epoch AlienDB OLTP read/write & one-shot `like_post` gate |
-| `o_dw` | `vfs` | `aliendw` | `aliendw` | `/dev/dw` (`/dev/dw/status`, `/dev/dw/catalog`) | Independent-epoch AlienDW OLAP query/import/delta gate |
-| `o_ml` | `vfs` | `alienml` | `alienml` | `/dev/ml` (`/dev/ml/status`, `/dev/ml/weights`) | Independent-epoch Alien-ML scoring/training/import gate |
-| `o_ui` | `vfs` | `composer` | `alienpic-ui` | `/dev/ui` (`/dev/ui/composer`) | Independent-epoch Upload Composer gate for one-shot `draft_caption` (zero `o_db` `W`) |
-| `o_ipc` | `ipc-chan` | `pack_bus` | `workbench` | `allowed_dst=[aliendw,alienml,workbench,aliendb,alienpic-ui]`, `max_bytes=4096` | Two-phase staged linear IPC channel (`ERR_MOVED` tombstones) |
-| `o_sysinfo` | `sysinfo` | `sysinfo` | `kernel` | -- | Paginated `< 8 KiB` `snapshot` (`domains`, `objects`, `caps`, `frames`, `vfs`, `audit`) + `dom_info` |
-| `o_tty` | `uart` | `console` | `shell` | -- | Interactive `alien-os>` console output object |
-| `o_dma` | `dma` | `dma0` | `aliendw` | -- | Pinned transfer page pool for Warehouse staging |
+- **`o_vfs`:**
+  - **SDK Kind:** `vfs`
+  - **Name:** `root`
+  - **Owner:** `vfs`
+  - **Prefix / Channel Scope:** `/` (`/etc`, `/data/packs` immutable)
+  - **Purpose:** Capability-gated virtual filesystem (`/apps/alienpic/*`)
+- **`o_db`:**
+  - **SDK Kind:** `vfs`
+  - **Name:** `aliendb`
+  - **Owner:** `aliendb`
+  - **Prefix / Channel Scope:** `/dev/db` (`/dev/db/status`, `/dev/db/tx`)
+  - **Purpose:** Independent-epoch AlienDB OLTP read/write & one-shot `like_post` gate
+- **`o_dw`:**
+  - **SDK Kind:** `vfs`
+  - **Name:** `aliendw`
+  - **Owner:** `aliendw`
+  - **Prefix / Channel Scope:** `/dev/dw` (`/dev/dw/status`, `/dev/dw/catalog`)
+  - **Purpose:** Independent-epoch AlienDW OLAP query/import/delta gate
+- **`o_ml`:**
+  - **SDK Kind:** `vfs`
+  - **Name:** `alienml`
+  - **Owner:** `alienml`
+  - **Prefix / Channel Scope:** `/dev/ml` (`/dev/ml/status`, `/dev/ml/weights`)
+  - **Purpose:** Independent-epoch Alien-ML scoring/training/import gate
+- **`o_ui`:**
+  - **SDK Kind:** `vfs`
+  - **Name:** `composer`
+  - **Owner:** `alienpic-ui`
+  - **Prefix / Channel Scope:** `/dev/ui` (`/dev/ui/composer`)
+  - **Purpose:** Independent-epoch Upload Composer gate for one-shot `draft_caption` (zero `o_db` `W`)
+- **`o_ipc`:**
+  - **SDK Kind:** `ipc-chan`
+  - **Name:** `pack_bus`
+  - **Owner:** `workbench`
+  - **Prefix / Channel Scope:** `allowed_dst=[aliendw,alienml,workbench,aliendb,alienpic-ui]`, `max_bytes=4096`
+  - **Purpose:** Two-phase staged linear IPC channel (`ERR_MOVED` tombstones)
+- **`o_sysinfo`:**
+  - **SDK Kind:** `sysinfo`
+  - **Name:** `sysinfo`
+  - **Owner:** `kernel`
+  - **Prefix / Channel Scope:** --
+  - **Purpose:** Paginated `< 8 KiB` `snapshot` (`domains`, `objects`, `caps`, `frames`, `vfs`, `audit`) + `dom_info`
+- **`o_tty`:**
+  - **SDK Kind:** `uart`
+  - **Name:** `console`
+  - **Owner:** `shell`
+  - **Prefix / Channel Scope:** --
+  - **Purpose:** Interactive `alien-os>` console output object
+- **`o_dma`:**
+  - **SDK Kind:** `dma`
+  - **Name:** `dma0`
+  - **Owner:** `aliendw`
+  - **Prefix / Channel Scope:** --
+  - **Purpose:** Pinned transfer page pool for Warehouse staging
 
 Each `ObjectTable` entry stores `{id, kind, name, owner, epoch, active, op_revoked}`. When operator `init` calls `cap_revoke(slot, "obj")`, `epoch` increments AND `op_revoked` is recorded (`true`) so that **domain crash/watchdog respawn preserves operator revocations** (`ref-mint-defaults` skips `op_revoked` objects and `op_revoked_slots` entries). Only explicit `init` recovery (`restoreDefaults` / `reboot`) restores revoked object epochs while keeping `framed_ro` sticky.
 
@@ -130,34 +221,86 @@ A capability `cid` presented by verified `(boot_id, caller_dom, caller_gen)` for
 1. A non-writable JS module `const HOST_FRAMED_RO = ...` inside `playground_os_host.mjs` (survives Wasm re-instantiation!).
 2. A monotonic `(defvar *k-framed-ro-locked* nil)` inside `os_kernel_wasm.aln` (transitions `nil -> t` once and NEVER back to `nil` across reboots!).
 
-| Domain | Normal Initial Caps | Framed Read-Only Initial Caps (`framed_ro=true`) |
-|---|---|---|
-| `workbench` | `o_vfs` (`R+W+G+K`), `o_db`/`o_dw`/`o_ml`/`o_ui_composer` (`R+W+G+K`), `o_ipc_db`/`dw`/`ml`/`ai` (`S+V+G+K`) | `o_vfs` (`R`), `o_db`/`o_dw`/`o_ml` (`R`), `o_ipc_db`/`dw`/`ml`/`ai` (`S+V`) -- **ZERO `W`/`G`/`K`** |
-| `shell` | `o_vfs` (`R+W+G+K`), `o_db`/`o_dw`/`o_ml` (`R+G+K`), `o_ipc_*` (`S+V+G+K`) | `o_vfs` (`R`), `o_db`/`o_dw`/`o_ml` (`R`) -- **ZERO `W`/`G`/`K`** |
-| `alienpic-ui` | `o_vfs` (`R`), `o_db` (`R+W`), `o_ml` (`R`), `o_ui_composer` (`R+W`), `o_ipc_db`/`ml` (`S+V`) | `o_vfs` (`R`), `o_db` (`R`), `o_ml` (`R`), `o_ipc_db`/`ml` (`S+V`) -- **ZERO `W`** |
-| `aliendb` | `o_vfs` (`R`), `o_db` (`R+W`), `o_ipc_db` (`S+V`), `o_ipc_dw` (`S`) | `o_vfs` (`R`), `o_db` (`R`), `o_ipc_db` (`S+V`) -- **ZERO `W`** |
-| `aliendw` | `o_dw` (`R+W`), `o_ipc_dw` (`S+V`), `o_ipc_ml` (`S`) | `o_dw` (`R`), `o_ipc_dw` (`S+V`) -- **ZERO `W`** |
-| `alienml` | `o_ml` (`R+W`), `o_ipc_ml` (`S+V`) | `o_ml` (`R`), `o_ipc_ml` (`S+V`) -- **ZERO `W`** |
-| `alienai` | `o_db` (`R`), `o_dw` (`R`), `o_ml` (`R`), `o_ipc_ai` (`S+V`) -- **ZERO `W`/`G`/`K`** | `o_db` (`R`), `o_dw` (`R`), `o_ml` (`R`), `o_ipc_ai` (`S+V`) -- **ZERO `W`/`G`/`K`** |
+- **`workbench`:**
+  - **Normal Initial Caps:** `o_vfs` (`R+W+G+K`), `o_db`/`o_dw`/`o_ml`/`o_ui_composer` (`R+W+G+K`), `o_ipc_db`/`dw`/`ml`/`ai` (`S+V+G+K`)
+  - **Framed Read-Only Initial Caps (`framed_ro=true`):** `o_vfs` (`R`), `o_db`/`o_dw`/`o_ml` (`R`), `o_ipc_db`/`dw`/`ml`/`ai` (`S+V`) -- **ZERO `W`/`G`/`K`**
+- **`shell`:**
+  - **Normal Initial Caps:** `o_vfs` (`R+W+G+K`), `o_db`/`o_dw`/`o_ml` (`R+G+K`), `o_ipc_*` (`S+V+G+K`)
+  - **Framed Read-Only Initial Caps (`framed_ro=true`):** `o_vfs` (`R`), `o_db`/`o_dw`/`o_ml` (`R`) -- **ZERO `W`/`G`/`K`**
+- **`alienpic-ui`:**
+  - **Normal Initial Caps:** `o_vfs` (`R`), `o_db` (`R+W`), `o_ml` (`R`), `o_ui_composer` (`R+W`), `o_ipc_db`/`ml` (`S+V`)
+  - **Framed Read-Only Initial Caps (`framed_ro=true`):** `o_vfs` (`R`), `o_db` (`R`), `o_ml` (`R`), `o_ipc_db`/`ml` (`S+V`) -- **ZERO `W`**
+- **`aliendb`:**
+  - **Normal Initial Caps:** `o_vfs` (`R`), `o_db` (`R+W`), `o_ipc_db` (`S+V`), `o_ipc_dw` (`S`)
+  - **Framed Read-Only Initial Caps (`framed_ro=true`):** `o_vfs` (`R`), `o_db` (`R`), `o_ipc_db` (`S+V`) -- **ZERO `W`**
+- **`aliendw`:**
+  - **Normal Initial Caps:** `o_dw` (`R+W`), `o_ipc_dw` (`S+V`), `o_ipc_ml` (`S`)
+  - **Framed Read-Only Initial Caps (`framed_ro=true`):** `o_dw` (`R`), `o_ipc_dw` (`S+V`) -- **ZERO `W`**
+- **`alienml`:**
+  - **Normal Initial Caps:** `o_ml` (`R+W`), `o_ipc_ml` (`S+V`)
+  - **Framed Read-Only Initial Caps (`framed_ro=true`):** `o_ml` (`R`), `o_ipc_ml` (`S+V`) -- **ZERO `W`**
+- **`alienai`:**
+  - **Normal Initial Caps:** `o_db` (`R`), `o_dw` (`R`), `o_ml` (`R`), `o_ipc_ai` (`S+V`) -- **ZERO `W`/`G`/`K`**
+  - **Framed Read-Only Initial Caps (`framed_ro=true`):** `o_db` (`R`), `o_dw` (`R`), `o_ml` (`R`), `o_ipc_ai` (`S+V`) -- **ZERO `W`/`G`/`K`**
 
 **Complete Operation Authorization Matrix** (checked BEFORE effect commits; raw engine/storage/Worker methods remain private behind `KernelPort`-checked adapters):
 
-| Operation | Principal | Required Kernel Check | Framed RO Behavior |
-|---|---|---|---|
-| `GET`/`HEAD` API, private `POST /api/auth/session` (Symbol token), read-only `POST /api/aql` | `alienpic-ui` / `workbench` / `alienai` | `o_db` `READ (1)` + quote-aware single-form AlienQL parser verifying `query`/`tables`/`render-sql`/`render-ddl` only + zero mutation output check | Allowed (memory-only DB; ephemeral session; 0 storage writes) |
-| Mutating HTTP (`POST /api/posts`, `like`, `DELETE`), mutating `POST /api/aql`, `resetDb`, `setBackendSrc`, `saveMedia` | `alienpic-ui` / `workbench` | `o_db` `WRITE (2)` (plus `o_vfs` `WRITE` when saving `backend.aln`) | **DENIED (`403` / `ERR_CAP_DENIED`)** |
-| Static manifest-verified starter Warehouse hydration (`users_dim_200`, `account_events_500`, `engagement_events_1500`) & read-only AlienQL/funnel | `init` / `workbench` -> `aliendw` | Private `BOOTSTRAP_STARTER` message (SHA-256 verified against static `packs/manifest.json`) + `o_dw` `READ (1)` + `o_ipc_dw` `S`/`V` | Allowed (in-memory only; 0 IDB/Cache writes) |
-| Warehouse OLTP delta append, local `.alndw` import (`VALIDATE_IMPORT`), 50K optional pack download, Warehouse reset | `workbench` / `aliendb` -> `aliendw` | `o_dw` `WRITE (2)` (checked BEFORE `appendAtomic` / Cache write!) + `o_ipc_dw` `S`/`V` | **DENIED** |
-| Static manifest-verified pretrained ML hydration (`recsys_pretrained.alnm`), offline eval, online scoring | `init` / `workbench` / `alienpic-ui` -> `alienml` | Private `BOOTSTRAP_PRETRAINED` message (SHA-256 verified) + `o_ml` `READ (1)` + `o_ipc_ml` `S`/`V` | Allowed (in-memory only; 0 Cache writes) |
-| ML browser AdamW training, `model.aln` edit, `.alnm` import, reset weights | `workbench` -> `alienml` | `o_ml` `WRITE (2)` + `o_ipc_ml` `S`/`V` | **DENIED** |
-| AI read-only tools (`query_warehouse_preset`, `query_db_preset`, `inspect_ml`, `filter_world`) | `alienai` | `o_db`/`o_dw`/`o_ml` `READ (1)` | 0 optional downloads in framed mode |
-| AI Confirm `like_post(post_id)` | `workbench` -> `alienai` -> `aliendb` | Immutable approval record + `cap_derive` + atomic `cap_consume(o_db, WRITE, oneshot, canonical_scope)` inside `withDbLock` | **DENIED** |
-| AI Confirm `draft_caption(world, caption)` | `workbench` -> `alienai` -> `alienpic-ui` | Immutable approval record + `cap_derive` + atomic `cap_consume(o_ui_composer, WRITE, oneshot, canonical_scope)` (ZERO `o_db` `WRITE`) | **DENIED** |
-| VFS `fs_read` / `fs_list` | caller port | `o_vfs` `READ (1)` | Allowed |
-| VFS `fs_write` (saving `.aln`/`.aql` edits) | `workbench` / `shell` | `o_vfs` `WRITE (2)` + canonical path + non-immutable root/prefix + `(boot_id, expected_rev)` CAS | **DENIED** (running read-only AlienQL in `DB`/`Warehouse` tabs executes the editor buffer WITHOUT requiring `fs_write`) |
-| User fault injection (`crash <dom>`) | `shell` | Non-framed (`framed_ro == false`) + crashable target | **DENIED (`ERR_FRAMED_READONLY`)** |
-| Watchdog recovery (hung/crashed Worker) | `init` | Authenticated `init` port only; preserves `framed_ro` & operator revocations | Allowed (memory-only read-only recovery) |
-| Restore Default Caps UI button | `init` (`supervisor_restore_defaults`) | Authenticated `init` port + `framed_ro == false`; clears `revoked_by_op` & restores exact §2.4 defaults (never grants `W/G/K` to `alienai`) | **DENIED (`ERR_FRAMED_READONLY`)** |
+- **`GET`/`HEAD` API, private `POST /api/auth/session` (Symbol token), read-only `POST /api/aql`:**
+  - **Principal:** `alienpic-ui` / `workbench` / `alienai`
+  - **Required Kernel Check:** `o_db` `READ (1)` + quote-aware single-form AlienQL parser verifying `query`/`tables`/`render-sql`/`render-ddl` only + zero mutation output check
+  - **Framed RO Behavior:** Allowed (memory-only DB; ephemeral session; 0 storage writes)
+- **Mutating HTTP (`POST /api/posts`, `like`, `DELETE`), mutating `POST /api/aql`, `resetDb`, `setBackendSrc`, `saveMedia`:**
+  - **Principal:** `alienpic-ui` / `workbench`
+  - **Required Kernel Check:** `o_db` `WRITE (2)` (plus `o_vfs` `WRITE` when saving `backend.aln`)
+  - **Framed RO Behavior:** **DENIED (`403` / `ERR_CAP_DENIED`)**
+- **Static manifest-verified starter Warehouse hydration (`users_dim_200`, `account_events_500`, `engagement_events_1500`) & read-only AlienQL/funnel:**
+  - **Principal:** `init` / `workbench` -> `aliendw`
+  - **Required Kernel Check:** Private `BOOTSTRAP_STARTER` message (SHA-256 verified against static `packs/manifest.json`) + `o_dw` `READ (1)` + `o_ipc_dw` `S`/`V`
+  - **Framed RO Behavior:** Allowed (in-memory only; 0 IDB/Cache writes)
+- **Warehouse OLTP delta append, local `.alndw` import (`VALIDATE_IMPORT`), 50K optional pack download, Warehouse reset:**
+  - **Principal:** `workbench` / `aliendb` -> `aliendw`
+  - **Required Kernel Check:** `o_dw` `WRITE (2)` (checked BEFORE `appendAtomic` / Cache write!) + `o_ipc_dw` `S`/`V`
+  - **Framed RO Behavior:** **DENIED**
+- **Static manifest-verified pretrained ML hydration (`recsys_pretrained.alnm`), offline eval, online scoring:**
+  - **Principal:** `init` / `workbench` / `alienpic-ui` -> `alienml`
+  - **Required Kernel Check:** Private `BOOTSTRAP_PRETRAINED` message (SHA-256 verified) + `o_ml` `READ (1)` + `o_ipc_ml` `S`/`V`
+  - **Framed RO Behavior:** Allowed (in-memory only; 0 Cache writes)
+- **ML browser AdamW training, `model.aln` edit, `.alnm` import, reset weights:**
+  - **Principal:** `workbench` -> `alienml`
+  - **Required Kernel Check:** `o_ml` `WRITE (2)` + `o_ipc_ml` `S`/`V`
+  - **Framed RO Behavior:** **DENIED**
+- **AI read-only tools (`query_warehouse_preset`, `query_db_preset`, `inspect_ml`, `filter_world`):**
+  - **Principal:** `alienai`
+  - **Required Kernel Check:** `o_db`/`o_dw`/`o_ml` `READ (1)`
+  - **Framed RO Behavior:** 0 optional downloads in framed mode
+- **AI Confirm `like_post(post_id)`:**
+  - **Principal:** `workbench` -> `alienai` -> `aliendb`
+  - **Required Kernel Check:** Immutable approval record + `cap_derive` + atomic `cap_consume(o_db, WRITE, oneshot, canonical_scope)` inside `withDbLock`
+  - **Framed RO Behavior:** **DENIED**
+- **AI Confirm `draft_caption(world, caption)`:**
+  - **Principal:** `workbench` -> `alienai` -> `alienpic-ui`
+  - **Required Kernel Check:** Immutable approval record + `cap_derive` + atomic `cap_consume(o_ui_composer, WRITE, oneshot, canonical_scope)` (ZERO `o_db` `WRITE`)
+  - **Framed RO Behavior:** **DENIED**
+- **VFS `fs_read` / `fs_list`:**
+  - **Principal:** caller port
+  - **Required Kernel Check:** `o_vfs` `READ (1)`
+  - **Framed RO Behavior:** Allowed
+- **VFS `fs_write` (saving `.aln`/`.aql` edits):**
+  - **Principal:** `workbench` / `shell`
+  - **Required Kernel Check:** `o_vfs` `WRITE (2)` + canonical path + non-immutable root/prefix + `(boot_id, expected_rev)` CAS
+  - **Framed RO Behavior:** **DENIED** (running read-only AlienQL in `DB`/`Warehouse` tabs executes the editor buffer WITHOUT requiring `fs_write`)
+- **User fault injection (`crash <dom>`):**
+  - **Principal:** `shell`
+  - **Required Kernel Check:** Non-framed (`framed_ro == false`) + crashable target
+  - **Framed RO Behavior:** **DENIED (`ERR_FRAMED_READONLY`)**
+- **Watchdog recovery (hung/crashed Worker):**
+  - **Principal:** `init`
+  - **Required Kernel Check:** Authenticated `init` port only; preserves `framed_ro` & operator revocations
+  - **Framed RO Behavior:** Allowed (memory-only read-only recovery)
+- **Restore Default Caps UI button:**
+  - **Principal:** `init` (`supervisor_restore_defaults`)
+  - **Required Kernel Check:** Authenticated `init` port + `framed_ro == false`; clears `revoked_by_op` & restores exact §2.4 defaults (never grants `W/G/K` to `alienai`)
+  - **Framed RO Behavior:** **DENIED (`ERR_FRAMED_READONLY`)**
 
 ---
 
@@ -302,16 +445,30 @@ os_k_read(req_id: i64, out_ptr: i32, out_cap: i64) -> i64
 
 ### 6.1 Concrete File Plan (Zero edits to `src/`, `lib/`, or `examples/alien_os/`)
 
-| File | Action | Purpose & Size Cap |
-|---|---|---|
-| `docs/ALIEN-OS-PLAYGROUND-DESIGN.md` | NEW | Converged architecture & security spec (zero em dashes) |
-| `examples/alienpic/playground/build_playground.aln` | EDIT | Compile canonical `examples/alien_os/os_wasm_live.aln -> alien_os.wasm`, copy `alien-os-icon*.svg` & `playground_os_{host,ui}.mjs` |
-| `examples/alienpic/playground/web/playground_os_host.mjs` | NEW | Section 10.4 declarative Playground manifest, Section 10.2 `os_k_boot`/`os_k_exec`/`os_k_read` broker, serialized `QUIESCING/RECOVERING` supervisor, staged 2-phase `transferLinearBuffer`, AI one-shot Confirm authorization |
-| `examples/alienpic/playground/web/playground_os_ui.mjs` | NEW | Zero-`innerHTML` AlienOS Top Bar, Domain Health Strip, Terminal & 5-tab Kernel Inspector |
-| `examples/alienpic/playground/web/playground_wh_worker.mjs` & `playground_ml_worker.mjs` | EDIT | Staged binary `ArrayBuffer` receive + `IPC_RELEASE` / `IPC_DISCARD` + `BOOTSTRAP_*` vs `VALIDATE_IMPORT` separation |
-| `examples/alienpic/playground/web/{index.html,playground.css,playground_engine.mjs,playground_wh_client.mjs,playground_app.mjs}` | EDIT | Wire all subsystems through `osHost`, stage-then-publish atomic IDB WAL+media, `db_incarnation`, quote-aware AlienQL lexer, `forceCrashAndRespawn`, VFS CAS sync, AlienOS workspace switcher |
-| `tests/web/alienpic_playground_e2e_test.mjs` | EDIT | Keep Groups 1-13 passing + add **Group 14** & **Group 15** (see Section 6.3) |
-| `README.md`, `examples/alienpic/README.md`, `examples/alienpic/playground/README.md` | EDIT | Document AlienOS-hosted Playground architecture & live URL |
+- **`docs/ALIEN-OS-PLAYGROUND-DESIGN.md`:**
+  - **Action:** NEW
+  - **Purpose & Size Cap:** Converged architecture & security spec (zero em dashes)
+- **`examples/alienpic/playground/build_playground.aln`:**
+  - **Action:** EDIT
+  - **Purpose & Size Cap:** Compile canonical `examples/alien_os/os_wasm_live.aln -> alien_os.wasm`, copy `alien-os-icon*.svg` & `playground_os_{host,ui}.mjs`
+- **`examples/alienpic/playground/web/playground_os_host.mjs`:**
+  - **Action:** NEW
+  - **Purpose & Size Cap:** Section 10.4 declarative Playground manifest, Section 10.2 `os_k_boot`/`os_k_exec`/`os_k_read` broker, serialized `QUIESCING/RECOVERING` supervisor, staged 2-phase `transferLinearBuffer`, AI one-shot Confirm authorization
+- **`examples/alienpic/playground/web/playground_os_ui.mjs`:**
+  - **Action:** NEW
+  - **Purpose & Size Cap:** Zero-`innerHTML` AlienOS Top Bar, Domain Health Strip, Terminal & 5-tab Kernel Inspector
+- **`examples/alienpic/playground/web/playground_wh_worker.mjs` & `playground_ml_worker.mjs`:**
+  - **Action:** EDIT
+  - **Purpose & Size Cap:** Staged binary `ArrayBuffer` receive + `IPC_RELEASE` / `IPC_DISCARD` + `BOOTSTRAP_*` vs `VALIDATE_IMPORT` separation
+- **`examples/alienpic/playground/web/{index.html,playground.css,playground_engine.mjs,playground_wh_client.mjs,playground_app.mjs}`:**
+  - **Action:** EDIT
+  - **Purpose & Size Cap:** Wire all subsystems through `osHost`, stage-then-publish atomic IDB WAL+media, `db_incarnation`, quote-aware AlienQL lexer, `forceCrashAndRespawn`, VFS CAS sync, AlienOS workspace switcher
+- **`tests/web/alienpic_playground_e2e_test.mjs`:**
+  - **Action:** EDIT
+  - **Purpose & Size Cap:** Keep Groups 1-13 passing + add **Group 14** & **Group 15** (see Section 6.3)
+- **`README.md`, `examples/alienpic/README.md`, `examples/alienpic/playground/README.md`:**
+  - **Action:** EDIT
+  - **Purpose & Size Cap:** Document AlienOS-hosted Playground architecture & live URL
 
 ### 6.2 Byte Budget
 - `alien_os.wasm` (`examples/alien_os/os_wasm_live.aln` with P2 + P2b Wasm32 optimizations): `~190-220 KiB` gzipped, loaded in parallel with `alienpic_backend.wasm` and `alien_touch_compiler.wasm`. Total 7-Wasm-module bundle is smaller than Playground v2 before P2!

@@ -34,11 +34,21 @@ static int32_t q4(CGFloat x) {
   return (int32_t)llround(MIN((CGFloat)INT32_MAX, MAX((CGFloat)INT32_MIN, units)));
 }
 static UIColor *color(int32_t rgba) {
+  static int32_t cacheKeys[64];
+  static BOOL cacheValid[64];
+  static UIColor *cacheVals[64];
   uint32_t u = (uint32_t)rgba;
-  return [UIColor colorWithRed:((u >> 24) & 255) / 255.0
-                         green:((u >> 16) & 255) / 255.0
-                          blue:((u >> 8) & 255) / 255.0
-                         alpha:(u & 255) / 255.0];
+  uint32_t slot = (u ^ (u >> 8) ^ (u >> 16) ^ (u >> 24)) & 63U;
+  if (cacheValid[slot] && cacheKeys[slot] == rgba)
+    return cacheVals[slot];
+  UIColor *c = [UIColor colorWithRed:((u >> 24) & 255) / 255.0
+                               green:((u >> 16) & 255) / 255.0
+                                blue:((u >> 8) & 255) / 255.0
+                               alpha:(u & 255) / 255.0];
+  cacheKeys[slot] = rgba;
+  cacheValid[slot] = YES;
+  cacheVals[slot] = c;
+  return c;
 }
 static UIFontWeight weight(int32_t w) {
   if (w >= 800)
@@ -76,6 +86,7 @@ static UIFontWeight weight(int32_t w) {
   if (vc && vc.alienHost) {
     (void)am_ios_host_send_dismiss_modal(vc.alienHost, self.viewEpoch,
                                          self.resultingDepth, 0);
+    [vc dispatchCommittedEffects];
   }
 }
 @end
@@ -147,8 +158,20 @@ static UIFontWeight weight(int32_t w) {
 @property(nonatomic) BOOL isIcon;
 @property(nonatomic) BOOL hasFgColor;
 @property(nonatomic, strong) UIColor *fgColor;
+@property(nonatomic) int32_t lastFgRgba;
+@property(nonatomic) BOOL hasFgRgba;
 @property(nonatomic) int32_t lastBgRgba;
 @property(nonatomic) BOOL hasBgRgba;
+@property(nonatomic) int32_t lastBorderRgba;
+@property(nonatomic) BOOL hasBorderRgba;
+@property(nonatomic) int32_t lastBorderWQ4;
+@property(nonatomic) BOOL hasBorderWQ4;
+@property(nonatomic) int32_t lastRadiusQ4;
+@property(nonatomic) BOOL hasRadiusQ4;
+@property(nonatomic) int32_t lastOpacityQ8;
+@property(nonatomic) BOOL hasOpacityQ8;
+@property(nonatomic) BOOL hasFontSize;
+@property(nonatomic) BOOL hasFontWeight;
 @property(nonatomic) int32_t imageFit;
 @property(nonatomic) BOOL hasImageFit;
 @property(nonatomic) BOOL chromeTinted;
@@ -164,10 +187,35 @@ static UIFontWeight weight(int32_t w) {
 @implementation AMUIKitDismissControl
 @end
 
+@interface AMUIKitViewController (AMAnimTick)
+- (void)onAnimDisplayLink:(CADisplayLink *)link;
+@end
+
+@interface AMUIKitDisplayLinkProxy : NSObject
+@property(nonatomic, weak) AMUIKitViewController *target;
+@end
+@implementation AMUIKitDisplayLinkProxy
+- (void)onTick:(CADisplayLink *)link {
+  AMUIKitViewController *vc = self.target;
+  if (vc) {
+    [vc onAnimDisplayLink:link];
+  } else {
+    [link invalidate];
+  }
+}
+@end
+
 @interface AMUIKitViewController () <UITextFieldDelegate, UIScrollViewDelegate> {
 @package
   AMUIKitNodeMap _nodes;
+  AmAnimEngine _animEngine;
+  AmAnimHandle _animSlotHandles[AM_ANIM_MAX_SLOTS];
+  uint64_t _animHeroMask;
+  AmHeroRect _animHeroFrom[AM_ANIM_MAX_SLOTS];
+  AmHeroRect _animHeroTo[AM_ANIM_MAX_SLOTS];
+  CFTimeInterval _animLastTs;
 }
+@property(nonatomic, strong) CADisplayLink *animDisplayLink;
 @property(nonatomic) AmIosHost *alienHost;
 @property(nonatomic) uint32_t uiProfile;
 @property(nonatomic, strong) UIView *rootNodeView;
@@ -568,285 +616,7 @@ static int ui_destroy(void *c, uint32_t id) {
   node_map_erase(&v->_nodes, id);
   return AM_OK;
 }
-static NSString *sfSymbolForIcon(NSString *name) {
-  static NSDictionary<NSString *, NSString *> *map = nil;
-  if (!map) {
-    map = @{
-      @"heart": @"heart",
-      @"heart.fill": @"heart.fill",
-      @"comment": @"bubble.right",
-      @"share": @"square.and.arrow.up",
-      @"send": @"paperplane",
-      @"bookmark": @"bookmark",
-      @"bookmark.fill": @"bookmark.fill",
-      @"more": @"ellipsis",
-      @"home": @"house",
-      @"home.fill": @"house.fill",
-      @"feed": @"photo.stack.fill",
-      @"worlds": @"globe.americas",
-      @"worlds.fill": @"globe.americas.fill",
-      @"albums": @"square.grid.2x2",
-      @"albums.fill": @"square.grid.2x2.fill",
-      @"studio": @"slider.horizontal.3",
-      @"search": @"magnifyingglass",
-      @"add": @"plus.circle",
-      @"bell": @"bell",
-      @"camera": @"camera",
-      @"verified": @"checkmark.seal.fill",
-      @"sparkles": @"sparkles",
-      @"pin": @"mappin.and.ellipse",
-      @"refresh": @"arrow.clockwise",
-      @"sun": @"sun.max.fill",
-      @"moon": @"moon.stars.fill",
-      @"expand": @"arrow.up.left.and.arrow.down.right",
-    };
-  }
-  return map[name] ?: name;
-}
-
-static NSCache<NSString *, UIImage *> *photoAssetCache(void) {
-  static NSCache<NSString *, UIImage *> *cache = nil;
-  if (!cache) {
-    cache = [NSCache new];
-    cache.countLimit = 64;
-  }
-  return cache;
-}
-
-static BOOL rgbaIsDark(int32_t x) {
-  uint32_t u = (uint32_t)x;
-  double r = (double)((u >> 24) & 0xFF) / 255.0;
-  double g = (double)((u >> 16) & 0xFF) / 255.0;
-  double b = (double)((u >> 8) & 0xFF) / 255.0;
-  return (0.299 * r + 0.587 * g + 0.114 * b) < 0.28;
-}
-
-static BOOL chromeOwnsBackground(NSString *role) {
-  return [role isEqualToString:@"chrome:nav"] ||
-         [role isEqualToString:@"chrome:tabbar"] ||
-         [role isEqualToString:@"chrome:glass_pill"] ||
-         [role isEqualToString:@"chrome:tab_active"] ||
-         [role isEqualToString:@"chrome:chip"] ||
-         [role isEqualToString:@"chrome:chip_active"] ||
-         [role isEqualToString:@"chrome:action_btn"] ||
-         [role isEqualToString:@"chrome:fab"];
-}
-
-static void tintIOSDescendants(UIView *v, UIColor *c, BOOL setTextColor);
-
-static void syncChromeLayout(AMUIKitViewController *vc, AMUIKitNode *n) {
-  if (!n.chromeTinted) {
-    if ([n.chromeRole isEqualToString:@"chrome:tab_active"]) {
-      tintIOSDescendants(n.view, UIColor.systemBlueColor, YES);
-      n.chromeTinted = YES;
-    } else if ([n.chromeRole isEqualToString:@"chrome:chip_active"]) {
-      tintIOSDescendants(n.view, UIColor.whiteColor, YES);
-      n.chromeTinted = YES;
-    }
-  }
-  if (!n.blurView)
-    return;
-  CGRect f = n.view.bounds;
-  UIEdgeInsets sa = vc.viewIfLoaded ? vc.view.safeAreaInsets : UIEdgeInsetsZero;
-  if ([n.chromeRole isEqualToString:@"chrome:nav"]) {
-    f.origin.y -= sa.top;
-    f.size.height += sa.top;
-  } else if ([n.chromeRole isEqualToString:@"chrome:tabbar"]) {
-    /* iOS 26 Liquid Glass floating capsule bar when tall enough, else full safe bottom chrome. */
-    if (f.size.width >= 200.0 && f.size.height >= 44.0) {
-      f = CGRectInset(f, 12.0, 4.0);
-      n.blurView.layer.cornerRadius = MIN(26.0, f.size.height * 0.5);
-      if (@available(iOS 13.0, *))
-        n.blurView.layer.cornerCurve = kCACornerCurveContinuous;
-      n.blurView.clipsToBounds = YES;
-      n.blurView.layer.borderWidth = 0.5;
-      n.blurView.layer.borderColor =
-          [[UIColor separatorColor] colorWithAlphaComponent:0.35].CGColor;
-    } else {
-      f.size.height += sa.bottom;
-    }
-  }
-  n.blurView.frame = f;
-  if ([n.chromeRole isEqualToString:@"chrome:glass_pill"]) {
-    n.blurView.layer.cornerRadius = n.view.layer.cornerRadius;
-    n.blurView.clipsToBounds = YES;
-  }
-}
-
-
-static void tintIOSDescendants(UIView *v, UIColor *c, BOOL setTextColor) {
-  for (UIView *sub in v.subviews) {
-    if ([sub isKindOfClass:[UIImageView class]]) {
-      sub.tintColor = c;
-    } else if (setTextColor && [sub isKindOfClass:[UILabel class]]) {
-      ((UILabel *)sub).textColor = c;
-    }
-    tintIOSDescendants(sub, c, setTextColor);
-  }
-}
-
-static void updateChromeCardAppearance(AMUIKitNode *n, BOOL dark) {
-  UIView *v = n.view;
-  if (@available(iOS 13.0, *))
-    v.layer.cornerCurve = kCACornerCurveContinuous;
-  if (dark) {
-    v.layer.borderWidth = 0.5;
-    v.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.10].CGColor;
-    v.layer.shadowOpacity = 0.0f;
-  } else {
-    v.layer.borderWidth = 0.0;
-    v.layer.shadowColor = UIColor.blackColor.CGColor;
-    v.layer.shadowOpacity = 0.06f;
-    v.layer.shadowRadius = 10.0;
-    v.layer.shadowOffset = CGSizeMake(0, 3);
-  }
-}
-
-static void applyChromeRootTheme(AMUIKitViewController *vc, AMUIKitNode *n, BOOL dark) {
-  UIUserInterfaceStyle st = dark ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
-  BOOL styleChanged = (vc.overrideUserInterfaceStyle != st);
-  UIColor *canvas = dark ? UIColor.blackColor : UIColor.systemGroupedBackgroundColor;
-  [CATransaction begin];
-  [CATransaction setDisableActions:YES];
-  if (styleChanged) {
-    vc.themeSwitching = YES;
-    vc.overrideUserInterfaceStyle = st;
-    [vc setNeedsStatusBarAppearanceUpdate];
-    __weak AMUIKitViewController *wvc = vc;
-    dispatch_async(dispatch_get_main_queue(), ^{
-      AMUIKitViewController *svc = wvc;
-      if (svc) svc.themeSwitching = NO;
-    });
-  }
-  vc.view.backgroundColor = canvas;
-  n.view.backgroundColor = canvas;
-  if (styleChanged) {
-    AMUIKitNode *other;
-    for (uint32_t i = 0; (other = node_map_next(&vc->_nodes, &i));) {
-      if (other != n && [other.chromeRole isEqualToString:@"chrome:card"]) {
-        updateChromeCardAppearance(other, dark);
-      }
-    }
-  }
-  [CATransaction commit];
-}
-
-static void applyChromeRole(AMUIKitViewController *vc, AMUIKitNode *n, NSString *role) {
-  BOOL sameRole = (n.chromeRole && [n.chromeRole isEqualToString:role]);
-  n.chromeRole = role;
-  if (!sameRole)
-    n.chromeTinted = NO;
-  UIView *v = n.view;
-  if ([role isEqualToString:@"chrome:root"]) {
-    v.clipsToBounds = NO;
-    if (n.hasBgRgba) {
-      applyChromeRootTheme(vc, n, rgbaIsDark(n.lastBgRgba));
-    }
-  } else if ([role isEqualToString:@"chrome:nav"] || [role isEqualToString:@"chrome:tabbar"]) {
-    v.clipsToBounds = NO;
-    v.backgroundColor = UIColor.clearColor;
-    if (!n.blurView) {
-      UIBlurEffectStyle bs = [role isEqualToString:@"chrome:tabbar"]
-                                 ? UIBlurEffectStyleSystemMaterial
-                                 : UIBlurEffectStyleSystemChromeMaterial;
-      UIBlurEffect *fx = [UIBlurEffect effectWithStyle:bs];
-      UIVisualEffectView *bv = [[UIVisualEffectView alloc] initWithEffect:fx];
-      bv.userInteractionEnabled = NO;
-      [v insertSubview:bv atIndex:0];
-      n.blurView = bv;
-    }
-    if ([role isEqualToString:@"chrome:tabbar"]) {
-      v.layer.shadowColor = UIColor.blackColor.CGColor;
-      v.layer.shadowOpacity = 0.14f;
-      v.layer.shadowRadius = 14.0;
-      v.layer.shadowOffset = CGSizeMake(0, 4);
-    }
-    syncChromeLayout(vc, n);
-  } else if ([role isEqualToString:@"chrome:glass_pill"]) {
-    v.backgroundColor = UIColor.clearColor;
-    v.layer.borderWidth = 0.5;
-    v.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.26].CGColor;
-    if (!n.blurView) {
-      UIBlurEffect *fx = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
-      UIVisualEffectView *bv = [[UIVisualEffectView alloc] initWithEffect:fx];
-      bv.userInteractionEnabled = NO;
-      [v insertSubview:bv atIndex:0];
-      n.blurView = bv;
-    }
-    syncChromeLayout(vc, n);
-  } else if ([role isEqualToString:@"chrome:tab_active"]) {
-    /* iOS 26 Liquid Glass active tab pill: subtle translucent Cupertino systemBlue glow. */
-    v.backgroundColor = [[UIColor systemBlueColor] colorWithAlphaComponent:0.15];
-    tintIOSDescendants(v, UIColor.systemBlueColor, YES);
-    v.layer.cornerRadius = 18.0;
-    if (@available(iOS 13.0, *))
-      v.layer.cornerCurve = kCACornerCurveContinuous;
-  } else if ([role isEqualToString:@"chrome:chip"]) {
-    v.backgroundColor = UIColor.secondarySystemFillColor;
-    v.layer.borderWidth = 0.5;
-    v.layer.borderColor = [[UIColor separatorColor] colorWithAlphaComponent:0.22].CGColor;
-    if (@available(iOS 13.0, *))
-      v.layer.cornerCurve = kCACornerCurveContinuous;
-  } else if ([role isEqualToString:@"chrome:chip_active"]) {
-    v.backgroundColor = UIColor.systemBlueColor;
-    v.layer.borderWidth = 0.0;
-    tintIOSDescendants(v, UIColor.whiteColor, YES);
-    if (@available(iOS 13.0, *))
-      v.layer.cornerCurve = kCACornerCurveContinuous;
-  } else if ([role isEqualToString:@"chrome:action_btn"]) {
-    v.backgroundColor = UIColor.secondarySystemFillColor;
-    if (@available(iOS 13.0, *))
-      v.layer.cornerCurve = kCACornerCurveContinuous;
-  } else if ([role isEqualToString:@"chrome:fab"]) {
-    v.backgroundColor = UIColor.systemBlueColor;
-    v.layer.shadowColor = UIColor.systemBlueColor.CGColor;
-    v.layer.shadowOpacity = 0.30f;
-    v.layer.shadowRadius = 10.0;
-    v.layer.shadowOffset = CGSizeMake(0, 4);
-    if (@available(iOS 13.0, *))
-      v.layer.cornerCurve = kCACornerCurveContinuous;
-  } else if ([role isEqualToString:@"chrome:card"]) {
-    updateChromeCardAppearance(n, vc.overrideUserInterfaceStyle == UIUserInterfaceStyleDark);
-  } else if ([role isEqualToString:@"chrome:heart_burst"]) {
-    v.layer.shadowColor = UIColor.blackColor.CGColor;
-    v.layer.shadowOpacity = 0.42f;
-    v.layer.shadowRadius = 10.0;
-    v.layer.shadowOffset = CGSizeMake(0, 4);
-    if (n.kind == AM_VIEW_IMAGE) {
-      UIImageSymbolConfiguration *cfg =
-          [UIImageSymbolConfiguration configurationWithPointSize:68.0 weight:UIImageSymbolWeightSemibold];
-      UIImage *sym = [UIImage systemImageNamed:@"heart.fill" withConfiguration:cfg];
-      ((UIImageView *)v).image = [sym imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-    }
-  }
-}
-
-/* Normative bounds + center frame application (NEVER view.frame, ALIEN-UI-DESIGN §2.2.B). */
-static void applyFrame(AMUIKitViewController *vc, AMUIKitNode *n) {
-  CGRect frame = n.layoutFrame;
-  UIScrollView *body = n.presentationContent;
-  BOOL presented = body && n.view.superview == body;
-  if (presented)
-    frame.origin.y -= pt(q4(vc.view.safeAreaInsets.top));
-  CGRect targetBounds = CGRectMake(0, 0, frame.size.width, frame.size.height);
-  CGPoint targetCenter = CGPointMake(frame.origin.x + frame.size.width * 0.5,
-                                     frame.origin.y + frame.size.height * 0.5);
-  if (!CGRectEqualToRect(n.view.bounds, targetBounds))
-    n.view.bounds = targetBounds;
-  if (!CGPointEqualToPoint(n.view.center, targetCenter))
-    n.view.center = targetCenter;
-  syncChromeLayout(vc, n);
-  if (n.kind == AM_VIEW_NATIVE && n.nativeHostedView) {
-    n.nativeHostedView.frame = n.view.bounds;
-  }
-  n.hasAppliedInitialFrame = YES;
-  if (presented) {
-    CGSize extent = CGSizeMake(MAX(0, CGRectGetMaxX(frame)),
-                               MAX(0, CGRectGetMaxY(frame)));
-    if (!CGSizeEqualToSize(body.contentSize, extent))
-      body.contentSize = extent;
-  }
-}
+#include "AMUIKitHostChrome.h"
 
 static int ui_root(void *c, uint32_t id) {
   AMUIKitViewController *v = VC(c);
@@ -938,9 +708,17 @@ static int ui_frame(void *c, uint32_t id, int32_t x, int32_t y, int32_t w,
   AMUIKitNode *n = N(vc, id);
   if (!n)
     return AM_ERR_INVALID;
+  CGRect next = CGRectMake(pt(x), pt(y), pt(w), pt(h));
+  BOOL needsChromeSync = n.blurView != nil ||
+      (!n.chromeTinted &&
+       ([n.chromeRole isEqualToString:@"chrome:tab_active"] ||
+        [n.chromeRole isEqualToString:@"chrome:chip_active"]));
+  if (n.hasAppliedInitialFrame && !n.presentationContent && !needsChromeSync &&
+      CGRectEqualToRect(n.layoutFrame, next))
+    return AM_OK;
   BOOL wasSuppressed = vc.suppressCallbacks;
   vc.suppressCallbacks = YES;
-  n.layoutFrame = CGRectMake(pt(x), pt(y), pt(w), pt(h));
+  n.layoutFrame = next;
   applyFrame(vc, n);
   if (n.kind == AM_VIEW_SCROLL_VIEW || n.kind == AM_VIEW_LAZY_LIST) {
     UIScrollView *s = (UIScrollView *)n.view;
@@ -969,10 +747,20 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
     if (chromeOwnsBackground(n.chromeRole))
       break;
     UIColor *bg = color(x);
-    applyVisualProps(vc, n, ^{ v.backgroundColor = bg; }, YES);
+    if (vc.suppressAnimations || vc.themeSwitching ||
+        am_ios_host_is_bulk_update(vc.alienHost) ||
+        !n.hasAppliedInitialFrame || n.animDurationMs <= 0) {
+      v.backgroundColor = bg;
+    } else {
+      applyVisualProps(vc, n, ^{ v.backgroundColor = bg; }, YES);
+    }
     break;
   }
   case AM_PROP_FG_RGBA:
+    if (n.hasFgRgba && n.lastFgRgba == x)
+      break;
+    n.lastFgRgba = x;
+    n.hasFgRgba = YES;
     n.fgColor = color(x);
     n.hasFgColor = YES;
     if (n.kind == AM_VIEW_TEXT)
@@ -985,28 +773,57 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
       ((UIImageView *)v).tintColor = n.fgColor;
     break;
   case AM_PROP_FONT_SIZE_Q4:
+    if (n.hasFontSize && n.fontSize == x)
+      break;
     n.fontSize = x;
+    n.hasFontSize = YES;
     applyFont(n);
     break;
   case AM_PROP_FONT_WEIGHT:
+    if (n.hasFontWeight && n.fontWeight == x)
+      break;
     n.fontWeight = x;
+    n.hasFontWeight = YES;
     applyFont(n);
     break;
   case AM_PROP_RADIUS_Q4:
+    if (n.hasRadiusQ4 && n.lastRadiusQ4 == x)
+      break;
+    n.lastRadiusQ4 = x;
+    n.hasRadiusQ4 = YES;
     v.layer.cornerRadius = pt(x);
     if (@available(iOS 13.0, *))
       v.layer.cornerCurve = kCACornerCurveContinuous;
-    syncChromeLayout(vc, n);
+    if (n.blurView || !n.chromeTinted)
+      syncChromeLayout(vc, n);
     break;
   case AM_PROP_BORDER_W_Q4:
+    if (n.hasBorderWQ4 && n.lastBorderWQ4 == x)
+      break;
+    n.lastBorderWQ4 = x;
+    n.hasBorderWQ4 = YES;
     v.layer.borderWidth = pt(x);
     break;
   case AM_PROP_BORDER_RGBA:
+    if (n.hasBorderRgba && n.lastBorderRgba == x)
+      break;
+    n.lastBorderRgba = x;
+    n.hasBorderRgba = YES;
     v.layer.borderColor = color(x).CGColor;
     break;
   case AM_PROP_OPACITY_Q8: {
+    if (n.hasOpacityQ8 && n.lastOpacityQ8 == x)
+      break;
+    n.lastOpacityQ8 = x;
+    n.hasOpacityQ8 = YES;
     CGFloat alpha = (CGFloat)x / 255.0;
-    applyVisualProps(vc, n, ^{ v.alpha = alpha; }, YES);
+    if (vc.suppressAnimations || vc.themeSwitching ||
+        am_ios_host_is_bulk_update(vc.alienHost) ||
+        !n.hasAppliedInitialFrame || n.animDurationMs <= 0) {
+      v.alpha = alpha;
+    } else {
+      applyVisualProps(vc, n, ^{ v.alpha = alpha; }, YES);
+    }
     break;
   }
   case AM_PROP_Z_INDEX:
@@ -1155,9 +972,11 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s,
     return AM_ERR_INVALID;
   NSString *x = S(s, z);
   if (p == AM_PROP_TEXT) {
-    if (n.kind == AM_VIEW_TEXT)
-      ((UILabel *)n.view).text = x;
-    else if (n.kind == AM_VIEW_BUTTON)
+    if (n.kind == AM_VIEW_TEXT) {
+      UILabel *lbl = (UILabel *)n.view;
+      if (!lbl.text || ![lbl.text isEqualToString:x])
+        lbl.text = x;
+    } else if (n.kind == AM_VIEW_BUTTON)
       [(UIButton *)n.view setTitle:x forState:UIControlStateNormal];
     else if (n.kind == AM_VIEW_TEXT_FIELD) {
       n.pendingText = x;
@@ -1173,10 +992,16 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s,
       CGFloat symPt = [n.chromeRole isEqualToString:@"chrome:heart_burst"] ? 68.0 : 20.0;
       UIImageSymbolWeight symW = ([sf hasSuffix:@".fill"] ? UIImageSymbolWeightSemibold
                                                           : UIImageSymbolWeightMedium);
-      UIImageSymbolConfiguration *cfg =
-          [UIImageSymbolConfiguration configurationWithPointSize:symPt weight:symW];
-      UIImage *sym = [UIImage systemImageNamed:sf withConfiguration:cfg];
-      iv.image = [sym imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+      NSString *sfKey = [NSString stringWithFormat:@"sf:%@:%.0f:%ld", sf, symPt, (long)symW];
+      UIImage *tmpl = [photoAssetCache() objectForKey:sfKey];
+      if (!tmpl) {
+        UIImageSymbolConfiguration *cfg =
+            [UIImageSymbolConfiguration configurationWithPointSize:symPt weight:symW];
+        UIImage *sym = [UIImage systemImageNamed:sf withConfiguration:cfg];
+        tmpl = [sym imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+        if (tmpl) [photoAssetCache() setObject:tmpl forKey:sfKey];
+      }
+      if (iv.image != tmpl) iv.image = tmpl;
       iv.contentMode = UIViewContentModeScaleAspectFit;
       iv.clipsToBounds = NO;
       iv.tintColor = n.hasFgColor ? n.fgColor : UIColor.labelColor;
@@ -1447,532 +1272,7 @@ static int ui_bind(void *c, uint32_t id, uint8_t ev, uint32_t hd, uint32_t ep,
 static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
   return ui_bind(c, id, AM_EV_TAP, hd, ep, 0, 0, 0);
 }
-static AMUIKitDismissControl *dismissControl(AMUIKitViewController *vc,
-                                             const AmIosPresentation *entry,
-                                             uint32_t depth,
-                                             NSString *title) {
-  AMUIKitDismissControl *button =
-      [[AMUIKitDismissControl alloc] initWithFrame:CGRectZero];
-  [button setTitleColor:vc.view.tintColor forState:UIControlStateNormal];
-  button.screenId = entry->screen_id;
-  button.resultingDepth = depth;
-  [button setTitle:title forState:UIControlStateNormal];
-  [button addTarget:vc
-                action:@selector(dismissPresentation:)
-      forControlEvents:UIControlEventTouchUpInside];
-  return button;
-}
-
-/* Keep chrome outside the clipped body. The outer scroll view exposes
- * overflow without changing the engine's viewport for any nested list. */
-static void attachPresentedBody(AMUIKitViewController *vc, AMUIKitNode *n,
-                                UIView *card, CGFloat top, CGFloat bottom) {
-  CGRect bounds = card.bounds;
-  UIScrollView *body = [[UIScrollView alloc] initWithFrame:CGRectMake(
-      0, top, bounds.size.width, MAX(0, bounds.size.height - top - bottom))];
-  body.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
-  body.scrollsToTop = NO;
-  body.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-                          UIViewAutoresizingFlexibleHeight;
-  body.clipsToBounds = YES;
-  [card addSubview:body];
-  n.presentationContent = body;
-  [body addSubview:n.view];
-  applyFrame(vc, n);
-}
-
-static BOOL nodeHasChromeNav(AMUIKitNode *n) {
-  if (!n) return NO;
-  if ([n.chromeRole isEqualToString:@"chrome:nav"]) return YES;
-  for (AMUIKitNode *c in n.children) {
-    if ([c.chromeRole isEqualToString:@"chrome:nav"]) return YES;
-  }
-  return NO;
-}
-
-static void animateNavPush(UIView *entering, UIView *underlay, uint8_t tx, CGFloat width) {
-  if (tx == 0 || UIAccessibilityIsReduceMotionEnabled()) return;
-  if (tx == 1) {
-    entering.alpha = 0.0;
-    [UIView animateWithDuration:0.22 delay:0 options:UIViewAnimationOptionCurveEaseOut
-                     animations:^{ entering.alpha = 1.0; } completion:nil];
-    return;
-  }
-  entering.transform = CGAffineTransformMakeTranslation(width, 0);
-  entering.layer.shadowColor = UIColor.blackColor.CGColor;
-  entering.layer.shadowOpacity = 0.32f;
-  entering.layer.shadowRadius = 16.0;
-  entering.layer.shadowOffset = CGSizeMake(-6.0, 0);
-  UISpringTimingParameters *tp = [[UISpringTimingParameters alloc] initWithDampingRatio:0.92 initialVelocity:CGVectorMake(0, 0)];
-  UIViewPropertyAnimator *anim = [[UIViewPropertyAnimator alloc] initWithDuration:0.34 timingParameters:tp];
-  [anim addAnimations:^{
-    entering.transform = CGAffineTransformIdentity;
-    if (underlay) underlay.transform = CGAffineTransformMakeTranslation(-width * 0.24, 0);
-  }];
-  [anim startAnimation];
-}
-
-static void animateNavPop(UIView *hostView, UIView *departing, UIView *underlay, uint8_t tx, CGFloat width) {
-  if (!hostView || !departing || tx == 0 || UIAccessibilityIsReduceMotionEnabled()) {
-    if (underlay) underlay.transform = CGAffineTransformIdentity;
-    return;
-  }
-  UIView *snap = [departing snapshotViewAfterScreenUpdates:NO];
-  if (!snap) {
-    if (underlay) underlay.transform = CGAffineTransformIdentity;
-    return;
-  }
-  snap.frame = departing.frame;
-  snap.userInteractionEnabled = NO;
-  snap.accessibilityElementsHidden = YES;
-  [hostView addSubview:snap];
-  if (underlay && tx == 2) underlay.transform = CGAffineTransformMakeTranslation(-width * 0.24, 0);
-  UISpringTimingParameters *tp = [[UISpringTimingParameters alloc] initWithDampingRatio:0.94 initialVelocity:CGVectorMake(0, 0)];
-  UIViewPropertyAnimator *anim = [[UIViewPropertyAnimator alloc] initWithDuration:0.30 timingParameters:tp];
-  [anim addAnimations:^{
-    if (tx == 1) snap.alpha = 0.0;
-    else snap.transform = CGAffineTransformMakeTranslation(width, 0);
-    if (underlay) underlay.transform = CGAffineTransformIdentity;
-  }];
-  [anim addCompletion:^(UIViewAnimatingPosition pos) {
-    (void)pos;
-    [snap removeFromSuperview];
-  }];
-  [anim startAnimation];
-}
-
-static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth,
-                      uint32_t ep) {
-  AMUIKitViewController *vc = VC(c);
-  NSUInteger oldNavCount = vc.modalViews.count;
-  UIView *prevTop = oldNavCount > 0 ? vc.modalViews.lastObject : nil;
-  uint8_t prevTopTx = prevTop ? (uint8_t)prevTop.tag : 0;
-  NSArray<NSNumber *> *oldIds = [vc.modalScreenIds copy];
-  BOOL samePrefix = (depth >= oldNavCount && oldNavCount > 0);
-  if (samePrefix) {
-    for (NSUInteger i = 0; i < oldNavCount; i++) {
-      if (oldIds[i].unsignedIntValue != es[i].screen_id || es[i].pres_kind != AM_PRES_NAV) {
-        samePrefix = NO;
-        break;
-      }
-    }
-  }
-  /* Fast path: identical AM_PRES_NAV stack prefix preserves existing overlays in place
-   * so likes/comments/scroll never flash, and animates only newly pushed nav screens. */
-  if (samePrefix && vc.presentedSheets.count == 0) {
-    BOOL allNav = YES;
-    for (uint32_t i = 0; i < depth; i++) {
-      if (es[i].pres_kind != AM_PRES_NAV) { allNav = NO; break; }
-    }
-    if (allNav) {
-      for (uint32_t i = (uint32_t)oldNavCount; i < depth; i++) {
-        AMUIKitNode *n = N(vc, es[i].root_node_id);
-        if (!n) return AM_ERR_INVALID;
-        UIView *underlay = vc.modalViews.count > 0 ? vc.modalViews.lastObject : vc.rootNodeView;
-        UIView *overlay = [[UIView alloc] initWithFrame:vc.view.bounds];
-        overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        overlay.accessibilityViewIsModal = (i + 1U == depth);
-        overlay.backgroundColor = UIColor.systemBackgroundColor;
-        overlay.tag = n.navTransition;
-        [overlay addSubview:n.view];
-        applyFrame(vc, n);
-        if (!nodeHasChromeNav(n)) {
-          NSString *title = S(es[i].title_utf8, es[i].title_len);
-          AMUIKitDismissControl *dismiss = dismissControl(vc, &es[i], i, @"Back");
-          dismiss.viewEpoch = ep;
-          UIView *bar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, overlay.bounds.size.width, 56)];
-          bar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-          bar.backgroundColor = UIColor.secondarySystemBackgroundColor;
-          UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(72, 0, MAX(0, bar.bounds.size.width - 144), 56)];
-          label.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-          label.textAlignment = NSTextAlignmentCenter;
-          label.text = title;
-          dismiss.frame = CGRectMake(8, 8, 64, 40);
-          [bar addSubview:label];
-          [bar addSubview:dismiss];
-          [overlay addSubview:bar];
-        }
-        [vc.view addSubview:overlay];
-        [vc.modalViews addObject:overlay];
-        [vc.modalScreenIds addObject:@(es[i].screen_id)];
-        animateNavPush(overlay, underlay, n.navTransition, vc.view.bounds.size.width);
-      }
-      for (NSUInteger i = 0; i < vc.modalViews.count; i++) {
-        vc.modalViews[i].accessibilityViewIsModal = (i + 1U == vc.modalViews.count);
-      }
-      return AM_OK;
-    }
-  }
-  /* Pop path: strict prefix pop of AM_PRES_NAV stack -> snapshot & slide departing screen out! */
-  BOOL isNavPop = (oldNavCount > depth && vc.presentedSheets.count == 0);
-  if (isNavPop) {
-    for (uint32_t i = 0; i < depth; i++) {
-      if (oldIds[i].unsignedIntValue != es[i].screen_id || es[i].pres_kind != AM_PRES_NAV) {
-        isNavPop = NO;
-        break;
-      }
-    }
-  }
-  if (isNavPop && prevTop) {
-    UIView *underlay = depth > 0 ? vc.modalViews[depth - 1] : vc.rootNodeView;
-    animateNavPop(vc.view, prevTop, underlay, prevTopTx, vc.view.bounds.size.width);
-    while (vc.modalViews.count > depth) {
-      [vc.modalViews.lastObject removeFromSuperview];
-      [vc.modalViews removeLastObject];
-      [vc.modalScreenIds removeLastObject];
-    }
-    if (vc.modalViews.count > 0) vc.modalViews.lastObject.accessibilityViewIsModal = YES;
-    return AM_OK;
-  }
-
-  for (AMUIKitSheetController *sc in vc.presentedSheets) {
-    if (sc.presentingViewController) [sc dismissViewControllerAnimated:NO completion:nil];
-  }
-  [vc.presentedSheets removeAllObjects];
-  for (UIView *v in vc.modalViews)
-    [v removeFromSuperview];
-  [vc.modalViews removeAllObjects];
-  [vc.modalScreenIds removeAllObjects];
-  if (vc.rootNodeView) vc.rootNodeView.transform = CGAffineTransformIdentity;
-  for (uint32_t i = 0; i < depth; i++) {
-    AMUIKitNode *n = N(vc, es[i].root_node_id);
-    if (!n)
-      return AM_ERR_INVALID;
-    UIView *overlay = [[UIView alloc] initWithFrame:vc.view.bounds];
-    overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-                               UIViewAutoresizingFlexibleHeight;
-    overlay.accessibilityViewIsModal = i + 1U == depth;
-    NSString *title = S(es[i].title_utf8, es[i].title_len);
-    AMUIKitDismissControl *dismiss =
-        dismissControl(vc, &es[i], i, @"Dismiss");
-    dismiss.viewEpoch = ep;
-
-    if (es[i].pres_kind == AM_PRES_NAV) {
-      overlay.backgroundColor = UIColor.systemBackgroundColor;
-      overlay.tag = n.navTransition;
-      [overlay addSubview:n.view];
-      applyFrame(vc, n);
-      if (!nodeHasChromeNav(n)) {
-        UIView *bar = [[UIView alloc]
-            initWithFrame:CGRectMake(0, 0, overlay.bounds.size.width, 56)];
-        bar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-        bar.backgroundColor = UIColor.secondarySystemBackgroundColor;
-        UILabel *label = [[UILabel alloc]
-            initWithFrame:CGRectMake(72, 0, MAX(0, bar.bounds.size.width - 144),
-                                     56)];
-        label.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-        label.textAlignment = NSTextAlignmentCenter;
-        label.text = title;
-        dismiss.frame = CGRectMake(8, 8, 64, 40);
-        [dismiss setTitle:@"Back" forState:UIControlStateNormal];
-        [bar addSubview:label];
-        [bar addSubview:dismiss];
-        [overlay addSubview:bar];
-      }
-      if (oldNavCount == 0 && i + 1U == depth) {
-        UIView *underlay = i > 0 ? vc.modalViews.lastObject : vc.rootNodeView;
-        animateNavPush(overlay, underlay, n.navTransition, vc.view.bounds.size.width);
-      }
-    } else if (es[i].pres_kind == AM_PRES_SHEET) {
-      /* On iOS 16+ with an attached window under AM_PROFILE_UI_V1, present a
-       * native UISheetPresentationController (custom detent + dismiss guard).
-       * Pre-iOS-16 or pre-window-attachment frames fall through to the overlay
-       * sheet container below so presentation state stays deterministic. */
-      if (vc.uiProfile == AM_PROFILE_UI_V1 && vc.viewIfLoaded.window != nil) {
-        if (@available(iOS 16.0, *)) {
-          AMUIKitSheetController *sc = [[AMUIKitSheetController alloc] init];
-          sc.hostVC = vc;
-          sc.screenId = es[i].screen_id;
-          sc.viewEpoch = ep;
-          sc.resultingDepth = i;
-          sc.modalPresentationStyle = UIModalPresentationPageSheet;
-          sc.modalInPresentation = YES;
-          sc.view.backgroundColor = UIColor.systemBackgroundColor;
-          UIScrollView *body = [[UIScrollView alloc] initWithFrame:sc.view.bounds];
-          body.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-          body.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
-          [sc.view addSubview:body];
-          sc.bodyScroll = body;
-          n.presentationContent = body;
-          [body addSubview:n.view];
-          applyFrame(vc, n);
-          UISheetPresentationController *sp = sc.sheetPresentationController;
-          if (sp) {
-            sp.delegate = sc;
-            CGFloat largeH = MAX(120.0, n.layoutFrame.size.height);
-            UISheetPresentationControllerDetent *largeDetent =
-                [UISheetPresentationControllerDetent
-                    customDetentWithIdentifier:@"alien.sheet.large"
-                                      resolver:^CGFloat(id<UISheetPresentationControllerDetentResolutionContext> ctx) {
-                                        return MIN(largeH, ctx.maximumDetentValue);
-                                      }];
-            UISheetPresentationControllerDetent *medDetent =
-                [UISheetPresentationControllerDetent mediumDetent];
-            if (n.sheetDetent == AM_SHEET_DETENT_MEDIUM) {
-              sp.detents = @[medDetent];
-            } else if (n.sheetDetent == AM_SHEET_DETENT_MEDIUM_AND_LARGE) {
-              sp.detents = @[medDetent, largeDetent];
-              sp.selectedDetentIdentifier = UISheetPresentationControllerDetentIdentifierMedium;
-            } else {
-              sp.detents = @[largeDetent];
-            }
-            sp.prefersGrabberVisible = YES;
-          }
-          UIViewController *presenter = vc;
-          while (presenter.presentedViewController) presenter = presenter.presentedViewController;
-          [presenter presentViewController:sc animated:YES completion:nil];
-          [vc.presentedSheets addObject:sc];
-          [vc.modalScreenIds addObject:@(es[i].screen_id)];
-          continue;
-        }
-      }
-      overlay.backgroundColor = [UIColor colorWithWhite:0 alpha:0.35];
-      AMUIKitDismissControl *backdrop =
-          dismissControl(vc, &es[i], i, @"");
-      backdrop.viewEpoch = ep;
-      backdrop.frame = overlay.bounds;
-      backdrop.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-                                  UIViewAutoresizingFlexibleHeight;
-      [overlay addSubview:backdrop];
-      UIView *card = [[UIView alloc]
-          initWithFrame:CGRectInset(overlay.bounds, 20, 48)];
-      card.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-                              UIViewAutoresizingFlexibleHeight;
-      card.backgroundColor = UIColor.systemBackgroundColor;
-      card.layer.cornerRadius = 16;
-      UILabel *label = [[UILabel alloc]
-          initWithFrame:CGRectMake(20, 8, MAX(0, card.bounds.size.width - 100),
-                                   44)];
-      label.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-      label.text = title;
-      dismiss.frame = CGRectMake(MAX(0, card.bounds.size.width - 80), 8, 72, 44);
-      dismiss.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
-      attachPresentedBody(vc, n, card, 56, 0);
-      [card addSubview:label];
-      [card addSubview:dismiss];
-      [overlay addSubview:card];
-    } else if (es[i].pres_kind == AM_PRES_ALERT) {
-      overlay.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45];
-      AMUIKitDismissControl *backdrop =
-          dismissControl(vc, &es[i], i, @"");
-      backdrop.viewEpoch = ep;
-      backdrop.frame = overlay.bounds;
-      backdrop.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-                                  UIViewAutoresizingFlexibleHeight;
-      [overlay addSubview:backdrop];
-      CGFloat width = MIN(320, MAX(200, overlay.bounds.size.width - 48));
-      UIView *card = [[UIView alloc]
-          initWithFrame:CGRectMake((overlay.bounds.size.width - width) / 2,
-                                   (overlay.bounds.size.height - 240) / 2,
-                                   width, 240)];
-      card.autoresizingMask = UIViewAutoresizingFlexibleTopMargin |
-                              UIViewAutoresizingFlexibleBottomMargin |
-                              UIViewAutoresizingFlexibleLeftMargin |
-                              UIViewAutoresizingFlexibleRightMargin;
-      card.backgroundColor = UIColor.systemBackgroundColor;
-      card.layer.cornerRadius = 14;
-      UILabel *label = [[UILabel alloc]
-          initWithFrame:CGRectMake(20, 12, width - 40, 44)];
-      label.textAlignment = NSTextAlignmentCenter;
-      label.text = title;
-      dismiss.frame = CGRectMake(20, 188, width - 40, 40);
-      attachPresentedBody(vc, n, card, 56, 52);
-      [card addSubview:label];
-      [card addSubview:dismiss];
-      [overlay addSubview:card];
-    } else {
-      return AM_ERR_INVALID;
-    }
-    [vc.view addSubview:overlay];
-    [vc.modalViews addObject:overlay];
-    [vc.modalScreenIds addObject:@(es[i].screen_id)];
-  }
-  return AM_OK;
-}
-/* Only discontinuities may stop native motion. Cancel while delegate
- * callbacks are suppressed, then change the physical projection. */
-static void stopNativeScroll(UIScrollView *s) {
-#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 170400
-  if (@available(iOS 17.4, *)) {
-    [s stopScrollingAndZooming];
-    return;
-  }
-#endif
-  if (s.scrollEnabled) {
-    s.scrollEnabled = NO;
-    s.scrollEnabled = YES;
-  }
-}
-
-static CGPoint physicalOffset(AMUIKitNode *n, UIScrollView *s, int64_t y) {
-  CGFloat maxY = MAX(0, s.contentSize.height - s.bounds.size.height);
-  CGFloat offset = n.scrollParked ? 0 : (CGFloat)(y - n.logicalBase) / 16.0;
-  return CGPointMake(0, MIN(maxY, MAX(0, offset)));
-}
-
-static BOOL windowCoversNativeOffset(UIScrollView *s, const AmIosListWindow *w,
-                                     int64_t surface, int32_t viewport) {
-  int64_t y = am_clamp_i64(w->logical_base_y_q4 + q4(s.contentOffset.y),
-      0, MAX(INT64_C(0), w->content_h_q4 - viewport));
-  int64_t span = (int64_t)(w->end_idx - w->first_idx) * w->item_h_q4;
-  return am_lazy_is_viewport_covered(y, w->content_h_q4, viewport,
-      w->logical_base_y_q4, surface, w->window_origin_y_q4, span);
-}
-
-static int ui_window(void *c, uint32_t id, const AmIosListWindow *w) {
-  AMUIKitViewController *vc = VC(c);
-  AMUIKitNode *n = N(vc, id);
-  if (!n || n.kind != AM_VIEW_LAZY_LIST)
-    return AM_ERR_INVALID;
-  UIScrollView *s = (UIScrollView *)n.view;
-  int32_t viewport = q4(s.bounds.size.height);
-  BOOL parked = viewport <= 0;
-  /* Use the same scale as validation, even for detached presentation roots. */
-  int64_t surface = am_lazy_phys_surface_q4(vc.displayScaleQ4);
-  CGSize size = CGSizeMake(s.bounds.size.width,
-      pt((int32_t)MIN(surface, w->content_h_q4)));
-  BOOL reanchor = n.scrollParked != parked ||
-      n.logicalBase != w->logical_base_y_q4 || n.windowJumpSeq != w->jump_seq ||
-      !CGSizeEqualToSize(s.contentSize, size) ||
-      (parked ? !CGPointEqualToPoint(s.contentOffset, CGPointZero)
-              : !windowCoversNativeOffset(s, w, surface, viewport));
-  n.scrollParked = parked;
-  n.logicalBase = w->logical_base_y_q4;
-  n.contentHeight = w->content_h_q4;
-  n.listId = w->list_id;
-  n.bindIncarnation = w->bind_incarnation;
-  n.scrollGen = w->scroll_gen;
-  n.jumpSeq = w->jump_seq;
-  n.windowJumpSeq = w->jump_seq;
-  n.committedScrollY = w->restore_scroll_y_q4;
-  if (reanchor) {
-    BOOL wasSuppressed = vc.suppressCallbacks;
-    vc.suppressCallbacks = YES;
-    stopNativeScroll(s);
-    if (!CGSizeEqualToSize(s.contentSize, size))
-      s.contentSize = size;
-    [s setContentOffset:physicalOffset(n, s, n.committedScrollY) animated:NO];
-    vc.suppressCallbacks = wasSuppressed;
-  }
-  if (parked)
-    return AM_OK;
-  __weak AMUIKitViewController *weakVC = vc;
-  __weak AMUIKitNode *weakNode = n;
-  dispatch_async(dispatch_get_main_queue(), ^{
-    [weakVC retryPendingScrollForNode:weakNode];
-  });
-  return AM_OK;
-}
-static int ui_scroll(void *c, uint32_t id, int64_t y, uint32_t seq,
-                     uint64_t incarnation, bool restore) {
-  (void)restore;
-  AMUIKitViewController *vc = VC(c);
-  AMUIKitNode *n = N(vc, id);
-  if (!n || ![n.view isKindOfClass:UIScrollView.class])
-    return AM_ERR_INVALID;
-  UIScrollView *s = (UIScrollView *)n.view;
-  BOOL wasSuppressed = vc.suppressCallbacks;
-  vc.suppressCallbacks = YES;
-  n.committedScrollY = y;
-  n.jumpSeq = seq;
-  n.bindIncarnation = incarnation;
-  if (n.kind == AM_VIEW_LAZY_LIST && q4(s.bounds.size.height) <= 0)
-    n.scrollParked = YES;
-  stopNativeScroll(s);
-  [s setContentOffset:physicalOffset(n, s, y) animated:NO];
-  vc.suppressCallbacks = wasSuppressed;
-  return AM_OK;
-}
-/* Pack (fid,fw,fs) into a single 64-bit key. fid and fw are 16-bit; fs is
- * 32-bit, so the tuple fits with zero collisions. */
-static NSNumber *measureAttrKey(uint16_t fid, uint16_t fw, int32_t fs) {
-  uint64_t k = ((uint64_t)fid << 48) | ((uint64_t)fw << 32) | (uint32_t)fs;
-  return @(k);
-}
-
-/* Build or reuse the cached (font, attributes-dict) bag for one
- * (fid,fw,fs) tuple. Called exclusively from ui_measure which runs on the
- * owner (main) thread; NSCache is internally synchronized, but we never
- * race the lookup+insert against a concurrent flush because flushing is
- * also main-thread-only. */
-static NSDictionary<NSAttributedStringKey, id> *
-measureAttrsFor(AMUIKitViewController *vc, uint16_t fid, uint16_t fw,
-                int32_t fs) {
-  NSCache<NSNumber *, NSDictionary<NSAttributedStringKey, id> *> *cache =
-      vc.measureAttrCache;
-  NSNumber *key = measureAttrKey(fid, fw, fs);
-  NSDictionary<NSAttributedStringKey, id> *attrs = [cache objectForKey:key];
-  if (attrs)
-    return attrs;
-  CGFloat scaled =
-      [[UIFontMetrics defaultMetrics] scaledValueForValue:pt(fs)];
-  UIFont *font = [UIFont systemFontOfSize:scaled weight:weight(fw)];
-  attrs = @{NSFontAttributeName : font};
-  [cache setObject:attrs forKey:key];
-  return attrs;
-}
-
-static int ui_measure(void *c, uint16_t fid, uint16_t fw, int32_t fs,
-                      int32_t mw, uint16_t ml, const uint8_t *s, uint16_t z,
-                      int32_t *ow, int32_t *oh) {
-  AMUIKitViewController *vc = VC(c);
-  NSString *x = S(s, z);
-  NSString *skey = nil;
-  if (z <= 160U) {
-    skey = [NSString stringWithFormat:@"%u:%u:%d:%d:%u:%@", fid, fw, fs, mw, ml, x];
-    NSNumber *cached = [vc.measureSizeCache objectForKey:skey];
-    if (cached) {
-      uint64_t packed = cached.unsignedLongLongValue;
-      *ow = (int32_t)(uint32_t)(packed >> 32);
-      *oh = (int32_t)(uint32_t)(packed & 0xFFFFFFFFULL);
-      return AM_OK;
-    }
-  }
-  NSDictionary<NSAttributedStringKey, id> *attrs =
-      measureAttrsFor(vc, fid, fw, fs);
-  UIFont *font = attrs[NSFontAttributeName];
-  CGRect r =
-      [x boundingRectWithSize:CGSizeMake(MAX(1, pt(mw)), CGFLOAT_MAX)
-                      options:NSStringDrawingUsesLineFragmentOrigin |
-                              NSStringDrawingUsesFontLeading
-                   attributes:attrs
-                      context:nil];
-  CGFloat lh = font.lineHeight;
-  if (ml && r.size.height > lh * ml)
-    r.size.height = lh * ml;
-  int32_t rw = MIN(mw, q4(ceil(r.size.width)));
-  int32_t rh = q4(ceil(r.size.height));
-  *ow = rw;
-  *oh = rh;
-  if (skey) {
-    uint64_t packed = ((uint64_t)(uint32_t)rw << 32) | (uint32_t)rh;
-    [vc.measureSizeCache setObject:@(packed) forKey:skey];
-  }
-  return AM_OK;
-}
-
-AMUIKitOps am_uikit_host_ops(void) {
-  AMUIKitOps o;
-  am_memset(&o, 0, sizeof(o));
-  o.reset_all = ui_reset;
-  o.create_view = ui_create;
-  o.destroy_view = ui_destroy;
-  o.set_root = ui_root;
-  o.insert_child = ui_insert;
-  o.remove_child = ui_remove;
-  o.move_child = ui_move;
-  o.set_frame = ui_frame;
-  o.set_prop_i32 = ui_i32;
-  o.set_prop_str = ui_str;
-  o.unset_prop = ui_unset;
-  o.bind_tap = ui_tap;
-  o.measure_text = ui_measure;
-  o.bind_event = ui_bind;
-  o.present_stack = ui_present;
-  o.list_window = ui_window;
-  o.scroll_to = ui_scroll;
-  return o;
-}
+#include "AMUIKitHostPresent.h"
 
 @implementation AMUIKitViewController
 - (instancetype)initWithPolicyMask:(uint32_t)mask {
@@ -2227,11 +1527,114 @@ AMUIKitOps am_uikit_host_ops(void) {
              ? UIStatusBarStyleLightContent
              : UIStatusBarStyleDarkContent;
 }
+#ifndef ALIEN_TOUCH_AOT_ONLY
 - (int)loadBytecodeData:(NSData *)d {
   return _alienHost && d.length
              ? am_ios_host_load_bytecode(_alienHost, d.bytes, d.length)
              : AM_ERR_INVALID;
 }
+#endif
+- (int)registerAotModule:(const AmAotVTable *)vtable {
+  return _alienHost && vtable
+             ? am_ios_host_register_aot(_alienHost, vtable)
+             : AM_ERR_INVALID;
+}
+#if !defined(ALIEN_TOUCH_RELEASE) && !defined(ALIEN_TOUCH_AOT_ONLY)
+- (int)hotReloadDiffWithBytecodeData:(NSData *)d {
+  if (!_alienHost || !d.length) return AM_ERR_INVALID;
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  int rc = am_ios_host_hot_reload_diff(_alienHost, d.bytes, d.length, NULL, 0);
+  [CATransaction commit];
+  if (rc == AM_OK) {
+    [self clearDevErrorHud];
+    [self dispatchCommittedEffects];
+  }
+  return rc;
+}
+- (int)hotReloadLiveWithBytecodeData:(NSData *)d flags:(uint32_t)flags {
+  if (!_alienHost || !d.length) return AM_ERR_INVALID;
+  AmLiveReloadReport rep;
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  int rc = am_ios_host_hot_reload_live(_alienHost, d.bytes, d.length, flags, &rep);
+  [CATransaction commit];
+  if (rc == AM_OK) {
+    [self clearDevErrorHud];
+    [self dispatchCommittedEffects];
+  }
+  return rc;
+}
+- (int)hotReloadDeltaAmdp:(NSData *)amdp
+                 baseAmbc:(NSData *)baseAmbc
+                    flags:(uint32_t)flags
+                  outAmbc:(NSData **)outAmbc {
+  if (!_alienHost || !amdp.length || !baseAmbc.length) return AM_ERR_INVALID;
+  if (baseAmbc.length > AM_BC_MAX_BYTES || amdp.length > AM_BC_MAX_BYTES) return AM_ERR_INVALID;
+  size_t cap = baseAmbc.length + amdp.length * 2U + 4096U;
+  if (cap > AM_BC_MAX_BYTES) cap = AM_BC_MAX_BYTES;
+  NSMutableData *patched = [NSMutableData dataWithLength:cap];
+  if (!patched) return AM_ERR_OOM;
+  size_t patchedLen = 0;
+  int rc = am_bc_apply_delta(baseAmbc.bytes, baseAmbc.length,
+                             amdp.bytes, amdp.length,
+                             patched.mutableBytes, cap, &patchedLen);
+  if (rc != AM_OK) return rc;
+  patched.length = patchedLen;
+  rc = [self hotReloadLiveWithBytecodeData:patched flags:flags];
+  if (rc == AM_OK && outAmbc != NULL) *outAmbc = [patched copy];
+  return rc;
+}
+- (void)showDevErrorHud:(NSString *)message {
+  static const NSInteger kAlienDevHudTag = 90142;
+  UIView *existing = [self.view viewWithTag:kAlienDevHudTag];
+  UILabel *lbl = [existing isKindOfClass:[UILabel class]] ? (UILabel *)existing : nil;
+  if (!lbl) {
+    lbl = [[UILabel alloc] initWithFrame:CGRectZero];
+    lbl.tag = kAlienDevHudTag;
+    lbl.numberOfLines = 3;
+    lbl.font = [UIFont monospacedSystemFontOfSize:11.0 weight:UIFontWeightSemibold];
+    lbl.textColor = [UIColor whiteColor];
+    lbl.backgroundColor = [UIColor colorWithRed:0.65 green:0.10 blue:0.12 alpha:0.94];
+    lbl.layer.cornerRadius = 10.0;
+    lbl.layer.masksToBounds = YES;
+    lbl.textAlignment = NSTextAlignmentLeft;
+    [self.view addSubview:lbl];
+  }
+  lbl.text = [NSString stringWithFormat:@"  AlienTouch: %@", message ?: @"compile error"];
+  CGFloat top = self.view.safeAreaInsets.top + 8.0;
+  CGFloat w = MAX(120.0, self.view.bounds.size.width - 24.0);
+  lbl.frame = CGRectMake(12.0, top, w, 46.0);
+  [self.view bringSubviewToFront:lbl];
+}
+- (void)clearDevErrorHud {
+  UIView *existing = [self.view viewWithTag:90142];
+  if (existing) [existing removeFromSuperview];
+}
+- (int)startGestureTape {
+  return _alienHost ? am_ios_host_tape_start(_alienHost) : AM_ERR_INVALID;
+}
+- (void)stopGestureTape {
+  if (_alienHost) (void)am_ios_host_tape_stop(_alienHost);
+}
+- (uint32_t)gestureTapeCount {
+  return _alienHost ? am_ios_host_tape_count(_alienHost) : 0U;
+}
+- (int)hotReloadReplayTapeWithBytecodeData:(NSData *)d flags:(uint32_t)flags {
+  if (!_alienHost || !d.length) return AM_ERR_INVALID;
+  AmTapeReplayReport rep;
+  int rc = am_ios_host_tape_replay_reload(_alienHost, d.bytes, d.length, flags, &rep);
+  if (rc == AM_OK) {
+    [self clearDevErrorHud];
+    [self dispatchCommittedEffects];
+  } else if (rep.failed_turn_idx >= 0) {
+    /* The host rolled back; keep the last good UI and name the trapping turn. */
+    [self showDevErrorHud:[NSString stringWithFormat:@"gesture replay trapped at turn %d (rc=%d)",
+                                                     (int)rep.failed_turn_idx, rc]];
+  }
+  return rc;
+}
+#endif
 - (void)gestureLongPress:(UILongPressGestureRecognizer *)g {
   if (g.state != UIGestureRecognizerStateBegan) return;
   AMUIKitNode *n = nodeForView(self, g.view);
@@ -2362,9 +1765,11 @@ AMUIKitOps am_uikit_host_ops(void) {
   AMUIKitNode *n = nodeForView(self, s);
   if (!n)
     return;
-  if (n->_handlers[AM_EV_TOGGLE])
+  if (n->_handlers[AM_EV_TOGGLE]) {
     (void)am_ios_host_send_toggle(_alienHost, n.nodeId, n->_handlers[AM_EV_TOGGLE],
                                   am_ios_host_view_epoch(_alienHost), s.on, 0);
+    [self dispatchCommittedEffects];
+  }
   /* The model may decline the toggle without emitting a property patch. */
   if (N(self, n.nodeId) == n && s.on != n.committedChecked) {
     _suppressCallbacks = YES;
@@ -2404,6 +1809,7 @@ AMUIKitOps am_uikit_host_ops(void) {
   if (rc == AM_OK) {
     /* An accepted edit need not echo TEXT/TEXT_REV in the patch. */
     n.committedText = f.text ?: @"";
+    [self dispatchCommittedEffects];
   } else {
     n.localEditRev = oldRev;
     _suppressCallbacks = YES;
@@ -2485,7 +1891,9 @@ AMUIKitOps am_uikit_host_ops(void) {
     [self dispatchCommittedEffects];
   }
 }
+#include "AMUIKitHostAnim.h"
 - (void)dealloc {
+  [self stopAnimDisplayLink];
   [NSNotificationCenter.defaultCenter removeObserver:self];
   [_imageSession invalidateAndCancel];
   if (_alienHost)

@@ -2,6 +2,7 @@ package com.alien.touch.sdk;
 
 import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
+import android.animation.StateListAnimator;
 import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.Dialog;
@@ -15,6 +16,7 @@ import android.graphics.Color;
 import android.graphics.Outline;
 import android.graphics.Paint;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Handler;
@@ -281,10 +283,30 @@ public final class AndroidViewBackend implements AlienViewBackend {
         long viewEpoch = 1L;
     }
 
-    /** Unified per-node state stored in a single O(1) unboxed LongObjMap. */
+    private static final int DIRTY_ALPHA = 1;
+    private static final int DIRTY_Z = 1 << 1;
+    private static final int DIRTY_TRANSLATE_X = 1 << 2;
+    private static final int DIRTY_TRANSLATE_Y = 1 << 3;
+    private static final int DIRTY_ROTATION = 1 << 4;
+    private static final int DIRTY_SCALE = 1 << 5;
+    private static final int DIRTY_PIVOT = 1 << 6;
+    private static final int DIRTY_BACKGROUND = 1 << 7;
+    private static final int DIRTY_OUTLINE = 1 << 8;
+    private static final int DIRTY_GROUP_CLIP = 1 << 9;
+    private static final int DIRTY_ENABLED = 1 << 10;
+    private static final int DIRTY_DESCRIPTION = 1 << 11;
+    private static final int DIRTY_A11Y_DELEGATE = 1 << 12;
+    private static final int DIRTY_A11Y_IMPORTANCE = 1 << 13;
+    private static final int DIRTY_TAP = 1 << 14;
+    private static final int DIRTY_TAG = 1 << 15;
+    private static final int DIRTY_IMAGE_TINT = 1 << 16;
+    private static final int DIRTY_IMAGE_DRAWABLE = 1 << 17;
+
+    /** Unified per-node state. Add every new field's fresh-node default to reset(). */
     private static final class NodeRecord {
-        final View view;
-        final int kind;
+        View view;
+        int kind;
+        int dirtyFlags;
         AlienScrollView scrollView;
         TextFieldState textField;
         ToggleState toggle;
@@ -298,50 +320,54 @@ public final class AndroidViewBackend implements AlienViewBackend {
         boolean hasRadius;
         float radiusPx;
         long dismissHandlerId;
-        long dismissViewEpoch = 1L;
+        long dismissViewEpoch;
         boolean hasSyntheticChild;
-        int scaleQ8 = 256;
-        int translateXQ4 = 0;
-        int translateYQ4 = 0;
-        int rotateQ4 = 0;
-        int animDurationMs = 0;
-        int animCurve = 0;
-        int sheetDetent = 0;
-        boolean hasInitialFrame = false;
+        int scaleQ8;
+        int translateXQ4;
+        int translateYQ4;
+        int rotateQ4;
+        int animDurationMs;
+        int animCurve;
+        ValueAnimator transformAnimator;
+        Runnable alphaEndAction;
+        int sheetDetent;
+        boolean hasInitialFrame;
+        float frameDensity;
         String nativeKind;
-        String nativeConfig = "";
+        String nativeConfig;
         View nativeHostedView;
         boolean nativeMounted;
         long mountGen;
         long bindGen;
 
         /* Wave 3 IMAGE, gesture, refresh, nav transition, and TalkBack state */
-        String assetId = "";
-        String imageUri = "";
-        String imagePlaceholder = "";
-        int imageFit = AmProtocol.IMAGE_FIT_CONTAIN;
-        int imageAspectQ4 = 0;
-        int frameWQ4 = 0;
-        int frameHQ4 = 0;
-        long imageRequestGen = 0L;
+        String assetId;
+        String imageUri;
+        String imagePlaceholder;
+        int imageFit;
+        int imageAspectQ4;
+        int frameWQ4;
+        int frameHQ4;
+        long imageRequestGen;
         AlienImageLruCache.Key committedImageKey;
         AlienImageLruCache.Key pendingImageKey;
         boolean imageDirty;
         boolean imagePinned;
         long longPressHandlerId;
-        long longPressViewEpoch = 1L;
+        long longPressViewEpoch;
         Runnable pendingLongPressRunnable;
+        View.OnTouchListener gestureListener;
         long swipeHandlerId;
-        long swipeViewEpoch = 1L;
+        long swipeViewEpoch;
         long refreshHandlerId;
-        long refreshViewEpoch = 1L;
+        long refreshViewEpoch;
         boolean refreshing;
         ProgressBar refreshSpinner;
-        int navTransition = AmProtocol.NAV_TRANSITION_NONE;
-        String a11yLabel = "";
-        String a11yRole = "";
-        int a11yTraits = 0;
-        boolean enabled = true;
+        int navTransition;
+        String a11yLabel;
+        String a11yRole;
+        int a11yTraits;
+        boolean enabled;
         boolean hasBoundTap;
         boolean hasBoundToggle;
         String chromeRole;
@@ -349,15 +375,95 @@ public final class AndroidViewBackend implements AlienViewBackend {
         boolean hasFgColor;
         int fgColorArgb;
         boolean hasImageFit;
-        float appliedClipRadius = -1f;
-        int appliedBgColor = 0;
-        float appliedBgRadius = -1f;
-        int appliedBorderW = -1;
-        int appliedBorderColor = 0;
+        float appliedClipRadius;
+        int appliedBgColor;
+        float appliedBgRadius;
+        int appliedBorderW;
+        int appliedBorderColor;
 
         NodeRecord(View view, int kind) {
-            this.view = view;
-            this.kind = kind;
+            reset(view, kind);
+        }
+
+        void setDirty(int flag, boolean nonDefault) {
+            dirtyFlags = nonDefault ? (dirtyFlags | flag) : (dirtyFlags & ~flag);
+        }
+
+        void reset(View nextView, int nextKind) {
+            view = nextView;
+            kind = nextKind;
+            dirtyFlags = 0;
+            scrollView = null;
+            textField = null;
+            toggle = null;
+            bgDrawable = null;
+            hasBgColor = false;
+            bgColor = 0;
+            hasBorderColor = false;
+            borderColor = 0;
+            hasBorderWidth = false;
+            borderWidthPx = 0;
+            hasRadius = false;
+            radiusPx = 0f;
+            dismissHandlerId = 0L;
+            dismissViewEpoch = 1L;
+            hasSyntheticChild = false;
+            scaleQ8 = 256;
+            translateXQ4 = 0;
+            translateYQ4 = 0;
+            rotateQ4 = 0;
+            animDurationMs = 0;
+            animCurve = 0;
+            transformAnimator = null;
+            alphaEndAction = null;
+            sheetDetent = 0;
+            hasInitialFrame = false;
+            frameDensity = 0f;
+            nativeKind = null;
+            nativeConfig = "";
+            nativeHostedView = null;
+            nativeMounted = false;
+            mountGen = 0L;
+            bindGen = 0L;
+            assetId = "";
+            imageUri = "";
+            imagePlaceholder = "";
+            imageFit = AmProtocol.IMAGE_FIT_CONTAIN;
+            imageAspectQ4 = 0;
+            frameWQ4 = 0;
+            frameHQ4 = 0;
+            imageRequestGen = 0L;
+            committedImageKey = null;
+            pendingImageKey = null;
+            imageDirty = false;
+            imagePinned = false;
+            longPressHandlerId = 0L;
+            longPressViewEpoch = 1L;
+            pendingLongPressRunnable = null;
+            gestureListener = null;
+            swipeHandlerId = 0L;
+            swipeViewEpoch = 1L;
+            refreshHandlerId = 0L;
+            refreshViewEpoch = 1L;
+            refreshing = false;
+            refreshSpinner = null;
+            navTransition = AmProtocol.NAV_TRANSITION_NONE;
+            a11yLabel = "";
+            a11yRole = "";
+            a11yTraits = 0;
+            enabled = true;
+            hasBoundTap = false;
+            hasBoundToggle = false;
+            chromeRole = null;
+            isIcon = false;
+            hasFgColor = false;
+            fgColorArgb = 0;
+            hasImageFit = false;
+            appliedClipRadius = -1f;
+            appliedBgColor = 0;
+            appliedBgRadius = -1f;
+            appliedBorderW = -1;
+            appliedBorderColor = 0;
         }
     }
 
@@ -402,6 +508,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
 
     private static final PresentationEntry[] EMPTY_PRESENTATIONS = new PresentationEntry[0];
     private static final int MAX_VIEW_POOL = 64;
+    private static final int DEFAULT_FONT_SIZE_Q4 = 14 * 16;
     private static final AtomicLong NEXT_BACKEND_INSTANCE_GEN = new AtomicLong(1L);
 
     private final long instanceGen;
@@ -411,7 +518,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
     private final FrameLayout modalLayer;
     private final FrameLayout transitionOverlayLayer;
     private final LruCache<String, Bitmap> assetBitmapCache = new LruCache<String, Bitmap>(64);
-    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private final Thread uiThread;
+    private final Handler uiHandler;
     private final AndroidWave3ImageLoader imageLoader;
     private int profile = AmProtocol.PROFILE_LEGACY_V1;
     private long liveCodeEpoch = 1L;
@@ -427,17 +535,19 @@ public final class AndroidViewBackend implements AlienViewBackend {
     private float cachedFmScaledDensity = -1f;
     private int cachedSingleLineHeightPx = 0;
 
-    private final TextView[] textViewPool = new TextView[MAX_VIEW_POOL];
+    private final NodeRecord[] recordPool = new NodeRecord[128];
+    private int recordPoolCount;
+    private final PooledTextView[] textViewPool = new PooledTextView[MAX_VIEW_POOL];
     private int textViewPoolCount = 0;
     private final AlienLayoutViewGroup[] boxPool = new AlienLayoutViewGroup[MAX_VIEW_POOL];
     private int boxPoolCount = 0;
     private final ImageView[] imagePool = new ImageView[MAX_VIEW_POOL];
     private int imagePoolCount = 0;
-    private final Button[] buttonPool = new Button[32];
+    private final PooledButton[] buttonPool = new PooledButton[32];
     private int buttonPoolCount = 0;
     private final View[] spacerPool = new View[32];
     private int spacerPoolCount = 0;
-    private final LruCache<String, MeasuredSize> measureTextCache = new LruCache<String, MeasuredSize>(256);
+    private final TextMeasureCache measureTextCache = new TextMeasureCache();
     private static final int MAX_DRAWABLE_ID_CACHE = 256;
     private final HashMap<String, Integer> drawableIdCache = new HashMap<String, Integer>(32);
 
@@ -461,15 +571,17 @@ public final class AndroidViewBackend implements AlienViewBackend {
     private long activeRootId = 0L;
     private int currentModalDepth = 0;
 
-    private static void checkUiThread() {
-        Looper main = Looper.getMainLooper();
-        if (main == null || main.getThread() != Thread.currentThread()) {
+    private void checkUiThread() {
+        if (Thread.currentThread() != uiThread) {
             throw new IllegalStateException("AndroidViewBackend must be accessed on the Android main UI thread");
         }
     }
 
     public AndroidViewBackend(Context context, FrameLayout rootContainer) {
+        Looper main = Looper.getMainLooper();
+        this.uiThread = (main != null) ? main.getThread() : null;
         checkUiThread();
+        this.uiHandler = new Handler(main);
         this.instanceGen = NEXT_BACKEND_INSTANCE_GEN.getAndIncrement();
         this.context = context;
         this.rootContainer = rootContainer;
@@ -518,7 +630,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         this.fontScale = newFontScale;
         this.scaledDensity = newDensity * newFontScale;
         if (changed) {
-            measureTextCache.evictAll();
+            measureTextCache.clear();
         }
         drawableIdCache.clear();
         return changed;
@@ -568,6 +680,10 @@ public final class AndroidViewBackend implements AlienViewBackend {
     }
 
     public float fontQ4ToPx(int fontSizeQ4) {
+        return fontQ4ToPx(fontSizeQ4, scaledDensity);
+    }
+
+    private static float fontQ4ToPx(int fontSizeQ4, float scaledDensity) {
         return (fontSizeQ4 / 16.0f) * scaledDensity;
     }
 
@@ -681,6 +797,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
             Math.min(AmProtocol.AM_SCALE_Q4_MAX, Math.round(density * 16.0f)));
     }
 
+    /** Read-only inspection. The Android ID and View instance may be reused after unmount. */
     public View getMountedView(long nodeId) {
         checkUiThread();
         NodeRecord rec = nodes.get(nodeId);
@@ -795,7 +912,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
             ViewGroup vg = (ViewGroup) v;
             for (int i = 0; i < vg.getChildCount(); i++) {
                 View c = vg.getChildAt(i);
-                if (c instanceof TextView) {
+                if (c instanceof PooledTextView) {
+                    ((PooledTextView) c).applyColor(color);
+                } else if (c instanceof TextView) {
                     ((TextView) c).setTextColor(color);
                 } else if (c instanceof ImageView) {
                     ((ImageView) c).setColorFilter(color);
@@ -822,13 +941,13 @@ public final class AndroidViewBackend implements AlienViewBackend {
             rec.hasBgColor = true;
             rec.bgColor = isDarkSurface ? 0xFF141218 : 0xFFFEF7FF;
             applyBackground(rec);
-            v.setElevation(0f);
+            setChromeElevation(rec, 0f);
         } else if ("chrome:tabbar".equals(role)) {
             /* Material 3 NavigationBar SurfaceContainer */
             rec.hasBgColor = true;
             rec.bgColor = isDarkSurface ? 0xFF211F26 : 0xFFF3EDF7;
             applyBackground(rec);
-            v.setElevation(3f * density);
+            setChromeElevation(rec, 3f * density);
         } else if ("chrome:tab_active".equals(role)) {
             /* Material 3 Active Indicator Stadium Pill (64x32dp lavender container) */
             rec.hasBgColor = true;
@@ -870,7 +989,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
             rec.hasRadius = true;
             rec.radiusPx = 16f * density;
             applyBackground(rec);
-            v.setElevation(6f * density);
+            setChromeElevation(rec, 6f * density);
         } else if ("chrome:card".equals(role)) {
             /* Material 3 Elevated / Outlined Card (SurfaceContainerLow + 16dp corners) */
             rec.hasBgColor = true;
@@ -882,7 +1001,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
             rec.hasBorderColor = true;
             rec.borderColor = isDarkSurface ? 0xFF49454F : 0xFFCAC4D0;
             applyBackground(rec);
-            v.setElevation(1.5f * density);
+            setChromeElevation(rec, 1.5f * density);
             applyRoundedClip(rec);
         } else if ("chrome:glass_pill".equals(role)) {
             rec.hasBgColor = true;
@@ -892,10 +1011,22 @@ public final class AndroidViewBackend implements AlienViewBackend {
             rec.hasBorderColor = true;
             rec.borderColor = 0x40FFFFFF;
             applyBackground(rec);
-            v.setElevation(4f * density);
+            setChromeElevation(rec, 4f * density);
         } else if ("chrome:heart_burst".equals(role)) {
-            v.setElevation(8f * density);
+            setChromeElevation(rec, 8f * density);
         }
+    }
+
+    private static void setChromeElevation(NodeRecord rec, float elevation) {
+        rec.view.setElevation(elevation);
+        updateZDirty(rec);
+    }
+
+    private static void updateZDirty(NodeRecord rec) {
+        View v = rec.view;
+        PooledButton button = v instanceof PooledButton ? (PooledButton) v : null;
+        rec.setDirty(DIRTY_Z, v.getElevation() != (button != null ? button.defaultElevation : 0f)
+            || v.getTranslationZ() != (button != null ? button.defaultTranslationZ : 0f));
     }
 
     private static void applyRoundedClip(NodeRecord rec) {
@@ -914,6 +1045,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 rec.view.setOutlineProvider(new RoundRectOutlineProvider(rad));
             }
             rec.view.setClipToOutline(true);
+            rec.dirtyFlags |= DIRTY_OUTLINE;
             rec.appliedClipRadius = rad;
         }
     }
@@ -925,6 +1057,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 rec.appliedBgRadius = -1f;
                 rec.appliedBorderW = -1;
                 rec.view.setBackground(null);
+                rec.setDirty(DIRTY_BACKGROUND, rec.view instanceof PooledButton
+                    && ((PooledButton) rec.view).defaultBackground != null);
             }
             return;
         }
@@ -955,6 +1089,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         rec.appliedBorderColor = bc;
         if (newlyCreated) {
             rec.view.setBackground(d);
+            rec.dirtyFlags |= DIRTY_BACKGROUND;
         } else {
             rec.view.invalidate();
         }
@@ -988,47 +1123,211 @@ public final class AndroidViewBackend implements AlienViewBackend {
         }
     }
 
-    private TextView obtainTextView() {
-        if (textViewPoolCount > 0) {
-            TextView tv = textViewPool[--textViewPoolCount];
-            textViewPool[textViewPoolCount] = null;
-            tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, fontQ4ToPx(224));
-            return tv;
+    /** Tracks the actual style, including chrome tint and the scale used to apply text size. */
+    private static final class PooledTextView extends TextView {
+        private final Typeface defaultTypeface;
+        private final int defaultGravity;
+        private final int defaultMaxLines;
+        private final int defaultMaxHeight;
+        private int fontSizeQ4;
+        private float appliedScaledDensity;
+        private int fgColorArgb = Color.BLACK;
+        private int maxLines;
+        private int gravity;
+        // -1 means the theme face, when it differs from the protocol's normal/bold faces.
+        private int fontStyle;
+        private final int defaultFontStyle;
+
+        PooledTextView(Context context) {
+            super(context);
+            setTextColor(Color.BLACK);
+            setIncludeFontPadding(true);
+            defaultTypeface = getTypeface();
+            defaultFontStyle = defaultTypeface == null
+                ? Typeface.NORMAL : (defaultTypeface == Typeface.DEFAULT_BOLD ? Typeface.BOLD : -1);
+            fontStyle = defaultFontStyle;
+            gravity = defaultGravity = getGravity();
+            maxLines = defaultMaxLines = getMaxLines();
+            defaultMaxHeight = getMaxHeight();
         }
-        TextView tv = new TextView(context);
-        tv.setTextColor(Color.BLACK);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, fontQ4ToPx(224));
-        tv.setIncludeFontPadding(true);
+
+        void applySize(int sizeQ4, float scaledDensity) {
+            if (fontSizeQ4 == sizeQ4 && appliedScaledDensity == scaledDensity) return;
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, fontQ4ToPx(sizeQ4, scaledDensity));
+            fontSizeQ4 = sizeQ4;
+            appliedScaledDensity = scaledDensity;
+        }
+
+        void applyColor(int argb) {
+            if (fgColorArgb == argb) return;
+            setTextColor(argb);
+            fgColorArgb = argb;
+        }
+
+        void applyWeight(int style) {
+            if (fontStyle == style) return;
+            setTypeface(null, style);
+            fontStyle = style;
+        }
+
+        void applyMaxLines(int lines) {
+            if (maxLines == lines) return;
+            setMaxLines(lines);
+            maxLines = lines;
+        }
+
+        void applyGravity(int nextGravity) {
+            if (gravity == nextGravity) return;
+            setGravity(nextGravity);
+            gravity = nextGravity;
+        }
+
+        void resetText() {
+            if (length() != 0) setText("");
+            applyColor(Color.BLACK);
+            if (fontStyle != defaultFontStyle) {
+                // Clear TextView's synthetic style before restoring the original theme face.
+                setTypeface(null, Typeface.NORMAL);
+                if (defaultTypeface != null) setTypeface(defaultTypeface);
+                fontStyle = defaultFontStyle;
+            }
+            if (maxLines != defaultMaxLines) {
+                if (defaultMaxLines < 0) setMaxHeight(defaultMaxHeight);
+                else setMaxLines(defaultMaxLines);
+                maxLines = defaultMaxLines;
+            }
+            applyGravity(defaultGravity);
+            // Size is restored on obtain, when the current configuration is known.
+        }
+    }
+
+    /** Buttons keep their original theme defaults instead of becoming unstyled after one use. */
+    private static final class PooledButton extends Button {
+        final Drawable defaultBackground;
+        final ColorStateList defaultColors;
+        final Typeface defaultTypeface;
+        final int defaultMaxLines;
+        final int defaultMaxHeight;
+        final boolean defaultClickable;
+        final float defaultElevation;
+        final float defaultTranslationZ;
+        private boolean fontStyleDirty;
+
+        PooledButton(Context context) {
+            super(context);
+            setAllCaps(false);
+            setPadding(0, 0, 0, 0);
+            setMinWidth(0);
+            setMinHeight(0);
+            setMinimumWidth(0);
+            setMinimumHeight(0);
+            setGravity(Gravity.CENTER);
+            setIncludeFontPadding(true);
+            defaultBackground = getBackground();
+            defaultColors = getTextColors();
+            defaultTypeface = getTypeface();
+            defaultMaxLines = getMaxLines();
+            defaultMaxHeight = getMaxHeight();
+            defaultClickable = isClickable();
+            defaultElevation = getElevation();
+            defaultTranslationZ = getTranslationZ();
+        }
+
+        void applyWeight(int style) {
+            setTypeface(null, style);
+            fontStyleDirty = true;
+        }
+
+        void resetText() {
+            if (length() != 0) setText("");
+            if (getTextColors() != defaultColors) setTextColor(defaultColors);
+            if (fontStyleDirty || getTypeface() != defaultTypeface) {
+                // Clear TextView's synthetic bold/italic paint flags before restoring theme face.
+                setTypeface(null, Typeface.NORMAL);
+                if (defaultTypeface != null) setTypeface(defaultTypeface);
+                fontStyleDirty = false;
+            }
+            if (getMaxLines() != defaultMaxLines) {
+                if (defaultMaxLines < 0) setMaxHeight(defaultMaxHeight);
+                else setMaxLines(defaultMaxLines);
+            }
+            if (getGravity() != Gravity.CENTER) setGravity(Gravity.CENTER);
+        }
+    }
+
+    /** Reset only backend-owned mutations; the view is already detached and its callbacks retired. */
+    private static void resetPooledView(NodeRecord rec) {
+        View v = rec.view;
+        int flags = rec.dirtyFlags;
+        PooledButton b = (v instanceof PooledButton) ? (PooledButton) v : null;
+        if ((flags & DIRTY_TAP) != 0) v.setClickable(b != null && b.defaultClickable);
+        if ((flags & DIRTY_BACKGROUND) != 0) {
+            v.setBackground(b != null ? b.defaultBackground : null);
+            if (b != null) b.setPadding(0, 0, 0, 0);
+        }
+        if ((flags & DIRTY_OUTLINE) != 0) {
+            v.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
+            v.setClipToOutline(false);
+        }
+        if ((flags & DIRTY_GROUP_CLIP) != 0) {
+            ((ViewGroup) v).setClipChildren(false);
+            ((ViewGroup) v).setClipToPadding(false);
+        }
+        if (v.isPressed()) v.setPressed(false);
+        if ((flags & DIRTY_ENABLED) != 0) v.setEnabled(true);
+        if ((flags & DIRTY_ALPHA) != 0) v.setAlpha(1f);
+        if (b != null) {
+            resetButtonZ(b, flags);
+        } else if ((flags & DIRTY_Z) != 0) {
+            v.setElevation(0f);
+            v.setTranslationZ(0f);
+        }
+        if ((flags & DIRTY_TRANSLATE_X) != 0) v.setTranslationX(0f);
+        if ((flags & DIRTY_TRANSLATE_Y) != 0) v.setTranslationY(0f);
+        if ((flags & DIRTY_ROTATION) != 0) v.setRotation(0f);
+        if ((flags & DIRTY_SCALE) != 0) {
+            v.setScaleX(1f);
+            v.setScaleY(1f);
+        }
+        if ((flags & DIRTY_PIVOT) != 0) v.resetPivot();
+        if ((flags & DIRTY_DESCRIPTION) != 0) v.setContentDescription(null);
+        if ((flags & DIRTY_A11Y_IMPORTANCE) != 0) {
+            v.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+        }
+        if ((flags & DIRTY_TAG) != 0) v.setTag(null);
+    }
+
+    private static void resetButtonZ(PooledButton b, int flags) {
+        StateListAnimator animator = b.getStateListAnimator();
+        // The button theme can change Z on press, even without a protocol setter.
+        if ((flags & DIRTY_Z) == 0 && (animator == null
+                || (b.getElevation() == b.defaultElevation && b.getTranslationZ() == b.defaultTranslationZ))) {
+            return;
+        }
+        if (animator != null) b.setStateListAnimator(null);
+        b.setElevation(b.defaultElevation);
+        b.setTranslationZ(b.defaultTranslationZ);
+        // Forget the last matched state so the theme can reapply its Z on attach.
+        if (animator != null) b.setStateListAnimator(animator);
+    }
+
+    private PooledTextView obtainTextView() {
+        PooledTextView tv;
+        if (textViewPoolCount > 0) {
+            tv = textViewPool[--textViewPoolCount];
+            textViewPool[textViewPoolCount] = null;
+        } else {
+            tv = new PooledTextView(context);
+        }
+        tv.applySize(DEFAULT_FONT_SIZE_Q4, scaledDensity);
         return tv;
     }
 
-    private void recycleTextView(TextView tv) {
-        if (textViewPoolCount >= MAX_VIEW_POOL || tv.getParent() != null) {
-            return;
-        }
-        tv.setOnClickListener(null);
-        tv.setClickable(false);
-        tv.setText("");
-        tv.setTextColor(Color.BLACK);
-        tv.setTypeface(Typeface.DEFAULT, Typeface.NORMAL);
-        tv.setMaxLines(Integer.MAX_VALUE);
-        tv.setGravity(Gravity.TOP | Gravity.START);
-        tv.setBackground(null);
-        tv.setAlpha(1.0f);
-        tv.setZ(0f);
-        tv.setTranslationX(0f);
-        tv.setTranslationY(0f);
-        tv.setRotation(0f);
-        tv.setScaleX(1.0f);
-        tv.setScaleY(1.0f);
-        tv.setPivotX(0f);
-        tv.setPivotY(0f);
-        tv.setEnabled(true);
-        tv.setContentDescription(null);
-        tv.setAccessibilityDelegate(null);
-        tv.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
-        tv.setOnTouchListener(null);
-        tv.setTag(null);
+    private void recycleTextView(NodeRecord rec) {
+        if (textViewPoolCount >= textViewPool.length) return;
+        PooledTextView tv = (PooledTextView) rec.view;
+        resetPooledView(rec);
+        tv.resetText();
         textViewPool[textViewPoolCount++] = tv;
     }
 
@@ -1041,29 +1340,11 @@ public final class AndroidViewBackend implements AlienViewBackend {
         return new AlienLayoutViewGroup(context);
     }
 
-    private void recycleLayoutGroup(AlienLayoutViewGroup vg) {
-        if (boxPoolCount >= MAX_VIEW_POOL || vg.getParent() != null || vg.getChildCount() != 0) {
-            return;
-        }
-        vg.resetForPool();
-        vg.setOnClickListener(null);
-        vg.setClickable(false);
-        vg.setBackground(null);
-        vg.setAlpha(1.0f);
-        vg.setZ(0f);
-        vg.setTranslationX(0f);
-        vg.setTranslationY(0f);
-        vg.setRotation(0f);
-        vg.setScaleX(1.0f);
-        vg.setScaleY(1.0f);
-        vg.setPivotX(0f);
-        vg.setPivotY(0f);
-        vg.setEnabled(true);
-        vg.setContentDescription(null);
-        vg.setAccessibilityDelegate(null);
-        vg.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
-        vg.setOnTouchListener(null);
-        vg.setTag(null);
+    private void recycleLayoutGroup(NodeRecord rec) {
+        AlienLayoutViewGroup vg = (AlienLayoutViewGroup) rec.view;
+        if (boxPoolCount >= boxPool.length || vg.getChildCount() != 0) return;
+        resetPooledView(rec);
+        vg.resetSurfaceBoundsForPool();
         boxPool[boxPoolCount++] = vg;
     }
 
@@ -1078,83 +1359,36 @@ public final class AndroidViewBackend implements AlienViewBackend {
         return iv;
     }
 
-    private void recycleImageView(ImageView iv) {
-        if (imagePoolCount >= MAX_VIEW_POOL || iv.getParent() != null) {
-            return;
+    private void recycleImageView(NodeRecord rec) {
+        if (imagePoolCount >= imagePool.length) return;
+        ImageView iv = (ImageView) rec.view;
+        resetPooledView(rec);
+        if ((rec.dirtyFlags & DIRTY_IMAGE_TINT) != 0) iv.setImageTintList(null);
+        if (iv.getColorFilter() != null) iv.clearColorFilter(); // Also set by chrome tinting.
+        if (iv.getScaleType() != ImageView.ScaleType.CENTER_INSIDE) {
+            iv.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
         }
-        iv.setImageDrawable(null);
-        iv.clearColorFilter();
-        iv.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        iv.setOnClickListener(null);
-        iv.setClickable(false);
-        iv.setBackground(null);
-        iv.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
-        iv.setClipToOutline(false);
-        iv.setAlpha(1.0f);
-        iv.setZ(0f);
-        iv.setTranslationX(0f);
-        iv.setTranslationY(0f);
-        iv.setRotation(0f);
-        iv.setScaleX(1.0f);
-        iv.setScaleY(1.0f);
-        iv.setPivotX(0f);
-        iv.setPivotY(0f);
-        iv.setEnabled(true);
-        iv.setContentDescription(null);
-        iv.setAccessibilityDelegate(null);
-        iv.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
-        iv.setOnTouchListener(null);
-        iv.setTag(null);
         imagePool[imagePoolCount++] = iv;
     }
 
-    private Button obtainButton() {
+    private PooledButton obtainButton() {
+        PooledButton b;
         if (buttonPoolCount > 0) {
-            Button b = buttonPool[--buttonPoolCount];
+            b = buttonPool[--buttonPoolCount];
             buttonPool[buttonPoolCount] = null;
-            b.setTextSize(TypedValue.COMPLEX_UNIT_PX, fontQ4ToPx(224));
-            return b;
+        } else {
+            b = new PooledButton(context);
         }
-        Button b = new Button(context);
-        b.setAllCaps(false);
-        b.setPadding(0, 0, 0, 0);
-        b.setMinWidth(0);
-        b.setMinHeight(0);
-        b.setMinimumWidth(0);
-        b.setMinimumHeight(0);
-        b.setGravity(Gravity.CENTER);
-        b.setTextSize(TypedValue.COMPLEX_UNIT_PX, fontQ4ToPx(224));
-        b.setIncludeFontPadding(true);
+        float sizePx = fontQ4ToPx(DEFAULT_FONT_SIZE_Q4);
+        if (b.getTextSize() != sizePx) b.setTextSize(TypedValue.COMPLEX_UNIT_PX, sizePx);
         return b;
     }
 
-    private void recycleButton(Button b) {
-        if (buttonPoolCount >= buttonPool.length || b.getParent() != null) {
-            return;
-        }
-        b.setOnClickListener(null);
-        b.setClickable(false);
-        b.setText("");
-        b.setTextColor(Color.BLACK);
-        b.setTypeface(Typeface.DEFAULT, Typeface.NORMAL);
-        b.setBackground(null);
-        b.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
-        b.setClipToOutline(false);
-        b.setAlpha(1.0f);
-        b.setZ(0f);
-        b.setTranslationX(0f);
-        b.setTranslationY(0f);
-        b.setRotation(0f);
-        b.setScaleX(1.0f);
-        b.setScaleY(1.0f);
-        b.setPivotX(0f);
-        b.setPivotY(0f);
-        b.setEnabled(true);
-        b.setContentDescription(null);
-        b.setAccessibilityDelegate(null);
-        b.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
-        b.setOnTouchListener(null);
-        b.setTag(null);
+    private void recycleButton(NodeRecord rec) {
+        if (buttonPoolCount >= buttonPool.length) return;
+        PooledButton b = (PooledButton) rec.view;
+        resetPooledView(rec);
+        b.resetText();
         buttonPool[buttonPoolCount++] = b;
     }
 
@@ -1167,29 +1401,27 @@ public final class AndroidViewBackend implements AlienViewBackend {
         return new View(context);
     }
 
-    private void recycleSpacerView(View sp) {
-        if (spacerPoolCount >= spacerPool.length || sp.getParent() != null) {
-            return;
+    private void recycleSpacerView(NodeRecord rec) {
+        if (spacerPoolCount >= spacerPool.length) return;
+        resetPooledView(rec);
+        spacerPool[spacerPoolCount++] = rec.view;
+    }
+
+    private NodeRecord obtainRecord(View view, int kind) {
+        if (recordPoolCount == 0) return new NodeRecord(view, kind);
+        NodeRecord rec = recordPool[--recordPoolCount];
+        recordPool[recordPoolCount] = null;
+        rec.view = view;
+        rec.kind = kind;
+        return rec;
+    }
+
+    private void recycleRecord(NodeRecord rec) {
+        if (recordPoolCount < recordPool.length && rec.kind != AmProtocol.VIEW_NATIVE) {
+            // User-provided native factories can reenter the backend; don't reuse their records.
+            rec.reset(null, 0);
+            recordPool[recordPoolCount++] = rec;
         }
-        sp.setOnClickListener(null);
-        sp.setClickable(false);
-        sp.setBackground(null);
-        sp.setAlpha(1.0f);
-        sp.setZ(0f);
-        sp.setTranslationX(0f);
-        sp.setTranslationY(0f);
-        sp.setRotation(0f);
-        sp.setScaleX(1.0f);
-        sp.setScaleY(1.0f);
-        sp.setPivotX(0f);
-        sp.setPivotY(0f);
-        sp.setEnabled(true);
-        sp.setContentDescription(null);
-        sp.setAccessibilityDelegate(null);
-        sp.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
-        sp.setOnTouchListener(null);
-        sp.setTag(null);
-        spacerPool[spacerPoolCount++] = sp;
     }
 
     private void clearViewPools() {
@@ -1213,7 +1445,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
             spacerPool[i] = null;
         }
         spacerPoolCount = 0;
-        measureTextCache.evictAll();
+        java.util.Arrays.fill(recordPool, 0, recordPoolCount, null);
+        recordPoolCount = 0;
+        measureTextCache.clear();
         drawableIdCache.clear();
     }
 
@@ -1339,8 +1573,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 break;
             }
         }
-        v.setId(View.generateViewId());
-        NodeRecord rec = new NodeRecord(v, kind);
+        if (v.getId() == View.NO_ID) v.setId(View.generateViewId());
+        NodeRecord rec = obtainRecord(v, kind);
         rec.scrollView = svRef;
         rec.textField = tfRef;
         rec.toggle = tgRef;
@@ -1359,33 +1593,16 @@ public final class AndroidViewBackend implements AlienViewBackend {
         }
         if (rec.kind == AmProtocol.VIEW_IMAGE) {
             cancelAndUnpinNodeImage(id, rec);
-            if (rec.view instanceof ImageView) {
-                ((ImageView) rec.view).setImageDrawable(null);
-            }
+            clearNodeImage(rec);
         }
-        if (rec.pendingLongPressRunnable != null) {
-            uiHandler.removeCallbacks(rec.pendingLongPressRunnable);
-            rec.pendingLongPressRunnable = null;
-        }
+        retireNodeViewCallbacks(rec);
         if (rec.refreshSpinner != null) {
             if (rec.refreshSpinner.getParent() instanceof ViewGroup) {
                 ((ViewGroup) rec.refreshSpinner.getParent()).removeView(rec.refreshSpinner);
             }
             rec.refreshSpinner = null;
         }
-        rec.view.setOnTouchListener(null);
-        rec.view.setAccessibilityDelegate(null);
-        if (rec.scrollView != null) {
-            rec.scrollView.setOnTouchListener(null);
-            rec.scrollView.setOnClickListener(null);
-            rec.scrollView.setAccessibilityDelegate(null);
-            rec.scrollView.setContentDescription(null);
-            rec.scrollView.setTag(null);
-            if (rec.scrollView.hasFocus()) {
-                rec.scrollView.clearFocus();
-            }
-            rec.scrollView.cancelFlingForDestroy();
-        }
+        if (rec.scrollView != null) retireScrollView(rec.scrollView);
         if (rec.textField != null) {
             rec.textField.suppressCallback = true;
             if (rec.view instanceof EditText) {
@@ -1401,19 +1618,40 @@ public final class AndroidViewBackend implements AlienViewBackend {
         if (rec.view.getParent() instanceof ViewGroup) {
             ((ViewGroup) rec.view.getParent()).removeView(rec.view);
         }
-        if (rec.kind == AmProtocol.VIEW_TEXT && rec.view instanceof TextView) {
-            recycleTextView((TextView) rec.view);
-        } else if (rec.kind == AmProtocol.VIEW_IMAGE && rec.view instanceof ImageView) {
-            recycleImageView((ImageView) rec.view);
-        } else if (rec.kind == AmProtocol.VIEW_BUTTON && rec.view instanceof Button) {
-            recycleButton((Button) rec.view);
-        } else if (rec.kind == AmProtocol.VIEW_SPACER) {
-            recycleSpacerView(rec.view);
-        } else if (!rec.hasSyntheticChild && rec.view instanceof AlienLayoutViewGroup
-                && (rec.kind == AmProtocol.VIEW_BOX || rec.kind == AmProtocol.VIEW_VSTACK
-                    || rec.kind == AmProtocol.VIEW_HSTACK || rec.kind == AmProtocol.VIEW_ZSTACK)) {
-            recycleLayoutGroup((AlienLayoutViewGroup) rec.view);
+        if (rec.view.getParent() == null) {
+            if (rec.kind == AmProtocol.VIEW_TEXT) {
+                recycleTextView(rec);
+            } else if (rec.kind == AmProtocol.VIEW_IMAGE) {
+                recycleImageView(rec);
+            } else if (rec.kind == AmProtocol.VIEW_BUTTON) {
+                recycleButton(rec);
+            } else if (rec.kind == AmProtocol.VIEW_SPACER) {
+                recycleSpacerView(rec);
+            } else if (!rec.hasSyntheticChild && rec.view instanceof AlienLayoutViewGroup) {
+                recycleLayoutGroup(rec);
+            }
         }
+        recycleRecord(rec);
+    }
+
+    private void retireNodeViewCallbacks(NodeRecord rec) {
+        cancelLongPress(rec);
+        View target = semanticView(rec);
+        if (rec.gestureListener != null) {
+            rec.gestureListener = null;
+            target.setOnTouchListener(null);
+        }
+        if (rec.hasBoundTap) target.setOnClickListener(null);
+        if ((rec.dirtyFlags & DIRTY_A11Y_DELEGATE) != 0) target.setAccessibilityDelegate(null);
+        cancelTransformAnimation(rec);
+        cancelAlphaAnimation(rec);
+    }
+
+    private static void retireScrollView(AlienScrollView sv) {
+        sv.setContentDescription(null);
+        sv.setTag(null);
+        if (sv.hasFocus()) sv.clearFocus();
+        sv.cancelFlingForDestroy();
     }
 
     @Override
@@ -1570,7 +1808,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 Bitmap cached = imageLoader.lookupPinned(newKey);
                 if (cached != null && rec.view instanceof ImageView) {
                     rec.imagePinned = true;
-                    ((ImageView) rec.view).setImageBitmap(cached);
+                    setNodeImageBitmap(rec, cached);
                     entry.hitCache = true;
                 }
             }
@@ -1618,7 +1856,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                         }
                         if (bitmap != null && !bitmap.isRecycled() && cur.view instanceof ImageView) {
                             cur.imagePinned = imageLoader.pinIfResident(k);
-                            ((ImageView) cur.view).setImageBitmap(bitmap);
+                            setNodeImageBitmap(cur, bitmap);
                         }
                     }
                 });
@@ -1738,21 +1976,47 @@ public final class AndroidViewBackend implements AlienViewBackend {
             }
         }
         rec.pendingImageKey = null;
-        rec.imageDirty = false;
+        if (rec.imageDirty) {
+            rec.imageDirty = false;
+            dirtyImageCount--;
+        }
+    }
+
+    private static void setNodeImageBitmap(NodeRecord rec, Bitmap bitmap) {
+        ((ImageView) rec.view).setImageBitmap(bitmap);
+        rec.dirtyFlags |= DIRTY_IMAGE_DRAWABLE;
+    }
+
+    private static void setNodeImageResource(NodeRecord rec, int resId) {
+        ((ImageView) rec.view).setImageResource(resId);
+        rec.dirtyFlags |= DIRTY_IMAGE_DRAWABLE;
+    }
+
+    private static void clearNodeImage(NodeRecord rec) {
+        if ((rec.dirtyFlags & DIRTY_IMAGE_DRAWABLE) != 0) {
+            ((ImageView) rec.view).setImageDrawable(null);
+            rec.dirtyFlags &= ~DIRTY_IMAGE_DRAWABLE;
+        }
+    }
+
+    private static void setNodeImageTint(NodeRecord rec, ColorStateList tint) {
+        if (tint != null || (rec.dirtyFlags & DIRTY_IMAGE_TINT) != 0) {
+            ((ImageView) rec.view).setImageTintList(tint);
+            rec.setDirty(DIRTY_IMAGE_TINT, tint != null);
+        }
     }
 
     private void applyImagePlaceholderIfReady(NodeRecord rec) {
         if (!(rec.view instanceof ImageView)) return;
-        ImageView iv = (ImageView) rec.view;
         if (rec.imagePlaceholder != null && !rec.imagePlaceholder.isEmpty()
                 && AlienImageUriValidator.isValidAssetId(rec.imagePlaceholder)) {
             int resId = resolveDrawableId(rec.imagePlaceholder);
             if (resId != 0) {
-                iv.setImageResource(resId);
+                setNodeImageResource(rec, resId);
                 return;
             }
         }
-        iv.setImageDrawable(null);
+        clearNodeImage(rec);
     }
 
     private void stageNodeImageCandidate(NodeRecord rec) {
@@ -1798,6 +2062,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
             }
             /* Hide the entire host (scroll container, overlay spinner, and descendants) in one step. */
             rec.view.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+            rec.setDirty(DIRTY_DESCRIPTION | DIRTY_A11Y_DELEGATE, false);
+            rec.dirtyFlags |= DIRTY_A11Y_IMPORTANCE;
             return;
         }
         if (rec.scrollView != null) {
@@ -1812,6 +2078,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
             ? View.IMPORTANT_FOR_ACCESSIBILITY_YES
             : View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         target.setContentDescription(sem.name);
+        rec.setDirty(DIRTY_DESCRIPTION, sem.name != null);
+        rec.dirtyFlags |= DIRTY_A11Y_IMPORTANCE | DIRTY_A11Y_DELEGATE;
         final String className = AlienAccessibility.androidClassNameFor(sem.role);
         target.setAccessibilityDelegate(new View.AccessibilityDelegate() {
             @Override
@@ -1830,18 +2098,24 @@ public final class AndroidViewBackend implements AlienViewBackend {
         });
     }
 
-    private void updateWave3GestureTouchListener(final long id, final NodeRecord rec) {
-        if (rec == null) return;
+    private void cancelLongPress(NodeRecord rec) {
         if (rec.pendingLongPressRunnable != null) {
             uiHandler.removeCallbacks(rec.pendingLongPressRunnable);
             rec.pendingLongPressRunnable = null;
         }
+    }
+
+    private void updateWave3GestureTouchListener(final long id, final NodeRecord rec) {
+        cancelLongPress(rec);
         View touchTarget = semanticView(rec);
         boolean needTouch = (rec.longPressHandlerId != 0L
             || rec.swipeHandlerId != 0L
             || rec.refreshHandlerId != 0L);
         if (!needTouch) {
-            touchTarget.setOnTouchListener(null);
+            if (rec.gestureListener != null) {
+                rec.gestureListener = null;
+                touchTarget.setOnTouchListener(null);
+            }
             return;
         }
         final int[] activePointer = new int[]{-1};
@@ -1852,9 +2126,11 @@ public final class AndroidViewBackend implements AlienViewBackend {
         final boolean[] lpFired = new boolean[]{false};
         final boolean[] multiPointer = new boolean[]{false};
 
-        touchTarget.setOnTouchListener(new View.OnTouchListener() {
+        rec.gestureListener = new View.OnTouchListener() {
             @Override
             public boolean onTouch(View v, MotionEvent ev) {
+                // A listener retained across unbind/destroy must not observe a reused record.
+                if (rec.gestureListener != this) return false;
                 int action = ev.getActionMasked();
                 if (action == MotionEvent.ACTION_DOWN) {
                     activePointer[0] = ev.getPointerId(0);
@@ -1872,9 +2148,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
                         final Runnable lpTask = new Runnable() {
                             @Override
                             public void run() {
-                                if (rec.pendingLongPressRunnable == this) {
-                                    rec.pendingLongPressRunnable = null;
-                                }
+                                if (rec.pendingLongPressRunnable != this) return;
+                                rec.pendingLongPressRunnable = null;
                                 if (!movedBeyondLp[0] && !multiPointer[0] && !lpFired[0]
                                         && activePointer[0] != -1
                                         && nodes.get(id) == rec
@@ -1958,7 +2233,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 }
                 return false;
             }
-        });
+        };
+        touchTarget.setOnTouchListener(rec.gestureListener);
     }
 
     private void updateRefreshSpinner(NodeRecord rec) {
@@ -2140,12 +2416,17 @@ public final class AndroidViewBackend implements AlienViewBackend {
         int yPx = q4ToPx(yQ4);
         int wPx = Math.max(0, q4ToPx(wQ4));
         int hPx = Math.max(0, q4ToPx(hQ4));
-        /* Normative ALIEN-UI-DESIGN §2.2.B: recompute transform pivot on every SET_FRAME. */
-        v.setPivotX(wPx * 0.5f);
-        v.setPivotY(hPx * 0.5f);
-        rec.hasInitialFrame = true;
-        rec.frameWQ4 = wQ4;
-        rec.frameHQ4 = hQ4;
+        /* ALIEN-UI-DESIGN §2.2.B: the pivot stays at the center of the frame. */
+        if (!rec.hasInitialFrame || rec.frameWQ4 != wQ4 || rec.frameHQ4 != hQ4
+                || rec.frameDensity != density) {
+            v.setPivotX(wPx * 0.5f);
+            v.setPivotY(hPx * 0.5f);
+            rec.dirtyFlags |= DIRTY_PIVOT;
+            rec.hasInitialFrame = true;
+            rec.frameWQ4 = wQ4;
+            rec.frameHQ4 = hQ4;
+            rec.frameDensity = density;
+        }
         if (rec.kind == AmProtocol.VIEW_IMAGE) {
             stageNodeImageCandidate(rec);
         }
@@ -2463,19 +2744,45 @@ public final class AndroidViewBackend implements AlienViewBackend {
         }
     }
 
+    private static void cancelAlphaAnimation(NodeRecord rec) {
+        if (rec.alphaEndAction != null) {
+            rec.alphaEndAction = null;
+            rec.view.animate().cancel();
+        }
+    }
+
+    private static void cancelTransformAnimation(NodeRecord rec) {
+        if (rec.transformAnimator != null) {
+            rec.transformAnimator.cancel();
+            rec.transformAnimator = null;
+        }
+    }
+
+    private static void applyTransformValues(NodeRecord rec, float tx, float ty, float rotation, float scale) {
+        View v = rec.view;
+        int dirty = rec.dirtyFlags;
+        if (tx != 0f || (dirty & DIRTY_TRANSLATE_X) != 0) v.setTranslationX(tx);
+        if (ty != 0f || (dirty & DIRTY_TRANSLATE_Y) != 0) v.setTranslationY(ty);
+        if (rotation != 0f || (dirty & DIRTY_ROTATION) != 0) v.setRotation(rotation);
+        if (scale != 1f || (dirty & DIRTY_SCALE) != 0) {
+            v.setScaleX(scale);
+            v.setScaleY(scale);
+        }
+        rec.setDirty(DIRTY_TRANSLATE_X, tx != 0f);
+        rec.setDirty(DIRTY_TRANSLATE_Y, ty != 0f);
+        rec.setDirty(DIRTY_ROTATION, rotation != 0f);
+        rec.setDirty(DIRTY_SCALE, scale != 1f);
+    }
+
     private void applyCompositorTransform(final NodeRecord rec) {
         final View v = rec.view;
         final float targetTx = (rec.translateXQ4 / 16.0f) * density;
         final float targetTy = (rec.translateYQ4 / 16.0f) * density;
         final float targetRot = rec.rotateQ4 / 16.0f;
         final float targetScale = rec.scaleQ8 / 256.0f;
-        boolean reduced = !ValueAnimator.areAnimatorsEnabled();
-        if (!rec.hasInitialFrame || rec.animDurationMs <= 0 || reduced) {
-            v.setTranslationX(targetTx);
-            v.setTranslationY(targetTy);
-            v.setRotation(targetRot);
-            v.setScaleX(targetScale);
-            v.setScaleY(targetScale);
+        cancelTransformAnimation(rec);
+        if (!rec.hasInitialFrame || rec.animDurationMs <= 0 || !ValueAnimator.areAnimatorsEnabled()) {
+            applyTransformValues(rec, targetTx, targetTy, targetRot, targetScale);
             return;
         }
         final float sTx = v.getTranslationX(), sTy = v.getTranslationY();
@@ -2486,6 +2793,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         va.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
             @Override
             public void onAnimationUpdate(ValueAnimator anim) {
+                if (rec.transformAnimator != anim) return;
                 float u = ((Float) anim.getAnimatedValue()).floatValue();
                 float e = u;
                 if (curve == AmProtocol.ANIM_CURVE_SPRING_SNAPPY || curve == AmProtocol.ANIM_CURVE_SPRING_BOUNCY) {
@@ -2497,14 +2805,18 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 } else if (curve == AmProtocol.ANIM_CURVE_EASE_IN_OUT) {
                     e = u * u * (3f - 2f * u);
                 }
-                v.setTranslationX(sTx + (targetTx - sTx) * e);
-                v.setTranslationY(sTy + (targetTy - sTy) * e);
-                v.setRotation(sRot + (targetRot - sRot) * e);
-                float sc = sSc + (targetScale - sSc) * e;
-                v.setScaleX(sc);
-                v.setScaleY(sc);
+                applyTransformValues(rec, sTx + (targetTx - sTx) * e,
+                    sTy + (targetTy - sTy) * e, sRot + (targetRot - sRot) * e,
+                    sSc + (targetScale - sSc) * e);
             }
         });
+        va.addListener(new AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(Animator animation) {
+                if (rec.transformAnimator == animation) rec.transformAnimator = null;
+            }
+        });
+        rec.transformAnimator = va;
         va.start();
     }
 
@@ -2530,22 +2842,32 @@ public final class AndroidViewBackend implements AlienViewBackend {
             case AmProtocol.PROP_FG_RGBA:
                 rec.hasFgColor = true;
                 rec.fgColorArgb = rgbaToArgb(value);
-                if (v instanceof TextView) {
+                if (v instanceof PooledTextView) {
+                    ((PooledTextView) v).applyColor(rec.fgColorArgb);
+                } else if (v instanceof TextView) {
                     ((TextView) v).setTextColor(rec.fgColorArgb);
                 } else if (v instanceof ImageView && rec.isIcon) {
-                    ((ImageView) v).setImageTintList(ColorStateList.valueOf(rec.fgColorArgb));
+                    setNodeImageTint(rec, ColorStateList.valueOf(rec.fgColorArgb));
                 }
                 break;
             case AmProtocol.PROP_FONT_SIZE_Q4:
-                if (v instanceof TextView) {
+                if (v instanceof PooledTextView) {
+                    ((PooledTextView) v).applySize(value, scaledDensity);
+                } else if (v instanceof TextView) {
                     ((TextView) v).setTextSize(TypedValue.COMPLEX_UNIT_PX, fontQ4ToPx(value));
                 }
                 break;
-            case AmProtocol.PROP_FONT_WEIGHT:
-                if (v instanceof TextView) {
-                    ((TextView) v).setTypeface(null, value >= 600 ? Typeface.BOLD : Typeface.NORMAL);
+            case AmProtocol.PROP_FONT_WEIGHT: {
+                int style = value >= 600 ? Typeface.BOLD : Typeface.NORMAL;
+                if (v instanceof PooledTextView) {
+                    ((PooledTextView) v).applyWeight(style);
+                } else if (v instanceof PooledButton) {
+                    ((PooledButton) v).applyWeight(style);
+                } else if (v instanceof TextView) {
+                    ((TextView) v).setTypeface(null, style);
                 }
                 break;
+            }
             case AmProtocol.PROP_RADIUS_Q4:
                 rec.hasRadius = true;
                 rec.radiusPx = (float) q4ToPx(value);
@@ -2564,16 +2886,29 @@ public final class AndroidViewBackend implements AlienViewBackend {
             case AmProtocol.PROP_OPACITY_Q8: {
                 final float targetA = Math.max(0f, Math.min(1f, value / 255.0f));
                 int durMs = rec.animDurationMs;
-                if (!ValueAnimator.areAnimatorsEnabled() && durMs > 150) durMs = 150;
+                if (durMs > 150 && !ValueAnimator.areAnimatorsEnabled()) durMs = 150;
                 if (!rec.hasInitialFrame || durMs <= 0) {
-                    v.setAlpha(targetA);
-                } else {
-                    v.animate().alpha(targetA).setDuration(durMs).start();
+                    cancelAlphaAnimation(rec);
+                    if (targetA != 1f || (rec.dirtyFlags & DIRTY_ALPHA) != 0) v.setAlpha(targetA);
+                    rec.setDirty(DIRTY_ALPHA, targetA != 1f);
+                } else if (rec.alphaEndAction != null || targetA != 1f || (rec.dirtyFlags & DIRTY_ALPHA) != 0) {
+                    rec.dirtyFlags |= DIRTY_ALPHA;
+                    Runnable endAction = new Runnable() {
+                        @Override
+                        public void run() {
+                            if (rec.alphaEndAction != this) return;
+                            rec.alphaEndAction = null;
+                            rec.setDirty(DIRTY_ALPHA, targetA != 1f);
+                        }
+                    };
+                    rec.alphaEndAction = endAction;
+                    v.animate().alpha(targetA).setDuration(durMs).withEndAction(endAction).start();
                 }
                 break;
             }
             case AmProtocol.PROP_Z_INDEX:
                 v.setZ(value);
+                updateZDirty(rec);
                 break;
             case AmProtocol.PROP_CHECKED:
                 if (v instanceof Switch) {
@@ -2596,6 +2931,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                     v.setEnabled(rec.textField.propEnabled && rec.textField.changeHandlerId != 0L);
                 } else {
                     v.setEnabled(value != 0);
+                    rec.setDirty(DIRTY_ENABLED, value == 0);
                     if (rec.scrollView != null) {
                         rec.scrollView.setEnabled(value != 0);
                     }
@@ -2615,11 +2951,14 @@ public final class AndroidViewBackend implements AlienViewBackend {
                     boolean clip = (value != 0);
                     ((ViewGroup) v).setClipChildren(clip);
                     ((ViewGroup) v).setClipToPadding(clip);
+                    rec.setDirty(DIRTY_GROUP_CLIP, clip);
                     if (rec.appliedClipRadius <= 0f) {
                         if (clip) {
                             v.setOutlineProvider(ViewOutlineProvider.BOUNDS);
                             v.setClipToOutline(true);
-                        } else {
+                            rec.dirtyFlags |= DIRTY_OUTLINE;
+                        } else if ((rec.dirtyFlags & DIRTY_OUTLINE) != 0) {
+                            // Disabling clipping leaves the outline in place for shadows until recycle.
                             v.setClipToOutline(false);
                         }
                     }
@@ -2634,17 +2973,25 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 }
                 break;
             }
-            case AmProtocol.PROP_MAX_LINES:
-                if (v instanceof TextView) {
-                    ((TextView) v).setMaxLines(value == 0 ? Integer.MAX_VALUE : value);
+            case AmProtocol.PROP_MAX_LINES: {
+                int lines = value == 0 ? Integer.MAX_VALUE : value;
+                if (v instanceof PooledTextView) {
+                    ((PooledTextView) v).applyMaxLines(lines);
+                } else if (v instanceof TextView) {
+                    ((TextView) v).setMaxLines(lines);
                 }
                 break;
-            case AmProtocol.PROP_TEXT_ALIGN:
-                if (v instanceof TextView) {
-                    int g = (value == 1) ? Gravity.CENTER : ((value == 2) ? Gravity.END : Gravity.START);
-                    ((TextView) v).setGravity(g | Gravity.CENTER_VERTICAL);
+            }
+            case AmProtocol.PROP_TEXT_ALIGN: {
+                int g = (value == 1) ? Gravity.CENTER : ((value == 2) ? Gravity.END : Gravity.START);
+                g |= Gravity.CENTER_VERTICAL;
+                if (v instanceof PooledTextView) {
+                    ((PooledTextView) v).applyGravity(g);
+                } else if (v instanceof TextView) {
+                    ((TextView) v).setGravity(g);
                 }
                 break;
+            }
             case AmProtocol.PROP_SCROLL_CONTENT_H: {
                 AlienScrollView sv = rec.scrollView;
                 if (sv != null && !sv.isLazyList) {
@@ -2750,10 +3097,10 @@ public final class AndroidViewBackend implements AlienViewBackend {
                     int resId = resolveIconDrawableId(text);
                     iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
                     if (resId != 0) {
-                        iv.setImageResource(resId);
+                        setNodeImageResource(rec, resId);
                     }
                     if (rec.hasFgColor) {
-                        iv.setImageTintList(ColorStateList.valueOf(rec.fgColorArgb));
+                        setNodeImageTint(rec, ColorStateList.valueOf(rec.fgColorArgb));
                     }
                 } else if (profile == AmProtocol.PROFILE_WAVE3_V1 && rec.kind == AmProtocol.VIEW_IMAGE) {
                     rec.isIcon = false;
@@ -2761,22 +3108,22 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 } else if (v instanceof ImageView) {
                     ImageView iv = (ImageView) v;
                     rec.isIcon = false;
-                    iv.setImageTintList(null);
+                    setNodeImageTint(rec, null);
                     if (!rec.hasImageFit) {
                         iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
                     }
                     if (text.isEmpty()) {
-                        iv.setImageDrawable(null);
+                        clearNodeImage(rec);
                     } else {
                         int resId = resolveDrawableId(text);
                         if (resId != 0) {
-                            iv.setImageResource(resId);
+                            setNodeImageResource(rec, resId);
                         } else {
                             Bitmap bmp = loadBundledAssetBitmap(text);
                             if (bmp != null) {
-                                iv.setImageBitmap(bmp);
+                                setNodeImageBitmap(rec, bmp);
                             } else {
-                                iv.setImageDrawable(null);
+                                clearNodeImage(rec);
                             }
                         }
                     }
@@ -2799,6 +3146,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                     applyWave3Accessibility(rec);
                 } else {
                     semanticView(rec).setContentDescription(text);
+                    rec.dirtyFlags |= DIRTY_DESCRIPTION;
                 }
                 break;
             case AmProtocol.PROP_A11Y_ROLE:
@@ -2822,6 +3170,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 break;
             case AmProtocol.PROP_TEST_ID:
                 semanticView(rec).setTag(text);
+                rec.dirtyFlags |= DIRTY_TAG;
                 break;
             case AmProtocol.PROP_NATIVE_KIND:
                 if (rec.kind == AmProtocol.VIEW_NATIVE) {
@@ -2873,8 +3222,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 || propId == AmProtocol.PROP_ASSET_ID || propId == AmProtocol.PROP_IMAGE_URI
                 || propId == AmProtocol.PROP_IMAGE_PLACEHOLDER) {
             setPropString(id, propId, "");
-        } else if (propId == AmProtocol.PROP_TEST_ID) {
+        } else if (propId == AmProtocol.PROP_TEST_ID && (rec.dirtyFlags & DIRTY_TAG) != 0) {
             semanticView(rec).setTag(null);
+            rec.dirtyFlags &= ~DIRTY_TAG;
         }
     }
 
@@ -2903,6 +3253,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
                     tapTarget.setOnClickListener(null);
                     tapTarget.setClickable(false);
                 }
+                rec.setDirty(DIRTY_TAP, handlerId != 0L
+                    || (tapTarget instanceof PooledButton && ((PooledButton) tapTarget).defaultClickable));
                 if (rec.textField != null) {
                     rec.textField.submitHandlerId = handlerId;
                     rec.textField.submitViewEpoch = viewEpoch;
@@ -2984,9 +3336,24 @@ public final class AndroidViewBackend implements AlienViewBackend {
     public MeasuredSize measureText(int fontId, int fontWeight, int fontSizeQ4,
                                     int maxWidthQ4, int maxLines, String text) {
         checkUiThread();
-        TextPaint paint = measurePaint;
-        int fs = (fontSizeQ4 > 0) ? fontSizeQ4 : 224;
+        int fs = (fontSizeQ4 > 0) ? fontSizeQ4 : DEFAULT_FONT_SIZE_Q4;
         boolean bold = (fontWeight >= 600);
+        String s = (text != null) ? text : "";
+        int sizeAndWeight = (fs << 1) | (bold ? 1 : 0);
+        boolean cacheable = s.length() <= 160 && fs < (1 << 30);
+        int hash = 0;
+        if (cacheable) {
+            hash = TextMeasureCache.hash(fontId, sizeAndWeight, maxWidthQ4, maxLines, s);
+            MeasuredSize hit = measureTextCache.get(hash, fontId, sizeAndWeight, maxWidthQ4, maxLines, s);
+            if (hit != null) return hit;
+        }
+        MeasuredSize result = measureTextUncached(fs, bold, maxWidthQ4, maxLines, s);
+        if (cacheable) measureTextCache.put(hash, fontId, sizeAndWeight, maxWidthQ4, maxLines, s, result);
+        return result;
+    }
+
+    private MeasuredSize measureTextUncached(int fs, boolean bold, int maxWidthQ4, int maxLines, String s) {
+        TextPaint paint = measurePaint;
         if (fs != cachedFmFontSizeQ4 || bold != cachedFmBold
                 || Float.compare(scaledDensity, cachedFmScaledDensity) != 0) {
             paint.setTextSize(fontQ4ToPx(fs));
@@ -2997,19 +3364,10 @@ public final class AndroidViewBackend implements AlienViewBackend {
             cachedFmBold = bold;
             cachedFmScaledDensity = scaledDensity;
         }
-        String s = (text != null) ? text : "";
         int maxPx = (maxWidthQ4 > 0) ? Math.max(1, q4ToPx(maxWidthQ4)) : Integer.MAX_VALUE;
         if (s.isEmpty()) {
             int measuredH = Math.min(Math.max(0, pxToQ4(cachedSingleLineHeightPx)), AmProtocol.AM_Q4_COORD_MAX);
             return new MeasuredSize(0, measuredH);
-        }
-        String cacheKey = null;
-        if (s.length() <= 160) {
-            cacheKey = fontId + ":" + (bold ? 1 : 0) + ":" + fs + ":" + maxWidthQ4 + ":" + maxLines + ":" + s;
-            MeasuredSize hit = measureTextCache.get(cacheKey);
-            if (hit != null) {
-                return hit;
-            }
         }
         if (isSimplePrintableAscii(s)) {
             int desiredPx = (int) Math.ceil(paint.measureText(s));
@@ -3022,9 +3380,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 int measuredH = pxToQ4(cachedSingleLineHeightPx);
                 measuredW = Math.min(Math.max(0, measuredW), AmProtocol.AM_Q4_COORD_MAX);
                 measuredH = Math.min(Math.max(0, measuredH), AmProtocol.AM_Q4_COORD_MAX);
-                MeasuredSize res = new MeasuredSize(measuredW, measuredH);
-                if (cacheKey != null) measureTextCache.put(cacheKey, res);
-                return res;
+                return new MeasuredSize(measuredW, measuredH);
             }
         }
         int desiredPx = (int) Math.ceil(Layout.getDesiredWidth(s, paint));
@@ -3042,9 +3398,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         int measuredH = pxToQ4(layout.getHeight());
         measuredW = Math.min(Math.max(0, measuredW), AmProtocol.AM_Q4_COORD_MAX);
         measuredH = Math.min(Math.max(0, measuredH), AmProtocol.AM_Q4_COORD_MAX);
-        MeasuredSize res = new MeasuredSize(measuredW, measuredH);
-        if (cacheKey != null) measureTextCache.put(cacheKey, res);
-        return res;
+        return new MeasuredSize(measuredW, measuredH);
     }
 
     @Override
@@ -3060,21 +3414,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
             if (rec.kind == AmProtocol.VIEW_IMAGE) {
                 cancelAndUnpinNodeImage(nid, rec);
             }
-            if (rec.pendingLongPressRunnable != null) {
-                uiHandler.removeCallbacks(rec.pendingLongPressRunnable);
-                rec.pendingLongPressRunnable = null;
-            }
-            if (rec.scrollView != null) {
-                rec.scrollView.setOnTouchListener(null);
-                rec.scrollView.setOnClickListener(null);
-                rec.scrollView.setAccessibilityDelegate(null);
-                rec.scrollView.setContentDescription(null);
-                rec.scrollView.setTag(null);
-                if (rec.scrollView.hasFocus()) {
-                    rec.scrollView.clearFocus();
-                }
-                rec.scrollView.cancelFlingForDestroy();
-            }
+            retireNodeViewCallbacks(rec);
+            if (rec.scrollView != null) retireScrollView(rec.scrollView);
             if (rec.textField != null) {
                 rec.textField.suppressCallback = true;
                 if (rec.view instanceof EditText) {
@@ -3087,9 +3428,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
             if (rec.view.hasFocus()) {
                 rec.view.clearFocus();
             }
-            rec.view.setOnTouchListener(null);
-            rec.view.setAccessibilityDelegate(null);
         }
+        dirtyImageCount = 0;
         mainLayer.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
         mainLayer.removeAllViews();
         detachModalLayer();

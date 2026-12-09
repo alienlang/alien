@@ -41,11 +41,18 @@
   (def- lt-dtype-p ((dt sym)) -> bool
     (or (eq dt 'f32) (eq dt 'bf16) (eq dt 'f16)))
 
-  ;; True when positive m * n * k < 2^27 (134217728) without overflowing 61-bit signed fixnums.
-  (def lt-small-f32-fma-p ((m i64) (n i64) (k i64)) -> bool
+  ;; True when positive m * n * k <= lim, computed with floor divisions so 61-bit fixnums never overflow.
+  (def- fma-le-p ((m i64) (n i64) (k i64) (lim i64)) -> bool
     (and (fx> m 0) (fx> n 0) (fx> k 0)
-         (let ((lim (fx/ 134217727 k)))
-           (and (fx> lim 0) (fx<= n lim) (fx<= m (fx/ lim n))))))
+         (let ((q (fx/ lim k)))
+           (and (fx> q 0) (fx<= n q) (fx<= m (fx/ q n))))))
+
+  ;; Strict-f32 LT_GEMM epilogue gate (exec_rt lt-filter): positive m * n * k < 2^27 (134217728). CR13-W3 re-measured
+  ;; it on A100 after the CR12-W2 autotuner (PLAN_RUN ABBA, DLRM B=4096 f32 infer): lifting it fuses 26 -> 10 ops but
+  ;; runs 0.97x of the LT-free plan, a 2^27..2^31 window (14 ops) 0.96x of this gate, and thin-K wide GEMMs
+  ;; (4096 x 164 x 1024) 0.89x, so GEMMs at or above 2^27 multiply-adds keep the GEMM verb + epilogue kernel.
+  (def lt-small-f32-fma-p ((m i64) (n i64) (k i64)) -> bool
+    (fma-le-p m n k 134217727))
 
   ;; ---------------------------------------------------------------------------
   ;; Plan-line pass
@@ -228,16 +235,25 @@
 
   ;; Plan verbs that only read their operands and write a fresh result register. Anything else (TBE_BWD_ADAGRAD,
   ;; ROWWISE_ADAGRAD_*, PAGED_ATTN_APPEND, TOPK_F32, SCATTER_ADD, backward ops, unknown verbs) is a barrier.
+  ;; LT_GEMM with in-place epilogues (bgradb, drelu_bgrad, dgelu_bgrad) is also treated as a barrier in barrier-line-p.
   (def- pure-verb-p ((v str)) -> bool
     (str-in-p v '("FILL" "ARANGE" "EW_UNARY" "EW_BINARY" "EW_TERNARY" "EW_CHAIN" "CAST" "COPY_STRIDED" "CONCAT2"
-                  "GEMM" "BMM" "QGEMM" "GEMM_EPI" "LT_GEMM" "REDUCE_AXIS" "GATHER" "QGATHER" "EMBEDDING_BAG"
-                  "JAGGED_TO_PADDED" "PADDED_TO_JAGGED" "ARGSORT" "BUCKETIZE" "UNIQUE_CONSECUTIVE" "HSTU_ATTN_FWD"
-                  "TBE_FWD" "TBE_QUANT_FWD" "INTERACT_DOT_FWD" "LAYERNORM_FWD" "KERNEL_LAUNCH" "ALLOC")))
+                  "GEMM" "BMM" "QGEMM" "GEMM_EPI" "LT_GEMM" "LT_GEMM_ACC" "REDUCE_AXIS" "GATHER" "QGATHER"
+                  "EMBEDDING_BAG" "JAGGED_TO_PADDED" "PADDED_TO_JAGGED" "ARGSORT" "BUCKETIZE" "UNIQUE_CONSECUTIVE"
+                  "HSTU_ATTN_FWD" "TBE_FWD" "TBE_QUANT_FWD" "INTERACT_DOT_FWD" "LAYERNORM_FWD" "KERNEL_LAUNCH"
+                  "ALLOC")))
 
-  ;; True when line j may update memory in place (a non-pure verb or a KERNEL_LAUNCH write arg).
+  ;; True when an LT_GEMM epilogue token writes dbias in place (bgradb, drelu_bgrad, dgelu_bgrad, incl. _tf32).
+  (def- lt-inplace-ep-p ((ep str)) -> bool
+    (or (s/starts-with ep "bgradb") (s/starts-with ep "drelu_bgrad") (s/starts-with ep "dgelu_bgrad")))
+
+  ;; True when line j may update memory in place (non-pure verb, in-place LT_GEMM epilogue, or KERNEL_LAUNCH write).
   (def- barrier-line-p ((c Lc) (j i64)) -> bool
     (let ((tk (ln c j)))
-      (or (null tk) (not (pure-verb-p (car tk))) (write-tok-p (cdr tk)))))
+      (or (null tk)
+          (not (pure-verb-p (car tk)))
+          (and (equal (car tk) "LT_GEMM") (fx>= (length tk) 2) (lt-inplace-ep-p (cadr tk)))
+          (write-tok-p (cdr tk)))))
 
   ;; True when a line strictly between lo and hi that is not one of the fusion's own lines is a barrier.
   (def- barrier-in-p ((c Lc) (is (list i64)) (j i64) (hi i64)) -> bool
@@ -367,13 +383,21 @@
 
   ;; Result dtype string of tokenized line tk given already-inferred dtypes dm, or "" when unknown.
   (def- line-dt ((tk (list str)) (dm any)) -> str
-    (let ((v (if (null tk) "" (car tk))) (k (length tk)))
+    (let ((v (if (null tk) "" (car tk)))
+          (k (length tk)))
       (cond
         ((and (fx>= k 3) (equal v "CAST")) (cadr tk))
         ((and (fx>= k 2) (or (equal v "FILL") (equal v "ARANGE") (equal v "ALLOC"))) (cadr tk))
         ((and (fx>= k 3) (or (equal v "GEMM") (equal v "BMM"))) (map-get-or dm (cadr tk) ""))
         ((and (fx>= k 4) (equal v "GEMM_EPI")) (map-get-or dm (at tk 2) ""))
-        ((and (fx>= k 10) (equal v "LT_GEMM")) (if (fx>= k 11) (at tk 10) (map-get-or dm (at tk 2) "")))
+        ((and (fx>= k 10) (equal v "LT_GEMM"))
+         (cond
+           ((s/starts-with (cadr tk) "drelu_bgrad")
+            (if (fx>= k 12) (at tk 11) (map-get-or dm (at tk 2) "")))
+           ((fx>= k 11) (at tk 10))
+           (t (map-get-or dm (at tk 2) ""))))
+        ((and (fx>= k 11) (equal v "LT_GEMM_ACC"))
+         (if (fx>= k 12) (at tk 11) (map-get-or dm (at tk 2) "")))
         ((and (fx>= k 3) (or (equal v "EW_UNARY") (equal v "REDUCE_AXIS"))) (map-get-or dm (at tk 2) ""))
         ((and (fx>= k 4) (equal v "EW_BINARY"))
          (if (str-in-p (cadr tk) '("eq" "ne" "lt" "le" "gt" "ge")) "bool" (map-get-or dm (at tk 2) "")))

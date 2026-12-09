@@ -11,8 +11,8 @@
   '((k-vqn 8) (k-vqm 7) (k-vq-len 1024) (k-vq-avail 128) (k-vq-used 256) (k-vq-last 512)
     (k-vq-hdr 768) (k-vq-status 784)
     (k-u-lo 1073741824) (k-u-hi 1075838976) (k-elf-hi 1074790400)
-    (k-pool-lo 16777216) (k-pool-hi 33554432) (k-udma-lo 34603008) (k-udma-hi 37748736)
-    (k-caps-len 8192)))
+    (k-pool-lo 16777216) (k-pool-hi 33554432) (k-udma-lo 33832960) (k-udma-hi 36978688)
+    (k-caps-len 16384)))
 
 ;; S1 layouts and leaves reused verbatim from the Layer-0 self-test module.
 (def xa-uk-s1-names ()
@@ -114,26 +114,27 @@
 ;; Cross-domain capability grant, IPC receive and blocking-state transitions of the scheduler table.
 (def xa-uk-cap-src ()
   '(;; Copies slot `slot` of domain `sd` into the same slot of domain `dd` (route = slot | sd << 8 | dd << 16) over
-    ;; the per-domain CapTables at dom * 512, attenuated by `mask` and never carrying GRANT; returns the rights,
+    ;; the per-domain CapTables at dom * 1024, attenuated by `mask` and never carrying GRANT; returns the rights,
     ;; or -1 when the parent slot is empty, stale (epoch mismatch) or attenuated to nothing.
     (def cap_grant ((caps (slice u8 mut)) (objs (slice u8)) (route i64) (mask i64)) -> i64
       (if (< (len caps) K-CAPS-LEN) (return -1))
       (let ((slot i64 (bit-and route 255))
             (sd i64 (bit-and (shr route 8) 255))
             (dd i64 (bit-and (shr route 16) 255)))
-        (if (or (u> slot 15) (u> sd 15) (u> dd 15)) (return -1))
-        (let ((so i64 (+ (shl sd 9) (shl slot 5)))
-              (doff i64 (+ (shl dd 9) (shl slot 5))))
+        (if (or (u> slot 31) (u> sd 15) (u> dd 15)) (return -1))
+        (let ((so i64 (+ (shl sd 10) (shl slot 5)))
+              (doff i64 (+ (shl dd 10) (shl slot 5))))
           (if (= (field-get CapSlot flags caps so) 0) (return -1))
           (let* ((oid i64 (field-get CapSlot obj-id caps so))
                  (cep i64 (field-get CapSlot obj-epoch caps so))
                  (cur i64 (call-leaf obj_get_epoch objs oid))
-                 (r i64 (bit-and (bit-and (field-get CapSlot rights caps so) mask) -33)))
-            (if (or (<= cep 0) (!= cep cur) (= r 0)) (return -1))
+                 (r i64 (bit-and (bit-and (field-get CapSlot rights caps so) mask) -33))
+                 (prev i64 (field-get CapSlot slot-epoch caps doff)))
+            (if (or (<= cep 0) (!= cep cur) (= r 0) (< prev 0) (>= prev 2147483646)) (return -1))
             (field-put! CapSlot obj-id caps doff oid)
             (field-put! CapSlot obj-epoch caps doff cep)
             (field-put! CapSlot rights caps doff r)
-            (field-put! CapSlot slot-epoch caps doff 1)
+            (field-put! CapSlot slot-epoch caps doff (+ prev 1))
             (field-put! CapSlot kind caps doff 1)
             (field-put! CapSlot flags caps doff 1)
             (return r)))))
@@ -204,7 +205,7 @@
       (let ((idx i64 (load-u16 q (+ K-VQ-AVAIL 2))))
         (put-u16! q (+ (+ K-VQ-AVAIL 4) (shl (bit-and idx K-VQM) 1)) head)
         (fence-rel)
-        (put-u16! q (+ K-VQ-AVAIL 2) (bit-and (+ idx 1) 65535))
+        (mmio-put-u16! q (+ K-VQ-AVAIL 2) (bit-and (+ idx 1) 65535))
         (fence-seq)
         (return 0)))
 
@@ -213,7 +214,7 @@
     (def vq_take ((q (slice u8 mut))) -> i64
       (if (< (len q) K-VQ-LEN) (return -2))
       (let* ((last i64 (load-u64 q K-VQ-LAST))
-             (uidx i64 (shr (mmio-load-u32 q K-VQ-USED) 16))
+             (uidx i64 (mmio-load-u16 q (+ K-VQ-USED 2)))
              (n i64 (bit-and (- uidx last) 65535)))
         (fence-acq)
         (if (= n 0) (return -1))
@@ -305,7 +306,7 @@
         (put-u32! q K-VQ-HDR op)
         (put-u32! q (+ K-VQ-HDR 4) 0)
         (put-u64! q (+ K-VQ-HDR 8) sector)
-        (put! q K-VQ-STATUS 255)
+        (mmio-put-u8! q K-VQ-STATUS 255)
         (let* ((a i64 (call-leaf vq_desc q 0 (+ qpa K-VQ-HDR) 16 65537))
                (b i64 (call-leaf vq_desc q 1 data n (if (= op 0) 131075 131073)))
                (c i64 (call-leaf vq_desc q 2 (+ qpa K-VQ-STATUS) 1 2)))
@@ -318,7 +319,7 @@
         (if (= u -1) (return 0))
         (if (or (< u 0) (!= (bit-and u 255) 0)) (return -2))
         (fence-acq)
-        (if (= (at q K-VQ-STATUS) 0) (return 1))
+        (if (= (mmio-load-u8 q K-VQ-STATUS) 0) (return 1))
         (return -1)))
 
     ;; Posts one buffer as chain head 0, device-writable for receive (rx != 0) or device-readable for transmit.
@@ -358,24 +359,43 @@
   (let ((forms (xa-sn-subst-list
                  (append (xa-uk-s1-src (xa-os-s-kernel-mod-src) nil) (xa-sn-sched-src) (xa-sn-smp-src)
                          (xa-uk-upt-src) (xa-uk-elf-src) (xa-uk-cap-src) (xa-uk-vq-src) (xa-uk-vdev-src)
-                         (xa-uk-io-src))
+                         (xa-uk-io-src) (xa-uk-gpu-input-src))
                  (append (xa-sn-consts) (xa-uk-consts)) nil)))
     (xa-sn-splice-list forms forms nil)))
+
+;; Privileged D4a x86-64 ISA leaves replacing raw inline-asm port I/O, RDTSC, and MSR helpers in kernel.c.
+(def xa-uk-isa-src ()
+  '((def uk_in8 ((port i64)) -> i64
+      (return (x64-in8 port)))
+    (def uk_out8 ((port i64) (val i64)) -> i64
+      (x64-out8! port val)
+      (return 0))
+    (def uk_out16 ((port i64) (val i64)) -> i64
+      (x64-out16! port val)
+      (return 0))
+    (def uk_rdtsc () -> i64
+      (fence-acq)
+      (return (x64-rdtsc)))
+    (def uk_rdmsr ((msr i64)) -> i64
+      (return (x64-rdmsr msr)))
+    (def uk_wrmsr ((msr i64) (val i64)) -> i64
+      (x64-wrmsr! msr val)
+      (return 0))))
 
 ;; Routine names of the module in emission order (all are exported to the C glue).
 (def xa-uk-names (routines acc)
   (if (null routines) (reverse acc)
     (xa-uk-names (cdr routines) (cons (car (xa-air-rt-parse-routine-hdr (car routines))) acc))))
 
-;; Assembler aliases `.set name, unified_leaves+off` into the verified blob at its linked VMA.
-(def xa-uk-asm-symbols (names labels base size acc)
+;; Assembler aliases `.set name, <sym>+off` into a verified blob at its linked VMA.
+(def xa-uk-asm-symbols (names sym labels base size acc)
   (if (null names) acc
     (let* ((name (car names))
            (addr (xa-lbl-get-val name labels)))
       (if (or (null addr) (< addr base) (>= addr (+ base size)))
         (error (cat "Missing or misplaced unified leaf: " name))
-        (xa-uk-asm-symbols (cdr names) labels base size
-          (cat acc ".globl " name "\n.set " name ", unified_leaves+" (str (- addr base)) "\n"))))))
+        (xa-uk-asm-symbols (cdr names) sym labels base size
+          (cat acc ".globl " name "\n.set " name ", " sym "+" (str (- addr base)) "\n"))))))
 
 ;; Lowers, AIR-verifies, inlines (64-instruction budget) and optimizes the leaves, then writes the raw blob, its
 ;; assembler wrapper, the leaf map and the x86-64 MIR dump of the exact emitted instructions. Returns "ok".
@@ -396,9 +416,34 @@
     (write-file (cat raw ".map") (xa-sn-leaf-map routines tbl base ""))
     (write-file dump (xa-sn-mir-dump (nth 0 (cdr res)) routines))
     (write-file wrapper
-      (xa-uk-asm-symbols (xa-uk-names routines nil) tbl base size
+      (xa-uk-asm-symbols (xa-uk-names routines nil) "unified_leaves" tbl base size
         (cat ".globl __alien_leaves_vma\n.set __alien_leaves_vma, " (str base) "\n"
              ".section .alien.leaves,\"ax\",@progbits\nunified_leaves:\n"
+             ".incbin \"" (xa-sn-basename raw) "\"," (str (- base 4194304)) "," (str size) "\n"
+             ".section .note.GNU-stack,\"\",@progbits\n")))
+    "ok"))
+
+;; Lowers, AIR-verifies (privileged), optimizes, and emits the 6 D4a x86-64 ISA leaves into a separate blob,
+;; assembler wrapper, leaf map, and x86-64 MIR dump. Returns "ok".
+(def xa-uk-emit-isa (raw wrapper dump) !fs-rw
+  (let* ((routines (xa-air-rt-s-expand-mod (xa-uk-isa-src)))
+         (m (xa-os-kvm-check (xa-os-kvm-opt (xa-os-s-lower-and-verify routines "x86-64"))))
+         (labels (xa-os-s-build-labels routines (map)))
+         (res (xa-be-x64-compile-mod-opts m labels (xa-cmod-new) nil t))
+         (ir (if (xa-air-err-p res) (error (cdr res)) (xa-os-kvm-flatten (nth 0 (cdr res)) t nil)))
+         (trap (list (list 0 "rt_prim_oob") (list 48 (cat (bytes-byte 15) (bytes-byte 11)))))
+         (core (xa-emit-elf-core (append '((0 "_start")) ir trap) nil 0))
+         (tbl (nth 4 core))
+         (base (xa-lbl-get-val "_start" tbl))
+         (size (nth 2 core)))
+    (if (not (or (equal base 4194480) (equal base 4194496))) (error "Unexpected x86-64 ISA text base"))
+    (if (not (null (xa-cmod-xcmdata (nth 1 (cdr res))))) (error "unified ISA leaves need a separate constant pool"))
+    (xa-write-elf-raw raw (cons (nth 1 core) (car core)))
+    (write-file (cat raw ".map") (xa-sn-leaf-map routines tbl base ""))
+    (write-file dump (xa-sn-mir-dump (nth 0 (cdr res)) routines))
+    (write-file wrapper
+      (xa-uk-asm-symbols (xa-uk-names routines nil) "unified_isa" tbl base size
+        (cat ".section .alien.isa,\"ax\",@progbits\n.balign 16\nunified_isa:\n"
              ".incbin \"" (xa-sn-basename raw) "\"," (str (- base 4194304)) "," (str size) "\n"
              ".section .note.GNU-stack,\"\",@progbits\n")))
     "ok"))

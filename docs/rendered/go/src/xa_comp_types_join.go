@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 140 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 145 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -716,20 +716,25 @@ func xaGtypAdtTagOtherSafeP(m any) any {
 }
 
 // Scans a closed union's members for the single instance of ADT `dstr`, returning it when every other member
-// is safe per `xa-gtyp-adt-tag-other-safe-p`, else nil.
-func xaGtypAdtTagMemberLoop(ms any, dstr any, subst any, hit any) any {
+// is safe per `xa-gtyp-adt-tag-other-safe-p`, else nil. A newtype member is judged by its erased base, so one over
+// `dstr` itself (which passes the discriminant test) keeps the union whole.
+func xaGtypAdtTagMemberLoop(ms any, dstr any, subst any, hit any, st0 any) any {
 	if (ms == nil) {
 		return hit
 	} else {
 		m := xaGtypDeref(alHead(ms), subst)
-		if alTruthy(xaGtypAdtOfTagP(m, dstr)) {
+		nt := xaMtyNtMemberP(m, st0)
+		rm := func() any { if alTruthy(nt) { return xaMtyNtRtMember(m, st0) }; return m }()
+		if (alTruthy(nt) && alTruthy(xaGtypAdtOfTagP(rm, dstr))) {
+			return nil
+		} else if alTruthy(xaGtypAdtOfTagP(m, dstr)) {
 			if (hit == nil) {
-				return xaGtypAdtTagMemberLoop(alTail(ms), dstr, subst, m)
+				return xaGtypAdtTagMemberLoop(alTail(ms), dstr, subst, m, st0)
 			} else {
 				return nil
 			}
-		} else if alTruthy(xaGtypAdtTagOtherSafeP(m)) {
-			return xaGtypAdtTagMemberLoop(alTail(ms), dstr, subst, hit)
+		} else if alTruthy(func() any { if alTruthy(nt) { return xaGtypAdtTagOtherSafeP(xaMtyNtBaseStr(rm)) }; return xaGtypAdtTagOtherSafeP(m) }()) {
+			return xaGtypAdtTagMemberLoop(alTail(ms), dstr, subst, hit, st0)
 		} else {
 			return nil
 		}
@@ -746,7 +751,7 @@ func xaGtypAdtTagMember(vt any, tagk any, st0 any, subst any) any {
 	if (!stringp(dstr)) {
 		return nil
 	} else if alTruthy(xaGtypOrP(inner)) {
-		return xaGtypAdtTagMemberLoop(nth(1, inner), dstr, subst, nil)
+		return xaGtypAdtTagMemberLoop(nth(1, inner), dstr, subst, nil, st0)
 	} else if (alTruthy(isopt) && alTruthy(xaGtypAdtOfTagP(inner, dstr))) {
 		return inner
 	} else {
@@ -869,8 +874,8 @@ func xaGtypBuiltinHeadP(hs any, env any, state any) any {
 	return ((xaSbHasP(hs, alHead(env)) == nil) && (xaSbHasP(hs, alVecRef(state, 1)) == nil))
 }
 
-// Maps a canonical union member type to the runtime kind name predicate narrowing reasons about, or `nil`
-// when the member's runtime kind is not statically known (rigid type parameters, unification variables).
+// Maps a canonical union member type to the runtime kind name predicate narrowing reasons about (a record is a
+// `map`), or `nil` when the member's runtime kind is not statically known (rigid type parameters, unification variables).
 func xaGtypMemberKind(m any) any {
 	if stringp(m) {
 		if alTruthy(xaTypIsStructP(m)) {
@@ -886,6 +891,8 @@ func xaGtypMemberKind(m any) any {
 		return "fn"
 	} else if alEqual(alHead(m), "vn") {
 		return nth(1, m)
+	} else if alTruthy(xaGtrecTermP(m)) {
+		return "map"
 	} else if (alEqual(alHead(m), "g") || alEqual(alHead(m), "m") || alEqual(alHead(m), "h")) {
 		c := nth(1, m)
 		if alTruthy(xaStrIn(c, "list", "vec", "pvec", "map", "pair", "future", "pid", "tuple")) {
@@ -895,6 +902,22 @@ func xaGtypMemberKind(m any) any {
 		}
 	} else {
 		return nil
+	}
+}
+
+// `xa-gtyp-member-kind` as the runtime tests see a member: a newtype member (`xa-mty-nt-member-p`) has the kind of
+// its erased base (resolved through `st0`, a record base a `map` and a tuple a `tuple` by `xa-mty-nt-base-str`; `nil`
+// when the base is not known), since every test of the base passes the newtype's values as it passes the base's own.
+func xaGtypMemberKindSt(m any, st0 any) any {
+	if alTruthy(xaMtyNtMemberP(m, st0)) {
+		s := xaMtyNtBaseStr(xaMtyNtRtMember(m, st0))
+		if (s == nil) {
+			return nil
+		} else {
+			return xaGtypMemberKind(s)
+		}
+	} else {
+		return xaGtypMemberKind(m)
 	}
 }
 
@@ -965,38 +988,40 @@ func xaGtypPredKindMayP(bn any, k any) any {
 	}
 }
 
-// Keeps every union member whose runtime kind can satisfy `bn` (the true-branch partition).
-func xaGtypOrFilterMay(bn any, ms any, acc any) any {
+// Keeps every union member whose runtime kind (`xa-gtyp-member-kind-st`) can satisfy `bn` (the true-branch partition).
+func xaGtypOrFilterMay(bn any, ms any, st0 any, acc any) any {
 	if (ms == nil) {
 		return reverse(acc)
 	} else {
 		return xaGtypOrFilterMay(
 			bn,
 			alTail(ms),
-			func() any { if alTruthy(xaGtypPredKindMayP(bn, xaGtypMemberKind(alHead(ms)))) { return alCons(xaGtypOrRefineMem(bn, alHead(ms), true), acc) }; return acc }(),
+			st0,
+			func() any { if alTruthy(xaGtypPredKindMayP(bn, xaGtypMemberKindSt(alHead(ms), st0))) { return alCons(xaGtypOrRefineMem(bn, alHead(ms), true), acc) }; return acc }(),
 		)
 	}
 }
 
 // Keeps every union member for which `bn` is not guaranteed true (the sound false-branch partition), refining a kept
 // `num` member to the half a failed numeric predicate leaves.
-func xaGtypOrFilterKeep(bn any, ms any, acc any) any {
+func xaGtypOrFilterKeep(bn any, ms any, st0 any, acc any) any {
 	if (ms == nil) {
 		return reverse(acc)
 	} else {
 		return xaGtypOrFilterKeep(
 			bn,
 			alTail(ms),
-			func() any { if alTruthy(xaGtypPredKindMustP(bn, xaGtypMemberKind(alHead(ms)))) { return acc }; return alCons(xaGtypOrRefineMem(bn, alHead(ms), nil), acc) }(),
+			st0,
+			func() any { if alTruthy(xaGtypPredKindMustP(bn, xaGtypMemberKindSt(alHead(ms), st0))) { return acc }; return alCons(xaGtypOrRefineMem(bn, alHead(ms), nil), acc) }(),
 		)
 	}
 }
 
 // Narrows a closed-union local through a 1-arg builtin predicate, returning `(t . narrowed)` or `nil` when
 // the branch learns nothing; `isopt` re-adds `"nil"` on the false branch because no such predicate holds for `nil`.
-func xaGtypNarrowOrPred(bn any, ms any, isopt any, truth any) any {
+func xaGtypNarrowOrPred(bn any, ms any, isopt any, truth any, st0 any) any {
 	if alTruthy(truth) {
-		sel := xaGtypOrFilterMay(bn, ms, nil)
+		sel := xaGtypOrFilterMay(bn, ms, st0, nil)
 		if (sel == nil) {
 			return nil
 		} else if ((alTail(sel) == nil) && pairp(alHead(sel)) && alEqual(alHead(alHead(sel)), "tp")) {
@@ -1006,7 +1031,7 @@ func xaGtypNarrowOrPred(bn any, ms any, isopt any, truth any) any {
 			return alCons(true, xaGtypMkOr(sel))
 		}
 	} else {
-		sel := xaGtypOrFilterKeep(bn, ms, nil)
+		sel := xaGtypOrFilterKeep(bn, ms, st0, nil)
 		if alEqual(sel, ms) {
 			return nil
 		} else if ((sel == nil) && (isopt == nil)) {
@@ -1023,15 +1048,15 @@ func xaGtypSpMemberMustP(base any, m any) any {
 		(pairp(m) && alEqual(alHead(m), "g") && alEqual(nth(1, m), base)))
 }
 
-// Tests whether a union member could be the struct/ADT named `base`: an exact match, an unknown runtime
-// kind, or (for a BOXED struct only) an anonymous vector-shaped member. A boxed struct is a tagged
-// vector, so a `(vec ...)` / `(tuple ...)` member can carry the same length and tag slot and must survive
-// the true-branch partition; an unboxed raw all-`i64` / all-`f64` struct is told apart precisely at
-// runtime and keeps the sharper narrowing.
-func xaGtypSpMemberMayP(base any, m any, boxed any) any {
-	k := xaGtypMemberKind(m)
+// Tests whether a union member could be the struct/ADT named `base`: an exact match (a newtype over `base`
+// included, read through its erased base), an unknown runtime kind, or (for a BOXED struct only) an anonymous
+// vector-shaped member. A boxed struct is a tagged vector, so a `(vec ...)` / `(tuple ...)` member can carry the same
+// length and tag slot and must survive the true-branch partition; an unboxed raw all-`i64` / all-`f64` struct is told
+// apart precisely at runtime and keeps the sharper narrowing.
+func xaGtypSpMemberMayP(base any, m any, boxed any, st0 any) any {
+	k := xaGtypMemberKindSt(m, st0)
 	return alOr(
-		xaGtypSpMemberMustP(base, m),
+		xaGtypSpMemberMustP(base, xaMtyNtRtMember(m, st0)),
 		func() any {
 			return ((k == nil) || ((!(boxed == nil)) && (alEqual(k, "vec") || alEqual(k, "tuple"))))
 		},
@@ -1058,7 +1083,7 @@ func xaGtypStructBoxedP(base any, st0 any) any {
 }
 
 // True-branch partition of a union under a `<Struct>-p` / `<Data>-p` predicate.
-func xaGtypOrFilterSpMay(base any, ms any, boxed any, acc any) any {
+func xaGtypOrFilterSpMay(base any, ms any, boxed any, st0 any, acc any) any {
 	if (ms == nil) {
 		return reverse(acc)
 	} else {
@@ -1066,7 +1091,8 @@ func xaGtypOrFilterSpMay(base any, ms any, boxed any, acc any) any {
 			base,
 			alTail(ms),
 			boxed,
-			func() any { if alTruthy(xaGtypSpMemberMayP(base, alHead(ms), boxed)) { return alCons(alHead(ms), acc) }; return acc }(),
+			st0,
+			func() any { if alTruthy(xaGtypSpMemberMayP(base, alHead(ms), boxed, st0)) { return alCons(alHead(ms), acc) }; return acc }(),
 		)
 	}
 }
@@ -1086,9 +1112,9 @@ func xaGtypOrFilterSpKeep(base any, ms any, acc any) any {
 
 // Narrows a closed-union local through a compiler-generated struct/ADT predicate; `boxed` says whether
 // the struct is a tagged vector, which decides if anonymous vector-shaped members survive the true branch.
-func xaGtypNarrowOrSp(base any, ms any, isopt any, truth any, boxed any) any {
+func xaGtypNarrowOrSp(base any, ms any, isopt any, truth any, boxed any, st0 any) any {
 	if alTruthy(truth) {
-		sel := xaGtypOrFilterSpMay(base, ms, boxed, nil)
+		sel := xaGtypOrFilterSpMay(base, ms, boxed, st0, nil)
 		if (sel == nil) {
 			return nil
 		} else {
@@ -1106,16 +1132,23 @@ func xaGtypNarrowOrSp(base any, ms any, isopt any, truth any, boxed any) any {
 	}
 }
 
-// Narrows a local's generic type under a genuine `<Struct>-p` / `<Data>-p` test, covering nullable, closed-union, and
-// rigid `("tp" a)` / `("tp" a "vec")` locals; `strict` requires an admissible source-level positive narrowing,
-// `boxed` marks a tagged-vector layout (which does not narrow rigid params under `--strict-types` because `<base>-p`
-// is a tag-and-length check), and structs with effect claims (or pids/closures/generics for rigid params) are never
-// narrowed into.
+// Narrows a local's generic type under a genuine `<Struct>-p` / `<Data>-p` test, covering nullable, closed-union (a
+// fold's two-sided union included, member by member), and rigid `("tp" a)` / `("tp" a "vec")` locals; `strict`
+// requires an admissible source-level positive narrowing, `boxed` marks a tagged-vector layout (which does not narrow
+// rigid params under `--strict-types` because `<base>-p` is a tag-and-length check), and structs with effect claims
+// (or pids/closures/generics for rigid params) are never narrowed into.
 func xaGtypNarrowStructType(base any, cur any, truth any, strict any, boxed any, subst any, st0 any) any {
 	isopt := (pairp(cur) && alEqual(alHead(cur), "?"))
 	inner := func() any { if alTruthy(isopt) { return nth(1, cur) }; return cur }()
 	if alTruthy(xaGtypOrP(inner)) {
-		return xaGtypNarrowOrSp(base, nth(1, inner), isopt, truth, boxed)
+		return xaGtypNarrowOrSp(base, nth(1, inner), isopt, truth, boxed, st0)
+	} else if (pairp(inner) && alEqual(alHead(inner), "u")) {
+		ms := xaGtypUMembers([]any{inner}, nil)
+		if alTruthy(xaGtypUUnkMemberP(ms)) {
+			return nil
+		} else {
+			return xaGtypNarrowOrSp(base, ms, isopt, truth, boxed, st0)
+		}
 	} else if alTruthy(truth) {
 		if alTruthy(xaGtypSpMemberMustP(base, inner)) {
 			return alCons(true, inner)
@@ -1198,16 +1231,77 @@ func xaGtypNarrowPredBnP(bn any) any {
 	)
 }
 
+// Members of the two-sided union `("u" a b)` a fold builds (`map-fold`, `pfold`), nested two-sided and closed unions
+// flattened in order.
+func xaGtypUMembers(stk any, acc any) any {
+	if (stk == nil) {
+		return reverse(acc)
+	} else if (pairp(alHead(stk)) && alEqual(alHead(alHead(stk)), "u")) {
+		return xaGtypUMembers(alCons(nth(1, alHead(stk)), alCons(nth(2, alHead(stk)), alTail(stk))), acc)
+	} else if alTruthy(xaGtypOrP(alHead(stk))) {
+		return xaGtypUMembers(xaRevPrepend(reverse(nth(1, alHead(stk))), alTail(stk)), acc)
+	} else {
+		return xaGtypUMembers(alTail(stk), alCons(alHead(stk), acc))
+	}
+}
+
+// True when a member list holds an unknown member (`any`), which would absorb a narrowed union into `any`.
+func xaGtypUUnkMemberP(ms any) any {
+	if (ms == nil) {
+		return nil
+	} else if (alHead(ms) == nil) {
+		return true
+	} else {
+		return xaGtypUUnkMemberP(alTail(ms))
+	}
+}
+
+// Narrows a fold's two-sided union `u` through 1-arg builtin predicate `bn` member by member, as a closed union narrows
+// (`xa-gtyp-narrow-or-pred`): a held `functionp` keeps `(fn (Port) i64)` rather than the bare `fn` that accepts every
+// argument, and a held test no member can pass leaves the branch dead (bottom). A union with an unknown member stays
+// as it is, so every use still checks it member by member.
+func xaGtypNarrowUPred(bn any, u any, isopt any, truth any, st0 any) any {
+	ms := xaGtypUMembers([]any{u}, nil)
+	if alTruthy(xaGtypUUnkMemberP(ms)) {
+		return nil
+	} else if (alTruthy(truth) && (xaGtypOrFilterMay(bn, ms, st0, nil) == nil)) {
+		return alCons(true, "__err__")
+	} else {
+		return xaGtypNarrowOrPred(bn, ms, isopt, truth, st0)
+	}
+}
+
+// Narrows a nominal newtype local `inner` (`"nt:<n>:<rk>"` or a generic newtype term) through 1-arg builtin predicate
+// `bn` by the runtime kind of its erased base (`xa-gtyp-member-kind-st`), as a closed union narrows a newtype member: a
+// held test keeps the newtype, its identity and the obligations its base owes, unless no base value can pass the test,
+// which leaves the branch dead (bottom); a failed test on `(? N)` leaves `nil` only when every base value passes it.
+func xaGtypNarrowNtPred(bn any, inner any, isopt any, truth any, st0 any) any {
+	k := xaGtypMemberKindSt(inner, st0)
+	if alTruthy(truth) {
+		return alCons(true, func() any { if alTruthy(xaGtypPredKindMayP(bn, k)) { return inner }; return "__err__" }())
+	} else if (alTruthy(isopt) && alTruthy(xaGtypPredKindMustP(bn, k))) {
+		return alCons(true, "nil")
+	} else {
+		return nil
+	}
+}
+
 // Narrows a local variable's type `cur` when a 1-arg builtin predicate `bn` holds (`truth=t`) or fails (`truth=nil` on `(? T)`
 // or a closed union), refining rigid `("tp" a)` to `("tp" a kind)` under non-`pid` positive predicates (through a nullable
-// `(? ("tp" a))` too) while keeping `pidp` closed against `(pid M)` erasure. A non-predicate builtin narrows nothing.
-func xaGtypNarrowPredType(bn any, cur any, truth any) any {
+// `(? ("tp" a))` too) while keeping `pidp` closed against `(pid M)` erasure. A fold's two-sided union is filtered
+// member by member and a newtype is read through its erased base (`xa-gtyp-narrow-u-pred`, `xa-gtyp-narrow-nt-pred`),
+// never traded for the predicate's bare kind. A non-predicate builtin narrows nothing.
+func xaGtypNarrowPredType(bn any, cur any, truth any, st0 any) any {
 	isopt := (pairp(cur) && alEqual(alHead(cur), "?"))
 	inner := func() any { if alTruthy(isopt) { return nth(1, cur) }; return cur }()
 	if (xaGtypNarrowPredBnP(bn) == nil) {
 		return nil
 	} else if alTruthy(xaGtypOrP(inner)) {
-		return xaGtypNarrowOrPred(bn, nth(1, inner), isopt, truth)
+		return xaGtypNarrowOrPred(bn, nth(1, inner), isopt, truth, st0)
+	} else if (pairp(inner) && alEqual(alHead(inner), "u")) {
+		return xaGtypNarrowUPred(bn, inner, isopt, truth, st0)
+	} else if alTruthy(xaMtyNtMemberP(inner, st0)) {
+		return xaGtypNarrowNtPred(bn, inner, isopt, truth, st0)
 	} else if (pairp(inner) && alEqual(alHead(inner), "tp")) {
 		rk := func() any { if alTruthy(truth) { return xaGtypTpPredKind(bn) }; return nil }()
 		if (!(rk == nil)) {
@@ -1705,7 +1799,7 @@ func xaGtypNarrowEnvLoop(stk any, env any, state any, dyn any) any {
 						isStdPvecp := (alEqual(rhn, "pvecp") &&
 							(xaAvlGet("pvecp", alHead(env)) == nil) &&
 							((alVecRef(state, 13) == nil) || (xaSbGetVal(" ?user_std:pvecp", alVecRef(state, 3)) == nil)))
-						biRes := func() any { if (alTruthy(xaGtypUnshadowedBiP(rhn, env, state)) || alTruthy(isStdPvecp)) { return xaGtypNarrowPredNum(bn, cur, truth) }; return nil }()
+						biRes := func() any { if (alTruthy(xaGtypUnshadowedBiP(rhn, env, state)) || alTruthy(isStdPvecp)) { return xaGtypNarrowPredNum(bn, cur, truth, alVecRef(state, 3)) }; return nil }()
 						if (!(biRes == nil)) {
 							return xaGtypNarrowEnvLoop(rem, xaGtypEnvPut(vnm, alTail(biRes), env), state, dyn)
 						} else {
@@ -1910,9 +2004,12 @@ func xaGtypNthFrontLoop(i any, xs any, acc any) any {
 // `(? ...)`, `(list ...)`, `(vec ...)`, `(pvec ...)`, `(or ...)`, `(values ...)`), the call is retried from the
 // original substitution first with the failing argument moved to the front (handling e.g. `(two-s (Sink (? i64)) (Sink i64))`)
 // and then with all non-covariant arguments partitioned first. Under `--strict-types` a successful fit then goes through
-// `xa-gtyp-strict-pid-fix`, so a type variable bound to `(self)` first still takes a later `(pid M)` protocol.
+// `xa-gtyp-strict-pid-fix`, so a type variable bound to `(self)` first still takes a later `(pid M)` protocol. Message
+// 18 (`xa-nt-gchk-refined-args`) runs on the original substitution and again on the one the left-to-right fit reaches,
+// so an `any` argument also meets the refined newtype a later argument binds its parameter's variable to.
 func xaGtypChkArgPairs(hn any, args any, exps any, state any, dyn any) any {
 	r := func() any { if alTruthy(xaNtGchkRefinedArgs(args, exps, state, dyn)) { return xaGtypArgPairsFit(args, exps, dyn, 0) }; return nil }()
+	_nt := xaNtGchkRefinedArgs(args, exps, state, alTail(r))
 	if (alHead(r) < 0) {
 		return xaGtypStrictPidFix(hn, args, exps, state, alTail(r))
 	} else {
@@ -1938,7 +2035,8 @@ func xaGtypChkArgPairs(hn any, args any, exps any, state any, dyn any) any {
 }
 
 // Raising left-to-right pass of `xa-gtyp-chk-arg-pairs`: raises capability errors on function sub-effect
-// mismatches, type errors on argument mismatches, and C4/C5/C6/C7 diagnostics on length transaction failure.
+// mismatches, type errors on argument mismatches (message 18 first, on the substitution the earlier arguments
+// reached), and C4/C5/C6/C7 diagnostics on length transaction failure.
 func xaGtypChkArgPairsRaise(hn any, args any, exps any, state any, dyn any) any {
 	return xaGtypChkArgPairsRaiseLoop(hn, args, exps, state, xaVluTxOpen(dyn))
 }
@@ -1973,6 +2071,7 @@ func xaGtypChkArgPairsRaiseLoop(hn any, args any, exps any, state any, dyn any) 
 					(!(alTruthy(xaGtypEffSubP(xaGtypFnEff(da), xaGtypFnEff(dk)))))) {
 					panic(alCat("Capability error in ", alCat(alVecRef(state, 0), alCat(": function effect ", alCat(xaGtypFmtEff(xaGtypFnEff(da)), alCat(" exceeds expected ", xaGtypFmtEff(xaGtypFnEff(dk))))))))
 				} else {
+					_nt := xaNtGchkRefined(ta, tk, state, dyn)
 					_w := xaGtrecRaiseWhy(state, ta, tk, alHead(dyn))
 					panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": argument to ", alCat(hn, alCat(" expected ", alCat(xaGtypFmtEval(tk, alHead(dyn), nil), alCat(", got ", alCat(xaGtypFmtEval(ta, alHead(dyn), nil), xaVecnArgLenNote(da, dk, alHead(dyn)))))))))))
 				}
@@ -2983,7 +3082,7 @@ func xaGtypEvalVecref(hn any, args_orig any, arg_vals any, env any, state any, d
 		if (numberp(idx) && (idx >= 1)) {
 			tm := xaSbGetVal(alCat(" ?typmeta:", alSub(rk, 7, alLen(rk))), st0)
 			if ((!(tm == nil)) && (nth(3, tm) == nil) && (idx <= xaListLen(nth(2, tm)))) {
-				return alCons(xaGtypRawEval(nth((idx - 1), nth(2, tm)), nil, st0, nil), dyn1)
+				return alCons(xaGtypRawEval(nth((idx - 1), nth(2, tm)), xaGtypTmOwnTmap(tm), st0, nil), dyn1)
 			} else {
 				return alCons(xaGtypNormBase(xaTypStField(rk, idx, st0)), dyn1)
 			}
@@ -4300,7 +4399,8 @@ func xaGtypTupleGetorSlot(hn any, tdef any, tk any, state any, dyn any) any {
 }
 
 // Polymorphic type inference and checking for embedded stdlib container helpers (`pvec-*`, `*-get-or`,
-// `list-head-or`, `try-parse-lisp`) when not shadowed by user code.
+// `list-head-or`, `try-parse-lisp`) when not shadowed by user code. An element read as `any` from a container owing a
+// negative effect obligation (a refined type parameter a generic re-check marks) is refused (`xa-gtyp-vecref-neg-chk`).
 func xaGtypEvalStdPoly(hn any, argc any, args_orig any, arg_vals any, state any, dyn any) any {
 	if (alEqual(hn, "pvec-empty") && alEqual(argc, 0)) {
 		gid := alTail(dyn)
@@ -4334,7 +4434,13 @@ func xaGtypEvalStdPoly(hn any, argc any, args_orig any, arg_vals any, state any,
 		dyn1 := alCons(alHead(dyn), (gid + 1))
 		dyn2 := xaGtypChkArgPairs(hn, arg_vals, []any{pexp, "i64"}, state, dyn1)
 		rt := xaGtypResolveEval(uv, alHead(dyn2), nil)
-		return alCons(xaGtypOwnUvOrNil(rt, gid), dyn2)
+		return xaGtypVecrefNegChk(
+			hn,
+			xaGtypDeref(nth(0, arg_vals), alHead(dyn)),
+			nil,
+			state,
+			alCons(xaGtypOwnUvOrNil(rt, gid), dyn2),
+		)
 	} else if (alEqual(hn, "pvec-set") && alEqual(argc, 3)) {
 		t0 := xaGtypDeref(nth(0, arg_vals), alHead(dyn))
 		if alEqual(xaGtypTpRefKind(t0), "pvec") {
@@ -4363,7 +4469,7 @@ func xaGtypEvalStdPoly(hn any, argc any, args_orig any, arg_vals any, state any,
 				}
 			} else {
 				_k := xaGtypNegKeptChk(hn, []any{nth(2, arg_vals)}, nil, state, alHead(dyn))
-				return alCons(nil, dyn)
+				return xaGtypVecrefNegChk(hn, tm, nil, state, alCons(nil, dyn))
 			}
 		} else if (pairp(tm) &&
 			(alEqual(alHead(tm), "m") || alEqual(alHead(tm), "g")) &&
@@ -4382,12 +4488,20 @@ func xaGtypEvalStdPoly(hn any, argc any, args_orig any, arg_vals any, state any,
 			mexp := []any{"g", "map", []any{uk, uv}}
 			dyn1 := alCons(alHead(dyn), (gid + 2))
 			dyn1a := xaGtypChkArgPairs(hn, []any{nth(0, arg_vals), nth(1, arg_vals)}, []any{mexp, uk}, state, dyn1)
-			if alTruthy(xaGtypGetorElemAnyP(tm, uv, alHead(dyn), alHead(dyn1a))) {
-				_k := xaGtypNegKeptChk(hn, []any{nth(2, arg_vals)}, nil, state, alHead(dyn1a))
-				return alCons(nil, dyn1a)
-			} else {
-				return xaGtypChkGetorDef(hn, nth(2, arg_vals), uv, (gid + 1), state, dyn1a)
-			}
+			return xaGtypVecrefNegChk(
+				hn,
+				tm,
+				nil,
+				state,
+				func() any {
+					if alTruthy(xaGtypGetorElemAnyP(tm, uv, alHead(dyn), alHead(dyn1a))) {
+						_k := xaGtypNegKeptChk(hn, []any{nth(2, arg_vals)}, nil, state, alHead(dyn1a))
+						return alCons(nil, dyn1a)
+					} else {
+						return xaGtypChkGetorDef(hn, nth(2, arg_vals), uv, (gid + 1), state, dyn1a)
+					}
+				}(),
+			)
 		}
 	} else if (alEqual(hn, "vec-get-or") && alEqual(argc, 3)) {
 		t0 := xaGtypDeref(nth(0, arg_vals), alHead(dyn))
@@ -4420,12 +4534,20 @@ func xaGtypEvalStdPoly(hn any, argc any, args_orig any, arg_vals any, state any,
 				state,
 				dyn1,
 			)
-			if alTruthy(xaGtypGetorElemAnyP(t0, uv, alHead(dyn), alHead(dyn1a))) {
-				_k := xaGtypNegKeptChk(hn, []any{nth(2, arg_vals)}, nil, state, alHead(dyn1a))
-				return alCons(nil, dyn1a)
-			} else {
-				return xaGtypChkGetorDef(hn, nth(2, arg_vals), uv, gid, state, dyn1a)
-			}
+			return xaGtypVecrefNegChk(
+				hn,
+				t0,
+				nil,
+				state,
+				func() any {
+					if alTruthy(xaGtypGetorElemAnyP(t0, uv, alHead(dyn), alHead(dyn1a))) {
+						_k := xaGtypNegKeptChk(hn, []any{nth(2, arg_vals)}, nil, state, alHead(dyn1a))
+						return alCons(nil, dyn1a)
+					} else {
+						return xaGtypChkGetorDef(hn, nth(2, arg_vals), uv, gid, state, dyn1a)
+					}
+				}(),
+			)
 		}
 	} else if (alEqual(hn, "pvec-get-or") && alEqual(argc, 3)) {
 		t0 := xaGtypDeref(nth(0, arg_vals), alHead(dyn))
@@ -4440,12 +4562,20 @@ func xaGtypEvalStdPoly(hn any, argc any, args_orig any, arg_vals any, state any,
 			state,
 			dyn1,
 		)
-		if alTruthy(xaGtypGetorElemAnyP(t0, uv, alHead(dyn), alHead(dyn1a))) {
-			_k := xaGtypNegKeptChk(hn, []any{nth(2, arg_vals)}, nil, state, alHead(dyn1a))
-			return alCons(nil, dyn1a)
-		} else {
-			return xaGtypChkGetorDef(hn, nth(2, arg_vals), uv, gid, state, dyn1a)
-		}
+		return xaGtypVecrefNegChk(
+			hn,
+			t0,
+			nil,
+			state,
+			func() any {
+				if alTruthy(xaGtypGetorElemAnyP(t0, uv, alHead(dyn), alHead(dyn1a))) {
+					_k := xaGtypNegKeptChk(hn, []any{nth(2, arg_vals)}, nil, state, alHead(dyn1a))
+					return alCons(nil, dyn1a)
+				} else {
+					return xaGtypChkGetorDef(hn, nth(2, arg_vals), uv, gid, state, dyn1a)
+				}
+			}(),
+		)
 	} else if (alEqual(hn, "list-head-or") && alEqual(argc, 2)) {
 		t0 := xaGtypDeref(nth(0, arg_vals), alHead(dyn))
 		if (pairp(t0) &&
@@ -4459,12 +4589,20 @@ func xaGtypEvalStdPoly(hn any, argc any, args_orig any, arg_vals any, state any,
 			lexp := []any{"g", "list", []any{uv}}
 			dyn1 := alCons(alHead(dyn), (gid + 1))
 			dyn1a := xaGtypChkArgPairs(hn, []any{nth(0, arg_vals)}, []any{lexp}, state, dyn1)
-			if alTruthy(xaGtypGetorElemAnyP(t0, uv, alHead(dyn), alHead(dyn1a))) {
-				_k := xaGtypNegKeptChk(hn, []any{nth(1, arg_vals)}, nil, state, alHead(dyn1a))
-				return alCons(nil, dyn1a)
-			} else {
-				return xaGtypChkGetorDef(hn, nth(1, arg_vals), uv, gid, state, dyn1a)
-			}
+			return xaGtypVecrefNegChk(
+				hn,
+				t0,
+				nil,
+				state,
+				func() any {
+					if alTruthy(xaGtypGetorElemAnyP(t0, uv, alHead(dyn), alHead(dyn1a))) {
+						_k := xaGtypNegKeptChk(hn, []any{nth(1, arg_vals)}, nil, state, alHead(dyn1a))
+						return alCons(nil, dyn1a)
+					} else {
+						return xaGtypChkGetorDef(hn, nth(1, arg_vals), uv, gid, state, dyn1a)
+					}
+				}(),
+			)
 		}
 	} else if (alEqual(hn, "try-parse-lisp") && alEqual(argc, 1)) {
 		dyn1 := xaGtypChkArgPairs(hn, arg_vals, []any{"str"}, state, dyn)

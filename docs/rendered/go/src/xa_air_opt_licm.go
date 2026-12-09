@@ -201,6 +201,7 @@ func xaAirOptLicmPureOps() any {
 		"l.fdiv",
 		"l.fsqrt",
 		"l.fma",
+		"l.fmsub",
 		"l.fmin",
 		"l.fmax",
 		"l.cvt.i64.f64",

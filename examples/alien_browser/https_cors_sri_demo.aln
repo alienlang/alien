@@ -1,5 +1,6 @@
 ;;; examples/alien_browser/https_cors_sri_demo.aln -- Live Gate 15: ACR Wave 13E Pinned TLS 1.3 Pool,
-;;; RFC 8878 Zstd Decompression + Zip-Bomb Defense, W3C SRI sha256, CORS/CORP & ETag/304 Cache E2E
+;;; RFC 8878 Zstd Decompression + Zip-Bomb Defense, RFC 7932 Brotli (Content-Encoding: br) + br bomb
+;;; defense, W3C SRI sha256, CORS/CORP & ETag/304 Cache E2E
 ;;; Build & run:
 ;;;   build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/https_cors_sri_demo.aln \
 ;;;     --bin /tmp/ab_g15 && /tmp/ab_g15 --call main
@@ -22,6 +23,66 @@
 ;; Build a repeated string of `n` bytes of `'A'` for gzip decompression-bomb testing.
 (def- repeat-a ((n i64) (sb !strbuf)) -> str
   (if (fx<= n 0) (strbuf-to-str sb) (repeat-a (fx- n 1) (strbuf-push-byte! sb 65))))
+
+;; Decode one lowercase ASCII hex nibble (0..15).
+(def- hex-nib ((b i64)) -> i64
+  (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+        ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+        (t 0)))
+
+;; Decode a lowercase hex fixture into raw bytes.
+(def- hex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (hex-loop s (fx+ i 2) n (strbuf-push-byte! sb (fxor (fxshl (hex-nib (byte s i)) 4) (hex-nib (byte s (fx+ i 1))))))))
+
+;; Convert a lowercase hex fixture string into raw bytes.
+(def- hx ((s str)) -> str (hex-loop s 0 (len s) (strbuf-new (fxshr (len s) 1))))
+
+;; Repeat string s k times (Brotli reference plaintext builder).
+(def- rep-str ((s str) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (rep-str s (fx- k 1) (strbuf-push-str! sb s))))
+
+;; 1,740-byte plaintext of the reference q=11 Brotli fixture below.
+(def- br-plain () -> str
+  (rep-str "AlienWeb Wave 8 pure RFC 7932 Brotli static and request body compression test payload! " 20 (strbuf-new 1740)))
+
+;; Reference-encoded q=11 RFC 7932 Brotli bytes of `br-plain` (84 bytes on the wire).
+(def- br-body () -> str
+  (hx (cat "17cb0620c4f296ea7da804446cd61599edc36f3fccbe800d38705a029c701a0006e76163ecbc40e8"
+           "792ab20aefc16b0d4d54d0d95b4548dea1bc632af8271415e0dacab0c077fe2a7f914006")))
+
+;; 17-byte Brotli bomb: WBITS 22, a 4-byte uncompressed block, then one 2 MiB compressed meta-block whose
+;; single-symbol prefix codes emit zero-bit copy commands (2 MiB + 4 bytes of output, far past the cap).
+(def- br-bomb () -> str (hx "8b018041424344f9ffff01002228000800"))
+
+;; Encode a valid minimal RFC 8878 Zstandard single-segment raw-block frame (len(payload) <= 255).
+(def- make-zstd-raw ((payload str)) -> str
+  (let* ((n (len payload)) (bh (fxor 1 (fxshl n 3)))
+         ((s0 !strbuf) (strbuf-new (fx+ n 10)))
+         ((s1 !strbuf) (strbuf-push-byte! s0 40)) ((s2 !strbuf) (strbuf-push-byte! s1 181))
+         ((s3 !strbuf) (strbuf-push-byte! s2 47)) ((s4 !strbuf) (strbuf-push-byte! s3 253))
+         ((s5 !strbuf) (strbuf-push-byte! s4 32)) ((s6 !strbuf) (strbuf-push-byte! s5 (fxand n 255)))
+         ((s7 !strbuf) (strbuf-push-byte! s6 (fxand bh 255)))
+         ((s8 !strbuf) (strbuf-push-byte! s7 (fxand (fxshr bh 8) 255)))
+         ((s9 !strbuf) (strbuf-push-byte! s8 (fxand (fxshr bh 16) 255))))
+    (strbuf-to-str (strbuf-push-str! s9 payload))))
+
+;; Encode a 10-byte RFC 8878 Zstandard RLE zip-bomb (128 KiB window) expanding to `out-len` bytes of 'A'.
+(def- make-zstd-bomb ((out-len i64)) -> str
+  (let* ((bh (fxor 3 (fxshl out-len 3)))
+         ((s0 !strbuf) (strbuf-new 12))
+         ((s1 !strbuf) (strbuf-push-byte! s0 40)) ((s2 !strbuf) (strbuf-push-byte! s1 181))
+         ((s3 !strbuf) (strbuf-push-byte! s2 47)) ((s4 !strbuf) (strbuf-push-byte! s3 253))
+         ((s5 !strbuf) (strbuf-push-byte! s4 0)) ((s6 !strbuf) (strbuf-push-byte! s5 56))
+         ((s7 !strbuf) (strbuf-push-byte! s6 (fxand bh 255)))
+         ((s8 !strbuf) (strbuf-push-byte! s7 (fxand (fxshr bh 8) 255)))
+         ((s9 !strbuf) (strbuf-push-byte! s8 (fxand (fxshr bh 16) 255))))
+    (strbuf-to-str (strbuf-push-byte! s9 65))))
+
+;; Encode a 10-byte RFC 8878 Zstandard frame declaring an oversized 64 MiB window (wd = 0x80 > 8 MiB cap).
+(def- make-zstd-big-window () -> str
+  (hx "28b52ffd00800b000041"))
 
 ;; Extract request target path from raw HTTP/1.1 request head.
 (def- parse-req-path ((req str)) -> str
@@ -56,6 +117,28 @@
        (http-wire "200 OK"
          "Content-Type: text/plain\r\nContent-Encoding: gzip\r\nAccess-Control-Allow-Origin: *\r\n"
          (z/gzip-compress (repeat-a 262144 (strbuf-new 262144)))))
+      ((equal path "/br")
+       (http-wire "200 OK"
+         "Content-Type: text/plain\r\nContent-Encoding: br\r\nAccess-Control-Allow-Origin: *\r\nCross-Origin-Resource-Policy: cross-origin\r\n"
+         (br-body)))
+      ((equal path "/br-bomb")
+       (http-wire "200 OK"
+         "Content-Type: text/plain\r\nContent-Encoding: br\r\nAccess-Control-Allow-Origin: *\r\n"
+         (br-bomb)))
+      ((equal path "/zstd")
+       (if (fx< (string-find lo "accept-encoding: br," 0) 0)
+         (http-wire "406 Not Acceptable" "Content-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\n" "missing-br-ae")
+         (http-wire "200 OK"
+           "Content-Type: application/vnd.alien.aml+sexp\r\nContent-Encoding: zstd\r\nAccess-Control-Allow-Origin: *\r\nCross-Origin-Resource-Policy: cross-origin\r\n"
+           (make-zstd-raw aml-doc))))
+      ((equal path "/zstd-bomb")
+       (http-wire "200 OK"
+         "Content-Type: text/plain\r\nContent-Encoding: zstd\r\nAccess-Control-Allow-Origin: *\r\n"
+         (make-zstd-bomb 131072)))
+      ((equal path "/zstd-window")
+       (http-wire "200 OK"
+         "Content-Type: text/plain\r\nContent-Encoding: zstd\r\nAccess-Control-Allow-Origin: *\r\n"
+         (make-zstd-big-window)))
       ((equal path "/cors-ok")
        (http-wire "200 OK"
          "Content-Type: application/json\r\nAccess-Control-Allow-Origin: https://app.example\r\nAccess-Control-Allow-Credentials: true\r\nCross-Origin-Resource-Policy: cross-origin\r\n"
@@ -177,7 +260,68 @@
                              ((res/Err _) t)
                              ((res/Ok _) nil)))
 
-                         ;; 5. Cross-origin CORS CRED-INCLUDE allow, wildcard+creds deny, and CORP same-origin deny.
+                         ;; 5. Live RFC 7932 Brotli decode (static dictionary + context modeling) + SRI + br bomb defense.
+                         (check "3d. Content-Encoding: br decoded + SRI sha256 verified"
+                           (match (nl/net-live-fetch-verified sp3 x-orig (cat base "/br") "https"
+                                    (cors/CORS-CORS) (cors/CRED-OMIT) (cors/sri-sha256-b64 (br-plain)) c2 3000 good-tls upol lims 3000)
+                             ((res/Ok p5) (equal (nl/livefetchresp-body (nl/pooledfetchoutcome-resp (car p5))) (br-plain)))
+                             ((res/Err e) (error (cat "3d br err: " e)))))
+                         (check "3e. 2 MiB Brotli bomb fails closed"
+                           (match (nl/net-live-fetch-verified sp3 x-orig (cat base "/br-bomb") "https"
+                                    (cors/CORS-CORS) (cors/CRED-OMIT) "" c2 3000 good-tls upol lims 3000)
+                             ((res/Err e) (fx>= (string-find e "ERR_DECOMPRESS_BOMB" 0) 0))
+                             ((res/Ok _) nil)))
+
+                         ;; 5b. Live RFC 8878 Zstd decode + Accept-Encoding: br + bomb & oversized-window defense.
+                         (check "3f. Content-Encoding: zstd decoded + Accept-Encoding: br + SRI sha256 verified"
+                           (match (nl/net-live-fetch-verified sp3 x-orig (cat base "/zstd") "https"
+                                    (cors/CORS-CORS) (cors/CRED-OMIT) sri-good c2 3000 good-tls upol lims 3000)
+                             ((res/Ok p6) (equal (nl/livefetchresp-body (nl/pooledfetchoutcome-resp (car p6))) aml-doc))
+                             ((res/Err e) (error (cat "3f zstd err: " e)))))
+                         (check "3g. hostile Zstd RLE bomb rejected before OOM"
+                           (match (nl/net-live-fetch-verified sp3 x-orig (cat base "/zstd-bomb") "https"
+                                    (cors/CORS-CORS) (cors/CRED-OMIT) "" c2 3000 good-tls upol lims 3000)
+                             ((res/Err e) (fx>= (string-find e "ERR_DECOMPRESS_BOMB" 0) 0))
+                             ((res/Ok _) nil)))
+                         (check "3h. oversized-window (64 MiB > 8 MiB) Zstd frame rejected before OOM"
+                           (match (nl/net-live-fetch-verified sp3 x-orig (cat base "/zstd-window") "https"
+                                    (cors/CORS-CORS) (cors/CRED-OMIT) "" c2 3000 good-tls upol lims 3000)
+                             ((res/Err e) (fx>= (string-find e "ERR_DECOMPRESS_BOMB" 0) 0))
+                             ((res/Ok _) nil)))
+
+                         ;; 5c. AlienNet AOSN1 backend ID & IPv4/IPv6 zone defense-in-depth checks.
+                         (check "3i. AlienNet AOSN1 backend ID == BACKEND-BROWSER-LIVE (3)"
+                           (fx= (nl/net-live-aosn1-backend-id) 3))
+                         (check "3j. AlienNet AOSN1 allows public IPv4/IPv6 + explicit loopback, denies IMDS/LAN/special-use"
+                           (and (res/ok-p (nl/net-live-aosn1-check-host-ip "example.com" "93.184.216.34" nil))
+                                (res/ok-p (nl/net-live-aosn1-check-host-ip "example.com" "2606:2800:220:1:248:1893:25c8:1946" nil))
+                                (res/ok-p (nl/net-live-aosn1-check-host-ip "localhost" "127.0.0.1" t))
+                                (res/err-p (nl/net-live-aosn1-check-host-ip "localhost" "127.0.0.1" nil))
+                                (res/err-p (nl/net-live-aosn1-check-host-ip "metadata" "169.254.169.254" t))
+                                (res/err-p (nl/net-live-aosn1-check-host-ip "lan.example" "10.0.0.1" t))
+                                (res/err-p (nl/net-live-aosn1-check-host-ip "imds6.example" "fd00:ec2::254" t))
+                                (res/err-p (nl/net-live-aosn1-check-host-ip "doc6.example" "2001:db8::1" t))
+                                (res/err-p (nl/net-live-aosn1-check-host-ip "svc.internal" "93.184.216.34" t))))
+                         (check "3k. AlienNet anet-2 multi-A mixed-zone DNS answers fail closed"
+                           (and (match (nl/net-live-anet2-dns-answers-ok '("93.184.216.34" "1.1.1.1") nil)
+                                  ((res/Ok z) (fx= z 3))
+                                  ((res/Err _) nil))
+                                (match (nl/net-live-anet2-dns-answers-ok '("127.0.0.1" "::1") t)
+                                  ((res/Ok z) (fx= z 1))
+                                  ((res/Err _) nil))
+                                (res/err-p (nl/net-live-anet2-dns-answers-ok '("127.0.0.1") nil))
+                                (match (nl/net-live-anet2-dns-answers-ok '("93.184.216.34" "10.0.0.1") t)
+                                  ((res/Err e) (fx>= (string-find e "ERR_ANET2_DNS_MIXED_ZONE" 0) 0))
+                                  ((res/Ok _) nil))
+                                (match (nl/net-live-anet2-dns-answers-ok '("93.184.216.34" "169.254.169.254") t)
+                                  ((res/Err e) (fx>= (string-find e "ERR_ANET2_DNS_MIXED_ZONE" 0) 0))
+                                  ((res/Ok _) nil))
+                                (match (nl/net-live-anet2-dns-answers-ok '("93.184.216.34" "127.0.0.1") t)
+                                  ((res/Err e) (fx>= (string-find e "ERR_ANET2_DNS_MIXED_ZONE" 0) 0))
+                                  ((res/Ok _) nil))
+                                (res/err-p (nl/net-live-anet2-dns-answers-ok nil t))))
+
+                         ;; 6. Cross-origin CORS CRED-INCLUDE allow, wildcard+creds deny, and CORP same-origin deny.
                          (check "4a. cross-origin CRED-INCLUDE CORS exact ACAO + ACAC:true allowed"
                            (match (nl/net-live-fetch-verified sp3 x-orig (cat base "/cors-ok") "https"
                                     (cors/CORS-CORS) (cors/CRED-INCLUDE) "" c2 4000 good-tls upol lims 3000)
@@ -195,5 +339,5 @@
                              ((res/Ok _) nil)))
                          (nl/site-pool-close-all sp3)))))))))))
         (net/acr-tcp-close lfd)
-        (print "[PASS] Gate 15: Live ACR Wave 13E Pinned TLS 1.3 Pool + Zip-Bomb + SRI + CORS/CORP + ETag/304 E2E OK\n")
+        (print "[PASS] Gate 15: Live ACR Wave 13E Pinned TLS 1.3 Pool + Zip-Bomb + Brotli + SRI + CORS/CORP + ETag/304 E2E OK\n")
         0))))

@@ -1,4 +1,4 @@
-;;; tests/x509_test.aln -- Pure zero-capability unit & conformance suite for {pem,x509_crypto,x509_ext,x509_verify,x509,ssh_key}
+;;; tests/x509_test.aln -- Pure zero-capability unit & conformance suite for {pem,x509_crypto,x509_ext,x509_verify,x509}
 ;;;
 ;;; Compiles and runs with `--strict-types --caps none` across -O1, -O2, GC64K,
 ;;; and aarch64-linux -O2 under qemu-aarch64.
@@ -10,7 +10,6 @@
 (import x509_ext :as xext)
 (import x509_verify :as xverify)
 (import x509 :as x509)
-(import ssh_key :as ssh)
 
 ;; Record a failed check message onto fails when ok is false.
 (def- chk ((ok bool) (msg str) (fails (list str))) -> (list str)
@@ -371,74 +370,11 @@
                     ((r/Err e) (cons e f5))))
                  ((r/Err e) (cons e f5))))))))))))
 
-;; Verify OpenSSH public/private key codec, fingerprints, and SSHSIG sign/verify for Ed25519 & P-256.
-(def- test-ssh ((fails (list str))) -> (list str)
-  (let* ((ed-seed "abcdef0123456789abcdef0123456789")
-         (ed-pub32 (match (crypto/ed25519-public-key ed-seed) ((r/Ok k) k) ((r/Err _) "")))
-         (ed-blob (cat (bytes-u32 184549376) "ssh-ed25519" (bytes-u32 536870912) ed-pub32))
-         (ed-pk (ssh/make-sshpublickey "ssh-ed25519" (ssh/SshEd25519 ed-pub32) ed-blob "alice@test"))
-         (ed-sk (ssh/SshPrivEd25519 ed-seed ed-pk))
-         (p256-d (h2b "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"))
-         (p256-pt (match (xc/p256-public-key p256-d) ((r/Ok k) k) ((r/Err _) "")))
-         (p256-blob (cat (bytes-u32 318767104) "ecdsa-sha2-nistp256"
-                         (bytes-u32 134217728) "nistp256"
-                         (bytes-u32 1090519040) p256-pt))
-         (p256-pk (ssh/make-sshpublickey "ecdsa-sha2-nistp256" (ssh/SshEcdsa "nistp256" 'p256 p256-pt) p256-blob "bob@test"))
-         (p256-sk (ssh/SshPrivEcdsaP256 p256-d p256-pk))
-         (ed-line (ssh/ssh-format-public-key ed-pk))
-         (p256-line (ssh/ssh-format-public-key p256-pk))
-         (f1 (->> fails
-               (chk (match (ssh/ssh-parse-public-key ed-line)
-                      ((r/Ok pk2) (and (equal (ssh/ssh-fingerprint-sha256 pk2) (ssh/ssh-fingerprint-sha256 ed-pk))
-                                       (equal (ssh/sshpublickey-comment pk2) "alice@test")))
-                      ((r/Err _) nil))
-                 "ssh: ed25519 public key round-trip")
-               (chk (match (ssh/ssh-parse-public-key p256-line)
-                      ((r/Ok pk2) (equal (ssh/ssh-fingerprint-sha256 pk2) (ssh/ssh-fingerprint-sha256 p256-pk)))
-                      ((r/Err _) nil))
-                 "ssh: p256 public key round-trip")
-               (chk (fx= (len (ssh/ssh-fingerprint-sha256 ed-pk)) 50) "ssh: SHA256 fingerprint length = 50")))
-         (f2 (match (ssh/ssh-encode-private-key ed-sk)
-               ((r/Err e) (cons (cat "ssh: ed25519 priv encode: " e) f1))
-               ((r/Ok pem-s)
-                (match (ssh/ssh-parse-private-key pem-s)
-                  ((r/Err e) (cons (cat "ssh: ed25519 priv parse: " e) f1))
-                  ((r/Ok sk2)
-                   (chk (equal (ssh/ssh-fingerprint-sha256 (ssh/ssh-private-public-key sk2))
-                               (ssh/ssh-fingerprint-sha256 ed-pk))
-                     "ssh: ed25519 private key round-trip" f1))))))
-         (f3 (match (ssh/ssh-encode-private-key p256-sk)
-               ((r/Err e) (cons (cat "ssh: p256 priv encode: " e) f2))
-               ((r/Ok pem-s)
-                (match (ssh/ssh-parse-private-key pem-s)
-                  ((r/Err e) (cons (cat "ssh: p256 priv parse: " e) f2))
-                  ((r/Ok sk2)
-                   (chk (equal (ssh/ssh-fingerprint-sha256 (ssh/ssh-private-public-key sk2))
-                               (ssh/ssh-fingerprint-sha256 p256-pk))
-                     "ssh: p256 private key round-trip" f2))))))
-         (msg "commit tree 0123456789abcdef\nauthor Alice\n\nInitial commit\n")
-         (ed-sig (match (ssh/sshsig-sign ed-sk "git" "sha512" msg) ((r/Ok s) s) ((r/Err _) "")))
-         (p256-sig (match (ssh/sshsig-sign p256-sk "file" "sha256" msg) ((r/Ok s) s) ((r/Err _) ""))))
-    (->> f3
-      (chk (match (ssh/sshsig-verify ed-sig ed-pk "git" msg) ((r/Ok _) t) ((r/Err _) nil))
-        "sshsig: ed25519 sha512 valid")
-      (chk (match (ssh/sshsig-verify ed-sig ed-pk "file" msg) ((r/Ok _) nil) ((r/Err _) t))
-        "sshsig: wrong namespace rejected")
-      (chk (match (ssh/sshsig-verify ed-sig p256-pk "git" msg) ((r/Ok _) nil) ((r/Err _) t))
-        "sshsig: wrong expected key rejected")
-      (chk (match (ssh/sshsig-verify ed-sig ed-pk "git" (cat msg "!")) ((r/Ok _) nil) ((r/Err _) t))
-        "sshsig: tampered message rejected")
-      (chk (match (ssh/sshsig-verify p256-sig p256-pk "file" msg) ((r/Ok _) t) ((r/Err _) nil))
-        "sshsig: p256 sha256 valid")
-      (chk (match (ssh/sshsig-verify p256-sig p256-pk "file" "wrong") ((r/Ok _) nil) ((r/Err _) t))
-        "sshsig: p256 tampered rejected"))))
-
 ;; Entry point returning ALL_TESTS_PASSED on zero failures or the list of failures.
 (def main () -> (or str (list str))
   (let* ((fails (->> nil
                   (test-pem)
                   (test-crypto)
                   (test-rfc6125)
-                  (test-chains)
-                  (test-ssh))))
+                  (test-chains))))
     (if (null fails) "ALL_TESTS_PASSED" (reverse fails))))

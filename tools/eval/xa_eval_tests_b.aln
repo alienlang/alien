@@ -154,6 +154,20 @@
     (xae-check-error-msg "w3-xxh32-not-str" "(bytes-xxh32 7 0 0 0)" "Expected string")
     (xae-check-error-msg "w3-xxh64-not-int" "(bytes-xxh64 \"abc\" 0 1.5 0)" "Expected integer")
     (xae-check-error-msg "w3-xxh64-low-oob" "(bytes-xxh64-low \"abc\" 2 1 0)" "Index out of bounds")
+    (xae-check-eval "r2-crc32-ieee-str" "(crc32-ieee-str 0 \"123456789\" 0 9)" 3421780262)
+    (xae-check-eval "r2-crc32-ieee-u8" "(crc32-ieee-u8-vec 0 (u8-vec-from-list '(49 50 51 52 53 54 55 56 57)) 0 9)" 3421780262)
+    (xae-check-eval "r3-adler32-update" "(list (adler32-update 1 \"Wikipedia\" 0 9) (adler32-update 1 (u8-vec-from-list '(87 105 107 105 112 101 100 105 97)) 0 9))" (list 300286872 300286872))
+    (xae-check-eval "r3-adler32-combine" "(adler32-combine (adler32-update 1 \"Wiki\" 0 4) (adler32-update 1 \"pedia\" 0 5) 5)" 300286872)
+    (xae-check-error-msg "r2-crc32-ieee-oob" "(crc32-ieee-str 0 \"abc\" 2 2)" "Index out of bounds")
+    (xae-check-error-msg "r3-adler32-bad-seed" "(adler32-update 65521 \"\" 0 0)" "non-canonical")
+    (xae-check-error-msg "r3-adler32-neg-len2" "(adler32-combine 1 1 -1)" "non-negative")
+    (xae-check-eval "r1-u8-word-roundtrip"
+      "(let* ((v0 (u8-vec-make 16 0)) (v1 (u8-vec-set-u16 v0 0 -1)) (v2 (u8-vec-set-u32 v1 2 305419896)) (v3 (u8-vec-set-u56 v2 9 -1)) (v4 (u8-vec-fill v3 6 3 -86)) (v5 (u8-vec-copy v4 1 v4 0 5))) (list (u8-vec-u16-at v3 0) (u8-vec-u32-at v3 2) (u8-vec-u56-at v3 9) (u8-vec-ref v4 6) (u8-vec-ref v5 2) (u8-vec-ref v0 0)))"
+      (list 65535 305419896 72057594037927935 170 255 0))
+    (xae-check-error-msg "r1-u8-u56-oob" "(u8-vec-u56-at (u8-vec-make 7 0) 1)" "Index out of bounds")
+    (xae-check-error-msg "r1-u8-set-bad-val" "(u8-vec-set-u32 (u8-vec-make 8 0) 0 \"bad\")" "Expected integer")
+    (xae-check-error-msg "r1-u8-copy-neg" "(u8-vec-copy (u8-vec-make 4 0) 0 (u8-vec-make 4 0) 0 -1)" "Index out of bounds")
+    (xae-check-error-msg "r1-u8-fill-bad-byte" "(u8-vec-fill (u8-vec-make 4 0) 0 0 \"x\")" "Expected integer")
     (xae-check-error "par-df10-string-join-nonlist"
       "(string-join 5 \",\")")
     (xae-check-error "par-df10-string-join-improper"
@@ -869,7 +883,9 @@
 ;; Check top-level type scope, return predicates, and bounded alias expansion.
 (def- xae-parity-wave2-typing-type-scope-and-expansion () (!io !fs !net !exec !actors !jit !try)
   (and
-    ;; M2: non-top-level (type ...) is an ordinary call (unbound when unshadowed, callable when defined/bound); top-level (progn ...) prescans collisions and aliases
+    ;; M2: non-top-level (type ...) is an ordinary call (unbound when unshadowed, callable when defined/bound); a user
+    ;; top-level (progn ...) that mentions no macro is one expression as in the compiler, so a declaration inside it is
+    ;; a call of an unbound name
     (xae-check-error-msg "w2-m2-nontop-type-in-def"
       "(def f () (type Bad i64) 1) (f)"
       "Unbound symbol: type")
@@ -898,10 +914,29 @@
       32)
     (xae-check-error-msg "w2-m2-progn-struct-type-collision"
       "(progn (struct Foo (x i64)) (type Foo str)) 1"
-      "Type error:")
-    (xae-check-eval "w2-m2-progn-top-type-ok"
+      "Unbound variable: struct")
+    (xae-check-error-msg "w2-m2-progn-top-type-rej"
       "(progn (type Score i64) (let (((x Score) 42)) x))"
+      "Unbound variable: type")
+    (xae-check-error-msg "w2-m2-progn-def-rej"
+      "(progn 1 (progn (def f () 41))) (f)"
+      "Unbound variable: def")
+    (xae-check-eval "w2-m2-progn-macro-spliced-ok"
+      "(defmacro one () '(def f () 40)) (progn (one) (def g () 2) (progn (def h () 0))) (+ (f) (g) (h))"
       42)
+    (xae-check-error-msg "w2-m2-progn-no-macro-in-macro-program-rej"
+      "(defmacro one () '(def f () 40)) (one) (progn (def g () 2)) (+ (f) (g))"
+      "Unbound variable: def")
+    (xae-check-eval "w2-m2-progn-macro-nested-output-ok"
+      "(defmacro two () '(progn (def f () 40) (progn (def g () 2)))) (two) (+ (f) (g))"
+      42)
+    (xae-check-error-msg "w2-m2-progn-macro-spliced-priv"
+      "(module mb (export s b-get) (def s () 0) (def make-s (x) 1) (def b-get () (make-s 0))) (import mb)
+       (defmacro one () 1) (progn (one) (struct mb/s (x i64))) (b-get)"
+      "Module error: identifier cannot contain '/': mb/s")
+    (xae-check-error-msg "w2-m2-progn-import-msg"
+      "(progn (import macros)) 1"
+      "Module error: (import ...) is only allowed at top level or inside (module ...)")
     ;; M3: cond clauses starting with special-form var name + quasiquoted vectors validated
     (xae-check-error-msg "w2-m3-cond-def-clause-type"
       "(let ((def t)) (cond (def (let (((y UnknownType) 1)) y))))"

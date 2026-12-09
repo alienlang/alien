@@ -1,0 +1,343 @@
+;;; lib/browser/web_media.aln -- Pure media facade for AlienBrowser: re-exports all codec-free
+;;; helpers from `browser.web_media_core` and provides bounded PNG/JPEG/GIF/WebP/BMP/SVG and
+;;; `data:image/*` decoders plus zero-JSON packed `[w:u32][h:u32][rgba...]` encoding for Wasm32.
+;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean.
+
+(module browser.web_media
+  (export web-extract-subresources
+          web-extract-audio-subresources
+          web-subresources-json
+          web-scan-subresources-json
+          web-collect-inline-media-json
+          web-decode-image-entry
+          web-decode-data-uri-image
+          web-decode-image-packed
+          web-serialize-svg-node
+          web-serialize-h5-svg
+          web-encode-form-get-url
+          web-blit-image-clipped!
+          web-blit-image-styled!
+          web-json-escape)
+
+  (import result :as res)
+  (import html5 :as h5)
+  (import raster :as r)
+  (import image :as img)
+  (import image_codec :as ic)
+  (import jpeg :as jpg)
+  (import png :as png)
+  (import gif :as gif)
+  (import webp_lossless :as webp)
+  (import bmp :as bmp)
+  (import svg :as svg)
+  (import browser.limits :as lim)
+  (import browser.sec_validate :as sv)
+  (import browser.paint :as pt)
+  (import browser.legacy_html :as lh)
+  (import browser.web_media_core :as wmc)
+
+  ;; --- Codec-free facade re-exports from browser.web_media_core ---
+
+  ;; Escape a string for safe embedding inside JSON double quotes (without outer quotes).
+  (def web-json-escape ((s str)) -> str (wmc/web-json-escape s))
+
+  ;; Extract audited, deduplicated stylesheet URLs (<= 8) and image URLs (<= 24) from raw HTML.
+  (def web-extract-subresources ((base-url str) (raw-html str) (max-css i64) (max-imgs i64)) -> (pair (list str) (list str))
+    (wmc/web-extract-subresources base-url raw-html max-css max-imgs))
+
+  ;; Extract audited, deduplicated `<audio src=...>` and `<source src=...>` URLs (<= 16, mixed-content checked).
+  (def web-extract-audio-subresources ((base-url str) (raw-html str) (max-aud i64)) -> (list str)
+    (wmc/web-extract-audio-subresources base-url raw-html max-aud))
+
+  ;; Serialize extracted subresources to valid JSON `{"stylesheets":[...],"images":[...]}`.
+  (def web-subresources-json ((base-url str) (raw-html str) (max-css i64) (max-imgs i64)) -> str
+    (wmc/web-subresources-json base-url raw-html max-css max-imgs))
+
+  ;; Serialize all V10 subresources to JSON `{"styles":[...],"images":[...],"audios":[...]}` (mixed-content checked).
+  (def web-scan-subresources-json ((base-url str) (raw-html str) (max-css i64) (max-imgs i64) (max-aud i64)) -> str
+    (wmc/web-scan-subresources-json base-url raw-html max-css max-imgs max-aud))
+
+  ;; Extract inline `data:image/*` img srcs and `<svg>...</svg>` elements as compact JSON for lazy media decoding.
+  (def web-collect-inline-media-json ((html str) (max-items i64)) -> str
+    (wmc/web-collect-inline-media-json html max-items))
+
+  ;; Serialize an inline `<svg>` LegacyNode subtree to clean XML (returns "" if empty or over max-bytes).
+  (def web-serialize-svg-node ((nd lh/LegacyNode) (max-bytes i64)) -> str
+    (wmc/web-serialize-svg-node nd max-bytes))
+
+  ;; Serialize an inline `<svg>` node directly from an html5 HtmlDoc arena to clean XML.
+  (def web-serialize-h5-svg ((doc h5/HtmlDoc) (nid i64) (max-bytes i64)) -> str
+    (wmc/web-serialize-h5-svg doc nid max-bytes))
+
+  ;; Resolve form action against base-url and encode GET parameters with Lean-verified length/scheme checks.
+  (def web-encode-form-get-url ((base-url str) (action str) (vals (map str str))
+                                (submit-name str) (submit-val str)) -> str
+    (wmc/web-encode-form-get-url base-url action vals submit-name submit-val))
+
+  ;; Blit a BitmapAsset into `[x0, x0+rw) x [y0, y0+rh)` clipped to `[0, w) x [0, h)`.
+  (def web-blit-image-clipped! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (rw i64) (rh i64)
+                                (bm pt/BitmapAsset)) -> !u8-vec
+    (wmc/web-blit-image-clipped! buf w h x0 y0 rw rh bm))
+
+  ;; Blit a BitmapAsset with opacity (0..255), rounded-corner clipping, and viewport/container clip.
+  (def web-blit-image-styled! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (rw i64) (rh i64)
+                               (bm pt/BitmapAsset) (op i64) (rad0 i64) (clip r/ClipRect)) -> !u8-vec
+    (wmc/web-blit-image-styled! buf w h x0 y0 rw rh bm op rad0 clip))
+
+  ;; --- Safe image & data: URI decoding ---
+
+  ;; Clamp integer v into [lo, hi].
+  (def- clampi ((v i64) (lo i64) (hi i64)) -> i64
+    (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
+
+  ;; True for ASCII whitespace bytes (space, tab, LF, CR, FF).
+  (def- ws? ((b i64)) -> bool
+    (and (fx<= b 32) (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 12))))
+
+  ;; Skip leading ASCII whitespace from i in s[0, n).
+  (def- skip-ws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ws? (byte s i))) (skip-ws s (fx+ i 1) n) i))
+
+  ;; Trim trailing ASCII whitespace down to lo.
+  (def- trim-r ((s str) (i i64) (lo i64)) -> i64
+    (if (and (fx> i lo) (ws? (byte s (fx- i 1)))) (trim-r s (fx- i 1) lo) i))
+
+  ;; Trim leading and trailing ASCII whitespace.
+  (def- trim ((s str)) -> str
+    (let* ((n (len s)) (a (skip-ws s 0 n)) (b (trim-r s n a)))
+      (if (fx>= a b) "" (sub s a b))))
+
+  ;; Decode a single ASCII hex digit to 0..15, or -1 if invalid.
+  (def- hex-val ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+      (t -1)))
+
+  ;; Remove a single literal substring `pat` (case-insensitive match) from s into sb.
+  (def- strip-pat-go ((s str) (lo str) (i i64) (n i64) (pat str) (pl i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((p (string-find lo pat i)))
+        (if (fx< p 0)
+          (strbuf-to-str (strbuf-push-str! sb (sub s i n)))
+          (strip-pat-go s lo (fx+ p pl) n pat pl (strbuf-push-str! sb (sub s i p)))))))
+
+  ;; Strip a case-insensitive literal substring pat from s when present.
+  (def- strip-ci ((s str) (pat str)) -> str
+    (let ((lo (bytes-ascii-downcase s)) (pl (len pat)))
+      (if (fx< (string-find lo pat 0) 0) s (strip-pat-go s lo 0 (len s) pat pl (strbuf-new (len s))))))
+
+  ;; Sniff supported image format strictly from magic bytes (fail-closed: returns "" on unknown).
+  (def- sniff-img-fmt ((raw str)) -> str
+    (let ((n (len raw)))
+      (cond
+        ((and (fx>= n 8) (fx= (byte raw 0) 137) (fx= (byte raw 1) 80) (fx= (byte raw 2) 78) (fx= (byte raw 3) 71)
+              (fx= (byte raw 4) 13) (fx= (byte raw 5) 10) (fx= (byte raw 6) 26) (fx= (byte raw 7) 10))
+         "png")
+        ((and (fx>= n 3) (fx= (byte raw 0) 255) (fx= (byte raw 1) 216) (fx= (byte raw 2) 255)) "jpeg")
+        ((and (fx>= n 6) (or (equal (sub raw 0 6) "GIF87a") (equal (sub raw 0 6) "GIF89a"))) "gif")
+        ((and (fx>= n 16) (equal (sub raw 0 4) "RIFF") (equal (sub raw 8 16) "WEBPVP8L")) "webp")
+        ((and (fx>= n 2) (fx= (byte raw 0) 66) (fx= (byte raw 1) 77)) "bmp")
+        (t
+         (let ((i (skip-ws raw 0 n)))
+           (cond
+             ((and (fx<= (fx+ i 4) n) (equal (bytes-ascii-downcase (sub raw i (fx+ i 4))) "<svg")) "svg")
+             ((and (fx<= (fx+ i 5) n) (equal (bytes-ascii-downcase (sub raw i (fx+ i 5))) "<?xml")) "svg")
+             (t "")))))))
+
+  ;; Strip benign W3C SVG/XLink xmlns declarations so sec_validate's literal `http://` check passes on standard SVGs.
+  (def- sanitize-svg-xmlns ((raw str)) -> str
+    (strip-ci (strip-ci (strip-ci (strip-ci raw "xmlns=\"http://www.w3.org/2000/svg\"")
+                                  "xmlns='http://www.w3.org/2000/svg'")
+                        "xmlns:xlink=\"http://www.w3.org/1999/xlink\"")
+              "xmlns:xlink='http://www.w3.org/1999/xlink'"))
+
+  ;; Convert a decoded img/Image into an 8-bit RGBA BitmapAsset checked against [1, max-dim] and 4,194,304 pixels.
+  (def- register-img ((im img/Image) (md i64) (l lim/BrowserLimits)) -> (res/Result pt/BitmapAsset str)
+    (match (img/image-to-8bit im)
+      ((res/Err e) (res/Err (cat "ERR_DECODE: " e)))
+      ((res/Ok im8)
+       (match (img/image-to-rgba im8)
+         ((res/Err e) (res/Err (cat "ERR_DECODE: " e)))
+         ((res/Ok rgba)
+          (let ((bw (img/image-width rgba)) (bh (img/image-height rgba)))
+            (cond
+              ((img/image-chunked-p rgba) (res/Err "ERR_LIMIT: chunked image exceeds single-bitmap budget"))
+              ((or (fx<= bw 0) (fx<= bh 0) (fx> bw md) (fx> bh md) (fx> (fx* bw bh) 4194304))
+               (res/Err "ERR_LIMIT: decoded image dimensions exceed max-dim or 4194304 pixels"))
+              (t (pt/compositor-register-bitmap 0 "web" 0 bw bh (img/image-bytes rgba) 0 l)))))))))
+
+  ;; Decode JPEG, PNG, GIF, lossless WebP, BMP, or sanitized SVG bytes (Wasm32-clean, bounded to [1, max-dim] & 4M pixels).
+  (def web-decode-image-entry ((raw-bytes str) (max-dim i64) (limits lim/BrowserLimits)) -> (res/Result pt/BitmapAsset str)
+    (let* ((l (lim/browser-clamp-limits limits))
+           (md (clampi max-dim 1 4096))
+           (max-px (let ((p (lim/browserlimits-max-image-pixels l))) (if (fx< p 4194304) p 4194304)))
+           (max-b (lim/browserlimits-max-total-decoded-image-bytes l))
+           (max-in (let ((mi (lim/browserlimits-max-image-bytes l)) (mr (lim/browserlimits-max-response-bytes l)))
+                     (if (fx< mi mr) mi mr))))
+      (if (fx> (len raw-bytes) max-in)
+        (res/Err "ERR_LIMIT: image payload exceeds max_image_bytes")
+        (let* ((fmt (sniff-img-fmt raw-bytes))
+               (ilim (img/image-limits md md max-px max-b))
+               (clim (ic/codec-limits md md max-px max-b max-in 1 1048576)))
+          (cond
+            ((equal fmt "jpeg")
+             (match (jpg/jpeg-decode-image-opts raw-bytes (jpg/jpeg-opts ilim t))
+               ((res/Err e) (res/Err (cat "ERR_DECODE_JPEG: " e)))
+               ((res/Ok im) (register-img im md l))))
+            ((equal fmt "png")
+             (match (png/png-decode-image-opts raw-bytes ilim)
+               ((res/Err e) (res/Err (cat "ERR_DECODE_PNG: " e)))
+               ((res/Ok im) (register-img im md l))))
+            ((equal fmt "gif")
+             (match (gif/gif-decode-opts raw-bytes clim)
+               ((res/Err e) (res/Err (cat "ERR_DECODE_GIF: " e)))
+               ((res/Ok im) (register-img im md l))))
+            ((equal fmt "webp")
+             (match (webp/webp-lossless-decode-opts raw-bytes clim)
+               ((res/Err e) (res/Err (cat "ERR_DECODE_WEBP: " e)))
+               ((res/Ok im) (register-img im md l))))
+            ((equal fmt "bmp")
+             (match (bmp/bmp-decode-opts raw-bytes clim)
+               ((res/Err e) (res/Err (cat "ERR_DECODE_BMP: " e)))
+               ((res/Ok im) (register-img im md l))))
+            ((equal fmt "svg")
+             (let ((clean (sanitize-svg-xmlns raw-bytes)))
+               (if (sv/svg-has-external-ref? clean)
+                 (res/Err "ERR_SVG_SEC: SVG contains script, active event handler, or external URL reference")
+                 (let ((slim (svg/svg-limits (lim/browserlimits-max-doc-bytes l) (lim/browserlimits-max-depth l)
+                               (lim/browserlimits-max-nodes l) md md max-px 65536 262144 256)))
+                   (match (svg/svg-render-opts clean 0 0 slim nil)
+                     ((res/Err e) (res/Err (cat "ERR_DECODE_SVG: " e)))
+                     ((res/Ok cv)
+                      (let ((bw (r/canvas-width cv)) (bh (r/canvas-height cv)))
+                        (if (or (fx<= bw 0) (fx<= bh 0) (fx> bw md) (fx> bh md) (fx> (fx* bw bh) 4194304))
+                          (res/Err "ERR_LIMIT: SVG dimensions exceed max-dim or 4194304 pixels")
+                          (pt/compositor-register-bitmap 0 "web" 0 bw bh (r/canvas-pixels cv) 0 l)))))))))
+            (t (res/Err "ERR_DECODE: unsupported image format")))))))
+
+  ;; Pack a BitmapAsset into `[w:u32-le][h:u32-le][rgba...]` binary bytes for zero-JSON Wasm32 transfer.
+  (def- pack-bitmap-rgba ((bm pt/BitmapAsset)) -> str
+    (let* ((bw (pt/bitmapasset-w bm))
+           (bh (pt/bitmapasset-h bm))
+           (rgba (pt/bitmapasset-rgba bm))
+           (need (fxshl (fx* bw bh) 2))
+           ((s0 !strbuf) (strbuf-new 8))
+           ((s1 !strbuf) (strbuf-push-byte! s0 (fxand bw 255)))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr bw 8) 255)))
+           ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr bw 16) 255)))
+           ((s4 !strbuf) (strbuf-push-byte! s3 (fxand (fxshr bw 24) 255)))
+           ((s5 !strbuf) (strbuf-push-byte! s4 (fxand bh 255)))
+           ((s6 !strbuf) (strbuf-push-byte! s5 (fxand (fxshr bh 8) 255)))
+           ((s7 !strbuf) (strbuf-push-byte! s6 (fxand (fxshr bh 16) 255)))
+           ((s8 !strbuf) (strbuf-push-byte! s7 (fxand (fxshr bh 24) 255))))
+      (cat (strbuf-to-str s8) (bytes-from-tvec rgba 0 need))))
+
+  ;; Decode PNG/JPEG/GIF/WebP/BMP/SVG bytes into packed `[w:u32-le][h:u32-le][rgba...]` bytes for zero-JSON Wasm32 transfer.
+  (def web-decode-image-packed ((raw str) (max-dim i64) (lims lim/BrowserLimits)) -> (res/Result str str)
+    (match (web-decode-image-entry raw max-dim lims)
+      ((res/Err e) (res/Err e))
+      ((res/Ok bm) (res/Ok (pack-bitmap-rgba bm)))))
+
+  ;; Map a base64 alphabet byte to 0..63, -2 for '=', -3 for ASCII whitespace, or -1 for invalid.
+  (def- b64-val ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 65) (fx<= b 90)) (fx- b 65))
+      ((and (fx>= b 97) (fx<= b 122)) (fx- b 71))
+      ((and (fx>= b 48) (fx<= b 57)) (fx+ b 4))
+      ((fx= b 43) 62)
+      ((fx= b 47) 63)
+      ((fx= b 61) -2)
+      ((ws? b) -3)
+      (t -1)))
+
+  ;; Strip ASCII whitespace from a base64 payload into a compact string.
+  (def- strip-ws-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (strip-ws-go s (fx+ i 1) n (if (ws? b) sb (strbuf-push-byte! sb b))))))
+
+  ;; Decode 4-byte base64 quanta from s[i, n) into sb.
+  (def- b64-decode-go ((s str) (i i64) (n i64) (sb !strbuf)) -> (res/Result str str)
+    (cond
+      ((fx>= i n) (res/Ok (strbuf-to-str sb)))
+      ((fx> (fx+ i 4) n) (res/Err "ERR_BASE64: truncated base64 block"))
+      (t
+       (let ((v0 (b64-val (byte s i)))
+             (v1 (b64-val (byte s (fx+ i 1))))
+             (v2 (b64-val (byte s (fx+ i 2))))
+             (v3 (b64-val (byte s (fx+ i 3)))))
+         (cond
+           ((or (fx< v0 0) (fx< v1 0) (fx= v2 -1) (fx= v3 -1))
+            (res/Err "ERR_BASE64: invalid base64 character"))
+           ((and (fx= v2 -2) (fx= v3 -2))
+            (if (fx< (fx+ i 4) n)
+              (res/Err "ERR_BASE64: trailing bytes after padding")
+              (res/Ok (strbuf-to-str (strbuf-push-byte! sb (fxor (fxshl v0 2) (fxshr v1 4)))))))
+           ((fx= v2 -2) (res/Err "ERR_BASE64: malformed padding"))
+           ((fx= v3 -2)
+            (if (fx< (fx+ i 4) n)
+              (res/Err "ERR_BASE64: trailing bytes after padding")
+              (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxor (fxshl v0 2) (fxshr v1 4))))
+                     ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxor (fxshl v1 4) (fxshr v2 2)) 255))))
+                (res/Ok (strbuf-to-str s2)))))
+           (t
+            (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxor (fxshl v0 2) (fxshr v1 4))))
+                   ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxor (fxshl v1 4) (fxshr v2 2)) 255)))
+                   ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxor (fxshl v2 6) v3) 255))))
+              (b64-decode-go s (fx+ i 4) n s3))))))))
+
+  ;; Decode a base64 string (ignoring ASCII whitespace) to raw bytes.
+  (def- b64-decode ((raw str)) -> (res/Result str str)
+    (let* ((clean (strip-ws-go raw 0 (len raw) (strbuf-new (len raw))))
+           (n (len clean)))
+      (if (fx= n 0)
+        (res/Ok "")
+        (b64-decode-go clean 0 n (strbuf-new (fx* (fx/ (fx+ n 3) 4) 3))))))
+
+  ;; Percent-decode `%XX` sequences in s[i, n) into sb.
+  (def- pct-decode-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (if (and (fx= b 37) (fx<= (fx+ i 3) n))
+          (let ((hi (hex-val (byte s (fx+ i 1)))) (lo (hex-val (byte s (fx+ i 2)))))
+            (if (and (fx>= hi 0) (fx>= lo 0))
+              (pct-decode-go s (fx+ i 3) n (strbuf-push-byte! sb (fxor (fxshl hi 4) lo)))
+              (pct-decode-go s (fx+ i 1) n (strbuf-push-byte! sb b))))
+          (pct-decode-go s (fx+ i 1) n (strbuf-push-byte! sb b))))))
+
+  ;; Decode a bounded (<= 512 KiB) `data:image/*` URI (base64 PNG/GIF/JPEG/WebP/SVG or percent-encoded SVG).
+  (def web-decode-data-uri-image ((uri0 str) (limits lim/BrowserLimits)) -> (res/Result pt/BitmapAsset str)
+    (let* ((uri (trim uri0)) (n (len uri)))
+      (cond
+        ((fx> n (let ((lc (lim/browserlimits-max-data-image-bytes (lim/browser-clamp-limits limits)))) (if (fx< lc 524288) lc 524288)))
+         (res/Err "ERR_LIMIT: data URI exceeds 512 KiB"))
+        ((or (fx< n 10) (not (equal (bytes-ascii-downcase (sub uri 0 5)) "data:")))
+         (res/Err "ERR_DATA_URI: missing data: prefix"))
+        (t
+         (let ((comma (bytes-find-byte uri 5 44)))
+           (if (fx< comma 0)
+             (res/Err "ERR_DATA_URI: missing comma separator")
+             (let* ((hdr (bytes-ascii-downcase (strip-ws-go uri 5 comma (strbuf-new (fx- comma 5)))))
+                    (body (sub uri (fx+ comma 1) n)))
+               (cond
+                 ((or (equal hdr "image/png;base64")
+                      (equal hdr "image/gif;base64")
+                      (equal hdr "image/jpeg;base64")
+                      (equal hdr "image/jpg;base64")
+                      (equal hdr "image/webp;base64")
+                      (equal hdr "image/svg+xml;base64")
+                      (equal hdr "image/svg+xml;charset=utf-8;base64"))
+                  (match (b64-decode body)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok raw) (web-decode-image-entry raw 4096 limits))))
+                 ((or (equal hdr "image/svg+xml")
+                      (equal hdr "image/svg+xml;charset=utf-8")
+                      (equal hdr "image/svg+xml;utf8"))
+                  (let ((raw (pct-decode-go body 0 (len body) (strbuf-new (len body)))))
+                    (web-decode-image-entry raw 4096 limits)))
+                 (t (res/Err (cat "ERR_DATA_URI: unsupported media header " hdr))))))))))))

@@ -17,11 +17,79 @@
 extern "C" {
 #endif
 
+/* Under -DAM_WASM_OUTLINE_HELPERS (used only by ext/touch/web/build_wasm.aln),
+ * shared helper bodies are emitted once in am_codec.c (AM_WASM_OUTLINE_IMPL)
+ * and declared extern in sibling TUs so LLVM -Oz -flto never duplicates 30
+ * TU-private static copies across Wasm32 object files. Native builds remain
+ * 100% static inline with zero codegen change. */
+#if defined(AM_WASM_OUTLINE_HELPERS)
+#  define AM_OUT_LINK
+#else
+#  define AM_OUT_LINK static inline
+#endif
+
 /* ========================================================================= */
 /* Freestanding memory helpers                                               */
 /* ========================================================================= */
 
+/* Native hosted builds avoid libc PLT dispatch overhead on small copies/compares
+ * (<= 64 B covers >95% of touch props, binds, strings & vecs) while letting
+ * large buffers use compiler/libc SIMD. Freestanding Wasm32 (-fno-builtin /
+ * -DAM_NO_HOST_ALLOC) retains compact zero-import byte loops. */
+#if !defined(__wasm__) && !defined(AM_NO_HOST_ALLOC) && (defined(__clang__) || defined(__GNUC__))
 static inline void *am_memcpy(void *dst, const void *src, size_t n) {
+    if (__builtin_constant_p(n)) {
+        if (n != 0) __builtin_memcpy(dst, src, n);
+        return dst;
+    }
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    while (n >= 8U) {
+        __builtin_memcpy(d, s, 8U);
+        d += 8U; s += 8U; n -= 8U;
+    }
+    if (n >= 4U) { __builtin_memcpy(d, s, 4U); d += 4U; s += 4U; n -= 4U; }
+    if (n >= 2U) { __builtin_memcpy(d, s, 2U); d += 2U; s += 2U; n -= 2U; }
+    if (n != 0U) *d = *s;
+    return dst;
+}
+
+static inline void *am_memmove(void *dst, const void *src, size_t n) {
+    if (n != 0) __builtin_memmove(dst, src, n);
+    return dst;
+}
+
+static inline void *am_memset(void *dst, int v, size_t n) {
+    if (n != 0) __builtin_memset(dst, v, n);
+    return dst;
+}
+
+static inline int am_memcmp(const void *a, const void *b, size_t n) {
+    if (__builtin_constant_p(n)) {
+        return (n != 0) ? __builtin_memcmp(a, b, n) : 0;
+    }
+    const uint8_t *pa = (const uint8_t *)a;
+    const uint8_t *pb = (const uint8_t *)b;
+    while (n >= 8U) {
+        uint64_t va, vb;
+        __builtin_memcpy(&va, pa, 8U);
+        __builtin_memcpy(&vb, pb, 8U);
+        if (va != vb) break;
+        pa += 8U; pb += 8U; n -= 8U;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        if (pa[i] != pb[i]) return (pa[i] < pb[i]) ? -1 : 1;
+    }
+    return 0;
+}
+#else
+#if defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)
+void *am_memcpy(void *dst, const void *src, size_t n);
+void *am_memmove(void *dst, const void *src, size_t n);
+void *am_memset(void *dst, int v, size_t n);
+int am_memcmp(const void *a, const void *b, size_t n);
+#else
+AM_OUT_LINK void *am_memcpy(void *dst, const void *src, size_t n) {
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
     for (size_t i = 0; i < n; ++i) {
@@ -30,7 +98,7 @@ static inline void *am_memcpy(void *dst, const void *src, size_t n) {
     return dst;
 }
 
-static inline void *am_memmove(void *dst, const void *src, size_t n) {
+AM_OUT_LINK void *am_memmove(void *dst, const void *src, size_t n) {
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
     if (d == s || n == 0) {
@@ -48,7 +116,7 @@ static inline void *am_memmove(void *dst, const void *src, size_t n) {
     return dst;
 }
 
-static inline void *am_memset(void *dst, int v, size_t n) {
+AM_OUT_LINK void *am_memset(void *dst, int v, size_t n) {
     uint8_t *d = (uint8_t *)dst;
     uint8_t b = (uint8_t)v;
     for (size_t i = 0; i < n; ++i) {
@@ -57,7 +125,7 @@ static inline void *am_memset(void *dst, int v, size_t n) {
     return dst;
 }
 
-static inline int am_memcmp(const void *a, const void *b, size_t n) {
+AM_OUT_LINK int am_memcmp(const void *a, const void *b, size_t n) {
     const uint8_t *pa = (const uint8_t *)a;
     const uint8_t *pb = (const uint8_t *)b;
     for (size_t i = 0; i < n; ++i) {
@@ -67,6 +135,8 @@ static inline int am_memcmp(const void *a, const void *b, size_t n) {
     }
     return 0;
 }
+#endif
+#endif
 
 static inline bool am_ct_memeq(const uint8_t *a, const uint8_t *b, size_t n) {
     uint8_t diff = 0;
@@ -142,7 +212,10 @@ static inline void am_wr_i64(uint8_t *p, int64_t v) {
 /* Strict length-delimited RFC 3629 UTF-8 validation (allows embedded U+0000)*/
 /* ========================================================================= */
 
-static inline bool am_utf8_valid(const uint8_t *s, size_t len) {
+#if defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)
+bool am_utf8_valid(const uint8_t *s, size_t len);
+#else
+AM_OUT_LINK bool am_utf8_valid(const uint8_t *s, size_t len) {
     size_t i = 0;
     while (i < len) {
         uint8_t b0 = s[i];
@@ -178,6 +251,7 @@ static inline bool am_utf8_valid(const uint8_t *s, size_t len) {
     }
     return true;
 }
+#endif
 
 static inline size_t am_utf8_codepoints(const uint8_t *s, size_t len) {
     size_t count = 0;
@@ -398,7 +472,10 @@ static inline uint32_t am_rotr32(uint32_t x, unsigned n) {
     return (x >> n) | (x << (32U - n));
 }
 
-static inline void am_sha256_transform(uint32_t st[8], const uint8_t blk[64]) {
+#if defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)
+void am_sha256_transform(uint32_t st[8], const uint8_t blk[64]);
+#else
+AM_OUT_LINK void am_sha256_transform(uint32_t st[8], const uint8_t blk[64]) {
     static const uint32_t k[64] = {
         0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U,
         0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
@@ -444,6 +521,7 @@ static inline void am_sha256_transform(uint32_t st[8], const uint8_t blk[64]) {
     st[0] += a; st[1] += b; st[2] += c; st[3] += d;
     st[4] += e; st[5] += f; st[6] += g; st[7] += h;
 }
+#endif
 
 typedef struct {
     uint32_t st[8];

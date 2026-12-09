@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 236 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 237 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1122,7 +1122,8 @@ func xaAirLEmitT(st any) any {
 // Emit an immediate `h.const` for 61-bit fixnums, or intern wider integers as `bigint` module data.
 func xaAirLEmitInt(n any, st any) any {
 	if alTruthy(xaAirLFixnumFits(n)) {
-		return xaAirLEmit1("v", "val", "h.const", []any{[]any{alSym("imm-i"), n}}, st)
+		r := xaAirLEmit1("v", "val", "h.const", []any{[]any{alSym("imm-i"), n}}, st)
+		return alCons(alHead(r), xaVlinSvPutCi(alHead(r), n, alTail(r)))
 	} else {
 		dr := xaAirLInternData("bi_", "bigint", alCat("B:", alStr(n)), n, st)
 		return xaAirLEmit1Facts(
@@ -1285,7 +1286,7 @@ func xaAirLEmitPairDataSrc(src any, p0 any, st any) any {
 func xaAirLEmitVecDataSrc(src any, v0 any, st any) any {
 	v := xaAirLMaterializeVecLits(v0)
 	dr := xaAirLIdentData("vec_", "vec", src, v, st)
-	return xaAirLEmit1Facts(
+	r := xaAirLEmit1Facts(
 		"v",
 		"val",
 		"h.const",
@@ -1293,6 +1294,7 @@ func xaAirLEmitVecDataSrc(src any, v0 any, st any) any {
 		[]any{[]any{"kind", "vec"}},
 		alTail(dr),
 	)
+	return alCons(alHead(r), xaVlinSvPutVs(alHead(r), 104, alLen(v), alTail(r)))
 }
 
 // Emit a constant vector literal keyed by `v0`'s own object identity.
@@ -3330,6 +3332,21 @@ func xaAirLTernaryHOp(hn any) any {
 	}
 }
 
+// Map explicit fused arithmetic and binary16 conversions to their pure boxed entry points.
+func xaAirLW13FpBuiltin(hn any) any {
+	if alEqual(hn, "f64-fma") {
+		return []any{3, 3, "rt_b_f64_fma", nil}
+	} else if alEqual(hn, "f32-fma") {
+		return []any{3, 3, "rt_b_f32_fma", nil}
+	} else if alEqual(hn, "f16-bits->f32") {
+		return []any{1, 1, "rt_b_f16_bits_to_f32", nil}
+	} else if alEqual(hn, "f32->f16-bits") {
+		return []any{1, 1, "rt_b_f32_to_f16_bits", nil}
+	} else {
+		return nil
+	}
+}
+
 // Returns `(list min-args max-args rt-name cap-or-nil)` for builtins with first byte `< 109` (`_`..`l`), else nil.
 func xaAirLRtBuiltinLo(hn any) any {
 	if alEqual(hn, "len") {
@@ -3510,6 +3527,14 @@ func xaAirLRtBuiltinLo(hn any) any {
 		return []any{4, 4, "rt_b_crc32c_u8_vec", nil}
 	} else if alEqual(hn, "crc32c-str") {
 		return []any{4, 4, "rt_b_crc32c_str", nil}
+	} else if alEqual(hn, "crc32-ieee-u8-vec") {
+		return []any{4, 4, "rt_b_crc32_ieee_u8_vec", nil}
+	} else if alEqual(hn, "crc32-ieee-str") {
+		return []any{4, 4, "rt_b_crc32_ieee_str", nil}
+	} else if alEqual(hn, "adler32-update") {
+		return []any{4, 4, "rt_b_adler32_update", nil}
+	} else if alEqual(hn, "adler32-combine") {
+		return []any{3, 3, "rt_b_adler32_combine", nil}
 	} else if alEqual(hn, "fd-fdatasync") {
 		return []any{1, 1, "rt_b_fd_fdatasync", "fs-rw"}
 	} else if alEqual(hn, "fd-ftruncate") {
@@ -3595,7 +3620,7 @@ func xaAirLRtBuiltinLo(hn any) any {
 	} else if alEqual(hn, "__xa_str_range_eq") {
 		return []any{4, 4, "rt_str_range_eq", nil}
 	} else {
-		return nil
+		return xaAirLW13FpBuiltin(hn)
 	}
 }
 
@@ -3686,6 +3711,8 @@ func xaAirLRtBuiltinHi(hn any) any {
 		return []any{0, 0, "rt_b_sys_wall_seconds", "io"}
 	} else if alEqual(hn, "sys-random-bytes") {
 		return []any{1, 1, "rt_b_sys_random_bytes", "fs-ro"}
+	} else if alEqual(hn, "secret-slot-random") {
+		return []any{1, 1, "rt_b_secret_slot_random", "fs-ro"}
 	} else if alEqual(hn, "sys-fd-read-ptr") {
 		return []any{3, 3, "rt_b_sys_fd_read_ptr", "io+ffi"}
 	} else if alEqual(hn, "sys-fd-read-exact-ptr") {

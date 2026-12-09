@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 245 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 249 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -298,13 +298,13 @@ func xaBeX64ShSlotTouch(ins any, off any, groot any) any {
 		} else {
 			return nil
 		}
-	case 148, 40, 42, 44, 187, 196, 197, 120:
+	case 148, 40, 42, 44, 187, 196, 197, 210, 120:
 		if ((nth(2, ins) == 5) || (nth(3, ins) == 5)) {
 			return alSym("use")
 		} else {
 			return nil
 		}
-	case 41, 43, 45, 188, 190:
+	case 41, 43, 45, 188, 190, 211:
 		if ((nth(1, ins) == 5) || (nth(2, ins) == 5)) {
 			return alSym("use")
 		} else {
@@ -2636,23 +2636,31 @@ func xaBeX64EmitFnBodySvTd(airLFn any, raRes any, locMap any, vmap any, fr any, 
 	coldSet0 := xaBeX64ColdLblSet(alHead(layout), blks, bjoinM, blkLblMap, nil)
 	gcdColdM := func() any { if (pairp(coldFirst) && (alHead(coldFirst) == 0)) { return alPut(func() any { if (coldSet0 == nil) { return map[any]any{} }; return coldSet0 }(), nth(1, coldFirst), true) }; return coldSet0 }()
 	callArM := func() any { if ((func() any { if (fscanFl == nil) { return 17 }; return fscanFl }() & 17) == 0) { return nil }; return xaBeX64CollectFnArities(blks, 0, xaAirVNblks(blks), fnLblMap, map[any]any{}) }()
-	irPeep := xaBeX64PeepholeSv(irRaw, fr, hasSw, hasFpGet, cmod1, nth(2, st3), coldFirst, callArM, svM)
-	irRcs := xaBeX64RemapCalleeSaved(irPeep, fr, cloSelfVids, hasFpGet, callArM)
-	irGcd := xaBeX64Gcd(xaBeX64TrimFrame(irRcs, fr), fr, cmod1, nth(2, st3), gcdColdM)
-	ccwRes := xaBeX64ColdCallWrap(
-		irGcd,
-		airLFn,
-		fr,
-		gcdColdM,
-		cloSelfVids,
-		hasSw,
-		hasFpGet,
-		callArM,
-		nth(2, st3),
-	)
-	swRes := xaBeX64ShrinkWrapEx(alHead(ccwRes), airLFn, fr, fnLbl, noguardP, svM, useCntM, alTail(ccwRes))
+	isrP := xaAirVHasAttrP(xaAirFnAttrs(airLFn), "isr")
+	irPeep := func() any { if alTruthy(isrP) { return irRaw }; return xaBeX64PeepholeSv(irRaw, fr, hasSw, hasFpGet, cmod1, nth(2, st3), coldFirst, callArM, svM) }()
+	irRcs := func() any { if alTruthy(isrP) { return irPeep }; return xaBeX64RemapCalleeSaved(irPeep, fr, cloSelfVids, hasFpGet, callArM) }()
+	irGcd := func() any { if alTruthy(isrP) { return xaBeX64TrimFrame(irRcs, fr) }; return xaBeX64Gcd(xaBeX64TrimFrame(irRcs, fr), fr, cmod1, nth(2, st3), gcdColdM) }()
+	ccwRes := func() any {
+		if alTruthy(isrP) {
+			return alCons(irGcd, nth(2, st3))
+		} else {
+			return xaBeX64ColdCallWrap(
+				irGcd,
+				airLFn,
+				fr,
+				gcdColdM,
+				cloSelfVids,
+				hasSw,
+				hasFpGet,
+				callArM,
+				nth(2, st3),
+			)
+		}
+	}()
+	swRes := func() any { if alTruthy(isrP) { return ccwRes }; return xaBeX64ShrinkWrapEx(alHead(ccwRes), airLFn, fr, fnLbl, noguardP, svM, useCntM, alTail(ccwRes)) }()
 	fxRes := xaBeX64FixExtJcc(alHead(swRes), fr, alTail(swRes), (!(alEq(irRcs, irPeep))))
-	irClean := xaBeX64CompactRawFrame(xaBeX64DropDeadBlks(alHead(fxRes), nil), airLFn, fr, noguardP, hasFpGet)
+	irDead := xaBeX64DropDeadBlks(alHead(fxRes), nil)
+	irClean := func() any { if alTruthy(isrP) { return irDead }; return xaBeX64CompactRawFrame(irDead, airLFn, fr, noguardP, hasFpGet) }()
 	return alCons(xaDwsX64Label(xaBeX64GuardSink(irClean, alTail(fxRes)), dbgM, fnLbl), xaDwsX64Reset(alTail(fxRes)))
 }
 
@@ -4150,10 +4158,27 @@ func xaBeX64RaRemat(airFn0 any, fastRaP any, checkP any, target any, nogcFns any
 	return xaBeX64RaRematIpra(airFn0, fastRaP, checkP, target, nogcFns, nil)
 }
 
-// xa-be-x64-ra-remat with the raw leaf call clobbers narrowed by `ipra-m` (callee name -> clobbered GPR mask). The
-// function's product tags are legalized for GC-root rule R1 first (xa-air-l-r1w-fn).
+// xa-be-x64-ra-remat with the raw leaf call clobbers narrowed by `ipra-m` (callee name -> clobbered GPR mask). A
+// function holding a dual-width AVX2 select (xa-air-opt-lv-avx2-p) whose allocation leaves a 256-bit instruction
+// without a register-resident lowering (the fast allocator, or xa-be-x64-wide-unlowered-p: a spilled vector, or a
+// load / store whose base and offset both spilled) is allocated again with every select sent to its 128-bit arm
+// (xa-air-opt-lv-avx2-strip-fn), so it never fails to compile.
 func xaBeX64RaRematIpra(airFn00 any, fastRaP any, checkP any, target any, nogcFns any, ipraM any) any {
-	airFn0 := xaAirLR1wFn(airFn00)
+	dual := xaAirOptLvAvx2P(airFn00)
+	r := func() any { if (alTruthy(dual) && alTruthy(fastRaP)) { return nil }; return xaBeX64RaRematCore(airFn00, fastRaP, checkP, target, nogcFns, ipraM) }()
+	if (alTruthy(dual) &&
+		((r == nil) ||
+			alTruthy(xaBeX64WideUnloweredP(nth(0, r), nth(1, nth(1, r)), xaAirRaResLocMap(nth(2, r)))))) {
+		return xaBeX64RaRematCore(xaAirOptLvAvx2StripFn(airFn00), fastRaP, checkP, target, nogcFns, ipraM)
+	} else {
+		return r
+	}
+}
+
+// xa-be-x64-ra-remat-ipra without the AVX2 retry: the function's product tags are legalized for GC-root rule R1
+// first (xa-air-l-r1w-fn), then its vector offsets fold into SIB displacements (xa-be-x64-vsib-fold-fn).
+func xaBeX64RaRematCore(airFn00 any, fastRaP any, checkP any, target any, nogcFns any, ipraM any) any {
+	airFn0 := xaBeX64VsibFoldFn(xaAirLR1wFn(airFn00))
 	airFn := func() any { if alTruthy(fastRaP) { return airFn0 }; return xaAirRaRematPresplit(airFn0, target) }()
 	mir0 := xaBeX64IpraApply(xaBeX64BuildMirNogc(airFn, target, nogcFns), airFn, ipraM)
 	ra0 := func() any { if alTruthy(fastRaP) { return xaAirRaAllocateFastOpts(nth(0, mir0), target, checkP) }; return xaAirRaAllocateOpts(nth(0, mir0), target, checkP) }()
@@ -4190,153 +4215,239 @@ func xaBeX64CompileFnRaSvTdNhr(airLFn0 any, fnLblMap any, dataMap any, cmod any,
 	)
 }
 
-// xa-be-x64-compile-fn-ra-sv-td-nhr with interprocedural clobber masks `ipra-m` for raw leaf calls (or nil).
+// Attach internal proof metadata once per module compilation, never under a user function's string key.
+func xaBeX64FpxLabelMap(labels any) any {
+	m := func() any { if (labels == nil) { return map[any]any{} }; return labels }()
+	if alHas(m, alSym("xa-fpx-preconditions")) {
+		return m
+	} else {
+		return alPut(m, alSym("xa-fpx-preconditions"), xaBeX64FpxUserTable())
+	}
+}
+
+// Legalize before RA. Only the private full-runtime XAO label map carries the trusted proof key.
 func xaBeX64CompileFnRaSvTdIpra(airLFn0 any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target0 any, svM any, td any, nogcFns any, nhrCtx any, ipraM any) any {
-	fn0Name := xaAirFnName(airLFn0)
-	nhrTag := func() any { if pairp(nhrCtx) { return alHead(nhrCtx) }; return nhrCtx }()
-	nhrTgt := func() any { if pairp(nhrCtx) { return alTail(nhrCtx) }; return nil }()
-	isNhr := alAnd(
-		(!alTruthy(fastRaP)),
+	rt := alAnd(fnLblMap, func() any { return alGet(fnLblMap, alSym("xa-fpx-runtime-preconditions")) })
+	p := alOr(
+		rt,
 		func() any {
-			return alAnd(
-				(!alTruthy(xaCmodSandboxP(cmod))),
-				func() any {
-					return alAnd(
-						alEqual(xaAirRaTgtName(target0), "x86-64"),
-						func() any {
-							return func() any {
-								if alEq(nhrTag, alSym("local")) {
-									return xaBeX64FnLocalNhrP(airLFn0)
-								} else if (nhrTag == nil) {
-									return nil
-								} else {
-									return alHas(nhrTag, fn0Name)
-								}
-							}()
-						},
-					)
-				},
-			)
+			return alAnd(fnLblMap, func() any { return alGet(fnLblMap, alSym("xa-fpx-preconditions")) })
 		},
 	)
-	target := func() any { if alTruthy(isNhr) { return func() any { if (nhrTgt == nil) { return xaAirRaTargetX64ForNhr(target0) }; return nhrTgt }() }; return target0 }()
-	effNogc := func() any {
-		if (!alTruthy(isNhr)) {
-			return nogcFns
-		} else if (nogcFns == nil) {
-			return alPut(map[any]any{}, fn0Name, true)
-		} else if alHas(nogcFns, fn0Name) {
-			return nogcFns
-		} else {
-			return alPut(nogcFns, fn0Name, true)
-		}
-	}()
-	rm := xaBeX64RaRematIpra(airLFn0, fastRaP, checkP, target, effNogc, ipraM)
-	airLFn := nth(0, rm)
-	mirRes := nth(1, rm)
-	mfn := nth(0, mirRes)
-	vmap := nth(1, mirRes)
-	vrepM := nth(2, mirRes)
-	bmap := nth(3, mirRes)
-	cloSelfVids := nth(4, mirRes)
-	raRes := nth(2, rm)
-	raChk := func() any { if alTruthy(checkP) { return xaAirRaCheckResult(mfn, target, raRes) }; return []any{true, nil} }()
-	if (nth(0, raChk) == nil) {
-		return xaAirErr(alCat("Post-RA check failed in ", alCat(xaAirFnName(airLFn), alCat(": ", xaBeX64JoinErrs(nth(1, raChk))))))
+	return xaBeX64CompileFnLegalized(
+		xaBeX64LegalizeFpx(airLFn0, p, (!(rt == nil))),
+		fnLblMap,
+		dataMap,
+		cmod,
+		fastRaP,
+		checkP,
+		target0,
+		svM,
+		td,
+		nogcFns,
+		nhrCtx,
+		ipraM,
+	)
+}
+
+// Shared post-legalization backend. Runtime callers must apply their trusted whole-module context first.
+func xaBeX64CompileFnLegalized(airLFn0 any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target0 any, svM any, td any, nogcFns any, nhrCtx any, ipraM any) any {
+	if (alTruthy(xaAirVHasAttrP(xaAirFnAttrs(airLFn0), "x64-hw-leaf")) &&
+		((td == nil) || (!alTruthy(xaTgtWindowsP(td))))) {
+		return xaX64CompileMediaLeaf(xaAirFnName(airLFn0), cmod)
+	} else if (alEqual(xaAirFnName(airLFn0), "rt_sha1_blocks_shani") &&
+		alTruthy(xaAirVHasAttrP(xaAirFnAttrs(airLFn0), "hw-sha1")) &&
+		alTruthy(xaAirVHasAttrP(xaAirFnAttrs(airLFn0), "noguard")) &&
+		((td == nil) || (!alTruthy(xaTgtWindowsP(td))))) {
+		bl := xaBeX64ReserveBlkLbls(2, cmod)
+		return xaAirOk(
+			[]any{
+				xaBeX64Sha1HwIr(
+					xaBeX64FnLbl("rt_sha1_blocks_shani", fnLblMap),
+					alHead(bl),
+					alWrap((alHead(bl) + 1)),
+				),
+				alTail(bl),
+				[]any{
+					0,
+					0,
+					0,
+					alSym("fast"),
+					func() any { if alTruthy(checkP) { return []any{nil, 0, true, 0} }; return nil }(),
+				},
+			},
+		)
 	} else {
-		fname := xaAirFnName(airLFn)
-		fnLbl := xaBeX64FnLbl(fname, fnLblMap)
-		fattrs := xaAirFnAttrs(airLFn)
-		noguardP := xaAirVHasAttrP(fattrs, "noguard")
-		entryAliases := xaBeX64FnEntryAliases(fattrs, nil)
-		blks := xaAirFnBlocks(airLFn)
-		nblks := xaAirVNblks(blks)
-		blRes := xaBeX64ReserveBlkLbls(nblks, cmod)
-		blkLblMap := alHead(blRes)
-		cmod1 := alTail(blRes)
-		locMap := xaAirRaResLocMap(raRes)
-		useCntM := xaBeX64CountFnUses(blks, nblks, vmap, alLen(xaAirRaMfnVregs(mfn)))
-		bjoinM := xaBeX64MapOrNil(xaBeX64BuildBoolJoins(blks, 0, nblks, useCntM, map[any]any{}))
-		emitOrd := xaBeX64PartitionColdOrderEx(xaAirRaResOrder(raRes), blks, bjoinM, nil, nil)
-		fr0 := xaBeX64FrWithScratch(
-			xaBeX64BuildFrameOpts(airLFn, mfn, raRes, vrepM, alSym("try-frameless")),
-			target,
-		)
-		res0 := xaBeX64EmitFnBodySvTd(
-			airLFn,
-			raRes,
-			locMap,
-			vmap,
-			fr0,
-			fnLblMap,
-			dataMap,
-			fnLbl,
-			entryAliases,
-			noguardP,
-			blkLblMap,
-			bmap,
-			useCntM,
-			bjoinM,
-			emitOrd,
-			target,
-			cloSelfVids,
-			cmod1,
-			svM,
-			td,
-		)
-		needRetry := alAnd(xaBeX64FrFramelessP(fr0), func() any { return xaBeX64IrUsesNegRbpP(alHead(res0)) })
-		fr := func() any {
-			if alTruthy(needRetry) {
-				return xaBeX64FrWithScratch(
-					xaBeX64BuildFrameOpts(airLFn, mfn, raRes, vrepM, alSym("force-frame")),
-					target,
+		fn0Name := xaAirFnName(airLFn0)
+		nhrTag := func() any { if pairp(nhrCtx) { return alHead(nhrCtx) }; return nhrCtx }()
+		nhrTgt := func() any { if pairp(nhrCtx) { return alTail(nhrCtx) }; return nil }()
+		isNhr := alAnd(
+			(!alTruthy(fastRaP)),
+			func() any {
+				return alAnd(
+					(!alTruthy(xaCmodSandboxP(cmod))),
+					func() any {
+						return alAnd(
+							alEqual(xaAirRaTgtName(target0), "x86-64"),
+							func() any {
+								return func() any {
+									if alEq(nhrTag, alSym("local")) {
+										return xaBeX64FnLocalNhrP(airLFn0)
+									} else if (nhrTag == nil) {
+										return nil
+									} else {
+										return alHas(nhrTag, fn0Name)
+									}
+								}()
+							},
+						)
+					},
 				)
+			},
+		)
+		target := func() any { if alTruthy(isNhr) { return func() any { if (nhrTgt == nil) { return xaAirRaTargetX64ForNhr(target0) }; return nhrTgt }() }; return target0 }()
+		effNogc := func() any {
+			if (!alTruthy(isNhr)) {
+				return nogcFns
+			} else if (nogcFns == nil) {
+				return alPut(map[any]any{}, fn0Name, true)
+			} else if alHas(nogcFns, fn0Name) {
+				return nogcFns
 			} else {
-				return fr0
+				return alPut(nogcFns, fn0Name, true)
 			}
 		}()
-		res1 := func() any {
-			if alTruthy(needRetry) {
-				return xaBeX64EmitFnBodySvTd(
-					airLFn,
-					raRes,
-					locMap,
-					vmap,
-					fr,
-					fnLblMap,
-					dataMap,
-					fnLbl,
-					entryAliases,
-					noguardP,
-					blkLblMap,
-					bmap,
-					useCntM,
-					bjoinM,
-					emitOrd,
-					target,
-					cloSelfVids,
-					cmod1,
-					svM,
-					td,
-				)
-			} else {
-				return res0
-			}
-		}()
-		irList := alHead(res1)
-		newCmod := alTail(res1)
-		nVregs := alLen(xaAirRaMfnVregs(mfn))
-		nGcSlots := xaBeX64FrNTot(fr)
-		totBytes := xaBeX64FrTotBytes(fr)
-		pushi0 := xaBeX64IrFirstPushi(irList)
-		nGcMin := func() any { if (numberp(pushi0) && (pushi0 < nGcSlots) && alTruthy(xaCmodO2P(cmod1))) { return xaListLen(xaBeX64FrSavedRoots(fr)) }; return nGcSlots }()
-		minGuard := func() any { if alTruthy(xaBeX64FrFramelessP(fr)) { return 0 }; return alWrap((totBytes + 16)) }()
-		chk := func() any { if alTruthy(checkP) { return xaBeX64CheckIrFull(irList, xaBeX64FrCountedP(fr), nGcMin, noguardP, minGuard) }; return alCons(true, nil) }()
-		if (alHead(chk) == nil) {
-			return xaAirErr(alCat("Post-emission IR check failed in ", alCat(fname, alCat(": ", xaBeX64JoinErrs(alTail(chk))))))
+		rm := xaBeX64RaRematIpra(airLFn0, fastRaP, checkP, target, effNogc, ipraM)
+		airLFn := nth(0, rm)
+		mirRes := nth(1, rm)
+		mfn := nth(0, mirRes)
+		vmap := nth(1, mirRes)
+		vrepM := nth(2, mirRes)
+		bmap := nth(3, mirRes)
+		cloSelfVids := nth(4, mirRes)
+		raRes := nth(2, rm)
+		raChk := func() any { if alTruthy(checkP) { return xaAirRaCheckResult(mfn, target, raRes) }; return []any{true, nil} }()
+		if (nth(0, raChk) == nil) {
+			return xaAirErr(alCat("Post-RA check failed in ", alCat(xaAirFnName(airLFn), alCat(": ", xaBeX64JoinErrs(nth(1, raChk))))))
 		} else {
-			return xaAirOk([]any{irList, newCmod, []any{nVregs, nGcSlots, totBytes, xaAirRaResMode(raRes)}})
+			fname := xaAirFnName(airLFn)
+			fnLbl := xaBeX64FnLbl(fname, fnLblMap)
+			fattrs := xaAirFnAttrs(airLFn)
+			noguardP := xaAirVHasAttrP(fattrs, "noguard")
+			entryAliases := xaBeX64FnEntryAliases(fattrs, nil)
+			blks := xaAirFnBlocks(airLFn)
+			nblks := xaAirVNblks(blks)
+			blRes := xaBeX64ReserveBlkLbls(nblks, cmod)
+			blkLblMap := alHead(blRes)
+			cmod1 := alTail(blRes)
+			locMap := xaAirRaResLocMap(raRes)
+			useCntM := xaBeX64CountFnUses(blks, nblks, vmap, alLen(xaAirRaMfnVregs(mfn)))
+			bjoinM := xaBeX64MapOrNil(xaBeX64BuildBoolJoins(blks, 0, nblks, useCntM, map[any]any{}))
+			emitOrd := xaBeX64PartitionColdOrderEx(xaAirRaResOrder(raRes), blks, bjoinM, nil, nil)
+			fr0 := xaBeX64FrWithScratch(
+				xaBeX64BuildFrameOpts(airLFn, mfn, raRes, vrepM, alSym("try-frameless")),
+				target,
+			)
+			res0 := xaBeX64EmitFnBodySvTd(
+				airLFn,
+				raRes,
+				locMap,
+				vmap,
+				fr0,
+				fnLblMap,
+				dataMap,
+				fnLbl,
+				entryAliases,
+				noguardP,
+				blkLblMap,
+				bmap,
+				useCntM,
+				bjoinM,
+				emitOrd,
+				target,
+				cloSelfVids,
+				cmod1,
+				svM,
+				td,
+			)
+			needRetry := alAnd(xaBeX64FrFramelessP(fr0), func() any { return xaBeX64IrUsesNegRbpP(alHead(res0)) })
+			fr := func() any {
+				if alTruthy(needRetry) {
+					return xaBeX64FrWithScratch(
+						xaBeX64BuildFrameOpts(airLFn, mfn, raRes, vrepM, alSym("force-frame")),
+						target,
+					)
+				} else {
+					return fr0
+				}
+			}()
+			res1 := func() any {
+				if alTruthy(needRetry) {
+					return xaBeX64EmitFnBodySvTd(
+						airLFn,
+						raRes,
+						locMap,
+						vmap,
+						fr,
+						fnLblMap,
+						dataMap,
+						fnLbl,
+						entryAliases,
+						noguardP,
+						blkLblMap,
+						bmap,
+						useCntM,
+						bjoinM,
+						emitOrd,
+						target,
+						cloSelfVids,
+						cmod1,
+						svM,
+						td,
+					)
+				} else {
+					return res0
+				}
+			}()
+			irList := alHead(res1)
+			newCmod := alTail(res1)
+			nVregs := alLen(xaAirRaMfnVregs(mfn))
+			nGcSlots := xaBeX64FrNTot(fr)
+			totBytes := xaBeX64FrTotBytes(fr)
+			pushi0 := xaBeX64IrFirstPushi(irList)
+			nGcMin := func() any { if (numberp(pushi0) && (pushi0 < nGcSlots) && alTruthy(xaCmodO2P(cmod1))) { return xaListLen(xaBeX64FrSavedRoots(fr)) }; return nGcSlots }()
+			minGuard := func() any { if alTruthy(xaBeX64FrFramelessP(fr)) { return 0 }; return alWrap((totBytes + 16)) }()
+			chk := func() any { if alTruthy(checkP) { return xaBeX64CheckIrFull(irList, xaBeX64FrCountedP(fr), nGcMin, noguardP, minGuard) }; return alCons(true, nil) }()
+			if (alHead(chk) == nil) {
+				return xaAirErr(alCat("Post-emission IR check failed in ", alCat(fname, alCat(": ", xaBeX64JoinErrs(alTail(chk))))))
+			} else {
+				return xaAirOk(
+					[]any{
+						irList,
+						newCmod,
+						[]any{
+							nVregs,
+							nGcSlots,
+							totBytes,
+							xaAirRaResMode(raRes),
+							func() any { if alTruthy(checkP) { return []any{xaBeX64FrCountedP(fr), nGcMin, noguardP, minGuard} }; return nil }(),
+						},
+					},
+				)
+			}
 		}
+	}
+}
+
+// Re-run the post-emission check on a checked function's peepholed IR, the instructions the assembler encodes, with
+// the frame facts its compile meta carries; nil when it passes, else the diagnostic (also when the facts are absent).
+func xaBeX64FinalIrErr(fname any, ir any, meta any) any {
+	ca := xaNthSafe(4, meta)
+	chk := func() any { if pairp(ca) { return xaBeX64CheckIrFull(ir, nth(0, ca), nth(1, ca), nth(2, ca), nth(3, ca)) }; return alCons(nil, []any{"no post-emission frame facts"}) }()
+	if alTruthy(alHead(chk)) {
+		return nil
+	} else {
+		return alCat("Post-peephole IR check failed in ", alCat(fname, alCat(": ", xaBeX64JoinErrs(alTail(chk)))))
 	}
 }
 
@@ -4408,7 +4519,8 @@ func xaBeX64DataQuote(kind any, lbl any, payload any, cm any) any {
 }
 
 // Compile each function with the same module facts, while threading updated intern tables and, for raw-ABI leaves,
-// the interprocedural clobber facts (`ipra`, see xa-be-x64-ipra-init) that later call sites in the module reuse.
+// the interprocedural clobber facts (`ipra`, see xa-be-x64-ipra-init) that later call sites in the module reuse. The
+// caller peepholes the returned IR, so checked builds also check that peepholed form (xa-be-x64-final-ir-err).
 // local
 func xaBeX64CompileModLoopFacts(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any, nogcFns any, nhrCtx any, ipra any, acc any) any {
 	if (funcs == nil) {
@@ -4433,20 +4545,25 @@ func xaBeX64CompileModLoopFacts(funcs any, fnLblMap any, dataMap any, cmod any, 
 			payload := alTail(res)
 			fnIr := nth(0, payload)
 			cmod1 := nth(1, payload)
-			return xaBeX64CompileModLoopFacts(
-				alTail(funcs),
-				fnLblMap,
-				dataMap,
-				cmod1,
-				fastRaP,
-				checkP,
-				target,
-				svM,
-				nogcFns,
-				nhrCtx,
-				xaBeX64IpraRecord(ipra, alHead(funcs), fnIr),
-				alCons(xaBeX64IpraAlign(ipra, alHead(funcs), fnIr), acc),
-			)
+			e := func() any { if alTruthy(checkP) { return xaBeX64FinalIrErr(xaAirFnName(alHead(funcs)), xaPeepholeForMod(fnIr, cmod1), nth(2, payload)) }; return nil }()
+			if alTruthy(e) {
+				return xaAirErr(e)
+			} else {
+				return xaBeX64CompileModLoopFacts(
+					alTail(funcs),
+					fnLblMap,
+					dataMap,
+					cmod1,
+					fastRaP,
+					checkP,
+					target,
+					svM,
+					nogcFns,
+					nhrCtx,
+					xaBeX64IpraRecord(ipra, alHead(funcs), fnIr),
+					alCons(xaBeX64IpraAlign(ipra, alHead(funcs), fnIr), acc),
+				)
+			}
 		}
 	}
 }
@@ -4466,7 +4583,7 @@ func xaBeX64CompileModLoopTgtSv(funcs any, fnLblMap any, dataMap any, cmod any, 
 	nhrCtx := xaBeX64MkNhrCtx(funcs, target)
 	return xaBeX64CompileModLoopFacts(
 		funcs,
-		fnLblMap,
+		xaBeX64FpxLabelMap(fnLblMap),
 		dataMap,
 		cmod,
 		fastRaP,
@@ -4547,7 +4664,8 @@ func xaBeX64NogcFixtureCli() any {
 // Compile an AIR-L module form + raw x86-64 driver + data forms into a standalone Linux x86-64 ELF64 binary.
 func xaBeX64EmitAirRawElf(forms any) any {
 	pr := xaAirParseMod(alHead(forms))
-	cr := func() any { if alTruthy(alHead(pr)) { return xaBeX64CompileModOpts(alTail(pr), map[any]any{}, xaCmodNew(), nil, true) }; return xaAirErr(alCat("parse: ", alStr(alTail(pr)))) }()
+	unit := func() any { if (alTruthy(alHead(pr)) && alTruthy(nth(3, forms))) { return xaAirRtLinkFixture(alTail(pr)) }; return alCons(alTail(pr), map[any]any{}) }()
+	cr := func() any { if alTruthy(alHead(pr)) { return xaBeX64CompileModOpts(alHead(unit), alTail(unit), xaCmodNew(), nil, true) }; return xaAirErr(alCat("parse: ", alStr(alTail(pr)))) }()
 	if alTruthy(xaAirErrP(cr)) {
 		panic(alCat("xa-be-x64-emit-air-raw-elf: ", alStr(alTail(cr))))
 	} else {
@@ -5430,6 +5548,7 @@ func xaBeX64JitFrontend(forms any) any {
 	mod0a := xaCmodNew()
 	mod0 := func() any { if (alTruthy(noTc) || alTruthy(strictTc)) { return xaCmodSetO2(mod0a, []any{nil, nil, nil, xaCflagsWithTc(nil, noTc, strictTc)}) }; return mod0a }()
 	mod1r := xaScanTopLoopPre(mforms, mod0)
+	_ffi := xaFfiValidateMod(mod1r)
 	mod1 := xaRstlLowerCmod(mod1r)
 	mod1s := xaShakeMod(xaCheckUniqueMod(xaCheckFnCapsMod(xaCheckJitExportUniq(mod1), nil)), nil)
 	mod1f := xaInferFixparams(mod1s)

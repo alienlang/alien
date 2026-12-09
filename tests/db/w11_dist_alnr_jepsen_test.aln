@@ -5,6 +5,8 @@
 ;;; with its own durable WAL directory under one mktemp -d root, which is removed on exit together with every
 ;;; process (graceful stdin-EOF shutdown, then pkill -9 as a safety net).
 (import result :as res)
+(import acr_net :as net)
+(import db.acr_alnr_srv :as rpc)
 (import db.acr_dist_alnr :as da)
 (import db.acr_dist_alnr_node :as dn)
 
@@ -351,6 +353,46 @@
 (def- accts-ok ((xs (? (list (pair i64 i64)))) (i i64) (n i64)) -> bool
   (if (null xs) (fx= i n) (and (fx< i n) (fx= (car (car xs)) (acct i)) (accts-ok (cdr xs) (fx+ i 1) n))))
 
+;; True when a 2PC transfer outcome committed.
+(def- committed-p ((o da/TxOut)) -> bool
+  (match o ((da/TxCommitted _) t) (_ nil)))
+
+;; Verify stale-routing-view clients commit on same-txid retry across online split (old secondary re-prepared)
+;; and merge into adjacent shard (old secondary becomes single-group COMMIT_LA target).
+(def- stale-reroute-phase ((cl da/DanCluster) (s0 da/DanSess)) -> da/DanSess (!io !actors !try)
+  (let* ((seeds (da/dancluster-seeds cl))
+         (ka 460001) (kb 600001) (ke 460002) (kf 600002)
+         (s1 (car (da/dist-alnr-put s0 ka 1000)))
+         (s2 (car (da/dist-alnr-put s1 kb 1000)))
+         (s3 (car (da/dist-alnr-put s2 ke 1000)))
+         (s4 (car (da/dist-alnr-put s3 kf 1000)))
+         (stale1 (da/dist-alnr-session seeds nil 909))
+         (sp (da/dist-alnr-split s4 1 4 400000))
+         (_sp (must (cdr sp)))
+         (adm1 (car sp))
+         (stale2 (da/dist-alnr-session seeds nil 910))
+         (_v1 (check "2pc-h: stale1 pre-split view still routes ka to shard 1" (fx= (da/dist-alnr-shard-of stale1 ka) 1)))
+         (t1 (da/dist-alnr-transfer stale1 ka kb 10))
+         (_r1 (check "2pc-h: stale-view cross-shard transfer commits on same-txid retry after split" (committed-p (cdr t1))))
+         (mg (da/dist-alnr-merge adm1 4 2))
+         (_mg (must (cdr mg)))
+         (adm2 (car mg))
+         (_v2 (check "2pc-h: stale2 pre-merge view still routes ke to shard 4" (fx= (da/dist-alnr-shard-of stale2 ke) 4)))
+         (t2 (da/dist-alnr-transfer stale2 ke kf 10))
+         (_r2 (check "2pc-h: stale-view transfer commits on single-group COMMIT_LA retry after merge" (committed-p (cdr t2))))
+         (ga (da/dist-alnr-get adm2 ka)) (gb (da/dist-alnr-get (car ga) kb))
+         (ge (da/dist-alnr-get (car gb) ke)) (gf (da/dist-alnr-get (car ge) kf))
+         (va (cdr ga)) (vb (cdr gb)) (ve (cdr ge)) (vf (cdr gf))
+         (_bal (check "2pc-h: split+merge stale-retry balances exact and zero intents left"
+                 (and (not (null va)) (fx= (car va) 990)
+                      (not (null vb)) (fx= (car vb) 1010)
+                      (not (null ve)) (fx= (car ve) 990)
+                      (not (null vf)) (fx= (car vf) 1010)
+                      (fx= (da/dist-alnr-in-doubt (car gf)) 0))))
+         (_c1 (da/dist-alnr-close (car t1)))
+         (_c2 (da/dist-alnr-close (car t2))))
+    (car gf)))
+
 ;; Cluster A: range mode, 4 shards + 1 spare, durable fdatasync tier.
 (def- cluster-a ((exe str) (base str)) -> bool (!io !actors !try !exec)
   (let* ((cl (must (da/dist-alnr-launch exe (cat base "/a") 4 1 1 0 nil 1048575)))
@@ -361,8 +403,9 @@
          (rg (da/dist-alnr-range (car agg) 0 1048575 4096))
          (_r (check "cross-shard range scan returns all keys in order" (accts-ok (cdr rg) 0 64)))
          (_c (da/dist-alnr-close (car rg)))
-         (cl2 (bank-crash cl 64)) (cl3 (primary-down (dangling cl2 64) 64)) (sd (search-phase cl3)) (s3 (migrate cl3 (car sd) (cdr sd) 64))
-         (_x (da/dist-alnr-close s3)))
+         (cl2 (bank-crash cl 64)) (cl3 (primary-down (dangling cl2 64) 64)) (sd (search-phase cl3))
+         (s3 (migrate cl3 (car sd) (cdr sd) 64)) (s4 (stale-reroute-phase cl3 s3))
+         (_x (da/dist-alnr-close s4)))
     (check "cluster A clean shutdown (5 graceful exits)" (fx= (da/dist-alnr-shutdown cl3) 5))))
 
 ;; Promote and verify the failed-over group.
@@ -419,6 +462,81 @@
 (def- seq-ok ((xs (? (list (pair i64 i64)))) (i i64) (n i64)) -> bool
   (if (null xs) (fx= i n) (and (fx= (car (car xs)) i) (fx= (cdr (car xs)) (fx* 3 i)) (seq-ok (cdr xs) (fx+ i 1) n))))
 
+;; Send one raw ALNR frame to port on a one-shot loopback socket and return its wire status byte (or -1).
+(def- raw-status ((port i64) (op i64) (body str)) -> i64 !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (null fd) -1
+      (let* ((r (rpc/alnr-client-call fd op 99 body)) (_ (net/acr-tcp-close fd)))
+        (if (or (null r) (fx= (len r) 0)) -1 (byte r 0))))))
+
+;; Encode a PREPARE / COMMIT_LA wire body with one or two writes.
+(def- prep-body-1 ((txid i64) (prim i64) (k i64) (ver i64) (val i64)) -> str
+  (cat (dn/dan-i61 txid) (dn/dan-i61 prim) (bytes-u32 1) (dn/dan-i61 k) (dn/dan-i61 ver) (dn/dan-i61 val)))
+
+;; Encode a two-write PREPARE / COMMIT_LA wire body.
+(def- prep-body-2 ((txid i64) (prim i64) (k1 i64) (v1 i64) (val1 i64) (k2 i64) (v2 i64) (val2 i64)) -> str
+  (cat (dn/dan-i61 txid) (dn/dan-i61 prim) (bytes-u32 2)
+       (dn/dan-i61 k1) (dn/dan-i61 v1) (dn/dan-i61 val1)
+       (dn/dan-i61 k2) (dn/dan-i61 v2) (dn/dan-i61 val2)))
+
+;; Find the first key >= k owned by shard group gid on session s.
+(def- key-on-gid ((s da/DanSess) (gid i64) (k i64)) -> i64
+  (if (fx= (da/dist-alnr-shard-of s k) gid) k (key-on-gid s gid (fx+ k 1))))
+
+;; Verify 2PC wire hardening: txid*16 wraparound rejection, prepared-abort tombstone, delta overflow, and dup-key rejection.
+(def- phase-2pc-hardening ((cl da/DanCluster) (s0 da/DanSess)) -> da/DanSess (!io !actors !try)
+  (let* ((p0 (danproc-port-of (must-proc (da/dist-alnr-proc cl 0 0))))
+         (k0 (key-on-gid s0 0 900001))
+         (k1 (key-on-gid s0 0 (fx+ k0 1)))
+         (k2 (key-on-gid s0 0 (fx+ k1 1)))
+         (s1 (car (da/dist-alnr-put s0 k0 100)))
+         (s2 (car (da/dist-alnr-put s1 k1 -10)))
+         (s3 (car (da/dist-alnr-put s2 k2 100)))
+         (tx 1001)
+         (alias (fx+ tx 144115188075855872))
+         (wrap-delta -1152921504606846970))
+    (check "2pc-h: stage valid PREPARE tx=1001" (fx= (raw-status p0 32 (prep-body-1 tx 0 k0 1 250)) 0))
+    (check "2pc-h: TXSTATUS rejects wrapped alias txid" (fx= (raw-status p0 35 (dn/dan-i61 alias)) 2))
+    (check "2pc-h: COMMIT rejects wrapped alias txid" (fx= (raw-status p0 33 (dn/dan-i61 alias)) 2))
+    (check "2pc-h: ABORT rejects wrapped alias txid" (fx= (raw-status p0 34 (dn/dan-i61 alias)) 2))
+    (check "2pc-h: COMMIT rejects trailing bytes" (fx= (raw-status p0 33 (cat (dn/dan-i61 tx) (dn/dan-i61 0))) 2))
+    (check "2pc-h: k0 still 100 after alias COMMIT" (equal (cdr (da/dist-alnr-get s3 k0)) (cons 100 1)))
+    (check "2pc-h: ABORT prepared tx=1001 succeeds" (fx= (raw-status p0 34 (dn/dan-i61 tx)) 0))
+    (check "2pc-h: late PREPARE after prepared ABORT rejected by tombstone"
+      (fx= (raw-status p0 32 (prep-body-1 tx 0 k0 1 999)) 3))
+    (check "2pc-h: late COMMIT_LA after prepared ABORT returns aborted"
+      (fx= (raw-status p0 37 (prep-body-1 tx 0 k0 1 999)) 1))
+    (check "2pc-h: k0 still 100 after late COMMIT_LA" (equal (cdr (da/dist-alnr-get s3 k0)) (cons 100 1)))
+    (check "2pc-h: PREPARE delta i61 overflow wraparound rejected"
+      (fx= (raw-status p0 32 (prep-body-1 1002 0 k1 -1 wrap-delta)) 3))
+    (check "2pc-h: COMMIT_LA delta i61 overflow wraparound rejected"
+      (fx= (raw-status p0 37 (prep-body-1 1003 0 k1 -1 wrap-delta)) 3))
+    (check "2pc-h: PREPARE duplicate-key overdraft rejected"
+      (fx= (raw-status p0 32 (prep-body-2 1004 0 k2 -1 -80 k2 -1 -80)) 2))
+    (check "2pc-h: COMMIT_LA duplicate-key overdraft rejected"
+      (fx= (raw-status p0 37 (prep-body-2 1005 0 k2 -1 -80 k2 -1 -80)) 2))
+    (check "2pc-h: k2 still 100 after duplicate-key rejection" (equal (cdr (da/dist-alnr-get s3 k2)) (cons 100 1)))
+    ;; H1 regression: 2PC txid reuse double-credit attack must fail closed when payload digest differs.
+    (let ((b-la1 (prep-body-1 1006 0 k0 -1 -10))
+          (b-la2 (prep-body-1 1006 0 k2 -1 -10))
+          (b-pr1 (prep-body-1 1007 0 k2 -1 -5))
+          (b-pr2 (prep-body-1 1007 0 k0 -1 -5)))
+      (check "2pc-h1: COMMIT_LA tx=1006 commits debit on k0" (fx= (raw-status p0 37 b-la1) 0))
+      (check "2pc-h1: identical COMMIT_LA tx=1006 retry is idempotent (0)" (fx= (raw-status p0 37 b-la1) 0))
+      (check "2pc-h1: reused tx=1006 COMMIT_LA with different key/write rejected (2)" (fx= (raw-status p0 37 b-la2) 2))
+      (check "2pc-h1: PREPARE tx=1007 stages on k2" (fx= (raw-status p0 32 b-pr1) 0))
+      (check "2pc-h1: identical PREPARE tx=1007 retry is idempotent (0)" (fx= (raw-status p0 32 b-pr1) 0))
+      (check "2pc-h1: reused tx=1007 PREPARE with different key/write rejected (2)" (fx= (raw-status p0 32 b-pr2) 2))
+      (check "2pc-h1: abort staged tx=1007 cleans up lock" (fx= (raw-status p0 34 (dn/dan-i61 1007)) 0))
+      (check "2pc-h1: client id 0 rejected by dist-alnr-session"
+        (match (res/from-try (xa-try (lambda () (da/dist-alnr-session (da/dancluster-seeds cl) t 0)))) ((res/Err _) t) (_ nil)))
+      (check "2pc-h1: client id 2^22 rejected by dist-alnr-session"
+        (match (res/from-try (xa-try (lambda () (da/dist-alnr-session (da/dancluster-seeds cl) t 4194304)))) ((res/Err _) t) (_ nil))))
+    s3))
+
+;; Return the listening TCP port of a DanProc.
+(def- danproc-port-of ((p da/DanProc)) -> i64 (da/danproc-port p))
+
 ;; Cluster C: hash routing on the buffered-WAL tier, with a SIGKILL that must not lose written WAL bytes.
 (def- cluster-c ((exe str) (base str)) -> bool (!io !actors !try !exec)
   (let* ((cl (must (da/dist-alnr-launch exe (cat base "/c") 2 0 1 1 t 0)))
@@ -430,7 +548,9 @@
          (rg (da/dist-alnr-range s2 0 199 4096))
          (_r (check "hash-mode range scan + buffered WAL survive SIGKILL" (seq-ok (cdr rg) 0 200)))
          (agg (da/dist-alnr-agg-sum (car rg)))
-         (_a (check "hash-mode SUM/COUNT pushdown" (equal (cdr agg) (cons 59700 200)))) (_x (da/dist-alnr-close (car agg))))
+         (_a (check "hash-mode SUM/COUNT pushdown" (equal (cdr agg) (cons 59700 200))))
+         (s3 (phase-2pc-hardening cl2 (car agg)))
+         (_x (da/dist-alnr-close s3)))
     (check "cluster C clean shutdown" (fx= (da/dist-alnr-shutdown cl2) 2))))
 
 ;; Run every phase.

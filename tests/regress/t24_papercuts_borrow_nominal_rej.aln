@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T24 paper cut B: a &Scores slot still accepts only Scores, never its bare base.
+(newtype Scores f64-vec)
+(newtype Names (vec str))
+(def- f ((s &Scores)) -> i64 (f64-vec-len (scores-val s)))
+(def main () (f (f64-vec-make 2 1.0)))

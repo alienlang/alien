@@ -1732,13 +1732,17 @@ function xalStNativePrimSrcs(ops, call, params, acc) {
 /**
  * Offline self-test confirming every native byte/word primitive without a Lean model fails closed in call and in value
  * position (a first-class reference would otherwise extract to an unbound or user-aliased Lean name), while a local
- * binding that reuses a primitive's name is still an ordinary variable.
+ * binding that reuses a primitive's name is still an ordinary variable. A constrained generic returning a native byte
+ * scan's i64 as its type variable fails in the T9C audit itself, with the trait error.
  */
 /** @caps !io */
 function xalStNativePrimReject() {
   const ops = [
     "bytes-find-non-ascii",
+    "bytes-find-html-special",
     "u8-vec-copy-str",
+    "u8-vec-copy-str-2d",
+    "u8-vec-blit-2d",
     "strbuf-push-backref!",
     "bytes-f64-at",
     "bytes-f32-at",
@@ -1761,14 +1765,36 @@ function xalStNativePrimReject() {
   const needle = "No Lean model for native primitive ";
   const callRej = xalStAllRejectedWithP(calls, needle);
   const valRej = xalStAllRejectedWithP(append(values, alias), needle);
-  const pass = (al_truthy(callRej) ? (al_truthy(valRej) ? goodOk : null) : null);
+  const sh = "(trait (Sh a) (shw ((x a)) -> str)) (impl (Sh i64) (def shw ((x i64)) -> str \"i\")) (def (bad (a Sh)) ((x a) (s str)) -> a ";
+  const t9cRej = (
+    al_truthy(xalStAllRejectedWithP([
+      (sh + "(bytes-find-byte s 0 60))"),
+      (sh + "(bytes-find-html-special s 0))"),
+      (sh + "(crc32-ieee-str 0 s 0 0))"),
+      (sh + "(crc32-ieee-u8-vec 0 (u8-vec-make 0 0) 0 0))"),
+      (sh + "(adler32-update 1 s 0 0))"),
+      (sh + "(adler32-combine 1 1 0))"),
+      (sh + "(u8-vec-u16-at (u8-vec-make 8 0) 0))"),
+      (sh + "(u8-vec-u32-at (u8-vec-make 8 0) 0))"),
+      (sh + "(u8-vec-u56-at (u8-vec-make 8 0) 0))")
+    ], "Trait error: return in constrained generic bad expected a, got i64"))
+      ? xalStAllRejectedWithP([
+        (sh + "(u8-vec-set-u16 (u8-vec-make 8 0) 0 1))"),
+        (sh + "(u8-vec-set-u32 (u8-vec-make 8 0) 0 1))"),
+        (sh + "(u8-vec-set-u56 (u8-vec-make 8 0) 0 1))"),
+        (sh + "(u8-vec-copy (u8-vec-make 8 0) 0 (u8-vec-make 8 0) 0 0))"),
+        (sh + "(u8-vec-fill (u8-vec-make 8 0) 0 0 0))")
+      ], "Trait error: return in constrained generic bad expected a, got u8-vec")
+      : null
+  );
+  const pass = (al_truthy(callRej) ? (al_truthy(valRej) ? (al_truthy(goodOk) ? t9cRej : null) : null) : null);
   return xalStReport(
     "native-primitive-fail-closed",
     pass,
     (
       al_truthy(pass)
-        ? "15 unmodeled native primitives rejected in call and value position; bound locals with their names accepted"
-        : ("calls=" + (al_truthy(callRej) ? "t" : "nil") + " values=" + (al_truthy(valRej) ? "t" : "nil") + " good=" + (al_truthy(goodOk) ? "t" : "nil"))
+        ? ("15 unmodeled native primitives rejected in call and value position; bound locals with their names accepted; " + "i64 byte-scan results returned as a type variable fail the T9C audit")
+        : ("calls=" + (al_truthy(callRej) ? "t" : "nil") + " values=" + (al_truthy(valRej) ? "t" : "nil") + " good=" + (al_truthy(goodOk) ? "t" : "nil") + " t9c=" + (al_truthy(t9cRej) ? "t" : "nil"))
     )
   );
 }

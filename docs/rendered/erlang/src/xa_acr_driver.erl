@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 127 fns, 0 structs | 28 effectful]
+% [Alien pure view (erlang) | 129 fns, 0 structs | 30 effectful]
 -module(alien_mod).
 -export([xa_acr_mk_manifest/9, xa_acr_man_name/1, xa_acr_man_rt_forms/1, xa_acr_man_expected_sigs/1, xa_acr_man_bridge_map/1, xa_acr_man_extra_asm_ir/1, xa_acr_man_asm_roots/1, xa_acr_man_extra_data_ir/1, xa_acr_man_data_labels/1, xa_acr_man_reloc_targets/1, xa_acr_ok/1, xa_acr_err/1, xa_acr_ok_p/1, xa_acr_param_types/2, xa_acr_all_val_types_p/1, xa_acr_collect_entry_aliases/2, xa_acr_merge_map_keys/3, xa_acr_merge_map/2, xa_acr_collect_air_data_names/2, xa_acr_prepare_manifest/1, xa_acr_validate_manifest/1, xa_acr_index_expected_sigs/2, xa_acr_scan_asm_ir/3, xa_acr_val_aliases/6, xa_acr_val_rt_forms/11, xa_acr_check_all_sigs_matched/2, xa_acr_check_asm_no_stock_coll/3, xa_acr_join_asm_names/2, xa_acr_val_asm_roots/7, xa_acr_val_data_labels/6, xa_acr_check_no_undeclared_data_lbls/2, xa_acr_val_reloc_targets/3, xa_acr_check_ir_relocs/3, xa_acr_val_bridge_map/3, xa_acr_lfunc_name_set/2, xa_acr_build_bridge_ir/4, xa_acr_filter_bridged_lfuncs/3, xa_acr_index_asm_roots/2, xa_acr_check_asm_calls_m/3, xa_acr_check_asm_calls/2, xa_acr_scan_x64_asm_refs/2, xa_acr_scan_a64_asm_refs/2, xa_acr_shake_asm/3, xa_acr_shake_opt_bundle/6, xa_acr_p0_stub_ir/0, xa_acr_p0_data_ir/0, xa_acr_p0_rt_forms/0, xa_acr_p0_expected_sigs/0, xa_acr_p0_manifest/0, xa_acr_p0_user_forms/0, xa_acr_build_probe/0, xa_acr_expect_reject/2, xa_acr_selftest_manifest/0, xa_acr_selftest_asm_signature/0, xa_acr_rt_qos_flag_p/1, xa_acr_rt_qos_strip_flag/2, xa_acr_rt_qos_entry/1, xa_acr_rt_qos_env_knobs/0, xa_acr_rt_qos_syscall_nr/2, xa_acr_rt_qos_stamp_forms/1, xa_acr_compile_elf_rt_qos_packed/1, xa_acr_compile_elf_o2_rt_qos_packed/1, xa_acr_compile_elf_coop_rt_qos_packed/1, xa_acr_compile_a64_elf_rt_qos_packed/1, xa_acr_compile_a64_elf_o2_rt_qos_packed/1, xa_acr_compile_a64_elf_coop_rt_qos_packed/1, xa_acr_selftest_rt_qos/0, xa_acr_selftest_pass/0]).
 
@@ -1150,13 +1150,10 @@ xa_acr_reactor_asm_leaves(Roots, M) ->
             xa_acr_reactor_asm_leaves(al_cdr(Roots), xa_sb_put(Nm, Nm, M))
     end.
 
-%% Include the legacy epoll stub, reachable from the dirty-I/O dispatcher with the reactor enabled.
+%% Add the optional reactor syscall labels to the assembly leaf map.
 % local
 xa_acr_optional_asm_leaves(M) ->
-    xa_acr_reactor_asm_leaves(
-        xa_acr_reactor_asm_roots(true),
-        xa_sb_put("rt_acr_sys_epoll_wait", "rt_acr_sys_epoll_wait", M)
-    ).
+    xa_acr_reactor_asm_leaves(xa_acr_reactor_asm_roots(true), M).
 
 %% Omit unreferenced syscall stub bodies. The x86-64 sigreturn failure label is local to its stub.
 % local
@@ -2212,7 +2209,6 @@ xa_acr_st_fill_forms(I, N, Acc) ->
 % !caps: (!jit !io !try)
 xa_acr_st_front_run(Forms, O2P, FastP) ->
     Cmod0 = xa_air_prep_cmod_opts(Forms, "all", true, nil, true, O2P, nil, nil, true),
-    _Bchk = xa_borp_acr_reject(Cmod0),
     TopFn = xa_air_pick_top_fn(xa_cmod_xcmfuns(Cmod0), 0),
     Lm = xa_air_build_fn_lbl_map(Cmod0, TopFn),
     case al_truthy(FastP) of
@@ -3482,6 +3478,166 @@ xa_acr_st_inline_poll_cases() ->
         ]
     ).
 
+%% Run the prefixed x86-64 verifier on IR with jump-table map jm and unit prefix pfx, asserting an acr-cfg reject.
+% local
+% !caps: !try
+xa_acr_st_expect_cfg_pfx_msg(Label, Ir, Jm, Pfx, Needle) ->
+    R = al_try(fun() -> xa_acr_verify_post_ra_cfg_norm_pfx(Label, Ir, Jm, nil, Pfx) end),
+    case ((al_at(R, 0) =:= err) andalso
+        al_truthy(xa_acr_p_starts_with_p(al_at(R, 1), "acr-cfg:")) andalso
+        (string_find(al_at(R, 1), Needle, 0) >= 0)) of
+        true -> true;
+        false -> error(("acr-pass-selftest FAILED (expected acr-cfg reject containing \"" ++ Needle ++ "\" for " ++ Label ++ "): " ++ format_sexp(R)))
+    end.
+
+%% Verify exact unit-prefix anchoring in xa-acr-extract-jtbls-pfx and xa-acr-verify-post-ra-cfg-norm-pfx: accept the
+%% unit's own prefixed switch tables and reject unprefixed, foreign-unit, collision-prefix and unclaimed targets, and
+%% treat whole-program-style unprefixed xjta_/xjtd_ labels inside an XAO unit as entry roots.
+% local
+% !caps: !try
+xa_acr_st_jtbl_pfx_cases() ->
+    Pfx = "o16070c67_",
+    Data = [
+        [47, "o16070c67_xjta_b_1"],
+        [0, "o16070c67_xjtbl_1"],
+        [47, "xjta_b_2"],
+        [0, "xjtbl_2"],
+        [47, "o99999999_xjta_b_3"],
+        [0, "o99999999_xjtbl_3"],
+        [47, "o16070c67_3_xjta_b_4"],
+        [0, "o16070c67_3_xjtbl_4"]
+    ],
+    Ext = xa_acr_extract_jtbls_pfx(Data, nil, nil, #{}, (Pfx ++ "xjtbl_")),
+    OkIr = [
+        [0, "xfn:m/sw"],
+        [9, "rt_acr_poll"],
+        [15, 11, "o16070c67_xjtbl_7"],
+        [44, 11, 11, 0],
+        [60, 11],
+        [0, "o16070c67_xjta_b_1"],
+        [7, "o16070c67_xfn:m/b"],
+        [0, "o16070c67_xjta_b_2"],
+        [21]
+    ],
+    OkJm = xa_sb_put("o16070c67_xjtbl_7", ["o16070c67_xjta_b_1", "o16070c67_xjta_b_2"], #{}),
+    T03Ir = [
+        [0, "xfn:m/sw"],
+        [9, "rt_acr_poll"],
+        [15, 11, "xjtbl_7"],
+        [44, 11, 11, 0],
+        [60, 11],
+        [0, "o16070c67_xjta_b_1"],
+        [7, "o16070c67_xfn:m/b"]
+    ],
+    T03Jm = xa_sb_put("xjtbl_7", ["o16070c67_xjta_b_1"], #{}),
+    T04Ir = [
+        [0, "xfn:m/sw"],
+        [9, "rt_acr_poll"],
+        [15, 11, "o99999999_xjtbl_7"],
+        [44, 11, 11, 0],
+        [60, 11],
+        [0, "o16070c67_xjta_b_1"],
+        [7, "o16070c67_xfn:m/b"]
+    ],
+    T04Jm = xa_sb_put("o99999999_xjtbl_7", ["o16070c67_xjta_b_1"], #{}),
+    T06Ir = [
+        [0, "xfn:m/sw"],
+        [9, "rt_acr_poll"],
+        [15, 11, "o16070c67_xjtbl_7"],
+        [44, 11, 11, 0],
+        [60, 11],
+        [0, "o16070c67_xjta_b_1"],
+        [21],
+        [0, "o16070c67_xjta_b_2"],
+        [7, "o16070c67_xfn:m/b"]
+    ],
+    T06Jm = xa_sb_put("o16070c67_xjtbl_7", ["o16070c67_xjta_b_1"], #{}),
+    T23Ir = [
+        [0, "xfn:m/sw"],
+        [9, "rt_acr_poll"],
+        [15, 11, "o16070c67_3_xjtbl_7"],
+        [44, 11, 11, 0],
+        [60, 11],
+        [0, "o16070c67_3_xjta_b_1"],
+        [7, "o16070c67_xfn:m/b"],
+        [0, "o16070c67_3_xjta_b_2"],
+        [21]
+    ],
+    T23Jm = xa_sb_put("o16070c67_3_xjtbl_7", ["o16070c67_3_xjta_b_1", "o16070c67_3_xjta_b_2"], #{}),
+    T24Ir = [
+        [0, "xfn:m/sw"],
+        [9, "rt_acr_poll"],
+        [15, 11, "o16070c67_xjtbl_7"],
+        [44, 11, 11, 0],
+        [60, 11],
+        [0, "o16070c67_xjta_b_1"],
+        [21],
+        [0, "o16070c67_xjtd_b_9"],
+        [7, "o16070c67_xfn:m/b"]
+    ],
+    T31Ir = [
+        [0, "xfn:m/sw"],
+        [9, "rt_acr_poll"],
+        [15, 11, "o16070c67_xjtbl_7"],
+        [44, 11, 11, 0],
+        [60, 11],
+        [0, "o16070c67_xjta_b_1"],
+        [21],
+        [0, "xjta_b_5"],
+        [7, "o16070c67_xfn:m/b"]
+    ],
+    T31dIr = [
+        [0, "xfn:m/sw"],
+        [9, "rt_acr_poll"],
+        [15, 11, "o16070c67_xjtbl_7"],
+        [44, 11, 11, 0],
+        [60, 11],
+        [0, "o16070c67_xjta_b_1"],
+        [21],
+        [0, "xjtd_b_9"],
+        [7, "o16070c67_xfn:m/b"]
+    ],
+    xa_acr_st_assert(
+        (xa_sb_get_val("o16070c67_xjtbl_1", Ext) =:= ["o16070c67_xjta_b_1"]),
+        "extract-jtbls-pfx dropped own prefixed table"
+    ),
+    xa_acr_st_assert(
+        (not al_truthy(xa_sb_has_p("xjtbl_2", Ext))),
+        "extract-jtbls-pfx accepted unprefixed table"
+    ),
+    xa_acr_st_assert(
+        (not al_truthy(xa_sb_has_p("o99999999_xjtbl_3", Ext))),
+        "extract-jtbls-pfx accepted foreign-unit table"
+    ),
+    xa_acr_st_assert(
+        (not al_truthy(xa_sb_has_p("o16070c67_3_xjtbl_4", Ext))),
+        "extract-jtbls-pfx accepted collision-prefix table"
+    ),
+    xa_acr_st_assert(
+        (al_car(xa_acr_verify_post_ra_cfg_norm_pfx("pfx_ok", OkIr, OkJm, nil, Pfx)) =:= true),
+        "prefixed jump-table verifier rejected valid XAO switch arm tail-call"
+    ),
+    xa_acr_st_expect_cfg_pfx_msg("pfx_wp_reject", OkIr, OkJm, "", "unpolled external tail-jump"),
+    xa_acr_st_expect_cfg_pfx_msg("pfx_unprefixed_tbl", T03Ir, T03Jm, Pfx, "unclaimed jump-table target"),
+    xa_acr_st_expect_cfg_pfx_msg("pfx_foreign_tbl", T04Ir, T04Jm, Pfx, "unclaimed jump-table target"),
+    xa_acr_st_expect_cfg_pfx_msg("pfx_orphan_arm", T06Ir, T06Jm, Pfx, "unclaimed jump-table target"),
+    xa_acr_st_expect_cfg_pfx_msg("pfx_collide_unit", T23Ir, T23Jm, Pfx, "unpolled external tail-jump"),
+    xa_acr_st_expect_cfg_pfx_msg(
+        "pfx_unclaimed_default",
+        T24Ir,
+        T06Jm,
+        Pfx,
+        "unclaimed jump-table target"
+    ),
+    xa_acr_st_expect_cfg_pfx_msg("pfx_unprefixed_arm", T31Ir, T06Jm, Pfx, "unpolled external tail-jump"),
+    xa_acr_st_expect_cfg_pfx_msg(
+        "pfx_unprefixed_default",
+        T31dIr,
+        T06Jm,
+        Pfx,
+        "unpolled external tail-jump"
+    ).
+
 %% Check audit, actor rewrites, polls and post-RA CFG safety in pipeline order.
 % !caps: (!jit !io !try)
 xa_acr_selftest_pass() ->
@@ -3492,6 +3648,7 @@ xa_acr_selftest_pass() ->
     xa_acr_st_cfg_cases(),
     xa_acr_st_jtbl_move_cases(),
     xa_acr_st_jt_restore_cases(),
+    xa_acr_st_jtbl_pfx_cases(),
     xa_acr_st_inline_poll_cases(),
     xa_acr_st_front_fast_path(),
     ("acr-pass-selftest ok: funcs=" ++ al_str(al_car(Cv)) ++ " rewrites=" ++ al_str(al_nth(1, Stats)) ++ " polls=" ++ al_str(al_nth(2, Stats)) ++ " max_nonpoll=" ++ al_str(al_cdr(Cv))).

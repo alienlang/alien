@@ -643,8 +643,10 @@
            (want-mv (nth 1 data)))
        (xa-air-l-return (list 'mv vnames) in-tail want-mv kstk st)))
     ((eq tag 'prim-h)
-     (let ((r (xa-air-l-emit1 "v" "val" (nth 0 data) (xa-air-l-map-vars vnames nil) st)))
-       (xa-air-l-return (list 'ok (car r)) (nth 1 data) (nth 2 data) kstk (cdr r))))
+     (let* ((op (nth 0 data))
+            (r (xa-air-l-emit1 "v" "val" op (xa-air-l-map-vars vnames nil) st))
+            (st1 (if (equal op "h.vec.new") (xa-vlin-sv-put-vs (car r) 104 (xa-list-len vnames) (cdr r)) (cdr r))))
+       (xa-air-l-return (list 'ok (car r)) (nth 1 data) (nth 2 data) kstk st1)))
     ((eq tag 'prim-pair2)
      (let* ((r1 (xa-air-l-emit1 "v" "val" (nth 0 data) (list (list 'var (car vnames))) st))
             (r2 (xa-air-l-emit1 "v" "val" (nth 1 data) (list (list 'var (car r1))) (cdr r1))))
@@ -862,8 +864,12 @@
       (let ((r (xa-air-l-emit-ffi-scalar rt-name vnames st1)))
         (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r))))
      (t
-      (let ((r (xa-air-l-emit1-attrs "r" "val" "call.rt" call-args attrs st1)))
-        (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r)))))))
+      (let ((svr (xa-vlin-sv-try-call-rt rt-name vnames st1)))
+        (if (not (null svr))
+          (xa-air-l-return (list 'ok (car svr)) in-tail want-mv kstk (cdr svr))
+          (let* ((r (xa-air-l-emit1-attrs "r" "val" "call.rt" call-args attrs st1))
+                 (st2 (xa-vlin-sv-note-rt-res rt-name vnames (car r) (cdr r))))
+            (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk st2))))))))
 
 ;; Direct function call completion for finished call arguments, covering self tail calls, guarded tail calls, and multi-value returns.
 (def- xa-air-l-finish-args-call-fn (data vnames kstk st)
@@ -886,7 +892,8 @@
         (callee-rty (if (null rcc) "val" (cdr rcc)))
         (rty-ok (equal callee-rty (xa-air-l-rcc-cur-rty st0)))
         (tg (xa-air-l-tail-retguard-kind st0))
-        (bm (xa-bor-utbl-bmask fname (xa-air-l-nth-or-nil (xa-air-l-st-fbip st0) 5)))
+        ;; A dual-entry or closed-world W13-B worker (`_f64`, `_rmv`, `_cwv2`) lends its arguments like its source def.
+        (bm (xa-bor-utbl-bmask (xa-air-l-dual-root fname (xa-air-l-st-fnsigs st0)) (xa-air-l-nth-or-nil (xa-air-l-st-fbip st0) 5)))
         (battrs (if (fx> bm 0) (list (list "bmask" bm)) nil)))
    (cond
      ((fx> (xa-list-len vnames) 1030)
@@ -940,7 +947,8 @@
       ;; the target's guards cover the caller's), so its single result carries the verifier-valid return fact.
       (let* ((rg0 (if (and (pairp callee-rg) (null (cdr callee-rg))) (car callee-rg) nil))
              (r (xa-air-l-emit-call1-attrs fname vargs rg0 battrs st0)))
-        (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (xa-air-l-sacc-note (car r) rg0 (cdr r)))))
+        (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk
+          (xa-vlin-sv-note-retguard (car r) rg0 (xa-air-l-sacc-note (car r) rg0 (cdr r))))))
      (t
       ;; `mv-exact`: the callee returns exactly `retcnt` values on every path (xa-air-l-exact-mv-loop).
       (let ((r (xa-air-l-emit-mv "r" (xa-air-l-retcnt-capacity retcnt)
@@ -1891,8 +1899,10 @@
            (tag (nth 1 it)))
       (xa-air-l-known-struct-map (cdr kst) env
         (cond
+          ((eq tag 'notc) (xa-sb-put " ?notc" t acc))
           ((not (stringp vh)) acc)
           ((eq tag 'st) (xa-sb-put (xa-air-l-sacc-key vh) (nth 2 it) acc))
+          ((eq tag 'vs) (xa-sb-put (xa-vlin-sv-vs-key vh) (nth 2 it) acc))
           ((or (numberp tag) (eq tag 'opt)) (xa-sb-put vh (cons tag (nth 2 it)) acc))
           (t acc))))))
 

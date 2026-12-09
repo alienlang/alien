@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 112 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 124 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_h2l_resolve_var/3, xa_air_h2l_subst_blkref/2, xa_air_h2l_subst_op/2, xa_air_h2l_subst_ops/2, xa_air_h2l_rt_op_name/2, xa_air_h2l_emit_cons/6, xa_air_h2l_emit_car_cdr/6, xa_air_h2l_emit_list_field/4, xa_air_h2l_lower_car_cdr/8, xa_air_h2l_emit_at_fast/6, xa_air_h2l_emit_subtag_guard/5, xa_air_h2l_emit_fix_guard/4, xa_air_h2l_guard/5, xa_air_h2l_ffi_f64_read_p/3, xa_air_h2l_ffi_f64_write_p/3, xa_air_h2l_ffi_f64_dot_p/4, xa_air_h2l_emit_const_len/3, xa_air_h2l_emit_tvec_len/6, xa_air_h2l_arg_kind_p/6, xa_air_h2l_tlen_subtag/1, xa_air_h2l_arg_tlen_kind/5, xa_air_h2l_emit_nth/4, xa_air_h2l_nth_steps/5, xa_air_h2l_store_vec_elems/4, xa_air_h2l_emit_vec_new/5, xa_air_h2l_emit_numberp/3, xa_air_h2l_emit_vec_len/5, xa_air_h2l_box_i64_idx/2, xa_air_h2l_emit_vec_ref/9, xa_air_h2l_emit_str_len/4, xa_air_h2l_emit_str_byte/8, xa_air_h2l_eqv_imm_bits/3, xa_air_h2l_short_str_const/4, xa_air_h2l_ascii_p/3, xa_air_h2l_str_word/6, xa_air_h2l_emit_equal_str/4, xa_air_h2l_equal_str_words/8, xa_air_h2l_emit_skip_ws/6, xa_air_h2l_emit_map_get_raw/4, xa_air_h2l_emit_map_get/5, xa_air_h2l_emit_map_has/6, xa_air_h2l_emit_get_or/9, xa_air_h2l_drop_attr/2, xa_air_h2l_drop_attr_loop/3, xa_air_h2l_getor_callee/6, xa_air_h2l_lower_get_or/5, xa_air_h2l_f64_bin_lop/1, xa_air_h2l_f64_cmp_pred/1, xa_air_h2l_lookup_unboxed_f64/2, xa_air_h2l_unbox_f64_chk/5, xa_air_h2l_box_f64_to/5, xa_air_h2l_emit_f64_from_fix/6, xa_air_h2l_f2i_p/4, xa_air_h2l_emit_f64_to_int/5, xa_air_h2l_emit_f64_dyn_unboxed/3, xa_air_h2l_emit_f64_bin/10, xa_air_h2l_emit_f64_sqrt/6, xa_air_h2l_emit_f64_cmp/8, xa_air_h2l_emit_f64_unbox/4, xa_air_h2l_box_i64_idx_op/4, xa_air_h2l_reuse_attrs/2, xa_air_h2l_const_nonneg_idx/4, xa_air_h2l_emit_f64_to_str/11, xa_air_h2l_check_known_p/3, xa_air_h2l_inst/4, xa_air_h2l_f64_const_raw/3, xa_air_h2l_arg_fix_p/7, xa_air_h2l_f64v_red_p/4, xa_air_h2l_emit_f64v_red/6, xa_air_h2l_f64v_sc_site/4, xa_air_h2l_all_val_ops_p/2, xa_air_h2l_f64v_sc_idx/1, xa_air_h2l_f64v_sc_rest/2, xa_air_h2l_emit_f64v_sc/10, xa_air_h2l_inst_slow/11, xa_air_h2l_maybe_fxuse_inst/7]).
+-export([xa_air_h2l_resolve_var/3, xa_air_h2l_subst_blkref/2, xa_air_h2l_subst_op/2, xa_air_h2l_subst_ops/2, xa_air_h2l_rt_op_name/2, xa_air_h2l_emit_cons/6, xa_air_h2l_emit_car_cdr/6, xa_air_h2l_emit_list_field/4, xa_air_h2l_lower_car_cdr/8, xa_air_h2l_emit_at_fast/6, xa_air_h2l_emit_subtag_guard/5, xa_air_h2l_emit_fix_guard/4, xa_air_h2l_guard/5, xa_air_h2l_ffi_f64_read_p/3, xa_air_h2l_ffi_f64_write_p/3, xa_air_h2l_ffi_f64_dot_p/4, xa_air_h2l_emit_const_len/3, xa_air_h2l_emit_tvec_len/6, xa_air_h2l_arg_kind_p/6, xa_air_h2l_tlen_subtag/1, xa_air_h2l_arg_tlen_kind/5, xa_air_h2l_emit_nth/4, xa_air_h2l_nth_steps/5, xa_air_h2l_store_vec_elems/4, xa_air_h2l_emit_vec_new/5, xa_air_h2l_emit_numberp/3, xa_air_h2l_emit_vec_len/5, xa_air_h2l_box_i64_idx/2, xa_air_h2l_emit_vec_ref/9, xa_air_h2l_emit_str_len/4, xa_air_h2l_emit_str_byte/8, xa_air_h2l_eqv_imm_bits/3, xa_air_h2l_short_str_const/4, xa_air_h2l_ascii_p/3, xa_air_h2l_str_word/6, xa_air_h2l_emit_equal_str/4, xa_air_h2l_equal_str_words/8, xa_air_h2l_emit_skip_ws/6, xa_air_h2l_emit_map_get_raw/4, xa_air_h2l_emit_map_get/5, xa_air_h2l_emit_map_has/6, xa_air_h2l_emit_get_or/9, xa_air_h2l_drop_attr/2, xa_air_h2l_drop_attr_loop/3, xa_air_h2l_getor_callee/6, xa_air_h2l_lower_get_or/5, xa_air_h2l_f64_bin_lop/1, xa_air_h2l_contract_mul/3, xa_air_h2l_contract_inst/3, xa_air_h2l_contract_insts/6, xa_air_h2l_contract_blks/6, xa_air_h2l_contract_fn/1, xa_air_h2l_fma_inline_p/4, xa_air_h2l_fma_known_p/3, xa_air_h2l_mark_fma_args/7, xa_air_h2l_f64_cmp_pred/1, xa_air_h2l_lookup_unboxed_f64/2, xa_air_h2l_unbox_f64_chk/5, xa_air_h2l_box_f64_to/5, xa_air_h2l_emit_f64_from_fix/6, xa_air_h2l_f2i_p/4, xa_air_h2l_emit_f64_to_int/5, xa_air_h2l_emit_f64_dyn_unboxed/3, xa_air_h2l_emit_f64_bin/10, xa_air_h2l_emit_f64_sqrt/6, xa_air_h2l_emit_f64_cmp/8, xa_air_h2l_emit_f64_unbox/4, xa_air_h2l_box_i64_idx_op/4, xa_air_h2l_reuse_attrs/2, xa_air_h2l_const_nonneg_idx/4, xa_air_h2l_emit_f64_to_str/11, xa_air_h2l_check_known_p/3, xa_air_h2l_inst/4, xa_air_h2l_f64_const_raw/3, xa_air_h2l_arg_fix_p/7, xa_air_h2l_f64v_red_p/4, xa_air_h2l_emit_f64v_red/6, xa_air_h2l_f64v_sc_site/4, xa_air_h2l_all_val_ops_p/2, xa_air_h2l_f64v_sc_idx/1, xa_air_h2l_f64v_sc_rest/2, xa_air_h2l_emit_f64v_sc/10, xa_air_h2l_inst_slow/11, xa_air_h2l_maybe_fxuse_inst/7]).
 
 %% Chase the `h.refine`/`h.check` substitution map up to 64 hops to find the underlying SSA value name.
 xa_air_h2l_resolve_var(Vn, Subst, Steps) ->
@@ -1024,7 +1024,10 @@ xa_air_h2l_emit_numberp(XOp, Dst, St) ->
     ).
 
 %% Lower `h.vec.len` inline for known `h.vec.new` (direct load), known `vec` (subtag 104 vs raw-struct
-%% 120/152 with zero runtime fallback), or general values falling back to `rt_b_vec_len`.
+%% 120/152 with zero runtime fallback), or general values falling back to `rt_b_vec_len`. A raw struct's length is its
+%% header size minus 8 (a multiple of 8, so already the tagged fixnum), but only the backend's `and -8` of an untagged
+%% `l.fix.word` shows that to the MIR verifier (no `tag0`): kept in a callee-saved GC root across a call, a
+%% `tag0`-trusted size fails R1 there (a newtype over a vector reaches these paths).
 xa_air_h2l_emit_vec_len(VOp, Dst, KnownVecNew, KnownVec, St) ->
     case al_truthy(KnownVecNew) of
         true -> Lr = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], VOp, ['imm-i', 3]], St),
@@ -1056,13 +1059,7 @@ xa_air_h2l_emit_vec_len(VOp, Dst, KnownVecNew, KnownVec, St) ->
             Hdrr = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], VOp, ['imm-i', -5]], St4),
             Szr = xa_air_h2l_emit_fresh("i64", "l.shr", [[var, al_car(Hdrr)], ['imm-i', 8]], al_cdr(Hdrr)),
             Sub8 = xa_air_h2l_emit_fresh("i64", "l.sub", [[var, al_car(Szr)], ['imm-i', 8]], al_cdr(Szr)),
-            Fwr0 = xa_air_h2l_emit_fresh_attrs(
-                "val",
-                "l.fix.word",
-                [[var, al_car(Sub8)]],
-                [["tag0", true]],
-                al_cdr(Sub8)
-            ),
+            Fwr0 = xa_air_h2l_emit_fresh("val", "l.fix.word", [[var, al_car(Sub8)]], al_cdr(Sub8)),
             St5 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Fwr0)], Src), al_cdr(Fwr0)),
             xa_air_h2l_open_blk(Jblk, [[Dst, "val", nil]], nil, St5);
             false -> Src_1 = xa_air_h2l_st_src(St),
@@ -1107,13 +1104,7 @@ xa_air_h2l_emit_vec_len(VOp, Dst, KnownVecNew, KnownVec, St) ->
             St2d = xa_air_h2l_open_blk(Rblk_1, nil, nil, St2c),
             Szr_1 = xa_air_h2l_emit_fresh("i64", "l.shr", [[var, al_car(Hdrr_1)], ['imm-i', 8]], St2d),
             Sub8_1 = xa_air_h2l_emit_fresh("i64", "l.sub", [[var, al_car(Szr_1)], ['imm-i', 8]], al_cdr(Szr_1)),
-            Fwr0_1 = xa_air_h2l_emit_fresh_attrs(
-                "val",
-                "l.fix.word",
-                [[var, al_car(Sub8_1)]],
-                [["tag0", true]],
-                al_cdr(Sub8_1)
-            ),
+            Fwr0_1 = xa_air_h2l_emit_fresh("val", "l.fix.word", [[var, al_car(Sub8_1)]], al_cdr(Sub8_1)),
             St3_1 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk_1, [al_car(Fwr0_1)], Src_1), al_cdr(Fwr0_1)),
             St4_1 = xa_air_h2l_open_blk(Fblk_1, nil, nil, St3_1),
             Lr_2 = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], VOp, ['imm-i', 3]], St4_1),
@@ -2041,6 +2032,161 @@ xa_air_h2l_f64_bin_lop(Rtn) ->
                 end
             end
         end
+    end.
+
+%% Find a contractible product used exactly once, counting edge arguments and terminators too.
+xa_air_h2l_contract_mul(A, Uses, Fn) ->
+    case ((xa_air_v_op_tag(A) =:= var) andalso (maps:get(al_nth(1, A), Uses, nil) =:= 1)) of
+        true ->
+            Site = xa_air_opt_licm_site(al_nth(1, A), xa_air_fn_valtbl(Fn), xa_air_fn_blocks(Fn)),
+            Ins = al_nth(1, Site),
+            case (al_truthy(Ins) andalso (al_str(xa_air_inst_op(Ins)) =:= "l.fmul")) of
+                true -> xa_air_inst_args(Ins);
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Replace only add or subtract of a single-use product. FMSUB is c - a*b, never a*b - c.
+xa_air_h2l_contract_inst(Ins, Uses, Fn) ->
+    Op = al_str(xa_air_inst_op(Ins)),
+    case ((Op =:= "l.fadd") orelse (Op =:= "l.fsub")) of
+        true ->
+            As = xa_air_inst_args(Ins),
+            A = al_car(As),
+            B = al_nth(1, As),
+            Left = case (Op =:= "l.fadd") of
+                true -> xa_air_h2l_contract_mul(A, Uses, Fn);
+                false -> nil
+            end,
+            Right = case al_truthy(Left) of
+                true -> nil;
+                false -> xa_air_h2l_contract_mul(B, Uses, Fn)
+            end,
+            Mp = case al_truthy(Left) of
+                true -> Left;
+                false -> Right
+            end,
+            case al_truthy(Mp) of
+                true ->
+                    xa_air_mk_inst(
+                        xa_air_inst_dsts(Ins),
+                        case (Op =:= "l.fadd") of
+                            true -> "l.fma";
+                            false -> "l.fmsub"
+                        end,
+                        [
+                            al_nth(0, Mp),
+                            al_nth(1, Mp),
+                            case al_truthy(Left) of
+                                true -> B;
+                                false -> A
+                            end
+                        ],
+                        xa_air_inst_facts(Ins),
+                        xa_air_inst_src(Ins),
+                        xa_air_inst_attrs(Ins)
+                    );
+                false -> Ins
+            end;
+        false -> Ins
+    end.
+
+%% Rewrite arithmetic sites in one block using the original SSA graph and use counts.
+% -spec xa_air_h2l_contract_insts(any(), integer(), integer(), any(), any(), any()) -> any().
+xa_air_h2l_contract_insts(Is, I, N, Uses, Fn, Acc) ->
+    case (I =:= N) of
+        true -> xa_air_list_to_vec(lists:reverse(Acc));
+        false ->
+            xa_air_h2l_contract_insts(
+                Is,
+                al_wrap((I + 1)),
+                N,
+                Uses,
+                Fn,
+                al_cons(xa_air_h2l_contract_inst(al_at(Is, I), Uses, Fn), Acc)
+            )
+    end.
+
+%% Keep CFG and block parameters unchanged while contracting arithmetic sites.
+% -spec xa_air_h2l_contract_blks(any(), integer(), integer(), any(), any(), any()) -> any().
+xa_air_h2l_contract_blks(Bs, I, N, Uses, Fn, Acc) ->
+    case (I =:= N) of
+        true -> xa_air_list_to_vec(lists:reverse(Acc));
+        false ->
+            B = al_at(Bs, I),
+            Is = xa_air_blk_insts(B),
+            xa_air_h2l_contract_blks(
+                Bs,
+                al_wrap((I + 1)),
+                N,
+                Uses,
+                Fn,
+                al_cons(xa_air_mk_blk(
+                    I,
+                    xa_air_blk_name(B),
+                    xa_air_blk_params(B),
+                    xa_air_h2l_contract_insts(Is, 0, al_len(Is), Uses, Fn, nil),
+                    xa_air_blk_term(B),
+                    xa_air_blk_attrs(B)
+                ), Acc)
+            )
+    end.
+
+%% Contract before AIR-L optimization, so the scalar remainder and optimized vector lanes agree.
+xa_air_h2l_contract_fn(Fn) ->
+    case al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "fp-contract-fast")) of
+        true ->
+            Bs = xa_air_fn_blocks(Fn),
+            N = al_len(Bs),
+            Uses = xa_air_opt_count_uses_blks(Bs, 0, N, #{}),
+            xa_air_opt_rebuild_fn_bi(
+                Fn,
+                xa_air_h2l_contract_blks(Bs, 0, N, Uses, Fn, nil),
+                xa_air_fn_blkidx(Fn)
+            );
+        false -> Fn
+    end.
+
+%% A typed FMA call can inline without changing runtime coercions or type errors.
+xa_air_h2l_fma_inline_p(Cname, Args, Orig, Kmap) ->
+    case ((Cname =:= "rt_b_f64_fma") orelse (Cname =:= "rt_b_f32_fma")) of
+        true ->
+            case (xa_list_len(Args) =:= 4) of
+                true ->
+                    xa_air_h2l_fma_known_p(al_cdr(Args), al_cdr(Orig), Kmap);
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Check both the original and substituted names for the f64 proofs used by the raw FMA path.
+xa_air_h2l_fma_known_p(Args, Orig, Kmap) ->
+    case (Args =:= nil orelse Args =:= []) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (al_truthy(xa_air_h2l_op_is_kind_p(al_car(Orig), Kmap, "f64")) orelse
+                al_truthy(xa_air_h2l_op_is_kind_p(al_car(Args), Kmap, "f64"))) of
+                true ->
+                    xa_air_h2l_fma_known_p(al_cdr(Args), al_cdr(Orig), Kmap);
+                false -> nil
+            end
+    end.
+
+%% Let each proven float input reach an inline FMA unboxed where its raw definition dominates.
+xa_air_h2l_mark_fma_args(Args, Orig, B, DefBlk, Kmap, Pbox, MustBox) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> MustBox;
+        false ->
+            xa_air_h2l_mark_fma_args(
+                al_cdr(Args),
+                al_cdr(Orig),
+                B,
+                DefBlk,
+                Kmap,
+                Pbox,
+                xa_air_h2l_mark_f64_arg(al_car(Args), al_car(Orig), B, nil, nil, nil, DefBlk, Kmap, Pbox, MustBox)
+            )
     end.
 
 %% Map f64 comparison runtime builtin names (`rt_b_f64_{lt,gt,eq}`) to ordered `l.fcmp` predicates
@@ -3332,116 +3478,199 @@ xa_air_h2l_lower_rt_skip_ws(OrigArgs, Args, Valtbl, Blocks, St0, Kmap, Dst, Ak1,
     end,
     xa_air_h2l_emit_skip_ws(A0, A1, Ks, Kf, Dst, St0).
 
+%% Unbox an explicit FP operation's operand, retaining the checked runtime conversion for unknown numeric values.
+% local
+xa_air_h2l_fpx_arg(Op, Single, Orig, Kmap, St) ->
+    Known = case xa_air_h2l_op_is_kind_p(Op, Kmap, "f64") of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case xa_air_h2l_op_is_kind_p(Orig, Kmap, "f64") of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    (not al_null(xa_air_h2l_lookup_unboxed_f64(Op, St)))
+            end
+    end,
+    Raw = case al_truthy(Known) of
+        true -> xa_air_h2l_unbox_f64_chk(Op, true, nil, xa_air_h2l_st_src(St), St);
+        false -> xa_air_h2l_emit_fresh("f64", "call.rt", [['imm-sym', "rt_f64_unbox"], Op], St)
+    end,
+    case al_truthy(Single) of
+        true -> xa_air_h2l_emit_fresh("f32", "l.cvt.f32.f64", [[var, al_car(Raw)]], al_cdr(Raw));
+        false -> Raw
+    end.
+
+%% Emit one explicitly fused operation; binary32 rounds operands first and widens only the result for boxing.
+% local
+xa_air_h2l_fpx_fma(Single, Args, Orig, Kmap, Dst, Facts, Attrs, St) ->
+    A = xa_air_h2l_fpx_arg(al_nth(1, Args), Single, al_nth(1, Orig), Kmap, St),
+    B = xa_air_h2l_fpx_arg(al_nth(2, Args), Single, al_nth(2, Orig), Kmap, al_cdr(A)),
+    C = xa_air_h2l_fpx_arg(al_nth(3, Args), Single, al_nth(3, Orig), Kmap, al_cdr(B)),
+    F = xa_air_h2l_emit_fresh(
+        case al_truthy(Single) of
+            true -> "f32";
+            false -> "f64"
+        end,
+        "l.fma",
+        [[var, al_car(A)], [var, al_car(B)], [var, al_car(C)]],
+        al_cdr(C)
+    ),
+    R = case al_truthy(Single) of
+        true -> xa_air_h2l_emit_fresh("f64", "l.cvt.f64.f32", [[var, al_car(F)]], al_cdr(F));
+        false -> F
+    end,
+    al_cdr(xa_air_h2l_box_f64_to(al_car(R), Dst, Facts, Attrs, al_cdr(R))).
+
+%% Convert a checked integer's low 16 bits and box the widened result without intervening arithmetic.
+% local
+xa_air_h2l_fpx_widen(Op, Known, Dst, Facts, Attrs, St) ->
+    W = case al_truthy(Known) of
+        true -> xa_air_h2l_emit_fresh("i64", "l.val.bits", [Op], St);
+        false -> xa_air_h2l_emit_fresh("i64", "call.rt", [['imm-sym', "rt_val_to_i64"], Op], St)
+    end,
+    I = case al_truthy(Known) of
+        true -> xa_air_h2l_emit_fresh("i64", "l.sar", [[var, al_car(W)], ['imm-i', 3]], al_cdr(W));
+        false -> W
+    end,
+    F = xa_air_h2l_emit_fresh("f32", "l.f16.widen", [[var, al_car(I)]], al_cdr(I)),
+    R = xa_air_h2l_emit_fresh("f64", "l.cvt.f64.f32", [[var, al_car(F)]], al_cdr(F)),
+    al_cdr(xa_air_h2l_box_f64_to(al_car(R), Dst, Facts, Attrs, al_cdr(R))).
+
+%% The narrowed unsigned 16-bit pattern always fits in a fixnum, so no integer allocation is needed.
+% local
+xa_air_h2l_fpx_narrow(Op, Orig, Kmap, Dst, St) ->
+    F = xa_air_h2l_fpx_arg(Op, true, Orig, Kmap, St),
+    H = xa_air_h2l_emit_fresh("i64", "l.f16.narrow", [[var, al_car(F)]], al_cdr(F)),
+    W = xa_air_h2l_emit_fresh("i64", "l.shl", [[var, al_car(H)], ['imm-i', 3]], al_cdr(H)),
+    xa_air_h2l_emit_dst(Dst, "val", "l.fix.word", [[var, al_car(W)]], [["tag0", true]], al_cdr(W)).
+
 %% Specialize numeric runtime calls when operand facts justify a fast path.
 %% Otherwise preserve the original call with its rewritten operands.
 % local
 xa_air_h2l_lower_rt_number(Ins, Dsts, OrigArgs, Args, Facts, Src, Attrs, Valtbl, Blocks, St0, Kmap, Dst, Ak1, Cname, Blop, Cpred) ->
-    case (al_truthy(xa_air_h2l_f2i_p(Cname, Args, Valtbl, Dst)) andalso
-        ((Cname =:= "rt_b_f64_to_int") orelse
-            (not al_null(xa_air_h2l_lookup_unboxed_f64(al_nth(1, Args), St0))) orelse
-            al_truthy(xa_air_h2l_arg_kind_p(1, Ak1, OrigArgs, Args, Kmap, "f64")))) of
-        true -> xa_air_h2l_emit_f64_to_int(
-            Cname,
-            al_nth(1, Args),
-            xa_air_h2l_arg_kind_p(1, Ak1, OrigArgs, Args, Kmap, "f64"),
-            Dst,
-            St0
-        );
-        false -> case ((Cname =:= "rt_b_f64") andalso
-            (xa_list_len(Args) =:= 2) andalso
-            (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val")) of
-            true -> BConst = xa_air_h2l_const_fixnum(al_nth(1, Args), Valtbl, Blocks),
-            Kfix1 = case (not (BConst =:= nil orelse BConst =:= [])) of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                _ ->
-                    xa_air_h2l_arg_fix_p(1, Ak1, OrigArgs, Args, Kmap, Valtbl, Blocks)
-            end,
-            case al_truthy(Kfix1) of
-                true -> xa_air_h2l_emit_f64_from_fix(al_nth(1, Args), BConst, Dst, Facts, Attrs, St0);
-                false -> case ((not (Dst =:= nil orelse Dst =:= [])) andalso
-                    al_truthy(xa_sb_has_p(Dst, xa_air_h2l_st_elidebox(St0)))) of
-                    true -> xa_air_h2l_emit_f64_dyn_unboxed(al_nth(1, Args), Dst, St0);
-                    false -> xa_air_h2l_emit_inst(xa_air_mk_inst(Dsts, xa_air_inst_op(Ins), Args, Facts, Src, Attrs), St0)
-                end
-            end;
-            false -> case ((Cname =:= "rt_b_f64_to_str") andalso
-                (xa_list_len(Args) =:= 2) andalso
-                (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val")) of
-                true -> BConst_1 = xa_air_h2l_const_fixnum(al_nth(1, Args), Valtbl, Blocks),
-                Kfix1_1 = case (not (BConst_1 =:= nil orelse BConst_1 =:= [])) of
-                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                    _ ->
-                        xa_air_h2l_arg_fix_p(1, Ak1, OrigArgs, Args, Kmap, Valtbl, Blocks)
-                end,
-                xa_air_h2l_emit_f64_to_str(
-                    Ins,
-                    Args,
-                    OrigArgs,
-                    Dsts,
-                    Facts,
-                    Attrs,
-                    Kmap,
-                    Kfix1_1,
-                    BConst_1,
-                    Src,
-                    St0
-                );
-                false -> case ((not (Blop =:= nil orelse Blop =:= [])) andalso
-                    (xa_list_len(Args) =:= 3) andalso
-                    (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val") andalso
-                    (xa_air_v_op_type(al_nth(2, Args), Valtbl) =:= "val") andalso
-                    al_truthy(xa_air_h2l_op_may_be_kind_p(al_nth(1, Args), Kmap, Valtbl, Blocks, "f64")) andalso
-                    al_truthy(xa_air_h2l_op_may_be_kind_p(al_nth(2, Args), Kmap, Valtbl, Blocks, "f64"))) of
-                    true -> Ka = case xa_air_h2l_op_is_kind_p(al_nth(1, OrigArgs), Kmap, "f64") of
-                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
-                        _ ->
-                            xa_air_h2l_op_is_kind_p(al_nth(1, Args), Kmap, "f64")
-                    end,
-                    Kb = case xa_air_h2l_op_is_kind_p(al_nth(2, OrigArgs), Kmap, "f64") of
-                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
-                        _ ->
-                            xa_air_h2l_op_is_kind_p(al_nth(2, Args), Kmap, "f64")
-                    end,
-                    xa_air_h2l_emit_f64_bin(
-                        Blop,
+    case (al_truthy(Dst) andalso
+        ((Cname =:= "rt_b_f64_fma") orelse (Cname =:= "rt_b_f32_fma")) andalso
+        (xa_list_len(Args) =:= 4)) of
+        true -> xa_air_h2l_fpx_fma((Cname =:= "rt_b_f32_fma"), Args, OrigArgs, Kmap, Dst, Facts, Attrs, St0);
+        false -> case (al_truthy(Dst) andalso (Cname =:= "rt_b_f16_bits_to_f32") andalso (xa_list_len(Args) =:= 2)) of
+            true -> xa_air_h2l_fpx_widen(
+                al_nth(1, Args),
+                xa_air_h2l_arg_fix_p(1, Ak1, OrigArgs, Args, Kmap, Valtbl, Blocks),
+                Dst,
+                Facts,
+                Attrs,
+                St0
+            );
+            false -> case (al_truthy(Dst) andalso (Cname =:= "rt_b_f32_to_f16_bits") andalso (xa_list_len(Args) =:= 2)) of
+                true -> xa_air_h2l_fpx_narrow(al_nth(1, Args), al_nth(1, OrigArgs), Kmap, Dst, St0);
+                false -> case (al_truthy(xa_air_h2l_f2i_p(Cname, Args, Valtbl, Dst)) andalso
+                    ((Cname =:= "rt_b_f64_to_int") orelse
+                        (not al_null(xa_air_h2l_lookup_unboxed_f64(al_nth(1, Args), St0))) orelse
+                        al_truthy(xa_air_h2l_arg_kind_p(1, Ak1, OrigArgs, Args, Kmap, "f64")))) of
+                    true -> xa_air_h2l_emit_f64_to_int(
                         Cname,
                         al_nth(1, Args),
-                        al_nth(2, Args),
-                        Ka,
-                        Kb,
+                        xa_air_h2l_arg_kind_p(1, Ak1, OrigArgs, Args, Kmap, "f64"),
                         Dst,
-                        Facts,
-                        Attrs,
                         St0
                     );
-                    false -> case ((Cname =:= "rt_b_f64_sqrt") andalso
+                    false -> case ((Cname =:= "rt_b_f64") andalso
                         (xa_list_len(Args) =:= 2) andalso
-                        (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val") andalso
-                        al_truthy(xa_air_h2l_op_may_be_kind_p(al_nth(1, Args), Kmap, Valtbl, Blocks, "f64"))) of
-                        true -> Ka_1 = case xa_air_h2l_op_is_kind_p(al_nth(1, OrigArgs), Kmap, "f64") of
-                            AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                        (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val")) of
+                        true -> BConst = xa_air_h2l_const_fixnum(al_nth(1, Args), Valtbl, Blocks),
+                        Kfix1 = case (not (BConst =:= nil orelse BConst =:= [])) of
+                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                             _ ->
-                                xa_air_h2l_op_is_kind_p(al_nth(1, Args), Kmap, "f64")
+                                xa_air_h2l_arg_fix_p(1, Ak1, OrigArgs, Args, Kmap, Valtbl, Blocks)
                         end,
-                        xa_air_h2l_emit_f64_sqrt(al_nth(1, Args), Ka_1, Dst, Facts, Attrs, St0);
-                        false -> case ((not (Cpred =:= nil orelse Cpred =:= [])) andalso
-                            (xa_list_len(Args) =:= 3) andalso
-                            (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val") andalso
-                            (xa_air_v_op_type(al_nth(2, Args), Valtbl) =:= "val") andalso
-                            al_truthy(xa_air_h2l_op_may_be_kind_p(al_nth(1, Args), Kmap, Valtbl, Blocks, "f64")) andalso
-                            al_truthy(xa_air_h2l_op_may_be_kind_p(al_nth(2, Args), Kmap, Valtbl, Blocks, "f64"))) of
-                            true -> Ka_2 = case xa_air_h2l_op_is_kind_p(al_nth(1, OrigArgs), Kmap, "f64") of
-                                AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                        case al_truthy(Kfix1) of
+                            true -> xa_air_h2l_emit_f64_from_fix(al_nth(1, Args), BConst, Dst, Facts, Attrs, St0);
+                            false -> case ((not (Dst =:= nil orelse Dst =:= [])) andalso
+                                al_truthy(xa_sb_has_p(Dst, xa_air_h2l_st_elidebox(St0)))) of
+                                true -> xa_air_h2l_emit_f64_dyn_unboxed(al_nth(1, Args), Dst, St0);
+                                false -> xa_air_h2l_emit_inst(xa_air_mk_inst(Dsts, xa_air_inst_op(Ins), Args, Facts, Src, Attrs), St0)
+                            end
+                        end;
+                        false -> case ((Cname =:= "rt_b_f64_to_str") andalso
+                            (xa_list_len(Args) =:= 2) andalso
+                            (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val")) of
+                            true -> BConst_1 = xa_air_h2l_const_fixnum(al_nth(1, Args), Valtbl, Blocks),
+                            Kfix1_1 = case (not (BConst_1 =:= nil orelse BConst_1 =:= [])) of
+                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                                 _ ->
-                                    xa_air_h2l_op_is_kind_p(al_nth(1, Args), Kmap, "f64")
+                                    xa_air_h2l_arg_fix_p(1, Ak1, OrigArgs, Args, Kmap, Valtbl, Blocks)
                             end,
-                            Kb_1 = case xa_air_h2l_op_is_kind_p(al_nth(2, OrigArgs), Kmap, "f64") of
-                                AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
-                                _ ->
-                                    xa_air_h2l_op_is_kind_p(al_nth(2, Args), Kmap, "f64")
-                            end,
-                            xa_air_h2l_emit_f64_cmp(Cpred, Cname, al_nth(1, Args), al_nth(2, Args), Ka_2, Kb_1, Dst, St0);
-                            false -> xa_air_h2l_emit_inst(xa_air_mk_inst(Dsts, xa_air_inst_op(Ins), Args, Facts, Src, Attrs), St0)
+                            xa_air_h2l_emit_f64_to_str(
+                                Ins,
+                                Args,
+                                OrigArgs,
+                                Dsts,
+                                Facts,
+                                Attrs,
+                                Kmap,
+                                Kfix1_1,
+                                BConst_1,
+                                Src,
+                                St0
+                            );
+                            false -> case ((not (Blop =:= nil orelse Blop =:= [])) andalso
+                                (xa_list_len(Args) =:= 3) andalso
+                                (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val") andalso
+                                (xa_air_v_op_type(al_nth(2, Args), Valtbl) =:= "val") andalso
+                                al_truthy(xa_air_h2l_op_may_be_kind_p(al_nth(1, Args), Kmap, Valtbl, Blocks, "f64")) andalso
+                                al_truthy(xa_air_h2l_op_may_be_kind_p(al_nth(2, Args), Kmap, Valtbl, Blocks, "f64"))) of
+                                true -> Ka = case xa_air_h2l_op_is_kind_p(al_nth(1, OrigArgs), Kmap, "f64") of
+                                    AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                    _ ->
+                                        xa_air_h2l_op_is_kind_p(al_nth(1, Args), Kmap, "f64")
+                                end,
+                                Kb = case xa_air_h2l_op_is_kind_p(al_nth(2, OrigArgs), Kmap, "f64") of
+                                    AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                    _ ->
+                                        xa_air_h2l_op_is_kind_p(al_nth(2, Args), Kmap, "f64")
+                                end,
+                                xa_air_h2l_emit_f64_bin(
+                                    Blop,
+                                    Cname,
+                                    al_nth(1, Args),
+                                    al_nth(2, Args),
+                                    Ka,
+                                    Kb,
+                                    Dst,
+                                    Facts,
+                                    Attrs,
+                                    St0
+                                );
+                                false -> case ((Cname =:= "rt_b_f64_sqrt") andalso
+                                    (xa_list_len(Args) =:= 2) andalso
+                                    (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val") andalso
+                                    al_truthy(xa_air_h2l_op_may_be_kind_p(al_nth(1, Args), Kmap, Valtbl, Blocks, "f64"))) of
+                                    true -> Ka_1 = case xa_air_h2l_op_is_kind_p(al_nth(1, OrigArgs), Kmap, "f64") of
+                                        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                        _ ->
+                                            xa_air_h2l_op_is_kind_p(al_nth(1, Args), Kmap, "f64")
+                                    end,
+                                    xa_air_h2l_emit_f64_sqrt(al_nth(1, Args), Ka_1, Dst, Facts, Attrs, St0);
+                                    false -> case ((not (Cpred =:= nil orelse Cpred =:= [])) andalso
+                                        (xa_list_len(Args) =:= 3) andalso
+                                        (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val") andalso
+                                        (xa_air_v_op_type(al_nth(2, Args), Valtbl) =:= "val") andalso
+                                        al_truthy(xa_air_h2l_op_may_be_kind_p(al_nth(1, Args), Kmap, Valtbl, Blocks, "f64")) andalso
+                                        al_truthy(xa_air_h2l_op_may_be_kind_p(al_nth(2, Args), Kmap, Valtbl, Blocks, "f64"))) of
+                                        true -> Ka_2 = case xa_air_h2l_op_is_kind_p(al_nth(1, OrigArgs), Kmap, "f64") of
+                                            AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                            _ ->
+                                                xa_air_h2l_op_is_kind_p(al_nth(1, Args), Kmap, "f64")
+                                        end,
+                                        Kb_1 = case xa_air_h2l_op_is_kind_p(al_nth(2, OrigArgs), Kmap, "f64") of
+                                            AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                                            _ ->
+                                                xa_air_h2l_op_is_kind_p(al_nth(2, Args), Kmap, "f64")
+                                        end,
+                                        xa_air_h2l_emit_f64_cmp(Cpred, Cname, al_nth(1, Args), al_nth(2, Args), Ka_2, Kb_1, Dst, St0);
+                                        false -> xa_air_h2l_emit_inst(xa_air_mk_inst(Dsts, xa_air_inst_op(Ins), Args, Facts, Src, Attrs), St0)
+                                    end
+                                end
+                            end
                         end
                     end
                 end
@@ -3672,80 +3901,103 @@ xa_air_h2l_lower_rt_access(Ins, Dsts, OrigArgs, Args, Facts, Src, Attrs, Valtbl,
                                                     false -> xa_air_h2l_arg_fix_p(3, nil, OrigArgs, Args, Kmap, Valtbl, Blocks)
                                                 end,
                                                 xa_air_h2l_emit_packed_set(Ek, Args, Kv, Ki, Kx, Dst, St0);
-                                                false -> case ((Cname =:= "rt_fbip_strbuf_push_byte") andalso
-                                                    (not (Dst =:= nil orelse Dst =:= [])) andalso
-                                                    (xa_list_len(Args) =:= 3) andalso
+                                                false -> case ((not (Dst =:= nil orelse Dst =:= [])) andalso
+                                                    (xa_word_u8set_width(Cname) > 0) andalso
+                                                    (xa_list_len(Args) =:= 4) andalso
                                                     (xa_air_v_op_tag(al_nth(1, Args)) =:= var) andalso
                                                     (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val") andalso
-                                                    (xa_air_v_op_type(al_nth(2, Args), Valtbl) =:= "val")) of
-                                                    true -> xa_air_h2l_lower_rt_push_byte(OrigArgs, Args, Valtbl, Blocks, St0, Kmap, Dst, Ak1, Ak2);
-                                                    false -> case al_truthy(xa_air_h2l_word_f2b_p(Cname, Args, Valtbl, Dst)) of
-                                                        true -> xa_air_h2l_word_emit_f2b(
-                                                            al_nth(1, Args),
-                                                            xa_air_h2l_arg_kind_p(1, Ak1, OrigArgs, Args, Kmap, "f64"),
-                                                            Dst,
-                                                            St0
-                                                        );
-                                                        false -> case al_truthy(xa_air_h2l_word_bitop_p(Cname, Args, Valtbl, Dst)) of
-                                                            true -> xa_air_h2l_word_emit_bitop(
-                                                                Cname,
+                                                    (xa_air_v_op_type(al_nth(2, Args), Valtbl) =:= "val") andalso
+                                                    (xa_air_v_op_type(al_nth(3, Args), Valtbl) =:= "val")) of
+                                                    true -> W = xa_word_u8set_width(Cname),
+                                                    Kv_1 = xa_air_h2l_arg_kind_p(1, Ak1, OrigArgs, Args, Kmap, "u8-vec"),
+                                                    Ck = xa_air_h2l_const_nonneg_idx(
+                                                        al_nth(2, Args),
+                                                        nil,
+                                                        xa_air_h2l_const_fixnum(al_nth(2, Args), Valtbl, Blocks),
+                                                        268435450
+                                                    ),
+                                                    Ki_1 = case (not (Ck =:= nil orelse Ck =:= [])) of
+                                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                        _ ->
+                                                            xa_air_h2l_arg_fix_p(2, Ak2, OrigArgs, Args, Kmap, Valtbl, Blocks)
+                                                    end,
+                                                    Kx_1 = xa_air_h2l_arg_fix_p(3, nil, OrigArgs, Args, Kmap, Valtbl, Blocks),
+                                                    xa_air_h2l_word_emit_u8set(W, Args, Kv_1, Ki_1, Kx_1, Ck, Dst, St0);
+                                                    false -> case ((Cname =:= "rt_fbip_strbuf_push_byte") andalso
+                                                        (not (Dst =:= nil orelse Dst =:= [])) andalso
+                                                        (xa_list_len(Args) =:= 3) andalso
+                                                        (xa_air_v_op_tag(al_nth(1, Args)) =:= var) andalso
+                                                        (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val") andalso
+                                                        (xa_air_v_op_type(al_nth(2, Args), Valtbl) =:= "val")) of
+                                                        true -> xa_air_h2l_lower_rt_push_byte(OrigArgs, Args, Valtbl, Blocks, St0, Kmap, Dst, Ak1, Ak2);
+                                                        false -> case al_truthy(xa_air_h2l_word_f2b_p(Cname, Args, Valtbl, Dst)) of
+                                                            true -> xa_air_h2l_word_emit_f2b(
                                                                 al_nth(1, Args),
-                                                                xa_air_h2l_arg_fix_p(1, Ak1, OrigArgs, Args, Kmap, Valtbl, Blocks),
+                                                                xa_air_h2l_arg_kind_p(1, Ak1, OrigArgs, Args, Kmap, "f64"),
                                                                 Dst,
                                                                 St0
                                                             );
-                                                            false -> case al_truthy(xa_air_h2l_word_b2f_p(Cname, Args, Valtbl)) of
-                                                                true -> xa_air_h2l_word_emit_b2f(
+                                                            false -> case al_truthy(xa_air_h2l_word_bitop_p(Cname, Args, Valtbl, Dst)) of
+                                                                true -> xa_air_h2l_word_emit_bitop(
+                                                                    Cname,
                                                                     al_nth(1, Args),
                                                                     xa_air_h2l_arg_fix_p(1, Ak1, OrigArgs, Args, Kmap, Valtbl, Blocks),
                                                                     Dst,
-                                                                    Facts,
-                                                                    Attrs,
                                                                     St0
                                                                 );
-                                                                false -> case al_truthy(xa_air_h2l_word_f64_p(Cname, Args, Valtbl)) of
-                                                                    true -> xa_air_h2l_word_emit_f64(
-                                                                        Cname,
-                                                                        Args,
-                                                                        OrigArgs,
-                                                                        Ak1,
-                                                                        Ak2,
-                                                                        Kmap,
-                                                                        Valtbl,
-                                                                        Blocks,
+                                                                false -> case al_truthy(xa_air_h2l_word_b2f_p(Cname, Args, Valtbl)) of
+                                                                    true -> xa_air_h2l_word_emit_b2f(
+                                                                        al_nth(1, Args),
+                                                                        xa_air_h2l_arg_fix_p(1, Ak1, OrigArgs, Args, Kmap, Valtbl, Blocks),
                                                                         Dst,
                                                                         Facts,
                                                                         Attrs,
                                                                         St0
                                                                     );
-                                                                    false -> case al_truthy(xa_air_h2l_word_p(Cname, Args, OrigArgs, Ak1, Kmap, Valtbl, Dst)) of
-                                                                        true -> xa_air_h2l_word_emit(Cname, Args, OrigArgs, Ak1, Ak2, Kmap, Valtbl, Blocks, Dst, St0);
-                                                                        false -> case ((Cname =:= "rt_b_bytes_skip_ws") andalso
-                                                                            (xa_list_len(Args) =:= 3) andalso
-                                                                            (xa_air_v_op_tag(al_nth(1, Args)) =:= var) andalso
-                                                                            (xa_air_v_op_tag(al_nth(2, Args)) =:= var) andalso
-                                                                            (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val") andalso
-                                                                            (xa_air_v_op_type(al_nth(2, Args), Valtbl) =:= "val") andalso
-                                                                            al_truthy(xa_air_h2l_op_may_be_kind_p(al_nth(1, Args), Kmap, Valtbl, Blocks, "string"))) of
-                                                                            true -> xa_air_h2l_lower_rt_skip_ws(OrigArgs, Args, Valtbl, Blocks, St0, Kmap, Dst, Ak1, Ak2);
-                                                                            false -> xa_air_h2l_lower_rt_number(
-                                                                                Ins,
-                                                                                Dsts,
-                                                                                OrigArgs,
-                                                                                Args,
-                                                                                Facts,
-                                                                                Src,
-                                                                                Attrs,
-                                                                                Valtbl,
-                                                                                Blocks,
-                                                                                St0,
-                                                                                Kmap,
-                                                                                Dst,
-                                                                                Ak1,
-                                                                                Cname,
-                                                                                Blop,
-                                                                                Cpred
-                                                                            )
+                                                                    false -> case al_truthy(xa_air_h2l_word_f64_p(Cname, Args, Valtbl)) of
+                                                                        true -> xa_air_h2l_word_emit_f64(
+                                                                            Cname,
+                                                                            Args,
+                                                                            OrigArgs,
+                                                                            Ak1,
+                                                                            Ak2,
+                                                                            Kmap,
+                                                                            Valtbl,
+                                                                            Blocks,
+                                                                            Dst,
+                                                                            Facts,
+                                                                            Attrs,
+                                                                            St0
+                                                                        );
+                                                                        false -> case al_truthy(xa_air_h2l_word_p(Cname, Args, OrigArgs, Ak1, Kmap, Valtbl, Dst)) of
+                                                                            true -> xa_air_h2l_word_emit(Cname, Args, OrigArgs, Ak1, Ak2, Kmap, Valtbl, Blocks, Dst, St0);
+                                                                            false -> case ((Cname =:= "rt_b_bytes_skip_ws") andalso
+                                                                                (xa_list_len(Args) =:= 3) andalso
+                                                                                (xa_air_v_op_tag(al_nth(1, Args)) =:= var) andalso
+                                                                                (xa_air_v_op_tag(al_nth(2, Args)) =:= var) andalso
+                                                                                (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val") andalso
+                                                                                (xa_air_v_op_type(al_nth(2, Args), Valtbl) =:= "val") andalso
+                                                                                al_truthy(xa_air_h2l_op_may_be_kind_p(al_nth(1, Args), Kmap, Valtbl, Blocks, "string"))) of
+                                                                                true -> xa_air_h2l_lower_rt_skip_ws(OrigArgs, Args, Valtbl, Blocks, St0, Kmap, Dst, Ak1, Ak2);
+                                                                                false -> xa_air_h2l_lower_rt_number(
+                                                                                    Ins,
+                                                                                    Dsts,
+                                                                                    OrigArgs,
+                                                                                    Args,
+                                                                                    Facts,
+                                                                                    Src,
+                                                                                    Attrs,
+                                                                                    Valtbl,
+                                                                                    Blocks,
+                                                                                    St0,
+                                                                                    Kmap,
+                                                                                    Dst,
+                                                                                    Ak1,
+                                                                                    Cname,
+                                                                                    Blop,
+                                                                                    Cpred
+                                                                                )
+                                                                            end
                                                                         end
                                                                     end
                                                                 end

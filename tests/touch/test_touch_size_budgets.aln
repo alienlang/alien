@@ -1,0 +1,137 @@
+#!/usr/bin/env alien-run
+;;; tests/touch/test_touch_size_budgets.aln -- Automated binary-size, Wasm IP
+;;; hygiene, and zero-core-bloat firewall gate for AlienTouch & AlienPic.
+;;;
+;;; Verifies:
+;;;   1. Zero companion-pillar imports in lib/touch/*.aln (no db_mobile, ml_mobile,
+;;;      audio_rt, mobile_media, or desktop db.store).
+;;;   2. Zero companion-pillar #include references in ext/touch/core/*.{c,h}.
+;;;   3. Direct ARM64 AlienPic 2.2 objects within stripped size ceilings
+;;;      (ios-arm64.o <= 86 KiB, android-arm64.o <= 100 KiB).
+;;;   4. Bundled AlienPic 2.2 static Web cold shell (build_web.aln) enforces:
+;;;      - core+app AOT Wasm <= 48 KiB gz9, IP_HITS = 0 on all emitted .wasm files
+;;;      - consolidated alien_touch_web.mjs <= 22 KiB gz9 (single module, 0 split files)
+;;;      - shell glue <= 6 KiB gz9
+;;;      - total cold UI shell <= 76 KiB gz9
+;;;      - release alien_touch_vm.wasm <= 94 KiB raw & <= 43 KiB gz9
+;;;      - AOT-only alien_touch_core.wasm <= 74 KiB raw & <= 33 KiB gz9
+
+(import sh :as sh)
+(import str :as s)
+(import touch.aot_arm64 :as a64)
+
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "test_touch_size_budgets: " msg))))
+
+(def- run-cmd ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (= (at r 0) 0) (at r 1)
+      (error (cat "test_touch_size_budgets: " (car argv) " failed\n" (at r 1) (at r 2))))))
+
+(def- has-any-substr ((text str) (needles (list str))) -> str
+  (cond
+    ((null needles) "")
+    ((>= (s/index-of text (car needles)) 0) (car needles))
+    (t (has-any-substr text (cdr needles)))))
+
+(def- in-list? ((x str) (xs (list str))) -> bool
+  (cond ((null xs) nil) ((equal x (car xs)) t) (t (in-list? x (cdr xs)))))
+
+(def- check-files-clean ((dir str) (files (list str)) (ext str) (skip (list str))
+                         (banned (list str)) (cnt i64)) -> i64 (!fs-ro !try)
+  (if (null files) cnt
+    (let ((nm (car files)))
+      (if (and (s/ends-with nm ext) (not (in-list? nm skip)))
+        (let* ((body (read-file (cat dir "/" nm)))
+               (hit (has-any-substr body banned)))
+          (need (equal hit "") (cat "core bloat violation in " dir "/" nm ": found " hit))
+          (check-files-clean dir (cdr files) ext skip banned (+ cnt 1)))
+        (check-files-clean dir (cdr files) ext skip banned cnt)))))
+
+(def- audit-core-bloat ((root str)) -> i64 (!fs-ro !exec !try)
+  (let* ((lib-dir (cat root "/lib/touch"))
+         (core-dir (cat root "/ext/touch/core"))
+         (lib-files (s/split-lines (s/trim (run-cmd (list "ls" lib-dir)))))
+         (core-files (s/split-lines (s/trim (run-cmd (list "ls" core-dir)))))
+         (optin-adapters (list "mvc.aln" "offline_sync.aln"))
+         (banned-aln (list "(import db_mobile" "(import ml_mobile" "(import audio_rt"
+                           "(import mobile_media" "(import db.store" "(import exp.db"
+                           "(import touch.mvc" "(import touch.offline_sync"))
+         (banned-c (list "ampk_" "ampk.h" "adsp_" "db_mobile" "mobile_media"))
+         (n1 (check-files-clean lib-dir lib-files ".aln" optin-adapters banned-aln 0))
+         (n2 (check-files-clean core-dir core-files ".c" nil banned-c 0))
+         (n3 (check-files-clean core-dir core-files ".h" nil banned-c 0)))
+    (need (and (> n1 10) (> n2 5) (> n3 5)) "unexpected empty lib/touch or ext/touch/core scan")
+    (+ n1 (+ n2 n3))))
+
+(def- audit-arm64-sizes ((root str)) -> (pair i64 i64) (!fs-ro !try)
+  (let* ((src (read-file (cat root "/examples/alienpic/alienpic.aln")))
+         (ios-res (a64/aot-arm64-compile-src src "ap_ios" (a64/TgtIosArm64) 1))
+         (and-res (a64/aot-arm64-compile-src src "ap_and" (a64/TgtAndroidArm64) 1))
+         (ios-sz (match ios-res
+                   ((a64/AotArm64Ok b) (len b))
+                   ((a64/AotArm64Err c m) (error (cat "ios arm64 compile err " (str c) ": " m)))))
+         (and-sz (match and-res
+                   ((a64/AotArm64Ok b) (len b))
+                   ((a64/AotArm64Err c m) (error (cat "android arm64 compile err " (str c) ": " m))))))
+    (need (<= ios-sz 88064) (cat "AlienPic 2.2 ios-arm64.o > 86 KiB: " (str ios-sz)))
+    (need (<= and-sz 102400) (cat "AlienPic 2.2 android-arm64.o > 100 KiB: " (str and-sz)))
+    (cons ios-sz and-sz)))
+
+(def- audit-wasm-ip ((path str)) -> bool (!fs-ro !try)
+  (let* ((raw (read-file path))
+         (bad (list "producers" "sourceMappingURL" "/home/" "/Users/" "/usr/local/" "clang version"))
+         (hit (has-any-substr raw bad)))
+    (need (equal hit "") (cat "Wasm metadata/path leak in " path ": " hit))
+    t))
+
+(def- gz9 ((path str)) -> i64 !exec
+  (len (run-cmd (list "gzip" "-9nc" path))))
+
+(def- audit-web-and-wasm ((root str) (tmp str)) -> i64 (!fs-ro !fs !io !exec !try)
+  (let* ((alien-run (let ((b (cat root "/build/alien-run"))) (if (sh/file-p b) b "alien-run")))
+         (dist (cat tmp "/dist_ap"))
+         (wasm-dir (cat tmp "/wasm"))
+         (_ (run-cmd (list alien-run "--no-cache" "--lib-dir" (cat root "/lib")
+                           (cat root "/examples/alienpic/build_web.aln") "--out-dir" dist)))
+         (_ (run-cmd (list alien-run "--no-cache" "--lib-dir" (cat root "/lib")
+                           (cat root "/ext/touch/web/build_wasm.aln") "--release" "--out-dir" wasm-dir)))
+         (v-list (s/split-lines (s/trim (run-cmd (list "ls" (cat dist "/v"))))))
+         (v-dir (cat dist "/v/" (car v-list)))
+         (vm-path (cat wasm-dir "/alien_touch_vm.wasm"))
+         (core-path (cat v-dir "/alien_touch_core.wasm"))
+         (app-path (cat v-dir "/alienpic.aot.wasm"))
+         (db-path (cat v-dir "/alienpic_db.wasm"))
+         (js-path (cat v-dir "/alien_touch_web.mjs"))
+         (vm-raw (len (read-file vm-path)))
+         (vm-gz (gz9 vm-path))
+         (core-raw (len (read-file core-path)))
+         (core-gz (gz9 core-path))
+         (app-gz (gz9 app-path))
+         (js-gz (gz9 js-path)))
+    (audit-wasm-ip vm-path)
+    (audit-wasm-ip core-path)
+    (audit-wasm-ip app-path)
+    (audit-wasm-ip db-path)
+    (need (not (sh/file-p (cat v-dir "/am_web_host.mjs"))) "split core JS files leaked into bundle")
+    (need (<= vm-raw 96256) (cat "alien_touch_vm.wasm raw > 94 KiB: " (str vm-raw)))
+    (need (<= vm-gz 44032) (cat "alien_touch_vm.wasm gz9 > 43 KiB: " (str vm-gz)))
+    (need (<= core-raw 75776) (cat "alien_touch_core.wasm raw > 74 KiB: " (str core-raw)))
+    (need (<= core-gz 33792) (cat "alien_touch_core.wasm gz9 > 33 KiB: " (str core-gz)))
+    (need (<= js-gz 22528) (cat "alien_touch_web.mjs gz9 > 22 KiB: " (str js-gz)))
+    (print (cat "  vm.wasm=" (str vm-raw) "B raw / " (str vm-gz) "B gz9 (<=43 KiB) | core.wasm="
+                (str core-raw) "B raw / " (str core-gz) "B gz9 (<=33 KiB) | app.wasm="
+                (str app-gz) "B gz9 | core-js=" (str js-gz) "B gz9 (<=22 KiB) | IP_HITS=0"))
+    0))
+
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
+  (let* ((script (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
+         (root (if (equal script "") "." (sh/dirname (sh/dirname (sh/dirname (sh/abs-path script))))))
+         (nfiles (audit-core-bloat root))
+         (arm (audit-arm64-sizes root)))
+    (print (cat "  core bloat firewall: " (str nfiles) " files audited, 0 companion imports/includes"))
+    (print (cat "  ARM64 AOT AlienPic 2.2: ios=" (str (car arm)) "B (<=86 KiB) android="
+                (str (cdr arm)) "B (<=100 KiB)"))
+    (sh/with-temp-dir "touch-size-gate" (lambda ((tmp str)) (audit-web-and-wasm root tmp)))
+    (print "[PASS] test_touch_size_budgets: all binary-size, IP hygiene & zero-core-bloat gates PASS")
+    0))

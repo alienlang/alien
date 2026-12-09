@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 112 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 124 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -135,6 +135,7 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 
 // Chase the `h.refine`/`h.check` substitution map up to 64 hops to find the underlying SSA value name.
 func xaAirH2lResolveVar(vn any, subst any, steps any) any {
@@ -1482,7 +1483,10 @@ func xaAirH2lEmitNumberp(xOp any, dst any, st any) any {
 }
 
 // Lower `h.vec.len` inline for known `h.vec.new` (direct load), known `vec` (subtag 104 vs raw-struct
-// 120/152 with zero runtime fallback), or general values falling back to `rt_b_vec_len`.
+// 120/152 with zero runtime fallback), or general values falling back to `rt_b_vec_len`. A raw struct's length is its
+// header size minus 8 (a multiple of 8, so already the tagged fixnum), but only the backend's `and -8` of an untagged
+// `l.fix.word` shows that to the MIR verifier (no `tag0`): kept in a callee-saved GC root across a call, a
+// `tag0`-trusted size fails R1 there (a newtype over a vector reaches these paths).
 func xaAirH2lEmitVecLen(vOp any, dst any, knownVecNew any, knownVec any, st any) any {
 	if alTruthy(knownVecNew) {
 		lr := xaAirH2lEmitFresh(
@@ -1561,13 +1565,7 @@ func xaAirH2lEmitVecLen(vOp any, dst any, knownVecNew any, knownVec any, st any)
 			[]any{[]any{alSym("var"), alHead(szr)}, []any{alSym("imm-i"), 8}},
 			alTail(szr),
 		)
-		fwr0 := xaAirH2lEmitFreshAttrs(
-			"val",
-			"l.fix.word",
-			[]any{[]any{alSym("var"), alHead(sub8)}},
-			[]any{[]any{"tag0", true}},
-			alTail(sub8),
-		)
+		fwr0 := xaAirH2lEmitFresh("val", "l.fix.word", []any{[]any{alSym("var"), alHead(sub8)}}, alTail(sub8))
 		st5 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(fwr0)}, src), alTail(fwr0))
 		return xaAirH2lOpenBlk(jblk, []any{[]any{dst, "val", nil}}, nil, st5)
 	} else {
@@ -1649,13 +1647,7 @@ func xaAirH2lEmitVecLen(vOp any, dst any, knownVecNew any, knownVec any, st any)
 			[]any{[]any{alSym("var"), alHead(szr)}, []any{alSym("imm-i"), 8}},
 			alTail(szr),
 		)
-		fwr0 := xaAirH2lEmitFreshAttrs(
-			"val",
-			"l.fix.word",
-			[]any{[]any{alSym("var"), alHead(sub8)}},
-			[]any{[]any{"tag0", true}},
-			alTail(sub8),
-		)
+		fwr0 := xaAirH2lEmitFresh("val", "l.fix.word", []any{[]any{alSym("var"), alHead(sub8)}}, alTail(sub8))
 		st3 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(fwr0)}, src), alTail(fwr0))
 		st4 := xaAirH2lOpenBlk(fblk, nil, nil, st3)
 		lr := xaAirH2lEmitFresh(
@@ -3069,6 +3061,153 @@ func xaAirH2lF64BinLop(rtn any) any {
 	}
 }
 
+// Find a contractible product used exactly once, counting edge arguments and terminators too.
+func xaAirH2lContractMul(a any, uses any, fn any) any {
+	if (alEq(xaAirVOpTag(a), alSym("var")) && alEqual(alGet(uses, nth(1, a)), 1)) {
+		site := xaAirOptLicmSite(nth(1, a), xaAirFnValtbl(fn), xaAirFnBlocks(fn))
+		ins := nth(1, site)
+		if (alTruthy(ins) && alEqual(alStr(xaAirInstOp(ins)), "l.fmul")) {
+			return xaAirInstArgs(ins)
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Replace only add or subtract of a single-use product. FMSUB is c - a*b, never a*b - c.
+func xaAirH2lContractInst(ins any, uses any, fn any) any {
+	op := alStr(xaAirInstOp(ins))
+	if (alEqual(op, "l.fadd") || alEqual(op, "l.fsub")) {
+		as := xaAirInstArgs(ins)
+		a := alHead(as)
+		b := nth(1, as)
+		left := func() any { if alEqual(op, "l.fadd") { return xaAirH2lContractMul(a, uses, fn) }; return nil }()
+		right := func() any { if alTruthy(left) { return nil }; return xaAirH2lContractMul(b, uses, fn) }()
+		mp := func() any { if alTruthy(left) { return left }; return right }()
+		if alTruthy(mp) {
+			return xaAirMkInst(
+				xaAirInstDsts(ins),
+				func() any { if alEqual(op, "l.fadd") { return "l.fma" }; return "l.fmsub" }(),
+				[]any{nth(0, mp), nth(1, mp), func() any { if alTruthy(left) { return b }; return a }()},
+				xaAirInstFacts(ins),
+				xaAirInstSrc(ins),
+				xaAirInstAttrs(ins),
+			)
+		} else {
+			return ins
+		}
+	} else {
+		return ins
+	}
+}
+
+// Rewrite arithmetic sites in one block using the original SSA graph and use counts.
+func xaAirH2lContractInsts(is any, i int64, n int64, uses any, fn any, acc any) any {
+	if (i == n) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		return xaAirH2lContractInsts(
+			is,
+			alWrap((i + 1)),
+			n,
+			uses,
+			fn,
+			alCons(xaAirH2lContractInst(alVecRef(is, i), uses, fn), acc),
+		)
+	}
+}
+
+// Keep CFG and block parameters unchanged while contracting arithmetic sites.
+func xaAirH2lContractBlks(bs any, i int64, n int64, uses any, fn any, acc any) any {
+	if (i == n) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		b := alVecRef(bs, i)
+		is := xaAirBlkInsts(b)
+		return xaAirH2lContractBlks(
+			bs,
+			alWrap((i + 1)),
+			n,
+			uses,
+			fn,
+			alCons(xaAirMkBlk(
+				i,
+				xaAirBlkName(b),
+				xaAirBlkParams(b),
+				xaAirH2lContractInsts(is, 0, alLen(is), uses, fn, nil),
+				xaAirBlkTerm(b),
+				xaAirBlkAttrs(b),
+			), acc),
+		)
+	}
+}
+
+// Contract before AIR-L optimization, so the scalar remainder and optimized vector lanes agree.
+func xaAirH2lContractFn(fn any) any {
+	if alTruthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "fp-contract-fast")) {
+		bs := xaAirFnBlocks(fn)
+		n := alLen(bs)
+		uses := xaAirOptCountUsesBlks(bs, 0, n, map[any]any{})
+		return xaAirOptRebuildFnBi(fn, xaAirH2lContractBlks(bs, 0, n, uses, fn, nil), xaAirFnBlkidx(fn))
+	} else {
+		return fn
+	}
+}
+
+// A typed FMA call can inline without changing runtime coercions or type errors.
+func xaAirH2lFmaInlineP(cname any, args any, orig any, kmap any) any {
+	return alAnd(
+		(alEqual(cname, "rt_b_f64_fma") || alEqual(cname, "rt_b_f32_fma")),
+		func() any {
+			return alAnd(
+				(xaListLen(args) == 4),
+				func() any {
+					return xaAirH2lFmaKnownP(alTail(args), alTail(orig), kmap)
+				},
+			)
+		},
+	)
+}
+
+// Check both the original and substituted names for the f64 proofs used by the raw FMA path.
+func xaAirH2lFmaKnownP(args any, orig any, kmap any) any {
+	return alOr(
+		(args == nil),
+		func() any {
+			return alAnd(
+				alOr(
+					xaAirH2lOpIsKindP(alHead(orig), kmap, "f64"),
+					func() any {
+						return xaAirH2lOpIsKindP(alHead(args), kmap, "f64")
+					},
+				),
+				func() any {
+					return xaAirH2lFmaKnownP(alTail(args), alTail(orig), kmap)
+				},
+			)
+		},
+	)
+}
+
+// Let each proven float input reach an inline FMA unboxed where its raw definition dominates.
+func xaAirH2lMarkFmaArgs(args any, orig any, b any, defBlk any, kmap any, pbox any, mustBox any) any {
+	if (args == nil) {
+		return mustBox
+	} else {
+		return xaAirH2lMarkFmaArgs(
+			alTail(args),
+			alTail(orig),
+			b,
+			defBlk,
+			kmap,
+			pbox,
+			xaAirH2lMarkF64Arg(alHead(args), alHead(orig), b, nil, nil, nil, defBlk, kmap, pbox, mustBox),
+		)
+	}
+}
+
 // Map f64 comparison runtime builtin names (`rt_b_f64_{lt,gt,eq}`) to ordered `l.fcmp` predicates
 // (`olt`/`ogt`/`oeq`).
 func xaAirH2lF64CmpPred(rtn any) any {
@@ -4439,11 +4578,110 @@ func xaAirH2lLowerRtSkipWs(origArgs any, args any, valtbl any, blocks any, st0 a
 	return xaAirH2lEmitSkipWs(a0, a1, ks, kf, dst, st0)
 }
 
+// Unbox an explicit FP operation's operand, retaining the checked runtime conversion for unknown numeric values.
+// local
+func xaAirH2lFpxArg(op any, single any, orig any, kmap any, st any) any {
+	known := alOr(
+		xaAirH2lOpIsKindP(op, kmap, "f64"),
+		func() any {
+			return alOr(
+				xaAirH2lOpIsKindP(orig, kmap, "f64"),
+				func() any {
+					return (!(xaAirH2lLookupUnboxedF64(op, st) == nil))
+				},
+			)
+		},
+	)
+	raw := func() any { if alTruthy(known) { return xaAirH2lUnboxF64Chk(op, true, nil, xaAirH2lStSrc(st), st) }; return xaAirH2lEmitFresh("f64", "call.rt", []any{[]any{alSym("imm-sym"), "rt_f64_unbox"}, op}, st) }()
+	if alTruthy(single) {
+		return xaAirH2lEmitFresh("f32", "l.cvt.f32.f64", []any{[]any{alSym("var"), alHead(raw)}}, alTail(raw))
+	} else {
+		return raw
+	}
+}
+
+// Emit one explicitly fused operation; binary32 rounds operands first and widens only the result for boxing.
+// local
+func xaAirH2lFpxFma(single any, args any, orig any, kmap any, dst any, facts any, attrs any, st any) any {
+	a := xaAirH2lFpxArg(nth(1, args), single, nth(1, orig), kmap, st)
+	b := xaAirH2lFpxArg(nth(2, args), single, nth(2, orig), kmap, alTail(a))
+	c := xaAirH2lFpxArg(nth(3, args), single, nth(3, orig), kmap, alTail(b))
+	f := xaAirH2lEmitFresh(
+		func() any { if alTruthy(single) { return "f32" }; return "f64" }(),
+		"l.fma",
+		[]any{
+			[]any{alSym("var"), alHead(a)},
+			[]any{alSym("var"), alHead(b)},
+			[]any{alSym("var"), alHead(c)},
+		},
+		alTail(c),
+	)
+	r := func() any { if alTruthy(single) { return xaAirH2lEmitFresh("f64", "l.cvt.f64.f32", []any{[]any{alSym("var"), alHead(f)}}, alTail(f)) }; return f }()
+	return alTail(xaAirH2lBoxF64To(alHead(r), dst, facts, attrs, alTail(r)))
+}
+
+// Convert a checked integer's low 16 bits and box the widened result without intervening arithmetic.
+// local
+func xaAirH2lFpxWiden(op any, known any, dst any, facts any, attrs any, st any) any {
+	w := func() any { if alTruthy(known) { return xaAirH2lEmitFresh("i64", "l.val.bits", []any{op}, st) }; return xaAirH2lEmitFresh("i64", "call.rt", []any{[]any{alSym("imm-sym"), "rt_val_to_i64"}, op}, st) }()
+	i := func() any {
+		if alTruthy(known) {
+			return xaAirH2lEmitFresh(
+				"i64",
+				"l.sar",
+				[]any{[]any{alSym("var"), alHead(w)}, []any{alSym("imm-i"), 3}},
+				alTail(w),
+			)
+		} else {
+			return w
+		}
+	}()
+	f := xaAirH2lEmitFresh("f32", "l.f16.widen", []any{[]any{alSym("var"), alHead(i)}}, alTail(i))
+	r := xaAirH2lEmitFresh("f64", "l.cvt.f64.f32", []any{[]any{alSym("var"), alHead(f)}}, alTail(f))
+	return alTail(xaAirH2lBoxF64To(alHead(r), dst, facts, attrs, alTail(r)))
+}
+
+// The narrowed unsigned 16-bit pattern always fits in a fixnum, so no integer allocation is needed.
+// local
+func xaAirH2lFpxNarrow(op any, orig any, kmap any, dst any, st any) any {
+	f := xaAirH2lFpxArg(op, true, orig, kmap, st)
+	h := xaAirH2lEmitFresh("i64", "l.f16.narrow", []any{[]any{alSym("var"), alHead(f)}}, alTail(f))
+	w := xaAirH2lEmitFresh(
+		"i64",
+		"l.shl",
+		[]any{[]any{alSym("var"), alHead(h)}, []any{alSym("imm-i"), 3}},
+		alTail(h),
+	)
+	return xaAirH2lEmitDst(
+		dst,
+		"val",
+		"l.fix.word",
+		[]any{[]any{alSym("var"), alHead(w)}},
+		[]any{[]any{"tag0", true}},
+		alTail(w),
+	)
+}
+
 // Specialize numeric runtime calls when operand facts justify a fast path.
 // Otherwise preserve the original call with its rewritten operands.
 // local
 func xaAirH2lLowerRtNumber(ins any, dsts any, origArgs any, args any, facts any, src any, attrs any, valtbl any, blocks any, st0 any, kmap any, dst any, ak1 any, cname any, blop any, cpred any) any {
-	if (alTruthy(xaAirH2lF2iP(cname, args, valtbl, dst)) &&
+	if (alTruthy(dst) &&
+		(alEqual(cname, "rt_b_f64_fma") || alEqual(cname, "rt_b_f32_fma")) &&
+		(xaListLen(args) == 4)) {
+		return xaAirH2lFpxFma(alEqual(cname, "rt_b_f32_fma"), args, origArgs, kmap, dst, facts, attrs, st0)
+	} else if (alTruthy(dst) && alEqual(cname, "rt_b_f16_bits_to_f32") && (xaListLen(args) == 2)) {
+		return xaAirH2lFpxWiden(
+			nth(1, args),
+			xaAirH2lArgFixP(1, ak1, origArgs, args, kmap, valtbl, blocks),
+			dst,
+			facts,
+			attrs,
+			st0,
+		)
+	} else if (alTruthy(dst) && alEqual(cname, "rt_b_f32_to_f16_bits") && (xaListLen(args) == 2)) {
+		return xaAirH2lFpxNarrow(nth(1, args), nth(1, origArgs), kmap, dst, st0)
+	} else if (alTruthy(xaAirH2lF2iP(cname, args, valtbl, dst)) &&
 		(alEqual(cname, "rt_b_f64_to_int") ||
 			(!(xaAirH2lLookupUnboxedF64(nth(1, args), st0) == nil)) ||
 			alTruthy(xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "f64")))) {
@@ -4769,6 +5007,29 @@ func xaAirH2lLowerRtAccess(ins any, dsts any, origArgs any, args any, facts any,
 		ki := xaAirH2lArgFixP(2, ak2, origArgs, args, kmap, valtbl, blocks)
 		kx := func() any { if alTruthy(xaAirH2lTvecFloatP(ek)) { return xaAirH2lArgKindP(3, nil, origArgs, args, kmap, "f64") }; return xaAirH2lArgFixP(3, nil, origArgs, args, kmap, valtbl, blocks) }()
 		return xaAirH2lEmitPackedSet(ek, args, kv, ki, kx, dst, st0)
+	} else if ((!(dst == nil)) &&
+		(xaWordU8setWidth(cname) > 0) &&
+		(xaListLen(args) == 4) &&
+		alEq(xaAirVOpTag(nth(1, args)), alSym("var")) &&
+		alEqual(xaAirVOpType(nth(1, args), valtbl), "val") &&
+		alEqual(xaAirVOpType(nth(2, args), valtbl), "val") &&
+		alEqual(xaAirVOpType(nth(3, args), valtbl), "val")) {
+		w := xaWordU8setWidth(cname)
+		kv := xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "u8-vec")
+		ck := xaAirH2lConstNonnegIdx(
+			nth(2, args),
+			nil,
+			xaAirH2lConstFixnum(nth(2, args), valtbl, blocks),
+			268435450,
+		)
+		ki := alOr(
+			(!(ck == nil)),
+			func() any {
+				return xaAirH2lArgFixP(2, ak2, origArgs, args, kmap, valtbl, blocks)
+			},
+		)
+		kx := xaAirH2lArgFixP(3, nil, origArgs, args, kmap, valtbl, blocks)
+		return xaAirH2lWordEmitU8set(w, args, kv, ki, kx, ck, dst, st0)
 	} else if (alEqual(cname, "rt_fbip_strbuf_push_byte") &&
 		(!(dst == nil)) &&
 		(xaListLen(args) == 3) &&

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 271 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 276 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2156,6 +2156,19 @@ func xaAirRaBridgeInst(ins any, vmap any, vrepM any, target any) any {
 		alEqual(opstr, "h.fx.div") ||
 		alEqual(opstr, "h.fx.mod"))
 	sysP := alEqual(opstr, "l.sys")
+	isaP := alEqual(opstr, "l.isa")
+	isaKind := func() any {
+		if alTruthy(isaP) {
+			ka := xaAirVGetAttr(xaAirInstAttrs(ins), "isa")
+			if ((!(ka == nil)) && stringp(alTail(ka))) {
+				return alTail(ka)
+			} else {
+				return ""
+			}
+		} else {
+			return ""
+		}
+	}()
 	clobbers := func() any {
 		if alTruthy(extCallP) {
 			return append(xaAirRaTgtAllCaller(target), xaAirRaTgtRoot(target))
@@ -2163,6 +2176,14 @@ func xaAirRaBridgeInst(ins any, vmap any, vrepM any, target any) any {
 			return xaAirRaTgtAllCaller(target)
 		} else if alTruthy(inNursP) {
 			return []any{"r10", "flags"}
+		} else if (alTruthy(x64P) && alTruthy(isaP)) {
+			return []any{"rax", "rcx", "rdx", "flags"}
+		} else if (alTruthy(isaP) && (alEqual(isaKind, "a64-hvc0") || alEqual(isaKind, "a64-smc0"))) {
+			return alCons("flags", xaAirRaTgtAllCaller(target))
+		} else if (alTruthy(isaP) && (alEqual(isaKind, "a64-rndr") || alEqual(isaKind, "a64-rndrrs"))) {
+			return alCons("flags", xaAirRaTgtScratch(target))
+		} else if alTruthy(isaP) {
+			return xaAirRaTgtScratch(target)
 		} else if (alTruthy(x64P) && alTruthy(sysP)) {
 			return []any{"rax", "rcx", "r11"}
 		} else if alTruthy(sysP) {
@@ -2786,22 +2807,21 @@ func xaAirRaBsetDel(bs any, b any) any {
 	}
 }
 
-// Returns the DFS-path successor of loop header `hd` on the explicit stack (frames top first): the block of the
-// frame directly above hd's frame, i.e. the successor of hd whose subtree just closed a back edge to hd.
-func xaAirRaRpoPathChild(frames any, hd any) any {
+// Returns the DFS stack depth (frames at/below `hd`, higher = deeper inner loop) of loop header `hd`, or 0 if absent.
+// Higher depth identifies an inner loop header so inner-loop bodies stay contiguous in RPO layout.
+// local
+func xaAirRaRpoHdDepth(frames any, hd any) any {
 	if (frames == nil) {
-		return nil
+		return 0
 	} else if (alHead(alHead(frames)) == hd) {
-		return hd
-	} else if (pairp(alTail(frames)) && (alHead(alHead(alTail(frames))) == hd)) {
-		return alHead(alHead(frames))
+		return xaListLen(frames)
 	} else {
-		return xaAirRaRpoPathChild(alTail(frames), hd)
+		return xaAirRaRpoHdDepth(alTail(frames), hd)
 	}
 }
 
-// Finds loop headers by an explicit-stack DFS from entry: a successor still on the stack closes a back edge, and the
-// header's successor on the current DFS path is recorded as inside the loop (`heads`: header -> in-loop successors).
+// Finds loop headers and in-loop path edges by an explicit-stack DFS from entry, recording each edge's innermost
+// enclosing header depth in `heads` (`parent -> ((child . depth) ...)`).
 func xaAirRaRpoHeadsLoop(stk any, blks any, nblks any, vis any, onstk any, heads any) any {
 	if (stk == nil) {
 		return heads
@@ -2818,16 +2838,9 @@ func xaAirRaRpoHeadsLoop(stk any, blks any, nblks any, vis any, onstk any, heads
 			if ((s < 0) || (s >= nblks)) {
 				return xaAirRaRpoHeadsLoop(nstk, blks, nblks, vis, onstk, heads)
 			} else if alTruthy(xaAirRaBsetHas(onstk, s)) {
-				child := xaAirRaRpoPathChild(nstk, s)
-				cur := alGet(heads, s)
-				return xaAirRaRpoHeadsLoop(
-					nstk,
-					blks,
-					nblks,
-					vis,
-					onstk,
-					alPut(heads, s, func() any { if (child == nil) { return cur }; return alCons(child, cur) }()),
-				)
+				d := xaAirRaRpoHdDepth(nstk, s)
+				nh := xaAirRaRpoMarkPath(nstk, s, d, heads)
+				return xaAirRaRpoHeadsLoop(nstk, blks, nblks, vis, onstk, nh)
 			} else if alTruthy(xaAirRaBsetHas(vis, s)) {
 				return xaAirRaRpoHeadsLoop(nstk, blks, nblks, vis, onstk, heads)
 			} else {
@@ -2844,40 +2857,44 @@ func xaAirRaRpoHeadsLoop(stk any, blks any, nblks any, vis any, onstk any, heads
 	}
 }
 
-// Membership test of a block id in a small id list.
-func xaAirRaRpoMemP(x any, xs any) any {
-	if (xs == nil) {
-		return nil
-	} else if (alHead(xs) == x) {
-		return true
+// Recorded innermost loop depth for edge `(* -> s)` in alist `al`, or 0 when outside all loops.
+// local
+func xaAirRaRpoEdgeDepth(s any, al any) any {
+	if (al == nil) {
+		return 0
+	} else if (alHead(alHead(al)) == s) {
+		return alTail(alHead(al))
 	} else {
-		return xaAirRaRpoMemP(x, alTail(xs))
+		return xaAirRaRpoEdgeDepth(s, alTail(al))
 	}
 }
 
-// Splits a loop header's successors into those outside the loop and the in-loop ones (recorded DFS path children).
-func xaAirRaRpoLoopSplit(succs any, inl any, outAcc any, inAcc any) any {
+// Splits successors into `(cold-list . hot-list)` preserving original order in each partition.
+// local
+func xaAirRaRpoPartCold(succs any, coldV any, coldAcc any, hotAcc any) any {
 	if (succs == nil) {
-		return xaAppendFast(reverse(outAcc), reverse(inAcc))
+		return alCons(reverse(coldAcc), reverse(hotAcc))
 	} else {
 		s := alHead(succs)
-		if alTruthy(xaAirRaRpoMemP(s, inl)) {
-			return xaAirRaRpoLoopSplit(alTail(succs), inl, outAcc, alCons(s, inAcc))
+		if ((s >= 0) && (s < alLen(coldV)) && alTruthy(alVecRef(coldV, s))) {
+			return xaAirRaRpoPartCold(alTail(succs), coldV, alCons(s, coldAcc), hotAcc)
 		} else {
-			return xaAirRaRpoLoopSplit(alTail(succs), inl, alCons(s, outAcc), inAcc)
+			return xaAirRaRpoPartCold(alTail(succs), coldV, coldAcc, alCons(s, hotAcc))
 		}
 	}
 }
 
-// DFS successor order of block `bid`: cold successors first, then hot ones; at a loop header the successors leaving
-// the loop precede those inside it, so reverse postorder lays the loop body out right after its header (intervals of
-// loop-carried values then cover only the loop, not the code after it).
+// DFS successor order of block `bid`: cold successors first, then hot ones ordered by ascending innermost loop depth
+// so reverse postorder keeps inner loop bodies contiguous right after their header and before exit/outer-loop paths.
 func xaAirRaRpoOrderSuccs(bid any, blks any, coldV any, heads any, nblks any) any {
-	ss := xaAirRaRpoSplitSuccs(alVecRef(alVecRef(blks, bid), 5), coldV, nil, nil)
-	if (pairp(ss) && pairp(alTail(ss)) && alHas(heads, bid)) {
-		return xaAirRaRpoLoopSplit(ss, alGet(heads, bid), nil, nil)
+	part := xaAirRaRpoPartCold(alVecRef(alVecRef(blks, bid), 5), coldV, nil, nil)
+	cold := alHead(part)
+	hot := alTail(part)
+	hot1 := func() any { if (pairp(hot) && pairp(alTail(hot)) && alHas(heads, bid)) { return xaAirRaRpoSortHot(hot, alGet(heads, bid), nil) }; return hot }()
+	if (cold == nil) {
+		return hot1
 	} else {
-		return ss
+		return xaAppendFast(cold, hot1)
 	}
 }
 
@@ -2985,16 +3002,9 @@ func xaAirRaRpoHeadsLoopU(stk any, blks any, nblks any, vis []int64, onstk []int
 			if ((s < 0) || (s >= nblks)) {
 				return xaAirRaRpoHeadsLoopU(nstk, blks, nblks, vis, onstk, heads)
 			} else if (!((alVecRef(onstk, alShr(s, 5)) & alWrap(alShl(1, (s & 31)))) == 0)) {
-				child := xaAirRaRpoPathChild(nstk, s)
-				cur := alGet(heads, s)
-				return xaAirRaRpoHeadsLoopU(
-					nstk,
-					blks,
-					nblks,
-					vis,
-					onstk,
-					alPut(heads, s, func() any { if (child == nil) { return cur }; return alCons(child, cur) }()),
-				)
+				d := xaAirRaRpoHdDepth(nstk, s)
+				nh := xaAirRaRpoMarkPath(nstk, s, d, heads)
+				return xaAirRaRpoHeadsLoopU(nstk, blks, nblks, vis, onstk, nh)
 			} else if (!((alVecRef(vis, alShr(s, 5)) & alWrap(alShl(1, (s & 31)))) == 0)) {
 				return xaAirRaRpoHeadsLoopU(nstk, blks, nblks, vis, onstk, heads)
 			} else {
@@ -3689,14 +3699,25 @@ func xaAirRaXcMark(blocks any, i any, n any, mk any, acc any) any {
 	}
 }
 
-// `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on x86-64 targets that pin `r12`, or
-// `air-fn` itself when there are none, they hold more than two calls, or it has a handler, catch or arena region.
+// True for the targets whose cold-block calls become cold safepoints: x86-64 when `r12` is pinned (the no-heap-regs twin
+// descriptors unpin it) and AArch64, whose no-heap-regs exclusion is per call (xa-be-a64-mir-cold-call).
+func xaAirRaTgtColdCallsP(target any) any {
+	nm := xaAirRaTgtName(target)
+	return alOr(
+		alAnd(alEqual(nm, "x86-64"), func() any { return xaAirRaTgtIsPinnedP(target, "r12") }),
+		func() any {
+			return alEqual(nm, "aarch64")
+		},
+	)
+}
+
+// `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on targets with cold-safepoint calls
+// (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than two calls, or it has a
+// handler, catch or arena region.
 func xaAirRaXcMarkExitCalls(airFn any, target any) any {
 	blocks := xaAirFnBlocks(airFn)
 	n := func() any { if vecp(blocks) { return alLen(blocks) }; return 0 }()
-	if ((n < 2) ||
-		(!(alEqual(xaAirRaTgtName(target), "x86-64"))) ||
-		(!(alTruthy(xaAirRaTgtIsPinnedP(target, "r12"))))) {
+	if ((n < 2) || (!alTruthy(xaAirRaTgtColdCallsP(target)))) {
 		return airFn
 	} else {
 		bi := xaAirRaXcBlocks(
@@ -4866,5 +4887,63 @@ func xaAirRaLoopStats(forms any) any {
 		}
 	}()
 	return xaAirRaLoopStatsForms(fs, xaAirRaTargetX64(), xaAirRaTargetA64(), nil)
+}
+
+// Updates `(child . depth)` in alist `al` to keep the maximum enclosing loop depth for `child`.
+// local
+func xaAirRaRpoAlistMax(al any, child any, depth any, acc any) any {
+	if (al == nil) {
+		return alCons(alCons(child, depth), acc)
+	} else if (alHead(alHead(al)) == child) {
+		nd := func() any { if (depth > alTail(alHead(al))) { return depth }; return alTail(alHead(al)) }()
+		return xaRevPrepend(acc, alCons(alCons(child, nd), alTail(al)))
+	} else {
+		return xaAirRaRpoAlistMax(alTail(al), child, depth, alCons(alHead(al), acc))
+	}
+}
+
+// Marks every `(parent -> child)` DFS-path edge from backedge source down to loop header `hd` with `hd`'s depth.
+// local
+func xaAirRaRpoMarkPath(frames any, hd any, depth any, heads any) any {
+	if ((frames == nil) || (depth <= 0) || (alHead(alHead(frames)) == hd) || (alTail(frames) == nil)) {
+		return heads
+	} else {
+		child := alHead(alHead(frames))
+		parent := alHead(alHead(alTail(frames)))
+		cur := alGet(heads, parent)
+		return xaAirRaRpoMarkPath(
+			alTail(frames),
+			hd,
+			depth,
+			alPut(heads, parent, xaAirRaRpoAlistMax(cur, child, depth, nil)),
+		)
+	}
+}
+
+// Inserts successor `s` (of loop depth `ds`) into `acc` sorted stably by ascending loop depth.
+// local
+func xaAirRaRpoInsDepth(s any, ds any, al any, xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(alCons(s, acc))
+	} else if (ds < xaAirRaRpoEdgeDepth(alHead(xs), al)) {
+		return xaRevPrepend(acc, alCons(s, xs))
+	} else {
+		return xaAirRaRpoInsDepth(s, ds, al, alTail(xs), alCons(alHead(xs), acc))
+	}
+}
+
+// Sorts hot successors stably by ascending innermost loop depth (outer/exit first in DFS -> inner body first in RPO).
+// local
+func xaAirRaRpoSortHot(ss any, al any, acc any) any {
+	if (ss == nil) {
+		return acc
+	} else {
+		s := alHead(ss)
+		return xaAirRaRpoSortHot(
+			alTail(ss),
+			al,
+			xaAirRaRpoInsDepth(s, xaAirRaRpoEdgeDepth(s, al), al, acc, nil),
+		)
+	}
 }
 

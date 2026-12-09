@@ -442,11 +442,12 @@
          (mod0 (if strict-p (xa-scan-pre-mark-gen mod) mod)))
     (xa-scan-pre-metas-loop forms (xa-nt-scan-seed forms mod0) nil 0 strict-p)))
 
-;; Returns `cflags` with slot 8 (`strict-tc`) cleared, preserving slots 0..7 and slots 9..10 (`mt-opts`, `acr-preempt`).
+;; Returns `cflags` with slot 8 (`strict-tc`) cleared, preserving slots 0..7 and slots 9..11 (`mt-opts`, `acr-preempt`, fp-contract key).
 (def xa-cflags-drop-strict (cf)
   (let ((mt (xa-nth-safe 9 cf))
         (acr (xa-nth-safe 10 cf)))
-    (cond
+    (xa-cflags-keep11
+     (cond
       ((not (null acr))
        (list (xa-nth-safe 0 cf) (xa-nth-safe 1 cf) (xa-nth-safe 2 cf) (xa-nth-safe 3 cf)
              (xa-nth-safe 4 cf) (xa-nth-safe 5 cf) (xa-nth-safe 6 cf) (xa-nth-safe 7 cf)
@@ -457,7 +458,8 @@
              nil mt))
       (t
        (list (xa-nth-safe 0 cf) (xa-nth-safe 1 cf) (xa-nth-safe 2 cf) (xa-nth-safe 3 cf)
-             (xa-nth-safe 4 cf) (xa-nth-safe 5 cf) (xa-nth-safe 6 cf) (xa-nth-safe 7 cf))))))
+             (xa-nth-safe 4 cf) (xa-nth-safe 5 cf) (xa-nth-safe 6 cf) (xa-nth-safe 7 cf))))
+     cf)))
 
 ;; Full compiler scan entry point running pure/module/seeded-macro expansion before collecting functions and metadata.
 (def xa-scan-top-loop-if (forms mod ifm)
@@ -814,7 +816,7 @@
       (list ft)
       (xa-cmod-set-typtbl mod))))
 
-;; Records a function's declared `values` return arity in `cflags` slot 5 while preserving slots 6..9 (`no-tc`, `pend`, `strict-tc`, `mt-opts`).
+;; Records a function's declared `values` return arity in `cflags` slot 5 while preserving slots 6..9 (`no-tc`, `pend`, `strict-tc`, `mt-opts`) and slot 11.
 (def xa-scan-record-declared-retcnt (fname hasret rawret mod)
   (let* ((cf (xa-cmod-cflags mod))
          (declared (xa-nth-safe 5 cf))
@@ -838,9 +840,9 @@
                     (t
                      (list (xa-nth-safe 0 cf) (xa-nth-safe 1 cf) (xa-nth-safe 2 cf) (xa-nth-safe 3 cf)
                            nil updated (xa-nth-safe 6 cf))))))
-        (xa-cmod-set-cflags mod ncf)))))
+        (xa-cmod-set-cflags mod (xa-cflags-keep11 ncf cf))))))
 
-;; Records or clears a deferred multi-value `ensures` contract spec in `cflags` slot 7 while preserving slots 8..9 (`strict-tc`, `mt-opts`).
+;; Records or clears a deferred multi-value `ensures` contract spec in `cflags` slot 7 while preserving slots 8..9 (`strict-tc`, `mt-opts`) and slot 11.
 (def xa-scan-record-pending-contract (fname spec mod)
   (let* ((cf (xa-cmod-cflags mod))
          (pend (xa-nth-safe 7 cf))
@@ -850,6 +852,7 @@
       mod
       (let ((updated (xa-sb-put fname spec pend)))
         (xa-cmod-set-cflags mod
+         (xa-cflags-keep11
           (cond
             ((not (null mt))
              (list (xa-nth-safe 0 cf) (xa-nth-safe 1 cf) (xa-nth-safe 2 cf) (xa-nth-safe 3 cf)
@@ -859,7 +862,8 @@
                    (xa-nth-safe 4 cf) (xa-nth-safe 5 cf) (xa-nth-safe 6 cf) updated strict))
             (t
              (list (xa-nth-safe 0 cf) (xa-nth-safe 1 cf) (xa-nth-safe 2 cf) (xa-nth-safe 3 cf)
-                   (xa-nth-safe 4 cf) (xa-nth-safe 5 cf) (xa-nth-safe 6 cf) updated))))))))
+                   (xa-nth-safe 4 cf) (xa-nth-safe 5 cf) (xa-nth-safe 6 cf) updated)))
+          cf))))))
 
 ;; Builds AIR return-arity definition records from scanned module functions for deferred multi-value contract wrapping.
 (def xa-contract-retcnt-defs (names funs declarations acc)
@@ -901,7 +905,7 @@
                (nfrec (list (nth 0 frec) (nth 1 frec) params wbody)))
           (xa-wrap-pending-contracts-loop (cdr names) pend counts declarations state (xa-sb-put fname nfrec funs)))))))
 
-;; Wraps deferred `ensures` contracts once all module functions and return declarations are scanned, clearing slot 7 and preserving slot 8 (`strict-tc`).
+;; Wraps deferred `ensures` contracts once all module functions and return declarations are scanned, clearing slot 7 and preserving slot 8 (`strict-tc`) and slot 11.
 (def xa-scan-finish-pending-contracts (mod)
   (let* ((cf (xa-cmod-cflags mod))
          (pend (xa-nth-safe 7 cf))
@@ -921,11 +925,13 @@
              (v (cdr (cdr (cdr mod))))
              (mod1 (xa-cmod-with-v mod (put v 0 nfuns))))
         (xa-cmod-set-cflags mod1
+         (xa-cflags-keep11
           (if (not (null strict))
             (list (xa-nth-safe 0 cf) (xa-nth-safe 1 cf) (xa-nth-safe 2 cf) (xa-nth-safe 3 cf)
                   (xa-nth-safe 4 cf) declarations (xa-nth-safe 6 cf) nil strict)
             (list (xa-nth-safe 0 cf) (xa-nth-safe 1 cf) (xa-nth-safe 2 cf) (xa-nth-safe 3 cf)
-                  (xa-nth-safe 4 cf) declarations (xa-nth-safe 6 cf))))))))
+                  (xa-nth-safe 4 cf) declarations (xa-nth-safe 6 cf)))
+          cf))))))
 
 ;; Records pre-`-O2` compiler-generated raw-i64 struct accessors and constructors/updaters in `stypes` so
 ;; downstream `-O2` body rewrites on user wrapper functions never drop 61-bit `i64` runtime guards.
@@ -1471,7 +1477,7 @@
            ((equal nm "sys-fd-read-bytes") "io+fs-ro")
            ((equal nm "sys-fd-write-bytes") "io+fs-rw")
            ((or (equal nm "sys-fd-read-ptr") (equal nm "sys-fd-read-exact-ptr") (equal nm "sys-fd-write-ptr")) "io+ffi")
-           ((or (equal nm "sys-stat") (equal nm "sys-readdir") (equal nm "sys-lstat") (equal nm "sys-readlink") (equal nm "sys-getcwd") (equal nm "sys-random-bytes")) "fs-ro")
+           ((or (equal nm "sys-stat") (equal nm "sys-readdir") (equal nm "sys-lstat") (equal nm "sys-readlink") (equal nm "sys-getcwd") (equal nm "sys-random-bytes") (equal nm "secret-slot-random")) "fs-ro")
            ((or (equal nm "sys-mkdir") (equal nm "sys-rename") (equal nm "sys-unlink")) "fs-rw")
            ((equal nm "sys-exec") "exec")
            ((or (equal nm "spawn") (equal nm "self") (equal nm "send")) "actors")
@@ -1980,7 +1986,8 @@
                "fxand" "fxor" "fxxor" "fxshl" "fxshr"
                "string-length" "char-code" "char-code-at" "byte" "length" "len"
                "vec-len" "map-len" "string-find"
-               "bytes-skip-ws" "bytes-scan-atom" "bytes-find-byte" "bytes-crc32c"
+               "bytes-skip-ws" "bytes-scan-atom" "bytes-find-byte" "bytes-crc32c" "bytes-find-html-special"
+               "crc32c-str" "crc32c-u8-vec" "crc32-ieee-str" "crc32-ieee-u8-vec" "adler32-update" "adler32-combine"
                "slice-len" "slice-ref" "f64-vec-len"
                "i64-vec-len" "f32-vec-len" "i64-popcnt" "i64-ctz" "i64-clz"
                "i32-vec-len" "i32-vec-ref" "u8-vec-len" "u8-vec-ref" "u8-vec-sum")))))))))

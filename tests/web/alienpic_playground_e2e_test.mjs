@@ -125,10 +125,17 @@ const requiredFiles = [
   "playground_os_host.mjs", "playground_os_ui.mjs",
   "alien_touch_vm_dev.wasm", "alien_touch_compiler.wasm", "alienpic_backend.wasm", "alien_os.wasm",
   "alienpic_live.ambc", "alienpic_live.aln", "backend_default.aln",
-  "am_web_host.mjs", "am_web_dev_client.mjs", "assets/photo_0.jpg", "assets/photo_23.jpg",
+  "alien_touch_web.mjs", "am_web_dev_client.mjs", "assets/photo_0.jpg", "assets/photo_23.jpg",
 ];
 for (const rel of requiredFiles) {
   assert(fs.existsSync(path.join(DIST, rel)), `missing built file: ${rel}`);
+}
+assert(!fs.existsSync(path.join(DIST, "am_web_host.mjs")), "split am_web_host.mjs must not leak into consolidated playground bundle");
+const splitCoreRe = /am_web_(?:protocol|codec|measure|native|gestures|reconciler|host)\.mjs/;
+for (const name of fs.readdirSync(DIST)) {
+  if (!/\.(html|mjs|js)$/.test(name)) continue;
+  const body = fs.readFileSync(path.join(DIST, name), "utf8");
+  assert(!splitCoreRe.test(body), `shipped file ${name} references deleted split module`);
 }
 const html = fs.readFileSync(path.join(DIST, "index.html"), "utf8");
 assert(html.includes("'wasm-unsafe-eval'"), "Profile B CSP must include 'wasm-unsafe-eval'");
@@ -145,7 +152,7 @@ const { createPlaygroundEngine } = await import(pathToFileURL(path.join(DIST, "p
 const { buildPresets, highlightInto } = await import(pathToFileURL(path.join(DIST, "playground_editor.mjs")).href);
 const { createLiveAlienPicHost, buildMultipartBody, packFeedItemEvent } = await import(pathToFileURL(path.join(DIST, "playground_app.mjs")).href);
 const { hotReload } = await import(pathToFileURL(path.join(DIST, "am_web_dev_client.mjs")).href);
-const { TextMeasurer } = await import(pathToFileURL(path.join(DIST, "am_web_measure.mjs")).href);
+const { TextMeasurer } = await import(pathToFileURL(path.join(DIST, "alien_touch_web.mjs")).href);
 const fakeSeg = { segment: (s) => Array.from(s.matchAll(/\P{M}\p{M}*(?:\u200D\P{M}\p{M}*)*/gu), (m) => ({ segment: m[0] })) };
 
 const vmBytes = fs.readFileSync(path.join(DIST, "alien_touch_vm_dev.wasm"));

@@ -5,7 +5,9 @@
 ;;; (memory faults, shadow-stack overflow, engine stack exhaustion, host exceptions), plus the bool low-byte mask.
 ;;; The r15b-lib fixture checks multi-byte accesses at the end of memory, nested export failures under host imports
 ;;; and deep recursion on the engines' default stacks; r15-reset shrinks the engine stack to force a genuinely
-;;; uncatchable trap and checks the alien_wasm_reset recovery call.
+;;; uncatchable trap and checks the alien_wasm_reset recovery call. The soak fixture checks the linear-memory mmap
+;;; allocator: gc-soak runs 200 navigations of changing live size (results exact, free list coalesced, memory bounded and
+;;; flat) and mm-alloc drives rt_wasm_sys_mmap/munmap directly (merge orders, splits, tail return, zeroing, a random model).
 
 ;; Drive the user CLI with target, optimization level, and any extra flags.
 (def- w3-compile-opts ((src str) (out str) (target str) (opt str) (extra (list str))) -> (list any) !exec
@@ -56,6 +58,8 @@
        "  (print '(a b (c d) \"e\" 1.5)) 0)\n"))
 
 ;; Exercise host import marshaling, two boxed strings across GC, FFI error containment, arena-trap and c-str cleanup unwind.
+;; roots-across-join passes its list through the opaque self-recursive pin, so SROA cannot scalarize the conses joined
+;; across the if and the collection after the join must root them.
 (def- w3-library () -> str
   (cat "(extern-c host-mix \"host_mix\" ((x f64) (y i32) (z i64)) -> i64)\n"
        "(extern-c host-reenter \"host_reenter_cstr\" ((s c-str)) -> i64)\n"
@@ -71,9 +75,10 @@
        "(def nogc-mix ((n i64)) -> i64\n"
        "  (let* ((a (list n (+ n 1) (+ n 2))) (s (nogc-sum a 0)) (b (cons s a)) (c (cons (nogc-sum b 0) b)))\n"
        "    (+ (car c) (nogc-sum (cdr c) 0) (len c))))\n"
+       "(def- pin ((k i64) (x any)) -> any (if (<= k 0) x (pin (- k 1) x)))\n"
        "(def roots-across-join ((choose bool) (n i64)) -> i64\n"
        "  (let* ((left (list n (+ n 1))) (right (list (+ n 2) (+ n 3)))\n"
-       "         (pair (if choose (cons left right) (cons right left))) (more (list pair (car pair))))\n"
+       "         (pair (if choose (cons left right) (cons right left))) (more (pin 1 (list pair (car pair)))))\n"
        "    (+ (* 10 (car (car (car more)))) (car (cdr (car more))))))\n"
        "(def reenter-cstr ((s str)) -> i64 !ffi (host-reenter s))\n"
        "(def trap-big-cstr ((n i64)) -> i64 !ffi\n"
@@ -331,6 +336,220 @@
        "  process.exit(0);\n"
        "}\n"))
 
+;; GC soak fixture: nav keeps a fresh list of live-n short strings alive while churn-n rounds of 64-string garbage run,
+;; so collections promote, copy, free and trim old generations of changing sizes through rt_wasm_sys_mmap/munmap.
+(def- w3-soak-library () -> str
+  (cat "(def- mk ((n i64) (acc any)) -> any (if (<= n 0) acc (mk (- n 1) (cons (cat \"node-\" (str n)) acc))))\n"
+       "(def- churn ((k i64) (acc i64)) -> i64 (if (<= k 0) acc (churn (- k 1) (+ acc (len (mk 64 nil))))))\n"
+       "(def nav ((live-n i64) (churn-n i64)) -> i64 (let* ((dom (mk live-n nil)) (c (churn churn-n 0))) (+ (len dom) c)))\n"
+       "(export-c \"nav\" nav ((live-n i64) (churn-n i64)) -> i64)\n"))
+
+;; Wasm32 mmap allocator checks on the soak fixture: gc-soak runs 200 navigations; mm-alloc calls rt_wasm_sys_mmap and
+;; rt_wasm_sys_munmap directly (prev, next and three-way merges, apart blocks, splits, tail return to the break,
+;; zeroing, ignored repeated releases, invalid ranges) and against a randomized interval model.
+(def- w3-mm-js () -> str
+  (cat (w3-mm-soak-js) (w3-mm-pin-js) (w3-mm-diff-js)))
+
+;; Allocator-cell helpers and the gc-soak mode: no spurious out-of-memory, >= 75 major collections, a valid free list
+;; after every navigation, and memory bounded by 208 MiB and flat over the last 100 navigations.
+(def- w3-mm-soak-js () -> str
+  (cat "if (mode === 'mm-alloc' || mode === 'gc-soak') {\n"
+       "  const MiB = 1 << 20, P = 4096;\n"
+       "  // The allocator cells (free-list head, break, newest FFI extent) sit 8192 + 32 bytes before the two fatal-error\n"
+       "  // messages that end the static image.\n"
+       "  const mmCells = buf => {\n"
+       "    const m = Buffer.from(buf);\n"
+       "    const k = Buffer.from('LispError: Memory access out of bounds' + String.fromCharCode(10) + 'LispError: Stack overflow');\n"
+       "    const p = m.indexOf(k); assert(p > 0 && m.indexOf(k, p + 1) < 0, 'allocator cells not found'); return p - 8192 - 32;\n"
+       "  };\n"
+       "  const mmState = (mem, cells) => {\n"
+       "    const d = new DataView(mem.buffer), blocks = []; let c = Number(d.getBigUint64(cells, true));\n"
+       "    for (; c !== 0; c = Number(d.getBigUint64(c, true))) {\n"
+       "      assert(blocks.length < 100000, 'free-list cycle'); blocks.push([c, Number(d.getBigUint64(c + 8, true))]);\n"
+       "    }\n"
+       "    return {brk: Number(d.getBigUint64(cells + 8, true)), blocks, size: mem.buffer.byteLength};\n"
+       "  };\n"
+       "  // Free blocks stay address-ordered, 4 KiB-aligned and separated by live pages; the last ends below the break (a free\n"
+       "  // tail always goes back to the break), which never lies beyond memory.\n"
+       "  const mmCheck = (s, lo, tag) => {\n"
+       "    let prev = lo - 1;\n"
+       "    for (const [a, n] of s.blocks) {\n"
+       "      assert(a % P === 0 && n % P === 0 && n > 0, `${tag}: misaligned free block ${a}+${n}`);\n"
+       "      assert(a > prev, `${tag}: free blocks at ${prev} and ${a} unordered, overlapping or adjacent`); prev = a + n;\n"
+       "    }\n"
+       "    assert(prev < s.brk && s.brk <= s.size && s.brk % P === 0, `${tag}: break ${s.brk}, last free block end ${prev}`);\n"
+       "  };\n"
+       "  if (mode === 'gc-soak') {\n"
+       "    // 200 navigations cycling through 10 live-set sizes (1 to 11 MB of short strings): every result exact (no spurious\n"
+       "    // out-of-memory), at least 75 major collections, the free list valid after each, and linear memory bounded by\n"
+       "    // 208 MiB and flat over the last 100 navigations.\n"
+       "    const sizes = [200, 20, 140, 60, 180, 40, 220, 100, 160, 80];\n"
+       "    let cells = 0, warm = 0;\n"
+       "    for (let i = 0; i < 200; i++) {\n"
+       "      const live = 1000 * sizes[i % 10];\n"
+       "      assert.equal(e.nav(BigInt(live), 2000n), BigInt(live + 128000), `nav ${i}: error at ${e.alien_last_error()}`);\n"
+       "      if (cells === 0) cells = mmCells(e.memory.buffer);\n"
+       "      const s = mmState(e.memory, cells); mmCheck(s, 0, `nav ${i}`);\n"
+       "      assert(s.size <= 208 * MiB, `nav ${i}: memory ${s.size / MiB} MiB`);\n"
+       "      if (i === 99) warm = s.size; else if (i > 99) assert.equal(s.size, warm, `nav ${i}: memory grew after warm-up`);\n"
+       "    }\n"
+       "    const major = Number(dv().getBigInt64(4096 + 152, true));\n"
+       "    assert(major >= 75, `only ${major} major collections`); process.exit(0);\n"
+       "  }\n"))
+
+;; mm-alloc, part 1: export the two routines through the name section and pin every coalescing order, splitting,
+;; tail return, zeroing and invalid-request case against exact free-list and break states.
+(def- w3-mm-pin-js () -> str
+  (cat "  // Export rt_wasm_sys_mmap/munmap (found through the name section) to drive the allocator directly.\n"
+       "  const leb = p => { let r = 0, s = 0, x; do { x = b[p++]; r += (x & 127) * 2 ** s; s += 7; } while (x & 128); return [r, p]; };\n"
+       "  const enc = n => { const o = []; do { let x = n & 127; n = Math.floor(n / 128); if (n) x |= 128; o.push(x); } while (n); return o; };\n"
+       "  const fidx = new Map(); let esec;\n"
+       "  for (let p = 8; p < b.length;) {\n"
+       "    const id = b[p], [sz, body] = leb(p + 1), end = body + sz;\n"
+       "    if (id === 7) esec = {start: p, body, end};\n"
+       "    const [nl, q0] = id === 0 ? leb(body) : [0, end];\n"
+       "    if (id === 0 && b.subarray(q0, q0 + nl).toString() === 'name') for (let q = q0 + nl; q < end;) {\n"
+       "      const [ssz, r] = leb(q + 1);\n"
+       "      if (b[q] === 1) for (let [cnt, t] = leb(r); cnt > 0; cnt--) {\n"
+       "        let i, l; [i, t] = leb(t); [l, t] = leb(t); fidx.set(b.subarray(t, t + l).toString(), i); t += l;\n"
+       "      }\n"
+       "      q = r + ssz;\n"
+       "    }\n"
+       "    p = end;\n"
+       "  }\n"
+       "  const add = [['t_mmap', 'rt_wasm_sys_mmap'], ['t_munmap', 'rt_wasm_sys_munmap']].flatMap(([n, f]) => {\n"
+       "    assert(fidx.has(f), `no ${f} in the name section`); return [...enc(n.length), ...Buffer.from(n), 0, ...enc(fidx.get(f))];\n"
+       "  });\n"
+       "  const [ecnt, eq] = leb(esec.body);\n"
+       "  const body = Buffer.concat([Buffer.from(enc(ecnt + 2)), b.subarray(eq, esec.end), Buffer.from(add)]);\n"
+       "  const x = new WebAssembly.Instance(new WebAssembly.Module(Buffer.concat([b.subarray(0, esec.start),\n"
+       "    Buffer.from([7, ...enc(body.length)]), body, b.subarray(esec.end)])), {}).exports;\n"
+       "  assert.equal(x.alien_lib_init(), 0);\n"
+       "  const cells = mmCells(x.memory.buffer), u8 = () => new Uint8Array(x.memory.buffer);\n"
+       "  const mapb = (n, fd = -1n) => Number(x.t_mmap(0n, BigInt(n), 3n, 34n, fd, 0n));\n"
+       "  const unmap = (a, n) => Number(x.t_munmap(BigInt(a), BigInt(n)));\n"
+       "  const st = () => mmState(x.memory, cells);\n"
+       "  assert.equal(unmap(mapb(4 * MiB), 4 * MiB), 0);\n"
+       "  const base = st(), mmapBase = Number(new DataView(x.memory.buffer).getBigUint64(cells + 16, true)) + 4 * MiB;\n"
+       "  assert.deepEqual(base.blocks, []); assert(base.brk >= mmapBase && base.size >= base.brk + 4 * MiB);\n"
+       "  const want = (blocks, brk, tag, size = base.size) => {\n"
+       "    const s = st(); mmCheck(s, mmapBase, tag);\n"
+       "    assert.deepEqual(s.blocks, blocks, tag); assert.equal(s.brk, brk, tag); assert.equal(s.size, size, tag);\n"
+       "  };\n"
+       "  const empty = (tag, size) => want([], base.brk, tag, size);\n"
+       "  // Adjacent fresh blocks of the given page counts from the empty base state, plus a live guard page above them.\n"
+       "  const fresh = pages => {\n"
+       "    const out = []; let at = base.brk;\n"
+       "    for (const n of [...pages, 1]) { const a = mapb(n * P); assert.equal(a, at, 'bump order'); out.push(a); at += n * P; }\n"
+       "    want([], at, 'fresh'); return out;\n"
+       "  };\n"
+       "  // prev-merge into the free block below, exact reuse, then the freed guard takes everything back to the break.\n"
+       "  let [a, bb, c, g] = fresh([3, 2, 4]);\n"
+       "  assert.equal(unmap(a, 3 * P), 0); want([[a, 3 * P]], g + P, 'free a');\n"
+       "  assert.equal(unmap(bb, 2 * P), 0); want([[a, 5 * P]], g + P, 'prev-merge b');\n"
+       "  assert.equal(unmap(c, 4 * P), 0); want([[a, 9 * P]], g + P, 'prev-merge c');\n"
+       "  assert.equal(mapb(9 * P), a); want([], g + P, 'exact reuse');\n"
+       "  assert.equal(unmap(a, 9 * P), 0); assert.equal(unmap(g, P), 0); empty('guard tail returns everything');\n"
+       "  // next-merge into the free block above.\n"
+       "  [a, bb, c, g] = fresh([3, 2, 4]);\n"
+       "  assert.equal(unmap(c, 4 * P), 0); assert.equal(unmap(bb, 2 * P), 0); want([[bb, 6 * P]], g + P, 'next-merge b');\n"
+       "  assert.equal(unmap(a, 3 * P), 0); want([[a, 9 * P]], g + P, 'next-merge a');\n"
+       "  assert.equal(unmap(g, P), 0); empty('next-merge reset');\n"
+       "  // Non-adjacent blocks stay apart (a 7-page request bumps past them), the middle block merges three ways, and the\n"
+       "  // merged block splits in address order.\n"
+       "  [a, bb, c, g] = fresh([3, 2, 4]);\n"
+       "  assert.equal(unmap(a, 3 * P), 0); assert.equal(unmap(c, 4 * P), 0); want([[a, 3 * P], [c, 4 * P]], g + P, 'apart');\n"
+       "  const far = mapb(7 * P); assert.equal(far, g + P, 'no false merge'); assert.equal(unmap(far, 7 * P), 0);\n"
+       "  want([[a, 3 * P], [c, 4 * P]], g + P, 'bumped tail returns');\n"
+       "  assert.equal(unmap(bb, 2 * P), 0); want([[a, 9 * P]], g + P, 'three-way merge');\n"
+       "  assert.equal(mapb(2 * P), a); want([[a + 2 * P, 7 * P]], g + P, 'split low');\n"
+       "  assert.equal(mapb(3 * P - 100), a + 2 * P); want([[a + 5 * P, 4 * P]], g + P, 'split rounds up');\n"
+       "  assert.equal(mapb(4 * P), a + 5 * P); want([], g + P, 'split exact');\n"
+       "  assert.equal(unmap(a, 9 * P), 0); assert.equal(unmap(g, P), 0); empty('split reset');\n"
+       "  // Tail-top shrink: a freed top block, alone or merged with free blocks below it, lowers the break.\n"
+       "  [a, bb] = fresh([2]);\n"
+       "  assert.equal(unmap(bb, P), 0); want([], bb, 'tail shrink'); assert.equal(unmap(a, 2 * P), 0); empty('tail reset');\n"
+       "  [a, bb, c, g] = fresh([2, 2, 2]);\n"
+       "  assert.equal(unmap(bb, 2 * P), 0); assert.equal(unmap(g, P), 0); want([[bb, 2 * P]], g, 'tail without merge');\n"
+       "  assert.equal(unmap(c, 2 * P), 0); want([], bb, 'merge then shrink');\n"
+       "  assert.equal(unmap(a, 2 * P), 0); empty('shrink reset');\n"
+       "  // Reused pages read as zero on the free-list path and on the bump path over a returned dirty tail.\n"
+       "  [a, bb, g] = fresh([2, 2]);\n"
+       "  u8().fill(171, a, g + P); assert.equal(unmap(bb, 2 * P), 0); assert.equal(mapb(2 * P), bb);\n"
+       "  assert(u8().subarray(bb, bb + 2 * P).every(v => v === 0), 'free-list reuse not zeroed'); u8().fill(171, bb, bb + 2 * P);\n"
+       "  assert.equal(unmap(bb, 2 * P), 0); assert.equal(unmap(g, P), 0); want([], bb, 'dirty tail returned');\n"
+       "  assert.equal(mapb(3 * P), bb); assert(u8().subarray(bb, bb + 3 * P).every(v => v === 0), 'bump over a returned tail not zeroed');\n"
+       "  assert.equal(u8()[a], 171); assert.equal(unmap(a, 5 * P), 0); empty('zero reset');\n"
+       "  // Releases overlapping free pages (repeated or partial) are ignored; invalid requests are -EINVAL; neither changes state.\n"
+       "  [a, bb, c, g] = fresh([2, 2, 2]);\n"
+       "  assert.equal(unmap(bb, 2 * P), 0); assert.equal(unmap(bb, 2 * P), 0); assert.equal(unmap(bb + P, 1), 0);\n"
+       "  want([[bb, 2 * P]], g + P, 'double free');\n"
+       "  assert.equal(unmap(a + P, 2 * P), 0); assert.equal(unmap(a, 6 * P), 0); want([[bb, 2 * P]], g + P, 'overlap ignored');\n"
+       "  assert.equal(unmap(a, 2 * P), 0); assert.equal(unmap(c, 2 * P), 0); want([[a, 6 * P]], g + P, 'merge after ignored');\n"
+       "  const s0 = st();\n"
+       "  for (const [ad, n] of [[0, P], [a + 1, P], [a, 0], [a, -P], [s0.brk, P], [g, 2 * P], [-P, 2 * P], [mmapBase - P, P],\n"
+       "                         [2 ** 32, P], [a, 2 ** 31], [a, 2 ** 62]])\n"
+       "    assert.equal(unmap(ad, n), -22, `invalid munmap ${ad}+${n}`);\n"
+       "  assert.equal(mapb(0), -22); assert.equal(mapb(P, 3n), -19); assert.equal(mapb(2 ** 30 + 1), -12);\n"
+       "  assert.equal(mapb(256 * MiB), -12); assert.deepEqual(st(), s0, 'failed request changed state');\n"
+       "  assert.equal(unmap(g, P), 0); empty('invalid reset');\n"))
+
+;; mm-alloc, part 2: 6,000 random mmap, partial munmap and stray munmap operations checked against an interval model
+;; (results, free list, break, memory size), with marker bytes on live blocks and zero checks on new ones.
+(def- w3-mm-diff-js () -> str
+  (cat "  // Randomized differential against an interval model (first fit, merging free list, break, 64 KiB growth, ceiling),\n"
+       "  // with marker bytes on every live block and zero checks on every new one.\n"
+       "  let seed = 12345, mfree = [], mbrk = base.brk, msize = base.size; const live = [];\n"
+       "  const rnd = n => { seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5; return (seed >>> 0) % n; };\n"
+       "  const pg = n => Math.ceil(n / P) * P;\n"
+       "  const mAlloc = n => {\n"
+       "    if (n <= 0) return -22; if (n > 2 ** 30) return -12;\n"
+       "    const sz = pg(n), i = mfree.findIndex(([, fn]) => fn >= sz);\n"
+       "    if (i >= 0) { const [fa, fn] = mfree[i]; if (fn === sz) mfree.splice(i, 1); else mfree[i] = [fa + sz, fn - sz]; return fa; }\n"
+       "    if (mbrk + sz > msize) {\n"
+       "      const grown = msize + Math.ceil((mbrk + sz - msize) / 65536) * 65536; if (grown > 256 * MiB) return -12; msize = grown;\n"
+       "    }\n"
+       "    mbrk += sz; return mbrk - sz;\n"
+       "  };\n"
+       "  const mFree = (ad, n) => {\n"
+       "    if (n <= 0 || n > 2 ** 30 || ad % P !== 0 || ad < mmapBase || ad > mbrk || ad + pg(n) > mbrk) return -22;\n"
+       "    let lo = ad, hi = ad + pg(n); const keep = [];\n"
+       "    if (mfree.some(([fa, fn]) => fa < hi && lo < fa + fn)) return 0;\n"
+       "    for (const [fa, fn] of mfree) { if (fa + fn === lo) lo = fa; else if (fa === hi) hi = fa + fn; else keep.push([fa, fn]); }\n"
+       "    if (hi === mbrk) mbrk = lo; else keep.push([lo, hi - lo]);\n"
+       "    mfree = keep.sort((p1, p2) => p1[0] - p2[0]); return 0;\n"
+       "  };\n"
+       "  const tagOf = (ad, k) => k + (ad / P) % 250;\n"
+       "  const mark = (ad, n) => { u8()[ad] = tagOf(ad, 1); u8()[ad + n - 1] = tagOf(ad, 2); live.push([ad, n]); };\n"
+       "  for (let i = 0; i < 6000; i++) {\n"
+       "    const r = rnd(100), tot = live.reduce((t, [, n]) => t + n, 0);\n"
+       "    if (r < 45 && tot < 96 * MiB) {\n"
+       "      const n = rnd(10) === 0 ? 1 + rnd(3 * MiB) : (1 + rnd(24)) * P - (rnd(4) === 0 ? rnd(P) : 0);\n"
+       "      const got = mapb(n); assert.equal(got, mAlloc(n), `op ${i}: mmap ${n}`);\n"
+       "      if (got > 0) {\n"
+       "        const m = u8(); assert(m[got] === 0 && m[got + pg(n) - 1] === 0 && m[got + rnd(pg(n))] === 0, `op ${i}: not zeroed`);\n"
+       "        mark(got, pg(n));\n"
+       "      }\n"
+       "    } else if (r < 90 && live.length) {\n"
+       "      const k = rnd(live.length), [la, ln] = live.splice(k, 1)[0], pages = ln / P;\n"
+       "      const s = rnd(4) === 0 ? rnd(pages) : 0, e2 = rnd(4) === 0 ? s + 1 + rnd(pages - s) : pages;\n"
+       "      assert.equal(unmap(la + s * P, (e2 - s) * P), mFree(la + s * P, (e2 - s) * P), `op ${i}: munmap`);\n"
+       "      if (s > 0) mark(la, s * P);\n"
+       "      if (e2 < pages) mark(la + e2 * P, (pages - e2) * P);\n"
+       "    } else {\n"
+       "      const ad = rnd(2) ? base.brk + rnd(mbrk - base.brk + 1) : mmapBase - rnd(2 * MiB), n = rnd(3) ? (1 + rnd(8)) * P : rnd(3 * P);\n"
+       "      if (!live.some(([la, ln]) => ad < la + ln && la < ad + pg(n))) assert.equal(unmap(ad, n), mFree(ad, n), `op ${i}: stray munmap`);\n"
+       "    }\n"
+       "    const s = st(); mmCheck(s, mmapBase, `op ${i}`);\n"
+       "    assert.deepEqual(s.blocks, mfree, `op ${i}: free list`); assert.equal(s.brk, mbrk, `op ${i}: break`); assert.equal(s.size, msize);\n"
+       "    const m = u8();\n"
+       "    for (const [la, ln] of live) assert(m[la] === tagOf(la, 1) && m[la + ln - 1] === tagOf(la, 2), `op ${i}: live block clobbered`);\n"
+       "  }\n"
+       "  for (const [la, ln] of live) assert.equal(unmap(la, ln), 0);\n"
+       "  empty('differential drains to the base state', msize);\n"
+       "  process.exit(0);\n"
+       "}\n"))
+
 ;; Embed the host-side assertions as JavaScript to exercise both engines with the same fixtures.
 (def- w3-js () -> str
   (cat "import fs from 'node:fs';\n"
@@ -424,6 +643,7 @@
        "  assert.equal(e.get_value(),0n); assert.equal(e.alien_lib_init(),-1);\n"
        "  assert.equal(e.get_value(),0n); assert.equal(e.alien_wasm_alloc(16),0); process.exit(0);\n"
        "}\n"
+       (w3-mm-js)
        (w3-r15-js)
        (w3-r15b-js)
        "if (mode.includes('stress') || lib) e.alien_wasm_gc_stress(1);\n"
@@ -539,6 +759,10 @@
          (w3-run-case engine js "allocator-lib" (cat dir "/web-lib.wasm") nil)
          (w3-run-case engine js "growth-lib" (cat dir "/web-lib.wasm") nil)
          (w3-run-case engine js "wasi-lib" (cat dir "/wasi-lib.wasm") nil)
+         (w3-run-case engine js "gc-soak" (cat dir "/soak-O1.wasm") nil)
+         (w3-run-case engine js "gc-soak" (cat dir "/soak-O2.wasm") nil)
+         (w3-run-case engine js "mm-alloc" (cat dir "/soak-O1.wasm") nil)
+         (w3-run-case engine js "mm-alloc" (cat dir "/soak-O2.wasm") nil)
          (w3-run-case engine js "wasi-io" (cat dir "/wasi-io.wasm") "wasi-in\nt\n")
          (w3-run-case engine js "wasi-clock-error" (cat dir "/wasi-io.wasm") "wasi-in\n")
          (w3-run-case engine js "init-fail" (cat dir "/init-fail.wasm") nil)
@@ -580,6 +804,7 @@
          (pfx-src (cat dir "/wasm-lib-prefix.aln"))
          (r15-src (cat dir "/wasm-r15.aln"))
          (r15b-src (cat dir "/wasm-r15b.aln"))
+         (soak-src (cat dir "/wasm-soak.aln"))
          (pfx-hdr (cat dir "/wasm-lib-prefix.h"))
          (dup (cat dir "/wasm-duplicate.aln"))
          (unsupported-fs (cat dir "/wasm-unsupported-fs.aln"))
@@ -593,6 +818,7 @@
     (write-file ffi (w3-library))
     (write-file r15-src (w3-r15-library))
     (write-file r15b-src (w3-r15b-library))
+    (write-file soak-src (w3-soak-library))
     (write-file wasi-io "(def xa-cli-main () !io (print (read-line)) (print (> (sys-time-ns) 0)) 23)")
     (write-file bad-init "(def value () -> i64 42) (export-c \"get_value\" value () -> i64) (error \"init-failed\")")
     (write-file standalone-exp "(def add1 ((x i64)) -> i64 (+ x 1)) (export-c \"add1\" add1 ((x i64)) -> i64) (def xa-cli-main () !io (print (add1 41)) 0)")
@@ -622,6 +848,8 @@
       (w3-ok "r15 library O2" (w3-compile r15-src (cat dir "/r15-O2.wasm") web "-O2" t))
       (w3-ok "r15b library O1" (w3-compile r15b-src (cat dir "/r15b-O1.wasm") web "-O1" t))
       (w3-ok "r15b library O2" (w3-compile r15b-src (cat dir "/r15b-O2.wasm") web "-O2" t))
+      (w3-ok "soak library O1" (w3-compile soak-src (cat dir "/soak-O1.wasm") web "-O1" t))
+      (w3-ok "soak library O2" (w3-compile soak-src (cat dir "/soak-O2.wasm") web "-O2" t))
       (w3-ok "wasi I/O fixture" (w3-compile wasi-io (cat dir "/wasi-io.wasm") wasi "-O1" nil))
       (w3-ok "failed-init fixture" (w3-compile bad-init (cat dir "/init-fail.wasm") web "-O1" t))
       (w3-ok "standalone export-c fixture" (w3-compile standalone-exp (cat dir "/standalone-exp.wasm") web "-O1" nil))
@@ -651,5 +879,5 @@
              (checks (+ 1 pfx-hdr-ok dup-ok cap-ok fs-ok write-ok try-web-ok try-wasi-ok
                         (w3-run-engine "node" js dir want) (w3-run-engine "bun" js dir want))))
         (if own-dir (sys-exec (list "rm" "-rf" dir) "") nil)
-        (print (cat "wasm32 e2e: PASS=" (str checks) " FAIL=0 SKIP=" (str (- 48 checks)))))
+        (print (cat "wasm32 e2e: PASS=" (str checks) " FAIL=0 SKIP=" (str (- 56 checks)))))
       0)))

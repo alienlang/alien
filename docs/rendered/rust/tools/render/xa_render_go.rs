@@ -313,8 +313,13 @@ pub fn xar_go_helper_names() -> XarStrlist {
         "alBigInt",
         "alNaN",
         "alInf",
+        "alNegZero",
         "alCatchReturn",
         "alReturnVal",
+        "alF64Fma",
+        "alF32Fma",
+        "alF16Widen",
+        "alF16Narrow",
         "alFuture",
         "alForce",
         "alRecv",
@@ -334,6 +339,7 @@ pub fn xar_go_internal_names() -> XarStrset {
                 "AlSym",
                 "AlPid",
                 "AlPair",
+                "alMath",
                 "any",
                 "bool",
                 "byte",
@@ -1478,7 +1484,7 @@ pub fn xar_go_render_builtin_expr(expr: Val, env: Val, stbl: Val) -> Val {
     let args = tail(expr);
     let hn = hd.to_string();
     let n = xar_proper_list_len(args);
-    xar_cge_m_cond(hn, n, xar_go_m_call(args, env, stbl), (hn == "__xar_t15_call")(xar_t15_go_render_call(args, env, stbl)), (hn == "__xar_t15_generic")(xar_t15_go_render_generic(args, env, stbl)), (hn == "__xar_t18b_dyn_pack")(xar_t18b_go_dyn_pack(args, env, stbl)), (hn == "__xar_t18b_dyn_call")(xar_t18b_go_dyn_call(args, env, stbl)), (hn == "__xar_t21_vecop")(xar_t21_render_go(args, env, stbl)), ((!al_truthy(&(xar_go_special_head_p(hn)))) && (!xar_env_rmap(env).get(hn).is_none()))(xar_go_render_user_call(hn, args, env, stbl)), (hn == "quote")((if pairp(args) { xar_go_render_quote(head(args)) } else { "nil" })), (hn == "quasiquote")(
+    xar_cge_m_cond(hn, n, xar_go_m_call(args, env, stbl), (hn == "__xar_t15_call")(xar_t15_go_render_call(args, env, stbl)), (hn == "__xar_t15_generic")(xar_t15_go_render_generic(args, env, stbl)), (hn == "__xar_t18b_dyn_pack")(xar_t18b_go_dyn_pack(args, env, stbl)), (hn == "__xar_t18b_dyn_call")(xar_t18b_go_dyn_call(args, env, stbl)), (hn == "__xar_t21_vecop")(xar_t21_render_go(args, env, stbl)), ((!al_truthy(&(xar_go_special_head_p(hn)))) && (!xar_env_rmap(env).get(hn).is_none()))(xar_go_render_user_call(hn, args, env, stbl)), xar_fpx_builtin_p(hn)(xar_go_m_call(concat(xar_fpx_helper(hn, n, "go"), "("), ")", args, env, stbl)), (hn == "quote")((if pairp(args) { xar_go_render_quote(head(args)) } else { "nil" })), (hn == "quasiquote")(
         if pairp(args) {
             concat("alQuasiquote(", xar_go_render_qq(head(args), env, stbl, 1), ")")
         } else {
@@ -2565,6 +2571,8 @@ pub fn al_toplevel() {
                 xar_l_pick("alInf(1)", "al_inf(1.0)")
             } else if (t0 == "-inf") {
                 xar_l_pick("alInf(-1)", "al_inf(-1.0)")
+            } else if (t0 == "-0.0") {
+                xar_l_pick("alNegZero()", t0)
             } else {
                 t0
             }

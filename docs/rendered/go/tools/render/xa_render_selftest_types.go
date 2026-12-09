@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 97 fns, 0 structs | 33 effectful]
-// effects: sys-exec=12, spawn=1
+// [Alien pure view (go) | 99 fns, 0 structs | 34 effectful]
+// effects: sys-exec=9, spawn=1
 package alien
 
 // Alien semantics helpers used below
@@ -690,16 +690,16 @@ func xarStT9bTypesAllLangs(td any) any {
 						),
 						func() any {
 							nodeb := xarWhichCached("node", td)
-							jr := func() any {
-								if alEqual(nodeb, "") {
-									xarSkip("node", "t9b-types node", alCat(td, "/x"))
-									return []any{0, "15", ""}
-								} else {
-									return sysExec([]any{nodeb, "-"}, alCat(js, "\n", xarStT9bJsTail()))
-								}
-							}()
+							jsRun := xarExecExpectOk(
+								"node",
+								nodeb,
+								[]any{nodeb, "-"},
+								alCat(js, "\n", xarStT9bJsTail()),
+								"15",
+								"t9b-types node",
+								alCat(td, "/x"),
+							)
 							pyRun := xarStRunPy(td, "t9b-types python", py, xarStT9bPyTail(), "15")
-							jsRun := ((alHead(jr) == 0) && alEqual(xarTrim(alHead(alTail(jr))), "15"))
 							pyChk := xarStT9bPyOk(py)
 							jsChk := xarStT9bJsOk(js)
 							tsChk := xarStT9bTsOk(ts)
@@ -800,7 +800,7 @@ func xarStT9bTypesAllLangs(td any) any {
 											"rs"(rsOk, rsErr),
 											"erl"(erlOk, erlErr),
 											"cpp"(cppOk, cppErr),
-										), " py-run=", xarStMTf(pyRun), " js-run=", func() any { if alTruthy(jsRun) { return "t" }; return alCat("nil(", alHead(alTail(jr)), "|", nth(2, jr), ")") }(), xarStMFlags(
+										), " py-run=", xarStMTf(pyRun), " js-run=", xarStMTf(jsRun), xarStMFlags(
 											"py"(pyChk),
 											"js"(jsChk),
 											"ts-c"(tsChk),
@@ -1172,16 +1172,16 @@ func xarStT9cTraitsAllLangs(td any) any {
 					),
 					func() any {
 						nodeb := xarWhichCached("node", td)
-						jr := func() any {
-							if alEqual(nodeb, "") {
-								xarSkip("node", "t9c-traits node", alCat(td, "/x"))
-								return []any{0, "8:1", ""}
-							} else {
-								return sysExec([]any{nodeb, "-"}, alCat(js, "\n", xarStT9cJsTail()))
-							}
-						}()
+						jsRun := xarExecExpectOk(
+							"node",
+							nodeb,
+							[]any{nodeb, "-"},
+							alCat(js, "\n", xarStT9cJsTail()),
+							"8:1",
+							"t9c-traits node",
+							alCat(td, "/x"),
+						)
 						pyRun := xarStRunPy(td, "t9c-traits python", py, xarStT9cPyTail(), "8:1")
-						jsRun := ((alHead(jr) == 0) && alEqual(xarTrim(alHead(alTail(jr))), "8:1"))
 						pyChk := xarStT9cPyOk(py)
 						jsChk := xarStT9cJsOk(js)
 						tsChk := xarStT9cTsOk(ts)
@@ -1513,16 +1513,16 @@ func xarStW10CCheck(td any) any {
 						xarSafeUnlink(fe2)
 						xarSafeUnlink(xarPathJoin(td, "alien_mod.beam"))
 						nodeb := xarWhichCached("node", td)
-						jr := func() any {
-							if alEqual(nodeb, "") {
-								xarSkip("node", "w10-c2 node", alCat(td, "/x"))
-								return []any{0, "1120", ""}
-							} else {
-								return sysExec([]any{nodeb, "-"}, alCat(c2Js, "\nconsole.log(String(main()));\n"))
-							}
-						}()
+						jsRun := xarExecExpectOk(
+							"node",
+							nodeb,
+							[]any{nodeb, "-"},
+							alCat(c2Js, "\nconsole.log(String(main()));\n"),
+							"1120",
+							"w10-c2 node",
+							alCat(td, "/x"),
+						)
 						pyRun := xarStRunPy(td, "w10-c2 python", c2Py, "print(main())\n", "1120")
-						jsRun := ((alHead(jr) == 0) && alEqual(xarTrim(alHead(alTail(jr))), "1120"))
 						c1Txt := alAnd(
 							xarStMChk(
 								c1Go,
@@ -3449,7 +3449,17 @@ func xarStT12SymVecnRefine(td any) any {
 	)
 }
 
+// Create and return a `sub` directory under the case dir so a co-scheduled multi-tool suite never collides with the
+// sibling case's fixture files; `[SKIP]` entries still land in the enclosing `c_<idx>/skips.log`.
+// !caps: !fs
+func xarStSubdir(td any, sub any) any {
+	d := alCat(td, "/", sub)
+	sysMkdir(d)
+	return d
+}
+
 // Dispatch one numbered self-test case (1..52) in an isolated temp directory for `--st-case` worker subprocesses.
+// Cases 50 and 51 also carry the multi-tool t21c and t21b borrow suites so they run in the worker pool.
 // !caps: (!io !fs !exec !try)
 func xarStRunOne(idx any, td any) any {
 	__xar_case_k := idx
@@ -3553,9 +3563,13 @@ func xarStRunOne(idx any, td any) any {
 	case 49:
 		return xarStT12SymVecnRefine(td)
 	case 50:
-		return xarStSwift(td)
+		a := xarStSwift(td)
+		b := xarStT21c(xarStSubdir(td, "t21c"))
+		return alAnd(a, func() any { return b })
 	case 51:
-		return xarStKotlin(td)
+		a := xarStKotlin(td)
+		b := xarStT18cBorrows(xarStSubdir(td, "t18c"))
+		return alAnd(a, func() any { return b })
 	case 52:
 		return xarStT18(td)
 	default:
@@ -3701,8 +3715,20 @@ func xarStCollect(i any, n any, td any, rmap any, allOk any, nskip any) (any, an
 	}
 }
 
-// Orchestrate all 51 built-in `--self-test` cases (55 reported checks), report optional-tool skip counts and elapsed
-// time, clean up the temp dir, and return exit code 0 or 1.
+// Final verdict line: `ALL PASSED` only with zero skips, `PASSED WITH N SKIP(S)` when optional tools were absent,
+// else `FAILED`; skipped checks are never folded into the pass count.
+func xarStVerdict(allOk any, nskip any) any {
+	if (!alTruthy(allOk)) {
+		return "FAILED"
+	} else if (nskip == 0) {
+		return "ALL PASSED"
+	} else {
+		return alCat("PASSED WITH ", alStr(nskip), func() any { if (nskip == 1) { return " SKIP" }; return " SKIPS" }())
+	}
+}
+
+// Orchestrate all 52 `--self-test` pool cases on 6 `--st-case` workers, merge the root and per-case skip logs,
+// print the summary and elapsed time, clean up the temp dir, and return exit code 0 (no failures) or 1.
 // !caps: (!io !fs !exec !actors !try)
 func xarRunSelfTest() any {
 	td := xarMakeTempDir()
@@ -3713,14 +3739,12 @@ func xarRunSelfTest() any {
 	} else {
 		_pf := xarPreflightTd(td)
 		t0 := sysTimeNs()
-		t18cOk := xarStT18cBorrows(td)
-		t21cDir := alCat(td, "/t21c")
-		_mk21 := sysMkdir(t21cDir)
-		t21cOk := xarStT21c(t21cDir)
 		argv0 := alHead(sysArgv())
 		selfExe := func() any { if (stringp(argv0) && (stringFind(argv0, "/", 0) >= 0)) { return argv0 }; return "/proc/self/exe" }()
 		order := []any{
 			52,
+			51,
+			50,
 			15,
 			46,
 			49,
@@ -3770,19 +3794,16 @@ func xarRunSelfTest() any {
 			27,
 			5,
 			11,
-			50,
-			51,
 		}
 		pids := xarStSpawnWorkers(self(), selfExe, td, 6, nil)
 		rem, pend, active := xarStDispatchInit(pids, order, 0, map[any]any{})
 		rmap := xarStPoolLoop(rem, pend, 6, map[any]any{}, active)
-		allOk0, nskip0 := xarStCollect(1, 52, td, rmap, true, 0)
+		allOk, nskip0 := xarStCollect(1, 52, td, rmap, true, 0)
 		ms := xarFormatMs((sysTimeNs() - t0))
-		nskip := alWrap((nskip0 + xarSkipCount(t21cDir)))
-		allOk := alAnd(allOk0, func() any { return alAnd(t18cOk, func() any { return t21cOk }) })
+		nskip := alWrap((nskip0 + xarSkipCount(td)))
 		print(alCat("SUMMARY: ", func() any { if alTruthy(allOk) { return "all checks PASS" }; return "FAIL present" }(), "; SKIP=", alStr(nskip), " optional-tool checks skipped (not counted as PASS)"))
 		xarRmTempDir(td)
-		print(alCat("SELF-TEST ", func() any { if alTruthy(allOk) { return "ALL PASSED" }; return "FAILED" }(), " in ", ms, " ms"))
+		print(alCat("SELF-TEST ", xarStVerdict(allOk, nskip), " in ", ms, " ms"))
 		if alTruthy(allOk) {
 			return 0
 		} else {

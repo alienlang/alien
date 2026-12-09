@@ -994,7 +994,6 @@ def xa_air_opt_l_sr_overflow(insts: list[Any], i: int, n: int, valtbl, blocks, t
 
 # Intra-block AIR-L strength reduction and simplification: constant folding, algebraic identities, tag0/fit61
 # tracking, val.bits/fix.word and sar/shl round-trips, add/sub reassociation, f64 box forwarding, and div/rem lowering.
-# local
 def xa_air_opt_l_sr_insts(insts: list[Any], i: int, n: int, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext, tmp_id, acc, chg):
     if (i >= n):
         return [
@@ -1488,6 +1487,30 @@ def xa_air_opt_l_sr_binop_bits(insts: list[Any], i: int, n: int, valtbl, blocks,
         ntag0 = (map_put(tag0_m, d0, True) if al_truthy(is_t0) else tag0_m)
         ndef = map_put(def_m, d0, [sym("shl"), x_op, k])
         return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, ntag0, ci64_m, cb1_m, not_b1_m, ndef, subst, ext1, tmp_id, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, True), True)
+    elif (not (xa_air_opt_l_match_mul_k(opstr, a0, a1, ca, cb, def_m, tag0_m) is None)):
+        return xa_air_opt_l_sr_mul_k(
+            insts,
+            i,
+            n,
+            valtbl,
+            blocks,
+            tag0_m,
+            ci64_m,
+            cb1_m,
+            not_b1_m,
+            def_m,
+            subst,
+            ext1,
+            tmp_id,
+            acc,
+            chg,
+            d0,
+            dsts,
+            facts,
+            isrc,
+            attrs,
+            xa_air_opt_l_match_mul_k(opstr, a0, a1, ca, cb, def_m, tag0_m)
+        )
     elif (not (xa_air_opt_l_match_bit_reassoc(opstr, a0, a1, ca, cb, def_m, tag0_m) is None)):
         br = xa_air_opt_l_match_bit_reassoc(opstr, a0, a1, ca, cb, def_m, tag0_m)
         bk = head(br)
@@ -2766,30 +2789,33 @@ def xa_air_opt_l_sbpos_rt_pure_p(rtn):
                     (
                         al_equal(rtn, "rt_b_bytes_find_byte_in") or
                         (
-                            al_equal(rtn, "rt_b_bytes_u32_at") or
+                            al_equal(rtn, "rt_b_bytes_find_html_special") or
                             (
-                                al_equal(rtn, "rt_b_string_eq_at") or
+                                al_equal(rtn, "rt_b_bytes_u32_at") or
                                 (
-                                    al_equal(rtn, "rt_b_char_code_at") or
+                                    al_equal(rtn, "rt_b_string_eq_at") or
                                     (
-                                        al_equal(rtn, "rt_add2") or
+                                        al_equal(rtn, "rt_b_char_code_at") or
                                         (
-                                            al_equal(rtn, "rt_sub2") or
+                                            al_equal(rtn, "rt_add2") or
                                             (
-                                                al_equal(rtn, "rt_mul2") or
+                                                al_equal(rtn, "rt_sub2") or
                                                 (
-                                                    al_equal(rtn, "rt_add2_fold") or
+                                                    al_equal(rtn, "rt_mul2") or
                                                     (
-                                                        al_equal(rtn, "rt_sub2_fold") or
+                                                        al_equal(rtn, "rt_add2_fold") or
                                                         (
-                                                            al_equal(rtn, "rt_mul2_fold") or
+                                                            al_equal(rtn, "rt_sub2_fold") or
                                                             (
-                                                                al_equal(rtn, "rt_b_lt") or
+                                                                al_equal(rtn, "rt_mul2_fold") or
                                                                 (
-                                                                    al_equal(rtn, "rt_b_le") or
+                                                                    al_equal(rtn, "rt_b_lt") or
                                                                     (
-                                                                        al_equal(rtn, "rt_b_gt") or
-                                                                        (al_equal(rtn, "rt_b_ge") or (al_equal(rtn, "rt_b_eq") or al_equal(rtn, "rt_f64_unbox")))
+                                                                        al_equal(rtn, "rt_b_le") or
+                                                                        (
+                                                                            al_equal(rtn, "rt_b_gt") or
+                                                                            (al_equal(rtn, "rt_b_ge") or (al_equal(rtn, "rt_b_eq") or al_equal(rtn, "rt_f64_unbox")))
+                                                                        )
                                                                     )
                                                                 )
                                                             )

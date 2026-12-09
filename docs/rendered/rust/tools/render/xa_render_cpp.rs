@@ -177,15 +177,12 @@ pub fn xar_cpp_sanitize_comment_loop(s: Val, i: Val, n: Val, seg: Val, is_block:
         } else if ((cc == 63) && (al_wrap((i + 1)) < n) && (al_at(s, al_wrap((i + 1))) == 63)) {
             xar_cpp_sanitize_comment_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), is_block, cons("? ", xar_cge_flush(s, seg, i, acc)))
         } else if (al_truthy(&(is_block)) &&
-            (cc == 42) &&
             (al_wrap((i + 1)) < n) &&
-            (al_at(s, al_wrap((i + 1))) == 47)) {
-            xar_cpp_sanitize_comment_loop(s, al_wrap((i + 2)), n, al_wrap((i + 2)), is_block, cons("* /", xar_cge_flush(s, seg, i, acc)))
-        } else if (al_truthy(&(is_block)) &&
-            (cc == 47) &&
-            (al_wrap((i + 1)) < n) &&
-            (al_at(s, al_wrap((i + 1))) == 42)) {
-            xar_cpp_sanitize_comment_loop(s, al_wrap((i + 2)), n, al_wrap((i + 2)), is_block, cons("/ *", xar_cge_flush(s, seg, i, acc)))
+            al_truthy(&({
+                let d = al_at(s, al_wrap((i + 1)));
+                (((cc == 42) && (d == 47)) || ((cc == 47) && (d == 42)))
+            }))) {
+            xar_cpp_sanitize_comment_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), is_block, cons(" ", xar_cge_flush(s, seg, al_wrap((i + 1)), acc)))
         } else if ((cc == 226) &&
             (al_wrap((i + 2)) < n) &&
             (al_at(s, al_wrap((i + 1))) == 128) &&
@@ -421,6 +418,10 @@ pub fn xar_cpp_helper_names() -> XarStrlist {
         "al_mod",
         "al_shl",
         "al_shr",
+        "al_f64_fma",
+        "al_f32_fma",
+        "al_f16_widen",
+        "al_f16_narrow",
         "al_fx_add",
         "al_fx_sub",
         "al_fx_mul",
@@ -3626,6 +3627,7 @@ pub fn xar_cpp_render_builtin_expr(expr: Val, env: Val, stbl: Val) -> Val {
         (hn == "__xar_t18b_dyn_call")(xar_t18b_cpp_dyn_call(args, env, stbl)),
         (hn == "__xar_t21_vecop")(xar_t21_render_cpp(args, env, stbl)),
         ((!al_truthy(&(xar_cpp_special_head_p(hn)))) && (!xar_env_rmap(env).get(hn).is_none()))(xar_cpp_render_user_call(hn, args, env, stbl)),
+        xar_fpx_builtin_p(hn)(xar_cpp_m_call(concat(xar_fpx_helper(hn, n, "cpp"), "("), ")", args, env, stbl)),
         (hn == "quote")((if pairp(args) { xar_cpp_render_quote(head(args)) } else { "nullptr" })),
         (hn == "quasiquote")(
             if pairp(args) {

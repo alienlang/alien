@@ -239,12 +239,13 @@
 
 ;; Emit SysV gs: x86-64 C-ABI export trampoline IR by delegating to the unified FFI v2 trampoline.
 (def xa-be-x64-emit-export-c-tramp-lbl-opts (export-decl lib-pfx alien-fn-lbl)
-  (xa-be-x64-emit-export-c-tramp-sysv-v2
+  (xa-be-x64-emit-export-c-tramp-sysv-v2-err
     (xa-ffi-exp-c-sym export-decl)
     (if (stringp alien-fn-lbl) alien-fn-lbl (str (xa-ffi-exp-alien-fn export-decl)))
     (xa-ffi-exp-params export-decl)
     (str (xa-ffi-exp-ret export-decl))
-    nil))
+    nil
+    (xa-ffi-exp-on-error export-decl)))
 
 ;; Emit x86-64 C-ABI export trampoline IR for one export-c declaration targeting resolved AIR label alien-fn-lbl.
 (def xa-be-x64-emit-export-c-tramp-lbl (export-decl lib-pfx alien-fn-lbl)
@@ -961,15 +962,23 @@
     (xa-be-x64-win64-restore-xmms (fx+ k 1)
       (cons (list 81 k 4 (fx+ 32 (fx* (fx- k 6) 16))) acc))))
 
-;; Emit Win64 C-ABI export-c / callback trampoline (saves nonvol GPRs + xmm6..15, preserves LastError, pins r15=tc).
-(def xa-be-x64-emit-export-c-tramp-win64 (c-sym alien-fn params ret-ty)
+;; Emit the C-ABI error return sentinel into rax (plus xmm0=0 for f32/f64); on-err=0 keeps xor eax, eax byte-identical.
+(def xa-be-x64-tramp-err-ret-onto (ret-ty on-err acc)
+  (let* ((fp-ret-p (or (equal ret-ty "f64") (equal ret-ty "f32")))
+         (r0 (if (or (null on-err) (equal on-err 0))
+               (cons (list 163 0 0) acc)
+               (cons (list 4 0 on-err) acc))))
+    (if fp-ret-p (cons (list 168 0 0) r0) r0)))
+
+;; Emit Win64 C-ABI export-c / callback trampoline with explicit `:on-error` sentinel (saves nonvol GPRs + xmm6..15,
+;; preserves LastError, pins r15=tc).
+(def xa-be-x64-emit-export-c-tramp-win64-err (c-sym alien-fn params ret-ty on-err)
   (let* ((nparams (xa-list-len params))
          (m-slots (if (fx> nparams 0) nparams 1))
          (base-off (fx- -16 (fx* m-slots 8)))
          (outer-off (fx- base-off 120))
          (raw-frame (fx+ (fx* m-slots 8) 128))
          (frame-sz (if (fx= (fxand raw-frame 15) 0) raw-frame (fx+ raw-frame 8)))
-         (fp-ret-p (or (equal ret-ty "f64") (equal ret-ty "f32")))
          (tc-offs '(208 63392 320 504 344 352 360 376 384 392 65496 200 216 224 70064))
          (l-fail (cat ".Ltramp_fail_" c-sym))
          (l-catch (cat ".Ltramp_catch_" c-sym))
@@ -1088,8 +1097,7 @@
                 (cons (list 12 11 1))
                 (cons (list 71 70040 11))
                 (cons (list 2 10 5 outer-off))))
-         (a18 (let ((z1 (cons (list 163 0 0) a17)))
-                (if fp-ret-p (cons (list 168 0 0) z1) z1)))
+         (a18 (xa-be-x64-tramp-err-ret-onto ret-ty on-err a17))
          (a19 (xa-be-x64-win64-restore-xmms 6 (cons (list 1 4 10) a18)))
          (a20 (->> a19
                 (cons (list 11 4 264))
@@ -1097,10 +1105,7 @@
                 (cons (list 19 6)) (cons (list 19 7)) (cons (list 19 5)) (cons (list 19 3))
                 (cons (list 21))))
          ;; Init/attach failure path
-         (a21 (->> a20
-                (cons (list 0 l-fail))
-                (cons (list 163 0 0))))
-         (a22 (if fp-ret-p (cons (list 168 0 0) a21) a21))
+         (a22 (xa-be-x64-tramp-err-ret-onto ret-ty on-err (cons (list 0 l-fail) a20)))
          (a23 (xa-be-x64-win64-restore-xmms 6 a22))
          (a24 (->> a23
                 (cons (list 11 4 264))
@@ -1108,6 +1113,10 @@
                 (cons (list 19 6)) (cons (list 19 7)) (cons (list 19 5)) (cons (list 19 3))
                 (cons (list 21)))))
     (reverse a24)))
+
+;; Emit Win64 C-ABI export-c / callback trampoline with default zero error sentinel.
+(def xa-be-x64-emit-export-c-tramp-win64 (c-sym alien-fn params ret-ty)
+  (xa-be-x64-emit-export-c-tramp-win64-err c-sym alien-fn params ret-ty 0))
 
 ;; Emit SysV FFI v2 TC entry setup (fast non-reentrant 4-slot path when gs: and (TC[70040]|TC[70072])==0,
 ;; else full 15-slot save + catch-return barrier) onto reversed IR accumulator acc.
@@ -1320,9 +1329,10 @@
       (cons (list 2 10 5 outer-off))
       (cons (list 0 l-epi-er)))))
 
-;; Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional tc-r15 mode (Android x64),
-;; saving only used C arg regs, inlining fixnum marshaling, and taking the 4-slot non-reentrant fast path on gs:.
-(def xa-be-x64-emit-export-c-tramp-sysv-v2 (c-sym alien-fn params ret-ty tc-r15-p)
+;; Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional tc-r15 mode (Android x64)
+;; and explicit `:on-error` sentinel, saving only used C arg regs, inlining fixnum marshaling, and taking the 4-slot
+;; non-reentrant fast path on gs:.
+(def xa-be-x64-emit-export-c-tramp-sysv-v2-err (c-sym alien-fn params ret-ty tc-r15-p on-err)
   (let* ((nparams (xa-list-len params))
          (arg-cnts (xa-be-x64-count-param-tys params 0 0))
          (ngpr (car arg-cnts))
@@ -1332,7 +1342,6 @@
          (outer-off (fx- base-off 120))
          (raw-frame (fx+ (fx* m-slots 8) 128))
          (frame-sz (if (fx= (fxand raw-frame 15) 0) raw-frame (fx+ raw-frame 8)))
-         (fp-ret-p (or (equal ret-ty "f64") (equal ret-ty "f32")))
          (tc-offs '(208 63392 320 504 344 352 360 376 384 392 65496 200 216 224 70064))
          (l-fail (cat ".Ltramp_fail_" c-sym))
          (l-pr-ok (cat ".Ltramp_prok_" c-sym))
@@ -1401,24 +1410,24 @@
                 (cons (list 21))))
          (a17 (xa-be-x64-tramp-sysv-catch-onto c-sym tc-offs base-off outer-off tc-r15-p a14))
          (a18 (if tc-r15-p a17 (xa-be-x64-tramp-emit-gs-restore l-pr-er l-dn-er a17)))
-         (a19 (let ((z1 (cons (list 163 0 0) a18)))
-                (if fp-ret-p (cons (list 168 0 0) z1) z1)))
+         (a19 (xa-be-x64-tramp-err-ret-onto ret-ty on-err a18))
          (a20 (->> a19
                 (cons (list 1 4 10))
                 (cons (list 11 4 152))
                 (cons (list 19 15)) (cons (list 19 14)) (cons (list 19 13))
                 (cons (list 19 12)) (cons (list 19 5)) (cons (list 19 3))
                 (cons (list 21))))
-         (a21 (->> a20
-                (cons (list 0 l-fail))
-                (cons (list 163 0 0))))
-         (a22 (if fp-ret-p (cons (list 168 0 0) a21) a21))
+         (a22 (xa-be-x64-tramp-err-ret-onto ret-ty on-err (cons (list 0 l-fail) a20)))
          (a23 (->> a22
                 (cons (list 11 4 152))
                 (cons (list 19 15)) (cons (list 19 14)) (cons (list 19 13))
                 (cons (list 19 12)) (cons (list 19 5)) (cons (list 19 3))
                 (cons (list 21)))))
     (reverse a23)))
+
+;; Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with default zero error sentinel.
+(def xa-be-x64-emit-export-c-tramp-sysv-v2 (c-sym alien-fn params ret-ty tc-r15-p)
+  (xa-be-x64-emit-export-c-tramp-sysv-v2-err c-sym alien-fn params ret-ty tc-r15-p 0))
 
 ;; Count GPR and FP parameters in an export-c parameter list, returning (cons ng nf).
 (def xa-be-x64-count-param-tys (params ng nf)
@@ -1435,17 +1444,18 @@
          (alien-fn (if (stringp flbl) flbl (str (xa-ffi-exp-alien-fn export-decl))))
          (params (xa-ffi-exp-params export-decl))
          (ret-ty (str (xa-ffi-exp-ret export-decl)))
+         (on-err (xa-ffi-exp-on-error export-decl))
          (win64-p (and (not (null td)) (xa-tgt-win64-abi-p td)))
          (tc-r15-p (and (not (null td)) (xa-tgt-tc-r15-p td))))
     (cond
       (win64-p
-       (xa-be-x64-emit-export-c-tramp-win64 c-sym alien-fn params ret-ty))
+       (xa-be-x64-emit-export-c-tramp-win64-err c-sym alien-fn params ret-ty on-err))
       (tc-r15-p
-       (xa-be-x64-emit-export-c-tramp-sysv-v2 c-sym alien-fn params ret-ty t))
+       (xa-be-x64-emit-export-c-tramp-sysv-v2-err c-sym alien-fn params ret-ty t on-err))
       ;; Every other x86-64 target (Linux, gs: TC) takes the unified FFI v2 trampoline, which also maintains
       ;; rt_lib_err_active exactly; xa-be-x64-emit-export-c-tramps-td puts the TC-free leaf entry in front of it for
       ;; qualifying --lib exports.
-      (t (xa-be-x64-emit-export-c-tramp-sysv-v2 c-sym alien-fn params ret-ty nil)))))
+      (t (xa-be-x64-emit-export-c-tramp-sysv-v2-err c-sym alien-fn params ret-ty nil on-err)))))
 
 ;; Push a catch-return barrier record {prev, rbp, rsp, rt_bad_ret} above the outer frames' records onto the reversed
 ;; trampoline IR (gs:[208] is saved and restored by the caller on both exits), matching the SysV v1 export-c trampoline:
@@ -1908,3 +1918,271 @@
            (equal (xa-be-x64-st-dss-nhr-kept 0) (list nil nil nil)))
     t
     (error "x64 selftest: no-heap-regs header save slot dropped by dead-slot-store elimination")))
+
+;; Golden SIB vector move encodings `(ins . hex)` (xa-enc-vsib-raw): rbp / r13 bases at disp 0 keep a disp8 0, rsp /
+;; r12 bases and r12 / r13 indexes, REX.R/X/B and VEX ~R/~X/~B, disp8 and disp32, both SSE and both VEX.256 kinds.
+(def- xa-be-x64-st-vsib-golden ()
+  (list (cons '(210 0 0 1 0 0 0) "660f100408") (cons '(210 15 5 1 0 0 0) "66440f107c0d00")
+        (cons '(210 0 13 0 0 0 1) "f3410f6f440500") (cons '(210 8 13 12 -129 3 1) "f3470f6f84e57fffffff")
+        (cons '(211 4 0 7 127 3 0) "660f117cc47f") (cons '(211 12 13 15 128 0 3) "c4017e7fbc2c80000000")
+        (cons '(210 0 0 1 0 0 2) "c4e17d100408")))
+
+;; True when every golden case of `gs` passes the MIR checker and encodes to its bytes at its size-table length.
+(def- xa-be-x64-st-vsib-golden-ok (gs)
+  (cond
+    ((null gs) t)
+    ((let ((chs (xa-enc-inst-raw (car (car gs)) 0 (map) nil)))
+       (and (equal (xa-chunks-to-hex-safe (reverse chs)) (cdr (car gs)))
+            (fx= (xa-inst-size (car (car gs)) 0) (xa-enc-chunks-len chs 0))
+            (null (xa-be-x64-chk-one-inst (car (car gs)) 0 nil))))
+     (xa-be-x64-st-vsib-golden-ok (cdr gs)))
+    (t nil)))
+
+;; Size-table mismatches (from `bad`) over encodings n..16127 of the SIB vector move matrix: bases {rax, rbp, rsp, r8,
+;; r12, r13} x indexes {rax, rcx, rbp, r8, r12, r13} x xmm {0, 7, 8, 15} x scales {1, 8} x displacements {0, 8, 127,
+;; 128, -128, -129, 4096} x kinds 0..3 x load / store.
+(def- xa-be-x64-st-vsib-matrix (n bad)
+  (if (fx>= n 16128)
+    bad
+    (let* ((q1 (fx/ n 6)) (q2 (fx/ q1 6)) (q3 (fx/ q2 4)) (q4 (fx/ q3 2)) (q5 (fx/ q4 7))
+           (b (nth (fxmod n 6) '(0 5 4 8 12 13)))
+           (i (nth (fxmod q1 6) '(0 1 5 8 12 13)))
+           (x (nth (fxmod q2 4) '(0 7 8 15)))
+           (sc (fx* 3 (fxmod q3 2)))
+           (d (nth (fxmod q4 7) '(0 8 127 128 -128 -129 4096)))
+           (k (fxmod q5 4))
+           (ins (if (fx= (fx/ q5 4) 0) (list 210 x b i d sc k) (list 211 b i x d sc k))))
+      (xa-be-x64-st-vsib-matrix (fx+ n 1)
+        (if (fx= (xa-inst-size ins 0) (xa-enc-chunks-len (xa-enc-inst-raw ins 0 (map) nil) 0)) bad (fx+ bad 1))))))
+
+;; Vector address selection (xa-be-x64-v-mem-addr) over vregs b (r13), i (r12), sp (rsp) and a spilled s: `(base idx
+;; disp sc)` with the scratch-r11 load it emits, or nil when the address needs the slow path.
+(def- xa-be-x64-st-vsib-addr (ob oo ext)
+  (let* ((fr (vec 'x64-frame nil nil 0 0 0 0 nil nil (map) -16 -24 -32 -40 48 48 (map) nil (map) nil 0 0 (map) 0 0 (map)))
+         (vm (put (put (put (put (map) "s" 3) "sp" 2) "i" 1) "b" 0))
+         (lm (put (put (put (put (map) 3 (list 'gc-slot 2)) 2 "rsp") 1 "r12") 0 "r13"))
+         (ad (xa-be-x64-v-mem-addr ob oo ext lm vm fr (list nil nil (xa-cmod-new)))))
+    (if (null ad) nil (list (nth 0 ad) (nth 1 ad) (nth 2 ad) (nth 3 ad) (nth 0 (nth 4 ad))))))
+
+;; AIR fixture for the vector offset fold (xa-be-x64-vsib-fold-fn): o and p fold into their vector uses, q keeps a
+;; non-vector use and r is returned, so both stay.
+(def- xa-be-x64-st-vsib-fold-src ()
+  "(air-module vf
+     (func vf ((b val) (x i64) (y i64)) -> (i64)
+       (attrs (effects read write) (caps))
+       (block entry ((b val) (x i64) (y i64))
+         (= (o i64) (l.add x (i 24)))
+         (= (p i64) (l.sub x (i 8)))
+         (= (q i64) (l.add (i 16) y))
+         (= (r i64) (l.add y (i 8)))
+         (= (v (v f64 2)) (v.load (type (v f64 2)) b o))
+         (v.store (type (v f64 2)) b p v)
+         (= (w (v f64 2)) (v.load (type (v f64 2)) b q))
+         (= (z i64) (l.add r q))
+         (ret z))))")
+
+;; Selftest of the SIB vector moves 210 / 211: golden encodings, the size table over the whole encoding matrix, MIR
+;; checker rejections (rsp index, kind, scale), address selection (swap, spill, displacement limits) and the fold.
+(def xa-be-x64-vsib-selftest ()
+  (let* ((pr (xa-air-parse-str (xa-be-x64-st-vsib-fold-src)))
+         (fn0 (if (car pr) (car (xa-air-mod-funcs (cdr pr))) nil))
+         (fn1 (if (null fn0) nil (xa-be-x64-vsib-fold-fn fn0)))
+         (ins1 (if (null fn1) nil (xa-air-blk-insts (vec-ref (xa-air-fn-blocks fn1) 0))))
+         (vt1 (if (null fn1) nil (xa-air-fn-valtbl fn1))))
+    (if (and (xa-be-x64-st-vsib-golden-ok (xa-be-x64-st-vsib-golden))
+             (fx= (xa-be-x64-st-vsib-matrix 0 0) 0)
+             (not (null (xa-be-x64-chk-one-inst '(210 0 8 4 0 0 0) 0 nil)))
+             (not (null (xa-be-x64-chk-one-inst '(211 8 4 0 0 0 1) 0 nil)))
+             (not (null (xa-be-x64-chk-one-inst '(210 0 8 1 0 0 4) 0 nil)))
+             (not (null (xa-be-x64-chk-one-inst '(211 8 1 0 0 4 0) 0 nil)))
+             (equal (xa-be-x64-st-vsib-addr '(var "b") '(var "i") nil) '(13 12 0 0 nil))
+             (equal (xa-be-x64-st-vsib-addr '(var "b") '(var "i") '((imm-i -129))) '(13 12 -129 0 nil))
+             (equal (xa-be-x64-st-vsib-addr '(var "b") '(var "sp") nil) '(4 13 0 0 nil))
+             (equal (xa-be-x64-st-vsib-addr '(var "s") '(var "i") '((imm-i 8))) '(11 12 8 0 ((2 11 5 -32))))
+             (equal (xa-be-x64-st-vsib-addr '(var "b") '(imm-i 4096) nil) '(13 -1 4096 0 nil))
+             (null (xa-be-x64-st-vsib-addr '(var "b") '(imm-i 4294967296) nil))
+             (null (xa-be-x64-st-vsib-addr '(var "b") '(var "i") '((imm-i 2147483648))))
+             (null (xa-be-x64-st-vsib-addr '(var "s") '(var "s") nil))
+             (not (null ins1)) (fx= (vec-len ins1) 6)
+             (equal (cdr (xa-air-inst-args (vec-ref ins1 2))) '((var "b") (var "x") (imm-i 24)))
+             (equal (cdr (xa-air-inst-args (vec-ref ins1 3))) '((var "b") (var "x") (var "v") (imm-i -8)))
+             (equal (cdr (xa-air-inst-args (vec-ref ins1 4))) '((var "b") (var "q")))
+             (null (xa-air-v-val-entry "o" vt1)) (equal (nth 4 (xa-air-v-val-entry "z" vt1)) 5))
+      t
+      (error "x64 selftest: SIB vector move (210 / 211) encoding, selection or offset fold regression"))))
+
+;; AIR fixture of the 256-bit `f64` lowerings the dual-width loop vectorizer emits: loads, broadcasts of a parameter and
+;; of an immediate, `v.sub`, `v.div`, `v.sqrt`, `v.mul`, a store, `v.zeroupper`, and the `avx2-fma` CPU select.
+(def- xa-be-x64-st-avx2-src ()
+  "(air-module avx2_ops (attrs privileged)
+     (func t_v4 ((p ptr) (k f64)) -> (i64)
+       (attrs (effects read write sync) noguard)
+       (block b0 ((p ptr) (k f64))
+         (= (h b1) (l.cpu.has (sym avx2-fma)))
+         (= (a (vec f64 4)) (v.load (type (vec f64 4)) p (i 0)))
+         (= (b (vec f64 4)) (v.load (type (vec f64 4)) p (i 32)))
+         (= (c (vec f64 4)) (v.broadcast (type (vec f64 4)) k))
+         (= (d (vec f64 4)) (v.broadcast (type (vec f64 4)) (f 0.5)))
+         (= (e (vec f64 4)) (v.sub a b))
+         (= (f (vec f64 4)) (v.div e c))
+         (= (g (vec f64 4)) (v.sqrt f))
+         (= (q (vec f64 4)) (v.mul g d))
+         (v.store (type (vec f64 4)) p (i 64) q)
+         (v.zeroupper)
+         (= (r i64) (l.zext (type i64) h))
+         (ret r))))")
+
+;; True when some IR list of `irs` contains opcode `op`.
+(def- xa-be-x64-st-irs-op-p (irs (op i64))
+  (cond
+    ((null irs) nil)
+    ((xa-be-x64-ir-has-op-p (car irs) op) t)
+    (t (xa-be-x64-st-irs-op-p (cdr irs) op))))
+
+;; True when IR list `ir` loads the cached `rt_has_avx2_fma` flag into a GPR (`(16 r "rt_has_avx2_fma")`).
+(def- xa-be-x64-st-avx2-flag-p (ir)
+  (cond
+    ((null ir) nil)
+    ((and (pairp (car ir)) (fx= (car (car ir)) 16) (equal (nth 2 (car ir)) "rt_has_avx2_fma")) t)
+    (t (xa-be-x64-st-avx2-flag-p (cdr ir)))))
+
+;; Golden encodings `(ins . hex)` of the 256-bit `vsubpd` / `vdivpd` (VEX.256 66 0F 5C / 5E) and `vsqrtpd` (51) forms,
+;; low and high registers (VEX ~R / ~X / ~B), each equal to the GNU as encoding of the same instruction.
+(def- xa-be-x64-st-avx2-golden ()
+  (list (cons '(212 0 1 2) "c4e1755cc2") (cons '(212 8 9 10) "c441355cc2") (cons '(213 15 0 15) "c4417d5eff")
+        (cons '(213 3 12 4) "c4e11d5edc") (cons '(214 0 1) "c4e17d51c1") (cons '(214 12 9) "c4417d51e1")
+        (cons '(214 2 15) "c4c17d51d7")))
+
+;; The loop self-test fixtures of xa-air-opt-lv-st-ms-src after the loop pass (dual-width `f64` rewrites), or nil.
+(def- xa-be-x64-st-avx2-loop-mod ()
+  (let ((pr (xa-air-parse-str (cat "(air-module lv_st (attrs privileged)\n" (cat (xa-air-opt-lv-st-ms-src) ")\n")))))
+    (if (car pr) (xa-air-opt-loop-mod (cdr pr)) nil)))
+
+;; Address forms (xa-be-x64-v-mem-form) of `(bg og b-var otag oimm d0)` cases and their expected forms: every form, a
+;; spilled base and offset (the dual-width compile crash), an rsp pair, a non-variable spilled base and displacements
+;; outside the signed 32-bit range.
+(def- xa-be-x64-st-avx2-forms ()
+  (list (cons '(0 -1 t imm-i 8 0) 'imm) (cons '(-1 -1 t imm-i 8 0) 'imm-r11) (cons '(-1 -1 nil imm-i 8 0) nil)
+        (cons '(0 1 t var nil 0) 'sib) (cons '(0 4 t var nil 0) 'sib-swap) (cons '(4 4 t var nil 0) nil)
+        (cons '(-1 1 t var nil 0) 'b11) (cons '(-1 4 t var nil 0) 'b11-swap) (cons '(-1 1 nil var nil 0) nil)
+        (cons '(0 -1 t var nil 0) 'o11) (cons '(-1 -1 t var nil 0) nil) (cons '(0 1 t var nil 2147483648) nil)
+        (cons '(0 -1 t imm-i 2147483648 0) nil) (cons '(0 1 t imm-f nil 0) nil)))
+
+;; True when every case of `cs` (xa-be-x64-st-avx2-forms) gets its expected address form.
+(def- xa-be-x64-st-avx2-forms-ok (cs)
+  (cond
+    ((null cs) t)
+    ((let ((a (car (car cs))))
+       (eq (xa-be-x64-v-mem-form (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a)) (cdr (car cs))))
+     (xa-be-x64-st-avx2-forms-ok (cdr cs)))
+    (t nil)))
+
+;; AIR fixture for the synthetic-allocation checks of xa-be-x64-st-avx2-unlowered: a 256-bit load, `f64` broadcast, add
+;; and store, a 128-bit load and a 256-bit `i64` broadcast.
+(def- xa-be-x64-st-avx2-alloc-src ()
+  "(air-module avx2_alloc (attrs privileged)
+     (func t_al ((p ptr) (q ptr) (o i64) (k f64)) -> ()
+       (attrs (effects read write) noguard)
+       (block b0 ((p ptr) (q ptr) (o i64) (k f64))
+         (= (a (vec f64 4)) (v.load (type (vec f64 4)) p o))
+         (= (b (vec f64 4)) (v.broadcast (type (vec f64 4)) k))
+         (= (c (vec f64 4)) (v.add a b))
+         (v.store (type (vec f64 4)) q o c)
+         (= (h (vec f64 2)) (v.load (type (vec f64 2)) p o))
+         (= (n (vec f64 4)) (v.min a c))
+         (= (m (vec i64 4)) (v.broadcast (type (vec i64 4)) o))
+         (= (g (vec i8 32)) (v.broadcast (type (vec i8 32)) o))
+         (= (e (vec f32 8)) (v.broadcast (type (vec f32 8)) (f 1.5)))
+         (ret))))")
+
+;; Name -> vreg id map giving the names of `ns` the ids i, i + 1, ... in order.
+(def- xa-be-x64-st-avx2-vmap (ns (i i64) m)
+  (if (null ns) m (xa-be-x64-st-avx2-vmap (cdr ns) (fx+ i 1) (put m (car ns) i))))
+
+;; Location map (vreg id -> location) of the fixture's values p q o k a b c h n m g e (ids 0..11) from `locs`, nil
+;; entries left unallocated.
+(def- xa-be-x64-st-avx2-locs (locs (i i64) m)
+  (cond
+    ((null locs) m)
+    ((null (car locs)) (xa-be-x64-st-avx2-locs (cdr locs) (fx+ i 1) m))
+    (t (xa-be-x64-st-avx2-locs (cdr locs) (fx+ i 1) (put m i (car locs))))))
+
+;; Which fixture instructions (indexes 0..8) xa-be-x64-wide-inst-bad-p reports under the locations `locs`, as a list
+;; of booleans.
+(def- xa-be-x64-st-avx2-bad (insts valtbl vmap locs)
+  (xa-be-x64-st-avx2-bad-go insts valtbl vmap (xa-be-x64-st-avx2-locs locs 0 (map)) 8 nil))
+
+;; Reports of fixture instructions 0..k under the location map `lm`, consed onto `acc` in index order.
+(def- xa-be-x64-st-avx2-bad-go (insts valtbl vmap lm (k i64) acc)
+  (if (fx< k 0)
+    acc
+    (xa-be-x64-st-avx2-bad-go insts valtbl vmap lm (fx- k 1) (cons (xa-be-x64-wide-inst-bad-p (vec-ref insts k) valtbl vmap lm) acc))))
+
+;; Synthetic-allocation checks of the AVX2 dual-width fallback test (xa-be-x64-wide-inst-bad-p): with everything in
+;; registers only the 256-bit min (no dual-width arm emits one) and the `f32` splat of a literal are reported; a load
+;; whose base and offset both sit in stack slots is reported while one spilled address operand (loaded into r11) is
+;; not; an `i64` splat lowers from a register or a slot (through r11) but a `u8` splat only from a register; a spilled
+;; 256-bit result or operand and an unallocated stored value are reported; a 128-bit load never is. Returns the
+;; failure list.
+(def- xa-be-x64-st-avx2-unlowered ()
+  (let* ((pr (xa-air-parse-str (xa-be-x64-st-avx2-alloc-src)))
+         (fn (if (car pr) (car (xa-air-mod-funcs (cdr pr))) nil))
+         (insts (if (null fn) nil (xa-air-blk-insts (vec-ref (xa-air-fn-blocks fn) 0))))
+         (vt (if (null fn) nil (xa-air-fn-valtbl fn)))
+         (vm (xa-be-x64-st-avx2-vmap (list "p" "q" "o" "k" "a" "b" "c" "h" "n" "m" "g" "e") 0 (map)))
+         (rs (list "rdi" "rsi" "rdx" "xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5" "xmm6" "xmm7" "xmm8"))
+         (sl0 (list 'raw-slot 0))
+         (sl1 (list 'raw-slot 1))
+         (sl2 (list 'raw-slot 2 'simd)))
+    (if (null insts)
+      (list 'avx2-alloc-parse)
+      (->> nil
+        (cons (if (xa-be-x64-st-avx2-forms-ok (xa-be-x64-st-avx2-forms)) nil (list 'avx2-mem-forms)))
+        (cons (if (equal (xa-be-x64-st-avx2-bad insts vt vm rs) (list nil nil nil nil nil t nil nil t)) nil (list 'avx2-alloc-regs)))
+        (cons (if (equal (xa-be-x64-st-avx2-bad insts vt vm
+                           (list sl0 "rsi" sl1 "xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5" "xmm6" "xmm7" "xmm8"))
+                         (list t nil nil nil nil t nil t t))
+                nil
+                (list 'avx2-alloc-both-spilled)))
+        (cons (if (equal (xa-be-x64-st-avx2-bad insts vt vm
+                           (list sl0 "rsi" "rdx" "xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5" "xmm6" "xmm7" "xmm8"))
+                         (list nil nil nil nil nil t nil nil t))
+                nil
+                (list 'avx2-alloc-base-spilled)))
+        (cons (if (equal (xa-be-x64-st-avx2-bad insts vt vm
+                           (list "rdi" "rsi" "rdx" "xmm0" sl2 "xmm2" nil "xmm4" "xmm5" "xmm6" "xmm7" "xmm8"))
+                         (list t nil t t nil t nil nil t))
+                nil
+                (list 'avx2-alloc-vector-spilled)))))))
+
+;; AVX2 dual-width regression checks (part of xa-be-x64-simd-selftest): golden 212 / 213 / 214 encodings, the checked
+;; 256-bit lowering of every op the vectorizer emits (the `avx2-fma` select as one flag load), the fallback test on
+;; synthetic allocations (xa-be-x64-st-avx2-unlowered), and a vectorized dual-width loop module that keeps its 256-bit
+;; arm under the full allocator and, under the fast allocator (no spill-free proof), compiles with every select sent to
+;; its 128-bit arm. Returns the failure list (nil when all pass).
+(def xa-be-x64-avx2-dual-selftest ()
+  (let* ((pr (xa-air-parse-str (xa-be-x64-st-avx2-src)))
+         (res (if (car pr) (xa-be-x64-compile-mod-full-opts (cdr pr) (map) (xa-cmod-new) nil t t t) (xa-air-err "parse")))
+         (ir (if (xa-air-err-p res) nil (nth 0 (nth 0 (cdr res)))))
+         (lm (xa-be-x64-st-avx2-loop-mod))
+         (full (if (null lm) (xa-air-err "loop") (xa-be-x64-compile-mod-full-opts lm (map) (xa-cmod-new) nil t t t)))
+         (fast (if (null lm) (xa-air-err "loop") (xa-be-x64-compile-mod-full-opts lm (map) (xa-cmod-new) t t t t)))
+         (firs (if (xa-air-err-p full) nil (nth 0 (cdr full))))
+         (sirs (if (xa-air-err-p fast) nil (nth 0 (cdr fast)))))
+    (->> (xa-be-x64-st-avx2-unlowered)
+      (cons (if (xa-be-x64-st-vsib-golden-ok (xa-be-x64-st-avx2-golden)) nil (list 'avx2-golden)))
+      (cons (if (xa-air-err-p res) (list 'avx2-ops (cdr res)) nil))
+      (cons (if (and (xa-be-x64-ir-has-op-p ir 212) (xa-be-x64-ir-has-op-p ir 213) (xa-be-x64-ir-has-op-p ir 214)
+                     (xa-be-x64-ir-has-op-p ir 165) (xa-be-x64-ir-has-op-p ir 109) (xa-be-x64-ir-has-op-p ir 105)
+                     (xa-be-x64-st-avx2-flag-p ir))
+              nil
+              (list 'avx2-lowering ir)))
+      (cons (if (xa-air-err-p full) (list 'avx2-loop-full (cdr full)) nil))
+      (cons (if (xa-air-err-p fast) (list 'avx2-loop-fast (cdr fast)) nil))
+      (cons (if (and (xa-be-x64-st-irs-op-p firs 105) (xa-be-x64-st-irs-op-p firs 108) (xa-be-x64-st-irs-op-p firs 109))
+              nil
+              (list 'avx2-loop-ymm)))
+      (cons (if (or (null sirs) (xa-be-x64-st-irs-op-p sirs 105) (xa-be-x64-st-irs-op-p sirs 108)
+                    (xa-be-x64-st-irs-op-p sirs 109) (xa-be-x64-st-irs-op-p sirs 212))
+              (list 'avx2-loop-fast-strip)
+              nil)))))

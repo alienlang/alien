@@ -3,17 +3,17 @@
 ;;; Audits bench/verify/ml/{ArenaPlanProofs,SpecDecodeProofs,QuantBoundProofs}.lean with the canonical Lean 4.36.0
 ;;; proof gate bench/verify/run_verify.aln, the one `make verify-acr` uses: its static scan (`--scan-lean-file`:
 ;;; escape hatches, guillemet names, `{` in strings, exact comment/char/raw-string lexing, the import, attribute and
-;;; set_option allowlists, no macro) always, and with `lean` its `--verify-acr-file` mode on each module (that scan,
-;;; then `lean -DwarningAsError=true` must exit 0 and print nothing) and on a copy with one `#print axioms` per
-;;; theorem this driver found (every public theorem audited, standard axioms only). Local checks: zero em dashes,
-;;; >= 20 theorems per module and >= 60 in total, every theorem named, an escape-hatch pre-scan, and the driver's
-;;; own `lean` run (zero diagnostics) and `#print axioms` audit. Regression (Neon R32 MED-1/MED-2): bypass files the
-;;; pre-scan passes must fail the gate's static scan, and with `lean` each must also compile silently (exit 0, no
-;;; output), so the rejection is the gate's doing.
+;;; set_option allowlists, no macro) always, and with `lean` its `--verify-acr-file` mode exactly once per module (that
+;;; scan, then `lean -DwarningAsError=true` on a private snapshot with a synthetic `#print axioms` for every public
+;;; theorem, standard axioms only), requiring the gate's audited count to equal this driver's own theorem count.
+;;; Local checks: zero em dashes, >= 20 theorems per module and >= 60 in total, every theorem named and an
+;;; escape-hatch pre-scan. Regression (Neon R32 MED-1/MED-2): bypass files the pre-scan passes must fail the gate's
+;;; static scan, and with `lean` each must also compile silently (exit 0, no output), so the rejection is the gate's
+;;; doing. Every gate and plain `lean` run executes in one `sh/run-parallel` batch (`--jobs N`, default 8).
 ;;; Without `lean` the Lean checks print `[SKIP] ...: lean not found`. The gate runs with this driver's lean (`--lean`,
 ;;; or the one sh/find-lean locates), so a lean outside the gate's own search path is used, never "lean not found".
 ;;; Run from the repo root:
-;;;   build/alien-run tests/ml/m13_lean_ml_proofs_test.aln [--require-lean] [--lean /abs/path/to/lean]
+;;;   build/alien-run tests/ml/m13_lean_ml_proofs_test.aln [--require-lean] [--lean /abs/path/to/lean] [--jobs N]
 
 (import str :as s)
 (import sh :as sh)
@@ -147,15 +147,6 @@
 (def- decl-keyword-count ((code str)) -> i64
   (fx+ (count-word code "theorem" 0 0) (count-word code "lemma" 0 0)))
 
-;; The first `namespace X` name in the module, or "" when absent.
-(def- namespace-of ((lines (list str))) -> str
-  (cond
-    ((null lines) "")
-    ((s/starts-with (car lines) "namespace ")
-     (let ((ws (s/split-ws (car lines))))
-       (if (pairp (cdr ws)) (car (cdr ws)) "")))
-    (t (namespace-of (cdr lines)))))
-
 ;; One `#print axioms NS.name` command per theorem name, in order.
 (def- axioms-cmds ((ns str) (names (list str)) (acc (list str))) -> (list str)
   (if (null names)
@@ -172,32 +163,6 @@
     acc
     (let ((c (count-word code (car words) 0 0)))
       (forbidden-hits code (cdr words) (if (fx> c 0) (cat acc (car words) "=" (str c) " ") acc)))))
-
-;; True iff every listed axiom is one of Lean's three standard axioms.
-(def- std-axioms-p ((items (list str))) -> bool
-  (or (null items)
-      (let ((a (s/trim (car items))))
-        (and (or (equal a "propext") (equal a "Classical.choice") (equal a "Quot.sound"))
-             (std-axioms-p (cdr items))))))
-
-;; True iff an axioms report line names only Lean's standard axioms.
-(def- axiom-line-ok-p ((ln str)) -> bool
-  (cond
-    ((s/contains ln "does not depend on any axioms") t)
-    ((s/contains ln "depends on axioms: [")
-     (let* ((i (fx+ (s/index-of ln "[") 1))
-            (j (s/index-of ln "]"))
-            (items (if (fx> j i) (s/split-str (sub ln i j) ", ") nil)))
-       (and (fx> j i) (std-axioms-p items))))
-    (t nil)))
-
-;; Count report lines and reject any line that is neither a standard-axiom report nor blank.
-(def- audit-axiom-lines ((lines (list str)) (n-ok i64) (n-bad i64)) -> (pair i64 i64)
-  (cond
-    ((null lines) (cons n-ok n-bad))
-    ((s/blank-p (car lines)) (audit-axiom-lines (cdr lines) n-ok n-bad))
-    ((axiom-line-ok-p (car lines)) (audit-axiom-lines (cdr lines) (fx+ n-ok 1) n-bad))
-    (t (audit-axiom-lines (cdr lines) n-ok (fx+ n-bad 1)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Scanner self-test (no `lean` needed)
@@ -346,26 +311,6 @@
                       (fx= n-thm n-kw) (cat (str n-thm) " named vs " (str n-kw) " keywords") t3)))
       (cons t4 n-thm))))
 
-;; Run `lean` on one module (zero diagnostics) and audit `#print axioms` for every theorem.
-(def- lean-audit ((lean str) (path str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
-  (let* ((src (read-file path))
-         (code (strip-lean src))
-         (names (theorem-names code))
-         (ns (namespace-of (s/split-lines code)))
-         (r (sh/exec-timeout (lean-timeout-secs) nil (list lean path) ""))
-         (diag (s/trim (cat (at r 1) (at r 2))))
-         (t1 (check (cat "lean " path " (0 errors, 0 warnings)")
-                    (and (fx= (at r 0) 0) (fx= (len diag) 0))
-                    (cat "rc=" (str (at r 0)) (if (fx> (len diag) 0) (cat " " (s/trunc diag 600 "...")) ""))
-                    tally))
-         (pr (sh/exec-timeout (lean-timeout-secs) nil (list lean "--stdin") (axioms-probe src ns names)))
-         (aud (audit-axiom-lines (s/split-lines (cat (at pr 1) (at pr 2))) 0 0)))
-    (check (cat "#print axioms " path " (standard axioms only, " (str (len names)) " theorems)")
-           (and (fx= (at pr 0) 0) (fx= (car aud) (len names)) (fx= (cdr aud) 0)
-                (fx> (len ns) 0))
-           (cat "ok=" (str (car aud)) " bad=" (str (cdr aud)) " rc=" (str (at pr 0)))
-           t1)))
-
 ;; Static-audit every module, accumulating the tally and total theorem count.
 (def- static-all ((paths (list str)) (tally (pair i64 i64)) (total i64)) -> (pair (pair i64 i64) i64) (!io !fs-ro)
   (if (null paths)
@@ -373,19 +318,23 @@
     (let ((r (static-audit (car paths) tally)))
       (static-all (cdr paths) (car r) (fx+ total (cdr r))))))
 
-;; Lean-check every module.
-(def- lean-all ((lean str) (paths (list str)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
-  (if (null paths)
-    tally
-    (lean-all lean (cdr paths) (lean-audit lean (car paths) tally))))
-
 ;; The proof gate argv for mode flag on path, forwarding this driver's lean binary (when it has one) as `--lean`.
 (def- gate-argv ((flag str) (path str) (lean (? str))) -> (list str)
   (append (list (gate-runner) (gate-script) flag path) (if (null lean) nil (list "--lean" lean))))
 
-;; Run the canonical proof gate in mode flag on path with lean (nil: the gate locates its own): #(rc stdout stderr).
-(def- run-gate ((flag str) (path str) (lean (? str))) -> (tuple i64 str str) (!fs-ro !exec)
-  (sh/exec-timeout (lean-timeout-secs) nil (gate-argv flag path lean) ""))
+;; One sh/run-parallel job spec #(id argv env cwd timeout-secs) under the per-module time limit.
+(def- job ((id str) (argv (list str))) -> any
+  (vec id argv nil nil (lean-timeout-secs)))
+
+;; Index sh/run-parallel results #(id rc stdout stderr ms) by job id.
+(def- index-results ((rs (list any)) (acc (map str any))) -> (map str any)
+  (if (null rs) acc (index-results (cdr rs) (put acc (at (car rs) 0) (car rs)))))
+
+;; The #(rc stdout stderr) of job id, or a failing triple when the job never ran.
+(def- res ((m (map str any)) (id str)) -> (tuple i64 str str)
+  (if (has m id)
+    (let ((r (get m id))) (vec (at r 1) (at r 2) (at r 3)))
+    (vec 127 "" (cat "job " id " did not run"))))
 
 ;; Report detail for a gate run: its exit code and output, truncated.
 (def- gate-detail ((r (tuple i64 str str))) -> str
@@ -396,60 +345,94 @@
 (def- gate-ok-p ((r (tuple i64 str str)) (label str)) -> bool
   (and (fx= (at r 0) 0) (s/contains (at r 1) (cat "[OK] " label ": "))))
 
-;; The gate's static scan (`--scan-lean-file`, no lean needed) on every module.
-(def- gate-scan-all ((lean (? str)) (paths (list str)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+;; True when plain `lean -DwarningAsError=true` compiled silently in run r: exit 0 and no output.
+(def- lean-silent-p ((r (tuple i64 str str))) -> bool
+  (and (fx= (at r 0) 0) (fx= (len (s/trim (cat (at r 1) (at r 2)))) 0)))
+
+;; Path of the plain module copy of fixture stem that plain `lean` compiles (the gate's copy may be a probe).
+(def- plain-path ((tmp str) (stem str)) -> str
+  (sh/path-join tmp (cat "plain_" stem ".lean")))
+
+;; Label of the Neon R32 MED-1 coverage probe: one `#print axioms` per locally scanned theorem.
+(def- cov-label () -> str "r32_med1_hidden_theorem.lean")
+
+;; Write every R32 fixture (the bypass files, the coverage probe and its plain module) into tmp.
+(def- write-fixtures ((tmp str) (cases (list (pair str str)))) -> bool !fs
+  (if (null cases)
+    (let ((src (r32-hidden-theorem-src)))
+      (write-file (plain-path tmp "cov") src)
+      (write-file (sh/path-join tmp (cov-label))
+                  (axioms-probe src "AlienML.Probe" (theorem-names (strip-lean src))))
+      t)
+    (let ((body (probe-module (cdr (car cases)))))
+      (write-file (sh/path-join tmp (cat (car (car cases)) ".lean")) body)
+      (write-fixtures tmp (cdr cases)))))
+
+;; Gate scan jobs for every proof module (no lean needed) plus, with lean, one `--verify-acr-file` job per module:
+;; the gate's static scan, `lean -DwarningAsError=true` on its private snapshot, and a synthetic `#print axioms` for
+;; every public theorem with standard axioms only, so each module is compiled exactly once.
+(def- module-jobs ((lean (? str)) (paths (list str)) (acc (list any))) -> (list any)
+  (if (null paths)
+    acc
+    (let* ((p (car paths))
+           (scan (job (cat "scan:" p) (gate-argv "--scan-lean-file" p lean)))
+           (acc1 (cons scan acc)))
+      (module-jobs lean (cdr paths)
+        (if (null lean) acc1 (cons (job (cat "acr:" p) (gate-argv "--verify-acr-file" p lean)) acc1))))))
+
+;; Gate jobs for every R32 fixture and, with lean, a plain `lean` job on each so a rejection is the gate's doing.
+(def- fixture-jobs ((tmp str) (lean (? str)) (cases (list (pair str str))) (acc (list any))) -> (list any)
+  (if (null cases)
+    (let ((cov (job "r32:cov" (gate-argv "--verify-acr-file" (sh/path-join tmp (cov-label)) lean))))
+      (if (null lean)
+        (cons cov acc)
+        (cons (job "plain:cov" (list lean "-DwarningAsError=true" (plain-path tmp "cov"))) (cons cov acc))))
+    (let* ((stem (car (car cases)))
+           (path (sh/path-join tmp (cat stem ".lean")))
+           (g (job (cat "r32:" stem) (gate-argv "--verify-acr-file" path lean))))
+      (fixture-jobs tmp lean (cdr cases)
+        (if (null lean)
+          (cons g acc)
+          (cons (job (cat "plain:" stem) (list lean "-DwarningAsError=true" path)) (cons g acc)))))))
+
+;; Check the gate's `--scan-lean-file` verdict on every module.
+(def- check-scans ((m (map str any)) (lean (? str)) (paths (list str)) (tally (pair i64 i64))) -> (pair i64 i64) !io
   (if (null paths)
     tally
-    (let ((r (run-gate "--scan-lean-file" (car paths) lean)))
-      (gate-scan-all lean (cdr paths)
+    (let ((r (res m (cat "scan:" (car paths)))))
+      (check-scans m lean (cdr paths)
         (check (cat "proof gate --scan-lean-file " (car paths)) (gate-ok-p r (sh/basename (car paths)))
                (gate-detail r) tally)))))
 
-;; The gate's full check (`--verify-acr-file`) on one module, then on a copy in tmp with one `#print axioms` per
-;; theorem this driver found: the gate requires an audit for every public theorem and Lean output of exactly those
-;; reports with standard axioms only, so a theorem the local token scan missed fails closed instead of going unaudited.
-(def- gate-lean-audit ((tmp str) (lean str) (path str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
-  (let* ((label (sh/basename path))
-         (src (read-file path))
-         (code (strip-lean src))
-         (names (theorem-names code))
-         (ns (namespace-of (s/split-lines code)))
-         (r1 (run-gate "--verify-acr-file" path lean))
-         (t1 (check (cat "proof gate --verify-acr-file " path) (gate-ok-p r1 label) (gate-detail r1) tally))
-         (probe (sh/path-join tmp label))
-         (_w (write-file probe (axioms-probe src ns names)))
-         (r2 (run-gate "--verify-acr-file" probe lean)))
-    (check (cat "proof gate --verify-acr-file " path " + one #print axioms per theorem (" (str (len names)) ")")
-           (and (gate-ok-p r2 label) (fx> (len names) 0) (fx> (len ns) 0)
-                (s/contains (at r2 1) (cat " " (str (len names)) " axiom report(s) verified")))
-           (gate-detail r2) t1)))
-
-;; Gate-check every module with lean.
-(def- gate-lean-all ((tmp str) (lean str) (paths (list str)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+;; Check the gate's `--verify-acr-file` verdict on every module: it must accept the module and audit exactly as many
+;; public theorems as this driver's token scan names, each with its own axiom report, so a theorem either scan
+;; misses fails closed instead of going unaudited.
+(def- check-modules ((m (map str any)) (paths (list str)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro)
   (if (null paths)
     tally
-    (gate-lean-all tmp lean (cdr paths) (gate-lean-audit tmp lean (car paths) tally))))
+    (let* ((p (car paths))
+           (label (sh/basename p))
+           (n (len (theorem-names (strip-lean (read-file p)))))
+           (r (res m (cat "acr:" p)))
+           (want (cat "[OK] " label ": " (str n) " public theorem(s), " (str n) " axiom report(s) verified")))
+      (check-modules m (cdr paths)
+        (check (cat "proof gate --verify-acr-file " p " (" (str n) " public theorems, every one #print axioms audited)")
+               (and (gate-ok-p r label) (fx> n 0) (s/contains (at r 1) want))
+               (gate-detail r) tally)))))
 
-;; True when plain `lean -DwarningAsError=true` compiles path silently: exit 0 and no output.
-(def- lean-silent-p ((lean str) (path str)) -> bool (!fs-ro !exec)
-  (let ((r (sh/exec-timeout (lean-timeout-secs) nil (list lean "-DwarningAsError=true" path) "")))
-    (and (fx= (at r 0) 0) (fx= (len (s/trim (cat (at r 1) (at r 2)))) 0))))
-
-;; Write each Neon R32 bypass to tmp and require the gate (`--verify-acr-file`, as `make verify-ml` runs it) to reject
-;; it in its static scan ("forbidden token(s)": before Lean runs, so with or without lean); with lean, plain `lean`
-;; must compile the same file silently, so each fixture is a live bypass that only the gate stops.
-(def- r32-regression ((tmp str) (lean (? str)) (cases (list (pair str str))) (tally (pair i64 i64))) -> (pair i64 i64)
-  (!io !fs !exec)
+;; Require the gate (`--verify-acr-file`, as `make verify-ml` runs it) to reject each Neon R32 bypass in its static
+;; scan ("forbidden token(s)": before Lean runs, so with or without lean); with lean, plain `lean` must compile the
+;; same file silently, so each fixture is a live bypass that only the gate stops.
+(def- check-r32 ((m (map str any)) (lean (? str)) (cases (list (pair str str))) (tally (pair i64 i64))) -> (pair i64 i64)
+  !io
   (if (null cases)
     tally
     (let* ((stem (car (car cases)))
            (label (cat stem ".lean"))
-           (path (sh/path-join tmp label))
-           (_w (write-file path (probe-module (cdr (car cases)))))
-           (r (run-gate "--verify-acr-file" path lean))
+           (r (res m (cat "r32:" stem)))
            (rejected (and (fx= (at r 0) 1) (s/contains (at r 2) (cat "[REJECT] " label ": forbidden token(s) ["))))
-           (live (or (null lean) (lean-silent-p lean path))))
-      (r32-regression tmp lean (cdr cases)
+           (live (or (null lean) (lean-silent-p (res m (cat "plain:" stem))))))
+      (check-r32 m lean (cdr cases)
         (check (cat "proof gate rejects " stem (if (null lean) "" ", which plain lean compiles silently"))
                (and rejected live)
                (cat (gate-detail r) (if live "" "; plain lean did not compile it silently (not a live bypass)"))
@@ -458,23 +441,30 @@
 ;; The driver's probe of `r32-hidden-theorem-src` (one `#print axioms` per locally scanned theorem) must fail the
 ;; gate's coverage audit, which names the theorem the local scan missed, before Lean runs; the local scan must really
 ;; miss it, and with lean plain `lean` must compile the module silently.
-(def- r32-coverage-check ((tmp str) (lean (? str)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
-  (let* ((src (r32-hidden-theorem-src))
-         (names (theorem-names (strip-lean src)))
-         (label "r32_med1_hidden_theorem.lean")
-         (path (sh/path-join tmp label))
-         (_w1 (write-file path src))
-         (live (or (null lean) (lean-silent-p lean path)))
-         (_w2 (write-file path (axioms-probe src "AlienML.Probe" names)))
-         (r (run-gate "--verify-acr-file" path lean))
+(def- check-cov ((m (map str any)) (lean (? str)) (tally (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((names (theorem-names (strip-lean (r32-hidden-theorem-src))))
+         (r (res m "r32:cov"))
+         (live (or (null lean) (lean-silent-p (res m "plain:cov"))))
          (blind (and (null (member "hidden_thm" names)) (not (null (member "honest" names))))))
     (check (cat "proof gate coverage rejects a probe missing a theorem the local scan cannot see"
                 (if (null lean) "" " (plain lean compiles the module silently)"))
            (and blind live (fx= (at r 0) 1)
-                (s/contains (at r 2) (cat "[REJECT] " label ": public theorem(s) without a '#print axioms' command: "
+                (s/contains (at r 2) (cat "[REJECT] " (cov-label) ": public theorem(s) without a '#print axioms' command: "
                                           "AlienML.Probe.hidden_thm")))
            (cat "local names=" (string-join names ",") " " (gate-detail r) (if live "" "; plain lean failed"))
            tally)))
+
+;; Run every gate and plain-lean job of this driver in one parallel batch of up to jobs workers, then check them.
+(def- gate-phase ((tmp str) (jobs i64) (lean (? str)) (tally (pair i64 i64))) -> (pair i64 i64)
+  (!io !fs !exec !actors !try)
+  (let* ((_w (write-fixtures tmp (r32-bypasses)))
+         (specs (reverse (fixture-jobs tmp lean (r32-bypasses) (module-jobs lean (proof-files) nil))))
+         (t0 (sys-time-ns))
+         (m (index-results (sh/run-parallel jobs specs) (map)))
+         (ms (/ (- (sys-time-ns) t0) 1000000)))
+    (print (cat "[INFO] " (str (len specs)) " gate/lean jobs in parallel (" (str jobs) " workers): " (str ms) " ms"))
+    (let ((t1 (check-cov m lean (check-r32 m lean (r32-bypasses) (check-scans m lean (proof-files) tally)))))
+      (if (null lean) t1 (check-modules m (proof-files) t1)))))
 
 ;; Value following flag in args, or nil when the flag is absent or last.
 (def- flag-value ((args (list str)) (flag str)) -> (? str)
@@ -483,13 +473,21 @@
     ((equal (car args) flag) (car (cdr args)))
     (t (flag-value (cdr args) flag))))
 
-;; Temp-dir half of a run: the R32 regression, then with `lean` the driver's own Lean checks and the gate's;
-;; without it `[SKIP]` lines (a failure under --require-lean, or when --lean names no executable).
-(def- lean-phase ((tmp str) (require-lean bool) (lean-flag bool) (lean-arg (? str)) (lean (? str))
-                  (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+;; Worker count from `--jobs N` (default 8; sh/run-parallel clamps it to 1..16).
+(def- jobs-arg ((args (list str))) -> i64
+  (let* ((v (flag-value args "--jobs"))
+         (n (if (null v) nil (s/parse-pos-int v))))
+    (if (null n) 8 n)))
+
+;; Temp-dir half of a run: the gate batch (R32 regressions always, each module's single `--verify-acr-file` with
+;; `lean`), then `[SKIP]` lines without lean (a failure under --require-lean, or when --lean names no executable).
+(def- lean-phase ((tmp str) (jobs i64) (require-lean bool) (lean-flag bool) (lean-arg (? str)) (lean (? str))
+                  (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec !actors !try)
   (let ((t1 (progn
               (if (null lean) (print "[SKIP] R32 bypass fixtures compile under plain lean: lean not found") nil)
-              (r32-coverage-check tmp lean (r32-regression tmp lean (r32-bypasses) tally)))))
+              (if (null lean) nil
+                (print (cat "[INFO] using " lean ": " (s/trim (at (sh/exec-timeout 60 nil (list lean "--version") "") 1)))))
+              (gate-phase tmp jobs lean tally))))
     (cond
       ((and lean-flag (null lean-arg))
        (check "--lean" nil "missing path argument" t1))
@@ -500,18 +498,28 @@
        (progn
          (print "[SKIP] lean 4 compile and #print axioms checks: lean not found")
          (if require-lean (check "--require-lean" nil "lean not found" t1) t1)))
-      (t
-       (let ((ver (sh/exec-timeout 60 nil (list lean "--version") "")))
-         (print (cat "[INFO] using " lean ": " (s/trim (at ver 1))))
-         (gate-lean-all tmp lean (proof-files) (lean-all lean (proof-files) t1)))))))
+      (t t1))))
+
+;; Collect every `.lean` filename in `bench/verify/ml/` that is missing from `listed` so new proofs fail closed.
+(def- unlisted-ml-leans ((entries (list str)) (listed (list str)) (acc (list str))) -> (list str)
+  (if (null entries)
+    (s/sort-strings acc)
+    (let* ((f (car entries))
+           (rel (cat "bench/verify/ml/" f))
+           (next (if (and (s/ends-with f ".lean") (null (member rel listed))) (cons rel acc) acc)))
+      (unlisted-ml-leans (cdr entries) listed next))))
 
 ;; Entry point: static audit, the gate's static scan and the R32 regression always, Lean checks when `lean` exists;
 ;; exit 1 on any failure.
-(def xa-cli-main () -> i64 (!io !fs !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
   (let* ((args (cdr (sys-argv)))
          (require-lean (not (null (member "--require-lean" args))))
          (self "tests/ml/m13_lean_ml_proofs_test.aln")
-         (st (static-all (proof-files) (scanner-selftest (cons 0 0)) 0))
+         (extra-leans (if (sh/dir-p "bench/verify/ml") (unlisted-ml-leans (sys-readdir "bench/verify/ml") (proof-files) nil) (list "missing-dir:bench/verify/ml")))
+         (t0 (check "bench/verify/ml/*.lean directory completeness (no unlisted .lean files)"
+                    (null extra-leans) (if (null extra-leans) "3/3" (string-join extra-leans ", "))
+                    (scanner-selftest (cons 0 0))))
+         (st (static-all (proof-files) t0 0))
          (total (cdr st))
          (t1 (check (cat "total theorems >= " (str (min-total-theorems)))
                     (fx>= total (min-total-theorems)) (str total) (car st)))
@@ -523,14 +531,14 @@
            (cond
              (lean-flag (if (sh/safe-exe-p lean-arg) lean-arg nil))
              (t (sh/find-lean))))
-         (t3 (gate-scan-all lean (proof-files)
-               (check "proof gate argv forwards --lean"
-                      (equal (gate-argv "--verify-acr-file" "x.lean" "/opt/lean/bin/lean")
-                             (list (gate-runner) (gate-script) "--verify-acr-file" "x.lean" "--lean" "/opt/lean/bin/lean"))
-                      "" t2)))
+         (t3 (check "proof gate argv forwards --lean"
+                    (equal (gate-argv "--verify-acr-file" "x.lean" "/opt/lean/bin/lean")
+                           (list (gate-runner) (gate-script) "--verify-acr-file" "x.lean" "--lean" "/opt/lean/bin/lean"))
+                    "" t2))
+         (jobs (jobs-arg args))
          (t4 (sh/with-temp-dir "m13-lean"
                (lambda ((tmp str)) -> (pair i64 i64)
-                 (lean-phase tmp require-lean lean-flag lean-arg lean t3)))))
+                 (lean-phase tmp jobs require-lean lean-flag lean-arg lean t3)))))
     (print (cat "m13_lean_ml_proofs_test: " (str (car t4)) " passed, " (str (cdr t4)) " failed, "
                 (str total) " theorems"))
     (if (fx= (cdr t4) 0) 0 1)))

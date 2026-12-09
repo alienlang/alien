@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 65 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 66 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -43,7 +43,9 @@ def xa_gtyp_eval_ho_bi(hn, argc, args_orig, arg_vals, env, state, dyn):
     return xa_gtyp_eval_ho_bi_core(hn, argc, args_orig, arg_vals, env, state, xa_gtyp_chk_apply_unk_callee(hn, arg_vals, args_orig, env, state, dyn))
 
 # Type-checks `(map-fold fn init m)`: unifies `m`'s key/value types into `fn`'s `(acc k v)` parameters,
-# enforces callback effect bounds, checks the second fold step with `fn`'s return type, and joins `init` with it.
+# enforces callback effect bounds, checks the second fold step with `fn`'s return type, and joins `init` with it (an
+# unknown side keeps the other side's negative effect obligation, `xa-gtyp-fold-unk-join`; disagreeing sides make the
+# two-sided union `("u" init ret)`, which predicate narrowing filters member by member).
 # local
 def xa_gtyp_apply_map_fold(hn, args_orig, arg_vals, env, state, dyn):
     gid = tail(dyn)
@@ -116,9 +118,9 @@ def xa_gtyp_apply_map_fold(hn, args_orig, arg_vals, env, state, dyn):
     elif al_equal(tret, "__err__"):
         return cons(tinit, dyn4)
     elif (tinit is None):
-        return cons((None if al_truthy(xa_gtyp_claim_bot_p([tret], head(dyn4))) else tret), dyn4)
+        return cons(xa_gtyp_fold_unk_join(tret, head(dyn4)), dyn4)
     elif (tret is None):
-        return cons((None if al_truthy(xa_gtyp_claim_bot_p([tinit], head(dyn4))) else tinit), dyn4)
+        return cons(xa_gtyp_fold_unk_join(tinit, head(dyn4)), dyn4)
     else:
         ur = xa_gtyp_unify_one(tinit, tret, dyn4)
         if al_truthy(head(ur)):
@@ -132,9 +134,11 @@ def xa_gtyp_apply_map_fold(hn, args_orig, arg_vals, env, state, dyn):
             else:
                 return cons(["u", tinit, tret], dyn4)
 
-# Type inference and checking for higher-order builtins (`funcall`, `apply`, strict `spawn`, `pmap-vec`,
-# `pmap`, `pfold`, `map-fold`); returns `nil` if unhandled. `apply` and strict `spawn` route through
-# `xa-gtyp-eval-apply-like`.
+# Type inference and checking for higher-order builtins (`funcall`, `apply`, `spawn`, `xa-try`, `pmap-vec`, `pmap`,
+# `pfold`, `map-fold`); returns `nil` if unhandled. `apply` and `spawn` route through `xa-gtyp-eval-apply-like` in
+# every mode, so a spawned function's claiming parameters (a refined newtype, an effect contract) are checked as a
+# direct call checks them; `xa-try` erases its thunk's result into the `any` slot of its `#(ok val)` vector, so the
+# thunk is checked as an `any` argument (`xa-gtyp-chk-any-args`).
 def xa_gtyp_eval_ho_bi_core(hn, argc, args_orig, arg_vals, env, state, dyn):
     if (al_equal(hn, "map-fold") and al_equal(argc, 3)):
         return xa_gtyp_apply_map_fold(hn, args_orig, arg_vals, env, state, dyn)
@@ -155,8 +159,13 @@ def xa_gtyp_eval_ho_bi_core(hn, argc, args_orig, arg_vals, env, state, dyn):
         return cons(["g", "vec", [head(xa_gtyp_apply_vec_elem(args_orig, arg_vals, env, state, head(dyn)))]], dyn)
     elif (al_equal(hn, "apply") and pairp(arg_vals)):
         return xa_gtyp_eval_apply_like("apply", args_orig, arg_vals, env, state, dyn)
-    elif (al_equal(hn, "spawn") and al_equal(argc, 2) and al_truthy(state[10]) and pairp(arg_vals)):
+    elif (al_equal(hn, "spawn") and al_equal(argc, 2) and pairp(arg_vals)):
         return xa_gtyp_eval_apply_like("spawn", args_orig, arg_vals, env, state, dyn)
+    elif (al_equal(hn, "xa-try") and al_equal(argc, 1)):
+        return cons(
+            xa_gtyp_norm_base(xa_typ_builtin_ret(hn, argc)),
+            xa_gtyp_chk_any_args(hn, arg_vals, state, dyn)
+        )
     elif ((al_equal(hn, "pmap-vec") or al_equal(hn, "pmap")) and al_equal(argc, 2)):
         ctor = ("vec" if al_equal(hn, "pmap-vec") else "list")
         gid = tail(dyn)
@@ -239,9 +248,9 @@ def xa_gtyp_eval_ho_bi_core(hn, argc, args_orig, arg_vals, env, state, dyn):
         elif al_equal(tret, "__err__"):
             return cons(tinit, dyn4)
         elif (tinit is None):
-            return cons((None if al_truthy(xa_gtyp_claim_bot_p([tret], head(dyn4))) else tret), dyn4)
+            return cons(xa_gtyp_fold_unk_join(tret, head(dyn4)), dyn4)
         elif (tret is None):
-            return cons((None if al_truthy(xa_gtyp_claim_bot_p([tinit], head(dyn4))) else tinit), dyn4)
+            return cons(xa_gtyp_fold_unk_join(tinit, head(dyn4)), dyn4)
         else:
             ur = xa_gtyp_unify_one(tinit, tret, dyn4)
             if al_truthy(head(ur)):
@@ -257,11 +266,14 @@ def xa_gtyp_eval_ho_bi_core(hn, argc, args_orig, arg_vals, env, state, dyn):
     else:
         return None
 
-# Refuses an element-less heterogeneous collection `tc` owing an effect obligation (slot 3) as the collection of a
-# higher-order builtin, whose callback would receive its elements as `any` (`xa-gtyp-vecref-neg-chk`); returns `dyn`.
+# Refuses an element-less heterogeneous collection `tc` owing an effect obligation (slot 3), or outside
+# `--strict-types` (which keeps the elements opaque) a refined type parameter whose instance owes one, as the
+# collection of a higher-order builtin, whose callback would receive its elements as `any`
+# (`xa-gtyp-vecref-neg-chk`); returns `dyn`.
 def xa_gtyp_ho_het_chk(hn, tc, state, dyn):
     d = xa_gtyp_deref(tc, head(dyn))
-    if (pairp(d) and al_equal(head(d), "h") and (xa_gtyp_het_elems(d) is None)):
+    if ((pairp(d) and al_equal(head(d), "h") and (xa_gtyp_het_elems(d) is None)) or
+        (pairp(d) and al_equal(head(d), "tp") and (state[10] is None))):
         return tail(xa_gtyp_vecref_neg_chk(hn, d, None, state, cons(None, dyn)))
     else:
         return dyn
@@ -453,10 +465,19 @@ def xa_gtyp_tmap_names(tmap):
     else:
         return map_keys(tmap)
 
-# The type-parameter names a polymorphic function's signature may use: module-wide data/struct parameters plus its
-# own explicit `(def (name tp ...) ...)` parameters.
-def xa_gtyp_fn_tparam_set(fn, st0):
-    return xa_str_list_to_avl(xa_sb_get_val((" ?gfntp:" + fn), st0), xa_sb_get_val(" ?all_tparams", st0))
+# Fresh variables for the type parameters a polymorphic function's signature `(rawps rawret)` mentions: its own
+# explicit `(def (name tp ...) ...)` parameters, then the module-wide data/struct parameters no declared nullary type
+# shadows (or that it uses as a length or row variable).
+def xa_gtyp_fn_tparam_tmap(fn, rawps, rawret, st0):
+    sig = [rawps, rawret]
+    fr = xa_gtyp_fresh_tmap_loop(
+        sig,
+        xa_str_list_to_avl(xa_sb_get_val((" ?gfntp:" + fn), st0), None),
+        None,
+        0,
+        None
+    )
+    return head(xa_gtyp_fresh_tmap_loop(sig, xa_sb_get_val(" ?all_tparams", st0), head(fr), tail(fr), st0))
 
 # Probes a polymorphic body's result with selected parameters overridden to bottom, reusing its mutability facts. The
 # probe's substitution carries `" ?probe"`: it only computes bottom flags, so bottom sink checks stay off there.
@@ -577,8 +598,7 @@ def xa_gtyp_flag_cands_idx(names, funs, st0, gidx, grtbl, decl, acc):
         if ((ghit is None) or (raw is None) or (nth(3, funs.get(fn)) is None)):
             return xa_gtyp_flag_cands_idx(tail(names), funs, st0, gidx, grtbl, decl, acc)
         else:
-            alltp = xa_gtyp_fn_tparam_set(fn, st0)
-            qs = xa_gtyp_tmap_names(head(xa_gtyp_fresh_tmap_loop([raw], alltp, None, 0)))
+            qs = xa_gtyp_tmap_names(xa_gtyp_fn_tparam_tmap(fn, (None if al_truthy(decl) else raw), (raw if al_truthy(decl) else None), st0))
             c = (
                 None
                 if (qs is None)
@@ -725,7 +745,7 @@ def xa_gtyp_gen_union_fits_p(ms, spec, dyn):
             alltp = spec[6]
             st0 = spec[11]
             fr0 = xa_gtyp_fresh_from_list(fntps, None, tail(dyn))
-            fr = xa_gtyp_fresh_tmap_loop([rawps, rawret], alltp, head(fr0), tail(fr0))
+            fr = xa_gtyp_fresh_tmap_loop([rawps, rawret], alltp, head(fr0), tail(fr0), st0)
             tmap1 = head(fr)
             dyn1 = cons(head(dyn), tail(fr))
             iptypes0 = xa_gtyp_raw_list(rawps, tmap1, st0, None)
@@ -767,7 +787,7 @@ def xa_gtyp_gen_union_eval(ms, spec, state, dyn, acc):
         dm = xa_gtyp_deref(head(ms), head(dyn))
         av = [dm]
         fr0 = xa_gtyp_fresh_from_list(fntps, None, tail(dyn))
-        fr = xa_gtyp_fresh_tmap_loop([rawps, rawret], alltp, head(fr0), tail(fr0))
+        fr = xa_gtyp_fresh_tmap_loop([rawps, rawret], alltp, head(fr0), tail(fr0), st0)
         tmap1 = head(fr)
         dyn1 = cons(head(dyn), tail(fr))
         iptypes0 = xa_gtyp_raw_list(rawps, tmap1, st0, None)
@@ -1123,7 +1143,7 @@ def xa_gtyp_apcv_gen(hn, args_orig, arg_vals, env, state, dyn, argc, ghit, grhit
         fneff = xa_sb_get_val((" ?gfneff:" + hn), st0)
         fr0 = xa_gtyp_fresh_from_list(fntps, None, tail(dyn))
         alltp = xa_sb_get_val(" ?all_tparams", st0)
-        fr = xa_gtyp_fresh_tmap_loop([rawps, rawret], alltp, head(fr0), tail(fr0))
+        fr = xa_gtyp_fresh_tmap_loop([rawps, rawret], alltp, head(fr0), tail(fr0), st0)
         tmap1 = head(fr)
         dyn1 = cons(head(dyn), tail(fr))
         iptypes0 = xa_gtyp_raw_list(rawps, tmap1, st0, None)
@@ -1623,6 +1643,22 @@ def xa_gtyp_eval_discard_args(args, env, kstk, state, dyn):
             dyn
         )
 
+# Types `(catch-return body...)` and `(return-val e)` (`hn`) as `any`: `return-val` unwinds to the dynamically nearest
+# `catch-return`, even one in a caller, so the value either hands over (the last body form, `e`) escapes into an
+# unknown result and is checked as an `any` argument (`xa-gtyp-chk-any-args`): a function taking a refined newtype or
+# trusting a pure callback never leaves through it.
+def xa_gtyp_eval_escape(hn, args, env, kstk, state, dyn):
+    if (args is None):
+        return xa_gtyp_cont(None, env, kstk, state, dyn)
+    else:
+        return xa_gtyp_eval(
+            head(args),
+            env,
+            cons([4, xa_gtyp_push_pairs_env(tail(args), env), True, [12, None, env, hn]], kstk),
+            state,
+            dyn
+        )
+
 # `(accessor type)` spec of an ADT `match` field-read marker `(__xa_uniq nil (vec-ref v i) nil (quote spec))`
 # emitted by `xa-mac-adt-fld-proj`, or nil for any other `__xa_uniq` form (Wave-T18 `__xa_` specs included).
 def xa_gtyp_mfld_spec(args):
@@ -1653,8 +1689,10 @@ def xa_gtyp_mfld_spec(args):
 # carries the variant's declared (instantiated, effect-parameterized) field type with zero runtime cost. A matched
 # value whose static type is not the variant's ADT (`struct:T` / `("g" T ...)`) is passed as `any`, the accessor's
 # own erased typing (an unknown effect charges `!dyn`); under `--strict-types`, rigid type parameters evaluate `rhs`
-# directly (preserving opaque `<a#e>`) and non-ADT or shadowed-accessor scrutinees carrying typed `(pid M)` or rigid
-# parameters bind a fresh opaque rigid type instead of `any`.
+# directly (preserving opaque `<a#e>`), a known non-ADT scrutinee (a vector or union the variant test may meet as a
+# forgery) and a shadowed-accessor one carrying typed `(pid M)` or rigid parameters bind a fresh opaque rigid type
+# instead of `any`. A matched union holding a newtype over the ADT is refused (`xa-mty-chk-nom-member`): the variant
+# test passes the newtype's erased values too.
 def xa_gtyp_eval_mfld(rhs, spec, env, kstk, state, dyn):
     vs = (
         nth(1, rhs)
@@ -1671,13 +1709,19 @@ def xa_gtyp_eval_mfld(rhs, spec, env, kstk, state, dyn):
     )
     shad = al_bool((not (xa_avl_get(acc, head(env)) is None)))
     strict_p = state[10]
+    _nt = (
+        True
+        if (al_truthy(adt_p) or (vt is None))
+        else xa_mty_chk_nom_member(vt, tname, xa_mty_cx(state, dyn))
+    )
     if (al_truthy(strict_p) and pairp(vt) and al_equal(head(vt), "tp")):
         return xa_gtyp_eval(rhs, env, kstk, state, dyn)
     elif (al_truthy(strict_p) and
         (not (vt is None)) and
-        ((not al_truthy(adt_p)) or al_truthy(shad)) and
-        (al_truthy(xa_gtyp_type_has_typed_pid_p(vt, head(dyn))) or
-            al_truthy(xa_gtyp_type_has_tp_p(vt, head(dyn))))):
+        ((not al_truthy(adt_p)) or
+            (al_truthy(shad) and
+                (al_truthy(xa_gtyp_type_has_typed_pid_p(vt, head(dyn))) or
+                    al_truthy(xa_gtyp_type_has_tp_p(vt, head(dyn))))))):
         gid = tail(dyn)
         return xa_gtyp_cont(["tp", cons(None, ("#mf:" + str(gid)))], env, kstk, state, cons(head(dyn), (gid + 1)))
     elif (al_truthy(shad) or (vs is None)):

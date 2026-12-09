@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 22 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 26 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -55,31 +55,38 @@ def xav_elf_small64(s: str, off: int) -> int:
     else:
         return -1
 
-# Check a canonical fully file-backed PT_LOAD. Its end is bounded by the actual file length.
+# Check a canonical PT_LOAD at program header `ph` whose file part `filesz` is bounded by the actual file length and
+# whose memory image `memsz` (BSS included) is at least as large.
 # local
-def xav_elf_load_p(s: str, ph: int, flags: int, off: int, size: int) -> bool:
+def xav_elf_load2_p(s: str, ph: int, flags: int, off: int, filesz: int, memsz: int) -> bool:
     addr = al_wrap((4194304 + off))
     return (
-        al_bool((size >= 0)) and
+        al_bool((off >= 0)) and
         (
-            al_bool((off <= al_len(s))) and
+            al_bool((filesz >= 0)) and
             (
-                al_bool((size <= al_wrap((al_len(s) - off)))) and
+                al_bool((memsz >= filesz)) and
                 (
-                    al_bool(al_num_eq(xav_elf_le(s, ph, 4, 0, 0), 1)) and
+                    al_bool((off <= al_len(s))) and
                     (
-                        al_bool(al_num_eq(xav_elf_le(s, al_wrap((ph + 4)), 4, 0, 0), flags)) and
+                        al_bool((filesz <= al_wrap((al_len(s) - off)))) and
                         (
-                            al_bool(al_num_eq(xav_elf_small64(s, al_wrap((ph + 8))), off)) and
+                            al_bool(al_num_eq(xav_elf_le(s, ph, 4, 0, 0), 1)) and
                             (
-                                al_bool(al_num_eq(xav_elf_small64(s, al_wrap((ph + 16))), addr)) and
+                                al_bool(al_num_eq(xav_elf_le(s, al_wrap((ph + 4)), 4, 0, 0), flags)) and
                                 (
-                                    al_bool(al_num_eq(xav_elf_small64(s, al_wrap((ph + 24))), addr)) and
+                                    al_bool(al_num_eq(xav_elf_small64(s, al_wrap((ph + 8))), off)) and
                                     (
-                                        al_bool(al_num_eq(xav_elf_small64(s, al_wrap((ph + 32))), size)) and
+                                        al_bool(al_num_eq(xav_elf_small64(s, al_wrap((ph + 16))), addr)) and
                                         (
-                                            al_bool(al_num_eq(xav_elf_small64(s, al_wrap((ph + 40))), size)) and
-                                            al_bool(al_num_eq(xav_elf_small64(s, al_wrap((ph + 48))), 4096))
+                                            al_bool(al_num_eq(xav_elf_small64(s, al_wrap((ph + 24))), addr)) and
+                                            (
+                                                al_bool(al_num_eq(xav_elf_small64(s, al_wrap((ph + 32))), filesz)) and
+                                                (
+                                                    al_bool(al_num_eq(xav_elf_small64(s, al_wrap((ph + 40))), memsz)) and
+                                                    al_bool(al_num_eq(xav_elf_small64(s, al_wrap((ph + 48))), 4096))
+                                                )
+                                            )
                                         )
                                     )
                                 )
@@ -90,6 +97,85 @@ def xav_elf_load_p(s: str, ph: int, flags: int, off: int, size: int) -> bool:
             )
         )
     )
+
+# Check a canonical fully file-backed PT_LOAD. Its end is bounded by the actual file length.
+# local
+def xav_elf_load_p(s: str, ph: int, flags: int, off: int, size: int) -> bool:
+    return xav_elf_load2_p(s, ph, flags, off, size, size)
+
+# True for the ELF identity of the packed and linked x86-64 writers (magic, class, data, version, ET_EXEC, x86-64,
+# `e_phoff = 64`, header sizes, two program headers, no section headers); `e_entry` is checked by the callers.
+# local
+def xav_elf_ident_p(s: str) -> bool:
+    return (
+        al_bool(al_num_eq(xav_elf_le(s, 0, 4, 0, 0), 1179403647)) and
+        (
+            al_bool(al_num_eq(xav_elf_le(s, 4, 4, 0, 0), 65794)) and
+            (
+                al_bool(al_num_eq(xav_elf_le(s, 16, 4, 0, 0), 4063234)) and
+                (
+                    al_bool(al_num_eq(xav_elf_le(s, 20, 4, 0, 0), 1)) and
+                    (
+                        al_bool(al_num_eq(xav_elf_small64(s, 32), 64)) and
+                        (
+                            al_bool(al_num_eq(xav_elf_small64(s, 40), 0)) and
+                            (
+                                al_bool(al_num_eq(xav_elf_le(s, 48, 4, 0, 0), 0)) and
+                                (
+                                    al_bool(al_num_eq(xav_elf_le(s, 52, 2, 0, 0), 64)) and
+                                    (
+                                        al_bool(al_num_eq(xav_elf_le(s, 54, 2, 0, 0), 56)) and
+                                        (
+                                            al_bool(al_num_eq(xav_elf_le(s, 56, 2, 0, 0), 2)) and
+                                            (
+                                                al_bool(al_num_eq(xav_elf_le(s, 58, 4, 0, 0), 0)) and
+                                                al_bool(al_num_eq(xav_elf_le(s, 62, 2, 0, 0), 0))
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Layout `#(text-end data-off data-filesz data-memsz entry)` of a production-linked x86-64 executable (Section 8.2 of
+# the W13 design: RX load from offset 0, RW load at the next page with BSS, `e_entry` inside the code interval and
+# zero padding between the loads), or a zero tuple for any other layout. Used by the W13-D `--image` binding.
+def xav_elf_image_layout(s: str) -> list[Any]:
+    if (not ((al_len(s) >= 192) and (al_len(s) <= 16777216) and al_truthy(xav_elf_ident_p(s)))):
+        return [0, 0, 0, 0, 0]
+    else:
+        text_end = xav_elf_small64(s, 96)
+        data_off = (al_wrap((text_end + 4095)) & -4096)
+        data_filesz = al_wrap((al_len(s) - data_off))
+        data_memsz = xav_elf_small64(s, 160)
+        entry = xav_elf_small64(s, 24)
+        if ((text_end > 192) and
+            (data_filesz >= 0) and
+            (entry >= al_wrap((4194304 + 192))) and
+            (entry < al_wrap((4194304 + text_end))) and
+            al_truthy(xav_elf_load2_p(s, 64, 5, 0, text_end, text_end)) and
+            al_truthy(xav_elf_load2_p(s, 120, 6, data_off, data_filesz, data_memsz)) and
+            al_truthy(xav_elf_zero_p(s, 8, 16)) and
+            al_truthy(xav_elf_zero_p(s, 176, 192)) and
+            al_truthy(xav_elf_zero_p(s, text_end, data_off))):
+            return [text_end, data_off, data_filesz, data_memsz, entry]
+        else:
+            return [0, 0, 0, 0, 0]
+
+# True when bytes `[i, end)` of `s` are all zero (the writer's padding between the two loads).
+# local
+def xav_elf_zero_p(s: str, i: int, end: int) -> bool:
+    if (i >= end):
+        return True
+    elif al_num_eq(al_at(s, i), 0):
+        return xav_elf_zero_p(s, al_wrap((i + 1)), end)
+    else:
+        return None
 
 # Find text end and table-data start by parsing PT_LOAD. A zero pair denotes an unsupported layout.
 # local
@@ -264,7 +350,6 @@ def xav_elf_dead_err(b: int, nb: int, bmap: XaiBlkVec, imap: XaiInstVec, seen: X
             return (fname + "@" + str(i) + ": unreachable instruction in the closed packed profile" + " (no dataflow check verifies its bytes)")
 
 # Resolve a function's jump-table manifest to target blocks exactly as the dispatch verifier does.
-# local
 def xav_elf_jmap(jtbls, l2b: XaiStrIntMap, fname: str) -> XaiJtblMap:
     ok, _err, jm, _cl = xav_amir_build_jtbl_map(jtbls, l2b, fname, {}, {})
     if al_truthy(ok):
@@ -336,14 +421,31 @@ def xav_elf_encode(comp: str, td: str, code: list[Any], data: list[Any], out: st
 
 # Verify and re-encode the exact same parsed MIR, rejecting AIR-only dumps or unresolved external symbols.
 # !caps: (!fs !exec)
-def xav_elf_bind_form(elf: str, form, comp: str, td: str) -> str:
-    if al_num_eq(head(xav_elf_packed_layout(elf)), 0):
+def xav_elf_bind_form(elf: str, form0, comp: str, td: str) -> str:
+    ri = (xav_mir_dump_root_info(head(form0)) if pairp(form0) else None)
+    form = (
+        [
+            sym("xa-air-mir-dump"),
+            nth(1, form0),
+            nth(2, form0),
+            nth(3, form0),
+            xav_mir_dump_strip_ev_fns(nth(4, form0))
+        ]
+        if pairp(form0)
+        else form0
+    )
+    if (pairp(ri) and al_num_eq(xav_list_len(form0), 6)):
+        return "rt-air-v1 requires linked-image verification, not packed ELF binding"
+    elif al_num_eq(head(xav_elf_packed_layout(elf)), 0):
         return "unsupported ELF layout (expected closed packed x86-64 ELF)"
-    elif (not (pairp(form) and
-        al_num_eq(xav_list_len(form), 5) and
-        al_equal(xav_air_id(head(form)), "xa-air-mir-dump") and
-        pairp(nth(4, form)))):
+    elif (not (pairp(form0) and
+        pairp(ri) and
+        al_truthy(xav_mir_dump_len_ok_p(ri, form0)) and
+        al_equal(nth(0, ri), "x64") and
+        pairp(nth(4, form0)))):
         return "ELF binding requires a nonempty x86-64 MIR dump"
+    elif (not (xav_mir_dump_ev_err(nth(1, ri), nth(4, form0)) is None)):
+        return str(xav_mir_dump_ev_err(nth(1, ri), nth(4, form0)))
     else:
         ok, msg, _af, _mf, _mi = xav_verify_air_form_rt(form, xav_make_rt_tables_opts(True))
         dead = (xav_elf_dead_code_err(nth(4, form)) if al_truthy(ok) else "")

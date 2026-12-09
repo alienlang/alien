@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 3 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 11 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -20,6 +20,97 @@ pub fn xae_b_bytes_xxh(args: Val, name: Val, mode: Val) -> Val {
         bytes_xxh64(s, a, b, k)
     } else {
         bytes_xxh64_low(s, a, b, k)
+    }
+}
+
+/// Seeded IEEE 802.3 CRC-32 over a string slice, delegating all checks to the native builtin.
+pub fn xae_b_crc32_ieee_str(args: Val, genv: Val) -> Val {
+    xae_arity4(args, "crc32-ieee-str");
+    crc32_ieee_str(head(args), head(tail(args)), nth(2, args), nth(3, args))
+}
+
+/// Seeded IEEE 802.3 CRC-32 over a u8-vec slice, delegating all checks to the native builtin.
+pub fn xae_b_crc32_ieee_u8_vec(args: Val, genv: Val) -> Val {
+    xae_arity4(args, "crc32-ieee-u8-vec");
+    crc32_ieee_u8_vec(head(args), head(tail(args)), nth(2, args), nth(3, args))
+}
+
+/// RFC 1950 Adler-32 update over a string or u8-vec slice, delegating all checks to the native builtin.
+pub fn xae_b_adler32_update(args: Val, genv: Val) -> Val {
+    xae_arity4(args, "adler32-update");
+    adler32_update(head(args), head(tail(args)), nth(2, args), nth(3, args))
+}
+
+/// RFC 1950 Adler-32 combine over two canonical checksums and non-negative suffix length.
+pub fn xae_b_adler32_combine(args: Val, genv: Val) -> Val {
+    xae_arity3(args, "adler32-combine");
+    adler32_combine(head(args), head(tail(args)), nth(2, args))
+}
+
+/// Little-endian unsigned word read on a u8-vec (width 2, 4, or 7) with compiled check order.
+// local
+fn xae_u8_word_at(args: Val, name: Val, width: i64, op: Val) -> Val {
+    xae_arity2(args, name);
+    let v = xae_expect_u8vec(head(args), name);
+    let off = xae_expect_cidx(head(tail(args)), name);
+    let n = v.len();
+    if ((off < 0) || (off > n) || (width > (n - off))) {
+        xae_raise("Index out of bounds")
+    } else {
+        op(v, off)
+    }
+}
+
+/// Little-endian word write on a u8-vec (width 2, 4, or 7), validating bounds and fixnum val before calling native.
+// local
+fn xae_u8_set_word(args: Val, name: Val, width: i64, op: Val) -> Val {
+    xae_arity3(args, name);
+    let v = xae_expect_u8vec(head(args), name);
+    let off = xae_expect_cidx(head(tail(args)), name);
+    let n = v.len();
+    if ((off < 0) || (off > n) || (width > (n - off))) {
+        xae_raise("Index out of bounds")
+    } else {
+        let val = xae_expect_idx(nth(2, args), name);
+        op(v, off, val)
+    }
+}
+
+/// Overlap-safe memmove copy between u8-vecs with compiled check order and persistent evaluator semantics.
+pub fn xae_b_u8_vec_copy(args: Val, genv: Val) -> Val {
+    xae_arity_exact(args, 5, "u8-vec-copy");
+    let d = xae_expect_u8vec(head(args), "u8-vec-copy");
+    let s = xae_expect_u8vec(nth(2, args), "u8-vec-copy");
+    let doff = xae_expect_cidx(nth(1, args), "u8-vec-copy");
+    let soff = xae_expect_cidx(nth(3, args), "u8-vec-copy");
+    let cnt = xae_expect_cidx(nth(4, args), "u8-vec-copy");
+    let dl = d.len();
+    let sl = s.len();
+    if ((doff < 0) ||
+        (soff < 0) ||
+        (cnt < 0) ||
+        (doff > dl) ||
+        (soff > sl) ||
+        (cnt > (dl - doff)) ||
+        (cnt > (sl - soff))) {
+        xae_raise("Index out of bounds")
+    } else {
+        u8_vec_copy(d, doff, s, soff, cnt)
+    }
+}
+
+/// Bulk byte fill on a u8-vec validating receiver, bounds, and fixnum byte before calling native.
+pub fn xae_b_u8_vec_fill(args: Val, genv: Val) -> Val {
+    xae_arity4(args, "u8-vec-fill");
+    let d = xae_expect_u8vec(head(args), "u8-vec-fill");
+    let off = xae_expect_cidx(nth(1, args), "u8-vec-fill");
+    let cnt = xae_expect_cidx(nth(2, args), "u8-vec-fill");
+    let dl = d.len();
+    if ((off < 0) || (cnt < 0) || (off > dl) || (cnt > (dl - off))) {
+        xae_raise("Index out of bounds")
+    } else {
+        let b = xae_expect_idx(nth(3, args), "u8-vec-fill");
+        u8_vec_fill(d, off, cnt, b)
     }
 }
 
@@ -53,7 +144,19 @@ pub fn xae_word_reg_builtins(m: XaeSymMap) -> XaeSymMap {
             sym("bits->f64"),
             sym("i64-popcnt"),
             sym("i64-ctz"),
-            sym("i64-clz")
+            sym("i64-clz"),
+            sym("crc32-ieee-str"),
+            sym("crc32-ieee-u8-vec"),
+            sym("adler32-update"),
+            sym("adler32-combine"),
+            sym("u8-vec-u16-at"),
+            sym("u8-vec-u32-at"),
+            sym("u8-vec-u56-at"),
+            sym("u8-vec-set-u16"),
+            sym("u8-vec-set-u32"),
+            sym("u8-vec-set-u56"),
+            sym("u8-vec-copy"),
+            sym("u8-vec-fill")
         ]
     )
 }
@@ -113,6 +216,30 @@ pub fn xae_dispatch_word(bname: Val, arg_vals: Val, genv: Val) -> Val {
         xae_b_i64_ctz(arg_vals, genv)
     } else if __xar_case_k == sym("i64-clz") {
         xae_b_i64_clz(arg_vals, genv)
+    } else if __xar_case_k == sym("crc32-ieee-str") {
+        xae_b_crc32_ieee_str(arg_vals, genv)
+    } else if __xar_case_k == sym("crc32-ieee-u8-vec") {
+        xae_b_crc32_ieee_u8_vec(arg_vals, genv)
+    } else if __xar_case_k == sym("adler32-update") {
+        xae_b_adler32_update(arg_vals, genv)
+    } else if __xar_case_k == sym("adler32-combine") {
+        xae_b_adler32_combine(arg_vals, genv)
+    } else if __xar_case_k == sym("u8-vec-u16-at") {
+        xae_u8_word_at(arg_vals, "u8-vec-u16-at", 2, u8_vec_u16_at)
+    } else if __xar_case_k == sym("u8-vec-u32-at") {
+        xae_u8_word_at(arg_vals, "u8-vec-u32-at", 4, u8_vec_u32_at)
+    } else if __xar_case_k == sym("u8-vec-u56-at") {
+        xae_u8_word_at(arg_vals, "u8-vec-u56-at", 7, u8_vec_u56_at)
+    } else if __xar_case_k == sym("u8-vec-set-u16") {
+        xae_u8_set_word(arg_vals, "u8-vec-set-u16", 2, u8_vec_set_u16)
+    } else if __xar_case_k == sym("u8-vec-set-u32") {
+        xae_u8_set_word(arg_vals, "u8-vec-set-u32", 4, u8_vec_set_u32)
+    } else if __xar_case_k == sym("u8-vec-set-u56") {
+        xae_u8_set_word(arg_vals, "u8-vec-set-u56", 7, u8_vec_set_u56)
+    } else if __xar_case_k == sym("u8-vec-copy") {
+        xae_b_u8_vec_copy(arg_vals, genv)
+    } else if __xar_case_k == sym("u8-vec-fill") {
+        xae_b_u8_vec_fill(arg_vals, genv)
     } else {
         xae_raise(concat("Unknown builtin: ", bname.to_string()))
     }

@@ -30,7 +30,7 @@
  *
  * RT_GRAMMAR_PTX is generated from the CUDA C reference source kept in `#if 0` below
  * (nvcc -ptx -arch=sm_80 -std=c++17 -O3, ".version" pinned to 7.0; regenerate with
- * tools/scripts/verify_ptx_repro.py --write rt_cuda_grammar, checked by make ptx-check).
+ * tools/scripts/verify-ptx-repro.aln --write rt_cuda_grammar, checked by make ptx-check).
  * ------------------------------------------------------------------------- */
 
 #include "rt_common.h"

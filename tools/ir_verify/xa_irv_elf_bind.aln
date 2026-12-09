@@ -11,15 +11,53 @@
 (def- xav-elf-small64 ((s str) (off i64)) -> i64
   (if (fx= (xav-elf-le s (fx+ off 4) 4 0 0) 0) (xav-elf-le s off 4 0 0) -1))
 
-;; Check a canonical fully file-backed PT_LOAD. Its end is bounded by the actual file length.
-(def- xav-elf-load-p ((s str) (ph i64) (flags i64) (off i64) (size i64)) -> bool
+;; Check a canonical PT_LOAD at program header `ph` whose file part `filesz` is bounded by the actual file length and
+;; whose memory image `memsz` (BSS included) is at least as large.
+(def- xav-elf-load2-p ((s str) (ph i64) (flags i64) (off i64) (filesz i64) (memsz i64)) -> bool
   (let ((addr (fx+ 4194304 off)))
-    (and (fx>= size 0) (fx<= off (len s)) (fx<= size (fx- (len s) off))
+    (and (fx>= off 0) (fx>= filesz 0) (fx>= memsz filesz) (fx<= off (len s)) (fx<= filesz (fx- (len s) off))
          (fx= (xav-elf-le s ph 4 0 0) 1) (fx= (xav-elf-le s (fx+ ph 4) 4 0 0) flags)
          (fx= (xav-elf-small64 s (fx+ ph 8)) off)
          (fx= (xav-elf-small64 s (fx+ ph 16)) addr) (fx= (xav-elf-small64 s (fx+ ph 24)) addr)
-         (fx= (xav-elf-small64 s (fx+ ph 32)) size) (fx= (xav-elf-small64 s (fx+ ph 40)) size)
+         (fx= (xav-elf-small64 s (fx+ ph 32)) filesz) (fx= (xav-elf-small64 s (fx+ ph 40)) memsz)
          (fx= (xav-elf-small64 s (fx+ ph 48)) 4096))))
+
+;; Check a canonical fully file-backed PT_LOAD. Its end is bounded by the actual file length.
+(def- xav-elf-load-p ((s str) (ph i64) (flags i64) (off i64) (size i64)) -> bool
+  (xav-elf-load2-p s ph flags off size size))
+
+;; True for the ELF identity of the packed and linked x86-64 writers (magic, class, data, version, ET_EXEC, x86-64,
+;; `e_phoff = 64`, header sizes, two program headers, no section headers); `e_entry` is checked by the callers.
+(def- xav-elf-ident-p ((s str)) -> bool
+  (and (fx= (xav-elf-le s 0 4 0 0) 1179403647) (fx= (xav-elf-le s 4 4 0 0) 65794)
+       (fx= (xav-elf-le s 16 4 0 0) 4063234) (fx= (xav-elf-le s 20 4 0 0) 1)
+       (fx= (xav-elf-small64 s 32) 64)
+       (fx= (xav-elf-small64 s 40) 0) (fx= (xav-elf-le s 48 4 0 0) 0)
+       (fx= (xav-elf-le s 52 2 0 0) 64) (fx= (xav-elf-le s 54 2 0 0) 56)
+       (fx= (xav-elf-le s 56 2 0 0) 2) (fx= (xav-elf-le s 58 4 0 0) 0)
+       (fx= (xav-elf-le s 62 2 0 0) 0)))
+
+;; Layout `#(text-end data-off data-filesz data-memsz entry)` of a production-linked x86-64 executable (Section 8.2 of
+;; the W13 design: RX load from offset 0, RW load at the next page with BSS, `e_entry` inside the code interval and
+;; zero padding between the loads), or a zero tuple for any other layout. Used by the W13-D `--image` binding.
+(def xav-elf-image-layout ((s str)) -> vec
+  (if (not (and (fx>= (len s) 192) (fx<= (len s) 16777216) (xav-elf-ident-p s)))
+    (vec 0 0 0 0 0)
+    (let* ((text-end (xav-elf-small64 s 96))
+           (data-off (fxand (fx+ text-end 4095) -4096))
+           (data-filesz (fx- (len s) data-off))
+           (data-memsz (xav-elf-small64 s 160))
+           (entry (xav-elf-small64 s 24)))
+      (if (and (fx> text-end 192) (fx>= data-filesz 0) (fx>= entry (fx+ 4194304 192)) (fx< entry (fx+ 4194304 text-end))
+               (xav-elf-load2-p s 64 5 0 text-end text-end) (xav-elf-load2-p s 120 6 data-off data-filesz data-memsz)
+               (xav-elf-zero-p s 8 16) (xav-elf-zero-p s 176 192)
+               (xav-elf-zero-p s text-end data-off))
+        (vec text-end data-off data-filesz data-memsz entry)
+        (vec 0 0 0 0 0)))))
+
+;; True when bytes `[i, end)` of `s` are all zero (the writer's padding between the two loads).
+(def- xav-elf-zero-p ((s str) (i i64) (end i64)) -> bool
+  (cond ((fx>= i end) t) ((fx= (at s i) 0) (xav-elf-zero-p s (fx+ i 1) end)) (t nil)))
 
 ;; Find text end and table-data start by parsing PT_LOAD. A zero pair denotes an unsupported layout.
 (def- xav-elf-packed-layout ((s str)) -> (pair i64 i64)
@@ -131,7 +169,7 @@
               " (no dataflow check verifies its bytes)"))))))
 
 ;; Resolve a function's jump-table manifest to target blocks exactly as the dispatch verifier does.
-(def- xav-elf-jmap (jtbls (l2b xai-str-int-map) (fname str)) -> xai-jtbl-map
+(def xav-elf-jmap (jtbls (l2b xai-str-int-map) (fname str)) -> xai-jtbl-map
   (bind (ok _err jm _cl) (xav-amir-build-jtbl-map jtbls l2b fname (map) (map)) (if ok jm (map))))
 
 ;; Build one function's CFG and report its first unreachable instruction, or "" when every block is reached.
@@ -171,12 +209,16 @@
                  "re-encode MIR")))
 
 ;; Verify and re-encode the exact same parsed MIR, rejecting AIR-only dumps or unresolved external symbols.
-(def xav-elf-bind-form ((elf str) form (comp str) (td str)) -> str (!fs !exec)
+(def xav-elf-bind-form ((elf str) form0 (comp str) (td str)) -> str (!fs !exec)
+  (let ((ri (if (pairp form0) (xav-mir-dump-root-info (car form0)) nil))
+        (form (if (pairp form0) (list 'xa-air-mir-dump (nth 1 form0) (nth 2 form0) (nth 3 form0)
+                                      (xav-mir-dump-strip-ev-fns (nth 4 form0))) form0)))
   (cond
+    ((and (pairp ri) (fx= (xav-list-len form0) 6)) "rt-air-v1 requires linked-image verification, not packed ELF binding")
     ((fx= (car (xav-elf-packed-layout elf)) 0) "unsupported ELF layout (expected closed packed x86-64 ELF)")
-    ((not (and (pairp form) (fx= (xav-list-len form) 5)
-               (equal (xav-air-id (car form)) "xa-air-mir-dump") (pairp (nth 4 form))))
+    ((not (and (pairp form0) (pairp ri) (xav-mir-dump-len-ok-p ri form0) (equal (nth 0 ri) "x64") (pairp (nth 4 form0))))
      "ELF binding requires a nonempty x86-64 MIR dump")
+    ((not (null (xav-mir-dump-ev-err (nth 1 ri) (nth 4 form0)))) (str (xav-mir-dump-ev-err (nth 1 ri) (nth 4 form0))))
     (t
      (bind (ok msg _af _mf _mi) (xav-verify-air-form-rt form (xav-make-rt-tables-opts t))
        (let ((dead (if ok (xav-elf-dead-code-err (nth 4 form)) "")))
@@ -189,7 +231,7 @@
                 "MIR is not in the closed packed ELF profile"
                 (let ((out (xav-path-join td "elf-bind-expected")))
                   (bind (encoded why) (xav-elf-encode comp td code data out)
-                    (if encoded (xav-elf-bind-bytes elf (read-file out)) why))))))))))))
+                    (if encoded (xav-elf-bind-bytes elf (read-file out)) why)))))))))))))
 
 ;; Parse a single dump snapshot and bind it to a single candidate snapshot; I/O or reader errors reject.
 (def xav-elf-bind-files ((elf-path str) (mir-path str) (comp str) (td str)) -> str (!fs !exec !try)

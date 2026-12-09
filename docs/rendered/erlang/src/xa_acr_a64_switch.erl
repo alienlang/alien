@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 48 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 47 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_acr_a64_frame_bytes/0, xa_acr_a64_init_frame_bytes/0, xa_acr_a64_saved_x29_off/0, xa_acr_a64_saved_x30_off/0, xa_acr_a64_saved_x19_off/0, xa_acr_a64_saved_x20_off/0, xa_acr_a64_saved_x21_off/0, xa_acr_a64_saved_x22_off/0, xa_acr_a64_saved_x23_off/0, xa_acr_a64_saved_x24_off/0, xa_acr_a64_saved_x25_off/0, xa_acr_a64_saved_x26_off/0, xa_acr_a64_saved_x27_off/0, xa_acr_a64_saved_pad_off/0, xa_acr_a64_saved_d8_off/0, xa_acr_a64_saved_d9_off/0, xa_acr_a64_saved_d10_off/0, xa_acr_a64_saved_d11_off/0, xa_acr_a64_saved_d12_off/0, xa_acr_a64_saved_d13_off/0, xa_acr_a64_saved_d14_off/0, xa_acr_a64_saved_d15_off/0, xa_acr_a64_tc_reg/0, xa_acr_a64_hl_reg/0, xa_acr_a64_hp_reg/0, xa_acr_a64_tc_bytes/0, xa_acr_a64_tc_hp_off/0, xa_acr_a64_tc_hl_off/0, xa_acr_a64_tc_actor_off/0, xa_acr_a64_nil_val/0, xa_acr_a64_sys_write/0, xa_acr_a64_sys_exit_group/0, xa_acr_a64_sys_munmap/0, xa_acr_a64_sys_mmap/0, xa_acr_a64_sys_mprotect/0, xa_acr_a64_fail_exit_code/0, xa_acr_a64_tramp_exit_code/0, xa_acr_a64_switch_ir/0, xa_acr_a64_trampoline_ir/0, xa_acr_a64_init_frame_ir/0, xa_acr_a64_rt_init_frame_ir/0, xa_acr_a64_poll_ir/0, xa_acr_a64_madvise_ir/0, xa_acr_a64_dio_asm_ir/0, xa_acr_a64_switch_runtime_ir/0]).
+-export([xa_acr_a64_frame_bytes/0, xa_acr_a64_init_frame_bytes/0, xa_acr_a64_saved_x29_off/0, xa_acr_a64_saved_x30_off/0, xa_acr_a64_saved_x19_off/0, xa_acr_a64_saved_x20_off/0, xa_acr_a64_saved_x21_off/0, xa_acr_a64_saved_x22_off/0, xa_acr_a64_saved_x23_off/0, xa_acr_a64_saved_x24_off/0, xa_acr_a64_saved_x25_off/0, xa_acr_a64_saved_x26_off/0, xa_acr_a64_saved_x27_off/0, xa_acr_a64_saved_pad_off/0, xa_acr_a64_saved_d8_off/0, xa_acr_a64_saved_d9_off/0, xa_acr_a64_saved_d10_off/0, xa_acr_a64_saved_d11_off/0, xa_acr_a64_saved_d12_off/0, xa_acr_a64_saved_d13_off/0, xa_acr_a64_saved_d14_off/0, xa_acr_a64_saved_d15_off/0, xa_acr_a64_tc_reg/0, xa_acr_a64_hl_reg/0, xa_acr_a64_hp_reg/0, xa_acr_a64_tc_bytes/0, xa_acr_a64_tc_hp_off/0, xa_acr_a64_tc_hl_off/0, xa_acr_a64_tc_actor_off/0, xa_acr_a64_nil_val/0, xa_acr_a64_sys_write/0, xa_acr_a64_sys_exit_group/0, xa_acr_a64_sys_munmap/0, xa_acr_a64_sys_mmap/0, xa_acr_a64_sys_mprotect/0, xa_acr_a64_fail_exit_code/0, xa_acr_a64_tramp_exit_code/0, xa_acr_a64_switch_ir/0, xa_acr_a64_trampoline_ir/0, xa_acr_a64_init_frame_ir/0, xa_acr_a64_rt_init_frame_ir/0, xa_acr_a64_poll_ir/0, xa_acr_a64_madvise_ir/0, xa_acr_a64_switch_runtime_ir/0]).
 
 %% Return the byte size of the 16-byte-aligned AArch64 saved context frame (160 bytes).
 xa_acr_a64_frame_bytes() ->
@@ -321,18 +321,6 @@ xa_acr_a64_madvise_ir() ->
         [ret]
     ].
 
-%% Emit legacy AArch64 rt_acr_sys_epoll_wait stub solely to satisfy dead op 9 in acr-dirty-io.aln.
-%% Active epoll/eventfd/getsockname AArch64 syscall stubs live in acr-reactor.aln.
-xa_acr_a64_dio_asm_ir() ->
-    [
-        [lbl, "rt_acr_sys_epoll_wait"],
-        [movz, 4, 0, 0],
-        [movz, 5, 8, 0],
-        [movz, 8, 22, 0],
-        [svc, 0],
-        [ret]
-    ].
-
 %% Release an actor pin with acquire/release exclusives; tail-call recycle on the last pin.
 % local
 xa_acr_a64_desc_release_ir() ->
@@ -379,7 +367,7 @@ xa_acr_a64_clear_ir() ->
     _Th16 = xa_acr_a64_clear_pairs(0, 16, _Th15),
     al_cons([lbl, "rt_acr_clear_desc"], _Th16).
 
-%% Combine switch, polling, descriptor lifetime, and legacy syscall stubs for the native backend.
+%% Combine switch, polling, descriptor lifetime, and memory syscall stubs for the native backend.
 xa_acr_a64_switch_runtime_ir() ->
     xa_append_fast(
         xa_acr_a64_switch_ir(),
@@ -391,10 +379,7 @@ xa_acr_a64_switch_runtime_ir() ->
                     xa_acr_a64_poll_ir(),
                     xa_append_fast(
                         xa_acr_a64_desc_release_ir(),
-                        xa_append_fast(
-                            xa_acr_a64_clear_ir(),
-                            xa_append_fast(xa_acr_a64_madvise_ir(), xa_acr_a64_dio_asm_ir())
-                        )
+                        xa_append_fast(xa_acr_a64_clear_ir(), xa_acr_a64_madvise_ir())
                     )
                 )
             )

@@ -1264,6 +1264,223 @@
     (xa-append-fast (xa-air-rt-pal-sync-net-trampoline))
     (xa-append-fast (xa-air-rt-pal-sync-net-threads))))
 
+;; Emit the cold stock Linux ELF64 vDSO resolver. Other targets never call these helpers.
+(def- xa-air-rt-pal-vdso-resolver ()
+  '(
+    ;; Only native ELF startup records envp at the original kernel stack. C-main and --lib omit it.
+    (routine "rt_pal_vdso_ehdr" () -> (i64)
+      (attrs noguard)
+      (let ((p i64 (load i64 (i64->ptr (sym-addr "rt_cli_envp")) 0)))
+        (if (== p 0) (ret 0))
+        (while (!= (load i64 (i64->ptr p) 0) 0)
+          (set! p (+ p 8)))
+        (set! p (+ p 8))
+        (let ((i i64 0))
+          (while (< i 64)
+            (let ((tag i64 (load i64 (i64->ptr p) 0)))
+              (if (== tag 0) (ret 0))
+              (if (== tag 33) (ret (load i64 (i64->ptr p) 8))))
+            (set! i (+ i 1))
+            (set! p (+ p 16))))
+        (ret 0)))
+
+    ;; Use the kernel's checked user copy instead of dereferencing an unverified auxv address.
+    ;; No filesystem dependency; a missing/inaccessible page or unavailable pipe selects the syscall.
+    (routine "rt_pal_vdso_copy" ((dst i64) (src i64) (n i64)) -> (i64)
+      (attrs noguard)
+      (let ((fds ptr (alloca 8)))
+        (if (!= (sys pipe2 (ptr->i64 fds) 524288) 0) (ret 0))
+        (let ((rd i64 (zext i64 (load i32 fds 0)))
+              (wr i64 (zext i64 (load i32 fds 4)))
+              (got i64 0))
+          (if (== (sys write wr src n) n)
+            (set! got (sys read rd dst n)))
+          (sys-void close wr)
+          (sys-void close rd)
+          (ret (if (== got n) 1 0)))))
+
+    ;; Resolve a defined function in the bounded SysV dynsym table. Return zero or its offset and size.
+    (routine "rt_pal_vdso_symbol" ((page i64) (dyn i64) (dynsz i64) (loadva i64) (filesz i64)) -> (i64 i64)
+      (attrs noguard)
+      (let ((hash i64 -1) (symtab i64 -1) (strtab i64 -1) (strsz i64 0) (syment i64 0)
+            (i i64 0) (limit i64 (if (< filesz 4096) filesz 4096)))
+        (while (< i dynsz)
+          (let* ((ent ptr (i64->ptr (+ (+ page dyn) i)))
+                 (tag i64 (load i64 ent 0))
+                 (v i64 (load i64 ent 8))
+                 (off i64 (if (u>= v loadva) (- v loadva) -1)))
+            (if (== tag 0) (break))
+            (if (== tag 4) (set! hash off))
+            (if (== tag 5) (set! strtab off))
+            (if (== tag 6) (set! symtab off))
+            (if (== tag 10) (set! strsz v))
+            (if (== tag 11) (set! syment v)))
+          (set! i (+ i 16)))
+        (if (or (== i dynsz) (!= syment 24) (< hash 0) (> hash (- limit 8))
+                (< symtab 0) (> symtab limit) (< strtab 0) (> strtab limit)
+                (<= strsz 0) (> strsz (- limit strtab)))
+          (ret 0 0))
+        (let* ((h ptr (i64->ptr (+ page hash)))
+               (buckets i64 (zext i64 (load i32 h 0)))
+               (n i64 (zext i64 (load i32 h 4)))
+               (arm i64 (arch-id))
+               (name i64 (if (== arm 1) (val->i64 (data "rt_d_vdso_clock_a64"))
+                                        (val->i64 (data "rt_d_vdso_clock_x64")))))
+          (if (or (<= buckets 0) (<= n 1) (> (* (+ buckets n) 4) (- (- limit hash) 8))
+                  (> (* n 24) (- limit symtab)))
+            (ret 0 0))
+          (set! i 1)
+          (while (< i n)
+            (let* ((s ptr (i64->ptr (+ (+ page symtab) (* i 24))))
+                   (noff i64 (zext i64 (load i32 s 0)))
+                   (info i64 (zext i64 (load i8 s 4)))
+                   (shndx i64 (zext i64 (load i16 s 6)))
+                   (va i64 (load i64 s 8))
+                   (sz i64 (load i64 s 16))
+                   (off i64 (if (u>= va loadva) (- va loadva) -1)))
+              (if (and (or (== info 18) (== info 34)) (> shndx 0) (< shndx 65280)
+                       (> off 0) (< off filesz) (> sz 0) (<= sz (- filesz off))
+                       (or (== arm 0) (== (and off 3) 0))
+                       (< noff strsz))
+                (let ((ns i64 (+ (+ page strtab) noff)) (j i64 0))
+                  (while (and (< j (- strsz noff)) (< j 24))
+                    (let ((a i64 (zext i64 (load i8 (i64->ptr ns) j)))
+                          (b i64 (zext i64 (load i8 (i64->ptr name) j))))
+                      (if (!= a b) (break))
+                      (if (== a 0) (ret off sz)))
+                    (set! j (+ j 1))))))
+            (set! i (+ i 1)))
+          (ret 0 0))))
+
+    ;; Read only the first page of metadata. Require a single executable, file-backed load at offset zero.
+    (routine "rt_pal_vdso_lookup" ((base i64)) -> (i64)
+      (attrs noguard)
+      (if (or (<= base 0) (> base 9223372036854710272) (!= (and base 4095) 0)) (ret 0))
+      (let* ((bp ptr (alloca 4096)) (page i64 (ptr->i64 bp)))
+        (if (== (call "rt_pal_vdso_copy" page base 4096) 0) (ret 0))
+        (if (or (!= (zext i64 (load i32 bp 0)) 1179403647)
+                (!= (zext i64 (load i16 bp 4)) 258)
+                (!= (zext i64 (load i8 bp 6)) 1)
+                (!= (zext i64 (load i16 bp 16)) 3)
+                (!= (zext i64 (load i16 bp 18)) (if (== (arch-id) 1) 183 62))
+                (!= (zext i64 (load i32 bp 20)) 1)
+                (!= (zext i64 (load i16 bp 52)) 64)
+                (!= (zext i64 (load i16 bp 54)) 56))
+          (ret 0))
+        (let ((phoff i64 (load i64 bp 32)) (n i64 (zext i64 (load i16 bp 56)))
+              (loadva i64 0) (filesz i64 0) (dyn i64 -1) (dynva i64 0) (dynsz i64 0) (i i64 0))
+          (if (or (< phoff 64) (<= n 0) (> phoff (- 4096 (* n 56)))) (ret 0))
+          (while (< i n)
+            (let* ((p ptr (i64->ptr (+ (+ page phoff) (* i 56))))
+                   (tag i64 (zext i64 (load i32 p 0)))
+                   (off i64 (load i64 p 8)) (va i64 (load i64 p 16)) (sz i64 (load i64 p 32)))
+              (if (== tag 1)
+                (progn
+                  (if (or (!= filesz 0) (!= off 0) (< va 0) (< sz (+ phoff (* n 56)))
+                          (> sz 65536) (< (load i64 p 40) sz) (!= (zext i64 (load i32 p 4)) 5))
+                    (ret 0))
+                  (set! loadva va) (set! filesz sz)))
+              (if (== tag 2)
+                (progn
+                  (if (or (!= dyn -1) (< off 64) (<= sz 0) (!= (and sz 15) 0)) (ret 0))
+                  (set! dyn off) (set! dynva va) (set! dynsz sz))))
+            (set! i (+ i 1)))
+          (let ((limit i64 (if (< filesz 4096) filesz 4096)))
+            (if (or (< dyn 0) (> dyn limit) (u< dynva loadva) (!= (- dynva loadva) dyn)
+                    (> dynsz (- limit dyn)))
+              (ret 0)))
+          (let-mv ((off i64) (size i64)) (call "rt_pal_vdso_symbol" page dyn dynsz loadva filesz)
+            (if (== off 0) (ret 0))
+            ;; The first page is already checked. Check any further pages spanned by the function.
+            (let ((p i64 (if (< off 4096) 4096 (and off -4096))))
+              (while (< p (+ off size))
+                (if (== (call "rt_pal_vdso_copy" page (+ base p) 1) 0) (ret 0))
+                (set! p (+ p 4096))))
+            (ret (+ base off))))))
+   ))
+
+;; Emit stock clock dispatch and its compiler-visible builtin overrides. Keep all other targets on their old paths.
+(def- xa-air-rt-pal-vdso-clock ()
+  '(
+    ;; Cache misses as well as hits. Contending callers (including a fork child) need not wait for the probe.
+    (routine "rt_pal_vdso_probe" ((entry i64)) -> (i64)
+      (attrs noguard)
+      ;; A sandbox allowed to read the clock need not be allowed to create the probe's pipe.
+      (if (== (tc-load sandbox) 2) (ret 0))
+      (let-mv ((old i64) (won b1)) (cas i64 (i64->ptr entry) 0 0 -1)
+        (if (not won) (ret old))
+        (let ((fn i64 (call "rt_pal_vdso_lookup" (call "rt_pal_vdso_ehdr"))))
+          (store-rel i64 (i64->ptr entry) 0 (if (== fn 0) -2 fn))
+          (ret fn))))
+
+    ;; Fill the 16-byte timespec at ts_i for clock clk (0 realtime, 1 monotonic). Return 0 or a negative errno.
+    ;; Zero-libc Linux tries the cached vDSO entry first; a missing entry or nonzero vDSO result takes the syscall.
+    ;; libc-linked --lib and C-main objects call libc clock_gettime, which reads the vDSO itself: no probe syscalls.
+    (routine "rt_pal_vdso_gettime" ((clk i64) (ts_i i64)) -> (i64)
+      (attrs noguard)
+      (impl
+        (static (tailcall "rt_pal_vdso_gettime_raw" clk ts_i))
+        (linux-glibc
+          (if (== (sext i64 (trunc i32 (call-ext-raw "clock_gettime" 0 clk ts_i))) 0) (ret 0))
+          (ret (sys clock_gettime clk ts_i)))
+        (linux (tailcall "rt_pal_vdso_gettime_raw" clk ts_i))
+        (portable
+          (ret (sys clock_gettime clk ts_i)))))
+
+    ;; Kernel-only Linux reader behind rt_pal_vdso_gettime: cached vDSO entry, else the clock_gettime syscall.
+    (routine "rt_pal_vdso_gettime_raw" ((clk i64) (ts_i i64)) -> (i64)
+      (attrs noguard)
+      (impl
+        (linux
+          ;; ts_i is a pinned stack address, not a moving-heap pointer, across the C call.
+          (let* ((clo i64 (val->i64 (data "rt_vdso_clock_clo")))
+                 (entry i64 (+ clo 8))
+                 (fn i64 (load-acq i64 (i64->ptr entry) 0)))
+            (if (== fn 0) (set! fn (call "rt_pal_vdso_probe" entry)))
+            (if (and (> fn 0)
+                     (== (sext i64 (trunc i32 (val->i64
+                           (call-clo (i64->val (or clo 4)) (i64->val clk) (i64->val ts_i))))) 0))
+              (ret 0))
+            (ret (sys clock_gettime clk ts_i))))
+        (portable
+          (ret (sys clock_gettime clk ts_i)))))
+
+    ;; The PAL wave overrides the core/W1 routine in the merged runtime.
+    (routine "rt_b_sys_time_ns" () -> (val)
+      (call-void "rt_w1s_chk_cap" 1)
+      (let ((tot i64 0))
+        (impl
+          (apple (set! tot (call "rt_pal_clock_ns")))
+          (linux
+            ;; A pinned stack address held as i64, not a ptr live across the helper's safepoint (AIR rule P1).
+            (let ((ts-i i64 (ptr->i64 (alloca 16))))
+              (if (!= (call "rt_pal_vdso_gettime" 1 ts-i) 0) (ret (fix-word 0)))
+              (let ((sec i64 (load i64 (i64->ptr ts-i) 0)) (ns i64 (load i64 (i64->ptr ts-i) 8)))
+                (if (or (u> sec 9223372036) (u>= ns 1000000000)
+                        (and (== sec 9223372036) (> ns 854775807)))
+                  (ret (fix-word 0)))
+                (set! tot (+ (* sec 1000000000) ns)))))
+          (portable
+            (let* ((ts ptr (alloca 16))
+                   (rc i64 (sys clock_gettime 1 (ptr->i64 ts))))
+              (set! tot (+ (* (load i64 ts 0) 1000000000) (load i64 ts 8))))))
+        (if (and (>= tot 0) (== (sar (shl tot 3) 3) tot))
+          (ret (fix-word (shl tot 3))))
+        (ret (call-rt "rt_u64_to_val" tot))))
+
+    ;; sys-wall-seconds overrides the W1 routine the same way: CLOCK_REALTIME Unix seconds, or -1 on error or overflow.
+    (routine "rt_b_sys_wall_seconds" () -> (val)
+      (call-void "rt_w1s_chk_cap" 1)
+      (let ((ts-i i64 (ptr->i64 (alloca 16))))
+        (store i64 (i64->ptr ts-i) 0 0)
+        (store i64 (i64->ptr ts-i) 8 0)
+        (if (< (call "rt_pal_vdso_gettime" 0 ts-i) 0) (ret (fix-word -8)))
+        (let ((sec i64 (load i64 (i64->ptr ts-i) 0)))
+          (if (and (>= sec 0) (== (sar (shl sec 3) 3) sec))
+            (ret (fix-word (shl sec 3))))
+          (ret (fix-word -8)))))
+   ))
+
 ;; Bridge Linux memory, open, RNG, clock, and futex calls to native APIs.
 (def- xa-air-rt-pal-compat-memory-and-time ()
   '(
@@ -1932,7 +2149,9 @@
 ;; Return the complete list of Alien-S v2 PAL, FFI, and --lib lifecycle runtime routines.
 (def xa-air-rt-pal-routines ()
   (xa-air-rt-pal-concat
-    (list (xa-air-rt-pal-core-routines)
+    (list
+      (xa-air-rt-pal-vdso-resolver)
+      (xa-air-rt-pal-vdso-clock) (xa-air-rt-pal-core-routines)
           (xa-air-rt-pal-fs-routines)
           (xa-air-rt-pal-sync-net-routines)
           (xa-air-rt-pal-compat-routines)

@@ -1,0 +1,611 @@
+{
+  "schema": "alien.touch.app_shootout.v1",
+  "note": "Live app-level production shootout comparing AlienPic (AlienTouch Release) head-to-head against Apple SwiftUI on Apple Silicon M1 iOS 26 Simulator and Native Android SDK on Android 15 Emulator (SDK 35), plus Wave 11B 120 Hz physics, Wave 11D consumer primitives, Wave 11A-3 Lean 4 101/101 formal proofs, and Wave 11A-4 browser Wasm32 incremental Playground.",
+  "ios_26_m1_live_shootout": {
+    "hardware": "Apple Silicon M1 iOS 26 Simulator (iPhone 11 / iOS 26.0 & iPhone 17 Pro / iOS 26.2)",
+    "workload": "AlienPic editorial 10,000-photo journal: 5 cold launches (TTFF) + 240 live CADisplayLink frames (120 heavy scroll + 120 pinch-zoom/pan/heart)",
+    "alien_touch_release": {
+      "build_flags": "-O2 -DALIEN_TOUCH_RELEASE (stripped arm64)",
+      "stripped_binary_bytes": 340344,
+      "aot_dylib_bytes": 224336,
+      "cold_start_ttff_ms_runs": [
+        223.686,
+        155.488,
+        153.379,
+        159.636,
+        156.021
+      ],
+      "cold_start_ttff_median_ms": 156.0,
+      "full_run_ttff_ms": 151.775,
+      "boot_phys_footprint_median_mib": 30.48,
+      "peak_phys_footprint_mib": 38.07,
+      "frames_measured": 240,
+      "frame_p50_us": 225.0,
+      "frame_p95_us": 2577.0,
+      "frame_p99_us": 3305.0,
+      "frame_max_us": 7337.0,
+      "jank_120hz_pct": 0.0,
+      "amdp_reload_cold_l2d_ms": 2.12,
+      "amdp_reload_warm_d2l_ms": 0.76,
+      "amdp_reload_same_theme_ms": 0.12
+    },
+    "apple_swiftui_release": {
+      "build_flags": "swiftc -O -parse-as-library (stripped arm64; links system SwiftUI.framework)",
+      "stripped_binary_bytes": 169056,
+      "cold_start_ttff_ms_runs": [
+        203.73,
+        166.183,
+        172.663,
+        178.096,
+        181.227
+      ],
+      "cold_start_ttff_median_ms": 178.1,
+      "full_run_ttff_ms": 178.201,
+      "boot_phys_footprint_median_mib": 34.74,
+      "peak_phys_footprint_mib": 49.23,
+      "frames_measured": 240,
+      "frame_p50_us": 751.0,
+      "frame_p95_us": 1476.0,
+      "frame_p99_us": 4419.0,
+      "frame_max_us": 10537.0,
+      "jank_120hz_pct": 0.83,
+      "warm_rebuild_install_launch_ms": 2984.0
+    },
+    "alien_vs_swiftui_deltas": {
+      "ttff_speedup": 1.14,
+      "peak_memory_reduction_pct": 22.7,
+      "frame_p50_speedup": 3.34,
+      "frame_p99_speedup": 1.34,
+      "frame_max_speedup": 1.44,
+      "jank_120hz_pct_alien_vs_swiftui": "0.00% vs 0.83%",
+      "reload_speedup_cold_vs_swiftui": 1407.5,
+      "reload_speedup_warm_vs_swiftui": 3926.3
+    },
+    "alien_touch_zero_vm_aot_only": {
+      "build_flags": "-Os -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,-dead_strip (stripped arm64, 0 VM/reload/tape symbols)",
+      "zero_vm_symbols_audit": "PASS",
+      "stripped_binary_bytes_with_alienpic_aot": 337632,
+      "cold_start_ttff_ms_runs": [
+        134.719,
+        149.437,
+        119.482,
+        110.158,
+        104.608
+      ],
+      "cold_start_ttff_median_ms": 119.5,
+      "boot_phys_footprint_median_mib": 18.99,
+      "peak_phys_footprint_mib": 19.38,
+      "cadisplaylink_120hz_spring_and_hero_settled": true,
+      "ttff_speedup_vs_swiftui": 1.49,
+      "peak_memory_reduction_pct_vs_swiftui": 60.6
+    }
+  },
+  "android_15_sdk35_live_shootout": {
+    "hardware": "Android 15 Emulator (API 35, Material 3)",
+    "workload": "AlienPic editorial 10,000-photo journal: 5 cold force-stop launches (am start -W) + heavy 10K scroll + 2.4x pinch-zoom + heart tap",
+    "alien_touch_release": {
+      "ndk_release_arm64_so_bytes": 210840,
+      "classes_dex_bytes": 222228,
+      "cold_start_ttff_ms_runs": [
+        707,
+        170,
+        212,
+        203,
+        193
+      ],
+      "cold_start_ttff_median_ms": 203.0,
+      "boot_pss_median_kb": 22617,
+      "peak_pss_kb": 57429,
+      "peak_pss_mib": 56.08,
+      "ui_thread_frames_measured": 127,
+      "ui_thread_p50_us": 432.0,
+      "ui_thread_p95_us": 6992.0,
+      "ui_thread_p99_us": 7831.0,
+      "gfxinfo_p99_ms_swiftshader": 150.0,
+      "amdp_tcp_push_edit_ms": 1.28,
+      "amdp_wire_bytes": 104
+    },
+    "native_android_sdk": {
+      "classes_dex_bytes": 19292,
+      "cold_start_ttff_ms_runs": [
+        847,
+        675,
+        738,
+        776,
+        482
+      ],
+      "cold_start_ttff_median_ms": 738.0,
+      "boot_pss_median_kb": 18715,
+      "peak_pss_kb": 92424,
+      "peak_pss_mib": 90.26,
+      "gfxinfo_p99_ms_swiftshader": 200.0,
+      "rebuild_install_launch_ms": 5905.2
+    },
+    "alien_vs_native_android_deltas": {
+      "ttff_speedup": 3.64,
+      "peak_pss_reduction_pct": 37.9,
+      "amdp_reload_speedup": 4613.4
+    },
+    "alien_touch_zero_vm_aot_only": {
+      "build_flags": "NDK r27b aarch64-linux-android29 -Os -Wl,--gc-sections -Wl,-z,max-page-size=16384 -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY",
+      "zero_vm_symbols_audit": "PASS",
+      "stripped_runtime_so_bytes": 89752,
+      "stripped_with_42fn_alienpic_aot_so_bytes": 171344,
+      "stripped_vm_release_so_bytes": 118648,
+      "runtime_reduction_pct_vs_vm_release": 24.4
+    }
+  },
+  "cross_platform_engine_footprint_reference": {
+    "note": "Published release runtime engine size ranges for Flutter and React Native compared against AlienTouch's measured stripped release artifacts.",
+    "alientouch_ios_aot_dylib_kb": 224.3,
+    "alientouch_android_arm64_so_kb": 210.8,
+    "alientouch_wasm32_aot_gz9_kib": 12.4,
+    "flutter_release_engine_mb_typical": "8.4-15.0 (libflutter.so / Flutter.framework)",
+    "react_native_hermes_release_mb_typical": "11.5-20.0 (Hermes + React Native Fabric)"
+  },
+  "wave11_subsystems": {
+    "anim_120hz_physics": {
+      "module": "ext/touch/core/am_anim.{h,c} + lib/touch/anim.aln",
+      "engine_struct_bytes": 7192,
+      "libc_symbols": 0,
+      "slot_1_p50_us": 0.194,
+      "slot_16_p50_us": 2.424,
+      "slot_64_p50_us": 9.995,
+      "slot_64_budget_120hz_pct": 0.1538
+    },
+    "multi_file_incremental": {
+      "module": "lib/touch/inc_compile.aln",
+      "ten_module_30fn_median_edit_us": 14.6,
+      "scaling_25k_loc_1fn_edit_ms": 0.462
+    },
+    "browser_playground_wasm32": {
+      "module": "examples/alienpic/playground/touch_compiler_wasm.aln + alien_touch_vm_dev.wasm",
+      "cold_compile_ms": 262.5,
+      "noop_hash_skip_ms": 3.3,
+      "fast_1fn_amdp_ms": 27.96,
+      "fast_amdp_bytes": 176,
+      "wasm_apply_delta_exact": true,
+      "gh_pages_url": "https://alienlang.github.io/alien/playground/"
+    },
+    "consumer_ui_primitives_and_a11y": {
+      "module": "lib/touch/primitives.aln + ext/touch/core/am_primitives.{h,c}",
+      "grid_and_masonry_items_verified": 10000,
+      "alien_vs_c11_parity_rows": 33,
+      "gesture_reducer_air_allocs": 0
+    },
+    "lean4_formal_verification": {
+      "module": "lib/touch/verify_touch_theorems.lean",
+      "theorems_verified": 300,
+      "sorry_count": 0,
+      "init_only": true
+    },
+    "companion_pillar_bridges": {
+      "module": "lib/touch/bridges.aln",
+      "kinds": [
+        "touch.bridge.ml.v1",
+        "touch.bridge.audio.v1",
+        "touch.bridge.media.v1",
+        "touch.bridge.db.v1"
+      ],
+      "core_slab_bloat_bytes": 0
+    }
+  },
+  "wave12_subsystems": {
+    "live_host_120hz_physics": {
+      "ios": "AMUIKitHost.m ProMotion 120 Hz CADisplayLink (weak AMUIKitDisplayLinkProxy, 0 retain cycles, 0% idle CPU)",
+      "android": "am_jni_bridge.c per-slot AmAnimEngine + AlienTouchHost.tickPhysics + nativeSheetAnchor",
+      "web_wasm32": "am_wasm_exports.c + am_web_anim.mjs (42,856 B gz <= 48 KiB, exact 12,704 B stack, live on gh-pages /playground/)"
+    },
+    "layout_engine_v2": {
+      "modules": "ext/touch/core/am_layout_v2.{h,c} + lib/touch/layout_v2.aln",
+      "features": [
+        "O(log N) Fenwick variable-height LazyList + scroll-anchor",
+        "multi-line flex-wrap (NOWRAP/WRAP/WRAP_REVERSE + 6 align-content + 6 justify-content)",
+        "RTL/Bidi mirroring & logical insets"
+      ],
+      "c11_vs_alien_parity_vectors": 53,
+      "varlist_items_verified": 10000
+    },
+    "ambs_v2_streaming_and_aot_line_map": {
+      "modules": "ext/touch/core/am_ambp_stream.{h,c} + lib/touch/ambp_stream.aln",
+      "max_chunks": 64,
+      "aot_line_entry_bytes": 16,
+      "sticky_atomic_abort": true
+    },
+    "devtools_visual_inspector": {
+      "modules": "lib/touch/devtools.aln + examples/touch/touch_dev_daemon.aln --inspect",
+      "tabs": [
+        "Widget & Box",
+        "120 Hz & Physics",
+        "State AUTO_MIGRATE",
+        "64-Turn AmDevTape Scrubber + .aln Export"
+      ],
+      "external_cdn_deps": 0,
+      "release_bloat_bytes": 0
+    },
+    "lean4_formal_verification": {
+      "module": "lib/touch/verify_touch_theorems.lean",
+      "theorems_verified": 300,
+      "sorry_count": 0,
+      "init_only": true
+    }
+  },
+  "wave13_live_shootout_and_comparators": {
+    "ios_26_2_live_60fps_capture": {
+      "device": "Apple Silicon M1 iPhone 17 Pro (iOS 26.2)",
+      "touch_p50_ms": 0.15,
+      "touch_max_ms": 0.6,
+      "scroll_p50_ms": 0.29,
+      "scroll_max_ms": 6.33,
+      "live_104b_amdp_reload_ms": 9.07,
+      "swiftui_warm_rebuild_relaunch_ms": 3017.8,
+      "speedup_vs_swiftui": 333.0,
+      "state_preserved": true
+    },
+    "native_aot_vs_js_bridge_shootout": {
+      "workload": "AlienPic 10K interactive pinch turn (update + layout + diff + wire apply) & 64 simultaneous 120 Hz springs",
+      "alien_zero_vm_aot_pinch_p50_us": 34.14,
+      "alien_zero_vm_aot_pinch_p99_us": 51.43,
+      "rn_v8_json_bridge_pinch_p50_us": 22.49,
+      "rn_v8_json_bridge_pinch_p99_us": 132.0,
+      "p99_tail_speedup_vs_js_bridge": 2.57,
+      "alien_anim_64_springs_p50_us": 5.91,
+      "alien_anim_64_springs_p99_us": 6.93,
+      "alien_anim_64_springs_pct_120hz": 0.071
+    },
+    "matched_comparators": {
+      "android_jetpack_compose": "bench/touch/comparators/android-compose/AlienPicComposeActivity.kt",
+      "react_native_hermes": "bench/touch/comparators/react-native/AlienPicRNApp.js",
+      "ios_swiftui": "bench/touch/comparators/ios-swiftui/PulseFeedApp.swift",
+      "android_views": "bench/touch/comparators/android-native/PulseFeedActivity.kt"
+    },
+    "wave13_subsystems": {
+      "design_doc": "docs/TOUCH-PROTOCOL-V2-DESIGN.md (unanimous 3-way review approved)",
+      "layout_v2_and_ambs_v2_e2e": "AmLayoutStyle.layout_flags (0 B growth) + Pass-1 persisted wrap_line + single-pass RTL mirror + shared AmAmbsHostGate across iOS/Android/Web",
+      "wasm32_aot_core_gz_bytes": 32917,
+      "wasm32_release_gz_bytes": 46235,
+      "wasm32_release_stack_bytes": 12704,
+      "live_devtools_and_aot_cli": "devtools-http loopback HUD (--live) + touch_cli build --release --aot-only + O(log N) touch_cli symbolicate",
+      "companion_pillar_studio": "examples/alienpic/studio/ (touch.bridges + live ext/ml_mobile AMPK A8_32/Q8_0 kernels, 0 B core bloat)",
+      "lean4_theorems_verified": 277
+    }
+  },
+  "wave14_db_varlist_and_live_verification": {
+    "wave14_db_alienpic_2_0": {
+      "engine": "Embedded AlienDB (db.store MVCC) + AlienDB Mobile ADML v1 WAL (lib/db_mobile/log.aln) via touch.bridge.db.v1",
+      "db_wasm_gz9_bytes": 145592,
+      "cold_ui_shell_gz9_bytes": 77388,
+      "glue_gz9_bytes": 6141,
+      "core_plus_app_aot_gz9_bytes": 47477,
+      "e2e_flows_passed": 20,
+      "wasm_ip_hits": 0,
+      "core_bloat_bytes": 0,
+      "layout_v2_live": "header LTR/RTL toggle + wrapping world filter chips via dynamic pack-layout-flags"
+    },
+    "wave14e_direct_arm64_m1_layout_v2": {
+      "workload": "2,000 live LTR<->RTL flex-wrap toggles (dynamic pack-layout-flags + 18-arg make-style)",
+      "direct_arm64_p50_us": 0.542,
+      "clang_o2_p50_us": 0.583,
+      "ratio_vs_clang_o2": 1.076,
+      "fe_aln_loc": 1686
+    },
+    "wave14b_studio_v2": {
+      "ml_mobile": "vision IMAGE_ENCODE AMPK v1 PLAN/MEMPLAN/TENSORS validated via ext/ml_mobile/ampk_validate.c + ampk_plan.c",
+      "db_mobile": "AI-tag commits persisted & torn-tail crash-recovered via lib/db_mobile/log.aln (ADML v1)",
+      "core_bloat_bytes": 0
+    },
+    "wave14c_varlist_primitives_and_lean4": {
+      "design_doc": "docs/TOUCH-VARLIST-PRIM-DESIGN.md (v3 unanimous 3-way review approved)",
+      "wasm32_release_gz_bytes": 48411,
+      "wasm32_release_stack_bytes": 12704,
+      "slab_growth_bytes": 0,
+      "cli_a11y_lint": "examples/touch/touch_cli.aln a11y-lint [--strict] (0 B release impact)",
+      "lean4_theorems_verified": 277
+    },
+    "wave14d_android15_ndk_r27b_live_check": {
+      "device": "Android 15 Emulator (SDK 35, NDK r27b Wave 14C runtime)",
+      "gesture_frames": 169,
+      "gesture_p50_us": 291.0,
+      "gesture_max_us": 1900.0,
+      "scroll_frames": 105,
+      "scroll_p50_us": 489.0,
+      "amdp_delta_bytes": 104,
+      "state_preserved": true
+    }
+  },
+  "wave15_perf_alienpic21_studio3_and_lean202": {
+    "wave15a_core_perf_and_wasm32_oz": {
+      "apple_silicon_zero_vm_aot_pinch_p50_us": 14.04,
+      "apple_silicon_zero_vm_aot_pinch_p99_us": 18.38,
+      "speedup_vs_rn_v8_json_bridge_p50": 1.6,
+      "speedup_vs_rn_v8_json_bridge_p99": 7.18,
+      "x86_64_instructions_reduction_pct": -15.9,
+      "x86_64_branch_miss_reduction_pct": -32.7,
+      "w1_to_w5_p50_reduction_pct_range": "-8.0% to -42.8%",
+      "am_runtime_c_loc": 1500,
+      "wasm32_release_raw_bytes": 104698,
+      "wasm32_release_gz6_bytes": 45343,
+      "wasm32_gz6_reclaimed_bytes": 3068,
+      "wasm32_release_stack_witness_bytes": 12704,
+      "wasm32_ip_hits": 0
+    },
+    "wave15b_alienpic_2_1": {
+      "live_url": "https://alienlang.github.io/alien/alienpic/",
+      "a11y_lint_strict_findings": 0,
+      "e2e_flows_passed": 23,
+      "cold_ui_shell_gz9_bytes": 78871,
+      "glue_gz9_bytes": 6140,
+      "features": "AM_EV_SWIPE right Like / left Bookmark to AlienDB, AM_PRES_SHEET Bottom-Sheet Comment Drawer, sticky world header, >=44pt touch targets"
+    },
+    "wave15c_studio_v3_all_4_pillars": {
+      "ml_mobile": "131072 B vision AMPK v1 PLAN+MEMPLAN + ext/ml_mobile A8_32/Q8_0 dot (5.764 vs f32 5.765)",
+      "db_mobile": "134 B ADML v1 WAL torn-tail crash recovery + ADMS/ADMN/ADMK SimFs reboot reopen",
+      "audio_rt": "40394 B freestanding C11 48kHz stereo shutter DSP kernel on aligned slab (L=0.70/R=0.50)",
+      "mobile_media": "pure-Alien JPEG 640x480 decode -> 64x64 RGBA -> lossless WebP 12286 B pixel-exact round-trip",
+      "core_bloat_bytes": 0
+    },
+    "wave15d_lean202_and_multitarget_cli": {
+      "lean4_public_theorems_verified": 202,
+      "lean4_total_theorems_verified": 210,
+      "cli_target_all_alienpic_artifacts": {
+        "ios_arm64_o_bytes": 75244,
+        "android_arm64_o_bytes": 87536,
+        "app_aot_wasm_bytes": 60148,
+        "vm_reload_tape_symbols": 0
+      }
+    }
+  },
+  "wave16_binary_size_redteam_alienpic22_aot_and_lean227": {
+    "wave16a_wasm32_lto_and_db_mobile_consolidation": {
+      "wasm32_release_raw_bytes": 96975,
+      "wasm32_release_gz6_bytes": 44040,
+      "wasm32_gz6_reclaimed_vs_wave14_bytes": 4371,
+      "wasm32_release_stack_witness_bytes": 13536,
+      "wasm32_dev_raw_bytes": 123436,
+      "wasm32_dev_gz6_bytes": 54907,
+      "wasm32_ip_hits": 0,
+      "alienpic_db_wasm_delta_raw_bytes": -23450,
+      "alienpic_db_wasm_delta_gz9_bytes": -8458,
+      "alienpic_db_engine": "pure lib/db_mobile/{log,registers,search_norm} (0 desktop db.store, 0 B core bloat)"
+    },
+    "wave16b_redteam_and_100pct_host_loc_hygiene": {
+      "providers": [
+        "Claude Opus",
+        "GPT Sol",
+        "Gemini 3.1 Pro"
+      ],
+      "verified_fixes_with_regressions": 6,
+      "max_touch_file_loc": 1958,
+      "host_splits_loc": {
+        "AMUIKitHost.m": "2937 -> 1908",
+        "am_ios_reconciler.c": "2530 -> 1958",
+        "AlienViewReconciler.java": "2290 -> 1800",
+        "am_jni_bridge.c": "2186 -> 1678"
+      },
+      "core_web_js_gz9_bytes": 24456,
+      "core_web_js_gz6_bytes": 24537,
+      "slice_w_host_tests_passed": 115
+    },
+    "wave16c_alienpic_2_2": {
+      "live_url": "https://alienlang.github.io/alien/alienpic/",
+      "a11y_lint_strict_findings": 0,
+      "e2e_flows_passed": 25,
+      "cold_ui_shell_gz9_bytes": 79883,
+      "glue_gz9_bytes": 6136,
+      "features": "live fold-v1 BM25 search bar + Top #id jump, Pull-to-Refresh HLC LWW multi-device sync (ADML-OP-SYNC-MERGE)"
+    },
+    "wave16d_direct_arm64_and_wasm32_aot": {
+      "apple_silicon_alienpic22_direct_arm64_pinch_p50_us": 11.58,
+      "apple_silicon_alienpic22_direct_arm64_pinch_p99_us": 14.5,
+      "apple_silicon_alienpic22_clang_o2_pinch_p50_us": 12.29,
+      "apple_silicon_alienpic22_clang_o2_pinch_p99_us": 15.33,
+      "speedup_direct_arm64_vs_rn_v8_p50": 1.94,
+      "speedup_direct_arm64_vs_rn_v8_p99": 9.1,
+      "apple_silicon_tap_like_direct_arm64_p50_us": 0.33,
+      "apple_silicon_tap_like_clang_o2_p50_us": 0.42,
+      "speedup_tap_like_vs_clang_o2": 1.27,
+      "wasm32_aot_adversarial_parity_cases": 33,
+      "wasm32_aot_core_plus_alienpic_gz9_bytes": 39769
+    },
+    "wave16e_lean227": {
+      "lean4_public_theorems_verified": 227,
+      "lean4_total_theorems_verified": 235
+    }
+  },
+  "wave17_leaf_arm64_native_parity_cli_live_ios_and_lean252": {
+    "wave17a_leaf_arm64_and_wasm32_aot": {
+      "new_leaf_arm64_stubs": [
+        "STUB-CSTR",
+        "STUB-VAL-EQ",
+        "STUB-STR-EQ",
+        "STUB-STR-CAT",
+        "STUB-STR-FROM-INT"
+      ],
+      "apple_silicon_alienpic22_direct_arm64_pinch_p50_us": 11.17,
+      "apple_silicon_alienpic22_direct_arm64_pinch_p99_us": 12.08,
+      "apple_silicon_alienpic22_clang_o2_pinch_p50_us": 11.71,
+      "apple_silicon_alienpic22_clang_o2_pinch_p99_us": 14.33,
+      "speedup_vs_clang_o2_pinch_p50": 1.049,
+      "speedup_vs_clang_o2_pinch_p99": 1.186,
+      "speedup_vs_rn_v8_pinch_p50": 2.01,
+      "speedup_vs_rn_v8_pinch_p99": 10.93,
+      "apple_silicon_alienpic22_direct_arm64_scroll_p50_us": 10.92,
+      "apple_silicon_alienpic22_clang_o2_scroll_p50_us": 11.88,
+      "speedup_vs_clang_o2_scroll_p50": 1.088,
+      "wasm32_aot_adversarial_parity_cases": 34,
+      "wasm32_aot_core_plus_alienpic_gz9_bytes": 39776
+    },
+    "wave17b_native_3platform_parity_and_studio_v4": {
+      "ios_swiftui_db_bridge": "AlienPicLocalDbStore (UserDefaults + BM25 search + 60-bit HLC LWW + touch.bridge.db.v1, Xcode 27 Swift 6 -warnings-as-errors)",
+      "android_m3_db_bridge": "AlienPicLocalDb (SharedPreferences + BM25 search + HLC LWW + non-reentrant EffectHandler, javac --release 8 -Xlint:all -Werror)",
+      "studio_v4_pillars": "ml_mobile + db_mobile (ADML/SimFs + Wave 1 AQL query/group + live-query SHA-256 dedup + 120-bit XOR Merkle sync_tree) + audio_rt + mobile_media (0 B core bloat)"
+    },
+    "wave17c_cli_dx_playground_a11y_and_e2e28": {
+      "cli_subcommands_added": [
+        "doctor",
+        "bench",
+        "replay"
+      ],
+      "playground_a11y_strict_findings": 0,
+      "alienpic_a11y_strict_findings": 0,
+      "alienpic_e2e_flows_passed": 28,
+      "cold_ui_shell_gz9_bytes": 79884,
+      "glue_gz9_bytes": 6141,
+      "gh_pages_wasm_ip_hits": 0
+    },
+    "wave17d_live_ios26_capture_and_host_fix": {
+      "device": "iPhone 17 Pro (iOS 26.2 Simulator, Apple Silicon ARM64)",
+      "live_fix": "AMUIKitHost.m dispatchCommittedEffects on textChanged:, toggleChanged:, and modalDismiss (instant BM25 search)",
+      "screens_verified": [
+        "Feed + HLC 1 + BM25 Top #2",
+        "AM_PRES_SHEET Comment Drawer",
+        "Photo Detail + SwiftUI WorldCard",
+        "Native iOS 26.2 Light Mode"
+      ]
+    },
+    "wave17e_lean252_and_redteam_pass2": {
+      "lean4_public_theorems_verified": 252,
+      "lean4_total_theorems_verified": 260,
+      "split_host_audit": "Opus (4 iOS headers CLEAN) + Gemini (am_jni_v2_prim.h CLEAN) + defensive overlayGet guard in AlienReconcilerSupport.java"
+    }
+  },
+  "wave18_leaf_arm64_web_bundle_studio_v5_maturation_and_lean277": {
+    "wave18a_leaf_arm64_core_luts_and_wasm32_let_prop": {
+      "core_c_opts": [
+        "am_protocol.h O(1) 30-entry prop default/valid LUTs",
+        "am_vm.c cold noinline mk_vnode_oom_slow & profile range hoist",
+        "am_layout.c ctz64 keep_mask fast path"
+      ],
+      "new_leaf_arm64_stubs": [
+        "STUB-MK-VNODE (argc==2 152B)",
+        "STUB-MK-EFFECT (kind 1..5 24B)",
+        "STUB-STR-BYTE-LEN (-19)",
+        "STUB-STRUCT-TAG-OF (-20)"
+      ],
+      "apple_silicon_alienpic22_direct_arm64_pinch_p50_us": 10.29,
+      "apple_silicon_alienpic22_direct_arm64_pinch_p99_us": 12.75,
+      "apple_silicon_alienpic22_clang_o2_pinch_p50_us": 11.33,
+      "apple_silicon_alienpic22_clang_o2_pinch_p99_us": 15.21,
+      "speedup_vs_clang_o2_pinch_p50": 1.101,
+      "speedup_vs_clang_o2_pinch_p99": 1.193,
+      "speedup_vs_rn_v8_pinch_p50": 2.18,
+      "speedup_vs_rn_v8_pinch_p99": 10.35,
+      "apple_silicon_alienpic22_direct_arm64_scroll_p50_us": 9.71,
+      "apple_silicon_alienpic22_clang_o2_scroll_p50_us": 10.83,
+      "speedup_vs_clang_o2_scroll_p50": 1.115,
+      "release_vm_wasm_raw_bytes": 95973,
+      "release_vm_wasm_gz9_bytes": 43788,
+      "aot_core_wasm_raw_bytes": 75402,
+      "aot_core_wasm_gz9_bytes": 33728,
+      "wasm32_aot_adversarial_parity_cases": 38
+    },
+    "wave18b_web_consolidation_and_size_gate": {
+      "consolidated_core_js_file": "alien_touch_web.mjs",
+      "consolidated_core_js_gz9_bytes": 22395,
+      "http_module_fetches_eliminated": 6,
+      "cold_ui_shell_gz9_bytes": 77959,
+      "shell_glue_gz9_bytes": 6136,
+      "size_budget_gate_files_audited_zero_bloat": 63,
+      "gh_pages_wasm_ip_hits": 0
+    },
+    "wave18c_studio_v5_all_4_pillars": {
+      "db_mobile_sync": "2-device Phone<->Tablet requester/responder Merkle sync (SyncManager + sync-respond, 4 rows, HLC LWW PK2=950, identical 120-bit root)",
+      "audio_rt_w2": "adsp_w6_comp_lim 32-frame lookahead stereo dB compressor + brickwall peak limiter (48 kHz/128f, +6 dBFS clamped <= 1.01f)",
+      "ml_mobile_track5": "ampk_verify_hash streaming XXH64 integrity (AMPK_OK intact, fail-closed on 1-bit tamper) + Q8_0/A8_32 classification",
+      "core_bloat_bytes": 0
+    },
+    "wave18d_maturation_3provider_audit": {
+      "providers": [
+        "Opus 4.6",
+        "GPT-5.5",
+        "Gemini 3.1 Pro"
+      ],
+      "packs_audited": 6,
+      "fixes_landed": [
+        "touch_cli.aln replay ml<0 AMMR guard",
+        "fe.aln mirtype-same? MEIf schema unification",
+        "am_vm.c mk_vnode_oom_slow explicit rt_err(AM_ERR_OOM)"
+      ],
+      "clean_packs": [
+        "am_codec.c+am_anim.c+am_ambp_stream.c",
+        "touch_dev_daemon+posix+inc_compile",
+        "AlienPicNativeViews.swift+AlienPicActivity.java"
+      ]
+    },
+    "wave18e_lean277_and_docs_sync": {
+      "lean4_public_theorems_verified": 277,
+      "lean4_total_theorems_verified": 285
+    }
+  },
+  "wave19_sub10us_arm64_wasm_dedup_studio_v6_audit_and_lean300": {
+    "wave19a_sub10us_arm64_and_wasm32_stubs": {
+      "core_c_opts": [
+        "am_vm.c scalar-hoisted LE nursery provenance fast path (_Static_assert guarded)",
+        "am_reconcile.c 8-byte non-string AmTProp compare + matched-parent ordered-children skip",
+        "am_layout.c non-string lay_fill fast path + _Static_assert AmTBind memcpy"
+      ],
+      "new_leaf_arm64_stubs": [
+        "STUB-STRUCT-PRED (-21, cid>=0 & cid<0 shift-16, 1 work)",
+        "STUB-FREEZE (-22, leaf fixnum/imm/VNode)",
+        "STUB-MK-VNODE extended to argc 2..6 all-nil optional args"
+      ],
+      "new_leaf_wasm32_stubs": [
+        "__w_mk_effect (kinds 1..5, cap_mask _Static_assert, LZ77-aligned locals)",
+        "__w_freeze (leaf fixnum/imm/VNode)",
+        "i32.load8_u arena_id header reads"
+      ],
+      "apple_silicon_m4_pro_alienpic22_direct_arm64_pinch_p50_us": 9.42,
+      "apple_silicon_m4_pro_alienpic22_direct_arm64_pinch_p99_us": 12.12,
+      "apple_silicon_m4_pro_alienpic22_clang_o2_pinch_p50_us": 10.25,
+      "apple_silicon_m4_pro_alienpic22_clang_o2_pinch_p99_us": 13.12,
+      "speedup_vs_clang_o2_pinch_p50": 1.088,
+      "speedup_vs_clang_o2_pinch_p99": 1.083,
+      "speedup_vs_rn_v8_pinch_p50": 2.39,
+      "speedup_vs_rn_v8_pinch_p99": 10.89,
+      "apple_silicon_m4_pro_w3_lazy10k_direct_arm64_p50_us": 2.00,
+      "apple_silicon_m4_pro_w3_lazy10k_clang_o2_p50_us": 2.12
+    },
+    "wave19b_wasm_dedup_and_playground_bundler": {
+      "wasm_helper_dedup": "AM_WASM_OUTLINE_HELPERS (30 TU-duplicated Wasm helpers -> 0; native static inline unchanged) + vn_fill_body noinline under __wasm__ + drop dead w_i59_op/w_struct_pred & custom target_features",
+      "release_vm_wasm_raw_bytes": 92445,
+      "release_vm_wasm_gz9_bytes": 42999,
+      "release_vm_wasm_stack_bytes": 13536,
+      "aot_core_wasm_raw_bytes": 71403,
+      "aot_core_wasm_gz9_bytes": 32694,
+      "alienpic_app_aot_wasm_raw_bytes": 52739,
+      "alienpic_app_aot_wasm_gz9_bytes": 14186,
+      "dev_vm_wasm_raw_bytes": 116704,
+      "dev_vm_wasm_gz9_bytes": 52802,
+      "shared_bundler_module": "lib/touch/web_bundle.aln (auto-derived multi-decl exports, import verification, template-safe)",
+      "cold_ui_shell_gz9_bytes": 75411,
+      "core_plus_app_aot_gz9_bytes": 46880,
+      "playground_consolidated_core_js": "alien_touch_web.mjs (0 split core files shipped, 15/15 Playground E2E PASS)",
+      "size_budget_gate_files_audited_zero_bloat": 64,
+      "gh_pages_wasm_ip_hits": 0
+    },
+    "wave19c_studio_v6_all_4_pillars": {
+      "db_mobile_admc_v1": "8 ADMC v1 binary packets (1,411 B), canonical req re-encode parity, AdmcBadCrc tamper rejection on req & resp, 4 rows, LWW PK2=950",
+      "ml_mobile_track6_ffi": "1-layer Llama 3.2 GGUF v3 -> packer_plan (131 KiB) + ampk_ffi_open/append/vocab==258/decode_bits/close + live-slot ABA rejection",
+      "audio_rt_biquad8_xfade": "adsp_w1_biquad8 ADSP_ERR_UNSTABLE pole rejection + cur_pos+8 64-frame dual-instance bank crossfade (0.50 -> smooth ramp -> +-0.25) + ext/audio_rt/web/ glue",
+      "core_bloat_bytes": 0
+    },
+    "wave19d_3provider_audit_and_hardening": {
+      "independent_reviewers": 3,
+      "files_audited": 10,
+      "confirmed_fixes_landed": 6,
+      "fixes_landed": [
+        "am_reconcile.c am_reconcile_recovery AM_ROLLOVER_LIMIT guard",
+        "aot_wasm32.aln emit-tail-fuel fuel<=1 parity (mutation-verified)",
+        "fe.aln duplicate/non-final case default rejection",
+        "fe.aln cross-table generated helper collision checks",
+        "touch_cli.aln fail-closed malformed/overlong replay tape & --aot-only target validation",
+        "touch_cli.aln recursive lexical env capture in subst-env-expr for a11y-lint"
+      ],
+      "wasm32_aot_adversarial_parity_cases": 49
+    },
+    "wave19e_lean300_and_docs_sync": {
+      "lean4_public_theorems_verified": 300,
+      "lean4_total_theorems_verified": 308
+    }
+  }
+}

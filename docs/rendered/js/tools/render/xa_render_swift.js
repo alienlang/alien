@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 70 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 73 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -133,7 +133,7 @@ function xarSwEscapeStr(s) {
   return xarSwEscapeStrLoop(s, 0n, al_len(s), 0n, null);
 }
 
-/** Neutralize both `* /` and `/*` (plus NUL/newlines/bad UTF-8) inside nested Swift/Kotlin block comments. */
+/** Neutralize both `* /` and `/ *` (plus NUL/newlines/bad UTF-8) inside nested Swift/Kotlin block comments. */
 // local
 /** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} seg @returns {string} */
 function xarSkSanitizeBlkLoop(s, i, n, seg, acc) {
@@ -147,10 +147,15 @@ function xarSkSanitizeBlkLoop(s, i, n, seg, acc) {
     const cc = al_at(s, i);
     if (((cc === 0n) || (cc === 10n) || (cc === 13n))) {
       return xarSkSanitizeBlkLoop(s, al_wrap((i + 1n)), n, al_wrap((i + 1n)), cons(" ", xarCgeFlush(s, seg, i, acc)));
-    } else if (((cc === 42n) && (al_wrap((i + 1n)) < n) && (al_at(s, al_wrap((i + 1n))) === 47n))) {
-      return xarSkSanitizeBlkLoop(s, al_wrap((i + 2n)), n, al_wrap((i + 2n)), cons("* /", xarCgeFlush(s, seg, i, acc)));
-    } else if (((cc === 47n) && (al_wrap((i + 1n)) < n) && (al_at(s, al_wrap((i + 1n))) === 42n))) {
-      return xarSkSanitizeBlkLoop(s, al_wrap((i + 2n)), n, al_wrap((i + 2n)), cons("/ *", xarCgeFlush(s, seg, i, acc)));
+    } else if (((al_wrap((i + 1n)) < n) &&
+      al_truthy((() => {
+        const d = al_at(s, al_wrap((i + 1n)));
+        return (
+          (al_bool((cc === 42n)) && al_bool((d === 47n))) ||
+          (al_bool((cc === 47n)) && al_bool((d === 42n)))
+        );
+      })()))) {
+      return xarSkSanitizeBlkLoop(s, al_wrap((i + 1n)), n, al_wrap((i + 1n)), cons(" ", xarCgeFlush(s, seg, al_wrap((i + 1n)), acc)));
     } else if ((cc >= 128n)) {
       const k = xarUtf8SeqLen(s, i, n);
       if ((k > 0n)) {
@@ -164,24 +169,99 @@ function xarSkSanitizeBlkLoop(s, i, n, seg, acc) {
   }
 }
 
-/** Make text safe inside a Swift or Kotlin block comment (where `/*` nests). */
+/** Make text safe inside a Swift or Kotlin block comment (where `/ *` nests). */
 /** @param {string} s @returns {string} */
 function xarSkSanitizeBlkCmt(s) {
   return xarSkSanitizeBlkLoop(s, 0n, al_len(s), 0n, null);
 }
 
-/** Insert `?` on a rendered Swift/Kotlin type before any trailing ` /* ... * /` comment, avoiding `??`. */
+/** Skip a Swift/Kotlin nested `/ * ... * /` block comment starting right after its opening `/ *`. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} cdepth @returns {bigint} */
+function xarSkSkipBlkCmt(s, i, n, cdepth) {
+  if (((cdepth <= 0n) || (i >= n))) {
+    return i;
+  } else if (((al_wrap((i + 2n)) <= n) && al_truthy(stringEqAt(s, i, "/*")))) {
+    return xarSkSkipBlkCmt(s, al_wrap((i + 2n)), n, al_wrap((cdepth + 1n)));
+  } else if (((al_wrap((i + 2n)) <= n) && al_truthy(stringEqAt(s, i, "*/")))) {
+    return xarSkSkipBlkCmt(s, al_wrap((i + 2n)), n, al_wrap((cdepth - 1n)));
+  } else {
+    return xarSkSkipBlkCmt(s, al_wrap((i + 1n)), n, cdepth);
+  }
+}
+
+/**
+ * Index of the first top-level ` / * ` trailing comment outside every `[...]`, `<...>`, and `(...)`
+ * of rendered Swift/Kotlin type `s` (ignoring `->` and nested `/ * ... * /`), or -1.
+ */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} depth @returns {bigint} */
+function xarSkTopCmt(s, i, n, depth) {
+  if ((i >= n)) {
+    return -1n;
+  } else if (((depth === 0n) && (al_wrap((i + 4n)) <= n) && al_truthy(stringEqAt(s, i, " /* ")))) {
+    return i;
+  } else if (((al_wrap((i + 2n)) <= n) && al_truthy(stringEqAt(s, i, "/*")))) {
+    return xarSkTopCmt(s, xarSkSkipBlkCmt(s, al_wrap((i + 2n)), n, 1n), n, depth);
+  } else if (((al_wrap((i + 2n)) <= n) && al_truthy(stringEqAt(s, i, "->")))) {
+    return xarSkTopCmt(s, al_wrap((i + 2n)), n, depth);
+  } else if (al_truthy((() => {
+    const c = al_at(s, i);
+    return (al_bool((c === 91n)) || (al_bool((c === 60n)) || al_bool((c === 40n))));
+  })())) {
+    return xarSkTopCmt(s, al_wrap((i + 1n)), n, al_wrap((depth + 1n)));
+  } else if (al_truthy((() => {
+    const c = al_at(s, i);
+    return (al_bool((c === 93n)) || (al_bool((c === 62n)) || al_bool((c === 41n))));
+  })())) {
+    return xarSkTopCmt(s, al_wrap((i + 1n)), n, ((depth > 0n) ? al_wrap((depth - 1n)) : 0n));
+  } else {
+    return xarSkTopCmt(s, al_wrap((i + 1n)), n, depth);
+  }
+}
+
+/** True when `->` appears at top level (outside `[...]`, `<...>`, `(...)`, and `/ * ... * /`) in Swift/Kotlin type `s`. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} depth @returns {boolean} */
+function xarSkTopArrowP(s, i, n, depth) {
+  if ((i >= n)) {
+    return null;
+  } else if (((al_wrap((i + 2n)) <= n) && al_truthy(stringEqAt(s, i, "/*")))) {
+    return xarSkTopArrowP(s, xarSkSkipBlkCmt(s, al_wrap((i + 2n)), n, 1n), n, depth);
+  } else if (((al_wrap((i + 2n)) <= n) && al_truthy(stringEqAt(s, i, "->")))) {
+    if ((depth === 0n)) {
+      return true;
+    } else {
+      return xarSkTopArrowP(s, al_wrap((i + 2n)), n, depth);
+    }
+  } else if (al_truthy((() => {
+    const c = al_at(s, i);
+    return (al_bool((c === 91n)) || (al_bool((c === 60n)) || al_bool((c === 40n))));
+  })())) {
+    return xarSkTopArrowP(s, al_wrap((i + 1n)), n, al_wrap((depth + 1n)));
+  } else if (al_truthy((() => {
+    const c = al_at(s, i);
+    return (al_bool((c === 93n)) || (al_bool((c === 62n)) || al_bool((c === 41n))));
+  })())) {
+    return xarSkTopArrowP(s, al_wrap((i + 1n)), n, ((depth > 0n) ? al_wrap((depth - 1n)) : 0n));
+  } else {
+    return xarSkTopArrowP(s, al_wrap((i + 1n)), n, depth);
+  }
+}
+
+/** Insert `?` on a rendered Swift/Kotlin type before any top-level trailing ` / * ... * /` comment, avoiding `??`. */
 /** @param {string} inner @returns {string} */
 function xarSkMakeOptional(inner) {
-  const cp = stringFind(inner, " /* ", 0n);
+  const n = al_len(inner);
+  const cp = xarSkTopCmt(inner, 0n, n, 0n);
   const base = ((cp >= 0n) ? al_sub(inner, 0n, cp) : inner);
-  const tail_2 = ((cp >= 0n) ? al_sub(inner, cp, al_len(inner)) : "");
+  const tail_2 = ((cp >= 0n) ? al_sub(inner, cp, n) : "");
   const blen = al_len(base);
-  const opt = (((blen > 0n) && (al_at(base, al_wrap((blen - 1n))) === 63n)) ? base : (al_truthy(xarStrContainsP(base, "->")) ? ("(" + base + ")?") : (base + "?")));
+  const opt = (al_truthy(xarSkTopArrowP(base, 0n, blen, 0n)) ? ("(" + base + ")?") : (((blen > 0n) && (al_at(base, al_wrap((blen - 1n))) === 63n)) ? base : (base + "?")));
   return (opt + tail_2);
 }
 
-/** Format a Swift/Kotlin `/* 'a | 'b * /` singleton symbol comment with nested `/*` and `* /` neutralized. */
+/** Format a Swift/Kotlin `/ * 'a | 'b * /` singleton symbol comment with nested `/ *` and `* /` neutralized. */
 /** @returns {string} */
 function xarSkSymCmt(names) {
   const joined = stringJoin(

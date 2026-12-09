@@ -4,7 +4,7 @@
     params-parse-multipart params-parse-json params-parse-body params-body-kind
     params-get-scalar params-get-multi ctx-query-param ctx-body-param
     ctx-query-param-multi ctx-body-param-multi params-effective-method
-    params-check-headers params-error-status)
+    params-check-headers params-check-headers-mask params-error-status)
   (import result :as res)
   (import mvc.core :as core)
   (import mvc.types :as mvc)
@@ -44,10 +44,11 @@
   (def- fast-utf8-p ((s str)) -> bool
     (or (ascii-clean-p s 0 (len s)) (scan/valid-utf8-p s)))
 
-  (def- field-add ((acc FormAcc) (spelling str) (value str)) -> (res/Result FormAcc core/ParamErr)
+  ;; clean is t when the caller proved both strings are ASCII (a %-free ASCII form body), so UTF-8 holds by construction.
+  (def- field-add ((acc FormAcc) (spelling str) (value str) (clean bool)) -> (res/Result FormAcc core/ParamErr)
     (let ((raw (formacc-raw acc)))
       (cond
-        ((not (and (fast-utf8-p spelling) (fast-utf8-p value)))
+        ((not (or clean (and (fast-utf8-p spelling) (fast-utf8-p value))))
          (bad 'bad-utf8 "invalid parameter UTF-8"))
         ((or (fx> (len spelling) (MAX-KEY-BYTES)) (fx>= (core/rawparams-raw-count raw) (MAX-FORM-FIELDS)))
          (bad 'param-limit "too many fields or key too long"))
@@ -89,37 +90,43 @@
              (if (or (fx< hi 0) (fx< lo 0)) nil
                (unescape s (fx+ j 3) (strbuf-push-byte! (strbuf-push-slice! out s i j) (fx+ (fx* hi 16) lo)))))))))
 
-  (def- decode ((s str)) -> (? str)
+  ;; Decode one form component: '+' to space, then percent escapes (skipped when the whole input has no '%').
+  (def- decode ((s str) (no-pct bool)) -> (? str)
     (let ((s1 (if (fx< (bytes-find-byte s 0 43) 0) s (plus-copy s 0 (strbuf-new (len s))))))
-      (if (fx< (bytes-find-byte s1 0 37) 0) s1 (unescape s1 0 (strbuf-new (len s1))))))
+      (if (or no-pct (fx< (bytes-find-byte s1 0 37) 0)) s1 (unescape s1 0 (strbuf-new (len s1))))))
 
-  (def- url-fields ((s str) (i i64) (n i64) (acc FormAcc)) -> (res/Result core/RawParams core/ParamErr)
+  ;; Split s[i..n) on '&' and '='; clean (an ASCII input without '%') skips the per-field '%' and UTF-8 scans.
+  (def- url-fields ((s str) (i i64) (n i64) (acc FormAcc) (clean bool)) -> (res/Result core/RawParams core/ParamErr)
     (if (fx>= i n) (res/Ok (formacc-raw acc))
       (let* ((amp (bytes-find-byte s i 38))
              (end (if (fx< amp 0) n amp)))
-        (if (fx= i end) (url-fields s (fx+ end 1) n acc)
-          (let* ((eq0 (bytes-find-byte s i 61))
-                 (has-eq (and (fx>= eq0 i) (fx< eq0 end)))
-                 (key (decode (sub s i (if has-eq eq0 end))))
-                 (value (if has-eq (decode (sub s (fx+ eq0 1) end)) "")))
+        (if (fx= i end) (url-fields s (fx+ end 1) n acc clean)
+          (let* ((eq0 (bytes-find-byte-in s i end 61))
+                 (has-eq (fx>= eq0 i))
+                 (key (decode (sub s i (if has-eq eq0 end)) clean))
+                 (value (if has-eq (decode (sub s (fx+ eq0 1) end) clean) "")))
             (if (or (null key) (null value)) (bad 'bad-escape "invalid percent escape")
-              (match (field-add acc key value)
+              (match (field-add acc key value clean)
                 ((res/Err e) (res/Err e))
-                ((res/Ok next) (url-fields s (fx+ end 1) n next)))))))))
+                ((res/Ok next) (url-fields s (fx+ end 1) n next clean)))))))))
+
+  ;; True iff s is pure ASCII with no percent escape, so every decoded field is ASCII (valid UTF-8) as well.
+  (def- clean-form-p ((s str) (n i64)) -> bool
+    (and (fx< (bytes-find-byte s 0 37) 0) (ascii-clean-p s 0 n)))
 
   (def params-parse-query ((s str)) -> (res/Result core/RawParams core/ParamErr)
     (let ((n (len s)))
       (cond
         ((fx= n 0) (res/Ok (core/rawparams-empty)))
         ((fx> n (wt/WEB-MAX-REQ-LINE)) (bad 'too-large "query too large"))
-        (t (url-fields s 0 n (empty-form))))))
+        (t (url-fields s 0 n (empty-form) (clean-form-p s n))))))
 
   (def params-parse-form ((s str)) -> (res/Result core/RawParams core/ParamErr)
     (let ((n (len s)))
       (cond
         ((fx= n 0) (res/Ok (core/rawparams-empty)))
         ((fx> n (wt/WEB-DEFAULT-BODY-BYTES)) (bad 'too-large "form too large"))
-        (t (url-fields s 0 n (empty-form))))))
+        (t (url-fields s 0 n (empty-form) (clean-form-p s n))))))
 
   (def- multipart-fields ((xs (list upload/MultipartPart)) (acc FormAcc)) -> (res/Result core/RawParams core/ParamErr)
     (if (null xs) (res/Ok (formacc-raw acc))
@@ -129,7 +136,7 @@
         (cond
           ((not (equal (upload/multipartpart-filename part) "")) (bad 'bad-part "expected a multipart text field"))
           ((null key) (bad 'bad-escape "invalid multipart field name"))
-          (t (match (field-add acc key (upload/multipartpart-data part))
+          (t (match (field-add acc key (upload/multipartpart-data part) nil)
                ((res/Err e) (res/Err e))
                ((res/Ok next) (multipart-fields (cdr xs) next))))))))
 
@@ -250,9 +257,9 @@
                  (cond ((equal lo "sec-fetch-site") 4) ((equal lo "content-length") 16) (t 0))))))
       (else 0)))
 
-  ;; Scan request headers for duplicate singleton fields using a 7-bit mask (zero heap allocation).
-  (def- check-headers ((hs (list (pair str str))) (seen i64)) -> (res/Result bool core/ParamErr)
-    (if (null hs) (res/Ok t)
+  ;; Scan request headers for duplicate singleton fields using a 7-bit mask (bit 8 = content-type, zero heap allocation).
+  (def- check-headers ((hs (list (pair str str))) (seen i64)) -> (res/Result i64 core/ParamErr)
+    (if (null hs) (res/Ok seen)
       (let* ((raw (car (car hs))) (bit (singleton-bit raw)))
         (cond
           ((fx= bit 0) (check-headers (cdr hs) seen))
@@ -260,5 +267,12 @@
            (res/Err (core/make-paramerr 'duplicate-header (wt/ascii-lower raw) "duplicate singleton header")))
           (t (check-headers (cdr hs) (fxor seen bit)))))))
 
+  ;; Validate singleton headers and return the observed 7-bit header mask (bit 8 indicates Content-Type presence).
+  (def params-check-headers-mask ((req wt/WebReq)) -> (res/Result i64 core/ParamErr)
+    (check-headers (wt/webreq-headers req) 0))
+
+  ;; Validate that no singleton request header appears more than once.
   (def params-check-headers ((req wt/WebReq)) -> (res/Result bool core/ParamErr)
-    (check-headers (wt/webreq-headers req) 0)))
+    (match (check-headers (wt/webreq-headers req) 0)
+      ((res/Ok _) (res/Ok t))
+      ((res/Err e) (res/Err e)))))

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 183 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 185 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -698,7 +698,8 @@ func xaireFactValidStrP(s any) bool {
 		alEqual(s, "noescape"))
 }
 
-// Parses a single AIR fact annotation: bare fact name or structured `(kind K)`, `(tag N)`, `(range LO HI)`, `(len-of V)`.
+// Parses a single AIR fact annotation: bare fact name or structured `(kind K)`, `(tag N)`, `(range LO HI)`, `(len-of V)`,
+// and the W13-C claims `(len-lin K (C P) ...)` and `(shape NAME)`; the internal `(cert ...)` wrapper is rejected.
 func xaireParseFact(form any) XaaeParseRes {
 	if symbolp(form) {
 		s := alStr(form)
@@ -745,11 +746,62 @@ func xaireParseFact(form any) XaaeParseRes {
 			} else {
 				return xaireErr("invalid len-of in fact")
 			}
+		} else if (alEqual(hd, "len-lin") && (n >= 2)) {
+			return xaireParseLenLin(form)
+		} else if (alEqual(hd, "shape") && (n == 2)) {
+			nm := xaireIdentStr(nth(1, form))
+			if (stringp(nm) && (alLen(nm) > 0)) {
+				return xaireOk([]any{"shape", nm})
+			} else {
+				return xaireErr("invalid shape in fact")
+			}
+		} else if alEqual(hd, "cert") {
+			return xaireErr("air-parse: reserved (cert ...) fact")
 		} else {
 			return xaireErr("invalid fact form")
 		}
 	} else {
 		return xaireErr("invalid fact form")
+	}
+}
+
+// Parses a W13-C `(len-lin K (C P) ...)` claim (Section 7.2 schema: integer `|K| < 2^40`, `K >= 0` without peers, at
+// most 4 peer terms with `1 <= C <= 2^16` naming SSA values) into `("len-lin" K (C "P") ...)`; the claim is inert
+// and only checked dynamically under `--check-facts`.
+func xaireParseLenLin(form any) XaaeParseRes {
+	k := nth(1, form)
+	ts := xaireParseLenLinTerms(alTail(alTail(form)), nil)
+	if (numberp(k) &&
+		(!f64p(k)) &&
+		(k < 1099511627776) &&
+		(k > -1099511627776) &&
+		(!(alEq(ts, alSym("bad")))) &&
+		(pairp(ts) || (k >= 0)) &&
+		(xaireListLen(ts) <= 4)) {
+		return xaireOk(alCons("len-lin", alCons(k, ts)))
+	} else {
+		return xaireErr("invalid len-lin in fact")
+	}
+}
+
+// `(C "P")` peer terms of a parsed `len-lin` form, or 'bad.
+func xaireParseLenLinTerms(xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else if (pairp(alHead(xs)) &&
+		alTruthy(xaireProperListP(alHead(xs))) &&
+		(xaireListLen(alHead(xs)) == 2) &&
+		numberp(nth(0, alHead(xs))) &&
+		(!(f64p(nth(0, alHead(xs))))) &&
+		(nth(0, alHead(xs)) >= 1) &&
+		(nth(0, alHead(xs)) <= 65536) &&
+		stringp(xaireValIdentStr(nth(1, alHead(xs))))) {
+		return xaireParseLenLinTerms(
+			alTail(xs),
+			alCons([]any{nth(0, alHead(xs)), xaireValIdentStr(nth(1, alHead(xs)))}, acc),
+		)
+	} else {
+		return alSym("bad")
 	}
 }
 
@@ -3163,6 +3215,22 @@ func xairePackedRtSpec(rname string) any {
 		return alCons(2, u8VecRef)
 	case "rt_b_u8_vec_set", "rt_fbip_u8_vec_set":
 		return alCons(3, u8VecSet)
+	case "rt_b_u8_vec_u16_at":
+		return alCons(2, u8VecU16At)
+	case "rt_b_u8_vec_u32_at":
+		return alCons(2, u8VecU32At)
+	case "rt_b_u8_vec_u56_at":
+		return alCons(2, u8VecU56At)
+	case "rt_b_u8_vec_set_u16", "rt_fbip_u8_vec_set_u16":
+		return alCons(3, u8VecSetU16)
+	case "rt_b_u8_vec_set_u32", "rt_fbip_u8_vec_set_u32":
+		return alCons(3, u8VecSetU32)
+	case "rt_b_u8_vec_set_u56", "rt_fbip_u8_vec_set_u56":
+		return alCons(3, u8VecSetU56)
+	case "rt_b_u8_vec_copy", "rt_fbip_u8_vec_copy":
+		return alCons(5, u8VecCopy)
+	case "rt_b_u8_vec_fill", "rt_fbip_u8_vec_fill":
+		return alCons(4, u8VecFill)
 	case "rt_b_u8_vec_sum":
 		return alCons(1, u8VecSum)
 	case "rt_b_u8_vec_find":
@@ -3221,6 +3289,14 @@ func xairePackedRtSpec(rname string) any {
 		return alCons(1, i64Ctz)
 	case "rt_b_i64_clz":
 		return alCons(1, i64Clz)
+	case "rt_b_crc32_ieee_str":
+		return alCons(4, crc32IeeeStr)
+	case "rt_b_crc32_ieee_u8_vec":
+		return alCons(4, crc32IeeeU8Vec)
+	case "rt_b_adler32_update":
+		return alCons(4, adler32Update)
+	case "rt_b_adler32_combine":
+		return alCons(3, adler32Combine)
 	default:
 		return nil
 	}
@@ -3485,6 +3561,8 @@ func xaireByteOp(key string) any {
 		return []any{"rt_b_bytes_find_byte", 3, alSym("find")}
 	case "bytes-find-non-ascii", "rt_b_bytes_find_non_ascii":
 		return []any{"rt_b_bytes_find_non_ascii", 2, alSym("non-ascii")}
+	case "bytes-find-html-special", "rt_b_bytes_find_html_special":
+		return []any{"rt_b_bytes_find_html_special", 2, alSym("html")}
 	case "bytes-find-byte-in", "rt_b_bytes_find_byte_in":
 		return []any{"rt_b_bytes_find_byte_in", 4, alSym("find-in")}
 	case "bytes-find-json-special", "rt_b_bytes_find_json_special":
@@ -3574,6 +3652,8 @@ func xaireByteIndexed(op AlSym, width any, text string, args XaaeAnyList, dgen X
 		return alValues(true, []any{bytesSkipWs(text, i)})
 	} else if alEq(op, alSym("atom")) {
 		return alValues(true, []any{bytesScanAtom(text, i)})
+	} else if alEq(op, alSym("html")) {
+		return alValues(true, []any{bytesFindHtmlSpecial(text, i)})
 	} else if alEq(op, alSym("non-ascii")) {
 		if ((i < 0) || (i > alLen(text))) {
 			return alValues(nil, []any{alSym("trap"), "bounds", "Index out of bounds"})

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 147 fns, 18 structs | 89 effectful]
+// [Alien pure view (rust) | 148 fns, 18 structs | 89 effectful]
 // effects: spawn=11
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -174,10 +174,11 @@ pub mod acr_h2 {
         pub recv_win: i64,
         pub recv_consumed: i64,
         pub headers_done: bool,
+        pub interim: i64,
     }
 
-    pub fn make_h2clistream(reply_to: Pid<H2ClientReply>, method: String, status: i64, headers: HashMap<String, String>, body_chunks: Vec<String>, recv_bytes: i64, clen: i64, recv_win: i64, recv_consumed: i64, headers_done: bool) -> H2CliStream {
-        H2CliStream { reply_to, method, status, headers, body_chunks, recv_bytes, clen, recv_win, recv_consumed, headers_done }
+    pub fn make_h2clistream(reply_to: Pid<H2ClientReply>, method: String, status: i64, headers: HashMap<String, String>, body_chunks: Vec<String>, recv_bytes: i64, clen: i64, recv_win: i64, recv_consumed: i64, headers_done: bool, interim: i64) -> H2CliStream {
+        H2CliStream { reply_to, method, status, headers, body_chunks, recv_bytes, clen, recv_win, recv_consumed, headers_done, interim }
     }
 
     /// A client request with an assigned stream ID waiting for a peer MAX_CONCURRENT_STREAMS slot.
@@ -335,11 +336,11 @@ pub mod acr_h2 {
                     (&buf[al_wrap((9 + plen))..blen] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
                 };
                 let frame = make_h2frame(ftype, flags, sid, payload);
-                let __xar_t18_tmp883 = hp::validate_h2_frame(frame);
-                if (__xar_t18_tmp883).is_none() {
+                let __xar_t18_tmp887 = hp::validate_h2_frame(frame);
+                if (__xar_t18_tmp887).is_none() {
                     acr_h2::H2FrameDecodeRes::H2FrameOk(frame, rest)
                 } else {
-                    let verr = __xar_t18_tmp883;
+                    let verr = __xar_t18_tmp887;
                     acr_h2::H2FrameDecodeRes::H2FrameErr(head(verr), tail(verr))
                 }
             }
@@ -638,11 +639,11 @@ pub mod acr_h2 {
         if (n == 0) {
             true
         } else {
-            let __xar_t18_tmp883 = transport_write(tr, data, timeout_ms);
-            if (__xar_t18_tmp883).is_none() {
+            let __xar_t18_tmp887 = transport_write(tr, data, timeout_ms);
+            if (__xar_t18_tmp887).is_none() {
                 None
             } else {
-                let wrote = __xar_t18_tmp883;
+                let wrote = __xar_t18_tmp887;
                 if (wrote <= 0) {
                     None
                 } else if (wrote >= n) {
@@ -658,11 +659,11 @@ pub mod acr_h2 {
     // local
     // !caps: (!io !actors)
     fn transport_read_more(tr: H2Transport, rem: i64, timeout_ms: i64, chunks: Vec<String>) -> H2exactres {
-        let __xar_t18_tmp883 = transport_read(tr, hp::fx_max(4096, rem), timeout_ms);
-        if (__xar_t18_tmp883).is_none() {
+        let __xar_t18_tmp887 = transport_read(tr, hp::fx_max(4096, rem), timeout_ms);
+        if (__xar_t18_tmp887).is_none() {
             h2exacteof()
         } else {
-            let chunk = __xar_t18_tmp883;
+            let chunk = __xar_t18_tmp887;
             let n = chunk.len();
             if (n == 0) {
                 h2exacteof()
@@ -712,9 +713,9 @@ pub mod acr_h2 {
 
     /// Return the :method string from an HTTP/2 request record.
     pub fn acr_h2_req_method(req: H2ReqMap) -> String {
-        let __xar_t18_tmp883 = req;
-        if (true && ((__xar_t18_tmp883).contains_key(&(sym(":method"))))) {
-            let m = ((__xar_t18_tmp883).get(&(sym(":method"))).cloned()).expect("record key present");
+        let __xar_t18_tmp887 = req;
+        if (true && ((__xar_t18_tmp887).contains_key(&(sym(":method"))))) {
+            let m = ((__xar_t18_tmp887).get(&(sym(":method"))).cloned()).expect("record key present");
             m
         } else {
             panic!("{}", "Match failure");
@@ -723,9 +724,9 @@ pub mod acr_h2 {
 
     /// Return the :path string from an HTTP/2 request record.
     pub fn acr_h2_req_path(req: H2ReqMap) -> String {
-        let __xar_t18_tmp883 = req;
-        if (true && ((__xar_t18_tmp883).contains_key(&(sym(":path"))))) {
-            let p = ((__xar_t18_tmp883).get(&(sym(":path"))).cloned()).expect("record key present");
+        let __xar_t18_tmp887 = req;
+        if (true && ((__xar_t18_tmp887).contains_key(&(sym(":path"))))) {
+            let p = ((__xar_t18_tmp887).get(&(sym(":path"))).cloned()).expect("record key present");
             p
         } else {
             panic!("{}", "Match failure");
@@ -734,9 +735,9 @@ pub mod acr_h2 {
 
     /// Return the :scheme string from an HTTP/2 request record.
     pub fn acr_h2_req_scheme(req: H2ReqMap) -> String {
-        let __xar_t18_tmp883 = req;
-        if (true && ((__xar_t18_tmp883).contains_key(&(sym(":scheme"))))) {
-            let s = ((__xar_t18_tmp883).get(&(sym(":scheme"))).cloned()).expect("record key present");
+        let __xar_t18_tmp887 = req;
+        if (true && ((__xar_t18_tmp887).contains_key(&(sym(":scheme"))))) {
+            let s = ((__xar_t18_tmp887).get(&(sym(":scheme"))).cloned()).expect("record key present");
             s
         } else {
             panic!("{}", "Match failure");
@@ -745,9 +746,9 @@ pub mod acr_h2 {
 
     /// Return the :authority string from an HTTP/2 request record.
     pub fn acr_h2_req_authority(req: H2ReqMap) -> String {
-        let __xar_t18_tmp883 = req;
-        if (true && ((__xar_t18_tmp883).contains_key(&(sym(":authority"))))) {
-            let a = ((__xar_t18_tmp883).get(&(sym(":authority"))).cloned()).expect("record key present");
+        let __xar_t18_tmp887 = req;
+        if (true && ((__xar_t18_tmp887).contains_key(&(sym(":authority"))))) {
+            let a = ((__xar_t18_tmp887).get(&(sym(":authority"))).cloned()).expect("record key present");
             a
         } else {
             panic!("{}", "Match failure");
@@ -756,9 +757,9 @@ pub mod acr_h2 {
 
     /// Return the :headers map from an HTTP/2 request record.
     pub fn acr_h2_req_headers(req: H2ReqMap) -> HashMap<String, String> {
-        let __xar_t18_tmp883 = req;
-        if (true && ((__xar_t18_tmp883).contains_key(&(sym(":headers"))))) {
-            let h = ((__xar_t18_tmp883).get(&(sym(":headers"))).cloned()).expect("record key present");
+        let __xar_t18_tmp887 = req;
+        if (true && ((__xar_t18_tmp887).contains_key(&(sym(":headers"))))) {
+            let h = ((__xar_t18_tmp887).get(&(sym(":headers"))).cloned()).expect("record key present");
             h
         } else {
             panic!("{}", "Match failure");
@@ -767,9 +768,9 @@ pub mod acr_h2 {
 
     /// Return the :body string from an HTTP/2 request record.
     pub fn acr_h2_req_body(req: H2ReqMap) -> String {
-        let __xar_t18_tmp883 = req;
-        if (true && ((__xar_t18_tmp883).contains_key(&(sym(":body"))))) {
-            let b = ((__xar_t18_tmp883).get(&(sym(":body"))).cloned()).expect("record key present");
+        let __xar_t18_tmp887 = req;
+        if (true && ((__xar_t18_tmp887).contains_key(&(sym(":body"))))) {
+            let b = ((__xar_t18_tmp887).get(&(sym(":body"))).cloned()).expect("record key present");
             b
         } else {
             panic!("{}", "Match failure");
@@ -778,9 +779,9 @@ pub mod acr_h2 {
 
     /// Return the :status code from an HTTP/2 response record.
     pub fn acr_h2_resp_status(resp: H2RespMap) -> i64 {
-        let __xar_t18_tmp883 = resp;
-        if (true && ((__xar_t18_tmp883).contains_key(&(sym(":status"))))) {
-            let s = ((__xar_t18_tmp883).get(&(sym(":status"))).cloned()).expect("record key present");
+        let __xar_t18_tmp887 = resp;
+        if (true && ((__xar_t18_tmp887).contains_key(&(sym(":status"))))) {
+            let s = ((__xar_t18_tmp887).get(&(sym(":status"))).cloned()).expect("record key present");
             s
         } else {
             panic!("{}", "Match failure");
@@ -789,9 +790,9 @@ pub mod acr_h2 {
 
     /// Return the :headers map from an HTTP/2 response record.
     pub fn acr_h2_resp_headers(resp: H2RespMap) -> HashMap<String, String> {
-        let __xar_t18_tmp883 = resp;
-        if (true && ((__xar_t18_tmp883).contains_key(&(sym(":headers"))))) {
-            let h = ((__xar_t18_tmp883).get(&(sym(":headers"))).cloned()).expect("record key present");
+        let __xar_t18_tmp887 = resp;
+        if (true && ((__xar_t18_tmp887).contains_key(&(sym(":headers"))))) {
+            let h = ((__xar_t18_tmp887).get(&(sym(":headers"))).cloned()).expect("record key present");
             h
         } else {
             panic!("{}", "Match failure");
@@ -800,9 +801,9 @@ pub mod acr_h2 {
 
     /// Return the :body string from an HTTP/2 response record.
     pub fn acr_h2_resp_body(resp: H2RespMap) -> String {
-        let __xar_t18_tmp883 = resp;
-        if (true && ((__xar_t18_tmp883).contains_key(&(sym(":body"))))) {
-            let b = ((__xar_t18_tmp883).get(&(sym(":body"))).cloned()).expect("record key present");
+        let __xar_t18_tmp887 = resp;
+        if (true && ((__xar_t18_tmp887).contains_key(&(sym(":body"))))) {
+            let b = ((__xar_t18_tmp887).get(&(sym(":body"))).cloned()).expect("record key present");
             b
         } else {
             panic!("{}", "Match failure");
@@ -811,9 +812,9 @@ pub mod acr_h2 {
 
     /// Return the request trailer fields (kept apart from :headers so trailers never override them).
     pub fn acr_h2_req_trailers(req: H2ReqMap) -> HashMap<String, String> {
-        let __xar_t18_tmp883 = req;
-        if (true && ((__xar_t18_tmp883).contains_key(&(sym(":trailers"))))) {
-            let tr = ((__xar_t18_tmp883).get(&(sym(":trailers"))).cloned()).expect("record key present");
+        let __xar_t18_tmp887 = req;
+        if (true && ((__xar_t18_tmp887).contains_key(&(sym(":trailers"))))) {
+            let tr = ((__xar_t18_tmp887).get(&(sym(":trailers"))).cloned()).expect("record key present");
             tr
         } else {
             panic!("{}", "Match failure");
@@ -917,36 +918,36 @@ pub mod acr_h2 {
             let ev = head(evs);
             if (ev < 0) {
                 {
-                    let __xar_t18_tmp883 = so;
-                    if (__xar_t18_tmp883).is_none() {
+                    let __xar_t18_tmp887 = so;
+                    if (__xar_t18_tmp887).is_none() {
                         None;
                     } else {
-                        let s = __xar_t18_tmp883;
+                        let s = __xar_t18_tmp887;
                         send(s, h2srvctlack());
                     }
                 }
-                let __xar_t18_tmp883 = co;
-                if (__xar_t18_tmp883).is_none() {
+                let __xar_t18_tmp887 = co;
+                if (__xar_t18_tmp887).is_none() {
                     None;
                 } else {
-                    let c = __xar_t18_tmp883;
+                    let c = __xar_t18_tmp887;
                     send(c, acr_h2::H2ClientCmd::H2CliCtlAck);
                 }
             } else {
                 {
-                    let __xar_t18_tmp883 = so;
-                    if (__xar_t18_tmp883).is_none() {
+                    let __xar_t18_tmp887 = so;
+                    if (__xar_t18_tmp887).is_none() {
                         None;
                     } else {
-                        let s = __xar_t18_tmp883;
+                        let s = __xar_t18_tmp887;
                         send(s, h2srvwriterev(al_wrap(al_div(ev, 2)), (ev & 1)));
                     }
                 }
-                let __xar_t18_tmp883 = co;
-                if (__xar_t18_tmp883).is_none() {
+                let __xar_t18_tmp887 = co;
+                if (__xar_t18_tmp887).is_none() {
                     None;
                 } else {
-                    let c = __xar_t18_tmp883;
+                    let c = __xar_t18_tmp887;
                     send(c, acr_h2::H2ClientCmd::H2CliWriterEv(al_wrap(al_div(ev, 2)), (ev & 1)));
                 }
             }
@@ -1355,11 +1356,11 @@ pub mod acr_h2 {
                     make_readframeres(sym("eof"), None, 0, "", "")
                 } else if false {
                     let frame = make_h2frame(ftype, flags, sid, payload);
-                    let __xar_t18_tmp883 = hp::validate_h2_frame(frame);
-                    if (__xar_t18_tmp883).is_none() {
+                    let __xar_t18_tmp887 = hp::validate_h2_frame(frame);
+                    if (__xar_t18_tmp887).is_none() {
                         make_readframeres(sym("ok"), frame, 0, "", buf2)
                     } else {
-                        let verr = __xar_t18_tmp883;
+                        let verr = __xar_t18_tmp887;
                         make_readframeres(sym("err"), None, head(verr), tail(verr), "")
                     }
                 } else {
@@ -1428,14 +1429,14 @@ pub mod acr_h2 {
     // local
     // !caps: (!io !actors !e)
     fn srv_worker_run(handler: impl Fn(H2ReqMap) -> H2RespMap, writer: Pid<H2writercmd>, coord: Pid<H2srvcoordmsg>, sid: i64, req: H2ReqMap) -> bool {
-        let __xar_t18_tmp883 = handler(req);
-        if (mapp(__xar_t18_tmp883) &&
-            ((__xar_t18_tmp883).contains_key(&(sym(":status")))) &&
-            ((__xar_t18_tmp883).contains_key(&(sym(":headers")))) &&
-            ((__xar_t18_tmp883).contains_key(&(sym(":body"))))) {
-            let status = ((__xar_t18_tmp883).get(&(sym(":status"))).cloned()).expect("record key present");
-            let hdrs = ((__xar_t18_tmp883).get(&(sym(":headers"))).cloned()).expect("record key present");
-            let body = ((__xar_t18_tmp883).get(&(sym(":body"))).cloned()).expect("record key present");
+        let __xar_t18_tmp887 = handler(req);
+        if (mapp(__xar_t18_tmp887) &&
+            ((__xar_t18_tmp887).contains_key(&(sym(":status")))) &&
+            ((__xar_t18_tmp887).contains_key(&(sym(":headers")))) &&
+            ((__xar_t18_tmp887).contains_key(&(sym(":body"))))) {
+            let status = ((__xar_t18_tmp887).get(&(sym(":status"))).cloned()).expect("record key present");
+            let hdrs = ((__xar_t18_tmp887).get(&(sym(":headers"))).cloned()).expect("record key present");
+            let body = ((__xar_t18_tmp887).get(&(sym(":body"))).cloned()).expect("record key present");
             send(coord, h2srvworkerdone(sid, self_(), srv_small_job_p(acr_h2_req_body(req), body)));
             srv_send_resp(writer, sid, status, hdrs, body);
             true
@@ -1504,11 +1505,11 @@ pub mod acr_h2 {
     // !caps: (!io !actors !e)
     fn srv_dispatch(ss: H2srvstate, sid: i64, method: String, path: String, scheme: String, authority: String, headers: HashMap<String, String>, trailers: HashMap<String, String>, body: String, handler: impl Fn(H2ReqMap) -> H2RespMap) -> H2srvstate {
         let w = {
-            let __xar_t18_tmp883 = srv_worker_take(ss);
-            if (__xar_t18_tmp883).is_none() {
+            let __xar_t18_tmp887 = srv_worker_take(ss);
+            if (__xar_t18_tmp887).is_none() {
                 spawn_srv_worker(handler, h2srvstate_writer(ss))
             } else {
-                let pooled = __xar_t18_tmp883;
+                let pooled = __xar_t18_tmp887;
                 pooled
             }
         };
@@ -1872,12 +1873,12 @@ pub mod acr_h2 {
         } else if false {
             h2_srv_coord_loop(srv_worker_idle_exit(ss, w), tr, handler)
         } else if false {
-            let __xar_t18_tmp883 = srv_on_frame(ss, frame, handler);
-            if (__xar_t18_tmp883).is_none() {
+            let __xar_t18_tmp887 = srv_on_frame(ss, frame, handler);
+            if (__xar_t18_tmp887).is_none() {
                 srv_stop_workers(ss);
                 sym("closed")
             } else {
-                let r = __xar_t18_tmp883;
+                let r = __xar_t18_tmp887;
                 h2_srv_coord_loop(srv_grant_credit(r), tr, handler)
             }
         } else {
@@ -2009,11 +2010,11 @@ pub mod acr_h2 {
     /// Start a multiplexed HTTP/2 (h2c) server with explicit max request body and max concurrent streams.
     // !caps: (!io !actors !e)
     pub fn acr_h2_start_opts(port: i64, handler: impl Fn(H2ReqMap) -> H2RespMap, max_body: i64, max_streams: i64) -> Option<H2Server> {
-        let __xar_t18_tmp883 = net::acr_tcp_listen_opt(port);
-        if (__xar_t18_tmp883).is_none() {
+        let __xar_t18_tmp887 = net::acr_tcp_listen_opt(port);
+        if (__xar_t18_tmp887).is_none() {
             None
         } else {
-            let lp = __xar_t18_tmp883;
+            let lp = __xar_t18_tmp887;
             let lfd = head(lp);
             let bport = tail(lp);
             let mgr = spawn(
@@ -2111,11 +2112,11 @@ pub mod acr_h2 {
         } else {
             let w = waiters.get(head(ks));
             {
-                let __xar_t18_tmp883 = h2pingwait_reply_to(w);
-                if (__xar_t18_tmp883).is_none() {
+                let __xar_t18_tmp887 = h2pingwait_reply_to(w);
+                if (__xar_t18_tmp887).is_none() {
                     None;
                 } else {
-                    let rt = __xar_t18_tmp883;
+                    let rt = __xar_t18_tmp887;
                     send(rt, acr_h2::H2ClientReply::H2PingAns(cself, h2pingwait_token(w), None));
                 }
             }
@@ -2183,11 +2184,11 @@ pub mod acr_h2 {
     // local
     // !caps: !actors
     fn cli_send_ctl(cs: H2CliState, wire: String) -> Option<H2CliState> {
-        let __xar_t18_tmp883 = cli_ctl_reserve(cs);
-        if (__xar_t18_tmp883).is_none() {
+        let __xar_t18_tmp887 = cli_ctl_reserve(cs);
+        if (__xar_t18_tmp887).is_none() {
             None
         } else {
-            let res = __xar_t18_tmp883;
+            let res = __xar_t18_tmp887;
             cli_ctl_emit(res, wire)
         }
     }
@@ -2228,7 +2229,8 @@ pub mod acr_h2 {
                 -1,
                 65535,
                 0,
-                None
+                None,
+                0
             );
             send(
                 h2clistate_writer(cs),
@@ -2273,16 +2275,19 @@ pub mod acr_h2 {
         (((sid & 1) == 0) || (sid > h2clistate_last_sent(cs)))
     }
 
-    /// Return t when a response body must match content-length (not HEAD, 204, or 304).
+    /// HEAD, 204 and 304 cannot carry content, regardless of their advertised length.
+    // local
+    fn cli_bodyless_p(st: H2CliStream) -> bool {
+        (
+            (h2clistream_method(st) == "HEAD") ||
+            ((h2clistream_status(st) == 204) || (h2clistream_status(st) == 304))
+        )
+    }
+
+    /// Only responses that can carry content must match a declared length.
     // local
     fn cli_clen_enforced(st: H2CliStream) -> bool {
-        (
-            (h2clistream_clen(st) >= 0) &&
-            (
-                (!(h2clistream_method(st) == "HEAD")) &&
-                ((!(h2clistream_status(st) == 204)) && (!(h2clistream_status(st) == 304)))
-            )
-        )
+        ((!al_truthy(&(cli_bodyless_p(st)))) && (h2clistream_clen(st) >= 0))
     }
 
     /// Finish stream sid with H2Ok after verifying the received body against content-length.
@@ -2315,8 +2320,13 @@ pub mod acr_h2 {
         } else if (status < 200) {
             if (al_truthy(&(es)) || (status == 101)) {
                 cli_stream_error(cs, sid, 1, "invalid interim response")
+            } else if (h2clistream_interim(st) >= 8) {
+                cli_stream_error(cs, sid, 11, "too many interim responses")
             } else {
-                cs
+                h2clistate_with_streams(
+                    cs,
+                    map_put(h2clistate_streams(cs), sid, h2clistream_with_interim(st, al_wrap((h2clistream_interim(st) + 1))))
+                )
             }
         } else {
             let st1 = make_h2clistream(
@@ -2329,7 +2339,8 @@ pub mod acr_h2 {
                 h2parsedheaders_clen(ph),
                 h2clistream_recv_win(st),
                 h2clistream_recv_consumed(st),
-                true
+                true,
+                h2clistream_interim(st)
             );
             if al_truthy(&(es)) {
                 cli_complete(cs, sid, st1, HashMap::new())
@@ -2403,8 +2414,7 @@ pub mod acr_h2 {
         }
     }
 
-    /// Handle a DATA frame: connection flow control, idle/order checks, stream window, max-body and
-    /// content-length enforcement, and completion on END_STREAM.
+    /// Handle DATA: enforce flow control, frame order, body rules and length, and complete on END_STREAM.
     // local
     // !caps: !actors
     fn cli_on_data(cs: H2CliState, frame: H2Frame) -> Option<H2CliState> {
@@ -2454,12 +2464,15 @@ pub mod acr_h2 {
                     h2clistream_clen(st),
                     (if al_truthy(&(upd_s)) { al_wrap((swin1 + scons1)) } else { swin1 }),
                     (if al_truthy(&(upd_s)) { 0 } else { scons1 }),
-                    true
+                    true,
+                    h2clistream_interim(st)
                 );
                 if (!al_truthy(&(h2clistream_headers_done(st)))) {
                     cli_stream_error(cs1, sid, 1, "DATA before response HEADERS")
                 } else if (flen > h2clistream_recv_win(st)) {
                     cli_stream_error(cs1, sid, 3, "stream flow control error")
+                } else if ((data.len() > 0) && al_truthy(&(cli_bodyless_p(st)))) {
+                    cli_stream_error(cs1, sid, 1, "DATA on bodyless response")
                 } else if (nbytes > h2clistate_max_body(cs1)) {
                     cli_stream_error(cs1, sid, 8, "response body exceeds max-body")
                 } else if (al_truthy(&(cli_clen_enforced(st))) && (nbytes > h2clistream_clen(st))) {
@@ -2496,11 +2509,11 @@ pub mod acr_h2 {
         if (!al_truthy(&(hp::h2settingsvals_ok(sv)))) {
             cli_fatal(cs, hp::h2settingsvals_err_code(sv), "invalid peer SETTINGS")
         } else {
-            let __xar_t18_tmp883 = cli_ctl_reserve(cs);
-            if (__xar_t18_tmp883).is_none() {
+            let __xar_t18_tmp887 = cli_ctl_reserve(cs);
+            if (__xar_t18_tmp887).is_none() {
                 None
             } else {
-                let acked = __xar_t18_tmp883;
+                let acked = __xar_t18_tmp887;
                 let writer = h2clistate_writer(acked);
                 send(
                     writer,
@@ -2577,11 +2590,11 @@ pub mod acr_h2 {
         } else {
             let w = pings.get(payload);
             {
-                let __xar_t18_tmp883 = h2pingwait_reply_to(w);
-                if (__xar_t18_tmp883).is_none() {
+                let __xar_t18_tmp887 = h2pingwait_reply_to(w);
+                if (__xar_t18_tmp887).is_none() {
                     None;
                 } else {
-                    let rt = __xar_t18_tmp883;
+                    let rt = __xar_t18_tmp887;
                     send(rt, acr_h2::H2ClientReply::H2PingAns(self_(), h2pingwait_token(w), payload));
                 }
             }
@@ -2852,11 +2865,11 @@ pub mod acr_h2 {
                 sym("proto-err")
             }
             acr_h2::H2ClientCmd::H2CliInFrame(frame) => {
-                let __xar_t18_tmp883 = cli_on_frame(cs, frame);
-                if (__xar_t18_tmp883).is_none() {
+                let __xar_t18_tmp887 = cli_on_frame(cs, frame);
+                if (__xar_t18_tmp887).is_none() {
                     sym("closed")
                 } else {
-                    let r = __xar_t18_tmp883;
+                    let r = __xar_t18_tmp887;
                     h2_cli_coord_loop(cli_grant_credit(r))
                 }
             }
@@ -2946,11 +2959,11 @@ pub mod acr_h2 {
     /// Connect a cleartext HTTP/2 (h2c) client to host:port with an explicit response body bound.
     // !caps: (!io !actors)
     pub fn acr_h2_connect_opts(host: String, port: i64, max_body: i64) -> Option<H2Client> {
-        let __xar_t18_tmp883 = net::acr_tcp_connect_opt(host, port, 10000);
-        if (__xar_t18_tmp883).is_none() {
+        let __xar_t18_tmp887 = net::acr_tcp_connect_opt(host, port, 10000);
+        if (__xar_t18_tmp887).is_none() {
             None
         } else {
-            let fd = __xar_t18_tmp883;
+            let fd = __xar_t18_tmp887;
             acr_h2_connect_transport_opts(acr_h2_tcp_transport(fd), concat(host, ":", port.to_string()), "http", max_body)
         }
     }

@@ -71,7 +71,9 @@
 
 ;; Link the real SDK host, never the Linux stub. Exercise the release link too.
 (def- uikit-build ((ctx Tools) (bin str) (release bool)) -> str !exec
-  (let ((src (list "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
+  (let ((src (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_anim.c"
+                   "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c"
+                   "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
                    "ext/touch/core/am_reconcile.c" "ext/touch/core/am_reload.c"
                    "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"
                    "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitHost.m"

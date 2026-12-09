@@ -11,6 +11,32 @@
          (mem (xaire-st-mem st)))
      ,@body))
 
+;; Box the result of a pure float builtin using AIR's independent integer reference implementations.
+(def- xaire-call-rt-fpx ((rname str) (vals xaae-any-list) (st xaae-state)) !try
+  (xaire-with-rt-ctx
+    (case rname
+      ("rt_b_f16_bits_to_f32"
+       (xaire-req-arity 1 rname vals
+         (xaire-ok* ((h (xaire-deref-mem (car vals) dgen mem)))
+           (cond
+             ((not (integerp h)) (xaire-trap "type" "f16-bits->f32 expects an integer"))
+             ((or (< h -9223372036854775808) (> h 9223372036854775807))
+              (xaire-trap "overflow" "f16-bits->f32 expects an integer in i64 range"))
+             (t (values t (list (xaire-wrap-arena (xaire-bits32-to-f64 (xaire-f16-widen-bits (xaire-uwrap h 16))) astk))))))))
+      ("rt_b_f32_to_f16_bits"
+       (xaire-req-arity 1 rname vals
+         (xaire-ok* ((a (xaire-rt-unbox-f64 (car vals) dgen mem)))
+           (values t (list (xaire-f16-narrow-bits (xaire-f64-to-bits32 a)))))))
+      (else
+       (xaire-req-arity 3 rname vals
+         (xaire-ok* ((a (xaire-rt-unbox-f64 (car vals) dgen mem))
+                     (b (xaire-rt-unbox-f64 (nth 1 vals) dgen mem))
+                     (c (xaire-rt-unbox-f64 (nth 2 vals) dgen mem)))
+           (let ((f (if (equal rname "rt_b_f32_fma")
+                      (xaire-f32-fma (xaire-round-f32 a) (xaire-round-f32 b) (xaire-round-f32 c))
+                      (xaire-f64-fma a b c))))
+             (values t (list (xaire-wrap-arena f astk))))))))))
+
 ;; Runtime routine fallback for call.rt / tailcall.rt: list accessors, text, futures, f64 boxing and
 ;; f64 arithmetic here, then the `xaire-call-rt-num-str` -> `-conv` -> `-map` groups for other names.
 (def xaire-call-rt ((rname str) (vals xaae-any-list) (st xaae-state)) !try
@@ -102,6 +128,8 @@
                       ("rt_b_f64_mul" (f64* fa fb))
                       (else (f64/ fa fb)))))
              (values t (list (xaire-wrap-arena r astk)))))))
+      (("rt_b_f64_fma" "rt_b_f32_fma" "rt_b_f16_bits_to_f32" "rt_b_f32_to_f16_bits")
+       (xaire-call-rt-fpx rname vals st))
       ("rt_b_f64_sqrt"
        (xaire-req-arity 1 "rt_b_f64_sqrt" vals
          (xaire-ok* ((fa (xaire-rt-unbox-f64 (nth 0 vals) dgen mem)))
@@ -808,6 +836,14 @@
                      (c (xaire-req-f64 (nth 2 args) op)))
            (let ((nb (xaire-f64-neg-bits b)))
              (values t (xaire-mk-f64 (if is-f32 (xaire-f32-fma a nb c) (xaire-f64-fma a nb c))))))))
+      ("l.f16.widen"
+       (xaire-req-min-arity 1 op args
+         (xaire-ok* ((h (xaire-req-int (car args) op)))
+           (values t (xaire-mk-f64 (xaire-bits32-to-f64 (xaire-f16-widen-bits (xaire-uwrap h 16))))))))
+      ("l.f16.narrow"
+       (xaire-req-min-arity 1 op args
+         (xaire-ok* ((f (xaire-req-f64 (car args) op)))
+           (values t (xaire-mk-i64 (xaire-f16-narrow-bits (xaire-f64-to-bits32 f)))))))
       ("l.cvt.i64.f64"
        (xaire-req-min-arity 1 "l.cvt.i64.f64" args
          (xaire-ok* ((a (xaire-req-f64 (nth 0 args) op)))
@@ -1055,10 +1091,11 @@
                   (xaire-int-wrap (+ acc x) (xaire-type-bits ety)))))))
       (xaire-simd-reduce-loop rop ety (cdr elems) nxt))))
 
-;; Models baseline x86-64 ISA capabilities reported by `l.cpu.has` (avx2, fma, sse2, sse4.2, lzcnt, tzcnt, popcnt, bmi1/2).
+;; Models baseline x86-64 ISA capabilities reported by `l.cpu.has` (avx2, fma, the vectorizer's `avx2-fma` select, sse2,
+;; sse4.2, lzcnt, tzcnt, popcnt, bmi1/2).
 (def xaire-cpu-has-p ((feat str)) -> bool
   (let ((f (string-downcase feat)))
-    (or (equal f "avx2") (equal f "fma") (equal f "sse2") (equal f "sse4.2")
+    (or (equal f "avx2") (equal f "fma") (equal f "avx2-fma") (equal f "sse2") (equal f "sse4.2")
         (equal f "lzcnt") (equal f "tzcnt") (equal f "popcnt") (equal f "bmi1")
         (equal f "bmi2"))))
 
@@ -1387,8 +1424,56 @@
           (mdata (xaire-st-data st)))
      ,@body))
 
-;; Executes AIR-L SIMD `v.load`, `v.store`, `v.broadcast`, `v.add`/`v.mul`/`v.cmpeq`/`v.or`, `v.fma` and
-;; `v.movemask`, delegating `v.reduce`, `v.widen`, `v.extract` and `v.zeroupper` to `xaire-eval-simd-lanes`.
+;; Sum a group of signed products exactly so the caller can wrap once at the specified output width.
+(def- xaire-sdot-sum (xs ys count acc)
+  (if (fx= count 0) acc
+    (xaire-sdot-sum (cdr xs) (cdr ys) (fx- count 1) (+ acc (* (car xs) (car ys))))))
+
+;; Walk the disjoint groups and accumulate modulo 2^32 in each output lane.
+(def- xaire-sdot-lanes (cs xs ys count out)
+  (if (null cs) (reverse out)
+    (xaire-sdot-lanes (cdr cs) (xaire-simd-drop xs count) (xaire-simd-drop ys count) count
+      (cons (xaire-int-wrap (xaire-sdot-sum xs ys count (car cs)) 32) out))))
+
+;; Check operand lane kinds and widths before interpreting the signed-dot groups.
+(def- xaire-sdot (cs xs ys)
+  (let* ((ety (nth 1 xs)) (count (cond ((equal ety "i8") 4) ((equal ety "i16") 2) (t 0))))
+    (if (and (fx> count 0) (xaire-tag-head-p cs 'xaire-vec) (xaire-tag-head-p xs 'xaire-vec)
+             (xaire-tag-head-p ys 'xaire-vec) (equal (nth 1 cs) "i32") (equal (nth 1 ys) ety)
+             (fx= (xaire-list-len (nth 2 cs)) 4) (fx= (xaire-list-len (nth 2 xs)) (fx* count 4))
+             (fx= (xaire-list-len (nth 2 ys)) (fx* count 4)))
+      (values t (xaire-mk-vec "i32" (xaire-sdot-lanes (nth 2 cs) (nth 2 xs) (nth 2 ys) count nil)))
+      (xaire-trap "type" "v.sdot expects i32x4 and matching i8x16 or i16x8 operands"))))
+
+;; Convert raw lane bits directly so host float conversion cannot alter a NaN payload.
+(def- xaire-f16-lanes ((widen bool) (xs list) (n i64) (out list)) -> list
+  (if (fx= n 0) (reverse out)
+    (let ((bits (if widen (xaire-f16-widen-bits (car xs))
+                  (xaire-int-wrap (xaire-f16-narrow-bits (car xs)) 16))))
+      (xaire-f16-lanes widen (cdr xs) (fx- n 1) (cons bits out)))))
+
+;; Interpret both vector conversion shapes and reject invalid half selectors or lane types.
+(def- xaire-eval-v-f16 ((op str) (args xaae-any-list) (env any) (mdata any) (vt any))
+  (xaire-req-min-arity 2
+    op
+    args
+    (xaire-ok* ((xs (xaire-eval-ops args env mdata vt)))
+      (let ((lo (nth 0 xs))
+            (hi (nth 1 xs)))
+        (cond
+          ((equal op "v.f16.widen")
+           (xaire-ok* ((half (xaire-req-int hi op)))
+             (if (and (xaire-tag-head-p lo 'xaire-vec) (xaire-simd-vec-matches-mty-p lo '(vec "i16" 8))
+                      (or (= half 0) (= half 1)))
+               (values t (xaire-mk-vec "f32" (xaire-f16-lanes t (xaire-simd-drop (nth 2 lo) (* half 4)) 4 nil)))
+               (xaire-trap "type" "v.f16.widen expects i16x8 and a half selector (0 or 1)"))))
+          ((and (xaire-tag-head-p lo 'xaire-vec) (xaire-tag-head-p hi 'xaire-vec)
+                (xaire-simd-vec-matches-mty-p lo '(vec "f32" 4)) (xaire-simd-vec-matches-mty-p hi '(vec "f32" 4)))
+           (values t (xaire-mk-vec "i16" (xaire-f16-lanes nil (append (nth 2 lo) (nth 2 hi)) 8 nil))))
+          (t (xaire-trap "type" "v.f16.narrow expects two f32x4 vectors")))))))
+
+;; Executes AIR-L SIMD memory, elementwise, fused and dot operations, delegating lane operations to
+;; `xaire-eval-simd-lanes`.
 (def xaire-eval-simd ((inst xaae-any-list) (st xaae-state))
   (xaire-with-simd-ctx
     (case op
@@ -1453,6 +1538,11 @@
                                (xaire-simd-map2 op ety (nth 2 v0) (nth 2 v1) nil))))
                  (xaire-finish1 st dsts (xaire-mk-vec ety lanes) facts)))))))
 
+      ("v.sdot"
+       (xaire-ok* ((vs (xaire-eval-ops args env mdata vt))
+                   (v (xaire-sdot (nth 0 vs) (nth 1 vs) (nth 2 vs))))
+         (xaire-finish1 st dsts v facts)))
+
       ("v.fma"
        (if (< (xaire-list-len args) 3)
          (xaire-trap "arity" "v.fma expects 3 vectors")
@@ -1488,6 +1578,9 @@
 (def- xaire-eval-simd-lanes ((inst xaae-any-list) (st xaae-state))
   (xaire-with-simd-ctx
     (case op
+      (("v.f16.widen" "v.f16.narrow")
+       (xaire-ok* ((v (xaire-eval-v-f16 op args env mdata vt)))
+         (xaire-finish1 st dsts v facts)))
       (("v.div" "v.sqrt")
        (let ((n (if (equal op "v.div") 2 1)))
          (if (not (= (xaire-list-len args) n))

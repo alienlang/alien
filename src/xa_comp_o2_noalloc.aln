@@ -35,7 +35,7 @@
       "eq" "fx+" "fx-" "fx*" "fx/" "fxmod"
       "fx<" "fx>" "fx<=" "fx>=" "fx="
       "fxand" "fxor" "fxxor" "fxshl" "fxshr"
-      "char-code-at" "byte" "bytes-skip-ws" "bytes-scan-atom"
+      "char-code-at" "byte" "bytes-skip-ws" "bytes-scan-atom" "bytes-find-html-special"
       "i32-vec-ref" "u8-vec-ref"))))
 
 ;; Dispatches non-allocating builtin checks by arity (1-arg, 2-arg, and 3-arg byte/u8-vec find).

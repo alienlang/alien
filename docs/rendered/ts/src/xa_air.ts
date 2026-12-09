@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 235 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 269 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -41,6 +41,10 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
 }
 function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
 function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
   const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
@@ -1449,6 +1453,10 @@ export function xaAirFactValidP(f: unknown): unknown {
       );
     } else if ((al_equal(hd, "len-class") && al_equal(n, 2n))) {
       return (stringp(nth(1n, f)) && al_bool((al_len(nth(1n, f)) > 0n)));
+    } else if ((al_equal(hd, "len-lin") && (n >= 2n) && (n <= 6n))) {
+      return xaAirFactLenLinOkP(nth(1n, f), tail(tail(f)));
+    } else if ((al_equal(hd, "shape") && al_equal(n, 2n))) {
+      return (stringp(nth(1n, f)) && al_bool((al_len(nth(1n, f)) > 0n)));
     } else {
       return null;
     }
@@ -1457,14 +1465,100 @@ export function xaAirFactValidP(f: unknown): unknown {
   }
 }
 
+/** True for one `(C P)` term of a `len-lin` fact: integer coefficient `1 <= C <= 2^16` over a named peer `P`. */
+export function xaAirFactLenLinTermOkP(tm: unknown): unknown {
+  return (
+    pairp(tm)
+      ? (
+        al_truthy(xaAirProperListP(tm))
+          ? (
+            (xaListLen(tm) === 2n)
+              ? (() => {
+                const c = nth(0n, tm);
+                const p = nth(1n, tm);
+                return (
+                  numberp(c) &&
+                  (
+                    al_bool((f64p(c) === null)) &&
+                    (al_bool((c >= 1n)) && (al_bool((c <= 65536n)) && (stringp(p) && al_bool((al_len(p) > 0n)))))
+                  )
+                );
+              })()
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Validates the `len-lin` schema of Section 7.2: integer `K` with `|K| < 2^40` (`K >= 0` without terms) and
+ * 0..4 well-formed peer terms.
+ */
+export function xaAirFactLenLinOkP(k: unknown, terms: unknown): unknown {
+  return (
+    numberp(k)
+      ? (
+        (f64p(k) === null)
+          ? (
+            (k < 1099511627776n)
+              ? (
+                (k > -1099511627776n)
+                  ? (
+                    (pairp(terms) || (k >= 0n))
+                      ? ((xaListLen(terms) <= 4n) ? xaAirFactLenLinTermsOkP(terms) : null)
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** True when every element of a proper `len-lin` term list passes `xa-air-fact-len-lin-term-ok-p`. */
+export function xaAirFactLenLinTermsOkP(terms: unknown): unknown {
+  if ((terms === null)) {
+    return true;
+  } else if ((!pairp(terms))) {
+    return null;
+  } else if (al_truthy(xaAirFactLenLinTermOkP(head(terms)))) {
+    return xaAirFactLenLinTermsOkP(tail(terms));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True for a valid fact that names another value of the same function (`len-of`, `len-lin` with peer terms);
+ * such facts must be dropped or renamed whenever their carrier is copied out of that function.
+ */
+export function xaAirFactPeerP(f: unknown): unknown {
+  return (
+    pairp(f)
+      ? (
+        al_truthy(xaAirFactValidP(f))
+          ? (al_equal(head(f), "len-of") || (al_equal(head(f), "len-lin") && pairp(tail(tail(f)))))
+          : null
+      )
+      : null
+  );
+}
+
 /** Tests whether a valid AIR fact is dynamically checkable at runtime vs. static ownership metadata. */
 export function xaAirFactDynP(f: unknown): unknown {
   if ((!al_truthy(xaAirFactValidP(f)))) {
     return null;
   } else if (stringp(f)) {
     return (al_equal(f, "fix") || al_equal(f, "nonzero"));
-  } else if ((al_equal(head(f), "len-is") || al_equal(head(f), "len-class"))) {
+  } else if ((al_equal(head(f), "len-is") || al_equal(head(f), "len-class") || al_equal(head(f), "len-lin"))) {
     return null;
+  } else if (al_equal(head(f), "shape")) {
+    return true;
   } else {
     return true;
   }
@@ -1707,6 +1801,10 @@ export function xaAirOpInfoLFl(op: unknown): unknown {
     return ["l", "op", 3n, 3n, 0n, 0n];
   } else if (al_equal(op, "l.fmsub")) {
     return ["l", "op", 3n, 3n, 0n, 0n];
+  } else if (al_equal(op, "l.f16.widen")) {
+    return ["l", "op", 1n, 1n, 0n, 0n];
+  } else if (al_equal(op, "l.f16.narrow")) {
+    return ["l", "op", 1n, 1n, 0n, 0n];
   } else if (al_equal(op, "l.fcmp")) {
     return ["l", "op", 2n, 3n, 0n, 0n];
   } else if (al_equal(op, "l.fmin")) {
@@ -1735,6 +1833,8 @@ export function xaAirOpInfoLFl(op: unknown): unknown {
     return ["l", "op", 1n, 1n, 0n, 1024n];
   } else if (al_equal(op, "l.icache.flush")) {
     return ["l", "op", 2n, 2n, 128n, 1024n];
+  } else if (al_equal(op, "l.isa")) {
+    return ["l", "op", 0n, 4n, 131n, 1552n];
   } else if (al_equal(op, "l.le")) {
     return ["l", "op", 2n, 2n, 0n, 0n];
   } else if (al_equal(op, "l.lt")) {
@@ -1898,8 +1998,9 @@ export function xaAirOpInfoL(op: unknown): unknown {
 /**
  * Operation metadata table for AIR-L SIMD vector ops (v.*). `v.widen` widens the low lanes of a vector to
  * double-width lanes (f32 -> f64 exactly, i32 -> i64 sign-extended); `v.or` is the lane-wise bitwise OR; `v.extract` reads lane k (scalar type) or the k-th narrower sub-vector (vector type);
- * `v.div` / `v.sqrt` are the lane-wise IEEE-754 `(vec f64 2)` quotient and square root (each lane exactly `l.fdiv` /
- * `l.fsqrt`); `v.zeroupper` marks the end of a 256-bit region (x86-64 `vzeroupper`, a no-op elsewhere).
+ * `v.div` / `v.sqrt` are the lane-wise IEEE-754 `(vec f64 2)` (or x86-64 `(vec f64 4)`) quotient and square root (each
+ * lane exactly `l.fdiv` / `l.fsqrt`); `v.zeroupper` marks the end of a 256-bit region (x86-64 `vzeroupper`, a no-op elsewhere).
+ * `v.sdot` accumulates signed i16/i8 dot products in i32 lanes; FP16 conversions have separate width and lane rules.
  */
 export function xaAirOpInfoV(op: unknown): unknown {
   if (al_equal(op, "v.load")) {
@@ -1928,6 +2029,12 @@ export function xaAirOpInfoV(op: unknown): unknown {
     return ["l", "op", 2n, 2n, 0n, 0n];
   } else if (al_equal(op, "v.fma")) {
     return ["l", "op", 3n, 3n, 0n, 0n];
+  } else if (al_equal(op, "v.sdot")) {
+    return ["l", "op", 3n, 3n, 0n, 0n];
+  } else if (al_equal(op, "v.f16.widen")) {
+    return ["l", "op", 2n, 2n, 0n, 0n];
+  } else if (al_equal(op, "v.f16.narrow")) {
+    return ["l", "op", 2n, 2n, 0n, 0n];
   } else if (al_equal(op, "v.broadcast")) {
     return ["l", "op", 1n, 2n, 0n, 0n];
   } else if (al_equal(op, "v.cmpeq")) {
@@ -2544,6 +2651,100 @@ export function xaAirVVecTypeP(ty: unknown): unknown {
   return (pairp(ty) && (al_equal(head(ty), sym("vec")) && (pairp(tail(ty)) && pairp(tail(tail(ty))))));
 }
 
+/** Identifies the signed-dot and FP16 conversion ops that use the W13-D operand shape checks. */
+export function xaAirVTypingW13OpP(opstr: unknown): boolean {
+  return (
+    al_equal(opstr, "v.sdot") ||
+    (
+      al_equal(opstr, "v.f16.widen") ||
+      (
+        al_equal(opstr, "v.f16.narrow") ||
+        (al_equal(opstr, "l.f16.widen") || al_equal(opstr, "l.f16.narrow"))
+      )
+    )
+  );
+}
+
+/** True when `ty` is exactly the vector type `(vec EL N)`. */
+export function xaAirVVecShapeP(ty: unknown, el: string, n: bigint): boolean {
+  return (
+    al_truthy(xaAirVVecTypeP(ty))
+      ? (al_equal(al_str(nth(1n, ty)), el) && al_equal(nth(2n, ty), n))
+      : null
+  );
+}
+
+/**
+ * Operand and result types of the W13-D ops (Section 8.1): `v.sdot` into `(vec i32 4)` from i16x8 or i8x16 pairs,
+ * the f16 widen/narrow lane forms between `(vec i16 8)` and `(vec f32 4)`, and the scalar `i64` <-> `f32` forms.
+ */
+export function xaAirVCheckInstTypingW13(inst: unknown, valtbl: unknown, fnName: unknown, blkName: unknown, errs: unknown): unknown {
+  const opstr = al_str(xaAirInstOp(inst));
+  const args = xaAirInstArgs(inst);
+  const dsts = xaAirInstDsts(inst);
+  const src = xaAirInstSrc(inst);
+  const d0ty = ((pairp(dsts) && (tail(dsts) === null)) ? xaAirVDstType(head(dsts)) : null);
+  const nargs = xaListLen(args);
+  const t0 = ((nargs >= 1n) ? xaAirVOpType(nth(0n, args), valtbl) : null);
+  const t1 = ((nargs >= 2n) ? xaAirVOpType(nth(1n, args), valtbl) : null);
+  const t2 = ((nargs >= 3n) ? xaAirVOpType(nth(2n, args), valtbl) : null);
+  const ok = (al_equal(opstr, "v.sdot") ? (
+    (nargs === 3n)
+      ? (
+        al_truthy(xaAirVVecShapeP(d0ty, "i32", 4n))
+          ? (
+            al_truthy(xaAirVVecShapeP(t0, "i32", 4n))
+              ? al_or(
+                (al_truthy(xaAirVVecShapeP(t1, "i16", 8n)) ? xaAirVVecShapeP(t2, "i16", 8n) : null),
+                () => (al_truthy(xaAirVVecShapeP(t1, "i8", 16n)) ? xaAirVVecShapeP(t2, "i8", 16n) : null)
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  ) : (al_equal(opstr, "v.f16.widen") ? (() => {
+    const h = nth(1n, args);
+    return (
+      (nargs === 2n)
+        ? (
+          al_truthy(xaAirVVecShapeP(d0ty, "f32", 4n))
+            ? (
+              al_truthy(xaAirVVecShapeP(t0, "i16", 8n))
+                ? (
+                  al_eq(xaAirVOpTag(h), sym("imm-i")) &&
+                  (al_equal(xaAirVOpArg1(h), 0n) || al_equal(xaAirVOpArg1(h), 1n))
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  })() : (al_equal(opstr, "v.f16.narrow") ? (
+    (nargs === 2n)
+      ? (
+        al_truthy(xaAirVVecShapeP(d0ty, "i16", 8n))
+          ? (al_truthy(xaAirVVecShapeP(t0, "f32", 4n)) ? xaAirVVecShapeP(t1, "f32", 4n) : null)
+          : null
+      )
+      : null
+  ) : (al_equal(opstr, "l.f16.widen") ? (
+    (nargs === 1n)
+      ? (al_truthy(xaAirVTypeIsP(d0ty, "f32")) ? xaAirVTypeIsP(t0, "i64") : null)
+      : null
+  ) : (
+    (nargs === 1n)
+      ? (al_truthy(xaAirVTypeIsP(d0ty, "i64")) ? xaAirVTypeIsP(t0, "f32") : null)
+      : null
+  )))));
+  if (al_truthy(ok)) {
+    return errs;
+  } else {
+    return xaAirVPushErr(errs, fnName, blkName, src, (opstr + " has invalid operand or result types"));
+  }
+}
+
 /** Whether a `v.extract` sub-vector result is 4, 8 or 16 bytes (the part sizes both backends move as one unit). */
 export function xaAirVExtractPartBytesOkP(vty: unknown): unknown {
   const ety = al_str(nth(1n, vty));
@@ -2773,6 +2974,250 @@ export function xaAirVCallOpP(opstr: unknown): unknown {
     al_equal(opstr, "call") ||
     (al_equal(opstr, "call.u") || (al_equal(opstr, "tailcall") || al_equal(opstr, "tailcall.u")))
   );
+}
+
+/**
+ * Module function an op charges at its effective mask: a direct call's callee, or the module function an h.clo.new
+ * packs (xa-air-v-clo-local) other than a (dyn Trait) thunk (whose packing charges nothing); nil for anything else.
+ */
+export function xaAirVEffDep(opstr: unknown, args: unknown, fnMap: unknown): unknown {
+  const clo = al_equal(opstr, "h.clo.new");
+  const cn = ((al_truthy(clo) || al_truthy(xaAirVCallOpP(opstr))) ? xaAirVCalleeName(args) : null);
+  if ((stringp(cn) &&
+    (!(al_truthy(clo) && al_truthy(xaAirVDynThunkP(cn)))) &&
+    (!((al_truthy(clo) ? xaAirVCloLocal(cn, fnMap) : xaSbGetVal(cn, fnMap)) === null)))) {
+    return cn;
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True for an h.clo.new target name that never denotes a module function: a `__xa_b_*` builtin alias, which every
+ * backend resolves to the builtin's closure first, or an `__acr_b_*` ACR builtin closure, which the ACR backends' label
+ * map (xa-acr-all-bclo-fn-lbls) binds over any module function of that name.
+ */
+export function xaAirVCloBuiltinNameP(name: unknown): unknown {
+  return al_or(stringEqAt(name, 0n, "__xa_b_"), () => stringEqAt(name, 0n, "__acr_b_"));
+}
+
+/**
+ * Module function record an h.clo.new of `name` packs, resolved as the backends' closure labels are: nil for a builtin
+ * closure name (xa-air-v-clo-builtin-name-p), even when a module function has that name.
+ */
+export function xaAirVCloLocal(name: unknown, fnMap: unknown): unknown {
+  if ((stringp(name) && (!al_truthy(xaAirVCloBuiltinNameP(name))))) {
+    return xaSbGetVal(name, fnMap);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Compiler-validated sibling signature `(arity rets caps)` an h.clo.new of `name` packs when it names neither a module
+ * function nor a builtin closure, or nil.
+ */
+export function xaAirVCloExt(name: unknown, fnMap: unknown): unknown {
+  if ((stringp(name) &&
+    (!al_truthy(xaAirVCloBuiltinNameP(name))) &&
+    (xaSbGetVal(name, fnMap) === null))) {
+    return xaSbGetVal(name, xaSbGetVal(sym("xa-verify-extern-sigs"), fnMap));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True when `nm` is a compiler-generated `(dyn Trait)` vtable thunk (`__xat_dyn_*`): user source cannot name it,
+ * and packing a dyn value does not charge the thunk's capabilities (each dyn method call charges its own effects).
+ */
+export function xaAirVDynThunkP(nm: unknown): unknown {
+  return (stringp(nm) && (al_bool((al_len(nm) > 10n)) && al_equal(al_sub(nm, 0n, 10n), "__xat_dyn_")));
+}
+
+/** True for a capability mask, a fixnum in 0..1023. */
+export function xaAirVCapMaskP(m: unknown): unknown {
+  return (numberp(m) && (al_bool((m >= 0n)) && al_bool((m <= 1023n))));
+}
+
+/**
+ * Declared caps of the module function an h.clo.new charges at its effective mask (xa-air-v-eff-dep): the lowering
+ * copies them onto the op's (cap ...) / (caps ...) attrs, so those attrs may name them too; 0 for any other op.
+ */
+export function xaAirVCloDeclMask(opstr: unknown, args: unknown, fnMap: unknown): unknown {
+  const dep = (al_equal(opstr, "h.clo.new") ? xaAirVEffDep(opstr, args, fnMap) : null);
+  const d = ((dep === null) ? null : xaAirFnCaps(xaSbGetVal(dep, fnMap)));
+  if (al_truthy(xaAirVCapMaskP(d))) {
+    return d;
+  } else {
+    return 0n;
+  }
+}
+
+/**
+ * Capabilities an op's (cap ...) / (caps ...) attrs may name: the function's own, plus, once the module's effective
+ * masks are attached to `fn-map`, the declared caps of the module function an h.clo.new packs (xa-air-v-clo-decl-mask).
+ * Unknown names and bits beyond both still fail, and the target's effective mask is charged separately.
+ */
+export function xaAirVAttrAllowed(opstr: unknown, args: unknown, fnCaps: unknown, fnMap: unknown): unknown {
+  if ((al_equal(opstr, "h.clo.new") &&
+    al_truthy(xaAirVCapMaskP(fnCaps)) &&
+    (!(xaSbGetVal(sym("xa-verify-eff-caps"), fnMap) === null)))) {
+    return (fnCaps | xaAirVCloDeclMask(opstr, args, fnMap));
+  } else {
+    return fnCaps;
+  }
+}
+
+/** Bits of the mask `req` that `allowed` does not grant (fs-rw also granting fs-ro, as xa-air-cap-allowed-p reads it). */
+export function xaAirVCapMinus(req: unknown, allowed: unknown): unknown {
+  return al_wrap((req - (req & (((allowed & 4n) === 0n) ? allowed : (allowed | 2n)))));
+}
+
+/**
+ * The function map a module's functions are verified against, with an unprivileged module's effective capability masks
+ * (xa-air-v-eff-caps-map) attached; every module-level verifier entry builds it this way, so they agree.
+ */
+export function xaAirVAttachEffCaps(funcs: unknown, fnMap: unknown, privP: unknown): unknown {
+  if (al_truthy(privP)) {
+    return fnMap;
+  } else {
+    return mapPut(fnMap, sym("xa-verify-eff-caps"), xaAirVEffCapsMap(funcs, fnMap));
+  }
+}
+
+/** Mask a capability requirement charges (nil, a mask, a name or a list of them) OR'ed onto `acc`. */
+export function xaAirVReqMask(req: unknown, acc: unknown): unknown {
+  if ((req === null)) {
+    return acc;
+  } else if (pairp(req)) {
+    return xaAirVReqMask(tail(req), (acc | xaAirVCapAtomMask(head(req))));
+  } else {
+    return (acc | xaAirVCapAtomMask(req));
+  }
+}
+
+/**
+ * Mask one capability (a mask or a name) charges; an unknown name or a nested list, which the verifier's own check
+ * rejects, charges all 10 bits.
+ */
+export function xaAirVCapAtomMask(r: unknown): unknown {
+  if (numberp(r)) {
+    return r;
+  } else if (pairp(r)) {
+    return 1023n;
+  } else {
+    const b = xaAirCapBit(al_str(r));
+    if ((b === 0n)) {
+      return 1023n;
+    } else {
+      return b;
+    }
+  }
+}
+
+/** Mask of the (cap ...) / (caps ...) attrs of an op, as the AIR verifier checks them, OR'ed onto `acc`. */
+export function xaAirVAttrsReqMask(attrs: unknown, acc: unknown): unknown {
+  if ((attrs === null)) {
+    return acc;
+  } else {
+    const a = head(attrs);
+    return xaAirVAttrsReqMask(tail(attrs), ((!pairp(a)) ? acc : ((al_equal(al_str(head(a)), "cap") && pairp(tail(a))) ? xaAirVReqMask(nth(1n, a), acc) : (al_equal(al_str(head(a)), "caps") ? xaAirVReqMask(tail(a), acc) : acc))));
+  }
+}
+
+/**
+ * Seed map of xa-air-v-eff-fp: the name of each `(name own . deps)` summary of `ss` to its own mask (OR'ed when a
+ * name repeats).
+ */
+export function xaAirVEffSeed(ss: unknown, em: unknown): unknown {
+  if ((ss === null)) {
+    return em;
+  } else {
+    const s = head(ss);
+    return xaAirVEffSeed(tail(ss), mapPut(em, head(s), ((em.has(head(s)) ? (em.get(head(s)) ?? null) : 0n) | nth(1n, s))));
+  }
+}
+
+/**
+ * Least fixpoint of the capability summaries `ss` from the seed `em`: each mask grows by its dependencies' masks until a
+ * sweep changes none (masks only grow, so it ends); an unknown dependency charges all 10 bits.
+ */
+export function xaAirVEffFp(ss: unknown, em: unknown): unknown {
+  const r = xaAirVEffSweep(ss, em, null);
+  if (al_truthy(tail(r))) {
+    return xaAirVEffFp(ss, head(r));
+  } else {
+    return head(r);
+  }
+}
+
+/** One sweep of xa-air-v-eff-fp over `ss`, returning `(em . changed)`. */
+export function xaAirVEffSweep(ss: unknown, em: unknown, chg: unknown): unknown {
+  if ((ss === null)) {
+    return cons(em, chg);
+  } else {
+    const s = head(ss);
+    const old = (em.get(head(s)) ?? null);
+    const new_ = xaAirVEffDepsOr(tail(tail(s)), em, old);
+    if ((new_ === old)) {
+      return xaAirVEffSweep(tail(ss), em, chg);
+    } else {
+      return xaAirVEffSweep(tail(ss), mapPut(em, head(s), new_), true);
+    }
+  }
+}
+
+/** `acc` OR'ed with the masks in `em` of the names `deps`. */
+export function xaAirVEffDepsOr(deps: unknown, em: unknown, acc: unknown): unknown {
+  if ((deps === null)) {
+    return acc;
+  } else {
+    return xaAirVEffDepsOr(tail(deps), em, (acc | (em.has(head(deps)) ? (em.get(head(deps)) ?? null) : 1023n)));
+  }
+}
+
+/**
+ * `(name own . deps)` summaries of `funcs` onto `acc`: own is the body's charges plus the declared !dyn, or the declared
+ * caps alone (every bit when not a mask) for a body with a direct call out of the module.
+ */
+export function xaAirVEffSumms(funcs: unknown, fnMap: unknown, acc: unknown): unknown {
+  if ((funcs === null)) {
+    return acc;
+  } else {
+    const f = head(funcs);
+    const d = xaAirFnCaps(f);
+    const bs = xaAirFnBlocks(f);
+    const s = (
+      numberp(d)
+        ? xaAirVEffBlks(bs, 0n, xaAirVNblks(bs), fnMap, cons((d & 256n), null))
+        : sym("unk")
+    );
+    return xaAirVEffSumms(tail(funcs), fnMap, cons(cons(xaAirFnName(f), (al_eq(s, sym("unk")) ? [(numberp(d) ? d : 1023n)] : s)), acc));
+  }
+}
+
+/**
+ * Effective capability masks (name -> mask) of `funcs`, the least fixpoint the frontend's transitive inference
+ * (xa-fncap-fp-loop) computes: calling or packing a function that declares more than it uses needs only what it uses.
+ */
+export function xaAirVEffCapsMap(funcs: unknown, fnMap: unknown): unknown {
+  const ss = xaAirVEffSumms(funcs, fnMap, null);
+  return xaAirVEffFp(ss, xaAirVEffSeed(ss, new Map()));
+}
+
+/**
+ * Capability mask a call or closure of module function `name` (record `f`) needs: its effective mask when the module's
+ * xa-air-v-eff-caps-map is attached to `fn-map`, else its declared caps.
+ */
+export function xaAirVFnEffCaps(name: unknown, f: unknown, fnMap: unknown): unknown {
+  const em = xaSbGetVal(sym("xa-verify-eff-caps"), fnMap);
+  const m = (((!(em === null)) && em.has(name)) ? (em.get(name) ?? null) : null);
+  if (numberp(m)) {
+    return m;
+  } else {
+    return xaAirFnCaps(f);
+  }
 }
 
 /** Tests whether an instruction opcode is any non-tail call (call, call.u, call.clo, call.rt, call.ext, call.ext.raw, h.mv.call). */
@@ -3768,5 +4213,220 @@ export function xaAirFfiNogcP(nm: unknown): unknown {
       )
     )
   );
+}
+
+/** Returns `(arch nargs ndsts sysreg-dir)` for a known privileged `l.isa` intrinsic kind, or nil when unknown. */
+export function xaAirIsaInfo(kind: unknown): unknown {
+  if ((al_equal(kind, "x64-in8") ||
+    al_equal(kind, "x64-in16") ||
+    al_equal(kind, "x64-in32") ||
+    al_equal(kind, "x64-rdmsr"))) {
+    return ["x64", 1n, 1n, null];
+  } else if ((al_equal(kind, "x64-out8") ||
+    al_equal(kind, "x64-out16") ||
+    al_equal(kind, "x64-out32") ||
+    al_equal(kind, "x64-wrmsr"))) {
+    return ["x64", 2n, 0n, null];
+  } else if (al_equal(kind, "x64-cpuid")) {
+    return ["x64", 2n, 4n, null];
+  } else if (al_equal(kind, "x64-rdtsc")) {
+    return ["x64", 0n, 1n, null];
+  } else if ((al_equal(kind, "x64-rdrand") || al_equal(kind, "x64-rdseed"))) {
+    return ["x64", 0n, 2n, null];
+  } else if (al_equal(kind, "x64-hlt")) {
+    return ["x64", 0n, 0n, null];
+  } else if (al_equal(kind, "a64-mrs")) {
+    return ["a64", 0n, 1n, "r"];
+  } else if (al_equal(kind, "a64-msr")) {
+    return ["a64", 1n, 0n, "w"];
+  } else if ((al_equal(kind, "a64-rndr") || al_equal(kind, "a64-rndrrs"))) {
+    return ["a64", 0n, 2n, null];
+  } else if ((al_equal(kind, "a64-hvc0") || al_equal(kind, "a64-smc0"))) {
+    return ["a64", 4n, 4n, null];
+  } else if ((al_equal(kind, "a64-wfi") ||
+    al_equal(kind, "a64-dsb-sy") ||
+    al_equal(kind, "a64-dsb-ish") ||
+    al_equal(kind, "a64-dsb-ishst") ||
+    al_equal(kind, "a64-isb"))) {
+    return ["a64", 0n, 0n, null];
+  } else if ((al_equal(kind, "a64-dc-cvac") ||
+    al_equal(kind, "a64-dc-civac") ||
+    al_equal(kind, "a64-dc-ivac") ||
+    al_equal(kind, "a64-ic-ivau"))) {
+    return ["a64", 1n, 0n, null];
+  } else {
+    return null;
+  }
+}
+
+/** Tail-recursively compares two strings of equal length ASCII case-insensitively. */
+// local
+function xaAirAsciiEqCiLoop(a: unknown, b: unknown, i: unknown, n: unknown): unknown {
+  if ((i >= n)) {
+    return true;
+  } else {
+    const ca = al_at(a, i);
+    const cb = al_at(b, i);
+    const ua = (((ca >= 97n) && (ca <= 122n)) ? al_wrap((ca - 32n)) : ca);
+    const ub = (((cb >= 97n) && (cb <= 122n)) ? al_wrap((cb - 32n)) : cb);
+    if ((ua === ub)) {
+      return xaAirAsciiEqCiLoop(a, b, al_wrap((i + 1n)), n);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** True when string `a` equals ASCII uppercase string `b` case-insensitively. */
+// local
+function xaAirAsciiEqCi(a: unknown, b: unknown): unknown {
+  return (
+    stringp(a)
+      ? ((al_len(a) === al_len(b)) ? xaAirAsciiEqCiLoop(a, b, 0n, al_len(b)) : null)
+      : null
+  );
+}
+
+/** Returns `(enc15 access)` (`"ro"`, `"wo"`, or `"rw"`) for an allowlisted AArch64 system register, or nil. */
+export function xaAirA64SysregInfo(name: unknown): unknown {
+  if (al_truthy(xaAirAsciiEqCi(name, "CNTVCT_EL0"))) {
+    return [24322n, "ro"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "CNTFRQ_EL0"))) {
+    return [24320n, "ro"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "CNTV_CTL_EL0"))) {
+    return [24345n, "rw"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "CNTV_CVAL_EL0"))) {
+    return [24346n, "rw"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "CNTV_TVAL_EL0"))) {
+    return [24344n, "rw"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "MPIDR_EL1"))) {
+    return [16389n, "ro"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ID_AA64ISAR0_EL1"))) {
+    return [16432n, "ro"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "RNDR"))) {
+    return [22816n, "ro"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "RNDRRS"))) {
+    return [22817n, "ro"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_PMR_EL1"))) {
+    return [16944n, "rw"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_IAR0_EL1"))) {
+    return [17984n, "ro"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_EOIR0_EL1"))) {
+    return [17985n, "wo"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_HPPIR0_EL1"))) {
+    return [17986n, "ro"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_BPR0_EL1"))) {
+    return [17987n, "rw"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_DIR_EL1"))) {
+    return [18009n, "wo"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_RPR_EL1"))) {
+    return [18011n, "ro"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_SGI1R_EL1"))) {
+    return [18013n, "wo"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_ASGI1R_EL1"))) {
+    return [18014n, "wo"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_SGI0R_EL1"))) {
+    return [18015n, "wo"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_IAR1_EL1"))) {
+    return [18016n, "ro"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_EOIR1_EL1"))) {
+    return [18017n, "wo"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_HPPIR1_EL1"))) {
+    return [18018n, "ro"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_BPR1_EL1"))) {
+    return [18019n, "rw"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_CTLR_EL1"))) {
+    return [18020n, "rw"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_SRE_EL1"))) {
+    return [18021n, "rw"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_IGRPEN0_EL1"))) {
+    return [18022n, "rw"];
+  } else if (al_truthy(xaAirAsciiEqCi(name, "ICC_IGRPEN1_EL1"))) {
+    return [18023n, "rw"];
+  } else {
+    return null;
+  }
+}
+
+/** Checks that every operand in `args` has type `i64` for `l.isa`. */
+// local
+function xaAirVCheckIsaArgs(args: unknown, valtbl: unknown, fnName: unknown, blkName: unknown, src: unknown, errs: unknown): unknown {
+  if ((args === null)) {
+    return errs;
+  } else {
+    const ty = xaAirVOpType(head(args), valtbl);
+    const e1 = (
+      ((!(ty === null)) && al_truthy(xaAirVTypeIsP(ty, "i64")))
+        ? errs
+        : xaAirVPushErr(errs, fnName, blkName, src, "l.isa operands must have type i64")
+    );
+    return xaAirVCheckIsaArgs(tail(args), valtbl, fnName, blkName, src, e1);
+  }
+}
+
+/** Checks that every destination in `dsts` has type `i64` for `l.isa`. */
+// local
+function xaAirVCheckIsaDsts(dsts: unknown, fnName: unknown, blkName: unknown, src: unknown, errs: unknown): unknown {
+  if ((dsts === null)) {
+    return errs;
+  } else {
+    const ty = xaAirVDstType(head(dsts));
+    const e1 = (
+      al_truthy(xaAirVTypeIsP(ty, "i64"))
+        ? errs
+        : xaAirVPushErr(errs, fnName, blkName, src, "l.isa destinations must have type i64")
+    );
+    return xaAirVCheckIsaDsts(tail(dsts), fnName, blkName, src, e1);
+  }
+}
+
+/** Fail-closed AIR verifier check for privileged `l.isa` instructions (kind, arity, i64 types, and sysreg allowlist). */
+export function xaAirVCheckIsaInst(inst: unknown, valtbl: unknown, fnName: unknown, blkName: unknown, errs: unknown): unknown {
+  const attrs = xaAirInstAttrs(inst);
+  const args = xaAirInstArgs(inst);
+  const dsts = xaAirInstDsts(inst);
+  const src = xaAirInstSrc(inst);
+  const ka = xaAirVGetAttr(attrs, "isa");
+  const kind = (((!(ka === null)) && stringp(tail(ka))) ? tail(ka) : null);
+  const info = ((kind === null) ? null : xaAirIsaInfo(kind));
+  if ((info === null)) {
+    return xaAirVPushErr(errs, fnName, blkName, src, "l.isa requires valid (attr isa ...) kind");
+  } else {
+    const nargs = nth(1n, info);
+    const ndsts = nth(2n, info);
+    const sdir = nth(3n, info);
+    const e1 = (
+      (xaListLen(args) === nargs)
+        ? errs
+        : xaAirVPushErr(errs, fnName, blkName, src, ("l.isa wrong arg count for " + kind))
+    );
+    const e2 = (
+      (xaListLen(dsts) === ndsts)
+        ? e1
+        : xaAirVPushErr(e1, fnName, blkName, src, ("l.isa wrong dst count for " + kind))
+    );
+    const e3 = xaAirVCheckIsaArgs(args, valtbl, fnName, blkName, src, e2);
+    const e4 = xaAirVCheckIsaDsts(dsts, fnName, blkName, src, e3);
+    const sa = xaAirVGetAttr(attrs, "sysreg");
+    if ((sdir === null)) {
+      if ((sa === null)) {
+        return e4;
+      } else {
+        return xaAirVPushErr(e4, fnName, blkName, src, ("l.isa unexpected sysreg attr for " + kind));
+      }
+    } else {
+      const sname = (((!(sa === null)) && stringp(tail(sa))) ? tail(sa) : null);
+      const sinfo = ((sname === null) ? null : xaAirA64SysregInfo(sname));
+      if ((sinfo === null)) {
+        return xaAirVPushErr(e4, fnName, blkName, src, "l.isa unknown or disallowed AArch64 sysreg");
+      } else if ((al_equal(sdir, "r") && al_equal(nth(1n, sinfo), "wo"))) {
+        return xaAirVPushErr(e4, fnName, blkName, src, ("l.isa cannot read write-only sysreg " + sname));
+      } else if ((al_equal(sdir, "w") && al_equal(nth(1n, sinfo), "ro"))) {
+        return xaAirVPushErr(e4, fnName, blkName, src, ("l.isa cannot write read-only sysreg " + sname));
+      } else {
+        return e4;
+      }
+    }
+  }
 }
 

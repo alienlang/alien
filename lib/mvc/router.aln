@@ -2,7 +2,7 @@
 (module mvc.router
   (export defroutes BearerScopeTable bearer-scope-lookup MvcRoutes mvcroutes-router mvcroutes-scopes mvcroutes-docs
     MvcRouteOutcome MvcRouteHit MvcRouteMiss MvcRouteMethod MvcRouteBad mvc-route-match
-    mvc__bearer-scopes mvc__build-routes mvc__slug mvc__id mvc__join-path mvc__no-route)
+    mvc__bearer-scopes mvc__build-routes mvc__slug mvc__id mvc__join-path mvc__no-route mvc__live-mount-id)
   (import result :as res)
   (import mvc.core :as core)
   (import mvc.types :as mvc)
@@ -233,6 +233,43 @@
                (nested (nested-rows (cdr tail) member (prefixed prefix one) a f scopes)))
           (cons (append rows (car nested)) (cdr nested))))))
 
+  ;; AlienLive mount id of a view name: lowercase with - mapped to _ (the mvc.live_core/live-mount-id rule).
+  (def mvc__live-mount-id ((name str)) -> str
+    (let ((n (len name)))
+      (if (fx= n 0) "" (live-id-loop name 0 n ""))))
+
+  ;; Byte loop of mvc__live-mount-id.
+  (def- live-id-loop ((s str) (i i64) (n i64) (acc str)) -> str
+    (if (fx>= i n) acc
+      (let* ((b (byte s i)) (c (cond ((and (fx>= b 65) (fx<= b 90)) (fx+ b 32)) ((fx= b 45) 95) (t b))))
+        (live-id-loop s (fx+ i 1) n (cat acc (bytes-byte c))))))
+
+  ;; (:live "/seg" Name [:as helper]), one literal segment: four rows under the enclosing scope, the mount page
+  ;; and the JSON event, render and grant endpoints below <scope>/_live/<mount> (the mount derives <scope> from its
+  ;; own path); the mount row's group carries the mount id. Only a 'session scope may hold one (live endpoints need
+  ;; the session's CSRF and Origin checks).
+  (def- live-rows (x base prefix auth fmt)
+    (let* ((tail (settings (cdr (cdr (cdr x))) '(:as) (map))) (name (nth 2 x)) (path (parse-path (nth 1 x)))
+           (mount (if (symbolp name) (mvc__live-mount-id (str name)) "")) (ctrl (if (symbolp name) (sym (cat (str name) "Ctrl")) nil))
+           (h (name-option (get-or (car tail) ':as (if (symbolp name) mount "live")))) (live (append base (list "_live" mount))))
+      (cond
+        ((not (and (>= (len x) 3) (symbolp name) (not (null name)) (pairp path) (null (cdr path)) (lit-path-p path) (null (cdr tail)) (> (len mount) 0) (<= (len mount) 16) (chars-ok mount 0 nil)
+                   (< (bytes-find-byte mount 0 45) 0)))
+         (route-error "invalid :live declaration"))
+        ((not (eq auth 'session)) (route-error ":live needs a 'session scope"))
+        (t (list (list "GET" (append base path) (action-ref (list ctrl 'mount)) (helper prefix h) auth fmt (list 'live mount))
+                 (list "POST" (append live '("event")) (action-ref (list ctrl 'event)) (helper prefix (cat h "-live-event")) auth 'json nil)
+                 (list "GET" (append live '("render")) (action-ref (list ctrl 'render)) (helper prefix (cat h "-live-render")) auth 'json nil)
+                 (list "POST" (append live '("grant")) (action-ref (list ctrl 'grant)) (helper prefix (cat h "-live-grant")) auth 'json nil))))))
+
+  ;; Reject two :live clauses that map to one mount id anywhere in the table.
+  (def- check-live-mounts (rows seen)
+    (cond ((null rows) t)
+          ((and (pairp (nth 6 (car rows))) (eq (car (nth 6 (car rows))) 'live))
+           (if (member-of (nth 1 (nth 6 (car rows))) seen) (route-error (cat "duplicate :live mount id " (nth 1 (nth 6 (car rows)))))
+             (check-live-mounts (cdr rows) (cons (nth 1 (nth 6 (car rows))) seen))))
+          (t (check-live-mounts (cdr rows) seen))))
+
   (def- scope (x base prefix auth fmt scopes)
     (let* ((path (append base (parse-path (nth 1 x))))
            (tail (settings (cdr (cdr x)) '(:prefix :auth :format) (map)))
@@ -249,6 +286,7 @@
              (this (case (car x)
                      (:resources (resources x base prefix auth fmt scopes))
                      (:scope (scope x base prefix auth fmt scopes))
+                     (:live (cons (live-rows x base prefix auth fmt) scopes))
                      (else (cons (list (explicit-route x base prefix auth fmt)) scopes))))
              (rest (expand-rows (cdr xs) base prefix auth fmt (cdr this))))
         (cons (append (car this) (car rest)) (cdr rest)))))
@@ -378,6 +416,7 @@
       (progn
         (if (and (= (len deps) 1) (= (len (car deps)) 2)) t (route-error "expected ((deps DepType))"))
         (validate-rows rows nil scopes)
+        (check-live-mounts rows nil)
         `(progn
            ,@(emit-helpers rows rows nil `path-param#)
            (def ,docs () -> (list mvc.core/RouteDoc) (list ,@(emit-docs rows)))

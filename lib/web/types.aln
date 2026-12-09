@@ -525,8 +525,8 @@
       nil
       (let* ((amp0 (bytes-find-byte q pos 38))
              (end (if (fx< amp0 0) n amp0))
-             (eq0 (bytes-find-byte q pos 61))
-             (has-eq (and (fx>= eq0 pos) (fx< eq0 end)))
+             (eq0 (bytes-find-byte-in q pos end 61))
+             (has-eq (fx>= eq0 pos))
              (k-end (if has-eq eq0 end)))
         (if (and (fx= (fx- k-end pos) (len key)) (string-eq-at q pos key))
           (if has-eq (sub q (fx+ eq0 1) end) "")

@@ -251,7 +251,8 @@
          (tb (list 0 3 4 5 8 12 13 15))
          (ti (list 0 1 5 12 13 15))
          (ds (list 0 1 -1 127 -128 128 -129 65536 -65536))
-         (ids (list 0 -128 127 128 -129 70000)))
+         (ids (list 0 -128 127 128 -129 70000))
+         (vds (list 0 8 127 128 -128 -129 4096)))
     (->> a0
       (xav-gen-cross 140 (list ccs regs16))
       (xav-gen-cross 141 (list regs16))
@@ -276,11 +277,16 @@
       ;; SSE SIB movsd / movss (196 / 197): every REX.R/X/B combination, rbp/r13 disp0, rsp/r12 bases, all scales
       (xav-gen-cross 196 (list (list 0 7 8 15) (list 0 4 5 12 13) (list 1 5 12 15) ids (list 0 1 2 3)))
       (xav-gen-cross 197 (list (list 0 7 8 15) (list 0 4 5 12 13) (list 1 5 12 15) ids (list 0 1 2 3)))
+      ;; SIB vector moves (210 load / 211 store) of every kind (movupd, movdqu, vmovupd, vmovdqu): REX.R/X/B and
+      ;; VEX ~R/~X/~B, rsp/r12 bases, rbp/r13 disp0, r12/r13 indexes, scales 1 and 8, disp8/disp32 boundaries
+      (xav-gen-cross 210 (list (list 0 7 8 15) (list 0 4 5 8 12 13) (list 0 1 5 8 12 13) vds (list 0 3) (list 0 1 2 3)))
+      (xav-gen-cross 211 (list (list 0 4 5 8 12 13) (list 0 1 5 8 12 13) (list 0 7 8 15) vds (list 0 3) (list 0 1 2 3)))
       ;; SHA-NI & SSE/SSSE3 opcodes 151..160 + paddb (179), pcmpgtb (181), minsd/maxsd (184, 185), paddq/psubq/subpd/pand (192..195)
       (xav-gen-sse-mem 151 (list 0 7 8 12 15) (list 0 4 5 12 13) (list 0 16 -16 256))
       (xav-gen-rr-ops (list 152 153 154 156 158 159 160 179 181 184 185 192 193 194 195 198 199 200 201 202 203 204 205 206
-                            208 209)
+                            208 209 240 241 242)
         (list (cons 0 1) (cons 0 7) (cons 7 8) (cons 8 12) (cons 12 15) (cons 15 0)))
+      (xav-gen-cross 239 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 1 2 3)))
       (xav-gen-cross 155 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 14 27 177 255)))
       (xav-gen-cross 157 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 4 8 12 16 255)))
       ;; Cross all REX/VEX extension boundaries independently for each operand.
@@ -296,9 +302,30 @@
       (xav-gen-cross 174 (list (list 0 8 15) (list 0 7 12) (list 0 8 15)))
       (xav-gen-cross 175 (list (list 0 8 15) (list 0 7 12) (list 0 8 15)))
       (xav-gen-cross 176 (list (list 0 8 15) (list 0 7 12) (list 0 8 15)))
+      ;; 256-bit f64 vsubpd / vdivpd ymm, ymm, ymm (212, 213) and vsqrtpd ymm, ymm (214): every operand crosses the VEX
+      ;; ~R / ~vvvv / ~B extension boundary independently
+      (xav-gen-cross 212 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 7 8 15)))
+      (xav-gen-cross 213 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 7 8 15)))
+      (xav-gen-rr-ops (list 214) (list (cons 0 1) (cons 0 7) (cons 7 8) (cons 8 12) (cons 12 15) (cons 15 0) (cons 9 9)))
+      (xav-gen-fpx-ops)
       ;; FSGSBASE opcodes 177..178 (rdgsbase/wrgsbase across all 16 GPRs)
       (xav-gen-cross 177 (list regs16))
       (xav-gen-cross 178 (list regs16)))))
+
+;; Exercise both REX/VEX extension bits and each VEX.vvvv extension independently.
+(def- xav-gen-fpx-ops ((acc list)) -> list
+  (let* ((r '(0 7 8 15)) (rr (list r r)) (rrr (list r r r)))
+    (->> acc
+      (xav-gen-cross 215 rrr) (xav-gen-cross 216 rrr)
+      (xav-gen-cross 217 rr) (xav-gen-cross 218 rr) (xav-gen-cross 219 rr)
+      (xav-gen-cross 220 (list r '(0 8 15))) (xav-gen-cross 221 (list r r '(0 136 221 255)))
+      (xav-gen-cross 222 rr) (xav-gen-cross 223 (list r r '(0 3 7)))
+      (xav-gen-cross 224 rr) (xav-gen-cross 225 rr) (xav-gen-cross 226 (list r r '(0)))
+      ;; Privileged & ISA opcodes 227..237 (in/out 8/16/32, rdmsr/wrmsr, rdrand/rdseed, hlt) + div-r32 (238)
+      (xav-gen-cross 235 (list '(0 3 7 8 11 15)))
+      (xav-gen-cross 236 (list '(0 3 7 8 11 15)))
+      (xav-gen-cross 238 (list '(0 3 6 7 8 11 15)))
+      (append '((227) (228) (229) (230) (231) (232) (233) (234) (237))))))
 
 ;; Build exhaustive executable IR covering all 172 executable opcodes in 0..179 (excluding data pseudos 46..50 and
 ;; reserved 146, 147, 149) plus indexed-with-displacement forms (40..45, 120, 148).
@@ -364,7 +391,7 @@
          (a (xav-gen-rr-pairs 56 rr-pairs a))
          (a (xav-push-insts a (59 0) (59 11) (59 15) (60 2) (60 11) (60 12)))
          (a (xav-push-insts a (61 0) (61 12) (62 3) (62 15) (63 1) (63 13)
-                              (64 2) (64 14) (65 6) (65 11) (66 7) (66 15)))
+                              (64 2) (64 14) (65 6) (65 11) (66 7) (66 15) (238 6) (238 11)))
          (a (xav-push-insts a (68) (75)))
          (a (xav-gen-rr-ops (list 69 78 139 189) rr-pairs a))
          (a (xav-push-insts a (70 0 0) (70 9 224) (70 15 65496) (71 0 0) (71 216 9) (71 65496 15)))
@@ -387,7 +414,7 @@
          (a (xav-gen-sse-mem 107 xregs m-bases m-disps a))
          (a (xav-push-insts a (108 0 7 8) (108 8 12 15) (108 15 0 12)))
          (a (xav-push-insts a (109 0 7 8) (109 12 15 0) (109 8 8 15)))
-         (a (xav-push-insts a (110 0 7 8) (110 8 12 15) (110 15 8 0)))
+         (a (xav-push-insts a (110 0 7 8) (110 8 12 15) (110 15 8 0) (110 15 8 12 0)))
          (a (xav-gen-sse-mem 111 xregs m-bases m-disps a))
          (a (xav-push-insts a (112 0 7 0) (112 0 7 1) (112 8 15 0) (112 15 12 1)))
          (a (xav-push-insts a (113 0 0 0) (113 8 12 15) (113 15 15 15)))
@@ -412,7 +439,7 @@
          (a (xav-gen-sse-mem 122 xregs m-bases m-disps a))
          (a (xav-push-insts a (123 0 7 8) (123 8 12 15) (123 15 0 12)))
          (a (xav-push-insts a (124 0 7 8) (124 12 15 0) (124 8 8 15)))
-         (a (xav-push-insts a (125 0 7 8) (125 8 12 15) (125 15 8 0)))
+         (a (xav-push-insts a (125 0 7 8) (125 8 12 15) (125 15 8 0) (125 0 15 8 0)))
          (a (xav-gen-sse-mem 126 xregs m-bases m-disps a))
          (a (xav-gen-sse-mem 127 xregs m-bases m-disps a))
          (a (xav-gen-sse-mem 128 xregs m-bases m-disps a))
@@ -784,15 +811,34 @@
                                                  (values nil cerr nil)
                                                  (values t (cat "sizes=" s-sz " elf_vs_gas=" (str cnt) "/" (str cnt) " exact_match=100%") nil))))))))))))))))))))))))))
 
-;; Check code size before the disassembly comparison, even on hosts without assembler tools.
+;; Pin every W13-D opcode against independently assembled bytes, including reversed F16C narrow ModRM operands.
+(def- xav-check-fpx-encoding ((comp str) (td str)) -> (values bool str) (!fs !exec)
+  (let* ((path (xav-path-join td "enc_fpx.elf"))
+         (args (cat "(((0 \"_start\") (215 15 8 12) (216 0 15 8) (217 15 8) (218 0 15) (219 8 0) (220 15 8) "
+                    "(221 8 15 136) (222 12 0) (223 15 8 3) (224 0 8) (225 15 8) (226 15 0 0) "
+                    "(110 15 8 12 0) (125 0 15 8 0) (21)) ((46 1)) 0)"))
+         (hex (cat "c442b9bdfcc4c201bdc066450ff5f866410f60c766440f68c066410f71e708"
+                   "450fc6c78866440f6be0450fc2f80366410fdfc0c4427913f8c4c3791dc700c442b9b8fcc4c201b8c0c3")))
+    (bind (ok msg) (xav-run-cmd (list comp "--call" "xa-emit-elf-packed" "--args" args "--out-elf" path)
+                      "numeric SIMD x86 encoder fixture")
+      (if (null ok) (values nil msg)
+        (let ((raw (read-file path)))
+          (if (and (fx>= (len raw) 255) (xav-enc-hex-at-p raw 192 hex 0))
+            (values t "fpx_bytes=OK")
+            (values nil "numeric SIMD x86 fixture: text bytes differ")))))))
+
+;; Check exact bytes and code size before disassembly comparison, even on hosts without assembler tools.
 (def xav-run-check-encoder-quiet ((comp str) (td str)) (!fs !exec)
   (bind (ok msg) (xav-check-compact-encoding comp td)
     (if (null ok)
       (values nil msg nil)
-      (bind (ok-g gas-msg skip-msg) (xav-run-check-enc-vs-gas-quiet comp td)
-        (if ok-g
-          (values t (cat msg " " gas-msg) skip-msg)
-          (values nil gas-msg skip-msg))))))
+      (bind (ok-f fpx-msg) (xav-check-fpx-encoding comp td)
+        (if (null ok-f)
+          (values nil fpx-msg nil)
+          (bind (ok-g gas-msg skip-msg) (xav-run-check-enc-vs-gas-quiet comp td)
+            (if ok-g
+              (values t (cat msg " " fpx-msg " " gas-msg) skip-msg)
+              (values nil gas-msg skip-msg))))))))
 
 ;; Part B driver: verify opcode size predictions, direct ELF64 disassembly, and 1-to-1 ELF64 vs GNU-as parity.
 (def xav-run-check-encoder ((comp str) (td str)) (!io !fs !exec)

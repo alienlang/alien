@@ -10,9 +10,11 @@
 struct dom doms[ST_ND];
 u8 objs[OBJS_LEN] __attribute__((aligned(64)));
 u8 caps_all[ST_ND * CAPS_DOM] __attribute__((aligned(64)));
-static u8 frame_bm[G_POOL_FRAMES / 8], frame_owner[G_POOL_FRAMES];
-static u8 dma_bm[G_DMA_USER_FRAMES / 8], dma_owner[G_DMA_USER_FRAMES];
-static volatile u32 frame_lock;
+static u8 frame_bm[G_POOL_FRAMES / 8];
+u8 frame_owner[G_POOL_FRAMES];
+static u8 dma_bm[G_DMA_USER_FRAMES / 8];
+u8 dma_owner[G_DMA_USER_FRAMES];
+volatile u32 frame_lock;
 static const u8 root_rights[8] = {AOS_R_USE | AOS_R_WRITE, AOS_R_USE | AOS_R_GRANT, AOS_R_USE | AOS_R_WRITE,
                                   AOS_R_USE | AOS_R_WRITE, AOS_R_USE, AOS_R_USE, AOS_R_USE, AOS_R_USE};
 static const struct {
@@ -30,32 +32,36 @@ static inline u64 read_cr2(void) {
 
 /* ---- Frame pools: one bitmap per pool, scrubbed on allocation and on release ---- */
 u64 frame_alloc(u8 owner) {
-    spin_lock(&frame_lock);
+    u64 rf = spin_lock_irqsave(&frame_lock);
     i64 f = phys_alloc_frame(frame_bm, sizeof frame_bm);
     if (f >= 0) frame_owner[f] = owner;
-    spin_unlock(&frame_lock);
+    spin_unlock_irqrestore(&frame_lock, rf);
     if (f < 0) return 0;
     u64 pa = G_POOL + (u64)f * PG;
     memset(pa_ptr(pa), 0, PG);
     return pa;
 }
-void frame_free(u64 pa) {
+void frame_free_locked(u64 pa) {
     if (pa < G_POOL || pa >= G_POOL + G_POOL_FRAMES * PG) panic("frame_free outside the pool");
-    memset(pa_ptr(pa), 0, PG);
-    spin_lock(&frame_lock);
     u64 f = (pa - G_POOL) / PG;
     frame_owner[f] = 0;
     if (phys_free_frame(frame_bm, sizeof frame_bm, (i64)f) != 0) panic("phys_free_frame");
-    spin_unlock(&frame_lock);
+}
+void frame_free(u64 pa) {
+    if (pa < G_POOL || pa >= G_POOL + G_POOL_FRAMES * PG) panic("frame_free outside the pool");
+    memset(pa_ptr(pa), 0, PG);
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    frame_free_locked(pa);
+    spin_unlock_irqrestore(&frame_lock, rf);
 }
 static int frame_owned(u64 pa, unsigned d) {
     return pa >= G_POOL && pa < G_POOL + G_POOL_FRAMES * PG && frame_owner[(pa - G_POOL) / PG] == d + 1;
 }
-static u64 dma_alloc(unsigned d) {
-    spin_lock(&frame_lock);
+u64 dma_alloc(unsigned d) {
+    u64 rf = spin_lock_irqsave(&frame_lock);
     i64 f = phys_alloc_frame(dma_bm, sizeof dma_bm);
     if (f >= 0) dma_owner[f] = (u8)(d + 1);
-    spin_unlock(&frame_lock);
+    spin_unlock_irqrestore(&frame_lock, rf);
     if (f < 0) return 0;
     u64 pa = G_DMA_USER + (u64)f * PG;
     memset(pa_ptr(pa), 0, PG);
@@ -64,13 +70,16 @@ static u64 dma_alloc(unsigned d) {
 static int dma_owned(u64 pa, unsigned d) {
     return pa >= G_DMA_USER && pa < G_DMA_USER + G_DMA_USER_FRAMES * PG && dma_owner[(pa - G_DMA_USER) / PG] == d + 1;
 }
-static void dma_free(u64 pa) {
-    memset(pa_ptr(pa), 0, PG);
-    spin_lock(&frame_lock);
+void dma_free_locked(u64 pa) {
     u64 f = (pa - G_DMA_USER) / PG;
     dma_owner[f] = 0;
     phys_free_frame(dma_bm, sizeof dma_bm, (i64)f);
-    spin_unlock(&frame_lock);
+}
+void dma_free(u64 pa) {
+    memset(pa_ptr(pa), 0, PG);
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    dma_free_locked(pa);
+    spin_unlock_irqrestore(&frame_lock, rf);
 }
 
 /* ---- Address spaces: PML4 -> PDPT {[0] kernel (supervisor), [1] user PD, [3] MMIO (supervisor)} -> PT ---- */
@@ -187,6 +196,35 @@ const char *spawn_reason(i64 rc) {
     case -18: return "permission-denied";
     default: return "unknown";
     }
+}
+
+int dom_as_create(unsigned d) { return as_create(d); }
+i64 dom_map_fresh(unsigned d, u64 va, i64 flags) { return map_fresh(d, va, flags); }
+i64 dom_elf_plan(const u8 *img, u64 n, u64 *nload) { return elf_plan(img, n, nload); }
+i64 dom_elf_map(unsigned d, const u8 *img, u64 n) { return elf_map(d, img, n); }
+int dom_copy_from_user(unsigned d, void *dst, u64 va, u64 len) {
+    u8 *out = (u8 *)dst;
+    if (va < U_LO || va >= U_HI || len > U_HI - va) return 0;
+    for (u64 i = 0; i < len;) {
+        i64 pa = upt_lookup(dom_pt(d), PG, (i64)((va + i) & ~(PG - 1)), 0);
+        if (pa < 0) return 0;
+        u64 o = (va + i) & (PG - 1), take = PG - o < len - i ? PG - o : len - i;
+        memcpy(out + i, pa_ptr((u64)pa + o), take);
+        i += take;
+    }
+    return 1;
+}
+int dom_copy_to_user(unsigned d, u64 va, const void *src, u64 len) {
+    const u8 *in = (const u8 *)src;
+    if (va < U_LO || va >= U_HI || len > U_HI - va) return 0;
+    for (u64 i = 0; i < len;) {
+        i64 pa = upt_lookup(dom_pt(d), PG, (i64)((va + i) & ~(PG - 1)), 1);
+        if (pa < 0) return 0;
+        u64 o = (va + i) & (PG - 1), take = PG - o < len - i ? PG - o : len - i;
+        memcpy(pa_ptr((u64)pa + o), in + i, take);
+        i += take;
+    }
+    return 1;
 }
 
 /* ---- Domains ---- */
@@ -352,6 +390,10 @@ void dom_report(unsigned d) {
 /* Ring-3 exception: record a moved-page tombstone hit as ERR_MOVED, then let sched_fault retire the domain. */
 void domain_fault(u64 *f, u64 vec) {
     unsigned c = cpu_id();
+    if (capstone_mode) {
+        capstone_cut1_fault(f, c, vec);
+        return;
+    }
     u64 cr2 = read_cr2();
     spin_lock(&sched_lock);
     i64 d = (i64)g64(st, ST_CPU(c) + P_CUR);
@@ -667,18 +709,25 @@ static i64 dispatch_plain(unsigned d, u64 *f, u64 nr) {
 }
 /* SYSCALL entry from entry.S. Returns 1 for the SYSRETQ fast path (same domain, validated return state). */
 int syscall_dispatch(u64 *f) {
+    check_entry_flags();
     unsigned c = cpu_id();
     i64 d = (i64)g64(st, ST_CPU(c) + P_CUR);
     if (d < 0) panic("SYSCALL without a current domain");
     ++percpu[c].syscalls;
     f[F_RFLAGS] = (f[F_RFLAGS] & USER_RFLAGS) | 0x202;
     if (!sysret_ok(f)) { /* never SYSRET to (or even resume) a domain with an invalid return state */
+        if (capstone_mode) {
+            capstone_cut1_fault(f, c, 13);
+            ++percpu[c].sysret_slow;
+            return 0;
+        }
         spin_lock(&sched_lock);
         dom_end_locked((unsigned)d, END_GUARD, -1);
         switch_away(f, c);
         ++percpu[c].sysret_slow;
         return 0;
     }
+    if (capstone_mode) return capstone_syscall_dispatch((unsigned)d, c, f);
     u64 nr = f[F_RAX];
     int sw = dispatch_switching((unsigned)d, c, f, nr);
     if (sw < 0) {

@@ -29,11 +29,17 @@
       (let ((v (f64- (f64-vec-ref old i) (f64* k (f64-vec-ref old (fx- (fx- n 1) i))))))
         (forward-lanes old k (fx+ i 1) n (f64-vec-set out i v)))))
 
-  ;; Jones uses kappa = tanh(u/2), followed by the Levinson recursion.
+  ;; Jones uses kappa = tanh(u/2), followed by the Levinson recursion; direct fast paths avoid tiny allocations.
   (def- jones-loop ((u f64-vec) (start i64) (n i64) (i i64) (old f64-vec)) -> f64-vec
-    (if (fx= i n) old
-      (let ((k (m/tanh (f64* 0.5 (f64-vec-ref u (fx+ start i))))))
-        (jones-loop u start n (fx+ i 1) (forward-lanes old k 0 i (f64-vec-make (fx+ i 1) 0.0))))))
+    (cond
+      ((and (fx= i 0) (fx= n 1)) (f64-vec-make 1 (m/tanh (f64* 0.5 (f64-vec-ref u start)))))
+      ((and (fx= i 0) (fx= n 2))
+       (let* ((k0 (m/tanh (f64* 0.5 (f64-vec-ref u start))))
+              (k1 (m/tanh (f64* 0.5 (f64-vec-ref u (fx+ start 1))))))
+         (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 (f64- k0 (f64* k1 k0))) 1 k1)))
+      ((fx= i n) old)
+      (t (let ((k (m/tanh (f64* 0.5 (f64-vec-ref u (fx+ start i))))))
+           (jones-loop u start n (fx+ i 1) (forward-lanes old k 0 i (f64-vec-make (fx+ i 1) 0.0)))))))
 
   ;; Undo one Levinson step with a factored denominator near the stability boundary.
   (def- stepdown ((v f64-vec) (k f64) (n i64)) -> f64-vec
@@ -102,14 +108,24 @@
   (def- shock ((ma f64-vec) (i i64)) -> f64
     (if (fx= i 0) 1.0 (coeff ma (fx- i 1))))
 
+  ;; Fills (I - T tensor T) in place without allocating a closure per lane.
+  (def- lyap-sys! ((ar f64-vec) (w i64) (ww i64) (k i64) (end i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= k end) out
+      (let* ((i (fx/ k ww)) (j (fxmod k ww))
+             (v (f64- (if (fx= i j) 1.0 0.0)
+                  (f64* (trans-entry ar (fx/ i w) (fx/ j w)) (trans-entry ar (fxmod i w) (fxmod j w))))))
+        (lyap-sys! ar w ww (fx+ k 1) end (f64-vec-set out k v)))))
+
+  ;; Fills vec(R R') in place without allocating a closure per lane.
+  (def- lyap-noise! ((ma f64-vec) (w i64) (i i64) (ww i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i ww) out
+      (let ((v (f64* (shock ma (fx/ i w)) (shock ma (fxmod i w)))))
+        (lyap-noise! ma w (fx+ i 1) ww (f64-vec-set out i v)))))
+
   ;; Solve vec(P) = (I-T tensor T)^-1 vec(R R') directly for small state widths.
   (def- lyap-direct ((ar f64-vec) (ma f64-vec) (w i64) (ww i64)) -> (r/Result f64-vec str)
-    (let* ((sys (b/tsa-tabulate (fx* ww ww) (lambda ((k i64)) -> f64
-                  (let ((i (fx/ k ww)) (j (fxmod k ww)))
-                    (f64- (if (fx= i j) 1.0 0.0)
-                      (f64* (trans-entry ar (fx/ i w) (fx/ j w)) (trans-entry ar (fxmod i w) (fxmod j w))))))))
-           (noise (b/tsa-tabulate ww (lambda ((i i64)) -> f64
-                    (f64* (shock ma (fx/ i w)) (shock ma (fxmod i w)))))))
+    (let ((sys (lyap-sys! ar w ww 0 (fx* ww ww) (f64-vec-make (fx* ww ww) 0.0)))
+          (noise (lyap-noise! ma w 0 ww (f64-vec-make ww 0.0))))
       (c/lu-solve-mat sys noise ww 1)))
 
   ;; Smith doubling solves the same discrete Lyapunov equation in O(w^3), without forming a large Kronecker matrix.
@@ -207,20 +223,47 @@
          (if (f64= f p00) (filter2-steady x (f64-vec-set (f64-vec-set kv 5 p00) 6 l) (fx+ i 1) next0 next1 su sc1 du lc1)
            (filter2-loop x kv (fx+ i 1) next0 next1 f su sc1 du lc1))))))
 
-  ;; Steady two-state filter: the prediction variance p and its log are constants, already validated, so a step is the
-  ;; same arithmetic as filter2-loop without recomputing them; dividing by a unit variance is exact and is skipped.
-  ;; The loop makes no call and keeps its state unboxed.
-  (def- filter2-steady ((x f64-vec) (kv f64-vec) (i i64) (m0 f64) (m1 f64) (ss f64) (sc f64) (ld f64) (lc f64))
+  ;; Unit-variance steady two-state loop once l == 0 and lc == 0: 8 f64 args stay in XMM0..XMM7 (zero boxing, #505 BCE).
+  (def- filter2-unit0 ((x f64-vec) (kv f64-vec) (i i64) (n i64) (mu f64) (a0 f64) (a1 f64) (ma f64)
+                       (m0 f64) (m1 f64) (ss f64) (sc f64)) -> (r/Result Filter str)
+    (if (fx>= i n) (filter2-done kv m0 m1 1.0 ss (lane2 kv lp))
+      (let* ((y (f64- (f64-vec-ref x i) mu)) (e (f64- y m0)) (ee (f64* e e)) (v (f64- ee sc)) (su (f64+ ss v))
+             (next0 (f64+ (f64* a0 y) (f64+ m1 (f64* ma e)))) (next1 (f64+ (f64* a1 y) 0.0)))
+        (filter2-unit0 x kv (fx+ i 1) n mu a0 a1 ma next0 next1 su (f64- (f64- su ss) v)))))
+
+  ;; Steady two-state loop for p != 1 with 6 f64 args (unboxed XMM CC, #505 BCE on x, zero p == 1 branch).
+  (def- filter2-gen ((x f64-vec) (kv f64-vec) (i i64) (n i64) (m0 f64) (m1 f64) (ss f64) (sc f64) (ld f64) (lc f64))
     -> (r/Result Filter str)
+    (if (fx>= i n) (filter2-done kv m0 m1 (lane2 kv p) ss ld)
+      (let* ((mu (lane2 kv mu)) (a0 (lane2 kv a0)) (a1 (lane2 kv a1)) (ma (lane2 kv ma)) (p (lane2 kv p))
+             (l (lane2 kv lp)) (y (f64- (f64-vec-ref x i) mu)) (e (f64- y m0)) (ef (f64/ e p)) (ee (f64* e ef))
+             (v (f64- ee sc)) (su (f64+ ss v)) (d (f64- l lc)) (du (f64+ ld d))
+             (next0 (f64+ (f64* a0 y) (f64+ m1 (f64* ma ef)))) (next1 (f64+ (f64* a1 y) 0.0)))
+        (filter2-gen x kv (fx+ i 1) n next0 next1 su (f64- (f64- su ss) v) du (f64- (f64- du ld) d)))))
+
+  ;; Steady two-state filter: checks kv once and dispatches settled unit-variance runs to unboxed 8-XMM filter2-unit0.
+  (def- filter2-steady ((x f64-vec) (kv f64-vec) (i i64) (m0 f64) (m1 f64) (ss f64) (sc f64) (ld f64) (lc f64)) -> (r/Result Filter str)
     (cond
       ((not (lanes2-ok? kv)) (r/Err "tsa-arima: invalid prediction variance"))
       ((fx>= i (len x)) (filter2-done kv m0 m1 (lane2 kv p) ss ld))
       (t
-       (let* ((mu (lane2 kv mu)) (a0 (lane2 kv a0)) (a1 (lane2 kv a1)) (ma (lane2 kv ma)) (p (lane2 kv p))
-              (l (lane2 kv lp)) (y (f64- (f64-vec-ref x i) mu)) (e (f64- y m0)) (ef (if (f64= p 1.0) e (f64/ e p)))
-              (ee (f64* e ef)) (v (f64- ee sc)) (su (f64+ ss v)) (d (f64- l lc)) (du (f64+ ld d))
-              (ay (f64* a0 y)) (mef (f64* ma ef)) (next0 (f64+ ay (f64+ m1 mef))) (next1 (f64+ (f64* a1 y) 0.0)))
-         (filter2-steady x kv (fx+ i 1) next0 next1 su (f64- (f64- su ss) v) du (f64- (f64- du ld) d))))))
+       (let ((mu (lane2 kv mu))
+             (a0 (lane2 kv a0))
+             (a1 (lane2 kv a1))
+             (ma (lane2 kv ma))
+             (p (lane2 kv p))
+             (l (lane2 kv lp))
+             (n (len x)))
+         (cond
+           ((not (f64= p 1.0)) (filter2-gen x kv i n m0 m1 ss sc ld lc))
+           ((and (f64= l 0.0) (f64= (f64- ld ld) 0.0) (not (f64= ld 0.0)) (f64= (f64- lc lc) 0.0)
+                 (f64= (f64+ ld (f64- 0.0 lc)) ld))
+            (filter2-unit0 x (f64-vec-set kv 6 ld) i n mu a0 a1 ma m0 m1 ss sc))
+           (t
+            (let* ((y (f64- (f64-vec-ref x i) mu)) (e (f64- y m0)) (ee (f64* e e)) (v (f64- ee sc))
+                   (su (f64+ ss v)) (d (f64- l lc)) (du (f64+ ld d))
+                   (next0 (f64+ (f64* a0 y) (f64+ m1 (f64* ma e)))) (next1 (f64+ (f64* a1 y) 0.0)))
+              (filter2-steady x kv (fx+ i 1) next0 next1 su (f64- (f64- su ss) v) du (f64- (f64- du ld) d)))))))))
 
   ;; Initialize the exact stationary filter and process the complete differenced sample.
   (def- filter ((x f64-vec) (ar f64-vec) (ma f64-vec) (mu f64) (cap i64)) -> (r/Result Filter str)
@@ -263,25 +306,57 @@
               ((r/Err e) (r/Err e))
               ((r/Ok f) (r/Ok (cons f (len x))))))))))
 
+  ;; Scale-invariant fallback when unscaled innovations overflow at extreme variance scales.
+  (def- scaled-arima-loglik ((y f64-vec) (fit TsaArima) (cap i64) (rows i64)) -> (r/Result f64 str)
+    (let* ((v (tsaarima-variance fit)) (sig (f64sqrt v)))
+      (if (not (and (f64> sig 0.0) (c/ctrl-finite? sig) (not (f64= sig 1.0))))
+        (r/Err "tsa-arima: likelihood overflow")
+        (let* ((ys (divide-series y sig))
+               (ms (make-tsaarima (tsaarima-ar fit) (tsaarima-ma fit) (tsaarima-order fit)
+                     (f64/ (tsaarima-location fit) sig) 1.0)))
+          (match (filter-model ys ms cap rows)
+            ((r/Err e) (r/Err e))
+            ((r/Ok z)
+             (let ((ll (f64- (likelihood (car z) (cdr z) 1.0) (f64* (f64 (cdr z)) (c/ctrl-fast-log sig)))))
+               (if (c/ctrl-finite? ll) (r/Ok ll) (r/Err "tsa-arima: likelihood overflow")))))))))
+
   ;; Evaluate exact stationary likelihood on differences, conditional on the first d levels.
   (def (tsa-arima-loglik a l) ((y f64-vec) (model a) (limits l)) -> (r/Result f64 str)
     (match (b/tsa-budget limits)
       ((r/Err e) (r/Err e))
       ((r/Ok q)
-       (let ((cap (at q 0)))
+       (let ((cap (at q 0)) (rows (at q 2)))
          (if (not (valid-model? model cap (at q 1))) (r/Err "tsa-arima: malformed model")
            (let (((fit TsaArima) (narrow model)))
-             (match (filter-model y fit cap (at q 2))
-               ((r/Err e) (r/Err e))
+             (match (filter-model y fit cap rows)
+               ((r/Err e)
+                (if (equal e "tsa-arima: nonfinite filter result")
+                  (scaled-arima-loglik y fit cap rows)
+                  (r/Err e)))
                ((r/Ok z)
                 (let ((ll (likelihood (car z) (cdr z) (tsaarima-variance fit))))
-                  (if (c/ctrl-finite? ll) (r/Ok ll) (r/Err "tsa-arima: likelihood overflow")))))))))))
+                  (if (c/ctrl-finite? ll) (r/Ok ll) (scaled-arima-loglik y fit cap rows)))))))))))
 
   ;; Direct stationary ARMA likelihood with a specified mean and innovation variance.
   (def (tsa-arma-loglik a) ((y f64-vec) (ar f64-vec) (ma f64-vec) (mean f64) (variance f64) (limits a))
     -> (r/Result f64 str)
     (match (tsa-arima-model ar ma 0 mean variance limits)
       ((r/Err e) (r/Err e)) ((r/Ok model) (tsa-arima-loglik y model limits))))
+
+  ;; Scale-invariant fallback for profiled ARMA likelihood when raw squared innovations overflow binary64.
+  (def- scaled-arma-profile ((y f64-vec) (ar f64-vec) (ma f64-vec) (location f64) (cap i64)) -> (r/Result (pair f64 f64) str)
+    (let ((peak (c/mat-max-abs y)))
+      (if (not (and (f64> peak 0.0) (c/ctrl-finite? peak) (not (f64= peak 1.0))))
+        (r/Err "tsa-arima: nonfinite profiled likelihood")
+        (match (filter (divide-series y peak) ar ma (f64/ location peak) cap)
+          ((r/Err e) (r/Err e))
+          ((r/Ok f)
+           (let* ((n (len y)) (vs (f64/ (filter-ss f) (f64 n)))
+                  (v (f64* (f64* vs peak) peak))
+                  (ll (f64- (likelihood f n vs) (f64* (f64 n) (c/ctrl-fast-log peak)))))
+             (if (and (f64> v 0.0) (c/ctrl-finite? v) (c/ctrl-finite? ll))
+               (r/Ok (cons ll v))
+               (r/Err "tsa-arima: nonfinite profiled likelihood"))))))))
 
   ;; Evaluate concentrated stationary likelihood and return the fitted innovation variance.
   (def (tsa-arma-profile l) ((y f64-vec) (ar f64-vec) (ma f64-vec) (location f64) (limits l))
@@ -293,11 +368,14 @@
          (if (not (and (specification? ar ma 0 location 1.0 cap (at q 1)) (sample? y y ar ma cap rows)))
            (r/Err "tsa-arima: invalid profile request")
            (match (filter y ar ma location cap)
-             ((r/Err e) (r/Err e))
+             ((r/Err e)
+              (if (equal e "tsa-arima: nonfinite filter result")
+                (scaled-arma-profile y ar ma location cap)
+                (r/Err e)))
              ((r/Ok f)
               (let* ((v (f64/ (filter-ss f) (f64 (len y)))) (ll (likelihood f (len y) v)))
                 (if (and (f64> v 0.0) (c/ctrl-finite? ll)) (r/Ok (cons ll v))
-                  (r/Err "tsa-arima: nonfinite profiled likelihood"))))))))))
+                  (scaled-arma-profile y ar ma location cap))))))))))
 
   ;; Assemble the constrained model, leaving the scale to the concentrated Gaussian estimator.
   (def- from-u ((u f64-vec) (p i64) (d i64) (q i64) (location bool) (scale f64) (origin f64)) -> TsaArima
@@ -568,6 +646,15 @@
   (def- seasonal-sum ((y f64-vec) (i i64) (end i64) (v f64)) -> f64
     (if (fx= i end) v (seasonal-sum y (fx+ i 1) end (f64+ v (f64-vec-ref y i)))))
 
+  ;; Pre-divided seasonal mean fallback when raw seasonal-sum overflows near DBL_MAX.
+  (def- seasonal-mean-scaled ((y f64-vec) (i i64) (end i64) (pa f64) (v f64)) -> f64
+    (if (fx= i end) v (seasonal-mean-scaled y (fx+ i 1) end pa (f64+ v (f64/ (f64-vec-ref y i) pa)))))
+
+  ;; Returns seasonal mean over [start, end), preserving exact sum/pa order unless the sum overflows.
+  (def- seasonal-mean ((y f64-vec) (start i64) (end i64) (pa f64)) -> f64
+    (let ((s (f64/ (seasonal-sum y start end 0.0) pa)))
+      (if (c/ctrl-finite? s) s (seasonal-mean-scaled y start end pa 0.0))))
+
   ;; Multiplicative seasonality requires strictly positive observations.
   (def- positive? ((y f64-vec) (i i64) (n i64)) -> bool
     (or (fx= i n) (and (f64> (f64-vec-ref y i) 0.0) (positive? y (fx+ i 1) n))))
@@ -592,7 +679,7 @@
 
   ;; Use the first two seasonal means, average same-phase deviations and start updating at season three.
   (def- hw-init ((y f64-vec) (p i64) (h i64) (mult bool) (alpha f64) (beta f64) (gamma f64)) -> (r/Result f64-vec str)
-    (let* ((pp (fx* 2 p)) (pa (f64 p)) (u (f64/ (seasonal-sum y 0 p 0.0) pa)) (v (f64/ (seasonal-sum y p pp 0.0) pa))
+    (let* ((pp (fx* 2 p)) (pa (f64 p)) (u (seasonal-mean y 0 p pa)) (v (seasonal-mean y p pp pa))
            (s (b/tsa-tabulate p (lambda ((i i64)) -> f64
                 (let ((x (f64-vec-ref y i)) (z (f64-vec-ref y (fx+ i p))))
                   (f64* 0.5 (if mult (f64+ (f64/ x u) (f64/ z v)) (f64+ (f64- x u) (f64- z v)))))))))

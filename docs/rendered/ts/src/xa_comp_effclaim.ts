@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 24 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 27 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -297,39 +297,44 @@ export function xaGtypVecrefNegChk(hn: unknown, t0: unknown, idx: unknown, state
 export function xaGtypNomAtType(t0: unknown, idx: unknown, tm: unknown, st0: unknown, dyn1: unknown): unknown {
   const nt = (
     ((!(tm === null)) && al_truthy(nth(3n, tm)) && al_truthy(xaGtypNomNegclaimP(t0, head(dyn1))))
-      ? xaGtypAdtHeldSlots(nth(2n, tm), idx, st0, null)
+      ? xaGtypAdtHeldSlots(nth(2n, tm), idx, xaGtypTmOwnTmap(tm), st0, null)
       : null
   );
   return cons(((nt === null) ? xaGtypNormBase(xaTypStField(t0, idx, st0)) : xaGtypMkOr(nt)), dyn1);
 }
 
-/** Declared types of slot `idx` over the variants `vars` of an ADT that hold it (nil when none does). */
-export function xaGtypAdtHeldSlots(vars: unknown, idx: unknown, st0: unknown, acc: unknown): unknown {
+/**
+ * Declared types of slot `idx` over the variants `vars` of an ADT that hold it (nil when none does), its own
+ * parameters read through `tmap`.
+ */
+export function xaGtypAdtHeldSlots(vars: unknown, idx: unknown, tmap: unknown, st0: unknown, acc: unknown): unknown {
   if ((vars === null)) {
     return reverse(acc);
   } else if (((pairp(head(vars)) === null) || (xaListLen(tail(head(vars))) < idx))) {
-    return xaGtypAdtHeldSlots(tail(vars), idx, st0, acc);
+    return xaGtypAdtHeldSlots(tail(vars), idx, tmap, st0, acc);
   } else {
-    return xaGtypAdtHeldSlots(tail(vars), idx, st0, cons(xaGtypRawEval(nth((idx - 1n), tail(head(vars))), null, st0, null), acc));
+    return xaGtypAdtHeldSlots(tail(vars), idx, tmap, st0, cons(xaGtypRawEval(nth((idx - 1n), tail(head(vars))), tmap, st0, null), acc));
   }
 }
 
 /**
- * At `(apply f a1 ... an xs)` with `f` of unknown or bare `fn` type, checks every argument and spread element as one
- * filling an `any` parameter (`xa-gtyp-chk-apply-claims`): nothing checks what such a callee does with a value owing a
- * negative effect obligation, so `(apply f (list pure-g))` is refused as `(id-untyped pure-g)` is.
+ * At `(apply f a1 ... an xs)` or `(spawn f xs)` with `f` of unknown or bare `fn` type, or a `functionp`-refined type
+ * parameter, checks every argument and spread element as one filling an `any` parameter (`xa-gtyp-chk-apply-claims`):
+ * nothing checks what such a callee does with a value owing a negative effect obligation, so `(apply f (list
+ * pure-g))` is refused as `(id-untyped pure-g)` is.
  */
 export function xaGtypChkApplyUnkCallee(hn: unknown, arg_vals: unknown, args_orig: unknown, env: unknown, state: unknown, dyn: unknown): unknown {
-  if ((al_equal(hn, "apply") &&
+  if (((al_equal(hn, "apply") || (al_equal(hn, "spawn") && al_equal(xaListLen(arg_vals), 2n))) &&
     pairp(arg_vals) &&
     pairp(tail(arg_vals)) &&
     al_truthy((() => {
       const ft0 = xaGtypDeref(head(arg_vals), head(dyn));
-      return (al_bool((ft0 === null)) || al_equal(ft0, "fn"));
+      return (al_bool((ft0 === null)) || (al_equal(ft0, "fn") || al_equal(xaGtypTpRefKind(ft0), "fn")));
     })()))) {
     const lo = (pairp(args_orig) ? head(reverse(args_orig)) : null);
     const n = (xaListLen(arg_vals) + ((pairp(lo) && al_truthy(xaProperListP(lo))) ? xaListLen(lo) : 1n));
     return xaGtypChkApplyClaims(
+      hn,
       tail(arg_vals),
       (pairp(args_orig) ? tail(args_orig) : null),
       xaGtypAnyParams(n, null),
@@ -354,11 +359,55 @@ export function xaGtypAnyParams(n: unknown, acc: unknown): unknown {
 /** Join of a gradual `any` with the other branch's type: the claiming side when that side owes an effect obligation (widening it away would drop it), else `any` as before. */
 export function xaGtypJoinAnyClaim(d1: unknown, d2: unknown, subst: unknown): unknown {
   if (((d1 === null) && al_truthy(xaGtypEffClaimNegP(d2, subst)))) {
-    return d2;
+    return xaGtypJoinAnyKeep(d2, subst);
   } else if (((d2 === null) && al_truthy(xaGtypEffClaimNegP(d1, subst)))) {
-    return d1;
+    return xaGtypJoinAnyKeep(d1, subst);
   } else {
     return null;
+  }
+}
+
+/**
+ * The claiming side `d` a join with `any` keeps, once message 18 admits the unknown side flowing into it
+ * (`xa-nt-gchk-refined-in`): the joined value may be the unknown one, so `(if c x use2)`, with `use2` taking and
+ * returning a `Port`, must not read `x`'s result as a `Port`. A `d` that also makes a positive effect claim or holds
+ * bottom (`xa-gtyp-eff-cast-bad-p`, a `(Router !pure)` field beside a `Port`-taking one) is refused: keeping it would
+ * cast the unknown side into that claim, and widening it to `any` would drop the obligation.
+ */
+export function xaGtypJoinAnyKeep(d: unknown, subst: unknown): unknown {
+  const _r = xaNtGchkRefinedIn(null, d, xaSbGetVal(" ?st0", subst), subst);
+  if (al_truthy(xaGtypEffCastBadP(d, subst))) {
+    throw new Error(("Type error: a value of type any cannot be joined with " + (xaGtypFmtEval(d, subst, null) + ", which owes an effect obligation and makes an effect claim (give the unknown side a precise type)")));
+  } else {
+    return d;
+  }
+}
+
+/**
+ * Result of a fold (`map-fold`, `pfold`) whose initial value or step result `d` meets an unknown other side: `d` when
+ * it owes a negative effect obligation (the join with `any` keeps it, `xa-gtyp-join-any-claim`), `any` when it makes a
+ * positive claim or holds bottom (the unknown side may be returned), else `d`.
+ */
+export function xaGtypFoldUnkJoin(d: unknown, subst: unknown): unknown {
+  if (al_truthy(xaGtypEffClaimNegP(d, subst))) {
+    return xaGtypJoinAnyClaim(null, d, subst);
+  } else if (al_truthy(xaGtypClaimBotP([d], subst))) {
+    return null;
+  } else {
+    return d;
+  }
+}
+
+/**
+ * Refuses calling (`funcall`, `apply`, `spawn` or a direct call, named `hn`) the `functionp`-refined type parameter
+ * `ft` once a generic re-check marks it as owing a negative effect obligation: its instance takes a refined newtype or
+ * trusts a pure callback, while neither the arguments nor the result are typed here. Returns t otherwise.
+ */
+export function xaGtypTpFnNegChk(hn: unknown, ft: unknown, state: unknown, subst: unknown): unknown {
+  if (al_truthy(xaGtypEffClaimNegP(ft, subst))) {
+    throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": " + (hn + (" cannot call functionp-refined type parameter of type " + (xaGtypFmtEval(ft, subst, null) + ", whose instance owes an effect obligation (give the parameter a precise function type)")))))));
+  } else {
+    return true;
   }
 }
 
@@ -423,11 +472,12 @@ export function xaGtypGenPredCallP(hn: unknown, argc: unknown, state: unknown): 
   );
 }
 
-/** Checks call arguments passed to an all-`any` signature: every actual must owe no negative effect obligation (`xa-gtyp-eff-claim-neg-p`), matching `xa-gtyp-chk-arg-pairs` on expected `nil` slots; a generated struct or ADT predicate is exempt (`xa-gtyp-gen-pred-call-p`). */
+/** Checks call arguments passed to an all-`any` signature: every actual must owe no negative effect obligation (`xa-gtyp-eff-claim-neg-p`), matching `xa-gtyp-chk-arg-pairs` on expected `nil` slots, and no function taking a refined newtype may meet the `any` parameter (message 18, `xa-nt-gchk-refined-unk`); a generated struct or ADT predicate is exempt (`xa-gtyp-gen-pred-call-p`). */
 export function xaGtypChkAnyArgs(hn: unknown, args: unknown, state: unknown, dyn: unknown): unknown {
   if (al_truthy(xaGtypGenPredCallP(hn, xaListLen(args), state))) {
     return dyn;
   } else {
+    const _nt = xaNtGchkRefinedUnk(args, state, dyn);
     return xaGtypChkAnyArgsLoop(hn, args, state, dyn);
   }
 }

@@ -20,7 +20,7 @@
           RdnAttr make-rdnattr rdnattr-oid rdnattr-short-name rdnattr-value
           X509Name make-x509name x509name-attrs x509name-raw-der x509name-rfc4514
           x509-name-first-attr x509-name-cn
-          X509PublicKey PkEd25519 PkEcdsa PkRsa PkMldsa PkUnknown
+          X509PublicKey PkEd25519 PkEcdsa PkRsa PkRsaPss PkMldsa PkUnknown
           PssParams make-pssparams pssparams-hash-alg pssparams-mgf-hash pssparams-salt-len
           SigAlg make-sigalg sigalg-oid sigalg-kind sigalg-pss
           BasicConstraints make-basicconstraints basicconstraints-present? basicconstraints-ca?
@@ -102,11 +102,12 @@
   ;; Parsed X.509 Distinguished Name retaining raw DER bytes for exact binary Issuer/Subject comparison.
   (struct X509Name (attrs (list RdnAttr)) (raw-der str) (rfc4514 str))
 
-  ;; Typed SubjectPublicKeyInfo representation.
+  ;; Typed SubjectPublicKeyInfo representation (PkRsaPss restricts verification to id-RSASSA-PSS per RFC 4055).
   (data X509PublicKey
     (PkEd25519 (key str))
     (PkEcdsa (curve-oid str) (curve sym) (point str))
     (PkRsa (modulus int) (exponent int) (bits i64))
+    (PkRsaPss (modulus int) (exponent int) (bits i64) (pss (? PssParams)))
     (PkMldsa (level i64) (key str))
     (PkUnknown (alg-oid str) (raw str)))
 
@@ -518,13 +519,13 @@
                    (val (sub raw (tlv-val-start item) (tlv-val-end item)))
                    (nxt (tlv-next item)))
               (case tag
-                (1 (if (or cons? (not (ia5-no-nul? val 0 (len val))))
+                (1 (if (or cons? (fx> (len val) 320) (not (ia5-no-nul? val 0 (len val))))
                      (r/Err "x509_ext: invalid SAN rfc822Name")
                      (parse-san-loop raw nxt end (fx- left 1) crit dns ipb ips (cons val emails) uris other)))
-                (2 (if (or cons? (not (ia5-no-nul? val 0 (len val))))
+                (2 (if (or cons? (fx> (len val) 253) (not (ia5-no-nul? val 0 (len val))))
                      (r/Err "x509_ext: invalid SAN dNSName")
                      (parse-san-loop raw nxt end (fx- left 1) crit (cons val dns) ipb ips emails uris other)))
-                (6 (if (or cons? (not (ia5-no-nul? val 0 (len val))))
+                (6 (if (or cons? (fx> (len val) 2048) (not (ia5-no-nul? val 0 (len val))))
                      (r/Err "x509_ext: invalid SAN URI")
                      (parse-san-loop raw nxt end (fx- left 1) crit dns ipb ips emails (cons val uris) other)))
                 (7 (if cons?
@@ -567,13 +568,13 @@
            (r/Err "x509_ext: invalid field in AuthorityKeyIdentifier")
            (let ((tag (tlv-tag item)) (vs (tlv-val-start item)) (ve (tlv-val-end item)) (nxt (tlv-next item)))
              (case tag
-               (0 (if (tlv-constructed item)
-                    (r/Err "x509_ext: AKI keyIdentifier must be primitive")
+               (0 (if (or (tlv-constructed item) (not (null kid)))
+                    (r/Err "x509_ext: AKI keyIdentifier invalid or duplicated")
                     (parse-aki-loop raw nxt end (sub raw vs ve) has-iss ser)))
-               (1 (if (not (tlv-constructed item))
-                    (r/Err "x509_ext: AKI authorityCertIssuer must be constructed")
+               (1 (if (or (not (tlv-constructed item)) has-iss)
+                    (r/Err "x509_ext: AKI authorityCertIssuer invalid or duplicated")
                     (parse-aki-loop raw nxt end kid t ser)))
-               (2 (if (or (tlv-constructed item) (fx<= (fx- ve vs) 0))
+               (2 (if (or (tlv-constructed item) (not (null ser)) (fx<= (fx- ve vs) 0) (fx> (fx- ve vs) 20))
                     (r/Err "x509_ext: AKI authorityCertSerialNumber invalid")
                     (parse-aki-loop raw nxt end kid has-iss (xcrypto/bytes->uint (sub raw vs ve)))))
                (else (r/Err "x509_ext: unknown tag in AuthorityKeyIdentifier")))))))))
@@ -636,13 +637,13 @@
                            (val (sub raw (tlv-val-start base) (tlv-val-end base)))
                            (nxt (tlv-next st)))
                       (case tag
-                        (1 (if (or cons? (not (ia5-no-nul? val 0 (len val))))
+                        (1 (if (or cons? (fx> (len val) 320) (not (ia5-no-nul? val 0 (len val))))
                              (r/Err "x509_ext: invalid email in NameConstraints")
                              (parse-subtrees-loop raw nxt end (fx- left 1) dns ips (cons val emails) uris unsup)))
-                        (2 (if (or cons? (not (ia5-no-nul? val 0 (len val))))
+                        (2 (if (or cons? (fx> (len val) 253) (not (ia5-no-nul? val 0 (len val))))
                              (r/Err "x509_ext: invalid DNS in NameConstraints")
                              (parse-subtrees-loop raw nxt end (fx- left 1) (cons val dns) ips emails uris unsup)))
-                        (6 (if (or cons? (not (ia5-no-nul? val 0 (len val))))
+                        (6 (if (or cons? (fx> (len val) 2048) (not (ia5-no-nul? val 0 (len val))))
                              (r/Err "x509_ext: invalid URI in NameConstraints")
                              (parse-subtrees-loop raw nxt end (fx- left 1) dns ips emails (cons val uris) unsup)))
                         (7 (let ((vl (len val)))
@@ -953,6 +954,7 @@
       (t (match-any-dns? (cdr pats) host))))
 
   ;; Verify that cert authorizes target host (IPv4/IPv6 literal or DNS name) per RFC 6125.
+  ;; Any present SAN extension (DNS, IP, URI, email, or other) suppresses Common Name fallback.
   (def x509-verify-host ((cert X509Cert) (host str) (strict-san-only bool)) -> (r/Result bool str)
     (if (or (fx= (len host) 0) (fx>= (bytes-find-byte host 0 0) 0))
       (r/Err "x509: empty or NUL-containing target host")
@@ -962,7 +964,7 @@
           ((r/Err _)
            (let ((dns (subjectaltname-dns-names san)))
              (cond
-               ((not (null dns)) (r/Ok (match-any-dns? dns host)))
+               ((subjectaltname-present? san) (r/Ok (match-any-dns? dns host)))
                (strict-san-only (r/Ok nil))
                (t
                 (let ((cn (x509-name-cn (x509cert-subject cert))))
@@ -972,38 +974,41 @@
   ;; 4. RFC 5280 Section 4.2.1.10 NameConstraints Enforcement
   ;; ---------------------------------------------------------------------------
 
-  ;; Check whether a lowercased DNS name falls within a lowercased RFC 5280 DNS constraint subtree.
-  (def- dns-in-subtree? ((name str) (constraint str) (for-excluded bool)) -> bool
+  ;; Check whether a lowercased DNS/host name falls within an RFC 5280 constraint subtree.
+  ;; When strict-host is true (rfc822Name / URI per RFC 5280 4.2.1.10), a constraint without a leading dot
+  ;; matches only that exact host, not subdomains.
+  (def- dns-in-subtree? ((name str) (constraint str) (for-excluded bool) (strict-host bool)) -> bool
     (let* ((n (strip-fqdn-dot (bytes-ascii-downcase name)))
            (c (strip-fqdn-dot (bytes-ascii-downcase constraint)))
            (cl (len c)) (nl (len n)))
       (cond
         ((fx= cl 0) t)
-        ((and for-excluded (string-eq-at n 0 "*."))
+        ((and (not strict-host) for-excluded (string-eq-at n 0 "*."))
          (let ((base (sub n 2 nl)))
-           (or (dns-in-subtree? base c nil)
+           (or (dns-in-subtree? base c nil nil)
                (let ((bl (len base)))
                  (and (fx> cl bl) (fx= (byte c (fx- (fx- cl bl) 1)) 46)
                       (equal (sub c (fx- cl bl) cl) base))))))
-        ((string-eq-at n 0 "*.")
+        ((and (not strict-host) (string-eq-at n 0 "*."))
          (let ((base (sub n 2 nl)))
            (if (fx= (byte c 0) 46)
              (let ((c-no-dot (sub c 1 cl)))
-               (or (equal base c-no-dot) (dns-in-subtree? base c nil)))
-             (dns-in-subtree? base c nil))))
+               (or (equal base c-no-dot) (dns-in-subtree? base c nil nil)))
+             (dns-in-subtree? base c nil nil))))
         ((fx= (byte c 0) 46)
          (and (fx> nl cl) (equal (sub n (fx- nl cl) nl) c)))
+        (strict-host (equal n c))
         (t
          (or (equal n c)
              (and (fx> nl cl) (fx= (byte n (fx- (fx- nl cl) 1)) 46)
                   (equal (sub n (fx- nl cl) nl) c)))))))
 
-  ;; Test whether name matches any DNS constraint in list cs.
-  (def- any-dns-sub? ((name str) (cs (list str)) (for-excluded bool)) -> bool
+  ;; Test whether name matches any DNS/host constraint in list cs.
+  (def- any-dns-sub? ((name str) (cs (list str)) (for-excluded bool) (strict-host bool)) -> bool
     (cond
       ((null cs) nil)
-      ((dns-in-subtree? name (car cs) for-excluded) t)
-      (t (any-dns-sub? name (cdr cs) for-excluded))))
+      ((dns-in-subtree? name (car cs) for-excluded strict-host) t)
+      (t (any-dns-sub? name (cdr cs) for-excluded strict-host))))
 
   ;; Check whether raw IP bytes match an IpSubtree under its netmask.
   (def- ip-mask-eq? ((addr str) (base str) (mask str) (i i64) (n i64)) -> bool
@@ -1012,14 +1017,26 @@
       (and (fx= (fxand (byte addr i) (byte mask i)) (fxand (byte base i) (byte mask i)))
            (ip-mask-eq? addr base mask (fx+ i 1) n))))
 
-  ;; Test whether raw IP bytes match any IpSubtree in list subs.
+  ;; Extract the 4-byte IPv4 payload from an IPv4-mapped IPv6 address (::ffff:a.b.c.d), or nil otherwise.
+  (def- ipv4-mapped-v4 ((addr str)) -> (? str)
+    (if (and (fx= (len addr) 16)
+             (fx= (byte addr 0) 0) (fx= (byte addr 1) 0) (fx= (byte addr 2) 0) (fx= (byte addr 3) 0)
+             (fx= (byte addr 4) 0) (fx= (byte addr 5) 0) (fx= (byte addr 6) 0) (fx= (byte addr 7) 0)
+             (fx= (byte addr 8) 0) (fx= (byte addr 9) 0)
+             (fx= (byte addr 10) 255) (fx= (byte addr 11) 255))
+      (sub addr 12 16)
+      nil))
+
+  ;; Test whether raw IP bytes (including IPv4-mapped IPv6 against IPv4 subtrees) match any IpSubtree in subs.
   (def- any-ip-sub? ((addr str) (subs (list IpSubtree))) -> bool
     (if (null subs)
       nil
-      (let* ((st (car subs)) (base (ipsubtree-ip st)) (mask (ipsubtree-mask st)))
-        (if (and (fx= (len addr) (len base)) (ip-mask-eq? addr base mask 0 (len addr)))
-          t
-          (any-ip-sub? addr (cdr subs))))))
+      (let* ((st (car subs)) (base (ipsubtree-ip st)) (mask (ipsubtree-mask st))
+             (mapped (if (and (fx= (len addr) 16) (fx= (len base) 4)) (ipv4-mapped-v4 addr) nil)))
+        (cond
+          ((and (fx= (len addr) (len base)) (ip-mask-eq? addr base mask 0 (len addr))) t)
+          ((and (not (null mapped)) (ip-mask-eq? mapped base mask 0 4)) t)
+          (t (any-ip-sub? addr (cdr subs)))))))
 
   ;; Index of the last occurrence of byte b in s[0..i), or -1 when absent.
   (def- last-byte-index ((s str) (i i64) (b i64)) -> i64
@@ -1028,15 +1045,18 @@
       ((fx= (byte s (fx- i 1)) b) (fx- i 1))
       (t (last-byte-index s (fx- i 1) b))))
 
-  ;; Check whether an RFC 822 email matches a NameConstraints email subtree (exact mailbox or domain).
-  ;; The domain is everything after the LAST '@', so a quoted local part such as "a@b"@evil.com binds to evil.com.
+  ;; Check whether an RFC 822 email matches a NameConstraints email subtree (exact mailbox or strict host/domain).
+  ;; Exact mailbox constraints keep local-part case-sensitive (RFC 5280 4.2.1.10) and fold only the domain after the last '@'.
   (def- email-in-subtree? ((email str) (constraint str)) -> bool
-    (let* ((e (bytes-ascii-downcase email)) (c (bytes-ascii-downcase constraint))
-           (at-c (bytes-find-byte c 0 64)) (at-e (last-byte-index e (len e) 64)))
+    (let ((at-c (last-byte-index constraint (len constraint) 64))
+          (at-e (last-byte-index email (len email) 64)))
       (cond
         ((fx< at-e 0) nil)
-        ((fx>= at-c 0) (equal e c))
-        (t (dns-in-subtree? (sub e (fx+ at-e 1) (len e)) c nil)))))
+        ((fx>= at-c 0)
+         (and (equal (sub email 0 at-e) (sub constraint 0 at-c))
+              (equal (bytes-ascii-downcase (sub email (fx+ at-e 1) (len email)))
+                     (bytes-ascii-downcase (sub constraint (fx+ at-c 1) (len constraint))))))
+        (t (dns-in-subtree? (sub email (fx+ at-e 1) (len email)) constraint nil t)))))
 
   ;; Test whether email matches any email constraint in cs.
   (def- any-email-sub? ((email str) (cs (list str))) -> bool
@@ -1045,13 +1065,22 @@
       ((email-in-subtree? email (car cs)) t)
       (t (any-email-sub? email (cdr cs)))))
 
-  ;; Extract host from a URI string for RFC 5280 NameConstraints URI checking.
+  ;; Extract DNS hostname from an absolute URI for RFC 5280 4.2.1.10 NameConstraints URI checking.
+  ;; Rejects relative URIs, percent-encoded host spellings, and IP literals.
   (def- uri-host-only ((u str)) -> (? str)
     (match (uri/uri-parse u)
       ((r/Err _) nil)
       ((r/Ok parsed)
-       (let ((h (uri/uri-host parsed)))
-         (if (or (null h) (fx= (len h) 0)) nil h)))))
+       (let ((sc (uri/uri-scheme parsed))
+             (h (uri/uri-host parsed)))
+         (if (or (null sc) (fx= (len sc) 0) (null h) (fx= (len h) 0)
+                 (fx>= (bytes-find-byte h 0 37) 0)
+                 (fx>= (bytes-find-byte h 0 91) 0)
+                 (fx>= (bytes-find-byte h 0 58) 0))
+           nil
+           (match (x509-parse-ip-bytes h)
+             ((r/Ok _) nil)
+             ((r/Err _) h)))))))
 
   ;; Check all DNS names against one NameConstraints record.
   (def- check-nc-dns ((names (list str)) (perm (list str)) (excl (list str))) -> (r/Result bool str)
@@ -1059,9 +1088,9 @@
       (r/Ok t)
       (let ((nm (car names)))
         (cond
-          ((and (not (null excl)) (any-dns-sub? nm excl t))
+          ((and (not (null excl)) (any-dns-sub? nm excl t nil))
            (r/Err (cat "x509: DNS name excluded by NameConstraints: " nm)))
-          ((and (not (null perm)) (not (any-dns-sub? nm perm nil)))
+          ((and (not (null perm)) (not (any-dns-sub? nm perm nil nil)))
            (r/Err (cat "x509: DNS name not permitted by NameConstraints: " nm)))
           (t (check-nc-dns (cdr names) perm excl))))))
 
@@ -1078,38 +1107,54 @@
           (t (check-nc-ips (cdr ips) perm excl))))))
 
   ;; Check all email addresses against one NameConstraints record.
+  ;; Reject oversized DN/SAN emails (> 320 B) and quoted/escaped local-parts (" / \) when email constraints apply.
   (def- check-nc-emails ((emails (list str)) (perm (list str)) (excl (list str))) -> (r/Result bool str)
-    (if (null emails)
+    (if (or (null emails) (and (null perm) (null excl)))
       (r/Ok t)
       (let ((em (car emails)))
         (cond
+          ((fx> (len em) 320)
+           (r/Err "x509: email exceeds 320-byte limit under NameConstraints"))
+          ((or (fx>= (bytes-find-byte em 0 34) 0) (fx>= (bytes-find-byte em 0 92) 0))
+           (r/Err "x509: quoted or escaped email local-part unsupported under NameConstraints"))
           ((and (not (null excl)) (any-email-sub? em excl))
            (r/Err (cat "x509: email excluded by NameConstraints: " em)))
           ((and (not (null perm)) (not (any-email-sub? em perm)))
            (r/Err (cat "x509: email not permitted by NameConstraints: " em)))
           (t (check-nc-emails (cdr emails) perm excl))))))
 
-  ;; Check all URI hosts against one NameConstraints record.
+  ;; Check all URI hosts against one NameConstraints record (RFC 5280 4.2.1.10 exact-host without leading dot).
   (def- check-nc-uris ((uris (list str)) (perm (list str)) (excl (list str))) -> (r/Result bool str)
-    (if (null uris)
+    (if (or (null uris) (and (null perm) (null excl)))
       (r/Ok t)
       (let ((h (uri-host-only (car uris))))
         (cond
           ((null h) (r/Err "x509: URI missing host under NameConstraints"))
-          ((and (not (null excl)) (any-dns-sub? h excl nil))
+          ((and (not (null excl)) (any-dns-sub? h excl nil t))
            (r/Err (cat "x509: URI host excluded by NameConstraints: " h)))
-          ((and (not (null perm)) (not (any-dns-sub? h perm nil)))
+          ((and (not (null perm)) (not (any-dns-sub? h perm nil t)))
            (r/Err (cat "x509: URI host not permitted by NameConstraints: " h)))
           (t (check-nc-uris (cdr uris) perm excl))))))
+
+  ;; Collect all Subject DN emailAddress (OID 1.2.840.113549.1.9.1) values per RFC 5280 Section 4.2.1.10.
+  (def- dn-email-attrs ((attrs (list RdnAttr)) (acc (list str))) -> (list str)
+    (cond
+      ((null attrs) (reverse acc))
+      ((equal (rdnattr-oid (car attrs)) "1.2.840.113549.1.9.1")
+       (dn-email-attrs (cdr attrs) (cons (rdnattr-value (car attrs)) acc)))
+      (t (dn-email-attrs (cdr attrs) acc))))
 
   ;; True iff a subject CN could be accepted by the x509-verify-host CN fallback (dotted, or a valid single label),
   ;; so NameConstraints must also cover it.
   (def- cn-hostname-like? ((cn str)) -> bool
-    (let* ((c (strip-fqdn-dot (bytes-ascii-downcase cn))) (n (len c)))
-      (or (fx> (bytes-find-byte cn 0 46) 0)
-          (and (fx> n 0) (fx>= (count-valid-labels c 0 n 0 0 t) 1)))))
+    (let ((n (len cn)))
+      (if (fx> n 253)
+        nil
+        (let ((c (strip-fqdn-dot (bytes-ascii-downcase cn))))
+          (or (fx> (bytes-find-byte cn 0 46) 0)
+              (and (fx> (len c) 0) (fx>= (count-valid-labels c 0 (len c) 0 0 t) 1)))))))
 
-  ;; Enforce one CA's NameConstraints against a leaf certificate's SANs (and CN when no DNS SAN exists).
+  ;; Enforce one CA's NameConstraints against a certificate's SANs (and CN / emailAddress DN fallback when absent).
   ;; Unsupported subtree types (directoryName, otherName, ...) in either permitted or excluded fail closed.
   (def x509-check-name-constraints ((nc NameConstraints) (leaf X509Cert)) -> (r/Result bool str)
     (cond
@@ -1123,8 +1168,11 @@
               (dns
                 (cond
                   ((not (null raw-dns)) raw-dns)
-                  ((and (not (null cn)) (cn-hostname-like? cn)) (list cn))
-                  (t nil))))
+                  ((and (not (subjectaltname-present? san)) (not (null cn)) (cn-hostname-like? cn)) (list cn))
+                  (t nil)))
+              (raw-emails (subjectaltname-emails san))
+              (emails (if (not (null raw-emails)) raw-emails
+                        (dn-email-attrs (x509name-attrs (x509cert-subject leaf)) nil))))
          (match (check-nc-dns dns (nameconstraints-permitted-dns nc) (nameconstraints-excluded-dns nc))
            ((r/Err e) (r/Err e))
            ((r/Ok _)
@@ -1132,7 +1180,7 @@
                      (nameconstraints-permitted-ips nc) (nameconstraints-excluded-ips nc))
               ((r/Err e) (r/Err e))
               ((r/Ok _)
-               (match (check-nc-emails (subjectaltname-emails san)
+               (match (check-nc-emails emails
                         (nameconstraints-permitted-emails nc) (nameconstraints-excluded-emails nc))
                  ((r/Err e) (r/Err e))
                  ((r/Ok _)

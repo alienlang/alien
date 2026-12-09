@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 60 fns, 0 structs | 10 effectful]
+// [Alien pure view (rust) | 62 fns, 0 structs | 11 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -361,6 +361,7 @@ pub fn xav_gen_r5_ops(ccs: XaiStrList, a0: Vec<Val>) -> Vec<Val> {
     let ti = vec![0, 1, 5, 12, 13, 15];
     let ds = vec![0, 1, -1, 127, -128, 128, -129, 65536, -65536];
     let ids = vec![0, -128, 127, 128, -129, 70000];
+    let vds = vec![0, 8, 127, 128, -128, -129, 4096];
     let __th_1 = a0;
     let __th_2 = xav_gen_cross(140, vec![ccs, regs16], __th_1);
     let __th_3 = xav_gen_cross(141, vec![regs16], __th_2);
@@ -382,8 +383,24 @@ pub fn xav_gen_r5_ops(ccs: XaiStrList, a0: Vec<Val>) -> Vec<Val> {
     let __th_19 = xav_gen_cross(120, vec![dst, vec![0, 4, 5, 12, 13], vec![1, 5, 12, 15], ids], __th_18);
     let __th_20 = xav_gen_cross(196, vec![vec![0, 7, 8, 15], vec![0, 4, 5, 12, 13], vec![1, 5, 12, 15], ids, vec![0, 1, 2, 3]], __th_19);
     let __th_21 = xav_gen_cross(197, vec![vec![0, 7, 8, 15], vec![0, 4, 5, 12, 13], vec![1, 5, 12, 15], ids, vec![0, 1, 2, 3]], __th_20);
-    let __th_22 = xav_gen_sse_mem(151, vec![0, 7, 8, 12, 15], vec![0, 4, 5, 12, 13], vec![0, 16, -16, 256], __th_21);
-    let __th_23 = xav_gen_rr_ops(vec![
+    let __th_22 = xav_gen_cross(210, vec![
+        vec![0, 7, 8, 15],
+        vec![0, 4, 5, 8, 12, 13],
+        vec![0, 1, 5, 8, 12, 13],
+        vds,
+        vec![0, 3],
+        vec![0, 1, 2, 3]
+    ], __th_21);
+    let __th_23 = xav_gen_cross(211, vec![
+        vec![0, 4, 5, 8, 12, 13],
+        vec![0, 1, 5, 8, 12, 13],
+        vec![0, 7, 8, 15],
+        vds,
+        vec![0, 3],
+        vec![0, 1, 2, 3]
+    ], __th_22);
+    let __th_24 = xav_gen_sse_mem(151, vec![0, 7, 8, 12, 15], vec![0, 4, 5, 12, 13], vec![0, 16, -16, 256], __th_23);
+    let __th_25 = xav_gen_rr_ops(vec![
         152,
         153,
         154,
@@ -409,21 +426,67 @@ pub fn xav_gen_r5_ops(ccs: XaiStrList, a0: Vec<Val>) -> Vec<Val> {
         205,
         206,
         208,
-        209
-    ], vec![cons(0, 1), cons(0, 7), cons(7, 8), cons(8, 12), cons(12, 15), cons(15, 0)], __th_22);
-    let __th_24 = xav_gen_cross(155, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 14, 27, 177, 255]], __th_23);
-    let __th_25 = xav_gen_cross(157, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 4, 8, 12, 16, 255]], __th_24);
-    let __th_26 = xav_gen_cross(161, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 7, 8, 15]], __th_25);
-    let __th_27 = xav_gen_cross(162, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 7, 8, 15]], __th_26);
-    let __th_28 = xav_gen_cross(163, vec![regs16, regs16], __th_27);
-    let __th_29 = xav_gen_rr_ops(vec![164, 165, 166, 167, 168, 169, 170, 173], vec![cons(0, 1), cons(0, 7), cons(7, 8), cons(8, 12), cons(12, 15), cons(15, 0)], __th_28);
-    let __th_30 = xav_gen_sse_mem(171, vec![0, 7, 8, 12, 15], vec![0, 4, 5, 12, 13], vec![0, 16, -16, 256], __th_29);
-    let __th_31 = xav_gen_cross(172, vec![vec![0, 8, 15], vec![0, 7, 12], vec![0, 8, 15]], __th_30);
-    let __th_32 = xav_gen_cross(174, vec![vec![0, 8, 15], vec![0, 7, 12], vec![0, 8, 15]], __th_31);
-    let __th_33 = xav_gen_cross(175, vec![vec![0, 8, 15], vec![0, 7, 12], vec![0, 8, 15]], __th_32);
-    let __th_34 = xav_gen_cross(176, vec![vec![0, 8, 15], vec![0, 7, 12], vec![0, 8, 15]], __th_33);
-    let __th_35 = xav_gen_cross(177, vec![regs16], __th_34);
-    xav_gen_cross(178, vec![regs16], __th_35)
+        209,
+        240,
+        241,
+        242
+    ], vec![cons(0, 1), cons(0, 7), cons(7, 8), cons(8, 12), cons(12, 15), cons(15, 0)], __th_24);
+    let __th_26 = xav_gen_cross(239, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 1, 2, 3]], __th_25);
+    let __th_27 = xav_gen_cross(155, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 14, 27, 177, 255]], __th_26);
+    let __th_28 = xav_gen_cross(157, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 4, 8, 12, 16, 255]], __th_27);
+    let __th_29 = xav_gen_cross(161, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 7, 8, 15]], __th_28);
+    let __th_30 = xav_gen_cross(162, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 7, 8, 15]], __th_29);
+    let __th_31 = xav_gen_cross(163, vec![regs16, regs16], __th_30);
+    let __th_32 = xav_gen_rr_ops(vec![164, 165, 166, 167, 168, 169, 170, 173], vec![cons(0, 1), cons(0, 7), cons(7, 8), cons(8, 12), cons(12, 15), cons(15, 0)], __th_31);
+    let __th_33 = xav_gen_sse_mem(171, vec![0, 7, 8, 12, 15], vec![0, 4, 5, 12, 13], vec![0, 16, -16, 256], __th_32);
+    let __th_34 = xav_gen_cross(172, vec![vec![0, 8, 15], vec![0, 7, 12], vec![0, 8, 15]], __th_33);
+    let __th_35 = xav_gen_cross(174, vec![vec![0, 8, 15], vec![0, 7, 12], vec![0, 8, 15]], __th_34);
+    let __th_36 = xav_gen_cross(175, vec![vec![0, 8, 15], vec![0, 7, 12], vec![0, 8, 15]], __th_35);
+    let __th_37 = xav_gen_cross(176, vec![vec![0, 8, 15], vec![0, 7, 12], vec![0, 8, 15]], __th_36);
+    let __th_38 = xav_gen_cross(212, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 7, 8, 15]], __th_37);
+    let __th_39 = xav_gen_cross(213, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 7, 8, 15]], __th_38);
+    let __th_40 = xav_gen_rr_ops(vec![214], vec![cons(0, 1), cons(0, 7), cons(7, 8), cons(8, 12), cons(12, 15), cons(15, 0), cons(9, 9)], __th_39);
+    let __th_41 = xav_gen_fpx_ops(__th_40);
+    let __th_42 = xav_gen_cross(177, vec![regs16], __th_41);
+    xav_gen_cross(178, vec![regs16], __th_42)
+}
+
+/// Exercise both REX/VEX extension bits and each VEX.vvvv extension independently.
+// local
+fn xav_gen_fpx_ops(acc: Vec<Val>) -> Vec<Val> {
+    let r = vec![0, 7, 8, 15];
+    let rr = vec![r, r];
+    let rrr = vec![r, r, r];
+    let __th_1 = acc;
+    let __th_2 = xav_gen_cross(215, rrr, __th_1);
+    let __th_3 = xav_gen_cross(216, rrr, __th_2);
+    let __th_4 = xav_gen_cross(217, rr, __th_3);
+    let __th_5 = xav_gen_cross(218, rr, __th_4);
+    let __th_6 = xav_gen_cross(219, rr, __th_5);
+    let __th_7 = xav_gen_cross(220, vec![r, vec![0, 8, 15]], __th_6);
+    let __th_8 = xav_gen_cross(221, vec![r, r, vec![0, 136, 221, 255]], __th_7);
+    let __th_9 = xav_gen_cross(222, rr, __th_8);
+    let __th_10 = xav_gen_cross(223, vec![r, r, vec![0, 3, 7]], __th_9);
+    let __th_11 = xav_gen_cross(224, rr, __th_10);
+    let __th_12 = xav_gen_cross(225, rr, __th_11);
+    let __th_13 = xav_gen_cross(226, vec![r, r, vec![0]], __th_12);
+    let __th_14 = xav_gen_cross(235, vec![vec![0, 3, 7, 8, 11, 15]], __th_13);
+    let __th_15 = xav_gen_cross(236, vec![vec![0, 3, 7, 8, 11, 15]], __th_14);
+    let __th_16 = xav_gen_cross(238, vec![vec![0, 3, 6, 7, 8, 11, 15]], __th_15);
+    append(
+        vec![
+            vec![227],
+            vec![228],
+            vec![229],
+            vec![230],
+            vec![231],
+            vec![232],
+            vec![233],
+            vec![234],
+            vec![237]
+        ],
+        __th_16
+    )
 }
 
 /// Build exhaustive executable IR covering all 172 executable opcodes in 0..179 (excluding data pseudos 46..50 and
@@ -499,7 +562,9 @@ pub fn xav_build_enc_code_ir() -> Vec<Val> {
         65(6),
         65(11),
         66(7),
-        66(15)
+        66(15),
+        238(6),
+        238(11)
     );
     let a_35 = xav_push_insts(a_34, 68(), 75());
     let a_36 = xav_gen_rr_ops(vec![69, 78, 139, 189], rr_pairs, a_35);
@@ -530,7 +595,7 @@ pub fn xav_build_enc_code_ir() -> Vec<Val> {
     let a_50 = xav_gen_sse_mem(107, xregs, m_bases, m_disps, a_49);
     let a_51 = xav_push_insts(a_50, 108(0, 7, 8), 108(8, 12, 15), 108(15, 0, 12));
     let a_52 = xav_push_insts(a_51, 109(0, 7, 8), 109(12, 15, 0), 109(8, 8, 15));
-    let a_53 = xav_push_insts(a_52, 110(0, 7, 8), 110(8, 12, 15), 110(15, 8, 0));
+    let a_53 = xav_push_insts(a_52, 110(0, 7, 8), 110(8, 12, 15), 110(15, 8, 0), 110(15, 8, 12, 0));
     let a_54 = xav_gen_sse_mem(111, xregs, m_bases, m_disps, a_53);
     let a_55 = xav_push_insts(a_54, 112(0, 7, 0), 112(0, 7, 1), 112(8, 15, 0), 112(15, 12, 1));
     let a_56 = xav_push_insts(a_55, 113(0, 0, 0), 113(8, 12, 15), 113(15, 15, 15));
@@ -563,7 +628,7 @@ pub fn xav_build_enc_code_ir() -> Vec<Val> {
     let a_71 = xav_gen_sse_mem(122, xregs, m_bases, m_disps, a_70);
     let a_72 = xav_push_insts(a_71, 123(0, 7, 8), 123(8, 12, 15), 123(15, 0, 12));
     let a_73 = xav_push_insts(a_72, 124(0, 7, 8), 124(12, 15, 0), 124(8, 8, 15));
-    let a_74 = xav_push_insts(a_73, 125(0, 7, 8), 125(8, 12, 15), 125(15, 8, 0));
+    let a_74 = xav_push_insts(a_73, 125(0, 7, 8), 125(8, 12, 15), 125(15, 8, 0), 125(0, 15, 8, 0));
     let a_75 = xav_gen_sse_mem(126, xregs, m_bases, m_disps, a_74);
     let a_76 = xav_gen_sse_mem(127, xregs, m_bases, m_disps, a_75);
     let a_77 = xav_gen_sse_mem(128, xregs, m_bases, m_disps, a_76);
@@ -1180,18 +1245,46 @@ fn xav_run_check_enc_vs_gas_quiet(comp: String, td: String) -> Val {
     }
 }
 
-/// Check code size before the disassembly comparison, even on hosts without assembler tools.
+/// Pin every W13-D opcode against independently assembled bytes, including reversed F16C narrow ModRM operands.
+// local
+// !caps: (!fs !exec)
+fn xav_check_fpx_encoding(comp: String, td: String) -> (bool, String) {
+    let path = xav_path_join(td, "enc_fpx.elf");
+    let args = concat("(((0 \"_start\") (215 15 8 12) (216 0 15 8) (217 15 8) (218 0 15) (219 8 0) (220 15 8) ", "(221 8 15 136) (222 12 0) (223 15 8 3) (224 0 8) (225 15 8) (226 15 0 0) ", "(110 15 8 12 0) (125 0 15 8 0) (21)) ((46 1)) 0)");
+    let hex = concat("c442b9bdfcc4c201bdc066450ff5f866410f60c766440f68c066410f71e708", "450fc6c78866440f6be0450fc2f80366410fdfc0c4427913f8c4c3791dc700c442b9b8fcc4c201b8c0c3");
+    let (ok, msg) = xav_run_cmd(
+    vec![comp, "--call", "xa-emit-elf-packed", "--args", args, "--out-elf", path],
+    "numeric SIMD x86 encoder fixture"
+);
+    if ok.is_none() {
+        (None, msg)
+    } else {
+        let raw = read_file(path);
+        if ((raw.len() >= 255) && al_truthy(&(xav_enc_hex_at_p(raw, 192, hex, 0)))) {
+            (true, "fpx_bytes=OK")
+        } else {
+            (None, "numeric SIMD x86 fixture: text bytes differ")
+        }
+    }
+}
+
+/// Check exact bytes and code size before disassembly comparison, even on hosts without assembler tools.
 // !caps: (!fs !exec)
 pub fn xav_run_check_encoder_quiet(comp: String, td: String) -> Val {
     let (ok, msg) = xav_check_compact_encoding(comp, td);
     if ok.is_none() {
         (None, msg, None)
     } else {
-        let (ok_g, gas_msg, skip_msg) = xav_run_check_enc_vs_gas_quiet(comp, td);
-        if al_truthy(&(ok_g)) {
-            (true, concat(msg, " ", gas_msg), skip_msg)
+        let (ok_f, fpx_msg) = xav_check_fpx_encoding(comp, td);
+        if ok_f.is_none() {
+            (None, fpx_msg, None)
         } else {
-            (None, gas_msg, skip_msg)
+            let (ok_g, gas_msg, skip_msg) = xav_run_check_enc_vs_gas_quiet(comp, td);
+            if al_truthy(&(ok_g)) {
+                (true, concat(msg, " ", fpx_msg, " ", gas_msg), skip_msg)
+            } else {
+                (None, gas_msg, skip_msg)
+            }
         }
     }
 }

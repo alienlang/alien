@@ -13,12 +13,12 @@
     (f64= (f64- x x) 0.0))
 
   ;; Checks the remaining lanes before an unchecked numeric kernel uses them.
-  (def- scan-finite ((v f64-vec) (i i64) (n i64)) -> bool
+  (def- scan-finite ((v &f64-vec) (i i64) (n i64)) -> bool
     (or (fx>= i n)
       (and (finite? (f64-vec-ref v i)) (scan-finite v (fx+ i 1) n))))
 
   ;; Checks all vector lanes using an AVX2 sum certificate for >= 16 lanes, falling back on overflow or non-finite.
-  (def finite-vector? ((v f64-vec)) -> bool
+  (def finite-vector? ((v &f64-vec)) -> bool
     (let ((n0 (f64-vec-len v)))
       (if (fx>= n0 16)
         (let ((s (f64-vec-sum v)))

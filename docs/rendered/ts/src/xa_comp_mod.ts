@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 196 fns, 0 structs | 15 effectful]
+// [Alien pure view (ts) | 203 fns, 0 structs | 16 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -258,14 +258,21 @@ export function xaCliStrictTypesP(): unknown {
   }
 }
 
-/** Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), slot 9 (`mt-opts`), and slot 10 (`acr-preempt`). */
+/** Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), slot 9 (`mt-opts`), slot 10 (`acr-preempt`), and slot 11. */
 export function xaCflagsWithTc(cflags: unknown, noTc: unknown, strictTc: unknown): unknown {
   const pend = xaNthSafe(7n, cflags);
   const mt = xaNthSafe(9n, cflags);
   const acr = xaNthSafe(10n, cflags);
   if (((noTc === null) && (strictTc === null))) {
     return cflags;
-  } else if ((!(acr === null))) {
+  } else {
+    return xaCflagsKeep11(xaCflagsTcCore(cflags, noTc, strictTc, pend, mt, acr), cflags);
+  }
+}
+
+/** Slots 0..10 of `cflags` with `no-tc`/`strict-tc` applied (xa-cflags-with-tc re-attaches slot 11 afterwards). */
+export function xaCflagsTcCore(cflags: unknown, noTc: unknown, strictTc: unknown, pend: unknown, mt: unknown, acr: unknown): unknown {
+  if ((!(acr === null))) {
     return [
       xaNthSafe(0n, cflags),
       xaNthSafe(1n, cflags),
@@ -327,6 +334,19 @@ export function xaCflagsWithTc(cflags: unknown, noTc: unknown, strictTc: unknown
       pend,
       true
     ];
+  }
+}
+
+/**
+ * `ncf` with slot 11 (the `fp-contract=fast` key) of the original `cf` re-attached, padding with nil; `ncf` itself when
+ * `cf` has no slot 11, so every rebuilder keeps the default flag list (and every object) byte-identical.
+ */
+export function xaCflagsKeep11(ncf: unknown, cf: unknown): unknown {
+  const k = xaNthSafe(11n, cf);
+  if ((k === null)) {
+    return ncf;
+  } else {
+    return xaXaoCflagsPut11(ncf, 0n, k, null);
   }
 }
 
@@ -403,40 +423,70 @@ export function xaCmodSdkVer(mod: unknown): unknown {
   }
 }
 
-/** Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8 and slot 10 (`acr-preempt`). */
+/** Return `mt-opts` with slot 7 (`strict-c-abi`) set when `strict-p` is non-nil, preserving slots 0..6; else `mo` unchanged. */
+export function xaMtOptsWithStrictCAbi(mo: unknown, strictP: unknown): unknown {
+  if ((strictP === null)) {
+    return mo;
+  } else {
+    return [
+      (pairp(mo) ? xaNthSafe(0n, mo) : null),
+      (pairp(mo) ? xaNthSafe(1n, mo) : null),
+      (pairp(mo) ? xaNthSafe(2n, mo) : null),
+      (pairp(mo) ? xaNthSafe(3n, mo) : ""),
+      (pairp(mo) ? xaNthSafe(4n, mo) : 0n),
+      (pairp(mo) ? xaNthSafe(5n, mo) : 0n),
+      (pairp(mo) ? xaNthSafe(6n, mo) : null),
+      true
+    ];
+  }
+}
+
+/** Construct `mt-opts` with optional AArch64 LSE override and CLI `--strict-c-abi` flag attached. */
+/** @caps (!io !try) */
+export function xaMtOptsMkCli(tgtDesc: unknown, outObjP: unknown, libModeP: unknown, libPrefix: unknown, minos: unknown, sdkVer: unknown, lseMode: unknown): unknown {
+  return xaMtOptsWithStrictCAbi(xaBeA64MtOptsWithLse(xaMtOptsMk(tgtDesc, outObjP, libModeP, libPrefix, minos, sdkVer), lseMode), xaFfiCliStrictCAbiP());
+}
+
+/** Return non-nil when `--strict-c-abi` is active on `mod` (`mt-opts` slot 7). */
+export function xaCmodStrictCAbiP(mod: unknown): unknown {
+  const mo = xaCmodMtOpts(mod);
+  return (pairp(mo) && al_bool((!(xaNthSafe(7n, mo) === null))));
+}
+
+/** Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8, slot 10 (`acr-preempt`) and slot 11. */
 export function xaCflagsWithMt(cflags: unknown, mtOpts: unknown): unknown {
   if ((mtOpts === null)) {
     return cflags;
   } else {
     const acr = xaNthSafe(10n, cflags);
-    if ((!(acr === null))) {
-      return [
-        xaNthSafe(0n, cflags),
-        xaNthSafe(1n, cflags),
-        xaNthSafe(2n, cflags),
-        xaNthSafe(3n, cflags),
-        xaNthSafe(4n, cflags),
-        xaNthSafe(5n, cflags),
-        xaNthSafe(6n, cflags),
-        xaNthSafe(7n, cflags),
-        xaNthSafe(8n, cflags),
-        mtOpts,
-        acr
-      ];
-    } else {
-      return [
-        xaNthSafe(0n, cflags),
-        xaNthSafe(1n, cflags),
-        xaNthSafe(2n, cflags),
-        xaNthSafe(3n, cflags),
-        xaNthSafe(4n, cflags),
-        xaNthSafe(5n, cflags),
-        xaNthSafe(6n, cflags),
-        xaNthSafe(7n, cflags),
-        xaNthSafe(8n, cflags),
-        mtOpts
-      ];
-    }
+    return xaCflagsKeep11((
+      (!(acr === null))
+        ? [
+          xaNthSafe(0n, cflags),
+          xaNthSafe(1n, cflags),
+          xaNthSafe(2n, cflags),
+          xaNthSafe(3n, cflags),
+          xaNthSafe(4n, cflags),
+          xaNthSafe(5n, cflags),
+          xaNthSafe(6n, cflags),
+          xaNthSafe(7n, cflags),
+          xaNthSafe(8n, cflags),
+          mtOpts,
+          acr
+        ]
+        : [
+          xaNthSafe(0n, cflags),
+          xaNthSafe(1n, cflags),
+          xaNthSafe(2n, cflags),
+          xaNthSafe(3n, cflags),
+          xaNthSafe(4n, cflags),
+          xaNthSafe(5n, cflags),
+          xaNthSafe(6n, cflags),
+          xaNthSafe(7n, cflags),
+          xaNthSafe(8n, cflags),
+          mtOpts
+        ]
+    ), cflags);
   }
 }
 
@@ -445,12 +495,12 @@ export function xaCmodAcrPreemptP(mod: unknown): unknown {
   return al_bool((!(xaNthSafe(10n, xaCmodCflags(mod)) === null)));
 }
 
-/** Return `mod` with `cflags` slot 10 (`acr-preempt`) set while preserving slots 0..9. */
+/** Return `mod` with `cflags` slot 10 (`acr-preempt`) set while preserving slots 0..9 and slot 11. */
 export function xaCmodWithAcrPreempt(mod: unknown): unknown {
   const cf = xaCmodCflags(mod);
   return xaCmodSetCflags(
     mod,
-    [
+    xaCflagsKeep11([
       xaNthSafe(0n, cf),
       xaNthSafe(1n, cf),
       xaNthSafe(2n, cf),
@@ -462,7 +512,7 @@ export function xaCmodWithAcrPreempt(mod: unknown): unknown {
       xaNthSafe(8n, cf),
       xaNthSafe(9n, cf),
       true
-    ]
+    ], cf)
   );
 }
 
@@ -474,7 +524,7 @@ export function xaTraceCacheRetcounts(mod: unknown): unknown {
     const cf = xaCmodCflags(mod);
     return xaCmodSetCflags(
       mod,
-      xaCflagsWithTc([
+      xaCflagsKeep11(xaCflagsWithTc([
         nth(0n, cf),
         nth(1n, cf),
         nth(2n, cf),
@@ -483,7 +533,7 @@ export function xaTraceCacheRetcounts(mod: unknown): unknown {
         xaNthSafe(5n, cf),
         null,
         xaNthSafe(7n, cf)
-      ], xaNthSafe(6n, cf), xaNthSafe(8n, cf))
+      ], xaNthSafe(6n, cf), xaNthSafe(8n, cf)), cf)
     );
   }
 }
@@ -1959,6 +2009,29 @@ export function xaParAddEventDefs(evts: unknown, tbl: unknown, acc: unknown): un
   }
 }
 
+/** Pack bytes `[lo, hi)` (`1 <= hi - lo <= 6`) of `s` little-endian into a fixnum code chunk (`len` in bits 56..63). */
+// local
+function xaParPackStrWord(s: unknown, lo: unknown, hi: unknown, shift: unknown, acc: unknown): unknown {
+  if ((lo >= hi)) {
+    return acc;
+  } else {
+    return xaParPackStrWord(s, al_wrap((lo + 1n)), hi, al_wrap((shift + 8n)), (acc | al_wrap((al_at(s, lo) << (shift & 63n)))));
+  }
+}
+
+/** Split a raw byte-string chunk in reverse code accumulator `cacc` into 1..6 byte packed fixnum chunks for `i64-vec`. */
+// local
+function xaParPackStr(s: unknown, pos: unknown, cacc: unknown, revIdx: unknown, pkFwd: unknown, relsFwd: unknown): unknown {
+  if ((pos <= 0n)) {
+    return xaParPackCacc(cacc, revIdx, pkFwd, relsFwd);
+  } else {
+    const k = ((pos >= 6n) ? 6n : pos);
+    const lo = al_wrap((pos - k));
+    const w = xaParPackStrWord(s, lo, pos, 0n, al_wrap((k << 56n)));
+    return xaParPackStr(s, lo, cacc, al_wrap((revIdx + 1n)), cons(w, pkFwd), relsFwd);
+  }
+}
+
 /** Pack a chunk's mixed byte-word/relocation accumulator into a compact `i64-vec` plus an indexed relocation list for fast worker transfer. */
 export function xaParPackCacc(cacc: unknown, revIdx: unknown, pkFwd: unknown, relsFwd: unknown): unknown {
   if ((cacc === null)) {
@@ -1967,6 +2040,8 @@ export function xaParPackCacc(cacc: unknown, revIdx: unknown, pkFwd: unknown, re
     const el = head(cacc);
     if (pairp(el)) {
       return xaParPackCacc(tail(cacc), al_wrap((revIdx + 1n)), cons(0n, pkFwd), cons(cons(revIdx, el), relsFwd));
+    } else if (stringp(el)) {
+      return xaParPackStr(el, al_len(el), tail(cacc), revIdx, pkFwd, relsFwd);
     } else {
       return xaParPackCacc(tail(cacc), al_wrap((revIdx + 1n)), cons(el, pkFwd), relsFwd);
     }

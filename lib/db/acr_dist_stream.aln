@@ -15,6 +15,8 @@
 ;;; Delivery is exactly once per (shard, seq): the watermark only moves past events that were delivered, a failed or
 ;;; refused shard (killed leader, failover, unreachable) is retried after rediscovering its primary from HEALTH, and
 ;;; the promoted follower continues the same seq numbering, so a resumed stream neither loses nor repeats an event.
+;;; Followers' HEALTH replies keep a group that is leaderless when the stream opens in the watermark vector (at its
+;;; most advanced follower's seq), so its promoted primary is found and polled like any failover.
 ;;; A cursor older than the shard's retained log window (4096 seqs) fails closed with a recorded gap error.
 (module db.acr_dist_stream
   (export
@@ -66,40 +68,49 @@
   (struct DistChangeStream (sess daq/DaqSess) (view (map i64 i64)) (wm (map i64 i64)) (hw (map i64 i64)) (delivered i64) (dups i64)
     (polls i64) (refreshes i64) (err str))
 
-  ;; HEALTH reply of a primary as (gid . seq), or nil.
-  (def- prim-of ((rs (? (list str)))) -> (? (pair i64 i64))
+  ;; HEALTH reply of any replica as (primary . (gid . seq)), or nil.
+  (def- rep-of ((rs (? (list str)))) -> (? (pair bool (pair i64 i64)))
     (if (or (null rs) (null (car rs))) nil
-      (let ((h (car rs))) (if (and (fx= (len h) 74) (fx= (byte h 0) 0) (fx= (byte h 1) 1)) (cons (rd h 2) (rd h 42)) nil))))
+      (let ((h (car rs))) (if (and (fx= (len h) 74) (fx= (byte h 0) 0)) (cons (fx= (byte h 1) 1) (cons (rd h 2) (rd h 42))) nil))))
 
   ;; HEALTH jobs for endpoint indexes i..n-1.
   (def- health-jobs ((i i64) (n i64) (acc (list (pair i64 (list (pair i64 str)))))) -> (list (pair i64 (list (pair i64 str))))
     (if (fx>= i n) (reverse acc) (health-jobs (fx+ i 1) n (cons (cons i (list (cons 56 ""))) acc))))
 
-  ;; (gid -> index, gid -> seq) of the primaries among replies i..n-1; the highest seq wins a split-brain tie.
-  (def- scan-prims ((m (map i64 (? (list str)))) (i i64) (n i64) (view (map i64 i64)) (hw (map i64 i64))) -> (pair (map i64 i64) (map i64 i64))
-    (if (fx>= i n) (cons view hw)
-      (let ((p (prim-of (get-or m i nil))))
-        (if (or (null p) (and (has hw (car p)) (fx>= (get hw (car p)) (cdr p)))) (scan-prims m (fx+ i 1) n view hw)
-          (scan-prims m (fx+ i 1) n (put view (car p) i) (put hw (car p) (cdr p)))))))
+  ;; (gid -> index, gid -> seq) of the primaries among replies i..n-1 (the highest seq wins a split-brain tie), plus
+  ;; gid -> highest follower seq of every group a follower answered for.
+  (def- scan-prims ((m (map i64 (? (list str)))) (i i64) (n i64) (view (map i64 i64)) (hw (map i64 i64)) (fol (map i64 i64)))
+      -> (tuple (map i64 i64) (map i64 i64) (map i64 i64))
+    (if (fx>= i n) (vec view hw fol)
+      (let* ((x (rep-of (get-or m i nil))) (g (if (null x) 0 (car (cdr x)))) (q (if (null x) 0 (cdr (cdr x)))))
+        (cond ((null x) (scan-prims m (fx+ i 1) n view hw fol))
+              ((not (car x)) (scan-prims m (fx+ i 1) n view hw (if (fx>= (get-or fol g -1) q) fol (put fol g q))))
+              ((and (has hw g) (fx>= (get hw g) q)) (scan-prims m (fx+ i 1) n view hw fol))
+              (t (scan-prims m (fx+ i 1) n (put view g i) (put hw g q) fol))))))
 
-  ;; Rediscover every group's primary (and its high water) from HEALTH over the session's own connections.
-  (def- discover ((s daq/DaqSess)) -> (tuple daq/DaqSess (map i64 i64) (map i64 i64)) !actors
-    (let* ((r (daq/dist-aql-round s (health-jobs 0 (daq/daqsess-n s) nil))) (v (scan-prims (cdr r) 0 (daq/daqsess-n s) (map) (map))))
-      (vec (car r) (car v) (cdr v))))
+  ;; Rediscover every group's primary (and its high water) from HEALTH over the session's own connections. The fourth
+  ;; element is the start watermark of every group seen: its primary's high water or, while the group is leaderless,
+  ;; its most advanced follower's seq (where the promoted follower continues), so a leaderless group is still tracked.
+  (def- discover ((s daq/DaqSess)) -> (tuple daq/DaqSess (map i64 i64) (map i64 i64) (map i64 i64)) !actors
+    (let* ((r (daq/dist-aql-round s (health-jobs 0 (daq/daqsess-n s) nil))) (v (scan-prims (cdr r) 0 (daq/daqsess-n s) (map) (map) (map))))
+      (vec (car r) (at v 0) (at v 1) (wm-into (pairs (at v 1) (map-keys (at v 1)) nil) (at v 2)))))
 
-  ;; Copy of st with a new session, view and high water after a refresh.
-  (def- with-view ((st DistChangeStream) (s daq/DaqSess) (view (map i64 i64)) (hw (map i64 i64))) -> DistChangeStream
-    (make-distchangestream s view (distchangestream-wm st) hw (distchangestream-delivered st) (distchangestream-dups st) (distchangestream-polls st)
+  ;; Copy of st with a new session, view, high water and start watermarks for newly discovered groups.
+  (def- with-view ((st DistChangeStream) (s daq/DaqSess) (view (map i64 i64)) (hw (map i64 i64)) (dwm (map i64 i64))) -> DistChangeStream
+    (make-distchangestream s view (wm-into (pairs (distchangestream-wm st) (map-keys (distchangestream-wm st)) nil) dwm) hw
+      (distchangestream-delivered st) (distchangestream-dups st) (distchangestream-polls st)
       (fx+ (distchangestream-refreshes st) 1) (distchangestream-err st)))
 
   ;; Open a stream over the replica endpoints (tls nil: plain TCP, else keep-alive mTLS) starting after every shard's
-  ;; current high water (only changes committed from now on are delivered).
+  ;; current high water (only changes committed from now on are delivered); a group that is leaderless right now
+  ;; starts at its most advanced follower's seq and is rediscovered every round until its promoted primary answers.
   (def dist-stream-open ((eps (list daq/DaqEp)) (tls (? daq/DaqTls))) -> DistChangeStream (!actors !io !fs-ro)
-    (let ((d (discover (daq/dist-aql-open eps tls)))) (make-distchangestream (at d 0) (at d 1) (at d 2) (at d 2) 0 0 0 0 "")))
+    (let ((d (discover (daq/dist-aql-open eps tls)))) (make-distchangestream (at d 0) (at d 1) (at d 3) (at d 2) 0 0 0 0 "")))
 
-  ;; Resume a stream from a saved watermark vector of (gid . seq); groups missing from it start at their high water.
+  ;; Resume a stream from a saved watermark vector of (gid . seq); groups missing from it start where
+  ;; dist-stream-open would start them.
   (def dist-stream-resume ((eps (list daq/DaqEp)) (tls (? daq/DaqTls)) (wm (list (pair i64 i64)))) -> DistChangeStream (!actors !io !fs-ro)
-    (let ((d (discover (daq/dist-aql-open eps tls)))) (make-distchangestream (at d 0) (at d 1) (wm-into wm (at d 2)) (at d 2) 0 0 0 0 "")))
+    (let ((d (discover (daq/dist-aql-open eps tls)))) (make-distchangestream (at d 0) (at d 1) (wm-into wm (at d 3)) (at d 2) 0 0 0 0 "")))
 
   ;; Watermark map of the saved pairs over defaults.
   (def- wm-into ((xs (list (pair i64 i64))) (m (map i64 i64))) -> (map i64 i64)
@@ -142,12 +153,18 @@
     (if (or (null rs) (null (car rs)) (fx= (len (car rs)) 0)) (GRetry)
       (let ((r (car rs)))
         (cond ((and (fx= (byte r 0) 0) (fx>= (len r) 21))
-               (match (res/from-try (xa-try (lambda () -> (list DStreamEv) (reverse (dec-evs r g 21 (bytes-u32-at r 17) nil))))) 
-                 ((res/Ok evs) (GEvents evs (rd r 9) (rd r 1)))
+               (match (res/from-try (xa-try (lambda () -> Got (GEvents (reverse (dec-evs r g 21 (bytes-u32-at r 17) nil)) (rd r 9) (rd r 1)))))
+                 ((res/Ok g-ev) g-ev)
                  ((res/Err _) (GRetry))))
               ((fx= (byte r 0) 1) (GGap (cat "shard " (str g) " log window passed the cursor")))
               ((fx= (byte r 0) 3) (GGap (cat "shard " (str g) " is behind the cursor")))
               (t (GRetry))))))
+
+  ;; True when every event in evs has non-decreasing seq in (0, upto] so contradictory replies trigger GRetry.
+  (def- evs-ordered-p ((evs (list DStreamEv)) (prev i64) (upto i64)) -> bool
+    (if (null evs) t
+      (let ((sq (dstreamev-seq (car evs))))
+        (and (fx> sq 0) (fx>= sq prev) (fx<= sq upto) (evs-ordered-p (cdr evs) sq upto)))))
 
   ;; Events of evs past the watermark w (the rest are duplicates).
   (def- fresh ((evs (list DStreamEv)) (w i64) (acc (list DStreamEv))) -> (list DStreamEv)
@@ -163,9 +180,11 @@
         (apply-got m view (cdr gs)
           (match (got-of g (get-or m (get view g) nil))
             ((GEvents evs upto hw)
-             (let ((f (fresh evs w nil)))
-               (make-pacc (put (pacc-wm a) g (if (fx> upto w) upto w)) (put (pacc-hw a) g hw) (cons f (pacc-out a)) (fx+ (pacc-n a) (len f))
-                 (fx+ (pacc-dups a) (fx- (len evs) (len f))) (pacc-retry a) (pacc-err a))))
+             (if (or (fx< upto 0) (not (evs-ordered-p evs 0 upto)))
+               (make-pacc (pacc-wm a) (pacc-hw a) (pacc-out a) (pacc-n a) (pacc-dups a) t (pacc-err a))
+               (let ((f (fresh evs w nil)))
+                 (make-pacc (put (pacc-wm a) g (if (fx> upto w) upto w)) (put (pacc-hw a) g hw) (cons f (pacc-out a)) (fx+ (pacc-n a) (len f))
+                   (fx+ (pacc-dups a) (fx- (len evs) (len f))) (pacc-retry a) (pacc-err a)))))
             ((GGap why) (make-pacc (pacc-wm a) (pacc-hw a) (pacc-out a) (pacc-n a) (pacc-dups a) (pacc-retry a) (if (equal (pacc-err a) "") why (pacc-err a))))
             ((GRetry) (make-pacc (pacc-wm a) (pacc-hw a) (pacc-out a) (pacc-n a) (pacc-dups a) t (pacc-err a))))))))
 
@@ -183,7 +202,7 @@
            (a (apply-got (cdr r) (distchangestream-view st) gs (make-pacc (distchangestream-wm st) (distchangestream-hw st) nil 0 0 nil (distchangestream-err st))))
            (st1 (make-distchangestream (car r) (distchangestream-view st) (pacc-wm a) (pacc-hw a) (fx+ (distchangestream-delivered st) (pacc-n a))
                   (fx+ (distchangestream-dups st) (pacc-dups a)) (fx+ (distchangestream-polls st) 1) (distchangestream-refreshes st) (pacc-err a)))
-           (st2 (if (or (pacc-retry a) (null gs) (missing-group-p (distchangestream-wm st1) (distchangestream-view st1))) (let ((d (discover (distchangestream-sess st1)))) (with-view st1 (at d 0) (at d 1) (merge-hw (pacc-hw a) (at d 2)))) st1)))
+           (st2 (if (or (pacc-retry a) (null gs) (missing-group-p (distchangestream-wm st1) (distchangestream-view st1))) (let ((d (discover (distchangestream-sess st1)))) (with-view st1 (at d 0) (at d 1) (merge-hw (pacc-hw a) (at d 2)) (at d 3))) st1)))
       (cons st2 (flatten (pacc-out a) nil))))
 
   ;; True when some group with a watermark (seen earlier) has no primary in the view, so it must be rediscovered.

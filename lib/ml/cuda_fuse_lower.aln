@@ -26,10 +26,11 @@
   (import ml.gpu_verify :as gv)
   (import ml.cuda_ops :as cops)
   (import ml.bf16_fuse :as bf)
+  (import ml.cuda_fuse_vec :as fv)
   (export fz-env-read fz-env-lookup fz-env-flag-on-p
           fz-batch-histogram fz-stats-append! fz-dump-ops!
           fz-use-counts fz-alias-fold fz-view-plan fz-plan-group fz-kernel-budget-ok-p
-          FzPlan fzplan-p fzplan-name fzplan-out-dt fzplan-numel fzplan-block fzplan-leaves fzplan-stored
+          FzPlan fzplan-p fzplan-name fzplan-out-dt fzplan-numel fzplan-block fzplan-leaves fzplan-stored fzplan-vq
           fz-plan-launch-args fz-plan-nthreads fz-build-kernel fz-kernel-ast)
 
   ;; ---------------------------------------------------------------------------
@@ -442,7 +443,8 @@
   ;; Fused-group planning
   ;; ---------------------------------------------------------------------------
 
-  ;; Structural fused-kernel plan: signature-hashed name, launch geometry, leaves, and AST-builder inputs.
+  ;; Structural fused-kernel plan: signature-hashed name, launch geometry, leaves, and AST-builder inputs. vq is
+  ;; nil or (quads-per-thread . per-leaf classes) for a cuda_fuse_vec quad kernel (128+ bits per 16-bit operand per thread).
   (struct FzPlan
     (name str)
     (out-dt sym)
@@ -458,7 +460,8 @@
     (dims (list i64))
     (kmin i64)
     (consts (list any))
-    (members (list any)))
+    (members (list any))
+    (vq any))
 
   ;; Maximum number of candidate interior nodes explored per group (bounds compile size and registers).
   (def- max-members () -> i64 40)
@@ -875,7 +878,7 @@
                    (h (hash-members h1 members))
                    (name (cat "fz_" (str (car h)) "_" (str (cdr h)))))
               (make-fzplan name dt numel (fused-block) nil (list (car d)) leaf-dts modes vals
-                           ity rank dims kmin nil members)))))))
+                           ity rank dims kmin nil members nil)))))))
 
   ;; Plans a fused elementwise group rooted at root, returning an FzPlan or nil when fusion does not apply.
   (def fz-plan-group ((root ten/Tensor) (ctx any) (memo any)) -> (? FzPlan)
@@ -889,8 +892,8 @@
     (let* ((items (grow-members (list (cons root 'root)) root-shape ctx memo (map)
                                 (put (map) (ten/tensor-id root) t) nil 0 budget))
            (single (null (cdr items))))
-      (if (or (and single (eq (node-op root) 'cast) (half-dt-p (ten/tensor-dtype root)))
-              (and single (not (half-dt-p (ten/tensor-dtype root))) (not (any-const-or-view-p (node-inputs root)))))
+      (if (and single (eq (node-op root) 'cast)
+               (or (half-dt-p (ten/tensor-dtype root)) (not (any-const-or-view-p (node-inputs root)))))
         nil
         (let ((p (plan-members root root-shape (topo-items root items) memo)))
           (cond
@@ -964,25 +967,29 @@
                    (t (fx- rank kmin))))
                (ity (if (and (fx< numel 2147483647) (fx< (max-leaf-numel descs0 0) 2147483647)) 'i32 'i64))
                (n-params (fx+ (length stored) (count-params n-leaves vals n-dims n-consts)))
-               (benefit (or (not (null (cdr members))) (fx> n-consts 0) (any-noncontig-p modes)
+               (leaf-dts (leaf-dtypes descs0 nil))
+               (vc (fv/vec-classify (ten/tensor-dtype root) stored leaf-dts modes vals dims numel (length members)
+                                    (fx< kmin rank)))
+               ;; A lone large op still gains from a fused kernel over cuda_ops' generic broadcasting kernel.
+               (benefit (or (not (null (cdr members))) (fx> n-consts 0) (any-noncontig-p modes) (fx>= numel 65536)
                             (and (half-dt-p (ten/tensor-dtype root)) (not (eq (node-op root) 'cast))))))
           (cond
             ((not benefit) nil)
             ((or (fx> n-params (max-params)) (fx> (fx+ n-leaves (fx+ 1 (length stored))) (max-buffers))) 'too-big)
             (t
-            (let* ((leaf-dts (leaf-dtypes descs0 nil))
-                   (consts (const-vals-in-order (fzacc-consts acc) nil))
+            (let* ((consts (const-vals-in-order (fzacc-consts acc) nil))
                    (h0 (hash-ints (num/hash120-init)
                                   (list 3 (sym-code (ten/tensor-dtype root)) (sym-code ity) rank kmin (fused-block)
                                         n-leaves n-consts (length members) (length stored))))
                    (h1 (hash-leaves h0 leaf-dts modes))
                    (h2 (hash-consts h1 consts))
                    (h3 (hash-members h2 members))
-                   (h (hash-stored h3 stored))
-                   (name (cat "fz_" (str (car h)) "_" (str (cdr h)))))
-              (make-fzplan name (ten/tensor-dtype root) numel (fused-block) stored
+                   (h4 (hash-stored h3 stored))
+                   (h (if (null vc) h4 (hash-ints h4 (cons 77 (cons (car vc) (map-list (lambda (c) (fv/vec-class-code c)) (cdr vc)))))))
+                   (name (cat "fz_" (str (car h)) "_" (str (cdr h)) (if (null vc) "" "_v"))))
+              (make-fzplan name (ten/tensor-dtype root) numel (if (null vc) (fused-block) (fv/vec-block)) stored
                            (leaf-tensors descs0 nil) leaf-dts modes vals ity rank dims kmin
-                           consts members))))))))
+                           consts members vc))))))))
 
   ;; Returns the stride lists of full descriptors.
   (def- strides-of ((ds (list any)) (acc (list any))) -> (list any)
@@ -1199,7 +1206,7 @@
 
   ;; Builds the DSL expression of one member record using cuda_ops' exact per-op builders.
   (def- member-expr ((m any)) -> any
-    (bf/bf16-member-expr-lane m ""))
+    (fv/vec-member-expr m ""))
 
   ;; Builds member bindings v<i> = expr in producer-first order.
   (def- member-binds ((ms (list any)) (i i64) (acc (list any))) -> (list any)
@@ -1210,6 +1217,15 @@
 
   ;; Returns the complete (def-kernel ...) Alien-S-GPU AST for plan p.
   (def fz-kernel-ast ((p FzPlan)) -> any
+    (cond
+      ((not (null (fzplan-vq p)))
+       (fv/vec-kernel-ast (fzplan-name p) (car (fzplan-vq p)) (fzplan-out-dt p) (fzplan-ity p) (fzplan-rank p) (fzplan-kmin p)
+                          (fzplan-leaf-dts p) (fzplan-leaf-modes p) (cdr (fzplan-vq p)) (fzplan-stored p)
+                          (fzplan-consts p) (fzplan-members p)))
+      (t (fz-scalar-kernel-ast p))))
+
+  ;; Paired-u32 (16-bit output) or one-element-per-thread kernel AST for plan p.
+  (def- fz-scalar-kernel-ast ((p FzPlan)) -> any
     (if (bf/bf16-any-half-out-p (fzplan-out-dt p) (fzplan-stored p))
       (bf/bf16-fused-kernel-ast (fzplan-name p) (fzplan-out-dt p) (fzplan-block p) (fzplan-ity p)
                                 (fzplan-rank p) (fzplan-kmin p) (fzplan-leaf-dts p) (fzplan-leaf-modes p)
@@ -1228,12 +1244,14 @@
                                             (cons (list 'put! 'out 'idx last-v)
                                                   (stored-put-loop (fzplan-stored p) 1 nil))))))))))
 
-  ;; Active thread count for plan p: ceil(numel / 2) for paired-u32 16-bit output kernels, else numel.
+  ;; Active thread count for plan p: whole quad-kernel blocks, ceil(numel / 2) for paired-u32 16-bit output
+  ;; kernels, else numel.
   (def fz-plan-nthreads ((p FzPlan)) -> i64
     (let ((n (fzplan-numel p)))
-      (if (bf/bf16-any-half-out-p (fzplan-out-dt p) (fzplan-stored p))
-        (fx/ (fx+ n 1) 2)
-        n)))
+      (cond
+        ((not (null (fzplan-vq p))) (fv/vec-nthreads n (car (fzplan-vq p))))
+        ((bf/bf16-any-half-out-p (fzplan-out-dt p) (fzplan-stored p)) (fx/ (fx+ n 1) 2))
+        (t n))))
 
   ;; Parses and statically verifies the fused kernel for plan p, returning (ok . GirKernel) or (err . msg).
   (def fz-build-kernel ((p FzPlan)) -> (pair sym any)

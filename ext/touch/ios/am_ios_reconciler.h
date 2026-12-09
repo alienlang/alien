@@ -6,6 +6,8 @@
 #define ALIEN_TOUCH_IOS_RECONCILER_H
 
 #include "../core/am_runtime.h"
+#include "../core/am_layout_v2.h"
+#include "../core/am_primitives.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -93,11 +95,13 @@ AmIosHost *am_ios_host_create_with_config_profile(uint32_t profile, uint32_t hos
                                                    const AmSlabConfig *cfg);
 uint32_t am_ios_host_profile(const AmIosHost *host);
 void am_ios_host_destroy(AmIosHost *host);
+#ifndef ALIEN_TOUCH_AOT_ONLY
 int am_ios_host_load_bytecode(AmIosHost *host, const uint8_t *ambc, size_t len);
+#endif
 int am_ios_host_register_aot(AmIosHost *host, const AmAotVTable *vtable);
 bool am_ios_host_is_bulk_update(const AmIosHost *host);
 
-#ifndef ALIEN_TOUCH_RELEASE
+#if !defined(ALIEN_TOUCH_RELEASE) && !defined(ALIEN_TOUCH_AOT_ONLY)
 int am_ios_host_hot_reload(AmIosHost *host, const uint8_t *ambc, size_t len,
                            const uint8_t *opt_viewport_amev, size_t opt_vp_len);
 int am_ios_host_hot_reload_diff(AmIosHost *host, const uint8_t *ambc, size_t len,
@@ -106,6 +110,25 @@ int am_ios_host_hot_reload_authenticated(AmIosHost *host, AmReloadAuth *auth,
                                          const uint8_t *req, size_t req_len,
                                          const uint8_t *opt_viewport_amev, size_t opt_vp_len,
                                          uint8_t out_host_mac[32]);
+/* Wave 10 Track B: flagged dev-only live reload (AM_RELOAD_FLAG_DIFF /
+ * AM_RELOAD_FLAG_AUTO_MIGRATE / AM_RELOAD_FLAG_FORCE_RESET). out_report is
+ * optional. */
+int am_ios_host_hot_reload_live(AmIosHost *host, const uint8_t *ambc, size_t len,
+                                uint32_t flags, AmLiveReloadReport *out_report);
+/* Wave 11 dev-only AmDevTape gesture replay. tape_start checkpoints the
+ * committed State and records every committed raw AMEV turn (step_raw and
+ * every am_ios_host_send_*) until tape_stop or the 64-turn tape is full.
+ * tape_replay_reload loads `ambc`, replays the checkpoint + recorded turns
+ * through the NEW update() (pass AM_RELOAD_FLAG_DIFF |
+ * AM_RELOAD_FLAG_AUTO_MIGRATE to survive State schema edits) and applies the
+ * final patch as one bulk turn. Any trap rolls the host back to its exact
+ * prior committed state; out_report (optional) names the failed turn. */
+int am_ios_host_tape_start(AmIosHost *host);
+int am_ios_host_tape_stop(AmIosHost *host);
+uint32_t am_ios_host_tape_count(const AmIosHost *host);
+bool am_ios_host_tape_recording(const AmIosHost *host);
+int am_ios_host_tape_replay_reload(AmIosHost *host, const uint8_t *ambc, size_t len,
+                                   uint32_t flags, AmTapeReplayReport *out_report);
 #endif
 
 int am_ios_host_send_viewport(AmIosHost *host, int32_t w_q4, int32_t h_q4,
@@ -195,6 +218,21 @@ bool am_ios_valid_deep_link_route(const uint8_t *route, size_t len);
 int am_ios_host_step_raw(AmIosHost *host, const uint8_t *amev, size_t amev_len);
 int am_ios_host_apply_patch(AmIosHost *host, const AmPatchEnvelope *env,
                             bool *out_need_host_reset);
+/* Wave 13B: universal monotonic AMBS v2 chunk + gated direct AMBP transport. */
+int am_ios_host_apply_patch_gated(AmIosHost *host, const AmPatchEnvelope *env,
+                                  bool *out_need_host_reset);
+int am_ios_host_apply_ambs_chunk(AmIosHost *host, const uint8_t *chunk, size_t len,
+                                 bool *out_need_host_reset);
+/* Wave 14C: lazy zero-slab-growth variable-height LazyList & sticky-header host wiring. */
+int am_ios_host_varlist_init(AmIosHost *host, uint32_t count, int32_t default_h_q4);
+int am_ios_host_varlist_set_height_anchored(AmIosHost *host, uint32_t idx, int32_t new_h_q4,
+                                            uint32_t anchor_idx, int64_t old_scroll_q4,
+                                            int64_t viewport_h_q4, int64_t *out_delta,
+                                            int64_t *out_new_scroll);
+int am_ios_host_varlist_window(const AmIosHost *host, int64_t scroll_y_q4, int64_t viewport_h_q4,
+                               uint32_t overscan, AmVarListWindow *out);
+int am_ios_host_sticky_header(const AmPrimSection *sections, size_t count, int64_t scroll_y_q4,
+                              AmPrimPinned *out);
 int am_ios_host_read_effects(AmIosHost *host, const uint8_t **out_buf, uint32_t *out_len);
 int am_ios_host_ack_effects(AmIosHost *host);
 

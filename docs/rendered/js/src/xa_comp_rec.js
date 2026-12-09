@@ -335,7 +335,7 @@ function xaRecTparamP(low, tpctx) {
       ? (
         ((!(nth(2n, tpctx) === null)) && (!(xaSbHasP(low, nth(2n, tpctx)) === null)))
           ? true
-          : (al_truthy(nth(3n, tpctx)) ? xaAllTparamsHasP(low, nth(0n, tpctx), nth(1n, tpctx)) : null)
+          : (al_truthy(nth(3n, tpctx)) ? xaAllTparamsTypeP(low, nth(0n, tpctx), nth(1n, tpctx)) : null)
       )
       : null
   );
@@ -1758,7 +1758,12 @@ function xaRecCwBiFrame(bn, args, argc) {
   } else if ((al_equal(bn, "map") && (!(al_eq(xaRecCwLitKeys(args, null), sym("bad")))))) {
     return [sym("rlit"), xaRecCwLitKeys(args, null)];
   } else {
-    return [sym("bi"), bn, argc];
+    const vf = xaVlinSvCwFrame(bn, args, argc);
+    if ((vf === null)) {
+      return [sym("bi"), bn, argc];
+    } else {
+      return vf;
+    }
   }
 }
 
@@ -1864,7 +1869,9 @@ function xaRecCwGetKind(k, bn, ks, ctx) {
  * context's field-table memo slot 9 is filled for the record a `put`/`get` reads).
  */
 function xaRecCwStep(fr, vs, ctx) {
-  if (al_eq(head(fr), sym("rlit"))) {
+  if (al_eq(head(fr), sym("vop"))) {
+    return xaVlinSvCwStep(fr, vs, ctx);
+  } else if (al_eq(head(fr), sym("rlit"))) {
     const pr = xaAirLCwTake(vs, al_wrap((2n * xaListLen(nth(1n, fr)))), null);
     return cons(cons(xaRecCwLitKind(nth(1n, fr), head(pr), null), tail(pr)), ctx);
   } else {

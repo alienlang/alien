@@ -191,8 +191,50 @@
            (bound "principal EPnP reprojection" (rel-delta (project-all k p x8 0 (f64-vec-make 16 0.0)) xy8 0 0.0 0.0)
              1.0e-13))))))
 
+;; Round-trips one large-focal-length distorted pixel and bounds normalized-ray relative error.
+(def- telephoto-case ((fx f64) (k1 f64) (p1 f64) (p2 f64) (x0 f64) (y0 f64)) -> f64
+  (let* ((k (ok (pn/mvg-camera fx fx 0.0 0.0 k1 0.0 p1 p2 0.0)))
+         (id (ok (pn/mvg-pose (packed 1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0) (packed 0.0 0.0 0.0))))
+         (px (ok (pn/mvg-project k id (packed x0 y0 1.0))))
+         (q (ok (pn/mvg-undistort k (v px 0) (v px 1)))))
+    (bound "telephoto undistortion" (rel-delta q (packed x0 y0) 0 0.0 0.0) 1.0e-14)))
+
+;; Large focal lengths produce small normalized rays where a +1.0 residual floor would exit before iterating.
+(def- telephoto-undistort-test () -> (list f64)
+  (list (telephoto-case 1.0e8 -0.2 0.1 -0.1 1.0e-9 2.0e-9)
+        (telephoto-case 1.0e12 0.0 100.0 50.0 1.0e-10 1.0e-10)
+        (telephoto-case 1.0e15 0.0 1.0e6 1.0e6 1.0e-12 1.0e-12)))
+
+;; Packs scaled correspondences from a rigid two-view scene for fundamental-matrix range checks.
+(def- fund-corresp ((sc f64) (second bool)) -> f64-vec
+  (let ((xs (if second
+              (list -0.11942675159235669 -0.15586361933308354 0.08826797385620916 -0.14019607843137255
+                    0.07152542372881356 0.17220338983050847 -0.19425742574257425 0.1782178217821782
+                    -0.17309727456607117 0.06808605134818874 0.05660377358490566 -0.0509433962264151
+                    -0.06097560975609756 0.1951219512195122 -0.21790172642762285 -0.025896414342629483)
+              (list -0.2 -0.2 0.16666666666666666 -0.16666666666666666 0.14285714285714285 0.14285714285714285
+                    -0.18181818181818182 0.18181818181818182 -0.0625 0.0375 0.15555555555555556 -0.08888888888888889
+                    0.03076923076923077 0.12307692307692308 -0.08888888888888889 -0.06666666666666667))))
+    (f64-vec-scale (f64-vec-from-list xs) sc)))
+
+;; Verifies mvg-fundamental-8pt succeeds across moderate and boundary extreme scales and fails closed when entries underflow f64.
+(def- fundamental-range-test ((l ep/MvgLimits)) -> f64
+  (let* ((a1 (fund-corresp 1.0e50 nil)) (b1 (fund-corresp 1.0e50 t))
+         (a2 (fund-corresp 1.0e-50 nil)) (b2 (fund-corresp 1.0e-50 t))
+         (a3 (fund-corresp 1.0e155 nil)) (b3 (fund-corresp 1.0e155 t))
+         (f1 (ok (ep/mvg-fundamental-8pt a1 b1 l)))
+         (f2 (ok (ep/mvg-fundamental-8pt a2 b2 l)))
+         (f3 (ok (ep/mvg-fundamental-8pt a3 b3 l))))
+    (if (and (r/err-p (ep/mvg-fundamental-8pt (fund-corresp 1.0e160 nil) (fund-corresp 1.0e160 t) l))
+             (r/err-p (ep/mvg-fundamental-8pt (fund-corresp 1.0e-160 nil) (fund-corresp 1.0e-160 t) l))
+             (r/err-p (ep/mvg-fundamental-8pt (fund-corresp 1.0e-200 nil) (fund-corresp 1.0e-200 t) l))
+             (f64> (f64-vec-dot f1 f1) 0.99) (f64> (f64-vec-dot f2 f2) 0.99) (f64> (f64-vec-dot f3 f3) 0.99))
+      0.0
+      (error "fundamental-8pt range guard failed"))))
+
 ;; Reports all measured relative errors after every gate passed.
 (def main () -> (pair (list f64) str)
   (let* ((l (ep/mvg-default-limits)) (h (homography-test l)) (g (range-test l)) (t0 (triangulation-test l))
-         (b (branch-test)) (bs (branch-scale-test)) (pb (pnp-branch-test l)))
-    (cons (append h (append g (append t0 (append b (list bs pb))))) "MVG_SCALE_OK 6/6 ALL_TESTS_PASSED")))
+         (b (branch-test)) (bs (branch-scale-test)) (pb (pnp-branch-test l))
+         (tu (telephoto-undistort-test)) (fr (fundamental-range-test l)))
+    (cons (append h (append g (append t0 (append b (append (list bs pb fr) tu))))) "MVG_SCALE_OK 8/8 ALL_TESTS_PASSED")))

@@ -515,7 +515,8 @@
 (def xa-uq-ro-2arg-p (hn)
   (xa-str-in hn
     "vec-ref" "__xa_par_ref" "i64-vec-ref" "f64-vec-ref" "f32-vec-ref"
-    "i32-vec-ref" "u8-vec-ref" "at" "get" "has" "map-get" "map-has"
+    "i32-vec-ref" "u8-vec-ref" "u8-vec-u16-at" "u8-vec-u32-at" "u8-vec-u56-at"
+    "at" "get" "has" "map-get" "map-has"
     "eq" "equal" "f64-vec-dot" "f32-vec-dot" "i32-vec-dot"
     "__xa_raw_f64_ref" "__xa_raw_i64_ref"))
 
@@ -559,11 +560,13 @@
       (and (equal argc 1) (equal hn "vec-tail"))))
 
 ;; Index of the packed vector an in-place SIMD builtin updates while only borrowing its other arguments (the f32
-;; gather-dot builtins update their trailing out f64-vec, the f64 beam builtins and beam step their leading f64-vec
-;; and the diversity selection its leading i32-vec), else -1.
+;; gather-dot builtins update their trailing out f64-vec, the f64 beam builtins and beam step their leading f64-vec,
+;; the diversity selection its leading i32-vec and `u8-vec-blit-2d` its destination u8-vec), else -1.
 (def xa-uq-ro-upd-idx (hn argc)
   (cond
     ((and (equal argc 8) (equal hn "f32-vec-dot-batch")) 7)
+    ((and (equal argc 8) (equal hn "u8-vec-blit-2d")) 0)
+    ((and (equal argc 5) (equal hn "u8-vec-copy")) 0)
     ((and (equal argc 7) (equal hn "f32-vec-dot-rows")) 6)
     ((and (equal argc 6) (xa-str-in hn "u8-vec-hamming-rows" "u8-vec-adc-rows")) 5)
     ((or (and (equal argc 4) (equal hn "f64-beam-reset")) (and (equal argc 7) (equal hn "f64-beam-merge"))
@@ -571,7 +574,7 @@
          (and (equal argc 10) (equal hn "f32-vec-rng-select"))
          (and (equal argc 10) (equal hn "f32-beam-step"))
          (and (equal argc 10) (equal hn "f32-beam-search"))
-         (and (equal argc 4) (xa-str-in hn "i64-vec-ntt" "i64-vec-pqmul")))
+         (and (equal argc 4) (xa-str-in hn "i64-vec-ntt" "i64-vec-pqmul" "i64-vec-ecc")))
      0)
     (t -1)))
 
@@ -582,12 +585,28 @@
     ((equal i tidx) (xa-uq-drop-nth (cdr args) tidx (+ i 1) acc))
     (t (xa-uq-drop-nth (cdr args) tidx (+ i 1) (cons (car args) acc)))))
 
-;; Evaluates an xa-uq-ro-upd-idx updater: borrow the other arguments read-only, then consume the updated f64-vec
+;; Borrow pairs `bs` without those naming variable `nm`, in order.
+(def xa-uq-drop-borrow-nm (bs nm acc)
+  (cond
+    ((null bs) (reverse acc))
+    ((equal (cdr (car bs)) nm) (xa-uq-drop-borrow-nm (cdr bs) nm acc))
+    (t (xa-uq-drop-borrow-nm (cdr bs) nm (cons (car bs) acc)))))
+
+;; Borrows the sibling arguments `ro` of an xa-uq-ro-upd-idx updater must keep alive. `u8-vec-blit-2d` and
+;; `u8-vec-copy` may also read their own bare-symbol destination as the source (an in-place move/scroll): the runtime
+;; reads every source byte before the call's writes reach it, so that borrow is exempt from the consumed-in-sibling check.
+(def xa-uq-ro-upd-borrows (hn ro targ env)
+  (let ((bs (xa-uq-collect-ro-borrows ro env nil)))
+    (if (and (xa-str-in hn "u8-vec-blit-2d" "u8-vec-copy") (symbolp targ) (not (null targ)))
+      (xa-uq-drop-borrow-nm bs (str targ) nil)
+      bs)))
+
+;; Evaluates an xa-uq-ro-upd-idx updater: borrow the other arguments read-only, then consume the updated packed vector
 ;; (uniqueness flows to the result, as for `f64-vec-axpy`) and reject a borrowed `!T` consumed by that target.
 (def xa-uq-eval-ro-upd (hn args tidx env dead uid kstk state)
   (let* ((ro (xa-uq-drop-nth args tidx 0 nil))
          (targ (nth tidx args))
-         (bs (xa-uq-collect-ro-borrows ro env nil))
+         (bs (xa-uq-ro-upd-borrows hn ro targ env))
          (k3 (if (null bs) kstk (cons (list 'chk-borrows bs) kstk)))
          (k2 (cons (list 'ro-upd-done env (xa-air-l-ro-upd-base hn) hn) k3)))
     (xa-uq-eval-ro-args-loop ro env dead uid (cons (list 'ro-upd-target targ env) k2) state)))
@@ -600,7 +619,8 @@
     ((or (equal hn "f64-vec-set") (equal hn "f64-vec-axpy") (equal hn "ffi-read-f64-vec-into!")) "f64-vec")
     ((equal hn "f32-vec-set") "f32-vec")
     ((equal hn "i32-vec-set") "i32-vec")
-    ((xa-str-in hn "u8-vec-set" "u8-vec-copy-str") "u8-vec")
+    ((xa-str-in hn "u8-vec-set" "u8-vec-set-u16" "u8-vec-set-u32" "u8-vec-set-u56"
+                   "u8-vec-copy-str" "u8-vec-copy-str-2d" "u8-vec-fill") "u8-vec")
     ((equal hn "vec-set") "vec")
     ((or (equal hn "map-put") (equal hn "map-del") (equal hn "del")) "map")
     (t vbase)))
@@ -620,9 +640,14 @@
            (equal hn "f32-vec-set")
            (equal hn "i32-vec-set")
            (equal hn "u8-vec-set")
+           (equal hn "u8-vec-set-u16")
+           (equal hn "u8-vec-set-u32")
+           (equal hn "u8-vec-set-u56")
            (equal hn "u8-vec-copy-str")
            (equal hn "map-put")
            (equal hn "ffi-read-f64-vec-into!")))
+       (and (equal argc 4) (equal hn "u8-vec-fill"))
+       (and (equal argc 5) (equal hn "u8-vec-copy-str-2d"))
        (and (equal argc 2) (or (equal hn "map-del") (equal hn "del"))))
      0)
     (t -1)))
@@ -1028,7 +1053,7 @@
                         (uhit (xa-uq-utbl-get hn utbl))
                         (pu (if (or (null uhit) (null (cdr uhit))) nil (car (cdr uhit))))
                         (ru (if (or (null uhit) (null (cdr uhit))) nil (cdr (cdr uhit))))
-                        (bs (xa-bor-collect-lent args pu env nil))
+                        (bs (xa-bor-collect-lent (xa-nt-unproj-args args (xa-nth-safe 4 state) nil) pu env nil))
                         (k1 (cons (list 'ret-fn ru) kstk)))
                    (xa-uq-eval-fn-args args 0 pu hn env dead uid (if (null bs) k1 (cons (list 'chk-borrows bs) k1)) state))
                  (let ((argc (xa-list-len args)))
@@ -1045,7 +1070,7 @@
                      ((or (and (equal argc 1) (xa-uq-ro-1arg-p bhn))
                         (and (equal argc 2) (xa-uq-ro-2arg-p bhn))
                         (and (equal argc 3) (xa-str-in bhn "u8-vec-find" "__xa_raw_f64_struct_p" "__xa_raw_i64_struct_p"))
-                        (and (equal argc 4) (equal bhn "crc32c-u8-vec"))
+                        (and (equal argc 4) (xa-str-in bhn "crc32c-u8-vec" "crc32-ieee-u8-vec" "adler32-update"))
                         (and (equal argc 5) (xa-str-in bhn "fd-pwrite-u8" "fd-pwrite-u8-slice" "f32-vec-dot-at")))
                       (xa-uq-eval-ro-args args env dead uid kstk state))
                      ((>= (xa-uq-ro-upd-idx bhn argc) 0)

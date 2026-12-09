@@ -1724,7 +1724,7 @@ export function xarPrepDataFieldsIn(fields: unknown, env: unknown, stbl: unknown
   }
 }
 
-/** Emit a JSDoc `/** ... * /` signature comment for a JS ADT variant constructor function. */
+/** Emit a JSDoc `/ ** ... * /` signature comment for a JS ADT variant constructor function. */
 export function xarJsDataJsdoc(fs: unknown, ts: unknown, retTy: unknown, tvars: unknown, acc: unknown): unknown {
   if ((fs === null)) {
     const acc1 = ((tvars === null) ? acc : cons(("@template " + stringJoin(tvars, ", ")), acc));
@@ -2347,7 +2347,7 @@ export function xarRenderDocJsdocBody(lines: unknown, acc: unknown): unknown {
   }
 }
 
-/** Render extracted docblock lines into native comment syntax for Python (`#`), JS/TS (`/** ... * /`), Rust/C++20 (`///`), Go (`//`), or Erlang (`%%`). */
+/** Render extracted docblock lines into native comment syntax for Python (`#`), JS/TS (`/ ** ... * /`), Rust/C++20 (`///`), Go (`//`), or Erlang (`%%`). */
 export function xarRenderDocblockLines(lines: unknown, lang: unknown): unknown {
   if ((lines === null)) {
     return "";

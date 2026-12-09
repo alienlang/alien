@@ -1,6 +1,7 @@
-% [Alien pure view (erlang) | 56 fns, 0 structs | 21 effectful]
+% [Alien pure view (erlang) | 63 fns, 0 structs | 25 effectful]
+% effects: spawn=1
 -module(alien_mod).
--export([xal_st_ta_negs_refuted_p/5, xal_st_prep_types_audit/3, xal_st_finish_types_audit/5, xal_st_t7_pos_src/0, xal_st_t7_neg_srcs/0, xal_st_t7_kernel_negs/0, xal_st_prep_t7_types/3, xal_st_finish_t7_types/5, xal_st_r6_pos_src/0, xal_st_r6_extract_negs/0, xal_st_prep_r6/3, xal_st_finish_r6/5, xal_st_w8_pos_src/0, xal_st_w8_extract_negs/0, xal_st_w8_kernel_negs/0, xal_st_prep_w8/3, xal_st_finish_w8/5, xal_st_t9a_pos_src/0, xal_st_t9a_extract_negs/0, xal_st_t9a_kernel_negs/0, xal_st_prep_t9a_types/3, xal_st_finish_t9a_types/5, xal_run_self_test_serial/2, xal_run_self_test_parallel/4]).
+-export([xal_st_ta_negs_refuted_p/5, xal_st_prep_types_audit/3, xal_st_finish_types_audit/5, xal_st_t7_pos_src/0, xal_st_t7_neg_srcs/0, xal_st_t7_kernel_negs/0, xal_st_prep_t7_types/3, xal_st_finish_t7_types/5, xal_st_r6_pos_src/0, xal_st_r6_extract_negs/0, xal_st_prep_r6/3, xal_st_finish_r6/5, xal_st_w8_pos_src/0, xal_st_w8_extract_negs/0, xal_st_w8_kernel_negs/0, xal_st_prep_w8/3, xal_st_finish_w8/5, xal_st_t9a_pos_src/0, xal_st_t9a_extract_negs/0, xal_st_t9a_kernel_negs/0, xal_st_prep_t9a_types/3, xal_st_finish_t9a_types/5, xal_run_self_test_suites/4]).
 
 %% Find the negative to which a diagnostic belongs; return nil for spurious or unlocated errors.
 % local
@@ -2446,280 +2447,164 @@ xal_st_finish_t11_intnum(LeanBin, TmpDir, Prep, ResMap, UsePre) ->
         end
     end.
 
-%% Runs all offline and Lean-kernel self-test suites sequentially using the precompiled AlienPrelude .olean (when Lean is present).
-% !caps: (!io !fs !exec !actors !try)
-xal_run_self_test_serial(LeanBin, TmpDir) ->
-    PreOk = case (LeanBin =:= nil orelse LeanBin =:= []) of
-        true -> true;
-        false -> xal_st_build_prelude(LeanBin, TmpDir, 1, 1)
-    end,
-    UsePre = case (not (LeanBin =:= nil orelse LeanBin =:= [])) of true -> PreOk; false -> nil end,
-    case (not al_truthy(PreOk)) of
+%% Register extractors once for both serial and parallel self-test runs, with expensive suites near the front.
+% local
+% -spec xal_st_preparers() -> list(list(integer())).
+xal_st_preparers() ->
+    [
+        [9],
+        [8],
+        [3],
+        [12],
+        [16],
+        [19],
+        [20],
+        [21],
+        [22],
+        [26],
+        [27],
+        [30],
+        [31],
+        [32],
+        [33],
+        [34],
+        [35],
+        [36],
+        [37],
+        [15],
+        [4],
+        [7],
+        [17],
+        [6],
+        [2],
+        [5],
+        [13],
+        [18],
+        [24],
+        [25],
+        [29]
+    ].
+
+%% Keep all artifacts of a suite in its own directory under the run's private root.
+% local
+% !caps: !fs
+% -spec xal_st_prepare_one(any(), any(), string()) -> list().
+xal_st_prepare_one(Job, LeanBin, TmpDir) ->
+    Id = al_car(Job),
+    Dir = (TmpDir ++ "/suite" ++ al_str(Id)),
+    Pre = (not (LeanBin =:= nil orelse LeanBin =:= [])),
+    sys_mkdir(Dir),
+    case Id of
+        2 -> xal_st_prep_live(LeanBin, Dir, Pre);
+        3 -> xal_st_prep_typed(LeanBin, Dir, Pre);
+        4 -> xal_st_prep_contracts(LeanBin, Dir, Pre);
+        5 -> xal_st_prep_adt(LeanBin, Dir, Pre);
+        6 -> xal_st_prep_decreases(LeanBin, Dir, Pre);
+        7 -> xal_st_prep_hardening(LeanBin, Dir, Pre);
+        8 -> xal_st_prep_sprint234(LeanBin, Dir, Pre);
+        9 -> xal_st_prep_model_fidelity(LeanBin, Dir, Pre);
+        12 -> xal_st_prep_soundness2(LeanBin, Dir, Pre);
+        13 -> xal_st_prep_thread(LeanBin, Dir, Pre);
+        15 -> xal_st_prep_wave2(LeanBin, Dir, Pre);
+        16 -> xal_st_prep_types_audit(LeanBin, Dir, Pre);
+        17 -> xal_st_prep_t7_types(LeanBin, Dir, Pre);
+        18 -> xal_st_prep_r6(LeanBin, Dir, Pre);
+        19 -> xal_st_prep_w8(LeanBin, Dir, Pre);
+        20 -> xal_st_prep_t9a_types(LeanBin, Dir, Pre);
+        21 -> xal_st_prep_t9b_types(LeanBin, Dir, Pre);
+        22 -> xal_st_prep_t9c_traits(LeanBin, Dir, Pre);
+        24 -> xal_st_prep_dep_if_req(LeanBin, Dir, Pre);
+        25 -> xal_st_prep_scanner_live_bypasses(LeanBin, Dir, Pre);
+        26 -> xal_st_prep_t11_intnum(LeanBin, Dir, Pre);
+        27 -> xal_st_prep_t12(LeanBin, Dir, Pre);
+        29 -> xal_st_prep_bytes(LeanBin, Dir, Pre);
+        30 -> xal_st_prep_t14(LeanBin, Dir, Pre);
+        31 -> xal_st_prep_t15(LeanBin, Dir, Pre);
+        32 -> xal_st_prep_t18(LeanBin, Dir, Pre);
+        33 -> xal_st_prep_t18a(LeanBin, Dir, Pre);
+        34 -> xal_st_prep_t18b(LeanBin, Dir, Pre);
+        35 -> xal_st_prep_t21(LeanBin, Dir, Pre);
+        36 -> xal_st_prep_t21c(LeanBin, Dir, Pre);
+        37 -> xal_st_prep_t21a(LeanBin, Dir, Pre);
+        _ -> error(("unknown extraction suite " ++ al_str(Id)))
+    end.
+
+%% Reply using the monitored kernel pool's protocol so a failed extractor cannot hang the coordinator.
+% local
+% !caps: (!actors !fs !try)
+xal_st_prep_worker(Parent, LeanBin, TmpDir) ->
+    Job = receive AlMsg_1 -> AlMsg_1 end,
+    case (Job =:= nil orelse Job =:= []) of
         true -> nil;
         false ->
-            K1 = xal_st_purity_reject(),
-            K2 = xal_st_finish_live(LeanBin, TmpDir, xal_st_prep_live(LeanBin, TmpDir, UsePre), nil, UsePre),
-            K3 = xal_st_finish_typed(LeanBin, TmpDir, xal_st_prep_typed(LeanBin, TmpDir, UsePre), nil, UsePre),
-            K4 = xal_st_finish_contracts(
+            R = al_try(fun() -> xal_st_prepare_one(Job, LeanBin, TmpDir) end),
+            Result = case (al_at(R, 0) =:= ok) of
+                true -> al_at(R, 1);
+                false -> [-1, "", al_str(al_at(R, 1))]
+            end,
+            (Parent ! [self(), al_car(Job), Result]),
+            xal_st_prep_worker(Parent, LeanBin, TmpDir)
+    end.
+
+%% Start a bounded extraction pool using the shared crash-aware coordinator.
+% local
+% !caps: (!actors !fs !try)
+% -spec xal_st_spawn_prep(any(), any(), any(), integer(), any()) -> any().
+xal_st_spawn_prep(Parent, LeanBin, TmpDir, N, Acc) ->
+    case (N =< 0) of
+        true -> Acc;
+        false ->
+            Pid = spawn(fun() -> xal_st_prep_worker(Parent, LeanBin, TmpDir) end),
+            erlang:monitor(process, Pid),
+            xal_st_spawn_prep(Parent, LeanBin, TmpDir, al_wrap((N - 1)), al_cons(Pid, Acc))
+    end.
+
+%% Share the same fixture registry with the no-Lean path, without starting unnecessary workers.
+% local
+% !caps: (!fs !try)
+xal_st_prepare_serial(Jobs, LeanBin, TmpDir, Acc) ->
+    case (Jobs =:= nil orelse Jobs =:= []) of
+        true -> Acc;
+        false ->
+            xal_st_prepare_serial(
+                al_cdr(Jobs),
                 LeanBin,
                 TmpDir,
-                xal_st_prep_contracts(LeanBin, TmpDir, UsePre),
-                nil,
-                UsePre
-            ),
-            K5 = xal_st_finish_adt(LeanBin, TmpDir, xal_st_prep_adt(LeanBin, TmpDir, UsePre), nil, UsePre),
-            K6 = xal_st_finish_decreases(
-                LeanBin,
-                TmpDir,
-                xal_st_prep_decreases(LeanBin, TmpDir, UsePre),
-                nil,
-                UsePre
-            ),
-            K7 = xal_st_finish_hardening(
-                LeanBin,
-                TmpDir,
-                xal_st_prep_hardening(LeanBin, TmpDir, UsePre),
-                nil,
-                UsePre
-            ),
-            K8 = xal_st_finish_sprint234(
-                LeanBin,
-                TmpDir,
-                xal_st_prep_sprint234(LeanBin, TmpDir, UsePre),
-                nil,
-                UsePre
-            ),
-            K9 = xal_st_finish_model_fidelity(
-                LeanBin,
-                TmpDir,
-                xal_st_prep_model_fidelity(LeanBin, TmpDir, UsePre),
-                nil,
-                UsePre
-            ),
-            K10 = xal_st_reader_parity(),
-            K11 = xal_st_bare_ctor_reject(),
-            K12 = xal_st_finish_soundness2(
-                LeanBin,
-                TmpDir,
-                xal_st_prep_soundness2(LeanBin, TmpDir, UsePre),
-                nil,
-                UsePre
-            ),
-            K13 = xal_st_finish_thread(LeanBin, TmpDir, xal_st_prep_thread(LeanBin, TmpDir, UsePre), nil, UsePre),
-            K14 = xal_st_r5_soundness(),
-            K15 = xal_st_finish_wave2(LeanBin, TmpDir, xal_st_prep_wave2(LeanBin, TmpDir, UsePre), nil, UsePre),
-            K16 = xal_st_finish_types_audit(
-                LeanBin,
-                TmpDir,
-                xal_st_prep_types_audit(LeanBin, TmpDir, UsePre),
-                nil,
-                UsePre
-            ),
-            K17 = xal_st_finish_t7_types(LeanBin, TmpDir, xal_st_prep_t7_types(LeanBin, TmpDir, UsePre), nil, UsePre),
-            K18 = xal_st_finish_r6(LeanBin, TmpDir, xal_st_prep_r6(LeanBin, TmpDir, UsePre), nil, UsePre),
-            K19 = xal_st_finish_w8(LeanBin, TmpDir, xal_st_prep_w8(LeanBin, TmpDir, UsePre), nil, UsePre),
-            K20 = xal_st_finish_t9a_types(
-                LeanBin,
-                TmpDir,
-                xal_st_prep_t9a_types(LeanBin, TmpDir, UsePre),
-                nil,
-                UsePre
-            ),
-            K21 = xal_st_finish_t9b_types(
-                LeanBin,
-                TmpDir,
-                xal_st_prep_t9b_types(LeanBin, TmpDir, UsePre),
-                nil,
-                UsePre
-            ),
-            K22 = xal_st_finish_t9c_traits(
-                LeanBin,
-                TmpDir,
-                xal_st_prep_t9c_traits(LeanBin, TmpDir, UsePre),
-                nil,
-                UsePre
-            ),
-            K23 = xal_st_kernel_trust_reject(),
-            K24 = xal_st_finish_dep_if_req(
-                LeanBin,
-                TmpDir,
-                xal_st_prep_dep_if_req(LeanBin, TmpDir, UsePre),
-                nil,
-                UsePre
-            ),
-            K25 = xal_st_finish_scanner_live_bypasses(
-                LeanBin,
-                TmpDir,
-                xal_st_prep_scanner_live_bypasses(LeanBin, TmpDir, UsePre),
-                nil,
-                UsePre
-            ),
-            K26 = xal_st_finish_t11_intnum(
-                LeanBin,
-                TmpDir,
-                xal_st_prep_t11_intnum(LeanBin, TmpDir, UsePre),
-                nil,
-                UsePre
-            ),
-            K27 = xal_st_finish_t12(LeanBin, TmpDir, xal_st_prep_t12(LeanBin, TmpDir, UsePre), nil, UsePre),
-            K28 = xal_st_native_prim_reject(),
-            K29 = xal_st_finish_bytes(LeanBin, TmpDir, xal_st_prep_bytes(LeanBin, TmpDir, UsePre), nil, UsePre),
-            K30 = xal_st_finish_t14(LeanBin, TmpDir, xal_st_prep_t14(LeanBin, TmpDir, UsePre), nil, UsePre),
-            K31 = xal_st_finish_t15(LeanBin, TmpDir, xal_st_prep_t15(LeanBin, TmpDir, UsePre), nil, UsePre),
-            K32 = xal_st_finish_t18(LeanBin, TmpDir, xal_st_prep_t18(LeanBin, TmpDir, UsePre), nil, UsePre),
-            K33 = xal_st_finish_t18a(LeanBin, TmpDir, xal_st_prep_t18a(LeanBin, TmpDir, UsePre), nil, UsePre),
-            K34 = xal_st_finish_t18b(LeanBin, TmpDir, xal_st_prep_t18b(LeanBin, TmpDir, UsePre), nil, UsePre),
-            K35 = xal_st_finish_t21(LeanBin, TmpDir, xal_st_prep_t21(LeanBin, TmpDir, UsePre), nil, UsePre),
-            K36 = xal_st_finish_t21c(LeanBin, TmpDir, xal_st_prep_t21c(LeanBin, TmpDir, UsePre), nil, UsePre),
-            K37 = xal_st_finish_t21a(LeanBin, TmpDir, xal_st_prep_t21a(LeanBin, TmpDir, UsePre), nil, UsePre),
-            case al_truthy(xal_st_callgraph_cycles()) of
-                true ->
-                    case al_truthy(K1) of
-                        true ->
-                            case al_truthy(K2) of
-                                true ->
-                                    case al_truthy(K3) of
-                                        true ->
-                                            case al_truthy(K4) of
-                                                true ->
-                                                    case al_truthy(K5) of
-                                                        true ->
-                                                            case al_truthy(K6) of
-                                                                true ->
-                                                                    case al_truthy(K7) of
-                                                                        true ->
-                                                                            case al_truthy(K8) of
-                                                                                true ->
-                                                                                    case al_truthy(K9) of
-                                                                                        true ->
-                                                                                            case al_truthy(K10) of
-                                                                                                true ->
-                                                                                                    case al_truthy(K11) of
-                                                                                                        true ->
-                                                                                                            case al_truthy(K12) of
-                                                                                                                true ->
-                                                                                                                    case al_truthy(K13) of
-                                                                                                                        true ->
-                                                                                                                            case al_truthy(K14) of
-                                                                                                                                true ->
-                                                                                                                                    case al_truthy(K15) of
-                                                                                                                                        true ->
-                                                                                                                                            case al_truthy(K16) of
-                                                                                                                                                true ->
-                                                                                                                                                    case al_truthy(K17) of
-                                                                                                                                                        true ->
-                                                                                                                                                            case al_truthy(K18) of
-                                                                                                                                                                true ->
-                                                                                                                                                                    case al_truthy(K19) of
-                                                                                                                                                                        true ->
-                                                                                                                                                                            case al_truthy(K20) of
-                                                                                                                                                                                true ->
-                                                                                                                                                                                    case al_truthy(K21) of
-                                                                                                                                                                                        true ->
-                                                                                                                                                                                            case al_truthy(K22) of
-                                                                                                                                                                                                true ->
-                                                                                                                                                                                                    case al_truthy(K23) of
-                                                                                                                                                                                                        true ->
-                                                                                                                                                                                                            case al_truthy(K24) of
-                                                                                                                                                                                                                true ->
-                                                                                                                                                                                                                    case al_truthy(K25) of
-                                                                                                                                                                                                                        true ->
-                                                                                                                                                                                                                            case al_truthy(K26) of
-                                                                                                                                                                                                                                true ->
-                                                                                                                                                                                                                                    case al_truthy(K27) of
-                                                                                                                                                                                                                                        true ->
-                                                                                                                                                                                                                                            case al_truthy(K28) of
-                                                                                                                                                                                                                                                true ->
-                                                                                                                                                                                                                                                    case al_truthy(K29) of
-                                                                                                                                                                                                                                                        true ->
-                                                                                                                                                                                                                                                            case al_truthy(K30) of
-                                                                                                                                                                                                                                                                true ->
-                                                                                                                                                                                                                                                                    case al_truthy(K31) of
-                                                                                                                                                                                                                                                                        true ->
-                                                                                                                                                                                                                                                                            case al_truthy(K32) of
-                                                                                                                                                                                                                                                                                true ->
-                                                                                                                                                                                                                                                                                    case al_truthy(K33) of
-                                                                                                                                                                                                                                                                                        true ->
-                                                                                                                                                                                                                                                                                            case al_truthy(K34) of
-                                                                                                                                                                                                                                                                                                true ->
-                                                                                                                                                                                                                                                                                                    case al_truthy(K35) of
-                                                                                                                                                                                                                                                                                                        true ->
-                                                                                                                                                                                                                                                                                                            case al_truthy(K36) of true -> K37; false -> nil end;
-                                                                                                                                                                                                                                                                                                        false -> nil
-                                                                                                                                                                                                                                                                                                    end;
-                                                                                                                                                                                                                                                                                                false -> nil
-                                                                                                                                                                                                                                                                                            end;
-                                                                                                                                                                                                                                                                                        false -> nil
-                                                                                                                                                                                                                                                                                    end;
-                                                                                                                                                                                                                                                                                false -> nil
-                                                                                                                                                                                                                                                                            end;
-                                                                                                                                                                                                                                                                        false -> nil
-                                                                                                                                                                                                                                                                    end;
-                                                                                                                                                                                                                                                                false -> nil
-                                                                                                                                                                                                                                                            end;
-                                                                                                                                                                                                                                                        false -> nil
-                                                                                                                                                                                                                                                    end;
-                                                                                                                                                                                                                                                false -> nil
-                                                                                                                                                                                                                                            end;
-                                                                                                                                                                                                                                        false -> nil
-                                                                                                                                                                                                                                    end;
-                                                                                                                                                                                                                                false -> nil
-                                                                                                                                                                                                                            end;
-                                                                                                                                                                                                                        false -> nil
-                                                                                                                                                                                                                    end;
-                                                                                                                                                                                                                false -> nil
-                                                                                                                                                                                                            end;
-                                                                                                                                                                                                        false -> nil
-                                                                                                                                                                                                    end;
-                                                                                                                                                                                                false -> nil
-                                                                                                                                                                                            end;
-                                                                                                                                                                                        false -> nil
-                                                                                                                                                                                    end;
-                                                                                                                                                                                false -> nil
-                                                                                                                                                                            end;
-                                                                                                                                                                        false -> nil
-                                                                                                                                                                    end;
-                                                                                                                                                                false -> nil
-                                                                                                                                                            end;
-                                                                                                                                                        false -> nil
-                                                                                                                                                    end;
-                                                                                                                                                false -> nil
-                                                                                                                                            end;
-                                                                                                                                        false -> nil
-                                                                                                                                    end;
-                                                                                                                                false -> nil
-                                                                                                                            end;
-                                                                                                                        false -> nil
-                                                                                                                    end;
-                                                                                                                false -> nil
-                                                                                                            end;
-                                                                                                        false -> nil
-                                                                                                    end;
-                                                                                                false -> nil
-                                                                                            end;
-                                                                                        false -> nil
-                                                                                    end;
-                                                                                false -> nil
-                                                                            end;
-                                                                        false -> nil
-                                                                    end;
-                                                                false -> nil
-                                                            end;
-                                                        false -> nil
-                                                    end;
-                                                false -> nil
-                                            end;
-                                        false -> nil
-                                    end;
-                                false -> nil
-                            end;
-                        false -> nil
-                    end;
-                false -> nil
+                al_put(Acc, al_car(al_car(Jobs)), xal_st_prepare_one(al_car(Jobs), LeanBin, TmpDir))
+            )
+    end.
+
+%% Recover results in the registered order, rejecting missing/crashed workers before reading their outputs.
+% local
+xal_st_ordered_preps(Jobs, Results, Acc) ->
+    case (Jobs =:= nil orelse Jobs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Id = al_car(al_car(Jobs)),
+            R = maps:get(Id, Results, nil),
+            case (is_tuple(R) andalso element(1, R) =:= al_vec) of
+                true -> xal_st_ordered_preps(al_cdr(Jobs), Results, al_cons(R, Acc));
+                false -> error(("extraction suite " ++ al_str(Id) ++ ": " ++ al_str(R)))
             end
     end.
 
-%% Put the slowest positive suites first, leaving the remaining proof and negative batches in their original order.
+%% Count explicit suite skips rather than inferring them from the presence of a Lean binary.
+% local
+% -spec xal_st_count_skips(any(), integer()) -> integer().
+xal_st_count_skips(Preps, N) ->
+    case (Preps =:= nil orelse Preps =:= []) of
+        true -> N;
+        false ->
+            xal_st_count_skips(
+                al_cdr(Preps),
+                case (al_at(al_car(Preps), 0) =:= skip) of
+                    true -> al_wrap((N + 1));
+                    false -> N
+                end
+            )
+    end.
+
+%% Start slow kernel batches first, maintaining registration order within each priority.
 % local
 % -spec xal_st_prioritize_jobs(list(list(string())), list(list(string())), list(list(string()))) -> list(list(string())).
 xal_st_prioritize_jobs(Jobs, Heavy, Rest) ->
@@ -2728,7 +2613,9 @@ xal_st_prioritize_jobs(Jobs, Heavy, Rest) ->
         false ->
             Job = al_car(Jobs),
             Key = al_car(Job),
-            case ((Key =:= "fid_pos") orelse
+            case ((Key =:= "T18Neg0") orelse
+                (Key =:= "T18Neg10") orelse
+                (Key =:= "fid_pos") orelse
                 (Key =:= "types_audit") orelse
                 (Key =:= "w8_audit") orelse
                 (Key =:= "t9b_parity")) of
@@ -2737,83 +2624,73 @@ xal_st_prioritize_jobs(Jobs, Heavy, Rest) ->
             end
     end.
 
-%% Precompile the shared prelude, then verify independent prepared files with a bounded pool and report in suite order.
+%% Extract fixtures with a bounded monitored pool; run offline preparation serially for consistent skip accounting.
+% local
+% !caps: (!fs !actors !try)
+% -spec xal_st_prepare_all(any(), any(), any(), integer()) -> any().
+xal_st_prepare_all(Specs, LeanBin, TmpDir, Njobs) ->
+    case (Njobs =< 1) of
+        true -> xal_st_prepare_serial(Specs, LeanBin, TmpDir, #{});
+        false ->
+            Nw = xal_min2(8, xal_min2(Njobs, xal_proper_list_len(Specs))),
+            Pids = xal_st_spawn_prep(self(), LeanBin, TmpDir, Nw, nil),
+            Live = xal_st_init_live(Pids, #{}),
+            {values, Rem, Pend, Active} = xal_st_dispatch_init(Pids, Specs, 0, #{}),
+            xal_st_pool_loop(Rem, Pend, Nw, #{}, Active, Live)
+    end.
+
+%% Build the prelude, extract and check suites independently, then report in stable suite order.
 % !caps: (!io !fs !exec !actors !try)
-xal_run_self_test_parallel(LeanBin, TmpDir, Njobs, Threads) ->
-    PreOk = xal_st_build_prelude(LeanBin, TmpDir, Njobs, Threads),
+% -spec xal_run_self_test_suites(any(), any(), integer(), integer()) -> any().
+xal_run_self_test_suites(LeanBin, TmpDir, Njobs, Threads) ->
+    PreOk = case (LeanBin =:= nil orelse LeanBin =:= []) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xal_st_build_prelude(LeanBin, TmpDir, Njobs, Threads)
+    end,
     case (not al_truthy(PreOk)) of
-        true -> nil;
+        true -> al_cons(nil, 0);
         false ->
             K1 = xal_st_purity_reject(),
-            P2 = xal_st_prep_live(LeanBin, TmpDir, true),
-            P3 = xal_st_prep_typed(LeanBin, TmpDir, true),
-            P4 = xal_st_prep_contracts(LeanBin, TmpDir, true),
-            P5 = xal_st_prep_adt(LeanBin, TmpDir, true),
-            P6 = xal_st_prep_decreases(LeanBin, TmpDir, true),
-            P7 = xal_st_prep_hardening(LeanBin, TmpDir, true),
-            P8 = xal_st_prep_sprint234(LeanBin, TmpDir, true),
-            P9 = xal_st_prep_model_fidelity(LeanBin, TmpDir, true),
-            P12 = xal_st_prep_soundness2(LeanBin, TmpDir, true),
-            P13 = xal_st_prep_thread(LeanBin, TmpDir, true),
-            P15 = xal_st_prep_wave2(LeanBin, TmpDir, true),
-            P16 = xal_st_prep_types_audit(LeanBin, TmpDir, true),
-            P17 = xal_st_prep_t7_types(LeanBin, TmpDir, true),
-            P18 = xal_st_prep_r6(LeanBin, TmpDir, true),
-            P19 = xal_st_prep_w8(LeanBin, TmpDir, true),
-            P20 = xal_st_prep_t9a_types(LeanBin, TmpDir, true),
-            P21 = xal_st_prep_t9b_types(LeanBin, TmpDir, true),
-            P22 = xal_st_prep_t9c_traits(LeanBin, TmpDir, true),
-            P24 = xal_st_prep_dep_if_req(LeanBin, TmpDir, true),
-            P25 = xal_st_prep_scanner_live_bypasses(LeanBin, TmpDir, true),
-            P26 = xal_st_prep_t11_intnum(LeanBin, TmpDir, true),
-            P27 = xal_st_prep_t12(LeanBin, TmpDir, true),
-            P29 = xal_st_prep_bytes(LeanBin, TmpDir, true),
-            P30 = xal_st_prep_t14(LeanBin, TmpDir, true),
-            P31 = xal_st_prep_t15(LeanBin, TmpDir, true),
-            P32 = xal_st_prep_t18(LeanBin, TmpDir, true),
-            P33 = xal_st_prep_t18a(LeanBin, TmpDir, true),
-            P34 = xal_st_prep_t18b(LeanBin, TmpDir, true),
-            P35 = xal_st_prep_t21(LeanBin, TmpDir, true),
-            P36 = xal_st_prep_t21c(LeanBin, TmpDir, true),
-            P37 = xal_st_prep_t21a(LeanBin, TmpDir, true),
-            Jobs = xal_st_collect_jobs(
-                [
-                    P9,
-                    P8,
-                    P3,
-                    P12,
-                    P16,
-                    P19,
-                    P20,
-                    P21,
-                    P22,
-                    P26,
-                    P27,
-                    P30,
-                    P31,
-                    P32,
-                    P33,
-                    P34,
-                    P35,
-                    P36,
-                    P37,
-                    P15,
-                    P4,
-                    P7,
-                    P17,
-                    P6,
-                    P2,
-                    P5,
-                    P13,
-                    P18,
-                    P24,
-                    P25,
-                    P29
-                ],
-                nil
-            ),
-            AllJobs = xal_st_prioritize_jobs(Jobs, nil, nil),
-            ResMap = xal_st_run_lean_pool(LeanBin, TmpDir, AllJobs, Njobs, Threads, true),
+            Specs = xal_st_preparers(),
+            Preps = xal_st_prepare_all(Specs, LeanBin, TmpDir, Njobs),
+            Ordered = xal_st_ordered_preps(Specs, Preps, nil),
+            Jobs = xal_st_prioritize_jobs(xal_st_collect_jobs(Ordered, nil), nil, nil),
+            ResMap = case (Njobs =< 1) of
+                true -> nil;
+                false -> xal_st_run_lean_pool(LeanBin, TmpDir, Jobs, Njobs, Threads, true)
+            end,
+            P2 = maps:get(2, Preps, nil),
+            P3 = maps:get(3, Preps, nil),
+            P4 = maps:get(4, Preps, nil),
+            P5 = maps:get(5, Preps, nil),
+            P6 = maps:get(6, Preps, nil),
+            P7 = maps:get(7, Preps, nil),
+            P8 = maps:get(8, Preps, nil),
+            P9 = maps:get(9, Preps, nil),
+            P12 = maps:get(12, Preps, nil),
+            P13 = maps:get(13, Preps, nil),
+            P15 = maps:get(15, Preps, nil),
+            P16 = maps:get(16, Preps, nil),
+            P17 = maps:get(17, Preps, nil),
+            P18 = maps:get(18, Preps, nil),
+            P19 = maps:get(19, Preps, nil),
+            P20 = maps:get(20, Preps, nil),
+            P21 = maps:get(21, Preps, nil),
+            P22 = maps:get(22, Preps, nil),
+            P24 = maps:get(24, Preps, nil),
+            P25 = maps:get(25, Preps, nil),
+            P26 = maps:get(26, Preps, nil),
+            P27 = maps:get(27, Preps, nil),
+            P29 = maps:get(29, Preps, nil),
+            P30 = maps:get(30, Preps, nil),
+            P31 = maps:get(31, Preps, nil),
+            P32 = maps:get(32, Preps, nil),
+            P33 = maps:get(33, Preps, nil),
+            P34 = maps:get(34, Preps, nil),
+            P35 = maps:get(35, Preps, nil),
+            P36 = maps:get(36, Preps, nil),
+            P37 = maps:get(37, Preps, nil),
             K2 = xal_st_finish_live(LeanBin, TmpDir, P2, ResMap, true),
             K3 = xal_st_finish_typed(LeanBin, TmpDir, P3, ResMap, true),
             K4 = xal_st_finish_contracts(LeanBin, TmpDir, P4, ResMap, true),
@@ -2850,151 +2727,151 @@ xal_run_self_test_parallel(LeanBin, TmpDir, Njobs, Threads) ->
             K35 = xal_st_finish_t21(LeanBin, TmpDir, P35, ResMap, true),
             K36 = xal_st_finish_t21c(LeanBin, TmpDir, P36, ResMap, true),
             K37 = xal_st_finish_t21a(LeanBin, TmpDir, P37, ResMap, true),
-            case al_truthy(xal_st_callgraph_cycles()) of
-                true ->
-                    case al_truthy(K1) of
-                        true ->
-                            case al_truthy(K2) of
-                                true ->
-                                    case al_truthy(K3) of
-                                        true ->
-                                            case al_truthy(K4) of
-                                                true ->
-                                                    case al_truthy(K5) of
-                                                        true ->
-                                                            case al_truthy(K6) of
-                                                                true ->
-                                                                    case al_truthy(K7) of
-                                                                        true ->
-                                                                            case al_truthy(K8) of
-                                                                                true ->
-                                                                                    case al_truthy(K9) of
-                                                                                        true ->
-                                                                                            case al_truthy(K10) of
-                                                                                                true ->
-                                                                                                    case al_truthy(K11) of
-                                                                                                        true ->
-                                                                                                            case al_truthy(K12) of
-                                                                                                                true ->
-                                                                                                                    case al_truthy(K13) of
-                                                                                                                        true ->
-                                                                                                                            case al_truthy(K14) of
-                                                                                                                                true ->
-                                                                                                                                    case al_truthy(K15) of
-                                                                                                                                        true ->
-                                                                                                                                            case al_truthy(K16) of
-                                                                                                                                                true ->
-                                                                                                                                                    case al_truthy(K17) of
-                                                                                                                                                        true ->
-                                                                                                                                                            case al_truthy(K18) of
-                                                                                                                                                                true ->
-                                                                                                                                                                    case al_truthy(K19) of
-                                                                                                                                                                        true ->
-                                                                                                                                                                            case al_truthy(K20) of
-                                                                                                                                                                                true ->
-                                                                                                                                                                                    case al_truthy(K21) of
-                                                                                                                                                                                        true ->
-                                                                                                                                                                                            case al_truthy(K22) of
-                                                                                                                                                                                                true ->
-                                                                                                                                                                                                    case al_truthy(K23) of
-                                                                                                                                                                                                        true ->
-                                                                                                                                                                                                            case al_truthy(K24) of
-                                                                                                                                                                                                                true ->
-                                                                                                                                                                                                                    case al_truthy(K25) of
-                                                                                                                                                                                                                        true ->
-                                                                                                                                                                                                                            case al_truthy(K26) of
-                                                                                                                                                                                                                                true ->
-                                                                                                                                                                                                                                    case al_truthy(K27) of
-                                                                                                                                                                                                                                        true ->
-                                                                                                                                                                                                                                            case al_truthy(K28) of
-                                                                                                                                                                                                                                                true ->
-                                                                                                                                                                                                                                                    case al_truthy(K29) of
-                                                                                                                                                                                                                                                        true ->
-                                                                                                                                                                                                                                                            case al_truthy(K30) of
-                                                                                                                                                                                                                                                                true ->
-                                                                                                                                                                                                                                                                    case al_truthy(K31) of
-                                                                                                                                                                                                                                                                        true ->
-                                                                                                                                                                                                                                                                            case al_truthy(K32) of
-                                                                                                                                                                                                                                                                                true ->
-                                                                                                                                                                                                                                                                                    case al_truthy(K33) of
-                                                                                                                                                                                                                                                                                        true ->
-                                                                                                                                                                                                                                                                                            case al_truthy(K34) of
-                                                                                                                                                                                                                                                                                                true ->
-                                                                                                                                                                                                                                                                                                    case al_truthy(K35) of
-                                                                                                                                                                                                                                                                                                        true ->
-                                                                                                                                                                                                                                                                                                            case al_truthy(K36) of true -> K37; false -> nil end;
-                                                                                                                                                                                                                                                                                                        false -> nil
-                                                                                                                                                                                                                                                                                                    end;
-                                                                                                                                                                                                                                                                                                false -> nil
-                                                                                                                                                                                                                                                                                            end;
-                                                                                                                                                                                                                                                                                        false -> nil
-                                                                                                                                                                                                                                                                                    end;
-                                                                                                                                                                                                                                                                                false -> nil
-                                                                                                                                                                                                                                                                            end;
-                                                                                                                                                                                                                                                                        false -> nil
-                                                                                                                                                                                                                                                                    end;
-                                                                                                                                                                                                                                                                false -> nil
-                                                                                                                                                                                                                                                            end;
-                                                                                                                                                                                                                                                        false -> nil
-                                                                                                                                                                                                                                                    end;
-                                                                                                                                                                                                                                                false -> nil
-                                                                                                                                                                                                                                            end;
-                                                                                                                                                                                                                                        false -> nil
-                                                                                                                                                                                                                                    end;
-                                                                                                                                                                                                                                false -> nil
-                                                                                                                                                                                                                            end;
-                                                                                                                                                                                                                        false -> nil
-                                                                                                                                                                                                                    end;
-                                                                                                                                                                                                                false -> nil
-                                                                                                                                                                                                            end;
-                                                                                                                                                                                                        false -> nil
-                                                                                                                                                                                                    end;
-                                                                                                                                                                                                false -> nil
-                                                                                                                                                                                            end;
-                                                                                                                                                                                        false -> nil
-                                                                                                                                                                                    end;
-                                                                                                                                                                                false -> nil
-                                                                                                                                                                            end;
-                                                                                                                                                                        false -> nil
-                                                                                                                                                                    end;
-                                                                                                                                                                false -> nil
-                                                                                                                                                            end;
-                                                                                                                                                        false -> nil
-                                                                                                                                                    end;
-                                                                                                                                                false -> nil
-                                                                                                                                            end;
-                                                                                                                                        false -> nil
-                                                                                                                                    end;
-                                                                                                                                false -> nil
-                                                                                                                            end;
-                                                                                                                        false -> nil
-                                                                                                                    end;
-                                                                                                                false -> nil
-                                                                                                            end;
-                                                                                                        false -> nil
-                                                                                                    end;
-                                                                                                false -> nil
-                                                                                            end;
-                                                                                        false -> nil
-                                                                                    end;
-                                                                                false -> nil
-                                                                            end;
-                                                                        false -> nil
-                                                                    end;
-                                                                false -> nil
-                                                            end;
-                                                        false -> nil
-                                                    end;
-                                                false -> nil
-                                            end;
-                                        false -> nil
-                                    end;
-                                false -> nil
-                            end;
-                        false -> nil
-                    end;
-                false -> nil
-            end
+            al_cons(case al_truthy(xal_st_callgraph_cycles()) of
+    true ->
+        case al_truthy(K1) of
+            true ->
+                case al_truthy(K2) of
+                    true ->
+                        case al_truthy(K3) of
+                            true ->
+                                case al_truthy(K4) of
+                                    true ->
+                                        case al_truthy(K5) of
+                                            true ->
+                                                case al_truthy(K6) of
+                                                    true ->
+                                                        case al_truthy(K7) of
+                                                            true ->
+                                                                case al_truthy(K8) of
+                                                                    true ->
+                                                                        case al_truthy(K9) of
+                                                                            true ->
+                                                                                case al_truthy(K10) of
+                                                                                    true ->
+                                                                                        case al_truthy(K11) of
+                                                                                            true ->
+                                                                                                case al_truthy(K12) of
+                                                                                                    true ->
+                                                                                                        case al_truthy(K13) of
+                                                                                                            true ->
+                                                                                                                case al_truthy(K14) of
+                                                                                                                    true ->
+                                                                                                                        case al_truthy(K15) of
+                                                                                                                            true ->
+                                                                                                                                case al_truthy(K16) of
+                                                                                                                                    true ->
+                                                                                                                                        case al_truthy(K17) of
+                                                                                                                                            true ->
+                                                                                                                                                case al_truthy(K18) of
+                                                                                                                                                    true ->
+                                                                                                                                                        case al_truthy(K19) of
+                                                                                                                                                            true ->
+                                                                                                                                                                case al_truthy(K20) of
+                                                                                                                                                                    true ->
+                                                                                                                                                                        case al_truthy(K21) of
+                                                                                                                                                                            true ->
+                                                                                                                                                                                case al_truthy(K22) of
+                                                                                                                                                                                    true ->
+                                                                                                                                                                                        case al_truthy(K23) of
+                                                                                                                                                                                            true ->
+                                                                                                                                                                                                case al_truthy(K24) of
+                                                                                                                                                                                                    true ->
+                                                                                                                                                                                                        case al_truthy(K25) of
+                                                                                                                                                                                                            true ->
+                                                                                                                                                                                                                case al_truthy(K26) of
+                                                                                                                                                                                                                    true ->
+                                                                                                                                                                                                                        case al_truthy(K27) of
+                                                                                                                                                                                                                            true ->
+                                                                                                                                                                                                                                case al_truthy(K28) of
+                                                                                                                                                                                                                                    true ->
+                                                                                                                                                                                                                                        case al_truthy(K29) of
+                                                                                                                                                                                                                                            true ->
+                                                                                                                                                                                                                                                case al_truthy(K30) of
+                                                                                                                                                                                                                                                    true ->
+                                                                                                                                                                                                                                                        case al_truthy(K31) of
+                                                                                                                                                                                                                                                            true ->
+                                                                                                                                                                                                                                                                case al_truthy(K32) of
+                                                                                                                                                                                                                                                                    true ->
+                                                                                                                                                                                                                                                                        case al_truthy(K33) of
+                                                                                                                                                                                                                                                                            true ->
+                                                                                                                                                                                                                                                                                case al_truthy(K34) of
+                                                                                                                                                                                                                                                                                    true ->
+                                                                                                                                                                                                                                                                                        case al_truthy(K35) of
+                                                                                                                                                                                                                                                                                            true ->
+                                                                                                                                                                                                                                                                                                case al_truthy(K36) of true -> K37; false -> nil end;
+                                                                                                                                                                                                                                                                                            false -> nil
+                                                                                                                                                                                                                                                                                        end;
+                                                                                                                                                                                                                                                                                    false -> nil
+                                                                                                                                                                                                                                                                                end;
+                                                                                                                                                                                                                                                                            false -> nil
+                                                                                                                                                                                                                                                                        end;
+                                                                                                                                                                                                                                                                    false -> nil
+                                                                                                                                                                                                                                                                end;
+                                                                                                                                                                                                                                                            false -> nil
+                                                                                                                                                                                                                                                        end;
+                                                                                                                                                                                                                                                    false -> nil
+                                                                                                                                                                                                                                                end;
+                                                                                                                                                                                                                                            false -> nil
+                                                                                                                                                                                                                                        end;
+                                                                                                                                                                                                                                    false -> nil
+                                                                                                                                                                                                                                end;
+                                                                                                                                                                                                                            false -> nil
+                                                                                                                                                                                                                        end;
+                                                                                                                                                                                                                    false -> nil
+                                                                                                                                                                                                                end;
+                                                                                                                                                                                                            false -> nil
+                                                                                                                                                                                                        end;
+                                                                                                                                                                                                    false -> nil
+                                                                                                                                                                                                end;
+                                                                                                                                                                                            false -> nil
+                                                                                                                                                                                        end;
+                                                                                                                                                                                    false -> nil
+                                                                                                                                                                                end;
+                                                                                                                                                                            false -> nil
+                                                                                                                                                                        end;
+                                                                                                                                                                    false -> nil
+                                                                                                                                                                end;
+                                                                                                                                                            false -> nil
+                                                                                                                                                        end;
+                                                                                                                                                    false -> nil
+                                                                                                                                                end;
+                                                                                                                                            false -> nil
+                                                                                                                                        end;
+                                                                                                                                    false -> nil
+                                                                                                                                end;
+                                                                                                                            false -> nil
+                                                                                                                        end;
+                                                                                                                    false -> nil
+                                                                                                                end;
+                                                                                                            false -> nil
+                                                                                                        end;
+                                                                                                    false -> nil
+                                                                                                end;
+                                                                                            false -> nil
+                                                                                        end;
+                                                                                    false -> nil
+                                                                                end;
+                                                                            false -> nil
+                                                                        end;
+                                                                    false -> nil
+                                                                end;
+                                                            false -> nil
+                                                        end;
+                                                    false -> nil
+                                                end;
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end;
+                    false -> nil
+                end;
+            false -> nil
+        end;
+    false -> nil
+end, xal_st_count_skips(Ordered, 0))
     end.
 
 %% Alien semantics helpers
@@ -3052,6 +2929,11 @@ al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_try(Thunk) ->
+    try {al_vec, [ok, Thunk()]}
+    catch _:Reason -> {al_vec, [err, Reason]}
+    end.
 
 al_null(nil) -> true;
 al_null([]) -> true;

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 27 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 25 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -316,44 +316,6 @@ func xaAcrDioRelocTargets() any {
 	}
 }
 
-// Emit forward normalized x86-64 ASM IR for raw Linux epoll and eventfd2 syscalls.
-// Linux x86-64 numbers: epoll_create1=291, epoll_ctl=233, epoll_wait=232, eventfd2=290.
-func xaAcrDioAsmIr() any {
-	return reverse(
-		xaAsm(
-			nil,
-			label("rt_acr_sys_epoll_create1"),
-			movRi(0, 291),
-			syscall(),
-			ret(),
-			label("rt_acr_sys_epoll_ctl"),
-			movRr(10, 1),
-			movRi(0, 233),
-			syscall(),
-			ret(),
-			label("rt_acr_sys_epoll_wait"),
-			movRr(10, 1),
-			movRi(0, 232),
-			syscall(),
-			ret(),
-			label("rt_acr_sys_eventfd2"),
-			movRi(0, 290),
-			syscall(),
-			ret(),
-		),
-	)
-}
-
-// Declare handwritten ASM root signatures checked by xa-acr-c-check-asm-calls.
-func xaAcrDioAsmRoots() any {
-	return []any{
-		[]any{"rt_acr_sys_epoll_create1", []any{"i64"}, []any{"i64"}},
-		[]any{"rt_acr_sys_epoll_ctl", []any{"i64", "i64", "i64", "i64"}, []any{"i64"}},
-		[]any{"rt_acr_sys_epoll_wait", []any{"i64", "i64", "i64", "i64"}, []any{"i64"}},
-		[]any{"rt_acr_sys_eventfd2", []any{"i64", "i64"}, []any{"i64"}},
-	}
-}
-
 // Return static AIR (data ...) forms for dirty I/O env key, empty string, and errors.
 // local
 func xaAcrDioDataForms() any {
@@ -398,59 +360,10 @@ func xaAcrDioDataForms() any {
 	}
 }
 
-// Emit the actor-side epoll wait and read-file wrappers.
+// Emit the actor-side read-file wrapper that parks the caller during blocking reads.
 // local
 func xaAcrDioAbiRead() any {
 	return []any{
-		[]any{
-			alSym("routine"),
-			"rt_acr_epoll_wait_fd",
-			[]any{
-				[]any{alSym("fd_i64"), alSym("i64")},
-				[]any{alSym("events_i64"), alSym("i64")},
-				[]any{alSym("timeout_ms_i64"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
-			[]any{
-				alSym("let*"),
-				[]any{
-					[]any{alSym("act"), alSym("i64"), []any{alSym("call"), "rt_acr_current_actor"}},
-					[]any{alSym("job"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 128}}},
-					[]any{
-						alSym("tmo"),
-						alSym("i64"),
-						[]any{
-							alSym("if"),
-							[]any{
-								alSym("or"),
-								[]any{alSym("<"), alSym("timeout_ms_i64"), 0},
-								[]any{alSym(">"), alSym("timeout_ms_i64"), 60000},
-							},
-							60000,
-							alSym("timeout_ms_i64"),
-						},
-					},
-				},
-				[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 16, 9},
-				[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 24, alSym("fd_i64")},
-				[]any{
-					alSym("store"),
-					alSym("i64"),
-					[]any{alSym("i64->ptr"), alSym("job")},
-					32,
-					alSym("events_i64"),
-				},
-				[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 40, alSym("tmo")},
-				[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 48, 0},
-				[]any{alSym("call-void"), "rt_acr_dio_submit_and_wait", alSym("act"), alSym("job")},
-				[]any{
-					alSym("ret"),
-					[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 56},
-				},
-			},
-		},
 		[]any{
 			alSym("routine"),
 			"rt_acr_io_read_file",
@@ -3246,7 +3159,6 @@ func xaAcrDioExpectedSigs() any {
 		[]any{"rt_acr_dio_fast_ensure", nil, nil},
 		[]any{"rt_acr_dio_enqueue", []any{"i64", "i64"}, nil},
 		[]any{"rt_acr_dio_submit_and_wait", []any{"i64", "i64"}, nil},
-		[]any{"rt_acr_epoll_wait_fd", []any{"i64", "i64", "i64"}, []any{"i64"}},
 		[]any{"rt_acr_io_read_file", []any{"val"}, []any{"val"}},
 		[]any{"rt_acr_dio_finish_write_handoff", []any{"i64", "i64", "i64", "i64", "i64", "i64"}, nil},
 		[]any{"rt_acr_io_write_file", []any{"val", "val"}, []any{"val"}},
@@ -3373,8 +3285,8 @@ func xaAcrDioCombinedManifest() any {
 		xaAppendFast(xaAcrRtForms(), xaAcrDioForms()),
 		xaAppendFast(xaAcrRtExpectedSigs(), xaAcrDioExpectedSigs()),
 		nil,
-		xaAppendFast(xaAcrRtAsmIr(), xaAcrDioAsmIr()),
-		xaAppendFast(xaAcrRtAsmRoots(), xaAcrDioAsmRoots()),
+		xaAcrRtAsmIr(),
+		xaAcrRtAsmRoots(),
 		xaAppendFast(xaAcrRtDataIr(), xaAcrDioDataIr()),
 		xaAppendFast(xaAcrRtDataLabels(), xaAcrDioDataLabels()),
 		xaAppendFast(xaAcrRtRelocTargets(), xaAcrDioRelocTargets()),

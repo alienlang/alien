@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 74 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 75 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xca_rz/2, xca_wz/4, xca_sp/1, xca_v/1, xca_tc_av/0, xca_tc_off/2, xca_cc/1, xca_decide/2, xca_logic_src/1, xca_bm_esize/2, xca_bm_bit/4, xca_bm_lo/5, xca_bm_any/5, xca_bm_av/3, xca_pow16/1, xca_movk_top/2, xca_wide_av/2, xca_wrap64/1, xca_keep_rs/2, xca_step_movw/4, xca_shift_av/3, xca_sh_kind/1, xca_alu2/3, xca_alu_fam/1, xca_step_alu/4, xca_step_addi/4, xca_step_bm/4, xca_step_bfm/4, xca_ubfx/2, xca_sext/3, xca_step_bits/4, xca_mul_fix_tag/5, xca_step_mul/4, xca_vshift_k/3, xca_step_mov/4, xca_step_cmp/4, xca_step_ccmp/7, xca_nzcv_decide/2, xca_step_csel/4, xca_mem_shape/1, xca_rt_key/2, xca_st_val/3, xca_ld/10, xca_tc_region_join/2, xca_tc_p/1, xca_st/8, xca_step_mem/4, xca_step_pair/4, xca_ld_pair/8, xca_step_adr/4, xca_float_op_p/1, xca_simd_srcs/1, xca_simd_dst/1, xca_step_simd/4, xca_arg_avs/1, xca_clobber/2, xca_rt_call/4, xca_step_call/4, xca_tail/4, xca_pure_tail_p/3, xca_cond_out/5, xca_test_decide/3, xca_step_cond/4, xca_step_jmp/4, xca_step/4, xca_nop_p/1, xca_alu_op_p/1, xca_addi_op_p/1, xca_mul_op_p/1, xca_cmp_op_p/1, xca_mem_op_p/1, xca_simd_op_p/1, xca_entry_state/1, xca_entry_pub_loop/2]).
+-export([xca_rz/2, xca_wz/4, xca_sp/1, xca_v/1, xca_tc_av/0, xca_tc_off/2, xca_cc/1, xca_decide/2, xca_logic_src/1, xca_bm_esize/2, xca_bm_bit/4, xca_bm_lo/5, xca_bm_any/5, xca_bm_av/3, xca_pow16/1, xca_movk_top/2, xca_wide_av/2, xca_wrap64/1, xca_keep_rs/2, xca_step_movw/4, xca_shift_av/3, xca_sh_kind/1, xca_alu2/3, xca_alu_fam/1, xca_step_alu/4, xca_step_addi/4, xca_step_bm/4, xca_step_bfm/4, xca_ubfx/2, xca_sext/3, xca_step_bits/4, xca_mul_fix_tag/5, xca_step_mul/4, xca_vshift_k/3, xca_step_mov/4, xca_step_cmp/4, xca_step_ccmp/7, xca_nzcv_decide/2, xca_step_csel/4, xca_mem_shape/1, xca_rt_key/2, xca_st_val/3, xca_ld/10, xca_tc_region_join/2, xca_tc_p/1, xca_st/8, xca_step_mem/4, xca_step_pair/4, xca_ld_pair/8, xca_step_adr/4, xca_float_op_p/1, xca_simd_srcs/1, xca_simd_dst/1, xca_step_simd/4, xca_arg_avs/1, xca_clobber/2, xca_rt_call/4, xca_step_call/4, xca_tail/4, xca_pure_tail_p/3, xca_cond_out/5, xca_test_decide/3, xca_step_cond/4, xca_step_jmp/4, xca_step/4, xca_step_op/4, xca_nop_p/1, xca_alu_op_p/1, xca_addi_op_p/1, xca_mul_op_p/1, xca_cmp_op_p/1, xca_mem_op_p/1, xca_simd_op_p/1, xca_entry_state/2, xca_entry_pub_loop/2]).
 
 %% Value of operand register r where 31 encodes xzr.
 % -spec xca_rz(any(), integer()) -> any().
@@ -227,10 +227,7 @@ xca_wrap64(U) ->
 %% Carry the pointer provenance of source a onto a partial rewrite r (movk, sbfm): a stack pointer whose offset is
 %% lost becomes unattributed, and the exact offset positions are dropped (a TCB pointer then fails closed).
 xca_keep_rs(R, A) ->
-    Rs = case al_null(xct_so(A)) of
-        true -> xct_rs(A);
-        false -> xct_rs_add_unk(xct_rs(A))
-    end,
+    Rs = xct_mem_rs(A),
     case (Rs =:= nil orelse Rs =:= []) of
         true -> R;
         false -> xct_with_po(xct_with_rs(R, Rs, nil), nil)
@@ -278,15 +275,16 @@ xca_step_movw(C, St, Ins, Idx) ->
     end,
     {values, C, xca_wz(St, D, R, xcb_fresh(Idx)), 0, nil}.
 
-%% Apply a constant shift kind ("lsl" / "lsr" / "asr") by k to av; a known small constant stays an exact constant.
+%% Apply a constant shift kind ("lsl" / "lsr" / "asr") by k to av; a known small constant stays an exact constant. A
+%% shifted stack address loses its offset, so its region set becomes unattributed (xct-mem-rs).
 % -spec xca_shift_av(any(), string(), integer()) -> any().
 xca_shift_av(Av, Kind, K) ->
     case (K =:= 0) of
         true -> Av;
         false -> case (al_truthy(xct_known_p(Av)) andalso (Kind =:= "lsl") andalso (al_wrap((K + 16)) < 60)) of
-            true -> xct_with_rs(xct_const(al_wrap((xct_ko(Av) bsl (K band 63)))), xct_rs(Av), nil);
+            true -> xct_with_rs(xct_const(al_wrap((xct_ko(Av) bsl (K band 63)))), xct_mem_rs(Av), nil);
             false -> case (al_truthy(xct_known_p(Av)) andalso (not (Kind =:= "lsl"))) of
-                true -> xct_with_rs(xct_const((xct_ko(Av) bsr (K band 63))), xct_rs(Av), nil);
+                true -> xct_with_rs(xct_const((xct_ko(Av) bsr (K band 63))), xct_mem_rs(Av), nil);
                 false -> case (Kind =:= "lsl") of
                     true -> xct_shl_k(Av, K);
                     false -> case (Kind =:= "lsr") of
@@ -413,9 +411,9 @@ xca_step_alu(C, St, Ins, Idx) ->
         false -> xca_wz(St, D, R, xcb_fresh(Idx))
     end,
     case (Op =:= 'subs-r') of
-        true -> Va0 = case (N =:= 31) of
+        true -> Va0 = case ((N =:= 31) orelse (D =:= N)) of
             true -> nil;
-            false -> xcb_vn(St1, N)
+            false -> xcb_vn(St, N)
         end,
         NeedVn = ((not (N =:= 31)) andalso (not (D =:= N)) andalso (Va0 =:= nil orelse Va0 =:= [])),
         Va = case al_truthy(NeedVn) of
@@ -486,7 +484,10 @@ xca_step_addi(C, St, Ins, Idx) ->
     case al_truthy(Fl) of
         true ->
             Rn = al_nth(2, Ins),
-            Va0 = xcb_vn(St1, Rn),
+            Va0 = case ((Rn =:= 31) orelse (D =:= Rn)) of
+                true -> nil;
+                false -> xcb_vn(St, Rn)
+            end,
             NeedVn = case al_truthy(SubP) of
                 true ->
                     ((not (Rn =:= 31)) andalso (not (D =:= Rn)) andalso (Va0 =:= nil orelse Va0 =:= []));
@@ -593,12 +594,13 @@ xca_step_bfm(C, St, Ins, Idx) ->
     false -> St1
 end, 0, nil}.
 
-%% Keep the low w bits of a (ubfx / uxtb / uxth / uxtw): non-negative, and a fixnum when w <= 60.
+%% Keep the low w bits of a (ubfx / uxtb / uxth / uxtw): non-negative, and a fixnum when w <= 60; a stack address
+%% loses its offset (xct-mem-rs).
 % -spec xca_ubfx(any(), integer()) -> any().
 xca_ubfx(A, W) ->
     R = case (W =< 16) of
         true -> xct_and(A, xct_const(al_wrap((al_wrap((1 bsl (W band 63))) - 1))));
-        false -> xct_mk(xct_s(A), xct_kz(A), xct_ko(A), nil, (W =< 60), xct_rs(A), nil)
+        false -> xct_mk(xct_s(A), xct_kz(A), xct_ko(A), nil, (W =< 60), xct_mem_rs(A), nil)
     end,
     xct_with_nn(R).
 
@@ -665,7 +667,7 @@ xca_step_mul(C, St, Ins, Idx) ->
         true -> xca_rz(St, al_nth(4, Ins));
         false -> nil
     end,
-    Div = ((Op =:= sdiv) orelse (Op =:= udiv)),
+    Div = ((Op =:= sdiv) orelse (Op =:= udiv) orelse (Op =:= udiv32)),
     Vsh = ((Op =:= lslv) orelse
         (Op =:= lsrv) orelse
         (Op =:= asrv) orelse
@@ -703,7 +705,9 @@ xca_step_mul(C, St, Ins, Idx) ->
                             false -> 63
                         end)
                     );
-                    false -> case ((Op =:= rorv32) orelse al_truthy(xav_str_starts_with_p(al_str(Op), "crc32c"))) of
+                    false -> case ((Op =:= udiv32) orelse
+                        (Op =:= rorv32) orelse
+                        al_truthy(xav_str_starts_with_p(al_str(Op), "crc32c"))) of
                         true -> xct_zext(xct_data([A, B]), 32);
                         false -> xct_data([A, B])
                     end
@@ -753,8 +757,8 @@ xca_step_mov(C, St, Ins, Idx) ->
     case (D =:= 31) of
         true -> {values, C, xcb_set(St, 31, xcb_reg(St, S)), 0, nil};
         false -> case ((S =:= 27) andalso al_truthy(xct_hp_reg_p(xcb_reg(St, 27)))) of
-            true -> {values, C2, Av} = xct_hp_copy(C, Idx),
-            {values, C2, xcb_set_vn(St, D, Av, xcb_fresh(Idx)), 0, nil};
+            true -> {values, C2, St2} = xcb_hp_copy(C, St, D, 27, Idx),
+            {values, C2, St2, 0, nil};
             false -> {values, C, xcb_set_vn(St, D, xcb_reg(St, S), xcb_vn(St, S)), 0, nil}
         end
     end.
@@ -1077,8 +1081,7 @@ xca_ld(C, St, Idx, Dst, B, Ix, Disp, W, SignedP, Vn) ->
         false -> nil
     end,
     case (not (Tco =:= nil orelse Tco =:= [])) of
-        true -> {values, C1, V0} = xcb_tc_path_load(C, St, Tco, xcb_where(C, Idx)),
-        V = xca_tc_region_join(C1, V0),
+        true -> {values, C1, V} = xcb_tc_load_w(C, St, Tco, W, SignedP, xcb_where(C, Idx)),
         {values, xcb_addr_check(C1, St, B, Ix, Idx), case (Dst =:= 31) of
     true -> St;
     false -> xcb_set_vn(St, Dst, V, Vn)
@@ -1090,8 +1093,9 @@ end, 0, nil};
 end, 0, nil}
     end.
 
-%% An exact TCB slot value joined with the taint of the "tcb" region (and sticky "unkst" for unattributed secret
-%% stores), so the "gs" map and region store never disagree or launder an unattributed secret store through TCB.
+%% An exact TCB slot value joined with the taint the "tcb" region record collected from stores through TCB pointers
+%% (read raw here: xct-rg-get reads the region as fully secret) and with sticky "unkst" for unattributed secret
+%% stores, so the "gs" map and region store never disagree or launder an unattributed secret store through TCB.
 % -spec xca_tc_region_join(xai_cfg_map(), any()) -> any().
 xca_tc_region_join(C, V) ->
     R = maps:get("tcb", maps:get("store", C, nil), nil),
@@ -1108,10 +1112,12 @@ xca_tc_p(B) ->
     Rs = xct_rs(B),
     ((not (Rs =:= nil orelse Rs =:= [])) andalso maps:is_key("tcb", Rs)).
 
-%% Store w bytes of v to [b + ix + disp]. A secret store through any pointer that may reach the thread control
-%% block is a sink (exact, indexed via either base or index reg, computed or joined) unless it is an exact 8-byte write
-%% of a GC-scanned value slot of a tagged fixnum (xct-tc-fix-slot-p) or of a public pointer (whose region taint the
-%% slot carries back to its reader, as a GC frame slot would); exact offsets update "gs" and the path-tracked slots.
+%% Store w bytes of v to [b + ix + disp]. Any store through a pointer that may reach the thread control block
+%% (exact, indexed via either base or index reg, computed or joined) passes the TCB sink check (xcb-tc-store-check: a
+%% secret value is a sink unless it is an exact 8-byte write of a tagged fixnum or of a public pointer into a GC-scanned
+%% value slot, whose region taint the slot carries back to its reader as a GC frame slot would; a stack address only
+%% as the multi-value marker; never over the self-pointer word); exact offsets update "gs" and the path-tracked slots,
+%% and any other offset may land anywhere, so xcb-store treats it as an unattributed store.
 % -spec xca_st(xai_cfg_map(), any(), integer(), integer(), integer(), integer(), integer(), any()) -> any().
 xca_st(C, St, Idx, B, Ix, Disp, W, V) ->
     Base = xcb_reg(St, B),
@@ -1124,31 +1130,13 @@ xca_st(C, St, Idx, B, Ix, Disp, W, V) ->
         _ ->
             case (Ix >= 0) of true -> xca_tc_p(xcb_reg(St, Ix)); false -> nil end
     end,
-    FixOk = case (not (Tco =:= nil orelse Tco =:= [])) of
-        true ->
-            case (W =:= 8) of
-                true ->
-                    case xct_tc_fix_slot_p(Tco, V) of
-                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                        _ ->
-                            case al_truthy(xct_tc_val_slot_p(Tco)) of true -> (not al_truthy(xct_s(V))); false -> nil end
-                    end;
-                false -> nil
-            end;
-        false -> nil
-    end,
-    C1 = case (al_truthy(TcP) andalso
-        (al_truthy(xct_s(V)) orelse al_truthy(xct_store_taint(C, V))) andalso
-        (not al_truthy(FixOk))) of
-        true -> xct_viol(C, (xcb_where(C, Idx) ++ ": secret store into the thread control block"));
+    C1 = case al_truthy(TcP) of
+        true -> xcb_tc_store_check(C, Tco, W, V, xcb_where(C, Idx));
         false -> C
     end,
     case (not (Tco =:= nil orelse Tco =:= [])) of
         true -> C2 = xcb_addr_check(C1, St, B, Ix, Idx),
-        {values, al_put(C2, "gs", al_put(maps:get("gs", C2, nil), Tco, xct_join(maps:get(Tco, maps:get("gs", C2, nil), nil), V))), case (W =:= 8) of
-    true -> xcb_tc_path_store(St, Tco, V);
-    false -> xcb_drop_tc(St)
-end, 0, nil};
+        {values, xcb_tc_gs_store(C2, Tco, W, V), xcb_tc_store_path(St, Tco, W, V), 0, nil};
         false -> {values, C2_1, St2} = xcb_store(C1, St, B, Ix, Disp, W, V, Idx),
         {values, C2_1, case al_truthy(TcP) of
     true -> xcb_drop_tc(St2);
@@ -1274,12 +1262,12 @@ xca_step_adr(C, St, Ins, Idx) ->
 % -spec xca_float_op_p(any()) -> boolean().
 xca_float_op_p(Op) ->
     case Op of
-        AlCase_1 when AlCase_1 =:= 'fadd-d'; AlCase_1 =:= 'fsub-d'; AlCase_1 =:= 'fmul-d'; AlCase_1 =:= 'fdiv-d'; AlCase_1 =:= 'fsqrt-d'; AlCase_1 =:= 'fmadd-d'; AlCase_1 =:= 'fmsub-d'; AlCase_1 =:= 'fcmp-d'; AlCase_1 =:= 'scvtf-dx'; AlCase_1 =:= 'fcvtzs-xd'; AlCase_1 =:= 'fadd-s'; AlCase_1 =:= 'fsub-s'; AlCase_1 =:= 'fmul-s'; AlCase_1 =:= 'fdiv-s'; AlCase_1 =:= 'fsqrt-s'; AlCase_1 =:= 'fmadd-s'; AlCase_1 =:= 'fmsub-s'; AlCase_1 =:= 'fcmp-s'; AlCase_1 =:= 'fcvt-ds'; AlCase_1 =:= 'fcvt-sd'; AlCase_1 =:= 'v-fadd'; AlCase_1 =:= 'v-fsub'; AlCase_1 =:= 'v-fmul'; AlCase_1 =:= 'v-fdiv'; AlCase_1 =:= 'v-fsqrt'; AlCase_1 =:= 'v-fmla'; AlCase_1 =:= 'v-fcmeq'; AlCase_1 =:= 'v-fcmgt'; AlCase_1 =:= 'v-fcvtl'; AlCase_1 =:= 'v-fcvtl2'; AlCase_1 =:= 'v-faddp-d' -> true;
+        AlCase_1 when AlCase_1 =:= 'fadd-d'; AlCase_1 =:= 'fsub-d'; AlCase_1 =:= 'fmul-d'; AlCase_1 =:= 'fdiv-d'; AlCase_1 =:= 'fsqrt-d'; AlCase_1 =:= 'fmadd-d'; AlCase_1 =:= 'fmsub-d'; AlCase_1 =:= 'fcmp-d'; AlCase_1 =:= 'scvtf-dx'; AlCase_1 =:= 'fcvtzs-xd'; AlCase_1 =:= 'fadd-s'; AlCase_1 =:= 'fsub-s'; AlCase_1 =:= 'fmul-s'; AlCase_1 =:= 'fdiv-s'; AlCase_1 =:= 'fsqrt-s'; AlCase_1 =:= 'fmadd-s'; AlCase_1 =:= 'fmsub-s'; AlCase_1 =:= 'fcmp-s'; AlCase_1 =:= 'fcvt-ds'; AlCase_1 =:= 'fcvt-sd'; AlCase_1 =:= 'fcvt-sh'; AlCase_1 =:= 'fcvt-hs'; AlCase_1 =:= 'v-fadd'; AlCase_1 =:= 'v-fsub'; AlCase_1 =:= 'v-fmul'; AlCase_1 =:= 'v-fdiv'; AlCase_1 =:= 'v-fsqrt'; AlCase_1 =:= 'v-fmla'; AlCase_1 =:= 'v-fmls'; AlCase_1 =:= 'v-fcmeq'; AlCase_1 =:= 'v-fcmgt'; AlCase_1 =:= 'v-fcvtl'; AlCase_1 =:= 'v-fcvtl2'; AlCase_1 =:= 'v-fcvtl-h'; AlCase_1 =:= 'v-fcvtl2-h'; AlCase_1 =:= 'v-fcvtn-h'; AlCase_1 =:= 'v-fcvtn2-h'; AlCase_1 =:= 'v-faddp-d' -> true;
         _ -> nil
     end.
 
-%% Source register keys read by an FP/SIMD instruction (destination included when it accumulates). v-eor has a
-%% 5-operand (arr vd vn vm) and a 4-operand 16B (vd vn vm) form; either reads exactly vn and vm.
+%% Source register keys read by an FP/SIMD instruction (destination included when it accumulates or `v-fcvtn2-h`
+%% inserts into it). v-eor has 5-operand (arr vd vn vm) and 4-operand 16B forms; either reads exactly vn and vm.
 % -spec xca_simd_srcs(list()) -> list().
 xca_simd_srcs(Ins) ->
     Op = al_car(Ins),
@@ -1289,16 +1277,16 @@ xca_simd_srcs(Ins) ->
             false -> [xca_v(al_nth(3, Ins)), xca_v(al_nth(4, Ins))]
         end;
         AlCase_1 when AlCase_1 =:= 'v-add'; AlCase_1 =:= 'v-sub'; AlCase_1 =:= 'v-mul'; AlCase_1 =:= 'v-smin'; AlCase_1 =:= 'v-smax'; AlCase_1 =:= 'v-cmeq'; AlCase_1 =:= 'v-cmgt'; AlCase_1 =:= 'v-orr'; AlCase_1 =:= 'v-and'; AlCase_1 =:= 'v-fadd'; AlCase_1 =:= 'v-fsub'; AlCase_1 =:= 'v-fmul'; AlCase_1 =:= 'v-fdiv'; AlCase_1 =:= 'v-fcmeq'; AlCase_1 =:= 'v-fcmgt' -> [xca_v(al_nth(3, Ins)), xca_v(al_nth(4, Ins))];
-        AlCase_2 when AlCase_2 =:= 'v-mla'; AlCase_2 =:= 'v-fmla'; AlCase_2 =:= 'v-bsl' -> [xca_v(al_nth(2, Ins)), xca_v(al_nth(3, Ins)), xca_v(al_nth(4, Ins))];
+        AlCase_2 when AlCase_2 =:= 'v-mla'; AlCase_2 =:= 'v-fmla'; AlCase_2 =:= 'v-fmls'; AlCase_2 =:= 'v-bsl' -> [xca_v(al_nth(2, Ins)), xca_v(al_nth(3, Ins)), xca_v(al_nth(4, Ins))];
         AlCase_3 when AlCase_3 =:= 'v-ushr'; AlCase_3 =:= 'v-addv'; AlCase_3 =:= 'v-sminv'; AlCase_3 =:= 'v-smaxv'; AlCase_3 =:= 'v-dup-elt'; AlCase_3 =:= 'v-fsqrt' -> [xca_v(al_nth(3, Ins))];
         'v-usra' -> [xca_v(al_nth(2, Ins)), xca_v(al_nth(3, Ins))];
         'v-dup-gpr' -> [al_nth(3, Ins)];
-        AlCase_4 when AlCase_4 =:= 'v-sha256h'; AlCase_4 =:= 'v-sha256h2'; AlCase_4 =:= 'v-sha256su1' -> [xca_v(al_nth(1, Ins)), xca_v(al_nth(2, Ins)), xca_v(al_nth(3, Ins))];
-        'v-sha256su0' -> [xca_v(al_nth(1, Ins)), xca_v(al_nth(2, Ins))];
-        AlCase_5 when AlCase_5 =:= 'fadd-d'; AlCase_5 =:= 'fsub-d'; AlCase_5 =:= 'fmul-d'; AlCase_5 =:= 'fdiv-d'; AlCase_5 =:= 'fadd-s'; AlCase_5 =:= 'fsub-s'; AlCase_5 =:= 'fmul-s'; AlCase_5 =:= 'fdiv-s' -> [xca_v(al_nth(2, Ins)), xca_v(al_nth(3, Ins))];
-        AlCase_6 when AlCase_6 =:= 'fmadd-d'; AlCase_6 =:= 'fmsub-d'; AlCase_6 =:= 'fmadd-s'; AlCase_6 =:= 'fmsub-s' -> [xca_v(al_nth(2, Ins)), xca_v(al_nth(3, Ins)), xca_v(al_nth(4, Ins))];
-        AlCase_7 when AlCase_7 =:= 'fcmp-d'; AlCase_7 =:= 'fcmp-s' -> [xca_v(al_nth(1, Ins)), xca_v(al_nth(2, Ins))];
-        AlCase_8 when AlCase_8 =:= 'fmov-dx'; AlCase_8 =:= 'fmov-sx'; AlCase_8 =:= 'scvtf-dx' -> [al_nth(2, Ins)];
+        AlCase_4 when AlCase_4 =:= 'v-sha1c'; AlCase_4 =:= 'v-sha1p'; AlCase_4 =:= 'v-sha1m'; AlCase_4 =:= 'v-sha1su0'; AlCase_4 =:= 'v-sha256h'; AlCase_4 =:= 'v-sha256h2'; AlCase_4 =:= 'v-sha256su1' -> [xca_v(al_nth(1, Ins)), xca_v(al_nth(2, Ins)), xca_v(al_nth(3, Ins))];
+        AlCase_5 when AlCase_5 =:= 'v-sha1su1'; AlCase_5 =:= 'v-sha256su0'; AlCase_5 =:= 'v-fcvtn2-h' -> [xca_v(al_nth(1, Ins)), xca_v(al_nth(2, Ins))];
+        AlCase_6 when AlCase_6 =:= 'fadd-d'; AlCase_6 =:= 'fsub-d'; AlCase_6 =:= 'fmul-d'; AlCase_6 =:= 'fdiv-d'; AlCase_6 =:= 'fadd-s'; AlCase_6 =:= 'fsub-s'; AlCase_6 =:= 'fmul-s'; AlCase_6 =:= 'fdiv-s' -> [xca_v(al_nth(2, Ins)), xca_v(al_nth(3, Ins))];
+        AlCase_7 when AlCase_7 =:= 'fmadd-d'; AlCase_7 =:= 'fmsub-d'; AlCase_7 =:= 'fmadd-s'; AlCase_7 =:= 'fmsub-s' -> [xca_v(al_nth(2, Ins)), xca_v(al_nth(3, Ins)), xca_v(al_nth(4, Ins))];
+        AlCase_8 when AlCase_8 =:= 'fcmp-d'; AlCase_8 =:= 'fcmp-s' -> [xca_v(al_nth(1, Ins)), xca_v(al_nth(2, Ins))];
+        AlCase_9 when AlCase_9 =:= 'fmov-dx'; AlCase_9 =:= 'fmov-sx'; AlCase_9 =:= 'scvtf-dx' -> [al_nth(2, Ins)];
         'v-movi0' -> nil;
         _ -> [xca_v(al_nth(2, Ins))]
     end.
@@ -1316,7 +1304,7 @@ xca_simd_dst(Ins) ->
         );
         AlCase_1 when AlCase_1 =:= 'fcmp-d'; AlCase_1 =:= 'fcmp-s' -> -1;
         AlCase_2 when AlCase_2 =:= 'fmov-xd'; AlCase_2 =:= 'fmov-xs'; AlCase_2 =:= 'fcvtzs-xd'; AlCase_2 =:= 'v-umov-b'; AlCase_2 =:= 'v-umov-h'; AlCase_2 =:= 'v-umov-s'; AlCase_2 =:= 'v-umov-d'; AlCase_2 =:= 'v-smov-b'; AlCase_2 =:= 'v-smov-h'; AlCase_2 =:= 'v-smov-s' -> al_nth(1, Ins);
-        AlCase_3 when AlCase_3 =:= 'v-add'; AlCase_3 =:= 'v-sub'; AlCase_3 =:= 'v-mul'; AlCase_3 =:= 'v-mla'; AlCase_3 =:= 'v-smin'; AlCase_3 =:= 'v-smax'; AlCase_3 =:= 'v-cmeq'; AlCase_3 =:= 'v-cmgt'; AlCase_3 =:= 'v-orr'; AlCase_3 =:= 'v-and'; AlCase_3 =:= 'v-bsl'; AlCase_3 =:= 'v-fadd'; AlCase_3 =:= 'v-fsub'; AlCase_3 =:= 'v-fmul'; AlCase_3 =:= 'v-fmla'; AlCase_3 =:= 'v-fcmeq'; AlCase_3 =:= 'v-fcmgt'; AlCase_3 =:= 'v-ushr'; AlCase_3 =:= 'v-usra'; AlCase_3 =:= 'v-addv'; AlCase_3 =:= 'v-sminv'; AlCase_3 =:= 'v-smaxv'; AlCase_3 =:= 'v-dup-gpr'; AlCase_3 =:= 'v-dup-elt'; AlCase_3 =:= 'v-fdiv'; AlCase_3 =:= 'v-fsqrt' -> xca_v(al_nth(2, Ins));
+        AlCase_3 when AlCase_3 =:= 'v-add'; AlCase_3 =:= 'v-sub'; AlCase_3 =:= 'v-mul'; AlCase_3 =:= 'v-mla'; AlCase_3 =:= 'v-smin'; AlCase_3 =:= 'v-smax'; AlCase_3 =:= 'v-cmeq'; AlCase_3 =:= 'v-cmgt'; AlCase_3 =:= 'v-orr'; AlCase_3 =:= 'v-and'; AlCase_3 =:= 'v-bsl'; AlCase_3 =:= 'v-fadd'; AlCase_3 =:= 'v-fsub'; AlCase_3 =:= 'v-fmul'; AlCase_3 =:= 'v-fmla'; AlCase_3 =:= 'v-fmls'; AlCase_3 =:= 'v-fcmeq'; AlCase_3 =:= 'v-fcmgt'; AlCase_3 =:= 'v-ushr'; AlCase_3 =:= 'v-usra'; AlCase_3 =:= 'v-addv'; AlCase_3 =:= 'v-sminv'; AlCase_3 =:= 'v-smaxv'; AlCase_3 =:= 'v-dup-gpr'; AlCase_3 =:= 'v-dup-elt'; AlCase_3 =:= 'v-fdiv'; AlCase_3 =:= 'v-fsqrt' -> xca_v(al_nth(2, Ins));
         _ -> xca_v(al_nth(1, Ins))
     end.
 
@@ -1388,21 +1376,17 @@ xca_clobber(St, K) ->
 %% Audited runtime helper call: (values c st-after-or-nil). Unaudited helpers fail closed (no blind whitelist).
 % -spec xca_rt_call(xai_cfg_map(), any(), string(), integer()) -> any().
 xca_rt_call(C, St, Name, Idx) ->
-    {values, C2, R, Handled} = xct_rt_apply(
-        C,
-        Name,
-        xca_arg_avs(St),
-        (maps:get("fn", C, nil) ++ "@" ++ al_str(Idx)),
-        xcb_where(C, Idx)
-    ),
+    Where = xcb_where(C, Idx),
+    Args = xca_arg_avs(St),
+    Site = (maps:get("fn", C, nil) ++ "@" ++ al_str(Idx)),
+    {values, C2, R, Handled} = xct_rt_apply(C, Name, Args, Site, Where),
     case (not al_truthy(Handled)) of
-        true -> {values, xct_viol(
-    C2,
-    (xcb_where(C, Idx) ++ ": call to unaudited runtime helper " ++ Name ++ " (fail closed)")
-), nil};
+        true -> {values, xct_viol(C2, (Where ++ ": call to unaudited runtime helper " ++ Name ++ " (fail closed)")), nil};
         false -> case (R =:= nil orelse R =:= []) of
             true -> {values, C2, nil};
-            false -> {values, C2, xcb_drop_tc(xcb_set_flags(xcb_set(xca_clobber(St, 0), 0, R), true, nil))}
+            false -> {values, C3, St3} = xcb_rt_unk_write(C2, xca_clobber(St, 0), Name, Args, Where),
+            {values, C4, St4, R4} = xcb_rt_consume(C3, St3, Name, Args, R, Site, Where),
+            {values, C4, xcb_drop_tc_words(xcb_set_flags(xcb_set(xcb_set(St4, 0, R4), 30, xct_pub()), true, nil))}
         end
     end.
 
@@ -1631,9 +1615,12 @@ end, Ins),
 xca_step_jmp(C, St, Ins, Idx) ->
     Op = al_car(Ins),
     case (Op =:= ret) of
-        true -> case ((not al_null(xca_sp(St))) andalso (xca_sp(St) =:= 0)) of
-            true -> {values, xcb_add_exit(C, St), St, 3, nil};
-            false -> {values, xct_viol(C, (xcb_where(C, Idx) ++ ": ret with unbalanced or untracked stack (fail closed)")), St, 3, nil}
+        true -> case al_truthy(xct_s(xca_rz(St, 30))) of
+            true -> {values, xct_viol(C, (xcb_where(C, Idx) ++ ": ret on secret link register x30")), St, 3, nil};
+            false -> case ((not al_null(xca_sp(St))) andalso (xca_sp(St) =:= 0)) of
+                true -> {values, xcb_add_exit(C, St), St, 3, nil};
+                false -> {values, xct_viol(C, (xcb_where(C, Idx) ++ ": ret with unbalanced or untracked stack (fail closed)")), St, 3, nil}
+            end
         end;
         false -> case ((Op =:= b) andalso maps:is_key(al_nth(1, Ins), maps:get("lmap", C, nil))) of
             true -> {values, C, St, 2, maps:get(al_nth(1, Ins), maps:get("lmap", C, nil), nil)};
@@ -1660,9 +1647,21 @@ xca_step_jmp(C, St, Ins, Idx) ->
         end
     end.
 
-%% Dispatch one AArch64 MIR instruction: (values c st ctl tgt) as in xcb-step. Unmodeled opcodes fail closed.
+%% Dispatch one AArch64 MIR instruction: (values c st ctl tgt) as in xcb-step. Unmodeled opcodes fail closed, and so
+%% does any write that changes x28: the runtime reaches its thread control block through x28 (compiled code never
+%% writes it), so a helper called after a rewrite would read and write thread state the model never sees.
 % -spec xca_step(xai_cfg_map(), any(), any(), integer()) -> any().
 xca_step(C, St, Ins, Idx) ->
+    {values, C2, St2, Ctl, Tgt} = xca_step_op(C, St, Ins, Idx),
+    case ((St2 =:= nil orelse St2 =:= []) orelse
+        al_truthy(xct_same_p(xcb_reg(St, 28), xcb_reg(St2, 28)))) of
+        true -> {values, C2, St2, Ctl, Tgt};
+        false -> {values, xct_viol(C2, (xcb_where(C, Idx) ++ ": write to the TCB register x28 (fail closed)")), St2, Ctl, Tgt}
+    end.
+
+%% Per-opcode dispatch of xca-step.
+% -spec xca_step_op(xai_cfg_map(), any(), any(), integer()) -> any().
+xca_step_op(C, St, Ins, Idx) ->
     Op = case (is_list(Ins) andalso Ins =/= []) of
         true -> al_car(Ins);
         false -> nil
@@ -1781,7 +1780,7 @@ xca_addi_op_p(Op) ->
 % -spec xca_mul_op_p(any()) -> boolean().
 xca_mul_op_p(Op) ->
     case Op of
-        AlCase_1 when AlCase_1 =:= mul; AlCase_1 =:= madd; AlCase_1 =:= msub; AlCase_1 =:= smulh; AlCase_1 =:= umulh; AlCase_1 =:= sdiv; AlCase_1 =:= udiv; AlCase_1 =:= lslv; AlCase_1 =:= lsrv; AlCase_1 =:= asrv; AlCase_1 =:= rorv; AlCase_1 =:= rorv32; AlCase_1 =:= crc32cb; AlCase_1 =:= crc32ch; AlCase_1 =:= crc32cw; AlCase_1 =:= crc32cx -> true;
+        AlCase_1 when AlCase_1 =:= mul; AlCase_1 =:= madd; AlCase_1 =:= msub; AlCase_1 =:= smulh; AlCase_1 =:= umulh; AlCase_1 =:= sdiv; AlCase_1 =:= udiv; AlCase_1 =:= udiv32; AlCase_1 =:= lslv; AlCase_1 =:= lsrv; AlCase_1 =:= asrv; AlCase_1 =:= rorv; AlCase_1 =:= rorv32; AlCase_1 =:= crc32cb; AlCase_1 =:= crc32ch; AlCase_1 =:= crc32cw; AlCase_1 =:= crc32cx -> true;
         _ -> nil
     end.
 
@@ -1808,20 +1807,20 @@ xca_simd_op_p(Op) ->
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
             case Op of
-                AlCase_1 when AlCase_1 =:= 'fmov-dd'; AlCase_1 =:= 'fmov-dx'; AlCase_1 =:= 'fmov-xd'; AlCase_1 =:= 'fmov-ss'; AlCase_1 =:= 'fmov-sx'; AlCase_1 =:= 'fmov-xs'; AlCase_1 =:= 'cnt-8b'; AlCase_1 =:= 'addv-8b'; AlCase_1 =:= 'v-add'; AlCase_1 =:= 'v-sub'; AlCase_1 =:= 'v-mul'; AlCase_1 =:= 'v-mla'; AlCase_1 =:= 'v-smin'; AlCase_1 =:= 'v-smax'; AlCase_1 =:= 'v-cmeq'; AlCase_1 =:= 'v-cmgt'; AlCase_1 =:= 'v-orr'; AlCase_1 =:= 'v-and'; AlCase_1 =:= 'v-eor'; AlCase_1 =:= 'v-bsl'; AlCase_1 =:= 'v-mov'; AlCase_1 =:= 'v-sxtl'; AlCase_1 =:= 'v-ushr'; AlCase_1 =:= 'v-usra'; AlCase_1 =:= 'v-addv'; AlCase_1 =:= 'v-sminv'; AlCase_1 =:= 'v-smaxv'; AlCase_1 =:= 'v-addp-d'; AlCase_1 =:= 'v-dup-gpr'; AlCase_1 =:= 'v-dup-elt'; AlCase_1 =:= 'v-dup-s'; AlCase_1 =:= 'v-dup-d'; AlCase_1 =:= 'v-movi0'; AlCase_1 =:= 'v-umov-b'; AlCase_1 =:= 'v-umov-h'; AlCase_1 =:= 'v-umov-s'; AlCase_1 =:= 'v-umov-d'; AlCase_1 =:= 'v-smov-b'; AlCase_1 =:= 'v-smov-h'; AlCase_1 =:= 'v-smov-s'; AlCase_1 =:= 'v-rev32'; AlCase_1 =:= 'v-sha256h'; AlCase_1 =:= 'v-sha256h2'; AlCase_1 =:= 'v-sha256su0'; AlCase_1 =:= 'v-sha256su1' -> true;
+                AlCase_1 when AlCase_1 =:= 'fmov-dd'; AlCase_1 =:= 'fmov-dx'; AlCase_1 =:= 'fmov-xd'; AlCase_1 =:= 'fmov-ss'; AlCase_1 =:= 'fmov-sx'; AlCase_1 =:= 'fmov-xs'; AlCase_1 =:= 'cnt-8b'; AlCase_1 =:= 'addv-8b'; AlCase_1 =:= 'v-add'; AlCase_1 =:= 'v-sub'; AlCase_1 =:= 'v-mul'; AlCase_1 =:= 'v-mla'; AlCase_1 =:= 'v-smin'; AlCase_1 =:= 'v-smax'; AlCase_1 =:= 'v-cmeq'; AlCase_1 =:= 'v-cmgt'; AlCase_1 =:= 'v-orr'; AlCase_1 =:= 'v-and'; AlCase_1 =:= 'v-eor'; AlCase_1 =:= 'v-bsl'; AlCase_1 =:= 'v-mov'; AlCase_1 =:= 'v-sxtl'; AlCase_1 =:= 'v-ushr'; AlCase_1 =:= 'v-usra'; AlCase_1 =:= 'v-addv'; AlCase_1 =:= 'v-sminv'; AlCase_1 =:= 'v-smaxv'; AlCase_1 =:= 'v-addp-d'; AlCase_1 =:= 'v-dup-gpr'; AlCase_1 =:= 'v-dup-elt'; AlCase_1 =:= 'v-dup-s'; AlCase_1 =:= 'v-dup-d'; AlCase_1 =:= 'v-movi0'; AlCase_1 =:= 'v-umov-b'; AlCase_1 =:= 'v-umov-h'; AlCase_1 =:= 'v-umov-s'; AlCase_1 =:= 'v-umov-d'; AlCase_1 =:= 'v-smov-b'; AlCase_1 =:= 'v-smov-h'; AlCase_1 =:= 'v-smov-s'; AlCase_1 =:= 'v-rev32'; AlCase_1 =:= 'v-sha1c'; AlCase_1 =:= 'v-sha1p'; AlCase_1 =:= 'v-sha1m'; AlCase_1 =:= 'v-sha1su0'; AlCase_1 =:= 'v-sha1h'; AlCase_1 =:= 'v-sha1su1'; AlCase_1 =:= 'v-sha256h'; AlCase_1 =:= 'v-sha256h2'; AlCase_1 =:= 'v-sha256su0'; AlCase_1 =:= 'v-sha256su1' -> true;
                 _ -> nil
             end
     end.
 
-%% Entry register file: secret arguments in x0..x7, every other register public, x28 the thread control block,
-%% x27 the pinned heap pointer (a public pointer into the "hp" region of inline-allocated objects), sp at offset 0
-%% and flags public.
-% -spec xca_entry_state(list()) -> any().
-xca_entry_state(Avs) ->
+%% Entry register file: integer arguments in x0..x7 and FP arguments in v0..v7 (keys 32..39) according to AIR-L
+%% parameter types (positional GPRs when ps is nil); x28 is TC, x27 is pinned heap, sp at offset 0, flags public,
+%% "tcself" ([x28, #0] holds the TCB address, xcb-tc-self-av) and an empty "sbfree" set (xcb-rt-consume).
+% -spec xca_entry_state(list(), any()) -> any().
+xca_entry_state(Avs, Ps) ->
     Regs = xca_entry_pub_loop(0, #{}),
-    Regs2 = xcb_bind_arg_regs(Regs, [0, 1, 2, 3, 4, 5, 6, 7], Avs),
+    Regs2 = xcb_bind_typed_args(Regs, [0, 1, 2, 3, 4, 5, 6, 7], [32, 33, 34, 35, 36, 37, 38, 39], Ps, Avs),
     al_vec([
-        al_put(al_put(al_put(Regs2, 27, xct_hp_av()), 28, xca_tc_av()), 31, xct_mk(nil, 0, 0, nil, nil, nil, 0)),
+        al_put(al_put(al_put(al_put(al_put(Regs2, 27, xct_hp_entry_av()), 28, xca_tc_av()), 31, xct_mk(nil, 0, 0, nil, nil, nil, 0)), "tcself", xca_tc_av()), "sbfree", xcb_sbfree0()),
         al_vec([nil, nil, nil]),
         #{},
         #{}

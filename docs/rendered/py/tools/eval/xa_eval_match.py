@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 218 fns, 0 structs | 23 effectful]
+# [Alien pure view (python) | 224 fns, 0 structs | 23 effectful]
 # effects: sys-exec=1, io=4
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -727,14 +727,14 @@ def xae_smv_domains(raws, tps, targs):
         return None
 
 # Mirrors xa-mac-mat-resolve: (data-record . type-args) for a column type naming a declared ADT; a type parameter
-# (any generic struct/data tparam or the definition's own), a builtin, a struct, an alias-wrapped `(struct Name)` or an
-# unknown (0) type is an open domain (nil).
+# (the definition's own, or a generic struct/data tparam no declared nullary type of the same name shadows), a builtin,
+# a struct, an alias-wrapped `(struct Name)` or an unknown (0) type is an open domain (nil).
 def xae_smv_resolve(rt, tbl, fntps):
     if (rt is None):
         return None
     elif symbolp(rt):
         s = string_downcase(str(rt))
-        if ((s in tbl.get(" tp")) or (s in fntps)):
+        if (((s in tbl.get(" tp")) and (not al_equal(tbl.get(("n:" + s)), 0))) or (s in fntps)):
             return None
         else:
             d = tbl.get(("d:" + s))
@@ -2072,6 +2072,7 @@ def xae_eval_program(forms0, genv):
         if (al_truthy(hasm) or (al_len(privmap) > 0))
         else True
     )
+    _tpd = xae_chk_top_progn_decls(stripped, xae_top_def_names(stripped, {}))
     expanded_pre = (
         xae_mod_enforce_privs_loop(stripped, privmap, True, authcounts2, None)
         if (al_truthy(hasm) or (al_len(privmap) > 0))
@@ -2082,11 +2083,16 @@ def xae_eval_program(forms0, genv):
     smap1 = xae_t15_prescan_assocs(expanded, xae_prescan_type_decls_loop(expanded, xae_genv_structs(genv)))
     _smv = xae_smv_program(expanded, smap1)
     _tchk = xae_validate_top_types(expanded, smap1)
+    _t21h = xae_t21a_chk_helper_redefs(expanded, smap1)
     _t12 = xae_t12_static_program(expanded, smap1, privmap)
     expanded_t15 = xae_t15_static_and_rewrite(expanded, smap1)
     smap1d = xae_xat_prescan_defs(expanded_t15, smap1)
-    g1 = xae_genv_with_structs(genv, smap1d)
-    eval_forms = (xae_t12e_wr_program(expanded_t15, smap1) if al_truthy(xae_genv_ctr(genv)) else expanded_t15)
+    ntr = xae_t21n_rewrite(expanded_t15, smap1)
+    g1 = xae_genv_with_structs(
+        genv,
+        (smap1d if (al_at(ntr, 1) is None) else map_put(smap1d, sym("__t21n_dflt"), al_at(ntr, 1)))
+    )
+    eval_forms = (xae_t12e_wr_program(al_at(ntr, 0), smap1) if al_truthy(xae_genv_ctr(genv)) else al_at(ntr, 0))
     g2 = (
         map_put(g1, 17, (
             sym("plain-maps")
@@ -2243,14 +2249,16 @@ def xae_b_force(args, genv):
 
 xae_def_b(xae_b_futurep, "futurep", xae_futurep, any)
 
-# Maps a callable across vector elements under the task barrier, returning a new immutable vector.
+# Maps a callable across vector elements under the task barrier, returning a new immutable vector. Each element call
+# is non-tail (`xae-apply-task-nt`, like `pmap`): a typed callee's `-> T` checks its own element result, never the
+# enclosing definition's pending typed tail return (that is the result vector).
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_pmap_vec_loop(fn, v, i, n, genv, acc):
     if (i >= n):
         return (vec(*reverse(acc)), genv)
     else:
-        val, ng = xae_apply_task(fn, [al_at(v, i)], genv)
-        return xae_pmap_vec_loop(fn, v, al_wrap((i + 1)), n, ng, cons(xae_single(val), acc))
+        val, ng = xae_apply_task_nt(fn, [al_at(v, i)], genv)
+        return xae_pmap_vec_loop(fn, v, al_wrap((i + 1)), n, ng, cons(val, acc))
 
 # Builtin handler for pmap-vec validating callable and boxed-vector arguments (rejecting raw structs for AOT parity) before task-isolated mapping.
 # !caps: (!io !fs !net !exec !actors !jit !try)
@@ -2265,12 +2273,13 @@ def xae_b_pmap_vec(args, genv):
     else:
         return xae_pmap_vec_loop(fn, v, 0, al_len(v), genv, None)
 
-# Evaluates one pfold element by applying fn then combine under the task barrier.
+# Evaluates one pfold element by applying fn then combine under the task barrier, both non-tail so a typed callee's
+# `-> T` checks its own result rather than joining the caller's pending typed tail return.
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_pfold_step(fn, combine, el, acc, genv):
-    mapped, ng1 = xae_apply_task(fn, [el], genv)
-    nacc, ng2 = xae_apply_task(combine, [acc, xae_single(mapped)], ng1)
-    return (xae_single(nacc), ng2)
+    mapped, ng1 = xae_apply_task_nt(fn, [el], genv)
+    nacc, ng2 = xae_apply_task_nt(combine, [acc, mapped], ng1)
+    return (nacc, ng2)
 
 # Folds a proper list left-to-right with xae-pfold-step under the task barrier.
 # !caps: (!io !fs !net !exec !actors !jit !try)
@@ -2329,8 +2338,8 @@ def xae_pfold_chunks(fn, combine, init, coll, kind, n, k, j, lo, total, genv):
         if al_num_eq(j, 0):
             return xae_pfold_chunks(fn, combine, init, coll, kind, n, k, (j + 1), hi, r, g1)
         else:
-            nt, g2 = xae_apply_task(combine, [total, xae_single(r)], g1)
-            return xae_pfold_chunks(fn, combine, init, coll, kind, n, k, (j + 1), hi, xae_single(nt), g2)
+            nt, g2 = xae_apply_task_nt(combine, [total, xae_single(r)], g1)
+            return xae_pfold_chunks(fn, combine, init, coll, kind, n, k, (j + 1), hi, nt, g2)
 
 # Dispatches chunked pfold reduction over an indexed collection, returning init directly when empty.
 # !caps: (!io !fs !net !exec !actors !jit !try)
@@ -2403,6 +2412,32 @@ def xae_b_bytes_find_byte(args, genv):
         return bytes_find_byte(s, i, b)
     else:
         return xae_raise("Index out of bounds")
+
+# Native checks in native order (a string, then a fixnum start; a negative start scans from 0), then the reference
+# scan below rather than the native kernel, so alien-eval parity independently checks the SIMD paths.
+def xae_b_bytes_find_html_special(args, genv):
+    xae_arity2(args, "bytes-find-html-special")
+    s = xae_expect_str(head(args), "bytes-find-html-special")
+    i = head(tail(args))
+    if (numberp(i) and al_truthy(xae_fix61p(i))):
+        return xae_html_special_at(s, (0 if (i < 0) else i), al_len(s))
+    else:
+        return xae_raise("Index out of bounds")
+
+# Reference HTML special scan: the first index >= i of `"` (34), `&` (38), `'` (39), `<` (60) or `>` (62), else -1.
+def xae_html_special_at(s, i, n):
+    if (i >= n):
+        return -1
+    else:
+        b = al_at(s, i)
+        if (al_num_eq(b, 34) or
+            al_num_eq(b, 38) or
+            al_num_eq(b, 39) or
+            al_num_eq(b, 60) or
+            al_num_eq(b, 62)):
+            return i
+        else:
+            return xae_html_special_at(s, al_wrap((i + 1)), n)
 
 # Mirror the runtime's checked start offset and end-of-string sentinel.
 def xae_b_bytes_find_non_ascii(args, genv):
@@ -2861,6 +2896,71 @@ def xae_b_u8_vec_copy_str(args, genv):
         return xae_raise("Index out of bounds")
     else:
         return u8_vec_copy_str(v, i, s)
+
+# Enforces an exact argument count for the wide byte-buffer builtins, returning args.
+def xae_arity_exact(args, n: int, name):
+    got = xae_proper_list_len_loop(args, 0)
+    if al_num_eq(got, n):
+        return args
+    else:
+        return xae_raise_arity("function", n, got)
+
+# True when a 2D rectangle (rows rows of w bytes, row r at off + r * st) fits a len-byte vector, by the compiled
+# runtime's rule: off <= len always, and with rows > 0 and w > 0 also w <= len - off and, compared by division so
+# no product can overflow, (rows - 1) * st <= len - off - w. All arguments are non-negative fixnums.
+def xae_span2d_ok(vlen: int, off: int, st: int, w: int, rows: int) -> bool:
+    if (off > vlen):
+        return None
+    elif (al_num_eq(rows, 0) or al_num_eq(w, 0)):
+        return True
+    elif (w > (vlen - off)):
+        return None
+    elif (al_num_eq(rows, 1) or al_num_eq(st, 0)):
+        return True
+    else:
+        return al_bool(((rows - 1) <= al_wrap((((vlen - off) - w) // st))))
+
+# Copy a string into rows of a u8-vec with the compiled checks and error order (u8-vec, string, fixnum offset,
+# stride and row count, all non-negative, rectangle inside the vector), then the native copy.
+def xae_b_u8_vec_copy_str_2d(args, genv):
+    xae_arity_exact(args, 5, "u8-vec-copy-str-2d")
+    v = xae_expect_u8vec(head(args), "u8-vec-copy-str-2d")
+    s = xae_expect_str(nth(4, args), "u8-vec-copy-str-2d")
+    off = xae_expect_cidx(nth(1, args), "u8-vec-copy-str-2d")
+    st = xae_expect_cidx(nth(2, args), "u8-vec-copy-str-2d")
+    rows = xae_expect_cidx(nth(3, args), "u8-vec-copy-str-2d")
+    if ((off < 0) or
+        (st < 0) or
+        (rows < 0) or
+        (not al_truthy(xae_span2d_ok(al_len(v), off, st, al_len(s), rows)))):
+        return xae_raise("Index out of bounds")
+    else:
+        return u8_vec_copy_str_2d(v, off, st, rows, s)
+
+# Blit a rectangle between u8-vecs with the compiled checks and error order (destination then source u8-vec, six
+# non-negative fixnum counts, both rectangles inside their vectors), then the native blit, which reads the source as
+# it was before the call even when it is the destination itself.
+def xae_b_u8_vec_blit_2d(args, genv):
+    xae_arity_exact(args, 8, "u8-vec-blit-2d")
+    d = xae_expect_u8vec(head(args), "u8-vec-blit-2d")
+    s = xae_expect_u8vec(nth(3, args), "u8-vec-blit-2d")
+    doff = xae_expect_cidx(nth(1, args), "u8-vec-blit-2d")
+    dst = xae_expect_cidx(nth(2, args), "u8-vec-blit-2d")
+    soff = xae_expect_cidx(nth(4, args), "u8-vec-blit-2d")
+    sst = xae_expect_cidx(nth(5, args), "u8-vec-blit-2d")
+    w = xae_expect_cidx(nth(6, args), "u8-vec-blit-2d")
+    rows = xae_expect_cidx(nth(7, args), "u8-vec-blit-2d")
+    if ((doff < 0) or
+        (dst < 0) or
+        (soff < 0) or
+        (sst < 0) or
+        (w < 0) or
+        (rows < 0) or
+        (not al_truthy(xae_span2d_ok(al_len(d), doff, dst, w, rows))) or
+        (not al_truthy(xae_span2d_ok(al_len(s), soff, sst, w, rows)))):
+        return xae_raise("Index out of bounds")
+    else:
+        return u8_vec_blit_2d(d, doff, dst, s, soff, sst, w, rows)
 
 # Builtin handler for u8-vec-find checking target byte range and start offset in 0..len before scanning.
 def xae_b_u8_vec_find(args, genv):

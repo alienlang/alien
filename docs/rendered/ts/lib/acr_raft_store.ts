@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 74 fns, 6 structs | 21 effectful]
+// [Alien pure view (ts) | 83 fns, 6 structs | 21 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -199,12 +199,12 @@ export namespace acr_raft_store {
     return (al_wrap((al_at(s, off) << 24n)) | (al_wrap((al_at(s, al_wrap((off + 1n))) << 16n)) | (al_wrap((al_at(s, al_wrap((off + 2n))) << 8n)) | al_at(s, al_wrap((off + 3n))))));
   }
 
-  /** Decode a non-negative 64-bit big-endian integer (or -1 sentinel) at off. */
+  /** Decode an unsigned 60-bit big-endian integer at off, returning -1 if >= 2^60. */
   // local
-  function decI64(s: string, off: bigint): bigint {
+  function decU60(s: string, off: bigint): bigint {
     const hi = decU32(s, off);
     const lo = decU32(s, al_wrap((off + 4n)));
-    if (((hi === 4294967295n) && (lo === 4294967295n))) {
+    if ((hi >= 268435456n)) {
       return -1n;
     } else {
       return (al_wrap((hi << 32n)) | lo);
@@ -250,7 +250,7 @@ export namespace acr_raft_store {
     return (encU32(al_len(vs)) + encI64List(vs, null));
   }
 
-  /** Decode count i64 voter IDs starting at off. */
+  /** Decode count non-negative 60-bit voter IDs starting at off. */
   // local
   function decVotersLoop(s: string, off: bigint, end: bigint, rem: bigint, acc: readonly bigint[]): [readonly bigint[], bigint] | null {
     if ((rem === 0n)) {
@@ -258,7 +258,12 @@ export namespace acr_raft_store {
     } else if ((al_wrap((off + 8n)) > end)) {
       return null;
     } else {
-      return decVotersLoop(s, al_wrap((off + 8n)), end, al_wrap((rem - 1n)), cons(decI64(s, off), acc));
+      const vid = decU60(s, off);
+      if ((vid < 0n)) {
+        return null;
+      } else {
+        return decVotersLoop(s, al_wrap((off + 8n)), end, al_wrap((rem - 1n)), cons(vid, acc));
+      }
     }
   }
 
@@ -304,17 +309,17 @@ export namespace acr_raft_store {
     }
   }
 
-  /** Decode one WalEntry at off within [off, end). */
+  /** Decode one WalEntry at off within [off, end), enforcing non-negative term and index >= 1. */
   // local
   function decWalEntry(s: string, off: bigint, end: bigint): [WalEntry, bigint] | null {
     if ((al_wrap((off + 18n)) > end)) {
       return null;
     } else {
-      const tm = decI64(s, off);
-      const idx = decI64(s, al_wrap((off + 8n)));
+      const tm = decU60(s, off);
+      const idx = decU60(s, al_wrap((off + 8n)));
       const tlen = decU16(s, al_wrap((off + 16n)));
       const tEnd = al_wrap((al_wrap((off + 18n)) + tlen));
-      if ((tEnd > end)) {
+      if (((tm < 0n) || (idx < 1n) || (tEnd > end))) {
         return null;
       } else {
         const kr = decStr(s, tEnd, end);
@@ -421,11 +426,11 @@ export namespace acr_raft_store {
     if ((al_wrap((off + 17n)) > end)) {
       return null;
     } else {
-      const tm = decI64(s, off);
+      const tm = decU60(s, off);
       const hv = al_at(s, al_wrap((off + 8n)));
-      const vf = decI64(s, al_wrap((off + 9n)));
+      const vf = decU60(s, al_wrap((off + 9n)));
       const vr = decVoters(s, al_wrap((off + 17n)), end);
-      if (((vr === null) || (hv > 1n))) {
+      if (((vr === null) || (tm < 0n) || (hv > 1n) || ((hv === 1n) && (vf < 0n)))) {
         return null;
       } else {
         return [tm, ((hv === 1n) ? vf : null), head(vr), tail(vr)];
@@ -653,13 +658,36 @@ export namespace acr_raft_store {
     readonly lastIdx: bigint;
   }
 
-  /** Drop entries with index > keep-idx from log map. */
+  /** Drop entries with index > keep-idx from log map in O(|m|) time for sparse/gapped logs. */
   // local
-  function dropAfterLoop(m: ReadonlyMap<bigint, WalEntry>, idx: bigint, hi: bigint): ReadonlyMap<bigint, WalEntry> {
+  function dropAfterKeys(ks: readonly bigint[], m: ReadonlyMap<bigint, WalEntry>, keep: bigint): ReadonlyMap<bigint, WalEntry> {
+    if ((ks === null)) {
+      return m;
+    } else {
+      const k = head(ks);
+      return dropAfterKeys(tail(ks), ((k > keep) ? mapDel(m, k) : m), keep);
+    }
+  }
+
+  /** Drop entries in [idx, hi] from log map directly when the span is small relative to |m|. */
+  // local
+  function dropAfterDense(m: ReadonlyMap<bigint, WalEntry>, idx: bigint, hi: bigint): ReadonlyMap<bigint, WalEntry> {
     if ((idx > hi)) {
       return m;
     } else {
-      return dropAfterLoop((m.has(idx) ? mapDel(m, idx) : m), al_wrap((idx + 1n)), hi);
+      return dropAfterDense((m.has(idx) ? mapDel(m, idx) : m), al_wrap((idx + 1n)), hi);
+    }
+  }
+
+  /** Drop entries with index > keep from m in O(min(hi - keep, |m|)) time. */
+  // local
+  function dropAfter(m: ReadonlyMap<bigint, WalEntry>, keep: bigint, hi: bigint): ReadonlyMap<bigint, WalEntry> {
+    if ((hi <= keep)) {
+      return m;
+    } else if ((al_wrap((hi - keep)) <= al_len(m))) {
+      return dropAfterDense(m, al_wrap((keep + 1n)), hi);
+    } else {
+      return dropAfterKeys(mapKeys(m), m, keep);
     }
   }
 
@@ -707,12 +735,16 @@ export namespace acr_raft_store {
         if ((!(n === 9n))) {
           return null;
         } else {
-          const keep = decI64(body, 1n);
-          const m1 = dropAfterLoop(replayaccLog(acc), al_wrap((keep + 1n)), replayaccLastIdx(acc));
-          return replayaccWithLastIdx(
-            replayaccWithLog(acc, m1),
-            ((keep < replayaccLastIdx(acc)) ? keep : replayaccLastIdx(acc))
-          );
+          const keep = decU60(body, 1n);
+          if ((keep < 0n)) {
+            return null;
+          } else {
+            const m1 = dropAfter(replayaccLog(acc), keep, replayaccLastIdx(acc));
+            return replayaccWithLastIdx(
+              replayaccWithLog(acc, m1),
+              ((keep < replayaccLastIdx(acc)) ? keep : replayaccLastIdx(acc))
+            );
+          }
         }
       } else {
         return null;
@@ -799,7 +831,7 @@ export namespace acr_raft_store {
           return (al_bool((!(er === null))) && al_bool((tail(er) === n)));
         }
       } else if ((typ === 3n)) {
-        return al_bool((n === 9n));
+        return (al_bool((n === 9n)) && al_bool((decU60(body, 1n) >= 0n)));
       } else {
         return null;
       }
@@ -918,13 +950,91 @@ export namespace acr_raft_store {
     }
   }
 
-  /** Collect chronological WalEntry list for indices in (snap-idx, last-idx]. */
+  /** Collect map keys strictly greater than snap-idx. */
   // local
-  function collectPostSnap(m: ReadonlyMap<bigint, WalEntry>, idx: bigint, hi: bigint, acc: readonly WalEntry[]): readonly WalEntry[] {
+  function postSnapKeys(ks: readonly bigint[], snapIdx: bigint, acc: readonly bigint[]): readonly bigint[] {
+    if ((ks === null)) {
+      return acc;
+    } else {
+      const k = head(ks);
+      return postSnapKeys(tail(ks), snapIdx, ((k > snapIdx) ? cons(k, acc) : acc));
+    }
+  }
+
+  /** Reverse-append xs onto tail. */
+  // local
+  function revAppendI64s(xs: readonly bigint[], tail_2: readonly bigint[]): readonly bigint[] {
+    if ((xs === null)) {
+      return tail_2;
+    } else {
+      return revAppendI64s(tail(xs), cons(head(xs), tail_2));
+    }
+  }
+
+  /** Split list xs into two halves (a . b) for O(n log n) merge sort. */
+  // local
+  function splitI64s(xs: readonly bigint[], a: readonly bigint[], b: readonly bigint[]): [readonly bigint[], readonly bigint[]] {
+    if ((xs === null)) {
+      return cons(a, b);
+    } else {
+      return splitI64s(tail(xs), b, cons(head(xs), a));
+    }
+  }
+
+  /** Merge two ascending i64 lists tail-recursively. */
+  // local
+  function mergeI64s(a: readonly bigint[], b: readonly bigint[], acc: readonly bigint[]): readonly bigint[] {
+    if ((a === null)) {
+      return revAppendI64s(acc, b);
+    } else if ((b === null)) {
+      return revAppendI64s(acc, a);
+    } else if ((head(a) <= head(b))) {
+      return mergeI64s(tail(a), b, cons(head(a), acc));
+    } else {
+      return mergeI64s(a, tail(b), cons(head(b), acc));
+    }
+  }
+
+  /** Sort an i64 list in ascending order in O(n log n). */
+  // local
+  function sortI64s(xs: readonly bigint[]): readonly bigint[] {
+    if (((xs === null) || (tail(xs) === null))) {
+      return xs;
+    } else {
+      const sp = splitI64s(xs, null, null);
+      return mergeI64s(sortI64s(sp[0]), sortI64s(sp[1]), null);
+    }
+  }
+
+  /** Gather WalEntry records for sorted ascending indices ks. */
+  // local
+  function collectByKeys(m: ReadonlyMap<bigint, WalEntry>, ks: readonly bigint[], acc: readonly WalEntry[]): readonly WalEntry[] {
+    if ((ks === null)) {
+      return reverse(acc);
+    } else {
+      return collectByKeys(m, tail(ks), cons((m.get(head(ks)) ?? null), acc));
+    }
+  }
+
+  /** Collect chronological WalEntry list for dense contiguous indices in [idx, hi] without sorting. */
+  // local
+  function collectPostSnapDense(m: ReadonlyMap<bigint, WalEntry>, idx: bigint, hi: bigint, acc: readonly WalEntry[]): readonly WalEntry[] {
     if ((idx > hi)) {
       return reverse(acc);
     } else {
-      return collectPostSnap(m, al_wrap((idx + 1n)), hi, (m.has(idx) ? cons((m.get(idx) ?? null), acc) : acc));
+      return collectPostSnapDense(m, al_wrap((idx + 1n)), hi, (m.has(idx) ? cons((m.get(idx) ?? null), acc) : acc));
+    }
+  }
+
+  /** Collect chronological WalEntry list for indices > snap-idx: O(n) dense fast path, O(|m| log |m|) sparse fallback. */
+  // local
+  function collectPostSnap(m: ReadonlyMap<bigint, WalEntry>, snapIdx: bigint, hi: bigint): readonly WalEntry[] {
+    if (((hi <= snapIdx) || (al_len(m) === 0n))) {
+      return null;
+    } else if ((al_wrap((hi - snapIdx)) <= al_wrap((2n * al_len(m))))) {
+      return collectPostSnapDense(m, al_wrap((snapIdx + 1n)), hi, null);
+    } else {
+      return collectByKeys(m, sortI64s(postSnapKeys(mapKeys(m), snapIdx, null)), null);
     }
   }
 
@@ -936,10 +1046,10 @@ export namespace acr_raft_store {
       return err("corrupted snap.bin header or crc");
     } else {
       const end = al_wrap((n - 4n));
-      const sidx = decI64(blob, 4n);
-      const stm = decI64(blob, 12n);
+      const sidx = decU60(blob, 4n);
+      const stm = decU60(blob, 12n);
       const vr = decVoters(blob, 20n, end);
-      if (((vr === null) || (al_wrap((tail(vr) + 4n)) > end))) {
+      if (((sidx < 0n) || (stm < 0n) || (vr === null) || (al_wrap((tail(vr) + 4n)) > end))) {
         return err("corrupted snap.bin voters");
       } else {
         const kcnt = decU32(blob, tail(vr));
@@ -1113,7 +1223,7 @@ export namespace acr_raft_store {
             return err(e);
           }
           if (false) {
-            const es = collectPostSnap(replayaccLog(acc1), al_wrap((al_at(sp, 0n) + 1n)), replayaccLastIdx(acc1), null);
+            const es = collectPostSnap(replayaccLog(acc1), al_at(sp, 0n), replayaccLastIdx(acc1));
             return ok(
               cons(
                 makeRaftrecovered(

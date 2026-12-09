@@ -1,0 +1,188 @@
+;;; examples/alien_browser/v8_e2e_demo.aln -- Live Loopback HTTP/3 (QUIC) + V8 Real-Web Engine + TTF + DevTools + Wasm Sandbox E2E (Gate 16)
+;;; Build & run: build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/v8_e2e_demo.aln --bin /tmp/ab_v8 && /tmp/ab_v8 --call main
+;;; Exercises live end-to-end:
+;;;   1. Real loopback RFC 9000/9114 HTTP/3 QUIC (`acr_h3` <-> `net_live/net-live-fetch-h3`) serving a messy modern
+;;;      HTML+CSS+JS page with `<weird-tag>`, ES2024 `import`, CSS Grid, and an interactive JS counter.
+;;;   2. Real SIL OFL 1.1 subsetted TrueType fonts (`examples/alien_browser/web/fonts/{sans,bold,mono}.ttf`) loaded into
+;;;      `web_engine/web-load-page` and painted at 2x HiDPI via `web_engine/web-paint-page!`.
+;;;   3. Title, ignored unknown tag, skipped ES2024 script, basic JS DOM mutation, live `web-click-page` button state
+;;;      increment, read-only `devtools-inspect-page` JSON, and zero-import `wasm-plugin-run-bytes` transform.
+
+(import result :as res)
+(import raster :as r)
+(import ttf :as ttf)
+(import json :as json)
+(import acr_quic :as q)
+(import acr_h3 :as h3)
+(import browser.limits :as lim)
+(import browser.verify_sec :as vs)
+(import browser.sec_url :as u)
+(import browser.net_cache :as nc)
+(import browser.glyph_atlas :as ga)
+(import browser.web_engine :as we)
+(import browser.devtools :as dt)
+(import browser.wasm_plugin :as wp)
+
+;; Realistic messy HTML+CSS+JS page served over live loopback HTTP/3 QUIC.
+(def- sample-v8-html () -> str
+  (cat "<!doctype html><html><head><title>AlienBrowser V8 Live</title>"
+       "<style>@layer base { @keyframes glow { from { opacity: 0.5; } to { opacity: 1; } } "
+       "body { background: #f6f8fa; color: #1f2328; margin: 0; font-family: sans-serif; } "
+       ".card { max-width: 640px; margin: 24px auto; padding: 20px; background: #ffffff; border-radius: 8px; } "
+       ".grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; } "
+       ".tile { padding: 12px; background: #eaeef2; border-radius: 6px; }</style></head>"
+       "<body><div class=\"card\"><weird-tag data-v=\"8\"><h1>AlienBrowser V8</h1></weird-tag>"
+       "<div class=\"grid\"><div class=\"tile\"><p id=\"status\">Booting...</p></div>"
+       "<div class=\"tile\"><p id=\"count\">Clicks: 0</p></div></div>"
+       "<p><button id=\"inc\" onclick=\"n = n + 1; document.getElementById('count').textContent = 'Clicks: ' + n;\">Increment</button></p>"
+       "<p><a href=\"/docs/v8\">Read V8 Docs</a></p></div>"
+       "<script>import { analytics } from './esm.js'; class Ignored { run(x){ return x?.y; } }</script>"
+       "<script>let n = 0; document.getElementById('status').textContent = 'JS Ready';</script>"
+       "</body></html>"))
+
+;; Loopback HTTP/3 request handler serving the messy HTML+CSS+JS webpage at /v8.
+(def- h3-v8-handler ((req h3/H3Request)) -> h3/H3Response
+  (if (equal (h3/h3request-path req) "/v8")
+    (h3/make-h3response 200
+      (list (cons "content-type" "text/html; charset=utf-8")
+            (cons "x-content-type-options" "nosniff"))
+      (sample-v8-html))
+    (h3/make-h3response 404 (list (cons "content-type" "text/plain")) "not found")))
+
+;; Print failure detail and return 1 on mismatch, or 0 on success.
+(def- check ((ok bool) (msg str)) -> i64 !io
+  (if ok
+    0
+    (progn (print (cat "[FAIL] v8_e2e_demo: " msg "\n")) 1)))
+
+;; Load and parse one SIL OFL 1.1 subsetted TTF font file from disk, returning nil on parse error.
+(def- load-ttf ((path str)) -> (? ttf/TtfFont) !fs-ro
+  (match (ttf/ttf-parse (read-file path))
+    ((res/Ok f) f)
+    ((res/Err _) nil)))
+
+;; True when any WebBox text contains sub-s.
+(def- boxes-have-text? ((bs (vec we/WebBox)) (i i64) (n i64) (sub-s str)) -> bool
+  (cond ((>= i n) nil)
+        ((>= (string-find (we/webbox-text (at bs i)) sub-s 0) 0) t)
+        (t (boxes-have-text? bs (+ i 1) n sub-s))))
+
+;; Return the first WebBox whose dom-id equals did, or nil.
+(def- boxes-find-id ((bs (vec we/WebBox)) (i i64) (n i64) (did str)) -> (? we/WebBox)
+  (cond ((>= i n) nil)
+        ((equal (we/webbox-dom-id (at bs i)) did) (at bs i))
+        (t (boxes-find-id bs (+ i 1) n did))))
+
+;; True when any pixel in RGBA buffer differs from the first pixel.
+(def- buf-nonblank? ((buf u8-vec) (i i64) (n i64) (r0 i64) (g0 i64) (b0 i64)) -> bool
+  (cond ((>= i n) nil)
+        ((or (not (= (u8-vec-ref buf i) r0))
+             (not (= (u8-vec-ref buf (+ i 1)) g0))
+             (not (= (u8-vec-ref buf (+ i 2)) b0))) t)
+        (t (buf-nonblank? buf (+ i 4) n r0 g0 b0))))
+
+;; Pack a list of byte values into a raw binary string for Wasm module construction.
+(def- pack-bytes ((xs (list i64)) (sb !strbuf)) -> str
+  (if (null xs)
+    (strbuf-to-str sb)
+    (pack-bytes (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+;; Zero-import Wasm byte-slice module exporting `xf(in_off, in_len, out_off, out_cap) -> out_len` (XOR 0x01).
+(def- wasm-xor-module () -> str
+  (pack-bytes (list 0 97 115 109 1 0 0 0
+                    1 9 1 96 4 127 127 127 127 1 127
+                    3 2 1 0
+                    5 3 1 0 1
+                    7 6 1 2 120 102 0 0
+                    10 56 1 54 1 1 127
+                    2 64 3 64
+                    32 4 32 1 79 13 1
+                    32 4 32 3 79 13 1
+                    32 2 32 4 106 32 0 32 4 106 45 0 0 65 1 115 58 0 0
+                    32 4 65 1 106 33 4 12 0
+                    11 11 32 4 11)
+    (strbuf-new 128)))
+
+;; Fetch a URL over live pinned HTTP/3 QUIC with URL validation and response-size cap.
+(def- fetch-h3-pinned ((raw-url str) (pinned-pub str) (upol u/UrlPolicy) (lims lim/BrowserLimits))
+    -> (res/Result h3/H3Response str) (!io !fs-ro !actors !try)
+  (match (u/sec-url-parse raw-url upol)
+    ((res/Err e) (res/Err e))
+    ((res/Ok su)
+     (cond
+       ((not (= (u/safeurl-scheme-id su) (vs/SCHEME-HTTPS))) (res/Err "ERR_H3_SCHEME"))
+       ((not (= (len pinned-pub) 32)) (res/Err "ERR_H3_PIN"))
+       (t
+        (let* ((cfg (q/quic-client-config pinned-pub "h3"))
+               (cl0 (h3/acr-h3-connect "127.0.0.1" (u/safeurl-port su) cfg 10000)))
+          (if (null cl0)
+            (res/Err "ERR_H3_CONNECT")
+            (let* ((auth (cat "127.0.0.1:" (str (u/safeurl-port su))))
+                   (cl (h3/acr-h3-client-with-authority cl0 auth)))
+              (if (null cl)
+                (progn (h3/acr-h3-close cl0) (res/Err "ERR_H3_AUTHORITY"))
+                (let* ((resp (h3/acr-h3-request-cap cl "GET" (u/safeurl-path su)
+                               (list (cons "user-agent" "AlienBrowser/8.0")) "" 10000
+                               (lim/browserlimits-max-response-bytes lims)))
+                       (_ (h3/acr-h3-close cl)))
+                  (if (null resp) (res/Err "ERR_H3_TIMEOUT") (res/Ok resp))))))))))))
+
+;; Entry point: run live HTTP/3 QUIC -> V8 Real-Web Engine -> TTF HiDPI paint -> DevTools -> Wasm sandbox E2E.
+(def main () -> i64 (!io !fs-ro !actors !try !dyn)
+  (let* ((lims (lim/browser-default-limits))
+         (upol (u/make-urlpolicy t t t 2048))
+         (id (q/quic-new-identity))
+         (pub (q/quicidentity-pub id))
+         (scfg (q/quic-server-config id "h3"))
+         (hsrv (h3/acr-h3-start "127.0.0.1" 0 scfg h3-v8-handler)))
+    (if (null hsrv)
+      (progn (print "[FAIL] v8_e2e_demo: acr-h3-start failed\n") 1)
+      (let* ((hport (h3/acr-h3-port hsrv))
+             (hurl (cat "https://127.0.0.1:" (str hport) "/v8"))
+             (h3-res (fetch-h3-pinned hurl pub upol lims))
+             (_ (h3/acr-h3-stop hsrv)))
+        (match h3-res
+          ((res/Err e) (progn (print (cat "[FAIL] v8_e2e_demo H3 fetch: " e "\n")) 1))
+          ((res/Ok resp)
+           (let* ((f0 (check (= (h3/h3response-status resp) 200) "H3 status 200"))
+                  (fsans (load-ttf "examples/alien_browser/web/fonts/sans.ttf"))
+                  (fbold (load-ttf "examples/alien_browser/web/fonts/bold.ttf"))
+                  (fmono (load-ttf "examples/alien_browser/web/fonts/mono.ttf"))
+                  (f1 (+ f0 (check (and (not (null fsans)) (not (null fbold)) (not (null fmono)))
+                              "load SIL OFL 1.1 subsetted TTFs (sans/bold/mono)")))
+                  (asans (ga/glyph-atlas-new))
+                  (abold (ga/glyph-atlas-new))
+                  (amono (ga/glyph-atlas-new))
+                  (pg (we/web-load-page hurl (h3/h3response-body resp) 800 450 nil
+                        fsans asans fbold abold fmono amono lims))
+                  (bs (we/webpage-boxes pg))
+                  (f2 (+ f1 (check (and (equal (we/webpage-title pg) "AlienBrowser V8 Live")
+                                        (>= (we/webpage-ignored-tags pg) 1)
+                                        (>= (we/webpage-scripts-skipped pg) 1)
+                                        (>= (we/webpage-scripts-ran pg) 1)
+                                        (boxes-have-text? bs 0 (len bs) "JS Ready"))
+                              "title + ignored tag + skipped ES2024 + live JS DOM")))
+                  (btn (boxes-find-id bs 0 (len bs) "inc"))
+                  (ck (if (null btn) (vec pg "" "" nil)
+                        (we/web-click-page pg (+ (we/webbox-x btn) 4) (+ (we/webbox-y btn) 4) 0
+                          fsans asans fbold abold fmono amono lims)))
+                  (pg1 (at ck 0))
+                  (bs1 (we/webpage-boxes pg1))
+                  (f3 (+ f2 (check (and (at ck 3) (boxes-have-text? bs1 0 (len bs1) "Clicks: 1"))
+                              "web-click-page button increments counter")))
+                  (rep (dt/devtools-inspect-page pg1 (list 140 160)))
+                  (dtj (dt/devtools-summary-json rep))
+                  (f4 (+ f3 (check (and (car (json/parse dtj)) (>= (string-find dtj "\"kind\":\"html\"" 0) 0))
+                              "devtools-inspect-page valid JSON")))
+                  (wres (wp/wasm-plugin-run-bytes (nc/CAP-WASM) (wasm-xor-module) "xf" "V8OK" 0 1024 32 lims))
+                  (f5 (+ f4 (check (match wres
+                                     ((res/Ok sr) (equal (wp/wasmsliceresult-out-bytes sr) "W9NJ"))
+                                     ((res/Err _) nil))
+                              "wasm-plugin-run-bytes zero-import transform")))
+                  (buf (we/web-paint-page! (r/buf-make 800 450) 800 450 32 0 pg1
+                         fsans asans fbold abold fmono amono))
+                  (f6 (+ f5 (check (buf-nonblank? buf 4 (* 800 450 4) (u8-vec-ref buf 0) (u8-vec-ref buf 1) (u8-vec-ref buf 2))
+                              "HiDPI 2x web-paint-page! non-blank RGBA"))))
+             (if (= f6 0)
+               (progn (print "[PASS] v8_e2e_demo: Live H3 QUIC + V8 Real-Web + TTF HiDPI + DevTools + Wasm Sandbox E2E PASSED!\n") 0)
+               f6))))))))

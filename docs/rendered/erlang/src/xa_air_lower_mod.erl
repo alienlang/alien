@@ -487,9 +487,9 @@ xa_air_l_cmod_wrap_param_guards_rev(Rparams, Rptypes, Body, Cmod) ->
             xa_air_l_cmod_wrap_param_guards_rev(al_cdr(Rparams), al_cdr(Rptypes), Nbody, Cmod)
     end.
 
-%% The struct/ADT guards are emitted as source calls to `__xa_b_*` aliases and special forms (and bind
-%% `__air_ret`/`__air_tag`). A user parameter with one of these names would capture them, so such params
-%% are alpha-renamed first.
+%% The struct/ADT and linear-length guards are emitted as source calls to pure `__xa_b_*` aliases and special forms
+%% (and bind `__air_ret`/`__air_tag`). A user parameter with one of these names would capture them, so such params
+%% are alpha-renamed first; the self-tail guard bypass (`xa-air-l-s1-pure-p`) also reads this list as the pure set.
 % -spec xa_air_l_cmod_guard_reserved_names() -> xa_air_l_str_list().
 xa_air_l_cmod_guard_reserved_names() ->
     [
@@ -513,6 +513,12 @@ xa_air_l_cmod_guard_reserved_names() ->
         "__xa_b_symbolp",
         "__xa_b_pairp",
         "__xa_b_not",
+        "__xa_b_=",
+        "__xa_b_+",
+        "__xa_b_*",
+        "__xa_b_fx-",
+        "__xa_b_fxmod",
+        "__xa_b_fx/",
         "__xa_b_functionp",
         "__xa_b_mapp",
         "__xa_b_slicep",
@@ -3111,7 +3117,7 @@ xa_air_l_cw_run(Ks, Vs, Ctx) ->
                                                                                 xa_air_l_cw_run(xa_air_l_cw_push_seq(al_nth(2, Fr), al_car(Br_2), Rem), al_cdr(Vs), al_cdr(Br_2));
                                                                                 false -> case (Tag =:= thread) of
                                                                                     true -> xa_air_l_cw_thread(al_nth(1, Fr), al_nth(2, Fr), Rem, Vs, Ctx);
-                                                                                    false -> case ((Tag =:= rput) orelse (Tag =:= rget) orelse (Tag =:= rlit)) of
+                                                                                    false -> case ((Tag =:= rput) orelse (Tag =:= rget) orelse (Tag =:= rlit) orelse (Tag =:= vop)) of
                                                                                         true -> R = xa_rec_cw_step(Fr, Vs, Ctx),
                                                                                         xa_air_l_cw_run(Rem, al_car(R), al_cdr(R));
                                                                                         false -> xa_air_l_cw_run(Rem, Vs, Ctx)
@@ -3793,10 +3799,10 @@ xa_air_l_cw_dropped_kst(Rnames, Cg, Proofs, Acc) ->
                 false -> nil
             end,
             Nacc = case is_number(Pl) of
-                true -> al_cons([Pn, 104, Pl], xa_append_fast(Sacc, Acc));
+                true -> [[Pn, vs, al_cons(104, Pl)] | al_cons([Pn, 104, Pl], xa_append_fast(Sacc, Acc))];
                 false -> case (not (Oknd =:= nil orelse Oknd =:= [])) of
                     true -> al_cons([Pn, opt, Oknd], Acc);
-                    false -> Acc
+                    false -> xa_vlin_sv_cw_dropped_vs(Pn, G, Ok, Acc)
                 end
             end,
             xa_air_l_cw_dropped_kst(
@@ -4371,27 +4377,30 @@ xa_air_l_rcc_head(E) ->
         false -> nil
     end.
 
-%% 2 for a binary f64 builtin H->L lowering consumes unboxed (arithmetic, comparison), 1 for a unary one
+%% Arity of an f64 builtin H->L lowering consumes unboxed: ternary fused ops, binary arithmetic/comparison, or unary
 %% (`f64sqrt`, `f64->str`, and the conversions `f64->int`, `int` and `f64->bits`), else 0 (user functions shadow
 %% builtins).
 xa_air_l_rcc_f64_op_class(Hn, FnSigs) ->
     case al_truthy(xa_sb_has_p(Hn, FnSigs)) of
         true -> 0;
-        false -> case ((Hn =:= "f64+") orelse
-            (Hn =:= "f64-") orelse
-            (Hn =:= "f64*") orelse
-            (Hn =:= "f64/") orelse
-            (Hn =:= "f64<") orelse
-            (Hn =:= "f64>") orelse
-            (Hn =:= "f64=")) of
-            true -> 2;
-            false -> case ((Hn =:= "f64sqrt") orelse
-                (Hn =:= "f64->str") orelse
-                (Hn =:= "f64->int") orelse
-                (Hn =:= "int") orelse
-                (Hn =:= "f64->bits")) of
-                true -> 1;
-                false -> 0
+        false -> case ((Hn =:= "f64-fma") orelse (Hn =:= "f32-fma")) of
+            true -> 3;
+            false -> case ((Hn =:= "f64+") orelse
+                (Hn =:= "f64-") orelse
+                (Hn =:= "f64*") orelse
+                (Hn =:= "f64/") orelse
+                (Hn =:= "f64<") orelse
+                (Hn =:= "f64>") orelse
+                (Hn =:= "f64=")) of
+                true -> 2;
+                false -> case ((Hn =:= "f64sqrt") orelse
+                    (Hn =:= "f64->str") orelse
+                    (Hn =:= "f64->int") orelse
+                    (Hn =:= "int") orelse
+                    (Hn =:= "f64->bits")) of
+                    true -> 1;
+                    false -> 0
+                end
             end
         end
     end.
@@ -4411,7 +4420,9 @@ xa_air_l_rcc_known_f64_p(E, Fpar, FnSigs) ->
                     false -> case al_truthy(xa_sb_has_p(Hn, FnSigs)) of
                         true -> Rg = al_nth(3, xa_sb_get_val(Hn, FnSigs)),
                         ((is_list(Rg) andalso Rg =/= []) andalso al_null(al_cdr(Rg)) andalso (al_car(Rg) =:= "f64"));
-                        false -> ((Hn =:= "f64+") orelse
+                        false -> ((Hn =:= "f64-fma") orelse
+                            (Hn =:= "f32-fma") orelse
+                            (Hn =:= "f64+") orelse
                             (Hn =:= "f64-") orelse
                             (Hn =:= "f64*") orelse
                             (Hn =:= "f64/") orelse
@@ -4528,9 +4539,12 @@ end) | al_cons(al_cons(A, case al_truthy(xa_air_l_rcc_known_f64_tails_p([B], Fpa
     true -> f64;
     false -> none
 end), Stk)];
-        false -> case ((Cls =:= 1) andalso (is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
-            true -> al_cons(al_cons(al_car(Args), f64), Stk);
-            false -> xa_air_l_rcc_push_none(Args, Stk)
+        false -> case ((Cls =:= 3) andalso (xa_list_len(Args) =:= 3)) of
+            true -> xa_air_l_rcc_push_none_ctx(Args, f64, Stk);
+            false -> case ((Cls =:= 1) andalso (is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
+                true -> al_cons(al_cons(al_car(Args), f64), Stk);
+                false -> xa_air_l_rcc_push_none(Args, Stk)
+            end
         end
     end.
 
@@ -5053,7 +5067,7 @@ xa_air_l_cw_apply(Sd, Cmod, Tfn) ->
     FnSigs = al_nth(0, Sd),
     Defs = al_nth(1, Sd),
     case ((not al_null(xa_cmod_trace_fn(Cmod))) orelse al_truthy(xa_cmod_no_typecheck_p(Cmod))) of
-        true -> [FnSigs, xa_air_l_cw_strip_defs(Defs, nil)];
+        true -> [FnSigs, xa_vlin_sv_strip_defs(Defs, Cmod)];
         false ->
             Locals = xa_cmod_xcmlocals(Cmod),
             Exports = xa_air_l_cw_export_set(xa_cmod_xcmexports(Cmod), #{}),
@@ -5064,7 +5078,7 @@ xa_air_l_cw_apply(Sd, Cmod, Tfn) ->
             end,
             Cands = xa_air_l_dual_merge(maps:keys(Dset), Dset, Cands0),
             case ((al_len(Cands) =:= 0) andalso (not al_truthy(xa_air_l_cw_any_retguard_p(Defs, Tfn)))) of
-                true -> [FnSigs, xa_air_l_cw_strip_defs(Defs, nil)];
+                true -> [FnSigs, xa_vlin_sv_strip_defs(Defs, Cmod)];
                 false ->
                     Sqs = xa_air_l_cw_setq_sets(Defs, nil),
                     Sr = xa_cwh_solve(Defs, Sqs, Cands, FnSigs, xa_cwh_elig(Defs, Locals, Exports, Tfn, #{})),
@@ -5507,14 +5521,26 @@ xa_air_l_scan_cmod(Cmod0, TopFn, ExtSigs) ->
 %% Marks every definition of an `-O2` module for the AIR-L loop pass (field 14: `'acr-preempt` under preemptive ACR,
 %% else `t`, wasm32 included via SIMD128); lowering turns it into function attributes.
 xa_air_l_loop_opt_apply(Sd, Cmod) ->
-    case (not al_truthy(xa_cmod_o2_p(Cmod))) of
-        true -> Sd;
-        false ->
-            Tag = case al_truthy(xa_cmod_acr_preempt_p(Cmod)) of
+    Lo = case al_truthy(xa_cmod_o2_p(Cmod)) of
+        true ->
+            case al_truthy(xa_cmod_acr_preempt_p(Cmod)) of
                 true -> 'acr-preempt';
                 false -> true
-            end,
-            [al_nth(0, Sd) | al_cons(xa_air_l_loop_opt_defs(al_nth(1, Sd), Tag, nil), al_cdr(al_cdr(Sd)))]
+            end;
+        false -> nil
+    end,
+    Fast = (xa_cmod_fp_contract_key(Cmod) =:= "fp-contract=fast"),
+    case (al_truthy(Lo) orelse al_truthy(Fast)) of
+        true ->
+            [al_nth(0, Sd) | al_cons(xa_air_l_loop_opt_defs(
+    al_nth(1, Sd),
+    case al_truthy(Fast) of
+        true -> al_cons('fp-contract-fast', Lo);
+        false -> Lo
+    end,
+    nil
+), al_cdr(al_cdr(Sd)))];
+        false -> Sd
     end.
 
 %% Tail-recursive definition loop of xa-air-l-loop-opt-apply.
@@ -5591,7 +5617,7 @@ xa_air_l_lower_mod_cmod_opts(Cmod, TopFn, Opts) ->
                 false ->
                     Fns0 = al_car(al_cdr(Lr)),
                     Data = al_cdr(al_cdr(Lr)),
-                    Fns = xa_air_l_fix_effects_opts(Fns0, HasExt),
+                    Fns = xa_air_l_tag_mod_locals(xa_air_l_fix_effects_opts(Fns0, HasExt), Cmod, Tfn, CbMap),
                     Mattrs = case al_truthy(HasExt) of
                         true -> ["target-independent", "privileged"];
                         false -> ["target-independent"]

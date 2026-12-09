@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 22 fns, 0 structs | 3 effectful]
+// [Alien pure view (js) | 26 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -70,32 +70,41 @@ function xavElfSmall64(s, off) {
   }
 }
 
-/** Check a canonical fully file-backed PT_LOAD. Its end is bounded by the actual file length. */
+/**
+ * Check a canonical PT_LOAD at program header `ph` whose file part `filesz` is bounded by the actual file length and
+ * whose memory image `memsz` (BSS included) is at least as large.
+ */
 // local
-/** @param {string} s @param {bigint} ph @param {bigint} flags @param {bigint} off @param {bigint} size @returns {boolean} */
-function xavElfLoadP(s, ph, flags, off, size) {
+/** @param {string} s @param {bigint} ph @param {bigint} flags @param {bigint} off @param {bigint} filesz @param {bigint} memsz @returns {boolean} */
+function xavElfLoad2P(s, ph, flags, off, filesz, memsz) {
   const addr = al_wrap((4194304n + off));
   return (
-    al_bool((size >= 0n)) &&
+    al_bool((off >= 0n)) &&
     (
-      al_bool((off <= al_len(s))) &&
+      al_bool((filesz >= 0n)) &&
       (
-        al_bool((size <= al_wrap((al_len(s) - off)))) &&
+        al_bool((memsz >= filesz)) &&
         (
-          al_bool((xavElfLe(s, ph, 4n, 0n, 0n) === 1n)) &&
+          al_bool((off <= al_len(s))) &&
           (
-            al_bool((xavElfLe(s, al_wrap((ph + 4n)), 4n, 0n, 0n) === flags)) &&
+            al_bool((filesz <= al_wrap((al_len(s) - off)))) &&
             (
-              al_bool((xavElfSmall64(s, al_wrap((ph + 8n))) === off)) &&
+              al_bool((xavElfLe(s, ph, 4n, 0n, 0n) === 1n)) &&
               (
-                al_bool((xavElfSmall64(s, al_wrap((ph + 16n))) === addr)) &&
+                al_bool((xavElfLe(s, al_wrap((ph + 4n)), 4n, 0n, 0n) === flags)) &&
                 (
-                  al_bool((xavElfSmall64(s, al_wrap((ph + 24n))) === addr)) &&
+                  al_bool((xavElfSmall64(s, al_wrap((ph + 8n))) === off)) &&
                   (
-                    al_bool((xavElfSmall64(s, al_wrap((ph + 32n))) === size)) &&
+                    al_bool((xavElfSmall64(s, al_wrap((ph + 16n))) === addr)) &&
                     (
-                      al_bool((xavElfSmall64(s, al_wrap((ph + 40n))) === size)) &&
-                      al_bool((xavElfSmall64(s, al_wrap((ph + 48n))) === 4096n))
+                      al_bool((xavElfSmall64(s, al_wrap((ph + 24n))) === addr)) &&
+                      (
+                        al_bool((xavElfSmall64(s, al_wrap((ph + 32n))) === filesz)) &&
+                        (
+                          al_bool((xavElfSmall64(s, al_wrap((ph + 40n))) === memsz)) &&
+                          al_bool((xavElfSmall64(s, al_wrap((ph + 48n))) === 4096n))
+                        )
+                      )
                     )
                   )
                 )
@@ -106,6 +115,100 @@ function xavElfLoadP(s, ph, flags, off, size) {
       )
     )
   );
+}
+
+/** Check a canonical fully file-backed PT_LOAD. Its end is bounded by the actual file length. */
+// local
+/** @param {string} s @param {bigint} ph @param {bigint} flags @param {bigint} off @param {bigint} size @returns {boolean} */
+function xavElfLoadP(s, ph, flags, off, size) {
+  return xavElfLoad2P(s, ph, flags, off, size, size);
+}
+
+/**
+ * True for the ELF identity of the packed and linked x86-64 writers (magic, class, data, version, ET_EXEC, x86-64,
+ * `e_phoff = 64`, header sizes, two program headers, no section headers); `e_entry` is checked by the callers.
+ */
+// local
+/** @param {string} s @returns {boolean} */
+function xavElfIdentP(s) {
+  return (
+    al_bool((xavElfLe(s, 0n, 4n, 0n, 0n) === 1179403647n)) &&
+    (
+      al_bool((xavElfLe(s, 4n, 4n, 0n, 0n) === 65794n)) &&
+      (
+        al_bool((xavElfLe(s, 16n, 4n, 0n, 0n) === 4063234n)) &&
+        (
+          al_bool((xavElfLe(s, 20n, 4n, 0n, 0n) === 1n)) &&
+          (
+            al_bool((xavElfSmall64(s, 32n) === 64n)) &&
+            (
+              al_bool((xavElfSmall64(s, 40n) === 0n)) &&
+              (
+                al_bool((xavElfLe(s, 48n, 4n, 0n, 0n) === 0n)) &&
+                (
+                  al_bool((xavElfLe(s, 52n, 2n, 0n, 0n) === 64n)) &&
+                  (
+                    al_bool((xavElfLe(s, 54n, 2n, 0n, 0n) === 56n)) &&
+                    (
+                      al_bool((xavElfLe(s, 56n, 2n, 0n, 0n) === 2n)) &&
+                      (
+                        al_bool((xavElfLe(s, 58n, 4n, 0n, 0n) === 0n)) &&
+                        al_bool((xavElfLe(s, 62n, 2n, 0n, 0n) === 0n))
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/**
+ * Layout `#(text-end data-off data-filesz data-memsz entry)` of a production-linked x86-64 executable (Section 8.2 of
+ * the W13 design: RX load from offset 0, RW load at the next page with BSS, `e_entry` inside the code interval and
+ * zero padding between the loads), or a zero tuple for any other layout. Used by the W13-D `--image` binding.
+ */
+/** @param {string} s @returns {readonly unknown[]} */
+function xavElfImageLayout(s) {
+  if ((!((al_len(s) >= 192n) && (al_len(s) <= 16777216n) && al_truthy(xavElfIdentP(s))))) {
+    return [0n, 0n, 0n, 0n, 0n];
+  } else {
+    const textEnd = xavElfSmall64(s, 96n);
+    const dataOff = (al_wrap((textEnd + 4095n)) & -4096n);
+    const dataFilesz = al_wrap((al_len(s) - dataOff));
+    const dataMemsz = xavElfSmall64(s, 160n);
+    const entry = xavElfSmall64(s, 24n);
+    if (((textEnd > 192n) &&
+      (dataFilesz >= 0n) &&
+      (entry >= al_wrap((4194304n + 192n))) &&
+      (entry < al_wrap((4194304n + textEnd))) &&
+      al_truthy(xavElfLoad2P(s, 64n, 5n, 0n, textEnd, textEnd)) &&
+      al_truthy(xavElfLoad2P(s, 120n, 6n, dataOff, dataFilesz, dataMemsz)) &&
+      al_truthy(xavElfZeroP(s, 8n, 16n)) &&
+      al_truthy(xavElfZeroP(s, 176n, 192n)) &&
+      al_truthy(xavElfZeroP(s, textEnd, dataOff)))) {
+      return [textEnd, dataOff, dataFilesz, dataMemsz, entry];
+    } else {
+      return [0n, 0n, 0n, 0n, 0n];
+    }
+  }
+}
+
+/** True when bytes `[i, end)` of `s` are all zero (the writer's padding between the two loads). */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} end @returns {boolean} */
+function xavElfZeroP(s, i, end) {
+  if ((i >= end)) {
+    return true;
+  } else if ((al_at(s, i) === 0n)) {
+    return xavElfZeroP(s, al_wrap((i + 1n)), end);
+  } else {
+    return null;
+  }
 }
 
 /** Find text end and table-data start by parsing PT_LOAD. A zero pair denotes an unsupported layout. */
@@ -321,7 +424,6 @@ function xavElfDeadErr(b, nb, bmap, imap, seen, fname) {
 }
 
 /** Resolve a function's jump-table manifest to target blocks exactly as the dispatch verifier does. */
-// local
 /** @param {XaiStrIntMap} l2b @param {string} fname @returns {XaiJtblMap} */
 function xavElfJmap(jtbls, l2b, fname) {
   const [ok, _err, jm, _cl] = xavAmirBuildJtblMap(jtbls, l2b, fname, new Map(), new Map());
@@ -407,14 +509,31 @@ function xavElfEncode(comp, td, code, data, out) {
 
 /** Verify and re-encode the exact same parsed MIR, rejecting AIR-only dumps or unresolved external symbols. */
 /** @param {string} elf @param {string} comp @param {string} td @caps (!fs !exec) @returns {string} */
-function xavElfBindForm(elf, form, comp, td) {
-  if ((head(xavElfPackedLayout(elf)) === 0n)) {
+function xavElfBindForm(elf, form0, comp, td) {
+  const ri = (pairp(form0) ? xavMirDumpRootInfo(head(form0)) : null);
+  const form = (
+    pairp(form0)
+      ? [
+        sym("xa-air-mir-dump"),
+        nth(1n, form0),
+        nth(2n, form0),
+        nth(3n, form0),
+        xavMirDumpStripEvFns(nth(4n, form0))
+      ]
+      : form0
+  );
+  if ((pairp(ri) && (xavListLen(form0) === 6n))) {
+    return "rt-air-v1 requires linked-image verification, not packed ELF binding";
+  } else if ((head(xavElfPackedLayout(elf)) === 0n)) {
     return "unsupported ELF layout (expected closed packed x86-64 ELF)";
-  } else if ((!(pairp(form) &&
-    (xavListLen(form) === 5n) &&
-    al_equal(xavAirId(head(form)), "xa-air-mir-dump") &&
-    pairp(nth(4n, form))))) {
+  } else if ((!(pairp(form0) &&
+    pairp(ri) &&
+    al_truthy(xavMirDumpLenOkP(ri, form0)) &&
+    al_equal(nth(0n, ri), "x64") &&
+    pairp(nth(4n, form0))))) {
     return "ELF binding requires a nonempty x86-64 MIR dump";
+  } else if ((!(xavMirDumpEvErr(nth(1n, ri), nth(4n, form0)) === null))) {
+    return al_str(xavMirDumpEvErr(nth(1n, ri), nth(4n, form0)));
   } else {
     const [ok, msg, _af, _mf, _mi] = xavVerifyAirFormRt(form, xavMakeRtTablesOpts(true));
     const dead = (al_truthy(ok) ? xavElfDeadCodeErr(nth(4n, form)) : "");

@@ -5,7 +5,8 @@
 
 (module mvc.types
   (export
-    MvcEntropy mvcentropy-p mvcentropy-csp-nonce mvcentropy-sid-rand mvcentropy-csrf-mask32 mvc-entropy-make
+    MvcEntropy mvcentropy-p mvcentropy-csp-nonce mvcentropy-csp-proof mvcentropy-sid-rand mvcentropy-csrf-mask32
+    mvc-entropy-make mvc-entropy-from-bytes
     Flash FlashNone FlashNotice FlashAlert flash-message
     SessionData make-sessiondata sessiondata-p sessiondata-sid sessiondata-uid sessiondata-epoch
     sessiondata-abs-exp sessiondata-flash sessiondata-dirty session-anonymous
@@ -14,9 +15,10 @@
     route-policy-make
     MvcCtx make-mvcctx mvcctx-p mvcctx-req mvcctx-env mvcctx-entropy mvcctx-policy mvcctx-effective-method
     mvcctx-path-params mvcctx-query-params mvcctx-body-params mvcctx-session mvcctx-user mvcctx-csrf-token
-    mvcctx-with-env mvcctx-with-user mvcctx-with-session mvcctx-with-csrf-token ctx-user-id ctx-path-param ctx-csrf
+    mvcctx-with-env mvcctx-with-user mvcctx-with-session mvcctx-with-csrf-token mvcctx-with-verified-csrf
+    ctx-user-id ctx-path-param ctx-csrf
     MvcResp make-mvcresp mvcresp-p mvcresp-web mvcresp-session-out mvcresp-flash-out mvc-resp-of
-    StreamAction StreamAppend StreamPrepend StreamReplace StreamUpdate StreamRemove
+    StreamAction StreamAppend StreamPrepend StreamReplace StreamUpdate StreamRemove StreamSetAttrs
     StreamOp streamop-p streamop-channel streamop-seq streamop-action streamop-target-id streamop-frag
     stream-op-make stream-channel-valid-p stream-target-valid-p
     MvcBeforeOutcome mvc-continue mvc-halt)
@@ -25,26 +27,46 @@
   (import mvc.core :as core)
   (import web.types :as wt)
   (import web.html :as html)
+  (import web.mw :as mw)
+  (import crypto :as crypto)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Entropy, flash, session & user
   ;; ---------------------------------------------------------------------------
 
-  ;; Per-request CSPRNG material injected by the shell (deterministic in pure tests): the public CSP nonce, the sid
-  ;; rotation randomness and the 32-byte CSRF mask. The three are independent and never reused for one another.
+  ;; Raw SID bytes whose base64url encoding is needed only when starting or rotating a session.
+  (struct SidEntropy (bytes str))
+
+  ;; Per-request CSPRNG material: a checked public CSP nonce, independent SID randomness and a 32-byte CSRF mask.
   (struct MvcEntropy
-    (csp-nonce str)
-    (sid-rand str)
+    (csp-proof mw/CspNonce)
+    (sid-entropy (or str SidEntropy))
     (csrf-mask32 str))
 
-  ;; Validated MvcEntropy: CSP-safe nonce (16..128 base64/base64url chars), non-empty sid randomness, exactly 32
-  ;; mask bytes.
+  ;; Return the nonce text used in the view and in the response policy.
+  (def mvcentropy-csp-nonce ((e MvcEntropy)) -> str
+    (mw/cspnonce-text (mvcentropy-csp-proof e)))
+
+  ;; Encode freshly drawn SID bytes only on access; keep caller-supplied SID text unchanged.
+  (def mvcentropy-sid-rand ((e MvcEntropy)) -> str
+    (let ((sid (mvcentropy-sid-entropy e)))
+      (if (stringp sid) sid (crypto/base64url-nopad-encode (sidentropy-bytes sid)))))
+
+  ;; Inject deterministic entropy with a CSP-safe nonce, pre-encoded SID and exactly 32 mask bytes.
   (def mvc-entropy-make ((csp-nonce str) (sid-rand str) (csrf-mask32 str)) -> (res/Result MvcEntropy str)
-    (cond
-      ((not (html/html-nonce-valid-p csp-nonce)) (res/Err "mvc-entropy: invalid csp nonce"))
-      ((fx< (len sid-rand) 16) (res/Err "mvc-entropy: sid randomness shorter than 16 bytes"))
-      ((not (fx= (len csrf-mask32) 32)) (res/Err "mvc-entropy: csrf mask must be 32 bytes"))
-      (t (res/Ok (make-mvcentropy csp-nonce sid-rand csrf-mask32)))))
+    (let ((nonce (mw/csp-nonce-validate csp-nonce)))
+      (cond
+        ((null nonce) (res/Err "mvc-entropy: invalid csp nonce"))
+        ((fx< (len sid-rand) 16) (res/Err "mvc-entropy: sid randomness shorter than 16 bytes"))
+        ((not (fx= (len csrf-mask32) 32)) (res/Err "mvc-entropy: csrf mask must be 32 bytes"))
+        (t (res/Ok (make-mvcentropy nonce sid-rand csrf-mask32))))))
+
+  ;; Split one 64-byte CSPRNG slice into public nonce, lazy SID bytes and private CSRF mask.
+  (def mvc-entropy-from-bytes ((raw str)) -> (res/Result MvcEntropy str)
+    (if (not (fx= (len raw) 64)) (res/Err "mvc-entropy: expected 64 random bytes")
+      (let ((nonce (mw/csp-nonce-validate (crypto/base64url-nopad-encode (sub raw 0 16)))))
+        (if (null nonce) (res/Err "mvc-entropy: invalid csp nonce")
+          (res/Ok (make-mvcentropy nonce (make-sidentropy (sub raw 16 32)) (sub raw 32 64)))))))
 
   ;; One-shot flash message carried across a redirect.
   (data Flash
@@ -109,7 +131,20 @@
     (body-params core/RawParams)
     (session SessionData)
     (user (? AuthUser))
-    (csrf-token str))
+    (csrf-state (or str mw/CsrfVerified)))
+
+  ;; Replace the CSRF state with exact caller-supplied text, including an explicit clear on rotation.
+  (def mvcctx-with-csrf-token ((ctx MvcCtx) (token str)) -> MvcCtx
+    (mvcctx-with-csrf-state ctx token))
+
+  ;; Record the verified MAC for lazy remasking at the point of rendering.
+  (def mvcctx-with-verified-csrf ((ctx MvcCtx) (verified mw/CsrfVerified)) -> MvcCtx
+    (mvcctx-with-csrf-state ctx verified))
+
+  ;; Materialize the response token only on access, using the same mask within this request.
+  (def mvcctx-csrf-token ((ctx MvcCtx)) -> str
+    (let ((state (mvcctx-csrf-state ctx)))
+      (if (stringp state) state (mw/csrf-remask state (mvcentropy-csrf-mask32 (mvcctx-entropy ctx))))))
 
   ;; Authenticated user id, or nil (never derived from query or body input).
   (def ctx-user-id ((ctx MvcCtx)) -> (? i64)
@@ -148,13 +183,15 @@
   ;; 3. Typed stream operations
   ;; ---------------------------------------------------------------------------
 
-  ;; DOM patch applied inside #aw-live-root.
+  ;; DOM patch applied inside #aw-live-root. StreamSetAttrs ("attrs") is AlienLive-only: lv: channels on a
+  ;; live-ns broker, never sent to /mvc/stream.js.
   (data StreamAction
     (StreamAppend)
     (StreamPrepend)
     (StreamReplace)
     (StreamUpdate)
-    (StreamRemove))
+    (StreamRemove)
+    (StreamSetAttrs))
 
   ;; Validated stream patch: channel, contiguous per-channel sequence, action, "u-" target id and the opaque
   ;; materialized fragment (zero closures, so ACR send-safe). Minted only by stream-op-make.
@@ -186,11 +223,13 @@
       (and (fx>= n 3) (fx<= n 66) (string-eq-at target 0 "u-") (name-bytes-p target 2 n nil))))
 
   ;; Validated StreamOp: valid channel and target, seq >= 1, a fragment for every action except StreamRemove and
-  ;; none for StreamRemove.
+  ;; none for StreamRemove; StreamSetAttrs only on an lv: channel.
   (def stream-op-make ((channel str) (seq i64) (action StreamAction) (target-id str) (frag (? html/SafeHtmlFragment)))
       -> (res/Result StreamOp str)
-    (let ((remove (match action ((StreamRemove) t) (_ nil))))
+    (let ((remove (match action ((StreamRemove) t) (_ nil)))
+          (attrs (match action ((StreamSetAttrs) t) (_ nil))))
       (cond
+        ((and attrs (not (string-eq-at channel 0 "lv:"))) (res/Err "stream-op: attrs requires an lv: channel"))
         ((not (stream-channel-valid-p channel)) (res/Err "stream-op: invalid channel"))
         ((fx< seq 1) (res/Err "stream-op: seq must be >= 1"))
         ((not (stream-target-valid-p target-id)) (res/Err "stream-op: invalid target id"))

@@ -55,7 +55,8 @@
       (let ((r1 (sh/exec-cmd (list alien "--expand-macros" "--file" input "--lib-dir" "lib" "--out" expanded) "")))
         (if (not (fx= (at r1 0) 0))
           (progn (print-err (cat "[FAIL] alien --expand-macros: " (at r1 1) (at r1 2))) 1)
-          (let ((r2 (sh/exec-cmd (list lean "--file" expanded "--roots" (roots) "--module" "MlDsaNttExtracted" "--out" out)
+          (let ((r2 (sh/exec-cmd (list lean "--file" expanded "--roots" (roots) "--module" "MlDsaNttExtracted"
+                                       "--import-prelude" "--out" out)
                                  "")))
             (if (not (fx= (at r2 0) 0))
               (progn (print-err (cat "[FAIL] alien-lean MlDsaNttExtracted: " (at r2 1) (at r2 2))) 1)

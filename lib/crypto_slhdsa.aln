@@ -1,587 +1,367 @@
-;;; lib/crypto_slhdsa.aln -- Pure zero-dependency NIST FIPS 205 SLH-DSA (Stateless Hash-Based Signatures)
+;;; lib/crypto_slhdsa.aln -- Pure zero-dependency FIPS 205 SLH-DSA public API (all 12 parameter sets)
 ;;;
-;;; 100% pure (`--caps none --strict-types`), lattice-free post-quantum digital signatures reusing
-;;; crypto_sha3 (SHAKE256) and crypto (SHA-256 / HMAC-SHA-256). Supports SLH-DSA-SHAKE-128f,
-;;; SLH-DSA-SHAKE-128s, SLH-DSA-SHA2-128f and SLH-DSA-SHA2-128s with FIPS 205 pure context framing
-;;; M' = 0x00 || len(ctx) || ctx || M.
-;;; Randomness is always an explicit argument: callers supply SK.seed, SK.prf, PK.seed and optional addrnd.
+;;; 100% pure (`--caps none --strict-types`), zero BigInts, safe-by-default PK.root validation, opaque key handles
+;;; (constructors and secret accessors strictly UNEXPORTED), Pure SLH-DSA (0x00) and Pre-Hash HashSLH-DSA (0x01)
+;;; with enforced >= 8n-bit pre-hash security strength and explicit message-size ceilings.
 
 (module crypto_slhdsa
+  (export ParamSet SlhSha2_128s SlhSha2_128f SlhSha2_192s SlhSha2_192f SlhSha2_256s SlhSha2_256f
+          SlhShake_128s SlhShake_128f SlhShake_192s SlhShake_192f SlhShake_256s SlhShake_256f
+          PreHash PhSha256 PhSha384 PhSha512 PhSha3_256 PhSha3_384 PhSha3_512 PhShake128_256 PhShake256_512
+          SlhSigningKey SlhVerifyKey SlhKeyPair
+          SLHDSA-MAX-MSG-BYTES SLHDSA-MAX-HASH-MSG-BYTES
+          slhdsa-param-from-name slhdsa-param-name slhdsa-param-oid
+          slhdsa-pk-len slhdsa-sk-len slhdsa-sig-len slhdsa-n
+          slhdsa-keygen-from-seed slhdsa-expand-sk slhdsa-expand-sk-unchecked slhdsa-expand-pk
+          slhdsa-keypair-vk slhdsa-keypair-sk
+          slhdsa-signing-key-param slhdsa-verify-key-param
+          slhdsa-export-pk slhdsa-signing-key-pk slhdsa-export-sk
+          slhdsa-sign slhdsa-sign-deterministic
+          slhdsa-sign-expanded slhdsa-sign-expanded-deterministic
+          slhdsa-verify slhdsa-verify-expanded
+          slhdsa-hash-sign slhdsa-hash-sign-deterministic
+          slhdsa-hash-sign-expanded slhdsa-hash-sign-expanded-deterministic
+          slhdsa-hash-verify slhdsa-hash-verify-expanded)
+
+  (import crypto_slhdsa_hash :as h)
+  (import crypto_slhdsa_internal :as core)
+  (import ct :as ct)
   (import result :as res)
-  (import crypto :as c)
-  (import crypto_sha3 :as sha3)
-  (export SlhParams SlhKeys slhkeys-pk slhkeys-sk
-          slh-params-shake-128f slh-params-shake-128s slh-params-sha2-128f slh-params-sha2-128s
-          slh-keygen-internal slh-sign-internal slh-verify-internal
-          slh-sign slh-verify
-          slh-shake-128f-keygen slh-shake-128f-sign slh-shake-128f-verify
-          slh-shake-128s-keygen slh-shake-128s-sign slh-shake-128s-verify
-          slh-sha2-128f-keygen slh-sha2-128f-sign slh-sha2-128f-verify
-          slh-sha2-128s-keygen slh-sha2-128s-sign slh-sha2-128s-verify)
-
-  ;; FIPS 205 parameter set record for Category 1 (n = 16, w = 16, len = 35).
-  (struct SlhParams
-    (name str) (n i64) (h i64) (d i64) (hp i64) (a i64) (k i64)
-    (m i64) (md-bytes i64) (tree-bytes i64) (leaf-bytes i64) (sig-bytes i64) (sha2 bool))
-
-  ;; An SLH-DSA key pair: public key PK (2n bytes) and secret key SK (4n bytes).
-  (struct SlhKeys (pk str) (sk str))
-
-  ;; 32-byte FIPS 205 address structure (ADRS) held as 7 unsigned 32-bit fields; tree address is split into
-  ;; (tree-hi, tree-lo) so 63-bit tree indices (128f) fit cleanly in 61-bit fixnums without BigInts.
-  (struct Adrs (layer i64) (tree-hi i64) (tree-lo i64) (typ i64) (kp i64) (w6 i64) (w7 i64))
-
-  ;; SLH-DSA-SHAKE-128f: n=16, h=66, d=22, h'=3, a=6, k=33, m=34, sig=17088 bytes.
-  (def slh-params-shake-128f () -> SlhParams
-    (make-slhparams "SLH-DSA-SHAKE-128f" 16 66 22 3 6 33 34 25 8 1 17088 nil))
-
-  ;; SLH-DSA-SHAKE-128s: n=16, h=63, d=7, h'=9, a=12, k=14, m=30, sig=7856 bytes.
-  (def slh-params-shake-128s () -> SlhParams
-    (make-slhparams "SLH-DSA-SHAKE-128s" 16 63 7 9 12 14 30 21 7 2 7856 nil))
-
-  ;; SLH-DSA-SHA2-128f: n=16, h=66, d=22, h'=3, a=6, k=33, m=34, sig=17088 bytes (SHA-256 instantiation).
-  (def slh-params-sha2-128f () -> SlhParams
-    (make-slhparams "SLH-DSA-SHA2-128f" 16 66 22 3 6 33 34 25 8 1 17088 t))
-
-  ;; SLH-DSA-SHA2-128s: n=16, h=63, d=7, h'=9, a=12, k=14, m=30, sig=7856 bytes (SHA-256 instantiation).
-  (def slh-params-sha2-128s () -> SlhParams
-    (make-slhparams "SLH-DSA-SHA2-128s" 16 63 7 9 12 14 30 21 7 2 7856 t))
 
   ;; ---------------------------------------------------------------------------
-  ;; 1. Byte, integer and ADRS helpers
+  ;; 1. Re-exported FIPS 205 parameter set & pre-hash types, opaque key handles
   ;; ---------------------------------------------------------------------------
 
-  ;; Append a 32-bit unsigned integer v in big-endian byte order to sb.
-  (def- push-u32-be! ((sb !strbuf) (v i64)) -> !strbuf
-    (let* (((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 24) 255)))
-           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 16) 255)))
-           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 8) 255))))
-      (strbuf-push-byte! sb (fxand v 255))))
+  ;; Nominal FIPS 205 parameter set type (re-exported from crypto_slhdsa_hash).
+  (type ParamSet h/ParamSet)
 
-  ;; Encode a 32-bit unsigned integer v as a 4-byte big-endian string.
-  (def- u32-be ((v i64)) -> str
-    (strbuf-to-str (push-u32-be! (strbuf-new 4) v)))
+  ;; Approved FIPS 205 Section 10.2.2 pre-hash type (re-exported from crypto_slhdsa_hash).
+  (type PreHash h/PreHash)
 
-  ;; Build a string of len0 zero bytes.
-  (def- zero-bytes-loop ((sb !strbuf) (rem i64)) -> !strbuf
-    (if (fx<= rem 0) sb (zero-bytes-loop (strbuf-push-byte! sb 0) (fx- rem 1))))
+  ;; Construct SLH-DSA-SHA2-128s parameter set tag.
+  (def SlhSha2_128s () -> ParamSet (h/SlhSha2_128s))
+  ;; Construct SLH-DSA-SHA2-128f parameter set tag.
+  (def SlhSha2_128f () -> ParamSet (h/SlhSha2_128f))
+  ;; Construct SLH-DSA-SHA2-192s parameter set tag.
+  (def SlhSha2_192s () -> ParamSet (h/SlhSha2_192s))
+  ;; Construct SLH-DSA-SHA2-192f parameter set tag.
+  (def SlhSha2_192f () -> ParamSet (h/SlhSha2_192f))
+  ;; Construct SLH-DSA-SHA2-256s parameter set tag.
+  (def SlhSha2_256s () -> ParamSet (h/SlhSha2_256s))
+  ;; Construct SLH-DSA-SHA2-256f parameter set tag.
+  (def SlhSha2_256f () -> ParamSet (h/SlhSha2_256f))
+  ;; Construct SLH-DSA-SHAKE-128s parameter set tag.
+  (def SlhShake_128s () -> ParamSet (h/SlhShake_128s))
+  ;; Construct SLH-DSA-SHAKE-128f parameter set tag.
+  (def SlhShake_128f () -> ParamSet (h/SlhShake_128f))
+  ;; Construct SLH-DSA-SHAKE-192s parameter set tag.
+  (def SlhShake_192s () -> ParamSet (h/SlhShake_192s))
+  ;; Construct SLH-DSA-SHAKE-192f parameter set tag.
+  (def SlhShake_192f () -> ParamSet (h/SlhShake_192f))
+  ;; Construct SLH-DSA-SHAKE-256s parameter set tag.
+  (def SlhShake_256s () -> ParamSet (h/SlhShake_256s))
+  ;; Construct SLH-DSA-SHAKE-256f parameter set tag.
+  (def SlhShake_256f () -> ParamSet (h/SlhShake_256f))
 
-  ;; Return a 48-byte zero padding string for SHA-256 block alignment (64 - n for n = 16).
-  (def- pad48 () -> str
-    (strbuf-to-str (zero-bytes-loop (strbuf-new 48) 48)))
+  ;; Construct SHA-256 pre-hash tag (128-bit collision strength).
+  (def PhSha256 () -> PreHash (h/PhSha256))
+  ;; Construct SHA-384 pre-hash tag (192-bit collision strength).
+  (def PhSha384 () -> PreHash (h/PhSha384))
+  ;; Construct SHA-512 pre-hash tag (256-bit collision strength).
+  (def PhSha512 () -> PreHash (h/PhSha512))
+  ;; Construct SHA3-256 pre-hash tag (128-bit collision strength).
+  (def PhSha3_256 () -> PreHash (h/PhSha3_256))
+  ;; Construct SHA3-384 pre-hash tag (192-bit collision strength).
+  (def PhSha3_384 () -> PreHash (h/PhSha3_384))
+  ;; Construct SHA3-512 pre-hash tag (256-bit collision strength).
+  (def PhSha3_512 () -> PreHash (h/PhSha3_512))
+  ;; Construct SHAKE128(M, 256) pre-hash tag (128-bit collision strength).
+  (def PhShake128_256 () -> PreHash (h/PhShake128_256))
+  ;; Construct SHAKE256(M, 512) pre-hash tag (256-bit collision strength).
+  (def PhShake256_512 () -> PreHash (h/PhShake256_512))
 
-  ;; Encode full 32-byte FIPS 205 ADRS (used by SHAKE parameter sets).
-  (def- adrs-encode-full ((a Adrs)) -> str
-    (let* (((sb !strbuf) (strbuf-new 32))
-           ((sb !strbuf) (push-u32-be! sb (adrs-layer a)))
-           ((sb !strbuf) (push-u32-be! sb 0))
-           ((sb !strbuf) (push-u32-be! sb (adrs-tree-hi a)))
-           ((sb !strbuf) (push-u32-be! sb (adrs-tree-lo a)))
-           ((sb !strbuf) (push-u32-be! sb (adrs-typ a)))
-           ((sb !strbuf) (push-u32-be! sb (adrs-kp a)))
-           ((sb !strbuf) (push-u32-be! sb (adrs-w6 a)))
-           ((sb !strbuf) (push-u32-be! sb (adrs-w7 a))))
-      (strbuf-to-str sb)))
+  ;; Opaque pre-expanded signing key (secret bytes hidden behind closure; caches pk-pad).
+  ;; Constructor and sk-fn accessor are strictly UNEXPORTED.
+  (struct SlhSigningKey (param ParamSet) (pk str) (sk-fn (fn () str)) (pk-pad str))
 
-  ;; Encode compressed 22-byte FIPS 205 ADRS^c (used by SHA2 parameter sets, Section 11.2).
-  (def- adrs-encode-compressed ((a Adrs)) -> str
-    (let* (((sb !strbuf) (strbuf-new 22))
-           ((sb !strbuf) (strbuf-push-byte! sb (fxand (adrs-layer a) 255)))
-           ((sb !strbuf) (push-u32-be! sb (adrs-tree-hi a)))
-           ((sb !strbuf) (push-u32-be! sb (adrs-tree-lo a)))
-           ((sb !strbuf) (strbuf-push-byte! sb (fxand (adrs-typ a) 255)))
-           ((sb !strbuf) (push-u32-be! sb (adrs-kp a)))
-           ((sb !strbuf) (push-u32-be! sb (adrs-w6 a)))
-           ((sb !strbuf) (push-u32-be! sb (adrs-w7 a))))
-      (strbuf-to-str sb)))
+  ;; Opaque pre-expanded verification key (caches pk-pad). Constructor is strictly UNEXPORTED.
+  (struct SlhVerifyKey (param ParamSet) (pk str) (pk-pad str))
 
-  ;; Return ADRS with type set to typ and words 5..7 cleared (FIPS 205 setTypeAndClear).
-  (def- adrs-set-type-clear ((a Adrs) (typ i64)) -> Adrs
-    (make-adrs (adrs-layer a) (adrs-tree-hi a) (adrs-tree-lo a) typ 0 0 0))
+  ;; Opaque key pair returned by keygen. Constructor is strictly UNEXPORTED.
+  (struct SlhKeyPair (param ParamSet) (vk SlhVerifyKey) (sk SlhSigningKey))
 
-  ;; Return ADRS with layer and 64-bit tree address updated, preserving other fields.
-  (def- adrs-set-layer-tree ((a Adrs) (layer i64) (thi i64) (tlo i64)) -> Adrs
-    (make-adrs layer thi tlo (adrs-typ a) (adrs-kp a) (adrs-w6 a) (adrs-w7 a)))
+  ;; Maximum Pure SLH-DSA message length (leaves headroom for 257-byte prefix + H_msg/HMAC overhead < 64 MiB).
+  (def SLHDSA-MAX-MSG-BYTES () -> i64 67100000)
 
-  ;; Return ADRS with keypair address set.
-  (def- adrs-set-kp ((a Adrs) (kp i64)) -> Adrs
-    (make-adrs (adrs-layer a) (adrs-tree-hi a) (adrs-tree-lo a) (adrs-typ a) kp (adrs-w6 a) (adrs-w7 a)))
-
-  ;; Return ADRS with word 6 (chain address or tree height) set.
-  (def- adrs-set-w6 ((a Adrs) (w6 i64)) -> Adrs
-    (make-adrs (adrs-layer a) (adrs-tree-hi a) (adrs-tree-lo a) (adrs-typ a) (adrs-kp a) w6 (adrs-w7 a)))
-
-  ;; Return ADRS with word 7 (hash address or tree index) set.
-  (def- adrs-set-w7 ((a Adrs) (w7 i64)) -> Adrs
-    (make-adrs (adrs-layer a) (adrs-tree-hi a) (adrs-tree-lo a) (adrs-typ a) (adrs-kp a) (adrs-w6 a) w7))
-
-  ;; Return ADRS with both word 6 and word 7 updated.
-  (def- adrs-set-w67 ((a Adrs) (w6 i64) (w7 i64)) -> Adrs
-    (make-adrs (adrs-layer a) (adrs-tree-hi a) (adrs-tree-lo a) (adrs-typ a) (adrs-kp a) w6 w7))
-
-  ;; Read nbytes big-endian bytes from s[off..off+nbytes) into a (hi . lo) 32-bit word pair.
-  (def- be-to-u64-loop ((s str) (off i64) (rem i64) (hi i64) (lo i64)) -> (pair i64 i64)
-    (if (fx<= rem 0)
-      (cons hi lo)
-      (let ((nhi (fxand (fxor (fxshl hi 8) (fxshr lo 24)) 4294967295))
-            (nlo (fxand (fxor (fxshl lo 8) (byte s off)) 4294967295)))
-        (be-to-u64-loop s (fx+ off 1) (fx- rem 1) nhi nlo))))
-
-  ;; Mask a (hi . lo) 32-bit word pair to its low keep-bits bits (0 <= keep-bits <= 64).
-  (def- mask-u64-pair ((p (pair i64 i64)) (keep-bits i64)) -> (pair i64 i64)
-    (let ((hi (car p)) (lo (cdr p)))
-      (if (fx>= keep-bits 32)
-        (let ((hbits (fx- keep-bits 32)))
-          (cons (if (fx>= hbits 32) hi (fxand hi (fx- (fxshl 1 hbits) 1))) lo))
-        (cons 0 (fxand lo (fx- (fxshl 1 keep-bits) 1))))))
-
-  ;; Shift a (hi . lo) 64-bit unsigned pair right by s bits (1 <= s < 32).
-  (def- shr-u64-pair ((hi i64) (lo i64) (s i64)) -> (pair i64 i64)
-    (let* ((mask (fx- (fxshl 1 s) 1))
-           (nlo (fxand (fxor (fxshr lo s) (fxshl (fxand hi mask) (fx- 32 s))) 4294967295))
-           (nhi (fxshr hi s)))
-      (cons nhi nlo)))
-
-  ;; FIPS 205 Algorithm 4: base_2b(x, b, out-len) writing out-len b-bit integers into dst.
-  (def- base-2b-loop ((x str) (b i64) (mask i64) (in-pos i64) (bits i64) (total i64)
-                      (out-pos i64) (out-len i64) (dst !i64-vec)) -> !i64-vec
-    (cond
-      ((fx>= out-pos out-len) dst)
-      ((fx< bits b)
-       (base-2b-loop x b mask (fx+ in-pos 1) (fx+ bits 8)
-                     (fx+ (fxshl total 8) (byte x in-pos)) out-pos out-len dst))
-      (t
-       (let* ((nbits (fx- bits b))
-              (val (fxand (fxshr total nbits) mask))
-              (ntotal (if (fx= nbits 0) 0 (fxand total (fx- (fxshl 1 nbits) 1)))))
-         (base-2b-loop x b mask in-pos nbits ntotal (fx+ out-pos 1) out-len (put dst out-pos val))))))
-
-  ;; Decode out-len integers of b bits each from byte string x (FIPS 205 Algorithm 4).
-  (def- base-2b ((x str) (b i64) (out-len i64)) -> i64-vec
-    (base-2b-loop x b (fx- (fxshl 1 b) 1) 0 0 0 0 out-len (i64-vec-make out-len 0)))
+  ;; Maximum Pre-Hash HashSLH-DSA message length (PH(M) hashes M once; M' is at most 332 B).
+  (def SLHDSA-MAX-HASH-MSG-BYTES () -> i64 67108000)
 
   ;; ---------------------------------------------------------------------------
-  ;; 2. Tweakable hash functions (FIPS 205 Sections 11.1 SHAKE & 11.2 SHA2 Cat 1)
+  ;; 2. Parameter metadata queries
   ;; ---------------------------------------------------------------------------
 
-  ;; MGF1-SHA-256(seed, out-len) loop appending 32-byte SHA-256 blocks until out-len bytes are produced.
-  (def- mgf1-sha256-loop ((seed str) (ctr i64) (rem i64) (sb !strbuf)) -> !strbuf
-    (if (fx<= rem 0)
-      sb
-      (let ((blk (c/sha256 (cat seed (u32-be ctr)))))
-        (mgf1-sha256-loop seed (fx+ ctr 1) (fx- rem 32) (strbuf-push-str! sb blk)))))
+  ;; Parse an exact FIPS 205 parameter set name ("SLH-DSA-SHA2-128s" .. "SLH-DSA-SHAKE-256f").
+  (def slhdsa-param-from-name ((name str)) -> (res/Result ParamSet str)
+    (h/slh-param-from-name name))
 
-  ;; MGF1-SHA-256(seed, out-len) truncated to out-len bytes.
-  (def- mgf1-sha256 ((seed str) (out-len i64)) -> str
-    (sub (strbuf-to-str (mgf1-sha256-loop seed 0 out-len (strbuf-new (fx+ out-len 32)))) 0 out-len))
+  ;; Canonical FIPS 205 name of parameter set p.
+  (def slhdsa-param-name ((p ParamSet)) -> str
+    (h/slhparams-name (h/slh-params p)))
 
-  ;; Tweakable hash F / H / T_l / PRF: SHAKE256(pk-seed || ADRS || data, n) or Trunc_n(SHA256(pk-seed || pad48 || ADRS^c || data)).
-  (def- thash ((p SlhParams) (pk-seed str) (adrs Adrs) (data str)) -> str
-    (if (slhparams-sha2 p)
-      (sub (c/sha256 (cat pk-seed (pad48) (adrs-encode-compressed adrs) data)) 0 (slhparams-n p))
-      (sha3/shake256 (cat pk-seed (adrs-encode-full adrs) data) (slhparams-n p))))
+  ;; Canonical dotted-decimal NIST OID string of parameter set p ("2.16.840.1.101.3.4.3.20" .. ".31").
+  (def slhdsa-param-oid ((p ParamSet)) -> str
+    (h/slhparams-oid (h/slh-params p)))
 
-  ;; Randomized message PRF: PRF_msg(SK.prf, opt_rand, M).
-  (def- prf-msg ((p SlhParams) (sk-prf str) (opt-rand str) (msg str)) -> str
-    (if (slhparams-sha2 p)
-      (sub (c/hmac-sha256 sk-prf (cat opt-rand msg)) 0 (slhparams-n p))
-      (sha3/shake256 (cat sk-prf opt-rand msg) (slhparams-n p))))
+  ;; Public key byte length (2*n) for parameter set p.
+  (def slhdsa-pk-len ((p ParamSet)) -> i64
+    (h/slhparams-pk-bytes (h/slh-params p)))
 
-  ;; Message digest H_msg(R, PK.seed, PK.root, M) of length m bytes.
-  (def- h-msg ((p SlhParams) (r str) (pk-seed str) (pk-root str) (msg str)) -> str
-    (if (slhparams-sha2 p)
-      (mgf1-sha256 (cat r pk-seed (c/sha256 (cat r pk-seed pk-root msg))) (slhparams-m p))
-      (sha3/shake256 (cat r pk-seed pk-root msg) (slhparams-m p))))
+  ;; Secret key byte length (4*n) for parameter set p.
+  (def slhdsa-sk-len ((p ParamSet)) -> i64
+    (h/slhparams-sk-bytes (h/slh-params p)))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 3. WOTS+ (FIPS 205 Section 5, w = 16, len1 = 32, len2 = 3, len = 35)
-  ;; ---------------------------------------------------------------------------
+  ;; Signature byte length for parameter set p.
+  (def slhdsa-sig-len ((p ParamSet)) -> i64
+    (h/slhparams-sig-bytes (h/slh-params p)))
 
-  ;; Iterate F s times starting at hash address start (FIPS 205 Algorithm 5).
-  (def- wots-chain ((p SlhParams) (x str) (start i64) (steps i64) (pk-seed str) (adrs Adrs)) -> str
-    (if (fx<= steps 0)
-      x
-      (let ((nx (thash p pk-seed (adrs-set-w7 adrs start) x)))
-        (wots-chain p nx (fx+ start 1) (fx- steps 1) pk-seed adrs))))
-
-  ;; Build the 35-element WOTS+ message+checksum nibble vector for 16-byte message m (w = 16).
-  (def- wots-msg-digits-loop ((m str) (i i64) (csum i64) (dst !i64-vec)) -> !i64-vec
-    (if (fx>= i 16)
-      (let* (((dst !i64-vec) (put dst 32 (fxand (fxshr csum 8) 15)))
-             ((dst !i64-vec) (put dst 33 (fxand (fxshr csum 4) 15))))
-        (put dst 34 (fxand csum 15)))
-      (let* ((b (byte m i))
-             (hi (fxshr b 4))
-             (lo (fxand b 15))
-             (ncsum (fx+ csum (fx+ (fx- 15 hi) (fx- 15 lo))))
-             ((dst !i64-vec) (put dst (fx* i 2) hi))
-             ((dst !i64-vec) (put dst (fx+ (fx* i 2) 1) lo)))
-        (wots-msg-digits-loop m (fx+ i 1) ncsum dst))))
-
-  ;; Return the 35 base-16 digits (32 message nibbles + 3 checksum nibbles) for a 16-byte message.
-  (def- wots-msg-digits ((m str)) -> i64-vec
-    (wots-msg-digits-loop m 0 0 (i64-vec-make 35 0)))
-
-  ;; Loop over chains i..34 for wots_pkGen, appending each chain endpoint to sb.
-  (def- wots-pkgen-loop ((p SlhParams) (sk-seed str) (pk-seed str) (adrs Adrs) (sk-adrs Adrs)
-                         (i i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= i 35)
-      sb
-      (let* ((sk (thash p pk-seed (adrs-set-w6 sk-adrs i) sk-seed))
-             (ep (wots-chain p sk 0 15 pk-seed (adrs-set-w6 adrs i))))
-        (wots-pkgen-loop p sk-seed pk-seed adrs sk-adrs (fx+ i 1) (strbuf-push-str! sb ep)))))
-
-  ;; FIPS 205 Algorithm 6: generate WOTS+ public key at ADRS.
-  (def- wots-pkgen ((p SlhParams) (sk-seed str) (pk-seed str) (adrs Adrs)) -> str
-    (let* ((kp (adrs-kp adrs))
-           (sk-adrs (adrs-set-kp (adrs-set-type-clear adrs 5) kp))
-           (tmp (strbuf-to-str (wots-pkgen-loop p sk-seed pk-seed adrs sk-adrs 0 (strbuf-new 560))))
-           (pk-adrs (adrs-set-kp (adrs-set-type-clear adrs 1) kp)))
-      (thash p pk-seed pk-adrs tmp)))
-
-  ;; Loop over chains i..34 for wots_sign, appending each chain signature element to sb.
-  (def- wots-sign-loop ((p SlhParams) (digits i64-vec) (sk-seed str) (pk-seed str) (adrs Adrs) (sk-adrs Adrs)
-                        (i i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= i 35)
-      sb
-      (let* ((sk (thash p pk-seed (adrs-set-w6 sk-adrs i) sk-seed))
-             (s (wots-chain p sk 0 (at digits i) pk-seed (adrs-set-w6 adrs i))))
-        (wots-sign-loop p digits sk-seed pk-seed adrs sk-adrs (fx+ i 1) (strbuf-push-str! sb s)))))
-
-  ;; FIPS 205 Algorithm 7: generate 560-byte WOTS+ signature on 16-byte message m.
-  (def- wots-sign ((p SlhParams) (m str) (sk-seed str) (pk-seed str) (adrs Adrs)) -> str
-    (let* ((digits (wots-msg-digits m))
-           (kp (adrs-kp adrs))
-           (sk-adrs (adrs-set-kp (adrs-set-type-clear adrs 5) kp)))
-      (strbuf-to-str (wots-sign-loop p digits sk-seed pk-seed adrs sk-adrs 0 (strbuf-new 560)))))
-
-  ;; Loop over chains i..34 for wots_pkFromSig, completing each chain to step 15.
-  (def- wots-pkfromsig-loop ((p SlhParams) (sig str) (sig-off i64) (digits i64-vec) (pk-seed str) (adrs Adrs)
-                             (i i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= i 35)
-      sb
-      (let* ((n (slhparams-n p))
-             (d (at digits i))
-             (s-i (sub sig (fx+ sig-off (fx* i n)) (fx+ sig-off (fx* (fx+ i 1) n))))
-             (ep (wots-chain p s-i d (fx- 15 d) pk-seed (adrs-set-w6 adrs i))))
-        (wots-pkfromsig-loop p sig sig-off digits pk-seed adrs (fx+ i 1) (strbuf-push-str! sb ep)))))
-
-  ;; FIPS 205 Algorithm 8: recover WOTS+ public key from signature at sig[sig-off..sig-off+560).
-  (def- wots-pkfromsig ((p SlhParams) (sig str) (sig-off i64) (m str) (pk-seed str) (adrs Adrs)) -> str
-    (let* ((digits (wots-msg-digits m))
-           (tmp (strbuf-to-str (wots-pkfromsig-loop p sig sig-off digits pk-seed adrs 0 (strbuf-new 560))))
-           (pk-adrs (adrs-set-kp (adrs-set-type-clear adrs 1) (adrs-kp adrs))))
-      (thash p pk-seed pk-adrs tmp)))
+  ;; Security parameter n in bytes (16, 24, or 32) for parameter set p.
+  (def slhdsa-n ((p ParamSet)) -> i64
+    (h/slhparams-n (h/slh-params p)))
 
   ;; ---------------------------------------------------------------------------
-  ;; 4. XMSS Merkle Trees (FIPS 205 Section 6)
+  ;; 3. Key generation, expansion, and explicit serialization
   ;; ---------------------------------------------------------------------------
 
-  ;; FIPS 205 Algorithm 9: compute XMSS node at height z and index idx.
-  (def- xmss-node ((p SlhParams) (sk-seed str) (idx i64) (z i64) (pk-seed str) (adrs Adrs)) -> str
-    (if (fx= z 0)
-      (wots-pkgen p sk-seed pk-seed (adrs-set-kp (adrs-set-type-clear adrs 0) idx))
-      (let* ((lnode (xmss-node p sk-seed (fx* 2 idx) (fx- z 1) pk-seed adrs))
-             (rnode (xmss-node p sk-seed (fx+ (fx* 2 idx) 1) (fx- z 1) pk-seed adrs))
-             (tadrs (adrs-set-w67 (adrs-set-type-clear adrs 2) z idx)))
-        (thash p pk-seed tadrs (cat lnode rnode)))))
+  ;; Wrap validated raw SK bytes in an opaque SlhSigningKey with cached pk-pad.
+  (def- wrap-sk ((p ParamSet) (pr h/SlhParams) (sk str)) -> SlhSigningKey
+    (let* ((n (h/slhparams-n pr))
+           (parts (core/slh-extract-sk-parts n sk))
+           (pk-seed (car (cdr parts)))
+           (pk-root (cdr (cdr parts)))
+           (pk (cat pk-seed pk-root))
+           (pk-pad (h/slh-make-pk-pad pr pk-seed)))
+      (make-slhsigningkey p pk (lambda () -> str sk) pk-pad)))
 
-  ;; Build the h'-node authentication path for leaf idx into sb.
-  (def- xmss-auth-loop ((p SlhParams) (sk-seed str) (idx i64) (j i64) (hp i64) (pk-seed str) (adrs Adrs)
-                        (sb !strbuf)) -> !strbuf
-    (if (fx>= j hp)
-      sb
-      (let* ((k (fxxor (fxshr idx j) 1))
-             (nd (xmss-node p sk-seed k j pk-seed adrs)))
-        (xmss-auth-loop p sk-seed idx (fx+ j 1) hp pk-seed adrs (strbuf-push-str! sb nd)))))
-
-  ;; FIPS 205 Algorithm 10: produce XMSS signature (WOTS+ sig || auth path).
-  (def- xmss-sign ((p SlhParams) (m str) (sk-seed str) (idx i64) (pk-seed str) (adrs Adrs)) -> str
-    (let* ((hp (slhparams-hp p))
-           (wsig (wots-sign p m sk-seed pk-seed (adrs-set-kp (adrs-set-type-clear adrs 0) idx)))
-           ((sb !strbuf) (strbuf-push-str! (strbuf-new (fx+ 560 (fx* hp (slhparams-n p)))) wsig)))
-      (strbuf-to-str (xmss-auth-loop p sk-seed idx 0 hp pk-seed adrs sb))))
-
-  ;; Walk authentication path levels k..hp-1 to compute the XMSS root from leaf node.
-  (def- xmss-root-loop ((p SlhParams) (idx i64) (sig str) (auth-off i64) (k i64) (hp i64)
-                        (pk-seed str) (adrs Adrs) (node str)) -> str
-    (if (fx>= k hp)
-      node
-      (let* ((n (slhparams-n p))
-             (auth-k (sub sig (fx+ auth-off (fx* k n)) (fx+ auth-off (fx* (fx+ k 1) n))))
-             (bit (fxand (fxshr idx k) 1))
-             (nidx (fxshr (adrs-w7 adrs) 1))
-             (nadrs (adrs-set-w67 adrs (fx+ k 1) nidx))
-             (nnode (thash p pk-seed nadrs (if (fx= bit 0) (cat node auth-k) (cat auth-k node)))))
-        (xmss-root-loop p idx sig auth-off (fx+ k 1) hp pk-seed nadrs nnode))))
-
-  ;; FIPS 205 Algorithm 11: compute XMSS root from signature at sig[sig-off..).
-  (def- xmss-pkfromsig ((p SlhParams) (idx i64) (sig str) (sig-off i64) (m str) (pk-seed str) (adrs Adrs)) -> str
-    (let* ((node0 (wots-pkfromsig p sig sig-off m pk-seed (adrs-set-kp (adrs-set-type-clear adrs 0) idx)))
-           (tadrs (adrs-set-w7 (adrs-set-type-clear adrs 2) idx)))
-      (xmss-root-loop p idx sig (fx+ sig-off 560) 0 (slhparams-hp p) pk-seed tadrs node0)))
-
-  ;; ---------------------------------------------------------------------------
-  ;; 5. Hypertree (FIPS 205 Section 7)
-  ;; ---------------------------------------------------------------------------
-
-  ;; Sign hypertree layers j..d-1, appending each XMSS signature to sb.
-  (def- ht-sign-loop ((p SlhParams) (j i64) (d i64) (root str) (sk-seed str) (pk-seed str)
-                      (thi i64) (tlo i64) (idx-leaf i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= j d)
-      sb
-      (let* ((adrs (make-adrs j thi tlo 0 0 0 0))
-             (sig-tmp (xmss-sign p root sk-seed idx-leaf pk-seed adrs))
-             ((sb !strbuf) (strbuf-push-str! sb sig-tmp)))
-        (if (fx= (fx+ j 1) d)
-          sb
-          (let* ((nroot (xmss-pkfromsig p idx-leaf sig-tmp 0 root pk-seed adrs))
-                 (hp (slhparams-hp p))
-                 (nleaf (fxand tlo (fx- (fxshl 1 hp) 1)))
-                 (ntree (shr-u64-pair thi tlo hp)))
-            (ht-sign-loop p (fx+ j 1) d nroot sk-seed pk-seed (car ntree) (cdr ntree) nleaf sb))))))
-
-  ;; FIPS 205 Algorithm 12: sign 16-byte message m (FORS public key) with the d-layer hypertree.
-  (def- ht-sign ((p SlhParams) (m str) (sk-seed str) (pk-seed str) (thi i64) (tlo i64) (idx-leaf i64)) -> str
-    (let* ((xmss-sz (fx* (fx+ 35 (slhparams-hp p)) (slhparams-n p)))
-           (ht-sz (fx* (slhparams-d p) xmss-sz)))
-      (strbuf-to-str (ht-sign-loop p 0 (slhparams-d p) m sk-seed pk-seed thi tlo idx-leaf (strbuf-new ht-sz)))))
-
-  ;; Verify hypertree layers j..d-1 starting from FORS public key node, returning the top-layer root.
-  (def- ht-verify-loop ((p SlhParams) (j i64) (d i64) (sig str) (off i64) (xmss-sz i64)
-                        (pk-seed str) (thi i64) (tlo i64) (idx-leaf i64) (node str)) -> str
-    (if (fx>= j d)
-      node
-      (let* ((adrs (make-adrs j thi tlo 0 0 0 0))
-             (nnode (xmss-pkfromsig p idx-leaf sig off node pk-seed adrs))
-             (hp (slhparams-hp p))
-             (nleaf (fxand tlo (fx- (fxshl 1 hp) 1)))
-             (ntree (shr-u64-pair thi tlo hp)))
-        (ht-verify-loop p (fx+ j 1) d sig (fx+ off xmss-sz) xmss-sz pk-seed (car ntree) (cdr ntree) nleaf nnode))))
-
-  ;; FIPS 205 Algorithm 13: verify hypertree signature against PK.root in constant time.
-  (def- ht-verify ((p SlhParams) (m str) (sig str) (ht-off i64) (pk-seed str)
-                   (thi i64) (tlo i64) (idx-leaf i64) (pk-root str)) -> bool
-    (let* ((xmss-sz (fx* (fx+ 35 (slhparams-hp p)) (slhparams-n p)))
-           (root (ht-verify-loop p 0 (slhparams-d p) sig ht-off xmss-sz pk-seed thi tlo idx-leaf m)))
-      (c/ct-eq root pk-root)))
-
-  ;; ---------------------------------------------------------------------------
-  ;; 6. FORS (FIPS 205 Section 8)
-  ;; ---------------------------------------------------------------------------
-
-  ;; FIPS 205 Algorithm 14: generate FORS secret value at tree index idx.
-  (def- fors-skgen ((p SlhParams) (sk-seed str) (pk-seed str) (adrs Adrs) (idx i64)) -> str
-    (let ((sk-adrs (adrs-set-w67 (adrs-set-kp (adrs-set-type-clear adrs 6) (adrs-kp adrs)) 0 idx)))
-      (thash p pk-seed sk-adrs sk-seed)))
-
-  ;; FIPS 205 Algorithm 15: compute FORS Merkle tree node at height z and index idx.
-  (def- fors-node ((p SlhParams) (sk-seed str) (idx i64) (z i64) (pk-seed str) (adrs Adrs)) -> str
-    (if (fx= z 0)
-      (let ((sk (fors-skgen p sk-seed pk-seed adrs idx)))
-        (thash p pk-seed (adrs-set-w67 adrs 0 idx) sk))
-      (let* ((lnode (fors-node p sk-seed (fx* 2 idx) (fx- z 1) pk-seed adrs))
-             (rnode (fors-node p sk-seed (fx+ (fx* 2 idx) 1) (fx- z 1) pk-seed adrs)))
-        (thash p pk-seed (adrs-set-w67 adrs z idx) (cat lnode rnode)))))
-
-  ;; Append authentication path levels j..a-1 for FORS tree i and leaf index idx into sb.
-  (def- fors-auth-loop ((p SlhParams) (sk-seed str) (pk-seed str) (adrs Adrs)
-                        (i i64) (idx i64) (j i64) (a i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= j a)
-      sb
-      (let* ((s (fxxor (fxshr idx j) 1))
-             (nd (fors-node p sk-seed (fx+ (fxshl i (fx- a j)) s) j pk-seed adrs)))
-        (fors-auth-loop p sk-seed pk-seed adrs i idx (fx+ j 1) a (strbuf-push-str! sb nd)))))
-
-  ;; Sign FORS trees i..k-1, appending sk || auth for each tree to sb.
-  (def- fors-sign-loop ((p SlhParams) (indices i64-vec) (sk-seed str) (pk-seed str) (adrs Adrs)
-                        (i i64) (k i64) (a i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= i k)
-      sb
-      (let* ((idx (at indices i))
-             (sk (fors-skgen p sk-seed pk-seed adrs (fx+ (fxshl i a) idx)))
-             ((sb !strbuf) (strbuf-push-str! sb sk))
-             ((sb !strbuf) (fors-auth-loop p sk-seed pk-seed adrs i idx 0 a sb)))
-        (fors-sign-loop p indices sk-seed pk-seed adrs (fx+ i 1) k a sb))))
-
-  ;; FIPS 205 Algorithm 16: generate FORS signature on message digest md.
-  (def- fors-sign ((p SlhParams) (md str) (sk-seed str) (pk-seed str) (adrs Adrs)) -> str
-    (let* ((a (slhparams-a p))
-           (k (slhparams-k p))
-           (indices (base-2b md a k))
-           (sz (fx* (fx* k (fx+ 1 a)) (slhparams-n p))))
-      (strbuf-to-str (fors-sign-loop p indices sk-seed pk-seed adrs 0 k a (strbuf-new sz)))))
-
-  ;; Walk FORS authentication path levels j..a-1 for one tree, returning its root.
-  (def- fors-tree-root-loop ((p SlhParams) (sig str) (auth-off i64) (idx i64) (j i64) (a i64)
-                             (pk-seed str) (adrs Adrs) (node str)) -> str
-    (if (fx>= j a)
-      node
-      (let* ((n (slhparams-n p))
-             (auth-j (sub sig (fx+ auth-off (fx* j n)) (fx+ auth-off (fx* (fx+ j 1) n))))
-             (bit (fxand (fxshr idx j) 1))
-             (nidx (fxshr (adrs-w7 adrs) 1))
-             (nadrs (adrs-set-w67 adrs (fx+ j 1) nidx))
-             (nnode (thash p pk-seed nadrs (if (fx= bit 0) (cat node auth-j) (cat auth-j node)))))
-        (fors-tree-root-loop p sig auth-off idx (fx+ j 1) a pk-seed nadrs nnode))))
-
-  ;; Recover roots of FORS trees i..k-1 from sig[fors-off..), appending them to sb.
-  (def- fors-roots-loop ((p SlhParams) (sig str) (fors-off i64) (indices i64-vec) (pk-seed str) (adrs Adrs)
-                         (i i64) (k i64) (a i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= i k)
-      sb
-      (let* ((n (slhparams-n p))
-             (tree-sz (fx* (fx+ 1 a) n))
-             (base (fx+ fors-off (fx* i tree-sz)))
-             (idx (at indices i))
-             (sk (sub sig base (fx+ base n)))
-             (leaf-idx (fx+ (fxshl i a) idx))
-             (nadrs (adrs-set-w67 adrs 0 leaf-idx))
-             (node0 (thash p pk-seed nadrs sk))
-             (root (fors-tree-root-loop p sig (fx+ base n) idx 0 a pk-seed nadrs node0)))
-        (fors-roots-loop p sig fors-off indices pk-seed adrs (fx+ i 1) k a (strbuf-push-str! sb root)))))
-
-  ;; FIPS 205 Algorithm 17: compute FORS public key from signature at sig[fors-off..).
-  (def- fors-pkfromsig ((p SlhParams) (sig str) (fors-off i64) (md str) (pk-seed str) (adrs Adrs)) -> str
-    (let* ((a (slhparams-a p))
-           (k (slhparams-k p))
-           (indices (base-2b md a k))
-           (roots (strbuf-to-str (fors-roots-loop p sig fors-off indices pk-seed adrs 0 k a
-                                                  (strbuf-new (fx* k (slhparams-n p))))))
-           (pk-adrs (adrs-set-kp (adrs-set-type-clear adrs 4) (adrs-kp adrs))))
-      (thash p pk-seed pk-adrs roots)))
-
-  ;; ---------------------------------------------------------------------------
-  ;; 7. Internal and Pure SLH-DSA (FIPS 205 Sections 9 & 10)
-  ;; ---------------------------------------------------------------------------
-
-  ;; Split H_msg digest into (md, tree-hi, tree-lo, idx-leaf) per FIPS 205 Algorithms 19-20.
-  (struct DigestParts (md str) (thi i64) (tlo i64) (leaf i64))
-
-  ;; Parse m-byte message digest into FORS digest md, (tree-hi, tree-lo), and leaf index.
-  (def- split-digest ((p SlhParams) (digest str)) -> DigestParts
-    (let* ((md-b (slhparams-md-bytes p))
-           (tr-b (slhparams-tree-bytes p))
-           (lf-b (slhparams-leaf-bytes p))
-           (hp (slhparams-hp p))
-           (md (sub digest 0 md-b))
-           (tr-raw (be-to-u64-loop digest md-b tr-b 0 0))
-           (tr (mask-u64-pair tr-raw (fx- (slhparams-h p) hp)))
-           (lf-raw (be-to-u64-loop digest (fx+ md-b tr-b) lf-b 0 0))
-           (lf (cdr (mask-u64-pair lf-raw hp))))
-      (make-digestparts md (car tr) (cdr tr) lf)))
-
-  ;; FIPS 205 Algorithm 18: deterministic SLH-DSA key generation from (SK.seed, SK.prf, PK.seed).
-  (def slh-keygen-internal ((p SlhParams) (sk-seed str) (sk-prf str) (pk-seed str)) -> (res/Result SlhKeys str)
-    (let ((n (slhparams-n p)))
-      (if (not (and (fx= (len sk-seed) n) (fx= (len sk-prf) n) (fx= (len pk-seed) n)))
-        (res/Err "slhdsa: keygen seeds must each be n bytes")
-        (let* ((adrs (make-adrs (fx- (slhparams-d p) 1) 0 0 0 0 0 0))
-               (pk-root (xmss-node p sk-seed 0 (slhparams-hp p) pk-seed adrs))
-               (pk (cat pk-seed pk-root))
-               (sk (cat sk-seed sk-prf pk-seed pk-root)))
-          (res/Ok (make-slhkeys pk sk))))))
-
-  ;; FIPS 205 Algorithm 19: internal SLH-DSA signing (empty addrnd selects deterministic mode).
-  (def slh-sign-internal ((p SlhParams) (msg str) (sk str) (addrnd str)) -> (res/Result str str)
-    (let ((n (slhparams-n p)))
-      (cond
-        ((not (fx= (len sk) (fx* 4 n))) (res/Err "slhdsa: invalid secret key length"))
-        ((not (or (fx= (len addrnd) 0) (fx= (len addrnd) n))) (res/Err "slhdsa: addrnd must be empty or n bytes"))
-        (t
-         (let* ((sk-seed (sub sk 0 n))
-                (sk-prf (sub sk n (fx* 2 n)))
-                (pk-seed (sub sk (fx* 2 n) (fx* 3 n)))
-                (pk-root (sub sk (fx* 3 n) (fx* 4 n)))
-                (opt-rand (if (fx= (len addrnd) 0) pk-seed addrnd))
-                (r (prf-msg p sk-prf opt-rand msg))
-                (dp (split-digest p (h-msg p r pk-seed pk-root msg)))
-                (adrs (make-adrs 0 (digestparts-thi dp) (digestparts-tlo dp) 3 (digestparts-leaf dp) 0 0))
-                (sig-fors (fors-sign p (digestparts-md dp) sk-seed pk-seed adrs))
-                (pk-fors (fors-pkfromsig p sig-fors 0 (digestparts-md dp) pk-seed adrs))
-                (sig-ht (ht-sign p pk-fors sk-seed pk-seed (digestparts-thi dp) (digestparts-tlo dp) (digestparts-leaf dp))))
-           (res/Ok (cat r sig-fors sig-ht)))))))
-
-  ;; FIPS 205 Algorithm 20: internal SLH-DSA signature verification.
-  (def slh-verify-internal ((p SlhParams) (msg str) (sig str) (pk str)) -> bool
-    (let ((n (slhparams-n p)))
-      (if (or (not (fx= (len pk) (fx* 2 n))) (not (fx= (len sig) (slhparams-sig-bytes p))))
-        nil
-        (let* ((pk-seed (sub pk 0 n))
-               (pk-root (sub pk n (fx* 2 n)))
-               (r (sub sig 0 n))
-               (dp (split-digest p (h-msg p r pk-seed pk-root msg)))
-               (adrs (make-adrs 0 (digestparts-thi dp) (digestparts-tlo dp) 3 (digestparts-leaf dp) 0 0))
-               (pk-fors (fors-pkfromsig p sig n (digestparts-md dp) pk-seed adrs))
-               (ht-off (fx+ n (fx* (fx* (slhparams-k p) (fx+ 1 (slhparams-a p))) n))))
-          (ht-verify p pk-fors sig ht-off pk-seed (digestparts-thi dp) (digestparts-tlo dp) (digestparts-leaf dp) pk-root)))))
-
-  ;; Frame pure SLH-DSA message M' = 0x00 || len(ctx) || ctx || M (FIPS 205 Section 10.2.1), rejecting len(ctx) > 255.
-  (def- frame-pure-msg ((ctx str) (msg str)) -> (res/Result str str)
-    (if (fx> (len ctx) 255)
-      (res/Err "slhdsa: context string exceeds 255 bytes")
-      (res/Ok (cat (bytes-byte 0) (bytes-byte (len ctx)) ctx msg))))
-
-  ;; FIPS 205 Algorithm 22: pure SLH-DSA signing with context string (empty addrnd for deterministic mode).
-  (def slh-sign ((p SlhParams) (msg str) (ctx str) (sk str) (addrnd str)) -> (res/Result str str)
-    (match (frame-pure-msg ctx msg)
+  ;; Generate an opaque SLH-DSA key pair from a caller-supplied 3*n-byte seed (SK.seed || SK.prf || PK.seed).
+  (def slhdsa-keygen-from-seed ((p ParamSet) (seed str)) -> (res/Result SlhKeyPair str)
+    (match (core/slh-keygen-internal p seed)
       ((res/Err e) (res/Err e))
-      ((res/Ok mp) (slh-sign-internal p mp sk addrnd))))
+      ((res/Ok pair-val)
+       (let* ((pr (h/slh-params p))
+              (pk (car pair-val))
+              (sk (cdr pair-val))
+              (pk-seed (h/trunc-n pk (h/slhparams-n pr)))
+              (pk-pad (h/slh-make-pk-pad pr pk-seed))
+              (vk (make-slhverifykey p pk pk-pad))
+              (sk-h (make-slhsigningkey p pk (lambda () -> str sk) pk-pad)))
+         (res/Ok (make-slhkeypair p vk sk-h))))))
 
-  ;; FIPS 205 Algorithm 24: pure SLH-DSA verification with context string.
-  (def slh-verify ((p SlhParams) (msg str) (sig str) (ctx str) (pk str)) -> bool
-    (match (frame-pure-msg ctx msg)
-      ((res/Err _e) nil)
-      ((res/Ok mp) (slh-verify-internal p mp sig pk))))
+  ;; Expand a raw 4*n-byte SK into an opaque SlhSigningKey, recomputing and verifying PK.root via ct/ct-eq.
+  (def slhdsa-expand-sk ((p ParamSet) (sk str)) -> (res/Result SlhSigningKey str)
+    (let* ((pr (h/slh-params p))
+           (n (h/slhparams-n pr)))
+      (if (not (fx= (len sk) (h/slhparams-sk-bytes pr)))
+        (res/Err "slhdsa: invalid secret key length")
+        (let* ((parts (core/slh-extract-sk-parts n sk))
+               (sk-seed (car (car parts)))
+               (pk-seed (car (cdr parts)))
+               (pk-root (cdr (cdr parts)))
+               (pk-pad (h/slh-make-pk-pad pr pk-seed))
+               (recomputed (core/slhdsa-xmss-node pr sk-seed pk-pad (fx- (h/slhparams-d pr) 1) 0 0)))
+          (if (ct/ct-eq recomputed pk-root)
+            (res/Ok (make-slhsigningkey p (cat pk-seed pk-root) (lambda () -> str sk) pk-pad))
+            (res/Err "slhdsa: secret key PK.root mismatch"))))))
+
+  ;; Expand a raw 4*n-byte SK without recomputing PK.root (for already-authenticated local storage only).
+  (def slhdsa-expand-sk-unchecked ((p ParamSet) (sk str)) -> (res/Result SlhSigningKey str)
+    (let ((pr (h/slh-params p)))
+      (if (not (fx= (len sk) (h/slhparams-sk-bytes pr)))
+        (res/Err "slhdsa: invalid secret key length")
+        (res/Ok (wrap-sk p pr sk)))))
+
+  ;; Expand a raw 2*n-byte PK into an opaque SlhVerifyKey with cached pk-pad.
+  (def slhdsa-expand-pk ((p ParamSet) (pk str)) -> (res/Result SlhVerifyKey str)
+    (let* ((pr (h/slh-params p))
+           (n (h/slhparams-n pr)))
+      (if (not (fx= (len pk) (h/slhparams-pk-bytes pr)))
+        (res/Err "slhdsa: invalid public key length")
+        (let* ((pk-seed (h/trunc-n pk n))
+               (pk-pad (h/slh-make-pk-pad pr pk-seed)))
+          (res/Ok (make-slhverifykey p pk pk-pad))))))
+
+  ;; Extract the opaque SlhVerifyKey from a SlhKeyPair.
+  (def slhdsa-keypair-vk ((kp SlhKeyPair)) -> SlhVerifyKey
+    (slhkeypair-vk kp))
+
+  ;; Extract the opaque SlhSigningKey from a SlhKeyPair.
+  (def slhdsa-keypair-sk ((kp SlhKeyPair)) -> SlhSigningKey
+    (slhkeypair-sk kp))
+
+  ;; Return the ParamSet bound to signing key sk.
+  (def slhdsa-signing-key-param ((sk SlhSigningKey)) -> ParamSet
+    (slhsigningkey-param sk))
+
+  ;; Return the ParamSet bound to verification key vk.
+  (def slhdsa-verify-key-param ((vk SlhVerifyKey)) -> ParamSet
+    (slhverifykey-param vk))
+
+  ;; Export the raw 2*n-byte public key from an opaque SlhVerifyKey.
+  (def slhdsa-export-pk ((vk SlhVerifyKey)) -> str
+    (slhverifykey-pk vk))
+
+  ;; Export the raw 2*n-byte public key embedded in an opaque SlhSigningKey.
+  (def slhdsa-signing-key-pk ((sk SlhSigningKey)) -> str
+    (slhsigningkey-pk sk))
+
+  ;; Explicitly serialize the raw 4*n-byte secret key from an opaque SlhSigningKey for persistence or interop.
+  (def slhdsa-export-sk ((sk SlhSigningKey)) -> str
+    (funcall (slhsigningkey-sk-fn sk)))
 
   ;; ---------------------------------------------------------------------------
-  ;; 8. Named parameter-set entry points
+  ;; 4. Pure SLH-DSA (FIPS 205 Section 10.2.1) and HashSLH-DSA (Section 10.2.2)
   ;; ---------------------------------------------------------------------------
 
-  ;; Generate an SLH-DSA-SHAKE-128f key pair from 16-byte SK.seed, SK.prf and PK.seed.
-  (def slh-shake-128f-keygen ((sk-seed str) (sk-prf str) (pk-seed str)) -> (res/Result SlhKeys str)
-    (slh-keygen-internal (slh-params-shake-128f) sk-seed sk-prf pk-seed))
+  ;; Build FIPS 205 Section 10.2.1 Pure M' = 0x00 || toByte(|ctx|, 1) || ctx || msg.
+  (def- frame-pure ((ctx str) (msg str)) -> str
+    (let* (((sb !strbuf) (strbuf-new 2))
+           ((sb !strbuf) (strbuf-push-byte! sb 0))
+           ((sb !strbuf) (strbuf-push-byte! sb (len ctx)))
+           (hdr (strbuf-to-str sb)))
+      (cat (cat hdr ctx) msg)))
 
-  ;; Sign msg with context ctx under SLH-DSA-SHAKE-128f (empty addrnd for deterministic signing).
-  (def slh-shake-128f-sign ((msg str) (ctx str) (sk str) (addrnd str)) -> (res/Result str str)
-    (slh-sign (slh-params-shake-128f) msg ctx sk addrnd))
+  ;; Build FIPS 205 Section 10.2.2 Pre-Hash M' = 0x01 || toByte(|ctx|, 1) || ctx || OID_DER || PH(msg).
+  (def- frame-prehash ((ph PreHash) (ctx str) (msg str)) -> str
+    (let* (((sb !strbuf) (strbuf-new 2))
+           ((sb !strbuf) (strbuf-push-byte! sb 1))
+           ((sb !strbuf) (strbuf-push-byte! sb (len ctx)))
+           (hdr (strbuf-to-str sb)))
+      (cat (cat hdr ctx) (cat (h/slh-prehash-oid-der ph) (h/slh-prehash-digest ph msg)))))
 
-  ;; Verify an SLH-DSA-SHAKE-128f signature over msg and context ctx.
-  (def slh-shake-128f-verify ((msg str) (sig str) (ctx str) (pk str)) -> bool
-    (slh-verify (slh-params-shake-128f) msg sig ctx pk))
+  ;; Unwrap SlhSigningKey once at the outer boundary and invoke slh-sign-core-expanded.
+  (def- sign-expanded-mprime ((sk SlhSigningKey) (m-prime str) (opt-rand str)) -> (res/Result str str)
+    (let* ((p (slhsigningkey-param sk))
+           (pr (h/slh-params p))
+           (n (h/slhparams-n pr))
+           (raw (funcall (slhsigningkey-sk-fn sk)))
+           (parts (core/slh-extract-sk-parts n raw))
+           (sk-seed (car (car parts)))
+           (sk-prf (cdr (car parts)))
+           (pk-seed (car (cdr parts)))
+           (pk-root (cdr (cdr parts))))
+      (core/slh-sign-core-expanded p sk-seed sk-prf pk-seed pk-root (slhsigningkey-pk-pad sk) m-prime opt-rand)))
 
-  ;; Generate an SLH-DSA-SHAKE-128s key pair from 16-byte SK.seed, SK.prf and PK.seed.
-  (def slh-shake-128s-keygen ((sk-seed str) (sk-prf str) (pk-seed str)) -> (res/Result SlhKeys str)
-    (slh-keygen-internal (slh-params-shake-128s) sk-seed sk-prf pk-seed))
+  ;; Unwrap SlhVerifyKey and invoke slh-verify-core-expanded.
+  (def- verify-expanded-mprime ((vk SlhVerifyKey) (m-prime str) (sig str)) -> bool
+    (let* ((p (slhverifykey-param vk))
+           (pr (h/slh-params p))
+           (n (h/slhparams-n pr))
+           (parts (core/slh-extract-pk-parts n (slhverifykey-pk vk))))
+      (core/slh-verify-core-expanded p (car parts) (cdr parts) (slhverifykey-pk-pad vk) m-prime sig)))
 
-  ;; Sign msg with context ctx under SLH-DSA-SHAKE-128s (empty addrnd for deterministic signing).
-  (def slh-shake-128s-sign ((msg str) (ctx str) (sk str) (addrnd str)) -> (res/Result str str)
-    (slh-sign (slh-params-shake-128s) msg ctx sk addrnd))
+  ;; Pure hedged signing with a pre-expanded SlhSigningKey (requires |addrnd| == n, |ctx| <= 255).
+  (def slhdsa-sign-expanded ((sk SlhSigningKey) (msg str) (ctx str) (addrnd str)) -> (res/Result str str)
+    (let* ((p (slhsigningkey-param sk))
+           (n (h/slhparams-n (h/slh-params p))))
+      (cond
+        ((fx> (len ctx) 255) (res/Err "slhdsa: context exceeds 255 bytes"))
+        ((fx> (len msg) (SLHDSA-MAX-MSG-BYTES)) (res/Err "slhdsa: message exceeds maximum length"))
+        ((not (fx= (len addrnd) n)) (res/Err "slhdsa: addrnd must be n bytes"))
+        (t (sign-expanded-mprime sk (frame-pure ctx msg) addrnd)))))
 
-  ;; Verify an SLH-DSA-SHAKE-128s signature over msg and context ctx.
-  (def slh-shake-128s-verify ((msg str) (sig str) (ctx str) (pk str)) -> bool
-    (slh-verify (slh-params-shake-128s) msg sig ctx pk))
+  ;; Pure deterministic signing with a pre-expanded SlhSigningKey (opt_rand = PK.seed per FIPS 205 Alg 19).
+  (def slhdsa-sign-expanded-deterministic ((sk SlhSigningKey) (msg str) (ctx str)) -> (res/Result str str)
+    (let* ((p (slhsigningkey-param sk))
+           (n (h/slhparams-n (h/slh-params p)))
+           (pk-seed (h/trunc-n (slhsigningkey-pk sk) n)))
+      (slhdsa-sign-expanded sk msg ctx pk-seed)))
 
-  ;; Generate an SLH-DSA-SHA2-128f key pair from 16-byte SK.seed, SK.prf and PK.seed.
-  (def slh-sha2-128f-keygen ((sk-seed str) (sk-prf str) (pk-seed str)) -> (res/Result SlhKeys str)
-    (slh-keygen-internal (slh-params-sha2-128f) sk-seed sk-prf pk-seed))
+  ;; Safe-by-default one-shot Pure hedged signing: validates PK.root via slhdsa-expand-sk before signing.
+  (def slhdsa-sign ((p ParamSet) (sk str) (msg str) (ctx str) (addrnd str)) -> (res/Result str str)
+    (cond
+      ((fx> (len ctx) 255) (res/Err "slhdsa: context exceeds 255 bytes"))
+      ((fx> (len msg) (SLHDSA-MAX-MSG-BYTES)) (res/Err "slhdsa: message exceeds maximum length"))
+      ((not (fx= (len addrnd) (slhdsa-n p))) (res/Err "slhdsa: addrnd must be n bytes"))
+      (t (match (slhdsa-expand-sk p sk)
+           ((res/Err e) (res/Err e))
+           ((res/Ok esk) (slhdsa-sign-expanded esk msg ctx addrnd))))))
 
-  ;; Sign msg with context ctx under SLH-DSA-SHA2-128f (empty addrnd for deterministic signing).
-  (def slh-sha2-128f-sign ((msg str) (ctx str) (sk str) (addrnd str)) -> (res/Result str str)
-    (slh-sign (slh-params-sha2-128f) msg ctx sk addrnd))
+  ;; Safe-by-default one-shot Pure deterministic signing: validates PK.root via slhdsa-expand-sk before signing.
+  (def slhdsa-sign-deterministic ((p ParamSet) (sk str) (msg str) (ctx str)) -> (res/Result str str)
+    (cond
+      ((fx> (len ctx) 255) (res/Err "slhdsa: context exceeds 255 bytes"))
+      ((fx> (len msg) (SLHDSA-MAX-MSG-BYTES)) (res/Err "slhdsa: message exceeds maximum length"))
+      (t (match (slhdsa-expand-sk p sk)
+           ((res/Err e) (res/Err e))
+           ((res/Ok esk) (slhdsa-sign-expanded-deterministic esk msg ctx))))))
 
-  ;; Verify an SLH-DSA-SHA2-128f signature over msg and context ctx.
-  (def slh-sha2-128f-verify ((msg str) (sig str) (ctx str) (pk str)) -> bool
-    (slh-verify (slh-params-sha2-128f) msg sig ctx pk))
+  ;; Pure SLH-DSA verification with a pre-expanded SlhVerifyKey.
+  (def slhdsa-verify-expanded ((vk SlhVerifyKey) (msg str) (ctx str) (sig str)) -> bool
+    (if (or (fx> (len ctx) 255) (fx> (len msg) (SLHDSA-MAX-MSG-BYTES)))
+      nil
+      (verify-expanded-mprime vk (frame-pure ctx msg) sig)))
 
-  ;; Generate an SLH-DSA-SHA2-128s key pair from 16-byte SK.seed, SK.prf and PK.seed.
-  (def slh-sha2-128s-keygen ((sk-seed str) (sk-prf str) (pk-seed str)) -> (res/Result SlhKeys str)
-    (slh-keygen-internal (slh-params-sha2-128s) sk-seed sk-prf pk-seed))
+  ;; One-shot Pure SLH-DSA verification with a raw 2*n-byte public key.
+  (def slhdsa-verify ((p ParamSet) (pk str) (msg str) (ctx str) (sig str)) -> bool
+    (if (or (fx> (len ctx) 255) (fx> (len msg) (SLHDSA-MAX-MSG-BYTES)))
+      nil
+      (match (slhdsa-expand-pk p pk)
+        ((res/Err _) nil)
+        ((res/Ok evk) (slhdsa-verify-expanded evk msg ctx sig)))))
 
-  ;; Sign msg with context ctx under SLH-DSA-SHA2-128s (empty addrnd for deterministic signing).
-  (def slh-sha2-128s-sign ((msg str) (ctx str) (sk str) (addrnd str)) -> (res/Result str str)
-    (slh-sign (slh-params-sha2-128s) msg ctx sk addrnd))
+  ;; Pre-Hash HashSLH-DSA hedged signing with a pre-expanded SlhSigningKey (enforces >= 8n-bit pre-hash).
+  (def slhdsa-hash-sign-expanded ((sk SlhSigningKey) (ph PreHash) (msg str) (ctx str) (addrnd str)) -> (res/Result str str)
+    (let* ((p (slhsigningkey-param sk))
+           (n (h/slhparams-n (h/slh-params p))))
+      (cond
+        ((not (h/slh-prehash-ok p ph)) (res/Err "slhdsa: pre-hash strength below 8*n bits"))
+        ((fx> (len ctx) 255) (res/Err "slhdsa: context exceeds 255 bytes"))
+        ((fx> (len msg) (SLHDSA-MAX-HASH-MSG-BYTES)) (res/Err "slhdsa: message exceeds maximum length"))
+        ((not (fx= (len addrnd) n)) (res/Err "slhdsa: addrnd must be n bytes"))
+        (t (sign-expanded-mprime sk (frame-prehash ph ctx msg) addrnd)))))
 
-  ;; Verify an SLH-DSA-SHA2-128s signature over msg and context ctx.
-  (def slh-sha2-128s-verify ((msg str) (sig str) (ctx str) (pk str)) -> bool
-    (slh-verify (slh-params-sha2-128s) msg sig ctx pk)))
+  ;; Pre-Hash HashSLH-DSA deterministic signing with a pre-expanded SlhSigningKey (enforces >= 8n-bit pre-hash).
+  (def slhdsa-hash-sign-expanded-deterministic ((sk SlhSigningKey) (ph PreHash) (msg str) (ctx str)) -> (res/Result str str)
+    (let* ((p (slhsigningkey-param sk))
+           (n (h/slhparams-n (h/slh-params p)))
+           (pk-seed (h/trunc-n (slhsigningkey-pk sk) n)))
+      (slhdsa-hash-sign-expanded sk ph msg ctx pk-seed)))
+
+  ;; Safe-by-default one-shot Pre-Hash hedged signing (validates PK.root and >= 8n-bit pre-hash strength).
+  (def slhdsa-hash-sign ((p ParamSet) (ph PreHash) (sk str) (msg str) (ctx str) (addrnd str)) -> (res/Result str str)
+    (cond
+      ((not (h/slh-prehash-ok p ph)) (res/Err "slhdsa: pre-hash strength below 8*n bits"))
+      ((fx> (len ctx) 255) (res/Err "slhdsa: context exceeds 255 bytes"))
+      ((fx> (len msg) (SLHDSA-MAX-HASH-MSG-BYTES)) (res/Err "slhdsa: message exceeds maximum length"))
+      ((not (fx= (len addrnd) (slhdsa-n p))) (res/Err "slhdsa: addrnd must be n bytes"))
+      (t (match (slhdsa-expand-sk p sk)
+           ((res/Err e) (res/Err e))
+           ((res/Ok esk) (slhdsa-hash-sign-expanded esk ph msg ctx addrnd))))))
+
+  ;; Safe-by-default one-shot Pre-Hash deterministic signing (validates PK.root and >= 8n-bit pre-hash strength).
+  (def slhdsa-hash-sign-deterministic ((p ParamSet) (ph PreHash) (sk str) (msg str) (ctx str)) -> (res/Result str str)
+    (cond
+      ((not (h/slh-prehash-ok p ph)) (res/Err "slhdsa: pre-hash strength below 8*n bits"))
+      ((fx> (len ctx) 255) (res/Err "slhdsa: context exceeds 255 bytes"))
+      ((fx> (len msg) (SLHDSA-MAX-HASH-MSG-BYTES)) (res/Err "slhdsa: message exceeds maximum length"))
+      (t (match (slhdsa-expand-sk p sk)
+           ((res/Err e) (res/Err e))
+           ((res/Ok esk) (slhdsa-hash-sign-expanded-deterministic esk ph msg ctx))))))
+
+  ;; Pre-Hash HashSLH-DSA verification with a pre-expanded SlhVerifyKey (enforces >= 8n-bit pre-hash strength).
+  (def slhdsa-hash-verify-expanded ((vk SlhVerifyKey) (ph PreHash) (msg str) (ctx str) (sig str)) -> bool
+    (let ((p (slhverifykey-param vk)))
+      (if (or (not (h/slh-prehash-ok p ph))
+              (fx> (len ctx) 255)
+              (fx> (len msg) (SLHDSA-MAX-HASH-MSG-BYTES)))
+        nil
+        (verify-expanded-mprime vk (frame-prehash ph ctx msg) sig))))
+
+  ;; One-shot Pre-Hash HashSLH-DSA verification with a raw 2*n-byte public key.
+  (def slhdsa-hash-verify ((p ParamSet) (ph PreHash) (pk str) (msg str) (ctx str) (sig str)) -> bool
+    (if (or (not (h/slh-prehash-ok p ph))
+            (fx> (len ctx) 255)
+            (fx> (len msg) (SLHDSA-MAX-HASH-MSG-BYTES)))
+      nil
+      (match (slhdsa-expand-pk p pk)
+        ((res/Err _) nil)
+        ((res/Ok evk) (slhdsa-hash-verify-expanded evk ph msg ctx sig))))))
