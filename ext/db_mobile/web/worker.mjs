@@ -32,7 +32,15 @@ import {
   errorCodeFromStatus,
 } from './admp_codec.mjs';
 import { OpfsAdapter } from './opfs_adapter.mjs';
-import { WasmBridge } from './wasm_bridge.mjs';
+import { WasmBridge, profileLevelFromName } from './wasm_bridge.mjs';
+
+/** Verify OPFS FileSystemFileHandle.createSyncAccessHandle availability inside the Worker (§2). */
+export function checkWorkerSyncHandleSupport(env = globalThis) {
+  return Boolean(
+    env?.FileSystemSyncAccessHandle !== undefined ||
+      typeof env?.FileSystemFileHandle?.prototype?.createSyncAccessHandle === 'function',
+  );
+}
 
 export const DEFAULT_MAX_SLOTS = 4;
 export const DEFAULT_WORKER_MEMORY_BUDGET = 256 * 1024 * 1024;
@@ -355,12 +363,42 @@ export class AlienDBWorkerHost {
     }
 
     this._persisted = Boolean(options.persisted);
+    this._hasCustomStorage = Boolean(options.storage || options.adapter);
+    this._workerEnv = options.workerEnv ?? globalThis;
+    this._enforceSyncHandleProbe = options.enforceSyncHandleProbe ?? !this._hasCustomStorage;
     this._nextDbHandle = 1;
     this._nextIncarnation = 1n;
-    /** @type {Map<number, any>} */
+    /** @type {Map<string, any>} */
     this._openDbs = new Map();
     this._droppedLateReports = 0;
     this._classProbeCount = 0;
+  }
+
+  /** Probe Worker OPFS sync-handle capability before touching storage (Design §2). */
+  checkCapabilities() {
+    if (this._enforceSyncHandleProbe && !checkWorkerSyncHandleSupport(this._workerEnv)) {
+      throw new AlienDBError(
+        'unsupported-platform',
+        'OPFS FileSystemFileHandle.createSyncAccessHandle is unavailable in this Worker',
+      );
+    }
+    return { opfsSyncHandle: true };
+  }
+
+  _createBridgeForProfile(mod, expectedProfileLevel) {
+    const bridge = this._bridgeFactory(mod, {
+      reqBufBytes: this._reqBufBytes,
+      respBufBytes: this._respBufBytes,
+      expectedProfileLevel,
+    });
+    if (bridge.profileLevel !== expectedProfileLevel) {
+      bridge.dispose();
+      throw new AlienDBError(
+        'unsupported-profile',
+        `wasm module profile level ${bridge.profileLevel} does not match requested profile level ${expectedProfileLevel}`,
+      );
+    }
+    return bridge;
   }
 
   get persisted() {
@@ -425,6 +463,7 @@ export class AlienDBWorkerHost {
   // -------------------------------------------------------------------------
 
   async create(options) {
+    this.checkCapabilities();
     const {
       name,
       tables,
@@ -443,6 +482,7 @@ export class AlienDBWorkerHost {
     assertU60(gcHeadroom, 'gcHeadroom');
     assertI61(schemaVersion, 'schemaVersion');
     assertU60(replicaId, 'replicaId');
+    const expectedProfileLevel = profileLevelFromName(profile);
 
     const mode = durModeFromName(durabilityMode);
     const cls = this._probeDurabilityClass(mode);
@@ -452,16 +492,11 @@ export class AlienDBWorkerHost {
     const rsv = this.admission.reserve(totalCharge);
     let bridge = null;
     try {
-      // Sample free space for normal/full (none performs zero probes/flushes).
-      if (mode !== DUR_MODE_NONE) {
-        await this.adapter.sampleFreeSpace(true);
-      }
+      // Storage Design §5.1 & §7.4: always sample estimate() for every mode (including `none`).
+      await this.adapter.sampleFreeSpace(true);
 
       const mod = await this._resolveWasmModule(profile, wasmBytes, wasmUrl);
-      bridge = this._bridgeFactory(mod, {
-        reqBufBytes: this._reqBufBytes,
-        respBufBytes: this._respBufBytes,
-      });
+      bridge = this._createBridgeForProfile(mod, expectedProfileLevel);
 
       const salt1 = this._randomBytes(8);
       const hid = this._nextIncarnation++;
@@ -500,6 +535,7 @@ export class AlienDBWorkerHost {
   }
 
   async destroy(name) {
+    this.checkCapabilities();
     // Storage Design §8: destruction uses no engine handle; charges slot + destroyAllowance.
     const rsv = this.admission.reserve(DESTROY_ALLOWANCE);
     try {
@@ -509,24 +545,18 @@ export class AlienDBWorkerHost {
     }
   }
 
-  /** Run the read-only open phases (open-select..open-end) on a fresh WasmBridge. */
-  async _runEngineOpenPhases(
-    bridge,
-    openCtx,
-    { expectedSchemaVersion, requireWritable, adapterWritable, adapterClass, freeBytes, gcHeadroom, incarnation },
-  ) {
+  /** Run the full engine open sequence (open-select..open-end) on a fresh WasmBridge. */
+  async _runEngineOpenPhases(bridge, openCtx, opts) {
     const selRes = bridge.exec(OP.OPEN_SELECT, [openCtx.slot0Bytes, openCtx.slot1Bytes], {
       throwOnError: true,
     });
-    const [hdr, _schemaFp, activeLogSeq, _structs, segs, logs] = selRes.body;
-    const [_selSlot, selGen, durModeBg, durClassBg, heapBudget] = hdr;
-    const durMode = Number(durModeBg);
-    const durClass = Number(durClassBg);
+    const [hdr] = selRes.body;
+    const [, , durModeBg, durClassBg, heapBudget] = hdr;
 
     // Storage Design §5.2 step 3: manifest params MUST match `.created` (and `.stable`).
     if (
-      durMode !== openCtx.rec.mode ||
-      durClass !== openCtx.rec.cls ||
+      Number(durModeBg) !== openCtx.rec.mode ||
+      Number(durClassBg) !== openCtx.rec.cls ||
       heapBudget !== openCtx.rec.heapBudget
     ) {
       throw new AlienDBError(
@@ -535,97 +565,11 @@ export class AlienDBWorkerHost {
       );
     }
 
-    const begRes = bridge.exec(
-      OP.OPEN_BEGIN,
-      [
-        expectedSchemaVersion,
-        Boolean(requireWritable),
-        Boolean(adapterWritable),
-        BigInt(adapterClass),
-        freeBytes,
-        gcHeadroom,
-        incarnation,
-      ],
-      { throwOnError: true },
-    );
-
-    // Enumerate engine files for OP-INSPECT.
-    const allEntries = [];
-    for await (const [fname] of openCtx.ed.edDir.entries()) {
-      allEntries.push(fname);
-    }
-    const engineFiles = allEntries.filter(
-      (f) =>
-        f === 'manifest.0' ||
-        f === 'manifest.1' ||
-        f === 'genesis.adms' ||
-        /^log-[1-9][0-9]*\.adml$/.test(f) ||
-        /^seg-[1-9][0-9]*-[0-9]+\.adms$/.test(f),
-    );
-
-    let inspRes = bridge.exec(OP.INSPECT, [engineFiles, [], 64n], { throwOnError: true });
-    let [maxLogSeq, _maxCkptId, _obsolete, _reqFiles, suspects] = inspRes.body;
-
-    // Verify every suspect higher unlisted log (step_open.aln exact one-to-one verification).
-    while (Array.isArray(suspects) && suspects.length > 0) {
-      const samples = [];
-      for (const sname of suspects) {
-        const seq = parseLogSeq(sname);
-        if (seq === null) {
-          throw new AlienDBError('database-corrupt', `invalid suspect log filename ${sname}`);
-        }
-        const rv = await this.adapter._readFileVal(openCtx.ed.edDir, sname);
-        if (rv.kind !== 'ok') {
-          throw new AlienDBError('persist-failed', `cannot read suspect log ${sname}`);
-        }
-        samples.push([seq, rv.bytes]);
-      }
-      inspRes = bridge.exec(OP.INSPECT, [null, samples, 64n], { throwOnError: true });
-      [maxLogSeq, _maxCkptId, _obsolete, _reqFiles, suspects] = inspRes.body;
-    }
-
-    // Load all manifest-listed segments and logs.
-    for (const seg of segs) {
-      const segName = seg[1];
-      const rv = await this.adapter._readFileVal(openCtx.ed.edDir, segName);
-      if (rv.kind !== 'ok') {
-        throw new AlienDBError(
-          rv.kind === 'absent' ? 'database-corrupt' : 'persist-failed',
-          `failed loading segment ${segName}`,
-        );
-      }
-      bridge.exec(OP.LOAD, [0n, segName, rv.bytes, false], { throwOnError: true });
-    }
-    for (const lg of logs) {
-      const logName = lg[1];
-      const rv = await this.adapter._readFileVal(openCtx.ed.edDir, logName);
-      if (rv.kind !== 'ok') {
-        throw new AlienDBError(
-          rv.kind === 'absent' ? 'database-corrupt' : 'persist-failed',
-          `failed loading log ${logName}`,
-        );
-      }
-      bridge.exec(OP.LOAD, [1n, logName, rv.bytes, false], { throwOnError: true });
-    }
-    const loadFin = bridge.exec(OP.LOAD, [0n, '', new Uint8Array(0), true], { throwOnError: true });
-    const [finalLsn] = loadFin.body;
-
-    const newLogSeq = maxLogSeq + 1n;
-    const newLogSalt = this._randomBytes(8);
-    const endRes = bridge.exec(OP.OPEN_END, [newLogSeq, newLogSalt], { throwOnError: true });
-    return {
-      durMode,
-      durClass,
-      heapBudget,
-      selGen,
-      activeLogSeq,
-      finalLsn,
-      beginBody: begRes.body,
-      endBody: endRes.body,
-    };
+    return await this._continueOpenFromSelected(bridge, openCtx, selRes.body, opts);
   }
 
   async open(options) {
+    this.checkCapabilities();
     const {
       name,
       expectedSchemaVersion = 1n,
@@ -638,6 +582,7 @@ export class AlienDBWorkerHost {
 
     assertI61(expectedSchemaVersion, 'expectedSchemaVersion');
     assertU60(gcHeadroom, 'gcHeadroom');
+    const expectedProfileLevel = profileLevelFromName(profile);
 
     // Stage 1 reservation BEFORE first async step (Storage Design §8).
     const rsv = this.admission.reserve(this._runtimeOverhead + BOOTSTRAP_ALLOWANCE);
@@ -664,10 +609,7 @@ export class AlienDBWorkerHost {
       }
 
       const mod = await this._resolveWasmModule(profile, wasmBytes, wasmUrl);
-      bridge = this._bridgeFactory(mod, {
-        reqBufBytes: this._reqBufBytes,
-        respBufBytes: this._respBufBytes,
-      });
+      bridge = this._createBridgeForProfile(mod, expectedProfileLevel);
 
       // Run open-select first to verify manifest against `.created` and perform Stage 2 admission BEFORE load!
       const selRes = bridge.exec(OP.OPEN_SELECT, [openCtx.slot0Bytes, openCtx.slot1Bytes], {
@@ -686,15 +628,15 @@ export class AlienDBWorkerHost {
       // Stage 2 memory admission atomically before load runs (Storage Design §8).
       rsv.addBytes(Number(heapBudget));
 
-      // Dispose probe bridge and run clean full open sequence (or reuse bridge directly starting from open-begin!).
-      // Actually we can continue directly on `bridge` since it is now in PHASE-OPEN-SELECTED!
-      const freeBytes = durMode === DUR_MODE_NONE ? 67108864n : await this.adapter.sampleFreeSpace(true);
-      const incarnation = this._nextIncarnation++;
+      // Storage Design §5.1 & §7.4: always sample estimate() for every mode (including `none`).
+      const freeBytes = await this.adapter.sampleFreeSpace(true);
+      let incarnation = this._nextIncarnation++;
 
       // Continue open-begin -> inspect -> load -> open-end on `bridge`.
+      // For an unstable edition, pass requireWritable=true so budget/reserve refusal returns exact engine error (e.g. capacity-exceeded).
       const openOut = await this._continueOpenFromSelected(bridge, openCtx, selRes.body, {
         expectedSchemaVersion,
-        requireWritable,
+        requireWritable: Boolean(requireWritable || openCtx.isUnstable),
         adapterWritable,
         adapterClass: durMode === DUR_MODE_NONE ? DUR_CLASS_NONE : adapterClass,
         freeBytes,
@@ -718,9 +660,10 @@ export class AlienDBWorkerHost {
       let finalLsn = openOut.finalLsn;
 
       if (!writable) {
-        // Storage Design §5.2 step 5: non-mutating open of an unstable edition fails without writing!
+        // Storage Design §5.2 step 5: non-mutating open of an unstable edition fails without writing.
+        // Adapter writability was already checked in step 4; engine refusal here is budget/capacity.
         if (openCtx.isUnstable) {
-          throw new AlienDBError('durability-unavailable', 'cannot expose unstable edition read-only');
+          throw new AlienDBError('capacity-exceeded', 'engine refused writable open for unstable edition');
         }
         session = openCtx.createSession(durMode, durClass, heapBudget);
       } else {
@@ -738,10 +681,7 @@ export class AlienDBWorkerHost {
 
         if (barrierFallbackRo) {
           bridge.dispose();
-          bridge = this._bridgeFactory(mod, {
-            reqBufBytes: this._reqBufBytes,
-            respBufBytes: this._respBufBytes,
-          });
+          bridge = this._createBridgeForProfile(mod, expectedProfileLevel);
           const roIncarnation = this._nextIncarnation++;
           const roOut = await this._runEngineOpenPhases(bridge, openCtx, {
             expectedSchemaVersion,
@@ -752,6 +692,7 @@ export class AlienDBWorkerHost {
             gcHeadroom,
             incarnation: roIncarnation,
           });
+          incarnation = roIncarnation;
           finalReadOnly = true;
           finalDegraded = true;
           finalLsn = roOut.finalLsn;
@@ -775,10 +716,7 @@ export class AlienDBWorkerHost {
             }
             session.closeHandles();
             bridge.dispose();
-            bridge = this._bridgeFactory(mod, {
-              reqBufBytes: this._reqBufBytes,
-              respBufBytes: this._respBufBytes,
-            });
+            bridge = this._createBridgeForProfile(mod, expectedProfileLevel);
             const roIncarnation = this._nextIncarnation++;
             const roOut = await this._runEngineOpenPhases(bridge, openCtx, {
               expectedSchemaVersion,
@@ -789,6 +727,7 @@ export class AlienDBWorkerHost {
               gcHeadroom,
               incarnation: roIncarnation,
             });
+            incarnation = roIncarnation;
             finalReadOnly = true;
             finalDegraded = true;
             finalLsn = roOut.finalLsn;
@@ -813,7 +752,7 @@ export class AlienDBWorkerHost {
         }
       }
 
-      const dbId = this._nextDbHandle++;
+      const dbId = `db-${this._nextDbHandle++}`;
       const dbRec = {
         dbId,
         incarnation,
@@ -838,6 +777,12 @@ export class AlienDBWorkerHost {
         draining: false,
         drainPromise: null,
         closed: false,
+      };
+      session.onLogFlushed = (flushedLogName) => {
+        const led = dbRec.logLedger.get(flushedLogName);
+        if (led && led.appendedLsn > led.flushedLsn) {
+          led.flushedLsn = led.appendedLsn;
+        }
       };
 
       this._openDbs.set(dbId, dbRec);
@@ -975,9 +920,14 @@ export class AlienDBWorkerHost {
     const db = this._openDbs.get(dbId);
     if (!db) return promise;
     db.inFlightStorageOps.add(promise);
-    promise.finally(() => {
-      db.inFlightStorageOps.delete(promise);
-    });
+    promise.then(
+      () => {
+        db.inFlightStorageOps.delete(promise);
+      },
+      () => {
+        db.inFlightStorageOps.delete(promise);
+      },
+    );
     return promise;
   }
 
@@ -1152,7 +1102,8 @@ export class AlienDBWorkerHost {
 
     return await this._enqueue(dbId, async (db) => {
       const capIncarnation = db.incarnation;
-      const freeBytes = db.durMode === DUR_MODE_NONE ? 67108864n : await this.adapter.sampleFreeSpace(false);
+      // Storage Design §5.1 & §7.4: always sample estimate() for every mode (including `none`).
+      const freeBytes = await this.adapter.sampleFreeSpace(false);
       const reqBody = ptMs > 0n ? [encodedOps, freeBytes, ptMs] : [encodedOps, freeBytes];
 
       const [lsn, frameBytes, flushBeforePublish] = this._execEngine(db, OP.WRITE, reqBody);
@@ -1389,8 +1340,11 @@ export class AlienDBWorkerHost {
         if (changed) {
           obs.emit({ type: 'update', subscriptionId: subId, lsn, result: decodeQueryBody(resMv) });
         }
-      } catch {
-        // Ignore individual subscription evaluation failure during broadcast.
+      } catch (err) {
+        if ((err instanceof AlienDBError && err.details?.trapped) || db.bridge?.trapped) {
+          throw err;
+        }
+        // Ignore individual non-trap subscription evaluation failure during broadcast.
       }
     }
   }
@@ -1432,8 +1386,11 @@ export class AlienDBWorkerHost {
         try {
           this._execEngine(d, OP.MAINTAIN, [6n]);
           this._execEngine(d, OP.MAINTAIN, [7n]);
-        } catch {
-          // Ignore close-live failures on already-poisoned handles.
+        } catch (err) {
+          if ((err instanceof AlienDBError && err.details?.trapped) || d.bridge?.trapped) {
+            throw err;
+          }
+          // Ignore non-trap close-live failures on already-poisoned handles.
         }
       });
     } catch {
@@ -1442,6 +1399,10 @@ export class AlienDBWorkerHost {
 
     if (db.drainPromise) {
       await db.drainPromise;
+      return;
+    }
+    if (db.bridge?.trapped) {
+      await this._startTrapDrain(db);
       return;
     }
 
@@ -1472,7 +1433,9 @@ export class AlienDBWorkerHost {
       const { id, cmd, args } = msg;
       try {
         let result;
-        if (cmd === 'setPersisted') {
+        if (cmd === 'checkCapabilities') {
+          result = this.checkCapabilities();
+        } else if (cmd === 'setPersisted') {
           this.setPersisted(Boolean(args?.persisted));
           result = { persisted: this._persisted };
         } else if (cmd === 'create') {

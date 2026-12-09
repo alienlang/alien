@@ -21,8 +21,8 @@
     (t (let ((p (sh/dirname dir)))
          (if (or (equal p dir) (equal p "")) nil (find-root p))))))
 
-;; Compile one AlienDB Mobile profile module to a freestanding wasm32 binary.
-(def- build-one-profile ((root str) (out-dir str) (prof str)) -> i64 (!io !exec !try)
+;; Compile one AlienDB Mobile profile module to a freestanding wasm32 binary with a 180s timeout.
+(def- build-one-profile ((root str) (out-dir str) (prof str)) -> i64 (!io !fs-ro !exec !try)
   (let* ((alien-bin (sh/path-join root "build/alien"))
          (lib-dir (sh/path-join root "lib"))
          (src (sh/path-join root (cat "lib/db_mobile/profile_" prof ".aln")))
@@ -30,19 +30,19 @@
          (argv (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi" "-O1" "--lib" "--wasm-strip"
                      "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "16" "--lib-dir" lib-dir "--file" src
                      "--out-obj" dst))
-         (r (sh/exec-cmd argv "")))
+         (r (sh/exec-timeout 180 nil argv "")))
     (if (fx= (at r 0) 0)
       (progn (print (cat "[OK] built " dst)) 0)
       (progn (print-err (cat "[FAIL] compile profile_" prof ": " (cat (at r 1) (at r 2)))) 1))))
 
 ;; Build all three shipped Web profiles (core, search, full) sequentially.
-(def- build-all-profiles ((root str) (out-dir str) (profs (list str))) -> i64 (!io !exec !try)
+(def- build-all-profiles ((root str) (out-dir str) (profs (list str))) -> i64 (!io !fs-ro !exec !try)
   (if (null profs)
     0
     (let ((rc (build-one-profile root out-dir (car profs))))
       (if (fx= rc 0) (build-all-profiles root out-dir (cdr profs)) rc))))
 
-;; CLI entrypoint: resolve repository root, create output directory, and compile all three wasm32 profiles.
+;; CLI entrypoint: resolve repository root, preflight build/alien, create output directory, and compile profiles.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
          (specs (build-options))
@@ -57,6 +57,8 @@
            (print (cli/format-usage "build_wasm.aln" "Build AlienDB Mobile Web wasm32 profiles" specs)) 0)
           ((null root)
            (print-err "[FAIL] build_wasm.aln: run from the Alien checkout") 1)
+          ((not (sh/exec-p (sh/path-join root "build/alien")))
+           (print-err (cat "[FAIL] build_wasm.aln: missing executable " (sh/path-join root "build/alien"))) 1)
           (t
            (let* ((raw-out (get opts "out-dir"))
                   (out-dir (if (or (null raw-out) (equal raw-out ""))
