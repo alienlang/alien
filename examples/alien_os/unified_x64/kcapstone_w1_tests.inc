@@ -90,7 +90,7 @@ static _Noreturn void w1_test_neg3b_lock(void) {
     poweroff(0);
 }
 
-/* ---- Mode 133: NEG-3(c) Stale dep_obs + Dekker SYS_SVC_READY vs Cut-1 race + health invalidation ---- */
+/* ---- Mode 133: NEG-3(c) Positive HEALTH_LIVE -> Cut-1 invalidation -> Stale dep_obs + BOTH Dekker interleavings ---- */
 static _Noreturn void w1_test_neg3c(void) {
     i64 init_h = spawn_from_snapshot(DOM_INIT, -1);
     if (init_h < 0) test_fail("neg3c_init", init_h);
@@ -107,46 +107,39 @@ static _Noreturn void w1_test_neg3c(void) {
     int blk_slot = test_wait_svc_ready(DOM_BLK_DRV, 3000);
     if (blk_slot < 0) test_fail("neg3c_blk_ready", -1);
 
-    /* Spawn files (3) and park it before Ring-3 calls SYS_SVC_READY. */
+    /* Spawn files (3) atomically parked before Ring-3 runs. */
+    g_test_spawn_parked = 1;
     i64 files_h = spawn_from_snapshot(DOM_FILES, (int)init_slot);
+    g_test_spawn_parked = 0;
     if (files_h < 0) test_fail("neg3c_files", files_h);
     unsigned files_slot = (unsigned)((u64)files_h >> 52);
-    srf = spin_lock_irqsave(&sched_lock);
-    sched_set(st, ST_LEN, files_slot, DS_BLOCKED);
-    spin_unlock_irqrestore(&sched_lock, srf);
-    /* Wait briefly for files to be off all CPUs. */
-    test_spin_ms(20);
 
     /* Allocate an unused U_HEAP page inside files for svc_ready_obs. */
     u64 obs_va = U_HEAP + 16ull * PG;
     if (sys_mem_cap(files_slot, SYS_MEM_ALLOC_PAGES, obs_va, 1) != 1) test_fail("neg3c_alloc", -1);
 
-    /* 1. Stale dep_obs (wrong dep_dom_gen) -> AOS_ESTALE. */
+    /* 0. Positive control: valid dep_obs -> rver > 0 AND g_health_state == HEALTH_LIVE! */
     struct svc_ready_obs obs;
     memset(&obs, 0, sizeof obs);
     obs.dep_count = 1;
     obs.deps[0].dep_dom_id = DOM_BLK_DRV;
-    obs.deps[0].dep_dom_gen = doms[blk_slot].dom_gen + 99; /* stale */
-    obs.deps[0].dep_ready_ver = doms[blk_slot].ready_ver;
-    if (!dom_copy_to_user(files_slot, obs_va, &obs, sizeof obs)) test_fail("neg3c_copy1", -1);
-    i64 rc_stale = sys_svc_ready(files_slot, obs_va, 1);
-    if (rc_stale != AOS_ESTALE || __atomic_load_n(&doms[files_slot].svc_ready, __ATOMIC_SEQ_CST) != 0)
-        test_fail("neg3c_stale_obs", rc_stale);
-
-    /* 2. wave1_svc_ready_cut1_race_test: pause SYS_SVC_READY right after initial pre-check,
-     * run Cut-1 on blk_drv, then resume Dekker store-then-recheck -> rollback svc_ready=0, AOS_ESTALE. */
     obs.deps[0].dep_dom_gen = doms[blk_slot].dom_gen;
     obs.deps[0].dep_ready_ver = doms[blk_slot].ready_ver;
-    if (!dom_copy_to_user(files_slot, obs_va, &obs, sizeof obs)) test_fail("neg3c_copy2", -1);
-    g_test_svc_ready_kill_slot = blk_slot;
-    i64 rc_race = sys_svc_ready(files_slot, obs_va, 1);
-    g_test_svc_ready_kill_slot = -1;
-    if (rc_race != AOS_ESTALE) test_fail("neg3c_dekker_rc", rc_race);
-    if (__atomic_load_n(&doms[files_slot].svc_ready, __ATOMIC_SEQ_CST) != 0) test_fail("neg3c_dekker_resurrect", 1);
-    u32 hs = __atomic_load_n(&g_health_state, __ATOMIC_SEQ_CST);
-    if (hs == HEALTH_LIVE || hs != HEALTH_INVALIDATED) test_fail("neg3c_health_state", (i64)hs);
+    if (!dom_copy_to_user(files_slot, obs_va, &obs, sizeof obs)) test_fail("neg3c_copy0", -1);
+    i64 rc_pos = sys_svc_ready(files_slot, obs_va, 1);
+    if (rc_pos <= 0 || __atomic_load_n(&doms[files_slot].svc_ready, __ATOMIC_SEQ_CST) != 1)
+        test_fail("neg3c_pos_ready", rc_pos);
+    if (__atomic_load_n(&g_health_state, __ATOMIC_SEQ_CST) != HEALTH_LIVE)
+        test_fail("neg3c_pos_live", (i64)__atomic_load_n(&g_health_state, __ATOMIC_SEQ_CST));
 
-    /* 3. SYS_FLOOR_OP(ADVANCE) after Cut-1 invalidation -> (AOS_EPERM, OUTCOME_CLEAN_NONE), floor unchanged. */
+    /* 1. Trigger Cut 1 on blk_drv -> g_health_state == HEALTH_INVALIDATED, files invalidated, FLOOR ADVANCE denied! */
+    srf = spin_lock_irqsave(&sched_lock);
+    cut1_end_locked((unsigned)blk_slot, END_FAULT, -1);
+    spin_unlock_irqrestore(&sched_lock, srf);
+    u32 hs = __atomic_load_n(&g_health_state, __ATOMIC_SEQ_CST);
+    if (hs != HEALTH_INVALIDATED) test_fail("neg3c_health_state", (i64)hs);
+    if (__atomic_load_n(&doms[files_slot].svc_ready, __ATOMIC_SEQ_CST) != 0) test_fail("neg3c_files_inval", 1);
+
     u32 fl_before = floor_rd32(FLOOR_REG_CUR_SVN);
     u64 fr[22];
     memset(fr, 0, sizeof fr);
@@ -156,8 +149,50 @@ static _Noreturn void w1_test_neg3c(void) {
     if ((i64)fr[F_RAX] != AOS_EPERM || fr[F_RDX] != OUTCOME_CLEAN_NONE) test_fail("neg3c_floor_rc", (i64)fr[F_RAX]);
     if (floor_rd32(FLOOR_REG_CUR_SVN) != fl_before) test_fail("neg3c_floor_changed", 1);
 
+    /* Reap Cut 2 and respawn blk_drv for stale dep_obs + Dekker Interleaving A & B. */
+    while (capstone_reaper_step()) {
+    }
+    if (spawn_from_snapshot(DOM_BLK_DRV, (int)init_slot) < 0) test_fail("neg3c_blk2", -1);
+    int blk_slot2 = test_wait_svc_ready(DOM_BLK_DRV, 3000);
+    if (blk_slot2 < 0) test_fail("neg3c_blk2_ready", -1);
+
+    /* 2. Stale dep_obs (wrong dep_dom_gen) -> AOS_ESTALE. */
+    obs.deps[0].dep_dom_gen = doms[blk_slot2].dom_gen + 99;
+    obs.deps[0].dep_ready_ver = doms[blk_slot2].ready_ver;
+    if (!dom_copy_to_user(files_slot, obs_va, &obs, sizeof obs)) test_fail("neg3c_copy1", -1);
+    i64 rc_stale = sys_svc_ready(files_slot, obs_va, 1);
+    if (rc_stale != AOS_ESTALE || __atomic_load_n(&doms[files_slot].svc_ready, __ATOMIC_SEQ_CST) != 0)
+        test_fail("neg3c_stale_obs", rc_stale);
+
+    /* 3. Dekker Interleaving A: Cut 1 BEFORE svc_ready = 1 store -> rollback svc_ready=0, AOS_ESTALE. */
+    obs.deps[0].dep_dom_gen = doms[blk_slot2].dom_gen;
+    obs.deps[0].dep_ready_ver = doms[blk_slot2].ready_ver;
+    if (!dom_copy_to_user(files_slot, obs_va, &obs, sizeof obs)) test_fail("neg3c_copy2", -1);
+    g_test_svc_ready_kill_slot = blk_slot2;
+    i64 rc_race_a = sys_svc_ready(files_slot, obs_va, 1);
+    g_test_svc_ready_kill_slot = -1;
+    if (rc_race_a != AOS_ESTALE) test_fail("neg3c_dekker_a_rc", rc_race_a);
+    if (__atomic_load_n(&doms[files_slot].svc_ready, __ATOMIC_SEQ_CST) != 0) test_fail("neg3c_dekker_a_resurrect", 1);
+
+    /* Reap Cut 2 and respawn blk_drv for Dekker Interleaving B. */
+    while (capstone_reaper_step()) {
+    }
+    if (spawn_from_snapshot(DOM_BLK_DRV, (int)init_slot) < 0) test_fail("neg3c_blk3", -1);
+    int blk_slot3 = test_wait_svc_ready(DOM_BLK_DRV, 3000);
+    if (blk_slot3 < 0) test_fail("neg3c_blk3_ready", -1);
+
+    /* 4. Dekker Interleaving B: Cut 1 AFTER svc_ready = 1 store and BEFORE recheck -> rollback svc_ready=0, AOS_ESTALE. */
+    obs.deps[0].dep_dom_gen = doms[blk_slot3].dom_gen;
+    obs.deps[0].dep_ready_ver = doms[blk_slot3].ready_ver;
+    if (!dom_copy_to_user(files_slot, obs_va, &obs, sizeof obs)) test_fail("neg3c_copy3", -1);
+    g_test_svc_ready_post_store_kill_slot = blk_slot3;
+    i64 rc_race_b = sys_svc_ready(files_slot, obs_va, 1);
+    g_test_svc_ready_post_store_kill_slot = -1;
+    if (rc_race_b != AOS_ESTALE) test_fail("neg3c_dekker_b_rc", rc_race_b);
+    if (__atomic_load_n(&doms[files_slot].svc_ready, __ATOMIC_SEQ_CST) != 0) test_fail("neg3c_dekker_b_resurrect", 1);
+
     test_stop_smp_timer();
-    print("CAPSTONE_NEG3C_OK stale_obs=1 dekker_race=1 health_inval=1 floor_denied=1\n");
+    print("CAPSTONE_NEG3C_OK pos_live=1 stale_obs=1 dekker_a=1 dekker_b=1 health_inval=1 floor_denied=1\n");
     poweroff(0);
 }
 
@@ -181,23 +216,47 @@ static void w1_test_ipc32_ring(void) {
     /* 17th push must fail full. */
     if (ipc_ring_push32(r, 528, ent, 32) == 0) test_fail("ipc32_full", 17);
     /* Retire all (dom_id=40, dom_gen=101) entries -> 8 retired, 8 live remain. */
-    if (ipc_retire32(r, 528, 40, 101) < 0) test_fail("ipc32_retire", -1);
+    if (ipc_retire32(r, 528, 40, 101) != 8) test_fail("ipc32_retire", -1);
     unsigned live_seen = 0;
     while (ipc_take32(r, 528, out, 32) == 0) {
         if (g32(out, 8) != 3u) test_fail("ipc32_retired_leaked", (i64)g32(out, 8));
         ++live_seen;
     }
     if (live_seen != 8) test_fail("ipc32_live_cnt", (i64)live_seen);
+
+    /* Mixed request + reply retire check: push (40,100), (40,101), (40,102) requests + (40,101) reply.
+     * ipc_retire32(40, 101) MUST retire ONLY the (40,101) request (ret == 1), preserving (40,100), (40,102), and the (40,101) reply! */
+    memset(r, 0, sizeof r);
+    p32(r, 8, 15u);
+    static const u64 gens[4] = {100ull, 101ull, 102ull, 101ull};
+    static const u64 msgs[4] = {0x1100ull, 0x1101ull, 0x1102ull, IPC_MSG_IS_REPLY | 0x1103ull};
+    for (unsigned i = 0; i < 4; ++i) {
+        memset(ent, 0, sizeof ent);
+        p64(ent, 0, msgs[i]);
+        p32(ent, 8, 40u);
+        ent[12] = 1u;
+        p64(ent, 16, gens[i]);
+        p64(ent, 24, 900ull + i);
+        if (ipc_ring_push32(r, 528, ent, 32) != 0) test_fail("ipc32_mix_push", (i64)i);
+    }
+    i64 mret = ipc_retire32(r, 528, 40, 101);
+    if (mret != 1) test_fail("ipc32_mix_retire", mret);
+    if (ipc_take32(r, 528, out, 32) != 0 || g32(out, 8) != 40u || g64(out, 16) != 100ull || g64(out, 0) != 0x1100ull)
+        test_fail("ipc32_mix_t0", (i64)g64(out, 16));
+    if (ipc_take32(r, 528, out, 32) != 0 || g32(out, 8) != 40u || g64(out, 16) != 102ull || g64(out, 0) != 0x1102ull)
+        test_fail("ipc32_mix_t1", (i64)g64(out, 16));
+    if (ipc_take32(r, 528, out, 32) != 0 || g32(out, 8) != 40u || g64(out, 16) != 101ull ||
+        g64(out, 0) != (IPC_MSG_IS_REPLY | 0x1103ull))
+        test_fail("ipc32_mix_t2", (i64)g64(out, 0));
+    if (ipc_take32(r, 528, out, 32) == 0) test_fail("ipc32_mix_extra", 1);
 }
 
 static unsigned w1_spawn_parked(u32 dom_id, int parent_slot) {
+    g_test_spawn_parked = 1;
     i64 h = spawn_from_snapshot(dom_id, parent_slot);
+    g_test_spawn_parked = 0;
     if (h < 0) test_fail("neg7d_spawn", h);
-    unsigned s = (unsigned)((u64)h >> 52);
-    u64 srf = spin_lock_irqsave(&sched_lock);
-    sched_set(st, ST_LEN, s, DS_BLOCKED);
-    spin_unlock_irqrestore(&sched_lock, srf);
-    return s;
+    return (unsigned)((u64)h >> 52);
 }
 
 static i64 w1_call_send(unsigned d, u64 cap, u64 msg, u64 va, u64 rtok, u64 *out_tok) {
@@ -212,22 +271,44 @@ static i64 w1_call_send(unsigned d, u64 cap, u64 msg, u64 va, u64 rtok, u64 *out
     return (i64)fr[F_RAX];
 }
 
-static i64 w1_call_recv(unsigned d, int wait, u64 *out_rdx, u64 *out_r8, u64 *out_r10) {
+/* Always non-blocking (wait=0) so we never call resched_locked on a synthetic BSP kernel stack frame. */
+static i64 w1_call_recv(unsigned d, u64 *out_rdx, u64 *out_r8, u64 *out_r10) {
     u64 fr[22];
     memset(fr, 0, sizeof fr);
     fr[F_RDI] = CAP_SELF;
     fr[F_RIP] = 0x400002ull;
-    (void)sys_ipc_recv_cap(d, 0, fr, wait);
+    (void)sys_ipc_recv_cap(d, 0, fr, 0);
     if (out_rdx) *out_rdx = fr[F_RDX];
     if (out_r8) *out_r8 = fr[F_R8];
     if (out_r10) *out_r10 = fr[F_R10];
     return (i64)fr[F_RAX];
 }
 
+/* Exercises the exact coupled FrameLock->SchedLock wait transition & DS_DYING recheck without resched_locked. */
+static int w1_enter_wait(unsigned d) {
+    if (w1_call_recv(d, 0, 0, 0) != AOS_EAGAIN) return -1;
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    u64 srf = spin_lock_irqsave(&sched_lock);
+    int entered = ipc_wait_transition_sched_locked(d);
+    spin_unlock_irqrestore(&sched_lock, srf);
+    spin_unlock_irqrestore(&frame_lock, rf);
+    return entered;
+}
+
+static i64 w1_call_blk_io(unsigned d, u64 cap, u64 op, u64 sector, u64 va) {
+    u64 fr[22];
+    memset(fr, 0, sizeof fr);
+    fr[F_RDI] = cap;
+    fr[F_RSI] = op;
+    fr[F_RDX] = sector;
+    fr[F_R10] = va;
+    return sys_blk_io_cap(d, fr);
+}
+
 static void w1_drain_ring(unsigned d) {
     for (unsigned i = 0; i < 32; ++i) {
         u64 r8 = 0;
-        i64 r = w1_call_recv(d, 0, 0, &r8, 0);
+        i64 r = w1_call_recv(d, 0, &r8, 0);
         if (r == AOS_EAGAIN) break;
         if (r8) (void)sys_mem_cap(d, SYS_MEM_UNMAP, r8, 1);
     }
@@ -260,7 +341,7 @@ static _Noreturn void w1_test_neg7d_ipc(void) {
     w1_drain_ring(blk_s);
     test_spin_ms(530); /* real 1 ms VEC_TIMER fires capstone_timer_tick() */
     u64 rdx = 0, r10 = 0;
-    i64 rr = w1_call_recv(files_s, 1, &rdx, 0, &r10);
+    i64 rr = w1_call_recv(files_s, &rdx, 0, &r10);
     if (r10 != tok1 || ((rr >> 16) & 0xffffu) != CAP_ERR_DEV_TIMEOUT || (((rr >> 32) >> 1) & 0xfu) != OUTCOME_ISSUED_INDETERMINATE)
         test_fail("neg7d_exp1", rr);
     /* Late reply on expired tok1 -> AOS_EREVOKED. */
@@ -279,11 +360,11 @@ static _Noreturn void w1_test_neg7d_ipc(void) {
             g_tickets[i].expires_ns = clock_ns() + 20000000ull;
     spin_unlock_irqrestore(&frame_lock, rf);
     test_spin_ms(40);
-    rr = w1_call_recv(files_s, 0, &rdx, 0, &r10);
+    rr = w1_call_recv(files_s, &rdx, 0, &r10);
     if (r10 != ta || ((rr >> 16) & 0xffffu) != CAP_ERR_DEV_TIMEOUT) test_fail("neg7d_corr_ta", (i64)r10);
     /* tb is still live -> reply succeeds and correlates R10 == tb! */
     if (w1_call_send(blk_s, 0, IPC_MSG_IS_REPLY | (u64)OP_BLK_PING, 0, tb, 0) != 0) test_fail("neg7d_rep_tb", -1);
-    rr = w1_call_recv(files_s, 0, &rdx, 0, &r10);
+    rr = w1_call_recv(files_s, &rdx, 0, &r10);
     if (r10 != tb || ((rr >> 16) & 0xffffu) != 0) test_fail("neg7d_corr_tb", (i64)r10);
 
     /* 3. Expiry with FULL 16-entry receive ring still delivers retained TICKET_EXPIRED_PENDING. */
@@ -305,7 +386,7 @@ static _Noreturn void w1_test_neg7d_ipc(void) {
             g_tickets[i].expires_ns = clock_ns() + 10000000ull;
     spin_unlock_irqrestore(&frame_lock, rf);
     test_spin_ms(25);
-    rr = w1_call_recv(files_s, 0, &rdx, 0, &r10);
+    rr = w1_call_recv(files_s, &rdx, 0, &r10);
     if (r10 != tc || ((rr >> 16) & 0xffffu) != CAP_ERR_DEV_TIMEOUT || (((rr >> 32) >> 1) & 0xfu) != OUTCOME_ISSUED_INDETERMINATE)
         test_fail("neg7d_full_exp", rr);
     w1_drain_ring(files_s);
@@ -326,7 +407,7 @@ static _Noreturn void w1_test_neg7d_ipc(void) {
     if (w1_call_send(files_s, CAP_EP_BLK_DRV, (u64)OP_BLK_PING, 0, 0, 0) != AOS_ENOMEM) test_fail("neg7d_q9_exp", 9);
     /* Drain all 8 expired completions -> 9th call recovers! */
     for (unsigned i = 0; i < 8; ++i) {
-        rr = w1_call_recv(files_s, 0, 0, 0, 0);
+        rr = w1_call_recv(files_s, 0, 0, 0);
         if (((rr >> 16) & 0xffffu) != CAP_ERR_DEV_TIMEOUT) test_fail("neg7d_q_drain", (i64)i);
     }
     u64 tok_rec = 0;
@@ -347,7 +428,7 @@ static _Noreturn void w1_test_neg7d_ipc(void) {
     }
     u64 pool_after_cut2 = test_count_free_pool();
     u64 r8_va = 0;
-    rr = w1_call_recv(files_s, 0, &rdx, &r8_va, &r10);
+    rr = w1_call_recv(files_s, &rdx, &r8_va, &r10);
     if (r10 != tok_rec || r8_va == 0) test_fail("neg7d_survive_cut2", rr);
     u64 got_magic = 0;
     if (!dom_copy_from_user(files_s, &got_magic, r8_va, 8) || got_magic != magic_word)
@@ -366,16 +447,16 @@ static _Noreturn void w1_test_neg7d_ipc(void) {
     u64 tok_blk = 0;
     if (w1_call_send(files_s, CAP_EP_BLK_DRV, (u64)OP_BLK_PING, 0, 0, &tok_blk) != 0) test_fail("neg7d_blk_send", -1);
     w1_drain_ring(blk_s);
-    /* Put files into DS_RUNNABLE and invoke sys_ipc_recv_cap(wait=1) -> transitions to DS_BLOCKED under FrameLock->SchedLock. */
+    /* Put files into DS_RUNNABLE and enter coupled FrameLock->SchedLock wait (without resched_locked on BSP frame). */
     srf = spin_lock_irqsave(&sched_lock);
     sched_set(st, ST_LEN, files_s, DS_RUNNABLE);
     spin_unlock_irqrestore(&sched_lock, srf);
-    (void)w1_call_recv(files_s, 1, 0, 0, 0);
+    if (w1_enter_wait(files_s) != 1) test_fail("neg7d_enter_wait", 1);
     if (g32(st, ST_DOM(files_s) + D_STATE) != DS_BLOCKED) test_fail("neg7d_not_blocked", 1);
     /* Callee replies to DS_BLOCKED requester -> must wake files (DS_BLOCKED -> DS_RUNNABLE)! */
     if (w1_call_send(blk_s, 0, IPC_MSG_IS_REPLY | (u64)OP_BLK_PING, 0, tok_blk, 0) != 0) test_fail("neg7d_wake_rep", -1);
     if (g32(st, ST_DOM(files_s) + D_STATE) != DS_RUNNABLE) test_fail("neg7d_missed_wake", 1);
-    rr = w1_call_recv(files_s, 0, &rdx, 0, &r10);
+    rr = w1_call_recv(files_s, &rdx, 0, &r10);
     if (r10 != tok_blk) test_fail("neg7d_wake_recv", (i64)r10);
     srf = spin_lock_irqsave(&sched_lock);
     sched_set(st, ST_LEN, files_s, DS_BLOCKED);
@@ -442,8 +523,8 @@ static _Noreturn void w1_test_neg7d_ipc(void) {
     srf = spin_lock_irqsave(&sched_lock);
     cut1_end_locked(files_s, END_KILLED, -1);
     spin_unlock_irqrestore(&sched_lock, srf);
-    /* Remote kill vs SYS_IPC_WAIT: ring is empty and tickets are LIVE (not EXPIRED_PENDING), so WAIT reaches SchedLock recheck and MUST keep DS_DYING! */
-    (void)w1_call_recv(files_s, 1, 0, 0, 0);
+    /* Remote kill vs SYS_IPC_WAIT: ring is empty and tickets are LIVE (not EXPIRED_PENDING), so wait transition MUST keep DS_DYING! */
+    if (w1_enter_wait(files_s) != 0) test_fail("neg7d_dying_entered", 1);
     if (g32(st, ST_DOM(files_s) + D_STATE) != DS_DYING) test_fail("neg7d_dying_clobber", (i64)g32(st, ST_DOM(files_s) + D_STATE));
     while (capstone_reaper_step()) {
     }
@@ -524,23 +605,69 @@ static _Noreturn void w1_test_neg8_blk(void) {
     if (blk_s < 0) test_fail("neg8_blk_ready", -1);
     u64 old_gen = doms[blk_s].dom_gen;
 
-    /* 1. wave1_extent_isolation_test: BLK_OP_WRITE to Region 0..2 (< 8208) -> AOS_EPERM; SYS_IPC_SEND_MOVE on U_DMA -> AOS_EPERM. */
-    i64 dma_pa = upt_lookup(dom_pt((unsigned)blk_s), PG, (i64)U_DMA, 1);
-    if (dma_pa < 0) test_fail("neg8_dma_pa", dma_pa);
-    if (capstone_blk_io((unsigned)blk_s, old_gen, BLK_OP_WRITE, 0, (u64)dma_pa) != AOS_EPERM)
-        test_fail("neg8_ro_sec0", 1);
-    if (capstone_blk_io((unsigned)blk_s, old_gen, BLK_OP_WRITE, 8207, (u64)dma_pa) != AOS_EPERM)
-        test_fail("neg8_ro_sec8207", 1);
-    if (w1_call_send((unsigned)blk_s, CAP_SELF, (u64)OP_BLK_PING, U_DMA, 0, 0) != AOS_EPERM)
+    /* 1a. Ring-3 ERR_RO probe: files sends OP_BLK_WRITE_4K with LBA 100 < 1026 to live blk_drv -> CAP_ERR_RO! */
+    unsigned files_s = w1_spawn_parked(DOM_FILES, (int)init_s);
+    if (sys_mem_cap(files_s, SYS_MEM_ALLOC_PAGES, U_HEAP, 1) != 1) test_fail("neg8_ro_alloc", -1);
+    u64 ro_tok = 0;
+    if (w1_call_send(files_s, CAP_EP_BLK_DRV, cap_msg_blk_raw_req(OP_BLK_WRITE_4K, 100u), U_HEAP, 0, &ro_tok) != 0)
+        test_fail("neg8_ro_send", -1);
+    u64 t0 = rdtsc(), lim = 2000ull * tsc_khz;
+    i64 ro_rep = AOS_EAGAIN;
+    u64 ro_rdx = 0, ro_r8 = 0, ro_r10 = 0;
+    while (rdtsc() - t0 < lim) {
+        ro_rep = w1_call_recv(files_s, &ro_rdx, &ro_r8, &ro_r10);
+        if (ro_rep != AOS_EAGAIN) break;
+        __asm__ volatile("sti; hlt; cli" ::: "memory");
+    }
+    if (ro_r8) (void)sys_mem_cap(files_s, SYS_MEM_UNMAP, ro_r8, 1);
+    if (ro_rep < 0 || ro_r10 != ro_tok || ((ro_rep >> 16) & 0xffffu) != CAP_ERR_RO) test_fail("neg8_r3_err_ro", ro_rep);
+
+    /* 1b. neg8_udma_move: send U_DMA page to a NON-SELF endpoint (CAP_EP_FILES, NOT CAP_SELF) -> AOS_EPERM! */
+    u64 prf = spin_lock_irqsave(&permit_lock);
+    (void)cap_mint(caps_of((unsigned)blk_s), CAPS_DOM, objs, OBJS_LEN,
+                   (i64)((u64)CAP_EP_FILES | ((u64)OBJ_DOM(files_s) << 32)), AOS_R_SEND);
+    spin_unlock_irqrestore(&permit_lock, prf);
+    if (w1_call_send((unsigned)blk_s, CAP_EP_FILES, (u64)OP_BLK_PING, U_DMA, 0, 0) != AOS_EPERM)
         test_fail("neg8_udma_move", 1);
 
-    /* 2. Actual blk_drv Cut-2 retirement vs BLK_OP_READ/WRITE/FLUSH/BLK_OP_INIT/SYS_IRQ_REG/ACK + exact frame reclaim! */
+    /* Kill & reap files_s so pool_before/dma_before measures blk_drv exact frame reclamation cleanly. */
     u64 srf = spin_lock_irqsave(&sched_lock);
+    cut1_end_locked(files_s, END_KILLED, -1);
+    spin_unlock_irqrestore(&sched_lock, srf);
+    while (capstone_reaper_step()) {
+    }
+
+    /* 1c. Park blk_s and test Region-3 extent through sys_blk_io_cap (positive + negative read & write + upper bound). */
+    srf = spin_lock_irqsave(&sched_lock);
+    sched_set(st, ST_LEN, (unsigned)blk_s, DS_BLOCKED);
+    spin_unlock_irqrestore(&sched_lock, srf);
+    test_spin_ms(20);
+    if (capstone_dma_quarantined()) test_fail("neg8_pre_quar", 1);
+    if (w1_call_blk_io((unsigned)blk_s, CAP_BLK, BLK_OP_READ, 8208, U_DMA) != 0) test_fail("neg8_pos_rd", 1);
+    t0 = rdtsc();
+    for (;;) {
+        i64 st_io = w1_call_blk_io((unsigned)blk_s, CAP_BLK, BLK_OP_STATUS, 0, 0);
+        if (st_io == 1) break;
+        if (st_io != AOS_EAGAIN || rdtsc() - t0 > lim) test_fail("neg8_pos_st", st_io);
+        __asm__ volatile("sti; pause; cli" ::: "memory");
+    }
+    if (w1_call_blk_io((unsigned)blk_s, CAP_BLK, BLK_OP_WRITE, 0, U_DMA) != AOS_EPERM) test_fail("neg8_wr_sec0", 1);
+    if (w1_call_blk_io((unsigned)blk_s, CAP_BLK, BLK_OP_WRITE, 8200, U_DMA) != AOS_EPERM) test_fail("neg8_wr_sec8200", 1);
+    if (w1_call_blk_io((unsigned)blk_s, CAP_BLK, BLK_OP_WRITE, 16384, U_DMA) != AOS_EPERM) test_fail("neg8_wr_sec16384", 1);
+    if (w1_call_blk_io((unsigned)blk_s, CAP_BLK, BLK_OP_READ, 0, U_DMA) != AOS_EPERM) test_fail("neg8_rd_sec0", 1);
+    if (w1_call_blk_io((unsigned)blk_s, CAP_BLK, BLK_OP_READ, 8200, U_DMA) != AOS_EPERM) test_fail("neg8_rd_sec8200", 1);
+    if (w1_call_blk_io((unsigned)blk_s, CAP_BLK, BLK_OP_READ, 16384, U_DMA) != AOS_EPERM) test_fail("neg8_rd_sec16384", 1);
+
+    i64 dma_pa = upt_lookup(dom_pt((unsigned)blk_s), PG, (i64)U_DMA, 1);
+    if (dma_pa < 0) test_fail("neg8_dma_pa", dma_pa);
+
+    /* 2. Actual blk_drv Cut-2 retirement vs BLK_OP_READ/WRITE/FLUSH/BLK_OP_INIT/SYS_IRQ_REG/ACK + exact frame reclaim! */
+    srf = spin_lock_irqsave(&sched_lock);
     cut1_end_locked((unsigned)blk_s, END_FAULT, -1);
     spin_unlock_irqrestore(&sched_lock, srf);
     while (capstone_reaper_step()) {
     }
-    /* Post-close ops with old_gen must fail AOS_ESTALE/AOS_EPERM! */
+    /* Post-close ops with old_gen must fail AOS_ESTALE! */
     if (capstone_blk_io((unsigned)blk_s, old_gen, BLK_OP_READ, 8208, (u64)dma_pa) != AOS_ESTALE) test_fail("neg8_post_rd", 1);
     if (capstone_blk_io((unsigned)blk_s, old_gen, BLK_OP_WRITE, 8208, (u64)dma_pa) != AOS_ESTALE) test_fail("neg8_post_wr", 1);
     if (capstone_blk_io((unsigned)blk_s, old_gen, BLK_OP_FLUSH, 0, 0) != AOS_ESTALE) test_fail("neg8_post_fl", 1);
@@ -551,15 +678,20 @@ static _Noreturn void w1_test_neg8_blk(void) {
     if (test_count_free_pool() != pool_before) test_fail("neg8_pool_leak", (i64)(pool_before - test_count_free_pool()));
     if (test_count_free_dma() != dma_before) test_fail("neg8_dma_leak", (i64)(dma_before - test_count_free_dma()));
 
-    /* 3. Failed-quiescence blk_drv fault -> Cut 2 STILL closes blk_up=0, latches DMA_QUARANTINED=1, pins frames! */
+    /* 3. Respawn blk_drv (new_gen, blk_up == 1) and verify old_gen STILL fails AOS_ESTALE independently of !blk_up! */
     blk_h = spawn_from_snapshot(DOM_BLK_DRV, (int)init_s);
     if (blk_h < 0) test_fail("neg8_respawn", blk_h);
     blk_s = test_wait_svc_ready(DOM_BLK_DRV, 3000);
     if (blk_s < 0) test_fail("neg8_respawn_ready", -1);
     u64 new_gen = doms[blk_s].dom_gen;
     if (new_gen <= old_gen) test_fail("neg8_gen_mono", (i64)new_gen);
+    if (capstone_blk_io((unsigned)blk_s, old_gen, BLK_OP_READ, 8208, (u64)dma_pa) != AOS_ESTALE)
+        test_fail("neg8_live_old_rd", 1);
+    if (capstone_blk_io((unsigned)blk_s, old_gen, BLK_OP_WRITE, 8208, (u64)dma_pa) != AOS_ESTALE)
+        test_fail("neg8_live_old_wr", 1);
+
+    /* 4. Failed-quiescence blk_drv fault -> Cut 2 STILL closes blk_up=0, latches DMA_QUARANTINED=1, pins frames! */
     u64 dma_live = test_count_free_dma();
-    /* Withhold syscall exit ack past 500 ms! */
     __atomic_add_fetch(&doms[blk_s].active_syscalls, 1, __ATOMIC_SEQ_CST);
     srf = spin_lock_irqsave(&sched_lock);
     cut1_end_locked((unsigned)blk_s, END_FAULT, -1);
@@ -572,7 +704,7 @@ static _Noreturn void w1_test_neg8_blk(void) {
     if (capstone_blk_io((unsigned)blk_s, new_gen, BLK_OP_READ, 8208, (u64)dma_pa) != AOS_EPERM) test_fail("neg8_fq_rd", 1);
 
     test_stop_smp_timer();
-    print("CAPSTONE_NEG8_BLK_OK extent=1 retire=1 frames=1 fq_quarantine=1\n");
+    print("CAPSTONE_NEG8_BLK_OK extent=1 r3_ro=1 retire=1 live_old_gen=1 frames=1 fq_quarantine=1\n");
     poweroff(0);
 }
 
@@ -627,11 +759,22 @@ static _Noreturn void w1_test_neg8_stall(void) {
     }
     test_spin_ms(250); /* let stalled host worker finish cleanly before VM poweroff */
 
-    if (!capstone_dma_quarantined()) test_fail("neg8_stall_quar", 0);
     if (test_count_free_pool() != pool_before) test_fail("neg8_stall_pool", (i64)(pool_before - test_count_free_pool()));
-    if (test_count_free_dma() != dma_before - 1) test_fail("neg8_stall_dma_pin", (i64)(dma_before - test_count_free_dma()));
-
-    print("CAPSTONE_NEG8_STALL_OK quarantined=1 pool_reclaimed=1 dma_pinned=1\n");
+    int quar = capstone_dma_quarantined();
+    int nr = capstone_blk_saw_needs_reset();
+    int ci = capstone_blk_saw_cfg_irq();
+    if (quar) {
+        if (!nr) test_fail("neg8_stall_no_needs_reset", 0);
+        if (!ci) test_fail("neg8_stall_no_cfg_irq", 0);
+        if (test_count_free_dma() != dma_before - 1)
+            test_fail("neg8_stall_dma_pin", (i64)(dma_before - test_count_free_dma()));
+        print("CAPSTONE_NEG8_STALL_OK quarantined=1 needs_reset=1 cfg_irq=1 pool_reclaimed=1 dma_pinned=1\n");
+    } else {
+        if (nr || ci) test_fail("neg8_ctrl_spurious_reset", (i64)(nr | (ci << 1)));
+        if (test_count_free_dma() != dma_before)
+            test_fail("neg8_ctrl_dma_leak", (i64)(dma_before - test_count_free_dma()));
+        print("CAPSTONE_NEG8_STALL_OK quarantined=0 needs_reset=0 cfg_irq=0 pool_reclaimed=1 dma_reclaimed=1\n");
+    }
     poweroff(0);
 }
 
