@@ -127,6 +127,11 @@
 (def- mlm-tok-srcs () -> (list str)
   (list "ext/ml_mobile/ampk_tok.c" "tests/ml_mobile/tok_harness.c" "tests/ml_mobile/harness_hosted.c"))
 
+;; The db_mobile native C11 core & POSIX conformance suite sources (Wave 2B).
+(def- dbm-core-srcs () -> (list str)
+  (list "ext/db_mobile/core/adm_crc32c.c" "ext/db_mobile/core/adm_store_posix.c"
+        "ext/db_mobile/core/adm_core.c" "tests/db_mobile/c_store_conformance_test.c"))
+
 ;; Write the container, plan, runtime and tokenizer fixtures into wd/mlm-{format,plan,runtime,tok};
 ;; returns 0, or non-zero after [FAIL] lines when any emission fails.
 (def- mlm-format-emit ((wd str)) -> i64 (!io !exec)
@@ -295,16 +300,19 @@
                           (cadr h))
               acc)))))
 
-;; Run checks of one tier: Stage-0 --self-test, the ml_mobile container fixtures and FP-environment test, the Stage-0
-;; evaluation smokes, and every Touch harness.
+;; Run checks of one tier: Stage-0 --self-test, db_mobile C11 conformance, ml_mobile harnesses, Stage-0 smokes,
+;; and every Touch harness.
 (def- run-checks ((wd str) (t0 Tier)) -> (list Check) (!io !fs-ro !exec)
   (let ((vm (art wd t0 "stage0_vm"))
         (nm (tier-name t0)))
     (cons (make-check (vec (cat nm " stage0_vm --self-test") (list vm "--self-test") (san-env) nil 300)
                       "[stage0_vm --self-test] PASS")
-          (append (append (mlm-format-checks wd t0) (mlm-fenv-checks wd t0 (mlm-tiers)))
-                  (append (smoke-checks vm nm (stage0-smokes) nil)
-                          (touch-checks wd t0 (touch-harnesses) nil))))))
+          (cons (make-check (vec (cat nm " db_mobile c_store_conformance_test")
+                                 (list (art wd t0 "dbm_c_store_conformance")) (san-env) nil 120)
+                            "[PASS] c_store_conformance_test")
+                (append (append (mlm-format-checks wd t0) (mlm-fenv-checks wd t0 (mlm-tiers)))
+                        (append (smoke-checks vm nm (stage0-smokes) nil)
+                                (touch-checks wd t0 (touch-harnesses) nil)))))))
 
 ;; Valgrind leak + memcheck of one Stage-0 evaluation with the trapping-UBSan binary (ASan binaries cannot run under
 ;; Valgrind), or nil when valgrind or that tier is unavailable.
@@ -359,6 +367,13 @@
                 (cond
                   ((eq kind 'compile) (compile-specs wd t0))
                   ((eq kind 'link)
+                   (cons (vec (cat (tier-name t0) " db_mobile c_store_conformance_test build")
+                              (append (tier-base t0)
+                                      (cons "-DADM_NO_NATIVE_ENGINE"
+                                            (cons "-Iext/db_mobile/core"
+                                                  (append (dbm-core-srcs)
+                                                          (list "-pthread" "-o" (art wd t0 "dbm_c_store_conformance"))))))
+                              nil nil 300)
                    (cons (vec (cat (tier-name t0) " ml_mobile format_harness build")
                               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-format-srcs) (list "-o" (art wd t0 "ampk_format_harness"))))))
                               nil nil 300)
@@ -375,7 +390,7 @@
                                                                                                   (art wd t0 "ampk_tier_i8mm.o")
                                                                                                   "-o" (art wd t0 "ampk_fenv_test"))))))
                               nil nil 300)
-                         (link-specs wd t0 (touch-harnesses) nil))))))
+                         (link-specs wd t0 (touch-harnesses) nil)))))))
                   (t (run-checks wd t0))))))))
 
 ;; Job specs of a check list, in order.
