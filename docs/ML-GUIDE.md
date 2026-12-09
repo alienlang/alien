@@ -2016,6 +2016,20 @@ On `4x NVIDIA A100-SXM4-40GB` PCIe Gen4 x16 (`PHB`, `BF16`, 3 runs, PyTorch `2.1
   - ANN top-k retrieval: `1.778 ms` Flat (**1.52x**) and `0.672 ms` HNSW (**4.02x**, `0.9875` recall@10).
   - Fused RMSNorm+SwiGLU: `0.215 ms` (**2.16x** vs `torch.compile`, **3.01x** vs eager).
 
+### Measured Multi-GPU 70B RL, Speculative Decoding, Sparse MoE (EP=4/EP=8) & Multimodal Benchmarks
+
+- **8xA100-40GB EP=8 & 4xA100-40GB EP=4 Sparse MoE training (`Qwen3-30B-A3B`, 128E Top-8):**
+  - 8xA100 EP=8 ([`results_msl_8gpu_ep8_moe_train_oss.json`](../bench/ml/results_msl_8gpu_ep8_moe_train_oss.json)): **1.65x-1.67x** faster than PyTorch `2.8.0+cu128` across all 6 configs (`291.4` to `3,093.7 ms` vs `482.2` to `5,166.7 ms`, **0** PyTorch wins).
+  - 4xA100 EP=4 ([`results_msl_4gpu_ep_moe_train_oss.json`](../bench/ml/results_msl_4gpu_ep_moe_train_oss.json)): **1.46x-1.68x** faster than PyTorch across all 6 configs (**0** PyTorch wins).
+- **4xA100-80GB TP4 Llama-3.3-70B Online RL & Lossless Speculative Decoding:**
+  - Zero-copy DPO & GRPO ([`results_msl_4gpu_70b_grpo_oss.json`](../bench/ml/results_msl_4gpu_70b_grpo_oss.json)): **1.33x** avg speedup across all 5 configs at **2.79x** less VRAM (**0** PyTorch wins).
+  - Long-CoT Reasoning RL ([`results_msl_4gpu_70b_reasoning_rl_oss.json`](../bench/ml/results_msl_4gpu_70b_reasoning_rl_oss.json)): **1.52x** avg (**1.63x** peak, **1.78x** rollout) across all 4 configs at **2.79x** less VRAM (**0** PyTorch wins).
+  - Lossless speculative decoding ([`results_msl_4gpu_70b_spec_oss.json`](../bench/ml/results_msl_4gpu_70b_spec_oss.json)): **1.54x** geomean faster than PyTorch (**113.9 tok/s** peak, **1.59x** over AR, **0** PyTorch wins).
+- **Single-GPU A100-80GB Multimodal Inference (`BF16` vs PyTorch `torch.compile`; [`results_a100_multimodal_oss.json`](../bench/ml/results_a100_multimodal_oss.json)):**
+  - Whisper Large v3 (`1.55B`): **11.56x-22.69x** faster (`195.8` vs `4,443.4 ms` at `B=1`).
+  - Qwen3-VL-8B ViT: **1.14x-1.76x** faster (`224x224` through `1024x1024`).
+  - Flux.1-Schnell (`12B`): **1.17x** (`512` end-to-end) and **1.04x** (`1024` end-to-end), with **0** PyTorch wins across all 9 cells.
+
 ---
 
 ## Turnkey NVIDIA GPU Runbook (`sm_80+`)
@@ -2183,7 +2197,7 @@ Run `./tests/ml/run_ml_tests.aln m14` (also included in `./tests/ml/run_ml_tests
   - [`examples/ml/train_minigpt.aln`](../examples/ml/train_minigpt.aln), [`examples/ml/train_ddp_minigpt.aln`](../examples/ml/train_ddp_minigpt.aln), [`examples/ml/gpt2_lora_demo.aln`](../examples/ml/gpt2_lora_demo.aln), [`examples/ml/train_dlrm.aln`](../examples/ml/train_dlrm.aln).
   - [`serve_llm.aln` HTTP/SSE self-test](../examples/ml/serve_llm.aln): runs via `./build/alien --acr -O1 --lib-dir lib --file examples/ml/serve_llm.aln --run xa-cli-main`.
 - **Standalone Test, Benchmark & Utility Runners**: [`tests/ml/run_ml_tests.aln`](../tests/ml/run_ml_tests.aln), [`bench/ml/run_bench.aln`](../bench/ml/run_bench.aln), and the opt-in native checkpoint/scorecard/recommender CLIs and batching model server in [`tools/aln/`](../tools/aln/README.md) (`make build-aln-tools`).
-- **Library Modules (`lib/ml/`, 251 `.aln` modules total; 149 primary domain modules highlighted below)**:
+- **Library Modules (`lib/ml/`, 252 `.aln` modules total; 149 primary domain modules highlighted below)**:
   - **Numeric substrate & formal proofs (14)**:
     - Core: `num.aln`, `math_pure.aln`, `bin_codec.aln`, `philox.aln`, `shape.aln`.
     - Extracted proofs: `verify_num.aln`, `verify_pytree.aln`, `verify_gpu.aln`, `verify_fusion_laws.aln`, `verify_paged_kv.aln`, `verify_infer.aln`, `verify_mem_plan.aln`, `verify_checkpoint.aln`, `verify_tbe_hstu.aln` (209 extracted + 143 hand-modeled in `bench/verify/ml/*.lean` = 352 total, `0 sorry`).

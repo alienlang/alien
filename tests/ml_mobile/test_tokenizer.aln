@@ -158,7 +158,12 @@
             (list "f1 prefix specials <|z|>" (rt/ref-tokenize r1 "<|z|>" t) (list 271 122 124 62))
             (list "f1 prefix specials <|a|>" (rt/ref-tokenize r1 "<|a|>" t) (list 272))
             (list "f1 llama3 ignore_merges whole piece" (rt/ref-tokenize r1 " jeho" nil) (list 277))
-            (list "f2 qwen merges not ignored" (rt/ref-tokenize r2 " jeho" nil) (list 275 276 111)))))
+            (list "f2 qwen merges not ignored" (rt/ref-tokenize r2 " jeho" nil) (list 275 276 111))
+            (list "f3 sparse official drop-before-BPE"
+                  (rt/ref-tokenize (rt/init-reftok 3 (sparse-f3-vocab-loop 0 4 241 nil) (sparse-f3-merges)
+                                                   (tu/unicode-ranges-vec) (tu/unicode-range-count))
+                                   (cat "!" (cat (bs (list 4)) "!")) nil)
+                  (list 256)))))
     (check-exp-loop cases)))
 
 ;; Verify each (label got want) tuple.
@@ -266,7 +271,21 @@
     (bytes-concat (list (ad/le32 fam) (ad/le32 (len vocab)) (ad/le32 nm) (ad/le32 spb)
                         (ad/le32 (len sec)) (ad/le32 4294967295) sec))))
 
-;; Build all 7 test models (5 valid + 2 negative validator models) and write tok_cases.bin; returns (r1 r2 r3).
+;; Sparse single-byte vocab replacing absent bytes (4 and 241, matching real SmolLM2-360M) with multi-byte dummy tokens,
+;; plus merges for '!'+'!' (33+33 -> 256), 0x90+0x80 (144+128 -> 257), and specials "<|im_end|>" (258) & "\x04!" (259).
+(def- sparse-f3-vocab-loop ((i i64) (drop-a i64) (drop-b i64) (acc (list (pair str bool)))) -> (list (pair str bool))
+  (if (fx>= i 256)
+    (append (reverse acc)
+            (list (cons "!!" nil) (cons (bs (list 144 128)) nil) (cons "<|im_end|>" t)
+                  (cons (cat (bs (list 4)) "!") t)))
+    (let ((tok (if (or (fx= i drop-a) (fx= i drop-b)) (cat "unused_" (str i)) (bytes-byte i))))
+      (sparse-f3-vocab-loop (fx+ i 1) drop-a drop-b (cons (cons tok nil) acc)))))
+
+;; Merges for sparse-f3-vocab: '!'+'!' -> 256 (rank 0), 0x90+0x80 -> 257 (rank 1).
+(def- sparse-f3-merges () -> (list (list i64))
+  (list (list 33 33 256 0) (list 144 128 257 1)))
+
+;; Build all 15 test models (10 valid + 5 negative validator models) and write tok_cases.bin; returns (r1 r2 r3).
 (def- emit-tok-fixture ((path str)) -> (list rt/RefTok) !fs
   (let* ((rv (tu/unicode-ranges-vec))
          (nr (tu/unicode-range-count))
@@ -335,7 +354,35 @@
                    (enc-pos-case rd "pppppppppppppppp_000" nil)
                    (enc-pos-case rd "pppppppppppppppp_ff511" nil)
                    (enc-pos-case rd "pppppppppppppppp_missing" nil)))
-         (bin (bytes-concat (list (ad/le32 1414482737) (ad/le32 9)
+         ;; Model 10: Family 3 (SmolLM2) sparse single-byte vocab (omits 0x04 and 0xF1 like real SmolLM2-360M-Instruct).
+         ;; Tests official SmolLM2 drop-before-BPE ("!\x04!" -> [256]), pre-tok split ("ab\x04cd"), 1-byte absent,
+         ;; special starting with absent byte ("\x04!" flags=0/1 & "\x04\x04!" flags=1), and nonzero cap overflow.
+         (sf3v (sparse-f3-vocab-loop 0 4 241 nil))
+         (sf3m (sparse-f3-merges))
+         (rf3s (rt/init-reftok 3 sf3v sf3m rv nr))
+         (cf3s (list (enc-pos-case rf3s "!!" nil)
+                     (enc-pos-case rf3s (cat "!" (cat (bs (list 4)) "!")) nil)
+                     (enc-pos-case rf3s (bs (list 4)) nil)
+                     (enc-pos-case rf3s (bs (list 4 4)) nil)
+                     (enc-pos-case rf3s (cat "A" (cat (bs (list 241 144 128 128)) "B")) nil)
+                     (enc-pos-case rf3s (cat (bs (list 4)) "!") nil)
+                     (enc-pos-case rf3s (cat (bs (list 4)) "!") t)
+                     (enc-pos-case rf3s (cat (bs (list 4 4)) "!") t)
+                     (enc-pos-case rf3s (cat "<|im_end|>" (cat (bs (list 4)) "!!")) t)
+                     (enc-neg-case (cat "a" (cat (bs (list 4)) "b")) 0 1 1)))
+         ;; Model 11: Family 3 sparse zero-merge vocab (exercises plen==1 / merges==0 absent-byte omission path).
+         (rf3s0 (rt/init-reftok 3 sf3v nil rv nr))
+         (cf3s0 (list (enc-pos-case rf3s0 (bs (list 4)) nil)
+                      (enc-pos-case rf3s0 (cat "!" (cat (bs (list 4)) "!")) nil)
+                      (enc-neg-case (cat "a" (cat (bs (list 4)) "b")) 0 1 1)))
+         ;; Negative single-byte validator models:
+         ;;   Model 12: Family 1 missing byte 0x04 -> AMPK_ERR_FORMAT
+         ;;   Model 13: Family 2 missing byte 0x04 -> AMPK_ERR_FORMAT
+         ;;   Model 14: Family 3 missing printable ASCII 'a' (97) -> AMPK_ERR_FORMAT
+         ;;   Model 15: Family 3 missing newline '\n' (10) -> AMPK_ERR_FORMAT
+         (bad-f3-ascii (sparse-f3-vocab-loop 0 97 97 nil))
+         (bad-f3-nl (sparse-f3-vocab-loop 0 10 10 nil))
+         (bin (bytes-concat (list (ad/le32 1414482737) (ad/le32 15)
                                   (enc-model 1 sv sm rb nr c1)
                                   (enc-model 2 sv sm rb nr c2)
                                   (enc-model 3 sv sm rb nr c3)
@@ -344,7 +391,13 @@
                                   (enc-model 1 sv nil "" 0 c-dec)
                                   (enc-bad-model 1 sv bad-merge-sp rb nr)
                                   (enc-model-flags 2 qv sm rb nr cq)
-                                  (enc-model 1 dv sm rb nr cd)))))
+                                  (enc-model 1 dv sm rb nr cd)
+                                  (enc-model 3 sf3v sf3m rb nr cf3s)
+                                  (enc-model 3 sf3v nil rb nr cf3s0)
+                                  (enc-bad-model 1 sf3v sf3m rb nr)
+                                  (enc-bad-model 2 sf3v sf3m rb nr)
+                                  (enc-bad-model 3 bad-f3-ascii sf3m rb nr)
+                                  (enc-bad-model 3 bad-f3-nl sf3m rb nr)))))
     (write-file path bin)
     (list r1 r2 r3)))
 
