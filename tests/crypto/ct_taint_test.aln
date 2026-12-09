@@ -157,6 +157,15 @@
        "(def- leak-hmac-sha1-msg ((m str)) -> i64 (if (fx= (byte (bytes-hmac-sha1 \"k\" m) 0) 0) 1 2))\n"
        "(def- leak-sha1-sub ((k str)) -> str (sub (bytes-sha1 k) 19 25))\n"
        "(def- leak-hmac-sha1-sub ((k str)) -> str (sub (bytes-hmac-sha1 k \"m\") 19 25))\n"
+       "(def- ok-hmac256-init ((k str)) -> str (bytes-hmac-sha256-init k))\n"
+       "(def- ok-hmac256-keyed ((k str)) -> str (bytes-hmac-sha256-mac (bytes-hmac-sha256-init k) \"msg\"))\n"
+       "(def- ok-hmac256-init-sub ((k str)) -> str (sub (bytes-hmac-sha256-init k) 0 32))\n"
+       "(def- ok-hmac256-mac-sub ((k str)) -> str (sub (bytes-hmac-sha256-mac (bytes-hmac-sha256-init k) \"m\") 4 8))\n"
+       "(def- leak-hmac256-init ((k str)) -> i64 (if (fx= (byte (bytes-hmac-sha256-init k) 0) 0) 1 2))\n"
+       "(def- leak-hmac256-mac-key ((k str)) -> i64 (if (fx= (byte (bytes-hmac-sha256-mac (bytes-hmac-sha256-init k) \"m\") 0) 0) 1 2))\n"
+       "(def- leak-hmac256-mac-msg ((m str)) -> i64 (if (fx= (byte (bytes-hmac-sha256-mac (bytes-hmac-sha256-init \"k\") m) 0) 0) 1 2))\n"
+       "(def- leak-hmac256-init-sub ((k str)) -> str (sub (bytes-hmac-sha256-init k) 63 70))\n"
+       "(def- leak-hmac256-mac-sub ((k str)) -> str (sub (bytes-hmac-sha256-mac (bytes-hmac-sha256-init k) \"m\") 31 40))\n"
        "(def xa-cli-main () !io\n"
        "  (progn (print (leak-branch 3 4)) (print (leak-table \"abcdefgh\" 3)) (print (leak-div 3))\n"
        "         (print (leak-shift 3)) (print (leak-len 3)) (print (leak-alias 3 \"abcdefgh\"))\n"
@@ -168,7 +177,11 @@
        "         (print (leak-b2b-dig-key \"A\")) (print (leak-b2b-dig-salt \"A\")) (print (leak-b2b-dig-pers \"A\")) (print (leak-b2b-sub \"A\"))\n"
        "         (print (ok-sha1-key \"A\")) (print (ok-hmac-sha1 \"A\")) (print (ok-sha1-sub \"A\")) (print (ok-hmac-sha1-sub \"A\"))\n"
        "         (print (leak-sha1-dig \"A\")) (print (leak-hmac-sha1-key \"A\")) (print (leak-hmac-sha1-msg \"A\"))\n"
-       "         (print (leak-sha1-sub \"A\")) (print (leak-hmac-sha1-sub \"A\")) 0))\n"))
+       "         (print (leak-sha1-sub \"A\")) (print (leak-hmac-sha1-sub \"A\"))\n"
+       "         (print (ok-hmac256-init \"A\")) (print (ok-hmac256-keyed \"A\"))\n"
+       "         (print (ok-hmac256-init-sub \"A\")) (print (ok-hmac256-mac-sub \"A\"))\n"
+       "         (print (leak-hmac256-init \"A\")) (print (leak-hmac256-mac-key \"A\")) (print (leak-hmac256-mac-msg \"A\"))\n"
+       "         (print (leak-hmac256-init-sub \"A\")) (print (leak-hmac256-mac-sub \"A\")) 0))\n"))
 
 ;; x86-64 coalesced bounds window: r14 <u len << 3 and r14 - 96 >= 0 (test/js), then past a label a store of the
 ;; secret at lane r14 + off and a branch on the reloaded length word (PASS only for offsets inside the window).
@@ -1065,9 +1078,15 @@
                       (list "leak-hmac-sha1-key:0s" "secret branch")
                       (list "leak-hmac-sha1-msg:0s" "secret branch")
                       (list "leak-sha1-sub:0s" "possible 1-byte result")
-                      (list "leak-hmac-sha1-sub:0s" "possible 1-byte result")))
+                      (list "leak-hmac-sha1-sub:0s" "possible 1-byte result")
+                      (list "leak-hmac256-init:0s" "secret branch")
+                      (list "leak-hmac256-mac-key:0s" "secret branch")
+                      (list "leak-hmac256-mac-msg:0s" "secret branch")
+                      (list "leak-hmac256-init-sub:0s" "possible 1-byte result")
+                      (list "leak-hmac256-mac-sub:0s" "possible 1-byte result")))
          (pass (list "ok-sub-digest:0s" "ok-b2b-key:0s" "ok-b2b-param:0s" "ok-b2b-sub:0s"
-                     "ok-sha1-key:0s" "ok-hmac-sha1:0s" "ok-sha1-sub:0s" "ok-hmac-sha1-sub:0s"))
+                     "ok-sha1-key:0s" "ok-hmac-sha1:0s" "ok-sha1-sub:0s" "ok-hmac-sha1-sub:0s"
+                     "ok-hmac256-init:0s" "ok-hmac256-keyed:0s" "ok-hmac256-init-sub:0s" "ok-hmac256-mac-sub:0s"))
          (r (run-verify ivf (ct-args (append pass (map-firsts cases))
                                      (arch-args a64-p (list "--compiler" comp "--file" path "--ct-declassify" "leak-early-eq")))))
          (out (car r))

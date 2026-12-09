@@ -902,7 +902,10 @@ def xa_air_rt_w1d_data():
                                                                         xa_air_rt_w1d_html_data(),
                                                                         xa_append_fast(
                                                                             xa_air_rt_w1d_aead_data(),
-                                                                            xa_append_fast(xa_air_rt_w1d_blake2b_data(), xa_air_rt_w1d_sha1_data())
+                                                                            xa_append_fast(
+                                                                                xa_air_rt_w1d_blake2b_data(),
+                                                                                xa_append_fast(xa_air_rt_w1d_sha1_data(), xa_air_rt_w1d_hmac_data())
+                                                                            )
                                                                         )
                                                                     )
                                                                 )
@@ -9578,5 +9581,8 @@ def xa_air_rt_w1d_routines():
     __th_14 = xa_append_fast(xa_air_rt_w1d_poly_routines(), __th_13)
     __th_15 = xa_append_fast(xa_air_rt_w1d_aead_routines(), __th_14)
     __th_16 = xa_append_fast(xa_air_rt_w1d_blake2b_routines(), __th_15)
-    return xa_append_fast(xa_air_rt_w1d_sha1_routines(), __th_16)
+    return xa_append_fast(
+        xa_append_fast(xa_air_rt_w1d_hmac_routines(), xa_air_rt_w1d_sha1_routines()),
+        __th_16
+    )
 

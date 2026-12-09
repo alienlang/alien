@@ -741,9 +741,10 @@
     ((or (equal name "rt_b_i64_vec_ecc") (equal name "rt_fbip_i64_vec_ecc")) "vecc")
     ((or (equal name "rt_b_bytes_keccak_f1600") (equal name "rt_b_bytes_keccak_absorb")
          (equal name "rt_b_bytes_keccak_sponge") (equal name "rt_b_bytes_sha512") (equal name "rt_b_bytes_sha384")
-         (equal name "rt_b_bytes_sha1") (equal name "rt_b_sha256") (equal name "rt_b_bytes_keccak_f1600_4x")
-         (equal name "rt_b_bytes_keccak_xof4x")) "keccak")
-    ((or (equal name "rt_b_hmac_sha256") (equal name "rt_b_bytes_hmac_sha1")) "hmac")
+         (equal name "rt_b_bytes_sha1") (equal name "rt_b_bytes_hmac_sha256_init") (equal name "rt_b_sha256")
+         (equal name "rt_b_bytes_keccak_f1600_4x") (equal name "rt_b_bytes_keccak_xof4x")) "keccak")
+    ((or (equal name "rt_b_hmac_sha256") (equal name "rt_b_bytes_hmac_sha1")
+         (equal name "rt_b_bytes_hmac_sha256_mac")) "hmac")
     ((or (equal name "rt_b_bytes_blake2b") (equal name "rt_b_bytes_blake2b_param")) "blake2b")
     ((equal name "rt_b_bytes_aes128_ecb_block") "aead-ecb")
     ((or (equal name "rt_b_bytes_aes128_gcm_seal") (equal name "rt_b_bytes_aes256_gcm_seal")
@@ -969,7 +970,8 @@
 (def xct-rt-keccak ((c xai-cfg-map) (name str) (args list) (site str) (where str))
   (let* ((a0 (xct-arg args 0))
          (na (cond ((or (equal name "rt_b_bytes_keccak_f1600") (equal name "rt_b_bytes_sha512") (equal name "rt_b_sha256")
-                        (equal name "rt_b_bytes_sha384") (equal name "rt_b_bytes_sha1") (equal name "rt_b_bytes_keccak_f1600_4x")) 1)
+                        (equal name "rt_b_bytes_sha384") (equal name "rt_b_bytes_sha1")
+                        (equal name "rt_b_bytes_hmac_sha256_init") (equal name "rt_b_bytes_keccak_f1600_4x")) 1)
                    ((equal name "rt_b_bytes_keccak_absorb") 3)
                    (t 4)))
          (c1 (xct-need-pub c a0 (cat "string pointer passed to " name) where))
@@ -984,9 +986,9 @@
                             "str")
                 (xct-with-ln (xct-ptr-av site "str") (xct-hash-ln name (xct-arg args 3))))))))
 
-;; CT summary of `hmac-sha256` (`rt_b_hmac_sha256`) and `bytes-hmac-sha1` (`rt_b_bytes_hmac_sha1`): both string
-;; pointers and lengths must be public (they select the key-preparation path and fix the block count and padding); the
-;; hash compression is data-independent, so key and message content join into the fixed-size digest (32 or 20 bytes).
+;; CT summary of `hmac-sha256`, `bytes-hmac-sha1` and `bytes-hmac-sha256-mac`: both string pointers and lengths must
+;; be public (they select the key/state path and fix the block count and padding); the hash compression is
+;; data-independent, so key/midstate and message content join into the fixed-size digest (32 or 20 bytes).
 (def xct-rt-hmac ((c xai-cfg-map) (name str) (args list) (site str) (where str))
   (let* ((k (xct-base-ids (xct-arg args 0)))
          (m (xct-base-ids (xct-arg args 1)))
@@ -1065,6 +1067,7 @@
 (def xct-hash-ln ((name str) a3)
   (cond
     ((equal name "rt_b_bytes_sha1") (put (map) 20 t))
+    ((equal name "rt_b_bytes_hmac_sha256_init") (put (map) 64 t))
     ((equal name "rt_b_sha256") (put (map) 32 t))
     ((equal name "rt_b_bytes_sha512") (put (map) 64 t))
     ((equal name "rt_b_bytes_sha384") (put (map) 48 t))

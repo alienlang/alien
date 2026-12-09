@@ -508,7 +508,9 @@
   (or (not (null (xa-sb-has-p "rt_w1d_sha256_block" rt-names)))
       (not (null (xa-sb-has-p "rt_w1d_sha_update" rt-names)))
       (not (null (xa-sb-has-p "rt_sha256_raw" rt-names)))
-      (not (null (xa-sb-has-p "rt_hmac_sha256_raw" rt-names)))))
+      (not (null (xa-sb-has-p "rt_hmac_sha256_raw" rt-names)))
+      (not (null (xa-sb-has-p "rt_w1d_hmac_sha256_init_raw" rt-names)))
+      (not (null (xa-sb-has-p "rt_w1d_hmac_sha256_mac_raw" rt-names)))))
 
 ;; Emit minimal fallback stubs for shaken-out JIT/sandbox CLI entrypoints (`rt_sandbox_worker_main`, `rt_w2s_jit_cli_*`) in non-JIT M4b builds.
 ;; `rt-names` is the name -> t membership map of the kept runtime routines.
