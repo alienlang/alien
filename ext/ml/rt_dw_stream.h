@@ -70,9 +70,11 @@ typedef struct {
 
 /* Open returns an all-zero vtable on failure (see errno). The file source
  * uses positional reads of an immutable regular file. The fd source owns a
- * duplicate, with no rewind; do not read from another alias concurrently.
- * The memory source borrows immutable bytes without a source-side copy;
- * (NULL, 0) is an empty shard. */
+ * duplicate, with no rewind, and does not alter open file description flags
+ * (such as O_NONBLOCK); do not read from another alias concurrently (callers
+ * passing a shared/contended non-socket fd should configure O_NONBLOCK if
+ * needed). The memory source borrows immutable bytes without a source-side
+ * copy; (NULL, 0) is an empty shard. */
 RT_FFI_API rt_dw_source_t rt_dw_source_file_open(const char *path);
 RT_FFI_API rt_dw_source_t rt_dw_source_fd_open(int fd);
 RT_FFI_API rt_dw_source_t rt_dw_source_mem_open(const void *buf, size_t len);
@@ -121,10 +123,18 @@ RT_FFI_API int rt_dw_stream_acquire_gpu_batch(rt_dw_stream_t *st, uint64_t compu
                                               rt_dw_gpu_slab_t *slab_out);
 /* Release after enqueuing the last use on the stream passed to acquire. Any
  * other stream must first join that stream. Use the returned slab or a copy
- * with the same base and sequence; the view expires upon release. */
+ * with the same base and sequence; the view expires upon release. If CUDA
+ * event recording fails, the lease ends, the stream is marked faulted, and
+ * workers are stopped so destroy can tear down without returning BUSY. */
 RT_FFI_API int rt_dw_stream_release_gpu_batch(rt_dw_stream_t *st, const rt_dw_gpu_slab_t *slab);
 /* Returns BUSY without tearing down if a lease is still held. Otherwise
- * stops the workers and drains outstanding CUDA work before freeing memory. */
+ * stops the workers and drains outstanding CUDA work before freeing memory.
+ * On a CUDA-faulted stream, destroy joins workers, closes the source, and
+ * frees CPU allocations; when the CUDA context is current and the copy stream
+ * synchronizes cleanly, it also frees the pinned host ring, copy-only device
+ * staging/options buffers, module, copy stream, and non-faulted events,
+ * quarantining (skipping cuMemFree on) only device slab allocations whose
+ * compute-stream release faulted (OUT_FAULTED). */
 RT_FFI_API int rt_dw_stream_destroy(rt_dw_stream_t *st);
 
 /* Scalar references. Dense assumes the default IEEE floating-point mode and
