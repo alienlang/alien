@@ -1004,7 +1004,32 @@
                lbl
                (sdh-line-sprint-label-loop line (fx+ i 1) n))))))))
 
-  ;; Returns the first sprint/wave label in README.md prose outside code spans, link targets, bare URLs, and HTML tags.
+  ;; Returns t when doc-rel is one of the 22 timeless user guides governed by [GUIDE-TIMELESS].
+  (def- sdh-timeless-guide-p ((doc-rel str)) -> bool
+    (or (equal doc-rel "docs/ALIEN-APP-BUILDER-GUIDE.md")
+        (equal doc-rel "docs/ALIEN-BROWSER-GUIDE.md")
+        (equal doc-rel "docs/ALIEN-DB-GUIDE.md")
+        (equal doc-rel "docs/ALIEN-DW-GUIDE.md")
+        (equal doc-rel "docs/ALIEN-MVC-GUIDE.md")
+        (equal doc-rel "docs/ALIEN-PRIVACY-GUIDE.md")
+        (equal doc-rel "docs/ALIEN-WEB-GUIDE.md")
+        (equal doc-rel "docs/ML-GUIDE.md")
+        (equal doc-rel "docs/TOUCH.md")
+        (equal doc-rel "docs/ACR.md")
+        (equal doc-rel "docs/MULTI-TARGET.md")
+        (equal doc-rel "docs/language-intro.md")
+        (equal doc-rel "docs/language-guide.md")
+        (equal doc-rel "docs/api-reference.md")
+        (equal doc-rel "docs/cli-and-tooling.md")
+        (equal doc-rel "docs/concurrency-guide.md")
+        (equal doc-rel "docs/benchmarks.md")
+        (equal doc-rel "docs/verification-and-security.md")
+        (equal doc-rel "docs/ALIEN-OS-API.md")
+        (equal doc-rel "docs/ALIEN-OS-BOOT.md")
+        (equal doc-rel "docs/ALIEN-OS-FORMAL.md")
+        (equal doc-rel "docs/ALIEN-OS-SMP-NET.md")))
+
+  ;; Returns the first sprint/wave label in timeless doc prose outside code spans, link targets, bare URLs, and HTML tags.
   (def- sdh-line-sprint-label ((line str)) -> (? str)
     (if (and (not (sdh-ref-link-def-p line))
              (or (sdh-ci-contains line "wave")
@@ -1128,15 +1153,27 @@
                    (t (vec icon-tbl e1))))
              (next-icon-tbl (at rt 0))
              (e2 (at rt 1))
-             (e2b (if (and (not in-fence) (equal doc-rel "README.md"))
-                    (let ((lbl (sdh-line-sprint-label vis-line)))
-                      (if (null lbl)
-                        e2
-                        (cons (cat "[README-TIMELESS] " doc-rel ":" (str ln)
-                                   ": sprint/wave label '" lbl
-                                   "' in README.md prose (keep README.md timeless per AGENTS.md)")
-                              e2)))
-                    e2))
+             (in-bench-now (if (not in-fence)
+                             (at (sdh-step-bench-line line (not (null bench-open))) 0)
+                             nil))
+             (e2b (cond
+                    ((and (not in-fence) (equal doc-rel "README.md"))
+                     (let ((lbl (sdh-line-sprint-label vis-line)))
+                       (if (null lbl)
+                         e2
+                         (cons (cat "[README-TIMELESS] " doc-rel ":" (str ln)
+                                    ": sprint/wave label '" lbl
+                                    "' in README.md prose (keep README.md timeless per AGENTS.md)")
+                               e2))))
+                    ((and (not in-fence) (not in-bench-now) (sdh-timeless-guide-p doc-rel))
+                     (let ((lbl (sdh-line-sprint-label vis-line)))
+                       (if (null lbl)
+                         e2
+                         (cons (cat "[GUIDE-TIMELESS] " doc-rel ":" (str ln)
+                                    ": sprint/wave label '" lbl
+                                    "' in user guide prose (describe only the latest state per AGENTS.md)")
+                               e2))))
+                    (t e2)))
              (gl (if (not in-fence)
                    (sdh-check-garbled-links-line doc-rel ln vis-line gl-bt gl-br e2b)
                    (vec 0 0 e2b)))

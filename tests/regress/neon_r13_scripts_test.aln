@@ -1624,6 +1624,46 @@
                (cat (nth 1 r-dup) (nth 2 r-dup)))))
     t))
 
+;; Verify [GUIDE-TIMELESS] catches sprint/wave prose labels in user guides while allowing fences, inline code, BENCH blocks, and design docs.
+(def- test-sync-guide-timeless ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (repo (cat work "/hyg_guide_timeless"))
+         (_d0 (sys-mkdir repo))
+         (_d1 (sys-mkdir (cat repo "/docs")))
+         (_wdr (write-file (cat repo "/docs/README.md")
+                 "# Docs\n\n- [DB Guide](ALIEN-DB-GUIDE.md)\n- [DB Design](ALIEN-DB-DESIGN.md)\n"))
+         (_wrm (write-file (cat repo "/README.md")
+                 "# Demo\n\nSee [Docs](docs/README.md).\n"))
+         (_wdes (write-file (cat repo "/docs/ALIEN-DB-DESIGN.md")
+                  "# AlienDB Design\n\nWave 14, Phase 6, and Cycle 10 design history stay allowed here.\n"))
+         (_wbad (write-file (cat repo "/docs/ALIEN-DB-GUIDE.md")
+                  (cat "# AlienDB Guide\n\n"
+                       "Added in Wave 14 for WAL tuning.\n"
+                       "Hardened in Phase 6 benchmarks.\n"
+                       "Shipped in Cycle 10 release.\n")))
+         (r-bad (r13-exec (list runner script "--root" repo "--check")))
+         (e-bad (nth 2 r-bad))
+         (_1 (r13-assert (and (fx= (nth 0 r-bad) 1)
+                              (r13-contains e-bad "[GUIDE-TIMELESS] docs/ALIEN-DB-GUIDE.md:3: sprint/wave label 'Wave 14' in user guide prose (describe only the latest state per AGENTS.md)")
+                              (r13-contains e-bad "[GUIDE-TIMELESS] docs/ALIEN-DB-GUIDE.md:4: sprint/wave label 'Phase 6' in user guide prose (describe only the latest state per AGENTS.md)")
+                              (r13-contains e-bad "[GUIDE-TIMELESS] docs/ALIEN-DB-GUIDE.md:5: sprint/wave label 'Cycle 10' in user guide prose (describe only the latest state per AGENTS.md)")
+                              (not (r13-contains e-bad "docs/ALIEN-DB-DESIGN.md")))
+               "sync-doc-hygiene [GUIDE-TIMELESS] catches Wave/Phase/Cycle prose in user guides while skipping design docs"
+               (cat (nth 1 r-bad) e-bad)))
+         (_wok (write-file (cat repo "/docs/ALIEN-DB-GUIDE.md")
+                 (cat "# AlienDB Guide\n\n"
+                      "Artifact `results_wasm_wal_w14.json` and inline `Wave 14` / `Phase 6` / `Cycle 10` stay allowed.\n\n"
+                      "```text\nWave 14\nPhase 6\nCycle 10\n```\n\n"
+                      "<!-- BENCH:DEMO:START -->\n"
+                      "Generated Wave 14 / Phase 6 / Cycle 10 bench summary.\n"
+                      "<!-- BENCH:DEMO:END -->\n")))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_2 (r13-assert (fx= (nth 0 r-ok) 0)
+               "sync-doc-hygiene [GUIDE-TIMELESS] allows fenced code, inline backticks, BENCH blocks, and design docs"
+               (cat (nth 1 r-ok) (nth 2 r-ok)))))
+    t))
+
 ;; Verify tests/ml/run_ml_tests.aln CLI help, fail-closed invalid ALIEN_BIN, and xa-cli-main wiring for m8_llama.
 (def- test-ml-runner ((root str)) -> bool (!fs-ro !exec)
   (let* ((runner (cat root "/build/alien-run"))
@@ -1667,6 +1707,7 @@
                  (test-readme-icon-table root work)
                  (test-readme-icon-table-hardening root work)
                  (test-sync-no-table-policy root work)
+                 (test-sync-guide-timeless root work)
                  (test-svg-hygiene root work)
                  (test-update-bench-docs root work)
                  (test-render-src root work)
