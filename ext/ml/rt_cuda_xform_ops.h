@@ -24345,7 +24345,17 @@ static bool rt_xf_gemm(RtState *st, char **toks, int ntoks, char *errcode, char 
     if (dab == DT_F32) {
         const float *pA = (const float *)(uintptr_t)A[0].ptr, *pB = (const float *)(uintptr_t)A[1].ptr;
         float *pC = (float *)(uintptr_t)A[2].ptr;
-        if (batch == 1)
+        if (st->tf32 && !st->cu.is_mock && batch == 1 && st->cublas.cublasGemmEx)
+            status = st->cublas.cublasGemmEx(st->cublas.handle, opB, opA, m, n, k, &fa, pB, CUDA_R_32F, (int)ldb,
+                                             pA, CUDA_R_32F, (int)lda, &fb, pC, CUDA_R_32F, (int)ldc,
+                                             CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        else if (st->tf32 && !st->cu.is_mock && batch > 1 && st->cublas.cublasGemmStridedBatchedEx)
+            status = st->cublas.cublasGemmStridedBatchedEx(st->cublas.handle, opB, opA, m, n, k, &fa, pB, CUDA_R_32F,
+                                                           (int)ldb, sB, pA, CUDA_R_32F, (int)lda, sA, &fb, pC,
+                                                           CUDA_R_32F, (int)ldc, sC, (int)batch,
+                                                           CUBLAS_COMPUTE_32F_FAST_TF32,
+                                                           CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        else if (batch == 1)
             status = st->cublas.cublasSgemm_v2(st->cublas.handle, opB, opA, m, n, k, &fa, pB, (int)ldb, pA,
                                                (int)lda, &fb, pC, (int)ldc);
         else if (st->cublas.cublasSgemmStridedBatched)
