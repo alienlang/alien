@@ -221,7 +221,7 @@ Four headline theorems formalize the Typed Alien-S Layer-0 leaves in [`tests/ali
   - Only the original endpoint can replay its byte-identical latest request; a foreign endpoint or altered bytes for that ID receive `-4`, and valid older requests receive `-2`, never running the handler or mutating state.
   - [`os-service-read`](../lib/os_service.aln#L283) returns exact cached bytes to the original endpoint for any retained ID, and `-2` with no bytes to foreign callers.
 - **T33 ([`elf64_pre_kvm_entry_page_sound`](../bench/verify/os/KernelInvariants.lean#L6039)):**
-  - Density's [`k4_elf_validate_buf`](../bench/alien_os/density/kvm_host.c#L326) and boot's [`elf64_load_image`](../examples/alien_os/boot_x64/kvm_boot_elf.h#L109) require readable, identity-linked loads with file/virtual alignment congruent modulo 4096, forbidding W+X on any physical page even across byte-disjoint loads.
+  - Density's [`k4_elf_validate_buf`](../bench/alien_os/density/kvm_host.c#L451) and boot's [`elf64_load_image`](../examples/alien_os/boot_x64/kvm_boot_elf.h#L109) require readable, identity-linked loads with file/virtual alignment congruent modulo 4096, forbidding W+X on any physical page even across byte-disjoint loads.
   - Inclusive PFNs `[p_paddr / 4096, (p_paddr + p_memsz - 1) / 4096]` exclude page 0 and each loader's reserved regions (density control/sample/stack/heap, or boot PVH/witness pages).
   - The entry point must lie inside file-backed bytes of a readable, executable load, not merely within its memory span.
 - **T34 ([`k4_io_payload_entry_flags_sound`](../bench/verify/os/KernelInvariants.lean#L6112)):**
