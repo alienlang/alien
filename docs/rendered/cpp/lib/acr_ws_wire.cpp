@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 59 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 50 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -186,28 +186,6 @@ template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   }
 }
 inline int64_t al_fx_wrap(uint64_t u) { return static_cast<int64_t>(u << 3) >> 3; }
-template <typename A, typename B> inline auto al_div(const A& a, const B& b) {
-  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
-  if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    return static_cast<double>(a) / static_cast<double>(b);
-  } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
-    const int64_t x = static_cast<int64_t>(a), y = static_cast<int64_t>(b);
-    if (y == 0) throw std::runtime_error("division by zero");
-    if (x == (-9223372036854775807LL - 1) && y == -1) return static_cast<int64_t>(-9223372036854775807LL - 1);
-    const int64_t q = x / y, r = x % y;
-    return (r != 0 && ((x < 0) != (y < 0))) ? (q - 1) : q;
-  } else { (void)a; (void)b; return AlVal{}; }
-}
-template <typename A, typename B> inline auto al_mod(const A& a, const B& b) {
-  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
-  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
-    const int64_t x = static_cast<int64_t>(a), y = static_cast<int64_t>(b);
-    if (y == 0) throw std::runtime_error("modulo by zero");
-    if (x == (-9223372036854775807LL - 1) && y == -1) return int64_t{0};
-    const int64_t m = x % y;
-    return (m != 0 && ((m < 0) != (y < 0))) ? (m + y) : m;
-  } else { (void)a; (void)b; return AlVal{}; }
-}
 template <typename A, typename B> inline auto al_shl(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
@@ -231,12 +209,6 @@ template <typename A, typename B> inline auto al_fx_sub(const A& a, const B& b) 
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
     return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) - static_cast<uint64_t>(static_cast<int64_t>(b)));
   } else { return AlVal(a) - AlVal(b); }
-}
-template <typename A, typename B> inline auto al_fx_mul(const A& a, const B& b) {
-  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
-  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
-    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) * static_cast<uint64_t>(static_cast<int64_t>(b)));
-  } else { return AlVal(a) * AlVal(b); }
 }
 template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
@@ -280,13 +252,6 @@ template <typename T> inline int64_t al_int(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_int(*x) : 0;
   else { (void)x; return 0; }
 }
-template <typename T> inline double al_f64(const T& x) {
-  using D = std::decay_t<T>;
-  if constexpr (std::is_arithmetic_v<D> && !std::is_same_v<D, bool>) return static_cast<double>(x);
-  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<double>(x);
-  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_f64(*x) : 0.0;
-  else { (void)x; return 0.0; }
-}
 template <typename T> inline std::string al_str(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_same_v<D, std::string>) return x;
@@ -322,20 +287,6 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
     if constexpr (I < std::tuple_size_v<D>) return std::get<I>(c);
     else return AlVal{};
   } else { return al_at(c, static_cast<int64_t>(I)); }
-}
-template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }
-inline std::vector<int64_t> al_i64_vec_make(int64_t n, int64_t v) { return std::vector<int64_t>(static_cast<std::size_t>(n > 0 ? n : 0), v); }
-template <typename C, typename I, typename V> inline C al_vec_set(C c, const I& idx, const V& v) {
-  if constexpr (requires { c.size(); c[std::size_t{0}]; typename C::value_type; }) {
-    using E = typename C::value_type;
-    const int64_t k = al_int(idx);
-    if (k >= 0 && k < static_cast<int64_t>(c.size())) {
-      if constexpr (std::is_integral_v<E> && !std::is_same_v<E, bool>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_int(v));
-      else if constexpr (std::is_floating_point_v<E>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_f64(v));
-      else c[static_cast<std::size_t>(k)] = static_cast<E>(v);
-    }
-  } else { (void)idx; (void)v; }
-  return c;
 }
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
@@ -429,32 +380,10 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
     (static_cast<uint32_t>(static_cast<unsigned char>(s[k + 3])) << 24));
 }
 inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
-inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
 
 namespace acr_ws_wire {
 
 // export: u16-be-at, u32-be-at, acr-ws-sha1, acr-ws-base64-encode, acr-ws-accept-key, ws-valid-client-key-p, bytes-ct-eq, acr-ws-rand-bytes, trim-ows, wire-atom-p, header-has-token-ci, head-framing-ok-p, parse-headers-loop, ws-xor-mask-chunks, ws-unmask, encode-ws-frame, ws-valid-utf8-p, encode-close-payload, ws-valid-opcode-p, ws-valid-close-code-p, ws-fast-plen
-
-/// Mask a fixnum to unsigned 32 bits.
-// local
-[[nodiscard]] int64_t u32(int64_t x) {
-  return (x & int64_t{4294967295LL});
-}
-
-/// Add two 32-bit words modulo 2^32.
-// local
-[[nodiscard]] int64_t u32_plus_(int64_t a, int64_t b) {
-  return (al_fx_add(a, b) & int64_t{4294967295LL});
-}
-
-/// Overflow-safe 32-bit left rotation by n (1 <= n <= 31) within 61-bit signed fixnums.
-// local
-[[nodiscard]] int64_t u32_rotl(int64_t v, int64_t n) {
-  const auto v32 = (v & int64_t{4294967295LL});
-  const auto rshift = al_fx_sub(int64_t{32}, n);
-  const auto lo_mask = al_fx_sub(al_shl(int64_t{1}, rshift), int64_t{1});
-  return (al_shl((v32 & lo_mask), n) | al_shr(v32, rshift));
-}
 
 /// Encode an unsigned 32-bit word as 4 big-endian bytes.
 // local
@@ -478,150 +407,9 @@ namespace acr_ws_wire {
   return (al_shl(u16_be_at(s, i), int64_t{16}) | u16_be_at(s, al_fx_add(i, int64_t{2})));
 }
 
-/// Build n zero bytes tail-recursively.
-// local
-[[nodiscard]] std::string zero_bytes_loop(int64_t n, std::vector<std::string> acc) {
-  if (n <= int64_t{0}) {
-    return al_bytes_concat(acc);
-  } else if (n >= int64_t{8}) {
-    return zero_bytes_loop(al_fx_sub(n, int64_t{8}), al_cons(al_bytes_u64(int64_t{0}), acc));
-  } else {
-    return zero_bytes_loop(
-      int64_t{0},
-      al_cons(al_sub(al_bytes_u64(int64_t{0}), int64_t{0}, n), acc)
-    );
-  }
-}
-
-/// Return a string of n zero bytes.
-// local
-[[nodiscard]] std::string zero_bytes(int64_t n) {
-  return zero_bytes_loop(n, {});
-}
-
-/// Pad message according to RFC 3174 Section 4 (0x80, zero pad to 56 mod 64, 64-bit BE bit length).
-// local
-[[nodiscard]] std::string sha1_pad(std::string msg) {
-  const auto ml = al_len(msg);
-  const auto ml_bits = (ml * int64_t{8});
-  const auto rem = al_mod(al_fx_add(ml, int64_t{1}), int64_t{64});
-  const auto zeros_needed = al_if((rem <= int64_t{56}), [&]() { return al_fx_sub(int64_t{56}, rem); }, [&]() { return al_fx_sub(int64_t{120}, rem); });
-  const auto hi_bits = al_int(al_div(ml_bits, int64_t{4294967296LL}));
-  const auto lo_bits = al_int(al_mod(ml_bits, int64_t{4294967296LL}));
-  return al_cat(msg, al_bytes_byte(int64_t{128}), zero_bytes(zeros_needed), bytes_u32_be(hi_bits), bytes_u32_be(lo_bits));
-}
-
-/// Fill the 80-word SHA-1 message schedule in-place on a uniquely owned 80-limb !i64-vec.
-// local
-[[nodiscard]] std::vector<int64_t> /* len=80 */ sha1_schedule(std::string msg, int64_t off, int64_t t_idx, std::vector<int64_t> /* len=80 */ w) {
-  if (t_idx >= int64_t{80}) {
-    return w;
-  } else {
-    const auto word = [&]() -> AlVal {
-      if (t_idx < int64_t{16}) {
-        return u32_be_at(msg, al_fx_add(off, al_fx_mul(t_idx, int64_t{4})));
-      } else {
-        return u32_rotl(
-          ((al_vec_ref(w, al_fx_sub(t_idx, int64_t{3})) ^ al_vec_ref(w, al_fx_sub(t_idx, int64_t{8}))) ^ (al_vec_ref(w, al_fx_sub(t_idx, int64_t{14})) ^ al_vec_ref(w, al_fx_sub(t_idx, int64_t{16})))),
-          int64_t{1}
-        );
-      }
-    }();
-    const std::vector<int64_t> /* len=80 */ w1 = al_vec_set(w, t_idx, word);
-    return sha1_schedule(msg, off, al_fx_add(t_idx, int64_t{1}), w1);
-  }
-}
-
-/// Run the 80 SHA-1 compression rounds on one 64-byte block and return updated (tuple h0..h4).
-// local
-[[nodiscard]] std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t> sha1_rounds(std::vector<int64_t> /* len=80 */ w, int64_t t_idx, int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t h0, int64_t h1, int64_t h2, int64_t h3, int64_t h4) {
-  if (t_idx >= int64_t{80}) {
-    return std::make_tuple(
-      u32_plus_(h0, a),
-      u32_plus_(h1, b),
-      u32_plus_(h2, c),
-      u32_plus_(h3, d),
-      u32_plus_(h4, e)
-    );
-  } else {
-    const auto nb = (b ^ int64_t{4294967295LL});
-    const auto f = [&]() -> AlVal {
-      if (t_idx < int64_t{20}) {
-        return ((b & c) | (nb & d));
-      } else if (t_idx < int64_t{40}) {
-        return ((b ^ c) ^ d);
-      } else if (t_idx < int64_t{60}) {
-        return (((b & c) | (b & d)) | (c & d));
-      } else {
-        return ((b ^ c) ^ d);
-      }
-    }();
-    const auto k = [&]() -> AlVal {
-      if (t_idx < int64_t{20}) {
-        return int64_t{1518500249};
-      } else if (t_idx < int64_t{40}) {
-        return int64_t{1859775393};
-      } else if (t_idx < int64_t{60}) {
-        return int64_t{2400959708LL};
-      } else {
-        return int64_t{3395469782LL};
-      }
-    }();
-    const auto temp = u32_plus_(
-      u32_plus_(u32_plus_(u32_rotl(a, int64_t{5}), f), u32_plus_(e, k)),
-      al_vec_ref(w, t_idx)
-    );
-    return sha1_rounds(
-      w,
-      al_fx_add(t_idx, int64_t{1}),
-      temp,
-      a,
-      u32_rotl(b, int64_t{30}),
-      c,
-      d,
-      h0,
-      h1,
-      h2,
-      h3,
-      h4
-    );
-  }
-}
-
-/// Process all 64-byte blocks of padded message and emit the 20-byte big-endian digest.
-// local
-[[nodiscard]] std::string sha1_blocks(std::string padded, int64_t off, int64_t n, int64_t h0, int64_t h1, int64_t h2, int64_t h3, int64_t h4) {
-  if (off >= n) {
-    return al_cat(bytes_u32_be(h0), bytes_u32_be(h1), bytes_u32_be(h2), bytes_u32_be(h3), bytes_u32_be(h4));
-  } else {
-    const auto w = sha1_schedule(padded, off, int64_t{0}, al_i64_vec_make(int64_t{80}, int64_t{0}));
-    const auto nh = sha1_rounds(w, int64_t{0}, h0, h1, h2, h3, h4, h0, h1, h2, h3, h4);
-    return sha1_blocks(
-      padded,
-      al_fx_add(off, int64_t{64}),
-      n,
-      al_at_c<0>(nh),
-      al_at_c<1>(nh),
-      al_at_c<2>(nh),
-      al_at_c<3>(nh),
-      al_at_c<4>(nh)
-    );
-  }
-}
-
-/// Compute the raw 20-byte SHA-1 digest of msg (RFC 3174).
+/// Compute the raw 20-byte SHA-1 digest of msg for RFC 6455 Sec-WebSocket-Accept.
 [[nodiscard]] std::string acr_ws_sha1(std::string msg) {
-  const auto padded = sha1_pad(msg);
-  return sha1_blocks(
-    padded,
-    int64_t{0},
-    al_len(padded),
-    int64_t{1732584193},
-    int64_t{4023233417LL},
-    int64_t{2562383102LL},
-    int64_t{271733878},
-    int64_t{3285377520LL}
-  );
+  return bytes_sha1(msg);
 }
 
 /// Map a 6-bit index 0..63 to its RFC 4648 standard Base64 character byte.

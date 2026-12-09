@@ -8757,7 +8757,20 @@ template <typename C> inline auto al_reverse(const C& xs) {
               sexp(al_sym(">"), al_sym("m"), int64_t{0}),
               sexp(al_sym("u<="), al_sym("m"), int64_t{-4096})
             ),
-            sexp(al_sym("ret"), al_sym("m"))
+            sexp(
+              al_sym("if"),
+              sexp(
+                al_sym("and"),
+                sexp(al_sym("u<="), al_sym("m"), int64_t{1515870975}),
+                sexp(
+                  al_sym("u>"),
+                  sexp(al_sym("+"), al_sym("m"), int64_t{33554432}),
+                  int64_t{1515870720}
+                )
+              ),
+              sexp(al_sym("sys-void"), al_sym("munmap"), al_sym("m"), int64_t{33554432}),
+              sexp(al_sym("ret"), al_sym("m"))
+            )
           )
         )
       ),

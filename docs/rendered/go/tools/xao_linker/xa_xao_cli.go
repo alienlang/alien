@@ -2996,16 +2996,46 @@ func xalStXifResolution(comp string) any {
 																																											nil,
 																																										),
 																																										func() any {
-																																											return xalStXifBuild(
-																																												comp,
-																																												"private defmacro with unqualified cross-unit import",
-																																												[]any{
-																																													"(module m1 (export f) (def f () -> i64 40))",
-																																													"(module m2 (export g) (import m1) (defmacro add2 (x) `(+ ,x 2)) (def g () -> i64 (add2 (f))))",
-																																													"(import m2 :as m2) (def main () -> i64 (m2/g))",
+																																											return alOr(
+																																												xalStXifBuild(
+																																													comp,
+																																													"private defmacro with unqualified cross-unit import",
+																																													[]any{
+																																														"(module m1 (export f) (def f () -> i64 40))",
+																																														"(module m2 (export g) (import m1) (defmacro add2 (x) `(+ ,x 2)) (def g () -> i64 (add2 (f))))",
+																																														"(import m2 :as m2) (def main () -> i64 (m2/g))",
+																																													},
+																																													"42",
+																																													nil,
+																																												),
+																																												func() any {
+																																													return alOr(
+																																														xalStXifBuild(
+																																															comp,
+																																															"private defmacro calling imported sibling pure helper",
+																																															[]any{
+																																																"(module mh (export mk) (def- bump ((n i64)) -> i64 (+ n 2)) (def mk ((n i64)) -> i64 (bump n)))",
+																																																"(module m2 (export g) (import mh :as h) (def- w ((n i64)) -> i64 (h/mk n)) (defmacro gen () (w 40)) (def g () -> i64 (gen)))",
+																																																"(import m2 :as m2) (def main () -> i64 (m2/g))",
+																																															},
+																																															"42",
+																																															nil,
+																																														),
+																																														func() any {
+																																															return xalStXifBuild(
+																																																comp,
+																																																"chained private-macro helper called by needed sibling private macro",
+																																																[]any{
+																																																	"(module ma (export mk) (defmacro twice (x) `(* 2 ,x)) (def mk ((n i64)) -> i64 (twice n)))",
+																																																	"(module mb (export g em) (import ma :as a) (defmacro gen () (a/mk 21)) (defmacro em () 0) (def g () -> i64 (gen)))",
+																																																	"(import mb :as b) (def main () -> i64 (+ (b/em) (b/g)))",
+																																																},
+																																																"42",
+																																																nil,
+																																															)
+																																														},
+																																													)
 																																												},
-																																												"42",
-																																												nil,
 																																											)
 																																										},
 																																									)

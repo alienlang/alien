@@ -5027,7 +5027,8 @@ func xaXaoUnitPreludeSlice(uforms any, uidStr any) any {
 	if (xaUmacHasDefmacroP(u0) == nil) {
 		return []any{[]any{alSym("xao-unit-pre"), types, mods, nil, nil, nil, pubDefs, nil}}
 	} else if (xaXaoUnitHasExpMacP(u0) == nil) {
-		return []any{[]any{alSym("xao-unit-pre"), types, mods, nil, nil, nil, pubDefs, nil}}
+		pr := xaXaoPrivMacExtRefs(u0, typesAvl)
+		return []any{[]any{alSym("xao-unit-pre"), types, mods, nil, nil, alTail(pr), pubDefs, alHead(pr)}}
 	} else if alTruthy(xaXaoUnitHasImportP(u0)) {
 		return []any{[]any{alSym("xao-unit-pre"), types, mods, true, nil, true, pubDefs, nil}}
 	} else {

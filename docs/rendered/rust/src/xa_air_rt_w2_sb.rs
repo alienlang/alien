@@ -5212,7 +5212,16 @@ fn xa_air_rt_w2s_jit_helpers_part_03() -> Val {
                     vec![
                         sym("if"),
                         vec![sym("and"), vec![sym(">"), sym("m"), 0], vec![sym("u<="), sym("m"), -4096]],
-                        vec![sym("ret"), sym("m")]
+                        vec![
+                            sym("if"),
+                            vec![
+                                sym("and"),
+                                vec![sym("u<="), sym("m"), 1515870975],
+                                vec![sym("u>"), vec![sym("+"), sym("m"), 33554432], 1515870720]
+                            ],
+                            vec![sym("sys-void"), sym("munmap"), sym("m"), 33554432],
+                            vec![sym("ret"), sym("m")]
+                        ]
                     ]
                 ]
             ],
