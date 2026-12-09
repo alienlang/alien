@@ -505,16 +505,16 @@ Within-round paired ratios (**median ratio, wins/11**):
 
 The [six-language concurrency results](../bench/acr/conc_bench/results.json) (`W=4`, five rounds, 192 logical CPUs) verify checksum parity across all six workloads. See the [full concurrency table](concurrency-guide.md#8-measured-benchmark-results) for complete language-by-language numbers:
 
-- **Ping-pong:** **70.04 ns/hop** (fastest of all six languages).
-- **1,000-actor ring:** **105.11 ns/hop** (peak RSS **12,288 KiB**).
-- **50,000-actor fan-out:** **34.77 ms** wall time at **0.68 KiB/actor**.
-- **Actor churn:** **0.45 µs/actor** (**4.59 ms**).
+- **Ping-pong:** **70.98 ns/hop** (fastest of all six languages).
+- **1,000-actor ring:** **95.47 ns/hop** (peak RSS **12,288 KiB**).
+- **50,000-actor fan-out:** **37.37 ms** wall time at **0.61 KiB/actor**.
+- **Actor churn:** **0.46 µs/actor** (**4.65 ms**).
 - **HTTP/1.1 keep-alive (`http_ka`):**
-  - Alien ACR: **663,121.0 req/s** (**1.19x** C `epoll` **555,580.6 req/s** and Rust **556,050.0 req/s**).
-  - Ahead of Erlang (**234,118.1**), Go (**200,507.2**), and Node.js (**124,534.6 req/s**).
+  - Alien ACR: **679,602.7 req/s** (**1.11x** C `epoll` **612,396.5 req/s**; Rust `std` leads at **758,359.4 req/s**).
+  - Ahead of Erlang (**240,742.9**), Go (**214,939.3**), and Node.js (**98,657.2 req/s**).
 - **HTTP/1.1 unique request IDs (`http_ka_varied`):**
-  - Alien ACR: **572,503.0 req/s** (**1.09x** C `epoll` **523,625.2 req/s** and **1.19x** Rust **480,357.1 req/s**).
-  - Ahead of Erlang (**216,863.8**), Go (**196,525.1**), and Node.js (**113,305.9 req/s**).
+  - Alien ACR: **638,209.9 req/s** (**1.06x** C `epoll` **599,555.8 req/s**; Rust `std` leads at **733,129.1 req/s**).
+  - Ahead of Go (**219,768.8**), Erlang (**213,519.2**), and Node.js (**97,610.0 req/s**).
 
 ### Protocol and actor scale benchmark
 
