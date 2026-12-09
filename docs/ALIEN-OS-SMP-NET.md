@@ -151,7 +151,7 @@ The benchmark driver pins processes to four CPUs `BASE..BASE+3` from `SMP_NET_CP
 - Wire client / Linux client: `BASE+2`
 - 2- and 4-vCPU guests: `BASE..BASE+3`
 
-The committed capture ([`bench/alien_os/smp_net_results.json`](../bench/alien_os/smp_net_results.json), schema `alien-os-smp-net-bench/1`) pins CPUs 16..19 on AMD EPYC-Genoa (nested L2 KVM, Linux 6.16.1, 1-minute load 14.27 -> 16.11).
+The committed capture ([`bench/alien_os/smp_net_results.json`](../bench/alien_os/smp_net_results.json), schema `alien-os-smp-net-bench/1`) pins CPUs 72..75 on a 192-CPU AMD EPYC-Genoa host (nested L2 KVM, Linux 6.16.1, recorded host loadavg `43.60 38.80 49.34` before -> `29.77 35.59 46.79` after).
 
 Each of 31 rotated rounds runs all 18 arms: 2,000 timed round trips per latency arm, 16,000-frame throughput (32 in flight), 20,000 direct-call leaf iterations, a 200 ms scheduler run, or 64 TLB shootdowns. Figures are medians across rounds; paired ratios are medians of same-round Alien-S/C ratios.
 
@@ -160,97 +160,94 @@ Reproduce into a scratch directory:
 ```sh
 export PATH="$PWD/build:$PATH"
 WORK=$(mktemp -d)
-taskset -c 16-19 build/alien-run --lib-dir lib bench/alien_os/run_smp_net_bench.aln "$WORK" 31 2000 \
-  "$WORK/smp_net_results.json" "$WORK/bench-os-smp-net-raw.svg"
-# Same suite on CPUs 24-27
-SMP_NET_CPU_BASE=24 taskset -c 24-27 build/alien-run --lib-dir lib bench/alien_os/run_smp_net_bench.aln "$WORK" 31 2000 \
+SMP_NET_CPU_BASE=72 taskset -c 72-75 build/alien-run --lib-dir lib bench/alien_os/run_smp_net_bench.aln "$WORK" 31 2000 \
   "$WORK/smp_net_results.json" "$WORK/bench-os-smp-net-raw.svg"
 ```
 
 ### 8.1 Network: AlienOS vs C -O3 guest
 
-- **Poll mode (zero steady-state VM exits):** AlienOS stays within 0.8% of bare-metal C `-O3` across all paired metrics (`0.997x–1.008x`).
-- **Doorbell mode (`notify`):** paired ratios stay within 1.2% (`0.988x–1.003x`); each TX adds one nested `KVM_EXIT_MMIO` (~12 us per round trip).
-- **Guest cycle share:** 1,456 Alien-S vs 1,453 C cycles per frame (`1.000x` paired around `net_poll`).
+- **Poll mode (zero steady-state VM exits):** Same-round paired medians stay within 0.5% of bare-metal C `-O3` (`1.000x`-`1.005x` latency, `1.001x` throughput, 16/31 wins), while raw median throughput differs by -3.6% (`351.5` vs `364.5 kpps`, raw ratio `0.964x`) and raw median latencies are within 0.0%-1.02% (`10.89` vs `10.81 us` on 64 B echo, `11.80` vs `11.80 us` on RPC add, `11.90` vs `11.78 us` on HTTP GET, `15.03` vs `14.91 us` on 1,472 B echo).
+- **Doorbell mode (`notify`):** AlienOS edges C `-O3` on both raw and paired medians across all 5 metrics (`0.984x`-`0.994x` paired / `0.981x`-`0.992x` raw latency, `1.011x` paired / `1.007x` raw throughput, winning 17-22/31 rounds); each TX adds one nested `KVM_EXIT_MMIO` (~12.5 us per round trip).
+- **Guest cycle share:** Raw medians are `1,531` Alien-S vs `1,529` C cycles per frame (`1.001x` raw), with a `0.987x` paired median around `net_poll` (Alien-S winning 22/31 rounds).
 
 <details>
 <summary>Full network matrix: AlienOS vs C -O3 (poll & doorbell modes)</summary>
 
 - **UDP echo, 64 B:**
-  - **AlienOS poll:** 10.66 us
-  - **C -O3 poll:** 10.70 us
-  - **Alien-S/C (wins):** 1.008 (11/31)
-  - **AlienOS doorbell:** 22.83 us
-  - **C -O3 doorbell:** 22.79 us
-  - **Alien-S/C (wins):** 0.997 (16/31)
+  - **AlienOS poll:** 10.89 us
+  - **C -O3 poll:** 10.81 us
+  - **Alien-S/C (raw / paired, wins):** 1.008 / 1.000 (14/31)
+  - **AlienOS doorbell:** 23.35 us
+  - **C -O3 doorbell:** 23.55 us
+  - **Alien-S/C (raw / paired, wins):** 0.992 / 0.991 (17/31)
 - **RPC add:**
-  - **AlienOS poll:** 11.60 us
-  - **C -O3 poll:** 11.51 us
-  - **Alien-S/C (wins):** 1.003 (12/31)
-  - **AlienOS doorbell:** 23.09 us
-  - **C -O3 doorbell:** 23.20 us
-  - **Alien-S/C (wins):** 0.991 (18/31)
+  - **AlienOS poll:** 11.80 us
+  - **C -O3 poll:** 11.80 us
+  - **Alien-S/C (raw / paired, wins):** 1.000 / 1.000 (14/31)
+  - **AlienOS doorbell:** 23.59 us
+  - **C -O3 doorbell:** 23.82 us
+  - **Alien-S/C (raw / paired, wins):** 0.990 / 0.994 (18/31)
 - **HTTP/1.0 GET:**
-  - **AlienOS poll:** 11.68 us
-  - **C -O3 poll:** 11.59 us
-  - **Alien-S/C (wins):** 0.997 (16/31)
-  - **AlienOS doorbell:** 23.31 us
-  - **C -O3 doorbell:** 23.36 us
-  - **Alien-S/C (wins):** 0.998 (16/31)
+  - **AlienOS poll:** 11.90 us
+  - **C -O3 poll:** 11.78 us
+  - **Alien-S/C (raw / paired, wins):** 1.010 / 1.005 (12/31)
+  - **AlienOS doorbell:** 23.58 us
+  - **C -O3 doorbell:** 24.05 us
+  - **Alien-S/C (raw / paired, wins):** 0.981 / 0.984 (22/31)
 - **UDP echo, 1472 B:**
-  - **AlienOS poll:** 14.91 us
-  - **C -O3 poll:** 14.88 us
-  - **Alien-S/C (wins):** 1.002 (15/31)
-  - **AlienOS doorbell:** 26.54 us
-  - **C -O3 doorbell:** 26.38 us
-  - **Alien-S/C (wins):** 1.003 (13/31)
+  - **AlienOS poll:** 15.03 us
+  - **C -O3 poll:** 14.91 us
+  - **Alien-S/C (raw / paired, wins):** 1.008 / 1.002 (14/31)
+  - **AlienOS doorbell:** 26.75 us
+  - **C -O3 doorbell:** 27.24 us
+  - **Alien-S/C (raw / paired, wins):** 0.982 / 0.989 (19/31)
 - **Throughput, 64 B, 32 in flight (kpps, higher is better):**
-  - **AlienOS poll:** 358.5
-  - **C -O3 poll:** 356.6
-  - **Alien-S/C (wins):** 1.002 (17/31)
-  - **AlienOS doorbell:** 203.5
-  - **C -O3 doorbell:** 205.0
-  - **Alien-S/C (wins):** 0.988 (11/31)
+  - **AlienOS poll:** 351.5
+  - **C -O3 poll:** 364.5
+  - **Alien-S/C (raw / paired, wins):** 0.964 (-3.6%) / 1.001 (16/31)
+  - **AlienOS doorbell:** 222.1
+  - **C -O3 doorbell:** 220.6
+  - **Alien-S/C (raw / paired, wins):** 1.007 / 1.011 (20/31)
 
 </details>
 
 ### 8.2 Network: AlienOS vs Linux on the same CPUs
 
-- **64 B UDP echo:** AlienOS poll (**10.66 us**) is **1.78x faster** than Linux UDP loopback (18.98 us) and **1.47x faster** than a blocking Linux Unix socketpair server (15.68 us).
-- **RPC add:** AlienOS poll (**11.60 us**) beats Linux UDP loopback (19.13 us) and blocking Unix socketpair (15.89 us).
-- **HTTP/1.0 GET:** AlienOS poll (**11.68 us**) beats Linux UDP loopback (19.20 us) and blocking Unix socketpair (16.08 us).
-- **1472 B UDP echo:** AlienOS poll (**14.91 us**) beats Linux UDP loopback (19.51 us) and blocking Unix socketpair (16.51 us).
-- **64 B throughput (32 in flight):** AlienOS poll (**358.5 kpps**) delivers **1.82x** Linux UDP loopback throughput (197.0 kpps).
-- **Wire floor:** A busy-spinning Linux Unix socket server (8.75 us / 460.8 kpps) sets the floor for this VMM's Unix-socketpair wire; the guest path adds one device-thread hop (~1.9 us at 64 B).
+- **64 B UDP echo:** AlienOS poll (**10.89 us**) is **1.84x faster** than Linux UDP loopback (20.00 us) and **1.44x faster** than a blocking Linux Unix socketpair server (15.68 us).
+- **RPC add:** AlienOS poll (**11.80 us**) beats Linux UDP loopback (20.06 us) and blocking Unix socketpair (15.91 us).
+- **HTTP/1.0 GET:** AlienOS poll (**11.90 us**) beats Linux UDP loopback (20.23 us) and blocking Unix socketpair (16.03 us).
+- **1472 B UDP echo:** AlienOS poll (**15.03 us**) beats Linux UDP loopback (20.39 us) and blocking Unix socketpair (16.54 us).
+- **64 B throughput (32 in flight):** AlienOS poll (**351.5 kpps**) delivers **1.63x** Linux UDP loopback throughput (215.2 kpps).
+- **Wire floor:** A busy-spinning Linux Unix socket server (8.19 us / 470.3 kpps) sets the floor for this VMM's Unix-socketpair wire; the guest path adds one device-thread hop (~2.7 us at 64 B).
 
 <details>
 <summary>Full AlienOS vs Linux baseline table</summary>
 
 - **UDP echo, 64 B:**
-  - **AlienOS poll:** 10.66 us
-  - **Linux UDP loopback:** 18.98 us
+  - **AlienOS poll:** 10.89 us
+  - **Linux UDP loopback:** 20.00 us
   - **Linux Unix socketpair:** 15.68 us
-  - **Linux Unix, spinning server:** **8.75 us**
+  - **Linux Unix, spinning server:** **8.19 us**
 - **RPC add:**
-  - **AlienOS poll:** 11.60 us
-  - **Linux UDP loopback:** 19.13 us
-  - **Linux Unix socketpair:** 15.89 us
-  - **Linux Unix, spinning server:** **9.33 us**
+  - **AlienOS poll:** 11.80 us
+  - **Linux UDP loopback:** 20.06 us
+  - **Linux Unix socketpair:** 15.91 us
+  - **Linux Unix, spinning server:** **7.66 us**
 - **HTTP/1.0 GET:**
-  - **AlienOS poll:** 11.68 us
-  - **Linux UDP loopback:** 19.20 us
-  - **Linux Unix socketpair:** 16.08 us
-  - **Linux Unix, spinning server:** **9.45 us**
+  - **AlienOS poll:** 11.90 us
+  - **Linux UDP loopback:** 20.23 us
+  - **Linux Unix socketpair:** 16.03 us
+  - **Linux Unix, spinning server:** **9.34 us**
 - **UDP echo, 1472 B:**
-  - **AlienOS poll:** 14.91 us
-  - **Linux UDP loopback:** 19.51 us
-  - **Linux Unix socketpair:** 16.51 us
-  - **Linux Unix, spinning server:** **9.93 us**
+  - **AlienOS poll:** 15.03 us
+  - **Linux UDP loopback:** 20.39 us
+  - **Linux Unix socketpair:** 16.54 us
+  - **Linux Unix, spinning server:** **9.61 us**
 - **Throughput, 64 B (kpps):**
-  - **AlienOS poll:** 358.5
-  - **Linux UDP loopback:** 197.0
-  - **Linux Unix socketpair:** **469.2**
-  - **Linux Unix, spinning server:** 460.8
+  - **AlienOS poll:** 351.5
+  - **Linux UDP loopback:** 215.2
+  - **Linux Unix socketpair:** **470.9**
+  - **Linux Unix, spinning server:** 470.3
 
 </details>
 
@@ -258,45 +255,45 @@ SMP_NET_CPU_BASE=24 taskset -c 24-27 build/alien-run --lib-dir lib bench/alien_o
 
 `leaf_bench` invokes the executable Alien-S blob and the C `-O3` twin directly on identical frames with a simulated in-order device, reporting trimmed-mean cycles per frame and asserting byte-identical reply frames, headers, counters, and scheduler tables.
 
-- **Committed capture (`bench/alien_os/smp_net_results.json`):** Alien-S beats GCC `-O3` on all **7/7** direct-call workloads with a **`0.933x` geomean** (`0.861x` on 1,472 B UDP echo to `0.987x` on ARP); `sched_tick`, 1,472 B UDP echo, and HTTP/1.0 GET win 31/31 rounds.
-- **Standalone hardened-twin verification (CPU 24, 31 rotated rounds, median of 3 runs):** Alien-S keeps **7/7 wins at `0.936x` geomean** (`0.9360x`, `0.9356x`, `0.9347x`), confirming wins hold against the full hardened C twin (`sched_tick` 69.64 cycles, 1,472 B UDP echo 573.0 cycles). S1 capability leaves run during setup only.
+- **Committed capture (`bench/alien_os/smp_net_results.json`):** Alien-S beats GCC `-O3` on all **7/7** direct-call workloads with a **`0.946x` paired geomean** (`0.947x` raw geomean; `0.896x` paired / `0.899x` raw on 1,472 B UDP echo to `0.997x` paired / `0.995x` raw on ARP); HTTP/1.0 GET (`29/31`), 1,472 B UDP echo (`28/31`), 64 B echo (`28/31`), 32-frame batch (`28/31`), and `sched_tick` (`27/31`) all win decisively. The compact 6-bar mobile SVG leaf panel (`docs/assets/bench-os-smp-net.svg`) plots `sched_tick` alongside the 5 network leaves, while all 7 direct-call leaves (including `rpc_add`) remain in the prose and JSON.
+- **Historical standalone hardened-twin capture (prior CPU-24 run, 31 rotated rounds, median of 3 runs):** Alien-S kept **7/7 wins at `0.936x` geomean** (`0.9360x`, `0.9356x`, `0.9347x`), confirming wins held against the hardened C twin (`sched_tick` 69.64 cycles, 1,472 B UDP echo 573.0 cycles). S1 capability leaves run during setup only.
 
 <details>
 <summary>Full 7-workload direct-call leaf table (committed capture)</summary>
 
 - **`sched_tick` (7 runnable domains):**
-  - **Alien-S:** **65.41 cycles**
-  - **C -O3:** 70.78 cycles
-  - **Alien-S/C (Alien-S wins):** 0.923 (31/31)
+  - **Alien-S:** **65.24 cycles**
+  - **C -O3:** 70.59 cycles
+  - **Alien-S/C (Alien-S wins):** 0.926 (27/31)
 - **UDP echo, 1472 B:**
-  - **Alien-S:** **510.38 cycles**
-  - **C -O3:** 592.57 cycles
-  - **Alien-S/C (Alien-S wins):** 0.861 (31/31)
+  - **Alien-S:** **472.04 cycles**
+  - **C -O3:** 525.13 cycles
+  - **Alien-S/C (Alien-S wins):** 0.896 (28/31)
 - **HTTP/1.0 GET:**
-  - **Alien-S:** **168.38 cycles**
-  - **C -O3:** 193.12 cycles
-  - **Alien-S/C (Alien-S wins):** 0.870 (31/31)
+  - **Alien-S:** **170.49 cycles**
+  - **C -O3:** 189.08 cycles
+  - **Alien-S/C (Alien-S wins):** 0.903 (29/31)
 - **UDP echo, 64 B:**
-  - **Alien-S:** **151.70 cycles**
-  - **C -O3:** 155.42 cycles
+  - **Alien-S:** **154.32 cycles**
+  - **C -O3:** 157.33 cycles
   - **Alien-S/C (Alien-S wins):** 0.977 (28/31)
 - **RPC add:**
-  - **Alien-S:** **150.26 cycles**
-  - **C -O3:** 154.67 cycles
-  - **Alien-S/C (Alien-S wins):** 0.975 (28/31)
+  - **Alien-S:** **151.95 cycles**
+  - **C -O3:** 153.34 cycles
+  - **Alien-S/C (Alien-S wins):** 0.987 (23/31)
 - **ARP reply:**
-  - **Alien-S:** **109.30 cycles**
-  - **C -O3:** 110.81 cycles
-  - **Alien-S/C (Alien-S wins):** 0.987 (24/31)
+  - **Alien-S:** **110.40 cycles**
+  - **C -O3:** 111.01 cycles
+  - **Alien-S/C (Alien-S wins):** 0.997 (17/31)
 - **UDP echo, 64 B, 32 frames per poll:**
-  - **Alien-S:** **52.58 cycles**
-  - **C -O3:** 55.65 cycles
-  - **Alien-S/C (Alien-S wins):** 0.945 (30/31)
+  - **Alien-S:** **53.21 cycles**
+  - **C -O3:** 56.55 cycles
+  - **Alien-S/C (Alien-S wins):** 0.942 (28/31)
 
 </details>
 
 <details>
-<summary>Hardened C twin paired Alien-S/C medians (standalone CPU 24, 31 rounds, median of 3 runs)</summary>
+<summary>Historical hardened C twin paired Alien-S/C medians (prior CPU-24 capture, 31 rounds, median of 3 runs)</summary>
 
 - **`sched_tick` (7 runnable domains):** 0.930x
 - **UDP echo, 1472 B:** 0.872x
@@ -321,48 +318,48 @@ Key hot-path and codegen techniques (leaving the C twin and protocol checks unch
 ### 8.4 SMP scheduling and shootdown
 
 - **Preemptive scheduling work (higher is better):**
-  - 1 vCPU: **376.1 M/s** vs C 370.6 M/s (`1.026x`, 20/31).
-  - 2 vCPUs: **792.7 M/s** vs C 824.9 M/s (`0.971x`, 14/31).
-  - 4 vCPUs: **1,653.6 M/s** vs C 1,675.2 M/s (`0.992x`, 15/31).
-- **Scaling:** Alien-S scales **2.11x** (1 -> 2 vCPUs) and **4.40x** (1 -> 4 vCPUs); the vCPU-0 spinner is preempted 29, 36, and 50 times in 200 ms.
-- **Tick cost (1 vCPU):** 10,211 Alien-S vs 10,020 C cycles (`1.015x` paired), dominated by the nested xAPIC EOI exit; direct-call `sched_tick` alone is **65.41 cycles** vs C's 70.78.
+  - 1 vCPU: **405.2 M/s** vs C 405.2 M/s (`1.000x` raw / `1.017x` paired, 17/31).
+  - 2 vCPUs: **831.0 M/s** vs C 843.6 M/s (`0.985x` raw / `0.984x` paired, 14/31).
+  - 4 vCPUs: **1,721.9 M/s** vs C 1,722.2 M/s (`1.000x` raw / `1.002x` paired, 16/31).
+- **Scaling:** Alien-S scales **2.05x** (1 -> 2 vCPUs) and **4.25x** (1 -> 4 vCPUs); the vCPU-0 spinner is preempted 29, 36, and 50 times in 200 ms.
+- **Tick cost (1 vCPU):** **11,211** Alien-S vs **11,017** C median cycles (`1.018x` raw / +1.8%, **`1.000x` paired median ratio**, `15/31` wins). Compared with the directly measured `leaf/sched_tick` direct call (**65.24 cycles** Alien-S vs **70.59 cycles** C, `0.924x` raw / `0.926x` paired, 27/31 wins), `sched_tick` itself accounts for `< 1%` of the ~11,000-cycle KVM timer tick (the remaining `>99%` is unattributed glue/EOI/VM-exit cost).
 - **TLB shootdown (lower is better):**
-  - 2 vCPUs (1 target): **24.86 us** vs C 24.93 us (`0.994x`, 19/31).
-  - 4 vCPUs (3 targets): **28.38 us** vs C 28.29 us (`1.006x`, 13/31), about 14% above one target with all-excluding-self ICR shorthand.
+  - 2 vCPUs (1 target): **25.32 us** vs C 25.18 us (`1.006x` raw / `1.007x` paired, 11/31).
+  - 4 vCPUs (3 targets): **28.53 us** vs C 28.90 us (`0.987x` raw / `1.000x` paired, 15/31), about 12.7% above one target with all-excluding-self ICR shorthand.
 
 <details>
 <summary>Full SMP scheduling and shootdown matrix</summary>
 
 - **Domain work, 1 vCPU (M increments/s):**
-  - **Alien-S:** **376.1**
-  - **C -O3:** 370.6
-  - **Alien-S/C (Alien-S wins):** 1.026 (20/31)
+  - **Alien-S:** **405.2**
+  - **C -O3:** 405.2
+  - **Alien-S/C (raw / paired, wins):** 1.000 / 1.017 (17/31)
 - **Domain work, 2 vCPUs (M increments/s):**
-  - **Alien-S:** 792.7
-  - **C -O3:** **824.9**
-  - **Alien-S/C (Alien-S wins):** 0.971 (14/31)
+  - **Alien-S:** 831.0
+  - **C -O3:** **843.6**
+  - **Alien-S/C (raw / paired, wins):** 0.985 / 0.984 (14/31)
 - **Domain work, 4 vCPUs (M increments/s):**
-  - **Alien-S:** 1,653.6
-  - **C -O3:** **1,675.2**
-  - **Alien-S/C (Alien-S wins):** 0.992 (15/31)
+  - **Alien-S:** 1,721.9
+  - **C -O3:** 1,722.2
+  - **Alien-S/C (raw / paired, wins):** 1.000 / 1.002 (16/31)
 - **Timer tick, 1 vCPU (cycles, glue + leaf + EOI):**
-  - **Alien-S:** 10,211
-  - **C -O3:** **10,020**
-  - **Alien-S/C (Alien-S wins):** 1.015 (7/31)
+  - **Alien-S:** 11,211
+  - **C -O3:** 11,017
+  - **Alien-S/C (raw / paired, wins):** 1.018 / 1.000 (15/31)
 - **TLB shootdown, 2 vCPUs, 1 target (us):**
-  - **Alien-S:** **24.86**
-  - **C -O3:** 24.93
-  - **Alien-S/C (Alien-S wins):** 0.994 (19/31)
+  - **Alien-S:** 25.32
+  - **C -O3:** **25.18**
+  - **Alien-S/C (raw / paired, wins):** 1.006 / 1.007 (11/31)
 - **TLB shootdown, 4 vCPUs, 3 targets (us):**
-  - **Alien-S:** 28.38
-  - **C -O3:** **28.29**
-  - **Alien-S/C (Alien-S wins):** 1.006 (13/31)
+  - **Alien-S:** **28.53**
+  - **C -O3:** 28.90
+  - **Alien-S/C (raw / paired, wins):** 0.987 / 1.000 (15/31)
 
 </details>
 
-### 8.5 Uncommitted capture on CPUs 24-27 (hardened C twin, hardened VMM and kernel)
+### 8.5 Historical uncommitted capture on CPUs 24-27 (hardened C twin, VMM, and kernel)
 
-A full 31-round local run with `SMP_NET_CPU_BASE=24` (CPUs 24..27, 2,000 iterations, load average 6.5 -> 6.2) measures the current hardened C twin, VMM, entry stubs, and kernel glue together. Committed JSON, SVG, and [`docs/benchmarks.md`](benchmarks.md) stay on the CPU 16..19 capture above.
+A historical 31-round local capture with `SMP_NET_CPU_BASE=24` (CPUs 24..27, 2,000 iterations, load average 6.5 -> 6.2) measured the hardened C twin, VMM, entry stubs, and kernel glue together. The committed JSON and SVG use the CPU 72..75 capture in sections 8.1-8.4 above.
 
 - **Direct-call leaves (7/7 Alien-S wins, `0.923x` geomean):**
   - 1,472 B UDP echo: `0.817x` (469.06 vs 580.78 cycles, 31/31)
