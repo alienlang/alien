@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 161 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 162 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1479,6 +1479,8 @@ export function xaAirOptLvMapLeaf(a: unknown, ety: unknown, kind: unknown, sc: b
     const bo = xaAirOptLvByteOp(a, kind, 11n, lp, iv, fx);
     if (((!(bo === null)) && al_equal(tail(bo), tagP))) {
       return [sym("vec"), head(bo)];
+    } else if (al_truthy(xaAirOptLoopInvI64P(a, lp, fx))) {
+      return [sym("sc"), a, tagP];
     } else {
       return null;
     }
@@ -1551,6 +1553,42 @@ export function xaAirOptLvF32FusedRoot(a: unknown, lp: unknown, fx: unknown): un
   }
 }
 
+/** Matches a masked wrapping byte add `((a + b) & 255)` (or tagged `& 2040`) for `u8-vec` maps: returns `('bin "v.add" l0 l1)` or nil. */
+// local
+function xaAirOptLvMatchU8Add(op: unknown, args: unknown, tagP: unknown, lp: unknown, iv: unknown, fx: unknown): unknown {
+  const mask = (al_truthy(tagP) ? 2040n : 255n);
+  const m1 = (
+    al_equal(op, "l.and") &&
+    (al_bool((xaListLen(args) === 2n)) && al_equal(xaAirOptLoopImm(nth(1n, args)), mask))
+  );
+  const m0 = (
+    al_bool((!al_truthy(m1))) &&
+    (
+      al_equal(op, "l.and") &&
+      (al_bool((xaListLen(args) === 2n)) && al_equal(xaAirOptLoopImm(nth(0n, args)), mask))
+    )
+  );
+  const in_ = (al_truthy(m1) ? nth(0n, args) : (al_truthy(m0) ? nth(1n, args) : null));
+  const ia = (
+    ((!(in_ === null)) && al_equal(xaAirOptLoopDefOp(in_, fx), "l.add"))
+      ? xaAirOptLoopDefArgs(in_, fx)
+      : null
+  );
+  if ((!(xaListLen(ia) === 2n))) {
+    return null;
+  } else {
+    const l0 = xaAirOptLvMapLeaf(nth(0n, ia), "i8", "u8-vec", 1n, tagP, lp, iv, fx);
+    const l1 = xaAirOptLvMapLeaf(nth(1n, ia), "i8", "u8-vec", 1n, tagP, lp, iv, fx);
+    if (((!(l0 === null)) &&
+      (!(l1 === null)) &&
+      (al_eq(head(l0), sym("vec")) || al_eq(head(l1), sym("vec"))))) {
+      return [sym("bin"), "v.add", l0, l1];
+    } else {
+      return null;
+    }
+  }
+}
+
 /**
  * Matches an elementwise map expression tree: a binary op, unfused axpy, or an already fused ternary op.
  * A fused op comes from an explicit builtin or fast H2L contraction, never from an unfused vector expression.
@@ -1583,6 +1621,11 @@ export function xaAirOptLvMapExpr(val: unknown, ety: unknown, kind: unknown, sc:
     al_truthy(xaAirOptLicmVarP(v0)) &&
     al_equal(xaAirOptLicmTypeOf(nth(1n, v0), al_vec_ref(fx, 2n)), ety))) {
     return xaAirOptLvMapFused(op, args, ety, kind, sc, lp, iv, fx);
+  } else if ((al_equal(ety, "i8") &&
+    al_truthy(trP) &&
+    al_equal(op, "l.and") &&
+    (!(xaAirOptLvMatchU8Add(op, args, tagP, lp, iv, fx) === null)))) {
+    return xaAirOptLvMatchU8Add(op, args, tagP, lp, iv, fx);
   } else if (((vop === null) || (!(xaListLen(args) === 2n)))) {
     return null;
   } else if ((al_equal(ety, "i32") && al_equal(op, "l.mul") && al_truthy(tagP))) {
@@ -1831,7 +1874,7 @@ export function xaAirOptLvMatchMap(lp: unknown, iv: unknown, fx: unknown): unkno
           ? xaAirOptLvMmtExpr(nth(5n, sargs), ety, kind, sc, lp, iv, fx)
           : e3
       );
-      if ((expr === null)) {
+      if (((expr === null) || al_truthy(xaAirOptListHasEqP(xaAirOptLvExprVecs(expr), dstop)))) {
         return null;
       } else {
         return [ety, kind, sc, lanes, dstop, didx, pwfIdx, expr];
@@ -2367,6 +2410,31 @@ export function xaAirOptLvMapScVal(ety: unknown, expr: unknown, lp: unknown, fx:
     const cge = xaAirOptLoopEmit(tail(su), "lv_s1", "b1", "l.ge", [head(su), [sym("imm-i"), lo]], fx);
     const cle = xaAirOptLoopEmit(tail(cge), "lv_s2", "b1", "l.le", [head(su), [sym("imm-i"), hi]], fx);
     return [head(su), cons(head(cge), cons(head(cle), conds)), tail(cle)];
+  } else if (al_equal(ety, "i8")) {
+    const tagP = nth(1n, scInfo);
+    const tl = (
+      al_truthy(tagP)
+        ? xaAirOptLoopEmit(tail(msc), "lv_tl", "i64", "l.and", [head(msc), [sym("imm-i"), 7n]], fx)
+        : null
+    );
+    const ct = (
+      al_truthy(tagP)
+        ? xaAirOptLoopEmit(tail(tl), "lv_tf", "b1", "l.eq", [head(tl), [sym("imm-i"), 0n]], fx)
+        : null
+    );
+    const su = (
+      al_truthy(tagP)
+        ? xaAirOptLoopEmit(tail(ct), "lv_su", "i64", "l.sar", [head(msc), [sym("imm-i"), 3n]], fx)
+        : msc
+    );
+    const cs0 = (al_truthy(tagP) ? cons(head(ct), conds) : conds);
+    const wrapP = (al_eq(head(expr), sym("bin")) && al_equal(nth(1n, expr), "v.add"));
+    if (al_truthy(wrapP)) {
+      return [head(su), cs0, tail(su)];
+    } else {
+      const cu = xaAirOptLoopEmit(tail(su), "lv_s8", "b1", "l.ult", [head(su), [sym("imm-i"), 256n]], fx);
+      return [head(su), cons(head(cu), cs0), tail(cu)];
+    }
   } else {
     return [head(msc), conds, tail(msc)];
   }

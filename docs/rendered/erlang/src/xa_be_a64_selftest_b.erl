@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 56 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 59 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_parcopy_mixed_selftest/0, xa_be_a64_cmp0_tst_case/1, xa_be_a64_shcmp_reuse_selftest/0, xa_be_a64_cmp0_tst_selftest/0, xa_be_a64_r11_nil_bump/3, xa_be_a64_r11_nil_mark/3, xa_be_a64_r11_nil_walk/4, xa_be_a64_r11_nil_once_p/3, xa_be_a64_r11_nil_exact_p/2, xa_be_a64_r11_nil_sweep/2, xa_be_a64_r11_nops/2, xa_be_a64_r11_select_edge_p/0, xa_be_a64_r11_rotate_edge_p/0, xa_be_a64_r11_addr_edge_p/0, xa_be_a64_r11_reload_edge_p/0, xa_be_a64_r11_peep_edge_selftest/0, xa_be_a64_r6_codegen_selftest/0, xa_be_a64_pad_reloads_roots_scan/2, xa_be_a64_pad_reloads_roots_p/2, xa_be_a64_r12_selftest/0, xa_be_a64_selftest/0, xa_be_a64_raw_mv_peep_selftest/0, xa_be_a64_rotate_selftest/0, xa_be_a64_mmio_selftest/0, xa_be_a64_w13a_fn_src/3, xa_be_a64_w13a_fn/3, xa_be_a64_w13a_op_flags/3, xa_be_a64_w13a_op_flags_insts/3, xa_be_a64_w13a_call_flags/3, xa_be_a64_w13a_csp_is_p/4, xa_be_a64_w13a_mir_checks/0, xa_be_a64_w13a_compile/2, xa_be_a64_w13a_emit_checks/0, xa_be_a64_w13a_ev_fixture/0, xa_be_a64_w13a_ev_checks/0, xa_be_a64_w13a_csp_selftest/0]).
+-export([xa_be_a64_parcopy_mixed_selftest/0, xa_be_a64_cmp0_tst_case/1, xa_be_a64_shcmp_reuse_selftest/0, xa_be_a64_cmp0_tst_selftest/0, xa_be_a64_r11_nil_bump/3, xa_be_a64_r11_nil_mark/3, xa_be_a64_r11_nil_walk/4, xa_be_a64_r11_nil_once_p/3, xa_be_a64_r11_nil_exact_p/2, xa_be_a64_r11_nil_sweep/2, xa_be_a64_r11_nops/2, xa_be_a64_r11_select_edge_p/0, xa_be_a64_r11_rotate_edge_p/0, xa_be_a64_r11_addr_edge_p/0, xa_be_a64_r11_reload_edge_p/0, xa_be_a64_r11_peep_edge_selftest/0, xa_be_a64_r6_codegen_selftest/0, xa_be_a64_pad_reloads_roots_scan/2, xa_be_a64_pad_reloads_roots_p/2, xa_be_a64_r12_selftest/0, xa_be_a64_selftest/0, xa_be_a64_raw_mv_peep_selftest/0, xa_be_a64_rotate_selftest/0, xa_be_a64_mmio_selftest/0, xa_be_a64_w13a_fn_src/3, xa_be_a64_w13a_fn/3, xa_be_a64_w13a_op_flags/3, xa_be_a64_w13a_op_flags_insts/3, xa_be_a64_w13a_call_flags/3, xa_be_a64_w13a_csp_is_p/4, xa_be_a64_w13a_mir_checks/0, xa_be_a64_w13a_compile/2, xa_be_a64_w13a_emit_checks/0, xa_be_a64_w13a_ev_fixture/0, xa_be_a64_w13a_ev_checks/0, xa_be_a64_w13a_csp_selftest/0, xa_be_a64_w256_selftest/0]).
 
 %% Regression: GPR moves to or from the 16-byte FP parcopy temps (`mem-16tmp`/`mem-simd`) lower to 8-byte `ldur`/`stur`
 %% instead of being dropped, so mixed GPR/FP cycles closed through shared raw slots deliver every value.
@@ -1526,6 +1526,7 @@ xa_be_a64_selftest() ->
     AdvOk = al_nth(1, _AdversarialAuditRegressionsBjoinVals),
     case (al_truthy(xa_be_a64_far_unconditional_selftest()) andalso
         al_truthy(xa_be_a64_neon_selftest()) andalso
+        al_truthy(xa_be_a64_w256_selftest()) andalso
         al_truthy(xa_be_a64_p4_codegen_selftest()) andalso
         al_truthy(xa_be_a64_r2_codegen_selftest()) andalso
         al_truthy(xa_be_a64_r3_codegen_selftest()) andalso
@@ -3836,6 +3837,185 @@ xa_be_a64_w13a_csp_selftest() ->
                         false -> true
                     end
             end
+    end.
+
+%% Minimal dual-width `lv-avx2` AIR-L module (`f64` add map) for `xa-be-a64-w256-selftest`.
+% local
+xa_be_a64_w256_selftest_src() ->
+    ("(air-module a64_w256\n" ++ "  (func w256_add ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (b val ((kind f64-vec))) (n i64)) -> (val)\n" ++ "    (attrs (effects read write div sync) loop-opt)\n" ++ "    (block entry ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (b val ((kind f64-vec))) (n i64))\n" ++ "      (= (l4 i64) (l.sub n (i 4)))\n      (= (l2 i64) (l.sub n (i 2)))\n      (jump sel))\n" ++ "    (block sel () (attrs lv-avx2)\n      (= (hx b1) (l.cpu.has (sym avx2-fma)))\n      (br hx (h4 (i 0)) (h2 (i 0))))\n" ++ "    (block h4 ((i4 i64)) (attrs loop-header)\n      (= (c4 b1) (l.le i4 l4))\n      (br c4 b4 vz))\n" ++ "    (block b4 ()\n      (= (s4 i64) (l.shl i4 (i 3)))\n      (= (o4 i64) (l.add s4 (i 11)))\n" ++ "      (= (va (vec f64 4)) (v.load (type (vec f64 4)) a o4))\n      (= (vb (vec f64 4)) (v.load (type (vec f64 4)) b o4))\n" ++ "      (= (vr (vec f64 4)) (v.add va vb))\n      (v.store (type (vec f64 4)) d o4 vr)\n" ++ "      (= (n4 i64) (l.add i4 (i 4)))\n      (jump h4 n4))\n" ++ "    (block vz ()\n      (v.zeroupper)\n      (jump done i4))\n" ++ "    (block h2 ((i2 i64)) (attrs loop-header)\n      (= (c2 b1) (l.le i2 l2))\n      (br c2 b2 (done i2)))\n" ++ "    (block b2 ()\n      (= (s2 i64) (l.shl i2 (i 3)))\n      (= (o2 i64) (l.add s2 (i 11)))\n" ++ "      (= (va2 (vec f64 2)) (v.load (type (vec f64 2)) a o2))\n      (= (vb2 (vec f64 2)) (v.load (type (vec f64 2)) b o2))\n" ++ "      (= (vr2 (vec f64 2)) (v.add va2 vb2))\n      (v.store (type (vec f64 2)) d o2 vr2)\n" ++ "      (= (n2 i64) (l.add i2 (i 2)))\n      (jump h2 n2))\n" ++ "    (block done ((ix i64))\n      (ret d))))\n").
+
+%% Mismatched-exit `lv-avx2` fixture (vz exits to `done`, h2 exits to `done2`): must fail closed to 128-bit strip.
+% local
+xa_be_a64_w256_bad_exit_src() ->
+    ("(air-module a64_w256_bad\n" ++ "  (func w256_bad ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (n i64)) -> (val)\n" ++ "    (attrs (effects read write div sync) loop-opt)\n" ++ "    (block entry ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (n i64))\n" ++ "      (= (l4 i64) (l.sub n (i 4)))\n      (= (l2 i64) (l.sub n (i 2)))\n      (jump sel))\n" ++ "    (block sel () (attrs lv-avx2)\n      (= (hx b1) (l.cpu.has (sym avx2-fma)))\n      (br hx (h4 (i 0)) (h2 (i 0))))\n" ++ "    (block h4 ((i4 i64)) (attrs loop-header)\n      (= (c4 b1) (l.le i4 l4))\n      (br c4 b4 vz))\n" ++ "    (block b4 ()\n      (= (s4 i64) (l.shl i4 (i 3)))\n      (= (o4 i64) (l.add s4 (i 11)))\n" ++ "      (= (va (vec f64 4)) (v.load (type (vec f64 4)) a o4))\n" ++ "      (v.store (type (vec f64 4)) d o4 va)\n      (= (n4 i64) (l.add i4 (i 4)))\n      (jump h4 n4))\n" ++ "    (block vz ()\n      (v.zeroupper)\n      (jump done i4))\n" ++ "    (block h2 ((i2 i64)) (attrs loop-header)\n      (= (c2 b1) (l.le i2 l2))\n      (br c2 b2 (done2 i2)))\n" ++ "    (block b2 ()\n      (= (s2 i64) (l.shl i2 (i 3)))\n      (= (o2 i64) (l.add s2 (i 11)))\n" ++ "      (= (va2 (vec f64 2)) (v.load (type (vec f64 2)) a o2))\n" ++ "      (v.store (type (vec f64 2)) d o2 va2)\n      (= (n2 i64) (l.add i2 (i 2)))\n      (jump h2 n2))\n" ++ "    (block done ((ix i64))\n      (ret d))\n" ++ "    (block done2 ((iy i64))\n      (ret a))))\n").
+
+%% Self-test for AArch64 dual-128-bit NEON legalization (`xa-be-a64-neon-w256-fn`), `f32` quieting, and `ldp`/`stp q`.
+xa_be_a64_w256_selftest() ->
+    Fwd = xa_be_a64_peep_pair_ldst_ex(
+        [['add-i', 2, 1, 16], ['ldr-rq', 0, 20, 1, 0], ['ldr-rq', 1, 20, 2, 0]],
+        nil,
+        nil
+    ),
+    Rev = xa_be_a64_peep_pair_ldst_ex(
+        [['add-i', 2, 1, 16], ['ldr-rq', 0, 20, 2, 0], ['ldr-rq', 1, 20, 1, 0]],
+        nil,
+        nil
+    ),
+    DupLd = xa_be_a64_peep_pair_ldst_ex(
+        [['add-i', 2, 1, 16], ['ldr-rq', 0, 20, 1, 0], ['ldr-rq', 0, 20, 2, 0]],
+        nil,
+        nil
+    ),
+    DupSt = xa_be_a64_peep_pair_ldst_ex(
+        [['add-i', 2, 1, 16], ['str-rq', 0, 19, 1, 0], ['str-rq', 0, 19, 2, 0]],
+        nil,
+        nil
+    ),
+    Clob = xa_be_a64_peep_pair_ldst_ex(
+        [['add-i', 2, 1, 16], ['add-i', 1, 1, 8], ['ldr-rq', 0, 20, 1, 0], ['ldr-rq', 1, 20, 2, 0]],
+        nil,
+        nil
+    ),
+    Vol = xa_be_a64_peep_pair_ldst_ex(
+        [['add-i', 2, 1, 16], ['ldr-rq', 0, 20, 1, 0], ['ldr-rq', 1, 20, 2, 0]],
+        nil,
+        true
+    ),
+    Pr = xa_air_parse_str(xa_be_a64_w256_selftest_src()),
+    Fn0 = case al_truthy(al_car(Pr)) of
+        true -> al_car(xa_air_mod_funcs(al_cdr(Pr)));
+        false -> nil
+    end,
+    Fn1 = case (Fn0 =:= nil orelse Fn0 =:= []) of
+        true -> nil;
+        false -> xa_be_a64_neon_w256_fn(Fn0)
+    end,
+    Bpr = xa_air_parse_str(xa_be_a64_w256_bad_exit_src()),
+    Bfn0 = case al_truthy(al_car(Bpr)) of
+        true -> al_car(xa_air_mod_funcs(al_cdr(Bpr)));
+        false -> nil
+    end,
+    Bfn1 = case (Bfn0 =:= nil orelse Bfn0 =:= []) of
+        true -> nil;
+        false -> xa_be_a64_neon_w256_fn(Bfn0)
+    end,
+    BStrip = case (Bfn1 =:= nil orelse Bfn1 =:= []) of
+        true -> nil;
+        false -> (xa_air_blk_name(al_at(xa_air_fn_blocks(Bfn1), 1)) =:= "sel")
+    end,
+    BNoH4 = case (Bfn1 =:= nil orelse Bfn1 =:= []) of
+        true -> nil;
+        false -> al_null(maps:get("h4", xa_air_fn_blkidx(Bfn1), nil))
+    end,
+    Cr = case (Fn0 =:= nil orelse Fn0 =:= []) of
+        true -> xa_air_err("parse");
+        false -> xa_be_a64_compile_mod_opts(al_cdr(Pr), #{}, xa_cmod_new(), nil, true)
+    end,
+    Ir = case al_truthy(xa_air_err_p(Cr)) of
+        true -> nil;
+        false -> al_car(al_nth(0, al_cdr(Cr)))
+    end,
+    Ok = case (Fwd =:= [['add-i', 2, 1, 16], ['add-r', 16, 20, 1], ['ldp-q-off', 0, 1, 16, 0]]) of
+        true ->
+            case (Rev =:= [['add-i', 2, 1, 16], ['add-r', 16, 20, 1], ['ldp-q-off', 1, 0, 16, 0]]) of
+                true ->
+                    case (DupLd =:= [['add-i', 2, 1, 16], ['ldr-rq', 0, 20, 1, 0], ['ldr-rq', 0, 20, 2, 0]]) of
+                        true ->
+                            case (DupSt =:= [['add-i', 2, 1, 16], ['add-r', 16, 19, 1], ['stp-q-off', 0, 0, 16, 0]]) of
+                                true ->
+                                    case (Clob =:= [['add-i', 2, 1, 16], ['add-i', 1, 1, 8], ['ldr-rq', 0, 20, 1, 0], ['ldr-rq', 1, 20, 2, 0]]) of
+                                        true ->
+                                            case (Vol =:= [['add-i', 2, 1, 16], ['ldr-rq', 0, 20, 1, 0], ['ldr-rq', 1, 20, 2, 0]]) of
+                                                true ->
+                                                    case (not (Fn1 =:= nil orelse Fn1 =:= [])) of
+                                                        true ->
+                                                            case (not al_truthy(xa_air_opt_lv_avx2_p(Fn1))) of
+                                                                true ->
+                                                                    case (not (Bfn1 =:= nil orelse Bfn1 =:= [])) of
+                                                                        true ->
+                                                                            case (not al_truthy(xa_air_opt_lv_avx2_p(Bfn1))) of
+                                                                                true ->
+                                                                                    case al_truthy(BStrip) of
+                                                                                        true ->
+                                                                                            case al_truthy(BNoH4) of
+                                                                                                true ->
+                                                                                                    case (not (Ir =:= nil orelse Ir =:= [])) of
+                                                                                                        true ->
+                                                                                                            case al_truthy(xa_be_a64_ir_has_op_p(Ir, 'ldp-q-off')) of
+                                                                                                                true ->
+                                                                                                                    case al_truthy(xa_be_a64_ir_has_op_p(Ir, 'stp-q-off')) of
+                                                                                                                        true ->
+                                                                                                                            xa_be_a64_ir_has_op_p(Ir, 'v-fadd');
+                                                                                                                        false -> nil
+                                                                                                                    end;
+                                                                                                                false -> nil
+                                                                                                            end;
+                                                                                                        false -> nil
+                                                                                                    end;
+                                                                                                false -> nil
+                                                                                            end;
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
+    case al_truthy(Ok) of
+        true -> true;
+        false ->
+            error(("w256 selftest: " ++ format_sexp(
+    [
+        pr,
+        al_car(Pr),
+        fn1,
+        (not (Fn1 =:= nil orelse Fn1 =:= [])),
+        avx2,
+        case al_truthy(Fn1) of
+            true -> xa_air_opt_lv_avx2_p(Fn1);
+            false -> no
+        end,
+        bpr,
+        al_car(Bpr),
+        'b-no-h4',
+        BNoH4,
+        cr,
+        case al_truthy(xa_air_err_p(Cr)) of
+            true -> Cr;
+            false -> ok
+        end,
+        ldp,
+        case al_truthy(Ir) of
+            true -> xa_be_a64_ir_has_op_p(Ir, 'ldp-q-off');
+            false -> nil
+        end,
+        stp,
+        case al_truthy(Ir) of
+            true -> xa_be_a64_ir_has_op_p(Ir, 'stp-q-off');
+            false -> nil
+        end,
+        fadd,
+        case al_truthy(Ir) of
+            true -> xa_be_a64_ir_has_op_p(Ir, 'v-fadd');
+            false -> nil
+        end
+    ]
+)))
     end.
 
 %% Alien semantics helpers

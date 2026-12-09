@@ -367,7 +367,8 @@ async function testWorkerSchemaCertificates() {
   // A plain Array holding a certified module (or a bare length) must be refused before any Uint8Array conversion!
   assert.equal(validateWorkerWasmSchema([...validUiDecode]).ok, false);
   assert.equal(validateWorkerWasmSchema(validUiDecode).ok, true);
-  console.log('[PASS] Group 3: All 4 production TC1 Worker modules certified, fail-closed CID & 15 hostile Wasm schemas rejected');
+  assert.equal(Object.keys(manifest.workers).length, 5, 'expected 5 production TC1 workers');
+  console.log('[PASS] Group 3: All 5 production TC1 Worker modules certified, fail-closed CID & 15 hostile Wasm schemas rejected');
 }
 
 // Group 4 (Deferred Finding W1 + Opus C-3 + H-1 + H-3): Single-settlement across concurrent rejected draws,

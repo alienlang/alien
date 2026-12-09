@@ -2758,7 +2758,9 @@ pub fn xrt_mt_ml_jobs(cfg: Val) -> Val {
         xrt_cmd_job("wasm32-serial-par-r6", "", xrt_aln_script(repo, "tests/multi_target/wasm32_serial_par_r6_test.aln", None), env, wd, 180),
         xrt_cmd_job("r2-r3-crc32-adler32", "", xrt_aln_script(repo, "tests/multi_target/r2_r3_crc32_adler32_test.aln", None), env, wd, 180),
         xrt_cmd_job("w13a-csp-targets", "", xrt_aln_script(repo, "tests/multi_target/w13a_csp_targets_test.aln", None), env, wd, 300),
-        xrt_cmd_job("r1-u8-vec-word-copy-fill", "", xrt_aln_script(repo, "tests/multi_target/r1_u8_vec_word_copy_fill_test.aln", None), env, wd, 180)
+        xrt_cmd_job("a64-neon-autovec", "", xrt_aln_script(repo, "tests/multi_target/a64_neon_autovec_test.aln", None), env, wd, 300),
+        xrt_cmd_job("r1-u8-vec-word-copy-fill", "", xrt_aln_script(repo, "tests/multi_target/r1_u8_vec_word_copy_fill_test.aln", None), env, wd, 180),
+        xrt_cmd_job("gc-los-nonmoving", "", xrt_aln_script(repo, "tests/multi_target/gc_los_nonmoving_test.aln", None), env, wd, 180)
     ]
 }
 

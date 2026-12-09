@@ -1800,6 +1800,10 @@
                   (xa-be-a64-pp-dead-after-p (nth 1 ins) (cdr r1) lbl-m lin-m call-use-m single-ret-p 12)))
          (xa-be-a64-post-peep-loop (cdr r1) lbl-m lin-m call-use-m single-ret-p
            (cons (xa-be-a64-peep-fold-csel-op ins (car r1)) acc)))
+        ;; (6) Dead `(add-i d s 16)` orphaned after paired `ldr-rq`/`str-rq` -> `ldp-q-off`/`stp-q-off`.
+        ((and (eq op 'add-i) (equal (nth 3 ins) 16) (fx< (nth 1 ins) 26)
+              (xa-be-a64-pp-dead-after-p (nth 1 ins) r1 lbl-m lin-m call-use-m single-ret-p 48))
+         (xa-be-a64-post-peep-loop r1 lbl-m lin-m call-use-m single-ret-p acc))
         (t (xa-be-a64-post-peep-loop r1 lbl-m lin-m call-use-m single-ret-p (cons ins acc)))))))
 
 ;; Count `(cons all-refs uncond-b-refs)` per label across an AArch64 IR list (including inline data label refs).
@@ -2094,10 +2098,10 @@
     (if out (xa-air-opt-rebuild-fn-bi fn out (xa-air-fn-blkidx fn)) fn)))
 
 ;; MIR build plus allocation `(air-fn mir-res ra-res)` with optional NHR non-safepoint map and AArch64 IPRA leaf clobbers,
-;; after every dual-width AVX2 select is sent to its 128-bit arm (xa-air-opt-lv-avx2-strip-fn: AArch64 has no 256-bit
-;; vectors) and the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
+;; after every dual-width `lv-avx2` arm is legalized into paired 2x128-bit NEON ops (xa-be-a64-neon-w256-fn, falling back
+;; to xa-air-opt-lv-avx2-strip-fn on unsupported shapes) and the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
 (def xa-be-a64-ra-remat-nhr-ipra (air-fn00 fast-ra-p check-p target fn-lbl-map nhr-m ipra-m csp-on)
-  (let* ((air-fn0 (xa-be-a64-fmls-combine (xa-air-l-r1w-fn (xa-air-opt-lv-avx2-strip-fn air-fn00))))
+  (let* ((air-fn0 (xa-be-a64-neon-f32-quiet-fn (xa-be-a64-fmls-combine (xa-air-l-r1w-fn (xa-be-a64-neon-w256-fn air-fn00)))))
          (air-fn (if fast-ra-p air-fn0 (xa-air-ra-remat-presplit air-fn0 target)))
          (mir0 (xa-be-a64-ipra-apply (xa-be-a64-build-mir-with-scan-nhr-csp air-fn target fn-lbl-map nhr-m csp-on) air-fn ipra-m))
          (ra0 (if fast-ra-p

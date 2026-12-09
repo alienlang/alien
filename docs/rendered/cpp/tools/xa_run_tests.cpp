@@ -3632,9 +3632,25 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
       int64_t{300}
     ),
     xrt_cmd_job(
+      "a64-neon-autovec",
+      "",
+      xrt_aln_script(repo, "tests/multi_target/a64_neon_autovec_test.aln", nullptr),
+      env,
+      wd,
+      int64_t{300}
+    ),
+    xrt_cmd_job(
       "r1-u8-vec-word-copy-fill",
       "",
       xrt_aln_script(repo, "tests/multi_target/r1_u8_vec_word_copy_fill_test.aln", nullptr),
+      env,
+      wd,
+      int64_t{180}
+    ),
+    xrt_cmd_job(
+      "gc-los-nonmoving",
+      "",
+      xrt_aln_script(repo, "tests/multi_target/gc_los_nonmoving_test.aln", nullptr),
       env,
       wd,
       int64_t{180}
