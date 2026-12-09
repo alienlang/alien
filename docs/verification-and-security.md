@@ -488,7 +488,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **113** Lean 4 proof files prove **7,875 public / 9,380 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **113** Lean 4 proof files prove **7,882 public / 9,390 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
@@ -522,8 +522,8 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **ACR Green-Actor Runtime:**
   - **Directory / Files:** [`bench/verify/acr/`](../bench/verify/acr/) (17 modules: `A64PreemptSafe`, `AcrProtocols`, `AdaptiveNurseryEpollH3Safety`, `CrdtSec`, `DirectHandoff`, `DirtyIoOffloadSafety`, `GcSemiSpaceSafety`, `PreemptSafe`, `QuicH2Safety`, `RaftSafety`, `RaftWalMembershipSafety`, `SessionSafety`, `SlabDetachment`, `TemplateDeltaLaneSafety`, `TreeShakePoolSafety`, `UringPbufSafety`, `UringSendZcSafety`)
   - **Files:** 17
-  - **Public Theorems:** 1,662
-  - **Total Theorems:** 1,820
+  - **Public Theorems:** 1,667
+  - **Total Theorems:** 1,826
   - **Make Target / Notes:** `make verify-acr` (also run by `make verify`)
 - **Cryptography & TLS/ASN.1:**
   - **Directory / Files:** [`bench/verify/crypto/`](../bench/verify/crypto/) (`AesCt*`, `ChaChaGhash*`, `Ed25519Proofs`, `Field25519*`, `MlDsa*`, `MlKem*`, `P256*`, `Poly1305*`, `QuicTlsStateProofs`, `Scalar25519*`, `TlsAndAsn1Proofs`, `TlsQuicKeySchedule*`)
@@ -564,9 +564,9 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **AlienDW Optimizer & GPU Layout:**
   - **Directory / Files:** [`bench/verify/dw/DwOptProofs.lean`](../bench/verify/dw/DwOptProofs.lean)
   - **Files:** 1
-  - **Public Theorems:** 148
-  - **Total Theorems:** 155
-  - **Make Target / Notes:** `make verify-dw` (via `verify-domains`; 148 `#print axioms`-audited)
+  - **Public Theorems:** 150
+  - **Total Theorems:** 159
+  - **Make Target / Notes:** `make verify-dw` (via `verify-domains`; 150 `#print axioms`-audited)
 - **AlienOS Layer-0 Microkernel:**
   - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`AlienOSModel`, `CapProofs`, `FrameProofs`, `IpcProofs`, `KernelInvariants`, `MovePageProofs`)
   - **Files:** 6
@@ -642,8 +642,8 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **113**
-  - **Public Theorems:** **7,875**
-  - **Total Theorems:** **9,380**
+  - **Public Theorems:** **7,882**
+  - **Total Theorems:** **9,390**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
@@ -655,8 +655,8 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - `make verify-wave8` enforces canonical path/marker line, Init-only imports, explicit `#print axioms` on every public theorem, witness-map completeness, whole-prefix SHA-256 pinning ([`AlienWebWave8Safety.pins`](../bench/verify/web/AlienWebWave8Safety.pins)), exact vector freshness (`--gen-w8-vectors --check`), and `lean -DwarningAsError=true`; rejection paths are tested by [`tests/web/w8_verify_neg_test.aln`](../tests/web/w8_verify_neg_test.aln).
 
 **Library-local Lean 4 proofs:**
-- **[`lib/browser/`](../lib/browser/):** `verify_sec_theorems.lean` (**346 public / 367 total** including 21 private helpers) plus 40 extracted public theorems from `verify_sec.aln` (**386 public / 407 total**, verified by `make verify-browser` via `verify-domains`).
-- **[`lib/touch/`](../lib/touch/):** `verify_touch_theorems.lean` (**177 public / 185 total** Init-only theorems including 8 private helpers, verified by `make verify-touch` via `verify-domains`).
+- **[`lib/browser/`](../lib/browser/):** `verify_sec_theorems.lean` (**364 public / 381 total** including 17 private helpers) plus 44 extracted public theorems from `verify_sec.aln` (**408 public / 425 total**, verified by `make verify-browser` via `verify-domains`).
+- **[`lib/touch/`](../lib/touch/):** `verify_touch_theorems.lean` (**227 public / 235 total** Init-only theorems including 8 private helpers, verified by `make verify-touch` via `verify-domains`).
 
 ---
 
