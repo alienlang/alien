@@ -1002,6 +1002,33 @@ try {
       assert.equal(xport.applyChunk(mkChunk(1, 8, 0, 0, 1, mkBp(1, 8, 0))), 0);
       assert.equal(applied.length, 4);
       assert.equal(xport.applyDirectGated(mkBp(0, 7, 18)), -29);
+      // 10. Direct commit rollback & uncompleted/mismatched AMBS commit MUST fail closed (-29)
+      assert.equal(aw.am_wasm_ambs_commit_direct(1, 0), -29);
+      assert.equal(aw.am_wasm_ambs_commit(1, 0), -29);
+      assert.equal(aw.am_wasm_ambs_commit(9, 0), -29);
+      // 11. Stale continuation chunk from superseded (7, 18) must NOT abort active in-flight (8, 2)
+      const bp82 = mkBp(0, 8, 2);
+      assert.equal(xport.applyChunk(mkChunk(2, 8, 2, 0, 2, bp82.subarray(0, 10))), 2);
+      assert.equal(xport.applyChunk(mkChunk(0, 7, 18, 1, 2, bp82.subarray(10))), -29);
+      assert.equal(xport.applyChunk(mkChunk(0, 8, 2, 1, 2, bp82.subarray(10))), 0);
+      assert.equal(applied.length, 5);
+      // 12. Re-entrancy into AlienWebAmbsTransport during apply callback returns AM_ERR_BUSY (-21)
+      let reenterRc = 0;
+      const rxport = new AlienWebAmbsTransport(ambsInst, () => {
+        reenterRc = rxport.applyDirectGated(mkBp(0, 8, 4));
+        return true;
+      });
+      assert.equal(rxport.applyDirectGated(mkBp(0, 8, 3)), 0);
+      assert.equal(reenterRc, -21);
+      // 13. Re-entrancy across two AlienWebAmbsTransport objects sharing one Wasm instance also returns -21
+      let crossReenterRc = 0;
+      const xportB = new AlienWebAmbsTransport(ambsInst, () => true);
+      const xportA = new AlienWebAmbsTransport(ambsInst, () => {
+        crossReenterRc = xportB.applyDirectGated(mkBp(0, 8, 6));
+        return true;
+      });
+      assert.equal(xportA.applyChunk(mkChunk(0, 8, 5, 0, 1, mkBp(0, 8, 5))), 0);
+      assert.equal(crossReenterRc, -21);
 
       // Wave 14C: Variable-Height LazyList (AmVarList) + Sticky Headers + Gesture Reducers!
       const vl = new AlienWebVarList(ambsInst);
