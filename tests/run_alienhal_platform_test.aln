@@ -3246,9 +3246,12 @@
          (rg2-f2 (fence-group-in-reg (hc/halres-reg (hc/hal-enter-quarantine rg2-rn g2 1 (hc/CAUSE-DEVICE-FATAL))) g2))
          (reval-ep2-stale (pci/pci-post-reset-revalidate-bars rg2-f2 g2 9 ep2 (cdr sbr-run) bs2 bs2 hw nil nil))
          (en-ep2-stale (pci/pci-post-reset-enable-decode-ops rg2-f2 win ep2 reval-ep2-fresh))
-         ;; Moved BAR on an already GS-FENCED group MUST fail closed with ERR_DEV_FAULT & keep GS-FENCED!
+         ;; Moved BAR on an already GS-FENCED group MUST fail closed with ERR_DEV_FAULT, mark GS-DEAD
+         ;; (with CAUSE-BAR-MOVED recorded), and invalidate earlier same-gen receipt reval-ep2-fresh!
          (bs2-moved (vec (pci/make-pcibar 0 4026662912 16384 nil nil nil)))
-         (reval-ep2-mv (pci/pci-post-reset-revalidate-bars r-both g2 9 ep2 (cdr sbr-run) bs2 bs2-moved hw nil nil)))
+         (reval-ep2-mv (pci/pci-post-reset-revalidate-bars r-both g2 9 ep2 (cdr sbr-run) bs2 bs2-moved hw nil nil))
+         (r-after-mv (hc/halres-reg (pci/pcirevalreceipt-hal reval-ep2-mv)))
+         (en-ep2-after-mv (pci/pci-post-reset-enable-decode-ops r-after-mv win ep2 reval-ep2-fresh)))
     (chk st (and (fx= (hc/halgroup-gen (hc/hal-group r-both g1)) 2)
                  (fx= (hc/halgroup-gen (hc/hal-group r-both g2)) 1)
                  (pci/pcirevalreceipt-ok reval-ep2-fresh) (pci/pcirevalreceipt-ok reval-ep1-fresh)
@@ -3260,9 +3263,64 @@
                  (match en-ep2-stale ((res/Err e) (equal e "ERR_STALE")) (_ nil))
                  (not (pci/pcirevalreceipt-ok reval-ep2-mv))
                  (equal (hc/halres-code (pci/pcirevalreceipt-hal reval-ep2-mv)) "ERR_DEV_FAULT")
-                 (fx= (hc/halgroup-state (hc/hal-group (hc/halres-reg (pci/pcirevalreceipt-hal reval-ep2-mv)) g2))
-                      (hc/GS-FENCED)))
-         "r8: M1 multi-group SBR returns ERR_STALE on stale gen, ERR_DEV_FAULT on fenced moved BAR & preserves GS-FENCED")))
+                 (fx= (hc/halgroup-state (hc/hal-group r-after-mv g2)) (hc/GS-DEAD))
+                 (fx= (hc/halgroup-cause (hc/hal-group r-after-mv g2)) (hc/CAUSE-BAR-MOVED))
+                 (match en-ep2-after-mv ((res/Err e) (equal e "ERR_STATE")) (_ nil)))
+         "r8: M1 multi-group SBR returns ERR_STALE on stale gen, ERR_DEV_FAULT + GS-DEAD on fenced moved BAR")))
+
+;; Round-9 PCI regression: a BAR move on an already-GS-FENCED group transitions the group to GS-DEAD with
+;; CAUSE-BAR-MOVED recorded and invalidates any earlier valid same-generation PciRevalReceipt.
+(def- test-r9-fenced-bar-moved-invalidates-receipt ((st (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((aps (list (pci/make-pcirange 3758096384 268435456)))
+         (win (res/ok-val (pci/pci-ecam-normalize (pci/PCI-ORIGIN-MCFG) 0 3758096384 0 3 0 aps)))
+         (b-ep (pci/pci-bdf-pack 0 0 1 0))
+         (sb0 (vec 4026531840 0 0 0 0 0))
+         (ep (pci/make-pcifunc 0 0 1 0 32902 4096 65792 0 nil 7 0 0 0 nil 0 0 1 nil
+               (vec (pci/make-pcibar 0 4026531840 16384 nil nil nil))
+               (pci/make-pcicaps 64 t 0 0 0 0 nil 0 (pci/make-pcimsixinfo nil 0 0 0 0 0) 0 0 0)))
+         (funcs (vec ep))
+         (gs (res/ok-val (pci/pci-build-isolation-groups funcs)))
+         (gid (get (pci/pciisogroups-func-to-group gs) b-ep))
+         (r0 (hc/hal-reg-empty 1 100 1 1 1))
+         (r1 (hc/halres-reg (hc/hal-attach (hc/halres-reg (hc/hal-add-device r0 b-ep 1 gid)) gid 40 1)))
+         (rf (fence-group-in-reg (hc/halres-reg (hc/hal-enter-quarantine r1 gid 1 (hc/CAUSE-DEVICE-FATAL))) gid))
+         (flr-st (res/ok-val (pci/pci-flr-begin rf gs funcs b-ep win sb0 5)))
+         (cfg (simp/sim-pci-make-cfg 32902 4096 65792 0 nil 7 sb0))
+         (d-ok (simp/make-simpcidev 0 0 1 0 cfg (vec 4294950912 0 0 0 0 0) sb0 (vec 0 0 0 0 0 0)
+                 64 t 1 nil 0 nil nil 0 0 0 nil))
+         (fab (simp/sim-pci-add-dev (simp/sim-pci-fabric-empty) d-ok))
+         (flr-run (simp/sim-pci-run-transducer fab (simp/sim-pci-key 0 0 1 0) flr-st pci/pci-flr-step 35))
+         (hw (list (pci/make-pcirange 4026531840 16777216)))
+         (bs0 (vec (pci/make-pcibar 0 4026531840 16384 nil nil nil)))
+         (bs-mv (vec (pci/make-pcibar 0 4026597376 16384 nil nil nil)))
+         ;; (a) First revalidation at gen=1 succeeds and yields a valid PciRevalReceipt rcpt1.
+         (rcpt1 (pci/pci-post-reset-revalidate-bars rf gid 9 ep (cdr flr-run) bs0 bs0 hw nil nil))
+         (en-before (pci/pci-post-reset-enable-decode-ops rf win ep rcpt1))
+         ;; (b) Second revalidation on the same fenced group where a BAR moves fails with ERR_DEV_FAULT,
+         ;; records CAUSE-BAR-MOVED in cause & causes mask, and moves group to GS-DEAD (not GS-QUARANTINING).
+         (rcpt-mv (pci/pci-post-reset-revalidate-bars rf gid 9 ep (cdr flr-run) bs0 bs-mv hw nil nil))
+         (rf-dead (hc/halres-reg (pci/pcirevalreceipt-hal rcpt-mv)))
+         (gr-dead (hc/hal-group rf-dead gid))
+         ;; (c) Earlier valid same-generation receipt rcpt1 MUST now be rejected with ERR_STATE.
+         (en-after (pci/pci-post-reset-enable-decode-ops rf-dead win ep rcpt1))
+         ;; (d) Direct hal-mark-fenced-fault guard checks.
+         (mf-planned (hc/hal-mark-fenced-fault rf gid (hc/CAUSE-PLANNED)))
+         (mf-running (hc/hal-mark-fenced-fault r1 gid (hc/CAUSE-BAR-MOVED)))
+         (r-enab (hc/halres-reg (hc/hal-respawn rf gid 2)))
+         (mf-enab (hc/hal-mark-fenced-fault r-enab gid (hc/CAUSE-BAR-MOVED)))
+         (cbit (fxshl 1 (hc/CAUSE-BAR-MOVED))))
+    (chk st (and (pci/pcirevalreceipt-ok rcpt1) (res/ok-p en-before)
+                 (not (pci/pcirevalreceipt-ok rcpt-mv))
+                 (equal (hc/halres-code (pci/pcirevalreceipt-hal rcpt-mv)) "ERR_DEV_FAULT")
+                 (fx= (hc/halgroup-state gr-dead) (hc/GS-DEAD))
+                 (not (fx= (hc/halgroup-state gr-dead) (hc/GS-QUARANTINING)))
+                 (fx= (hc/halgroup-cause gr-dead) (hc/CAUSE-BAR-MOVED))
+                 (fx= (fxand (hc/halgroup-causes gr-dead) cbit) cbit)
+                 (match en-after ((res/Err e) (equal e "ERR_STATE")) (_ nil))
+                 (not (hc/halres-ok mf-planned)) (equal (hc/halres-code mf-planned) "ERR_ARG")
+                 (not (hc/halres-ok mf-running)) (equal (hc/halres-code mf-running) "ERR_STATE")
+                 (not (hc/halres-ok mf-enab)) (equal (hc/halres-code mf-enab) "ERR_STATE"))
+         "r9: fenced BAR-moved fault marks GS-DEAD with CAUSE-BAR-MOVED and invalidates earlier same-gen receipt")))
 
 ;; Run deterministic multi-step fuzz across PCI isolation groups & SimVtd/SimSmmu BusOp runs.
 (def- test-pci-iommu-fuzz ((st (pair i64 i64))) -> (pair i64 i64) !io
@@ -4667,7 +4725,8 @@
          (s27b2 (test-r8-iommu-ctx-linearity s27b))
          (s27c (test-r6-pci-reval-binding s27b2))
          (s27d (test-r7-pci-sbr-multi-group-binding s27c))
-         (s28 (test-pci-iommu-fuzz s27d))
+         (s27e (test-r9-fenced-bar-moved-invalidates-receipt s27d))
+         (s28 (test-pci-iommu-fuzz s27e))
          (s29 (test-gic-distributor s28))
          (s30 (test-gic-redist-cpu-timer s29))
          (s31 (test-psci s30))
