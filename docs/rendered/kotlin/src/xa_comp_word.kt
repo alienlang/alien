@@ -898,7 +898,8 @@ fun xaWordRtArity5P(rtn: Any?): Any? {
         "rt_b_secret_slot_aead_seal",
         "rt_b_secret_slot_aead_open",
         "rt_b_u8_vec_copy",
-        "rt_fbip_u8_vec_copy"
+        "rt_fbip_u8_vec_copy",
+        "rt_b_u8_vec_eq_range"
     )
 }
 
@@ -985,7 +986,8 @@ fun xaWordAbiSelftest(): Any? {
         xaWordAbiArityOkP("rt_b_u8_vec_copy", 5L) != null &&
         xaWordAbiArityOkP("rt_fbip_u8_vec_copy", 5L) != null &&
         xaWordAbiArityOkP("rt_b_u8_vec_fill", 4L) != null &&
-        xaWordAbiArityOkP("rt_fbip_u8_vec_fill", 4L) != null) {
+        xaWordAbiArityOkP("rt_fbip_u8_vec_fill", 4L) != null &&
+        xaWordAbiArityOkP("rt_b_u8_vec_eq_range", 5L) != null) {
         return true
     } else {
         error("x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)")

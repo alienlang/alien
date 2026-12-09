@@ -220,6 +220,8 @@ pub fn xao_pure_op_p(sym_2: Val) -> Val {
         true
     } else if __xar_case_k == sym("u8-vec-fill") {
         true
+    } else if __xar_case_k == sym("u8-vec-eq-range") {
+        true
     } else if __xar_case_k == sym("u8-vec-find") {
         true
     } else if __xar_case_k == sym("u8-vec-sum") {

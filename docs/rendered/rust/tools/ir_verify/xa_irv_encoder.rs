@@ -483,7 +483,9 @@ fn xav_gen_fpx_ops(acc: Vec<Val>) -> Vec<Val> {
             vec![232],
             vec![233],
             vec![234],
-            vec![237]
+            vec![237],
+            vec![243],
+            vec![244]
         ],
         __th_16
     )

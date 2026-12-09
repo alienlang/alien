@@ -244,6 +244,8 @@ def xao_pure_op_p(sym_2):
         return True
     elif al_equal(__xar_case_k, sym("u8-vec-fill")):
         return True
+    elif al_equal(__xar_case_k, sym("u8-vec-eq-range")):
+        return True
     elif al_equal(__xar_case_k, sym("u8-vec-find")):
         return True
     elif al_equal(__xar_case_k, sym("u8-vec-sum")):

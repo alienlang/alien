@@ -1378,6 +1378,12 @@ func xaAirTcSlotInfoLo(name any) any {
 		return []any{65488, nil}
 	} else if alEqual(name, "arena-depth") {
 		return []any{65496, nil}
+	} else if alEqual(name, "arena-epoch") {
+		return []any{70112, nil}
+	} else if alEqual(name, "arena-epoch-gen") {
+		return []any{70120, nil}
+	} else if alEqual(name, "arena-epochs") {
+		return []any{72192, nil}
 	} else if alEqual(name, "arena-stack") {
 		return []any{63424, nil}
 	} else if alEqual(name, "base") {
@@ -1534,6 +1540,8 @@ func xaAirTcSlotQwords(slot any) any {
 		return 6836
 	} else if alEqual(slot, "arena-stack") {
 		return 256
+	} else if alEqual(slot, "arena-epochs") {
+		return 64
 	} else if alEqual(slot, "errbuf") {
 		return 128
 	} else if alEqual(slot, "efw") {

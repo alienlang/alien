@@ -384,36 +384,44 @@ function xavAmirMayWriteSlotP(ins, off) {
                     (op === 55n)
                       ? true
                       : (
-                        (op === 72n)
+                        (op === 243n)
                           ? true
                           : (
-                            (op === 73n)
+                            (op === 244n)
                               ? true
                               : (
-                                (op === 74n)
+                                (op === 72n)
                                   ? true
                                   : (
-                                    (!((xavGprWriteSuperset(ins) & 32n) === 0n))
+                                    (op === 73n)
                                       ? true
-                                      : (() => {
-                                        const [mk, b, d, w] = xavAmirMemInfo(ins);
-                                        return (
-                                          al_bool((mk === 7n)) ||
-                                          (
-                                            (al_bool((mk === 3n)) || (al_bool((mk === 4n)) || al_bool((mk === 5n)))) &&
-                                            (
-                                              al_bool((!(al_equal(b, 5n)))) ||
-                                              (
-                                                al_bool((!al_truthy(fixnump(d)))) ||
-                                                (
-                                                  al_bool((!al_truthy(fixnump(w)))) ||
-                                                  (al_bool((d < al_wrap((off + 8n)))) && al_bool((off < al_wrap((d + w)))))
-                                                )
-                                              )
-                                            )
+                                      : (
+                                        (op === 74n)
+                                          ? true
+                                          : (
+                                            (!((xavGprWriteSuperset(ins) & 32n) === 0n))
+                                              ? true
+                                              : (() => {
+                                                const [mk, b, d, w] = xavAmirMemInfo(ins);
+                                                return (
+                                                  al_bool((mk === 7n)) ||
+                                                  (
+                                                    (al_bool((mk === 3n)) || (al_bool((mk === 4n)) || al_bool((mk === 5n)))) &&
+                                                    (
+                                                      al_bool((!(al_equal(b, 5n)))) ||
+                                                      (
+                                                        al_bool((!al_truthy(fixnump(d)))) ||
+                                                        (
+                                                          al_bool((!al_truthy(fixnump(w)))) ||
+                                                          (al_bool((d < al_wrap((off + 8n)))) && al_bool((off < al_wrap((d + w)))))
+                                                        )
+                                                      )
+                                                    )
+                                                  )
+                                                );
+                                              })()
                                           )
-                                        );
-                                      })()
+                                      )
                                   )
                               )
                           )
@@ -518,6 +526,8 @@ function xavAmirTrapLeafBlkP(imap, idx, end, sawTrap) {
       (op === 53n) ||
       (op === 54n) ||
       (op === 55n) ||
+      (op === 243n) ||
+      (op === 244n) ||
       (op === 148n))) {
       return null;
     } else if (((op === 1n) && (al_equal(xavI2(ins), 4n) || al_equal(xavI2(ins), 5n)))) {
@@ -796,6 +806,8 @@ function xavAmirIsrSlotOkP(imap, i, n, saveIdx, slot, reg, seenReload) {
       (op === 53n) ||
       (op === 54n) ||
       (op === 55n) ||
+      (op === 243n) ||
+      (op === 244n) ||
       (op === 59n) ||
       (op === 60n) ||
       (op === 103n) ||
@@ -892,7 +904,14 @@ function xavAmirTsvInsOkP(imap, i, si, off, r, lmap) {
   const ins = al_at(imap, i);
   const op = head(ins);
   const n = al_len(imap);
-  if (((op === 53n) || (op === 54n) || (op === 55n) || (op === 72n) || (op === 73n) || (op === 74n))) {
+  if (((op === 53n) ||
+    (op === 54n) ||
+    (op === 55n) ||
+    (op === 243n) ||
+    (op === 244n) ||
+    (op === 72n) ||
+    (op === 73n) ||
+    (op === 74n))) {
     return null;
   } else if (al_equal(ins, [1n, 4n, 5n])) {
     return (
@@ -2761,6 +2780,8 @@ function xavEnvXRead(ins, op, s, ext, rm, wm, xw) {
       (op === 71n) ||
       (op === 54n) ||
       (op === 55n) ||
+      (op === 243n) ||
+      (op === 244n) ||
       (!(xw === 0n))))) {
     return [s, xavEnvUnbounded()];
   } else if ((mk >= 1n)) {
@@ -4870,6 +4891,8 @@ function xavAmirIpraScanInsts(insts, idx, blkStart, imap, l2b, mirNhr, jtbls, w0
     if (((op === 53n) ||
       (op === 54n) ||
       (op === 55n) ||
+      (op === 243n) ||
+      (op === 244n) ||
       (op === 59n) ||
       (op === 70n) ||
       (op === 71n) ||

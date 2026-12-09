@@ -1083,6 +1083,8 @@ xav_amir_step_regs(Ins, PrevIns, PrevVk, PrevAux, PrevNfx, St, FnName, Idx, Meta
             (Op =:= 53) orelse
             (Op =:= 54) orelse
             (Op =:= 55) orelse
+            (Op =:= 243) orelse
+            (Op =:= 244) orelse
             (Op =:= 71) orelse
             (Op =:= 79) orelse
             (Op =:= 92) orelse
@@ -3921,7 +3923,13 @@ xav_amir_jtbl_find_mov(Imap, StartIdx, CurIdx, DstReg, Rem) ->
                     end;
                 false -> nil
             end;
-            false -> case ((Op =:= 9) orelse (Op =:= 59) orelse (Op =:= 53) orelse (Op =:= 54) orelse (Op =:= 55)) of
+            false -> case ((Op =:= 9) orelse
+                (Op =:= 59) orelse
+                (Op =:= 53) orelse
+                (Op =:= 54) orelse
+                (Op =:= 55) orelse
+                (Op =:= 243) orelse
+                (Op =:= 244)) of
                 true -> nil;
                 false -> case (not ((xav_gpr_write_superset(Ins) band xav_bit(DstReg)) =:= 0)) of
                     true -> nil;
@@ -5110,8 +5118,8 @@ xav_amir_pre_insts(Insts, Idx, Fname, CodeLbls, Owners, DupErr, Ll) ->
             case (not ((Alen > 0) andalso
                 is_number(al_car(Ins)) andalso
                 (al_car(Ins) >= 0) andalso
-                (al_car(Ins) =< 242))) of
-                true -> {values, (Fname ++ "@" ++ al_str(Idx) ++ ": malformed IR instruction (expected a proper list headed by an opcode 0..242): " ++ al_str(Ins)), CodeLbls, Owners, DupErr, Ll};
+                (al_car(Ins) =< 244))) of
+                true -> {values, (Fname ++ "@" ++ al_str(Idx) ++ ": malformed IR instruction (expected a proper list headed by an opcode 0..244): " ++ al_str(Ins)), CodeLbls, Owners, DupErr, Ll};
                 false -> case ((not (al_car(Ins) =:= 0)) orelse (Alen < 2)) of
                     true -> xav_amir_pre_insts(al_cdr(Insts), al_wrap((Idx + 1)), Fname, CodeLbls, Owners, DupErr, Ll);
                     false -> L = xav_i1(Ins),

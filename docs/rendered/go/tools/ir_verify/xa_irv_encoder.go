@@ -699,6 +699,8 @@ func xavGenFpxOps(acc []any) []any {
 			[]any{233},
 			[]any{234},
 			[]any{237},
+			[]any{243},
+			[]any{244},
 		},
 		__th_16,
 	)

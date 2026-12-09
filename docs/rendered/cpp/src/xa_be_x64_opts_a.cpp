@@ -784,6 +784,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       {
         return (live | int64_t{194});
       }
+      case int64_t{243}:
+      case int64_t{244}:
+      {
+        return (live | int64_t{131});
+      }
       case int64_t{56}:
       case int64_t{77}:
       case int64_t{78}:
@@ -1358,6 +1363,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         case int64_t{55}:
         {
           return xa_be_x64_lv_body_ud(rem, (u | int64_t{194}), k, call_arity_m);
+        }
+        case int64_t{243}:
+        case int64_t{244}:
+        {
+          return xa_be_x64_lv_body_ud(rem, (u | int64_t{131}), k, call_arity_m);
         }
         case int64_t{57}:
         case int64_t{58}:

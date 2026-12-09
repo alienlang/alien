@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 84 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 86 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1589,7 +1589,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Partition masked IR into basic blocks for callee-saved interference liveness (excluding `cs-mask` from `ret` exits).
-[[nodiscard]] AlVal xa_be_a64_rcs_split_blks(auto xs, auto bid, auto cur_rev, auto cur_nonlbl, auto seen_clr, auto buse, auto bdef, auto cs_mask, auto call_use_m, auto lbl_m, auto acc) {
+/// When `raw-mv-p` is true, `(ret)` keeps `x1..x7` live even after `(str-x 31 28 224)`.
+[[nodiscard]] AlVal xa_be_a64_rcs_split_blks_ex(auto xs, auto bid, auto cur_rev, auto cur_nonlbl, auto seen_clr, auto buse, auto bdef, auto cs_mask, auto call_use_m, auto raw_mv_p, auto lbl_m, auto acc) {
   if (al_is_null(xs)) {
     const auto acc1 = al_if(al_is_null(cur_rev), [&]() { return acc; }, [&]() { return al_cons(al_list(bid, cur_rev, buse, bdef, nullptr, int64_t{536870911}, nullptr), acc); });
     return al_cons(acc1, lbl_m);
@@ -1602,7 +1603,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       const auto l = al_nth(int64_t{1}, ins);
       if (al_truthy(cur_nonlbl)) {
         const auto nbid = al_fx_add(bid, int64_t{1});
-        return xa_be_a64_rcs_split_blks(
+        return xa_be_a64_rcs_split_blks_ex(
           r1,
           nbid,
           al_list(ins),
@@ -1612,11 +1613,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
           int64_t{0},
           cs_mask,
           call_use_m,
+          raw_mv_p,
           al_put(lbl_m, l, nbid),
           al_cons(al_list(bid, cur_rev, buse, bdef, nullptr, int64_t{0}, true), acc)
         );
       } else {
-        return xa_be_a64_rcs_split_blks(
+        return xa_be_a64_rcs_split_blks_ex(
           r1,
           bid,
           al_cons(ins, cur_rev),
@@ -1626,12 +1628,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
           bdef,
           cs_mask,
           call_use_m,
+          raw_mv_p,
           al_put(lbl_m, l, bid),
           acc
         );
       }
     } else if (al_equal(xar_case_k, al_sym("b")) || al_equal(xar_case_k, al_sym("b-far"))) {
-      return xa_be_a64_rcs_split_blks(
+      return xa_be_a64_rcs_split_blks_ex(
         r1,
         al_fx_add(bid, int64_t{1}),
         nullptr,
@@ -1641,6 +1644,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         int64_t{0},
         cs_mask,
         call_use_m,
+        raw_mv_p,
         lbl_m,
         al_cons(al_list(
           bid,
@@ -1665,7 +1669,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           return al_nth(int64_t{2}, ins);
         }
       }();
-      return xa_be_a64_rcs_split_blks(
+      return xa_be_a64_rcs_split_blks_ex(
         r1,
         al_fx_add(bid, int64_t{1}),
         nullptr,
@@ -1675,12 +1679,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
         int64_t{0},
         cs_mask,
         call_use_m,
+        raw_mv_p,
         lbl_m,
         al_cons(al_list(bid, al_cons(ins, cur_rev), buse1, bdef, al_list(tgt), int64_t{0}, true), acc)
       );
     } else if (al_equal(xar_case_k, al_sym("ret"))) {
-      const auto ex = ((al_truthy(seen_clr) ? int64_t{536346625} : int64_t{536346879}) & (int64_t{536870911} ^ cs_mask));
-      return xa_be_a64_rcs_split_blks(
+      const auto ex = (((al_truthy(seen_clr) && (!al_truthy(raw_mv_p))) ? int64_t{536346625} : int64_t{536346879}) & (int64_t{536870911} ^ cs_mask));
+      return xa_be_a64_rcs_split_blks_ex(
         r1,
         al_fx_add(bid, int64_t{1}),
         nullptr,
@@ -1690,11 +1695,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
         int64_t{0},
         cs_mask,
         call_use_m,
+        raw_mv_p,
         lbl_m,
         al_cons(al_list(bid, al_cons(ins, cur_rev), buse, bdef, nullptr, ex, nullptr), acc)
       );
     } else if (al_equal(xar_case_k, al_sym("brk"))) {
-      return xa_be_a64_rcs_split_blks(
+      return xa_be_a64_rcs_split_blks_ex(
         r1,
         al_fx_add(bid, int64_t{1}),
         nullptr,
@@ -1704,13 +1710,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
         int64_t{0},
         cs_mask,
         call_use_m,
+        raw_mv_p,
         lbl_m,
         al_cons(al_list(bid, al_cons(ins, cur_rev), buse, bdef, nullptr, int64_t{0}, nullptr), acc)
       );
     } else if (al_equal(xar_case_k, al_sym("br"))) {
       const auto u = xa_be_a64_peep_gbit(al_nth(int64_t{1}, ins));
       const auto buse1 = (buse | (u & (int64_t{536870911} ^ bdef)));
-      return xa_be_a64_rcs_split_blks(
+      return xa_be_a64_rcs_split_blks_ex(
         r1,
         al_fx_add(bid, int64_t{1}),
         nullptr,
@@ -1720,6 +1727,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         int64_t{0},
         cs_mask,
         call_use_m,
+        raw_mv_p,
         lbl_m,
         al_cons(al_list(bid, al_cons(ins, cur_rev), buse1, bdef, nullptr, int64_t{536870911}, nullptr), acc)
       );
@@ -1740,7 +1748,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           return seen_clr;
         }
       }();
-      return xa_be_a64_rcs_split_blks(
+      return xa_be_a64_rcs_split_blks_ex(
         r1,
         bid,
         al_cons(ins, cur_rev),
@@ -1750,11 +1758,30 @@ template <typename C> inline auto al_reverse(const C& xs) {
         bdef1,
         cs_mask,
         call_use_m,
+        raw_mv_p,
         lbl_m,
         acc
       );
     }
   }
+}
+
+/// Legacy wrapper for `xa-be-a64-rcs-split-blks-ex` (`raw-mv-p = nil`).
+[[nodiscard]] AlVal xa_be_a64_rcs_split_blks(auto xs, auto bid, auto cur_rev, auto cur_nonlbl, auto seen_clr, auto buse, auto bdef, auto cs_mask, auto call_use_m, auto lbl_m, auto acc) {
+  return xa_be_a64_rcs_split_blks_ex(
+    xs,
+    bid,
+    cur_rev,
+    cur_nonlbl,
+    seen_clr,
+    buse,
+    bdef,
+    cs_mask,
+    call_use_m,
+    nullptr,
+    lbl_m,
+    acc
+  );
 }
 
 /// Compute block `live-out` for callee-saved interference (masking out `cs-mask` on external tailcall exits).
@@ -2343,7 +2370,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Post-liveness AArch64 callee-saved GPR remapper (`x19..x25` in uncounted frames, `x23..x25` raw saves in counted frames):
 /// remaps non-interfering callee-saved GPRs into free caller-saved `x9..x15`/`x8..x0`, drops their saves/restores,
 /// and recovers a 100% frameless leaf when all callee saves, calls, and frame accesses are eliminated.
-[[nodiscard]] AlVal xa_be_a64_remap_callee_saved(auto ir, auto fr, auto clo_self_vids, auto has_fp_get_p, auto call_use_m) {
+/// When `raw-mv-p` is true, keeps `x1..x7` interfering with `(ret)` even after `(str-x 31 28 224)`.
+[[nodiscard]] AlVal xa_be_a64_remap_callee_saved_ex(auto ir, auto fr, auto clo_self_vids, auto has_fp_get_p, auto call_use_m, auto raw_mv_p) {
   if (al_is_null(ir) ||
     al_truthy(xa_be_a64_fr_frameless_p(fr)) ||
     (!al_is_null(xa_be_a64_fr_prof_fid(fr))) ||
@@ -2370,7 +2398,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         } else {
           const auto has_call = al_tail(chk);
           const auto ir_m = xa_be_a64_rcs_mask_sr(ir, cs_off_m, nullptr);
-          const auto sp = xa_be_a64_rcs_split_blks(
+          const auto sp = xa_be_a64_rcs_split_blks_ex(
             ir_m,
             int64_t{0},
             nullptr,
@@ -2380,6 +2408,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
             int64_t{0},
             cs_mask,
             call_use_m,
+            raw_mv_p,
             AlMap{},
             nullptr
           );
@@ -2425,6 +2454,18 @@ template <typename C> inline auto al_reverse(const C& xs) {
       }
     }
   }
+}
+
+/// Legacy wrapper for `xa-be-a64-remap-callee-saved-ex` (`raw-mv-p = nil`).
+[[nodiscard]] AlVal xa_be_a64_remap_callee_saved(auto ir, auto fr, auto clo_self_vids, auto has_fp_get_p, auto call_use_m) {
+  return xa_be_a64_remap_callee_saved_ex(
+    ir,
+    fr,
+    clo_self_vids,
+    has_fp_get_p,
+    call_use_m,
+    nullptr
+  );
 }
 
 /// Recognize a v31 pair store used only immediately after the canonical prologue's nil broadcast.

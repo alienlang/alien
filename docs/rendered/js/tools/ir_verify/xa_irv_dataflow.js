@@ -1639,6 +1639,11 @@ function xavInstRwMasks(ins) {
     {
       return [194n, 194n, 0n, 0n];
     }
+    case 243n:
+    case 244n:
+    {
+      return [131n, 130n, 0n, 0n];
+    }
     case 56n:
     case 69n:
     case 189n:

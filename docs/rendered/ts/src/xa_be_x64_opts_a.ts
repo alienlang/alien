@@ -353,6 +353,11 @@ export function xaBeX64LvStep(ins: unknown, live: unknown, lblToBid: unknown, li
     {
       return (live | 194n);
     }
+    case 243n:
+    case 244n:
+    {
+      return (live | 131n);
+    }
     case 56n:
     case 77n:
     case 78n:
@@ -831,6 +836,11 @@ export function xaBeX64LvBodyUd(revBody: unknown, u: unknown, k: unknown, callAr
       case 55n:
       {
         return xaBeX64LvBodyUd(rem, (u | 194n), k, callArityM);
+      }
+      case 243n:
+      case 244n:
+      {
+        return xaBeX64LvBodyUd(rem, (u | 131n), k, callArityM);
       }
       case 57n:
       case 58n:

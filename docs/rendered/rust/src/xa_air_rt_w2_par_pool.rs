@@ -74,8 +74,9 @@ fn xa_air_rt_w2p_pool_part_01() -> Val {
                         vec![sym("tc"), sym("i64"), vec![sym("tc-load"), sym("base")]],
                         vec![sym("cd"), sym("i64"), vec![sym("if"), vec![sym("u>"), sym("d"), 64], 64, sym("d")]],
                         vec![sym("nb"), sym("i64"), vec![sym("shl"), sym("cd"), 5]],
-                        vec![sym("sbuf"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 2048]]],
+                        vec![sym("sbuf"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 2560]]],
                         vec![sym("abase"), sym("i64"), vec![sym("tc-load"), sym("arena-base")]],
+                        vec![sym("aep"), sym("i64"), vec![sym("tc-load"), sym("arena-epoch")]],
                         vec![
                             sym("ep0"),
                             sym("i64"),
@@ -88,8 +89,19 @@ fn xa_air_rt_w2p_pool_part_01() -> Val {
                         vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 63424]],
                         sym("nb")
                     ],
+                    vec![
+                        sym("if"),
+                        vec![sym(">"), sym("cd"), 1],
+                        vec![
+                            sym("memcpy"),
+                            vec![sym("i64->ptr"), vec![sym("+"), sym("sbuf"), 2048]],
+                            vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 72192]],
+                            vec![sym("shl"), sym("cd"), 3]
+                        ]
+                    ],
                     vec![sym("tc-store"), sym("arena-depth"), 0],
                     vec![sym("tc-store"), sym("arena-base"), 0],
+                    vec![sym("tc-store"), sym("arena-epoch"), 0],
                     vec![
                         sym("let"),
                         vec![
@@ -110,7 +122,18 @@ fn xa_air_rt_w2p_pool_part_01() -> Val {
                             vec![sym("i64->ptr"), sym("sbuf")],
                             sym("nb")
                         ],
+                        vec![
+                            sym("if"),
+                            vec![sym(">"), sym("cd"), 1],
+                            vec![
+                                sym("memcpy"),
+                                vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 72192]],
+                                vec![sym("i64->ptr"), vec![sym("+"), sym("sbuf"), 2048]],
+                                vec![sym("shl"), sym("cd"), 3]
+                            ]
+                        ],
                         vec![sym("tc-store"), sym("arena-depth"), sym("cd")],
+                        vec![sym("tc-store"), sym("arena-epoch"), sym("aep")],
                         vec![
                             sym("if"),
                             vec![
@@ -2175,6 +2198,7 @@ fn xa_air_rt_w2p_pool_part_08() -> Val {
                         vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69792]], 0]
                     ],
                     vec![sym("store"), sym("i64"), sym("sb"), 2376, sym("is_nest")],
+                    vec![sym("store"), sym("i64"), sym("sb"), 2384, vec![sym("tc-load"), sym("arena-epoch")]],
                     vec![
                         sym("let"),
                         vec![vec![sym("ad"), sym("i64"), vec![sym("tc-load"), sym("arena-depth")]]],
@@ -2189,6 +2213,16 @@ fn xa_air_rt_w2p_pool_part_08() -> Val {
                                     vec![sym("i64->ptr"), vec![sym("+"), sym("save_buf"), 256]],
                                     vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 63424]],
                                     vec![sym("shl"), sym("cad"), 5]
+                                ],
+                                vec![
+                                    sym("if"),
+                                    vec![sym(">"), sym("cad"), 1],
+                                    vec![
+                                        sym("memcpy"),
+                                        vec![sym("i64->ptr"), vec![sym("+"), sym("save_buf"), 2392]],
+                                        vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 72192]],
+                                        vec![sym("shl"), sym("cad"), 3]
+                                    ]
                                 ]
                             ]
                         ]
@@ -2212,6 +2246,7 @@ fn xa_air_rt_w2p_pool_part_08() -> Val {
                         vec![sym("tc-store"), sym("semi-size"), vec![sym("load"), sym("i64"), sym("scp"), 64]],
                         vec![sym("tc-store"), sym("arena-base"), 0],
                         vec![sym("tc-store"), sym("arena-depth"), 0],
+                        vec![sym("tc-store"), sym("arena-epoch"), 0],
                         vec![sym("tc-store"), sym("non-main"), 2],
                         vec![sym("tc-store"), sym("sandbox"), 0],
                         vec![
@@ -2337,6 +2372,7 @@ fn xa_air_rt_w2p_pool_part_09() -> Val {
                 vec![sym("tc-store"), sym("remset-count"), vec![sym("load"), sym("i64"), sym("sb"), 96]],
                 vec![sym("tc-store"), sym("remset-cap"), vec![sym("load"), sym("i64"), sym("sb"), 104]],
                 vec![sym("tc-store"), sym("arena-base"), vec![sym("load"), sym("i64"), sym("sb"), 112]],
+                vec![sym("tc-store"), sym("arena-epoch"), vec![sym("load"), sym("i64"), sym("sb"), 2384]],
                 vec![
                     sym("let"),
                     vec![vec![sym("ad"), sym("i64"), vec![sym("load"), sym("i64"), sym("sb"), 120]]],
@@ -2352,6 +2388,16 @@ fn xa_air_rt_w2p_pool_part_09() -> Val {
                                 vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 63424]],
                                 vec![sym("i64->ptr"), vec![sym("+"), sym("save_buf"), 256]],
                                 vec![sym("shl"), sym("cad"), 5]
+                            ],
+                            vec![
+                                sym("if"),
+                                vec![sym(">"), sym("cad"), 1],
+                                vec![
+                                    sym("memcpy"),
+                                    vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 72192]],
+                                    vec![sym("i64->ptr"), vec![sym("+"), sym("save_buf"), 2392]],
+                                    vec![sym("shl"), sym("cad"), 3]
+                                ]
                             ]
                         ]
                     ]
@@ -4921,7 +4967,7 @@ fn xa_air_rt_w2p_pool_part_15() -> Val {
             vec![
                 sym("let"),
                 vec![
-                    vec![sym("save_buf"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 2560]]],
+                    vec![sym("save_buf"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 3088]]],
                     vec![sym("jn"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 8]]
                 ],
                 vec![sym("call-void"), "rt_w2p_pool_enter_steal", sym("save_buf"), 0],
@@ -7182,7 +7228,7 @@ fn xa_air_rt_w2p_par_run_piece_2() -> Val {
                                     vec![sym("j1p"), sym("ptr"), vec![sym("i64->ptr"), sym("j1")]],
                                     vec![sym("in_a"), sym("i64"), vec![sym("+"), sym("j1"), 64]],
                                     vec![sym("out_a"), sym("i64"), vec![sym("+"), sym("j1"), 192]],
-                                    vec![sym("save_buf"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 2560]]],
+                                    vec![sym("save_buf"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 3088]]],
                                     vec![sym("local_out"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 128]]],
                                     vec![sym("k"), sym("i64"), 0]
                                 ],
@@ -8774,10 +8820,27 @@ fn xa_air_rt_w2p_pool_part_20() -> Val {
                             vec![sym("+"), vec![sym("tc-load"), sym("gc-minor-cnt")], vec![sym("tc-load"), sym("gc-major-cnt")]]
                         ],
                         vec![
+                            sym("store"),
+                            sym("i64"),
+                            vec![sym("i64->ptr"), sym("sbuf")],
+                            32,
+                            vec![sym("tc-load"), sym("arena-epoch")]
+                        ],
+                        vec![
                             sym("memcpy"),
-                            vec![sym("i64->ptr"), vec![sym("+"), sym("sbuf"), 32]],
+                            vec![sym("i64->ptr"), vec![sym("+"), sym("sbuf"), 40]],
                             vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 63424]],
                             vec![sym("shl"), sym("cd"), 5]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym(">"), sym("cd"), 1],
+                            vec![
+                                sym("memcpy"),
+                                vec![sym("i64->ptr"), vec![sym("+"), sym("sbuf"), 2088]],
+                                vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 72192]],
+                                vec![sym("shl"), sym("cd"), 3]
+                            ]
                         ],
                         vec![
                             sym("store"),
@@ -8788,6 +8851,7 @@ fn xa_air_rt_w2p_pool_part_20() -> Val {
                         ],
                         vec![sym("tc-store"), sym("arena-depth"), 0],
                         vec![sym("tc-store"), sym("arena-base"), 0],
+                        vec![sym("tc-store"), sym("arena-epoch"), 0],
                         vec![sym("ret")]
                     ]
                 ],
@@ -8816,7 +8880,8 @@ fn xa_air_rt_w2p_pool_part_20() -> Val {
                                 sym("i64"),
                                 vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sbuf")], 16]
                             ],
-                            vec![sym("ep0"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sbuf")], 24]]
+                            vec![sym("ep0"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sbuf")], 24]],
+                            vec![sym("aep"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sbuf")], 32]]
                         ],
                         vec![
                             sym("store"),
@@ -8828,10 +8893,21 @@ fn xa_air_rt_w2p_pool_part_20() -> Val {
                         vec![
                             sym("memcpy"),
                             vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 63424]],
-                            vec![sym("i64->ptr"), vec![sym("+"), sym("sbuf"), 32]],
+                            vec![sym("i64->ptr"), vec![sym("+"), sym("sbuf"), 40]],
                             vec![sym("shl"), sym("cd"), 5]
                         ],
+                        vec![
+                            sym("if"),
+                            vec![sym(">"), sym("cd"), 1],
+                            vec![
+                                sym("memcpy"),
+                                vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 72192]],
+                                vec![sym("i64->ptr"), vec![sym("+"), sym("sbuf"), 2088]],
+                                vec![sym("shl"), sym("cd"), 3]
+                            ]
+                        ],
                         vec![sym("tc-store"), sym("arena-depth"), sym("cd")],
+                        vec![sym("tc-store"), sym("arena-epoch"), sym("aep")],
                         vec![
                             sym("if"),
                             vec![sym("=="), sym("cd"), 0],
@@ -8941,7 +9017,7 @@ fn xa_air_rt_w2p_pool_part_20() -> Val {
                     sym("wasm32"),
                     vec![
                         sym("let"),
-                        vec![vec![sym("sbuf"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 2080]]]],
+                        vec![vec![sym("sbuf"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 2600]]]],
                         vec![sym("call-void"), "rt_w2p_wasm_arena_save", sym("sbuf")],
                         vec![
                             sym("let"),
@@ -8966,7 +9042,7 @@ fn xa_air_rt_w2p_pool_part_20() -> Val {
                     sym("wasm32"),
                     vec![
                         sym("let"),
-                        vec![vec![sym("sbuf"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 2080]]]],
+                        vec![vec![sym("sbuf"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 2600]]]],
                         vec![sym("call-void"), "rt_w2p_wasm_arena_save", sym("sbuf")],
                         vec![
                             sym("let"),
@@ -8991,7 +9067,7 @@ fn xa_air_rt_w2p_pool_part_20() -> Val {
                     sym("wasm32"),
                     vec![
                         sym("let"),
-                        vec![vec![sym("sbuf"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 2080]]]],
+                        vec![vec![sym("sbuf"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 2600]]]],
                         vec![sym("call-void"), "rt_w2p_wasm_arena_save", sym("sbuf")],
                         vec![
                             sym("let"),

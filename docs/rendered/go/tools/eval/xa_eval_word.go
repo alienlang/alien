@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 11 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 13 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -22,6 +22,34 @@ func alEq(a, b any) (eq bool) {
 	}()
 	return a == b
 }
+func alAt(v any, i int64) any {
+	switch x := v.(type) {
+	case string:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []any:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	default:
+		return nil
+	}
+}
+func alVecRef(v any, i int64) any { return alAt(v, i) }
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -274,6 +302,40 @@ func xaeBU8VecFill(args any, genv any) any {
 	}
 }
 
+// Recursive byte-range comparison helper for xae-b-u8-vec-eq-range.
+func xaeU8EqRangeLoop(a any, aoff any, b any, boff any, i any, cnt any) any {
+	if (i >= cnt) {
+		return true
+	} else if (!(alVecRef(a, (aoff + i)) == alVecRef(b, (boff + i)))) {
+		return nil
+	} else {
+		return xaeU8EqRangeLoop(a, aoff, b, boff, (i + 1), cnt)
+	}
+}
+
+// Checked byte-range equality between two u8-vecs validating receivers and bounds.
+func xaeBU8VecEqRange(args any, genv any) any {
+	xaeArityExact(args, 5, "u8-vec-eq-range")
+	a := xaeExpectU8vec(alHead(args), "u8-vec-eq-range")
+	b := xaeExpectU8vec(nth(2, args), "u8-vec-eq-range")
+	aoff := xaeExpectCidx(nth(1, args), "u8-vec-eq-range")
+	boff := xaeExpectCidx(nth(3, args), "u8-vec-eq-range")
+	cnt := xaeExpectCidx(nth(4, args), "u8-vec-eq-range")
+	al := alLen(a)
+	bl := alLen(b)
+	if ((aoff < 0) ||
+		(boff < 0) ||
+		(cnt < 0) ||
+		(aoff > al) ||
+		(boff > bl) ||
+		(cnt > (al - aoff)) ||
+		(cnt > (bl - boff))) {
+		return xaeRaise("Index out of bounds")
+	} else {
+		return xaeU8EqRangeLoop(a, aoff, b, boff, 0, cnt)
+	}
+}
+
 // Registers the word builtins in the global binding map built by xae-make-env-ex.
 func xaeWordRegBuiltins(m XaeSymMap) XaeSymMap {
 	return xaeRegBuiltins(
@@ -317,6 +379,7 @@ func xaeWordRegBuiltins(m XaeSymMap) XaeSymMap {
 			alSym("u8-vec-set-u56"),
 			alSym("u8-vec-copy"),
 			alSym("u8-vec-fill"),
+			alSym("u8-vec-eq-range"),
 		},
 	)
 }
@@ -401,6 +464,8 @@ func xaeDispatchWord(bname any, argVals any, genv any) any {
 		return xaeBU8VecCopy(argVals, genv)
 	case alSym("u8-vec-fill"):
 		return xaeBU8VecFill(argVals, genv)
+	case alSym("u8-vec-eq-range"):
+		return xaeBU8VecEqRange(argVals, genv)
 	default:
 		return xaeRaise(alCat("Unknown builtin: ", alStr(bname)))
 	}

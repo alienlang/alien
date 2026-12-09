@@ -117,10 +117,13 @@ xa_o2_noalloc_builtin_p(Hn, Args, Hasraw) ->
         true -> xa_o2_noalloc_builtin1_p(Hn);
         false -> case (Argc =:= 2) of
             true -> xa_o2_noalloc_builtin2_p(Hn, Args, Hasraw);
-            false -> case (Argc =:= 3) of
-                true ->
-                    xa_str_in(Hn, "bytes-find-byte", "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p");
-                false -> nil
+            false -> case ((Argc =:= 5) andalso (Hn =:= "u8-vec-eq-range")) of
+                true -> true;
+                false -> case (Argc =:= 3) of
+                    true ->
+                        xa_str_in(Hn, "bytes-find-byte", "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p");
+                    false -> nil
+                end
             end
         end
     end.

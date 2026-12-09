@@ -953,6 +953,8 @@ function xavAmirStepRegs(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx
         (op === 53n) ||
         (op === 54n) ||
         (op === 55n) ||
+        (op === 243n) ||
+        (op === 244n) ||
         (op === 71n) ||
         (op === 79n) ||
         (op === 92n) ||
@@ -2934,7 +2936,13 @@ function xavAmirJtblFindMov(imap, startIdx, curIdx, dstReg, rem) {
       } else {
         return null;
       }
-    } else if (((op === 9n) || (op === 59n) || (op === 53n) || (op === 54n) || (op === 55n))) {
+    } else if (((op === 9n) ||
+      (op === 59n) ||
+      (op === 53n) ||
+      (op === 54n) ||
+      (op === 55n) ||
+      (op === 243n) ||
+      (op === 244n))) {
       return null;
     } else if ((!((xavGprWriteSuperset(ins) & xavBit(dstReg)) === 0n))) {
       return null;
@@ -3897,8 +3905,8 @@ function xavAmirPreInsts(insts, idx, fname, codeLbls, owners, dupErr, ll) {
   } else {
     const ins = head(insts);
     const alen = (pairp(ins) ? xavListLen(ins) : -1n);
-    if ((!((alen > 0n) && numberp(head(ins)) && (head(ins) >= 0n) && (head(ins) <= 242n)))) {
-      return [(fname + "@" + al_str(idx) + ": malformed IR instruction (expected a proper list headed by an opcode 0..242): " + al_str(ins)), codeLbls, owners, dupErr, ll];
+    if ((!((alen > 0n) && numberp(head(ins)) && (head(ins) >= 0n) && (head(ins) <= 244n)))) {
+      return [(fname + "@" + al_str(idx) + ": malformed IR instruction (expected a proper list headed by an opcode 0..244): " + al_str(ins)), codeLbls, owners, dupErr, ll];
     } else if (((!(al_eq(head(ins), 0n))) || (alen < 2n))) {
       return xavAmirPreInsts(tail(insts), al_wrap((idx + 1n)), fname, codeLbls, owners, dupErr, ll);
     } else {

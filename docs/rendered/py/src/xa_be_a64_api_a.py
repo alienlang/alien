@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 84 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 86 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -658,7 +658,8 @@ def xa_be_a64_rcs_mask_sr(xs, off_m, acc):
             return xa_be_a64_rcs_mask_sr(tail(xs), off_m, cons(ins, acc))
 
 # Partition masked IR into basic blocks for callee-saved interference liveness (excluding `cs-mask` from `ret` exits).
-def xa_be_a64_rcs_split_blks(xs, bid, cur_rev, cur_nonlbl, seen_clr, buse, bdef, cs_mask, call_use_m, lbl_m, acc):
+# When `raw-mv-p` is true, `(ret)` keeps `x1..x7` live even after `(str-x 31 28 224)`.
+def xa_be_a64_rcs_split_blks_ex(xs, bid, cur_rev, cur_nonlbl, seen_clr, buse, bdef, cs_mask, call_use_m, raw_mv_p, lbl_m, acc):
     if (xs is None):
         acc1 = (acc if (cur_rev is None) else cons([bid, cur_rev, buse, bdef, None, 536870911, None], acc))
         return cons(acc1, lbl_m)
@@ -671,11 +672,11 @@ def xa_be_a64_rcs_split_blks(xs, bid, cur_rev, cur_nonlbl, seen_clr, buse, bdef,
             l = nth(1, ins)
             if al_truthy(cur_nonlbl):
                 nbid = al_wrap((bid + 1))
-                return xa_be_a64_rcs_split_blks(r1, nbid, [ins], None, None, 0, 0, cs_mask, call_use_m, map_put(lbl_m, l, nbid), cons([bid, cur_rev, buse, bdef, None, 0, True], acc))
+                return xa_be_a64_rcs_split_blks_ex(r1, nbid, [ins], None, None, 0, 0, cs_mask, call_use_m, raw_mv_p, map_put(lbl_m, l, nbid), cons([bid, cur_rev, buse, bdef, None, 0, True], acc))
             else:
-                return xa_be_a64_rcs_split_blks(r1, bid, cons(ins, cur_rev), None, seen_clr, buse, bdef, cs_mask, call_use_m, map_put(lbl_m, l, bid), acc)
+                return xa_be_a64_rcs_split_blks_ex(r1, bid, cons(ins, cur_rev), None, seen_clr, buse, bdef, cs_mask, call_use_m, raw_mv_p, map_put(lbl_m, l, bid), acc)
         elif al_equal(__xar_case_k, sym("b")) or al_equal(__xar_case_k, sym("b-far")):
-            return xa_be_a64_rcs_split_blks(r1, al_wrap((bid + 1)), None, None, None, 0, 0, cs_mask, call_use_m, lbl_m, cons([bid, cons(ins, cur_rev), buse, bdef, [nth(1, ins)], 0, None], acc))
+            return xa_be_a64_rcs_split_blks_ex(r1, al_wrap((bid + 1)), None, None, None, 0, 0, cs_mask, call_use_m, raw_mv_p, lbl_m, cons([bid, cons(ins, cur_rev), buse, bdef, [nth(1, ins)], 0, None], acc))
         elif al_equal(__xar_case_k, sym("bcond")) or al_equal(__xar_case_k, sym("bcond-far")) or al_equal(__xar_case_k, sym("cbz")) or al_equal(__xar_case_k, sym("cbz-far")) or al_equal(__xar_case_k, sym("cbnz")) or al_equal(__xar_case_k, sym("cbnz-far")) or al_equal(__xar_case_k, sym("tbz")) or al_equal(__xar_case_k, sym("tbz-far")) or al_equal(__xar_case_k, sym("tbnz")) or al_equal(__xar_case_k, sym("tbnz-far")):
             ud = xa_be_a64_peep_live_ud(ins, 469766143, 469762049, call_use_m)
             buse1 = (buse | ((ud & 536870911) & (536870911 ^ bdef)))
@@ -687,16 +688,16 @@ def xa_be_a64_rcs_split_blks(xs, bid, cur_rev, cur_nonlbl, seen_clr, buse, bdef,
                     al_eq(op, sym("tbnz-far")))
                 else nth(2, ins)
             )
-            return xa_be_a64_rcs_split_blks(r1, al_wrap((bid + 1)), None, None, None, 0, 0, cs_mask, call_use_m, lbl_m, cons([bid, cons(ins, cur_rev), buse1, bdef, [tgt], 0, True], acc))
+            return xa_be_a64_rcs_split_blks_ex(r1, al_wrap((bid + 1)), None, None, None, 0, 0, cs_mask, call_use_m, raw_mv_p, lbl_m, cons([bid, cons(ins, cur_rev), buse1, bdef, [tgt], 0, True], acc))
         elif al_equal(__xar_case_k, sym("ret")):
-            ex = ((536346625 if al_truthy(seen_clr) else 536346879) & (536870911 ^ cs_mask))
-            return xa_be_a64_rcs_split_blks(r1, al_wrap((bid + 1)), None, None, None, 0, 0, cs_mask, call_use_m, lbl_m, cons([bid, cons(ins, cur_rev), buse, bdef, None, ex, None], acc))
+            ex = ((536346625 if (al_truthy(seen_clr) and (not al_truthy(raw_mv_p))) else 536346879) & (536870911 ^ cs_mask))
+            return xa_be_a64_rcs_split_blks_ex(r1, al_wrap((bid + 1)), None, None, None, 0, 0, cs_mask, call_use_m, raw_mv_p, lbl_m, cons([bid, cons(ins, cur_rev), buse, bdef, None, ex, None], acc))
         elif al_equal(__xar_case_k, sym("brk")):
-            return xa_be_a64_rcs_split_blks(r1, al_wrap((bid + 1)), None, None, None, 0, 0, cs_mask, call_use_m, lbl_m, cons([bid, cons(ins, cur_rev), buse, bdef, None, 0, None], acc))
+            return xa_be_a64_rcs_split_blks_ex(r1, al_wrap((bid + 1)), None, None, None, 0, 0, cs_mask, call_use_m, raw_mv_p, lbl_m, cons([bid, cons(ins, cur_rev), buse, bdef, None, 0, None], acc))
         elif al_equal(__xar_case_k, sym("br")):
             u = xa_be_a64_peep_gbit(nth(1, ins))
             buse1 = (buse | (u & (536870911 ^ bdef)))
-            return xa_be_a64_rcs_split_blks(r1, al_wrap((bid + 1)), None, None, None, 0, 0, cs_mask, call_use_m, lbl_m, cons([bid, cons(ins, cur_rev), buse1, bdef, None, 536870911, None], acc))
+            return xa_be_a64_rcs_split_blks_ex(r1, al_wrap((bid + 1)), None, None, None, 0, 0, cs_mask, call_use_m, raw_mv_p, lbl_m, cons([bid, cons(ins, cur_rev), buse1, bdef, None, 536870911, None], acc))
         else:
             ud = xa_be_a64_peep_live_ud(ins, 469766143, 469762049, call_use_m)
             u = (ud & 536870911)
@@ -704,7 +705,11 @@ def xa_be_a64_rcs_split_blks(xs, bid, cur_rev, cur_nonlbl, seen_clr, buse, bdef,
             buse1 = (buse | (u & (536870911 ^ bdef)))
             bdef1 = (bdef | d)
             sc1 = (al_equal(nth(1, ins), 31) if (al_eq(op, sym("str-x")) and al_equal(nth(2, ins), 28) and al_equal(nth(3, ins), 224)) else (None if (al_eq(op, sym("bl")) or al_eq(op, sym("blr"))) else seen_clr))
-            return xa_be_a64_rcs_split_blks(r1, bid, cons(ins, cur_rev), True, sc1, buse1, bdef1, cs_mask, call_use_m, lbl_m, acc)
+            return xa_be_a64_rcs_split_blks_ex(r1, bid, cons(ins, cur_rev), True, sc1, buse1, bdef1, cs_mask, call_use_m, raw_mv_p, lbl_m, acc)
+
+# Legacy wrapper for `xa-be-a64-rcs-split-blks-ex` (`raw-mv-p = nil`).
+def xa_be_a64_rcs_split_blks(xs, bid, cur_rev, cur_nonlbl, seen_clr, buse, bdef, cs_mask, call_use_m, lbl_m, acc):
+    return xa_be_a64_rcs_split_blks_ex(xs, bid, cur_rev, cur_nonlbl, seen_clr, buse, bdef, cs_mask, call_use_m, None, lbl_m, acc)
 
 # Compute block `live-out` for callee-saved interference (masking out `cs-mask` on external tailcall exits).
 def xa_be_a64_rcs_blk_live_out(succ_lbls, exit_live, ft_p, next_bid, lbl_m, lin_m, cs_mask, call_use_m):
@@ -1131,7 +1136,8 @@ def xa_be_a64_rcs_strip_frame(xs, seen_pro, acc):
 # Post-liveness AArch64 callee-saved GPR remapper (`x19..x25` in uncounted frames, `x23..x25` raw saves in counted frames):
 # remaps non-interfering callee-saved GPRs into free caller-saved `x9..x15`/`x8..x0`, drops their saves/restores,
 # and recovers a 100% frameless leaf when all callee saves, calls, and frame accesses are eliminated.
-def xa_be_a64_remap_callee_saved(ir, fr, clo_self_vids, has_fp_get_p, call_use_m):
+# When `raw-mv-p` is true, keeps `x1..x7` interfering with `(ret)` even after `(str-x 31 28 224)`.
+def xa_be_a64_remap_callee_saved_ex(ir, fr, clo_self_vids, has_fp_get_p, call_use_m, raw_mv_p):
     if ((ir is None) or
         al_truthy(xa_be_a64_fr_frameless_p(fr)) or
         (not (xa_be_a64_fr_prof_fid(fr) is None)) or
@@ -1162,7 +1168,7 @@ def xa_be_a64_remap_callee_saved(ir, fr, clo_self_vids, has_fp_get_p, call_use_m
                 else:
                     has_call = tail(chk)
                     ir_m = xa_be_a64_rcs_mask_sr(ir, cs_off_m, None)
-                    sp = xa_be_a64_rcs_split_blks(ir_m, 0, None, None, None, 0, 0, cs_mask, call_use_m, {}, None)
+                    sp = xa_be_a64_rcs_split_blks_ex(ir_m, 0, None, None, None, 0, 0, cs_mask, call_use_m, raw_mv_p, {}, None)
                     rev_blks = head(sp)
                     lbl_m = tail(sp)
                     if (rev_blks is None):
@@ -1191,6 +1197,10 @@ def xa_be_a64_remap_callee_saved(ir, fr, clo_self_vids, has_fp_get_p, call_use_m
                                     return xa_be_a64_rcs_strip_frame(ir_rw, None, None)
                                 else:
                                     return ir_rw
+
+# Legacy wrapper for `xa-be-a64-remap-callee-saved-ex` (`raw-mv-p = nil`).
+def xa_be_a64_remap_callee_saved(ir, fr, clo_self_vids, has_fp_get_p, call_use_m):
+    return xa_be_a64_remap_callee_saved_ex(ir, fr, clo_self_vids, has_fp_get_p, call_use_m, None)
 
 # Recognize a v31 pair store used only immediately after the canonical prologue's nil broadcast.
 def xa_be_a64_sw_nil_quad_p(ins):

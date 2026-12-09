@@ -1361,6 +1361,9 @@ pub fn xav_inst_rw_masks(ins: Val) -> Val {
         54 | 55 => {
             (194, 194, 0, 0)
         }
+        243 | 244 => {
+            (131, 130, 0, 0)
+        }
         56 | 69 | 189 => {
             (xav_bitm(xav_i2(ins)), xav_bitm(xav_i1(ins)), 0, 0)
         }

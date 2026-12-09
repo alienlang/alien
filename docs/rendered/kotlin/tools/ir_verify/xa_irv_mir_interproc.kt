@@ -323,6 +323,8 @@ private fun xavAmirMayWriteSlotP(ins: List<Any?>, off: Long): Boolean {
         op == 53L ||
         op == 54L ||
         op == 55L ||
+        op == 243L ||
+        op == 244L ||
         op == 72L ||
         op == 73L ||
         op == 74L ||
@@ -428,6 +430,8 @@ private fun xavAmirTrapLeafBlkP(imap: XaiInstVec, idx: Long, end: Long, sawTrap:
                 op == 53L ||
                 op == 54L ||
                 op == 55L ||
+                op == 243L ||
+                op == 244L ||
                 op == 148L) -> {
                 return null
             }
@@ -669,6 +673,8 @@ private fun xavAmirIsrSlotOkP(imap: XaiInstVec, i: Long, n: Long, saveIdx: Long,
                 op == 53L ||
                 op == 54L ||
                 op == 55L ||
+                op == 243L ||
+                op == 244L ||
                 op == 59L ||
                 op == 60L ||
                 op == 103L ||
@@ -736,7 +742,14 @@ private fun xavAmirTsvInsOkP(imap: XaiInstVec, i: Long, si: Long, off: Long, r: 
     val op = ins.first
     val n = imap.size
     when {
-        (op == 53L || op == 54L || op == 55L || op == 72L || op == 73L || op == 74L) -> {
+        (op == 53L ||
+            op == 54L ||
+            op == 55L ||
+            op == 243L ||
+            op == 244L ||
+            op == 72L ||
+            op == 73L ||
+            op == 74L) -> {
             return null
         }
         ins == listOf(1L, 4L, 5L) -> {
@@ -2647,6 +2660,8 @@ private fun xavEnvXRead(ins: List<Any?>, op: Long, s: List<Any?>, ext: Long, rm:
                 op == 71L ||
                 op == 54L ||
                 op == 55L ||
+                op == 243L ||
+                op == 244L ||
                 !(xw == 0L))) -> {
             return Pair(s, xavEnvUnbounded())
         }
@@ -4323,6 +4338,8 @@ private fun xavAmirIpraScanInsts(insts: List<Any?>, idx: Long, blkStart: Long, i
                 (op == 53L ||
                     op == 54L ||
                     op == 55L ||
+                    op == 243L ||
+                    op == 244L ||
                     op == 59L ||
                     op == 70L ||
                     op == 71L ||

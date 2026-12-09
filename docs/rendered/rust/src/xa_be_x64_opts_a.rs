@@ -227,6 +227,9 @@ pub fn xa_be_x64_lv_step(ins: Val, live: Val, lbl_to_bid: Val, live_in_m: Val, c
         54 | 55 => {
             (live | 194)
         }
+        243 | 244 => {
+            (live | 131)
+        }
         56 | 77 | 78 | 189 | 139 => {
             ((live & (131071 ^ al_wrap((1 << (head(tail(ins)) & 63))))) | al_wrap((1 << (nth(2, ins) & 63))))
         }
@@ -392,6 +395,9 @@ pub fn xa_be_x64_lv_body_ud(rev_body: Val, u: Val, k: Val, call_arity_m: Val) ->
             }
             54 | 55 => {
                 xa_be_x64_lv_body_ud(rem, (u | 194), k, call_arity_m)
+            }
+            243 | 244 => {
+                xa_be_x64_lv_body_ud(rem, (u | 131), k, call_arity_m)
             }
             57 | 58 | 67 => {
                 xa_be_x64_lv_body_ud(rem, (u | (2 | al_wrap((1 << (head(tail(ins)) & 63))))), k, call_arity_m)

@@ -1964,7 +1964,7 @@ private func xaAirRtW1dBytesPart06() -> Any? {
 }
 
 /// Part 7 of the Group E bytes routine bundle assembled by xa-air-rt-w1d-bytes-routines:
-/// `rt_w1d_bounded_scan` .. `rt_w1d_strbuf_err` (7 routines), verbatim in template order.
+/// `rt_w1d_bounded_scan` .. `rt_b_strbufp` (6 routines), verbatim in template order.
 private func xaAirRtW1dBytesPart07() -> Any? {
     return [
         [
@@ -2246,21 +2246,31 @@ private func xaAirRtW1dBytesPart07() -> Any? {
             ["val"],
             ["attrs", "noguard"],
             [
+                "if",
+                ["!=", ["tc-load", "arena-depth"], 0],
+                ["tailcall", "rt_w1d_strbuf_alloc_arena", "cap", "n"]
+            ],
+            [
                 "let*",
                 [
                     ["size", "i64", ["and", ["+", "cap", 32], -8]],
-                    ["p", "i64", ["call", "rt_alloc", "size"]],
-                    ["pp", "ptr", ["i64->ptr", "p"]]
+                    ["cur", "i64", ["hp-get"]],
+                    ["nxt", "i64", ["+", "cur", "size"]]
                 ],
-                ["store", "i64", "pp", 0, ["or", ["shl", "size", 8], 208]],
-                ["store", "i64", "pp", 8, "n"],
-                ["store", "i64", "pp", 16, "cap"],
                 [
                     "if",
-                    ["==", ["tc-load", "sandbox"], 2],
-                    ["memset", ["ptr+", "pp", 24], ["trunc", "i8", 0], ["-", "size", 24]]
+                    ["and", ["!=", ["tc-load", "sandbox"], 2], ["u>=", "nxt", "cur"], ["u<=", "nxt", ["hl-get"]]],
+                    [
+                        "let",
+                        [["pp", "ptr", ["i64->ptr", "cur"]]],
+                        ["hp-set", "nxt"],
+                        ["store", "i64", "pp", 0, ["or", ["shl", "size", 8], 208]],
+                        ["store", "i64", "pp", 8, "n"],
+                        ["store", "i64", "pp", 16, "cap"],
+                        ["ret", ["i64->val", ["or", "cur", 5]]]
+                    ]
                 ],
-                ["ret", ["i64->val", ["or", "p", 5]]]
+                ["tailcall", "rt_w1d_strbuf_alloc_slow", "cap", "n", "size"]
             ]
         ],
         [
@@ -2279,7 +2289,14 @@ private func xaAirRtW1dBytesPart07() -> Any? {
                     ["if", ["==", ["and", ["load", "i64", ["i64->ptr", "w"], -5], 248], 208], ["true"], [nil]]
                 ]
             ]
-        ],
+        ]
+    ]
+}
+
+/// Part 8 of the Group E bytes routine bundle assembled by xa-air-rt-w1d-bytes-routines:
+/// `rt_w1d_strbuf_err` .. `rt_w1d_strbuf_copy_commit` (10 routines), verbatim in template order.
+private func xaAirRtW1dBytesPart08() -> Any? {
+    return [
         [
             "routine",
             "rt_w1d_strbuf_err",
@@ -2288,14 +2305,7 @@ private func xaAirRtW1dBytesPart07() -> Any? {
             ["val"],
             ["attrs", "noguard", "noreturn"],
             ["tailcall", "rt_w1d_err_expects_val", ["data", "rt_d_ef_strbuf"], ["val->i64", "sb"]]
-        ]
-    ]
-}
-
-/// Part 8 of the Group E bytes routine bundle assembled by xa-air-rt-w1d-bytes-routines:
-/// `rt_b_strbuf_new` .. `rt_w1d_strbuf_copy_commit` (9 routines), verbatim in template order.
-private func xaAirRtW1dBytesPart08() -> Any? {
-    return [
+        ],
         [
             "routine",
             "rt_b_strbuf_new",
@@ -2362,19 +2372,37 @@ private func xaAirRtW1dBytesPart08() -> Any? {
                     "let",
                     [["mode", "i64", ["tc-load", "sandbox"]]],
                     [
-                        "ret",
+                        "if",
                         [
-                            "if",
+                            "or",
+                            ["and", ["!=", "mode", 0], ["!=", "mode", 3]],
+                            ["u<", "obj", ["tc-load", "old-start"]],
+                            ["u>=", "obj", ["tc-load", "old-bump"]]
+                        ],
+                        ["ret", 0]
+                    ],
+                    ["if", ["and", ["==", "ab", 0], ["==", ["tc-load", "arena-depth"], 0]], ["ret", 1]],
+                    [
+                        "let*",
+                        [
+                            ["p", "ptr", ["i64->ptr", "obj"]],
+                            ["totb", "i64", ["shr", ["load", "i64", "p", 0], 8]],
+                            ["cap", "i64", ["load", "i64", "p", 16]],
+                            ["ep", "i64", ["tc-load", "arena-epoch"]]
+                        ],
+                        [
+                            "ret",
                             [
-                                "and",
-                                ["==", "ab", 0],
-                                ["==", ["tc-load", "arena-depth"], 0],
-                                ["or", ["==", "mode", 0], ["==", "mode", 3]],
-                                ["u>=", "obj", ["tc-load", "old-start"]],
-                                ["u<", "obj", ["tc-load", "old-bump"]]
-                            ],
-                            1,
-                            0
+                                "if",
+                                [
+                                    "and",
+                                    ["!=", "ep", 0],
+                                    ["u>=", "totb", ["+", "cap", 33]],
+                                    ["==", ["load", "i64", ["i64->ptr", ["+", "obj", ["-", "totb", 8]]], 0], "ep"]
+                                ],
+                                1,
+                                0
+                            ]
                         ]
                     ]
                 ]
@@ -3339,7 +3367,8 @@ private func xaAirRtW1dBytesPart11() -> Any? {
                                     ["or", ["==", "mode", 0], ["==", "mode", 3]],
                                     ["u>=", "obj", ["tc-load", "old-start"]],
                                     ["u<", "obj", ["tc-load", "old-bump"]]
-                                ]
+                                ],
+                                ["!=", ["call", "rt_w1d_strbuf_writable", "sb"], 0]
                             ],
                             ["progn", ["store", "i64", "p", 3, 0], ["ret", "sb"]]
                         ],

@@ -103,7 +103,7 @@ func xaInstSize(_ ins: Any?, _ pos: Any?) -> Any? {
         return xaMovriSize(nth(1, ins), nth(2, ins))
     case 5:
         return 6
-    case 6, 8, 52, 53, 54, 68, 75, 228, 231, 233, 234:
+    case 6, 8, 52, 53, 54, 68, 75, 228, 231, 233, 234, 243:
         return 2
     case 7, 9, 69, 79, 80, 92, 93:
         return 5
@@ -307,7 +307,7 @@ func xaInstSize(_ ins: Any?, _ pos: Any?) -> Any? {
         } else {
             return 2
         }
-    case 1, 22, 23, 24, 25, 26, 27, 28, 29, 30, 55, 56, 57, 58, 61, 62, 63, 64, 65, 66, 67, 182:
+    case 1, 22, 23, 24, 25, 26, 27, 28, 29, 30, 55, 56, 57, 58, 61, 62, 63, 64, 65, 66, 67, 182, 244:
         return 3
     default:
         return xaX64MirUnknownErr(ins.0)
@@ -854,6 +854,10 @@ private func xaEncInstRawHigh(_ ins: Any?, _ vaddr: Any?, _ lbls: Any?, _ acc: A
         return xaEnc0f38XxRaw(201, nth(1, ins), nth(2, ins), acc)
     case 242:
         return xaEnc0f38XxRaw(202, nth(1, ins), nth(2, ins), acc)
+    case 243:
+        return (xaPk2(243, 170), acc)
+    case 244:
+        return (xaPk3(243, 72, 171), acc)
     case 161:
         return xaEncVexRrrPpRaw(2, 1, 1, 0, 185, nth(1, ins), nth(2, ins), nth(3, ins), acc)
     case 162:

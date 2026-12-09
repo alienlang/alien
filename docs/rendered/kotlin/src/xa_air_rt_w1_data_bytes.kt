@@ -2703,7 +2703,7 @@ private fun xaAirRtW1dBytesPart06(): Any? {
 }
 
 // Part 7 of the Group E bytes routine bundle assembled by xa-air-rt-w1d-bytes-routines:
-// `rt_w1d_bounded_scan` .. `rt_w1d_strbuf_err` (7 routines), verbatim in template order.
+// `rt_w1d_bounded_scan` .. `rt_b_strbufp` (6 routines), verbatim in template order.
 private fun xaAirRtW1dBytesPart07(): Any? {
     return listOf(
         listOf(
@@ -3081,21 +3081,36 @@ private fun xaAirRtW1dBytesPart07(): Any? {
             listOf("val"),
             listOf("attrs", "noguard"),
             listOf(
+                "if",
+                listOf("!=", listOf("tc-load", "arena-depth"), 0L),
+                listOf("tailcall", "rt_w1d_strbuf_alloc_arena", "cap", "n")
+            ),
+            listOf(
                 "let*",
                 listOf(
                     listOf("size", "i64", listOf("and", listOf("+", "cap", 32L), -8L)),
-                    listOf("p", "i64", listOf("call", "rt_alloc", "size")),
-                    listOf("pp", "ptr", listOf("i64->ptr", "p"))
+                    listOf("cur", "i64", listOf("hp-get")),
+                    listOf("nxt", "i64", listOf("+", "cur", "size"))
                 ),
-                listOf("store", "i64", "pp", 0L, listOf("or", listOf("shl", "size", 8L), 208L)),
-                listOf("store", "i64", "pp", 8L, "n"),
-                listOf("store", "i64", "pp", 16L, "cap"),
                 listOf(
                     "if",
-                    listOf("==", listOf("tc-load", "sandbox"), 2L),
-                    listOf("memset", listOf("ptr+", "pp", 24L), listOf("trunc", "i8", 0L), listOf("-", "size", 24L))
+                    listOf(
+                        "and",
+                        listOf("!=", listOf("tc-load", "sandbox"), 2L),
+                        listOf("u>=", "nxt", "cur"),
+                        listOf("u<=", "nxt", listOf("hl-get"))
+                    ),
+                    listOf(
+                        "let",
+                        listOf(listOf("pp", "ptr", listOf("i64->ptr", "cur"))),
+                        listOf("hp-set", "nxt"),
+                        listOf("store", "i64", "pp", 0L, listOf("or", listOf("shl", "size", 8L), 208L)),
+                        listOf("store", "i64", "pp", 8L, "n"),
+                        listOf("store", "i64", "pp", 16L, "cap"),
+                        listOf("ret", listOf("i64->val", listOf("or", "cur", 5L)))
+                    )
                 ),
-                listOf("ret", listOf("i64->val", listOf("or", "p", 5L)))
+                listOf("tailcall", "rt_w1d_strbuf_alloc_slow", "cap", "n", "size")
             )
         ),
         listOf(
@@ -3119,7 +3134,14 @@ private fun xaAirRtW1dBytesPart07(): Any? {
                     )
                 )
             )
-        ),
+        )
+    )
+}
+
+// Part 8 of the Group E bytes routine bundle assembled by xa-air-rt-w1d-bytes-routines:
+// `rt_w1d_strbuf_err` .. `rt_w1d_strbuf_copy_commit` (10 routines), verbatim in template order.
+private fun xaAirRtW1dBytesPart08(): Any? {
+    return listOf(
         listOf(
             "routine",
             "rt_w1d_strbuf_err",
@@ -3133,14 +3155,7 @@ private fun xaAirRtW1dBytesPart07(): Any? {
                 listOf("data", "rt_d_ef_strbuf"),
                 listOf("val->i64", "sb")
             )
-        )
-    )
-}
-
-// Part 8 of the Group E bytes routine bundle assembled by xa-air-rt-w1d-bytes-routines:
-// `rt_b_strbuf_new` .. `rt_w1d_strbuf_copy_commit` (9 routines), verbatim in template order.
-private fun xaAirRtW1dBytesPart08(): Any? {
-    return listOf(
+        ),
         listOf(
             "routine",
             "rt_b_strbuf_new",
@@ -3221,19 +3236,45 @@ private fun xaAirRtW1dBytesPart08(): Any? {
                     "let",
                     listOf(listOf("mode", "i64", listOf("tc-load", "sandbox"))),
                     listOf(
-                        "ret",
+                        "if",
                         listOf(
-                            "if",
+                            "or",
+                            listOf("and", listOf("!=", "mode", 0L), listOf("!=", "mode", 3L)),
+                            listOf("u<", "obj", listOf("tc-load", "old-start")),
+                            listOf("u>=", "obj", listOf("tc-load", "old-bump"))
+                        ),
+                        listOf("ret", 0L)
+                    ),
+                    listOf(
+                        "if",
+                        listOf("and", listOf("==", "ab", 0L), listOf("==", listOf("tc-load", "arena-depth"), 0L)),
+                        listOf("ret", 1L)
+                    ),
+                    listOf(
+                        "let*",
+                        listOf(
+                            listOf("p", "ptr", listOf("i64->ptr", "obj")),
+                            listOf("totb", "i64", listOf("shr", listOf("load", "i64", "p", 0L), 8L)),
+                            listOf("cap", "i64", listOf("load", "i64", "p", 16L)),
+                            listOf("ep", "i64", listOf("tc-load", "arena-epoch"))
+                        ),
+                        listOf(
+                            "ret",
                             listOf(
-                                "and",
-                                listOf("==", "ab", 0L),
-                                listOf("==", listOf("tc-load", "arena-depth"), 0L),
-                                listOf("or", listOf("==", "mode", 0L), listOf("==", "mode", 3L)),
-                                listOf("u>=", "obj", listOf("tc-load", "old-start")),
-                                listOf("u<", "obj", listOf("tc-load", "old-bump"))
-                            ),
-                            1L,
-                            0L
+                                "if",
+                                listOf(
+                                    "and",
+                                    listOf("!=", "ep", 0L),
+                                    listOf("u>=", "totb", listOf("+", "cap", 33L)),
+                                    listOf(
+                                        "==",
+                                        listOf("load", "i64", listOf("i64->ptr", listOf("+", "obj", listOf("-", "totb", 8L))), 0L),
+                                        "ep"
+                                    )
+                                ),
+                                1L,
+                                0L
+                            )
                         )
                     )
                 )
@@ -4480,7 +4521,8 @@ private fun xaAirRtW1dBytesPart11(): Any? {
                                     listOf("or", listOf("==", "mode", 0L), listOf("==", "mode", 3L)),
                                     listOf("u>=", "obj", listOf("tc-load", "old-start")),
                                     listOf("u<", "obj", listOf("tc-load", "old-bump"))
-                                )
+                                ),
+                                listOf("!=", listOf("call", "rt_w1d_strbuf_writable", "sb"), 0L)
                             ),
                             listOf("progn", listOf("store", "i64", "p", 3L, 0L), listOf("ret", "sb"))
                         ),

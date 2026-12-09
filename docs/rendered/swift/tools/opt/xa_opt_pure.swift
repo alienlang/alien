@@ -203,6 +203,8 @@ func xaoPureOpP(_ sym: Any?) -> Any? {
         return true
     case "u8-vec-fill":
         return true
+    case "u8-vec-eq-range":
+        return true
     case "u8-vec-find":
         return true
     case "u8-vec-sum":

@@ -3735,7 +3735,7 @@ func xaLeanInstChecks(ins any, va any, tbl any, acc any) any {
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 0, 21, 46, 48, 49, 50, 51, 52, 53, 54, 55, 68, 75, 103, 104, 105:
+	case 0, 21, 46, 48, 49, 50, 51, 52, 53, 54, 55, 68, 75, 103, 104, 105, 243, 244:
 		return acc
 	case 191:
 		if ((alTail(ins) == nil) ||

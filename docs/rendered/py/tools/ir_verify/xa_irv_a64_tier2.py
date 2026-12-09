@@ -2225,7 +2225,7 @@ def xav_t2_step_tok_x64(ins, idx: int, rmap, pro_sp, lbl_to_air, tmap):
             so = (xav_t2_parse_fp_off(tmap.get("sp")) if ("sp" in tmap) else None)
             t1 = (xav_t2_drop_all_mem(map_keys(tmap), map_del(tmap, "sp")) if al_num_eq(dst, 5) else (map_put(tmap, "sp", ("fp:" + str(al_wrap((so + 8))))) if al_truthy(fixnump(so)) else tmap))
             return map_put(t1, ("g:" + str(dst)), ("inst:" + str(idx)))
-        elif (al_equal(op, 54) or al_equal(op, 55)):
+        elif (al_equal(op, 54) or al_equal(op, 55) or al_equal(op, 243) or al_equal(op, 244)):
             return xav_t2_step_tok_x64_default(ins, idx, xav_t2_drop_all_mem(map_keys(tmap), map_del(map_del(tmap, "hclean"), "f64clean")))
         elif (al_equal(op, 4) and
             (xav_list_len(ins) >= 3) and

@@ -1,9 +1,10 @@
-// [Alien pure view (rust) | 11 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 13 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 
 /// XXH32, exact XXH64 or XXH64 low word (`mode` h32, h64 or low) of bytes start..end-1 of a string. The native
 /// builtin checks the string, then the three exact integers, then 0 <= start <= end <= (len s), so it raises the
@@ -114,6 +115,40 @@ pub fn xae_b_u8_vec_fill(args: Val, genv: Val) -> Val {
     }
 }
 
+/// Recursive byte-range comparison helper for xae-b-u8-vec-eq-range.
+pub fn xae_u8_eq_range_loop(a: Val, aoff: Val, b: Val, boff: Val, i: Val, cnt: Val) -> Val {
+    if (i >= cnt) {
+        true
+    } else if (!(al_vec_ref(a, (aoff + i)) == al_vec_ref(b, (boff + i)))) {
+        None
+    } else {
+        xae_u8_eq_range_loop(a, aoff, b, boff, (i + 1), cnt)
+    }
+}
+
+/// Checked byte-range equality between two u8-vecs validating receivers and bounds.
+pub fn xae_b_u8_vec_eq_range(args: Val, genv: Val) -> Val {
+    xae_arity_exact(args, 5, "u8-vec-eq-range");
+    let a = xae_expect_u8vec(head(args), "u8-vec-eq-range");
+    let b = xae_expect_u8vec(nth(2, args), "u8-vec-eq-range");
+    let aoff = xae_expect_cidx(nth(1, args), "u8-vec-eq-range");
+    let boff = xae_expect_cidx(nth(3, args), "u8-vec-eq-range");
+    let cnt = xae_expect_cidx(nth(4, args), "u8-vec-eq-range");
+    let al = a.len();
+    let bl = b.len();
+    if ((aoff < 0) ||
+        (boff < 0) ||
+        (cnt < 0) ||
+        (aoff > al) ||
+        (boff > bl) ||
+        (cnt > (al - aoff)) ||
+        (cnt > (bl - boff))) {
+        xae_raise("Index out of bounds")
+    } else {
+        xae_u8_eq_range_loop(a, aoff, b, boff, 0, cnt)
+    }
+}
+
 /// Registers the word builtins in the global binding map built by xae-make-env-ex.
 pub fn xae_word_reg_builtins(m: XaeSymMap) -> XaeSymMap {
     xae_reg_builtins(
@@ -156,7 +191,8 @@ pub fn xae_word_reg_builtins(m: XaeSymMap) -> XaeSymMap {
             sym("u8-vec-set-u32"),
             sym("u8-vec-set-u56"),
             sym("u8-vec-copy"),
-            sym("u8-vec-fill")
+            sym("u8-vec-fill"),
+            sym("u8-vec-eq-range")
         ]
     )
 }
@@ -240,6 +276,8 @@ pub fn xae_dispatch_word(bname: Val, arg_vals: Val, genv: Val) -> Val {
         xae_b_u8_vec_copy(arg_vals, genv)
     } else if __xar_case_k == sym("u8-vec-fill") {
         xae_b_u8_vec_fill(arg_vals, genv)
+    } else if __xar_case_k == sym("u8-vec-eq-range") {
+        xae_b_u8_vec_eq_range(arg_vals, genv)
     } else {
         xae_raise(concat("Unknown builtin: ", bname.to_string()))
     }

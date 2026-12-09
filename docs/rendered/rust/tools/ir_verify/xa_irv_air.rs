@@ -1561,6 +1561,9 @@ pub fn xav_air_tc_slot_rows() -> Vec<Val> {
     vec![
         vec!["arena-base", None, 1, None],
         vec!["arena-depth", None, 1, None],
+        vec!["arena-epoch", None, 1, None],
+        vec!["arena-epoch-gen", None, 1, None],
+        vec!["arena-epochs", None, 64, None],
         vec!["arena-stack", None, 256, None],
         vec!["base", None, 1, None],
         vec!["caps-mask", None, 1, None],
@@ -2061,6 +2064,7 @@ pub fn xav_air_builtin_clo_names() -> XaiStrList {
         "u8-vec-copy",
         "u8-vec-copy-str-2d",
         "u8-vec-fill",
+        "u8-vec-eq-range",
         "u8-vec-hamming-rows",
         "u8-vec-set-u16",
         "u8-vec-set-u32",

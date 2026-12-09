@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 84 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 86 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_blk_has_fp_get_p/3, xa_be_a64_fn_has_jtbl_or_fp_p/5, xa_be_a64_ins_fp_below_p/2, xa_be_a64_ir_uses_fp_below_p/2, xa_be_a64_patch_prologue_sub_sp/5, xa_be_a64_trim_frame/2, xa_be_a64_call_use_put/3, xa_be_a64_count_gpr_args_fast/3, xa_be_a64_args_gpr_mask/2, xa_be_a64_scan_blk_all/10, xa_be_a64_scan_fn_all/11, xa_be_a64_dss_scan/5, xa_be_a64_dss_any_dead_p/2, xa_be_a64_dss_filter/5, xa_be_a64_dead_slot_stores/4, xa_be_a64_rcs_build_saved/4, xa_be_a64_rcs_known_op_p/1, xa_be_a64_rcs_check/3, xa_be_a64_rcs_mask_sr/3, xa_be_a64_rcs_split_blks/11, xa_be_a64_rcs_blk_live_out/8, xa_be_a64_rcs_live_sweep/6, xa_be_a64_rcs_live_solve/6, xa_be_a64_rcs_ban_entry_live/3, xa_be_a64_rcs_upd_interf/7, xa_be_a64_rcs_interf_blk/5, xa_be_a64_rcs_interf_blks/7, xa_be_a64_rcs_pick_free/2, xa_be_a64_rcs_assign/5, xa_be_a64_rcs_r/2, xa_be_a64_rcs_subst_ins/2, xa_be_a64_rcs_rewrite/4, xa_be_a64_rcs_uses_fp_sp_lr_p/1, xa_be_a64_rcs_skip_subsp/1, xa_be_a64_rcs_can_strip_frame_p/2, xa_be_a64_rcs_strip_frame/3, xa_be_a64_remap_callee_saved/5, xa_be_a64_sw_nil_quad_p/1, xa_be_a64_sw_x16_pro_store_p/1, xa_be_a64_sw_take_nil_quads/2, xa_be_a64_sw_split_pro/8, xa_be_a64_sw_pure_info/1, xa_be_a64_sw_in_fn_lbl_p/1, xa_be_a64_sw_br_info/1, xa_be_a64_sw_map_src/3, xa_be_a64_sw_subst_r6/4, xa_be_a64_sw_cs_reads_ok_r6/4, xa_be_a64_sw_cs_reads_ok_p/3, xa_be_a64_sw_pick_ren/2, xa_be_a64_sw_ren_restores/3, xa_be_a64_sw_prefix_cands/8, xa_be_a64_sw_parse_epi/5, xa_be_a64_sw_collect_epi_lbls/2, xa_be_a64_sw_parse_exit_body/4, xa_be_a64_sw_scratch_dead_bl_p/3, xa_be_a64_sw_lbl_scratch_dead_p/3, xa_be_a64_sw_parse_split_exit/5, xa_be_a64_sw_collect_all_exits/3, xa_be_a64_sw_parse_exit2/7, xa_be_a64_sw_collect_exit2s/4, xa_be_a64_sw_parse_inv_split/7, xa_be_a64_sw_scan_exits/12, xa_be_a64_sw_srcs_unclob_r6/5, xa_be_a64_sw_ren_tr_mask/3, xa_be_a64_sw_exit_ren_restores/4, xa_be_a64_sw_ren_del_dst/3, xa_be_a64_sw_subst_body_r6/7, xa_be_a64_sw_subst_body_ex/6, xa_be_a64_sw_subst_exit_body/5, xa_be_a64_sw_cs_srcs_unclob_p/4, xa_be_a64_sw_build_direct_stub/5, xa_be_a64_sw_build_flat_steps/5, xa_be_a64_sw_build_steps/5, xa_be_a64_sw_build_stub_r6/6, xa_be_a64_sw_build_stub/5, xa_be_a64_sw_scratch_dead_p/3, xa_be_a64_sw_scan_prefix_r6/15, xa_be_a64_sw_emit_flat_steps/4, xa_be_a64_sw_emit_steps/6, xa_be_a64_sw_retarget_br/2]).
+-export([xa_be_a64_blk_has_fp_get_p/3, xa_be_a64_fn_has_jtbl_or_fp_p/5, xa_be_a64_ins_fp_below_p/2, xa_be_a64_ir_uses_fp_below_p/2, xa_be_a64_patch_prologue_sub_sp/5, xa_be_a64_trim_frame/2, xa_be_a64_call_use_put/3, xa_be_a64_count_gpr_args_fast/3, xa_be_a64_args_gpr_mask/2, xa_be_a64_scan_blk_all/10, xa_be_a64_scan_fn_all/11, xa_be_a64_dss_scan/5, xa_be_a64_dss_any_dead_p/2, xa_be_a64_dss_filter/5, xa_be_a64_dead_slot_stores/4, xa_be_a64_rcs_build_saved/4, xa_be_a64_rcs_known_op_p/1, xa_be_a64_rcs_check/3, xa_be_a64_rcs_mask_sr/3, xa_be_a64_rcs_split_blks_ex/12, xa_be_a64_rcs_split_blks/11, xa_be_a64_rcs_blk_live_out/8, xa_be_a64_rcs_live_sweep/6, xa_be_a64_rcs_live_solve/6, xa_be_a64_rcs_ban_entry_live/3, xa_be_a64_rcs_upd_interf/7, xa_be_a64_rcs_interf_blk/5, xa_be_a64_rcs_interf_blks/7, xa_be_a64_rcs_pick_free/2, xa_be_a64_rcs_assign/5, xa_be_a64_rcs_r/2, xa_be_a64_rcs_subst_ins/2, xa_be_a64_rcs_rewrite/4, xa_be_a64_rcs_uses_fp_sp_lr_p/1, xa_be_a64_rcs_skip_subsp/1, xa_be_a64_rcs_can_strip_frame_p/2, xa_be_a64_rcs_strip_frame/3, xa_be_a64_remap_callee_saved_ex/6, xa_be_a64_remap_callee_saved/5, xa_be_a64_sw_nil_quad_p/1, xa_be_a64_sw_x16_pro_store_p/1, xa_be_a64_sw_take_nil_quads/2, xa_be_a64_sw_split_pro/8, xa_be_a64_sw_pure_info/1, xa_be_a64_sw_in_fn_lbl_p/1, xa_be_a64_sw_br_info/1, xa_be_a64_sw_map_src/3, xa_be_a64_sw_subst_r6/4, xa_be_a64_sw_cs_reads_ok_r6/4, xa_be_a64_sw_cs_reads_ok_p/3, xa_be_a64_sw_pick_ren/2, xa_be_a64_sw_ren_restores/3, xa_be_a64_sw_prefix_cands/8, xa_be_a64_sw_parse_epi/5, xa_be_a64_sw_collect_epi_lbls/2, xa_be_a64_sw_parse_exit_body/4, xa_be_a64_sw_scratch_dead_bl_p/3, xa_be_a64_sw_lbl_scratch_dead_p/3, xa_be_a64_sw_parse_split_exit/5, xa_be_a64_sw_collect_all_exits/3, xa_be_a64_sw_parse_exit2/7, xa_be_a64_sw_collect_exit2s/4, xa_be_a64_sw_parse_inv_split/7, xa_be_a64_sw_scan_exits/12, xa_be_a64_sw_srcs_unclob_r6/5, xa_be_a64_sw_ren_tr_mask/3, xa_be_a64_sw_exit_ren_restores/4, xa_be_a64_sw_ren_del_dst/3, xa_be_a64_sw_subst_body_r6/7, xa_be_a64_sw_subst_body_ex/6, xa_be_a64_sw_subst_exit_body/5, xa_be_a64_sw_cs_srcs_unclob_p/4, xa_be_a64_sw_build_direct_stub/5, xa_be_a64_sw_build_flat_steps/5, xa_be_a64_sw_build_steps/5, xa_be_a64_sw_build_stub_r6/6, xa_be_a64_sw_build_stub/5, xa_be_a64_sw_scratch_dead_p/3, xa_be_a64_sw_scan_prefix_r6/15, xa_be_a64_sw_emit_flat_steps/4, xa_be_a64_sw_emit_steps/6, xa_be_a64_sw_retarget_br/2]).
 
 %% Emit prologue, entry parameter setup, and lowered hot+cold blocks into one AArch64 IR list.
 xa_be_a64_blk_has_fp_get_p(Insts, I, N) ->
@@ -916,7 +916,8 @@ xa_be_a64_rcs_mask_sr(Xs, OffM, Acc) ->
     end.
 
 %% Partition masked IR into basic blocks for callee-saved interference liveness (excluding `cs-mask` from `ret` exits).
-xa_be_a64_rcs_split_blks(Xs, Bid, CurRev, CurNonlbl, SeenClr, Buse, Bdef, CsMask, CallUseM, LblM, Acc) ->
+%% When `raw-mv-p` is true, `(ret)` keeps `x1..x7` live even after `(str-x 31 28 224)`.
+xa_be_a64_rcs_split_blks_ex(Xs, Bid, CurRev, CurNonlbl, SeenClr, Buse, Bdef, CsMask, CallUseM, RawMvP, LblM, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true ->
             Acc1 = case (CurRev =:= nil orelse CurRev =:= []) of
@@ -933,7 +934,7 @@ xa_be_a64_rcs_split_blks(Xs, Bid, CurRev, CurNonlbl, SeenClr, Buse, Bdef, CsMask
                 case al_truthy(CurNonlbl) of
                     true ->
                         Nbid = al_wrap((Bid + 1)),
-                        xa_be_a64_rcs_split_blks(
+                        xa_be_a64_rcs_split_blks_ex(
                             R1,
                             Nbid,
                             [Ins],
@@ -943,11 +944,12 @@ xa_be_a64_rcs_split_blks(Xs, Bid, CurRev, CurNonlbl, SeenClr, Buse, Bdef, CsMask
                             0,
                             CsMask,
                             CallUseM,
+                            RawMvP,
                             al_put(LblM, L, Nbid),
                             al_cons([Bid, CurRev, Buse, Bdef, nil, 0, true], Acc)
                         );
                     false ->
-                        xa_be_a64_rcs_split_blks(
+                        xa_be_a64_rcs_split_blks_ex(
                             R1,
                             Bid,
                             al_cons(Ins, CurRev),
@@ -957,11 +959,12 @@ xa_be_a64_rcs_split_blks(Xs, Bid, CurRev, CurNonlbl, SeenClr, Buse, Bdef, CsMask
                             Bdef,
                             CsMask,
                             CallUseM,
+                            RawMvP,
                             al_put(LblM, L, Bid),
                             Acc
                         )
                 end;
-                AlCase_1 when AlCase_1 =:= b; AlCase_1 =:= 'b-far' -> xa_be_a64_rcs_split_blks(
+                AlCase_1 when AlCase_1 =:= b; AlCase_1 =:= 'b-far' -> xa_be_a64_rcs_split_blks_ex(
                     R1,
                     al_wrap((Bid + 1)),
                     nil,
@@ -971,6 +974,7 @@ xa_be_a64_rcs_split_blks(Xs, Bid, CurRev, CurNonlbl, SeenClr, Buse, Bdef, CsMask
                     0,
                     CsMask,
                     CallUseM,
+                    RawMvP,
                     LblM,
                     al_cons([Bid, al_cons(Ins, CurRev), Buse, Bdef, [al_nth(1, Ins)], 0, nil], Acc)
                 );
@@ -980,7 +984,7 @@ xa_be_a64_rcs_split_blks(Xs, Bid, CurRev, CurNonlbl, SeenClr, Buse, Bdef, CsMask
                     true -> al_nth(3, Ins);
                     false -> al_nth(2, Ins)
                 end,
-                xa_be_a64_rcs_split_blks(
+                xa_be_a64_rcs_split_blks_ex(
                     R1,
                     al_wrap((Bid + 1)),
                     nil,
@@ -990,14 +994,15 @@ xa_be_a64_rcs_split_blks(Xs, Bid, CurRev, CurNonlbl, SeenClr, Buse, Bdef, CsMask
                     0,
                     CsMask,
                     CallUseM,
+                    RawMvP,
                     LblM,
                     al_cons([Bid, al_cons(Ins, CurRev), Buse1, Bdef, [Tgt], 0, true], Acc)
                 );
-                ret -> Ex = (case al_truthy(SeenClr) of
+                ret -> Ex = (case (al_truthy(SeenClr) andalso (not al_truthy(RawMvP))) of
     true -> 536346625;
     false -> 536346879
 end band (536870911 bxor CsMask)),
-                xa_be_a64_rcs_split_blks(
+                xa_be_a64_rcs_split_blks_ex(
                     R1,
                     al_wrap((Bid + 1)),
                     nil,
@@ -1007,10 +1012,11 @@ end band (536870911 bxor CsMask)),
                     0,
                     CsMask,
                     CallUseM,
+                    RawMvP,
                     LblM,
                     al_cons([Bid, al_cons(Ins, CurRev), Buse, Bdef, nil, Ex, nil], Acc)
                 );
-                brk -> xa_be_a64_rcs_split_blks(
+                brk -> xa_be_a64_rcs_split_blks_ex(
                     R1,
                     al_wrap((Bid + 1)),
                     nil,
@@ -1020,12 +1026,13 @@ end band (536870911 bxor CsMask)),
                     0,
                     CsMask,
                     CallUseM,
+                    RawMvP,
                     LblM,
                     al_cons([Bid, al_cons(Ins, CurRev), Buse, Bdef, nil, 0, nil], Acc)
                 );
                 br -> U = xa_be_a64_peep_gbit(al_nth(1, Ins)),
                 Buse1_1 = (Buse bor (U band (536870911 bxor Bdef))),
-                xa_be_a64_rcs_split_blks(
+                xa_be_a64_rcs_split_blks_ex(
                     R1,
                     al_wrap((Bid + 1)),
                     nil,
@@ -1035,6 +1042,7 @@ end band (536870911 bxor CsMask)),
                     0,
                     CsMask,
                     CallUseM,
+                    RawMvP,
                     LblM,
                     al_cons([Bid, al_cons(Ins, CurRev), Buse1_1, Bdef, nil, 536870911, nil], Acc)
                 );
@@ -1050,7 +1058,7 @@ end band (536870911 bxor CsMask)),
                         false -> SeenClr
                     end
                 end,
-                xa_be_a64_rcs_split_blks(
+                xa_be_a64_rcs_split_blks_ex(
                     R1,
                     Bid,
                     al_cons(Ins, CurRev),
@@ -1060,11 +1068,29 @@ end band (536870911 bxor CsMask)),
                     Bdef1,
                     CsMask,
                     CallUseM,
+                    RawMvP,
                     LblM,
                     Acc
                 )
             end
     end.
+
+%% Legacy wrapper for `xa-be-a64-rcs-split-blks-ex` (`raw-mv-p = nil`).
+xa_be_a64_rcs_split_blks(Xs, Bid, CurRev, CurNonlbl, SeenClr, Buse, Bdef, CsMask, CallUseM, LblM, Acc) ->
+    xa_be_a64_rcs_split_blks_ex(
+        Xs,
+        Bid,
+        CurRev,
+        CurNonlbl,
+        SeenClr,
+        Buse,
+        Bdef,
+        CsMask,
+        CallUseM,
+        nil,
+        LblM,
+        Acc
+    ).
 
 %% Compute block `live-out` for callee-saved interference (masking out `cs-mask` on external tailcall exits).
 xa_be_a64_rcs_blk_live_out(SuccLbls, ExitLive, FtP, NextBid, LblM, LinM, CsMask, CallUseM) ->
@@ -1540,7 +1566,8 @@ xa_be_a64_rcs_strip_frame(Xs, SeenPro, Acc) ->
 %% Post-liveness AArch64 callee-saved GPR remapper (`x19..x25` in uncounted frames, `x23..x25` raw saves in counted frames):
 %% remaps non-interfering callee-saved GPRs into free caller-saved `x9..x15`/`x8..x0`, drops their saves/restores,
 %% and recovers a 100% frameless leaf when all callee saves, calls, and frame accesses are eliminated.
-xa_be_a64_remap_callee_saved(Ir, Fr, CloSelfVids, HasFpGetP, CallUseM) ->
+%% When `raw-mv-p` is true, keeps `x1..x7` interfering with `(ret)` even after `(str-x 31 28 224)`.
+xa_be_a64_remap_callee_saved_ex(Ir, Fr, CloSelfVids, HasFpGetP, CallUseM, RawMvP) ->
     case ((Ir =:= nil orelse Ir =:= []) orelse
         al_truthy(xa_be_a64_fr_frameless_p(Fr)) orelse
         (not al_null(xa_be_a64_fr_prof_fid(Fr))) orelse
@@ -1570,7 +1597,7 @@ xa_be_a64_remap_callee_saved(Ir, Fr, CloSelfVids, HasFpGetP, CallUseM) ->
                                 false ->
                                     HasCall = al_cdr(Chk),
                                     IrM = xa_be_a64_rcs_mask_sr(Ir, CsOffM, nil),
-                                    Sp = xa_be_a64_rcs_split_blks(IrM, 0, nil, nil, nil, 0, 0, CsMask, CallUseM, #{}, nil),
+                                    Sp = xa_be_a64_rcs_split_blks_ex(IrM, 0, nil, nil, nil, 0, 0, CsMask, CallUseM, RawMvP, #{}, nil),
                                     RevBlks = al_car(Sp),
                                     LblM = al_cdr(Sp),
                                     case (RevBlks =:= nil orelse RevBlks =:= []) of
@@ -1621,6 +1648,10 @@ end),
                     end
             end
     end.
+
+%% Legacy wrapper for `xa-be-a64-remap-callee-saved-ex` (`raw-mv-p = nil`).
+xa_be_a64_remap_callee_saved(Ir, Fr, CloSelfVids, HasFpGetP, CallUseM) ->
+    xa_be_a64_remap_callee_saved_ex(Ir, Fr, CloSelfVids, HasFpGetP, CallUseM, nil).
 
 %% Recognize a v31 pair store used only immediately after the canonical prologue's nil broadcast.
 xa_be_a64_sw_nil_quad_p(Ins) ->

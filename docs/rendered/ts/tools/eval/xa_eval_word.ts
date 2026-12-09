@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 11 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 13 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -14,8 +14,17 @@ function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+
   }
   return Uint8Array.from(out);
 }
+function al_idx(i: any): number { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
 function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
 
 xaeDefBBytesAt(xaeBBytesU16At, "bytes-u16-at", 2n, bytesU16At);
@@ -175,6 +184,40 @@ export function xaeBU8VecFill(args: unknown, genv: unknown): unknown {
   }
 }
 
+/** Recursive byte-range comparison helper for xae-b-u8-vec-eq-range. */
+export function xaeU8EqRangeLoop(a: unknown, aoff: unknown, b: unknown, boff: unknown, i: unknown, cnt: unknown): unknown {
+  if ((i >= cnt)) {
+    return true;
+  } else if ((!(al_vec_ref(a, (aoff + i)) === al_vec_ref(b, (boff + i))))) {
+    return null;
+  } else {
+    return xaeU8EqRangeLoop(a, aoff, b, boff, (i + 1n), cnt);
+  }
+}
+
+/** Checked byte-range equality between two u8-vecs validating receivers and bounds. */
+export function xaeBU8VecEqRange(args: unknown, genv: unknown): unknown {
+  xaeArityExact(args, 5n, "u8-vec-eq-range");
+  const a = xaeExpectU8vec(head(args), "u8-vec-eq-range");
+  const b = xaeExpectU8vec(nth(2n, args), "u8-vec-eq-range");
+  const aoff = xaeExpectCidx(nth(1n, args), "u8-vec-eq-range");
+  const boff = xaeExpectCidx(nth(3n, args), "u8-vec-eq-range");
+  const cnt = xaeExpectCidx(nth(4n, args), "u8-vec-eq-range");
+  const al = al_len(a);
+  const bl = al_len(b);
+  if (((aoff < 0n) ||
+    (boff < 0n) ||
+    (cnt < 0n) ||
+    (aoff > al) ||
+    (boff > bl) ||
+    (cnt > (al - aoff)) ||
+    (cnt > (bl - boff)))) {
+    return xaeRaise("Index out of bounds");
+  } else {
+    return xaeU8EqRangeLoop(a, aoff, b, boff, 0n, cnt);
+  }
+}
+
 /** Registers the word builtins in the global binding map built by xae-make-env-ex. */
 export function xaeWordRegBuiltins(m: XaeSymMap): XaeSymMap {
   return xaeRegBuiltins(
@@ -217,7 +260,8 @@ export function xaeWordRegBuiltins(m: XaeSymMap): XaeSymMap {
       sym("u8-vec-set-u32"),
       sym("u8-vec-set-u56"),
       sym("u8-vec-copy"),
-      sym("u8-vec-fill")
+      sym("u8-vec-fill"),
+      sym("u8-vec-eq-range")
     ]
   );
 }
@@ -376,6 +420,10 @@ export function xaeDispatchWord(bname: unknown, argVals: unknown, genv: unknown)
     case sym("u8-vec-fill"):
     {
       return xaeBU8VecFill(argVals, genv);
+    }
+    case sym("u8-vec-eq-range"):
+    {
+      return xaeBU8VecEqRange(argVals, genv);
     }
     default:
     {

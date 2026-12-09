@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 11 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 13 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -258,6 +258,7 @@ template <typename C, typename I> inline auto al_at(const C& c, const I& idx) {
   } else { (void)c; (void)raw; return AlVal{}; }
 }
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
+template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
@@ -513,6 +514,40 @@ template <typename... Args> inline std::string al_cat(const Args&... args) {
   }
 }
 
+/// Recursive byte-range comparison helper for xae-b-u8-vec-eq-range.
+[[nodiscard]] AlVal xae_u8_eq_range_loop(auto a, auto aoff, auto b, auto boff, auto i, auto cnt) {
+  if (i >= cnt) {
+    return true;
+  } else if (!(al_vec_ref(a, (aoff + i)) == al_vec_ref(b, (boff + i)))) {
+    return nullptr;
+  } else {
+    return xae_u8_eq_range_loop(a, aoff, b, boff, (i + int64_t{1}), cnt);
+  }
+}
+
+/// Checked byte-range equality between two u8-vecs validating receivers and bounds.
+[[nodiscard]] AlVal xae_b_u8_vec_eq_range(auto args, [[maybe_unused]] auto genv) {
+  (void)(xae_arity_exact(args, int64_t{5}, "u8-vec-eq-range"));
+  const auto a = xae_expect_u8vec(al_head(args), "u8-vec-eq-range");
+  const auto b = xae_expect_u8vec(al_nth(int64_t{2}, args), "u8-vec-eq-range");
+  const auto aoff = xae_expect_cidx(al_nth(int64_t{1}, args), "u8-vec-eq-range");
+  const auto boff = xae_expect_cidx(al_nth(int64_t{3}, args), "u8-vec-eq-range");
+  const auto cnt = xae_expect_cidx(al_nth(int64_t{4}, args), "u8-vec-eq-range");
+  const auto al = al_len(a);
+  const auto bl = al_len(b);
+  if ((aoff < int64_t{0}) ||
+    (boff < int64_t{0}) ||
+    (cnt < int64_t{0}) ||
+    (aoff > al) ||
+    (boff > bl) ||
+    (cnt > (al - aoff)) ||
+    (cnt > (bl - boff))) {
+    return xae_raise("Index out of bounds");
+  } else {
+    return xae_u8_eq_range_loop(a, aoff, b, boff, int64_t{0}, cnt);
+  }
+}
+
 /// Registers the word builtins in the global binding map built by xae-make-env-ex.
 [[nodiscard]] XaeSymMap xae_word_reg_builtins(XaeSymMap m) {
   return xae_reg_builtins(
@@ -555,7 +590,8 @@ template <typename... Args> inline std::string al_cat(const Args&... args) {
       al_sym("u8-vec-set-u32"),
       al_sym("u8-vec-set-u56"),
       al_sym("u8-vec-copy"),
-      al_sym("u8-vec-fill")
+      al_sym("u8-vec-fill"),
+      al_sym("u8-vec-eq-range")
     )
   );
 }
@@ -639,6 +675,8 @@ template <typename... Args> inline std::string al_cat(const Args&... args) {
     return xae_b_u8_vec_copy(arg_vals, genv);
   } else if (al_equal(xar_case_k, al_sym("u8-vec-fill"))) {
     return xae_b_u8_vec_fill(arg_vals, genv);
+  } else if (al_equal(xar_case_k, al_sym("u8-vec-eq-range"))) {
+    return xae_b_u8_vec_eq_range(arg_vals, genv);
   } else {
     return xae_raise(al_cat("Unknown builtin: ", al_str(bname)));
   }

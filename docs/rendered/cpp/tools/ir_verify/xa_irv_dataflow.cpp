@@ -2044,6 +2044,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
       {
         return std::make_tuple(int64_t{194}, int64_t{194}, int64_t{0}, int64_t{0});
       }
+      case int64_t{243}:
+      case int64_t{244}:
+      {
+        return std::make_tuple(int64_t{131}, int64_t{130}, int64_t{0}, int64_t{0});
+      }
       case int64_t{56}:
       case int64_t{69}:
       case int64_t{189}:

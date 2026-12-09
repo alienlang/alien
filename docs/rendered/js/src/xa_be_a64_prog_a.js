@@ -384,6 +384,8 @@ function xaBeA64RtDataGlobalsBaseCore() {
     [sym("u64"), 0n],
     [sym("lbl"), "rt_nur_rsv_end"],
     [sym("u64"), 0n],
+    [sym("lbl"), "rt_arena_epoch_gen"],
+    [sym("u64"), 0n],
     [sym("lbl"), "rt_const_frozen"],
     [sym("u64"), 0n],
     [sym("lbl"), "rt_perm_lock"],

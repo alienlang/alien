@@ -577,7 +577,13 @@ func xavAmirJtblLoadSite(imap XaiInstVec, s int64, cur int64, dstReg int64, rem 
 			} else {
 				return alValues(-1, nil)
 			}
-		} else if ((op == 9) || (op == 59) || (op == 53) || (op == 54) || (op == 55)) {
+		} else if ((op == 9) ||
+			(op == 59) ||
+			(op == 53) ||
+			(op == 54) ||
+			(op == 55) ||
+			(op == 243) ||
+			(op == 244)) {
 			return alValues(-1, nil)
 		} else if (!((xavGprWriteSuperset(ins) & xavBitm(dstReg)) == 0)) {
 			return alValues(-1, nil)
@@ -1636,7 +1642,8 @@ func xavAmirRtArityBHi(nm string, c5 int64) int64 {
 			return 4
 		} else if (alEqual(nm, "rt_b_uring_ring_pwrite_sync") ||
 			alEqual(nm, "rt_b_u8_vec_copy_str_2d") ||
-			alEqual(nm, "rt_b_u8_vec_copy")) {
+			alEqual(nm, "rt_b_u8_vec_copy") ||
+			alEqual(nm, "rt_b_u8_vec_eq_range")) {
 			return 5
 		} else if (alEqual(nm, "rt_b_unix_read_line_bounded") ||
 			alEqual(nm, "rt_b_unix_write_bounded") ||
@@ -2605,6 +2612,12 @@ func xavAmirClobSlotErr(ins []any, mkind int64, base int64, disp int64, width in
 		} else {
 			return "rep movs over the frame while a call-clobbered spill is live"
 		}
+	} else if ((op == 243) || (op == 244)) {
+		if (xavFpBaseEa(7, rsp, framed, fpm) == nil) {
+			return ""
+		} else {
+			return "rep stos over the frame while a call-clobbered spill is live"
+		}
 	} else if (op == 19) {
 		if alTruthy(xavAmirClobRangeP(rslots, alWrap((rsp + 8)), 8)) {
 			return "pop of a call-clobbered spill slot"
@@ -2672,6 +2685,8 @@ func xavAmirClobDeadErr(ins []any, mkind int64, base int64, rsp int64, framed bo
 			return alCat("call-clobbered register ", xavRegName(esc), " escapes register file")
 		} else if (((op == 54) || (op == 55)) && (!((c0 & 194) == 0))) {
 			return "rep movs through call-clobbered rcx/rsi/rdi"
+		} else if (((op == 243) || (op == 244)) && (!((c0 & 131) == 0))) {
+			return "rep stos through call-clobbered rax/rcx/rdi"
 		} else if ((op == 53) && (!((c0 & 1989) == 0))) {
 			return "call-clobbered register passed to syscall"
 		} else {

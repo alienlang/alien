@@ -1151,6 +1151,24 @@ func xaO2VlinSafeReadPush(hn any, args any, active any, shad any, funs any, rem 
 			}
 		} else if (alEqual(argc, 3) && alEqual(hn, "u8-vec-find") && alTruthy(xaO2IsVarP(alHead(args), active))) {
 			return alCons(true, alCons([]any{nth(1, args), nil, active, shad}, alCons([]any{nth(2, args), nil, active, shad}, rem)))
+		} else if (alEqual(argc, 5) && alEqual(hn, "u8-vec-eq-range")) {
+			a0 := alHead(args)
+			a2 := nth(2, args)
+			o1 := []any{nth(1, args), nil, active, shad}
+			o3 := []any{nth(3, args), nil, active, shad}
+			o4 := []any{nth(4, args), nil, active, shad}
+			base := alCons(o1, alCons(o3, alCons(o4, rem)))
+			if alTruthy(xaO2IsVarP(a0, active)) {
+				if alTruthy(xaO2IsVarP(a2, active)) {
+					return alCons(true, base)
+				} else {
+					return alCons(true, alCons([]any{a2, nil, active, shad}, base))
+				}
+			} else if alTruthy(xaO2IsVarP(a2, active)) {
+				return alCons(true, alCons([]any{a0, nil, active, shad}, base))
+			} else {
+				return nil
+			}
 		} else {
 			return nil
 		}

@@ -480,7 +480,13 @@ function xavAmirJtblLoadSite(imap, s, cur, dstReg, rem) {
       } else {
         return [-1n, null];
       }
-    } else if (((op === 9n) || (op === 59n) || (op === 53n) || (op === 54n) || (op === 55n))) {
+    } else if (((op === 9n) ||
+      (op === 59n) ||
+      (op === 53n) ||
+      (op === 54n) ||
+      (op === 55n) ||
+      (op === 243n) ||
+      (op === 244n))) {
       return [-1n, null];
     } else if ((!((xavGprWriteSuperset(ins) & xavBitm(dstReg)) === 0n))) {
       return [-1n, null];
@@ -1872,7 +1878,8 @@ function xavAmirRtArityBHi(nm, c5) {
         return 4n;
       } else if ((al_equal(nm, "rt_b_uring_ring_pwrite_sync") ||
         al_equal(nm, "rt_b_u8_vec_copy_str_2d") ||
-        al_equal(nm, "rt_b_u8_vec_copy"))) {
+        al_equal(nm, "rt_b_u8_vec_copy") ||
+        al_equal(nm, "rt_b_u8_vec_eq_range"))) {
         return 5n;
       } else if ((al_equal(nm, "rt_b_unix_read_line_bounded") ||
         al_equal(nm, "rt_b_unix_write_bounded") ||
@@ -2925,6 +2932,12 @@ function xavAmirClobSlotErr(ins, mkind, base, disp, width, rsp, framed, fpm, rsl
     } else {
       return "rep movs over the frame while a call-clobbered spill is live";
     }
+  } else if (((op === 243n) || (op === 244n))) {
+    if ((xavFpBaseEa(7n, rsp, framed, fpm) === null)) {
+      return "";
+    } else {
+      return "rep stos over the frame while a call-clobbered spill is live";
+    }
   } else if ((op === 19n)) {
     if (al_truthy(xavAmirClobRangeP(rslots, al_wrap((rsp + 8n)), 8n))) {
       return "pop of a call-clobbered spill slot";
@@ -2996,6 +3009,8 @@ function xavAmirClobDeadErr(ins, mkind, base, rsp, framed, fpm, c0) {
       return ("call-clobbered register " + xavRegName(esc) + " escapes register file");
     } else if ((((op === 54n) || (op === 55n)) && (!((c0 & 194n) === 0n)))) {
       return "rep movs through call-clobbered rcx/rsi/rdi";
+    } else if ((((op === 243n) || (op === 244n)) && (!((c0 & 131n) === 0n)))) {
+      return "rep stos through call-clobbered rax/rcx/rdi";
     } else if (((op === 53n) && (!((c0 & 1989n) === 0n)))) {
       return "call-clobbered register passed to syscall";
     } else {

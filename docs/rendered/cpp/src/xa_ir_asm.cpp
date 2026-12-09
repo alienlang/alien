@@ -1227,6 +1227,10 @@ using XaIrStrSet = std::unordered_map<std::string, bool>;
             return int64_t{54};
           } else if (al_equal(op, "rep-movsq")) {
             return int64_t{55};
+          } else if (al_equal(op, "rep-stosb")) {
+            return int64_t{243};
+          } else if (al_equal(op, "rep-stosq")) {
+            return int64_t{244};
           } else if (al_equal(op, "rdtsc")) {
             return int64_t{68};
           } else if (al_equal(op, "ror-ri32")) {
@@ -4696,6 +4700,8 @@ template <typename A = AlVal>
       case int64_t{233}:
       case int64_t{234}:
       case int64_t{237}:
+      case int64_t{243}:
+      case int64_t{244}:
       {
         return nullptr;
       }
@@ -7452,6 +7458,14 @@ template <typename A = AlVal>
       case int64_t{242}:
       {
         return xa_gas_xx("  sha1msg2 ", al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins));
+      }
+      case int64_t{243}:
+      {
+        return "  rep stosb\n";
+      }
+      case int64_t{244}:
+      {
+        return "  rep stosq\n";
       }
       case int64_t{161}:
       {

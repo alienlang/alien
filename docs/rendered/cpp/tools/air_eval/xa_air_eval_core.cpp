@@ -3819,6 +3819,12 @@ template <typename Kt = AlVal, typename Vt = AlVal>
     return XaaeAnyList{int64_t{65488}, nullptr};
   } else if (al_equal(name, "arena-depth")) {
     return XaaeAnyList{int64_t{65496}, nullptr};
+  } else if (al_equal(name, "arena-epoch")) {
+    return XaaeAnyList{int64_t{70112}, nullptr};
+  } else if (al_equal(name, "arena-epoch-gen")) {
+    return XaaeAnyList{int64_t{70120}, nullptr};
+  } else if (al_equal(name, "arena-epochs")) {
+    return XaaeAnyList{int64_t{72192}, nullptr};
   } else if (al_equal(name, "errbuf")) {
     return XaaeAnyList{int64_t{65536}, nullptr};
   } else if (al_equal(name, "efw")) {
@@ -3858,6 +3864,8 @@ template <typename Kt = AlVal, typename Vt = AlVal>
     return int64_t{6836};
   } else if (al_equal(name, "arena-stack")) {
     return int64_t{256};
+  } else if (al_equal(name, "arena-epochs")) {
+    return int64_t{64};
   } else if (al_equal(name, "errbuf")) {
     return int64_t{128};
   } else if (al_equal(name, "efw")) {

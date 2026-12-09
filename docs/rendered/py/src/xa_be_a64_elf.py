@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 121 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 123 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1527,8 +1527,9 @@ def xa_be_a64_peep_sink_movz(rev_blks, lbl_m, lin_m, bl_use, trap_live, call_use
 
 # Global 29-bit fixnum liveness + backward DCE + cross-insn retargeting + dead-temp fusion + movz sinking pass.
 # Non-catch `bl`/`blr`/traps keep GC roots `x19..x22` and `x26..x28` live (`477630463`/`477626369`; `rt_gc_entry` scans them); catch adds `x23..x25`.
-def xa_be_a64_peep_dce_retarget(ir, flag_m, call_use_m):
-    sp0 = xa_be_a64_peep_split_blks(
+# `raw-mv-p` keeps `x1..x7` live at every `(ret)` even when `(str-x 31 28 224)` ran earlier in the same block.
+def xa_be_a64_peep_dce_retarget_ex(ir, flag_m, call_use_m, raw_mv_p):
+    sp0 = xa_be_a64_peep_split_blks_ex(
         ir,
         0,
         None,
@@ -1539,6 +1540,7 @@ def xa_be_a64_peep_dce_retarget(ir, flag_m, call_use_m):
         477630463,
         477626369,
         call_use_m,
+        raw_mv_p,
         None,
         {},
         None
@@ -1547,7 +1549,7 @@ def xa_be_a64_peep_dce_retarget(ir, flag_m, call_use_m):
     bl_use = (536350719 if al_truthy(ladr_p) else 477630463)
     trap_live = (536346625 if al_truthy(ladr_p) else 477626369)
     sp = (
-        xa_be_a64_peep_split_blks(
+        xa_be_a64_peep_split_blks_ex(
             ir,
             0,
             None,
@@ -1558,6 +1560,7 @@ def xa_be_a64_peep_dce_retarget(ir, flag_m, call_use_m):
             536350719,
             536346625,
             call_use_m,
+            raw_mv_p,
             None,
             {},
             None
@@ -1579,6 +1582,10 @@ def xa_be_a64_peep_dce_retarget(ir, flag_m, call_use_m):
             else xa_be_a64_peep_sink_movz(rev_blks, lbl_m, lin_m, bl_use, trap_live, call_use_m)
         )
         return xa_be_a64_peep_bwd_all(rblks1, lbl_m, lin_m, bl_use, trap_live, call_use_m, flag_m, None)
+
+# Legacy wrapper for `xa-be-a64-peep-dce-retarget-ex` (`raw-mv-p = nil`).
+def xa_be_a64_peep_dce_retarget(ir, flag_m, call_use_m):
+    return xa_be_a64_peep_dce_retarget_ex(ir, flag_m, call_use_m, None)
 
 # Fast pre-scan for `[x28+224]` MV-marker CFG pass: returns `(cons has-clr-p x28-escaped-p)`.
 def xa_be_a64_mv_prescan(xs, has_clr):
@@ -2474,7 +2481,8 @@ def xa_be_a64_peep_strip_dead_blks(ir):
 
 # Run loop layout, jump-threading, label stripping, forward edge/const/tag/range peephole (with optional `sv-m`),
 # unreachable-block stripping, global 29-bit liveness DCE/retarget/fusion/movz-sinking, and CFG `[x28+224]` MV-clear DSE.
-def xa_be_a64_peephole_core_sv(ir_list, safe_slot_min, has_jtbl_p, call_use_m, sv_m):
+# When `raw-mv-p` is true, suppresses single-GPR `ret1-m` folds and preserves `x1..x7` at every `(ret)`.
+def xa_be_a64_peephole_core_sv_ex(ir_list, safe_slot_min, has_jtbl_p, call_use_m, sv_m, raw_mv_p):
     if (ir_list is None):
         return ir_list
     else:
@@ -2483,7 +2491,14 @@ def xa_be_a64_peephole_core_sv(ir_list, safe_slot_min, has_jtbl_p, call_use_m, s
         info = xa_be_a64_peep_label_info_ex(ir1, {}, {}, {}, {}, {})
         ir1s = xa_be_a64_peep_strip_unref_lbls(ir1, nth(0, info))
         x16_ok = al_bool((not al_truthy(xa_be_a64_peep_x16_ue_p(ir1s, None))))
-        cfg = [nth(0, info), nth(1, info), nth(2, info), nth(3, info), sv_m, x16_ok]
+        cfg = [
+            nth(0, info),
+            nth(1, info),
+            ({} if al_truthy(raw_mv_p) else nth(2, info)),
+            nth(3, info),
+            sv_m,
+            x16_ok
+        ]
         ir2 = xa_be_a64_peep_run_r6(
             ir1s,
             cfg,
@@ -2503,8 +2518,12 @@ def xa_be_a64_peephole_core_sv(ir_list, safe_slot_min, has_jtbl_p, call_use_m, s
         )
         ir2d = xa_be_a64_peep_strip_dead_blks(ir2)
         flag_m2 = nth(1, xa_be_a64_peep_label_info_ex(ir2d, {}, {}, {}, {}, {}))
-        ir3 = xa_be_a64_peep_dce_retarget(ir2d, flag_m2, call_use_m)
+        ir3 = xa_be_a64_peep_dce_retarget_ex(ir2d, flag_m2, call_use_m, raw_mv_p)
         return xa_be_a64_peep_mvclr_opt(ir3, sv_m)
+
+# Legacy wrapper for `xa-be-a64-peephole-core-sv-ex` (`raw-mv-p = nil`).
+def xa_be_a64_peephole_core_sv(ir_list, safe_slot_min, has_jtbl_p, call_use_m, sv_m):
+    return xa_be_a64_peephole_core_sv_ex(ir_list, safe_slot_min, has_jtbl_p, call_use_m, sv_m, None)
 
 # Run jump-threading, label stripping, local peephole, and global 29-bit liveness DCE/retarget/fusion (without final LDP/STP pairing).
 def xa_be_a64_peephole_core(ir_list, safe_slot_min, has_jtbl_p, call_use_m):

@@ -994,6 +994,8 @@ fn xav_amir_step_regs(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: i64,
                 (op == 53) ||
                 (op == 54) ||
                 (op == 55) ||
+                (op == 243) ||
+                (op == 244) ||
                 (op == 71) ||
                 (op == 79) ||
                 (op == 92) ||
@@ -2924,7 +2926,13 @@ pub fn xav_amir_jtbl_find_mov(imap: XaiInstVec, start_idx: i64, cur_idx: i64, ds
             } else {
                 None
             }
-        } else if ((op == 9) || (op == 59) || (op == 53) || (op == 54) || (op == 55)) {
+        } else if ((op == 9) ||
+            (op == 59) ||
+            (op == 53) ||
+            (op == 54) ||
+            (op == 55) ||
+            (op == 243) ||
+            (op == 244)) {
             None
         } else if (!((xav_gpr_write_superset(ins) & xav_bit(dst_reg)) == 0)) {
             None
@@ -3847,8 +3855,8 @@ fn xav_amir_pre_insts(insts: Val, idx: i64, fname: String, code_lbls: XaiStrSet,
     } else {
         let ins = head(insts);
         let alen = (if pairp(ins) { xav_list_len(ins) } else { -1 });
-        if (!((alen > 0) && numberp(head(ins)) && (head(ins) >= 0) && (head(ins) <= 242))) {
-            (concat(fname, "@", idx.to_string(), ": malformed IR instruction (expected a proper list headed by an opcode 0..242): ", ins.to_string()), code_lbls, owners, dup_err, ll)
+        if (!((alen > 0) && numberp(head(ins)) && (head(ins) >= 0) && (head(ins) <= 244))) {
+            (concat(fname, "@", idx.to_string(), ": malformed IR instruction (expected a proper list headed by an opcode 0..244): ", ins.to_string()), code_lbls, owners, dup_err, ll)
         } else if ((!(al_eq(head(ins), 0))) || (alen < 2)) {
             xav_amir_pre_insts(tail(insts), al_wrap((idx + 1)), fname, code_lbls, owners, dup_err, ll)
         } else {

@@ -314,6 +314,8 @@ private fun xaBeA64RtDataGlobalsBaseCore(): Any? {
         listOf("u64", 0L),
         listOf("lbl", "rt_nur_rsv_end"),
         listOf("u64", 0L),
+        listOf("lbl", "rt_arena_epoch_gen"),
+        listOf("u64", 0L),
         listOf("lbl", "rt_const_frozen"),
         listOf("u64", 0L),
         listOf("lbl", "rt_perm_lock"),

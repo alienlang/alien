@@ -270,6 +270,8 @@ private func xavAmirMayWriteSlotP(_ ins: [Any], _ off: Int64) -> Bool {
         op == 53 ||
         op == 54 ||
         op == 55 ||
+        op == 243 ||
+        op == 244 ||
         op == 72 ||
         op == 73 ||
         op == 74 ||
@@ -362,6 +364,8 @@ private func xavAmirTrapLeafBlkP(_ imap: XaiInstVec, _ idx: Int64, _ end: Int64,
             op == 53 ||
             op == 54 ||
             op == 55 ||
+            op == 243 ||
+            op == 244 ||
             op == 148) {
             return nil
         } else if (op == 1 && (xavI2(ins) == 4 || xavI2(ins) == 5)) {
@@ -561,6 +565,8 @@ private func xavAmirIsrSlotOkP(_ imap: XaiInstVec, _ i: Int64, _ n: Int64, _ sav
             op == 53 ||
             op == 54 ||
             op == 55 ||
+            op == 243 ||
+            op == 244 ||
             op == 59 ||
             op == 60 ||
             op == 103 ||
@@ -620,7 +626,7 @@ private func xavAmirTsvInsOkP(_ imap: XaiInstVec, _ i: Int64, _ si: Int64, _ off
     let ins = imap[i]
     let op = ins.0
     let n = Int64(imap.count)
-    if (op == 53 || op == 54 || op == 55 || op == 72 || op == 73 || op == 74) {
+    if (op == 53 || op == 54 || op == 55 || op == 243 || op == 244 || op == 72 || op == 73 || op == 74) {
         return nil
     } else if ins == [1, 4, 5] {
         return ((i + 2) < n && imap[i + 1] == [19, 5] && xavAmirTsvExitP(imap[i + 2], lmap))
@@ -2431,6 +2437,8 @@ private func xavEnvXRead(_ ins: [Any], _ op: Int64, _ s: [Any], _ ext: Int64, _ 
             op == 71 ||
             op == 54 ||
             op == 55 ||
+            op == 243 ||
+            op == 244 ||
             !(xw == 0))) {
         return (s, xavEnvUnbounded())
     } else if mk >= 1 {
@@ -3899,6 +3907,8 @@ private func xavAmirIpraScanInsts(_ insts: [Any], _ idx: Int64, _ blkStart: Int6
         if (op == 53 ||
             op == 54 ||
             op == 55 ||
+            op == 243 ||
+            op == 244 ||
             op == 59 ||
             op == 70 ||
             op == 71 ||

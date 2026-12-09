@@ -2628,6 +2628,8 @@ def xaire_packed_rt_spec(rname: str):
             return cons(5, u8_vec_copy)
         case "rt_b_u8_vec_fill" | "rt_fbip_u8_vec_fill":
             return cons(4, u8_vec_fill)
+        case "rt_b_u8_vec_eq_range":
+            return cons(5, u8_vec_eq_range)
         case "rt_b_u8_vec_sum":
             return cons(1, u8_vec_sum)
         case "rt_b_u8_vec_find":

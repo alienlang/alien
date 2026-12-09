@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 55 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 56 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2045,12 +2045,113 @@ func xaBeA64Selftest() any {
 	}
 }
 
+// Verify AArch64 `raw-mv` peephole/liveness/RCS invariants: `(str-x 31 28 224)` after an unknown call must NEVER kill
+// live `x1..x7` return lanes, enable `ret1-m` `fold-mov-cmp-br`, or narrow the RCS/peephole `ret` exit-live masks.
+// Every case also runs the legacy (`raw-mv-p = nil`) path and requires it to differ, so no check passes vacuously.
+func xaBeA64RawMvPeepSelftest() any {
+	dceIr := []any{
+		[]any{alSym("lbl"), "rmv_dce"},
+		[]any{alSym("bl"), "xfn_rmv_callee"},
+		[]any{alSym("str-x"), 31, 28, 224},
+		[]any{alSym("movz"), 1, 5, 0},
+		[]any{alSym("movz"), 2, 7, 0},
+		[]any{alSym("ret")},
+	}
+	dceRmv := xaBeA64PeepholeCoreSvEx(dceIr, -1000000000, true, nil, nil, true)
+	dceSv := xaBeA64PeepholeCoreSvEx(dceIr, -1000000000, true, nil, nil, nil)
+	r1Ir := []any{
+		[]any{alSym("lbl"), "rmv_ret1"},
+		[]any{alSym("mov-rr"), 1, 0},
+		[]any{alSym("cmp-i"), 1, 0},
+		[]any{alSym("bcond"), "eq", 10},
+		[]any{alSym("movz"), 1, 9, 0},
+		[]any{alSym("ret")},
+		[]any{alSym("lbl"), 10},
+		[]any{alSym("str-x"), 31, 28, 224},
+		[]any{alSym("ret")},
+	}
+	r1Rmv := xaBeA64PeepholeCoreSvEx(r1Ir, -1000000000, true, nil, nil, true)
+	r1Sv := xaBeA64PeepholeCoreSvEx(r1Ir, -1000000000, true, nil, nil, nil)
+	exIr := []any{
+		[]any{alSym("lbl"), "rmv_ex"},
+		[]any{alSym("bl"), "xfn_rmv_callee"},
+		[]any{alSym("str-x"), 31, 28, 224},
+		[]any{alSym("ret")},
+	}
+	pbRmv := alHead(nth(
+		0,
+		xaBeA64PeepSplitBlksEx(
+			exIr,
+			0,
+			nil,
+			nil,
+			nil,
+			0,
+			0,
+			477630463,
+			477626369,
+			nil,
+			true,
+			nil,
+			map[any]any{},
+			nil,
+		),
+	))
+	pbSv := alHead(nth(
+		0,
+		xaBeA64PeepSplitBlksEx(
+			exIr,
+			0,
+			nil,
+			nil,
+			nil,
+			0,
+			0,
+			477630463,
+			477626369,
+			nil,
+			nil,
+			nil,
+			map[any]any{},
+			nil,
+		),
+	))
+	rbRmv := alHead(alHead(xaBeA64RcsSplitBlksEx(exIr, 0, nil, nil, nil, 0, 0, 0, nil, true, map[any]any{}, nil)))
+	rbSv := alHead(alHead(xaBeA64RcsSplitBlksEx(exIr, 0, nil, nil, nil, 0, 0, 0, nil, nil, map[any]any{}, nil)))
+	return alAnd(
+		xaBeA64IrHasExactOpP(dceRmv, []any{alSym("movz"), 1, 5, 0}),
+		func() any {
+			return alAnd(
+				xaBeA64IrHasExactOpP(dceRmv, []any{alSym("movz"), 2, 7, 0}),
+				func() any {
+					return alAnd(
+						(!(alTruthy(xaBeA64IrHasExactOpP(dceSv, []any{alSym("movz"), 1, 5, 0})))),
+						func() any {
+							return alAnd(
+								xaBeA64IrHasExactOpP(r1Rmv, []any{alSym("mov-rr"), 1, 0}),
+								func() any {
+									return ((!(alTruthy(xaBeA64IrHasExactOpP(r1Sv, []any{alSym("mov-rr"), 1, 0})))) &&
+										(nth(5, pbRmv) == 536346879) &&
+										(nth(5, pbSv) == 536346625) &&
+										(nth(5, rbRmv) == 536346879) &&
+										(nth(5, rbSv) == 536346625))
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
 // Check segment of `xa-be-a64-selftest`: Encoder bit-pattern spot checks
 // Evaluates bindings `_r16-pair` through `_e4d` in order and returns the list (lmod cmod0 fmap irs ir-arith ir-reg mfr mfn cas-ir) consumed by later checks.
 // local
 func xaBeA64SelftestEncoderBitPatternSpot() any {
 	_r16Pair := func() any { if alTruthy(xaBeA64R16PairSelftest()) { return true }; return func() any { panic("a64 R16 pairing selftest failed") }() }()
 	_r16Branch := func() any { if alTruthy(xaBeA64R16BranchSelftest()) { return true }; return func() any { panic("a64 R16 branch range selftest failed") }() }()
+	_rawMvPeep := func() any { if alTruthy(xaBeA64RawMvPeepSelftest()) { return true }; return func() any { panic("a64 raw-mv peephole selftest failed") }() }()
 	_acrBssCheck := func() any { if alTruthy(xaBeA64AcrBssSelftest()) { return true }; return func() any { panic("a64 ACR BSS layout selftest failed") }() }()
 	_tailFrameCheck := xaBeX64TailFrameSelftest(true)
 	_localPeepCheck := func() any { if alTruthy(xaBeA64R5LocalPeepSelftest()) { return true }; return func() any { panic("a64 R5 local peephole selftest failed") }() }()

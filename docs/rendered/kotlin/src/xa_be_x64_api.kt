@@ -185,7 +185,7 @@ fun xaBeX64ShSlotTouch(ins: Any?, off: Any?, groot: Any?): Any? {
                 return null
             }
         }
-        54L, 55L, 59L -> {
+        54L, 55L, 59L, 243L, 244L -> {
             return "use"
         }
         else -> {
