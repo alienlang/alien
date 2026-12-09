@@ -1691,6 +1691,81 @@
                "missing xa-cli-main entry")))
     t))
 
+
+;; Verify [SUBSYS-MOD-COUNT] catches stale lib/<subsys>/ and lib/os*.aln counts (and [COMPILER-MOD-COUNT] checks AGENTS.md),
+;; while allowing exact counts, fences, HTML comments, and subset phrases, and failing closed on lib/ symlinks.
+(def- test-sync-subsys-mod-count-doc ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (repo (cat work "/smc-repo"))
+         (_d0 (r13-exec (list "mkdir" "-p" (cat repo "/docs") (cat repo "/lib/ml/sub") (cat repo "/lib/db_mobile"))))
+         (_m1 (write-file (cat repo "/lib/ml/a.aln") "(module a)\n"))
+         (_m2 (write-file (cat repo "/lib/ml/b.aln") "(module b)\n"))
+         (_m3 (write-file (cat repo "/lib/ml/sub/c.aln") "(module c)\n"))
+         (_d1 (write-file (cat repo "/lib/db_mobile/x.aln") "(module x)\n"))
+         (_d2 (write-file (cat repo "/lib/db_mobile/y.aln") "(module y)\n"))
+         (_o1 (write-file (cat repo "/lib/os.aln") "(module os)\n"))
+         (_o2 (write-file (cat repo "/lib/os_vfs.aln") "(module os_vfs)\n"))
+         (_mk (write-file (cat repo "/Makefile")
+                "COMPILER_MODULES := $(addprefix src/xa_,a.aln b.aln acr_c.aln)\n"))
+         (_dr (write-file (cat repo "/docs/README.md")
+                (cat "# Docs\n\n"
+                     "- [ML Guide](ML-GUIDE.md)\n"
+                     "- Landed across 5 modules in `lib/db_mobile/`.\n")))
+         (_rm (write-file (cat repo "/README.md")
+                (cat "# Repo\n\n"
+                     "- Directories: `lib/ml/`, `lib/db_mobile/`\n"
+                     "- **ML (`lib/ml/`, 2 modules)**\n"
+                     "- **OS (`lib/os*.aln`, **1** modules)**\n"
+                     "- Overflow (`lib/ml/`, 999999999999999999999999 modules)\n")))
+         (_mg (write-file (cat repo "/docs/ML-GUIDE.md")
+                "# ML\n\n- Library (`lib/ml/`, 2 `.aln` modules total)\n"))
+         (_ag (write-file (cat repo "/AGENTS.md")
+                "# Agents\n\n- All 4 compiler modules (the 3 core modules and the 1 opt-in ACR modules)\n"))
+         (r-bad (r13-exec (list runner script "--root" repo "--check")))
+         (e-bad (nth 2 r-bad))
+         (_1 (r13-assert (and (fx= (nth 0 r-bad) 1)
+                              (r13-contains e-bad "[SUBSYS-MOD-COUNT] README.md:4: stale `lib/ml/` module count '2' (live lib/ has 3)")
+                              (r13-contains e-bad "[SUBSYS-MOD-COUNT] README.md:5: stale `lib/os*.aln` module count '1' (live lib/ has 2)")
+                              (r13-contains e-bad "[SUBSYS-MOD-COUNT] README.md:6: stale `lib/ml/` module count '1000000000' (live lib/ has 3)")
+                              (r13-contains e-bad "[SUBSYS-MOD-COUNT] docs/README.md:4: stale `lib/db_mobile/` module count '5' (live lib/ has 2)")
+                              (r13-contains e-bad "[SUBSYS-MOD-COUNT] docs/ML-GUIDE.md:3: stale `lib/ml/` module count '2' (live lib/ has 3)")
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] AGENTS.md:3: stale compiler module count '4'")
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] AGENTS.md:3: stale core compiler module count '3'"))
+               "sync-doc-hygiene catches stale subsystem module counts and AGENTS.md compiler module counts"
+               (cat (nth 1 r-bad) e-bad)))
+         ;; Positive: exact counts pass; fences, indented code, HTML comments, and subset phrases do not trigger.
+         (_dr2 (write-file (cat repo "/docs/README.md")
+                 (cat "# Docs\n\n"
+                      "- [ML Guide](ML-GUIDE.md)\n"
+                      "- Landed across **2** modules in `lib/db_mobile/`.\n")))
+         (_rm2 (write-file (cat repo "/README.md")
+                 (cat "# Repo\n\n"
+                      "- Directories: `lib/ml/`, `lib/db_mobile/`\n"
+                      "- **ML (`lib/ml/`, 3 modules)**\n"
+                      "- **OS (`lib/os*.aln`, 2 modules)**\n"
+                      "- All 2 pure ml modules in `lib/ml/` (3 modules total)\n"
+                      "- Example: ``lib/ml/`` 99 modules\n"
+                      "<!-- (`lib/ml/`, 99 modules) -->\n\n"
+                      "    (`lib/ml/`, 88 modules)\n\n"
+                      "```md\n(`lib/ml/`, 77 modules)\n```\n")))
+         (_mg2 (write-file (cat repo "/docs/ML-GUIDE.md")
+                 "# ML\n\n- Library (`lib/ml/`, 3 `.aln` modules total)\n"))
+         (_ag2 (write-file (cat repo "/AGENTS.md")
+                 "# Agents\n\n- All 3 compiler modules (the 2 core modules and the 1 opt-in ACR modules)\n"))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_2 (r13-assert (fx= (nth 0 r-ok) 0)
+               "sync-doc-hygiene passes with exact subsystem module counts, fences, comments, and subset phrases"
+               (cat (nth 1 r-ok) (nth 2 r-ok))))
+         ;; Fail-closed on symlink inside lib/<subsys>/.
+         (_sl (r13-exec (list "ln" "-s" (cat repo "/lib/ml/a.aln") (cat repo "/lib/ml/link.aln"))))
+         (r-sl (r13-exec (list runner script "--root" repo "--check")))
+         (_3 (r13-assert (and (fx= (nth 0 r-sl) 1)
+                              (r13-contains (nth 2 r-sl) "[SYMLINK] lib/ml/link.aln"))
+               "sync-doc-hygiene fails closed on symlink inside lib/<subsys>/"
+               (cat (nth 1 r-sl) (nth 2 r-sl)))))
+    t))
+
 ;; Run all R13 script, setup-deps, and ML-runner regression checks inside a private scratch dir and return marker.
 (def main () -> str (!io !fs !exec !try)
   (let* ((root (sys-getcwd))
@@ -1710,6 +1785,7 @@
                  (test-sync-rendered-lang-doc root work)
                  (test-sync-rendered-lang-doc-edges root work)
                  (test-sync-compiler-mod-count-doc root work)
+                 (test-sync-subsys-mod-count-doc root work)
                  (test-readme-icon-table root work)
                  (test-readme-icon-table-hardening root work)
                  (test-sync-no-table-policy root work)
