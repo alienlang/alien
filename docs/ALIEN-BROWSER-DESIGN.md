@@ -732,7 +732,7 @@ Reproducible quiet-window benchmarks comparing:
 ## Runnable Implementation & Verification
 
 - Examples & WebAssembly quickstart: [`examples/alien_browser/README.md`](../examples/alien_browser/README.md) (6 stripped zero-import Wasm32 profiles: Lean Web `2.61 MiB` / `1.03 MiB` gz9, Lazy JS `1.47 MiB` / `584 KiB` gz9, Lazy Media `2.18 MiB` / `887 KiB` gz9, Full 46-export `5.51 MiB` / `2.17 MiB` gz9, Slim `1.03 MiB` / `419 KiB` gz9, Core `525 KiB` / `219 KiB` gz9; Wave 19E native mobile `--release --aot-only --a11y-strict` with `ios-arm64.o` `34,514 B` / `13,587 B` gz9, `-24.2%` vs Apple Clang `-O2`, and `lint-a11y = 0`).
-- Unified test & Lean 4 proof runner (V13, **18/18** gates, **490** public / **511** total Lean 4.36.0 `0 sorry` proofs, **816/816** security assertions, **7.5M** fuzz trials, **74** offline corpus pages covering authored V13 fixtures and real-world captures): `./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln`
+- Unified test & Lean 4 proof runner (V14, **19/19** gates, **543** public / **564** total Lean 4.36.0 `0 sorry` proofs, **934/934** security assertions, **8.0M** fuzz trials, **82** offline corpus pages covering authored V14 fixtures and real-world captures): `./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln`
 
 ---
 

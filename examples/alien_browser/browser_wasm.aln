@@ -172,7 +172,7 @@
   (if (fx< out-cap 0)
     -1
     (with-arena
-      (match (osb/browser-os-boot 1 "wasm-playground")
+      (match (osb/browser-os-boot-v2 1 "wasm-playground")
         ((res/Err e)
          (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
         ((res/Ok bs0)
@@ -180,9 +180,9 @@
            ((res/Err e)
             (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
            ((res/Ok bs1)
-            (write-out (cat "{\"ok\":true,\"version\":\"13.0\",\"domains\":20,\"objects\":47,\"pool_slots\":8,\"recycled_slot\":\"tab-0\",\"next_nav_id\":"
+            (write-out (cat "{\"ok\":true,\"version\":\"14.0\",\"domains\":20,\"objects\":60,\"objects_v2\":60,\"caps_v2\":218,\"pool_slots\":12,\"recycled_slot\":\"tab-0\",\"next_nav_id\":"
                             (str (osb/browserosstate-next-nav-id bs1))
-                            ",\"lean4_theorems\":490,\"security_assertions\":816,\"wasm_tier\":\"3-tier-lazy\",\"anet5\":true,\"bm25_omnibox\":true,\"wal_format\":\"ADML-v1\",\"wasm_profile\":\"full\",\"aosn1_backend\":3,\"aosd1_confined\":true"
+                            ",\"lean4_theorems\":543,\"security_assertions\":934,\"wasm_tier\":\"3-tier-lazy\",\"anet5\":true,\"anet_v2_manifest\":true,\"bm25_omnibox\":true,\"alienfs_opfs\":true,\"reader_ai_lazy\":true,\"wal_format\":\"ADML-v1\",\"wasm_profile\":\"full\",\"aosn1_backend\":3,\"aosd1_confined\":true"
                             ",\"codecs\":[\"jpeg\",\"png\",\"gif\",\"webp-lossless\",\"bmp\",\"svg\",\"wav-pcm\",\"flac-pcm\",\"pdf\",\"zstd\",\"brotli\",\"gzip\"]}")
                        out-buf out-cap))))))))
 
@@ -316,7 +316,16 @@
 (export-c "browser_audit_url_json" browser-audit-url-json
   ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
 
+(def browser-web-status-json ((out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (fx< out-cap 0)
+    -1
+    (write-out "{\"ok\":true,\"version\":\"14.0\",\"domains\":20,\"objects\":60,\"objects_v2\":60,\"caps_v2\":218,\"pool_slots\":12,\"lean4_theorems\":543,\"security_assertions\":934,\"wasm_tier\":\"3-tier-lazy\",\"anet5\":true,\"anet_v2_manifest\":true,\"bm25_omnibox\":true,\"alienfs_opfs\":true,\"reader_ai_lazy\":true,\"wal_format\":\"ADML-v1\",\"wasm_profile\":\"full\",\"aosn1_backend\":3,\"aosd1_confined\":true}"
+               out-buf out-cap)))
+
 (export-c "browser_os_status_json" browser-os-status-json
+  ((out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_web_status_json" browser-web-status-json
   ((out-buf c-ptr) (out-cap i64)) -> i64)
 
 (export-c "browser_interactive_click_json" browser-interactive-click-json

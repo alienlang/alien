@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 253 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 254 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -352,10 +352,62 @@ pub fn xa_air_opt_loop_rec_n(h: Val, fx: Val, lim: i64) -> Val {
     }
 }
 
-/// True when header parameter `vn` (at index k) is passed back unchanged by the latch.
+/// Incoming edge arguments for a parameter `u` of a non-header body block of `lp`, or nil.
+pub fn xa_air_opt_loop_join_in_args(u: Val, lp: Val, fx: Val) -> Val {
+    let site = if al_truthy(&(xa_air_opt_licm_var_p(u))) {
+        xa_air_opt_licm_site(nth(1, u), fx[2], fx[0])
+    } else {
+        None
+    };
+    let m = (if (pairp(site) && (nth(1, site)).is_none()) { nth(0, site) } else { None });
+    let mb = (if numberp(m) { al_vec_ref(fx[0], m) } else { None });
+    let as_ = if (mb.is_none() || (m == lp[0]) || (!lp[1].contains_key(m))) {
+        sym("no")
+    } else {
+        xa_air_opt_loop_in_args(xa_air_opt_loop_param_idx(xa_air_blk_params(mb), nth(1, u), 0), fx[3].get(m), fx[0], xa_air_blk_name(mb), None)
+    };
+    if (al_eq(as_, sym("no")) || as_.is_none()) {
+        None
+    } else {
+        as_
+    }
+}
+
+/// True when every operand of worklist `ws` equals `want`, directly or through non-header body joins of `lp`.
+pub fn xa_air_opt_loop_inv_wl(ws: Val, want: Val, lp: Val, fx: Val, seen: Val, n: i64) -> Val {
+    if ws.is_none() {
+        true
+    } else if (head(ws) == want) {
+        xa_air_opt_loop_inv_wl(tail(ws), want, lp, fx, seen, n)
+    } else if ((n > 16) || (!al_truthy(&(xa_air_opt_licm_var_p(head(ws)))))) {
+        None
+    } else if seen.contains_key(nth(1, head(ws))) {
+        xa_air_opt_loop_inv_wl(tail(ws), want, lp, fx, seen, n)
+    } else {
+        let as_ = xa_air_opt_loop_join_in_args(head(ws), lp, fx);
+        if as_.is_none() {
+            None
+        } else {
+            xa_air_opt_loop_inv_wl(append(as_, tail(ws)), want, lp, fx, map_put(seen, nth(1, head(ws)), true), al_wrap((n + 1)))
+        }
+    }
+}
+
+/// True when header parameter `vn` (at index k) is passed back unchanged by the latch (directly or through
+/// non-header body joins, as xa-air-opt-loop-fwd's merged latch).
 pub fn xa_air_opt_loop_inv_param_p(vn: Val, lp: Val, fx: Val) -> Val {
     let k = xa_air_opt_loop_param_idx(xa_air_blk_params(al_vec_ref(fx[0], lp[0])), vn, 0);
-    ((k >= 0) && (nth(k, lp[6]) == vec![sym("var"), vn]))
+    let la = (if (k < 0) { None } else { nth(k, lp[6]) });
+    let want = vec![sym("var"), vn];
+    if (k >= 0) {
+        if (la == want) {
+            true
+        } else {
+            xa_air_opt_loop_inv_wl(vec![la], want, lp, fx, HashMap::new(), 0)
+        }
+    } else {
+        None
+    }
 }
 
 /// Fresh materialization state over the `taken` name map.
@@ -932,38 +984,38 @@ pub fn xa_air_opt_loop_plain_step(u: Val, p: Val, pval: Val, fx: Val) -> Val {
     }
 }
 
-/// Plain step shared by the arguments that every in-edge passes for the parameter `u` of a non-header body block (a
-/// merged latch, xa-air-opt-loop-fwd), or nil.
-pub fn xa_air_opt_loop_join_step(u: Val, p: Val, pval: Val, lp: Val, fx: Val) -> Val {
-    let site = if al_truthy(&(xa_air_opt_licm_var_p(u))) {
-        xa_air_opt_licm_site(nth(1, u), fx[2], fx[0])
-    } else {
-        None
-    };
-    let m = (if (pairp(site) && (nth(1, site)).is_none()) { nth(0, site) } else { None });
-    let mb = (if numberp(m) { al_vec_ref(fx[0], m) } else { None });
-    let as_ = if (mb.is_none() || (m == lp[0]) || (!lp[1].contains_key(m))) {
-        sym("no")
-    } else {
-        xa_air_opt_loop_in_args(xa_air_opt_loop_param_idx(xa_air_blk_params(mb), nth(1, u), 0), fx[3].get(m), fx[0], xa_air_blk_name(mb), None)
-    };
-    if (al_eq(as_, sym("no")) || as_.is_none()) {
-        None
-    } else {
-        xa_air_opt_loop_same_step(as_, p, pval, fx, None)
-    }
-}
-
-/// The plain step (xa-air-opt-loop-plain-step) every operand of `as` has, seeded by `c`, or nil.
-pub fn xa_air_opt_loop_same_step(as_: Val, p: Val, pval: Val, fx: Val, c: Val) -> Val {
-    if as_.is_none() {
-        c
-    } else {
-        let c1 = xa_air_opt_loop_plain_step(head(as_), p, pval, fx);
-        if (numberp(c1) && (c.is_none() || (c == c1))) {
-            xa_air_opt_loop_same_step(tail(as_), p, pval, fx, c1)
+/// Step `(c ovf-p slow-rs)` shared by every operand of worklist `ws` (walking non-header body joins of `lp`), each
+/// operand a plain step (or, when `pval`, an overflow-merge step) with the same step `c`, or nil.
+pub fn xa_air_opt_loop_join_iv(ws: Val, p: Val, pval: Val, lp: Val, fx: Val, c: Val, ovf: Val, rs: Val, seen: Val, n: i64) -> Val {
+    if ws.is_none() {
+        if numberp(c) {
+            vec![c, ovf, rs]
         } else {
             None
+        }
+    } else if ((n > 16) || (!al_truthy(&(xa_air_opt_licm_var_p(head(ws)))))) {
+        None
+    } else {
+        let a = head(ws);
+        let c1 = xa_air_opt_loop_plain_step(a, p, pval, fx);
+        let ov = if (numberp(c1) || (!al_truthy(&(pval)))) {
+            None
+        } else {
+            xa_air_opt_loop_ovf_step(a, lp, p, fx)
+        };
+        if (numberp(c1) && (c.is_none() || (c == c1))) {
+            xa_air_opt_loop_join_iv(tail(ws), p, pval, lp, fx, c1, ovf, rs, seen, n)
+        } else if (pairp(ov) && (c.is_none() || (c == nth(0, ov)))) {
+            xa_air_opt_loop_join_iv(tail(ws), p, pval, lp, fx, nth(0, ov), true, append(nth(1, ov), rs), seen, n)
+        } else if seen.contains_key(nth(1, a)) {
+            xa_air_opt_loop_join_iv(tail(ws), p, pval, lp, fx, c, ovf, rs, seen, n)
+        } else {
+            let nx = xa_air_opt_loop_join_in_args(a, lp, fx);
+            if nx.is_none() {
+                None
+            } else {
+                xa_air_opt_loop_join_iv(append(nx, tail(ws)), p, pval, lp, fx, c, ovf, rs, map_put(seen, nth(1, a), true), al_wrap((n + 1)))
+            }
         }
     }
 }
@@ -1098,16 +1150,29 @@ pub fn xa_air_opt_loop_iv_x(lp: Val, fx: Val, gm: i64) -> Val {
     } else {
         let u = nth(k, lp[6]);
         let c1 = xa_air_opt_loop_plain_step(u, pn, pval, fx);
-        let c0 = (if (numberp(c1) || (gm == 0)) { c1 } else { xa_air_opt_loop_join_step(u, pn, pval, lp, fx) });
-        let ov = if (numberp(c0) || (!al_truthy(&(pval)))) {
+        let ov0 = if (numberp(c1) || (!al_truthy(&(pval)))) {
             None
         } else {
             xa_air_opt_loop_ovf_step(u, lp, pn, fx)
         };
-        let c = (if pairp(ov) { nth(0, ov) } else { c0 });
+        let jv = if (numberp(c1) || pairp(ov0) || (gm == 0)) {
+            None
+        } else {
+            {
+                let as_ = xa_air_opt_loop_join_in_args(u, lp, fx);
+                if as_.is_none() {
+                    None
+                } else {
+                    xa_air_opt_loop_join_iv(as_, pn, pval, lp, fx, None, None, None, HashMap::new(), 0)
+                }
+            }
+        };
+        let c = (if numberp(c1) { c1 } else { (if pairp(ov0) { nth(0, ov0) } else { (if pairp(jv) { nth(0, jv) } else { None }) }) });
+        let ovp = (if pairp(ov0) { true } else { (if pairp(jv) { nth(1, jv) } else { None }) });
+        let rs = (if pairp(ov0) { nth(1, ov0) } else { (if pairp(jv) { nth(2, jv) } else { None }) });
         if (al_truthy(&(nth(9, g))) && numberp(c) && (!((c & al_wrap((c - 1))) == 0))) {
             None
-        } else if (numberp(c0) || pairp(ov)) {
+        } else if numberp(c) {
             vec![
                 k,
                 pn,
@@ -1117,8 +1182,8 @@ pub fn xa_air_opt_loop_iv_x(lp: Val, fx: Val, gm: i64) -> Val {
                 c,
                 nth(3, g),
                 nth(4, g),
-                (if numberp(c0) { sym("add") } else { sym("ovf") }),
-                (if numberp(c0) { None } else { nth(1, ov) }),
+                (if al_truthy(&(ovp)) { sym("ovf") } else { sym("add") }),
+                rs,
                 nth(0, g),
                 nth(5, g),
                 nth(6, g),
@@ -3745,19 +3810,47 @@ pub fn xa_air_opt_loop_fwd_rm(ps: Val, blocks: Val, bm: Val, rm: Val) -> Val {
     }
 }
 
+/// True when block `tgt` is reachable from worklist `wl` without passing through blocks `s1` or `s2`.
+pub fn xa_air_opt_loop_reaches_p(wl: Val, tgt: i64, s1: i64, s2: i64, fx: Val, seen: Val) -> Val {
+    if wl.is_none() {
+        None
+    } else {
+        let b = head(wl);
+        if (!numberp(b)) {
+            xa_air_opt_loop_reaches_p(tail(wl), tgt, s1, s2, fx, seen)
+        } else if (b == tgt) {
+            true
+        } else if ((b == s1) || (b == s2) || seen.contains_key(b)) {
+            xa_air_opt_loop_reaches_p(tail(wl), tgt, s1, s2, fx, seen)
+        } else {
+            xa_air_opt_loop_reaches_p(xa_air_opt_loop_ref_ids(xa_air_opt_loop_blk_refs(al_vec_ref(fx[0], b)), fx[1], tail(wl)), tgt, s1, s2, fx, map_put(seen, b, true))
+        }
+    }
+}
+
 /// BCE of a loop of header `h` with the latches `ls`, rebuilt by xa-air-opt-loop-fwd: first with every latch merged
 /// (the paths of one loop body), then (two latches) with each latch in turn, largest natural loop first, closing an
-/// inner loop: (new-fn . header-names) for the first that versions, else nil. `cs` lists the candidate predecessor
-/// sets; an inner loop, whose dispatch runs on every outer iteration, needs at least `mn` (4) checks to pay for it.
+/// inner loop whose guard exit reaches the separated outer latch: (new-fn . header-names) or nil. `cs` lists
+/// `(preds . outer-latch)` candidates; an inner loop needs at least `mn` (4) checks to pay for its per-outer-trip guard.
 pub fn xa_air_opt_loop_sep_bce(cs: Val, fn_: Val, fx: Val, h: i64, mn: i64) -> Val {
     if cs.is_none() {
         None
     } else {
-        let f1 = xa_air_opt_loop_fwd(fn_, fx, h, head(cs));
+        let cand = head(cs);
+        let f1 = xa_air_opt_loop_fwd(fn_, fx, h, head(cand));
         let fx1 = xa_air_opt_loop_fcx(f1);
         let lp = (if fx1.is_none() { None } else { xa_air_opt_loop_rec_n(h, fx1, 128) });
         let iv = (if ((!lp.is_none()) && numberp(lp[4])) { xa_air_opt_loop_iv_x(lp, fx1, 2) } else { None });
-        let r = (if iv.is_none() { None } else { xa_air_opt_loop_bce_n(f1, fx1, lp, iv, mn) });
+        let ok = if (!iv.is_none()) {
+            if tail(cand).is_none() {
+                true
+            } else {
+                xa_air_opt_loop_reaches_p(vec![fx1[1].get(nth(1, iv[7]))], tail(cand), h, lp[4], fx1, HashMap::new())
+            }
+        } else {
+            None
+        };
+        let r = (if (!al_truthy(&(ok))) { None } else { xa_air_opt_loop_bce_n(f1, fx1, lp, iv, mn) });
         if r.is_none() {
             xa_air_opt_loop_sep_bce(tail(cs), fn_, fx, h, 4)
         } else {
@@ -3766,27 +3859,30 @@ pub fn xa_air_opt_loop_sep_bce(cs: Val, fn_: Val, fx: Val, h: i64, mn: i64) -> V
     }
 }
 
-/// Candidate predecessor sets of xa-air-opt-loop-sep-bce for header `h` with latches `ls`: all latches, then, for two
-/// latches only, each by decreasing natural-loop instruction count with every other predecessor of h (splitting more
-/// latches, as radix-4 FFT stages, nests short inner trips behind a dispatch per outer trip and measured slower).
+/// Candidate `(preds . outer-latch)` entries of xa-air-opt-loop-sep-bce for header `h` with latches `ls`: all latches
+/// merged (`outer-latch` nil), then, for two latches only, each by decreasing natural-loop size with every other pred.
 pub fn xa_air_opt_loop_sep_sets(ls: Val, fx: Val, h: i64) -> Val {
     cons(
-        ls,
+        cons(ls, None),
         if pairp(tail(tail(ls))) {
             None
         } else {
-            xa_air_opt_loop_sep_each(xa_air_opt_loop_by_size(ls, fx, h, None), fx[3].get(h), None)
+            {
+                let ord = xa_air_opt_loop_by_size(ls, fx, h, None);
+                let ps = fx[3].get(h);
+                vec![
+                    cons(
+                        xa_air_opt_licm_outside_preds(ps, map_put(HashMap::new(), nth(0, ord), true), None),
+                        nth(1, ord)
+                    ),
+                    cons(
+                        xa_air_opt_licm_outside_preds(ps, map_put(HashMap::new(), nth(1, ord), true), None),
+                        nth(0, ord)
+                    )
+                ]
+            }
         }
     )
-}
-
-/// Predecessor lists `ps` without each latch of `ls` in turn.
-pub fn xa_air_opt_loop_sep_each(ls: Val, ps: Val, acc: Val) -> Val {
-    if ls.is_none() {
-        reverse(acc)
-    } else {
-        xa_air_opt_loop_sep_each(tail(ls), ps, cons(xa_air_opt_licm_outside_preds(ps, map_put(HashMap::new(), head(ls), true), None), acc))
-    }
 }
 
 /// Latches `ls` of header `h` by decreasing natural-loop size, inserted as (latch size) into `acc`.

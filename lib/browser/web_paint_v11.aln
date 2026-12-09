@@ -17,7 +17,8 @@
           img-fit-dims mask-pwd predecode-inline-imgs merge-imgs
           extract-base-origin extract-base-nofrag resolve-href-raw
           collapse-ws-go clean-line-ws? chunk-text
-          format-ctl-info-json format-focus-ctl-json focus-next-ctl-json focus-next-ctl-clipped-json format-box-click-p
+          format-ctl-info-json format-focus-ctl-json focus-next-ctl-json focus-next-ctl-clipped-json
+          format-box-click-p find-text-json-p find-ctl-idx-p
           list-split-rev list-rev-prepend)
 
   (import result :as res)
@@ -182,25 +183,37 @@
   (def (list-split-rev a) ((bs (list a)) (k i64) (acc (list a))) -> (pair (list a) (list a))
     (if (or (fx<= k 0) (null bs)) (cons acc bs) (list-split-rev (cdr bs) (fx- k 1) (cons (car bs) acc))))
 
-  ;; --- Low-level RGBA buffer painting primitives ---
+  ;; --- Low-level RGBA buffer painting primitives (zero-alloc exponential doubling + 2D blit) ---
 
-  ;; Opaque RGBA span of rw pixels built by doubling (memcpy-sized row fills).
-  (def- span-of ((rw i64) (rgba i64)) -> str
-    (let* ((sb (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 4) (fxand (fxshr rgba 24) 255))
-                                                                         (fxand (fxshr rgba 16) 255))
-                                                     (fxand (fxshr rgba 8) 255))
-                                  255)))
-      (double-span (strbuf-to-str sb) (fx* rw 4))))
+  ;; Pack opaque RGBA (0xRRGGBBAA with alpha forced 255) into little-endian u32 pixel word.
+  (def- rgba-le-opaque ((rgba i64)) -> i64
+    (fxor (fxand (fxshr rgba 24) 255)
+          (fxor (fxshl (fxand (fxshr rgba 16) 255) 8)
+                (fxor (fxshl (fxand (fxshr rgba 8) 255) 16) (fxshl 255 24)))))
 
-  ;; s doubled until it reaches need bytes.
-  (def- double-span ((s str) (need i64)) -> str
-    (if (fx>= (len s) need) (sub s 0 need) (double-span (cat s s) need)))
-
-  ;; Copy span into rows [y, y1) at column x0 in ONE `u8-vec-copy-str-2d` call.
-  (def- copy-rows! ((buf !u8-vec) (w i64) (y i64) (y1 i64) (x0 i64) (span str)) -> !u8-vec
-    (if (or (fx>= y y1) (fx<= (len span) 0))
+  ;; Exponentially double a seeded prefix of `have` bytes at `base` until `want` bytes are filled (0 heap allocs).
+  (def- fill-double! ((buf !u8-vec) (base i64) (have i64) (want i64)) -> !u8-vec
+    (if (fx>= have want)
       buf
-      (u8-vec-copy-str-2d buf (fxshl (fx+ (fx* y w) x0) 2) (fxshl w 2) (fx- y1 y) span)))
+      (let* ((rem (fx- want have))
+             (step (if (fx< have rem) have rem))
+             ((b1 !u8-vec) (u8-vec-copy buf (fx+ base have) buf base step)))
+        (fill-double! b1 base (fx+ have step) want))))
+
+  ;; Fill a contiguous span of `nbytes` bytes (multiple of 4) at `base` with opaque RGBA in place (0 heap allocs).
+  (def- fill-span! ((buf !u8-vec) (base i64) (nbytes i64) (rgba i64)) -> !u8-vec
+    (if (fx< nbytes 4)
+      buf
+      (let (((b1 !u8-vec) (u8-vec-set-u32 buf base (rgba-le-opaque rgba))))
+        (fill-double! b1 base 4 nbytes))))
+
+  ;; Fill opaque rectangle [x0, x1) x [y0, y1) in place with zero heap allocations (1 span + 1 u8-vec-blit-2d).
+  (def- fill-opaque-rows! ((buf !u8-vec) (w i64) (x0 i64) (y0 i64) (rw i64) (rh i64) (rgba i64)) -> !u8-vec
+    (let* ((stride (fxshl w 2)) (rbytes (fxshl rw 2)) (off0 (fxshl (fx+ (fx* y0 w) x0) 2)))
+      (if (fx= rw w)
+        (fill-span! buf off0 (fx* rbytes rh) rgba)
+        (let (((b1 !u8-vec) (fill-span! buf off0 rbytes rgba)))
+          (if (fx> rh 1) (u8-vec-blit-2d b1 (fx+ off0 stride) stride b1 off0 0 rbytes (fx- rh 1)) b1)))))
 
   ;; Alpha-blend n pixels from byte offset off.
   (def- blend-px! ((buf !u8-vec) (off i64) (n i64) (rr i64) (gg i64) (bb i64) (aa i64)) -> !u8-vec
@@ -220,12 +233,12 @@
                               (fxand (fxshr rgba 8) 255) (fxand rgba 255))
                    w (fx+ y 1) y1 x0 n rgba)))
 
-  ;; Fill the clipped rectangle [x0, x1) x [y0, y1) (memcpy rows when opaque, blended otherwise).
+  ;; Fill the clipped rectangle [x0, x1) x [y0, y1) (zero-alloc in-place blit when opaque, blended otherwise).
   (def fill-rect! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rgba i64)) -> !u8-vec
     (let ((a (ws/clampi x0 0 w)) (b (ws/clampi y0 0 h)) (c (ws/clampi x1 0 w)) (d (ws/clampi y1 0 h)) (aa (fxand rgba 255)))
       (cond
         ((or (fx>= a c) (fx>= b d) (fx= aa 0)) buf)
-        ((fx= aa 255) (copy-rows! buf w b d a (span-of (fx- c a) rgba)))
+        ((fx= aa 255) (fill-opaque-rows! buf w a b (fx- c a) (fx- d b) rgba))
         (t (blend-rows! buf w b d a (fx- c a) rgba)))))
 
   ;; Fill rectangle intersected strictly with `clip` (for `overflow: hidden/scroll/auto` containers).
@@ -565,6 +578,22 @@
                (draw-text! b1 w h f slot px txt (fx+ x0 (ws/imax 0 (fx/ (fx- (fx- x1 x0) tw) 2))) y0 (fx- y1 y0) fg (clip-inter clip x0 y0 x1 y1))))
             ((fx= k 4)
              (paint-input-box! buf w h s f slot px x0 y0 x1 y1 rad bg bdr bpx fg txt op clip))
+            ((fx= k 8)
+             (let* ((bh (ws/imax 2 (fx- y1 y0))) (bw (ws/imax 4 (fx- x1 x0)))
+                    (tr (ws/imin rad (fx/ bh 2)))
+                    ((b1 !u8-vec) (surface-clip! buf w h x0 y0 x1 y1 tr bg bdr (ws/imax 1 bpx) clip))
+                    (ins (ws/imax 1 s)) (ix0 (fx+ x0 ins)) (iy0 (fx+ y0 ins))
+                    (ix1 (fx- x1 ins)) (iy1 (fx- y1 ins)) (iw (ws/imax 0 (fx- ix1 ix0))))
+               (cond
+                 ((fx<= iw 0) b1)
+                 ((fx< fpx 0)
+                  (let* ((seg (ws/imin iw (ws/imax (fx* 16 s) (fx/ iw 3))))
+                         (fx0 (fx+ ix0 (fx/ (fx- iw seg) 2))))
+                    (fill-rrect-clip! b1 w h fx0 iy0 (ws/imin ix1 (fx+ fx0 seg)) iy1 (ws/imin tr (fx/ (ws/imax 2 (fx- iy1 iy0)) 2)) fg clip)))
+                 ((fx= fpx 0) b1)
+                 (t
+                  (let ((fw (ws/clampi (fx/ (fx* iw (ws/clampi fpx 0 100)) 100) (ws/imin iw (fx* 3 s)) iw)))
+                    (fill-rrect-clip! b1 w h ix0 iy0 (fx+ ix0 fw) iy1 (ws/imin tr (fx/ (ws/imax 2 (fx- iy1 iy0)) 2)) fg clip))))))
             (t
              (let* (((b1 !u8-vec) (surface-clip! buf w h x0 y0 x1 y1 rad bg bdr bpx clip)) (tw (phys-w f slot px txt)))
                (draw-text! b1 w h f slot px txt (fx+ x0 (ws/imax (fx* 6 s) (fx/ (fx- (fx- x1 x0) tw) 2))) y0 (fx- y1 y0) fg (clip-inter clip x0 y0 x1 y1)))))))))
@@ -987,4 +1016,44 @@
         ((fx> (len href) 0) (cat "{\"kind\":\"link\",\"href\":\"" (wm/web-json-escape href) "\"}"))
         ((and (fx> (len did) 0) (has js-st (cat "c:" did)))
          (cat "{\"kind\":\"js\",\"click\":\"" (wm/web-json-escape did) "\"}"))
-        (t "{\"kind\":\"none\"}")))))
+        (t "{\"kind\":\"none\"}"))))
+
+  ;; Find control index by exact id scanning forward, or -1.
+  (def (find-ctl-idx-p c) ((cs (vec c)) (i i64) (n i64) (cid str) (gid (fn (c) str))) -> i64
+    (cond ((fx>= i n) -1) ((equal (funcall gid (at cs i)) cid) i) (t (find-ctl-idx-p cs (fx+ i 1) n cid gid))))
+
+  ;; UTF-8-safe snippet cut at or before `cap` bytes.
+  (def- utf8-cut-p ((s str) (cap i64)) -> i64
+    (let ((n (len s)))
+      (if (fx<= n cap) n
+        (let ((k cap))
+          (if (and (fx> k 0) (fx= (fxand (byte s k) 192) 128))
+            (if (and (fx> k 1) (fx= (fxand (byte s (fx- k 1)) 192) 128))
+              (if (and (fx> k 2) (fx= (fxand (byte s (fx- k 2)) 192) 128)) (fx- k 3) (fx- k 2))
+              (fx- k 1))
+            k)))))
+
+  ;; Case-insensitive substring search across text boxes (query <= 256 B, <= 64 matches, <= 4 MiB scanned).
+  (def- (find-text-go-p b) ((bs (vec b)) (i i64) (n i64) (qlo str) (qlen i64) (cnt i64) (scanned i64) (sb !strbuf)
+                            (gx (fn (b) i64)) (gy (fn (b) i64)) (gw (fn (b) i64)) (gh (fn (b) i64))
+                            (gt (fn (b) str))) -> (pair i64 str)
+    (if (or (fx>= i n) (fx>= cnt 64) (fx>= scanned 4194304))
+      (cons cnt (strbuf-to-str sb))
+      (let* ((bx (at bs i)) (txt (funcall gt bx)) (tlen (len txt)) (sc1 (fx+ scanned tlen)))
+        (if (or (fx< tlen qlen) (fx< (string-find (bytes-ascii-downcase txt) qlo 0) 0))
+          (find-text-go-p bs (fx+ i 1) n qlo qlen cnt sc1 sb gx gy gw gh gt)
+          (let* ((snip (if (fx> tlen 120) (sub txt 0 (utf8-cut-p txt 120)) txt))
+                 ((s1 !strbuf) (if (fx= cnt 0) sb (strbuf-push-byte! sb 44)))
+                 ((s2 !strbuf) (strbuf-push-str! s1 (cat "{\"x\":" (str (funcall gx bx)) ",\"y\":" (str (funcall gy bx))
+                                                         ",\"w\":" (str (funcall gw bx)) ",\"h\":" (str (funcall gh bx))
+                                                         ",\"snippet\":\"" (wm/web-json-escape snip) "\"}"))))
+            (find-text-go-p bs (fx+ i 1) n qlo qlen (fx+ cnt 1) sc1 s2 gx gy gw gh gt))))))
+
+  (def (find-text-json-p b) ((bs (vec b)) (query str)
+                             (gx (fn (b) i64)) (gy (fn (b) i64)) (gw (fn (b) i64)) (gh (fn (b) i64))
+                             (gt (fn (b) str))) -> str
+    (let* ((qlo (bytes-ascii-downcase (ws/trim query))) (qlen (len qlo)))
+      (cond ((fx= qlen 0) "{\"ok\":true,\"count\":0,\"matches\":[]}")
+            ((fx> qlen 256) "{\"ok\":false,\"count\":0,\"matches\":[]}")
+            (t (let ((r (find-text-go-p bs 0 (len bs) qlo qlen 0 0 (strbuf-new 256) gx gy gw gh gt)))
+                 (cat "{\"ok\":true,\"count\":" (str (car r)) ",\"matches\":[" (cdr r) "]}")))))))

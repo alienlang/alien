@@ -142235,10 +142235,37 @@ TG U2 ^ !TG0 xA8w
       nil
       (vec h body bids (car latches) pre hname la pa))))
 
-;; True when header parameter `vn` (at index k) is passed back unchanged by the latch.
+;; Incoming edge arguments for a parameter `u` of a non-header body block of `lp`, or nil.
+(def xa-air-opt-loop-join-in-args (u lp fx)
+  (let* ((site (if (xa-air-opt-licm-var-p u) (xa-air-opt-licm-site (nth 1 u) (vec-ref fx 2) (vec-ref fx 0)) nil))
+         (m (if (and (pairp site) (null (nth 1 site))) (nth 0 site) nil))
+         (mb (if (numberp m) (vec-ref (vec-ref fx 0) m) nil))
+         (as (if (or (null mb) (fx= m (vec-ref lp 0)) (not (has (vec-ref lp 1) m)))
+               'no
+               (xa-air-opt-loop-in-args (xa-air-opt-loop-param-idx (xa-air-blk-params mb) (nth 1 u) 0)
+                 (get (vec-ref fx 3) m) (vec-ref fx 0) (xa-air-blk-name mb) nil))))
+    (if (or (eq as 'no) (null as)) nil as)))
+
+;; True when every operand of worklist `ws` equals `want`, directly or through non-header body joins of `lp`.
+(def xa-air-opt-loop-inv-wl (ws want lp fx seen (n i64))
+  (cond
+    ((null ws) t)
+    ((equal (car ws) want) (xa-air-opt-loop-inv-wl (cdr ws) want lp fx seen n))
+    ((or (fx> n 16) (not (xa-air-opt-licm-var-p (car ws)))) nil)
+    ((has seen (nth 1 (car ws))) (xa-air-opt-loop-inv-wl (cdr ws) want lp fx seen n))
+    (t
+     (let ((as (xa-air-opt-loop-join-in-args (car ws) lp fx)))
+       (if (null as)
+         nil
+         (xa-air-opt-loop-inv-wl (append as (cdr ws)) want lp fx (put seen (nth 1 (car ws)) t) (fx+ n 1)))))))
+
+;; True when header parameter `vn` (at index k) is passed back unchanged by the latch (directly or through
+;; non-header body joins, as xa-air-opt-loop-fwd's merged latch).
 (def xa-air-opt-loop-inv-param-p (vn lp fx)
-  (let ((k (xa-air-opt-loop-param-idx (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0))) vn 0)))
-    (and (fx>= k 0) (equal (nth k (vec-ref lp 6)) (list 'var vn)))))
+  (let* ((k (xa-air-opt-loop-param-idx (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0))) vn 0))
+         (la (if (fx< k 0) nil (nth k (vec-ref lp 6))))
+         (want (list 'var vn)))
+    (and (fx>= k 0) (or (equal la want) (xa-air-opt-loop-inv-wl (list la) want lp fx (map) 0)))))
 
 ;;; ============================================================================
 ;;; 3. Invariant Materialization at the Loop Entry
@@ -142549,24 +142576,27 @@ TG U2 ^ !TG0 xA8w
          nil)))
     (t nil)))
 
-;; Plain step shared by the arguments that every in-edge passes for the parameter `u` of a non-header body block (a
-;; merged latch, xa-air-opt-loop-fwd), or nil.
-(def xa-air-opt-loop-join-step (u p pval lp fx)
-  (let* ((site (if (xa-air-opt-licm-var-p u) (xa-air-opt-licm-site (nth 1 u) (vec-ref fx 2) (vec-ref fx 0)) nil))
-         (m (if (and (pairp site) (null (nth 1 site))) (nth 0 site) nil))
-         (mb (if (numberp m) (vec-ref (vec-ref fx 0) m) nil))
-         (as (if (or (null mb) (fx= m (vec-ref lp 0)) (not (has (vec-ref lp 1) m)))
-               'no
-               (xa-air-opt-loop-in-args (xa-air-opt-loop-param-idx (xa-air-blk-params mb) (nth 1 u) 0)
-                 (get (vec-ref fx 3) m) (vec-ref fx 0) (xa-air-blk-name mb) nil))))
-    (if (or (eq as 'no) (null as)) nil (xa-air-opt-loop-same-step as p pval fx nil))))
-
-;; The plain step (xa-air-opt-loop-plain-step) every operand of `as` has, seeded by `c`, or nil.
-(def xa-air-opt-loop-same-step (as p pval fx c)
-  (if (null as)
-    c
-    (let ((c1 (xa-air-opt-loop-plain-step (car as) p pval fx)))
-      (if (and (numberp c1) (or (null c) (equal c c1))) (xa-air-opt-loop-same-step (cdr as) p pval fx c1) nil))))
+;; Step `(c ovf-p slow-rs)` shared by every operand of worklist `ws` (walking non-header body joins of `lp`), each
+;; operand a plain step (or, when `pval`, an overflow-merge step) with the same step `c`, or nil.
+(def xa-air-opt-loop-join-iv (ws p pval lp fx c ovf rs seen (n i64))
+  (cond
+    ((null ws) (if (numberp c) (list c ovf rs) nil))
+    ((or (fx> n 16) (not (xa-air-opt-licm-var-p (car ws)))) nil)
+    (t
+     (let* ((a (car ws))
+            (c1 (xa-air-opt-loop-plain-step a p pval fx))
+            (ov (if (or (numberp c1) (not pval)) nil (xa-air-opt-loop-ovf-step a lp p fx))))
+       (cond
+         ((and (numberp c1) (or (null c) (equal c c1)))
+          (xa-air-opt-loop-join-iv (cdr ws) p pval lp fx c1 ovf rs seen n))
+         ((and (pairp ov) (or (null c) (equal c (nth 0 ov))))
+          (xa-air-opt-loop-join-iv (cdr ws) p pval lp fx (nth 0 ov) t (append (nth 1 ov) rs) seen n))
+         ((has seen (nth 1 a)) (xa-air-opt-loop-join-iv (cdr ws) p pval lp fx c ovf rs seen n))
+         (t
+          (let ((nx (xa-air-opt-loop-join-in-args a lp fx)))
+            (if (null nx)
+              nil
+              (xa-air-opt-loop-join-iv (append nx (cdr ws)) p pval lp fx c ovf rs (put seen (nth 1 a) t) (fx+ n 1))))))))))
 
 ;; Classifies one incoming edge `q -> M` of an overflow-merge latch value: ('fast c flag) for `(l.fix.word w)` of a
 ;; `l.add.ovf` result, ('slow r flag) when q is reached only from the true arm of `br flag` in block r, else nil.
@@ -142653,13 +142683,18 @@ TG U2 ^ !TG0 xA8w
       nil
       (let* ((u (nth k (vec-ref lp 6)))
              (c1 (xa-air-opt-loop-plain-step u pn pval fx))
-             (c0 (if (or (numberp c1) (fx= gm 0)) c1 (xa-air-opt-loop-join-step u pn pval lp fx)))
-             (ov (if (or (numberp c0) (not pval)) nil (xa-air-opt-loop-ovf-step u lp pn fx)))
-             (c (if (pairp ov) (nth 0 ov) c0)))
+             (ov0 (if (or (numberp c1) (not pval)) nil (xa-air-opt-loop-ovf-step u lp pn fx)))
+             (jv (if (or (numberp c1) (pairp ov0) (fx= gm 0))
+                   nil
+                   (let ((as (xa-air-opt-loop-join-in-args u lp fx)))
+                     (if (null as) nil (xa-air-opt-loop-join-iv as pn pval lp fx nil nil nil (map) 0)))))
+             (c (cond ((numberp c1) c1) ((pairp ov0) (nth 0 ov0)) ((pairp jv) (nth 0 jv)) (t nil)))
+             (ovp (or (pairp ov0) (and (pairp jv) (nth 1 jv))))
+             (rs (cond ((pairp ov0) (nth 1 ov0)) ((pairp jv) (nth 2 jv)) (t nil))))
         (cond
           ((and (nth 9 g) (numberp c) (not (fx= (fxand c (fx- c 1)) 0))) nil)
-          ((or (numberp c0) (pairp ov))
-           (vec k pn pval x (nth 2 g) c (nth 3 g) (nth 4 g) (if (numberp c0) 'add 'ovf) (if (numberp c0) nil (nth 1 ov))
+          ((numberp c)
+           (vec k pn pval x (nth 2 g) c (nth 3 g) (nth 4 g) (if ovp 'ovf 'add) rs
                 (nth 0 g) (nth 5 g) (nth 6 g) (nth 7 g) (nth 8 g) (nth 9 g)))
           (t nil))))))
 
@@ -144354,32 +144389,48 @@ TG U2 ^ !TG0 xA8w
     rm
     (xa-air-opt-loop-fwd-rm (cdr ps) blocks bm (put rm (car ps) (xa-air-opt-loop-retarget (vec-ref blocks (car ps)) bm nil nil)))))
 
+;; True when block `tgt` is reachable from worklist `wl` without passing through blocks `s1` or `s2`.
+(def xa-air-opt-loop-reaches-p (wl (tgt i64) (s1 i64) (s2 i64) fx seen)
+  (if (null wl)
+    nil
+    (let ((b (car wl)))
+      (cond
+        ((not (numberp b)) (xa-air-opt-loop-reaches-p (cdr wl) tgt s1 s2 fx seen))
+        ((fx= b tgt) t)
+        ((or (fx= b s1) (fx= b s2) (has seen b)) (xa-air-opt-loop-reaches-p (cdr wl) tgt s1 s2 fx seen))
+        (t (xa-air-opt-loop-reaches-p
+             (xa-air-opt-loop-ref-ids (xa-air-opt-loop-blk-refs (vec-ref (vec-ref fx 0) b)) (vec-ref fx 1) (cdr wl))
+             tgt s1 s2 fx (put seen b t)))))))
+
 ;; BCE of a loop of header `h` with the latches `ls`, rebuilt by xa-air-opt-loop-fwd: first with every latch merged
 ;; (the paths of one loop body), then (two latches) with each latch in turn, largest natural loop first, closing an
-;; inner loop: (new-fn . header-names) for the first that versions, else nil. `cs` lists the candidate predecessor
-;; sets; an inner loop, whose dispatch runs on every outer iteration, needs at least `mn` (4) checks to pay for it.
+;; inner loop whose guard exit reaches the separated outer latch: (new-fn . header-names) or nil. `cs` lists
+;; `(preds . outer-latch)` candidates; an inner loop needs at least `mn` (4) checks to pay for its per-outer-trip guard.
 (def xa-air-opt-loop-sep-bce (cs fn fx (h i64) (mn i64))
   (if (null cs)
     nil
-    (let* ((f1 (xa-air-opt-loop-fwd fn fx h (car cs)))
+    (let* ((cand (car cs))
+           (f1 (xa-air-opt-loop-fwd fn fx h (car cand)))
            (fx1 (xa-air-opt-loop-fcx f1))
            (lp (if (null fx1) nil (xa-air-opt-loop-rec-n h fx1 128)))
            (iv (if (and (not (null lp)) (numberp (vec-ref lp 4))) (xa-air-opt-loop-iv-x lp fx1 2) nil))
-           (r (if (null iv) nil (xa-air-opt-loop-bce-n f1 fx1 lp iv mn))))
+           (ok (and (not (null iv))
+                    (or (null (cdr cand))
+                        (xa-air-opt-loop-reaches-p (list (get (vec-ref fx1 1) (nth 1 (vec-ref iv 7))))
+                          (cdr cand) h (vec-ref lp 4) fx1 (map)))))
+           (r (if (not ok) nil (xa-air-opt-loop-bce-n f1 fx1 lp iv mn))))
       (if (null r) (xa-air-opt-loop-sep-bce (cdr cs) fn fx h 4) r))))
 
-;; Candidate predecessor sets of xa-air-opt-loop-sep-bce for header `h` with latches `ls`: all latches, then, for two
-;; latches only, each by decreasing natural-loop instruction count with every other predecessor of h (splitting more
-;; latches, as radix-4 FFT stages, nests short inner trips behind a dispatch per outer trip and measured slower).
+;; Candidate `(preds . outer-latch)` entries of xa-air-opt-loop-sep-bce for header `h` with latches `ls`: all latches
+;; merged (`outer-latch` nil), then, for two latches only, each by decreasing natural-loop size with every other pred.
 (def xa-air-opt-loop-sep-sets (ls fx (h i64))
-  (cons ls
-    (if (pairp (cdr (cdr ls))) nil (xa-air-opt-loop-sep-each (xa-air-opt-loop-by-size ls fx h nil) (get (vec-ref fx 3) h) nil))))
-
-;; Predecessor lists `ps` without each latch of `ls` in turn.
-(def xa-air-opt-loop-sep-each (ls ps acc)
-  (if (null ls)
-    (reverse acc)
-    (xa-air-opt-loop-sep-each (cdr ls) ps (cons (xa-air-opt-licm-outside-preds ps (put (map) (car ls) t) nil) acc))))
+  (cons (cons ls nil)
+    (if (pairp (cdr (cdr ls)))
+      nil
+      (let ((ord (xa-air-opt-loop-by-size ls fx h nil))
+            (ps (get (vec-ref fx 3) h)))
+        (list (cons (xa-air-opt-licm-outside-preds ps (put (map) (nth 0 ord) t) nil) (nth 1 ord))
+              (cons (xa-air-opt-licm-outside-preds ps (put (map) (nth 1 ord) t) nil) (nth 0 ord)))))))
 
 ;; Latches `ls` of header `h` by decreasing natural-loop size, inserted as (latch size) into `acc`.
 (def xa-air-opt-loop-by-size (ls fx (h i64) acc)
@@ -150405,7 +150456,8 @@ TG U2 ^ !TG0 xA8w
                                            (fx= (xa-air-opt-loop-st-n m "lv_mw2" 'lv-wdisp) 1)
                                            (fx= (xa-air-opt-loop-st-n m "lv_mw2" 'lv-wfh) 1))
               "lv-mw2-slp")
-            (xa-air-opt-licm-st-check (xa-air-opt-lv-st-unforce-ok m "lv_mw2") "lv-mw2-unforce"))
+            (xa-air-opt-licm-st-check (xa-air-opt-lv-st-unforce-ok m "lv_mw2") "lv-mw2-unforce")
+            (xa-air-opt-licm-st-check (xa-air-opt-lv-st-mbce-ok) "lv-mbce-merged-latch-ovf-tramp"))
           (xa-air-opt-bw-selftest))))))
 
 ;;; ============================================================================
@@ -150618,6 +150670,131 @@ TG U2 ^ !TG0 xA8w
     (t
      (let ((r (xa-air-opt-loop-ffi-cond1 (car fcks) lp iv fx am ep st seen)))
        (if (null r) nil (xa-air-opt-loop-ffi-conds (cdr fcks) lp iv fx am ep (car r) (cdr r)))))))
+
+;;; ============================================================================
+;;; 6. Post-PWF Back-Edge Identity Jump-Trampoline Collapse
+;;; ============================================================================
+
+;; True when `args` forwards `ps` unchanged (`((var p0) ... (var pk))`) and (when `uses` is non-nil) every param has
+;; at most one operand use.
+(def xa-air-opt-lv-id-fwd-p (ps args uses)
+  (cond
+    ((and (null ps) (null args)) t)
+    ((or (null ps) (null args)) nil)
+    ((let ((pn (xa-air-v-param-name (car ps))))
+       (and (equal (car args) (list 'var pn))
+            (or (null uses) (let ((c (get uses pn))) (and (numberp c) (fx<= c 1))))))
+     (xa-air-opt-lv-id-fwd-p (cdr ps) (cdr args) uses))
+    (t nil)))
+
+;; True when any non-entry block has parameters, 0 insts, no attrs, and a `jump` forwarding its params unchanged.
+(def xa-air-opt-lv-any-tramp-p (blocks b nb)
+  (if (fx>= b nb)
+    nil
+    (let* ((blk (vec-ref blocks b)) (ps (xa-air-blk-params blk))
+           (term (xa-air-blk-term blk)) (targs (if (null term) nil (xa-air-term-args term))))
+      (if (and (pairp ps) (fx= (xa-air-v-ninsts (xa-air-blk-insts blk)) 0) (null (xa-air-blk-attrs blk))
+               (not (null term)) (equal (str (xa-air-term-op term)) "jump") (pairp targs) (null (cdr targs))
+               (eq (xa-air-v-op-tag (car targs)) 'blk-ref) (xa-air-opt-lv-id-fwd-p ps (xa-air-v-op-arg2 (car targs)) nil))
+        t
+        (xa-air-opt-lv-any-tramp-p blocks (fx+ b 1) nb)))))
+
+;; Map of back-edge identity jump trampolines `B -> T` (`b > 0`, 0 insts, no attrs, not irregular, `T != B`, `T`
+;; strictly dominates `B` so `B` dominates no other block and is never a preheader, and `B` forwards single-use params).
+(def xa-air-opt-lv-id-tramps (blocks b nb idom irr uses blkidx m)
+  (if (fx>= b nb)
+    m
+    (let* ((blk (vec-ref blocks b)) (ps (xa-air-blk-params blk))
+           (term (xa-air-blk-term blk)) (targs (if (null term) nil (xa-air-term-args term)))
+           (bref (if (and (pairp ps) (not (has irr b)) (fx= (xa-air-v-ninsts (xa-air-blk-insts blk)) 0)
+                          (null (xa-air-blk-attrs blk)) (not (null term)) (equal (str (xa-air-term-op term)) "jump")
+                          (pairp targs) (null (cdr targs)) (eq (xa-air-v-op-tag (car targs)) 'blk-ref))
+                   (car targs)
+                   nil))
+           (tn (if (null bref) nil (xa-air-v-op-arg1 bref))) (ti (if (null tn) nil (get blkidx tn))))
+      (xa-air-opt-lv-id-tramps blocks (fx+ b 1) nb idom irr uses blkidx
+        (if (and (numberp ti) (not (fx= ti b)) (xa-air-v-dom-p ti b idom)
+                 (xa-air-opt-lv-id-fwd-p ps (xa-air-v-op-arg2 bref) uses))
+          (put m (xa-air-blk-name blk) tn)
+          m)))))
+
+;; Follows trampoline chains in `tm` from `nm` up to `left` steps; returns nil if a cycle or step cap is hit.
+(def xa-air-opt-lv-tramp-tgt (nm tm seen (left i64))
+  (let ((nx (get tm nm)))
+    (cond
+      ((null nx) nm)
+      ((or (fx<= left 0) (has seen nx)) nil)
+      (t (xa-air-opt-lv-tramp-tgt nx tm (put seen nm t) (fx- left 1))))))
+
+;; Resolves every key `ks` of `tm` to its final target, dropping any cycle or self-mapping entry.
+(def xa-air-opt-lv-tramp-res (ks tm acc)
+  (if (null ks)
+    acc
+    (let ((t1 (xa-air-opt-lv-tramp-tgt (car ks) tm (put (map) (car ks) t) 16)))
+      (xa-air-opt-lv-tramp-res (cdr ks) tm (if (or (null t1) (equal t1 (car ks))) acc (put acc (car ks) t1))))))
+
+;; Retargets terminators of `blocks[b..nb-1]` through trampoline map `tm`.
+(def xa-air-opt-lv-tramp-rw (blocks b nb tm acc)
+  (if (fx>= b nb)
+    (xa-air-list-to-vec (reverse acc))
+    (xa-air-opt-lv-tramp-rw blocks (fx+ b 1) nb tm (cons (xa-air-opt-loop-retarget (vec-ref blocks b) tm nil nil) acc))))
+
+;; Collapses back-edge parameterized identity jump trampolines (merged-latch forwarders left by loop BCE) on `loop-opt`
+;; functions of at most 600 blocks (the loop pass's growth limit) after PWF; keeps preheaders (`T` strictly dominates `B`).
+(def xa-air-opt-lv-id-tramp-fn (fn)
+  (let* ((b0 (xa-air-fn-blocks fn)) (n0 (if (vecp b0) (vec-len b0) 0)))
+    (if (or (fx< n0 3) (fx> n0 600) (not (xa-air-opt-loop-enabled-p fn)) (not (xa-air-opt-lv-any-tramp-p b0 1 n0)))
+      fn
+      (let* ((pr0 (xa-air-opt-prune-unreachable-core b0 (xa-air-fn-blkidx fn)))
+             (f0 (if (nth 2 pr0) (xa-air-opt-rebuild-fn fn (car pr0)) fn))
+             (blks (xa-air-fn-blocks f0)) (nb (vec-len blks)) (bi (xa-air-fn-blkidx f0))
+             (cfg (xa-air-pwf-cfg blks 0 nb bi (map) (map))) (idom (nth 2 (xa-air-opt-blks-pri blks bi)))
+             (tm0 (xa-air-opt-lv-id-tramps blks 1 nb idom (cdr cfg) (xa-air-pwf-uses blks 0 nb (map)) bi (map)))
+             (tm (if (fx= (map-len tm0) 0) tm0 (xa-air-opt-lv-tramp-res (map-keys tm0) tm0 (map)))))
+        (if (fx= (map-len tm) 0)
+          fn
+          (let* ((f1 (xa-air-opt-rebuild-fn f0 (xa-air-opt-lv-tramp-rw blks 0 nb tm nil)))
+                 (pr1 (xa-air-opt-prune-unreachable-core (xa-air-fn-blocks f1) (xa-air-fn-blkidx f1)))
+                 (f2 (if (nth 2 pr1) (xa-air-opt-rebuild-fn f1 (car pr1)) f1)))
+            (if (xa-air-opt-loop-fn-ok-p f2) f2 fn)))))))
+
+;; Verifies merged-latch BCE on an entry-block 2-latch loop with invariant params + trampoline collapse, merged-latch
+;; overflow-checked (`l.add.ovf`) IV step forcing, and non-splitting of sibling-branch variable-stride loops.
+(def xa-air-opt-lv-st-mbce-ok ()
+  (let* ((s1 (cat "(air-module mbce_st (attrs privileged) "
+               "(func mbce_hist ((v val ((kind i64-vec))) (w val ((kind i64-vec))) (i val (fix)) (n val (fix)) (acc i64)) -> (i64) (attrs (effects read trap div noreturn) loop-opt) "
+               "(block entry ((v val ((kind i64-vec))) (w val ((kind i64-vec))) (i val (fix)) (n val (fix)) (acc i64)) (attrs loop-header) (= (x i64) (l.val.bits i)) (= (lim i64) (l.val.bits n)) (= (c b1) (l.ge x lim)) (br c done body)) "
+               "(block body () (= (lv i64) (l.load (type i64) v (i 3))) (= (lv8 i64) (l.shl lv (i 3))) (= (ok1 b1) (l.ult x lv8)) (br ok1 r1 oob)) "
+               "(block r1 () (= (e1 i64) (l.loadx (type i64) v x (i 1) (i 11))) (= (m b1) (l.eq e1 (i 1))) (br m hit skip)) "
+               "(block hit () (= (lw i64) (l.load (type i64) w (i 3))) (= (lw8 i64) (l.shl lw (i 3))) (= (ok2 b1) (l.ult x lw8)) (br ok2 r2 oob)) "
+               "(block r2 () (= (e2 i64) (l.loadx (type i64) w x (i 1) (i 11))) (= (a2 i64) (l.add acc e2)) (= (x1 i64) (l.val.bits i)) (= (x2 i64) (l.add x1 (i 8))) (= (nx val) (l.fix.word x2) (attr tag0 t)) (jump entry v w nx n a2)) "
+               "(block skip () (= (x3 i64) (l.add x (i 8))) (= (nx2 val) (l.fix.word x3) (attr tag0 t)) (jump entry v w nx2 n acc)) (block oob () (attrs cold) (trap (sym bounds))) (block done () (ret acc))) "
+               "(func mbce_ovf ((v val ((kind i64-vec))) (i val (fix)) (n val (fix)) (acc i64)) -> (i64) (attrs (effects read write alloc move hp trap div noreturn) loop-opt) "
+               "(block entry ((v val ((kind i64-vec))) (i val (fix)) (n val (fix)) (acc i64)) (jump hdr i acc)) "
+               "(block hdr ((bi val (fix)) (a i64)) (attrs loop-header) (= (x i64) (l.val.bits bi)) (= (lim i64) (l.val.bits n)) (= (c b1) (l.ge x lim)) (br c done b0)) "
+               "(block b0 () (= (lv i64) (l.load (type i64) v (i 3))) (= (lv8 i64) (l.shl lv (i 3))) (= (ok b1) (l.ult x lv8)) (br ok b1 oob)) "
+               "(block b1 () (= (e i64) (l.loadx (type i64) v x (i 1) (i 11))) (= (m b1) (l.eq e (i 0))) (br m l1 l2)) "
+               "(block l1 () (= ((w1 i64) (f1 b1)) (l.add.ovf x (i 8))) (br f1 s1 f1b)) (block f1b () (= (u1 val) (l.fix.word w1) (attr tag0 t)) (jump m1 u1)) "
+               "(block s1 () (attrs cold) (= (u1s val) (call.rt (sym rt_add_ovf) bi (i 8))) (jump m1 u1s)) (block m1 ((n1 val)) (jump hdr n1 a)) "
+               "(block l2 () (= (a2 i64) (l.add a e)) (= ((w2 i64) (f2 b1)) (l.add.ovf x (i 8))) (br f2 s2 f2b)) (block f2b () (= (u2 val) (l.fix.word w2) (attr tag0 t)) (jump m2 u2)) "
+               "(block s2 () (attrs cold) (= (u2s val) (call.rt (sym rt_add_ovf) bi (i 8))) (jump m2 u2s)) (block m2 ((n2 val)) (jump hdr n2 a2)) "
+               "(block oob () (attrs cold) (trap (sym bounds))) (block done () (ret a))) "
+               "(func mbce_sib ((v val ((kind i64-vec))) (i i64) (n i64) (acc i64)) -> (i64) (attrs (effects read trap div noreturn) loop-opt) (block entry ((v val ((kind i64-vec))) (i i64) (n i64) (acc i64)) (jump hdr i acc)) "
+               "(block hdr ((k i64) (a i64)) (attrs loop-header) (= (c b1) (l.ge k n)) (br c done b0)) (block b0 () (= (ln i64) (l.load (type i64) v (i 3))) (= (o0 b1) (l.ult k ln)) (br o0 b1 oob)) "
+               "(block b1 () (= (e0 i64) (l.loadx (type i64) v k (i 8) (i 11))) (= (m b1) (l.eq e0 (i 0))) (br m s2 b2)) (block b2 () (= (o1 b1) (l.ult k ln)) (br o1 b3 oob)) (block b3 () (= (o2 b1) (l.ult k ln)) (br o2 b4 oob)) "
+               "(block b4 () (= (o3 b1) (l.ult k ln)) (br o3 b5 oob)) (block b5 () (= (k1 i64) (l.add k (i 1))) (= (a1 i64) (l.add a e0)) (jump hdr k1 a1)) (block s2 () (= (k2 i64) (l.add k (i 2))) (jump hdr k2 a)) "
+               "(block oob () (attrs cold) (trap (sym bounds))) (block done () (ret a))))"))
+         (pr (xa-air-parse-str s1)) (m0 (if (xa-air-err-p pr) nil (xa-air-opt-loop-mod (cdr pr))))
+         (f1 (if (null m0) nil (xa-air-opt-lv-id-tramp-fn (xa-air-opt-licm-st-find-fn m0 "mbce_hist"))))
+         (f2 (if (null m0) nil (xa-air-opt-lv-id-tramp-fn (xa-air-opt-licm-st-find-fn m0 "mbce_ovf"))))
+         (f3 (if (null m0) nil (xa-air-opt-licm-st-find-fn m0 "mbce_sib")))
+         (m1 (if (or (null f1) (null f2) (null f3)) nil (xa-air-mk-mod "mbce_st" nil (list f1 f2 f3) (xa-air-mod-attrs m0)))))
+    (and (not (null m1)) (not (null (car (xa-air-verify-mod-opts m1 t))))
+         (fx= (xa-air-opt-loop-st-n m1 "mbce_hist" 'loop-header) 2) (fx= (xa-air-opt-loop-st-n m1 "mbce_hist" "l.ult") 2)
+         (not (xa-air-opt-lv-any-tramp-p (xa-air-fn-blocks f1) 1 (vec-len (xa-air-fn-blocks f1))))
+         (fx= (xa-air-opt-loop-st-n m1 "mbce_ovf" 'loop-header) 2) (fx= (xa-air-opt-loop-st-n m1 "mbce_ovf" "l.ult") 1)
+         (fx= (xa-air-opt-loop-st-n m1 "mbce_ovf" "call.rt") 2)
+         (fx= (xa-air-opt-loop-st-n m1 "mbce_sib" 'loop-header) 1))))
 
 ;;; xa_air_opt_loop_bw.aln -- AIR-L straight-line bounds-check window coalescing (Stage-0)
 ;;; Pure vanilla Stage-0 ALIEN dialect: def, let, let*, cond, if, ->>
@@ -159202,9 +159379,9 @@ TG U2 ^ !TG0 xA8w
 ;; merge when edges changed, pruning, DCE, and alloc coalescing, then on `-O2` (`loop-opt`) functions cold-path f64
 ;; box sinking (xa-air-opt-licm-sink-fn), branchless f64 min/max fusion (xa-air-opt-l-fminmax-fn), natural-loop
 ;; invariant code motion (xa-air-opt-licm-fn), on `loop-opt` functions the counted-loop pass (xa-air-opt-loop-fn) and
-;; straight-line bounds-check window coalescing (xa-air-opt-bw-fn), and, last, writable-flag threading between chained
-;; in-place FBIP updates (xa-air-opt-pwf-fn, final CFG); W13-C first drops stale peer facts (xa-air-wproof-peer-drop)
-;; and last revalidates (or demotes) `wproof` sites on the result.
+;; straight-line bounds-check window coalescing (xa-air-opt-bw-fn), writable-flag threading between chained in-place
+;; FBIP updates (xa-air-opt-pwf-fn) and back-edge identity trampoline collapse (xa-air-opt-lv-id-tramp-fn, final CFG);
+;; W13-C first drops stale peer facts (xa-air-wproof-peer-drop) and last revalidates (or demotes) `wproof` sites.
 (def xa-air-opt-l-fn (fn0)
   (let* ((f0 (xa-air-opt-l-fminmax-fn
                (xa-air-opt-l-str-bypass-fn
@@ -159215,7 +159392,7 @@ TG U2 ^ !TG0 xA8w
                       (not (fx= (vec-len (xa-air-fn-blocks f1)) (vec-len (xa-air-fn-blocks f0)))))
                (xa-air-opt-l-fn-core f1)
                f1)))
-    (xa-air-wproof-l-check (xa-air-opt-pwf-fn (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn (xa-air-opt-bw-fn (xa-air-opt-loop-fn (xa-air-opt-l-unroll-scan-fn f2)))))))))
+    (xa-air-wproof-l-check (xa-air-opt-lv-id-tramp-fn (xa-air-opt-pwf-fn (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn (xa-air-opt-bw-fn (xa-air-opt-loop-fn (xa-air-opt-l-unroll-scan-fn f2))))))))))
 
 ;; The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; exact f64 constant folding and
 ;; strength reduction (xa-air-opt-kb-f64-fn) and the known-bits pass (xa-air-opt-kb-fn) run first, so strength

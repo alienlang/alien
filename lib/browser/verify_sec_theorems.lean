@@ -6414,4 +6414,344 @@ theorem wasm_tier_isolation_partition (tier jsImports mediaImports ambientHostIm
   simp only [decide_eq_true_eq] at hok
   omega
 
+-- ============================================================================
+-- Section 44: AlienBrowser V14 Formal Security Invariants (Theorems 439..486)
+-- CSS var()/calc()/math anti-DoS, bounded transform & container-clamped sticky,
+-- JS-DOM V14 dynamic mutation, Promise/Map/Set fuel budgets, AlienFS AOSOPFS1
+-- crash-atomic A/B persistence quotas, and 60-object ANET-v2 manifest ceilings.
+-- ============================================================================
+
+def cssVarCalcOk (varDepth calcDepth calcTokens expandedBytes : Int) : Bool :=
+  decide (0 ≤ varDepth ∧ varDepth ≤ 8 ∧
+          0 ≤ calcDepth ∧ calcDepth ≤ 16 ∧
+          0 ≤ calcTokens ∧ calcTokens ≤ 64 ∧
+          0 ≤ expandedBytes ∧ expandedBytes ≤ 512)
+
+def transformStickyOk (tx ty scalePct stickyDepth : Int) : Bool :=
+  decide (-4096 ≤ tx ∧ tx ≤ 4096 ∧
+          -4096 ≤ ty ∧ ty ≤ 4096 ∧
+          25 ≤ scalePct ∧ scalePct ≤ 400 ∧
+          0 ≤ stickyDepth ∧ stickyDepth ≤ 64)
+
+def clampStickyY (origY topPx h scrollY parentY1 pageH : Int) : Int :=
+  let limY1 := if parentY1 > 0 then min parentY1 pageH else pageH
+  let maxY := max origY (limY1 - max 0 h)
+  let want := scrollY + max 0 (min topPx 4096)
+  max origY (min want maxY)
+
+def jsDomMutV14Ok (createdNodes treeDepth styleProps textBytes : Int) : Bool :=
+  decide (0 ≤ createdNodes ∧ createdNodes ≤ 256 ∧
+          0 ≤ treeDepth ∧ treeDepth ≤ 32 ∧
+          0 ≤ styleProps ∧ styleProps ≤ 64 ∧
+          0 ≤ textBytes ∧ textBytes ≤ 8192)
+
+def promiseCollOk (promises microtasks collEntries ticks : Int) : Bool :=
+  decide (0 ≤ promises ∧ promises ≤ 64 ∧
+          0 ≤ microtasks ∧ microtasks ≤ 64 ∧
+          0 ≤ collEntries ∧ collEntries ≤ 256 ∧
+          0 ≤ ticks ∧ ticks ≤ 8)
+
+def promiseStepFuel (promises microtasks ticks : Int) : Int :=
+  ticks * (promises + microtasks)
+
+def alienfsPersistOk (hasMagic crcOk originBytes totalBytes : Int) : Bool :=
+  decide (hasMagic = 1 ∧ crcOk = 1 ∧
+          32 ≤ originBytes ∧ originBytes ≤ 262144 ∧
+          32 ≤ totalBytes ∧ totalBytes ≤ 4194304 ∧
+          originBytes ≤ totalBytes)
+
+def abSelectGen (validA validB : Bool) (genA genB : Int) : Int :=
+  if validA && validB then max genA genB
+  else if validA then genA
+  else if validB then genB
+  else -1
+
+def anetV2ManifestOk (domains objs caps : Int) : Bool :=
+  decide (domains = 20 ∧ 47 ≤ objs ∧ objs ≤ 64 ∧ 192 ≤ caps ∧ caps ≤ 256)
+
+/-- Theorem 439 (CSS var()/calc() Anti-DoS Soundness). -/
+theorem css_var_calc_soundness (vd cd ct eb : Int)
+    (hok : cssVarCalcOk vd cd ct eb = true) :
+    0 ≤ vd ∧ vd ≤ 8 ∧ 0 ≤ cd ∧ cd ≤ 16 ∧ 0 ≤ ct ∧ ct ≤ 64 ∧ 0 ≤ eb ∧ eb ≤ 512 := by
+  unfold cssVarCalcOk at hok; simp only [decide_eq_true_eq] at hok; omega
+
+/-- Theorem 440 (CSS var() Cycle-Depth Rejection > 8). -/
+theorem css_var_depth_over_cap_rejected (vd cd ct eb : Int) (hov : vd > 8) :
+    cssVarCalcOk vd cd ct eb = false := by
+  unfold cssVarCalcOk; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 441 (CSS calc() Nesting-Depth Rejection > 16). -/
+theorem css_calc_depth_over_cap_rejected (vd cd ct eb : Int) (hov : cd > 16) :
+    cssVarCalcOk vd cd ct eb = false := by
+  unfold cssVarCalcOk; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 442 (CSS calc() Token-Count Rejection > 64). -/
+theorem css_calc_tokens_over_cap_rejected (vd cd ct eb : Int) (hov : ct > 64) :
+    cssVarCalcOk vd cd ct eb = false := by
+  unfold cssVarCalcOk; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 443 (CSS var() Expansion-Bomb Rejection > 512 B). -/
+theorem css_var_expansion_over_cap_rejected (vd cd ct eb : Int) (hov : eb > 512) :
+    cssVarCalcOk vd cd ct eb = false := by
+  unfold cssVarCalcOk; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 444 (CSS var()/calc() Negative Counters Fail Closed). -/
+theorem css_var_calc_negative_rejected (vd cd ct eb : Int)
+    (hneg : vd < 0 ∨ cd < 0 ∨ ct < 0 ∨ eb < 0) :
+    cssVarCalcOk vd cd ct eb = false := by
+  unfold cssVarCalcOk; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 445 (CSS var()/calc() Zero-Work Admission). -/
+theorem css_var_calc_zero_admitted :
+    cssVarCalcOk 0 0 0 0 = true := by
+  decide
+
+/-- Theorem 446 (CSS var()/calc() Downward Monotonicity). -/
+theorem css_var_calc_monotone (vd1 vd2 cd1 cd2 ct1 ct2 eb1 eb2 : Int)
+    (h1 : 0 ≤ vd1) (h2 : vd1 ≤ vd2) (h3 : 0 ≤ cd1) (h4 : cd1 ≤ cd2)
+    (h5 : 0 ≤ ct1) (h6 : ct1 ≤ ct2) (h7 : 0 ≤ eb1) (h8 : eb1 ≤ eb2)
+    (hok : cssVarCalcOk vd2 cd2 ct2 eb2 = true) :
+    cssVarCalcOk vd1 cd1 ct1 eb1 = true := by
+  unfold cssVarCalcOk at *; simp only [decide_eq_true_eq] at *; omega
+
+/-- Theorem 447 (Transform & Sticky Bounds Soundness). -/
+theorem transform_sticky_soundness (tx ty sc sd : Int)
+    (hok : transformStickyOk tx ty sc sd = true) :
+    -4096 ≤ tx ∧ tx ≤ 4096 ∧ -4096 ≤ ty ∧ ty ≤ 4096 ∧
+    25 ≤ sc ∧ sc ≤ 400 ∧ 0 ≤ sd ∧ sd ≤ 64 := by
+  unfold transformStickyOk at hok; simp only [decide_eq_true_eq] at hok; omega
+
+/-- Theorem 448 (Transform Identity Admitted). -/
+theorem transform_identity_admitted :
+    transformStickyOk 0 0 100 0 = true := by
+  decide
+
+/-- Theorem 449 (Transform Translation Overflow Rejected). -/
+theorem transform_tx_overflow_rejected (tx ty sc sd : Int) (hov : tx < -4096 ∨ tx > 4096) :
+    transformStickyOk tx ty sc sd = false := by
+  unfold transformStickyOk; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 450 (Transform Vertical Overflow Rejected). -/
+theorem transform_ty_overflow_rejected (tx ty sc sd : Int) (hov : ty < -4096 ∨ ty > 4096) :
+    transformStickyOk tx ty sc sd = false := by
+  unfold transformStickyOk; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 451 (Transform Degenerate Scale Rejected). -/
+theorem transform_scale_out_of_range_rejected (tx ty sc sd : Int) (hov : sc < 25 ∨ sc > 400) :
+    transformStickyOk tx ty sc sd = false := by
+  unfold transformStickyOk; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 452 (Sticky Nesting Depth Cap Rejected > 64). -/
+theorem sticky_depth_over_cap_rejected (tx ty sc sd : Int) (hov : sd < 0 ∨ sd > 64) :
+    transformStickyOk tx ty sc sd = false := by
+  unfold transformStickyOk; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 453 (Container-Bounded Sticky Lower Bound: never escapes above origY). -/
+theorem clamp_sticky_y_ge_orig (origY topPx h scrollY parentY1 pageH : Int) :
+    origY ≤ clampStickyY origY topPx h scrollY parentY1 pageH := by
+  unfold clampStickyY; dsimp only; omega
+
+/-- Theorem 454 (Container-Bounded Sticky Upper Bound: never escapes past container bottom when room exists). -/
+theorem clamp_sticky_y_le_container (origY topPx h scrollY parentY1 pageH : Int)
+    (hp : parentY1 > 0) (hle : parentY1 ≤ pageH) (hh : 0 ≤ h) (hfit : origY + h ≤ parentY1) :
+    clampStickyY origY topPx h scrollY parentY1 pageH + h ≤ parentY1 := by
+  unfold clampStickyY; dsimp only; split <;> omega
+
+/-- Theorem 455 (Container-Bounded Sticky Scroll Monotonicity). -/
+theorem clamp_sticky_y_scroll_monotone (origY topPx h s1 s2 parentY1 pageH : Int)
+    (hs : s1 ≤ s2) :
+    clampStickyY origY topPx h s1 parentY1 pageH ≤ clampStickyY origY topPx h s2 parentY1 pageH := by
+  unfold clampStickyY; dsimp only; split <;> omega
+
+/-- Theorem 456 (JS-DOM V14 Mutation Budget Soundness). -/
+theorem js_dom_mut_v14_soundness (cn td sp tb : Int)
+    (hok : jsDomMutV14Ok cn td sp tb = true) :
+    0 ≤ cn ∧ cn ≤ 256 ∧ 0 ≤ td ∧ td ≤ 32 ∧ 0 ≤ sp ∧ sp ≤ 64 ∧ 0 ≤ tb ∧ tb ≤ 8192 := by
+  unfold jsDomMutV14Ok at hok; simp only [decide_eq_true_eq] at hok; omega
+
+/-- Theorem 457 (JS-DOM V14 Created-Node Cap Rejected > 256). -/
+theorem js_dom_mut_v14_nodes_over_cap (cn td sp tb : Int) (hov : cn > 256) :
+    jsDomMutV14Ok cn td sp tb = false := by
+  unfold jsDomMutV14Ok; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 458 (JS-DOM V14 insertBefore Tree-Depth Cap Rejected > 32). -/
+theorem js_dom_mut_v14_depth_over_cap (cn td sp tb : Int) (hov : td > 32) :
+    jsDomMutV14Ok cn td sp tb = false := by
+  unfold jsDomMutV14Ok; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 459 (JS-DOM V14 Style-Property Cap Rejected > 64). -/
+theorem js_dom_mut_v14_style_over_cap (cn td sp tb : Int) (hov : sp > 64) :
+    jsDomMutV14Ok cn td sp tb = false := by
+  unfold jsDomMutV14Ok; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 460 (JS-DOM V14 Text-Payload Cap Rejected > 8192 B). -/
+theorem js_dom_mut_v14_text_over_cap (cn td sp tb : Int) (hov : tb > 8192) :
+    jsDomMutV14Ok cn td sp tb = false := by
+  unfold jsDomMutV14Ok; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 461 (JS-DOM V14 Negative Counters Fail Closed). -/
+theorem js_dom_mut_v14_negative_rejected (cn td sp tb : Int)
+    (hneg : cn < 0 ∨ td < 0 ∨ sp < 0 ∨ tb < 0) :
+    jsDomMutV14Ok cn td sp tb = false := by
+  unfold jsDomMutV14Ok; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 462 (JS-DOM V14 Zero Mutation Baseline Admitted). -/
+theorem js_dom_mut_v14_zero_admitted :
+    jsDomMutV14Ok 0 0 0 0 = true := by
+  decide
+
+/-- Theorem 463 (JS-DOM V14 Downward Monotonicity). -/
+theorem js_dom_mut_v14_monotone (cn1 cn2 td1 td2 sp1 sp2 tb1 tb2 : Int)
+    (h1 : 0 ≤ cn1) (h2 : cn1 ≤ cn2) (h3 : 0 ≤ td1) (h4 : td1 ≤ td2)
+    (h5 : 0 ≤ sp1) (h6 : sp1 ≤ sp2) (h7 : 0 ≤ tb1) (h8 : tb1 ≤ tb2)
+    (hok : jsDomMutV14Ok cn2 td2 sp2 tb2 = true) :
+    jsDomMutV14Ok cn1 td1 sp1 tb1 = true := by
+  unfold jsDomMutV14Ok at *; simp only [decide_eq_true_eq] at *; omega
+
+/-- Theorem 464 (Promise & Map/Set Collection Budget Soundness). -/
+theorem promise_coll_soundness (pr mt ce tk : Int)
+    (hok : promiseCollOk pr mt ce tk = true) :
+    0 ≤ pr ∧ pr ≤ 64 ∧ 0 ≤ mt ∧ mt ≤ 64 ∧ 0 ≤ ce ∧ ce ≤ 256 ∧ 0 ≤ tk ∧ tk ≤ 8 := by
+  unfold promiseCollOk at hok; simp only [decide_eq_true_eq] at hok; omega
+
+/-- Theorem 465 (Promise Allocation Cap Rejected > 64). -/
+theorem promise_cap_rejected (pr mt ce tk : Int) (hov : pr > 64) :
+    promiseCollOk pr mt ce tk = false := by
+  unfold promiseCollOk; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 466 (Microtask Queue Cap Rejected > 64). -/
+theorem promise_microtask_cap_rejected (pr mt ce tk : Int) (hov : mt > 64) :
+    promiseCollOk pr mt ce tk = false := by
+  unfold promiseCollOk; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 467 (Map/Set Collection Capacity Cap Rejected > 256). -/
+theorem map_set_cap_rejected (pr mt ce tk : Int) (hov : ce > 256) :
+    promiseCollOk pr mt ce tk = false := by
+  unfold promiseCollOk; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 468 (Promise Drain Tick Cap Rejected > 8). -/
+theorem promise_tick_cap_rejected (pr mt ce tk : Int) (hov : tk > 8) :
+    promiseCollOk pr mt ce tk = false := by
+  unfold promiseCollOk; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 469 (Promise & Microtask Deterministic Termination Fuel Upper Bound <= 1024). -/
+theorem promise_step_fuel_bounded (pr mt ce tk : Int)
+    (hok : promiseCollOk pr mt ce tk = true) :
+    0 ≤ promiseStepFuel pr mt tk ∧ promiseStepFuel pr mt tk ≤ 1024 := by
+  have hs := promise_coll_soundness pr mt ce tk hok
+  unfold promiseStepFuel
+  constructor
+  · exact Int.mul_nonneg hs.2.2.2.2.2.2.1 (by omega)
+  · have hsum : pr + mt ≤ 128 := by omega
+    have hmul1 : tk * (pr + mt) ≤ tk * 128 := Int.mul_le_mul_of_nonneg_left hsum hs.2.2.2.2.2.2.1
+    have hmul2 : tk * 128 ≤ 8 * 128 := Int.mul_le_mul_of_nonneg_right hs.2.2.2.2.2.2.2 (by omega)
+    omega
+
+/-- Theorem 470 (Promise Zero-Tick Zero-Fuel). -/
+theorem promise_zero_ticks_zero_fuel (pr mt : Int) :
+    promiseStepFuel pr mt 0 = 0 := by
+  unfold promiseStepFuel; exact Int.zero_mul (pr + mt)
+
+/-- Theorem 471 (Promise Negative Counters Fail Closed). -/
+theorem promise_coll_negative_rejected (pr mt ce tk : Int)
+    (hneg : pr < 0 ∨ mt < 0 ∨ ce < 0 ∨ tk < 0) :
+    promiseCollOk pr mt ce tk = false := by
+  unfold promiseCollOk; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 472 (AlienFS AOSOPFS1 Persistence Quota & Integrity Soundness). -/
+theorem alienfs_persist_soundness (hm hc ob tb : Int)
+    (hok : alienfsPersistOk hm hc ob tb = true) :
+    hm = 1 ∧ hc = 1 ∧ 32 ≤ ob ∧ ob ≤ 262144 ∧ 32 ≤ tb ∧ tb ≤ 4194304 ∧ ob ≤ tb := by
+  unfold alienfsPersistOk at hok; simp only [decide_eq_true_eq] at hok; omega
+
+/-- Theorem 473 (AlienFS Invalid Magic Rejected Fail-Closed). -/
+theorem alienfs_bad_magic_rejected (hc ob tb : Int) :
+    alienfsPersistOk 0 hc ob tb = false := by
+  unfold alienfsPersistOk; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 474 (AlienFS Castagnoli CRC-32C Mismatch Rejected Fail-Closed). -/
+theorem alienfs_bad_crc_rejected (hm ob tb : Int) :
+    alienfsPersistOk hm 0 ob tb = false := by
+  unfold alienfsPersistOk; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 475 (AlienFS Truncated Frame < 32 B Overhead Rejected). -/
+theorem alienfs_truncated_frame_rejected (hm hc ob tb : Int) (ht : ob < 32) :
+    alienfsPersistOk hm hc ob tb = false := by
+  unfold alienfsPersistOk; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 476 (AlienFS Per-Origin 256 KiB Cap Enforced). -/
+theorem alienfs_origin_over_256k_rejected (hm hc ob tb : Int) (hov : ob > 262144) :
+    alienfsPersistOk hm hc ob tb = false := by
+  unfold alienfsPersistOk; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 477 (AlienFS Total 4 MiB Quota Enforced). -/
+theorem alienfs_total_over_4m_rejected (hm hc ob tb : Int) (hov : tb > 4194304) :
+    alienfsPersistOk hm hc ob tb = false := by
+  unfold alienfsPersistOk; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 478 (AlienFS Origin Bytes Never Exceed Total Bytes). -/
+theorem alienfs_origin_gt_total_rejected (hm hc ob tb : Int) (hgt : ob > tb) :
+    alienfsPersistOk hm hc ob tb = false := by
+  unfold alienfsPersistOk; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 479 (AlienFS Minimal Valid Empty Frame Admitted). -/
+theorem alienfs_min_frame_admitted :
+    alienfsPersistOk 1 1 32 32 = true := by
+  decide
+
+/-- Theorem 480 (AlienFS A/B Dual-Slot Recovery Survives Torn Slot B). -/
+theorem alienfs_ab_survives_torn_b (genA genB : Int) :
+    abSelectGen true false genA genB = genA := by
+  unfold abSelectGen; rfl
+
+/-- Theorem 481 (AlienFS A/B Dual-Slot Recovery Survives Torn Slot A). -/
+theorem alienfs_ab_survives_torn_a (genA genB : Int) :
+    abSelectGen false true genA genB = genB := by
+  unfold abSelectGen; rfl
+
+/-- Theorem 482 (AlienFS A/B Dual-Slot Monotonic Winner When Both Valid). -/
+theorem alienfs_ab_both_valid_picks_max (genA genB : Int) :
+    genA ≤ abSelectGen true true genA genB ∧ genB ≤ abSelectGen true true genA genB := by
+  unfold abSelectGen; simp; omega
+
+/-- Theorem 483 (AlienFS A/B Fails Closed When Both Slots Corrupt). -/
+theorem alienfs_ab_both_corrupt_fails_closed (genA genB : Int) :
+    abSelectGen false false genA genB = -1 := by
+  unfold abSelectGen; rfl
+
+/-- Theorem 484 (ANET-v2 60-Object / 218-Cap Browser Manifest Fits os_ref Ceilings). -/
+theorem anet_v2_manifest_fits_os_ref :
+    anetV2ManifestOk 20 60 218 = true ∧ anetV2ManifestOk 20 47 192 = true := by
+  decide
+
+/-- Theorem 485 (ANET-v2 Manifest Object Ceiling > 64 Rejected). -/
+theorem anet_v2_manifest_objs_over_64_rejected (d o c : Int) (hov : o > 64) :
+    anetV2ManifestOk d o c = false := by
+  unfold anetV2ManifestOk; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 486 (V14 End-to-End Composition: CSS var/calc, Transform/Sticky, JS-DOM V14,
+    Promise/Map/Set Fuel, AlienFS OPFS A/B, and 60-Object ANET-v2 Manifest Hold Simultaneously). -/
+theorem v14_end_to_end_security_composition
+    (vd cd ct eb tx ty sc sd cn td sp tb pr mt ce tk hm hc ob totb objs caps : Int)
+    (hcss : cssVarCalcOk vd cd ct eb = true)
+    (htr : transformStickyOk tx ty sc sd = true)
+    (hdom : jsDomMutV14Ok cn td sp tb = true)
+    (hpr : promiseCollOk pr mt ce tk = true)
+    (hfs : alienfsPersistOk hm hc ob totb = true)
+    (hman : anetV2ManifestOk 20 objs caps = true) :
+    vd ≤ 8 ∧ cd ≤ 16 ∧ eb ≤ 512 ∧
+    -4096 ≤ tx ∧ tx ≤ 4096 ∧ 25 ≤ sc ∧ sc ≤ 400 ∧
+    cn ≤ 256 ∧ td ≤ 32 ∧
+    promiseStepFuel pr mt tk ≤ 1024 ∧ ce ≤ 256 ∧
+    hm = 1 ∧ hc = 1 ∧ ob ≤ 262144 ∧ totb ≤ 4194304 ∧
+    objs ≤ 64 ∧ caps ≤ 256 := by
+  have h1 := css_var_calc_soundness vd cd ct eb hcss
+  have h2 := transform_sticky_soundness tx ty sc sd htr
+  have h3 := js_dom_mut_v14_soundness cn td sp tb hdom
+  have h4 := promise_coll_soundness pr mt ce tk hpr
+  have h5 := promise_step_fuel_bounded pr mt ce tk hpr
+  have h6 := alienfs_persist_soundness hm hc ob totb hfs
+  unfold anetV2ManifestOk at hman; simp only [decide_eq_true_eq] at hman
+  omega
+
 end AlienBrowserSec

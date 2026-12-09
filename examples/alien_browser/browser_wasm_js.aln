@@ -283,8 +283,8 @@
 
 ;; --- Exported Wasm32 C-ABI Entrypoints ---
 
-;; Return the AlienBrowser lazy JS-DOM worker ABI version (13).
-(def browser-js-version () -> i64 13)
+;; Return the AlienBrowser lazy JS-DOM worker ABI version (14).
+(def browser-js-version () -> i64 14)
 
 ;; Split optional `"kind:val"` event spec into `(pair kind val)`.
 (def- split-event-spec ((s str)) -> (pair str str)
