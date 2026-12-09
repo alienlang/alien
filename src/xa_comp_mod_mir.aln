@@ -811,6 +811,15 @@
 (def xa-air-m4b-data-z (lbl n acc)
   (xa-asm acc (label lbl) (zero-bytes n)))
 
+;; True when the kept runtime routine set `rt-names` retains any SHA-256 routine that calls `rt_sha256_blocks_shani`.
+(def xa-air-m4b-rt-shani-needed-p (rt-names)
+  (or (not (null (xa-sb-has-p "rt_w1d_sha256_block" rt-names)))
+      (not (null (xa-sb-has-p "rt_w1d_sha_update" rt-names)))
+      (not (null (xa-sb-has-p "rt_sha256_raw" rt-names)))
+      (not (null (xa-sb-has-p "rt_hmac_sha256_raw" rt-names)))
+      (not (null (xa-sb-has-p "rt_w1d_hmac_sha256_init_raw" rt-names)))
+      (not (null (xa-sb-has-p "rt_w1d_hmac_sha256_mac_raw" rt-names)))))
+
 ;; Emit all mutable runtime global scalars, spinlocks, actor/pool/networking state, and CLI option slots for M4b.
 (def xa-air-m4b-rt-data-scalars (acc)
   (->> acc
@@ -978,6 +987,7 @@
 (def xa-air-m4b-rt-symtab-onto (jit-syms acc)
   (if (null jit-syms)
     (xa-asm acc
+      (align8)
       (label "rt_jit_symtab")
       (quad-data 0)
       (quad-data 0))
@@ -1004,6 +1014,85 @@
       (if (and (pairp f) (equal (car f) 0) (stringp (nth 1 f)))
         (xa-air-m4b-collect-data-lbls (cdr xs) (xa-lbl-put (nth 1 f) t tbl))
         (xa-air-m4b-collect-data-lbls (cdr xs) tbl)))))
+
+;; Collect target label names from a packed chunk's deferred relocation list `rels` into map `m`.
+(def- xa-air-m4b-collect-rels-lbls (rels m)
+  (if (null rels)
+    m
+    (let ((lbl (car (cdr (car rels)))))
+      (xa-air-m4b-collect-rels-lbls (cdr rels) (if (stringp lbl) (xa-sb-put lbl t m) m)))))
+
+;; Collect all label names referenced by streaming x86-64 code accumulator `codeacc` into map `m`.
+(def xa-air-m4b-collect-codeacc-lbls (codeacc m)
+  (if (null codeacc)
+    m
+    (let ((el (car codeacc)))
+      (cond
+        ((pairp el)
+         (let ((lbl (car el)))
+           (xa-air-m4b-collect-codeacc-lbls (cdr codeacc) (if (stringp lbl) (xa-sb-put lbl t m) m))))
+        ((vecp el)
+         (xa-air-m4b-collect-codeacc-lbls (cdr codeacc) (xa-air-m4b-collect-rels-lbls (at el 2) m)))
+        (t (xa-air-m4b-collect-codeacc-lbls (cdr codeacc) m))))))
+
+;; Collect all label names referenced by user data quad-label entries in `udata` into map `m`.
+(def xa-air-m4b-collect-udata-lbls (udata m)
+  (if (null udata)
+    m
+    (let ((it (car udata)))
+      (if (and (pairp it) (or (equal (car it) 47) (equal (car it) "quad-label")) (stringp (nth 1 it)))
+        (xa-air-m4b-collect-udata-lbls (cdr udata) (xa-sb-put (nth 1 it) t m))
+        (xa-air-m4b-collect-udata-lbls (cdr udata) m)))))
+
+;; True when runtime `.data` label `nm` must be retained for `live-lbls` (referenced, zero-file-byte BSS buffer,
+;; `rt_clo_*`, or `rt_jit_symtab`).
+(def- xa-air-m4b-rt-data-keep-lbl-p (nm live-lbls)
+  (or (xa-sb-has-p nm live-lbls)
+      (xa-rt-bss-buffer-p nm)
+      (equal nm "rt_jit_symtab")
+      (and (fx>= (len nm) 7) (equal (sub nm 0 7) "rt_clo_"))))
+
+;; Merge an incoming alignment directive `it` onto `pend-align`, keeping the stricter alignment (`51` > `50`).
+(def- xa-air-m4b-merge-align (pend-align it)
+  (if (and (not (null pend-align)) (equal (car pend-align) 51)) pend-align it))
+
+;; Shake canonical M4b runtime `.data` directives `xs` against referenced label map `live-lbls`, always preserving
+;; the GC root range (`rt_static_roots_start..rt_static_roots_end`), the 416-byte `--gc-size` anchor block
+;; (`rt_cli_argc..rt_peer_lock`), `rt_clo_*` closures, and `rt_jit_symtab`.
+(def- xa-air-m4b-shake-rt-data-loop (xs live-lbls pin keep pend-align acc)
+  (if (null xs)
+    (reverse acc)
+    (let* ((it (car xs))
+           (op (if (pairp it) (car it) nil)))
+      (cond
+        ((or (equal op 50) (equal op 51))
+         (if (not (null pin))
+           (xa-air-m4b-shake-rt-data-loop (cdr xs) live-lbls pin keep nil (cons it acc))
+           (xa-air-m4b-shake-rt-data-loop (cdr xs) live-lbls nil keep (xa-air-m4b-merge-align pend-align it) acc)))
+        ((equal op 0)
+         (let* ((nm (nth 1 it))
+                (acc-a (if (null pend-align) acc (cons pend-align acc))))
+           (cond
+             ((eq pin 'roots)
+              (if (equal nm "rt_static_roots_end")
+                (xa-air-m4b-shake-rt-data-loop (cdr xs) live-lbls nil nil nil (cons it acc-a))
+                (xa-air-m4b-shake-rt-data-loop (cdr xs) live-lbls 'roots t nil (cons it acc-a))))
+             ((eq pin 'semi)
+              (if (equal nm "rt_peer_lock")
+                (xa-air-m4b-shake-rt-data-loop (cdr xs) live-lbls nil t nil (cons it acc-a))
+                (xa-air-m4b-shake-rt-data-loop (cdr xs) live-lbls 'semi t nil (cons it acc-a))))
+             ((equal nm "rt_static_roots_start")
+              (xa-air-m4b-shake-rt-data-loop (cdr xs) live-lbls 'roots t nil (cons it acc-a)))
+             ((equal nm "rt_cli_argc")
+              (xa-air-m4b-shake-rt-data-loop (cdr xs) live-lbls 'semi t nil (cons it acc-a)))
+             ((xa-air-m4b-rt-data-keep-lbl-p nm live-lbls)
+              (xa-air-m4b-shake-rt-data-loop (cdr xs) live-lbls nil t nil (cons it acc-a)))
+             (t
+              (xa-air-m4b-shake-rt-data-loop (cdr xs) live-lbls nil nil nil acc)))))
+        (keep
+         (xa-air-m4b-shake-rt-data-loop (cdr xs) live-lbls pin t pend-align (cons it acc)))
+        (t
+         (xa-air-m4b-shake-rt-data-loop (cdr xs) live-lbls pin nil pend-align acc))))))
 
 ;; Assemble the complete M4b runtime `.data` section: GC root ranges, hash buckets, scalars, strings, builtin closures, and JIT symtab.
 (def xa-air-m4b-rt-data-opts (bclo-refs jit-syms)
@@ -1052,6 +1141,7 @@
       (align8)
       (label "m4b_shani_shuf")
       (xa-rt-act-emit-u32s-onto '(66051 67438087 134810123 202182159))
+      (align8)
       (label "m4b_shani_k32")
       (xa-rt-act-emit-u32s-onto (xa-rt-act-sha-k-list))
       (align8))
@@ -1060,6 +1150,14 @@
     (xa-air-m4b-data-bclos bclo-refs (xa-air-rt-bclo-table))
     (xa-air-m4b-rt-symtab-onto jit-syms)
     reverse))
+
+;; Assemble M4b runtime `.data` shaken directly by referenced label map `live-lbls` (full unshaken layout for JIT
+;; hosts or when `live-lbls` is nil). Both the ELF linker and `xa-m4b-verify-grounding` feed identical label sets.
+(def xa-air-m4b-rt-data-shaken (bclo-refs jit-syms live-lbls)
+  (let ((base (xa-air-m4b-rt-data-opts bclo-refs jit-syms)))
+    (if (or (not (null jit-syms)) (null live-lbls))
+      base
+      (xa-air-m4b-shake-rt-data-loop base live-lbls nil nil nil nil))))
 
 ;; Emit the PAL-only `.data` globals (tracked perm slabs, --lib lifecycle and library-thread state, pool worker
 ;; handle table, init error buffer) appended only to relocatable x86-64-linux objects: static zero-libc ELF binaries
@@ -1556,10 +1654,20 @@
       (xa-cat3 "  (drefs" (xa-m4b-fmt-drefs drefs nil) "  (items\n")
       (xa-cat3 (xa-m4b-fmt-items items edges-m nil) ")\n" ""))))
 
+;; Add zero-byte label aliases `(orig -> alt-va)` to `tbl` for any compact alternative kept in place of `orig`.
+(def xa-m4b-apply-zero-stub-lbls (alts tbl)
+  (if (null alts)
+    tbl
+    (let* ((edge (car alts))
+           (orig (car edge))
+           (alt (cdr edge))
+           (va (if (numberp (xa-lbl-get-val orig tbl)) nil (xa-lbl-get-val alt tbl))))
+      (xa-m4b-apply-zero-stub-lbls (cdr alts) (if (numberp va) (xa-lbl-put orig va tbl) tbl)))))
+
 ;; Populate label table `tbl` from a list of `(name va)` pairs, rejecting duplicate names.
 (def- xa-m4b-lbl-pairs-to-tbl (ps tbl)
   (if (null ps)
-    tbl
+    (xa-m4b-apply-zero-stub-lbls (xa-air-rt-zero-stub-alts) tbl)
     (let* ((p (car ps)) (nm (nth 0 p)))
       (if (numberp (xa-lbl-get-val nm tbl))
         (error (cat "duplicate label in grounding table: " nm))
@@ -1579,11 +1687,22 @@
              nil
              (xa-m4b-user-ir-safe-p (cdr insts)))))))))
 
+;; Merge local/re-encoded label entries from `src` over `dst` without mutating `dst`.
+(def- xa-m4b-merge-tbl-loop (ks src dst)
+  (if (null ks)
+    dst
+    (let ((k (car ks)))
+      (xa-m4b-merge-tbl-loop (cdr ks) src (xa-lbl-put k (get src k) dst)))))
+
+;; Merge all label bindings in `src` onto `dst`.
+(def- xa-m4b-merge-tbl (src dst)
+  (xa-m4b-merge-tbl-loop (map-keys src) src dst))
+
 ;; Re-encode each `(flbl insts)` user function using the trusted encoder at its VA from `tbl`,
-;; rejecting raw-emission ops and returning `((flbl start-va reenc-len reenc-sha256) ...)`.
-(def- xa-m4b-reencode-user-loop (ufns vbase tbl acc)
+;; rejecting raw-emission ops and returning `((flbl start-va reenc-len reenc-sha256) ... . ref-m)`.
+(def- xa-m4b-reencode-user-loop (ufns vbase tbl ref-m acc)
   (if (null ufns)
-    (reverse acc)
+    (cons (reverse acc) ref-m)
     (let* ((u (car ufns))
            (flbl (nth 0 u))
            (insts (nth 1 u))
@@ -1593,13 +1712,14 @@
         ((not (xa-m4b-user-ir-safe-p insts)) (error (cat "forbidden raw-byte/align op in USER-MIR: " flbl)))
         (t
          (let* ((pos0 (fx- st vbase))
-                (st1 (xa-stream-add-fn-ir insts vbase (list pos0 tbl nil)))
+                (st1 (xa-stream-add-fn-ir insts vbase (list pos0 (map) nil)))
                 (end-off (nth 0 st1))
-                (tbl1 (nth 1 st1))
+                (tbl1 (xa-m4b-merge-tbl (nth 1 st1) tbl))
+                (ref-m1 (xa-air-m4b-collect-codeacc-lbls (nth 2 st1) ref-m))
                 (chunks (xa-stream-resolve-loop (nth 2 st1) tbl1 nil))
                 (bs (xa-chunks-to-bytes chunks))
                 (sh (xa-m4b-sha256-hex bs)))
-           (xa-m4b-reencode-user-loop (cdr ufns) vbase tbl
+           (xa-m4b-reencode-user-loop (cdr ufns) vbase tbl ref-m1
              (cons (list flbl st (fx- end-off pos0) sh) acc))))))))
 
 ;; Collect generator event label names (`$ID:STR` -> `xstr_ID`, `'ID:F64` -> `xq_ID`, `&ID:PFX` -> `PFX<id>`) into `ev`.
@@ -1632,11 +1752,11 @@
            (off (xa-air-m4b-tmpl-num s (fx+ i 3) j)))
       (xa-m4b-tmpl-scan-defs lut s (fx+ j 1) end dict st (put ltbl lbl (fx+ st off))))))
 
-;; Re-encode a template record's `CODE` tokens at `st`, resolving local and global `@LBL` rel32s against `ltbl`/`tbl`
-;; and recording open 4-byte offsets (zeroed in the hash) for event-allocated data labels.
-(def- xa-m4b-tmpl-reenc-code (lut s i end sub st pos ltbl ev tbl acc opens)
+;; Re-encode a template record's `CODE` tokens at `st`, resolving local and global `@LBL` rel32s against `ltbl`/`tbl`,
+;; recording open 4-byte offsets (zeroed in the hash) for event-allocated data labels, and collecting global label refs.
+(def- xa-m4b-tmpl-reenc-code (lut s i end sub st pos ltbl ev tbl ref-m acc opens)
   (if (fx>= i end)
-    (list pos acc opens)
+    (list pos acc opens ref-m)
     (let ((j (xa-air-m4b-tmpl-tok-end s i end))
           (c (char-code-at s i)))
       (cond
@@ -1649,30 +1769,30 @@
              (cond
                ((numberp lva)
                 (let ((rel (fx- lva (fx+ st next))))
-                  (xa-m4b-tmpl-reenc-code lut s (fx+ j 1) end sub st next ltbl ev tbl
+                  (xa-m4b-tmpl-reenc-code lut s (fx+ j 1) end sub st next ltbl ev tbl ref-m
                     (cons (fxor 288230376151711744 (fxand rel 4294967295)) acc) opens)))
                ((not (has ev lbl))
                 (let ((gva (xa-lbl-get-val lbl tbl)))
                   (if (not (numberp gva))
                     (error (cat "unknown label in rt template re-encode: " lbl))
                     (let ((rel (fx- gva (fx+ st next))))
-                      (xa-m4b-tmpl-reenc-code lut s (fx+ j 1) end sub st next ltbl ev tbl
+                      (xa-m4b-tmpl-reenc-code lut s (fx+ j 1) end sub st next ltbl ev tbl (xa-sb-put lbl t ref-m)
                         (cons (fxor 288230376151711744 (fxand rel 4294967295)) acc) opens)))))
                (t
-                (xa-m4b-tmpl-reenc-code lut s (fx+ j 1) end sub st next ltbl ev tbl
+                (xa-m4b-tmpl-reenc-code lut s (fx+ j 1) end sub st next ltbl ev tbl ref-m
                   (cons 288230376151711744 acc) (cons pos opens)))))))
         ((fx= c 35)
          (if (not (fx= (fx- j i) 3))
            (xa-air-m4b-tmpl-corrupt)
            (let ((piece (at (at sub 2) (xa-air-m4b-tmpl-idx lut s (fx+ i 1)))))
-             (xa-m4b-tmpl-reenc-code lut s (fx+ j 1) end sub st (fx+ pos (car piece)) ltbl ev tbl
+             (xa-m4b-tmpl-reenc-code lut s (fx+ j 1) end sub st (fx+ pos (car piece)) ltbl ev tbl ref-m
                (xa-rev-prepend (cdr piece) acc) opens))))
         (t
-         (xa-m4b-tmpl-reenc-code lut s (fx+ j 1) end sub st (fx+ pos (xa-air-m4b-tmpl-run-len i j)) ltbl ev tbl
+         (xa-m4b-tmpl-reenc-code lut s (fx+ j 1) end sub st (fx+ pos (xa-air-m4b-tmpl-run-len i j)) ltbl ev tbl ref-m
            (xa-air-m4b-tmpl-run lut s i j acc) opens))))))
 
-;; Re-encode one `rt` item `(nm st)` from the trusted x86-64 template shards, returning `(nm len sha256 open-offs)`.
-(def- xa-m4b-reencode-rt-one (index o2-p nm st tbl)
+;; Re-encode one `rt` item `(nm st)` from the trusted x86-64 template shards, returning `((nm len sha256 open-offs) . ref-m)`.
+(def- xa-m4b-reencode-rt-one (index o2-p nm st tbl ref-m)
   (let* ((o1 (xa-sb-get-val nm (at index 3)))
          (o2 (if o2-p (xa-sb-get-val nm (at index 5)) nil))
          (start (if (null o2) o1 o2)))
@@ -1690,17 +1810,17 @@
              (i3 (xa-m4b-tmpl-skip-kind s (car evr) end 37))
              (dfr (xa-m4b-tmpl-scan-defs lut s i3 end dict st (map)))
              (i5 (xa-m4b-tmpl-skip-kind s (car dfr) end 46))
-             (cr (xa-m4b-tmpl-reenc-code lut s i5 end sub st 0 (cdr dfr) (cdr evr) tbl nil nil))
+             (cr (xa-m4b-tmpl-reenc-code lut s i5 end sub st 0 (cdr dfr) (cdr evr) tbl ref-m nil nil))
              (bs (xa-chunks-to-bytes (reverse (nth 1 cr)))))
-        (list nm (nth 0 cr) (xa-m4b-sha256-hex bs) (reverse (nth 2 cr)))))))
+        (cons (list nm (nth 0 cr) (xa-m4b-sha256-hex bs) (reverse (nth 2 cr))) (nth 3 cr))))))
 
-;; Re-encode every `rt` item `(nm st)` from the trusted template shards.
-(def- xa-m4b-reencode-rt-loop (rt-items index o2-p tbl acc)
+;; Re-encode every `rt` item `(nm st)` from the trusted template shards, returning `(entries . ref-m)`.
+(def- xa-m4b-reencode-rt-loop (rt-items index o2-p tbl ref-m acc)
   (if (null rt-items)
-    (reverse acc)
-    (let ((it (car rt-items)))
-      (xa-m4b-reencode-rt-loop (cdr rt-items) index o2-p tbl
-        (cons (xa-m4b-reencode-rt-one index o2-p (nth 0 it) (nth 1 it) tbl) acc)))))
+    (cons (reverse acc) ref-m)
+    (let* ((it (car rt-items))
+           (pr (xa-m4b-reencode-rt-one index o2-p (nth 0 it) (nth 1 it) tbl ref-m)))
+      (xa-m4b-reencode-rt-loop (cdr rt-items) index o2-p tbl (cdr pr) (cons (car pr) acc)))))
 
 ;; Build kept runtime routine name set map from `rt-items` (`((nm st) ...)`).
 (def- xa-m4b-rt-kept-map (rt-items m)
@@ -1721,21 +1841,22 @@
         (xa-m4b-collect-stub-vas (cdr ir) tbl1 seen acc)))))
 
 ;; Regenerate the contiguous trampoline + non-JIT stub prefix from `(xa-elf-code-off)` using the trusted generators
-;; and resolve against `tbl`, returning `(tramp-len tramp-sha256 stub-vas)`.
-(def- xa-m4b-pin-stubs (cli-main-p rt-items tbl vbase)
+;; and resolve against `tbl`, returning `((tramp-len tramp-sha256 stub-vas) . ref-m)`.
+(def- xa-m4b-pin-stubs (cli-main-p rt-items tbl vbase ref-m)
   (let* ((rt-kept (xa-m4b-rt-kept-map rt-items (map)))
          (tramp-ir (xa-air-m4b-trampoline-ir-opts cli-main-p))
          (stub-ir (xa-air-m4b-nonjit-stubs-ir rt-kept))
          (code0 (xa-elf-code-off))
-         (sst0 (list code0 tbl nil))
+         (sst0 (list code0 (map) nil))
          (sst1a (xa-stream-add-ir tramp-ir vbase sst0))
          (sst1 (if (null stub-ir) sst1a (xa-stream-add-ir stub-ir vbase sst1a)))
-         (tbl1 (nth 1 sst1))
+         (tbl1 (xa-m4b-merge-tbl (nth 1 sst1) tbl))
+         (ref-m1 (xa-air-m4b-collect-codeacc-lbls (nth 2 sst1) ref-m))
          (chunks (xa-stream-resolve-loop (nth 2 sst1) tbl1 nil))
          (bs (xa-chunks-to-bytes chunks))
          (s0 (xa-m4b-collect-stub-vas tramp-ir tbl1 (map) nil))
          (s1 (xa-m4b-collect-stub-vas stub-ir tbl1 (map) nil)))
-    (list (fx- (nth 0 sst1) code0) (xa-m4b-sha256-hex bs) (xa-append-fast s0 s1))))
+    (cons (list (fx- (nth 0 sst1) code0) (xa-m4b-sha256-hex bs) (xa-append-fast s0 s1)) ref-m1)))
 
 ;; Convert `(lbl . off)` pairs from `xa-rt-bss-split` into `(lbl off)` lists for S-expression serialization.
 (def- xa-m4b-bss-pairs-to-lists (ps acc)
@@ -1773,8 +1894,8 @@
     (t (xa-m4b-ufn-has-p (cdr ufns) flbl))))
 
 ;; Regenerate `xa_init_program` bytes from validated `init-args` using the trusted init generator and resolve against `tbl`.
-;; Returns `(init-va init-len init-sha256)`.
-(def- xa-m4b-pin-init (init-args ufns o2-p tbl vbase)
+;; Returns `((init-va init-len init-sha256) . ref-m)`.
+(def- xa-m4b-pin-init (init-args ufns o2-p tbl vbase ref-m)
   (if (not (and (pairp init-args) (fx= (xa-list-len init-args) 7)))
     (error "malformed init-args for xa_init_program regeneration")
     (let* ((xcmid (nth 0 init-args)) (top-fn (nth 1 init-args)) (has-top (nth 2 init-args))
@@ -1796,11 +1917,13 @@
                              (xa-m4b-init-pairs-to-map bigord (map)) (reverse bigord)
                              (reverse quos) nil (map) (map) nil (map) nil "" nil o2-p nil nil))
                 (pos0 (fx- init-va vbase))
-                (res (xa-air-m4b-compile-init-program cmod-init top-fn (list pos0 tbl nil)))
+                (res (xa-air-m4b-compile-init-program cmod-init top-fn (list pos0 (map) nil)))
                 (sst1 (cdr res))
-                (chunks (xa-stream-resolve-loop (nth 2 sst1) (nth 1 sst1) nil))
+                (tbl1 (xa-m4b-merge-tbl (nth 1 sst1) tbl))
+                (ref-m1 (xa-air-m4b-collect-codeacc-lbls (nth 2 sst1) ref-m))
+                (chunks (xa-stream-resolve-loop (nth 2 sst1) tbl1 nil))
                 (bs (xa-chunks-to-bytes chunks)))
-           (list init-va (fx- (nth 0 sst1) pos0) (xa-m4b-sha256-hex bs))))))))
+           (cons (list init-va (fx- (nth 0 sst1) pos0) (xa-m4b-sha256-hex bs)) ref-m1)))))))
 
 ;; Trusted verifier grounding entrypoint: independently rebuilds runtime `data-objs`, file-backed runtime data bytes,
 ;; relocated BSS, trampoline/stub prefix, `xa_init_program`, template-backed `rt` items, roots/fpre, and user `MACH-INSTS`.
@@ -1816,23 +1939,28 @@
          (init-args (nth 8 req))
          (o2-p (nth 0 opts))
          (cli-main-p (nth 1 opts))
-         (rtdata (xa-air-m4b-rt-data-opts bclo-refs jit-syms))
+         (core-roots (xa-air-rt-shake-core-roots))
+         (err-roots (xa-air-m4b-tmpl-err-roots core-roots nil))
+         (fpre-names (map-keys (xa-be-x64-fpx-user-table)))
+         (tbl (xa-m4b-lbl-pairs-to-tbl lbl-pairs (map)))
+         (stub-pr (xa-m4b-pin-stubs cli-main-p rt-items tbl vbase (map)))
+         (stub-pin (car stub-pr))
+         (index (xa-comp-tmpl-index (xa-air-m4b-tmpl-texts)))
+         (rt-pr (xa-m4b-reencode-rt-loop rt-items index o2-p tbl (cdr stub-pr) nil))
+         (rt-reenc (car rt-pr))
+         (u-pr (xa-m4b-reencode-user-loop ufns vbase tbl (cdr rt-pr) nil))
+         (reenc (car u-pr))
+         (init-pr (xa-m4b-pin-init init-args ufns o2-p tbl vbase (cdr u-pr)))
+         (init-pin (car init-pr))
+         (live-lbls (cdr init-pr))
+         (rtdata (xa-air-m4b-rt-data-shaken bclo-refs jit-syms live-lbls))
          (rt-split (xa-rt-bss-split rtdata 0 49))
          (prd (xa-pass1-data (car rt-split) 0 datavaddr (map)))
          (rtdsz (cadr prd))
          (rt-fb-objs (reverse (xa-m4b-data-objs-walk (car prd) 0 datavaddr nil 0 nil)))
          (rt-bss-size (cadr rt-split))
          (rt-bss-lbls (xa-m4b-bss-pairs-to-lists (cddr rt-split) nil))
-         (core-roots (xa-air-rt-shake-core-roots))
-         (err-roots (xa-air-m4b-tmpl-err-roots core-roots nil))
-         (fpre-names (map-keys (xa-be-x64-fpx-user-table)))
-         (tbl (xa-m4b-lbl-pairs-to-tbl lbl-pairs (map)))
          (rt-fb-bytes (xa-chunks-to-bytes (reverse (xa-pass2-raw-loop (car rt-split) 0 datavaddr tbl nil))))
-         (rt-fb-sha (xa-m4b-sha256-hex rt-fb-bytes))
-         (stub-pin (xa-m4b-pin-stubs cli-main-p rt-items tbl vbase))
-         (index (xa-comp-tmpl-index (xa-air-m4b-tmpl-texts)))
-         (rt-reenc (xa-m4b-reencode-rt-loop rt-items index o2-p tbl nil))
-         (reenc (xa-m4b-reencode-user-loop ufns vbase tbl nil))
-         (init-pin (xa-m4b-pin-init init-args ufns o2-p tbl vbase)))
+         (rt-fb-sha (xa-m4b-sha256-hex rt-fb-bytes)))
     (list rt-fb-objs rtdsz rt-bss-size rt-bss-lbls core-roots err-roots fpre-names reenc
           rt-fb-sha stub-pin rt-reenc init-pin)))

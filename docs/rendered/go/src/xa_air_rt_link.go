@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 143 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 162 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -82,6 +82,7 @@ func alAt(v any, i int64) any {
 		return nil
 	}
 }
+func alVecRef(v any, i int64) any { return alAt(v, i) }
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -1285,16 +1286,32 @@ func xaAirRtShakeFnRefsInst(ins any, acc any) any {
 	} else if alEqual(op, "h.clo.new") {
 		acc1 := func() any { if (xaListLen(args) > 1) { return alCons("rt_alloc_clo", acc) }; return acc }()
 		return xaAirRtShakeAddCloRef(xaAirVCalleeName(args), acc1)
-	} else if alEqual(op, "h.const") {
-		if (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym"))) {
-			return alCons(func() any {
-				a0 := xaAirVOpArg1(alHead(args))
-				if stringp(a0) {
-					return a0
+	} else if (alEqual(op, "h.const") || alEqual(op, "l.const")) {
+		if pairp(args) {
+			tg := xaAirVOpTag(alHead(args))
+			v := xaAirVOpArg1(alHead(args))
+			if alEq(tg, alSym("imm-sym")) {
+				return alCons(func() any { if stringp(v) { return v }; return alStr(v) }(), acc)
+			} else if (alEq(tg, alSym("imm-i")) &&
+				numberp(v) &&
+				(!f64p(v)) &&
+				(!alTruthy(xaAirRtFixnumFitsP(v))) &&
+				(alEqual(op, "h.const") ||
+					alTruthy(func() any {
+						ds := xaAirInstDsts(ins)
+						return (pairp(ds) && alEqual(nth(1, alHead(ds)), "val"))
+					}()))) {
+				return alCons("rt_cstr_to_num", acc)
+			} else if alEq(tg, alSym("imm-data")) {
+				ds := func() any { if stringp(v) { return v }; return alStr(v) }()
+				if ((alLen(ds) >= 3) && alEqual(alSub(ds, 0, 3), "bi_")) {
+					return alCons("rt_cstr_to_num", acc)
 				} else {
-					return alStr(a0)
+					return acc
 				}
-			}(), acc)
+			} else {
+				return acc
+			}
 		} else {
 			return acc
 		}
@@ -1405,6 +1422,288 @@ func xaAirRtShakeScanModFns(fns any, acc any) any {
 	} else {
 		blks := xaAirFnBlocks(alHead(fns))
 		return xaAirRtShakeScanModFns(alTail(fns), xaAirRtShakeScanBlks(blks, 0, xaAirVNblks(blks), acc))
+	}
+}
+
+// True when integer `n` fits in a 61-bit tagged fixnum without needing a `xbig_*` / `rt_cstr_to_num` slot.
+// local
+func xaAirRtFixnumFitsP(n any) any {
+	return (numberp(n) && (!f64p(n)) && (n >= -1152921504606846976) && (n <= 1152921504606846975))
+}
+
+// True when float literal string `s` lowers to static IEEE-754 bits (hex or special inf/nan) rather than `rt_b_f64`.
+// local
+func xaAirRtF64StaticStrP(s any) any {
+	return alOr(
+		xaAirHexImmP(s),
+		func() any {
+			return func() any {
+				low := stringDowncase(s)
+				return (alEqual(low, "inf") || alEqual(low, "+inf") || alEqual(low, "-inf") || alEqual(low, "nan"))
+			}()
+		},
+	)
+}
+
+// Push elements of vector `v` onto quote-root worklist `stk` at init-frame slot `slot`.
+// local
+func xaAirRtQvalPushVec(v any, i any, slot any, stk any) any {
+	if (i < 0) {
+		return stk
+	} else {
+		return xaAirRtQvalPushVec(v, alWrap((i - 1)), slot, alCons(alCons(slot, alVecRef(v, i)), stk))
+	}
+}
+
+// Push every element of proper list `xs` onto quote-root worklist `stk` at `slot`.
+// local
+func xaAirRtQvalPushElems(xs any, slot any, stk any) any {
+	if (xs == nil) {
+		return stk
+	} else {
+		return xaAirRtQvalPushElems(alTail(xs), slot, alCons(alCons(slot, alHead(xs)), stk))
+	}
+}
+
+// Push every car and non-nil tail of proper or improper list `xs` onto quote-root worklist `stk` at `slot`,
+// preserving dotted `__xa_vec_lit` / `__xa_map_lit` tails as single values (matching `xa-be-a64-q-list-split`).
+// local
+func xaAirRtQvalPushList(xs any, slot any, stk any) any {
+	if (xs == nil) {
+		return stk
+	} else if (pairp(xs) &&
+		symbolp(alHead(xs)) &&
+		alTruthy(func() any {
+			hd := alStr(alHead(xs))
+			return (alEqual(hd, "__xa_vec_lit") || alEqual(hd, "__xa_map_lit"))
+		}())) {
+		return alCons(alCons(slot, xs), stk)
+	} else if pairp(xs) {
+		return xaAirRtQvalPushList(alTail(xs), slot, alCons(alCons(slot, alHead(xs)), stk))
+	} else {
+		return alCons(alCons(slot, xs), stk)
+	}
+}
+
+// Push every key and value of compile-time map `m` onto quote-root worklist `stk` at `slot`.
+// local
+func xaAirRtQvalPushMap(ks any, m any, slot any, stk any) any {
+	if (ks == nil) {
+		return stk
+	} else {
+		k := alHead(ks)
+		return xaAirRtQvalPushMap(
+			alTail(ks),
+			m,
+			slot,
+			alCons(alCons(slot, k), alCons(alCons(slot, alGet(m, k)), stk)),
+		)
+	}
+}
+
+// Walk quote-root worklist `stk` of `(slot . datum)` pairs, accumulating a 5-bit requirement bitmask:
+// 1=f64 (`rt_b_f64`), 2=bigint (`rt_cstr_to_num`), 4=map (`rt_b_map_from_pairs`),
+// 8=wide-vec (`rt_w2p_alloc_vec_nil`), 16=cons (`rt_b_cons`).
+// local
+func xaAirRtScanQvalLoop(stk any, flags any) any {
+	if (stk == nil) {
+		return flags
+	} else {
+		it := alHead(stk)
+		rem := alTail(stk)
+		slot := alHead(it)
+		x := alTail(it)
+		if (x == nil) {
+			return xaAirRtScanQvalLoop(rem, flags)
+		} else if f64p(x) {
+			return xaAirRtScanQvalLoop(rem, (flags | 1))
+		} else if numberp(x) {
+			return xaAirRtScanQvalLoop(
+				rem,
+				func() any { if alTruthy(xaAirRtFixnumFitsP(x)) { return flags }; return (flags | 2) }(),
+			)
+		} else if (stringp(x) || symbolp(x)) {
+			return xaAirRtScanQvalLoop(rem, flags)
+		} else if mapp(x) {
+			return xaAirRtScanQvalLoop(xaAirRtQvalPushMap(mapKeys(x), x, slot, rem), (flags | 4))
+		} else if vecp(x) {
+			n := alLen(x)
+			staged := alOr((n == 0), func() any { return xaInitQvecStagedP(slot, n) })
+			slot1 := func() any {
+				if (n == 0) {
+					return slot
+				} else if alTruthy(staged) {
+					return alWrap((slot + n))
+				} else {
+					return alWrap((slot + 1))
+				}
+			}()
+			f1 := func() any { if alTruthy(staged) { return flags }; return (flags | 8) }()
+			return xaAirRtScanQvalLoop(xaAirRtQvalPushVec(x, alWrap((n - 1)), slot1, rem), f1)
+		} else if pairp(x) {
+			hd := alHead(x)
+			if (symbolp(hd) && alEqual(alStr(hd), "__xa_map_lit")) {
+				return xaAirRtScanQvalLoop(alCons(alCons(slot, alTail(x)), rem), (flags | 4))
+			} else if (symbolp(hd) && alEqual(alStr(hd), "__xa_vec_lit")) {
+				elems := alTail(x)
+				n := xaListLen(elems)
+				staged := alOr((n == 0), func() any { return xaInitQvecStagedP(slot, n) })
+				slot1 := func() any {
+					if (n == 0) {
+						return slot
+					} else if alTruthy(staged) {
+						return alWrap((slot + n))
+					} else {
+						return alWrap((slot + 1))
+					}
+				}()
+				f1 := func() any { if alTruthy(staged) { return flags }; return (flags | 8) }()
+				return xaAirRtScanQvalLoop(xaAirRtQvalPushElems(elems, slot1, rem), f1)
+			} else {
+				s1 := alWrap((slot + 1))
+				return xaAirRtScanQvalLoop(
+					xaAirRtQvalPushList(alTail(x), s1, alCons(alCons(s1, alHead(x)), rem)),
+					(flags | 16),
+				)
+			}
+		} else {
+			return xaAirRtScanQvalLoop(rem, flags)
+		}
+	}
+}
+
+// Convert a quote-requirement bitmask `flags` into exact runtime initializer roots onto `acc`.
+func xaAirRtQflagsToRoots(flags any, f64P any, acc any) any {
+	a0 := func() any { if (alTruthy(f64P) && (!((flags & 1) == 0))) { return alCons("rt_b_f64", acc) }; return acc }()
+	a1 := func() any { if (!((flags & 2) == 0)) { return alCons("rt_cstr_to_num", a0) }; return a0 }()
+	a2 := func() any { if (!((flags & 4) == 0)) { return alCons("rt_b_map_from_pairs", a1) }; return a1 }()
+	a3 := func() any { if (!((flags & 8) == 0)) { return alCons("rt_w2p_alloc_vec_nil", a2) }; return a2 }()
+	if (!((flags & 16) == 0)) {
+		return alCons("rt_b_cons", a3)
+	} else {
+		return a3
+	}
+}
+
+// Accumulate quote-requirement bitmask across `(qid . datum)` entries `quos`.
+// local
+func xaAirRtScanQuosFlags(quos any, flags any) any {
+	if (quos == nil) {
+		return flags
+	} else {
+		return xaAirRtScanQuosFlags(
+			alTail(quos),
+			xaAirRtScanQvalLoop([]any{alCons(0, alTail(alHead(quos)))}, flags),
+		)
+	}
+}
+
+// Scan `(qid . datum)` quote entries `quos` and prepend only the runtime initializer helpers they actually need.
+func xaAirRtScanQuosRoots(quos any, f64P any, acc any) any {
+	if (quos == nil) {
+		return acc
+	} else {
+		return xaAirRtQflagsToRoots(xaAirRtScanQuosFlags(quos, 0), f64P, acc)
+	}
+}
+
+// Accumulate quote-requirement bitmask across AIR module `(data name kind payload)` entries `ds`.
+// local
+func xaAirRtScanModDataFlags(ds any, flags any) any {
+	if (ds == nil) {
+		return flags
+	} else {
+		d := alHead(ds)
+		kd := nth(1, d)
+		pl := nth(2, d)
+		if alEqual(kd, "bigint") {
+			return xaAirRtScanModDataFlags(alTail(ds), (flags | 2))
+		} else if alEqual(kd, "f64") {
+			s := func() any { if f64p(pl) { return alStr(pl) }; return alStr(pl) }()
+			return xaAirRtScanModDataFlags(
+				alTail(ds),
+				func() any { if alTruthy(xaAirRtF64StaticStrP(s)) { return flags }; return (flags | 1) }(),
+			)
+		} else if alEqual(kd, "map") {
+			return xaAirRtScanModDataFlags(alTail(ds), xaAirRtScanQvalLoop([]any{alCons(0, pl)}, (flags | 4)))
+		} else if (alEqual(kd, "pair") || alEqual(kd, "vec")) {
+			return xaAirRtScanModDataFlags(alTail(ds), xaAirRtScanQvalLoop([]any{alCons(0, pl)}, flags))
+		} else {
+			return xaAirRtScanModDataFlags(alTail(ds), flags)
+		}
+	}
+}
+
+// Scan AIR module data `ds` and prepend only the runtime initializer helpers required by bigint/f64/quote entries.
+func xaAirRtScanModDataRoots(ds any, f64P any, acc any) any {
+	if (ds == nil) {
+		return acc
+	} else {
+		return xaAirRtQflagsToRoots(xaAirRtScanModDataFlags(ds, 0), f64P, acc)
+	}
+}
+
+// True when any operand in `ops` is a non-static `imm-f` literal that x86-64 codegen lowers via `rt_b_f64`.
+// local
+func xaAirRtOpsHasImmfP(ops any) any {
+	if (ops == nil) {
+		return nil
+	} else if alTruthy(func() any {
+		op := alHead(ops)
+		return (alEq(xaAirVOpTag(op), alSym("imm-f")) &&
+			(!alTruthy(xaAirRtF64StaticStrP(alStr(xaAirVOpArg1(op))))))
+	}()) {
+		return true
+	} else {
+		return xaAirRtOpsHasImmfP(alTail(ops))
+	}
+}
+
+// True when any instruction in block `insts[i..n)` holds a non-static `imm-f` operand.
+// local
+func xaAirRtInstsHasImmfP(insts any, i any, n any) any {
+	if (i >= n) {
+		return nil
+	} else if alTruthy(xaAirRtOpsHasImmfP(xaAirInstArgs(xaAirVInstAt(insts, i)))) {
+		return true
+	} else {
+		return xaAirRtInstsHasImmfP(insts, alWrap((i + 1)), n)
+	}
+}
+
+// True when any block in `blks[i..n)` holds a non-static `imm-f` operand.
+// local
+func xaAirRtBlksHasImmfP(blks any, i any, n any) any {
+	if (i >= n) {
+		return nil
+	} else if alTruthy(func() any {
+		blk := xaAirVBlkAt(blks, i)
+		insts := xaAirBlkInsts(blk)
+		tm := xaAirBlkTerm(blk)
+		return alOr(
+			xaAirRtInstsHasImmfP(insts, 0, xaAirVNinsts(insts)),
+			func() any {
+				return alAnd((!(tm == nil)), func() any { return xaAirRtOpsHasImmfP(xaAirTermArgs(tm)) })
+			},
+		)
+	}()) {
+		return true
+	} else {
+		return xaAirRtBlksHasImmfP(blks, alWrap((i + 1)), n)
+	}
+}
+
+// True when any AIR function in `fns` references a non-static inline `imm-f` operand (needing `rt_b_f64` on x86-64).
+func xaAirRtScanFnsImmfP(fns any) any {
+	if (fns == nil) {
+		return nil
+	} else if alTruthy(func() any {
+		blks := xaAirFnBlocks(alHead(fns))
+		return xaAirRtBlksHasImmfP(blks, 0, xaAirVNblks(blks))
+	}()) {
+		return true
+	} else {
+		return xaAirRtScanFnsImmfP(alTail(fns))
 	}
 }
 
@@ -1609,6 +1908,13 @@ func xaAirRtRawScanBody(stk any, target any, bcloTbl any, acc any) any {
 			} else {
 				return xaAirRtRawScanBody(rem, target, bcloTbl, acc)
 			}
+		} else if f64p(form) {
+			return xaAirRtRawScanBody(
+				rem,
+				target,
+				bcloTbl,
+				func() any { if alEqual(target, "x86-64") { return alCons("rt_b_f64", acc) }; return acc }(),
+			)
 		} else if (!pairp(form)) {
 			return xaAirRtRawScanBody(rem, target, bcloTbl, acc)
 		} else if (!alTruthy(xaAirProperListP(form))) {
@@ -1727,6 +2033,13 @@ func xaAirRtRawScanBody(stk any, target any, bcloTbl any, acc any) any {
 					target,
 					bcloTbl,
 					func() any { if stringp(nm) { return alCons(nm, acc_2) }; return acc_2 }(),
+				)
+			} else if alEqual(hd, "f") {
+				return xaAirRtRawScanBody(
+					rem,
+					target,
+					bcloTbl,
+					func() any { if alEqual(target, "x86-64") { return alCons("rt_b_f64", acc_2) }; return acc_2 }(),
 				)
 			} else if alEqual(hd, "trap") {
 				kind := xaAirRtKwStr(nth(1, form))
@@ -1961,6 +2274,55 @@ func xaAirRtCompactNoparAlts() any {
 	}
 }
 
+// Zero-stub standalone ELF aliases resolved directly to their alternative routine addresses on x86-64 (or via
+// branch stubs on AArch64) when parallelism, compile-daemon hooks, or `apply` are unreachable.
+func xaAirRtZeroStubAlts() any {
+	return []any{
+		alCons("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"),
+		alCons("rt_cli_run_comp_daemon", "rt_cli_no_comp_daemon"),
+		alCons("rt_apply_list", "rt_apply_list_plain"),
+	}
+}
+
+// True when any runtime symbol reference can invoke variadic `apply` (`rt_b_apply` / `rt_apply_tp`).
+func xaAirRtRefsUseApplyP(refs any) any {
+	if (refs == nil) {
+		return nil
+	} else if alTruthy(func() any {
+		nm := alHead(refs)
+		return (stringp(nm) &&
+			(alEqual(nm, "rt_b_apply") ||
+				alEqual(nm, "rt_apply_tp") ||
+				alEqual(nm, "rt_clo_apply") ||
+				alEqual(nm, "rt_w1s_apply")))
+	}()) {
+		return true
+	} else {
+		return xaAirRtRefsUseApplyP(alTail(refs))
+	}
+}
+
+// Build the compact standalone ELF alias list from user refs, extra roots, and compile-daemon export presence.
+func xaAirRtCompactElfAlts(uRefs any, extraRoots any, daemonP any) any {
+	a0 := xaAirRtStandaloneJitAlts()
+	parP := alOr(xaAirRtRefsUseParP(uRefs), func() any { return xaAirRtRefsUseParP(extraRoots) })
+	a1 := func() any { if alTruthy(parP) { return a0 }; return alCons(alCons("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"), a0) }()
+	a2 := func() any {
+		if (alTruthy(parP) ||
+			alTruthy(xaAirRtRefsUseApplyP(uRefs)) ||
+			alTruthy(xaAirRtRefsUseApplyP(extraRoots))) {
+			return a1
+		} else {
+			return alCons(alCons("rt_apply_list", "rt_apply_list_plain"), a1)
+		}
+	}()
+	if alTruthy(daemonP) {
+		return a2
+	} else {
+		return alCons(alCons("rt_cli_run_comp_daemon", "rt_cli_no_comp_daemon"), a2)
+	}
+}
+
 // Combined compact alternative list (JIT + no-par + no-closure-call arity stub) for stub emission in object backends.
 func xaAirRtCompactAllAlts() any {
 	return alCons(alCons("rt_err_arity_clo", "rt_err_arity"), xaAppendFast(xaAirRtStandaloneJitAlts(), xaAirRtCompactNoparAlts()))
@@ -2154,7 +2516,9 @@ func xaAirRtShakenRawFromRefsOpts(target any, uRefs any, extraRoots any, linkMod
 	coreRoots := func() any { if alTruthy(clP) { return func() any { if alTruthy(clCloP) { return alCons("rt_err_arity_clo", xaAirRtCompactLibCoreRoots()) }; return xaAirRtCompactLibCoreRoots() }() }; return xaAirRtShakeCoreRoots() }()
 	wl0 := func() any { if alTruthy(clP) { return xaRevPrepend(coreRoots, xaRevPrepend(extraRoots, uRefs)) }; return xaRevPrepend(errRoots, xaRevPrepend(coreRoots, xaRevPrepend(extraRoots, uRefs))) }()
 	alts := func() any {
-		if alTruthy(clP) {
+		if (pairp(linkMode) && alEq(alHead(linkMode), alSym("compact"))) {
+			return alTail(linkMode)
+		} else if alTruthy(clP) {
 			a0 := func() any { if (alTruthy(xaAirRtRefsUseParP(uRefs)) || alTruthy(xaAirRtRefsUseParP(extraRoots))) { return xaAirRtStandaloneJitAlts() }; return xaAppendFast(xaAirRtStandaloneJitAlts(), xaAirRtCompactNoparAlts()) }()
 			if alTruthy(clCloP) {
 				return a0
@@ -2162,7 +2526,11 @@ func xaAirRtShakenRawFromRefsOpts(target any, uRefs any, extraRoots any, linkMod
 				return alCons(alCons("rt_err_arity_clo", "rt_err_arity"), a0)
 			}
 		} else if alEq(linkMode, alSym("compact")) {
-			return xaAirRtStandaloneJitAlts()
+			if (alTruthy(xaAirRtRefsUseParP(uRefs)) || alTruthy(xaAirRtRefsUseParP(extraRoots))) {
+				return xaAirRtStandaloneJitAlts()
+			} else {
+				return xaAppendFast(xaAirRtStandaloneJitAlts(), xaAirRtCompactNoparAlts())
+			}
 		} else {
 			return nil
 		}
