@@ -2918,6 +2918,14 @@ xrt_mt_ml_jobs(Cfg) ->
             Env,
             Wd,
             180
+        ),
+        xrt_cmd_job(
+            "gc-los-nonmoving",
+            "",
+            xrt_aln_script(Repo, "tests/multi_target/gc_los_nonmoving_test.aln", nil),
+            Env,
+            Wd,
+            180
         )
     ].
 

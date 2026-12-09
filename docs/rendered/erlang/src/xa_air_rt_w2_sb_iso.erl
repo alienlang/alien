@@ -766,8 +766,10 @@ xa_air_rt_w2s_guard_part_05() ->
                                     'let*',
                                     [
                                         [sbm, i64, ['tc-load', sandbox]],
-                                        [ac, i64, [load, i64, ['i64->ptr', ['+', tc, 122992]], 0]],
-                                        [nsz0, i64, ['tc-load', 'nursery-size']]
+                                        [ac, i64, ['and', [load, i64, ['i64->ptr', ['+', tc, 122992]], 0], 1048575]],
+                                        [nsz0, i64, ['tc-load', 'nursery-size']],
+                                        [adep, i64, ['tc-load', 'arena-depth']],
+                                        [ac_lim, i64, ['if', ['>', adep, 0], ['-', ac, [shr, ac, 2]], [shr, ac, 1]]]
                                     ],
                                     [
                                         'if',
@@ -777,7 +779,7 @@ xa_air_rt_w2s_guard_part_05() ->
                                             ['!=', ac, 0],
                                             ['u<', nsz0, ac],
                                             ['u<=', sz, 131072],
-                                            ['u<=', [shl, sz, 1], ac],
+                                            ['u<=', sz, ac_lim],
                                             ['==', [load, i64, ['i64->ptr', ['+', tc, 122904]], 0], 0],
                                             ['or', ['==', sbm, 0], ['==', sbm, 3]]
                                         ],
@@ -788,10 +790,16 @@ xa_air_rt_w2s_guard_part_05() ->
                                             [store, i64, ['i64->ptr', ['+', tc, 123000]], 0, 0],
                                             [
                                                 'let*',
-                                                [[cg, i64, ['hp-get']], [lg, i64, ['hl-get']], [ng, i64, ['+', cg, sz]]],
+                                                [
+                                                    [cg, i64, ['hp-get']],
+                                                    [lg, i64, ['hl-get']],
+                                                    [ng, i64, ['+', cg, sz]],
+                                                    [nsz1, i64, ['tc-load', 'nursery-size']],
+                                                    [nlim, i64, ['if', ['>', adep, 0], ['-', nsz1, [shr, nsz1, 2]], [shr, nsz1, 1]]]
+                                                ],
                                                 [
                                                     'if',
-                                                    ['and', ['u>=', ng, cg], ['u<=', ng, lg], ['u<=', sz, [shr, ['tc-load', 'nursery-size'], 1]]],
+                                                    ['and', ['u>=', ng, cg], ['u<=', ng, lg], ['u<=', sz, nlim]],
                                                     [progn, ['hp-set', ng], [ret, cg]]
                                                 ]
                                             ]
@@ -894,10 +902,27 @@ xa_air_rt_w2s_guard_part_06() ->
             [
                 'let',
                 [[nsz, i64, ['tc-load', 'nursery-size']]],
+                ['if', ['or', ['==', nsz, 0], ['==', ['tc-load', 'nursery-start'], 0]], [ret, 0]],
                 [
-                    'if',
-                    ['or', ['==', nsz, 0], ['==', ['tc-load', 'nursery-start'], 0], ['u<=', sz, [shr, nsz, 1]]],
-                    [ret, 0]
+                    'let*',
+                    [
+                        [tc, i64, ['tc-load', base]],
+                        [
+                            lim,
+                            i64,
+                            [
+                                'if',
+                                [
+                                    'and',
+                                    ['>', ['tc-load', 'arena-depth'], 0],
+                                    ['!=', [load, i64, ['i64->ptr', ['+', tc, 122888]], 0], 0]
+                                ],
+                                ['-', nsz, [shr, nsz, 2]],
+                                [shr, nsz, 1]
+                            ]
+                        ]
+                    ],
+                    ['if', ['u<=', sz, lim], [ret, 0]]
                 ],
                 [ret, ['if', ['or', ['u<', nsz, 4194304], ['u>', sz, [shl, nsz, 2]]], 1, 0]]
             ]
