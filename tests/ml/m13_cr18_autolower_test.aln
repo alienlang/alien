@@ -13,6 +13,7 @@
 
 (import str :as s)
 (import sh :as sh)
+(import ml.num :as num)
 (import ml.math_pure :as mth)
 (import ml.tensor :as ten)
 (import ml.ops :as ops)
@@ -20,6 +21,8 @@
 (import ml.runtime :as rt)
 (import ml.exec_rt :as er)
 (import ml.cuda_fuse_lower :as fz)
+(import ml.cuda_dcn_tc_dyn :as dcn)
+(import ml.plan_dcn_fuse :as pdf)
 (import ml.recsys_auto_lower :as ral)
 (import ml.recsys_auto_graph :as rag)
 (import ml.recsys_auto_exec :as rae)
@@ -259,6 +262,29 @@
     (check "swish LN bwd key" (equal (ral/ln-bwd-pk-s1-key (car g2)) "alien_pk_swish_ln_bwd_w32_bf16_c384"))
     (check "multi-consumer disables pre-silu" (and (fx= (length g3) 1) (not (ral/lnbwdpkmatch-pre-silu (car g3)))))
     (check "unsupported cols=64 falls back" (null g4))
+    ;; Stacked Swish-LN -> Plain-LN must preserve DAG post-order (upstream Plain-LN before downstream Swish-LN).
+    (let* ((w2 (ten/tensor-full '(384) 'bf16 1.25))
+           (b2 (ten/tensor-full '(384) 'bf16 0.25))
+           (r-st (agd/value-and-vjp
+                   (lambda ((ps any)) -> ten/Tensor
+                     (let ((y1 (ops/t-layernorm (ops/t-silu (at ps 0)) (at ps 1) (at ps 2) 1.0e-5)))
+                       (ops/t-layernorm y1 (at ps 3) (at ps 4) 1.0e-5)))
+                   (list x w b w2 b2) dy))
+           (g-st (ral/ln-bwd-pk-groups (cdr r-st) (fz/fz-use-counts (cdr r-st)) (map)))
+           (r-inf (agd/value-and-vjp (lambda ((ps any)) -> ten/Tensor (ops/t-layernorm (at ps 0) (at ps 1) (at ps 2) 1.0e40))
+                                     (list x w b) dy))
+           (g-inf (ral/ln-bwd-pk-groups (cdr r-inf) (fz/fz-use-counts (cdr r-inf)) (map)))
+           (r-nan (agd/value-and-vjp (lambda ((ps any)) -> ten/Tensor (ops/t-layernorm (at ps 0) (at ps 1) (at ps 2) (num/f64-nan)))
+                                     (list x w b) dy))
+           (g-nan (ral/ln-bwd-pk-groups (cdr r-nan) (fz/fz-use-counts (cdr r-nan)) (map))))
+      (check "stacked Swish-LN->Plain-LN yields 2 groups" (fx= (length g-st) 2))
+      (check "stacked group[0] is upstream Plain-LN" (not (ral/lnbwdpkmatch-pre-silu (at g-st 0))))
+      (check "stacked group[1] is downstream Swish-LN" (ral/lnbwdpkmatch-pre-silu (at g-st 1)))
+      (check "stacked group[1].dy feeds from group[0].dx"
+             (equal (ten/tensor-id (ral/lnbwdpkmatch-dy (at g-st 1)))
+                    (ten/tensor-id (ral/lnbwdpkmatch-dx (at g-st 0)))))
+      (check "eps=1e40 (f32 +Inf) skips 1-pass fusion" (null g-inf))
+      (check "eps=NaN skips 1-pass fusion" (null g-nan)))
     (print "[PASS] Gate 1b: automatic 1-pass (Swish-)LN backward matching & multi-consumer safety verified")
     t))
 
@@ -269,7 +295,7 @@
     (check (cat label " backend=" (str want)) (eq (rag/recsysroute-backend (cdr r)) want))))
 
 ;; Gate 1c: verifies shape-driven RecSys auto-dispatch policy & fail-closed validation across all 6 archetypes.
-(def- gate1-dispatch-policy! () -> bool (!io)
+(def- gate1-dispatch-policy! () -> bool (!io !fs-ro)
   (let* ((b-dcn16 (rag/recsys-dcn-v2-block "dcn16" 'bf16 64 128 2 nil t 'bf16))
          (b-dcnodd (rag/recsys-dcn-v2-block "dcnodd" 'bf16 32 48 2 nil t 'bf16))
          (b-dcn32 (rag/recsys-dcn-v2-block "dcn32" 'f32 32 64 2 nil nil 'f32))
@@ -309,8 +335,50 @@
     (check "reject bad arch" (eq (car (rag/recsys-auto-plan-model (rag/make-recsys-model-arch "a" "sm_50" (list b-wk)))) 'err))
     (check "reject sparse-moe relu train=t"
            (eq (car (rag/recsys-auto-route-block (rag/recsys-sparse-moe-block "moe_re_tr" 'bf16 'relu 32 64 4 2 128 0 t))) 'err))
+    (check "reject f32-overflow eps=1e40"
+           (eq (car (rag/recsys-auto-route-block (rag/recsys-swish-ln-block "ln40" 'bf16 8 128 1.0e40 nil t))) 'err))
+    (check "reject dcn train flag mismatch"
+           (eq (car (rag/recsys-auto-route-block
+                      (rag/make-recsysblockspec "dm" 'dcn-v2 (rag/make-recsysdcnspec 'bf16 64 128 1 t t 'bf16) nil)))
+               'err))
+    (check "reject swish-ln train/bwd mismatch"
+           (eq (car (rag/recsys-auto-route-block
+                      (rag/make-recsysblockspec "sm" 'swish-ln (rag/make-recsysswishlncfg 'bf16 8 128 1.0e-5 nil t) nil)))
+               'err))
+    ;; Exact key-order parity between recsys_auto_graph plan-dcn-fuse and ml.plan_dcn_fuse (L=2 train).
+    (let* ((r-d32t (cdr (rag/recsys-auto-route-block (rag/recsys-dcn-v2-block "d32t" 'f32 16 64 2 t t 'f32))))
+           (ik (rag/recsysroute-input-keys r-d32t))
+           (ok (rag/recsysroute-output-keys r-d32t))
+           (fc (rag/recsysroute-cfg r-d32t))
+           (pl (pdf/dcn-fused-plan fc '(1 2 3 4 5)))
+           (exec-src (read-file "lib/ml/recsys_auto_exec.aln")))
+      (check "dcn-fuse L=2 input-keys match plan_dcn_fuse"
+             (equal ik (list "x0" "w.0" "w.1" "b.0" "b.1" "head_w" "head_b" "y")))
+      (check "dcn-fuse L=2 w.1 index == 2" (fx= (pdf/dcn-w-input fc 1) 2))
+      (check "dcn-fuse L=2 b.0 index == 3" (fx= (pdf/dcn-b-input fc 0) 3))
+      (check "dcn-fuse L=2 output-keys match plan_dcn_fuse"
+             (equal ok (list "loss" "dw.0" "db.0" "dw.1" "db.1" "d_head_w" "d_head_b")))
+      (check "dcn-fuse L=2 output shapes align with output-keys"
+             (and (equal (at (pdf/dcnplan-out-shapes pl) 1) '(64 64))
+                  (equal (at (pdf/dcnplan-out-shapes pl) 5) '(1 64))))
+      ;; Verify compile-dcn! loads det-dx=t kernels matching dcn-tc-dyn-plan-compile-ex! det-dx=t.
+      (check "recsys_auto_exec loads dcn-tc-dyn-kernels-ex det-dx=t"
+             (s/contains exec-src "(dcn/dcn-tc-dyn-kernels-ex cfg t)"))
+      (let* ((r-d16t (cdr (rag/recsys-auto-route-block (rag/recsys-dcn-v2-block "d16t" 'bf16 64 128 2 t t 'bf16))))
+             (tcfg (rag/recsysroute-cfg r-d16t))
+             (ks (dcn/dcn-tc-dyn-kernels-ex tcfg t))
+             (kids (fold-dcn-kids ks 1 (map)))
+             (refs (rag/recsys-ref-map-from-keys (rag/recsysroute-input-keys r-d16t)))
+             (dpl (dcn/dcn-tc-dyn-plan-compile-ex! tcfg kids refs t)))
+        (check "2-layer 16-bit DCN train compiles with det-dx=t kernels"
+               (fx= (length (dcn/dcntcdynplan-out-regs dpl)) 6))))
     (print "[PASS] Gate 1c: shape-driven auto-dispatch & fail-closed validation verified across all 6 RecSys archetypes")
     t))
+
+;; Populates dummy positive kernel IDs for a list of DcnTcDynKSpec entries.
+(def- fold-dcn-kids ((ks (list dcn/DcnTcDynKSpec)) (i i64) (acc (map str i64))) -> (map str i64)
+  (if (null ks) acc
+    (fold-dcn-kids (cdr ks) (fx+ i 1) (put acc (dcn/dcntcdynkspec-name (car ks)) i))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 2: Live CUDA parity, auto-lowering verification, A/B/A replay & 0 leaks

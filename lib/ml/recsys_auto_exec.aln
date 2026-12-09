@@ -124,7 +124,7 @@
           (if (eq (car rp) 'err)
             rp
             (cons 'ok (make-recsysautohandle rt-info -1 (cdr rp) nil nil nil nil))))
-        (let ((rk (load-dcn-kspecs! sess (dcn/dcn-tc-dyn-kernels cfg) (map))))
+        (let ((rk (load-dcn-kspecs! sess (dcn/dcn-tc-dyn-kernels-ex cfg t) (map))))
           (if (eq (car rk) 'err)
             rk
             (let* ((refs (rag/recsys-ref-map-from-keys (rag/recsysroute-input-keys rt-info)))
