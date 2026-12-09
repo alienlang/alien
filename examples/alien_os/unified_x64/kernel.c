@@ -55,7 +55,7 @@ u8 st[ST_LEN] __attribute__((aligned(64)));
 u8 mbox[MBOX_LEN] __attribute__((aligned(64)));
 volatile u32 sched_lock, print_lock;
 volatile u64 flag_leaks;
-u64 tsc_khz, lapic_khz, ncpu, boot_tsc, xsave_mode, xcr0_val, pcid_on, cr4_prot_bits;
+u64 tsc_khz, lapic_khz, ncpu, boot_tsc, xsave_mode, xcr0_val, pcid_on, cr4_prot_bits, capstone_mode;
 static u64 ncpu_req, fpu_size;
 static _Alignas(4096) u64 kernel_pt[3][512];
 static _Alignas(16) u64 gdt[MAX_CPUS][9];
@@ -445,6 +445,7 @@ static void parse_boot(void) {
     const char *cmd = (const char *)(uintptr_t)si->cmdline_paddr;
     tsc_khz = cmdline_value(cmd, "tsc_khz");
     ncpu_req = cmdline_value(cmd, "cpus");
+    capstone_mode = cmdline_value(cmd, "capstone");
     if (tsc_khz < 100000 || ncpu_req < 1 || ncpu_req > MAX_CPUS) panic("bad cpus= or tsc_khz= boot parameter");
 }
 static void lapic_calibrate(void) {
