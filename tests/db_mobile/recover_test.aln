@@ -291,7 +291,17 @@
                    (fx= (err-code (rc/verify-segments (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 10 10 1
                                                         (list st-s7-v2) (list gs ss-bad-dv) (list l1)) sm-ok)) 7)
                    (fx= (err-code (rc/verify-segments (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 10 10 1
-                                                        (list st-v7-v1) (list gs ss-bad-k) (list l1)) sm-ok)) 7))))))
+                                                        (list st-v7-v1) (list gs ss-bad-k) (list l1)) sm-ok)) 7)
+                   (fx= (err-code (rc/verify-segments
+                                    (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 10 10 1 nil
+                                      (list (sg/make-segentry 1 "../genesis.adms" (len gb) (seg-crc gb) 0 0 0))
+                                      (list l1))
+                                    (put (map) "../genesis.adms" gb))) 7)
+                   (fx= (err-code (rc/verify-segments
+                                    (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 10 10 1 nil
+                                      (list (sg/make-segentry 1 "seg-1-0.adms" (len gb) (seg-crc gb) 0 0 0))
+                                      (list l1))
+                                    (put (map) "seg-1-0.adms" gb))) 7))))))
 
 ;; Build a manifest with n logs (1..n) each holding 1 frame above cut=0 for 11/12/16-log boundary testing.
 (def- mk-many-logs ((i i64) (n i64) (acc (list sg/LogEntry)) (lm (map str str)))
@@ -318,6 +328,12 @@
           (repeat-clean-opens (fx- rem 1) (rc/openendplan-target-slot plan) (rc/openendplan-manifest plan)
                               (put lm (rc/openendplan-new-log-name plan) (rc/openendplan-new-log-header plan))
                               (fx+ seq 1))))))))
+
+;; Replay one single-log manifest whose entry is (sq, nm) over a valid 5-frame log, returning the RecErr code.
+(def- name-case ((gs sg/SegEntry) (sq i64) (nm str)) -> i64
+  (err-code (rc/replay-log-chain (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 0 5 sq nil (list gs)
+                                                   (list (sg/make-logentry sq nm "SALT0001" 1 0)))
+                                 (put (map) nm (mk-log sq "SALT0001" 1 5)) 100)))
 
 ;; Group 4: multi-log replay chain, repeated clean opens (no log pileup!), DB-U60-MAX overflow-safe replay,
 ;; recorded-end mismatches, 11/12/16-log fence thresholds, slot 1 -> 0, salt reuse, max-seen < 0, frontier regress.
@@ -405,7 +421,53 @@
                      (fx= (err-code (rc/replay-log-chain m-bad-re lm-ok 100)) 11)
                      (fx= (err-code (rc/replay-log-chain m-act-re lm-rep0 100)) 11)
                      (fx= (err-code (rc/replay-log-chain m-fr-lt lm-rep0 100)) 11)
-                     (fx= (err-code (rc/replay-log-chain m-gap lm-ok 100)) 11))))
+                     (fx= (err-code (rc/replay-log-chain m-gap lm-ok 100)) 11)
+                     (fx= (err-code (rc/replay-log-chain
+                                      (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 0 9 3 nil (list gs)
+                                                        (list (sg/make-logentry 2 "log-2.adml" "SALT0002" 1 5)
+                                                              (sg/make-logentry 1 "log-1.adml" "SALT0001" 6 8)
+                                                              (sg/make-logentry 3 "log-3.adml" "SALT0003" 9 0)))
+                                      (put (put (put (map) "log-2.adml" (mk-log 2 "SALT0002" 1 5))
+                                                "log-1.adml" (mk-log 1 "SALT0001" 6 8))
+                                           "log-3.adml" b3-ok)
+                                      100)) 11)
+                     (fx= (err-code (rc/replay-log-chain
+                                      (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 0 5 1 nil (list gs)
+                                                        (list (sg/make-logentry 1 "../log-1.adml" "SALT0001" 1 0)))
+                                      (put (map) "../log-1.adml" b1) 100)) 11)
+                     (fx= (err-code (rc/replay-log-chain
+                                      (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 0 5 99 nil (list gs)
+                                                        (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0)))
+                                      lm-rep0 100)) 11)
+                     (fx= (err-code (rc/replay-log-chain
+                                      (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 0 0 1 nil (list gs)
+                                                        (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 0 0)))
+                                      lm-rep0 100)) 11)
+                     (fx= (err-code (rc/replay-log-chain
+                                      (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 5 9 2 nil (list gs)
+                                                        (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 5 0)
+                                                              (sg/make-logentry 2 "log-2.adml" "SALT0002" 4 0)))
+                                      lm-ok 100)) 11)
+                     (fx= (err-code (rc/replay-log-chain
+                                      (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 5 9 3 nil (list gs)
+                                                        (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 -1)
+                                                              le2 le3))
+                                      lm-ok 100)) 11))))
+         (chk "canonical log-<seq>.adml names (prefix, dot, suffix, leading zero, digit count/value) and duplicate seq (11)"
+              (and (fx= (name-case gs 1 "log-1.adml") 0) (fx= (name-case gs 100 "log-100.adml") 0)
+                   (fx= (name-case gs 1 "xog-1.adml") 11) (fx= (name-case gs 1 "log-1xadml") 11)
+                   (fx= (name-case gs 1 "log-1.admx") 11) (fx= (name-case gs 17 "log-A.adml") 11)
+                   (fx= (name-case gs 4 "log-04.adml") 11) (fx= (name-case gs 100 "log-:0.adml") 11)
+                   (fx= (name-case gs 100 "log-0100.adml") 11) (fx= (name-case gs 1100 "log-100.adml") 11)
+                   (fx= (name-case gs 123 "log-124.adml") 11)
+                   (fx= (err-code (rc/replay-log-chain
+                                    (sg/make-manifest 1 2 2 1048576 (fp32 42) 1 0 0 2 nil (list gs)
+                                                      (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0)
+                                                            (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0)
+                                                            (sg/make-logentry 2 "log-2.adml" "SALT0002" 1 0)))
+                                    (put (put (map) "log-1.adml" (mk-log 1 "SALT0001" 1 0))
+                                         "log-2.adml" (mk-log 2 "SALT0002" 1 0))
+                                    100)) 11)))
          (chk "11 logs -> fence=nil; 12 logs -> fence=t; 16 logs -> 12; frontier regress & gen=u60m -> 11"
               (let ((m-gmax (sg/make-manifest u60m 2 2 1048576 (fp32 42) 1 0 5 1 nil (list gs)
                                               (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0))))

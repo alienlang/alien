@@ -443,13 +443,14 @@
              "towers.1.w" (t-to (get pk "towers.1.w") dt)))))
 
   ;; Returns a pre-stacked parameter key if present, otherwise builds it via fallback-fn.
-  (def- packed-or ((params (map str ten/Tensor)) (key str) (fallback-fn (fn () ten/Tensor))) -> ten/Tensor
+  (def- (packed-or !e) ((params (map str ten/Tensor)) (key str) (fallback-fn (fn () ten/Tensor !e))) -> ten/Tensor !e
     (let ((v (map-get-or params key nil)))
       (if (null v) (funcall fallback-fn) v)))
 
   ;; Re-packs via build-fn whenever per-component key probe exists in params; only reuses pre-stacked
   ;; key when per-component keys are absent (preventing stale packed weights after per-expert updates).
-  (def- repack-or-reuse ((params (map str ten/Tensor)) (key str) (probe str) (build-fn (fn () ten/Tensor))) -> ten/Tensor
+  (def- (repack-or-reuse !e) ((params (map str ten/Tensor)) (key str) (probe str) (build-fn (fn () ten/Tensor !e)))
+      -> ten/Tensor !e
     (if (has params probe)
       (funcall build-fn)
       (packed-or params key build-fn)))
@@ -603,11 +604,10 @@
   ;; Adds the stacked projections the fused session plans read: qkv.w [3d, d] / qkv.b [3d] (Q | K | V) and
   ;; qk.w [2d, d] / qk.b [2d] (Q | K), as lazy concats of proj.0..2 (cast the matrices to the plan dtype as needed).
   (def session-pack-qkv-params ((params (map str ten/Tensor))) -> (map str ten/Tensor)
-    (let ((w (lambda ((n i64)) -> (list ten/Tensor) (collect-indexed params "proj." ".w" 0 n nil)))
-          (bb (lambda ((n i64)) -> (list ten/Tensor) (collect-indexed params "proj." ".b" 0 n nil))))
-      (put (put (put (put params "qkv.w" (ops/t-concat (funcall w 3) 0)) "qkv.b" (ops/t-concat (funcall bb 3) 0))
-                "qk.w" (ops/t-concat (funcall w 2) 0))
-           "qk.b" (ops/t-concat (funcall bb 2) 0))))
+    (put (put (put (put params "qkv.w" (ops/t-concat (collect-indexed params "proj." ".w" 0 3 nil) 0))
+                   "qkv.b" (ops/t-concat (collect-indexed params "proj." ".b" 0 3 nil) 0))
+              "qk.w" (ops/t-concat (collect-indexed params "proj." ".w" 0 2 nil) 0))
+         "qk.b" (ops/t-concat (collect-indexed params "proj." ".b" 0 2 nil) 0)))
 
   ;; Session ranker logits (B, 1) from item ids (B, s) and user features (B, fu).
   (def session-forward ((prec sym) (params (map str ten/Tensor)) (ids ten/Tensor) (user ten/Tensor)) -> ten/Tensor

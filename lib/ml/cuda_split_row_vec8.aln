@@ -781,11 +781,11 @@
     (if (null xs) acc (cat-acc (cdr xs) (append (car xs) acc))))
 
   ;; Concatenates (gen i) for i in [0, n).
-  (def- for-n ((n i64) (gen (fn (i64) (list str)))) -> (list str)
+  (def- (for-n !e) ((n i64) (gen (fn (i64) (list str) !e))) -> (list str) !e
     (cat-lines (for-acc 0 n gen nil)))
 
   ;; Tail loop of for-n.
-  (def- for-acc ((i i64) (n i64) (gen (fn (i64) (list str))) (acc (list (list str)))) -> (list (list str))
+  (def- (for-acc !e) ((i i64) (n i64) (gen (fn (i64) (list str) !e)) (acc (list (list str)))) -> (list (list str)) !e
     (if (fx>= i n) (reverse acc) (for-acc (fx+ i 1) n gen (cons (funcall gen i) acc))))
 
   ;; Parameter declarations of (kind . name) pairs: r / w slices (pointer + length), u32 and f32 scalars.
@@ -840,7 +840,7 @@
                            ptrs))))
 
   ;; Maps f over xs (one result per element, in order).
-  (def- map-list ((f (fn (any) (list str))) (xs (list any))) -> (list (list str))
+  (def- (map-list !e) ((f (fn (any) (list str) !e)) (xs (list any))) -> (list (list str)) !e
     (if (null xs) nil (cons (funcall f (car xs)) (map-list f (cdr xs)))))
 
   ;; Extra guard check: %p31 when 32-bit register r is not a multiple of 8.

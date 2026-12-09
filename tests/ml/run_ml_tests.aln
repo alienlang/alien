@@ -1784,6 +1784,9 @@
       (run-marker-check repo-dir "recsys evaluation, slice NE, weighted AUC, ECE, Platt calibration & bootstrap CI (--caps none)"
         (list "build/alien" "-O1" "--caps" "none" "--lib-dir" "lib" "--file" "tests/ml/m19_eval_recsys_test.aln" "--run" "main") nil
         "M19_EVAL_RECSYS_OK")
+      (run-marker-check repo-dir "recsys convex logit blending, shrunk group Platt, residual correlation & OOF CV (--caps none)"
+        (list "build/alien" "-O1" "--caps" "none" "--lib-dir" "lib" "--file" "tests/ml/m20_ensemble_recsys_test.aln" "--run" "main") nil
+        "M20_ENSEMBLE_RECSYS_OK")
       (run-marker-check repo-dir "m13_ffi_inproc_rt_test (runtime_ffi --link-exe drivers, C ABI self-tests)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m13_ffi_inproc_rt_test.aln") nil
         "[PASS] m13_ffi_inproc_rt_test")
@@ -1926,6 +1929,8 @@
         nil "main" "M13_CR17_MOE_ROUTE_FUSED_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr17_wukong_fm_fused_test" "tests/ml/m13_cr17_wukong_fm_fused_test.aln"
         nil "main" "M13_CR17_WUKONG_FM_FUSED_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr17_mmoe_ple_fused_test" "tests/ml/m13_cr17_mmoe_ple_fused_test.aln"
+        nil "main" "M13_CR17_MMOE_PLE_FUSED_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr16_sharded_upgrade_test" "tests/ml/m13_cr16_sharded_upgrade_test.aln"
         nil "main" "M13_CR16_SHARDED_UPGRADE_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr15_tbe_i32_lt_nostall_test" "tests/ml/m13_cr15_tbe_i32_lt_nostall_test.aln"

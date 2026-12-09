@@ -1,10 +1,10 @@
 ;;; lib/os_net_mock.aln -- Deterministic mock AlienNet backend for offline demo & tests (Section 8.3).
 ;;;
 ;;; Effectful, imports ONLY os_net_abi, os_access, os_net_wasm_port, os_net_core_state,
-;;; os_net_core, os_net_core_ifc, os_net_core_pipe, os_net_access, os_net_url, os_net_dns,
-;;; os_net_http1, os_net_flow, os_net_profiles, os_fs_store, os_fs_core, result.
-;;; ZERO os_net_wasm, os_net_l2l3, os_net_core_t1, os_net_virtio, os_net_tls_host,
-;;; os_net_entropy_*, acr_*.
+;;; os_net_core, os_net_core_ifc, os_net_core_pipe, os_net_access, os_net_url,
+;;; os_net_http1, os_net_flow, os_net_profiles, result.
+;;; ZERO os_net_wasm, os_net_dns, dns, os_fs_store, os_fs_core, os_net_l2l3, os_net_core_t1,
+;;; os_net_virtio, os_net_tls_host, os_net_entropy_*, acr_*.
 ;;;
 ;;; Implements docs/ALIEN-OS-NETWORKING-DESIGN.md Section 8.3 (and flagship flows 10.1, 10.2):
 ;;;   - Virtual hosts with simulated TLS identities (SAN, pins, KEX, K15) and fault injection.
@@ -79,12 +79,9 @@
   (import os_net_core_pipe :as pipe)
   (import os_net_access :as acc)
   (import os_net_url :as url)
-  (import os_net_dns :as ndns)
   (import os_net_http1 :as h1)
   (import os_net_flow :as flow)
   (import os_net_profiles :as prof)
-  (import os_fs_store :as fss)
-  (import os_fs_core :as fsc)
   (import result :as res)
 
   ;; ---------------------------------------------------------------------------
@@ -242,14 +239,10 @@
   (def- fs-obj-key ((space-id i64) (obj-id i64)) -> str
     (cat (str space-id) ":" (str obj-id)))
 
-  ;; Empty simulated AlienFS state.
-  (def- mock-fs-empty () -> MockFsState
-    (make-mockfsstate (map) (map) (map) 1 nil))
-
   ;; Boot deterministic mock backend from any validated AOSN1 policy (Section 8.3).
   ;; Treats policy's CA digest as opaque simulated CA identity (no host CA bundle check).
   (def os-net-mock-boot ((boot-id i64) (now-ms i64) (pol prof/NetPolicy)
-                         (fs-st fss/FsStore) (dma-doms (list i64))
+                         (fs-st wp/WasmFsState) (dma-doms (list i64))
                          (alias-doms (list i64)) (prereqs cs/NetBootPrereqs))
       -> (res/Result MockNetState str)
     (match (prof/os-net-policy-validate pol)
@@ -261,15 +254,25 @@
           (match (wp/os-net-wasm-port-new broker fs-st t)
             ((res/Err e) (res/Err e))
             ((res/Ok port)
-             (let ((p (pipe/net-pipe-new broker nil)))
+             (let* ((br-rec (wp/wasmportstate-broker port))
+                    (q (core/net-quarantined-p br-rec))
+                    (p (pipe/net-pipe-new br-rec nil))
+                    (mfs (make-mockfsstate (map) (map) (map) 1 q)))
                (res/Ok (make-mocknetstate port p (flow/flow-key-table-new)
-                                          (map) (map) (mock-fs-empty) nil 1 (map)))))))))))
+                                          (map) (map) mfs nil 1 (map)))))))))))
 
-  ;; Update NetPipeState and synchronize its broker back into WasmPortState.
+  ;; Update NetPipeState and synchronize its broker back into WasmPortState and NetPipeState.
   (def- with-pipe ((ms MockNetState) (p pipe/NetPipeState)) -> MockNetState
-    (let ((port1 (wp/os-net-wasm-port-with-broker (mocknetstate-port ms) (pipe/netpipestate-broker p))))
-      (make-mocknetstate port1 p (mocknetstate-keys ms) (mocknetstate-vhosts ms)
-                         (mocknetstate-dns ms) (mocknetstate-mock-fs ms)
+    (let* ((port1 (wp/os-net-wasm-port-with-broker (mocknetstate-port ms) (pipe/netpipestate-broker p)))
+           (p1 (pipe/net-pipe-with-broker p (wp/wasmportstate-broker port1)))
+           (mfs0 (mocknetstate-mock-fs ms))
+           (mfs1 (if (and (core/net-quarantined-p (wp/wasmportstate-broker port1))
+                          (not (mockfsstate-quarantined mfs0)))
+                   (make-mockfsstate (mockfsstate-objs mfs0) (mockfsstate-pickers mfs0)
+                                     (mockfsstate-streams mfs0) (mockfsstate-next-stream-id mfs0) t)
+                   mfs0)))
+      (make-mocknetstate port1 p1 (mocknetstate-keys ms) (mocknetstate-vhosts ms)
+                         (mocknetstate-dns ms) mfs1
                          (mocknetstate-uploads ms) (mocknetstate-nonce-seq ms)
                          (mocknetstate-rx-pending ms))))
 
@@ -310,12 +313,13 @@
   (def os-net-mock-sync-fs-prov ((ms MockNetState) (dom-id i64)) -> MockNetState
     (with-port ms (wp/os-net-wasm-port-sync-fs-prov (mocknetstate-port ms) dom-id)))
 
-  ;; Propagate AlienFS FsStore quarantine into mock broker and MockFsState if latched.
+  ;; Reconcile quarantine monotonically across WasmFsState, NetBrokerState, and MockFsState.
   (def- mock-check-fs-quarantine ((ms MockNetState)) -> MockNetState
-    (let ((p (mocknetstate-port ms)))
-      (if (and (fss/os-fs-store-quarantined-p (wp/wasmportstate-fs p))
-               (or (not (core/net-quarantined-p (wp/wasmportstate-broker p)))
-                   (not (mockfsstate-quarantined (mocknetstate-mock-fs ms)))))
+    (let* ((p (mocknetstate-port ms))
+           (fs-q (wp/os-net-wasm-fs-quarantined-p (wp/wasmportstate-fs p)))
+           (br-q (core/net-quarantined-p (wp/wasmportstate-broker p)))
+           (mfs-q (mockfsstate-quarantined (mocknetstate-mock-fs ms))))
+      (if (and (or fs-q br-q mfs-q) (not (and fs-q br-q mfs-q)))
         (os-net-mock-quarantine-latch ms "fs_quarantine_propagated")
         ms)))
 
@@ -401,10 +405,10 @@
                                        (mockfsstate-next-stream-id mfs) (mockfsstate-quarantined mfs))))
           (with-mock-fs ms mfs1)))))
 
-  ;; True iff either MockFsState or the backing AlienFS FsStore is quarantined.
+  ;; True iff either MockFsState or the backing AlienFS WasmFsState is quarantined.
   (def- mock-fs-quarantined-p ((ms MockNetState)) -> bool
     (or (mockfsstate-quarantined (mocknetstate-mock-fs ms))
-        (fss/os-fs-store-quarantined-p (wp/wasmportstate-fs (mocknetstate-port ms)))))
+        (wp/os-net-wasm-fs-quarantined-p (wp/wasmportstate-fs (mocknetstate-port ms)))))
 
   ;; Execute FsOwnerLookup against MockFsState, requiring current boot-id (Sections 4.4, 8.3).
   (def- exec-fs-owner-lookup ((ms MockNetState) (boot-id i64) (caller-dom i64) (caller-gen i64)
@@ -650,7 +654,9 @@
                                 (slot (get (cs/netbrokerstate-slots st1) (cs/oprecord-slot-id op)))
                                 (rid (pipe/piperesult-res-id s1))
                                 (tkt (pipe/make-dnssourceticket (cs/netcaprecord-resolver-id slot) 1 0 1))
-                                (ttl-ms (fx* (ndns/os-net-dns-cache-ttl (mockdnsfixture-ttl fix)) 1000))
+                                (raw-ttl (mockdnsfixture-ttl fix))
+                                (norm-ttl (if (or (fx< raw-ttl 0) (fx>= raw-ttl 2147483648)) 0 raw-ttl))
+                                (ttl-ms (fx* (if (fx> norm-ttl 300) 300 norm-ttl) 1000))
                                 (spec (pipe/net-s3-speculative p1 op-id raw-addrs tkt nil (fx+ now ttl-ms)))
                                 (gc (pipe/net-s3-gated-commit p1 op-id spec)))
                            (if (or (not (pipe/s3specresult-ok spec)) (not (pipe/piperesult-ok gc)))
