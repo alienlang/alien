@@ -33,6 +33,8 @@ extern int32_t ampk_ffi_token_len(int32_t handle, int32_t token);
 extern int32_t ampk_ffi_token_byte(int32_t handle, int32_t token, int32_t idx);
 extern int32_t ampk_ffi_tokenize_utf8(int32_t handle, const char *text, int32_t len, uint32_t flags);
 extern int32_t ampk_ffi_tok_out(int32_t handle, int32_t idx);
+extern int64_t ampk_ffi_logit_bits(int32_t handle, int32_t idx);
+extern int32_t ampk_ffi_reset(int32_t handle, int32_t keep_pos);
 extern int32_t ampk_ffi_decode_bits(int32_t handle, uint32_t temp_b, int32_t top_k,
                                     uint32_t top_p_b, uint32_t min_p_b, uint32_t rp_b,
                                     uint32_t seed_lo, uint32_t seed_hi);
@@ -192,8 +194,8 @@ static void verify_ampk_package_plan(const char *ampk_path) {
 }
 
 int main(int argc, char **argv) {
-    need(argc == 5,
-         "usage: studio_ml_host STUDIO_APP_AMBC STUDIO_TAGGER_AMPK STUDIO_CAPTIONER_AMPK STUDIO_QWEN3_AMPK");
+    need(argc == 6,
+         "usage: studio_ml_host STUDIO_APP_AMBC STUDIO_TAGGER_AMPK STUDIO_CAPTIONER_AMPK STUDIO_QWEN3_AMPK STUDIO_SMOLLM2_AMPK");
 
     /* 0. Validate real AMPK v1 PLAN + MEMPLAN + TENSORS before executing any ML kernel! */
     verify_ampk_package_plan(argv[2]);
@@ -409,6 +411,66 @@ int main(int argc, char **argv) {
                  "Qwen3 2-step greedy decode deterministic across handle generations");
             need(ampk_ffi_close(hq2) == 0, "Qwen3 close hq2");
         }
+
+        /* Family-3 SmolLM2 sparse single-byte BPE (c959d478f): both omitted rare bytes 0x04 and
+         * 0xF1 (inside valid 4-byte UTF-8 U+40000 = F1 80 80 80) are dropped BEFORE BPE merge,
+         * and KV-cached 2-step decode advances state + reproduces exact tokens & logits on reset(2)+append(259). */
+        {
+            verify_ampk_package_plan(argv[5]);
+            int32_t hs = ampk_ffi_open(argv[5], 0u, 64u, 1u, 64ULL << 20, 0u);
+            need(hs > 0 && ampk_ffi_last_err() == 0, "SmolLM2 FFI opens studio_smollm2.ampk");
+            const char s_prompt[] = "<|im_start|>!\x04!Mars<|im_end|>";
+            int32_t s_ntok = ampk_ffi_tokenize_utf8(hs, s_prompt, (int32_t)(sizeof(s_prompt) - 1U),
+                                                    AMPK_TOK_PARSE_SPECIAL);
+            need(s_ntok == 4 && ampk_ffi_last_err() == 0, "SmolLM2 sparse-byte 0x04 BPE produced exact 4 tokens");
+            need(ampk_ffi_tok_out(hs, 0) == 260 && ampk_ffi_tok_out(hs, 1) == 256 &&
+                 ampk_ffi_tok_out(hs, 2) == 259 && ampk_ffi_tok_out(hs, 3) == 261,
+                 "SmolLM2 dropped absent 0x04 before BPE: [<|im_start|>=260, '!!'=256, 'Mars'=259, <|im_end|>=261]");
+            /* Second sparse-byte case: U+40000 (UTF-8 0xF1 0x80 0x80 0x80) drops absent 0xF1 while keeping 0x80x3. */
+            const char s_f1[] = "<|im_start|>\xF1\x80\x80\x80<|im_end|>";
+            int32_t f1_ntok = ampk_ffi_tokenize_utf8(hs, s_f1, (int32_t)(sizeof(s_f1) - 1U),
+                                                     AMPK_TOK_PARSE_SPECIAL);
+            need(f1_ntok == 5 && ampk_ffi_last_err() == 0, "SmolLM2 sparse-byte 0xF1 dropped leading byte (5 tokens)");
+            need(ampk_ffi_tok_out(hs, 0) == 260 && ampk_ffi_tok_out(hs, 1) == 0x80 &&
+                 ampk_ffi_tok_out(hs, 2) == 0x80 && ampk_ffi_tok_out(hs, 3) == 0x80 &&
+                 ampk_ffi_tok_out(hs, 4) == 261,
+                 "SmolLM2 dropped absent 0xF1 while retaining 0x80 bytes");
+            need(ampk_ffi_token_len(hs, 256) == 2 &&
+                 ampk_ffi_token_byte(hs, 256, 0) == '!' && ampk_ffi_token_byte(hs, 256, 1) == '!',
+                 "SmolLM2 detokenize token 256 == '!!'");
+            need(ampk_ffi_append(hs, 260) == 0 && ampk_ffi_append(hs, 256) == 0 && ampk_ffi_append(hs, 259) == 0,
+                 "SmolLM2 append sparse-BPE prompt");
+            need(ampk_ffi_vocab(hs) == 262 && ampk_ffi_last_err() == 0, "SmolLM2 vocab == 262");
+            int32_t st1 = ampk_ffi_decode_bits(hs, 0u, 1, 0x3F800000u, 0u, 0x3F800000u, 19u, 0u);
+            int64_t l1 = ampk_ffi_logit_bits(hs, st1);
+            need(ampk_ffi_last_err() == 0, "SmolLM2 step-1 logit read ok");
+            int32_t st2 = ampk_ffi_decode_bits(hs, 0u, 1, 0x3F800000u, 0u, 0x3F800000u, 19u, 0u);
+            int64_t l2 = ampk_ffi_logit_bits(hs, st2);
+            need(ampk_ffi_last_err() == 0, "SmolLM2 step-2 logit read ok");
+            need(st1 >= 0 && st1 < 262 && st2 >= 0 && st2 < 262, "SmolLM2 2-step greedy decode valid");
+            /* Exact KV-cache position check after 3 appends + 2 decodes: pos == 5 (5 ok, 6 rejected). */
+            need(ampk_ffi_reset(hs, 6) == -AMPK_ERR_ARG && ampk_ffi_reset(hs, 5) == 0,
+                 "SmolLM2 2-step decode advanced KV pos from 3 -> 5");
+            /* Rewind KV cache to keep_pos=2, re-append token 259 (pos=3) and verify bit-exact 2-step replay! */
+            need(ampk_ffi_reset(hs, 2) == 0 && ampk_ffi_append(hs, 259) == 0,
+                 "SmolLM2 reset(2) + re-append(259)");
+            int32_t r1 = ampk_ffi_decode_bits(hs, 0u, 1, 0x3F800000u, 0u, 0x3F800000u, 19u, 0u);
+            int64_t rl1 = ampk_ffi_logit_bits(hs, r1);
+            need(ampk_ffi_last_err() == 0 && r1 == st1 && rl1 == l1,
+                 "SmolLM2 replay step-1 exact token and logit bits");
+            int32_t r2 = ampk_ffi_decode_bits(hs, 0u, 1, 0x3F800000u, 0u, 0x3F800000u, 19u, 0u);
+            int64_t rl2 = ampk_ffi_logit_bits(hs, r2);
+            need(ampk_ffi_last_err() == 0 && r2 == st2 && rl2 == l2,
+                 "SmolLM2 replay step-2 exact token and logit bits");
+            need(ampk_ffi_close(hs) == 0, "SmolLM2 close hs");
+            int32_t hs2 = ampk_ffi_open(argv[5], 0u, 64u, 1u, 64ULL << 20, 0u);
+            need(hs2 > 0 && ampk_ffi_append(hs2, 260) == 0 && ampk_ffi_append(hs2, 256) == 0 &&
+                 ampk_ffi_append(hs2, 259) == 0, "SmolLM2 hs2 prefill");
+            need(ampk_ffi_decode_bits(hs2, 0u, 1, 0x3F800000u, 0u, 0x3F800000u, 19u, 0u) == st1 &&
+                 ampk_ffi_decode_bits(hs2, 0u, 1, 0x3F800000u, 0u, 0x3F800000u, 19u, 0u) == st2,
+                 "SmolLM2 2-step decode deterministic across handle generations");
+            need(ampk_ffi_close(hs2) == 0, "SmolLM2 close hs2");
+        }
     }
 
     /* 4f. audio_rt adsp_w1_biquad8: 8-section stereo TDF-II biquad + unstable-pole reject + 64-frame dual-instance bank crossfade. */
@@ -513,6 +575,18 @@ int main(int argc, char **argv) {
         for (uint32_t i = 1U; i < 16U; ++i) {
             if ((i & 3U) != 0U) need(fabsf(dout[i]) < 1e-6f, "studio_delay_fb inter-echo frames == 0");
         }
+        /* Dump all 64 raw IEEE-754 f32 hex words for bit-exact C11-vs-Wasm32 parity when requested. */
+        const char *hex_out = getenv("STUDIO_DFB_HEX_OUT");
+        if (hex_out != NULL && hex_out[0] != '\0') {
+            FILE *hf = fopen(hex_out, "wb");
+            need(hf != NULL, "open STUDIO_DFB_HEX_OUT");
+            for (uint32_t i = 0; i < 64U; ++i) {
+                uint32_t bits = 0U;
+                memcpy(&bits, &dout[i], sizeof(bits));
+                fprintf(hf, "%08x\n", bits);
+            }
+            need(fclose(hf) == 0, "close STUDIO_DFB_HEX_OUT");
+        }
         /* Re-init slab cleanly to verify the exact L=8 binary32 in-loop crossfade contract (dpos+4..dpos+11,
          * w = (_pr + 1) / 8, gain 0.50 -> 0.25): four disjoint mod-4 probe impulses at frames 2, 4, 5, 7 echo at
          * frames 6 (w=3/8 -> 0.40625), 8 (w=5/8 -> 0.34375), 9 (w=6/8 -> 0.3125), and 11 (w=8/8 handoff -> 0.25). */
@@ -561,7 +635,7 @@ int main(int argc, char **argv) {
          "AlienTouch UI updated atomically to Mars");
 
     am_ios_host_destroy(h);
-    printf("[PASS] AlienPic Studio v7 E2E (ml_mobile tier=%s + Llama3/Qwen3 BPE FFI + audio_rt shutter/comp-lim/biquad8-xfade/delay-fb): tap -> AM_EFF_NATIVE -> A8_32/Q8_0 dot (%.3f vs f32 %.3f) -> UI updated to 'Mars'\n",
+    printf("[PASS] AlienPic Studio v8 E2E (ml_mobile tier=%s + Llama3/Qwen3/SmolLM2 sparse BPE + audio_rt shutter/comp-lim/biquad8-xfade/delay-fb): tap -> AM_EFF_NATIVE -> A8_32/Q8_0 dot (%.3f vs f32 %.3f) -> UI updated to 'Mars'\n",
            tier->name, best_q8, best_f32);
     return 0;
 }
