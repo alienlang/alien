@@ -3640,8 +3640,8 @@ function xaBeX64ChkOneInst(ins, idx, errs) {
     const op = head(ins);
     if ((!numberp(op))) {
       return cons(("non-integer opcode at #" + al_str(idx)), errs);
-    } else if (((op < 0n) || (op > 238n) || (op === 146n) || (op === 147n) || (op === 149n) || (op === 182n))) {
-      return cons(("opcode out of range 0..238 at #" + al_str(idx)), errs);
+    } else if (((op < 0n) || (op > 242n) || (op === 146n) || (op === 147n) || (op === 149n) || (op === 182n))) {
+      return cons(("opcode out of range 0..242 at #" + al_str(idx)), errs);
     } else if ((op === 191n)) {
       if (((tail(ins) === null) ||
         ((tail(tail(ins)) === null) &&
@@ -3839,6 +3839,9 @@ function xaBeX64ChkOneInstExt(ins, op, idx, errs) {
     (op === 158n) ||
     (op === 159n) ||
     (op === 160n) ||
+    (op === 240n) ||
+    (op === 241n) ||
+    (op === 242n) ||
     (op === 164n) ||
     (op === 165n) ||
     (op === 166n) ||
@@ -3927,7 +3930,7 @@ function xaBeX64ChkOneInstExt(ins, op, idx, errs) {
     } else {
       return cons(("invalid FMA/dot/FP16 operand at #" + al_str(idx)), errs);
     }
-  } else if (((op === 155n) || (op === 157n))) {
+  } else if (((op === 155n) || (op === 157n) || (op === 239n))) {
     if ((al_truthy(xaBeX64ChkRegP(nth(1n, ins))) &&
       al_truthy(xaBeX64ChkRegP(nth(2n, ins))) &&
       numberp(nth(3n, ins)) &&

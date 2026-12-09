@@ -1155,7 +1155,8 @@ template <typename Tk = AlVal, typename Tv = AlVal>
         {
           return (al_equal(rt_name, "rt_slice_chk") ||
             al_equal(rt_name, "rt_str_range_eq") ||
-            al_equal(rt_name, "rt_sha256_blocks_shani"));
+            al_equal(rt_name, "rt_sha256_blocks_shani") ||
+            al_equal(rt_name, "rt_sha1_blocks_shani"));
         }
         case int64_t{118}:
         {
@@ -1748,7 +1749,8 @@ template <typename Tk = AlVal, typename Tv = AlVal>
         } else if (al_equal(rt_name, "rt_slice_chk") ||
           al_equal(rt_name, "rt_str_range_to_str") ||
           al_equal(rt_name, "rt_str_range_to_sym") ||
-          al_equal(rt_name, "rt_sha256_blocks_shani")) {
+          al_equal(rt_name, "rt_sha256_blocks_shani") ||
+          al_equal(rt_name, "rt_sha1_blocks_shani")) {
           return int64_t{3};
         } else if (al_equal(rt_name, "rt_str_range_eq")) {
           return int64_t{4};

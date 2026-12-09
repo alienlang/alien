@@ -69,8 +69,9 @@
        "         (kk (cat (bytes-keccak-f1600 st) (bytes-keccak-f1600-4x (cat st st st st))))\n"
        "         (v (i64-vec-ntt (i64-vec-make 256 1) 2 0 1))\n"
        "         (w (i64-vec-pqmul (i64-vec-make 256 0) (i64-vec-make 256 1) (i64-vec-make 256 2) 4))\n"
-       "         (ecc (i64-vec-ecc (i64-vec-make 4 0) \"\" 0 0)))\n"
-       "    (fx+ (len ecc) (len (cat c1 c2 c3 e h kk (if (null o1) \"\" o1) (if (null o2) \"\" o2) (if (null o3) \"\" o3))))))\n"))
+       "         (ecc (i64-vec-ecc (i64-vec-make 4 0) \"\" 0 0))\n"
+       "         (me (bytes-modexp-ct \"a\" \"b\" \"c\")))\n"
+       "    (fx+ (len ecc) (len (cat c1 c2 c3 e h kk me (if (null o1) \"\" o1) (if (null o2) \"\" o2) (if (null o3) \"\" o3))))))\n"))
 
 ;; Every hand-emitted crypto leaf symbol of the x86-64 fixture.
 (def- x64-leaves () -> (list str)
@@ -79,7 +80,8 @@
         "rt_keccak4x_hw" "rt_ntt_avx2" "rt_pqmul_avx2" "rt_sha256_blocks_shani" "rt_ecc_hw_probe"
         "rt_fe25519_mul_hw" "rt_fe25519_sq_hw" "rt_fe25519_add_hw" "rt_fe25519_sub_hw"
         "rt_p256_mont_mul_hw" "rt_p256_mont_sq_hw" "rt_p256_add_hw" "rt_p256_sub_hw"
-        "rt_p256_dbl_hw" "rt_p256_madd_hw" "rt_fe25519_ed_dbl_hw" "rt_fe25519_ed_add_hw" "rt_ecc_lookup_hw"))
+        "rt_p256_dbl_hw" "rt_p256_madd_hw" "rt_fe25519_ed_dbl_hw" "rt_fe25519_ed_add_hw" "rt_ecc_lookup_hw"
+        "rt_modexp_hw_probe" "rt_mont_mul_hw" "rt_mont_sqr_hw" "rt_mont_gather_hw" "rt_mont_rmodn_hw"))
 
 ;; Every hand-emitted crypto leaf symbol of the AArch64 fixture.
 (def- a64-leaves () -> (list str)

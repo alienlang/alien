@@ -228,9 +228,14 @@ function xaAirRtAddTrampLbls(m) {
   const __th_37 = xaSbPut("rt_fe25519_ed_dbl_hw", ["rt_fe25519_ed_dbl_hw", null, 3n], __th_36);
   const __th_38 = xaSbPut("rt_fe25519_ed_add_hw", ["rt_fe25519_ed_add_hw", null, 4n], __th_37);
   const __th_39 = xaSbPut("rt_ecc_lookup_hw", ["rt_ecc_lookup_hw", null, 5n], __th_38);
-  const __th_40 = xaSbPut("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", null, 1n], __th_39);
-  const __th_41 = xaSbPut("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", null, 5n], __th_40);
-  return xaSbPut("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", null, 5n], __th_41);
+  const __th_40 = xaSbPut("rt_modexp_hw_probe", ["rt_modexp_hw_probe", null, 1n], __th_39);
+  const __th_41 = xaSbPut("rt_mont_mul_hw", ["rt_mont_mul_hw", null, 6n], __th_40);
+  const __th_42 = xaSbPut("rt_mont_sqr_hw", ["rt_mont_sqr_hw", null, 6n], __th_41);
+  const __th_43 = xaSbPut("rt_mont_gather_hw", ["rt_mont_gather_hw", null, 4n], __th_42);
+  const __th_44 = xaSbPut("rt_mont_rmodn_hw", ["rt_mont_rmodn_hw", null, 4n], __th_43);
+  const __th_45 = xaSbPut("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", null, 1n], __th_44);
+  const __th_46 = xaSbPut("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", null, 5n], __th_45);
+  return xaSbPut("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", null, 5n], __th_46);
 }
 
 /** True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`). */
@@ -290,6 +295,7 @@ function xaAirRtFullMergedFormsFor(target) {
       xaAirRtW1nRoutines(),
       xaAirRtW1dRoutines(),
       xaAirRtW1dAeadNonx64Stubs(),
+      xaAirRtW1dModexpNonx64Stubs(),
       xaAirRtW1sRoutines(),
       xaAirRtW1fRoutines(),
       xaAirRtW1uRoutines(),
@@ -304,7 +310,7 @@ function xaAirRtFullMergedFormsFor(target) {
     return xaAppendFast(dlist, routines);
   } else {
     const f0 = xaAirRtFullMergedForms();
-    const f1 = (al_truthy(xaAirRtTargetX64SysvP(target)) ? f0 : (al_truthy(xaAirRtTargetA64HwAeadP(target)) ? xaAppendFast(f0, xaAirRtW1dAeadA64Stubs()) : xaAppendFast(f0, xaAirRtW1dAeadNonx64Stubs())));
+    const f1 = (al_truthy(xaAirRtTargetX64SysvP(target)) ? f0 : (al_truthy(xaAirRtTargetA64HwAeadP(target)) ? xaAppendFast(xaAppendFast(f0, xaAirRtW1dAeadA64Stubs()), xaAirRtW1dModexpNonx64Stubs()) : xaAppendFast(xaAppendFast(f0, xaAirRtW1dAeadNonx64Stubs()), xaAirRtW1dModexpNonx64Stubs())));
     if (al_truthy(xaAirRtTargetX64SysvBmi2P(target))) {
       return f1;
     } else {
@@ -800,6 +806,7 @@ function xaAirRtBcloTableB(m1) {
     ["bytes_hmac_sha256_mac", 2n],
     ["bytes_blake2b", 3n],
     ["bytes_blake2b_param", 5n],
+    ["bytes_modexp_ct", 3n],
     ["bytes_keccak_f1600", 1n],
     ["bytes_keccak_absorb", 3n],
     ["bytes_keccak_sponge", 4n],
@@ -2488,6 +2495,11 @@ function xaAirRtJitSymsFrom(lmap) {
     "rt_fe25519_ed_dbl_hw",
     "rt_fe25519_ed_add_hw",
     "rt_ecc_lookup_hw",
+    "rt_modexp_hw_probe",
+    "rt_mont_mul_hw",
+    "rt_mont_sqr_hw",
+    "rt_mont_gather_hw",
+    "rt_mont_rmodn_hw",
     "rt_cons_slow",
     "rt_f64_xmm0_to_int",
     "rt_bytes_notstr",
