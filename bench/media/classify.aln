@@ -17,6 +17,9 @@
 ;;;        --args '("<png|webp>" "<group>" "<inventory>" "<alien-out>" "<oracle-out>" "<manifest>" "<summary-out>")'
 
 (import deflate :as z)
+(import result :as res)
+(import webp_huffman :as wh)
+(import webp_pixels :as wp)
 (import str :as s)
 (import sjson :as j)
 
@@ -417,6 +420,112 @@
 (def- riff-end ((d str)) -> i64
   (if (fx< (len d) 8) (len d) (let ((e (fx+ 8 (le32 d 4)))) (if (fx< e (len d)) e (len d)))))
 
+;; Finds the byte span (start . end) of the VP8L chunk inside RIFF/WEBP bytes d, or (0 . 0).
+(def- find-vp8l-span ((d str) (i i64) (n i64)) -> (pair i64 i64)
+  (if (fx> (fx+ i 8) n)
+    (cons 0 0)
+    (let* ((sz (le32 d (fx+ i 4))) (data (fx+ i 8)) (stop (fx+ data sz)) (next (fx+ stop (fxand sz 1))))
+      (cond
+        ((fx> next n) (cons 0 0))
+        ((string-eq-at d i "VP8L") (if (fx>= sz 5) (cons data stop) (cons 0 0)))
+        (t (find-vp8l-span d next n))))))
+
+;; Parses one 5-tree group structurally under a large counting budget (67108864), returning (next-bit . used-entries) or (-1 . 0).
+(def- count-group-entries ((in wh/BitInput) (p i64) (greens i64) (cap i64)) -> (pair i64 i64)
+  (match (wh/read-tree-budget in p greens cap)
+    ((res/Err _) (cons -1 0))
+    ((res/Ok g)
+     (match (wh/read-tree-budget in (wh/treebudgetres-next g) 256 (wh/treebudgetres-rem g))
+       ((res/Err _) (cons -1 0))
+       ((res/Ok r)
+        (match (wh/read-tree-budget in (wh/treebudgetres-next r) 256 (wh/treebudgetres-rem r))
+          ((res/Err _) (cons -1 0))
+          ((res/Ok b)
+           (match (wh/read-tree-budget in (wh/treebudgetres-next b) 256 (wh/treebudgetres-rem b))
+             ((res/Err _) (cons -1 0))
+             ((res/Ok a)
+              (match (wh/read-tree-budget in (wh/treebudgetres-next a) 40 (wh/treebudgetres-rem a))
+                ((res/Err _) (cons -1 0))
+                ((res/Ok d) (cons (wh/treebudgetres-next d) (fx- cap (wh/treebudgetres-rem d))))))))))))))
+
+;; Sums cumulative decoding-LUT entries across n groups structurally; stops early once acc > 8,388,608.
+(def- count-groups-entries ((in wh/BitInput) (p i64) (n i64) (greens i64) (acc i64)) -> i64
+  (cond
+    ((fx> acc 8388608) acc)
+    ((fx<= n 0) acc)
+    (t (let ((r (count-group-entries in p greens 67108864)))
+         (if (fx< (car r) 0) acc (count-groups-entries in (car r) (fx- n 1) greens (fx+ acc (cdr r))))))))
+
+;; Max group id in entropy image pixels[0..n).
+(def- max-meta-id ((v i32-vec) (i i64) (n i64) (m i64)) -> i64
+  (if (fx>= i n) m
+    (let ((id (fxand (fxshr (i32-vec-ref v i) 8) 65535)))
+      (max-meta-id v (fx+ i 1) n (if (fx> id m) id m)))))
+
+;; Skips VP8L transforms while accumulating auxiliary sub-image decoding-LUT entries; returns (pos . (w . used)).
+(def- skip-trs-count ((in wh/BitInput) (p i64) (w i64) (h i64) (acc i64)) -> (pair i64 (pair i64 i64))
+  (let ((flag (wh/read-bits in p 1)) (q (fx+ p 1)))
+    (cond
+      ((fx< flag 0) (cons -1 (cons w acc)))
+      ((fx= flag 0) (cons q (cons w acc)))
+      (t (let ((kind (wh/read-bits in q 2)) (adv (fx+ q 2)))
+           (cond
+             ((fx< kind 0) (cons -1 (cons w acc)))
+             ((fx= kind 2) (skip-trs-count in adv w h acc))
+             ((fx= kind 3)
+              (let ((v (wh/read-bits in adv 8)))
+                (if (fx< v 0) (cons -1 (cons w acc))
+                  (let* ((pn (fx+ v 1))
+                         (sh (cond ((fx<= pn 2) 3) ((fx<= pn 4) 2) ((fx<= pn 16) 1) (t 0)))
+                         (px (wp/decode-pixels-owned in (fx+ adv 8) pn 1 nil 524288 256 8388608))
+                         (ln (i32-vec-len px)) (st (i32-vec-ref px (fx- ln 3)))
+                         (nx (i32-vec-ref px (fx- ln 2))) (used (fx- 8388608 (i32-vec-ref px (fx- ln 1)))))
+                    (if (fx< st 0) (cons -1 (cons w acc))
+                      (skip-trs-count in nx (wp/ceil-shift w sh) h (fx+ acc used)))))))
+             (t (let ((v (wh/read-bits in adv 3)))
+                  (if (fx< v 0) (cons -1 (cons w acc))
+                    (let* ((sh (fx+ v 2)) (sw (wp/ceil-shift w sh)) (shy (wp/ceil-shift h sh))
+                           (px (wp/decode-pixels-owned in (fx+ adv 3) sw shy nil 524288 8388608 8388608))
+                           (ln (i32-vec-len px)) (st (i32-vec-ref px (fx- ln 3)))
+                           (nx (i32-vec-ref px (fx- ln 2))) (used (fx- 8388608 (i32-vec-ref px (fx- ln 1)))))
+                      (if (fx< st 0) (cons -1 (cons w acc))
+                        (skip-trs-count in nx w h (fx+ acc used)))))))))))))
+
+;; Structural predicate for vp8l-huff-table-limit: verifies valid VP8L framing, <= 4,096 groups, and exact
+;; cumulative decoding-LUT entry count > 8,388,608 directly from the file bytes (independent of Alien's error text).
+(def- vp8l-huff-entries-over-cap? ((d str)) -> bool
+  (if (or (fx< (len d) 26) (not (string-eq-at d 0 "RIFF")) (not (string-eq-at d 8 "WEBP")))
+    nil
+    (let* ((sp (find-vp8l-span d 12 (riff-end d))) (st (car sp)) (en (cdr sp)))
+      (if (or (fx= st 0) (not (fx= (byte d st) 47)))
+        nil
+        (let* ((head (le32 d (fx+ st 1)))
+               (w (fx+ 1 (fxand head 16383)))
+               (h (fx+ 1 (fxand (fxshr head 14) 16383)))
+               (in (wh/make-bitinput d (fxshl en 3)))
+               (tr (skip-trs-count in (fxshl (fx+ st 5) 3) w h 0))
+               (p0 (car tr)) (cw (car (cdr tr))) (acc0 (cdr (cdr tr))))
+          (if (fx< p0 0)
+            nil
+            (let* ((cf (wh/read-bits in p0 1))
+                   (cb (if (fx= cf 1) (wh/read-bits in (fx+ p0 1) 4) 0))
+                   (p1 (if (fx= cf 1) (fx+ p0 5) (fx+ p0 1)))
+                   (mf (wh/read-bits in p1 1))
+                   (greens (fx+ 280 (if (fx= cb 0) 0 (fxshl 1 cb)))))
+              (cond
+                ((or (fx< cf 0) (fx< cb 0) (fx> cb 11) (fx< mf 0)) nil)
+                ((fx= mf 0) (fx> (count-groups-entries in (fx+ p1 1) 1 greens acc0) 8388608))
+                (t (let ((sh (wh/read-bits in (fx+ p1 1) 3)))
+                     (if (fx< sh 0) nil
+                       (let* ((bits (fx+ sh 2)) (ew (wp/ceil-shift cw bits)) (eh (wp/ceil-shift h bits))
+                              (ep (wp/decode-pixels-owned in (fx+ p1 4) ew eh nil 524288 8388608 8388608))
+                              (el (i32-vec-len ep)) (est (i32-vec-ref ep (fx- el 3)))
+                              (enx (i32-vec-ref ep (fx- el 2))) (eused (fx- 8388608 (i32-vec-ref ep (fx- el 1)))))
+                         (if (fx< est 0) nil
+                           (let ((ng (fx+ 1 (max-meta-id ep 0 (fx* ew eh) 0))))
+                             (and (fx<= ng 4096)
+                                  (fx> (count-groups-entries in enx ng greens (fx+ acc0 eused)) 8388608))))))))))))))))
+
 ;; The class of a WebP input, or "FAIL:<reason>".
 (def- classify-webp ((d str) (a (map str str)) (o (map str str))) -> str
   (let* ((ao (fget a "alien")) (wo (fget o "webp")) (err (fget a "error"))
@@ -438,6 +547,9 @@
        "vp8l-reads-pad")
       ((and (equal ao "rej") (equal wo "acc") (equal err "webp:_prefix_groups_exceed_limits") (fx> (num (fget o "vp8l_groups")) 4096))
        "vp8l-group-limit")
+      ((and (equal ao "rej") (equal wo "acc") (equal err "webp:_Huffman_tables_exceed_memory_limit")
+            (fx<= (num (fget o "vp8l_groups")) 4096) (vp8l-huff-entries-over-cap? d))
+       "vp8l-huff-table-limit")
       (t (cat "FAIL:unlisted split alien=" ao " libwebp=" wo " (" err ")")))))
 
 ;; Wuffs bookkeeping of one PNG input: "compared", "excluded-trns", "excluded-layout", "scratch-limit", "split",
@@ -668,6 +780,8 @@
          (fr-a (fields "path=x alien=rej sha=- meta=- error=webp:_invalid_VP8L_chunk sha_variant=-"))
          (fr-exact (fields "path=x webp=acc sha=- meta=- vp8l_cs=10 vp8l_rest=10 vp8l_groups=-1 webp_trunc=- webp_trunc_nopad=- status=0"))
          (fr-short (fields "path=x webp=acc sha=- meta=- vp8l_cs=10 vp8l_rest=30 vp8l_groups=-1 webp_trunc=- webp_trunc_nopad=- status=0"))
+         (hl-a (fields "path=x alien=rej sha=- meta=- error=webp:_Huffman_tables_exceed_memory_limit sha_variant=-"))
+         (hl-o (fields "path=x webp=acc sha=- meta=- vp8l_cs=10 vp8l_rest=10 vp8l_groups=2049 webp_trunc=- webp_trunc_nopad=- status=0"))
          (geo-a (put (map) "x" good-a)) (geo-o (put (map) "x" (fields png-ok)))
          (bad (+ (verdict (fx> (len (alien-bad good-a)) 0) nil)
                  (+ (verdict (fx> (len (alien-bad bad-a)) 0) t)
@@ -682,12 +796,13 @@
                                             (+ (verdict (fx> (len (alien-bad huge-a)) 0) t)
                                                (+ (verdict (equal (classify-webp v5 fr-a fr-exact) "vp8l-chunk-framing") nil)
                                                   (+ (verdict (equal (classify-webp v5 fr-a fr-short) "vp8l-chunk-framing") t)
-                                                     (+ (verdict (fx= (len (geometry-mismatch "png" (list "x") geo-a geo-o (put (map) "x" "37x19x3x8"))) 0) t)
-                                                        (+ (verdict (fx= (len (geometry-mismatch "png" (list "x") geo-a geo-o (put (map) "x" "1920x1080x3x8"))) 0)
-                                                                    nil)
-                                                           (+ (verdict (fx= (len (group-rule "acceptance" "png" "both-accept" "split" (fields png-ok))) 0) nil)
-                                                              (verdict (fx= (len (group-rule "scored" "png" "both-accept" "compared"
-                                                                                             (fields (s/replace-all png-ok "strict=acc" "strict=rej"))))
-                                                                            0)
-                                                                       nil)))))))))))))))))))
-    (if (= bad 0) "MEDIA_CLASSIFY_SELFTEST_OK cases=17" (cat "MEDIA_CLASSIFY_SELFTEST_FAIL wrong=" (str bad)))))
+                                                     (+ (verdict (equal (classify-webp v5 hl-a hl-o) "vp8l-huff-table-limit") nil)
+                                                        (+ (verdict (fx= (len (geometry-mismatch "png" (list "x") geo-a geo-o (put (map) "x" "37x19x3x8"))) 0) t)
+                                                           (+ (verdict (fx= (len (geometry-mismatch "png" (list "x") geo-a geo-o (put (map) "x" "1920x1080x3x8"))) 0)
+                                                                       nil)
+                                                              (+ (verdict (fx= (len (group-rule "acceptance" "png" "both-accept" "split" (fields png-ok))) 0) nil)
+                                                                 (verdict (fx= (len (group-rule "scored" "png" "both-accept" "compared"
+                                                                                                (fields (s/replace-all png-ok "strict=acc" "strict=rej"))))
+                                                                               0)
+                                                                          nil))))))))))))))))))))
+    (if (= bad 0) "MEDIA_CLASSIFY_SELFTEST_OK cases=18" (cat "MEDIA_CLASSIFY_SELFTEST_FAIL wrong=" (str bad)))))

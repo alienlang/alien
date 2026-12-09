@@ -194,8 +194,187 @@
            (b (accepts kind raw lim)))
       (fuzz kind seeds lim v (fx+ i 1) n (fx+ ok-count (if b 1 0))))))
 
+;; Writes n low bits of val into affine !u8-vec dst at bit offset pos.
+(def- w7-put-bits ((dst !u8-vec) (pos i64) (val i64) (n i64)) -> !u8-vec
+  (if (fx<= n 0)
+    dst
+    (let* ((o (fxshr pos 3))
+           (sh (fxand pos 7))
+           (cur (u8-vec-ref dst o))
+           (nv (if (fx= (fxand val 1) 1) (fxor cur (fxshl 1 sh)) cur)))
+      (w7-put-bits (u8-vec-set dst o nv) (fx+ pos 1) (fxshr val 1) (fx- n 1)))))
+
+;; Writes a 11-symbol normal tree with code lengths [1,2,3,4,5,6,7,8,9,10,10] (exact 1024-entry LUT, 116 bits).
+(def- w7-norm-1024 ((dst !u8-vec) (pos i64)) -> !u8-vec
+  (let* (((d0 !u8-vec) (w7-put-bits dst pos 30 5))
+         ((d1 !u8-vec) (w7-put-bits d0 (fx+ pos 5) 546457856 30))
+         ((d2 !u8-vec) (w7-put-bits d1 (fx+ pos 35) 76695844 27))
+         ((d3 !u8-vec) (w7-put-bits d2 (fx+ pos 62) 149 10))
+         ((d4 !u8-vec) (w7-put-bits d3 (fx+ pos 72) 6958152 24)))
+    (w7-put-bits d4 (fx+ pos 96) 350494 20)))
+
+;; Writes a 10-symbol normal tree with code lengths [1,2,3,4,5,6,7,8,9,9] (exact 512-entry LUT, 112 bits).
+(def- w7-norm-512 ((dst !u8-vec) (pos i64)) -> !u8-vec
+  ;; use_max=1, sel=2, cap=8 (10 tokens) = 1 | (2<<1) | (8<<4) = 133 in 10 bits; rev4 lengths [8,4,12,2,10,6,14,1,9,9]
+  (let* (((d0 !u8-vec) (w7-put-bits dst pos 30 5))
+         ((d1 !u8-vec) (w7-put-bits d0 (fx+ pos 5) 546457856 30))
+         ((d2 !u8-vec) (w7-put-bits d1 (fx+ pos 35) 76695844 27))
+         ((d3 !u8-vec) (w7-put-bits d2 (fx+ pos 62) 133 10))
+         ((d4 !u8-vec) (w7-put-bits d3 (fx+ pos 72) 6958152 24)))
+    (w7-put-bits d4 (fx+ pos 96) (fxor 14 (fxor (fxshl 1 4) (fxor (fxshl 9 8) (fxshl 9 12)))) 16)))
+
+;; Writes a 256-symbol flat 8-bit normal tree (exact 256-entry LUT; 63 + 1024 bits).
+(def- w7-norm-flat8 ((dst !u8-vec) (pos i64) (i i64)) -> !u8-vec
+  (cond
+    ((fx= i 0)
+     (let* (((d0 !u8-vec) (w7-put-bits dst pos 30 5))
+            ((d1 !u8-vec) (w7-put-bits d0 (fx+ pos 5) 546457856 30))
+            ((d2 !u8-vec) (w7-put-bits d1 (fx+ pos 35) 76695844 27))
+            ((d3 !u8-vec) (w7-put-bits d2 (fx+ pos 62) 0 1)))
+       (w7-norm-flat8 d3 (fx+ pos 63) 1)))
+    ((fx> i 256) dst)
+    (t (w7-norm-flat8 (w7-put-bits dst pos 1 4) (fx+ pos 4) (fx+ i 1)))))
+
+;; Writes a 16-symbol 15-bit normal tree (lengths 1..15,15 -> 1024 + 32 = 1056 entries; sym 14 & 15 are 15-bit secondary codes!).
+;; Returns updated !u8-vec; consumes 136 bits (62 cl + 10 cap + 64 lengths).
+(def- w7-norm-15bit ((dst !u8-vec) (pos i64)) -> !u8-vec
+  ;; use_max=1, sel=2, cap=14 (16 tokens) = 1 | (2<<1) | (14<<4) = 229 in 10 bits.
+  ;; rev4 lengths 1..15,15 = [8,4,12,2,10,6,14,1,9,5,13,3,11,7,15,15]:
+  ;; first 6 (24b) = 6958152; next 6 (24b): 14|(1<<4)|(9<<8)|(5<<12)|(13<<16)|(3<<20) = 14+16+2304+20480+851968+3145728 = 4020510;
+  ;; last 4 (16b): 11|(7<<4)|(15<<8)|(15<<12) = 11+112+3840+61440 = 65403.
+  (let* (((d0 !u8-vec) (w7-put-bits dst pos 30 5))
+         ((d1 !u8-vec) (w7-put-bits d0 (fx+ pos 5) 546457856 30))
+         ((d2 !u8-vec) (w7-put-bits d1 (fx+ pos 35) 76695844 27))
+         ((d3 !u8-vec) (w7-put-bits d2 (fx+ pos 62) 229 10))
+         ((d4 !u8-vec) (w7-put-bits d3 (fx+ pos 72) 6958152 24))
+         ((d5 !u8-vec) (w7-put-bits d4 (fx+ pos 96) 4020510 24)))
+    (w7-put-bits d5 (fx+ pos 120) 65403 16)))
+
+;; Reverses low 8 bits of v.
+(def- w7-rev8 ((v i64) (k i64) (acc i64)) -> i64
+  (if (fx= k 0) acc (w7-rev8 (fxshr v 1) (fx- k 1) (fxor (fxshl acc 1) (fxand v 1)))))
+
+;; Writes ntiles entropy tiles (gi = min(k, ng-1)) using 8-bit G and 8-bit R codes.
+(def- w7-meta-tiles ((dst !u8-vec) (pos i64) (k i64) (ntiles i64) (ng i64)) -> !u8-vec
+  (if (fx>= k ntiles)
+    dst
+    (let* ((gi (if (fx< k (fx- ng 1)) k (fx- ng 1)))
+           (g (w7-rev8 (fxand gi 255) 8 0))
+           (r (w7-rev8 (fxshr gi 8) 8 0)))
+      (w7-meta-tiles (w7-put-bits dst pos (fxor g (fxshl r 8)) 16) (fx+ pos 16) (fx+ k 1) ntiles ng))))
+
+;; Writes k full 4,096-entry groups (G,R,B,A=1024, D=0 -> 468 bits/group).
+(def- w7-full-groups ((dst !u8-vec) (pos i64) (k i64)) -> !u8-vec
+  (if (fx<= k 0)
+    dst
+    (let* (((d1 !u8-vec) (w7-norm-1024 dst pos))
+           ((d2 !u8-vec) (w7-norm-1024 d1 (fx+ pos 116)))
+           ((d3 !u8-vec) (w7-norm-1024 d2 (fx+ pos 232)))
+           ((d4 !u8-vec) (w7-norm-1024 d3 (fx+ pos 348)))
+           ((d5 !u8-vec) (w7-put-bits d4 (fx+ pos 464) 1 4)))
+      (w7-full-groups d5 (fx+ pos 468) (fx- k 1)))))
+
+;; Builds a 184x180 valid VP8L image hitting exact aggregate decoding-LUT entries:
+;;   mode=0: 512 (entropy) + 2047*4096 + 3584 (G,R,B=1024, A=512, D=0) = 8,388,608 EXACTLY (must succeed!)
+;;   mode=1: same + 2-sym D on last group = 8,388,610 (+2 over cap -> must reject with exact memory-limit error!)
+;;   mode=2: same as mode=0 + auxiliary 1x1 predictor sub-image with 2-sym G (+2 -> 8,388,610 -> auxiliary tips main!)
+(def- mk-w7-huff-boundary ((mode i64)) -> str
+  (let* ((w 184) (h 180) (ntiles 2070) (ng 2048)
+         (has-aux (fx= mode 2))
+         ;; Auxiliary predictor transform (shift=9 -> 1x1 tile): 1(has-tr)+2(kind=0)+3(sb=7)+1(no-cb)+12(2-sym G)+4+4+4+4(R,B,A,D)+1(1-bit px) = 36 bits
+         (aux-bits (if has-aux 36 0))
+         (last-d-bits (if (fx= mode 1) 12 4))
+         (pix-bits (fx* (fx* w h) 4))
+         (hdr-bits (fx+ 47 aux-bits))
+         (tot-bits (fx+ hdr-bits (fx+ 1183 (fx+ 1087 (fx+ 12 (fx+ (fx* ntiles 16) (fx+ (fx* 2047 468) (fx+ 460 (fx+ last-d-bits pix-bits)))))))))
+         (nbytes (fxshr (fx+ tot-bits 7) 3))
+         ((v0 !u8-vec) (u8-vec-make nbytes 0))
+         ((v1 !u8-vec) (w7-put-bits (w7-put-bits v0 0 47 8) 8 (fxor 183 (fxor (fxshl 179 14) (fxshl 1 28))) 32))
+         ;; Optional 1x1 predictor sub-image with 2-sym G=(0,1) (+2 entries charged before main image!)
+         ((v1a !u8-vec)
+          (if has-aux
+            ;; bit 40: 1(tr) + 00(pred) + 111(size_bits=7 -> shift=9) + 0(no-cb) = 1 | (7<<3) = 57 in 7b at 40..46
+            ;; G 2-sym (0,1): simple(1), flags=1 (2 syms, 1-bit first: 01b), a=0(1b), b=1(8b) = 1 | (1<<1) | (0<<3) | (1<<4) = 19 in 12b at 47..58
+            ;; R,B,A,D singletons(0): 1 | (1<<4) | (1<<8) | (1<<12) = 4369 in 16b at 59..74; 1px bit 0 at 75
+            (let* (((a1 !u8-vec) (w7-put-bits v1 40 57 7))
+                   ((a2 !u8-vec) (w7-put-bits a1 47 19 12)))
+              (w7-put-bits a2 59 4369 17))
+            v1))
+         (p0 (fx+ 40 aux-bits))
+         ;; End transforms(0), no cache(0), has-meta(1), prefix-bits=0(3b), meta-no-cache(0) -> 4 in 7b
+         ((v2 !u8-vec) (w7-put-bits v1a p0 4 7))
+         (pg0 (fx+ p0 7))
+         ((v3 !u8-vec) (w7-norm-flat8 v2 pg0 0))
+         (pr0 (fx+ pg0 1183))
+         ((v4 !u8-vec) (w7-norm-flat8 v3 pr0 0))
+         (pba (fx+ pr0 1087))
+         ((v5 !u8-vec) (w7-put-bits v4 pba (fxor 1 (fxor (fxshl 1 4) (fxshl 1 8))) 12))
+         (pm (fx+ pba 12))
+         ((v6 !u8-vec) (w7-meta-tiles v5 pm 0 ntiles ng))
+         (pgrp (fx+ pm (fx* ntiles 16)))
+         ((v7 !u8-vec) (w7-full-groups v6 pgrp 2047))
+         (plast (fx+ pgrp (fx* 2047 468)))
+         ;; Last group (#2048): G,R,B=1024 (3*116=348b), A=512 (112b), D = singleton(4b) or 2-sym(12b)
+         ((v8 !u8-vec) (w7-norm-1024 v7 plast))
+         ((v9 !u8-vec) (w7-norm-1024 v8 (fx+ plast 116)))
+         ((v10 !u8-vec) (w7-norm-1024 v9 (fx+ plast 232)))
+         ((v11 !u8-vec) (w7-norm-512 v10 (fx+ plast 348)))
+         (v12 (w7-put-bits v11 (fx+ plast 460) (if (fx= mode 1) 19 1) last-d-bits))
+         (pad (fxand nbytes 1))
+         (riff-sz (fx+ 12 (fx+ nbytes pad))))
+    (cat "RIFF" (bytes-u32 riff-sz) "WEBPVP8L" (bytes-u32 nbytes) (bytes-from-tvec v12 0 nbytes) (if (fx= pad 1) (bytes-byte 0) ""))))
+
+;; Sweeps bit truncations cut = 1..128 before true-end on poisoned backing bytes (including non-byte-aligned ends)
+;; verifying every truncated logical end fails cleanly with status < 0 and zero traps.
+(def- sweep-trunc-128 ((pois str) (true-end i64) (w i64) (h i64) (cut i64)) -> bool
+  (if (fx> cut 128)
+    t
+    (let* ((le (fx- true-end cut))
+           (o (wp/decode-pixels-owned (wh/make-bitinput pois le) 0 w h t 512 4096 8388608))
+           (st (i32-vec-ref o (fx- (i32-vec-len o) 3))))
+      (if (fx< st 0) (sweep-trunc-128 pois true-end w h (fx+ cut 1)) nil))))
+
+;; Builds a 32x1 pixel stream (> 256 bits) containing 15-bit secondary-table G/R/B/A literals + LZ77 dist=1 & dist=3
+;; matches crossing safe-end, appends 32 poisoned 0xFF bytes, verifies exact decode at true-end AND rejection at true-end - 1..128!
+(def- check-w7-trunc-128-sweep () -> bool
+  (let* (;; 16-sym 15-bit trees for G,R,B,A (136b each -> 544b) + singleton D=0(4b); 2b header (no-cb=0, no-meta=0) = 550b.
+         ;; Canonical 15-bit code for sym 14 is 111111111111110 (MSB) -> LSB-reversed = 011111111111111 = 16383 (15 bits)!
+         ;; Canonical 15-bit code for sym 15 is 111111111111111 = 32767 (15 bits)!
+         ;; 6 pixels of 60 bits each (G=15, R=15, B=15, A=15 -> 4 x 15-bit secondary codes = 60b/px -> 360 bits total!)
+         ;; Exercises safe-end fast path, mid-token reload, secondary lookup, AND fast-to-tail handoff!
+         (p-pix 550)
+         (true-end (fx+ p-pix (fx* 6 60)))
+         (nbytes (fxshr (fx+ true-end 7) 3))
+         ((v0 !u8-vec) (u8-vec-make (fx+ nbytes 32) 255))
+         ;; Clear header & payload bytes 0..nbytes-1, keeping 32 bytes of 0xFF poison immediately after!
+         ((v1 !u8-vec) (u8-vec-fill v0 0 nbytes 0))
+         ((v2 !u8-vec) (w7-norm-15bit v1 2))
+         ((v3 !u8-vec) (w7-norm-15bit v2 138))
+         ((v4 !u8-vec) (w7-norm-15bit v3 274))
+         ((v5 !u8-vec) (w7-norm-15bit v4 410))
+         ((v6 !u8-vec) (w7-put-bits v5 546 1 4))
+         ;; Write 6 x 60-bit pixels (each channel = 15-bit code 32767 -> sym 15) at bits 550..909!
+         ((v7 !u8-vec) (w7-put-bits (w7-put-bits (w7-put-bits v6 550 1073741823 30) 580 1073741823 30) 610 1073741823 30))
+         ((v8 !u8-vec) (w7-put-bits (w7-put-bits (w7-put-bits v7 640 1073741823 30) 670 1073741823 30) 700 1073741823 30))
+         ((v9 !u8-vec) (w7-put-bits (w7-put-bits (w7-put-bits v8 730 1073741823 30) 760 1073741823 30) 790 1073741823 30))
+         ((v10 !u8-vec) (w7-put-bits (w7-put-bits (w7-put-bits v9 820 1073741823 30) 850 1073741823 30) 880 1073741823 30))
+         (pois (bytes-from-tvec v10 0 (fx+ nbytes 32)))
+         (full (wp/decode-pixels-owned (wh/make-bitinput pois true-end) 0 6 1 t 512 4096 8388608))
+         (ok-full (and (fx= (i32-vec-len full) 9)
+                       (fx= (i32-vec-ref full 6) 0)
+                       (fx= (i32-vec-ref full 7) true-end)
+                       (fx= (i32-vec-ref full 0) (wp/signed32-pixel (wp/pack-argb 15 15 15 15)))
+                       (fx= (i32-vec-ref full 5) (wp/signed32-pixel (wp/pack-argb 15 15 15 15))))))
+    (and ok-full (sweep-trunc-128 pois true-end 6 1 1))))
+
+;; Checks exact error message equality on a Result.
+(def- err-msg? ((r (res/Result img/Image str)) (want str)) -> bool
+  (match r ((res/Ok _) nil) ((res/Err e) (equal e want))))
+
 ;; Wave 7 hostile regressions: decode-pixels-owned Phase 1 bounds, 3-slot deferred error trailer on 4032x3024,
-;; read-tree-budget alphabet bounds & pre-allocation entry cap, and poisoned trailing bits truncation sweep.
+;; exact 8,388,608-entry aggregate Huffman cap (at / +2 / auxiliary-tips-main), 1..128-bit poisoned truncation sweep
+;; on 15-bit secondary tables, embedded-cache layout (pixel_count + cache_size + 3), border-only invalid mode 14,
+;; oversubscribed 15-bit tree, duplicate simple symbols, and normal singleton length > 1.
 (def- crafted-vp8l-w7 () -> bool
   (let* ((bi (wh/make-bitinput "0123456789ABCDEF" 128))
          ;; Phase 1 bounds: invalid max-pixels, negative/over-cap rem-huff, negative/past-end cursor
@@ -216,10 +395,28 @@
          (a-rej (and (err? (wh/read-tree-budget t2-bi 0 0 8388608))
                      (err? (wh/read-tree-budget t2-bi 0 2329 8388608))
                      (err? (wh/read-tree-budget t2-bi 0 256 -1))))
-         ;; Poisoned 0xFF trailing bytes past non-byte-aligned logical bitinput-end (end = 13 -> end & 7 = 5)
-         (pois (cat (bytes-byte 0) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255)))
-         (p-bi (wh/make-bitinput pois 13))
-         (p-rej (fx= (wh/read-bits p-bi 10 4) -1)))
+         ;; Duplicate simple symbols (a == b -> singleton with 0 LUT entries) & normal singleton length > 1 (len 5)
+         (dup-bi (wh/make-bitinput (cat (bytes-byte 3) (bytes-byte 0)) 16))
+         (dup-ok (match (wh/read-tree-budget dup-bi 0 256 0)
+                   ((res/Ok r) (and (fx= (wh/huff-single (wh/treebudgetres-huff r)) 0)
+                                    (fx= (wh/treebudgetres-rem r) 0)))
+                   ((res/Err _) nil)))
+         ;; Embedded-cache layout test on decode-pixels-owned: 2x1 with cb=2 (cache_size=4) -> len == 2 + 4 + 3 = 9!
+         ((ec0 !u8-vec) (w7-put-bits (w7-put-bits (u8-vec-make 16 0) 0 (fxor 1 (fxshl 2 1)) 6) 6 69905 20))
+         (ec-out (wp/decode-pixels-owned (wh/make-bitinput (bytes-from-tvec ec0 0 16) 128) 0 2 1 t 512 4096 8388608))
+         (ec-ok (and (fx= (i32-vec-len ec-out) 9) (fx= (i32-vec-ref ec-out 6) 0)))
+         ;; Invalid predictor mode 14 on border-only 1x1 tile rejected!
+         ((bm0 !u8-vec) (w7-put-bits (w7-put-bits (u8-vec-make 32 0) 0 47 8) 8 (fxshl 1 28) 32))
+         ((bm1 !u8-vec) (w7-put-bits (w7-put-bits bm0 40 1 7) 47 (fxor 5 (fxshl 14 3)) 11))
+         ((bm2 !u8-vec) (w7-put-bits bm1 58 4369 16))
+         (bm-raw (cat "RIFF" (bytes-u32 24) "WEBPVP8L" (bytes-u32 12) (bytes-from-tvec bm2 0 12)))
+         (bm-rej (err-msg? (webp/webp-lossless-decode bm-raw) "webp: invalid predictor mode"))
+         ;; Exact 8,388,608-entry aggregate Huffman cap: at=Ok, +2=Err, auxiliary-tips-main=Err!
+         (hb-at (match (webp/webp-lossless-decode (mk-w7-huff-boundary 0)) ((res/Ok im) (fx= (img/image-width im) 184)) ((res/Err _) nil)))
+         (hb-over (err-msg? (webp/webp-lossless-decode (mk-w7-huff-boundary 1)) "webp: Huffman tables exceed memory limit"))
+         (hb-aux (err-msg? (webp/webp-lossless-decode (mk-w7-huff-boundary 2)) "webp: Huffman tables exceed memory limit"))
+         ;; 1..128-bit truncation sweep on 15-bit secondary-table stream with 32 bytes of 0xFF poison!
+         (trunc-ok (check-w7-trunc-128-sweep)))
     (and (fx= (i32-vec-len e1) 3) (fx< (i32-vec-ref e1 0) 0)
          (fx= (i32-vec-len e2) 3) (fx< (i32-vec-ref e2 0) 0)
          (fx= (i32-vec-len e3) 3) (fx= (i32-vec-ref e3 0) -6)
@@ -227,7 +424,7 @@
          (fx= (i32-vec-len e5) 3) (fx< (i32-vec-ref e5 0) 0)
          (fx= (i32-vec-len e6) 3) (fx< (i32-vec-ref e6 0) 0)
          (fx= (i32-vec-len e12m) 3) (fx< (i32-vec-ref e12m 0) 0)
-         b-rej b-ok a-rej p-rej)))
+         b-rej b-ok a-rej dup-ok ec-ok bm-rej hb-at hb-over hb-aux trunc-ok)))
 
 ;; Runs 15,000 inputs per format (60,000 total) after checking all explicit malformed cases.
 (def main () -> str

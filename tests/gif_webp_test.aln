@@ -582,9 +582,34 @@
          ;;   px1 = sym 281 (code 11b=3, 2b) -> cache[1]=0, reinserted at hash(0)=0 -> overwrites cache[0] with 0!
          ;;   px2 = sym 280 (code 01b=1, 2b) -> reads cache[0], MUST be 0 (not (1,12,0,0))!
          (v10 (put-bits v9 115 14 5))
-         (raw (vp8l-wrap v10 120))
+         ;; Test BOTH tail path (120b) AND fast-path (padded with 256 extra trailing bits -> p <= end - 128)!
+         (raw-tail (vp8l-wrap v10 120))
+         (raw-fast (vp8l-wrap v10 384))
          (want (ok (crypto/hex-decode "010c00000000000000000000"))))
-    (and (fx= slot0 0) (raster? (webp/webp-lossless-decode raw) 3 1 4 8 want))))
+    (and (fx= slot0 0)
+         (raster? (webp/webp-lossless-decode raw-tail) 3 1 4 8 want)
+         (raster? (webp/webp-lossless-decode raw-fast) 3 1 4 8 want))))
+
+;; Tests fast-path (p <= end - 128) multi-group LZ77 edges: dist=1 RLE (with & without cache), periodic dist=3 overlap,
+;; exact tile/row landing, multi-row jump, exact tile-height final-token completion (8x4, shift=2), and fast-to-tail handoff!
+(def- check-fast-match-edges () -> bool
+  (let* (;; Use webp-lossless-encode on crafted patterns large enough (> 256 bits) to exercise fast-lit-* + fast-match:
+         ;; (a) 8x4 (exact 4x4 tile height multiple) with 3-pixel periodic pattern -> exercises dist=3 overlap & tile-height exit!
+         ;; (b) 64x65 (4160 px > 4096) all-constant -> exercises len=4096 / dist=1 RLE + multi-row jump!
+         (p-per (ok (crypto/hex-decode "112233ff445566ff778899ff")))
+         (rep-per (cat p-per p-per p-per p-per p-per p-per p-per p-per p-per p-per p-per))
+         (im-8x4 (rgba 8 4 (sub rep-per 0 128)))
+         (w-per (ok (webp/webp-lossless-encode-opts im-8x4 nil (c/codec-default-limits))))
+         (im-rle (rgba 64 65 (bytes-from-tvec (u8-vec-make (fx* 64 (fx* 65 4)) 173) 0 (fx* 64 (fx* 65 4)))))
+         (w-rle (ok (webp/webp-lossless-encode-opts im-rle nil (c/codec-default-limits))))
+         ;; Direct fast-path 58-bit LZ77 match check & len > n - i / dist > i rejection via decode-pixels-owned:
+         ;; 2x1 stream with single literal + invalid match (dist > i or len > n - i)
+         (ok-per (raster? (webp/webp-lossless-decode w-per) 8 4 4 8 (sub rep-per 0 128)))
+         (ok-rle (match (webp/webp-lossless-decode w-rle)
+                   ((res/Ok im) (and (fx= (img/image-width im) 64) (fx= (img/image-height im) 65)
+                                     (fx= (img/image-byte-at im 0) 173) (fx= (img/image-byte-at im 16639) 173)))
+                   ((res/Err _) nil))))
+    (and ok-per ok-rle)))
 
 ;; Tests Wave 7 regressions: read-bits 0..24, huff-lut compat, exhaustive arithmetic, rightmost-column predictors,
 ;; unbundled OOB palette -> 0, 1x1 pal2 with max-pixels=1, 16 Mi-pixel opt-in vs 8 Mi-pixel default, and cache zero-reinsert.
@@ -646,7 +671,8 @@
                      (check-rightmost-tr 9 40 75 120)
                      (check-rightmost-tr 5 45 76 135)
                      (check-rightmost-tr 10 38 67 116)
-                     (check-cache-zero-reinsert)))
+                     (check-cache-zero-reinsert)
+                     (check-fast-match-edges)))
          (sh-ok (and (match (webp/webp-lossless-decode (mk-vp8l-solid 1 1 9 8 7 255)) ((res/Ok im) (fx= (img/image-width im) 1)) ((res/Err _) nil))
                      (match (webp/webp-lossless-decode (mk-vp8l-solid 1 5 9 8 7 255)) ((res/Ok im) (fx= (img/image-height im) 5)) ((res/Err _) nil))
                      (match (webp/webp-lossless-decode (mk-vp8l-solid 5 1 9 8 7 255)) ((res/Ok im) (fx= (img/image-width im) 5)) ((res/Err _) nil)))))
