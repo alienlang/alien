@@ -277,7 +277,7 @@
       (99 (or (equal lbl "rt_call_clo") (equal lbl "rt_cmp") (equal lbl "rt_cmp_i")))
       (100 (or (equal lbl "rt_div_zero") (equal lbl "rt_div2")))
       (101 (equal lbl "rt_equal_bool"))
-      (102 (or (equal lbl "rt_fx_ovf") (equal lbl "rt_fatal_str") (equal lbl "rt_f64_both")
+      (102 (or (equal lbl "rt_fx_ovf") (equal lbl "rt_f64_both")
                (equal lbl "rt_f64_box") (equal lbl "rt_f64_box_slow")
                (equal lbl "rt_f64_to_str_raw") (equal lbl "rt_f64_unbox")
                (equal lbl "rt_fma_soft_f64") (equal lbl "rt_fma_soft_f32")
@@ -346,11 +346,20 @@
       (122 (equal lbl "rt_ffi_zeroize"))
       (else nil))))
 
+;; True when `lbl` is a runtime-internal argument-taking `rt_err_*` helper that compiled user MIR never calls directly
+;; (user MIR only emits `rt_err_i64_val` and 0-argument error traps).
+(def- xav-amir-rt-internal-err-p ((lbl str)) -> bool
+  (and (fx>= (len lbl) 10) (string-eq-at lbl 0 "rt_err_")
+       (or (equal lbl "rt_err_i64_msg") (equal lbl "rt_err_arity_clo") (equal lbl "rt_err_vsz")
+           (equal lbl "rt_err_expects") (equal lbl "rt_err_len_type") (equal lbl "rt_err_not_f64")
+           (equal lbl "rt_err_not_i64v") (equal lbl "rt_err_not_f64v") (equal lbl "rt_err_not_f32v")
+           (equal lbl "rt_err_not_i32v") (equal lbl "rt_err_not_u8v"))))
+
 ;; Tier A fast path for an `rt_*` string already cleared by `internal-unwind-p` and `rt-data-lbl-p`.
-;; Explicitly excludes `rt_err_i64_msg`, an internal returning helper matched by `rt_err_*` in `xav-trap-label-p`.
+;; Explicitly excludes runtime-internal argument-taking `rt_err_*` helpers matched by `xav-trap-label-p`.
 (def- xav-amir-rt-callable-fast-p ((lbl str)) -> bool
   (cond
-    ((equal lbl "rt_err_i64_msg") nil)
+    ((xav-amir-rt-internal-err-p lbl) nil)
     ((string-eq-at lbl 0 "rt_b_") t)
     ((xav-trap-label-p lbl) t)
     ((string-eq-at lbl 0 "rt_err_") t)
@@ -1076,10 +1085,80 @@
             (cat fn-name "@" (str idx) ": vector scratch reads an address spill into unmarked raw output for " tgt))
            (t "")))))))
 
+;; Count of leading SysV argument registers (`rdi`, `rsi`, `rdx`) that MUST hold tagged Alien values (never `vk == 2`
+;; `'raw`, such as a forged tag-2/tag-5 immediate) for runtime routine `tgt`, or 0 when arguments may be raw.
+(def- xav-amir-rt-val-arg-n ((tgt str)) -> i64
+  (cond
+    ((or (equal tgt "rt_err_i64_val")
+         (equal tgt "rt_neg") (equal tgt "rt_f64_unbox") (equal tgt "rt_val_to_i64") (equal tgt "rt_val_to_raw_i64")
+         (equal tgt "rt_fbip_reverse"))
+     1)
+    ((or (equal tgt "rt_str_append2") (equal tgt "rt_add2") (equal tgt "rt_add2_fold") (equal tgt "rt_sub2")
+         (equal tgt "rt_sub2_fold") (equal tgt "rt_mul2") (equal tgt "rt_mul2_fold") (equal tgt "rt_div2")
+         (equal tgt "rt_mod2") (equal tgt "rt_cmp") (equal tgt "rt_cmp_i") (equal tgt "rt_equal_bool"))
+     2)
+    ((or (equal tgt "rt_fbip_vec_set") (equal tgt "rt_fbip_map_put")) 3)
+    ((not (and (fx>= (len tgt) 6) (string-eq-at tgt 0 "rt_b_"))) 0)
+    (t
+     (case (at tgt 5)
+       (97 (cond ((or (equal tgt "rt_b_at") (equal tgt "rt_b_assoc")) 2) (t 0)))
+       (99 (cond ((or (equal tgt "rt_b_car") (equal tgt "rt_b_cdr") (equal tgt "rt_b_cadr") (equal tgt "rt_b_cddr")
+                      (equal tgt "rt_b_caar") (equal tgt "rt_b_cdar") (equal tgt "rt_b_char_code")) 1)
+                 ((or (equal tgt "rt_b_cons") (equal tgt "rt_b_char_code_at")) 2) (t 0)))
+       (101 (if (or (equal tgt "rt_b_eq") (equal tgt "rt_b_equal")) 2 0))
+       (102 (cond ((or (equal tgt "rt_b_format_sexp") (equal tgt "rt_b_f64p") (equal tgt "rt_b_functionp")
+                       (equal tgt "rt_b_f64_to_int") (equal tgt "rt_b_f64_to_str")
+                       (equal tgt "rt_b_f64_vecp") (equal tgt "rt_b_f64_vec_len")
+                       (equal tgt "rt_b_f32_vecp") (equal tgt "rt_b_f32_vec_len")) 1)
+                  (t 0)))
+       (103 (if (or (equal tgt "rt_b_gt") (equal tgt "rt_b_ge")) 2 0))
+       (105 (cond ((or (equal tgt "rt_b_int") (equal tgt "rt_b_i64_vecp") (equal tgt "rt_b_i64_vec_len")
+                       (equal tgt "rt_b_i32_vecp") (equal tgt "rt_b_i32_vec_len")) 1) (t 0)))
+       (108 (cond ((or (equal tgt "rt_b_len") (equal tgt "rt_b_length") (equal tgt "rt_b_list_to_vec")) 1)
+                  ((or (equal tgt "rt_b_lt") (equal tgt "rt_b_le")) 2) (t 0)))
+       (109 (cond ((or (equal tgt "rt_b_mapp") (equal tgt "rt_b_map_len") (equal tgt "rt_b_map_keys")
+                       (equal tgt "rt_b_map_from_pairs")) 1)
+                  ((or (equal tgt "rt_b_map_get") (equal tgt "rt_b_map_has") (equal tgt "rt_b_map_del")
+                       (equal tgt "rt_b_map_merge") (equal tgt "rt_b_member")) 2)
+                  ((equal tgt "rt_b_map_put") 3) (t 0)))
+       (110 (cond ((or (equal tgt "rt_b_null") (equal tgt "rt_b_not") (equal tgt "rt_b_numberp")
+                       (equal tgt "rt_b_number_to_string")) 1)
+                  ((or (equal tgt "rt_b_nth") (equal tgt "rt_b_num_eq")) 2) (t 0)))
+       (112 (cond ((or (equal tgt "rt_b_pairp") (equal tgt "rt_b_pidp") (equal tgt "rt_b_pvecp")
+                       (equal tgt "rt_b_pvec_len")) 1)
+                  ((or (equal tgt "rt_b_pvec_ref") (equal tgt "rt_b_pvec_push")) 2)
+                  ((equal tgt "rt_b_put") 3) (t 0)))
+       (114 (if (equal tgt "rt_b_reverse") 1 0))
+       (115 (cond ((or (equal tgt "rt_b_str") (equal tgt "rt_b_sym") (equal tgt "rt_b_symbolp")
+                       (equal tgt "rt_b_stringp") (equal tgt "rt_b_slicep") (equal tgt "rt_b_string_length")
+                       (equal tgt "rt_b_slice_len") (equal tgt "rt_b_string_to_symbol")
+                       (equal tgt "rt_b_symbol_to_string") (equal tgt "rt_b_string_to_number")
+                       (equal tgt "rt_b_slice_to_string") (equal tgt "rt_b_slice_to_symbol")) 1)
+                  ((or (equal tgt "rt_b_string_ref") (equal tgt "rt_b_string_join") (equal tgt "rt_b_slice_ref")
+                       (equal tgt "rt_b_slice_eq")) 2)
+                  ((or (equal tgt "rt_b_substring") (equal tgt "rt_b_string_eq_at") (equal tgt "rt_b_string_find")
+                       (equal tgt "rt_b_slice")) 3)
+                  (t 0)))
+       (117 (if (or (equal tgt "rt_b_u8_vecp") (equal tgt "rt_b_u8_vec_len")) 1 0))
+       (118 (cond ((or (equal tgt "rt_b_vecp") (equal tgt "rt_b_vec_len")) 1)
+                  ((or (equal tgt "rt_b_vec_ref") (equal tgt "rt_b_vec_make")) 2)
+                  ((equal tgt "rt_b_vec_set") 3) (t 0)))
+       (else 0)))))
+
+;; Reject raw (`vk == 2`) values passed into guaranteed tagged-`val` SysV argument registers of runtime routine `tgt`.
+(def- xav-amir-rt-val-arg-err ((tgt str) (vk i64) (fn-name str) (idx i64)) -> str
+  (let ((n (xav-amir-rt-val-arg-n tgt)))
+    (cond
+      ((fx<= n 0) "")
+      ((fx= (xav-vk-get vk 7) 2) (cat fn-name "@" (str idx) ": raw/unboxed value passed in rdi to " tgt))
+      ((and (fx>= n 2) (fx= (xav-vk-get vk 6) 2)) (cat fn-name "@" (str idx) ": raw/unboxed value passed in rsi to " tgt))
+      ((and (fx>= n 3) (fx= (xav-vk-get vk 2) 2)) (cat fn-name "@" (str idx) ": raw/unboxed value passed in rdx to " tgt))
+      (t ""))))
+
 ;; Intra-procedural argument provenance check for direct `rt_*` calls/jumps, direct user calls/tail-jumps (against the
 ;; callee's live-on-entry mask) and indirect `call-r`/`jmp-r`. Enforces TC, local-code-label, exact-label,
-;; frame-pointer and call-clobbered-dead rules (with audited exceptions for `rt_alloc_clo`, `rt_tail_guard`,
-;; `rt_call_clo`, variadic staged arrays, and stack-scratch vector soft helpers; a trap label is exempt only after those).
+;; frame-pointer, call-clobbered-dead and raw-in-val-arg rules (with audited exceptions for `rt_alloc_clo`,
+;; `rt_tail_guard`, `rt_call_clo`, variadic staged arrays, and stack-scratch vector soft helpers).
 (def xav-amir-call-prov-err ((op i64) tgt (st xai-amir-st) (rt-tbls list) (fn-name str) (idx i64)) -> str
   (let* ((fpm (at st 10))
          (dm (xav-cd-dead (at st 13)))
@@ -1115,19 +1194,23 @@
            (t (xav-amir-check-sysv-n 2 fpm dm tgt (if (xav-amir-staged-cnt-pos-p st 7) 6 -1) -1 -1 fn-name idx)))))
       ((fx> (xav-amir-vec-scratch-size tgt) 0)
        (xav-amir-vec-scratch-err st (xav-amir-vec-scratch-size tgt) tgt fn-name idx))
+      ((equal tgt "rt_err_i64_val")
+       (let ((pe (if clean "" (xav-amir-check-sysv-n 1 fpm dm tgt -1 -1 -1 fn-name idx))))
+         (if (not (equal pe "")) pe (xav-amir-rt-val-arg-err tgt (at st 5) fn-name idx))))
       ((xav-trap-label-p tgt) "")
-      (clean "")
       ((equal tgt "rt_alloc_clo")
-       (xav-amir-check-sysv-n 4 fpm dm tgt -1 7 -1 fn-name idx))
+       (if clean "" (xav-amir-check-sysv-n 4 fpm dm tgt -1 7 -1 fn-name idx)))
       ((equal tgt "rt_tail_guard")
-       (xav-amir-check-tg-regs fpm dm tgt fn-name idx))
+       (if clean "" (xav-amir-check-tg-regs fpm dm tgt fn-name idx)))
       ((equal tgt "rt_tail_guard_chk")
-       (let ((e0 (xav-amir-check-arg-reg 0 fpm dm tgt -1 -1 -1 fn-name idx)))
-         (if (not (equal e0 "")) e0 (xav-amir-check-arg-reg 11 fpm dm tgt -1 -1 -1 fn-name idx))))
+       (if clean ""
+         (let ((e0 (xav-amir-check-arg-reg 0 fpm dm tgt -1 -1 -1 fn-name idx)))
+           (if (not (equal e0 "")) e0 (xav-amir-check-arg-reg 11 fpm dm tgt -1 -1 -1 fn-name idx)))))
       ((equal tgt "rt_call_clo_vec")
-       (xav-amir-check-clo-regs fpm dm tgt -1 fn-name idx))
+       (if clean "" (xav-amir-check-clo-regs fpm dm tgt -1 fn-name idx)))
       (t
-       (xav-amir-check-sysv-n (xav-amir-rt-arity tgt) fpm dm tgt -1 -1 -1 fn-name idx)))))
+       (let ((pe (if clean "" (xav-amir-check-sysv-n (xav-amir-rt-arity tgt) fpm dm tgt -1 -1 -1 fn-name idx))))
+         (if (not (equal pe "")) pe (xav-amir-rt-val-arg-err tgt (at st 5) fn-name idx)))))))
 
 ;; Check return registers at `ret` (`op 21`) so a callee cannot launder TC, frame, code-label or dead call-clobbered
 ;; provenance back to its caller in `rax` (non-`$f64`) or in the multi-value registers published in state slot 13.
