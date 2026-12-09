@@ -518,6 +518,83 @@
 ;; Entry
 ;; ---------------------------------------------------------------------------
 
+;; Verifies all 256 byte values against regex-escape: exactly the 15 metacharacters get a leading backslash.
+(def- check-escape-all-bytes ((b i64)) -> bool
+  (if (fx>= b 256)
+    t
+    (let* ((s (bytes-byte b))
+           (got (rx/regex-escape s))
+           (meta (case b ((92 46 94 36 124 63 42 43 40 41 91 93 123 125 45) t) (else nil)))
+           (want (if meta (cat "\\" s) s)))
+      (and (equal got want) (check-escape-all-bytes (fx+ b 1))))))
+
+;; Pure multi-literal alternation, generalized SIMD prefilter (short + long), flat template, and escape edge cases.
+(def- t-simd-fastpaths ((f Tally)) -> Tally
+  (let* ((em "[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+")
+         (rt "^GET /api/v1/users/([0-9]+)/([a-z]+)")
+         (dt "\\d{4}-\\d{2}-\\d{2}")
+         (long-pad (rep "xyz " 80)))
+    (->> f
+      ;; Pure literal alternation leftmost-first priority & cursor-cached find-all/replace/split.
+      (ck "alt a|ab leftmost-first" "0,1" (fg "a|ab" "ab"))
+      (ck "alt ab|a leftmost-first" "0,2" (fg "ab|a" "ab"))
+      (ck "alt ab|a second branch" "1,2" (fg "ab|a" "ba"))
+      (ck "alt bar|foo leftmost pos wins" "0,3" (fg "bar|foo" "foobar"))
+      (ck "alt foo|bar|baz find-all" "0,3|3,6|6,9" (fa "foo|bar|baz" "foobarbaz"))
+      (ck "alt foo|bar|baz long find-all" "320,323|324,327|328,331"
+          (fa "foo|bar|baz" (cat long-pad "baz bar foo" long-pad)))
+      (ck "alt duplicate branch" "0,3|4,7" (fa "foo|bar|foo" "foo bar"))
+      (ck "alt 1-byte mix" "0,1|2,5|6,7" (fa "x|abc|y" "x abc y"))
+      (ckb "alt match-p miss" (not (mp "foo|bar|baz" "hello world")))
+      (ckb "alt full-match-p hit" (fm "foo|bar|baz" "bar"))
+      (ckb "alt full-match-p miss" (not (fm "foo|bar|baz" "barr")))
+      (ck "alt replace-all $0" "[foo]-[bar]-[baz]" (ra "foo|bar|baz" "foo-bar-baz" "[$0]"))
+      (ck "alt split" "1|2|3|" (sp "foo|bar|baz" "1foo2bar3baz"))
+      (ck "alt non-pure fallback empty" "0,0|1,1" (fa "foo|" "x"))
+      ;; Short-subject & long-subject generalized SIMD prefilter (kind 1/2/3, anchored, 2..3-byte sb).
+      (ckb "short email miss no @" (not (mp em "INFO: request_id=req_123 route=/v1/ping")))
+      (ckb "short email miss bad @" (not (mp em "hello @ world")))
+      (ck "short email second @" "9,16" (fg em "foo@ bar a@b.com"))
+      (ck "short kind2 date" "5,15" (fg dt "date=2026-12-09 ok"))
+      (ckb "short kind2 date miss" (not (mp dt "no dashes here 20261209")))
+      (ck "short anchored route" "0,28 18,20 21,28" (fg rt "GET /api/v1/users/42/profile HTTP/1.1"))
+      (ckb "short anchored route miss" (not (mp rt "POST /api/v1/users/42/profile")))
+      (ckb "anchored find-at start>0 nil" (null (rx/regex-find-at (re rt) "GET /api/v1/users/42/profile" 1)))
+      (ckb "full-match fixed-len reject" (not (fm "[a-z]{4}" "abcde")))
+      (ckb "full-match kind2 hit" (fm dt "2026-12-09"))
+      (ckb "full-match kind2 miss" (not (fm dt "2026/12/09")))
+      (ck "2-byte sb (?i)err" "3,9" (fg "(?i)err:\\d+" "ok ERR:42"))
+      (ckb "2-byte sb (?i)err miss" (not (mp "(?i)err:\\d+" "ok ok ok")))
+      (ck "3-byte sb [ABC]\\d+" "4,7" (fg "[ABC]\\d+" "zzz C99"))
+      (ckb "escape all 256 bytes exact" (check-escape-all-bytes 0))
+      (ck "escape plain zero-copy" "plain_ASCII_123" (rx/regex-escape "plain_ASCII_123"))
+      (ck "escape 0/1/2/3+ runs" "\\.\\*a\\.bc\\+def\\?ghij\\$" (rx/regex-escape ".*a.bc+def?ghij$"))
+      (ck "flat tmpl out-of-range + $$" "[:a:$]" (ra "(a)(b)?" "a" "[${99}:$1:$$]"))
+      (ck "flat tmpl literal $$" "$ERR$" (ra "x+" "xx" "$$ERR$$"))
+      ;; Single-class plus (C+) and \b\w+\b fast path + lazy C+? exclusion.
+      (ck "cls-plus \\d+ find-all" "2,5|6,8" (fa "\\d+" "ab123 45c"))
+      (ck "cls-plus \\b\\w+\\b find-all" "0,5|6,11" (fa "\\b\\w+\\b" "hello world!"))
+      (ck "cls-plus \\b\\w+\\b find-at mid-word" "6,11"
+          (let ((m (rx/regex-find-at (re "\\b\\w+\\b") "hello world" 2))) (if m (span m 0) "-")))
+      (ckb "cls-plus \\b\\w+\\b full-match hit" (fm "\\b\\w+\\b" "abc_123"))
+      (ckb "cls-plus \\b\\w+\\b full-match miss empty" (not (fm "\\b\\w+\\b" "")))
+      (ckb "cls-plus \\b\\w+\\b full-match miss space" (not (fm "\\b\\w+\\b" "a b")))
+      (ck "cls-plus \\d+ split" "a|b|c" (sp "\\d+" "a123b45c"))
+      (ck "lazy \\w+? not greedy" "0,1|1,2|2,3" (fa "\\w+?" "abc"))
+      ;; Adversarial review pins (LOW-1) + MEDIUM-1/MEDIUM-2 regressions.
+      (ck "alt a|ab on zab" "1,2" (fg "a|ab" "zab"))
+      (ck "alt x|xy find-all on zxy xy" "1,2|4,5" (fa "x|xy" "zxy xy"))
+      (ck "alt x|xy replace-all [$0]" "z[x]y [x]y" (ra "x|xy" "zxy xy" "[$0]"))
+      (ck "cls-plus \\b\\w+\\b find-at 1 on ab cd" "3,5"
+          (let ((m (rx/regex-find-at (re "\\b\\w+\\b") "ab cd" 1))) (if m (span m 0) "-")))
+      (ck "\\b\\d+\\b on ab 12" "3,5" (fg "\\b\\d+\\b" "ab 12"))
+      (ckb "[ab]c? full-match ab false" (not (fm "[ab]c?" "ab")))
+      (ck "(?i)err on ok err:1 ERR:2" "3,6" (fg "(?i)err" "ok err:1 ERR:2"))
+      (ck "\\d+ split-n 1 on a123b45c" "a|b45c" (string-join (rx/regex-split-n (re "\\d+") "a123b45c" 1) "|"))
+      (ck "alt large $0 template avoids unused branch blowup" "50002"
+          (str (len (rx/regex-replace-all (re (cat "a|" (rep "b" 64))) "xax" (rep "$0" 50000)))))
+      (ckb "kind3 idle no-re-search miss" (not (mp "[ab][a-z]*@@" (cat (rep "c" 250) "@@")))))))
+
 ;; Pure suite entry.
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
@@ -536,6 +613,7 @@
               (t-dfa)
               (t-gen-reset)
               (t-review)
+              (t-simd-fastpaths)
               (t-redos))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks")
