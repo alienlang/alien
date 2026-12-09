@@ -19,6 +19,7 @@ Also includes stack suites (**AlienDB**, **AlienWeb** + TechEmpower HTTP+DB, **A
    - [5.1 NVIDIA A100-80GB 60-Cell Llama-3 Inference Scorecard](#51-nvidia-a100-80gb-60-cell-llama-3-inference-scorecard)
    - [5.2 192-vCPU AMD EPYC-Genoa Scale LLM Inference Scorecard](#52-192-vcpu-amd-epyc-genoa-scale-llm-inference-scorecard)
    - [5.3 Multi-GPU (4xA100-40GB PCIe) Collectives, TP2/TP4, DP4 FSDP & Zero-Copy DLPack Offload](#53-multi-gpu-4xa100-40gb-pcie-collectives-tp2tp4-dp4-fsdp--zero-copy-dlpack-offload)
+   - [5.4 NVIDIA A100-40GB RecSys & 16-Bit Sequence-Op Benchmarks](#54-nvidia-a100-40gb-recsys--16-bit-sequence-op-benchmarks)
    - [Stack Charts: NVIDIA A100 GPU, AlienDB, AlienWeb & AlienDW](#stack-charts-nvidia-a100-gpu-aliendb-alienweb--aliendw)
      - [Built-in Cryptography (`crypto`, PQC & Classical vs OpenSSL 3.5.9 & Go 1.27.3)](#built-in-cryptography-crypto-pqc--classical-vs-openssl-359--go-1273)
      - [Mobile Media Codecs (`png`, `webp_lossless` vs libpng 1.6.59, Wuffs & libwebp 1.6.0)](#mobile-media-codecs-png-webp_lossless-vs-libpng-1659-wuffs--libwebp-160)
@@ -667,6 +668,35 @@ Measured on `4x NVIDIA A100-SXM4-40GB` over PCIe Gen4 x16 (`PHB`, `BF16`, 3 runs
 *Honest note on large NCCL buffers (`> 512 KB`: `1 MB`, `16 MB`, `64 MB`):* both Alien and PyTorch dispatch to NCCL and track closely (`0.963x-1.064x`; Alien leads 5, ties 2, PyTorch leads 11 out of 18 cells).
 
 - PyTorch holds a `<4%` edge on several large NCCL sizes (`11/18` cells; largest delta: `W=4` `1 MB` ReduceScatter at `606.93` vs `584.49 us`, `0.963x`, and `W=4` `1 MB`/`16 MB`/`64 MB` AllReduce at `0.978x-0.984x`).
+
+### 5.4 NVIDIA A100-40GB RecSys & 16-Bit Sequence-Op Benchmarks
+
+Measured on `NVIDIA A100-PG509-200` (`40 GiB`, `sm_80`, TF32 disabled for strict IEEE `FP32`) on bit-identical seeded random inputs against the fastest valid PyTorch `2.17.0a0` mode per cell across six modes (`eager`, manual `CUDAGraph` on static buffers, `torch.compile(default)`, `torch.compile(max-autotune-no-cudagraphs)`, `torch.compile(reduce-overhead)`, and `torch.compile(max-autotune-no-cudagraphs)` captured in a manual static `torch.cuda.CUDAGraph`; compile modes that hit Dynamo recompile limits are rejected). Graph-capture modes do not apply to Sparse MoE (dynamic `.tolist()` expert counts; evaluated across the 3 non-graph modes) or DLRM sparse-Adagrad train (`nonzero()`; eager-only). Two matched host wall-clock timing protocols are used:
+- **33 high-batch fused & 16-bit sequence-op cells:** median over `15` batched steady-state windows of `K=10` synchronized GPU replays for full models and `K=50` static CUDA-Graph replays for 16-bit sequence ops, verified by relative L2 parity (`4.05e-8` to `6.98e-7` on `FP32`, `1.27e-7` to `4.94e-3` on `BF16`/`F16`).
+- **10 interleaved `PLAN_RUN` cells:** `5` alternating rounds of `50` per-call synchronized runs on both sides (DLRM sparse-Adagrad train is eager-only because `nonzero()` cannot be graph-captured), verified by max relative error `|a-b|/(1+|b|)` (`2.59e-8` to `6.83e-7`).
+
+Overall across `43` cells (`3.0%` tie rule): **11 Alien wins, 6 ties, 26 PyTorch wins**, with **43/43 live GPU output parity PASS**. Raw JSON: [`bench/ml/results_a100_recsys.json`](../bench/ml/results_a100_recsys.json), merged via [`bench/ml/merge_a100_recsys.aln`](../bench/ml/merge_a100_recsys.aln), charts rebuilt via [`tools/scripts/gen-recsys-svgs.aln`](../tools/scripts/gen-recsys-svgs.aln).
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-1-light.svg"><img src="assets/bench/ml-recsys-1-light.svg" alt="A100-40GB: RecSys Infer (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-2-light.svg"><img src="assets/bench/ml-recsys-2-light.svg" alt="A100-40GB: RecSys Train (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-3-light.svg"><img src="assets/bench/ml-recsys-3-light.svg" alt="A100-40GB: 16-Bit Seq Ops (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-4-light.svg"><img src="assets/bench/ml-recsys-4-light.svg" alt="A100-40GB: Interleaved PLAN_RUN" width="390"></picture>
+</p>
+
+- **Interleaved `PLAN_RUN` DLRM & HSTU (`4` Alien wins, `0` ties, `6` PyTorch wins, [`bench/ml/bench_gpu_recsys_plan.aln`](../bench/ml/bench_gpu_recsys_plan.aln)):**
+  - **DLRM `B=32` (`26` tables x `20k` x `64`):** `100.3 us` (`FP32`, `0.81x` vs `81.0 us` `compile+cudagraph`), `88.0 us` (`INT8`, `0.89x` vs `78.2 us` `compile+cudagraph`), **327.5 us** (train step with sparse row-wise Adagrad, **11.98x** vs `3,925.4 us` PyTorch eager-only).
+  - **DLRM `B=256`:** `139.5 us` (`FP32`, `0.77x` vs `107.5 us` `compile+cudagraph`), `127.5 us` (`INT8`, `0.85x` vs `108.7 us` `compile+cudagraph`), **428.4 us** (train step with sparse row-wise Adagrad, **8.12x** vs `3,477.9 us` PyTorch eager-only).
+  - **Jagged HSTU (`Dm=128`, `H=2`, `Dh=64`):** `127.3 us` (`B=16 S=32` infer, `0.84x` vs `106.5 us` `compile+cudagraph`) / `528.0 us` (train, `0.83x` vs `438.4 us` `compile+cudagraph`); **340.2 us** (`B=64 S=128` infer, **1.22x** vs `415.1 us` `compile+cudagraph`) / **1,172.6 us** (train, **1.06x** vs `1,244.4 us` `compile+cudagraph`).
+- **High-Batch (`B=4096`) Fused RecSys vs Best-of-6 PyTorch ([`bench/ml/bench_a100_recsys.aln`](../bench/ml/bench_a100_recsys.aln)):**
+  - **DLRM Fused (`4` Alien wins, `2` PyTorch wins, `26` tables, `D=64`):** **254.0 us** `BF16` infer (**1.24x** vs `315.6 us` `compile+cudagraph`), **240.9 us** `F16` infer (**1.30x** vs `312.3 us`), **600.9 us** strict-`FP32` infer (**1.98x** vs `1,189.2 us` `torch.compile(default)`), and **773.4 us** `BF16` train (**1.15x** vs `887.5 us` `compile+cudagraph`); PyTorch `compile+cudagraph` leads `FP32` train (`1,343.9` vs `1,736.1 us`, `0.77x`) and `F16` train (`389.2` vs `787.1 us`, `0.49x`).
+  - **DCN-V2 Fused (`1` Alien win, `5` PyTorch wins, `D=512`, `L=4`):** **1,757.4 us** strict-`FP32` train with `D->1` head + BCE (**1.08x** vs `1,897.2 us` `compile+cudagraph`); PyTorch `compile+cudagraph` leads `FP32` infer (`584.0` vs `634.0 us`, `0.92x`), `BF16`/`F16` infer (`80.5`/`81.2` vs `106.7`/`106.4 us`, `0.75x-0.76x`), and `BF16`/`F16` train (`313.0`/`304.5` vs `838.8`/`841.8 us`, `0.36x-0.37x`).
+  - **MMoE Fused (`0` Alien wins, `6` PyTorch wins, `E=8`, `T=4`):** PyTorch `compile+cudagraph` holds a `9%-24%` lead across `BF16`/`F16`/`FP32` infer (`310.0`/`312.6`/`3,125.9` vs `350.2`/`344.1`/`3,483.6 us`, `0.88x-0.91x`) and matched `FP32`-master-weight train (`1,148.8`/`1,134.0`/`9,154.1` vs `1,489.3`/`1,488.9`/`10,165.3 us`, `0.76x-0.90x`).
+  - **Jagged HSTU Stack (`0` Alien wins, `2` PyTorch wins, `B=64`, `S=128`, `L=4`, `Dm=256`):** PyTorch `compile+cudagraph` leads `BF16` (`379.1` vs `499.1 us`, `0.76x`) and strict-`FP32` (`1,959.7` vs `2,164.6 us`, `0.91x`) on dense uniform-length batches.
+  - **Sparse MoE Fused (`0` Alien wins, `3` PyTorch wins, `T=4096`, `E=8`, `K=2`, `SwiGLU` infer):** Against a fair sorted-dispatch PyTorch baseline (3 non-graph modes, one host sync; `max-autotune-no-cudagraphs` fastest on `BF16`/`F16`, `default` on `FP32`) on identical seeded random router logits, PyTorch leads `BF16` (`1,084.2` vs `1,356.5 us`, `0.80x`), `F16` (`1,009.8` vs `1,358.6 us`, `0.74x`), and strict-`FP32` (`2,216.9` vs `6,675.0 us`, `0.33x`).
+- **16-Bit Sequence Ops (`[65536, 384]`, `BF16` & `F16`, `2` Alien wins, `6` ties, `2` PyTorch wins):**
+  - Static CUDA-Graph replays (`K=50`) vs best-of-6 PyTorch (`compile+cudagraph`): Alien leads `ln_dwdb` (**82.2 / 80.6 us**, **1.15x / 1.15x** vs `94.8 / 92.5 us`), ties within `0.23%-1.03%` at the HBM2 bandwidth wall on `ln_fwd` (`78.5 / 78.4` vs `78.2 / 78.8 us`), `bar_silu` (`116.7 / 115.5` vs `115.5 / 115.3 us`), and `ams_silu` (`151.0 / 150.9` vs `149.5 / 149.5 us`), and trails PyTorch on `colsum` (`46.6 / 45.2` vs `42.3 / 42.0 us`, `0.91x-0.93x`).
+- **Correctness:** All `43/43` cells pass live GPU output parity against PyTorch on bit-identical seeded random inputs (`2.59e-8` to `6.83e-7` max relative error `|a-b|/(1+|b|)` on the `10` interleaved cells; `4.05e-8` to `6.98e-7` relative L2 on fused `FP32` and `1.27e-7` to `4.94e-3` relative L2 on fused `BF16`/`F16`).
 
 ### Stack Charts: NVIDIA A100 GPU, AlienDB, AlienWeb & AlienDW
 
