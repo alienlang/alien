@@ -150,10 +150,6 @@
                    (list (cons (car (dbt/tableschema-indexes schema)) 1)))))
       (replace-table snap table)))
 
-  ;; Freeze scratch lanes so the two independent index builds can share the PK vector.
-  (def- install-unsorted ((snap st/DbSnap) (rmap (map i64 dbt/DbRow)) (pks i64-vec) (codes i64-vec)) -> st/DbSnap
-    (install snap rmap (st/db-ordered-index-from-ints pks pks) (st/db-ordered-index-from-ints codes pks)))
-
   ;; Load a non-NUL u28 lane from the packed ABIs' little-endian row bytes.
   (def- packed-u28 ((buf str) (off i64)) -> i64
     (let ((word (bytes-u32-at buf off)))
@@ -173,17 +169,18 @@
         (pooled-row pk code bal (fxand pk 3) tiers)
         nil)))
 
-  ;; Sort scratch lanes without allocating a persistent tree version per row.
-  ;; Either input encoding can take the fallback, including wide codes and arbitrary PK order.
+  ;; Build balanced indexes for unsorted or wide-code fallback batches using the shared AVL insert path.
   (def- load-unsorted ((snap st/DbSnap) (rows (vec dbt/DbRow)) (buf (? str)) (i i64) (n i64)
-                       (rmap (!map i64 dbt/DbRow)) (pks !i64-vec) (codes !i64-vec) (tiers (vec dbt/DbVal))) -> (? st/DbSnap)
+                       (rmap (!map i64 dbt/DbRow)) (pk-tree bt/OrdTree) (code-tree bt/OrdTree)
+                       (tiers (vec dbt/DbVal))) -> (? st/DbSnap)
     (if (fx= i n)
-      (install-unsorted snap rmap pks codes)
+      (install snap rmap pk-tree code-tree)
       (let* ((row (if buf (decode-row buf i tiers) (at rows i))) (pk (dbt/dbrow-pk row)))
         (if (has rmap pk) nil
           (match (at (dbt/dbrow-vals row) 1)
             ((dbt/DbInt code)
-             (load-unsorted snap rows buf (fx+ i 1) n (put rmap pk row) (i64-vec-set pks i pk) (i64-vec-set codes i code) tiers))
+             (load-unsorted snap rows buf (fx+ i 1) n (put rmap pk row)
+               (bt/ord-insert-i64 pk-tree pk pk) (bt/ord-insert-i64 code-tree code pk) tiers))
             (_ nil))))))
 
   ;; Construct a fresh accounts snapshot; the index and column positions are fixed by the schema.
@@ -225,7 +222,7 @@
       (let* ((snap (open-accounts)) (tiers (low-tiers)) (input (vec))
              (fast (collect snap buf nil 0 input 0 n 0 (vec-make n (account-row 0 0 0))
                      (map) (i64-vec-make 8192 0) 0 tiers)))
-        (if fast fast (load-unsorted snap input buf 0 n (map) (i64-vec-make n 0) (i64-vec-make n 0) tiers)))))
+        (if fast fast (load-unsorted snap input buf 0 n (map) (bt/ord-empty) (bt/ord-empty) tiers)))))
 
   ;; Try the compact ordered path over a validated span of three-lane records.
   (def- load-ordered-lanes-inner ((snap st/DbSnap) (lanes i64-vec) (start i64) (n i64)) -> (? st/DbSnap)
@@ -251,7 +248,7 @@
   (def insert-empty-integer-rows ((snap st/DbSnap) (rows (vec dbt/DbRow))) -> (? st/DbSnap)
     (let* ((n (len rows)) (tiers (low-tiers))
            (fast (collect snap nil nil 0 rows 0 n 0 (vec) (map) (i64-vec-make 8192 0) 0 tiers)))
-      (if fast fast (load-unsorted snap rows nil 0 n (map) (i64-vec-make n 0) (i64-vec-make n 0) tiers))))
+      (if fast fast (load-unsorted snap rows nil 0 n (map) (bt/ord-empty) (bt/ord-empty) tiers))))
 
   ;; Open an accounts table for packed and host-row ingestion.
   (def load-integer-rows ((rows (vec dbt/DbRow))) -> (? st/DbSnap)
