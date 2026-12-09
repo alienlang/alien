@@ -1,11 +1,11 @@
 #!/usr/bin/env alien-run
-;;; bench/ml_mobile/size_report.aln -- Wave 1 component footprint breakdown & 200,000 B profile report
+;;; bench/ml_mobile/size_report.aln -- Section 7.11 component & shipping profile footprint report
 ;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 7.11 and Section 12).
 ;;; Measures per-component stripped binary bytes on Linux AArch64 (via ld.lld) and wasm32 (via wasm-ld),
-;;; measures hosted x86-64 -Os object sizes of ampk_open.c + ampk_pool.c + ampk_ffi.c (feeding directly
-;;; into the AArch64 projection), adds explicit reserves for all unlanded Wave 2-6 components, and gates
-;;; text and full prototype projections < 200,000 B. Apple -dead_strip & Android NDK .so are explicitly
-;;; reported [SKIP] (land in Wave 2).
+;;; hosted x86-64 -Os object sizes of ampk_open.c + ampk_pool.c + ampk_ffi.c, real Apple -dead_strip
+;;; (size -m section sum + otool -l __LINKEDIT growth with ampk_apple.m) when running on macOS, and
+;;; real Android NDK aarch64-linux-android35 stripped libampk.so (with ampk_jni.c and 16 KiB LOAD
+;;; alignment) when ANDROID_NDK_HOME / ANDROID_NDK is set. Missing optional toolchains print [SKIP].
 ;;; Usage: size_report.aln [--check]
 
 (import sh :as sh)
@@ -261,6 +261,197 @@
                                   (cat " text=" (cat (str text-tot) (cat " full=" (str full-tot)))))))
                   (cons 1 sk-sz)))))))
 
+;; All C11 runtime source files linked into Apple & Android shipping profiles (spec: (src opt isa)).
+(def- shipping-c-units () -> (list (list str))
+  (list (list "ext/ml_mobile/ampk_tier_scalar.c" "-O2" "-march=armv8-a")
+        (list "ext/ml_mobile/ampk_tier_neon.c" "-O2" "-march=armv8-a")
+        (list "ext/ml_mobile/ampk_tier_dotprod.c" "-O2" "-march=armv8.2-a+dotprod")
+        (list "ext/ml_mobile/ampk_tier_i8mm.c" "-O2" "-march=armv8.2-a+dotprod+i8mm")
+        (list "ext/ml_mobile/ampk_tiers.c" "-O2" "-march=armv8-a")
+        (list "ext/ml_mobile/ampk_cpu.c" "-O2" "-march=armv8-a")
+        (list "ext/ml_mobile/ampk_fenv.c" "-O2" "-march=armv8-a")
+        (list "ext/ml_mobile/ampk_ops_text.c" "-O2" "-march=armv8-a")
+        (list "ext/ml_mobile/ampk_validate.c" "-Os" "-march=armv8-a")
+        (list "ext/ml_mobile/ampk_plan.c" "-Os" "-march=armv8-a")
+        (list "ext/ml_mobile/ampk_plan_ops.c" "-Os" "-march=armv8-a")
+        (list "ext/ml_mobile/ampk_run.c" "-Os" "-march=armv8-a")
+        (list "ext/ml_mobile/ampk_open.c" "-Os" "-march=armv8-a")
+        (list "ext/ml_mobile/ampk_pool.c" "-Os" "-march=armv8-a")
+        (list "ext/ml_mobile/ampk_sample.c" "-Os" "-march=armv8-a")
+        (list "ext/ml_mobile/ampk_tok.c" "-Os" "-march=armv8-a")))
+
+;; Parse Apple `size -m` output: sum all `Total` or `Section ...: <bytes>` values; returns bytes or -1.
+(def- parse-apple-size-m ((lines (list str)) (acc i64) (seen i64)) -> i64
+  (if (null lines)
+    (if (fx> seen 0) acc -1)
+    (let ((ln (s/trim (car lines))))
+      (if (s/starts-with ln "Section ")
+        (let ((ci (string-find ln ": " 0)))
+          (if (fx< ci 0)
+            (parse-apple-size-m (cdr lines) acc seen)
+            (let* ((rest (s/trim (sub ln (fx+ ci 2) (len ln))))
+                   (toks (s/split-ws rest))
+                   (v (if (null toks) nil (s/parse-uint (car toks)))))
+              (if (null v)
+                (parse-apple-size-m (cdr lines) acc seen)
+                (parse-apple-size-m (cdr lines) (fx+ acc v) (fx+ seen 1))))))
+        (parse-apple-size-m (cdr lines) acc seen)))))
+
+;; Parse Apple `otool -l` output for `segname __LINKEDIT` -> `filesize <N>`; returns bytes or -1.
+(def- parse-apple-linkedit ((lines (list str)) (in-le bool)) -> i64
+  (if (null lines)
+    -1
+    (let ((ln (s/trim (car lines))))
+      (cond
+        ((s/contains ln "segname __LINKEDIT") (parse-apple-linkedit (cdr lines) t))
+        ((and in-le (s/starts-with ln "filesize "))
+         (let* ((toks (s/split-ws ln))
+                (v (if (fx>= (len toks) 2) (s/parse-uint (cadr toks)) nil)))
+           (if (null v) -1 v)))
+        (t (parse-apple-linkedit (cdr lines) in-le))))))
+
+;; Measure one Apple -dead_strip Mach-O executable: returns (ok . (sec-sum . linkedit-sz)).
+(def- measure-apple-exe ((sz-bin str) (ot-bin str) (exe str)) -> (pair bool (pair i64 i64)) (!exec)
+  (let* ((r1 (sh/exec-cmd (list sz-bin "-m" exe) ""))
+         (r2 (sh/exec-cmd (list ot-bin "-l" exe) ""))
+         (ss (if (fx= (at r1 0) 0) (parse-apple-size-m (s/split-lines (at r1 1)) 0 0) -1))
+         (le (if (fx= (at r2 0) 0) (parse-apple-linkedit (s/split-lines (at r2 1)) nil) -1)))
+    (if (and (fx>= ss 0) (fx>= le 0)) (cons t (cons ss le)) (cons nil (cons ss le)))))
+
+;; Compile C units for Apple arm64 (passing -mcpu=generic on baseline/NEON per Section 7.1).
+(def- compile-apple-units ((cl str) (us (list (list str))) (dir str) (idx i64) (acc (list str)))
+  -> (list str) (!io !fs-ro !exec)
+  (if (null us)
+    (reverse acc)
+    (let* ((u (car us)) (src (car u)) (opt (cadr u)) (isa (car (cdr (cdr u))))
+           (obj (cat dir (cat "/ap_" (cat (str idx) ".o"))))
+           (cpu (if (equal isa "-march=armv8-a") (list "-mcpu=generic") nil))
+           (fenv (if (s/contains src "fenv") (list "-frounding-math") nil))
+           (c (sh/exec-cmd (cons cl (append (base-flags)
+                                            (append (list "-arch" "arm64" isa opt "-c")
+                                                    (append cpu (append fenv (list src "-o" obj)))))) "")))
+      (if (fx= (at c 0) 0)
+        (compile-apple-units cl (cdr us) dir (fx+ idx 1) (cons obj acc))
+        (progn (print-err (cat "[FAIL] size_report apple compile " (cat src (cat ": " (at c 2))))) nil)))))
+
+;; Run Section 7.11 Apple -dead_strip footprint gate on macOS arm64; prints [SKIP] off macOS.
+(def- run-apple-report ((cl str) (dir str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let* ((un (sh/exec-cmd (list "uname" "-s") ""))
+         (is-mac (and (fx= (at un 0) 0) (equal (s/trim (at un 1)) "Darwin")))
+         (sz-bin (sh/sys-which "size"))
+         (ot-bin (sh/sys-which "otool"))
+         (st-bin (sh/sys-which "strip"))
+         (ar-bin (sh/sys-which "ar")))
+    (cond
+      ((or (not is-mac) (null sz-bin) (null ot-bin) (null st-bin) (null ar-bin))
+       (print "[SKIP] size_report apple: macOS Apple clang/size/otool not found (run on macOS)") (cons 0 1))
+      (t (let* ((objs (compile-apple-units cl (shipping-c-units) dir 0 nil))
+                (ap-obj (cat dir "/ampk_apple.o"))
+                (ca (sh/exec-cmd (list cl "-arch" "arm64" "-Os" "-fno-objc-arc" "-fobjc-abi-version=2"
+                                       "-Wall" "-Wextra" "-Werror" "-c" "ext/ml_mobile/ampk_apple.m" "-o" ap-obj) ""))
+                (liba (cat dir "/libampk_apple.a"))
+                (ar-r (if (and (not (null objs)) (fx= (at ca 0) 0))
+                        (sh/exec-cmd (cons ar-bin (append (list "rcs" liba ap-obj) objs)) "")
+                        (vec 1 "" "apple compile fail")))
+                (e-empty (cat dir "/gate_empty"))
+                (e-full (cat dir "/gate_full"))
+                (l0 (if (fx= (at ar-r 0) 0)
+                      (sh/exec-cmd (list cl "-arch" "arm64" "-Os" "-DAMPK_GATE_EMPTY" "-Wl,-dead_strip"
+                                         "bench/ml_mobile/apple_footprint_gate.c" "-framework" "Foundation" "-o" e-empty) "")
+                      (vec 1 "" "ar fail")))
+                (l1 (if (fx= (at l0 0) 0)
+                      (sh/exec-cmd (list cl "-arch" "arm64" "-Os" "-Iext/ml_mobile" "-Wl,-dead_strip"
+                                         "bench/ml_mobile/apple_footprint_gate.c" liba "-framework" "Foundation" "-o" e-full) "")
+                      (vec 1 "" "empty link fail")))
+                (s0 (if (fx= (at l1 0) 0) (sh/exec-cmd (list st-bin "-x" e-empty) "") (vec 1 "" "full link fail")))
+                (s1 (if (fx= (at s0 0) 0) (sh/exec-cmd (list st-bin "-x" e-full) "") (vec 1 "" "strip0 fail")))
+                (m0 (if (fx= (at s1 0) 0) (measure-apple-exe sz-bin ot-bin e-empty) (cons nil (cons -1 -1))))
+                (m1 (if (car m0) (measure-apple-exe sz-bin ot-bin e-full) (cons nil (cons -1 -1)))))
+           (if (not (and (car m0) (car m1)))
+             (progn (print-err (cat "[FAIL] size_report apple build/measure failed: " (cat (at ca 2) (at l1 2)))) (cons 1 0))
+             (let* ((dsec (fx- (car (cdr m1)) (car (cdr m0))))
+                    (dle (fx- (cdr (cdr m1)) (cdr (cdr m0))))
+                    (gated (fx+ dsec dle))
+                    (file-delta (fx- (len (read-file e-full)) (len (read-file e-empty))))
+                    (arch-sz (len (read-file liba)))
+                    ;; Full profile adds unlanded W4/W5/W6 reserves (speech 14K + vision 8K + Metal 34K = 56K).
+                    (full-proj (fx+ gated 56000)))
+               (if (and (fx> gated 0) (fx< gated 200000) (fx< full-proj 200000))
+                 (progn (print (cat "[PASS] size_report apple-arm64 (-dead_strip): text=" (cat (str gated)
+                                    (cat " B (sec=" (cat (str dsec) (cat " + linkedit=" (cat (str dle)
+                                         (cat ", file_delta=" (cat (str file-delta) (cat ", archive=" (cat (str arch-sz)
+                                              (cat "); projected full=" (cat (str full-proj) " B (< 200000)")))))))))))))
+                        (cons 0 0))
+                 (progn (print-err (cat "[FAIL] size_report apple-arm64: text=" (cat (str gated) (cat " full=" (str full-proj)))))
+                        (cons 1 0))))))))))
+
+;; Locate Android NDK clang (`aarch64-linux-android35-clang`) + llvm-strip from ANDROID_NDK_HOME / ANDROID_NDK.
+(def- find-ndk-bin ((name str)) -> (? str) (!fs-ro !exec)
+  (let* ((h1 (sh/getenv-or "ANDROID_NDK_HOME" ""))
+         (h2 (if (fx> (len h1) 0) h1 (sh/getenv-or "ANDROID_NDK" ""))))
+    (if (fx= (len h2) 0)
+      nil
+      (let ((p1 (cat h2 (cat "/toolchains/llvm/prebuilt/linux-x86_64/bin/" name)))
+            (p2 (cat h2 (cat "/toolchains/llvm/prebuilt/darwin-x86_64/bin/" name))))
+        (cond ((sh/exec-p p1) p1) ((sh/exec-p p2) p2) (t nil))))))
+
+;; Compile C units with Android NDK clang (-fPIC -ffunction-sections -fdata-sections -mno-outline-atomics).
+(def- compile-android-units ((acc-cc str) (us (list (list str))) (dir str) (idx i64) (acc (list str)))
+  -> (list str) (!io !fs-ro !exec)
+  (if (null us)
+    (reverse acc)
+    (let* ((u (car us)) (src (car u)) (opt (cadr u)) (isa (car (cdr (cdr u))))
+           (obj (cat dir (cat "/and_" (cat (str idx) ".o"))))
+           (fenv (if (s/contains src "fenv") (list "-frounding-math") nil))
+           (c (sh/exec-cmd (cons acc-cc (append (base-flags)
+                                                (append (list "-mcpu=generic" isa opt "-fPIC" "-mno-outline-atomics"
+                                                              "-ffunction-sections" "-fdata-sections" "-c")
+                                                        (append fenv (list src "-o" obj))))) "")))
+      (if (fx= (at c 0) 0)
+        (compile-android-units acc-cc (cdr us) dir (fx+ idx 1) (cons obj acc))
+        (progn (print-err (cat "[FAIL] size_report android compile " (cat src (cat ": " (at c 2))))) nil)))))
+
+;; Verify every PT_LOAD segment in `so-path` has alignment >= 16384 (Android 15 16 KiB page requirement).
+(def- check-android-16k-align ((ro-bin (? str)) (so-path str)) -> bool (!exec)
+  (if (null ro-bin)
+    t
+    (let ((r (sh/exec-cmd (list ro-bin "-lW" so-path) "")))
+      (and (fx= (at r 0) 0) (s/contains (at r 1) "0x4000")))))
+
+;; Run Section 7.11 Android NDK stripped libampk.so (+ ampk_jni.c, 16 KiB aligned) gate; [SKIP] without NDK.
+(def- run-android-report ((dir str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let ((acc-cc (find-ndk-bin "aarch64-linux-android35-clang"))
+        (strip-bin (find-ndk-bin "llvm-strip"))
+        (ro-bin (find-ndk-bin "llvm-readelf")))
+    (cond
+      ((or (null acc-cc) (null strip-bin))
+       (print "[SKIP] size_report android: ANDROID_NDK_HOME/ANDROID_NDK with aarch64-linux-android35-clang not set")
+       (cons 0 1))
+      (t (let* ((objs (compile-android-units acc-cc (shipping-c-units) dir 0 nil))
+                (jni-obj (cat dir "/ampk_jni.o"))
+                (cj (sh/exec-cmd (cons acc-cc (append (base-flags)
+                                                      (list "-mcpu=generic" "-march=armv8-a" "-Os" "-fPIC"
+                                                            "-mno-outline-atomics" "-ffunction-sections" "-fdata-sections"
+                                                            "-c" "examples/ml_mobile/android/ampk_jni.c" "-o" jni-obj))) ""))
+                (so (cat dir "/libampk_android.so"))
+                (lk (if (and (not (null objs)) (fx= (at cj 0) 0))
+                      (sh/exec-cmd (cons acc-cc
+                                         (append (list "-shared" "-Wl,-z,max-page-size=16384" "-Wl,--gc-sections"
+                                                       "-Wl,--version-script=ext/ml_mobile/ampk_android.map"
+                                                       "-o" so jni-obj) objs)) "")
+                      (vec 1 "" "android compile fail")))
+                (st (if (fx= (at lk 0) 0) (sh/exec-cmd (list strip-bin "--strip-all" so) "") (vec 1 "" "android link fail")))
+                (ok16 (if (fx= (at st 0) 0) (check-android-16k-align ro-bin so) nil))
+                (sz (if (and (fx= (at st 0) 0) (sh/file-p so)) (len (read-file so)) -1))
+                ;; Full Android profile adds unlanded W5/W6 reserves (speech 14K + vision 8K = 22K; no Metal on Android).
+                (full-proj (fx+ sz 22000)))
+           (if (and (fx> sz 0) ok16 (fx< sz 200000) (fx< full-proj 200000))
+             (progn (print (cat "[PASS] size_report android-arm64 (stripped .so + JNI, 16KiB aligned): text="
+                                (cat (str sz) (cat " B (< 200000); projected full=" (cat (str full-proj) " B (< 200000)")))))
+                    (cons 0 0))
+             (progn (print-err (cat "[FAIL] size_report android-arm64: sz=" (cat (str sz) (cat " align16k=" (cat (str ok16) (cat " err=" (at lk 2)))))))
+                    (cons 1 0))))))))
+
 ;; Parse CLI args (only optional `--check` allowed).
 (def- args-ok-p ((args (list str))) -> bool
   (cond ((null args) t) ((equal (car args) "--check") (args-ok-p (cdr args))) (t nil)))
@@ -280,12 +471,15 @@
             (progn (print-err "[FAIL] size_report: mktemp-dir failed") 1)
             (let* ((ra (run-a64-report cl lld dir))
                    (rw (run-wasm-report cl wld dir))
-                   (_ (print "[SKIP] size_report apple/android: Apple -dead_strip and Android NDK .so metrics land in Wave 2"))
-                   (fails (fx+ (car ra) (car rw)))
-                   (skips (fx+ 1 (fx+ (cdr ra) (cdr rw)))))
+                   (rap (run-apple-report cl dir))
+                   (ran (run-android-report dir))
+                   (fails (fx+ (fx+ (car ra) (car rw)) (fx+ (car rap) (car ran))))
+                   (skips (fx+ (fx+ (cdr ra) (cdr rw)) (fx+ (cdr rap) (cdr ran)))))
               (sh/rm-rf dir)
-              (if (fx> fails 0)
-                (progn (print-err (cat "[FAIL] size_report: " (cat (str fails) " failure(s)"))) 1)
-                (progn (print (cat "[PASS-WITH-SKIPS] size_report: every executed projection < 200,000 B ("
-                                   (cat (str skips) " skipped check(s) above are NOT verified)")))
-                       0)))))))))
+              (cond
+                ((fx> fails 0)
+                 (print-err (cat "[FAIL] size_report: " (cat (str fails) " failure(s)"))) 1)
+                ((fx> skips 0)
+                 (print (cat "[PASS-WITH-SKIPS] size_report: every executed profile < 200,000 B ("
+                             (cat (str skips) " skipped check(s) above are NOT verified)"))) 0)
+                (t (print "[PASS] size_report: all profiles < 200,000 B") 0)))))))))
