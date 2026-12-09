@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 58 fns, 0 structs | 13 effectful]
+// [Alien pure view (rust) | 59 fns, 0 structs | 13 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1414,9 +1414,9 @@ fn xa_acr_lib_stop_routines() -> Val {
     ]
 }
 
-/// Return the --acr --lib memory teardown routines: reactor shards and fd tables, then scheduler and allocator state.
+/// Return the --acr --lib reactor teardown routines: shards, fd tables, scratch regions, hazard pins and staging slabs.
 // local
-fn xa_acr_lib_free_routines() -> Val {
+fn xa_acr_lib_free_reactor_routines() -> Val {
     vec![
         vec![
             sym("routine"),
@@ -1509,6 +1509,16 @@ fn xa_acr_lib_free_routines() -> Val {
                         sym("i64"),
                         vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tcp_rbufs"]], 0]
                     ],
+                    vec![
+                        sym("pins"),
+                        sym("i64"),
+                        vec![
+                            sym("load"),
+                            sym("i64"),
+                            vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tcp_fd_pins_raw"]],
+                            0
+                        ]
+                    ],
                     vec![sym("i"), sym("i64"), 0]
                 ],
                 vec![
@@ -1547,6 +1557,11 @@ fn xa_acr_lib_free_routines() -> Val {
                     sym("if"),
                     vec![sym("!="), sym("rbufs"), 0],
                     vec![sym("call-void"), "rt_pal_munmap_raw", sym("rbufs"), 12451840]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("!="), sym("pins"), 0],
+                    vec![sym("call-void"), "rt_pal_munmap_raw", sym("pins"), 4096]
                 ],
                 vec![
                     sym("let"),
@@ -1678,6 +1693,20 @@ fn xa_acr_lib_free_routines() -> Val {
                 vec![
                     sym("store-rel"),
                     sym("i64"),
+                    vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tcp_fd_pins"]],
+                    0,
+                    0
+                ],
+                vec![
+                    sym("store-rel"),
+                    sym("i64"),
+                    vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tcp_fd_pins_raw"]],
+                    0,
+                    0
+                ],
+                vec![
+                    sym("store-rel"),
+                    sym("i64"),
                     vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_reactor_inited"]],
                     0,
                     0
@@ -1719,7 +1748,14 @@ fn xa_acr_lib_free_routines() -> Val {
                 ],
                 vec![sym("ret")]
             ]
-        ],
+        ]
+    ]
+}
+
+/// Return the --acr --lib scheduler and allocator teardown routines: word zeroer, magazine drains and sched free.
+// local
+fn xa_acr_lib_free_sched_routines() -> Val {
+    vec![
         vec![
             sym("routine"),
             "rt_acr_lib_zero_words",
@@ -2667,8 +2703,11 @@ pub fn xa_acr_lib_forms() -> Val {
         xa_append_fast(
             xa_acr_lib_stop_routines(),
             xa_append_fast(
-                xa_acr_lib_free_routines(),
-                xa_append_fast(xa_acr_lib_gate_routines(), xa_acr_lib_shutdown_routines())
+                xa_acr_lib_free_reactor_routines(),
+                xa_append_fast(
+                    xa_acr_lib_free_sched_routines(),
+                    xa_append_fast(xa_acr_lib_gate_routines(), xa_acr_lib_shutdown_routines())
+                )
             )
         )
     )

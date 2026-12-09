@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 3 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 7 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -161,6 +161,30 @@ func xaeBBytesXxh(args any, name any, mode any) any {
 	}
 }
 
+// Seeded IEEE 802.3 CRC-32 over a string slice, delegating all checks to the native builtin.
+func xaeBCrc32IeeeStr(args any, genv any) any {
+	xaeArity4(args, "crc32-ieee-str")
+	return crc32IeeeStr(alHead(args), alHead(alTail(args)), nth(2, args), nth(3, args))
+}
+
+// Seeded IEEE 802.3 CRC-32 over a u8-vec slice, delegating all checks to the native builtin.
+func xaeBCrc32IeeeU8Vec(args any, genv any) any {
+	xaeArity4(args, "crc32-ieee-u8-vec")
+	return crc32IeeeU8Vec(alHead(args), alHead(alTail(args)), nth(2, args), nth(3, args))
+}
+
+// RFC 1950 Adler-32 update over a string or u8-vec slice, delegating all checks to the native builtin.
+func xaeBAdler32Update(args any, genv any) any {
+	xaeArity4(args, "adler32-update")
+	return adler32Update(alHead(args), alHead(alTail(args)), nth(2, args), nth(3, args))
+}
+
+// RFC 1950 Adler-32 combine over two canonical checksums and non-negative suffix length.
+func xaeBAdler32Combine(args any, genv any) any {
+	xaeArity3(args, "adler32-combine")
+	return adler32Combine(alHead(args), alHead(alTail(args)), nth(2, args))
+}
+
 // Registers the word builtins in the global binding map built by xae-make-env-ex.
 func xaeWordRegBuiltins(m XaeSymMap) XaeSymMap {
 	return xaeRegBuiltins(
@@ -192,6 +216,10 @@ func xaeWordRegBuiltins(m XaeSymMap) XaeSymMap {
 			alSym("i64-popcnt"),
 			alSym("i64-ctz"),
 			alSym("i64-clz"),
+			alSym("crc32-ieee-str"),
+			alSym("crc32-ieee-u8-vec"),
+			alSym("adler32-update"),
+			alSym("adler32-combine"),
 		},
 	)
 }
@@ -252,6 +280,14 @@ func xaeDispatchWord(bname any, argVals any, genv any) any {
 		return xaeBI64Ctz(argVals, genv)
 	case alSym("i64-clz"):
 		return xaeBI64Clz(argVals, genv)
+	case alSym("crc32-ieee-str"):
+		return xaeBCrc32IeeeStr(argVals, genv)
+	case alSym("crc32-ieee-u8-vec"):
+		return xaeBCrc32IeeeU8Vec(argVals, genv)
+	case alSym("adler32-update"):
+		return xaeBAdler32Update(argVals, genv)
+	case alSym("adler32-combine"):
+		return xaeBAdler32Combine(argVals, genv)
 	default:
 		return xaeRaise(alCat("Unknown builtin: ", alStr(bname)))
 	}

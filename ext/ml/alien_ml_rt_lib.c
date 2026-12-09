@@ -34,6 +34,7 @@ static void ffi_swish_ln_cleanup_session(RtState *st, uint64_t sid, bool cuda_ab
 static void ffi_swish_ln_fork_reset(void);
 static void ffi_wgmma_cleanup_session(RtState *st, uint64_t sid, bool cuda_abandoned);
 static void ffi_wgmma_fork_reset(void);
+static void ffi_fp8_lt_abandon_session(RtState *st);
 
 _Static_assert(RT_FFI_F32 == DT_F32 && RT_FFI_F64 == DT_F64 && RT_FFI_I32 == DT_I32 && RT_FFI_U32 == DT_U32 &&
                    RT_FFI_I64 == DT_I64 && RT_FFI_U64 == DT_U64 && RT_FFI_BOOL == DT_BOOL &&
@@ -924,6 +925,7 @@ RT_FFI_API int32_t alien_ml_ffi_destroy(RtFfiState *handle) {
     ffi_shampoo_cleanup_session(st, slot->session_id, g_ffi_bind_failed || st->poisoned);
     ffi_swish_ln_cleanup_session(st, slot->session_id, g_ffi_bind_failed);
     ffi_wgmma_cleanup_session(st, slot->session_id, g_ffi_bind_failed);
+    if (g_ffi_bind_failed) ffi_fp8_lt_abandon_session(st);
     bool was_singleton = slot->is_singleton;
     bool is_last = (g_ffi_live_count <= 1);
     rt_cleanup_all_ex(st, -1, -1, is_last);
@@ -2721,6 +2723,7 @@ __attribute__((destructor)) static void ffi_library_fini(void) {
 #include "rt_ffi_dist.h"
 #include "rt_ffi_swish_ln.h"
 #include "rt_ffi_sm90a_wgmma.h"
+#include "rt_ffi_fp8_lt.h"
 
 #ifdef ALIEN_ML_RT_FFI_SELFTEST
 #if defined(__linux__)

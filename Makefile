@@ -1314,7 +1314,8 @@ verify-os-ui: build/alien-compiler build/alien build/alien-lean build/alien-run
 test-os-desktop: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib tests/run_os_ui_access_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_desktop_test.aln
+	build/alien-run --lib-dir lib tests/run_os_desktop_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_desktop_svc_test.aln
 
 # Verify the AlienNet decision-kernel Lean 4 proofs (bench/verify/os/{OsNetAccessExtracted,OsNetAccessSafety,
 # OsNetAccessObligations,AlienOsNetCert,OsNetAccessBridge}.lean: 0-drift re-extraction from lib/os_net_access.aln,

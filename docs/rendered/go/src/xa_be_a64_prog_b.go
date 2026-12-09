@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 127 fns, 0 structs | 8 effectful]
+// [Alien pure view (go) | 135 fns, 0 structs | 8 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3846,5 +3846,259 @@ func xaBeA64EmitLinuxCMain(entryFnLbl any, nurseryBytes any) any {
 		return alCons([]any{alSym("ret")}, __th_11)
 	}()
 	return reverse(a3)
+}
+
+// Load a 128-bit constant `{lo, hi}` into vector register `vd` using scratch `x9`, `x10`, `v23`.
+// local
+func xaA64mdLoadQ(acc any, vd any, lo any, hi any) any {
+	__th_1 := xaBeA64EmitImm64Onto(9, lo, acc)
+	__th_2 := xaBeA64EmitImm64Onto(10, hi, __th_1)
+	__th_3 := alCons([]any{alSym("fmov-dx"), vd, 9}, __th_2)
+	__th_4 := alCons([]any{alSym("fmov-dx"), 23, 10}, __th_3)
+	return alCons([]any{alSym("v-zip1-d"), vd, vd, 23}, __th_4)
+}
+
+// Store little-endian 32-bit words `ws` onto `[sp + off]` using scratch `x12`.
+// local
+func xaA64mdStackU32s(acc any, ws any, off any) any {
+	if (ws == nil) {
+		return acc
+	} else {
+		return xaA64mdStackU32s(
+			alCons([]any{alSym("str-w"), 12, 31, off}, xaBeA64EmitImm64Onto(12, alHead(ws), acc)),
+			alTail(ws),
+			(off + 4),
+		)
+	}
+}
+
+// Emit `rt_media_hw_probe(x0=envp) -> x0`: checks `ALIEN_NO_HW_MEDIA=1` and Linux `AT_HWCAP` bits 1 (ASIMD -> 5)
+// and 4 (PMULL -> 7); returns 1 when envp is null or disabled.
+// local
+func xaA64mdProbeIr(lbl any) any {
+	a0 := xaA64mdStackU32s(
+		alCons([]any{alSym("sub-i"), 31, 31, 32}, []any{[]any{alSym("lbl"), lbl}}),
+		[]any{1162431553, 1330536270, 1599555679, 1229210957, 3226945},
+		0,
+	)
+	return reverse(
+		func() any {
+			__th_1 := a0
+			__th_2 := alCons([]any{alSym("mov-rr"), 9, 0}, __th_1)
+			__th_3 := alCons([]any{alSym("movz"), 0, 1, 0}, __th_2)
+			__th_4 := alCons([]any{alSym("cbz"), 9, ".La_md_ret"}, __th_3)
+			__th_5 := alCons([]any{alSym("lbl"), ".La_md_env"}, __th_4)
+			__th_6 := alCons([]any{alSym("ldr-x"), 10, 9, 0}, __th_5)
+			__th_7 := alCons([]any{alSym("add-i"), 9, 9, 8}, __th_6)
+			__th_8 := alCons([]any{alSym("cbz"), 10, ".La_md_aux"}, __th_7)
+			__th_9 := alCons([]any{alSym("movz"), 11, 0, 0}, __th_8)
+			__th_10 := alCons([]any{alSym("lbl"), ".La_md_cmp"}, __th_9)
+			__th_11 := alCons([]any{alSym("ldr-b"), 12, 10, 0}, __th_10)
+			__th_12 := alCons([]any{alSym("ldr-rb"), 13, 31, 11, 0}, __th_11)
+			__th_13 := alCons([]any{alSym("cmp-r"), 12, 13}, __th_12)
+			__th_14 := alCons([]any{alSym("bcond"), "ne", ".La_md_env"}, __th_13)
+			__th_15 := alCons([]any{alSym("cbz"), 13, ".La_md_ret"}, __th_14)
+			__th_16 := alCons([]any{alSym("add-i"), 10, 10, 1}, __th_15)
+			__th_17 := alCons([]any{alSym("add-i"), 11, 11, 1}, __th_16)
+			__th_18 := alCons([]any{alSym("cmp-i"), 11, 20}, __th_17)
+			__th_19 := alCons([]any{alSym("bcond"), "lo", ".La_md_cmp"}, __th_18)
+			__th_20 := alCons([]any{alSym("b"), ".La_md_ret"}, __th_19)
+			__th_21 := alCons([]any{alSym("lbl"), ".La_md_aux"}, __th_20)
+			__th_22 := alCons([]any{alSym("ldr-x"), 10, 9, 0}, __th_21)
+			__th_23 := alCons([]any{alSym("ldr-x"), 11, 9, 8}, __th_22)
+			__th_24 := alCons([]any{alSym("add-i"), 9, 9, 16}, __th_23)
+			__th_25 := alCons([]any{alSym("cbz"), 10, ".La_md_ret"}, __th_24)
+			__th_26 := alCons([]any{alSym("cmp-i"), 10, 16}, __th_25)
+			__th_27 := alCons([]any{alSym("bcond"), "ne", ".La_md_aux"}, __th_26)
+			__th_28 := alCons([]any{alSym("tbz"), 11, 1, ".La_md_ret"}, __th_27)
+			__th_29 := alCons([]any{alSym("movz"), 0, 5, 0}, __th_28)
+			__th_30 := alCons([]any{alSym("tbz"), 11, 4, ".La_md_ret"}, __th_29)
+			__th_31 := alCons([]any{alSym("movz"), 0, 7, 0}, __th_30)
+			__th_32 := alCons([]any{alSym("lbl"), ".La_md_ret"}, __th_31)
+			__th_33 := alCons([]any{alSym("add-i"), 31, 31, 32}, __th_32)
+			__th_34 := alCons([]any{alSym("str-x"), 31, 28, 224}, __th_33)
+			return alCons([]any{alSym("ret")}, __th_34)
+		}(),
+	)
+}
+
+// Fold one 128-bit PMULL accumulator `v` by key `kv` (`{k_lo, k_hi}`) and XOR with `[x1 + off]`.
+// local
+func xaA64mdCrcFoldMem(acc any, v any, kv any, off any) any {
+	__th_1 := acc
+	__th_2 := alCons([]any{alSym("v-pmull"), 4, v, kv}, __th_1)
+	__th_3 := alCons([]any{alSym("v-pmull2"), 6, v, kv}, __th_2)
+	__th_4 := alCons([]any{alSym("ldr-q"), 7, 1, off}, __th_3)
+	__th_5 := alCons([]any{alSym("v-eor"), v, 4, 6}, __th_4)
+	return alCons([]any{alSym("v-eor"), v, v, 7}, __th_5)
+}
+
+// Fold 128-bit accumulator `src` into `dst` using key `kv` (`{rk3, rk4}`).
+// local
+func xaA64mdCrcFoldReg(acc any, src any, dst any, kv any) any {
+	__th_1 := acc
+	__th_2 := alCons([]any{alSym("v-pmull"), 4, src, kv}, __th_1)
+	__th_3 := alCons([]any{alSym("v-pmull2"), 7, src, kv}, __th_2)
+	__th_4 := alCons([]any{alSym("v-eor"), dst, dst, 4}, __th_3)
+	return alCons([]any{alSym("v-eor"), dst, dst, 7}, __th_4)
+}
+
+// Emit `rt_crc32_ieee_hw(x0=seed_u32, x1=ptr, x2=len16) -> x0=crc_u32` (len16 >= 64, multiple of 16).
+// 4-way 64-byte PMULL/PMULL2 folding + 16-byte fold + Barrett reduction for IEEE 0xEDB88320 (caller-saved only).
+// local
+func xaA64mdCrc32IeeeIr(lbl any) any {
+	a0 := func() any {
+		__th_1 := []any{[]any{alSym("lbl"), lbl}}
+		__th_2 := alCons([]any{alSym("ldr-q"), 0, 1, 0}, __th_1)
+		__th_3 := alCons([]any{alSym("ldr-q"), 1, 1, 16}, __th_2)
+		__th_4 := alCons([]any{alSym("ldr-q"), 2, 1, 32}, __th_3)
+		__th_5 := alCons([]any{alSym("ldr-q"), 3, 1, 48}, __th_4)
+		__th_6 := alCons([]any{alSym("mvn-r"), 0, 0}, __th_5)
+		__th_7 := alCons([]any{alSym("ubfm"), 0, 0, 0, 31}, __th_6)
+		__th_8 := alCons([]any{alSym("fmov-dx"), 4, 0}, __th_7)
+		__th_9 := alCons([]any{alSym("v-eor"), 0, 0, 4}, __th_8)
+		__th_10 := alCons([]any{alSym("add-i"), 1, 1, 64}, __th_9)
+		__th_11 := alCons([]any{alSym("sub-i"), 2, 2, 64}, __th_10)
+		__th_12 := alCons([]any{alSym("cmp-i"), 2, 64}, __th_11)
+		return alCons([]any{alSym("bcond"), "lo", ".La_crc_f4"}, __th_12)
+	}()
+	a1 := alCons([]any{alSym("lbl"), ".La_crc_lp64"}, xaA64mdLoadQ(a0, 5, 5708721108, 7631803798))
+	a2 := xaA64mdCrcFoldMem(
+		xaA64mdCrcFoldMem(xaA64mdCrcFoldMem(xaA64mdCrcFoldMem(a1, 0, 5, 0), 1, 5, 16), 2, 5, 32),
+		3,
+		5,
+		48,
+	)
+	a3 := xaA64mdLoadQ(
+		func() any {
+			__th_1 := a2
+			__th_2 := alCons([]any{alSym("add-i"), 1, 1, 64}, __th_1)
+			__th_3 := alCons([]any{alSym("sub-i"), 2, 2, 64}, __th_2)
+			__th_4 := alCons([]any{alSym("cmp-i"), 2, 64}, __th_3)
+			__th_5 := alCons([]any{alSym("bcond"), "hs", ".La_crc_lp64"}, __th_4)
+			return alCons([]any{alSym("lbl"), ".La_crc_f4"}, __th_5)
+		}(),
+		6,
+		6259578832,
+		3433693342,
+	)
+	a4 := xaA64mdCrcFoldReg(xaA64mdCrcFoldReg(xaA64mdCrcFoldReg(a3, 0, 1, 6), 1, 2, 6), 2, 3, 6)
+	a5 := func() any {
+		__th_1 := alCons([]any{alSym("lbl"), ".La_crc_lp16"}, a4)
+		__th_2 := alCons([]any{alSym("cmp-i"), 2, 16}, __th_1)
+		__th_3 := alCons([]any{alSym("bcond"), "lo", ".La_crc_red"}, __th_2)
+		__th_4 := alCons([]any{alSym("v-pmull"), 4, 3, 6}, __th_3)
+		__th_5 := alCons([]any{alSym("v-pmull2"), 7, 3, 6}, __th_4)
+		__th_6 := alCons([]any{alSym("ldr-q"), 16, 1, 0}, __th_5)
+		__th_7 := alCons([]any{alSym("v-eor"), 3, 4, 7}, __th_6)
+		__th_8 := alCons([]any{alSym("v-eor"), 3, 3, 16}, __th_7)
+		__th_9 := alCons([]any{alSym("add-i"), 1, 1, 16}, __th_8)
+		__th_10 := alCons([]any{alSym("sub-i"), 2, 2, 16}, __th_9)
+		__th_11 := alCons([]any{alSym("b"), ".La_crc_lp16"}, __th_10)
+		__th_12 := alCons([]any{alSym("lbl"), ".La_crc_red"}, __th_11)
+		__th_13 := alCons([]any{alSym("v-movi0"), 17}, __th_12)
+		__th_14 := alCons([]any{alSym("v-ext"), 4, 3, 17, 8}, __th_13)
+		__th_15 := alCons([]any{alSym("v-ext"), 18, 6, 17, 8}, __th_14)
+		__th_16 := alCons([]any{alSym("v-pmull"), 3, 3, 18}, __th_15)
+		return alCons([]any{alSym("v-eor"), 3, 3, 4}, __th_16)
+	}()
+	a6 := xaA64mdLoadQ(xaA64mdLoadQ(a5, 5, 5969371428, 0), 19, 4294967295, 0)
+	a7 := func() any {
+		__th_1 := a6
+		__th_2 := alCons([]any{alSym("v-ext"), 4, 3, 17, 4}, __th_1)
+		__th_3 := alCons([]any{alSym("v-and"), alSym("b16"), 3, 3, 19}, __th_2)
+		__th_4 := alCons([]any{alSym("v-pmull"), 3, 3, 5}, __th_3)
+		return alCons([]any{alSym("v-eor"), 3, 3, 4}, __th_4)
+	}()
+	a8 := xaA64mdLoadQ(xaA64mdLoadQ(a7, 5, 8439010881, 0), 6, 7976584769, 0)
+	return reverse(
+		func() any {
+			__th_1 := a8
+			__th_2 := alCons([]any{alSym("v-mov"), 4, 3}, __th_1)
+			__th_3 := alCons([]any{alSym("v-and"), alSym("b16"), 3, 3, 19}, __th_2)
+			__th_4 := alCons([]any{alSym("v-pmull"), 3, 3, 5}, __th_3)
+			__th_5 := alCons([]any{alSym("v-and"), alSym("b16"), 3, 3, 19}, __th_4)
+			__th_6 := alCons([]any{alSym("v-pmull"), 3, 3, 6}, __th_5)
+			__th_7 := alCons([]any{alSym("v-eor"), 3, 3, 4}, __th_6)
+			__th_8 := alCons([]any{alSym("v-umov-d"), 0, 3, 0}, __th_7)
+			__th_9 := alCons([]any{alSym("ubfm"), 0, 0, 32, 63}, __th_8)
+			__th_10 := alCons([]any{alSym("mvn-r"), 0, 0}, __th_9)
+			__th_11 := alCons([]any{alSym("ubfm"), 0, 0, 0, 31}, __th_10)
+			__th_12 := alCons([]any{alSym("str-x"), 31, 28, 224}, __th_11)
+			return alCons([]any{alSym("ret")}, __th_12)
+		}(),
+	)
+}
+
+// Emit `rt_adler32_hw(x0=state_u32, x1=ptr, x2=len16, x3=mode) -> x0=state_u32` (len16 >= 16, multiple of 16).
+// Baseline ARMv8.0 NEON 16B/iter loop (caller-saved v0..v7, v16..v23 only; max chunk 128*16 = 2048 B).
+// local
+func xaA64mdAdler32Ir(lbl any) any {
+	a0 := xaA64mdLoadQ([]any{[]any{alSym("lbl"), lbl}}, 4, 71777214294589695, 71777214294589695)
+	a1 := xaA64mdLoadQ(a0, 5, 2814801307631632, 562967133683720)
+	a2 := xaA64mdLoadQ(a1, 6, 2533322035888143, 281487861940231)
+	return reverse(
+		func() any {
+			__th_1 := a2
+			__th_2 := alCons([]any{alSym("ubfm"), 4, 0, 0, 15}, __th_1)
+			__th_3 := alCons([]any{alSym("ubfm"), 5, 0, 16, 31}, __th_2)
+			__th_4 := alCons([]any{alSym("movz"), 8, 65521, 0}, __th_3)
+			__th_5 := alCons([]any{alSym("lbl"), ".La_adl_out"}, __th_4)
+			__th_6 := alCons([]any{alSym("ubfm"), 6, 2, 4, 63}, __th_5)
+			__th_7 := alCons([]any{alSym("cmp-i"), 6, 128}, __th_6)
+			__th_8 := alCons([]any{alSym("bcond"), "ls", ".La_adl_k"}, __th_7)
+			__th_9 := alCons([]any{alSym("movz"), 6, 128, 0}, __th_8)
+			__th_10 := alCons([]any{alSym("lbl"), ".La_adl_k"}, __th_9)
+			__th_11 := alCons([]any{alSym("movz"), 7, 16, 0}, __th_10)
+			__th_12 := alCons([]any{alSym("mul"), 7, 6, 7}, __th_11)
+			__th_13 := alCons([]any{alSym("sub-r"), 2, 2, 7}, __th_12)
+			__th_14 := alCons([]any{alSym("fmov-dx"), 0, 4}, __th_13)
+			__th_15 := alCons([]any{alSym("fmov-dx"), 1, 5}, __th_14)
+			__th_16 := alCons([]any{alSym("v-movi0"), 2}, __th_15)
+			__th_17 := alCons([]any{alSym("lbl"), ".La_adl_in"}, __th_16)
+			__th_18 := alCons([]any{alSym("ldr-q"), 3, 1, 0}, __th_17)
+			__th_19 := alCons([]any{alSym("v-add"), alSym("s4"), 2, 2, 0}, __th_18)
+			__th_20 := alCons([]any{alSym("v-and"), alSym("b16"), 7, 3, 4}, __th_19)
+			__th_21 := alCons([]any{alSym("v-ushr"), alSym("h8"), 16, 3, 8}, __th_20)
+			__th_22 := alCons([]any{alSym("v-add"), alSym("h8"), 17, 7, 16}, __th_21)
+			__th_23 := alCons([]any{alSym("v-saddlp-s4"), 17, 17}, __th_22)
+			__th_24 := alCons([]any{alSym("v-add"), alSym("s4"), 0, 0, 17}, __th_23)
+			__th_25 := alCons([]any{alSym("v-mul"), alSym("h8"), 18, 7, 5}, __th_24)
+			__th_26 := alCons([]any{alSym("v-mla"), alSym("h8"), 18, 16, 6}, __th_25)
+			__th_27 := alCons([]any{alSym("v-saddlp-s4"), 18, 18}, __th_26)
+			__th_28 := alCons([]any{alSym("v-add"), alSym("s4"), 1, 1, 18}, __th_27)
+			__th_29 := alCons([]any{alSym("add-i"), 1, 1, 16}, __th_28)
+			__th_30 := alCons([]any{alSym("sub-i"), 6, 6, 1}, __th_29)
+			__th_31 := alCons([]any{alSym("cbnz"), 6, ".La_adl_in"}, __th_30)
+			__th_32 := alCons([]any{alSym("v-shl-s4"), 2, 2, 4}, __th_31)
+			__th_33 := alCons([]any{alSym("v-add"), alSym("s4"), 1, 1, 2}, __th_32)
+			__th_34 := alCons([]any{alSym("v-addv"), alSym("s4"), 0, 0}, __th_33)
+			__th_35 := alCons([]any{alSym("v-umov-s"), 4, 0, 0}, __th_34)
+			__th_36 := alCons([]any{alSym("v-addv"), alSym("s4"), 1, 1}, __th_35)
+			__th_37 := alCons([]any{alSym("v-umov-s"), 5, 1, 0}, __th_36)
+			__th_38 := alCons([]any{alSym("udiv"), 9, 4, 8}, __th_37)
+			__th_39 := alCons([]any{alSym("msub"), 4, 9, 8, 4}, __th_38)
+			__th_40 := alCons([]any{alSym("udiv"), 9, 5, 8}, __th_39)
+			__th_41 := alCons([]any{alSym("msub"), 5, 9, 8, 5}, __th_40)
+			__th_42 := alCons([]any{alSym("cbnz"), 2, ".La_adl_out"}, __th_41)
+			__th_43 := alCons([]any{alSym("movz"), 9, 1, 1}, __th_42)
+			__th_44 := alCons([]any{alSym("madd"), 0, 5, 9, 4}, __th_43)
+			__th_45 := alCons([]any{alSym("str-x"), 31, 28, 224}, __th_44)
+			return alCons([]any{alSym("ret")}, __th_45)
+		}(),
+	)
+}
+
+// Dispatch hand-assembled AArch64 `a64-media-hw` checksum leaves by routine name.
+func xaA64MediaLeafIr(fname any, lbl any) any {
+	if alEqual(fname, "rt_media_hw_probe") {
+		return xaA64mdProbeIr(lbl)
+	} else if alEqual(fname, "rt_crc32_ieee_hw") {
+		return xaA64mdCrc32IeeeIr(lbl)
+	} else if alEqual(fname, "rt_adler32_hw") {
+		return xaA64mdAdler32Ir(lbl)
+	} else {
+		panic(alCat("xa-a64-media-leaf-ir: unknown a64-media-hw leaf ", fname))
+	}
 }
 
