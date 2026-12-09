@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 66 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 70 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -425,6 +425,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_gtyp_apcv_fast_bi(auto hn, auto argc, auto arg_vals, auto state);
 [[nodiscard]] AlVal xa_gtyp_apcv_bi_slow(auto hn, auto args_orig, auto arg_vals, auto env, auto state, auto dyn, auto argc);
 [[nodiscard]] AlVal xa_gtyp_never_nil_all_p(auto ms);
+[[nodiscard]] AlVal xa_gtyp_ja_wash_p(auto t1, auto t2, auto subst);
 [[nodiscard]] AlVal xa_gtyp_join_cond_arms(auto arms, auto tacc, auto exhaustive, auto env, auto kstk, auto state, auto dyn);
 [[nodiscard]] AlVal xa_gtyp_last_elt(auto xs);
 [[nodiscard]] AlVal xa_gtyp_push_clause_tails(auto cls, auto rem);
@@ -537,10 +538,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
     return al_cons(tret, dyn4);
   } else if (al_equal(tret, "__err__")) {
     return al_cons(tinit, dyn4);
-  } else if (al_is_null(tinit)) {
-    return al_cons(xa_gtyp_fold_unk_join(tret, al_head(dyn4)), dyn4);
-  } else if (al_is_null(tret)) {
-    return al_cons(xa_gtyp_fold_unk_join(tinit, al_head(dyn4)), dyn4);
+  } else if (al_is_null(tinit) || al_truthy(xa_gtyp_ea_p(tinit)) || al_truthy(xa_gtyp_ja_p(tinit))) {
+    return al_cons(xa_gtyp_fold_unk_join(tinit, tret, al_head(dyn4)), dyn4);
+  } else if (al_is_null(tret) || al_truthy(xa_gtyp_ea_p(tret)) || al_truthy(xa_gtyp_ja_p(tret))) {
+    return al_cons(xa_gtyp_fold_unk_join(tret, tinit, al_head(dyn4)), dyn4);
+  } else if (al_truthy(xa_gtyp_ja_wash_p(tinit, tret, al_head(dyn4)))) {
+    return xa_gtyp_join2_strict(tinit, tret, dyn4, al_at_c<10>(state));
   } else {
     const auto ur = xa_gtyp_unify_one(tinit, tret, dyn4);
     if (al_truthy(al_head(ur))) {
@@ -724,10 +727,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
       return al_cons(tret, dyn4);
     } else if (al_equal(tret, "__err__")) {
       return al_cons(tinit, dyn4);
-    } else if (al_is_null(tinit)) {
-      return al_cons(xa_gtyp_fold_unk_join(tret, al_head(dyn4)), dyn4);
-    } else if (al_is_null(tret)) {
-      return al_cons(xa_gtyp_fold_unk_join(tinit, al_head(dyn4)), dyn4);
+    } else if (al_is_null(tinit) || al_truthy(xa_gtyp_ea_p(tinit)) || al_truthy(xa_gtyp_ja_p(tinit))) {
+      return al_cons(xa_gtyp_fold_unk_join(tinit, tret, al_head(dyn4)), dyn4);
+    } else if (al_is_null(tret) || al_truthy(xa_gtyp_ea_p(tret)) || al_truthy(xa_gtyp_ja_p(tret))) {
+      return al_cons(xa_gtyp_fold_unk_join(tret, tinit, al_head(dyn4)), dyn4);
+    } else if (al_truthy(xa_gtyp_ja_wash_p(tinit, tret, al_head(dyn4)))) {
+      return xa_gtyp_join2_strict(tinit, tret, dyn4, al_at_c<10>(state));
     } else {
       const auto ur = xa_gtyp_unify_one(tinit, tret, dyn4);
       if (al_truthy(al_head(ur))) {
@@ -1152,7 +1157,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   const auto ptypes = xa_gtyp_raw_list(rawps, ptmap, st0, nullptr);
   const auto env0 = xa_gtyp_env_bind_params(al_nth(int64_t{2}, frec), ptypes, al_cons(nullptr, nullptr));
   const auto state = xa_gtyp_make_state(fn, funs, ft2, st0, al_get(msets, fn), grtbl, true, sktmap, wlim);
-  const auto d0 = xa_gtyp_init_dyn(st0, wlim, w);
+  const auto d0 = xa_gtyp_with_fn(fn, xa_gtyp_init_dyn(st0, wlim, w));
   const auto er = xa_gtyp_eval(
     xa_typ_last_expr(body),
     env0,
@@ -2561,6 +2566,171 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
+/// Pushes the paired structural children of `a` and `b` so `xa-gtyp-ja-wash-loop` detects any join-synthesized `"ja"`
+/// paired against a negative-obligation member at top level or inside a compound type (including het-vec vs tuple).
+// local
+[[nodiscard]] AlVal xa_gtyp_ja_wash_push(auto a, auto b, auto rem, auto subst) {
+  if (al_is_pair(a) && al_equal(al_head(a), "?") && al_is_pair(b) && al_equal(al_head(b), "?")) {
+    return al_cons(al_cons(al_nth(int64_t{1}, a), al_nth(int64_t{1}, b)), rem);
+  } else if (al_is_pair(a) && al_equal(al_head(a), "?")) {
+    return al_cons(al_cons(al_nth(int64_t{1}, a), b), rem);
+  } else if (al_is_pair(b) && al_equal(al_head(b), "?")) {
+    return al_cons(al_cons(a, al_nth(int64_t{1}, b)), rem);
+  } else if (al_is_pair(a) && al_equal(al_head(a), "u")) {
+    return al_cons(al_cons(al_nth(int64_t{1}, a), b), al_cons(al_cons(al_nth(int64_t{2}, a), b), rem));
+  } else if (al_is_pair(b) && al_equal(al_head(b), "u")) {
+    return al_cons(al_cons(a, al_nth(int64_t{1}, b)), al_cons(al_cons(a, al_nth(int64_t{2}, b)), rem));
+  } else if (al_is_null(al_is_pair(a)) || al_is_null(al_is_pair(b))) {
+    return rem;
+  } else if (al_truthy(xa_gtrec_term_p(a)) && al_truthy(xa_gtrec_term_p(b))) {
+    return xa_gtrec_claim_pairs(a, b, rem);
+  } else if (al_equal(al_head(a), "values") &&
+    al_equal(al_head(b), "values") &&
+    al_equal(xa_list_len(al_nth(int64_t{1}, a)), xa_list_len(al_nth(int64_t{1}, b)))) {
+    return xa_gtyp_push_pairs(al_nth(int64_t{1}, a), al_nth(int64_t{1}, b), rem);
+  } else if ((al_equal(al_head(a), "g") || al_equal(al_head(a), "m")) &&
+    (al_equal(al_head(b), "g") || al_equal(al_head(b), "m")) &&
+    al_equal(al_nth(int64_t{1}, a), al_nth(int64_t{1}, b)) &&
+    al_equal(xa_list_len(al_nth(int64_t{2}, a)), xa_list_len(al_nth(int64_t{2}, b)))) {
+    return xa_gtyp_push_pairs(al_nth(int64_t{2}, a), al_nth(int64_t{2}, b), rem);
+  } else if (al_equal(al_head(a), "g") &&
+    al_equal(al_head(b), "g") &&
+    al_equal(al_nth(int64_t{1}, a), "list") &&
+    al_equal(xa_list_len(al_nth(int64_t{2}, a)), int64_t{1}) &&
+    al_equal(al_nth(int64_t{1}, b), "pair") &&
+    al_equal(xa_list_len(al_nth(int64_t{2}, b)), int64_t{2})) {
+    const auto r1 = al_cons(al_cons(al_head(al_nth(int64_t{2}, a)), al_head(al_nth(int64_t{2}, b))), rem);
+    if (al_equal(xa_gtyp_deref(al_nth(int64_t{1}, al_nth(int64_t{2}, b)), subst), "nil")) {
+      return r1;
+    } else {
+      return al_cons(al_cons(a, al_nth(int64_t{1}, al_nth(int64_t{2}, b))), r1);
+    }
+  } else if (al_equal(al_head(a), "g") &&
+    al_equal(al_head(b), "g") &&
+    al_equal(al_nth(int64_t{1}, a), "pair") &&
+    al_equal(xa_list_len(al_nth(int64_t{2}, a)), int64_t{2}) &&
+    al_equal(al_nth(int64_t{1}, b), "list") &&
+    al_equal(xa_list_len(al_nth(int64_t{2}, b)), int64_t{1})) {
+    const auto r1 = al_cons(al_cons(al_head(al_nth(int64_t{2}, a)), al_head(al_nth(int64_t{2}, b))), rem);
+    if (al_equal(xa_gtyp_deref(al_nth(int64_t{1}, al_nth(int64_t{2}, a)), subst), "nil")) {
+      return r1;
+    } else {
+      return al_cons(al_cons(al_nth(int64_t{1}, al_nth(int64_t{2}, a)), b), r1);
+    }
+  } else if (al_equal(al_head(a), "fn") &&
+    al_equal(al_head(b), "fn") &&
+    al_equal(xa_list_len(al_nth(int64_t{1}, a)), xa_list_len(al_nth(int64_t{1}, b)))) {
+    return al_cons(al_cons(al_nth(int64_t{2}, a), al_nth(int64_t{2}, b)), rem);
+  } else if (al_truthy(xa_gtyp_het_vec_slots_p(a)) &&
+    al_truthy(xa_gtyp_het_vec_slots_p(b)) &&
+    al_equal(xa_list_len(al_nth(int64_t{2}, a)), xa_list_len(al_nth(int64_t{2}, b)))) {
+    return xa_gtyp_push_pairs(al_nth(int64_t{2}, a), al_nth(int64_t{2}, b), rem);
+  } else if (al_truthy(xa_gtyp_het_vec_slots_p(a)) &&
+    al_equal(al_head(b), "g") &&
+    al_equal(al_nth(int64_t{1}, b), "tuple") &&
+    al_equal(xa_list_len(al_nth(int64_t{2}, a)), xa_list_len(al_nth(int64_t{2}, b)))) {
+    return xa_gtyp_push_pairs(al_nth(int64_t{2}, a), al_nth(int64_t{2}, b), rem);
+  } else if (al_truthy(xa_gtyp_het_vec_slots_p(b)) &&
+    al_equal(al_head(a), "g") &&
+    al_equal(al_nth(int64_t{1}, a), "tuple") &&
+    al_equal(xa_list_len(al_nth(int64_t{2}, a)), xa_list_len(al_nth(int64_t{2}, b)))) {
+    return xa_gtyp_push_pairs(al_nth(int64_t{2}, a), al_nth(int64_t{2}, b), rem);
+  } else if (al_equal(al_head(a), "g") &&
+    al_equal(al_nth(int64_t{1}, a), "vec") &&
+    al_is_pair(xa_nth_safe(int64_t{3}, a)) &&
+    al_equal(al_head(b), "g") &&
+    al_equal(al_nth(int64_t{1}, b), "tuple") &&
+    al_equal(xa_list_len(al_nth(int64_t{3}, a)), xa_list_len(al_nth(int64_t{2}, b)))) {
+    return xa_gtyp_push_pairs(al_nth(int64_t{3}, a), al_nth(int64_t{2}, b), rem);
+  } else if (al_equal(al_head(b), "g") &&
+    al_equal(al_nth(int64_t{1}, b), "vec") &&
+    al_is_pair(xa_nth_safe(int64_t{3}, b)) &&
+    al_equal(al_head(a), "g") &&
+    al_equal(al_nth(int64_t{1}, a), "tuple") &&
+    al_equal(xa_list_len(al_nth(int64_t{3}, b)), xa_list_len(al_nth(int64_t{2}, a)))) {
+    return xa_gtyp_push_pairs(al_nth(int64_t{2}, a), al_nth(int64_t{3}, b), rem);
+  } else {
+    return rem;
+  }
+}
+
+/// Worklist worker of `xa-gtyp-ja-wash-p`: true when some paired slot puts a non-explicit `any` (`nil` or `("ja" ...)`)
+/// against a type owing a negative effect obligation, so unification must not silently wash that slot; fails closed on overflow.
+// local
+[[nodiscard]] AlVal xa_gtyp_ja_wash_loop(auto stk, auto subst, auto n) {
+  if (al_is_null(stk)) {
+    return nullptr;
+  } else {
+    const auto pr = al_head(stk);
+    const auto a = xa_gtyp_deref_raw(al_head(pr), subst);
+    const auto b = xa_gtyp_deref_raw(al_tail(pr), subst);
+    const auto rem = al_tail(stk);
+    if (n > (int64_t{4} * xa_gtyp_size_lim())) {
+      return true;
+    } else if (al_truthy(xa_gtyp_ea_p(a)) ||
+      al_truthy(xa_gtyp_ea_p(b)) ||
+      al_equal(a, "__err__") ||
+      al_equal(b, "__err__")) {
+      return xa_gtyp_ja_wash_loop(rem, subst, (n + int64_t{1}));
+    } else if ((al_is_pair(a) && al_equal(al_head(a), "eff")) ||
+      (al_is_pair(b) && al_equal(al_head(b), "eff"))) {
+      return xa_gtyp_ja_wash_loop(rem, subst, (n + int64_t{1}));
+    } else if ((al_is_null(a) || al_truthy(xa_gtyp_ja_p(a))) &&
+      al_truthy(xa_gtyp_eff_claim_neg_p(b, subst))) {
+      return true;
+    } else if ((al_is_null(b) || al_truthy(xa_gtyp_ja_p(b))) &&
+      al_truthy(xa_gtyp_eff_claim_neg_p(a, subst))) {
+      return true;
+    } else if (al_is_null(a) || al_is_null(b) || al_truthy(xa_gtyp_ja_p(a)) || al_truthy(xa_gtyp_ja_p(b))) {
+      return xa_gtyp_ja_wash_loop(rem, subst, (n + int64_t{1}));
+    } else {
+      return xa_gtyp_ja_wash_loop(xa_gtyp_ja_wash_push(a, b, rem, subst), subst, (n + int64_t{1}));
+    }
+  }
+}
+
+/// True when unifying `t1` and `t2` would silently wash a non-explicit `any` (`nil` or `("ja" ...)`) slot into a
+/// negative-obligation member at top level or inside a compound type.
+[[nodiscard]] AlVal xa_gtyp_ja_wash_p(auto t1, auto t2, auto subst) {
+  return al_and(
+    al_or(
+      al_is_pair(t1),
+      [&]() -> AlVal {
+        return al_or(
+          al_is_pair(t2),
+          [&]() -> AlVal {
+            return al_or(
+              al_and(al_is_str(t1), [&]() -> AlVal { return xa_typ_is_struct_p(t1); }),
+              [&]() -> AlVal {
+                return al_and(al_is_str(t2), [&]() -> AlVal { return xa_typ_is_struct_p(t2); });
+              }
+            );
+          }
+        );
+      }
+    ),
+    [&]() -> AlVal {
+      return xa_gtyp_ja_wash_loop(al_list(al_cons(t1, t2)), subst, int64_t{0});
+    }
+  );
+}
+
+/// Finalizes a non-exhaustive `cond`/`case` join `acc`: keeps `(? acc)` when `acc` owes a negative effect obligation so
+/// the implicit `nil` fallthrough never widens the obligation away, preserves explicit `("ea")` and join-synthesized
+/// provenance `("ja" ...)` for concrete or `"ja"` accumulators, and keeps inferred `nil` for `nil`/`"__err__"`.
+[[nodiscard]] AlVal xa_gtyp_join_nonexh(auto acc, auto subst) {
+  const auto d = xa_gtyp_deref_raw(acc, subst);
+  if (al_truthy(xa_gtyp_ea_p(d))) {
+    return al_list("ea");
+  } else if (al_is_null(d) || al_equal(d, "__err__")) {
+    return nullptr;
+  } else if (al_truthy(xa_gtyp_eff_claim_neg_p(d, subst))) {
+    return xa_gtyp_join_nil_with(d, true);
+  } else {
+    return xa_gtyp_mk_ja(al_list(d, "nil"));
+  }
+}
+
 /// Evaluates each reachable `cond` test before refining the environments for its body and fallthrough; `exh` records
 /// that a never-`nil` local test already closed the fallthrough, and `tacc` holds pre-joined test-only clause types.
 [[nodiscard]] AlVal xa_gtyp_eval_cond(auto cls, auto env, auto arms, auto tacc, auto kstk, auto state, auto dyn, auto exh) {
@@ -2580,12 +2750,20 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Joins the reachable `cond` bodies after the last reachable test, seeding the accumulator with pre-joined
-/// test-only clause types `tacc`; a non-exhaustive `cond` falls through to `nil` (widened to `any`).
+/// test-only clause types `tacc`; a non-exhaustive `cond` finalizes via `xa-gtyp-join-nonexh`.
 [[nodiscard]] AlVal xa_gtyp_join_cond_arms(auto arms, auto tacc, auto exhaustive, auto env, auto kstk, auto state, auto dyn) {
   const auto items = al_reverse(arms);
   if (al_is_null(items)) {
     return xa_gtyp_cont(
-      al_if((al_truthy(exhaustive) && (!(al_equal(tacc, "__err__")))), [&]() { return tacc; }, [&]() { return nullptr; }),
+      [&]() -> AlVal {
+        if (al_equal(tacc, "__err__")) {
+          return nullptr;
+        } else if (al_truthy(exhaustive)) {
+          return tacc;
+        } else {
+          return xa_gtyp_join_nonexh(tacc, al_head(dyn));
+        }
+      }(),
       env,
       kstk,
       state,
