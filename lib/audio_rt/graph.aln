@@ -1,22 +1,24 @@
-;;; audio_rt.graph -- typed immutable DSP graph and Wave 1 core node specifications
+;;; audio_rt.graph -- typed immutable DSP graph and Wave 1/Wave 2 node specifications
 ;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 4.1 and 9). Pure.
-;;; Covers all nine Wave 1 core nodes: gain, mix, constant-power pan, DC blocker, one-pole smoother, TDF-II
-;;; biquad cascade, closed-form topology-preserving state-variable filter (scalar or f32x4 lane-packed),
-;;; integer delay line, and linear-interpolated fractional delay line. Validates parameter/bank references,
-;;; port arities, unique C-identifier node names, and topological acyclicity (zero-delay cycles rejected;
-;;; feedback delay lines express their 1+ sample recurrence explicitly inside NDelayInt/NDelayFrac).
+;;; Covers all nine Wave 1 core nodes (gain, mix, pan, DC blocker, smoother, TDF-II biquad, TPT SVF, integer
+;;; and fractional delay lines) plus all nine Wave 2 synthesis and dynamics nodes (PolyBLEP saw/square +
+;;; triangle, Taylor polynomial sine, xorshift32 noise, ADSR, soft/hard waveshaper, V-voice f32x4 polyphonic
+;;; voice bank with independent per-voice pitch/gate parameters, lookahead dB compressor, lookahead brickwall
+;;; limiter, and binary64 RMS/peak meter). Validates parameter/bank references, port arities, unique C-identifier
+;;; node names, topological acyclicity, and equal path latencies across every multi-input node and kernel outputs.
 (module audio_rt.graph
   (export
     GPort GIn GNodePort
     SvfMode SvfLP SvfBP SvfHP
     NodeKind NGain NMix NPan NDcBlock NSmooth NBiquad NSvf NDelayInt NDelayFrac
+    NPolyBlep NPolySine NXorshift NAdsr NWaveshaper NVoiceBank NComp NLimiter NMeter
     node-kind-ins node-kind-outs
     GParam make-gparam gparam-id gparam-name gparam-lo gparam-hi gparam-def gparam-stab-limit
     GBank make-gbank gbank-id gbank-name gbank-sections gbank-partial-p gbank-mag-bound gbank-margin gbank-defaults
     GNode make-gnode gnode-id gnode-name gnode-kind gnode-inputs
     Graph make-graph graph-name graph-max-frames graph-chans-in graph-chans-out graph-rates graph-ring-log2
     graph-budget-e graph-group-g graph-fused graph-ceiling graph-params graph-banks graph-nodes graph-outputs
-    topo-order graph-violations)
+    topo-order graph-violations graph-output-latency)
 
   (import audio_rt.f32_exact :as fe)
 
@@ -46,19 +48,38 @@
     (NBiquad (chans i64) (sections i64) (bank-id i64))
     (NSvf (n-filters i64) (g-param i64) (k-param i64) (mode SvfMode) (scales (list f64)))
     (NDelayInt (chans i64) (cap i64) (delay-param i64) (fb-param i64))
-    (NDelayFrac (chans i64) (cap i64) (delay-param i64) (fb-param i64)))
+    (NDelayFrac (chans i64) (cap i64) (delay-param i64) (fb-param i64))
+    ;; Wave 2 synthesis nodes (section 9).
+    (NPolyBlep (wave i64) (dt-param i64))
+    (NPolySine (dt-param i64))
+    (NXorshift (seed i64))
+    (NAdsr (gate-param i64) (atk-param i64) (dec-param i64) (sus-param i64) (rel-param i64))
+    (NWaveshaper (chans i64) (drive-param i64) (mode i64))
+    (NVoiceBank (voices i64) (dt-base i64) (gate-base i64) (g-param i64) (k-param i64)
+                (atk-param i64) (dec-param i64) (sus-param i64) (rel-param i64) (init-phases (list f64)))
+    ;; Wave 2 dynamics and metering nodes (section 9).
+    (NComp (chans i64) (la-cap i64) (la-frames i64) (thr-param i64) (rat-param i64)
+           (atk-param i64) (rel-param i64) (makeup-param i64))
+    (NLimiter (chans i64) (la-cap i64) (la-frames i64) (ceil-param i64) (rel-param i64))
+    (NMeter (chans i64) (decay-param i64)))
 
   ;; Number of audio input ports of a node kind.
   (def node-kind-ins ((nk NodeKind)) -> i64
     (match nk
       ((NGain c _) c) ((NMix nb c) (fx* nb c)) ((NPan _) 1) ((NDcBlock c _) c) ((NSmooth _ _) 0)
-      ((NBiquad c _ _) c) ((NSvf _ _ _ _ _) 1) ((NDelayInt c _ _ _) c) ((NDelayFrac c _ _ _) c)))
+      ((NBiquad c _ _) c) ((NSvf _ _ _ _ _) 1) ((NDelayInt c _ _ _) c) ((NDelayFrac c _ _ _) c)
+      ((NPolyBlep _ _) 0) ((NPolySine _) 0) ((NXorshift _) 0) ((NAdsr _ _ _ _ _) 0)
+      ((NWaveshaper c _ _) c) ((NVoiceBank _ _ _ _ _ _ _ _ _ _) 0)
+      ((NComp c _ _ _ _ _ _ _) c) ((NLimiter c _ _ _ _) c) ((NMeter c _) c)))
 
   ;; Number of audio output ports of a node kind.
   (def node-kind-outs ((nk NodeKind)) -> i64
     (match nk
       ((NGain c _) c) ((NMix _ c) c) ((NPan _) 2) ((NDcBlock c _) c) ((NSmooth _ _) 1)
-      ((NBiquad c _ _) c) ((NSvf _ _ _ _ _) 1) ((NDelayInt c _ _ _) c) ((NDelayFrac c _ _ _) c)))
+      ((NBiquad c _ _) c) ((NSvf _ _ _ _ _) 1) ((NDelayInt c _ _ _) c) ((NDelayFrac c _ _ _) c)
+      ((NPolyBlep _ _) 1) ((NPolySine _) 1) ((NXorshift _) 1) ((NAdsr _ _ _ _ _) 1)
+      ((NWaveshaper c _ _) c) ((NVoiceBank _ _ _ _ _ _ _ _ _ _) 2)
+      ((NComp c _ _ _ _ _ _ _) c) ((NLimiter c _ _ _ _) c) ((NMeter _ _) 2)))
 
   ;; Scalar parameter declaration of a graph (stored as f32).
   (struct GParam (id i64) (name str) (lo f64) (hi f64) (def f64) (stab-limit f64))
@@ -110,6 +131,12 @@
     (if (null xs) t
       (let ((r (fe/f32-round (car xs))))
         (and (finite-p r) (f64< 0.0 r) (scales-ok-p (cdr xs))))))
+
+  ;; True when every value in `xs` is finite in binary32 and lies in `[0, 1)`.
+  (def- phases-ok-p ((xs (list f64))) -> bool
+    (if (null xs) t
+      (let ((r (fe/f32-round (car xs))))
+        (and (finite-p r) (f64<= 0.0 r) (f64< r 1.0) (phases-ok-p (cdr xs))))))
 
   ;; Lookup a GNode by id, or nil.
   (def- find-node ((ns (list GNode)) (id i64)) -> (? GNode)
@@ -191,7 +218,51 @@
              ((not (param-ok-p g dp)) "NDelayFrac invalid delay param")
              ((not (stable-unit-param-p g fp))
               "NDelayFrac feedback param must declare 0 < stab_limit <= 1 and round strictly inside (-1, 1)")
-             (t "")))))
+             (t "")))
+      ((NPolyBlep w dp)
+       (cond ((or (fx< w 0) (fx> w 2)) "NPolyBlep wave must be 0 (saw), 1 (square), or 2 (triangle)")
+             ((not (param-ok-p g dp)) "NPolyBlep invalid dt param") (t "")))
+      ((NPolySine dp) (if (param-ok-p g dp) "" "NPolySine invalid dt param"))
+      ((NXorshift sd)
+       (if (and (fx>= sd -2147483648) (fx<= sd 4294967295) (not (fx= (fxand sd 4294967295) 0)))
+         "" "NXorshift seed must be a non-zero 32-bit integer (in [-2^31, 2^32-1] with low 32 bits != 0)"))
+      ((NAdsr gp ap dp sp rp)
+       (if (and (param-ok-p g gp) (param-ok-p g ap) (param-ok-p g dp) (param-ok-p g sp) (param-ok-p g rp))
+         "" "NAdsr invalid parameter id"))
+      ((NWaveshaper c dp md)
+       (cond ((or (fx<= c 0) (fx> c 16)) "NWaveshaper chans must be 1..16")
+             ((or (fx< md 0) (fx> md 1)) "NWaveshaper mode must be 0 (soft) or 1 (hard)")
+             ((not (param-ok-p g dp)) "NWaveshaper invalid drive param") (t "")))
+      ((NVoiceBank vs dtb gtb gp kp ap dp sp rp iphs)
+       (let ((np (len (graph-params g))))
+         (cond ((or (fx< vs 4) (fx> vs 256) (not (fx= (fxmod vs 4) 0)))
+                "NVoiceBank voices must be a multiple of 4 in 4..256")
+               ((or (fx< dtb 0) (not (fx= (fxmod dtb 4) 0)) (fx> (fx+ dtb vs) np))
+                "NVoiceBank dt_base must be 4-aligned with dt_base + voices <= param_count")
+               ((or (fx< gtb 0) (not (fx= (fxmod gtb 4) 0)) (fx> (fx+ gtb vs) np))
+                "NVoiceBank gate_base must be 4-aligned with gate_base + voices <= param_count")
+               ((not (and (param-ok-p g gp) (param-ok-p g kp) (param-ok-p g ap)
+                          (param-ok-p g dp) (param-ok-p g sp) (param-ok-p g rp)))
+                "NVoiceBank invalid shared filter/envelope parameter id")
+               ((not (and (fx= (len iphs) vs) (phases-ok-p iphs)))
+                "NVoiceBank init_phases must have voices finite entries in [0, 1)")
+               (t ""))))
+      ((NComp c cap la tp rp ap relp mp)
+       (cond ((or (fx<= c 0) (fx> c 8)) "NComp chans must be 1..8")
+             ((or (not (pow2-p cap)) (fx< cap 4) (fx> cap 4096)) "NComp la_cap must be power of two in 4..4096")
+             ((or (fx< la 1) (fx>= la cap)) "NComp la_frames must be in 1 .. la_cap - 1")
+             ((not (and (param-ok-p g tp) (param-ok-p g rp) (param-ok-p g ap) (param-ok-p g relp) (param-ok-p g mp)))
+              "NComp invalid parameter id")
+             (t "")))
+      ((NLimiter c cap la cp relp)
+       (cond ((or (fx<= c 0) (fx> c 8)) "NLimiter chans must be 1..8")
+             ((or (not (pow2-p cap)) (fx< cap 4) (fx> cap 4096)) "NLimiter la_cap must be power of two in 4..4096")
+             ((or (fx< la 1) (fx>= la cap)) "NLimiter la_frames must be in 1 .. la_cap - 1")
+             ((not (and (param-ok-p g cp) (param-ok-p g relp))) "NLimiter invalid parameter id")
+             (t "")))
+      ((NMeter c dp)
+       (cond ((or (fx<= c 0) (fx> c 16)) "NMeter chans must be 1..16")
+             ((not (param-ok-p g dp)) "NMeter invalid decay param") (t "")))))
 
   ;; True when every value in `vs` is finite in binary32 with `|v| <= mb`.
   (def- bank-bounded-f32-p ((vs (list f64)) (mb f64)) -> bool
@@ -335,8 +406,57 @@
                 (if (fx>= (graph-ceiling g) 0) nil
                   (list "graph ceiling must be non-negative")))))))))
 
-  ;; All validation violations of a Graph (empty when valid and acyclic; Wave 1 lowers DAGs with internal delay
-  ;; feedback via NDelayInt/NDelayFrac; arbitrary graph-level delayed feedback cycles are deferred).
+  ;; Own lookahead latency of a node kind (`la-frames` for lookahead dynamics nodes, else 0).
+  (def- node-own-lat ((nk NodeKind)) -> i64
+    (match nk ((NComp _ _ la _ _ _ _ _) la) ((NLimiter _ _ la _ _) la) (_ 0)))
+
+  ;; Path latency of port `p` given node latency map `lm`.
+  (def- port-lat ((lm (map i64 i64)) (p GPort)) -> i64
+    (match p ((GIn _) 0) ((GNodePort nid _) (or (map-get lm nid) 0))))
+
+  ;; Maximum path latency across ports `ps`.
+  (def- max-port-lat ((lm (map i64 i64)) (ps (list GPort)) (acc i64)) -> i64
+    (if (null ps) acc
+      (let ((l (port-lat lm (car ps)))) (max-port-lat lm (cdr ps) (if (fx> l acc) l acc)))))
+
+  ;; True when every port in `ps` has latency `want`.
+  (def- ports-same-lat ((lm (map i64 i64)) (ps (list GPort)) (want i64)) -> bool
+    (or (null ps) (and (fx= (port-lat lm (car ps)) want) (ports-same-lat lm (cdr ps) want))))
+
+  ;; Compute per-node path latencies in topological order `order` and reject any multi-input node whose
+  ;; input ports have unequal path latencies (covering `NMix`, multi-channel processors, and linked detectors).
+  (def- check-node-lats ((ns (list GNode)) (order (list i64)) (lm (map i64 i64)) (errs (list str)))
+      -> (pair (map i64 i64) (list str))
+    (if (null order)
+      (cons lm (reverse errs))
+      (let* ((nid (car order))
+             (nd (nth nid ns))
+             (nk (gnode-kind nd))
+             (ins (gnode-inputs nd))
+             (in-max (max-port-lat lm ins 0))
+             (nl (fx+ in-max (node-own-lat nk)))
+             (in-err
+               (if (or (null ins) (ports-same-lat lm ins (port-lat lm (car ins)))) nil
+                 (list (cat "node '" (gnode-name nd) "': multi-input node has unequal input path latencies")))))
+        (check-node-lats ns (cdr order) (map-put lm nid nl) (append in-err errs)))))
+
+  ;; Connected output path latency of a validated acyclic Graph (single source of truth shared with `lower`).
+  (def graph-output-latency ((g Graph)) -> i64
+    (let* ((ord (topo-order g))
+           (lm (car (check-node-lats (graph-nodes g) ord (map) nil))))
+      (max-port-lat lm (graph-outputs g) 0)))
+
+  ;; Validate DAG path-latency alignment across every multi-input node and `graph-outputs`.
+  (def- latency-violations ((g Graph) (order (list i64))) -> (list str)
+    (let* ((pr (check-node-lats (graph-nodes g) order (map) nil))
+           (lm (car pr))
+           (errs (cdr pr))
+           (outs (graph-outputs g))
+           (o-err (if (or (null outs) (ports-same-lat lm outs (port-lat lm (car outs)))) nil
+                    (list "graph outputs have unequal path latencies"))))
+      (append errs o-err)))
+
+  ;; All validation violations of a Graph (empty when valid, acyclic, and latency-aligned).
   (def graph-violations ((g Graph)) -> (list str)
     (let* ((hvs (gheader-violations g))
            (pvs (gparam-violations (graph-params g) 0 nil))
@@ -347,7 +467,9 @@
                       ((not (all-ports-ok g (graph-outputs g)))
                        (list "graph outputs contain an invalid port"))
                       (t nil)))
-           (cyc (if (and (null nvs) (not (fx= (len (topo-order g)) (len (graph-nodes g)))))
-                  (list "graph contains a cycle (Wave 1 requires an acyclic graph; use NDelayInt/NDelayFrac internal feedback)")
-                  nil)))
-      (append hvs (append pvs (append bvs (append nvs (append ovs cyc))))))))
+           (ord (if (null nvs) (topo-order g) nil))
+           (cyc (if (and (null nvs) (not (fx= (len ord) (len (graph-nodes g)))))
+                  (list "graph contains a cycle (require an acyclic graph; use NDelayInt/NDelayFrac internal feedback)")
+                  nil))
+           (lvs (if (and (null nvs) (null ovs) (null cyc)) (latency-violations g ord) nil)))
+      (append hvs (append pvs (append bvs (append nvs (append ovs (append cyc lvs)))))))))
