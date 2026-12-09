@@ -1423,4 +1423,560 @@ theorem ipc_retire32_short_fails (ring : Slice) (src_dom_id src_dom_gen : W)
   unfold ipc_retire32
   simp [hshort]
 
+/-! ## Section 7: Capstone V2.1 Bridge Proofs (`C8..C10` & `OBJ_KEYSTORE = 14`) -/
+
+/-- `OBJ_KEYSTORE = 14` in `kcapstone.h`, disjoint from `0..13` and `OBJ_DOM(d) = 16 + d`. -/
+def objKeystore : Nat := 14
+
+/-- **C5.V21 (`OBJ_KEYSTORE = 14` ObjectTable Disjointness)**:
+`OBJ_KEYSTORE = 14` is disjoint from all V1 non-domain object IDs `0..13` and from `OBJ_DOM(d) = 16 + d` for all `d`. -/
+theorem capstone_c5_keystore_obj_disjoint :
+    objKeystore = 14 ∧
+    (∀ oid ∈ capstoneFixedObjIds, oid ≠ objKeystore) ∧
+    (∀ d : Nat, objKeystore ≠ objDom d) := by
+  refine ⟨rfl, ?_, ?_⟩
+  · intro oid hmem
+    simp only [capstoneFixedObjIds, objConsole, objSpawn, objBlk, objNet, objIrqBlk, objIrqNet,
+      objDma, objShared, objNetbroker, objConsent, objGpu, objInp, objFloor, objKeystore,
+      List.mem_cons, List.not_mem_nil, or_false] at hmem ⊢
+    rcases hmem with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> omega
+  · intro d; unfold objKeystore objDom; omega
+
+/-- **C8.1 (`TPM2_Unseal` Requires Open PCR 12, Valid Policy Session & `TPM2_UNSEAL` Command)**:
+over extracted `cap_aosk_fresh_admit`, `mode = 0` admission (`= some 1`) requires
+`hw_frozen = 0`, `pcr12_closed = 0`, `policy_session_valid = 1`, and `cmd_code = 350` (`TPM2_UNSEAL`). -/
+theorem capstone_c8_unseal_requires_pcr12_open_and_policy (args : Slice)
+    (hmode : args.load (0 : W) 0 8 = some (0 : W))
+    (h : cap_aosk_fresh_admit args = some (1 : W)) :
+    (80 : Int) ≤ args.len.toInt ∧
+    ∃ pcr12_closed policy_valid cmd_code hw_frozen : W,
+      args.load (8 : W) 0 8 = some pcr12_closed ∧
+      args.load (16 : W) 0 8 = some policy_valid ∧
+      args.load (24 : W) 0 8 = some cmd_code ∧
+      args.load (72 : W) 0 8 = some hw_frozen ∧
+      hw_frozen = (0 : W) ∧ pcr12_closed = (0 : W) ∧
+      policy_valid = (1 : W) ∧ cmd_code = (350 : W) := by
+  unfold cap_aosk_fresh_admit at h
+  split at h
+  · cases h
+  · rename_i hlen
+    have hlen_ge : (80 : Int) ≤ args.len.toInt := (slt_eq_false_iff _ _).mp ((not_eq_true_iff _).mp hlen)
+    rw [hmode, Option.bind_some] at h
+    repeat (rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩)
+    simp only [beq_self_eq_true, ↓reduceIte] at h
+    split at h
+    · rename_i hcond
+      simp only [Bool.and_eq_true, beq_iff_eq] at hcond
+      rcases hcond with ⟨hhw, hpcr, hpol, hcmd⟩
+      exact ⟨hlen_ge, _, _, _, _, by assumption, by assumption, by assumption, by assumption,
+        hhw, hpcr, hpol, hcmd⟩
+    · cases h
+
+/-- **C8.2 (Region-3 Mount Requires Exact `(gen, root)` Match & Verified Live Blocks)**:
+over extracted `cap_aosk_fresh_admit`, `mode = 1` admission (`= some 1`) requires
+`hw_frozen = 0`, `disk_gen = anchor_gen`, `root_match = 1`, and `blocks_all_valid = 1`. -/
+theorem capstone_c8_mount_requires_exact_gen_root (args : Slice)
+    (hmode : args.load (0 : W) 0 8 = some (1 : W))
+    (h : cap_aosk_fresh_admit args = some (1 : W)) :
+    (80 : Int) ≤ args.len.toInt ∧
+    ∃ disk_gen anchor_gen root_match blocks_valid hw_frozen : W,
+      args.load (32 : W) 0 8 = some disk_gen ∧
+      args.load (40 : W) 0 8 = some anchor_gen ∧
+      args.load (48 : W) 0 8 = some root_match ∧
+      args.load (56 : W) 0 8 = some blocks_valid ∧
+      args.load (72 : W) 0 8 = some hw_frozen ∧
+      hw_frozen = (0 : W) ∧ disk_gen = anchor_gen ∧
+      root_match = (1 : W) ∧ blocks_valid = (1 : W) := by
+  unfold cap_aosk_fresh_admit at h
+  split at h
+  · cases h
+  · rename_i hlen
+    have hlen_ge : (80 : Int) ≤ args.len.toInt := (slt_eq_false_iff _ _).mp ((not_eq_true_iff _).mp hlen)
+    rw [hmode, Option.bind_some] at h
+    repeat (rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩)
+    have h10 : ((1 : W) == (0 : W)) = false := by decide
+    simp only [h10, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true] at h
+    split at h
+    · rename_i hcond
+      simp only [Bool.and_eq_true, beq_iff_eq] at hcond
+      rcases hcond with ⟨hhw, hgen, hroot, hblk⟩
+      exact ⟨hlen_ge, _, _, _, _, _, by assumption, by assumption, by assumption, by assumption,
+        by assumption, hhw, hgen, hroot, hblk⟩
+    · cases h
+
+/-- **C8.3 (`BOOT-ERR-INDET` Latches Sticky `hw_frozen = true`)**:
+over extracted `cap_aosk_fresh_admit`, `mode = 2` with `outcome_code = 2` (`BOOT-ERR-INDET`)
+or `hw_frozen ≠ 0` always returns `some 1` (`hw_frozen_next = true`). -/
+theorem capstone_c8_indet_latches_frozen (args : Slice)
+    (hlen : BitVec.slt args.len (80 : W) = false)
+    (p1 p2 p3 p4 p5 p6 p7 oc hw : W)
+    (h0 : args.load (0 : W) 0 8 = some (2 : W))
+    (h1 : args.load (8 : W) 0 8 = some p1)
+    (h2 : args.load (16 : W) 0 8 = some p2)
+    (h3 : args.load (24 : W) 0 8 = some p3)
+    (h4 : args.load (32 : W) 0 8 = some p4)
+    (h5 : args.load (40 : W) 0 8 = some p5)
+    (h6 : args.load (48 : W) 0 8 = some p6)
+    (h7 : args.load (56 : W) 0 8 = some p7)
+    (h8 : args.load (64 : W) 0 8 = some oc)
+    (h9 : args.load (72 : W) 0 8 = some hw)
+    (hindet : hw ≠ (0 : W) ∨ oc = (2 : W)) :
+    cap_aosk_fresh_admit args = some (1 : W) := by
+  unfold cap_aosk_fresh_admit
+  simp only [hlen, Bool.false_eq_true, ↓reduceIte, h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, Option.bind_some]
+  have h20 : ((2 : W) == (0 : W)) = false := by decide
+  have h21 : ((2 : W) == (1 : W)) = false := by decide
+  simp only [h20, h21, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true]
+  rcases hindet with hne | rfl
+  · have hb : (hw != (0 : W)) = true := bne_iff_ne.mpr hne
+    rw [hb]; rfl
+  · simp
+
+/-- **C9 (`KeystoreCap` Root-21 Admission Refinement)**:
+over extracted `cap_ks_op_admit`, admission (`= some 1`) implies `args.len >= 184`, `hw_frozen = 0`,
+`ks_dead = 0`, `cap_live = 1`, `anc_alive = 1`, exact owner `(dom, gen)` and `slot_epoch` binding,
+`1 <= op <= 13`, `cap_op_mask` bit `op` set, caller domain role split (`op <= 4 -> dom = 2`,
+`4 < op -> dom = 3 ∧ store_match = 1`), and `op = 2 -> target_svn = admitted_svn`. -/
+theorem capstone_c9_ks_op_admit_sound (args : Slice)
+    (h : cap_ks_op_admit args = some (1 : W)) :
+    (184 : Int) ≤ args.len.toInt ∧
+    ∃ op caller_dom caller_gen cap_live anc_alive cap_owner_dom cap_owner_gen
+      cap_slot_ep req_slot_ep cap_op_mask store_match target_svn admitted_svn hw_frozen ks_dead : W,
+      args.load (0 : W) 0 8 = some op ∧
+      args.load (8 : W) 0 8 = some caller_dom ∧
+      args.load (16 : W) 0 8 = some caller_gen ∧
+      args.load (24 : W) 0 8 = some cap_live ∧
+      args.load (32 : W) 0 8 = some anc_alive ∧
+      args.load (40 : W) 0 8 = some cap_owner_dom ∧
+      args.load (48 : W) 0 8 = some cap_owner_gen ∧
+      args.load (56 : W) 0 8 = some cap_slot_ep ∧
+      args.load (64 : W) 0 8 = some req_slot_ep ∧
+      args.load (72 : W) 0 8 = some cap_op_mask ∧
+      args.load (104 : W) 0 8 = some store_match ∧
+      args.load (112 : W) 0 8 = some target_svn ∧
+      args.load (120 : W) 0 8 = some admitted_svn ∧
+      args.load (160 : W) 0 8 = some hw_frozen ∧
+      args.load (168 : W) 0 8 = some ks_dead ∧
+      hw_frozen = (0 : W) ∧ ks_dead = (0 : W) ∧ cap_live = (1 : W) ∧ anc_alive = (1 : W) ∧
+      cap_owner_dom = caller_dom ∧ cap_owner_gen = caller_gen ∧ cap_slot_ep = req_slot_ep ∧
+      (1 : Int) ≤ op.toInt ∧ op.toInt ≤ 13 ∧
+      (cap_op_mask &&& ((1 : W) <<< (op.toNat % 64))) ≠ (0 : W) ∧
+      (op.toInt ≤ 4 → caller_dom = (2 : W)) ∧
+      (4 < op.toInt → caller_dom = (3 : W) ∧ store_match = (1 : W)) ∧
+      (op = (2 : W) → target_svn = admitted_svn) := by
+  unfold cap_ks_op_admit at h
+  cases hlen : BitVec.slt args.len (184 : W)
+  · rw [hlen] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+    have hlen_ge : (184 : Int) ≤ args.len.toInt := (slt_eq_false_iff _ _).mp hlen
+    rw [option_bind_eq_some] at h; rcases h with ⟨op, hop, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨cdom, hcdom, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨cgen, hcgen, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨clive, hclive, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨anc, hanc, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨odom, hodom, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨ogen, hogen, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨cep, hcep, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨rep, hrep, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨cmask, hcmask, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨sm, hsm, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨tsvn, htsvn, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨asvn, hasvn, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨hwf, hhwf, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨ksd, hksd, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+    cases h1 : (hwf != (0 : W) || (ksd != (0 : W) || (clive != (1 : W) || anc != (1 : W))))
+    · rw [h1] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff] at h1
+      rcases h1 with ⟨hhw, hdead, hlive, hanc_ok⟩
+      cases h2 : (odom != cdom || (ogen != cgen || cep != rep))
+      · rw [h2] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+        simp only [Bool.or_eq_false_iff, bne_eq_false_iff] at h2
+        rcases h2 with ⟨hdom, hgen, hep⟩
+        cases h3 : (BitVec.slt op (1 : W) || BitVec.slt (13 : W) op)
+        · rw [h3] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+          simp only [Bool.or_eq_false_iff, slt_eq_false_iff] at h3
+          rcases h3 with ⟨hop1, hop13⟩
+          cases h4 : ((cmask &&& ((1 : W) <<< (op.toNat % 64))) == (0 : W))
+          · rw [h4] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+            have hmask : (cmask &&& ((1 : W) <<< (op.toNat % 64))) ≠ (0 : W) := (beq_eq_false_iff _ _).mp h4
+            cases h5 : BitVec.sle op (4 : W)
+            · rw [h5] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+              have hop_gt4 : (4 : Int) < op.toInt := by
+                have := (sle_eq_false_iff op (4 : W)).mp h5
+                exact this
+              cases h6 : (cdom != (3 : W) || sm != (1 : W))
+              · simp only [Bool.or_eq_false_iff, bne_eq_false_iff] at h6
+                rcases h6 with ⟨hcd3, hsm1⟩
+                refine ⟨hlen_ge, op, cdom, cgen, clive, anc, odom, ogen, cep, rep, cmask, sm, tsvn, asvn, hwf, ksd,
+                  hop, hcdom, hcgen, hclive, hanc, hodom, hogen, hcep, hrep, hcmask, hsm, htsvn, hasvn, hhwf, hksd,
+                  hhw, hdead, hlive, hanc_ok, hdom, hgen, hep, hop1, hop13, hmask, ?_, ?_, ?_⟩
+                · intro hle4; omega
+                · intro _; exact ⟨hcd3, hsm1⟩
+                · intro hop2; subst hop2; exact absurd hop_gt4 (by decide)
+              · rw [h6] at h; simp only [↓reduceIte] at h; cases h
+            · rw [h5] at h; simp only [↓reduceIte] at h
+              have hop_le4 : op.toInt ≤ (4 : Int) := by
+                have h4val : (4 : W).toInt = 4 := rfl
+                rw [← h4val]
+                exact (BitVec.sle_iff_toInt_le (x := op) (y := (4 : W))).mp h5
+              cases h6 : (cdom != (2 : W))
+              · rw [h6] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+                have hcd2 : cdom = (2 : W) := (bne_eq_false_iff _ _).mp h6
+                have hsvn : op = (2 : W) → tsvn = asvn := by
+                  intro hop2
+                  subst hop2
+                  simp only [beq_self_eq_true, ↓reduceIte] at h
+                  cases h7 : (tsvn != asvn || (BitVec.slt asvn _ || BitVec.slt (16 : W) (asvn - _)))
+                  · simp only [Bool.or_eq_false_iff, bne_eq_false_iff] at h7
+                    exact h7.1
+                  · rw [h7] at h; simp only [↓reduceIte] at h; cases h
+                refine ⟨hlen_ge, op, cdom, cgen, clive, anc, odom, ogen, cep, rep, cmask, sm, tsvn, asvn, hwf, ksd,
+                  hop, hcdom, hcgen, hclive, hanc, hodom, hogen, hcep, hrep, hcmask, hsm, htsvn, hasvn, hhwf, hksd,
+                  hhw, hdead, hlive, hanc_ok, hdom, hgen, hep, hop1, hop13, hmask, ?_, ?_, hsvn⟩
+                · intro _; exact hcd2
+                · intro hgt4; omega
+              · rw [h6] at h; simp only [↓reduceIte] at h; cases h
+          · rw [h4] at h; simp only [↓reduceIte] at h; cases h
+        · rw [h3] at h; simp only [↓reduceIte] at h; cases h
+      · rw [h2] at h; simp only [↓reduceIte] at h; cases h
+    · rw [h1] at h; simp only [↓reduceIte] at h; cases h
+  · rw [hlen] at h; simp only [↓reduceIte] at h; cases h
+
+/-- Helper for C10a: if `cap_hybrid_sig_count.loop_10` terminates with `Flow.next (i', prev', nv')`
+starting from `0 <= i <= n <= 16`, then EVERY processed entry `j in [i, n)` has strictly increasing
+`key_id` (`prev < kid_j` and `∀ j < k < n, kid_j < kid_k`, forbidding duplicate `key_id`s), and the
+increment `nv' - nv` is bounded by `n - i`. -/
+private theorem hybrid_sig_loop_sorted :
+    ∀ (fuel : Nat) (args : Slice) (fok n thr i prev nv i' prev' nv' : W),
+      (0 : Int) ≤ i.toInt → i.toInt ≤ n.toInt → n.toInt ≤ 16 → (0 : Int) ≤ nv.toInt → nv.toInt ≤ i.toInt →
+      cap_hybrid_sig_count.loop_10 fuel args fok n thr i prev nv = some (Flow.next (i', prev', nv')) →
+      (∀ (j : Nat), i.toNat ≤ j → j < n.toNat →
+        ∃ kid : W, args.load ((24 : W) + (BitVec.ofNat 64 j * (40 : W))) 0 8 = some kid ∧
+          prev.toInt < kid.toInt ∧
+          (∀ (k : Nat), j < k → k < n.toNat →
+            ∃ kid2 : W, args.load ((24 : W) + (BitVec.ofNat 64 k * (40 : W))) 0 8 = some kid2 ∧
+              kid.toInt < kid2.toInt)) ∧
+      nv'.toInt - nv.toInt ≤ n.toInt - i.toInt := by
+  intro fuel
+  induction fuel with
+  | zero => intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h; cases h
+  | succ f ih =>
+    intro args fok n thr i prev nv i' prev' nv' hi0 hin hn16 hnv0 hnvi h
+    have hi_nat : (i.toNat : Int) = i.toInt := by
+      have hc := BitVec.toInt_eq_toNat_cond i; split at hc <;> omega
+    have hn_nat : (n.toNat : Int) = n.toInt := by
+      have hc := BitVec.toInt_eq_toNat_cond n; split at hc <;> omega
+    have hnv_nat : (nv.toNat : Int) = nv.toInt := by
+      have hc := BitVec.toInt_eq_toNat_cond nv; split at hc <;> omega
+    unfold cap_hybrid_sig_count.loop_10 at h
+    cases hlt : BitVec.slt i n
+    · rw [hlt] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+      have hge : n.toInt ≤ i.toInt := (slt_eq_false_iff i n).mp hlt
+      cases h
+      refine ⟨fun j hj1 hj2 => by omega, by omega⟩
+    · rw [hlt] at h; simp only [↓reduceIte] at h
+      have hlt_int : i.toInt < n.toInt := (BitVec.slt_iff_toInt_lt (x := i) (y := n)).mp hlt
+      rw [option_bind_eq_some] at h; rcases h with ⟨kid, hkid, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨ik, _, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨ir, _, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨ed, _, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨pq, _, h⟩
+      cases hle : BitVec.sle kid prev
+      · rw [hle] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+        have hgt : prev.toInt < kid.toInt := (sle_eq_false_iff kid prev).mp hle
+        have hi1_toNat : (i + (1 : W)).toNat = i.toNat + 1 := by
+          rw [BitVec.toNat_add]; have h1 : (1 : W).toNat = 1 := rfl; rw [h1]; omega
+        have hi1_toInt : (i + (1 : W)).toInt = i.toInt + 1 := by
+          have hc := BitVec.toInt_eq_toNat_cond (i + (1 : W)); split at hc <;> omega
+        have hi_ofNat : BitVec.ofNat 64 i.toNat = i := by simp
+        cases hkr : (ik == (1 : W) && ir == (1 : W))
+        · rw [hkr] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+          rcases ih args fok n thr (i + (1 : W)) kid nv i' prev' nv' (by omega) (by omega) hn16 hnv0 (by omega) h with ⟨hsub, hcnt⟩
+          refine ⟨fun j hj1 hj2 => ?_, by omega⟩
+          by_cases hjeq : j = i.toNat
+          · subst hjeq
+            refine ⟨kid, by rw [hi_ofNat]; exact hkid, hgt, fun k hk1 hk2 => ?_⟩
+            rcases hsub k (by omega) hk2 with ⟨kid2, hkid2, hlt2, _⟩
+            exact ⟨kid2, hkid2, hlt2⟩
+          · rcases hsub j (by omega) hj2 with ⟨kidj, hkidj, hltj, hrest⟩
+            exact ⟨kidj, hkidj, by omega, hrest⟩
+        · rw [hkr] at h; simp only [↓reduceIte] at h
+          cases hok : (ed != (1 : W) || pq != (1 : W))
+          · rw [hok] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+            have hnv1_toNat : (nv + (1 : W)).toNat = nv.toNat + 1 := by
+              rw [BitVec.toNat_add]; have h1 : (1 : W).toNat = 1 := rfl; rw [h1]; omega
+            have hnv1_toInt : (nv + (1 : W)).toInt = nv.toInt + 1 := by
+              have hc := BitVec.toInt_eq_toNat_cond (nv + (1 : W)); split at hc <;> omega
+            rcases ih args fok n thr (i + (1 : W)) kid (nv + (1 : W)) i' prev' nv' (by omega) (by omega) hn16 (by omega) (by omega) h with ⟨hsub, hcnt⟩
+            refine ⟨fun j hj1 hj2 => ?_, by omega⟩
+            by_cases hjeq : j = i.toNat
+            · subst hjeq
+              refine ⟨kid, by rw [hi_ofNat]; exact hkid, hgt, fun k hk1 hk2 => ?_⟩
+              rcases hsub k (by omega) hk2 with ⟨kid2, hkid2, hlt2, _⟩
+              exact ⟨kid2, hkid2, hlt2⟩
+            · rcases hsub j (by omega) hj2 with ⟨kidj, hkidj, hltj, hrest⟩
+              exact ⟨kidj, hkidj, by omega, hrest⟩
+          · rw [hok] at h; simp only [↓reduceIte] at h; cases h
+      · rw [hle] at h; simp only [↓reduceIte] at h; cases h
+
+/-- **C10a (`cap_hybrid_sig_count` Fail-Closed Framing, Threshold & Strict Key-ID Ordering, `CAPSTONE_PQ_STAGE1=1`)**:
+over extracted `cap_hybrid_sig_count`, admission (`= some 1`) requires `frame_ok = 1`,
+`0 <= n_entries <= 16`, `1 <= thr_release <= 8`, `thr_release <= n_valid <= n_entries`, and
+strict pairwise ordering (`-1 < kid_j < kid_k` for all `0 <= j < k < n_entries`, proving duplicate
+`key_id`s can never be counted twice). -/
+theorem capstone_c10a_hybrid_sig_frame_check (args : Slice)
+    (h : cap_hybrid_sig_count args = some (1 : W)) :
+    (24 : Int) ≤ args.len.toInt ∧
+    ∃ fok n thr i' prev' nv' : W,
+      args.load (0 : W) 0 8 = some fok ∧
+      args.load (8 : W) 0 8 = some n ∧
+      args.load (16 : W) 0 8 = some thr ∧
+      fok = (1 : W) ∧
+      (0 : Int) ≤ n.toInt ∧ n.toInt ≤ 16 ∧
+      (1 : Int) ≤ thr.toInt ∧ thr.toInt ≤ 8 ∧
+      cap_hybrid_sig_count.loop_10 loopFuel args fok n thr (0 : W) (-1 : W) (0 : W) =
+        some (Flow.next (i', prev', nv')) ∧
+      thr.toInt ≤ nv'.toInt ∧ nv'.toInt ≤ n.toInt ∧
+      (∀ (j : Nat), j < n.toNat →
+        ∃ kid : W, args.load ((24 : W) + (BitVec.ofNat 64 j * (40 : W))) 0 8 = some kid ∧
+          (-1 : Int) < kid.toInt ∧
+          (∀ (k : Nat), j < k → k < n.toNat →
+            ∃ kid2 : W, args.load ((24 : W) + (BitVec.ofNat 64 k * (40 : W))) 0 8 = some kid2 ∧
+              kid.toInt < kid2.toInt)) := by
+  unfold cap_hybrid_sig_count at h
+  cases hlen : BitVec.slt args.len (24 : W)
+  · rw [hlen] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+    have hlen_ge : (24 : Int) ≤ args.len.toInt := (slt_eq_false_iff _ _).mp hlen
+    rw [option_bind_eq_some] at h; rcases h with ⟨fok, hfok, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨n, hn, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨thr, hthr, h⟩
+    cases h1 : (fok != (1 : W) || (BitVec.slt n (0 : W) || (BitVec.slt (16 : W) n || (BitVec.slt thr (1 : W) || BitVec.slt (8 : W) thr))))
+    · rw [h1] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff, slt_eq_false_iff] at h1
+      rcases h1 with ⟨hf1, hn0, hn16, ht1, ht8⟩
+      cases h2 : BitVec.slt args.len ((24 : W) + (n * (40 : W)))
+      · rw [h2] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+        cases hloop : cap_hybrid_sig_count.loop_10 loopFuel args fok n thr (0 : W) (-1 : W) (0 : W) with
+        | none => rw [hloop] at h; cases h
+        | some fl =>
+          rw [hloop] at h
+          cases fl with
+          | ret r =>
+            dsimp only [Flow.done] at h
+            cases h
+            have : ∀ fuel args fok n thr i prev nv,
+                cap_hybrid_sig_count.loop_10 fuel args fok n thr i prev nv ≠ some (Flow.ret (1 : W)) := by
+              intro fuel
+              induction fuel with
+              | zero => intro _ _ _ _ _ _ _ hr; cases hr
+              | succ f ih =>
+                intro a fo nn th ii pp vv hr
+                unfold cap_hybrid_sig_count.loop_10 at hr
+                cases hlt : BitVec.slt ii nn
+                · rw [hlt] at hr; simp only [Bool.false_eq_true, ↓reduceIte] at hr; cases hr
+                · rw [hlt] at hr; simp only [↓reduceIte] at hr
+                  rw [option_bind_eq_some] at hr; rcases hr with ⟨_, _, hr⟩
+                  rw [option_bind_eq_some] at hr; rcases hr with ⟨_, _, hr⟩
+                  rw [option_bind_eq_some] at hr; rcases hr with ⟨_, _, hr⟩
+                  rw [option_bind_eq_some] at hr; rcases hr with ⟨_, _, hr⟩
+                  rw [option_bind_eq_some] at hr; rcases hr with ⟨_, _, hr⟩
+                  split at hr
+                  · cases hr
+                  · split at hr
+                    · split at hr
+                      · cases hr
+                      · exact ih _ _ _ _ _ _ _ hr
+                    · exact ih _ _ _ _ _ _ _ hr
+            exact absurd hloop (this _ _ _ _ _ _ _ _)
+          | next st =>
+            rcases st with ⟨i', prev', nv'⟩
+            dsimp only [Flow.done] at h
+            cases hthr_ok : BitVec.sle thr nv'
+            · rw [hthr_ok] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h; cases h
+            · have hnv : thr.toInt ≤ nv'.toInt :=
+                (BitVec.sle_iff_toInt_le (x := thr) (y := nv')).mp hthr_ok
+              rcases hybrid_sig_loop_sorted loopFuel args fok n thr (0 : W) (-1 : W) (0 : W) i' prev' nv'
+                  (by decide) hn0 hn16 (by decide) (by decide) hloop with ⟨hord, hcnt⟩
+              have h0i : (0 : W).toInt = 0 := rfl
+              have hm1 : (-1 : W).toInt = (-1 : Int) := rfl
+              rw [h0i] at hcnt
+              refine ⟨hlen_ge, fok, n, thr, i', prev', nv', hfok, hn, hthr, hf1, hn0, hn16, ht1, ht8, hloop, hnv, by omega, ?_⟩
+              intro j hj
+              rcases hord j (Nat.zero_le _) hj with ⟨kid, hkid, hlt, hpair⟩
+              rw [hm1] at hlt
+              exact ⟨kid, hkid, hlt, hpair⟩
+      · rw [h2] at h; simp only [↓reduceIte] at h; cases h
+    · rw [h1] at h; simp only [↓reduceIte] at h; cases h
+  · rw [hlen] at h; simp only [↓reduceIte] at h; cases h
+
+/-- Helper for C10b: if `cap_classical_sig_count.loop_10` terminates with `Flow.next (i', prev', nv')`
+starting from `0 <= i <= n <= 16`, then EVERY processed entry `j in [i, n)` has strictly increasing
+`key_id` (`prev < kid_j` and `∀ j < k < n, kid_j < kid_k`), and `nv' - nv <= n - i`. -/
+private theorem classical_sig_loop_sorted :
+    ∀ (fuel : Nat) (args : Slice) (fok n thr i prev nv i' prev' nv' : W),
+      (0 : Int) ≤ i.toInt → i.toInt ≤ n.toInt → n.toInt ≤ 16 → (0 : Int) ≤ nv.toInt → nv.toInt ≤ i.toInt →
+      cap_classical_sig_count.loop_10 fuel args fok n thr i prev nv = some (Flow.next (i', prev', nv')) →
+      (∀ (j : Nat), i.toNat ≤ j → j < n.toNat →
+        ∃ kid : W, args.load ((24 : W) + (BitVec.ofNat 64 j * (40 : W))) 0 8 = some kid ∧
+          prev.toInt < kid.toInt ∧
+          (∀ (k : Nat), j < k → k < n.toNat →
+            ∃ kid2 : W, args.load ((24 : W) + (BitVec.ofNat 64 k * (40 : W))) 0 8 = some kid2 ∧
+              kid.toInt < kid2.toInt)) ∧
+      nv'.toInt - nv.toInt ≤ n.toInt - i.toInt := by
+  intro fuel
+  induction fuel with
+  | zero => intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h; cases h
+  | succ f ih =>
+    intro args fok n thr i prev nv i' prev' nv' hi0 hin hn16 hnv0 hnvi h
+    have hi_nat : (i.toNat : Int) = i.toInt := by
+      have hc := BitVec.toInt_eq_toNat_cond i; split at hc <;> omega
+    have hn_nat : (n.toNat : Int) = n.toInt := by
+      have hc := BitVec.toInt_eq_toNat_cond n; split at hc <;> omega
+    have hnv_nat : (nv.toNat : Int) = nv.toInt := by
+      have hc := BitVec.toInt_eq_toNat_cond nv; split at hc <;> omega
+    unfold cap_classical_sig_count.loop_10 at h
+    cases hlt : BitVec.slt i n
+    · rw [hlt] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+      have hge : n.toInt ≤ i.toInt := (slt_eq_false_iff i n).mp hlt
+      cases h
+      refine ⟨fun j hj1 hj2 => by omega, by omega⟩
+    · rw [hlt] at h; simp only [↓reduceIte] at h
+      have hlt_int : i.toInt < n.toInt := (BitVec.slt_iff_toInt_lt (x := i) (y := n)).mp hlt
+      rw [option_bind_eq_some] at h; rcases h with ⟨kid, hkid, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨ik, _, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨ir, _, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨ed, _, h⟩
+      cases hle : BitVec.sle kid prev
+      · rw [hle] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+        have hgt : prev.toInt < kid.toInt := (sle_eq_false_iff kid prev).mp hle
+        have hi1_toNat : (i + (1 : W)).toNat = i.toNat + 1 := by
+          rw [BitVec.toNat_add]; have h1 : (1 : W).toNat = 1 := rfl; rw [h1]; omega
+        have hi1_toInt : (i + (1 : W)).toInt = i.toInt + 1 := by
+          have hc := BitVec.toInt_eq_toNat_cond (i + (1 : W)); split at hc <;> omega
+        have hi_ofNat : BitVec.ofNat 64 i.toNat = i := by simp
+        cases hkr : (ik == (1 : W) && ir == (1 : W))
+        · rw [hkr] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+          rcases ih args fok n thr (i + (1 : W)) kid nv i' prev' nv' (by omega) (by omega) hn16 hnv0 (by omega) h with ⟨hsub, hcnt⟩
+          refine ⟨fun j hj1 hj2 => ?_, by omega⟩
+          by_cases hjeq : j = i.toNat
+          · subst hjeq
+            refine ⟨kid, by rw [hi_ofNat]; exact hkid, hgt, fun k hk1 hk2 => ?_⟩
+            rcases hsub k (by omega) hk2 with ⟨kid2, hkid2, hlt2, _⟩
+            exact ⟨kid2, hkid2, hlt2⟩
+          · rcases hsub j (by omega) hj2 with ⟨kidj, hkidj, hltj, hrest⟩
+            exact ⟨kidj, hkidj, by omega, hrest⟩
+        · rw [hkr] at h; simp only [↓reduceIte] at h
+          cases hok : (ed != (1 : W))
+          · rw [hok] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+            have hnv1_toNat : (nv + (1 : W)).toNat = nv.toNat + 1 := by
+              rw [BitVec.toNat_add]; have h1 : (1 : W).toNat = 1 := rfl; rw [h1]; omega
+            have hnv1_toInt : (nv + (1 : W)).toInt = nv.toInt + 1 := by
+              have hc := BitVec.toInt_eq_toNat_cond (nv + (1 : W)); split at hc <;> omega
+            rcases ih args fok n thr (i + (1 : W)) kid (nv + (1 : W)) i' prev' nv' (by omega) (by omega) hn16 (by omega) (by omega) h with ⟨hsub, hcnt⟩
+            refine ⟨fun j hj1 hj2 => ?_, by omega⟩
+            by_cases hjeq : j = i.toNat
+            · subst hjeq
+              refine ⟨kid, by rw [hi_ofNat]; exact hkid, hgt, fun k hk1 hk2 => ?_⟩
+              rcases hsub k (by omega) hk2 with ⟨kid2, hkid2, hlt2, _⟩
+              exact ⟨kid2, hkid2, hlt2⟩
+            · rcases hsub j (by omega) hj2 with ⟨kidj, hkidj, hltj, hrest⟩
+              exact ⟨kidj, hkidj, by omega, hrest⟩
+          · rw [hok] at h; simp only [↓reduceIte] at h; cases h
+      · rw [hle] at h; simp only [↓reduceIte] at h; cases h
+
+/-- **C10b (`cap_classical_sig_count` Fail-Closed Framing, Threshold & Strict Key-ID Ordering, `CAPSTONE_PQ_STAGE1=0`)**:
+over extracted `cap_classical_sig_count`, admission (`= some 1`) requires `frame_ok = 1`,
+`0 <= n_entries <= 16`, `1 <= thr_release <= 8`, `thr_release <= n_valid <= n_entries`, and
+strict pairwise ordering (`-1 < kid_j < kid_k` for all `0 <= j < k < n_entries`). -/
+theorem capstone_c10b_classical_sig_frame_check (args : Slice)
+    (h : cap_classical_sig_count args = some (1 : W)) :
+    (24 : Int) ≤ args.len.toInt ∧
+    ∃ fok n thr i' prev' nv' : W,
+      args.load (0 : W) 0 8 = some fok ∧
+      args.load (8 : W) 0 8 = some n ∧
+      args.load (16 : W) 0 8 = some thr ∧
+      fok = (1 : W) ∧
+      (0 : Int) ≤ n.toInt ∧ n.toInt ≤ 16 ∧
+      (1 : Int) ≤ thr.toInt ∧ thr.toInt ≤ 8 ∧
+      cap_classical_sig_count.loop_10 loopFuel args fok n thr (0 : W) (-1 : W) (0 : W) =
+        some (Flow.next (i', prev', nv')) ∧
+      thr.toInt ≤ nv'.toInt ∧ nv'.toInt ≤ n.toInt ∧
+      (∀ (j : Nat), j < n.toNat →
+        ∃ kid : W, args.load ((24 : W) + (BitVec.ofNat 64 j * (40 : W))) 0 8 = some kid ∧
+          (-1 : Int) < kid.toInt ∧
+          (∀ (k : Nat), j < k → k < n.toNat →
+            ∃ kid2 : W, args.load ((24 : W) + (BitVec.ofNat 64 k * (40 : W))) 0 8 = some kid2 ∧
+              kid.toInt < kid2.toInt)) := by
+  unfold cap_classical_sig_count at h
+  cases hlen : BitVec.slt args.len (24 : W)
+  · rw [hlen] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+    have hlen_ge : (24 : Int) ≤ args.len.toInt := (slt_eq_false_iff _ _).mp hlen
+    rw [option_bind_eq_some] at h; rcases h with ⟨fok, hfok, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨n, hn, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨thr, hthr, h⟩
+    cases h1 : (fok != (1 : W) || (BitVec.slt n (0 : W) || (BitVec.slt (16 : W) n || (BitVec.slt thr (1 : W) || BitVec.slt (8 : W) thr))))
+    · rw [h1] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff, slt_eq_false_iff] at h1
+      rcases h1 with ⟨hf1, hn0, hn16, ht1, ht8⟩
+      cases h2 : BitVec.slt args.len ((24 : W) + (n * (40 : W)))
+      · rw [h2] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+        cases hloop : cap_classical_sig_count.loop_10 loopFuel args fok n thr (0 : W) (-1 : W) (0 : W) with
+        | none => rw [hloop] at h; cases h
+        | some fl =>
+          rw [hloop] at h
+          cases fl with
+          | ret r =>
+            dsimp only [Flow.done] at h
+            cases h
+            have : ∀ fuel args fok n thr i prev nv,
+                cap_classical_sig_count.loop_10 fuel args fok n thr i prev nv ≠ some (Flow.ret (1 : W)) := by
+              intro fuel
+              induction fuel with
+              | zero => intro _ _ _ _ _ _ _ hr; cases hr
+              | succ f ih =>
+                intro a fo nn th ii pp vv hr
+                unfold cap_classical_sig_count.loop_10 at hr
+                cases hlt : BitVec.slt ii nn
+                · rw [hlt] at hr; simp only [Bool.false_eq_true, ↓reduceIte] at hr; cases hr
+                · rw [hlt] at hr; simp only [↓reduceIte] at hr
+                  rw [option_bind_eq_some] at hr; rcases hr with ⟨_, _, hr⟩
+                  rw [option_bind_eq_some] at hr; rcases hr with ⟨_, _, hr⟩
+                  rw [option_bind_eq_some] at hr; rcases hr with ⟨_, _, hr⟩
+                  rw [option_bind_eq_some] at hr; rcases hr with ⟨_, _, hr⟩
+                  split at hr
+                  · cases hr
+                  · split at hr
+                    · split at hr
+                      · cases hr
+                      · exact ih _ _ _ _ _ _ _ hr
+                    · exact ih _ _ _ _ _ _ _ hr
+            exact absurd hloop (this _ _ _ _ _ _ _ _)
+          | next st =>
+            rcases st with ⟨i', prev', nv'⟩
+            dsimp only [Flow.done] at h
+            cases hthr_ok : BitVec.sle thr nv'
+            · rw [hthr_ok] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h; cases h
+            · have hnv : thr.toInt ≤ nv'.toInt :=
+                (BitVec.sle_iff_toInt_le (x := thr) (y := nv')).mp hthr_ok
+              rcases classical_sig_loop_sorted loopFuel args fok n thr (0 : W) (-1 : W) (0 : W) i' prev' nv'
+                  (by decide) hn0 hn16 (by decide) (by decide) hloop with ⟨hord, hcnt⟩
+              have h0i : (0 : W).toInt = 0 := rfl
+              have hm1 : (-1 : W).toInt = (-1 : Int) := rfl
+              rw [h0i] at hcnt
+              refine ⟨hlen_ge, fok, n, thr, i', prev', nv', hfok, hn, hthr, hf1, hn0, hn16, ht1, ht8, hloop, hnv, by omega, ?_⟩
+              intro j hj
+              rcases hord j (Nat.zero_le _) hj with ⟨kid, hkid, hlt, hpair⟩
+              rw [hm1] at hlt
+              exact ⟨kid, hkid, hlt, hpair⟩
+      · rw [h2] at h; simp only [↓reduceIte] at h; cases h
+    · rw [h1] at h; simp only [↓reduceIte] at h; cases h
+  · rw [hlen] at h; simp only [↓reduceIte] at h; cases h
+
 end AlienOSCapstoneBridge
