@@ -140,6 +140,33 @@
            (not (ple/mmoe-ple-cfg-ok-p (ple/make-mmoeplecfg 'f32 'bce 1073741824 1 1 1 1 2 0))))
     (check "reject B*T > 2^31-1"
            (not (ple/mmoe-ple-cfg-ok-p (ple/make-mmoeplecfg 'f32 'bce 1073741824 1 1 1 2 1 0))))
+    (check "index-ok 2^32*2^32 wrap rejected"
+           (not (ple/mmoe-ple-index-ok-p 4294967296 4294967296)))
+    (check "index-ok 3037000500^2 signed wrap rejected"
+           (not (ple/mmoe-ple-index-ok-p 3037000500 3037000500)))
+    (check "reject i64-max D ceil-div wrap"
+           (not (ple/mmoe-ple-cfg-ok-p (ple/make-mmoeplecfg 'f32 'bce 1 1 1152921504606846975 1 1 1 0))))
+    (check "reject i64-max B*Etot wrap"
+           (not (ple/mmoe-ple-cfg-ok-p (ple/make-mmoeplecfg 'f32 'bce 1152921504606846975 1 1 1 1 2 0))))
+    (check "reject in-dim > 2^31-1"
+           (not (ple/mmoe-ple-cfg-ok-p (ple/make-mmoeplecfg 'f32 'bce 1 2147483648 1 1 1 1 0))))
+    (check "reject tw > 2^31-1"
+           (not (ple/mmoe-ple-cfg-ok-p (ple/make-mmoeplecfg 'f32 'bce 1 1 1 2147483648 1 1 0))))
+    (check "reject Etot*D > 2^31-1 (GEMM i32 limit)"
+           (not (ple/mmoe-ple-cfg-ok-p (ple/make-mmoeplecfg 'f32 'bce 1 1 1073741824 1 1 2 0))))
+    (check "reject Etot*D > 2^31-1 with d-gy <= 65535 (GEMM i32 limit)"
+           (not (ple/mmoe-ple-cfg-ok-p (ple/make-mmoeplecfg 'f32 'bce 1 1 67107840 1 2 1 16))))
+    (check "loss-final PTX guards stride-256 wraparound (N > 4294967040)"
+           (s/contains (ple/mmoe-mt-loss-final-ptx) "setp.gt.u32 %p29, %r80, 4294967040"))
+    (check "bwd-gate PTX guards stride-256 wraparound (D > 4294967040)"
+           (s/contains (ple/mmoe-gate-combine-bwd-gate-ptx 'f32) "setp.gt.u32 %p29, %r81, 4294967040"))
+    (check "compile! rejects non-positive plan id"
+           (let ((ok-refs (put (put (put (put (put (map) "x" "p:0") "w_exp" "p:1") "w_gate" "p:2")
+                                    "w_t0" "p:3") "w_t1" "p:4")))
+             (eq (car (ple/mmoe-ple-plan-compile! dummy-load
+                        (lambda ((ni i64) (ors (list i64)) (ls (list str))) (cons 'ok 0))
+                        ok-c ok-refs 5))
+                 'err)))
     (check "reject bad arch" (fails-p (lambda () (ple/mmoe-gate-combine-ptx-for "sm_70" 'f32))))
     (check "compile! bad cfg" (eq (car r-bad) 'err))
     (check "compile! missing ref" (eq (car r-miss) 'err))
