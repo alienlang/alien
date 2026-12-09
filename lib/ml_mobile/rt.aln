@@ -49,7 +49,8 @@
   ;; Open an AMPK package by path; returns generation-checked fixnum handle > 0, or `-err_code` < 0.
   (def rt-open ((path str) (weights-mode i64) (max-ctx i64) (threads i64) (ceiling i64) (disable-avail bool))
     -> i64 !ffi
-    (if (and (u32-ok weights-mode) (u32-ok max-ctx) (u32-ok threads) (fx>= ceiling 0))
+    (if (and (not (has-nul-p path 0 (len path))) (u32-ok weights-mode) (u32-ok max-ctx) (u32-ok threads)
+             (fx>= ceiling 0))
       (c-open path weights-mode max-ctx threads ceiling (if disable-avail 1 0))
       (c-set-arg-err)))
 

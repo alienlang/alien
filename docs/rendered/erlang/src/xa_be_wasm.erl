@@ -1984,7 +1984,7 @@ xa_be_wasm_stub_body(Nm, Mc) ->
             [127],
             xa_be_wasm_asm(
                 nil,
-                [lget(0), op(167), mgrow(), ltee(1), i32(-1), op(71), nil, msize(), op(173), xa_be_wasm_sync_memlim(), end_(), lget(1), op(172)]
+                [lget(0), i64(65536), op(86), nil, i64(-1), ret(), end_(), lget(0), op(167), mgrow(), ltee(1), i32(-1), op(71), nil, msize(), op(173), xa_be_wasm_sync_memlim(), end_(), lget(1), op(172)]
             )
         ]), ("rt_wasm_host_write")(begin
             Pre = xa_be_wasm_asm(nil, [lget(0), i64(2), op(81), nil, xa_be_wasm_lasterr_append(1, 2, 3, Mc), end_()]),
