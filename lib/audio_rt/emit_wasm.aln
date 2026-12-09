@@ -4,9 +4,9 @@
 ;;; (`shared` or `unshared` memory variant) with fixed `min == max` pages, zero imports, zero tables, zero `call`
 ;;; or `call_indirect` instructions, zero `unreachable` or trapping truncations, active constant-area data
 ;;; segments outside the slab, O(1) table-driven parameter and bank metadata dispatch, engine limit checks,
-;;; and all 21 section 5.6 scalar exports. Note: the independent decoded-object audit of sections 6.5-6.6 lands
-;;; in Wave 2 Slice 2; until then emitted `.wasm` binaries are tested by V8/JSC validation and bit-exact
-;;; differential oracles rather than certified as audited release objects.
+;;; and all 21 section 5.6 scalar exports. Every emitted module is independently decoded and verified by
+;;; `audio_rt.wasm_audit` (section 6.5 object rules and decoded section 6.6 access/atomic/guard/CFG checks)
+;;; before returning `Ok`.
 (module audio_rt.emit_wasm
   (export emit-wasm)
 
@@ -17,6 +17,7 @@
   (import audio_rt.sched :as sc)
   (import audio_rt.wasm_enc :as we)
   (import audio_rt.wasm_layout :as wl)
+  (import audio_rt.wasm_audit :as wa)
   (import audio_rt.emit_wasm_expr :as ex)
   (import audio_rt.emit_wasm_rt :as wrt)
 
@@ -803,5 +804,9 @@
                     (datas (wl/wasm-const-datas p wml)))
                (if (not (equal ferr ""))
                  (res/Err (cat "audio_rt.emit_wasm: " ferr))
-                 (res/Ok (we/encode-module (module-types) funcs (wl/wasmmemlayout-pages wml) shared
-                                           (module-exports) datas)))))))))))
+                 (let* ((bin (we/encode-module (module-types) funcs (wl/wasmmemlayout-pages wml) shared
+                                               (module-exports) datas))
+                        (avs (wa/audit-wasm p shared bin)))
+                   (if (not (null avs))
+                     (res/Err (cat "audio_rt.emit_wasm: post-emit audit failed: " (car avs)))
+                     (res/Ok bin))))))))))))
