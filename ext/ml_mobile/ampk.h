@@ -70,7 +70,7 @@ typedef struct {
     uint32_t disable_avail_check;   /* off-iOS only, requires memory_ceiling > 0 */
     uint32_t disable_thread_pinning;/* 1 => leave worker placement/QoS to host */
     uint32_t max_input;             /* vision WASM ingress max edge (0 => 2048, up to 4096) */
-    const char *force_tier;         /* NULL => auto CPU dispatch; or "scalar"/"neon"/"dotprod" */
+    const char *force_tier;         /* NULL => auto CPU dispatch; or "scalar"/"neon"/"dotprod"/"i8mm" (requires CPU features; i8mm requires DotProd + I8MM) */
 } ampk_open_opts;
 
 /* Memory budget breakdown reported by ampk_budget (Section 7.4). */
@@ -115,7 +115,7 @@ int ampk_decode(ampk_model *m, const ampk_sampling *s, int32_t *out_token, ampk_
 int ampk_reset(ampk_model *m, int32_t keep_pos, ampk_err *e);
 const float *ampk_logits(const ampk_model *m, int32_t *out_vocab);
 
-/* Tokenizer. */
+/* Tokenizer: text and out must not overlap; out and out_n are written only on AMPK_OK (Section 7.2). */
 int ampk_tokenize(ampk_model *m, const uint8_t *text, size_t len, uint32_t flags,
                   int32_t *out, int32_t cap, int32_t *out_n, ampk_err *e);
 int ampk_token_bytes(const ampk_model *m, int32_t token, const uint8_t **bytes, size_t *len);

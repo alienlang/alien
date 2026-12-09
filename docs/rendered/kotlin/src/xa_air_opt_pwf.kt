@@ -19,7 +19,10 @@ fun xaAirPwfRtKind(rtn: Any?): Any? {
         rtn == "rt_fbip_f32_vec_set" -> {
             return "f32"
         }
-        rtn == "rt_fbip_u8_vec_set" -> {
+        (rtn == "rt_fbip_u8_vec_set" ||
+            rtn == "rt_fbip_u8_vec_set_u16" ||
+            rtn == "rt_fbip_u8_vec_set_u32" ||
+            rtn == "rt_fbip_u8_vec_set_u56") -> {
             return "u8"
         }
         stringEqAt(rtn, 0L, "rt_fbip_strbuf_push_") != null -> {

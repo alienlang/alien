@@ -855,6 +855,7 @@ func xaAirLEvalCallPlanned(hd any, hn any, argc any, args any, env any, fnSigs a
 				((argc == 3) ||
 					alTruthy(stringEqAt(xaBiName(hn), 0, "strbuf-")) ||
 					(xaAirLRoUpdIdx(xaBiName(hn), argc) >= 0) ||
+					((argc == 4) && alEqual(xaBiName(hn), "u8-vec-fill")) ||
 					((argc == 5) && alEqual(xaBiName(hn), "u8-vec-copy-str-2d"))) &&
 				(!(xaAirLFbipUpdLbl(hn, args, env, st) == nil))) {
 				return xaAirLEvalArgs(
@@ -1078,6 +1079,8 @@ func xaAirLRoUpdIdx(bn any, argc any) any {
 		return 7
 	} else if ((argc == 8) && alEqual(bn, "u8-vec-blit-2d")) {
 		return 0
+	} else if ((argc == 5) && alEqual(bn, "u8-vec-copy")) {
+		return 0
 	} else if ((argc == 7) && alEqual(bn, "f32-vec-dot-rows")) {
 		return 6
 	} else if ((argc == 6) && (alEqual(bn, "u8-vec-hamming-rows") || alEqual(bn, "u8-vec-adc-rows"))) {
@@ -1098,11 +1101,11 @@ func xaAirLRoUpdIdx(bn any, argc any) any {
 }
 
 // Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
-// `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d`, else f64-vec.
+// `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d` and `u8-vec-copy`, else f64-vec.
 func xaAirLRoUpdBase(bn any) any {
 	if alEqual(bn, "f32-vec-rng-select") {
 		return "i32-vec"
-	} else if alEqual(bn, "u8-vec-blit-2d") {
+	} else if (alEqual(bn, "u8-vec-blit-2d") || alEqual(bn, "u8-vec-copy")) {
 		return "u8-vec"
 	} else if (alEqual(bn, "i64-vec-ntt") || alEqual(bn, "i64-vec-pqmul") || alEqual(bn, "i64-vec-ecc")) {
 		return "i64-vec"
@@ -1127,9 +1130,14 @@ func xaAirLUniqUpdIdx(bn any, argc any) any {
 			alEqual(bn, "f32-vec-set") ||
 			alEqual(bn, "i32-vec-set") ||
 			alEqual(bn, "u8-vec-set") ||
+			alEqual(bn, "u8-vec-set-u16") ||
+			alEqual(bn, "u8-vec-set-u32") ||
+			alEqual(bn, "u8-vec-set-u56") ||
 			alEqual(bn, "u8-vec-copy-str") ||
 			alEqual(bn, "map-put") ||
 			alEqual(bn, "ffi-read-f64-vec-into!"))) {
+		return 0
+	} else if ((argc == 4) && alEqual(bn, "u8-vec-fill")) {
 		return 0
 	} else if ((argc == 5) && alEqual(bn, "u8-vec-copy-str-2d")) {
 		return 0
@@ -1265,6 +1273,20 @@ func xaAirLFbipUpdLbl(hn any, args any, env any, st any) any {
 	} else if alEqual(bn, "u8-vec-copy-str-2d") {
 		if alEqual(xaAirLUniqExprBase(alHead(args), env, st), "u8-vec") {
 			return "rt_fbip_u8_vec_copy_str_2d"
+		} else {
+			return nil
+		}
+	} else if alEqual(bn, "u8-vec-fill") {
+		if alEqual(xaAirLUniqExprBase(alHead(args), env, st), "u8-vec") {
+			return "rt_fbip_u8_vec_fill"
+		} else {
+			return nil
+		}
+	} else if (alEqual(bn, "u8-vec-set-u16") ||
+		alEqual(bn, "u8-vec-set-u32") ||
+		alEqual(bn, "u8-vec-set-u56")) {
+		if alEqual(xaAirLUniqExprBase(alHead(args), env, st), "u8-vec") {
+			return alCat("rt_fbip_", alSub(nth(1, xaBuiltinInfo(bn)), 5, alLen(nth(1, xaBuiltinInfo(bn)))))
 		} else {
 			return nil
 		}

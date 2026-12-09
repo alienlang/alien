@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 252 fns, 0 structs | 48 effectful]
+// [Alien pure view (rust) | 253 fns, 0 structs | 48 effectful]
 // effects: sys-exec=5, spawn=3
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -777,6 +777,17 @@ pub fn xal_compiler_build_mode(tc_mode: String, verify_ir: bool, fpc: String) ->
         concat(m, "+fp-contract=fast")
     } else {
         m
+    }
+}
+
+/// Append `+a64-lse` or `+no-a64-lse` onto a compiler build mode when an AArch64 LSE override is active.
+pub fn xal_compiler_build_mode_lse(mode: String, lse: String) -> String {
+    if (lse == "on") {
+        concat(mode, "+a64-lse")
+    } else if (lse == "off") {
+        concat(mode, "+no-a64-lse")
+    } else {
+        mode
     }
 }
 

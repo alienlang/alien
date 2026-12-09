@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 59 fns, 0 structs | 13 effectful]
+// [Alien pure view (js) | 60 fns, 0 structs | 14 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2373,6 +2373,12 @@ function xaAcrX64ShaniTrampIr(t2, rtMod, optFns, userLfuncs) {
  */
 /** @caps (!jit !io !try) */
 function xaAcrCompileX64ObjTd(forms, td, o2P, preemptP, libP, libPfx, nurseryBytes) {
+  return xaAcrCompileX64ObjTdFpc(forms, td, o2P, preemptP, libP, libPfx, nurseryBytes, null);
+}
+
+/** `xa-acr-compile-x64-obj-td` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for CLI fallback). */
+/** @caps (!jit !io !try) */
+function xaAcrCompileX64ObjTdFpc(forms, td, o2P, preemptP, libP, libPfx, nurseryBytes, fpContract) {
   const td0 = (stringp(td) ? xaTgtLookup(td) : td);
   const _tchk = (
     (td0 === null)
@@ -2386,14 +2392,15 @@ function xaAcrCompileX64ObjTd(forms, td, o2P, preemptP, libP, libPfx, nurseryByt
       : (() => { throw new Error(("acr-compile-x64-obj: not an x86-64 Android target: " + al_str(td))); })()
   );
   const pfx = (stringp(libPfx) ? libPfx : "");
-  const s1 = xaAirM4bStage1UserMtOpts(
+  const s1 = xaAirM4bStage1UserMtFpc(
     forms,
     "all",
     true,
     true,
     o2P,
-    xaMtOptsMk(td1, true, libP, pfx, null, null),
-    preemptP
+    xaMtOptsMkCli(td1, true, libP, pfx, null, null, null),
+    preemptP,
+    fpContract
   );
   const topFn = nth(0n, s1);
   const fnLblMap0 = nth(1n, s1);
@@ -2589,9 +2596,7 @@ function xaAcrCompileX64ObjCli() {
       : (() => { throw new Error("xa-acr-compile-x64-obj-cli: missing --file <path.aln>"); })()
   );
   const forms = xaObjReadFormsLoop([filePath], null);
-  const __th_1 = xaObjMainNurseryBytesTd((opts.get("gc-size") ?? null), xaTgtLookup(tgt));
-  const __th_2 = xaAcrCompileX64ObjTd(forms, tgt, o2, true, libP, libPfx, __th_1);
-  return xaAcrObjWriteOutputs(opts, outObj, __th_2);
+  return xaAcrObjWriteOutputs(opts, outObj, xaAcrCompileX64ObjTdFpc(forms, tgt, o2, true, libP, libPfx, xaObjMainNurseryBytesTd((opts.get("gc-size") ?? null), xaTgtLookup(tgt)), (opts.get("fp-contract") ?? null)));
 }
 
 /** Write an ACR object result (bytes . ffi) plus the optional --emit-header / --emit-modulemap outputs; returns out-obj. */

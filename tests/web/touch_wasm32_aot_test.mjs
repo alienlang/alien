@@ -309,6 +309,16 @@ const ADVERSARIAL = [
   { name: "w18a_case_let", a: 7, b: 0, text: "r=70",
     expr: `(let* ((sel 2) (m (case sel ((1) 5) ((2 3) 10) (else 1))))
              (str-cat "r=" (int->str (* a m))))` },
+  // Shared Wasm32 AOT helpers check operand tags themselves: a non-I_MOB operand must trap
+  // AM_ERR_INVALID (comparison, vec-set index, int->str), and bit-xor must stay XOR.
+  { name: "cmp_non_int", a: 3, b: 0, expr: '(if (< a (State-label s)) "r=Y" "r=N")', err: AM_ERR_INVALID },
+  { name: "vec_set_nil_index", a: 0, b: 0,
+    expr: intLabel("(vec-len (vec-set (vec-push (vec 1 2) 3) nil 9))"), err: AM_ERR_INVALID },
+  { name: "int_to_str_non_int", a: 0, b: 0, expr: '(str-cat "r=" (int->str (State-label s)))', err: AM_ERR_INVALID },
+  { name: "bitwise_values", a: 12345, b: -98765,
+    expr: intLabel("(bit-xor a b)", "(bit-and a b)", "(bit-or a b)"), text: "r=-111094/12337/-98757" },
+  // Only canonical-boolean conditions may use the `== AM_TRUE` test: `and` yields its last operand (2 is truthy).
+  { name: "if_and_truthy_int", a: 1, b: 2, expr: '(if (and a b) "r=Y" "r=N")', text: "r=Y" },
 ];
 
 function adversarialSrc(c) {

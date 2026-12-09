@@ -207,6 +207,81 @@
           "fs.writeSync(1,new Uint8Array(e.memory.buffer,e.alien_out_ptr(),e.alien_out_len()));\n"))
         (fx+ (wasm-engine "node" mode js out want) (wasm-engine "bun" mode js out want))))))
 
+;; Count scalar f64 FMADD instructions (`(word & 0xffe08000) == 0x1f400000`) in an AArch64 object file.
+(def- a64-fmadd-count ((s str) (p i64) (n i64)) -> i64
+  (if (fx> (fx+ p 4) (len s)) n
+    (a64-fmadd-count s (fx+ p 4)
+      (if (fx= (fxand (bytes-u32-at s p) 4292902912) 524288000) (fx+ n 1) n))))
+
+;; Verify --acr --target aarch64-apple-darwin -O2 forwards --fp-contract=fast vs off (Mach-O FMA), xa-obj-cli-parse
+;; stores the literal "fast"/"off"/nil fp-contract value passed before `--` (ignoring an opposite flag after `--`),
+;; explicit fpc wins over `--` fallback, and end-to-end xa-compile-air-obj-cli emits 1 vs 0 FMADD.
+(def- acr-and-obj-cli-fpc-case ((alien str) (comp str) (wd str)) -> i64 (!io !exec !fs)
+  (let* ((src (cat wd "/acr_fpc.aln"))
+         (o-fast (cat wd "/acr_fast.o"))
+         (o-off (cat wd "/acr_off.o"))
+         (_ (write-file src
+              (cat "(def fma-one ((a f64) (b f64) (c f64)) -> f64 (f64+ (f64* a b) c))\n"
+                   "(export-c \"fma_one\" fma-one ((a f64) (b f64) (c f64)) -> f64)\n")))
+         (r1 (sh/exec-cmd (list alien "--compiler" comp "--acr" "--target" "aarch64-apple-darwin" "--lib" "-O2"
+                            "--fp-contract=fast" "--file" src "--out-obj" o-fast) ""))
+         (r2 (sh/exec-cmd (list alien "--compiler" comp "--acr" "--target" "aarch64-apple-darwin" "--lib" "-O2"
+                            "--fp-contract=off" "--file" src "--out-obj" o-off) ""))
+         (b1 (if (fx= (at r1 0) 0) (read-file o-fast) ""))
+         (b2 (if (fx= (at r2 0) 0) (read-file o-off) ""))
+         (n1 (if (fx> (len b1) 0) (a64-fmadd-count b1 0 0) -1))
+         (n2 (if (fx> (len b2) 0) (a64-fmadd-count b2 0 0) -1))
+         (c1 (check (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (not (equal b1 b2)) (fx= (fx- n1 n2) 1))
+               "ACR aarch64-apple-darwin -O2 --fp-contract=fast vs off emits distinct Mach-O with +1 contracted FMADD"
+               (cat "rc=" (str (at r1 0)) "/" (str (at r2 0)) " fmadd=" (str n1) "/" (str n2) " " (at r1 2) " " (at r2 2))))
+         (p0-parse (sh/exec-cmd (list comp "--call" "xa-obj-cli-parse-get"
+                                  "--args" "((\"--target\" \"aarch64-apple-darwin\") \"fp-contract\")"
+                                  "--" "--fp-contract=fast") ""))
+         (pf-parse (sh/exec-cmd (list comp "--call" "xa-obj-cli-parse-get"
+                                  "--args" "((\"--target\" \"aarch64-apple-darwin\" \"--fp-contract=fast\") \"fp-contract\")"
+                                  "--" "--fp-contract=off") ""))
+         (po-parse (sh/exec-cmd (list comp "--call" "xa-obj-cli-parse-get"
+                                  "--args" "((\"--target\" \"aarch64-apple-darwin\" \"--fp-contract=off\") \"fp-contract\")"
+                                  "--" "--fp-contract=fast") ""))
+         (c2 (check (and (fx= (at p0-parse 0) 0) (fx= (at pf-parse 0) 0) (fx= (at po-parse 0) 0)
+                         (equal (at p0-parse 1) "nil\n")
+                         (equal (at pf-parse 1) "\"fast\"\n")
+                         (equal (at po-parse 1) "\"off\"\n"))
+               "xa-obj-cli-parse records literal fp-contract value nil/\"fast\"/\"off\" before -- (ignoring flag after --)"
+               (cat "rc=" (str (at p0-parse 0)) "/" (str (at pf-parse 0)) "/" (str (at po-parse 0))
+                    " out=" (at p0-parse 1) " / " (at pf-parse 1) " / " (at po-parse 1))))
+         (o-fpc-fast (cat wd "/obj_fpc_fast.o"))
+         (o-fpc-off (cat wd "/obj_fpc_off.o"))
+         (p-fast (sh/exec-cmd (list comp "--call" "xa-compile-air-obj-opts-ir-fpc" "--aln-file-arg" src
+                                "--args" (cat "(\"aarch64-apple-darwin\" \"" o-fpc-fast
+                                              "\" t \"\" nil nil nil nil \"all\" t t nil nil 4194304 nil nil \"fast\")")
+                                "--" "--fp-contract=off") ""))
+         (p-off (sh/exec-cmd (list comp "--call" "xa-compile-air-obj-opts-ir-fpc" "--aln-file-arg" src
+                               "--args" (cat "(\"aarch64-apple-darwin\" \"" o-fpc-off
+                                             "\" t \"\" nil nil nil nil \"all\" t t nil nil 4194304 nil nil \"off\")")
+                               "--" "--fp-contract=fast") ""))
+         (bf (if (fx= (at p-fast 0) 0) (read-file o-fpc-fast) ""))
+         (bo (if (fx= (at p-off 0) 0) (read-file o-fpc-off) ""))
+         (nf (if (fx> (len bf) 0) (a64-fmadd-count bf 0 0) -1))
+         (no (if (fx> (len bo) 0) (a64-fmadd-count bo 0 0) -1))
+         (c3 (check (and (fx= (at p-fast 0) 0) (fx= (at p-off 0) 0) (not (equal bf bo)) (fx= nf 1) (fx= no 0))
+               "xa-compile-air-obj-opts-ir-fpc honors explicit fp-contract before -- over opposite flag after -- (1 vs 0 FMADD)"
+               (cat "rc=" (str (at p-fast 0)) "/" (str (at p-off 0)) " fmadd=" (str nf) "/" (str no) " " (at p-fast 2) " " (at p-off 2))))
+         (o-cli-fast (cat wd "/obj_cli_e2e_fast.o"))
+         (o-cli-off (cat wd "/obj_cli_e2e_off.o"))
+         (e-fast (sh/exec-cmd (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-apple-darwin"
+                                "--lib" "-O2" "--fp-contract=fast" "--file" src "--out-obj" o-cli-fast) ""))
+         (e-off (sh/exec-cmd (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-apple-darwin"
+                               "--lib" "-O2" "--fp-contract=off" "--file" src "--out-obj" o-cli-off) ""))
+         (bef (if (fx= (at e-fast 0) 0) (read-file o-cli-fast) ""))
+         (beo (if (fx= (at e-off 0) 0) (read-file o-cli-off) ""))
+         (nef (if (fx> (len bef) 0) (a64-fmadd-count bef 0 0) -1))
+         (neo (if (fx> (len beo) 0) (a64-fmadd-count beo 0 0) -1))
+         (c4 (check (and (fx= (at e-fast 0) 0) (fx= (at e-off 0) 0) (not (equal bef beo)) (fx= nef 1) (fx= neo 0))
+               "xa-compile-air-obj-cli end-to-end --fp-contract=fast vs off emits 1 vs 0 FMADD"
+               (cat "rc=" (str (at e-fast 0)) "/" (str (at e-off 0)) " fmadd=" (str nef) "/" (str neo) " " (at e-fast 2) " " (at e-off 2)))))
+    (+ c1 c2 c3 c4)))
+
 ;; Check native, baseline AArch64, and both Wasm execution engines.
 (def- suite ((wd str) (alien str) (comp str)) -> i64 (!io !exec !fs !try)
   (let* ((src (cat wd "/contract.aln")) (out (cat wd "/contract.elf"))
@@ -226,8 +301,9 @@
                       (run-case alien comp src out "aarch64-linux" "fast" "-O2" q fast)
                       (raw-fmls-case comp q wd "f32" 4 1319160832)
                       (raw-fmls-case comp q wd "f64" 8 1323355136)))
-              (progn (print "[SKIP] AArch64 contraction: qemu-aarch64 not found") 0))))
-    (if (fx= (+ ir a b c d soft e (wasm-case alien comp src wd "off" off) (wasm-case alien comp src wd "fast" fast)) 0) 0 1)))
+              (progn (print "[SKIP] AArch64 contraction: qemu-aarch64 not found") 0)))
+         (acr (acr-and-obj-cli-fpc-case alien comp wd)))
+    (if (fx= (+ ir a b c d soft e acr (wasm-case alien comp src wd "off" off) (wasm-case alien comp src wd "fast" fast)) 0) 0 1)))
 
 ;; Run in isolated scratch space; the coordinator wires this test into the compiler suite.
 (def xa-cli-main () -> i64 (!io !exec !fs !try)

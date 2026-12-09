@@ -22,6 +22,7 @@
   (list (cons "ext/ml_mobile/ampk_tier_scalar.c" "")
         (cons "ext/ml_mobile/ampk_tier_neon.c" "")
         (cons "ext/ml_mobile/ampk_tier_dotprod.c" "dotprod")
+        (cons "ext/ml_mobile/ampk_tier_i8mm.c" "dotprod+i8mm")
         (cons "ext/ml_mobile/ampk_tiers.c" "")
         (cons "ext/ml_mobile/ampk_cpu.c" "")
         (cons "ext/ml_mobile/ampk_ops_text.c" "")
@@ -37,9 +38,11 @@
         (cons "ext/ml_mobile/ampk_fenv.c" "")))
 
 ;; The production architecture flags of a unit with these features on a HOST_ARCH condition, read from the
-;; Makefile: MLM_ISA for baseline units and MLM_ISA_DOTPROD for DotProd (Section 7.1).
+;; Makefile: MLM_ISA for baseline units, MLM_ISA_DOTPROD for DotProd, and MLM_ISA_I8MM for I8MM (Section 7.1).
 (def- unit-isa ((cnd str) (feat str)) -> (list str) !fs-ro
-  (tc/mk-flags cnd (if (equal feat "dotprod") "MLM_ISA_DOTPROD" "MLM_ISA")))
+  (tc/mk-flags cnd (cond ((equal feat "dotprod+i8mm") "MLM_ISA_I8MM")
+                         ((equal feat "dotprod") "MLM_ISA_DOTPROD")
+                         (t "MLM_ISA"))))
 
 ;; The production flags every build uses (the Makefile's MLM_CFLAGS, Section 5.1) plus the include path.
 (def- base-flags () -> (list str) !fs-ro (tc/prod-flags))
@@ -77,10 +80,12 @@
 (def- required-flags () -> (list (list any))
   (list (list "" "MLM_CFLAGS" (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-fno-lto" "-Wall" "-Wextra" "-Werror"))
         (list "" "MLM_COLD_FLAGS" (list "-Os"))
-        (list "aarch64" "MLM_ISA" (list "-march=armv8-a"))
-        (list "aarch64" "MLM_ISA_DOTPROD" (list "-march=armv8.2-a+dotprod"))
+        (list "aarch64" "MLM_ISA" (list "-march=armv8-a" "-mno-outline-atomics"))
+        (list "aarch64" "MLM_ISA_DOTPROD" (list "-march=armv8.2-a+dotprod" "-mno-outline-atomics"))
+        (list "aarch64" "MLM_ISA_I8MM" (list "-march=armv8.2-a+dotprod+i8mm" "-mno-outline-atomics"))
         (list "arm64" "MLM_ISA" (list "-mcpu=generic" "-march=armv8-a"))
-        (list "arm64" "MLM_ISA_DOTPROD" (list "-mcpu=generic" "-march=armv8.2-a+dotprod"))))
+        (list "arm64" "MLM_ISA_DOTPROD" (list "-mcpu=generic" "-march=armv8.2-a+dotprod"))
+        (list "arm64" "MLM_ISA_I8MM" (list "-mcpu=generic" "-march=armv8.2-a+dotprod+i8mm"))))
 
 ;; True when some word is a machine flag (-march, -mcpu, -mfma and the like).
 (def- any-m-flag ((words (list str))) -> bool
@@ -447,23 +452,27 @@
        "    int32_t s = 0;\n    for (int i = 0; i < n; i++) s += a[i] * b[i];\n    return s;\n}\n"
        "long bump(long *p) { return __atomic_fetch_add(p, 1, __ATOMIC_SEQ_CST); }\n"))
 
-;; Positive canaries: DotProd and LSE code must fail baseline reassembly, and -ffp-contract=fast output must
-;; show fused instructions to the scan. Returns the failure count.
+;; Positive canaries: DotProd and LSE code must fail baseline reassembly, I8MM smmla must fail DotProd-only
+;; reassembly, and -ffp-contract=fast output must show fused instructions to the scan. Returns failures.
 (def- a64-canaries ((cl str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((src (cat dir "/canary.c"))
          (_ (write-file src (canary-src)))
          (feat-s (cat dir "/canary-feat.s"))
          (c1 (to-asm cl (list "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod" "-O2" "-ffreestanding") src feat-s))
          (r1 (if (fx= (at c1 0) 0) (reassemble cl (list "--target=aarch64-linux-gnu" "-march=armv8-a") feat-s dir) (vec 0 "" "")))
+         (i8-s (cat dir "/canary-i8mm.s"))
+         (_ (write-file i8-s "    .text\n    smmla v0.4s, v1.16b, v2.16b\n    ret\n"))
+         (r-i8 (reassemble cl (list "--target=aarch64-linux-gnu" "-mcpu=generic" "-march=armv8-a+dotprod") i8-s dir))
          (fma-s (cat dir "/canary-fma.s"))
          (c2 (to-asm cl (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-O2" "-ffreestanding" "-ffp-contract=fast"
                               "-Iext/ml_mobile") "ext/ml_mobile/ampk_tier_scalar.c" fma-s))
          (fused (if (fx= (at c2 0) 0) (count-insns (s/split-lines (read-file fma-s)) (a64-banned)) 0))
-         (feat-ok (and (fx= (at c1 0) 0) (not (fx= (at r1 0) 0)) (s/contains (at r1 2) "dotprod") (s/contains (at r1 2) "lse")))
+         (feat-ok (and (fx= (at c1 0) 0) (not (fx= (at r1 0) 0)) (s/contains (at r1 2) "dotprod")
+                       (s/contains (at r1 2) "lse") (not (fx= (at r-i8 0) 0))))
          (fma-ok (and (fx= (at c2 0) 0) (fx> fused 0))))
     (if feat-ok
-      (print "[PASS] ISA audit canary: DotProd and LSE code fails baseline reassembly")
-      (print-err "[FAIL] ISA audit canary: DotProd and LSE code passed baseline reassembly"))
+      (print "[PASS] ISA audit canary: DotProd/LSE fail baseline and I8MM smmla fails DotProd-only reassembly")
+      (print-err "[FAIL] ISA audit canary: DotProd, LSE or I8MM smmla passed restricted reassembly"))
     (if fma-ok
       (print (cat "[PASS] ISA audit canary: -ffp-contract=fast output shows " (cat (str fused) " fused instructions")))
       (print-err "[FAIL] ISA audit canary: the scan found no fused instruction in -ffp-contract=fast output"))
@@ -525,10 +534,9 @@
     (s/trim (if (fx< cmt 0) text (sub text 0 cmt)))))
 
 ;; The decoded instructions that must not appear in a shipped object of this host. On AArch64: fused
-;; multiply-adds and estimates, DotProd outside the DotProd unit, I8MM, every LSE atomic (ldaddal and the st*
-;; aliases included), non-hint PAC (ARMv8.0 hint-space NOPs such as paciasp, autiasp, xpaclri and bti are
-;; baseline-safe), FP16 arithmetic (fp16-insn-p) and SVE registers/scalar ops. On x86-64: FMA3/FMA4.
-(def- shipped-bad-p ((ln str) (dotprod-unit bool) (arm bool)) -> bool
+;; multiply-adds and estimates, DotProd outside DotProd/I8MM units, I8MM outside the I8MM unit, every LSE
+;; atomic, non-hint PAC, FP16 arithmetic and SVE. On x86-64: FMA3/FMA4.
+(def- shipped-bad-p ((ln str) (dotprod-unit bool) (i8mm-unit bool) (arm bool)) -> bool
   (let* ((insn (decode-insn ln))
          (words (s/split-ws insn))
          (m (if (pairp words) (car words) ""))
@@ -537,8 +545,8 @@
       (or (has-prefix-in m (a64-banned))
           (has-word (list ".word" ".inst" ".long" ".short" ".byte" "<unknown>" "udf") m)
           (has-word (list "pacia" "pacib" "paciza" "pacizb" "autia" "autib" "autiza" "autizb" "xpaci" "xpacd") m)
-          (and (not dotprod-unit) (has-prefix-in m (list "sdot" "udot")))
-          (has-prefix-in m (list "smmla" "ummla" "usmmla" "usdot" "sudot"))
+          (and (not dotprod-unit) (not i8mm-unit) (has-prefix-in m (list "sdot" "udot")))
+          (and (not i8mm-unit) (has-prefix-in m (list "smmla" "ummla" "usmmla" "usdot" "sudot")))
           (starts-with-any m (list "ldadd" "ldclr" "ldeor" "ldset" "ldsmax" "ldsmin" "ldumax" "ldumin" "swp" "cas"
                                    "stadd" "stclr" "steor" "stset" "stsmax" "stsmin" "stumax" "stumin" "ldapr" "ldapur"
                                    "stlur" "frint32" "frint64" "fjcvtzs" "fcadd" "fcmla" "sqrdmlah" "sqrdmlsh" "bfcvt" "bfdot"
@@ -550,11 +558,11 @@
       (or (s/starts-with m "vfmadd") (s/starts-with m "vfmsub") (s/starts-with m "vfnmadd") (s/starts-with m "vfnmsub")))))
 
 ;; Count the forbidden decoded instructions of one object (objdump -d output lines).
-(def- count-shipped ((lines (list str)) (dotprod-unit bool) (arm bool)) -> i64
+(def- count-shipped ((lines (list str)) (dotprod-unit bool) (i8mm-unit bool) (arm bool)) -> i64
   (cond
     ((null lines) 0)
-    ((shipped-bad-p (car lines) dotprod-unit arm) (fx+ 1 (count-shipped (cdr lines) dotprod-unit arm)))
-    (t (count-shipped (cdr lines) dotprod-unit arm))))
+    ((shipped-bad-p (car lines) dotprod-unit i8mm-unit arm) (fx+ 1 (count-shipped (cdr lines) dotprod-unit i8mm-unit arm)))
+    (t (count-shipped (cdr lines) dotprod-unit i8mm-unit arm))))
 
 ;; The member names of an archive (ar t), sorted, or nil when ar fails.
 (def- archive-members ((ar str) (lib str)) -> (? (list str)) (!io !exec)
@@ -630,7 +638,10 @@
     (let ((r (sh/exec-cmd (list od "-d" (sh/path-join dir (car objs))) "")))
       (if (not (fx= (at r 0) 0))
         (cons acc (cat "objdump failed on " (cat (car objs) (cat ": " (at r 2)))))
-        (scan-objs od dir (cdr objs) arm (fx+ acc (count-shipped (s/split-lines (at r 1)) (s/contains (car objs) "dotprod") arm)))))))
+        (scan-objs od dir (cdr objs) arm
+                   (fx+ acc (count-shipped (s/split-lines (at r 1))
+                                           (s/contains (car objs) "dotprod")
+                                           (s/contains (car objs) "i8mm") arm)))))))
 
 ;; A C source for the decoded-scan canaries: an LSE atomic (ldaddal at -march=armv8.1-a) or FP16 arithmetic.
 (def- scan-canary-src ((fp16 bool)) -> str
@@ -644,31 +655,33 @@
   (let ((gnu (cat "   0:\t1f000000 \tfmadd\ts0, s0, s0, s0" ""))
         (llvm "       0: 1f000000     \tfmadd\ts0, s0, s0, s0")
         (x86 "   0:\tc4 e2 79 a9 c1       \tvfmadd213ss %xmm1,%xmm0,%xmm0"))
-    (if (and (shipped-bad-p gnu nil t) (shipped-bad-p llvm nil t) (shipped-bad-p x86 nil nil)
+    (if (and (shipped-bad-p gnu nil nil t) (shipped-bad-p llvm nil nil t) (shipped-bad-p x86 nil nil nil)
              (equal (decode-insn llvm) "fmadd s0, s0, s0, s0")
-             (not (shipped-bad-p "   0:\t0e21c000 \tsmull\tv0.8h, v0.8b, v1.8b" nil t))
-             (not (shipped-bad-p "   0:\t4e606801 \tsadalp\tv1.4s, v0.8h" nil t))
-             (not (shipped-bad-p "   0:\t1e23c000 \tfcvt\th0, s0" nil t))
-             (not (shipped-bad-p "   0:\t0e216800 \tfcvtn\tv0.4h, v0.4s" nil t))
-             (shipped-bad-p "   0:\t1ef80000 \tfcvtzs\tw0, h0" nil t)
-             (shipped-bad-p "   0:\t1ee22820 \tfadd\th0, h1, h2" nil t)
-             (shipped-bad-p "   0:\t04a00000 \tadd\tz0.s, z0.s, z0.s" nil t)
-             (shipped-bad-p "       0: 6e411c00     \tfmul.8h\tv0, v0, v1" nil t)
-             (shipped-bad-p "       0: 65cab000     \tfcvt\tz0.s, p0/m, z0.d" nil t)
-             (shipped-bad-p "       0: b8bfc000     \tldapr\tw0, [x0]" nil t)
-             (shipped-bad-p "       0: d71f0800     \tbraaz\tx0" nil t)
-             (shipped-bad-p "       0: dac10020     \tpacia\tx0, x1" nil t)
-             (shipped-bad-p "       0: dac11020     \tautia\tx0, x1" nil t)
-             (shipped-bad-p "       0: dac143e0     \txpaci\tx0" nil t)
-             (not (shipped-bad-p "       0: d503233f     \tpaciasp" nil t))
-             (not (shipped-bad-p "       0: d50323bf     \tautiasp" nil t))
-             (not (shipped-bad-p "       0: d503245f     \tbti\tc" nil t))
-             (not (shipped-bad-p "       0: d50320ff     \txpaclri" nil t))
-             (shipped-bad-p "       0: 04bf5020     \trdvl\tx0, #1" nil t)
-             (shipped-bad-p "       0: 54000090     \tbc.eq\t0x10" nil t)
-             (not (shipped-bad-p "       0: 0e612ab5     \txtn\tv21.4h, v21.4s" nil t))
-             (shipped-bad-p "       0: 0000         \t.short\t0x0000" nil t)
-             (shipped-bad-p "       0: 1f           \t.byte\t0x1f" nil t)
+             (not (shipped-bad-p "   0:\t0e21c000 \tsmull\tv0.8h, v0.8b, v1.8b" nil nil t))
+             (not (shipped-bad-p "   0:\t4e606801 \tsadalp\tv1.4s, v0.8h" nil nil t))
+             (not (shipped-bad-p "   0:\t1e23c000 \tfcvt\th0, s0" nil nil t))
+             (not (shipped-bad-p "   0:\t0e216800 \tfcvtn\tv0.4h, v0.4s" nil nil t))
+             (shipped-bad-p "   0:\t4e82a420 \tsmmla\tv0.4s, v1.16b, v2.16b" t nil t)
+             (not (shipped-bad-p "   0:\t4e82a420 \tsmmla\tv0.4s, v1.16b, v2.16b" nil t t))
+             (shipped-bad-p "   0:\t1ef80000 \tfcvtzs\tw0, h0" nil nil t)
+             (shipped-bad-p "   0:\t1ee22820 \tfadd\th0, h1, h2" nil nil t)
+             (shipped-bad-p "   0:\t04a00000 \tadd\tz0.s, z0.s, z0.s" nil nil t)
+             (shipped-bad-p "       0: 6e411c00     \tfmul.8h\tv0, v0, v1" nil nil t)
+             (shipped-bad-p "       0: 65cab000     \tfcvt\tz0.s, p0/m, z0.d" nil nil t)
+             (shipped-bad-p "       0: b8bfc000     \tldapr\tw0, [x0]" nil nil t)
+             (shipped-bad-p "       0: d71f0800     \tbraaz\tx0" nil nil t)
+             (shipped-bad-p "       0: dac10020     \tpacia\tx0, x1" nil nil t)
+             (shipped-bad-p "       0: dac11020     \tautia\tx0, x1" nil nil t)
+             (shipped-bad-p "       0: dac143e0     \txpaci\tx0" nil nil t)
+             (not (shipped-bad-p "       0: d503233f     \tpaciasp" nil nil t))
+             (not (shipped-bad-p "       0: d50323bf     \tautiasp" nil nil t))
+             (not (shipped-bad-p "       0: d503245f     \tbti\tc" nil nil t))
+             (not (shipped-bad-p "       0: d50320ff     \txpaclri" nil nil t))
+             (shipped-bad-p "       0: 04bf5020     \trdvl\tx0, #1" nil nil t)
+             (shipped-bad-p "       0: 54000090     \tbc.eq\t0x10" nil nil t)
+             (not (shipped-bad-p "       0: 0e612ab5     \txtn\tv21.4h, v21.4s" nil nil t))
+             (shipped-bad-p "       0: 0000         \t.short\t0x0000" nil nil t)
+             (shipped-bad-p "       0: 1f           \t.byte\t0x1f" nil nil t)
              (s/contains (string-join (reassemblable (list "       0: 0000         \t.short\t0x0000") nil) "\n") ".error")
              (equal (decode-insn "       0: 1ee12800     \tfadd\th0, h0, h1") "fadd h0, h0, h1"))
       (progn (print "[PASS] decoded-scan fixtures: GNU and LLVM layouts decode; integer NEON and baseline fcvt pass, FP16 and SVE are flagged") 0)
@@ -713,7 +726,7 @@
            (_ (write-file src (scan-canary-src (at c 2))))
            (b (sh/exec-cmd (list cl "--target=aarch64-linux-gnu" (at c 1) "-O2" "-nostdlibinc" "-c" src "-o" obj) ""))
            (r (if (fx= (at b 0) 0) (sh/exec-cmd (list od "-d" obj) "") b))
-           (n (if (fx= (at r 0) 0) (count-shipped (s/split-lines (at r 1)) nil t) 0))
+           (n (if (fx= (at r 0) 0) (count-shipped (s/split-lines (at r 1)) nil nil t) 0))
            (ok (fx> n 0)))
       (if ok
         (print (cat "[PASS] decoded-scan canary: " (cat (at c 0) " is flagged")))
@@ -1049,9 +1062,14 @@
 
 ;; The wasm-ld exports of the text kernels' entry points: the scalar kernels, dispatch and text ops.
 (def- wasm-kernel-exports () -> (list str)
-  (list "--export=ampk_quant_a8_32_scalar" "--export=ampk_dot_q8_0_a8_32_scalar" "--export=ampk_dot_q4_0_a8_32_scalar"
+  (list "--export=ampk_quant_a8_32_scalar" "--export=ampk_quant_a8_256_scalar"
+        "--export=ampk_dot_q8_0_a8_32_scalar" "--export=ampk_dot_q4_0_a8_32_scalar"
         "--export=ampk_dot_q8_0_l1_a8_32_scalar" "--export=ampk_dot_q4_0_l1_a8_32_scalar"
-        "--export=ampk_dot_f32_scalar" "--export=ampk_select_tier" "--export=ampk_find_tier" "--export=ampk_exec_step"))
+        "--export=ampk_dot_q8_0_l2_a8_32_scalar" "--export=ampk_dot_q4_0_l2_a8_32_scalar"
+        "--export=ampk_dot_q4_k_a8_256_scalar" "--export=ampk_dot_q4_k_l3_a8_256_scalar"
+        "--export=ampk_dot_q6_k_a8_256_scalar" "--export=ampk_dot_q6_k_l3_a8_256_scalar"
+        "--export=ampk_dot_f32_scalar" "--export=ampk_select_tier" "--export=ampk_tier_supported"
+        "--export=ampk_find_tier" "--export=ampk_exec_step"))
 
 ;; The wasm-ld exports of every landed entry point: the text kernels, text ops, structural/plan validators,
 ;; state machine, sampler, token decode and environment wrapper.
@@ -1061,12 +1079,14 @@
                 "--export=ampk_validate_plan_full" "--export=ampk_plan_work_bytes" "--export=ampk_per_thread_scratch"
                 "--export=ampk_compute_layout" "--export=ampk_init_roles" "--export=ampk_validate_tokenizer"
                 "--export=ampk_prefill" "--export=ampk_append" "--export=ampk_sample" "--export=ampk_decode"
-                "--export=ampk_reset" "--export=ampk_logits" "--export=ampk_token_bytes" "--export=ampk_verify_hash"
+                "--export=ampk_reset" "--export=ampk_logits" "--export=ampk_token_bytes" "--export=ampk_tokenize"
+                "--export=ampk_verify_hash"
                 "--export=ampk_ffi_open" "--export=ampk_ffi_close" "--export=ampk_ffi_prefill_hex"
                 "--export=ampk_ffi_append" "--export=ampk_ffi_sample" "--export=ampk_ffi_decode"
                 "--export=ampk_ffi_sample_bits" "--export=ampk_ffi_decode_bits" "--export=ampk_ffi_reset"
                 "--export=ampk_ffi_vocab" "--export=ampk_ffi_logit_bits" "--export=ampk_ffi_token_len"
-                "--export=ampk_ffi_token_byte" "--export=ampk_ffi_set_arg_err" "--export=ampk_ffi_last_err"
+                "--export=ampk_ffi_token_byte" "--export=ampk_ffi_tokenize_utf8" "--export=ampk_ffi_tok_out"
+                "--export=ampk_ffi_set_arg_err" "--export=ampk_ffi_last_err"
                 "--export=ampk_ffi_last_err_len" "--export=ampk_ffi_last_err_byte"
                 "--export=ampk_fenv_call" "--export=ampk_fenv_enter" "--export=ampk_fenv_leave" "--export=ampk_fenv_read")))
 
@@ -1119,12 +1139,12 @@
     (fx+ (fenv-report (cat "FP environment test " (cat name (cat " " (car tiers)))) c (list bin (car tiers)))
          (fenv-native-tiers name c bin (cdr tiers)))))
 
-;; The tier dispatch must pick on this host: scalar off AArch64; on AArch64 dotprod or neon as host-dotprod
-;; reports; "" when the probe is unavailable (the native dispatch check is then skipped).
+;; The tier dispatch must pick on this host: scalar off AArch64; on AArch64 i8mm, dotprod or neon.
 (def- native-expected-tier () -> str (!io !fs-ro !exec)
-  (let ((h (host-os-arch)) (dp (host-dotprod)))
+  (let ((h (host-os-arch)) (dp (host-dotprod)) (i8 (tc/host-i8mm)))
     (cond
       ((not (or (equal (cdr h) "aarch64") (equal (cdr h) "arm64"))) "scalar")
+      ((and (fx= dp 1) (fx= i8 1)) "i8mm")
       ((fx= dp 1) "dotprod")
       ((fx= dp 0) "neon")
       (t ""))))
@@ -1144,26 +1164,31 @@
       (let* ((obj (cat dir (cat "/fenv-" (cat name ".o"))))
              (bin (cat dir (cat "/fenv-test-" name)))
              (dp (cat dir (cat "/dotprod-" (cat name ".o"))))
+             (i8 (cat dir (cat "/i8mm-" (cat name ".o"))))
              (base (append (base-flags) (cons "-O2" (host-isa nil))))
              (c0 (sh/exec-cmd (cons cc (append base (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" obj))) ""))
              (c1 (if (fx= (at c0 0) 0)
-                   (sh/exec-cmd (cons cc (append (base-flags) (cons "-O2" (append (host-isa t) (list "-c"
+                   (sh/exec-cmd (cons cc (append (base-flags) (cons "-O2" (append (tc/host-isa-feat "dotprod") (list "-c"
                                                  "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp))))) "")
                    c0))
-             (c2 (if (fx= (at c1 0) 0)
+             (c1b (if (fx= (at c1 0) 0)
+                    (sh/exec-cmd (cons cc (append (base-flags) (cons "-O2" (append (tc/host-isa-feat "i8mm") (list "-c"
+                                                  "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))))) "")
+                    c1))
+             (c2 (if (fx= (at c1b 0) 0)
                    (sh/exec-cmd (cons cc (append base (append (native-units)
-                                                 (append (inputs-of "fenv-hosted") (list dp obj "-o" bin))))) "")
-                   c1))
+                                                 (append (inputs-of "fenv-hosted") (list dp i8 obj "-o" bin))))) "")
+                   c1b))
              (gbin (cat dir (cat "/guard-test-" name)))
-             (c4 (if (fx= (at c1 0) 0)
+             (c4 (if (fx= (at c1b 0) 0)
                    (sh/exec-cmd (cons cc (append base (append (native-units)
-                                                 (append (inputs-of "guard-hosted") (list dp obj "-o" gbin))))) "")
-                   c1))
+                                                 (append (inputs-of "guard-hosted") (list dp i8 obj "-o" gbin))))) "")
+                   c1b))
              (dbin (cat dir (cat "/dispatch-test-" name)))
-             (c3 (if (fx= (at c1 0) 0)
+             (c3 (if (fx= (at c1b 0) 0)
                    (sh/exec-cmd (cons cc (append base (append (native-units)
-                                                 (append (inputs-of "dispatch-hosted") (list dp obj "-o" dbin))))) "")
-                   c1)))
+                                                 (append (inputs-of "dispatch-hosted") (list dp i8 obj "-o" dbin))))) "")
+                   c1b)))
         (fx+ (fx+ (fx+ (fenv-native-tiers name c2 bin (native-tiers))
                        (fx+ (guard-tiers (cat "guard test " name) c4 (list gbin) (native-tiers)) (guard-canary name c4 (list gbin))))
                   (if (fx= (host-dotprod) -1)
@@ -1192,25 +1217,30 @@
 ;; The linker clang uses for freestanding AArch64 builds: $LLD, else ld.lld on PATH, else nil.
 (def- find-lld () -> (? str) (!fs-ro !exec) (tc/find-lld))
 
-;; Link one freestanding AArch64 test program (static, no libc) from main-src and the executor units: the
-;; compile result. The FP wrapper adds -frounding-math and the DotProd unit its own -march.
+;; Link one freestanding AArch64 test program (static, no libc) from main-src and the executor units.
 (def- build-a64-test ((cl str) (lld str) (main-src str) (bin str)) -> (vec any) (!io !fs-ro !exec)
   (let* ((tgt (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding" "-fno-stack-protector" "-O2"))
          (fenv (cat bin "-fenv.o"))
          (dp (cat bin "-dotprod.o"))
+         (i8 (cat bin "-i8mm.o"))
          (c1 (sh/exec-cmd (cons cl (append (base-flags) (append tgt (list "-frounding-math" "-c"
                                            "ext/ml_mobile/ampk_fenv.c" "-o" fenv)))) ""))
          (c2 (if (fx= (at c1 0) 0)
                (sh/exec-cmd (cons cl (append (base-flags) (list "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod"
                                              "-ffreestanding" "-fno-stack-protector" "-O2" "-c" "ext/ml_mobile/ampk_tier_dotprod.c"
                                              "-o" dp))) "")
-               c1)))
-    (if (not (fx= (at c2 0) 0))
-      c2
+               c1))
+         (c3 (if (fx= (at c2 0) 0)
+               (sh/exec-cmd (cons cl (append (base-flags) (list "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod+i8mm"
+                                             "-ffreestanding" "-fno-stack-protector" "-O2" "-c" "ext/ml_mobile/ampk_tier_i8mm.c"
+                                             "-o" i8))) "")
+               c2)))
+    (if (not (fx= (at c3 0) 0))
+      c3
       (sh/exec-cmd (cons cl (append (base-flags) (append tgt (list "-nostdlib" "-static" (cat "--ld-path=" lld)
                                     "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c"
                                     "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c" main-src
-                                    (input-of "nolibc") dp fenv "-o" bin))))
+                                    (input-of "nolibc") dp i8 fenv "-o" bin))))
                    ""))))
 
 ;; fenv_test on AArch64 for every tier, and dispatch under three CPU models, all under qemu-aarch64; or SKIP lines.
@@ -1226,25 +1256,25 @@
                 (dc (build-a64-test cl lld (input-of "dispatch-main") dbin))
                 (gbin (cat dir "/guard-test-a64"))
                 (gc (build-a64-test cl lld (input-of "guard-main") gbin)))
-           (fx+ (fx+ (fx+ (fx+ (guard-tiers "guard test aarch64" gc (list qemu "-cpu" "max" gbin) (list "scalar" "neon" "dotprod"))
+           (fx+ (fx+ (fx+ (fx+ (guard-tiers "guard test aarch64" gc (list qemu "-cpu" "max" gbin) (list "scalar" "neon" "dotprod" "i8mm"))
                                (guard-canary "aarch64" gc (list qemu "-cpu" "max" gbin)))
-                          (fenv-report "FP environment test aarch64 scalar" fc (list qemu "-cpu" "max" fbin "scalar")))
-                     (fx+ (fenv-report "FP environment test aarch64 neon" fc (list qemu "-cpu" "max" fbin "neon"))
-                          (fenv-report "FP environment test aarch64 dotprod" fc (list qemu "-cpu" "max" fbin "dotprod"))))
+                          (fx+ (fenv-report "FP environment test aarch64 scalar" fc (list qemu "-cpu" "max" fbin "scalar"))
+                               (fenv-report "FP environment test aarch64 neon" fc (list qemu "-cpu" "max" fbin "neon"))))
+                     (fx+ (fenv-report "FP environment test aarch64 dotprod" fc (list qemu "-cpu" "max" fbin "dotprod"))
+                          (fenv-report "FP environment test aarch64 i8mm" fc (list qemu "-cpu" "max" fbin "i8mm"))))
                 (fx+ (fenv-report "dispatch test aarch64 cortex-a53" dc (list qemu "-cpu" "cortex-a53" dbin "neon" "0" "0"))
                      (fx+ (fenv-report "dispatch test aarch64 cortex-a76" dc (list qemu "-cpu" "cortex-a76" dbin "dotprod" "1" "0"))
-                          (fenv-report "dispatch test aarch64 max" dc (list qemu "-cpu" "max" dbin "dotprod" "1" "1"))))))))))
+                          (fenv-report "dispatch test aarch64 max" dc (list qemu "-cpu" "max" dbin "i8mm" "1" "1"))))))))))
 
 ;; Unlanded / host-sysroot-stubbed component reservations (Section 7.11):
-;;   - W2 text kernels + JNI/Apple glue reserve (20,000 B: charged directly against the 78,000 B kernel budget)
-;;   - hosted open+pool+ffi reserve (23,200 B: conservative 125% of hosted x86-64 -Os text+data ~18.5 KB, synced with size_report.aln)
-;;   - BPE encode reserve (8,000 B, Wave 2)
+;;   - W2 Apple/Android glue reserve (4,000 B: W2 text kernels + BPE encode are landed & measured)
+;;   - hosted open+pool+ffi reserve (25,500 B: conservative 125% of hosted x86-64 -Os text+data ~20.3 KB, synced with size_report.aln)
 ;;   - speech (14,000 B, Wave 5) + vision (8,000 B, Wave 6) + Metal host & MSL (34,000 B, Wave 4) for full profile.
-(def- kernel-unlanded-reserve () -> i64 20000)
-(def- core-unlanded-reserve () -> i64 31200)
+(def- kernel-unlanded-reserve () -> i64 4000)
+(def- core-unlanded-reserve () -> i64 25500)
 
 (def- unlanded-components ((full bool)) -> (list (pair str i64))
-  (append (list (cons "hosted open/pool/ffi" 23200) (cons "BPE encode" 8000) (cons "W2 text kernels+glue" 20000))
+  (append (list (cons "hosted open/pool/ffi" 25500) (cons "Apple/Android glue" 4000))
           (if full (list (cons "speech front end" 14000) (cons "vision" 8000) (cons "Metal host+MSL" 34000)) nil)))
 
 ;; Combined budget of text kernels (64,000) + attention and norms (14,000) = 78,000 bytes (Section 7.11).
@@ -1367,7 +1397,8 @@
            (bad (or (not (equal (cdr r) "")) (fx> (car r) 0)))
            (allow (if (fx= built 0) (allowlist-units cl od tgt sub-dir (units)) 0))
            (dp (if (and (fx= built 0) (not (s/contains (car (cdr tgt)) "apple")))
-                 (dotprod-uses-sdot od (cat sub-dir "/ampk_tier_dotprod.c.o"))
+                 (fx+ (dotprod-uses-sdot od (cat sub-dir "/ampk_tier_dotprod.c.o"))
+                      (i8mm-uses-smmla od (cat sub-dir "/ampk_tier_i8mm.c.o")))
                  0)))
       (if bad
         (print-err (cat "[FAIL] decoded scan of the AArch64 objects " (cat (car tgt) (cat " " (cat (car opts) (cat ": " (if (equal (cdr r) "")
@@ -1426,39 +1457,60 @@
     (in (function-lines (cdr lines) name t (cons (car lines) acc)))
     (t (function-lines (cdr lines) name nil acc))))
 
-;; The names a function calls with bl (the <name> after the target address), from its decoded lines.
+;; The names a function calls with bl or tail-calls with b (the <name> after the target address), from decoded lines.
 (def- bl-targets ((insns (list str))) -> (list str)
   (if (null insns)
     nil
     (let* ((t1 (car insns)) (lt (string-find t1 "<" 0)) (gt (string-find t1 ">" 0)))
-      (if (and (s/starts-with t1 "bl ") (fx>= lt 0) (fx> gt lt))
-        (let ((nm (sub t1 (fx+ lt 1) gt))) (cons (if (s/contains nm "+") (sub nm 0 (string-find nm "+" 0)) nm) (bl-targets (cdr insns))))
+      (if (and (or (s/starts-with t1 "bl ") (s/starts-with t1 "b ")) (fx>= lt 0) (fx> gt lt))
+        (let ((nm (sub t1 (fx+ lt 1) gt)))
+          (if (s/contains nm "+")
+            (bl-targets (cdr insns))
+            (cons nm (bl-targets (cdr insns)))))
         (bl-targets (cdr insns))))))
 
-;; The sdot instructions of a function plus those of the functions it calls directly (an unoptimized build keeps
-;; the static inline block-sum helper out of line).
-(def- sdot-reach ((ls (list str)) (name str)) -> i64
-  (let ((own (map-decoded (function-lines ls name nil nil))))
-    (fx+ (count-insns own (list "sdot")) (sdot-callees ls (bl-targets own)))))
+;; Transitive DFS counting mnemonic mnem reachable from worklist of intra-object functions (handles -O0 two-hop chains).
+(def- mnem-reach-dfs ((ls (list str)) (work (list str)) (seen (list str)) (mnem str)) -> i64
+  (cond
+    ((null work) 0)
+    ((has-word seen (car work)) (mnem-reach-dfs ls (cdr work) seen mnem))
+    (t (let* ((nm (car work))
+              (own (map-decoded (function-lines ls nm nil nil)))
+              (here (count-insns own (list mnem)))
+              (next (append (bl-targets own) (cdr work))))
+         (fx+ here (mnem-reach-dfs ls next (cons nm seen) mnem))))))
 
-;; The sdot count of each callee.
-(def- sdot-callees ((ls (list str)) (names (list str))) -> i64
-  (if (null names) 0 (fx+ (count-insns (map-decoded (function-lines ls (car names) nil nil)) (list "sdot")) (sdot-callees ls (cdr names)))))
+;; Instructions of mnemonic mnem reachable transitively from name within the object.
+(def- mnem-reach ((ls (list str)) (name str) (mnem str)) -> i64
+  (mnem-reach-dfs ls (list name) nil mnem))
 
-;; Each DotProd dot entry point reaches sdot (in itself or a function it calls), so a table slot pointing at
-;; baseline code or a kernel that lost its sdot path fails. Returns the failure count.
+;; Each DotProd dot entry point reaches sdot; returns the failure count.
 (def- dotprod-uses-sdot ((od str) (obj str)) -> i64 (!io !exec)
   (let* ((d (sh/exec-cmd (list od "-d" obj) ""))
          (ls (s/split-lines (at d 1)))
-         (q8 (sdot-reach ls "ampk_dot_q8_0_a8_32_dotprod"))
-         (q4 (sdot-reach ls "ampk_dot_q4_0_a8_32_dotprod"))
-         (q8l1 (sdot-reach ls "ampk_dot_q8_0_l1_a8_32_dotprod"))
-         (q4l1 (sdot-reach ls "ampk_dot_q4_0_l1_a8_32_dotprod")))
-    (if (and (fx> q8 0) (fx> q4 0) (fx> q8l1 0) (fx> q4l1 0))
-      0
-      (progn (print-err (cat "[FAIL] DotProd entry points without sdot (q8 " (cat (str q8) (cat ", q4 " (cat (str q4)
-                             (cat ", q8l1 " (cat (str q8l1) (cat ", q4l1 " (cat (str q4l1) ")")))))))))
-             1))))
+         (fns (list "ampk_dot_q8_0_a8_32_dotprod" "ampk_dot_q4_0_a8_32_dotprod"
+                    "ampk_dot_q8_0_l1_a8_32_dotprod" "ampk_dot_q4_0_l1_a8_32_dotprod"
+                    "ampk_dot_q8_0_l2_a8_32_dotprod" "ampk_dot_q4_0_l2_a8_32_dotprod"
+                    "ampk_dot_q4_k_a8_256_dotprod" "ampk_dot_q4_k_l3_a8_256_dotprod"
+                    "ampk_dot_q6_k_a8_256_dotprod" "ampk_dot_q6_k_l3_a8_256_dotprod")))
+    (check-fn-mnem ls fns "sdot" "DotProd")))
+
+;; Each I8MM Layout-2 prefill entry point reaches smmla; returns the failure count.
+(def- i8mm-uses-smmla ((od str) (obj str)) -> i64 (!io !exec)
+  (let* ((d (sh/exec-cmd (list od "-d" obj) ""))
+         (ls (s/split-lines (at d 1)))
+         (fns (list "ampk_dot_q8_0_l2_a8_32_i8mm" "ampk_dot_q4_0_l2_a8_32_i8mm")))
+    (check-fn-mnem ls fns "smmla" "I8MM")))
+
+;; Verify every function in fns reaches at least one instruction of mnemonic mnem.
+(def- check-fn-mnem ((ls (list str)) (fns (list str)) (mnem str) (tag str)) -> i64 !io
+  (if (null fns)
+    0
+    (let ((n (mnem-reach ls (car fns) mnem)))
+      (if (fx> n 0)
+        (check-fn-mnem ls (cdr fns) mnem tag)
+        (progn (print-err (cat "[FAIL] " (cat tag (cat " entry point " (cat (car fns) (cat " does not reach " mnem))))))
+               (fx+ 1 (check-fn-mnem ls (cdr fns) mnem tag)))))))
 
 ;; Decoded instruction texts of listing lines.
 (def- map-decoded ((ls (list str))) -> (list str)
@@ -1529,22 +1581,32 @@
 (def- check-unit-lists () -> i64 (!io !fs-ro)
   (let* ((audited (unit-paths (units)))
          (built (append (append (mk-unit-paths (mk-flags "" "MLM_UNITS")) (mk-unit-paths (mk-flags "" "MLM_COLD_UNITS")))
-                        (list "ext/ml_mobile/ampk_tier_dotprod.c" "ext/ml_mobile/ampk_fenv.c")))
+                        (list "ext/ml_mobile/ampk_tier_dotprod.c" "ext/ml_mobile/ampk_tier_i8mm.c" "ext/ml_mobile/ampk_fenv.c")))
          (fails (fx+ (missing-units (ext-c-files) audited built) (check-cold-units))))
     (if (fx= fails 0) (print "[PASS] unit lists: every ext/ml_mobile/*.c is audited and built by the Makefile, the validation units cold at -Os") nil)
     fails))
 
-;; The validation units must be exactly the Makefile's cold units, built by its cold rule with MLM_COLD_FLAGS last
-;; among the optimization flags (Section 7.1); returns the failure count.
+;; True when two word lists share any element.
+(def- lists-overlap-p ((a (list str)) (b (list str))) -> bool
+  (cond ((null a) nil) ((has-word b (car a)) t) (t (lists-overlap-p (cdr a) b))))
+
+;; The validation units must be exactly the Makefile's cold units, disjoint from hot MLM_UNITS, built by
+;; the audited cold rule, and the DotProd/I8MM units must use MLM_ISA_DOTPROD / MLM_ISA_I8MM (Section 7.1).
 (def- check-cold-units () -> i64 (!io !fs-ro)
   (let ((cold (mk-flags "" "MLM_COLD_UNITS"))
+        (hot (mk-flags "" "MLM_UNITS"))
+        (mk (read-file "Makefile"))
         (want (list "ampk_validate" "ampk_plan" "ampk_plan_ops" "ampk_run" "ampk_sample" "ampk_tok" "ampk_pool" "ampk_open" "ampk_ffi"))
-        (rule "$(CC) $(MLM_CFLAGS) $(MLM_COLD_FLAGS) $(MLM_ISA) -I$(MLM_DIR) -c $(MLM_DIR)/$$u.c"))
+        (rule "$(CC) $(MLM_CFLAGS) $(MLM_COLD_FLAGS) $(MLM_ISA) -I$(MLM_DIR) -c $(MLM_DIR)/$$u.c")
+        (dp-rule "$(CC) $(MLM_CFLAGS) $(MLM_ISA_DOTPROD) -I$(MLM_DIR) -c $(MLM_DIR)/ampk_tier_dotprod.c")
+        (i8-rule "$(CC) $(MLM_CFLAGS) $(MLM_ISA_I8MM) -I$(MLM_DIR) -c $(MLM_DIR)/ampk_tier_i8mm.c"))
     (cond
       ((not (equal cold want))
        (print-err (cat "[FAIL] unit lists: MLM_COLD_UNITS is '" (cat (string-join cold " ") (cat "', want '" (cat (string-join want " ") "'"))))) 1)
-      ((not (s/contains (read-file "Makefile") (cat "for u in $(MLM_COLD_UNITS); do " rule))) (print-err "[FAIL] unit lists: the Makefile's cold rule is not the audited one") 1)
-      ((has-word (mk-flags "" "MLM_UNITS") "ampk_validate") (print-err "[FAIL] unit lists: a validation unit is also a hot unit") 1)
+      ((not (s/contains mk (cat "for u in $(MLM_COLD_UNITS); do " rule))) (print-err "[FAIL] unit lists: the Makefile's cold rule is not the audited one") 1)
+      ((not (s/contains mk dp-rule)) (print-err "[FAIL] unit lists: Makefile lacks audited DotProd rule") 1)
+      ((not (s/contains mk i8-rule)) (print-err "[FAIL] unit lists: Makefile lacks audited I8MM rule") 1)
+      ((lists-overlap-p hot cold) (print-err "[FAIL] unit lists: MLM_UNITS and MLM_COLD_UNITS overlap") 1)
       (t 0))))
 
 ;; The paths of the audited units.

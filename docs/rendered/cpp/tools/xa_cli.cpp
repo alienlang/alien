@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 36 fns, 0 structs | 13 effectful]
+// [Alien pure view (cpp) | 38 fns, 0 structs | 14 effectful]
 
 #include <any>
 #include <cstddef>
@@ -674,6 +674,12 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     return "--link-lib";
   } else if (al_equal(k, "link-dirs-rev")) {
     return "--link-dir";
+  } else if (al_equal(k, "a64-lse")) {
+    if (al_equal(al_get(opts, "a64-lse"), "off")) {
+      return "--no-a64-lse";
+    } else {
+      return "--a64-lse";
+    }
   } else {
     return al_cat("--", k);
   }
@@ -782,6 +788,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     return "--check-only cannot be combined with --acr";
   } else if (al_truthy(al_get(opts, "lib"))) {
     return "--check-only cannot be combined with --lib";
+  } else if (al_truthy(al_get(opts, "strict-c-abi"))) {
+    return "--check-only cannot be combined with --strict-c-abi";
   } else if (!(al_is_null(al_get(opts, "assemble")))) {
     return "--check-only cannot be combined with --assemble";
   } else {
@@ -1254,7 +1262,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     ((!(al_is_null(al_get(opts, "manifest")))) ||
       (!(al_is_null(al_get(opts, "minos")))) ||
       (!(al_is_null(al_get(opts, "sdk-version")))))) {
-    return al_cons("compile", al_cat("--acr on ", al_get(opts, "target"), " supports --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size,", " --strict-types and -O2"));
+    return al_cons("compile", al_cat("--acr on ", al_get(opts, "target"), " supports --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size,", " --strict-types, --strict-c-abi and -O2"));
   } else if (al_truthy(xac_acr_obj_target_p(opts)) && al_truthy(al_get(opts, "no-typecheck"))) {
     return al_cons("compile", al_cat("--acr on ", al_get(opts, "target"), " does not support --no-typecheck"));
   } else if (al_truthy(xac_acr_obj_target_p(opts)) &&
@@ -1406,6 +1414,32 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   return al_fx_add(((!(al_is_null(al_get(opts, "bin")))) ? int64_t{1} : int64_t{0}), al_fx_add(((!(al_is_null(al_get(opts, "out-obj")))) ? int64_t{1} : int64_t{0}), al_fx_add(((!(al_is_null(al_get(opts, "link-exe")))) ? int64_t{1} : int64_t{0}), al_fx_add(((!(al_is_null(al_get(opts, "link-shared")))) ? int64_t{1} : int64_t{0}), ((!(al_is_null(al_get(opts, "link-staticlib")))) ? int64_t{1} : int64_t{0})))));
 }
 
+/// Return the first active `--wasm-*` flag name in opts, or nil if none is set.
+// local
+[[nodiscard]] AlVal xac_first_wasm_flag(XacOpts opts) {
+  if (al_truthy(al_get(opts, "wasm-no-eh"))) {
+    return "--wasm-no-eh";
+  } else if (al_truthy(al_get(opts, "wasm-no-simd"))) {
+    return "--wasm-no-simd";
+  } else if (al_truthy(al_get(opts, "wasm-no-tail-call"))) {
+    return "--wasm-no-tail-call";
+  } else if (al_truthy(al_get(opts, "wasm-compact"))) {
+    return "--wasm-compact";
+  } else if (al_truthy(al_get(opts, "wasm-strip"))) {
+    return "--wasm-strip";
+  } else if (al_truthy(al_get(opts, "wasm-embedded"))) {
+    return "--wasm-embedded";
+  } else if (al_truthy(al_get(opts, "wasm-import-memory"))) {
+    return "--wasm-import-memory";
+  } else if (!(al_is_null(al_get(opts, "wasm-min-pages")))) {
+    return "--wasm-min-pages";
+  } else if (!(al_is_null(al_get(opts, "wasm-max-pages")))) {
+    return "--wasm-max-pages";
+  } else {
+    return nullptr;
+  }
+}
+
 /// Return the first active multi-target/object/link flag name in opts, or nil if none is set.
 [[nodiscard]] AlVal xac_first_mt_flag(XacOpts opts) {
   if (!(al_is_null(al_get(opts, "out-obj")))) {
@@ -1418,6 +1452,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     return "--link-staticlib";
   } else if (al_truthy(al_get(opts, "lib"))) {
     return "--lib";
+  } else if (al_truthy(al_get(opts, "strict-c-abi"))) {
+    return "--strict-c-abi";
   } else if (!(al_is_null(al_get(opts, "lib-prefix")))) {
     return "--lib-prefix";
   } else if (!(al_is_null(al_get(opts, "emit-header")))) {
@@ -1434,6 +1470,14 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     return "--link-lib";
   } else if (!(al_is_null(al_get(opts, "link-dirs-rev")))) {
     return "--link-dir";
+  } else if (al_truthy(xac_wasm_flags_p(opts))) {
+    return xac_first_wasm_flag(opts);
+  } else if (!(al_is_null(al_get(opts, "a64-lse")))) {
+    if (al_equal(al_get(opts, "a64-lse"), "off")) {
+      return "--no-a64-lse";
+    } else {
+      return "--a64-lse";
+    }
   } else {
     return nullptr;
   }
@@ -1550,6 +1594,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     return al_cons("run", al_cat("--run is not supported on ", tgt, " (cross-compiled artifact; run it on the target host)"));
   } else if ((!(al_is_null(al_get(opts, "android-api")))) && (!al_truthy(xac_android_target_p(opts)))) {
     return al_cons("cli", al_cat("--android-api is only supported on Android targets (aarch64-linux-android, x86-64-linux-android); got ", tgt));
+  } else if ((!(al_is_null(al_get(opts, "a64-lse")))) && (!al_truthy(xac_any_a64_target_p(opts)))) {
+    return al_cons("cli", al_cat((al_equal(al_get(opts, "a64-lse"), "off") ? "--no-a64-lse" : "--a64-lse"), " is only supported on AArch64 targets; got ", tgt));
   } else if ((!(al_is_null(al_get(opts, "emit-modulemap")))) && al_is_null(al_get(opts, "emit-header"))) {
     return al_cons("cli", "--emit-modulemap requires --emit-header <path>");
   } else if (al_truthy(ios) && (!(al_is_null(al_get(opts, "link-exe"))))) {
@@ -1578,6 +1624,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     return al_cons("cli", "--lib-prefix requires --lib (or --link-shared/--link-staticlib, or an iOS target)");
   } else if ((!(al_is_null(al_get(opts, "emit-header")))) && (!al_truthy(xac_obj_mode_p(opts)))) {
     return al_cons("cli", "--emit-header requires --out-obj, --link-exe, --link-shared, or --link-staticlib");
+  } else if (al_truthy(al_get(opts, "strict-c-abi")) && (!al_truthy(xac_obj_mode_p(opts)))) {
+    return al_cons("cli", "--strict-c-abi requires --out-obj, --link-exe, --link-shared, or --link-staticlib");
   } else if (((!(al_is_null(al_get(opts, "link-libs-rev")))) ||
       (!(al_is_null(al_get(opts, "link-dirs-rev"))))) &&
     al_is_null(al_get(opts, "link-exe")) &&
@@ -1599,6 +1647,29 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     return al_cons("compile", al_cat("--out-elf is not supported on ", tgt, " (", xac_obj_only_hint(opts), ")"));
   } else {
     return nullptr;
+  }
+}
+
+/// Apply ALIEN_A64_LSE=1|0 only for AArch64 compile invocations after non-compile mode conflict checks pass.
+// local
+// effects: (!fs-ro !exec !try)
+[[nodiscard]] XacOpts xac_apply_lse_env(XacOpts opts) {
+  if (al_is_null(al_get(opts, "a64-lse")) &&
+    al_is_null(xac_active_non_compile_flag(opts)) &&
+    (!(al_truthy(al_get(opts, "check-only")))) &&
+    (!(al_truthy(al_get(opts, "assemble")))) &&
+    (!(al_truthy(al_get(opts, "help")))) &&
+    al_truthy(xac_any_a64_target_p(opts))) {
+    const auto lse_env = xac_getenv("ALIEN_A64_LSE");
+    if (al_equal(lse_env, "1")) {
+      return al_put(opts, "a64-lse", "on");
+    } else if (al_equal(lse_env, "0")) {
+      return al_put(opts, "a64-lse", "off");
+    } else {
+      return opts;
+    }
+  } else {
+    return opts;
   }
 }
 
@@ -1629,18 +1700,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   } else {
     return xac_let_ok_with(
       e(al_if(al_truthy(xac_list_contains_p(args, "--json")), [&]() { return xac_emit_json_err("cli", e, int64_t{1}, t0); }, [&]() { return xac_err(e); })),
-      (opts00(xac_host_darwin_result(xac_parse_args_loop(args, xac_default_opts()))))(_args(xac_validate_args(al_get(opts00, "args")))),
+      (opts0(xac_host_darwin_result(xac_parse_args_loop(args, xac_default_opts()))))(_args(xac_validate_args(al_get(opts0, "args")))),
       [&]() -> AlVal {
-        const auto lse_env = al_if(al_is_null(al_get(opts00, "a64-lse")), [&]() { return xac_getenv("ALIEN_A64_LSE"); }, [&]() { return nullptr; });
-        const auto opts0 = [&]() -> AlVal {
-          if (al_equal(lse_env, "1")) {
-            return al_put(opts00, "a64-lse", "on");
-          } else if (al_equal(lse_env, "0")) {
-            return al_put(opts00, "a64-lse", "off");
-          } else {
-            return opts00;
-          }
-        }();
         const auto source_output_err = xac_source_output_conflict_err(opts0);
         const auto ir_err = xac_verify_ir_conflict_err(opts0);
         const auto pre_err = [&]() -> AlVal {
@@ -1708,13 +1769,14 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         if (!al_is_null(pre_err)) {
           return xac_err_opts(opts0, al_head(pre_err), al_tail(pre_err), int64_t{1}, t0);
         } else {
+          const auto opts1 = xac_apply_lse_env(opts0);
           const auto mres = xac_mat_keys(
-            al_if(al_truthy(al_get(opts0, "fmt-in-place")), [&]() { return al_list("file-arg", "aln-file-arg", "jit-aln"); }, [&]() { return al_list("file", "file-arg", "aln-file-arg", "jit-aln"); }),
-            opts0,
+            al_if(al_truthy(al_get(opts1, "fmt-in-place")), [&]() { return al_list("file-arg", "aln-file-arg", "jit-aln"); }, [&]() { return al_list("file", "file-arg", "aln-file-arg", "jit-aln"); }),
+            opts1,
             nullptr
           );
           if (al_is_null(al_head(mres))) {
-            const auto rc = xac_err_opts(opts0, "cli", al_head(al_tail(mres)), int64_t{1}, t0);
+            const auto rc = xac_err_opts(opts1, "cli", al_head(al_tail(mres)), int64_t{1}, t0);
             (void)(xac_rm_temp_dir(al_tail(al_tail(mres))));
             return rc;
           } else {

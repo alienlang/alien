@@ -1860,8 +1860,11 @@ func xaTypBuiltinVec3Arg(hn any, argc any, idx any) any {
 		return 1
 	} else if (alEqual(argc, 1) && alTruthy(xaStrIn(hn, "u8-vec-len", "u8-vec-sum"))) {
 		return "u8-vec"
-	} else if ((alEqual(argc, 2) && alEqual(hn, "u8-vec-ref")) ||
-		(alEqual(argc, 3) && alTruthy(xaStrIn(hn, "u8-vec-set", "u8-vec-find")))) {
+	} else if ((alEqual(argc, 2) &&
+			alTruthy(xaStrIn(hn, "u8-vec-ref", "u8-vec-u16-at", "u8-vec-u32-at", "u8-vec-u56-at"))) ||
+		(alEqual(argc, 3) &&
+			alTruthy(xaStrIn(hn, "u8-vec-set", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56", "u8-vec-find"))) ||
+		(alEqual(argc, 4) && alEqual(hn, "u8-vec-fill"))) {
 		if alEqual(idx, 0) {
 			return "u8-vec"
 		} else {
@@ -1882,6 +1885,12 @@ func xaTypBuiltinVec3Arg(hn any, argc any, idx any) any {
 			return "u8-vec"
 		} else if alEqual(idx, 4) {
 			return "str"
+		} else {
+			return 1
+		}
+	} else if (alEqual(argc, 5) && alEqual(hn, "u8-vec-copy")) {
+		if (alEqual(idx, 0) || alEqual(idx, 2)) {
+			return "u8-vec"
 		} else {
 			return 1
 		}

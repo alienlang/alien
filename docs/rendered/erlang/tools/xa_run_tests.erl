@@ -2902,6 +2902,14 @@ xrt_mt_ml_jobs(Cfg) ->
             Env,
             Wd,
             300
+        ),
+        xrt_cmd_job(
+            "r1-u8-vec-word-copy-fill",
+            "",
+            xrt_aln_script(Repo, "tests/multi_target/r1_u8_vec_word_copy_fill_test.aln", nil),
+            Env,
+            Wd,
+            180
         )
     ].
 

@@ -927,6 +927,9 @@ export function xaUqRo2argP(hn: unknown): unknown {
     "f32-vec-ref",
     "i32-vec-ref",
     "u8-vec-ref",
+    "u8-vec-u16-at",
+    "u8-vec-u32-at",
+    "u8-vec-u56-at",
     "at",
     "get",
     "has",
@@ -1017,6 +1020,8 @@ export function xaUqRoUpdIdx(hn: unknown, argc: unknown): unknown {
     return 7n;
   } else if ((al_equal(argc, 8n) && al_equal(hn, "u8-vec-blit-2d"))) {
     return 0n;
+  } else if ((al_equal(argc, 5n) && al_equal(hn, "u8-vec-copy"))) {
+    return 0n;
   } else if ((al_equal(argc, 7n) && al_equal(hn, "f32-vec-dot-rows"))) {
     return 6n;
   } else if ((al_equal(argc, 6n) && al_truthy(xaStrIn(hn, "u8-vec-hamming-rows", "u8-vec-adc-rows")))) {
@@ -1058,13 +1063,13 @@ export function xaUqDropBorrowNm(bs: unknown, nm: unknown, acc: unknown): unknow
 }
 
 /**
- * Borrows the sibling arguments `ro` of an xa-uq-ro-upd-idx updater must keep alive. `u8-vec-blit-2d` may also read
- * its own bare-symbol destination as the source (an in-place scroll): the runtime reads every source byte before the
- * call's writes reach it, so that borrow is exempt from the consumed-in-sibling check.
+ * Borrows the sibling arguments `ro` of an xa-uq-ro-upd-idx updater must keep alive. `u8-vec-blit-2d` and
+ * `u8-vec-copy` may also read their own bare-symbol destination as the source (an in-place move/scroll): the runtime
+ * reads every source byte before the call's writes reach it, so that borrow is exempt from the consumed-in-sibling check.
  */
 export function xaUqRoUpdBorrows(hn: unknown, ro: unknown, targ: unknown, env: unknown): unknown {
   const bs = xaUqCollectRoBorrows(ro, env, null);
-  if ((al_equal(hn, "u8-vec-blit-2d") && symbolp(targ) && (!(targ === null)))) {
+  if ((al_truthy(xaStrIn(hn, "u8-vec-blit-2d", "u8-vec-copy")) && symbolp(targ) && (!(targ === null)))) {
     return xaUqDropBorrowNm(bs, al_str(targ), null);
   } else {
     return bs;
@@ -1099,7 +1104,16 @@ export function xaUqUpdResultBase(hn: unknown, vbase: unknown): unknown {
     return "f32-vec";
   } else if (al_equal(hn, "i32-vec-set")) {
     return "i32-vec";
-  } else if (al_truthy(xaStrIn(hn, "u8-vec-set", "u8-vec-copy-str", "u8-vec-copy-str-2d"))) {
+  } else if (al_truthy(xaStrIn(
+    hn,
+    "u8-vec-set",
+    "u8-vec-set-u16",
+    "u8-vec-set-u32",
+    "u8-vec-set-u56",
+    "u8-vec-copy-str",
+    "u8-vec-copy-str-2d",
+    "u8-vec-fill"
+  ))) {
     return "u8-vec";
   } else if (al_equal(hn, "vec-set")) {
     return "vec";
@@ -1127,9 +1141,13 @@ export function xaUqUpdTargetIdx(hn: unknown, argc: unknown): unknown {
         al_equal(hn, "f32-vec-set") ||
         al_equal(hn, "i32-vec-set") ||
         al_equal(hn, "u8-vec-set") ||
+        al_equal(hn, "u8-vec-set-u16") ||
+        al_equal(hn, "u8-vec-set-u32") ||
+        al_equal(hn, "u8-vec-set-u56") ||
         al_equal(hn, "u8-vec-copy-str") ||
         al_equal(hn, "map-put") ||
         al_equal(hn, "ffi-read-f64-vec-into!"))) ||
+    (al_equal(argc, 4n) && al_equal(hn, "u8-vec-fill")) ||
     (al_equal(argc, 5n) && al_equal(hn, "u8-vec-copy-str-2d")) ||
     (al_equal(argc, 2n) && (al_equal(hn, "map-del") || al_equal(hn, "del"))))) {
     return 0n;

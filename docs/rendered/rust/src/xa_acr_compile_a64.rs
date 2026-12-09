@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 69 fns, 0 structs | 13 effectful]
+// [Alien pure view (rust) | 70 fns, 0 structs | 14 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1364,6 +1364,12 @@ pub fn xa_acr_a64_check_obj_target(td: Val) -> Val {
 /// nursery-bytes (--gc-size, xa-obj-main-nursery-bytes-td) sizes the main TC nursery of a non-library entry point.
 // !caps: (!jit !io !try)
 pub fn xa_acr_compile_a64_obj_td(forms: Val, td: Val, o2_p: Val, preempt_p: Val, lib_p: Val, lib_pfx: Val, nursery_bytes: Val) -> Val {
+    xa_acr_compile_a64_obj_td_fpc(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nursery_bytes, None)
+}
+
+/// `xa-acr-compile-a64-obj-td` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for CLI fallback).
+// !caps: (!jit !io !try)
+pub fn xa_acr_compile_a64_obj_td_fpc(forms: Val, td: Val, o2_p: Val, preempt_p: Val, lib_p: Val, lib_pfx: Val, nursery_bytes: Val, fp_contract: Val) -> Val {
     let td0 = xa_acr_a64_check_obj_target(td);
     let td1 = xa_acr_lib_td(td0, (if al_truthy(&(lib_p)) { lib_p } else { xa_tgt_ios_p(td0) }));
     let apple_p = xa_tgt_apple_p(td1);
@@ -1371,14 +1377,15 @@ pub fn xa_acr_compile_a64_obj_td(forms: Val, td: Val, o2_p: Val, preempt_p: Val,
     let pthread_p = (if al_truthy(&(apple_p)) { apple_p } else { android_p });
     let lib_p1 = (if al_truthy(&(lib_p)) { lib_p } else { xa_tgt_ios_p(td1) });
     let pfx = (if stringp(lib_pfx) { lib_pfx } else { "" });
-    let s1 = xa_air_m4b_stage1_user_mt_opts(
+    let s1 = xa_air_m4b_stage1_user_mt_fpc(
         forms,
         "all",
         true,
         true,
         o2_p,
-        xa_be_a64_mt_opts_with_lse(xa_mt_opts_mk(td1, true, lib_p1, pfx, None, None), xa_be_a64_cli_lse_p()),
-        preempt_p
+        xa_mt_opts_mk_cli(td1, true, lib_p1, pfx, None, None, xa_be_a64_cli_lse_p()),
+        preempt_p,
+        fp_contract
     );
     let top_fn = nth(0, s1);
     let fn_lbl_map0 = nth(1, s1);
@@ -1576,10 +1583,11 @@ pub fn xa_acr_compile_a64_obj_cli() -> Val {
     };
     let _chk3 = xa_acr_a64_check_obj_target(tgt);
     let forms = xa_obj_read_forms_loop(vec![file_path], None);
-    let __th_1 = _chk3;
-    let __th_2 = xa_obj_main_nursery_bytes_td(opts.get("gc-size"), __th_1);
-    let __th_3 = xa_acr_compile_a64_obj_td(forms, _chk3, o2, true, lib_p, lib_pfx, __th_2);
-    xa_acr_obj_write_outputs(opts, out_obj, __th_3)
+    xa_acr_obj_write_outputs(
+        opts,
+        out_obj,
+        xa_acr_compile_a64_obj_td_fpc(forms, _chk3, o2, true, lib_p, lib_pfx, xa_obj_main_nursery_bytes_td(opts.get("gc-size"), _chk3), opts.get("fp-contract"))
+    )
 }
 
 /// Check that an AArch64 ASM IR list contains zero raw svc instructions.

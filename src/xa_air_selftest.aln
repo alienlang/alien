@@ -2912,9 +2912,17 @@
                e5 (cons "b3-box-placement" e5)))
          ;; B4 emitter descriptor check: exact §7.4 shape + hidden-alias worker-sym on `"closed-world"` workers only,
          ;; XAO7 left unmodified for `xal-decode-xao2` until W13-Z adds the named section.
-         (wmod (xa-air-parse-mod
-                 (car (xa-std-parse-lisp
-                        "(air-module m (func __air_lam_pt-x_f64 ((x f64)) -> (f64) (attrs closed-world) (block entry ((x f64)) (ret x))))"))))
+         (wmod0 (xa-air-parse-mod
+                  (car (xa-std-parse-lisp
+                         "(air-module m (func __air_lam_pt-x_f64 ((x f64)) -> (f64) (block entry ((x f64)) (ret x))))"))))
+         (wfn0 (if (xa-air-err-p wmod0) nil (car (xa-air-mod-funcs (cdr wmod0)))))
+         (wmod (if (null wfn0) wmod0
+                 (xa-air-ok (xa-air-mk-mod "m" nil
+                   (list (xa-air-mk-fn (xa-air-fn-name wfn0) (xa-air-fn-params wfn0) (xa-air-fn-rets wfn0)
+                           (xa-air-fn-effects wfn0) (xa-air-fn-caps wfn0) (xa-air-fn-blocks wfn0)
+                           (xa-air-fn-valtbl wfn0) (xa-air-fn-valord wfn0) (xa-air-fn-blkidx wfn0)
+                           (list "closed-world")))
+                   nil))))
          (umod (xa-air-parse-mod
                  (car (xa-std-parse-lisp
                         "(air-module m (func __air_lam_q_f64 ((x f64)) -> (f64) (block entry ((x f64)) (ret x))))"))))
@@ -2947,8 +2955,36 @@
          (e8 (if (and (fx>= (string-find w64-ev "(5 f64 fp xmm5)" 0) 0)
                       (fx>= (string-find w64-ev "(6 f64 extra (0 fp))" 0) 0)
                       (fx< (string-find w64-ev "xmm6" 0) 0))
-               e7 (cons "win64-mir-dump-ev" e7))))
-    (if (null e8) (list t "xa-air-w13b-selftest") (list nil "xa-air-w13b-selftest" (reverse e8)))))
+               e7 (cons "win64-mir-dump-ev" e7)))
+         (e9 (xa-air-w13b-verify-st e8)))
+    (if (null e9) (list t "xa-air-w13b-selftest") (list nil "xa-air-w13b-selftest" (reverse e9)))))
+
+;; Build a copy of caller function `fc` with `(attr abi abiv)` attached to its first instruction `ci0`.
+(def xa-air-w13b-mk-abi-c (fc cb0 ci0 abiv)
+  (let ((nb (xa-air-mk-blk 0 "e" (xa-air-blk-params cb0)
+              (vec (xa-air-mk-inst (xa-air-inst-dsts ci0) (xa-air-inst-op ci0) (xa-air-inst-args ci0) (xa-air-inst-facts ci0) (xa-air-inst-src ci0) (list (cons "abi" abiv))))
+              (xa-air-blk-term cb0) nil)))
+    (xa-air-mk-fn (xa-air-fn-name fc) (xa-air-fn-params fc) (xa-air-fn-rets fc) (xa-air-fn-effects fc) (xa-air-fn-caps fc) (vec nb) (xa-air-fn-valtbl fc) (xa-air-fn-valord fc) (xa-air-fn-blkidx fc) nil)))
+
+;; M1-Opus unit check: parsed W13-B internal attrs fail `xa-air-verify-str` and inconsistent `(attr abi ...)` fails `xa-air-verify-mod`.
+(def xa-air-w13b-verify-st (acc)
+  (let* ((p-rmv (xa-air-verify-str "(air-module m (func f ((a val)) -> (val) (attrs raw-mv) (block e ((a val)) (ret a))))"))
+         (p-v2 (xa-air-verify-str "(air-module m (func f ((a val)) -> (val) (attrs raw-f64-v2) (block e ((a val)) (ret a))))"))
+         (p-cw (xa-air-verify-str "(air-module m (func f ((a val)) -> (val) (attrs closed-world) (block e ((a val)) (ret a))))"))
+         (pr (xa-air-parse-str "(air-module m (func g ((a val)) -> (val val) (block e ((a val)) (ret a a))) (func c ((a val)) -> (val) (block e ((a val)) (= ((x val) (y val)) (call.u (sym g) a)) (ret x))))"))
+         (fns (if (car pr) (xa-air-mod-funcs (cdr pr)) nil))
+         (fg (nth 0 fns))
+         (fc (nth 1 fns))
+         (fg-rmv (xa-air-mk-fn (xa-air-fn-name fg) (xa-air-fn-params fg) (xa-air-fn-rets fg) (xa-air-fn-effects fg) (xa-air-fn-caps fg) (xa-air-fn-blocks fg) (xa-air-fn-valtbl fg) (xa-air-fn-valord fg) (xa-air-fn-blkidx fg) (list "closed-world" "raw-mv")))
+         (cb0 (vec-ref (xa-air-fn-blocks fc) 0))
+         (ci0 (vec-ref (xa-air-blk-insts cb0) 0))
+         (v-miss (xa-air-verify-mod (xa-air-mk-mod "m" nil (list fg-rmv fc) nil)))
+         (v-bad (xa-air-verify-mod (xa-air-mk-mod "m" nil (list fg-rmv (xa-air-w13b-mk-abi-c fc cb0 ci0 '((raw-f64-v2) (params "val") (rets "val" "val")))) nil)))
+         (v-swap (xa-air-verify-mod (xa-air-mk-mod "m" nil (list fg-rmv (xa-air-w13b-mk-abi-c fc cb0 ci0 '((raw-mv) (rets "val") (params "val" "val")))) nil)))
+         (v-stale (xa-air-verify-mod (xa-air-mk-mod "m" nil (list fg (xa-air-w13b-mk-abi-c fc cb0 ci0 '((raw-mv) (params "val") (rets "val" "val")))) nil)))
+         (e1 (if (and (null (car p-rmv)) (null (car p-v2)) (null (car p-cw))) acc (cons "w13b-reserved-attr-parse" acc)))
+         (e2 (if (and (null (car v-miss)) (null (car v-bad)) (null (car v-swap)) (null (car v-stale))) e1 (cons "w13b-verify-abi-mod" e1))))
+    e2))
 
 ;; Build a string of `n` NUL bytes for minimal XAO7 framing selftest fixtures.
 (def xa-air-st-zeros (n acc)

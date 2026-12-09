@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 44 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 48 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -300,6 +300,131 @@ def xav_a64_chk_d4a_op(ins: list[Any], fn_name: str, idx: int, strict_p: bool) -
                 return (fn_name + "@" + str(idx) + ": invalid " + str(op) + " register operand")
         else:
             return (fn_name + "@" + str(idx) + ": unknown D4a privileged opcode: " + str(op))
+
+# Scan one AArch64 MIR instruction list `insts` for D4a privileged/system opcodes in an unprivileged AIR-bound dump.
+# local
+def xav_a64_unpriv_d4a_insts(insts, fn_name: str, idx: int) -> str | None:
+    if (insts is None):
+        return None
+    else:
+        ins = head(insts)
+        if (pairp(ins) and al_truthy(xav_a64_d4a_priv_op_p(head(ins)))):
+            return (fn_name + "@" + str(idx) + ": forbidden privileged/system instruction in unprivileged AIR-bound MIR: " + str(head(ins)))
+        else:
+            return xav_a64_unpriv_d4a_insts(tail(insts), fn_name, al_wrap((idx + 1)))
+
+# Reject any D4a privileged/system opcode across all AArch64 MIR entries of an unprivileged AIR-bound dump.
+def xav_a64_check_unpriv_d4a_fns(mir_fns) -> str | None:
+    if (mir_fns is None):
+        return None
+    else:
+        fe = head(mir_fns)
+        e = (
+            xav_a64_unpriv_d4a_insts(nth(4, fe), str(nth(0, fe)), 0)
+            if (pairp(fe) and (xav_list_len(fe) >= 5) and pairp(nth(4, fe)))
+            else None
+        )
+        if (not (e is None)):
+            return e
+        else:
+            return xav_a64_check_unpriv_d4a_fns(tail(mir_fns))
+
+# Resolve a base register to its exact `x28` TC offset if it is `x28` or in `tc-ptrs`, else `(values nil 0)`.
+# local
+def xav_a64_tc_base_off(base: int, tc_ptrs: XaiIntIntMap) -> tuple[bool, int]:
+    if al_num_eq(base, 28):
+        return (True, 0)
+    elif (base in tc_ptrs):
+        return (True, tc_ptrs.get(base))
+    else:
+        return (None, 0)
+
+# Verify heap/TC register (`x26`, `x27`, `x28`) and platform register (`x18`) write legality, returning
+# `(values err new-hp-rem)` where every bump of `x27` must prove `x27' <= x26` via `hp-cand` or `hp-rem`.
+# local
+def xav_a64_check_reserved_writes(ins: list[Any], st: list[Any], wmask: int, strict_p: bool, fn_name: str, idx: int) -> tuple[str, int]:
+    op = head(ins)
+    hp_rem = al_at(st, 10)
+    consts = al_at(st, 13)
+    tc_ptrs = al_at(st, 14)
+    flags = al_at(st, 20)
+    if (not al_num_eq((wmask & xav_bit(18)), 0)):
+        return ((fn_name + "@" + str(idx) + ": forbidden write to platform register x18"), 0)
+    elif (not al_num_eq((wmask & xav_bit(28)), 0)):
+        return ((fn_name + "@" + str(idx) + ": forbidden modification of TC register x28"), 0)
+    elif (not al_num_eq((wmask & xav_bit(26)), 0)):
+        if ((not al_truthy(strict_p)) and
+            (al_eq(op, sym("ldr-x")) or al_eq(op, sym("ldur-x"))) and
+            al_num_eq(xav_i1(ins), 26)):
+            is_tc, toff = xav_a64_tc_base_off(xav_i2(ins), tc_ptrs)
+            if (al_truthy(is_tc) and al_num_eq(al_wrap((toff + xav_i3(ins))), 70024)):
+                return ("", 0)
+            else:
+                return ((fn_name + "@" + str(idx) + ": forbidden modification of heap-limit register x26"), 0)
+        else:
+            return ((fn_name + "@" + str(idx) + ": forbidden modification of heap-limit register x26"), 0)
+    elif (not al_num_eq((wmask & xav_bit(27)), 0)):
+        if ((al_eq(op, sym("add-i")) or al_eq(op, sym("add-i12"))) and
+            al_num_eq(xav_i1(ins), 27) and
+            al_num_eq(xav_i2(ins), 27)):
+            step = (al_wrap((xav_i3(ins) * 4096)) if al_eq(op, sym("add-i12")) else xav_i3(ins))
+            if ((step <= 0) or (not al_num_eq((step & 7), 0))):
+                return ((fn_name + "@" + str(idx) + ": unaligned or non-positive heap pointer bump on x27"), 0)
+            elif (step > hp_rem):
+                return ((fn_name + "@" + str(idx) + ": unchecked heap pointer bump on x27 without x26 limit proof"), 0)
+            else:
+                return ("", al_wrap((hp_rem - step)))
+        elif ((al_eq(op, sym("add-r")) or al_eq(op, sym("add-ext"))) and
+            al_num_eq(xav_i1(ins), 27) and
+            al_num_eq(xav_i2(ins), 27) and
+            (xav_i3(ins) in consts)):
+            step = consts.get(xav_i3(ins))
+            if ((step > 0) and al_num_eq((step & 7), 0) and (step <= hp_rem)):
+                return ("", al_wrap((hp_rem - step)))
+            else:
+                return ((fn_name + "@" + str(idx) + ": unchecked heap pointer bump on x27 without x26 limit proof"), 0)
+        elif (al_eq(op, sym("mov-rr")) and
+            al_num_eq(xav_i1(ins), 27) and
+            (xav_i2(ins) < 31) and
+            (not al_num_eq((al_at(st, 9) & xav_bit(xav_i2(ins))), 0))):
+            return ("", 0)
+        elif ((al_eq(op, sym("add-i")) or al_eq(op, sym("add-i12"))) and
+            al_num_eq(xav_i1(ins), 27) and
+            al_num_eq(xav_i2(ins), 0) and
+            (not al_num_eq((flags & 1), 0))):
+            step = (al_wrap((xav_i3(ins) * 4096)) if al_eq(op, sym("add-i12")) else xav_i3(ins))
+            if ((step > 0) and al_num_eq((step & 7), 0) and (step <= hp_rem)):
+                return ("", al_wrap((hp_rem - step)))
+            else:
+                return ((fn_name + "@" + str(idx) + ": unaligned or unchecked batch bump on x27 after rt_alloc"), 0)
+        elif (al_eq(op, sym("add-r")) and
+            al_num_eq(xav_i1(ins), 27) and
+            al_num_eq(xav_i2(ins), 0) and
+            (not al_num_eq((flags & 1), 0)) and
+            (xav_i3(ins) in consts)):
+            step = consts.get(xav_i3(ins))
+            if ((step > 0) and al_num_eq((step & 7), 0) and (step <= hp_rem)):
+                return ("", al_wrap((hp_rem - step)))
+            else:
+                return ((fn_name + "@" + str(idx) + ": unaligned or unchecked batch bump on x27 after rt_alloc"), 0)
+        elif ((not al_truthy(strict_p)) and
+            (al_eq(op, sym("ldr-x")) or al_eq(op, sym("ldur-x"))) and
+            al_num_eq(xav_i1(ins), 27)):
+            is_tc, toff = xav_a64_tc_base_off(xav_i2(ins), tc_ptrs)
+            if (al_truthy(is_tc) and al_num_eq(al_wrap((toff + xav_i3(ins))), 70016)):
+                return ("", 0)
+            else:
+                return ((fn_name + "@" + str(idx) + ": corrupted heap pointer x27"), 0)
+        else:
+            return ((fn_name + "@" + str(idx) + ": corrupted heap pointer x27"), 0)
+    else:
+        if (al_eq(op, sym("bl")) and al_equal(xav_i1(ins), "rt_alloc")):
+            k = (consts.get(0) if (0 in consts) else 0)
+            return ("", (k if ((k > 0) and (k <= 32768) and al_num_eq((k & 7), 0)) else 0))
+        elif (al_eq(op, sym("bl")) or al_eq(op, sym("blr"))):
+            return ("", 0)
+        else:
+            return ("", hp_rem)
 
 # Per-instruction policy of the AArch64 step: reject D4a privileged ops under `--strict-unpriv`, refuse any FP/SIMD
 # load that may read a saved frame link or a private TC word, then run `xav-a64-check-inst-policy`. "" or why.

@@ -43,7 +43,30 @@ static int32_t ffi_dist_map_err(const RtState *st, const char *errcode) {
     return ffi_gpu_code_status(errcode);
 }
 
-/* Validates handles, backend match, dtype, non-mmap/kv-pool/Metal, and full byte-range non-overlap. */
+/* Validates one tensor slot's backing size, nullness, natural alignment, and address range. */
+static int32_t ffi_dist_validate_backing(const RtSlot *s, const char *name) {
+    size_t eb = rt_dtype_size(s->dtype);
+    if (eb == 0 || s->numel < 0 || (uint64_t)s->numel > SIZE_MAX / eb ||
+        s->nbytes != (size_t)s->numel * eb || (!s->is_external && s->nbytes > s->alloc_bytes)) {
+        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG alltoall %s has malformed tensor backing", name);
+    }
+    if (s->nbytes > 0) {
+        if (s->is_cuda) {
+            if (!s->dev_ptr || ((uint64_t)s->dev_ptr % eb) != 0 ||
+                s->nbytes > UINT64_MAX - (uint64_t)s->dev_ptr) {
+                return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG alltoall %s misaligned or null CUDA buffer", name);
+            }
+        } else {
+            uintptr_t p = (uintptr_t)s->host_ptr;
+            if (!s->host_ptr || (p % eb) != 0 || s->nbytes > UINTPTR_MAX - p) {
+                return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG alltoall %s misaligned or null host buffer", name);
+            }
+        }
+    }
+    return RT_FFI_OK;
+}
+
+/* Validates handles, backend match, dtype, non-mmap/kv-pool/Metal, backing, and non-overlap. */
 static int32_t ffi_dist_validate_slots(const RtState *st, uint64_t in_h, uint64_t out_h,
                                        bool require_same_numel, RtSlot **out_in, RtSlot **out_out) {
     RtSlot *in = rt_lookup_handle((RtState *)st, in_h);
@@ -60,6 +83,10 @@ static int32_t ffi_dist_validate_slots(const RtState *st, uint64_t in_h, uint64_
     if (in->dtype != out->dtype) {
         return ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE alltoall input/output dtype mismatch");
     }
+    int32_t brc = ffi_dist_validate_backing(in, "in");
+    if (brc != RT_FFI_OK) return brc;
+    brc = ffi_dist_validate_backing(out, "out");
+    if (brc != RT_FFI_OK) return brc;
     if (require_same_numel && in->numel != out->numel) {
         return ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE alltoall input/output numel mismatch (%" PRId64 " vs %" PRId64 ")",
                         in->numel, out->numel);

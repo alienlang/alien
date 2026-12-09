@@ -145,7 +145,7 @@ def _emit_epilogue_act_f32(reg: str, mode_reg: str) -> str:
         # Tanh-approx GELU: x * sigmoid(2*sqrt(2/pi) * (x + 0.044715*x^3))
         f"  mul.f32 %ft0, {reg}, {reg}; mul.f32 %ft0, %ft0, {reg};\n"
         f"  fma.rn.f32 %ft0, %ft0, 0f3D372713, {reg};\n"
-        f"  mul.f32 %ft0, %ft0, 0fC01357A8; min.f32 %ft0, %ft0, 0f42FC0000; max.f32 %ft0, %ft0, 0fC2FC0000;\n"
+        f"  mul.f32 %ft0, %ft0, 0fC0135761; min.f32 %ft0, %ft0, 0f42FC0000; max.f32 %ft0, %ft0, 0fC2FC0000;\n"
         f"  ex2.approx.ftz.f32 %ft0, %ft0; add.f32 %ft0, %ft0, 0f3F800000; rcp.approx.ftz.f32 %ft0, %ft0;\n"
         f"  mul.f32 {reg}, {reg}, %ft0;\n"
         f"L_ACT_DONE_{reg[1:]}:\n"
@@ -285,17 +285,17 @@ def emit_sm90a_jagged_attn_fwd_ptx(
     sm_lines.append("  mov.f32 %f_rm0, 0fFF800000; mov.f32 %f_rm1, 0fFF800000;")
     for nt in range(8):
         sm_lines.append(
-            f"  max.f32 %f_rm0, %f_rm0, %s_{4*nt+0}; max.f32 %f_rm0, %f_rm0, %s_{4*nt+1};\n"
-            f"  max.f32 %f_rm1, %f_rm1, %s_{4*nt+2}; max.f32 %f_rm1, %f_rm1, %s_{4*nt+3};"
+            f"  max.NaN.f32 %f_rm0, %f_rm0, %s_{4*nt+0}; max.NaN.f32 %f_rm0, %f_rm0, %s_{4*nt+1};\n"
+            f"  max.NaN.f32 %f_rm1, %f_rm1, %s_{4*nt+2}; max.NaN.f32 %f_rm1, %f_rm1, %s_{4*nt+3};"
         )
     # 4-thread horizontal reduction (csub 0..3 -> xor 2, xor 1)
     sm_lines.append(
-        "  shfl.sync.bfly.b32 %ft0, %f_rm0, 2, 31, 0xffffffff; max.f32 %f_rm0, %f_rm0, %ft0;\n"
-        "  shfl.sync.bfly.b32 %ft0, %f_rm0, 1, 31, 0xffffffff; max.f32 %f_rm0, %f_rm0, %ft0;\n"
-        "  shfl.sync.bfly.b32 %ft0, %f_rm1, 2, 31, 0xffffffff; max.f32 %f_rm1, %f_rm1, %ft0;\n"
-        "  shfl.sync.bfly.b32 %ft0, %f_rm1, 1, 31, 0xffffffff; max.f32 %f_rm1, %f_rm1, %ft0;\n"
-        "  max.f32 %f_nm0, %f_m0, %f_rm0; max.f32 %f_nm1, %f_m1, %f_rm1;\n"
-        "  setp.gt.f32 %p_v0, %f_nm0, 0fFF000000; setp.gt.f32 %p_v1, %f_nm1, 0fFF000000;\n"
+        "  shfl.sync.bfly.b32 %ft0, %f_rm0, 2, 31, 0xffffffff; max.NaN.f32 %f_rm0, %f_rm0, %ft0;\n"
+        "  shfl.sync.bfly.b32 %ft0, %f_rm0, 1, 31, 0xffffffff; max.NaN.f32 %f_rm0, %f_rm0, %ft0;\n"
+        "  shfl.sync.bfly.b32 %ft0, %f_rm1, 2, 31, 0xffffffff; max.NaN.f32 %f_rm1, %f_rm1, %ft0;\n"
+        "  shfl.sync.bfly.b32 %ft0, %f_rm1, 1, 31, 0xffffffff; max.NaN.f32 %f_rm1, %f_rm1, %ft0;\n"
+        "  max.NaN.f32 %f_nm0, %f_m0, %f_rm0; max.NaN.f32 %f_nm1, %f_m1, %f_rm1;\n"
+        "  setp.gtu.f32 %p_v0, %f_nm0, 0fFF000000; setp.gtu.f32 %p_v1, %f_nm1, 0fFF000000;\n"
         "  mov.f32 %f_al0, 0f3F800000; mov.f32 %f_al1, 0f3F800000;\n"
         "  sub.f32 %ft0, %f_m0, %f_nm0; mul.f32 %ft0, %ft0, 0f3FB8AA3B;\n"
         "  @%p_v0 ex2.approx.ftz.f32 %f_al0, %ft0;\n"
@@ -464,7 +464,7 @@ def emit_sm90a_jagged_attn_fwd_ptx(
         ep_lines.append("  selp.f32 %ft0, 0f3F800000, 0f3B800000, %p_hstu;")  # 1.0 HSTU / 1/256 Softmax
         ep_lines.append("  mul.f32 %f_osc, %f_osc, %ft0;")
     ep_lines.append(
-        "  setp.gt.f32 %p_l0v, %f_l0, 0f00000000; setp.gt.f32 %p_l1v, %f_l1, 0f00000000;\n"
+        "  setp.gtu.f32 %p_l0v, %f_l0, 0f00000000; setp.gtu.f32 %p_l1v, %f_l1, 0f00000000;\n"
         "  mov.f32 %f_inv0, 0f00000000; mov.f32 %f_inv1, 0f00000000;\n"
         "  @%p_l0v rcp.rn.f32 %f_inv0, %f_l0; @%p_l1v rcp.rn.f32 %f_inv1, %f_l1;\n"
         "  selp.f32 %f_inv0, %f_osc, %f_inv0, %p_hstu; selp.f32 %f_inv1, %f_osc, %f_inv1, %p_hstu;\n"
@@ -939,16 +939,16 @@ def emit_fallback_jagged_attn_fwd_ptx(
     ms_lines.append("  @%p_hstu bra L_FB_HSTU;\n  mov.f32 %f_rm0, 0fFF800000; mov.f32 %f_rm1, 0fFF800000;")
     for nt in range(4):
         ms_lines.append(
-            f"  max.f32 %f_rm0, %f_rm0, %s_{nt}_0; max.f32 %f_rm0, %f_rm0, %s_{nt}_1;\n"
-            f"  max.f32 %f_rm1, %f_rm1, %s_{nt}_2; max.f32 %f_rm1, %f_rm1, %s_{nt}_3;"
+            f"  max.NaN.f32 %f_rm0, %f_rm0, %s_{nt}_0; max.NaN.f32 %f_rm0, %f_rm0, %s_{nt}_1;\n"
+            f"  max.NaN.f32 %f_rm1, %f_rm1, %s_{nt}_2; max.NaN.f32 %f_rm1, %f_rm1, %s_{nt}_3;"
         )
     ms_lines.append(
-        "  shfl.sync.bfly.b32 %ft0, %f_rm0, 2, 31, 0xffffffff; max.f32 %f_rm0, %f_rm0, %ft0;\n"
-        "  shfl.sync.bfly.b32 %ft0, %f_rm0, 1, 31, 0xffffffff; max.f32 %f_rm0, %f_rm0, %ft0;\n"
-        "  shfl.sync.bfly.b32 %ft0, %f_rm1, 2, 31, 0xffffffff; max.f32 %f_rm1, %f_rm1, %ft0;\n"
-        "  shfl.sync.bfly.b32 %ft0, %f_rm1, 1, 31, 0xffffffff; max.f32 %f_rm1, %f_rm1, %ft0;\n"
-        "  max.f32 %f_nm0, %f_m0, %f_rm0; max.f32 %f_nm1, %f_m1, %f_rm1;\n"
-        "  setp.gt.f32 %p_v0, %f_nm0, 0fFF000000; setp.gt.f32 %p_v1, %f_nm1, 0fFF000000;\n"
+        "  shfl.sync.bfly.b32 %ft0, %f_rm0, 2, 31, 0xffffffff; max.NaN.f32 %f_rm0, %f_rm0, %ft0;\n"
+        "  shfl.sync.bfly.b32 %ft0, %f_rm0, 1, 31, 0xffffffff; max.NaN.f32 %f_rm0, %f_rm0, %ft0;\n"
+        "  shfl.sync.bfly.b32 %ft0, %f_rm1, 2, 31, 0xffffffff; max.NaN.f32 %f_rm1, %f_rm1, %ft0;\n"
+        "  shfl.sync.bfly.b32 %ft0, %f_rm1, 1, 31, 0xffffffff; max.NaN.f32 %f_rm1, %f_rm1, %ft0;\n"
+        "  max.NaN.f32 %f_nm0, %f_m0, %f_rm0; max.NaN.f32 %f_nm1, %f_m1, %f_rm1;\n"
+        "  setp.gtu.f32 %p_v0, %f_nm0, 0fFF000000; setp.gtu.f32 %p_v1, %f_nm1, 0fFF000000;\n"
         "  mov.f32 %f_al0, 0f3F800000; mov.f32 %f_al1, 0f3F800000;\n"
         "  sub.f32 %ft0, %f_m0, %f_nm0; mul.f32 %ft0, %ft0, 0f3FB8AA3B; @%p_v0 ex2.approx.ftz.f32 %f_al0, %ft0;\n"
         "  sub.f32 %ft0, %f_m1, %f_nm1; mul.f32 %ft0, %ft0, 0f3FB8AA3B; @%p_v1 ex2.approx.ftz.f32 %f_al1, %ft0;\n"
@@ -1023,7 +1023,7 @@ def emit_fallback_jagged_attn_fwd_ptx(
     if native_fp8:
         ep.append("  selp.f32 %ft0, 0f3F800000, 0f3B800000, %p_hstu; mul.f32 %f_osc, %f_osc, %ft0;")
     ep.append(
-        "  setp.gt.f32 %p_l0v, %f_l0, 0f00000000; setp.gt.f32 %p_l1v, %f_l1, 0f00000000;\n"
+        "  setp.gtu.f32 %p_l0v, %f_l0, 0f00000000; setp.gtu.f32 %p_l1v, %f_l1, 0f00000000;\n"
         "  mov.f32 %f_inv0, 0f00000000; mov.f32 %f_inv1, 0f00000000;\n"
         "  @%p_l0v rcp.rn.f32 %f_inv0, %f_l0; @%p_l1v rcp.rn.f32 %f_inv1, %f_l1;\n"
         "  selp.f32 %f_inv0, %f_osc, %f_inv0, %p_hstu; selp.f32 %f_inv1, %f_osc, %f_inv1, %p_hstu;\n"
@@ -2294,6 +2294,8 @@ static inline CUresult rt_cuda_sm90a_grouped_gemm(
     if (!st || !ws || !ws->initialized || !x || !w_gnk || !offsets_i32 || !out ||
         G < 0 || total_M < 0 || K < 0 || N < 0 || !isfinite(ab_scale) || !isfinite(out_inv_scale) ||
         (unsigned)epilogue > 3u)
+        return RT_SM90_CUDA_EINVAL;
+    if (in_dt == RT_SM90_DT_BF16 && ((((uint64_t)x | (uint64_t)w_gnk) & 1ULL) != 0ULL))
         return RT_SM90_CUDA_EINVAL;
     if ((((uint64_t)offsets_i32 | (uint64_t)alpha_f32_or_zero) & 3ULL) != 0ULL)
         return RT_SM90_CUDA_EINVAL;

@@ -273,7 +273,7 @@ func xaAirXaoX64FlattenIrsAcr(_ irs: Any?, _ fns: Any?, _ mod: Any?, _ objid: An
         let opt1 = (preemptP != nil ? xaAcrInlinePollX64(opt0, fname, nil) : opt0)
         let _ver = ({
             if preemptP != nil {
-                let vr = xaAcrVerifyPostRaCfgNorm(fname, opt1, jtblMap, nil)
+                let vr = xaAcrVerifyPostRaCfgNormPfx(fname, opt1, jtblMap, nil, objid)
                 if (pairp(vr) && vr.0 != nil) {
                     return true
                 } else {
@@ -590,7 +590,7 @@ func xaCompileXaoAirX64CoreFmt(_ forms0: Any?, _ objid: Any?, _ extalist: Any?, 
     let tPl = (xaAirErrP(tRes) != nil ? fatalError(tRes.1) : tRes.1)
     let tIrs = nth(0, tPl)
     let cmod0c = xaCmodUpd(nth(1, tPl), _code, nil)
-    let jtblMap = (preemptP != nil ? xaAcrExtractJtbls(xaCmodXcmdata(cmod0c), nil, nil, [:]) : nil)
+    let jtblMap = (preemptP != nil ? xaAcrExtractJtblsPfx(xaCmodXcmdata(cmod0c), nil, nil, [:], objid + "xjtbl_") : nil)
     let uFlat = (acrMode != nil ? xaAirXaoX64FlattenIrsAcr(uIrs, fSp.0, cmod0c, objid, preemptP, jtblMap, nil, 0) : (xaAirXaoX64FlattenIrs(uIrs, cmod0c, nil), 0))
     let btEndLbl = objid + "xbt_end"
     let tFlat = ({
@@ -1985,13 +1985,19 @@ func xaXifDefTriggers(_ defs: Any?, _ acc: Any?) -> Any? {
     }
 }
 
-/// Collect `mod:<name>` triggers for top-level `(module <name> ...)` blocks so importers pull their metas.
+/// Collect `mod:<name>` triggers for top-level `(module <name> ...)` blocks and preserved `__xa_mod_meta` records.
 func xaXifModTriggers(_ forms: Any?, _ seen: Any?, _ acc: Any?) -> Any? {
     if forms == nil {
         return (seen, acc)
     } else {
         let f = forms.0
-        if (pairp(f) && symbolp(f.0) && stringDowncase(String(f.0)) == "module" && pairp(f.1)) {
+        if (pairp(f) &&
+            symbolp(f.0) &&
+            ({
+                let hn = stringDowncase(String(f.0))
+                return (hn == "module" || hn == "__xa_mod_meta")
+            }()) &&
+            pairp(f.1)) {
             let mp = stringDowncase(String(nth(1, f)))
             if (xaAvlGet(mp, seen)) == nil {
                 return xaXifModTriggers(forms.1, xaAvlPut(mp, true, seen), ("mod:" + mp, acc))
@@ -2178,8 +2184,8 @@ func xaXifExpandMacForms(_ forms0: Any?, _ ifm: Any?, _ partial: Any?) -> Any? {
 /// and `pins` (linker `__xa_data_base` forms) fix the tag bases of the unit's own `data` declarations.
 // !caps: (!jit !try)
 func xaXaoIfaceCore(_ forms0: Any?, _ ifm: Any?, _ pins: Any?, _ partial: Any?, _ xmeP: Any?) -> Any? {
-    let tp0 = (xmeP != nil ? xaModXaoPrivmeta(forms0) : (forms0, nil))
-    let forms0b = xaNtDesugarForms(tp0.0)
+    let tp0 = (xmeP != nil ? xaModXaoXmeMeta(forms0) : [forms0, nil, nil])
+    let forms0b = xaNtDesugarForms(nth(0, tp0))
     let _pgchk = xaUmacChkPrognDefmacroLoop(xaUmacTagForms(forms0b, nil, nil))
     let hasMac = xaUmacHasDefmacroP(forms0b)
     let hasMod = (hasMac != nil ? nil : xaModHasFormsP(forms0b))
@@ -2193,8 +2199,10 @@ func xaXaoIfaceCore(_ forms0: Any?, _ ifm: Any?, _ pins: Any?, _ partial: Any?, 
         }
     }())
     let uif = (xaModHasFormsP(forms0b) != nil ? xaModUnitIface(forms0b, ifm) : (nil, nil))
-    let modMetas = uif.0
-    let privmap = (tp0.1 == nil ? uif.1 : xaModPrivUnion(xaAvlKeysStk([tp0.1], nil), tp0.1, uif.1))
+    let xmeMods = nth(2, tp0)
+    let modMetas = (xmeMods == nil ? uif.0 : xaAppendFast(uif.0, xmeMods))
+    let xmePriv = nth(1, tp0)
+    let privmap = (xmePriv == nil ? uif.1 : xaModPrivUnion(xaAvlKeysStk([xmePriv], nil), xmePriv, uif.1))
     let tares = xaTaXifExpandIf(mforms0, ifm)
     let mforms = tares.0
     let tmetas = tares.1
@@ -2272,7 +2280,7 @@ func xaXaoIfaceCore(_ forms0: Any?, _ ifm: Any?, _ pins: Any?, _ partial: Any?, 
         tgen,
         xaTrmFormTriggers(mforms, xaXifDefTriggers(gdefs, xaXifMetaTriggers(pubMetas, nil)))
     )
-    let mtrig = xaXifModTriggers(forms0b, nil, trigs0)
+    let mtrig = xaXifModTriggers((xmeMods == nil ? forms0b : xaAppendFast(forms0b, xmeMods)), nil, trigs0)
     let trigs = xaXifSlashModTriggers(trigs0, mtrig.0, mtrig.1)
     let tline = xaJoinRev(("\n", xaXifJoinNames(trigs, ["T"])))
     let mlines = xaXifMetaLines(metas, nil)
@@ -4306,23 +4314,26 @@ func xaXaoCollectPubDefs(_ forms: Any?, _ acc: Any?) -> Any? {
                 let hinfo = xaParseTypeHdr(nth(1, f), "Struct error")
                 let sn = nth(0, hinfo)
                 let fields = xaMacStructFieldsInWith(f, nil, xaStrListToAvl(nth(2, hinfo), nil))
-                let __th_1 = xaAvlPut(sn, true, xaAvlPut("make-" + sn, true, xaAvlPut(sn + "-p", true, acc)))
+                let __th_1 = xaAvlPut(
+                    "@t:" + sn,
+                    true,
+                    xaAvlPut(sn, true, xaAvlPut("make-" + sn, true, xaAvlPut(sn + "-p", true, acc)))
+                )
                 let __th_2 = xaUmacAddStructOps(sn, fields, true, __th_1)
                 return xaXaoCollectPubDefs(forms.1, __th_2)
             } else if (hn == "data" &&
                 xaListLen(f) >= 3 &&
                 (symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp((nth(1, f)).0)))) {
                 let tn = nth(0, xaParseTypeHdr(nth(1, f), "Data error"))
-                let __th_1 = xaAvlPut(tn, true, xaAvlPut(tn + "-p", true, acc))
+                let __th_1 = xaAvlPut("@t:" + tn, true, xaAvlPut(tn, true, xaAvlPut(tn + "-p", true, acc)))
                 let __th_2 = xaUmacAddDataOps(f.1.1, true, __th_1)
-                return xaXaoCollectPubDefs(forms.1, __th_2)
+                let __th_3 = xaXaoAddDataTypeTags(f.1.1, __th_2)
+                return xaXaoCollectPubDefs(forms.1, __th_3)
             } else if (hn == "type" &&
                 xaListLen(f) == 3 &&
                 (symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp((nth(1, f)).0)))) {
-                return xaXaoCollectPubDefs(
-                    forms.1,
-                    xaAvlPut(nth(0, xaParseTypeHdr(nth(1, f), "Type error")), true, acc)
-                )
+                let tn = nth(0, xaParseTypeHdr(nth(1, f), "Type error"))
+                return xaXaoCollectPubDefs(forms.1, xaAvlPut("@t:" + tn, true, xaAvlPut(tn, true, acc)))
             } else {
                 return xaXaoCollectPubDefs(forms.1, acc)
             }
@@ -4366,7 +4377,7 @@ func xaXaoCollectTodoExtRefs(_ todo: Any?, _ hmap: Any?, _ tmap: Any?, _ mmap: A
     }
 }
 
-/// Record all non-local evaluated references across a self-contained macro unit's reachable local helpers.
+/// Record all non-local evaluated and ADT/type-pattern references across a macro unit's reachable local helpers.
 func xaXaoCollectHelpersExtRefs(_ helpers: Any?, _ hmap: Any?, _ tmap: Any?, _ mmap: Any?, _ acc: Any?) -> Any? {
     if helpers == nil {
         if acc == nil {
@@ -4382,13 +4393,9 @@ func xaXaoCollectHelpersExtRefs(_ helpers: Any?, _ hmap: Any?, _ tmap: Any?, _ m
         let hlex = (isDef != nil ? xaUmacBindPsAvl(nth(2, hf), nil) : nil)
         let hsyms0 = (isDef != nil ? xaUmacTagValSyms(xaUmacScanEvalSyms(xaUmacPushLexList(hbody, hlex, nil), nil), nil) : nil)
         let hsyms = xaRevPrepend(xaXaoTaggedExtraSyms(hf, hmap), hsyms0)
-        return xaXaoCollectHelpersExtRefs(
-            helpers.1,
-            hmap,
-            tmap,
-            mmap,
-            xaXaoCollectTodoExtRefs(hsyms, hmap, tmap, mmap, acc)
-        )
+        let acc1 = xaXaoCollectTodoExtRefs(hsyms, hmap, tmap, mmap, acc)
+        let acc2 = (isDef != nil ? xaXaoPutTypeExtSyms(xaUmacAllSymsLoop([hbody], nil), hmap, tmap, acc1) : acc1)
+        return xaXaoCollectHelpersExtRefs(helpers.1, hmap, tmap, mmap, acc2)
     }
 }
 
@@ -4421,15 +4428,34 @@ func xaXaoUnitPreludeSlice(_ uforms: Any?, _ uidStr: Any?) -> Any? {
         let tmap = nth(2, p2)
         let pubRaw = (nth(3, p2)).1
         if tmacs0 == nil {
-            return [["xao-unit-pre", types, mods, nil, nil, nil, pubDefs, nil]]
+            return [
+                [
+                    "xao-unit-pre",
+                    types,
+                    mods,
+                    nil,
+                    nil,
+                    nil,
+                    pubDefs,
+                    (hasm != nil ? (xaXaoPrivMacExtRefs(u0, typesAvl)).0 : nil)
+                ]
+            ]
         } else if (xaXaoMacgenSet(tmacs0, nil)) != nil {
             return [["xao-unit-pre", types, mods, true, nil, true, pubDefs, nil]]
         } else {
             let mmap0 = xaXaoIndexMacMap(tmacs0, nil)
             let todo0 = xaXaoSeedMacSyms(tmacs0, hmap, tmap, nil)
             let helpers0 = xaXaoReachAll(todo0, hmap, tmap, mmap0, (nil, nil), (nil, nil), nil, nil)
-            let ext0 = xaXaoCollectTodoExtRefs(todo0, hmap, tmap, mmap0, nil)
-            let extRefs = xaXaoCollectHelpersExtRefs(helpers0, hmap, tmap, mmap0, ext0)
+            let ext0 = xaXaoCollectMacTypeExtRefs(
+                tmacs0,
+                hmap,
+                tmap,
+                xaXaoCollectTodoExtRefs(todo0, hmap, tmap, mmap0, nil)
+            )
+            let extRefs = xaAppendFast(
+                xaXaoCollectHelpersExtRefs(helpers0, hmap, tmap, mmap0, ext0),
+                (hasm != nil ? (xaXaoPrivMacExtRefs(u0, typesAvl)).0 : nil)
+            )
             let pal = xaXaoCollectPubAliases(helpers0, pubRaw, nil, nil)
             let items = xaXaoWrapPreItems(xaAppendFast(helpers0, tmacs0), nil)
             return [["xao-unit-pre", types, mods, true, xaAppendFast(items, pal.1), nil, pubDefs, extRefs]]

@@ -69,10 +69,24 @@ enum {
 
 /* Bytes of one A8_32 activation block: f16 d, i16 s (the exact quant sum), i8 q[32]. */
 #define AMPK_A8_32_BYTES 36u
+/* Bytes of one A8_256 activation block: f32 d, i16 bsum[8], i8 q[256] (Appendix A.9). */
+#define AMPK_A8_256_BYTES 276u
 /* Bytes of one Q8_0 weight block: f16 d, i8 q[32]. */
 #define AMPK_Q8_0_BYTES 34u
 /* Bytes of one Q4_0 weight block: f16 d, u8 qs[16]. */
 #define AMPK_Q4_0_BYTES 18u
+/* Bytes of one Q4_K super-block (144 = 16-byte header + 128-byte quants, Appendix A.4). */
+#define AMPK_Q4_K_BYTES 144u
+#define AMPK_Q4_K_HDR_BYTES 16u
+#define AMPK_Q4_K_Q_BYTES 128u
+/* Bytes of one Q6_K super-block (210 = 192-byte quants + 18-byte header, Appendix A.4). */
+#define AMPK_Q6_K_BYTES 210u
+#define AMPK_Q6_K_HDR_BYTES 18u
+#define AMPK_Q6_K_Q_BYTES 192u
+
+/* A8_256 domain bit thresholds (Section 5.4): 2^64 (0x5F800000) and 2^-80 (0x17800000). */
+#define AMPK_A8_256_MAX_BITS 0x5F800000u
+#define AMPK_A8_256_MIN_BITS 0x17800000u
 
 static inline uint32_t ampk_f32_bits(float f) {
     uint32_t u;
@@ -93,6 +107,26 @@ static inline uint16_t ampk_load_u16(const uint8_t *p) {
 static inline void ampk_store_u16(uint8_t *p, uint16_t v) {
     p[0] = (uint8_t)(v & 0xFFu);
     p[1] = (uint8_t)(v >> 8);
+}
+
+static inline uint32_t ampk_load_u32(const uint8_t *p) {
+    return (uint32_t)ampk_load_u16(p) | ((uint32_t)ampk_load_u16(p + 2) << 16);
+}
+
+static inline void ampk_store_u32(uint8_t *p, uint32_t v) {
+    ampk_store_u16(p, (uint16_t)(v & 0xFFFFu));
+    ampk_store_u16(p + 2, (uint16_t)(v >> 16));
+}
+
+/* Decode Q4_K 6-bit scale and min for sub-block i in 0..7 from the 12-byte scales array (Section 5.3). */
+static inline void ampk_q4_k_decode_sc_m(const uint8_t *scales, unsigned i, int32_t *sc, int32_t *m) {
+    if (i < 4u) {
+        *sc = (int32_t)(scales[i] & 63u);
+        *m = (int32_t)(scales[i + 4u] & 63u);
+    } else {
+        *sc = (int32_t)((scales[i + 4u] & 15u) | ((scales[i - 4u] >> 6) << 4));
+        *m = (int32_t)((scales[i + 4u] >> 4) | ((scales[i] >> 6) << 4));
+    }
 }
 
 /* True for every finite binary32 value: an exponent-field test, valid in any FP environment. */

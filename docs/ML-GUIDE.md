@@ -161,7 +161,7 @@ Do not modify input files while a reader is open.
     - Active GPU stack: `f32`/`f64` + `bf16`/`f16` mixed precision (`cublasGemmEx`/`cuBLASLt` + `mma.sync.aligned.m16n8k16`), native-BSHD FlashAttention-2, GPU PagedAttention & W4A16/W8A16 MMA / Turbo GEMV, fused `ROPE_PAGED_KV_WRITE`, CUDA Graphs, 4xA100 P2P IPC / Host-SHM DDIO + NCCL TP/FSDP, and DLPack CPU offload.
     - AVX-512F/BF16/VNNI CPU microkernels (`140/144` Genoa scale CPU wins, `53/7/0` A100-80GB Llama-3 inference), plus full LLM serving and closed-loop online RLVR.
     - Single-GPU A100 `gpt-f32` training is a parity-verified win (`1.007x` PyTorch 2.17, `1.057x` JAX 0.12.1).
-    - Strict 5-step BF16 training parity (7/8 cells currently `parity_failed`; timing-only `1.080x-1.281x` PT / `1.070x-1.184x` JAX), Hopper `wgmma`/`tcgen05`, and multi-node IB RDMA are not yet completed.
+    - Strict 5-step BF16 training parity (7/8 cells currently `parity_failed`; timing-only `1.080x-1.281x` PT / `1.070x-1.184x` JAX), Blackwell `tcgen05`, and multi-node IB RDMA are not yet completed (Hopper `sm_90a` WGMMA+TMA and cuBLASLt FP8 are landed in `lib/ml/cuda_sm90a_wgmma.aln` and `lib/ml/cuda_fp8_lt.aln`).
 
 ---
 
@@ -2183,7 +2183,7 @@ Run `./tests/ml/run_ml_tests.aln m14` (also included in `./tests/ml/run_ml_tests
   - [`examples/ml/train_minigpt.aln`](../examples/ml/train_minigpt.aln), [`examples/ml/train_ddp_minigpt.aln`](../examples/ml/train_ddp_minigpt.aln), [`examples/ml/gpt2_lora_demo.aln`](../examples/ml/gpt2_lora_demo.aln), [`examples/ml/train_dlrm.aln`](../examples/ml/train_dlrm.aln).
   - [`serve_llm.aln` HTTP/SSE self-test](../examples/ml/serve_llm.aln): runs via `./build/alien --acr -O1 --lib-dir lib --file examples/ml/serve_llm.aln --run xa-cli-main`.
 - **Standalone Test, Benchmark & Utility Runners**: [`tests/ml/run_ml_tests.aln`](../tests/ml/run_ml_tests.aln), [`bench/ml/run_bench.aln`](../bench/ml/run_bench.aln), and the opt-in native checkpoint/scorecard/recommender CLIs and batching model server in [`tools/aln/`](../tools/aln/README.md) (`make build-aln-tools`).
-- **Library Modules (`lib/ml/`, 239 `.aln` modules total; 149 primary domain modules highlighted below)**:
+- **Library Modules (`lib/ml/`, 241 `.aln` modules total; 149 primary domain modules highlighted below)**:
   - **Numeric substrate & formal proofs (14)**:
     - Core: `num.aln`, `math_pure.aln`, `bin_codec.aln`, `philox.aln`, `shape.aln`.
     - Extracted proofs: `verify_num.aln`, `verify_pytree.aln`, `verify_gpu.aln`, `verify_fusion_laws.aln`, `verify_paged_kv.aln`, `verify_infer.aln`, `verify_mem_plan.aln`, `verify_checkpoint.aln`, `verify_tbe_hstu.aln` (209 extracted + 143 hand-modeled in `bench/verify/ml/*.lean` = 352 total, `0 sorry`).

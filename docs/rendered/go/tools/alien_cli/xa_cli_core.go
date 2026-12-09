@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 173 fns, 0 structs | 52 effectful]
+// [Alien pure view (go) | 174 fns, 0 structs | 52 effectful]
 // effects: sys-exec=7
 package alien
 
@@ -1927,6 +1927,7 @@ func xacPrintHelp() int64 {
 	print("                            COFF .obj (Windows) or a .wasm module (wasm32); zero external tools")
 	print("  --lib                     Library mode (valid with --out-obj/--link-*; required on iOS targets, implied there)")
 	print("  --lib-prefix <ident>      ASCII C identifier prefix for the 5 library lifecycle exports")
+	print("  --strict-c-abi            Reject narrow 61-bit i64/fixnum Alien params for C i64/int64_t export-c/callback entries")
 	xacPrintHelpWasm()
 	print("  --emit-header <path>      Emit deterministic C99/C++ header for exported C-ABI symbols")
 	print("  --emit-modulemap <path>   Emit a Clang/Swift module.modulemap for the --emit-header header")
@@ -2613,6 +2614,8 @@ func xacBoolFlagKey(a string) any {
 		return "no-typecheck"
 	} else if alEqual(a, "--strict-types") {
 		return "strict-types"
+	} else if alEqual(a, "--strict-c-abi") {
+		return "strict-c-abi"
 	} else if alEqual(a, "--acr-coop") {
 		return "acr-coop"
 	} else if alEqual(a, "--acr-rt-qos") {
@@ -2742,6 +2745,21 @@ func xacStrFlagKey(a string) any {
 	}
 }
 
+// Consume and validate --wasm-min-pages / --wasm-max-pages as an integer in 1..65536.
+func xacTakeWasmPages(flag string, rest XacStrList, opts XacOpts, key string) XacResult[any] {
+	if (rest == nil) {
+		return alCons(nil, alCat("missing value for ", flag, " (expected integer 1..65536)"))
+	} else {
+		raw := alHead(rest)
+		n := xacParseUint(raw)
+		if ((!(n == nil)) && (n >= 1) && (n <= 65536)) {
+			return xacParseArgsLoop(alTail(rest), alPut(opts, key, alStr(n)))
+		} else {
+			return alCons(nil, alCat(flag, " expects a page count from 1 to 65536, got: ", raw))
+		}
+	}
+}
+
 // Map unsigned-integer CLI flags to their options map key, or nil when not a simple uint flag.
 // local
 func xacUintFlagKey(a string) any {
@@ -2755,10 +2773,6 @@ func xacUintFlagKey(a string) any {
 		return "workers"
 	} else if alEqual(a, "--bench") {
 		return "bench"
-	} else if alEqual(a, "--wasm-min-pages") {
-		return "wasm-min-pages"
-	} else if alEqual(a, "--wasm-max-pages") {
-		return "wasm-max-pages"
 	} else {
 		return nil
 	}
@@ -2800,6 +2814,10 @@ func xacParseArgsLoop(args XacStrList, opts XacOpts) XacResult[any] {
 			return xacSetAcrWorkers(alSub(a, 14, alLen(a)), rest, opts)
 		} else if alEqual(a, "--target") {
 			return xacTakeTarget(rest, opts)
+		} else if alEqual(a, "--wasm-min-pages") {
+			return xacTakeWasmPages(a, rest, opts, "wasm-min-pages")
+		} else if alEqual(a, "--wasm-max-pages") {
+			return xacTakeWasmPages(a, rest, opts, "wasm-max-pages")
 		} else if alEqual(a, "--a64-lse") {
 			return xacParseArgsLoop(rest, alPut(opts, "a64-lse", "on"))
 		} else if alEqual(a, "--no-a64-lse") {
