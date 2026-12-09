@@ -66,20 +66,6 @@ static const char *next_token(cursor *c) {
     return t;
 }
 
-static int streq(const char *a, const char *b) {
-    while (*a && *a == *b) {
-        a++;
-        b++;
-    }
-    return *a == *b;
-}
-
-static size_t slen(const char *s) {
-    size_t n = 0;
-    while (s[n]) n++;
-    return n;
-}
-
 static int hex_digit(char ch) {
     if (ch >= '0' && ch <= '9') return ch - '0';
     if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
@@ -89,7 +75,7 @@ static int hex_digit(char ch) {
 
 static int parse_u32(const char *t, uint32_t *out) {
     uint32_t v = 0;
-    if (t == 0 || *t == '\0' || slen(t) > 8) return 0;
+    if (t == 0 || *t == '\0' || hx_len(t) > 8) return 0;
     for (const char *p = t; *p; p++) {
         int d = hex_digit(*p);
         if (d < 0) return 0;
@@ -101,7 +87,7 @@ static int parse_u32(const char *t, uint32_t *out) {
 
 static int parse_dec(const char *t, size_t *out) {
     size_t v = 0;
-    if (t == 0 || *t == '\0' || slen(t) > 9) return 0;
+    if (t == 0 || *t == '\0' || hx_len(t) > 9) return 0;
     for (const char *p = t; *p; p++) {
         if (*p < '0' || *p > '9') return 0;
         v = v * 10u + (size_t)(*p - '0');
@@ -112,7 +98,7 @@ static int parse_dec(const char *t, size_t *out) {
 
 /* Decode a hex string of exactly n bytes into out. */
 static int parse_bytes(const char *t, uint8_t *out, size_t n) {
-    if (t == 0 || slen(t) != 2u * n) return 0;
+    if (t == 0 || hx_len(t) != 2u * n) return 0;
     for (size_t i = 0; i < n; i++) {
         int hi = hex_digit(t[2 * i]);
         int lo = hex_digit(t[2 * i + 1]);
@@ -183,7 +169,7 @@ static int run_qa8(cursor *c, const ampk_tier *tier, long idx) {
     size_t nbytes = (k / 32) * AMPK_A8_32_BYTES;
     if (want_status == AMPK_OK) {
         if (!parse_bytes(payload, g_want, nbytes)) return 0;
-    } else if (!streq(payload, "-")) {
+    } else if (!hx_streq(payload, "-")) {
         return 0;
     }
     for (size_t i = 0; i < GUARD_BYTES; i++) g_got[nbytes + i] = GUARD_FILL;
@@ -234,7 +220,7 @@ static int run_dot_f32(cursor *c, const ampk_tier *tier, long idx) {
 /* MAX a b r, MIN a b r and RELU a r: the comparison helpers' exact bits, signed zeros included. */
 static int run_cmp(cursor *c, const char *kind, long idx) {
     uint32_t a, b = 0, want;
-    int unary = streq(kind, "RELU");
+    int unary = hx_streq(kind, "RELU");
     if (!parse_u32(next_token(c), &a) || (!unary && !parse_u32(next_token(c), &b)) ||
         !parse_u32(next_token(c), &want)) {
         return 0;
@@ -242,7 +228,7 @@ static int run_cmp(cursor *c, const char *kind, long idx) {
     float x = ampk_bits_f32(a), y = ampk_bits_f32(b), r;
     if (unary) {
         r = ampk_relu(x);
-    } else if (streq(kind, "MAX")) {
+    } else if (hx_streq(kind, "MAX")) {
         r = ampk_fmax(x, y);
     } else {
         r = ampk_fmin(x, y);
@@ -253,23 +239,23 @@ static int run_cmp(cursor *c, const char *kind, long idx) {
 
 static int run_record(cursor *c, const ampk_tier *tier, const char *kind, long idx) {
     uint32_t a, b;
-    if (streq(kind, "H2F")) {
+    if (hx_streq(kind, "H2F")) {
         if (!parse_u32(next_token(c), &a) || !parse_u32(next_token(c), &b) || a > 0xFFFFu) return 0;
         uint32_t got = ampk_f32_bits(ampk_f16_to_f32((uint16_t)a));
         if (got != b) report("H2F", idx, got, b);
         return 1;
     }
-    if (streq(kind, "F2H")) {
+    if (hx_streq(kind, "F2H")) {
         if (!parse_u32(next_token(c), &a) || !parse_u32(next_token(c), &b) || b > 0xFFFFu) return 0;
         uint32_t got = ampk_f32_to_f16(ampk_bits_f32(a));
         if (got != b) report("F2H", idx, got, b);
         return 1;
     }
-    if (streq(kind, "QA8")) return run_qa8(c, tier, idx);
-    if (streq(kind, "DQ8")) return run_dot_q(c, tier, idx, 0);
-    if (streq(kind, "DQ4")) return run_dot_q(c, tier, idx, 1);
-    if (streq(kind, "DF32")) return run_dot_f32(c, tier, idx);
-    if (streq(kind, "MAX") || streq(kind, "MIN") || streq(kind, "RELU")) return run_cmp(c, kind, idx);
+    if (hx_streq(kind, "QA8")) return run_qa8(c, tier, idx);
+    if (hx_streq(kind, "DQ8")) return run_dot_q(c, tier, idx, 0);
+    if (hx_streq(kind, "DQ4")) return run_dot_q(c, tier, idx, 1);
+    if (hx_streq(kind, "DF32")) return run_dot_f32(c, tier, idx);
+    if (hx_streq(kind, "MAX") || hx_streq(kind, "MIN") || hx_streq(kind, "RELU")) return run_cmp(c, kind, idx);
     return 0;
 }
 
@@ -321,7 +307,7 @@ int harness_run(char *buf, size_t len, const char *tier_name, int hostile) {
     cursor c = {buf, 0, len};
     size_t want_count;
     const char *head = next_token(&c);
-    if (head == 0 || !streq(head, "COUNT") || !parse_dec(next_token(&c), &want_count) || want_count == 0) {
+    if (head == 0 || !hx_streq(head, "COUNT") || !parse_dec(next_token(&c), &want_count) || want_count == 0) {
         hx_puts(2, "[FAIL] vector file lacks a COUNT header\n");
         return 2;
     }
@@ -368,7 +354,7 @@ int harness_run(char *buf, size_t len, const char *tier_name, int hostile) {
 
 /* Entry: VECTOR_FILE [TIER], the tier defaulting to "scalar". */
 int hx_main(int argc, char **argv) {
-    int hostile = argc == 4 && streq(argv[3], "--hostile");
+    int hostile = argc == 4 && hx_streq(argv[3], "--hostile");
     if (argc < 2 || argc > 4 || (argc == 4 && !hostile)) {
         hx_puts(2, "usage: kernels_harness VECTOR_FILE [TIER [--hostile]]\n");
         return 2;

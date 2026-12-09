@@ -60,6 +60,7 @@
     "async function makeInst() {\n"
     "  const instance = await WebAssembly.instantiate(mod, {});\n"
     "  const e = instance.exports;\n"
+    "  assert.ok(e.memory.buffer.byteLength <= 104 * 65536, 'initial linear memory must stay <= 104 pages');\n"
     "  assert.strictEqual(e.alien_lib_init(), 0);\n"
     "  const writeMem = (str) => {\n"
     "    const b = TE.encode(str);\n"
@@ -114,6 +115,7 @@
   (cat
     "async function testBootAndTamper() {\n"
     "  assert.strictEqual(WebAssembly.Module.imports(mod).length, 0, 'zero external imports');\n"
+    "  assert.strictEqual(WebAssembly.Module.customSections(mod, 'name').length, 0, 'name section must be stripped');\n"
     "  const expNames = new Set(WebAssembly.Module.exports(mod).map(x => x.name));\n"
     "  for (const req of ['os_k_boot', 'os_k_exec', 'os_k_read', 'os_k_exec_ep', 'os_k_read_ep']) {\n"
     "    assert(expNames.has(req), 'missing export ' + req);\n"
@@ -542,8 +544,8 @@
     (if (null work)
       (progn (print-err "FAIL: mktemp-dir failed") 1)
       (let* ((wasm-out (cat work "/alien_os_live.wasm"))
-             (cmd (list (cat root "/build/alien") "--target" "wasm32-web" "-O2" "--lib"
-                        "--lib-dir" (cat root "/lib")
+             (cmd (list (cat root "/build/alien") "--target" "wasm32-web" "-O2" "--lib" "--wasm-strip"
+                        "--wasm-min-pages" "16" "--lib-dir" (cat root "/lib")
                         "--file" (cat root "/examples/alien_os/os_wasm_live.aln")
                         "--out-obj" wasm-out))
              (br (sh/exec-cmd cmd ""))

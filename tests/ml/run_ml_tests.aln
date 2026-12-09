@@ -1861,6 +1861,8 @@
         nil "main" "[PASS] m13_bp_bug25_recsys_test" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr11_jagged_splitcat_test" "tests/ml/m13_cr11_jagged_splitcat_test.aln"
         nil "main" "M13_CR11_JAGGED_SPLITCAT_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr16_jagged_plan_test" "tests/ml/m13_cr16_jagged_plan_test.aln"
+        nil "main" "M13_CR16_JAGGED_PLAN_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr11_rope_lnv2_test" "tests/ml/m13_cr11_rope_lnv2_test.aln"
         nil "main" "M13_CR11_ROPE_LNV2_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr11_cg_zerocopy_test" "tests/ml/m13_cr11_cg_zerocopy_test.aln"
@@ -1877,6 +1879,8 @@
         nil "main" "M13_CR13_MMOE_FUSED_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr13_dcn_bgrad_wire_test" "tests/ml/m13_cr13_dcn_bgrad_wire_test.aln"
         nil "main" "M13_CR13_DCN_BGRAD_WIRE_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr16_dcn_f32_train_test" "tests/ml/m13_cr16_dcn_f32_train_test.aln"
+        nil "main" "M13_CR16_DCN_F32_TRAIN_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr13_seq_peak_test" "tests/ml/m13_cr13_seq_peak_test.aln"
         nil "main" "M13_CR13_SEQ_PEAK_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr14_smem_syncio_test" "tests/ml/m13_cr14_smem_syncio_test.aln"
