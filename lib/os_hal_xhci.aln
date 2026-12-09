@@ -1,0 +1,755 @@
+;;; lib/os_hal_xhci.aln -- USB xHCI Host Controller: Bring-up, Rings, Enumeration & Recovery
+;;;
+;;; Pure (--caps none, zero anonymous lambdas) xHCI control-plane driver implementing
+;;; docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 3.3, 7.3, 7.5, 11 item 6 and 13.1 (A M12):
+;;;   1. Frozen register table (xhci-reg-table), exact TRB types (1,2,3,4,6,9,10,11,12,13,14,15,16,17)
+;;;      and event TRB types (32,33,34), completion codes and endpoint states.
+;;;   2. Controller bring-up transducer: USBLEGSUP legacy hand-off (OS-owned, bounded BIOS-owned clear,
+;;;      USBLEGCTLSTS SMI disable), halt (RS=0, HCH=1), HCRST (HCRST=0 && CNR=0), PAGESIZE 4 KiB check,
+;;;      HCCPARAMS1.CSZ (32/64 B), MaxSlotsEn, page-aligned scratchpad array (HCSPARAMS2 -> DCBAA[0]),
+;;;      interrupter 0 moderation, ERDP with EHB, and run.
+;;;   3. Ring ownership ordering (Section 7.3): multi-TRB TD publishes TRB 0's cycle bit LAST after
+;;;      all later TRBs and a release barrier; Link TRB with TC toggles producer cycle; 2-segment event
+;;;      ring toggles consumer cycle ONLY on wrap from last segment back to segment 0 (not seg 0 -> 1).
+;;;   4. Root-hub enumeration: USB2 port reset / USB3 warm reset, Enable Slot, Address Device (BSR=0,
+;;;      speed-initial EP0 MPS, DCS=1), 8-byte device descriptor + speed-dependent bMaxPacketSize0 decode
+;;;      + Evaluate Context, bounded descriptor reads (wTotalLength <= 4096, Short Packet never completes
+;;;      control TD alone, parse only after Status Stage succeeds), Configure Endpoint BEFORE
+;;;      SET_CONFIGURATION, SET_PROTOCOL only when subclass == 1, SET_IDLE (stall tolerated), and
+;;;      rollback (Configure Endpoint DC=1, port reset, Disable Slot; Reset Device alone never frees slot).
+;;;   5. Frozen completion-code & endpoint-state recovery table with 1-second failure-rate quarantine.
+;;; Imports result, os_dev_access, os_hal_core and os_hal_types only.
+
+(module os_hal_xhci
+  (export
+    ;; Register offsets, TRB types, completion codes, endpoint states & speeds
+    XHCI-REG-CAPLENGTH XHCI-REG-HCSPARAMS1 XHCI-REG-HCSPARAMS2 XHCI-REG-HCCPARAMS1
+    XHCI-REG-DBOFF XHCI-REG-RTSOFF XHCI-OP-USBCMD XHCI-OP-USBSTS XHCI-OP-PAGESIZE
+    XHCI-OP-CRCR XHCI-OP-DCBAAP XHCI-OP-CONFIG XHCI-OP-PORTSC-BASE
+    XHCI-RT-IMAN XHCI-RT-IMOD XHCI-RT-ERSTSZ XHCI-RT-ERSTBA XHCI-RT-ERDP
+    XHCI-ECAP-LEGSUP XHCI-LEGSUP-BIOS-OWNED XHCI-LEGSUP-OS-OWNED XHCI-ERDP-EHB
+    TRB-NORMAL TRB-SETUP TRB-DATA TRB-STATUS TRB-LINK
+    TRB-ENABLE-SLOT TRB-DISABLE-SLOT TRB-ADDRESS-DEVICE TRB-CONFIGURE-EP TRB-EVALUATE-CTX
+    TRB-RESET-EP TRB-STOP-EP TRB-SET-TR-DEQ TRB-RESET-DEVICE
+    TRB-EV-TRANSFER TRB-EV-CMD-COMPLETE TRB-EV-PORT-STATUS
+    CC-SUCCESS CC-BABBLE CC-USB-TX-ERR CC-STALL CC-SHORT-PACKET CC-CTX-STATE-ERR
+    CC-STOPPED CC-STOPPED-LEN-INV CC-STOPPED-SHORT
+    EP-STATE-DISABLED EP-STATE-RUNNING EP-STATE-HALTED EP-STATE-STOPPED EP-STATE-ERROR
+    REC-NONE REC-STOP-EP REC-RESET-EP REC-SET-DEQ REC-QUARANTINE
+    SPEED-FS SPEED-LS SPEED-HS SPEED-SS SPEED-SSP XHCI-MAX-DESC-TOTAL XHCI-FAIL-WINDOW-US
+    ;; Frozen register table & TRB helpers
+    XhciRegEntry make-xhciregentry xhciregentry-p xhciregentry-name xhciregentry-space
+    xhciregentry-offset xhciregentry-width xhciregentry-access xhci-reg-table
+    XhciTrb make-xhcitrb xhcitrb-p xhcitrb-param-lo xhcitrb-param-hi xhcitrb-status xhcitrb-ctrl
+    xhci-trb-make xhci-trb-type xhci-trb-cycle xhci-trb-tc xhci-trb-comp-code xhci-trb-residual
+    xhci-trb-slot-id xhci-trb-ep-id xhci-trb-with-cycle
+    ;; Producer & 2-segment event rings
+    XhciWriteOp make-xhciwriteop xhciwriteop-p xhciwriteop-kind xhciwriteop-idx xhciwriteop-cycle
+    XhciProdRing make-xhciprodring xhciprodring-p xhciprodring-base-iova xhciprodring-size
+    xhciprodring-enq xhciprodring-deq xhciprodring-pcs xhciprodring-entries
+    XhciTdEnqRes make-xhcitdenqres xhcitdenqres-p xhcitdenqres-ring xhcitdenqres-ok
+    xhcitdenqres-code xhcitdenqres-trace
+    xhci-prod-ring-init xhci-prod-enqueue-trb xhci-prod-enqueue-td
+    XhciEventRing make-xhcieventring xhcieventring-p xhcieventring-seg0-base xhcieventring-seg0-size
+    xhcieventring-seg1-base xhcieventring-seg1-size xhcieventring-seg-idx xhcieventring-deq-idx
+    xhcieventring-ccs xhcieventring-seg0-trbs xhcieventring-seg1-trbs
+    XhciEvPollRes make-xhcievpollres xhcievpollres-p xhcievpollres-ring xhcievpollres-has-ev
+    xhcievpollres-trb xhcievpollres-erdp xhcievpollres-code
+    xhci-evring-init xhci-evring-erdp xhci-evring-poll
+    ;; Controller bring-up transducer & scratchpad validation
+    xhci-scratchpad-count xhci-scratchpad-ok-p xhci-context-size xhci-init-begin xhci-init-step
+    ;; Speed, port reset, control TD & bounded descriptor parsers
+    xhci-initial-ep0-mps xhci-decode-ep0-mps xhci-port-reset-bit
+    XhciCtrlTd make-xhcictrltd xhcictrltd-p xhcictrltd-req-len xhcictrltd-data-seen
+    xhcictrltd-data-actual xhcictrltd-data-cc xhcictrltd-status-seen xhcictrltd-status-cc
+    xhcictrltd-retired xhcictrltd-failed
+    xhci-ctrl-td-init xhci-ctrl-td-on-data xhci-ctrl-td-on-status xhci-ctrl-td-can-parse-p
+    XhciDevDesc make-xhcidevdesc xhcidevdesc-p xhcidevdesc-vid xhcidevdesc-pid
+    xhcidevdesc-bmax0 xhcidevdesc-num-cfgs
+    XhciHidIfc make-xhcihidifc xhcihidifc-p xhcihidifc-cfg-val xhcihidifc-ifc-num
+    xhcihidifc-subclass xhcihidifc-protocol xhcihidifc-ep-addr xhcihidifc-ep-mps xhcihidifc-ep-interval
+    xhci-parse-dev-desc-prefix xhci-parse-dev-desc xhci-parse-config-desc
+    ;; Enumeration & rollback state machine
+    XhciEnumState make-xhcienumstate xhcienumstate-p xhcienumstate-phase xhcienumstate-speed
+    xhcienumstate-slot-id xhcienumstate-ep0-mps xhcienumstate-cfg-val xhcienumstate-subclass
+    xhcienumstate-protocol xhcienumstate-ep-configured xhcienumstate-slot-live
+    xhcienumstate-quarantined xhcienumstate-fail-count xhcienumstate-last-fail-us xhcienumstate-cmds
+    xhci-enum-init xhci-enum-plan-ep0-eval xhci-enum-needs-set-protocol-p
+    xhci-enum-on-set-idle-cc xhci-enum-rollback xhci-enum-reset-device-frees-slot-p
+    xhci-record-failure
+    ;; Frozen completion-code & endpoint-state recovery
+    xhci-comp-code-class xhci-ep-recovery-action xhci-needs-clear-halt-p xhci-can-rering-p)
+
+  (import result :as res)
+  (import os_dev_access :as acc)
+  (import os_hal_core :as hc)
+  (import os_hal_types :as ht)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants and frozen register table
+  ;; ---------------------------------------------------------------------------
+
+  ;; Capability register offsets (window 0).
+  (def XHCI-REG-CAPLENGTH () -> i64 0)
+  ;; Structural Parameters 1 (MaxSlots[7:0], MaxIntrs[18:8], MaxPorts[31:24]).
+  (def XHCI-REG-HCSPARAMS1 () -> i64 4)
+  ;; Structural Parameters 2 (Max Scratchpad Bufs Hi[25:21], Lo[31:27]).
+  (def XHCI-REG-HCSPARAMS2 () -> i64 8)
+  ;; Capability Parameters 1 (CSZ bit 2, xECP[31:16]).
+  (def XHCI-REG-HCCPARAMS1 () -> i64 16)
+  ;; Doorbell Array Offset.
+  (def XHCI-REG-DBOFF () -> i64 20)
+  ;; Runtime Register Space Offset.
+  (def XHCI-REG-RTSOFF () -> i64 24)
+
+  ;; Operational register offsets (relative to op_base = CAPLENGTH).
+  (def XHCI-OP-USBCMD () -> i64 0)
+  ;; USB Status (HCH bit 0, HSE bit 2, CNR bit 11).
+  (def XHCI-OP-USBSTS () -> i64 4)
+  ;; Page Size bitmap (bit 0 = 4 KiB required).
+  (def XHCI-OP-PAGESIZE () -> i64 8)
+  ;; Command Ring Control Register (64-bit).
+  (def XHCI-OP-CRCR () -> i64 24)
+  ;; Device Context Base Address Array Pointer (64-bit).
+  (def XHCI-OP-DCBAAP () -> i64 48)
+  ;; Configure Register (MaxSlotsEn[7:0]).
+  (def XHCI-OP-CONFIG () -> i64 56)
+  ;; Port Status and Control register array base (port p at base + 16*(p-1)).
+  (def XHCI-OP-PORTSC-BASE () -> i64 1024)
+
+  ;; Runtime Interrupter 0 register offsets (relative to rt_base + 0x20).
+  (def XHCI-RT-IMAN () -> i64 0)
+  ;; Interrupter Moderation (IMODI[15:0]).
+  (def XHCI-RT-IMOD () -> i64 4)
+  ;; Event Ring Segment Table Size.
+  (def XHCI-RT-ERSTSZ () -> i64 8)
+  ;; Event Ring Segment Table Base Address (64-bit).
+  (def XHCI-RT-ERSTBA () -> i64 16)
+  ;; Event Ring Dequeue Pointer (64-bit, bit 3 = EHB).
+  (def XHCI-RT-ERDP () -> i64 24)
+
+  ;; Extended capability ID 1: USB Legacy Support (USBLEGSUP).
+  (def XHCI-ECAP-LEGSUP () -> i64 1)
+  ;; USBLEGSUP HC BIOS Owned Semaphore (bit 16).
+  (def XHCI-LEGSUP-BIOS-OWNED () -> i64 65536)
+  ;; USBLEGSUP HC OS Owned Semaphore (bit 24).
+  (def XHCI-LEGSUP-OS-OWNED () -> i64 16777216)
+  ;; ERDP Event Handler Busy bit (bit 3, RW1C).
+  (def XHCI-ERDP-EHB () -> i64 8)
+
+  ;; Exact TRB types (Section 7.5).
+  (def TRB-NORMAL () -> i64 1)
+  ;; Setup Stage TRB.
+  (def TRB-SETUP () -> i64 2)
+  ;; Data Stage TRB.
+  (def TRB-DATA () -> i64 3)
+  ;; Status Stage TRB.
+  (def TRB-STATUS () -> i64 4)
+  ;; Link TRB.
+  (def TRB-LINK () -> i64 6)
+  ;; Enable Slot Command TRB.
+  (def TRB-ENABLE-SLOT () -> i64 9)
+  ;; Disable Slot Command TRB (retires slot).
+  (def TRB-DISABLE-SLOT () -> i64 10)
+  ;; Address Device Command TRB.
+  (def TRB-ADDRESS-DEVICE () -> i64 11)
+  ;; Configure Endpoint Command TRB.
+  (def TRB-CONFIGURE-EP () -> i64 12)
+  ;; Evaluate Context Command TRB.
+  (def TRB-EVALUATE-CTX () -> i64 13)
+  ;; Reset Endpoint Command TRB.
+  (def TRB-RESET-EP () -> i64 14)
+  ;; Stop Endpoint Command TRB.
+  (def TRB-STOP-EP () -> i64 15)
+  ;; Set TR Dequeue Pointer Command TRB.
+  (def TRB-SET-TR-DEQ () -> i64 16)
+  ;; Reset Device Command TRB (never frees slot by itself).
+  (def TRB-RESET-DEVICE () -> i64 17)
+  ;; Transfer Event TRB.
+  (def TRB-EV-TRANSFER () -> i64 32)
+  ;; Command Completion Event TRB.
+  (def TRB-EV-CMD-COMPLETE () -> i64 33)
+  ;; Port Status Change Event TRB.
+  (def TRB-EV-PORT-STATUS () -> i64 34)
+
+  ;; Frozen xHCI completion codes.
+  (def CC-SUCCESS () -> i64 1)
+  ;; Babble Detected Error (halts endpoint).
+  (def CC-BABBLE () -> i64 3)
+  ;; USB Transaction Error (halts endpoint).
+  (def CC-USB-TX-ERR () -> i64 4)
+  ;; Stall Error (halts endpoint).
+  (def CC-STALL () -> i64 6)
+  ;; Short Packet (normal on IN transfers; never completes control TD alone).
+  (def CC-SHORT-PACKET () -> i64 13)
+  ;; Context State Error (quarantines group).
+  (def CC-CTX-STATE-ERR () -> i64 19)
+  ;; Stopped completion codes.
+  (def CC-STOPPED () -> i64 26)
+  ;; Stopped - Length Invalid.
+  (def CC-STOPPED-LEN-INV () -> i64 27)
+  ;; Stopped - Short Packet.
+  (def CC-STOPPED-SHORT () -> i64 28)
+
+  ;; Output device context endpoint states (EP Context DW0[2:0]).
+  (def EP-STATE-DISABLED () -> i64 0)
+  ;; Endpoint Running.
+  (def EP-STATE-RUNNING () -> i64 1)
+  ;; Endpoint Halted.
+  (def EP-STATE-HALTED () -> i64 2)
+  ;; Endpoint Stopped.
+  (def EP-STATE-STOPPED () -> i64 3)
+  ;; Endpoint Error.
+  (def EP-STATE-ERROR () -> i64 4)
+
+  ;; Recovery action codes.
+  (def REC-NONE () -> i64 0)
+  ;; Issue Stop Endpoint command.
+  (def REC-STOP-EP () -> i64 1)
+  ;; Issue Reset Endpoint then Set TR Dequeue Pointer (+ CLEAR_FEATURE if non-control).
+  (def REC-RESET-EP () -> i64 2)
+  ;; Issue Set TR Dequeue Pointer command.
+  (def REC-SET-DEQ () -> i64 3)
+  ;; Quarantine isolation group.
+  (def REC-QUARANTINE () -> i64 4)
+
+  ;; USB port speed IDs (PORTSC.SPEED[13:10]).
+  (def SPEED-FS () -> i64 1)
+  ;; Low Speed (1.5 Mbps).
+  (def SPEED-LS () -> i64 2)
+  ;; High Speed (480 Mbps).
+  (def SPEED-HS () -> i64 3)
+  ;; SuperSpeed (5 Gbps).
+  (def SPEED-SS () -> i64 4)
+  ;; SuperSpeedPlus (10+ Gbps).
+  (def SPEED-SSP () -> i64 5)
+
+  ;; Maximum bounded configuration descriptor total length (4 KiB).
+  (def XHCI-MAX-DESC-TOTAL () -> i64 4096)
+  ;; Failure-rate quarantine window in microseconds (1 second).
+  (def XHCI-FAIL-WINDOW-US () -> i64 1000000)
+
+  ;; Frozen register table descriptor entry.
+  (struct XhciRegEntry (name str) (space str) (offset i64) (width i64) (access str))
+
+  ;; Frozen xHCI register table covering capability, operational, runtime, doorbell and legacy hand-off.
+  (def xhci-reg-table () -> (list XhciRegEntry)
+    (list (make-xhciregentry "CAPLENGTH" "cap" 0 4 "RO")
+          (make-xhciregentry "HCSPARAMS1" "cap" 4 4 "RO")
+          (make-xhciregentry "HCSPARAMS2" "cap" 8 4 "RO")
+          (make-xhciregentry "HCCPARAMS1" "cap" 16 4 "RO")
+          (make-xhciregentry "DBOFF" "cap" 20 4 "RO")
+          (make-xhciregentry "RTSOFF" "cap" 24 4 "RO")
+          (make-xhciregentry "USBCMD" "op" 0 4 "RW")
+          (make-xhciregentry "USBSTS" "op" 4 4 "RW1C")
+          (make-xhciregentry "PAGESIZE" "op" 8 4 "RO")
+          (make-xhciregentry "CRCR" "op" 24 8 "RW")
+          (make-xhciregentry "DCBAAP" "op" 48 8 "RW")
+          (make-xhciregentry "CONFIG" "op" 56 4 "RW")
+          (make-xhciregentry "PORTSC" "op" 1024 4 "RW1C")
+          (make-xhciregentry "IMAN" "rt" 0 4 "RW1C")
+          (make-xhciregentry "IMOD" "rt" 4 4 "RW")
+          (make-xhciregentry "ERSTSZ" "rt" 8 4 "RW")
+          (make-xhciregentry "ERSTBA" "rt" 16 8 "RW")
+          (make-xhciregentry "ERDP" "rt" 24 8 "RW1C")
+          (make-xhciregentry "DB0" "db" 0 4 "WO")
+          (make-xhciregentry "USBLEGSUP" "ecap" 0 4 "RW")
+          (make-xhciregentry "USBLEGCTLSTS" "ecap" 4 4 "RW1C")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. TRB encoding, Producer Ring (TD ordering) & 2-Segment Event Ring
+  ;; ---------------------------------------------------------------------------
+
+  ;; One 16-byte xHCI Transfer/Command/Event Request Block (4 x 32-bit dwords).
+  (struct XhciTrb (param-lo i64) (param-hi i64) (status i64) (ctrl i64))
+
+  ;; Pack a TRB from type, cycle bit (0/1), flags (TC/IOC/etc.), slot-id, ep-id, param halves and status.
+  (def xhci-trb-make ((trb-type i64) (cycle i64) (flags i64) (slot-id i64) (ep-id i64)
+                      (plo i64) (phi i64) (status i64)) -> XhciTrb
+    (let ((ctrl (fxor (fxor (fxand cycle 1) (fxand flags 1022))
+                      (fxor (fxshl (fxand trb-type 63) 10)
+                            (fxor (fxshl (fxand ep-id 31) 16)
+                                  (fxshl (fxand slot-id 255) 24))))))
+      (make-xhcitrb (fxand plo 4294967295) (fxand phi 4294967295) (fxand status 4294967295) ctrl)))
+
+  ;; Extract TRB type (ctrl[15:10]).
+  (def xhci-trb-type ((trb XhciTrb)) -> i64 (fxand (fxshr (xhcitrb-ctrl trb) 10) 63))
+  ;; Extract TRB cycle bit (ctrl[0]).
+  (def xhci-trb-cycle ((trb XhciTrb)) -> i64 (fxand (xhcitrb-ctrl trb) 1))
+  ;; Extract Link TRB Toggle Cycle bit (ctrl[1]).
+  (def xhci-trb-tc ((trb XhciTrb)) -> i64 (fxand (fxshr (xhcitrb-ctrl trb) 1) 1))
+  ;; Extract Event TRB completion code (status[31:24]).
+  (def xhci-trb-comp-code ((trb XhciTrb)) -> i64 (fxand (fxshr (xhcitrb-status trb) 24) 255))
+  ;; Extract Transfer Event TRB residual length (status[23:0]).
+  (def xhci-trb-residual ((trb XhciTrb)) -> i64 (fxand (xhcitrb-status trb) 16777215))
+  ;; Extract Slot ID (ctrl[31:24]).
+  (def xhci-trb-slot-id ((trb XhciTrb)) -> i64 (fxand (fxshr (xhcitrb-ctrl trb) 24) 255))
+  ;; Extract Endpoint ID (ctrl[20:16]).
+  (def xhci-trb-ep-id ((trb XhciTrb)) -> i64 (fxand (fxshr (xhcitrb-ctrl trb) 16) 31))
+
+  ;; Return trb with its cycle bit set to cyc (0 or 1).
+  (def xhci-trb-with-cycle ((trb XhciTrb) (cyc i64)) -> XhciTrb
+    (make-xhcitrb (xhcitrb-param-lo trb) (xhcitrb-param-hi trb) (xhcitrb-status trb)
+                  (fxor (fxand (xhcitrb-ctrl trb) 4294967294) (fxand cyc 1))))
+
+  ;; Recorded ring write operation for mechanical ordering verification (kind: 1 write-trb, 2 fence-w, 3 publish-c0).
+  (struct XhciWriteOp (kind i64) (idx i64) (cycle i64))
+
+  ;; Producer ring (command or transfer ring); slot size-1 is reserved for the Link TRB with TC=1.
+  (struct XhciProdRing
+    (base-iova i64) (size i64) (enq i64) (deq i64) (pcs i64) (entries (vec XhciTrb)))
+
+  ;; Result of enqueuing a single TRB or multi-TRB TD.
+  (struct XhciTdEnqRes (ring XhciProdRing) (ok bool) (code str) (trace (list XhciWriteOp)))
+
+  ;; Initialize a producer ring of size >= 4 entries (last slot holds Link TRB with TC=1) at pcs = 1.
+  (def xhci-prod-ring-init ((base-iova i64) (size i64)) -> (res/Result XhciProdRing str)
+    (if (and (fx>= base-iova 0) (fx= (fxand base-iova 63) 0) (fx>= size 4) (fx<= size 256))
+      (res/Ok (make-xhciprodring base-iova size 0 0 1 (vec-make size (make-xhcitrb 0 0 0 0))))
+      (res/Err "ERR_ARG")))
+
+  ;; Update element idx of a TRB vector, returning a new vector.
+  (def- vec-set-trb ((v (vec XhciTrb)) (idx i64) (val XhciTrb)) -> (vec XhciTrb)
+    (put v idx val))
+
+  ;; Enqueue one TRB onto producer ring r, emitting a Link TRB (TC=1) and toggling pcs on wrap.
+  (def xhci-prod-enqueue-trb ((r XhciProdRing) (trb XhciTrb)) -> XhciTdEnqRes
+    (let* ((sz (xhciprodring-size r)) (link-idx (fx- sz 1))
+           (enq (xhciprodring-enq r)) (pcs (xhciprodring-pcs r))
+           (t1 (xhci-trb-with-cycle trb pcs))
+           (e1 (vec-set-trb (xhciprodring-entries r) enq t1))
+           (next (fx+ enq 1)))
+      (if (fx= next link-idx)
+        (let* ((lnk (xhci-trb-make (TRB-LINK) pcs 2 0 0
+                                   (fxand (xhciprodring-base-iova r) 4294967295)
+                                   (fxand (fxshr (xhciprodring-base-iova r) 32) 4294967295) 0))
+               (e2 (vec-set-trb e1 link-idx lnk))
+               (r2 (make-xhciprodring (xhciprodring-base-iova r) sz 0 (xhciprodring-deq r) (fx- 1 pcs) e2)))
+          (make-xhcitdenqres r2 t "" (list (make-xhciwriteop 1 enq pcs) (make-xhciwriteop 1 link-idx pcs)
+                                           (make-xhciwriteop 2 enq pcs))))
+        (let ((r2 (make-xhciprodring (xhciprodring-base-iova r) sz next (xhciprodring-deq r) pcs e1)))
+          (make-xhcitdenqres r2 t "" (list (make-xhciwriteop 1 enq pcs) (make-xhciwriteop 2 enq pcs)))))))
+
+  ;; Helper: enqueue trailing TRBs (indices 1..N-1) of a multi-TRB TD before publishing TRB 0's cycle bit.
+  (def- enq-tail-trbs ((r XhciProdRing) (trbs (list XhciTrb)) (acc (list XhciWriteOp))) -> XhciTdEnqRes
+    (if (null trbs) (make-xhcitdenqres r t "" acc)
+      (let ((step (xhci-prod-enqueue-trb r (car trbs))))
+        (enq-tail-trbs (xhcitdenqres-ring step) (cdr trbs) (append acc (xhcitdenqres-trace step))))))
+
+  ;; Enqueue a multi-TRB TD (e.g. Setup, Data, Status) honoring Section 7.3 ring ownership ordering:
+  ;; writes TRB 0 with INVERTED cycle bit, writes TRBs 1..N-1 with live cycle bits, issues a release
+  ;; fence (kind 2), and publishes TRB 0's cycle bit LAST (kind 3), followed by a doorbell release fence.
+  (def xhci-prod-enqueue-td ((r XhciProdRing) (trbs (list XhciTrb))) -> XhciTdEnqRes
+    (let ((cnt (length trbs)))
+      (cond ((or (fx<= cnt 0) (fx>= cnt (fx- (xhciprodring-size r) 1)))
+             (make-xhcitdenqres r nil "ERR_ARG" nil))
+            ((fx= cnt 1) (xhci-prod-enqueue-trb r (car trbs)))
+            (t (let* ((idx0 (xhciprodring-enq r)) (pcs0 (xhciprodring-pcs r))
+                      (inv-pcs (fx- 1 pcs0))
+                      (t0-staged (xhci-trb-with-cycle (car trbs) inv-pcs))
+                      (sz (xhciprodring-size r)) (link-idx (fx- sz 1))
+                      (e0 (vec-set-trb (xhciprodring-entries r) idx0 t0-staged))
+                      (next0 (fx+ idx0 1))
+                      (r-after0 (if (fx= next0 link-idx)
+                                  (let ((lnk (xhci-trb-make (TRB-LINK) pcs0 2 0 0
+                                                            (fxand (xhciprodring-base-iova r) 4294967295)
+                                                            (fxand (fxshr (xhciprodring-base-iova r) 32) 4294967295) 0)))
+                                    (make-xhciprodring (xhciprodring-base-iova r) sz 0 (xhciprodring-deq r)
+                                                       (fx- 1 pcs0) (vec-set-trb e0 link-idx lnk)))
+                                  (make-xhciprodring (xhciprodring-base-iova r) sz next0 (xhciprodring-deq r) pcs0 e0)))
+                      (tail-res (enq-tail-trbs r-after0 (cdr trbs) (list (make-xhciwriteop 1 idx0 inv-pcs))))
+                      (r-mid (xhcitdenqres-ring tail-res))
+                      (e-pub (vec-set-trb (xhciprodring-entries r-mid) idx0 (xhci-trb-with-cycle (car trbs) pcs0)))
+                      (r-fin (make-xhciprodring (xhciprodring-base-iova r-mid) sz (xhciprodring-enq r-mid)
+                                                (xhciprodring-deq r-mid) (xhciprodring-pcs r-mid) e-pub))
+                      (tr-fin (append (xhcitdenqres-trace tail-res)
+                                      (list (make-xhciwriteop 2 idx0 pcs0)
+                                            (make-xhciwriteop 3 idx0 pcs0)
+                                            (make-xhciwriteop 2 idx0 pcs0)))))
+                 (make-xhcitdenqres r-fin t "" tr-fin))))))
+
+  ;; Two-segment xHCI Event Ring (Section 7.5): ccs toggles ONLY on wrap from seg 1 back to seg 0.
+  (struct XhciEventRing
+    (seg0-base i64) (seg0-size i64) (seg1-base i64) (seg1-size i64)
+    (seg-idx i64) (deq-idx i64) (ccs i64)
+    (seg0-trbs (vec XhciTrb)) (seg1-trbs (vec XhciTrb)))
+
+  ;; Result of polling one TRB from the 2-segment event ring.
+  (struct XhciEvPollRes
+    (ring XhciEventRing) (has-ev bool) (trb XhciTrb) (erdp i64) (code str))
+
+  ;; Initialize a 2-segment event ring at segment 0, index 0, ccs = 1.
+  (def xhci-evring-init ((b0 i64) (s0 i64) (b1 i64) (s1 i64)
+                         (t0 (vec XhciTrb)) (t1 (vec XhciTrb))) -> (res/Result XhciEventRing str)
+    (if (and (fx>= b0 0) (fx= (fxand b0 63) 0) (fx>= b1 0) (fx= (fxand b1 63) 0)
+             (fx>= s0 1) (fx= s0 (len t0)) (fx>= s1 1) (fx= s1 (len t1)))
+      (res/Ok (make-xhcieventring b0 s0 b1 s1 0 0 1 t0 t1))
+      (res/Err "ERR_ARG")))
+
+  ;; Compute bounds-checked ERDP value (active segment base + deq_idx * 16 | EHB bit 3), or -1 if out of bounds.
+  (def xhci-evring-erdp ((er XhciEventRing)) -> i64
+    (let ((si (xhcieventring-seg-idx er)) (di (xhcieventring-deq-idx er)))
+      (cond ((and (fx= si 0) (fx>= di 0) (fx< di (xhcieventring-seg0-size er)))
+             (fxor (fx+ (xhcieventring-seg0-base er) (fx* di 16)) (XHCI-ERDP-EHB)))
+            ((and (fx= si 1) (fx>= di 0) (fx< di (xhcieventring-seg1-size er)))
+             (fxor (fx+ (xhcieventring-seg1-base er) (fx* di 16)) (XHCI-ERDP-EHB)))
+            (t -1))))
+
+  ;; Poll one TRB from the 2-segment event ring: accepts only when cycle == ccs; advances seg 0 -> seg 1
+  ;; WITHOUT toggling ccs, and wraps seg 1 -> seg 0 WITH ccs toggled (1 - ccs); returns ERDP with EHB set.
+  (def xhci-evring-poll ((er XhciEventRing)) -> XhciEvPollRes
+    (let* ((si (xhcieventring-seg-idx er)) (di (xhcieventring-deq-idx er))
+           (ccs (xhcieventring-ccs er)) (erdp0 (xhci-evring-erdp er)))
+      (if (fx< erdp0 0)
+        (make-xhcievpollres er nil (make-xhcitrb 0 0 0 0) -1 "ERR_STATE")
+        (let* ((cur-trb (if (fx= si 0) (at (xhcieventring-seg0-trbs er) di) (at (xhcieventring-seg1-trbs er) di)))
+               (cur-sz (if (fx= si 0) (xhcieventring-seg0-size er) (xhcieventring-seg1-size er))))
+          (if (not (fx= (xhci-trb-cycle cur-trb) ccs))
+            (make-xhcievpollres er nil cur-trb erdp0 "")
+            (let* ((next-di (fx+ di 1))
+                   (er1 (cond ((fx< next-di cur-sz)
+                               (make-xhcieventring (xhcieventring-seg0-base er) (xhcieventring-seg0-size er)
+                                                   (xhcieventring-seg1-base er) (xhcieventring-seg1-size er)
+                                                   si next-di ccs (xhcieventring-seg0-trbs er)
+                                                   (xhcieventring-seg1-trbs er)))
+                              ((fx= si 0)
+                               (make-xhcieventring (xhcieventring-seg0-base er) (xhcieventring-seg0-size er)
+                                                   (xhcieventring-seg1-base er) (xhcieventring-seg1-size er)
+                                                   1 0 ccs (xhcieventring-seg0-trbs er)
+                                                   (xhcieventring-seg1-trbs er)))
+                              (t
+                               (make-xhcieventring (xhcieventring-seg0-base er) (xhcieventring-seg0-size er)
+                                                   (xhcieventring-seg1-base er) (xhcieventring-seg1-size er)
+                                                   0 0 (fx- 1 ccs) (xhcieventring-seg0-trbs er)
+                                                   (xhcieventring-seg1-trbs er))))))
+              (make-xhcievpollres er1 t cur-trb (xhci-evring-erdp er1) "")))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Controller bring-up transducer (Section 7.5)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Extract Max Scratchpad Buffers count from HCSPARAMS2 (Hi[25:21] << 5 | Lo[31:27]).
+  (def xhci-scratchpad-count ((hcsparams2 i64)) -> i64
+    (fxor (fxshl (fxand (fxshr hcsparams2 21) 31) 5) (fxand (fxshr hcsparams2 27) 31)))
+
+  ;; Validate scratchpad array pointer and count (page-aligned, inside DMA window when count > 0).
+  (def xhci-scratchpad-ok-p ((count i64) (arr-iova i64) (iova-lo i64) (iova-hi i64)) -> bool
+    (if (fx= count 0) t
+      (and (fx> count 0) (fx= (fxand arr-iova 4095) 0)
+           (fx>= arr-iova iova-lo) (fx<= (fx+ arr-iova 4096) iova-hi))))
+
+  ;; Decode context size in bytes from HCCPARAMS1.CSZ (bit 2: 0 -> 32 B, 1 -> 64 B).
+  (def xhci-context-size ((hccparams1 i64)) -> i64
+    (if (fx= (fxand hccparams1 4) 0) 32 64))
+
+  ;; Begin xHCI controller bring-up transducer with pre-allocated DMA ring bases and moderation interval.
+  ;; words: [0 dcbaa, 1 crcr, 2 erstba, 3 erdp, 4 imodi, 5 op-base, 6 rt-base, 7 xecp-off, 8 max-slots, 9 csz].
+  (def xhci-init-begin ((dcbaa i64) (crcr i64) (erstba i64) (erdp i64) (imodi i64)) -> ht/DrvState
+    (ht/make-drvstate 0 (vec dcbaa crcr erstba erdp imodi 0 0 0 0 32) ""))
+
+  ;; Replace one word at index idx in a 10-element transducer scratch vector.
+  (def- w-set ((w (vec i64)) (idx i64) (val i64)) -> (vec i64)
+    (vec (if (fx= idx 0) val (at w 0)) (if (fx= idx 1) val (at w 1))
+         (if (fx= idx 2) val (at w 2)) (if (fx= idx 3) val (at w 3))
+         (if (fx= idx 4) val (at w 4)) (if (fx= idx 5) val (at w 5))
+         (if (fx= idx 6) val (at w 6)) (if (fx= idx 7) val (at w 7))
+         (if (fx= idx 8) val (at w 8)) (if (fx= idx 9) val (at w 9))))
+
+  ;; Emit the operational/runtime register configuration sequence and start the controller.
+  (def- emit-config-and-run ((w (vec i64))) -> (list ht/BusOp)
+    (let ((op (at w 5)) (rt (fx+ (at w 6) 32)) (dcbaa (at w 0)) (crcr (at w 1))
+          (erst (at w 2)) (erdp (fxor (at w 3) (XHCI-ERDP-EHB))) (imod (at w 4)) (slots (at w 8)))
+      (list (ht/MmioWr 0 (fx+ op (XHCI-OP-CONFIG)) 4 slots 0)
+            (ht/MmioWr 0 (fx+ op (XHCI-OP-DCBAAP)) 8 (fxand dcbaa 4294967295) (fxshr dcbaa 32))
+            (ht/MmioWr 0 (fx+ op (XHCI-OP-CRCR)) 8 (fxor (fxand crcr 4294967295) 1) (fxshr crcr 32))
+            (ht/MmioWr 0 (fx+ rt (XHCI-RT-ERSTSZ)) 4 2 0)
+            (ht/MmioWr 0 (fx+ rt (XHCI-RT-ERSTBA)) 8 (fxand erst 4294967295) (fxshr erst 32))
+            (ht/MmioWr 0 (fx+ rt (XHCI-RT-ERDP)) 8 (fxand erdp 4294967295) (fxshr erdp 32))
+            (ht/MmioWr 0 (fx+ rt (XHCI-RT-IMOD)) 4 imod 0)
+            (ht/MmioWr 0 (fx+ rt (XHCI-RT-IMAN)) 4 3 0)
+            (ht/Fence (ht/FENCE-WRITE))
+            (ht/MmioWr 0 (fx+ op (XHCI-OP-USBCMD)) 4 13 0)
+            (ht/MmioRd 0 (fx+ op (XHCI-OP-USBSTS)) 4 10))))
+
+  ;; Pure xHCI bring-up transducer step (phases: 0 cap reads -> 1 leg-sup -> 2 halt -> 3 reset -> 4 pagesize -> 5 run).
+  (def xhci-init-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
+    (let ((ph (ht/drvstate-phase st)) (w (ht/drvstate-words st)))
+      (match ev
+        ((ht/EvFault c) (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" c)))
+        ((ht/EvTimeout _) (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_TIMEOUT" ph)))
+        ((ht/EvStart)
+         (ht/drv-continue (ht/drvstate-with-phase st 1)
+                          (list (ht/MmioRd 0 (XHCI-REG-CAPLENGTH) 4 1)
+                                (ht/MmioRd 0 (XHCI-REG-HCSPARAMS1) 4 2)
+                                (ht/MmioRd 0 (XHCI-REG-HCCPARAMS1) 4 3)
+                                (ht/MmioRd 0 (XHCI-REG-RTSOFF) 4 4))))
+        ((ht/EvRead tg lo _)
+         (cond
+           ((fx= tg 1) (ht/drv-continue (ht/drvstate-with-words st (w-set w 5 (fxand lo 255))) nil))
+           ((fx= tg 2) (ht/drv-continue (ht/drvstate-with-words st (w-set w 8 (fxand lo 255))) nil))
+           ((fx= tg 3)
+            (let* ((csz (xhci-context-size lo)) (xecp (fxshl (fxand (fxshr lo 16) 65535) 2))
+                   (w1 (w-set (w-set w 9 csz) 7 xecp)))
+              (ht/drv-continue (ht/drvstate-with-words st w1) nil)))
+           ((fx= tg 4)
+            (let* ((w1 (w-set w 6 (fxand lo 4294967264))) (xecp (at w1 7)) (op (at w1 5)))
+              (if (fx> xecp 0)
+                (ht/drv-continue (ht/make-drvstate 2 w1 "") (list (ht/MmioRd 0 xecp 4 5)))
+                (ht/drv-continue (ht/make-drvstate 3 w1 "")
+                                 (list (ht/MmioWr 0 (fx+ op (XHCI-OP-USBCMD)) 4 0 0)
+                                       (ht/MmioRd 0 (fx+ op (XHCI-OP-USBSTS)) 4 7))))))
+           ((fx= tg 5)
+            (let ((xecp (at w 7)) (op (at w 5)))
+              (if (fx= (fxand lo 255) (XHCI-ECAP-LEGSUP))
+                (ht/drv-continue (ht/drvstate-with-phase st 2)
+                                 (list (ht/MmioWr 0 xecp 4 (fxor lo (XHCI-LEGSUP-OS-OWNED)) 0)
+                                       (ht/WaitEvent (ht/WAIT-POLL) 1000000)
+                                       (ht/MmioRd 0 xecp 4 6)))
+                (ht/drv-continue (ht/drvstate-with-phase st 3)
+                                 (list (ht/MmioWr 0 (fx+ op (XHCI-OP-USBCMD)) 4 0 0)
+                                       (ht/MmioRd 0 (fx+ op (XHCI-OP-USBSTS)) 4 7))))))
+           ((fx= tg 6)
+            (let ((xecp (at w 7)) (op (at w 5)))
+              (if (not (fx= (fxand lo (XHCI-LEGSUP-BIOS-OWNED)) 0))
+                (ht/drv-continue st (list (ht/MmioRd 0 xecp 4 6)))
+                (ht/drv-continue (ht/drvstate-with-phase st 3)
+                                 (list (ht/MmioWr 0 (fx+ xecp 4) 4 3758096384 0)
+                                       (ht/MmioWr 0 (fx+ op (XHCI-OP-USBCMD)) 4 0 0)
+                                       (ht/WaitEvent (ht/WAIT-POLL) 16000)
+                                       (ht/MmioRd 0 (fx+ op (XHCI-OP-USBSTS)) 4 7))))))
+           ((fx= tg 7)
+            (let ((op (at w 5)))
+              (if (fx= (fxand lo 1) 0)
+                (ht/drv-continue st (list (ht/MmioRd 0 (fx+ op (XHCI-OP-USBSTS)) 4 7)))
+                (ht/drv-continue (ht/drvstate-with-phase st 4)
+                                 (list (ht/MmioWr 0 (fx+ op (XHCI-OP-USBCMD)) 4 2 0)
+                                       (ht/WaitEvent (ht/WAIT-POLL) 1000000)
+                                       (ht/MmioRd 0 (fx+ op (XHCI-OP-USBCMD)) 4 8))))))
+           ((fx= tg 8)
+            (let ((op (at w 5)))
+              (if (not (fx= (fxand lo 2) 0))
+                (ht/drv-continue st (list (ht/MmioRd 0 (fx+ op (XHCI-OP-USBCMD)) 4 8)))
+                (ht/drv-continue st (list (ht/MmioRd 0 (fx+ op (XHCI-OP-USBSTS)) 4 11))))))
+           ((fx= tg 11)
+            (let ((op (at w 5)))
+              (if (not (fx= (fxand lo 2048) 0))
+                (ht/drv-continue st (list (ht/MmioRd 0 (fx+ op (XHCI-OP-USBSTS)) 4 11)))
+                (ht/drv-continue (ht/drvstate-with-phase st 5)
+                                 (list (ht/MmioRd 0 (fx+ op (XHCI-OP-PAGESIZE)) 4 9))))))
+           ((fx= tg 9)
+            (if (fx= (fxand lo 1) 0)
+              (ht/drv-finish st (hc/hal-err 1 "ERR_NOSYS" lo))
+              (ht/drv-continue (ht/drvstate-with-phase st 6) (emit-config-and-run w))))
+           ((fx= tg 10)
+            (if (and (fx= (fxand lo 1) 0) (fx= (fxand lo 4) 0))
+              (ht/drv-finish st (hc/hal-ok (ht/DvInt (at w 9)) (at w 8)))
+              (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" lo))))
+           (t (ht/drv-finish st (hc/hal-err 3 "ERR_STATE" tg)))))
+        (_ (ht/drv-finish st (hc/hal-err 3 "ERR_STATE" ph))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Port reset, speed-dependent EP0 MPS, Control TD & Bounded Descriptors
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initial EP0 max packet size for Address Device (BSR=0) by port speed (LS/FS 8, HS 64, SS 512, else -1).
+  (def xhci-initial-ep0-mps ((speed i64)) -> i64
+    (cond ((or (fx= speed (SPEED-FS)) (fx= speed (SPEED-LS))) 8)
+          ((fx= speed (SPEED-HS)) 64)
+          ((or (fx= speed (SPEED-SS)) (fx= speed (SPEED-SSP))) 512)
+          (t -1)))
+
+  ;; Speed-dependent decode of bMaxPacketSize0 from the 8-byte device descriptor prefix (-1 on invalid).
+  ;; SuperSpeed encodes 2^n (so 9 -> 512); HS requires 64; FS allows 8/16/32/64; LS requires 8.
+  (def xhci-decode-ep0-mps ((speed i64) (bmax i64)) -> i64
+    (cond ((or (fx= speed (SPEED-SS)) (fx= speed (SPEED-SSP)))
+           (if (fx= bmax 9) 512 -1))
+          ((fx= speed (SPEED-HS)) (if (fx= bmax 64) 64 -1))
+          ((fx= speed (SPEED-FS))
+           (if (or (fx= bmax 8) (fx= bmax 16) (fx= bmax 32) (fx= bmax 64)) bmax -1))
+          ((fx= speed (SPEED-LS)) (if (fx= bmax 8) 8 -1))
+          (t -1)))
+
+  ;; Port reset PORTSC bit: USB2 uses PR (bit 4 = 16); USB3 warm reset uses WPR (bit 31 = 2147483648).
+  (def xhci-port-reset-bit ((speed i64) (warm-needed bool)) -> i64
+    (if (and (fx>= speed (SPEED-SS)) warm-needed) 2147483648 16))
+
+  ;; Control transfer TD state: Short Packet on Data Stage NEVER completes the TD without Status Stage.
+  (struct XhciCtrlTd
+    (req-len i64) (data-seen bool) (data-actual i64) (data-cc i64)
+    (status-seen bool) (status-cc i64) (retired bool) (failed bool))
+
+  ;; Initialize a control transfer TD expecting req-len data bytes.
+  (def xhci-ctrl-td-init ((req-len i64)) -> XhciCtrlTd
+    (make-xhcictrltd req-len nil 0 0 nil 0 nil nil))
+
+  ;; Process a Data Stage Transfer Event: validates residual <= req-len, accepts Success or Short Packet
+  ;; on IN transfers, and NEVER retires or completes the TD until Status Stage succeeds.
+  (def xhci-ctrl-td-on-data ((td XhciCtrlTd) (cc i64) (residual i64)) -> XhciCtrlTd
+    (let ((req (xhcictrltd-req-len td)))
+      (if (or (xhcictrltd-failed td) (xhcictrltd-retired td)
+              (fx< residual 0) (fx> residual req)
+              (not (or (fx= cc (CC-SUCCESS)) (fx= cc (CC-SHORT-PACKET)))))
+        (make-xhcictrltd req t 0 cc (xhcictrltd-status-seen td) (xhcictrltd-status-cc td) nil t)
+        (make-xhcictrltd req t (fx- req residual) cc (xhcictrltd-status-seen td) (xhcictrltd-status-cc td) nil nil))))
+
+  ;; Process a Status Stage Transfer Event: completes and retires TD ONLY if Data Stage did not fail
+  ;; and Status Stage completed with Success (or Short Packet).
+  (def xhci-ctrl-td-on-status ((td XhciCtrlTd) (cc i64)) -> XhciCtrlTd
+    (if (or (xhcictrltd-failed td) (not (or (fx= cc (CC-SUCCESS)) (fx= cc (CC-SHORT-PACKET)))))
+      (make-xhcictrltd (xhcictrltd-req-len td) (xhcictrltd-data-seen td) (xhcictrltd-data-actual td)
+                       (xhcictrltd-data-cc td) t cc nil t)
+      (make-xhcictrltd (xhcictrltd-req-len td) (xhcictrltd-data-seen td) (xhcictrltd-data-actual td)
+                       (xhcictrltd-data-cc td) t cc t nil)))
+
+  ;; True iff td has a successful Status Stage, is retired, and its verified actual length >= min-len.
+  (def xhci-ctrl-td-can-parse-p ((td XhciCtrlTd) (min-len i64)) -> bool
+    (and (xhcictrltd-status-seen td) (xhcictrltd-retired td) (not (xhcictrltd-failed td))
+         (fx>= (xhcictrltd-data-actual td) min-len)))
+
+  ;; Parsed USB Device Descriptor summary.
+  (struct XhciDevDesc (vid i64) (pid i64) (bmax0 i64) (num-cfgs i64))
+
+  ;; Parsed HID interface + interrupt-IN endpoint summary from a bounded configuration descriptor.
+  (struct XhciHidIfc
+    (cfg-val i64) (ifc-num i64) (subclass i64) (protocol i64) (ep-addr i64) (ep-mps i64) (ep-interval i64))
+
+  ;; Read a little-endian u16 from buf at off.
+  (def- read-u16-le ((buf str) (off i64)) -> i64
+    (fxor (byte buf off) (fxshl (byte buf (fx+ off 1)) 8)))
+
+  ;; Parse the 8-byte Device Descriptor prefix (exact minimum 8 bytes) to extract bMaxPacketSize0.
+  (def xhci-parse-dev-desc-prefix ((buf str) (actual-len i64)) -> (res/Result i64 str)
+    (cond
+      ((or (fx< actual-len 8) (fx< (len buf) 8)) (res/Err "ERR_CORRUPT"))
+      ((and (fx>= (byte buf 0) 18) (fx= (byte buf 1) 1))
+       (res/Ok (byte buf 7)))
+      (t (res/Err "ERR_CORRUPT"))))
+
+  ;; Parse a full 18-byte USB Device Descriptor.
+  (def xhci-parse-dev-desc ((buf str) (actual-len i64)) -> (res/Result XhciDevDesc str)
+    (cond
+      ((or (fx< actual-len 18) (fx< (len buf) 18)) (res/Err "ERR_CORRUPT"))
+      ((and (fx= (byte buf 0) 18) (fx= (byte buf 1) 1))
+       (res/Ok (make-xhcidevdesc (read-u16-le buf 8) (read-u16-le buf 10) (byte buf 7) (byte buf 17))))
+      (t (res/Err "ERR_CORRUPT"))))
+
+  ;; Walk descriptors inside a bounded configuration descriptor to find the first HID interface + Interrupt-IN EP.
+  (def- walk-cfg-desc ((buf str) (off i64) (total i64) (cfg-val i64) (in-hid bool)
+                       (ifc-num i64) (subcls i64) (proto i64)) -> (res/Result XhciHidIfc str)
+    (cond ((fx= off total) (res/Err "ERR_NOSYS"))
+          ((fx> (fx+ off 2) total) (res/Err "ERR_CORRUPT"))
+          (t (let ((blen (byte buf off)) (btype (byte buf (fx+ off 1))))
+               (cond ((or (fx< blen 2) (fx> (fx+ off blen) total)) (res/Err "ERR_CORRUPT"))
+                     ((and (fx= btype 4) (fx>= blen 9))
+                      (let ((cls (byte buf (fx+ off 5))))
+                        (walk-cfg-desc buf (fx+ off blen) total cfg-val (fx= cls 3)
+                                       (byte buf (fx+ off 2)) (byte buf (fx+ off 6)) (byte buf (fx+ off 7)))))
+                     ((and in-hid (fx= btype 5) (fx>= blen 7)
+                           (fx= (fxand (byte buf (fx+ off 3)) 3) 3)
+                           (not (fx= (fxand (byte buf (fx+ off 2)) 128) 0)))
+                      (res/Ok (make-xhcihidifc cfg-val ifc-num subcls proto
+                                               (byte buf (fx+ off 2)) (read-u16-le buf (fx+ off 4))
+                                               (byte buf (fx+ off 6)))))
+                     (t (walk-cfg-desc buf (fx+ off blen) total cfg-val in-hid ifc-num subcls proto)))))))
+
+  ;; Parse a bounded USB Configuration Descriptor (wTotalLength <= 4096, every bLength validated).
+  (def xhci-parse-config-desc ((buf str) (actual-len i64)) -> (res/Result XhciHidIfc str)
+    (if (or (fx< actual-len 9) (fx< (len buf) 9))
+      (res/Err "ERR_CORRUPT")
+      (let ((blen (byte buf 0)) (btype (byte buf 1)) (wtotal (read-u16-le buf 2)) (cfg-val (byte buf 5)))
+        (if (or (not (fx= blen 9)) (not (fx= btype 2)) (fx< wtotal 9)
+                (fx> wtotal (XHCI-MAX-DESC-TOTAL)) (fx< actual-len wtotal) (fx< (len buf) wtotal))
+          (res/Err "ERR_CORRUPT")
+          (walk-cfg-desc buf 9 wtotal cfg-val nil 0 0 0)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Enumeration, Rollback (Section 13.1 A M12) & Frozen Recovery Table
+  ;; ---------------------------------------------------------------------------
+
+  ;; Root-hub enumeration and rollback state for one attachment.
+  (struct XhciEnumState
+    (phase i64) (speed i64) (slot-id i64) (ep0-mps i64) (cfg-val i64) (subclass i64)
+    (protocol i64) (ep-configured bool) (slot-live bool) (quarantined bool)
+    (fail-count i64) (last-fail-us i64) (cmds (list i64)))
+
+  ;; Initialize enumeration state for a port at speed with slot-id enabled and Address Device (BSR=0, DCS=1).
+  (def xhci-enum-init ((speed i64) (slot-id i64)) -> (res/Result XhciEnumState str)
+    (let ((mps (xhci-initial-ep0-mps speed)))
+      (if (or (fx< mps 0) (fx< slot-id 1) (fx> slot-id 255))
+        (res/Err "ERR_ARG")
+        (res/Ok (make-xhcienumstate 1 speed slot-id mps 0 0 0 nil t nil 0 -1
+                                    (list (TRB-ENABLE-SLOT) (TRB-ADDRESS-DEVICE)))))))
+
+  ;; Apply decoded bMaxPacketSize0 after 8-byte prefix read: appends Evaluate Context TRB iff it differs.
+  (def xhci-enum-plan-ep0-eval ((es XhciEnumState) (bmax0 i64)) -> (res/Result XhciEnumState str)
+    (let ((decoded (xhci-decode-ep0-mps (xhcienumstate-speed es) bmax0)))
+      (cond
+        ((fx< decoded 0) (res/Err "ERR_CORRUPT"))
+        ((fx= decoded (xhcienumstate-ep0-mps es)) (res/Ok es))
+        (t
+         (res/Ok (xhcienumstate-with-cmds (xhcienumstate-with-ep0-mps es decoded)
+                                          (append (xhcienumstate-cmds es) (list (TRB-EVALUATE-CTX)))))))))
+
+  ;; True iff SET_PROTOCOL (boot) must be issued (ONLY when HID interface subclass == 1).
+  (def xhci-enum-needs-set-protocol-p ((subclass i64)) -> bool (fx= subclass 1))
+
+  ;; Evaluate SET_IDLE completion code: Success and Stall are both tolerated (Section 7.5).
+  (def xhci-enum-on-set-idle-cc ((cc i64)) -> bool
+    (or (fx= cc (CC-SUCCESS)) (fx= cc (CC-STALL))))
+
+  ;; Record a failure at now-us; a second failure within 1 second (1,000,000 us) quarantines the group.
+  (def xhci-record-failure ((es XhciEnumState) (now-us i64)) -> XhciEnumState
+    (let* ((last (xhcienumstate-last-fail-us es))
+           (within (and (fx>= last 0) (fx>= now-us last) (fx<= (fx- now-us last) (XHCI-FAIL-WINDOW-US))))
+           (cnt (if within (fx+ (xhcienumstate-fail-count es) 1) 1))
+           (quar (or (xhcienumstate-quarantined es) (fx>= cnt 2))))
+      (xhcienumstate-with-quarantined
+        (xhcienumstate-with-last-fail-us (xhcienumstate-with-fail-count es cnt) now-us) quar)))
+
+  ;; Rollback on failed/timed-out SET_CONFIGURATION or SET_PROTOCOL after Configure Endpoint:
+  ;; deconfigures host endpoints (Configure Endpoint DC=1), resets port, and retires slot ONLY via
+  ;; Disable Slot (TRB 10). Failed rollback or 2nd failure within 1 s quarantines the group.
+  (def xhci-enum-rollback ((es XhciEnumState) (rollback-ok bool) (now-us i64)) -> XhciEnumState
+    (let* ((es1 (xhci-record-failure es now-us))
+           (rb-cmds (if (xhcienumstate-ep-configured es1)
+                      (list (TRB-CONFIGURE-EP) (TRB-DISABLE-SLOT))
+                      (list (TRB-DISABLE-SLOT))))
+           (quar (or (xhcienumstate-quarantined es1) (not rollback-ok))))
+      (make-xhcienumstate 0 (xhcienumstate-speed es1) (xhcienumstate-slot-id es1) (xhcienumstate-ep0-mps es1)
+                          0 0 0 nil (not rollback-ok) quar (xhcienumstate-fail-count es1)
+                          (xhcienumstate-last-fail-us es1) (append (xhcienumstate-cmds es1) rb-cmds))))
+
+  ;; Section 13.1 (A M12): Reset Device (TRB 17) alone NEVER frees a slot; only Disable Slot (TRB 10) does.
+  (def xhci-enum-reset-device-frees-slot-p ((trb-type i64)) -> bool
+    (fx= trb-type (TRB-DISABLE-SLOT)))
+
+  ;; Frozen completion-code classification: 0 normal (Success / Short Packet on IN), 1 halted (Stall / Babble /
+  ;; USB Tx Err), 2 stopped (Stopped*), 3 quarantine (Context State Error / other fatal).
+  (def xhci-comp-code-class ((cc i64) (is-in bool)) -> i64
+    (cond ((fx= cc (CC-SUCCESS)) 0)
+          ((and is-in (fx= cc (CC-SHORT-PACKET))) 0)
+          ((or (fx= cc (CC-STALL)) (fx= cc (CC-BABBLE)) (fx= cc (CC-USB-TX-ERR))) 1)
+          ((or (fx= cc (CC-STOPPED)) (fx= cc (CC-STOPPED-LEN-INV)) (fx= cc (CC-STOPPED-SHORT))) 2)
+          (t 3)))
+
+  ;; Frozen endpoint-state recovery transition (read from output Device Context BEFORE any recovery cmd):
+  ;; Context State Error or Disabled/other -> REC-QUARANTINE; Running -> REC-STOP-EP;
+  ;; Halted -> REC-RESET-EP; Stopped/Error -> REC-SET-DEQ.
+  (def xhci-ep-recovery-action ((ep-state i64) (comp-code i64)) -> i64
+    (cond ((fx= comp-code (CC-CTX-STATE-ERR)) (REC-QUARANTINE))
+          ((fx= ep-state (EP-STATE-RUNNING)) (REC-STOP-EP))
+          ((fx= ep-state (EP-STATE-HALTED)) (REC-RESET-EP))
+          ((or (fx= ep-state (EP-STATE-STOPPED)) (fx= ep-state (EP-STATE-ERROR))) (REC-SET-DEQ))
+          (t (REC-QUARANTINE))))
+
+  ;; True iff recovery must also send USB CLEAR_FEATURE(ENDPOINT_HALT) (stalled non-control endpoint).
+  (def xhci-needs-clear-halt-p ((comp-code i64) (is-control bool)) -> bool
+    (and (fx= comp-code (CC-STALL)) (not is-control)))
+
+  ;; True iff a transfer ring may be re-rung: endpoint reads Running or Stopped, dequeue pointer is past
+  ;; every retired TD, and any stalled non-control endpoint completed CLEAR_FEATURE(ENDPOINT_HALT).
+  (def xhci-can-rering-p ((ep-state i64) (deq-past-retired bool) (clear-halt-done bool)
+                          (is-control bool) (was-stalled bool)) -> bool
+    (and (or (fx= ep-state (EP-STATE-RUNNING)) (fx= ep-state (EP-STATE-STOPPED)))
+         deq-past-retired
+         (or (not (and was-stalled (not is-control))) clear-halt-done))))
