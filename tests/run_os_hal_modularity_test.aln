@@ -710,7 +710,7 @@
       (let* ((p0 (fx+ s0 16))
              (p1 (string-find line " |" p0)))
         (if (fx< p1 p0) (map)
-          (mods-to-set (s/split (s/trim (sub line p0 p1)) " ") (map)))))))
+          (mods-to-set (s/split-ws (s/trim (sub line p0 p1))) (map)))))))
 
 ;; Insert every non-empty module name from xs into map m.
 (def- mods-to-set ((xs (list str)) (m (map str bool))) -> (map str bool)
@@ -740,7 +740,7 @@
   (let* ((lib (sh/path-join dir "lib"))
          (fn (cond ((fx= mode 1) "flash-erase") ((fx= mode 5) "flash-program") (t "flash-read")))
          (body (cond ((fx= mode 2) "-> i64 !exec (at (sys-exec (list \"true\") \"\") 0)")
-                     ((fx= mode 4) "-> i64 (let ((f (lambda ((y i64)) -> i64 (fx+ y 1)))) (funcall f x))")
+                     ((fx= mode 4) "-> (fn (i64) i64) (lambda ((y i64)) -> i64 (fx+ y x))")
                      (t "-> i64 (fx+ x 1)")))
          (spinor-src (if (fx= mode 6)
                        (cat "(module os_hal_spinor (export Aff flash-erase flash-program)\n  (import result :as res)\n"
@@ -750,7 +750,7 @@
                        (cat "(module os_hal_spinor (export " fn ")\n  (import result :as res)\n"
                             "  ;; Scratch probe operation.\n  (def " fn " ((x i64)) " body "))\n")))
          (req (cond ((fx= mode 3) "\"+os_hal_types/no-such-symbol\" ")
-                    ((fx= mode 4) "\"+os_hal_types/bus-op-valid-p\" \"-os_hal_spinor/flash-read_*\" \"+os_hal_spinor/flash-read_*\" ")
+                    ((fx= mode 4) "\"+os_hal_types/bus-op-valid-p\" \"-os_hal_spinor/flash-read_*\" \"+os_hal_spinor/flash-read_*\" \"-os_hal_spinor/flash-read.lambda*\" \"+os_hal_spinor/flash-read.lambda*\" ")
                     (t "\"+os_hal_types/bus-op-valid-p\" ")))
          (prof (if (fx= mode 5) "T1S" "T0S"))
          (bans (cond ((fx= mode 5) "\"-*flash-erase*\" \"-*flash-program*\" \"-os_hal_spinor/*program*\"")
@@ -806,12 +806,12 @@
               (ck "wasm profile build failure fails" (or (not wasm-ok) (and (not (fx= (at wx 0) 0)) (s/contains (at wx 1) "[FAIL] T0S wasm32-web probe build"))))
               (ck "missing +sys/symbol fails native" (and (not (fx= (at ms 0) 0)) (s/contains (at ms 1) "native probe linked symbols: missing os_hal_types/no-such-symbol")))
               (ck "missing +sys/symbol fails wasm" (or (not wasm-ok) (s/contains (at ms 1) "wasm32-web probe linked symbols: missing os_hal_types/no-such-symbol")))
-              (ck "lifted __air_lam_ caught by -mod/* rule and cannot satisfy +mod/* rule on native and wasm32-web"
+              (ck "lifted lambda caught by -mod/* rule and cannot satisfy +mod/* rule on native and wasm32-web"
                   (let ((nl (line-with (at lam 1) "[FAIL] T0S native probe linked symbols:"))
                         (wl (line-with (at lam 1) "[FAIL] T0S wasm32-web probe linked symbols:")))
                     (and (not (fx= (at lam 0) 0))
-                         (s/contains nl "forbidden __air_lam_os_hal_spinor/flash-read_")
-                         (s/contains nl "missing os_hal_spinor/flash-read_*")
+                         (s/contains nl "forbidden os_hal_spinor/flash-read.lambda")
+                         (s/contains nl "missing os_hal_spinor/flash-read.lambda*")
                          (or (not wasm-ok)
                              (and (s/contains wl "forbidden __air_lam_os_hal_spinor/flash-read_")
                                   (s/contains wl "missing os_hal_spinor/flash-read_*"))))))
