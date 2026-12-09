@@ -93,6 +93,24 @@ static void wr_u64_le(uint8_t *p, uint64_t v) {
   wr_u32_le(p + 4, (uint32_t)(v >> 32));
 }
 
+static inline uint32_t mix32(uint32_t h, uint64_t v) {
+  return (uint32_t)(((uint64_t)(h ^ (uint32_t)(v & 0xFFFFFFFFULL)) * 16777619ULL) & 0xFFFFFFFFULL);
+}
+
+static inline uint32_t mix64(uint32_t h, uint64_t v) {
+  h = mix32(h, v & 0xFFFFFFFFULL);
+  return mix32(h, v >> 32);
+}
+
+static inline uint32_t mix_gas(uint32_t h, uint8_t sp, uint8_t bw, uint8_t bo, uint8_t as,
+                               uint64_t addr) {
+  h = mix32(h, sp);
+  h = mix32(h, bw);
+  h = mix32(h, bo);
+  h = mix32(h, as);
+  return mix64(h, addr);
+}
+
 /* -------------------------------------------------------------------------
  * 1. Policy Roots (exact scalar mirrors of lib/os_dev_access.aln)
  * ------------------------------------------------------------------------- */
@@ -230,8 +248,8 @@ static int64_t time_page_seqlock_read(const TimePageWire *tp, uint64_t now_us) {
   uint64_t s2 = atomic_load_explicit(&tp->seq, memory_order_acquire);
   if (s1 != s2) return -1;
   if (magic != 0x54534F41U || version != 2U) return -1;
-  if (now_us > valid_until || utc_lo > utc_hi) return -1;
-  return (int64_t)(utc_lo + (utc_hi - floor_ms));
+  if (now_us > valid_until || utc_lo > utc_hi || floor_ms == 0ULL) return -1;
+  return (int64_t)utc_lo;
 }
 
 /* -------------------------------------------------------------------------
@@ -407,16 +425,21 @@ static int64_t nvme_4k_qd1_step(const NvmeQualC *qual, NvmeQueueC *q, uint64_t i
     q->cq_phase ^= 1;
   }
 
-  /* Full SQE + queue-state parity digest (matches alienhal_bench.aln nvme-qd1-step). */
-  int64_t d = (int64_t)rd_u32_le(sqe + 0);
-  d += (int64_t)rd_u32_le(sqe + 4);
-  d += (int64_t)(rd_u64_le(sqe + 24) & 0xFFFFFFFFULL);
-  d += (int64_t)(rd_u64_le(sqe + 32) & 0xFFFFFFFFULL);
-  d += (int64_t)(rd_u64_le(sqe + 40) & 0xFFFFFFFFULL);
-  d += (int64_t)rd_u32_le(sqe + 48);
-  d += q->sq_tail + q->sq_head + q->tail_pos + q->head_pos + q->cq_head + q->cq_phase +
-       q->next_cid + q->inflight_count + proof.submit_pos;
-  return d;
+  /* Full 64-byte SQE + queue/proof/CQE state digest (matches alienhal_bench.aln nvme-qd1-step). */
+  uint32_t h = 2166136261U;
+  for (size_t off = 0; off < 64; off += 4) h = mix32(h, rd_u32_le(sqe + off));
+  h = mix32(h, (uint64_t)q->sq_tail);
+  h = mix32(h, (uint64_t)q->sq_head);
+  h = mix32(h, (uint64_t)q->tail_pos);
+  h = mix32(h, (uint64_t)q->head_pos);
+  h = mix32(h, (uint64_t)q->cq_head);
+  h = mix32(h, (uint64_t)q->cq_phase);
+  h = mix32(h, (uint64_t)q->next_cid);
+  h = mix32(h, (uint64_t)q->inflight_count);
+  h = mix32(h, (uint64_t)proof.submit_pos);
+  h = mix32(h, (uint64_t)cqe_cid);
+  h = mix32(h, (uint64_t)status);
+  return (int64_t)h;
 }
 
 /* -------------------------------------------------------------------------
@@ -529,7 +552,7 @@ typedef struct {
 
 typedef struct {
   int count;
-  uint64_t digest;
+  uint32_t digest;
 } AcpiWalkRes;
 
 static bool acpi_cksum_ok(const uint8_t *buf, size_t len) {
@@ -568,7 +591,7 @@ static uint8_t madt_min_len(uint8_t kind) {
   }
 }
 
-static bool acpi_validate_gas(const uint8_t *buf, size_t off, int purpose, uint64_t *digest) {
+static bool acpi_validate_gas(const uint8_t *buf, size_t off, int purpose, uint32_t *digest) {
   uint8_t sp = buf[off];
   uint8_t bw = buf[off + 1];
   uint8_t bo = buf[off + 2];
@@ -577,20 +600,25 @@ static bool acpi_validate_gas(const uint8_t *buf, size_t off, int purpose, uint6
   if (addr == 0ULL) return purpose != 3; /* HPET (3) requires non-zero System Memory GAS */
   if (as < 1 || as > 4) return false;
   uint32_t width_bytes = 1U << (as - 1);
-  if (bo != 0 || bw == 0 || (bw & 7U) != 0U || (uint32_t)(bw / 8U) > width_bytes) return false;
-  if (purpose == 3) { /* HPET: System Memory only */
-    if (sp != 0 || addr > MAX_PHYS_52) return false;
+  uint32_t abits = width_bytes * 8U;
+  if (bw == 0 || bo > abits || bw > (abits - bo)) return false;
+  if (sp == 0) {
+    /* System Memory: natural alignment + 52-bit physical space */
+    if ((addr & ((uint64_t)width_bytes - 1ULL)) != 0ULL) return false;
+    if (addr > MAX_PHYS_52 || (uint64_t)width_bytes > (MAX_PHYS_52 + 1ULL) - addr) return false;
+  } else if (sp == 1) {
+    /* System I/O: forbidden for HPET, 8/16/32-bit only, 16-bit port space */
+    if (purpose == 3 || as == 4) return false;
+    if (addr > 65535ULL || (uint64_t)width_bytes > 65536ULL - addr) return false;
   } else {
-    if (sp != 0 && sp != 1) return false;
-    if (sp == 0 && addr > MAX_PHYS_52) return false;
-    if (sp == 1 && addr + width_bytes > 65536ULL) return false;
+    return false;
   }
-  *digest ^= addr + ((uint64_t)sp << 48) + ((uint64_t)bw << 40) + as;
+  *digest = mix_gas(*digest, sp, bw, bo, as, addr);
   return true;
 }
 
 static bool dmar_walk_scopes(const uint8_t *buf, size_t pos, size_t end,
-                             uint8_t min_ty, uint8_t max_ty, int *n_scopes, uint64_t *digest) {
+                             uint8_t min_ty, uint8_t max_ty, int *n_scopes) {
   int cnt = 0;
   while (pos < end) {
     if (end - pos < 8) return false;
@@ -598,12 +626,8 @@ static bool dmar_walk_scopes(const uint8_t *buf, size_t pos, size_t end,
     uint8_t slen = buf[pos + 1];
     if (slen < 8 || ((slen - 6U) & 1U) != 0U || pos + slen > end) return false;
     if (ty < min_ty || ty > max_ty) return false;
-    uint8_t enum_id = buf[pos + 4];
-    uint8_t start_bus = buf[pos + 5];
-    *digest ^= ((uint64_t)ty << 24) | ((uint64_t)enum_id << 16) | ((uint64_t)start_bus << 8) | slen;
     for (size_t k = pos + 6; k + 2 <= pos + slen; k += 2) {
       if (buf[k] > 31 || buf[k + 1] > 7) return false;
-      *digest += ((uint64_t)buf[k] << 3) | buf[k + 1];
     }
     pos += slen;
     cnt++;
@@ -616,13 +640,13 @@ NOIPA
 static AcpiWalkRes acpi_walk_server_set(const AcpiSet *s) {
   AcpiWalkRes res = {-1, 0};
   int count = 0;
-  uint64_t dig = 0;
+  uint32_t dig = 2166136261U;
 
   /* 1. RSDP v2 */
   if (s->rsdp.len < 36 || memcmp(s->rsdp.data, "RSD PTR ", 8) != 0) return res;
   if (!acpi_cksum_ok(s->rsdp.data, 20) || !acpi_cksum_ok(s->rsdp.data, 36)) return res;
   if (s->rsdp.data[15] < 2) return res;
-  dig ^= rd_u64_le(s->rsdp.data + 24);
+  dig = mix64(mix32(dig, s->rsdp.data[15]), rd_u64_le(s->rsdp.data + 24));
   count++;
 
   /* 2. XSDT */
@@ -630,49 +654,65 @@ static AcpiWalkRes acpi_walk_server_set(const AcpiSet *s) {
   if (!acpi_sdt_hdr_ok(&s->xsdt, "XSDT", 36, &xlen)) return res;
   if (((xlen - 36U) & 7U) != 0U) return res;
   int xsdt_entries = (int)((xlen - 36U) / 8U);
-  for (int i = 0; i < xsdt_entries; i++) dig ^= rd_u64_le(s->xsdt.data + 36 + (size_t)i * 8);
+  dig = mix32(dig, (uint64_t)xsdt_entries);
+  for (int i = 0; i < xsdt_entries; i++) {
+    dig = mix64(dig, rd_u64_le(s->xsdt.data + 36 + (size_t)i * 8));
+  }
   count += xsdt_entries;
 
   /* 3. MADT (APIC): full typed entry decoding + alignment & duplicate GICD validation */
   uint32_t mlen = 0;
   if (!acpi_sdt_hdr_ok(&s->madt, "APIC", 44, &mlen)) return res;
-  dig ^= rd_u32_le(s->madt.data + 36) ^ ((uint64_t)rd_u32_le(s->madt.data + 40) << 32);
+  dig = mix32(mix32(dig, rd_u32_le(s->madt.data + 36)), rd_u32_le(s->madt.data + 40));
   size_t off = 44;
   bool seen_gicd = false;
+  int madt_n = 0;
   while (off < mlen) {
     if (mlen - off < 2) return res;
     uint8_t kind = s->madt.data[off];
     uint8_t elen = s->madt.data[off + 1];
     if (elen < madt_min_len(kind) || off + elen > mlen) return res;
     if (kind == 12 && seen_gicd) return res;
+    uint64_t id = 0, addr = 0, gsi = 0, flags = 0, uid = 0;
     if (kind == 0) {
-      dig += s->madt.data[off + 2] + s->madt.data[off + 3] + rd_u32_le(s->madt.data + off + 4);
+      id = s->madt.data[off + 3];
+      flags = rd_u32_le(s->madt.data + off + 4);
+      uid = s->madt.data[off + 2];
     } else if (kind == 1) {
-      uint64_t addr = rd_u32_le(s->madt.data + off + 4);
+      addr = rd_u32_le(s->madt.data + off + 4);
       if (!madt_mmio_ok(addr)) return res;
-      dig += addr + s->madt.data[off + 2] + rd_u32_le(s->madt.data + off + 8);
+      id = s->madt.data[off + 2];
+      gsi = rd_u32_le(s->madt.data + off + 8);
     } else if (kind == 2) {
-      dig += s->madt.data[off + 2] + s->madt.data[off + 3] + rd_u32_le(s->madt.data + off + 4) +
-             rd_u16_le(s->madt.data + off + 8);
+      id = s->madt.data[off + 3];
+      gsi = rd_u32_le(s->madt.data + off + 4);
+      flags = rd_u16_le(s->madt.data + off + 8);
+      uid = s->madt.data[off + 2];
     } else if (kind == 4) {
-      dig += s->madt.data[off + 2] + rd_u16_le(s->madt.data + off + 3) + s->madt.data[off + 5];
+      id = s->madt.data[off + 5];
+      flags = rd_u16_le(s->madt.data + off + 3);
+      uid = s->madt.data[off + 2];
     } else if (kind == 5) {
-      uint64_t addr = rd_u64_le(s->madt.data + off + 4);
+      addr = rd_u64_le(s->madt.data + off + 4);
       if (!madt_mmio_ok(addr)) return res;
-      dig ^= addr;
     } else if (kind == 9) {
-      dig += rd_u32_le(s->madt.data + off + 4) + rd_u32_le(s->madt.data + off + 8) +
-             rd_u32_le(s->madt.data + off + 12);
+      id = rd_u32_le(s->madt.data + off + 4);
+      flags = rd_u32_le(s->madt.data + off + 8);
+      uid = rd_u32_le(s->madt.data + off + 12);
     } else if (kind == 12) {
-      uint64_t addr = rd_u64_le(s->madt.data + off + 8);
+      addr = rd_u64_le(s->madt.data + off + 8);
       if (!madt_mmio_ok(addr)) return res;
       seen_gicd = true;
-      dig ^= addr + rd_u32_le(s->madt.data + off + 4) + s->madt.data[off + 20];
+      id = rd_u32_le(s->madt.data + off + 4);
+      flags = s->madt.data[off + 20];
     }
+    dig = mix32(mix32(mix32(mix64(mix32(mix32(dig, kind), id), addr), gsi), flags), uid);
     off += elen;
+    madt_n++;
     count++;
   }
   if (off != mlen) return res;
+  dig = mix32(dig, (uint64_t)madt_n);
 
   /* 4. MCFG: decode ECAM entries & validate alignment, bus bounds, and pairwise non-overlap */
   uint32_t mc_len = 0;
@@ -683,6 +723,7 @@ static AcpiWalkRes acpi_walk_server_set(const AcpiSet *s) {
   uint16_t mc_seg[16];
   uint8_t mc_sb[16], mc_eb[16];
   if (mcfg_n > 16) return res;
+  dig = mix32(dig, (uint64_t)mcfg_n);
   for (int i = 0; i < mcfg_n; i++) {
     const uint8_t *ep = s->mcfg.data + 44 + (size_t)i * 16;
     uint64_t base = rd_u64_le(ep);
@@ -698,7 +739,7 @@ static AcpiWalkRes acpi_walk_server_set(const AcpiSet *s) {
       if (seg == mc_seg[j] && sb <= mc_eb[j] && mc_sb[j] <= eb) return res;
     }
     mc_lo[i] = eff_lo; mc_hi[i] = eff_hi; mc_seg[i] = seg; mc_sb[i] = sb; mc_eb[i] = eb;
-    dig ^= eff_lo + eff_sz + seg;
+    dig = mix64(mix64(mix32(mix32(mix32(dig, seg), sb), eb), eff_lo), eff_sz);
     count++;
   }
 
@@ -707,12 +748,15 @@ static AcpiWalkRes acpi_walk_server_set(const AcpiSet *s) {
   if (!acpi_sdt_hdr_ok(&s->dmar, "DMAR", 48, &dlen)) return res;
   uint32_t haw = (uint32_t)s->dmar.data[36] + 1U;
   if (haw > 64U) return res;
-  dig ^= ((uint64_t)haw << 8) | s->dmar.data[37];
-  uint64_t drhd_lo[16], drhd_hi[16];
+  dig = mix32(mix32(dig, haw), s->dmar.data[37]);
+  uint64_t drhd_lo[16], drhd_hi[16], drhd_sz[16];
   uint16_t drhd_seg[16];
   uint8_t drhd_fl[16];
+  int drhd_sc[16];
   int n_drhd = 0;
   uint64_t rmrr_lo[16], rmrr_hi[16];
+  uint16_t rmrr_seg[16];
+  int rmrr_sc[16];
   int n_rmrr = 0;
   off = 48;
   while (off < dlen) {
@@ -736,14 +780,14 @@ static AcpiWalkRes acpi_walk_server_set(const AcpiSet *s) {
         if (seg == drhd_seg[j] && (drhd_fl[j] & 1U) != 0U) return res;
       }
       int n_sc = 0;
-      if (!dmar_walk_scopes(s->dmar.data, off + 16, off + rlen, (fl & 1U) == 0U ? 1 : 3, 5, &n_sc, &dig))
+      if (!dmar_walk_scopes(s->dmar.data, off + 16, off + rlen, (fl & 1U) == 0U ? 1 : 3, 5, &n_sc))
         return res;
-      drhd_lo[n_drhd] = rbase; drhd_hi[n_drhd] = rbase + rsz;
-      drhd_seg[n_drhd] = seg; drhd_fl[n_drhd] = fl;
+      drhd_lo[n_drhd] = rbase; drhd_hi[n_drhd] = rbase + rsz; drhd_sz[n_drhd] = rsz;
+      drhd_seg[n_drhd] = seg; drhd_fl[n_drhd] = fl; drhd_sc[n_drhd] = n_sc;
       n_drhd++;
-      dig ^= rbase + rsz + (uint64_t)n_sc;
     } else if (rtype == 1) {
       if (n_rmrr >= 16) return res;
+      uint16_t seg = rd_u16_le(s->dmar.data + off + 6);
       uint64_t base = rd_u64_le(s->dmar.data + off + 8);
       uint64_t lim = rd_u64_le(s->dmar.data + off + 16);
       if (base > lim || lim > MAX_PHYS_52 || (base & 4095ULL) != 0ULL || ((lim + 1ULL) & 4095ULL) != 0ULL)
@@ -752,16 +796,25 @@ static AcpiWalkRes acpi_walk_server_set(const AcpiSet *s) {
         if (base <= rmrr_hi[j] && rmrr_lo[j] <= lim) return res;
       }
       int n_sc = 0;
-      if (!dmar_walk_scopes(s->dmar.data, off + 24, off + rlen, 1, 2, &n_sc, &dig) || n_sc == 0)
+      if (!dmar_walk_scopes(s->dmar.data, off + 24, off + rlen, 1, 2, &n_sc) || n_sc == 0)
         return res;
-      rmrr_lo[n_rmrr] = base; rmrr_hi[n_rmrr] = lim;
+      rmrr_lo[n_rmrr] = base; rmrr_hi[n_rmrr] = lim; rmrr_seg[n_rmrr] = seg; rmrr_sc[n_rmrr] = n_sc;
       n_rmrr++;
-      dig ^= base + lim + (uint64_t)n_sc;
     }
     off += rlen;
     count++;
   }
   if (off != dlen) return res;
+  dig = mix32(dig, (uint64_t)n_drhd);
+  for (int i = 0; i < n_drhd; i++) {
+    dig = mix32(mix64(mix64(mix32(mix32(dig, drhd_fl[i]), drhd_seg[i]), drhd_lo[i]), drhd_sz[i]),
+                (uint64_t)drhd_sc[i]);
+  }
+  dig = mix32(dig, (uint64_t)n_rmrr);
+  for (int i = 0; i < n_rmrr; i++) {
+    dig = mix32(mix64(mix64(mix32(dig, rmrr_seg[i]), rmrr_lo[i]), rmrr_hi[i]),
+                (uint64_t)rmrr_sc[i]);
+  }
 
   /* 6. FADT (FACP): PM1 range checks + optional GAS validation */
   uint32_t flen = 0;
@@ -774,28 +827,29 @@ static AcpiWalkRes acpi_walk_server_set(const AcpiSet *s) {
   if ((pm1a > 0 || pm1b > 0) && pm1_len < 2) return res;
   if (pm1a > 0 && (pm1a > 65535U || pm1_len > 65536U - pm1a)) return res;
   if (pm1b > 0 && (pm1b > 65535U || pm1_len > 65536U - pm1b)) return res;
-  if ((fflags & (1U << 10)) != 0U && frev >= 2 && flen >= 129) {
-    if (!acpi_validate_gas(s->fadt.data, 116, 0, &dig)) return res;
-    dig ^= s->fadt.data[128];
-  }
+  bool has_rst = (fflags & (1U << 10)) != 0U;
+  uint8_t reset_val = (has_rst && frev >= 2 && flen >= 129) ? s->fadt.data[128] : 0;
+  dig = mix32(mix32(mix32(mix32(dig, pm1a), pm1b), fflags), reset_val);
+  if (has_rst && frev >= 2 && flen >= 129 && !acpi_validate_gas(s->fadt.data, 116, 0, &dig))
+    return res;
   if (frev >= 2 && flen >= 184 && !acpi_validate_gas(s->fadt.data, 172, 1, &dig)) return res;
   if (frev >= 2 && flen >= 196 && !acpi_validate_gas(s->fadt.data, 184, 1, &dig)) return res;
   if (frev >= 5 && flen >= 256 && !acpi_validate_gas(s->fadt.data, 244, 2, &dig)) return res;
-  dig ^= pm1a + pm1b + fflags;
   count++;
 
   /* 7. HPET: System Memory GAS at offset 40 + timer block ID & min_tick */
   uint32_t hlen = 0;
   if (!acpi_sdt_hdr_ok(&s->hpet, "HPET", 56, &hlen)) return res;
+  dig = mix32(mix32(mix32(dig, rd_u32_le(s->hpet.data + 36)), s->hpet.data[52]),
+              rd_u16_le(s->hpet.data + 53));
   if (!acpi_validate_gas(s->hpet.data, 40, 3, &dig)) return res;
-  dig ^= rd_u32_le(s->hpet.data + 36) + rd_u16_le(s->hpet.data + 53) + s->hpet.data[52];
   count++;
 
   /* 8. SPCR: optional GAS at offset 40 + GSI/serial params */
   uint32_t slen = 0;
   if (!acpi_sdt_hdr_ok(&s->spcr, "SPCR", 80, &slen)) return res;
+  dig = mix32(mix32(mix32(dig, s->spcr.data[36]), rd_u32_le(s->spcr.data + 54)), s->spcr.data[58]);
   if (!acpi_validate_gas(s->spcr.data, 40, 4, &dig)) return res;
-  dig ^= s->spcr.data[36] + rd_u32_le(s->spcr.data + 54) + s->spcr.data[58];
   count++;
 
   res.count = count;
@@ -901,12 +955,12 @@ int main(int argc, char **argv) {
            "\"r14_ok\":%d,\"r14_bad\":%d,\"r24_ok\":%d,\"r24_bad\":%d,"
            "\"tp_val\":%lld,\"tp_stale\":%lld,\"tp_odd\":%lld,"
            "\"nvme_val\":%lld,\"fdt_ok\":%d,\"fdt_nodes\":%d,\"fdt_props\":%d,"
-           "\"acpi_cnt\":%d,\"acpi_dig_nz\":%d}\n",
+           "\"acpi_cnt\":%d,\"acpi_dig\":%u}\n",
            r5_ok, r5_bad, r5_hwm1, r5_k2_ok, r5_k2_bad,
            r14_ok, r14_bad, r24_ok, r24_bad,
            (long long)tp_val, (long long)tp_stale, (long long)tp_odd_val,
            (long long)nv_val, fr.ok, fr.nodes, fr.props,
-           aw.count, aw.digest != 0ULL ? 1 : 0);
+           aw.count, aw.digest);
     return 0;
   }
 
@@ -958,9 +1012,23 @@ int main(int argc, char **argv) {
   }
   qsort(r24, SAMPLES, sizeof(uint64_t), cmp_u64);
 
-  /* 4. TimePage (AOSTP1) seqlock read */
+  /* 4. TimePage (AOSTP1) seqlock read (including odd-seq and stale-now checks in full mode) */
   int64_t tp_expect = time_page_seqlock_read(&tp, 5000000ULL);
-  if (tp_expect <= 0) { fprintf(stderr, "timepage read failed\n"); return 4; }
+  if (tp_expect != 1750000000000LL) {
+    fprintf(stderr, "timepage read mismatch: got %lld\n", (long long)tp_expect);
+    return 4;
+  }
+  if (time_page_seqlock_read(&tp, tp.valid_until_mono_us + 1ULL) != -1) {
+    fprintf(stderr, "timepage stale read not rejected\n");
+    return 4;
+  }
+  TimePageWire tp_odd = tp;
+  atomic_store_explicit(&tp_odd.seq, atomic_load_explicit(&tp.seq, memory_order_relaxed) | 1ULL,
+                        memory_order_release);
+  if (time_page_seqlock_read(&tp_odd, 5000000ULL) != -1) {
+    fprintf(stderr, "timepage odd seq not rejected\n");
+    return 4;
+  }
   for (int i = 0; i < SAMPLES; i++) {
     uint64_t t0 = now_ns();
     uint64_t acc = 0;
@@ -974,11 +1042,20 @@ int main(int argc, char **argv) {
   }
   qsort(tp_s, SAMPLES, sizeof(uint64_t), cmp_u64);
 
-  /* 5. NVMe 4 KiB QD1 per-command CPU path */
+  /* 5. NVMe 4 KiB QD1 per-command CPU path (exact batch digest verified every sample) */
   NvmeQueueC q;
-  nvme_q_init_c(&q, 1, 32);
   uint8_t sqe[64], cqe[16];
+  nvme_q_init_c(&q, 1, 32);
+  int64_t nv_exp = 0;
+  for (int k = 0; k < 50000; k++) {
+    uint64_t slba = (uint64_t)((k & 255) * 8);
+    int64_t r = nvme_4k_qd1_step(&qual, &q, 1048576ULL, slba, sqe, cqe);
+    if (r < 0) { fprintf(stderr, "nvme ref step failed\n"); return 4; }
+    nv_exp += r;
+  }
+  if (nv_exp <= 0) { fprintf(stderr, "nvme ref digest invalid\n"); return 4; }
   for (int i = 0; i < SAMPLES; i++) {
+    nvme_q_init_c(&q, 1, 32);
     uint64_t t0 = now_ns();
     int64_t acc = 0;
     for (int k = 0; k < 50000; k++) {
@@ -988,6 +1065,7 @@ int main(int argc, char **argv) {
       acc += r;
     }
     uint64_t dt = now_ns() - t0;
+    if (acc != nv_exp) { fprintf(stderr, "nvme batch digest mismatch\n"); return 4; }
     g_sink ^= (uint64_t)acc;
     nv_s[i] = dt;
   }
