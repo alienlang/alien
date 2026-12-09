@@ -614,6 +614,7 @@
               (make-simnvmeiores c2 (not lost) (if lost "ERR_DEV_TIMEOUT" "") cqe "" lost)))
            ((fx= op 2)
             (cond
+              ((sim-nvme-dma-pinned-p c prp1) (make-simnvmeiores c nil "ERR_STATE" "" "" nil))
               ((not (sim-mdts-ok-p c byte-len)) (make-simnvmeiores c nil "ERR_LIMIT" "" "" nil))
               ((or (fx< slba 0) (not (sim-prp-ok-p c prp1 prp2 prp-list byte-len))
                    (fx> (fx+ slba count) (simnvmectrl-num-lbas c)))
