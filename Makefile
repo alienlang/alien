@@ -1007,7 +1007,7 @@ MLM_ISA_DOTPROD := -mcpu=generic -march=armv8.2-a+dotprod
 MLM_ISA_I8MM := -mcpu=generic -march=armv8.2-a+dotprod+i8mm
 endif
 MLM_CFLAGS := -std=c11 -O2 -ffp-contract=off -fno-fast-math -fno-lto -Wall -Wextra -Werror
-MLM_UNITS := ampk_tier_scalar ampk_tier_neon ampk_tiers ampk_cpu ampk_ops_text
+MLM_UNITS := ampk_tier_scalar ampk_tier_neon ampk_tier_wasm ampk_tier_wasm_relaxed ampk_tiers ampk_cpu ampk_ops_text
 # The cold validation, open, pool, state, sampler and tokenizer units, built for size (Section 7.1).
 MLM_COLD_UNITS := ampk_validate ampk_plan ampk_plan_ops ampk_run ampk_sample ampk_tok ampk_pool ampk_open ampk_ffi
 MLM_COLD_FLAGS := -Os

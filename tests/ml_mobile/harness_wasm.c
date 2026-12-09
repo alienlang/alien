@@ -111,13 +111,35 @@ size_t hx_wasm_capacity(void) {
     return HX_FILE_MAX;
 }
 
-/* Run the program over the first len bytes of the buffer as hx_main(2, {"harness", "input"}): the vector
- * harness then runs the scalar tier, the format harness prints its verdicts. Returns the exit status. */
-int hx_wasm_run(size_t len) {
+static char g_arg[256];
+
+/* Optional CLI argument buffer filled by wasm_harness.js (for tier selection / dispatch_test / fenv_test). */
+char *hx_wasm_arg_buffer(void) {
+    return g_arg;
+}
+
+/* Run the program over the first len bytes of the buffer (or no file when len == 0xFFFFFFFFu) with an
+ * optional NUL-terminated CLI argument of arg_len bytes. Returns the exit status. */
+int hx_wasm_run_arg(size_t len, size_t arg_len) {
     static char a0[] = "harness", a1[] = "input";
-    static char *argv[] = {a0, a1, 0};
+    static char *argv1[] = {a0, 0};
+    static char *argv2[] = {a0, a1, 0};
+    static char *argv3[] = {a0, a1, g_arg, 0};
+    static char *argv_only[] = {a0, g_arg, 0};
+    if (arg_len >= sizeof(g_arg)) return 2;
+    g_arg[arg_len] = '\0';
+    if (len == (size_t)0xFFFFFFFFu) {
+        g_len = -1;
+        return hx_main(arg_len > 0u ? 2 : 1, arg_len > 0u ? argv_only : argv1);
+    }
     if (len > HX_FILE_MAX) return 2;
     g_file[len] = '\0';
     g_len = (long)len;
-    return hx_main(2, argv);
+    return arg_len > 0u ? hx_main(3, argv3) : hx_main(2, argv2);
+}
+
+/* Run the program over the first len bytes of the buffer as hx_main(2, {"harness", "input"}): the vector
+ * harness then runs the scalar tier, the format harness prints its verdicts. Returns the exit status. */
+int hx_wasm_run(size_t len) {
+    return hx_wasm_run_arg(len, 0u);
 }
