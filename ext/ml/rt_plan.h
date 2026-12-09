@@ -75,7 +75,9 @@ typedef enum {
     POP_GRAD_FINITE_CHECK,
     POP_ADAMW_GUARDED,
     POP_ADAGRAD_GUARDED,
-    POP_GUARD_STEP_ADVANCE
+    POP_GUARD_STEP_ADVANCE,
+    /* Generic INT8 quantized inference matmul (W8A16, W8A8 static/dynamic). */
+    POP_QUANT_MATMUL
 } RtPlanOpKind;
 
 typedef enum {
@@ -750,6 +752,7 @@ static bool rt_plan_is_cgraph_safe(const RtCompiledPlan *pl) {
             || (k == POP_QGEMM && !rt_is_fp8(op->sub_op)) ||
             k == POP_LAYERNORM_FWD || k == POP_LAYERNORM_BWD || k == POP_EW_CHAIN
             /* CR1-W3 end */
+            || (k == POP_QUANT_MATMUL && op->dims[3] == (int64_t)RT_QM_MODE_W8A8_DYNAMIC)
             || k == POP_CPU_FUSED || k == POP_PAGED_ATTN_APPEND || k == POP_QGATHER) return false;
         /* The in-place TBE backward replays against its weight / accumulator buffers, so they
          * must be plan handles or registers: a plan input is copied into a capture-private
@@ -2085,6 +2088,27 @@ static bool rt_plan_parse_op(RtState *st, char **toks, int ntoks,
         strcpy(op->sub_op, toks[1]);
         return true;
     }
+    if (strcmp(v, "QUANT_MATMUL") == 0) {
+        uint32_t qmode = 0;
+        RtDtype odt = DT_F32;
+        if (ntoks != 11 || !rt_qm_parse_mode(toks[1], &qmode) ||
+            !rt_plan_parse_ref(toks[2], n_inputs, cur_op, last_use, &op->refs[0], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[3], n_inputs, cur_op, last_use, &op->refs[1], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[4], n_inputs, cur_op, last_use, &op->refs[2], errbuf, errsz) ||
+            !rt_plan_parse_opt_ref(toks[5], n_inputs, cur_op, last_use, &op->refs[3], errbuf, errsz) ||
+            !rt_plan_parse_opt_ref(toks[6], n_inputs, cur_op, last_use, &op->refs[4], errbuf, errsz) ||
+            !rt_parse_i64(toks[7], &op->dims[0]) ||
+            !rt_parse_i64(toks[8], &op->dims[1]) ||
+            !rt_parse_i64(toks[9], &op->dims[2]) ||
+            !rt_parse_dtype(toks[10], &odt)) {
+            if (!errbuf[0]) snprintf(errbuf, errsz, "bad plan QUANT_MATMUL");
+            return false;
+        }
+        op->kind = POP_QUANT_MATMUL;
+        op->dtype = odt;
+        op->dims[3] = (int64_t)qmode;
+        return true;
+    }
     if (rt_plan_is_og_verb(v)) /* CR11-W3 */
         return rt_plan_parse_og(toks, ntoks, n_inputs, cur_op, last_use, op, errbuf, errsz);
     if (strcmp(v, "LT_GEMM") == 0 || strcmp(v, "LT_GEMM_ACC") == 0) /* CR10-W1 / CR12-W2 */
@@ -3387,6 +3411,21 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
             return rt_dispatch_qgemm(st, op->sub_op, sa, sqw, ssc, op->dims[0], op->dims[1], op->dims[2],
                                      out_h, errcode, errbuf, errsz);
         }
+        case POP_QUANT_MATMUL: {
+            RtSlot *sa = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
+            RtSlot *sw = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_slots);
+            RtSlot *sws = rt_plan_resolve_slot(st, &op->refs[2], reg_h, in_slots);
+            RtSlot *sas = (op->refs[3].kind == REF_NONE) ? NULL : rt_plan_resolve_slot(st, &op->refs[3], reg_h, in_slots);
+            RtSlot *sbias = (op->refs[4].kind == REF_NONE) ? NULL : rt_plan_resolve_slot(st, &op->refs[4], reg_h, in_slots);
+            if (!sa || !sw || !sws ||
+                (op->refs[3].kind != REF_NONE && !sas) ||
+                (op->refs[4].kind != REF_NONE && !sbias)) {
+                strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false;
+            }
+            return rt_op_quant_matmul(st, (uint32_t)op->dims[3], sa, sw, sws, sas, sbias,
+                                      op->dims[0], op->dims[1], op->dims[2], op->dtype,
+                                      out_h, errcode, errbuf, errsz);
+        }
         case POP_LT_GEMM: /* CR10-W1 / CR12-W2 */
             return rt_plan_exec_lt_gemm(st, op, reg_h, in_slots, out_h, mutated_ext, errcode, errbuf, errsz);
         case POP_GRAD_FINITE_INIT: /* CR11-W3 */
@@ -4249,6 +4288,7 @@ cg_replay_fail:
                 need_plan_recsys = true;
             }
             if (k == POP_BMM_EX) (void)rt_cuda_cast_ensure(st);
+            if (k == POP_QUANT_MATMUL) rt_quant_matmul_prepare_capture(st);
         }
         if (need_plan_ops) {
             char ec[64] = {0}, eb[256] = {0};
