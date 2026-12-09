@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 220 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 225 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2289,10 +2289,63 @@ def xa_air_ipa_ret_selftest():
                     "ipa-ret-thread-box-gone"
                 )
             ],
-            xa_air_ipa_ret_selftest_b(None)
+            xa_air_opt_ll_sb_selftest(xa_air_ipa_ret_selftest_b(None))
         )
 
-# True when block parameters `ps` carry no ownership/allocation-site fact (`unique`/`young`/`consuming`/`noescape`).
+# AIR-L fixture for Pass E forwarding-block dominance preservation (r13 defined in `fwd` and read in `hot`).
+# local
+def xa_air_opt_sb_st_fwd_src():
+    return ("(air-module st_sb_fwd\n" + "  (func f_sb ((s val ((kind string))) (i val (fix)) (n val (fix)) (f b1)) -> (val)\n" + "    (attrs (effects read trap noreturn) loop-opt)\n" + "    (block entry ((s val ((kind string))) (i val (fix)) (n val (fix)) (f b1)) (br f chk pre2))\n" + "    (block chk () (= (ib i64) (l.val.bits i)) (= (ix i64) (l.sar ib (i 3))) (= (sl i64) (l.load (type i64) s (i 6))) (= (ok b1) (l.ult ix sl)) (br ok pre1 pre2))\n" + "    (block pre1 () (= (b8 i8) (l.loadx (type i8) s ix (i 1) (i 14))) (= (bz i64) (l.zext (type i64) b8)) (jump (fwd i)))\n" + "    (block pre2 () (jump (fwd n)))\n" + "    (block fwd ((r13 val)) (jump (join r13)))\n" + "    (block join ((p0 val)) (= (pb i64) (l.val.bits p0)) (= (nb i64) (l.val.bits n)) (= (rc b1) (l.lt pb nb)) (br rc bchk (done p0)))\n" + "    (block bchk () (= (px i64) (l.sar pb (i 3))) (= (sl2 i64) (l.load (type i64) s (i 6))) (= (u2 b1) (l.ult px sl2)) (br u2 bload oob))\n" + "    (block bload () (= (l8 i8) (l.loadx (type i8) s px (i 1) (i 14))) (= (lz i64) (l.zext (type i64) l8)) (= (ls i64) (l.shl lz (i 3))) (= (eq b1) (l.eq ls (i 472))) (br eq (done p0) hot))\n" + "    (block hot () (ret r13))\n" + "    (block oob () (attrs cold) (trap (sym bounds)))\n" + "    (block done ((rv val)) (ret rv))))\n")
+
+# AIR-H fixture for Pass C relational `len-of` collision and cycle `div` effect-mask guards.
+# local
+def xa_air_opt_ll_st_guard_src():
+    return ("(air-module st_ll_guard\n" + "  (func leaf_len ((x val ((kind vec))) (n i64)) -> (val)\n" + "    (attrs (effects read div) loop-opt)\n" + "    (block h ((x val ((kind vec))) (n i64)) (attrs loop-header) (= (c b1) (l.le n (i 0))) (br c done step))\n" + "    (block step () (= (n1 i64) (l.sub n (i 1))) (jump (h x n1)))\n" + "    (block done () (= (r val) (h.const (i 0)) (facts (len-of x))) (ret r)))\n" + "  (func c_lenof ((x val ((kind vec))) (y val ((kind vec)))) -> (val)\n" + "    (attrs (effects read trap div) loop-opt)\n" + "    (block b0 ((x val ((kind vec))) (y val ((kind vec)))) (= (res val) (call (sym leaf_len) y (i 5)) (facts (len-of x))) (ret res)))\n" + "  (func leaf_tot ((n i64)) -> (val)\n" + "    (attrs (effects read) total loop-opt)\n" + "    (block h ((n i64)) (attrs loop-header) (= (c b1) (l.le n (i 0))) (br c done step))\n" + "    (block step () (= (n1 i64) (l.sub n (i 1))) (jump (h n1)))\n" + "    (block done () (= (r val) (h.const (i 0))) (ret r)))\n" + "  (func c_nodiv () -> (val)\n" + "    (attrs (effects read trap) loop-opt)\n" + "    (block b0 () (= (res val) (call (sym leaf_tot) (i 3))) (ret res))))\n")
+
+# Self-test pinning Pass C (`len-of` collision, `div` effect mask) and Pass E (`peel-fwd` dominance).
+# local
+def xa_air_opt_ll_sb_selftest(acc):
+    ps = xa_air_parse_str(xa_air_opt_sb_st_fwd_src())
+    ms = (tail(ps) if al_truthy(head(ps)) else None)
+    fs1 = (xa_air_opt_l_str_bypass_fn(head(xa_air_mod_funcs(ms))) if al_truthy(ms) else None)
+    ms1 = (
+        xa_air_mk_mod(xa_air_mod_name(ms), xa_air_mod_data(ms), [fs1], xa_air_mod_attrs(ms))
+        if al_truthy(fs1)
+        else None
+    )
+    pl = xa_air_parse_str(xa_air_opt_ll_st_guard_src())
+    ml = (tail(pl) if al_truthy(head(pl)) else None)
+    fl1 = (xa_air_opt_h_inline_leaf_loops_fns(xa_air_mod_funcs(ml), {}) if al_truthy(ml) else None)
+    ml1 = (
+        xa_air_mk_mod(xa_air_mod_name(ml), xa_air_mod_data(ml), fl1, xa_air_mod_attrs(ml))
+        if al_truthy(fl1)
+        else None
+    )
+    fc1 = (xa_air_opt_licm_st_find_fn(ml1, "c_lenof") if al_truthy(ml1) else None)
+    fc2 = (xa_air_opt_licm_st_find_fn(ml1, "c_nodiv") if al_truthy(ml1) else None)
+    return xa_air_opt_licm_st_fails(
+        [
+            xa_air_opt_licm_st_check(
+                (al_bool((not (ms1 is None))) and al_bool((not (head(xa_air_verify_mod(ms1)) is None)))),
+                "sb-peel-fwd-dom"
+            ),
+            xa_air_opt_licm_st_check(
+                (al_bool((not (ml1 is None))) and al_bool((not (head(xa_air_verify_mod(ml1)) is None)))),
+                "ll-guard-verify"
+            ),
+            xa_air_opt_licm_st_check(
+                (al_bool((not (fc1 is None))) and al_bool(al_num_eq(al_len(xa_air_fn_blocks(fc1)), 1))),
+                "ll-lenof-reject"
+            ),
+            xa_air_opt_licm_st_check(
+                (al_bool((not (fc2 is None))) and al_bool((not al_num_eq((xa_air_fn_effects(fc2) & 64), 0)))),
+                "ll-div-eff-prop"
+            )
+        ],
+        acc
+    )
+
+# True when block parameters `ps` carry no ownership/allocation-site or relational (`len-of`) fact.
 # local
 def xa_air_opt_ll_params_ok_p(ps):
     if (ps is None):
@@ -2302,7 +2355,8 @@ def xa_air_opt_ll_params_ok_p(ps):
         if (al_truthy(xa_air_v_has_fact_p(fs, "unique")) or
             al_truthy(xa_air_v_has_fact_p(fs, "young")) or
             al_truthy(xa_air_v_has_fact_p(fs, "consuming")) or
-            al_truthy(xa_air_v_has_fact_p(fs, "noescape"))):
+            al_truthy(xa_air_v_has_fact_p(fs, "noescape")) or
+            al_truthy(xa_air_v_has_fact_p(fs, "len-of"))):
             return None
         else:
             return xa_air_opt_ll_params_ok_p(tail(ps))
@@ -2725,6 +2779,29 @@ def xa_air_opt_ll_vec_slice(insts: list[Any], i: int, end: int, acc):
     else:
         return xa_air_opt_ll_vec_slice(insts, al_wrap((i + 1)), end, cons(al_vec_ref(insts, i), acc))
 
+# Updates `fn`'s effect mask to cover inlined cyclic callee `cfn` (including cycle `div` bit 64 unless `fn` is `total`).
+# local
+def xa_air_opt_ll_merge_eff(fn, cfn):
+    fe = (lambda e: (e if numberp(e) else 0))(xa_air_fn_effects(fn))
+    ce = (lambda e: (e if numberp(e) else 0))(xa_air_fn_effects(cfn))
+    dv = (0 if al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "total")) else 64)
+    ne = (fe | (ce | dv))
+    if al_num_eq(ne, fe):
+        return fn
+    else:
+        return xa_air_mk_fn(
+            xa_air_fn_name(fn),
+            xa_air_fn_params(fn),
+            xa_air_fn_rets(fn),
+            ne,
+            xa_air_fn_caps(fn),
+            xa_air_fn_blocks(fn),
+            xa_air_fn_valtbl(fn),
+            xa_air_fn_valord(fn),
+            xa_air_fn_blkidx(fn),
+            xa_air_fn_attrs(fn)
+        )
+
 # Finds the first eligible leaf-loop call or tailcall in block `b`'s instructions/terminator.
 # Returns `('call b idx callee-fn ninsts)` or `('tc b -1 callee-fn ninsts)` or nil.
 # local
@@ -2845,7 +2922,7 @@ def xa_air_opt_ll_apply(fn, hit):
         ntm = xa_air_mk_term("jump", [[sym("blk-ref"), centry, head(pa)]], tsrc, None)
         nblk = xa_air_mk_blk(-1, xa_air_blk_name(blk), xa_air_blk_params(blk), ninsts, ntm, xa_air_blk_attrs(blk))
         cblks = xa_air_opt_ll_clone_blks(cblocks, 0, cnb, vren, bren, "", tsrc, None)
-        return xa_air_opt_rebuild_fn(fn, xa_air_opt_ll_splice_blks(blocks, 0, nb, b, nblk, cblks, None))
+        return xa_air_opt_ll_merge_eff(xa_air_opt_rebuild_fn(fn, xa_air_opt_ll_splice_blks(blocks, 0, nb, b, nblk, cblks, None)), cfn)
     else:
         ins = al_vec_ref(insts, k)
         csrc = xa_air_inst_src(ins)
@@ -2881,10 +2958,10 @@ def xa_air_opt_ll_apply(fn, hit):
             None
         )
         cblks = xa_air_opt_ll_clone_blks(cblocks, 0, cnb, vren, bren, post_nm, csrc, None)
-        return xa_air_opt_rebuild_fn(
+        return xa_air_opt_ll_merge_eff(xa_air_opt_rebuild_fn(
             fn,
             xa_air_opt_ll_splice_blks(blocks, 0, nb, b, pre_blk, xa_append_fast(cblks, [post_blk]), None)
-        )
+        ), cfn)
 
 # Inlines up to `rem` pure leaf-loop call sites into `fn` within the caller instruction budget.
 # local
@@ -3450,7 +3527,8 @@ def xa_air_opt_sb_find_pre(cur: int, p: int, s_nm, arg_nm, blocks: list[Any], bl
         else:
             return xa_air_opt_sb_find_pre(par, p, s_nm, arg_nm, blocks, blkidx, preds_m, idom, def_m, valtbl, al_wrap((steps - 1)))
 
-# Resolves optional 1-param empty forwarding jump `b -> target` (such as `lb_5 ((r13 val)) (jump cdj_5 r13)`).
+# Resolves optional 1-param empty forwarding jump `b -> target` (such as `lb_5 ((r13 val)) (jump cdj_5 r13)`),
+# only when its parameter has a single use (the forwarding jump itself) so bypassing `b` preserves SSA dominance.
 # local
 def xa_air_opt_sb_peel_fwd(b: int, blocks: list[Any], blkidx):
     blk = al_vec_ref(blocks, b)
@@ -3468,18 +3546,24 @@ def xa_air_opt_sb_peel_fwd(b: int, blocks: list[Any], blkidx):
                 (
                     lambda eas:
                         (
-                            (
+                            lambda pnm:
                                 (
-                                    al_equal(nth(1, head(eas)), xa_air_v_param_name(head(ps)))
-                                    if al_truthy(xa_air_opt_licm_var_p(head(eas)))
+                                    (
+                                        (
+                                            (
+                                                al_equal(nth(1, head(eas)), pnm) and
+                                                al_equal((xa_air_opt_l_fd_count_want(blocks, 0, al_len(blocks), map_put({}, pnm, True), {})).get(pnm), 1)
+                                            )
+                                            if al_truthy(xa_air_opt_licm_var_p(head(eas)))
+                                            else None
+                                        )
+                                        if (tail(eas) is None)
+                                        else None
+                                    )
+                                    if pairp(eas)
                                     else None
                                 )
-                                if (tail(eas) is None)
-                                else None
-                            )
-                            if pairp(eas)
-                            else None
-                        )
+                        )(xa_air_v_param_name(head(ps)))
                 )((nth(2, ref) if al_truthy(xa_air_opt_loop_ref_p(ref)) else None))
         )(head(xa_air_term_args(tm))))):
         tid = blkidx.get(nth(1, head(xa_air_term_args(tm))))
@@ -4194,6 +4278,20 @@ def xa_air_opt_sb_find_edges(blocks: list[Any], b: int, nb: int, plan, blkidx, p
             else:
                 return xa_air_opt_sb_find_edges(blocks, al_wrap((b + 1)), nb, plan, blkidx, preds_m, idom, def_m, valtbl, acc)
 
+# True when every param of `hot-tgt` corresponding to a rewritten `p0` or `bval` edge arg has facts covered on the bypass.
+# local
+def xa_air_opt_sb_hot_pfacts_ok_p(eas, hps, p0, bval, anm, valtbl):
+    if ((eas is None) or (hps is None)):
+        return True
+    else:
+        a = head(eas)
+        pfs = xa_air_v_param_facts(head(hps))
+        ok = (True if (pfs is None) else (xa_air_opt_licm_facts_sub_p(pfs, xa_air_opt_facts_add(xa_air_opt_licm_facts_of(anm, valtbl), "fix")) if (al_truthy(xa_air_opt_licm_var_p(a)) and al_equal(nth(1, a), p0)) else (xa_air_opt_licm_facts_sub_p(pfs, ["fix"]) if (al_truthy(xa_air_opt_licm_var_p(a)) and stringp(bval) and al_equal(nth(1, a), bval)) else True)))
+        if al_truthy(ok):
+            return xa_air_opt_sb_hot_pfacts_ok_p(tail(eas), tail(hps), p0, bval, anm, valtbl)
+        else:
+            return None
+
 # Checks one outgoing `blk-ref` of block `b` (at arg slot `slot`) against `plan`, verifying full dominance at `b`.
 # local
 def xa_air_opt_sb_edge_match(b: int, slot: int, ref, plan, blocks: list[Any], blkidx, preds_m, idom, def_m, valtbl):
@@ -4210,15 +4308,17 @@ def xa_air_opt_sb_edge_match(b: int, slot: int, ref, plan, blocks: list[Any], bl
         tgt = (xa_air_opt_sb_peel_fwd(raw_tid, blocks, blkidx) if numberp(raw_tid) else -1)
         se = xa_air_v_val_entry(s_nm, valtbl)
         le = xa_air_v_val_entry(lim_v, valtbl)
+        anm = nth(1, head(nth(2, ref)))
+        htgt = al_at(plan, 8)
         if ((not al_num_eq(tgt, j)) or
             (se is None) or
             (le is None) or
             (not (numberp(nth(3, se)) and al_truthy(xa_air_v_dom_p(nth(3, se), b, idom)))) or
             (not (numberp(nth(3, le)) and al_truthy(xa_air_v_dom_p(nth(3, le), b, idom)))) or
-            (not al_truthy(xa_air_opt_sb_args_dom_p(nth(2, al_at(plan, 7)), al_at(plan, 1), al_at(plan, 9), b, valtbl, idom)))):
+            (not al_truthy(xa_air_opt_sb_args_dom_p(nth(2, al_at(plan, 7)), al_at(plan, 1), al_at(plan, 9), b, valtbl, idom))) or
+            (not al_truthy(xa_air_opt_sb_hot_pfacts_ok_p(nth(2, al_at(plan, 7)), xa_air_blk_params(al_vec_ref(blocks, htgt)), al_at(plan, 1), al_at(plan, 9), anm, valtbl)))):
             return None
         else:
-            anm = nth(1, head(nth(2, ref)))
             pre = xa_air_opt_sb_find_pre(b, b, s_nm, anm, blocks, blkidx, preds_m, idom, def_m, valtbl, 6)
             if (pre is None):
                 return None
@@ -4307,7 +4407,7 @@ def xa_air_opt_sb_mk_bypass(ed, idx: int, plan, pfx):
     )
     if al_truthy(need_v):
         i_sh = xa_air_mk_inst([[sh_v, "i64"]], "l.shl", [[sym("var"), bvar], [sym("imm-i"), 3]], None, None, None)
-        i_fv = xa_air_mk_inst([[fv_v, "val"]], "l.fix.word", [[sym("var"), sh_v]], None, None, [["tag0", True]])
+        i_fv = xa_air_mk_inst([[fv_v, "val"]], "l.fix.word", [[sym("var"), sh_v]], ["fix"], None, [["tag0", True]])
         blk2 = xa_air_mk_blk(-1, b2_nm, None, [i_sh, i_fv], xa_air_mk_term("jump", [href_new], None, None), None)
         return cons(b0_nm, [blk0, blk1, blk2, fb_blk])
     elif al_truthy(need_b2):
