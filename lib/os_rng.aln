@@ -29,7 +29,7 @@
     ;; D5 crypto-owned DRBG transaction interface (RngReleasePermit constructor is intentionally private)
     RngReleasePermit RngTxBeginRes RngTxReady RngTxBeginErr RngTxFinishRes RngTxCommitted RngTxAborted
     RngDrbgOps make-rngdrbgops rngdrbgops-p rngdrbgops-qualified rngdrbgops-instantiate
-    rngdrbgops-reseed rngdrbgops-zeroize rngdrbgops-tx-begin rngdrbgops-tx-finish
+    rngdrbgops-reseed rngdrbgops-zeroize rngdrbgops-tx-begin rngdrbgops-tx-fill rngdrbgops-tx-finish
     rng-drbg-unwired
     ;; SP 800-90B cutoff tables and source validation
     rng-rct-cutoff rng-apt-window rng-apt-cutoff
@@ -45,7 +45,7 @@
     RngState rng-state-open
     rng-state-outcome rng-state-seed-bits rng-state-pending-count rng-state-drbg-init-p
     rng-state-needs-reseed-p rng-state-source-healthy-p rng-state-credited-healthy-p
-    rng-state-restore-seed-used-p rng-state-restore-qualified-p
+    rng-state-restore-seed-used-p rng-state-restore-qualified-p rng-state-last-wipe-verified-p
     rng-state-ingest-sample rng-state-ingest-stage1-seed rng-state-ingest-boot-seed
     rng-state-ingest-restore-seed rng-state-reseed rng-state-respawn
     rng-state-mark-unhealthy rng-state-set-restore-gen rng-state-set-quarantined
@@ -116,14 +116,15 @@
   (data RngTxFinishRes (RngTxCommitted RngReleasePermit any str) (RngTxAborted any))
 
   ;; D5 crypto-owned DRBG two-phase critical-section interface; os_rng implements no crypto primitive.
-  ;; The broker owns the single gate evaluation between tx-begin (lock + wipeable generation + live
-  ;; latch probe) and tx-finish (Some permit -> copy-out + wipe, None -> wipe + zeroize).
+  ;; The broker allocates a pre-gate !u8-vec, fills it in place via tx-fill before evaluating the
+  ;; single latch gate, and wipes that exact !u8-vec allocation in place on both approval and abort.
   (struct RngDrbgOps
     (qualified bool)
     (instantiate (fn (str str) (res/Result any str)))
     (reseed (fn (any str str) (res/Result any str)))
     (zeroize (fn (any) any))
     (tx-begin (fn (any i64) RngTxBeginRes))
+    (tx-fill (fn (any i64) i64))
     (tx-finish (fn (any (res/Option RngReleasePermit)) RngTxFinishRes)))
 
   ;; Unwired DRBG instantiate stub returning ERR_NOSYS.
@@ -134,13 +135,16 @@
   (def- unwired-zero ((st any)) -> any nil)
   ;; Unwired phase-1 release stub returning ERR_NOSYS.
   (def- unwired-tx-begin ((st any) (n i64)) -> RngTxBeginRes (RngTxBeginErr (LatchUnchanged) "ERR_NOSYS" st))
+  ;; Unwired pre-gate byte fill stub returning 0.
+  (def- unwired-tx-fill ((tx-h any) (idx i64)) -> i64 0)
   ;; Unwired phase-2 release stub returning aborted state.
   (def- unwired-tx-finish ((tx-h any) (permit (res/Option RngReleasePermit))) -> RngTxFinishRes
     (RngTxAborted tx-h))
 
   ;; Fail-closed unwired DRBG placeholder used when no D5 crypto-owned DRBG adapter is bound.
   (def rng-drbg-unwired () -> RngDrbgOps
-    (make-rngdrbgops nil unwired-inst unwired-reseed unwired-zero unwired-tx-begin unwired-tx-finish))
+    (make-rngdrbgops nil unwired-inst unwired-reseed unwired-zero
+                     unwired-tx-begin unwired-tx-fill unwired-tx-finish))
 
   ;; Positive 52-bit identifier.
   (def- idp ((x i64)) -> bool (and (fx>= x 1) (fx<= x (acc/os-dev-max))))
@@ -166,13 +170,8 @@
 
   ;; Push a little-endian u32 into sb.
   (def- push-u32-le ((sb !strbuf) (v i64)) -> !strbuf
-    (strbuf-push-byte!
-      (strbuf-push-byte!
-        (strbuf-push-byte!
-          (strbuf-push-byte! sb (fxand v 255))
-          (fxand (fxshr v 8) 255))
-        (fxand (fxshr v 16) 255))
-      (fxand (fxshr v 24) 255)))
+    (let* (((s1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255)) (fxand (fxshr v 8) 255))))
+      (strbuf-push-byte! (strbuf-push-byte! s1 (fxand (fxshr v 16) 255)) (fxand (fxshr v 24) 255))))
 
   ;; SP 800-90B RCT cutoff 1 + ceil(20 / H) for whole-bit min-entropy H in 1..8 (-1 otherwise).
   (def rng-rct-cutoff ((h-bits i64)) -> i64
@@ -255,14 +254,9 @@
 
   ;; Encode 128-bit restore generation as 16 little-endian bytes for additional input mixing.
   (def rng-gen128-bytes ((g RngGen128)) -> str
-    (strbuf-to-str
-      (push-u32-le
-        (push-u32-le
-          (push-u32-le
-            (push-u32-le (strbuf-new 16) (rnggen128-w0 g))
-            (rnggen128-w1 g))
-          (rnggen128-w2 g))
-        (rnggen128-w3 g))))
+    (let* (((sb0 !strbuf) (push-u32-le (push-u32-le (strbuf-new 16) (rnggen128-w0 g)) (rnggen128-w1 g)))
+           ((sb1 !strbuf) (push-u32-le (push-u32-le sb0 (rnggen128-w2 g)) (rnggen128-w3 g))))
+      (strbuf-to-str sb1)))
 
   ;; Concurrent kernel latch event reported by the live-latch probe during DRBG generate.
   (data RngLatchEvent
@@ -297,95 +291,65 @@
       (make-rngkernellatch (rngkernellatch-boot-id latch)
                            (cons src-id (rngkernellatch-unhealthy-srcs latch))
                            (rngkernellatch-source-high-seq latch)
-                           (rngkernellatch-stage1-consumed latch)
-                           (rngkernellatch-boot-seed-consumed latch)
-                           (rngkernellatch-restore-gen latch)
-                           (rngkernellatch-restore-gen-changed latch)
-                           (rngkernellatch-d4g-qualified latch)
-                           (rngkernellatch-restore-seed-used-gen latch)
-                           (rngkernellatch-restore-qualified-gen latch)
-                           (rngkernellatch-quarantined latch)
+                           (rngkernellatch-stage1-consumed latch) (rngkernellatch-boot-seed-consumed latch)
+                           (rngkernellatch-restore-gen latch) (rngkernellatch-restore-gen-changed latch)
+                           (rngkernellatch-d4g-qualified latch) (rngkernellatch-restore-seed-used-gen latch)
+                           (rngkernellatch-restore-qualified-gen latch) (rngkernellatch-quarantined latch)
                            (rngkernellatch-release-tx-seq latch))))
 
   ;; Update the kernel-held high-water sample_seq for source src-id (survives entropyd respawns).
   (def- latch-with-seq ((latch RngKernelLatch) (src-id i64) (sseq i64)) -> RngKernelLatch
-    (make-rngkernellatch (rngkernellatch-boot-id latch)
-                         (rngkernellatch-unhealthy-srcs latch)
+    (make-rngkernellatch (rngkernellatch-boot-id latch) (rngkernellatch-unhealthy-srcs latch)
                          (put (rngkernellatch-source-high-seq latch) src-id sseq)
-                         (rngkernellatch-stage1-consumed latch)
-                         (rngkernellatch-boot-seed-consumed latch)
-                         (rngkernellatch-restore-gen latch)
-                         (rngkernellatch-restore-gen-changed latch)
-                         (rngkernellatch-d4g-qualified latch)
-                         (rngkernellatch-restore-seed-used-gen latch)
-                         (rngkernellatch-restore-qualified-gen latch)
-                         (rngkernellatch-quarantined latch)
+                         (rngkernellatch-stage1-consumed latch) (rngkernellatch-boot-seed-consumed latch)
+                         (rngkernellatch-restore-gen latch) (rngkernellatch-restore-gen-changed latch)
+                         (rngkernellatch-d4g-qualified latch) (rngkernellatch-restore-seed-used-gen latch)
+                         (rngkernellatch-restore-qualified-gen latch) (rngkernellatch-quarantined latch)
                          (rngkernellatch-release-tx-seq latch)))
 
   ;; Advance the serialized release transaction sequence in latch.
   (def- latch-bump-tx ((latch RngKernelLatch)) -> RngKernelLatch
-    (make-rngkernellatch (rngkernellatch-boot-id latch)
-                         (rngkernellatch-unhealthy-srcs latch)
+    (make-rngkernellatch (rngkernellatch-boot-id latch) (rngkernellatch-unhealthy-srcs latch)
                          (rngkernellatch-source-high-seq latch)
-                         (rngkernellatch-stage1-consumed latch)
-                         (rngkernellatch-boot-seed-consumed latch)
-                         (rngkernellatch-restore-gen latch)
-                         (rngkernellatch-restore-gen-changed latch)
-                         (rngkernellatch-d4g-qualified latch)
-                         (rngkernellatch-restore-seed-used-gen latch)
-                         (rngkernellatch-restore-qualified-gen latch)
-                         (rngkernellatch-quarantined latch)
+                         (rngkernellatch-stage1-consumed latch) (rngkernellatch-boot-seed-consumed latch)
+                         (rngkernellatch-restore-gen latch) (rngkernellatch-restore-gen-changed latch)
+                         (rngkernellatch-d4g-qualified latch) (rngkernellatch-restore-seed-used-gen latch)
+                         (rngkernellatch-restore-qualified-gen latch) (rngkernellatch-quarantined latch)
                          (fx+ (rngkernellatch-release-tx-seq latch) 1)))
 
   ;; Mark RESTORE-SEED consumed and generation cur-g D4g-qualified after a successful post-restore reseed.
   (def- latch-mark-restore-qualified ((latch RngKernelLatch) (cur-g RngGen128)) -> RngKernelLatch
-    (make-rngkernellatch (rngkernellatch-boot-id latch)
-                         (rngkernellatch-unhealthy-srcs latch)
+    (make-rngkernellatch (rngkernellatch-boot-id latch) (rngkernellatch-unhealthy-srcs latch)
                          (rngkernellatch-source-high-seq latch)
-                         (rngkernellatch-stage1-consumed latch)
-                         (rngkernellatch-boot-seed-consumed latch)
-                         (rngkernellatch-restore-gen latch)
-                         (rngkernellatch-restore-gen-changed latch)
-                         (rngkernellatch-d4g-qualified latch)
-                         (res/Some cur-g)
-                         (res/Some cur-g)
-                         (rngkernellatch-quarantined latch)
-                         (fx+ (rngkernellatch-release-tx-seq latch) 1)))
+                         (rngkernellatch-stage1-consumed latch) (rngkernellatch-boot-seed-consumed latch)
+                         (rngkernellatch-restore-gen latch) (rngkernellatch-restore-gen-changed latch)
+                         (rngkernellatch-d4g-qualified latch) (res/Some cur-g) (res/Some cur-g)
+                         (rngkernellatch-quarantined latch) (fx+ (rngkernellatch-release-tx-seq latch) 1)))
 
   ;; Update the live 128-bit restore generation (models VMGenID / snapshot restore).
   (def- rng-latch-set-restore-gen ((latch RngKernelLatch) (new-gen RngGen128)) -> (res/Result RngKernelLatch str)
     (if (not (rng-gen128-valid-p new-gen))
       (res/Err "ERR_ARG")
       (let ((changed (not (rng-gen128-eq-p (rngkernellatch-restore-gen latch) new-gen))))
-        (res/Ok (make-rngkernellatch (rngkernellatch-boot-id latch)
-                                     (rngkernellatch-unhealthy-srcs latch)
+        (res/Ok (make-rngkernellatch (rngkernellatch-boot-id latch) (rngkernellatch-unhealthy-srcs latch)
                                      (rngkernellatch-source-high-seq latch)
-                                     (rngkernellatch-stage1-consumed latch)
-                                     (rngkernellatch-boot-seed-consumed latch)
-                                     new-gen
-                                     (or (rngkernellatch-restore-gen-changed latch) changed)
+                                     (rngkernellatch-stage1-consumed latch) (rngkernellatch-boot-seed-consumed latch)
+                                     new-gen (or (rngkernellatch-restore-gen-changed latch) changed)
                                      (rngkernellatch-d4g-qualified latch)
                                      (rngkernellatch-restore-seed-used-gen latch)
                                      (rngkernellatch-restore-qualified-gen latch)
                                      (rngkernellatch-quarantined latch)
-                                     (if changed
-                                       (fx+ (rngkernellatch-release-tx-seq latch) 1)
+                                     (if changed (fx+ (rngkernellatch-release-tx-seq latch) 1)
                                        (rngkernellatch-release-tx-seq latch)))))))
 
   ;; Set or clear the broker quarantine flag in the kernel latch.
   (def- rng-latch-set-quarantined ((latch RngKernelLatch) (q bool)) -> RngKernelLatch
-    (make-rngkernellatch (rngkernellatch-boot-id latch)
-                         (rngkernellatch-unhealthy-srcs latch)
+    (make-rngkernellatch (rngkernellatch-boot-id latch) (rngkernellatch-unhealthy-srcs latch)
                          (rngkernellatch-source-high-seq latch)
-                         (rngkernellatch-stage1-consumed latch)
-                         (rngkernellatch-boot-seed-consumed latch)
-                         (rngkernellatch-restore-gen latch)
-                         (rngkernellatch-restore-gen-changed latch)
-                         (rngkernellatch-d4g-qualified latch)
-                         (rngkernellatch-restore-seed-used-gen latch)
-                         (rngkernellatch-restore-qualified-gen latch)
-                         q
-                         (rngkernellatch-release-tx-seq latch)))
+                         (rngkernellatch-stage1-consumed latch) (rngkernellatch-boot-seed-consumed latch)
+                         (rngkernellatch-restore-gen latch) (rngkernellatch-restore-gen-changed latch)
+                         (rngkernellatch-d4g-qualified latch) (rngkernellatch-restore-seed-used-gen latch)
+                         (rngkernellatch-restore-qualified-gen latch) q (rngkernellatch-release-tx-seq latch)))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Broker state, health tests (Roots 15-16) and sample ingestion
@@ -412,8 +376,8 @@
     (drbg-gen RngGen128) (seed-bits i64) (credited-srcs (list i64)) (reseed-ctr i64)
     (needs-reseed bool) (release-seq i64) (quotas (map i64 RngQuotaRec)))
 
-  ;; Result of a broker step returning updated broker, kernel latch and DevOutcome.
-  (struct RngStepRes (broker RngBroker) (latch RngKernelLatch) (outcome ht/DevOutcome))
+  ;; Result of a broker step returning updated broker, kernel latch, DevOutcome and wipe verification.
+  (struct RngStepRes (broker RngBroker) (latch RngKernelLatch) (outcome ht/DevOutcome) (wiped bool))
 
   ;; Initial fresh health state for one source.
   (def- empty-health () -> RngHealthState
@@ -503,7 +467,7 @@
 
   ;; Helper to build a RngStepRes error outcome.
   (def- step-err ((b RngBroker) (l RngKernelLatch) (code str)) -> RngStepRes
-    (make-rngstepres b l (hc/hal-err 1 code 0)))
+    (make-rngstepres b l (hc/hal-err 1 code 0) nil))
 
   ;; Store updated health state and optionally append a pending sample record to broker b.
   (def- commit-sample ((b RngBroker) (sid i64) (hs RngHealthState) (rec (res/Option RngSampleRec))) -> RngBroker
@@ -548,7 +512,7 @@
                             (res/None)))
                      (b2 (commit-sample b sid hs3 rec))
                      (l2 (latch-with-seq latch sid sseq)))
-                (make-rngstepres b2 l2 (hc/hal-ok (ht/DvInt (if ready cb 0)) 0))))))))))
+                (make-rngstepres b2 l2 (hc/hal-ok (ht/DvInt (if ready cb 0)) 0) nil)))))))))
 
   ;; Ingest one health-tested sample from a configured source (1..5, 7); enforces 1,024-sample start-up,
   ;; Roots 15-16 RCT/APT, width-capped credit, sticky kernel latch and kernel-held one-use seq.
@@ -591,19 +555,16 @@
            (step-err b latch "ERR_STALE"))
           (t (let* ((sp (get (rngbroker-specs b) src-id))
                     (cur-g (rngkernellatch-restore-gen latch))
-                    (l2 (make-rngkernellatch (rngkernellatch-boot-id latch)
-                                             (rngkernellatch-unhealthy-srcs latch)
+                    (l2 (make-rngkernellatch (rngkernellatch-boot-id latch) (rngkernellatch-unhealthy-srcs latch)
                                              (rngkernellatch-source-high-seq latch) t
                                              (rngkernellatch-boot-seed-consumed latch) cur-g
-                                             (rngkernellatch-restore-gen-changed latch)
-                                             (rngkernellatch-d4g-qualified latch)
+                                             (rngkernellatch-restore-gen-changed latch) (rngkernellatch-d4g-qualified latch)
                                              (rngkernellatch-restore-seed-used-gen latch)
                                              (rngkernellatch-restore-qualified-gen latch)
-                                             (rngkernellatch-quarantined latch)
-                                             (rngkernellatch-release-tx-seq latch)))
+                                             (rngkernellatch-quarantined latch) (rngkernellatch-release-tx-seq latch)))
                     (rec (make-rngsamplerec src-id 1 (rngsourcespec-indep-class sp)
                                             (RNG-STAGE1-CREDIT-BITS) cur-g nil seed)))
-               (make-rngstepres (append-pending b rec) l2 (hc/hal-ok (ht/DvInt (RNG-STAGE1-CREDIT-BITS)) 0))))))
+               (make-rngstepres (append-pending b rec) l2 (hc/hal-ok (ht/DvInt (RNG-STAGE1-CREDIT-BITS)) 0) nil)))))
 
   ;; Mix BOOT-SEED (source 6) bound to a configured BOOT-SEED spec: 0-bit once per boot, never post-restore.
   (def- rng-ingest-boot-seed ((b RngBroker) (latch RngKernelLatch) (src-id i64) (seed str)) -> RngStepRes
@@ -616,18 +577,15 @@
            (step-err b latch "ERR_STALE"))
           (t (let* ((sp (get (rngbroker-specs b) src-id))
                     (cur-g (rngkernellatch-restore-gen latch))
-                    (l2 (make-rngkernellatch (rngkernellatch-boot-id latch)
-                                             (rngkernellatch-unhealthy-srcs latch)
+                    (l2 (make-rngkernellatch (rngkernellatch-boot-id latch) (rngkernellatch-unhealthy-srcs latch)
                                              (rngkernellatch-source-high-seq latch)
                                              (rngkernellatch-stage1-consumed latch) t cur-g
-                                             (rngkernellatch-restore-gen-changed latch)
-                                             (rngkernellatch-d4g-qualified latch)
+                                             (rngkernellatch-restore-gen-changed latch) (rngkernellatch-d4g-qualified latch)
                                              (rngkernellatch-restore-seed-used-gen latch)
                                              (rngkernellatch-restore-qualified-gen latch)
-                                             (rngkernellatch-quarantined latch)
-                                             (rngkernellatch-release-tx-seq latch)))
+                                             (rngkernellatch-quarantined latch) (rngkernellatch-release-tx-seq latch)))
                     (rec (make-rngsamplerec src-id 1 (rngsourcespec-indep-class sp) 0 cur-g nil seed)))
-               (make-rngstepres (append-pending b rec) l2 (hc/hal-ok (ht/DvInt 0) 0))))))
+               (make-rngstepres (append-pending b rec) l2 (hc/hal-ok (ht/DvInt 0) 0) nil)))))
 
   ;; True iff pending list ps already holds a queued RESTORE-SEED record for generation gen.
   (def- pending-has-restore-seed-p ((ps (list RngSampleRec)) (gen RngGen128)) -> bool
@@ -658,7 +616,7 @@
                                 (min2 (rngsourcespec-credit-bits sp) (fx* 8 (len seed)))
                                 0))
                       (rec (make-rngsamplerec src-id 1 (rngsourcespec-indep-class sp) eff-cb cur-g t seed)))
-                 (make-rngstepres (append-pending b rec) latch (hc/hal-ok (ht/DvInt eff-cb) 0)))))))
+                 (make-rngstepres (append-pending b rec) latch (hc/hal-ok (ht/DvInt eff-cb) 0) nil))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Independence-class accounting, D5 DRBG reseed & serialized Root 17 release
@@ -746,7 +704,7 @@
                                                (if can-advance total-bits 0)
                                                (if can-advance cred-srcs nil) 0 need-r
                                                (rngkernellatch-release-tx-seq l2) (rngbroker-quotas b))))
-                      (make-rngstepres b2 l2 (hc/hal-ok (ht/DvInt (if can-advance total-bits 0)) 0))))))))))
+                      (make-rngstepres b2 l2 (hc/hal-ok (ht/DvInt (if can-advance total-bits 0)) 0) nil)))))))))
 
   ;; Evaluate Root 17 (os-rng-release-ok) for broker b against kernel latch l.
   (def- release-gate-ok-p ((b RngBroker) (l RngKernelLatch)) -> bool
@@ -787,9 +745,9 @@
   ;; prints "#(#<fn>)" with zero exposure of DRBG state, entropy samples, or private records.
   (newtype RngState (!vec any))
 
-  ;; Seal (b, l, out) behind a private closure so (str st) never leaks DRBG or broker internals.
-  (def- seal-state ((b RngBroker) (l RngKernelLatch) (out ht/DevOutcome)) -> (fn (i64) any)
-    (lambda ((slot i64)) (cond ((fx= slot 0) b) ((fx= slot 1) l) (t out))))
+  ;; Seal (b, l, out, wiped) behind a private closure so (str st) never leaks DRBG or broker internals.
+  (def- seal-state ((b RngBroker) (l RngKernelLatch) (out ht/DevOutcome) (wiped bool)) -> (fn (i64) any)
+    (lambda ((slot i64)) (cond ((fx= slot 0) b) ((fx= slot 1) l) ((fx= slot 2) out) (t wiped))))
 
   ;; Unseal the private RngBroker from borrowed st.
   (def- state-broker ((st &RngState)) -> RngBroker (funcall (at (rngstate-val st) 0) 0))
@@ -805,7 +763,7 @@
     (let* ((z (make-rnggen128 0 0 0 0))
            (l (make-rngkernellatch 0 nil (map) t t z t nil (res/None) (res/None) t 0))
            (b (make-rngbroker 0 nil 1 (map) (map) nil (rng-drbg-unwired) nil nil z 0 nil 0 t 0 (map))))
-      (make-rngstate (vec (seal-state b l (hc/hal-err 1 code 0))))))
+      (make-rngstate (vec (seal-state b l (hc/hal-err 1 code 0) nil)))))
 
   ;; Open a fresh truly opaque affine RngState for boot-id, init-gen, D4g flag, source specs and D5 DRBG ops.
   ;; On invalid arguments returns a fail-closed RngState whose rng-state-outcome is DevErrClean (ERR_ARG).
@@ -816,7 +774,7 @@
       ((res/Ok l0)
        (match (rng-broker-init l0 apt-standard reseed-max sources drbg-ops)
          ((res/Err e) (invalid-state e))
-         ((res/Ok b0) (make-rngstate (vec (seal-state b0 l0 (hc/hal-ok (ht/DvNone) 0)))))))))
+         ((res/Ok b0) (make-rngstate (vec (seal-state b0 l0 (hc/hal-ok (ht/DvNone) 0) nil))))))))
 
   ;; Read the last DevOutcome from borrowed st without consuming it.
   (def rng-state-outcome ((st &RngState)) -> ht/DevOutcome (state-out st))
@@ -849,15 +807,25 @@
   (def rng-state-restore-qualified-p ((st &RngState)) -> bool
     (res/some-p (rngkernellatch-restore-qualified-gen (state-latch st))))
 
-  ;; Update affine st in place with sealed (b, l, out).
-  (def- state-store ((st RngState) (b RngBroker) (l RngKernelLatch) (out ht/DevOutcome)) -> RngState
+  ;; True iff the last release filled a non-zero pre-gate !u8-vec and wiped it in place to all zeros.
+  (def rng-state-last-wipe-verified-p ((st &RngState)) -> bool
+    (funcall (at (rngstate-val st) 0) 3))
+
+  ;; Update affine st in place with sealed (b, l, out, wiped).
+  (def- state-store-w ((st RngState) (b RngBroker) (l RngKernelLatch)
+                       (out ht/DevOutcome) (wiped bool)) -> RngState
     (let* (((v !vec) (rngstate-val st))
-           ((v1 !vec) (put v 0 (seal-state b l out))))
+           ((v1 !vec) (put v 0 (seal-state b l out wiped))))
       (make-rngstate v1)))
+
+  ;; Update affine st in place with sealed (b, l, out) and wiped=nil.
+  (def- state-store ((st RngState) (b RngBroker) (l RngKernelLatch) (out ht/DevOutcome)) -> RngState
+    (state-store-w st b l out nil))
 
   ;; Store a RngStepRes into affine st.
   (def- state-apply-res ((st RngState) (r RngStepRes)) -> RngState
-    (state-store st (rngstepres-broker r) (rngstepres-latch r) (rngstepres-outcome r)))
+    (state-store-w st (rngstepres-broker r) (rngstepres-latch r)
+                   (rngstepres-outcome r) (rngstepres-wiped r)))
 
   ;; Respawn entropyd inside affine st: resets broker state and start-up counters while preserving sticky latch & seqs.
   (def rng-state-respawn ((st RngState) (apt-standard bool) (reseed-max i64)
@@ -918,19 +886,45 @@
            (r (rng-reseed (funcall cell 0) (funcall cell 1) extra-input)))
       (state-apply-res (make-rngstate v) r)))
 
+  ;; Fill pre-gate affine !u8-vec buf[i..n) in place via D5 tx-fill (inline l.storex + FBIP, 0 copies).
+  (def- fill-u8-buf ((f (fn (any i64) i64)) (tx-h any) (buf !u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n) buf
+      (fill-u8-buf f tx-h (u8-vec-set buf i (fxand (funcall f tx-h i) 255)) (fx+ i 1) n)))
+
+  ;; Wipe pre-gate affine !u8-vec buf[i..n) in place to all zeros (inline l.storex + FBIP, 0 copies).
+  (def- wipe-u8-buf ((buf !u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n) buf (wipe-u8-buf (u8-vec-set buf i 0) (fx+ i 1) n)))
+
+  ;; True iff every byte in borrowed pre-gate buffer buf[i..n) is 0.
+  (def- u8-buf-zero-p ((buf &u8-vec) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t) ((not (fx= (at buf i) 0)) nil) (t (u8-buf-zero-p buf (fx+ i 1) n))))
+
+  ;; Copy n bytes from borrowed pre-gate buffer buf into an immutable str (only called after approval).
+  (def- u8-buf-to-str ((buf &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb) (u8-buf-to-str buf (fx+ i 1) n (strbuf-push-byte! sb (at buf i)))))
+
   ;; Abort a post-generate release step, bump tx-seq on l, zeroize/invalidate DRBG and return code.
-  (def- abort-release ((b RngBroker) (l RngKernelLatch) (gen-st any) (code str)) -> RngStepRes
+  (def- abort-release ((b RngBroker) (l RngKernelLatch) (gen-st any) (code str) (wiped bool)) -> RngStepRes
     (let ((l2 (latch-bump-tx l)))
       (make-rngstepres (invalidate-drbg b gen-st (rngkernellatch-release-tx-seq l2)) l2
-                       (hc/hal-err 1 code 0))))
+                       (hc/hal-err 1 code 0) wiped)))
 
-  ;; Invoke D5 tx-finish with None to wipe uncommitted output and extract the zeroed DRBG state.
+  ;; Invoke D5 tx-finish with None to abort the D5 handle and extract the zeroed DRBG state.
   (def- tx-abort-st ((ops RngDrbgOps) (tx-h any)) -> any
     (match (funcall (rngdrbgops-tx-finish ops) tx-h (res/None))
       ((RngTxAborted st) st) ((RngTxCommitted _ st _) st)))
 
-  ;; Execute one two-phase D5 release transaction under Root 17: the broker evaluates the single
-  ;; observed latch event once (no reusable gate callback escapes); denial mints zero permits.
+  ;; Wipe pre-gate !u8-vec buf in place on abort, verify all bytes are 0, notify tx-finish None and zeroize.
+  (def- abort-wiped-tx ((b RngBroker) (l RngKernelLatch) (ops RngDrbgOps)
+                        (tx-h any) (buf !u8-vec) (n i64) (code str)) -> RngStepRes
+    (let* ((pre-nz (not (u8-buf-zero-p buf 0 n)))
+           ((wbuf !u8-vec) (wipe-u8-buf buf 0 n))
+           (post-z (u8-buf-zero-p wbuf 0 n))
+           (zst (tx-abort-st ops tx-h)))
+      (abort-release b l zst (if post-z code "ERR_DEV_FAULT") (and pre-nz post-z))))
+
+  ;; Execute one two-phase D5 release transaction under Root 17: allocate and fill pre-gate !u8-vec
+  ;; before evaluating the single latch event; wipe that exact !u8-vec in place on approval and abort.
   (def- release-tx-step ((b RngBroker) (l0 RngKernelLatch) (ops RngDrbgOps)
                          (dom-id i64) (n-bytes i64) (sec i64) (used i64)) -> RngStepRes
     (let* ((tx0 (rngkernellatch-release-tx-seq l0))
@@ -940,42 +934,48 @@
         ((RngTxBeginErr obs-ev code zst)
          (let ((ec (if (fx= (len code) 0) "ERR_DEV_FAULT" code)))
            (match (apply-latch-event l0 obs-ev)
-             ((res/Err e) (abort-release b l0 zst e))
-             ((res/Ok l-live) (abort-release b l-live zst ec)))))
+             ((res/Err e) (abort-release b l0 zst e nil))
+             ((res/Ok l-live) (abort-release b l-live zst ec nil)))))
         ((RngTxReady obs-ev tx-h)
-         (match (apply-latch-event l0 obs-ev)
-           ((res/Err e) (abort-release b l0 (tx-abort-st ops tx-h) e))
-           ((res/Ok l-live)
-            (if (not (and (fx= (rngkernellatch-release-tx-seq l-live) tx0) (release-gate-ok-p b l-live)))
-              (abort-release b l-live (tx-abort-st ops tx-h) "ERR_STALE")
-              (let ((permit (make-rngreleasepermit call-id tx0 l-live)))
-                (match (funcall (rngdrbgops-tx-finish ops) tx-h (res/Some permit))
-                  ((RngTxAborted zst) (abort-release b l-live zst "ERR_DEV_FAULT"))
-                  ((RngTxCommitted ret-p next-st out)
-                   (cond ((not (and (rngreleasepermit-p ret-p)
-                                    (eq (rngreleasepermit-call-id ret-p) call-id)
-                                    (fx= (rngreleasepermit-tx-seq ret-p) tx0)))
-                          (abort-release b l-live next-st "ERR_STATE"))
-                         ((not (fx= (len out) n-bytes))
-                          (abort-release b l-live next-st "ERR_DEV_FAULT"))
-                         (t (let* ((l2 (latch-bump-tx l-live))
-                                   (nq (put (rngbroker-quotas b) dom-id
-                                            (make-rngquotarec sec (fx+ used n-bytes))))
-                                   (b2 (make-rngbroker (rngbroker-boot-id b) (rngbroker-apt-standard b)
-                                                       (rngbroker-reseed-max b) (rngbroker-specs b)
-                                                       (rngbroker-health b) (rngbroker-pending b)
-                                                       ops next-st t (rngbroker-drbg-gen b)
-                                                       (rngbroker-seed-bits b) (rngbroker-credited-srcs b)
-                                                       (fx+ (rngbroker-reseed-ctr b) 1) nil
-                                                       (rngkernellatch-release-tx-seq l2) nq)))
-                              (make-rngstepres b2 l2 (hc/hal-ok (ht/DvBytes out) 0)))))))))))))))
+         (let* (((buf0 !u8-vec) (u8-vec-make n-bytes 0))
+                ((buf1 !u8-vec) (fill-u8-buf (rngdrbgops-tx-fill ops) tx-h buf0 0 n-bytes)))
+           (match (apply-latch-event l0 obs-ev)
+             ((res/Err e) (abort-wiped-tx b l0 ops tx-h buf1 n-bytes e))
+             ((res/Ok l-live)
+              (if (not (and (fx= (rngkernellatch-release-tx-seq l-live) tx0) (release-gate-ok-p b l-live)))
+                (abort-wiped-tx b l-live ops tx-h buf1 n-bytes "ERR_STALE")
+                (let* ((pre-nz (not (u8-buf-zero-p buf1 0 n-bytes)))
+                       (delivered (u8-buf-to-str buf1 0 n-bytes (strbuf-new n-bytes)))
+                       ((wbuf !u8-vec) (wipe-u8-buf buf1 0 n-bytes))
+                       (post-z (u8-buf-zero-p wbuf 0 n-bytes))
+                       (permit (make-rngreleasepermit call-id tx0 l-live)))
+                  (match (funcall (rngdrbgops-tx-finish ops) tx-h (res/Some permit))
+                    ((RngTxAborted zst) (abort-release b l-live zst "ERR_DEV_FAULT" (and pre-nz post-z)))
+                    ((RngTxCommitted ret-p next-st out)
+                     (cond ((not (and (rngreleasepermit-p ret-p)
+                                      (eq (rngreleasepermit-call-id ret-p) call-id)
+                                      (fx= (rngreleasepermit-tx-seq ret-p) tx0)))
+                            (abort-release b l-live next-st "ERR_STATE" (and pre-nz post-z)))
+                           ((not (and post-z (or (fx= (len out) 0) (fx= (len out) n-bytes))))
+                            (abort-release b l-live next-st "ERR_DEV_FAULT" (and pre-nz post-z)))
+                           (t (let* ((l2 (latch-bump-tx l-live))
+                                     (nq (put (rngbroker-quotas b) dom-id
+                                              (make-rngquotarec sec (fx+ used n-bytes))))
+                                     (b2 (make-rngbroker (rngbroker-boot-id b) (rngbroker-apt-standard b)
+                                                         (rngbroker-reseed-max b) (rngbroker-specs b)
+                                                         (rngbroker-health b) (rngbroker-pending b)
+                                                         ops next-st t (rngbroker-drbg-gen b)
+                                                         (rngbroker-seed-bits b) (rngbroker-credited-srcs b)
+                                                         (fx+ (rngbroker-reseed-ctr b) 1) nil
+                                                         (rngkernellatch-release-tx-seq l2) nq)))
+                                (make-rngstepres b2 l2 (hc/hal-ok (ht/DvBytes delivered) 0)
+                                                 (and pre-nz post-z))))))))))))))))
 
   ;; Release n-bytes in one affine single-use transaction gated by Root 17 before tx-begin and
-  ;; between tx-begin and tx-finish (delegating lock + wipeable buffer to D5; unwired -> ERR_NOSYS).
+  ;; between tx-begin and tx-finish (pre-gate !u8-vec filled via tx-fill and wiped in place).
   (def rng-state-release ((st RngState) (dom-id i64) (n-bytes i64) (now-ms i64) (quota-bps i64)) -> RngState
     (let* (((v !vec) (rngstate-val st))
-           (cell (at v 0)) (b (funcall cell 0)) (l0 (funcall cell 1))
-           (ops (rngbroker-drbg-ops b)))
+           (cell (at v 0)) (b (funcall cell 0)) (l0 (funcall cell 1)) (ops (rngbroker-drbg-ops b)))
       (cond ((not (and (idp dom-id) (inr n-bytes 1 (RNG-MAX-REQ-BYTES)) (fx>= now-ms 0) (fx>= quota-bps 1)))
              (state-store (make-rngstate v) b l0 (hc/hal-err 1 "ERR_ARG" 0)))
             ((not (rngdrbgops-qualified ops))
@@ -989,7 +989,6 @@
                         (state-store (make-rngstate v) b l0 (hc/hal-err 1 "ERR_LIMIT" 0)))
                        ((not (release-gate-ok-p b l0))
                         (state-store (make-rngstate v) b l0 (hc/hal-err 1 "ERR_STATE" 0)))
-                       (t (state-apply-res
-                            (make-rngstate v)
-                            (release-tx-step b l0 ops dom-id n-bytes sec used)))))))))
+                       (t (state-apply-res (make-rngstate v)
+                                           (release-tx-step b l0 ops dom-id n-bytes sec used)))))))))
 )
