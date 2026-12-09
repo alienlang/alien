@@ -1,18 +1,18 @@
-;;; tests/browser/run_browser_tests.aln -- Unified test & verification runner for AlienBrowser V10
+;;; tests/browser/run_browser_tests.aln -- Unified test & verification runner for AlienBrowser V11
 ;;; Runs:
-;;;   1. Native verifier (`build/alien --verify-native --file lib/browser/verify_sec.aln`, 40 contracts)
-;;;   2. Lean 4 extraction (`build/alien --verify --file lib/browser/verify_sec.aln`, 40 theorems, 0 sorry)
-;;;   3. Lean 4 theorem audit (`bench/verify/run_verify.aln --verify-acr-file lib/browser/verify_sec_theorems.lean`, 346 theorems, 0 sorry -> 386 total theorems, 0 sorry)
-;;;   4. 605 adversarial security & V8.1 regressions (`tests/browser/test_browser_security.aln`), plus the cascade, CSS URL,
+;;;   1. Native verifier (`build/alien --verify-native --file lib/browser/verify_sec.aln`, 44 contracts)
+;;;   2. Lean 4 extraction (`build/alien --verify --file lib/browser/verify_sec.aln`, 44 theorems, 0 sorry)
+;;;   3. Lean 4 theorem audit (`bench/verify/run_verify.aln --verify-acr-file lib/browser/verify_sec_theorems.lean`, 364 theorems, 0 sorry -> 408 total theorems, 0 sorry)
+;;;   4. 655 adversarial security & V11 regressions (`tests/browser/test_browser_security.aln`), plus the cascade, CSS URL,
 ;;;      compositor, session-history, JS-number and decode-budget guards (`tests/browser/test_browser_regress.aln`) and the
 ;;;      a11y rect/focus, Find-in-Page highlight and thick-stroke guards (`tests/browser/test_browser_r106.aln`)
-;;;   5. 6,000,000-trial (6.0M) deterministic hostile + differential fuzz gate (`tests/browser/test_browser_fuzz.aln`)
-;;;   6. Live `--target wasm32-web` compilation & ALL 3 stripped zero-import Wasm32 profiles (35-export Full w/ V10 OS/Media (PDF+WAV PCM+Hover+Select+Forms+Find+TTF HiDPI) + 1920x1080@2x fractional-HiDPI scroll + interactive scroll-y>0 + 15-reload/20-scroll Wasm32 stability soak + Slim + <600 KiB Core) E2E in Node.js,
+;;;   5. 6,500,000-trial (6.5M) deterministic hostile + differential fuzz gate (`tests/browser/test_browser_fuzz.aln`)
+;;;   6. Live `--target wasm32-web` compilation & ALL 5 stripped zero-import Wasm32 profiles (39-export Full + split V11 Web <=4.2 MiB + lazy Media <=1.2 MiB + Slim + <600 KiB Core) E2E in Node.js,
 ;;;      plus the web shell's proxy-race regressions (`tests/browser/test_browser_demo_race.mjs`)
 ;;;   7. Live `--acr` loopback AlienWeb Dual-Serve + DNS-rebind IP-pinned `net_live` E2E (`examples/alien_browser/dual_serve_demo.aln`)
 ;;;   8. Live `--acr` AlienMVC + AlienWeb Dual-Serve + Origin-Partitioned HTTP Cache + 1P Cookies + SSE E2E (`examples/alien_browser/mvc_browser_demo.aln`)
 ;;;   9. Live `--acr` loopback HTTP/2 (`acr_h2`) + Site-Partitioned Connection Pool (`acr_http_pool`) E2E (`examples/alien_browser/h2_pool_demo.aln`)
-;;;  10. 46-Page Real-World Offline Web & AML Corpus (`tests/browser/test_browser_corpus.aln`)
+;;;  10. 58-Page Real-World Offline Web & AML Corpus (`tests/browser/test_browser_corpus.aln`)
 ;;;  11. Responsive Browser SVGs --check + AlienOS Tier-1 `app-browser` + AlienTouch Bridge E2E (`os_shell_browser_demo.aln` + `touch_browser_demo.aln`)
 ;;;  12. Live `--acr` loopback HTTP/3 (QUIC) + WebSocket + CSP3 + Download Quarantine E2E (`examples/alien_browser/h3_ws_demo.aln`)
 ;;;  13. Live `--acr` loopback AlienWeb AMLP1 Streaming Live-Patch + Non-Escalation E2E (`examples/alien_browser/amlp1_live_demo.aln`)
@@ -24,182 +24,303 @@
 ;;; Run: ./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln [--require-lean]
 
 (import sh :as sh)
+(import str :as s)
 
 ;; Assertion total test_browser_security.aln prints on success. Gate 4 fails when the suite's total moves
 ;; without this count, so the copies in README.md, docs/ALIEN-BROWSER-GUIDE.md and bench/browser/README.md
 ;; are updated with it instead of drifting.
-(def- TSEC-ASSERTIONS () -> i64 605)
+(def- TSEC-ASSERTIONS () -> i64 655)
 
-;; Run one shell gate and print its verdict; returns 1 on failure, 0 on success.
-(def- run-cmd ((label str) (cmd str)) -> i64 (!io !exec)
+;; Print any [SKIP] lines from child output so skipped sub-checks are never silently hidden; returns true iff any skip line was found.
+(def- print-skip-lines-go ((lines (list str)) (found bool)) -> bool !io
+  (if (null lines)
+    found
+    (let ((ln (car lines)))
+      (if (fx>= (string-find ln "[SKIP]" 0) 0)
+        (progn (print (cat ln "\n")) (print-skip-lines-go (cdr lines) t))
+        (print-skip-lines-go (cdr lines) found)))))
+
+;; Combine two (fails . skips) result pairs.
+(def- add-res ((a (pair i64 i64)) (b (pair i64 i64))) -> (pair i64 i64)
+  (cons (+ (car a) (car b)) (+ (cdr a) (cdr b))))
+
+;; Run one shell gate, preserving child [SKIP] lines; returns (fails . skips).
+(def- run-cmd ((label str) (cmd str)) -> (pair i64 i64) (!io !exec)
   (let ((r (sh/exec-cmd (list "/bin/sh" "-c" cmd) "")))
     (if (= (at r 0) 0)
-      (progn (print (cat "[PASS] " label "\n")) 0)
-      (progn (print (cat "[FAIL] " label ":\n" (at r 1) (at r 2) "\n")) 1))))
+      (let* ((out-sk (print-skip-lines-go (s/split-lines (at r 1)) nil))
+             (err-sk (print-skip-lines-go (s/split-lines (at r 2)) nil))
+             (has-sk (or out-sk err-sk)))
+        (print (cat (if has-sk "[PASS-WITH-SKIPS] " "[PASS] ") label "\n"))
+        (cons 0 (if has-sk 1 0)))
+      (progn (print (cat "[FAIL] " label ":\n" (at r 1) (at r 2) "\n")) (cons 1 0)))))
+
+;; Build shell snippet running a native Alien binary and asserting exit=0 AND last printed line == "0".
+(def- run-bin-zero ((bin str) (args str)) -> str
+  (cat "out=$(" bin " " args ") && printf '%s\\n' \"$out\" && test \"$(printf '%s\\n' \"$out\" | tail -n 1)\" = \"0\""))
 
 ;; True when name resolves on PATH (with $HOME/.local/bin prepended, where the setup script installs tools).
 (def- has-bin? ((name str)) -> bool !exec
   (let ((r (sh/exec-cmd (list "/bin/sh" "-c" (cat "PATH=\"$HOME/.local/bin:$PATH\" command -v " name " >/dev/null 2>&1")) "")))
     (= (at r 0) 0)))
 
-;; A Lean gate: run cmd when lean exists; otherwise `[SKIP]`, or a counted failure under `--require-lean`.
-(def- lean-gate ((label str) (cmd str) (require-lean bool)) -> i64 (!io !exec)
+;; A Lean gate: run cmd when lean exists; otherwise `[SKIP]` (counted skip), or failure under `--require-lean`.
+(def- lean-gate ((label str) (cmd str) (require-lean bool)) -> (pair i64 i64) (!io !exec)
   (cond
     ((has-bin? "lean") (run-cmd label cmd))
-    (require-lean (progn (print (cat "[FAIL] " label ": lean not on PATH (--require-lean)\n")) 1))
-    (t (progn (print (cat "[SKIP] " label " (lean not on PATH)\n")) 0))))
+    (require-lean (progn (print (cat "[FAIL] " label ": lean not on PATH (--require-lean)\n")) (cons 1 0)))
+    (t (progn (print (cat "[SKIP] " label " (lean not on PATH)\n")) (cons 0 1)))))
 
-;; Run all 16 gates with build artifacts under the private temp dir tmp; returns the failure count.
-(def- run-gates ((tmp str) (require-lean bool)) -> i64 (!io !exec)
-  (let* ((f0 (run-cmd "1. verify-native (verify_sec.aln, 40 contracts)"
+;; Build shell command verifying the V11 split zero-import Wasm32 Web (<=4.2 MiB) and lazy Media (<=1.2 MiB) modules in Node.js.
+(def- gate6-wasm-split-cmd ((tmp str)) -> str
+  (cat "./build/alien --target wasm32-web -O2 --wasm-strip --lib-dir lib --file examples/alien_browser/browser_wasm_web.aln --out-obj "
+       tmp "/ab_web.wasm && ./build/alien --target wasm32-web -O2 --wasm-strip --lib-dir lib --file examples/alien_browser/browser_wasm_media.aln --out-obj "
+       tmp "/ab_media.wasm && node -e '"
+       "const fs=require(\"fs\"),a=require(\"assert\"),TE=new TextEncoder(),TD=new TextDecoder();"
+       "(async()=>{"
+       "const wb=fs.readFileSync(\"" tmp "/ab_web.wasm\");a(wb.length<=4404019,\"web wasm>4.2MiB: \"+wb.length);"
+       "const wm=new WebAssembly.Module(wb);a.strictEqual(WebAssembly.Module.imports(wm).length,0);"
+       "const we=(await WebAssembly.instantiate(wm,{})).exports;const jb=we.alien_wasm_alloc(16384);"
+       "const jgb=fs.readFileSync(\"tests/data/image/jpg_base_420.jpg\"),jgu=TE.encode(\"https://v11.example.com/p.jpg\");"
+       "const jgup=we.alien_wasm_alloc(jgu.length),jgbp=we.alien_wasm_alloc(jgb.length);"
+       "new Uint8Array(we.memory.buffer,jgup,jgu.length).set(jgu);new Uint8Array(we.memory.buffer,jgbp,jgb.length).set(jgb);"
+       "a.strictEqual(Number(we.browser_web_add_image(jgup,BigInt(jgu.length),jgbp,BigInt(jgb.length))),0);"
+       "const hv=JSON.parse(TD.decode(new Uint8Array(we.memory.buffer,jb,Number(we.browser_web_hover_info_json(10n,10n,jb,16384n)))));a.strictEqual(typeof hv.cursor,\"string\");"
+       "const sl=JSON.parse(TD.decode(new Uint8Array(we.memory.buffer,jb,Number(we.browser_web_select_text_json(0n,0n,320n,180n,jb,16384n)))));a(Array.isArray(sl.rects));"
+       "const st=JSON.parse(TD.decode(new Uint8Array(we.memory.buffer,jb,Number(we.browser_web_load_pdf_json(jgup,BigInt(jgu.length),jgbp,BigInt(jgb.length),320n,180n,0n,jb,16384n)))));a.strictEqual(st.ok,false);"
+       "const wv0=new Uint8Array(108),dv0=new DataView(wv0.buffer);wv0.set(TE.encode(\"RIFF\"),0);dv0.setUint32(4,100,true);wv0.set(TE.encode(\"WAVEfmt \"),8);dv0.setUint32(16,16,true);dv0.setUint16(20,1,true);dv0.setUint16(22,1,true);dv0.setUint32(24,22050,true);dv0.setUint32(28,44100,true);dv0.setUint16(32,2,true);dv0.setUint16(34,16,true);wv0.set(TE.encode(\"data\"),36);dv0.setUint32(40,64,true);"
+       "const wv0p=we.alien_wasm_alloc(108);new Uint8Array(we.memory.buffer,wv0p,108).set(wv0);"
+       "a.strictEqual(Number(we.browser_web_decode_audio_wav_pcm(wv0p,108n,jb,16384n)),-1);we.alien_wasm_free(wv0p,108);"
+       "const h11=TE.encode(\"<!doctype html><html><head><title>WebV11</title></head><body><article><h1>Hello</h1><p>Reader content.</p></article><form><input type=\\\"password\\\" name=\\\"pw\\\" value=\\\"s3cr3t!\\\"><input type=\\\"text\\\" name=\\\"q\\\"></form></body></html>\");"
+       "const h11p=we.alien_wasm_alloc(h11.length),fb11=we.alien_wasm_alloc(320*180*4);"
+       "new Uint8Array(we.memory.buffer,h11p,h11.length).set(h11);"
+       "a(Number(we.browser_render_web_rgba(jgup,BigInt(jgu.length),h11p,BigInt(h11.length),320n,180n,16n,0n,0n,fb11,BigInt(320*180*4)))>=0);"
+       "const rdr=JSON.parse(TD.decode(new Uint8Array(we.memory.buffer,jb,Number(we.browser_web_reader_mode_json(jb,16384n)))));a(rdr.ok&&rdr.html.includes(\"Reader content\"));"
+       "const fc1=JSON.parse(TD.decode(new Uint8Array(we.memory.buffer,jb,Number(we.browser_web_focus_next_json(-1n,1n,jb,16384n)))));a(fc1.ok&&fc1.kind===\"password\"&&fc1.value===\"\");"
+       "const wj1=TE.encode(\"{\\\"bookmarks\\\":[[\\\"https://alienlang.org\\\",\\\"Alien\\\"]],\\\"history\\\":[[\\\"https://example.com\\\",\\\"Ex\\\"]]}\"),ws1=TE.encode(\"ABRWAL11\"),ws2=TE.encode(\"BADSALT1\");"
+       "const wjp=we.alien_wasm_alloc(wj1.length),wsp=we.alien_wasm_alloc(8),wsp2=we.alien_wasm_alloc(8),wob=we.alien_wasm_alloc(16384);"
+       "new Uint8Array(we.memory.buffer,wjp,wj1.length).set(wj1);new Uint8Array(we.memory.buffer,wsp,8).set(ws1);new Uint8Array(we.memory.buffer,wsp2,8).set(ws2);"
+       "const wn=Number(we.browser_storage_export_wal(wjp,BigInt(wj1.length),wsp,8n,wob,16384n));a(wn>36);"
+       "const wi=JSON.parse(TD.decode(new Uint8Array(we.memory.buffer,jb,Number(we.browser_storage_import_wal(wob,BigInt(wn),wsp,8n,jb,16384n)))));a(wi.bookmarks.length===1&&wi.history.length===1);"
+       "a.strictEqual(Number(we.browser_storage_import_wal(wob,BigInt(wn),wsp2,8n,jb,16384n)),-1);"
+       "a.strictEqual(Number(we.browser_storage_import_wal(wob,BigInt(wn-28),wsp,8n,jb,16384n)),-1);"
+       "new Uint8Array(we.memory.buffer,wob,wn)[40]^=1;a.strictEqual(Number(we.browser_storage_import_wal(wob,BigInt(wn),wsp,8n,jb,16384n)),-1);"
+       "we.alien_wasm_free(h11p,h11.length);we.alien_wasm_free(fb11,320*180*4);we.alien_wasm_free(wjp,wj1.length);we.alien_wasm_free(wsp,8);we.alien_wasm_free(wsp2,8);we.alien_wasm_free(wob,16384);"
+       "we.alien_wasm_free(jgup,jgu.length);we.alien_wasm_free(jgbp,jgb.length);we.alien_wasm_free(jb,16384);"
+       "const mb=fs.readFileSync(\"" tmp "/ab_media.wasm\");a(mb.length<=1258291,\"media wasm>1.2MiB: \"+mb.length);"
+       "const mm=new WebAssembly.Module(mb);a.strictEqual(WebAssembly.Module.imports(mm).length,0);"
+       "const me=(await WebAssembly.instantiate(mm,{})).exports;const ob=me.alien_wasm_alloc(16384);"
+       "const ps=\"BT /F1 12 Tf 72 720 Td (V11 Media PDF) Tj ET\\n\";"
+       "const po=[\"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\\n\",\"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\\n\",\"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >> endobj\\n\",`4 0 obj << /Length ${ps.length} >> stream\\n${ps}endstream endobj\\n`];"
+       "let pt=\"%PDF-1.4\\n\";const of=[0];for(const o of po){of.push(pt.length);pt+=o;}const xr=pt.length;"
+       "pt+=\"xref\\n0 5\\n0000000000 65535 f \\n\";for(let i=1;i<of.length;i++)pt+=String(of[i]).padStart(10,\"0\")+\" 00000 n \\n\";"
+       "pt+=`trailer << /Size 5 /Root 1 0 R >>\\nstartxref\\n${xr}\\n%%EOF\\n`;"
+       "const pb=TE.encode(pt),pu=TE.encode(\"https://v11.example.com/s.pdf\"),pp=me.alien_wasm_alloc(pb.length),pup=me.alien_wasm_alloc(pu.length);"
+       "new Uint8Array(me.memory.buffer,pp,pb.length).set(pb);new Uint8Array(me.memory.buffer,pup,pu.length).set(pu);"
+       "const pj=JSON.parse(TD.decode(new Uint8Array(me.memory.buffer,ob,Number(me.browser_media_load_pdf_json(pup,BigInt(pu.length),pp,BigInt(pb.length),320n,180n,0n,ob,16384n)))));a(pj.ok&&pj.is_pdf===true);"
+       "const wv=new Uint8Array(108),dv=new DataView(wv.buffer);wv.set(TE.encode(\"RIFF\"),0);dv.setUint32(4,100,true);wv.set(TE.encode(\"WAVEfmt \"),8);dv.setUint32(16,16,true);dv.setUint16(20,1,true);dv.setUint16(22,1,true);dv.setUint32(24,22050,true);dv.setUint32(28,44100,true);dv.setUint16(32,2,true);dv.setUint16(34,16,true);wv.set(TE.encode(\"data\"),36);dv.setUint32(40,64,true);for(let i=0;i<32;i++)dv.setInt16(44+i*2,(i&1)?3000:-3000,true);"
+       "const wvp=me.alien_wasm_alloc(108);new Uint8Array(me.memory.buffer,wvp,108).set(wv);"
+       "const wj=JSON.parse(TD.decode(new Uint8Array(me.memory.buffer,ob,Number(me.browser_media_decode_audio_json(wvp,108n,ob,16384n)))));a(wj.ok&&wj.rate===22050&&wj.frames===32);"
+       "a.strictEqual(Number(me.browser_media_decode_audio_pcm(wvp,108n,ob,16384n)),64);"
+       "const zpay=TE.encode(\"hello v11\"),zfr=new Uint8Array([0x28,0xb5,0x2f,0xfd,0x20,zpay.length,(zpay.length<<3)|1,0,0,...zpay]);"
+       "const zp=me.alien_wasm_alloc(zfr.length);new Uint8Array(me.memory.buffer,zp,zfr.length).set(zfr);"
+       "const zn=Number(me.browser_media_decode_zstd(zp,BigInt(zfr.length),1024n,ob,16384n));a.strictEqual(TD.decode(new Uint8Array(me.memory.buffer,ob,zn)),\"hello v11\");"
+       "me.alien_wasm_free(pp,pb.length);me.alien_wasm_free(pup,pu.length);me.alien_wasm_free(wvp,108);me.alien_wasm_free(zp,zfr.length);me.alien_wasm_free(ob,16384);"
+       "})();'"))
+
+;; Build shell command verifying Full (39 exports incl. V11 Reader/Focus/ADML v1 WAL), Slim, and Core zero-import Wasm32 profiles.
+(def- gate6-wasm-full-cmd ((tmp str)) -> str
+  (cat "./build/alien --target wasm32-web -O2 --lib-dir lib --file examples/alien_browser/browser_wasm.aln --out-obj "
+       tmp "/ab_raw.wasm && ./build/alien --target wasm32-web -O2 --lib-dir lib --file examples/alien_browser/browser_wasm_slim.aln --out-obj "
+       tmp "/ab_slim_raw.wasm && ./build/alien --target wasm32-web -O2 --lib-dir lib --file examples/alien_browser/browser_wasm_core.aln --out-obj "
+       tmp "/ab_core_raw.wasm && ./build/alien-run examples/alien_browser/strip_wasm.aln "
+       tmp "/ab_raw.wasm " tmp "/ab.wasm && ./build/alien-run examples/alien_browser/strip_wasm.aln "
+       tmp "/ab_slim_raw.wasm " tmp "/ab_slim.wasm && ./build/alien-run examples/alien_browser/strip_wasm.aln "
+       tmp "/ab_core_raw.wasm " tmp "/ab_core.wasm && node -e '"
+       "const fs=require(\"fs\"),a=require(\"assert\"),TE=new TextEncoder(),TD=new TextDecoder();"
+       "function cw(e,f,s,c,ex=null){const{memory:m,alien_wasm_alloc:al,alien_wasm_free:fr}=e,b=s!==null?TE.encode(s):null,ip=b?al(Math.max(1,b.length)):0;"
+       "if(b&&b.length)new Uint8Array(m.buffer,ip,b.length).set(b);let cp=c,op=al(cp);try{"
+       "const run=(p,cap)=>ex!==null?Number(f(ip,BigInt(b.length),...ex.map(BigInt),p,BigInt(cap))):b!==null?Number(f(ip,BigInt(b.length),p,BigInt(cap))):Number(f(p,BigInt(cap)));"
+       "let r=run(op,cp);if(r<=-2){fr(op,cp);cp=-r-1;op=al(cp);r=run(op,cp);}a(r>=0);"
+       "return new Uint8Array(m.buffer,op,r).slice();}finally{fr(op,cp);if(b)fr(ip,Math.max(1,b.length));}}"
+       "(async()=>{const imp={env:{alien_js_log:()=>{},alien_js_time_ns:()=>0n,alien_wasi_now_ns:()=>BigInt(Date.now())*1000000n}};"
+       "const fm=new WebAssembly.Module(fs.readFileSync(\"" tmp "/ab.wasm\"));a.strictEqual(WebAssembly.Module.imports(fm).length,0);"
+       "const instance=await WebAssembly.instantiate(fm,imp);const e=instance.exports;"
+       "const s=\"(aml 1 (head (title \\\"W\\\") (caps none) (theme (style r (bg #0e1116) (fg #e6edf3) (pad 16px) (gap 8px)) (style b (bg #238636) (fg #ffffff) (pad 10px) (radius 6px)))) (state (n i64 0)) (update (on (Inc) (set n (+ n 1)))) (view (page :style r (h1 \\\"Wasm\\\") (p (bind-text (cat \\\"Clicks: \\\" (int->str n)))) (btn :style b :on-tap (Inc) \\\"+1\\\"))))\";"
+       "const j=JSON.parse(TD.decode(cw(e,e.browser_audit_aml_json,s,1024)));a.strictEqual(j.ok,true);a.strictEqual(j.risk_tier,1);"
+       "const p=cw(e,e.browser_render_aml_png,s,8192);a(p.length>100&&p[0]===137&&p[1]===80&&p[2]===78&&p[3]===71);"
+       "const rg=cw(e,e.browser_render_aml_rgba,s,640*360*4+64);a.strictEqual(rg.length,640*360*4);"
+       "const hp=cw(e,e.browser_render_html_png,\"<html><body><h1>Hi</h1><script>eval(1)</script></body></html>\",16384,[1]);a(hp.length>100&&hp[0]===137);"
+       "const ub=JSON.parse(TD.decode(cw(e,e.browser_audit_url_json,\"https://[0:0:0:0:0:ffff:127.0.0.1]/\",1024)));a.strictEqual(ub.ok,false);"
+       "const os=JSON.parse(TD.decode(cw(e,e.browser_os_status_json,null,1024)));a.strictEqual(os.ok,true);a.strictEqual(os.domains,20);a(os.lean4_theorems>=408);a.strictEqual(os.aosn1_backend,3);a.strictEqual(os.aosd1_confined,true);"
+       "for(const k of [\"browser_web_clear_subresources\",\"browser_web_add_css\",\"browser_web_add_image\",\"browser_web_subresources_json\",\"browser_web_set_input_json\",\"browser_web_find_json\",\"browser_web_reader_mode_json\",\"browser_web_focus_next_json\",\"browser_storage_export_wal\",\"browser_storage_import_wal\"])a.strictEqual(typeof e[k],\"function\");"
+       "a.strictEqual(Number(e.browser_web_clear_subresources()),0);"
+       "const v9u=TE.encode(\"https://v9.example.com/\"),v9h=TE.encode(\"<html><head><link rel=\\\"stylesheet\\\" href=\\\"/s.css\\\"><link rel=\\\"stylesheet\\\" href=\\\"http://insecure.example/x.css\\\"></head><body><article><h1>FindMeV9</h1><p>AlienBrowser V11 Reader Mode verifies article extraction inside WebAssembly with zero imports and bounded deterministic layout.</p></article><form action=\\\"/go\\\"><input id=\\\"q\\\" name=\\\"q\\\"><button type=\\\"submit\\\">Go</button></form><form method=\\\"post\\\" action=\\\"/login\\\"><input id=\\\"pw\\\" type=\\\"password\\\" name=\\\"pw\\\"><button id=\\\"ps\\\" type=\\\"submit\\\">In</button></form></body></html>\");"
+       "const v9up=e.alien_wasm_alloc(v9u.length),v9hp=e.alien_wasm_alloc(v9h.length),v9ob=e.alien_wasm_alloc(320*180*4),v9jb=e.alien_wasm_alloc(16384);"
+       "new Uint8Array(e.memory.buffer,v9up,v9u.length).set(v9u);new Uint8Array(e.memory.buffer,v9hp,v9h.length).set(v9h);"
+       "a.strictEqual(Number(e.browser_render_web_rgba(v9up,BigInt(v9u.length),v9hp,BigInt(v9h.length),320n,180n,16n,0n,0n,v9ob,BigInt(320*180*4))),320*180*4);"
+       "const rml=Number(e.browser_web_reader_mode_json(v9jb,16384n));const rmj=JSON.parse(TD.decode(new Uint8Array(e.memory.buffer,v9jb,rml)));a(rmj.ok&&typeof rmj.html===\"string\"&&rmj.html.length>0);"
+       "const fnl=Number(e.browser_web_focus_next_json(-1n,1n,v9jb,16384n));const fnj=JSON.parse(TD.decode(new Uint8Array(e.memory.buffer,v9jb,fnl)));a(fnj.ok&&fnj.action===\"focus\"&&fnj.ctl===\"q\");"
+       "const wjs=TE.encode(JSON.stringify({bookmarks:[[\"https://example.com/\",\"Example\"]],history:[[\"https://alien.dev/\",\"Alien\"]]})),wsl=TE.encode(\"ABRWAL11\"),wbs=TE.encode(\"WRONGSAL\");"
+       "const wjsp=e.alien_wasm_alloc(wjs.length),wslp=e.alien_wasm_alloc(8),wbsp=e.alien_wasm_alloc(8);"
+       "new Uint8Array(e.memory.buffer,wjsp,wjs.length).set(wjs);new Uint8Array(e.memory.buffer,wslp,8).set(wsl);new Uint8Array(e.memory.buffer,wbsp,8).set(wbs);"
+       "const wlen=Number(e.browser_storage_export_wal(wjsp,BigInt(wjs.length),wslp,8n,v9jb,16384n));a(wlen>0);"
+       "const wblob=new Uint8Array(e.memory.buffer,v9jb,wlen).slice();const wbp=e.alien_wasm_alloc(wlen);new Uint8Array(e.memory.buffer,wbp,wlen).set(wblob);"
+       "const wimp=Number(e.browser_storage_import_wal(wbp,BigInt(wlen),wslp,8n,v9jb,16384n));a(wimp>0);"
+       "const wobj=JSON.parse(TD.decode(new Uint8Array(e.memory.buffer,v9jb,wimp)));a.strictEqual(wobj.bookmarks[0][0],\"https://example.com/\");a.strictEqual(wobj.history[0][0],\"https://alien.dev/\");"
+       "a.strictEqual(Number(e.browser_storage_import_wal(wbp,BigInt(wlen),wbsp,8n,v9jb,16384n)),-1);"
+       "wblob[wblob.length-1]^=1;new Uint8Array(e.memory.buffer,wbp,wlen).set(wblob);"
+       "a.strictEqual(Number(e.browser_storage_import_wal(wbp,BigInt(wlen),wslp,8n,v9jb,16384n)),-1);"
+       "e.alien_wasm_free(wjsp,wjs.length);e.alien_wasm_free(wslp,8);e.alien_wasm_free(wbsp,8);e.alien_wasm_free(wbp,wlen);"
+       "const srl=Number(e.browser_web_subresources_json(v9jb,16384n));const srj=JSON.parse(TD.decode(new Uint8Array(e.memory.buffer,v9jb,srl)));a.deepStrictEqual(srj.stylesheets,[\"https://v9.example.com/s.css\"]);"
+       "const cu=TE.encode(\"https://v9.example.com/s.css\"),cb=TE.encode(\"body{background:#123456}\"),cup=e.alien_wasm_alloc(cu.length),cbp=e.alien_wasm_alloc(cb.length);"
+       "new Uint8Array(e.memory.buffer,cup,cu.length).set(cu);new Uint8Array(e.memory.buffer,cbp,cb.length).set(cb);a.strictEqual(Number(e.browser_web_add_css(cup,BigInt(cu.length),cbp,BigInt(cb.length))),0);"
+       "const svu=TE.encode(\"https://v9.example.com/i.svg\"),svb=TE.encode(\"<svg width=\\\"16\\\" height=\\\"16\\\"><rect width=\\\"16\\\" height=\\\"16\\\" fill=\\\"#00ff00\\\"/></svg>\"),svup=e.alien_wasm_alloc(svu.length),svbp=e.alien_wasm_alloc(svb.length);"
+       "new Uint8Array(e.memory.buffer,svup,svu.length).set(svu);new Uint8Array(e.memory.buffer,svbp,svb.length).set(svb);a.strictEqual(Number(e.browser_web_add_image(svup,BigInt(svu.length),svbp,BigInt(svb.length))),0);"
+       "a.strictEqual(Number(e.browser_web_scroll_rgba(0n,320n,180n,16n,v9ob,BigInt(320*180*4))),320*180*4);const px0=new Uint8Array(e.memory.buffer,v9ob,4);a(px0[0]===0x12&&px0[1]===0x34&&px0[2]===0x56);"
+       "const fqb=TE.encode(\"findmev9\"),fqp=e.alien_wasm_alloc(fqb.length);new Uint8Array(e.memory.buffer,fqp,fqb.length).set(fqb);const fjl=Number(e.browser_web_find_json(fqp,BigInt(fqb.length),v9jb,16384n));const fj=JSON.parse(TD.decode(new Uint8Array(e.memory.buffer,v9jb,fjl)));a(fj.ok&&fj.count===1);"
+       "const ckq=TE.encode(\"q\"),cvq=TE.encode(\"alien\"),ckp=e.alien_wasm_alloc(ckq.length),cvp=e.alien_wasm_alloc(cvq.length);new Uint8Array(e.memory.buffer,ckp,ckq.length).set(ckq);new Uint8Array(e.memory.buffer,cvp,cvq.length).set(cvq);"
+       "const ijl=Number(e.browser_web_set_input_json(ckp,BigInt(ckq.length),cvp,BigInt(cvq.length),1n,v9jb,16384n));const ij=JSON.parse(TD.decode(new Uint8Array(e.memory.buffer,v9jb,ijl)));a(ij.ok&&ij.url===\"https://v9.example.com/go?q=alien\");"
+       "const psk=TE.encode(\"ps\"),psp=e.alien_wasm_alloc(psk.length);new Uint8Array(e.memory.buffer,psp,psk.length).set(psk);const pjl=Number(e.browser_web_set_input_json(psp,BigInt(psk.length),cvp,0n,1n,v9jb,16384n));const pj=JSON.parse(TD.decode(new Uint8Array(e.memory.buffer,v9jb,pjl)));a.strictEqual(pj.ok,false);"
+       "a.strictEqual(Number(e.browser_web_clear_subresources()),0);e.alien_wasm_free(v9up,v9u.length);e.alien_wasm_free(v9hp,v9h.length);e.alien_wasm_free(v9ob,320*180*4);e.alien_wasm_free(v9jb,16384);e.alien_wasm_free(cup,cu.length);e.alien_wasm_free(cbp,cb.length);e.alien_wasm_free(svup,svu.length);e.alien_wasm_free(svbp,svb.length);e.alien_wasm_free(fqp,fqb.length);e.alien_wasm_free(ckp,ckq.length);e.alien_wasm_free(cvp,cvq.length);e.alien_wasm_free(psp,psk.length);"
+       "for(const k of [\"browser_web_load_pdf_json\",\"browser_web_decode_audio_wav_json\",\"browser_web_decode_audio_wav_pcm\",\"browser_web_hover_info_json\",\"browser_web_select_text_json\"])a.strictEqual(typeof e[k],\"function\");const wjb=e.alien_wasm_alloc(16384);const wv=new Uint8Array(108);const dv=new DataView(wv.buffer);wv.set(TE.encode(\"RIFF\"),0);dv.setUint32(4,100,true);wv.set(TE.encode(\"WAVEfmt \"),8);dv.setUint32(16,16,true);dv.setUint16(20,1,true);dv.setUint16(22,1,true);dv.setUint32(24,22050,true);dv.setUint32(28,44100,true);dv.setUint16(32,2,true);dv.setUint16(34,16,true);wv.set(TE.encode(\"data\"),36);dv.setUint32(40,64,true);for(let i=0;i<32;i++)dv.setInt16(44+i*2,(i&1)?3000:-3000,true);const wvp=e.alien_wasm_alloc(108);new Uint8Array(e.memory.buffer,wvp,108).set(wv);const wjn=Number(e.browser_web_decode_audio_wav_json(wvp,108n,wjb,16384n));const wj=JSON.parse(TD.decode(new Uint8Array(e.memory.buffer,wjb,wjn)));a(wj.ok&&wj.rate===22050&&wj.frames===32);a.strictEqual(Number(e.browser_web_decode_audio_wav_pcm(wvp,108n,wjb,16384n)),64);const hvn=Number(e.browser_web_hover_info_json(10n,10n,wjb,16384n));const hv=JSON.parse(TD.decode(new Uint8Array(e.memory.buffer,wjb,hvn)));a.strictEqual(typeof hv.cursor,\"string\");const sln=Number(e.browser_web_select_text_json(0n,0n,320n,180n,wjb,16384n));const sl=JSON.parse(TD.decode(new Uint8Array(e.memory.buffer,wjb,sln)));a(Array.isArray(sl.rects));const ps=\"BT /F1 12 Tf 72 720 Td (V10 Gate6 PDF) Tj ET\\n\";const po=[\"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\\n\",\"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\\n\",\"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >> endobj\\n\",`4 0 obj << /Length ${ps.length} >> stream\\n${ps}endstream endobj\\n`];let pt=\"%PDF-1.4\\n\";const of=[0];for(const o of po){of.push(pt.length);pt+=o;}const xr=pt.length;pt+=`xref\\n0 5\\n0000000000 65535 f \\n`;for(let i=1;i<of.length;i++)pt+=String(of[i]).padStart(10,\"0\")+\" 00000 n \\n\";pt+=`trailer << /Size 5 /Root 1 0 R >>\\nstartxref\\n${xr}\\n%%EOF\\n`;const pb=TE.encode(pt),pu=TE.encode(\"https://v10.example.com/s.pdf\"),pp=e.alien_wasm_alloc(pb.length),pup=e.alien_wasm_alloc(pu.length);new Uint8Array(e.memory.buffer,pp,pb.length).set(pb);new Uint8Array(e.memory.buffer,pup,pu.length).set(pu);const pjn=Number(e.browser_web_load_pdf_json(pup,BigInt(pu.length),pp,BigInt(pb.length),320n,180n,1n,wjb,16384n));const pj2=JSON.parse(TD.decode(new Uint8Array(e.memory.buffer,wjb,pjn)));a(pj2.ok&&pj2.is_pdf===true);const jgb=fs.readFileSync(\"tests/data/image/jpg_base_420.jpg\"),jgu=TE.encode(\"https://v10.example.com/p.jpg\"),jgup=e.alien_wasm_alloc(jgu.length),jgbp=e.alien_wasm_alloc(jgb.length);new Uint8Array(e.memory.buffer,jgup,jgu.length).set(jgu);new Uint8Array(e.memory.buffer,jgbp,jgb.length).set(jgb);a.strictEqual(Number(e.browser_web_add_image(jgup,BigInt(jgu.length),jgbp,BigInt(jgb.length))),0);e.alien_wasm_free(jgup,jgu.length);e.alien_wasm_free(jgbp,jgb.length);e.alien_wasm_free(wjb,16384);e.alien_wasm_free(wvp,108);e.alien_wasm_free(pp,pb.length);e.alien_wasm_free(pup,pu.length);"
+       "const a1=JSON.parse(TD.decode(cw(e,e.browser_a11y_tree_json,s,16384)));a.strictEqual(a1.ok,true);a(a1.wcag_aaa&&a1.tree.focus_count===1);"
+       "const cs=JSON.parse(TD.decode(cw(e,e.browser_audit_csp_json,\"default-src \x27self\x27; script-src \x27unsafe-inline\x27\",4096)));a.strictEqual(cs.ok,true);a.strictEqual(cs.policy.script_blocked,true);"
+       "const shj=JSON.parse(TD.decode(cw(e,e.browser_shell_demo_json,null,8192)));a.strictEqual(shj.ok,true);a(shj.png_bytes>100&&shj.shell.tab_count===2);"
+       "const stj=JSON.parse(TD.decode(cw(e,e.browser_storage_roundtrip_json,null,4096)));a.strictEqual(stj.ok,true);a.strictEqual(stj.cross_site_isolated,true);"
+       "const csi=JSON.parse(TD.decode(cw(e,e.browser_cors_sri_json,\"hello v7\",4096)));a.strictEqual(csi.ok,true);a.strictEqual(csi.sri_verified,true);a.strictEqual(csi.cors_wildcard_creds_blocked,true);a.strictEqual(csi.corp_same_origin_blocked,true);"
+       "const sb=TE.encode(s),qb=TE.encode(\"wasm\"),sp=e.alien_wasm_alloc(sb.length),qp=e.alien_wasm_alloc(qb.length),op=e.alien_wasm_alloc(4096);"
+       "new Uint8Array(e.memory.buffer,sp,sb.length).set(sb);new Uint8Array(e.memory.buffer,qp,qb.length).set(qb);"
+       "const fn=Number(e.browser_find_in_page_json(sp,BigInt(sb.length),qp,BigInt(qb.length),op,4096n));"
+       "const fr=JSON.parse(TD.decode(new Uint8Array(e.memory.buffer,op,fn)));a.strictEqual(fr.ok,true);a.strictEqual(fr.match_count,1);"
+       "const an=Number(e.browser_apply_amlp1_json(sp,BigInt(sb.length),qp,BigInt(qb.length),op,4096n));"
+       "const ar=JSON.parse(TD.decode(new Uint8Array(e.memory.buffer,op,an)));a.strictEqual(ar.ok,true);a.strictEqual(ar.incremental_eq_full,true);"
+       "e.alien_wasm_free(sp,sb.length);e.alien_wasm_free(qp,qb.length);e.alien_wasm_free(op,4096);"
+       "let ck=null,cy0=0;for(let cy=60;cy<=200;cy+=10){const r=JSON.parse(TD.decode(cw(e,e.browser_interactive_click_json,s,4096,[0,0,50,cy])));if(r.ok&&r.state_n===1){ck=r;cy0=cy;break;}}"
+       "a(ck&&ck.dirty_count>=1&&ck.dirty_mask>=1);"
+       "const ckScr=JSON.parse(TD.decode(cw(e,e.browser_interactive_click_json,s,4096,[1,20,50,100])));a.strictEqual(ckScr.ok,true);"
+       "const irg=cw(e,e.browser_interactive_render_rgba,s,640*360*4+64,[1,0,1,ck.dirty_mask]);a.strictEqual(irg.length,640*360*4);"
+       "const irgSc=cw(e,e.browser_interactive_render_rgba,s,640*360*4+64,[1,24,1,ck.dirty_mask]);a.strictEqual(irgSc.length,640*360*4);"
+       "const irgScr=cw(e,e.browser_interactive_render_rgba,s,640*360*4+64,[1,20,1,0]);a.strictEqual(irgScr.length,640*360*4);"
+       "let rows=\"\";for(let i=0;i<30;i++)rows+=\"(p \\\"row \"+i+\"\\\") \";"
+       "const ts=\"(aml 1 (head (title \\\"W\\\") (caps none) (theme (style r (bg #0e1116) (fg #e6edf3) (pad 16px) (gap 8px)) (style b (bg #238636) (fg #ffffff) (pad 10px) (radius 6px)))) (state (n i64 0)) (update (on (Inc) (set n (+ n 1)))) (view (page :style r (h1 \\\"Wasm\\\") (p (bind-text (cat \\\"Clicks: \\\" (int->str n)))) (btn :style b :on-tap (Inc) \\\"+1\\\") \"+rows+\")))\";"
+       "const srg0=cw(e,e.browser_interactive_render_rgba,ts,640*360*4+64,[0,0,0,0]);a.strictEqual(srg0.length,640*360*4);"
+       "const srg50=cw(e,e.browser_interactive_render_rgba,ts,640*360*4+64,[0,50,0,0]);a.strictEqual(srg50.length,640*360*4);a(!Buffer.from(srg0).equals(Buffer.from(srg50)));"
+       "const sck=JSON.parse(TD.decode(cw(e,e.browser_interactive_click_json,ts,4096,[0,50,50,cy0-50])));a.strictEqual(sck.ok,true);a.strictEqual(sck.state_n,1);"
+       "const srgBig=cw(e,e.browser_interactive_render_rgba,ts,640*360*4+64,[0,4611686018427387903n,0,0]);a.strictEqual(srgBig.length,640*360*4);"
+       "const sckBig=JSON.parse(TD.decode(cw(e,e.browser_interactive_click_json,ts,4096,[0,4611686018427387903n,50,50])));a.strictEqual(sckBig.ok,true);"
+       "const srgNeg=cw(e,e.browser_interactive_render_rgba,ts,640*360*4+64,[0,-4611686018427387904n,0,0]);a.strictEqual(srgNeg.length,640*360*4);a(Buffer.from(srg0).equals(Buffer.from(srgNeg)));"
+       "const fonts=[\"sans.ttf\",\"bold.ttf\",\"mono.ttf\"];for(let fi=0;fi<3;fi++){const fb=fs.readFileSync(\"examples/alien_browser/web/fonts/\"+fonts[fi]);const fp=e.alien_wasm_alloc(fb.length);new Uint8Array(e.memory.buffer,fp,fb.length).set(fb);a.strictEqual(Number(e.browser_load_font(BigInt(fi),fp,BigInt(fb.length))),0);e.alien_wasm_free(fp,fb.length);}"
+       "const wurl=TE.encode(\"https://example.com/\"),whtm=TE.encode(\"<!doctype html><html><head><title>V8 Wasm</title></head><body><h1>Hello V8</h1><p><a href=\\\"https://www.iana.org/domains/example\\\">More</a></p><button id=\\\"b\\\" onclick=\\\"n=n+1\\\">+</button><script>let n=0;</script></body></html>\");"
+       "const wup=e.alien_wasm_alloc(wurl.length),whp=e.alien_wasm_alloc(whtm.length),wcap=320*180*4,wop=e.alien_wasm_alloc(wcap);"
+       "new Uint8Array(e.memory.buffer,wup,wurl.length).set(wurl);new Uint8Array(e.memory.buffer,whp,whtm.length).set(whtm);"
+       "a.strictEqual(Number(e.browser_render_web_rgba(wup,BigInt(wurl.length),whp,BigInt(whtm.length),320n,180n,16n,0n,0n,wop,BigInt(wcap))),wcap);"
+       "a.strictEqual(Number(e.browser_web_scroll_rgba(16n,320n,180n,16n,wop,BigInt(wcap))),wcap);"
+       "const hdcap=2520*1417*4,hdop=e.alien_wasm_alloc(hdcap);"
+       "a.strictEqual(Number(e.browser_render_web_rgba(wup,BigInt(wurl.length),whp,BigInt(whtm.length),1920n,1080n,32n,0n,0n,hdop,BigInt(hdcap))),hdcap);"
+       "a.strictEqual(Number(e.browser_web_scroll_rgba(37n,1920n,1080n,32n,hdop,BigInt(hdcap))),hdcap);"
+       "a.strictEqual(Number(e.browser_web_scroll_rgba(113n,1920n,1080n,32n,hdop,BigInt(hdcap))),hdcap);"
+       "e.alien_wasm_free(hdop,hdcap);"
+       "e.alien_wasm_free(wup,wurl.length);e.alien_wasm_free(whp,whtm.length);e.alien_wasm_free(wop,wcap);"
+       "const wm=JSON.parse(TD.decode(cw(e,e.browser_web_meta_json,null,8192)));a.strictEqual(wm.ok,true);a.strictEqual(wm.title,\"V8 Wasm\");a.strictEqual(wm.fonts_loaded,3);"
+       "const jop=e.alien_wasm_alloc(4096);"
+       "const wn1=Number(e.browser_web_hover_json(20n,20n,0n,jop,4096n));const whv=JSON.parse(TD.decode(new Uint8Array(e.memory.buffer,jop,wn1)));a.strictEqual(typeof whv.interactive,\"boolean\");"
+       "const wn2=Number(e.browser_web_click_json(20n,20n,0n,jop,4096n));const wck=JSON.parse(TD.decode(new Uint8Array(e.memory.buffer,jop,wn2)));a.strictEqual(wck.ok,true);"
+       "e.alien_wasm_free(jop,4096);"
+       "const sw=400,sh=300,scap=sw*sh*4,sop=e.alien_wasm_alloc(scap);let peakMem=e.memory.buffer.byteLength,mem3=0;"
+       "for(let ri=0;ri<15;ri++){const su=TE.encode(\"https://soak.alien.dev/p\"+ri),shm=TE.encode(\"<!doctype html><html><head><title>Soak \"+ri+\"</title></head><body><h1>Reload #\"+ri+\"</h1><p><a href=\\\"/n\\\" >Link</a></p></body></html>\");"
+       "const sup=e.alien_wasm_alloc(su.length),shp=e.alien_wasm_alloc(shm.length);new Uint8Array(e.memory.buffer,sup,su.length).set(su);new Uint8Array(e.memory.buffer,shp,shm.length).set(shm);"
+       "a.strictEqual(Number(e.browser_render_web_rgba(sup,BigInt(su.length),shp,BigInt(shm.length),BigInt(sw),BigInt(sh),16n,0n,0n,sop,BigInt(scap))),scap);"
+       "e.alien_wasm_free(sup,su.length);e.alien_wasm_free(shp,shm.length);if(ri===2)mem3=e.memory.buffer.byteLength;if(e.memory.buffer.byteLength>peakMem)peakMem=e.memory.buffer.byteLength;}"
+       "for(let si=0;si<20;si++){a.strictEqual(Number(e.browser_web_scroll_rgba(BigInt(si*16),BigInt(sw),BigInt(sh),16n,sop,BigInt(scap))),scap);if(e.memory.buffer.byteLength>peakMem)peakMem=e.memory.buffer.byteLength;}"
+       "const memEnd=e.memory.buffer.byteLength;a(memEnd<=mem3+4*1048576,\"wasm soak leak: \"+mem3+\"->\"+memEnd);a(peakMem<96*1048576,\"wasm soak peak>96MB: \"+peakMem);e.alien_wasm_free(sop,scap);console.log(\"[SOAK] wasm32 15-reload + 20-scroll @ 400x300 OK, peak_linear_mem_mb=\"+(peakMem/1048576).toFixed(2));"
+       "const slimBytes=fs.readFileSync(\"" tmp "/ab_slim.wasm\");a(slimBytes.length<1258291);"
+       "const sm=new WebAssembly.Module(slimBytes);a.strictEqual(WebAssembly.Module.imports(sm).length,0);"
+       "const si=await WebAssembly.instantiate(sm,imp);const se=si.exports;"
+       "const sj=JSON.parse(TD.decode(cw(se,se.slim_audit_aml_json,s,2048)));a.strictEqual(sj.ok,true);a.strictEqual(sj.profile,\"slim-aml-v6\");"
+       "const coreBytes=fs.readFileSync(\"" tmp "/ab_core.wasm\");a(coreBytes.length<614400);"
+       "const cm=new WebAssembly.Module(coreBytes);a.strictEqual(WebAssembly.Module.imports(cm).length,0);"
+       "const ci=await WebAssembly.instantiate(cm,{});const ce=ci.exports;"
+       "const cj=JSON.parse(TD.decode(cw(ce,ce.core_verify_cors_sri_json,\"v7\",2048)));a.strictEqual(cj.ok,true);a.strictEqual(cj.sri_verified,true);})();'"))
+
+;; Run all 16 gates with build artifacts under the private temp dir tmp; returns (fails . skips).
+(def- run-gates ((tmp str) (require-lean bool)) -> (pair i64 i64) (!io !exec)
+  (let* ((r0 (run-cmd "1. verify-native (verify_sec.aln, 44 contracts)"
                "./build/alien --verify-native --lib-dir lib --file lib/browser/verify_sec.aln"))
-         (f1 (lean-gate "2. Lean 4 --verify (verify_sec.aln, 40 theorems, 0 sorry)"
-               "PATH=\"$HOME/.local/bin:$PATH\" out=$(./build/alien --verify --lib-dir lib --file lib/browser/verify_sec.aln) && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*theorems=\\([0-9][0-9]*\\).*/\\1/p') && test -n \"$n\" && test \"$n\" -ge 40"
+         (r1 (lean-gate "2. Lean 4 --verify (verify_sec.aln, 44 theorems, 0 sorry)"
+               "PATH=\"$HOME/.local/bin:$PATH\" out=$(./build/alien --verify --lib-dir lib --file lib/browser/verify_sec.aln) && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*theorems=\\([0-9][0-9]*\\).*/\\1/p') && test -n \"$n\" && test \"$n\" -ge 44"
                require-lean))
-         (f2 (lean-gate "3. Lean 4 --verify-acr-file (verify_sec_theorems.lean, 346 theorems, 0 sorry -> 386 total >= 380, 0 sorry)"
-               "PATH=\"$HOME/.local/bin:$PATH\" out=$(./build/alien-run bench/verify/run_verify.aln --verify-acr-file lib/browser/verify_sec_theorems.lean) && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*: \\([0-9][0-9]*\\) public theorem.*/\\1/p') && test -n \"$n\" && test \"$n\" -ge 346"
+         (r2 (lean-gate "3. Lean 4 --verify-acr-file (verify_sec_theorems.lean, 364 theorems, 0 sorry -> 408 total >= 408, 0 sorry)"
+               "PATH=\"$HOME/.local/bin:$PATH\" out=$(./build/alien-run bench/verify/run_verify.aln --verify-acr-file lib/browser/verify_sec_theorems.lean) && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*: \\([0-9][0-9]*\\) public theorem.*/\\1/p') && test -n \"$n\" && test \"$n\" -ge 364"
                require-lean))
-         (f3 (run-cmd (cat "4. Adversarial security & V8.1 suite (" (str (TSEC-ASSERTIONS))
+         (r3 (run-cmd (cat "4. Adversarial security & V11 suite (" (str (TSEC-ASSERTIONS))
                            " assertions) + regression guards (test_browser_security/regress/r106/net_live.aln)")
                (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_security.aln --bin " tmp "/tsec && "
-                    "out=$(" tmp "/tsec --call main) && printf '%s\\n' \"$out\" && printf '%s\\n' \"$out\" | grep -qF '"
+                    (run-bin-zero (cat tmp "/tsec") "--call main") " && printf '%s\\n' \"$out\" | grep -qF '"
                     (str (TSEC-ASSERTIONS)) "/" (str (TSEC-ASSERTIONS)) " security assertions PASSED' && "
                     "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_regress.aln --bin " tmp "/treg && "
-                    tmp "/treg --call main && "
+                    (run-bin-zero (cat tmp "/treg") "--call main") " && "
                     "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_r106.aln --bin " tmp "/tr106 && "
-                    tmp "/tr106 --call main && "
+                    (run-bin-zero (cat tmp "/tr106") "--call main") " && "
                     "./build/alien --acr --lib-dir lib -O2 --file tests/browser/test_browser_net_live.aln --bin " tmp "/tnet && "
-                    tmp "/tnet --call main")))
-         (f4 (run-cmd "5. Deterministic 6,000,000-trial (6.0M) hostile + differential fuzz gate"
+                    (run-bin-zero (cat tmp "/tnet") "--call main"))))
+         (r4 (run-cmd "5. Deterministic 6,500,000-trial (6.5M) hostile + differential fuzz gate"
                (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_fuzz.aln --bin " tmp "/tfuzz && "
-                    tmp "/tfuzz --gc-size 67108864 --call main")))
-         (f5 (if (has-bin? "node")
-               (run-cmd "6. Live wasm32-web AlienBrowser 3 stripped profiles (35-export Full w/ V10 OS/Media (PDF+WAV PCM+Hover+Select+Forms+Find+TTF HiDPI) + 15-reload/20-scroll soak + Slim + <600 KiB Core, 0 imports) in Node.js"
-                 (cat "./build/alien --target wasm32-web -O2 --lib-dir lib --file examples/alien_browser/browser_wasm.aln --out-obj "
-                      tmp "/ab_raw.wasm && ./build/alien --target wasm32-web -O2 --lib-dir lib --file examples/alien_browser/browser_wasm_slim.aln --out-obj "
-                      tmp "/ab_slim_raw.wasm && ./build/alien --target wasm32-web -O2 --lib-dir lib --file examples/alien_browser/browser_wasm_core.aln --out-obj "
-                      tmp "/ab_core_raw.wasm && ./build/alien-run examples/alien_browser/strip_wasm.aln "
-                      tmp "/ab_raw.wasm " tmp "/ab.wasm && ./build/alien-run examples/alien_browser/strip_wasm.aln "
-                      tmp "/ab_slim_raw.wasm " tmp "/ab_slim.wasm && ./build/alien-run examples/alien_browser/strip_wasm.aln "
-                      tmp "/ab_core_raw.wasm " tmp "/ab_core.wasm && node -e '"
-                      "const fs=require(\"fs\"),a=require(\"assert\"),TE=new TextEncoder(),TD=new TextDecoder();"
-                      "function cw(e,f,s,c,ex=null){const{memory:m,alien_wasm_alloc:al,alien_wasm_free:fr}=e,b=s!==null?TE.encode(s):null,ip=b?al(Math.max(1,b.length)):0;"
-                      "if(b&&b.length)new Uint8Array(m.buffer,ip,b.length).set(b);let cp=c,op=al(cp);try{"
-                      "const run=(p,cap)=>ex!==null?Number(f(ip,BigInt(b.length),...ex.map(BigInt),p,BigInt(cap))):b!==null?Number(f(ip,BigInt(b.length),p,BigInt(cap))):Number(f(p,BigInt(cap)));"
-                      "let r=run(op,cp);if(r<=-2){fr(op,cp);cp=-r-1;op=al(cp);r=run(op,cp);}a(r>=0);"
-                      "return new Uint8Array(m.buffer,op,r).slice();}finally{fr(op,cp);if(b)fr(ip,Math.max(1,b.length));}}"
-                      "(async()=>{const imp={env:{alien_js_log:()=>{},alien_js_time_ns:()=>0n,alien_wasi_now_ns:()=>BigInt(Date.now())*1000000n}};"
-                      "const fm=new WebAssembly.Module(fs.readFileSync(\"" tmp "/ab.wasm\"));a.strictEqual(WebAssembly.Module.imports(fm).length,0);"
-                      "const instance=await WebAssembly.instantiate(fm,imp);const e=instance.exports;"
-                      "const s=\"(aml 1 (head (title \\\"W\\\") (caps none) (theme (style r (bg #0e1116) (fg #e6edf3) (pad 16px) (gap 8px)) (style b (bg #238636) (fg #ffffff) (pad 10px) (radius 6px)))) (state (n i64 0)) (update (on (Inc) (set n (+ n 1)))) (view (page :style r (h1 \\\"Wasm\\\") (p (bind-text (cat \\\"Clicks: \\\" (int->str n)))) (btn :style b :on-tap (Inc) \\\"+1\\\"))))\";"
-                      "const j=JSON.parse(TD.decode(cw(e,e.browser_audit_aml_json,s,1024)));a.strictEqual(j.ok,true);a.strictEqual(j.risk_tier,1);"
-                      "const p=cw(e,e.browser_render_aml_png,s,8192);a(p.length>100&&p[0]===137&&p[1]===80&&p[2]===78&&p[3]===71);"
-                      "const rg=cw(e,e.browser_render_aml_rgba,s,640*360*4+64);a.strictEqual(rg.length,640*360*4);"
-                      "const hp=cw(e,e.browser_render_html_png,\"<html><body><h1>Hi</h1><script>eval(1)</script></body></html>\",16384,[1]);a(hp.length>100&&hp[0]===137);"
-                      "const ub=JSON.parse(TD.decode(cw(e,e.browser_audit_url_json,\"https://[0:0:0:0:0:ffff:127.0.0.1]/\",1024)));a.strictEqual(ub.ok,false);"
-                      "const os=JSON.parse(TD.decode(cw(e,e.browser_os_status_json,null,1024)));a.strictEqual(os.ok,true);a.strictEqual(os.domains,20);a(os.lean4_theorems>=386);a.strictEqual(os.aosn1_backend,3);a.strictEqual(os.aosd1_confined,true);for(const k of [\"browser_web_clear_subresources\",\"browser_web_add_css\",\"browser_web_add_image\",\"browser_web_subresources_json\",\"browser_web_set_input_json\",\"browser_web_find_json\"])a.strictEqual(typeof e[k],\"function\");a.strictEqual(Number(e.browser_web_clear_subresources()),0);const v9u=TE.encode(\"https://v9.example.com/\"),v9h=TE.encode(\"<html><head><link rel=\\\"stylesheet\\\" href=\\\"/s.css\\\"><link rel=\\\"stylesheet\\\" href=\\\"http://insecure.example/x.css\\\"></head><body><h1>FindMeV9</h1><form action=\\\"/go\\\"><input id=\\\"q\\\" name=\\\"q\\\"><button type=\\\"submit\\\">Go</button></form><form method=\\\"post\\\" action=\\\"/login\\\"><input id=\\\"pw\\\" type=\\\"password\\\" name=\\\"pw\\\"><button id=\\\"ps\\\" type=\\\"submit\\\">In</button></form></body></html>\");const v9up=e.alien_wasm_alloc(v9u.length),v9hp=e.alien_wasm_alloc(v9h.length),v9ob=e.alien_wasm_alloc(320*180*4),v9jb=e.alien_wasm_alloc(8192);new Uint8Array(e.memory.buffer,v9up,v9u.length).set(v9u);new Uint8Array(e.memory.buffer,v9hp,v9h.length).set(v9h);a.strictEqual(Number(e.browser_render_web_rgba(v9up,BigInt(v9u.length),v9hp,BigInt(v9h.length),320n,180n,16n,0n,0n,v9ob,BigInt(320*180*4))),320*180*4);const srl=Number(e.browser_web_subresources_json(v9jb,8192n));const srj=JSON.parse(TD.decode(new Uint8Array(e.memory.buffer,v9jb,srl)));a.deepStrictEqual(srj.stylesheets,[\"https://v9.example.com/s.css\"]);const cu=TE.encode(\"https://v9.example.com/s.css\"),cb=TE.encode(\"body{background:#123456}\"),cup=e.alien_wasm_alloc(cu.length),cbp=e.alien_wasm_alloc(cb.length);new Uint8Array(e.memory.buffer,cup,cu.length).set(cu);new Uint8Array(e.memory.buffer,cbp,cb.length).set(cb);a.strictEqual(Number(e.browser_web_add_css(cup,BigInt(cu.length),cbp,BigInt(cb.length))),0);const svu=TE.encode(\"https://v9.example.com/i.svg\"),svb=TE.encode(\"<svg width=\\\"16\\\" height=\\\"16\\\"><rect width=\\\"16\\\" height=\\\"16\\\" fill=\\\"#00ff00\\\"/></svg>\"),svup=e.alien_wasm_alloc(svu.length),svbp=e.alien_wasm_alloc(svb.length);new Uint8Array(e.memory.buffer,svup,svu.length).set(svu);new Uint8Array(e.memory.buffer,svbp,svb.length).set(svb);a.strictEqual(Number(e.browser_web_add_image(svup,BigInt(svu.length),svbp,BigInt(svb.length))),0);a.strictEqual(Number(e.browser_web_scroll_rgba(0n,320n,180n,16n,v9ob,BigInt(320*180*4))),320*180*4);const px0=new Uint8Array(e.memory.buffer,v9ob,4);a(px0[0]===0x12&&px0[1]===0x34&&px0[2]===0x56);const fqb=TE.encode(\"findmev9\"),fqp=e.alien_wasm_alloc(fqb.length);new Uint8Array(e.memory.buffer,fqp,fqb.length).set(fqb);const fjl=Number(e.browser_web_find_json(fqp,BigInt(fqb.length),v9jb,8192n));const fj=JSON.parse(TD.decode(new Uint8Array(e.memory.buffer,v9jb,fjl)));a(fj.ok&&fj.count===1);const ckq=TE.encode(\"q\"),cvq=TE.encode(\"alien\"),ckp=e.alien_wasm_alloc(ckq.length),cvp=e.alien_wasm_alloc(cvq.length);new Uint8Array(e.memory.buffer,ckp,ckq.length).set(ckq);new Uint8Array(e.memory.buffer,cvp,cvq.length).set(cvq);const ijl=Number(e.browser_web_set_input_json(ckp,BigInt(ckq.length),cvp,BigInt(cvq.length),1n,v9jb,8192n));const ij=JSON.parse(TD.decode(new Uint8Array(e.memory.buffer,v9jb,ijl)));a(ij.ok&&ij.url===\"https://v9.example.com/go?q=alien\");const psk=TE.encode(\"ps\"),psp=e.alien_wasm_alloc(psk.length);new Uint8Array(e.memory.buffer,psp,psk.length).set(psk);const pjl=Number(e.browser_web_set_input_json(psp,BigInt(psk.length),cvp,0n,1n,v9jb,8192n));const pj=JSON.parse(TD.decode(new Uint8Array(e.memory.buffer,v9jb,pjl)));a.strictEqual(pj.ok,false);a.strictEqual(Number(e.browser_web_clear_subresources()),0);e.alien_wasm_free(v9up,v9u.length);e.alien_wasm_free(v9hp,v9h.length);e.alien_wasm_free(v9ob,320*180*4);e.alien_wasm_free(v9jb,8192);e.alien_wasm_free(cup,cu.length);e.alien_wasm_free(cbp,cb.length);e.alien_wasm_free(svup,svu.length);e.alien_wasm_free(svbp,svb.length);e.alien_wasm_free(fqp,fqb.length);e.alien_wasm_free(ckp,ckq.length);e.alien_wasm_free(cvp,cvq.length);e.alien_wasm_free(psp,psk.length);"
-                      "for(const k of [\"browser_web_load_pdf_json\",\"browser_web_decode_audio_wav_json\",\"browser_web_decode_audio_wav_pcm\",\"browser_web_hover_info_json\",\"browser_web_select_text_json\"])a.strictEqual(typeof e[k],\"function\");const wjb=e.alien_wasm_alloc(16384);const wv=new Uint8Array(108);const dv=new DataView(wv.buffer);wv.set(TE.encode(\"RIFF\"),0);dv.setUint32(4,100,true);wv.set(TE.encode(\"WAVEfmt \"),8);dv.setUint32(16,16,true);dv.setUint16(20,1,true);dv.setUint16(22,1,true);dv.setUint32(24,22050,true);dv.setUint32(28,44100,true);dv.setUint16(32,2,true);dv.setUint16(34,16,true);wv.set(TE.encode(\"data\"),36);dv.setUint32(40,64,true);for(let i=0;i<32;i++)dv.setInt16(44+i*2,(i&1)?3000:-3000,true);const wvp=e.alien_wasm_alloc(108);new Uint8Array(e.memory.buffer,wvp,108).set(wv);const wjn=Number(e.browser_web_decode_audio_wav_json(wvp,108n,wjb,16384n));const wj=JSON.parse(TD.decode(new Uint8Array(e.memory.buffer,wjb,wjn)));a(wj.ok&&wj.rate===22050&&wj.frames===32);a.strictEqual(Number(e.browser_web_decode_audio_wav_pcm(wvp,108n,wjb,16384n)),64);const hvn=Number(e.browser_web_hover_info_json(10n,10n,wjb,16384n));const hv=JSON.parse(TD.decode(new Uint8Array(e.memory.buffer,wjb,hvn)));a.strictEqual(typeof hv.cursor,\"string\");const sln=Number(e.browser_web_select_text_json(0n,0n,320n,180n,wjb,16384n));const sl=JSON.parse(TD.decode(new Uint8Array(e.memory.buffer,wjb,sln)));a(Array.isArray(sl.rects));const ps=\"BT /F1 12 Tf 72 720 Td (V10 Gate6 PDF) Tj ET\\n\";const po=[\"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\\n\",\"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\\n\",\"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >> endobj\\n\",`4 0 obj << /Length ${ps.length} >> stream\\n${ps}endstream endobj\\n`];let pt=\"%PDF-1.4\\n\";const of=[0];for(const o of po){of.push(pt.length);pt+=o;}const xr=pt.length;pt+=`xref\\n0 5\\n0000000000 65535 f \\n`;for(let i=1;i<of.length;i++)pt+=String(of[i]).padStart(10,\"0\")+\" 00000 n \\n\";pt+=`trailer << /Size 5 /Root 1 0 R >>\\nstartxref\\n${xr}\\n%%EOF\\n`;const pb=TE.encode(pt),pu=TE.encode(\"https://v10.example.com/s.pdf\"),pp=e.alien_wasm_alloc(pb.length),pup=e.alien_wasm_alloc(pu.length);new Uint8Array(e.memory.buffer,pp,pb.length).set(pb);new Uint8Array(e.memory.buffer,pup,pu.length).set(pu);const pjn=Number(e.browser_web_load_pdf_json(pup,BigInt(pu.length),pp,BigInt(pb.length),320n,180n,1n,wjb,16384n));const pj2=JSON.parse(TD.decode(new Uint8Array(e.memory.buffer,wjb,pjn)));a(pj2.ok&&pj2.is_pdf===true);const jgb=fs.readFileSync(\"tests/data/image/jpg_base_420.jpg\"),jgu=TE.encode(\"https://v10.example.com/p.jpg\"),jgup=e.alien_wasm_alloc(jgu.length),jgbp=e.alien_wasm_alloc(jgb.length);new Uint8Array(e.memory.buffer,jgup,jgu.length).set(jgu);new Uint8Array(e.memory.buffer,jgbp,jgb.length).set(jgb);a.strictEqual(Number(e.browser_web_add_image(jgup,BigInt(jgu.length),jgbp,BigInt(jgb.length))),0);e.alien_wasm_free(jgup,jgu.length);e.alien_wasm_free(jgbp,jgb.length);e.alien_wasm_free(wjb,16384);e.alien_wasm_free(wvp,108);e.alien_wasm_free(pp,pb.length);e.alien_wasm_free(pup,pu.length);"
-                      "const a1=JSON.parse(TD.decode(cw(e,e.browser_a11y_tree_json,s,16384)));a.strictEqual(a1.ok,true);a(a1.wcag_aaa&&a1.tree.focus_count===1);"
-                      "const cs=JSON.parse(TD.decode(cw(e,e.browser_audit_csp_json,\"default-src \x27self\x27; script-src \x27unsafe-inline\x27\",4096)));a.strictEqual(cs.ok,true);a.strictEqual(cs.policy.script_blocked,true);"
-                      "const shj=JSON.parse(TD.decode(cw(e,e.browser_shell_demo_json,null,8192)));a.strictEqual(shj.ok,true);a(shj.png_bytes>100&&shj.shell.tab_count===2);"
-                      "const stj=JSON.parse(TD.decode(cw(e,e.browser_storage_roundtrip_json,null,4096)));a.strictEqual(stj.ok,true);a.strictEqual(stj.cross_site_isolated,true);"
-                      "const csi=JSON.parse(TD.decode(cw(e,e.browser_cors_sri_json,\"hello v7\",4096)));a.strictEqual(csi.ok,true);a.strictEqual(csi.sri_verified,true);a.strictEqual(csi.cors_wildcard_creds_blocked,true);a.strictEqual(csi.corp_same_origin_blocked,true);"
-                      "const sb=TE.encode(s),qb=TE.encode(\"wasm\"),sp=e.alien_wasm_alloc(sb.length),qp=e.alien_wasm_alloc(qb.length),op=e.alien_wasm_alloc(4096);"
-                      "new Uint8Array(e.memory.buffer,sp,sb.length).set(sb);new Uint8Array(e.memory.buffer,qp,qb.length).set(qb);"
-                      "const fn=Number(e.browser_find_in_page_json(sp,BigInt(sb.length),qp,BigInt(qb.length),op,4096n));"
-                      "const fr=JSON.parse(TD.decode(new Uint8Array(e.memory.buffer,op,fn)));a.strictEqual(fr.ok,true);a.strictEqual(fr.match_count,1);"
-                      "const an=Number(e.browser_apply_amlp1_json(sp,BigInt(sb.length),qp,BigInt(qb.length),op,4096n));"
-                      "const ar=JSON.parse(TD.decode(new Uint8Array(e.memory.buffer,op,an)));a.strictEqual(ar.ok,true);a.strictEqual(ar.incremental_eq_full,true);"
-                      "e.alien_wasm_free(sp,sb.length);e.alien_wasm_free(qp,qb.length);e.alien_wasm_free(op,4096);"
-                      "let ck=null,cy0=0;for(let cy=60;cy<=200;cy+=10){const r=JSON.parse(TD.decode(cw(e,e.browser_interactive_click_json,s,4096,[0,0,50,cy])));if(r.ok&&r.state_n===1){ck=r;cy0=cy;break;}}"
-                      "a(ck&&ck.dirty_count>=1&&ck.dirty_mask>=1);"
-                      "const ckScr=JSON.parse(TD.decode(cw(e,e.browser_interactive_click_json,s,4096,[1,20,50,100])));a.strictEqual(ckScr.ok,true);"
-                      "const irg=cw(e,e.browser_interactive_render_rgba,s,640*360*4+64,[1,0,1,ck.dirty_mask]);a.strictEqual(irg.length,640*360*4);"
-                      "const irgSc=cw(e,e.browser_interactive_render_rgba,s,640*360*4+64,[1,24,1,ck.dirty_mask]);a.strictEqual(irgSc.length,640*360*4);"
-                      "const irgScr=cw(e,e.browser_interactive_render_rgba,s,640*360*4+64,[1,20,1,0]);a.strictEqual(irgScr.length,640*360*4);"
-                      "let rows=\"\";for(let i=0;i<30;i++)rows+=\"(p \\\"row \"+i+\"\\\") \";"
-                      "const ts=\"(aml 1 (head (title \\\"W\\\") (caps none) (theme (style r (bg #0e1116) (fg #e6edf3) (pad 16px) (gap 8px)) (style b (bg #238636) (fg #ffffff) (pad 10px) (radius 6px)))) (state (n i64 0)) (update (on (Inc) (set n (+ n 1)))) (view (page :style r (h1 \\\"Wasm\\\") (p (bind-text (cat \\\"Clicks: \\\" (int->str n)))) (btn :style b :on-tap (Inc) \\\"+1\\\") \"+rows+\")))\";"
-                      "const srg0=cw(e,e.browser_interactive_render_rgba,ts,640*360*4+64,[0,0,0,0]);a.strictEqual(srg0.length,640*360*4);"
-                      "const srg50=cw(e,e.browser_interactive_render_rgba,ts,640*360*4+64,[0,50,0,0]);a.strictEqual(srg50.length,640*360*4);a(!Buffer.from(srg0).equals(Buffer.from(srg50)));"
-                      "const sck=JSON.parse(TD.decode(cw(e,e.browser_interactive_click_json,ts,4096,[0,50,50,cy0-50])));a.strictEqual(sck.ok,true);a.strictEqual(sck.state_n,1);"
-                      "const srgBig=cw(e,e.browser_interactive_render_rgba,ts,640*360*4+64,[0,4611686018427387903n,0,0]);a.strictEqual(srgBig.length,640*360*4);"
-                      "const sckBig=JSON.parse(TD.decode(cw(e,e.browser_interactive_click_json,ts,4096,[0,4611686018427387903n,50,50])));a.strictEqual(sckBig.ok,true);"
-                      "const srgNeg=cw(e,e.browser_interactive_render_rgba,ts,640*360*4+64,[0,-4611686018427387904n,0,0]);a.strictEqual(srgNeg.length,640*360*4);a(Buffer.from(srg0).equals(Buffer.from(srgNeg)));"
-                      "const fonts=[\"sans.ttf\",\"bold.ttf\",\"mono.ttf\"];for(let fi=0;fi<3;fi++){const fb=fs.readFileSync(\"examples/alien_browser/web/fonts/\"+fonts[fi]);const fp=e.alien_wasm_alloc(fb.length);new Uint8Array(e.memory.buffer,fp,fb.length).set(fb);a.strictEqual(Number(e.browser_load_font(BigInt(fi),fp,BigInt(fb.length))),0);e.alien_wasm_free(fp,fb.length);}"
-                      "const wurl=TE.encode(\"https://example.com/\"),whtm=TE.encode(\"<!doctype html><html><head><title>V8 Wasm</title></head><body><h1>Hello V8</h1><p><a href=\\\"https://www.iana.org/domains/example\\\">More</a></p><button id=\\\"b\\\" onclick=\\\"n=n+1\\\">+</button><script>let n=0;</script></body></html>\");"
-                      "const wup=e.alien_wasm_alloc(wurl.length),whp=e.alien_wasm_alloc(whtm.length),wcap=320*180*4,wop=e.alien_wasm_alloc(wcap);"
-                      "new Uint8Array(e.memory.buffer,wup,wurl.length).set(wurl);new Uint8Array(e.memory.buffer,whp,whtm.length).set(whtm);"
-                      "a.strictEqual(Number(e.browser_render_web_rgba(wup,BigInt(wurl.length),whp,BigInt(whtm.length),320n,180n,16n,0n,0n,wop,BigInt(wcap))),wcap);"
-                      "a.strictEqual(Number(e.browser_web_scroll_rgba(16n,320n,180n,16n,wop,BigInt(wcap))),wcap);"
-                      "const hdcap=2520*1417*4,hdop=e.alien_wasm_alloc(hdcap);"
-                      "a.strictEqual(Number(e.browser_render_web_rgba(wup,BigInt(wurl.length),whp,BigInt(whtm.length),1920n,1080n,32n,0n,0n,hdop,BigInt(hdcap))),hdcap);"
-                      "a.strictEqual(Number(e.browser_web_scroll_rgba(37n,1920n,1080n,32n,hdop,BigInt(hdcap))),hdcap);"
-                      "a.strictEqual(Number(e.browser_web_scroll_rgba(113n,1920n,1080n,32n,hdop,BigInt(hdcap))),hdcap);"
-                      "e.alien_wasm_free(hdop,hdcap);"
-                      "e.alien_wasm_free(wup,wurl.length);e.alien_wasm_free(whp,whtm.length);e.alien_wasm_free(wop,wcap);"
-                      "const wm=JSON.parse(TD.decode(cw(e,e.browser_web_meta_json,null,8192)));a.strictEqual(wm.ok,true);a.strictEqual(wm.title,\"V8 Wasm\");a.strictEqual(wm.fonts_loaded,3);"
-                      "const jop=e.alien_wasm_alloc(4096);"
-                      "const wn1=Number(e.browser_web_hover_json(20n,20n,0n,jop,4096n));const whv=JSON.parse(TD.decode(new Uint8Array(e.memory.buffer,jop,wn1)));a.strictEqual(typeof whv.interactive,\"boolean\");"
-                      "const wn2=Number(e.browser_web_click_json(20n,20n,0n,jop,4096n));const wck=JSON.parse(TD.decode(new Uint8Array(e.memory.buffer,jop,wn2)));a.strictEqual(wck.ok,true);"
-                      "e.alien_wasm_free(jop,4096);"
-                      "const sw=400,sh=300,scap=sw*sh*4,sop=e.alien_wasm_alloc(scap);let peakMem=e.memory.buffer.byteLength,mem3=0;"
-                      "for(let ri=0;ri<15;ri++){const su=TE.encode(\"https://soak.alien.dev/p\"+ri),shm=TE.encode(\"<!doctype html><html><head><title>Soak \"+ri+\"</title></head><body><h1>Reload #\"+ri+\"</h1><p><a href=\\\"/n\\\" >Link</a></p></body></html>\");"
-                      "const sup=e.alien_wasm_alloc(su.length),shp=e.alien_wasm_alloc(shm.length);new Uint8Array(e.memory.buffer,sup,su.length).set(su);new Uint8Array(e.memory.buffer,shp,shm.length).set(shm);"
-                      "a.strictEqual(Number(e.browser_render_web_rgba(sup,BigInt(su.length),shp,BigInt(shm.length),BigInt(sw),BigInt(sh),16n,0n,0n,sop,BigInt(scap))),scap);"
-                      "e.alien_wasm_free(sup,su.length);e.alien_wasm_free(shp,shm.length);if(ri===2)mem3=e.memory.buffer.byteLength;if(e.memory.buffer.byteLength>peakMem)peakMem=e.memory.buffer.byteLength;}"
-                      "for(let si=0;si<20;si++){a.strictEqual(Number(e.browser_web_scroll_rgba(BigInt(si*16),BigInt(sw),BigInt(sh),16n,sop,BigInt(scap))),scap);if(e.memory.buffer.byteLength>peakMem)peakMem=e.memory.buffer.byteLength;}"
-                      "const memEnd=e.memory.buffer.byteLength;a(memEnd<=mem3+4*1048576,\"wasm soak leak: \"+mem3+\"->\"+memEnd);a(peakMem<96*1048576,\"wasm soak peak>96MB: \"+peakMem);e.alien_wasm_free(sop,scap);console.log(\"[SOAK] wasm32 15-reload + 20-scroll @ 400x300 OK, peak_linear_mem_mb=\"+(peakMem/1048576).toFixed(2));"
-                      "const slimBytes=fs.readFileSync(\"" tmp "/ab_slim.wasm\");a(slimBytes.length<1258291);"
-                      "const sm=new WebAssembly.Module(slimBytes);a.strictEqual(WebAssembly.Module.imports(sm).length,0);"
-                      "const si=await WebAssembly.instantiate(sm,imp);const se=si.exports;"
-                      "const sj=JSON.parse(TD.decode(cw(se,se.slim_audit_aml_json,s,2048)));a.strictEqual(sj.ok,true);a.strictEqual(sj.profile,\"slim-aml-v6\");"
-                      "const coreBytes=fs.readFileSync(\"" tmp "/ab_core.wasm\");a(coreBytes.length<614400);"
-                      "const cm=new WebAssembly.Module(coreBytes);a.strictEqual(WebAssembly.Module.imports(cm).length,0);"
-                      "const ci=await WebAssembly.instantiate(cm,{});const ce=ci.exports;"
-                      "const cj=JSON.parse(TD.decode(cw(ce,ce.core_verify_cors_sri_json,\"v7\",2048)));a.strictEqual(cj.ok,true);a.strictEqual(cj.sri_verified,true);})();'"
+                    (run-bin-zero (cat tmp "/tfuzz") "--gc-size 67108864 --call main") " && "
+                    "printf '%s\\n' \"$out\" | grep -qF '6500000/6500000 hostile + differential trials clean'")))
+         (r5 (if (has-bin? "node")
+               (run-cmd "6. Live wasm32-web AlienBrowser 5 stripped profiles (39-export Full + split V11 Web <=4.2 MiB + lazy Media <=1.2 MiB + Slim + <600 KiB Core, 0 imports) in Node.js"
+                 (cat (gate6-wasm-full-cmd tmp) " && " (gate6-wasm-split-cmd tmp)
                       " && node tests/browser/test_browser_demo_race.mjs"))
-               (progn (print "[SKIP] 6. Live wasm32-web E2E (node not on PATH)\n") 0)))
-         (f6 (run-cmd "7. Live --acr loopback AlienWeb Dual-Serve + DNS-rebind IP-pinned net_live E2E"
+               (progn (print "[SKIP] 6. Live wasm32-web E2E (node not on PATH)\n") (cons 0 1))))
+         (r6 (run-cmd "7. Live --acr loopback AlienWeb Dual-Serve + DNS-rebind IP-pinned net_live E2E"
                (cat "./build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/dual_serve_demo.aln --bin "
-                    tmp "/ab_dual && " tmp "/ab_dual --call main")))
-         (f7 (run-cmd "8. Live --acr AlienMVC + AlienWeb Dual-Serve + Partitioned Cache + 1P Cookies + SSE E2E"
+                    tmp "/ab_dual && " (run-bin-zero (cat tmp "/ab_dual") "--call main"))))
+         (r7 (run-cmd "8. Live --acr AlienMVC + AlienWeb Dual-Serve + Partitioned Cache + 1P Cookies + SSE E2E"
                (cat "./build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/mvc_browser_demo.aln --bin "
-                    tmp "/ab_mvc && " tmp "/ab_mvc --call main")))
-         (f8 (run-cmd "9. Live --acr loopback HTTP/2 (acr_h2) + Site-Partitioned Pool (acr_http_pool) E2E"
+                    tmp "/ab_mvc && " (run-bin-zero (cat tmp "/ab_mvc") "--call main"))))
+         (r8 (run-cmd "9. Live --acr loopback HTTP/2 (acr_h2) + Site-Partitioned Pool (acr_http_pool) E2E"
                (cat "./build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/h2_pool_demo.aln --bin "
-                    tmp "/ab_h2 && " tmp "/ab_h2 --call main")))
-         (f9 (run-cmd "10. 52-Page Real-World Offline Web & AML Corpus (V1..V10: real-web, HN 40-item + nested comments, Wikipedia 32-CSS + footnotes, GitHub, MDN, Substack, E-Commerce Grid, SVG Dashboard, 375px Mobile, JS filterable table, dark dev docs, RTL/CJK, AMLP1, CSP3, VFS, shell)"
+                    tmp "/ab_h2 && " (run-bin-zero (cat tmp "/ab_h2") "--call main"))))
+         (r9 (run-cmd "10. 58-Page Real-World Offline Web & AML Corpus (V1..V11: real-web, CSS Grid/Table/var/calc/fixed, controls, Reader Mode, classList/dataset/SVG/JPEG, HN, Wikipedia, GitHub, MDN, Substack, RTL/CJK, AMLP1, CSP3, VFS, shell)"
                (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_corpus.aln --bin "
-                    tmp "/tcorp && " tmp "/tcorp --call main")))
-         (f10 (run-cmd "11. Responsive Browser SVGs --check + AlienOS Tier-1 app-browser + AlienTouch Bridge E2E"
+                    tmp "/tcorp && " (run-bin-zero (cat tmp "/tcorp") "--call main") " && "
+                    "printf '%s\\n' \"$out\" | grep -qF '58/58 real-world corpus pages PASSED'")))
+         (r10 (run-cmd "11. Responsive Browser SVGs --check + AlienOS Tier-1 app-browser + AlienTouch Bridge E2E"
                 (cat "./build/alien-run --lib-dir lib bench/browser/gen_browser_svgs.aln --check && "
                      "./build/alien --lib-dir lib -O2 --file examples/alien_browser/os_shell_browser_demo.aln --bin "
-                     tmp "/ab_os && " tmp "/ab_os --call main && "
+                     tmp "/ab_os && " (run-bin-zero (cat tmp "/ab_os") "--call main") " && "
                      "./build/alien --lib-dir lib -O2 --file examples/alien_browser/touch_browser_demo.aln --bin "
-                     tmp "/ab_touch && " tmp "/ab_touch --call main")))
-         (f11 (run-cmd "12. Live --acr loopback HTTP/3 (QUIC) + WebSocket + CSP3 + Download Quarantine E2E"
+                     tmp "/ab_touch && " (run-bin-zero (cat tmp "/ab_touch") "--call main"))))
+         (r11 (run-cmd "12. Live --acr loopback HTTP/3 (QUIC) + WebSocket + CSP3 + Download Quarantine E2E"
                 (cat "./build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/h3_ws_demo.aln --bin "
-                     tmp "/ab_h3ws && " tmp "/ab_h3ws --call main")))
-         (f12 (run-cmd "13. Live --acr loopback AlienWeb AMLP1 Streaming Live-Patch + Non-Escalation E2E"
+                     tmp "/ab_h3ws && " (run-bin-zero (cat tmp "/ab_h3ws") "--call main"))))
+         (r12 (run-cmd "13. Live --acr loopback AlienWeb AMLP1 Streaming Live-Patch + Non-Escalation E2E"
                 (cat "./build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/amlp1_live_demo.aln --bin "
-                     tmp "/ab_amlp1 && " tmp "/ab_amlp1 --call main")))
-         (f13 (run-cmd "14. Live Multi-Tab BrowserShell + AlienOS DRAIN_SLOT + VFS Partitioned Storage E2E"
+                     tmp "/ab_amlp1 && " (run-bin-zero (cat tmp "/ab_amlp1") "--call main"))))
+         (r13 (run-cmd "14. Live Multi-Tab BrowserShell + AlienOS DRAIN_SLOT + VFS Partitioned Storage E2E"
                 (cat "./build/alien --lib-dir lib -O2 --file examples/alien_browser/multi_tab_shell_demo.aln --bin "
-                     tmp "/ab_shell && " tmp "/ab_shell --call main")))
-         (f14 (run-cmd "15. Live --acr loopback ACR Wave 13E Pinned TLS 1.3 Pool + Zip-Bomb + W3C SRI + CORS/CORP + ETag/304 E2E"
+                     tmp "/ab_shell && " (run-bin-zero (cat tmp "/ab_shell") "--call main"))))
+         (r14 (run-cmd "15. Live --acr loopback ACR Wave 13E Pinned TLS 1.3 Pool + Zip-Bomb + W3C SRI + CORS/CORP + ETag/304 E2E"
                 (cat "./build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/https_cors_sri_demo.aln --bin "
-                     tmp "/ab_g15 && " tmp "/ab_g15 --call main")))
-         (f15 (run-cmd "16. Live --acr loopback HTTP/3 (QUIC) + V8 Real-Web Engine + SIL OFL 1.1 TTF HiDPI + DevTools + Wasm Byte-Slice Sandbox E2E"
+                     tmp "/ab_g15 && " (run-bin-zero (cat tmp "/ab_g15") "--call main"))))
+         (r15 (run-cmd "16. Live --acr loopback HTTP/3 (QUIC) + V8 Real-Web Engine + SIL OFL 1.1 TTF HiDPI + DevTools + Wasm Byte-Slice Sandbox E2E"
                 (cat "./build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/v8_e2e_demo.aln --bin "
-                     tmp "/ab_g16 && " tmp "/ab_g16 --call main"))))
-    (+ f0 (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 f15)))))))))))))))))
+                     tmp "/ab_g16 && " (run-bin-zero (cat tmp "/ab_g16") "--call main")))))
+    (add-res r0 (add-res r1 (add-res r2 (add-res r3 (add-res r4 (add-res r5 (add-res r6 (add-res r7
+      (add-res r8 (add-res r9 (add-res r10 (add-res r11 (add-res r12 (add-res r13 (add-res r14 r15)))))))))))))))))
 
 ;; Entry point: run every gate in an isolated temp dir (removed afterwards) and fail on any gate failure.
 (def main () -> i64 (!io !fs !exec !try)
   (let* ((require-lean (not (null (member "--require-lean" (cdr (sys-argv))))))
-         (fails (sh/with-temp-dir "alien-browser-test" (lambda ((tmp str)) -> i64 (run-gates tmp require-lean)))))
-    (if (= fails 0)
-      (progn (print "[OK] ALL 16 ALIENBROWSER V10 GATES PASSED (0 failures)\n") 0)
-      (error (cat "FAIL: ALIENBROWSER GATES: " (str fails) " failure(s)")))))
+         (res (sh/with-temp-dir "alien-browser-test" (lambda ((tmp str)) -> (pair i64 i64) (run-gates tmp require-lean))))
+         (fails (car res))
+         (skips (cdr res)))
+    (cond
+      ((and (= fails 0) (= skips 0))
+       (progn (print "[OK] ALL 16 ALIENBROWSER V11 GATES PASSED (0 failures)\n") 0))
+      ((= fails 0)
+       (progn (print (cat "[OK] ALL 16 ALIENBROWSER V11 GATES PASSED-WITH-SKIPS (0 failures, " (str skips) " skipped)\n")) 0))
+      (t (error (cat "FAIL: ALIENBROWSER GATES: " (str fails) " failure(s)"))))))
 
 (main)

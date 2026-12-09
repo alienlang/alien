@@ -12,12 +12,12 @@ Pinned 3-round interleaved benchmark suite (`192-vCPU AMD EPYC Genoa`, Linux x86
 ## 1. 5-Engine Scorecard (3-Round Pinned Medians)
 
 - **Full-Fidelity 720p Paint** (200 cards, rounded corners + glyphs):
-  - **AlienBrowser (`-O2`):** **104 us** (`9,615 FPS`)
+  - **AlienBrowser (`-O2`):** **103 us** (`9,709 FPS`)
   - **C11 (`-O3`):** 222 us
   - **Rust (`-O3`):** 279 us
   - **Bun (JSC):** 1,322 us
   - **Node.js (V8):** 1,623 us
-  - **Speedup:** **2.13x** C11, **2.68x** Rust, **12.7x** Bun, **15.6x** Node
+  - **Speedup:** **2.16x** C11, **2.71x** Rust, **12.8x** Bun, **15.8x** Node
 - **Dirty-Tile Repaint** (1/15 tile, full fidelity):
   - **AlienBrowser (`-O2`):** **8 us** (`125,000 FPS`)
   - **C11 (`-O3`):** 30 us
@@ -40,12 +40,12 @@ Pinned 3-round interleaved benchmark suite (`192-vCPU AMD EPYC Genoa`, Linux x86
   - **Node.js (V8):** 509 us (`vm`)
   - **Speedup:** **15.5x** Bun, **15.6x** C11, **47.3x** Rust, **63.6x** Node
 - **Sandboxed Reactive Update** (`AMLV1` / Legacy JS `JBC`):
-  - **AlienBrowser (`-O2`):** **55 ns** / **68 ns**
+  - **AlienBrowser (`-O2`):** **56 ns** / **70 ns**
   - **C11 (`-O3`):** 42 ns (native)
   - **Rust (`-O3`):** 33 ns (native)
   - **Bun (JSC):** 480 ns
   - **Node.js (V8):** 297 ns
-  - **Speedup:** **AMLV1 5.40x** V8 & **8.73x** JSC; **Legacy JS JBC 4.37x** V8 & **7.06x** JSC
+  - **Speedup:** **AMLV1 5.30x** V8 & **8.57x** JSC; **Legacy JS JBC 4.24x** V8 & **6.86x** JSC
 
 ## 2. AML (`.amlb` v2 / `AMLP1`) vs Legacy HTML5+CSS4+JS Pipeline
 
@@ -60,45 +60,46 @@ Pinned 3-round interleaved benchmark suite (`192-vCPU AMD EPYC Genoa`, Linux x86
   - **Legacy HTML5+CSS4:** 1,149 us
   - **Advantage:** **32.8x** faster than Legacy HTML5+CSS4
 - **2D Grid Layout:**
-  - **`.amlb` v2 / `AMLP1`:** **33 us**
-  - **`.aml` (Text):** 33 us
-  - **Legacy HTML5+CSS4:** 23 us
+  - **`.amlb` v2 / `AMLP1`:** **30 us**
+  - **`.aml` (Text):** 30 us
+  - **Legacy HTML5+CSS4:** 19 us
   - **Advantage:** Sub-35 us full 200-card 2D CSS Grid layout
 - **720p Full-Fidelity Paint:**
-  - **`.amlb` v2 / `AMLP1`:** **104 us**
-  - **`.aml` (Text):** 104 us
-  - **Legacy HTML5+CSS4:** 82 us
+  - **`.amlb` v2 / `AMLP1`:** **103 us**
+  - **`.aml` (Text):** 103 us
+  - **Legacy HTML5+CSS4:** 79 us
   - **Advantage:** Native `u8-vec-copy-str-2d` + `u8-vec-blit-2d` 10-row run-cache + zero-overdraw band compositor
 - **Cold 720p First Frame (E2E):**
-  - **`.amlb` v2 / `AMLP1`:** **206 us**
+  - **`.amlb` v2 / `AMLP1`:** **202 us**
   - **`.aml` (Text):** 540 us
-  - **Legacy HTML5+CSS4:** 1,278 us
-  - **Advantage:** **6.20x** faster cold load than Legacy HTML5+CSS4
+  - **Legacy HTML5+CSS4:** 1,342 us
+  - **Advantage:** **6.64x** faster cold load than Legacy HTML5+CSS4
 - **Live `AMLP1` Diff (`30 B` CRC-32):**
   - **`.amlb` v2 / `AMLP1`:** **1 us** layout / **9 us** E2E
   - **`.aml` (Text):** -
   - **Legacy HTML5+CSS4:** -
   - **Advantage:** **111,111** live incremental updates/sec
 - **Reactive Handler (`AMLV1` / `JBC`):**
-  - **`.amlb` v2 / `AMLP1`:** **55 ns** (`AMLV1`)
+  - **`.amlb` v2 / `AMLP1`:** **56 ns** (`AMLV1`)
   - **`.aml` (Text):** -
-  - **Legacy HTML5+CSS4:** **68 ns** (`JBC`) / `101,000 ns` (`AST`)
-  - **Advantage:** **AMLV1 5.40x** V8 & **8.73x** JSC; **JBC 1,485x** vs AST
+  - **Legacy HTML5+CSS4:** **70 ns** (`JBC`) / `101,000 ns` (`AST`)
+  - **Advantage:** **AMLV1 5.30x** V8 & **8.57x** JSC; **JBC 1,443x** vs AST
 
 ## 3. Live Loopback QUIC HTTP/3 Transport-to-Pixel & Wasm32 Profiles
 
 - **Live Loopback HTTP/3 QUIC (`acr_h3` + `net-live-fetch-h3`, pinned 32-byte Ed25519 key):**
   - Fresh QUIC/TLS 1.3 handshake + `5,760 B` `.amlb` v2 fetch: **`3,083 us`** (`3.08 ms`); `30 B` `AMLP1` fetch: **`2,974 us`** (`2.97 ms`).
-  - End-to-end **cold HTTP/3-to-720p-first-pixel**: **`3.29 ms`** (`3.08 ms` H3 + `207 us` decode/layout/paint).
-- **Zero-Import Stripped `wasm32-web` Profiles (`strip_wasm.aln`):**
-  - **Full Interactive Real Browser (35 exports, stateful HiDPI TrueType + V9 media/CSS/forms/find):** `5,056,523 B` (`4.82 MiB`) raw | `1,999,300 B` (`1.91 MiB`) gzip + `51 KiB` gz SIL OFL 1.1 subsetted TTFs (`sans`, `bold`, `mono`); `8.5 ms` cold 3-TTF boot (`10.75 MB` RAM); `1600x1000` 2x Retina scroll **`0.8-3.0 ms`**; **0.00 MB** drift (`48.69 MB` peak with `rt_wasm_sys_munmap` coalescing) across 100 navigations + 500 scrolls + 100 resizes.
-  - **Slim AML+Paint (3 exports):** `1,086,293 B` (`1.04 MiB`) raw | `428,534 B` (`418 KiB`) gzip.
-  - **Ultra-Slim Binary AML & Security Core (4 exports):** **`546,389 B` (`534 KiB`)** raw | **`225,433 B` (`220 KiB`)** gzip.
+  - End-to-end **cold HTTP/3-to-720p-first-pixel**: **`3.29 ms`** (`3.08 ms` H3 + `202 us` decode/layout/paint).
+- **Zero-Import Stripped `wasm32-web` Profiles (`--wasm-strip` / `strip_wasm.aln`, `python3 zlib` level 9 gzip):**
+  - **Lean Split Live Web (`browser_wasm_web.aln` + lazy `browser_wasm_media.aln`, 0 imports each):** `4,181,641 B` (`3.98 MiB`) raw | `1,633,986 B` (`1.56 MiB`) gzip primary (`-22.7%` gz vs Full) + `1,059,950 B` (`1.01 MiB`) raw | `423,235 B` (`413 KiB`) gzip lazy on-demand PDF/WAV/FLAC/Zstd.
+  - **Unified Full Interactive Real Browser (39 exports, stateful HiDPI TrueType + V9-V11 media/CSS/forms/find/Reader/ADML v1 WAL):** `5,378,729 B` (`5.13 MiB`) raw | `2,114,228 B` (`2.02 MiB`) gzip + `51 KiB` gz SIL OFL 1.1 subsetted TTFs (`sans`, `bold`, `mono`); `8.5 ms` cold 3-TTF boot (`10.75 MB` RAM); `1600x1000` 2x Retina scroll **`0.8-3.0 ms`**; **0.00 MB** drift (`48.69 MB` peak with `rt_wasm_sys_munmap` coalescing) across 100 navigations + 500 scrolls + 100 resizes.
+  - **Slim AML+Paint (3 exports):** `1,092,552 B` (`1.04 MiB`) raw | `431,539 B` (`421 KiB`) gzip.
+  - **Ultra-Slim Binary AML & Security Core (4 exports):** **`547,655 B` (`535 KiB`)** raw | **`226,304 B` (`221 KiB`)** gzip.
 
 ## 4. Verification & Reproducing
 
-- **Formal proofs:** **386 public Lean 4.36.0 `0 sorry` theorems** (`40` extracted from `lib/browser/verify_sec.aln` + `346` in `lib/browser/verify_sec_theorems.lean`).
-- **Testing:** **605/605** security assertions, **52/52** real-world corpus pages, **6,000,000** fuzz trials, **16/16** unified gates (`./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln`).
+- **Formal proofs:** **408 public Lean 4.36.0 `0 sorry` theorems** (`44` extracted from `lib/browser/verify_sec.aln` + `364` in `lib/browser/verify_sec_theorems.lean`).
+- **Testing:** **655/655** security assertions, **58/58** real-world corpus pages, **6,500,000** fuzz trials, **16/16** unified gates (`./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln`).
 
 ```sh
 build/alien --lib-dir lib -O2 --file bench/browser/run_browser_bench.aln --bin /tmp/ab_bench

@@ -639,27 +639,31 @@
               (nb (fxshr (fx+ (fx+ (fx* bb aa) (fx* (at buf (fx+ off 2)) inv)) 128) 8)))
          (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set buf off nr) (fx+ off 1) ng) (fx+ off 2) nb) (fx+ off 3) 255)))))
 
-  ;; Fast shift-blended alpha scanline loop for paint-alpha-rect!.
-  (def- alpha-row-loop! ((buf !u8-vec) (off i64) (rem i64) (rr i64) (gg i64) (bb i64)
-                         (eff i64) (inv i64)) -> !u8-vec
+  ;; Fast shift-blended alpha scanline loop with pre-multiplied src*eff+128 channels (saves 3 muls + 3 adds/pixel).
+  (def- alpha-row-pre! ((buf !u8-vec) (off i64) (rem i64) (srr i64) (sgg i64) (sbb i64) (inv i64)) -> !u8-vec
     (if (fx<= rem 0)
       buf
-      (let* ((nr (fxshr (fx+ (fx+ (fx* rr eff) (fx* (at buf off) inv)) 128) 8))
-             (ng (fxshr (fx+ (fx+ (fx* gg eff) (fx* (at buf (fx+ off 1)) inv)) 128) 8))
-             (nb (fxshr (fx+ (fx+ (fx* bb eff) (fx* (at buf (fx+ off 2)) inv)) 128) 8))
+      (let* ((nr (fxshr (fx+ srr (fx* (at buf off) inv)) 8))
+             (ng (fxshr (fx+ sgg (fx* (at buf (fx+ off 1)) inv)) 8))
+             (nb (fxshr (fx+ sbb (fx* (at buf (fx+ off 2)) inv)) 8))
              ((b1 !u8-vec) (u8-vec-set buf off nr))
              ((b2 !u8-vec) (u8-vec-set b1 (fx+ off 1) ng))
              ((b3 !u8-vec) (u8-vec-set b2 (fx+ off 2) nb))
              ((b4 !u8-vec) (u8-vec-set b3 (fx+ off 3) 255)))
-        (alpha-row-loop! b4 (fx+ off 4) (fx- rem 1) rr gg bb eff inv))))
+        (alpha-row-pre! b4 (fx+ off 4) (fx- rem 1) srr sgg sbb inv))))
 
-  ;; Scanline driver for translucent alpha-blended rectangles.
+  ;; Fast shift-blended alpha scanline wrapper for single-row callers (gradients).
+  (def- alpha-row-loop! ((buf !u8-vec) (off i64) (rem i64) (rr i64) (gg i64) (bb i64)
+                         (eff i64) (inv i64)) -> !u8-vec
+    (alpha-row-pre! buf off rem (fx+ (fx* rr eff) 128) (fx+ (fx* gg eff) 128) (fx+ (fx* bb eff) 128) inv))
+
+  ;; Scanline driver for translucent alpha-blended rectangles (hoists src*eff+128 once per rect).
   (def- alpha-rows-loop! ((buf !u8-vec) (w i64) (y i64) (y1 i64) (x0 i64) (rw i64)
-                          (rr i64) (gg i64) (bb i64) (eff i64) (inv i64)) -> !u8-vec
+                          (srr i64) (sgg i64) (sbb i64) (inv i64)) -> !u8-vec
     (if (fx>= y y1)
       buf
-      (let (((b1 !u8-vec) (alpha-row-loop! buf (fxshl (fx+ (fx* y w) x0) 2) rw rr gg bb eff inv)))
-        (alpha-rows-loop! b1 w (fx+ y 1) y1 x0 rw rr gg bb eff inv))))
+      (let (((b1 !u8-vec) (alpha-row-pre! buf (fxshl (fx+ (fx* y w) x0) 2) rw srr sgg sbb inv)))
+        (alpha-rows-loop! b1 w (fx+ y 1) y1 x0 rw srr sgg sbb inv))))
 
   ;; Fast alpha-blended solid rectangle with explicit opacity (0..255) combined with rgba alpha.
   (def paint-alpha-rect! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect)
@@ -683,8 +687,10 @@
            (fill-rect-rows-copy! buf w ay0 ay1 ax0 sp)))
         (t
          (alpha-rows-loop! buf w ay0 ay1 ax0 (fx- ax1 ax0)
-           (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255) (fxand (fxshr rgba 8) 255)
-           eff (fx- 255 eff))))))
+           (fx+ (fx* (fxand (fxshr rgba 24) 255) eff) 128)
+           (fx+ (fx* (fxand (fxshr rgba 16) 255) eff) 128)
+           (fx+ (fx* (fxand (fxshr rgba 8) 255) eff) 128)
+           (fx- 255 eff))))))
 
   ;; Linearly interpolate a single 0..255 channel between c0 and c1 at step t of denom.
   (def- lerp-u8 ((c0 i64) (c1 i64) (t0 i64) (den i64)) -> i64

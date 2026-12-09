@@ -663,6 +663,93 @@ RT_FFI_API int32_t alien_ml_ffi_swish_ln_fwd(RtFfiState *st, const RtFfiSwishLnF
  * prepared (with caller-supplied part_dg_h/part_db_h or pre-reserved session scratch). */
 RT_FFI_API int32_t alien_ml_ffi_swish_ln_bwd(RtFfiState *st, const RtFfiSwishLnBwdDesc *desc);
 
+/* -------------------------------------------------------------------------
+ * Hopper sm_90a WGMMA + TMA Fused Jagged Attention & Persistent Grouped GEMM
+ * (with sm_89 Ada/Blackwell & sm_80 Ampere fallbacks; CUDA-Graph Safe)
+ * ------------------------------------------------------------------------- */
+
+/* Jagged attention runtime modes (match RtSm90AttnMode in rt_cuda_sm90a_wgmma.h). */
+#define RT_FFI_WGMMA_ATTN_SOFTMAX_FULL   0u
+#define RT_FFI_WGMMA_ATTN_SOFTMAX_CAUSAL 1u
+#define RT_FFI_WGMMA_ATTN_HSTU_FULL      2u
+#define RT_FFI_WGMMA_ATTN_HSTU_CAUSAL    3u
+
+/* Grouped GEMM fused epilogue activations (match RtSm90Epilogue in rt_cuda_sm90a_wgmma.h). */
+#define RT_FFI_WGMMA_EP_NONE 0u
+#define RT_FFI_WGMMA_EP_RELU 1u
+#define RT_FFI_WGMMA_EP_SILU 2u
+#define RT_FFI_WGMMA_EP_GELU 3u
+
+/* P1 Jagged Attention Forward descriptor (fixed 128-byte ABI, 8-byte aligned, no padding holes).
+ * Supported dtypes: (q,k,v -> out) in {(BF16->BF16), (U8[E4M3]->BF16), (U8[E4M3]->U8[E4M3])}.
+ * Optional lse_h is 0 when omitted; written as F32 [H, total_q] in Softmax modes (0, 1) only.
+ * Writable outputs (out_h, lse_h) must be pairwise disjoint from each other and from all inputs. */
+typedef struct {
+    uint64_t q_h;       /* required: [total_q, H, head_dim], BF16 or U8 (OFP8 E4M3FN) */
+    uint64_t k_h;       /* required: [total_k, H_kv, head_dim], same dtype as q_h */
+    uint64_t v_h;       /* required: [total_k, H_kv, head_dim], same dtype as q_h */
+    uint64_t cu_q_h;    /* required: [B + 1], I32 cumulative query offsets */
+    uint64_t cu_k_h;    /* required: [B + 1], I32 cumulative key/value offsets */
+    uint64_t out_h;     /* required: [total_q, H, head_dim], BF16 or U8 (if q_h is U8) */
+    uint64_t lse_h;     /* optional (0 = none): [H, total_q], F32 natural-log LSE (Softmax modes) */
+    int64_t B;          /* batch size >= 0 */
+    int64_t total_q;    /* total packed query tokens >= 0 */
+    int64_t total_k;    /* total packed key/value tokens >= 0 */
+    int64_t max_q;      /* max query sequence length >= 0 */
+    int64_t H;          /* query heads > 0, divisible by H_kv */
+    int64_t H_kv;       /* key/value heads > 0 (GQA when H > H_kv) */
+    int32_t head_dim;   /* must be 64, 128, 192, or 256 */
+    uint32_t mode;      /* RT_FFI_WGMMA_ATTN_* (0..3) */
+    float eff_scale;    /* finite attention logit scale */
+    float out_scale;    /* finite output scale (e.g. 1.0 or 1/max_q for HSTU) */
+    uint32_t reserved0; /* must be 0 */
+    uint32_t reserved1; /* must be 0 */
+} RtFfiWgmmaJaggedAttnDesc;
+
+/* P1.5 Persistent Grouped GEMM descriptor (fixed 96-byte ABI, 8-byte aligned, no padding holes).
+ * Computes O[m, n] = act(alpha_g * (X[m, :] @ W[g, n, :]^T) + bias[g, n]) * out_inv_scale
+ * for each group g in [0, G) and m in [offsets[g], offsets[g+1]).
+ * Supported dtypes: (x,w -> out) in {(BF16->BF16), (BF16->F32), (U8[E4M3]->BF16),
+ * (U8[E4M3]->F32), (U8[E4M3]->U8[E4M3])}. Optional bias_h is BF16 or F32 [G, N];
+ * optional alpha_h is F32 [G] (overrides ab_scale per group).
+ * Writable output out_h must be disjoint from all inputs. */
+typedef struct {
+    uint64_t x_h;        /* required: [total_M, K], BF16 or U8 (OFP8 E4M3FN) */
+    uint64_t w_h;        /* required: [G, N, K], same dtype as x_h */
+    uint64_t offsets_h;  /* required: [G + 1], I32 dynamic group row boundaries */
+    uint64_t bias_h;     /* optional (0 = none): [G, N], BF16 or F32 */
+    uint64_t alpha_h;    /* optional (0 = none): [G], F32 per-group scale */
+    uint64_t out_h;      /* required: [total_M, N], BF16, F32, or U8 (if x_h is U8) */
+    int64_t G;           /* number of groups >= 0 */
+    int64_t total_M;     /* total packed rows >= 0 */
+    int64_t K;           /* inner dimension >= 0 */
+    int64_t N;           /* output columns >= 0 */
+    float ab_scale;      /* finite uniform scale (used when alpha_h == 0) */
+    float out_inv_scale; /* finite post-activation output scale */
+    uint32_t epilogue;   /* RT_FFI_WGMMA_EP_* (0..3: none, relu, silu, gelu) */
+    uint32_t reserved;   /* must be 0 */
+} RtFfiWgmmaGroupedGemmDesc;
+
+/* Pre-loads Hopper sm_90a WGMMA+TMA (on cc == 9.0 with ALIEN_ML_ENABLE_SM90A_WGMMA=1) and
+ * sm_89/sm_80 fallback PTX modules on CUDA. Must be called before CUDA Graph capture if WGMMA
+ * ops have not yet run eagerly on the session. Validated no-op on CPU sessions; idempotent once
+ * initialized (never unloads/reloads modules while the session lives). */
+RT_FFI_API int32_t alien_ml_ffi_wgmma_prepare(RtFfiState *st);
+
+/* Executes P1 Fused Jagged Attention Forward (D in {64, 128, 192, 256}, BF16/FP8 E4M3,
+ * Softmax/HSTU Full/Causal, GQA, Cross-Attn, optional LSE) on CPU or CUDA. Strictly CUDA-Graph
+ * capture safe once prepared (zero host syncs, zero module loads or device allocations during
+ * capture). */
+RT_FFI_API int32_t alien_ml_ffi_wgmma_jagged_attn_fwd(RtFfiState *st,
+                                                      const RtFfiWgmmaJaggedAttnDesc *desc);
+
+/* Executes P1.5 Persistent Grouped FP8/BF16 GEMM (MoE experts & jagged BMM with dynamic GPU
+ * offsets[0..G], optional per-group alpha, optional BF16/F32 bias, and fused none/relu/silu/gelu
+ * activation) on CPU or CUDA. Strictly CUDA-Graph capture safe once prepared (zero host syncs,
+ * zero module loads or device allocations during capture). */
+RT_FFI_API int32_t alien_ml_ffi_wgmma_grouped_gemm(RtFfiState *st,
+                                                   const RtFfiWgmmaGroupedGemmDesc *desc);
+
 #ifdef __cplusplus
 }
 #endif

@@ -404,7 +404,16 @@
           "non-CT-summarized function rt_b_str")
     (list "neg-objrel-not-pub-meta"
           "(air-module m (func f ((s val ((kind string)))) -> (i64) (block entry ((s val ((kind string)))) (= (v i64) (l.load (type i64) s (i -18))) (= (c b1) (l.ne v (i 0))) (br c (b1) (b2))) (block b1 () (ret (i 1))) (block b2 () (ret (i 0)))))"
-          "secret branch condition")))
+          "secret branch condition")
+    (list "aead-seal-iv-secret-len"
+          "(air-module m (func f ((s val ((kind string)))) -> (val) (block entry ((s val ((kind string)))) (= (b i64) (l.load (type i64) s (i 14))) (= (p ptr) (l.alloc (i 32) (i 0))) (l.store (type i64) p (i 8) b) (= (pt val) (l.tag p (i 2))) (= (r val) (call.rt (sym rt_b_bytes_aes128_gcm_seal_iv) s s s pt)) (ret r))))"
+          "secret string length passed to rt_b_bytes_aes128_gcm_seal_iv")
+    (list "blake2b-secret-len"
+          "(air-module m (func f ((s val ((kind string)))) -> (val) (block entry ((s val ((kind string)))) (= (b i64) (l.load (type i64) s (i 14))) (= (p ptr) (l.alloc (i 32) (i 0))) (l.store (type i64) p (i 8) b) (= (pt val) (l.tag p (i 2))) (= (r val) (call.rt (sym rt_b_bytes_blake2b) pt (i 256) s)) (ret r))))"
+          "secret string length passed to rt_b_bytes_blake2b")
+    (list "sha1-secret-len"
+          "(air-module m (func f ((s val ((kind string)))) -> (val) (block entry ((s val ((kind string)))) (= (b i64) (l.load (type i64) s (i 14))) (= (p ptr) (l.alloc (i 32) (i 0))) (l.store (type i64) p (i 8) b) (= (pt val) (l.tag p (i 2))) (= (r val) (call.rt (sym rt_b_bytes_sha1) pt)) (ret r))))"
+          "secret message length passed to rt_b_bytes_sha1")))
 
 ;; Synthetic post-RA AArch64 MIR dump of one function xfn_t with the given instruction text and jump-table manifest.
 (def- a64-dump-jt ((insts str) (jtbls str)) -> str
@@ -881,6 +890,78 @@
 (def- no-ct-lines ((out str)) -> str
   (let ((k (string-find out "CT-CHECK " 0))) (if (fx< k 0) out (sub out 0 k))))
 
+;; Live audit of the newly landed crypto builtins (AES-GCM-IV seal/open, BLAKE2b / -param, SHA-1, HMAC-SHA1,
+;; AES-ECB, ChaCha20-Poly1305) plus real pure-Alien helpers from lib/argon2.aln and lib/crypto_safe.aln.
+(def- newb-fixture ((repo str)) -> str (!fs-ro)
+  (let ((a2 (read-file (cat repo "/lib/argon2.aln")))
+        (cs (read-file (cat repo "/lib/crypto_safe.aln"))))
+    (cat
+      (extract-defs a2 (list "blake2b-512" "xor-pad128"))
+      (extract-defs cs (list "rev-into" "padded" "rev-blocks" "mulx-ghash" "mulx-loop"))
+      "(def ct-aes128-iv-seal ((k str) (iv str) (aad str) (pt str)) -> str (bytes-aes128-gcm-seal-iv k iv aad pt))\n"
+      "(def ct-aes128-iv-open ((k str) (iv str) (aad str) (ct str)) -> i64\n"
+      "  (let ((pt (bytes-aes128-gcm-open-iv k iv aad ct))) (if (null pt) -1 (byte pt 0))))\n"
+      "(def ct-aes256-iv-seal ((k str) (iv str) (aad str) (pt str)) -> str (bytes-aes256-gcm-seal-iv k iv aad pt))\n"
+      "(def ct-aes256-iv-open ((k str) (iv str) (aad str) (ct str)) -> i64\n"
+      "  (let ((pt (bytes-aes256-gcm-open-iv k iv aad ct))) (if (null pt) -1 (byte pt 0))))\n"
+      "(def ct-aes128-ecb ((k str) (blk str)) -> str (bytes-aes128-ecb-block k blk))\n"
+      "(def ct-chacha-seal ((k str) (n str) (aad str) (pt str)) -> str (bytes-chacha20-poly1305-seal k n aad pt))\n"
+      "(def ct-chacha-open ((k str) (n str) (aad str) (ct str)) -> i64\n"
+      "  (let ((pt (bytes-chacha20-poly1305-open k n aad ct))) (if (null pt) -1 (byte pt 0))))\n"
+      "(def ct-blake2b ((d str) (k str)) -> str (bytes-blake2b d 32 k))\n"
+      "(def ct-blake2b-p ((d str) (k str) (sa str) (pe str)) -> str (bytes-blake2b-param d 32 k sa pe))\n"
+      "(def ct-sha1 ((d str)) -> str (bytes-sha1 d))\n"
+      "(def ct-hmac-sha1 ((k str) (m str)) -> str (bytes-hmac-sha1 k m))\n"
+      "(def ct-b2b-512 ((m str)) -> str (blake2b-512 m))\n"
+      "(def ct-mulx ((r str)) -> str (mulx-ghash r))\n"
+      "(def ct-rev-blks ((s str)) -> str (rev-blocks s))\n"
+      "(def neg-aes128-iv-seal-br ((k str) (iv str) (aad str) (pt str)) -> i64\n"
+      "  (if (fx= (at (bytes-aes128-gcm-seal-iv k iv aad pt) 0) 0) 1 2))\n"
+      "(def neg-aes256-iv-open-br ((k str) (iv str) (aad str) (ct str)) -> i64\n"
+      "  (let ((pt (bytes-aes256-gcm-open-iv k iv aad ct))) (if (null pt) 0 (if (fx= (byte pt 0) 0) 1 2))))\n"
+      "(def neg-blake2b-br ((d str) (k str)) -> i64 (if (fx= (at (bytes-blake2b d 32 k) 0) 0) 1 2))\n"
+      "(def neg-blake2b-olen ((d str) (n i64) (k str)) -> str (bytes-blake2b d n k))\n"
+      "(def neg-blake2b-p-br ((d str) (k str) (sa str) (pe str)) -> i64\n"
+      "  (if (fx= (at (bytes-blake2b-param d 32 k sa pe) 0) 0) 1 2))\n"
+      "(def neg-blake2b-p-olen ((d str) (n i64) (k str) (sa str) (pe str)) -> str (bytes-blake2b-param d n k sa pe))\n"
+      "(def neg-sha1-br ((d str)) -> i64 (if (fx= (at (bytes-sha1 d) 0) 0) 1 2))\n"
+      "(def neg-hmac-sha1-br ((k str) (m str)) -> i64 (if (fx= (at (bytes-hmac-sha1 k m) 0) 0) 1 2))\n"
+      "(def neg-mulx-br ((r str)) -> i64 (if (fx= (at (mulx-ghash r) 0) 0) 1 2))\n"
+      "(def xa-cli-main () !io\n"
+      "  (let ((k16 \"0123456789abcdef\") (k32 \"0123456789abcdef0123456789abcdef\") (iv \"0123456789ab\"))\n"
+      "    (progn (print (len (ct-aes128-iv-seal k16 iv \"\" k16))) (print (ct-aes128-iv-open k16 iv \"\" k32))\n"
+      "           (print (len (ct-aes256-iv-seal k32 iv \"\" k16))) (print (ct-aes256-iv-open k32 iv \"\" k32))\n"
+      "           (print (len (ct-aes128-ecb k16 k16))) (print (len (ct-chacha-seal k32 iv \"\" k16)))\n"
+      "           (print (ct-chacha-open k32 iv \"\" k32)) (print (len (ct-blake2b k16 k16)))\n"
+      "           (print (len (ct-blake2b-p k16 k16 k16 k16))) (print (len (ct-sha1 k16)))\n"
+      "           (print (len (ct-hmac-sha1 k16 k16))) (print (len (ct-b2b-512 k16)))\n"
+      "           (print (len (ct-mulx k16))) (print (len (ct-rev-blks k16)))\n"
+      "           (print (neg-aes128-iv-seal-br k16 iv \"\" k16)) (print (neg-aes256-iv-open-br k32 iv \"\" k32))\n"
+      "           (print (neg-blake2b-br k16 k16)) (print (len (neg-blake2b-olen k16 32 k16)))\n"
+      "           (print (neg-blake2b-p-br k16 k16 k16 k16)) (print (len (neg-blake2b-p-olen k16 32 k16 k16 k16)))\n"
+      "           (print (neg-sha1-br k16)) (print (neg-hmac-sha1-br k16 k16)) (print (neg-mulx-br k16)) 0)))\n")))
+
+;; Positive CT specs for the newly landed builtins and pure-Alien library helpers (PASS on both targets).
+(def- newb-pass-specs () -> (list str)
+  (list "ct-aes128-iv-seal:0s,1s,3s" "ct-aes128-iv-open:0s,1s,3s"
+        "ct-aes256-iv-seal:0s,1s,3s" "ct-aes256-iv-open:0s,1s,3s"
+        "ct-aes128-ecb:0s,1s" "ct-chacha-seal:0s,1s,3s" "ct-chacha-open:0s,1s,3s"
+        "ct-blake2b:0s,1s" "ct-blake2b-p:0s,1s,2s,3s"
+        "ct-sha1:0s" "ct-hmac-sha1:0s,1s"
+        "ct-b2b-512:0s" "ct-mulx:0s" "ct-rev-blks:0s"))
+
+;; Negative controls for the newly landed builtins and pure-Alien helpers (MUST FAIL on both targets).
+(def- newb-findings () -> (list (list str))
+  (list (list "neg-aes128-iv-seal-br:0s,1s,3s" "secret branch")
+        (list "neg-aes256-iv-open-br:0s,1s,3s" "secret branch")
+        (list "neg-blake2b-br:0s,1s" "secret branch")
+        (list "neg-blake2b-olen:1x" "secret output length passed to rt_b_bytes_blake2b")
+        (list "neg-blake2b-p-br:2s" "secret branch")
+        (list "neg-blake2b-p-olen:1x" "secret output length passed to rt_b_bytes_blake2b_param")
+        (list "neg-sha1-br:0s" "secret branch")
+        (list "neg-hmac-sha1-br:0s" "secret branch")
+        (list "neg-mulx-br:0s" "secret branch")))
+
 ;; All live crypto audits on one target: (pair fails count).
 (def- check-audits ((ivf str) (comp str) (dir str) (repo str) (a64-p bool)) -> (pair (list str) i64) (!fs-ro !fs !exec)
   (sum-groups
@@ -888,7 +969,8 @@
           (check-audit ivf comp (cat dir "/ct_x509.aln") (x509-fixture repo) (x509-pass-specs) nil a64-p)
           (check-audit ivf comp (cat dir "/ct_cov.aln") (cov-fixture repo) (cov-pass-specs) nil a64-p)
           (check-audit ivf comp (cat dir "/ct_mut.aln") (mut-fixture repo) nil (mut-findings) a64-p)
-          (check-audit ivf comp (cat dir "/ct_struct.aln") (st-fixture repo) (st-pass-specs) (st-findings) a64-p))
+          (check-audit ivf comp (cat dir "/ct_struct.aln") (st-fixture repo) (st-pass-specs) (st-findings) a64-p)
+          (check-audit ivf comp (cat dir "/ct_newb.aln") (newb-fixture repo) (newb-pass-specs) (newb-findings) a64-p))
     nil 0))
 
 ;; Report block of spec at optimization tag ("O1", "O2" or "dump") in the verifier output: the header line and
