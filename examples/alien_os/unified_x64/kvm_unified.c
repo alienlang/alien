@@ -18,10 +18,12 @@
 #include <elf.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdlib.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -42,11 +44,19 @@ struct hvm_memmap_entry {
 };
 typedef struct {
     int cpus, pin[MAX_CPUS], net_echo, timeout, quiet, blk_delay_ms, mask_smap, mask_umip;
+    int capstone, inject_blk_stall_ms, inject_stale_blk_worker;
     const char *kernel, *disk, *script_path, *script_text, *scanout_ppm, *kvm_dev;
+    const char *floor_file, *capstone_test;
     uint16_t inp_type, inp_code;
     uint32_t inp_val;
     int has_inp_ev;
 } Opts;
+typedef struct {
+    pthread_mutex_t lock;
+    int present, lock_fd, dir_fd;
+    uint32_t cur_svn, status;
+    char path[PATH_MAX];
+} FloorDev;
 typedef struct {
     pthread_mutex_t lock;
     char *script;
@@ -104,7 +114,106 @@ static Blk blk;
 static Net net;
 static Gpu gpu;
 static Inp inp;
+static FloorDev floor_dev;
 static atomic_ullong echoed;
+static atomic_int stall_injected, stale_worker_injected;
+static uint64_t kimg_size;
+static uint8_t kimg_sha256[32];
+
+/* ---- Self-contained SHA-256 & CRC32C (zero external dependencies) ---- */
+static uint32_t rotr32(uint32_t x, unsigned n) { return (x >> n) | (x << (32u - n)); }
+
+static void sha256_block(uint32_t st[8], const uint8_t blk64[64]) {
+    static const uint32_t k[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
+    uint32_t w[64];
+    for (int i = 0; i < 16; ++i)
+        w[i] = ((uint32_t)blk64[4 * i] << 24) | ((uint32_t)blk64[4 * i + 1] << 16) |
+               ((uint32_t)blk64[4 * i + 2] << 8) | (uint32_t)blk64[4 * i + 3];
+    for (int i = 16; i < 64; ++i) {
+        uint32_t s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        uint32_t s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = st[0], b = st[1], c = st[2], d = st[3], e = st[4], f = st[5], g = st[6], h = st[7];
+    for (int i = 0; i < 64; ++i) {
+        uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = h + S1 + ch + k[i] + w[i];
+        uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = S0 + maj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    st[0] += a; st[1] += b; st[2] += c; st[3] += d;
+    st[4] += e; st[5] += f; st[6] += g; st[7] += h;
+}
+
+static void sha256_buf(const uint8_t *data, size_t len, uint8_t out[32]) {
+    uint32_t st[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+                      0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+    size_t pos = 0;
+    while (len - pos >= 64) {
+        sha256_block(st, data + pos);
+        pos += 64;
+    }
+    uint8_t tail[128];
+    memset(tail, 0, sizeof tail);
+    size_t rem = len - pos;
+    if (rem) memcpy(tail, data + pos, rem);
+    tail[rem] = 0x80u;
+    size_t total = rem < 56 ? 64 : 128;
+    uint64_t bits = (uint64_t)len * 8ull;
+    for (int i = 0; i < 8; ++i) tail[total - 8 + (size_t)i] = (uint8_t)(bits >> (56 - 8 * i));
+    sha256_block(st, tail);
+    if (total == 128) sha256_block(st, tail + 64);
+    for (int i = 0; i < 8; ++i) {
+        out[4 * i] = (uint8_t)(st[i] >> 24);
+        out[4 * i + 1] = (uint8_t)(st[i] >> 16);
+        out[4 * i + 2] = (uint8_t)(st[i] >> 8);
+        out[4 * i + 3] = (uint8_t)st[i];
+    }
+}
+
+static uint32_t crc32c_buf(const uint8_t *data, size_t len) {
+    uint32_t crc = 0xffffffffu;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; ++b) crc = (crc >> 1) ^ (0x82f63b78u & (0u - (crc & 1u)));
+    }
+    return ~crc;
+}
+
+static uint64_t capstone_test_id(const char *name) {
+    if (!name || !name[0]) return 0;
+    if (!strcmp(name, "pos") || !strcmp(name, "wave1-pos")) return 1;
+    if (!strcmp(name, "neg1")) return 101;
+    if (!strcmp(name, "neg2")) return 102;
+    if (!strcmp(name, "neg3")) return 103;
+    if (!strcmp(name, "neg3b_lock")) return 132;
+    if (!strcmp(name, "neg3c")) return 133;
+    if (!strcmp(name, "neg4")) return 104;
+    if (!strcmp(name, "neg5")) return 105;
+    if (!strcmp(name, "neg6")) return 106;
+    if (!strcmp(name, "neg7")) return 107;
+    if (!strcmp(name, "neg7d")) return 174;
+    if (!strcmp(name, "neg7d_ipc")) return 175;
+    if (!strcmp(name, "neg7d_mc")) return 176;
+    if (!strcmp(name, "neg8")) return 108;
+    if (!strcmp(name, "neg8_blk")) return 181;
+    if (!strcmp(name, "neg8_stale")) return 182;
+    if (!strcmp(name, "neg8_stall")) return 183;
+    if (!strcmp(name, "neg9")) return 109;
+    return 0;
+}
 
 static void on_kick(int sig) { (void)sig; }
 static uint64_t now_ns(void) {
@@ -290,7 +399,7 @@ static void elf_copy(ElfImage *k, uint8_t *ram) {
 }
 static void write_start_info(int cpus) {
     struct hvm_memmap_entry map[3] = {
-        {0, G_RAM_SIZE, 1, 0}, {G_VNET_MMIO, 0x2000, 2, 0}, {0xfec00000ull, 0x1400000ull, 2, 0}};
+        {0, G_RAM_SIZE, 1, 0}, {G_VNET_MMIO, 0x5000, 2, 0}, {0xfec00000ull, 0x1400000ull, 2, 0}};
     struct hvm_start_info si;
     memset(&si, 0, sizeof si);
     si.magic = PVH_MAGIC;
@@ -299,8 +408,27 @@ static void write_start_info(int cpus) {
     si.memmap_entries = 3;
     si.cmdline_paddr = G_PVH_CMDLINE;
     memcpy(vm.ram + G_PVH_MEMMAP, map, sizeof map);
-    snprintf((char *)vm.ram + G_PVH_CMDLINE, 256, "cpus=%d tsc_khz=%" PRIu64, cpus, vm.tsc_khz);
+    char *cmd = (char *)vm.ram + G_PVH_CMDLINE;
+    int off = snprintf(cmd, 256, "cpus=%d tsc_khz=%" PRIu64, cpus, vm.tsc_khz);
+    if (opt.capstone && off > 0 && off < 256) {
+        off += snprintf(cmd + off, (size_t)(256 - off), " capstone=1");
+        if (opt.capstone_test && off > 0 && off < 256)
+            snprintf(cmd + off, (size_t)(256 - off), " captest=%s", opt.capstone_test);
+    }
     memcpy(vm.ram + G_PVH_INFO, &si, sizeof si);
+    memset(vm.ram + G_BOOT_INFO, 0, sizeof(struct boot_info_cap));
+    if (opt.capstone) {
+        struct boot_info_cap bi;
+        memset(&bi, 0, sizeof bi);
+        memcpy(bi.magic, "AOSBI1\0\0", 8);
+        bi.version = 1u;
+        bi.flags = G_BOOT_INFO_FLAG_CAPSTONE | (floor_dev.present ? G_BOOT_INFO_FLAG_FLOOR : 0u);
+        bi.kernel_size = kimg_size;
+        memcpy(bi.kernel_sha256, kimg_sha256, 32);
+        bi.test_mode = capstone_test_id(opt.capstone_test);
+        bi.floor_init_svn = floor_dev.present ? (uint64_t)floor_dev.cur_svn : 0ull;
+        memcpy(vm.ram + G_BOOT_INFO, &bi, sizeof bi);
+    }
 }
 
 /* ---- COM1 ---- */
@@ -370,39 +498,59 @@ static int com1_io(uint16_t port, int out, uint8_t *data, uint32_t size, uint32_
     return eof ? -1 : 0;
 }
 
-/* ---- Block device: requests run on an I/O thread so completion is a genuinely asynchronous interrupt ---- */
-static uint8_t blk_one(Blk *b, Vq *q, int head, uint32_t *used_len) {
+/* ---- Block device: private host staging buffers + unlocked disk I/O + VIRTIO_BLK_T_FLUSH ---- */
+typedef struct {
+    int head, n;
     uint64_t addr[4];
     uint32_t len[4];
-    uint16_t fl[4], next;
+    uint16_t fl[4];
+    uint32_t type;
+    uint64_t sector, total, req_gen;
+    uint8_t *buf;
+    uint8_t stack_buf[4096];
+} BlkReq;
+
+static int blk_pop_req_locked(Blk *b, Vq *q, int head, BlkReq *r) {
+    memset(r, 0, sizeof *r);
+    r->head = head;
+    uint16_t next;
     int n = 0;
     for (uint32_t i = (uint32_t)head;; i = next) {
-        if (n == 4 || vd_desc(&b->dev, q, i, &addr[n], &len[n], &fl[n], &next) != 0) return 0xff;
-        if (!(fl[n++] & VD_DESC_NEXT)) break;
+        if (n == 4 || vd_desc(&b->dev, q, i, &r->addr[n], &r->len[n], &r->fl[n], &next) != 0) return -1;
+        if (!(r->fl[n++] & VD_DESC_NEXT)) break;
     }
-    uint8_t *hdr = n >= 3 && len[0] >= 16 && !(fl[0] & VD_DESC_WRITE) ? vd_gpa(&b->dev, addr[0], 16) : NULL;
-    uint8_t *status = (fl[n - 1] & VD_DESC_WRITE) && len[n - 1] >= 1 ? vd_gpa(&b->dev, addr[n - 1], 1) : NULL;
-    if (!hdr || !status) return 0xff;
-    uint32_t type;
-    uint64_t sector, total = 0;
-    memcpy(&type, hdr, 4);
-    memcpy(&sector, hdr + 8, 8);
-    uint8_t st = (type == 0 || type == 1) ? 0 : 2;
-    for (int k = 1; k < n - 1 && st == 0; ++k) {
-        uint8_t *p = vd_gpa(&b->dev, addr[k], len[k]);
-        int want_write = type == 0;
-        if (!p || (len[k] & 511) || len[k] > (1u << 20) || ((fl[k] & VD_DESC_WRITE) != 0) != want_write) return 0xff;
-        uint64_t off = sector * 512 + total;
-        if (sector > b->sectors || off + len[k] > b->sectors * 512) st = 1;
-        else if ((type == 0 ? pread(b->fd, p, len[k], (off_t)off) : pwrite(b->fd, p, len[k], (off_t)off)) != (ssize_t)len[k])
-            st = 1;
-        total += len[k];
+    r->n = n;
+    uint8_t *hdr = n >= 2 && r->len[0] >= 16 && !(r->fl[0] & VD_DESC_WRITE) ? vd_gpa(&b->dev, r->addr[0], 16) : NULL;
+    uint8_t *status = (r->fl[n - 1] & VD_DESC_WRITE) && r->len[n - 1] >= 1 ? vd_gpa(&b->dev, r->addr[n - 1], 1) : NULL;
+    if (!hdr || !status) return -1;
+    memcpy(&r->type, hdr, 4);
+    memcpy(&r->sector, hdr + 8, 8);
+    if (r->type == 0 || r->type == 1) {
+        if (n < 3) return -1;
+        int want_write = r->type == 0;
+        for (int k = 1; k < n - 1; ++k) {
+            if ((r->len[k] & 511) || r->len[k] > (1u << 20) || r->total + r->len[k] > (1u << 20) ||
+                ((r->fl[k] & VD_DESC_WRITE) != 0) != want_write || !vd_gpa(&b->dev, r->addr[k], r->len[k]))
+                return -1;
+            r->total += r->len[k];
+        }
+        r->buf = r->total <= sizeof r->stack_buf ? r->stack_buf : malloc((size_t)r->total);
+        if (!r->buf) return -1;
+        if (r->type == 1) {
+            uint64_t pos = 0;
+            for (int k = 1; k < n - 1; ++k) {
+                uint8_t *src = vd_gpa(&b->dev, r->addr[k], r->len[k]);
+                memcpy(r->buf + pos, src, r->len[k]);
+                pos += r->len[k];
+            }
+        }
+    } else if (r->type == VIRTIO_BLK_T_FLUSH) {
+        if (n != 2) return -1;
     }
-    *status = st;
-    *used_len = (uint32_t)((type == 0 ? total : 0) + 1);
-    b->dev.bytes += total;
-    return st;
+    r->req_gen = b->dev.reset_gen;
+    return 0;
 }
+
 static void blk_notify(Vdev *v, unsigned q) {
     (void)q;
     Blk *b = (Blk *)v;
@@ -422,23 +570,82 @@ static void *blk_thread(void *arg) {
             continue;
         }
         blk.kick = 0;
-        if (opt.blk_delay_ms > 0) { /* test knob: hold completions back to widen kernel-sleep races */
-            pthread_mutex_unlock(&blk.dev.lock);
-            usleep((useconds_t)opt.blk_delay_ms * 1000);
-            pthread_mutex_lock(&blk.dev.lock);
-        }
-        int done = 0, head;
+        int head;
         while (vd_live(&blk.dev, 0) && (head = vd_pop(&blk.dev, &blk.dev.q[0])) >= 0) {
-            uint32_t ul = 0;
-            if (blk_one(&blk, &blk.dev.q[0], head, &ul) == 0xff) {
-                vd_fail(&blk.dev, "malformed block request");
+            BlkReq req;
+            if (blk_pop_req_locked(&blk, &blk.dev.q[0], head, &req) != 0) {
+                vd_fault(&blk.dev, "malformed block request");
                 break;
             }
-            vd_push_used(&blk.dev, &blk.dev.q[0], (uint32_t)head, ul);
-            ++blk.dev.requests;
-            ++done;
+            ++blk.dev.active_workers;
+            pthread_mutex_unlock(&blk.dev.lock);
+
+            if (opt.blk_delay_ms > 0) usleep((useconds_t)opt.blk_delay_ms * 1000);
+            if (opt.capstone && req.sector >= 8208ull && opt.inject_blk_stall_ms > 0 && !atomic_exchange(&stall_injected, 1))
+                usleep((useconds_t)opt.inject_blk_stall_ms * 1000);
+            if (opt.capstone && req.sector >= 8208ull && opt.inject_stale_blk_worker && !atomic_exchange(&stale_worker_injected, 1)) {
+                uint64_t t0 = now_ns();
+                while (!atomic_load(&vm.stop) && now_ns() - t0 < 500000000ull) {
+                    pthread_mutex_lock(&blk.dev.lock);
+                    int changed = blk.dev.reset_gen != req.req_gen;
+                    pthread_mutex_unlock(&blk.dev.lock);
+                    if (changed) break;
+                    usleep(1000);
+                }
+            }
+
+            int skip_io = 0;
+            if (req.type == 1 || req.type == VIRTIO_BLK_T_FLUSH) {
+                pthread_mutex_lock(&blk.dev.lock);
+                if (req.req_gen != blk.dev.reset_gen || blk.dev.quarantined) skip_io = 1;
+                pthread_mutex_unlock(&blk.dev.lock);
+            }
+
+            uint8_t st = 0;
+            if (skip_io) {
+                st = 1;
+            } else if (req.type == 0 || req.type == 1) {
+                uint64_t off = req.sector * 512ull;
+                if (req.sector > blk.sectors || req.total > blk.sectors * 512ull - off) st = 1;
+                else if ((req.type == 0 ? pread(blk.fd, req.buf, (size_t)req.total, (off_t)off)
+                                        : pwrite(blk.fd, req.buf, (size_t)req.total, (off_t)off)) !=
+                         (ssize_t)req.total)
+                    st = 1;
+            } else if (req.type == VIRTIO_BLK_T_FLUSH) {
+                if (fdatasync(blk.fd) != 0) st = 1;
+            } else {
+                st = 2;
+            }
+
+            pthread_mutex_lock(&blk.dev.lock);
+            --blk.dev.active_workers;
+            if (blk.dev.active_workers == 0) pthread_cond_broadcast(&blk.dev.drain_cond);
+
+            if (req.req_gen == blk.dev.reset_gen && !blk.dev.quarantined && vd_live(&blk.dev, 0)) {
+                int ok = 1;
+                if (req.type == 0 && st == 0) {
+                    uint64_t pos = 0;
+                    for (int k = 1; k < req.n - 1; ++k) {
+                        uint8_t *dst = vd_gpa(&blk.dev, req.addr[k], req.len[k]);
+                        if (!dst) { ok = 0; break; }
+                        memcpy(dst, req.buf + pos, req.len[k]);
+                        pos += req.len[k];
+                    }
+                }
+                uint8_t *status = ok ? vd_gpa(&blk.dev, req.addr[req.n - 1], 1) : NULL;
+                if (ok && status) {
+                    *status = st;
+                    uint32_t ul = (uint32_t)((req.type == 0 ? req.total : 0) + 1);
+                    vd_push_used(&blk.dev, &blk.dev.q[0], (uint32_t)req.head, ul);
+                    ++blk.dev.requests;
+                    blk.dev.bytes += req.total;
+                    vd_interrupt(&blk.dev);
+                } else {
+                    vd_fault(&blk.dev, "block completion out of DMA aperture");
+                }
+            }
+            if (req.buf && req.buf != req.stack_buf) free(req.buf);
         }
-        if (done) vd_interrupt(&blk.dev);
     }
     pthread_mutex_unlock(&blk.dev.lock);
     return NULL;
@@ -458,7 +665,7 @@ static int net_deliver(Net *n) {
         l >= VIRTIO_NET_HDR_SIZE + n->pend_len)
         dst = vd_gpa(&n->dev, a, l);
     if (!dst) {
-        vd_fail(&n->dev, "bad receive buffer");
+        vd_fault(&n->dev, "bad receive buffer");
         return 0;
     }
     memset(dst, 0, VIRTIO_NET_HDR_SIZE);
@@ -483,7 +690,7 @@ static void net_tx(Net *n) {
             uint8_t *src;
             if (k == 4 || vd_desc(&n->dev, q, nx, &a, &l, &fl, &nx) != 0 || (fl & VD_DESC_WRITE) ||
                 l > sizeof buf - total || !(src = vd_gpa(&n->dev, a, l))) {
-                vd_fail(&n->dev, "bad transmit descriptor");
+                vd_fault(&n->dev, "bad transmit descriptor");
                 return;
             }
             memcpy(buf + total, src, l);
@@ -491,7 +698,7 @@ static void net_tx(Net *n) {
             if (!(fl & VD_DESC_NEXT)) break;
         }
         if (total < VIRTIO_NET_HDR_SIZE + 14) {
-            vd_fail(&n->dev, "runt transmit frame");
+            vd_fault(&n->dev, "runt transmit frame");
             return;
         }
         if (send(n->fd, buf + VIRTIO_NET_HDR_SIZE, total - VIRTIO_NET_HDR_SIZE, MSG_DONTWAIT) < 0) ++n->drops;
@@ -572,12 +779,12 @@ static void gpu_notify(Vdev *v, unsigned qi) {
         if (vd_desc(v, q, (uint32_t)head, &ca, &cl, &cf, &cn) != 0 || !(cf & VD_DESC_NEXT) || (cf & VD_DESC_WRITE) ||
             vd_desc(v, q, cn, &ra, &rl, &rf, &rn) != 0 || (rf & VD_DESC_NEXT) || !(rf & VD_DESC_WRITE) ||
             cl < 24 || rl < 24) {
-            vd_fail(v, "bad virtio-gpu descriptor chain");
+            vd_fault(v, "bad virtio-gpu descriptor chain");
             return;
         }
         uint8_t *cmd = vd_gpa(v, ca, cl), *resp = vd_gpa(v, ra, rl);
         if (!cmd || !resp) {
-            vd_fail(v, "virtio-gpu descriptor out of DMA aperture");
+            vd_fault(v, "virtio-gpu descriptor out of DMA aperture");
             return;
         }
         memset(resp, 0, rl);
@@ -680,7 +887,7 @@ static void inp_deliver(Inp *in) {
     if (vd_desc(&in->dev, q, (uint32_t)head, &a, &l, &fl, &nx) == 0 && fl == VD_DESC_WRITE && l >= 8)
         dst = vd_gpa(&in->dev, a, 8);
     if (!dst) {
-        vd_fail(&in->dev, "bad virtio-input descriptor");
+        vd_fault(&in->dev, "bad virtio-input descriptor");
         return;
     }
     memcpy(dst, &in->ev_type, 2);
@@ -696,16 +903,163 @@ static void inp_notify(Vdev *v, unsigned qi) {
 }
 static void inp_reset(Vdev *v) { ((Inp *)v)->pending = 1; }
 
-static void vdev_setup(Vdev *v, const char *name, uint32_t id, uint32_t nq, int gsi) {
+static void vdev_setup(Vdev *v, const char *name, uint32_t id, uint32_t nq, int gsi,
+                       uint64_t dma_lo, uint64_t dma_hi, uint64_t features) {
     pthread_mutex_init(&v->lock, NULL);
+    pthread_cond_init(&v->drain_cond, NULL);
     v->name = name;
     v->device_id = id;
     v->nq = nq;
+    v->dev_features = features;
+    v->capstone_mode = opt.capstone;
     v->ram = vm.ram;
-    v->dma_lo = G_DMA;
-    v->dma_hi = G_DMA + G_DMA_LEN;
+    v->dma_lo = dma_lo;
+    v->dma_hi = dma_hi;
     v->vmfd = vm.vm;
     v->gsi = gsi;
+}
+
+/* ---- FloorPort host-file anti-rollback device (12-byte LE: magic="AOSF", u32 svn, u32 crc32c) ---- */
+static int floor_prepare(void) {
+    floor_dev.present = 0;
+    floor_dev.lock_fd = -1;
+    floor_dev.dir_fd = -1;
+    floor_dev.status = FLOOR_STATUS_OK;
+    pthread_mutex_init(&floor_dev.lock, NULL);
+    if (!opt.floor_file) return 0;
+    size_t plen = strlen(opt.floor_file);
+    if (plen == 0 || plen + 32 >= sizeof floor_dev.path) {
+        fprintf(stderr, "kvm_unified: invalid --floor-file path\n");
+        return -1;
+    }
+    memcpy(floor_dev.path, opt.floor_file, plen + 1);
+    char lock_path[PATH_MAX + 16];
+    int ln = snprintf(lock_path, sizeof lock_path, "%s.lock", floor_dev.path);
+    if (ln < 0 || (size_t)ln >= sizeof lock_path) return -1;
+    floor_dev.lock_fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOCTTY | O_NOFOLLOW, 0600);
+    struct stat lst;
+    if (floor_dev.lock_fd < 0 || fstat(floor_dev.lock_fd, &lst) != 0 || !S_ISREG(lst.st_mode)) {
+        fprintf(stderr, "kvm_unified: cannot open floor lock %s\n", lock_path);
+        if (floor_dev.lock_fd >= 0) close(floor_dev.lock_fd);
+        floor_dev.lock_fd = -1;
+        return -1;
+    }
+    if (flock(floor_dev.lock_fd, LOCK_EX | LOCK_NB) != 0) {
+        fprintf(stderr, "kvm_unified: floor lock contention on %s\n", lock_path);
+        close(floor_dev.lock_fd);
+        floor_dev.lock_fd = -1;
+        return -1;
+    }
+    int fd = open(floor_dev.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+    struct stat st;
+    uint8_t buf[12];
+    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size != 12) {
+        fprintf(stderr, "kvm_unified: malformed or missing floor file %s\n", floor_dev.path);
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+    ssize_t nr = read(fd, buf, sizeof buf);
+    close(fd);
+    if (nr != 12) {
+        fprintf(stderr, "kvm_unified: short read on floor file %s\n", floor_dev.path);
+        return -1;
+    }
+    uint32_t magic, svn, crc;
+    memcpy(&magic, buf, 4);
+    memcpy(&svn, buf + 4, 4);
+    memcpy(&crc, buf + 8, 4);
+    if (magic != FLOOR_MAGIC_LE || crc32c_buf(buf, 8) != crc) {
+        fprintf(stderr, "kvm_unified: bad magic or CRC32C in floor file %s\n", floor_dev.path);
+        return -1;
+    }
+    char dir_path[PATH_MAX];
+    const char *slash = strrchr(floor_dev.path, '/');
+    if (!slash) strcpy(dir_path, ".");
+    else if (slash == floor_dev.path) strcpy(dir_path, "/");
+    else {
+        size_t dl = (size_t)(slash - floor_dev.path);
+        memcpy(dir_path, floor_dev.path, dl);
+        dir_path[dl] = 0;
+    }
+    floor_dev.dir_fd = open(dir_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (floor_dev.dir_fd < 0) {
+        fprintf(stderr, "kvm_unified: cannot open floor directory %s\n", dir_path);
+        return -1;
+    }
+    floor_dev.cur_svn = svn;
+    floor_dev.status = FLOOR_STATUS_OK;
+    floor_dev.present = 1;
+    return 0;
+}
+
+static int floor_advance_locked(uint32_t new_svn) {
+    if (new_svn <= floor_dev.cur_svn) {
+        floor_dev.status = FLOOR_STATUS_ERR;
+        return -1;
+    }
+    floor_dev.status = FLOOR_STATUS_BUSY;
+    uint8_t buf[12];
+    uint32_t magic = FLOOR_MAGIC_LE;
+    memcpy(buf, &magic, 4);
+    memcpy(buf + 4, &new_svn, 4);
+    uint32_t crc = crc32c_buf(buf, 8);
+    memcpy(buf + 8, &crc, 4);
+    char tmp_path[PATH_MAX + 32];
+    int tn = snprintf(tmp_path, sizeof tmp_path, "%s.tmp.%d", floor_dev.path, (int)getpid());
+    if (tn < 0 || (size_t)tn >= sizeof tmp_path) {
+        floor_dev.status = FLOOR_STATUS_ERR;
+        return -1;
+    }
+    (void)unlink(tmp_path);
+    int tfd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY, 0600);
+    if (tfd < 0) {
+        floor_dev.status = FLOOR_STATUS_ERR;
+        return -1;
+    }
+    int ok = write(tfd, buf, sizeof buf) == 12 && fsync(tfd) == 0;
+    if (close(tfd) != 0) ok = 0;
+    if (!ok || rename(tmp_path, floor_dev.path) != 0) {
+        unlink(tmp_path);
+        floor_dev.status = FLOOR_STATUS_ERR;
+        return -1;
+    }
+    /* Rename succeeded: new_svn is now live on disk even if directory fsync subsequently fails. */
+    floor_dev.cur_svn = new_svn;
+    if (fsync(floor_dev.dir_fd) != 0) {
+        floor_dev.status = FLOOR_STATUS_ERR;
+        return -1;
+    }
+    floor_dev.status = FLOOR_STATUS_OK;
+    return 0;
+}
+
+static int floor_mmio(uint64_t off, int is_write, uint8_t *data, uint32_t len) {
+    if (len != 4 || (off & 3) || off >= G_FLOOR_MMIO_SIZE) return -1;
+    if (!floor_dev.present) {
+        if (!is_write) {
+            memset(data, 0, len);
+            return 0;
+        }
+        return -1;
+    }
+    pthread_mutex_lock(&floor_dev.lock);
+    int rc = 0;
+    if (!is_write) {
+        uint32_t val = 0;
+        if (off == FLOOR_REG_MAGIC) val = FLOOR_MAGIC_LE;
+        else if (off == FLOOR_REG_VERSION) val = 1u;
+        else if (off == FLOOR_REG_CUR_SVN) val = floor_dev.cur_svn;
+        else if (off == FLOOR_REG_STATUS) val = floor_dev.status;
+        memcpy(data, &val, 4);
+    } else if (off == FLOOR_REG_ADVANCE) {
+        uint32_t val;
+        memcpy(&val, data, 4);
+        (void)floor_advance_locked(val);
+    } else {
+        rc = -1;
+    }
+    pthread_mutex_unlock(&floor_dev.lock);
+    return rc;
 }
 
 /* ---- vCPUs ---- */
@@ -759,6 +1113,9 @@ static int handle_mmio(int i) {
     uint64_t a = run->mmio.phys_addr;
     Vdev *v = NULL;
     uint64_t base = 0;
+    if (a >= G_FLOOR_MMIO && a < G_FLOOR_MMIO + G_FLOOR_MMIO_SIZE) {
+        if (floor_mmio(a - G_FLOOR_MMIO, run->mmio.is_write, run->mmio.data, run->mmio.len) == 0) return 0;
+    }
     if (a >= G_VBLK_MMIO && a < G_VBLK_MMIO + G_VDEV_MMIO_SIZE) { v = &blk.dev; base = G_VBLK_MMIO; }
     else if (a >= G_VNET_MMIO && a < G_VNET_MMIO + G_VDEV_MMIO_SIZE) { v = &net.dev; base = G_VNET_MMIO; }
     else if (a >= G_VGPU_MMIO && a < G_VGPU_MMIO + G_VDEV_MMIO_SIZE) { v = &gpu.dev; base = G_VGPU_MMIO; }
@@ -910,6 +1267,8 @@ static int vm_create(void) {
     if (ioctl(vm.vm, KVM_SET_USER_MEMORY_REGION, &region) != 0) return perror("KVM_SET_USER_MEMORY_REGION"), 1;
     if (ioctl(vm.vm, KVM_CREATE_IRQCHIP, 0) != 0) return perror("KVM_CREATE_IRQCHIP"), 1;
     uint64_t entry = kimg.entry;
+    kimg_size = kimg.size;
+    sha256_buf(kimg.img, (size_t)kimg.size, kimg_sha256);
     elf_copy(&kimg, vm.ram); /* validated by elf_prepare before the KVM device opened */
     int msz = ioctl(vm.kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
     if (msz < (int)sizeof(struct kvm_run)) return fprintf(stderr, "kvm_unified: bad vCPU mapping size\n"), 1;
@@ -1010,11 +1369,16 @@ static void usage(void) {
     fprintf(stderr,
             "Usage: kvm_unified --kernel ELF [--cpus 1..4] [--disk FILE] [--net-echo] [--pin C0,C1,..]\n"
             "       [--script FILE | --script-text TEXT] [--timeout SEC] [--blk-delay-ms MS]\n"
-            "       [--scanout-ppm FILE] [--input-event T:C:V] [--quiet] [--kvm-dev PATH] [--nosmap] [--noumip]\n");
+            "       [--scanout-ppm FILE] [--input-event T:C:V] [--quiet] [--kvm-dev PATH] [--nosmap] [--noumip]\n"
+            "       [--capstone] [--floor-file PATH] [--capstone-test NAME]\n"
+            "       [--inject-blk-stall-ms MS] [--inject-stale-blk-worker]\n");
     exit(2);
 }
 static void parse_args(int argc, char **argv) {
-    enum { S_KERNEL, S_CPUS, S_DISK, S_SCRIPT, S_TEXT, S_TIMEOUT, S_DELAY, S_PPM, S_INP, S_PIN, S_KVM, S_N };
+    enum {
+        S_KERNEL, S_CPUS, S_DISK, S_SCRIPT, S_TEXT, S_TIMEOUT, S_DELAY, S_PPM, S_INP, S_PIN, S_KVM,
+        S_FLOOR, S_CAPTEST, S_STALL, S_N
+    };
     int seen[S_N] = {0};
     opt.cpus = 1;
     opt.timeout = 120;
@@ -1026,11 +1390,15 @@ static void parse_args(int argc, char **argv) {
                    : !strcmp(a, "--script") ? S_SCRIPT : !strcmp(a, "--script-text") ? S_TEXT
                    : !strcmp(a, "--timeout") ? S_TIMEOUT : !strcmp(a, "--blk-delay-ms") ? S_DELAY
                    : !strcmp(a, "--scanout-ppm") ? S_PPM : !strcmp(a, "--input-event") ? S_INP
-                   : !strcmp(a, "--pin") ? S_PIN : !strcmp(a, "--kvm-dev") ? S_KVM : -1;
+                   : !strcmp(a, "--pin") ? S_PIN : !strcmp(a, "--kvm-dev") ? S_KVM
+                   : !strcmp(a, "--floor-file") ? S_FLOOR : !strcmp(a, "--capstone-test") ? S_CAPTEST
+                   : !strcmp(a, "--inject-blk-stall-ms") ? S_STALL : -1;
         if (!strcmp(a, "--net-echo")) opt_flag(&opt.net_echo);
         else if (!strcmp(a, "--quiet")) opt_flag(&opt.quiet);
         else if (!strcmp(a, "--nosmap")) opt_flag(&opt.mask_smap);
         else if (!strcmp(a, "--noumip")) opt_flag(&opt.mask_umip);
+        else if (!strcmp(a, "--capstone")) opt_flag(&opt.capstone);
+        else if (!strcmp(a, "--inject-stale-blk-worker")) opt_flag(&opt.inject_stale_blk_worker);
         else if (slot < 0 || !v || seen[slot]++) usage();
         else {
             ++i;
@@ -1045,12 +1413,25 @@ static void parse_args(int argc, char **argv) {
             case S_PPM: opt.scanout_ppm = opt_path(v); break;
             case S_INP: parse_input_event(v); break;
             case S_PIN: parse_pins(v); break;
+            case S_FLOOR: opt.floor_file = opt_path(v); break;
+            case S_CAPTEST: opt.capstone_test = opt_path(v); break;
+            case S_STALL: opt.inject_blk_stall_ms = opt_int(v, 0, 5000); break;
             default: opt.kvm_dev = opt_path(v); break;
             }
         }
     }
     if (!opt.kernel || opt.cpus < 1 || opt.cpus > MAX_CPUS || opt.timeout < 1 || (seen[S_SCRIPT] && seen[S_TEXT]))
         usage();
+    if (!opt.capstone && (seen[S_STALL] || opt.inject_stale_blk_worker || opt.capstone_test)) usage();
+    if (opt.capstone_test) {
+        size_t n = strlen(opt.capstone_test);
+        if (n == 0 || n >= 64) usage();
+        for (size_t i = 0; i < n; ++i) {
+            char c = opt.capstone_test[i];
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) usage();
+        }
+        if (capstone_test_id(opt.capstone_test) == 0) usage();
+    }
 }
 /* Opens and validates --disk as a regular file (>= 512 bytes) before /dev/kvm is opened; O_NONBLOCK avoids FIFO hang. */
 static int disk_prepare(void) {
@@ -1068,22 +1449,23 @@ static int disk_prepare(void) {
 }
 static int devices_create(int sv[2]) {
     if (opt.disk) {
-        vdev_setup(&blk.dev, "virtio-blk", 2, 1, GSI_BLK);
+        vdev_setup(&blk.dev, "virtio-blk", 2, 1, GSI_BLK, G_DMA_BLK_LO, G_DMA_BLK_HI,
+                   VD_FEATURES | VIRTIO_BLK_F_FLUSH);
         memcpy(blk.dev.config, &blk.sectors, 8);
         blk.dev.notify = blk_notify;
         pthread_cond_init(&blk.cond, NULL);
     }
     if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sv) != 0) return perror("socketpair"), -1;
     net.fd = sv[0];
-    vdev_setup(&net.dev, "virtio-net", 1, 2, GSI_NET);
+    vdev_setup(&net.dev, "virtio-net", 1, 2, GSI_NET, G_DMA_NET_LO, G_DMA_NET_HI, VD_FEATURES);
     static const uint8_t mac[6] = {GUEST_MAC_BYTES};
     memcpy(net.dev.config, mac, 6);
     net.dev.notify = net_notify;
     net.dev.reset = net_reset;
-    vdev_setup(&gpu.dev, "virtio-gpu", 16, 1, GSI_GPU);
+    vdev_setup(&gpu.dev, "virtio-gpu", 16, 1, GSI_GPU, G_DMA_GPU_LO, G_DMA_GPU_HI, VD_FEATURES);
     gpu.dev.notify = gpu_notify;
     gpu.dev.reset = gpu_reset;
-    vdev_setup(&inp.dev, "virtio-input", 18, 1, GSI_INP);
+    vdev_setup(&inp.dev, "virtio-input", 18, 1, GSI_INP, G_DMA_INP_LO, G_DMA_INP_HI, VD_FEATURES);
     inp.ev_type = opt.has_inp_ev ? opt.inp_type : 1u;
     inp.ev_code = opt.has_inp_ev ? opt.inp_code : 28u;
     inp.ev_val = opt.has_inp_ev ? opt.inp_val : 1u;
@@ -1117,6 +1499,7 @@ int main(int argc, char **argv) {
     } else com1.interactive = 1;
     if (elf_prepare(opt.kernel, &kimg) != 0) return 1;
     if (disk_prepare() != 0) return 1;
+    if (floor_prepare() != 0) return 1;
     int rc = vm_create(), sv[2];
     if (rc) return rc;
     if (devices_create(sv) != 0) return 1;
