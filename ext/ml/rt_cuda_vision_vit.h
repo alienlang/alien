@@ -22522,9 +22522,11 @@ static bool rt_vitf_fits(const RtSlot *s, RtDtype dt, uint64_t need) {
 static bool rt_vitf_overlap(const RtSlot *a, const RtSlot *b) {
     if (!a || !b) return false;
     if (a == b) return true;
-    uint64_t a0 = (uint64_t)a->dev_ptr, a1 = a0 + (uint64_t)a->alloc_bytes;
-    uint64_t b0 = (uint64_t)b->dev_ptr, b1 = b0 + (uint64_t)b->alloc_bytes;
-    return a0 < b1 && b0 < a1;
+    uint64_t alen = (uint64_t)(a->nbytes > a->alloc_bytes ? a->nbytes : a->alloc_bytes);
+    uint64_t blen = (uint64_t)(b->nbytes > b->alloc_bytes ? b->nbytes : b->alloc_bytes);
+    if (alen == 0u || blen == 0u) return false;
+    uint64_t a0 = (uint64_t)a->dev_ptr, b0 = (uint64_t)b->dev_ptr;
+    return (a0 <= b0) ? ((b0 - a0) < alen) : ((a0 - b0) < blen);
 }
 
 static bool rt_vitf_no_alias(RtSlot *const *outs, int nout, RtSlot *const *ins, int nin) {
