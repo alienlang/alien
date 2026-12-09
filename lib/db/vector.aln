@@ -642,8 +642,9 @@
   ;; Filtered HNSW search: 4x wider beam, then keep live slots accepted by pred.
   (def hnsw-search-filtered ((idx HnswIndex) (q f32-vec) (k i64)
                              (ef-search i64) (pred (fn (i64) bool))) -> (list (pair i64 f64))
-    (if (or (fx<= k 0) (fx= (hnswindex-n idx) 0)) nil
-      (hnsw-beam idx q k (imax k (fx* ef-search 4)) pred)))
+    (let* ((n (hnswindex-n idx)))
+      (if (or (fx<= k 0) (fx= n 0)) nil
+        (hnsw-beam idx q k (imax k (fx* (imin ef-search n) 4)) pred))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5b. Selectivity-aware filtered HNSW (pre-filter SIMD, ACORN 2-hop, adaptive beam)
@@ -695,14 +696,16 @@
   ;; matched <= 10000, or matched <= 4*ef, or matched <= k), 2 = native predicate-aware HNSW traversal via
   ;; f32-beam-search skip mask (up to 30% selectivity), 3 = fast HNSW pool beam with inline predicate (sel > 30%).
   (def hnsw-filter-plan ((n i64) (matched i64) (k i64) (ef i64)) -> i64
-    (cond
-      ((or (fx<= n 0) (fx<= matched 0) (fx<= k 0)) 0)
-      ((or (fx<= matched k) (fx<= matched (fx* 4 (imax k ef)))
-           (fx<= (fx* matched 100) (fx* n 2))
-           (and (fx<= matched 10000) (fx<= (fx* matched 100) (fx* n 6))))
-       1)
-      ((fx<= (fx* matched 100) (fx* n 30)) 2)
-      (t 3)))
+    (let* ((q4 (fxshr matched 2))
+           (need (if (fx= (fxand matched 3) 0) q4 (fx+ q4 1))))
+      (cond
+        ((or (fx<= n 0) (fx<= matched 0) (fx<= k 0)) 0)
+        ((or (fx<= matched k) (fx>= (imax k ef) need)
+             (fx<= (fx* matched 100) (fx* n 2))
+             (and (fx<= matched 10000) (fx<= (fx* matched 100) (fx* n 6))))
+         1)
+        ((fx<= (fx* matched 100) (fx* n 30)) 2)
+        (t 3))))
 
   ;; Exact reported distance of slot u from prepared query q (with query constant qc).
   (def- slot-dist ((ix HnswIndex) (q f32-vec) (qc f64) (u i64)) -> f64
@@ -813,8 +816,10 @@
   ;; Regime 3: Fast HNSW beam with inline predicate and adaptive ef scaling (avoids building a skip mask).
   (def- hnsw-highsel-pred ((ix HnswIndex) (q f32-vec) (qf f32-vec) (qc f64) (k i64) (ef i64)
                            (sel-pct i64) (pred (fn (i64) bool))) -> (list (pair i64 f64))
-    (let* ((kk (imin k (hnswindex-n ix)))
-           (ef-sc (imax kk (fx/ (fx* (imax kk ef) 130) (imax 31 sel-pct))))
+    (let* ((n (hnswindex-n ix))
+           (kk (imin k n))
+           (ef-c (imin ef n))
+           (ef-sc (imax kk (fx/ (fx* (imax kk ef-c) 130) (imax 31 sel-pct))))
            (pl (beam-width ix ef-sc))
            (v (hq-run ix (vec qf) pl pl)))
       (beam-pairs ix q qc v 520 (fx+ 520 pl) kk pred nil)))
@@ -837,7 +842,8 @@
   (def hnsw-search-filtered-bitmap ((idx HnswIndex) (query f32-vec) (k i64) (ef-search i64)
                                     (bm u8-vec) (matched i64)) -> (list (pair i64 f64))
     (let* ((n (hnswindex-n idx))
-           (plan (hnsw-filter-plan n matched k ef-search)))
+           (ef (imin ef-search n))
+           (plan (hnsw-filter-plan n matched k ef)))
       (if (fx= plan 0) nil
         (let* ((mc (hnswindex-mc idx))
                (q (metric-prep mc query))
@@ -845,15 +851,16 @@
                (qc (metric-qc mc (f32-vec-dot q q))))
           (cond
             ((fx= plan 1) (hnsw-prefilter-scan idx q qf qc k bm))
-            ((fx= plan 2) (hnsw-acorn-search idx q qf qc k ef-search bm matched))
-            (t (hnsw-highsel-search idx q qf qc k ef-search bm matched)))))))
+            ((fx= plan 2) (hnsw-acorn-search idx q qf qc k ef bm matched))
+            (t (hnsw-highsel-search idx q qf qc k ef bm matched)))))))
 
   ;; Selectivity-aware filtered HNSW search accepting a slot predicate: for large n (> 2048), samples 256 slots first
   ;; to avoid an O(N) full-table scan on broad (> 30%) filters; builds a packed bitmap for low/medium selectivity or
   ;; fallback when the broad-filter beam yields fewer than k matches.
   (def hnsw-search-filtered-adaptive ((idx HnswIndex) (query f32-vec) (k i64) (ef-search i64)
                                       (pred (fn (i64) bool))) -> (list (pair i64 f64))
-    (let* ((n (hnswindex-n idx)))
+    (let* ((n (hnswindex-n idx))
+           (ef (imin ef-search n)))
       (cond
         ((or (fx<= k 0) (fx<= n 0)) nil)
         ((fx> n 2048)
@@ -865,15 +872,15 @@
                     (q (metric-prep mc query))
                     (qf (qform mc q (hnswindex-dim idx) (hnswindex-rw idx)))
                     (qc (metric-qc mc (f32-vec-dot q q)))
-                    (res (hnsw-highsel-pred idx q qf qc k ef-search est-pct pred)))
+                    (res (hnsw-highsel-pred idx q qf qc k ef est-pct pred)))
                (if (fx>= (length res) k) res
                  (let* ((bp (hnsw-bitmap-from-pred n pred)))
-                   (hnsw-search-filtered-bitmap idx query k ef-search (car bp) (cdr bp)))))
+                   (hnsw-search-filtered-bitmap idx query k ef (car bp) (cdr bp)))))
              (let* ((bp (hnsw-bitmap-from-pred n pred)))
-               (hnsw-search-filtered-bitmap idx query k ef-search (car bp) (cdr bp))))))
+               (hnsw-search-filtered-bitmap idx query k ef (car bp) (cdr bp))))))
         (t
          (let* ((bp (hnsw-bitmap-from-pred n pred)))
-           (hnsw-search-filtered-bitmap idx query k ef-search (car bp) (cdr bp)))))))
+           (hnsw-search-filtered-bitmap idx query k ef (car bp) (cdr bp)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. HNSW construction state machine (graph slab G and scratch S both affine, threaded by tail calls)
