@@ -150,17 +150,20 @@ theorem capstone_c4_grant_no_escalation_monotonic :
 /-! ## Section 2: C4b AlienNet Extracted Leaf Specifications -/
 
 /-- **C4b.1 (`os_net_zone_v4` classification)**:
-- Out-of-range octets or `169.254/16` (link-local/cloud metadata) -> `some 0` (reserved).
+- `169.254/16` (link-local/cloud metadata) and `100.100.100.200` -> `some 0` (reserved).
 - `127/8` (valid octets) -> `some 1` (loopback).
-- `10/8`, `100.64/10` (except `100.100.100.200` which is `0`), `172.16/12`, `192.168/16` -> `some 2` (private). -/
+- `10/8`, `100.64/10` (except `100.100.100.200`), `172.16/12`, `192.168/16` -> `some 2` (private). -/
 theorem capstone_c4b_net_zone_v4_classifies (a b c d : W)
     (ha : (0 : Int) ≤ a.toInt ∧ a.toInt ≤ 255)
     (hb : (0 : Int) ≤ b.toInt ∧ b.toInt ≤ 255)
     (hc : (0 : Int) ≤ c.toInt ∧ c.toInt ≤ 255)
     (hd : (0 : Int) ≤ d.toInt ∧ d.toInt ≤ 255) :
     (a = (169 : W) ∧ b = (254 : W) → os_net_zone_v4 a b c d = some (0 : W)) ∧
+    (a = (100 : W) ∧ b = (100 : W) ∧ c = (100 : W) ∧ d = (200 : W) → os_net_zone_v4 a b c d = some (0 : W)) ∧
     (a = (127 : W) → os_net_zone_v4 a b c d = some (1 : W)) ∧
     (a = (10 : W) → os_net_zone_v4 a b c d = some (2 : W)) ∧
+    (a = (100 : W) ∧ (64 : Int) ≤ b.toInt ∧ b.toInt ≤ 127 ∧
+      ¬(b = (100 : W) ∧ c = (100 : W) ∧ d = (200 : W)) → os_net_zone_v4 a b c d = some (2 : W)) ∧
     (a = (172 : W) ∧ (16 : Int) ≤ b.toInt ∧ b.toInt ≤ 31 → os_net_zone_v4 a b c d = some (2 : W)) ∧
     (a = (192 : W) ∧ b = (168 : W) → os_net_zone_v4 a b c d = some (2 : W)) := by
   have hba : BitVec.slt a (0 : W) = false := (slt_eq_false_iff _ _).mpr ha.1
@@ -171,11 +174,13 @@ theorem capstone_c4b_net_zone_v4_classifies (a b c d : W)
   have hbc2 : BitVec.slt (255 : W) c = false := (slt_eq_false_iff _ _).mpr hc.2
   have hbd : BitVec.slt d (0 : W) = false := (slt_eq_false_iff _ _).mpr hd.1
   have hbd2 : BitVec.slt (255 : W) d = false := (slt_eq_false_iff _ _).mpr hd.2
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · rintro ⟨rfl, rfl⟩
     unfold os_net_zone_v4
     rw [hba, hba2, hbb, hbb2, hbc, hbc2, hbd, hbd2]
     simp
+  · rintro ⟨rfl, rfl, rfl, rfl⟩
+    rfl
   · rintro rfl
     unfold os_net_zone_v4
     rw [hba, hba2, hbb, hbb2, hbc, hbc2, hbd, hbd2]
@@ -183,6 +188,21 @@ theorem capstone_c4b_net_zone_v4_classifies (a b c d : W)
   · rintro rfl
     unfold os_net_zone_v4
     rw [hba, hba2, hbb, hbb2, hbc, hbc2, hbd, hbd2]
+    simp
+  · rintro ⟨rfl, hb64, hb127, hnot_ali⟩
+    have h64 : BitVec.sle (64 : W) b = true := (sle_eq_true_iff _ _).mpr hb64
+    have h127 : BitVec.sle b (127 : W) = true := (sle_eq_true_iff _ _).mpr hb127
+    have hali : ((b == (100 : W)) && ((c == (100 : W)) && (d == (200 : W)))) = false := by
+      by_cases hb1 : b = (100 : W)
+      · subst hb1
+        by_cases hc1 : c = (100 : W)
+        · subst hc1
+          have hd1 : d ≠ (200 : W) := fun heq => hnot_ali ⟨rfl, rfl, heq⟩
+          rw [beq_false_of_ne hd1]; simp
+        · rw [beq_false_of_ne hc1]; simp
+      · rw [beq_false_of_ne hb1]; simp
+    unfold os_net_zone_v4
+    rw [hba, hba2, hbb, hbb2, hbc, hbc2, hbd, hbd2, h64, h127, hali]
     simp
   · rintro ⟨rfl, hb16, hb31⟩
     have h16 : BitVec.sle (16 : W) b = true := (sle_eq_true_iff _ _).mpr hb16
@@ -194,6 +214,22 @@ theorem capstone_c4b_net_zone_v4_classifies (a b c d : W)
     unfold os_net_zone_v4
     rw [hba, hba2, hbb, hbb2, hbc, hbc2, hbd, hbd2]
     simp
+
+/-- **C4b.1b (`os_net_zone_v4` out-of-range octets)**:
+any octet `< 0` or `> 255` fails closed to `some 0` (reserved). -/
+theorem capstone_c4b_net_zone_v4_oob (a b c d : W)
+    (hoob : a.toInt < 0 ∨ 255 < a.toInt ∨ b.toInt < 0 ∨ 255 < b.toInt ∨
+            c.toInt < 0 ∨ 255 < c.toInt ∨ d.toInt < 0 ∨ 255 < d.toInt) :
+    os_net_zone_v4 a b c d = some (0 : W) := by
+  have hcond : ((BitVec.slt a (0 : W)) || ((BitVec.slt (255 : W) a) ||
+      ((BitVec.slt b (0 : W)) || ((BitVec.slt (255 : W) b) ||
+      ((BitVec.slt c (0 : W)) || ((BitVec.slt (255 : W) c) ||
+      ((BitVec.slt d (0 : W)) || (BitVec.slt (255 : W) d)))))))) = true := by
+    simp only [Bool.or_eq_true, BitVec.slt_eq_decide, decide_eq_true_eq]
+    rcases hoob with h | h | h | h | h | h | h | h <;> simp [h]
+  unfold os_net_zone_v4
+  rw [hcond]
+  rfl
 
 /-- **C4b.2 (`os_net_prov_ok` exact characterization)**:
 `os_net_prov_ok dom_hwm dom_fhwm dom_sinks req_sink = some 1` iff all bounds hold,
@@ -390,19 +426,41 @@ structure CapstoneDomPolicy where
   hasNetBrokerEp : Bool
   netGrantCount : Nat
 
-/-- Primary 5-service `CAPSTONE-KVM-V1` policy table:
-`files (3)`, `alien-pic (6)`, `desktop (14)`, `blk_drv (40)`, `nic_drv (46)`. -/
+/-- Primary 5-service `CAPSTONE-KVM-V1` policy table (synced 1-to-1 with `CAP_SVC_TABLE`
+and `CAP_DOMAIN_UNTRUSTED` emitted by `tools/os_capstone_pack.aln`):
+`files (3)`, `alien-pic (6)`, `desktop (14)`, `blk_drv (40, untrusted=1)`, `nic_drv (46, untrusted=1)`. -/
 def capstonePrimaryPolicy : List CapstoneDomPolicy :=
   [ { domId := 3,  untrusted := 0, hasDma := false, hasMmio := false, hasIrq := false, hasGpu := false, hasInp := false, hasNetBrokerEp := false, netGrantCount := 0 },
     { domId := 6,  untrusted := 0, hasDma := false, hasMmio := false, hasIrq := false, hasGpu := false, hasInp := false, hasNetBrokerEp := true,  netGrantCount := 1 },
     { domId := 14, untrusted := 0, hasDma := false, hasMmio := false, hasIrq := false, hasGpu := true,  hasInp := true,  hasNetBrokerEp := false, netGrantCount := 0 },
-    { domId := 40, untrusted := 0, hasDma := true,  hasMmio := true,  hasIrq := true,  hasGpu := false, hasInp := false, hasNetBrokerEp := false, netGrantCount := 0 },
-    { domId := 46, untrusted := 0, hasDma := false, hasMmio := true,  hasIrq := true,  hasGpu := false, hasInp := false, hasNetBrokerEp := true,  netGrantCount := 0 } ]
+    { domId := 40, untrusted := 1, hasDma := true,  hasMmio := true,  hasIrq := true,  hasGpu := false, hasInp := false, hasNetBrokerEp := false, netGrantCount := 0 },
+    { domId := 46, untrusted := 1, hasDma := false, hasMmio := true,  hasIrq := true,  hasGpu := false, hasInp := false, hasNetBrokerEp := true,  netGrantCount := 0 } ]
 
 /-- Negative-probe 6-service `CAPSTONE-KVM-V1` policy table (adds `alien-ai (13)` untrusted). -/
 def capstoneNegProbePolicy : List CapstoneDomPolicy :=
   capstonePrimaryPolicy ++
   [ { domId := 13, untrusted := 1, hasDma := false, hasMmio := false, hasIrq := false, hasGpu := false, hasInp := false, hasNetBrokerEp := true, netGrantCount := 0 } ]
+
+/-- Fixed kernel ObjectTable IDs (synced 1-to-1 with `kernel.h` and `kcapstone.h`). -/
+def objConsole : Nat := 0
+def objSpawn : Nat := 1
+def objBlk : Nat := 2
+def objNet : Nat := 3
+def objIrqBlk : Nat := 4
+def objIrqNet : Nat := 5
+def objDma : Nat := 6
+def objShared : Nat := 7
+def objNetbroker : Nat := 8
+def objConsent : Nat := 9
+def objGpu : Nat := 10
+def objInp : Nat := 11
+def objKindNetbroker : Nat := 9
+def objDom (d : Nat) : Nat := 16 + d
+
+/-- Ordered list of fixed kernel ObjectTable IDs `0..11`. -/
+def capstoneFixedObjIds : List Nat :=
+  [objConsole, objSpawn, objBlk, objNet, objIrqBlk, objIrqNet,
+   objDma, objShared, objNetbroker, objConsent, objGpu, objInp]
 
 /-- Check pairwise distinctness of a `List Nat`. -/
 def allDistinctNat : List Nat → Bool
@@ -437,11 +495,17 @@ theorem capstone_c5_policy_join_neg_probe :
   decide
 
 /-- **C5c (`ObjectTable` ID Disjointness)**:
-fixed kernel object IDs `0..11` (with `OBJ_NETBROKER = 8`, kind `9`) are pairwise disjoint
-from every `OBJ_DOM(d) = 16 + d` for all domain IDs `d : Nat`. -/
+exact pinned fixed kernel object IDs (`0..11`, `OBJ_NETBROKER = 8`, `OBJ_KIND_NETBROKER = 9`)
+are pairwise distinct and disjoint from `OBJ_DOM(d) = 16 + d` for all domain IDs `d : Nat`. -/
 theorem capstone_c5_obj_ids_disjoint (oid d : Nat) (hfixed : oid ≤ 11) :
-    oid ≠ 16 + d ∧ (8 : Nat) ≤ 11 ∧ (8 : Nat) ≠ 16 + d := by
-  omega
+    allDistinctNat capstoneFixedObjIds = true ∧
+    capstoneFixedObjIds = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] ∧
+    objNetbroker = 8 ∧
+    objKindNetbroker = 9 ∧
+    oid ≠ objDom d ∧ objNetbroker ≠ objDom d := by
+  refine ⟨rfl, rfl, rfl, rfl, ?_, ?_⟩
+  · unfold objDom; omega
+  · unfold objDom objNetbroker; omega
 
 /-! ## Section 4: C6a Consent-Mint Admission & Positive Witness -/
 
@@ -632,38 +696,89 @@ by clearing `flags` and `rights` to `0` and bumping `slot_epoch` (saturated at `
 theorem capstone_c6b_export_admit_sound (tbl objs tbl' : Slice) (args : Slice)
     (h : capstone_export_admit tbl objs args = some ((1 : W), tbl')) :
     (1024 : Int) ≤ tbl.len.toInt ∧ (688 : Int) ≤ args.len.toInt ∧
+    (∃ dom_untrusted cap_zones req_zone lo_dev : W,
+      args.load (312 : W) 0 8 = some dom_untrusted ∧
+      args.load (376 : W) 0 8 = some cap_zones ∧
+      args.load (432 : W) 0 8 = some req_zone ∧
+      args.load (456 : W) 0 8 = some lo_dev ∧
+      os_net_zone_ok req_zone cap_zones dom_untrusted lo_dev = some (1 : W)) ∧
     capstone_export_tx_ok args = some (1 : W) ∧
     (∃ req_zone obj_cls chunk_len : W,
       args.load (432 : W) 0 8 = some req_zone ∧
       args.load (496 : W) 0 8 = some obj_cls ∧
       args.load (672 : W) 0 8 = some chunk_len ∧
       (1 : Int) ≤ chunk_len.toInt ∧ chunk_len.toInt ≤ 1400 ∧
-      (req_zone ≠ (1 : W) → obj_cls.toInt < 2)) := by
+      (req_zone ≠ (1 : W) → obj_cls.toInt < 2)) ∧
+    (∃ handle se : W, ∃ tbl1 tbl2 : Slice,
+      args.load (0 : W) 0 8 = some handle ∧
+      let off := (handle &&& (4294967295 : W)) <<< 5
+      tbl.load (off + (20 : W)) 0 4 = some se ∧
+      tbl.store (off + (26 : W)) 0 2 (0 : W) = some tbl1 ∧
+      tbl1.store (off + (16 : W)) 0 4 (0 : W) = some tbl2 ∧
+      tbl2.store (off + (20 : W)) 0 4
+        (if BitVec.slt se (2147483647 : W) then se + (1 : W) else (2147483647 : W)) = some tbl') := by
   unfold capstone_export_admit at h; dsimp only at h
   rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨hlen, h⟩
   · cases h
   · simp only [Bool.or_eq_false_iff, slt_eq_false_iff] at hlen
+    rw [option_bind_eq_some] at h; rcases h with ⟨handle, h_handle, h⟩
     repeat (rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩)
     rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨_, h⟩
     · cases h
-    · repeat (rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩)
+    · rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨dom_untrusted, h_du, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨req_zone, h_rz, h⟩
+      repeat (rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩)
       rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨_, h⟩
       · cases h
       · rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
         rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨_, h⟩
         · cases h
-        · repeat (rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩)
-          rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨_, h⟩
+        · rw [option_bind_eq_some] at h; rcases h with ⟨cap_zones, h_cz, h⟩
+          rw [option_bind_eq_some] at h; rcases h with ⟨lo_dev, h_lo, h⟩
+          rw [option_bind_eq_some] at h; rcases h with ⟨cl_z, hcl_z, h⟩
+          rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨hz_ok, h⟩
           · cases h
-          · rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨_, h⟩
+          · have hz1 : cl_z = (1 : W) := (bne_eq_false_iff _ _).mp hz_ok
+            rw [hz1] at hcl_z
+            rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨_, h⟩
             · cases h
             · rw [option_bind_eq_some] at h; rcases h with ⟨cl_tx, hcl_tx, h⟩
-              rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨htx_ok, _⟩
+              rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨htx_ok, h⟩
               · cases h
               · have htx1 : cl_tx = (1 : W) := (bne_eq_false_iff _ _).mp htx_ok
-                subst htx1
-                have htxg := export_tx_ok_guards args hcl_tx
-                exact ⟨hlen.1, hlen.2, hcl_tx, htxg.2⟩
+                rw [htx1] at hcl_tx
+                rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨_, h⟩
+                · cases h
+                · rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨_, h⟩
+                  · cases h
+                  · rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+                    rw [option_bind_eq_some] at h; rcases h with ⟨se, h_se, h⟩
+                    repeat (rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩)
+                    rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨_, h⟩
+                    · cases h
+                    · rw [option_bind_eq_some] at h; rcases h with ⟨_, _, h⟩
+                      rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨_, h⟩
+                      · cases h
+                      · rw [option_bind_eq_some] at h; rcases h with ⟨tbl1, hst1, h⟩
+                        rw [option_bind_eq_some] at h; rcases h with ⟨tbl2, hst2, h⟩
+                        rw [option_bind_eq_some] at h; rcases h with ⟨tbl3, hst3, h⟩
+                        cases h
+                        have htxg := export_tx_ok_guards args hcl_tx
+                        exact ⟨hlen.1, hlen.2,
+                          ⟨dom_untrusted, cap_zones, req_zone, lo_dev, h_du, h_cz, h_rz, h_lo, hcl_z⟩,
+                          hcl_tx, htxg.2,
+                          ⟨handle, se, tbl1, tbl2, h_handle, h_se, hst1, hst2, hst3⟩⟩
 
 /-- **C6b.2 (Export Denial Zero-Burn)**:
 ANY denial `capstone_export_admit tbl objs args = some (0, tbl')` satisfies `tbl' = tbl`
@@ -817,10 +932,48 @@ def c6bGoodArgsWord (i : Nat) : W :=
 def c6bArgsWith (idx : Nat) (val : W) : Slice :=
   mkWordSlice (688 : W) (fun i => if i == idx then val else c6bGoodArgsWord i)
 
-/-- **C6b.3 (Export Positive Witness)**: `alien-pic (6)` exporting to `10.42.0.1:4242` is admitted. -/
+/-- Mutate two word indices of `c6bGoodArgsWord`. -/
+def c6bArgsWith2 (idx1 : Nat) (val1 : W) (idx2 : Nat) (val2 : W) : Slice :=
+  mkWordSlice (688 : W) (fun i => if i == idx1 then val1 else if i == idx2 then val2 else c6bGoodArgsWord i)
+
+/-- Concrete post-burn `tbl'` obtained from `c6bGoodTbl` after burning slot 0
+(`flags = 0`, `rights = 0`, `slot_epoch = 2`). -/
+def c6bPostBurnTbl : Slice :=
+  match c6bGoodTbl.store (26 : W) 0 2 (0 : W) with
+  | some t1 =>
+    match t1.store (16 : W) 0 4 (0 : W) with
+    | some t2 =>
+      match t2.store (20 : W) 0 4 (2 : W) with
+      | some t3 => t3
+      | none => c6bGoodTbl
+    | none => c6bGoodTbl
+  | none => c6bGoodTbl
+
+/-- Concrete already-consumed `tbl` (slot 0 has `flags = 0`, `rights = 1`, `se = 1`). -/
+def c6bConsumedTbl : Slice :=
+  mkWordSlice (1024 : W) (fun i =>
+    match i with
+    | 0 => (0 : W)
+    | 1 => (1 : W)
+    | 2 => (1 : W) ||| ((1 : W) <<< 32)
+    | 3 => (0 : W)
+    | _ => (0 : W))
+
+/-- **C6b.3 (Export Positive Witness)**: `alien-pic (6)` exporting to `10.42.0.1:4242` is admitted
+and yields the exact post-burn `c6bPostBurnTbl` with `flags = 0`, `rights = 0`, and `slot_epoch = 2`. -/
 theorem capstone_c6b_export_positive_witness :
-    ∃ tbl', capstone_export_admit c6bGoodTbl c6bGoodObjs (mkWordSlice (688 : W) c6bGoodArgsWord) = some ((1 : W), tbl') :=
-  ⟨_, rfl⟩
+    capstone_export_admit c6bGoodTbl c6bGoodObjs (mkWordSlice (688 : W) c6bGoodArgsWord) =
+      some ((1 : W), c6bPostBurnTbl) ∧
+    c6bPostBurnTbl.load (26 : W) 0 2 = some (0 : W) ∧
+    c6bPostBurnTbl.load (16 : W) 0 4 = some (0 : W) ∧
+    c6bPostBurnTbl.load (20 : W) 0 4 = some (2 : W) :=
+  ⟨rfl, rfl, rfl, rfl⟩
+
+/-- **C6b.3b (Export Replay Denied)**: a 2nd `capstone_export_admit` call against the exact
+post-burn `c6bPostBurnTbl` is rejected (`some (0, c6bPostBurnTbl)`). -/
+theorem capstone_c6b_export_replay_denied :
+    capstone_export_admit c6bPostBurnTbl c6bGoodObjs (mkWordSlice (688 : W) c6bGoodArgsWord) =
+      some ((0 : W), c6bPostBurnTbl) := rfl
 
 /-- **C6b.4 (Export Rejects `obj_cls = 2`)**: secret-class object (`obj_cls = 2`) is rejected without burn. -/
 theorem capstone_c6b_export_rejects_cls2 :
@@ -842,6 +995,34 @@ theorem capstone_c6b_export_rejects_bad_port :
 theorem capstone_c6b_export_rejects_stale_stream :
     capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith 68 (2 : W)) = some ((0 : W), c6bGoodTbl) := rfl
 
+/-- **C6b.9 (Export Rejects Untrusted Domain)**: `dom_untrusted = 1` is rejected without burn. -/
+theorem capstone_c6b_export_rejects_untrusted :
+    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith 39 (1 : W)) = some ((0 : W), c6bGoodTbl) := rfl
+
+/-- **C6b.10 (Export Rejects Loopback Disabled)**: `req_zone = 1` with `lo_dev = 0` (even when
+`cap_zones = 3` includes loopback) is rejected without burn. -/
+theorem capstone_c6b_export_rejects_loopback_disabled :
+    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith2 47 (3 : W) 54 (1 : W)) = some ((0 : W), c6bGoodTbl) := rfl
+
+/-- **C6b.11 (Export Rejects Zone Mask Mismatch)**: `cap_zones = 4` (missing bit `2` for private zone)
+is rejected without burn. -/
+theorem capstone_c6b_export_rejects_zone_mask :
+    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith 47 (4 : W)) = some ((0 : W), c6bGoodTbl) := rfl
+
+/-- **C6b.12 (Export Rejects `obj_cls = 3`)**: top-secret object (`obj_cls = 3`) is rejected without burn. -/
+theorem capstone_c6b_export_rejects_cls3 :
+    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith 62 (3 : W)) = some ((0 : W), c6bGoodTbl) := rfl
+
+/-- **C6b.13 (Export Rejects Budget Exhausted)**: `bytes_sent = 1400` (`max_bytes - bytes_sent < chunk_len`)
+is rejected without burn. -/
+theorem capstone_c6b_export_rejects_budget_exhausted :
+    capstone_export_admit c6bGoodTbl c6bGoodObjs (c6bArgsWith 83 (1400 : W)) = some ((0 : W), c6bGoodTbl) := rfl
+
+/-- **C6b.14 (Export Rejects Already-Consumed Slot)**: slot with `flags = 0` is rejected without mutation. -/
+theorem capstone_c6b_export_rejects_consumed :
+    capstone_export_admit c6bConsumedTbl c6bGoodObjs (mkWordSlice (688 : W) c6bGoodArgsWord) =
+      some ((0 : W), c6bConsumedTbl) := rfl
+
 /-! ## Section 6: C7 Universal Untrusted-Domain SSRF Impossibility -/
 
 /-- Helper: `os_net_zone_ok z cap_zones 1 lo_dev = some 0` whenever `z ∈ {0, 1, 2}`. -/
@@ -857,7 +1038,9 @@ private theorem net_zone_ok_untrusted_rejects_012 (z cap_zones lo_dev : W)
 for EVERY RFC1918 (`10/8`, `172.16/12`, `192.168/16`), RFC6598 (`100.64/10`),
 cloud-metadata (`169.254/16`), and loopback (`127/8`) IPv4 address `(a, b, c, d)`
 and EVERY `cap_zones` and `lo_dev`, `os_net_zone_v4` classifies it into `{0, 1, 2}`
-and `os_net_zone_ok` unconditionally returns `some 0` for `untrusted = 1`. -/
+and `os_net_zone_ok` unconditionally returns `some 0` for `untrusted = 1`.
+Note: mapping a caller-supplied IPv4 address to `req_zone` via `os_net_zone_v4` before
+invoking `os_net_dial_allowed_core` or `capstone_export_admit` is a broker C-glue obligation. -/
 theorem capstone_c7_untrusted_ssrf_impossible (a b c d cap_zones lo_dev : W)
     (hssrf :
       a = (10 : W) ∨
@@ -910,5 +1093,41 @@ theorem capstone_c7_untrusted_ssrf_impossible (a b c d cap_zones lo_dev : W)
   rcases hz with ⟨z, hz_eq, hz_val⟩
   rw [hz_eq]
   exact net_zone_ok_untrusted_rejects_012 z cap_zones lo_dev hz_val
+
+/-- **C7b (Dial Untrusted SSRF Rejection)**:
+composing `capstone_c4b_dial_implies_zone_and_prov` and `net_zone_ok_untrusted_rejects_012`,
+any dial request with `dom_untrusted = 1` (offset 120) and `req_zone ∈ {0, 1, 2}` (offset 248)
+cannot be admitted by `os_net_dial_allowed_core`.
+Note: mapping the destination IPv4 address to `req_zone` via `os_net_zone_v4` is a broker C-glue obligation. -/
+theorem capstone_c7_dial_untrusted_rejects (args : Slice) (z : W)
+    (hu : args.load (120 : W) 0 8 = some (1 : W))
+    (hz : args.load (248 : W) 0 8 = some z)
+    (hz012 : z = (0 : W) ∨ z = (1 : W) ∨ z = (2 : W)) :
+    os_net_dial_allowed_core args ≠ some (1 : W) := by
+  intro h
+  rcases (capstone_c4b_dial_implies_zone_and_prov args h).2 with
+    ⟨du, _, _, _, cz, rz, ld, hdu, _, _, _, _, hrz, _, hzo, _⟩
+  rw [hu] at hdu; cases hdu
+  rw [hz] at hrz; cases hrz
+  rw [net_zone_ok_untrusted_rejects_012 z cz ld hz012] at hzo
+  cases hzo
+
+/-- **C7c (Export Untrusted SSRF Rejection)**:
+composing `capstone_c6b_export_admit_sound` and `net_zone_ok_untrusted_rejects_012`,
+any export request with `dom_untrusted = 1` (offset 312) and `req_zone ∈ {0, 1, 2}` (offset 432)
+cannot be admitted by `capstone_export_admit` for any `tbl`, `objs`, `tbl'`.
+Note: mapping the destination IPv4 address to `req_zone` via `os_net_zone_v4` is a broker C-glue obligation. -/
+theorem capstone_c7_export_untrusted_rejects (args : Slice) (z : W)
+    (hu : args.load (312 : W) 0 8 = some (1 : W))
+    (hz : args.load (432 : W) 0 8 = some z)
+    (hz012 : z = (0 : W) ∨ z = (1 : W) ∨ z = (2 : W)) :
+    ∀ (tbl objs tbl' : Slice), capstone_export_admit tbl objs args ≠ some ((1 : W), tbl') := by
+  intro tbl objs tbl' h
+  rcases (capstone_c6b_export_admit_sound tbl objs tbl' args h).2.2.1 with
+    ⟨du, cz, rz, ld, hdu, _, hrz, _, hzo⟩
+  rw [hu] at hdu; cases hdu
+  rw [hz] at hrz; cases hrz
+  rw [net_zone_ok_untrusted_rejects_012 z cz ld hz012] at hzo
+  cases hzo
 
 end AlienOSCapstoneBridge
