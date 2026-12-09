@@ -3295,6 +3295,24 @@
       (ck "fuzz-inputd-rr-wm-resync-48-steps" (fuzz-inputd id0 777 1000 1 48))
       (ck "fuzz-sensor-revoked-tickets-48-steps" (fuzz-sensor-permits st-on nil 9001 200 48)))))
 
+;; Verify Typed Alien-S S2 NVMe ring leaf source AST parses cleanly into expected layout and leaves.
+(def- test-nvme-s2-forms () -> (list (pair str bool))
+  (let* ((src (nvme/nvme-s2-forms))
+         (parsed (parse-lisp src))
+         (forms (if (and (pairp parsed) (pairp (car parsed))) (car parsed) nil))
+         (n-forms (len forms))
+         (nm0 (if (fx>= n-forms 4) (str (nth 1 (nth 0 forms))) ""))
+         (nm1 (if (fx>= n-forms 4) (str (nth 1 (nth 1 forms))) ""))
+         (nm2 (if (fx>= n-forms 4) (str (nth 1 (nth 2 forms))) ""))
+         (nm3 (if (fx>= n-forms 4) (str (nth 1 (nth 3 forms))) "")))
+    (list
+      (ck "nvme-s2-forms-ast"
+          (and (fx= n-forms 4)
+               (equal nm0 "nvmes2ringhdr")
+               (equal nm1 "nvme_q_init_s2")
+               (equal nm2 "nvme_sqe_digest_s2")
+               (equal nm3 "nvme_qd1_step_s2"))))))
+
 ;; Self-contained USB/HID/inputd/Sensor test entrypoint (unions cleanly with ahal-6-nvme).
 (def run-usb-sensor-tests () -> (vec i64) !io
   (let* ((s1 (run-section "xhci-bringup" (test-xhci-bringup)))
@@ -3312,14 +3330,15 @@
          (s13 (run-section "erst-replug-order-regressions" (test-erst-replug-order-regressions)))
          (s14 (run-section "xhci-1seg-contract" (test-xhci-1seg-contract-regression)))
          (s15 (run-section "drivers-fuzz" (test-drivers-fuzz)))
+         (s16 (run-section "nvme-s2-forms" (test-nvme-s2-forms)))
          (tot (fx+ (fx+ (fx+ (fx+ (at s1 0) (at s2 0)) (fx+ (at s3 0) (at s4 0)))
                         (fx+ (fx+ (at s5 0) (at s6 0)) (fx+ (at s7 0) (at s8 0))))
                    (fx+ (fx+ (fx+ (at s9 0) (at s10 0)) (fx+ (at s11 0) (at s12 0)))
-                        (fx+ (fx+ (at s13 0) (at s14 0)) (at s15 0)))))
+                        (fx+ (fx+ (at s13 0) (at s14 0)) (fx+ (at s15 0) (at s16 0))))))
          (fls (fx+ (fx+ (fx+ (fx+ (at s1 1) (at s2 1)) (fx+ (at s3 1) (at s4 1)))
                         (fx+ (fx+ (at s5 1) (at s6 1)) (fx+ (at s7 1) (at s8 1))))
                    (fx+ (fx+ (fx+ (at s9 1) (at s10 1)) (fx+ (at s11 1) (at s12 1)))
-                        (fx+ (fx+ (at s13 1) (at s14 1)) (at s15 1))))))
+                        (fx+ (fx+ (at s13 1) (at s14 1)) (fx+ (at s15 1) (at s16 1)))))))
     (vec tot fls)))
 
 ;; Run both NVMe/FsBackend/NIC and xHCI/HID/inputd/Sensor driver suites.
