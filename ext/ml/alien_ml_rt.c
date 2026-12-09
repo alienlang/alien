@@ -1247,6 +1247,7 @@ static void send_ok_u64(int fd, uint64_t req_id, uint64_t val) {
 #include "rt_cuda_cluster_migrate.h"
 #include "rt_cuda_serve_ext.h"
 #include "rt_cuda_w8a8.h"
+#include "rt_quant_matmul.h"
 #include "rt_cuda_sparse24.h"
 #include "rt_cuda_qwen3_moe.h"
 #include "rt_cuda_awq_gptq.h"
@@ -2067,6 +2068,48 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
         return rt_dispatch_qgemm(st, toks[1], rt_lookup_handle(st, ha), rt_lookup_handle(st, hqw),
                                  rt_lookup_handle(st, hsc), m, n, k, out_h, errcode, errbuf, errsz);
     }
+    if (strcmp(verb, "QUANT_MATMUL") == 0) {
+        if (ntoks != 11) {
+            strcpy(errcode, "BAD_ARGS");
+            snprintf(errbuf, errsz, "QUANT_MATMUL expects 10 args: mode A W w_scale a_scale|none bias|none M N K out_dtype");
+            return false;
+        }
+        uint32_t qmode = 0;
+        RtDtype odt = DT_F32;
+        uint64_t ha = 0, hw = 0, hws = 0, has = 0, hbias = 0;
+        if (!rt_qm_parse_mode(toks[1], &qmode) || !rt_parse_dtype(toks[10], &odt)) {
+            strcpy(errcode, "BAD_ARGS");
+            snprintf(errbuf, errsz, "bad QUANT_MATMUL mode or out_dtype");
+            return false;
+        }
+        if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &ha, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[3], in_batch, reg_h, cur_op, &hw, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[4], in_batch, reg_h, cur_op, &hws, errcode, errbuf, errsz)) return false;
+        if (strcmp(toks[5], "none") != 0 && strcmp(toks[5], "0") != 0) {
+            if (!resolve_ref(st, toks[5], in_batch, reg_h, cur_op, &has, errcode, errbuf, errsz)) return false;
+        }
+        if (strcmp(toks[6], "none") != 0 && strcmp(toks[6], "0") != 0) {
+            if (!resolve_ref(st, toks[6], in_batch, reg_h, cur_op, &hbias, errcode, errbuf, errsz)) return false;
+        }
+        int64_t m = 0, n = 0, k = 0;
+        if (!rt_parse_i64(toks[7], &m) || !rt_parse_i64(toks[8], &n) || !rt_parse_i64(toks[9], &k)) {
+            strcpy(errcode, "BAD_ARGS");
+            snprintf(errbuf, errsz, "bad QUANT_MATMUL dims");
+            return false;
+        }
+        RtSlot *sa = rt_lookup_handle(st, ha);
+        RtSlot *sw = rt_lookup_handle(st, hw);
+        RtSlot *sws = rt_lookup_handle(st, hws);
+        RtSlot *sas = has ? rt_lookup_handle(st, has) : NULL;
+        RtSlot *sbias = hbias ? rt_lookup_handle(st, hbias) : NULL;
+        if (!sa || !sw || !sws || (has && !sas) || (hbias && !sbias)) {
+            strcpy(errcode, "ERR_STALE_HANDLE");
+            snprintf(errbuf, errsz, "stale handle in QUANT_MATMUL");
+            return false;
+        }
+        return rt_op_quant_matmul(st, qmode, sa, sw, sws, sas, sbias, m, n, k, odt,
+                                  out_h, errcode, errbuf, errsz);
+    }
     /* GGML block formats (rt_qdecode.h): QD_PACK_W / QD_PACK_S <fmt> <raw> <n> <k> <heads>. */
     if (strcmp(verb, "QD_PACK_W") == 0 || strcmp(verb, "QD_PACK_S") == 0) {
         if (ntoks != 6) {
@@ -2798,7 +2841,8 @@ static bool is_compute_verb(const char *v) {
         case 'P':
             return strcmp(v, "PAGED_ATTN") == 0 || strcmp(v, "PADDED_TO_JAGGED") == 0;
         case 'Q':
-            return strcmp(v, "QGEMM") == 0 || strcmp(v, "QUANT_PACK_W") == 0 ||
+            return strcmp(v, "QGEMM") == 0 || strcmp(v, "QUANT_MATMUL") == 0 ||
+                   strcmp(v, "QUANT_PACK_W") == 0 ||
                    strcmp(v, "QUANT_PACK_S") == 0 || strcmp(v, "QD_PACK_W") == 0 ||
                    strcmp(v, "QD_PACK_S") == 0 || strcmp(v, "QGATHER") == 0 ||
                    strcmp(v, "QD_QUANTIZE") == 0 || fp_verb(v);
@@ -3246,7 +3290,7 @@ static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_id,
     bool did_commit_sync = false;
 
     bool use_cuda_events = false;
-    if (st->is_cuda && st->cu.loaded && !st->cu.is_capturing && st->cu.has_batch_events && st->cu.cuEventRecord) {
+    if (st->is_cuda && st->cu.loaded && !rt_cuda_any_capturing(st) && st->cu.has_batch_events && st->cu.cuEventRecord) {
         if (st->cu.cuEventRecord(st->cu.ev_start, st->cu.stream) == CUDA_SUCCESS) {
             use_cuda_events = true;
         }
@@ -3433,13 +3477,13 @@ static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_id,
     goto cleanup;
 
 batch_failed:
-    if (st->is_cuda && !did_commit_sync && !st->poisoned && !st->cu.is_capturing) (void)rt_cuda_sync(st);
+    if (st->is_cuda && !did_commit_sync && !st->poisoned && !rt_cuda_any_capturing(st)) (void)rt_cuda_sync(st);
     for (uint64_t j = 0; j < k; ++j) {
         if (reg_h[j]) rt_free_slot_idx(st, rt_handle_slot(reg_h[j]));
     }
     /* Mid-capture, kernel writes to external handles were only recorded, never executed, and
      * send_err aborts the capture: that is not a mutation that requires poisoning. */
-    if ((mutated_external && !st->cu.is_capturing) || st->poisoned) {
+    if ((mutated_external && !rt_cuda_any_capturing(st)) || st->poisoned) {
         st->poisoned = true;
         send_err(fd, req_id, failed_at, "ERR_SESSION_POISONED",
                  errbuf[0] ? errbuf : "post-mutation batch failure");
@@ -3727,6 +3771,7 @@ static void rt_cgraph_prepare_all(RtState *st) {
     rt_cuda_w4_turbo_prepare_capture(st);
     rt_cuda_mxfp4_prepare_capture(st);
     rt_cuda_w8a8_prepare_capture(st);
+    if (!st->cu.is_mock) rt_quant_matmul_prepare_capture(st);
     rt_cuda_sp24_prepare_capture(st);
     rt_cuda_qs_prepare_capture(st);
     rt_cuda_rq_prepare_capture(st);
