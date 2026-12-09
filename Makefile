@@ -1237,8 +1237,9 @@ verify-alienfs: build/alien-compiler build/alien build/alien-lean build/alien-ru
 # lean -DwarningAsError=true, 100% #print axioms, byte-exact Appendix D witnesses, runtime mutation gate, B0
 # bounds and B4/B15/B16/B22 sequences, negative tests), then tests/run_os_bpk_codec_test.aln (the boot-pkg codecs,
 # BlobRef streaming, SIG-HYBRID-1, the boot KDF, the os_init policy checks and tools/scripts/alien-pkg.aln against
-# every Appendix C vector they own), then tests/run_os_vboot_test.aln (the AOSC codec, selection table, transitions,
-# and dual-mirror crash-cut simulation of lib/os_boot_ctl.aln). FAILS, exit 1, if lean is missing from PATH.
+# every Appendix C vector they own), then tests/run_os_vboot_test.aln (lib/os_boot_ctl.aln AOSC codec, selection,
+# transitions, BootBackend execution over the shared AlienFS NOR SimMedia fixture, FloorPort sequencing, anchor-copy
+# planner, and lib/os_keystore_be.aln + lib/os_keystore_sim.aln). FAILS, exit 1, if lean is missing from PATH.
 verify-alienboot: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
