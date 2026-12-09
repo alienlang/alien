@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 177 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 179 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -742,8 +742,9 @@ def xa_be_a64_ccsw_setup_ok_p(xs, d16, d17, df):
             return xa_be_a64_ccsw_setup_ok_p(tail(xs), (d16 if al_truthy(d16) else xa_be_a64_peep_kills_gpr_p(ins, 16)), (d17 if al_truthy(d17) else xa_be_a64_peep_kills_gpr_p(ins, 17)), (df if al_truthy(df) else xa_be_a64_peep_flag_sink_p(op)))
 
 # Split a cold block starting right after `(lbl L_cold)` into a cold-block spec:
-# - `(list 'trap lbl setup callee rest-after)` for noreturn trap blocks, or
-# - `(list 'cold lbl setup callee post term-ins uses-fp-p rest-after)` for single cold-call blocks, or nil.
+# - `(list 'trap lbl setup callee rest-after bl-ins)` for noreturn trap blocks, or
+# - `(list 'cold lbl setup callee post term-ins uses-fp-p rest-after bl-ins)` for single cold-call blocks, or nil
+# (`bl-ins` the original call instruction, re-emitted as the same object; `callee` is it while parsing).
 def xa_be_a64_ccsw_parse_cold_blk(lbl, xs, seen_bl, setup_rev, callee, post_rev, uses_fp, k):
     if ((xs is None) or (k > 26)):
         return None
@@ -760,13 +761,13 @@ def xa_be_a64_ccsw_parse_cold_blk(lbl, xs, seen_bl, setup_rev, callee, post_rev,
                 pairp(r1) and
                 al_eq(head(head(r1)), sym("brk"))):
                 if al_truthy(xa_be_a64_ccsw_setup_ok_p(reverse(setup_rev), None, None, None)):
-                    return [sym("trap"), lbl, reverse(setup_rev), tgt, tail(r1)]
+                    return [sym("trap"), lbl, reverse(setup_rev), tgt, tail(r1), ins]
                 else:
                     return None
             elif al_truthy(xa_be_a64_ccsw_cold_callee_p(tgt)):
                 setup = reverse(setup_rev)
                 if al_truthy(xa_be_a64_ccsw_setup_ok_p(setup, None, None, None)):
-                    return xa_be_a64_ccsw_parse_cold_blk(lbl, r1, True, setup, tgt, None, uses_fp, al_wrap((k + 1)))
+                    return xa_be_a64_ccsw_parse_cold_blk(lbl, r1, True, setup, ins, None, uses_fp, al_wrap((k + 1)))
                 else:
                     return None
             else:
@@ -774,7 +775,7 @@ def xa_be_a64_ccsw_parse_cold_blk(lbl, xs, seen_bl, setup_rev, callee, post_rev,
         elif (al_truthy(seen_bl) and
             al_eq(op, sym("b")) and
             al_truthy(xa_be_a64_peep_local_lbl_p(nth(1, ins)))):
-            return [sym("cold"), lbl, setup_rev, callee, reverse(post_rev), ins, uses_fp, r1]
+            return [sym("cold"), lbl, setup_rev, nth(1, callee), reverse(post_rev), ins, uses_fp, r1, callee]
         elif (al_truthy(seen_bl) and
             al_equal(ins, [sym("mov-rr"), 31, 29]) and
             pairp(r1) and
@@ -783,7 +784,17 @@ def xa_be_a64_ccsw_parse_cold_blk(lbl, xs, seen_bl, setup_rev, callee, post_rev,
             (al_eq(head(nth(1, r1)), sym("ret")) or
                 (al_eq(head(nth(1, r1)), sym("b")) and
                     (not al_truthy(xa_be_a64_peep_local_lbl_p(nth(1, nth(1, r1)))))))):
-            return [sym("cold"), lbl, setup_rev, callee, reverse(post_rev), nth(1, r1), uses_fp, tail(tail(r1))]
+            return [
+                sym("cold"),
+                lbl,
+                setup_rev,
+                nth(1, callee),
+                reverse(post_rev),
+                nth(1, r1),
+                uses_fp,
+                tail(tail(r1)),
+                callee
+            ]
         elif al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("bl")) or al_equal(__xar_k, sym("blr")) or al_equal(__xar_k, sym("br")) or al_equal(__xar_k, sym("b")) or al_equal(__xar_k, sym("b-far")) or al_equal(__xar_k, sym("bcond")) or al_equal(__xar_k, sym("bcond-far")) or al_equal(__xar_k, sym("cbz")) or al_equal(__xar_k, sym("cbz-far")) or al_equal(__xar_k, sym("cbnz")) or al_equal(__xar_k, sym("cbnz-far")) or al_equal(__xar_k, sym("tbz")) or al_equal(__xar_k, sym("tbz-far")) or al_equal(__xar_k, sym("tbnz")) or al_equal(__xar_k, sym("tbnz-far")) or al_equal(__xar_k, sym("ret")) or al_equal(__xar_k, sym("brk")) or al_equal(__xar_k, sym("svc")) or al_equal(__xar_k, sym("stp-pre")) or al_equal(__xar_k, sym("ldp-post")) else None))(op)):
             return None
         elif (not al_truthy(xa_be_a64_rcs_known_op_p(op))):
@@ -1171,13 +1182,22 @@ def xa_be_a64_ccsw_emit_bridge_a(cb, fr, cs_gc, cs_raw, remap_m, live_after, acc
     )
     __th_2 = xa_be_a64_ccsw_emit_saves(raw_saves, __th_1)
     __th_3 = xa_be_a64_ccsw_subst_list(setup, remap_m, __th_2)
-    __th_4 = cons([sym("bl"), callee], __th_3)
+    __th_4 = cons(xa_be_a64_ccsw_bl(cb, 8), __th_3)
     __th_5 = xa_be_a64_ccsw_emit_loads(gc_saves, __th_4)
     __th_6 = xa_be_a64_ccsw_emit_loads(raw_saves, __th_5)
     __th_7 = xa_be_a64_ccsw_subst_list(post, remap_m, __th_6)
     __th_8 = cons([sym("mov-rr"), 31, 29], __th_7)
     __th_9 = cons([sym("ldp-post"), 29, 30, 31, 2], __th_8)
     return cons(term, __th_9)
+
+# The call instruction of cold-block spec `cb`: its original object (element `k`) when kept, else a fresh
+# `bl callee` (the dump evidence binds calls by object identity).
+def xa_be_a64_ccsw_bl(cb, k):
+    o = (nth(k, cb) if (xa_list_len(cb) > k) else None)
+    if pairp(o):
+        return o
+    else:
+        return [sym("bl"), nth(3, cb)]
 
 # Emit all partitioned hot items and cold bridges onto reversed accumulator `acc`.
 def xa_be_a64_ccsw_emit_items(items, fr, pro, any_fp, cs_gc, cs_raw, remap_m, cold_live_m, acc):
@@ -1191,7 +1211,7 @@ def xa_be_a64_ccsw_emit_items(items, fr, pro, any_fp, cs_gc, cs_raw, remap_m, co
             a1 = cons(
                 [sym("brk"), 0],
                 cons(
-                    [sym("bl"), nth(3, it)],
+                    xa_be_a64_ccsw_bl(it, 5),
                     cons([sym("mov-rr"), 29, 31], cons([sym("stp-pre"), 29, 30, 31, -2], a0))
                 )
             )
@@ -1200,7 +1220,7 @@ def xa_be_a64_ccsw_emit_items(items, fr, pro, any_fp, cs_gc, cs_raw, remap_m, co
             if al_truthy(any_fp):
                 a0 = xa_rev_prepend(pro, cons([sym("lbl"), nth(1, it)], acc))
                 a1 = xa_rev_prepend(nth(2, it), a0)
-                a2 = cons([sym("bl"), nth(3, it)], a1)
+                a2 = cons(xa_be_a64_ccsw_bl(it, 8), a1)
                 a3 = xa_rev_prepend(nth(4, it), a2)
                 a4 = cons(nth(5, it), cons([sym("ldp-post"), 29, 30, 31, 2], cons([sym("mov-rr"), 31, 29], a3)))
                 return xa_be_a64_ccsw_emit_items(tail(items), fr, pro, any_fp, cs_gc, cs_raw, remap_m, cold_live_m, a4)
@@ -1507,7 +1527,7 @@ def xa_be_a64_find_shared_epi(ord, blks, rets, valtbl, hot_bid, first_cold, cold
             return xa_be_a64_find_shared_epi(tail(ord), blks, rets, valtbl, hot_bid, first_cold, cold_m)
 
 # Emit one function's prologue, entry parameter setup, lowered blocks, shared cold epilogue, and cold stubs.
-def xa_be_a64_emit_fn_body_ex(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, fn_lbl_map, data_map, blk_lbl_map, bmap, use_cnt_m, bjoin_m, emit_ord, has_sw_p, cmod1):
+def xa_be_a64_emit_fn_body_ex(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, fn_lbl_map, data_map, blk_lbl_map, bmap, use_cnt_m, bjoin_m, emit_ord, has_sw_p, cmod1, ev_p):
     fname = xa_air_fn_name(air_l_fn)
     fn_lbl = xa_be_a64_fn_lbl(fname, fn_lbl_map)
     fattrs = xa_air_fn_attrs(air_l_fn)
@@ -1545,18 +1565,23 @@ def xa_be_a64_emit_fn_body_ex(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_s
         head(jres),
         epi_info,
         cmod1,
-        no_tc_p
+        no_tc_p,
+        ev_p
     ]
     st0 = [None, None, tail(epi_r)]
     st1 = xa_be_a64_emit_prologue_opts(fn_lbl, entry_aliases, noguard_p, fr, st0)
     st2 = xa_be_a64_emit_entry_params(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, st1)
     st3 = xa_be_a64_lower_blks_loop(emit_ord, air_l_fn, ctx, st2)
-    ir_list = xa_rev_prepend(nth(0, st3), reverse(nth(1, st3)))
+    cold = reverse(nth(1, st3))
+    ir_list = xa_rev_prepend(
+        nth(0, st3),
+        (cons([sym("air-mark"), sym("cold")], cold) if al_truthy(ev_p) else cold)
+    )
     return cons(ir_list, nth(2, st3))
 
 # Emit one function's lowered AArch64 IR using default switch and bool-join settings.
 def xa_be_a64_emit_fn_body(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, fn_lbl_map, data_map, blk_lbl_map, bmap, use_cnt_m, emit_ord, cmod1):
-    return xa_be_a64_emit_fn_body_ex(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, fn_lbl_map, data_map, blk_lbl_map, bmap, use_cnt_m, None, emit_ord, True, cmod1)
+    return xa_be_a64_emit_fn_body_ex(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, fn_lbl_map, data_map, blk_lbl_map, bmap, use_cnt_m, None, emit_ord, True, cmod1, None)
 
 # Scan one AIR-L function's block terminators to check single-value return eligibility, returning `(cons ok-p tail-dep-lbls)`.
 def xa_be_a64_sv_scan_blks(blks, i, n, fn_lbl_map, deps):
@@ -3167,10 +3192,10 @@ def xa_be_a64_fmls_combine(fn):
 # MIR build plus allocation `(air-fn mir-res ra-res)` with optional NHR non-safepoint map and AArch64 IPRA leaf clobbers,
 # after every dual-width AVX2 select is sent to its 128-bit arm (xa-air-opt-lv-avx2-strip-fn: AArch64 has no 256-bit
 # vectors) and the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
-def xa_be_a64_ra_remat_nhr_ipra(air_fn00, fast_ra_p, check_p, target, fn_lbl_map, nhr_m, ipra_m):
+def xa_be_a64_ra_remat_nhr_ipra(air_fn00, fast_ra_p, check_p, target, fn_lbl_map, nhr_m, ipra_m, csp_on):
     air_fn0 = xa_be_a64_fmls_combine(xa_air_l_r1w_fn(xa_air_opt_lv_avx2_strip_fn(air_fn00)))
     air_fn = (air_fn0 if al_truthy(fast_ra_p) else xa_air_ra_remat_presplit(air_fn0, target))
-    mir0 = xa_be_a64_ipra_apply(xa_be_a64_build_mir_with_scan_nhr(air_fn, target, fn_lbl_map, nhr_m), air_fn, ipra_m)
+    mir0 = xa_be_a64_ipra_apply(xa_be_a64_build_mir_with_scan_nhr_csp(air_fn, target, fn_lbl_map, nhr_m, csp_on), air_fn, ipra_m)
     ra0 = (
         xa_air_ra_allocate_fast_opts(nth(0, mir0), target, check_p)
         if al_truthy(fast_ra_p)
@@ -3180,7 +3205,7 @@ def xa_be_a64_ra_remat_nhr_ipra(air_fn00, fast_ra_p, check_p, target, fn_lbl_map
     if (fn1 is None):
         return [air_fn, mir0, ra0]
     else:
-        mir1 = xa_be_a64_ipra_apply(xa_be_a64_build_mir_with_scan_nhr(fn1, target, fn_lbl_map, nhr_m), fn1, ipra_m)
+        mir1 = xa_be_a64_ipra_apply(xa_be_a64_build_mir_with_scan_nhr_csp(fn1, target, fn_lbl_map, nhr_m, csp_on), fn1, ipra_m)
         ra1 = xa_air_ra_allocate_opts(nth(0, mir1), target, check_p)
         if al_truthy(xa_air_ra_remat_better_p(ra0, ra1)):
             return [fn1, mir1, ra1]
@@ -3189,11 +3214,11 @@ def xa_be_a64_ra_remat_nhr_ipra(air_fn00, fast_ra_p, check_p, target, fn_lbl_map
 
 # `xa-be-a64-ra-remat` lowering direct calls to members of the NHR callee map `nhr-m` as non-safepoint calls.
 def xa_be_a64_ra_remat_nhr(air_fn0, fast_ra_p, check_p, target, fn_lbl_map, nhr_m):
-    return xa_be_a64_ra_remat_nhr_ipra(air_fn0, fast_ra_p, check_p, target, fn_lbl_map, nhr_m, None)
+    return xa_be_a64_ra_remat_nhr_ipra(air_fn0, fast_ra_p, check_p, target, fn_lbl_map, nhr_m, None, True)
 
 # MIR build plus allocation `(air-fn mir-res ra-res)` with optional AArch64 IPRA narrowed leaf call clobbers.
 def xa_be_a64_ra_remat_ipra(air_fn0, fast_ra_p, check_p, target, fn_lbl_map, ipra_m):
-    return xa_be_a64_ra_remat_nhr_ipra(air_fn0, fast_ra_p, check_p, target, fn_lbl_map, None, ipra_m)
+    return xa_be_a64_ra_remat_nhr_ipra(air_fn0, fast_ra_p, check_p, target, fn_lbl_map, None, ipra_m, True)
 
 # MIR build plus allocation `(air-fn mir-res ra-res)`: small constants live across a safepoint are first cloned at
 # their uses (xa-air-ra-remat-presplit); if the allocator still spills one, the function is re-lowered once with the
@@ -3253,7 +3278,28 @@ def xa_be_a64_compile_fn_with_tgt_sv_nhr_ipra(air_l_fn0, fn_lbl_map, data_map, c
             ]
         )
     else:
-        return xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nhr, ipra)
+        return xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nhr, ipra, None)
+
+# Dump-evidence compile of one AIR-L function (checked, no IPRA): the payload of xa-be-a64-compile-fn-with-tgt-sv-nhr
+# extended with the entry's ` (ev 1 ...)` text bound to the compiled AIR-L function (xa-be-a64-csp-bind-ev) and that
+# function itself, which the dump prints as its AIR-L.
+def xa_be_a64_compile_fn_ev(air_l_fn0, fn_lbl_map, data_map, cmod, target, sv_m, nhr):
+    fattrs = xa_air_fn_attrs(air_l_fn0)
+    if al_truthy(xa_air_v_has_attr_p(fattrs, "a64-aead-hw")):
+        fname = xa_air_fn_name(air_l_fn0)
+        ir = xa_a64_aead_leaf_ir(fname, xa_be_a64_fn_lbl(fname, fn_lbl_map))
+        return xa_air_ok([ir, cmod, [0, 0, 0, sym("fast")], xa_be_a64_mir_dump_ev(air_l_fn0, ir), air_l_fn0])
+    elif al_truthy(xa_air_v_has_attr_p(fattrs, "a64-media-hw")):
+        fname = xa_air_fn_name(air_l_fn0)
+        ir = xa_a64_media_leaf_ir(fname, xa_be_a64_fn_lbl(fname, fn_lbl_map))
+        return xa_air_ok([ir, cmod, [0, 0, 0, sym("fast")], xa_be_a64_mir_dump_ev(air_l_fn0, ir), air_l_fn0])
+    elif (al_truthy(xa_air_v_has_attr_p(fattrs, "hw-sha1")) and
+        al_truthy(xa_air_v_has_attr_p(fattrs, "noguard")) and
+        al_equal(xa_air_fn_name(air_l_fn0), "rt_sha1_blocks_shani")):
+        ir = xa_a64_sha1_hw_ir(xa_be_a64_fn_lbl("rt_sha1_blocks_shani", fn_lbl_map))
+        return xa_air_ok([ir, cmod, [0, 0, 0, sym("fast")], xa_be_a64_mir_dump_ev(air_l_fn0, ir), air_l_fn0])
+    else:
+        return xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, None, True, target, sv_m, nhr, None, True)
 
 # `xa-be-a64-compile-fn-with-tgt-sv` with no-heap-regs facts `nhr` (nil, `'local`, or a module NHR map).
 def xa_be_a64_compile_fn_with_tgt_sv_nhr(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nhr):
@@ -3265,11 +3311,11 @@ def xa_be_a64_compile_fn_with_tgt_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fa
 
 # Compile one AIR-L function body to peephole-optimized AArch64 IR with resolved NHR call facts `nhr` and optional IPRA state.
 # local
-def xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nhr, ipra):
+def xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nhr, ipra, ev_p):
     air_l_fn0b = (air_l_fn0 if al_truthy(fast_ra_p) else xa_be_a64_hoist_loop_consts(air_l_fn0))
     ipra_m = (None if (ipra is None) else ipra[1])
     ipra_lbl_m = (None if (ipra is None) else ipra[2])
-    rm = xa_be_a64_ra_remat_nhr_ipra(air_l_fn0b, fast_ra_p, check_p, target, fn_lbl_map, xa_be_a64_nhr_resolve(nhr, air_l_fn0b, cmod, fast_ra_p), ipra_m)
+    rm = xa_be_a64_ra_remat_nhr_ipra(air_l_fn0b, fast_ra_p, check_p, target, fn_lbl_map, xa_be_a64_nhr_resolve(nhr, air_l_fn0b, cmod, fast_ra_p), ipra_m, xa_be_a64_csp_mode_ok_p(cmod, fast_ra_p, fn_lbl_map))
     air_l_fn = nth(0, rm)
     mir_res = nth(1, rm)
     mfn = nth(0, mir_res)
@@ -3300,24 +3346,27 @@ def xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast
         emit_ord0 = xa_be_a64_partition_cold_order_ex(xa_air_ra_res_order(ra_res), blks, bjoin_m, None, None)
         emit_ord = head(xa_air_opt_loop_layout(emit_ord0, blks, bmap, None, None))
         fr0 = xa_be_a64_build_frame_with_scan(air_l_fn, mfn, ra_res, nth(2, mir_res), fscan, None)
-        em0 = xa_be_a64_emit_fn_body_ex(air_l_fn, ra_res, loc_map, vmap, fr0, target, clo_self_vids, fn_lbl_map, data_map, blk_lbl_map, bmap, use_cnt_m, bjoin_m, emit_ord, has_sw, cmod1)
+        em0r = xa_be_a64_emit_fn_body_ex(air_l_fn, ra_res, loc_map, vmap, fr0, target, clo_self_vids, fn_lbl_map, data_map, blk_lbl_map, bmap, use_cnt_m, bjoin_m, emit_ord, has_sw, cmod1, ev_p)
+        em0 = xa_be_a64_ev_strip_em(ev_p, em0r)
         need_retry = (xa_be_a64_ir_uses_neg_fp_p(head(em0)) if al_truthy(xa_be_a64_fr_frameless_p(fr0)) else None)
         fr = (
             xa_be_a64_build_frame_with_scan(air_l_fn, mfn, ra_res, nth(2, mir_res), fscan, True)
             if al_truthy(need_retry)
             else fr0
         )
-        em = (
-            xa_be_a64_emit_fn_body_ex(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, fn_lbl_map, data_map, blk_lbl_map, bmap, use_cnt_m, bjoin_m, emit_ord, has_sw, cmod1)
+        emr = (
+            xa_be_a64_emit_fn_body_ex(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, fn_lbl_map, data_map, blk_lbl_map, bmap, use_cnt_m, bjoin_m, emit_ord, has_sw, cmod1, ev_p)
             if al_truthy(need_retry)
-            else em0
+            else em0r
         )
+        em = (xa_be_a64_ev_strip_em(ev_p, emr) if al_truthy(need_retry) else em0)
         safe_slot_min = (0 if al_truthy(has_fp) else (xa_be_a64_fr_tmp3(fr) if (xa_be_a64_fr_alloca_base(fr) < 0) else -1000000000))
         isr_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "isr")
+        ir_pre = (head(em) if al_truthy(isr_p) else xa_be_a64_peep_pre(head(em)))
         ir_peep = (
-            head(em)
+            ir_pre
             if al_truthy(isr_p)
-            else xa_be_a64_peephole_core_sv(xa_be_a64_peep_pre(head(em)), safe_slot_min, has_sw, call_use_m, sv_m)
+            else xa_be_a64_peephole_core_sv(ir_pre, safe_slot_min, has_sw, call_use_m, sv_m)
         )
         ir_tco = (ir_peep if al_truthy(isr_p) else xa_be_a64_peep_sibling_tco(ir_peep, fr, has_fp, sv_m))
         ir_rcs = (
@@ -3340,7 +3389,8 @@ def xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast
         ir_scm = xa_be_a64_peep_sink_cold_mov(head(sw_res))
         ir_thr = xa_be_a64_peep_thread_jmps_late(ir_scm)
         has_vol = xa_be_a64_fn_has_vol_p(blks, 0, nblks)
-        ir_pair = xa_be_a64_peep_pair_ldst_ex(xa_be_a64_peep_post(ir_thr), None, has_vol)
+        ir_post = xa_be_a64_peep_post(ir_thr)
+        ir_pair = xa_be_a64_peep_pair_ldst_ex(ir_post, None, has_vol)
         ir_relo = xa_be_a64_peep_final_reloads(ir_pair, safe_slot_min, None)
         no_tc_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "no-tc")
         single_ret_p = (
@@ -3370,7 +3420,54 @@ def xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast
         if (head(chk) is None):
             return xa_air_err(("Post-emission A64 IR check failed in " + (fname + (": " + xa_be_a64_join_errs(tail(chk))))))
         else:
-            return xa_air_ok([ir_list, new_cmod, [n_vregs, n_gc_slots, tot_bytes, xa_air_ra_res_mode(ra_res)]])
+            return xa_air_ok(
+                xa_be_a64_ev_payload(
+                    ev_p,
+                    ir_list,
+                    new_cmod,
+                    [n_vregs, n_gc_slots, tot_bytes, xa_air_ra_res_mode(ra_res)],
+                    [
+                        air_l_fn,
+                        mfn,
+                        ra_res,
+                        emit_ord,
+                        fn_lbl_map,
+                        head(emr),
+                        head(em),
+                        vmap,
+                        loc_map,
+                        blk_lbl_map,
+                        xa_be_a64_own_chain(
+                            ev_p,
+                            (
+                                tail(xa_be_a64_ev_split(head(emr), -1, -1, None, None, None, None))
+                                if al_truthy(ev_p)
+                                else None
+                            ),
+                            [
+                                head(em),
+                                ir_pre,
+                                ir_peep,
+                                ir_tco,
+                                ir_rcs,
+                                ir_dss,
+                                ir_trim,
+                                ir_ccsw,
+                                head(sw_res),
+                                ir_scm,
+                                ir_thr,
+                                ir_post,
+                                ir_pair,
+                                ir_relo,
+                                ir_pp,
+                                ir_list
+                            ]
+                        ),
+                        None,
+                        fr
+                    ]
+                )
+            )
 
 # Compile one AIR-L function to peephole-optimized AArch64 IR using a prebuilt RA target and optional `sv-m`.
 def xa_be_a64_compile_fn_with_tgt_sv(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m):

@@ -52,7 +52,7 @@
            (forms (at parsed 1))
            (form (if (pairp forms) (car forms) nil)))
       (if (and (eq (at parsed 0) 'ok) (pairp form) (null (cdr forms))
-               (eq (car form) (if x64 'xa-air-mir-dump 'xa-air-a64-mir-dump))
+               (if x64 (eq (car form) 'xa-air-mir-dump) (member (car form) '(xa-air-a64-mir-dump xa-air-a64-mir-dump-v2)))
                (list-size-p form 5))
         (mir-names (nth 4 form) (if x64 "xfn_" "") nil)
         nil))))

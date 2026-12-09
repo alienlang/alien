@@ -1,11 +1,12 @@
 ;;; audio_rt.graph -- typed immutable DSP graph and Wave 1/Wave 2 node specifications
-;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 4.1 and 9). Pure.
-;;; Covers all nine Wave 1 core nodes (gain, mix, pan, DC blocker, smoother, TDF-II biquad, TPT SVF, integer
-;;; and fractional delay lines) plus all nine Wave 2 synthesis and dynamics nodes (PolyBLEP saw/square +
-;;; triangle, Taylor polynomial sine, xorshift32 noise, ADSR, soft/hard waveshaper, V-voice f32x4 polyphonic
-;;; voice bank with independent per-voice pitch/gate parameters, lookahead dB compressor, lookahead brickwall
-;;; limiter, and binary64 RMS/peak meter). Validates parameter/bank references, port arities, unique C-identifier
-;;; node names, topological acyclicity, and equal path latencies across every multi-input node and kernel outputs.
+;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 4.1, 5.5, and 9). Pure.
+;;; Covers all nine Wave 1 core nodes (gain, mix, pan, DC blocker, smoother, TDF-II biquad with optional
+;;; dual-instance crossfade warm-up, TPT SVF, integer and fractional delay lines) plus all nine Wave 2
+;;; synthesis and dynamics nodes (PolyBLEP saw/square + triangle, Taylor polynomial sine, xorshift32 noise,
+;;; ADSR, soft/hard waveshaper, V-voice f32x4 polyphonic voice bank, lookahead dB compressor, lookahead
+;;; brickwall limiter, and binary64 RMS/peak meter). Validates parameter/bank references, port arities, unique
+;;; C-identifier node names, zero-delay acyclicity (allowing graph-level delayed feedback cycles that traverse
+;;; NDelayInt/NDelayFrac), and equal path latencies across every multi-input node and kernel outputs.
 (module audio_rt.graph
   (export
     GPort GIn GNodePort
@@ -14,11 +15,12 @@
     NPolyBlep NPolySine NXorshift NAdsr NWaveshaper NVoiceBank NComp NLimiter NMeter
     node-kind-ins node-kind-outs
     GParam make-gparam gparam-id gparam-name gparam-lo gparam-hi gparam-def gparam-stab-limit
-    GBank make-gbank gbank-id gbank-name gbank-sections gbank-partial-p gbank-mag-bound gbank-margin gbank-defaults
+    GBank make-gbank gbank-id gbank-name gbank-sections gbank-partial-p gbank-mag-bound gbank-margin
+    gbank-defaults gbank-fade-len gbank-warm-hist
     GNode make-gnode gnode-id gnode-name gnode-kind gnode-inputs
     Graph make-graph graph-name graph-max-frames graph-chans-in graph-chans-out graph-rates graph-ring-log2
     graph-budget-e graph-group-g graph-fused graph-ceiling graph-params graph-banks graph-nodes graph-outputs
-    topo-order graph-violations graph-output-latency)
+    topo-order graph-cyclic-delays graph-violations graph-output-latency)
 
   (import audio_rt.f32_exact :as fe)
 
@@ -84,9 +86,10 @@
   ;; Scalar parameter declaration of a graph (stored as f32).
   (struct GParam (id i64) (name str) (lo f64) (hi f64) (def f64) (stab-limit f64))
 
-  ;; Biquad coefficient-bank declaration of a graph (`5 * sections` logical coefficients).
+  ;; Biquad coefficient-bank declaration of a graph (`5 * sections` logical coefficients, plus optional
+  ;; dual-instance crossfade length `fade-len` in `0 .. 4096` and warm-up history `warm-hist` in `{0} U 2^(0..8)`).
   (struct GBank (id i64) (name str) (sections i64) (partial-p bool) (mag-bound f64) (margin f64)
-    (defaults (list f64)))
+    (defaults (list f64)) (fade-len i64) (warm-hist i64))
 
   ;; One DSP node in a graph.
   (struct GNode (id i64) (name str) (kind NodeKind) (inputs (list GPort)))
@@ -310,10 +313,11 @@
     (if (null ns) acc
       (used-bank-ids (cdr ns) (match (gnode-kind (car ns)) ((NBiquad _ _ bid) (cons bid acc)) (_ acc)))))
 
-  ;; Validate sequential bank ids, unique names, bounded section counts (1..32), defaults stability, and ownership.
+  ;; Validate sequential bank ids, unique names, section counts, defaults stability, crossfade config, and ownership.
   (def- gbank-violations ((bs (list GBank)) (used (list i64)) (idx i64) (seen (list str))) -> (list str)
     (if (null bs) nil
       (let* ((b (car bs)) (nm (gbank-name b)) (secs (gbank-sections b))
+             (fl (gbank-fade-len b)) (hw (gbank-warm-hist b))
              (mb (fe/f32-round (gbank-mag-bound b)))
              (mg (fe/f32-round (gbank-margin b)))
              (v (cond ((not (and (fx= (gbank-id b) idx) (c-ident-p nm) (null (member nm seen))))
@@ -322,6 +326,12 @@
                        (cat "graph bank '" nm "': sections must be in 1..32"))
                       ((not (fx= (len (gbank-defaults b)) (fx* 5 secs)))
                        (cat "graph bank '" nm "': defaults length must equal 5 * sections"))
+                      ((or (fx< fl 0) (fx> fl 4096))
+                       (cat "graph bank '" nm "': fade_len must be in 0..4096"))
+                      ((and (fx= fl 0) (not (fx= hw 0)))
+                       (cat "graph bank '" nm "': warm_hist must be 0 when fade_len is 0"))
+                      ((and (not (fx= hw 0)) (or (fx< hw 1) (fx> hw 256) (not (pow2-p hw))))
+                       (cat "graph bank '" nm "': warm_hist must be 0 or a power of two in 1..256"))
                       ((not (and (finite-p mb) (f64< 0.0 mb) (finite-p mg) (f64<= 0.0 mg) (f64< mg 1.0)
                                  (bank-bounded-f32-p (gbank-defaults b) mb)
                                  (bank-biquads-ok-p (gbank-defaults b) mg)))
@@ -363,22 +373,55 @@
   (def- deps-ready-p ((deps (list i64)) (placed (list i64))) -> bool
     (or (null deps) (and (not (null (member (car deps) placed))) (deps-ready-p (cdr deps) placed))))
 
-  ;; Pick the first unplaced node whose dependencies are all in `placed`, or -1.
-  (def- pick-ready ((ns (list GNode)) (placed (list i64))) -> i64
+  ;; True when node `nd` is a strictly-causal delay line (`NDelayInt` or `NDelayFrac`) capable of breaking cycles.
+  (def- delay-node-p ((nd GNode)) -> bool
+    (match (gnode-kind nd) ((NDelayInt _ _ _ _) t) ((NDelayFrac _ _ _ _) t) (_ nil)))
+
+  ;; True when node `target` is reachable by walking backwards along `port-deps` from worklist `wl`.
+  (def- reaches-back-p ((ns (list GNode)) (target i64) (wl (list i64)) (seen (list i64))) -> bool
+    (if (null wl) nil
+      (let ((cur (car wl)))
+        (cond
+          ((fx= cur target) t)
+          ((not (null (member cur seen))) (reaches-back-p ns target (cdr wl) seen))
+          ((or (fx< cur 0) (fx>= cur (len ns))) (reaches-back-p ns target (cdr wl) (cons cur seen)))
+          (t (reaches-back-p ns target (append (port-deps (gnode-inputs (nth cur ns)) nil) (cdr wl))
+                             (cons cur seen)))))))
+
+  ;; Collect ONLY delay nodes that actually lie on a directed cycle (including self-loops).
+  (def- cyclic-delay-ids ((ns (list GNode)) (rem (list GNode)) (acc (list i64))) -> (list i64)
+    (if (null rem) (reverse acc)
+      (let* ((nd (car rem)) (nid (gnode-id nd))
+             (hit (and (delay-node-p nd) (reaches-back-p ns nid (port-deps (gnode-inputs nd) nil) nil))))
+        (cyclic-delay-ids ns (cdr rem) (if hit (cons nid acc) acc)))))
+
+  ;; Pick the first unplaced node whose dependencies are all in `placed` (ignoring inputs ONLY for nodes in `cycs`).
+  (def- pick-ready ((ns (list GNode)) (placed (list i64)) (cycs (list i64))) -> i64
     (if (null ns) -1
       (let ((nd (car ns)))
-        (if (and (null (member (gnode-id nd) placed)) (deps-ready-p (port-deps (gnode-inputs nd) nil) placed))
+        (if (and (null (member (gnode-id nd) placed))
+                 (or (not (null (member (gnode-id nd) cycs)))
+                     (deps-ready-p (port-deps (gnode-inputs nd) nil) placed)))
           (gnode-id nd)
-          (pick-ready (cdr ns) placed)))))
-
-  ;; Topological ordering of graph node ids (`nil` when empty, or `nil` on cycle; caller checks length == len nodes).
-  (def topo-order ((g Graph)) -> (list i64) (topo-loop (graph-nodes g) (len (graph-nodes g)) nil))
+          (pick-ready (cdr ns) placed cycs)))))
 
   ;; Repeatedly append ready nodes to `placed` (in reverse order, then reverse).
-  (def- topo-loop ((ns (list GNode)) (rem i64) (placed (list i64))) -> (list i64)
+  (def- topo-loop ((ns (list GNode)) (rem i64) (placed (list i64)) (cycs (list i64))) -> (list i64)
     (if (fx<= rem 0) (reverse placed)
-      (let ((nxt (pick-ready ns placed)))
-        (if (fx< nxt 0) nil (topo-loop ns (fx- rem 1) (cons nxt placed))))))
+      (let ((nxt (pick-ready ns placed cycs)))
+        (if (fx< nxt 0) nil (topo-loop ns (fx- rem 1) (cons nxt placed) cycs)))))
+
+  ;; Node ids of delay nodes that actually lie on a directed feedback cycle and must split into read/write steps
+  ;; (`nil` for acyclic DAGs; unrelated acyclic delay nodes in a cyclic graph stay unsplit with normal latency!).
+  (def graph-cyclic-delays ((g Graph)) -> (list i64)
+    (let ((ns (graph-nodes g))) (cyclic-delay-ids ns ns nil)))
+
+  ;; Topological ordering of graph node ids: pure DAG order when acyclic, else delayed-feedback order placing
+  ;; only cycle-participating delay reads before consumers (`nil` if any zero-delay algebraic cycle exists).
+  (def topo-order ((g Graph)) -> (list i64)
+    (let* ((ns (graph-nodes g)) (n (len ns))
+           (cycs (cyclic-delay-ids ns ns nil)))
+      (topo-loop ns n nil cycs)))
 
   ;; Validate graph header fields: name, max_frames, channels, rates, ring/budgets, and work ceiling.
   (def- gheader-violations ((g Graph)) -> (list str)
@@ -423,9 +466,9 @@
   (def- ports-same-lat ((lm (map i64 i64)) (ps (list GPort)) (want i64)) -> bool
     (or (null ps) (and (fx= (port-lat lm (car ps)) want) (ports-same-lat lm (cdr ps) want))))
 
-  ;; Compute per-node path latencies in topological order `order` and reject any multi-input node whose
-  ;; input ports have unequal path latencies (covering `NMix`, multi-channel processors, and linked detectors).
-  (def- check-node-lats ((ns (list GNode)) (order (list i64)) (lm (map i64 i64)) (errs (list str)))
+  ;; Compute per-node path latencies in topological order `order` and reject any non-cyclic multi-input node
+  ;; whose input ports have unequal path latencies (cyclic delay reads start at lookahead latency 0).
+  (def- check-node-lats ((ns (list GNode)) (order (list i64)) (cycs (list i64)) (lm (map i64 i64)) (errs (list str)))
       -> (pair (map i64 i64) (list str))
     (if (null order)
       (cons lm (reverse errs))
@@ -433,30 +476,44 @@
              (nd (nth nid ns))
              (nk (gnode-kind nd))
              (ins (gnode-inputs nd))
-             (in-max (max-port-lat lm ins 0))
+             (is-cyc (not (null (member nid cycs))))
+             (in-max (if is-cyc 0 (max-port-lat lm ins 0)))
              (nl (fx+ in-max (node-own-lat nk)))
              (in-err
-               (if (or (null ins) (ports-same-lat lm ins (port-lat lm (car ins)))) nil
+               (if (or is-cyc (null ins) (ports-same-lat lm ins (port-lat lm (car ins)))) nil
                  (list (cat "node '" (gnode-name nd) "': multi-input node has unequal input path latencies")))))
-        (check-node-lats ns (cdr order) (map-put lm nid nl) (append in-err errs)))))
+        (check-node-lats ns (cdr order) cycs (map-put lm nid nl) (append in-err errs)))))
 
-  ;; Connected output path latency of a validated acyclic Graph (single source of truth shared with `lower`).
+  ;; Reject any cyclic delay node receiving a lookahead-delayed (`latency > 0`) input.
+  (def- check-cyc-delay-ins ((ns (list GNode)) (cycs (list i64)) (lm (map i64 i64)) (acc (list str))) -> (list str)
+    (if (null cycs) (reverse acc)
+      (let* ((nd (nth (car cycs) ns))
+             (m (max-port-lat lm (gnode-inputs nd) 0))
+             (e (if (fx> m 0)
+                  (list (cat "node '" (gnode-name nd) "': lookahead dynamics node cannot feed a cyclic delay path"))
+                  nil)))
+        (check-cyc-delay-ins ns (cdr cycs) lm (append e acc)))))
+
+  ;; Connected output path latency of a validated Graph (single source of truth shared with `lower`).
   (def graph-output-latency ((g Graph)) -> i64
     (let* ((ord (topo-order g))
-           (lm (car (check-node-lats (graph-nodes g) ord (map) nil))))
+           (cycs (graph-cyclic-delays g))
+           (lm (car (check-node-lats (graph-nodes g) ord cycs (map) nil))))
       (max-port-lat lm (graph-outputs g) 0)))
 
-  ;; Validate DAG path-latency alignment across every multi-input node and `graph-outputs`.
+  ;; Validate path-latency alignment across every multi-input node, cyclic delay inputs, and `graph-outputs`.
   (def- latency-violations ((g Graph) (order (list i64))) -> (list str)
-    (let* ((pr (check-node-lats (graph-nodes g) order (map) nil))
+    (let* ((cycs (graph-cyclic-delays g))
+           (pr (check-node-lats (graph-nodes g) order cycs (map) nil))
            (lm (car pr))
            (errs (cdr pr))
+           (c-errs (check-cyc-delay-ins (graph-nodes g) cycs lm nil))
            (outs (graph-outputs g))
            (o-err (if (or (null outs) (ports-same-lat lm outs (port-lat lm (car outs)))) nil
                     (list "graph outputs have unequal path latencies"))))
-      (append errs o-err)))
+      (append errs (append c-errs o-err))))
 
-  ;; All validation violations of a Graph (empty when valid, acyclic, and latency-aligned).
+  ;; All validation violations of a Graph (empty when valid, zero-delay acyclic, and latency-aligned).
   (def graph-violations ((g Graph)) -> (list str)
     (let* ((hvs (gheader-violations g))
            (pvs (gparam-violations (graph-params g) 0 nil))
@@ -469,7 +526,7 @@
                       (t nil)))
            (ord (if (null nvs) (topo-order g) nil))
            (cyc (if (and (null nvs) (not (fx= (len ord) (len (graph-nodes g)))))
-                  (list "graph contains a cycle (require an acyclic graph; use NDelayInt/NDelayFrac internal feedback)")
+                  (list "graph contains a zero-delay cycle (every feedback cycle must pass through NDelayInt or NDelayFrac)")
                   nil))
            (lvs (if (and (null nvs) (null ovs) (null cyc)) (latency-violations g ord) nil)))
       (append hvs (append pvs (append bvs (append nvs (append ovs (append cyc lvs)))))))))

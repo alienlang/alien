@@ -8058,35 +8058,40 @@ xav_run_a64_selftest(Comp, Td, RtA, Verbose) ->
     RtB = xav_make_rt_tables_opts(true),
     Negs = xav_a64_acr_neg(
         xav_pol_acr_internal(),
-        (xav_a64_neg_priv_cases() ++ (xav_a64_neg_frame_cases() ++ (xav_a64_neg_policy_cases() ++ (xav_a64_neg_hardening_cases() ++ (xav_a64_neg_round2_cases() ++ (xav_a64_neg_b4_cases_a() ++ (xav_a64_neg_b4_cases_b() ++ (xav_a64_neg_w6_a7_cases_a() ++ (xav_a64_neg_w6_a7_cases_b() ++ (xav_a64_neg_w6_a6_cases() ++ (xav_a64_neg_w6_b_cases() ++ (xav_a64_neg_w6_catch_cases() ++ (xav_a64_neg_w6_review_cases() ++ (xav_a64_neg_vec_cases() ++ (xav_a64_neg_w7_fuel_cases() ++ (xav_a64_neg_w7_env_cases() ++ (xav_a64_neg_w8_cases() ++ (xav_a64_neg_w8r2_cases() ++ (xav_a64_neg_w87_cases() ++ (xav_a64_neg_r85b_cases() ++ (xav_a64_neg_w93_entry_cases() ++ (xav_a64_neg_w93_alloc_cases() ++ (xav_a64_isr_x9_neg_cases() ++ (xav_a64_neg_frame_link_cases() ++ (xav_a64_neg_tc_link_cases() ++ (xav_a64_neg_r141c_cases() ++ (xav_a64_neg_vscr_cases() ++ (xav_a64_neg_r159_cases() ++ (xav_a64_neg_r159_cases_b() ++ (xav_a64_neg_r159b_cases() ++ (xav_a64_neg_r159b_cases_b() ++ (xav_a64_neg_r159c_cases() ++ (xav_a64_neg_r159c_cases_b() ++ xav_a64_neg_r181b_cases())))))))))))))))))))))))))))))))))
+        (xav_a64_neg_priv_cases() ++ (xav_a64_neg_frame_cases() ++ (xav_a64_neg_policy_cases() ++ (xav_a64_neg_hardening_cases() ++ (xav_a64_neg_round2_cases() ++ (xav_a64_neg_b4_cases_a() ++ (xav_a64_neg_b4_cases_b() ++ (xav_a64_neg_w6_a7_cases_a() ++ (xav_a64_neg_w6_a7_cases_b() ++ (xav_a64_neg_w6_a6_cases() ++ (xav_a64_neg_w6_b_cases() ++ (xav_a64_neg_w6_catch_cases() ++ (xav_a64_neg_w6_review_cases() ++ (xav_a64_neg_vec_cases() ++ (xav_a64_neg_w7_fuel_cases() ++ (xav_a64_neg_w7_env_cases() ++ (xav_a64_neg_w8_cases() ++ (xav_a64_neg_w8r2_cases() ++ (xav_a64_neg_w87_cases() ++ (xav_a64_neg_r85b_cases() ++ (xav_a64_neg_w93_entry_cases() ++ (xav_a64_neg_w93_alloc_cases() ++ (xav_a64_isr_x9_neg_cases() ++ (xav_a64_neg_frame_link_cases() ++ (xav_a64_neg_tc_link_cases() ++ (xav_a64_neg_r141c_cases() ++ (xav_a64_neg_vscr_cases() ++ (xav_a64_neg_r159_cases() ++ (xav_a64_neg_r159_cases_b() ++ (xav_a64_neg_r159b_cases() ++ (xav_a64_neg_r159b_cases_b() ++ (xav_a64_neg_r159c_cases() ++ (xav_a64_neg_r159c_cases_b() ++ (xav_a64_neg_r181b_cases() ++ xav_a64_neg_csp_cases()))))))))))))))))))))))))))))))))))
     ),
     Poss = xav_a64_acr_pos(
         xav_pol_acr_public(),
-        (xav_a64_pos_cases() ++ (xav_a64_b4_pos_cases() ++ (xav_a64_w6_pos_cases() ++ (xav_a64_w7_fuel_pos_cases() ++ (xav_a64_w8_pos_cases() ++ (xav_a64_w87_pos_cases() ++ (xav_a64_w93_pos_cases() ++ (xav_a64_isr_x9_pos_cases() ++ (xav_a64_frame_link_pos_cases() ++ (xav_a64_tc_link_pos_cases() ++ (xav_a64_r141c_pos_cases() ++ (xav_a64_r159_pos_cases() ++ (xav_a64_r159b_pos_cases() ++ (xav_a64_r159c_pos_cases() ++ xav_a64_r181b_pos_cases()))))))))))))))
+        (xav_a64_pos_cases() ++ (xav_a64_b4_pos_cases() ++ (xav_a64_w6_pos_cases() ++ (xav_a64_w7_fuel_pos_cases() ++ (xav_a64_w8_pos_cases() ++ (xav_a64_w87_pos_cases() ++ (xav_a64_w93_pos_cases() ++ (xav_a64_isr_x9_pos_cases() ++ (xav_a64_frame_link_pos_cases() ++ (xav_a64_tc_link_pos_cases() ++ (xav_a64_r141c_pos_cases() ++ (xav_a64_r159_pos_cases() ++ (xav_a64_r159b_pos_cases() ++ (xav_a64_r159c_pos_cases() ++ (xav_a64_r181b_pos_cases() ++ xav_a64_csp_pos_cases())))))))))))))))
     ),
-    {values, Okp, Np, Errp} = xav_a64_run_pos_loop(Poss, RtA, RtB, 0),
+    {values, Okp, Np, Errp} = xav_a64_run_pos_loop(Poss, xav_a64_csp_legacy_tbls(RtA), xav_a64_csp_legacy_tbls(RtB), 0),
     case (Okp =:= nil orelse Okp =:= []) of
         true -> al_vec([nil, 0, Np, nil, Errp]);
         false ->
-            {values, Okn, Nn, Errn} = xav_a64_run_neg_loop(Negs, RtA, RtB, 0),
+            {values, Okn, Nn, Errn} = xav_a64_run_neg_loop(Negs, xav_a64_csp_legacy_tbls(RtA), xav_a64_csp_legacy_tbls(RtB), 0),
             case (Okn =:= nil orelse Okn =:= []) of
                 true -> al_vec([nil, Nn, Np, nil, Errn]);
                 false ->
-                    {values, Okct, Nct, Errct} = xav_a64_run_ct_simd_loop(xav_a64_ct_simd_cases(), RtA, 0),
-                    case (Okct =:= nil orelse Okct =:= []) of
-                        true -> al_vec([nil, Nn, Np, nil, Errct]);
+                    Rc = xav_a64_csp_run_real(Comp, Td, RtA),
+                    case is_list(Rc) of
+                        true -> al_vec([nil, Nn, Np, nil, Rc]);
                         false ->
-                            {values, Okr, Rf, Ri, Logs, Errr} = xav_a64_run_real_dumps(Comp, Td, RtA, RtB, Verbose),
-                            case (Okr =:= nil orelse Okr =:= []) of
-                                true -> al_vec([nil, Nn, Np, Logs, Errr]);
+                            {values, Okct, Nct, Errct} = xav_a64_run_ct_simd_loop(xav_a64_ct_simd_cases(), RtA, 0),
+                            case (Okct =:= nil orelse Okct =:= []) of
+                                true -> al_vec([nil, Nn, Np, nil, Errct]);
                                 false ->
-                                    al_vec([
-                                        true,
-                                        al_wrap((Nn + Nct)),
-                                        Np,
-                                        Logs,
-                                        ("a64_fns=" ++ al_str(Rf) ++ " a64_insts=" ++ al_str(Ri))
-                                    ])
+                                    {values, Okr, Rf, Ri, Logs, Errr} = xav_a64_run_real_dumps(Comp, Td, RtA, RtB, Verbose),
+                                    case (Okr =:= nil orelse Okr =:= []) of
+                                        true -> al_vec([nil, Nn, Np, Logs, Errr]);
+                                        false ->
+                                            al_vec([
+                                                true,
+                                                al_wrap((al_wrap((Nn + Nct)) + Rc)),
+                                                Np,
+                                                Logs,
+                                                ("a64_fns=" ++ al_str(Rf) ++ " a64_insts=" ++ al_str(Ri))
+                                            ])
+                                    end
                             end
                     end
             end

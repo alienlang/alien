@@ -1640,14 +1640,22 @@ private func xavFpKnownStubP(_ nm: String) -> Bool {
         nm == "rt_w2s_unwind_try_jit" ||
         nm == "rt_thr_pthread_start" ||
         nm == "rt_sha256_blocks_shani" ||
+        nm == "rt_sha1_blocks_shani" ||
         nm == "rt_aead_hw_probe" ||
         nm == "rt_aead_aes128_ecb_hw" ||
         nm == "rt_aead_aes128_gcm_hw" ||
         nm == "rt_aead_aes256_gcm_hw" ||
+        nm == "rt_adler32_hw" ||
+        nm == "rt_aead_aes256_gcm_siv_hw" ||
+        nm == "rt_cg3_probe" ||
+        nm == "rt_crc32_ieee_hw" ||
+        nm == "rt_media_hw_probe" ||
         nm == "rt_aead_chacha20_avx2" ||
+        nm == "rt_aead_chacha20_avx512" ||
         nm == "rt_aead_poly1305_x64" ||
         nm == "rt_sha512_hw_probe" ||
         nm == "rt_sha512_blocks_hw" ||
+        nm == "rt_sha512_blocks_avx512" ||
         nm == "rt_pqc_hw_probe" ||
         nm == "rt_keccak1x_hw" ||
         nm == "rt_keccak4x_hw" ||
@@ -2701,6 +2709,7 @@ private func xavFpCptrProp(_ dst: Int64, _ cm: [AnyHashable: Any], _ csts: [Any]
 private func xavFpRtIcallOkP(_ nm: String) -> Bool {
     return (nm == "rt_b_sys_time_ns" ||
         nm == "rt_b_sys_wall_seconds" ||
+        nm == "rt_pal_vdso_gettime_raw" ||
         nm == "rt_w2p_pmap_chunk_entry" ||
         nm == "rt_w2p_apply1_entry" ||
         nm == "rt_w2p_pfold_chunk_entry" ||
