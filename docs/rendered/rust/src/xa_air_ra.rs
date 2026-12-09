@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 275 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 276 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3037,14 +3037,23 @@ pub fn xa_air_ra_xc_mark(blocks: Val, i: Val, n: Val, mk: Val, acc: Val) -> Val 
     }
 }
 
-/// `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on x86-64 targets that pin `r12`, or
-/// `air-fn` itself when there are none, they hold more than two calls, or it has a handler, catch or arena region.
+/// True for the targets whose cold-block calls become cold safepoints: x86-64 when `r12` is pinned (the no-heap-regs twin
+/// descriptors unpin it) and AArch64, whose no-heap-regs exclusion is per call (xa-be-a64-mir-cold-call).
+pub fn xa_air_ra_tgt_cold_calls_p(target: Val) -> Val {
+    let nm = xa_air_ra_tgt_name(target);
+    al_or(
+        (if (nm == "x86-64") { xa_air_ra_tgt_is_pinned_p(target, "r12") } else { None }),
+        || (nm == "aarch64")
+    )
+}
+
+/// `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on targets with cold-safepoint calls
+/// (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than two calls, or it has a
+/// handler, catch or arena region.
 pub fn xa_air_ra_xc_mark_exit_calls(air_fn: Val, target: Val) -> Val {
     let blocks = xa_air_fn_blocks(air_fn);
     let n = (if vecp(blocks) { blocks.len() } else { 0 });
-    if ((n < 2) ||
-        (!(xa_air_ra_tgt_name(target) == "x86-64")) ||
-        (!(al_truthy(&(xa_air_ra_tgt_is_pinned_p(target, "r12")))))) {
+    if ((n < 2) || (!al_truthy(&(xa_air_ra_tgt_cold_calls_p(target))))) {
         air_fn
     } else {
         let bi = xa_air_ra_xc_blocks(blocks, 0, n, xa_air_ra_bridge_blk_map_loop(blocks, 0, n, HashMap::new()), None, None, None);
