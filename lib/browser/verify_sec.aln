@@ -24,7 +24,9 @@
           sec-brotli-budget-ok sec-subresource-css-ok sec-subresource-img-ok
           sec-img-dim-clamp sec-form-url-ok sec-tab-slot-ok
           sec-zstd-budget-ok sec-aosn1-zone-ok sec-aosd1-tab-sub-ok
-          sec-audio-pcm-ok sec-pdf-page-budget-ok sec-storage-origin-ok)
+          sec-audio-pcm-ok sec-pdf-page-budget-ok sec-storage-origin-ok
+          sec-wal-budget-ok sec-css-var-depth-ok
+          sec-timer-queue-ok sec-fetch-cap-ok)
 
   ;; Canonical URL scheme identifiers used by verified policy checks.
   (def SCHEME-UNKNOWN () -> i64 0)
@@ -711,5 +713,85 @@
              (<= 0 cur-bytes) (<= cur-bytes 65536)
              (<= 0 add-bytes) (<= add-bytes 4096)
              (<= add-bytes (- 65536 cur-bytes)))
+      1
+      0))
+
+  ;; ADML v1 WAL hard budget guard: 0 <= wal-bytes <= max-wal <= 2 MiB and 0 <= frame-cnt <= max-frames <= 4096.
+  (def sec-wal-budget-ok ((wal-bytes i64) (frame-cnt i64) (max-wal i64) (max-frames i64)) -> i64
+    (requires (and (<= -100000000 wal-bytes) (<= wal-bytes 100000000)
+                   (<= -1000000 frame-cnt) (<= frame-cnt 1000000)
+                   (<= -100000000 max-wal) (<= max-wal 100000000)
+                   (<= -1000000 max-frames) (<= max-frames 1000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (<= 0 max-wal) (<= max-wal 2097152)
+                           (<= 0 wal-bytes) (<= wal-bytes max-wal) (<= wal-bytes 2097152)
+                           (<= 0 max-frames) (<= max-frames 4096)
+                           (<= 0 frame-cnt) (<= frame-cnt max-frames) (<= frame-cnt 4096)))
+                  (or (= result 1)
+                      (< wal-bytes 0) (> wal-bytes max-wal) (< max-wal 0) (> max-wal 2097152)
+                      (< frame-cnt 0) (> frame-cnt max-frames) (< max-frames 0) (> max-frames 4096))))
+    (if (and (<= 0 max-wal) (<= max-wal 2097152)
+             (<= 0 wal-bytes) (<= wal-bytes max-wal)
+             (<= 0 max-frames) (<= max-frames 4096)
+             (<= 0 frame-cnt) (<= frame-cnt max-frames))
+      1
+      0))
+
+  ;; CSS var() cycle and recursion termination guard: visited-hit == 0 and 0 <= depth <= max-depth <= 16.
+  (def sec-css-var-depth-ok ((depth i64) (max-depth i64) (visited-hit i64)) -> i64
+    (requires (and (<= -1000000 depth) (<= depth 1000000)
+                   (<= -1000000 max-depth) (<= max-depth 1000000)
+                   (<= 0 visited-hit) (<= visited-hit 1)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (not (= visited-hit 1)) (= result 0))
+                  (or (= result 0)
+                      (and (= visited-hit 0)
+                           (<= 0 max-depth) (<= max-depth 16)
+                           (<= 0 depth) (<= depth max-depth) (<= depth 16)))
+                  (or (= result 1)
+                      (not (= visited-hit 0))
+                      (< depth 0) (> depth max-depth) (< max-depth 0) (> max-depth 16))))
+    (if (and (= visited-hit 0)
+             (<= 0 max-depth) (<= max-depth 16)
+             (<= 0 depth) (<= depth max-depth))
+      1
+      0))
+
+  ;; Bounded JS setTimeout timer queue guard: 0 <= pending < max-pending <= 32, 0 <= delay-ms <= 60000, fuel-left > 0.
+  (def sec-timer-queue-ok ((pending i64) (max-pending i64) (delay-ms i64) (fuel-left i64)) -> i64
+    (requires (and (<= -1000000 pending) (<= pending 1000000)
+                   (<= -1000000 max-pending) (<= max-pending 1000000)
+                   (<= -100000000 delay-ms) (<= delay-ms 100000000)
+                   (<= -100000000 fuel-left) (<= fuel-left 100000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (<= 1 max-pending) (<= max-pending 32)
+                           (<= 0 pending) (< pending max-pending) (< pending 32)
+                           (<= 0 delay-ms) (<= delay-ms 60000)
+                           (> fuel-left 0)))
+                  (or (= result 1)
+                      (< pending 0) (>= pending max-pending) (> max-pending 32)
+                      (< delay-ms 0) (> delay-ms 60000) (<= fuel-left 0))))
+    (if (and (<= 1 max-pending) (<= max-pending 32)
+             (<= 0 pending) (< pending max-pending)
+             (<= 0 delay-ms) (<= delay-ms 60000)
+             (> fuel-left 0))
+      1
+      0))
+
+  ;; Read-only sandboxed fetch() confinement guard: HTTPS(1), public IP zone(1), GET(1), and CORS-approved(1).
+  (def sec-fetch-cap-ok ((scheme i64) (zone i64) (method-is-get i64) (cors-ok i64)) -> i64
+    (requires (and (<= -1000 scheme) (<= scheme 1000)
+                   (<= -1000 zone) (<= zone 1000)
+                   (<= 0 method-is-get) (<= method-is-get 1)
+                   (<= 0 cors-ok) (<= cors-ok 1)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (= scheme 1) (= zone 1) (= method-is-get 1) (= cors-ok 1)))
+                  (or (= result 1)
+                      (not (= scheme 1)) (not (= zone 1))
+                      (not (= method-is-get 1)) (not (= cors-ok 1)))))
+    (if (and (= scheme 1) (= zone 1) (= method-is-get 1) (= cors-ok 1))
       1
       0)))
