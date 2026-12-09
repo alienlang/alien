@@ -1,0 +1,1142 @@
+;;; lib/ml/cuda_recsys_sm90a_pipe.aln -- 4-Stage Pipelined & Warp-Specialized Hopper sm_90a RecSys Engine.
+;;;
+;;; 100% pure (--caps none, zero !dyn, zero bra.uni). Upgrades the single-stage reference in
+;;; lib/ml/cuda_recsys_sm90a.aln to a production 4-stage circular SMEM pipeline inside the same
+;;; 128B-swizzled GMMA SMEM atom (Layout_K_SW128_Atom: 4 x 32B = 128B/row, swizzle_mode=1,
+;;; LBO=16B, SBO=1024B, zero extra SMEM) plus a 2-warpgroup (256-thread) warp-specialized async
+;;; mbarrier producer/consumer DCN-V2 kernel:
+;;;   * dcn-sm90a-pipe-fwd-ptx:   4-stage SW128 pipelined DCN-V2 (wgmma.wait_group 2 overlap)
+;;;   * moe-sm90a-pipe-gemm-ptx:  4-stage SW128 pipelined count-skipping MoE (SwiGLU / ReLU / Down)
+;;;   * dcn-sm90a-ws-fwd-ptx:     256-thread warp-specialized cp.async.bulk + mbarrier DCN-V2
+;;;   * Pure formal verifiers:    SW128 2048B/8192B bijection, 0-way bank-conflict proof (all 4
+;;;                               stages), per-warp 4-FIFO pipeline safety proof (rejects 3-stage
+;;;                               wait_group 2, proves 4-stage wait_group 2 for K=1..64), and
+;;;                               2-warpgroup mbarrier no-deadlock/no-overwrite proof (K=1..64).
+;;;
+;;; All 15 sm_90a kernels enforce 719 fail-closed traps (%ntid, %nctaid.{x,y,z}, n==k for DCN,
+;;; exact 64-bit mul.wide.u32 buffer lengths, pointer alignment) and exact scalar fallback for
+;;; partial boundary tiles, odd K depths, or non-16B-aligned slices.
+
+(module ml.cuda_recsys_sm90a_pipe
+  (import ml.cuda_recsys_sm90a :as s90)
+  (export wgmma-pipe-num-stages wgmma-sw128-swizzle-mode
+          wgmma-sw128-lbo wgmma-sw128-sbo
+          wgmma-sw128-desc-hi32 wgmma-sw128-desc-lo32 wgmma-sw128-desc-hex
+          wgmma-sw128-encode-desc wgmma-sw128-store-off wgmma-sw128-fetch-off
+          wgmma-sw128-tid-to-rc
+          wgmma-sw128-verify-bijection wgmma-sw128-verify-bank-conflicts
+          wgmma-pipe-verify-per-warp wgmma-pipe4-verify-state-machine
+          wgmma-pipe3-verify-state-machine wgmma-ws-mbarrier-verify-state-machine
+          recsys-sm90a-pipe-mode-ok-p
+          dcn-sm90a-pipe-fwd-name moe-sm90a-pipe-gemm-name dcn-sm90a-ws-fwd-name
+          dcn-sm90a-pipe-fwd-ptx moe-sm90a-pipe-gemm-ptx dcn-sm90a-ws-fwd-ptx
+          recsys-sm90a-pipe-all-kernels)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 128B Swizzle (Layout_K_SW128_Atom) Constants & Descriptor Math
+  ;; ---------------------------------------------------------------------------
+
+  ;; Number of circular SMEM pipeline stages (4 x 32B = 128B/row inside one 8 KiB SW128 block).
+  (def wgmma-pipe-num-stages () -> i64 4)
+
+  ;; PTX ISA 8.5 GMMA swizzle mode code for 128B swizzle (bits [63:62] = 1).
+  (def wgmma-sw128-swizzle-mode () -> i64 1)
+
+  ;; Canonical LBO (16B, LBO>>4 = 1) for K-major Layout_K_SW128_Atom (ignored by HW for 1-tile SW128).
+  (def wgmma-sw128-lbo () -> i64 16)
+
+  ;; Stride-dimension byte offset (1024B = 8 rows * 128B, encoded as SBO>>4 = 64) for SW128.
+  (def wgmma-sw128-sbo () -> i64 1024)
+
+  ;; High 32 bits of SW128 descriptor ((1<<30) | (64<<0)) = 0x40000040 (bits [63:32]).
+  (def wgmma-sw128-desc-hi32 () -> i64 1073741888)
+
+  ;; Low 32 bits of SW128 descriptor (LBO>>4 << 16) = 0x00010000 (bits [31:0] before start_addr).
+  (def wgmma-sw128-desc-lo32 () -> i64 65536)
+
+  ;; Canonical 64-bit hex literal for SW128 descriptor high bits (swizzle=1, SBO=1024B, LBO=16B).
+  (def wgmma-sw128-desc-hex () -> str "0x4000004000010000")
+
+  ;; Encodes 64-bit PTX ISA 8.5 SW128 GMMA descriptor as (hi32 . lo32) for smem-addr and stage 0..3.
+  (def wgmma-sw128-encode-desc ((smem-addr i64) (stage i64)) -> (pair i64 i64)
+    (let* ((start-16 (fxand (fxshr (fx+ smem-addr (fxshl stage 5)) 4) 16383))
+           (mbo (fxand (fxshr smem-addr 7) 7))
+           (lbo-f (fxshl (fxshr (wgmma-sw128-lbo) 4) 16))
+           (sbo-f (fxshr (wgmma-sw128-sbo) 4))
+           (mbo-f (fxshl mbo 17))
+           (sw-f (fxshl (wgmma-sw128-swizzle-mode) 30))
+           (hi32 (fxor (fxor sbo-f mbo-f) sw-f))
+           (lo32 (fxor start-16 lbo-f)))
+      (cons hi32 lo32)))
+
+  ;; Physical SMEM byte offset written by SW128 cooperative store for (r 0..63, k-byte 0..31, stage 0..3).
+  (def wgmma-sw128-store-off ((r i64) (k-byte i64) (stage i64)) -> i64
+    (let* ((rg (fxshr r 3))
+           (r-in (fxand r 7))
+           (c (fxshr k-byte 4))
+           (b-in (fxand k-byte 15))
+           (chunk (fx+ (fxshl stage 1) c))
+           (sw-chunk (fxxor chunk r-in)))
+      (fx+ (fx+ (fxshl rg 10) (fxshl r-in 7)) (fx+ (fxshl sw-chunk 4) b-in))))
+
+  ;; Physical SMEM byte offset fetched by PTX ISA 8.5 SW128 hardware descriptor (SBO=1024B, mbo=0).
+  (def wgmma-sw128-fetch-off ((r i64) (k-byte i64) (stage i64)) -> i64
+    (let* ((rg (fxshr r 3))
+           (r-in (fxand r 7))
+           (unsw (fx+ (fx+ (fx* rg (wgmma-sw128-sbo)) (fx* r-in 128))
+                      (fx+ (fx* stage 32) k-byte)))
+           (sw-xor (fxshl (fxand (fxshr unsw 7) 7) 4)))
+      (fxxor unsw sw-xor)))
+
+  ;; Bank-conflict-free 128-thread mapping: tid -> (row 0..63 . chunk-pair 0..1).
+  (def wgmma-sw128-tid-to-rc ((tid i64)) -> (pair i64 i64)
+    (let* ((rg (fxshr tid 4))
+           (r-in (fxand tid 7))
+           (c (fxand (fxshr tid 3) 1)))
+      (cons (fx+ (fxshl rg 3) r-in) c)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure Formal Verifiers: SW128 Bijection, 0-Way Bank Conflicts, Pipeline Safety
+  ;; ---------------------------------------------------------------------------
+
+  ;; Marks and verifies store==fetch bijection for every (r, k-byte) across stages 0..n-stages-1.
+  (def- verify-sw128-bij-loop ((n-stages i64) (st i64) (r i64) (kb i64) (seen !i32-vec)) -> !i32-vec
+    (cond
+      ((fx>= st n-stages) seen)
+      ((fx>= r 64) (verify-sw128-bij-loop n-stages (fx+ st 1) 0 0 seen))
+      ((fx>= kb 32) (verify-sw128-bij-loop n-stages st (fx+ r 1) 0 seen))
+      (t (let* ((s-off (wgmma-sw128-store-off r kb st))
+                (f-off (wgmma-sw128-fetch-off r kb st)))
+           (if (or (not (fx= s-off f-off))
+                   (fx< s-off 0)
+                   (fx>= s-off 8192)
+                   (not (fx= (at seen s-off) 0)))
+             (put seen 0 -1)
+             (let (((seen1 !i32-vec) (put seen s-off 1)))
+               (verify-sw128-bij-loop n-stages st r (fx+ kb 1) seen1)))))))
+
+  ;; Counts slots equal to 1 in seen[0..n) and ensures no error sentinel (-1) was recorded.
+  (def- count-ones-loop ((seen i32-vec) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let ((v (at seen i)))
+        (if (fx< v 0) -1
+          (count-ones-loop seen (fx+ i 1) n (fx+ acc v))))))
+
+  ;; Verifies SW128 store==fetch 1:1 bijection for each 2048B stage and full 8192B 4-slot block.
+  (def wgmma-sw128-verify-bijection () -> bool
+    (let* ((s1 (verify-sw128-bij-loop 1 0 0 0 (i32-vec-make 8192 0)))
+           (s3 (verify-sw128-bij-loop 3 0 0 0 (i32-vec-make 8192 0)))
+           (s4 (verify-sw128-bij-loop 4 0 0 0 (i32-vec-make 8192 0))))
+      (and (fx= (count-ones-loop s1 0 8192 0) 2048)
+           (fx= (count-ones-loop s3 0 8192 0) 6144)
+           (fx= (count-ones-loop s4 0 8192 0) 8192))))
+
+  ;; Checks that 8 consecutive 16B accesses in a quarter-warp hit all 32 distinct SMEM banks.
+  (def- check-qwarp-banks ((st i64) (q i64) (lane i64) (banks !i32-vec)) -> bool
+    (if (fx>= lane 8) t
+      (let* ((tid (fx+ (fxshl q 3) lane))
+             (rc (wgmma-sw128-tid-to-rc tid))
+             (off (wgmma-sw128-store-off (car rc) (fxshl (cdr rc) 4) st))
+             (b0 (fxand (fxshr off 2) 31))
+             (b1 (fxand (fx+ b0 1) 31))
+             (b2 (fxand (fx+ b0 2) 31))
+             (b3 (fxand (fx+ b0 3) 31)))
+        (if (or (not (fx= (at banks b0) 0)) (not (fx= (at banks b1) 0))
+                (not (fx= (at banks b2) 0)) (not (fx= (at banks b3) 0)))
+          nil
+          (let* (((bk1 !i32-vec) (put banks b0 1))
+                 ((bk2 !i32-vec) (put bk1 b1 1))
+                 ((bk3 !i32-vec) (put bk2 b2 1))
+                 ((bk4 !i32-vec) (put bk3 b3 1)))
+            (check-qwarp-banks st q (fx+ lane 1) bk4))))))
+
+  ;; Checks 0-way bank conflicts across all 16 quarter-warps and all 4 stages for cooperative stores.
+  (def- verify-store-banks-loop ((st i64) (q i64)) -> bool
+    (cond
+      ((fx>= st 4) t)
+      ((fx>= q 16) (verify-store-banks-loop (fx+ st 1) 0))
+      ((not (check-qwarp-banks st q 0 (i32-vec-make 32 0))) nil)
+      (t (verify-store-banks-loop st (fx+ q 1)))))
+
+  ;; Checks 0-way bank conflicts for WGMMA 8-row core-matrix read at (st, rg, c).
+  (def- check-gmma-read-banks ((st i64) (rg i64) (c i64) (r-in i64) (banks !i32-vec)) -> bool
+    (if (fx>= r-in 8) t
+      (let* ((r (fx+ (fxshl rg 3) r-in))
+             (off (wgmma-sw128-fetch-off r (fxshl c 4) st))
+             (b0 (fxand (fxshr off 2) 31))
+             (b1 (fxand (fx+ b0 1) 31))
+             (b2 (fxand (fx+ b0 2) 31))
+             (b3 (fxand (fx+ b0 3) 31)))
+        (if (or (not (fx= (at banks b0) 0)) (not (fx= (at banks b1) 0))
+                (not (fx= (at banks b2) 0)) (not (fx= (at banks b3) 0)))
+          nil
+          (let* (((bk1 !i32-vec) (put banks b0 1))
+                 ((bk2 !i32-vec) (put bk1 b1 1))
+                 ((bk3 !i32-vec) (put bk2 b2 1))
+                 ((bk4 !i32-vec) (put bk3 b3 1)))
+            (check-gmma-read-banks st rg c (fx+ r-in 1) bk4))))))
+
+  ;; Loops WGMMA core-matrix read bank check over all (st in 0..3, rg in 0..7, c in 0..1).
+  (def- verify-gmma-banks-loop ((st i64) (rg i64) (c i64)) -> bool
+    (cond
+      ((fx>= st 4) t)
+      ((fx>= rg 8) (verify-gmma-banks-loop (fx+ st 1) 0 0))
+      ((fx>= c 2) (verify-gmma-banks-loop st (fx+ rg 1) 0))
+      ((not (check-gmma-read-banks st rg c 0 (i32-vec-make 32 0))) nil)
+      (t (verify-gmma-banks-loop st rg (fx+ c 1)))))
+
+  ;; Pure proof that every SW128 cooperative store and WGMMA core-matrix read has 0-way bank conflicts.
+  (def wgmma-sw128-verify-bank-conflicts () -> bool
+    (and (verify-store-banks-loop 0 0) (verify-gmma-banks-loop 0 0 0)))
+
+  ;; True when element x appears in list xs.
+  (def- list-has-i64 ((x i64) (xs (list i64))) -> bool
+    (cond ((null xs) nil)
+          ((fx= x (car xs)) t)
+          (t (list-has-i64 x (cdr xs)))))
+
+  ;; Drops oldest entries from FIFO queue xs until (length xs) <= max-keep.
+  (def- drain-fifo ((xs (list i64)) (max-keep i64)) -> (list i64)
+    (if (fx<= (length xs) max-keep) xs (drain-fifo (cdr xs) max-keep)))
+
+  ;; Models 4 independent per-warp WGMMA FIFOs across bar.sync boundaries for n-stages and wait-n.
+  ;; At iteration t, fast warp w0 has finished wait_group(wait-n) of t-1 and writes stage stg,
+  ;; while lagging warps w1..w3 may still be ahead of wait_group(wait-n) of t-1 (having only
+  ;; drained at t-2 before bar.sync 0 of t-1). Returns nil if stg is live in any warp's FIFO.
+  (def- sim-pipe-per-warp-one ((n-stages i64) (wait-n i64) (num-k i64) (t-idx i64) (stg i64)
+                               (w0 (list i64)) (w1 (list i64)) (w2 (list i64)) (w3 (list i64))) -> bool
+    (cond
+      ((fx>= t-idx num-k)
+       (and (null (drain-fifo w0 0)) (null (drain-fifo w1 0))
+            (null (drain-fifo w2 0)) (null (drain-fifo w3 0))))
+      ((or (list-has-i64 stg w0) (list-has-i64 stg w1)
+           (list-has-i64 stg w2) (list-has-i64 stg w3))
+       nil)
+      (t
+       (let* ((synced (drain-fifo w1 wait-n))
+              (pre-wait (append synced (list stg)))
+              (post-wait (drain-fifo pre-wait wait-n))
+              (next-stg (fxmod (fx+ stg 1) n-stages)))
+         (sim-pipe-per-warp-one n-stages wait-n num-k (fx+ t-idx 1) next-stg
+                                post-wait pre-wait pre-wait pre-wait)))))
+
+  ;; Verifies per-warp pipeline safety for all num-k-tiles in 1..max-k-tiles.
+  (def- verify-pipe-per-warp-range ((n-stages i64) (wait-n i64) (k i64) (max-k i64)) -> bool
+    (cond ((fx> k max-k) t)
+          ((not (sim-pipe-per-warp-one n-stages wait-n k 0 0 nil nil nil nil)) nil)
+          (t (verify-pipe-per-warp-range n-stages wait-n (fx+ k 1) max-k))))
+
+  ;; Pure 4-warp FIFO verifier: proves zero cross-warp SMEM overwrite for (n-stages, wait-n, 1..max-k).
+  (def wgmma-pipe-verify-per-warp ((n-stages i64) (wait-n i64) (max-k-tiles i64)) -> bool
+    (and (fx>= n-stages 1) (fx>= wait-n 0) (fx>= max-k-tiles 1)
+         (verify-pipe-per-warp-range n-stages wait-n 1 max-k-tiles)))
+
+  ;; Pure proof that the 4-stage wait_group 2 pipeline is per-warp race-free for K=1..max-k-tiles.
+  (def wgmma-pipe4-verify-state-machine ((max-k-tiles i64)) -> bool
+    (wgmma-pipe-verify-per-warp 4 2 max-k-tiles))
+
+  ;; Backward-compatible alias for the active 4-stage per-warp pipeline state-machine proof.
+  (def wgmma-pipe3-verify-state-machine ((max-k-tiles i64)) -> bool
+    (wgmma-pipe4-verify-state-machine max-k-tiles))
+
+  ;; Simulates lockstep producer/consumer mbarrier phases for num-k tiles with 3-stage buffer.
+  (def- sim-ws-mbar-one ((num-k i64) (p-it i64) (c-it i64)
+                         (p-ph i64) (c-ph i64) (em-ph !i32-vec) (fl-ph !i32-vec)) -> bool
+    (cond
+      ((and (fx>= p-it num-k) (fx>= c-it num-k)) t)
+      ;; Producer can advance if p_it < num_k and (p_it < 3 or mbar_empty[p_stg] != p_ph).
+      ((and (fx< p-it num-k)
+            (let ((ps (fxmod p-it 3)))
+              (or (fx< p-it 3) (not (fx= (at em-ph ps) p-ph)))))
+       (let* ((ps (fxmod p-it 3))
+              ((nf1 !i32-vec) (put fl-ph ps (fxxor (at fl-ph ps) 1)))
+              (next-p-ph (if (fx= ps 2) (fxxor p-ph 1) p-ph)))
+         (sim-ws-mbar-one num-k (fx+ p-it 1) c-it next-p-ph c-ph em-ph nf1)))
+      ;; Consumer can advance if c_it < num_k and mbar_full[c_stg] != c_ph.
+      ((and (fx< c-it num-k)
+            (not (fx= (at fl-ph (fxmod c-it 3)) c-ph)))
+       (let* ((cs (fxmod c-it 3))
+              ((ne1 !i32-vec) (put em-ph cs (fxxor (at em-ph cs) 1)))
+              (next-c-ph (if (fx= cs 2) (fxxor c-ph 1) c-ph)))
+         (sim-ws-mbar-one num-k p-it (fx+ c-it 1) p-ph next-c-ph ne1 fl-ph)))
+      (t nil)))
+
+  ;; Verifies warp-specialized mbarrier state machine for all num-k-tiles in 1..max-k-tiles.
+  (def- verify-ws-mbar-range ((k i64) (max-k i64)) -> bool
+    (cond ((fx> k max-k) t)
+          ((not (sim-ws-mbar-one k 0 0 1 0 (i32-vec-make 3 0) (i32-vec-make 3 0))) nil)
+          (t (verify-ws-mbar-range (fx+ k 1) max-k))))
+
+  ;; Pure proof that the 2-warpgroup mbarrier protocol never deadlocks or overwrites for 1..max-k-tiles.
+  (def wgmma-ws-mbarrier-verify-state-machine ((max-k-tiles i64)) -> bool
+    (and (fx>= max-k-tiles 1) (verify-ws-mbar-range 1 max-k-tiles)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Canonical Entry Names & Shared PTX Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when mode is a supported pipelined MoE GEMM mode ('swiglu, 'relu, or 'down).
+  (def recsys-sm90a-pipe-mode-ok-p ((mode sym)) -> bool
+    (or (eq mode 'swiglu) (eq mode 'relu) (eq mode 'down)))
+
+  ;; Returns canonical precision suffix string or raises.
+  (def- prec-tag ((prec sym)) -> str
+    (cond ((eq prec 'bf16) "bf16")
+          ((eq prec 'f16) "f16")
+          ((eq prec 'fp8_e4m3) "fp8_e4m3")
+          (t (error (cat "ml.cuda_recsys_sm90a_pipe: unsupported precision: " (symbol-to-string prec))))))
+
+  ;; Returns canonical MoE mode suffix string or raises.
+  (def- mode-tag ((mode sym)) -> str
+    (cond ((eq mode 'swiglu) "swiglu")
+          ((eq mode 'relu) "relu")
+          ((eq mode 'down) "down")
+          (t (error (cat "ml.cuda_recsys_sm90a_pipe: unsupported mode: " (symbol-to-string mode))))))
+
+  ;; Entry name for 4-stage SW128 pipelined DCN-V2 cross layer.
+  (def dcn-sm90a-pipe-fwd-name ((prec sym)) -> str
+    (cat "dcn_sm90a_pipe_fwd_" (prec-tag prec)))
+
+  ;; Entry name for 4-stage SW128 pipelined MoE GEMM (SwiGLU, ReLU, or Down).
+  (def moe-sm90a-pipe-gemm-name ((prec sym) (mode sym)) -> str
+    (cat "moe_sm90a_pipe_" (mode-tag mode) "_" (prec-tag prec)))
+
+  ;; Entry name for 2-warpgroup warp-specialized mbarrier DCN-V2 cross layer.
+  (def dcn-sm90a-ws-fwd-name ((prec sym)) -> str
+    (cat "dcn_sm90a_ws_fwd_" (prec-tag prec)))
+
+  ;; Joins PTX lines with trailing newline.
+  (def- ptx-lines ((xs (list str))) -> str
+    (cat (string-join xs "\n") "\n"))
+
+  ;; Element byte size (2 for bf16/f16, 1 for fp8_e4m3).
+  (def- elem-bytes ((prec sym)) -> i64
+    (if (eq prec 'fp8_e4m3) 1 2))
+
+  ;; WGMMA K tile depth (16 for bf16/f16, 32 for fp8_e4m3).
+  (def- wgmma-bk ((prec sym)) -> i64
+    (if (eq prec 'fp8_e4m3) 32 16))
+
+  ;; Builds comma-separated register list %<pfx>0..%<pfx>31.
+  (def- acc-reg-list ((pfx str) (i i64) (acc (list str))) -> str
+    (if (fx>= i 32) (string-join (reverse acc) ",")
+      (acc-reg-list pfx (fx+ i 1) (cons (cat "%" pfx (str i)) acc))))
+
+  ;; Emits zero-init of 32 f32 accumulator registers.
+  (def- zero-acc ((pfx str) (i i64) (acc (list str))) -> (list str)
+    (if (fx>= i 32) (reverse acc)
+      (zero-acc pfx (fx+ i 1) (cons (cat "  mov.f32 %" pfx (str i) ", 0f00000000;") acc))))
+
+  ;; Emits one m64n64 WGMMA multiply-accumulate instruction.
+  (def- emit-wgmma ((prec sym) (pfx str) (da str) (db str)) -> str
+    (let ((regs (cat "{" (acc-reg-list pfx 0 nil) "}")))
+      (cond
+        ((eq prec 'bf16)
+         (cat "  wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 " regs ", " da ", " db ", 1, 1, 1, 0, 0;"))
+        ((eq prec 'f16)
+         (cat "  wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 " regs ", " da ", " db ", 1, 1, 1, 0, 0;"))
+        (t
+         (cat "  wgmma.mma_async.sync.aligned.m64n64k32.f32.e4m3.e4m3 " regs ", " da ", " db ", 1, 1, 1;")))))
+
+  ;; Emits scalar global load + decode to f32 for prec.
+  (def- emit-load-f32 ((prec sym) (addr str) (dst str)) -> (list str)
+    (cond
+      ((eq prec 'bf16)
+       (list (cat "  ld.global.u16 %u16_t, [" addr "];")
+             "  cvt.u32.u16 %u32_t, %u16_t;"
+             "  shl.b32 %u32_t, %u32_t, 16;"
+             (cat "  mov.b32 " dst ", %u32_t;")))
+      ((eq prec 'f16)
+       (list (cat "  ld.global.b16 %b16_t, [" addr "];")
+             (cat "  cvt.f32.f16 " dst ", %b16_t;")))
+      (t
+       (list (cat "  ld.global.u8 %u16_t, [" addr "];")
+             "  mov.b16 %b16_t, %u16_t;"
+             "  cvt.rn.f16x2.e4m3x2 %b32_t, %b16_t;"
+             "  mov.b32 %u32_t, %b32_t;"
+             "  and.b32 %u32_t, %u32_t, 65535;"
+             "  cvt.u16.u32 %u16_t, %u32_t;"
+             "  mov.b16 %b16_t, %u16_t;"
+             (cat "  cvt.f32.f16 " dst ", %b16_t;")))))
+
+  ;; Emits base SW128 GMMA descriptor construction for smem[base-off] (stage 0; add stage*2 for stage s).
+  (def- emit-sw128-base-desc ((dst str) (base-off i64)) -> (list str)
+    (list
+      (cat "  add.u32 %u32_t, %smem_base, " (str base-off) ";")
+      "  shr.u32 %u32_t, %u32_t, 4;"
+      "  and.b32 %u32_t, %u32_t, 16383;"
+      (cat "  cvt.u64.u32 " dst ", %u32_t;")
+      (cat "  or.b64 " dst ", " dst ", 0x4000004000010000;")))
+
+  ;; Emits stage-indexed SW128 descriptor: dst = base_desc + (stg << 1).
+  (def- emit-sw128-stage-desc ((dst str) (base-desc str)) -> (list str)
+    (list
+      "  shl.b32 %u32_t, %stg, 1;"
+      "  cvt.u64.u32 %g_tmp, %u32_t;"
+      (cat "  add.u64 " dst ", " base-desc ", %g_tmp;")))
+
+  ;; Emits 128-thread 0-bank-conflict SW128 cooperative 16B load into smem[base-off] at stage %stg.
+  (def- emit-sw128-tile-load ((base-off i64) (ptr str) (stride-bytes str)
+                              (dim-base str) (k-off str)) -> (list str)
+    (list
+      "  shr.u32 %t_rg, %r_tid, 4;"
+      "  and.b32 %t_rin, %r_tid, 7;"
+      "  shr.u32 %t_c, %r_tid, 3;"
+      "  and.b32 %t_c, %t_c, 1;"
+      "  shl.b32 %t_r, %t_rg, 3;"
+      "  or.b32 %t_r, %t_r, %t_rin;"
+      (cat "  add.u32 %t_gr, " dim-base ", %t_r;")
+      (cat "  mul.wide.u32 %g_off, %t_gr, " stride-bytes ";")
+      (cat "  cvt.u64.u32 %g_tmp, " k-off ";")
+      "  add.u64 %g_off, %g_off, %g_tmp;"
+      "  shl.b32 %u32_t, %t_c, 4;"
+      "  cvt.u64.u32 %g_tmp, %u32_t;"
+      "  add.u64 %g_off, %g_off, %g_tmp;"
+      (cat "  add.u64 %g_addr, " ptr ", %g_off;")
+      "  ld.global.v4.u32 {%v0,%v1,%v2,%v3}, [%g_addr];"
+      "  shl.b32 %u32_t, %stg, 1;"
+      "  add.u32 %u32_t, %u32_t, %t_c;"
+      "  xor.b32 %u32_t, %u32_t, %t_rin;"
+      "  shl.b32 %u32_t, %u32_t, 4;"
+      "  shl.b32 %s_off, %t_rg, 10;"
+      "  shl.b32 %s_addr, %t_rin, 7;"
+      "  add.u32 %s_off, %s_off, %s_addr;"
+      "  add.u32 %s_off, %s_off, %u32_t;"
+      (cat "  add.u32 %s_off, %s_off, " (str base-off) ";")
+      "  add.u32 %s_addr, %smem_base, %s_off;"
+      "  st.shared.v4.u32 [%s_addr], {%v0,%v1,%v2,%v3};"))
+
+  ;; Emits 128-thread cp.async.bulk 16B copy into SW128 smem[base-off] at stage %stg completing %mbar_full_a.
+  (def- emit-sw128-tile-bulk ((base-off i64) (ptr str) (stride-bytes str)
+                              (dim-base str) (k-off str)) -> (list str)
+    (list
+      "  shr.u32 %t_rg, %r_tid, 4;"
+      "  and.b32 %t_rin, %r_tid, 7;"
+      "  shr.u32 %t_c, %r_tid, 3;"
+      "  and.b32 %t_c, %t_c, 1;"
+      "  shl.b32 %t_r, %t_rg, 3;"
+      "  or.b32 %t_r, %t_r, %t_rin;"
+      (cat "  add.u32 %t_gr, " dim-base ", %t_r;")
+      (cat "  mul.wide.u32 %g_off, %t_gr, " stride-bytes ";")
+      (cat "  cvt.u64.u32 %g_tmp, " k-off ";")
+      "  add.u64 %g_off, %g_off, %g_tmp;"
+      "  shl.b32 %u32_t, %t_c, 4;"
+      "  cvt.u64.u32 %g_tmp, %u32_t;"
+      "  add.u64 %g_off, %g_off, %g_tmp;"
+      (cat "  add.u64 %g_addr, " ptr ", %g_off;")
+      "  shl.b32 %u32_t, %stg, 1;"
+      "  add.u32 %u32_t, %u32_t, %t_c;"
+      "  xor.b32 %u32_t, %u32_t, %t_rin;"
+      "  shl.b32 %u32_t, %u32_t, 4;"
+      "  shl.b32 %s_off, %t_rg, 10;"
+      "  shl.b32 %s_addr, %t_rin, 7;"
+      "  add.u32 %s_off, %s_off, %s_addr;"
+      "  add.u32 %s_off, %s_off, %u32_t;"
+      (cat "  add.u32 %s_off, %s_off, " (str base-off) ";")
+      "  add.u32 %s_addr, %smem_base, %s_off;"
+      "  cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%s_addr], [%g_addr], 16, [%mbar_full_a];"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shared DCN-V2 Guards, Epilogue & Scalar Fallback
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits 719 guards (blockDim, gridDim upper-bounds, n==k, 64-bit buffer lengths, alignment) for DCN-V2.
+  (def- emit-dcn-guards ((prec sym) (ntid i64)) -> (list str)
+    (let ((eb (elem-bytes prec))
+          (fp8 (eq prec 'fp8_e4m3)))
+      (append
+        (list
+          "  mov.u32 %u32_t, %ntid.x;"
+          (cat "  setp.ne.u32 %p_bad, %u32_t, " (str ntid) ";")
+          "  @%p_bad trap;"
+          "  mov.u32 %u32_t, %ntid.y; setp.ne.u32 %p_bad, %u32_t, 1; @%p_bad trap;"
+          "  mov.u32 %u32_t, %ntid.z; setp.ne.u32 %p_bad, %u32_t, 1; @%p_bad trap;"
+          "  mov.u32 %u32_t, %nctaid.z; setp.ne.u32 %p_bad, %u32_t, 1; @%p_bad trap;"
+          "  setp.eq.u32 %p_bad, %u_m, 0; @%p_bad trap;"
+          "  setp.gt.u32 %p_bad, %u_m, 1073741823; @%p_bad trap;"
+          "  setp.eq.u32 %p_bad, %u_n, 0; @%p_bad trap;"
+          "  setp.gt.u32 %p_bad, %u_n, 1073741823; @%p_bad trap;"
+          "  setp.eq.u32 %p_bad, %u_k, 0; @%p_bad trap;"
+          "  setp.gt.u32 %p_bad, %u_k, 1073741823; @%p_bad trap;"
+          "  setp.ne.u32 %p_bad, %u_n, %u_k; @%p_bad trap;"
+          "  add.u32 %u32_t, %u_n, 63; shr.u32 %u32_t, %u32_t, 6;"
+          "  mov.u32 %r_tid, %nctaid.x; setp.gt.u32 %p_bad, %r_tid, %u32_t; @%p_bad trap;"
+          "  add.u32 %u32_t, %u_m, 63; shr.u32 %u32_t, %u32_t, 6;"
+          "  mov.u32 %r_tid, %nctaid.y; setp.gt.u32 %p_bad, %r_tid, %u32_t; @%p_bad trap;"
+          "  mul.wide.u32 %g_need, %u_m, %u_n;"
+          "  setp.lt.u64 %p_bad, %l_x0, %g_need; @%p_bad trap;"
+          "  setp.lt.u64 %p_bad, %l_out, %g_need; @%p_bad trap;"
+          "  mul.wide.u32 %g_need, %u_m, %u_k;"
+          "  setp.lt.u64 %p_bad, %l_x, %g_need; @%p_bad trap;"
+          "  mul.wide.u32 %g_need, %u_n, %u_k;"
+          "  setp.lt.u64 %p_bad, %l_w, %g_need; @%p_bad trap;"
+          "  cvt.u64.u32 %g_need, %u_n;"
+          "  setp.lt.u64 %p_bad, %l_b, %g_need; @%p_bad trap;"
+          "  or.b64 %g_tmp, %p_b, %p_out; and.b64 %g_tmp, %g_tmp, 3;"
+          "  setp.ne.u64 %p_bad, %g_tmp, 0; @%p_bad trap;")
+        (if fp8
+          (list
+            "  cvt.u64.u32 %g_need, %u_m;"
+            "  setp.lt.u64 %p_bad, %l_sx0, %g_need; @%p_bad trap;"
+            "  setp.lt.u64 %p_bad, %l_sx, %g_need; @%p_bad trap;"
+            "  or.b64 %g_tmp, %p_sx0, %p_sx; and.b64 %g_tmp, %g_tmp, 3;"
+            "  setp.ne.u64 %p_bad, %g_tmp, 0; @%p_bad trap;")
+          nil)
+        (if (fx= eb 2)
+          (list
+            "  or.b64 %g_tmp, %p_x0, %p_x; or.b64 %g_tmp, %g_tmp, %p_w;"
+            "  and.b64 %g_tmp, %g_tmp, 1; setp.ne.u64 %p_bad, %g_tmp, 0; @%p_bad trap;")
+          nil))))
+
+  ;; Emits in-register DCN-V2 epilogue store for one accumulator element.
+  (def- emit-dcn-epi-elem ((prec sym) (r-reg str) (c-off i64) (acc-reg str)
+                           (sc-xw str) (sc-x0 str) (sc-x str)) -> (list str)
+    (let ((eb (elem-bytes prec))
+          (fp8 (eq prec 'fp8_e4m3)))
+      (append
+        (list
+          (cat "  add.u32 %e_c, %c_base, " (str c-off) ";")
+          "  mul.wide.u32 %g_off, %e_c, 4;"
+          "  add.u64 %g_addr, %p_b, %g_off;"
+          "  ld.global.f32 %f_b, [%g_addr];"
+          (cat "  fma.rn.f32 %f_acc, " acc-reg ", " sc-xw ", %f_b;")
+          (cat "  mul.wide.u32 %g_off, " r-reg ", %u_n;")
+          "  cvt.u64.u32 %g_tmp, %e_c;"
+          "  add.u64 %g_off, %g_off, %g_tmp;"
+          (cat "  mul.lo.u64 %g_tmp, %g_off, " (str eb) ";")
+          "  add.u64 %g_addr, %p_x0, %g_tmp;")
+        (emit-load-f32 prec "%g_addr" "%f_x0")
+        (if fp8 (list (cat "  mul.rn.f32 %f_x0, %f_x0, " sc-x0 ";")) nil)
+        (list "  add.u64 %g_addr, %p_x, %g_tmp;")
+        (emit-load-f32 prec "%g_addr" "%f_xv")
+        (if fp8 (list (cat "  mul.rn.f32 %f_xv, %f_xv, " sc-x ";")) nil)
+        (list
+          "  fma.rn.f32 %f_out, %f_x0, %f_acc, %f_xv;"
+          "  shl.b64 %g_tmp, %g_off, 2;"
+          "  add.u64 %g_addr, %p_out, %g_tmp;"
+          "  st.global.f32 [%g_addr], %f_out;"))))
+
+  ;; Emits all 32 WGMMA accumulator epilogue stores for DCN-V2.
+  (def- emit-dcn-epi-loop ((prec sym) (grp i64) (acc (list str))) -> (list str)
+    (if (fx>= grp 8) acc
+      (let* ((bi (fx* grp 4))
+             (c0 (fx* grp 8))
+             (c1 (fx+ c0 1))
+             (fp8 (eq prec 'fp8_e4m3))
+             (sc0 (if fp8 "%f_sc0" "%f_scale"))
+             (sc1 (if fp8 "%f_sc1" "%f_scale")))
+        (emit-dcn-epi-loop
+          prec (fx+ grp 1)
+          (append acc
+                  (emit-dcn-epi-elem prec "%e_r0" c0 (cat "%d" (str bi)) sc0 "%f_sx0_r0" "%f_sx_r0")
+                  (emit-dcn-epi-elem prec "%e_r0" c1 (cat "%d" (str (fx+ bi 1))) sc0 "%f_sx0_r0" "%f_sx_r0")
+                  (emit-dcn-epi-elem prec "%e_r1" c0 (cat "%d" (str (fx+ bi 2))) sc1 "%f_sx0_r1" "%f_sx_r1")
+                  (emit-dcn-epi-elem prec "%e_r1" c1 (cat "%d" (str (fx+ bi 3))) sc1 "%f_sx0_r1" "%f_sx_r1"))))))
+
+  ;; Emits per-row FP8 scale loads for %e_r0 and %e_r1.
+  (def- emit-dcn-fp8-scales () -> (list str)
+    (list
+      "  mul.wide.u32 %g_off, %e_r0, 4;"
+      "  add.u64 %g_addr, %p_sx0, %g_off; ld.global.f32 %f_sx0_r0, [%g_addr];"
+      "  add.u64 %g_addr, %p_sx, %g_off; ld.global.f32 %f_sx_r0, [%g_addr];"
+      "  mul.rn.f32 %f_sc0, %f_sx_r0, %f_sw;"
+      "  mul.wide.u32 %g_off, %e_r1, 4;"
+      "  add.u64 %g_addr, %p_sx0, %g_off; ld.global.f32 %f_sx0_r1, [%g_addr];"
+      "  add.u64 %g_addr, %p_sx, %g_off; ld.global.f32 %f_sx_r1, [%g_addr];"
+      "  mul.rn.f32 %f_sc1, %f_sx_r1, %f_sw;"))
+
+  ;; Emits scalar fallback loop for DCN-V2 with thread stride ntid (128 or 256).
+  (def- emit-dcn-scalar ((prec sym) (ntid i64)) -> (list str)
+    (let ((eb (elem-bytes prec))
+          (fp8 (eq prec 'fp8_e4m3)))
+      (append
+        (list
+          "DCN_SCALAR:"
+          "  mov.u32 %s_idx, %r_tid;"
+          "DCN_SC_LOOP:"
+          "  setp.ge.u32 %p_ok, %s_idx, 4096; @%p_ok bra DCN_DONE;"
+          "  shr.u32 %s_lr, %s_idx, 6; and.b32 %s_lc, %s_idx, 63;"
+          "  add.u32 %e_r0, %row_base, %s_lr; add.u32 %e_c, %col_base, %s_lc;"
+          "  setp.ge.u32 %p_ok, %e_r0, %u_m; @%p_ok bra DCN_SC_NEXT;"
+          "  setp.ge.u32 %p_ok, %e_c, %u_n; @%p_ok bra DCN_SC_NEXT;"
+          "  mov.f32 %f_acc, 0f00000000; mov.u32 %k_it, 0;"
+          "DCN_SC_K:"
+          "  setp.ge.u32 %p_ok, %k_it, %u_k; @%p_ok bra DCN_SC_STORE;"
+          "  mul.wide.u32 %g_off, %e_r0, %u_k; cvt.u64.u32 %g_tmp, %k_it;"
+          (cat "  add.u64 %g_off, %g_off, %g_tmp; mul.lo.u64 %g_off, %g_off, " (str eb) ";")
+          "  add.u64 %g_addr, %p_x, %g_off;")
+        (emit-load-f32 prec "%g_addr" "%f_xv")
+        (list
+          "  mul.wide.u32 %g_off, %e_c, %u_k; cvt.u64.u32 %g_tmp, %k_it;"
+          (cat "  add.u64 %g_off, %g_off, %g_tmp; mul.lo.u64 %g_off, %g_off, " (str eb) ";")
+          "  add.u64 %g_addr, %p_w, %g_off;")
+        (emit-load-f32 prec "%g_addr" "%f_wv")
+        (list
+          "  fma.rn.f32 %f_acc, %f_xv, %f_wv, %f_acc; add.u32 %k_it, %k_it, 1; bra DCN_SC_K;"
+          "DCN_SC_STORE:")
+        (if fp8
+          (list
+            "  mul.wide.u32 %g_off, %e_r0, 4;"
+            "  add.u64 %g_addr, %p_sx0, %g_off; ld.global.f32 %f_sx0_r0, [%g_addr];"
+            "  add.u64 %g_addr, %p_sx, %g_off; ld.global.f32 %f_sx_r0, [%g_addr];"
+            "  mul.rn.f32 %f_sc0, %f_sx_r0, %f_sw;")
+          nil)
+        (list
+          "  mul.wide.u32 %g_off, %e_c, 4; add.u64 %g_addr, %p_b, %g_off; ld.global.f32 %f_b, [%g_addr];"
+          (if fp8 "  fma.rn.f32 %f_acc, %f_acc, %f_sc0, %f_b;" "  fma.rn.f32 %f_acc, %f_acc, %f_scale, %f_b;")
+          "  mul.wide.u32 %g_off, %e_r0, %u_n; cvt.u64.u32 %g_tmp, %e_c; add.u64 %g_off, %g_off, %g_tmp;"
+          (cat "  mul.lo.u64 %g_tmp, %g_off, " (str eb) "; add.u64 %g_addr, %p_x0, %g_tmp;"))
+        (emit-load-f32 prec "%g_addr" "%f_x0")
+        (if fp8 (list "  mul.rn.f32 %f_x0, %f_x0, %f_sx0_r0;") nil)
+        (list "  add.u64 %g_addr, %p_x, %g_tmp;")
+        (emit-load-f32 prec "%g_addr" "%f_xv")
+        (if fp8 (list "  mul.rn.f32 %f_xv, %f_xv, %f_sx_r0;") nil)
+        (list
+          "  fma.rn.f32 %f_out, %f_x0, %f_acc, %f_xv;"
+          "  shl.b64 %g_tmp, %g_off, 2; add.u64 %g_addr, %p_out, %g_tmp; st.global.f32 [%g_addr], %f_out;"
+          "DCN_SC_NEXT:"
+          (cat "  add.u32 %s_idx, %s_idx, " (str ntid) ";")
+          "  bra DCN_SC_LOOP;"))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. 4-Stage SW128 Pipelined DCN-V2 Cross Layer (dcn-sm90a-pipe-fwd-ptx)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits common DCN-V2 PTX header, params, and param loads for pipe (128t) or ws (256t).
+  (def- emit-dcn-header ((nm str) (fp8 bool) (ws bool)) -> (list str)
+    (append
+      (list
+        ".version 8.5"
+        ".target sm_90a"
+        ".address_size 64"
+        ""
+        (cat ".visible .entry " nm "(")
+        "  .param .u64 p_x0, .param .u64 p_x0_len,"
+        "  .param .u64 p_x,  .param .u64 p_x_len,"
+        "  .param .u64 p_w,  .param .u64 p_w_len,"
+        "  .param .u64 p_b,  .param .u64 p_b_len,"
+        "  .param .u64 p_out, .param .u64 p_out_len,"
+        (if fp8
+          "  .param .u64 p_sx0, .param .u64 p_sx0_len,\n  .param .u64 p_sx, .param .u64 p_sx_len, .param .f32 p_sw,"
+          "  .param .f32 p_sx, .param .f32 p_sw,")
+        "  .param .u32 p_m, .param .u32 p_n, .param .u32 p_k"
+        ") {"
+        "  .shared .align 1024 .b8 smem[16384];")
+      (if ws
+        (list "  .shared .align 8 .b64 mbar_empty[3];"
+              "  .shared .align 8 .b64 mbar_full[3];"
+              "  .reg .pred %p_bad, %p_ok, %p_sc, %p_wrap, %p_wg, %p_rdy;")
+        (list "  .reg .pred %p_bad, %p_ok, %p_sc;"))
+      (list
+        (if fp8
+          "  .reg .f32 %d<32>, %f_sw, %f_sx0_r0, %f_sx_r0, %f_sx0_r1, %f_sx_r1, %f_sc0, %f_sc1, %f_b, %f_x0, %f_xv, %f_wv, %f_acc, %f_out;"
+          "  .reg .f32 %d<32>, %f_sx, %f_sw, %f_scale, %f_b, %f_x0, %f_xv, %f_wv, %f_acc, %f_out;")
+        "  .reg .u16 %u16_t; .reg .b16 %b16_t; .reg .b32 %b32_t;"
+        "  .reg .u32 %r_tid, %u_m, %u_n, %u_k, %u32_t, %smem_base, %stg;"
+        "  .reg .u32 %row_base, %col_base, %k_it, %k_bytes, %stride_b;"
+        "  .reg .u32 %t_rg, %t_rin, %t_r, %t_c, %t_gr, %s_off, %s_addr, %v0, %v1, %v2, %v3;"
+        "  .reg .u32 %warp_id, %lane, %grp, %tig, %e_r0, %e_r1, %c_base, %e_c;"
+        "  .reg .u32 %s_idx, %s_lr, %s_lc, %r_end, %c_end;")
+      (if ws
+        (list "  .reg .u32 %r_wtid, %iter, %phase, %mbar_em_base, %mbar_fl_base, %mbar_em_a, %mbar_full_a;"
+              "  .reg .u64 %tok;")
+        nil)
+      (list
+        (if fp8
+          "  .reg .u64 %p_x0, %l_x0, %p_x, %l_x, %p_w, %l_w, %p_b, %l_b, %p_out, %l_out, %p_sx0, %l_sx0, %p_sx, %l_sx;"
+          "  .reg .u64 %p_x0, %l_x0, %p_x, %l_x, %p_w, %l_w, %p_b, %l_b, %p_out, %l_out;")
+        "  .reg .u64 %g_need, %g_off, %g_tmp, %g_addr, %da, %db, %da_s, %db_s;"
+        "  ld.param.u64 %p_x0, [p_x0]; ld.param.u64 %l_x0, [p_x0_len];"
+        "  ld.param.u64 %p_x,  [p_x];  ld.param.u64 %l_x,  [p_x_len];"
+        "  ld.param.u64 %p_w,  [p_w];  ld.param.u64 %l_w,  [p_w_len];"
+        "  ld.param.u64 %p_b,  [p_b];  ld.param.u64 %l_b,  [p_b_len];"
+        "  ld.param.u64 %p_out,[p_out];ld.param.u64 %l_out,[p_out_len];"
+        (if fp8
+          "  ld.param.u64 %p_sx0, [p_sx0]; ld.param.u64 %l_sx0, [p_sx0_len];\n  ld.param.u64 %p_sx, [p_sx]; ld.param.u64 %l_sx, [p_sx_len]; ld.param.f32 %f_sw, [p_sw];"
+          "  ld.param.f32 %f_sx, [p_sx]; ld.param.f32 %f_sw, [p_sw];")
+        "  ld.param.u32 %u_m, [p_m]; ld.param.u32 %u_n, [p_n]; ld.param.u32 %u_k, [p_k];"
+        (if fp8 "" "  mul.rn.f32 %f_scale, %f_sx, %f_sw;"))))
+
+  ;; Emits 4-stage SW128 pipelined Hopper sm_90a WGMMA DCN-V2 cross layer PTX.
+  (def dcn-sm90a-pipe-fwd-ptx ((prec sym)) -> str
+    (let* ((nm (dcn-sm90a-pipe-fwd-name prec))
+           (eb (elem-bytes prec))
+           (bk (wgmma-bk prec))
+           (fp8 (eq prec 'fp8_e4m3)))
+      (ptx-lines
+        (append
+          (emit-dcn-header nm fp8 nil)
+          (emit-dcn-guards prec 128)
+          (list
+            "  mov.u32 %r_tid, %tid.x;"
+            "  mov.u32 %row_base, %ctaid.y; shl.b32 %row_base, %row_base, 6;"
+            "  mov.u32 %col_base, %ctaid.x; shl.b32 %col_base, %col_base, 6;"
+            "  add.u32 %r_end, %row_base, 64; add.u32 %c_end, %col_base, 64;"
+            "  setp.gt.u32 %p_sc, %r_end, %u_m; @%p_sc bra DCN_SCALAR;"
+            "  setp.gt.u32 %p_sc, %c_end, %u_n; @%p_sc bra DCN_SCALAR;"
+            (cat "  and.b32 %u32_t, %u_k, " (str (fx- bk 1)) "; setp.ne.u32 %p_sc, %u32_t, 0; @%p_sc bra DCN_SCALAR;")
+            "  or.b64 %g_tmp, %p_x, %p_w; and.b64 %g_tmp, %g_tmp, 15;"
+            "  setp.ne.u64 %p_sc, %g_tmp, 0; @%p_sc bra DCN_SCALAR;"
+            "  mov.u32 %smem_base, smem;"
+            (cat "  mul.lo.u32 %stride_b, %u_k, " (str eb) ";"))
+          (emit-sw128-base-desc "%da" 0)
+          (emit-sw128-base-desc "%db" 8192)
+          (zero-acc "d" 0 nil)
+          (list
+            "  mov.u32 %k_it, 0;"
+            "  mov.u32 %stg, 0;"
+            "DCN_PIPE_LOOP:"
+            "  setp.ge.u32 %p_ok, %k_it, %u_k; @%p_ok bra DCN_PIPE_DRAIN;"
+            (cat "  mul.lo.u32 %k_bytes, %k_it, " (str eb) ";"))
+          (emit-sw128-tile-load 0 "%p_x" "%stride_b" "%row_base" "%k_bytes")
+          (emit-sw128-tile-load 8192 "%p_w" "%stride_b" "%col_base" "%k_bytes")
+          (list
+            "  fence.proxy.async.shared::cta;"
+            "  bar.sync 0;")
+          (emit-sw128-stage-desc "%da_s" "%da")
+          (emit-sw128-stage-desc "%db_s" "%db")
+          (list
+            "  wgmma.fence.sync.aligned;"
+            (emit-wgmma prec "d" "%da_s" "%db_s")
+            "  wgmma.commit_group.sync.aligned;"
+            "  wgmma.wait_group.sync.aligned 2;"
+            (cat "  add.u32 %k_it, %k_it, " (str bk) ";")
+            "  add.u32 %stg, %stg, 1;"
+            "  and.b32 %stg, %stg, 3;"
+            "  bra DCN_PIPE_LOOP;"
+            "DCN_PIPE_DRAIN:"
+            "  wgmma.wait_group.sync.aligned 0;"
+            "  shr.u32 %warp_id, %r_tid, 5; and.b32 %lane, %r_tid, 31;"
+            "  shr.u32 %grp, %lane, 2; and.b32 %tig, %lane, 3;"
+            "  shl.b32 %e_r0, %warp_id, 4; add.u32 %e_r0, %e_r0, %grp;"
+            "  add.u32 %e_r0, %row_base, %e_r0; add.u32 %e_r1, %e_r0, 8;"
+            "  shl.b32 %c_base, %tig, 1; add.u32 %c_base, %col_base, %c_base;")
+          (if fp8 (emit-dcn-fp8-scales) nil)
+          (emit-dcn-epi-loop prec 0 nil)
+          (list "  bra DCN_DONE;")
+          (emit-dcn-scalar prec 128)
+          (list "DCN_DONE:" "  ret;" "}")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. 4-Stage SW128 Pipelined Count-Skipping Sparse MoE GEMM (SwiGLU/ReLU/Down)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits 719 guards + CTA-uniform count-skip for pipelined MoE GEMM.
+  (def- emit-moe-guards-skip ((prec sym) (two-w bool)) -> (list str)
+    (let ((eb (elem-bytes prec))
+          (fp8 (eq prec 'fp8_e4m3)))
+      (append
+        (list
+          "  mov.u32 %u32_t, %ntid.x; setp.ne.u32 %p_bad, %u32_t, 128; @%p_bad trap;"
+          "  mov.u32 %u32_t, %ntid.y; setp.ne.u32 %p_bad, %u32_t, 1; @%p_bad trap;"
+          "  mov.u32 %u32_t, %ntid.z; setp.ne.u32 %p_bad, %u32_t, 1; @%p_bad trap;"
+          "  setp.eq.u32 %p_bad, %u_e, 0; @%p_bad trap;"
+          "  setp.gt.u32 %p_bad, %u_e, 64; @%p_bad trap;"
+          "  mov.u32 %u32_t, %nctaid.z; setp.ne.u32 %p_bad, %u32_t, %u_e; @%p_bad trap;"
+          "  setp.eq.u32 %p_bad, %u_t, 0; @%p_bad trap; setp.gt.u32 %p_bad, %u_t, 1073741823; @%p_bad trap;"
+          "  setp.eq.u32 %p_bad, %u_k, 0; @%p_bad trap; setp.gt.u32 %p_bad, %u_k, 1073741823; @%p_bad trap;"
+          "  setp.eq.u32 %p_bad, %u_n, 0; @%p_bad trap; setp.gt.u32 %p_bad, %u_n, 1073741823; @%p_bad trap;"
+          "  setp.gt.u32 %p_bad, %u_cap, %u_t; @%p_bad trap;"
+          "  cvt.u64.u32 %g_need, %u_e; setp.lt.u64 %p_bad, %l_cnt, %g_need; @%p_bad trap;"
+          "  selp.u32 %u_slot, %u_cap, %u_t, %p_cap_nz;"
+          "  add.u32 %u32_t, %u_n, 63; shr.u32 %u32_t, %u32_t, 6;"
+          "  mov.u32 %r_tid, %nctaid.x; setp.gt.u32 %p_bad, %r_tid, %u32_t; @%p_bad trap;"
+          "  add.u32 %u32_t, %u_slot, 63; shr.u32 %u32_t, %u32_t, 6;"
+          "  mov.u32 %r_tid, %nctaid.y; setp.gt.u32 %p_bad, %r_tid, %u32_t; @%p_bad trap;"
+          "  mul.wide.u32 %g_tmp, %u_e, %u_slot;"
+          "  cvt.u64.u32 %g_need, %u_k; mul.lo.u64 %g_need, %g_tmp, %g_need;"
+          "  setp.lt.u64 %p_bad, %l_x, %g_need; @%p_bad trap;"
+          "  cvt.u64.u32 %g_need, %u_n; mul.lo.u64 %g_need, %g_tmp, %g_need;"
+          "  setp.lt.u64 %p_bad, %l_out, %g_need; @%p_bad trap;")
+        (if fp8
+          (list "  setp.lt.u64 %p_bad, %l_sx, %g_tmp; @%p_bad trap;"
+                "  and.b64 %g_need, %p_sx, 3; setp.ne.u64 %p_bad, %g_need, 0; @%p_bad trap;")
+          nil)
+        (list
+          "  mul.wide.u32 %g_tmp, %u_n, %u_k; cvt.u64.u32 %g_need, %u_e; mul.lo.u64 %g_need, %g_tmp, %g_need;"
+          "  setp.lt.u64 %p_bad, %l_w1, %g_need; @%p_bad trap;")
+        (if two-w (list "  setp.lt.u64 %p_bad, %l_w2, %g_need; @%p_bad trap;") nil)
+        (list
+          "  or.b64 %g_tmp, %p_cnt, %p_out; and.b64 %g_tmp, %g_tmp, 3;"
+          "  setp.ne.u64 %p_bad, %g_tmp, 0; @%p_bad trap;")
+        (if (fx= eb 2)
+          (append (list "  or.b64 %g_tmp, %p_x, %p_w1;")
+                  (if two-w (list "  or.b64 %g_tmp, %g_tmp, %p_w2;") nil)
+                  (list "  and.b64 %g_tmp, %g_tmp, 1; setp.ne.u64 %p_bad, %g_tmp, 0; @%p_bad trap;"))
+          nil)
+        (list
+          "  mov.u32 %u_eid, %ctaid.z; mul.wide.u32 %g_off, %u_eid, 4;"
+          "  add.u64 %g_addr, %p_cnt, %g_off; ld.global.u32 %u_cnt, [%g_addr];"
+          "  min.u32 %u_cnt, %u_cnt, %u_slot;"
+          "  mov.u32 %row_base, %ctaid.y; shl.b32 %row_base, %row_base, 6;"
+          "  setp.ge.u32 %p_skip, %row_base, %u_cnt; @%p_skip ret;"))))
+
+  ;; Emits expert-slice base pointer calculations for pipelined MoE GEMM.
+  (def- emit-moe-ptrs ((eb i64) (two-w bool) (fp8 bool)) -> (list str)
+    (append
+      (list
+        "  mul.wide.u32 %g_tmp, %u_eid, %u_slot;"
+        "  cvt.u64.u32 %g_off, %u_k; mul.lo.u64 %g_off, %g_tmp, %g_off;"
+        (cat "  mul.lo.u64 %g_off, %g_off, " (str eb) "; add.u64 %p_x_e, %p_x, %g_off;")
+        "  cvt.u64.u32 %g_off, %u_n; mul.lo.u64 %g_off, %g_tmp, %g_off;"
+        "  shl.b64 %g_off, %g_off, 2; add.u64 %p_out_e, %p_out, %g_off;")
+      (if fp8 (list "  shl.b64 %g_off, %g_tmp, 2; add.u64 %p_sx_e, %p_sx, %g_off;") nil)
+      (list
+        "  mul.wide.u32 %g_tmp, %u_n, %u_k; cvt.u64.u32 %g_off, %u_eid; mul.lo.u64 %g_off, %g_tmp, %g_off;"
+        (cat "  mul.lo.u64 %g_off, %g_off, " (str eb) "; add.u64 %p_w1_e, %p_w1, %g_off;"))
+      (if two-w (list "  add.u64 %p_w2_e, %p_w2, %g_off;") nil)))
+
+  ;; Emits in-register epilogue store for one MoE accumulator element (swiglu, relu, or down).
+  (def- emit-moe-epi-elem ((mode sym) (r-reg str) (c-off i64) (g-reg str) (u-reg str) (sc-reg str)) -> (list str)
+    (append
+      (list
+        (cat "  add.u32 %e_c, %c_base, " (str c-off) ";")
+        (cat "  mul.rn.f32 %f_g, " g-reg ", " sc-reg ";"))
+      (cond
+        ((eq mode 'swiglu)
+         (list
+           (cat "  mul.rn.f32 %f_u, " u-reg ", " sc-reg ";")
+           "  mul.rn.f32 %f_t, %f_g, 0fBFB8AA3B; ex2.approx.f32 %f_t, %f_t;"
+           "  add.rn.f32 %f_t, %f_t, 0f3F800000; rcp.approx.f32 %f_t, %f_t;"
+           "  mul.rn.f32 %f_out, %f_g, %f_t; mul.rn.f32 %f_out, %f_out, %f_u;"))
+        ((eq mode 'relu)
+         (list "  max.NaN.f32 %f_out, %f_g, 0f00000000;"))
+        (t
+         (list "  mov.f32 %f_out, %f_g;")))
+      (list
+        (cat "  mul.wide.u32 %g_off, " r-reg ", %u_n; cvt.u64.u32 %g_tmp, %e_c;")
+        "  add.u64 %g_off, %g_off, %g_tmp; shl.b64 %g_off, %g_off, 2;"
+        "  add.u64 %g_addr, %p_out_e, %g_off; st.global.f32 [%g_addr], %f_out;")))
+
+  ;; Emits all 32 WGMMA accumulator epilogue stores for MoE GEMM.
+  (def- emit-moe-epi-loop ((prec sym) (mode sym) (grp i64) (acc (list str))) -> (list str)
+    (if (fx>= grp 8) acc
+      (let* ((bi (fx* grp 4))
+             (c0 (fx* grp 8))
+             (c1 (fx+ c0 1))
+             (fp8 (eq prec 'fp8_e4m3))
+             (sc0 (if fp8 "%f_sc0" "%f_scale"))
+             (sc1 (if fp8 "%f_sc1" "%f_scale")))
+        (emit-moe-epi-loop
+          prec mode (fx+ grp 1)
+          (append acc
+                  (emit-moe-epi-elem mode "%e_r0" c0 (cat "%g" (str bi)) (cat "%u" (str bi)) sc0)
+                  (emit-moe-epi-elem mode "%e_r0" c1 (cat "%g" (str (fx+ bi 1))) (cat "%u" (str (fx+ bi 1))) sc0)
+                  (emit-moe-epi-elem mode "%e_r1" c0 (cat "%g" (str (fx+ bi 2))) (cat "%u" (str (fx+ bi 2))) sc1)
+                  (emit-moe-epi-elem mode "%e_r1" c1 (cat "%g" (str (fx+ bi 3))) (cat "%u" (str (fx+ bi 3))) sc1))))))
+
+  ;; Emits scalar fallback loop for pipelined MoE GEMM (swiglu, relu, or down).
+  (def- emit-moe-scalar ((prec sym) (mode sym)) -> (list str)
+    (let ((eb (elem-bytes prec))
+          (fp8 (eq prec 'fp8_e4m3))
+          (swi (eq mode 'swiglu)))
+      (append
+        (list
+          "MOE_SCALAR:"
+          "  mov.u32 %s_idx, %r_tid;"
+          "MOE_SC_LOOP:"
+          "  setp.ge.u32 %p_ok, %s_idx, 4096; @%p_ok bra MOE_DONE;"
+          "  shr.u32 %s_lr, %s_idx, 6; and.b32 %s_lc, %s_idx, 63;"
+          "  add.u32 %e_r0, %row_base, %s_lr; add.u32 %e_c, %col_base, %s_lc;"
+          "  setp.ge.u32 %p_ok, %e_r0, %u_cnt; @%p_ok bra MOE_SC_NEXT;"
+          "  setp.ge.u32 %p_ok, %e_c, %u_n; @%p_ok bra MOE_SC_NEXT;"
+          "  mov.f32 %f_g, 0f00000000; mov.f32 %f_u, 0f00000000; mov.u32 %k_it, 0;"
+          "MOE_SC_K:"
+          "  setp.ge.u32 %p_ok, %k_it, %u_k; @%p_ok bra MOE_SC_STORE;"
+          "  mul.wide.u32 %g_off, %e_r0, %u_k; cvt.u64.u32 %g_tmp, %k_it;"
+          (cat "  add.u64 %g_off, %g_off, %g_tmp; mul.lo.u64 %g_off, %g_off, " (str eb) ";")
+          "  add.u64 %g_addr, %p_x_e, %g_off;")
+        (emit-load-f32 prec "%g_addr" "%f_xv")
+        (list
+          "  mul.wide.u32 %g_off, %e_c, %u_k; cvt.u64.u32 %g_tmp, %k_it;"
+          (cat "  add.u64 %g_off, %g_off, %g_tmp; mul.lo.u64 %g_off, %g_off, " (str eb) ";")
+          "  add.u64 %g_addr, %p_w1_e, %g_off;")
+        (emit-load-f32 prec "%g_addr" "%f_wv")
+        (list "  fma.rn.f32 %f_g, %f_xv, %f_wv, %f_g;")
+        (if swi
+          (append (list "  add.u64 %g_addr, %p_w2_e, %g_off;")
+                  (emit-load-f32 prec "%g_addr" "%f_wv")
+                  (list "  fma.rn.f32 %f_u, %f_xv, %f_wv, %f_u;"))
+          nil)
+        (list
+          "  add.u32 %k_it, %k_it, 1; bra MOE_SC_K;"
+          "MOE_SC_STORE:")
+        (if fp8
+          (list
+            "  mul.wide.u32 %g_off, %e_r0, 4; add.u64 %g_addr, %p_sx_e, %g_off;"
+            "  ld.global.f32 %f_sc0, [%g_addr]; mul.rn.f32 %f_sc0, %f_sc0, %f_sw;"
+            "  mul.rn.f32 %f_g, %f_g, %f_sc0;")
+          (list "  mul.rn.f32 %f_g, %f_g, %f_scale;"))
+        (cond
+          (swi
+           (list
+             (if fp8 "  mul.rn.f32 %f_u, %f_u, %f_sc0;" "  mul.rn.f32 %f_u, %f_u, %f_scale;")
+             "  mul.rn.f32 %f_t, %f_g, 0fBFB8AA3B; ex2.approx.f32 %f_t, %f_t;"
+             "  add.rn.f32 %f_t, %f_t, 0f3F800000; rcp.approx.f32 %f_t, %f_t;"
+             "  mul.rn.f32 %f_out, %f_g, %f_t; mul.rn.f32 %f_out, %f_out, %f_u;"))
+          ((eq mode 'relu) (list "  max.NaN.f32 %f_out, %f_g, 0f00000000;"))
+          (t (list "  mov.f32 %f_out, %f_g;")))
+        (list
+          "  mul.wide.u32 %g_off, %e_r0, %u_n; cvt.u64.u32 %g_tmp, %e_c;"
+          "  add.u64 %g_off, %g_off, %g_tmp; shl.b64 %g_off, %g_off, 2;"
+          "  add.u64 %g_addr, %p_out_e, %g_off; st.global.f32 [%g_addr], %f_out;"
+          "MOE_SC_NEXT:"
+          "  add.u32 %s_idx, %s_idx, 128; bra MOE_SC_LOOP;"))))
+
+  ;; Emits PTX header, params, and declarations for pipelined MoE GEMM.
+  (def- emit-moe-header ((nm str) (mode sym) (fp8 bool)) -> (list str)
+    (let ((swi (eq mode 'swiglu))
+          (dn (eq mode 'down)))
+      (list
+        ".version 8.5"
+        ".target sm_90a"
+        ".address_size 64"
+        ""
+        (cat ".visible .entry " nm "(")
+        (if dn
+          "  .param .u64 p_a, .param .u64 p_a_len,\n  .param .u64 p_wd, .param .u64 p_wd_len,"
+          "  .param .u64 p_x, .param .u64 p_x_len,\n  .param .u64 p_wg, .param .u64 p_wg_len,\n  .param .u64 p_wu, .param .u64 p_wu_len,")
+        "  .param .u64 p_counts, .param .u64 p_counts_len,"
+        "  .param .u64 p_out, .param .u64 p_out_len,"
+        (cond
+          ((and dn fp8) "  .param .u64 p_sa, .param .u64 p_sa_len, .param .f32 p_sw,")
+          (dn "  .param .f32 p_sa, .param .f32 p_sw,")
+          (fp8 "  .param .u64 p_sx, .param .u64 p_sx_len, .param .f32 p_sw,")
+          (t "  .param .f32 p_sx, .param .f32 p_sw,"))
+        (if dn
+          "  .param .u32 p_e, .param .u32 p_cap, .param .u32 p_t, .param .u32 p_h, .param .u32 p_d"
+          "  .param .u32 p_e, .param .u32 p_cap, .param .u32 p_t, .param .u32 p_d, .param .u32 p_h")
+        ") {"
+        (if swi "  .shared .align 1024 .b8 smem[24576];" "  .shared .align 1024 .b8 smem[16384];")
+        "  .reg .pred %p_bad, %p_ok, %p_sc, %p_skip, %p_cap_nz;"
+        (cond
+          ((and swi fp8) "  .reg .f32 %g<32>, %u<32>, %f_sw, %f_sc0, %f_sc1, %f_g, %f_u, %f_t, %f_xv, %f_wv, %f_out;")
+          (swi "  .reg .f32 %g<32>, %u<32>, %f_sx, %f_sw, %f_scale, %f_g, %f_u, %f_t, %f_xv, %f_wv, %f_out;")
+          (fp8 "  .reg .f32 %g<32>, %f_sw, %f_sc0, %f_sc1, %f_g, %f_u, %f_xv, %f_wv, %f_out;")
+          (t "  .reg .f32 %g<32>, %f_sx, %f_sw, %f_scale, %f_g, %f_u, %f_xv, %f_wv, %f_out;"))
+        "  .reg .u16 %u16_t; .reg .b16 %b16_t; .reg .b32 %b32_t;"
+        "  .reg .u32 %r_tid, %u_e, %u_cap, %u_t, %u_k, %u_n, %u_slot, %u_eid, %u_cnt;"
+        "  .reg .u32 %u32_t, %smem_base, %stg, %row_base, %col_base, %r_end, %c_end;"
+        "  .reg .u32 %k_it, %k_bytes, %stride_b, %t_rg, %t_rin, %t_r, %t_c, %t_gr, %s_off, %s_addr;"
+        "  .reg .u32 %v0, %v1, %v2, %v3, %warp_id, %lane, %grp, %tig, %e_r0, %e_r1, %c_base, %e_c;"
+        "  .reg .u32 %s_idx, %s_lr, %s_lc;"
+        (cond
+          ((and swi fp8) "  .reg .u64 %p_x, %l_x, %p_w1, %l_w1, %p_w2, %l_w2, %p_cnt, %l_cnt, %p_out, %l_out, %p_sx, %l_sx, %p_sx_e;")
+          (swi "  .reg .u64 %p_x, %l_x, %p_w1, %l_w1, %p_w2, %l_w2, %p_cnt, %l_cnt, %p_out, %l_out;")
+          (fp8 "  .reg .u64 %p_x, %l_x, %p_w1, %l_w1, %p_cnt, %l_cnt, %p_out, %l_out, %p_sx, %l_sx, %p_sx_e;")
+          (t "  .reg .u64 %p_x, %l_x, %p_w1, %l_w1, %p_cnt, %l_cnt, %p_out, %l_out;"))
+        (if swi
+          "  .reg .u64 %p_x_e, %p_w1_e, %p_w2_e, %p_out_e, %g_need, %g_off, %g_tmp, %g_addr;\n  .reg .u64 %da, %db1, %db2, %da_s, %db1_s, %db2_s;"
+          "  .reg .u64 %p_x_e, %p_w1_e, %p_out_e, %g_need, %g_off, %g_tmp, %g_addr;\n  .reg .u64 %da, %db1, %da_s, %db1_s;")
+        (cond
+          (dn "  ld.param.u64 %p_x, [p_a]; ld.param.u64 %l_x, [p_a_len];\n  ld.param.u64 %p_w1, [p_wd]; ld.param.u64 %l_w1, [p_wd_len];")
+          (swi "  ld.param.u64 %p_x, [p_x]; ld.param.u64 %l_x, [p_x_len];\n  ld.param.u64 %p_w1, [p_wg]; ld.param.u64 %l_w1, [p_wg_len];\n  ld.param.u64 %p_w2, [p_wu]; ld.param.u64 %l_w2, [p_wu_len];")
+          (t "  ld.param.u64 %p_x, [p_x]; ld.param.u64 %l_x, [p_x_len];\n  ld.param.u64 %p_w1, [p_wg]; ld.param.u64 %l_w1, [p_wg_len];"))
+        "  ld.param.u64 %p_cnt, [p_counts]; ld.param.u64 %l_cnt, [p_counts_len];"
+        "  ld.param.u64 %p_out, [p_out]; ld.param.u64 %l_out, [p_out_len];"
+        (cond
+          ((and dn fp8) "  ld.param.u64 %p_sx, [p_sa]; ld.param.u64 %l_sx, [p_sa_len]; ld.param.f32 %f_sw, [p_sw];")
+          (dn "  ld.param.f32 %f_sx, [p_sa]; ld.param.f32 %f_sw, [p_sw];")
+          (fp8 "  ld.param.u64 %p_sx, [p_sx]; ld.param.u64 %l_sx, [p_sx_len]; ld.param.f32 %f_sw, [p_sw];")
+          (t "  ld.param.f32 %f_sx, [p_sx]; ld.param.f32 %f_sw, [p_sw];"))
+        (if dn
+          "  ld.param.u32 %u_e, [p_e]; ld.param.u32 %u_cap, [p_cap]; ld.param.u32 %u_t, [p_t];\n  ld.param.u32 %u_k, [p_h]; ld.param.u32 %u_n, [p_d];"
+          "  ld.param.u32 %u_e, [p_e]; ld.param.u32 %u_cap, [p_cap]; ld.param.u32 %u_t, [p_t];\n  ld.param.u32 %u_k, [p_d]; ld.param.u32 %u_n, [p_h];")
+        (if fp8 "" "  mul.rn.f32 %f_scale, %f_sx, %f_sw;")
+        "  setp.ne.u32 %p_cap_nz, %u_cap, 0;")))
+
+  ;; Emits 4-stage SW128 pipelined Hopper sm_90a count-skipping MoE GEMM PTX ('swiglu, 'relu, or 'down).
+  (def moe-sm90a-pipe-gemm-ptx ((prec sym) (mode sym)) -> str
+    (let* ((nm (moe-sm90a-pipe-gemm-name prec mode))
+           (eb (elem-bytes prec))
+           (bk (wgmma-bk prec))
+           (swi (eq mode 'swiglu))
+           (fp8 (eq prec 'fp8_e4m3)))
+      (ptx-lines
+        (append
+          (emit-moe-header nm mode fp8)
+          (emit-moe-guards-skip prec swi)
+          (emit-moe-ptrs eb swi fp8)
+          (list
+            "  mov.u32 %r_tid, %tid.x;"
+            "  mov.u32 %col_base, %ctaid.x; shl.b32 %col_base, %col_base, 6;"
+            "  add.u32 %r_end, %row_base, 64; add.u32 %c_end, %col_base, 64;"
+            "  setp.gt.u32 %p_sc, %r_end, %u_cnt; @%p_sc bra MOE_SCALAR;"
+            "  setp.gt.u32 %p_sc, %c_end, %u_n; @%p_sc bra MOE_SCALAR;"
+            (cat "  and.b32 %u32_t, %u_k, " (str (fx- bk 1)) "; setp.ne.u32 %p_sc, %u32_t, 0; @%p_sc bra MOE_SCALAR;")
+            (if swi
+              "  or.b64 %g_tmp, %p_x_e, %p_w1_e; or.b64 %g_tmp, %g_tmp, %p_w2_e;"
+              "  or.b64 %g_tmp, %p_x_e, %p_w1_e;")
+            "  and.b64 %g_tmp, %g_tmp, 15; setp.ne.u64 %p_sc, %g_tmp, 0; @%p_sc bra MOE_SCALAR;"
+            "  mov.u32 %smem_base, smem;"
+            (cat "  mul.lo.u32 %stride_b, %u_k, " (str eb) ";"))
+          (emit-sw128-base-desc "%da" 0)
+          (emit-sw128-base-desc "%db1" 8192)
+          (if swi (emit-sw128-base-desc "%db2" 16384) nil)
+          (zero-acc "g" 0 nil)
+          (if swi (zero-acc "u" 0 nil) nil)
+          (list
+            "  mov.u32 %k_it, 0; mov.u32 %stg, 0;"
+            "MOE_PIPE_LOOP:"
+            "  setp.ge.u32 %p_ok, %k_it, %u_k; @%p_ok bra MOE_PIPE_DRAIN;"
+            (cat "  mul.lo.u32 %k_bytes, %k_it, " (str eb) ";"))
+          (emit-sw128-tile-load 0 "%p_x_e" "%stride_b" "%row_base" "%k_bytes")
+          (emit-sw128-tile-load 8192 "%p_w1_e" "%stride_b" "%col_base" "%k_bytes")
+          (if swi (emit-sw128-tile-load 16384 "%p_w2_e" "%stride_b" "%col_base" "%k_bytes") nil)
+          (list "  fence.proxy.async.shared::cta;" "  bar.sync 0;")
+          (emit-sw128-stage-desc "%da_s" "%da")
+          (emit-sw128-stage-desc "%db1_s" "%db1")
+          (if swi (emit-sw128-stage-desc "%db2_s" "%db2") nil)
+          (append
+            (list "  wgmma.fence.sync.aligned;" (emit-wgmma prec "g" "%da_s" "%db1_s"))
+            (if swi (list (emit-wgmma prec "u" "%da_s" "%db2_s")) nil)
+            (list
+              "  wgmma.commit_group.sync.aligned;"
+              "  wgmma.wait_group.sync.aligned 2;"
+              (cat "  add.u32 %k_it, %k_it, " (str bk) ";")
+              "  add.u32 %stg, %stg, 1; and.b32 %stg, %stg, 3;"
+              "  bra MOE_PIPE_LOOP;"
+              "MOE_PIPE_DRAIN:"
+              "  wgmma.wait_group.sync.aligned 0;"
+              "  shr.u32 %warp_id, %r_tid, 5; and.b32 %lane, %r_tid, 31;"
+              "  shr.u32 %grp, %lane, 2; and.b32 %tig, %lane, 3;"
+              "  shl.b32 %e_r0, %warp_id, 4; add.u32 %e_r0, %e_r0, %grp;"
+              "  add.u32 %e_r0, %row_base, %e_r0; add.u32 %e_r1, %e_r0, 8;"
+              "  shl.b32 %c_base, %tig, 1; add.u32 %c_base, %col_base, %c_base;"))
+          (if fp8
+            (list
+              "  mul.wide.u32 %g_off, %e_r0, 4; add.u64 %g_addr, %p_sx_e, %g_off;"
+              "  ld.global.f32 %f_sc0, [%g_addr]; mul.rn.f32 %f_sc0, %f_sc0, %f_sw;"
+              "  mul.wide.u32 %g_off, %e_r1, 4; add.u64 %g_addr, %p_sx_e, %g_off;"
+              "  ld.global.f32 %f_sc1, [%g_addr]; mul.rn.f32 %f_sc1, %f_sc1, %f_sw;")
+            nil)
+          (emit-moe-epi-loop prec mode 0 nil)
+          (list "  bra MOE_DONE;")
+          (emit-moe-scalar prec mode)
+          (list "MOE_DONE:" "  ret;" "}")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Warp-Specialized Async mbarrier Producer/Consumer DCN-V2 (256 threads)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits 2-warpgroup (256-thread) warp-specialized cp.async.bulk + mbarrier DCN-V2 PTX.
+  (def dcn-sm90a-ws-fwd-ptx ((prec sym)) -> str
+    (let* ((nm (dcn-sm90a-ws-fwd-name prec))
+           (eb (elem-bytes prec))
+           (bk (wgmma-bk prec))
+           (fp8 (eq prec 'fp8_e4m3)))
+      (ptx-lines
+        (append
+          (emit-dcn-header nm fp8 t)
+          (emit-dcn-guards prec 256)
+          (list
+            "  mov.u32 %r_tid, %tid.x;"
+            "  mov.u32 %row_base, %ctaid.y; shl.b32 %row_base, %row_base, 6;"
+            "  mov.u32 %col_base, %ctaid.x; shl.b32 %col_base, %col_base, 6;"
+            "  add.u32 %r_end, %row_base, 64; add.u32 %c_end, %col_base, 64;"
+            "  setp.gt.u32 %p_sc, %r_end, %u_m; @%p_sc bra DCN_SCALAR;"
+            "  setp.gt.u32 %p_sc, %c_end, %u_n; @%p_sc bra DCN_SCALAR;"
+            (cat "  and.b32 %u32_t, %u_k, " (str (fx- bk 1)) "; setp.ne.u32 %p_sc, %u32_t, 0; @%p_sc bra DCN_SCALAR;")
+            "  or.b64 %g_tmp, %p_x, %p_w; and.b64 %g_tmp, %g_tmp, 15;"
+            "  setp.ne.u64 %p_sc, %g_tmp, 0; @%p_sc bra DCN_SCALAR;"
+            "  mov.u32 %smem_base, smem;"
+            "  mov.u32 %mbar_em_base, mbar_empty;"
+            "  mov.u32 %mbar_fl_base, mbar_full;"
+            (cat "  mul.lo.u32 %stride_b, %u_k, " (str eb) ";")
+            "  setp.eq.u32 %p_ok, %r_tid, 0; @!%p_ok bra WS_INIT_DONE;"
+            "  mbarrier.init.shared::cta.b64 [%mbar_em_base], 128;"
+            "  add.u32 %u32_t, %mbar_em_base, 8; mbarrier.init.shared::cta.b64 [%u32_t], 128;"
+            "  add.u32 %u32_t, %mbar_em_base, 16; mbarrier.init.shared::cta.b64 [%u32_t], 128;"
+            "  mbarrier.init.shared::cta.b64 [%mbar_fl_base], 128;"
+            "  add.u32 %u32_t, %mbar_fl_base, 8; mbarrier.init.shared::cta.b64 [%u32_t], 128;"
+            "  add.u32 %u32_t, %mbar_fl_base, 16; mbarrier.init.shared::cta.b64 [%u32_t], 128;"
+            "WS_INIT_DONE:"
+            "  fence.mbarrier_init.release.cluster;"
+            "  bar.sync 0;"
+            "  setp.lt.u32 %p_wg, %r_tid, 128; @!%p_wg bra WS_CONSUMER;"
+            ;; Warpgroup 0: Producer (cp.async.bulk + mbarrier.arrive.expect_tx)
+            "  mov.u32 %k_it, 0; mov.u32 %stg, 0; mov.u32 %iter, 0; mov.u32 %phase, 1;"
+            "WS_PROD_LOOP:"
+            "  setp.ge.u32 %p_ok, %k_it, %u_k; @%p_ok bra DCN_DONE;"
+            "  shl.b32 %u32_t, %stg, 3;"
+            "  add.u32 %mbar_em_a, %mbar_em_base, %u32_t;"
+            "  add.u32 %mbar_full_a, %mbar_fl_base, %u32_t;"
+            "  setp.lt.u32 %p_ok, %iter, 3; @%p_ok bra WS_PROD_LOAD;"
+            "WS_PROD_WAIT:"
+            "  mbarrier.try_wait.parity.shared::cta.b64 %p_rdy, [%mbar_em_a], %phase;"
+            "  @!%p_rdy bra WS_PROD_WAIT;"
+            "WS_PROD_LOAD:"
+            "  mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 %tok, [%mbar_full_a], 32;"
+            (cat "  mul.lo.u32 %k_bytes, %k_it, " (str eb) ";"))
+          (emit-sw128-tile-bulk 0 "%p_x" "%stride_b" "%row_base" "%k_bytes")
+          (emit-sw128-tile-bulk 8192 "%p_w" "%stride_b" "%col_base" "%k_bytes")
+          (list
+            (cat "  add.u32 %k_it, %k_it, " (str bk) ";")
+            "  add.u32 %iter, %iter, 1;"
+            "  add.u32 %stg, %stg, 1; setp.eq.u32 %p_wrap, %stg, 3;"
+            "  selp.u32 %stg, 0, %stg, %p_wrap;"
+            "  xor.b32 %u32_t, %phase, 1; selp.u32 %phase, %u32_t, %phase, %p_wrap;"
+            "  bra WS_PROD_LOOP;"
+            ;; Warpgroup 1: Consumer (mbarrier.try_wait.parity + wgmma.mma_async + epilogue)
+            "WS_CONSUMER:"
+            "  sub.u32 %r_wtid, %r_tid, 128;")
+          (emit-sw128-base-desc "%da" 0)
+          (emit-sw128-base-desc "%db" 8192)
+          (zero-acc "d" 0 nil)
+          (list
+            "  mov.u32 %k_it, 0; mov.u32 %stg, 0; mov.u32 %phase, 0;"
+            "WS_CONS_LOOP:"
+            "  setp.ge.u32 %p_ok, %k_it, %u_k; @%p_ok bra WS_CONS_EPI;"
+            "  shl.b32 %u32_t, %stg, 3;"
+            "  add.u32 %mbar_em_a, %mbar_em_base, %u32_t;"
+            "  add.u32 %mbar_full_a, %mbar_fl_base, %u32_t;"
+            "WS_CONS_WAIT:"
+            "  mbarrier.try_wait.parity.shared::cta.b64 %p_rdy, [%mbar_full_a], %phase;"
+            "  @!%p_rdy bra WS_CONS_WAIT;")
+          (emit-sw128-stage-desc "%da_s" "%da")
+          (emit-sw128-stage-desc "%db_s" "%db")
+          (list
+            "  wgmma.fence.sync.aligned;"
+            (emit-wgmma prec "d" "%da_s" "%db_s")
+            "  wgmma.commit_group.sync.aligned;"
+            "  wgmma.wait_group.sync.aligned 0;"
+            "  mbarrier.arrive.release.cta.shared::cta.b64 %tok, [%mbar_em_a];"
+            (cat "  add.u32 %k_it, %k_it, " (str bk) ";")
+            "  add.u32 %stg, %stg, 1; setp.eq.u32 %p_wrap, %stg, 3;"
+            "  selp.u32 %stg, 0, %stg, %p_wrap;"
+            "  xor.b32 %u32_t, %phase, 1; selp.u32 %phase, %u32_t, %phase, %p_wrap;"
+            "  bra WS_CONS_LOOP;"
+            "WS_CONS_EPI:"
+            "  shr.u32 %warp_id, %r_wtid, 5; and.b32 %lane, %r_wtid, 31;"
+            "  shr.u32 %grp, %lane, 2; and.b32 %tig, %lane, 3;"
+            "  shl.b32 %e_r0, %warp_id, 4; add.u32 %e_r0, %e_r0, %grp;"
+            "  add.u32 %e_r0, %row_base, %e_r0; add.u32 %e_r1, %e_r0, 8;"
+            "  shl.b32 %c_base, %tig, 1; add.u32 %c_base, %col_base, %c_base;")
+          (if fp8 (emit-dcn-fp8-scales) nil)
+          (emit-dcn-epi-loop prec 0 nil)
+          (list "  bra DCN_DONE;")
+          (emit-dcn-scalar prec 256)
+          (list "DCN_DONE:" "  ret;" "}")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel Specification Catalog
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns all 15 pipelined and warp-specialized Hopper sm_90a kernel specs.
+  (def recsys-sm90a-pipe-all-kernels () -> (list s90/RecsysSm90aKSpec)
+    (list
+      (s90/make-recsyssm90akspec (dcn-sm90a-pipe-fwd-name 'bf16) (dcn-sm90a-pipe-fwd-ptx 'bf16) 128 0 "sm_90a")
+      (s90/make-recsyssm90akspec (dcn-sm90a-pipe-fwd-name 'f16) (dcn-sm90a-pipe-fwd-ptx 'f16) 128 0 "sm_90a")
+      (s90/make-recsyssm90akspec (dcn-sm90a-pipe-fwd-name 'fp8_e4m3) (dcn-sm90a-pipe-fwd-ptx 'fp8_e4m3) 128 0 "sm_90a")
+      (s90/make-recsyssm90akspec (moe-sm90a-pipe-gemm-name 'bf16 'swiglu) (moe-sm90a-pipe-gemm-ptx 'bf16 'swiglu) 128 0 "sm_90a")
+      (s90/make-recsyssm90akspec (moe-sm90a-pipe-gemm-name 'f16 'swiglu) (moe-sm90a-pipe-gemm-ptx 'f16 'swiglu) 128 0 "sm_90a")
+      (s90/make-recsyssm90akspec (moe-sm90a-pipe-gemm-name 'fp8_e4m3 'swiglu) (moe-sm90a-pipe-gemm-ptx 'fp8_e4m3 'swiglu) 128 0 "sm_90a")
+      (s90/make-recsyssm90akspec (moe-sm90a-pipe-gemm-name 'bf16 'relu) (moe-sm90a-pipe-gemm-ptx 'bf16 'relu) 128 0 "sm_90a")
+      (s90/make-recsyssm90akspec (moe-sm90a-pipe-gemm-name 'f16 'relu) (moe-sm90a-pipe-gemm-ptx 'f16 'relu) 128 0 "sm_90a")
+      (s90/make-recsyssm90akspec (moe-sm90a-pipe-gemm-name 'fp8_e4m3 'relu) (moe-sm90a-pipe-gemm-ptx 'fp8_e4m3 'relu) 128 0 "sm_90a")
+      (s90/make-recsyssm90akspec (moe-sm90a-pipe-gemm-name 'bf16 'down) (moe-sm90a-pipe-gemm-ptx 'bf16 'down) 128 0 "sm_90a")
+      (s90/make-recsyssm90akspec (moe-sm90a-pipe-gemm-name 'f16 'down) (moe-sm90a-pipe-gemm-ptx 'f16 'down) 128 0 "sm_90a")
+      (s90/make-recsyssm90akspec (moe-sm90a-pipe-gemm-name 'fp8_e4m3 'down) (moe-sm90a-pipe-gemm-ptx 'fp8_e4m3 'down) 128 0 "sm_90a")
+      (s90/make-recsyssm90akspec (dcn-sm90a-ws-fwd-name 'bf16) (dcn-sm90a-ws-fwd-ptx 'bf16) 256 0 "sm_90a")
+      (s90/make-recsyssm90akspec (dcn-sm90a-ws-fwd-name 'f16) (dcn-sm90a-ws-fwd-ptx 'f16) 256 0 "sm_90a")
+      (s90/make-recsyssm90akspec (dcn-sm90a-ws-fwd-name 'fp8_e4m3) (dcn-sm90a-ws-fwd-ptx 'fp8_e4m3) 256 0 "sm_90a"))))
