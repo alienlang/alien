@@ -67,9 +67,10 @@ const WASM_TAIL_CALL_PROBE = new Uint8Array([
 /**
  * Verify the Design §2 Web feature floor:
  * secure context, WebAssembly tail calls, OPFS sync access handles, and Web Locks API.
+ * Requires explicit `env.isSecureContext === true` (or `allowInsecureTestHost: true` for Node tests).
  */
-export function checkPlatformSupport(env = globalThis) {
-  const secureContext = env.isSecureContext !== false;
+export function checkPlatformSupport(env = globalThis, { allowInsecureTestHost = false } = {}) {
+  const secureContext = allowInsecureTestHost ? true : env.isSecureContext === true;
   let wasmTailCalls = false;
   try {
     wasmTailCalls =
@@ -83,8 +84,7 @@ export function checkPlatformSupport(env = globalThis) {
   const hasGetDir = typeof nav?.storage?.getDirectory === 'function';
   const hasSyncHandleProto =
     env.FileSystemSyncAccessHandle !== undefined ||
-    typeof env.FileSystemFileHandle?.prototype?.createSyncAccessHandle === 'function' ||
-    typeof env.Worker === 'function';
+    typeof env.FileSystemFileHandle?.prototype?.createSyncAccessHandle === 'function';
   const opfs = Boolean(hasGetDir && hasSyncHandleProto);
   const webLocks = typeof nav?.locks?.request === 'function';
 
@@ -169,7 +169,7 @@ class AsyncEventQueue {
 
 /** RPC client wrapping either a browser Dedicated Worker / MessagePort or an in-process WorkerHost. */
 class WorkerTransport {
-  constructor({ host = null, port = null, workerUrl = null } = {}) {
+  constructor({ host = null, port = null, workerUrl = null, WorkerCtor = null } = {}) {
     this._host = host;
     this._port = port;
     this._worker = null;
@@ -177,17 +177,55 @@ class WorkerTransport {
     this._nextStreamId = 1;
     this._pending = new Map();
     this._streams = new Map();
+    this._capabilitiesChecked = false;
+    this._terminated = false;
 
     if (!this._host) {
       if (this._port) {
         this._bindPort(this._port);
       } else {
+        const Ctor = WorkerCtor ?? globalThis.Worker;
+        if (typeof Ctor !== 'function') {
+          throw new AlienDBError('unsupported-platform', 'Dedicated Worker constructor is unavailable');
+        }
         const url = workerUrl ?? new URL('./worker.mjs', import.meta.url);
-        this._worker = new Worker(url, { type: 'module' });
+        this._worker = new Ctor(url, { type: 'module' });
         this._port = this._worker;
         this._bindPort(this._port);
       }
     }
+  }
+
+  get terminated() {
+    return this._terminated;
+  }
+
+  terminate() {
+    if (this._terminated) return;
+    this._terminated = true;
+    if (this._worker) {
+      try {
+        if (typeof this._worker.terminate === 'function') this._worker.terminate();
+      } catch {
+        // Ignore teardown errors.
+      }
+      this._worker = null;
+      this._port = null;
+    }
+    for (const p of this._pending.values()) {
+      p.reject(new AlienDBError('handle-poisoned', 'worker transport terminated'));
+    }
+    this._pending.clear();
+    for (const s of this._streams.values()) {
+      try { s.end('closed'); } catch { /* ignore */ }
+    }
+    this._streams.clear();
+  }
+
+  async ensureCapabilities() {
+    if (this._capabilitiesChecked) return;
+    await this.call('checkCapabilities', {});
+    this._capabilitiesChecked = true;
   }
 
   _bindPort(port) {
@@ -231,7 +269,13 @@ class WorkerTransport {
   }
 
   async call(cmd, args) {
+    if (this._terminated) {
+      throw new AlienDBError('handle-poisoned', 'worker transport is terminated');
+    }
     if (this._host) {
+      if (cmd === 'checkCapabilities') {
+        return this._host.checkCapabilities();
+      }
       if (cmd === 'setPersisted') {
         this._host.setPersisted(Boolean(args?.persisted));
         return { persisted: this._host.persisted };
@@ -274,14 +318,30 @@ class WorkerTransport {
   }
 }
 
+// Shared module-level Worker transport so per-Worker 4-slot / 256 MiB / 64-entry quarantine
+// limits are enforced across create(), open(), close(), and destroy() (Storage Design §§6.4, 8).
+let sharedWorkerState = null; // { transport, workerUrlKey, activeDbs }
+
+/** Explicitly terminate and clear the shared module-level Worker transport (if created). */
+export function disposeSharedWorker() {
+  if (sharedWorkerState) {
+    const st = sharedWorkerState;
+    sharedWorkerState = null;
+    st.transport.terminate();
+  }
+}
+
 function getTransportAndCheckSupport(options = {}) {
   if (options.host) {
-    return new WorkerTransport({ host: options.host });
+    return { transport: new WorkerTransport({ host: options.host }), isShared: false, isTransientWorker: false };
   }
   if (options.port) {
-    return new WorkerTransport({ port: options.port });
+    return { transport: new WorkerTransport({ port: options.port }), isShared: false, isTransientWorker: false };
   }
-  const support = checkPlatformSupport(options.env ?? globalThis);
+  const env = options.env ?? globalThis;
+  const support = checkPlatformSupport(env, {
+    allowInsecureTestHost: Boolean(options.allowInsecureTestHost),
+  });
   if (!support.supported) {
     throw new AlienDBError(
       'unsupported-platform',
@@ -290,7 +350,35 @@ function getTransportAndCheckSupport(options = {}) {
       support,
     );
   }
-  return new WorkerTransport({ workerUrl: options.workerUrl });
+
+  const workerUrl = options.workerUrl ?? null;
+  const workerUrlKey = workerUrl ? String(workerUrl) : 'default';
+  const WorkerCtor = env.Worker ?? globalThis.Worker;
+
+  if (options.dedicatedWorker) {
+    return {
+      transport: new WorkerTransport({ workerUrl, WorkerCtor }),
+      isShared: false,
+      isTransientWorker: true,
+    };
+  }
+
+  if (sharedWorkerState && !sharedWorkerState.transport.terminated && sharedWorkerState.workerUrlKey === workerUrlKey) {
+    return { transport: sharedWorkerState.transport, isShared: true, isTransientWorker: false };
+  }
+
+  if (sharedWorkerState && sharedWorkerState.workerUrlKey !== workerUrlKey) {
+    // Different explicit workerUrl requested while another shared worker exists -> transient per-call worker.
+    return {
+      transport: new WorkerTransport({ workerUrl, WorkerCtor }),
+      isShared: false,
+      isTransientWorker: true,
+    };
+  }
+
+  const transport = new WorkerTransport({ workerUrl, WorkerCtor });
+  sharedWorkerState = { transport, workerUrlKey, activeDbs: 0 };
+  return { transport, isShared: true, isTransientWorker: false };
 }
 
 function sanitizeWorkerOptions(options = {}) {
@@ -299,6 +387,8 @@ function sanitizeWorkerOptions(options = {}) {
   delete clean.port;
   delete clean.env;
   delete clean.workerUrl;
+  delete clean.dedicatedWorker;
+  delete clean.allowInsecureTestHost;
   if (clean.wasmUrl !== undefined && clean.wasmUrl !== null) {
     clean.wasmUrl = String(clean.wasmUrl);
   }
@@ -306,8 +396,10 @@ function sanitizeWorkerOptions(options = {}) {
 }
 
 export class AlienDBMobile {
-  constructor(transport, meta) {
+  constructor(transport, meta, { isShared = false, isTransientWorker = false } = {}) {
     this._transport = transport;
+    this._isShared = isShared;
+    this._isTransientWorker = isTransientWorker;
     this._dbId = meta.dbId;
     this.name = meta.name;
     this.profile = meta.profile;
@@ -325,28 +417,51 @@ export class AlienDBMobile {
     return this._dbId;
   }
 
-  static checkPlatformSupport(env = globalThis) {
-    return checkPlatformSupport(env);
+  static checkPlatformSupport(env = globalThis, opts = undefined) {
+    return checkPlatformSupport(env, opts);
+  }
+
+  static disposeSharedWorker() {
+    disposeSharedWorker();
   }
 
   static async create(options) {
-    const transport = getTransportAndCheckSupport(options);
-    const persisted = await requestPersistentStorage(options.env ?? globalThis);
-    await transport.call('setPersisted', { persisted });
-    return await transport.call('create', sanitizeWorkerOptions(options));
+    const { transport, isTransientWorker } = getTransportAndCheckSupport(options);
+    try {
+      await transport.ensureCapabilities();
+      const persisted = await requestPersistentStorage(options.env ?? globalThis);
+      await transport.call('setPersisted', { persisted });
+      return await transport.call('create', sanitizeWorkerOptions(options));
+    } finally {
+      if (isTransientWorker) transport.terminate();
+    }
   }
 
   static async open(options) {
-    const transport = getTransportAndCheckSupport(options);
-    const persisted = await requestPersistentStorage(options.env ?? globalThis);
-    await transport.call('setPersisted', { persisted });
-    const meta = await transport.call('open', sanitizeWorkerOptions(options));
-    return new AlienDBMobile(transport, meta);
+    const { transport, isShared, isTransientWorker } = getTransportAndCheckSupport(options);
+    try {
+      await transport.ensureCapabilities();
+      const persisted = await requestPersistentStorage(options.env ?? globalThis);
+      await transport.call('setPersisted', { persisted });
+      const meta = await transport.call('open', sanitizeWorkerOptions(options));
+      if (isShared && sharedWorkerState && sharedWorkerState.transport === transport) {
+        sharedWorkerState.activeDbs++;
+      }
+      return new AlienDBMobile(transport, meta, { isShared, isTransientWorker });
+    } catch (err) {
+      if (isTransientWorker) transport.terminate();
+      throw err;
+    }
   }
 
   static async destroy(name, options = {}) {
-    const transport = getTransportAndCheckSupport(options);
-    await transport.call('destroy', { name });
+    const { transport, isTransientWorker } = getTransportAndCheckSupport(options);
+    try {
+      await transport.ensureCapabilities();
+      await transport.call('destroy', { name });
+    } finally {
+      if (isTransientWorker) transport.terminate();
+    }
   }
 
   async newId() {
@@ -431,6 +546,14 @@ export class AlienDBMobile {
   async close() {
     if (this._closed) return;
     this._closed = true;
-    await this._transport.call('close', { dbId: this._dbId });
+    try {
+      await this._transport.call('close', { dbId: this._dbId });
+    } finally {
+      if (this._isTransientWorker) {
+        this._transport.terminate();
+      } else if (this._isShared && sharedWorkerState && sharedWorkerState.transport === this._transport) {
+        sharedWorkerState.activeDbs = Math.max(0, sharedWorkerState.activeDbs - 1);
+      }
+    }
   }
 }

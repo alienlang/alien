@@ -27,6 +27,7 @@ import {
   I61_MAX,
   I61_MIN,
   OP,
+  STATUS,
   STORE_HANDLE_CACHE_CAP,
   STORE_QUAR_CAP,
   U60_MAX,
@@ -47,6 +48,7 @@ import {
   assertU60,
   crc32c,
   encodeDbName,
+  errorCodeFromStatus,
   isAdmnStructurallyValid,
   isEngineFileName,
   isPostCreateEngineFile,
@@ -68,7 +70,11 @@ import {
   BOOTSTRAP_ALLOWANCE,
   DESTROY_ALLOWANCE,
 } from '../../ext/db_mobile/web/worker.mjs';
-import { AlienDBMobile, checkPlatformSupport } from '../../ext/db_mobile/web/index.mjs';
+import {
+  AlienDBMobile,
+  checkPlatformSupport,
+  disposeSharedWorker,
+} from '../../ext/db_mobile/web/index.mjs';
 
 const wasmDir = process.argv[2];
 if (!wasmDir) {
@@ -161,6 +167,8 @@ class MockOpfs {
     this.shortWrite = new Set();
     this.failSyncLocked = new Set();
     this.failRemove = new Map();
+    this.stallRemove = new Map();
+    this.stallSyncOpen = new Map();
   }
 
   _matchFault(map, fullPath, baseName) {
@@ -260,6 +268,8 @@ class MockOpfs {
       },
       async removeEntry(name, opts = {}) {
         const full = dirPath ? `${dirPath}/${name}` : name;
+        const stall = fsObj._matchFault(fsObj.stallRemove, full, name);
+        if (stall) await stall();
         const f = fsObj._matchFault(fsObj.failRemove, full, name);
         if (f) throw f;
         if (!dirNode.children.has(name)) {
@@ -297,6 +307,8 @@ class MockOpfs {
       kind: 'file',
       name: fileNode.name,
       async createSyncAccessHandle() {
+        const stall = fsObj._matchFault(fsObj.stallSyncOpen, fullPath, fileNode.name);
+        if (stall) await stall();
         if (fileNode.openHandle || fsObj._hasFault(fsObj.failSyncLocked, fullPath, fileNode.name)) {
           throw domErr('NoModificationAllowedError', `sync handle locked for ${fullPath}`);
         }
@@ -734,10 +746,39 @@ await test('OPFS crash-at-every-step creation/open/destroy & QuotaExceededError 
   const nameDirNode = opfs.getNode(`${OPFS_ROOT_DIR}/${encodeDbName('CrashCre')}`);
   assert.equal(nameDirNode.children.size, 0);
 
-  // 2. Crash after .created with torn .stable -> unstable edition; writable open stabilizes it cleanly!
+  // 2a. Creation `.stable` flush failure MUST quarantine edition in registry & `.write-failed` (§6.4)!
   opfs.failFlush.set('.stable', domErr('AbortError', 'crash flushing .stable'));
-  await assert.rejects(() => host.create({ name: 'UnstableDb', tables: NOTES_SCHEMA }), (e) => e.code === 'persist-failed');
+  await assert.rejects(() => host.create({ name: 'QuarCreDb', tables: NOTES_SCHEMA }), (e) => e.code === 'persist-failed');
   opfs.failFlush.clear();
+  const qNameNode = opfs.getNode(`${OPFS_ROOT_DIR}/${encodeDbName('QuarCreDb')}`);
+  const [qEdDir] = Array.from(qNameNode.children.keys());
+  const qEdId = qEdDir.slice(3);
+  assert.equal(host.adapter.quarantineRegistry.has(`${encodeDbName('QuarCreDb')}/${qEdId}`), true);
+  assert.equal(qNameNode.children.get(qEdDir).children.has('.write-failed'), true);
+  // Writable open MUST be rejected with durability-unavailable; non-requireWritable opens read-only (durability-degraded)!
+  await assert.rejects(
+    () => host.open({ name: 'QuarCreDb', requireWritable: true }),
+    (e) => e.code === 'durability-unavailable',
+  );
+  const qRo = await host.open({ name: 'QuarCreDb', requireWritable: false });
+  assert.equal(qRo.readOnly, true);
+  assert.equal(qRo.durabilityDegraded, true);
+  await host.close(qRo.dbId);
+  await host.destroy('QuarCreDb');
+
+  // 2b. Creation `.created` flush failure also quarantines edition!
+  opfs.failFlush.set('.created', domErr('IOError', 'crash flushing .created'));
+  await assert.rejects(() => host.create({ name: 'QuarCreDb2', tables: NOTES_SCHEMA }), (e) => e.code === 'persist-failed');
+  opfs.failFlush.clear();
+  const q2NameNode = opfs.getNode(`${OPFS_ROOT_DIR}/${encodeDbName('QuarCreDb2')}`);
+  const [q2EdDir] = Array.from(q2NameNode.children.keys());
+  assert.equal(host.adapter.quarantineRegistry.has(`${encodeDbName('QuarCreDb2')}/${q2EdDir.slice(3)}`), true);
+  await host.destroy('QuarCreDb2');
+
+  // 2c. Crash during creation on `.stable` write (NOT flush) -> unstable edition without quarantine; writable open stabilizes it!
+  opfs.failWrite.set('.stable', domErr('AbortError', 'crash writing .stable'));
+  await assert.rejects(() => host.create({ name: 'UnstableDb', tables: NOTES_SCHEMA }), (e) => e.code === 'persist-failed');
+  opfs.failWrite.clear();
   // Corrupt .stable to simulate torn write
   const uNameNode = opfs.getNode(`${OPFS_ROOT_DIR}/${encodeDbName('UnstableDb')}`);
   const [uEdDir] = Array.from(uNameNode.children.keys());
@@ -1180,16 +1221,34 @@ await test('Live Wasm32 E2E: profile_search (BM25 instant search) & profile_full
 //    Real Wasm Trap Drain + Isolation Between Instance A & Instance B
 // ===========================================================================
 
-await test('Platform feature floor check rejects missing secure-context / OPFS / Web Locks / tail calls', async () => {
+await test('Platform feature floor check rejects missing secure-context / OPFS sync handles / Web Locks / tail calls', async () => {
   const fullEnv = {
     isSecureContext: true,
     WebAssembly,
+    FileSystemSyncAccessHandle: function MockSyncHandle() {},
     Worker: function MockWorker() {},
     navigator: { storage: { getDirectory: async () => ({}) }, locks: { request: async () => {} } },
   };
   const ok = checkPlatformSupport(fullEnv);
   assert.equal(ok.supported, true);
   assert.equal(ok.details.wasmTailCalls, true);
+
+  // Mere Worker existence WITHOUT FileSystemSyncAccessHandle / createSyncAccessHandle MUST fail closed!
+  const noSyncHandle = checkPlatformSupport({
+    isSecureContext: true,
+    WebAssembly,
+    Worker: function MockWorker() {},
+    navigator: { storage: { getDirectory: async () => ({}) }, locks: { request: async () => {} } },
+  });
+  assert.equal(noSyncHandle.supported, false);
+  assert.ok(noSyncHandle.missing.includes('opfs-sync-access-handle'));
+
+  // Missing isSecureContext (undefined) MUST NOT default to secure; explicit allowInsecureTestHost opts in!
+  const undefSecure = checkPlatformSupport({ ...fullEnv, isSecureContext: undefined });
+  assert.equal(undefSecure.supported, false);
+  assert.ok(undefSecure.missing.includes('secure-context'));
+  const optInTestHost = checkPlatformSupport({ ...fullEnv, isSecureContext: undefined }, { allowInsecureTestHost: true });
+  assert.equal(optInTestHost.supported, true);
 
   const noLocks = checkPlatformSupport({ ...fullEnv, navigator: { storage: fullEnv.navigator.storage } });
   assert.equal(noLocks.supported, false);
@@ -1200,9 +1259,24 @@ await test('Platform feature floor check rejects missing secure-context / OPFS /
   assert.ok(insecure.missing.includes('secure-context'));
 
   await assert.rejects(
-    () => AlienDBMobile.open({ name: 'X', env: noLocks.details ? { ...fullEnv, navigator: {} } : {} }),
+    () => AlienDBMobile.open({ name: 'X', env: { ...fullEnv, navigator: {} } }),
     (e) => e.code === 'unsupported-platform',
   );
+
+  // Worker-side startup probe rejects missing createSyncAccessHandle with unsupported-platform BEFORE touching storage!
+  const opfsNoSync = new MockOpfs();
+  const hostNoSync = new AlienDBWorkerHost({
+    storage: opfsNoSync.storageProvider,
+    locks: opfsNoSync.locks,
+    wasmModules: { core: coreWasmMod },
+    workerEnv: {},
+    enforceSyncHandleProbe: true,
+  });
+  await assert.rejects(
+    () => hostNoSync.create({ name: 'NoSyncDb', tables: NOTES_SCHEMA }),
+    (e) => e.code === 'unsupported-platform',
+  );
+  assert.equal(opfsNoSync.root.children.size, 0, 'must fail before touching storage');
 });
 
 await test('Dual near-budget instances & 5th slot rejected with capacity-exceeded (Storage Design §8)', async () => {
@@ -1484,6 +1558,462 @@ await test('Fixed 16 MiB + 4 MiB exchange buffers never leak or fragment linear 
     assert.throws(() => bridge.execRaw(oversizedReq), (e) => e.code === 'capacity-exceeded');
   } finally {
     bridge.dispose();
+  }
+});
+
+// ===========================================================================
+// 7. Adversarial Review Regression Suite (Opus + Sol Findings)
+// ===========================================================================
+
+await test('Exact errorCodeFromStatus table matches engine.aln (101..114) & step_codec.aln (901..912)', () => {
+  const expectedEngine = [
+    [101, 'bad-argument'],
+    [102, 'schema-error'],
+    [103, 'not-found'],
+    [104, 'read-only'],
+    [105, 'handle-poisoned'],
+    [106, 'invalid-state'],
+    [107, 'maintenance-required'],
+    [108, 'persist-backlog'],
+    [109, 'maintenance-required'],
+    [110, 'storage-full'],
+    [111, 'capacity-exceeded'],
+    [112, 'database-corrupt'],
+    [113, 'limit-exceeded'],
+    [114, 'internal-error'],
+  ];
+  for (const [status, code] of expectedEngine) {
+    assert.equal(errorCodeFromStatus(status), code, `engine status ${status}`);
+  }
+
+  const expectedStep = [
+    [STATUS.BAD_REQUEST, 'bad-argument'],
+    [STATUS.NOT_OPEN, 'invalid-state'],
+    [STATUS.ALREADY_OPEN, 'invalid-state'],
+    [STATUS.UNSUPPORTED_PROFILE, 'unsupported-profile'],
+    [STATUS.DURABILITY_UNAVAILABLE, 'durability-unavailable'],
+    [STATUS.SCHEMA_TOO_NEW, 'schema-too-new'],
+    [STATUS.SCHEMA_OLDER, 'schema-older'],
+    [STATUS.INDEX_UNAVAILABLE, 'index-unavailable'],
+    [STATUS.HANDLE_POISONED, 'handle-poisoned'],
+    [STATUS.UNKNOWN_OP, 'bad-argument'],
+    [STATUS.DUPLICATE_KEY, 'duplicate-key'],
+    [STATUS.NOT_FOUND, 'not-found'],
+  ];
+  for (const [status, code] of expectedStep) {
+    assert.equal(errorCodeFromStatus(status), code, `step status ${status}`);
+  }
+});
+
+await test('WasmBridge: rlen===0n traps; bad rlen or readRc!==rlen poisons & discards instance', () => {
+  // 1. rlen === 0n -> trap (unknown-outcome + details.trapped)
+  const bZero = new WasmBridge(coreWasmMod, { reqBufBytes: 256 * 1024, respBufBytes: 256 * 1024 });
+  bZero._exports = { ...bZero._exports, adm_exec: () => 0n };
+  assert.throws(
+    () => bZero.exec(OP.STATS, null),
+    (e) => e instanceof AlienDBError && e.code === 'unknown-outcome' && e.details?.trapped === true,
+  );
+  assert.equal(bZero.trapped, true);
+  assert.equal(bZero.disposed, true);
+
+  // 2. Out-of-range rlen (< 21) -> protocol-error AND poisons/discards instance
+  const bShort = new WasmBridge(coreWasmMod, { reqBufBytes: 256 * 1024, respBufBytes: 256 * 1024 });
+  bShort._exports = { ...bShort._exports, adm_exec: () => 5n };
+  assert.throws(() => bShort.exec(OP.STATS, null), (e) => e.code === 'protocol-error');
+  assert.equal(bShort.poisoned, true);
+  assert.equal(bShort.disposed, true);
+  assert.throws(() => bShort.exec(OP.STATS, null), (e) => e.code === 'handle-poisoned');
+
+  // 3. readRc !== rlen -> protocol-error AND poisons/discards instance
+  const bMismatch = new WasmBridge(coreWasmMod, { reqBufBytes: 256 * 1024, respBufBytes: 256 * 1024 });
+  const realExec = bMismatch._exports.adm_exec;
+  bMismatch._exports = {
+    ...bMismatch._exports,
+    adm_exec: (...args) => realExec(...args),
+    adm_read_response: () => 22n, // disagrees with actual rlen
+  };
+  assert.throws(() => bMismatch.exec(OP.STATS, null), (e) => e.code === 'protocol-error');
+  assert.equal(bMismatch.poisoned, true);
+  assert.equal(bMismatch.disposed, true);
+});
+
+await test('Profile mismatch rejected with unsupported-profile before any storage mutation', async () => {
+  const opfs = new MockOpfs();
+  const host = new AlienDBWorkerHost({
+    storage: opfs.storageProvider,
+    locks: opfs.locks,
+    randomBytes: makeDetRng(801),
+    wasmModules: { core: coreWasmMod, full: coreWasmMod }, // intentionally misregistered core under 'full'!
+    reqBufBytes: 256 * 1024,
+    respBufBytes: 256 * 1024,
+  });
+
+  // create with mismatched profile -> unsupported-profile and zero storage touched!
+  await assert.rejects(
+    () => host.create({ name: 'ProfMis', tables: NOTES_SCHEMA, profile: 'full', wasmBytes: coreWasmBytes }),
+    (e) => e.code === 'unsupported-profile',
+  );
+  assert.equal(opfs.root.children.size, 0);
+
+  // Unknown profile name -> unsupported-profile
+  await assert.rejects(
+    () => host.create({ name: 'ProfBad', tables: NOTES_SCHEMA, profile: 'ultra' }),
+    (e) => e.code === 'unsupported-profile',
+  );
+
+  // Create valid core DB, then attempt to open with profile: 'full' (misregistered core module) -> unsupported-profile!
+  await host.create({ name: 'CoreOnly', tables: NOTES_SCHEMA, profile: 'core' });
+  await assert.rejects(
+    () => host.open({ name: 'CoreOnly', profile: 'full' }),
+    (e) => e.code === 'unsupported-profile',
+  );
+  assert.equal(host.admission.usedSlots, 0);
+});
+
+await test('Plain append QuotaExceededError poisons handle only (does NOT quarantine) & emits 0 unhandled rejections', async () => {
+  const opfs = new MockOpfs();
+  const host = new AlienDBWorkerHost({
+    storage: opfs.storageProvider,
+    locks: opfs.locks,
+    randomBytes: makeDetRng(802),
+    wasmModules: { core: coreWasmMod },
+    reqBufBytes: 256 * 1024,
+    respBufBytes: 256 * 1024,
+  });
+
+  let unhandledCount = 0;
+  const onUnhandled = () => { unhandledCount++; };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    await host.create({ name: 'QuotaPlain', tables: NOTES_SCHEMA, durabilityMode: 'full' });
+    const db = await AlienDBMobile.open({ name: 'QuotaPlain', host });
+    const intDb = host.getDbInternalForTest(db.dbId);
+    const activeLog = intDb.activeLogName;
+
+    // Fail plain write (appendLog) with QuotaExceededError (NOT a flush failure!)
+    opfs.failWrite.set(activeLog, domErr('QuotaExceededError', 'disk full on append'));
+    await assert.rejects(
+      () => db.write([{ kind: 'insert', tableId: 1n, row: { pk: 1n, values: [1n, 'too-big', 1n] } }]),
+      (e) => e.code === 'persist-failed',
+    );
+    opfs.failWrite.clear();
+
+    // Handle is poisoned, but edition is NOT quarantined and has NO .write-failed!
+    assert.equal(intDb.session.poisoned, true);
+    assert.equal(host.adapter.quarantineRegistry.has(intDb.session.quarantineKey), false);
+    const edNode = opfs.getNode(`${OPFS_ROOT_DIR}/${encodeDbName('QuotaPlain')}/ed-${intDb.session.edId}`);
+    assert.equal(edNode.children.has('.write-failed'), false);
+
+    await db.close();
+
+    // Once space is freed, reopening writable succeeds!
+    const db2 = await AlienDBMobile.open({ name: 'QuotaPlain', requireWritable: true, host });
+    assert.equal(db2.readOnly, false);
+    await db2.write([{ kind: 'insert', tableId: 1n, row: { pk: 2n, values: [2n, 'after-free', 2n] } }]);
+    await db2.close();
+
+    // Flush microtasks to verify zero unhandled rejections from trackStorageOp!
+    await new Promise((r) => setImmediate(r));
+    assert.equal(unhandledCount, 0, 'trackStorageOp must never cause an unhandledRejection');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+});
+
+await test('Already-poisoned session does NOT re-flush during trap drain and emits durability-lost', async () => {
+  const opfs = new MockOpfs();
+  const host = new AlienDBWorkerHost({
+    storage: opfs.storageProvider,
+    locks: opfs.locks,
+    randomBytes: makeDetRng(803),
+    wasmModules: { core: coreWasmMod },
+    reqBufBytes: 256 * 1024,
+    respBufBytes: 256 * 1024,
+  });
+
+  await host.create({ name: 'PoisonDrain', tables: NOTES_SCHEMA, durabilityMode: 'normal' });
+  const db = await AlienDBMobile.open({ name: 'PoisonDrain', host });
+  const subIter = db.subscribe({ targetTableIds: [1n], query: { tableId: 1n } })[Symbol.asyncIterator]();
+  assert.equal((await subIter.next()).value.type, 'initial');
+
+  // Write lsn 1 without flushing (normal mode)
+  await db.write([{ kind: 'insert', tableId: 1n, row: { pk: 1n, values: [1n, 'unflushed', 1n] } }]);
+  assert.equal((await subIter.next()).value.type, 'update');
+
+  // Inject flush failure on explicit flush() -> poisons session!
+  const intDb = host.getDbInternalForTest(db.dbId);
+  opfs.failFlush.set(intDb.activeLogName, domErr('IOError', 'first flush failed'));
+  await assert.rejects(() => db.flush(), (e) => e.code === 'persist-failed');
+  // Clear fault so a naive re-flush during drain WOULD falsely succeed!
+  opfs.failFlush.clear();
+  assert.equal(intDb.session.poisoned, true);
+
+  // Now trigger a Wasm trap!
+  const flushesBeforeTrap = opfs.flushCount;
+  intDb.bridge._exports = {
+    ...intDb.bridge._exports,
+    adm_exec() {
+      REAL_WASM_TRAP_INSTANCE.exports.trap();
+    },
+  };
+  await assert.rejects(() => db.stats(), (e) => e.code === 'unknown-outcome');
+  await host.awaitDrain(db.dbId);
+
+  // Drain MUST NOT have called flush() again, and MUST have emitted durability-lost for [1n..1n]!
+  assert.equal(opfs.flushCount, flushesBeforeTrap, 'must not re-flush already-poisoned handle during drain');
+  const evDur = await subIter.next();
+  assert.equal(evDur.value.type, 'durability-lost');
+  assert.equal(evDur.value.fromLsn, 1n);
+  assert.equal(evDur.value.toLsn, 1n);
+  const evEnd = await subIter.next();
+  assert.equal(evEnd.value.type, 'closed');
+  assert.equal(evEnd.value.reason, 'trapped');
+});
+
+await test('Wasm trap inside _notifyDirtySubscriptions and close() is NEVER swallowed and runs trap drain', async () => {
+  const opfs = new MockOpfs();
+  const host = new AlienDBWorkerHost({
+    storage: opfs.storageProvider,
+    locks: opfs.locks,
+    randomBytes: makeDetRng(804),
+    wasmModules: { core: coreWasmMod },
+    reqBufBytes: 256 * 1024,
+    respBufBytes: 256 * 1024,
+  });
+
+  // 1. Trap during OP.SUBSCRIPTION_RESULT inside write()
+  await host.create({ name: 'SubTrap', tables: NOTES_SCHEMA, durabilityMode: 'full' });
+  const db1 = await AlienDBMobile.open({ name: 'SubTrap', host });
+  const sub1 = db1.subscribe({ targetTableIds: [1n], query: { tableId: 1n } })[Symbol.asyncIterator]();
+  assert.equal((await sub1.next()).value.type, 'initial');
+
+  const int1 = host.getDbInternalForTest(db1.dbId);
+  const origExec1 = int1.bridge.exec.bind(int1.bridge);
+  int1.bridge.exec = (op, body, opts) => {
+    if (op === OP.SUBSCRIPTION_RESULT) {
+      throw int1.bridge._onTrap(new WebAssembly.RuntimeError('unreachable in sub'), 'adm_exec');
+    }
+    return origExec1(op, body, opts);
+  };
+
+  await assert.rejects(
+    () => db1.write([{ kind: 'insert', tableId: 1n, row: { pk: 1n, values: [1n, 'triggers-sub-trap', 1n] } }]),
+    (e) => e.code === 'unknown-outcome',
+  );
+  await host.awaitDrain(db1.dbId);
+  const ev1End = await sub1.next();
+  assert.equal(ev1End.value.type, 'closed');
+  assert.equal(ev1End.value.reason, 'trapped');
+  assert.equal(host.admission.usedSlots, 0, 'trap drain must release slot after subscription trap');
+
+  // 2. Trap during OP.MAINTAIN inside close()
+  await host.create({ name: 'CloseTrap', tables: NOTES_SCHEMA, durabilityMode: 'full' });
+  const db2 = await AlienDBMobile.open({ name: 'CloseTrap', host });
+  const sub2 = db2.subscribe({ targetTableIds: [1n], query: { tableId: 1n } })[Symbol.asyncIterator]();
+  assert.equal((await sub2.next()).value.type, 'initial');
+
+  const int2 = host.getDbInternalForTest(db2.dbId);
+  const origExec2 = int2.bridge.exec.bind(int2.bridge);
+  int2.bridge.exec = (op, body, opts) => {
+    if (op === OP.MAINTAIN) {
+      throw int2.bridge._onTrap(new WebAssembly.RuntimeError('unreachable in close'), 'adm_exec');
+    }
+    return origExec2(op, body, opts);
+  };
+
+  await db2.close();
+  const ev2End = await sub2.next();
+  assert.equal(ev2End.value.type, 'closed');
+  assert.equal(ev2End.value.reason, 'trapped');
+  assert.equal(host.admission.usedSlots, 0, 'trap drain must release slot after close trap');
+});
+
+await test('none mode samples estimate() (never fabricates 64 MiB), bounded 512B record read, & stray subdir -> database-corrupt', async () => {
+  const opfs = new MockOpfs();
+  const host = new AlienDBWorkerHost({
+    storage: opfs.storageProvider,
+    locks: opfs.locks,
+    randomBytes: makeDetRng(805),
+    wasmModules: { core: coreWasmMod },
+    reqBufBytes: 256 * 1024,
+    respBufBytes: 256 * 1024,
+  });
+
+  // none mode MUST call estimate() during create, open, and write (0 flushes, 0 class probes)
+  const estBefore = opfs.estimateCalls;
+  await host.create({ name: 'NoneEst', tables: NOTES_SCHEMA, durabilityMode: 'none' });
+  assert.ok(opfs.estimateCalls > estBefore, 'create in none mode must sample estimate()');
+  const estBeforeOpen = opfs.estimateCalls;
+  const db = await AlienDBMobile.open({ name: 'NoneEst', host });
+  assert.ok(opfs.estimateCalls > estBeforeOpen, 'open in none mode must sample estimate()');
+  host.adapter.invalidateSpaceSample();
+  const estBeforeWrite = opfs.estimateCalls;
+  await db.write([{ kind: 'insert', tableId: 1n, row: { pk: 1n, values: [1n, 'none-est', 1n] } }]);
+  assert.ok(opfs.estimateCalls > estBeforeWrite, 'write in none mode must sample estimate()');
+  assert.equal(opfs.flushCount, 0);
+  assert.equal(host.classProbeCount, 0);
+  await db.close();
+
+  // Bounded 512B adapter record read: a huge stray .stable file (> 512B) does not cause invalid decoding
+  const enc = encodeDbName('NoneEst');
+  const nameNode = opfs.getNode(`${OPFS_ROOT_DIR}/${enc}`);
+  const [edDir] = Array.from(nameNode.children.keys());
+  opfs.putRawFile(`${OPFS_ROOT_DIR}/${enc}/${edDir}/.write-failed`, new Uint8Array(4096).fill(0x55));
+  const roHugeWf = await host.open({ name: 'NoneEst', requireWritable: false });
+  assert.equal(roHugeWf.readOnly, true, 'oversized .write-failed still quarantines without giant read');
+  await host.close(roHugeWf.dbId);
+
+  // Stray subdirectory inside edition directory during destroy -> database-corrupt!
+  const edNode = nameNode.children.get(edDir);
+  edNode.children.set('stray-subdir', new MockDirNode('stray-subdir'));
+  await assert.rejects(() => host.destroy('NoneEst'), (e) => e.code === 'database-corrupt');
+});
+
+await test('Real stalled OPFS removeEntry/sync-handle during trap drain holds Web Lock & slot until settled', async () => {
+  const opfs = new MockOpfs();
+  const host = new AlienDBWorkerHost({
+    storage: opfs.storageProvider,
+    locks: opfs.locks,
+    randomBytes: makeDetRng(806),
+    wasmModules: { core: coreWasmMod },
+    reqBufBytes: 256 * 1024,
+    respBufBytes: 256 * 1024,
+  });
+
+  await host.create({ name: 'StallOpfs', tables: NOTES_SCHEMA, durabilityMode: 'normal' });
+  const db = await AlienDBMobile.open({ name: 'StallOpfs', host });
+  const intDb = host.getDbInternalForTest(db.dbId);
+
+  // Stall a real OPFS removeEntry call tracked on the session
+  let releaseRemove;
+  opfs.stallRemove.set('obsolete-temp.adms', () => new Promise((r) => { releaseRemove = r; }));
+  opfs.putRawFile(`${OPFS_ROOT_DIR}/${encodeDbName('StallOpfs')}/ed-${intDb.session.edId}/obsolete-temp.adms`, new Uint8Array([1]));
+  const removeOp = host.trackStorageOp(db.dbId, intDb.session.deleteFile('obsolete-temp.adms'));
+
+  // Trigger a real Wasm trap while removeEntry is genuinely stalled!
+  intDb.bridge._exports = {
+    ...intDb.bridge._exports,
+    adm_exec() {
+      REAL_WASM_TRAP_INSTANCE.exports.trap();
+    },
+  };
+  await assert.rejects(() => db.stats(), (e) => e.code === 'unknown-outcome');
+
+  // Web Lock & slot MUST remain held while the real OPFS removeEntry is still stalled!
+  await assert.rejects(() => AlienDBMobile.open({ name: 'StallOpfs', host }), (e) => e.code === 'locked');
+  assert.equal(host.admission.usedSlots, 1);
+
+  // Release the stalled OPFS removeEntry -> drain finishes, lock & slot are released!
+  releaseRemove();
+  await removeOp;
+  await host.awaitDrain(db.dbId);
+  assert.equal(host.admission.usedSlots, 0);
+  const reopened = await AlienDBMobile.open({ name: 'StallOpfs', host });
+  await reopened.close();
+});
+
+await test('Shared module-level Worker enforces 4-slot limit across create/open/destroy & terminates transient Workers', async () => {
+  disposeSharedWorker();
+  const opfs = new MockOpfs();
+  let spawnedWorkers = 0;
+  let terminatedWorkers = 0;
+
+  class MockDedicatedWorker {
+    constructor(_url, _opts) {
+      spawnedWorkers++;
+      this._terminated = false;
+      this._host = new AlienDBWorkerHost({
+        storage: opfs.storageProvider,
+        locks: opfs.locks,
+        randomBytes: makeDetRng(807 + spawnedWorkers),
+        wasmModules: { core: coreWasmMod },
+        reqBufBytes: 256 * 1024,
+        respBufBytes: 256 * 1024,
+        maxSlots: 4,
+      });
+      const { port1, port2 } = new MessageChannel();
+      this._port1 = port1;
+      this._port2 = port2;
+      this._detach = this._host.attachPort(port1);
+    }
+    postMessage(msg) {
+      this._port2.postMessage(msg);
+    }
+    addEventListener(type, fn) {
+      this._port2.addEventListener(type, fn);
+    }
+    start() {
+      this._port2.start();
+    }
+    terminate() {
+      if (this._terminated) return;
+      this._terminated = true;
+      terminatedWorkers++;
+      this._detach();
+      this._port1.close();
+      this._port2.close();
+    }
+  }
+
+  const env = {
+    isSecureContext: true,
+    WebAssembly,
+    FileSystemSyncAccessHandle: function MockSyncHandle() {},
+    Worker: MockDedicatedWorker,
+    navigator: {
+      storage: { ...opfs.storageProvider, persist: async () => true },
+      locks: opfs.locks,
+    },
+  };
+
+  try {
+    // Create 5 DBs through default shared Worker -> ONLY 1 Worker spawned!
+    for (let i = 1; i <= 5; i++) {
+      await AlienDBMobile.create({
+        name: `Sh${i}`,
+        tables: NOTES_SCHEMA,
+        heapBudget: 2n * 1024n * 1024n,
+        env,
+      });
+    }
+    assert.equal(spawnedWorkers, 1, 'default create() calls must reuse ONE shared Worker');
+
+    // Open 4 DBs -> still 1 Worker; 5th open hits shared Worker 4-slot capacity-exceeded!
+    const dbs = [];
+    for (let i = 1; i <= 4; i++) {
+      dbs.push(await AlienDBMobile.open({ name: `Sh${i}`, env }));
+    }
+    assert.equal(spawnedWorkers, 1);
+    assert.equal(typeof dbs[0].dbId, 'string');
+    await assert.rejects(() => AlienDBMobile.open({ name: 'Sh5', env }), (e) => e.code === 'capacity-exceeded');
+
+    for (const d of dbs) await d.close();
+    await AlienDBMobile.destroy('Sh5', { env });
+    assert.equal(spawnedWorkers, 1, 'open/close/destroy must all share the single default Worker');
+
+    // Explicit dedicatedWorker: true spawns a transient Worker and terminates it on completion!
+    await AlienDBMobile.create({
+      name: 'TransDb',
+      tables: NOTES_SCHEMA,
+      heapBudget: 2n * 1024n * 1024n,
+      dedicatedWorker: true,
+      env,
+    });
+    assert.equal(spawnedWorkers, 2);
+    assert.equal(terminatedWorkers, 1, 'transient create Worker must be terminated after create()');
+
+    const tdb = await AlienDBMobile.open({ name: 'TransDb', dedicatedWorker: true, env });
+    assert.equal(spawnedWorkers, 3);
+    assert.equal(terminatedWorkers, 1);
+    await tdb.close();
+    assert.equal(terminatedWorkers, 2, 'transient open Worker must be terminated after close()');
+
+    await AlienDBMobile.destroy('TransDb', { dedicatedWorker: true, env });
+    assert.equal(spawnedWorkers, 4);
+    assert.equal(terminatedWorkers, 3, 'transient destroy Worker must be terminated after destroy()');
+  } finally {
+    disposeSharedWorker();
+    assert.equal(terminatedWorkers, 4, 'disposeSharedWorker() must terminate the shared Worker');
   }
 });
 

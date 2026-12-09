@@ -117,23 +117,33 @@ export class AlienDBError extends Error {
   }
 }
 
-/** Map an ADMR status code to a typed DbErrorCode. */
+/** Map an ADMR status code to a typed DbErrorCode (matches lib/db_mobile/step_codec.aln & engine.aln). */
 export function errorCodeFromStatus(status) {
-  if (status === STATUS.DURABILITY_UNAVAILABLE) return 'durability-unavailable';
+  if (status === STATUS.BAD_REQUEST || status === STATUS.UNKNOWN_OP) return 'bad-argument';
+  if (status === STATUS.NOT_OPEN || status === STATUS.ALREADY_OPEN) return 'invalid-state';
   if (status === STATUS.UNSUPPORTED_PROFILE) return 'unsupported-profile';
+  if (status === STATUS.DURABILITY_UNAVAILABLE) return 'durability-unavailable';
   if (status === STATUS.SCHEMA_TOO_NEW) return 'schema-too-new';
   if (status === STATUS.SCHEMA_OLDER) return 'schema-older';
   if (status === STATUS.INDEX_UNAVAILABLE) return 'index-unavailable';
   if (status === STATUS.HANDLE_POISONED) return 'handle-poisoned';
   if (status === STATUS.DUPLICATE_KEY) return 'duplicate-key';
   if (status === STATUS.NOT_FOUND) return 'not-found';
-  if (status === STATUS.BAD_REQUEST || status === STATUS.UNKNOWN_OP) return 'bad-argument';
-  // Engine admission errors (lib/db_mobile/engine.aln + step_codec.aln 101..114)
-  if (status === 108) return 'capacity-exceeded';
-  if (status === 109) return 'storage-full';
-  if (status === 110) return 'maintenance-required';
-  if (status === 103) return 'read-only';
-  if (status === 104) return 'handle-poisoned';
+  // Engine errors (100 + eng-err-code from lib/db_mobile/engine.aln:86-91)
+  if (status === 101) return 'bad-argument';
+  if (status === 102) return 'schema-error';
+  if (status === 103) return 'not-found';
+  if (status === 104) return 'read-only';
+  if (status === 105) return 'handle-poisoned';
+  if (status === 106) return 'invalid-state';
+  if (status === 107) return 'maintenance-required';
+  if (status === 108) return 'persist-backlog';
+  if (status === 109) return 'maintenance-required';
+  if (status === 110) return 'storage-full';
+  if (status === 111) return 'capacity-exceeded';
+  if (status === 112) return 'database-corrupt';
+  if (status === 113) return 'limit-exceeded';
+  if (status === 114) return 'internal-error';
   // Recovery corruption errors (401..412)
   if (status >= 401 && status <= 412) return 'database-corrupt';
   if (status >= 1 && status <= 16) return 'protocol-error';
