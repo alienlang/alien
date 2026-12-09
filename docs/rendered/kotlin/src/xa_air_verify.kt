@@ -4955,7 +4955,21 @@ fun xaAirVVerifyFnOpts(fn: Any?, modAttrs: Any?, fnMap: Any?, dataMap: Any?, all
     )
     val e0a = if (privP == null && xaAirVHasAttrP(fattrs, "noguard") != null) xaAirVPushErr(e0p, fnName, null, null, "Function attr noguard requires privileged module") else e0p
     val e0b = if (privP == null && xaAirVHasAttrP(fattrs, "entry") != null) xaAirVPushErr(e0a, fnName, null, null, "Function attr entry requires privileged module") else e0a
-    val e1a = xaAirVCheckFnRets(frets, 0L, fnName, e0b)
+    val e0c = run {
+        if (privP == null &&
+            (xaAirVHasAttrP(fattrs, "hw-sha1") != null || xaAirVHasAttrP(fattrs, "a64-aead-hw") != null)) {
+            xaAirVPushErr(
+                e0b,
+                fnName,
+                null,
+                null,
+                "Function attr hw-sha1/a64-aead-hw requires privileged module"
+            )
+        } else {
+            e0b
+        }
+    }
+    val e1a = xaAirVCheckFnRets(frets, 0L, fnName, e0c)
     val rmvc = xaAirVCountMvTypes(frets, 0L, 0L)
     val e1b = run {
         if (xaAirVHasAttrP(fattrs, "var-results") != null &&

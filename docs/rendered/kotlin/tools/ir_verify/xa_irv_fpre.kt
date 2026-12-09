@@ -1960,14 +1960,22 @@ private fun xavFpKnownStubP(nm: String): Boolean {
         nm == "rt_w2s_unwind_try_jit" ||
         nm == "rt_thr_pthread_start" ||
         nm == "rt_sha256_blocks_shani" ||
+        nm == "rt_sha1_blocks_shani" ||
         nm == "rt_aead_hw_probe" ||
         nm == "rt_aead_aes128_ecb_hw" ||
         nm == "rt_aead_aes128_gcm_hw" ||
         nm == "rt_aead_aes256_gcm_hw" ||
+        nm == "rt_adler32_hw" ||
+        nm == "rt_aead_aes256_gcm_siv_hw" ||
+        nm == "rt_cg3_probe" ||
+        nm == "rt_crc32_ieee_hw" ||
+        nm == "rt_media_hw_probe" ||
         nm == "rt_aead_chacha20_avx2" ||
+        nm == "rt_aead_chacha20_avx512" ||
         nm == "rt_aead_poly1305_x64" ||
         nm == "rt_sha512_hw_probe" ||
         nm == "rt_sha512_blocks_hw" ||
+        nm == "rt_sha512_blocks_avx512" ||
         nm == "rt_pqc_hw_probe" ||
         nm == "rt_keccak1x_hw" ||
         nm == "rt_keccak4x_hw" ||
@@ -1982,6 +1990,16 @@ private fun xavFpKnownStubP(nm: String): Boolean {
         nm == "rt_fe25519_sub_hw" ||
         nm == "rt_p256_add_hw" ||
         nm == "rt_p256_sub_hw" ||
+        nm == "rt_p256_dbl_hw" ||
+        nm == "rt_p256_madd_hw" ||
+        nm == "rt_fe25519_ed_dbl_hw" ||
+        nm == "rt_fe25519_ed_add_hw" ||
+        nm == "rt_ecc_lookup_hw" ||
+        nm == "rt_modexp_hw_probe" ||
+        nm == "rt_mont_mul_hw" ||
+        nm == "rt_mont_sqr_hw" ||
+        nm == "rt_mont_gather_hw" ||
+        nm == "rt_mont_rmodn_hw" ||
         nm == "rt_ffi_bmi2_probe" ||
         nm == "rt_ffi_leb128_dec_bmi2" ||
         nm == "rt_ffi_leb128_enc_bmi2" ||
@@ -3162,6 +3180,7 @@ private fun xavFpCptrProp(dst: Long, cm: Map<Any?, Any?>, csts: List<Any?>, wl: 
 private fun xavFpRtIcallOkP(nm: String): Boolean {
     return (nm == "rt_b_sys_time_ns" ||
         nm == "rt_b_sys_wall_seconds" ||
+        nm == "rt_pal_vdso_gettime_raw" ||
         nm == "rt_w2p_pmap_chunk_entry" ||
         nm == "rt_w2p_apply1_entry" ||
         nm == "rt_w2p_pfold_chunk_entry" ||

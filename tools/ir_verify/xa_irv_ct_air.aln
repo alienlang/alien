@@ -741,10 +741,19 @@
     ((or (equal name "rt_b_i64_vec_ecc") (equal name "rt_fbip_i64_vec_ecc")) "vecc")
     ((or (equal name "rt_b_bytes_keccak_f1600") (equal name "rt_b_bytes_keccak_absorb")
          (equal name "rt_b_bytes_keccak_sponge") (equal name "rt_b_bytes_sha512") (equal name "rt_b_bytes_sha384")
-         (equal name "rt_b_bytes_sha1") (equal name "rt_b_sha256") (equal name "rt_b_bytes_keccak_f1600_4x")
-         (equal name "rt_b_bytes_keccak_xof4x")) "keccak")
-    ((or (equal name "rt_b_hmac_sha256") (equal name "rt_b_bytes_hmac_sha1")) "hmac")
+         (equal name "rt_b_bytes_sha1") (equal name "rt_b_bytes_hmac_sha256_init") (equal name "rt_b_sha256")
+         (equal name "rt_b_bytes_keccak_f1600_4x") (equal name "rt_b_bytes_keccak_xof4x")) "keccak")
+    ((or (equal name "rt_b_hmac_sha256") (equal name "rt_b_bytes_hmac_sha1")
+         (equal name "rt_b_bytes_hmac_sha256_mac")) "hmac")
     ((or (equal name "rt_b_bytes_blake2b") (equal name "rt_b_bytes_blake2b_param")) "blake2b")
+    ((equal name "rt_b_bytes_aes128_ecb_block") "aead-ecb")
+    ((or (equal name "rt_b_bytes_aes128_gcm_seal") (equal name "rt_b_bytes_aes256_gcm_seal")
+         (equal name "rt_b_bytes_aes128_gcm_seal_iv") (equal name "rt_b_bytes_aes256_gcm_seal_iv")
+         (equal name "rt_b_bytes_chacha20_poly1305_seal") (equal name "rt_b_bytes_aes256_gcm_siv_seal")) "aead-seal")
+    ((or (equal name "rt_b_bytes_aes128_gcm_open") (equal name "rt_b_bytes_aes256_gcm_open")
+         (equal name "rt_b_bytes_aes128_gcm_open_iv") (equal name "rt_b_bytes_aes256_gcm_open_iv")
+         (equal name "rt_b_bytes_chacha20_poly1305_open") (equal name "rt_b_bytes_aes256_gcm_siv_open")) "aead-open")
+    ((equal name "rt_b_bytes_modexp_ct") "modexp")
     ((equal name "rt_b_strbuf_new") "sbnew")
     ((equal name "rt_alloc") "alloc")
     ((or (equal name "rt_fbip_strbuf_push_u56") (equal name "rt_fbip_strbuf_push_u32") (equal name "rt_fbip_strbuf_push_u16")
@@ -805,6 +814,9 @@
       ((equal kind "keccak") (xct-rt-keccak c name args site where))
       ((equal kind "hmac") (xct-rt-hmac c name args site where))
       ((equal kind "blake2b") (xct-rt-blake2b c name args site where))
+      ((or (equal kind "aead-ecb") (equal kind "aead-seal") (equal kind "aead-open"))
+       (xct-rt-aead c kind name args site where))
+      ((equal kind "modexp") (xct-rt-modexp c name args site where))
       ((equal kind "strcopy") (xct-rt-strcopy c name args site where))
       ((equal kind "vmake")
        (let ((c1 (xct-need-fixnum (xct-need-pub c a0 (cat "allocation length passed to " name) where) a1 name where)))
@@ -960,7 +972,8 @@
 (def xct-rt-keccak ((c xai-cfg-map) (name str) (args list) (site str) (where str))
   (let* ((a0 (xct-arg args 0))
          (na (cond ((or (equal name "rt_b_bytes_keccak_f1600") (equal name "rt_b_bytes_sha512") (equal name "rt_b_sha256")
-                        (equal name "rt_b_bytes_sha384") (equal name "rt_b_bytes_sha1") (equal name "rt_b_bytes_keccak_f1600_4x")) 1)
+                        (equal name "rt_b_bytes_sha384") (equal name "rt_b_bytes_sha1")
+                        (equal name "rt_b_bytes_hmac_sha256_init") (equal name "rt_b_bytes_keccak_f1600_4x")) 1)
                    ((equal name "rt_b_bytes_keccak_absorb") 3)
                    (t 4)))
          (c1 (xct-need-pub c a0 (cat "string pointer passed to " name) where))
@@ -975,9 +988,9 @@
                             "str")
                 (xct-with-ln (xct-ptr-av site "str") (xct-hash-ln name (xct-arg args 3))))))))
 
-;; CT summary of `hmac-sha256` (`rt_b_hmac_sha256`) and `bytes-hmac-sha1` (`rt_b_bytes_hmac_sha1`): both string
-;; pointers and lengths must be public (they select the key-preparation path and fix the block count and padding); the
-;; hash compression is data-independent, so key and message content join into the fixed-size digest (32 or 20 bytes).
+;; CT summary of `hmac-sha256`, `bytes-hmac-sha1` and `bytes-hmac-sha256-mac`: both string pointers and lengths must
+;; be public (they select the key/state path and fix the block count and padding); the hash compression is
+;; data-independent, so key/midstate and message content join into the fixed-size digest (32 or 20 bytes).
 (def xct-rt-hmac ((c xai-cfg-map) (name str) (args list) (site str) (where str))
   (let* ((k (xct-base-ids (xct-arg args 0)))
          (m (xct-base-ids (xct-arg args 1)))
@@ -1019,10 +1032,60 @@
         (values (xct-rg-put (if ms (xct-viol c2 (cat where ": secret string length passed to " name)) c2) site nil cs nil "str")
                 (xct-with-ln (xct-ptr-av site "str") ln))))))
 
+;; CT summary of the AEAD and AES-ECB builtins (`bytes-aes128-ecb-block`, `bytes-aes{128,256}-gcm-{seal,open}{,-iv}`,
+;; `bytes-chacha20-poly1305-{seal,open}`): all input string pointers and lengths must be public (they determine key/IV
+;; length checks, GHASH/CTR/Poly1305 block counts and allocation sizes); all byte processing is constant-time, so input
+;; content taints join into the fresh result string. `open` returns `str | nil` (declassified auth verdict, unknown tag
+;; bits so callers may branch on `(null pt)` while the plaintext bytes remain secret-tainted).
+(def xct-rt-aead ((c xai-cfg-map) (kind str) (name str) (args list) (site str) (where str))
+  (let* ((ecb (equal kind "aead-ecb"))
+         (opn (equal kind "aead-open"))
+         (a0 (xct-arg args 0))
+         (a1 (xct-arg args 1))
+         (a2 (if ecb nil (xct-arg args 2)))
+         (a3 (if ecb nil (xct-arg args 3)))
+         (c1 (xct-need-pub (xct-need-pub c a0 (cat "key pointer passed to " name) where)
+                           a1 (cat (if ecb "block" "nonce/iv") " pointer passed to " name) where))
+         (c2 (if ecb c1
+               (xct-need-pub (xct-need-pub c1 a2 (cat "aad pointer passed to " name) where)
+                             a3 (cat (if opn "ciphertext" "plaintext") " pointer passed to " name) where)))
+         (ids0 (append (xct-base-ids a0) (xct-base-ids a1)))
+         (ids (if ecb ids0 (append ids0 (append (xct-base-ids a2) (xct-base-ids a3)))))
+         (ln (cond
+               (ecb (put (map) 16 t))
+               ((and (not opn) (not (null (xct-ln a3))))
+                (xav-list-fold (lambda (m (n i64)) (put m (fx+ n 16) t)) (map) (map-keys (xct-ln a3))))
+               (t nil))))
+    (bind (ms mfx) (xct-rg-read-meta c2 ids)
+      (bind (cs cfx) (xct-rg-read-loop c2 ids 16 nil t)
+        (let ((c3 (xct-rg-put (if ms (xct-viol c2 (cat where ": secret string length passed to " name)) c2)
+                              site nil cs nil "str"))
+              (ret (if opn
+                     (xct-with-po (xct-mk nil 0 0 nil nil (put (map) site t) nil) 2)
+                     (xct-with-ln (xct-ptr-av site "str") ln))))
+          (values c3 ret))))))
+
+;; CT summary of `bytes-modexp-ct`: all three string pointers (`base`, `exp`, `mod`) and their lengths must be public
+;; (lengths fix the limb count, fixed-window iterations, and allocation); Montgomery exponentiation with constant-time
+;; linear table gather is data-independent, so content taints of base, exp, and mod join into the fresh len(mod)-byte result.
+(def xct-rt-modexp ((c xai-cfg-map) (name str) (args list) (site str) (where str))
+  (let* ((a0 (xct-arg args 0))
+         (a1 (xct-arg args 1))
+         (a2 (xct-arg args 2))
+         (c1 (xct-need-pub (xct-need-pub (xct-need-pub c a0 (cat "base pointer passed to " name) where)
+                                         a1 (cat "exponent pointer passed to " name) where)
+                           a2 (cat "modulus pointer passed to " name) where))
+         (ids (append (xct-base-ids a0) (append (xct-base-ids a1) (xct-base-ids a2)))))
+    (bind (ms mfx) (xct-rg-read-meta c1 ids)
+      (bind (cs cfx) (xct-rg-read-loop c1 ids 16 nil t)
+        (values (xct-rg-put (if ms (xct-viol c1 (cat where ": secret string length passed to " name)) c1) site nil cs nil "str")
+                (xct-with-ln (xct-ptr-av site "str") (xct-ln a2)))))))
+
 ;; Length set of a SHA-1, SHA-2 or sponge digest: 64, 48, 32 or 20 bytes, or the sponge's known positive output length (else nil).
 (def xct-hash-ln ((name str) a3)
   (cond
     ((equal name "rt_b_bytes_sha1") (put (map) 20 t))
+    ((equal name "rt_b_bytes_hmac_sha256_init") (put (map) 64 t))
     ((equal name "rt_b_sha256") (put (map) 32 t))
     ((equal name "rt_b_bytes_sha512") (put (map) 64 t))
     ((equal name "rt_b_bytes_sha384") (put (map) 48 t))

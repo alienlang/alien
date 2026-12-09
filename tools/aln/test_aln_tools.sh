@@ -679,4 +679,16 @@ printf '[PASS] pure quant_ptq (--caps none)\n'
 timeout 60 "$compiler" -O1 --caps none --lib-dir lib --file tests/ml/m15_dmp_shard_test.aln --run main > "$tmp/dmp_shard.out"
 grep -Fq 'M15_DMP_SHARD_OK' "$tmp/dmp_shard.out" || fail 'pure dmp_shard (--caps none) test failed'
 printf '[PASS] pure dmp_shard (--caps none)\n'
+[ -f tests/ml/m16_swish_ln_ffi_test.aln ] || fail 'missing tests/ml/m16_swish_ln_ffi_test.aln'
+ALIEN_BIN="$compiler" ALIEN_ML_RT_LIBDIR="$rtlib" timeout 300 "$compiler" -O1 --lib-dir lib --file tests/ml/m16_swish_ln_ffi_test.aln --run xa-cli-main > "$tmp/swish_ln_ffi.out"
+grep -Fq 'M16_SWISH_LN_FFI_OK' "$tmp/swish_ln_ffi.out" || fail 'm16_swish_ln_ffi_test failed'
+printf '[PASS] swish_ln + fp8 quant FFI (CPU + Mock CUDA/capture + Alien driver)\n'
+[ -f tests/ml/m17_sm90a_wgmma_ffi_test.aln ] || fail 'missing tests/ml/m17_sm90a_wgmma_ffi_test.aln'
+ALIEN_BIN="$compiler" ALIEN_ML_RT_LIBDIR="$rtlib" timeout 300 "$compiler" -O1 --lib-dir lib --file tests/ml/m17_sm90a_wgmma_ffi_test.aln --run xa-cli-main > "$tmp/sm90a_wgmma_ffi.out"
+grep -Fq 'M17_SM90A_WGMMA_FFI_OK' "$tmp/sm90a_wgmma_ffi.out" || fail 'm17_sm90a_wgmma_ffi_test failed'
+printf '[PASS] sm90a wgmma jagged attn + grouped gemm FFI (CPU + Mock CUDA/capture + Alien driver)\n'
+[ -f tests/ml/m18_fp8_lt_ffi_test.aln ] || fail 'missing tests/ml/m18_fp8_lt_ffi_test.aln'
+ALIEN_BIN="$compiler" ALIEN_ML_RT_LIBDIR="$rtlib" timeout 300 "$compiler" -O1 --lib-dir lib --file tests/ml/m18_fp8_lt_ffi_test.aln --run xa-cli-main > "$tmp/fp8_lt_ffi.out"
+grep -Fq 'M18_FP8_LT_FFI_OK' "$tmp/fp8_lt_ffi.out" || fail 'm18_fp8_lt_ffi_test failed'
+printf '[PASS] cublaslt fp8 gemm FFI (CPU + Mock CUDA/cuBLASLt/capture + Alien driver)\n'
 printf '[PASS] all native Alien ML tools\n'

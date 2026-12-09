@@ -5781,7 +5781,20 @@ xa_air_v_verify_fn_opts(Fn, ModAttrs, FnMap, DataMap, AllowPrivP) ->
         true -> xa_air_v_push_err(E0a, FnName, nil, nil, "Function attr entry requires privileged module");
         false -> E0a
     end,
-    E1a = xa_air_v_check_fn_rets(Frets, 0, FnName, E0b),
+    E0c = case ((PrivP =:= nil orelse PrivP =:= []) andalso
+        (al_truthy(xa_air_v_has_attr_p(Fattrs, "hw-sha1")) orelse
+            al_truthy(xa_air_v_has_attr_p(Fattrs, "a64-aead-hw")))) of
+        true ->
+            xa_air_v_push_err(
+                E0b,
+                FnName,
+                nil,
+                nil,
+                "Function attr hw-sha1/a64-aead-hw requires privileged module"
+            );
+        false -> E0b
+    end,
+    E1a = xa_air_v_check_fn_rets(Frets, 0, FnName, E0c),
     Rmvc = xa_air_v_count_mv_types(Frets, 0, 0),
     E1b = case (al_truthy(xa_air_v_has_attr_p(Fattrs, "var-results")) andalso
         (not (Frets =:= ["val", "val", "val", "val", "val", "val", "val", "val"]))) of

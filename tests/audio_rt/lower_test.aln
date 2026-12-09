@@ -93,13 +93,13 @@
                   (list (gr/GNodePort 1 0))))
          (lp (list 0.1 0.2 0.1 -1.0 0.4))
          (g-shbk (gr/make-graph "shbk" 64 1 1 (list 48000) 4 8 8 nil 32768 nil
-                   (list (gr/make-gbank 0 "b0" 1 t 100.0 0.001 lp))
+                   (list (gr/make-gbank 0 "b0" 1 t 100.0 0.001 lp 0 0))
                    (list (gr/make-gnode 0 "f0" (gr/NBiquad 1 1 0) (list (gr/GIn 0)))
                          (gr/make-gnode 1 "f1" (gr/NBiquad 1 1 0) (list (gr/GNodePort 0 0))))
                    (list (gr/GNodePort 1 0))))
          ;; Unused oversized bank (100M sections) must be rejected immediately without allocating!
          (g-hugebk (gr/make-graph "hbk" 64 1 1 (list 48000) 4 8 8 nil 32768 nil
-                     (list (gr/make-gbank 0 "huge" 100000000 t 100.0 0.001 nil)) nil (list (gr/GIn 0))))
+                     (list (gr/make-gbank 0 "huge" 100000000 t 100.0 0.001 nil 0 0)) nil (list (gr/GIn 0))))
          ;; Duplicate param name.
          (g-dupp (single-node-graph "dupp" 1 1 nil
                    (list (gr/make-gparam 0 "g" 0.0 2.0 1.0 0.0) (gr/make-gparam 1 "g" 0.0 2.0 1.0 0.0)) nil
@@ -139,7 +139,7 @@
                    (gr/NGain 1 0) (list (gr/GNodePort 0 0)) (list (gr/GNodePort 0 0))))
          (g-badhdr (gr/make-graph "1bad" 0 -1 0 nil 99 -5 0 nil -1 nil nil nil nil))
          (g-nanbk (single-node-graph "nanbk" 1 1 nil nil
-                    (list (gr/make-gbank 0 "b" 1 t (f64/ 0.0 0.0) 0.001 lp))
+                    (list (gr/make-gbank 0 "b" 1 t (f64/ 0.0 0.0) 0.001 lp 0 0))
                     (gr/NBiquad 1 1 0) (list (gr/GIn 0)) (list (gr/GNodePort 0 0))))
          (g-zero (gr/make-graph "zero_nd" 64 1 1 (list 48000) 4 8 4 nil 16384 nil nil nil (list (gr/GIn 0)))))
     (and (null (gr/graph-violations g-gm))
@@ -412,16 +412,20 @@
          (c-br (ce/cert-for-program p-br))
          (bad-k (ir/make-kernel "1bad" 128 0 0 (list 48000) 6 16 8 nil 1000 nil nil))
          (bad-p (sc/program-build bad-k 0 nil nil nil nil nil nil nil nil nil)))
-    (and (fx= (len secs) 4)
+    (and (fx= (len secs) 6)
          (null (cert/cert-source-violations (nth 0 secs)))
          (null (cert/cert-source-violations (nth 1 secs)))
          (null (cert/cert-source-violations (nth 2 secs)))
          (null (cert/cert-source-violations (nth 3 secs)))
-         ;; Verify genuine IR-level proof terms (AllInRange, wordEval, staticBound) appear in W1/W2/delay certs!
+         (null (cert/cert-source-violations (nth 4 secs)))
+         (null (cert/cert-source-violations (nth 5 secs)))
+         ;; Verify genuine IR-level proof terms (AllInRange, wordEval, staticBound) appear in W1/W2/W3/W6/delay certs!
          (has (nth 1 secs) "AllInRange env")
          (has (nth 1 secs) "wordEval env")
          (has (nth 1 secs) "staticBound adsp_w1_biquad8_step_0_prog")
          (has (nth 3 secs) "mask_range 12")
+         (has (nth 4 secs) "staticBound adsp_w3_synth64_step_0_prog")
+         (has (nth 5 secs) "staticBound adsp_w6_comp_lim_step_0_prog")
          (match c-zero ((res/Ok s) (and (null (cert/cert-source-violations s)) (has s "zero_acc_access_in_bounds : True := trivial"))) (_ nil))
          (match c-per ((res/Ok s) (and (null (cert/cert-source-violations s)) (has s "(frames + 0) / 1 + 1") (has s "(frames + 3) / 4 + 1"))) (_ nil))
          (match c-nostep ((res/Ok s) (and (null (cert/cert-source-violations s)) (not (has s "simp only [staticBound")) (has s "zero_st_work_bound"))) (_ nil))

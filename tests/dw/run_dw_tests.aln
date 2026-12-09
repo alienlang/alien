@@ -2475,7 +2475,7 @@
          (ch-opt (pqm/make-chunk lf-opt 0 1 4 32 4 -1 12 st0 nil -1))
          ;; 1. Sanity check: valid benign 1-row V1 PLAIN page built by w10-mk-ph decodes to non-nil ChunkI64.
          (benign-ok (not (null (dw.parquet_footer_fast/dw-pq-fast-decode-plain-chunk
-                                 (dw.schema/DwI64) (cat (w10-mk-ph 8 8 1) "12345678") ch-req 1))))
+                                 (dw.schema/DwI64) (cat (w10-mk-ph 8 8 1) (bytes-u64 42)) ch-req 1))))
          ;; 2. Discriminating 61-bit wraparound trigger: rows = 2^58 + 1 wraps rows * 8 -> 8; old code accepted!
          (wrap-rows (fx+ (fxshl 1 58) 1))
          (rows-wrap-rej (null (dw.parquet_footer_fast/dw-pq-fast-decode-plain-chunk
@@ -4135,8 +4135,61 @@
       (print "w12 detail: ptx" ptx-ok "catalog" cat-ok "rle" rle-ok "dense" dense-ok "hash" hash-ok "pad" pad-ok))
     (check "w12-jagged-columnar-ptx-kernels-k23-k26" (and ptx-ok cat-ok rle-ok dense-ok hash-ok pad-ok))))
 
-;; Execute all 32 DW test suites using a single per-run temporary root directory.
-(def- run-all-suites ((tmp-root str)) -> i64 (!io !fs !fs-ro !actors !try)
+;; Helper: test Iceberg atomic export, round-trip load, and symlink rejection in aql_session.
+(def- m1-test-iceberg-symlinks ((tmp-root str) (s2 dw.aql_session/DwAqlSession)) -> bool (!io !fs !fs-ro !actors !exec !try)
+  (let* ((ice-dir (dw-tmp-path tmp-root "alien_dw_m1_ice" ""))
+         (exp-r (dw.aql_session/dw-aql-session-exec s2 (cat "(save-iceberg sales \"" ice-dir "\")")))
+         (rt-ok (match exp-r
+                  ((result/Err _) nil)
+                  ((result/Ok pr)
+                   (match (dw.aql_session/dw-aql-session-exec (car pr) (cat "(load-iceberg sales_rt \"" ice-dir "\")"))
+                     ((result/Err _) nil)
+                     ((result/Ok pr2)
+                      (match (map-get-or (dw.aql_session/dwaqlsession-tables (car pr2)) "sales_rt" nil)
+                        (nil nil)
+                        (tb (fx= (dw.column/dwtable-total-rows tb) 3))))))))
+         ;; Replace metadata/v1.metadata.json with a symlink -> load-iceberg MUST reject!
+         (mpath (cat ice-dir "/metadata/v1.metadata.json"))
+         (mcopy (cat tmp-root "/m1_meta_real.json"))
+         (_cp (write-file mcopy (read-file mpath)))
+         (_u1 (sys-unlink mpath))
+         (_ln (sys-exec (list "ln" "-s" mcopy mpath) ""))
+         (sym-rej (result/err-p (dw.aql_session/dw-aql-session-exec s2 (cat "(load-iceberg sales_sym \"" ice-dir "\")")))))
+    (and rt-ok sym-rej)))
+
+;; Helper: run alien_dw CLI via build/alien-run and verify exit code matches expected.
+(def- m1-cli-rc-eq ((cli-args (list str)) (want-rc i64)) -> bool (!io !exec !try)
+  (let ((r (sys-exec (cons "build/alien-run" (cons "--lib-dir" (cons "lib" (cons "tools/dw/alien_dw.aln" cli-args)))) "")))
+    (and (not (null r)) (fx= (car r) want-rc))))
+
+;; Helper: test CLI malformed AQL forms, comments, unknown flags, and missing operands.
+(def- m1-test-cli-validation () -> bool (!io !fs-ro !exec !try)
+  (if (null (sys-stat "build/alien-run"))
+    t
+    (and (m1-cli-rc-eq (list "-e" "(tables)") 0)
+         (m1-cli-rc-eq (list "-e" "; comment\n(tables)") 0)
+         (m1-cli-rc-eq (list "--call" "main" "--" "-e" "(tables)") 0)
+         (m1-cli-rc-eq (list "--call") 2)
+         (m1-cli-rc-eq (list "-e" "(tables") 1)
+         (m1-cli-rc-eq (list "-e" "(tables))") 1)
+         (m1-cli-rc-eq (list "-e" "(tables \"unclosed") 1)
+         (m1-cli-rc-eq (list "--bogus") 2)
+         (m1-cli-rc-eq (list "-e") 2)
+         (m1-cli-rc-eq (list "-e" "(tables)" "extra") 2))))
+
+;; Suite 33: Phase 1 storage/Iceberg/CLI adversarial hardening regressions (non-ACR safe; wire actor tests live in dw_dist_net_test).
+(def- test-m1-storage-net-cli-hardening ((tmp-root str)) -> i64 (!io !fs !fs-ro !actors !exec !try)
+  (let* ((s0 (dw.aql_session/dw-aql-session-new 2))
+         (s1 (w7-sess-step s0 "(create-table sales ((id i64 not-null) (amt f64 not-null)))"))
+         (s2 (w7-sess-step s1 "(insert sales ((1 10.0) (2 20.0) (3 30.0)))"))
+         (ok-ice (m1-test-iceberg-symlinks tmp-root s2))
+         (ok-cli (m1-test-cli-validation)))
+    (if (not (and ok-ice ok-cli))
+      (print "m1-hardening detail: ice" ok-ice "cli" ok-cli))
+    (check "m1-storage-net-cli-hardening" (and ok-ice ok-cli))))
+
+;; Execute all 33 DW test suites using a single per-run temporary root directory.
+(def- run-all-suites ((tmp-root str)) -> i64 (!io !fs !fs-ro !actors !exec !try)
   (let* ((p1 (test-sbbf-and-crc))
          (p2 (test-arithmetic))
          (p3 (test-3vl-joins-optimizer))
@@ -4169,13 +4222,14 @@
          (p29 (test-w10d-sorted-key-split-cd))
          (p30 (test-w10e-multi-probe-chain))
          (p31 (test-w10-par-fast-paths))
-         (p32 (test-w12-jagged-ptx-kernels)))
-    (fx+ tot (fx+ p28 (fx+ p29 (fx+ p30 (fx+ p31 p32)))))))
+         (p32 (test-w12-jagged-ptx-kernels))
+         (p33 (test-m1-storage-net-cli-hardening tmp-root)))
+    (fx+ tot (fx+ p28 (fx+ p29 (fx+ p30 (fx+ p31 (fx+ p32 p33))))))))
 
-;; Entry point: run all 32 suites inside an isolated temporary directory and fail closed unless 32/32 pass.
+;; Entry point: run all 33 suites inside an isolated temporary directory and fail closed unless 33/33 pass.
 (def main () -> i64 (!io !fs !fs-ro !actors !exec !try)
   (let ((passed (sh/with-temp-dir "alien_dw_suite" (lambda ((tmp-root str)) -> i64 (run-all-suites tmp-root)))))
-    (print "ALIEN-DW M1a-W12 TEST SUITE:" passed "/ 32 PASS")
-    (if (fx= passed 32)
+    (print "ALIEN-DW M1a-W12 TEST SUITE:" passed "/ 33 PASS")
+    (if (fx= passed 33)
       0
-      (error (cat "ALIEN-DW M1a-W12 TEST SUITE FAILED: " (str passed) " / 32 PASS")))))
+      (error (cat "ALIEN-DW M1a-W12 TEST SUITE FAILED: " (str passed) " / 33 PASS")))))

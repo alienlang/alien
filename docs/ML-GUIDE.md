@@ -165,6 +165,44 @@ Do not modify input files while a reader is open.
 
 ---
 
+## Design Philosophy: How an Integrated, Typed Stack Helps Model Optimization
+
+This section states a **design philosophy borne from experience** iterating on production machine learning models (including ranking, recommendation, and multi-task systems), not a proven or benchmarked claim of model-quality gains.
+
+The bet behind Alien-ML is practical: removing stack boundaries and catching structural errors early frees engineers and coding agents to spend more compute and attention on actual modeling hypotheses.
+
+### Why Separate Stacks Slow Down Model-Quality Iteration
+
+- **Silent train/serve and warehouse-to-model skew**:
+  - In production ML, many failed quality experiments come from pipeline drift rather than weak modeling ideas.
+  - Common culprits include schema renames, missing-value sentinel drift (`0.0` vs. null), offline/online feature divergence, timestamp or label leakage, and rounding mismatches between training and serving.
+  - Sharing one language and schema across columnar extraction (`ml.parquet`, `ml.featprep`, and AlienDW), tensor graphs (`lib/ml/`), and native serving (`ml.recsys_serve`, `ml.infer_engine`) lets teams define feature transforms and policies once.
+- **Slow runtime feedback loops**:
+  - Architecture edits (sequence towers, jagged inputs, interaction layers, multi-task losses, or fused ops) often fail minutes into distributed startup or silently corrupt gradients through mutated `.grad` state or aliasing.
+  - Static typing, shape and finiteness contracts, pure functional autodiff (`value-and-grad`), `:donate` linearity checks, and explicit effect boundaries (`!pure` vs. `ml-run!`) surface structural bugs locally before spending GPU cycles.
+- **Disconnected quality and systems budgets**:
+  - Production models are **quality-per-millisecond** and **quality-per-gigabyte** problems (reducing log-loss, normalized entropy, or perplexity inside fixed serving latency and memory limits).
+  - Keeping feature prep, model topology, quantization (`ml.fp8`, `ml.quant`), and GPU kernels (`defkernel`, `deftile`) in one inspectable AST supports joint co-optimization.
+  - Teams can trade an expensive dense block for a cheaper fused interaction, quantized table, or sequence kernel while measuring model quality and serving latency in the same codebase.
+- **Noisy attribution for small quality deltas**:
+  - Improving mature models often hinges on reliably detecting small shifts (fractions of a percent in log-loss, normalized entropy, or calibration error).
+  - Deterministic streaming readers, explicit PRNG streams (`ml.philox`), pure optimizer updates, and low-overhead native runs aim to cut run-to-run variance and raise clean ablations per GPU-hour.
+
+### Honest Boundaries: What Typing and Integration Do Not Solve
+
+- **Signal discovery remains empirical**:
+  - Types and verified pipelines can guarantee that a feature is well-typed, finite, policy-compliant, and identical across training and serving.
+  - They cannot discover which latent interaction, recency signal, or loss formulation actually lowers test loss on real data.
+- **Statistical and online gaps remain real**:
+  - Clean plumbing does not eliminate label noise, delayed feedback, exposure or selection bias, distribution shift, or divergence between offline metrics and live online outcomes.
+- **Exploratory ergonomics still matter**:
+  - Strict verification pays off most when paired with complete native training primitives, fast slice-level evaluation and calibration diagnostics, and concise high-level APIs so strictness helps early prototyping rather than slowing it down.
+- **The core thesis**:
+  - Integrating data extraction, typed model authoring, kernel generation, and native serving does not replace scientific modeling judgment.
+  - It aims to remove the plumbing tax, silent skew, and avoidable runtime failures that dominate real-world model optimization loops.
+
+---
+
 ## Track 1: For PyTorch Developers
 
 ### 1.1 Familiar `nn` + `optim` + `AdamW`, Zero Hidden Mutation
@@ -2145,7 +2183,7 @@ Run `./tests/ml/run_ml_tests.aln m14` (also included in `./tests/ml/run_ml_tests
   - [`examples/ml/train_minigpt.aln`](../examples/ml/train_minigpt.aln), [`examples/ml/train_ddp_minigpt.aln`](../examples/ml/train_ddp_minigpt.aln), [`examples/ml/gpt2_lora_demo.aln`](../examples/ml/gpt2_lora_demo.aln), [`examples/ml/train_dlrm.aln`](../examples/ml/train_dlrm.aln).
   - [`serve_llm.aln` HTTP/SSE self-test](../examples/ml/serve_llm.aln): runs via `./build/alien --acr -O1 --lib-dir lib --file examples/ml/serve_llm.aln --run xa-cli-main`.
 - **Standalone Test, Benchmark & Utility Runners**: [`tests/ml/run_ml_tests.aln`](../tests/ml/run_ml_tests.aln), [`bench/ml/run_bench.aln`](../bench/ml/run_bench.aln), and the opt-in native checkpoint/scorecard/recommender CLIs and batching model server in [`tools/aln/`](../tools/aln/README.md) (`make build-aln-tools`).
-- **Library Modules (`lib/ml/`, 221 `.aln` modules total; 146 primary domain modules highlighted below)**:
+- **Library Modules (`lib/ml/`, 239 `.aln` modules total; 149 primary domain modules highlighted below)**:
   - **Numeric substrate & formal proofs (14)**:
     - Core: `num.aln`, `math_pure.aln`, `bin_codec.aln`, `philox.aln`, `shape.aln`.
     - Extracted proofs: `verify_num.aln`, `verify_pytree.aln`, `verify_gpu.aln`, `verify_fusion_laws.aln`, `verify_paged_kv.aln`, `verify_infer.aln`, `verify_mem_plan.aln`, `verify_checkpoint.aln`, `verify_tbe_hstu.aln` (209 extracted + 143 hand-modeled in `bench/verify/ml/*.lean` = 352 total, `0 sorry`).
@@ -2163,9 +2201,9 @@ Run `./tests/ml/run_ml_tests.aln m14` (also included in `./tests/ml/run_ml_tests
   - **Models, mixed precision, GGUF (`Q4_0`/`Q8_0` beating `llama.cpp`), trainers & checkpoints (14)**: `nn.aln`, `optim.aln`, `mixed_precision.aln`, `fp8.aln`, `bpe.aln`, `hf_gpt2.aln`, `hf_llama.aln`, `lora.aln`, `quant.aln`, `gguf.aln`, `ckpt.aln`, `safetensors.aln`, `trainer.aln`, `trainer_core.aln`.
   - **LLM serving, PagedAttention & multi-GPU scale serving (15)**:
     - `kv_pager.aln`, `sampling.aln`, `spec_decode.aln`, `infer_engine.aln`, `infer_engine_publish.aln`, `infer_model.aln`, `infer_openai.aln`, `llama3_70b_tp4.aln`, `llama3_scheduler.aln`, `llama3_serve.aln`, `serve_gpu.aln`, `serve_gpu_pack.aln`, `serve_plan_fuse.aln`, `serve_pool.aln`, `serve_quant.aln`.
-  - **Data pipelines, FeatPrep, ANN retrieval, RecSys & HSTU (25)**:
+  - **Data pipelines, FeatPrep, ANN retrieval, RecSys & HSTU (26)**:
     - Data & ANN: `data.aln`, `data_ffi.aln`, `parquet.aln`, `parquet_rt.aln`, `featprep.aln`, `featprep_rt.aln`, `ann.aln`, `ann_rt.aln`.
-    - RecSys serving: `recsys.aln`, `recsys_layers.aln`, `recsys_models.aln`, `recsys_serve.aln`, `recsys_serve_bundle.aln`, `recsys_serve_codec.aln`, `recsys_serve_plan.aln`, `recsys_serve_recommend.aln`, `recsys_serve_util.aln`, `recsys_sharded_4gpu.aln`.
+    - RecSys serving: `recsys.aln`, `eval_recsys.aln`, `ensemble_recsys.aln`, `recsys_layers.aln`, `tabular_layers.aln`, `recsys_models.aln`, `recsys_serve.aln`, `recsys_serve_bundle.aln`, `recsys_serve_codec.aln`, `recsys_serve_plan.aln`, `recsys_serve_recommend.aln`, `recsys_serve_util.aln`, `recsys_sharded_4gpu.aln`.
     - TBE & HSTU: `tbe.aln`, `tbe_rt.aln`, `dyn_emb.aln`, `dyn_emb_rt.aln`, `hybrid_tbe.aln`, `hybrid_tbe_rt.aln`, `flash_hstu.aln`.
   - **Distributed training & collectives (4)**: `dist.aln`, `dist_comm.aln`, `dist_train.aln`, `dist_4gpu.aln`.
 

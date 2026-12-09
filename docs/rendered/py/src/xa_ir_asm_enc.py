@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 247 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 248 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -270,7 +270,7 @@ def xa_inst_size(ins, pos):
             return al_wrap((4 + tl))
         else:
             return al_wrap((3 + tl))
-    elif al_equal(__xar_case_k, 152) or al_equal(__xar_case_k, 153) or al_equal(__xar_case_k, 154) or al_equal(__xar_case_k, 158) or al_equal(__xar_case_k, 159) or al_equal(__xar_case_k, 160) or al_equal(__xar_case_k, 179) or al_equal(__xar_case_k, 181) or al_equal(__xar_case_k, 184) or al_equal(__xar_case_k, 185) or al_equal(__xar_case_k, 192) or al_equal(__xar_case_k, 193) or al_equal(__xar_case_k, 194) or al_equal(__xar_case_k, 195) or al_equal(__xar_case_k, 199) or al_equal(__xar_case_k, 201) or al_equal(__xar_case_k, 203) or al_equal(__xar_case_k, 204) or al_equal(__xar_case_k, 205) or al_equal(__xar_case_k, 206) or al_equal(__xar_case_k, 208) or al_equal(__xar_case_k, 209):
+    elif al_equal(__xar_case_k, 152) or al_equal(__xar_case_k, 153) or al_equal(__xar_case_k, 154) or al_equal(__xar_case_k, 158) or al_equal(__xar_case_k, 159) or al_equal(__xar_case_k, 160) or al_equal(__xar_case_k, 179) or al_equal(__xar_case_k, 181) or al_equal(__xar_case_k, 184) or al_equal(__xar_case_k, 185) or al_equal(__xar_case_k, 192) or al_equal(__xar_case_k, 193) or al_equal(__xar_case_k, 194) or al_equal(__xar_case_k, 195) or al_equal(__xar_case_k, 199) or al_equal(__xar_case_k, 201) or al_equal(__xar_case_k, 203) or al_equal(__xar_case_k, 204) or al_equal(__xar_case_k, 205) or al_equal(__xar_case_k, 206) or al_equal(__xar_case_k, 208) or al_equal(__xar_case_k, 209) or al_equal(__xar_case_k, 240) or al_equal(__xar_case_k, 241) or al_equal(__xar_case_k, 242):
         if ((nth(1, ins) >= 8) or (nth(2, ins) >= 8)):
             return 5
         else:
@@ -294,7 +294,7 @@ def xa_inst_size(ins, pos):
             return 3
     elif al_equal(__xar_case_k, 171):
         return al_wrap((4 + xa_mem_tail_len(nth(2, ins), nth(3, ins))))
-    elif al_equal(__xar_case_k, 155) or al_equal(__xar_case_k, 156):
+    elif al_equal(__xar_case_k, 155) or al_equal(__xar_case_k, 156) or al_equal(__xar_case_k, 239):
         if ((nth(1, ins) >= 8) or (nth(2, ins) >= 8)):
             return 6
         else:
@@ -795,6 +795,14 @@ def xa_enc_inst_raw_high(ins, vaddr, lbls, acc):
         return xa_enc_0f38_xx_raw(204, nth(1, ins), nth(2, ins), acc)
     elif al_equal(__xar_case_k, 160):
         return xa_enc_0f38_xx_raw(205, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 239):
+        return xa_enc_0f3a_xxi_raw(204, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 240):
+        return xa_enc_0f38_xx_raw(200, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 241):
+        return xa_enc_0f38_xx_raw(201, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 242):
+        return xa_enc_0f38_xx_raw(202, nth(1, ins), nth(2, ins), acc)
     elif al_equal(__xar_case_k, 161):
         return xa_enc_vex_rrr_pp_raw(2, 1, 1, 0, 185, nth(1, ins), nth(2, ins), nth(3, ins), acc)
     elif al_equal(__xar_case_k, 162):
@@ -1236,7 +1244,7 @@ def xa_enc_pfx_0f3a_xxi_raw(pfx, opc3, xdst, xsrc, imm8, acc):
     else:
         return cons(xa_pk6(pfx, 15, 58, opc3, mrm, ib), acc)
 
-# Encode unprefixed 3-byte 0x0F 0x38 XMM-to-XMM SHA-NI ops ([REX] 0x0F 0x38 opc3 ModRM: sha256rnds2/msg1/msg2).
+# Encode unprefixed 3-byte 0x0F 0x38 XMM-to-XMM SHA-NI ops ([REX] 0x0F 0x38 opc3 ModRM: sha1nexte/msg1/msg2, sha256rnds2/msg1/msg2).
 def xa_enc_0f38_xx_raw(opc3, xdst, xsrc, acc):
     d = xa_chk_reg16(xdst, "0f38-xx")
     s = xa_chk_reg16(xsrc, "0f38-xx")
@@ -1247,6 +1255,19 @@ def xa_enc_0f38_xx_raw(opc3, xdst, xsrc, acc):
         return cons(xa_pk5(xa_rex(0, dhi, 0, shi), 15, 56, opc3, mrm), acc)
     else:
         return cons(xa_pk4(15, 56, opc3, mrm), acc)
+
+# Encode unprefixed 3-byte 0x0F 0x3A XMM-to-XMM immediate SHA-NI ops ([REX] 0x0F 0x3A opc3 ModRM imm8: sha1rnds4).
+def xa_enc_0f3a_xxi_raw(opc3, xdst, xsrc, imm8, acc):
+    d = xa_chk_reg16(xdst, "0f3a-xxi")
+    s = xa_chk_reg16(xsrc, "0f3a-xxi")
+    ib = xa_chk_u8(imm8, "0f3a-xxi")
+    dhi = xa_reg_hi(d)
+    shi = xa_reg_hi(s)
+    mrm = xa_modrm(3, xa_reg_lo(d), xa_reg_lo(s))
+    if (al_num_eq(dhi, 1) or al_num_eq(shi, 1)):
+        return cons(xa_pk6(xa_rex(0, dhi, 0, shi), 15, 58, opc3, mrm, ib), acc)
+    else:
+        return cons(xa_pk5(15, 58, opc3, mrm, ib), acc)
 
 # Encode unprefixed 2-byte 0x0F XMM-to-XMM packed-single SSE ops ([REX] 0x0F opc2 ModRM: addps/mulps).
 def xa_enc_0f_xx_raw(opc2, xdst, xsrc, acc):

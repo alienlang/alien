@@ -1536,7 +1536,7 @@ int am_ios_host_apply_patch_gated(AmIosHost *h, const AmPatchEnvelope *e,
   h->apply_in_progress = true;
   int rc = apply_patch_locked(h, e, need_reset, false);
   if (rc == AM_OK)
-    am_ambs_gate_commit_direct(&h->ambs_gate, epoch, seq);
+    rc = am_ambs_gate_commit_direct(&h->ambs_gate, epoch, seq);
   h->apply_in_progress = false;
   if (h->deferred_destroy)
     destroy_now(h);
@@ -1569,7 +1569,7 @@ int am_ios_host_apply_ambs_chunk(AmIosHost *h, const uint8_t *chunk, size_t len,
   h->apply_in_progress = true;
   rc = apply_patch_locked(h, &env, need_reset, false);
   if (rc == AM_OK)
-    am_ambs_gate_commit_ambs(&h->ambs_gate, epoch, seq);
+    rc = am_ambs_gate_commit_ambs(&h->ambs_gate, epoch, seq);
   else
     am_ambs_gate_abort_inflight(&h->ambs_gate);
   h->apply_in_progress = false;
@@ -1629,7 +1629,10 @@ int am_ios_host_varlist_window(const AmIosHost *h, int64_t scroll_y_q4, int64_t 
   if (!out)
     return AM_ERR_INVALID;
   *out = (AmVarListWindow){0};
-  if (!h || !h->varlist_inited)
+  int guard = owner_status(h);
+  if (guard != AM_OK)
+    return guard;
+  if (!h->varlist_inited)
     return AM_ERR_INVALID;
   return am_varlist_window_checked(&h->varlist, scroll_y_q4, viewport_h_q4, overscan, out);
 }
