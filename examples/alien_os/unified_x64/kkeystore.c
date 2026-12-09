@@ -553,10 +553,13 @@ static i64 aosk_internal_abort_pending(void) {
     }
     u64 pstate = ks_le64(cur + 56);
     if (pstate == AOSK_PEND_NONE) {
+        u64 rf = spin_lock_irqsave(&frame_lock);
+        for (int bi = 0; bi < 4; bi++) g_r3_staged_bitmap[bi] = 0ULL;
+        g_r3_write_frozen = 0;
+        spin_unlock_irqrestore(&frame_lock, rf);
         g_aosk_seal_open = 0;
         g_aosk_tx_token = 0;
         g_aosk_owner_gen = 0;
-        g_r3_write_frozen = 0;
         ks_cpy(g_aosk_cur_anchor, cur, 112);
         return 0;
     }
@@ -576,10 +579,15 @@ static i64 aosk_internal_abort_pending(void) {
         return AOS_ETPM_FAULT;
     }
     ks_cpy(g_aosk_cur_anchor, next, 112);
+    {
+        u64 rf = spin_lock_irqsave(&frame_lock);
+        for (int bi = 0; bi < 4; bi++) g_r3_staged_bitmap[bi] = 0ULL;
+        g_r3_write_frozen = 0;
+        spin_unlock_irqrestore(&frame_lock, rf);
+    }
     g_aosk_seal_open = 0;
     g_aosk_tx_token = 0;
     g_aosk_owner_gen = 0;
-    g_r3_write_frozen = 0;
     return 0;
 }
 
@@ -954,8 +962,18 @@ i64 kkeystore_syscall(unsigned caller_slot, u32 caller_dom, u64 caller_gen,
             }
             ks_cpy(g_aosk_cur_anchor, anchor, 112);
             u64 rf = spin_lock_irqsave(&frame_lock);
-            g_r3_live_bitmap[0] |= 0x7ULL; /* genesis blocks 0, 1, 2 */
-            for (int bi = 0; bi < 4; bi++) g_r3_live_bitmap[bi] |= g_r3_staged_bitmap[bi];
+            if (pstate == AOSK_PEND_STAGED) {
+                /* Case-2 promotion: replace live bitmap with the staged manifest bitmap and clear staging. */
+                for (int bi = 0; bi < 4; bi++) {
+                    g_r3_live_bitmap[bi] = g_r3_staged_bitmap[bi];
+                    g_r3_staged_bitmap[bi] = 0ULL;
+                }
+                g_r3_live_bitmap[0] |= 0x7ULL; /* genesis metadata blocks 0, 1, 2 */
+            } else {
+                /* Case-1 mount or Case-3 rollback: discard any stale staged bitmap and retain live set. */
+                for (int bi = 0; bi < 4; bi++) g_r3_staged_bitmap[bi] = 0ULL;
+                g_r3_live_bitmap[0] |= 0x7ULL;
+            }
             g_r3_bitmap_ready = 1;
             spin_unlock_irqrestore(&frame_lock, rf);
         }
@@ -1130,7 +1148,9 @@ i64 kkeystore_syscall(unsigned caller_slot, u32 caller_dom, u64 caller_gen,
             ks_zero(g_ks_req_buf, 4096); ks_zero(g_ks_rsp_buf, 4064);
             ks_mutex_unlock(); return rc;
         }
-        /* M3: Enforce freshness window against current committed anchor. */
+        /* M3: Enforce upper-bound freshness window against current committed anchor.
+         * Per-sequence minimum-generation anti-rollback is enforced against the authenticated
+         * cur_root (active_log_merkle_root) during STAGE_ROOT/RECONCILE and files manifest verification. */
         if (g_r3_bitmap_ready == 1) {
             u64 cur_gen = ks_le64(g_aosk_cur_anchor + 8);
             if (fgen > cur_gen || bgen > cur_gen) {
@@ -1212,15 +1232,23 @@ i64 kkeystore_syscall(unsigned caller_slot, u32 caller_dom, u64 caller_gen,
             ks_zero(g_ks_req_buf, 56); ks_mutex_unlock(); return AOS_EAOSK_STALE;
         }
         /* M2: Populate g_r3_staged_bitmap with superblock mirror + live block LBAs. */
+        /* M2: Rebuild g_r3_staged_bitmap freshly from the candidate manifest's active CoW set
+         * (genesis blocks 0..2 + candidate mirror_lba + active reserved blocks) so superseded
+         * CoW blocks are released on COMMIT and Region 3 never exhausts its 256 LBAs! */
+        u32 mirror_lba = ks_le32(g_ks_req_buf + 48);
         u32 stage_lo = g_aosk_old_floor;
         u32 stage_hi = g_aosk_limit_wctr;
         g_aosk_seal_open = 0;
         g_aosk_next_wctr = 0;
         g_aosk_limit_wctr = 0;
         rf = spin_lock_irqsave(&frame_lock);
-        for (int bi = 0; bi < 4; bi++) g_r3_staged_bitmap[bi] = g_r3_live_bitmap[bi];
-        g_r3_staged_bitmap[0] |= 0x7ULL;
-        for (u32 lba = stage_lo; lba < stage_hi && lba < 256u; lba++) {
+        for (int bi = 0; bi < 4; bi++) g_r3_staged_bitmap[bi] = 0ULL;
+        g_r3_staged_bitmap[0] = 0x7ULL; /* genesis blocks 0, 1, 2 */
+        if (mirror_lba < 256u) {
+            g_r3_staged_bitmap[mirror_lba >> 6] |= (1ULL << (mirror_lba & 63u));
+        }
+        for (u32 c = stage_lo; c < stage_hi; c++) {
+            u32 lba = 3u + (c % 253u);
             g_r3_staged_bitmap[lba >> 6] |= (1ULL << (lba & 63u));
         }
         spin_unlock_irqrestore(&frame_lock, rf);
@@ -1264,9 +1292,12 @@ i64 kkeystore_syscall(unsigned caller_slot, u32 caller_dom, u64 caller_gen,
             ks_zero(g_ks_req_buf, 16); ks_mutex_unlock(); return AOS_ETPM_FAULT;
         }
         ks_cpy(g_aosk_cur_anchor, next, 112);
-        /* M2: Atomically promote g_r3_staged_bitmap into g_r3_live_bitmap under FrameLock. */
+        /* M2: Atomically replace g_r3_live_bitmap with g_r3_staged_bitmap and clear staging. */
         u64 rf = spin_lock_irqsave(&frame_lock);
-        for (int bi = 0; bi < 4; bi++) g_r3_live_bitmap[bi] = g_r3_staged_bitmap[bi];
+        for (int bi = 0; bi < 4; bi++) {
+            g_r3_live_bitmap[bi] = g_r3_staged_bitmap[bi];
+            g_r3_staged_bitmap[bi] = 0ULL;
+        }
         g_r3_write_frozen = 0;
         spin_unlock_irqrestore(&frame_lock, rf);
         g_aosk_tx_token = 0;

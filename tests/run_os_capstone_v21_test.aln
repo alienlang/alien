@@ -136,37 +136,41 @@
          (ct-tag (res/ok-val (cs/aes256-gcm-siv-seal k nonce aad pt)))
          (ct (sub ct-tag 0 4032))
          (tag (sub ct-tag 4032 4048))
-         (hdr (cat "AOSKBLK1" (bytes-byte 1) (bytes-byte 0) flags plen fg bg bs wc (s/repeat (bytes-byte 0) 8) tag)))
+         (hdr (cat "AOSKBLK1" (bytes-byte 1) (bytes-byte 0) flags plen fg bg bs wc "AAD1" (s/repeat (bytes-byte 0) 4) tag)))
     (cat hdr ct)))
 
 ;; Test os_capstone_pack --verify-fs-region --aosk-key across multiple AOSKBLK1 sectors + tamper reject.
 (def- check-pack-aosk-verify ((work str)) -> (list sym) (!fs !io !exec)
-  (let* ((key-raw (s/repeat (bytes-byte 65) 32))
-         (key-hex "4141414141414141414141414141414141414141414141414141414141414141")
-         (gk (res/ok-val (cs/gcm-siv256-key key-raw)))
-         (s0 (make-aosk-sector gk 1 0 0 "AOSKGEN1"))
-         (s1 (make-aosk-sector gk 2 1 3 "export.log:1"))
-         (img (read-file (cat work "/cap.img")))
-         (prefix (sub img 0 4202496))
-         (pad (s/repeat (bytes-byte 0) (fx- (fx- (len img) 4202496) 8192)))
-         (good-path (cat work "/cap_aosk_good.img"))
-         (bad-path (cat work "/cap_aosk_bad.img"))
-         (_ (write-file good-path (cat prefix s0 s1 pad)))
-         (s1-bad (cat (sub s1 0 80) (bytes-byte (fxxor (byte s1 80) 1)) (sub s1 81 4096)))
-         (_ (write-file bad-path (cat prefix s0 s1-bad pad)))
-         (r-ok (sh/exec-timeout 30 nil
-                 (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
-                       "--verify-fs-region" good-path "--aosk-key" key-hex)
-                 ""))
-         (r-bad (sh/exec-timeout 30 nil
-                  (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
-                        "--verify-fs-region" bad-path "--aosk-key" key-hex)
-                  "")))
-    (list
-      (report (and (fx= (at r-ok 0) 0) (has-sub (at r-ok 1) "(2 sectors)"))
-              "pack_verify_fs_region_aosk_2sectors" (why r-ok))
-      (report (not (fx= (at r-bad 0) 0))
-              "pack_verify_fs_region_aosk_tamper_reject" (why r-bad)))))
+  (let ((img-path (cat work "/cap.img")))
+    (if (not (sh/file-p img-path))
+      (list (report nil "pack_verify_fs_region_aosk_2sectors" "missing cap.img (pack failed)"))
+      (let* ((key-raw (s/repeat (bytes-byte 65) 32))
+             (key-hex "4141414141414141414141414141414141414141414141414141414141414141")
+             (gk (res/ok-val (cs/gcm-siv256-key key-raw)))
+             (s0 (make-aosk-sector gk 1 0 0 "AOSKGEN1"))
+             (s1 (make-aosk-sector gk 2 1 3 "export.log:1"))
+             (img (read-file img-path))
+             (r3-off (fx* 1026 4096))
+             (prefix (sub img 0 r3-off))
+             (pad (s/repeat (bytes-byte 0) (fx- (fx- (len img) r3-off) 8192)))
+             (good-path (cat work "/cap_aosk_good.img"))
+             (bad-path (cat work "/cap_aosk_bad.img"))
+             (_ (write-file good-path (cat prefix s0 s1 pad)))
+             (s1-bad (cat (sub s1 0 80) (bytes-byte (fxxor (byte s1 80) 1)) (sub s1 81 4096)))
+             (_ (write-file bad-path (cat prefix s0 s1-bad pad)))
+             (r-ok (sh/exec-timeout 30 nil
+                     (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                           "--verify-fs-region" good-path "--aosk-key" key-hex)
+                     ""))
+             (r-bad (sh/exec-timeout 30 nil
+                      (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                            "--verify-fs-region" bad-path "--aosk-key" key-hex)
+                      "")))
+        (list
+          (report (and (fx= (at r-ok 0) 0) (has-sub (at r-ok 1) "(2 sectors)"))
+                  "pack_verify_fs_region_aosk_2sectors" (why r-ok))
+          (report (not (fx= (at r-bad 0) 0))
+                  "pack_verify_fs_region_aosk_tamper_reject" (why r-bad)))))))
 
 ;; Run live KVM positive, spike, and NEG-10a tests.
 (def- check-kvm-v21 ((work str)) -> (list sym) (!fs !io !exec)

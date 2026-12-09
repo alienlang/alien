@@ -1421,19 +1421,24 @@
 
 ;; Verify one 4096-byte AOSKBLK1 sector using unmodified lib/crypto_safe.aln AES-256-GCM-SIV.
 (def- verify-aosk-sector ((k cs/GcmSiv256Key) (sec str)) -> (res/Result str str)
-  (if (or (fx< (len sec) 4096) (not (equal (sub sec 0 8) "AOSKBLK1")))
-    (res/Err "not an AOSKBLK1 sector")
-    (let* ((flags (sub sec 10 12))
-           (plen (sub sec 12 16))
-           (fgen (sub sec 16 24))
-           (bgen (sub sec 24 32))
-           (bseq (sub sec 32 36))
-           (wctr (sub sec 36 40))
-           (store-id (cat "AOSKREGION3" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 1)))
-           (nonce (cat (sub fgen 0 6) (sub bseq 0 3) (sub wctr 0 3)))
-           (aad (cat "AOSKBLK1" store-id fgen bgen bseq wctr plen flags "AAD1"))
-           (ct-tag (cat (sub sec 64 4096) (sub sec 48 64))))
-      (cs/aes256-gcm-siv-open k nonce aad ct-tag))))
+  (cond
+    ((or (fx< (len sec) 4096) (not (equal (sub sec 0 8) "AOSKBLK1")))
+     (res/Err "not an AOSKBLK1 sector"))
+    ((or (not (equal (sub sec 40 44) "AAD1"))
+         (not (equal (sub sec 44 48) (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))))
+     (res/Err "invalid AAD1 marker or reserved bytes at 0x28..0x2F"))
+    (t
+     (let* ((flags (sub sec 10 12))
+            (plen (sub sec 12 16))
+            (fgen (sub sec 16 24))
+            (bgen (sub sec 24 32))
+            (bseq (sub sec 32 36))
+            (wctr (sub sec 36 40))
+            (store-id (cat "AOSKREGION3" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 1)))
+            (nonce (cat (sub fgen 0 6) (sub bseq 0 3) (sub wctr 0 3)))
+            (aad (cat "AOSKBLK1" store-id fgen bgen bseq wctr plen flags "AAD1"))
+            (ct-tag (cat (sub sec 64 4096) (sub sec 48 64))))
+       (cs/aes256-gcm-siv-open k nonce aad ct-tag)))))
 
 ;; Iteratively decrypt and authenticate every AOSKBLK1 4096-byte sector in Region 3.
 (def- verify-aosk-region3-loop ((k cs/GcmSiv256Key) (r3 str) (off i64) (total i64) (verified i64)) -> (res/Result i64 str)
