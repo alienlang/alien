@@ -64,27 +64,32 @@
        "         (c3 (bytes-chacha20-poly1305-seal k2 n \"aad\" \"hello world\"))\n"
        "         (o3 (bytes-chacha20-poly1305-open k2 n \"aad\" c3))\n"
        "         (e (bytes-aes128-ecb-block k k))\n"
-       "         (h (cat (bytes-sha512 \"x\") (bytes-sha384 \"y\")))\n"
+       "         (h (cat (bytes-sha512 \"x\") (bytes-sha384 \"y\") (bytes-sha1 \"z\")))\n"
        "         (st (cat k2 k2 k2 k2 k2 k2 (sub k2 0 8)))\n"
        "         (kk (cat (bytes-keccak-f1600 st) (bytes-keccak-f1600-4x (cat st st st st))))\n"
        "         (v (i64-vec-ntt (i64-vec-make 256 1) 2 0 1))\n"
        "         (w (i64-vec-pqmul (i64-vec-make 256 0) (i64-vec-make 256 1) (i64-vec-make 256 2) 4))\n"
-       "         (ecc (i64-vec-ecc (i64-vec-make 4 0) \"\" 0 0)))\n"
-       "    (fx+ (len ecc) (len (cat c1 c2 c3 e h kk (if (null o1) \"\" o1) (if (null o2) \"\" o2) (if (null o3) \"\" o3))))))\n"))
+       "         (ecc (i64-vec-ecc (i64-vec-make 4 0) \"\" 0 0))\n"
+       "         (me (bytes-modexp-ct \"a\" \"b\" \"c\")))\n"
+       "    (fx+ (len ecc) (len (cat c1 c2 c3 e h kk me (if (null o1) \"\" o1) (if (null o2) \"\" o2) (if (null o3) \"\" o3))))))\n"))
 
 ;; Every hand-emitted crypto leaf symbol of the x86-64 fixture.
 (def- x64-leaves () -> (list str)
   (list "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw" "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw"
-        "rt_aead_chacha20_avx2" "rt_sha512_hw_probe" "rt_sha512_blocks_hw" "rt_pqc_hw_probe" "rt_keccak1x_hw"
-        "rt_keccak4x_hw" "rt_ntt_avx2" "rt_pqmul_avx2" "rt_sha256_blocks_shani" "rt_ecc_hw_probe"
+        "rt_aead_chacha20_avx2" "rt_aead_chacha20_avx512" "rt_aead_aes256_gcm_siv_hw"
+        "rt_sha512_hw_probe" "rt_sha512_blocks_hw" "rt_sha512_blocks_avx512"
+        "rt_pqc_hw_probe" "rt_keccak1x_hw"
+        "rt_keccak4x_hw" "rt_ntt_avx2" "rt_pqmul_avx2" "rt_sha256_blocks_shani" "rt_sha1_blocks_shani" "rt_ecc_hw_probe"
         "rt_fe25519_mul_hw" "rt_fe25519_sq_hw" "rt_fe25519_add_hw" "rt_fe25519_sub_hw"
-        "rt_p256_mont_mul_hw" "rt_p256_mont_sq_hw" "rt_p256_add_hw" "rt_p256_sub_hw"))
+        "rt_p256_mont_mul_hw" "rt_p256_mont_sq_hw" "rt_p256_add_hw" "rt_p256_sub_hw"
+        "rt_p256_dbl_hw" "rt_p256_madd_hw" "rt_fe25519_ed_dbl_hw" "rt_fe25519_ed_add_hw" "rt_ecc_lookup_hw"
+        "rt_modexp_hw_probe" "rt_mont_mul_hw" "rt_mont_sqr_hw" "rt_mont_gather_hw" "rt_mont_rmodn_hw"))
 
 ;; Every hand-emitted crypto leaf symbol of the AArch64 fixture.
 (def- a64-leaves () -> (list str)
   (list "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw" "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw"
         "rt_aead_chacha20_avx2" "rt_sha512_hw_probe" "rt_sha512_blocks_hw" "rt_pqc_hw_probe" "rt_keccak1x_hw"
-        "rt_sha256_blocks_shani" "rt_ntt_a64" "rt_pqmul_a64"))
+        "rt_sha256_blocks_shani" "rt_sha1_blocks_shani" "rt_ntt_a64" "rt_pqmul_a64"))
 
 ;; "--leaf" arguments for every name.
 (def- leaf-args ((names (list str))) -> (list str)
@@ -143,6 +148,8 @@
     (list "x64 ECC secret in GPR" "488b07 c3" "F" "secret left in ECC registers" "rt_fe25519_mul_hw")
     (list "x64 ECC secret in flags" "488507 c3" "F" "secret left in ECC registers" "rt_fe25519_mul_hw")
     (list "x64 ECC ADX with scrub" "31c0 66480f38f607 f3480f38f607 31c0 c3" "P" "" "rt_fe25519_mul_hw")
+    (list "x64 ECC madd secret branch on neg rdx" "4885d2 7400 31c0 31d2 c3" "F" "conditional branch on secret data" "rt_p256_madd_hw")
+    (list "x64 ECC lookup secret branch on k r8" "4d85c0 7400 31c0 4531c0 c3" "F" "conditional branch on secret data" "rt_ecc_lookup_hw")
     (list "x64 secret-indexed load [rsi + rax]" "488b07 488b1c06 c3" "F" "secret-indexed memory access")
     (list "x64 secret-indexed store" "488b07 48891c06 c3" "F" "secret-indexed memory access")
     (list "x64 idiv" "48f7f9 c3" "F" "idiv (variable-latency divide)")

@@ -8138,7 +8138,10 @@ pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: V
                                                                                                                             xav_a64_neg_r159b_cases(),
                                                                                                                             append(
                                                                                                                                 xav_a64_neg_r159b_cases_b(),
-                                                                                                                                append(xav_a64_neg_r159c_cases(), append(xav_a64_neg_r159c_cases_b(), xav_a64_neg_r181b_cases()))
+                                                                                                                                append(
+                                                                                                                                    xav_a64_neg_r159c_cases(),
+                                                                                                                                    append(xav_a64_neg_r159c_cases_b(), append(xav_a64_neg_r181b_cases(), xav_a64_neg_csp_cases()))
+                                                                                                                                )
                                                                                                                             )
                                                                                                                         )
                                                                                                                     )
@@ -8194,7 +8197,10 @@ pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: V
                                                 xav_a64_r141c_pos_cases(),
                                                 append(
                                                     xav_a64_r159_pos_cases(),
-                                                    append(xav_a64_r159b_pos_cases(), append(xav_a64_r159c_pos_cases(), xav_a64_r181b_pos_cases()))
+                                                    append(
+                                                        xav_a64_r159b_pos_cases(),
+                                                        append(xav_a64_r159c_pos_cases(), append(xav_a64_r181b_pos_cases(), xav_a64_csp_pos_cases()))
+                                                    )
                                                 )
                                             )
                                         )
@@ -8207,29 +8213,34 @@ pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: V
             )
         )
     ));
-    let (okp, np, errp) = xav_a64_run_pos_loop(poss, rt_a, rt_b, 0);
+    let (okp, np, errp) = xav_a64_run_pos_loop(poss, xav_a64_csp_legacy_tbls(rt_a), xav_a64_csp_legacy_tbls(rt_b), 0);
     if okp.is_none() {
         vec![None, 0, np, None, errp]
     } else {
-        let (okn, nn, errn) = xav_a64_run_neg_loop(negs, rt_a, rt_b, 0);
+        let (okn, nn, errn) = xav_a64_run_neg_loop(negs, xav_a64_csp_legacy_tbls(rt_a), xav_a64_csp_legacy_tbls(rt_b), 0);
         if okn.is_none() {
             vec![None, nn, np, None, errn]
         } else {
-            let (okct, nct, errct) = xav_a64_run_ct_simd_loop(xav_a64_ct_simd_cases(), rt_a, 0);
-            if okct.is_none() {
-                vec![None, nn, np, None, errct]
+            let rc = xav_a64_csp_run_real(comp, td, rt_a);
+            if stringp(rc) {
+                vec![None, nn, np, None, rc]
             } else {
-                let (okr, rf, ri, logs, errr) = xav_a64_run_real_dumps(comp, td, rt_a, rt_b, verbose);
-                if okr.is_none() {
-                    vec![None, nn, np, logs, errr]
+                let (okct, nct, errct) = xav_a64_run_ct_simd_loop(xav_a64_ct_simd_cases(), rt_a, 0);
+                if okct.is_none() {
+                    vec![None, nn, np, None, errct]
                 } else {
-                    vec![
-                        true,
-                        al_wrap((nn + nct)),
-                        np,
-                        logs,
-                        concat("a64_fns=", rf.to_string(), " a64_insts=", ri.to_string())
-                    ]
+                    let (okr, rf, ri, logs, errr) = xav_a64_run_real_dumps(comp, td, rt_a, rt_b, verbose);
+                    if okr.is_none() {
+                        vec![None, nn, np, logs, errr]
+                    } else {
+                        vec![
+                            true,
+                            al_wrap((al_wrap((nn + nct)) + rc)),
+                            np,
+                            logs,
+                            concat("a64_fns=", rf.to_string(), " a64_insts=", ri.to_string())
+                        ]
+                    }
                 }
             }
         }

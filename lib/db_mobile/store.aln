@@ -26,6 +26,7 @@
     classify-edition destroy-gate-class
     SimFs sim-fs-new sim-set-unreadable sim-set-fail-flush sim-set-fail-write sim-set-crash-after
     sim-set-data-quar sim-set-intent-quar sim-put-raw sim-del-raw
+    sim-read sim-stat sim-list sim-write sim-unlink-step sim-flush-data sim-classify sim-can-stabilize-unstable-p
     sim-get-pending sim-get-durable sim-flushes sim-probes sim-editions-for-name sim-crash sim-reboot
     SimOpenRes make-simopenres simopenres-fs simopenres-writable simopenres-degraded simopenres-ed-id
     sim-create-edition sim-open-name sim-destroy-name)
@@ -175,9 +176,13 @@
           (boot-id-loop s (fx+ i 1) n)
           nil))))
 
-  ;; True iff s is a valid boot identifier (1..128 bytes of [A-Za-z0-9._:-]).
+  ;; True iff s is a valid boot identifier (1..128 bytes of [A-Za-z0-9._:-], excluding "."/".." and reserved "unknown"
+  ;; in any ASCII case, which a case-insensitive filesystem would alias with the `.intent-failed-unknown` sentinel).
   (def boot-id-valid-p ((s str)) -> bool
-    (let ((n (len s))) (and (fx>= n 1) (fx<= n (STORE-MAX-BOOT-BYTES)) (boot-id-loop s 0 n))))
+    (let ((n (len s)))
+      (and (fx>= n 1) (fx<= n (STORE-MAX-BOOT-BYTES))
+           (not (equal s ".")) (not (equal s "..")) (not (equal (string-downcase s) "unknown"))
+           (boot-id-loop s 0 n))))
 
   ;; Compare 19-digit decimal string s[off..off+19) against DB-U60-MAX ("1152921504606846975").
   (def- dec19-le-u60-p ((s str) (off i64) (idx i64)) -> bool
@@ -897,7 +902,7 @@
                 (simfs-flushes fs) (simfs-probes fs) 0 0 0))
 
   ;; Read one file from pending as ReadVal.
-  (def- sim-read ((fs SimFs) (nm str) (ed str) (fnm str)) -> ReadVal
+  (def sim-read ((fs SimFs) (nm str) (ed str) (fnm str)) -> ReadVal
     (let ((k (sim-key nm ed fnm)))
       (cond
         ((has (simfs-unreadable fs) k) (ReadUnreadable))
@@ -905,7 +910,7 @@
         (t (ReadAbsent)))))
 
   ;; Stat one file's length from pending as StatVal.
-  (def- sim-stat ((fs SimFs) (nm str) (ed str) (fnm str)) -> StatVal
+  (def sim-stat ((fs SimFs) (nm str) (ed str) (fnm str)) -> StatVal
     (match (sim-read fs nm ed fnm)
       ((ReadAbsent) (StatAbsent))
       ((ReadUnreadable) (StatUnreadable))
@@ -921,14 +926,14 @@
              (collect-ed-files (cdr ks) pref plen acc))))))
 
   ;; List files inside `<nm>/<ed>/` (respecting directory-level unreadable injection at key `"."`).
-  (def- sim-list ((fs SimFs) (nm str) (ed str)) -> ListVal
+  (def sim-list ((fs SimFs) (nm str) (ed str)) -> ListVal
     (if (has (simfs-unreadable fs) (sim-key nm ed "."))
       (ListUnreadable)
       (let ((pref (ed-pref nm ed)))
         (ListOk (collect-ed-files (map-keys (simfs-pending fs)) pref (len pref) nil)))))
 
   ;; Write file bytes to pending (checking crash-after-op and fail-write-at; clears lost mark on fresh write).
-  (def- sim-write ((fs SimFs) (nm str) (ed str) (fnm str) (bytes str)) -> (res/Result SimFs (pair SimFs StoreErr))
+  (def sim-write ((fs SimFs) (nm str) (ed str) (fnm str) (bytes str)) -> (res/Result SimFs (pair SimFs StoreErr))
     (let ((ca (simfs-crash-after-op fs))
           (fw (simfs-fail-write-at fs)))
       (cond
@@ -955,7 +960,7 @@
                   (simfs-crash-after-op fs))))
 
   ;; Crash-steppable unlink: interrupts with StorePersistFailed when crash-after-op == 1, else decrements and unlinks.
-  (def- sim-unlink-step ((fs SimFs) (nm str) (ed str) (fnm str)) -> (res/Result SimFs (pair SimFs StoreErr))
+  (def sim-unlink-step ((fs SimFs) (nm str) (ed str) (fnm str)) -> (res/Result SimFs (pair SimFs StoreErr))
     (let ((ca (simfs-crash-after-op fs)))
       (if (fx= ca 1)
         (res/Err (cons (sim-set-crash-after fs 0) (StorePersistFailed)))
@@ -1040,7 +1045,7 @@
                                    ff1 (simfs-fail-write-at fs) ca1))))))))
 
   ;; Edition-scoped flush with data-quarantine on an actual flush fault (ff=1), but NOT on an abrupt crash (ca=1).
-  (def- sim-flush-data ((fs SimFs) (nm str) (ed str) (mode i64)) -> (res/Result SimFs (pair SimFs StoreErr))
+  (def sim-flush-data ((fs SimFs) (nm str) (ed str) (mode i64)) -> (res/Result SimFs (pair SimFs StoreErr))
     (if (and (not (fx= mode (sg/DUR-MODE-NONE))) (fx= (simfs-crash-after-op fs) 1))
       (res/Err (cons (sim-set-crash-after fs 0) (StorePersistFailed)))
       (match (sim-flush-ed fs nm ed mode)
@@ -1107,7 +1112,7 @@
       (t (any-intent-failed-active-p (cdr files) bk bid))))
 
   ;; Classify edition `<nm>/<ed>` inside fs.
-  (def- sim-classify ((fs SimFs) (nm str) (ed str)) -> EdState
+  (def sim-classify ((fs SimFs) (nm str) (ed str)) -> EdState
     (classify-edition ed nm (sim-read fs nm ed ".destroying") (sim-read fs nm ed ".created")
                       (sim-read fs nm ed ".stable") (sim-read fs nm ed "manifest.0")
                       (sim-read fs nm ed "manifest.1") (sim-stat fs nm ed "log-1.adml") (sim-list fs nm ed)))
@@ -1281,6 +1286,23 @@
                  ((EdStable rec) (sim-open-live fs nm ed rec t garb read-only-req require-writable))
                  ((EdUnstable rec) (sim-open-live fs nm ed rec nil garb read-only-req require-writable)))))))))
 
+  ;; Pure read-only section 5.2 step-4 gate check for an EdUnstable edition (no disk writes, no probe increment):
+  ;; returns nil if slot metadata mismatches rec, adapter class is weaker than rec, or edition is data-quarantined.
+  (def sim-can-stabilize-unstable-p ((fs SimFs) (nm str) (ed str) (rec CreationRec)) -> bool
+    (if (not (sim-slot-matches-rec-p fs nm ed rec))
+      nil
+      (let* ((mode (creationrec-mode rec))
+             (cls (creationrec-cls rec))
+             (is-none (fx= mode (sg/DUR-MODE-NONE)))
+             (weaker (and (not is-none) (fx> cls (simfs-adapter-cls fs))))
+             (wf-rv (sim-read fs nm ed ".write-failed"))
+             (quar (and (not is-none)
+                        (or (quar-has-p (simfs-data-quar fs) (ed-key nm ed))
+                            (write-failed-quarantined-p wf-rv ed nm
+                                                        (and (not (simfs-is-web fs)) (simfs-boot-known fs))
+                                                        (simfs-boot-id fs))))))
+        (and (not weaker) (not quar)))))
+
   ;; Complete opening a stable or unstable edition with creation record rec.
   (def- sim-open-live ((fs SimFs) (nm str) (ed str) (rec CreationRec) (is-stable bool) (garb (list str))
                        (read-only-req bool) (require-writable bool))
@@ -1451,8 +1473,19 @@
                        ((res/Err pr) (res/Err pr))
                        ((res/Ok f3) (plans-write-intents f3 nm (cdr ps)))))))))))))))
 
+  ;; Crash-steppable unlink of `.created` first (when present), followed by all other entries except `.destroying`
+  ;; (storage design section 5: `.created` is deleted first while `.destroying` stands).
+  (def- unlink-dest-files-step ((fs SimFs) (nm str) (ed str) (files (list str)))
+      -> (res/Result SimFs (pair SimFs StoreErr))
+    (if (list-mem-p files ".created")
+      (match (sim-unlink-step fs nm ed ".created")
+        ((res/Err pr) (res/Err pr))
+        ((res/Ok f1) (sim-unlink-except-step f1 nm ed (list-rm-loop files ".created" nil) ".destroying")))
+      (sim-unlink-except-step fs nm ed files ".destroying")))
+
   ;; Step 4: finish destruction of every planned edition (inherited destruction barrier -> crash-steppable unlink of
-  ;; files except `.destroying` -> flush edition dir BEFORE unlinking `.destroying` -> unlink `.destroying` -> flush).
+  ;; `.created` then remaining files except `.destroying` -> flush edition dir BEFORE unlinking `.destroying` ->
+  ;; unlink `.destroying` -> flush).
   (def- plans-finish-dest ((fs SimFs) (nm str) (ps (list DestPlan))) -> (res/Result SimFs (pair SimFs StoreErr))
     (if (null ps)
       (res/Ok fs)
@@ -1468,7 +1501,7 @@
            (match (sim-list f3 nm ed)
              ((ListUnreadable) (res/Err (cons f3 (StorePersistFailed))))
              ((ListOk fls)
-              (match (sim-unlink-except-step f3 nm ed fls ".destroying")
+              (match (unlink-dest-files-step f3 nm ed fls)
                 ((res/Err pr) (res/Err pr))
                 ((res/Ok f4)
                  (match (sim-flush-intent f4 nm ed gm)

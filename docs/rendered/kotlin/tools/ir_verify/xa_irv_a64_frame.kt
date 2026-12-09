@@ -52,7 +52,8 @@ private fun xavA64TcPlainLoadP(ins: List<Any?>, toff: Long): Boolean {
 // `xav-tier2-verify-mod` validates `M-IN` against the bound AIR-L signature and every caller's out-slot stores),
 // or 0 otherwise.
 fun xavT2FnInBytes(fent: Any?, lmod: Any?): Long {
-    if (lmod == null || !(pairp(fent) && xavListLen(fent) == 7L)) {
+    val rawLmod = xavA64CspRawLmod(lmod)
+    if (rawLmod == null || !(pairp(fent) && xavListLen(fent) == 7L)) {
         return 0L
     } else {
         val t2 = xavT2FindSection(nth(6L, fent))

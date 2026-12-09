@@ -3289,6 +3289,14 @@ function xaAirLRtBuiltinLo(hn) {
     return [4n, 4n, "rt_b_crc32c_u8_vec", null];
   } else if (al_equal(hn, "crc32c-str")) {
     return [4n, 4n, "rt_b_crc32c_str", null];
+  } else if (al_equal(hn, "crc32-ieee-u8-vec")) {
+    return [4n, 4n, "rt_b_crc32_ieee_u8_vec", null];
+  } else if (al_equal(hn, "crc32-ieee-str")) {
+    return [4n, 4n, "rt_b_crc32_ieee_str", null];
+  } else if (al_equal(hn, "adler32-update")) {
+    return [4n, 4n, "rt_b_adler32_update", null];
+  } else if (al_equal(hn, "adler32-combine")) {
+    return [3n, 3n, "rt_b_adler32_combine", null];
   } else if (al_equal(hn, "fd-fdatasync")) {
     return [1n, 1n, "rt_b_fd_fdatasync", "fs-rw"];
   } else if (al_equal(hn, "fd-ftruncate")) {
@@ -3465,6 +3473,8 @@ function xaAirLRtBuiltinHi(hn) {
     return [0n, 0n, "rt_b_sys_wall_seconds", "io"];
   } else if (al_equal(hn, "sys-random-bytes")) {
     return [1n, 1n, "rt_b_sys_random_bytes", "fs-ro"];
+  } else if (al_equal(hn, "secret-slot-random")) {
+    return [1n, 1n, "rt_b_secret_slot_random", "fs-ro"];
   } else if (al_equal(hn, "sys-fd-read-ptr")) {
     return [3n, 3n, "rt_b_sys_fd_read_ptr", "io+ffi"];
   } else if (al_equal(hn, "sys-fd-read-exact-ptr")) {

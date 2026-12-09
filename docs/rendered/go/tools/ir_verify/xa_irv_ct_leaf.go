@@ -934,6 +934,14 @@ func xclStep(st any, ins any, av any) any {
 				av,
 				e0,
 			)
+		} else if (op == 17) {
+			return xclFinish(
+				st,
+				ins,
+				xclNorm(gv),
+				av,
+				func() any { if (xclRv(st, alAt(ins, 9)) == 2) { return alCons("secret variable shift count", e0) }; return e0 }(),
+			)
 		} else {
 			return xclFinish(
 				st,
@@ -1439,6 +1447,15 @@ func xclX64EccLeaves() any {
 		"rt_p256_mont_sq_hw",
 		"rt_p256_add_hw",
 		"rt_p256_sub_hw",
+		"rt_p256_dbl_hw",
+		"rt_p256_madd_hw",
+		"rt_fe25519_ed_dbl_hw",
+		"rt_fe25519_ed_add_hw",
+		"rt_ecc_lookup_hw",
+		"rt_mont_mul_hw",
+		"rt_mont_sqr_hw",
+		"rt_mont_gather_hw",
+		"rt_mont_rmodn_hw",
 	}
 }
 
@@ -1459,6 +1476,7 @@ func xclPolicy(arch string, name string) any {
 				[]any{"rt_sha512_blocks_hw", 2, 0},
 				[]any{"rt_keccak1x_hw", 2, 0},
 				[]any{"rt_sha256_blocks_shani", 2, 0},
+				[]any{"rt_sha1_blocks_shani", 2, 0},
 				[]any{"rt_ntt_a64", 2, 0},
 				[]any{"rt_pqmul_a64", 2, 0},
 			}
@@ -1471,16 +1489,21 @@ func xclPolicy(arch string, name string) any {
 				[]any{"rt_aead_aes128_gcm_hw", 1, 1},
 				[]any{"rt_aead_aes256_gcm_hw", 1, 1},
 				[]any{"rt_aead_chacha20_avx2", 1, 1},
+				[]any{"rt_aead_chacha20_avx512", 1, 1},
+				[]any{"rt_aead_aes256_gcm_siv_hw", 1, 1},
 				[]any{"rt_sha512_blocks_hw", 2, 0},
+				[]any{"rt_sha512_blocks_avx512", 2, 0},
 				[]any{"rt_keccak1x_hw", 2, 0},
 				[]any{"rt_keccak4x_hw", 2, 0},
 				[]any{"rt_ntt_avx2", 2, 4},
 				[]any{"rt_pqmul_avx2", 2, 2},
 				[]any{"rt_sha256_blocks_shani", 2, 0},
+				[]any{"rt_sha1_blocks_shani", 2, 0},
 			}
 		}
 	}()
-	if (alEqual(arch, "x86-64") && alEqual(name, "rt_ecc_hw_probe")) {
+	if (alEqual(arch, "x86-64") &&
+		(alEqual(name, "rt_ecc_hw_probe") || alEqual(name, "rt_modexp_hw_probe"))) {
 		return []any{0, 0}
 	} else if (alEqual(arch, "x86-64") && alTruthy(member(name, xclX64EccLeaves()))) {
 		return []any{3, 0}
@@ -1519,6 +1542,7 @@ func xclKnownLeaves(arch string) any {
 			"rt_sha512_blocks_hw",
 			"rt_keccak1x_hw",
 			"rt_sha256_blocks_shani",
+			"rt_sha1_blocks_shani",
 			"rt_ntt_a64",
 			"rt_pqmul_a64",
 		}
@@ -1532,13 +1556,18 @@ func xclKnownLeaves(arch string) any {
 				"rt_aead_aes128_gcm_hw",
 				"rt_aead_aes256_gcm_hw",
 				"rt_aead_chacha20_avx2",
+				"rt_aead_chacha20_avx512",
+				"rt_aead_aes256_gcm_siv_hw",
 				"rt_sha512_blocks_hw",
+				"rt_sha512_blocks_avx512",
 				"rt_keccak1x_hw",
 				"rt_keccak4x_hw",
 				"rt_ntt_avx2",
 				"rt_pqmul_avx2",
 				"rt_sha256_blocks_shani",
+				"rt_sha1_blocks_shani",
 				"rt_ecc_hw_probe",
+				"rt_modexp_hw_probe",
 			},
 			xclX64EccLeaves(),
 		)
@@ -1634,10 +1663,21 @@ func xclAudit(code string, p int64, size int64, addr int64, arch string, sym str
 	pk := alAt(pol, 0)
 	av := xclAv(arch, pk)
 	ctxk := func() any { if alEqual(arch, "aarch64") { return 0 }; return 7 }()
-	st0 := xclInitSt(
-		alAt(av, 0),
-		func() any { if (pk == 1) { return []any{alCons(ctxk, 3)} }; return nil }(),
-	)
+	initRegs := func() any {
+		if (pk == 1) {
+			return []any{alCons(ctxk, 3)}
+		} else if (alEqual(arch, "x86-64") &&
+			(alEqual(sym, "rt_p256_madd_hw") ||
+				alEqual(sym, "rt_fe25519_ed_add_hw") ||
+				alEqual(sym, "rt_mont_gather_hw"))) {
+			return []any{alCons(2, 2)}
+		} else if (alEqual(arch, "x86-64") && alEqual(sym, "rt_ecc_lookup_hw")) {
+			return []any{alCons(8, 2)}
+		} else {
+			return nil
+		}
+	}()
+	st0 := xclInitSt(alAt(av, 0), initRegs)
 	extra := func() any { if (alLen(pol) > 2) { return alAt(pol, 2) }; return nil }()
 	strictCc := alEq(extra, alSym("strict-cc"))
 	ccSig := func() any { if alTruthy(strictCc) { return xclUnhex("ee1d40f9 c60140f9 c70540f9 080106ca 290107ca 080109aa", 0, nil) }; return nil }()
@@ -2097,9 +2137,9 @@ func xclX86Grp2(code string, p0 int64, q int64, end int64, pf int64, rex int64, 
 		if (alWrap((p0 + n)) > end) {
 			return xclBad(0, "truncated")
 		} else {
-			return xclEop(
+			ins := xclEop(
 				n,
-				0,
+				func() any { if (b >= 210) { return 17 }; return 0 }(),
 				mr,
 				[]any{ek},
 				func() any { if alTruthy(byte_2) { return 1 }; return xclOw(pf, rex) }(),
@@ -2109,6 +2149,11 @@ func xclX86Grp2(code string, p0 int64, q int64, end int64, pf int64, rex int64, 
 				func() any { if (b >= 210) { return []any{1, 80} }; return []any{80} }(),
 				"shift",
 			)
+			if (b >= 210) {
+				return vecSet(ins, 9, 1)
+			} else {
+				return ins
+			}
 		}
 	}
 }
@@ -2590,7 +2635,7 @@ func xclX86Adx(code string, p0 int64, q int64, end int64, pf int64, rex int64) a
 	}
 }
 
-// Three-byte map 0F 38 (ADX, pshufb, aesenc*, aesimc, ptest, sha256rnds2/msg1/msg2).
+// Three-byte map 0F 38 (ADX, pshufb, aesenc*, aesimc, ptest, sha1nexte/msg1/msg2, sha256rnds2/msg1/msg2).
 func xclX860f38(code string, p0 int64, q int64, end int64, pf int64, rex int64) any {
 	if (q >= end) {
 		return xclBad(0, "truncated")
@@ -2604,6 +2649,8 @@ func xclX860f38(code string, p0 int64, q int64, end int64, pf int64, rex int64) 
 			return xclXop(code, p0, q, end, rex, 1, 16, 0, "aesimc", nil, nil, nil)
 		} else if ((pf == 1) && (b == 23)) {
 			return xclXop(code, p0, q, end, rex, 3, 16, 0, "ptest", nil, nil, nil)
+		} else if ((pf == 0) && ((b == 200) || (b == 201) || (b == 202))) {
+			return xclXop(code, p0, q, end, rex, 0, 16, 0, "sha1", nil, nil, nil)
 		} else if ((pf == 0) && (b == 203)) {
 			return xclXop(code, p0, q, end, rex, 0, 16, 0, "sha256rnds2", nil, nil, []any{16})
 		} else if ((pf == 0) && ((b == 204) || (b == 205))) {
@@ -2614,7 +2661,7 @@ func xclX860f38(code string, p0 int64, q int64, end int64, pf int64, rex int64) 
 	}
 }
 
-// Three-byte map 0F 3A (palignr, pclmulqdq, aeskeygenassist, pblendw).
+// Three-byte map 0F 3A (palignr, pclmulqdq, aeskeygenassist, pblendw, sha1rnds4).
 func xclX860f3a(code string, p0 int64, q int64, end int64, pf int64, rex int64) any {
 	if (q >= end) {
 		return xclBad(0, "truncated")
@@ -2624,6 +2671,8 @@ func xclX860f3a(code string, p0 int64, q int64, end int64, pf int64, rex int64) 
 			return xclXop(code, p0, q, end, rex, 0, 16, 1, "sse3a", nil, nil, nil)
 		} else if ((pf == 1) && (b == 223)) {
 			return xclXop(code, p0, q, end, rex, 1, 16, 1, "aeskeygenassist", nil, nil, nil)
+		} else if ((pf == 0) && (b == 204)) {
+			return xclXop(code, p0, q, end, rex, 0, 16, 1, "sha1rnds4", nil, nil, nil)
 		} else {
 			return xclBad(alWrap((alWrap((q - p0)) + 1)), alCat("unknown opcode 0x0f 0x3a 0x", xclHex(b)))
 		}

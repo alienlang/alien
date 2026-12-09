@@ -7,7 +7,9 @@
           web-decode-audio-wav-json
           web-decode-audio-wav-pcm
           web-hover-info-json
-          web-select-text-json)
+          web-select-text-json
+          web-reader-mode-html
+          web-reader-mode-json)
 
   (import result :as res)
   (import ttf :as ttf)
@@ -20,6 +22,8 @@
   (import browser.sec_url :as u)
   (import browser.glyph_atlas :as ga)
   (import browser.pdf_view :as pv)
+  (import browser.legacy_html :as lh)
+  (import browser.reader :as rdr)
   (import browser.web_style :as ws)
   (import browser.web_media :as wm)
   (import browser.web_engine :as we)
@@ -422,4 +426,105 @@
                (res (select-scan bs cs 0 (len bs) (len cs) rx0 ry0 rx1 ry1 (make-selacc nil nil 0 0 0 0)))
                (txt (join-str-list (reverse (selacc-texts res)) nil t (strbuf-new 256)))
                (rcs (join-str-list (reverse (selacc-rects res)) t t (strbuf-new 256))))
-          (cat "{\"text\":\"" (wm/web-json-escape txt) "\",\"rects\":[" rcs "]}"))))))
+          (cat "{\"text\":\"" (wm/web-json-escape txt) "\",\"rects\":[" rcs "]}")))))
+
+  ;; --- 1-Click Reader Mode Bridge (reusing `lib/browser/legacy_html.aln` + `lib/browser/reader.aln`) ---
+
+  ;; HTML-escape raw text into sb so Reader Mode HTML can never inject markup.
+  (def- html-esc-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 38) (html-esc-go s (fx+ i 1) n (strbuf-push-str! sb "&amp;")))
+          ((fx= b 60) (html-esc-go s (fx+ i 1) n (strbuf-push-str! sb "&lt;")))
+          ((fx= b 62) (html-esc-go s (fx+ i 1) n (strbuf-push-str! sb "&gt;")))
+          ((fx= b 34) (html-esc-go s (fx+ i 1) n (strbuf-push-str! sb "&quot;")))
+          (t (html-esc-go s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+  ;; HTML-escape string s.
+  (def- html-esc ((s str)) -> str (html-esc-go s 0 (len s) (strbuf-new (fx+ (len s) 16))))
+
+  ;; Parse one quoted AML string starting after opening '"' at pos: returns (unescaped-str . next-pos).
+  (def- parse-aml-str-go ((s str) (i i64) (n i64) (sb !strbuf)) -> (pair str i64)
+    (if (fx>= i n)
+      (cons (strbuf-to-str sb) n)
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 34) (cons (strbuf-to-str sb) (fx+ i 1)))
+          ((and (fx= b 92) (fx< (fx+ i 1) n))
+           (parse-aml-str-go s (fx+ i 2) n (strbuf-push-byte! sb (byte s (fx+ i 1)))))
+          (t (parse-aml-str-go s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+  ;; Convert extracted Reader Mode AML body blocks (`(h1 "...")`, `(p "...")`, `(box :style codebox (p "..."))`)
+  ;; into clean HTML-escaped `<article>` fragments without duplicating readability extraction.
+  (def- aml-blocks-to-html ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((q (bytes-find-byte s i 34)))
+        (if (fx< q 0)
+          (strbuf-to-str sb)
+          (let* ((pr (parse-aml-str-go s (fx+ q 1) n (strbuf-new 64)))
+                 (txt (html-esc (car pr)))
+                 (nxt (cdr pr))
+                 (tag (cond
+                        ((and (fx>= q 4) (equal (sub s (fx- q 4) q) "(h1 ")) "h1")
+                        ((and (fx>= q 4) (equal (sub s (fx- q 4) q) "(h2 ")) "h2")
+                        ((and (fx>= q 4) (equal (sub s (fx- q 4) q) "(h3 ")) "h3")
+                        ((and (fx>= q 23) (equal (sub s (fx- q 23) q) "(box :style codebox (p ")) "pre")
+                        (t "p")))
+                 ((s1 !strbuf) (strbuf-push-str! sb (cat "<" tag ">" txt "</" tag ">"))))
+            (aml-blocks-to-html s nxt n s1))))))
+
+  ;; Extract ReaderSummary from WebPage raw HTML by reusing `legacy-lower-to-aml-doc` + `reader-extract-aml`.
+  (def- extract-reader-summary ((pg we/WebPage) (dark? bool) (limits lim/BrowserLimits)) -> rdr/ReaderSummary
+    (let* ((lims (lim/browser-clamp-limits limits))
+           (ldoc0 (lh/legacy-parse-html-forgiving (we/webpage-raw-html pg) lims))
+           (ldoc (lh/make-legacydoc (lh/legacydoc-title ldoc0) (lh/legacydoc-root ldoc0) nil nil nil nil
+                                    (lh/legacydoc-raw-doc ldoc0))))
+      (match (lh/legacy-lower-to-aml-doc ldoc (we/webpage-vw pg) dark? lims)
+        ((res/Ok adoc) (rdr/reader-extract-aml adoc dark? lims))
+        ((res/Err _)
+         (rdr/make-readersummary (we/webpage-title pg) 0 0 0 0
+                                 "(aml 1 (head (title \"Reader\")) (view (page :style reader (p \"No readable content.\"))))")))))
+
+  ;; Build a clean, distraction-free HTML document from a `ReaderSummary`.
+  (def- summary-to-reader-html ((rs rdr/ReaderSummary) (dark? bool)) -> str
+    (let* ((aml (rdr/readersummary-aml-src rs))
+           (vpos (string-find aml "(page :style reader " 0))
+           (body (if (fx< vpos 0)
+                   "<p>No readable article content found.</p>"
+                   (aml-blocks-to-html aml (fx+ vpos 20) (len aml) (strbuf-new 512))))
+           (bg (if dark? "#0e1116" "#fafafa"))
+           (fg (if dark? "#e6edf3" "#1f2328"))
+           (muted (if dark? "#8b949e" "#57606a"))
+           (cbg (if dark? "#161b22" "#eef1f5"))
+           (wc (rdr/readersummary-word-count rs))
+           (sec (rdr/readersummary-est-read-sec rs))
+           (mins (ws/imax 1 (fx/ (fx+ sec 59) 60)))
+           (ttl (html-esc (rdr/readersummary-title rs))))
+      (cat "<!DOCTYPE html><html><head><title>" ttl " - Reader</title><style>"
+           "body{background:" bg ";color:" fg ";font-size:18px;line-height:1.65;max-width:700px;margin:0 auto;padding:28px 20px;}"
+           ".meta{color:" muted ";font-size:13px;margin-bottom:20px;}pre{background:" cbg ";padding:12px;border-radius:6px;}"
+           "</style></head><body><article><h1>" ttl "</h1><p class=\"meta\">"
+           (str wc) " words | " (str mins) " min read</p>" body "</article></body></html>")))
+
+  ;; Extract distraction-free Reader Mode HTML for `pg` by reusing `lib/browser/reader.aln`.
+  (def web-reader-mode-html ((pg we/WebPage) (dark? bool) (limits lim/BrowserLimits)) -> str
+    (summary-to-reader-html (extract-reader-summary pg dark? limits) dark?))
+
+  ;; Extract distraction-free Reader Mode JSON (`title`, `word_count`, `est_read_sec`, `est_read_min`,
+  ;; `heading_count`, `para_count`, `aml`, `html`) for `pg` by reusing `lib/browser/reader.aln`.
+  (def web-reader-mode-json ((pg we/WebPage) (dark? bool) (limits lim/BrowserLimits)) -> str
+    (let* ((rs (extract-reader-summary pg dark? limits))
+           (html (summary-to-reader-html rs dark?))
+           (sec (rdr/readersummary-est-read-sec rs))
+           (mins (if (fx> sec 0) (ws/imax 1 (fx/ (fx+ sec 59) 60)) 0)))
+      (cat "{\"ok\":true,\"title\":\"" (wm/web-json-escape (rdr/readersummary-title rs))
+           "\",\"word_count\":" (str (rdr/readersummary-word-count rs))
+           ",\"est_read_sec\":" (str sec)
+           ",\"est_read_min\":" (str mins)
+           ",\"heading_count\":" (str (rdr/readersummary-heading-count rs))
+           ",\"para_count\":" (str (rdr/readersummary-para-count rs))
+           ",\"aml\":\"" (wm/web-json-escape (rdr/readersummary-aml-src rs))
+           "\",\"html\":\"" (wm/web-json-escape html) "\"}"))))

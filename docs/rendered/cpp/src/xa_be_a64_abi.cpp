@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 149 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 213 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -241,6 +241,12 @@ template <typename A, typename B> inline auto al_mod(const A& a, const B& b) {
     return (m != 0 && ((m < 0) != (y < 0))) ? (m + y) : m;
   } else { (void)a; (void)b; return AlVal{}; }
 }
+template <typename A, typename B> inline auto al_shl(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) << (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL));
+  } else { (void)a; (void)b; return AlVal{}; }
+}
 template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
@@ -434,6 +440,12 @@ template <typename C, typename I, typename V> inline C al_vec_set(C c, const I& 
   } else { (void)idx; (void)v; }
   return c;
 }
+template <typename X, typename C> inline bool al_member(const X& x, const C& xs) {
+  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {
+    for (const auto& e : xs) { if (al_equal(x, e)) return true; }
+    return false;
+  } else { (void)x; (void)xs; return false; }
+}
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
@@ -506,6 +518,10 @@ inline std::string al_string_downcase(std::string s) {
   for (char& c : s) { if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32); }
   return s;
 }
+inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string& pat) {
+  if (pos < 0 || static_cast<std::size_t>(pos) + pat.size() > s.size()) return false;
+  return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;
+}
 
 [[nodiscard]] AlVal xa_be_a64_rt_fixed_arity_1_g2(auto rt_name);
 [[nodiscard]] AlVal xa_be_a64_insts_have_call_p(auto insts, auto i, auto n);
@@ -514,6 +530,18 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_be_a64_load_const_reg(auto op, auto reg, auto box_int_p, auto data_map, auto st);
 [[nodiscard]] AlVal xa_be_a64_mir_inst_op(auto ins, auto opstr, auto c0, auto vmap, auto vrep_m, auto target, auto all_caller_clobs);
 [[nodiscard]] AlVal xa_be_a64_build_mir_with_scan_nhr(auto air_fn, auto target, auto fn_lbl_map, auto nhr_m);
+[[nodiscard]] AlVal xa_be_a64_build_mir_with_scan_nhr_csp(auto air_fn, auto target, auto fn_lbl_map, auto nhr_m, auto csp_on);
+[[nodiscard]] AlVal xa_be_a64_lower_call_core(auto ins, auto ctx, auto st, auto opstr, auto args, auto dsts, auto valtbl);
+[[nodiscard]] AlVal xa_be_a64_csp_count_eq_insts(auto insts, auto i, auto n, auto ins, auto k);
+[[nodiscard]] AlVal xa_be_a64_cold_csp_ok_p(auto air_fn);
+[[nodiscard]] AlVal xa_be_a64_mir_cold_call(auto op, auto mi);
+[[nodiscard]] AlVal xa_be_a64_csp_site_saves(auto sites, auto ins);
+[[nodiscard]] AlVal xa_be_a64_csp_call_sites(auto air_fn, auto ra_res);
+[[nodiscard]] AlVal xa_be_a64_csp_ev_xb_drop_acc(auto r, auto xb, auto acc);
+[[nodiscard]] AlVal xa_be_a64_csp_ev_scrub_end(auto v, auto k, auto n);
+[[nodiscard]] AlVal xa_be_a64_csp_ev_ld_span(auto ins);
+[[nodiscard]] AlVal xa_be_a64_csp_ev_nil_src_p(auto v, auto j, auto lo, auto r);
+[[nodiscard]] AlVal xa_be_a64_csp_ev_text(auto v);
 
 /// Return the 38 caller-saved AArch64 registers (x0..x15, d0..d7, d16..d29) clobbered across calls.
 [[nodiscard]] XaBeA64StrList xa_be_a64_c_clobbers() {
@@ -775,7 +803,8 @@ inline std::string al_string_downcase(std::string s) {
             al_equal(rt_name, "rt_b_map_has_sym_raw") ||
             al_equal(rt_name, "rt_b_bytes_find_byte") ||
             al_equal(rt_name, "rt_b_recv_stash_take") ||
-            al_equal(rt_name, "rt_b_shm_ring_attach"));
+            al_equal(rt_name, "rt_b_shm_ring_attach") ||
+            al_equal(rt_name, "rt_sha1_blocks_shani"));
         }
         case int64_t{22}:
         {
@@ -1220,7 +1249,8 @@ inline std::string al_string_downcase(std::string s) {
           return int64_t{2};
         } else if (al_equal(rt_name, "rt_b_bytes_find_byte") ||
           al_equal(rt_name, "rt_b_bytes_patch_u32") ||
-          al_equal(rt_name, "rt_ffi_f64_dot_ptr_u")) {
+          al_equal(rt_name, "rt_ffi_f64_dot_ptr_u") ||
+          al_equal(rt_name, "rt_sha1_blocks_shani")) {
           return int64_t{3};
         } else if (al_equal(rt_name, "rt_map_get_str_range")) {
           return int64_t{4};
@@ -1377,11 +1407,11 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Frame descriptor (27-element vector, indices 0..26):
+/// Frame descriptor (28-element vector, indices 0..27):
 /// (vec 'a64-frame counted-p frameless-p n-gc-ra max-stage-slots n-tot
 ///      stage-start saved-roots saved-raw-offs saved-rawsave-offs saved-fpsave-offs
 ///      raw-off-map tmp0-off tmp1-off tmp2-off tmp3-off total-below vrep-m has-simd live-m
-///      prof-fid prof-off alloca-base alloca-map pos-after-prof xloc-map tier2-out-bytes)
+///      prof-fid prof-off alloca-base alloca-map pos-after-prof xloc-map tier2-out-bytes csp-call-sites)
 /// Frame accessor: whether the prologue writes a GC-scanned slot count at `[x29 - 8]`.
 [[nodiscard]] AlVal xa_be_a64_fr_counted_p(auto fr) {
   return al_at_c<1>(fr);
@@ -1514,6 +1544,16 @@ inline std::string al_string_downcase(std::string s) {
     return al_at_c<26>(fr);
   } else {
     return int64_t{0};
+  }
+}
+
+/// Frame accessor: the cold-safepoint call sites `((ins . saves) ...)` of xa-be-a64-csp-call-sites (nil for hand-built
+/// frames, which hold no cold-safepoint call).
+[[nodiscard]] AlVal xa_be_a64_fr_csp_call_sites(auto fr) {
+  if (al_len(fr) > int64_t{27}) {
+    return al_at_c<27>(fr);
+  } else {
+    return nullptr;
   }
 }
 
@@ -2349,6 +2389,7 @@ inline std::string al_string_downcase(std::string s) {
     pos_after_prof,
     nullptr,
     t2_out,
+    xa_be_a64_csp_call_sites(air_fn, ra_res),
   };
   return al_put(fr, int64_t{25}, xa_be_a64_build_xlocs(vregs, int64_t{0}, nv, loc_map, fr, nullptr));
 }
@@ -4544,7 +4585,8 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Compact 7-arg fused MIR + frame/callee-mask instruction loop
-/// (`menv = (vec blocks bmap bpvids vmap vrep-m abn target clobs valtbl fn-lbl-map nhr-m fn-lay)`).
+/// (`menv = (vec blocks bmap bpvids vmap vrep-m abn target clobs valtbl fn-lbl-map nhr-m fn-lay csp-ok)`); bit 1024 of
+/// the seed `fmask` marks a cold block whose safepoint calls become cold safepoints (xa-be-a64-mir-cold-call).
 // local
 [[nodiscard]] AlVal xa_be_a64_mir_insts_rev_scan(auto insts, auto i, auto n, auto menv, auto acc, auto fmask, auto cs_sc) {
   if (i >= n) {
@@ -4554,7 +4596,7 @@ inline std::string al_string_downcase(std::string s) {
     const auto op = xa_be_a64_op_str(xa_air_inst_op(ins));
     const auto c0 = al_if((al_len(op) > int64_t{0}), [&]() { return al_at_c<0>(op); }, [&]() { return int64_t{0}; });
     const auto vmap = al_at_c<3>(menv);
-    const auto mi = xa_be_a64_nhr_demote_call(
+    const auto mi0 = xa_be_a64_nhr_demote_call(
       xa_be_a64_mir_inst_op(
         ins,
         op,
@@ -4569,6 +4611,7 @@ inline std::string al_string_downcase(std::string s) {
       c0,
       al_at_c<10>(menv)
     );
+    const auto mi = al_if(((fmask & int64_t{1024}) == int64_t{0}), [&]() { return mi0; }, [&]() { return xa_be_a64_mir_cold_call(op, mi0); });
     const auto cs0 = al_head(cs_sc);
     const auto sc0 = al_tail(cs_sc);
     const auto cs1 = [&]() -> AlVal {
@@ -4652,7 +4695,7 @@ inline std::string al_string_downcase(std::string s) {
       ni,
       menv,
       nullptr,
-      int64_t{0},
+      ((al_truthy(cold_p) && (al_len(menv) > int64_t{12}) && al_truthy(al_at_c<12>(menv))) ? int64_t{1024} : int64_t{0}),
       al_cons(cs_acc, sc)
     );
     const auto minsts_rev = al_nth(int64_t{0}, mi_res);
@@ -4867,6 +4910,12 @@ inline std::string al_string_downcase(std::string s) {
 
 /// `xa-be-a64-build-mir-with-scan` with an NHR callee map `nhr-m`: direct calls to its members are not GC safepoints.
 [[nodiscard]] AlVal xa_be_a64_build_mir_with_scan_nhr(auto air_fn, auto target, auto fn_lbl_map, auto nhr_m) {
+  return xa_be_a64_build_mir_with_scan_nhr_csp(air_fn, target, fn_lbl_map, nhr_m, true);
+}
+
+/// `xa-be-a64-build-mir-with-scan-nhr` whose cold-block calls become cold safepoints only when the compile mode admits
+/// them (`csp-on`, xa-be-a64-csp-mode-ok-p) and the function passes xa-be-a64-cold-csp-ok-p.
+[[nodiscard]] AlVal xa_be_a64_build_mir_with_scan_nhr_csp(auto air_fn, auto target, auto fn_lbl_map, auto nhr_m, auto csp_on) {
   const auto blocks = xa_air_fn_blocks(air_fn);
   const auto nblks = xa_air_v_nblks(blocks);
   const auto valtbl = xa_air_fn_valtbl(air_fn);
@@ -4907,6 +4956,7 @@ inline std::string al_string_downcase(std::string s) {
     fn_lbl_map,
     nhr_m,
     xa_air_int_fn_layout(air_fn, target),
+    al_and(csp_on, [&]() -> AlVal { return xa_be_a64_cold_csp_ok_p(air_fn); }),
   };
   const auto bres = xa_be_a64_mir_blocks_loop_scan(
     int64_t{0},
@@ -4997,9 +5047,33 @@ inline std::string al_string_downcase(std::string s) {
   );
 }
 
-/// Lower one AIR `c` instruction (`call`, `call.u`, `call.rt`, `call.ext*`, `call.clo`); direct calls stage arguments and
-/// receive results only through the B-owned xa-be-a64-call-stage-args / xa-be-a64-call-recv protocol helpers.
+/// Lower one AIR `c` instruction (`call`, `call.u`, `call.rt`, `call.ext*`, `call.clo`). A cold-safepoint call (MIR flag
+/// 256, bound to its RA save plan by xa-be-a64-csp-call-sites) is wrapped inline on the main stream: saves before the
+/// argument staging, then the ordinary call and result capture, then reloads and the GC save-slot nil scrub.
 [[nodiscard]] AlVal xa_be_a64_lower_inst_op_c(auto ins, auto ctx, auto st, auto opstr, auto args, auto dsts, auto valtbl) {
+  const auto saves = xa_be_a64_csp_site_saves(xa_be_a64_fr_csp_call_sites(al_at_c<4>(ctx)), ins);
+  if (al_is_null(saves)) {
+    return xa_be_a64_lower_call_core(ins, ctx, st, opstr, args, dsts, valtbl);
+  } else {
+    const auto fr = al_at_c<4>(ctx);
+    const auto st1 = al_list(
+      xa_be_a64_emit_csp_saves_cold_onto(saves, fr, al_nth(int64_t{0}, st)),
+      al_nth(int64_t{1}, st),
+      al_nth(int64_t{2}, st)
+    );
+    const auto st2 = xa_be_a64_lower_call_core(ins, ctx, st1, opstr, args, dsts, valtbl);
+    const auto h1 = xa_be_a64_emit_csp_reloads_cold_onto(saves, fr, al_nth(int64_t{0}, st2));
+    return al_list(
+      xa_be_a64_emit_csp_scrub_gc_cold_onto(saves, fr, nullptr, h1),
+      al_nth(int64_t{1}, st2),
+      al_nth(int64_t{2}, st2)
+    );
+  }
+}
+
+/// Ordinary lowering of one AIR `c` instruction; direct calls stage arguments and receive results only through the
+/// B-owned xa-be-a64-call-stage-args / xa-be-a64-call-recv protocol helpers.
+[[nodiscard]] AlVal xa_be_a64_lower_call_core(auto ins, auto ctx, auto st, auto opstr, auto args, auto dsts, auto valtbl) {
   const auto fn_lbl_map = al_at_c<0>(ctx);
   const auto data_map = al_at_c<1>(ctx);
   const auto loc_map = al_at_c<2>(ctx);
@@ -5061,9 +5135,289 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Root symbol of AArch64 MIR dumps: `xa-air-a64-mir-dump` until W13-A switches to `xa-air-a64-mir-dump-v2`.
-[[nodiscard]] AlVal xa_be_a64_mir_dump_root() {
-  return "xa-air-a64-mir-dump";
+/// True for an AIR opcode string A1 may turn into a cold safepoint call.
+[[nodiscard]] AlVal xa_be_a64_csp_call_op_p(auto op) {
+  return (al_equal(op, "call") || al_equal(op, "call.u") || al_equal(op, "call.rt"));
+}
+
+/// True when instructions [i, n) open no catch or arena region (`h.catch.enter`, `h.arena.enter`, `h.arena.exit`).
+[[nodiscard]] AlVal xa_be_a64_csp_insts_ok_p(auto insts, auto i, auto n) {
+  if (i >= n) {
+    return true;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto op = xa_be_a64_op_str(xa_air_inst_op(xa_air_v_inst_at(insts, i)));
+    return (al_equal(op, "h.catch.enter") ||
+      al_equal(op, "h.arena.enter") ||
+      al_equal(op, "h.arena.exit"));
+  }())) {
+    return nullptr;
+  } else {
+    return xa_be_a64_csp_insts_ok_p(insts, al_fx_add(i, int64_t{1}), n);
+  }
+}
+
+/// True when blocks [i, n) hold no `handler` block and no catch or arena region.
+[[nodiscard]] AlVal xa_be_a64_csp_blks_ok_p(auto blocks, auto i, auto n) {
+  if (i >= n) {
+    return true;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto ba = xa_air_blk_attrs(xa_air_v_blk_at(blocks, i));
+    return al_and(al_is_pair(ba), [&]() -> AlVal { return xa_air_v_has_attr_p(ba, "handler"); });
+  }())) {
+    return nullptr;
+  } else if (!(al_truthy([&]() -> AlVal {
+    const auto insts = xa_air_blk_insts(xa_air_v_blk_at(blocks, i));
+    return xa_be_a64_csp_insts_ok_p(insts, int64_t{0}, xa_air_v_ninsts(insts));
+  }()))) {
+    return nullptr;
+  } else {
+    return xa_be_a64_csp_blks_ok_p(blocks, al_fx_add(i, int64_t{1}), n);
+  }
+}
+
+/// Count the instructions of blocks [i, n) that are `eq` to `ins` (shared instruction objects bind ambiguously).
+[[nodiscard]] AlVal xa_be_a64_csp_count_eq(auto blocks, auto i, auto n, auto ins, auto k) {
+  if (i >= n) {
+    return k;
+  } else {
+    const auto insts = xa_air_blk_insts(xa_air_v_blk_at(blocks, i));
+    return xa_be_a64_csp_count_eq(
+      blocks,
+      al_fx_add(i, int64_t{1}),
+      n,
+      ins,
+      xa_be_a64_csp_count_eq_insts(insts, int64_t{0}, xa_air_v_ninsts(insts), ins, k)
+    );
+  }
+}
+
+/// Count the instructions of insts[i, n) that are `eq` to `ins`, added to `k`.
+[[nodiscard]] AlVal xa_be_a64_csp_count_eq_insts(auto insts, auto i, auto n, auto ins, auto k) {
+  if (i >= n) {
+    return k;
+  } else if (al_eq(xa_air_v_inst_at(insts, i), ins)) {
+    return xa_be_a64_csp_count_eq_insts(
+      insts,
+      al_fx_add(i, int64_t{1}),
+      n,
+      ins,
+      al_fx_add(k, int64_t{1})
+    );
+  } else {
+    return xa_be_a64_csp_count_eq_insts(insts, al_fx_add(i, int64_t{1}), n, ins, k);
+  }
+}
+
+/// True when no candidate call in insts[i, n) (a cold block's instructions) is an instruction object shared with another
+/// position of `blocks`; the emitter binds a call to its save plan by object identity, so sharing turns conversion off.
+[[nodiscard]] AlVal xa_be_a64_csp_cold_unshared_p(auto insts, auto i, auto n, auto blocks, auto nb) {
+  if (i >= n) {
+    return true;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto ins = xa_air_v_inst_at(insts, i);
+    return al_and(
+      xa_be_a64_csp_call_op_p(xa_be_a64_op_str(xa_air_inst_op(ins))),
+      [&]() -> AlVal {
+        return (xa_be_a64_csp_count_eq(blocks, int64_t{0}, nb, ins, int64_t{0}) > int64_t{1});
+      }
+    );
+  }())) {
+    return nullptr;
+  } else {
+    return xa_be_a64_csp_cold_unshared_p(insts, al_fx_add(i, int64_t{1}), n, blocks, nb);
+  }
+}
+
+/// True when every cold block of [i, n) satisfies xa-be-a64-csp-cold-unshared-p.
+[[nodiscard]] AlVal xa_be_a64_csp_blks_unshared_p(auto blocks, auto i, auto n) {
+  if (i >= n) {
+    return true;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto blk = xa_air_v_blk_at(blocks, i);
+    return al_and(
+      al_is_pair(xa_air_blk_attrs(blk)),
+      [&]() -> AlVal {
+        return al_and(
+          xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "cold"),
+          [&]() -> AlVal {
+            return (!(al_truthy(xa_be_a64_csp_cold_unshared_p(
+              xa_air_blk_insts(blk),
+              int64_t{0},
+              xa_air_v_ninsts(xa_air_blk_insts(blk)),
+              blocks,
+              n
+            ))));
+          }
+        );
+      }
+    );
+  }())) {
+    return nullptr;
+  } else {
+    return xa_be_a64_csp_blks_unshared_p(blocks, al_fx_add(i, int64_t{1}), n);
+  }
+}
+
+/// Function-level gate of A1 cold-safepoint calls: no handler, catch or arena region, no ISR or preemptive-ACR attribute,
+/// and no cold candidate call sharing its instruction object with another position.
+[[nodiscard]] AlVal xa_be_a64_cold_csp_ok_p(auto air_fn) {
+  const auto attrs = xa_air_fn_attrs(air_fn);
+  const auto blocks = xa_air_fn_blocks(air_fn);
+  const auto nb = xa_air_v_nblks(blocks);
+  return al_and(
+    (!(al_truthy(xa_air_v_has_attr_p(attrs, "isr")))),
+    [&]() -> AlVal {
+      return al_and(
+        (!(al_truthy(xa_air_v_has_attr_p(attrs, "acr-preempt")))),
+        [&]() -> AlVal {
+          return al_and(
+            xa_be_a64_csp_blks_ok_p(blocks, int64_t{0}, nb),
+            [&]() -> AlVal {
+              return xa_be_a64_csp_blks_unshared_p(blocks, int64_t{0}, nb);
+            }
+          );
+        }
+      );
+    }
+  );
+}
+
+/// Compile-mode gate of A1 cold-safepoint calls: off for the O(N) fast allocator and sandboxed compiles (`fast-ra-p`,
+/// the sandbox flag) and for every ACR compile (preemptive by its cflags, cooperative by the ACR builtin closure labels
+/// xa-acr-rt-bclo-fn-lbls adds to its function label map), whose cold calls stay ordinary calls.
+[[nodiscard]] AlVal xa_be_a64_csp_mode_ok_p(auto cmod, auto fast_ra_p, auto fn_lbl_map) {
+  return (!(al_truthy(fast_ra_p) ||
+    al_truthy(xa_cmod_sandbox_p(cmod)) ||
+    al_truthy(xa_cmod_acr_preempt_p(cmod)) ||
+    ((!al_is_null(fn_lbl_map)) &&
+      (!al_is_int(fn_lbl_map)) &&
+      (!(al_is_null(al_get(fn_lbl_map, "__acr_b_self")))))));
+}
+
+/// Turn the MIR of a `call`, `call.u` or `call.rt` in a cold block into a cold safepoint (flag 256, no clobbers) when its
+/// safepoint bit `1` survived NHR demotion and its call bit `2` is set; every other instruction is returned unchanged.
+[[nodiscard]] AlVal xa_be_a64_mir_cold_call(auto op, auto mi) {
+  const auto fl = xa_air_ra_minst_flags(mi);
+  if (((fl & int64_t{259}) == int64_t{3}) && al_truthy(xa_be_a64_csp_call_op_p(op))) {
+    return xa_air_ra_mk_minst(
+      al_at_c<0>(mi),
+      al_at_c<1>(mi),
+      al_at_c<2>(mi),
+      nullptr,
+      (fl | int64_t{256})
+    );
+  } else {
+    return mi;
+  }
+}
+
+/// Save entries bound to the AIR call object `ins` in the frame's cold-safepoint call sites, or nil.
+[[nodiscard]] AlVal xa_be_a64_csp_site_saves(auto sites, auto ins) {
+  if (al_is_null(sites)) {
+    return nullptr;
+  } else if (al_eq(al_head(al_head(sites)), ins)) {
+    return al_tail(al_head(sites));
+  } else {
+    return xa_be_a64_csp_site_saves(al_tail(sites), ins);
+  }
+}
+
+/// Walk insts[i, n) of one block starting at linear position `bstart`: `(sites . bound)` with each call whose position
+/// `bstart + 2*(i+1)` holds a plan entry in `pm` consed onto `sites`, and every bound position (call or `l.alloc`)
+/// counted in `bound`.
+[[nodiscard]] AlVal xa_be_a64_csp_sites_insts(auto insts, auto i, auto n, auto bstart, auto pm, auto sites, auto bound) {
+  if (i >= n) {
+    return al_cons(sites, bound);
+  } else {
+    const auto ipos = al_fx_add(bstart, al_fx_mul(int64_t{2}, al_fx_add(i, int64_t{1})));
+    const auto saves = al_get(pm, ipos);
+    if (al_is_null(saves)) {
+      return xa_be_a64_csp_sites_insts(insts, al_fx_add(i, int64_t{1}), n, bstart, pm, sites, bound);
+    } else {
+      const auto ins = xa_air_v_inst_at(insts, i);
+      const auto op = xa_be_a64_op_str(xa_air_inst_op(ins));
+      if (al_truthy(xa_be_a64_csp_call_op_p(op))) {
+        return xa_be_a64_csp_sites_insts(
+          insts,
+          al_fx_add(i, int64_t{1}),
+          n,
+          bstart,
+          pm,
+          al_cons(al_cons(ins, saves), sites),
+          al_fx_add(bound, int64_t{1})
+        );
+      } else if (al_equal(op, "l.alloc")) {
+        return xa_be_a64_csp_sites_insts(
+          insts,
+          al_fx_add(i, int64_t{1}),
+          n,
+          bstart,
+          pm,
+          sites,
+          al_fx_add(bound, int64_t{1})
+        );
+      } else {
+        return xa_be_a64_csp_sites_insts(insts, al_fx_add(i, int64_t{1}), n, bstart, pm, sites, bound);
+      }
+    }
+  }
+}
+
+/// Walk blocks [i, n) with xa-be-a64-csp-sites-insts using the RA block spans `spans`.
+[[nodiscard]] AlVal xa_be_a64_csp_sites_blks(auto blocks, auto i, auto n, auto spans, auto pm, auto acc) {
+  if (i >= n) {
+    return acc;
+  } else {
+    const auto bs = al_get(spans, i);
+    const auto insts = xa_air_blk_insts(xa_air_v_blk_at(blocks, i));
+    return xa_be_a64_csp_sites_blks(
+      blocks,
+      al_fx_add(i, int64_t{1}),
+      n,
+      spans,
+      pm,
+      [&]() -> AlVal {
+        if (al_is_null(bs)) {
+          return acc;
+        } else {
+          return xa_be_a64_csp_sites_insts(
+            insts,
+            int64_t{0},
+            xa_air_v_ninsts(insts),
+            al_head(bs),
+            pm,
+            al_head(acc),
+            al_tail(acc)
+          );
+        }
+      }()
+    );
+  }
+}
+
+/// Bind every cold-safepoint call of `air-fn` to its RA save entries: `((ins . saves) ...)`, nil without a save plan.
+/// Fails the compile when a plan position names no `l.alloc` and no A1 call, so a plan can never be silently dropped.
+[[nodiscard]] AlVal xa_be_a64_csp_call_sites(auto air_fn, auto ra_res) {
+  const auto plan = xa_air_ra_res_save_plan(ra_res);
+  if (al_is_null(plan)) {
+    return nullptr;
+  } else {
+    const auto pm = xa_be_a64_save_plan_map(plan, AlMap{});
+    const auto blocks = xa_air_fn_blocks(air_fn);
+    const auto r = xa_be_a64_csp_sites_blks(
+      blocks,
+      int64_t{0},
+      xa_air_v_nblks(blocks),
+      xa_air_ra_ivinfo_blk_spans(xa_air_ra_res_ivinfo(ra_res)),
+      pm,
+      al_cons(nullptr, int64_t{0})
+    );
+    if (al_tail(r) == al_len(pm)) {
+      return al_head(r);
+    } else {
+      throw std::runtime_error(al_str(al_cat("A64 cold safepoint: save plan position bound to no l.alloc or call in ", xa_air_fn_name(air_fn))));
+    }
+  }
 }
 
 /// Collect all rodata pool labels referenced by `adr-lbl`/`adrp`/`add-lo12` in AArch64 MIR `insts`.
@@ -5140,28 +5494,1083 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Text appended to one AArch64 dump entry for AIR function `afn`, MIR `ir-list` and `xcmdata`: includes `(rodata ...)`
-/// when `ir-list` loads rodata pool constants for Tier-2 out-slot calls.
-[[nodiscard]] AlVal xa_be_a64_mir_dump_ev_data(auto afn, auto ir_list, auto xcmdata) {
-  const auto t2 = xa_be_a64_tier2_dump_ev(afn, ir_list);
-  if (al_equal(t2, "")) {
-    return "";
-  } else {
-    const auto ro = al_if((xa_be_a64_tier2_out_bytes(afn) > int64_t{0}), [&]() { return xa_be_a64_t2_fmt_rodata(ir_list, xcmdata); }, [&]() { return ""; });
-    return al_cat(" (ev 1 ", al_cat(t2, al_cat(ro, ")")));
-  }
+/// Root symbol of AArch64 MIR dumps: the versioned `xa-air-a64-mir-dump-v2` whose entries carry mandatory evidence.
+[[nodiscard]] AlVal xa_be_a64_mir_dump_root() {
+  return "xa-air-a64-mir-dump-v2";
 }
 
-/// Text appended to one AArch64 dump entry for AIR function `afn` and its MIR `ir-list`: the evidence element
-/// ` (ev 1 (air-fn ...) (tier2-v1 ...))` of xa-be-a64-mir-dump-ev-data, carried under today's `-v1` root too (W13-A adds
-/// `csp-v1` with the `-v2` root).
+/// Text appended to one AArch64 dump entry for AIR function `afn`, MIR `ir-list` and `xcmdata`: combines the `csp-v1`
+/// section with xa-be-a64-tier2-dump-ev and optional `(rodata ...)` for Tier-2 out-slot pool constants.
+[[nodiscard]] AlVal xa_be_a64_mir_dump_ev_data(auto afn, auto ir_list, auto xcmdata) {
+  const auto t2 = al_if(al_is_null(afn), [&]() { return ""; }, [&]() { return xa_be_a64_tier2_dump_ev(afn, ir_list); });
+  const auto csp = xa_be_a64_csp_ev_text(xa_air_list_to_vec(ir_list));
+  const auto ro = al_if(((!(al_equal(t2, ""))) && (xa_be_a64_tier2_out_bytes(afn) > int64_t{0})), [&]() { return xa_be_a64_t2_fmt_rodata(ir_list, xcmdata); }, [&]() { return ""; });
+  return al_cat(" (ev 1 ", al_cat(csp, al_if(al_equal(t2, ""), [&]() { return ")"; }, [&]() { return al_cat(" ", al_cat(t2, al_cat(ro, ")"))); })));
+}
+
+/// Text appended to one AArch64 dump entry for AIR function `afn` and its final MIR `ir-list` without rodata pool data.
 [[nodiscard]] AlVal xa_be_a64_mir_dump_ev(auto afn, auto ir_list) {
   return xa_be_a64_mir_dump_ev_data(afn, ir_list, nullptr);
 }
 
-/// Header of a Typed Alien-S AArch64 MIR dump in `mode`: today's `-v1` root with no AIR-H and no AIR-L (W13-A prints
-/// the `-v2` root with the verified AIR-L module `air-l`).
+/// Header of a Typed Alien-S AArch64 MIR dump in `mode`: the versioned `-v2` root with no AIR-H and no AIR-L text (the
+/// verified module `air-l` is a privileged Layer-0 module, which alien-ir-verify refuses to check as user AIR-L), so its
+/// entries carry the AIR-free csp-v1 evidence (empty binding, no site).
 [[nodiscard]] AlVal xa_be_a64_mir_dump_head(auto mode, [[maybe_unused]] auto air_h, [[maybe_unused]] auto air_l) {
-  return al_cat("(", al_cat(xa_be_a64_mir_dump_root(), al_cat(" \"", al_cat(mode, "\" nil nil\n"))));
+  return al_cat("(xa-air-a64-mir-dump-v2 \"", al_cat(mode, "\" nil nil\n"));
+}
+
+/// True for a machine instruction that ends a straight-line run: a label, branch, call, return or trap.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_cut_p(auto ins) {
+  const auto xar_case_k = al_head(ins);
+  if (al_equal(xar_case_k, al_sym("lbl")) || al_equal(xar_case_k, al_sym("b")) || al_equal(xar_case_k, al_sym("b-far")) || al_equal(xar_case_k, al_sym("bcond")) || al_equal(xar_case_k, al_sym("bcond-far")) || al_equal(xar_case_k, al_sym("cbz")) || al_equal(xar_case_k, al_sym("cbz-far")) || al_equal(xar_case_k, al_sym("cbnz")) || al_equal(xar_case_k, al_sym("cbnz-far")) || al_equal(xar_case_k, al_sym("tbz")) || al_equal(xar_case_k, al_sym("tbz-far")) || al_equal(xar_case_k, al_sym("tbnz")) || al_equal(xar_case_k, al_sym("tbnz-far")) || al_equal(xar_case_k, al_sym("ret")) || al_equal(xar_case_k, al_sym("br")) || al_equal(xar_case_k, al_sym("bl")) || al_equal(xar_case_k, al_sym("blr")) || al_equal(xar_case_k, al_sym("brk"))) {
+    return true;
+  } else {
+    return nullptr;
+  }
+}
+
+/// Noreturn routine set of the evidence (`bl` of one followed by `brk #0` is a `(rt trap)`): every `rt_err_*` and the
+/// bounds, divide, stack, fuel, capability, out-of-memory and fatal traps. alien-ir-verify keeps the same set.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_noreturn_p(auto lbl) {
+  return al_and(
+    al_is_str(lbl),
+    [&]() -> AlVal {
+      return al_or(
+        ((al_len(lbl) >= int64_t{7}) && al_string_eq_at(lbl, int64_t{0}, "rt_err_")),
+        [&]() -> AlVal {
+          return (al_equal(lbl, "rt_prim_oob") ||
+            al_equal(lbl, "rt_prim_oob_val") ||
+            al_equal(lbl, "rt_div_zero") ||
+            al_equal(lbl, "rt_sb_stack_err") ||
+            al_equal(lbl, "rt_sandbox_fuel_err") ||
+            al_equal(lbl, "rt_sb_cap_err") ||
+            al_equal(lbl, "rt_gc_oom") ||
+            al_equal(lbl, "rt_fatal_str"));
+        }
+      );
+    }
+  );
+}
+
+/// Constant held by GPR `r` at index `k` from a `movz`/`movk` chain in v[i, k) of a prologue region (xzr is 0), or -1
+/// when unknown; an `add`/`sub` into `r` forgets it.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_const(auto v, auto i, auto k, auto r, auto acc) {
+  if (r == int64_t{31}) {
+    return int64_t{0};
+  } else if (i >= k) {
+    return acc;
+  } else {
+    const auto ins = al_at(v, i);
+    return xa_be_a64_csp_ev_const(
+      v,
+      al_fx_add(i, int64_t{1}),
+      k,
+      r,
+      [&]() -> AlVal {
+        if (al_eq(al_head(ins), al_sym("movz")) && al_equal(al_nth(int64_t{1}, ins), r)) {
+          return al_shl(al_nth(int64_t{2}, ins), al_fx_mul(int64_t{16}, al_nth(int64_t{3}, ins)));
+        } else if (al_eq(al_head(ins), al_sym("movk")) &&
+          al_equal(al_nth(int64_t{1}, ins), r) &&
+          (acc >= int64_t{0})) {
+          return (al_fx_sub(acc, (acc & al_shl(int64_t{65535}, al_fx_mul(int64_t{16}, al_nth(int64_t{3}, ins))))) | al_shl(al_nth(int64_t{2}, ins), al_fx_mul(int64_t{16}, al_nth(int64_t{3}, ins))));
+        } else if ((al_eq(al_head(ins), al_sym("add-i")) ||
+            al_eq(al_head(ins), al_sym("sub-i")) ||
+            al_eq(al_head(ins), al_sym("sub-i12"))) &&
+          al_equal(al_nth(int64_t{1}, ins), r)) {
+          return int64_t{-1};
+        } else {
+          return acc;
+        }
+      }()
+    );
+  }
+}
+
+/// Index of the first `(stp-pre 29 30 31 -2)` frame push in v[i, n), or -1.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_push(auto v, auto i, auto n) {
+  if (i >= n) {
+    return int64_t{-1};
+  } else if (al_equal(al_at(v, i), sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}))) {
+    return i;
+  } else {
+    return xa_be_a64_csp_ev_push(v, al_fx_add(i, int64_t{1}), n);
+  }
+}
+
+/// `(base lo . hi)` byte span of a store (stur/str x/d/w/h/b/s/q, stp-off, stp-d-off, stp-q-off), else nil.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_st_span(auto ins) {
+  const auto xar_case_k = al_head(ins);
+  if (al_equal(xar_case_k, al_sym("stur-x")) || al_equal(xar_case_k, al_sym("str-x")) || al_equal(xar_case_k, al_sym("stur-d")) || al_equal(xar_case_k, al_sym("str-d"))) {
+    return al_cons(al_nth(int64_t{2}, ins), al_cons(al_nth(int64_t{3}, ins), al_fx_add(al_nth(int64_t{3}, ins), int64_t{8})));
+  } else if (al_equal(xar_case_k, al_sym("stur-w")) || al_equal(xar_case_k, al_sym("str-w")) || al_equal(xar_case_k, al_sym("stur-s")) || al_equal(xar_case_k, al_sym("str-s"))) {
+    return al_cons(al_nth(int64_t{2}, ins), al_cons(al_nth(int64_t{3}, ins), al_fx_add(al_nth(int64_t{3}, ins), int64_t{4})));
+  } else if (al_equal(xar_case_k, al_sym("stur-h")) || al_equal(xar_case_k, al_sym("str-h"))) {
+    return al_cons(al_nth(int64_t{2}, ins), al_cons(al_nth(int64_t{3}, ins), al_fx_add(al_nth(int64_t{3}, ins), int64_t{2})));
+  } else if (al_equal(xar_case_k, al_sym("stur-b")) || al_equal(xar_case_k, al_sym("str-b"))) {
+    return al_cons(al_nth(int64_t{2}, ins), al_cons(al_nth(int64_t{3}, ins), al_fx_add(al_nth(int64_t{3}, ins), int64_t{1})));
+  } else if (al_equal(xar_case_k, al_sym("stur-q")) || al_equal(xar_case_k, al_sym("str-q"))) {
+    return al_cons(al_nth(int64_t{2}, ins), al_cons(al_nth(int64_t{3}, ins), al_fx_add(al_nth(int64_t{3}, ins), int64_t{16})));
+  } else if (al_equal(xar_case_k, al_sym("stp-off")) || al_equal(xar_case_k, al_sym("stp-d-off"))) {
+    return al_cons(al_nth(int64_t{3}, ins), al_cons(al_fx_mul(int64_t{8}, al_nth(int64_t{4}, ins)), al_fx_add(al_fx_mul(int64_t{8}, al_nth(int64_t{4}, ins)), int64_t{16})));
+  } else if (al_equal(xar_case_k, al_sym("stp-q-off"))) {
+    return al_cons(al_nth(int64_t{3}, ins), al_cons(al_fx_mul(int64_t{16}, al_nth(int64_t{4}, ins)), al_fx_add(al_fx_mul(int64_t{16}, al_nth(int64_t{4}, ins)), int64_t{32})));
+  } else {
+    return nullptr;
+  }
+}
+
+/// Association pair of key `k` in alist `xs`, or nil.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_assq(auto k, auto xs) {
+  if (al_is_null(xs)) {
+    return nullptr;
+  } else if (al_equal(al_head(al_head(xs)), k)) {
+    return al_head(xs);
+  } else {
+    return xa_be_a64_csp_ev_assq(k, al_tail(xs));
+  }
+}
+
+/// `(lo . hi)` x29-relative span of store `ins` under the x29-derived address registers `xb`, or nil.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_fspan(auto ins, auto xb) {
+  const auto sp = xa_be_a64_csp_ev_st_span(ins);
+  const auto base = al_if(al_is_pair(sp), [&]() { return al_head(sp); }, [&]() { return int64_t{-1}; });
+  const auto hit = xa_be_a64_csp_ev_assq(base, xb);
+  const auto adj = [&]() -> AlVal {
+    if (al_equal(base, int64_t{29})) {
+      return int64_t{0};
+    } else if (al_is_pair(hit)) {
+      return al_tail(hit);
+    } else {
+      return nullptr;
+    }
+  }();
+  if (al_is_null(adj)) {
+    return nullptr;
+  } else {
+    return al_cons(al_fx_add(adj, al_head(al_tail(sp))), al_fx_add(adj, al_tail(al_tail(sp))));
+  }
+}
+
+/// `xb` without the entries of register `r` (order kept).
+[[nodiscard]] AlVal xa_be_a64_csp_ev_xb_drop(auto r, auto xb) {
+  return xa_be_a64_csp_ev_xb_drop_acc(r, xb, nullptr);
+}
+
+/// Tail loop of xa-be-a64-csp-ev-xb-drop accumulating the kept entries in reverse on `acc`.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_xb_drop_acc(auto r, auto xb, auto acc) {
+  if (al_is_null(xb)) {
+    return al_reverse(acc);
+  } else if (al_equal(al_head(al_head(xb)), r)) {
+    return xa_be_a64_csp_ev_xb_drop_acc(r, al_tail(xb), acc);
+  } else {
+    return xa_be_a64_csp_ev_xb_drop_acc(r, al_tail(xb), al_cons(al_head(xb), acc));
+  }
+}
+
+/// `xb` after a prologue-region instruction: `add-i`/`sub-i`/`add-i12`/`sub-i12 x16|x17, base, #imm` from x29 or a
+/// recorded x16/x17 frame address record a frame address (`i12` forms shifted by 12); any other write of x16/x17
+/// forgets one. alien-ir-verify tracks the same addresses.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_xb_step(auto ins, auto xb) {
+  const auto op = al_head(ins);
+  const auto d = al_nth(int64_t{1}, ins);
+  const auto sc = ((al_eq(op, al_sym("add-i12")) || al_eq(op, al_sym("sub-i12"))) ? int64_t{4096} : int64_t{1});
+  const auto b = [&]() -> AlVal {
+    if (!(al_is_int(al_nth(int64_t{2}, ins)))) {
+      return nullptr;
+    } else if (al_nth(int64_t{2}, ins) == int64_t{29}) {
+      return int64_t{0};
+    } else {
+      const auto h = xa_be_a64_csp_ev_assq(al_nth(int64_t{2}, ins), xb);
+      if (al_is_pair(h)) {
+        return al_tail(h);
+      } else {
+        return nullptr;
+      }
+    }
+  }();
+  if (!(al_equal(d, int64_t{16}) || al_equal(d, int64_t{17}))) {
+    return xb;
+  } else if ((!al_is_null(b)) && (al_eq(op, al_sym("add-i")) || al_eq(op, al_sym("add-i12")))) {
+    return al_cons(al_cons(d, al_fx_add(b, al_fx_mul(sc, al_nth(int64_t{3}, ins)))), xa_be_a64_csp_ev_xb_drop(d, xb));
+  } else if ((!al_is_null(b)) && (al_eq(op, al_sym("sub-i")) || al_eq(op, al_sym("sub-i12")))) {
+    return al_cons(al_cons(d, al_fx_sub(b, al_fx_mul(sc, al_nth(int64_t{3}, ins)))), xa_be_a64_csp_ev_xb_drop(d, xb));
+  } else if (al_is_pair(xa_be_a64_csp_ev_st_span(ins))) {
+    return xb;
+  } else {
+    return xa_be_a64_csp_ev_xb_drop(d, xb);
+  }
+}
+
+/// True when vector register `r` holds a nil vector at `j`: its last `v-dup-gpr` in v(p, j] reads a GPR holding 7.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_vnil_p(auto v, auto p, auto j, auto r) {
+  if (j <= p) {
+    return nullptr;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto ins = al_at(v, j);
+    return (al_eq(al_head(ins), al_sym("v-dup-gpr")) && al_equal(al_nth(int64_t{2}, ins), r));
+  }())) {
+    return (xa_be_a64_csp_ev_const(
+      v,
+      al_fx_add(p, int64_t{1}),
+      j,
+      al_nth(int64_t{3}, al_at(v, j)),
+      int64_t{-1}
+    ) == int64_t{7});
+  } else {
+    return xa_be_a64_csp_ev_vnil_p(v, p, al_fx_sub(j, int64_t{1}), r);
+  }
+}
+
+/// True when GPR `r` may source the prologue word at x29 offset `woff` (nil when unknown) at index `i` (push at `p`):
+/// `xzr`, a callee-saved GPR `x19..x25`, or `x16`/`x17` holding nil (7), or any known constant for the header word.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_pro_src_ok(auto v, auto p, auto i, auto r, auto woff) {
+  if (!al_is_int(r)) {
+    return nullptr;
+  } else if ((r == int64_t{31}) || ((r >= int64_t{19}) && (r <= int64_t{25}))) {
+    return true;
+  } else if ((r == int64_t{16}) || (r == int64_t{17})) {
+    const auto c = xa_be_a64_csp_ev_const(v, al_fx_add(p, int64_t{1}), i, r, int64_t{-1});
+    if (al_equal(woff, int64_t{-8})) {
+      return (c >= int64_t{0});
+    } else {
+      return (c == int64_t{7});
+    }
+  } else {
+    return nullptr;
+  }
+}
+
+/// True for a callee-saved FP register `d8..d15`.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_fpsave_p(auto r) {
+  return (al_is_int(r) && (r >= int64_t{8}) && (r <= int64_t{15}));
+}
+
+/// True for a non-store instruction of the frame-setup sequence: frame pointer and stack adjustments, `x16`/`x17`
+/// constants and frame addresses, and the nil vector.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_pro_op_p(auto ins) {
+  const auto xar_case_k = al_head(ins);
+  if (al_equal(xar_case_k, al_sym("mov-rr"))) {
+    return al_equal(ins, sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}));
+  } else if (al_equal(xar_case_k, al_sym("sub-i")) || al_equal(xar_case_k, al_sym("sub-i12"))) {
+    return ((al_equal(al_nth(int64_t{1}, ins), int64_t{31}) &&
+        al_equal(al_nth(int64_t{2}, ins), int64_t{31})) ||
+      ((al_equal(al_nth(int64_t{1}, ins), int64_t{16}) ||
+          al_equal(al_nth(int64_t{1}, ins), int64_t{17})) &&
+        al_equal(al_nth(int64_t{2}, ins), int64_t{29})));
+  } else if (al_equal(xar_case_k, al_sym("add-i"))) {
+    return ((al_equal(al_nth(int64_t{1}, ins), int64_t{16}) ||
+        al_equal(al_nth(int64_t{1}, ins), int64_t{17})) &&
+      al_equal(al_nth(int64_t{2}, ins), int64_t{29}));
+  } else if (al_equal(xar_case_k, al_sym("sub-ext"))) {
+    return (al_equal(al_nth(int64_t{1}, ins), int64_t{31}) &&
+      al_equal(al_nth(int64_t{2}, ins), int64_t{31}));
+  } else if (al_equal(xar_case_k, al_sym("movz")) || al_equal(xar_case_k, al_sym("movk"))) {
+    return (al_equal(al_nth(int64_t{1}, ins), int64_t{16}) ||
+      al_equal(al_nth(int64_t{1}, ins), int64_t{17}));
+  } else if (al_equal(xar_case_k, al_sym("v-dup-gpr"))) {
+    return (al_equal(al_nth(int64_t{3}, ins), int64_t{16}) ||
+      al_equal(al_nth(int64_t{3}, ins), int64_t{17}));
+  } else {
+    return nullptr;
+  }
+}
+
+/// True for the instruction at `i` of the prologue region of the push at `p` (`xb`: x29-derived address registers): a
+/// frame-setup operation (xa-be-a64-csp-ev-pro-op-p), a frame store of prologue sources (xa-be-a64-csp-ev-pro-src-ok,
+/// `d8..d15`, nil vectors) or the uncounted `stp Rt, xzr, [x29, #-16]` raw save. alien-ir-verify recognizes the same
+/// region.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_pro_p(auto v, auto p, auto i, auto xb) {
+  const auto ins = al_at(v, i);
+  const auto fs = xa_be_a64_csp_ev_fspan(ins, xb);
+  const auto w0 = al_if(al_is_pair(fs), [&]() { return al_head(fs); }, [&]() { return nullptr; });
+  const auto w1 = al_if(al_is_pair(fs), [&]() { return al_fx_add(al_head(fs), int64_t{8}); }, [&]() { return nullptr; });
+  const auto xar_case_k = al_head(ins);
+  if (al_equal(xar_case_k, al_sym("stur-x")) || al_equal(xar_case_k, al_sym("str-x"))) {
+    return al_and(
+      al_is_pair(fs),
+      [&]() -> AlVal {
+        return xa_be_a64_csp_ev_pro_src_ok(v, p, i, al_nth(int64_t{1}, ins), w0);
+      }
+    );
+  } else if (al_equal(xar_case_k, al_sym("stp-off"))) {
+    return al_and(
+      al_is_pair(fs),
+      [&]() -> AlVal {
+        return al_or(
+          (al_equal(al_nth(int64_t{2}, ins), int64_t{31}) &&
+            al_equal(al_nth(int64_t{3}, ins), int64_t{29}) &&
+            al_equal(al_nth(int64_t{4}, ins), int64_t{-2})),
+          [&]() -> AlVal {
+            return al_and(
+              xa_be_a64_csp_ev_pro_src_ok(v, p, i, al_nth(int64_t{1}, ins), w0),
+              [&]() -> AlVal {
+                return xa_be_a64_csp_ev_pro_src_ok(v, p, i, al_nth(int64_t{2}, ins), w1);
+              }
+            );
+          }
+        );
+      }
+    );
+  } else if (al_equal(xar_case_k, al_sym("stur-d")) || al_equal(xar_case_k, al_sym("str-d"))) {
+    return al_and(
+      al_is_pair(fs),
+      [&]() -> AlVal {
+        return xa_be_a64_csp_ev_fpsave_p(al_nth(int64_t{1}, ins));
+      }
+    );
+  } else if (al_equal(xar_case_k, al_sym("stp-d-off"))) {
+    return al_and(
+      al_is_pair(fs),
+      [&]() -> AlVal {
+        return al_and(
+          xa_be_a64_csp_ev_fpsave_p(al_nth(int64_t{1}, ins)),
+          [&]() -> AlVal {
+            return xa_be_a64_csp_ev_fpsave_p(al_nth(int64_t{2}, ins));
+          }
+        );
+      }
+    );
+  } else if (al_equal(xar_case_k, al_sym("stur-q")) || al_equal(xar_case_k, al_sym("str-q"))) {
+    return al_and(
+      al_is_pair(fs),
+      [&]() -> AlVal {
+        return xa_be_a64_csp_ev_vnil_p(v, p, al_fx_sub(i, int64_t{1}), al_nth(int64_t{1}, ins));
+      }
+    );
+  } else if (al_equal(xar_case_k, al_sym("stp-q-off"))) {
+    return al_and(
+      al_is_pair(fs),
+      [&]() -> AlVal {
+        return al_and(
+          xa_be_a64_csp_ev_vnil_p(v, p, al_fx_sub(i, int64_t{1}), al_nth(int64_t{1}, ins)),
+          [&]() -> AlVal {
+            return xa_be_a64_csp_ev_vnil_p(v, p, al_fx_sub(i, int64_t{1}), al_nth(int64_t{2}, ins));
+          }
+        );
+      }
+    );
+  } else {
+    return xa_be_a64_csp_ev_pro_op_p(ins);
+  }
+}
+
+/// First index at or after `i` outside the prologue region of the push at `p`, or n.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_pro_end(auto v, auto p, auto i, auto n, auto xb) {
+  if (i >= n) {
+    return n;
+  } else if (al_truthy(xa_be_a64_csp_ev_pro_p(v, p, i, xb))) {
+    return xa_be_a64_csp_ev_pro_end(
+      v,
+      p,
+      al_fx_add(i, int64_t{1}),
+      n,
+      xa_be_a64_csp_ev_xb_step(al_at(v, i), xb)
+    );
+  } else {
+    return i;
+  }
+}
+
+/// Index of the count-header store (span covering `[x29 - 8, x29)`) in the region v[i, e), or -1.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_hdr(auto v, auto i, auto e, auto xb) {
+  if (i >= e) {
+    return int64_t{-1};
+  } else {
+    const auto fs = xa_be_a64_csp_ev_fspan(al_at(v, i), xb);
+    if (al_is_pair(fs) && (al_head(fs) < int64_t{0}) && (al_tail(fs) > int64_t{-8})) {
+      return i;
+    } else {
+      return xa_be_a64_csp_ev_hdr(
+        v,
+        al_fx_add(i, int64_t{1}),
+        e,
+        xa_be_a64_csp_ev_xb_step(al_at(v, i), xb)
+      );
+    }
+  }
+}
+
+/// Index of the last store into `[x29 - 8*(N+1), x29)` in the region v[i, e), at least `last`.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_pend(auto v, auto i, auto e, auto nn, auto last, auto xb) {
+  if (i >= e) {
+    return last;
+  } else {
+    const auto fs = xa_be_a64_csp_ev_fspan(al_at(v, i), xb);
+    return xa_be_a64_csp_ev_pend(
+      v,
+      al_fx_add(i, int64_t{1}),
+      e,
+      nn,
+      [&]() -> AlVal {
+        if (al_is_pair(fs) &&
+          (al_head(fs) < int64_t{0}) &&
+          (al_tail(fs) > al_fx_mul(int64_t{-8}, al_fx_add(nn, int64_t{1})))) {
+          return i;
+        } else {
+          return last;
+        }
+      }(),
+      xa_be_a64_csp_ev_xb_step(al_at(v, i), xb)
+    );
+  }
+}
+
+/// Slot count written by the header store at `h` (push at `p`): the constant of `Rt2` of `stp Rt1, Rt2, [x29, #-16]`
+/// or of `Rt` of `stur Rt, [x29, #-8]`, else 0.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_hdr_count(auto v, auto p, auto h) {
+  const auto ins = al_at(v, h);
+  if (al_eq(al_head(ins), al_sym("stp-off")) &&
+    al_equal(al_nth(int64_t{3}, ins), int64_t{29}) &&
+    al_equal(al_nth(int64_t{4}, ins), int64_t{-2})) {
+    return xa_be_a64_csp_ev_const(
+      v,
+      al_fx_add(p, int64_t{1}),
+      h,
+      al_nth(int64_t{2}, ins),
+      int64_t{-1}
+    );
+  } else if (al_eq(al_head(ins), al_sym("stur-x")) &&
+    al_equal(al_nth(int64_t{2}, ins), int64_t{29}) &&
+    al_equal(al_nth(int64_t{3}, ins), int64_t{-8})) {
+    return xa_be_a64_csp_ev_const(
+      v,
+      al_fx_add(p, int64_t{1}),
+      h,
+      al_nth(int64_t{1}, ins),
+      int64_t{-1}
+    );
+  } else {
+    return int64_t{0};
+  }
+}
+
+/// `(N . PEND)` of the first counted prologue region of v[i, n) (from a frame push): the slot count its header writes
+/// and the index of its last footprint store, or `(0 . -1)` when no region writes a count (frameless, uncounted, bare
+/// trap pads).
+[[nodiscard]] AlVal xa_be_a64_csp_ev_frame_from(auto v, auto i, auto n) {
+  const auto p = xa_be_a64_csp_ev_push(v, i, n);
+  const auto e = al_if((p < int64_t{0}), [&]() { return int64_t{-1}; }, [&]() { return xa_be_a64_csp_ev_pro_end(v, p, al_fx_add(p, int64_t{1}), n, nullptr); });
+  const auto h = al_if((p < int64_t{0}), [&]() { return int64_t{-1}; }, [&]() { return xa_be_a64_csp_ev_hdr(v, al_fx_add(p, int64_t{1}), e, nullptr); });
+  const auto nn = al_if((h < int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return xa_be_a64_csp_ev_hdr_count(v, p, h); });
+  if (p < int64_t{0}) {
+    return al_cons(int64_t{0}, int64_t{-1});
+  } else if (nn > int64_t{0}) {
+    return al_cons(nn, xa_be_a64_csp_ev_pend(v, al_fx_add(p, int64_t{1}), e, nn, h, nullptr));
+  } else {
+    return xa_be_a64_csp_ev_frame_from(v, al_fx_add(p, int64_t{1}), n);
+  }
+}
+
+/// `(N . PEND)` of machine vector `v` (xa-be-a64-csp-ev-frame-from over the whole vector).
+[[nodiscard]] AlVal xa_be_a64_csp_ev_frame(auto v) {
+  return xa_be_a64_csp_ev_frame_from(v, int64_t{0}, al_len(v));
+}
+
+/// True when v[i, ...) reaches `ret` through straight-line code, with no label, call, trap or branch.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_ret_ahead_p(auto v, auto i, auto n) {
+  if (i >= n) {
+    return nullptr;
+  } else if (al_eq(al_head(al_at(v, i)), al_sym("ret"))) {
+    return true;
+  } else if (al_truthy(xa_be_a64_csp_ev_cut_p(al_at(v, i)))) {
+    return nullptr;
+  } else {
+    return xa_be_a64_csp_ev_ret_ahead_p(v, al_fx_add(i, int64_t{1}), n);
+  }
+}
+
+/// True when the instructions after the `bl rt_b_error` at `k - 1` are the stage-slot scrub (`movz x16, #7`, X stores
+/// of x16 to the frame, single, pair or through the far-offset `sub x17, x29, #k` address) followed by the exact
+/// forwarding epilogue of xa-be-a64-emit-mv-fwd-epilogue (`ldr x16, [x28, #224]`, `cmp x16, x29`, `b.ne L`, the marker
+/// forward, `L:`) and straight-line code to `ret`. alien-ir-verify applies the same rule.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_fwd_p(auto v, auto k, auto n) {
+  const auto j = xa_be_a64_csp_ev_scrub_end(v, k, n);
+  return al_and(
+    (al_fx_add(j, int64_t{5}) < n),
+    [&]() -> AlVal {
+      return al_and(
+        al_equal(al_at(v, j), sexp(al_sym("ldr-x"), int64_t{16}, int64_t{28}, int64_t{224})),
+        [&]() -> AlVal {
+          return al_and(
+            al_equal(al_at(v, al_fx_add(j, int64_t{1})), sexp(al_sym("cmp-r"), int64_t{16}, int64_t{29})),
+            [&]() -> AlVal {
+              return al_and(
+                al_eq(al_head(al_at(v, al_fx_add(j, int64_t{2}))), al_sym("bcond")),
+                [&]() -> AlVal {
+                  return al_and(
+                    al_equal(al_nth(int64_t{1}, al_at(v, al_fx_add(j, int64_t{2}))), "ne"),
+                    [&]() -> AlVal {
+                      return al_and(
+                        al_equal(al_at(v, al_fx_add(j, int64_t{3})), sexp(al_sym("ldr-x"), int64_t{16}, int64_t{29}, int64_t{0})),
+                        [&]() -> AlVal {
+                          return al_and(
+                            al_equal(al_at(v, al_fx_add(j, int64_t{4})), sexp(al_sym("str-x"), int64_t{16}, int64_t{28}, int64_t{224})),
+                            [&]() -> AlVal {
+                              return al_and(
+                                al_equal(al_at(v, al_fx_add(j, int64_t{5})), al_list(al_sym("lbl"), al_nth(int64_t{2}, al_at(v, al_fx_add(j, int64_t{2}))))),
+                                [&]() -> AlVal {
+                                  return xa_be_a64_csp_ev_ret_ahead_p(v, al_fx_add(j, int64_t{6}), n);
+                                }
+                              );
+                            }
+                          );
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+}
+
+/// Index after the stage-slot scrub starting at `k` (xa-be-a64-csp-ev-fwd-p).
+[[nodiscard]] AlVal xa_be_a64_csp_ev_scrub_end(auto v, auto k, auto n) {
+  if (k >= n) {
+    return k;
+  } else {
+    const auto ins = al_at(v, k);
+    if (al_equal(ins, sexp(al_sym("movz"), int64_t{16}, int64_t{7}, int64_t{0}))) {
+      return xa_be_a64_csp_ev_scrub_end(v, al_fx_add(k, int64_t{1}), n);
+    } else if ((al_eq(al_head(ins), al_sym("stur-x")) || al_eq(al_head(ins), al_sym("str-x"))) &&
+      al_equal(al_nth(int64_t{1}, ins), int64_t{16}) &&
+      al_equal(al_nth(int64_t{2}, ins), int64_t{29})) {
+      return xa_be_a64_csp_ev_scrub_end(v, al_fx_add(k, int64_t{1}), n);
+    } else if (al_eq(al_head(ins), al_sym("stp-off")) &&
+      al_equal(al_nth(int64_t{1}, ins), int64_t{16}) &&
+      al_equal(al_nth(int64_t{2}, ins), int64_t{16}) &&
+      al_equal(al_nth(int64_t{3}, ins), int64_t{29})) {
+      return xa_be_a64_csp_ev_scrub_end(v, al_fx_add(k, int64_t{1}), n);
+    } else if ((al_eq(al_head(ins), al_sym("sub-i")) || al_eq(al_head(ins), al_sym("sub-i12"))) &&
+      al_equal(al_nth(int64_t{1}, ins), int64_t{17}) &&
+      al_equal(al_nth(int64_t{2}, ins), int64_t{29}) &&
+      (al_fx_add(k, int64_t{1}) < n) &&
+      al_truthy([&]() -> AlVal {
+        const auto nx = al_at(v, al_fx_add(k, int64_t{1}));
+        return ((al_eq(al_head(nx), al_sym("stur-x")) || al_eq(al_head(nx), al_sym("str-x"))) &&
+          al_equal(al_nth(int64_t{1}, nx), int64_t{16}) &&
+          al_equal(al_nth(int64_t{2}, nx), int64_t{17}));
+      }())) {
+      return xa_be_a64_csp_ev_scrub_end(v, al_fx_add(k, int64_t{2}), n);
+    } else {
+      return k;
+    }
+  }
+}
+
+/// Origin text of the call at index `k` of `v` (`n` instructions): `(rt trap)`, `(rt trap-user)`, `(rt alloc)`,
+/// `(call "sym")` or `(icall)`.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_origin(auto v, auto k, auto n) {
+  const auto ins = al_at(v, k);
+  const auto tgt = al_nth(int64_t{1}, ins);
+  if (al_eq(al_head(ins), al_sym("blr"))) {
+    return "(icall)";
+  } else if (al_truthy(xa_be_a64_csp_ev_noreturn_p(tgt)) &&
+    (al_fx_add(k, int64_t{1}) < n) &&
+    al_eq(al_head(al_at(v, al_fx_add(k, int64_t{1}))), al_sym("brk"))) {
+    return "(rt trap)";
+  } else if (al_equal(tgt, "rt_b_error") &&
+    al_truthy(xa_be_a64_csp_ev_fwd_p(v, al_fx_add(k, int64_t{1}), n))) {
+    return "(rt trap-user)";
+  } else if (al_equal(tgt, "rt_alloc")) {
+    return "(rt alloc)";
+  } else if (al_is_str(tgt)) {
+    return al_cat("(call ", al_cat(xa_ir_sexp_esc(tgt), ")"));
+  } else {
+    return "(icall)";
+  }
+}
+
+/// Text of the `(calls ...)` records of every `bl` / `blr` in v[i, n), accumulated in reverse on `acc`.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_calls(auto v, auto i, auto n, auto acc) {
+  if (i >= n) {
+    return acc;
+  } else {
+    const auto op = al_head(al_at(v, i));
+    if (al_eq(op, al_sym("bl")) || al_eq(op, al_sym("blr"))) {
+      const auto o = xa_be_a64_csp_ev_origin(v, i, n);
+      return xa_be_a64_csp_ev_calls(
+        v,
+        al_fx_add(i, int64_t{1}),
+        n,
+        al_cons(al_cat(" (", al_cat(al_str(i), al_cat(" ", al_cat(o, (al_string_eq_at(o, int64_t{0}, "(rt trap") ? " 0)" : " 1)"))))), acc)
+      );
+    } else {
+      return xa_be_a64_csp_ev_calls(v, al_fx_add(i, int64_t{1}), n, acc);
+    }
+  }
+}
+
+/// True for a caller-saved register `(kind . id)` a save plan may hold (`x0..x15`, `d0..d7`, `d16..d31`).
+[[nodiscard]] AlVal xa_be_a64_csp_ev_cs_p(auto kind, auto r) {
+  return al_and(
+    al_is_int(r),
+    [&]() -> AlVal {
+      return al_and(
+        (r >= int64_t{0}),
+        [&]() -> AlVal {
+          return (al_eq(kind, al_sym("x")) ? (r <= int64_t{15}) : ((r <= int64_t{31}) && ((r <= int64_t{7}) || (r >= int64_t{16}))));
+        }
+      );
+    }
+  );
+}
+
+/// `xb` (x29-relative address registers) after `ins`: moves and immediate adds and subtracts from x29 or a recorded
+/// register record an exact offset (`i12` forms shifted by 12), any other write of a register drops it, labels clear all.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_axb(auto ins, auto xb) {
+  const auto op = al_head(ins);
+  const auto d = al_nth(int64_t{1}, ins);
+  const auto b = [&]() -> AlVal {
+    if (al_is_int(al_nth(int64_t{2}, ins))) {
+      if (al_nth(int64_t{2}, ins) == int64_t{29}) {
+        return int64_t{0};
+      } else {
+        const auto h = xa_be_a64_csp_ev_assq(al_nth(int64_t{2}, ins), xb);
+        if (al_is_pair(h)) {
+          return al_tail(h);
+        } else {
+          return nullptr;
+        }
+      }
+    } else {
+      return nullptr;
+    }
+  }();
+  const auto k = [&]() -> AlVal {
+    if (al_eq(op, al_sym("add-i12")) || al_eq(op, al_sym("sub-i12"))) {
+      return al_fx_mul(al_nth(int64_t{3}, ins), int64_t{4096});
+    } else if (al_eq(op, al_sym("add-i")) || al_eq(op, al_sym("sub-i"))) {
+      return al_nth(int64_t{3}, ins);
+    } else {
+      return int64_t{0};
+    }
+  }();
+  if (al_eq(op, al_sym("lbl"))) {
+    return nullptr;
+  } else if (al_eq(op, al_sym("bl")) || al_eq(op, al_sym("blr"))) {
+    return nullptr;
+  } else if (al_is_int(d) &&
+    (d < int64_t{29}) &&
+    (!al_is_null(b)) &&
+    (al_eq(op, al_sym("mov-rr")) || al_eq(op, al_sym("add-i")) || al_eq(op, al_sym("add-i12")))) {
+    return al_cons(al_cons(d, al_fx_add(b, k)), xa_be_a64_csp_ev_xb_drop(d, xb));
+  } else if (al_is_int(d) &&
+    (d < int64_t{29}) &&
+    (!al_is_null(b)) &&
+    (al_eq(op, al_sym("sub-i")) || al_eq(op, al_sym("sub-i12")))) {
+    return al_cons(al_cons(d, al_fx_sub(b, k)), xa_be_a64_csp_ev_xb_drop(d, xb));
+  } else if (al_is_int(d) &&
+    al_is_pair(xa_be_a64_csp_ev_assq(d, xb)) &&
+    (!al_is_pair(xa_be_a64_csp_ev_st_span(ins)))) {
+    return xa_be_a64_csp_ev_xb_drop(d, xb);
+  } else {
+    return xb;
+  }
+}
+
+/// Frame span vectors `(vec stores loads)` of v[j, n): `stores[j] = (lo . hi)` and `loads[j] = (off . width)` for the
+/// frame accesses through x29 or an adjacent x29-relative address register (alien-ir-verify recognizes the same spans).
+[[nodiscard]] AlVal xa_be_a64_csp_ev_spans(auto v, auto j, auto n, auto xb, auto sa, auto la) {
+  if (j >= n) {
+    return std::vector<AlVal>{
+      xa_air_list_to_vec(al_reverse(sa)),
+      xa_air_list_to_vec(al_reverse(la)),
+    };
+  } else {
+    const auto ins = al_at(v, j);
+    const auto ss = xa_be_a64_csp_ev_st_span(ins);
+    const auto sb = [&]() -> AlVal {
+      if (al_is_pair(ss)) {
+        if (al_equal(al_head(ss), int64_t{29})) {
+          return int64_t{0};
+        } else {
+          const auto h = xa_be_a64_csp_ev_assq(al_head(ss), xb);
+          if (al_is_pair(h)) {
+            return al_tail(h);
+          } else {
+            return nullptr;
+          }
+        }
+      } else {
+        return nullptr;
+      }
+    }();
+    const auto ls = xa_be_a64_csp_ev_ld_span(ins);
+    const auto lb = [&]() -> AlVal {
+      if (al_is_pair(ls)) {
+        if (al_equal(al_head(ls), int64_t{29})) {
+          return int64_t{0};
+        } else {
+          const auto h = xa_be_a64_csp_ev_assq(al_head(ls), xb);
+          if (al_is_pair(h)) {
+            return al_tail(h);
+          } else {
+            return nullptr;
+          }
+        }
+      } else {
+        return nullptr;
+      }
+    }();
+    return xa_be_a64_csp_ev_spans(
+      v,
+      al_fx_add(j, int64_t{1}),
+      n,
+      xa_be_a64_csp_ev_axb(ins, xb),
+      al_cons(al_if(al_is_null(sb), [&]() { return nullptr; }, [&]() { return al_cons(al_fx_add(sb, al_head(al_tail(ss))), al_fx_add(sb, al_tail(al_tail(ss)))); }), sa),
+      al_cons(al_if(al_is_null(lb), [&]() { return nullptr; }, [&]() { return al_cons(al_fx_add(lb, al_head(al_tail(ls))), al_tail(al_tail(ls))); }), la)
+    );
+  }
+}
+
+/// True for a multi-value receiver label or branch to one (`.Lmvsng_`, `.Lmvdon_`, `.Lmv8n_`), which a site scan walks
+/// across.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_mv_cut_p(auto ins) {
+  const auto l = [&]() -> AlVal {
+    if (al_eq(al_head(ins), al_sym("lbl"))) {
+      return al_nth(int64_t{1}, ins);
+    } else if (al_eq(al_head(ins), al_sym("b")) || al_eq(al_head(ins), al_sym("b-far"))) {
+      return al_nth(int64_t{1}, ins);
+    } else if (al_eq(al_head(ins), al_sym("bcond")) || al_eq(al_head(ins), al_sym("bcond-far"))) {
+      return al_nth(int64_t{2}, ins);
+    } else {
+      return nullptr;
+    }
+  }();
+  return al_and(
+    al_is_str(l),
+    [&]() -> AlVal {
+      return (al_string_eq_at(l, int64_t{0}, ".Lmvsng_") ||
+        al_string_eq_at(l, int64_t{0}, ".Lmvdon_") ||
+        al_string_eq_at(l, int64_t{0}, ".Lmv8n_"));
+    }
+  );
+}
+
+/// True for an instruction that ends a site scan (a cut other than a multi-value receiver label or branch).
+[[nodiscard]] AlVal xa_be_a64_csp_ev_scut_p(auto ins) {
+  return al_and(
+    xa_be_a64_csp_ev_cut_p(ins),
+    [&]() -> AlVal {
+      return (!al_truthy(xa_be_a64_csp_ev_mv_cut_p(ins)));
+    }
+  );
+}
+
+/// Entries `((kind id off) ...)` of the caller-saved registers that the 8-byte frame access at `j` stores (`ld-p` nil)
+/// or loads (`ld-p` t), from the span vectors `sp`: X and D singles and pairs.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_acc_ents(auto v, auto sp, auto j, auto ld_p) {
+  const auto ins = al_at(v, j);
+  const auto op = al_head(ins);
+  const auto s = al_vec_ref(al_vec_ref(sp, (al_truthy(ld_p) ? int64_t{1} : int64_t{0})), j);
+  const auto xs = al_if(al_truthy(ld_p), [&]() { return sexp(al_sym("ldur-x"), al_sym("ldr-x")); }, [&]() { return sexp(al_sym("stur-x"), al_sym("str-x")); });
+  const auto ds = al_if(al_truthy(ld_p), [&]() { return sexp(al_sym("ldur-d"), al_sym("ldr-d")); }, [&]() { return sexp(al_sym("stur-d"), al_sym("str-d")); });
+  const auto kind = [&]() -> AlVal {
+    if (al_truthy(al_member(op, xs))) {
+      return al_sym("x");
+    } else if (al_truthy(al_member(op, ds))) {
+      return al_sym("d");
+    } else if (al_eq(op, (al_truthy(ld_p) ? al_sym("ldp-off") : al_sym("stp-off")))) {
+      return al_sym("xp");
+    } else if (al_eq(op, (al_truthy(ld_p) ? al_sym("ldp-d-off") : al_sym("stp-d-off")))) {
+      return al_sym("dp");
+    } else {
+      return nullptr;
+    }
+  }();
+  if (al_is_null(kind) || (!al_is_pair(s))) {
+    return nullptr;
+  } else if (al_eq(kind, al_sym("x")) || al_eq(kind, al_sym("d"))) {
+    if (al_truthy(xa_be_a64_csp_ev_cs_p(kind, al_nth(int64_t{1}, ins)))) {
+      return al_list(al_list(kind, al_nth(int64_t{1}, ins), al_head(s)));
+    } else {
+      return nullptr;
+    }
+  } else {
+    const auto k = (al_eq(kind, al_sym("xp")) ? al_sym("x") : al_sym("d"));
+    const auto e1 = al_if(al_truthy(xa_be_a64_csp_ev_cs_p(k, al_nth(int64_t{1}, ins))), [&]() { return al_list(al_list(k, al_nth(int64_t{1}, ins), al_head(s))); }, [&]() { return nullptr; });
+    if (al_truthy(xa_be_a64_csp_ev_cs_p(k, al_nth(int64_t{2}, ins)))) {
+      return al_cons(al_list(k, al_nth(int64_t{2}, ins), al_fx_add(al_head(s), int64_t{8})), e1);
+    } else {
+      return e1;
+    }
+  }
+}
+
+/// Saved entries of v[i, k), accumulated on `acc`.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_saves(auto v, auto sp, auto i, auto k, auto acc) {
+  if (i >= k) {
+    return acc;
+  } else {
+    return xa_be_a64_csp_ev_saves(
+      v,
+      sp,
+      al_fx_add(i, int64_t{1}),
+      k,
+      xa_append_fast(xa_be_a64_csp_ev_acc_ents(v, sp, i, nullptr), acc)
+    );
+  }
+}
+
+/// First index of the site scan containing `k` (just after the previous site cut).
+[[nodiscard]] AlVal xa_be_a64_csp_ev_run_start(auto v, auto k) {
+  if ((k < int64_t{0}) || al_truthy(xa_be_a64_csp_ev_scut_p(al_at(v, k)))) {
+    return al_fx_add(k, int64_t{1});
+  } else {
+    return xa_be_a64_csp_ev_run_start(v, al_fx_sub(k, int64_t{1}));
+  }
+}
+
+/// True when the span `s` (`(lo . hi)`, or `(off . width)` when `w-p`) overlaps the word `[off, off + 8)`.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_sp_hits_p(auto s, auto off, auto w_p) {
+  return (al_is_pair(s) &&
+    (al_head(s) < al_fx_add(off, int64_t{8})) &&
+    (al_if(al_truthy(w_p), [&]() { return al_fx_add(al_head(s), al_tail(s)); }, [&]() { return al_tail(s); }) > off));
+}
+
+/// `(base off . width)` of an immediate-offset load (single, pair, acquire), else nil.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_ld_span(auto ins) {
+  const auto xar_case_k = al_head(ins);
+  if (al_equal(xar_case_k, al_sym("ldr-x")) || al_equal(xar_case_k, al_sym("ldur-x")) || al_equal(xar_case_k, al_sym("ldr-d")) || al_equal(xar_case_k, al_sym("ldur-d"))) {
+    return al_cons(al_nth(int64_t{2}, ins), al_cons(al_nth(int64_t{3}, ins), int64_t{8}));
+  } else if (al_equal(xar_case_k, al_sym("ldr-w")) || al_equal(xar_case_k, al_sym("ldur-w")) || al_equal(xar_case_k, al_sym("ldrsw-x")) || al_equal(xar_case_k, al_sym("ldursw-x")) || al_equal(xar_case_k, al_sym("ldr-s")) || al_equal(xar_case_k, al_sym("ldur-s"))) {
+    return al_cons(al_nth(int64_t{2}, ins), al_cons(al_nth(int64_t{3}, ins), int64_t{4}));
+  } else if (al_equal(xar_case_k, al_sym("ldr-h")) || al_equal(xar_case_k, al_sym("ldur-h")) || al_equal(xar_case_k, al_sym("ldrsh-x")) || al_equal(xar_case_k, al_sym("ldursh-x"))) {
+    return al_cons(al_nth(int64_t{2}, ins), al_cons(al_nth(int64_t{3}, ins), int64_t{2}));
+  } else if (al_equal(xar_case_k, al_sym("ldr-b")) || al_equal(xar_case_k, al_sym("ldur-b")) || al_equal(xar_case_k, al_sym("ldrsb-x")) || al_equal(xar_case_k, al_sym("ldursb-x"))) {
+    return al_cons(al_nth(int64_t{2}, ins), al_cons(al_nth(int64_t{3}, ins), int64_t{1}));
+  } else if (al_equal(xar_case_k, al_sym("ldr-q")) || al_equal(xar_case_k, al_sym("ldur-q"))) {
+    return al_cons(al_nth(int64_t{2}, ins), al_cons(al_nth(int64_t{3}, ins), int64_t{16}));
+  } else if (al_equal(xar_case_k, al_sym("ldp-off")) || al_equal(xar_case_k, al_sym("ldp-d-off"))) {
+    return al_cons(al_nth(int64_t{3}, ins), al_cons(al_fx_mul(int64_t{8}, al_nth(int64_t{4}, ins)), int64_t{16}));
+  } else if (al_equal(xar_case_k, al_sym("ldp-q-off"))) {
+    return al_cons(al_nth(int64_t{3}, ins), al_cons(al_fx_mul(int64_t{16}, al_nth(int64_t{4}, ins)), int64_t{32}));
+  } else {
+    return nullptr;
+  }
+}
+
+/// Register stored to the frame word `off` by the X store at `j` (single or either half of a pair), or -1.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_word_src(auto v, auto sp, auto j, auto off) {
+  const auto ins = al_at(v, j);
+  const auto s = al_vec_ref(al_at_c<0>(sp), j);
+  if (!al_is_pair(s)) {
+    return int64_t{-1};
+  } else if ((al_eq(al_head(ins), al_sym("stur-x")) || al_eq(al_head(ins), al_sym("str-x"))) &&
+    (al_head(s) == off)) {
+    return al_nth(int64_t{1}, ins);
+  } else if (al_eq(al_head(ins), al_sym("stp-off")) && (al_head(s) == off)) {
+    return al_nth(int64_t{1}, ins);
+  } else if (al_eq(al_head(ins), al_sym("stp-off")) && (al_fx_add(al_head(s), int64_t{8}) == off)) {
+    return al_nth(int64_t{2}, ins);
+  } else {
+    return int64_t{-1};
+  }
+}
+
+/// Index of the last store to the word `off` in v[s, j], or -1.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_last_store(auto sp, auto j, auto s, auto off) {
+  if (j < s) {
+    return int64_t{-1};
+  } else if (al_truthy(xa_be_a64_csp_ev_sp_hits_p(al_vec_ref(al_at_c<0>(sp), j), off, nullptr))) {
+    return j;
+  } else {
+    return xa_be_a64_csp_ev_last_store(sp, al_fx_sub(j, int64_t{1}), s, off);
+  }
+}
+
+/// True when no load in v[i, k) reads the word `off`.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_no_load_p(auto sp, auto i, auto k, auto off) {
+  if (i >= k) {
+    return true;
+  } else if (al_truthy(xa_be_a64_csp_ev_sp_hits_p(al_vec_ref(al_at_c<1>(sp), i), off, true))) {
+    return nullptr;
+  } else {
+    return xa_be_a64_csp_ev_no_load_p(sp, al_fx_add(i, int64_t{1}), k, off);
+  }
+}
+
+/// Index of the first instruction from `j` in its site scan that loads (`any-p`) or stores the word `off`, or -1.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_first_touch(auto v, auto sp, auto j, auto n, auto off, auto any_p) {
+  if ((j >= n) || al_truthy(xa_be_a64_csp_ev_scut_p(al_at(v, j)))) {
+    return int64_t{-1};
+  } else if ((al_truthy(any_p) &&
+      al_truthy(xa_be_a64_csp_ev_sp_hits_p(al_vec_ref(al_at_c<1>(sp), j), off, true))) ||
+    al_truthy(xa_be_a64_csp_ev_sp_hits_p(al_vec_ref(al_at_c<0>(sp), j), off, nullptr))) {
+    return j;
+  } else {
+    return xa_be_a64_csp_ev_first_touch(v, sp, al_fx_add(j, int64_t{1}), n, off, any_p);
+  }
+}
+
+/// True when entry `e` = `(kind id off)` is a cold-safepoint save of the `bl` at `k` (run start `s`): its word's last
+/// store before the call is the save and no load reads it before the call, the first access after the call is the
+/// reload, and (GC slot, `gc-p`) the first store after the reload is the nil scrub from `x16` / `x17`.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_site_p(auto v, auto sp, auto k, auto s, auto n, auto e, auto gc_p) {
+  const auto off = al_nth(int64_t{2}, e);
+  const auto si = xa_be_a64_csp_ev_last_store(sp, al_fx_sub(k, int64_t{1}), s, off);
+  const auto ri = [&]() -> AlVal {
+    if ((si >= int64_t{0}) &&
+      al_truthy(al_member(e, xa_be_a64_csp_ev_acc_ents(v, sp, si, nullptr))) &&
+      al_truthy(xa_be_a64_csp_ev_no_load_p(sp, al_fx_add(si, int64_t{1}), k, off))) {
+      return xa_be_a64_csp_ev_first_touch(v, sp, al_fx_add(k, int64_t{1}), n, off, true);
+    } else {
+      return int64_t{-1};
+    }
+  }();
+  const auto ok = al_and(
+    (ri >= int64_t{0}),
+    [&]() -> AlVal {
+      return al_member(e, xa_be_a64_csp_ev_acc_ents(v, sp, ri, true));
+    }
+  );
+  const auto sc = al_if((al_truthy(ok) && al_truthy(gc_p)), [&]() { return xa_be_a64_csp_ev_first_touch(v, sp, al_fx_add(ri, int64_t{1}), n, off, nullptr); }, [&]() { return int64_t{0}; });
+  if (!al_truthy(ok)) {
+    return nullptr;
+  } else if (!al_truthy(gc_p)) {
+    return true;
+  } else if (sc < int64_t{0}) {
+    return nullptr;
+  } else {
+    const auto r = xa_be_a64_csp_ev_word_src(v, sp, sc, off);
+    return al_and(
+      (al_equal(r, int64_t{16}) || al_equal(r, int64_t{17})),
+      [&]() -> AlVal {
+        return xa_be_a64_csp_ev_nil_src_p(v, al_fx_sub(sc, int64_t{1}), k, r);
+      }
+    );
+  }
+}
+
+/// True when GPR `r` holds nil at the scrub store after `lo` (the call): scanning back from `j`, a `(movz r 7 0)` comes before any
+/// instruction other than a store or an address computation into another register that names `r` (a syntactic rule
+/// alien-ir-verify applies identically).
+[[nodiscard]] AlVal xa_be_a64_csp_ev_nil_src_p(auto v, auto j, auto lo, auto r) {
+  if (j <= lo) {
+    return nullptr;
+  } else if (al_equal(al_at(v, j), al_list(al_sym("movz"), r, int64_t{7}, int64_t{0}))) {
+    return true;
+  } else if (al_is_pair(xa_be_a64_csp_ev_st_span(al_at(v, j)))) {
+    return xa_be_a64_csp_ev_nil_src_p(v, al_fx_sub(j, int64_t{1}), lo, r);
+  } else if (al_equal(al_nth(int64_t{1}, al_at(v, j)), r)) {
+    return nullptr;
+  } else {
+    return xa_be_a64_csp_ev_nil_src_p(v, al_fx_sub(j, int64_t{1}), lo, r);
+  }
+}
+
+/// Class of a plan entry `(kind id off)`: `fp` for a D register, `val` for a counted GC slot word, `raw` otherwise.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_class(auto e, auto nn) {
+  if (al_eq(al_nth(int64_t{0}, e), al_sym("d"))) {
+    return "fp";
+  } else if ((nn > int64_t{0}) &&
+    (al_nth(int64_t{2}, e) <= int64_t{-16}) &&
+    (al_nth(int64_t{2}, e) >= al_fx_mul(int64_t{-8}, al_fx_add(nn, int64_t{1})))) {
+    return "val";
+  } else {
+    return "raw";
+  }
+}
+
+/// Plan entries of the saved entries `ss` of the `bl` at `k` (run start `s`) that are cold-safepoint saves, deduplicated.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_plan(auto ss, auto v, auto sp, auto k, auto s, auto n, auto nn, auto acc) {
+  if (al_is_null(ss)) {
+    return acc;
+  } else {
+    const auto e = al_head(ss);
+    return xa_be_a64_csp_ev_plan(
+      al_tail(ss),
+      v,
+      sp,
+      k,
+      s,
+      n,
+      nn,
+      [&]() -> AlVal {
+        if ((!(al_truthy(al_member(e, acc)))) &&
+          al_truthy(xa_be_a64_csp_ev_site_p(
+            v,
+            sp,
+            k,
+            s,
+            n,
+            e,
+            al_equal(xa_be_a64_csp_ev_class(e, nn), "val")
+          ))) {
+          return al_cons(e, acc);
+        } else {
+          return acc;
+        }
+      }()
+    );
+  }
+}
+
+/// Text of plan entries `es`, accumulated on `acc`.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_plan_text(auto es, auto nn, auto acc) {
+  if (al_is_null(es)) {
+    return acc;
+  } else {
+    const auto e = al_head(es);
+    return xa_be_a64_csp_ev_plan_text(
+      al_tail(es),
+      nn,
+      al_cons(al_cat(" (\"", al_cat(al_str(al_nth(int64_t{0}, e)), al_cat(al_str(al_nth(int64_t{1}, e)), al_cat("\" ", al_cat(xa_be_a64_csp_ev_class(e, nn), al_cat(" ", al_cat(al_str(al_nth(int64_t{2}, e)), ")"))))))), acc)
+    );
+  }
+}
+
+/// Text of the `(site ...)` records of every `bl` in v[i, n) outside `skip` (the ordinary AIR calls, whose frame
+/// stores and loads are spills) with a non-empty recognized save plan, on `acc`.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_sites(auto v, auto sp, auto i, auto n, auto nn, auto acc, auto skip) {
+  if (i >= n) {
+    return acc;
+  } else if (al_eq(al_head(al_at(v, i)), al_sym("bl")) && (!(al_has(skip, i)))) {
+    const auto s = xa_be_a64_csp_ev_run_start(v, al_fx_sub(i, int64_t{1}));
+    const auto pl = xa_be_a64_csp_ev_plan(
+      xa_be_a64_csp_ev_saves(v, sp, s, i, nullptr),
+      v,
+      sp,
+      i,
+      s,
+      n,
+      nn,
+      nullptr
+    );
+    return xa_be_a64_csp_ev_sites(
+      v,
+      sp,
+      al_fx_add(i, int64_t{1}),
+      n,
+      nn,
+      al_if(al_is_null(pl), [&]() { return acc; }, [&]() { return al_cons(al_cat(" (site ", al_cat(al_str(i), al_cat(" (plan", al_cat(xa_join_rev(xa_be_a64_csp_ev_plan_text(pl, nn, nullptr)), "))")))), acc); }),
+      skip
+    );
+  } else {
+    return xa_be_a64_csp_ev_sites(v, sp, al_fx_add(i, int64_t{1}), n, nn, acc, skip);
+  }
+}
+
+/// Full `(csp-v1 ...)` section text of one machine vector `v`.
+[[nodiscard]] AlVal xa_be_a64_csp_ev_text(auto v) {
+  const auto n = al_len(v);
+  const auto fp = xa_be_a64_csp_ev_frame(v);
+  const auto calls = xa_be_a64_csp_ev_calls(v, int64_t{0}, n, nullptr);
+  const auto sites = xa_be_a64_csp_ev_sites(
+    v,
+    xa_be_a64_csp_ev_spans(v, int64_t{0}, n, nullptr, nullptr, nullptr),
+    int64_t{0},
+    n,
+    al_head(fp),
+    nullptr,
+    AlMap{}
+  );
+  return al_cat("(csp-v1 ", al_cat(al_str(al_head(fp)), al_cat(" ", al_cat(al_str(al_tail(fp)), al_cat(" (imap) (def) (use) (calls", al_cat(xa_join_rev(calls), al_cat(")", al_cat(xa_join_rev(sites), ")"))))))));
 }
 

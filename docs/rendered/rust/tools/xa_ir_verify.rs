@@ -62,6 +62,7 @@ pub fn xav_print_help() -> Val {
     print("  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)");
     print("  --compiler <path>   Compiler binary (default: next to this executable)");
     print("  --legacy-dump       Accept historical -v1 MIR dump roots (reserved; no gate passes it)");
+    print("  --strict-binding    Reject an AArch64 csp-v1 AIR binding the post-emission passes left inconsistent");
     print("  --image <exe>       Verify linked x86-64 ELF against --air-file <dump> (rt-air-v1) or inspect layout with --x64-edge-table");
     print("  --x64-edge-table    Print the x86-64 lowering edge table and check that every row is well formed");
     print("  --verbose, -v       Print per-target verification details");
@@ -281,6 +282,8 @@ pub fn xav_parse_args_loop(args: XaiStrList, cfg: XaiCfgMap) -> (bool, Val) {
             }
         } else if (a == "--legacy-dump") {
             xav_parse_args_loop(rem, map_put(cfg, "legacy-dump", true))
+        } else if (a == "--strict-binding") {
+            xav_parse_args_loop(rem, map_put(cfg, "strict-binding", true))
         } else if (a == "--image") {
             if (rem.is_none() || al_truthy(&(cfg.get("image")))) {
                 cons(None, "expected one --image <exe>")
@@ -852,7 +855,9 @@ pub fn xa_cli_main() -> Val {
             xav_run_ct_mode(cfg, t0)
         } else if (!cfg.get("air-file").is_none()) {
             let ap = cfg.get("air-file");
-            let rt_tbls = xav_make_rt_tables_opts(cfg.get("strict-unpriv"));
+            let rt0 = xav_make_rt_tables_opts(cfg.get("strict-unpriv"));
+            let rt1 = (if al_truthy(&(cfg.get("legacy-dump"))) { xav_a64_csp_legacy_tbls(rt0) } else { rt0 });
+            let rt_tbls = (if al_truthy(&(cfg.get("strict-binding"))) { xav_a64_csp_strict_tbls(rt1) } else { rt1 });
             let (ok, msg, af, mf, mi) = xav_a64_verify_air_file_rt(ap, rt_tbls);
             if al_truthy(&(ok)) {
                 xav_finish(None, t0, true, concat("air-file=", ap, " air_fns=", af.to_string(), " mir_fns=", mf.to_string(), " mir_insts=", mi.to_string()))

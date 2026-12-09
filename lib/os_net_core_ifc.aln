@@ -239,6 +239,8 @@
            (dc (tupletable-dom-counts t1))
            (dcur (if (has dc dk) (get dc dk) 0)))
       (cond
+        ((or (fx< drain-bound-ms 0) (fx> drain-bound-ms 60000))
+         (make-tupleallocresult nil "ERR_ARG" t1 0 0))
         ((or (fx>= (tupletable-total-count t1) (TUPLE-MAX-PER-IFC))
              (fx>= dcur (TUPLE-MAX-PER-DOM)))
          (make-tupleallocresult nil "ERR_LIMIT" t1 0 0))
@@ -779,7 +781,8 @@
                                                  (ifclifecycle-owner-slot-epoch ifc)
                                                  (ifclifecycle-owner-op-id ifc))))))
       (cond
-        ((or q (not (fx= (ifclifecycle-fsm-state ifc) (IFC-FSM-STARTING)))
+        ((or q (not (has ifcs iid))
+             (not (fx= (ifclifecycle-fsm-state ifc) (IFC-FSM-STARTING)))
              (not (fx= (ifclifecycle-ticket ifc) ticket))
              (not (fx= (ifclifecycle-ticket-epoch ifc) live-ep))
              (not admin-ok))

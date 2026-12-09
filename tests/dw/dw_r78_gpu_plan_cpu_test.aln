@@ -16,7 +16,12 @@
 (import sh :as sh)
 (import ml.runtime :as rt)
 (import dw.schema :as s)
+(import dw.column :as c)
+(import dw.ml_bridge :as mlb)
+(import dw.gpu_kernels :as gk)
 (import dw.gpu_exec :as ge)
+(import dw.gpu_ml_bridge :as gml)
+(import dw.gpu_multi :as gmu)
 (import dw.gpu_plan :as gp)
 
 ;; Daemon binary: $ALIEN_ML_RT_BIN, else the cached repo build.
@@ -34,6 +39,10 @@
 ;; True for an InvalidArg error result.
 (def- invalid-arg-p (r) -> bool
   (match r ((res/Err (s/DwErrInvalidArg _)) t) (_ nil)))
+
+;; True for a TypeError error result.
+(def- type-err-p (r) -> bool
+  (match r ((res/Err (s/DwErrTypeError _)) t) (_ nil)))
 
 ;; Ok payload, the error text, or any other value as is (so a failure message shows it).
 (def- show (r) -> any
@@ -89,25 +98,180 @@
 
 ;; Unpacks `n` `bw`-bit values through the driver: the decoded list, or the error result.
 (def- bitunpack (gctx wctx (n i64) (bw i64)) (!io !fs !fs-ro !net !try)
-  (let* ((vals (bit-vals n bw))
-         (packed (col-i32 gctx (pack-bits vals (if (and (>= bw 1) (<= bw 32)) bw 4))))
+  (let* ((pbw (if (and (>= bw 1) (<= bw 32)) bw 4))
+         (vals (bit-vals n pbw))
+         (packed (col-i32 gctx (pack-bits vals pbw)))
          (r (gp/dw-gpu-w9-bitunpack-i32 wctx (ge/dwgpucol-handle packed) n bw 100)))
     (match r
       ((res/Ok h) (let ((d (rt/rt-download-i32 (ge/dwgpuctx-sess gctx) h)))
                     (cons (if (eq (car d) 'ok) (i32-list (cdr d) 0 nil) (cdr d)) (plus-all vals 100 nil))))
       ((res/Err e) r))))
 
-;; Supported widths decode exactly; any other width is refused.
+;; Supported widths [1..32] (including word-straddling 3, 5, 7, 12, 17) decode exactly; out-of-range widths are refused.
 (def- check-widths (gctx wctx (ws (list i64)) (acc i64)) -> i64 (!io !fs !fs-ro !net !try)
   (if (null ws)
     acc
     (let* ((bw (car ws))
-           (good (or (= bw 1) (= bw 2) (= bw 4) (= bw 8) (= bw 16) (= bw 32)))
+           (good (and (>= bw 1) (<= bw 32)))
            (r (bitunpack gctx wctx 100 bw)))
       (check-widths gctx wctx (cdr ws)
         (+ acc (if good
                  (check (cat "bitunpack width " (str bw) " decodes exactly") (and (pairp r) (equal (car r) (cdr r))) r)
                  (check (cat "bitunpack width " (str bw) " is refused") (invalid-arg-p r) (show r))))))))
+
+;; Verify gpu_plan entrypoints reject mismatched column dtypes with DwErrTypeError (NEON-H4).
+(def- check-dtype-rejects (ectx vals keys codes lut) -> i64 (!io !fs !fs-ro !net !try)
+  (let ((hll-bad (gp/dw-gpu-ext-hll-distinct ectx vals 10))
+        (win-bad (gp/dw-gpu-ext-win-prefix-f64 ectx keys 10))
+        (topk-bad1 (gp/dw-gpu-ext-topk-f64 ectx vals vals 10 0.0 10))
+        (topk-bad2 (gp/dw-gpu-ext-topk-f64 ectx keys keys 10 0.0 10))
+        (dict-bad (gp/dw-gpu-ext-dict-filter-hist ectx keys lut 10)))
+    (+ (check "HLL rejects f64 column" (type-err-p hll-bad) (show hll-bad))
+       (check "win-prefix rejects i64 column" (type-err-p win-bad) (show win-bad))
+       (check "top-k rejects f64 keys" (type-err-p topk-bad1) (show topk-bad1))
+       (check "top-k rejects i64 vals" (type-err-p topk-bad2) (show topk-bad2))
+       (check "dict-filter-hist rejects i64 codes" (type-err-p dict-bad) (show dict-bad)))))
+
+;; Verify negative/wrapped out_cnt never writes before out_idx/x_out/y_out (NEON-C3).
+(def- check-neg-out-cnt (gctx) -> i64 (!io !fs !fs-ro !net !try)
+  (let* ((sess (ge/dwgpuctx-sess gctx))
+         (k21 (match (gk/dw-gpu-semi-anti-filter-kernel) ((res/Ok k) (int (cdr (rt/rt-kernel-load sess k)))) ((res/Err e) (error (s/dw-err-msg e)))))
+         (k22 (match (gk/dw-gpu-vram-feature-norm-f32-kernel) ((res/Ok k) (int (cdr (rt/rt-kernel-load sess k)))) ((res/Err e) (error (s/dw-err-msg e)))))
+         (fk (int (cdr (rt/rt-upload-i32 sess (i32-vec-from-list (list 0 1 2 3))))))
+         (bs (int (cdr (rt/rt-upload-i32 sess (i32-vec-from-list (list 15))))))
+         (oi (int (cdr (rt/rt-fill sess 'i32 4 777))))
+         (oc1 (int (cdr (rt/rt-upload-i32 sess (i32-vec-from-list (list -10))))))
+         (kl1 (rt/rt-kernel-launch sess k21 (list 1) (list 256) t
+                (list (list 'r 'i32 fk) (list 'r 'i32 bs) (list 'w 'i32 oi) (list 'w 'i32 oc1)
+                      (list 's 'i64 4) (list 's 'i64 32) (list 's 'i64 4) (list 's 'i32 0))))
+         (_s1 (ge/dw-gpu-sync gctx))
+         (di (i32-list (cdr (rt/rt-download-i32 sess oi)) 0 nil))
+         (ep (int (cdr (rt/rt-fill sess 'f64 4 10.0))))
+         (dc (int (cdr (rt/rt-fill sess 'f64 4 0.1))))
+         (tx (int (cdr (rt/rt-fill sess 'f32 4 0.05))))
+         (st (int (cdr (rt/rt-fill sess 'f32 8 1.0))))
+         (xo (int (cdr (rt/rt-fill sess 'f32 16 99.0))))
+         (yo (int (cdr (rt/rt-fill sess 'f32 4 88.0))))
+         (oc2 (int (cdr (rt/rt-upload-i32 sess (i32-vec-from-list (list -10))))))
+         (kl2 (rt/rt-kernel-launch sess k22 (list 1) (list 256) t
+                (list (list 'r 'i32 fk) (list 'r 'i32 fk) (list 'r 'f64 ep) (list 'r 'f64 dc) (list 'r 'f32 tx)
+                      (list 'r 'f32 st) (list 'w 'f32 xo) (list 'w 'f32 yo) (list 'w 'i32 oc2)
+                      (list 's 'i64 4) (list 's 'i32 0) (list 's 'i64 4))))
+         (_s2 (ge/dw-gpu-sync gctx))
+         (dy (cdr (rt/rt-download-f32 sess yo)))
+         (_f (progn (rt/rt-free sess oc2) (rt/rt-free sess yo) (rt/rt-free sess xo) (rt/rt-free sess st)
+                    (rt/rt-free sess tx) (rt/rt-free sess dc) (rt/rt-free sess ep)
+                    (rt/rt-free sess oc1) (rt/rt-free sess oi) (rt/rt-free sess bs) (rt/rt-free sess fk))))
+    (+ (check "semi-anti neg out_cnt has zero checked fault" (and (eq (car kl1) 'ok) (= (int (cdr kl1)) 0)) kl1)
+       (check "semi-anti neg out_cnt does not overwrite out_idx" (equal di (list 777 777 777 777)) di)
+       (check "vram-norm neg out_cnt has zero checked fault" (and (eq (car kl2) 'ok) (= (int (cdr kl2)) 0)) kl2)
+       (check "vram-norm neg out_cnt does not overwrite y_out" (f64= (f32-vec-ref dy 0) 88.0) (f32-vec-ref dy 0)))))
+
+;; Verify dw-ann-topk-filtered validates column indices, column types, and query dimension (NEON-H6).
+(def- check-ml-bridge-validation () -> i64 !io
+  (let* ((sc (match (s/dw-make-schema "emb_t"
+                      (s/dw-pvec-from-list
+                        (list (s/make-dwcoldef "id" (s/DwI64) nil)
+                              (s/make-dwcoldef "emb" (s/DwFixedF32 2) nil)
+                              (s/make-dwcoldef "tag" (s/DwI32) nil)))
+                      (pvec-empty))
+               ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+         (ch (c/make-dwchunk 2
+               (s/dw-pvec-from-list
+                 (list (c/ChunkI64 (i64-vec-from-list (list 10 20)) nil)
+                       (c/ChunkFixedF32 2 (f32-vec-from-list (list 1.0 0.0 0.0 2.0)) nil)
+                       (c/ChunkI32 (i32-vec-from-list (list 1 2)) nil)))))
+         (st (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc (pvec-push (pvec-empty) ch) 0))
+         (tbl (c/dw-table-from-stripes sc (pvec-push (pvec-empty) st)))
+         (q2 (f32-vec-from-list (list 0.0 1.0)))
+         (q3 (f32-vec-from-list (list 0.0 1.0 2.0)))
+         (r-oob1 (mlb/dw-ann-topk-filtered tbl -1 1 q2 nil 1))
+         (r-oob2 (mlb/dw-ann-topk-filtered tbl 0 3 q2 nil 1))
+         (r-bad-id (mlb/dw-ann-topk-filtered tbl 2 1 q2 nil 1))
+         (r-bad-emb (mlb/dw-ann-topk-filtered tbl 0 2 q2 nil 1))
+         (r-bad-dim (mlb/dw-ann-topk-filtered tbl 0 1 q3 nil 1))
+         (r-ok (mlb/dw-ann-topk-filtered tbl 0 1 q2 nil 1)))
+    (+ (check "ml_bridge rejects negative id-col" (invalid-arg-p r-oob1) (show r-oob1))
+       (check "ml_bridge rejects emb-col >= ncols" (invalid-arg-p r-oob2) (show r-oob2))
+       (check "ml_bridge rejects non-I64 id-col" (type-err-p r-bad-id) (show r-bad-id))
+       (check "ml_bridge rejects non-FixedF32 emb-col" (type-err-p r-bad-emb) (show r-bad-emb))
+       (check "ml_bridge rejects query dim mismatch" (invalid-arg-p r-bad-dim) (show r-bad-dim))
+       (check "ml_bridge valid top-1 returns id 20"
+         (match r-ok ((res/Ok xs) (and (= (len xs) 1) (= (car (car xs)) 20))) (_ nil)) (show r-ok)))))
+
+;; Verify dw-ann-topk-filtered skips rows where either id-col or emb-col is NULL (SOL-14).
+(def- check-ml-bridge-nulls () -> i64 !io
+  (let* ((sc (match (s/dw-make-schema "emb_null"
+                      (s/dw-pvec-from-list
+                        (list (s/make-dwcoldef "id" (s/DwI64) t)
+                              (s/make-dwcoldef "emb" (s/DwFixedF32 2) t)))
+                      (pvec-empty))
+               ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+         (id-bm (i64-vec-from-list (list 14)))
+         (emb-bm (i64-vec-from-list (list 13)))
+         (ch (c/make-dwchunk 4
+               (s/dw-pvec-from-list
+                 (list (c/ChunkI64 (i64-vec-from-list (list 999 10 20 30)) id-bm)
+                       (c/ChunkFixedF32 2
+                         (f32-vec-from-list (list 100.0 100.0 200.0 200.0 0.0 2.0 1.0 1.0)) emb-bm)))))
+         (st (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc (pvec-push (pvec-empty) ch) 0))
+         (tbl (c/dw-table-from-stripes sc (pvec-push (pvec-empty) st)))
+         (q (f32-vec-from-list (list 0.0 1.0)))
+         (r (mlb/dw-ann-topk-filtered tbl 0 1 q nil 10)))
+    (check "ml_bridge skips NULL id and NULL embedding rows"
+      (match r
+        ((res/Ok xs)
+         (and (= (len xs) 2)
+              (= (car (car xs)) 20)
+              (f64= (cdr (car xs)) 2.0)
+              (= (car (car (cdr xs))) 30)
+              (f64= (cdr (car (cdr xs))) 1.0)))
+        (_ nil))
+      (show r))))
+
+;; Verify dw-gpu-ht-build fmix32 matches dw_gpu_hash_join_agg_f64 kernel probe on CPU runtime (OPUS-1/SOL-1).
+(def- check-gpu-hash-join-parity (gctx) -> i64 (!io !fs !fs-ro !net !try)
+  (let* ((bkeys (i32-vec-from-list (list 2 100 200 2 -5 42)))
+         (bmult (f64-vec-from-list (list 1.5 2.0 3.0 0.5 4.0 10.0)))
+         (ht-res (ge/dw-gpu-ht-build bkeys bmult 16)))
+    (match ht-res
+      ((res/Err e) (check "gpu-ht-build cap 16" nil (s/dw-err-msg e)))
+      ((res/Ok pr)
+       (let* ((hk-col (match (ge/dw-gpu-upload-i32 gctx (car pr)) ((res/Ok c) c) ((res/Err e) (error (s/dw-err-msg e)))))
+              (hm-col (match (ge/dw-gpu-upload-f64 gctx (cdr pr)) ((res/Ok c) c) ((res/Err e) (error (s/dw-err-msg e)))))
+              (fk-col (col-i32 gctx (list 2 100 999 -5 42 -1 200 2)))
+              (ep-col (col-f64 gctx (list 10.0 20.0 50.0 10.0 5.0 100.0 10.0 10.0)))
+              (dc-col (col-f64 gctx (list 0.1 0.0 0.0 0.5 0.0 0.0 0.2 0.0)))
+              (jr (ge/dw-gpu-hash-join-agg-exec gctx fk-col ep-col dc-col hk-col hm-col 8)))
+         (check "gpu hash-join fmix32 build/probe parity = 172.0"
+           (match jr ((res/Ok v) (and (f64> (f64- v 172.0) -1.0e-9) (f64< (f64- v 172.0) 1.0e-9))) (_ nil))
+           (show jr)))))))
+
+;; Smoke/contract tests for dw.gpu_ml_bridge and dw.gpu_multi on CPU runtime (NEON-M6).
+(def- check-gpu-ml-and-multi (gctx) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((ml-res (gml/dw-gpu-ml-open gctx))
+         (f1 (match ml-res
+               ((res/Ok mctx)
+                (match (gml/dw-gpu-ml-close mctx)
+                  ((res/Ok _) 0)
+                  ((res/Err e) (check "gpu_ml_bridge close" nil (s/dw-err-msg e)))))
+               ((res/Err e) (check "gpu_ml_bridge open" nil (s/dw-err-msg e)))))
+         (empty-mg (gmu/dw-mgpu-open (daemon-bin) "cpu" (pvec-empty) 2))
+         (f2 (check "gpu_multi rejects empty dev-ids" (invalid-arg-p empty-mg) (show empty-mg)))
+         (f3 (match (gmu/dw-mgpu-open (daemon-bin) "cpu" (pvec-push (pvec-empty) 0) 2)
+               ((res/Err e) (check "gpu_multi open 1 cpu dev" nil (s/dw-err-msg e)))
+               ((res/Ok cl)
+                (let* ((sr (gmu/dw-mgpu-synth-shards cl 16))
+                       (ok (match sr
+                             ((res/Err e) (check "gpu_multi synth-shards" nil (s/dw-err-msg e)))
+                             ((res/Ok shs)
+                              (let* ((q6 (gmu/dw-mgpu-q6-exec shs 100 200 50 0.0 1.0))
+                                     (_fr (gmu/dw-mgpu-free-shards shs)))
+                                (check "gpu_multi q6 exec returns Ok"
+                                  (match q6 ((res/Ok _) t) (_ nil)) (show q6))))))
+                       (_cl (gmu/dw-mgpu-close cl)))
+                  ok)))))
+    (+ f1 f2 f3)))
 
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((gctx (match (ge/dw-gpu-open (daemon-bin) "cpu" 0 4) ((res/Ok c) c) ((res/Err e) (error (s/dw-err-msg e)))))
@@ -137,7 +301,13 @@
                    (check "dict histogram"
                      (match dict ((res/Ok h) (equal (i32-list h 0 nil) (list 1 0 1))) (_ nil)) (show dict))
                    (check "dict histogram past the column end is refused" (invalid-arg-p dict-long) (show dict-long))
-                   (check-widths gctx wctx (list 1 2 3 4 5 8 12 16 17 32 0 33) 0)))
+                   (check-widths gctx wctx (list 1 2 3 4 5 7 8 12 16 17 32 0 -1 33) 0)
+                   (check-dtype-rejects ectx vals keys codes lut)
+                   (check-neg-out-cnt gctx)
+                   (check-ml-bridge-validation)
+                   (check-ml-bridge-nulls)
+                   (check-gpu-hash-join-parity gctx)
+                   (check-gpu-ml-and-multi gctx)))
          (_c (ge/dw-gpu-close gctx)))
     (if (= fails 0)
       (progn (print "DW_R78_CPU_OK ALL_TESTS_PASSED") 0)

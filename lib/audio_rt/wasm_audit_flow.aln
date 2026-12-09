@@ -8,7 +8,7 @@
 ;;; unconditional release publication ordering, loop-exit termination, and zero trailing instructions past `end`.
 (module audio_rt.wasm_audit_flow
   (export
-    AVal AConst APtr AParamDst AOth
+    AVal AConst ABound APtr AParamDst AOth
     FlowRes make-flowres flowres-errs
     flowres-prod-ld flowres-prod-st flowres-cons-ld flowres-cons-st flowres-pos-ld flowres-pos-st
     flowres-saw-magic flowres-saw-init flowres-saw-pm flowres-saw-ts flowres-saw-bs flowres-saw-l2p
@@ -22,9 +22,9 @@
   (import audio_rt.wasm_layout :as wl)
   (import audio_rt.wasm_dec :as wd)
 
-  ;; Abstract stack/local provenance: exact unsigned 32-bit constant, proven region pointer `[lo, hi)`,
-  ;; proven read-only `param_meta[id].dst` destination, or unknown value.
-  (data AVal (AConst (u i64)) (APtr (lo i64) (hi i64)) (AParamDst) (AOth))
+  ;; Abstract stack/local provenance: exact unsigned 32-bit constant, proven non-negative bounded offset
+  ;; `0 <= v <= hi`, proven region pointer `[lo, hi)`, proven read-only `param_meta[id].dst`, or unknown value.
+  (data AVal (AConst (u i64)) (ABound (hi i64)) (APtr (lo i64) (hi i64)) (AParamDst) (AOth))
 
   ;; Control-frame entry preserving pre-branch and branch-target local provenance for sound CFG merges.
   ;; `kind`: 0=fn, 1=block, 2=loop, 3=if, 4=else.
@@ -301,9 +301,29 @@
           (iv-overlaps a0 a1 co (fx+ co 4))
           (iv-overlaps a0 a1 qo (fx+ qo 4)))))
 
+  ;; Find the slab/const region `[lo, hi)` containing byte address `off`, or nil.
+  (def- find-region-containing ((p sc/Program) (wml wl/WasmMemLayout) (rs (list ir/Region)) (off i64))
+      -> (? (pair i64 i64))
+    (if (null rs) nil
+      (let* ((r (car rs))
+             (a (wl/wasm-region-addr p wml (ir/region-name r)))
+             (e (fx+ a (ir/region-bytes r))))
+        (if (and (fx>= off a) (fx< off e)) (cons a e) (find-region-containing p wml (cdr rs) off)))))
+
+  ;; True when `off` lies inside any crossfade history region `hist_*` of `p` (must always use proven bounded offset).
+  (def- in-xf-hist-p ((p sc/Program) (wml wl/WasmMemLayout) (bs (list sc/BankSpec)) (off i64)) -> bool
+    (if (null bs) nil
+      (let* ((b (car bs)) (sh (sc/bank-xf-hist-region b)))
+        (if (equal sh "")
+          (in-xf-hist-p p wml (cdr bs) off)
+          (let* ((a (wl/wasm-region-addr p wml sh))
+                 (r (ir/kernel-find-region (sc/program-kernel p) sh))
+                 (e (fx+ a (if (null r) 0 (ir/region-bytes r)))))
+            (or (and (fx>= off a) (fx< off e)) (in-xf-hist-p p wml (cdr bs) off)))))))
+
   ;; Check abstract address `addr-v` bounds, alignment, atomicity, shared header exclusivity, and entry permissions.
   (def- check-mem-addr ((nm str) (is-st bool) (is-at bool) (al i64) (off i64) (w i64) (addr-v AVal)
-                        (wml wl/WasmMemLayout) (shared bool) (wivs (list (pair i64 i64)))) -> str
+                        (p sc/Program) (wml wl/WasmMemLayout) (shared bool) (wivs (list (pair i64 i64)))) -> str
     (let* ((sbase (wl/wasmmemlayout-slab-base wml))
            (send (fx+ sbase (wl/wasmmemlayout-slab-bytes wml)))
            (mem-end (fx* (wl/wasmmemlayout-pages wml) (wl/WASM-PAGE-BYTES)))
@@ -356,6 +376,28 @@
            ((and is-st (not (or (equal nm "init") (equal nm "param_set") (equal nm "process"))))
             (cat nm ": param_meta dst store disallowed in this entry"))
            (t "")))
+        ((ABound hi)
+         (let* ((eff-end (fx+ off (fx+ hi w)))
+                (reg-iv (if (and (fx>= off sbase) (fx< off send))
+                          (find-region-containing p wml (ir/kernel-regions (sc/program-kernel p)) off)
+                          nil)))
+           (cond
+             (is-at (cat nm ": atomic access must use static base 0"))
+             ((or (fx< off 0) (fx< hi 0) (fx> eff-end mem-end))
+              (cat nm ": bounded dynamic access [" (str off) "," (str eff-end) ") out of memory bounds"))
+             ((and (fx>= off sbase) (not (fx= (fxmod off ab) 0)))
+              (cat nm ": bounded dynamic access base " (str off) " is not aligned to " (str ab)))
+             ((and (not is-at) shared (overlaps-hdr-atomics off eff-end sbase))
+              (cat nm ": plain bounded access overlaps header atomic word in shared module"))
+             ((and is-st (fx< off sbase))
+              (cat nm ": bounded store targets read-only area [0, slab_base)"))
+             ((and is-st (not (iv-in-any off eff-end wivs)))
+              (cat nm ": bounded store [" (str off) "," (str eff-end) ") outside permitted entry write regions"))
+             ((and (not (equal nm "init")) (not (null reg-iv)) (fx> eff-end (cdr reg-iv)))
+              (cat nm ": bounded dynamic access [" (str off) "," (str eff-end) ") exceeds target region bounds"))
+             ((and (not is-st) (equal nm "process") (fx> eff-end send))
+              (cat nm ": process bounded load reads host staging"))
+             (t ""))))
         ((AOth)
          (cond
            (is-at (cat nm ": atomic access must use static base 0"))
@@ -365,6 +407,8 @@
             (cat nm ": dynamic region base offset " (str off) " is not aligned to " (str ab)))
            ((and (not is-at) shared (overlaps-hdr-atomics off (fx+ off w) sbase))
             (cat nm ": plain dynamic access base overlaps header atomic word in shared module (offset=" (str off) ")"))
+           ((and (equal nm "process") (in-xf-hist-p p wml (sc/program-banks p) off))
+            (cat nm ": unproven dynamic offset into crossfade history region (missing mask/bound)"))
            ((and is-st (fx< off sbase))
             (cat nm ": unproven dynamic store with base offset " (str off) " < slab_base"))
            ((and is-st (not (iv-in-any off (fx+ off w) wivs)))
@@ -427,7 +471,7 @@
                ((and is-st (equal nm "position")) (cat nm ": position must not perform memory stores"))
                (t "")))
            (addr-err (if (not (equal base-err "")) base-err
-                       (check-mem-addr nm is-st is-at al off w addr-v wml shared wivs)))
+                       (check-mem-addr nm is-st is-at al off w addr-v p wml shared wivs)))
            (st1 (add-err st addr-err))
            (eff-opt (match addr-v ((AConst u) (fx+ u off)) (_ -1)))
            (uncond (and (fx= (fst-loop-d st1) 0) (fx= (fst-if-d st1) 0) (fx= (fst-blk-d st1) 0) (not (fst-dead st1))))
@@ -478,6 +522,25 @@
            ((APtr l2 h2) (APtr (if (fx< l1 l2) l1 l2) (if (fx> h1 h2) h1 h2)))
            (_ (AOth))))
         (_ (AOth)))))
+
+  ;; Narrow local provenance on fall-through of `br_if` after `local.get k; i32.const c; i32.ge_u / i32.gt_u`.
+  (def- narrow-brif-lp ((v (vec wd/WInsn)) (idx i64) (lp (vec AVal)) (dead bool)) -> (vec AVal)
+    (if (or dead (fx< idx 3)) lp
+      (match (at v (fx- idx 3))
+        ((wd/WiLocalGet lk)
+         (if (or (fx< lk 0) (fx>= lk (len lp))) lp
+           (match (at v (fx- idx 2))
+             ((wd/WiI32Const _ c)
+              (if (fx<= c 0) lp
+                (match (at v (fx- idx 1))
+                  ((wd/WiOp op)
+                   (cond
+                     ((fx= op (we/OP-I32-GE-U)) (vec-set lp lk (ABound (fx- c 1))))
+                     ((fx= op (we/OP-I32-GT-U)) (vec-set lp lk (ABound c)))
+                     (t lp)))
+                  (_ lp))))
+             (_ lp))))
+        (_ lp))))
 
   ;; Handle structured control-flow instructions with sound local-provenance save/merge/havoc and unreachable tracking.
   (def- step-ctrl ((nm str) (v (vec wd/WInsn)) (idx i64) (n i64) (ins wd/WInsn) (st FSt)) -> FSt
@@ -567,9 +630,10 @@
                        (fst-errs st))
              (if (equal (cdr pr) "") "" (cat nm ": " (cdr pr))))))
         ((wd/WiBrIf d)
-         (let* ((s1 (cdr (pop1 astk))) (pr (mark-branch cstk d t lprov dead)))
+         (let* ((s1 (cdr (pop1 astk))) (pr (mark-branch cstk d t lprov dead))
+                (lp-ft (narrow-brif-lp v idx lprov dead)))
            (add-err
-             (make-fst s1 lprov (car pr) (fst-loop-d st) (fst-if-d st) (fst-blk-d st) dead (fst-drain-2back-used st)
+             (make-fst s1 lp-ft (car pr) (fst-loop-d st) (fst-if-d st) (fst-blk-d st) dead (fst-drain-2back-used st)
                        (fst-saw-pub-init st) (fst-saw-pub-prod st) (fst-saw-pub-pos st) (fst-saw-pub-cons st)
                        (fst-saw-at-prod-ld st) (fst-saw-at-cons-ld st) (fst-saw-at-pos-ld st)
                        (fst-saw-at-prod-st st) (fst-saw-at-cons-st st) (fst-saw-at-pos-st st)
@@ -668,6 +732,30 @@
           ((wd/WiOp op)
            (cond
              ((not (allowed-core-op-p op)) (add-err st (cat nm ": forbidden core opcode " (str op))))
+             ((fx= op (we/OP-I32-AND))
+              (let* ((pb (pop1 astk)) (pa (pop1 (cdr pb)))
+                     (rv (match (car pa)
+                           ((AConst a)
+                            (match (car pb)
+                              ((AConst b) (AConst (fxand a b)))
+                              (_ (if (fx>= a 0) (ABound a) (AOth)))))
+                           (_ (match (car pb) ((AConst b) (if (fx>= b 0) (ABound b) (AOth))) (_ (AOth)))))))
+                (with-astk st (cons rv (cdr pa)))))
+             ((fx= op (we/OP-I32-SHL))
+              (let* ((pb (pop1 astk)) (pa (pop1 (cdr pb)))
+                     (rv (match (car pa)
+                           ((ABound hi)
+                            (match (car pb)
+                              ((AConst sh)
+                               (if (and (fx>= sh 0) (fx<= sh 4) (fx>= hi 0) (fx<= hi 33554432))
+                                 (ABound (fxshl hi sh)) (AOth)))
+                              (_ (AOth))))
+                           ((AConst a)
+                            (match (car pb)
+                              ((AConst sh) (if (and (fx>= sh 0) (fx<= sh 31)) (AConst (fxand (fxshl a sh) 4294967295)) (AOth)))
+                              (_ (AOth))))
+                           (_ (AOth)))))
+                (with-astk st (cons rv (cdr pa)))))
              ((fx= op (we/OP-I32-ADD))
               (let* ((pb (pop1 astk)) (pa (pop1 (cdr pb)))
                      (rv (match (car pa)

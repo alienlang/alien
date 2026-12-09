@@ -20,6 +20,7 @@
 ;;; and f32 or 16-bit bias. Safety: zero bra.uni, 0 stack, 0 spills, 0 warnings under ptxas -v (sm_80..120).
 
 (module ml.cuda_dcn_tc_dyn
+  (import ml.cuda_dcn_tc_bwd :as tbwd)
   (export DcnTcDynCfg make-dcntcdyncfg dcntcdyncfg-p dcntcdyncfg-b dcntcdyncfg-d dcntcdyncfg-layers
           dcntcdyncfg-prec dcntcdyncfg-train dcntcdyncfg-tb dcntcdyncfg-bias-dt
           DcnTcDynKSpec make-dcntcdynkspec dcntcdynkspec-p dcntcdynkspec-name dcntcdynkspec-ptx
@@ -36,7 +37,8 @@
           dcn-tc-dyn-ptx-module
           dcn-tc-dyn-fwd-ptx dcn-tc-dyn-fwd-train-ptx dcn-tc-dyn-bwd-dx-ptx dcn-tc-dyn-bwd-prep-ptx
           dcn-tc-dyn-general-fwd-ptx dcn-tc-dyn-general-bwd-dx-ptx
-          dcn-tc-dyn-kernels dcn-tc-dyn-input-keys dcn-tc-dyn-output-keys dcn-tc-dyn-plan-compile!)
+          dcn-tc-dyn-kernels dcn-tc-dyn-kernels-ex dcn-tc-dyn-input-keys dcn-tc-dyn-output-keys
+          dcn-tc-dyn-plan-compile! dcn-tc-dyn-plan-compile-ex!)
 
   ;; ---------------------------------------------------------------------------
   ;; Configuration, Validation & Launch Geometry
@@ -753,78 +755,67 @@
              (ins "cvta.to.global.u64 %rd5, %rd5") (ins "cvta.to.global.u64 %rd7, %rd7")
              (ins "cvta.to.global.u64 %rd6, %rd6")))))
 
-  ;; Emits one pass (p in {0, 1}) of the 2-pass 0-bank-conflict SMEM-staged 128-bit epilogue (64x128 rows = 34 KiB).
-  (def- tc-epilogue-pass ((dt sym) (mode sym) (bdt sym) (p i64)) -> (list str)
-    (let ((lbl-loop (cat "L_ep_p" (str p)))
-          (lbl-skip (cat "L_ep_pk" (str p)))
-          (has-bias (or (eq mode 'fwd) (eq mode 'fwd-train))))
+  ;; Emits the 1-pass 0-bank-conflict 64 KiB XOR-swizzled SMEM-staged 128-bit epilogue (2 bar.sync total).
+  ;; Stores all 128x128 FP32 outputs (65,536 B exact fit, 512 B/row, 32 B XOR swizzle (row & 3) << 5) in one pass,
+  ;; overlapping global pointer + bias preload ahead of st.shared.v2.f32 and hoisting the 8-row global byte stride.
+  (def- tc-epilogue ((dt sym) (mode sym) (bdt sym)) -> (list str)
+    (let ((has-bias (or (eq mode 'fwd) (eq mode 'fwd-train))))
       (append
-       ;; Step A: 2x2 warps store 2 mi tiles (64x128 FP32 = 34,816 B <= 65,536 B; row stride 544B).
-       (for-range 0 2
-         (lambda ((ml i64))
-           (let ((mi (fx+ (fx* p 2) ml)) (poff (fx* ml 17408)))
+       (ep-load-ptrs mode)
+       (list (ins "shr.u32 %r64, %r4, 4") (ins "and.b32 %r52, %r4, 15") (ins "shl.b32 %r52, %r52, 3")
+             (ins "add.u32 %r65, %r11, %r52") (ins "setp.lt.u32 %p11, %r65, %r2"))
+       (if has-bias
+         (append (list (ins "@!%p11 bra L_ep_nb")) (ep-preload-bias8 dt bdt) (list "L_ep_nb:"))
+         nil)
+       (list (ins "shr.u32 %r40, %r4, 5") (ins "and.b32 %r42, %r4, 31")
+             (ins "and.b32 %r41, %r40, 1") (ins "shl.b32 %r41, %r41, 6")
+             (ins "shr.u32 %r40, %r40, 1") (ins "shl.b32 %r40, %r40, 6")
+             ;; Relative-offset 32B XOR swizzle ((row & 3) << 5) BEFORE adding smem base (%r34).
+             (ins "shr.u32 %r51, %r42, 2") (ins "add.u32 %r50, %r40, %r51")
+             (ins "shl.b32 %r50, %r50, 9")
+             (ins "and.b32 %r53, %r42, 3") (ins "shl.b32 %r53, %r53, 1")
+             (ins "add.u32 %r53, %r53, %r41") (ins "shl.b32 %r53, %r53, 2")
+             (ins "add.u32 %r50, %r50, %r53")
+             (ins "and.b32 %r51, %r51, 3") (ins "shl.b32 %r51, %r51, 5")
+             (ins "xor.b32 %r50, %r50, %r51")
+             (ins "add.u32 %r66, %r50, %r34")
+             (ins "xor.b32 %r53, %r50, 32") (ins "add.u32 %r67, %r53, %r34")
+             (ins "xor.b32 %r53, %r50, 64") (ins "add.u32 %r68, %r53, %r34")
+             (ins "xor.b32 %r53, %r50, 96") (ins "add.u32 %r69, %r53, %r34"))
+       (for-range 0 4
+         (lambda ((mi i64))
+           (let ((moff (fx* mi 8192)))
              (for-range 0 8
                (lambda ((ni i64))
                  (let ((bf (fx+ (fx* mi 32) (fx* ni 4)))
-                       (base (if (fx< ni 4) "%r66" "%r68")))
-                   (list (ins (cat "st.shared.v2.f32 [" base "+" (str (fx+ poff (fx* ni 32))) "], {" (fg bf) ", " (fg (fx+ bf 1)) "}"))
-                         (ins (cat "st.shared.v2.f32 [" base "+" (str (fx+ poff (fx+ 4352 (fx* ni 32)))) "], {" (fg (fx+ bf 2)) ", " (fg (fx+ bf 3)) "}")))))
+                       (base (rg (fx+ 66 (fxand ni 3))))
+                       (noff (if (fx>= ni 4) 128 0)))
+                   (list (ins (cat "st.shared.v2.f32 [" base "+" (str (fx+ moff noff)) "], {" (fg bf) ", " (fg (fx+ bf 1)) "}"))
+                         (ins (cat "st.shared.v2.f32 [" base "+" (str (fx+ moff (fx+ 4096 noff))) "], {" (fg (fx+ bf 2)) ", " (fg (fx+ bf 3)) "}")))))
                nil)))
          nil)
-       (list (ins "bar.sync 0"))
-       (if (fx= p 0)
-         (append
-          (ep-load-ptrs mode)
-          (list (ins "shr.u32 %r64, %r4, 4") (ins "and.b32 %r52, %r4, 15") (ins "shl.b32 %r52, %r52, 3")
-                (ins "add.u32 %r65, %r11, %r52") (ins "setp.lt.u32 %p11, %r65, %r2")
-                ;; Relative-offset XOR swizzle BEFORE adding smem base (LOW-3).
-                (ins "mul.lo.u32 %r67, %r64, 544") (ins "shl.b32 %r53, %r52, 2") (ins "add.u32 %r67, %r67, %r53")
-                (ins "and.b32 %r53, %r4, 4") (ins "shl.b32 %r53, %r53, 2")
-                (ins "xor.b32 %r69, %r67, 16") (ins "xor.b32 %r67, %r67, %r53") (ins "xor.b32 %r69, %r69, %r53")
-                (ins "add.u32 %r67, %r67, %r34") (ins "add.u32 %r69, %r69, %r34"))
-          (if has-bias
-            (append (list (ins "@!%p11 bra L_ep_nb")) (ep-preload-bias8 dt bdt) (list "L_ep_nb:"))
-            nil))
-         nil)
-       (list ;; Step B: 128 threads read 8x128 stripes (8 iters -> 64 rows; ml = it>>2, sub = it&3).
-             (ins "mov.u32 %r60, 0")
-             (cat lbl-loop ":")
-             (ins "shr.u32 %r52, %r60, 2") (ins "shl.b32 %r52, %r52, 4")
-             (ins "and.b32 %r53, %r60, 3")
-             (ins "shr.u32 %r61, %r53, 1") (ins "shl.b32 %r61, %r61, 6")
-             (ins "and.b32 %r53, %r53, 1") (ins "shl.b32 %r53, %r53, 3")
-             (ins "add.u32 %r61, %r61, %r53") (ins "add.u32 %r61, %r61, %r52")
-             (ins (cat "add.u32 %r61, %r61, " (str (fx* p 32))))
-             (ins "add.u32 %r61, %r61, %r64") (ins "add.u32 %r61, %r61, %r10")
-             (ins "setp.lt.u32 %p12, %r61, %r1") (ins "and.pred %p12, %p12, %p11")
-             (ins (cat "@!%p12 bra " lbl-skip))
-             (ins "mul.lo.u32 %r62, %r60, 4352")
-             (ins "add.u32 %r63, %r67, %r62") (ins "ld.shared.v4.f32 {%f128, %f129, %f130, %f131}, [%r63]")
-             (ins "add.u32 %r63, %r69, %r62") (ins "ld.shared.v4.f32 {%f132, %f133, %f134, %f135}, [%r63]")
+       (list (ins "bar.sync 0")
+             ;; Step B: 128 threads read 8x128 stripes (16 iters -> all 128 rows; +4096 B/iter).
+             (ins "shl.b32 %r67, %r64, 9") (ins "shl.b32 %r53, %r52, 2") (ins "add.u32 %r67, %r67, %r53")
+             (ins "and.b32 %r53, %r64, 3") (ins "shl.b32 %r53, %r53, 5")
+             (ins "xor.b32 %r67, %r67, %r53") (ins "add.u32 %r67, %r67, %r34")
+             (ins "add.u32 %r61, %r10, %r64")
              (ins "mul.wide.u32 %rd23, %r61, %r2") (ins "cvt.u64.u32 %rd22, %r65")
-             (ins "add.u64 %rd23, %rd23, %rd22") (ins "shl.b64 %rd23, %rd23, 1"))
+             (ins "add.u64 %rd23, %rd23, %rd22") (ins "shl.b64 %rd23, %rd23, 1")
+             (ins "cvt.u64.u32 %rd21, %r2") (ins "shl.b64 %rd21, %rd21, 4")
+             (ins "mov.u32 %r60, 0")
+             "L_ep1:"
+             (ins "setp.lt.u32 %p12, %r61, %r1") (ins "and.pred %p12, %p12, %p11")
+             (ins "@!%p12 bra L_ep1_sk")
+             (ins "shl.b32 %r62, %r60, 12") (ins "add.u32 %r63, %r67, %r62")
+             (ins "ld.shared.v4.f32 {%f128, %f129, %f130, %f131}, [%r63]")
+             (ins "ld.shared.v4.f32 {%f132, %f133, %f134, %f135}, [%r63+16]"))
        (ep-vec8-body dt mode)
-       (list (cat lbl-skip ":")
-             (ins "add.u32 %r60, %r60, 1") (ins "setp.lt.u32 %p10, %r60, 8")
-             (ins (cat "@%p10 bra " lbl-loop)))
-       (if (fx= p 0) (list (ins "bar.sync 0")) nil))))
-
-  ;; Emits the 2-pass 0-bank-conflict SMEM-staged 128-bit coalesced epilogue (3 bar.sync total).
-  (def- tc-epilogue ((dt sym) (mode sym) (bdt sym)) -> (list str)
-    (append
-     (list (ins "shr.u32 %r40, %r4, 5") (ins "and.b32 %r42, %r4, 31")
-           (ins "and.b32 %r41, %r40, 1") (ins "shl.b32 %r41, %r41, 6")
-           (ins "shr.u32 %r40, %r40, 1") (ins "shl.b32 %r40, %r40, 4")
-           ;; Warp store bases: relative offset first, XOR 16 BEFORE + smem (LOW-3).
-           (ins "shr.u32 %r51, %r42, 2") (ins "add.u32 %r50, %r40, %r51")
-           (ins "mul.lo.u32 %r50, %r50, 544")
-           (ins "and.b32 %r51, %r42, 3") (ins "shl.b32 %r51, %r51, 1")
-           (ins "add.u32 %r51, %r51, %r41") (ins "shl.b32 %r51, %r51, 2")
-           (ins "add.u32 %r50, %r50, %r51")
-           (ins "add.u32 %r66, %r50, %r34")
-           (ins "xor.b32 %r50, %r50, 16") (ins "add.u32 %r68, %r50, %r34"))
-     (for-range 0 2 (lambda ((p i64)) (tc-epilogue-pass dt mode bdt p)) nil)
-     (list (ins "ret"))))
+       (list "L_ep1_sk:"
+             (ins "add.u32 %r61, %r61, 8") (ins "add.u64 %rd23, %rd23, %rd21")
+             (ins "add.u32 %r60, %r60, 1") (ins "setp.lt.u32 %p10, %r60, 16")
+             (ins "@%p10 bra L_ep1")
+             (ins "ret")))))
 
   ;; Emits the element-aligned / unaligned-(N,K) scalar tile fallback for a fast 128x128 TC kernel.
   ;; Thread tid.x computes column n0 + tid.x across rows m0..m0+127 on the exact same 1D CTA grid.
@@ -1245,16 +1236,26 @@
                                  (if ta "1" "0") (if tb "1" "0") (str dt))
                            " ")))
 
+  ;; Emits a cuBLASLt LT_GEMM_ACC (beta = 1 residual add) plan op for backward dX on layers l > 0.
+  (def- pe-lt-gemm-acc ((p Pe) (a str) (b str) (c str) (m i64) (n i64) (k i64) (ta bool) (tb bool) (dt sym)) -> Pe
+    (pe-add p (string-join (list "LT_GEMM_ACC" "none" a b "none" c (str m) (str n) (str k)
+                                 (if ta "1" "0") (if tb "1" "0") (str dt))
+                           " ")))
+
+  ;; True when backward prep should use the 8-warp SMEM-reduced kernel (wide 16B-aligned hidden dim).
+  (def- use-prep8w-p ((fast bool) (d i64)) -> bool
+    (and fast (fx>= d 512)))
+
   ;; Wraps one kernel entry into a DcnTcDynKSpec.
   (def- kspec ((name str) (entry (list str)) (blk i64) (dyn-smem i64)) -> DcnTcDynKSpec
     (make-dcntcdynkspec name (dcn-tc-dyn-ptx-module (list entry) (fx> dyn-smem 0)) blk dyn-smem))
 
-  ;; Every PTX kernel required by dcn-tc-dyn-plan-compile! for cfg.
-  (def dcn-tc-dyn-kernels ((c DcnTcDynCfg)) -> (list DcnTcDynKSpec)
+  ;; Every PTX kernel required by dcn-tc-dyn-plan-compile-ex! for cfg (det-dx forces custom bwd_dx on l > 0).
+  (def dcn-tc-dyn-kernels-ex ((c DcnTcDynCfg) (det-dx bool)) -> (list DcnTcDynKSpec)
     (let* ((_c (check-cfg! "dcn-tc-dyn-kernels" c))
            (dt (dcntcdyncfg-prec c)) (bdt (dcntcdyncfg-bias-dt c)) (tb (dcntcdyncfg-tb c))
            (b (dcntcdyncfg-b c)) (d (dcntcdyncfg-d c)) (fast (dcn-tc-dyn-fast-p b d d))
-           (train (dcntcdyncfg-train c)) (vw (bwd-prep-vec-width d))
+           (train (dcntcdyncfg-train c)) (vw (bwd-prep-vec-width d)) (p8w (use-prep8w-p fast d))
            (sm (dcn-tc-dyn-smem-bytes)) (blk (dcn-tc-dyn-block))
            (k-fwd (if fast
                     (if train
@@ -1266,18 +1267,29 @@
         (list k-fwd)
         (let* ((bwd-tb (not tb))
                (k-dx (if fast
-                       (kspec (dcn-tc-dyn-bwd-dx-name dt bwd-tb nil) (dcn-tc-dyn-bwd-dx-ptx dt bwd-tb nil) blk sm)
-                       (kspec (dcn-tc-dyn-general-bwd-dx-name dt bwd-tb nil)
-                              (dcn-tc-dyn-general-bwd-dx-ptx dt bwd-tb nil) 256 0)))
+                       (if det-dx
+                         (list (kspec (dcn-tc-dyn-bwd-dx-name dt bwd-tb nil)
+                                      (dcn-tc-dyn-bwd-dx-ptx dt bwd-tb nil) blk sm))
+                         nil)
+                       (list (kspec (dcn-tc-dyn-general-bwd-dx-name dt bwd-tb nil)
+                                    (dcn-tc-dyn-general-bwd-dx-ptx dt bwd-tb nil) 256 0))))
                (k-dx2 (if fast
                         (kspec (dcn-tc-dyn-bwd-dx-name dt bwd-tb t) (dcn-tc-dyn-bwd-dx-ptx dt bwd-tb t) blk sm)
                         (kspec (dcn-tc-dyn-general-bwd-dx-name dt bwd-tb t)
                                (dcn-tc-dyn-general-bwd-dx-ptx dt bwd-tb t) 256 0)))
-               (k-p0 (kspec (dcn-tc-dyn-bwd-prep-name dt nil vw) (dcn-tc-dyn-bwd-prep-ptx dt nil vw) 256 0))
-               (k-p1 (kspec (dcn-tc-dyn-bwd-prep-name dt t vw) (dcn-tc-dyn-bwd-prep-ptx dt t vw) 256 0)))
+               (k-p0 (if p8w
+                       (kspec (tbwd/dcn-tc-bwd-prep8w-name dt nil) (tbwd/dcn-tc-bwd-prep8w-ptx dt nil) 256 0)
+                       (kspec (dcn-tc-dyn-bwd-prep-name dt nil vw) (dcn-tc-dyn-bwd-prep-ptx dt nil vw) 256 0)))
+               (k-p1 (if p8w
+                       (kspec (tbwd/dcn-tc-bwd-prep8w-name dt t) (tbwd/dcn-tc-bwd-prep8w-ptx dt t) 256 0)
+                       (kspec (dcn-tc-dyn-bwd-prep-name dt t vw) (dcn-tc-dyn-bwd-prep-ptx dt t vw) 256 0))))
           (if (fx= (dcntcdyncfg-layers c) 1)
             (list k-fwd k-dx2 k-p0)
-            (list k-fwd k-dx k-dx2 k-p0 k-p1))))))
+            (append (list k-fwd) k-dx (list k-dx2 k-p0 k-p1)))))))
+
+  ;; Every PTX kernel required by dcn-tc-dyn-plan-compile! for cfg (default LT_GEMM_ACC on l > 0).
+  (def dcn-tc-dyn-kernels ((c DcnTcDynCfg)) -> (list DcnTcDynKSpec)
+    (dcn-tc-dyn-kernels-ex c nil))
 
   ;; Builds layer parameter keys ("w.0" "b.0" ... "w.(L-1)" "b.(L-1)").
   (def- layer-param-keys ((i i64) (l i64) (pre-w str) (pre-b str) (acc (list str))) -> (list str)
@@ -1329,22 +1341,28 @@
         (emit-dcn-fwd-layers c kids refs (fx+ i 1) (rref r-out) p3 (cons cur-ref xs) (cons r-yb ybs)))))
 
   ;; Emits the L-layer DCN-V2 backward pass from layer l down to 0.
+  ;; Uses 8-warp SMEM-reduced prep8w for wide aligned D and cuBLASLt LT_GEMM_ACC for dX on layers l > 0
+  ;; (unless det-dx is true, which routes l > 0 dX through the bit-exact custom bwd_dx kernel).
   (def- emit-dcn-bwd-layers ((c DcnTcDynCfg) (kids (map str i64)) (refs (map str str)) (l i64)
                              (g-ref str) (dx0-reg i64) (xs (list str)) (ybs (list i64)) (p Pe)
-                             (dws (list i64)) (dbs (list i64)))
+                             (dws (list i64)) (dbs (list i64)) (det-dx bool))
     -> (pair Pe (pair i64 (pair (list i64) (list i64))))
     (if (fx< l 0)
       (cons p (cons dx0-reg (cons dws dbs)))
       (let* ((dt (dcntcdyncfg-prec c)) (dts (str dt)) (b (dcntcdyncfg-b c)) (d (dcntcdyncfg-d c)) (bd (fx* b d))
              (tb (dcntcdyncfg-tb c)) (bwd-tb (not tb)) (fast (dcn-tc-dyn-fast-p b d d))
-             (vw (bwd-prep-vec-width d)) (first-p (fx= l (fx- (dcntcdyncfg-layers c) 1))) (last-p (fx= l 0))
+             (vw (bwd-prep-vec-width d)) (p8w (use-prep8w-p fast d))
+             (first-p (fx= l (fx- (dcntcdyncfg-layers c) 1))) (last-p (fx= l 0))
              (x0-ref (ref-of refs "x0")) (w-ref (ref-of refs (cat "w." (str l))))
              (xl-ref (car xs)) (yb-ref (rref (car ybs)))
              (p1 (pe-alloc p dt bd nil)) (r-dy (last-reg p1))
              (p2 (if first-p (pe-alloc p1 dt bd nil) p1)) (r-dx0 (if first-p (last-reg p2) dx0-reg))
              (p3 (pe-alloc p2 'f32 d t)) (r-db (last-reg p3))
-             (kp (dcn-tc-dyn-bwd-prep-name dt (not first-p) vw))
-             (p4 (pe-klaunch p3 kids kp (dcn-tc-dyn-bwd-prep-grid-x d) (dcn-tc-dyn-bwd-prep-grid-y b) 256 0
+             (kp (if p8w (tbwd/dcn-tc-bwd-prep8w-name dt (not first-p))
+                   (dcn-tc-dyn-bwd-prep-name dt (not first-p) vw)))
+             (pgx (if p8w (tbwd/dcn-tc-bwd-prep8w-grid-x d) (dcn-tc-dyn-bwd-prep-grid-x d)))
+             (pgy (if p8w (tbwd/dcn-tc-bwd-prep8w-grid-y b d) (dcn-tc-dyn-bwd-prep-grid-y b)))
+             (p4 (pe-klaunch p3 kids kp pgx pgy 256 0
                              (list (cat "r:" dts ":" g-ref) (cat "r:" dts ":" x0-ref)
                                    (cat "r:" dts ":" yb-ref) (cat "w:" dts ":" (rref r-dy))
                                    (cat "w:" dts ":" (rref r-dx0)) (cat "w:f32:" (rref r-db))
@@ -1353,20 +1371,25 @@
                    (pe-lt-gemm p4 (rref r-dy) xl-ref d d b t nil dt)
                    (pe-lt-gemm p4 xl-ref (rref r-dy) d d b t nil dt)))
              (r-dw (last-reg p5))
-             (p6 (pe-alloc p5 dt bd nil)) (r-gprev (last-reg p6))
-             (kdx (if fast (dcn-tc-dyn-bwd-dx-name dt bwd-tb last-p) (dcn-tc-dyn-general-bwd-dx-name dt bwd-tb last-p)))
-             (gx (if fast (dcn-tc-dyn-grid-x b d) (dcn-tc-dyn-general-grid-x d)))
-             (gy (if fast 1 (dcn-tc-dyn-general-grid-y b)))
-             (bx (if fast (dcn-tc-dyn-block) (dcn-tc-dyn-general-block)))
-             (sm (if fast (dcn-tc-dyn-smem-bytes) 0))
-             (dx-args (append (list (cat "r:" dts ":" (rref r-dy)) (cat "r:" dts ":" w-ref)
-                                    (cat "r:" dts ":" g-ref))
-                              (if last-p (list (cat "r:" dts ":" (rref r-dx0))) nil)
-                              (list (cat "w:" dts ":" (rref r-gprev))
-                                    (cat "s:u32:" (str b)) (cat "s:u32:" (str d)) (cat "s:u32:" (str d)))))
-             (p7 (pe-klaunch p6 kids kdx gx gy bx sm dx-args)))
+             (use-lt-dx (and fast (not last-p) (not det-dx)))
+             (p7 (if use-lt-dx
+                   (pe-lt-gemm-acc p5 (rref r-dy) w-ref g-ref b d d nil bwd-tb dt)
+                   (let* ((p6 (pe-alloc p5 dt bd nil)) (r-gp (last-reg p6))
+                          (kdx (if fast (dcn-tc-dyn-bwd-dx-name dt bwd-tb last-p)
+                                 (dcn-tc-dyn-general-bwd-dx-name dt bwd-tb last-p)))
+                          (gx (if fast (dcn-tc-dyn-grid-x b d) (dcn-tc-dyn-general-grid-x d)))
+                          (gy (if fast 1 (dcn-tc-dyn-general-grid-y b)))
+                          (bx (if fast (dcn-tc-dyn-block) (dcn-tc-dyn-general-block)))
+                          (sm (if fast (dcn-tc-dyn-smem-bytes) 0))
+                          (dx-args (append (list (cat "r:" dts ":" (rref r-dy)) (cat "r:" dts ":" w-ref)
+                                                 (cat "r:" dts ":" g-ref))
+                                           (if last-p (list (cat "r:" dts ":" (rref r-dx0))) nil)
+                                           (list (cat "w:" dts ":" (rref r-gp))
+                                                 (cat "s:u32:" (str b)) (cat "s:u32:" (str d)) (cat "s:u32:" (str d))))))
+                     (pe-klaunch p6 kids kdx gx gy bx sm dx-args))))
+             (r-gprev (if use-lt-dx (last-reg p7) (fx- (last-reg p7) 1))))
         (emit-dcn-bwd-layers c kids refs (fx- l 1) (rref r-gprev) (if last-p r-gprev r-dx0)
-                             (cdr xs) (cdr ybs) p7 (cons r-dw dws) (cons r-db dbs)))))
+                             (cdr xs) (cdr ybs) p7 (cons r-dw dws) (cons r-db dbs) det-dx))))
 
   ;; Interleaves dw and db register lists into (dw.0 db.0 dw.1 db.1 ...).
   (def- interleave-regs ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
@@ -1374,7 +1397,9 @@
       (interleave-regs (cdr a) (cdr b) (cons (car b) (cons (car a) acc)))))
 
   ;; Compiles an L-layer DCN-V2 infer or train model into a CUDA-Graph-capturable PLAN_CREATE body.
-  (def dcn-tc-dyn-plan-compile! ((c DcnTcDynCfg) (kids (map str i64)) (refs (map str str))) -> DcnTcDynPlan
+  ;; When det-dx is true, l > 0 backward dX uses the bit-exact custom bwd_dx kernel instead of LT_GEMM_ACC.
+  (def dcn-tc-dyn-plan-compile-ex! ((c DcnTcDynCfg) (kids (map str i64)) (refs (map str str)) (det-dx bool))
+    -> DcnTcDynPlan
     (let* ((_c (check-cfg! "dcn-tc-dyn-plan-compile!" c))
            (x0-ref (ref-of refs "x0"))
            (fwd (emit-dcn-fwd-layers c kids refs 0 x0-ref (make-pe nil 0) nil nil))
@@ -1383,8 +1408,12 @@
       (if (not (dcntcdyncfg-train c))
         (make-dcntcdynplan (reverse (pe-rev pf)) (list r-fwd-out) (dcn-tc-dyn-output-keys c) (pe-next pf))
         (let* ((bwd (emit-dcn-bwd-layers c kids refs (fx- (dcntcdyncfg-layers c) 1)
-                                         (ref-of refs "d_out") -1 (cdr xs-all) ybs-rev pf nil nil))
+                                         (ref-of refs "d_out") -1 (cdr xs-all) ybs-rev pf nil nil det-dx))
                (pb (car bwd)) (r-dx0 (car (cdr bwd)))
                (dws (car (cdr (cdr bwd)))) (dbs (cdr (cdr (cdr bwd))))
                (out-regs (append (list r-fwd-out r-dx0) (interleave-regs dws dbs nil))))
-          (make-dcntcdynplan (reverse (pe-rev pb)) out-regs (dcn-tc-dyn-output-keys c) (pe-next pb)))))))
+          (make-dcntcdynplan (reverse (pe-rev pb)) out-regs (dcn-tc-dyn-output-keys c) (pe-next pb))))))
+
+  ;; Compiles an L-layer DCN-V2 infer or train model into a CUDA-Graph-capturable PLAN_CREATE body.
+  (def dcn-tc-dyn-plan-compile! ((c DcnTcDynCfg) (kids (map str i64)) (refs (map str str))) -> DcnTcDynPlan
+    (dcn-tc-dyn-plan-compile-ex! c kids refs nil)))

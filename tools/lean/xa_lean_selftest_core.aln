@@ -1639,8 +1639,23 @@
          (call-rej (xal-st-all-rejected-with-p calls needle))
          (val-rej (xal-st-all-rejected-with-p (append values alias) needle))
          (sh "(trait (Sh a) (shw ((x a)) -> str)) (impl (Sh i64) (def shw ((x i64)) -> str \"i\")) (def (bad (a Sh)) ((x a) (s str)) -> a ")
-         (t9c-rej (xal-st-all-rejected-with-p (list (cat sh "(bytes-find-byte s 0 60))") (cat sh "(bytes-find-html-special s 0))"))
-                    "Trait error: return in constrained generic bad expected a, got i64"))
+         (t9c-rej (and (xal-st-all-rejected-with-p
+                         (list (cat sh "(bytes-find-byte s 0 60))") (cat sh "(bytes-find-html-special s 0))")
+                               (cat sh "(crc32-ieee-str 0 s 0 0))")
+                               (cat sh "(crc32-ieee-u8-vec 0 (u8-vec-make 0 0) 0 0))")
+                               (cat sh "(adler32-update 1 s 0 0))")
+                               (cat sh "(adler32-combine 1 1 0))")
+                               (cat sh "(u8-vec-u16-at (u8-vec-make 8 0) 0))")
+                               (cat sh "(u8-vec-u32-at (u8-vec-make 8 0) 0))")
+                               (cat sh "(u8-vec-u56-at (u8-vec-make 8 0) 0))"))
+                         "Trait error: return in constrained generic bad expected a, got i64")
+                       (xal-st-all-rejected-with-p
+                         (list (cat sh "(u8-vec-set-u16 (u8-vec-make 8 0) 0 1))")
+                               (cat sh "(u8-vec-set-u32 (u8-vec-make 8 0) 0 1))")
+                               (cat sh "(u8-vec-set-u56 (u8-vec-make 8 0) 0 1))")
+                               (cat sh "(u8-vec-copy (u8-vec-make 8 0) 0 (u8-vec-make 8 0) 0 0))")
+                               (cat sh "(u8-vec-fill (u8-vec-make 8 0) 0 0 0))"))
+                         "Trait error: return in constrained generic bad expected a, got u8-vec")))
          (pass (and call-rej val-rej good-ok t9c-rej)))
     (xal-st-report "native-primitive-fail-closed" pass
       (if pass

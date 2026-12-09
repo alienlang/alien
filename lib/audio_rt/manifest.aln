@@ -10,8 +10,9 @@
     bundle-cert bundle-manifest bundle-source-sha bundle-header-sha bundle-cert-sha
     WasmBundle make-WasmBundle wbundle-prefix wbundle-stem wbundle-unshared wbundle-shared wbundle-cert
     wbundle-manifest wbundle-unshared-sha wbundle-shared-sha wbundle-cert-sha
+    BusSpec make-busspec busspec-kind busspec-width
     sha256-hex u64-hex json-escape kernel-names kernel-program
-    build-c11-bundle verify-bundle build-wasm-bundle verify-wasm-bundle)
+    build-c11-bundle verify-bundle build-wasm-bundle build-wasm-bundle-buses verify-wasm-bundle)
 
   (import result :as res)
   (import audio_rt.ir :as ir)
@@ -25,6 +26,7 @@
   (import audio_rt.cert :as cert)
   (import audio_rt.cert_emit :as ce)
   (import audio_rt.kernels_w1 :as kw1)
+  (import audio_rt.kernels_w2 :as kw2)
 
   ;; Validated artifact bundle ready for atomic emission to disk.
   (struct ArtBundle
@@ -126,22 +128,27 @@
       (cat "[" acc "]")
       (json-ints (cdr xs) nil (cat acc (if first "" ", ") (str (car xs))))))
 
-  ;; Names of the built-in Wave 1 kernels supported by the CLI driver.
+  ;; Names of the built-in Wave 1 and Wave 2 kernels supported by the CLI driver.
   (def kernel-names () -> (list str)
-    (list "gain_mix" "biquad8" "svf16" "delay"
-          "gain_mix_unfused" "biquad8_unfused" "svf16_unfused" "delay_unfused"))
+    (list "gain_mix" "biquad8" "svf16" "delay" "synth64" "comp_lim"
+          "gain_mix_unfused" "biquad8_unfused" "svf16_unfused" "delay_unfused"
+          "synth64_unfused" "comp_lim_unfused"))
 
-  ;; Resolve a built-in Wave 1 kernel name into its lowered Program.
+  ;; Resolve a built-in kernel name into its lowered Program.
   (def kernel-program ((name str)) -> (res/Result sc/Program str)
     (cond
       ((equal name "gain_mix") (res/Ok (kw1/w1-gain-mix t)))
       ((equal name "biquad8") (res/Ok (kw1/w1-biquad8 t)))
       ((equal name "svf16") (res/Ok (kw1/w2-svf16 t)))
       ((equal name "delay") (res/Ok (kw1/w1-delay t)))
+      ((equal name "synth64") (res/Ok (kw2/w3-synth64 t)))
+      ((equal name "comp_lim") (res/Ok (kw2/w6-comp-lim t)))
       ((equal name "gain_mix_unfused") (res/Ok (kw1/w1-gain-mix nil)))
       ((equal name "biquad8_unfused") (res/Ok (kw1/w1-biquad8 nil)))
       ((equal name "svf16_unfused") (res/Ok (kw1/w2-svf16 nil)))
       ((equal name "delay_unfused") (res/Ok (kw1/w1-delay nil)))
+      ((equal name "synth64_unfused") (res/Ok (kw2/w3-synth64 nil)))
+      ((equal name "comp_lim_unfused") (res/Ok (kw2/w6-comp-lim nil)))
       (t (res/Err (cat "unknown kernel: " name)))))
 
   ;; Compute the exact static call work bound of a validated Program (exact integer string).
@@ -328,8 +335,60 @@
                          ", \"log_to_phys\": " (json-ints (sc/bankspec-log-to-phys b) t "") " }")))
         (json-banks (cdr bs) nil (cat acc (if first "" ", ") entry)))))
 
-  ;; Render the deterministic `adsp-wasm32-bundle-v1` JSON manifest with layout, header, staging, and bank metadata.
+  ;; Ordered bus descriptor declared in `adsp-wasm32-bundle-v1` manifests (sections 5.6 and 8.5).
+  ;; Input kinds: "audio", "capture", "validity" (width 1); output kind: "audio".
+  (struct BusSpec (kind str) (width i64))
+
+  ;; Default single-bus descriptor list when no explicit bus layout is supplied.
+  (def- default-buses ((chans i64)) -> (list BusSpec)
+    (if (fx<= chans 0) nil (list (make-busspec "audio" chans))))
+
+  ;; Validate input bus descriptors against total `chans_in` (returns "" if valid, else error message).
+  (def- check-in-buses ((bs (list BusSpec)) (chans i64) (tot i64) (ncap i64) (nval i64)) -> str
+    (if (null bs)
+      (cond
+        ((not (fx= tot chans)) "input bus widths do not sum to channels_in")
+        ((not (fx= ncap nval)) "capture and validity buses must appear as a matched pair")
+        (t ""))
+      (let* ((b (car bs))
+             (kd (busspec-kind b))
+             (w (busspec-width b)))
+        (cond
+          ((fx<= w 0) "bus width must be positive")
+          ((equal kd "audio") (check-in-buses (cdr bs) chans (fx+ tot w) ncap nval))
+          ((equal kd "capture")
+           (if (fx> ncap 0) "duplicate capture bus" (check-in-buses (cdr bs) chans (fx+ tot w) (fx+ ncap 1) nval)))
+          ((equal kd "validity")
+           (cond
+             ((not (fx= w 1)) "validity bus width must be 1")
+             ((fx> nval 0) "duplicate validity bus")
+             (t (check-in-buses (cdr bs) chans (fx+ tot 1) ncap (fx+ nval 1)))))
+          (t (cat "invalid input bus kind: " kd))))))
+
+  ;; Validate output bus descriptors against total `chans_out`.
+  (def- check-out-buses ((bs (list BusSpec)) (chans i64) (tot i64)) -> str
+    (if (null bs)
+      (if (fx= tot chans) "" "output bus widths do not sum to channels_out")
+      (let ((b (car bs)))
+        (cond
+          ((not (equal (busspec-kind b) "audio")) (cat "invalid output bus kind: " (busspec-kind b)))
+          ((fx<= (busspec-width b) 0) "output bus width must be positive")
+          (t (check-out-buses (cdr bs) chans (fx+ tot (busspec-width b))))))))
+
+  ;; Render ordered bus descriptors as a JSON array with explicit channel offsets.
+  (def- json-bus-list ((bs (list BusSpec)) (off i64) (first bool) (acc str)) -> str
+    (if (null bs)
+      (cat "[" acc "]")
+      (let* ((b (car bs))
+             (w (busspec-width b))
+             (entry (cat "{ \"kind\": " (json-str (busspec-kind b))
+                         ", \"width\": " (str w)
+                         ", \"offset\": " (str off) " }")))
+        (json-bus-list (cdr bs) (fx+ off w) nil (cat acc (if first "" ", ") entry)))))
+
+  ;; Render the deterministic `adsp-wasm32-bundle-v1` JSON manifest with layout, buses, header, staging, and banks.
   (def- render-wasm-manifest ((p sc/Program) (wml wl/WasmMemLayout) (stem str)
+                              (in-buses (list BusSpec)) (out-buses (list BusSpec))
                               (u-sha str) (s-sha str) (c-sha str)) -> str
     (let* ((k (sc/program-kernel p))
            (l (sc/program-layout p))
@@ -350,6 +409,8 @@
                     "  \"slab_align\": " (str (lay/layout-slab-align l)) ",\n"))
            (p2 (cat "  \"channels_in\": " (str (ir/kernel-chans-in k)) ",\n"
                     "  \"channels_out\": " (str (ir/kernel-chans-out k)) ",\n"
+                    "  \"buses\": { \"inputs\": " (json-bus-list in-buses 0 t "")
+                    ", \"outputs\": " (json-bus-list out-buses 0 t "") " },\n"
                     "  \"max_frames\": " (str (ir/kernel-max-frames k)) ",\n"
                     "  \"latency_frames\": " (str (sc/program-latency p)) ",\n"
                     "  \"sample_rates\": " (json-ints (ir/kernel-rates k) t "") ",\n"
@@ -385,15 +446,22 @@
                     "}\n")))
       (cat p1 p2 p3)))
 
-  ;; Validate `p` (must be unfused) and `model-text`, emit and audit both unshared and shared wasm32 binaries
-  ;; plus standalone Lean 4 certificate, and package everything with a deterministic SHA-256 manifest.
-  (def build-wasm-bundle ((p sc/Program) (model-text str)) -> (res/Result WasmBundle str)
-    (let ((vs (sc/program-violations p))
-          (mvs (cert/cert-source-violations model-text)))
+  ;; Validate `p` (must be unfused), explicit bus descriptors, and `model-text`, emit and audit both unshared
+  ;; and shared wasm32 binaries plus standalone Lean 4 certificate, and package with a deterministic manifest.
+  (def build-wasm-bundle-buses ((p sc/Program) (model-text str)
+                                (in-buses (list BusSpec)) (out-buses (list BusSpec)))
+      -> (res/Result WasmBundle str)
+    (let* ((k (sc/program-kernel p))
+           (vs (sc/program-violations p))
+           (mvs (cert/cert-source-violations model-text))
+           (ibe (check-in-buses in-buses (ir/kernel-chans-in k) 0 0 0))
+           (obe (check-out-buses out-buses (ir/kernel-chans-out k) 0)))
       (cond
         ((not (null vs)) (res/Err (cat "invalid program: " (car vs))))
         ((not (null mvs)) (res/Err (cat "invalid shared Lean model: " (car mvs))))
-        ((ir/kernel-fused (sc/program-kernel p))
+        ((not (equal ibe "")) (res/Err (cat "invalid input buses: " ibe)))
+        ((not (equal obe "")) (res/Err (cat "invalid output buses: " obe)))
+        ((ir/kernel-fused k)
          (res/Err "wasm32 bundle requires the unfused floating-point profile"))
         (t
          (match (ew/emit-wasm p nil)
@@ -414,15 +482,23 @@
                        (let ((cvs (cert/cert-source-violations cert-sec)))
                          (if (not (null cvs))
                            (res/Err (cat "certificate source violation: " (car cvs)))
-                           (let* ((pfx (ir/kernel-name (sc/program-kernel p)))
+                           (let* ((pfx (ir/kernel-name k))
                                   (stem (cat pfx "_unfused"))
                                   (wml (wl/wasm-layout-of p))
                                   (full-cert (cert/cert-render model-text (list cert-sec)))
                                   (u-sha (sha256-hex bu))
                                   (s-sha (sha256-hex bs))
                                   (c-sha (sha256-hex full-cert))
-                                  (m-txt (render-wasm-manifest p wml stem u-sha s-sha c-sha)))
+                                  (m-txt (render-wasm-manifest p wml stem in-buses out-buses u-sha s-sha c-sha)))
                              (res/Ok (make-WasmBundle pfx stem bu bs full-cert m-txt u-sha s-sha c-sha))))))))))))))))))
+
+  ;; Validate `p` (must be unfused) and `model-text`, emit and audit both unshared and shared wasm32 binaries
+  ;; with default single-bus descriptors derived from `channels_in`/`channels_out`.
+  (def build-wasm-bundle ((p sc/Program) (model-text str)) -> (res/Result WasmBundle str)
+    (let ((k (sc/program-kernel p)))
+      (build-wasm-bundle-buses p model-text
+                               (default-buses (ir/kernel-chans-in k))
+                               (default-buses (ir/kernel-chans-out k)))))
 
   ;; Verify that a WasmBundle's recorded hashes match its artifact bytes and key/filename-bound manifest entries.
   (def verify-wasm-bundle ((b WasmBundle)) -> bool

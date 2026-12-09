@@ -16,6 +16,7 @@
 #include "adsp_w2_svf16.h"
 #include "adsp_w1_delay.h"
 #include "adsp_core_chain.h"
+#include "adsp_xf_fb.h"
 #include "ops_offsets.h"
 
 static uint32_t f32_bits(float f) { uint32_t u = 0u; memcpy(&u, &f, 4u); return u; }
@@ -426,6 +427,122 @@ static int test_w1_certified(void) {
   printf("W1_BQ8");
   for (uint32_t i = 0; i < 16u; i++) printf(" %08x %08x", f32_bits(bq_o0[i]), f32_bits(bq_o1[i]));
   printf("\n");
+
+  /* 2b. adsp_w1_biquad8 full 140-frame crossfade + 2-group pending coalescing + BOTH retirements +
+   * exact-boundary split (68+60+12) + full persistent state match + mid-fade bank_set cancel! */
+  {
+    uint8_t *sxf = (uint8_t *)alloc_slab(adsp_w1_biquad8_slab_align(), adsp_w1_biquad8_slab_bytes());
+    uint8_t *sxf_sp = (uint8_t *)alloc_slab(adsp_w1_biquad8_slab_align(), adsp_w1_biquad8_slab_bytes());
+    uint8_t *sxf_cn = (uint8_t *)alloc_slab(adsp_w1_biquad8_slab_align(), adsp_w1_biquad8_slab_bytes());
+    CHECK(sxf && sxf_sp && sxf_cn && adsp_w1_biquad8_init(sxf, 48000u) == ADSP_OK &&
+          adsp_w1_biquad8_init(sxf_sp, 48000u) == ADSP_OK && adsp_w1_biquad8_init(sxf_cn, 48000u) == ADSP_OK, "w1_bq_xf init");
+    struct adsp_event bg1[6] = {
+      {ADSP_EV_BANK, ADSP_EV_FLAG_GROUP_HEAD, 0u, 4u, 6u, 0.0},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 0u, 4u, 0u, 0.6},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 1u, 4u, 0u, 0.1},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 2u, 4u, 0u, 0.05},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 3u, 4u, 0u, -0.25},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 4u, 4u, 0u, 0.1},
+    };
+    struct adsp_event bg2[6] = {
+      {ADSP_EV_BANK, ADSP_EV_FLAG_GROUP_HEAD, 0u, 12u, 6u, 0.0},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 5u, 12u, 0u, 0.4},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 6u, 12u, 0u, 0.0},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 7u, 12u, 0u, 0.0},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 8u, 12u, 0u, -0.3},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 9u, 12u, 0u, 0.1},
+    };
+    CHECK(adsp_w1_biquad8_ring_push_n(sxf, bg1, 6u) == ADSP_OK && adsp_w1_biquad8_ring_push_n(sxf, bg2, 6u) == ADSP_OK, "w1_bq_xf push");
+    CHECK(adsp_w1_biquad8_ring_push_n(sxf_sp, bg1, 6u) == ADSP_OK && adsp_w1_biquad8_ring_push_n(sxf_sp, bg2, 6u) == ADSP_OK, "w1_bq_xf_sp push");
+    CHECK(adsp_w1_biquad8_ring_push_n(sxf_cn, bg1, 6u) == ADSP_OK && adsp_w1_biquad8_ring_push_n(sxf_cn, bg2, 6u) == ADSP_OK, "w1_bq_xf_cn push");
+    float xa0[128], xa1[128], xb0[12], xb1[12];
+    for (uint32_t i = 0; i < 128u; i++) {
+      xa0[i] = (float)(((double)(i % 8u) - 3.5) * 0.2);
+      xa1[i] = (float)(((double)((i + 3u) % 8u) - 3.5) * 0.2);
+    }
+    for (uint32_t i = 0; i < 12u; i++) {
+      xb0[i] = (float)(((double)((i + 2u) % 8u) - 3.5) * 0.2);
+      xb1[i] = (float)(((double)((i + 5u) % 8u) - 3.5) * 0.2);
+    }
+    float o0a[128], o1a[128], o0b[12], o1b[12], sp0a[128], sp1a[128], sp0b[12], sp1b[12];
+    const float *ia[2] = {xa0, xa1}, *ib[2] = {xb0, xb1};
+    float *oa[2] = {o0a, o1a}, *ob[2] = {o0b, o1b};
+    CHECK(adsp_w1_biquad8_process(sxf, ia, oa, 128u) == ADSP_OK && adsp_w1_biquad8_process(sxf, ib, ob, 12u) == ADSP_OK, "w1_bq_xf whole");
+    const float *ia1[2] = {xa0, xa1}, *ia2[2] = {xa0 + 68, xa1 + 68};
+    float *spa1[2] = {sp0a, sp1a}, *spa2[2] = {sp0a + 68, sp1a + 68}, *spb[2] = {sp0b, sp1b};
+    CHECK(adsp_w1_biquad8_process(sxf_sp, ia1, spa1, 68u) == ADSP_OK &&
+          adsp_w1_biquad8_process(sxf_sp, ia2, spa2, 60u) == ADSP_OK &&
+          adsp_w1_biquad8_process(sxf_sp, ib, spb, 12u) == ADSP_OK, "w1_bq_xf split");
+    for (uint32_t i = 0; i < 128u; i++) CHECK(f32_bits(o0a[i]) == f32_bits(sp0a[i]) && f32_bits(o1a[i]) == f32_bits(sp1a[i]), "w1_bq_xf split a");
+    for (uint32_t i = 0; i < 12u; i++) CHECK(f32_bits(o0b[i]) == f32_bits(sp0b[i]) && f32_bits(o1b[i]) == f32_bits(sp1b[i]), "w1_bq_xf split b");
+    for (uint32_t i = 0; i < 32u; i++) {
+      CHECK(canon32_bits(rd_f32(sxf, W1_BQ_OFF_ST + i * 4u)) == canon32_bits(rd_f32(sxf_sp, W1_BQ_OFF_ST + i * 4u)), "w1_bq_xf st");
+      CHECK(canon32_bits(rd_f32(sxf, W1_BQ_OFF_XF + i * 4u)) == canon32_bits(rd_f32(sxf_sp, W1_BQ_OFF_XF + i * 4u)), "w1_bq_xf xf");
+    }
+    for (uint32_t i = 0; i < 128u; i++) CHECK(canon32_bits(rd_f32(sxf, W1_BQ_OFF_HIST + i * 4u)) == canon32_bits(rd_f32(sxf_sp, W1_BQ_OFF_HIST + i * 4u)), "w1_bq_xf hist");
+    for (uint32_t i = 0; i < 40u; i++) {
+      CHECK(canon32_bits(rd_f32(sxf, W1_BQ_OFF_ACT + i * 4u)) == canon32_bits(rd_f32(sxf_sp, W1_BQ_OFF_ACT + i * 4u)), "w1_bq_xf act");
+      CHECK(canon32_bits(rd_f32(sxf, W1_BQ_OFF_TGT + i * 4u)) == canon32_bits(rd_f32(sxf_sp, W1_BQ_OFF_TGT + i * 4u)), "w1_bq_xf tgt");
+      CHECK(canon32_bits(rd_f32(sxf, W1_BQ_OFF_PND + i * 4u)) == canon32_bits(rd_f32(sxf_sp, W1_BQ_OFF_PND + i * 4u)), "w1_bq_xf pnd");
+    }
+    for (uint32_t i = 0; i < 5u; i++) CHECK(rd_i32(sxf, W1_BQ_OFF_SCHED + i * 4u) == rd_i32(sxf_sp, W1_BQ_OFF_SCHED + i * 4u), "w1_bq_xf sched");
+    CHECK(rd_i32(sxf, W1_BQ_OFF_SCHED + 8u) == 0 && rd_i32(sxf, W1_BQ_OFF_SCHED + 16u) == 0, "w1_bq_xf both retired");
+    /* Mid-fade bank_set cancel check */
+    CHECK(adsp_w1_biquad8_process(sxf_cn, ia, oa, 24u) == ADSP_OK, "w1_bq_xf_cn mid");
+    CHECK(rd_i32(sxf_cn, W1_BQ_OFF_SCHED + 8u) == 1 && rd_i32(sxf_cn, W1_BQ_OFF_SCHED + 16u) == 1, "w1_bq_xf_cn fading+pnd");
+    double id40[40]; for (uint32_t i = 0; i < 40u; i++) id40[i] = (i % 5u == 0u) ? 1.0 : 0.0;
+    CHECK(adsp_w1_biquad8_bank_set(sxf_cn, 0u, id40, 40u) == ADSP_OK, "w1_bq_xf_cn cancel");
+    CHECK(rd_i32(sxf_cn, W1_BQ_OFF_SCHED + 4u) == 0 && rd_i32(sxf_cn, W1_BQ_OFF_SCHED + 8u) == 0 &&
+          rd_i32(sxf_cn, W1_BQ_OFF_SCHED + 12u) == 0 && rd_i32(sxf_cn, W1_BQ_OFF_SCHED + 16u) == 0, "w1_bq_xf_cn zeroed");
+    for (uint32_t i = 0; i < 32u; i++) CHECK(f32_bits(rd_f32(sxf_cn, W1_BQ_OFF_XF + i * 4u)) == 0u, "w1_bq_xf_cn xf zero");
+    for (uint32_t i = 0; i < 128u; i++) CHECK(f32_bits(rd_f32(sxf_cn, W1_BQ_OFF_HIST + i * 4u)) == 0u, "w1_bq_xf_cn hist zero");
+    printf("W1_BQ8_XF");
+    for (uint32_t i = 0; i < 128u; i++) printf(" %08x %08x", f32_bits(o0a[i]), f32_bits(o1a[i]));
+    for (uint32_t i = 0; i < 12u; i++) printf(" %08x %08x", f32_bits(o0b[i]), f32_bits(o1b[i]));
+    printf("\n");
+    free(sxf); free(sxf_sp); free(sxf_cn);
+  }
+
+  /* 2c. adsp_xf_fb: crossfaded biquad inside feedback delay loop (`fb=0.25`) + split `[12, 8, 12]`! */
+  {
+    uint8_t *sfb = (uint8_t *)alloc_slab(adsp_xf_fb_slab_align(), adsp_xf_fb_slab_bytes());
+    uint8_t *sfb_sp = (uint8_t *)alloc_slab(adsp_xf_fb_slab_align(), adsp_xf_fb_slab_bytes());
+    CHECK(sfb && sfb_sp && adsp_xf_fb_init(sfb, 48000u) == ADSP_OK && adsp_xf_fb_init(sfb_sp, 48000u) == ADSP_OK, "xf_fb init");
+    struct adsp_event fb1[6] = {
+      {ADSP_EV_BANK, ADSP_EV_FLAG_GROUP_HEAD, 0u, 4u, 6u, 0.0},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 0u, 4u, 0u, 0.7},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 1u, 4u, 0u, 0.05},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 2u, 4u, 0u, 0.0},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 3u, 4u, 0u, -0.2},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 4u, 4u, 0u, 0.05},
+    };
+    struct adsp_event fb2[6] = {
+      {ADSP_EV_BANK, ADSP_EV_FLAG_GROUP_HEAD, 0u, 7u, 6u, 0.0},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 0u, 7u, 0u, 0.35},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 1u, 7u, 0u, 0.0},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 2u, 7u, 0u, 0.0},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 3u, 7u, 0u, -0.1},
+      {ADSP_EV_BANK_COEF, ADSP_EV_FLAG_GROUP_MEMBER, 4u, 7u, 0u, 0.0},
+    };
+    CHECK(adsp_xf_fb_ring_push_n(sfb, fb1, 6u) == ADSP_OK && adsp_xf_fb_ring_push_n(sfb, fb2, 6u) == ADSP_OK, "xf_fb push");
+    CHECK(adsp_xf_fb_ring_push_n(sfb_sp, fb1, 6u) == ADSP_OK && adsp_xf_fb_ring_push_n(sfb_sp, fb2, 6u) == ADSP_OK, "xf_fb_sp push");
+    float fbi[32], fbo[32], fbso[32];
+    for (uint32_t i = 0; i < 32u; i++) fbi[i] = (float)(((double)((i + 1u) % 8u) - 3.5) * 0.2);
+    const float *fi[1] = {fbi}, *fi2[1] = {fbi + 12}, *fi3[1] = {fbi + 20};
+    float *fo[1] = {fbo}, *fso1[1] = {fbso}, *fso2[1] = {fbso + 12}, *fso3[1] = {fbso + 20};
+    HOSTILE_X64_CALL(rc, adsp_xf_fb_process(sfb, fi, fo, 32u), "xf_fb hostile");
+    CHECK(rc == ADSP_OK, "xf_fb proc");
+    CHECK(adsp_xf_fb_process(sfb_sp, fi, fso1, 12u) == ADSP_OK &&
+          adsp_xf_fb_process(sfb_sp, fi2, fso2, 8u) == ADSP_OK &&
+          adsp_xf_fb_process(sfb_sp, fi3, fso3, 12u) == ADSP_OK, "xf_fb split");
+    for (uint32_t i = 0; i < 32u; i++) CHECK(f32_bits(fbo[i]) == f32_bits(fbso[i]), "xf_fb split == whole");
+    for (uint32_t i = 0; i < 16u; i++) CHECK(canon32_bits(rd_f32(sfb, W2_XFFB_OFF_DL + i * 4u)) == canon32_bits(rd_f32(sfb_sp, W2_XFFB_OFF_DL + i * 4u)), "xf_fb dl");
+    for (uint32_t i = 0; i < 6u; i++) CHECK(rd_i32(sfb, W2_XFFB_OFF_SCHED + i * 4u) == rd_i32(sfb_sp, W2_XFFB_OFF_SCHED + i * 4u), "xf_fb sched");
+    printf("W2_XF_FB");
+    for (uint32_t i = 0; i < 32u; i++) printf(" %08x", f32_bits(fbo[i]));
+    printf("\n");
+    free(sfb); free(sfb_sp);
+  }
 
   /* 3. adsp_w2_svf16 (W2): split (7+9) vs whole (16) + persistent state match under hostile MXCSR */
   uint8_t *ssv = (uint8_t *)alloc_slab(adsp_w2_svf16_slab_align(), adsp_w2_svf16_slab_bytes());

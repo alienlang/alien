@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 177 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 179 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1098,8 +1098,9 @@ func xaBeA64CcswSetupOkP(xs any, d16 any, d17 any, df any) any {
 }
 
 // Split a cold block starting right after `(lbl L_cold)` into a cold-block spec:
-// - `(list 'trap lbl setup callee rest-after)` for noreturn trap blocks, or
-// - `(list 'cold lbl setup callee post term-ins uses-fp-p rest-after)` for single cold-call blocks, or nil.
+// - `(list 'trap lbl setup callee rest-after bl-ins)` for noreturn trap blocks, or
+// - `(list 'cold lbl setup callee post term-ins uses-fp-p rest-after bl-ins)` for single cold-call blocks, or nil
+// (`bl-ins` the original call instruction, re-emitted as the same object; `callee` is it while parsing).
 func xaBeA64CcswParseColdBlk(lbl any, xs any, seenBl any, setupRev any, callee any, postRev any, usesFp any, k any) any {
 	if ((xs == nil) || (k > 26)) {
 		return nil
@@ -1116,14 +1117,14 @@ func xaBeA64CcswParseColdBlk(lbl any, xs any, seenBl any, setupRev any, callee a
 				pairp(r1) &&
 				alEq(alHead(alHead(r1)), alSym("brk"))) {
 				if alTruthy(xaBeA64CcswSetupOkP(reverse(setupRev), nil, nil, nil)) {
-					return []any{alSym("trap"), lbl, reverse(setupRev), tgt, alTail(r1)}
+					return []any{alSym("trap"), lbl, reverse(setupRev), tgt, alTail(r1), ins}
 				} else {
 					return nil
 				}
 			} else if alTruthy(xaBeA64CcswColdCalleeP(tgt)) {
 				setup := reverse(setupRev)
 				if alTruthy(xaBeA64CcswSetupOkP(setup, nil, nil, nil)) {
-					return xaBeA64CcswParseColdBlk(lbl, r1, true, setup, tgt, nil, usesFp, alWrap((k + 1)))
+					return xaBeA64CcswParseColdBlk(lbl, r1, true, setup, ins, nil, usesFp, alWrap((k + 1)))
 				} else {
 					return nil
 				}
@@ -1131,7 +1132,7 @@ func xaBeA64CcswParseColdBlk(lbl any, xs any, seenBl any, setupRev any, callee a
 				return nil
 			}
 		} else if (alTruthy(seenBl) && alEq(op, alSym("b")) && alTruthy(xaBeA64PeepLocalLblP(nth(1, ins)))) {
-			return []any{alSym("cold"), lbl, setupRev, callee, reverse(postRev), ins, usesFp, r1}
+			return []any{alSym("cold"), lbl, setupRev, nth(1, callee), reverse(postRev), ins, usesFp, r1, callee}
 		} else if (alTruthy(seenBl) &&
 			alEqual(ins, []any{alSym("mov-rr"), 31, 29}) &&
 			pairp(r1) &&
@@ -1144,11 +1145,12 @@ func xaBeA64CcswParseColdBlk(lbl any, xs any, seenBl any, setupRev any, callee a
 				alSym("cold"),
 				lbl,
 				setupRev,
-				callee,
+				nth(1, callee),
 				reverse(postRev),
 				nth(1, r1),
 				usesFp,
 				alTail(alTail(r1)),
+				callee,
 			}
 		} else if alTruthy(func() any {
 			__xar_case_k := op
@@ -1640,13 +1642,24 @@ func xaBeA64CcswEmitBridgeA(cb any, fr any, csGc any, csRaw any, remapM any, liv
 	__th_1 := func() any { if (nNil > 0) { return xaBeA64CcswEmitNils(nNil, alTail(gcPr), alCons([]any{alSym("movz"), 16, 7, 0}, a2)) }; return a2 }()
 	__th_2 := xaBeA64CcswEmitSaves(rawSaves, __th_1)
 	__th_3 := xaBeA64CcswSubstList(setup, remapM, __th_2)
-	__th_4 := alCons([]any{alSym("bl"), callee}, __th_3)
+	__th_4 := alCons(xaBeA64CcswBl(cb, 8), __th_3)
 	__th_5 := xaBeA64CcswEmitLoads(gcSaves, __th_4)
 	__th_6 := xaBeA64CcswEmitLoads(rawSaves, __th_5)
 	__th_7 := xaBeA64CcswSubstList(post, remapM, __th_6)
 	__th_8 := alCons([]any{alSym("mov-rr"), 31, 29}, __th_7)
 	__th_9 := alCons([]any{alSym("ldp-post"), 29, 30, 31, 2}, __th_8)
 	return alCons(term, __th_9)
+}
+
+// The call instruction of cold-block spec `cb`: its original object (element `k`) when kept, else a fresh
+// `bl callee` (the dump evidence binds calls by object identity).
+func xaBeA64CcswBl(cb any, k any) any {
+	o := func() any { if (xaListLen(cb) > k) { return nth(k, cb) }; return nil }()
+	if pairp(o) {
+		return o
+	} else {
+		return []any{alSym("bl"), nth(3, cb)}
+	}
 }
 
 // Emit all partitioned hot items and cold bridges onto reversed accumulator `acc`.
@@ -1658,13 +1671,13 @@ func xaBeA64CcswEmitItems(items any, fr any, pro any, anyFp any, csGc any, csRaw
 		tag := alHead(it)
 		if alEq(tag, alSym("trap")) {
 			a0 := xaBeA64CcswSubstList(nth(2, it), remapM, alCons([]any{alSym("lbl"), nth(1, it)}, acc))
-			a1 := alCons([]any{alSym("brk"), 0}, alCons([]any{alSym("bl"), nth(3, it)}, alCons([]any{alSym("mov-rr"), 29, 31}, alCons([]any{alSym("stp-pre"), 29, 30, 31, -2}, a0))))
+			a1 := alCons([]any{alSym("brk"), 0}, alCons(xaBeA64CcswBl(it, 5), alCons([]any{alSym("mov-rr"), 29, 31}, alCons([]any{alSym("stp-pre"), 29, 30, 31, -2}, a0))))
 			return xaBeA64CcswEmitItems(alTail(items), fr, pro, anyFp, csGc, csRaw, remapM, coldLiveM, a1)
 		} else if alEq(tag, alSym("cold")) {
 			if alTruthy(anyFp) {
 				a0 := xaRevPrepend(pro, alCons([]any{alSym("lbl"), nth(1, it)}, acc))
 				a1 := xaRevPrepend(nth(2, it), a0)
-				a2 := alCons([]any{alSym("bl"), nth(3, it)}, a1)
+				a2 := alCons(xaBeA64CcswBl(it, 8), a1)
 				a3 := xaRevPrepend(nth(4, it), a2)
 				a4 := alCons(nth(5, it), alCons([]any{alSym("ldp-post"), 29, 30, 31, 2}, alCons([]any{alSym("mov-rr"), 31, 29}, a3)))
 				return xaBeA64CcswEmitItems(alTail(items), fr, pro, anyFp, csGc, csRaw, remapM, coldLiveM, a4)
@@ -2037,7 +2050,7 @@ func xaBeA64FindSharedEpi(ord any, blks any, rets any, valtbl any, hotBid any, f
 }
 
 // Emit one function's prologue, entry parameter setup, lowered blocks, shared cold epilogue, and cold stubs.
-func xaBeA64EmitFnBodyEx(airLFn any, raRes any, locMap any, vmap any, fr any, target any, cloSelfVids any, fnLblMap any, dataMap any, blkLblMap any, bmap any, useCntM any, bjoinM any, emitOrd any, hasSwP any, cmod1 any) any {
+func xaBeA64EmitFnBodyEx(airLFn any, raRes any, locMap any, vmap any, fr any, target any, cloSelfVids any, fnLblMap any, dataMap any, blkLblMap any, bmap any, useCntM any, bjoinM any, emitOrd any, hasSwP any, cmod1 any, evP any) any {
 	fname := xaAirFnName(airLFn)
 	fnLbl := xaBeA64FnLbl(fname, fnLblMap)
 	fattrs := xaAirFnAttrs(airLFn)
@@ -2082,12 +2095,17 @@ func xaBeA64EmitFnBodyEx(airLFn any, raRes any, locMap any, vmap any, fr any, ta
 		epiInfo,
 		cmod1,
 		noTcP,
+		evP,
 	}
 	st0 := []any{nil, nil, alTail(epiR)}
 	st1 := xaBeA64EmitPrologueOpts(fnLbl, entryAliases, noguardP, fr, st0)
 	st2 := xaBeA64EmitEntryParams(airLFn, raRes, locMap, vmap, fr, target, cloSelfVids, st1)
 	st3 := xaBeA64LowerBlksLoop(emitOrd, airLFn, ctx, st2)
-	irList := xaRevPrepend(nth(0, st3), reverse(nth(1, st3)))
+	cold := reverse(nth(1, st3))
+	irList := xaRevPrepend(
+		nth(0, st3),
+		func() any { if alTruthy(evP) { return alCons([]any{alSym("air-mark"), alSym("cold")}, cold) }; return cold }(),
+	)
 	return alCons(irList, nth(2, st3))
 }
 
@@ -2110,6 +2128,7 @@ func xaBeA64EmitFnBody(airLFn any, raRes any, locMap any, vmap any, fr any, targ
 		emitOrd,
 		true,
 		cmod1,
+		nil,
 	)
 }
 
@@ -4028,16 +4047,20 @@ func xaBeA64FmlsCombine(fn any) any {
 // MIR build plus allocation `(air-fn mir-res ra-res)` with optional NHR non-safepoint map and AArch64 IPRA leaf clobbers,
 // after every dual-width AVX2 select is sent to its 128-bit arm (xa-air-opt-lv-avx2-strip-fn: AArch64 has no 256-bit
 // vectors) and the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
-func xaBeA64RaRematNhrIpra(airFn00 any, fastRaP any, checkP any, target any, fnLblMap any, nhrM any, ipraM any) any {
+func xaBeA64RaRematNhrIpra(airFn00 any, fastRaP any, checkP any, target any, fnLblMap any, nhrM any, ipraM any, cspOn any) any {
 	airFn0 := xaBeA64FmlsCombine(xaAirLR1wFn(xaAirOptLvAvx2StripFn(airFn00)))
 	airFn := func() any { if alTruthy(fastRaP) { return airFn0 }; return xaAirRaRematPresplit(airFn0, target) }()
-	mir0 := xaBeA64IpraApply(xaBeA64BuildMirWithScanNhr(airFn, target, fnLblMap, nhrM), airFn, ipraM)
+	mir0 := xaBeA64IpraApply(
+		xaBeA64BuildMirWithScanNhrCsp(airFn, target, fnLblMap, nhrM, cspOn),
+		airFn,
+		ipraM,
+	)
 	ra0 := func() any { if alTruthy(fastRaP) { return xaAirRaAllocateFastOpts(nth(0, mir0), target, checkP) }; return xaAirRaAllocateOpts(nth(0, mir0), target, checkP) }()
 	fn1 := func() any { if alTruthy(fastRaP) { return nil }; return xaAirRaRematFn(airFn, nth(0, mir0), ra0, target) }()
 	if (fn1 == nil) {
 		return []any{airFn, mir0, ra0}
 	} else {
-		mir1 := xaBeA64IpraApply(xaBeA64BuildMirWithScanNhr(fn1, target, fnLblMap, nhrM), fn1, ipraM)
+		mir1 := xaBeA64IpraApply(xaBeA64BuildMirWithScanNhrCsp(fn1, target, fnLblMap, nhrM, cspOn), fn1, ipraM)
 		ra1 := xaAirRaAllocateOpts(nth(0, mir1), target, checkP)
 		if alTruthy(xaAirRaRematBetterP(ra0, ra1)) {
 			return []any{fn1, mir1, ra1}
@@ -4049,12 +4072,12 @@ func xaBeA64RaRematNhrIpra(airFn00 any, fastRaP any, checkP any, target any, fnL
 
 // `xa-be-a64-ra-remat` lowering direct calls to members of the NHR callee map `nhr-m` as non-safepoint calls.
 func xaBeA64RaRematNhr(airFn0 any, fastRaP any, checkP any, target any, fnLblMap any, nhrM any) any {
-	return xaBeA64RaRematNhrIpra(airFn0, fastRaP, checkP, target, fnLblMap, nhrM, nil)
+	return xaBeA64RaRematNhrIpra(airFn0, fastRaP, checkP, target, fnLblMap, nhrM, nil, true)
 }
 
 // MIR build plus allocation `(air-fn mir-res ra-res)` with optional AArch64 IPRA narrowed leaf call clobbers.
 func xaBeA64RaRematIpra(airFn0 any, fastRaP any, checkP any, target any, fnLblMap any, ipraM any) any {
-	return xaBeA64RaRematNhrIpra(airFn0, fastRaP, checkP, target, fnLblMap, nil, ipraM)
+	return xaBeA64RaRematNhrIpra(airFn0, fastRaP, checkP, target, fnLblMap, nil, ipraM, true)
 }
 
 // MIR build plus allocation `(air-fn mir-res ra-res)`: small constants live across a safepoint are first cloned at
@@ -4097,11 +4120,31 @@ func xaBeA64RematSelftest() any {
 
 // `xa-be-a64-compile-fn-with-tgt-sv` with no-heap-regs facts `nhr` and optional module IPRA state `ipra`.
 func xaBeA64CompileFnWithTgtSvNhrIpra(airLFn0 any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any, nhr any, ipra any) any {
-	if alTruthy(xaAirVHasAttrP(xaAirFnAttrs(airLFn0), "a64-aead-hw")) {
+	fattrs := xaAirFnAttrs(airLFn0)
+	if alTruthy(xaAirVHasAttrP(fattrs, "a64-aead-hw")) {
 		fname := xaAirFnName(airLFn0)
 		return xaAirOk(
 			[]any{
 				xaA64AeadLeafIr(fname, xaBeA64FnLbl(fname, fnLblMap)),
+				cmod,
+				[]any{0, 0, 0, alSym("fast")},
+			},
+		)
+	} else if alTruthy(xaAirVHasAttrP(fattrs, "a64-media-hw")) {
+		fname := xaAirFnName(airLFn0)
+		return xaAirOk(
+			[]any{
+				xaA64MediaLeafIr(fname, xaBeA64FnLbl(fname, fnLblMap)),
+				cmod,
+				[]any{0, 0, 0, alSym("fast")},
+			},
+		)
+	} else if (alTruthy(xaAirVHasAttrP(fattrs, "hw-sha1")) &&
+		alTruthy(xaAirVHasAttrP(fattrs, "noguard")) &&
+		alEqual(xaAirFnName(airLFn0), "rt_sha1_blocks_shani")) {
+		return xaAirOk(
+			[]any{
+				xaA64Sha1HwIr(xaBeA64FnLbl("rt_sha1_blocks_shani", fnLblMap)),
 				cmod,
 				[]any{0, 0, 0, alSym("fast")},
 			},
@@ -4118,6 +4161,42 @@ func xaBeA64CompileFnWithTgtSvNhrIpra(airLFn0 any, fnLblMap any, dataMap any, cm
 			svM,
 			nhr,
 			ipra,
+			nil,
+		)
+	}
+}
+
+// Dump-evidence compile of one AIR-L function (checked, no IPRA): the payload of xa-be-a64-compile-fn-with-tgt-sv-nhr
+// extended with the entry's ` (ev 1 ...)` text bound to the compiled AIR-L function (xa-be-a64-csp-bind-ev) and that
+// function itself, which the dump prints as its AIR-L.
+func xaBeA64CompileFnEv(airLFn0 any, fnLblMap any, dataMap any, cmod any, target any, svM any, nhr any) any {
+	fattrs := xaAirFnAttrs(airLFn0)
+	if alTruthy(xaAirVHasAttrP(fattrs, "a64-aead-hw")) {
+		fname := xaAirFnName(airLFn0)
+		ir := xaA64AeadLeafIr(fname, xaBeA64FnLbl(fname, fnLblMap))
+		return xaAirOk([]any{ir, cmod, []any{0, 0, 0, alSym("fast")}, xaBeA64MirDumpEv(airLFn0, ir), airLFn0})
+	} else if alTruthy(xaAirVHasAttrP(fattrs, "a64-media-hw")) {
+		fname := xaAirFnName(airLFn0)
+		ir := xaA64MediaLeafIr(fname, xaBeA64FnLbl(fname, fnLblMap))
+		return xaAirOk([]any{ir, cmod, []any{0, 0, 0, alSym("fast")}, xaBeA64MirDumpEv(airLFn0, ir), airLFn0})
+	} else if (alTruthy(xaAirVHasAttrP(fattrs, "hw-sha1")) &&
+		alTruthy(xaAirVHasAttrP(fattrs, "noguard")) &&
+		alEqual(xaAirFnName(airLFn0), "rt_sha1_blocks_shani")) {
+		ir := xaA64Sha1HwIr(xaBeA64FnLbl("rt_sha1_blocks_shani", fnLblMap))
+		return xaAirOk([]any{ir, cmod, []any{0, 0, 0, alSym("fast")}, xaBeA64MirDumpEv(airLFn0, ir), airLFn0})
+	} else {
+		return xaBeA64CompileAirFnSvIpra(
+			airLFn0,
+			fnLblMap,
+			dataMap,
+			cmod,
+			nil,
+			true,
+			target,
+			svM,
+			nhr,
+			nil,
+			true,
 		)
 	}
 }
@@ -4156,7 +4235,7 @@ func xaBeA64CompileFnWithTgtIpra(airLFn0 any, fnLblMap any, dataMap any, cmod an
 
 // Compile one AIR-L function body to peephole-optimized AArch64 IR with resolved NHR call facts `nhr` and optional IPRA state.
 // local
-func xaBeA64CompileAirFnSvIpra(airLFn0 any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any, nhr any, ipra any) any {
+func xaBeA64CompileAirFnSvIpra(airLFn0 any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any, nhr any, ipra any, evP any) any {
 	airLFn0b := func() any { if alTruthy(fastRaP) { return airLFn0 }; return xaBeA64HoistLoopConsts(airLFn0) }()
 	ipraM := func() any { if (ipra == nil) { return nil }; return alVecRef(ipra, 1) }()
 	ipraLblM := func() any { if (ipra == nil) { return nil }; return alVecRef(ipra, 2) }()
@@ -4168,6 +4247,7 @@ func xaBeA64CompileAirFnSvIpra(airLFn0 any, fnLblMap any, dataMap any, cmod any,
 		fnLblMap,
 		xaBeA64NhrResolve(nhr, airLFn0b, cmod, fastRaP),
 		ipraM,
+		xaBeA64CspModeOkP(cmod, fastRaP, fnLblMap),
 	)
 	airLFn := nth(0, rm)
 	mirRes := nth(1, rm)
@@ -4199,7 +4279,7 @@ func xaBeA64CompileAirFnSvIpra(airLFn0 any, fnLblMap any, dataMap any, cmod any,
 		emitOrd0 := xaBeA64PartitionColdOrderEx(xaAirRaResOrder(raRes), blks, bjoinM, nil, nil)
 		emitOrd := alHead(xaAirOptLoopLayout(emitOrd0, blks, bmap, nil, nil))
 		fr0 := xaBeA64BuildFrameWithScan(airLFn, mfn, raRes, nth(2, mirRes), fscan, nil)
-		em0 := xaBeA64EmitFnBodyEx(
+		em0r := xaBeA64EmitFnBodyEx(
 			airLFn,
 			raRes,
 			locMap,
@@ -4216,10 +4296,12 @@ func xaBeA64CompileAirFnSvIpra(airLFn0 any, fnLblMap any, dataMap any, cmod any,
 			emitOrd,
 			hasSw,
 			cmod1,
+			evP,
 		)
+		em0 := xaBeA64EvStripEm(evP, em0r)
 		needRetry := alAnd(xaBeA64FrFramelessP(fr0), func() any { return xaBeA64IrUsesNegFpP(alHead(em0)) })
 		fr := func() any { if alTruthy(needRetry) { return xaBeA64BuildFrameWithScan(airLFn, mfn, raRes, nth(2, mirRes), fscan, true) }; return fr0 }()
-		em := func() any {
+		emr := func() any {
 			if alTruthy(needRetry) {
 				return xaBeA64EmitFnBodyEx(
 					airLFn,
@@ -4238,11 +4320,13 @@ func xaBeA64CompileAirFnSvIpra(airLFn0 any, fnLblMap any, dataMap any, cmod any,
 					emitOrd,
 					hasSw,
 					cmod1,
+					evP,
 				)
 			} else {
-				return em0
+				return em0r
 			}
 		}()
+		em := func() any { if alTruthy(needRetry) { return xaBeA64EvStripEm(evP, emr) }; return em0 }()
 		safeSlotMin := func() any {
 			if alTruthy(hasFp) {
 				return 0
@@ -4253,7 +4337,8 @@ func xaBeA64CompileAirFnSvIpra(airLFn0 any, fnLblMap any, dataMap any, cmod any,
 			}
 		}()
 		isrP := xaAirVHasAttrP(xaAirFnAttrs(airLFn), "isr")
-		irPeep := func() any { if alTruthy(isrP) { return alHead(em) }; return xaBeA64PeepholeCoreSv(xaBeA64PeepPre(alHead(em)), safeSlotMin, hasSw, callUseM, svM) }()
+		irPre := func() any { if alTruthy(isrP) { return alHead(em) }; return xaBeA64PeepPre(alHead(em)) }()
+		irPeep := func() any { if alTruthy(isrP) { return irPre }; return xaBeA64PeepholeCoreSv(irPre, safeSlotMin, hasSw, callUseM, svM) }()
 		irTco := func() any { if alTruthy(isrP) { return irPeep }; return xaBeA64PeepSiblingTco(irPeep, fr, hasFp, svM) }()
 		irRcs := func() any { if alTruthy(isrP) { return irTco }; return xaBeA64RemapCalleeSaved(irTco, fr, cloSelfVids, hasFp, callUseM) }()
 		irDss := func() any { if alTruthy(isrP) { return irRcs }; return xaBeA64DeadSlotStores(irRcs, fr, safeSlotMin, hasFp) }()
@@ -4263,7 +4348,8 @@ func xaBeA64CompileAirFnSvIpra(airLFn0 any, fnLblMap any, dataMap any, cmod any,
 		irScm := xaBeA64PeepSinkColdMov(alHead(swRes))
 		irThr := xaBeA64PeepThreadJmpsLate(irScm)
 		hasVol := xaBeA64FnHasVolP(blks, 0, nblks)
-		irPair := xaBeA64PeepPairLdstEx(xaBeA64PeepPost(irThr), nil, hasVol)
+		irPost := xaBeA64PeepPost(irThr)
+		irPair := xaBeA64PeepPairLdstEx(irPost, nil, hasVol)
 		irRelo := xaBeA64PeepFinalReloads(irPair, safeSlotMin, nil)
 		noTcP := xaAirVHasAttrP(xaAirFnAttrs(airLFn), "no-tc")
 		singleRetP := alAnd(
@@ -4287,7 +4373,50 @@ func xaBeA64CompileAirFnSvIpra(airLFn0 any, fnLblMap any, dataMap any, cmod any,
 		if (alHead(chk) == nil) {
 			return xaAirErr(alCat("Post-emission A64 IR check failed in ", alCat(fname, alCat(": ", xaBeA64JoinErrs(alTail(chk))))))
 		} else {
-			return xaAirOk([]any{irList, newCmod, []any{nVregs, nGcSlots, totBytes, xaAirRaResMode(raRes)}})
+			return xaAirOk(
+				xaBeA64EvPayload(
+					evP,
+					irList,
+					newCmod,
+					[]any{nVregs, nGcSlots, totBytes, xaAirRaResMode(raRes)},
+					[]any{
+						airLFn,
+						mfn,
+						raRes,
+						emitOrd,
+						fnLblMap,
+						alHead(emr),
+						alHead(em),
+						vmap,
+						locMap,
+						blkLblMap,
+						xaBeA64OwnChain(
+							evP,
+							func() any { if alTruthy(evP) { return alTail(xaBeA64EvSplit(alHead(emr), -1, -1, nil, nil, nil, nil)) }; return nil }(),
+							[]any{
+								alHead(em),
+								irPre,
+								irPeep,
+								irTco,
+								irRcs,
+								irDss,
+								irTrim,
+								irCcsw,
+								alHead(swRes),
+								irScm,
+								irThr,
+								irPost,
+								irPair,
+								irRelo,
+								irPp,
+								irList,
+							},
+						),
+						nil,
+						fr,
+					},
+				),
+			)
 		}
 	}
 }

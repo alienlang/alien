@@ -1603,6 +1603,9 @@ fun xrtCompilerModules(): Any? {
         "src/xa_air_rt_w1_data_aead.aln",
         "src/xa_air_rt_w1_data_blake2b.aln",
         "src/xa_air_rt_w1_data_sha1.aln",
+        "src/xa_air_rt_w1_data_hmac.aln",
+        "src/xa_air_rt_w1_data_modexp.aln",
+        "src/xa_air_rt_w1_data_siv.aln",
         "src/xa_air_rt_w1_sys.aln",
         "src/xa_air_rt_w1_sys_gc.aln",
         "src/xa_air_rt_w1_sys_gc_b.aln",
@@ -1724,6 +1727,7 @@ fun xrtCompilerModules(): Any? {
         "src/xa_comp_modscope.aln",
         "src/xa_comp_word.aln",
         "src/xa_comp_aead_x64.aln",
+        "src/xa_comp_aead_simd_x64.aln",
         "src/xa_comp_aead_a64.aln",
         "src/xa_dwarf_cfi.aln",
         "src/xa_dwarf.aln",
@@ -2840,6 +2844,22 @@ fun xrtMtMlJobs(cfg: Any?): Any? {
             env,
             wd,
             180L
+        ),
+        xrtCmdJob(
+            "r2-r3-crc32-adler32",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/r2_r3_crc32_adler32_test.aln", null),
+            env,
+            wd,
+            180L
+        ),
+        xrtCmdJob(
+            "w13a-csp-targets",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/w13a_csp_targets_test.aln", null),
+            env,
+            wd,
+            300L
         )
     )
 }
@@ -3209,6 +3229,18 @@ private fun xrtWave1CoreJobs(repo: Any?, needCd: Any?, wd: Any?, selfExe: Any?, 
                 needCd,
                 "avx2wide",
                 xrtAlnScript(repo, "tests/compiler/avx2_wide_map_test.aln", null),
+                envS
+            )
+        ),
+        xrtMkJob(
+            "temp-cmd",
+            "w13a-a64-cold-call",
+            "",
+            listOf(
+                repo,
+                needCd,
+                "w13acsp",
+                xrtAlnScript(repo, "tests/compiler/w13a_a64_cold_call_test.aln", null),
                 envS
             )
         ),

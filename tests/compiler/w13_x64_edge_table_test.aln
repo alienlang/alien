@@ -141,9 +141,9 @@
     (let ((_w (write-file path (format-sexp form)))) (verify-file comp irv path t))
     (list 1 "no dump")))
 
-;; Check 4: the compilers' MIR dumps carry the `(ev 1 ...)` evidence element on every function entry (the x86-64
-;; `-v2` root, AArch64 still under its `-v1` root) and verify as emitted; the x86-64 `-v2` reader rejects a dump
-;; without it, and the AArch64 `-v1` reader still accepts the minimal W13-0 element `(ev 1)`.
+;; Check 4: the compilers' MIR dumps carry the `(ev 1 ...)` evidence element on every function entry (both x86-64 `-v2`
+;; and AArch64 `-v2` roots) and verify as emitted; both `-v2` readers reject a dump without `(ev 1 ...)` or without
+;; its required `csp-v1` section on AArch64.
 (def- check-ev-dumps ((comp str) (irv str) (src str) (work str)) -> i64 (!io !exec !fs)
   (let* ((px (join-path work "w13_x64.dump"))
          (pa (join-path work "w13_a64.dump"))
@@ -155,14 +155,15 @@
          (va (verify-file comp irv pa (pairp fa)))
          (vxs (verify-form comp irv (if (pairp fx) (rewrite-ev fx nil) nil) (join-path work "w13_x64_noev.dump")))
          (vab (verify-form comp irv (if (pairp fa) (rewrite-ev fa t) nil) (join-path work "w13_a64_ev1.dump"))))
-    (fx+ (fx+ (ck (and (all-ev-p fx 'xa-air-mir-dump-v2) (all-ev-p fa 'xa-air-a64-mir-dump))
-                "x86-64 -v2 and AArch64 -v1 MIR dump entries carry their (ev 1 ...) evidence element"
+    (fx+ (fx+ (ck (and (all-ev-p fx 'xa-air-mir-dump-v2) (all-ev-p fa 'xa-air-a64-mir-dump-v2))
+                "x86-64 -v2 and AArch64 -v2 MIR dump entries carry their (ev 1 ...) evidence element"
                 (cat (vec-ref dx 2) (vec-ref da 2)))
               (fx+ (ck (fx= (nth 0 vx) 0) "x86-64 MIR dump with evidence verifies" (nth 1 vx))
                    (ck (fx= (nth 0 va) 0) "AArch64 MIR dump with evidence verifies" (nth 1 va))))
          (fx+ (ck (and (not (fx= (nth 0 vxs) 0)) (s/contains (nth 1 vxs) "lacks its (ev 1 ...) evidence element"))
                 "x86-64 -v2 MIR dump without evidence rejected" (nth 1 vxs))
-              (ck (fx= (nth 0 vab) 0) "AArch64 -v1 MIR dump entries with the minimal (ev 1) element verify" (nth 1 vab))))))
+              (ck (and (not (fx= (nth 0 vab) 0)) (s/contains (nth 1 vab) "malformed evidence"))
+                "AArch64 -v2 MIR dump entries with bare (ev 1) rejected" (nth 1 vab))))))
 
 ;; Check 5: `--fp-contract=fast` and `=off` build the same executable as no flag; another value is rejected.
 (def- check-fp-contract ((alien str) (src str) (work str)) -> i64 (!io !exec !fs)

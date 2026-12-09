@@ -6,6 +6,8 @@
 (import dw.plan :as p)
 (import dw.exec_scan :as es)
 (import dw.aql :as aql)
+(import dw.codec_iceberg :as ice)
+(import dw.codec_csv :as csv)
 
 (def- row-str ((r (pvec s/DwVal)) (i i64) (acc str)) -> str
   (if (fx>= i (pvec-len r)) acc
@@ -140,7 +142,77 @@
            ((res/Ok v) (if (s/dw-val-eq v (s/DwValDec64 300 2)) t (error (cat "dec64 add: " (s/dw-val-to-str v)))))
            ((res/Err e) (error (s/dw-err-msg e)))))))
 
+;; NEON-H2: evolved Iceberg current-schema-id > 0 selects matching schema; missing schema-id fails closed.
+(def iceberg-schema-id () -> bool
+  (let* ((base "{\"format-version\":2,\"table-uuid\":\"u1\",\"location\":\"s3://b/t\",\"last-sequence-number\":2,\"last-updated-ms\":1000,\"current-snapshot-id\":-1")
+         (schemas ",\"schemas\":[{\"type\":\"struct\",\"schema-id\":0,\"fields\":[{\"id\":1,\"name\":\"old_col\",\"required\":true,\"type\":\"int\"}]},{\"type\":\"struct\",\"schema-id\":1,\"fields\":[{\"id\":1,\"name\":\"old_col\",\"required\":true,\"type\":\"int\"},{\"id\":2,\"name\":\"new_col\",\"required\":false,\"type\":\"string\"}]}]}")
+         (mj-ok (cat base ",\"current-schema-id\":1" schemas))
+         (mj-miss (cat base ",\"current-schema-id\":99" schemas))
+         (ok-match
+           (match (ice/dw-iceberg-decode-metadata mj-ok "ice_evol")
+             ((res/Ok meta)
+              (let ((cols (s/dwschema-cols (ice/dwicebergmeta-schema meta))))
+                (and (fx= (pvec-len cols) 2)
+                     (equal (s/dwcoldef-name (pvec-ref cols 0)) "old_col")
+                     (equal (s/dwcoldef-name (pvec-ref cols 1)) "new_col"))))
+             ((res/Err e) (error (cat "iceberg evolved schema failed: " (s/dw-err-msg e))))))
+         (miss-rej
+           (match (ice/dw-iceberg-decode-metadata mj-miss "ice_miss")
+             ((res/Err (s/DwErrCorrupt _)) t)
+             (_ (error "iceberg missing current-schema-id must return DwErrCorrupt")))))
+    (and ok-match miss-rej)))
+
+;; Build a string of `n` ASCII '0' characters.
+(def- mk-zeros ((n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (mk-zeros (fx- n 1) (cat acc "0"))))
+
+;; NEON-H3 & SOL-11: CSV integer overflow, i32/date32 bounds, malformed fractional signs, >20 frac digits, and 1e-301.
+(def csv-parsing-guards () -> bool
+  (let* ((sbbf (i64-vec-make 0 0))
+         (mk-sc (lambda ((nm str) (ty s/DwType)) -> s/DwSchema
+                  (match (s/dw-make-schema "c" (s/dw-pvec-from-list (list (s/make-dwcoldef nm ty nil))) (pvec-empty))
+                    ((res/Ok sc) sc) ((res/Err _) (error "csv schema")))))
+         (sc-f64 (mk-sc "f" (s/DwF64)))
+         (sc-i64 (mk-sc "x" (s/DwI64)))
+         (sc-i32 (mk-sc "i" (s/DwI32)))
+         (sc-dt (mk-sc "d" (s/DwDate32)))
+         (bad-f1 (match (csv/dw-csv-parse-table sbbf sc-f64 "1.-5\n" nil 44) ((res/Err _) t) (_ (error "1.-5 must fail"))))
+         (bad-f2 (match (csv/dw-csv-parse-table sbbf sc-f64 "1.+5\n" nil 44) ((res/Err _) t) (_ (error "1.+5 must fail"))))
+         (bad-f3 (match (csv/dw-csv-parse-table sbbf sc-f64 ".\n" nil 44) ((res/Err _) t) (_ (error "bare . must fail"))))
+         (bad-f4 (match (csv/dw-csv-parse-table sbbf sc-f64 "1e\n" nil 44) ((res/Err _) t) (_ (error "bare 1e must fail"))))
+         (bad-i64 (match (csv/dw-csv-parse-table sbbf sc-i64 "99999999999999999999\n" nil 44)
+                    ((res/Err (s/DwErrOverflow _)) t) (_ (error "i64 overflow must return DwErrOverflow"))))
+         (ok-i61-min (match (csv/dw-csv-parse-table sbbf sc-i64 "-1152921504606846976\n" nil 44)
+                       ((res/Ok _) t) ((res/Err e) (error (cat "DW-I61-MIN failed: " (s/dw-err-msg e))))))
+         (bad-i32-hi (match (csv/dw-csv-parse-table sbbf sc-i32 "2147483648\n" nil 44)
+                       ((res/Err (s/DwErrOverflow _)) t) (_ (error "i32 > max must return DwErrOverflow"))))
+         (bad-i32-lo (match (csv/dw-csv-parse-table sbbf sc-i32 "-2147483649\n" nil 44)
+                       ((res/Err (s/DwErrOverflow _)) t) (_ (error "i32 < min must return DwErrOverflow"))))
+         (bad-dt-hi (match (csv/dw-csv-parse-table sbbf sc-dt "2147483648\n" nil 44)
+                      ((res/Err (s/DwErrOverflow _)) t) (_ (error "date32 > max must return DwErrOverflow"))))
+         (ok-long-frac
+           (match (csv/dw-csv-parse-table sbbf sc-f64 "1.1234567890123456789012345\n" nil 44)
+             ((res/Ok tbl)
+              (let ((col0 (pvec-ref (c/dwchunk-cols (pvec-ref (c/dwstripe-chunks (pvec-ref (c/dwtable-stripes tbl) 0)) 0)) 0)))
+                (match col0
+                  ((c/ChunkF64 fv _)
+                   (let ((d (f64- (f64-vec-ref fv 0) 1.1234567890123457)))
+                     (and (f64> d -1.0e-12) (f64< d 1.0e-12))))
+                  (_ nil))))
+             ((res/Err e) (error (cat ">20 frac digits failed: " (s/dw-err-msg e))))))
+         (ok-tiny-frac
+           (match (csv/dw-csv-parse-table sbbf sc-f64 (cat "0." (mk-zeros 300 "") "1\n") nil 44)
+             ((res/Ok tbl)
+              (let ((col0 (pvec-ref (c/dwchunk-cols (pvec-ref (c/dwstripe-chunks (pvec-ref (c/dwtable-stripes tbl) 0)) 0)) 0)))
+                (match col0
+                  ((c/ChunkF64 fv _)
+                   (let ((v (f64-vec-ref fv 0)))
+                     (and (f64> v 0.0) (f64= v 1.0e-301))))
+                  (_ nil))))
+             ((res/Err e) (error (cat "1e-301 frac failed: " (s/dw-err-msg e)))))))
+    (and bad-f1 bad-f2 bad-f3 bad-f4 bad-i64 ok-i61-min bad-i32-hi bad-i32-lo bad-dt-hi ok-long-frac ok-tiny-frac)))
+
 (def main () -> str
-  (if (and (binder) (joins) (numeric-compare) (zones) (arithmetic))
+  (if (and (binder) (joins) (numeric-compare) (zones) (arithmetic) (iceberg-schema-id) (csv-parsing-guards))
     "DW_R54_OK ALL_TESTS_PASSED"
     "FAIL dw r54"))

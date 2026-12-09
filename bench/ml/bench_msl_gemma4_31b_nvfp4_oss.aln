@@ -1,0 +1,265 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/bench_msl_gemma4_31b_nvfp4_oss.aln -- Real Gemma-4-31B-NVFP4 A100 Serving Benchmark
+;;;
+;;; Benchmarks Alien-ML's native zero-dequant NVFP4 serving engine (lib/ml/gemma4_nvfp4_serve.aln)
+;;; on the real pretrained 60-layer Gemma-4-31B-IT-NVFP4 checkpoint (D=5376, I=21504, 32Q/16KV
+;;; D=256 sliding + 4KV D=512 global K==V, proportional RoPE, GeGLU, 4 RMSNorms + layer_scalar,
+;;; 262k tied vocab with 30.0 softcap). Emits 3 real trials/cell + 262k-vocab parity logits +
+;;; greedy English continuation tokens + active_handles=0 verification.
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.runtime :as rt)
+(import ml.gemma4_nvfp4_serve :as g4)
+
+;; Unwraps an (ok . val) pair or raises an error with context label.
+(def- ok! ((ctx str) (r (pair sym any))) -> any !try
+  (if (eq (car r) 'ok) (cdr r) (error (cat ctx ": " (str (cdr r))))))
+
+;; Parses --ckpt-dir, --out-json, and --rt-bin CLI flags.
+(def- parse-args ((xs (list str)) (ckpt str) (outj str) (rtb str)) -> (tuple str str str)
+  (cond
+    ((null xs) (vec ckpt outj rtb))
+    ((and (equal (car xs) "--ckpt-dir") (not (null (cdr xs))))
+     (parse-args (cddr xs) (cadr xs) outj rtb))
+    ((and (equal (car xs) "--out-json") (not (null (cdr xs))))
+     (parse-args (cddr xs) ckpt (cadr xs) rtb))
+    ((and (equal (car xs) "--rt-bin") (not (null (cdr xs))))
+     (parse-args (cddr xs) ckpt outj (cadr xs)))
+    (t (parse-args (cdr xs) ckpt outj rtb))))
+
+;; Returns the 19-token Gemma-4 chat prompt asking for the capital of Australia.
+(def- parity-prompt () -> (list i64)
+  (list 2 105 2364 107 3689 563 506 5279 529 8187 106 107 105 4368 107 100 45518 107 101))
+
+;; Builds a deterministic length-n prompt token list using (100 + 17*i) % vocab.
+(def- make-prefill-prompt ((n i64) (vocab i64) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n)
+    (reverse acc)
+    (make-prefill-prompt n vocab (fx+ i 1) (cons (fxmod (fx+ 100 (fx* 17 i)) vocab) acc))))
+
+;; Builds B distinct decode seed tokens using (1000 + 7919*i) % vocab.
+(def- make-decode-toks ((b i64) (vocab i64) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i b)
+    (reverse acc)
+    (make-decode-toks b vocab (fx+ i 1) (cons (fxmod (fx+ 1000 (fx* 7919 i)) vocab) acc))))
+
+;; Builds a list of n copies of val.
+(def- rep-i64 ((n i64) (val i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (rep-i64 (fx- n 1) val (cons val acc))))
+
+;; Returns the median of 3 f64 trial latencies.
+(def- median3 ((a f64) (b f64) (c f64)) -> f64
+  (cond
+    ((and (not (f64> a b)) (not (f64> b c))) b)
+    ((and (not (f64> c b)) (not (f64> b a))) b)
+    ((and (not (f64> b a)) (not (f64> a c))) a)
+    ((and (not (f64> c a)) (not (f64> a b))) a)
+    (t c)))
+
+;; Rounds x to 4 decimal places for exact JSON consistency between reps_ms and ms_per_step.
+(def- round4 ((x f64)) -> f64
+  (f64/ (f64 (int (f64+ (f64* x 10000.0) (if (f64< x 0.0) -0.5 0.5)))) 10000.0))
+
+;; Rounds x to 2 decimal places for tokens/s reporting.
+(def- round2 ((x f64)) -> f64
+  (f64/ (f64 (int (f64+ (f64* x 100.0) (if (f64< x 0.0) -0.5 0.5)))) 100.0))
+
+;; Reads an integer counter from rt-info map (defaulting to -1 if absent).
+(def- info-int ((m (map str str)) (k str)) -> i64
+  (let ((v (get-or m k "")))
+    (if (fx> (len v) 0) (int v) -1)))
+
+;; Returns current daemon peak_bytes converted to GiB (rounded to 4 decimals).
+(def- info-peak-gib! ((sess rt/RtSession)) -> f64 (!io !net !try)
+  (let* ((im (ok! "rt-info" (rt/rt-info sess)))
+         (pb (info-int im "peak_bytes")))
+    (round4 (f64/ (f64 pb) 1073741824.0))))
+
+;; Collects n elements from f32-vec starting at 0 with given stride into a vector of f64.
+(def- sample-f32-loop ((fv f32-vec) (out !vec) (i i64) (n i64) (stride i64)) -> (vec any)
+  (if (fx>= i n)
+    out
+    (sample-f32-loop fv (vec-set out i (f32-vec-ref fv (fx* i stride))) (fx+ i 1) n stride)))
+
+;; Converts a list of i64 into a vector for JSON encoding.
+(def- list-to-vec-loop ((xs (list i64)) (out !vec) (i i64)) -> (vec any)
+  (if (null xs)
+    out
+    (list-to-vec-loop (cdr xs) (vec-set out i (car xs)) (fx+ i 1))))
+
+;; Computes L2 norm of an f32-vec of length n.
+(def- vec-l2-loop ((fv f32-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n)
+    (f64sqrt acc)
+    (let ((v (f32-vec-ref fv i)))
+      (vec-l2-loop fv (fx+ i 1) n (f64+ acc (f64* v v))))))
+
+;; Runs 24 greedy decode steps after prefill, stopping early on EOS (1 or 106).
+(def- gen-more! ((sess rt/RtSession) (e g4/G4Engine) (rem i64) (acc (list i64))) -> (list i64) (!io !fs-ro !net !try)
+  (if (fx<= rem 0)
+    (reverse acc)
+    (let* ((ids (ok! "gen step" (g4/g4-decode-step! sess e)))
+           (tid (car ids)))
+      (if (or (fx= tid 1) (fx= tid 106))
+        (reverse (cons tid acc))
+        (gen-more! sess e (fx- rem 1) (cons tid acc))))))
+
+;; Runs real-weight 262k-vocab parity prefill + 24-token greedy English generation on B=1 engine.
+(def- run-parity! ((sess rt/RtSession) (e g4/G4Engine) (model-gib f64))
+  -> (map str any) (!io !fs !fs-ro !net !try)
+  (let* ((prompt (parity-prompt))
+         (first-ids (ok! "parity prefill" (g4/g4-prefill! sess e (list prompt))))
+         (first-tok (car first-ids))
+         (logits (ok! "parity logits" (g4/g4-download-logits! sess e)))
+         (vlen (f32-vec-len logits))
+         (head256 (sample-f32-loop logits (vec-make 256 0.0) 0 256 1))
+         (str256 (sample-f32-loop logits (vec-make 256 0.0) 0 256 1024))
+         (l2 (round4 (vec-l2-loop logits 0 vlen 0.0)))
+         (gen-list (cons first-tok (gen-more! sess e 23 nil)))
+         (gen-ids (list-to-vec-loop gen-list (vec-make (len gen-list) 0) 0)))
+    (put (put (put (put (put (put (put (map) "greedy_token" first-tok)
+                                  "vocab_size" vlen)
+                             "logits_l2" l2)
+                        "logits_f32_head256" head256)
+                   "logits_f32_stride1024" str256)
+              "generated_token_ids" gen-ids)
+         "model_vram_gib" model-gib)))
+
+;; Runs 3 real decode trials at ctx=1024 on an existing G4Engine with CUDA Graph replay.
+(def- run-decode-trials! ((sess rt/RtSession) (e g4/G4Engine) (b i64) (ctx i64)
+                          (vocab i64) (warmup i64) (steps i64))
+  -> (map str any) (!io !fs !net !try)
+  (let* ((pos (rep-i64 b ctx nil))
+         (toks (make-decode-toks b vocab 0 nil))
+         (_r0 (ok! "reset peak" (rt/rt-reset-peak sess)))
+         (_p0 (ok! "set pos w" (g4/g4-set-positions! sess e pos)))
+         (_t0 (ok! "set tok w" (g4/g4-set-tokens! sess e toks)))
+         (_w (ok! "decode warmup" (g4/g4-decode-bench! sess e warmup)))
+         (_p1 (ok! "set pos 1" (g4/g4-set-positions! sess e pos)))
+         (_t1 (ok! "set tok 1" (g4/g4-set-tokens! sess e toks)))
+         (r1 (round4 (f64/ (ok! "trial 1" (g4/g4-decode-bench! sess e steps)) (f64 steps))))
+         (_p2 (ok! "set pos 2" (g4/g4-set-positions! sess e pos)))
+         (_t2 (ok! "set tok 2" (g4/g4-set-tokens! sess e toks)))
+         (r2 (round4 (f64/ (ok! "trial 2" (g4/g4-decode-bench! sess e steps)) (f64 steps))))
+         (_p3 (ok! "set pos 3" (g4/g4-set-positions! sess e pos)))
+         (_t3 (ok! "set tok 3" (g4/g4-set-tokens! sess e toks)))
+         (r3 (round4 (f64/ (ok! "trial 3" (g4/g4-decode-bench! sess e steps)) (f64 steps))))
+         (med (median3 r1 r2 r3))
+         (tps (round2 (f64/ (f64* (f64 b) 1000.0) med)))
+         (peak (info-peak-gib! sess)))
+    (print (cat "  ALN decode B=" (str b) " ctx=" (str ctx) ": " (str med) " ms ("
+                (str tps) " tok/s, peak=" (str peak) " GiB)"))
+    (put (put (put (put (map) "ms_per_step" med) "tok_per_s" tps)
+              "reps_ms" (vec r1 r2 r3))
+         "vram_peak_gib" peak)))
+
+;; Executes steps back-to-back prefill calls and returns total elapsed milliseconds.
+(def- prefill-steps-loop! ((sess rt/RtSession) (e g4/G4Engine) (ps (list (list i64))) (rem i64))
+  -> nil (!io !fs !net !try)
+  (if (fx<= rem 0)
+    nil
+    (progn
+      (ok! "prefill step" (g4/g4-prefill! sess e ps))
+      (prefill-steps-loop! sess e ps (fx- rem 1)))))
+
+;; Times one prefill trial of steps consecutive S-token prefills, returning ms/step.
+(def- prefill-one-trial! ((sess rt/RtSession) (e g4/G4Engine) (ps (list (list i64))) (steps i64))
+  -> f64 (!io !fs !net !try)
+  (ok! "sync pre" (rt/rt-sync sess))
+  (let ((t0 (sys-time-ns)))
+    (prefill-steps-loop! sess e ps steps)
+    (ok! "sync post" (rt/rt-sync sess))
+    (round4 (f64/ (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0) (f64 steps)))))
+
+;; Benchmarks S=512 prefill across 3 real trials on a B=1 G4Engine.
+(def- run-prefill-trials! ((sess rt/RtSession) (e g4/G4Engine) (s-len i64) (vocab i64)
+                           (warmup i64) (steps i64))
+  -> (map str any) (!io !fs !net !try)
+  (let* ((ps (list (make-prefill-prompt s-len vocab 0 nil)))
+         (_r0 (ok! "reset peak" (rt/rt-reset-peak sess)))
+         (_w (prefill-steps-loop! sess e ps warmup))
+         (r1 (prefill-one-trial! sess e ps steps))
+         (r2 (prefill-one-trial! sess e ps steps))
+         (r3 (prefill-one-trial! sess e ps steps))
+         (med (median3 r1 r2 r3))
+         (tps (round2 (f64/ (f64* (f64 s-len) 1000.0) med)))
+         (peak (info-peak-gib! sess)))
+    (print (cat "  ALN prefill S=" (str s-len) ": " (str med) " ms ("
+                (str tps) " tok/s, peak=" (str peak) " GiB)"))
+    (put (put (put (put (map) "ms_per_step" med) "tok_per_s" tps)
+              "reps_ms" (vec r1 r2 r3))
+         "vram_peak_gib" peak)))
+
+;; Creates a temporary engine for batch B and max-ctx, runs decode trials at ctx, and frees it cleanly.
+(def- bench-batch-decode! ((sess rt/RtSession) (md g4/G4Model) (b i64) (ctx i64) (max-ctx i64)
+                           (vocab i64) (warmup i64) (steps i64))
+  -> (map str any) (!io !fs !net !try)
+  (let* ((eng (ok! (cat "eng B=" (str b)) (g4/g4-engine-new! sess md b max-ctx nil t)))
+         (res (run-decode-trials! sess eng b ctx vocab warmup steps)))
+    (g4/g4-engine-free! sess eng)
+    res))
+
+;; Runs all 4 Gemma-4-31B-NVFP4 benchmark cells + parity, verifies active_handles==0, writes JSON.
+(def- run-benchmark! ((ckpt-dir str) (out-json str) (rt-bin str)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (ok! "rt-start" (rt/rt-start rt-bin "cuda")))
+         (_tf (ok! "disable tf32" (rt/rt-set-tf32 sess nil)))
+         (_pr (ok! "nvfp4 prepare" (g4/nvfp4-prepare! sess)))
+         (md (ok! "load gemma4 31b" (g4/g4-load-dir! sess ckpt-dir 0)))
+         (cfg (g4/g4model-cfg md))
+         (vocab (g4/g4config-vocab cfg))
+         (model-gib (round4 (f64/ (f64 (g4/g4model-weight-bytes md)) 1073741824.0)))
+         (_log (print (cat "Loaded Gemma-4-31B-NVFP4 (" (str (g4/g4config-n-layers cfg))
+                           " layers, " (str model-gib) " GiB resident in "
+                           (str (round2 (g4/g4model-load-ms md))) " ms)")))
+         (e1 (ok! "eng B=1" (g4/g4-engine-new! sess md 1 1088 nil t)))
+         (par (run-parity! sess e1 model-gib))
+         (c-b1 (run-decode-trials! sess e1 1 1024 vocab 5 20))
+         (c-pf (run-prefill-trials! sess e1 512 vocab 2 3))
+         (_f1 (g4/g4-engine-free! sess e1))
+         (c-b8 (bench-batch-decode! sess md 8 1024 1088 vocab 5 20))
+         (c-b32 (bench-batch-decode! sess md 32 256 320 vocab 5 20))
+         (_fm (g4/g4-model-free! sess md))
+         (im-end (ok! "final rt-info" (rt/rt-info sess)))
+         (act-h (info-int im-end "active_handles"))
+         (act-b (info-int im-end "active_blobs"))
+         (liv-g (info-int im-end "live_graphs"))
+         (_st (rt/rt-stop sess)))
+    (if (or (not (fx= act-h 0)) (not (fx= act-b 0)) (not (fx= liv-g 0)))
+      (error (cat "resource leak: active_handles=" (str act-h) " active_blobs="
+                  (str act-b) " live_graphs=" (str liv-g)))
+      nil)
+    (let* ((meta (put (put (put (put (put (put (map) "gpu" "NVIDIA A100-PCIe-80GB")
+                                          "n_layers" (g4/g4config-n-layers cfg))
+                                     "load_ms" (round2 (g4/g4model-load-ms md)))
+                                "model_vram_gib" model-gib)
+                           "alien_active_handles" act-h)
+                      "kv_dtype" "bf16"))
+           (res (put (put (put (put (map) "g4_31b_decode_b1_ctx1024" c-b1)
+                               "g4_31b_decode_b8_ctx1024" c-b8)
+                          "g4_31b_decode_b32_ctx256" c-b32)
+                     "g4_31b_prefill_s512" c-pf))
+           (root (put (put (put (map) "meta" meta) "parity" par) "results" res)))
+      (write-file out-json (sj/encode root))
+      (print (cat "WROTE ALIEN JSON -> " out-json " (active_handles=" (str act-h) ")"))
+      0)))
+
+;; CLI entry point for real Gemma-4-31B-NVFP4 A100 serving benchmark.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (parse-args (sys-argv) "/tmp/ckpts/gemma4_31b_nvfp4" "" ""))
+         (ckpt-dir (at args 0))
+         (out-json (at args 1))
+         (rt-arg (at args 2))
+         (env-rt (sh/getenv "ALIEN_ML_RT_BIN"))
+         (rt-bin (cond
+                   ((fx> (len rt-arg) 0) rt-arg)
+                   ((and (stringp env-rt) (fx> (len env-rt) 0)) env-rt)
+                   (t (ok! "build daemon" (rt/rt-build-daemon "." nil))))))
+    (cond
+      ((not (sh/exists-p "/dev/nvidiactl"))
+       (print "[SKIP] bench_msl_gemma4_31b_nvfp4_oss: no /dev/nvidiactl")
+       0)
+      ((fx= (len out-json) 0)
+       (error "bench_msl_gemma4_31b_nvfp4_oss: --out-json <path> required"))
+      (t (run-benchmark! ckpt-dir out-json rt-bin)))))
