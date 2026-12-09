@@ -30,6 +30,7 @@
   (extern-c c-logit-bits "ampk_ffi_logit_bits" ((h i32) (idx i32)) -> i64)
   (extern-c c-tok-len "ampk_ffi_token_len" ((h i32) (tok i32)) -> i32)
   (extern-c c-tok-byte "ampk_ffi_token_byte" ((h i32) (tok i32) (idx i32)) -> i32)
+  (extern-c c-set-arg-err "ampk_ffi_set_arg_err" () -> i32)
   (extern-c c-last-err "ampk_ffi_last_err" () -> i32)
   (extern-c c-last-err-len "ampk_ffi_last_err_len" () -> i32)
   (extern-c c-last-err-byte "ampk_ffi_last_err_byte" ((idx i32)) -> i32)
@@ -48,16 +49,16 @@
     -> i64 !ffi
     (if (and (u32-ok weights-mode) (u32-ok max-ctx) (u32-ok threads) (fx>= ceiling 0))
       (c-open path weights-mode max-ctx threads ceiling (if disable-avail 1 0))
-      -1))
+      (c-set-arg-err)))
 
   ;; Close a model handle and release its slab, worker pool and admission reservation.
   ;; Returns 0 on success or `-err_code` < 0 on invalid/stale/busy handle.
   (def rt-close ((h i64)) -> i64 !ffi
-    (if (pos-i31-ok h) (c-close h) -1))
+    (if (pos-i31-ok h) (c-close h) (c-set-arg-err)))
 
   ;; Append one token to the model; returns 0 on success or `-err_code`. Zero Alien heap allocation.
   (def rt-append ((h i64) (tok i64)) -> i64 !ffi
-    (if (and (pos-i31-ok h) (i31-ok tok)) (c-append h tok) -1))
+    (if (and (pos-i31-ok h) (i31-ok tok)) (c-append h tok) (c-set-arg-err)))
 
   ;; Encode unsigned 32-bit integer as 8 lowercase ASCII hex chars (NUL-free for c-str).
   (def- hex-u32 ((u i64) (sh i64) (acc (list str))) -> str
@@ -79,23 +80,23 @@
   ;; Rejects empty lists or out-of-range tokens with -1 without mutating model state.
   (def rt-prefill ((h i64) (toks (list i64))) -> i64 !ffi
     (if (or (not (pos-i31-ok h)) (null toks))
-      -1
+      (c-set-arg-err)
       (let ((p (pack-toks-hex toks 0 nil)))
-        (if (null p) -1 (c-prefill-hex h (cdr p) (car p))))))
+        (if (null p) (c-set-arg-err) (c-prefill-hex h (cdr p) (car p))))))
 
   ;; Sample next token id without advancing state; returns token id >= 0 or `-err_code`.
   (def rt-sample ((h i64) (temp f64) (top-k i64) (top-p f64) (min-p f64) (rp f64) (seed-lo i64) (seed-hi i64))
     -> i64 !ffi
     (if (and (pos-i31-ok h) (i31-ok top-k) (u32-ok seed-lo) (u32-ok seed-hi))
       (c-sample h temp top-k top-p min-p rp seed-lo seed-hi)
-      -1))
+      (c-set-arg-err)))
 
   ;; Sample and append one token; returns token id >= 0 or `-err_code`.
   (def rt-decode ((h i64) (temp f64) (top-k i64) (top-p f64) (min-p f64) (rp f64) (seed-lo i64) (seed-hi i64))
     -> i64 !ffi
     (if (and (pos-i31-ok h) (i31-ok top-k) (u32-ok seed-lo) (u32-ok seed-hi))
       (c-decode h temp top-k top-p min-p rp seed-lo seed-hi)
-      -1))
+      (c-set-arg-err)))
 
   ;; Unboxed fixnum-only sample taking IEEE-754 f32 bit patterns (zero Alien heap allocation, Section 7.10).
   (def rt-sample-bits ((h i64) (temp-b i64) (top-k i64) (top-p-b i64) (min-p-b i64) (rp-b i64)
@@ -103,7 +104,7 @@
     (if (and (pos-i31-ok h) (u32-ok temp-b) (i31-ok top-k) (u32-ok top-p-b) (u32-ok min-p-b)
              (u32-ok rp-b) (u32-ok seed-lo) (u32-ok seed-hi))
       (c-sample-bits h temp-b top-k top-p-b min-p-b rp-b seed-lo seed-hi)
-      -1))
+      (c-set-arg-err)))
 
   ;; Unboxed fixnum-only decode taking IEEE-754 f32 bit patterns (zero Alien heap allocation, Section 7.10).
   (def rt-decode-bits ((h i64) (temp-b i64) (top-k i64) (top-p-b i64) (min-p-b i64) (rp-b i64)
@@ -111,26 +112,26 @@
     (if (and (pos-i31-ok h) (u32-ok temp-b) (i31-ok top-k) (u32-ok top-p-b) (u32-ok min-p-b)
              (u32-ok rp-b) (u32-ok seed-lo) (u32-ok seed-hi))
       (c-decode-bits h temp-b top-k top-p-b min-p-b rp-b seed-lo seed-hi)
-      -1))
+      (c-set-arg-err)))
 
   ;; Reset context to `keep-pos` (`0` restores initial roles and clears POISONED). Returns 0 or `-err_code`.
   (def rt-reset ((h i64) (keep-pos i64)) -> i64 !ffi
-    (if (and (pos-i31-ok h) (i31-ok keep-pos)) (c-reset h keep-pos) -1))
+    (if (and (pos-i31-ok h) (i31-ok keep-pos)) (c-reset h keep-pos) (c-set-arg-err)))
 
   ;; Active vocabulary size when in READY state, or 0 otherwise.
   (def rt-vocab ((h i64)) -> i64 !ffi
-    (if (pos-i31-ok h) (c-vocab h) 0))
+    (if (pos-i31-ok h) (c-vocab h) (progn (c-set-arg-err) 0)))
 
   ;; Raw unsigned 32-bit IEEE-754 binary32 bit pattern of logit `idx` (`0..0xFFFFFFFF`), or `< 0` on error.
   (def rt-logit-bits ((h i64) (idx i64)) -> i64 !ffi
-    (if (and (pos-i31-ok h) (i31-ok idx)) (c-logit-bits h idx) -1))
+    (if (and (pos-i31-ok h) (i31-ok idx)) (c-logit-bits h idx) (c-set-arg-err)))
 
   ;; Materialize token bytes as an Alien string only when requested by the app (Section 7.10); returns nil on error.
   (def rt-token-bytes ((h i64) (tok i64)) -> (? str) !ffi
     (if (and (pos-i31-ok h) (i31-ok tok))
       (let ((n (c-tok-len h tok)))
         (if (fx< n 0) nil (collect-tok-bytes h tok 0 n nil)))
-      nil))
+      (progn (c-set-arg-err) nil)))
 
   ;; Gather token bytes into an Alien string, failing closed on any negative C status.
   (def- collect-tok-bytes ((h i64) (tok i64) (i i64) (n i64) (acc (list str))) -> (? str) !ffi

@@ -1066,8 +1066,8 @@
                 "--export=ampk_ffi_append" "--export=ampk_ffi_sample" "--export=ampk_ffi_decode"
                 "--export=ampk_ffi_sample_bits" "--export=ampk_ffi_decode_bits" "--export=ampk_ffi_reset"
                 "--export=ampk_ffi_vocab" "--export=ampk_ffi_logit_bits" "--export=ampk_ffi_token_len"
-                "--export=ampk_ffi_token_byte" "--export=ampk_ffi_last_err" "--export=ampk_ffi_last_err_len"
-                "--export=ampk_ffi_last_err_byte"
+                "--export=ampk_ffi_token_byte" "--export=ampk_ffi_set_arg_err" "--export=ampk_ffi_last_err"
+                "--export=ampk_ffi_last_err_len" "--export=ampk_ffi_last_err_byte"
                 "--export=ampk_fenv_call" "--export=ampk_fenv_enter" "--export=ampk_fenv_leave" "--export=ampk_fenv_read")))
 
 ;; Link the wasm32 objects with every kernel exported, or a SKIP line when wasm-ld is missing.
@@ -1236,22 +1236,23 @@
                           (fenv-report "dispatch test aarch64 max" dc (list qemu "-cpu" "max" dbin "dotprod" "1" "1"))))))))))
 
 ;; Unlanded / host-sysroot-stubbed component reservations (Section 7.11):
-;;   - hosted open+pool+ffi reserve (20,000 B, strictly above hosted x86-64 -Os text+data ~16 KB)
+;;   - W2 text kernels + JNI/Apple glue reserve (20,000 B: charged directly against the 78,000 B kernel budget)
+;;   - hosted open+pool+ffi reserve (23,200 B: conservative 125% of hosted x86-64 -Os text+data ~18.5 KB, synced with size_report.aln)
 ;;   - BPE encode reserve (8,000 B, Wave 2)
-;;   - Wave 2 text kernels + JNI/Apple glue reserve (20,000 B: I8MM, Q4_K/Q6_K, mobile bindings)
 ;;   - speech (14,000 B, Wave 5) + vision (8,000 B, Wave 6) + Metal host & MSL (34,000 B, Wave 4) for full profile.
-(def- core-unlanded-reserve () -> i64 28000)
+(def- kernel-unlanded-reserve () -> i64 20000)
+(def- core-unlanded-reserve () -> i64 31200)
 
 (def- unlanded-components ((full bool)) -> (list (pair str i64))
-  (append (list (cons "hosted open/pool/ffi" 20000) (cons "BPE encode" 8000) (cons "W2 text kernels+glue" 20000))
+  (append (list (cons "hosted open/pool/ffi" 23200) (cons "BPE encode" 8000) (cons "W2 text kernels+glue" 20000))
           (if full (list (cons "speech front end" 14000) (cons "vision" 8000) (cons "Metal host+MSL" 34000)) nil)))
 
 ;; Combined budget of text kernels (64,000) + attention and norms (14,000) = 78,000 bytes (Section 7.11).
 (def- kernel-budget () -> i64 78000)
 
-;; Wave 1 calibrated core + sampler/tokenizer prototype budget (including 28,000 B hosted open/pool/ffi + BPE
-;; reservation charged explicitly in gate-footprint; total text & full profiles stay strictly below 200,000 B).
-(def- core-budget () -> i64 78000)
+;; Wave 1 calibrated core + sampler/tokenizer prototype budget (including 31,200 B hosted open/pool/ffi + BPE
+;; reservation charged explicitly in gate-footprint; total text & full projections stay strictly below 200,000 B).
+(def- core-budget () -> i64 82000)
 
 ;; The cold validation units the Makefile builds with MLM_COLD_FLAGS (Section 7.1).
 (def- cold-unit-p ((path str)) -> bool !fs-ro (has-word (mk-unit-paths (mk-flags "" "MLM_COLD_UNITS")) path))
@@ -1280,18 +1281,22 @@
 ;; the text and full profiles. Returns the failure count.
 (def- gate-footprint ((target str) (kernels i64) (landed i64)) -> i64 !io
   (let* ((core-measured (fx- landed kernels))
+         (kernels-total (fx+ kernels (kernel-unlanded-reserve)))
          (core-total (fx+ core-measured (core-unlanded-reserve)))
          (text (fx+ landed (budget-sum (unlanded-components nil))))
          (full (fx+ landed (budget-sum (unlanded-components t)))))
-    (if (and (fx> kernels 0) (fx> core-measured 0) (fx<= kernels (kernel-budget)) (fx<= core-total (core-budget))
+    (if (and (fx> kernels 0) (fx> core-measured 0) (fx<= kernels-total (kernel-budget)) (fx<= core-total (core-budget))
              (fx< text 200000) (fx< full 200000))
-      (progn (print (cat "[PASS] footprint " (cat target (cat ": text kernels+ops " (cat (str kernels) (cat " bytes (budget "
-                         (cat (str (kernel-budget)) (cat "), core+sampler/tok " (cat (str core-measured) (cat " measured + "
-                         (cat (str (core-unlanded-reserve)) (cat " reserve = " (cat (str core-total) (cat " bytes (budget "
-                         (cat (str (core-budget)) (cat "); text " (cat (str text) (cat ", full " (cat (str full)
-                         " bytes with all unlanded reservations, limit 200,000")))))))))))))))))))
+      (progn (print (cat "[PASS] footprint " (cat target (cat ": text kernels+ops " (cat (str kernels) (cat " + "
+                         (cat (str (kernel-unlanded-reserve)) (cat " W2 reserve = " (cat (str kernels-total)
+                         (cat " bytes (budget " (cat (str (kernel-budget)) (cat "), core+sampler/tok "
+                         (cat (str core-measured) (cat " measured + " (cat (str (core-unlanded-reserve))
+                         (cat " reserve = " (cat (str core-total) (cat " bytes (budget " (cat (str (core-budget))
+                         (cat "); projected text " (cat (str text) (cat ", projected full " (cat (str full)
+                         " bytes with all unlanded reservations, limit 200,000")))))))))))))))))))))))
              0)
-      (progn (print-err (cat "[FAIL] footprint " (cat target (cat ": kernels " (cat (str kernels) (cat ", core-total " (cat (str core-total)
+      (progn (print-err (cat "[FAIL] footprint " (cat target (cat ": kernels-total " (cat (str kernels-total)
+                             (cat ", core-total " (cat (str core-total)
                              (cat ", text " (cat (str text) (cat ", full " (str full)))))))))))
              1))))
 

@@ -208,6 +208,8 @@
                (cons (car ar) (cons p3 nil))
                (cons "ok" (cons (car (cdr ar))
                                 (make-ggufkv key 9 et alen t "" 0 nil (cdr (cdr ar))))))))
+          ((equal key "tokenizer.ggml.token_type")
+           (cons "err" (cons p2 nil)))
           (t (let ((sk (skip-scalars b p3 et alen)))
                (if (not (equal (car sk) "ok"))
                  (cons (car sk) (cons p3 nil))
@@ -485,13 +487,14 @@
                   ((or (fx= vt 2) (fx= vt 3)) (ad/le16 (fxand iv 65535)))
                   ((or (fx= vt 4) (fx= vt 5)) (ad/le32 (fxand iv 4294967295)))
                   ((fx= vt 6) (ad/le32 (ggufkv-fval kv)))
-                  ((or (fx= vt 10) (fx= vt 11)) (ad/le64 iv))
+                  ((or (fx= vt 10) (fx= vt 11) (fx= vt 12)) (ad/le64 iv))
                   ((fx= vt 8) (enc-gstr (ggufkv-sval kv)))
-                  ((and (fx= vt 9) (fx= (ggufkv-elem-type kv) 5))
-                   (cat (ad/le32 5) (cat (ad/le64 (len (ggufkv-iarr kv))) (enc-i32-list (ggufkv-iarr kv) nil))))
-                  ((fx= vt 9)
+                  ((and (fx= vt 9) (or (fx= (ggufkv-elem-type kv) 4) (fx= (ggufkv-elem-type kv) 5)))
+                   (cat (ad/le32 (ggufkv-elem-type kv))
+                        (cat (ad/le64 (len (ggufkv-iarr kv))) (enc-i32-list (ggufkv-iarr kv) nil))))
+                  ((and (fx= vt 9) (fx= (ggufkv-elem-type kv) 8))
                    (cat (ad/le32 8) (cat (ad/le64 (len (ggufkv-arr kv))) (enc-str-list (ggufkv-arr kv) nil))))
-                  (t (ad/le32 (fxand iv 4294967295))))))))
+                  (t (error (cat "gguf-write-v3: unsupported KV type " (str vt)))))))))
 
   ;; Encode list of GGUF strings.
   (def- enc-str-list ((xs (list str)) (acc (list str))) -> str
