@@ -60,10 +60,10 @@
         (return dev_id)))
 
     ;; Classifies block candidate role by sector-0 LE magic: "AOSC" -> 0 (blk_drv),
-    ;; "AOSFLR1\0" -> 2 (kernel floor_blk), otherwise -2 (unknown/swapped role).
+    ;; "AOSFLR1\0" (0x0031524c46534f41) -> 2 (kernel floor_blk), otherwise -2 (unknown/swapped role).
     (def hal_a64_virtio_role_classify ((sector0_magic_le i64)) -> i64
       (if (= (bit-and sector0_magic_le 4294967295) 1129533249) (return 0))
-      (if (= sector0_magic_le 13846273992281921) (return 2))
+      (if (= sector0_magic_le 13882761409679169) (return 2))
       (return -2))
 
     ;; Resets VirtIO-MMIO slot by writing 0 to STATUS (0x070), issuing fence-seq, and polling
@@ -78,12 +78,14 @@
           (set! spins (+ spins 1)))
         (return -2)))
 
-    ;; Admits EL1-mediated SYS_BLK_IO: op in 1..5 or 7..8 (-22 AOS_EINVAL), bound and unquarantined
-    ;; (-116 AOS_ESTALE), and caller_slot == owner_slot >= 0 (-1 AOS_EPERM). Returns 0 (AOS_OK).
+    ;; Admits EL1-mediated SYS_BLK_IO in exact C precedence: op in 1..5 or 7..8 (-22 AOS_EINVAL),
+    ;; bound mmio_base != 0 (-116 AOS_ESTALE), caller_slot == owner_slot >= 0 (-1 AOS_EPERM),
+    ;; unquarantined (-116 AOS_ESTALE). Returns 0 (AOS_OK).
     (def hal_a64_virtio_io_admit ((caller_slot i64) (op i64) (mmio_base i64) (owner_slot i64) (dma_quarantined i64)) -> i64
       (if (not (or (and (>= op 1) (<= op 5)) (= op 7) (= op 8))) (return -22))
-      (if (or (= mmio_base 0) (!= dma_quarantined 0)) (return -116))
+      (if (= mmio_base 0) (return -116))
       (if (or (< owner_slot 0) (!= owner_slot caller_slot)) (return -1))
+      (if (!= dma_quarantined 0) (return -116))
       (return 0))))
 
 ;; Privileged D4a AArch64 GICv3 CPU-interface leaves (ICC_* MSR/MRS, DSB ISHST, ISB).
