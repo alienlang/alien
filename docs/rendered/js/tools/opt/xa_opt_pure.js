@@ -428,6 +428,22 @@ function xaoPureOpP(sym_2) {
     {
       return true;
     }
+    case sym("crc32-ieee-str"):
+    {
+      return true;
+    }
+    case sym("crc32-ieee-u8-vec"):
+    {
+      return true;
+    }
+    case sym("adler32-update"):
+    {
+      return true;
+    }
+    case sym("adler32-combine"):
+    {
+      return true;
+    }
     default:
     {
       return null;

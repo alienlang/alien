@@ -257,6 +257,25 @@ private func xaeTestParityBuiltins() -> Any? {
         xaeCheckErrorMsg("w3-xxh32-not-str", "(bytes-xxh32 7 0 0 0)", "Expected string") != nil &&
         xaeCheckErrorMsg("w3-xxh64-not-int", "(bytes-xxh64 \"abc\" 0 1.5 0)", "Expected integer") != nil &&
         xaeCheckErrorMsg("w3-xxh64-low-oob", "(bytes-xxh64-low \"abc\" 2 1 0)", "Index out of bounds") != nil &&
+        xaeCheckEval("r2-crc32-ieee-str", "(crc32-ieee-str 0 \"123456789\" 0 9)", 3421780262) != nil &&
+        xaeCheckEval(
+            "r2-crc32-ieee-u8",
+            "(crc32-ieee-u8-vec 0 (u8-vec-from-list '(49 50 51 52 53 54 55 56 57)) 0 9)",
+            3421780262
+        ) != nil &&
+        xaeCheckEval(
+            "r3-adler32-update",
+            "(list (adler32-update 1 \"Wikipedia\" 0 9) (adler32-update 1 (u8-vec-from-list '(87 105 107 105 112 101 100 105 97)) 0 9))",
+            [300286872, 300286872]
+        ) != nil &&
+        xaeCheckEval(
+            "r3-adler32-combine",
+            "(adler32-combine (adler32-update 1 \"Wiki\" 0 4) (adler32-update 1 \"pedia\" 0 5) 5)",
+            300286872
+        ) != nil &&
+        xaeCheckErrorMsg("r2-crc32-ieee-oob", "(crc32-ieee-str 0 \"abc\" 2 2)", "Index out of bounds") != nil &&
+        xaeCheckErrorMsg("r3-adler32-bad-seed", "(adler32-update 65521 \"\" 0 0)", "non-canonical") != nil &&
+        xaeCheckErrorMsg("r3-adler32-neg-len2", "(adler32-combine 1 1 -1)", "non-negative") != nil &&
         xaeCheckError("par-df10-string-join-nonlist", "(string-join 5 \",\")") != nil &&
         xaeCheckError("par-df10-string-join-improper", "(string-join (cons \"a\" 5) \",\")") != nil &&
         xaeCheckError("par-df10-slice-eq-nonstring-a", "(slice-eq 1 \"a\")") != nil &&

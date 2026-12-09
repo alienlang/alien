@@ -1257,6 +1257,93 @@
                   "Neon M1: idle T1 close merge failure returns quarantined, never NetOk" ok)))
     ok))
 
+;; Test Group 14: deep audit regressions (negative tuple drain-bound, missing ifc publish-up,
+;; DNS TTL overflow cap, H-DNS host mismatch, T1 open-fail conn/ledger rollback, UP ifc selection).
+(def- test-audit-regressions () -> bool !io
+  (let* ((ok t)
+         ;; 1. Negative and huge positive drain-bound-ms must be rejected with ERR_ARG so 2s hold cannot be bypassed.
+         (tbl0 (ifc/net-tuple-table-new 1))
+         (neg-ta (ifc/net-tuple-reserve tbl0 1 6 1 "192.168.1.20" "192.168.1.50" 53 nil 1 1 -5000 (list 50001) 1000))
+         (big-ta (ifc/net-tuple-reserve tbl0 1 6 1 "192.168.1.20" "192.168.1.50" 53 nil 1 1
+                                        1152921504606845975 (list 50001) 1000))
+         (ok (chk (and (not (ifc/tupleallocresult-ok neg-ta))
+                       (equal (ifc/tupleallocresult-code neg-ta) "ERR_ARG")
+                       (not (ifc/tupleallocresult-ok big-ta))
+                       (equal (ifc/tupleallocresult-code big-ta) "ERR_ARG"))
+                  "net-tuple-reserve rejects negative and >60s drain-bound-ms with ERR_ARG" ok))
+         ;; 2. net-ifc-publish-up with missing ifc-id and ticket-epoch=-1 fails closed with ERR_STATE (no crash).
+         (pn (boot-t2-native))
+         (st-pn (pipe/netpipestate-broker pn))
+         (bad-ifc (ifc/make-ifclifecycle 99 (ifc/IFC-FSM-STARTING) (ifc/IFC-CAUSE-FAULT) 1 -1
+                                         0 0 0 0 0 nil t t nil 0))
+         (pub-miss (ifc/net-ifc-publish-up st-pn bad-ifc tbl0 1 nil))
+         (ok (chk (and (not (ifc/ifcfsmresult-ok pub-miss))
+                       (equal (ifc/ifcfsmresult-code pub-miss) "ERR_STATE"))
+                  "net-ifc-publish-up fails closed on missing ifc-id with ticket-epoch=-1" ok))
+         ;; 3. Huge ttl-sec whose *1000 wraps negative in 61-bit fixnum (ceil(2^60/1000)) still caps cleanly to 300,000 ms.
+         (tkt1 (pipe/make-dnssourceticket 1 1 1 1))
+         (pc-big (pipe/net-dns-cache-put pn 6 1 1 1 1 "bigttl.lan" 1
+                                         (list (prof/os-net-ipv4-bytes 192 168 1 50))
+                                         1152921504606847 tkt1))
+         (ck-big (pipe/net-dns-cache-get pc-big 1 1 1 6 1 "bigttl.lan" 1))
+         (ce-big (cdr ck-big))
+         (ok (chk (if (null ce-big)
+                    nil
+                    (fx= (pipe/dnscacheentry-expires-ms ce-big)
+                         (fx+ (cs/netbrokerstate-now-ms st-pn) (pipe/DNS-CACHE-MAX-TTL-MS))))
+                  "net-dns-cache-put caps huge ttl-sec to 300,000 ms without 61-bit wraparound" ok))
+         ;; 4. net-hdns-claim rejects mismatched url-str host vs ResolveRecord.question.
+         (c-cnt (mk-caller (prof/DOM-COUNTER) 1))
+         (nsid (find-slot st-pn (prof/DOM-COUNTER) (cs/NET-CAP-KIND-ENDPOINT)))
+         (cr-d (core/net-open st-pn c-cnt nsid "udp://app.svc.lan:5000"))
+         (dh (abi/netoutcome-handle (cs/netcallresult-outcome cr-d)))
+         (dst1 (cs/netcallresult-state cr-d))
+         (doid (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles dst1) dh)))
+         (s1d (pipe/net-s1-name-gate (pipe/net-pipe-with-broker pn dst1) doid "udp://app.svc.lan:5000"))
+         (mis-hdns (pipe/net-hdns-claim (pipe/piperesult-pipe s1d) (pipe/piperesult-res-id s1d)
+                                        (pipe/DNS-PHASE-UDP-ATTEMPT) t "udp://other.svc.lan:5000" (list 50002)))
+         (ok (chk (and (not (pipe/piperesult-ok mis-hdns))
+                       (equal (pipe/piperesult-code mis-hdns) "ERR_ARG"))
+                  "net-hdns-claim rejects mismatched url-str host vs ResolveRecord.question" ok))
+         ;; 5. T1 net-t1-open retires pre-admitted ConnRecord when all 4 T1 slots are in hold (zero conn leak).
+         (st-t1 (boot-t1))
+         (csid (find-slot st-t1 (prof/DOM-COUNTER) (cs/NET-CAP-KIND-ENDPOINT)))
+         (link (l2/make-linkfacts-virtio 1 1 t (l2/l2l3-mac-bytes 2 0 0 0 0 1)
+                                         (prof/os-net-ipv4-bytes 192 168 1 20) 24 1500))
+         (t1-0 (t1mod/net-t1-state-new 1 link 1000 50))
+         (busy-eps (put (put (put (put (map)
+                                       0 (t1mod/make-t1endpointslot 0 nil 0 0 0 0 0 0 0 9000 0 50 nil))
+                                  1 (t1mod/make-t1endpointslot 1 nil 0 0 0 0 0 0 0 9000 0 50 nil))
+                             2 (t1mod/make-t1endpointslot 2 nil 0 0 0 0 0 0 0 9000 0 50 nil))
+                        3 (t1mod/make-t1endpointslot 3 nil 0 0 0 0 0 0 0 9000 0 50 nil)))
+         (t1-busy (t1mod/make-t1state 1 link (t1mod/t1state-clock t1-0) (t1mod/t1state-arp t1-0)
+                                      (t1mod/t1state-icmp-rate t1-0) (t1mod/t1state-tx-free-credits t1-0)
+                                      busy-eps (t1mod/t1state-rx-hold t1-0) (t1mod/t1state-next-ip-id t1-0)))
+         (o5 (t1mod/net-t1-open st-t1 t1-busy c-cnt csid "udp://collector.lan:9000"))
+         (st-o5 (t1mod/t1callresult-broker o5))
+         (ok (chk (and (equal (abi/netoutcome-code (t1mod/t1callresult-outcome o5)) "ERR_LIMIT")
+                       (fx= (cs/netbrokerstate-total-conns st-o5) 0))
+                  "net-t1-open retires pre-admitted ConnRecord on busy-slots ERR_LIMIT (zero leak)" ok))
+         ;; 6. A fault fence on the single native interface (ifc_up = 0, epoch bumped) must make the next S1 resolve
+         ;;    fail closed at H-DNS (ifc_reset) instead of binding to pseudo-interface 0 and claiming a tuple there.
+         (pf (boot-t2-native))
+         (c6 (core/net-open (pipe/netpipestate-broker pf) c-cnt
+                            (find-slot (pipe/netpipestate-broker pf) (prof/DOM-COUNTER) (cs/NET-CAP-KIND-ENDPOINT))
+                            "udp://app.svc.lan:5000"))
+         (st6 (cs/netcallresult-state c6))
+         (oid6 (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles st6)
+                                             (abi/netoutcome-handle (cs/netcallresult-outcome c6)))))
+         (fence6 (ifc/net-ifc-on-fault st6 (ifc/net-ifc-lifecycle-new 1 1 nil) (ifc/net-tuple-table-new 1)))
+         (s1f (pipe/net-s1-name-gate (pipe/net-pipe-with-broker pf (ifc/ifcfsmresult-broker fence6)) oid6
+                                     "udp://app.svc.lan:5000"))
+         (hdf (pipe/net-hdns-claim (pipe/piperesult-pipe s1f) (pipe/piperesult-res-id s1f)
+                                   (pipe/DNS-PHASE-UDP-ATTEMPT) t "udp://app.svc.lan:5000" (list 50020)))
+         (ok (chk (and (ifc/ifcfsmresult-ok fence6) (not (pipe/piperesult-ok hdf))
+                       (equal (pipe/piperesult-code hdf) "ifc_reset")
+                       (not (has (pipe/netpipestate-tuple-tables (pipe/piperesult-pipe hdf)) 0)))
+                  "H-DNS after the native interface fence fails closed with ifc_reset (no pseudo-ifc 0 tuple)" ok)))
+    ok))
+
 ;; Entry point executing all Phase 2A adversarial test groups.
 (def xa-cli-main () -> i64 !io
   (let* ((ok t)
@@ -1272,7 +1359,8 @@
          (ok (and (test-t1-cr1-regressions) ok))
          (ok (and (test-ifc-cr1-regressions) ok))
          (ok (and (test-pipe-cr1-regressions) ok))
-         (ok (and (test-cr2-regressions) ok)))
+         (ok (and (test-cr2-regressions) ok))
+         (ok (and (test-audit-regressions) ok)))
     (if ok
-      (progn (print "[PASS] aliennet-pipe: all Phase 2A adversarial tests passed (13 groups)") 0)
+      (progn (print "[PASS] aliennet-pipe: all Phase 2A adversarial tests passed (14 groups)") 0)
       (progn (print-err "[FAIL] aliennet-pipe: one or more tests failed") 1))))

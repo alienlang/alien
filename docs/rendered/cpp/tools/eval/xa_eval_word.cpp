@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 3 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 7 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -397,6 +397,45 @@ template <typename... Args> inline std::string al_cat(const Args&... args) {
   }
 }
 
+/// Seeded IEEE 802.3 CRC-32 over a string slice, delegating all checks to the native builtin.
+[[nodiscard]] AlVal xae_b_crc32_ieee_str(auto args, [[maybe_unused]] auto genv) {
+  (void)(xae_arity4(args, "crc32-ieee-str"));
+  return crc32_ieee_str(
+    al_head(args),
+    al_head(al_tail(args)),
+    al_nth(int64_t{2}, args),
+    al_nth(int64_t{3}, args)
+  );
+}
+
+/// Seeded IEEE 802.3 CRC-32 over a u8-vec slice, delegating all checks to the native builtin.
+[[nodiscard]] AlVal xae_b_crc32_ieee_u8_vec(auto args, [[maybe_unused]] auto genv) {
+  (void)(xae_arity4(args, "crc32-ieee-u8-vec"));
+  return crc32_ieee_u8_vec(
+    al_head(args),
+    al_head(al_tail(args)),
+    al_nth(int64_t{2}, args),
+    al_nth(int64_t{3}, args)
+  );
+}
+
+/// RFC 1950 Adler-32 update over a string or u8-vec slice, delegating all checks to the native builtin.
+[[nodiscard]] AlVal xae_b_adler32_update(auto args, [[maybe_unused]] auto genv) {
+  (void)(xae_arity4(args, "adler32-update"));
+  return adler32_update(
+    al_head(args),
+    al_head(al_tail(args)),
+    al_nth(int64_t{2}, args),
+    al_nth(int64_t{3}, args)
+  );
+}
+
+/// RFC 1950 Adler-32 combine over two canonical checksums and non-negative suffix length.
+[[nodiscard]] AlVal xae_b_adler32_combine(auto args, [[maybe_unused]] auto genv) {
+  (void)(xae_arity3(args, "adler32-combine"));
+  return adler32_combine(al_head(args), al_head(al_tail(args)), al_nth(int64_t{2}, args));
+}
+
 /// Registers the word builtins in the global binding map built by xae-make-env-ex.
 [[nodiscard]] XaeSymMap xae_word_reg_builtins(XaeSymMap m) {
   return xae_reg_builtins(
@@ -427,7 +466,11 @@ template <typename... Args> inline std::string al_cat(const Args&... args) {
       al_sym("bits->f64"),
       al_sym("i64-popcnt"),
       al_sym("i64-ctz"),
-      al_sym("i64-clz")
+      al_sym("i64-clz"),
+      al_sym("crc32-ieee-str"),
+      al_sym("crc32-ieee-u8-vec"),
+      al_sym("adler32-update"),
+      al_sym("adler32-combine")
     )
   );
 }
@@ -487,6 +530,14 @@ template <typename... Args> inline std::string al_cat(const Args&... args) {
     return xae_b_i64_ctz(arg_vals, genv);
   } else if (al_equal(xar_case_k, al_sym("i64-clz"))) {
     return xae_b_i64_clz(arg_vals, genv);
+  } else if (al_equal(xar_case_k, al_sym("crc32-ieee-str"))) {
+    return xae_b_crc32_ieee_str(arg_vals, genv);
+  } else if (al_equal(xar_case_k, al_sym("crc32-ieee-u8-vec"))) {
+    return xae_b_crc32_ieee_u8_vec(arg_vals, genv);
+  } else if (al_equal(xar_case_k, al_sym("adler32-update"))) {
+    return xae_b_adler32_update(arg_vals, genv);
+  } else if (al_equal(xar_case_k, al_sym("adler32-combine"))) {
+    return xae_b_adler32_combine(arg_vals, genv);
   } else {
     return xae_raise(al_cat("Unknown builtin: ", al_str(bname)));
   }

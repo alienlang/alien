@@ -2429,7 +2429,8 @@ func xaOpRequiredCap(hname0 any) any {
 				alEqual(nm, "sys-lstat") ||
 				alEqual(nm, "sys-readlink") ||
 				alEqual(nm, "sys-getcwd") ||
-				alEqual(nm, "sys-random-bytes")) {
+				alEqual(nm, "sys-random-bytes") ||
+				alEqual(nm, "secret-slot-random")) {
 				return "fs-ro"
 			} else if (alEqual(nm, "sys-mkdir") || alEqual(nm, "sys-rename") || alEqual(nm, "sys-unlink")) {
 				return "fs-rw"
@@ -3182,6 +3183,12 @@ func xaStaticFixExprP(expr any, pfix any, funs any) any {
 							"bytes-find-byte",
 							"bytes-crc32c",
 							"bytes-find-html-special",
+							"crc32c-str",
+							"crc32c-u8-vec",
+							"crc32-ieee-str",
+							"crc32-ieee-u8-vec",
+							"adler32-update",
+							"adler32-combine",
 							"slice-len",
 							"slice-ref",
 							"f64-vec-len",
