@@ -664,7 +664,7 @@
   (let* ((gx (tbwd/dcn-tc-bwd-prep8w-grid-x n))
          (gy (tbwd/dcn-tc-bwd-prep8w-grid-y m n))
          (mn (fx* m n))
-         (p0 (put (put (put (put (map) "p_m" m) "p_n" n) "%ntid.x" 256) "%tid.x" 0))
+         (p0 (put (put (put (put (put (put (map) "p_m" m) "p_n" n) "%ntid.x" 256) "%ntid.y" 1) "%ntid.z" 1) "%tid.x" 0))
          (p1 (put (put (put (put (put p0 "%nctaid.x" gx) "%nctaid.y" gy) "%nctaid.z" 1) "%ctaid.x" 0) "%ctaid.y" 0))
          (p2 (put (put (put (put p1 "p_dout" 4294967296) "p_dout_len" mn) "p_x0" 8589934592) "p_x0_len" mn))
          (p3 (put (put (put (put p2 "p_yb" 12884901888) "p_yb_len" mn) "p_dy" 17179869184) "p_dy_len" mn))
@@ -687,6 +687,8 @@
     (check (cat name ": has 8 KiB sm_db") (s/contains ptx "sm_db[2048]"))
     ;; Semantic fail-closed trap checks across every guard
     (check (cat name ": ntid.x=128 -> trap") (eq (car (ptx-run prog (put base "%ntid.x" 128) 'dispatch)) 'trap))
+    (check (cat name ": ntid.y=2 -> trap") (eq (car (ptx-run prog (put base "%ntid.y" 2) 'dispatch)) 'trap))
+    (check (cat name ": ntid.z=2 -> trap") (eq (car (ptx-run prog (put base "%ntid.z" 2) 'dispatch)) 'trap))
     (check (cat name ": grid.z=2 -> trap") (eq (car (ptx-run prog (put base "%nctaid.z" 2) 'dispatch)) 'trap))
     (check (cat name ": grid.y=0 -> trap") (eq (car (ptx-run prog (put base "%nctaid.y" 0) 'dispatch)) 'trap))
     (check (cat name ": grid.y=65536 -> trap") (eq (car (ptx-run prog (put base "%nctaid.y" 65536) 'dispatch)) 'trap))
