@@ -233,7 +233,16 @@
   (def- epi-has-bias-p ((epi-code i64)) -> bool
     (fx= (fxand epi-code 1) 1))
 
-  ;; Validates Fp8LtGemmDesc scalars before crossing FFI; returns (ok . codes-list) or (err . msg).
+  ;; True when every optional handle in desc is non-negative and required A/B/D handles are positive.
+  (def- handles-nonneg-p ((desc Fp8LtGemmDesc)) -> bool
+    (and (fx> (fp8ltgemmdesc-a-h desc) 0) (fx> (fp8ltgemmdesc-b-h desc) 0)
+         (fx> (fp8ltgemmdesc-d-h desc) 0) (fx>= (fp8ltgemmdesc-c-h desc) 0)
+         (fx>= (fp8ltgemmdesc-bias-h desc) 0) (fx>= (fp8ltgemmdesc-scale-a-h desc) 0)
+         (fx>= (fp8ltgemmdesc-scale-b-h desc) 0) (fx>= (fp8ltgemmdesc-scale-c-h desc) 0)
+         (fx>= (fp8ltgemmdesc-scale-d-h desc) 0) (fx>= (fp8ltgemmdesc-amax-d-h desc) 0)
+         (fx>= (fp8ltgemmdesc-row-amax-d-h desc) 0)))
+
+  ;; Validates Fp8LtGemmDesc scalars and handle contracts before crossing FFI; returns (ok . codes-list) or (err . msg).
   (def validate-fp8-lt-gemm-desc ((desc Fp8LtGemmDesc)) -> (pair sym any)
     (let* ((adt (fp8-lt-dtype-code (fp8ltgemmdesc-a-dtype desc)))
            (bdt (fp8-lt-dtype-code (fp8ltgemmdesc-b-dtype desc)))
@@ -243,8 +252,13 @@
            (sm (fp8-lt-scale-mode-code (fp8ltgemmdesc-scale-mode desc)))
            (m (fp8ltgemmdesc-m desc))
            (n (fp8ltgemmdesc-n desc))
-           (k (fp8ltgemmdesc-k desc)))
+           (k (fp8ltgemmdesc-k desc))
+           (beta-f32 (num/f32-round (fp8ltgemmdesc-beta desc)))
+           (has-bias (epi-has-bias-p epi))
+           (d-fp8 (or (fx= ddt 0) (fx= ddt 1))))
       (cond
+        ((not (handles-nonneg-p desc))
+         (cons 'err "fp8-lt-gemm-ex!: a-h/b-h/d-h must be positive and optional handles >= 0"))
         ((or (not (pos-i32-p m)) (not (pos-i32-p n)) (not (pos-i32-p k)))
          (cons 'err "fp8-lt-gemm-ex!: m, n, k must be in 1..2147483647"))
         ((or (not (finite-f32-p (fp8ltgemmdesc-alpha desc)))
@@ -260,9 +274,23 @@
          (cons 'err "fp8-lt-gemm-ex!: unknown epilogue"))
         ((fx< sm 0)
          (cons 'err "fp8-lt-gemm-ex!: scale-mode must be 'none, 'tensor, or 'rowwise"))
-        ((and (epi-has-bias-p epi) (or (fx< bias-dt 2) (fx> bias-dt 4)))
+        ((and has-bias (or (fx< bias-dt 2) (fx> bias-dt 4)))
          (cons 'err "fp8-lt-gemm-ex!: bias-dtype must be 'bf16, 'fp16, or 'f32 when epilogue has bias"))
-        (t (cons 'ok (list adt bdt ddt (if (epi-has-bias-p epi) bias-dt 4) epi sm))))))
+        ((and has-bias (fx= (fp8ltgemmdesc-bias-h desc) 0))
+         (cons 'err "fp8-lt-gemm-ex!: bias epilogue requires non-zero bias-h"))
+        ((and (not has-bias) (not (fx= (fp8ltgemmdesc-bias-h desc) 0)))
+         (cons 'err "fp8-lt-gemm-ex!: non-bias epilogue forbids non-zero bias-h"))
+        ((and (fx= sm 0) (or (not (fx= (fp8ltgemmdesc-scale-a-h desc) 0)) (not (fx= (fp8ltgemmdesc-scale-b-h desc) 0))))
+         (cons 'err "fp8-lt-gemm-ex!: scale-mode 'none forbids non-zero scale-a-h/scale-b-h"))
+        ((and (fx= sm 2) (or (fx= (fp8ltgemmdesc-scale-a-h desc) 0) (fx= (fp8ltgemmdesc-scale-b-h desc) 0)))
+         (cons 'err "fp8-lt-gemm-ex!: scale-mode 'rowwise requires non-zero scale-a-h and scale-b-h"))
+        ((and (not d-fp8) (or (not (fx= (fp8ltgemmdesc-scale-c-h desc) 0)) (not (fx= (fp8ltgemmdesc-scale-d-h desc) 0))))
+         (cons 'err "fp8-lt-gemm-ex!: scale-c-h/scale-d-h require FP8 d-dtype"))
+        ((and (f64= beta-f32 0.0) (or (not (fx= (fp8ltgemmdesc-c-h desc) 0)) (not (fx= (fp8ltgemmdesc-scale-c-h desc) 0))))
+         (cons 'err "fp8-lt-gemm-ex!: beta == 0 forbids non-zero c-h/scale-c-h"))
+        ((and (not (f64= beta-f32 0.0)) (fx= (fp8ltgemmdesc-c-h desc) 0))
+         (cons 'err "fp8-lt-gemm-ex!: beta != 0 requires non-zero c-h"))
+        (t (cons 'ok (list adt bdt ddt (if has-bias bias-dt 4) epi sm))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Internal FFI error and memory helpers
@@ -319,7 +347,7 @@
            (ffi-err "fp8-lt-open" -12)
            (let ((sid (c-fp8-session-id st)))
              (if (fx<= sid 0)
-               (cons 'err "fp8-lt-open: invalid session id")
+               (progn (c-fp8-destroy st) (cons 'err "fp8-lt-open: invalid session id"))
                (cons 'ok (make-fp8ltctx st sid t)))))))))
 
   ;; Wraps an existing borrowed RtFfiState* without taking ownership on close.
