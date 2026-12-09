@@ -96,12 +96,12 @@
          (_2 (check "0 bra.uni in cuda_node_tree.aln" (fx= (count-sub src (cat "bra." "uni") 0 0) 0)))
          (p (sh/path-join dir "pure_node_tree_chk.aln"))
          (_w (write-file p "(import ml.cuda_node_tree :as nt)\n(def main () -> str (if (nt/node-cfg-ok-p (nt/make-nodetreecfg 'f32 'sparse 64 16 4 6 3 1.5 nil)) \"OK\" \"BAD\"))\n"))
+         (env-alien (sh/getenv-or "ALIEN_BIN" ""))
          (alien
            (cond
+             ((and (fx> (len env-alien) 0) (sh/exec-p env-alien)) env-alien)
              ((sh/exec-p "build/alien") "build/alien")
-             ((sh/exec-p "/home/yariv/alien-browser-wt/build/alien")
-              "/home/yariv/alien-browser-wt/build/alien")
-             (t "build/alien")))
+             (t "alien")))
          (r (sh/exec-cmd (list alien "-O1" "--caps" "none" "--lib-dir" "lib" "--file" p "--run" "main") "")))
     (check (cat "--caps none compile failed: " (at r 2)) (and (fx= (at r 0) 0) (s/contains (at r 1) "OK")))
     (print "[PASS] Gate 1a: ml.cuda_node_tree pure (--caps none, 0 dynamic effects, 0 bra.uni)")

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 60 fns, 0 structs | 14 effectful]
+% [Alien pure view (erlang) | 76 fns, 0 structs | 14 effectful]
 -module(alien_mod).
--export([xa_acr_c_par_compile_user_chunk/1, xa_acr_front_opts/7, xa_acr_lib_forms/0, xa_acr_lib_expected_sigs/0, xa_acr_lib_td/2, xa_acr_lib_user_refs/2, xa_acr_lib_rt_lbls/3, xa_acr_add_core_opt_roots/2, xa_acr_lib_lbls/2, xa_acr_all_bclo_fn_lbls/1, xa_acr_lib_shutdown_gate_x64/2, xa_acr_compile_x64_obj_td/7, xa_acr_compile_x64_obj_td_fpc/8, xa_acr_compile_x64_obj_cli/0, xa_acr_obj_write_outputs/3, xa_acr_compile_elf_packed/1, xa_acr_compile_elf_o2_packed/1, xa_acr_compile_elf_coop_packed/1, xa_acr_compile_elf_opts/7, xa_acr_c_quad_after_p/3, xa_acr_selftest_frame_guard/0, xa_acr_selftest_x64_android/0, xa_acr_selftest_all/0]).
+-export([xa_acr_c_par_compile_user_chunk/1, xa_acr_cl_len_set_form/2, xa_acr_cl_owner_depth_form/2, xa_acr_cl_owner_empty_form/2, xa_acr_cl_push_ex_form/4, xa_acr_cl_push_form/3, xa_acr_cl_push_pub_form/3, xa_acr_cl_pop_bottom_form/2, xa_acr_cl_pop_top_form/2, xa_acr_cl_flush_load_locked_form/2, xa_acr_cl_drain_ovf_unlock_form/3, xa_acr_cl_steal_victim_form/6, xa_acr_cl_park_io_switch_form/0, xa_acr_cl_park_io_handoff_form/0, xa_acr_front_opts/7, xa_acr_lib_forms/0, xa_acr_lib_expected_sigs/0, xa_acr_lib_td/2, xa_acr_lib_user_refs/2, xa_acr_lib_rt_lbls/3, xa_acr_add_core_opt_roots/2, xa_acr_lib_lbls/2, xa_acr_all_bclo_fn_lbls/1, xa_acr_lib_shutdown_gate_x64/2, xa_acr_compile_x64_obj_td/7, xa_acr_compile_x64_obj_td_fpc/8, xa_acr_compile_x64_obj_cli/0, xa_acr_obj_write_outputs/3, xa_acr_compile_elf_packed/1, xa_acr_compile_elf_o2_packed/1, xa_acr_compile_elf_coop_packed/1, xa_acr_compile_elf_opts/7, xa_acr_c_quad_after_p/3, xa_acr_selftest_frame_guard/0, xa_acr_selftest_x64_android/0, xa_acr_selftest_all/0]).
 
 %% Verify lowered SSA argument types match the exact expected native ABI parameter types.
 % local
@@ -501,6 +501,178 @@ xa_acr_c_patch_max_frame(Xs, Mf, Acc) ->
         end
     end.
 
+%% Return the 13-byte x86-64 prefetch sequence warming incoming stack frame and TC lines behind wrgsbase:
+%% prefetcht0 (%rsi) [0F 18 0E], prefetcht0 (%rdx) [0F 18 0A], prefetcht0 0x1e000(%rdx) [0F 18 8A 00 E0 01 00].
+% local
+xa_acr_c_switch_prefetch_bytes() ->
+    bytes_concat(
+        [
+            bytes_byte(15),
+            bytes_byte(24),
+            bytes_byte(14),
+            bytes_byte(15),
+            bytes_byte(24),
+            bytes_byte(10),
+            bytes_byte(15),
+            bytes_byte(24),
+            bytes_byte(138),
+            bytes_u32(122880)
+        ]
+    ).
+
+%% Inject prefetcht0 hints right before the first (push 5) inside rt_acr_ctx_switch (post-validation, pre-wrgsbase).
+%% Matches both numeric (xa-op-id) and string opcodes; fails closed if rt_acr_ctx_switch or its prologue push is missing.
+% local
+xa_acr_c_patch_switch_loop(Xs, InSw, Done, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> case al_truthy(Done) of
+            true -> lists:reverse(Acc);
+            false -> error("acr-compile: rt_acr_ctx_switch prologue missing for prefetch injection")
+        end;
+        false -> case ((not al_truthy(Done)) andalso
+            ((al_car(Xs) =:= [xa_op_id("label"), "rt_acr_ctx_switch"]) orelse
+                (al_car(Xs) =:= ["label", "rt_acr_ctx_switch"]))) of
+            true -> xa_acr_c_patch_switch_loop(al_cdr(Xs), true, nil, al_cons(al_car(Xs), Acc));
+            false -> case (al_truthy(InSw) andalso
+                (not al_truthy(Done)) andalso
+                ((al_car(Xs) =:= [xa_op_id("push"), 5]) orelse (al_car(Xs) =:= ["push", 5]))) of
+                true -> xa_acr_c_patch_switch_loop(
+                    al_cdr(Xs),
+                    nil,
+                    true,
+                    [al_car(Xs) | al_cons([xa_op_id("ascii"), xa_acr_c_switch_prefetch_bytes()], Acc)]
+                );
+                false -> xa_acr_c_patch_switch_loop(al_cdr(Xs), InSw, Done, al_cons(al_car(Xs), Acc))
+            end
+        end
+    end.
+
+%% Apply the x86-64 rt_acr_ctx_switch prefetch transform to an ACR handwritten ASM IR list.
+% local
+xa_acr_c_patch_switch_ir(AsmIr) ->
+    xa_acr_c_patch_switch_loop(AsmIr, nil, nil, nil).
+
+%% Build an Alien-S statement storing worker w's approximate stealable Split Chase-Lev deque length into out-sym
+%% (max(0, load-acq(stc+128000 [CL_SPLIT]) - load-acq(stc+127936 [CL_TOP])); 0 when stc is null).
+xa_acr_cl_len_set_form(WSym, OutSym) ->
+    ['let', [[cl_ls, i64, ['load-acq', i64, ['i64->ptr', WSym], 48]]], ['if', ['==', cl_ls, 0], ['set!', OutSym, 0], ['let', [[cl_ld, i64, ['-', ['load-acq', i64, ['i64->ptr', ['+', cl_ls, 128000]], 0], ['load-acq', i64, ['i64->ptr', ['+', cl_ls, 127936]], 0]]]], ['set!', OutSym, ['if', ['>', cl_ld, 0], cl_ld, 0]]]]].
+
+%% Build an Alien-S statement storing worker w's exact owner-side Split Chase-Lev depth (bottom - top) into out-sym.
+%% Owner-only: reads CL_BOT (+128064) and refreshes CL_CTOP (+128072) only when non-empty.
+xa_acr_cl_owner_depth_form(WSym, OutSym) ->
+    ['let*', [[cl_ds, i64, [load, i64, ['i64->ptr', WSym], 48]], [cl_db, i64, [load, i64, ['i64->ptr', ['+', cl_ds, 128064]], 0]], [cl_dc, i64, [load, i64, ['i64->ptr', ['+', cl_ds, 128072]], 0]]], ['if', ['<=', cl_db, cl_dc], ['set!', OutSym, 0], ['let', [[cl_dt, i64, ['load-acq', i64, ['i64->ptr', ['+', cl_ds, 127936]], 0]]], [store, i64, ['i64->ptr', ['+', cl_ds, 128072]], 0, cl_dt], ['set!', OutSym, ['if', ['>', cl_db, cl_dt], ['-', cl_db, cl_dt], 0]]]]].
+
+%% Build an Alien-S form setting empty-sym to 1 iff owner worker w's Split Chase-Lev deque is empty.
+%% Uses owner-private CL_BOT (+128064) and CL_CTOP (+128072) for a zero-atomic fast check.
+xa_acr_cl_owner_empty_form(WSym, EmptySym) ->
+    ['let*', [[cl_es, i64, [load, i64, ['i64->ptr', WSym], 48]], [cl_eb, i64, [load, i64, ['i64->ptr', ['+', cl_es, 128064]], 0]], [cl_ec, i64, [load, i64, ['i64->ptr', ['+', cl_es, 128072]], 0]]], ['if', ['<=', cl_eb, cl_ec], ['set!', EmptySym, 1], ['if', ['>', cl_eb, [load, i64, ['i64->ptr', ['+', cl_es, 128000]], 0]], ['set!', EmptySym, 0], ['let', [[cl_et, i64, ['load-acq', i64, ['i64->ptr', ['+', cl_es, 127936]], 0]]], [store, i64, ['i64->ptr', ['+', cl_es, 128072]], 0, cl_et], ['set!', EmptySym, ['if', ['<=', cl_eb, cl_et], 1, 0]]]]]].
+
+%% Build an Alien-S owner push into worker w's 256-slot Split Chase-Lev deque (sched TC +127936 CL_TOP, +128000
+%% CL_SPLIT, +128064 CL_BOT, +128072 CL_CTOP, +128128 CL_BUF[256]). When pub-all-p is set or any peer worker is
+%% idle (acr_idle_sleepers/acr_idle_nappers != 0), publishes CL_SPLIT = CL_BOT immediately via store-rel; otherwise
+%% keeps up to 8 items private for zero-fence pops. Spills to locked FIFO rt_acr_runq_push_locked when full (256).
+xa_acr_cl_push_ex_form(WSym, ActSym, HeldLockP, PubAllP) ->
+    ['let*', [[cl_ps, i64, [load, i64, ['i64->ptr', WSym], 48]], [cl_pb, i64, [load, i64, ['i64->ptr', ['+', cl_ps, 128064]], 0]], [cl_pt, i64, [load, i64, ['i64->ptr', ['+', cl_ps, 128072]], 0]]], ['if', ['>=', ['-', cl_pb, cl_pt], 256], [progn, ['set!', cl_pt, ['load-acq', i64, ['i64->ptr', ['+', cl_ps, 127936]], 0]], [store, i64, ['i64->ptr', ['+', cl_ps, 128072]], 0, cl_pt]]], ['if', ['<', ['-', cl_pb, cl_pt], 256], ['let', [[cl_nb, i64, ['+', cl_pb, 1]], [cl_sp, i64, [load, i64, ['i64->ptr', ['+', cl_ps, 128000]], 0]]], [storex, i64, ['i64->ptr', ['+', cl_ps, 128128]], ['and', cl_pb, 255], 8, 0, ActSym], [store, i64, ['i64->ptr', ['+', cl_ps, 128064]], 0, cl_nb], case al_truthy(PubAllP) of
+    true -> ['store-rel', i64, ['i64->ptr', ['+', cl_ps, 128000]], 0, cl_nb];
+    false -> ['if', ['or', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_idle_sleepers"]], 0], 0], ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_idle_nappers"]], 0], 0]], ['store-rel', i64, ['i64->ptr', ['+', cl_ps, 128000]], 0, cl_nb], ['if', ['>=', ['-', cl_nb, cl_sp], 16], ['store-rel', i64, ['i64->ptr', ['+', cl_ps, 128000]], 0, ['-', cl_nb, 8]]]]
+end], case al_truthy(HeldLockP) of
+    true -> ['call-void', "rt_acr_runq_push_locked", WSym, ActSym];
+    false -> [progn, ['if', ['!=', [xchg, i64, ['i64->ptr', WSym], 0, 1], 0], ['call-void', "rt_spin_lock", WSym]], ['call-void', "rt_acr_runq_push_locked", WSym, ActSym], ['store-rel', i64, ['i64->ptr', WSym], 0, 0]]
+end]].
+
+%% Build an Alien-S owner push into worker w's Split Chase-Lev deque (publishes immediately when any peer is idle).
+xa_acr_cl_push_form(WSym, ActSym, HeldLockP) ->
+    xa_acr_cl_push_ex_form(WSym, ActSym, HeldLockP, nil).
+
+%% Build an Alien-S owner push that unconditionally publishes CL_SPLIT = CL_BOT (delivery wakes & stolen remainders).
+xa_acr_cl_push_pub_form(WSym, ActSym, HeldLockP) ->
+    xa_acr_cl_push_ex_form(WSym, ActSym, HeldLockP, true).
+
+%% Build an Alien-S Split Chase-Lev owner LIFO pop into out-sym (0 if empty).
+%% Private fast path (CL_BOT > CL_SPLIT): zero fence, zero lock, zero CAS (~2 ns), publishing any remaining private
+%% items immediately if an idle peer appeared. Split boundary (CL_BOT == CL_SPLIT): reclaims at most 1 item while
+%% any peer is idle (leaving the rest public for thieves), or up to 8 items when all workers are busy.
+xa_acr_cl_pop_bottom_form(WSym, OutSym) ->
+    ['let*', [[cl_bs, i64, [load, i64, ['i64->ptr', WSym], 48]], [cl_b0, i64, [load, i64, ['i64->ptr', ['+', cl_bs, 128064]], 0]], [cl_s0, i64, [load, i64, ['i64->ptr', ['+', cl_bs, 128000]], 0]]], ['if', ['>', cl_b0, cl_s0], ['let', [[cl_b, i64, ['-', cl_b0, 1]]], [store, i64, ['i64->ptr', ['+', cl_bs, 128064]], 0, cl_b], ['set!', OutSym, [loadx, i64, ['i64->ptr', ['+', cl_bs, 128128]], ['and', cl_b, 255], 8, 0]], ['if', ['and', ['>', cl_b, cl_s0], ['or', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_idle_sleepers"]], 0], 0], ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_idle_nappers"]], 0], 0]]], ['store-rel', i64, ['i64->ptr', ['+', cl_bs, 128000]], 0, cl_b]]], ['if', ['>', cl_s0, [load, i64, ['i64->ptr', ['+', cl_bs, 128072]], 0]], ['let*', [[cl_av, i64, ['-', cl_s0, [load, i64, ['i64->ptr', ['+', cl_bs, 128072]], 0]]], [cl_idle, i64, ['if', ['or', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_idle_sleepers"]], 0], 0], ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_idle_nappers"]], 0], 0]], 1, 0]], [cl_tk0, i64, [shr, ['+', cl_av, 1], 1]], [cl_tk, i64, ['if', ['!=', cl_idle, 0], 1, ['if', ['<', cl_tk0, 1], 1, ['if', ['>', cl_tk0, 8], 8, cl_tk0]]]], [cl_ns, i64, ['-', cl_s0, cl_tk]]], [store, i64, ['i64->ptr', ['+', cl_bs, 128000]], 0, cl_ns], [fence], ['let', [[cl_t, i64, ['load-acq', i64, ['i64->ptr', ['+', cl_bs, 127936]], 0]]], [store, i64, ['i64->ptr', ['+', cl_bs, 128072]], 0, cl_t], ['if', ['<', cl_t, cl_ns], ['let', [[cl_p, i64, ['-', cl_s0, 1]]], [store, i64, ['i64->ptr', ['+', cl_bs, 128064]], 0, cl_p], ['set!', OutSym, [loadx, i64, ['i64->ptr', ['+', cl_bs, 128128]], ['and', cl_p, 255], 8, 0]]], ['if', ['<', cl_t, ['-', cl_s0, 1]], ['let', [[cl_p, i64, ['-', cl_s0, 1]]], ['store-rel', i64, ['i64->ptr', ['+', cl_bs, 128000]], 0, ['+', cl_t, 1]], [store, i64, ['i64->ptr', ['+', cl_bs, 128064]], 0, cl_p], ['set!', OutSym, [loadx, i64, ['i64->ptr', ['+', cl_bs, 128128]], ['and', cl_p, 255], 8, 0]]], ['if', ['==', cl_t, ['-', cl_s0, 1]], ['let', [[cl_a, i64, [loadx, i64, ['i64->ptr', ['+', cl_bs, 128128]], ['and', cl_t, 255], 8, 0]]], ['let-mv', [['_cl_o', i64], [cl_ok, b1]], [cas, i64, ['i64->ptr', ['+', cl_bs, 127936]], 0, cl_t, ['+', cl_t, 1]], ['store-rel', i64, ['i64->ptr', ['+', cl_bs, 128000]], 0, ['+', cl_t, 1]], [store, i64, ['i64->ptr', ['+', cl_bs, 128064]], 0, ['+', cl_t, 1]], [store, i64, ['i64->ptr', ['+', cl_bs, 128072]], 0, ['+', cl_t, 1]], ['if', cl_ok, [progn, ['if', ['==', ['load-acq', i64, ['i64->ptr', WSym], 152], 0], ['store-rel', i64, ['i64->ptr', WSym], 160, ['+', [load, i64, ['i64->ptr', WSym], 160], 1]]], ['set!', OutSym, cl_a]]]]], [progn, ['store-rel', i64, ['i64->ptr', ['+', cl_bs, 128000]], 0, cl_t], [store, i64, ['i64->ptr', ['+', cl_bs, 128064]], 0, cl_t]]]]]]]]]].
+
+%% Build an Alien-S Split Chase-Lev owner FIFO pop from CL_TOP into out-sym (0 if empty).
+%% Publishes any private items when public is empty so FIFO fairness never stalls behind private slots.
+xa_acr_cl_pop_top_form(WSym, OutSym) ->
+    ['let*', [[cl_ts, i64, [load, i64, ['i64->ptr', WSym], 48]], [cl_tb, i64, [load, i64, ['i64->ptr', ['+', cl_ts, 128064]], 0]]], ['if', ['>', cl_tb, [load, i64, ['i64->ptr', ['+', cl_ts, 128072]], 0]], ['let', [[cl_sp, i64, [load, i64, ['i64->ptr', ['+', cl_ts, 128000]], 0]]], ['if', ['and', ['<', cl_sp, cl_tb], ['<=', cl_sp, ['load-acq', i64, ['i64->ptr', ['+', cl_ts, 127936]], 0]]], [progn, ['set!', cl_sp, cl_tb], ['store-rel', i64, ['i64->ptr', ['+', cl_ts, 128000]], 0, cl_sp]]], [while, ['==', 1, 1], ['let', [[cl_tt, i64, ['load-acq', i64, ['i64->ptr', ['+', cl_ts, 127936]], 0]]], ['if', ['>=', cl_tt, cl_sp], [progn, [store, i64, ['i64->ptr', ['+', cl_ts, 128072]], 0, cl_tt], ['if', ['<', cl_sp, cl_tb], [progn, ['set!', cl_sp, cl_tb], ['store-rel', i64, ['i64->ptr', ['+', cl_ts, 128000]], 0, cl_sp], [continue]]], [break]]], ['let', [[cl_ta, i64, [loadx, i64, ['i64->ptr', ['+', cl_ts, 128128]], ['and', cl_tt, 255], 8, 0]]], ['let-mv', [['_cl_to', i64], [cl_tok, b1]], [cas, i64, ['i64->ptr', ['+', cl_ts, 127936]], 0, cl_tt, ['+', cl_tt, 1]], ['if', cl_tok, [progn, [store, i64, ['i64->ptr', ['+', cl_ts, 128072]], 0, ['+', cl_tt, 1]], ['if', ['and', ['==', ['+', cl_tt, 1], cl_tb], ['==', ['load-acq', i64, ['i64->ptr', WSym], 152], 0]], ['store-rel', i64, ['i64->ptr', WSym], 160, ['+', [load, i64, ['i64->ptr', WSym], 160], 1]]], ['set!', OutSym, cl_ta], [break]]]]]]]]]].
+
+%% Build an Alien-S form flushing worker w's batched load delta (tc+127576) and Chase-Lev stolen-out count
+%% (tc+127944) into w+56 while holding w.lock.
+xa_acr_cl_flush_load_locked_form(WSym, TcSym) ->
+    ['let', [[cl_ld, i64, [load, i64, ['i64->ptr', ['+', TcSym, 127576]], 0]], [cl_so, i64, ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['+', TcSym, 127944]], 0], 0], [xchg, i64, ['i64->ptr', ['+', TcSym, 127944]], 0, 0], 0]]], ['if', ['or', ['!=', cl_ld, 0], ['!=', cl_so, 0]], [progn, ['if', ['!=', cl_ld, 0], [store, i64, ['i64->ptr', ['+', TcSym, 127576]], 0, 0]], [store, i64, ['i64->ptr', WSym], 56, ['+', [load, i64, ['i64->ptr', WSym], 56], ['-', cl_ld, cl_so]]]]]].
+
+%% Build an Alien-S form (caller holds w.lock and MUST release w.lock via this form!) that pops 1 FIFO actor
+%% when servicing an I/O-woken batch (streak > 0 or cl_hd+128 != 0, keeping subsequent I/O actors in w+8 for
+%% 1-atomic strict-FIFO park_wait_io handoffs), else detaches w+8 in O(1) when w+152 <= available Split Chase-Lev
+%% room (~5 ns locked, zero actor cache misses inside w.lock) or unlinks a bounded 16-actor prefix otherwise.
+xa_acr_cl_drain_ovf_unlock_form(WSym, TcSym, ActSym) ->
+    ['let', [[cl_hd, i64, [load, i64, ['i64->ptr', WSym], 8]], [cl_ovf, i64, [load, i64, ['i64->ptr', WSym], 152]], [cl_b, i64, [load, i64, ['i64->ptr', ['+', TcSym, 128064]], 0]], [cl_t, i64, ['load-acq', i64, ['i64->ptr', ['+', TcSym, 127936]], 0]], [cl_batch, i64, 0]], [store, i64, ['i64->ptr', ['+', TcSym, 128072]], 0, cl_t], ['if', ['!=', cl_hd, 0], ['if', ['or', ['>', streak, 0], ['!=', [load, i64, ['i64->ptr', cl_hd], 128], 0]], ['let', [[cl_nx0, i64, [load, i64, ['i64->ptr', cl_hd], 56]]], [store, i64, ['i64->ptr', cl_hd], 56, 0], [store, i64, ['i64->ptr', WSym], 8, cl_nx0], ['if', ['==', cl_nx0, 0], [store, i64, ['i64->ptr', WSym], 16, 0]], ['call-void', "rt_acr_runq_dec_locked", WSym, 1], ['store-rel', i64, ['i64->ptr', WSym], 0, 0], ['set!', ActSym, cl_hd], [store, i64, ['i64->ptr', cl_hd], 16, 1]], ['let', [[cl_room, i64, ['-', 256, ['-', cl_b, cl_t]]]], ['if', ['and', ['>', cl_ovf, 0], ['<=', cl_ovf, cl_room]], [progn, ['set!', cl_batch, cl_hd], [store, i64, ['i64->ptr', WSym], 8, 0], [store, i64, ['i64->ptr', WSym], 16, 0], [store, i64, ['i64->ptr', WSym], 152, 0], ['if', ['and', ['==', cl_ovf, 1], ['<=', cl_b, cl_t]], ['store-rel', i64, ['i64->ptr', WSym], 160, ['+', [load, i64, ['i64->ptr', WSym], 160], 1]]], ['store-rel', i64, ['i64->ptr', WSym], 0, 0]], ['let', [[cl_lim, i64, ['if', ['>', cl_room, 16], 16, cl_room]], [cl_cur, i64, [load, i64, ['i64->ptr', cl_hd], 56]], [cl_dr, i64, 0]], [store, i64, ['i64->ptr', cl_hd], 56, 0], ['set!', ActSym, cl_hd], [while, ['and', ['!=', cl_cur, 0], ['<', cl_dr, cl_lim]], ['let', [[cl_nx, i64, [load, i64, ['i64->ptr', cl_cur], 56]]], [store, i64, ['i64->ptr', cl_cur], 56, 0], [storex, i64, ['i64->ptr', ['+', TcSym, 128128]], ['and', ['+', cl_b, cl_dr], 255], 8, 0, cl_cur], ['set!', cl_dr, ['+', cl_dr, 1]], ['set!', cl_cur, cl_nx]]], [store, i64, ['i64->ptr', WSym], 8, cl_cur], ['if', ['==', cl_cur, 0], [store, i64, ['i64->ptr', WSym], 16, 0]], ['let', [[cl_rem, i64, ['-', cl_ovf, ['+', cl_dr, 1]]]], [store, i64, ['i64->ptr', WSym], 152, ['if', ['>', cl_rem, 0], cl_rem, 0]]], ['store-rel', i64, ['i64->ptr', WSym], 0, 0], [store, i64, ['i64->ptr', cl_hd], 16, 1], ['if', ['>', cl_dr, 0], ['let', [[cl_nb, i64, ['+', cl_b, cl_dr]]], [store, i64, ['i64->ptr', ['+', TcSym, 128064]], 0, cl_nb], ['store-rel', i64, ['i64->ptr', ['+', TcSym, 128000]], 0, cl_nb], [fence], ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_idle_sleepers"]], 0], 0], ['call-void', "rt_acr_wake_sleeping_peer", WSym]]]]]]]], ['store-rel', i64, ['i64->ptr', WSym], 0, 0]], ['if', ['!=', cl_batch, 0], ['let', [[cl_cur2, i64, [load, i64, ['i64->ptr', cl_batch], 56]], [cl_dr2, i64, 0]], [store, i64, ['i64->ptr', cl_batch], 56, 0], ['set!', ActSym, cl_batch], [store, i64, ['i64->ptr', cl_batch], 16, 1], [while, ['!=', cl_cur2, 0], ['let', [[cl_nx2, i64, [load, i64, ['i64->ptr', cl_cur2], 56]]], [store, i64, ['i64->ptr', cl_cur2], 56, 0], [storex, i64, ['i64->ptr', ['+', TcSym, 128128]], ['and', ['+', cl_b, cl_dr2], 255], 8, 0, cl_cur2], ['set!', cl_dr2, ['+', cl_dr2, 1]], ['set!', cl_cur2, cl_nx2]]], ['if', ['>', cl_dr2, 0], ['let', [[cl_nb2, i64, ['+', cl_b, cl_dr2]]], [store, i64, ['i64->ptr', ['+', TcSym, 128064]], 0, cl_nb2], ['store-rel', i64, ['i64->ptr', ['+', TcSym, 128000]], 0, cl_nb2], [fence], ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_idle_sleepers"]], 0], 0], ['call-void', "rt_acr_wake_sleeping_peer", WSym]]]]]]].
+
+%% Build an Alien-S lock-free Split Chase-Lev steal loop from victim's public [CL_TOP .. CL_SPLIT) into thief w
+%% (zero victim.lock, zero w.lock). Steals up to clamp(v_cl / 2, 1, 16) actors via single-element cas(CL_TOP, t, t+1).
+xa_acr_cl_steal_victim_form(WSym, WidSym, VictimSym, VStcSym, VClSym, SnapSym) ->
+    ['let*', [[cl_want, i64, [shr, VClSym, 1]], [cl_lim, i64, ['if', ['<', cl_want, 1], 1, ['if', ['>', cl_want, 16], 16, cl_want]]], [cl_got, i64, 0], [cl_fail, i64, 0], [cl_first, i64, 0]], [while, ['and', ['<', cl_got, cl_lim], ['<', cl_fail, 3]], ['let', [[cl_st, i64, ['load-acq', i64, ['i64->ptr', ['+', VStcSym, 127936]], 0]]], [fence], ['let', [[cl_ss, i64, ['load-acq', i64, ['i64->ptr', ['+', VStcSym, 128000]], 0]]], ['if', ['>=', cl_st, cl_ss], [break]], ['let', [[cl_sa, i64, [loadx, i64, ['i64->ptr', ['+', VStcSym, 128128]], ['and', cl_st, 255], 8, 0]]], ['let-mv', [['_cl_so', i64], [cl_sok, b1]], [cas, i64, ['i64->ptr', ['+', VStcSym, 127936]], 0, cl_st, ['+', cl_st, 1]], ['if', cl_sok, [progn, ['set!', cl_fail, 0], [xadd, i64, ['i64->ptr', ['+', VStcSym, 127944]], 0, 1], ['store-rel', i64, ['i64->ptr', cl_sa], 8, WidSym], [store, i64, ['i64->ptr', cl_sa], 56, 0], ['if', ['==', cl_first, 0], [progn, [store, i64, ['i64->ptr', cl_sa], 16, 1], ['set!', cl_first, cl_sa]], [progn, [store, i64, ['i64->ptr', cl_sa], 16, 0], xa_acr_cl_push_pub_form(WSym, cl_sa, nil)]], ['set!', cl_got, ['+', cl_got, 1]]], ['set!', cl_fail, ['+', cl_fail, 1]]]]]]]], ['if', ['!=', cl_first, 0], [progn, [store, i64, ['i64->ptr', SnapSym], 8, 0], ['let', [[cl_ldp, i64, ['+', [load, i64, ['i64->ptr', WSym], 48], 127576]]], [store, i64, ['i64->ptr', cl_ldp], 0, ['+', [load, i64, ['i64->ptr', cl_ldp], 0], cl_got]]], ['if', ['>', cl_got, 1], ['call-void', "rt_acr_wake_sleeping_peer", WSym], ['if', ['and', ['>', VClSym, cl_got], ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_idle_sleepers"]], 0], 0]], ['call-void', "rt_acr_signal_sleeping_peer", WSym]]], [ret, cl_first]]]].
+
+%% Build the direct act -> next switch body inside rt_acr_park_wait_io (caller holds w.lock and verified
+%% next != 0, next != act, next+24 != 0, next+32 != 0, act+216 == 0). Releases w.lock on resume via w+96 = w - 64.
+xa_acr_cl_park_io_switch_form() ->
+    [
+        'let',
+        [[ntc, i64, [load, i64, ['i64->ptr', next], 32]]],
+        [store, i64, ['i64->ptr', act], 16, 5],
+        [store, i64, ['i64->ptr', act], 120, ['+', [load, i64, ['i64->ptr', act], 120], 1]],
+        [store, i64, ['i64->ptr', act], 128, 0],
+        [store, i64, ['i64->ptr', ['+', ntc, 122896]], 0, w],
+        [store, i64, ['i64->ptr', next], 16, 1],
+        [store, i64, ['i64->ptr', ['+', ntc, 122912]], 0, 0],
+        [store, i64, ['i64->ptr', ['+', ntc, 122928]], 0, 0],
+        [
+            store,
+            i64,
+            ['i64->ptr', ['+', ntc, 122880]],
+            0,
+            [
+                'if',
+                ['==', ['load-acq', i64, ['i64->ptr', next], 192], 2],
+                0,
+                ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_slice_budget"]], 0]
+            ]
+        ],
+        [store, i64, ['i64->ptr', w], 88, next],
+        [store, i64, ['i64->ptr', w], 96, ['-', w, 64]],
+        [store, i64, ['i64->ptr', w], 120, ['+', streak, 1]],
+        ['set!', handed, 1],
+        ['call-void', "rt_acr_ctx_switch", ['+', act, 24], [load, i64, ['i64->ptr', next], 24], ntc],
+        [
+            'let',
+            [[w2, i64, [load, i64, ['i64->ptr', ['+', ['tc-load', base], 122896]], 0]]],
+            [
+                'if',
+                ['!=', w2, 0],
+                [
+                    'let',
+                    [[prev, i64, [load, i64, ['i64->ptr', w2], 96]]],
+                    [
+                        'if',
+                        ['!=', prev, 0],
+                        [progn, [store, i64, ['i64->ptr', w2], 96, 0], ['store-rel', i64, ['i64->ptr', prev], 64, 0]]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% Build the direct actor -> actor I/O handoff + empty-queue inline non-blocking epoll shard poll for rt_acr_park_wait_io.
+%% Checks w+8 FIRST; if local queues (w+8, w+80, Split Chase-Lev) are all empty, runs ONE inline non-blocking shard
+%% poll (skipping the redundant poll in rt_acr_worker_entry via stc+128080 if empty) to eliminate actor -> sched_tc ->
+%% actor double wrgsbase without adding syscalls or delaying newly accepted actors in w+80.
+xa_acr_cl_park_io_handoff_form() ->
+    ['let', [[stc, i64, [load, i64, ['i64->ptr', w], 48]]], ['if', ['and', ['==', [load, i64, ['i64->ptr', w], 184], 0], ['<', streak, 15], ['==', [load, i64, ['i64->ptr', act], 144], 0]], [progn, [impl, ['acr-no-reactor', [progn]], [portable, ['if', ['and', ['==', ['load-acq', i64, ['i64->ptr', w], 8], 0], ['==', ['load-acq', i64, ['i64->ptr', w], 80], 0], ['==', ['load-acq', i64, ['i64->ptr', act], 192], 0], ['<=', [load, i64, ['i64->ptr', ['+', stc, 128064]], 0], [load, i64, ['i64->ptr', ['+', stc, 128072]], 0]], ['!=', [call, "rt_acr_reactor_shard_has_waiters", w], 0]], [progn, ['call-void', "rt_acr_reactor_poll_shard", w, 0, 0, 0, 0], ['if', ['!=', ['load-acq', i64, ['i64->ptr', act], 216], 0], [continue]], ['if', ['==', ['load-acq', i64, ['i64->ptr', w], 8], 0], [store, i64, ['i64->ptr', ['+', stc, 128080]], 0, 1]]]]]], ['if', ['!=', ['load-acq', i64, ['i64->ptr', w], 8], 0], [progn, ['if', ['!=', [xchg, i64, ['i64->ptr', w], 0, 1], 0], ['call-void', "rt_spin_lock", w]], ['if', ['!=', ['load-acq', i64, ['i64->ptr', act], 216], 0], [progn, ['store-rel', i64, ['i64->ptr', w], 0, 0], [continue]]], ['let', [[next, i64, [load, i64, ['i64->ptr', w], 8]]], ['if', ['and', ['!=', next, 0], ['!=', next, act], ['!=', [load, i64, ['i64->ptr', next], 24], 0], ['!=', [load, i64, ['i64->ptr', next], 32], 0]], ['let', [[nxt, i64, [load, i64, ['i64->ptr', next], 56]]], [store, i64, ['i64->ptr', next], 56, 0], [store, i64, ['i64->ptr', w], 8, nxt], ['call-void', "rt_acr_runq_dec_locked", w, 1], ['if', ['==', nxt, 0], [store, i64, ['i64->ptr', w], 16, 0]], xa_acr_cl_park_io_switch_form()], ['call-void', "rt_spin_unlock", w]]]]], ['if', ['and', ['==', handed, 0], ['>', [load, i64, ['i64->ptr', ['+', stc, 128064]], 0], [load, i64, ['i64->ptr', ['+', stc, 128072]], 0]]], ['let', [[next, i64, 0]], xa_acr_cl_pop_top_form(w, next), ['if', ['!=', next, 0], ['if', ['and', ['!=', next, act], ['!=', [load, i64, ['i64->ptr', next], 24], 0], ['!=', [load, i64, ['i64->ptr', next], 32], 0]], [progn, ['if', ['!=', [xchg, i64, ['i64->ptr', w], 0, 1], 0], ['call-void', "rt_spin_lock", w]], ['if', ['!=', ['load-acq', i64, ['i64->ptr', act], 216], 0], [progn, xa_acr_cl_push_form(w, next, true), ['store-rel', i64, ['i64->ptr', w], 0, 0], [continue]]], xa_acr_cl_park_io_switch_form()], xa_acr_cl_push_form(w, next, nil)]]]]]]].
+
 %% Construct the combined ACR runtime + dirty I/O + epoll reactor + par manifest for x86-64 compilation.
 % local
 xa_acr_c_full_manifest() ->
@@ -529,10 +701,12 @@ xa_acr_c_full_manifest_r15(R15P) ->
         )
     ),
     AllAsm = xa_append_fast(
-        case al_truthy(R15P) of
-            true -> xa_acr_rt_asm_ir_r15();
-            false -> xa_acr_rt_asm_ir()
-        end,
+        xa_acr_c_patch_switch_ir(
+            case al_truthy(R15P) of
+                true -> xa_acr_rt_asm_ir_r15();
+                false -> xa_acr_rt_asm_ir()
+            end
+        ),
         case al_truthy(R15P) of
             true -> xa_acr_reactor_x64_asm_ir_android();
             false -> xa_acr_reactor_x64_asm_ir()

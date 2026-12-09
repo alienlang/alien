@@ -206,7 +206,7 @@ Verification in Alien is not theoretical: the repo's verification passes have ca
   - **Resolution & Locked Regression:** Added odd SMEM row-stride padding (`head-dim + 1` when even) in [`lib/ml/flash_attn.aln`](../lib/ml/flash_attn.aln), verified down to **1-way conflict-free, 0 OOB** in [`tests/ml/m8_formal_proofs_test.aln`](../tests/ml/m8_formal_proofs_test.aln).
 - **x86-64 IR & GC-Root Verification ([`tools/xa_ir_verify.aln`](../tools/xa_ir_verify.aln), post-RA checkers):**
   - **Real Issue Caught:** During x86-64 hot-cold codegen optimization, GC-root verification surfaced an **uninitialized GC-root slot** on hot paths entering `.Lhc_` bridges, where a major GC could scan garbage as a tagged pointer.
-  - **Resolution & Locked Regression:** Added forward must-def/may-def analysis ([`xa-be-x64-ccw-def-fix`](../src/xa_be_x64_opts_b.aln#L1833)) ensuring every bridge nil-initializes non-definitely-defined GC slots, locked with [`tests/regress/r4_x64_ccw_undef_root_gc.aln`](../tests/regress/r4_x64_ccw_undef_root_gc.aln).
+  - **Resolution & Locked Regression:** Added forward must-def/may-def analysis ([`xa-be-x64-ccw-def-fix`](../src/xa_be_x64_opts_b.aln#L1842)) ensuring every bridge nil-initializes non-definitely-defined GC slots, locked with [`tests/regress/r4_x64_ccw_undef_root_gc.aln`](../tests/regress/r4_x64_ccw_undef_root_gc.aln).
 - **AIR-L Optimization & Dynamic GC Liveness ([`tools/xa_ir_verify.aln`](../tools/xa_ir_verify.aln)):**
   - **Real Issue Caught:** Caught unsafe diamond-fusion edges across `ptr` / `unique` / `young` / `arena` / pinned `h.refine` prefixes, unmodeled below-window float/SIMD stack slots under dynamic `-O2` GC slot-count liveness, and dead kind-contradicted guards rejected by ACR post-RA checks.
   - **Resolution & Locked Regression:** Forced **17 verifier-backed safety gates** in [`xa-air-opt-l-fuse-diamonds-core`](../src/xa_air_opt_airl_b.aln#L2573) (`xa-air-opt-st-w8-fd-gates-p`) and exact below-window slot tracking in [`tools/xa_ir_verify.aln`](../tools/xa_ir_verify.aln).
@@ -488,7 +488,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **116** Lean 4 proof files prove **8,055 public / 9,758 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **117** Lean 4 proof files prove **8,094 public / 9,804 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
@@ -526,11 +526,11 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Total Theorems:** 240
   - **Make Target / Notes:** `make verify` (Workload 5: 101+17+8) & `make verify-contracts` (114, via `verify-domains`)
 - **ACR Green-Actor Runtime:**
-  - **Directory / Files:** [`bench/verify/acr/`](../bench/verify/acr/) (17 modules: `A64PreemptSafe`, `AcrProtocols`, `AdaptiveNurseryEpollH3Safety`, `CrdtSec`, `DirectHandoff`, `DirtyIoOffloadSafety`, `GcSemiSpaceSafety`, `PreemptSafe`, `QuicH2Safety`, `RaftSafety`, `RaftWalMembershipSafety`, `SessionSafety`, `SlabDetachment`, `TemplateDeltaLaneSafety`, `TreeShakePoolSafety`, `UringPbufSafety`, `UringSendZcSafety`)
-  - **Files:** 17
-  - **Public Theorems:** 1,667
-  - **Total Theorems:** 1,826
-  - **Make Target / Notes:** `make verify-acr` (also run by `make verify`)
+  - **Directory / Files:** [`bench/verify/acr/`](../bench/verify/acr/) (18 modules: `A64PreemptSafe`, `AcrProtocols`, `AdaptiveNurseryEpollH3Safety`, `ChaseLevDequeSafety`, `CrdtSec`, `DirectHandoff`, `DirtyIoOffloadSafety`, `GcSemiSpaceSafety`, `PreemptSafe`, `QuicH2Safety`, `RaftSafety`, `RaftWalMembershipSafety`, `SessionSafety`, `SlabDetachment`, `TemplateDeltaLaneSafety`, `TreeShakePoolSafety`, `UringPbufSafety`, `UringSendZcSafety`)
+  - **Files:** 18
+  - **Public Theorems:** 1,705
+  - **Total Theorems:** 1,871
+  - **Make Target / Notes:** `make verify-acr` (also run by `make verify`; atomic-step SC transition models including `ChaseLevDequeSafety.lean` with hardware x86-64/AArch64 barriers verified separately via `objdump`)
 - **Cryptography & TLS/ASN.1:**
   - **Directory / Files:** [`bench/verify/crypto/`](../bench/verify/crypto/) (`AesCt*`, `ChaChaGhash*`, `Ed25519Proofs`, `Field25519*`, `MlDsa*`, `MlKem*`, `P256*`, `Poly1305*`, `QuicTlsStateProofs`, `Scalar25519*`, `SlhDsaProofs`, `TlsAndAsn1Proofs`, `TlsQuicKeySchedule*`)
   - **Files:** 27
@@ -600,8 +600,8 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **AlienOS HW-HAL Proven Device Access:**
   - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`OsDevAccessExtracted`, `OsDevAccessSafety`, `OsDevAccessObligations`, `AlienOsDevCert`)
   - **Files:** 4
-  - **Public Theorems:** 232
-  - **Total Theorems:** 232
+  - **Public Theorems:** 233
+  - **Total Theorems:** 233
   - **Make Target / Notes:** `make verify-alienhal` (also run by `make verify`; see [AlienOS Hardware HAL](ALIEN-OS-HW-HAL-DESIGN.md))
 - **AlienOS Desktop Decision Kernel:**
   - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`OsUiAccessExtracted`, `OsUiAccessSafety`, `OsUiAccessObligations`, `AlienOsDesktopCert`)
@@ -653,9 +653,9 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Make Target / Notes:** `make verify-mvc` (also run by `make verify`; imports `AlienPrelude.lean`; see [Verified Privacy Guide](ALIEN-PRIVACY-GUIDE.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **116**
-  - **Public Theorems:** **8,055**
-  - **Total Theorems:** **9,758**
+  - **Files:** **117**
+  - **Public Theorems:** **8,094**
+  - **Total Theorems:** **9,804**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

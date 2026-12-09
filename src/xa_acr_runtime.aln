@@ -31,7 +31,9 @@
 ;;; peer placement/RR state, +127576 batched w+56 load delta, +127584 2-hit send-cache filter, +127592 live-actor credits,
 ;;; +127600 message-node magazine (head, count; at most 64 x 4 KiB / 16 x 16 KiB nodes), +127616 parked-image templates
 ;;; (8 slots, +127680 replacement cursor, +127688 MRU slot), +127696 lane node magazine (pop-head, +127704 ret-head,
-;;; +127712 ret-tail, +127720 ret-count), +127728 template baselines (8 x 8 B), +127792 old-gen slab magazines (6 x 16 B: 64K/128K/256K/512K/1M/2M); actor
+;;; +127712 ret-tail, +127720 ret-count), +127728 template baselines (8 x 8 B), +127792 old-gen slab magazines (6 x 16 B: 64K/128K/256K/512K/1M/2M),
+;;; +127936..+130175 Split Chase-Lev work-stealing deque (64 B cache-line aligned: +127936 CL_TOP, +127944 CL_STOLEN,
+;;; +128000 CL_SPLIT, +128064 CL_BOT, +128072 CL_CTOP, +128080 CL_SKIP_EP, +128128..+130175 CL_BUF[256]); actor
 ;;; TC+184 (inside the live snapshot range [8..512)) marks a VMA-split old-gen (mremap DONTUNMAP/FIXED, never recycled);
 ;;; the rest is free.
 ;;; ============================================================================

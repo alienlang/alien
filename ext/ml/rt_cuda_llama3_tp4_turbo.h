@@ -207,6 +207,18 @@ static bool rt_l3t_spec_prologue(RtLlama3Call c, RtLlama3Model *m) {
            rt_l3t_spec_metadata(c, m);
 }
 
+/* Post-download check of the broadcast speculative record: rec[0] = p in [0, capacity - R] and rec[1..R] = token ids
+ * in [0, vocab - 1], each an exact integer (exact double compares: 2147483647.0f rounds to 2^31, so a float bound would
+ * admit float-cast-overflow UB at (int)rec[j]). */
+static bool rt_l3t_spec_record_ok(const float *rec, int R, int capacity, int vocab) {
+    for (int j = 0; j <= R; j++) {
+        int lim = j == 0 ? capacity - R : vocab - 1;
+        double dval = (double)rec[j];
+        if (!isfinite(rec[j]) || dval < 0.0 || dval > (double)lim || floor(dval) != dval) return false;
+    }
+    return true;
+}
+
 /* LLAMA3_SPEC p t_0 .. t_{R-1}: one verify replay. Rank 0 validates and stages its record (a local rejection joins the
  * preflight poisoned); the other ranks' arguments are placeholders. Reply on every rank: wall us, the broadcast
  * record (p, t_0 .. t_{R-1}) and the R argmax ids (row j = the target's greedy token after position p + j). W7: last > 0
@@ -261,11 +273,9 @@ static bool rt_l3t_spec_run(RtLlama3Call c, RtLlama3Model *m, char **args, int l
         m->ready = false;
         return false;
     }
-    for (int j = 0; j <= R; j++) {
-        if (!isfinite(rec[j]) || rec[j] < 0.0f || rec[j] > 2147483647.0f) {
-            m->ready = false;
-            return rt_llama3_error(c, "ERR_INTERNAL", "Llama-3 broadcast speculative record out of range");
-        }
+    if (!rt_l3t_spec_record_ok(rec, R, m->capacity, m->shape.vocab)) {
+        m->ready = false;
+        return rt_llama3_error(c, "ERR_INTERNAL", "Llama-3 broadcast speculative record out of range");
     }
     m->step = (int)rec[0] + R;
     if (last > 0) { /* W7 LLAMA3_SPEC_FILL: wall us, p and the greedy token after position p + last - 1 only */

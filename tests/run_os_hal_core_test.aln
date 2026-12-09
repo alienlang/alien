@@ -675,7 +675,21 @@
           (ck "mint inverted iova range refused" (refused (hc/hal-add-slot g (slot 8 3 0 0 0 40 3 10 1 7 14 0 0 8192 4096)) "ERR_ARG" g))
           (ck "mint overflow mmio window refused" (refused (hc/hal-add-slot g (hc/make-devcaprecord 8 0 0 0 0 7 40 3 10 1 1 1 3 14 0 4503599627366400 8192 0 0 0 0 t)) "ERR_ARG" g))
           (ck "mint root nonzero parent epoch refused" (refused (hc/hal-add-slot g (slot 8 0 0 1 0 40 3 10 1 3 14 8192 0 0 0)) "ERR_ARG" g))
-          (ck "mint for an old domain gen" (refused (hc/hal-add-slot old-gen (slot 8 0 0 0 0 41 1 60 1 3 14 8192 0 0 0)) "ERR_STALE" old-gen)))))
+          (ck "mint for an old domain gen" (refused (hc/hal-add-slot old-gen (slot 8 0 0 0 0 41 1 60 1 3 14 8192 0 0 0)) "ERR_STALE" old-gen))
+          (ck "opus L5: HalDev msix hull rejects empty/narrow caller hint and allows disjoint match"
+              (let ((gm (rg (hc/hal-set-dev-msix g 10 0 8192 12288))))
+                (and (refused (hc/hal-install gm (hc/make-installreq 0 1 1 40 3 40 3 0 4096 3 0 0 0 0 0 0 0 0 0 0)) "ERR_RIGHTS" gm)
+                     (refused (hc/hal-install gm (hc/make-installreq 0 1 1 40 3 40 3 0 4096 3 0 12288 16384 0 0 0 0 0 0 0)) "ERR_RIGHTS" gm)
+                     (refused (hc/hal-install gm (mreq 1 1 40 3 4096 8192)) "ERR_RIGHTS" gm)
+                     (inst-ok gm (mreq 1 1 40 3 0 4096) 100))))
+          (ck "opus M2: ACT-BIND-VECTOR records delivery mode d (1=MSI, 0=INTx)"
+              (let* ((bm (hc/hal-install g (vreq 3 1 0)))
+                     (am (car (hc/halres-acts bm)))
+                     (gt (rg (hc/hal-add-slot g (slot 18 2 0 0 0 40 3 10 1 8 0 0 2 0 0))))
+                     (bi (hc/hal-install gt (hc/make-installreq 1 18 1 40 3 40 3 0 1 0 0 0 0 0 0 0 0 0 0 0)))
+                     (ai (car (hc/halres-acts bi))))
+                (and (hc/halres-ok bm) (fx= (hc/halact-kind am) (hc/ACT-BIND-VECTOR)) (fx= (hc/halact-d am) 1)
+                     (hc/halres-ok bi) (fx= (hc/halact-kind ai) (hc/ACT-BIND-VECTOR)) (fx= (hc/halact-d ai) 0)))))))
 
 ;; V4c (neon H1, codex H3): every non-kernel slot lies in the group its holder drives, kernel NIC DMA authority
 ;; is never delegated, and fencing a driver's group leaves none of its authority installed.

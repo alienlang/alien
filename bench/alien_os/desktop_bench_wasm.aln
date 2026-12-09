@@ -44,22 +44,27 @@
                      (disp/os-display-strip-idle-slot 2) (disp/os-display-strip-idle-slot 3))
                (vec 6 1 1 2)))
          (ref (paint/os-paint-strip-scratch 1280 40 st "12:00"))
+         (ref-fnv (paint/os-paint-fb-digest-fnv (paint/make-uiframebuffer 1280 40 ref)))
          ((px !u8-vec) (u8-vec-make (fx* (fx* 1280 800) 4) 17))
          ((px1 !u8-vec) (u8-vec-blit-2d px 0 (fx* 1280 4) ref 0 (fx* 1280 4) (fx* 1280 4) 40))
          (fb1 (paint/make-uiframebuffer 1280 800 px1)))
     (ffi-state-set
       (vec d2 sid (make-compact48 1) sc
            (u8-vec-make (fx* (fx* 400 256) 4) 85)
-           (u8-vec-make (fx* (fx* 1280 760) 4) 102)
+           (u8-vec-make (fx* (fx* 1280 756) 4) 102)
            (u8-vec-make (fx* (fx* 1280 40) 4) 34)
            st fb1
-           (u8-vec-make (fx* (fx* 1280 720) 3) 96)))
+           (u8-vec-make (fx* (fx* 1280 720) 3) 96)
+           ref-fnv))
     1))
 
-;; Repeat helper for Root 6 commit decision loop.
+;; Repeat helper for Root 6 commit decision loop (mixed runtime-dependent accept/reject, 50% accept).
 (def- root6-loop ((i i64) (n i64) (acc i64)) -> i64
   (if (fx>= i n) acc
-    (let ((ok (ui/os-ui-commit-allowed-core 1 0 1 7 7 6 6 1 1 1 1 1 1 1 5 0 1 3 (fx+ i 1) i 4096 4096000 2 0 0 63 0 1000 0)))
+    (let* ((m (fxand i 3))
+           (quar (if (fx= m 1) 1 0))
+           (sinks (if (fx= m 2) 25 2))
+           (ok (ui/os-ui-commit-allowed-core 1 0 1 7 7 6 6 1 1 1 1 1 1 1 5 0 1 3 (fx+ i 1) i 4096 4096000 sinks 0 0 63 quar 1000 0)))
       (root6-loop (fx+ i 1) n (if ok (fx+ acc 1) acc)))))
 
 ;; Export 1: Root 6 commit decision microbenchmark (n iterations).
@@ -99,20 +104,20 @@
     (let (((d1 !u8-vec) (u8-vec-blit-2d dst (fx* (fx+ (fx* 120 1280) 80) 4) (fx* 1280 4) src 0 (fx* 400 4) (fx* 400 4) 256)))
       (comp10-loop d1 src (fx+ i 1) n))))
 
-;; Export 5: 1280x800 composite at 100% full damage (in-place bg fill + 1280x760 blit + 1280x40 strip).
+;; Export 5: 1280x800 composite at 100% full damage (in-place bg fill + 1280x756 blit + 1280x40 strip, 4 bg rows).
 (def bench-comp100 ((n i64)) -> i64 !ffi
   (let* ((st (ffi-state-get))
          ((dst !u8-vec) (u8-vec-make (fx* (fx* 1280 800) 4) 17)))
     (comp100-loop dst (vec-ref st 5) (vec-ref st 6) 0 n)))
 
-;; Loop helper for bench-comp100 (returns checksum combining strip byte 0, surface byte at row 40, and last byte).
+;; Loop helper for bench-comp100 (returns checksum combining strip byte 0, row 40 surf byte, and row 799 last bg byte).
 (def- comp100-loop ((dst !u8-vec) (src u8-vec) (strip u8-vec) (i i64) (n i64)) -> i64
   (if (fx>= i n)
     (fx+ (u8-vec-ref dst 0)
          (fx+ (fxshl (u8-vec-ref dst (fx* (fx* 40 1280) 4)) 8)
               (fxshl (u8-vec-ref dst (fx- (fx* (fx* 1280 800) 4) 1)) 16)))
     (let* (((d1 !u8-vec) (u8-vec-fill dst 0 (fx* (fx* 1280 800) 4) 17))
-           ((d2 !u8-vec) (u8-vec-copy d1 (fx* (fx* 40 1280) 4) src 0 (fx* (fx* 1280 760) 4)))
+           ((d2 !u8-vec) (u8-vec-copy d1 (fx* (fx* 40 1280) 4) src 0 (fx* (fx* 1280 756) 4)))
            ((d3 !u8-vec) (u8-vec-copy d2 0 strip 0 (fx* (fx* 1280 40) 4))))
       (comp100-loop d3 src strip (fx+ i 1) n))))
 
@@ -137,6 +142,10 @@
     (let ((r (png/png-encode-raw 1280 720 3 8 'rgb px (vec) 0 1 'none)))
       (still-loop px (fx+ i 1) n (if (res/ok-p r) (fx+ acc (len (res/ok-val r))) acc)))))
 
+;; Export 8: 52-bit FNV-1a digest of the reference 1280x40 TCB strip for cross-language equivalence checks.
+(def bench-strip-fnv () -> i64 !ffi
+  (vec-ref (ffi-state-get) 10))
+
 (export-c "bench_init" bench-init () -> i64)
 (export-c "bench_root6" bench-root6 ((n i64)) -> i64)
 (export-c "bench_compact48" bench-compact48 ((n i64)) -> i64)
@@ -145,3 +154,4 @@
 (export-c "bench_comp100" bench-comp100 ((n i64)) -> i64)
 (export-c "bench_strip" bench-strip ((n i64)) -> i64)
 (export-c "bench_still_png" bench-still-png ((n i64)) -> i64)
+(export-c "bench_strip_fnv" bench-strip-fnv () -> i64)

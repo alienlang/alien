@@ -1,0 +1,1147 @@
+;;; Pure core-profile ADMQ/ADMR state machine (`step : (CoreState, raw-bytes) -> StepOut`) for AlienDB Mobile
+;;; (docs/ALIEN-DB-MOBILE-DESIGN.md sections 4, 5.4, 5.5, 6.1-6.12, 9.1-9.9, 15.2).
+;;; Strictly zero search or vector imports so `profile_core` never links search/vector code.
+;;; Seals: atomic ADML-OP-SYNC-MERGE & ADML-OP-GROUP staging/durability, tombstone-aware insert checks,
+;;; O(1) staged-head lookups, held out-of-order OP-FLUSHED reports, PHASE-OPEN-FINISHING manifest gate,
+;;; and manifest StructEntry propagation across checkpoints and rotations.
+;;; Pure (--caps none --strict-types); zero generic (str x); 100% tail-recursive.
+(module db_mobile.step_core
+  (export
+    PHASE-UNINIT PHASE-OPEN-SELECTED PHASE-OPEN-INSPECTING PHASE-OPEN-LOADING
+    PHASE-READY PHASE-POISONED PHASE-OPEN-FINISHING
+    CoreState corestate-profile corestate-handle-id corestate-phase corestate-eng corestate-live
+    corestate-sync-rep corestate-sync-mgr corestate-sel-slot corestate-sel-manifest corestate-dur-degraded
+    corestate-read-only-req corestate-decode-budget corestate-staged-tids corestate-active-structs
+    corestate-last-staged-lsn corestate-last-published-ops corestate-last-dropped-pks
+    StepOut stepout-state stepout-resp stepout-poisoned
+    core-state-new core-state-with-eng core-state-with-live core-state-with-sync core-state-clear-step-meta
+    core-state-invalidate-struct core-state-quiescent-p core-state-register-struct core-state-drop-struct
+    core-profile-allows-struct-p core-profile-allows-seg-p core-structs-supported-p
+    core-step-msg core-step-raw core-step-raw-budget)
+
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.validate :as val)
+  (import db_mobile.log :as lg)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.engine :as en)
+  (import db_mobile.query :as qr)
+  (import db_mobile.live :as lv)
+  (import db_mobile.registers :as rg)
+  (import db_mobile.sync :as sy)
+  (import db_mobile.sync_codec :as syc)
+  (import db_mobile.sync_persist :as sp)
+  (import db_mobile.step_codec :as sc)
+  (import db_mobile.step_state :as ss)
+  (import db_mobile.step_open :as sopen)
+
+  ;; Re-export phase constants, CoreState, StepOut, and shared helpers from step_state.
+  (def PHASE-UNINIT () -> i64 (ss/PHASE-UNINIT))
+  ;; Manifest slot selected by OP-OPEN-SELECT.
+  (def PHASE-OPEN-SELECTED () -> i64 (ss/PHASE-OPEN-SELECTED))
+  ;; Directory inspection in progress.
+  (def PHASE-OPEN-INSPECTING () -> i64 (ss/PHASE-OPEN-INSPECTING))
+  ;; Segment/log loading in progress.
+  (def PHASE-OPEN-LOADING () -> i64 (ss/PHASE-OPEN-LOADING))
+  ;; Database open and ready.
+  (def PHASE-READY () -> i64 (ss/PHASE-READY))
+  ;; Database poisoned by persistence failure.
+  (def PHASE-POISONED () -> i64 (ss/PHASE-POISONED))
+  ;; Writable open-end awaiting OP-MANIFEST-PUBLISHED.
+  (def PHASE-OPEN-FINISHING () -> i64 (ss/PHASE-OPEN-FINISHING))
+
+  ;; Alias CoreState and StepOut types from step_state.
+  (type CoreState ss/CoreState)
+  ;; Alias StepOut from step_state.
+  (type StepOut ss/StepOut)
+
+  ;; Re-export CoreState accessors and constructors.
+  (def corestate-profile ((st CoreState)) -> i64 (ss/corestate-profile st))
+  ;; Return handle incarnation ID.
+  (def corestate-handle-id ((st CoreState)) -> i64 (ss/corestate-handle-id st))
+  ;; Return handle phase.
+  (def corestate-phase ((st CoreState)) -> i64 (ss/corestate-phase st))
+  ;; Return underlying Engine.
+  (def corestate-eng ((st CoreState)) -> (? en/Engine) (ss/corestate-eng st))
+  ;; Return LiveRegistry.
+  (def corestate-live ((st CoreState)) -> lv/LiveRegistry (ss/corestate-live st))
+  ;; Return published SyncReplica.
+  (def corestate-sync-rep ((st CoreState)) -> (? sy/SyncReplica) (ss/corestate-sync-rep st))
+  ;; Return SyncManager.
+  (def corestate-sync-mgr ((st CoreState)) -> sy/SyncManager (ss/corestate-sync-mgr st))
+  ;; Return selected manifest slot index.
+  (def corestate-sel-slot ((st CoreState)) -> i64 (ss/corestate-sel-slot st))
+  ;; Return selected manifest.
+  (def corestate-sel-manifest ((st CoreState)) -> (? sg/Manifest) (ss/corestate-sel-manifest st))
+  ;; Return durability-degraded flag.
+  (def corestate-dur-degraded ((st CoreState)) -> bool (ss/corestate-dur-degraded st))
+  ;; Return read-only flag.
+  (def corestate-read-only-req ((st CoreState)) -> bool (ss/corestate-read-only-req st))
+  ;; Return ADMQ decode heap budget.
+  (def corestate-decode-budget ((st CoreState)) -> i64 (ss/corestate-decode-budget st))
+  ;; Return staged transaction metadata map.
+  (def corestate-staged-tids ((st CoreState)) -> (map i64 ss/StagedWriteInfo) (ss/corestate-staged-tids st))
+  ;; Return active manifest StructEntry list.
+  (def corestate-active-structs ((st CoreState)) -> (list sg/StructEntry) (ss/corestate-active-structs st))
+  ;; Return LSN of most recently staged write/sync-merge (0 if none on this step).
+  (def corestate-last-staged-lsn ((st CoreState)) -> i64 (ss/corestate-last-staged-lsn st))
+  ;; Return WriteOps published by the most recent OP-PERSISTED/OP-FLUSHED step.
+  (def corestate-last-published-ops ((st CoreState)) -> (list cd/WriteOp) (ss/corestate-last-published-ops st))
+  ;; Return (tid . pk) pairs whose row incarnation ended on the most recent publish (delete, upsert, sync-merge).
+  (def corestate-last-dropped-pks ((st CoreState)) -> (list (pair i64 i64)) (ss/corestate-last-dropped-pks st))
+  ;; Extract updated CoreState from StepOut.
+  (def stepout-state ((o StepOut)) -> CoreState (ss/stepout-state o))
+  ;; Extract encoded ADMR response bytes from StepOut.
+  (def stepout-resp ((o StepOut)) -> str (ss/stepout-resp o))
+  ;; Extract poisoned flag from StepOut.
+  (def stepout-poisoned ((o StepOut)) -> bool (ss/stepout-poisoned o))
+  ;; Construct an uninitialized CoreState.
+  (def core-state-new ((profile i64) (decode-budget i64)) -> CoreState (ss/core-state-new profile decode-budget))
+  ;; Update Engine on CoreState.
+  (def core-state-with-eng ((st CoreState) (eng (? en/Engine))) -> CoreState (ss/core-state-with-eng st eng))
+  ;; Update LiveRegistry on CoreState.
+  (def core-state-with-live ((st CoreState) (reg lv/LiveRegistry) (specs (map i64 pr/Mv))) -> CoreState
+    (ss/core-state-with-live st reg specs))
+  ;; Update SyncReplica and SyncManager on CoreState.
+  (def core-state-with-sync ((st CoreState) (rep (? sy/SyncReplica)) (mgr sy/SyncManager)) -> CoreState
+    (ss/core-state-with-sync st rep rep mgr))
+  ;; Clear ephemeral per-step publication metadata before non-core search/vector ops.
+  (def core-state-clear-step-meta ((st CoreState)) -> CoreState (ss/core-state-clear-step-meta st))
+  ;; Invalidate live subscriptions targeting struct-id.
+  (def core-state-invalidate-struct ((st CoreState) (struct-id i64)) -> CoreState
+    (ss/core-state-invalidate-struct st struct-id))
+  ;; True iff handle is READY, writable, and quiescent (section 6.3).
+  (def core-state-quiescent-p ((st CoreState)) -> bool (ss/core-state-quiescent-p st))
+  ;; Register a durable StructEntry in CoreState.active-structs (rejects cross-kind ID collision).
+  (def core-state-register-struct ((st CoreState) (se sg/StructEntry)) -> (res/Result CoreState i64)
+    (ss/core-state-register-struct st se))
+  ;; Drop a StructEntry matching exact (kind, id) from CoreState.active-structs.
+  (def core-state-drop-struct ((st CoreState) (kind i64) (id i64)) -> CoreState (ss/core-state-drop-struct st kind id))
+  ;; True iff profile supports StructEntry kind.
+  (def core-profile-allows-struct-p ((profile i64) (kind i64)) -> bool (ss/core-profile-allows-struct-p profile kind))
+  ;; True iff profile supports segment kind.
+  (def core-profile-allows-seg-p ((profile i64) (kind i64)) -> bool (ss/core-profile-allows-seg-p profile kind))
+  ;; True iff every StructEntry in xs is supported by profile.
+  (def core-structs-supported-p ((profile i64) (xs (list sg/StructEntry))) -> bool
+    (ss/core-structs-supported-p profile xs))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Diagnostics & Point Reads: OP-STATS, OP-POLL, OP-NEW-ID, OP-GET
+  ;; ---------------------------------------------------------------------------
+
+  ;; OP-STATS body: null or empty list. Returns handle and engine counters.
+  (def- handle-stats ((st CoreState)) -> StepOut
+    (let ((eng (ss/corestate-eng st)))
+      (if (null eng)
+        (ss/core-ok-out st (sc/mv-list-6 (pr/MvInt (ss/corestate-phase st)) (pr/MvInt (ss/corestate-profile st))
+                                         (pr/MvInt 0) (pr/MvInt 0) (pr/MvBool nil)
+                                         (pr/MvBool (fx= (ss/corestate-phase st) (ss/PHASE-POISONED)))))
+        (let ((s1 (sc/mv-list-8 (pr/MvInt (ss/corestate-phase st)) (pr/MvInt (ss/corestate-profile st))
+                                (pr/MvInt (en/engine-dur-mode eng)) (pr/MvInt (en/engine-dur-class eng))
+                                (pr/MvBool (en/engine-read-only eng)) (pr/MvBool (en/engine-poisoned eng))
+                                (pr/MvInt (en/engine-published-lsn eng)) (pr/MvInt (en/engine-durable-frontier eng))))
+              (s2 (sc/mv-list-6 (pr/MvInt (en/engine-cut-lsn eng)) (pr/MvInt (en/engine-next-lsn eng))
+                                (pr/MvInt (en/engine-manifest-gen eng)) (pr/MvInt (en/engine-active-log-seq eng))
+                                (pr/MvInt (en/dbsnap-total-live-bytes (en/engine-pub-snap eng)))
+                                (pr/MvInt (len (lv/live-dirty-ids (ss/corestate-live st)))))))
+          (ss/core-ok-out st (sc/mv-list-2 s1 s2))))))
+
+  ;; OP-POLL body: null or empty list. Returns dirty live-query IDs and handle status flags.
+  (def- handle-poll ((st CoreState)) -> StepOut
+    (let* ((eng (ss/corestate-eng st))
+           (dirty (lv/live-dirty-ids (ss/corestate-live st)))
+           (ro (if (null eng) nil (en/engine-read-only eng)))
+           (pois (or (fx= (ss/corestate-phase st) (ss/PHASE-POISONED))
+                     (and (not (null eng)) (en/engine-poisoned eng))))
+           (fence (and (not (null eng)) (en/engine-rebuild-fence-pending eng))))
+      (ss/core-ok-out st (sc/mv-list-4 (sc/i64-list-to-mv dirty) (pr/MvBool pois) (pr/MvBool ro) (pr/MvBool fence)))))
+
+  ;; OP-NEW-ID body: [csprng-8-bytes]. Derives a non-zero 60-bit random primary key (section 6.1).
+  (def- handle-new-id ((st CoreState) (body pr/Mv)) -> StepOut
+    (let ((xs (sc/mv-as-list body)))
+      (if (or (null xs) (not (fx= (vec-len xs) 1)))
+        (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: new-id requires 8 CSPRNG bytes")
+        (let ((bs (sc/mv-as-bytes (vec-ref xs 0))))
+          (if (or (null bs) (not (fx= (len bs) 8)))
+            (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: new-id requires exact 8 bytes")
+            (let* ((lo (bytes-u32-at bs 0))
+                   (hi (fxand (bytes-u32-at bs 4) 268435455))
+                   (raw (fxor lo (fxshl hi 32)))
+                   (id (if (fx= raw 0) 1 raw)))
+              (ss/core-ok-out st (sc/mv-list-1 (pr/MvInt id)))))))))
+
+  ;; OP-GET body: [tid, pk]. Returns [found-bool, row-or-null] from the published snapshot.
+  (def- handle-get ((st CoreState) (body pr/Mv)) -> StepOut
+    (let ((eng (ss/corestate-eng st)))
+      (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))) (null eng))
+        (ss/core-fail-out st (sc/STATUS-NOT-OPEN) "adms: database not ready")
+        (let ((xs (sc/mv-as-list body)))
+          (if (or (null xs) (not (fx= (vec-len xs) 2)))
+            (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid get request")
+            (let ((tid (sc/mv-as-int (vec-ref xs 0))) (pk (sc/mv-as-int (vec-ref xs 1))))
+              (if (or (null tid) (null pk))
+                (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid get arguments")
+                (match (en/eng-get-row eng tid pk)
+                  ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
+                  ((res/Ok r)
+                   (if (null r)
+                     (ss/core-ok-out st (sc/mv-list-2 (pr/MvBool nil) (pr/MvNull)))
+                     (ss/core-ok-out st (sc/mv-list-2 (pr/MvBool t) (sc/dbrow-to-mv r)))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; OP-WRITE (O(1) Staged-Head Lookup, Synced Tombstone Guard, Atomic Sync Staging)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Apply column patches [[col-idx, mv-val], ...] to an existing DbRow values vector.
+  (def- patch-row-vals ((vs (vec dbt/DbVal)) (patches (vec pr/Mv)) (i i64) (n i64))
+      -> (res/Result (vec dbt/DbVal) i64)
+    (if (fx>= i n)
+      (res/Ok vs)
+      (match (vec-ref patches i)
+        ((pr/MvList pr0)
+         (if (not (fx= (vec-len pr0) 2))
+           (res/Err (sc/STATUS-BAD-REQUEST))
+           (let ((ci (sc/mv-as-int (vec-ref pr0 0))))
+             (if (or (null ci) (fx< ci 0) (fx>= ci (vec-len vs)))
+               (res/Err (sc/STATUS-BAD-REQUEST))
+               (match (sc/mv-to-dbval (vec-ref pr0 1))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok dv) (patch-row-vals (vec-set vs ci dv) patches (fx+ i 1) n)))))))
+        (_ (res/Err (sc/STATUS-BAD-REQUEST))))))
+
+  ;; Lookup current visible row across in-batch overlay falling back to O(1) engine-staged-head-snap.
+  (def- lookup-staged-row ((eng en/Engine) (ov (map i64 (map i64 (? dbt/DbRow)))) (tid i64) (pk i64))
+      -> (res/Result (? dbt/DbRow) i64)
+    (if (and (has ov tid) (has (get ov tid) pk))
+      (res/Ok (get (get ov tid) pk))
+      (match (en/eng-get-staged-row eng tid pk)
+        ((res/Err ee) (res/Err (sc/status-from-eng ee)))
+        ((res/Ok r) (res/Ok r)))))
+
+  ;; Record one row change into the in-batch overlay map.
+  (def- put-overlay ((ov (map i64 (map i64 (? dbt/DbRow)))) (tid i64) (pk i64) (val (? dbt/DbRow)))
+      -> (map i64 (map i64 (? dbt/DbRow)))
+    (let ((tm (if (has ov tid) (get ov tid) (map))))
+      (put ov tid (put tm pk val))))
+
+  ;; Apply one WriteOp to staged SyncReplica (fail-closed: never swallows sync register errors!).
+  (def- apply-one-sync-op ((rep (? sy/SyncReplica)) (op cd/WriteOp) (pt i64)) -> (res/Result (? sy/SyncReplica) i64)
+    (if (null rep)
+      (res/Ok nil)
+      (let ((tbls (sy/syncreplica-tables rep)))
+        (match op
+          ((cd/OpPut tid row)
+           (if (not (has tbls tid))
+             (res/Ok rep)
+             (let ((r1 (match (val/mobiletable-sync-gran (sy/synctable-mt (get tbls tid)))
+                         ((val/SyncCell) (sy/sync-local-upsert-cell rep tid row pt))
+                         ((val/SyncRow) (sy/sync-local-upsert-row rep tid row pt))
+                         (_ (res/Ok rep)))))
+               (match r1 ((res/Err se) (res/Err (sc/status-from-sync se))) ((res/Ok nr) (res/Ok nr))))))
+          ((cd/OpDel tid pk)
+           (if (not (has tbls tid))
+             (res/Ok rep)
+             (let ((r1 (match (val/mobiletable-sync-gran (sy/synctable-mt (get tbls tid)))
+                         ((val/SyncCell) (sy/sync-local-delete-cell rep tid pk pt))
+                         ((val/SyncRow) (sy/sync-local-delete-row rep tid pk pt))
+                         (_ (res/Ok rep)))))
+               (match r1 ((res/Err se) (res/Err (sc/status-from-sync se))) ((res/Ok nr) (res/Ok nr))))))))))
+
+  ;; Decode & validate ADMQ write operations [kind, tid, pk-or-row, patches?] against staged head + staged SyncReplica.
+  ;; Rejects insert on BOTH visible rows AND retained synced tombstones with STATUS-DUPLICATE-KEY (section 6.1).
+  ;; Tracks drop-pks for row-incarnation-ending ops (upsert/delete; column-only update keeps local vector per section 8.2).
+  (def- decode-write-ops ((eng en/Engine) (ov (map i64 (map i64 (? dbt/DbRow)))) (srep (? sy/SyncReplica))
+                          (xs (vec pr/Mv)) (i i64) (n i64) (pt i64)
+                          (ops (list cd/WriteOp)) (tids (list i64)) (drops (list (pair i64 i64))))
+      -> (res/Result (pair (pair (list cd/WriteOp) (list i64)) (pair (list (pair i64 i64)) (? sy/SyncReplica))) i64)
+    (if (fx>= i n)
+      (res/Ok (cons (cons (reverse ops) (reverse tids)) (cons (reverse drops) srep)))
+      (match (vec-ref xs i)
+        ((pr/MvList item)
+         (let ((k (if (fx>= (vec-len item) 3) (sc/mv-as-int (vec-ref item 0)) nil))
+               (tid (if (fx>= (vec-len item) 3) (sc/mv-as-int (vec-ref item 1)) nil)))
+           (cond
+             ((or (null k) (null tid)) (res/Err (sc/STATUS-BAD-REQUEST)))
+             ((or (fx= k 1) (fx= k 2))
+              (match (sc/mv-to-dbrow (vec-ref item 2))
+                ((res/Err e) (res/Err e))
+                ((res/Ok row)
+                 (let ((pk (dbt/dbrow-pk row)) (op1 (cd/OpPut tid row)))
+                   (if (fx= k 1)
+                     (match (lookup-staged-row eng ov tid pk)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok cur)
+                        (if (or (not (null cur)) (sp/sync-has-key-p srep tid pk))
+                          (res/Err (sc/STATUS-DUPLICATE-KEY))
+                          (match (apply-one-sync-op srep op1 pt)
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok srep1)
+                             (decode-write-ops eng (put-overlay ov tid pk row) srep1 xs (fx+ i 1) n pt
+                                               (cons op1 ops) (cons tid tids) drops))))))
+                     (match (apply-one-sync-op srep op1 pt)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok srep1)
+                        (decode-write-ops eng (put-overlay ov tid pk row) srep1 xs (fx+ i 1) n pt
+                                          (cons op1 ops) (cons tid tids) (cons (cons tid pk) drops)))))))))
+             ((and (fx= k 3) (fx= (vec-len item) 4))
+              (let ((pk (sc/mv-as-int (vec-ref item 2))) (ps (sc/mv-as-list (vec-ref item 3))))
+                (if (or (null pk) (null ps))
+                  (res/Err (sc/STATUS-BAD-REQUEST))
+                  (match (lookup-staged-row eng ov tid pk)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok cur)
+                     (if (null cur)
+                       (res/Err (sc/STATUS-NOT-FOUND))
+                       (match (patch-row-vals (dbt/dbrow-vals cur) ps 0 (vec-len ps))
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok nvs)
+                          (let* ((nr (dbt/make-dbrow pk nvs)) (op1 (cd/OpPut tid nr)))
+                            (match (apply-one-sync-op srep op1 pt)
+                              ((res/Err e) (res/Err e))
+                              ((res/Ok srep1)
+                               (decode-write-ops eng (put-overlay ov tid pk nr) srep1 xs (fx+ i 1) n pt
+                                                 (cons op1 ops) (cons tid tids) drops))))))))))))
+             ((fx= k 4)
+              (let ((pk (sc/mv-as-int (vec-ref item 2))))
+                (if (null pk)
+                  (res/Err (sc/STATUS-BAD-REQUEST))
+                  (match (lookup-staged-row eng ov tid pk)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok cur)
+                     (if (null cur)
+                       (res/Err (sc/STATUS-NOT-FOUND))
+                       (let ((op1 (cd/OpDel tid pk)))
+                         (match (apply-one-sync-op srep op1 pt)
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok srep1)
+                            (decode-write-ops eng (put-overlay ov tid pk nil) srep1 xs (fx+ i 1) n pt
+                                              (cons op1 ops) (cons tid tids) (cons (cons tid pk) drops)))))))))))
+             (t (res/Err (sc/STATUS-BAD-REQUEST))))))
+        (_ (res/Err (sc/STATUS-BAD-REQUEST))))))
+
+  ;; Record a staged transaction onto CoreState with updated engine, staged-sync-rep, staged-tids, and last-staged-lsn.
+  (def- commit-staged-state ((st CoreState) (eng1 en/Engine) (srep1 (? sy/SyncReplica)) (lsn i64)
+                             (swi ss/StagedWriteInfo) (pend-grp i64)) -> CoreState
+    (ss/make-corestate (ss/corestate-profile st) (ss/corestate-handle-id st) (ss/PHASE-READY) eng1
+                       (ss/corestate-live st) (ss/corestate-sync-rep st) srep1 (ss/corestate-sync-mgr st)
+                       pend-grp (ss/corestate-pending-flush-lsn st) (ss/corestate-sel-slot st)
+                       (ss/corestate-sel-manifest st) (ss/corestate-require-writable st)
+                       (ss/corestate-read-only-req st) (ss/corestate-dur-degraded st)
+                       (ss/corestate-open-free-bytes st) (ss/corestate-gc-headroom st)
+                       (ss/corestate-max-seen-log-seq st) (ss/corestate-max-seen-ckpt-id st)
+                       (ss/corestate-has-more-obsolete st) (ss/corestate-obsolete-files st) nil (map) (map) 0 nil
+                       (map) 0 (ss/corestate-active-structs st) (ss/corestate-active-reg-seg st)
+                       (ss/corestate-pending-reg-seg st) (put (ss/corestate-staged-tids st) lsn swi)
+                       (ss/corestate-sub-specs st) (ss/corestate-decode-budget st) lsn nil nil))
+
+  ;; Stage local WriteOps: uses ADSM (ADML-OP-SYNC-MERGE) when synced registers changed so original HLC timestamps
+  ;; survive crash & replay bit-for-bit, and plain ADMW (ADML-OP-WRITE) for local-only writes!
+  (def- stage-local-write ((eng en/Engine) (wops (list cd/WriteOp)) (old-rep (? sy/SyncReplica))
+                           (new-rep (? sy/SyncReplica)) (pt i64) (free-b i64)) -> (res/Result en/StageResult i64)
+    (let ((crows (if (or (null old-rep) (null new-rep)) nil (sp/sync-extract-changed-rows old-rep new-rep))))
+      (if (or (null crows) (null new-rep))
+        (match (en/eng-stage-write eng wops free-b)
+          ((res/Err ee) (res/Err (sc/status-from-eng ee)))
+          ((res/Ok sr) (res/Ok sr)))
+        (match (cd/admw-encode wops)
+          ((res/Err _) (res/Err (sc/status-from-eng (en/EngBadPayload))))
+          ((res/Ok admw-b)
+           (let* ((hms (rg/hlc-ms (sy/syncreplica-hlc new-rep)))
+                  (eff-pt (if (fx> pt hms) pt hms)))
+             (match (sp/adsm-encode eff-pt admw-b crows (sy/syncreplica-schema-fp new-rep))
+             ((res/Err _) (res/Err (sc/status-from-eng (en/EngBadPayload))))
+             ((res/Ok pay)
+              (match (en/eng-stage-custom-frame eng (lg/ADML-OP-SYNC-MERGE) wops pay nil free-b)
+                ((res/Err ee) (res/Err (sc/status-from-eng ee)))
+                ((res/Ok sr) (res/Ok sr)))))))))))
+
+  ;; OP-WRITE body: [ops-list, free-bytes] or [ops-list, free-bytes, pt-ms].
+  (def- handle-write ((st CoreState) (body pr/Mv)) -> StepOut
+    (let ((eng (ss/corestate-eng st)))
+      (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))) (null eng))
+        (ss/core-fail-out st (sc/STATUS-NOT-OPEN) "adms: database not ready")
+        (let ((xs (sc/mv-as-list body)))
+          (if (or (null xs) (fx< (vec-len xs) 2) (fx> (vec-len xs) 3))
+            (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid write request")
+            (let ((ops-v (sc/mv-as-list (vec-ref xs 0))) (free-b (sc/mv-as-int (vec-ref xs 1)))
+                  (pt (if (fx= (vec-len xs) 3) (sc/mv-as-int (vec-ref xs 2)) 0))
+                  (srep0 (ss/corestate-staged-sync-rep st)))
+              (if (or (null ops-v) (null free-b) (null pt) (fx< pt 0)
+                      (fx< (vec-len ops-v) 1) (fx> (vec-len ops-v) (val/MAX-WRITE-BATCH-ROWS)))
+                (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid write batch")
+                (match (decode-write-ops eng (map) srep0 ops-v 0 (vec-len ops-v) pt nil nil nil)
+                  ((res/Err code) (ss/core-fail-out st code "adms: write validation failed"))
+                  ((res/Ok dr)
+                   (let ((wops (car (car dr))) (tids (cdr (car dr)))
+                         (drops (car (cdr dr))) (srep1 (cdr (cdr dr))))
+                     (match (stage-local-write eng wops srep0 srep1 pt free-b)
+                       ((res/Err code) (ss/core-fail-out st code "adms: write stage failed"))
+                       ((res/Ok sr)
+                        (let* ((lsn (en/stageresult-lsn sr))
+                               (swi (ss/make-stagedwriteinfo tids wops drops srep1 0 nil))
+                               (st1 (commit-staged-state st (en/stageresult-engine sr) srep1 lsn swi
+                                                         (ss/corestate-pending-group-lsn st)))
+                               (resp (sc/mv-list-4 (pr/MvInt lsn)
+                                                   (pr/MvBytes (en/stageresult-frame-bytes sr))
+                                                   (pr/MvBool (en/stageresult-flush-before-publish sr))
+                                                   (sc/i64-list-to-mv tids))))
+                          (ss/core-ok-out st1 resp))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Queries & Live Queries: OP-QUERY, OP-SUBSCRIBE, OP-UNSUBSCRIBE, OP-SUBSCRIPTION-RESULT
+  ;; ---------------------------------------------------------------------------
+
+  ;; Encode GroupRow list as [[key-mv, [val0, ...]], ...].
+  (def- encode-groups-loop ((gs (list qr/GroupRow)) (i i64) (out (!vec pr/Mv))) -> (vec pr/Mv)
+    (if (null gs)
+      out
+      (let* ((g (car gs))
+             (mvs (sc/dbrows-to-mv (list (dbt/make-dbrow 0 (apply vec (qr/grouprow-values g)))))))
+        (encode-groups-loop (cdr gs) (fx+ i 1)
+                            (vec-set out i (sc/mv-list-2 (sc/dbval-to-mv (qr/grouprow-key g)) mvs))))))
+
+  ;; Execute one decoded query spec against published snapshot snap and SnapId sid.
+  (def- exec-query-spec ((snap en/DbSnap) (sid qr/SnapId) (xs (vec pr/Mv))) -> (res/Result pr/Mv i64)
+    (if (or (fx< (vec-len xs) 8) (fx> (vec-len xs) 10))
+      (res/Err (sc/STATUS-BAD-REQUEST))
+      (let ((tid (sc/mv-as-int (vec-ref xs 0))) (amode (sc/mv-as-int (vec-ref xs 7))))
+        (if (or (null tid) (null amode) (fx< amode 0) (fx> amode 2))
+          (res/Err (sc/STATUS-BAD-REQUEST))
+          (match (sc/mv-to-access-path (vec-ref xs 1))
+            ((res/Err e) (res/Err e))
+            ((res/Ok acc)
+             (match (sc/mv-to-pred (vec-ref xs 2))
+               ((res/Err e) (res/Err e))
+               ((res/Ok pred)
+                (match (sc/mv-to-qry-budget (vec-ref xs 6))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok bud)
+                   (cond
+                     ((fx= amode 0)
+                      (match (sc/mv-to-sort-keys (vec-ref xs 3))
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok sorts)
+                         (match (sc/mv-to-page-spec (vec-ref xs 4))
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok page)
+                            (let ((proj-r (match (vec-ref xs 5) ((pr/MvNull) (res/Ok nil)) (v (sc/mv-to-i64-list v)))))
+                              (match proj-r
+                                ((res/Err e) (res/Err e))
+                                ((res/Ok proj)
+                                 (match (qr/qry-exec snap sid tid acc pred sorts proj page bud)
+                                   ((res/Err qe) (res/Err (sc/status-from-qry qe)))
+                                   ((res/Ok r)
+                                    (res/Ok (sc/mv-list-7 (pr/MvInt (qr/snapid-handle-id sid))
+                                                          (pr/MvInt (qr/snapid-lsn sid))
+                                                          (sc/dbrows-to-mv (qr/qryresult-rows r))
+                                                          (pr/MvBool (qr/qryresult-has-more r))
+                                                          (pr/MvInt (qr/qryresult-next-pk r))
+                                                          (pr/MvInt (qr/qryresult-work-charged r))
+                                                          (pr/MvInt (qr/qryresult-heap-charged r))))))))))))))
+                     ((and (fx= amode 1) (fx>= (vec-len xs) 9))
+                      (match (sc/mv-to-agg-ops (vec-ref xs 8))
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok ops)
+                         (match (qr/qry-exec-agg snap sid tid acc pred ops bud)
+                           ((res/Err qe) (res/Err (sc/status-from-qry qe)))
+                           ((res/Ok r)
+                            (let ((mvs (sc/dbrows-to-mv (list (dbt/make-dbrow 0 (apply vec (qr/aggresult-values r)))))))
+                              (res/Ok (sc/mv-list-5 (pr/MvInt (qr/snapid-handle-id sid))
+                                                    (pr/MvInt (qr/snapid-lsn sid)) mvs
+                                                    (pr/MvInt (qr/aggresult-work-charged r))
+                                                    (pr/MvInt (qr/aggresult-heap-charged r))))))))))
+                     ((and (fx= amode 2) (fx= (vec-len xs) 10))
+                      (let ((gcol (sc/mv-as-int (vec-ref xs 9))))
+                        (if (null gcol)
+                          (res/Err (sc/STATUS-BAD-REQUEST))
+                          (match (sc/mv-to-agg-ops (vec-ref xs 8))
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok ops)
+                             (match (qr/qry-exec-group snap sid tid acc pred gcol ops bud)
+                               ((res/Err qe) (res/Err (sc/status-from-qry qe)))
+                               ((res/Ok r)
+                                (let* ((gs (qr/groupresult-groups r))
+                                       (gn (len gs))
+                                       (gmv (if (fx= gn 0)
+                                              (sc/mv-list-0)
+                                              (pr/MvList (encode-groups-loop gs 0 (vec-make gn (pr/MvNull)))))))
+                                  (res/Ok (sc/mv-list-5 (pr/MvInt (qr/snapid-handle-id sid))
+                                                        (pr/MvInt (qr/snapid-lsn sid)) gmv
+                                                        (pr/MvInt (qr/groupresult-work-charged r))
+                                                        (pr/MvInt (qr/groupresult-heap-charged r))))))))))))
+                     (t (res/Err (sc/STATUS-BAD-REQUEST))))))))))))))
+
+  ;; OP-QUERY body: query spec list.
+  (def- handle-query ((st CoreState) (body pr/Mv)) -> StepOut
+    (let ((eng (ss/corestate-eng st)))
+      (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))) (null eng))
+        (ss/core-fail-out st (sc/STATUS-NOT-OPEN) "adms: database not ready")
+        (let ((xs (sc/mv-as-list body)))
+          (if (null xs)
+            (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid query request")
+            (let ((sid (qr/make-snapid (ss/corestate-handle-id st) (en/engine-published-lsn eng))))
+              (match (exec-query-spec (en/engine-pub-snap eng) sid xs)
+                ((res/Err code) (ss/core-fail-out st code "adms: query failed"))
+                ((res/Ok mv) (ss/core-ok-out st mv)))))))))
+
+  ;; OP-SUBSCRIBE body: [target-tids, target-structs, query-spec].
+  (def- handle-subscribe ((st CoreState) (body pr/Mv)) -> StepOut
+    (let ((eng (ss/corestate-eng st)))
+      (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))) (null eng))
+        (ss/core-fail-out st (sc/STATUS-NOT-OPEN) "adms: database not ready")
+        (let ((xs (sc/mv-as-list body)))
+          (if (or (null xs) (not (fx= (vec-len xs) 3)))
+            (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid subscribe request")
+            (let ((qspec (sc/mv-as-list (vec-ref xs 2))))
+              (if (null qspec)
+                (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid subscription query spec")
+                (match (sc/mv-to-i64-list (vec-ref xs 0))
+                  ((res/Err e) (ss/core-fail-out st e "adms: invalid target tids"))
+                  ((res/Ok tids)
+                   (match (sc/mv-to-i64-list (vec-ref xs 1))
+                     ((res/Err e) (ss/core-fail-out st e "adms: invalid target structs"))
+                     ((res/Ok structs)
+                      (let* ((lsn (en/engine-published-lsn eng))
+                             (sid (qr/make-snapid (ss/corestate-handle-id st) lsn)))
+                        (match (exec-query-spec (en/engine-pub-snap eng) sid qspec)
+                          ((res/Err code) (ss/core-fail-out st code "adms: initial subscription query failed"))
+                          ((res/Ok init-mv)
+                           (let ((enc (sc/mv-ok-resp init-mv)))
+                             (match (lv/live-subscribe (ss/corestate-live st) tids structs lsn enc)
+                               ((res/Err le) (ss/core-fail-out st (sc/status-from-live le) (lv/live-err-msg le)))
+                               ((res/Ok sr)
+                                (let* ((sub-id (lv/subresult-id sr))
+                                       (st1 (ss/core-state-with-live st (lv/subresult-registry sr)
+                                                                     (put (ss/corestate-sub-specs st) sub-id
+                                                                          (vec-ref xs 2)))))
+                                  (ss/core-ok-out st1 (sc/mv-list-3 (pr/MvInt sub-id) (pr/MvInt lsn)
+                                                                    init-mv))))))))))))))))))))
+
+  ;; OP-UNSUBSCRIBE body: [sub-id].
+  (def- handle-unsubscribe ((st CoreState) (body pr/Mv)) -> StepOut
+    (let ((xs (sc/mv-as-list body)))
+      (if (or (null xs) (not (fx= (vec-len xs) 1)))
+        (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid unsubscribe request")
+        (let ((sub-id (sc/mv-as-int (vec-ref xs 0))))
+          (if (null sub-id)
+            (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid subscription id")
+            (match (lv/live-unsubscribe (ss/corestate-live st) sub-id)
+              ((res/Err le) (ss/core-fail-out st (sc/status-from-live le) (lv/live-err-msg le)))
+              ((res/Ok reg1)
+               (ss/core-ok-out (ss/core-state-with-live st reg1 (del (ss/corestate-sub-specs st) sub-id))
+                               (sc/mv-list-1 (pr/MvBool t))))))))))
+
+  ;; OP-SUBSCRIPTION-RESULT body: [sub-id].
+  (def- handle-sub-result ((st CoreState) (body pr/Mv)) -> StepOut
+    (let ((eng (ss/corestate-eng st)))
+      (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))) (null eng))
+        (ss/core-fail-out st (sc/STATUS-NOT-OPEN) "adms: database not ready")
+        (let ((xs (sc/mv-as-list body)))
+          (if (or (null xs) (not (fx= (vec-len xs) 1)))
+            (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid subscription-result request")
+            (let ((sub-id (sc/mv-as-int (vec-ref xs 0))))
+              (if (or (null sub-id) (not (has (ss/corestate-sub-specs st) sub-id)))
+                (ss/core-fail-out st (sc/status-from-live (lv/LiveNotFound)) (lv/live-err-msg (lv/LiveNotFound)))
+                (let* ((lsn (en/engine-published-lsn eng))
+                       (sid (qr/make-snapid (ss/corestate-handle-id st) lsn))
+                       (qspec (sc/mv-as-list (get (ss/corestate-sub-specs st) sub-id))))
+                  (if (null qspec)
+                    (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid stored subscription spec")
+                    (match (exec-query-spec (en/engine-pub-snap eng) sid qspec)
+                      ((res/Err code) (ss/core-fail-out st code "adms: subscription re-evaluation failed"))
+                      ((res/Ok res-mv)
+                       (let ((enc (sc/mv-ok-resp res-mv)))
+                         (match (lv/live-reeval-check (ss/corestate-live st) sub-id lsn enc)
+                           ((res/Err le) (ss/core-fail-out st (sc/status-from-live le) (lv/live-err-msg le)))
+                           ((res/Ok rr)
+                            (let ((st1 (ss/core-state-with-live st (lv/reevalresult-registry rr)
+                                                                (ss/corestate-sub-specs st))))
+                              (if (lv/reevalresult-changed rr)
+                                (match (lv/live-deliver (ss/corestate-live st1) sub-id lsn enc)
+                                  ((res/Err le) (ss/core-fail-out st1 (sc/status-from-live le) (lv/live-err-msg le)))
+                                  ((res/Ok reg2)
+                                   (ss/core-ok-out (ss/core-state-with-live st1 reg2 (ss/corestate-sub-specs st1))
+                                                   (sc/mv-list-3 (pr/MvBool t) (pr/MvInt lsn) res-mv))))
+                                (ss/core-ok-out st1 (sc/mv-list-3 (pr/MvBool nil) (pr/MvInt lsn) res-mv))))))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Durable Sync Operations (ADML-OP-GROUP & Atomic ADML-OP-SYNC-MERGE Staging)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Extract table IDs touched by a list of WriteOps.
+  (def- ops-tids ((ops (list cd/WriteOp)) (acc (list i64))) -> (list i64)
+    (if (null ops)
+      (reverse acc)
+      (match (car ops)
+        ((cd/OpPut tid _) (ops-tids (cdr ops) (cons tid acc)))
+        ((cd/OpDel tid _) (ops-tids (cdr ops) (cons tid acc))))))
+
+  ;; Extract (tid . pk) pairs touched by a list of WriteOps (all sync-merged rows drop stale local vectors).
+  (def- ops-pks ((ops (list cd/WriteOp)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null ops)
+      (reverse acc)
+      (match (car ops)
+        ((cd/OpPut tid row) (ops-pks (cdr ops) (cons (cons tid (dbt/dbrow-pk row)) acc)))
+        ((cd/OpDel tid pk) (ops-pks (cdr ops) (cons (cons tid pk) acc))))))
+
+  ;; Stage one atomic ADML-OP-SYNC-MERGE transaction reflecting register/row changes between old-rep and new-rep.
+  (def- stage-sync-merge ((st CoreState) (eng en/Engine) (old-rep sy/SyncReplica) (new-rep sy/SyncReplica)
+                          (pt i64) (free-b i64))
+      -> (res/Result (pair CoreState (pair i64 (pair str bool))) i64)
+    (let* ((wops (sp/sync-diff-write-ops new-rep (en/engine-staged-head-snap eng)))
+           (crows (sp/sync-extract-changed-rows old-rep new-rep)))
+      (if (and (null wops) (null crows))
+        (res/Ok (cons st (cons 0 (cons "" nil))))
+        (let ((admw-r (if (null wops) (res/Ok "") (cd/admw-encode wops))))
+          (match admw-r
+            ((res/Err _) (res/Err (sc/status-from-eng (en/EngBadPayload))))
+            ((res/Ok admw-b)
+             (match (sp/adsm-encode pt admw-b crows (sy/syncreplica-schema-fp new-rep))
+               ((res/Err _) (res/Err (sc/status-from-eng (en/EngBadPayload))))
+               ((res/Ok pay)
+                (match (en/eng-stage-custom-frame eng (lg/ADML-OP-SYNC-MERGE) wops pay nil free-b)
+                  ((res/Err ee) (res/Err (sc/status-from-eng ee)))
+                  ((res/Ok sr)
+                   (let* ((lsn (en/stageresult-lsn sr))
+                          (swi (ss/make-stagedwriteinfo (ops-tids wops nil) wops (ops-pks wops nil) new-rep 0 nil))
+                          (st1 (commit-staged-state st (en/stageresult-engine sr) new-rep lsn swi
+                                                    (ss/corestate-pending-group-lsn st))))
+                     (res/Ok (cons st1 (cons lsn (cons (en/stageresult-frame-bytes sr)
+                                                       (en/stageresult-flush-before-publish sr))))))))))))))))
+
+  ;; Encode a requester PassStep into [kind (1=send, 2=done, 3=paused), wire-or-null, skew, stage-lsn, frame, fbp].
+  ;; When the pass merged rows into new-rep, atomically stages an ADML-OP-SYNC-MERGE frame (section 6.4).
+  (def- pass-step-out ((st CoreState) (eng en/Engine) (old-rep sy/SyncReplica) (mgr sy/SyncManager)
+                       (ps sy/PassStep) (pt i64) (free-b i64)) -> StepOut
+    (match ps
+      ((sy/PassSendReq _ req new-rep skew)
+       (match (syc/admc-encode-req req)
+         ((res/Err ae) (ss/core-fail-out st (sc/status-from-admc ae) (syc/admc-err-msg ae)))
+         ((res/Ok wire)
+          (let ((st0 (ss/core-state-with-sync st (ss/corestate-sync-rep st) (ss/corestate-staged-sync-rep st) mgr)))
+            (match (stage-sync-merge st0 eng old-rep new-rep pt free-b)
+              ((res/Err code) (ss/core-fail-out st0 code "adms: sync merge stage failed"))
+              ((res/Ok sr)
+               (let ((st1 (car sr)) (lsn (car (cdr sr))) (fb (car (cdr (cdr sr)))) (fbp (cdr (cdr (cdr sr)))))
+                 (ss/core-ok-out st1 (sc/mv-list-6 (pr/MvInt 1) (pr/MvBytes wire) (pr/MvBool skew)
+                                                   (pr/MvInt lsn) (pr/MvBytes fb) (pr/MvBool fbp))))))))))
+      ((sy/PassDone _ new-rep skew)
+       (let ((st0 (ss/core-state-with-sync st (ss/corestate-sync-rep st) (ss/corestate-staged-sync-rep st) mgr)))
+         (match (stage-sync-merge st0 eng old-rep new-rep pt free-b)
+           ((res/Err code) (ss/core-fail-out st0 code "adms: sync merge stage failed"))
+           ((res/Ok sr)
+            (let ((st1 (car sr)) (lsn (car (cdr sr))) (fb (car (cdr (cdr sr)))) (fbp (cdr (cdr (cdr sr)))))
+              (ss/core-ok-out st1 (sc/mv-list-6 (pr/MvInt 2) (pr/MvNull) (pr/MvBool skew)
+                                                (pr/MvInt lsn) (pr/MvBytes fb) (pr/MvBool fbp))))))))
+      ((sy/PassPaused _ new-rep skew)
+       (let ((st0 (ss/core-state-with-sync st (ss/corestate-sync-rep st) (ss/corestate-staged-sync-rep st) mgr)))
+         (match (stage-sync-merge st0 eng old-rep new-rep pt free-b)
+           ((res/Err code) (ss/core-fail-out st0 code "adms: sync merge stage failed"))
+           ((res/Ok sr)
+            (let ((st1 (car sr)) (lsn (car (cdr sr))) (fb (car (cdr (cdr sr)))) (fbp (cdr (cdr (cdr sr)))))
+              (ss/core-ok-out st1 (sc/mv-list-6 (pr/MvInt 3) (pr/MvNull) (pr/MvBool skew)
+                                                (pr/MvInt lsn) (pr/MvBytes fb) (pr/MvBool fbp))))))))
+      ((sy/PassFailed _ se _)
+       (ss/core-fail-out (ss/core-state-with-sync st (ss/corestate-sync-rep st) (ss/corestate-staged-sync-rep st) mgr)
+                         (sc/status-from-sync se) (sy/sync-err-msg se)))))
+
+  ;; Handle OP-SYNC-CREATE-GROUP / OP-SYNC-JOIN: [group-id, free-bytes].
+  ;; Stages a real ADML-OP-GROUP frame with force-flush=t (section 9.2); confirms ONLY when OP-FLUSHED >= group-lsn!
+  (def- handle-sync-bind ((st CoreState) (body pr/Mv) (is-join bool)) -> StepOut
+    (let ((eng (ss/corestate-eng st)) (rep (ss/corestate-staged-sync-rep st)))
+      (cond
+        ((or (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))) (null eng) (null rep))
+         (ss/core-fail-out st (sc/STATUS-NOT-OPEN) "adms: sync replica unavailable"))
+        ((fx= (en/engine-dur-mode eng) (sg/DUR-MODE-NONE))
+         (ss/core-fail-out st (sc/STATUS-DURABILITY-UNAVAILABLE) "adms: none-mode database cannot sync"))
+        (t
+         (let ((xs (sc/mv-as-list body)))
+           (if (or (null xs) (not (fx= (vec-len xs) 2)))
+             (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid sync bind request")
+             (let ((gid (sc/mv-as-int (vec-ref xs 0))) (free-b (sc/mv-as-int (vec-ref xs 1))))
+               (if (or (null gid) (null free-b))
+                 (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid sync group parameters")
+                 (let ((r0 (if is-join (sy/sync-join-group rep gid) (sy/sync-create-group rep gid))))
+                   (match r0
+                     ((res/Err se) (ss/core-fail-out st (sc/status-from-sync se) (sy/sync-err-msg se)))
+                     ((res/Ok rep1)
+                      (match (sp/adgp-encode gid)
+                        ((res/Err _) (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid group id"))
+                        ((res/Ok pay)
+                         (match (en/eng-stage-custom-frame eng (lg/ADML-OP-GROUP) nil pay t free-b)
+                           ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
+                           ((res/Ok sr)
+                            (let* ((lsn (en/stageresult-lsn sr))
+                                   (swi (ss/make-stagedwriteinfo nil nil nil rep1 gid t))
+                                   (st1 (commit-staged-state st (en/stageresult-engine sr) rep1 lsn swi lsn)))
+                              (ss/core-ok-out st1 (sc/mv-list-4 (pr/MvInt gid) (pr/MvInt lsn)
+                                                                (pr/MvBytes (en/stageresult-frame-bytes sr))
+                                                                (pr/MvBool (en/stageresult-flush-before-publish sr))))))))))))))))))))
+
+  ;; OP-SYNC-PASS body: [peer-id, pass-id, budget-rts].
+  (def- handle-sync-pass ((st CoreState) (body pr/Mv)) -> StepOut
+    (let ((eng (ss/corestate-eng st)) (rep (ss/corestate-staged-sync-rep st)))
+      (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))) (null eng) (null rep))
+        (ss/core-fail-out st (sc/STATUS-NOT-OPEN) "adms: sync replica unavailable")
+        (let ((xs (sc/mv-as-list body)))
+          (if (or (null xs) (not (fx= (vec-len xs) 3)))
+            (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid sync-pass request")
+            (let ((peer (sc/mv-as-str (vec-ref xs 0))) (pid (sc/mv-as-int (vec-ref xs 1)))
+                  (bud (sc/mv-as-int (vec-ref xs 2))))
+              (if (or (null peer) (null pid) (null bud))
+                (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid sync-pass parameters")
+                (match (sy/sync-mgr-start-or-resume (ss/corestate-sync-mgr st) rep peer pid bud)
+                  ((res/Err se) (ss/core-fail-out st (sc/status-from-sync se) (sy/sync-err-msg se)))
+                  ((res/Ok pr0) (pass-step-out st eng rep (car pr0) (cdr pr0) 0 67108864))))))))))
+
+  ;; OP-SYNC-STEP body: [role (0=responder-req, 1=requester-resp), peer-id, wire-bytes, pt-ms, max-resp-rows, free-b?].
+  ;; Uses staged-sync-rep as base so concurrent staged writes & pipelined merges compose monotonically (Opus H1)!
+  (def- handle-sync-step ((st CoreState) (body pr/Mv)) -> StepOut
+    (let ((eng (ss/corestate-eng st)) (rep (ss/corestate-staged-sync-rep st)))
+      (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))) (null eng) (null rep))
+        (ss/core-fail-out st (sc/STATUS-NOT-OPEN) "adms: sync replica unavailable")
+        (let ((xs (sc/mv-as-list body)))
+          (if (or (null xs) (fx< (vec-len xs) 5) (fx> (vec-len xs) 6))
+            (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid sync-step request")
+            (let ((role (sc/mv-as-int (vec-ref xs 0))) (peer (sc/mv-as-str (vec-ref xs 1)))
+                  (wire (sc/mv-as-bytes (vec-ref xs 2))) (pt (sc/mv-as-int (vec-ref xs 3)))
+                  (mrows (sc/mv-as-int (vec-ref xs 4)))
+                  (free-b (if (fx= (vec-len xs) 6) (sc/mv-as-int (vec-ref xs 5)) 67108864)))
+              (cond
+                ((or (null role) (null peer) (null wire) (null pt) (null mrows) (null free-b) (fx< free-b 0))
+                 (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid sync-step parameters"))
+                ((fx= role 0)
+                 (match (syc/admc-decode-req wire)
+                   ((res/Err ae) (ss/core-fail-out st (sc/status-from-admc ae) (syc/admc-err-msg ae)))
+                   ((res/Ok req)
+                    (let* ((rr (sy/sync-respond rep req pt mrows))
+                           (new-rep (sy/respondresult-replica rr))
+                           (chg (sy/respondresult-changed rr))
+                           (skew (sy/respondresult-clock-skew-diag rr))
+                           (r0 (sy/respondresult-resp rr))
+                           (rw-r (if (null r0)
+                                   (res/Ok (pr/MvNull))
+                                   (match (syc/admc-encode-resp r0)
+                                     ((res/Err ae) (res/Err (sc/status-from-admc ae)))
+                                     ((res/Ok b) (res/Ok (pr/MvBytes b)))))))
+                      (match rw-r
+                        ((res/Err code) (ss/core-fail-out st code "adms: sync resp encode failed"))
+                        ((res/Ok rmv)
+                         (if (not chg)
+                           (ss/core-ok-out st (sc/mv-list-6 rmv (pr/MvBool nil) (pr/MvBool skew)
+                                                            (pr/MvInt 0) (pr/MvBytes "") (pr/MvBool nil)))
+                           (match (stage-sync-merge st eng rep new-rep pt free-b)
+                             ((res/Err code) (ss/core-fail-out st code "adms: responder sync merge stage failed"))
+                             ((res/Ok sr)
+                              (let ((st1 (car sr)) (lsn (car (cdr sr))) (fb (car (cdr (cdr sr))))
+                                    (fbp (cdr (cdr (cdr sr)))))
+                                (ss/core-ok-out st1 (sc/mv-list-6 rmv (pr/MvBool t) (pr/MvBool skew)
+                                                                  (pr/MvInt lsn) (pr/MvBytes fb)
+                                                                  (pr/MvBool fbp)))))))))))))
+                ((fx= role 1)
+                 (match (syc/admc-decode-resp wire)
+                   ((res/Err ae) (ss/core-fail-out st (sc/status-from-admc ae) (syc/admc-err-msg ae)))
+                   ((res/Ok resp)
+                    (let* ((pr0 (sy/sync-mgr-on-resp (ss/corestate-sync-mgr st) rep peer resp pt))
+                           (ps (cdr pr0)))
+                      (if (null ps)
+                        (ss/core-ok-out (ss/core-state-with-sync st (ss/corestate-sync-rep st) rep (car pr0))
+                                        (sc/mv-list-6 (pr/MvInt 0) (pr/MvNull) (pr/MvBool nil)
+                                                      (pr/MvInt 0) (pr/MvBytes "") (pr/MvBool nil)))
+                        (pass-step-out st eng rep (car pr0) ps pt free-b))))))
+                (t (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: unknown sync-step role")))))))))
+
+  ;; OP-SYNC-ABORT body: [peer-id].
+  (def- handle-sync-abort ((st CoreState) (body pr/Mv)) -> StepOut
+    (let ((xs (sc/mv-as-list body)))
+      (if (or (null xs) (not (fx= (vec-len xs) 1)))
+        (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid sync-abort request")
+        (let ((peer (sc/mv-as-str (vec-ref xs 0))))
+          (if (null peer)
+            (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid peer id")
+            (let ((mgr1 (sy/sync-mgr-abort (ss/corestate-sync-mgr st) peer)))
+              (ss/core-ok-out (ss/core-state-with-sync st (ss/corestate-sync-rep st)
+                                                       (ss/corestate-staged-sync-rep st) mgr1)
+                              (sc/mv-list-1 (pr/MvInt (sy/sync-mgr-count mgr1))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Persistence Reports & Maintenance: OP-PERSISTED .. OP-MAINTAIN
+  ;; ---------------------------------------------------------------------------
+
+  ;; Drain all staged write entries with LSN <= up-to in ascending LSN order, collecting tids, ops, drop-pks, and SyncReplica.
+  (def- drain-staged ((m (map i64 ss/StagedWriteInfo)) (ks (list i64)) (up-to i64)
+                      (tids (list i64)) (ops (list cd/WriteOp)) (drops (list (pair i64 i64)))
+                      (rep (? sy/SyncReplica)))
+      -> (pair (map i64 ss/StagedWriteInfo)
+               (pair (list i64) (pair (list cd/WriteOp) (pair (list (pair i64 i64)) (? sy/SyncReplica)))))
+    (if (null ks)
+      (cons m (cons tids (cons ops (cons drops rep))))
+      (let ((k (car ks)))
+        (if (fx<= k up-to)
+          (let* ((swi (get m k))
+                 (nr (if (null (ss/stagedwriteinfo-sync-rep swi)) rep (ss/stagedwriteinfo-sync-rep swi))))
+            (drain-staged (del m k) (cdr ks) up-to (append tids (ss/stagedwriteinfo-tids swi))
+                          (append ops (ss/stagedwriteinfo-ops swi))
+                          (append drops (ss/stagedwriteinfo-drop-pks swi)) nr))
+          (drain-staged m (cdr ks) up-to tids ops drops rep)))))
+
+  ;; True iff rep is non-null and its group binding is already BindConfirmed.
+  (def- rep-confirmed-p ((rep (? sy/SyncReplica))) -> bool
+    (if (null rep) nil (match (sy/syncreplica-bind rep) ((sy/BindConfirmed _) t) (_ nil))))
+
+  ;; Finalize publication side effects (live invalidation, atomic SyncReplica advance, monotone group confirmation).
+  (def- finish-publish ((st CoreState) (eng1 en/Engine) (pend-fl i64)) -> StepOut
+    (let* ((pub (en/engine-published-lsn eng1))
+           (df (en/engine-durable-frontier eng1))
+           (stm (ss/corestate-staged-tids st))
+           (dr (drain-staged stm (cd/sort-i64 (map-keys stm) nil) pub nil nil nil (ss/corestate-sync-rep st)))
+           (rem-m (car dr))
+           (tids (car (cdr dr)))
+           (pub-ops (car (cdr (cdr dr))))
+           (pub-drops (car (cdr (cdr (cdr dr)))))
+           (rep0 (cdr (cdr (cdr (cdr dr)))))
+           (pglsn (ss/corestate-pending-group-lsn st))
+           ;; Monotone group confirmation (Opus R3 HIGH 3): once confirmed, later queued staged writes NEVER regress!
+           (grp-conf (or (rep-confirmed-p (ss/corestate-sync-rep st))
+                         (and (fx> pglsn 0) (fx>= df pglsn))))
+           (rep1 (if (and grp-conf (not (null rep0)))
+                   (match (sy/sync-confirm-group rep0) ((res/Ok r) r) ((res/Err _) rep0))
+                   rep0))
+           (srep0 (ss/corestate-staged-sync-rep st))
+           (srep1
+             (cond
+               ((and grp-conf (not (null srep0)))
+                (match (sy/sync-confirm-group srep0) ((res/Ok r) r) ((res/Err _) srep0)))
+               ((null (map-keys rem-m)) rep1)
+               (t srep0)))
+           (pglsn1 (if (and (fx> pglsn 0) (fx>= df pglsn)) 0 pglsn))
+           (reg1 (if (null tids) (ss/corestate-live st) (lv/live-invalidate-tables (ss/corestate-live st) pub tids)))
+           (st1 (ss/make-corestate (ss/corestate-profile st) (ss/corestate-handle-id st) (ss/PHASE-READY)
+                                   eng1 reg1 rep1 srep1 (ss/corestate-sync-mgr st) pglsn1 pend-fl
+                                   (ss/corestate-sel-slot st) (ss/corestate-sel-manifest st)
+                                   (ss/corestate-require-writable st) (ss/corestate-read-only-req st)
+                                   (ss/corestate-dur-degraded st) (ss/corestate-open-free-bytes st)
+                                   (ss/corestate-gc-headroom st) (ss/corestate-max-seen-log-seq st)
+                                   (ss/corestate-max-seen-ckpt-id st) (ss/corestate-has-more-obsolete st)
+                                   (ss/corestate-obsolete-files st) nil (map) (map) 0 nil (map) 0
+                                   (ss/corestate-active-structs st) (ss/corestate-active-reg-seg st)
+                                   (ss/corestate-pending-reg-seg st) rem-m (ss/corestate-sub-specs st)
+                                   (ss/corestate-decode-budget st) 0 pub-ops pub-drops)))
+      (ss/core-ok-out st1 (sc/mv-list-3 (pr/MvInt pub) (pr/MvInt df) (sc/i64-list-to-mv (lv/live-dirty-ids reg1))))))
+
+  ;; OP-PERSISTED body: [up-to-lsn]. Also drains any held out-of-order pending-flush-lsn <= lsn (section 6.4).
+  (def- handle-persisted ((st CoreState) (body pr/Mv)) -> StepOut
+    (let ((eng (ss/corestate-eng st)))
+      (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))) (null eng))
+        (ss/core-fail-out st (sc/STATUS-NOT-OPEN) "adms: database not ready")
+        (let ((xs (sc/mv-as-list body)))
+          (if (or (null xs) (not (fx= (vec-len xs) 1)))
+            (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid persisted report")
+            (let ((lsn (sc/mv-as-int (vec-ref xs 0))))
+              (if (null lsn)
+                (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid persisted lsn")
+                (match (en/eng-on-append-ok eng lsn)
+                  ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
+                  ((res/Ok eng1)
+                   (let ((pfl (ss/corestate-pending-flush-lsn st)))
+                     (if (and (fx> pfl 0) (fx>= lsn pfl))
+                       (match (en/eng-on-flush-ok eng1 pfl)
+                         ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
+                         ((res/Ok eng2) (finish-publish st eng2 0)))
+                       (finish-publish st eng1 pfl))))))))))))
+
+  ;; OP-FLUSHED body: [flushed-lsn]. Holds early flush reports arriving before OP-PERSISTED (section 6.4).
+  (def- handle-flushed ((st CoreState) (body pr/Mv)) -> StepOut
+    (let ((eng (ss/corestate-eng st)))
+      (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))) (null eng))
+        (ss/core-fail-out st (sc/STATUS-NOT-OPEN) "adms: database not ready")
+        (let ((xs (sc/mv-as-list body)))
+          (if (or (null xs) (not (fx= (vec-len xs) 1)))
+            (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid flushed report")
+            (let ((lsn (sc/mv-as-int (vec-ref xs 0))))
+              (if (or (null lsn) (fx< lsn 1) (fx>= lsn (en/engine-next-lsn eng)))
+                (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid flushed lsn")
+                (match (en/eng-on-flush-ok eng lsn)
+                  ((res/Ok eng1)
+                   (let* ((pfl (ss/corestate-pending-flush-lsn st))
+                          (npfl (if (fx> pfl lsn) pfl 0)))
+                     (finish-publish st eng1 npfl)))
+                  ((res/Err ee)
+                   ;; Early OP-FLUSHED before OP-PERSISTED for a valid staged LSN: hold per section 6.4!
+                   (if (and (fx= (en/eng-err-code ee) (en/eng-err-code (en/EngBadArg)))
+                            (fx> lsn (en/engine-published-lsn eng))
+                            (fx< lsn (en/engine-next-lsn eng)))
+                     (let* ((pfl (ss/corestate-pending-flush-lsn st))
+                            (npfl (if (fx> lsn pfl) lsn pfl))
+                            (st1 (ss/make-corestate (ss/corestate-profile st) (ss/corestate-handle-id st)
+                                                    (ss/PHASE-READY) eng (ss/corestate-live st)
+                                                    (ss/corestate-sync-rep st) (ss/corestate-staged-sync-rep st)
+                                                    (ss/corestate-sync-mgr st) (ss/corestate-pending-group-lsn st)
+                                                    npfl (ss/corestate-sel-slot st) (ss/corestate-sel-manifest st)
+                                                    (ss/corestate-require-writable st) (ss/corestate-read-only-req st)
+                                                    (ss/corestate-dur-degraded st) (ss/corestate-open-free-bytes st)
+                                                    (ss/corestate-gc-headroom st) (ss/corestate-max-seen-log-seq st)
+                                                    (ss/corestate-max-seen-ckpt-id st)
+                                                    (ss/corestate-has-more-obsolete st)
+                                                    (ss/corestate-obsolete-files st) nil (map) (map) 0 nil (map) 0
+                                                    (ss/corestate-active-structs st) (ss/corestate-active-reg-seg st)
+                                                    (ss/corestate-pending-reg-seg st) (ss/corestate-staged-tids st)
+                                                    (ss/corestate-sub-specs st) (ss/corestate-decode-budget st) 0 nil
+                                                    nil)))
+                       (ss/core-ok-out st1 (sc/mv-list-3 (pr/MvInt (en/engine-published-lsn eng))
+                                                         (pr/MvInt (en/engine-durable-frontier eng))
+                                                         (sc/i64-list-to-mv (lv/live-dirty-ids (ss/corestate-live st))))))
+                     (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee))))))))))))
+
+  ;; OP-PERSIST-FAILED body: null or empty list. Poisons handle and reports lost unflushed LSNs.
+  (def- handle-persist-failed ((st CoreState)) -> StepOut
+    (let ((eng (ss/corestate-eng st)))
+      (if (null eng)
+        (ss/make-stepout (ss/core-state-poison st nil)
+                         (sc/mv-ok-resp (sc/mv-list-2 (pr/MvBool t) (sc/mv-list-0))) t)
+        (let ((pr0 (en/eng-on-io-fail eng)))
+          (ss/make-stepout (ss/core-state-poison st (car pr0))
+                           (sc/mv-ok-resp (sc/mv-list-2 (pr/MvBool t) (sc/i64-list-to-mv (cdr pr0)))) t)))))
+
+  ;; OP-WRITTEN body: null or empty list. Marks active checkpoint segment chunks written.
+  (def- handle-written ((st CoreState)) -> StepOut
+    (let ((eng (ss/corestate-eng st)))
+      (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))) (null eng))
+        (ss/core-fail-out st (sc/STATUS-NOT-OPEN) "adms: database not ready")
+        (match (en/eng-ckpt-seg-written eng)
+          ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
+          ((res/Ok eng1) (ss/core-ok-out (ss/core-state-with-eng st eng1) (sc/mv-list-1 (pr/MvBool t))))))))
+
+  ;; OP-MANIFEST-PUBLISHED / OP-MANIFEST-FAILED body: [gen].
+  ;; Also completes PHASE-OPEN-FINISHING -> PHASE-READY when open-end manifest publishes (section 6.8).
+  (def- handle-manifest-report ((st CoreState) (body pr/Mv) (ok-p bool)) -> StepOut
+    (let ((eng (ss/corestate-eng st))
+          (ph (ss/corestate-phase st)))
+      (if (or (null eng) (and (not (fx= ph (ss/PHASE-READY))) (not (fx= ph (ss/PHASE-OPEN-FINISHING)))))
+        (ss/core-fail-out st (sc/STATUS-NOT-OPEN) "adms: database not ready")
+        (let ((xs (sc/mv-as-list body)))
+          (if (or (null xs) (not (fx= (vec-len xs) 1)))
+            (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid manifest report")
+            (let ((gen (sc/mv-as-int (vec-ref xs 0))))
+              (cond
+                ((null gen) (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid manifest generation"))
+                ((fx= ph (ss/PHASE-OPEN-FINISHING))
+                 (cond
+                   ((not (fx= gen (ss/corestate-open-end-gen st)))
+                    (ss/core-fail-out st (sc/status-from-eng (en/EngBadArg)) "adms: unexpected open-end manifest gen"))
+                   (ok-p
+                    (let ((st1 (ss/make-corestate (ss/corestate-profile st) (ss/corestate-handle-id st)
+                                                  (ss/PHASE-READY) eng (ss/corestate-live st)
+                                                  (ss/corestate-sync-rep st) (ss/corestate-staged-sync-rep st)
+                                                  (ss/corestate-sync-mgr st) 0 0 (ss/corestate-sel-slot st)
+                                                  (ss/corestate-sel-manifest st) nil nil nil
+                                                  (ss/corestate-open-free-bytes st) (ss/corestate-gc-headroom st)
+                                                  (ss/corestate-max-seen-log-seq st)
+                                                  (ss/corestate-max-seen-ckpt-id st)
+                                                  (ss/corestate-has-more-obsolete st)
+                                                  (ss/corestate-obsolete-files st) nil (map) (map) 0 nil (map) 0
+                                                  (ss/corestate-active-structs st) (ss/corestate-active-reg-seg st)
+                                                  nil (map)
+                                                  (ss/corestate-sub-specs st) (ss/corestate-decode-budget st) 0 nil
+                                                  nil)))
+                      (ss/core-ok-out st1 (sc/mv-list-1 (sc/str-list-to-mv (ss/corestate-obsolete-files st))))))
+                   (t
+                    (let ((pr0 (en/eng-on-io-fail eng)))
+                      (ss/make-stepout (ss/core-state-poison st (car pr0))
+                                       (sc/mv-ok-resp (sc/mv-list-1 (sc/mv-list-0))) t)))))
+                (ok-p
+                 (match (en/eng-on-manifest-published eng gen)
+                   ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
+                   ((res/Ok mr)
+                    (let* ((pseg (ss/corestate-pending-reg-seg st))
+                           (aseg (ss/corestate-active-reg-seg st))
+                           (nact (if (null pseg) aseg pseg))
+                           (obs0 (en/manifestpubresult-obsolete-files mr))
+                           (obs1 (if (and (not (null pseg)) (not (null aseg)))
+                                   (cons (sg/segentry-name aseg) obs0)
+                                   obs0))
+                           (st1 (ss/core-state-with-reg-segs st (en/manifestpubresult-engine mr) nact nil)))
+                      (ss/core-ok-out st1 (sc/mv-list-1 (sc/str-list-to-mv obs1)))))))
+                (t
+                 (match (en/eng-on-manifest-failed eng gen)
+                   ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
+                   ((res/Ok mr)
+                    (let* ((pseg (ss/corestate-pending-reg-seg st))
+                           (obs0 (en/manifestfailresult-obsolete-files mr))
+                           (obs1 (if (null pseg) obs0 (cons (sg/segentry-name pseg) obs0))))
+                      (ss/make-stepout (ss/core-state-poison st (en/manifestfailresult-engine mr))
+                                       (sc/mv-ok-resp (sc/mv-list-1 (sc/str-list-to-mv obs1))) t))))))))))))
+
+  ;; OP-MAINTAIN body: [action, args...] (1=ckpt-start, 2=rotate-start, 3=ckpt-abandon, 4=abandoned-step-done,
+  ;; 5=obsolete-deleted, 6=close-begin, 7=close-finish). Patches active-structs into checkpoint & rotation manifests!
+  (def- handle-maintain ((st CoreState) (body pr/Mv)) -> StepOut
+    (let ((eng (ss/corestate-eng st)))
+      (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))) (null eng))
+        (ss/core-fail-out st (sc/STATUS-NOT-OPEN) "adms: database not ready")
+        (let* ((xs (sc/mv-as-list body))
+               (act (if (and (not (null xs)) (fx>= (vec-len xs) 1)) (sc/mv-as-int (vec-ref xs 0)) nil)))
+          (cond
+            ((or (null xs) (null act)) (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid maintain request"))
+            ((and (fx= act 1) (fx= (vec-len xs) 3))
+             (let ((cid (sc/mv-as-int (vec-ref xs 1))) (fb (sc/mv-as-int (vec-ref xs 2)))
+                   (rep (ss/corestate-sync-rep st)))
+               (cond
+                 ((or (null cid) (null fb)) (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid ckpt-start args"))
+                 ;; Opus R3 HIGH 2: synced ADRG checkpoint requires published == durable so ADRG matches exact row cut!
+                 ((and (not (null rep)) (not (null (sy/syncreplica-table-ids rep)))
+                       (not (fx= (en/engine-dur-mode eng) (sg/DUR-MODE-NONE)))
+                       (not (fx= (en/engine-published-lsn eng) (en/engine-durable-frontier eng))))
+                  (ss/core-fail-out st (sc/status-from-eng (en/EngInvalidState))
+                                    "adms: synced checkpoint requires published == durable frontier"))
+                 (t
+                  (match (en/eng-ckpt-start eng cid fb)
+                    ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
+                    ((res/Ok cr)
+                     (let ((reg-r
+                            (if (or (null rep) (null (sy/syncreplica-table-ids rep)))
+                              (res/Ok (cons nil (cons "" "")))
+                              (match (sp/adrg-encode rep)
+                                ((res/Err _) (res/Err (sc/STATUS-BAD-REQUEST)))
+                                ((res/Ok rpay)
+                                 (let* ((dsnap (en/engine-dur-snap eng))
+                                        (rname (cat "seg-" (cat (cd/u60-to-dec cid) "-2.adms")))
+                                        (rhdr (sg/make-segheader (sg/SEG-KIND-REGISTERS)
+                                                                 (en/dbsnap-schema-fp dsnap)
+                                                                 (en/dbsnap-schema-version dsnap)
+                                                                 0 0 (en/engine-durable-frontier eng) (len rpay) cid)))
+                                   (match (sg/adms-encode rhdr rpay)
+                                     ((res/Err _) (res/Err (sc/STATUS-BAD-REQUEST)))
+                                     ((res/Ok rbytes)
+                                      (let* ((rcrc (bytes-crc32c rbytes 0 (fx- (len rbytes) (sg/ADMS-TRAILER-BYTES))))
+                                             (rse (sg/make-segentry (sg/SEG-KIND-REGISTERS) rname (len rbytes)
+                                                                    rcrc (en/engine-durable-frontier eng) 0 0)))
+                                        (res/Ok (cons rse (cons rname rbytes))))))))))))
+                       (match reg-r
+                         ((res/Err e) (ss/core-fail-out st e "adms: checkpoint register segment encode failed"))
+                         ((res/Ok rpr)
+                          (match (ss/patch-manifest-ckpt (en/ckptstartresult-manifest-bytes cr)
+                                                         (ss/corestate-active-structs st) (car rpr))
+                            ((res/Err e) (ss/core-fail-out st e "adms: checkpoint manifest patch failed"))
+                            ((res/Ok mb)
+                             (let ((st1 (ss/core-state-with-reg-segs st (en/ckptstartresult-engine cr)
+                                                                     (ss/corestate-active-reg-seg st) (car rpr))))
+                               (ss/core-ok-out st1
+                                               (sc/mv-list-7 (pr/MvStr (en/ckptstartresult-seg-name cr))
+                                                             (pr/MvBytes (en/ckptstartresult-seg-bytes cr))
+                                                             (pr/MvInt (en/ckptstartresult-target-slot cr))
+                                                             (pr/MvInt (en/ckptstartresult-manifest-gen cr))
+                                                             (pr/MvBytes mb)
+                                                             (pr/MvStr (car (cdr rpr)))
+                                                             (pr/MvBytes (cdr (cdr rpr)))))))))))))))))
+            ((and (fx= act 2) (fx= (vec-len xs) 3))
+             (let ((nseq (sc/mv-as-int (vec-ref xs 1))) (nsalt (sc/mv-as-bytes (vec-ref xs 2))))
+               (if (or (null nseq) (null nsalt))
+                 (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid rotate-start args")
+                 (match (en/eng-rotate-start eng nseq nsalt)
+                   ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
+                   ((res/Ok rr)
+                    ;; Opus R3 HIGH 1: preserve active-reg-seg across log rotations!
+                    (match (ss/patch-manifest-ckpt (en/rotatestartresult-manifest-bytes rr)
+                                                   (ss/corestate-active-structs st)
+                                                   (ss/corestate-active-reg-seg st))
+                      ((res/Err e) (ss/core-fail-out st e "adms: rotate manifest patch failed"))
+                      ((res/Ok mb)
+                       (ss/core-ok-out (ss/core-state-with-eng st (en/rotatestartresult-engine rr))
+                                       (sc/mv-list-5 (pr/MvStr (en/rotatestartresult-log-name rr))
+                                                     (pr/MvBytes (en/rotatestartresult-log-header rr))
+                                                     (pr/MvInt (en/rotatestartresult-target-slot rr))
+                                                     (pr/MvInt (en/rotatestartresult-manifest-gen rr))
+                                                     (pr/MvBytes mb))))))))))
+            ((fx= act 3)
+             (match (en/eng-ckpt-abandon eng)
+               ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
+               ((res/Ok mr)
+                (let* ((pseg (ss/corestate-pending-reg-seg st))
+                       (obs0 (en/manifestfailresult-obsolete-files mr))
+                       (obs1 (if (null pseg) obs0 (cons (sg/segentry-name pseg) obs0)))
+                       (st1 (ss/core-state-with-reg-segs st (en/manifestfailresult-engine mr)
+                                                         (ss/corestate-active-reg-seg st) nil)))
+                  (ss/core-ok-out st1 (sc/mv-list-1 (sc/str-list-to-mv obs1)))))))
+            ((and (fx= act 4) (fx= (vec-len xs) 2))
+             (let ((sb (sc/mv-as-int (vec-ref xs 1))))
+               (if (null sb)
+                 (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid abandoned bytes")
+                 (match (en/eng-on-abandoned-step-done eng sb)
+                   ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
+                   ((res/Ok eng1) (ss/core-ok-out (ss/core-state-with-eng st eng1) (sc/mv-list-1 (pr/MvBool t))))))))
+            ((and (fx= act 5) (fx= (vec-len xs) 3))
+             (let ((db (sc/mv-as-int (vec-ref xs 1))) (more (sc/mv-as-bool-tag (vec-ref xs 2))))
+               (if (or (null db) (fx< more 0))
+                 (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid obsolete-deleted args")
+                 (match (en/eng-on-obsolete-deleted eng db (fx= more 1))
+                   ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
+                   ((res/Ok eng1) (ss/core-ok-out (ss/core-state-with-eng st eng1) (sc/mv-list-1 (pr/MvBool t))))))))
+            ((fx= act 6)
+             (match (lv/live-begin-close (ss/corestate-live st))
+               ((res/Err le) (ss/core-fail-out st (sc/status-from-live le) (lv/live-err-msg le)))
+               ((res/Ok reg1)
+                (ss/core-ok-out (ss/core-state-with-live st reg1 (ss/corestate-sub-specs st))
+                                (sc/mv-list-1 (pr/MvBool t))))))
+            ((fx= act 7)
+             (match (lv/live-finish-close (ss/corestate-live st))
+               ((res/Err le) (ss/core-fail-out st (sc/status-from-live le) (lv/live-err-msg le)))
+               ((res/Ok cr)
+                (ss/core-ok-out (ss/core-state-with-live st (lv/closeresult-registry cr) (map))
+                                (sc/mv-list-1 (sc/i64-list-to-mv (lv/closeresult-dropped-ids cr)))))))
+            (t (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: unknown maintain action")))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Top-Level Pure Step Dispatcher
+  ;; ---------------------------------------------------------------------------
+
+  ;; Execute one decoded ADMQ Msg against CoreState; poisoned handles reject all ops except stats/poll.
+  (def core-step-msg ((st0 CoreState) (msg pr/Msg)) -> StepOut
+    (let ((st (ss/core-state-clear-step-meta st0)) (op (pr/msg-code msg)) (body (pr/msg-body msg)))
+      (cond
+        ((and (fx= (ss/corestate-phase st) (ss/PHASE-POISONED))
+              (not (fx= op (pr/OP-STATS))) (not (fx= op (pr/OP-POLL))))
+         (ss/core-fail-out st (sc/STATUS-HANDLE-POISONED) "adms: database handle is poisoned"))
+        ((fx= op (pr/OP-CREATE)) (sopen/handle-create st body))
+        ((fx= op (pr/OP-OPEN-SELECT)) (sopen/handle-open-select st body))
+        ((fx= op (pr/OP-OPEN-BEGIN)) (sopen/handle-open-begin st body))
+        ((fx= op (pr/OP-INSPECT)) (sopen/handle-inspect st body))
+        ((fx= op (pr/OP-LOAD)) (sopen/handle-load st body))
+        ((fx= op (pr/OP-OPEN-END)) (sopen/handle-open-end st body))
+        ((fx= op (pr/OP-STATS)) (handle-stats st))
+        ((fx= op (pr/OP-POLL)) (handle-poll st))
+        ((fx= op (pr/OP-WRITE)) (handle-write st body))
+        ((fx= op (pr/OP-NEW-ID)) (handle-new-id st body))
+        ((fx= op (pr/OP-GET)) (handle-get st body))
+        ((fx= op (pr/OP-QUERY)) (handle-query st body))
+        ((fx= op (pr/OP-SEARCH))
+         (ss/core-fail-out st (sc/STATUS-UNSUPPORTED-PROFILE) "adms: instant search unsupported in core profile"))
+        ((fx= op (pr/OP-VECTOR-SEARCH))
+         (ss/core-fail-out st (sc/STATUS-UNSUPPORTED-PROFILE) "adms: vector search unsupported in this profile"))
+        ((fx= op (pr/OP-SUBSCRIBE)) (handle-subscribe st body))
+        ((fx= op (pr/OP-UNSUBSCRIBE)) (handle-unsubscribe st body))
+        ((fx= op (pr/OP-SUBSCRIPTION-RESULT)) (handle-sub-result st body))
+        ((fx= op (pr/OP-SYNC-CREATE-GROUP)) (handle-sync-bind st body nil))
+        ((fx= op (pr/OP-SYNC-JOIN)) (handle-sync-bind st body t))
+        ((fx= op (pr/OP-SYNC-PASS)) (handle-sync-pass st body))
+        ((fx= op (pr/OP-SYNC-STEP)) (handle-sync-step st body))
+        ((fx= op (pr/OP-SYNC-ABORT)) (handle-sync-abort st body))
+        ((fx= op (pr/OP-PERSISTED)) (handle-persisted st body))
+        ((fx= op (pr/OP-FLUSHED)) (handle-flushed st body))
+        ((fx= op (pr/OP-PERSIST-FAILED)) (handle-persist-failed st))
+        ((fx= op (pr/OP-WRITTEN)) (handle-written st))
+        ((fx= op (pr/OP-MANIFEST-PUBLISHED)) (handle-manifest-report st body t))
+        ((fx= op (pr/OP-MANIFEST-FAILED)) (handle-manifest-report st body nil))
+        ((fx= op (pr/OP-MAINTAIN)) (handle-maintain st body))
+        (t (ss/core-fail-out st (sc/STATUS-UNKNOWN-OP) "adms: unknown ADMQ operation")))))
+
+  ;; Decode one raw ADMQ binary request under an explicit heap budget (e.g. admq-wasm-budget on wasm32) and execute it.
+  (def core-step-raw-budget ((st CoreState) (raw str) (budget i64)) -> StepOut
+    (match (pr/admq-decode raw budget)
+      ((res/Err pe) (ss/core-fail-out st (sc/status-from-proto pe) (pr/proto-err-msg pe)))
+      ((res/Ok msg) (core-step-msg st msg))))
+
+  ;; Decode one raw ADMQ binary request under st's heap decode budget and execute it cleanly.
+  (def core-step-raw ((st CoreState) (raw str)) -> StepOut
+    (core-step-raw-budget st raw (ss/corestate-decode-budget st))))

@@ -3757,18 +3757,8 @@ function xaAirRtW1sLosRoutines() {
       [sym("attrs"), sym("noguard"), sym("no-tc")],
       [
         sym("let"),
-        [[sym("bytes"), sym("i64"), 65536n]],
-        [
-          sym("while"),
-          [sym("and"), [sym("u<"), sym("bytes"), sym("need")], [sym("u<"), sym("bytes"), 16777216n]],
-          [sym("set!"), sym("bytes"), [sym("shl"), sym("bytes"), 2n]]
-        ],
-        [sym("if"), [sym("u>="), sym("bytes"), sym("need")], [sym("ret"), sym("bytes")]],
-        [
-          sym("let"),
-          [[sym("mask"), sym("i64"), [sym("if"), [sym("=="), [sym("arch-id")], 1n], 16383n, 4095n]]],
-          [sym("ret"), [sym("and"), [sym("+"), sym("need"), sym("mask")], [sym("xor"), sym("mask"), -1n]]]
-        ]
+        [[sym("mask"), sym("i64"), [sym("if"), [sym("=="), [sym("arch-id")], 1n], 16383n, 4095n]]],
+        [sym("ret"), [sym("and"), [sym("+"), sym("need"), sym("mask")], [sym("xor"), sym("mask"), -1n]]]
       ]
     ],
     [

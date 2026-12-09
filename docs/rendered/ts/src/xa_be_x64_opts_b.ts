@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 165 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 167 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -575,11 +575,11 @@ export function xaBeX64DeadMvClear(ir: unknown, fr: unknown, svM: unknown): unkn
 }
 
 /**
- * Run the full x86-64 peephole pipeline: exact jump-table label seeding, forward-edge/cold-stub merges, 17-bit GPR+flag
- * liveness with module `sv-m`, stub hoisting, runtime tail calls, dead MV-marker clear, scalar XMM peepholes and dead
- * slot-store removal.
+ * Run the full x86-64 peephole pipeline with explicit `mv-ret-p` multi-return liveness seeding: exact jump-table label
+ * seeding, forward-edge/cold-stub merges, 17-bit GPR+flag liveness with module `sv-m`, stub hoisting, runtime tail calls,
+ * dead MV-marker clear, scalar XMM peepholes and dead slot-store removal.
  */
-export function xaBeX64PeepholeSv(irList: unknown, fr: unknown, hasJtblP: unknown, hasFpGetP: unknown, cmodIn: unknown, cmodOut: unknown, coldFirst: unknown, callArityM: unknown, svM: unknown): unknown {
+export function xaBeX64PeepholeSvEx(irList: unknown, fr: unknown, hasJtblP: unknown, hasFpGetP: unknown, cmodIn: unknown, cmodOut: unknown, coldFirst: unknown, callArityM: unknown, svM: unknown, mvRetP: unknown): unknown {
   if ((irList === null)) {
     return irList;
   } else {
@@ -602,12 +602,13 @@ export function xaBeX64PeepholeSv(irList: unknown, fr: unknown, hasJtblP: unknow
     const lc = (al_truthy(nth(1n, pre)) ? xaBeX64LeaCse(p1, head(refM), null, null) : p1);
     const rot = xaBeX64LoopLayout(lc, head(refM), coldFirst, nth(0n, pre), nth(2n, pre));
     const ref2 = xaBeX64CollectRefLbls(head(rot), ref0);
-    const p2 = xaBeX64LivenessOptR2(
+    const p2 = xaBeX64LivenessOptR3(
       head(rot),
       ref2,
       coldFirst,
       callArityM,
-      (al_truthy(hasFpGetP) ? null : safeSlotMin)
+      (al_truthy(hasFpGetP) ? null : safeSlotMin),
+      mvRetP
     );
     const p3 = xaBeX64PostLvBrClean(p2, ref0, coldFirst, xaBeX64FrCountedP(fr));
     const p3h = xaBeX64SteadyPeep(p3, fr, hasFpGetP, callArityM, safeSlotMin, cmodOut);
@@ -615,6 +616,11 @@ export function xaBeX64PeepholeSv(irList: unknown, fr: unknown, hasJtblP: unknow
     const p4x = xaBeX64XsPeep(p4, fr, hasFpGetP, safeSlotMin);
     return xaBeX64DeadSlotStores(p4x, fr, safeSlotMin, hasFpGetP);
   }
+}
+
+/** Backwards-compatible 9-argument peephole entry point (`mv-ret-p` inferred from TC ops only). */
+export function xaBeX64PeepholeSv(irList: unknown, fr: unknown, hasJtblP: unknown, hasFpGetP: unknown, cmodIn: unknown, cmodOut: unknown, coldFirst: unknown, callArityM: unknown, svM: unknown): unknown {
+  return xaBeX64PeepholeSvEx(irList, fr, hasJtblP, hasFpGetP, cmodIn, cmodOut, coldFirst, callArityM, svM, null);
 }
 
 /** Backwards-compatible 8-argument peephole entry point without module-wide `sv-m`. */
@@ -1875,11 +1881,12 @@ function xaBeX64RcsPatchHdr(xs: unknown, oldHdr: unknown, newHdr: unknown, acc: 
 }
 
 /**
- * Post-liveness callee-saved register remapper for uncounted framed functions: uses exact 17-bit interference to
- * remap callee-saved GPRs into free caller-saved GPRs, drops their saves/restores (updating any no-heap-regs
- * header tag), and recovers a 100% frameless leaf whenever all callee-saved regs, calls, and frame accesses vanish.
+ * Post-liveness callee-saved register remapper for uncounted framed functions: uses exact 17-bit interference (with
+ * explicit `mv-ret-p` keeping `rdx`/`rcx`/`r8` live at `ret` for `raw-mv` and multi-return `no-tc` functions) to remap
+ * callee-saved GPRs into free caller-saved GPRs, drops their saves/restores (updating any no-heap-regs header tag),
+ * and recovers a 100% frameless leaf whenever all callee-saved regs, calls, and frame accesses vanish.
  */
-export function xaBeX64RemapCalleeSaved(ir: unknown, fr: unknown, cloSelfVids: unknown, hasFpGetP: unknown, callArityM: unknown): unknown {
+export function xaBeX64RemapCalleeSavedEx(ir: unknown, fr: unknown, cloSelfVids: unknown, hasFpGetP: unknown, callArityM: unknown, mvRetP: unknown): unknown {
   if (((ir === null) ||
     al_truthy(xaBeX64FrFramelessP(fr)) ||
     al_truthy(xaBeX64FrCountedP(fr)) ||
@@ -1906,7 +1913,7 @@ export function xaBeX64RemapCalleeSaved(ir: unknown, fr: unknown, cloSelfVids: u
     } else {
       const hasCall = tail(chk);
       const irM = xaBeX64RcsMaskSr(ir, csOffM, null);
-      const sp = xaBeX64LvSplit(irM, null, null, 0n, null, null, null, null, null, new Map());
+      const sp = xaBeX64LvSplit(irM, null, null, 0n, null, null, null, mvRetP, null, new Map());
       const blksRaw = nth(0n, sp);
       const lblToBid = nth(1n, sp);
       const retMask = ((al_truthy(nth(2n, sp)) ? 61759n : 61497n) & (131071n ^ csMask));
@@ -1945,6 +1952,11 @@ export function xaBeX64RemapCalleeSaved(ir: unknown, fr: unknown, cloSelfVids: u
       }
     }
   }
+}
+
+/** Backwards-compatible 5-argument callee-saved remapper entry point (`mv-ret-p` inferred from TC ops only). */
+export function xaBeX64RemapCalleeSaved(ir: unknown, fr: unknown, cloSelfVids: unknown, hasFpGetP: unknown, callArityM: unknown): unknown {
+  return xaBeX64RemapCalleeSavedEx(ir, fr, cloSelfVids, hasFpGetP, callArityM, null);
 }
 
 /**
@@ -4114,6 +4126,7 @@ export function xaBeX64ColdCallWrap(ir: unknown, airLFn: unknown, fr: unknown, g
     pairp(cloSelfVids) ||
     (al_truthy(xaBeX64FrCountedP(fr)) &&
       (!(xaBeX64FrNTot(fr) === xaListLen(xaBeX64FrSavedRoots(fr))))) ||
+    ((!(airLFn === null)) && (xaBeX64RetGprCount(xaAirFnRets(airLFn), 0n) >= 2n)) ||
     al_truthy(xaCmodSandboxP(cmod)))) {
     return cons(ir, cmod);
   } else {
